@@ -159,6 +159,23 @@ set_read_budget() {
     }
     [ "$read_budget" -le 60 ] || read_budget=60
 }
+read_open_draft_head() {
+    local live live_state live_draft
+    set_read_budget
+    live="$(bounded_gh_call "$timeout_bin" "$read_budget" gh pr view "$pr" --repo "$repo" --json state,isDraft,headRefOid)"
+    live_state="$(jq -er '.state | select(type == "string" and . != "")' <<<"$live")" ||
+        refuse 'cannot confirm PR state'
+    if [ "$live_state" != OPEN ]; then
+        printf 'drive-codex-cycle: pr-not-open: PR is %s — the stage is over; stop, do not re-trigger or keep polling\n' \
+            "$live_state" >&2
+        exit 14
+    fi
+    live_draft="$(jq -er 'if (.isDraft | type) == "boolean" then (.isDraft | tostring) else empty end' <<<"$live")" ||
+        refuse 'cannot confirm PR draft state'
+    [ "$live_draft" = true ] || refuse 'PR is not an open draft'
+    live_head="$(jq -er '.headRefOid | select(type == "string" and . != "")' <<<"$live")" ||
+        refuse 'cannot confirm PR head'
+}
 assert_head() {
     local live
     set_read_budget
@@ -168,22 +185,11 @@ assert_head() {
 }
 
 # Classify the PR once before carry: closed/merged exits 14, non-draft refuses 2,
-# superseded/unreadable head change refuses 2, lagging head with applicable carry
-# exits 18 before reserving, and lagging head without carry delegates to reserve.
-set_read_budget
-live="$(bounded_gh_call "$timeout_bin" "$read_budget" gh pr view "$pr" --repo "$repo" --json state,isDraft,headRefOid)"
-live_state="$(jq -er '.state | select(type == "string" and . != "")' <<<"$live")" ||
-    refuse 'cannot confirm PR state'
-if [ "$live_state" != OPEN ]; then
-    printf 'drive-codex-cycle: pr-not-open: PR is %s — the stage is over; stop, do not re-trigger or keep polling\n' \
-        "$live_state" >&2
-    exit 14
-fi
-live_draft="$(jq -er 'if (.isDraft | type) == "boolean" then (.isDraft | tostring) else empty end' <<<"$live")" ||
-    refuse 'cannot confirm PR draft state'
-[ "$live_draft" = true ] || refuse 'PR is not an open draft'
-live_head="$(jq -er '.headRefOid | select(type == "string" and . != "")' <<<"$live")" ||
-    refuse 'cannot confirm PR head'
+# superseded/unreadable head change refuses 2. When a prior cycle state names a
+# different head and carry policy is not fresh, wait briefly (<=30s, within
+# --wait-seconds) for a lagging predecessor head to catch up so carry can run;
+# exit 18 if the lag persists. Other lags delegate to reserve or assert_head.
+read_open_draft_head
 if [ "$live_head" != "$head" ]; then
     [[ "$live_head" =~ ^[0-9a-f]{40}$ ]] ||
         refuse "PR head $live_head is not a full 40-hex commit; cannot verify lag against $head"
@@ -202,10 +208,28 @@ if [ "$live_head" != "$head" ]; then
         fi
         refuse "PR head changed to $live_head, and its ancestry to $head could not be read"
     fi
-    if [ "$carry_policy" != fresh ] && { [ -e "$state" ] || [ -L "$state" ]; }; then
-        printf 'drive-codex-cycle: PR head lagging: GitHub still reports %s, a predecessor of %s; nothing was reserved or carried — re-run so carry can evaluate once the head catches up\n' \
-            "$live_head" "$head" >&2
-        exit 18
+    if [ "$carry_policy" != fresh ] && [ -f "$state" ] &&
+        jq -e --arg head "$head" '(.head | type) == "string" and .head != "" and .head != $head' "$state" >/dev/null 2>&1; then
+        lag_wait_sec=30
+        lag_poll_sec=2
+        [ "$interval_seconds" -ge "$lag_poll_sec" ] || lag_poll_sec="$interval_seconds"
+        lag_deadline=$(($(date -u +%s) + lag_wait_sec))
+        [ "$lag_deadline" -le "$deadline" ] || lag_deadline="$deadline"
+        lag_wait_expired() {
+            printf 'drive-codex-cycle: PR head lagging: GitHub still reports %s, a predecessor of %s; nothing was reserved or posted — re-run so carry can evaluate once the head catches up\n' \
+                "$live_head" "$head" >&2
+            exit 18
+        }
+        while :; do
+            lag_remaining=$((lag_deadline - $(date -u +%s)))
+            [ "$lag_remaining" -gt 0 ] || lag_wait_expired
+            lag_delay=$lag_poll_sec
+            [ "$lag_delay" -le "$lag_remaining" ] || lag_delay=$lag_remaining
+            sleep "$lag_delay"
+            [ $((deadline - $(date -u +%s))) -gt 0 ] || lag_wait_expired
+            read_open_draft_head
+            [ "$live_head" != "$head" ] || break
+        done
     fi
 fi
 
