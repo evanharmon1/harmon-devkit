@@ -196,7 +196,8 @@ This includes metadata changes in §6 after the verifier ran in §4.
 
 ```bash
 assets/reconcile-probe.sh . > "$RECONCILE_ROWS"
+assets/renovate-health.sh --checkout . > "$RENOVATE_ROW"
 ```
 
-A fleet lane makes no GitHub-side write. Follow the
-[reporting contract](./fleet-report.md#reconcile-probe).
+Combine both arrays for `reconcile`; a fleet lane makes no GitHub-side write.
+Follow the [reporting contract](./fleet-report.md#reconcile-probe).

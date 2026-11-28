@@ -703,7 +703,10 @@ GitHub setup changed since the last probe, run the probe before recording its ro
 
 ```bash
 assets/reconcile-probe.sh . > "$RECONCILE_ROWS"
+assets/renovate-health.sh --checkout . > "$RENOVATE_ROW"
 ```
 
-A fleet lane makes no GitHub-side write in this step. Return the array to the
+Include the `renovate-health` row alongside the `audit:github` and
+`audit:ruleset` rows in `reconcile`. A fleet lane makes no GitHub-side write in
+this step. Return the array to the
 parent as described in [Fleet reports](./fleet-report.md#reconcile-probe).

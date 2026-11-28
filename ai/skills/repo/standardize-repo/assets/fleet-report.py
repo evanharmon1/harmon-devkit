@@ -187,8 +187,43 @@ def probe_table(rows):
                  [[text(item[key]) for key in ("item", "probe", "action", "class")] for item in rows])
 
 
+RENOVATE_FOLDED_ITEMS = (
+    "template-install-and-activate-renovate-instal-016",
+    "root-install-and-activate-renovate-instal-015",
+)
+
+
+def fold_reconcile_rows(rows):
+    """Fold catalog Renovate dashboard rows into renovate-health when present."""
+    by_item = {item["item"]: item for item in rows}
+    if "renovate-health" not in by_item:
+        return list(rows)
+    folded = [by_item[name] for name in RENOVATE_FOLDED_ITEMS if name in by_item]
+    health = dict(by_item["renovate-health"])
+    if health["probe"].partition(":")[0] == "unknown":
+        human_folded = next(
+            (item for item in folded if item["class"] == "human-only" and item["probe"].partition(":")[0] != "pass"),
+            None,
+        )
+        if human_folded is not None:
+            health["class"] = "human-only"
+            health["task"] = human_folded["task"]
+            if health["action"] == "none":
+                health["action"] = human_folded["action"]
+            health["probe"] = f"{health['probe']}; catalog dashboard: {human_folded['probe']}"
+    result = []
+    for item in rows:
+        name = item["item"]
+        if name == "renovate-health":
+            result.append(health)
+        elif name not in RENOVATE_FOLDED_ITEMS:
+            result.append(item)
+    return result
+
+
 def human_rows(row):
-    return [item for key in ("reconcile", "devcontainer") for item in row.get(key, [])
+    items = fold_reconcile_rows(row.get("reconcile", [])) + row.get("devcontainer", [])
+    return [item for item in items
             if item["class"] == "human-only" and item["probe"].partition(":")[0] != "pass"]
 
 
@@ -210,7 +245,7 @@ def render(data, collector=None, *, collector_routed=True):
         name = row["repository"].lower()
         pr = f"[#{row['pr']}](https://github.com/{name}/pull/{row['pr']})" if row.get("pr") else "none"
         head = row.get("head") or "not run"
-        reconcile = row.get("reconcile", [])
+        reconcile = fold_reconcile_rows(row.get("reconcile", []))
         count = len(row.get("non_adoption", []))
         metadata = text(row.get("post_merge_metadata", "not run"))
         fleet_rows.append([issue_link(row["tracking_issue"]), pr, head, row["state"], str(count),
@@ -585,7 +620,7 @@ def report_context(data, gh):
         require(epic_label, "fleet parent must carry epic label")
     if epic_label and (prior_human_details
                        or any(item["class"] == "human-only" for row in data["repositories"]
-                              for key in ("reconcile", "devcontainer") for item in row.get(key, []))):
+                              for item in fold_reconcile_rows(row.get("reconcile", [])) + row.get("devcontainer", []))):
         collector, scope = find_collector(gh, data, epic)
     return epic, collector, scope, bodies
 

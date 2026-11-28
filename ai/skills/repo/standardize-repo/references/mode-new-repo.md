@@ -515,8 +515,10 @@ GitHub setup changed since the last probe, run the probe before recording its ro
 
 ```bash
 "$SKILL_DIR/assets/reconcile-probe.sh" . > "$RECONCILE_ROWS"
+"$SKILL_DIR/assets/renovate-health.sh" --checkout . > "$RENOVATE_ROW"
 ```
 
-Run from the target with `SKILL_DIR` set to the absolute skill directory.
+Run from the target with `SKILL_DIR` set to the absolute skill directory, and
+include the `renovate-health` row in `reconcile`.
 A fleet lane makes no GitHub-side write in this step. Return the array to
 the parent as described in [Fleet reports](./fleet-report.md#reconcile-probe).

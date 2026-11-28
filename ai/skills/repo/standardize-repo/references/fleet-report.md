@@ -202,6 +202,43 @@ unknown. A missing audit task reports `not run`. If the probe cannot produce an
 array, report it as `not run`. The probe makes no GitHub write. The lane returns
 rows to the parent.
 
+### Renovate health probe
+
+Run the read-only Renovate health probe beside `reconcile-probe.sh` and append
+its single-element `reconcile` array to the repository's `reconcile` rows:
+
+```sh
+assets/renovate-health.sh --repo OWNER/NAME --checkout "$TARGET" > "$RENOVATE_ROW"
+```
+
+It makes no GitHub write and combines two signals into one `renovate-health`
+row:
+
+- **Dashboard**: reads all open non-PR issues via `gh api --method GET` for
+  Renovate authors (`renovate[bot]`, `renovate-bot`, or `app/renovate`). One
+  exact `Dependency Dashboard` issue is present; multiple open dashboards or an
+  exact title paired with a retitled one (`Dependency Dashboard` substring) fail
+  with all issue numbers listed while preserving presence; retitled-only issues
+  read as absent with their numbers listed. Any failed read reports `unknown`.
+- **Config**: runs `assets/verify-applied.sh --renovate-only "$TARGET"` to reuse
+  `verify_renovate` and its symlink/missing-file gating without running the rest
+  of the verifier. Drift (differing keys, symlink, invalid JSON object, or
+  missing config when a recorded baseline expects it) fails; unavailable tool,
+  missing/unreadable `.copier-answers.yml` or `_commit`, unapproved tag
+  baseline, non-canonical `_src_path`, or clone/render errors report `unknown`.
+
+`probe` starts with `unknown:` when either half is unknown, else `fail:` when
+either half fails, else `pass:` (saying `healthy` with action `none`). `class`
+is `human-only` (with `task: Install and activate Renovate`) only when the
+dashboard is known to be absent (winning over config drift), else `agent-apply`
+when the config is known to drift, else `observation`. When both
+`renovate-health` and the catalog dashboard rows
+(`template-install-and-activate-renovate-instal-016` or
+`root-install-and-activate-renovate-instal-015`) appear in `reconcile`,
+`fleet-report.py` folds the catalog row into `renovate-health` so one Renovate
+row renders (carrying a non-passing folded `human-only` task into
+`renovate-health` if `renovate-health` is `unknown`).
+
 ## Marked regions
 
 Each delimiter occupies its own line and follows

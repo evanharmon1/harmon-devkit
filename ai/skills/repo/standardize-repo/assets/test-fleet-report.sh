@@ -929,6 +929,39 @@ class FleetReportTests(unittest.TestCase):
         self.assertIn('\\| row', body)
         self.assertIn('\\@name', body)
 
+    def test_renovate_health_folds_catalog_dashboard_rows(self):
+        for catalog_id in ('template-install-and-activate-renovate-instal-016',
+                           'root-install-and-activate-renovate-instal-015'):
+            with self.subTest(catalog_id=catalog_id):
+                self.add_humans()
+                self.data['repositories'][0]['reconcile'] = [
+                    {'item': catalog_id, 'probe': 'fail: Renovate Dependency Dashboard absent',
+                     'action': 'none', 'class': 'human-only', 'task': 'Install and activate Renovate'},
+                    {'item': 'renovate-health',
+                     'probe': 'pass: healthy (dashboard present (#42); renovate.json matches)',
+                     'action': 'none', 'class': 'observation'},
+                ]
+                reports = json.loads(self.invoke('render').stdout)['reports']
+                self.assertIn('pass 1 ·', reports[0]['body'])
+                self.assertIn('| renovate-health |', reports[1]['body'])
+                self.assertNotIn(catalog_id, reports[1]['body'])
+                self.assertNotIn('### Out of scope', reports[1]['body'])
+
+                self.data['repositories'][0]['reconcile'][1] = {
+                    'item': 'renovate-health',
+                    'probe': 'unknown: dashboard unknown (HTTP 403); renovate.json matches',
+                    'action': 'none', 'class': 'observation',
+                }
+                reports = json.loads(self.invoke('render').stdout)['reports']
+                self.assertIn('unknown 1 ·', reports[0]['body'])
+                self.assertIn('| renovate-health |', reports[1]['body'])
+                self.assertNotIn(catalog_id, reports[1]['body'])
+                self.assertIn('Human follow-up', reports[1]['body'])
+                self.assertIn('Install and activate Renovate', reports[1]['body'])
+                self.invoke('write')
+                collector = self.load()['demo/fleet#8']['body']
+                self.assertIn('1 follow-up', collector)
+
 
 if __name__ == '__main__':
     if len(sys.argv) == 3:
@@ -943,4 +976,5 @@ PY
 if [ "$#" -eq 0 ]; then
     "$asset_dir/test-devcontainer-probe.sh"
     "$asset_dir/test-reconcile-probe.sh"
+    "$asset_dir/test-renovate-health.sh"
 fi

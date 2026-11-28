@@ -851,10 +851,11 @@ Capture both streams in separate files after the other audit checks. Set
 
 ```bash
 assets/reconcile-probe.sh "$TARGET" > "$RECONCILE_ROWS" 2> "$RULESET_ADVISORY"
+assets/renovate-health.sh --checkout "$TARGET" > "$RENOVATE_ROW"
 ```
 
 If the verifier probed after the last remediation, reuse its array and advisory
-from the call with `--reconcile-output`. Record the `audit:github` and optional
-`audit:ruleset` results in `reconcile`, and attach the advisory diff to the gap
+from the call with `--reconcile-output`. Record the `audit:github`, optional
+`audit:ruleset`, and `renovate-health` results in `reconcile`, and attach the advisory diff to the gap
 report. A fleet lane makes no GitHub-side write. Follow the
 [reporting contract](./fleet-report.md#reconcile-probe).
