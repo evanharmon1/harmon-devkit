@@ -5,8 +5,10 @@ asset_dir="$(cd "$(dirname "$0")" && pwd)"
 exec python3 -B - "$asset_dir" "$@" <<'PY'
 import argparse
 import json
+import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 
@@ -76,8 +78,10 @@ def probe_dashboard():
         status = re.search(r"HTTP[ /]+(\d{3})", result.stderr)
         detail = f"HTTP {status.group(1)}" if status else "gh read failed"
         return "unknown", f"dashboard unknown ({detail})"
+    if not result.stdout.strip():
+        return "unknown", "dashboard unknown (empty output)"
     try:
-        payload = json.loads(result.stdout) if result.stdout.strip() else []
+        payload = json.loads(result.stdout)
     except ValueError:
         return "unknown", "dashboard unknown (invalid JSON)"
     if not isinstance(payload, list):
@@ -136,23 +140,35 @@ def concise_error(stderr):
 def probe_config():
     verifier = ASSETS / "verify-applied.sh"
     try:
-        result = subprocess.run(
+        proc = subprocess.Popen(
             ["bash", str(verifier), "--renovate-only", str(checkout)],
-            capture_output=True, text=True, timeout=180, check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
         )
-    except (OSError, subprocess.TimeoutExpired):
-        return "unknown", "renovate.json unknown (verify-applied unavailable or timed out)"
-    if result.returncode == 0:
+    except OSError:
+        return "unknown", "renovate.json unknown (verify-applied unavailable)"
+    try:
+        _, stderr = proc.communicate(timeout=180)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        proc.communicate()
+        return "unknown", "renovate.json unknown (verify-applied timed out)"
+    if proc.returncode == 0:
         return "pass", "renovate.json matches"
-    if result.returncode == 1:
-        keys = re.findall(r"^\s*renovate\.json key (.+?) differs\s*$", result.stderr, flags=re.MULTILINE)
+    if proc.returncode == 1:
+        keys = re.findall(r"^\s*renovate\.json key (.+?) differs\s*$", stderr, flags=re.MULTILINE)
         if keys:
             return "fail", "renovate.json drifts (keys: " + ", ".join(keys) + ")"
         config = checkout / "renovate.json"
         if not config.exists() and not config.is_symlink():
             return "fail", "renovate.json drifts (missing config expected by baseline)"
-        return "fail", f"renovate.json drifts ({concise_error(result.stderr)})"
-    return "unknown", f"renovate.json unknown ({concise_error(result.stderr)})"
+        return "fail", f"renovate.json drifts ({concise_error(stderr)})"
+    return "unknown", f"renovate.json unknown ({concise_error(stderr)})"
 
 
 dash_state, dash_desc = probe_dashboard()

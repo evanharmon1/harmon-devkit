@@ -512,6 +512,8 @@ companion reference:
 Once the target has a GitHub remote, record the `audit:github` and optional
 `audit:ruleset` results in `reconcile`. If no probe has run, or if the target's
 GitHub setup changed since the last probe, run the probe before recording its rows.
+Set `RECONCILE_ROWS` and `RENOVATE_ROW` to absolute paths in the run scratch
+directory before running.
 
 ```bash
 "$SKILL_DIR/assets/reconcile-probe.sh" . > "$RECONCILE_ROWS"

@@ -55,6 +55,8 @@ if mode == "bad-json":
 if mode == "bad-shape":
     print('{"items": []}')
     sys.exit(0)
+if mode == "empty-output":
+    sys.exit(0)
 
 if args == ["repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"]:
     print("demo/app")
@@ -306,7 +308,7 @@ class RenovateHealthTests(unittest.TestCase):
         self.assertEqual(row["class"], "agent-apply")
 
     def test_unknown_dashboard_and_config_causes(self):
-        for fail_mode in ("no-cred", "403", "429", "bad-json", "bad-shape"):
+        for fail_mode in ("no-cred", "403", "429", "bad-json", "bad-shape", "empty-output"):
             with self.subTest(dashboard_fail=fail_mode):
                 row = self.run_probe(extra_env={"TEST_GH_FAIL": fail_mode})
                 self.assertTrue(row["probe"].startswith("unknown:"), row["probe"])
@@ -322,11 +324,15 @@ class RenovateHealthTests(unittest.TestCase):
         (self.checkout / "renovate.json").write_text(json.dumps(self.expected))
 
         # Missing required tools -> unknown.
-        for tool in ("copier", "jq", "yq"):
+        for tool in ("copier", "jq", "yq", "git"):
             with self.subTest(missing_tool=tool):
                 restricted = self.root / f"no-{tool}"
                 restricted.mkdir(exist_ok=True)
-                for candidate in ("bash", "python3", "git", "grep", "awk", "cmp", "cat", "chmod", "rm", "mkdir", "mktemp", "copier", "jq", "yq"):
+                for candidate in (
+                    "bash", "python3", "git", "dirname", "grep", "awk", "cmp",
+                    "cat", "chmod", "rm", "mkdir", "mktemp", "head", "printf",
+                    "sed", "tr", "copier", "jq", "yq",
+                ):
                     if candidate == tool:
                         continue
                     src = self.bin / candidate
@@ -338,6 +344,7 @@ class RenovateHealthTests(unittest.TestCase):
                         (restricted / candidate).symlink_to(src)
                 row = self.run_probe(extra_env={"PATH": str(restricted)})
                 self.assertTrue(row["probe"].startswith("unknown:"), row["probe"])
+                self.assertIn(f"required tool '{tool}' missing", row["probe"])
                 self.assertEqual(row["class"], "observation")
 
         # Missing answers, missing _commit, tag without approval, non-canonical source, render failure, missing template config.

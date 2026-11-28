@@ -949,6 +949,22 @@ class FleetReportTests(unittest.TestCase):
 
                 self.data['repositories'][0]['reconcile'][1] = {
                     'item': 'renovate-health',
+                    'probe': 'unknown: dashboard present (#42); renovate.json unknown (template baseline unavailable)',
+                    'action': 'none', 'class': 'observation',
+                }
+                reports = json.loads(self.invoke('render').stdout)['reports']
+                self.assertIn('unknown 1 ·', reports[0]['body'])
+                self.assertIn('| renovate-health |', reports[1]['body'])
+                self.assertNotIn(catalog_id, reports[1]['body'])
+                self.assertNotIn('Human follow-up', reports[1]['body'])
+                self.assertNotIn('Install and activate Renovate', reports[1]['body'])
+                self.assertNotIn('### Out of scope', reports[1]['body'])
+                self.invoke('write')
+                collector = self.load()['demo/fleet#8']['body']
+                self.assertNotIn('Install and activate Renovate', collector)
+
+                self.data['repositories'][0]['reconcile'][1] = {
+                    'item': 'renovate-health',
                     'probe': 'unknown: dashboard unknown (HTTP 403); renovate.json matches',
                     'action': 'none', 'class': 'observation',
                 }

@@ -204,7 +204,8 @@ rows to the parent.
 
 ### Renovate health probe
 
-Run the read-only Renovate health probe beside `reconcile-probe.sh` and append
+Run the read-only Renovate health probe beside `reconcile-probe.sh` with
+`RENOVATE_ROW` set to an output path in the run scratch directory, and append
 its single-element `reconcile` array to the repository's `reconcile` rows:
 
 ```sh
@@ -237,7 +238,7 @@ when the config is known to drift, else `observation`. When both
 `root-install-and-activate-renovate-instal-015`) appear in `reconcile`,
 `fleet-report.py` folds the catalog row into `renovate-health` so one Renovate
 row renders (carrying a non-passing folded `human-only` task into
-`renovate-health` if `renovate-health` is `unknown`).
+`renovate-health` only when the dashboard half itself is `unknown`).
 
 ## Marked regions
 

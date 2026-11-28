@@ -700,6 +700,8 @@ the GitHub-side wiring per [`post-generation-checklist.md`](./post-generation-ch
 Record the verifier's `audit:github` and optional `audit:ruleset` rows in
 `reconcile`. If no probe has run, or if the target's
 GitHub setup changed since the last probe, run the probe before recording its rows.
+Set `RECONCILE_ROWS` and `RENOVATE_ROW` to absolute paths in the run scratch
+directory before running.
 
 ```bash
 assets/reconcile-probe.sh . > "$RECONCILE_ROWS"

@@ -200,7 +200,7 @@ def fold_reconcile_rows(rows):
         return list(rows)
     folded = [by_item[name] for name in RENOVATE_FOLDED_ITEMS if name in by_item]
     health = dict(by_item["renovate-health"])
-    if health["probe"].partition(":")[0] == "unknown":
+    if health["probe"].startswith("unknown: dashboard unknown"):
         human_folded = next(
             (item for item in folded if item["class"] == "human-only" and item["probe"].partition(":")[0] != "pass"),
             None,

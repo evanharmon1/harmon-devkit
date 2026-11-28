@@ -193,6 +193,8 @@ Return the `audit:github` and optional `audit:ruleset` rows in `reconcile`.
 If no probe has run, or if the target's
 GitHub setup changed since the last probe, run the probe before recording its rows.
 This includes metadata changes in §6 after the verifier ran in §4.
+Set `RECONCILE_ROWS` and `RENOVATE_ROW` to absolute paths in the run scratch
+directory before running.
 
 ```bash
 assets/reconcile-probe.sh . > "$RECONCILE_ROWS"

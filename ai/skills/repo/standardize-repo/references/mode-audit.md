@@ -847,7 +847,8 @@ Apply fixes on a branch, prefer re-templating for files copier owns, then verify
 If no probe has run, or if the target's
 GitHub setup changed since the last probe, run the probe before recording its rows.
 Capture both streams in separate files after the other audit checks. Set
-`RECONCILE_ROWS` and `RULESET_ADVISORY` to absolute paths in the run scratch directory.
+`RECONCILE_ROWS`, `RULESET_ADVISORY`, and `RENOVATE_ROW` to absolute paths in
+the run scratch directory.
 
 ```bash
 assets/reconcile-probe.sh "$TARGET" > "$RECONCILE_ROWS" 2> "$RULESET_ADVISORY"
