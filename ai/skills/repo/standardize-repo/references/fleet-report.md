@@ -204,7 +204,8 @@ rows to the parent.
 
 ### Renovate health probe
 
-Run the read-only Renovate health probe beside `reconcile-probe.sh` with
+Run the read-only Renovate health probe unconditionally (even when reusing
+`--reconcile-output` instead of running standalone `reconcile-probe.sh`) with
 `RENOVATE_ROW` set to an output path in the run scratch directory, and append
 its single-element `reconcile` array to the repository's `reconcile` rows:
 

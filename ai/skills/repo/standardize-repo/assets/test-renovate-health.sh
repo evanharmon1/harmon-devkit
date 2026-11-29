@@ -311,7 +311,7 @@ class RenovateHealthTests(unittest.TestCase):
         for fail_mode in ("no-cred", "403", "429", "bad-json", "bad-shape", "empty-output"):
             with self.subTest(dashboard_fail=fail_mode):
                 row = self.run_probe(extra_env={"TEST_GH_FAIL": fail_mode})
-                self.assertTrue(row["probe"].startswith("unknown:"), row["probe"])
+                self.assertTrue(row["probe"].startswith("unknown: dashboard unknown"), row["probe"])
                 self.assertNotIn("healthy", row["probe"])
                 self.assertEqual(row["class"], "observation")
 

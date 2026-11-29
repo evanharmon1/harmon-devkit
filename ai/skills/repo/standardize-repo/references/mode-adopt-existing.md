@@ -697,18 +697,22 @@ the GitHub-side wiring per [`post-generation-checklist.md`](./post-generation-ch
 
 ## 6. Record the reconcile probe
 
-Record the verifier's `audit:github` and optional `audit:ruleset` rows in
-`reconcile`. If no probe has run, or if the target's
-GitHub setup changed since the last probe, run the probe before recording its rows.
-Set `RECONCILE_ROWS` and `RENOVATE_ROW` to absolute paths in the run scratch
-directory before running.
+Record the verifier's `audit:github`, optional `audit:ruleset`, and
+`renovate-health` rows in `reconcile`. Set `RECONCILE_ROWS` and `RENOVATE_ROW`
+to absolute paths in the run scratch directory before running. If no probe has
+run, or if the target's GitHub setup changed since the last probe, run
+`reconcile-probe.sh` before recording its rows:
 
 ```bash
 assets/reconcile-probe.sh . > "$RECONCILE_ROWS"
+```
+
+Always run `renovate-health.sh` unconditionally (even when reusing an earlier
+reconcile probe), and include its row in `reconcile`:
+
+```bash
 assets/renovate-health.sh --checkout . > "$RENOVATE_ROW"
 ```
 
-Include the `renovate-health` row alongside the `audit:github` and
-`audit:ruleset` rows in `reconcile`. A fleet lane makes no GitHub-side write in
-this step. Return the array to the
+A fleet lane makes no GitHub-side write in this step. Return the combined array to the
 parent as described in [Fleet reports](./fleet-report.md#reconcile-probe).

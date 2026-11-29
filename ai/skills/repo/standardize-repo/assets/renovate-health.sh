@@ -5,10 +5,8 @@ asset_dir="$(cd "$(dirname "$0")" && pwd)"
 exec python3 -B - "$asset_dir" "$@" <<'PY'
 import argparse
 import json
-import os
 from pathlib import Path
 import re
-import signal
 import subprocess
 import sys
 
@@ -140,35 +138,23 @@ def concise_error(stderr):
 def probe_config():
     verifier = ASSETS / "verify-applied.sh"
     try:
-        proc = subprocess.Popen(
+        result = subprocess.run(
             ["bash", str(verifier), "--renovate-only", str(checkout)],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            start_new_session=True,
+            capture_output=True, text=True, timeout=180, check=False,
         )
-    except OSError:
-        return "unknown", "renovate.json unknown (verify-applied unavailable)"
-    try:
-        _, stderr = proc.communicate(timeout=180)
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            pass
-        proc.communicate()
-        return "unknown", "renovate.json unknown (verify-applied timed out)"
-    if proc.returncode == 0:
+    except (OSError, subprocess.TimeoutExpired):
+        return "unknown", "renovate.json unknown (verify-applied unavailable or timed out)"
+    if result.returncode == 0:
         return "pass", "renovate.json matches"
-    if proc.returncode == 1:
-        keys = re.findall(r"^\s*renovate\.json key (.+?) differs\s*$", stderr, flags=re.MULTILINE)
+    if result.returncode == 1:
+        keys = re.findall(r"^\s*renovate\.json key (.+?) differs\s*$", result.stderr, flags=re.MULTILINE)
         if keys:
             return "fail", "renovate.json drifts (keys: " + ", ".join(keys) + ")"
         config = checkout / "renovate.json"
         if not config.exists() and not config.is_symlink():
             return "fail", "renovate.json drifts (missing config expected by baseline)"
-        return "fail", f"renovate.json drifts ({concise_error(stderr)})"
-    return "unknown", f"renovate.json unknown ({concise_error(stderr)})"
+        return "fail", f"renovate.json drifts ({concise_error(result.stderr)})"
+    return "unknown", f"renovate.json unknown ({concise_error(result.stderr)})"
 
 
 dash_state, dash_desc = probe_dashboard()

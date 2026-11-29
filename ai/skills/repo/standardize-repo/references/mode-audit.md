@@ -844,19 +844,24 @@ Apply fixes on a branch, prefer re-templating for files copier owns, then verify
 
 ## 5. Record the reconcile probe
 
-If no probe has run, or if the target's
-GitHub setup changed since the last probe, run the probe before recording its rows.
-Capture both streams in separate files after the other audit checks. Set
-`RECONCILE_ROWS`, `RULESET_ADVISORY`, and `RENOVATE_ROW` to absolute paths in
-the run scratch directory.
+Set `RECONCILE_ROWS`, `RULESET_ADVISORY`, and `RENOVATE_ROW` to absolute paths in
+the run scratch directory. If no reconcile probe has run, or if the target's
+GitHub setup changed since the last probe, run `reconcile-probe.sh` and capture
+both streams after the other audit checks; otherwise reuse its array and
+advisory from the verifier call with `--reconcile-output`:
 
 ```bash
 assets/reconcile-probe.sh "$TARGET" > "$RECONCILE_ROWS" 2> "$RULESET_ADVISORY"
+```
+
+Always run `renovate-health.sh` unconditionally (even when reusing
+`--reconcile-output`):
+
+```bash
 assets/renovate-health.sh --checkout "$TARGET" > "$RENOVATE_ROW"
 ```
 
-If the verifier probed after the last remediation, reuse its array and advisory
-from the call with `--reconcile-output`. Record the `audit:github`, optional
-`audit:ruleset`, and `renovate-health` results in `reconcile`, and attach the advisory diff to the gap
-report. A fleet lane makes no GitHub-side write. Follow the
+Record the `audit:github`, optional `audit:ruleset`, and `renovate-health`
+results in `reconcile`, and attach the advisory diff to the gap report. A fleet
+lane makes no GitHub-side write. Follow the
 [reporting contract](./fleet-report.md#reconcile-probe).
