@@ -668,6 +668,20 @@ const cases = [
     expectedDebts: 1,
   },
   {
+    name: 'advisory finder exit 13 remains an outstanding debt',
+    slug: 'greptile',
+    advisoryFinders: new Set(['greptile']),
+    receiptExit: 13,
+    expectedDebts: 1,
+  },
+  {
+    name: 'advisory finder exit 14 remains an outstanding debt',
+    slug: 'greptile',
+    advisoryFinders: new Set(['greptile']),
+    receiptExit: 14,
+    expectedDebts: 1,
+  },
+  {
     name: 'unreceipted advisory reservation remains an outstanding debt',
     slug: 'greptile',
     advisoryFinders: new Set(['greptile']),
