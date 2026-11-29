@@ -113,7 +113,7 @@ import { fileURLToPath } from 'node:url'
 import { validateResolvedPolicy } from './devflow-policy.mjs'
 import { classifyIntegrationFinders } from './lib/integration-finder-requirements.mjs'
 import { authenticateCheckerCycle, authenticateIntegratorReceipt, authenticatePreCycleRemediation, integratorReceiptObservationErrors } from './lib/integrator-receipt-auth.mjs'
-import { AUTHORITY_NOTE_PREFIX, advisoryPolicyUnavailableClause, assertRemediationReviewSettled, unreceiptedReviewReservations, releasedReviewReservation, authorityIdentity, authorityNote, consumedRequestTimes, retainedAuthorities, retainedCarryPredecessor, retainedCarryReplay, retainedCycleOrigin, retainedCycleOriginEntry, retainedRetryReservation, retainedReservation, sameAuthoritySnapshot, validateAuthority } from './lib/integrator-review-authority.mjs'
+import { AUTHORITY_NOTE_PREFIX, assertRemediationReviewSettled, unreceiptedReviewReservations, releasedReviewReservation, authorityIdentity, authorityNote, consumedRequestTimes, retainedAuthorities, retainedCarryPredecessor, retainedCarryReplay, retainedCycleOrigin, retainedCycleOriginEntry, retainedRetryReservation, retainedReservation, sameAuthoritySnapshot, validateAuthority } from './lib/integrator-review-authority.mjs'
 
 import { projectRecordBestEffort } from './stage-labels.mjs'
 
@@ -1428,7 +1428,9 @@ function requireRemediationReceipts(record, args, { common, root }) {
     const locations = { runDir, commonDir, gitDir }
     const entries = retainedAuthorities(record, { common, runId: record.run_id })
     const advisory = runAdvisoryFinders(runDir, record)
-    const policyClause = advisory.finders.size === 0 ? advisoryPolicyUnavailableClause(advisory.reason) : ''
+    const policyClause = advisory.reason
+      ? `; every finder was treated as gating because the run policy is ${advisory.reason}`
+      : ''
     const retainedFinders = new Set()
     const debts = unreceiptedReviewReservations(record, entries, { recordDir: runDir, advisoryFinders: advisory.finders })
     for (const entry of entries) {
@@ -1506,7 +1508,6 @@ function requireRemediationReceipts(record, args, { common, root }) {
         assertRemediationReviewSettled(record, state, entries, {
           recordDir: runDir,
           advisoryFinders: advisory.finders,
-          advisoryUnavailableReason: advisory.reason,
         })
         if (canonicalJson(readJson(file, 'live finder state')) !== canonicalJson(state)) {
           recover(`${slug} checker state changed during the remediation check; retry on its current frontier`)

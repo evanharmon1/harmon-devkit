@@ -652,15 +652,13 @@ const cases = [
     advisoryFinders: new Set(['codex-cloud']),
     receiptExit: 15,
     expectedDebts: 1,
-    reason: null,
   },
   {
-    name: 'empty advisoryFinders treats every finder as gating and reports unavailable reason',
+    name: 'empty advisoryFinders treats every finder as gating on exit 15',
     slug: 'codex-cloud',
     advisoryFinders: new Set(),
     receiptExit: 15,
     expectedDebts: 1,
-    reason: 'foreign',
   },
   {
     name: 'omitted advisoryFinders fails closed to gating on exit 15',
@@ -668,7 +666,6 @@ const cases = [
     omitAdvisory: true,
     receiptExit: 15,
     expectedDebts: 1,
-    reason: 'missing',
   },
   {
     name: 'unreceipted advisory reservation remains an outstanding debt',
@@ -752,7 +749,6 @@ for (const [index, tc] of cases.entries()) {
   const options = {
     recordDir: runRoot,
     ...(tc.omitAdvisory ? {} : { advisoryFinders: tc.advisoryFinders }),
-    ...(tc.reason !== undefined ? { advisoryUnavailableReason: tc.reason } : {}),
   }
   const entries = retainedAuthorities(record, { common, runId })
   const debts = unreceiptedReviewReservations(record, entries, options)
@@ -761,18 +757,7 @@ for (const [index, tc] of cases.entries()) {
   if (tc.expectedDebts === 0) {
     assert.doesNotThrow(() => assertRemediationReviewSettled(record, liveState, entries, options), tc.name)
   } else {
-    assert.throws(
-      () => assertRemediationReviewSettled(record, liveState, entries, options),
-      (err) => {
-        assert.match(err.message, /integration-receipt-required/, tc.name)
-        if (tc.reason) {
-          assert.match(err.message, new RegExp(`every finder was treated as gating because the run policy is ${tc.reason}`), tc.name)
-        } else {
-          assert.doesNotMatch(err.message, /run policy is /, tc.name)
-        }
-        return true
-      },
-    )
+    assert.throws(() => assertRemediationReviewSettled(record, liveState, entries, options), /integration-receipt-required/, tc.name)
   }
 }
 console.log('advisory quota-exhausted (exit 15) remediation debt discharge checks OK')

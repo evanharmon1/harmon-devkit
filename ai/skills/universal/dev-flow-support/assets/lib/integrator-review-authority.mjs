@@ -678,16 +678,6 @@ function normalizeAdvisoryFinders(advisoryFinders) {
   return advisoryFinders instanceof Set ? advisoryFinders : new Set()
 }
 
-const POLICY_UNAVAILABLE_REASONS = new Set(['missing', 'invalid', 'foreign'])
-
-// Short explanation attached to debt refusals when every finder was treated
-// as gating because the run's policy could not be trusted.
-export function advisoryPolicyUnavailableClause(reason) {
-  return POLICY_UNAVAILABLE_REASONS.has(reason)
-    ? `; every finder was treated as gating because the run policy is ${reason}`
-    : ''
-}
-
 // Cycle receipts are the durable completion evidence. A completed retry pays
 // the same cycle's earlier attempt; neither stale files nor a moved PR head
 // can turn that cycle back into a debt. An advisory finder's receipted quota
@@ -757,17 +747,15 @@ export function releasedReviewReservation(reserve, state, entries) {
 
 // Live candidates add only reservations the record has not yet captured. An
 // admitted receipt settles a retained cycle without polling a historical head.
-export function assertRemediationReviewSettled(record, state, entries, { recordDir, advisoryFinders, advisoryUnavailableReason } = {}) {
+export function assertRemediationReviewSettled(record, state, entries, { recordDir, advisoryFinders } = {}) {
   if (!validState(state) || state.run_id !== record.run_id) throw new Error('live checker state cannot be bound to this run')
   const reserves = entries.filter((entry) => entry.kind === 'reserve')
   if (reserves.some((entry) => releasedUnusedReviewReservation(entry, state, entries))) return
   if (!reserves.some((entry) => stable(reservationControls(entry.authority.snapshot)) === stable(reservationControls(state)))) {
     throw new Error('uncaptured reservation: live reservation has no retained reserve authority')
   }
-  const advisory = normalizeAdvisoryFinders(advisoryFinders)
-  if (remediationCycleReceipted(record, state, recordDir, advisory)) return
-  const clause = advisory.size === 0 ? advisoryPolicyUnavailableClause(advisoryUnavailableReason) : ''
-  throw new Error(`integration-receipt-required: live checker state has no admitted terminal receipt; finish polling, capture the terminal attach, dispatch the integrator and run receipt before remediation${clause}`)
+  if (remediationCycleReceipted(record, state, recordDir, advisoryFinders)) return
+  throw new Error('integration-receipt-required: live checker state has no admitted terminal receipt; finish polling, capture the terminal attach, dispatch the integrator and run receipt before remediation')
 }
 
 // Small read-only CLI shared by the checker and catch-up helper. --record is

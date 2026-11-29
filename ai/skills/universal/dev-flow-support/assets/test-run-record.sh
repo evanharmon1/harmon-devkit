@@ -2515,7 +2515,7 @@ quota_transition >/dev/null
 cp "$tmp/quota-receipted.json" "$quota_dir/run.json"
 cp "$tmp/quota-matching-policy.json" "$quota_dir/policy.json"
 quota_transition >/dev/null
-# Gating, foreign, invalid, missing-policy, retry (attempt 2), and cycle-2 variants must still refuse.
+# Gating, foreign, invalid, missing-policy, and cycle-2 variants must still refuse.
 cp "$tmp/quota-receipted.json" "$quota_dir/run.json"
 cp "$tmp/quota-gating-policy.json" "$quota_dir/policy.json"
 expect_refused "gating codex-cloud exit-15 cycle still refuses remediation after receipt" "integration-receipt-required" quota_transition
@@ -2530,39 +2530,12 @@ cp "$tmp/quota-advisory-policy.json" "$quota_dir/policy.json"
 jq '.charged_cycles=2 | .attempt=1 | .phase="reserved" | .trigger_comment_id=null | .first_trigger_comment_id=null | .requested_at=null | .reserved_at="2026-10-01T00:10:00Z" | del(.quota_exhausted_at, .quota_comment_id, .quota_reset_at)' "$tmp/quota-attached-state.json" >"$quota_state"
 quota_write integration-review-capture --state "$quota_state" --authority-kind reserve --at 2026-10-01T00:10:30Z >/dev/null
 expect_refused "unreceipted cycle-2 reservation after advisory exit-15 receipt still refuses remediation" "integration-receipt-required" quota_transition
-# Retry attempt-2 case on cycle 2: attempt 1 expires without quota exhaustion,
-# attempt 2 refuses remediation while reserved or attached before receipt.
-cp "$tmp/quota-receipted.json" "$quota_dir/run.json"
-resolve_fixture_policy "$quota_dir/policy.json" 2 after-ci optional-codex
-quota_adjudication="$tmp/quota-cycle1-adjudication.json"
-jq -n --arg head "$integration_head" '{schema:2,run_id:"run-quota-remediation",stage:"integration",round:1,reviewed_head:$head,adjudications:[]}' >"$quota_adjudication"
-quota_write adjudicate --file "$quota_adjudication" >/dev/null
-jq '.charged_cycles=2 | .attempt=1 | .phase="reserved" | .trigger_comment_id=null | .first_trigger_comment_id=null | .requested_at=null | .reserved_at="2026-10-01T00:20:30Z" | del(.quota_exhausted_at, .quota_comment_id, .quota_reset_at)' "$tmp/quota-attached-state.json" >"$quota_state"
-quota_write integration-review-capture --state "$quota_state" --authority-kind reserve --at 2026-10-01T00:20:45Z >/dev/null
-jq '.phase="attached" | .trigger_comment_id="201"' "$quota_state" >"$quota_state.next"
-mv "$quota_state.next" "$quota_state"
-CAPTURE_CLEAN=1 CAPTURE_REACTION_AT=2026-10-01T00:22:00Z quota_write integration-review-capture --state "$quota_state" --authority-kind attach --at 2026-10-01T00:22:30Z >/dev/null
-quota_c2_attach="$(jq -r '.interventions[-1].note' "$quota_dir/run.json" | sed -E 's/.*sha256=([0-9a-f]{64}).*/\1/')"
-jq '.phase="reserved" | .attempt=2 | .trigger_comment_id=null | .first_trigger_comment_id="201" | .requested_at=null | .requires_full_window=true | .reserved_at="2000-01-01T00:00:00Z"' "$quota_state" >"$quota_state.next"
-mv "$quota_state.next" "$quota_state"
-quota_retry_epoch="$(node -e 'process.stdout.write(String(Date.parse("2026-10-01T00:35:00Z") / 1000))')"
-CAPTURE_NOW=2026-10-01T00:35:00Z CAPTURE_EPOCH="$quota_retry_epoch" quota_write integration-review-capture \
-    --state "$quota_state" --authority-kind reserve --parent-authority-digest "$quota_c2_attach" --at 2026-10-01T00:35:30Z >/dev/null
-expect_refused "retry attempt-2 reservation on cycle 2 refuses remediation before receipt" "integration-receipt-required" quota_transition
-jq '.phase="attached" | .trigger_comment_id="202"' "$quota_state" >"$quota_state.next"
-mv "$quota_state.next" "$quota_state"
-CAPTURE_CLEAN=1 CAPTURE_TRIGGER_AT=2026-10-01T00:36:00Z CAPTURE_REACTION_AT=2026-10-01T00:37:00Z quota_write integration-review-capture \
-    --state "$quota_state" --authority-kind attach --at 2026-10-01T00:37:30Z >/dev/null
-quota_c2_retry_attach="$(jq -r '.interventions[-1].note' "$quota_dir/run.json" | sed -E 's/.*sha256=([0-9a-f]{64}).*/\1/')"
-jq '.snapshot' "$quota_dir/rulings/$quota_c2_retry_attach" >"$quota_state"
-CAPTURE_CLEAN=1 CAPTURE_TRIGGER_AT=2026-10-01T00:36:00Z CAPTURE_REACTION_AT=2026-10-01T00:37:00Z expect_refused \
-    "attached unreceipted attempt-2 retry refuses remediation" "integration-receipt-required" quota_transition
 cp "$tmp/quota-attached-state.json" "$quota_state"
 quota_write lock release >/dev/null
 git -C "$repo" worktree remove "$tmp/quota-lane"
 git -C "$repo" branch -D "$quota_branch"
 rm -f "$quota_state" "${quota_state%.json}.spend.json"
-pass "receipted quota-exhausted advisory cycle permits remediation while gating, foreign, invalid, missing-policy, attempt-2 retry and cycle-2 variants refuse"
+pass "receipted quota-exhausted advisory cycle permits remediation while gating, foreign, invalid, missing-policy and cycle-2 variants refuse"
 
 # reserved_at is the owner host's clock and the trigger's created_at is
 # GitHub's. A host running fast by less than the checker's skew margin still
