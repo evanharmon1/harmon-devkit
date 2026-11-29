@@ -73,7 +73,7 @@ carry)
     if [ ! -e "$DRIVER_STATE" ] || [ "$DRIVER_CASE" = invalid-state ]; then
         exec "$DRIVER_CHECKER" carry "$@"
     fi
-    case "$DRIVER_CASE" in carry | parent-carry | fresh | identity | c-lag-clears-carry) exit 0 ;; esac
+    case "$DRIVER_CASE" in carry | parent-carry | fresh | identity) exit 0 ;; esac
     exit 17 ;;
 reserve)
     [ "$DRIVER_CASE" != failed-reserve ] || exit 8
@@ -95,7 +95,7 @@ reserve)
     mkdir -p "$(dirname "$DRIVER_STATE")"
     printf '{"head":"%s","run_id":"run-test","attempt":%s,"phase":"reserved"}\n' "$DRIVER_HEAD" "$supplied_attempt" >"$DRIVER_STATE"
     if [ "$DRIVER_CASE" = moved-reserve ]; then touch "$DRIVER_LOG.moved"; fi
-    case "$DRIVER_CASE" in lagging-reserve | c-lag-fresh) touch "$DRIVER_LOG.synced" ;; esac ;;
+    case "$DRIVER_CASE" in lagging-reserve | c-lag-fresh | c-lag-prior-head) touch "$DRIVER_LOG.synced" ;; esac ;;
 check)
     supplied_actor=
     while [ "$#" -gt 0 ]; do
@@ -210,16 +210,10 @@ is_draft=true
 case "$DRIVER_CASE" in
 non-draft-carry | non-draft-new) is_draft=false ;;
 closed-carry) state=CLOSED ;;
-lagging-resumed | c-superseded | c-compare-unreadable | c-lag-persists-carry)
+lagging-resumed | c-superseded | c-compare-unreadable)
     head=9999999999999999999999999999999999999999
     ;;
-c-lag-clears-carry)
-    if [ ! -f "$DRIVER_LOG.lag-polled" ]; then
-        touch "$DRIVER_LOG.lag-polled"
-        head=9999999999999999999999999999999999999999
-    fi
-    ;;
-lagging-reserve | c-lag-fresh)
+lagging-reserve | c-lag-fresh | c-lag-prior-head)
     if [ ! -f "$DRIVER_LOG.synced" ]; then
         head=9999999999999999999999999999999999999999
     fi
@@ -255,7 +249,7 @@ STUB
     run_driver_case() {
         DRIVER_CASE=$1
         export DRIVER_CASE
-        rm -f "$DRIVER_STATE" "$DRIVER_LOG" "$DRIVER_LOG.reserved" "$DRIVER_LOG.moved" "$DRIVER_LOG.synced" "$DRIVER_LOG.lag-polled" "$DRIVER_LOG.caps" "$DRIVER_LOG.polled" "$DRIVER_LOG.hang" "$DRIVER_LOG.timeouts" "$DRIVER_LOG.parents"
+        rm -f "$DRIVER_STATE" "$DRIVER_LOG" "$DRIVER_LOG.reserved" "$DRIVER_LOG.moved" "$DRIVER_LOG.synced" "$DRIVER_LOG.caps" "$DRIVER_LOG.polled" "$DRIVER_LOG.hang" "$DRIVER_LOG.timeouts" "$DRIVER_LOG.parents"
         printf '%s\n' 1700000000 >"$DRIVER_CLOCK"
         cp "$driver_tmp/lock.json" "$common/dev-flow-v2/locks/slate-test.json"
         printf '%s\n' slate-test >"$common/dev-flow-v2/runs/run-test/owner-slate"
@@ -452,9 +446,8 @@ STUB
     assert_driver 124 $'trigger-timing\nci\nreserve\ncapture-reserve\ntrigger\ncheck'
     [ "$(tail -1 "$DRIVER_LOG.timeouts")" = 2 ] || exit 1
     # Pre-reservation hardening matrix (#1851): closed exit 14, non-draft refusal,
-    # head comparison (superseded/unreadable exit 2, bounded lag wait for prior-head
-    # carry clearing -> carry or persisting -> exit 18, resumed same-head lag under
-    # default carry -> assert_head exit 2, fresh/no-state lag -> reserve),
+    # head comparison (superseded/unreadable exit 2, proven predecessor lag delegating
+    # through carry -> reserve on new phases and assert_head exit 2 on resumed phases),
     # and codex-cloud finder budget clamping.
     hardening_table=(
         'non-draft-carry|5|5||carry|2|trigger-timing||PR is not an open draft'
@@ -462,8 +455,7 @@ STUB
         'non-draft-new|5|5||none|2|trigger-timing||PR is not an open draft'
         'c-superseded|5|5||carry|2|trigger-timing||rewritten or superseded'
         'c-compare-unreadable|5|5||carry|2|trigger-timing||ancestry to'
-        'c-lag-clears-carry|5|5||prior-head|0|trigger-timing,carry,capture-carry,check||'
-        'c-lag-persists-carry|5|5||prior-head|18|trigger-timing||nothing was reserved or posted'
+        'c-lag-prior-head|5|5||prior-head|0|trigger-timing,carry,ci,reserve,capture-reserve,trigger,check,capture-attach|5:5|'
         'c-lag-fresh|5|5|[{"id":"codex-cloud","carry":"fresh"}]|prior-head|0|trigger-timing,ci,reserve,capture-reserve,trigger,check,capture-attach|5:5|'
         'lagging-reserve|5|5||none|0|trigger-timing,ci,reserve,capture-reserve,trigger,check,capture-attach|5:5|'
         'lagging-resumed|5|5||attached|2|trigger-timing,carry||PR is not an open draft on the captured head'
