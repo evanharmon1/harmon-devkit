@@ -759,6 +759,20 @@ const cases = [
     receiptExit: 15,
     expectedDebts: 1,
   },
+  {
+    name: 'unpassed policy fails closed even when advisory policy.json sits on disk',
+    slug: 'greptile',
+    policy: buildPolicy({
+      finders: ['codex-cloud', 'greptile'],
+      finderEntries: [
+        '{ id = "codex-cloud", gates = true }',
+        '{ id = "greptile", gates = false, budget = 1 }',
+      ],
+    }),
+    omitPolicyArg: true,
+    receiptExit: 15,
+    expectedDebts: 1,
+  },
 ]
 
 for (const [index, tc] of cases.entries()) {
@@ -829,15 +843,99 @@ for (const [index, tc] of cases.entries()) {
     interventions,
     receipts,
   }
+  const policyArg = tc.omitPolicyArg ? undefined : tc.policy
   const entries = retainedAuthorities(record, { common, runId })
-  const debts = unreceiptedReviewReservations(record, entries, { recordDir: runRoot })
+  const debts = unreceiptedReviewReservations(record, entries, { recordDir: runRoot, policy: policyArg })
   const expectedDebtCount = tc.reserveAttempt === 2 ? 1 : tc.expectedDebts
   assert.equal(debts.length, expectedDebtCount, `${tc.name}: unexpected debt count`)
   if (tc.expectedDebts === 0) {
-    assert.doesNotThrow(() => assertRemediationReviewSettled(record, liveState, entries, { recordDir: runRoot }), tc.name)
+    assert.doesNotThrow(() => assertRemediationReviewSettled(record, liveState, entries, { recordDir: runRoot, policy: policyArg }), tc.name)
   } else {
-    assert.throws(() => assertRemediationReviewSettled(record, liveState, entries, { recordDir: runRoot }), /integration-receipt-required/, tc.name)
+    assert.throws(() => assertRemediationReviewSettled(record, liveState, entries, { recordDir: runRoot, policy: policyArg }), /integration-receipt-required/, tc.name)
   }
 }
 console.log('advisory quota-exhausted (exit 15) remediation debt discharge checks OK')
+NODE
+
+# Verify lib/integrator-review-authority.mjs loads and fails closed when lib/ is copied standalone without ../devflow-policy.mjs.
+standalone_dir="$tmp/standalone-lib"
+mkdir -p "$standalone_dir"
+cp -R "${asset_dir}/lib" "$standalone_dir/lib"
+STANDALONE_DIR="$standalone_dir" \
+    ADVISORY_POLICY_PATH="$tmp/quota-advisory/common/dev-flow-v2/runs/quota-case-0/policy.json" \
+    node --input-type=module <<'NODE'
+import assert from 'node:assert/strict'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+
+const standaloneDir = process.env.STANDALONE_DIR
+const advisoryPolicy = JSON.parse(readFileSync(process.env.ADVISORY_POLICY_PATH, 'utf8'))
+const {
+  assertRemediationReviewSettled,
+  digestBytes,
+  retainedAuthorities,
+  unreceiptedReviewReservations,
+} = await import(pathToFileURL(join(standaloneDir, 'lib', 'integrator-review-authority.mjs')).href)
+
+const runId = 'quota-standalone'
+const common = join(standaloneDir, 'common')
+const runRoot = join(common, 'dev-flow-v2', 'runs', runId)
+mkdirSync(join(runRoot, 'rulings'), { recursive: true })
+mkdirSync(join(runRoot, 'passes'), { recursive: true })
+
+const h1 = 'a'.repeat(40)
+const finder = { slug: 'greptile', actor_id: '165735046', clean_verdict: 'clean' }
+const reserve = {
+  schema: 1, kind: 'reserve', captured_at: '2026-01-01T00:00:00Z', previous_authority_digest: null,
+  snapshot: {
+    repo: 'example/repo', pr: 1, head: h1, phase: 'reserved',
+    trigger_comment_id: null, first_trigger_comment_id: null,
+    requested_at: null, timeout_min: 15, charged_cycles: 1, exempt_cycles: 0,
+    attempt: 1, run_id: runId, reserved_at: '2026-01-01T00:00:00Z', finder,
+  },
+}
+const reserveBytes = Buffer.from(`${JSON.stringify(reserve)}\n`)
+const reserveDigest = digestBytes(reserveBytes)
+writeFileSync(join(runRoot, 'rulings', reserveDigest), reserveBytes)
+
+const attachedState = {
+  ...reserve.snapshot, phase: 'attached', trigger_comment_id: '200', first_trigger_comment_id: '200',
+  requested_at: '2026-01-01T00:01:00Z', quota_exhausted_at: '2026-01-01T00:02:00Z',
+}
+const attach = {
+  schema: 1, kind: 'attach', captured_at: '2026-01-01T00:01:00Z',
+  previous_authority_digest: reserveDigest, snapshot: attachedState,
+}
+const attachBytes = Buffer.from(`${JSON.stringify(attach)}\n`)
+const attachDigest = digestBytes(attachBytes)
+writeFileSync(join(runRoot, 'rulings', attachDigest), attachBytes)
+
+writeFileSync(join(runRoot, 'passes', 'integration-r1-integrator.json'), JSON.stringify({
+  run: { run_id: runId }, role: 'integrator', status: 'completed', head: h1,
+  payload: {
+    verdict: 'escalate', codex_cycle: null,
+    finder_cycles: [{ finder: 'greptile', head: h1, cycle: 1, charged: 1, exempt: 0, attempt: 1, trigger_comment_id: '200', exit_code: 15 }],
+  },
+}))
+
+const record = {
+  run_id: runId,
+  pr_bindings: [{ number: 1, url: 'https://github.com/example/repo/pull/1' }],
+  interventions: [
+    { kind: 'other', note: `integration-review-authority v1 reserve sha256=${reserveDigest} [ruling dev-flow-v2/runs/${runId}/rulings/${reserveDigest} sha256=${reserveDigest}]` },
+    { kind: 'other', note: `integration-review-authority v1 attach sha256=${attachDigest} [ruling dev-flow-v2/runs/${runId}/rulings/${attachDigest} sha256=${attachDigest}]` },
+  ],
+  receipts: [{ kind: 'pass', file: 'integration-r1-integrator' }],
+}
+
+const entries = retainedAuthorities(record, { common, runId })
+const debts = unreceiptedReviewReservations(record, entries, { recordDir: runRoot, policy: advisoryPolicy })
+assert.equal(debts.length, 1, 'standalone lib/ without devflow-policy.mjs must fail closed to gating on exit 15')
+assert.throws(
+  () => assertRemediationReviewSettled(record, attachedState, entries, { recordDir: runRoot, policy: advisoryPolicy }),
+  /integration-receipt-required/,
+  'standalone lib/ without devflow-policy.mjs must reject exit 15 settlement',
+)
+console.log('standalone lib/ fail-closed load check OK')
 NODE

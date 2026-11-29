@@ -1354,6 +1354,14 @@ function remediationStatePaths({ runDir, commonDir, gitDir }, slug, repo, pr) {
   ])]
 }
 
+function validatedRunPolicy(runDir) {
+  try {
+    return validateResolvedPolicy(readJson(join(runDir, 'policy.json'), 'run policy'))
+  } catch {
+    return null
+  }
+}
+
 // Resolve the bound branch's worktree, including a cross-worktree conductor.
 // Caller-named files assert a supported live location, never a scratch snapshot.
 function requireRemediationReceipts(record, args, { common, root }) {
@@ -1382,8 +1390,9 @@ function requireRemediationReceipts(record, args, { common, root }) {
     const commonDir = stateRoot(lane).common
     const locations = { runDir, commonDir, gitDir }
     const entries = retainedAuthorities(record, { common, runId: record.run_id })
+    const policy = validatedRunPolicy(runDir)
     const retainedFinders = new Set()
-    const debts = unreceiptedReviewReservations(record, entries, { recordDir: runDir })
+    const debts = unreceiptedReviewReservations(record, entries, { recordDir: runDir, policy })
     for (const entry of entries) {
       const state = entry.authority.snapshot
       if (state.repo !== repo || state.pr !== pr) recover('retained review authority belongs to another PR binding')
@@ -1456,7 +1465,7 @@ function requireRemediationReceipts(record, args, { common, root }) {
         if (hasRunSpend && spend.charged + spend.exempt > state.charged_cycles + state.exempt_cycles) {
           recover(`${slug} current-run spend exceeds its matching live state's cumulative cycles`)
         }
-        assertRemediationReviewSettled(record, state, entries, { recordDir: runDir })
+        assertRemediationReviewSettled(record, state, entries, { recordDir: runDir, policy })
         if (canonicalJson(readJson(file, 'live finder state')) !== canonicalJson(state)) {
           recover(`${slug} checker state changed during the remediation check; retry on its current frontier`)
         }

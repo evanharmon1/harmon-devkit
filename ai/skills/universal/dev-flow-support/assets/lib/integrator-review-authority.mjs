@@ -11,9 +11,15 @@ import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import { join, normalize, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { validateResolvedPolicy } from '../devflow-policy.mjs'
 import { terminalReviewHistory } from './checker-cycle-history.mjs'
 import { classifyIntegrationFinders } from './integration-finder-requirements.mjs'
+
+let validateResolvedPolicy = null
+try {
+  ({ validateResolvedPolicy } = await import('../devflow-policy.mjs'))
+} catch {
+  // Standalone lib/ copies (without ../devflow-policy.mjs) stay loadable and fail closed.
+}
 
 export const AUTHORITY_NOTE_PREFIX = 'integration-review-authority v1'
 const SHA = /^[0-9a-f]{64}$/
@@ -675,24 +681,13 @@ export function assertTerminalReviewReceipted(record, state, { recordDir, catchU
   if (requireClean && !receipts.includes(true)) throw new Error(`integration-clean-receipt-required: ${label} has no admitted clean receipt; admit a clean replay receipt while this head is still current`)
 }
 
-function resolveRunPolicy(recordDir, policy) {
-  if (policy !== undefined) return policy
-  if (!recordDir) return null
+// Classify advisory vs gating strictly from a validated policy object passed by
+// the caller; missing, unavailable, or invalid policy fails closed to gating.
+function isAdvisoryFinder(record, finder, policy) {
+  if (!policy || typeof validateResolvedPolicy !== 'function') return false
   try {
-    return readJson(join(recordDir, 'policy.json'))
-  } catch {
-    return null
-  }
-}
-
-// Classify advisory vs gating strictly from the run's own validated policy
-// projection; missing, unreadable, or invalid policy fails closed to gating.
-function isAdvisoryFinder(record, finder, recordDir, policy) {
-  const resolved = resolveRunPolicy(recordDir, policy)
-  if (!resolved) return false
-  try {
-    validateResolvedPolicy(resolved)
-    return classifyIntegrationFinders(record, resolved, [finder]).classes[finder] === 'advisory'
+    validateResolvedPolicy(policy)
+    return classifyIntegrationFinders(record, policy, [finder]).classes[finder] === 'advisory'
   } catch {
     return false
   }
@@ -704,7 +699,7 @@ function isAdvisoryFinder(record, finder, recordDir, policy) {
 // answer (exit 15) is terminal and discharges remediation debt for that cycle.
 function remediationCycleReceipted(record, state, recordDir, policy) {
   const finder = state.finder?.slug ?? 'codex-cloud'
-  const allowedExits = isAdvisoryFinder(record, finder, recordDir, policy) ? [0, 10, 15] : [0, 10]
+  const allowedExits = isAdvisoryFinder(record, finder, policy) ? [0, 10, 15] : [0, 10]
   return terminalReviewHistory(record, recordDir).some((item) => item.head === state.head &&
     item.cycles.some((cycle) => cycle.finder === finder && cycle.head === state.head &&
       allowedExits.includes(cycle.exit_code) && cycle.cycle === state.charged_cycles + state.exempt_cycles &&
