@@ -633,6 +633,24 @@ sys.exit(subprocess.run([REAL, *args]).returncode)
         self.stub('copier', '#!/bin/sh\nmkdir "$3"\n')
         self.assertIn('lacks a valid config', self.run_audit(False).stderr)
 
+    def test_renovate_only_distinguishes_match_drift_and_unknown(self):
+        env = dict(self.env, PATH=str(self.bin) + os.pathsep + self.env['PATH'])
+        res = subprocess.run(['bash', str(verifier), '--renovate-only', str(self.root)],
+                             env=env, text=True, capture_output=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+        (self.root / 'renovate.json').write_text(json.dumps(dict(self.expected, schedule=['later'])))
+        res = subprocess.run(['bash', str(verifier), '--renovate-only', str(self.root)],
+                             env=env, text=True, capture_output=True)
+        self.assertEqual(res.returncode, 1, res.stderr)
+        self.assertIn('schedule', res.stderr)
+
+        (self.root / 'renovate.json').unlink()
+        (self.root / '.copier-answers.yml').write_text('project_name: demo\n')
+        res = subprocess.run(['bash', str(verifier), '--renovate-only', str(self.root)],
+                             env=env, text=True, capture_output=True)
+        self.assertEqual(res.returncode, 2, res.stderr)
+
 # Run the production advisory section with real go-task so its wrapper exit
 # semantics, target cwd, included tasks and diff output are part of the fixture.
 ruleset_scan = source.split('# ── 3r. Live ruleset drift', 1)[1]
