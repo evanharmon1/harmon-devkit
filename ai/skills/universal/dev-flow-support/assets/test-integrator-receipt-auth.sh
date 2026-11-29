@@ -615,17 +615,12 @@ console.log('legacy-terminal commit read projects the sha from a >1 MiB response
 NODE
 
 # #1940: a receipted quota-exhausted (exit 15) cycle discharges remediation
-# debt only when the run's validated policy classifies that finder as advisory.
+# debt only when the caller classifies that finder in its advisoryFinders set.
 AUTHORITY="$asset_dir/lib/integrator-review-authority.mjs" \
-    POLICY_MOD="$asset_dir/devflow-policy.mjs" \
-    POLICY_SOURCE="$asset_dir/../../../../../.devflow.toml" \
-    REGISTRY_SOURCE="$asset_dir/../../../../../agent-registry.json" \
-    REPO_ROOT="$asset_dir/../../../../.." \
     AUTH_QUOTA_DIR="$tmp/quota-advisory" \
     node --input-type=module <<'NODE'
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
@@ -635,142 +630,59 @@ const { assertRemediationReviewSettled, digestBytes, retainedAuthorities, unrece
 const h1 = 'a'.repeat(40)
 const common = join(process.env.AUTH_QUOTA_DIR, 'common')
 mkdirSync(common, { recursive: true })
-const baseToml = readFileSync(process.env.POLICY_SOURCE, 'utf8')
-
-function buildPolicy({ integrationCap = 5, finders, finderEntries }) {
-  const block = [
-    '[stage.integration]',
-    'review_trigger = "after-ci"',
-    `finders = ${JSON.stringify(finders)}`,
-    ...(finderEntries.length > 0 ? ['finder = [', ...finderEntries.map((entry) => `  ${entry},`), ']'] : []),
-  ].join('\n')
-  const stripped = baseToml
-    .replace(/(^\[rounds\.thorough\][\s\S]*?\bintegration[ \t]*=[ \t]*)[0-9]+/m, `$1${integrationCap}`)
-    .replace(/^\[stage\.integration\][\s\S]*?(?=\n\[|(?![\s\S]))/m, `${block}\n`)
-  const tomlPath = join(process.env.AUTH_QUOTA_DIR, 'policy.toml')
-  writeFileSync(tomlPath, stripped)
-  return JSON.parse(execFileSync(process.execPath, [
-    process.env.POLICY_MOD, 'resolve', '--policy', tomlPath,
-    '--registry', process.env.REGISTRY_SOURCE, '--taskfile-dir', process.env.REPO_ROOT,
-    '--rigor', 'thorough', '--json',
-  ], { encoding: 'utf8' }))
-}
 
 const cases = [
   {
-    name: 'advisory non-codex finder (gates=false) exit 15 is discharged once receipted',
+    name: 'advisory non-codex finder exit 15 is discharged once receipted',
     slug: 'greptile',
-    policy: buildPolicy({
-      finders: ['codex-cloud', 'greptile'],
-      finderEntries: [
-        '{ id = "codex-cloud", gates = true }',
-        '{ id = "greptile", gates = false, budget = 1 }',
-      ],
-    }),
+    advisoryFinders: new Set(['greptile']),
     receiptExit: 15,
     expectedDebts: 0,
   },
   {
-    name: 'advisory non-codex finder (budget=0) exit 15 is discharged once receipted',
-    slug: 'greptile',
-    policy: buildPolicy({
-      finders: ['codex-cloud', 'greptile'],
-      finderEntries: [
-        '{ id = "codex-cloud", gates = true }',
-        '{ id = "greptile", gates = false, budget = 0 }',
-      ],
-    }),
-    receiptExit: 15,
-    expectedDebts: 0,
-  },
-  {
-    name: 'advisory codex-cloud finder (gates=false) exit 15 is discharged once receipted',
+    name: 'advisory codex-cloud finder exit 15 is discharged once receipted',
     slug: 'codex-cloud',
-    policy: buildPolicy({
-      finders: ['codex-cloud'],
-      finderEntries: ['{ id = "codex-cloud", gates = false, budget = 1 }'],
-    }),
+    advisoryFinders: new Set(['codex-cloud']),
     receiptExit: 15,
     expectedDebts: 0,
   },
   {
-    name: 'cap-0 integration classifies finder advisory and discharges receipted exit 15',
+    name: 'gating finder stays a debt even when another finder is in advisoryFinders',
     slug: 'greptile',
-    policy: buildPolicy({
-      integrationCap: 0,
-      finders: ['codex-cloud', 'greptile'],
-      finderEntries: ['{ id = "codex-cloud", gates = true }', '{ id = "greptile", gates = true }'],
-    }),
-    receiptExit: 15,
-    expectedDebts: 0,
-  },
-  {
-    name: 'gating codex-cloud exit 15 remains an outstanding remediation debt',
-    slug: 'codex-cloud',
-    policy: buildPolicy({
-      finders: ['codex-cloud'],
-      finderEntries: ['{ id = "codex-cloud", gates = true }'],
-    }),
+    advisoryFinders: new Set(['codex-cloud']),
     receiptExit: 15,
     expectedDebts: 1,
+    reason: null,
   },
   {
-    name: 'gating non-codex exit 15 remains an outstanding remediation debt',
-    slug: 'greptile',
-    policy: buildPolicy({
-      finders: ['codex-cloud', 'greptile'],
-      finderEntries: ['{ id = "codex-cloud", gates = true }', '{ id = "greptile", gates = true }'],
-    }),
+    name: 'empty advisoryFinders treats every finder as gating and reports unavailable reason',
+    slug: 'codex-cloud',
+    advisoryFinders: new Set(),
     receiptExit: 15,
     expectedDebts: 1,
+    reason: 'foreign',
+  },
+  {
+    name: 'omitted advisoryFinders fails closed to gating on exit 15',
+    slug: 'greptile',
+    omitAdvisory: true,
+    receiptExit: 15,
+    expectedDebts: 1,
+    reason: 'missing',
   },
   {
     name: 'unreceipted advisory reservation remains an outstanding debt',
     slug: 'greptile',
-    policy: buildPolicy({
-      finders: ['codex-cloud', 'greptile'],
-      finderEntries: ['{ id = "codex-cloud", gates = true }', '{ id = "greptile", gates = false, budget = 1 }'],
-    }),
+    advisoryFinders: new Set(['greptile']),
     receiptExit: null,
     expectedDebts: 1,
   },
   {
     name: 'retry attempt-2 reservation stays unreceipted when only attempt 1 exited 15',
     slug: 'greptile',
-    policy: buildPolicy({
-      finders: ['codex-cloud', 'greptile'],
-      finderEntries: ['{ id = "codex-cloud", gates = true }', '{ id = "greptile", gates = false, budget = 1 }'],
-    }),
+    advisoryFinders: new Set(['greptile']),
     receiptExit: 15,
     reserveAttempt: 2,
-    expectedDebts: 1,
-  },
-  {
-    name: 'missing policy.json fails closed to gating on exit 15',
-    slug: 'greptile',
-    policy: null,
-    receiptExit: 15,
-    expectedDebts: 1,
-  },
-  {
-    name: 'tampered policy.json fails closed to gating on exit 15',
-    slug: 'greptile',
-    policy: { rounds: { integration: 5 }, stages: { integration: { finders: ['greptile'], finder: [{ id: 'greptile', gates: false }] } } },
-    receiptExit: 15,
-    expectedDebts: 1,
-  },
-  {
-    name: 'unpassed policy fails closed even when advisory policy.json sits on disk',
-    slug: 'greptile',
-    policy: buildPolicy({
-      finders: ['codex-cloud', 'greptile'],
-      finderEntries: [
-        '{ id = "codex-cloud", gates = true }',
-        '{ id = "greptile", gates = false, budget = 1 }',
-      ],
-    }),
-    omitPolicyArg: true,
-    receiptExit: 15,
     expectedDebts: 1,
   },
 ]
@@ -831,46 +743,53 @@ for (const [index, tc] of cases.entries()) {
     receipts.push({ kind: 'pass', file: 'integration-r1-integrator' })
   }
 
-  if (tc.policy !== null) {
-    writeFileSync(join(runRoot, 'policy.json'), JSON.stringify(tc.policy))
-  } else {
-    rmSync(join(runRoot, 'policy.json'), { force: true })
-  }
-
   const record = {
     run_id: runId,
     pr_bindings: [{ number: 1, url: 'https://github.com/example/repo/pull/1' }],
     interventions,
     receipts,
   }
-  const policyArg = tc.omitPolicyArg ? undefined : tc.policy
+  const options = {
+    recordDir: runRoot,
+    ...(tc.omitAdvisory ? {} : { advisoryFinders: tc.advisoryFinders }),
+    ...(tc.reason !== undefined ? { advisoryUnavailableReason: tc.reason } : {}),
+  }
   const entries = retainedAuthorities(record, { common, runId })
-  const debts = unreceiptedReviewReservations(record, entries, { recordDir: runRoot, policy: policyArg })
+  const debts = unreceiptedReviewReservations(record, entries, options)
   const expectedDebtCount = tc.reserveAttempt === 2 ? 1 : tc.expectedDebts
   assert.equal(debts.length, expectedDebtCount, `${tc.name}: unexpected debt count`)
   if (tc.expectedDebts === 0) {
-    assert.doesNotThrow(() => assertRemediationReviewSettled(record, liveState, entries, { recordDir: runRoot, policy: policyArg }), tc.name)
+    assert.doesNotThrow(() => assertRemediationReviewSettled(record, liveState, entries, options), tc.name)
   } else {
-    assert.throws(() => assertRemediationReviewSettled(record, liveState, entries, { recordDir: runRoot, policy: policyArg }), /integration-receipt-required/, tc.name)
+    assert.throws(
+      () => assertRemediationReviewSettled(record, liveState, entries, options),
+      (err) => {
+        assert.match(err.message, /integration-receipt-required/, tc.name)
+        if (tc.reason) {
+          assert.match(err.message, new RegExp(`every finder was treated as gating because the run policy is ${tc.reason}`), tc.name)
+        } else {
+          assert.doesNotMatch(err.message, /run policy is /, tc.name)
+        }
+        return true
+      },
+    )
   }
 }
 console.log('advisory quota-exhausted (exit 15) remediation debt discharge checks OK')
 NODE
 
-# Verify lib/integrator-review-authority.mjs loads and fails closed when lib/ is copied standalone without ../devflow-policy.mjs.
+# Verify lib/integrator-review-authority.mjs loads and behaves consistently when lib/ is copied standalone without ../devflow-policy.mjs.
 standalone_dir="$tmp/standalone-lib"
 mkdir -p "$standalone_dir"
 cp -R "${asset_dir}/lib" "$standalone_dir/lib"
 STANDALONE_DIR="$standalone_dir" \
-    ADVISORY_POLICY_PATH="$tmp/quota-advisory/common/dev-flow-v2/runs/quota-case-0/policy.json" \
     node --input-type=module <<'NODE'
 import assert from 'node:assert/strict'
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 const standaloneDir = process.env.STANDALONE_DIR
-const advisoryPolicy = JSON.parse(readFileSync(process.env.ADVISORY_POLICY_PATH, 'utf8'))
 const {
   assertRemediationReviewSettled,
   digestBytes,
@@ -930,12 +849,19 @@ const record = {
 }
 
 const entries = retainedAuthorities(record, { common, runId })
-const debts = unreceiptedReviewReservations(record, entries, { recordDir: runRoot, policy: advisoryPolicy })
-assert.equal(debts.length, 1, 'standalone lib/ without devflow-policy.mjs must fail closed to gating on exit 15')
+assert.equal(unreceiptedReviewReservations(record, entries, { recordDir: runRoot }).length, 1, 'standalone lib/ with omitted advisoryFinders stays gating')
 assert.throws(
-  () => assertRemediationReviewSettled(record, attachedState, entries, { recordDir: runRoot, policy: advisoryPolicy }),
+  () => assertRemediationReviewSettled(record, attachedState, entries, { recordDir: runRoot }),
   /integration-receipt-required/,
-  'standalone lib/ without devflow-policy.mjs must reject exit 15 settlement',
+  'standalone lib/ with omitted advisoryFinders rejects exit 15 settlement',
+)
+assert.equal(
+  unreceiptedReviewReservations(record, entries, { recordDir: runRoot, advisoryFinders: new Set(['greptile']) }).length,
+  0,
+  'standalone lib/ discharges exit 15 when caller supplies advisory slug',
+)
+assert.doesNotThrow(
+  () => assertRemediationReviewSettled(record, attachedState, entries, { recordDir: runRoot, advisoryFinders: new Set(['greptile']) }),
 )
 console.log('standalone lib/ fail-closed load check OK')
 NODE

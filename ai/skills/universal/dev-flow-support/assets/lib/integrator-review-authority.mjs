@@ -12,14 +12,6 @@ import { join, normalize, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { terminalReviewHistory } from './checker-cycle-history.mjs'
-import { classifyIntegrationFinders } from './integration-finder-requirements.mjs'
-
-let validateResolvedPolicy = null
-try {
-  ({ validateResolvedPolicy } = await import('../devflow-policy.mjs'))
-} catch {
-  // Standalone lib/ copies (without ../devflow-policy.mjs) stay loadable and fail closed.
-}
 
 export const AUTHORITY_NOTE_PREFIX = 'integration-review-authority v1'
 const SHA = /^[0-9a-f]{64}$/
@@ -681,25 +673,28 @@ export function assertTerminalReviewReceipted(record, state, { recordDir, catchU
   if (requireClean && !receipts.includes(true)) throw new Error(`integration-clean-receipt-required: ${label} has no admitted clean receipt; admit a clean replay receipt while this head is still current`)
 }
 
-// Classify advisory vs gating strictly from a validated policy object passed by
-// the caller; missing, unavailable, or invalid policy fails closed to gating.
-function isAdvisoryFinder(record, finder, policy) {
-  if (!policy || typeof validateResolvedPolicy !== 'function') return false
-  try {
-    validateResolvedPolicy(policy)
-    return classifyIntegrationFinders(record, policy, [finder]).classes[finder] === 'advisory'
-  } catch {
-    return false
-  }
+// An omitted or empty set means every finder is gating.
+function normalizeAdvisoryFinders(advisoryFinders) {
+  return advisoryFinders instanceof Set ? advisoryFinders : new Set()
+}
+
+const POLICY_UNAVAILABLE_REASONS = new Set(['missing', 'invalid', 'foreign'])
+
+// Short explanation attached to debt refusals when every finder was treated
+// as gating because the run's policy could not be trusted.
+export function advisoryPolicyUnavailableClause(reason) {
+  return POLICY_UNAVAILABLE_REASONS.has(reason)
+    ? `; every finder was treated as gating because the run policy is ${reason}`
+    : ''
 }
 
 // Cycle receipts are the durable completion evidence. A completed retry pays
 // the same cycle's earlier attempt; neither stale files nor a moved PR head
 // can turn that cycle back into a debt. An advisory finder's receipted quota
 // answer (exit 15) is terminal and discharges remediation debt for that cycle.
-function remediationCycleReceipted(record, state, recordDir, policy) {
+function remediationCycleReceipted(record, state, recordDir, advisoryFinders) {
   const finder = state.finder?.slug ?? 'codex-cloud'
-  const allowedExits = isAdvisoryFinder(record, finder, policy) ? [0, 10, 15] : [0, 10]
+  const allowedExits = normalizeAdvisoryFinders(advisoryFinders).has(finder) ? [0, 10, 15] : [0, 10]
   return terminalReviewHistory(record, recordDir).some((item) => item.head === state.head &&
     item.cycles.some((cycle) => cycle.finder === finder && cycle.head === state.head &&
       allowedExits.includes(cycle.exit_code) && cycle.cycle === state.charged_cycles + state.exempt_cycles &&
@@ -709,9 +704,9 @@ function remediationCycleReceipted(record, state, recordDir, policy) {
 
 // This inventory depends only on retained reservations and admitted receipts.
 // A candidate copy is never a way to select which debt the run owes.
-export function unreceiptedReviewReservations(record, entries, { recordDir, policy }) {
+export function unreceiptedReviewReservations(record, entries, { recordDir, advisoryFinders } = {}) {
   return entries.filter((entry) => entry.kind === 'reserve' &&
-    !remediationCycleReceipted(record, entry.authority.snapshot, recordDir, policy))
+    !remediationCycleReceipted(record, entry.authority.snapshot, recordDir, advisoryFinders))
 }
 
 // Release history is owner-managed checker evidence, not independent authority.
@@ -762,15 +757,17 @@ export function releasedReviewReservation(reserve, state, entries) {
 
 // Live candidates add only reservations the record has not yet captured. An
 // admitted receipt settles a retained cycle without polling a historical head.
-export function assertRemediationReviewSettled(record, state, entries, { recordDir, policy }) {
+export function assertRemediationReviewSettled(record, state, entries, { recordDir, advisoryFinders, advisoryUnavailableReason } = {}) {
   if (!validState(state) || state.run_id !== record.run_id) throw new Error('live checker state cannot be bound to this run')
   const reserves = entries.filter((entry) => entry.kind === 'reserve')
   if (reserves.some((entry) => releasedUnusedReviewReservation(entry, state, entries))) return
   if (!reserves.some((entry) => stable(reservationControls(entry.authority.snapshot)) === stable(reservationControls(state)))) {
     throw new Error('uncaptured reservation: live reservation has no retained reserve authority')
   }
-  if (remediationCycleReceipted(record, state, recordDir, policy)) return
-  throw new Error('integration-receipt-required: live checker state has no admitted terminal receipt; finish polling, capture the terminal attach, dispatch the integrator and run receipt before remediation')
+  const advisory = normalizeAdvisoryFinders(advisoryFinders)
+  if (remediationCycleReceipted(record, state, recordDir, advisory)) return
+  const clause = advisory.size === 0 ? advisoryPolicyUnavailableClause(advisoryUnavailableReason) : ''
+  throw new Error(`integration-receipt-required: live checker state has no admitted terminal receipt; finish polling, capture the terminal attach, dispatch the integrator and run receipt before remediation${clause}`)
 }
 
 // Small read-only CLI shared by the checker and catch-up helper. --record is
