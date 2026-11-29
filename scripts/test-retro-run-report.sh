@@ -820,6 +820,41 @@ for example in 'quoted line' 'mid-line prose'; do
         bad "$example caused an issue lookup" || ok "$example issue was not queried"
 done
 
+echo "==> paired same-body discovery: mid-sentence non-closing reference misses, own-line discovers (#2002)"
+for placement in mid-sentence own-line; do
+    d="$TMPROOT/paired-own-line-$placement"
+    mkdir -p "$d"
+    make_gh "$d"
+    body_prefix=$'Summary of the fix.\n\nImplemented the change before publication.'
+    body_ref="Refs #$ISSUE (non-closing: criteria pending)."
+    body_suffix=$'\n\nVerification: local tests.'
+    if [ "$placement" = mid-sentence ]; then
+        make_stats "$d/stats.mjs" 0
+        write_file "$d/body" "$body_prefix $body_ref$body_suffix"
+    else
+        ISSUE_NUMBER="$ISSUE" make_trajectory "$FIXTURES/further-along.json" "$d/trajectory.json"
+        make_stats "$d/stats.mjs" 0 "$d/trajectory.json"
+        write_file "$d/body" "$body_prefix"$'\n'"$body_ref$body_suffix"
+    fi
+    write_file "$d/c1" "no marker"
+    make_pr_json "$d/pr.json" "$d/body"
+    set_comments "$d/comments" "$PR" "$d/c1"
+    marker_file "$d/i1" run-index run-6001-further-along kickoff issue -
+    set_comments "$d/comments" "$ISSUE" "$d/i1"
+    GH_LOG="$d/gh.log" GH_PR_JSON="$d/pr.json" GH_COMMENTS_DIR="$d/comments" GH_USER_ID="$ACTOR" \
+        run_report "$d" --repo o/r --pr "$PR" --stats-script "$d/stats.mjs"
+    if [ "$placement" = mid-sentence ]; then
+        [ "$RC" -eq 10 ] && contains "$ERR" "no-run-record" &&
+            ok "paired body with mid-sentence Refs reports no-run-record (exit 10)" ||
+            bad "expected exit 10 no-run-record for mid-sentence Refs, got $RC: $ERR"
+    else
+        [ "$RC" -eq 0 ] && contains "$OUT" 'run `run-6001-further-along`' &&
+            contains "$OUT" "evidence marker on issue #$ISSUE (non-closing reference)" &&
+            ok "same body with own-line Refs discovers the run" ||
+            bad "expected own-line Refs discovery, got $RC: $ERR"
+    fi
+done
+
 echo "==> plus and ordered list markers qualify declaration lines"
 for list_marker in '+' '1.'; do
     d="$TMPROOT/declaration-list-${list_marker//./dot}"

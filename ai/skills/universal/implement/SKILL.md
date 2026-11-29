@@ -692,6 +692,11 @@ publishing.
   `Closes` hands GitHub permission to delete the issue from the backlog at
   merge — correct only when this PR finishes *every* acceptance criterion.
   Anything partial is `Refs`, and an umbrella issue is almost always `Refs`.
+  Put the delivery issue's reference on its own line in the PR body starting
+  with the keyword (`Closes #N`, or `Refs #N` for a non-closing reference)
+  optionally after a list marker, with no bold, label, or colon before or
+  between the keyword and the reference and never mid-sentence
+  (`retro/SKILL.md`).
   A `[HUMAN]` follow-up moved to its collector no longer holds the issue
   open.
 - Body says **what, why, and how it was verified** — name the gates you
