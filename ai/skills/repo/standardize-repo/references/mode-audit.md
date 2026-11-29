@@ -569,17 +569,17 @@ withheld even under `--show`:
   makes its contents safe to print.
 - **`SUSPECT`** — a **companion triage signal** emitted beside a gating `DRIFT`
   line for a regular, non-symlink, non-withheld shell script (`*.sh` or shell
-  shebang) whose working-tree copy defines **no shell function that the render
-  does not define** (`name()` and `function name` both count). Unlike
+  shebang) whose repo copy defines **no shell function that the render does not
+  define** (`name()` and `function name` both count). Unlike
   `OWNED`/`CO-OWNED`/`IGNORED`, `SUSPECT` is not an exemption—the underlying
   `DRIFT` still gates, and `SUSPECT` never changes `DRIFT` counts or exit codes.
   Treat it as a heuristic that over-reports on purpose so humans triage likely
   marker-less partial merges before dismissing `DRIFT` as customization.
-  Limits: inspects working-tree content only (staged-only content drift gets no
-  `SUSPECT`); matches functions line-by-line (a definition-shaped line inside a
-  here-document can suppress `SUSPECT`); does not cover non-shell files; and
-  counts any function missing from the render—including one the template removed
-  or renamed, not only repo-added ones—so that file is not flagged.
+  Limits: staged-only content drift gets no `SUSPECT`; matches functions
+  line-by-line (a definition-shaped line inside a here-document can suppress
+  `SUSPECT`); does not cover non-shell files; and counts any function missing
+  from the render—including one the template removed or renamed, not only
+  repo-added ones—so that file is not flagged.
 
 Symlinks are compared by **link target**, so the `CLAUDE.md` / `GEMINI.md` /
 `.github/copilot-instructions.md` aliases stay silent instead of restating one

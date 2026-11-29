@@ -49,15 +49,30 @@ Walk the [`mode-audit.md`](./mode-audit.md) drift classes too — `copier update
 refreshes templated files, but renames/moves and GitHub-side settings it cannot
 do. The GitHub-side half is not optional and not covered by any local gate: on a
 `project_management: github` repo it is §6 below, applied after the PR merges.
-Re-run `diff-template.sh`: every remaining `DRIFT` is usually described as an
-intentional local customization you can explain or a missed update, but there is
-a **third post-apply outcome**—a file can merge without conflict markers into an
-**internally incoherent state**, which is neither an intentional customization
-nor a missed update (for example, keeping new variable definitions from the
-target template alongside an old body that references removed identifiers, or
-dropping a helper function). In particular, a `DRIFT` on a file the repo
-*renamed* (e.g. `.yaml`) may be an update copier skipped, not a customization —
-confirm against the §2 renamed-files note before dismissing it.
+Re-run `diff-template.sh`: every remaining `DRIFT` should be an intentional local
+customization you can explain, not a missed update and not a file that merged
+without conflict markers into an internally incoherent state (for example,
+keeping new variable definitions from the target template alongside an old body
+that references removed identifiers, or dropping a helper function). In
+particular, a `DRIFT` on a file the repo *renamed* (e.g. `.yaml`) may be an
+update copier skipped, not a customization — confirm against the §2
+renamed-files note before dismissing it.
+An exit of 2 naming an unmerged index entry or an unreadable staged blob is not a
+clean result to wave through: the audit refused to judge a path whose next
+commit is undecided, so resolve the conflict (or repair the object store) and
+re-run it before handing off ([`mode-audit.md`](./mode-audit.md) explains each
+index state it reads).
+**`(uncurated …)` findings get the identical treatment**: the tag is a statement
+about the hand-maintained manifest, not a lower severity, so each one is still
+an explainable customization, a missed update, or a silently incoherent partial
+merge, and the ones nobody has ever looked at are exactly where a silently
+dropped template improvement hides.
+`OWNED`, `CO-OWNED`, and `IGNORED` lines need no such adjudication — they are
+expected to differ — but do check them for *absences*: a `CO-OWNED` or `OWNED`
+path that stopped being listed is a prompt to diff that file against its
+pre-update content, which is what distinguishes a real clobber from a template
+seed that merely caught up with the repo's copy (see the AGENTS.md note in §2
+above).
 
 **Triage `DRIFT` via `SUSPECT` before hand-adjudicating every entry.** In a repo
 with dozens of legitimate customizations, adjudicating every `DRIFT` entry by
@@ -69,12 +84,12 @@ count). Triage every `SUSPECT` entry against the target render before dismissing
 remaining `DRIFT` as customization; `SUSPECT` never changes `DRIFT` counts,
 gating behavior, or exit codes. Be explicit about its limits: it is a heuristic
 that over-reports on purpose (customizations editing only existing function
-bodies appear here too, which is the safe direction), reads only the
-working-tree copy (staged-only content drift gets no `SUSPECT`), matches
-functions line-by-line (definition-shaped lines inside here-documents can
-suppress `SUSPECT`), does not cover non-shell files, and skips any copy that
-defines a function missing from the render (whether newly added or retained
-after the template removed or renamed it).
+bodies appear here too, which is the safe direction), gives no `SUSPECT` for
+staged-only content drift, matches functions line-by-line (definition-shaped
+lines inside here-documents can suppress `SUSPECT`), does not cover non-shell
+files, and skips any copy that defines a function missing from the render
+(whether newly added or retained after the template removed or renamed it). A
+`DRIFT` entry with no `SUSPECT` line is not evidence of a coherent merge.
 
 **Do not treat `lint:shell` or `task verify` as proof of a coherent merge:**
 
@@ -88,21 +103,6 @@ after the template removed or renamed it).
   code path—for example, on `evanharmon-site` only `task test:devcontainer:permissions`
   caught the broken `init-env.sh` merge, and that target runs in `task ci`, not
   `task verify`.
-An exit of 2 naming an unmerged index entry or an unreadable staged blob is not a
-clean result to wave through: the audit refused to judge a path whose next
-commit is undecided, so resolve the conflict (or repair the object store) and
-re-run it before handing off ([`mode-audit.md`](./mode-audit.md) explains each
-index state it reads).
-**`(uncurated …)` findings get the identical treatment**: the tag is a statement
-about the hand-maintained manifest, not a lower severity, so each one is still
-either an explainable customization or a missed update, and the ones nobody has
-ever looked at are exactly where a silently dropped template improvement hides.
-`OWNED`, `CO-OWNED`, and `IGNORED` lines need no such adjudication — they are
-expected to differ — but do check them for *absences*: a `CO-OWNED` or `OWNED`
-path that stopped being listed is a prompt to diff that file against its
-pre-update content, which is what distinguishes a real clobber from a template
-seed that merely caught up with the repo's copy (see the AGENTS.md note in §2
-above).
 
 **Cross-check that same re-run against the persisted non-adoption report** —
 `git rev-parse --path-format=absolute --git-path
