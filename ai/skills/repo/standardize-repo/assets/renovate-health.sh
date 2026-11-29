@@ -2,7 +2,7 @@
 # Read-only Renovate health probe, emitted as one fleet-report reconcile row.
 set -euo pipefail
 asset_dir="$(cd "$(dirname "$0")" && pwd)"
-exec python3 -B - "$asset_dir" "$@" <<'PY'
+exec python3 -I -B - "$asset_dir" "$@" <<'PY'
 import argparse
 import json
 from pathlib import Path

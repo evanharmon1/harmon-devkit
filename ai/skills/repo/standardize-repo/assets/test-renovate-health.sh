@@ -57,6 +57,8 @@ if mode == "bad-shape":
     sys.exit(0)
 if mode == "empty-output":
     sys.exit(0)
+if mode == "repo-view" and args[:2] == ["repo", "view"]:
+    sys.exit(1)
 
 if args == ["repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"]:
     print("demo/app")
@@ -149,15 +151,18 @@ class RenovateHealthTests(unittest.TestCase):
     def set_issues(self, payload):
         self.issues_file.write_text(json.dumps(payload))
 
-    def run_probe(self, *extra_args, extra_env=None, repo="demo/app"):
-        cmd = [str(ASSETS / "renovate-health.sh"), "--checkout", str(self.checkout), "--gh", str(self.gh_path)]
+    def run_probe(self, *extra_args, extra_env=None, repo="demo/app", cwd=None, checkout_arg=None):
+        target = self.checkout if checkout_arg is None else checkout_arg
+        cmd = [str(ASSETS / "renovate-health.sh"), "--gh", str(self.gh_path)]
+        if target != "":
+            cmd.extend(["--checkout", str(target)])
         if repo is not None:
             cmd.extend(["--repo", repo])
         cmd.extend(extra_args)
         env = dict(self.env)
         if extra_env:
             env.update(extra_env)
-        result = subprocess.run(cmd, env=env, text=True, capture_output=True)
+        result = subprocess.run(cmd, env=env, cwd=cwd, text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         rows = json.loads(result.stdout)
         self.assertEqual(len(rows), 1)
@@ -198,6 +203,57 @@ class RenovateHealthTests(unittest.TestCase):
                 self.assertNotIn("task", row)
                 calls = [json.loads(line) for line in self.gh_log.read_text().splitlines()]
                 self.assertEqual(calls, [["api", "--method", "GET", "--paginate", "--slurp", "repos/demo/app/issues?state=open&per_page=100"]])
+
+    def test_repo_resolution_without_flag_and_cwd_isolation(self):
+        self.run_git(self.checkout, "init", "-q", "-b", "main")
+        self.addCleanup(shutil.rmtree, self.checkout / ".git", ignore_errors=True)
+        shadow = self.checkout / "json.py"
+        shadow_flag = self.root / "shadow-json-ran"
+
+        cases = [
+            ("scp-origin", "git@github.com:org-one/app-one.git", {}, False, False, "pass:",
+             [["api", "--method", "GET", "--paginate", "--slurp", "repos/org-one/app-one/issues?state=open&per_page=100"]]),
+            ("https-origin", "https://github.com/org-two/app-two.git", {}, False, False, "pass:",
+             [["api", "--method", "GET", "--paginate", "--slurp", "repos/org-two/app-two/issues?state=open&per_page=100"]]),
+            ("ssh-origin", "ssh://git@github.com/org-three/app-three.git", {}, False, False, "pass:",
+             [["api", "--method", "GET", "--paginate", "--slurp", "repos/org-three/app-three/issues?state=open&per_page=100"]]),
+            ("gh-repo-view-fallback", None, {}, False, False, "pass:",
+             [["repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"],
+              ["api", "--method", "GET", "--paginate", "--slurp", "repos/demo/app/issues?state=open&per_page=100"]]),
+            ("gh-repo-view-failure", None, {"TEST_GH_FAIL": "repo-view"}, False, False, "unknown: dashboard unknown",
+             [["repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"]]),
+            ("target-root-json-py-isolated", "git@github.com:org-four/app-four.git", {}, True, True, "pass:",
+             [["api", "--method", "GET", "--paginate", "--slurp", "repos/org-four/app-four/issues?state=open&per_page=100"]]),
+        ]
+        for name, remote_url, extra_env, from_target, write_shadow, prefix, expected_calls in cases:
+            with self.subTest(case=name):
+                self.gh_log.unlink(missing_ok=True)
+                shadow.unlink(missing_ok=True)
+                shadow_flag.unlink(missing_ok=True)
+                try:
+                    self.run_git(self.checkout, "remote", "remove", "origin")
+                except subprocess.CalledProcessError:
+                    pass
+                if remote_url is not None:
+                    self.run_git(self.checkout, "remote", "add", "origin", remote_url)
+                if write_shadow:
+                    shadow.write_text(
+                        f"import pathlib\npathlib.Path({str(shadow_flag)!r}).touch()\n"
+                        "raise RuntimeError('shadowed json.py executed')\n"
+                    )
+                try:
+                    row = self.run_probe(
+                        repo=None,
+                        extra_env=extra_env,
+                        cwd=self.checkout if from_target else None,
+                        checkout_arg="" if from_target else self.checkout,
+                    )
+                finally:
+                    shadow.unlink(missing_ok=True)
+                self.assertTrue(row["probe"].startswith(prefix), row["probe"])
+                self.assertFalse(shadow_flag.exists(), "target root json.py must not be imported")
+                calls = [json.loads(line) for line in self.gh_log.read_text().splitlines()]
+                self.assertEqual(calls, expected_calls)
 
     def test_absent_dashboard_and_drift_class_precedence(self):
         cases = [
@@ -376,6 +432,45 @@ class RenovateHealthTests(unittest.TestCase):
             env=env_no_local, text=True, capture_output=True, check=True,
         ).stdout)[0]
         self.assertTrue(parsed["probe"].startswith("unknown:"), parsed["probe"])
+
+        answers.write_text(f"_commit: {self.commit}\n_src_path: https://github.com/evanharmon1/harmon-init\nproject_name: demo\n")
+        env_no_local = {k: v for k, v in self.env.items() if k != "HARMON_INIT"}
+        config_unknown_cases = [
+            (
+                "unreachable-canonical-clone",
+                f"_commit: {self.commit}\n_src_path: https://github.com/evanharmon1/harmon-init\nproject_name: demo\n",
+                dict(
+                    env_no_local,
+                    GIT_CONFIG_COUNT="1",
+                    GIT_CONFIG_KEY_0="url.file:///nonexistent-canonical-harmon-init/.insteadOf",
+                    GIT_CONFIG_VALUE_0="https://github.com/evanharmon1/harmon-init",
+                ),
+                "cannot snapshot canonical harmon-init",
+            ),
+            (
+                "missing-harmon-init-dir",
+                f"_commit: {self.commit}\n_src_path: https://github.com/evanharmon1/harmon-init\nproject_name: demo\n",
+                dict(self.env, HARMON_INIT=str(self.root / "missing-harmon-init")),
+                "prepared HARMON_INIT checkout is missing",
+            ),
+            (
+                "unresolvable-template-ref",
+                "_commit: 0000000000000000000000000000000000000000\n_src_path: https://github.com/evanharmon1/harmon-init\nproject_name: demo\n",
+                self.env,
+                "cannot resolve recorded template ref to a commit",
+            ),
+        ]
+        for case_name, answers_text, case_env, expected_detail in config_unknown_cases:
+            with self.subTest(config_unknown=case_name):
+                answers.write_text(answers_text)
+                proc = subprocess.run(
+                    [str(ASSETS / "renovate-health.sh"), "--checkout", str(self.checkout), "--repo", "demo/app", "--gh", str(self.gh_path)],
+                    env=case_env, text=True, capture_output=True,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                parsed = json.loads(proc.stdout)[0]
+                self.assertTrue(parsed["probe"].startswith("unknown:"), parsed["probe"])
+                self.assertIn(expected_detail, parsed["probe"])
 
         answers.write_text(f"_commit: {self.commit}\n_src_path: https://github.com/evanharmon1/harmon-init\nproject_name: demo\n")
         self.assertTrue(self.run_probe(extra_env={"TEST_COPIER_FAIL": "1"})["probe"].startswith("unknown:"))

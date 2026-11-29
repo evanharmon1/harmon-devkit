@@ -228,6 +228,8 @@ row:
   missing config when a recorded baseline expects it) fails; unavailable tool,
   missing/unreadable `.copier-answers.yml` or `_commit`, unapproved tag
   baseline, non-canonical `_src_path`, or clone/render errors report `unknown`.
+  An invalid `renovate.json` reads as drift only when the comparison can run;
+  otherwise it reports `unknown`.
 
 `probe` starts with `unknown:` when either half is unknown, else `fail:` when
 either half fails, else `pass:` (saying `healthy` with action `none`). `class`
