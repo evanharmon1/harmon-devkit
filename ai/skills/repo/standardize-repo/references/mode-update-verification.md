@@ -93,11 +93,11 @@ files, and skips any copy that defines a function missing from the render
 
 **Do not treat `lint:shell` or `task verify` as proof of a coherent merge:**
 
-- **`shellcheck` does not catch this class.** Default `shellcheck` (and
-  `--severity=error`) is silent on a shell script with multiple references to an
-  undefined array (`${ALL_MANAGED_VARS[@]}` after `ALL_MANAGED_VARS` was
-  replaced), so a green `task lint:shell` is **not** evidence of a coherent
-  merge.
+- **`shellcheck` does not catch this class.** Default `shellcheck` is silent
+  for an undefined upper-case array such as `${ALL_MANAGED_VARS[@]}` (and a
+  lower-case name raises SC2154 only at warning severity), while
+  `--severity=error` is silent either way—so a green `task lint:shell` is
+  **not** evidence of a coherent merge.
 - **A green `task verify` is not evidence either.** A repo's fast local `verify`
   gate may omit the behavioural or integration test that exercises the broken
   code path—for example, on `evanharmon-site` only `task test:devcontainer:permissions`

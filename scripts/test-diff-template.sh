@@ -378,6 +378,7 @@ fi
 # Loop-driven regression table: case|path|expect_suspect(yes/no)|curated_sum|uncurated_sum
 partial_cases=(
     'incoherent_vars|scripts/env-init.sh|yes|0 DRIFT + 0 MODE across 1 curated files;|1 uncurated DRIFT + 0 uncurated MODE'
+    'dropped_fn_suspect|scripts/env-init.sh|yes|0 DRIFT + 0 MODE across 1 curated files;|1 uncurated DRIFT + 0 uncurated MODE'
     'curated_status_partial|scripts/status.sh|yes|1 DRIFT + 0 MODE across 1 curated files;|0 uncurated DRIFT + 0 uncurated MODE'
     'shebang_no_unique_fn|scripts/run-hook|yes|0 DRIFT + 0 MODE across 1 curated files;|1 uncurated DRIFT + 0 uncurated MODE'
     'repo_unique_fn_control|scripts/env-init.sh|no|0 DRIFT + 0 MODE across 1 curated files;|1 uncurated DRIFT + 0 uncurated MODE'
@@ -404,6 +405,19 @@ check_var() {
 }
 for var in "${ALL_MANAGED_VARS[@]}"; do
     check_var "$var"
+done
+SH
+        ;;
+    dropped_fn_suspect)
+        # Repo copy lost check_var from the render and defines no repo-unique
+        # function; pins one-sided comm -23 (symmetric comm -3 must not pass).
+        cat >"$partial_tgt/scripts/env-init.sh" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+EVICT_VARS=(TS_AUTHKEY GH_TOKEN)
+BASE_MANAGED_VARS=(GH_TOKEN)
+for var in "${BASE_MANAGED_VARS[@]}"; do
+    printf '%s\n' "$var"
 done
 SH
         ;;
