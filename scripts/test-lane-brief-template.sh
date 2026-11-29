@@ -1575,3 +1575,16 @@ for phrase in 'lane-status-<attempt_nonce>.json' 'lane-status.mjs set' \
     grep -Fq -- "$phrase" "$rendered_file" || fail "missing structured status contract: $phrase"
 done
 echo 'PASS: rendered brief requires structured lane status transitions'
+
+# harmon-devkit#2002: lane-brief.md PR requirements require the delivery issue reference on its own line starting with the keyword.
+lane_pr_requirements="$(awk '/^## PR requirements/{c=1} /^## Reporting protocol/{c=0} c' \
+    "$rendered_file" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+[ -n "$lane_pr_requirements" ] || fail "lane-brief has no PR requirements section"
+for required in \
+    "Put the delivery issue's reference on its own line in the PR body starting with the keyword (\`Closes #N\`, or \`Refs #N\` for a non-closing reference) optionally after a list marker, with no bold, label, or colon before or between the keyword and the reference and never mid-sentence"; do
+    case "$lane_pr_requirements" in
+    *"$required"*) ;;
+    *) fail "lane-brief PR requirements is missing: $required" ;;
+    esac
+done
+echo 'PASS: lane-brief PR requirements require own-line issue references'
