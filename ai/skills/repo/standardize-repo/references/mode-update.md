@@ -101,6 +101,10 @@ Follow [the complete verification procedure](./mode-update-verification.md#4-ver
 semantics as well as syntax.
 Walk audit-mode drift classes, compare the original worklist and persisted
 non-adoption report, and verify every observed row and reconciliation marker.
+Treat remaining `DRIFT` as three possible post-apply outcomes—an intentional
+customization, a missed update, or a marker-less partial merge into an internally
+incoherent state—and triage `SUSPECT` entries first per
+[verification §4](./mode-update-verification.md#4-verify-comprehensively).
 Check hook installation/shadowing, IaC tracked state/vars, and web Lighthouse
 requirements where applicable. Port older live-tool bootstrap tests before
 parallel verification; until then run those repo gates serially.
