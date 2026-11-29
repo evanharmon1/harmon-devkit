@@ -1126,6 +1126,42 @@ ROWS
             exit 1
         }
     done <"$rows"
+    # #2089: non-executable validators wrapped in Copier [% ... %] conditionals
+    # are classified like their unwrapped names, while non-validators and .jinja
+    # suffixes stay unclassified.
+    mkdir -p template/tests
+    printf '%s\n' '{}' >src/cond-target.json
+    git add src/cond-target.json
+    cat >"$rows" <<'ROWS'
+missing|template/scripts/[% if x %]validate-lib.mjs[% endif %]|import "src/cond-target.json"
+missing|template/tests/[% if web_astro %]a11y.spec.ts[% endif %]|import "src/cond-target.json"
+missing|template/scripts/[% if a %][% if b %]check-config.py[% endif %][% endif %]|open("src/cond-target.json")
+missing|template/scripts/[% if a % 2 %]lint-config.sh[% endif %]|source "src/cond-target.json"
+missing|template/scripts/[% if kind in ['a', 'b'] %]verify-list.mjs[% endif %]|import "src/cond-target.json"
+ignored|template/scripts/[% if x %]helper-lib.mjs[% endif %]|import "src/cond-target.json"
+ignored|template/scripts/[% if x %]validate-lib.mjs[% endif %].jinja|import "src/cond-target.json"
+ROWS
+    while IFS='|' read -r expect file content; do
+        printf '%s\n' "$content" >"$file"
+        git add "$file"
+    done <"$rows"
+    plan '["src/cond-target.json"]' '[]' 'conditional validator names'
+    if "$scanner" --check-plan plan.json >"$fixture/out" 2>&1; then
+        echo 'conditional validator consumers were missed' >&2
+        exit 1
+    fi
+    while IFS='|' read -r expect file _; do
+        if grep -Fq "missing: $file: path token naming src/cond-target.json" "$fixture/out"; then
+            got=missing
+        else
+            got=ignored
+        fi
+        [ "$got" = "$expect" ] || {
+            echo "conditional validator expected $expect, got $got: $file" >&2
+            cat "$fixture/out" >&2
+            exit 1
+        }
+    done <"$rows"
 )
 
 echo "lane fences: ok"

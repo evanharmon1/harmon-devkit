@@ -50,9 +50,11 @@ def matches(pattern, path):
         return ok and parts(pattern[1:], value[1:])
     return parts(pattern.split('/'), path.split('/'))
 
+copier_wrapper_re = re.compile(r'^(?:\[%(?:(?!%\]).)*%\])+|(?:\[%(?:(?!%\]).)*%\])+$')
+
 def classified(path):
     parts = path.split('/')
-    name = parts[-1]
+    name = copier_wrapper_re.sub('', parts[-1]) if '[%' in parts[-1] else parts[-1]
     stem, ext = os.path.splitext(name)
     if ext not in ('.sh', '.py', '.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '.rb', '.bats', '.awk'):
         return False
