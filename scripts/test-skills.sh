@@ -10471,5 +10471,16 @@ expect_ok "retro: documents asset-checkout recovery (#1722 challenge r1)" \
 
 expect_ok "orchestrate: dispatch preflight is packaged" test -f "$repo/ai/skills/universal/orchestrate/assets/dispatch-preflight.mjs"
 
+# #2002: implement/SKILL.md PR-open step requires the delivery issue reference on its own line.
+expect_ok "implement: PR-open step puts closing and non-closing issue references on their own line (#2002)" \
+    python3 - "$IMPL_MD" <<'PY2002'
+import pathlib, sys
+
+text = pathlib.Path(sys.argv[1]).read_text()
+pr_open = " ".join(text.split("## 8. Open the draft PR", 1)[1].split("## 9. Continue into the integration stage", 1)[0].split())
+assert "Write the delivery issue's reference (`Closes #N` or `Refs #N`) on its own line in the PR body" in pr_open, pr_open
+assert "never mid-sentence" in pr_open, pr_open
+PY2002
+
 echo "skills tooling tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1

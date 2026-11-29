@@ -382,7 +382,9 @@ ledger denominators. Stop at **{{deadline}}** with a blocker report.
 
 - Draft-first title: `{{pr-title}}`. Run the repository's release-title guard.
 - Use a closing keyword only after every criterion is verified and ticked;
-  otherwise use a non-closing reference and state what remains.
+  otherwise use a non-closing reference and state what remains. Write the
+  delivery issue's reference (closing or non-closing) on its own line in the PR
+  body (optionally after a list marker), never mid-sentence.
 - State every numbered orchestrator ruling and include the citation map that
   reconciles the brief with `AGENTS.md` § Readiness gate, § "Loop cap and
   exit", and § Stage Ledger.
