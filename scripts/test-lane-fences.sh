@@ -1137,6 +1137,7 @@ missing|template/scripts/[% if x %]validate-lib.mjs[% endif %]|import "src/cond-
 missing|template/tests/[% if web_astro %]a11y.spec.ts[% endif %]|import "src/cond-target.json"
 missing|template/scripts/[% if a %][% if b %]check-config.py[% endif %][% endif %]|open("src/cond-target.json")
 missing|template/scripts/[% if a % 2 %]lint-config.sh[% endif %]|source "src/cond-target.json"
+missing|template/scripts/[% if kind in ['a', 'b'] %]verify-list.mjs[% endif %]|import "src/cond-target.json"
 ignored|template/scripts/[% if x %]helper-lib.mjs[% endif %]|import "src/cond-target.json"
 ignored|template/scripts/[% if x %]validate-lib.mjs[% endif %].jinja|import "src/cond-target.json"
 ROWS
