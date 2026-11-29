@@ -14,6 +14,10 @@
 #                58 entries and no prose at all, so comparing content only within
 #                it left most of the render unchecked. A rendered path the repo
 #                HAD was skipped outright, however far it had diverged.
+#   • SUSPECT  — companion triage line alongside gating DRIFT for a regular,
+#                non-symlink, non-withheld shell script whose repo copy defines
+#                no shell function that the render does not define. Over-reports
+#                by design; never alters DRIFT counts, gating, or exit status.
 #   • MODE     — executable-bit differences, in the curated set and the sweep
 #                alike. Copier can preserve content while a manual copy silently
 #                drops `+x`, leaving a generated script present but unusable.
@@ -1996,9 +2000,48 @@ show_diff_body() {
     diff -u "$2" "$3" | sed 's/^/    /' || true
 }
 
+# Partial-merge heuristic (issue 417): a differing regular, non-withheld shell
+# script whose repo copy defines no shell function missing from the render is
+# more likely a partial merge than a customization. Over-reports safely.
+extract_shell_functions() {
+    awk '
+    /^[[:space:]]*#/ { next }
+    /^[[:space:]]*[A-Za-z_][A-Za-z0-9_]*[[:space:]]*\(\)/ {
+        n = $0; sub(/^[[:space:]]*/, "", n); sub(/[[:space:]]*\(\).*$/, "", n); print n; next
+    }
+    /^[[:space:]]*function[[:space:]]+[A-Za-z_][A-Za-z0-9_]*/ {
+        n = $0; sub(/^[[:space:]]*function[[:space:]]+/, "", n); sub(/[^A-Za-z0-9_].*$/, "", n); print n
+    }
+    ' "$1" | LC_ALL=C sort -u
+}
+
+partial_merge_suspect() {
+    pms_repo="$1"
+    pms_render="$2"
+    pms_display="$3"
+    pms_rel="$4"
+    [ -f "$pms_repo" ] && [ -f "$pms_render" ] && [ ! -L "$pms_repo" ] && [ ! -L "$pms_render" ] || return 1
+    is_ignore_pattern_match "$pms_display" "$pms_rel" && return 1
+    case "$pms_rel" in
+    *.sh) ;;
+    *)
+        pms_head="$(sed -n '1p' "$pms_render" 2>/dev/null || true)"
+        case "$pms_head" in
+        '#!'*/sh | '#!'*/sh' '* | '#!'*/bash | '#!'*/bash' '* | '#!'*/zsh | '#!'*/zsh' '* | \
+            '#!'*' 'sh | '#!'*' 'sh' '* | '#!'*' 'bash | '#!'*' 'bash' '* | '#!'*' 'zsh | '#!'*' 'zsh' '*) ;;
+        *) return 1 ;;
+        esac
+        ;;
+    esac
+    extract_shell_functions "$pms_repo" >"$workdir/pms.repo.fns"
+    extract_shell_functions "$pms_render" >"$workdir/pms.render.fns"
+    [ -z "$(LC_ALL=C comm -23 "$workdir/pms.repo.fns" "$workdir/pms.render.fns")" ]
+}
+
 drift=0
 checked=0
 drift_count=0
+suspect_count=0
 mode_count=0
 missing_count=0
 while IFS= read -r f; do
@@ -2102,6 +2145,10 @@ while IFS= read -r f; do
         fi
         drift=1
         drift_count=$((drift_count + 1))
+        if [ "$compare_structural" -eq 0 ] && partial_merge_suspect "$rv" "$render/$f" "$rv_display" "$f"; then
+            echo "SUSPECT  $rv_display  (differs with no repo-unique shell functions — triage before dismissing DRIFT as customization)"
+            suspect_count=$((suspect_count + 1))
+        fi
         # A structural mismatch has nothing readable to diff (and `diff -u` on a
         # dangling link just errors); the note above already says it all.
         if [ "$show" -eq 1 ] && [ "$compare_structural" -eq 0 ]; then
@@ -2500,6 +2547,10 @@ while IFS= read -r abs; do
         echo "DRIFT    $rv_display  ($drift_note)"
         drift=1
         uncurated_drift_count=$((uncurated_drift_count + 1))
+        if [ "$compare_structural" -eq 0 ] && partial_merge_suspect "$rv" "$render/$g" "$rv_display" "$g"; then
+            echo "SUSPECT  $rv_display  (differs with no repo-unique shell functions — triage before dismissing DRIFT as customization)"
+            suspect_count=$((suspect_count + 1))
+        fi
         # A structural mismatch has nothing readable to diff (and `diff -u` on a
         # dangling link just errors); the note above already says it all.
         if [ "$show" -eq 1 ] && [ "$compare_structural" -eq 0 ]; then
@@ -2535,6 +2586,9 @@ if [ "$drift" -ne 0 ]; then
     echo "  ${uncurated_drift_count} uncurated DRIFT + ${uncurated_mode_count} uncurated MODE, ${owned_count} OWNED, ${co_owned_count} CO-OWNED and"
     echo "  ${ignored_count} IGNORED from the whole-render sweep; ${missing_count} MISSING overall."
     echo "  ${compared} of ${rendered_total} rendered files compared."
+    if [ "$suspect_count" -gt 0 ]; then
+        echo "  ${suspect_count} SUSPECT (partial-merge heuristic — triage those shell scripts before dismissing DRIFT as customization)."
+    fi
     echo "  Findings above. For each, review the diff (\`diff-template.sh --show\`):"
     echo "  pull missed template improvements in with \`copier update\`, keep legit"
     echo "  local customizations. OWNED, CO-OWNED and IGNORED are informational — their"

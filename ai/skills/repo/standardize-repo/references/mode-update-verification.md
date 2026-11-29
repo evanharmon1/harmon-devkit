@@ -49,10 +49,42 @@ Walk the [`mode-audit.md`](./mode-audit.md) drift classes too — `copier update
 refreshes templated files, but renames/moves and GitHub-side settings it cannot
 do. The GitHub-side half is not optional and not covered by any local gate: on a
 `project_management: github` repo it is §6 below, applied after the PR merges.
-Re-run `diff-template.sh`: every remaining `DRIFT` should be an intentional local
-customization you can explain, not a missed update. In particular, a `DRIFT` on a
-file the repo *renamed* (e.g. `.yaml`) may be an update copier skipped, not a
-customization — confirm against the §2 renamed-files note before dismissing it.
+Re-run `diff-template.sh`: every remaining `DRIFT` is usually described as an
+intentional local customization you can explain or a missed update, but there is
+a **third post-apply outcome**—a file can merge without conflict markers into an
+**internally incoherent state**, which is neither an intentional customization
+nor a missed update (for example, keeping new variable definitions from the
+target template alongside an old body that references removed identifiers, or
+dropping a helper function). In particular, a `DRIFT` on a file the repo
+*renamed* (e.g. `.yaml`) may be an update copier skipped, not a customization —
+confirm against the §2 renamed-files note before dismissing it.
+
+**Triage `DRIFT` via `SUSPECT` before hand-adjudicating every entry.** In a repo
+with dozens of legitimate customizations, adjudicating every `DRIFT` entry by
+hand does not scale. `diff-template.sh` emits a companion **`SUSPECT`** line
+beside gating `DRIFT` entries for regular, non-symlink, non-withheld shell
+scripts (`*.sh` or a shell shebang) whose repo copy defines **no shell function
+that the render's copy does not define** (`name()` and `function name` both
+count). Triage every `SUSPECT` entry against the target render before dismissing
+remaining `DRIFT` as customization; `SUSPECT` never changes `DRIFT` counts,
+gating behavior, or exit codes. Be explicit about its limits: it is a heuristic
+that over-reports on purpose (customizations editing only existing function
+bodies appear here too, which is the safe direction), a partial merge in a file
+that also adds its own function is not flagged, and non-shell files are not
+covered.
+
+**Do not treat `lint:shell` or `task verify` as proof of a coherent merge:**
+
+- **`shellcheck` does not catch this class.** Default `shellcheck` (and
+  `--severity=error`) is silent on a shell script with multiple references to an
+  undefined array (`${ALL_MANAGED_VARS[@]}` after `ALL_MANAGED_VARS` was
+  replaced), so a green `task lint:shell` is **not** evidence of a coherent
+  merge.
+- **A green `task verify` is not evidence either.** A repo's fast local `verify`
+  gate may omit the behavioural or integration test that exercises the broken
+  code path—for example, on `evanharmon-site` only `task test:devcontainer:permissions`
+  caught the broken `init-env.sh` merge, and that target runs in `task ci`, not
+  `task verify`.
 An exit of 2 naming an unmerged index entry or an unreadable staged blob is not a
 clean result to wave through: the audit refused to judge a path whose next
 commit is undecided, so resolve the conflict (or repair the object store) and
