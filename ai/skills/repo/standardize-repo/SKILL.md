@@ -118,7 +118,8 @@ container; the maintainer runs the queued command after the wave's merges.
 
 Read [the report input and marker contract](references/fleet-report.md). The parent
 projects the run record and probe results into `run-report.json`, with optional
-reconcile and devcontainer arrays; absent probes render `not run`. Use
+reconcile (including `assets/renovate-health.sh` alongside
+`assets/reconcile-probe.sh`) and devcontainer arrays; absent probes render `not run`. Use
 `assets/devcontainer-probe.sh --repo OWNER/NAME --checkout PATH --head FULL_SHA
 --base DEFAULT_BRANCH` to obtain the per-repository rows; add `--merged-head
 FULL_SHA` after merge. The image row reports the devcontainer-build workflow-run

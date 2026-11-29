@@ -18,7 +18,8 @@ assets/verify-applied.sh --reconcile-output "$RECONCILE_ROWS" .
 
 Before running this block, set `RECONCILE_ROWS` to an absolute file path in
 your run scratch directory. The verifier calls `reconcile-probe.sh` once for
-the report rows and ruleset advisory. Keep the array for the final reconcile step.
+the report rows and ruleset advisory. Keep the array (alongside
+`assets/renovate-health.sh`) for the final reconcile step.
 
 Current harmon-init renders a hermetic `test:tasks`: fake `brew`, `npm`, and
 `curl` commands exercise bootstrap without installing or updating shared

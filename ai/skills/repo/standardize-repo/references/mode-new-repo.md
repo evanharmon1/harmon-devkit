@@ -509,14 +509,23 @@ companion reference:
 
 ## 7. Record the reconcile probe
 
-Once the target has a GitHub remote, record the `audit:github` and optional
-`audit:ruleset` results in `reconcile`. If no probe has run, or if the target's
-GitHub setup changed since the last probe, run the probe before recording its rows.
+Once the target has a GitHub remote, record the `audit:github`, optional
+`audit:ruleset`, and `renovate-health` results in `reconcile`. Set
+`RECONCILE_ROWS` and `RENOVATE_ROW` to absolute paths in the run scratch
+directory before running from the target with `SKILL_DIR` set to the absolute
+skill directory. If no probe has run, or if the target's GitHub setup changed
+since the last probe, run `reconcile-probe.sh` before recording its rows:
 
 ```bash
 "$SKILL_DIR/assets/reconcile-probe.sh" . > "$RECONCILE_ROWS"
 ```
 
-Run from the target with `SKILL_DIR` set to the absolute skill directory.
-A fleet lane makes no GitHub-side write in this step. Return the array to
+Always run `renovate-health.sh` unconditionally (even when reusing an earlier
+reconcile probe), and include its row in `reconcile`:
+
+```bash
+"$SKILL_DIR/assets/renovate-health.sh" --checkout . > "$RENOVATE_ROW"
+```
+
+A fleet lane makes no GitHub-side write in this step. Return the combined array to
 the parent as described in [Fleet reports](./fleet-report.md#reconcile-probe).

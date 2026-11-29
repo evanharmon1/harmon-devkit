@@ -59,9 +59,10 @@ work; silence is never an answer. Only the parent obtains maintainer rulings,
 updates the versioned decisions file, and re-briefs the lane with the new snapshot.
 Do not edit the decisions file or self-confirm an answer.
 
-Run the [reconcile probe](../references/fleet-report.md#reconcile-probe) in the
-target checkout using the mode's final reconcile step. Return the JSON array
-as `reconcile` to the parent. GitHub-side configuration writes run from the
+Run the [reconcile probe](../references/fleet-report.md#reconcile-probe) and
+[Renovate health probe](../references/fleet-report.md#renovate-health-probe) in
+the target checkout using the mode's final reconcile step, and combine their
+JSON arrays as `reconcile` to return to the parent. GitHub-side configuration writes run from the
 parent, serialized per owner after the default branch is proven at the
 selected release. Approval of a surface never delegates the write to a lane.
 For Copier,
