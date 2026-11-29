@@ -69,9 +69,12 @@ count). Triage every `SUSPECT` entry against the target render before dismissing
 remaining `DRIFT` as customization; `SUSPECT` never changes `DRIFT` counts,
 gating behavior, or exit codes. Be explicit about its limits: it is a heuristic
 that over-reports on purpose (customizations editing only existing function
-bodies appear here too, which is the safe direction), a partial merge in a file
-that also adds its own function is not flagged, and non-shell files are not
-covered.
+bodies appear here too, which is the safe direction), reads only the
+working-tree copy (staged-only content drift gets no `SUSPECT`), matches
+functions line-by-line (definition-shaped lines inside here-documents can
+suppress `SUSPECT`), does not cover non-shell files, and skips any copy that
+defines a function missing from the render (whether newly added or retained
+after the template removed or renamed it).
 
 **Do not treat `lint:shell` or `task verify` as proof of a coherent merge:**
 

@@ -15,9 +15,14 @@
 #                it left most of the render unchecked. A rendered path the repo
 #                HAD was skipped outright, however far it had diverged.
 #   • SUSPECT  — companion triage line alongside gating DRIFT for a regular,
-#                non-symlink, non-withheld shell script whose repo copy defines
-#                no shell function that the render does not define. Over-reports
-#                by design; never alters DRIFT counts, gating, or exit status.
+#                non-symlink, non-withheld shell script whose working-tree copy
+#                defines no shell function missing from the render. Over-reports
+#                on purpose; never alters DRIFT counts, gating, or exit status.
+#                Limits: checks working-tree only (staged-only content drift
+#                gets no SUSPECT), matches functions line-by-line (definition-
+#                shaped lines in here-documents can suppress it), skips
+#                non-shell files, and skips copies retaining a template-removed
+#                or renamed function (as well as repo-added ones).
 #   • MODE     — executable-bit differences, in the curated set and the sweep
 #                alike. Copier can preserve content while a manual copy silently
 #                drops `+x`, leaving a generated script present but unusable.
