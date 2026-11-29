@@ -64,9 +64,56 @@ const write = (op, apply) => {
   return value
 }
 if (a[0] === 'repo' && a[1] === 'view') out('https://github.com/example/repo')
+if (a[0] === 'label' && a[1] === 'list') {
+  out(['claim:gemini', 'needs-review', 'parked', 'merge-ready'].map((name) => ({ name })))
+}
+if (a[0] === 'issue' && a[1] === 'view') {
+  const fields = a.includes('--json') ? a[a.indexOf('--json') + 1] : ''
+  const payload = {
+    number: Number(a[2]),
+    state: 'OPEN',
+    assignees: d.issue_assignees || [],
+    labels: (d.issue_labels || []).map((name) => ({ name })),
+  }
+  if (fields === 'labels') out({ labels: payload.labels })
+  out(payload)
+}
+if ((a[0] === 'issue' || a[0] === 'pr') && a[1] === 'edit') {
+  const hasAdd = a.includes('--add-label')
+  const hasRemove = a.includes('--remove-label')
+  if (hasAdd || hasRemove) {
+    out(write(`${a[0]}-label`, () => {
+      const targetKey = a[0] === 'issue' ? 'issue_labels' : 'pr_labels'
+      const cur = new Set(a[0] === 'issue' ? (d.issue_labels || []) : (d.pr.labels || []).map((l) => l.name || l))
+      for (let i = 0; i < a.length; i++) {
+        if (a[i] === '--add-label') for (const x of a[i + 1].split(',').filter(Boolean)) cur.add(x)
+        if (a[i] === '--remove-label') for (const x of a[i + 1].split(',').filter(Boolean)) cur.delete(x)
+      }
+      if (a[0] === 'issue') d.issue_labels = [...cur]
+      else d.pr.labels = [...cur].map((name) => ({ name }))
+      return ''
+    }))
+  }
+}
+if (a[0] === 'pr' && a[1] === 'list') {
+  const headFilter = a.includes('--head') ? a[a.indexOf('--head') + 1] : null
+  const match = (!headFilter || headFilter === d.pr.headRefName)
+    ? [{ number: d.pr.number, url: d.pr.url, labels: (d.pr.labels || []).map((l) => typeof l === 'string' ? { name: l } : l) }]
+    : []
+  out(match)
+}
+if (a[0] === 'pr' && a[1] === 'ready') {
+  const isUndo = a.includes('--undo')
+  const op = isUndo ? 'ready-undo' : 'ready'
+  out(write(op, () => {
+    d.pr.isDraft = isUndo
+    if (!isUndo && process.env.STUB_GH_READY_MISMATCH) d.pr.headRefOid = process.env.STUB_GH_READY_MISMATCH
+    return ''
+  }))
+}
 if (a[0] === 'pr' && a[1] === 'view') {
   if (a.includes('baseRefOid') && a.includes('--jq')) out(d.asset_base)
-  const pr = JSON.stringify(d.pr)
+  const pr = JSON.stringify({ ...d.pr, labels: (d.pr.labels || []).map((l) => typeof l === 'string' ? { name: l } : l) })
   const fields = a[a.indexOf('--json') + 1]
   const landing = process.env.STUB_GH_INTERLEAVE
   if ((process.env.STUB_GH_FAIL || '').startsWith('after-publish:') && fields.includes('body')) { d.published = true; save() }
@@ -116,7 +163,10 @@ const path = endpoint.split('?')[0].replace(/^repos\/example\/repo\/?/, '')
 let m
 if ((m = /^issues\/comments\/([0-9]+)\/reactions$/.exec(path))) page((d.reactions || {})[m[1]] || [])
 if ((m = /^issues\/comments\/([0-9]+)$/.exec(path))) out(Object.values(d.comments).flat().find((comment) => String(comment.id) === m[1]) || die(1, 'HTTP 404'))
-if ((m = /^commits\/([0-9a-f]{40})$/.exec(path))) out({ sha: m[1], commit: { author: { date: d.now }, committer: { date: d.now } } })
+if ((m = /^commits\/([0-9a-f]{40})$/.exec(path))) {
+  const c = (d.commits || {})[m[1]]
+  out(c || { sha: m[1], commit: { author: { date: d.now }, committer: { date: d.now } } })
+}
 if (/^commits\/[0-9a-f]{40}\/check-suites$/.test(path)) page({ total_count: 0, check_suites: [] })
 if ((m = /^issues\/([0-9]+)\/comments$/.exec(path))) {
   if (a.includes('-F')) {
@@ -143,13 +193,47 @@ if (/^pulls\/[0-9]+$/.test(path) && d.published && (process.env.STUB_GH_FAIL || 
   }
   die(1, 'the read after the publish failed')
 }
+if ((m = /^pulls\/([0-9]+)\/update-branch$/.exec(path)) && a.includes('PUT')) {
+  const ubMode = process.env.STUB_UB_MODE || 'ok'
+  out(write('update-branch', () => {
+    if (ubMode === 'conflict') die(1, 'HTTP 422: Merge conflict')
+    if (ubMode === 'ruleset') die(1, 'HTTP 422: rule violation')
+    if (ubMode === 'stale') die(1, 'HTTP 422: expected_head_sha mismatch')
+    if (ubMode === 'fail') die(1, 'HTTP 500: internal error')
+    const expected = (a.find((arg) => arg.startsWith('expected_head_sha=')) || '').slice('expected_head_sha='.length)
+    if (expected && expected !== d.pr.headRefOid) die(1, `HTTP 422: expected_head_sha ${expected} != ${d.pr.headRefOid}`)
+    const nextSha = d.next_catchup_sha
+    if (nextSha) {
+      d.pr.headRefOid = nextSha
+      d.pr.baseRefOid = d.base_tip || d.pr.baseRefOid
+      d.behind_by = 0
+    }
+    return { sha: d.pr.headRefOid }
+  }))
+}
 if (/^pulls\/[0-9]+$/.test(path)) out({ number: d.pr.number, title: d.pr.title, body: d.pr.body, state: 'open', draft: d.pr.isDraft, head: { sha: d.pr.headRefOid, ref: d.pr.headRefName }, base: { sha: d.pr.baseRefOid, ref: d.pr.baseRefName }, user: { id: d.actor, login: d.login } })
 if (/^rules\/branches\//.test(path)) page([{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'build', integration_id: null }] } }])
 if (/^branches\/.*\/protection\/required_status_checks$/.test(path)) out({ contexts: [], checks: [] })
-if (/^commits\/[0-9a-f]+\/check-runs$/.test(path)) page({ total_count: 1, check_runs: [{ name: 'build', status: 'completed', conclusion: 'success' }] })
-if (/^actions\/runs$/.test(path)) page({ total_count: 0, workflow_runs: [] })
-if (/^git\/ref\/heads\//.test(path)) out({ object: { sha: d.pr.baseRefOid } })
-if (/^compare\//.test(path)) out({ behind_by: 0, ahead_by: 1, status: 'ahead', base_commit: { sha: d.pr.baseRefOid } })
+if ((m = /^commits\/([0-9a-f]+)\/check-runs$/.exec(path))) {
+  const runs = (d.check_runs_by_head && d.check_runs_by_head[m[1]]) || [{ name: 'build', status: 'completed', conclusion: 'success' }]
+  page({ total_count: runs.length, check_runs: runs })
+}
+if ((m = /^actions\/runs\/([0-9]+)$/.exec(path))) {
+  const all = Object.values(d.workflow_runs_by_head || {}).flat()
+  const run = all.find((r) => String(r.id) === m[1])
+  out(run || die(1, 'HTTP 404'))
+}
+if (/^actions\/runs$/.test(path)) {
+  const headSha = new URLSearchParams(endpoint.split('?')[1] || '').get('head_sha') || d.pr.headRefOid
+  const runs = (d.workflow_runs_by_head && d.workflow_runs_by_head[headSha]) || []
+  page({ total_count: runs.length, workflow_runs: runs })
+}
+if (/^git\/ref\/heads\//.test(path)) out({ object: { sha: d.base_tip || d.pr.baseRefOid } })
+if (/^compare\//.test(path)) {
+  const baseTip = d.base_tip || d.pr.baseRefOid
+  const behind = d.behind_by ?? 0
+  out({ behind_by: behind, ahead_by: 1, status: behind > 0 ? 'behind' : 'ahead', base_commit: { sha: baseTip } })
+}
 if (path === '') out({ default_branch: 'main' })
 if (path === 'commits' && endpoint.includes('path=agent-registry.json')) page([{ sha: d.pr.baseRefOid }])
 if (/^commits\/[0-9a-f]+\/pulls$/.test(path)) page([{ number: 1000, merged_at: '2026-01-01T00:00:00Z', base: { ref: 'main', repo: { full_name: 'example/repo' } } }])
@@ -246,7 +330,7 @@ const valid = join(source, 'ai/schemas/fixtures/result.integrator.schema/valid')
 
 let counter = 0
 function fixture({ policy = toml } = {}) {
-  const n = ++counter, repo = join(tmp, `repo${n}`), branch = `${n}-handoff`, PR = 700 + n, db = join(tmp, `github${n}.json`)
+  const n = ++counter, repo = join(tmp, `repo${n}`), remote = join(tmp, `remote${n}.git`), branch = `${n}-handoff`, PR = 700 + n, db = join(tmp, `github${n}.json`)
   mkdirSync(repo)
   const env = { ...baseEnv, HANDOFF_GH_DB: db }
   const sh = (cmd, argv, extra = {}) => execFileSync(cmd, argv, { cwd: repo, env: { ...env, ...extra }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
@@ -255,12 +339,16 @@ function fixture({ policy = toml } = {}) {
   writeFileSync(join(repo, '.devflow.toml'), policy)
   git(repo, 'add', '.'); git(repo, 'commit', '-qm', 'initial')
   const base = git(repo, 'rev-parse', 'HEAD')
+  git(repo, 'init', '--bare', '-q', remote)
+  git(repo, 'config', `url.file://${remote}.insteadOf`, 'https://github.com/example/repo')
   git(repo, 'remote', 'add', 'origin', 'https://github.com/example/repo')
+  git(repo, 'push', '-q', 'origin', 'main')
   git(repo, 'update-ref', 'refs/remotes/origin/main', base)
   git(repo, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main')
   git(repo, 'switch', '-qc', branch)
   writeFileSync(join(repo, 'change.txt'), 'change\n')
   git(repo, 'add', '.'); git(repo, 'commit', '-qm', 'feat: fixture')
+  git(repo, 'push', '-q', 'origin', branch)
   const head = git(repo, 'rev-parse', 'HEAD')
   const policyFile = join(tmp, `policy${n}.json`)
   const resolved = spawnSync(process.execPath, [join(support, 'devflow-policy.mjs'), 'resolve', '--policy', '.devflow.toml', '--registry', 'agent-registry.json', '--json', '--rigor', 'thorough'], { cwd: repo, env, encoding: 'utf8' })
@@ -275,7 +363,7 @@ function fixture({ policy = toml } = {}) {
   for (const stage of ['implement', 'verify', 'security', 'integration']) write('transition', '--stage', stage, '--exit', 'fixture done')
   write('bind-pr', '--number', String(PR), '--url', `https://github.com/example/repo/pull/${PR}`)
   put(db, { actor: ACTOR, login: 'solo-writer', next_id: 100, now: '2026-01-01T00:00:00Z', comments: {}, asset_base: toolHead, registry: Buffer.from(JSON.stringify(registry)).toString('base64'),
-    pr: { number: PR, url: `https://github.com/example/repo/pull/${PR}`, title: 'feat: fixture', state: 'OPEN', isDraft: true, headRefOid: head, body: `Refs #${n}\n`,
+    pr: { number: PR, url: `https://github.com/example/repo/pull/${PR}`, title: 'feat: fixture', state: 'OPEN', isDraft: true, isCrossRepository: false, headRefOid: head, body: `Refs #${n}\n`,
       reviewDecision: 'REVIEW_REQUIRED', mergeStateStatus: 'BLOCKED', headRefName: branch, baseRefName: 'main', baseRefOid: base, closingIssuesReferences: [] } })
   const github = () => read(db)
   const edit = (fn) => { const d = github(); fn(d); writeFileSync(db, JSON.stringify(d)) }
@@ -302,12 +390,12 @@ function fixture({ policy = toml } = {}) {
     return file
   }
   const driverArgs = (resultFile, extra = [], stubs = {}, { as = slate, ownerToken = token, timeout } = {}) => [
-    'bash', [command, '--repo', 'example/repo', '--pr', String(PR), '--slate', as, '--session', 'fixture', '--run-id', runId, '--result', resultFile, '--actor-id', String(ACTOR), ...extra],
+    'bash', [command, '--repo', 'example/repo', '--pr', String(PR), '--slate', as, '--session', 'fixture', '--run-id', runId, ...(resultFile ? ['--result', resultFile, '--actor-id', String(ACTOR)] : []), ...extra],
     { cwd: repo, env: { ...env, RUN_RECORD_OWNER_TOKEN: ownerToken, ...stubs }, encoding: 'utf8', timeout, killSignal: 'SIGKILL' },
   ]
   const drive = (resultFile, extra, stubs, options) => {
-    const captured = git(repo, 'rev-parse', branch)
     const r = spawnSync(...driverArgs(resultFile, extra, stubs, options))
+    const captured = git(repo, 'rev-parse', branch)
     if (r.stdout.trim()) {
       const outcome = JSON.parse(r.stdout)
       assert.deepEqual([outcome.run, outcome.head], [{ run_id: runId, generation: 1 }, captured], 'outcome binds the run, generation and captured head')
@@ -320,15 +408,16 @@ function fixture({ policy = toml } = {}) {
     return r
   }
   const record = () => read(join(dir, 'run.json'))
+  const writeCount = (op) => existsSync(`${db}.writes`) ? readFileSync(`${db}.writes`, 'utf8').split('\n').filter((item) => item === op).length : 0
   // What a restart must never duplicate or lose.
   const effects = () => ({
     receipts: record().receipts.filter((receipt) => receipt.kind === 'pass').length,
     adjudications: existsSync(join(dir, 'adjudications')) ? readdirSync(join(dir, 'adjudications')).length : 0,
     comments: (github().comments[n] ?? []).length,
     markers: record().evidence_comments.length,
-    edits: existsSync(`${db}.writes`) ? readFileSync(`${db}.writes`, 'utf8').split('\n').filter((op) => op === 'edit').length : 0,
+    edits: writeCount('edit'),
   })
-  return { n, repo, dir, head, base, PR, runId, env, sh, write, github, edit, calls, activity, result, adjudication, driverArgs, drive, record, effects }
+  return { n, repo, remote, branch, dir, head, base, PR, runId, slate, token, env, sh, write, github, edit, calls, activity, result, adjudication, driverArgs, drive, record, effects, writeCount }
 }
 const expect = (r, code, outcome, label) => {
   assert.equal(r.status, code, `${label}: ${r.stdout}${r.stderr}`)
@@ -1313,4 +1402,242 @@ console.log('PASS: a hand-written section and an invalid record stop before the 
 const usage = spawnSync('bash', [command], { encoding: 'utf8' })
 assert.equal(usage.status, 2); assert.equal(usage.stdout, ''); assert.match(usage.stderr, /usage: /)
 console.log('PASS: usage errors exit 2 without an outcome')
+
+// ---------------------------------------------------------------------------
+// #1921: readiness, server-side catch-up, carry and promotion via promote.sh
+// ---------------------------------------------------------------------------
+const shipToml = readFileSync(join(source, '.devflow.toml'), 'utf8').replace(
+  /finder = \[[\s\S]*?\n\]/,
+  'finder = [\n  { id = "codex-cloud", trigger = "@codex review", completion = { kind = "comment", actor_id = 199175422, body = "Reviewed commit:" }, gates = true, carry = "identity" },\n]'
+)
+const setupCodexClean = (fx, { policy = shipToml, touch = 'other.txt', content = 'base\n' } = {}) => {
+  const stateFile = join(git(fx.repo, 'rev-parse', '--path-format=absolute', '--git-common-dir'), 'integrate-codex/example/repo', `${fx.PR}.json`)
+  mkdirSync(join(stateFile, '..'), { recursive: true })
+  const codex = { id: 199175422, login: 'chatgpt-codex-connector[bot]', type: 'Bot' }
+  const now = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z')
+  fx.edit((d) => { d.users = { [codex.login]: codex } })
+  fx.sh('bash', [checker, 'reserve', '--state', stateFile, '--repo', 'example/repo', '--pr', String(fx.PR), '--head', fx.head, '--attempt', '1', '--run-id', fx.runId, '--timeout-min', '10', '--finder', 'codex-cloud'])
+  fx.write('integration-review-capture', '--state', stateFile, '--authority-kind', 'reserve')
+  fx.edit((d) => { d.comments[fx.PR] = [{ id: 200, body: '@codex review', issue_url: `https://api.github.com/repos/example/repo/issues/${fx.PR}`, created_at: now, updated_at: now, user: { id: ACTOR, login: 'solo-writer', type: 'User' } }] })
+  fx.sh('bash', [checker, 'attach', '--state', stateFile, '--trigger-id', '200'])
+  fx.edit((d) => { d.reactions = { 200: [{ id: 901, content: '+1', created_at: now, user: codex }] } })
+  fx.write('integration-review-capture', '--state', stateFile, '--authority-kind', 'attach')
+  const checkOut = fx.sh('bash', [checker, 'check', '--state', stateFile, '--run-id', fx.runId, '--repo-dir', fx.repo, '--actor-id', String(ACTOR), '--timeout-min', '10'])
+  assert.match(checkOut, /"status":"clean"/)
+  return { stateFile, codex, now, touch, content }
+}
+const addBehindCatchup = (fx, { touch = 'other.txt', content = 'base update\n', extraCommitFile, extraCommitContent } = {}) => {
+  git(fx.repo, 'switch', '-q', 'main')
+  writeFileSync(join(fx.repo, touch), content)
+  git(fx.repo, 'add', '.'); git(fx.repo, 'commit', '-qm', `chore: base update ${touch}`)
+  const baseTip = git(fx.repo, 'rev-parse', 'HEAD')
+  git(fx.repo, 'push', '-q', 'origin', 'main')
+  git(fx.repo, 'update-ref', 'refs/remotes/origin/main', baseTip)
+  // Build the exact server merge commit in a scratch clone and push it to bare origin
+  // as update-branch would, without advancing the lane branch yet.
+  const scratchClone = join(tmp, `ub-clone-${fx.n}-${++counter}`)
+  git(tmp, 'clone', '-q', `file://${fx.remote}`, scratchClone)
+  identify(scratchClone)
+  git(scratchClone, 'switch', '-q', fx.branch)
+  if (extraCommitFile) {
+    git(scratchClone, 'merge', '--no-ff', '--no-commit', '-q', baseTip)
+    writeFileSync(join(scratchClone, extraCommitFile), extraCommitContent)
+    git(scratchClone, 'add', extraCommitFile)
+    git(scratchClone, 'commit', '-qm', `Merge branch 'main' into ${fx.branch}`)
+  } else {
+    git(scratchClone, 'merge', '--no-ff', '-qm', `Merge branch 'main' into ${fx.branch}`, baseTip)
+  }
+  const catchupSha = git(scratchClone, 'rev-parse', 'HEAD')
+  git(scratchClone, 'push', '-q', 'origin', fx.branch)
+  git(fx.repo, 'switch', '-q', fx.branch)
+  fx.edit((d) => {
+    d.behind_by = 1
+    d.base_tip = baseTip
+    d.next_catchup_sha = catchupSha
+    d.commits = d.commits || {}
+    d.commits[catchupSha] = {
+      sha: catchupSha,
+      parents: [{ sha: fx.head }, { sha: baseTip }],
+      commit: { committer: { name: 'GitHub', email: 'noreply@github.com', date: d.now }, author: { date: d.now }, verification: { verified: true } },
+    }
+    d.workflow_runs_by_head = d.workflow_runs_by_head || {}
+    d.workflow_runs_by_head[catchupSha] = [{
+      id: 9001, workflow_id: 101, name: 'build', status: 'completed', conclusion: 'success', event: 'push',
+      head_sha: catchupSha, run_number: 1, created_at: d.now, run_started_at: d.now, pull_requests: [],
+    }]
+  })
+  return { baseTip, catchupSha }
+}
+
+// 4. Original reviewed head: readiness-gate -> promote.sh -> exit 20 (handoff-complete),
+// plus Ruling 3 check and AC1 head-mismatch refusal.
+{
+  const p0 = fixture()
+  const clean0 = p0.result('collection-clean-stable-head')
+  // Ruling 3: omitting --result when integration_cap == 0 is refused before gating/promoting.
+  expect(p0.drive(null, ['--promote']), 2, 'terminal-blocker', 'omitting --result at integration cap 0 is refused')
+  assert.deepEqual(p0.effects(), NONE)
+
+  const promoted0 = expect(p0.drive(clean0, ['--promote']), 20, 'handoff-complete', 'original reviewed head promotes via promote.sh')
+  assert.deepEqual(promoted0.outcome.next_action, { kind: 'handoff', destination: 'orchestrator' })
+  assert.ok(refs(promoted0, 'exit-code').includes('promote.sh:0'), 'outcome cites promote.sh:0')
+  assert.equal(p0.github().pr.isDraft, false)
+  assert.ok((p0.github().pr.labels || []).some((l) => (l.name || l) === 'merge-ready'), 'merge-ready label applied')
+  assert.equal(p0.record().outcome, 'ready-for-review')
+  assert.equal(p0.writeCount('ready'), 1)
+
+  // Re-running --promote on an already-promoted recorded head runs promote.sh -> exit 12 -> progress (Ruling 5).
+  const audit0 = expect(p0.drive(clean0, ['--promote']), 0, 'progress', 'already-promoted head returns progress for audit, never handoff-complete')
+  assert.ok(refs(audit0, 'exit-code').includes('promote.sh:12'))
+  assert.equal(p0.writeCount('ready'), 1, 'no second ready mutation')
+}
+{
+  // AC1: driver refuses a readiness-gate result whose head disagrees with the captured head.
+  const pm = fixture()
+  const cleanM = pm.result('collection-clean-stable-head')
+  const gateBin = join(tmp, 'mismatch-gate-bin')
+  mkdirSync(gateBin, { recursive: true })
+  writeFileSync(join(gateBin, 'bash'), `#!/bin/sh
+if [ "$1" = "${join(integrate, 'readiness-gate.sh')}" ] && [ "$2" = check ]; then
+  echo '{"status":"pass","condition":"ready","head":"${'b'.repeat(40)}","fingerprint":"fp"}'
+  exit 0
+fi
+exec "${realBash}" "$@"
+`, { mode: 0o755 })
+  const resM = expect(pm.drive(cleanM, ['--promote'], { PATH: `${gateBin}:${pm.env.PATH}` }), 14, 'terminal-blocker', 'readiness-gate head mismatch stops stale without promote.sh')
+  assert.equal(pm.writeCount('ready'), 0)
+  assert.match(resM.outcome.next_action.reason, /head/)
+}
+console.log('PASS: original reviewed head promotes via promote.sh (exit 20), Ruling 3 and AC1 head check hold')
+
+// 5. Behind queue head: byte-identical catch-up -> fresh CI -> carry -> re-gate -> promote.sh -> exit 20.
+{
+  const b = fixture({ policy: shipToml })
+  const { stateFile } = setupCodexClean(b)
+  b.sh(process.execPath, [writer, 'checker-cycle-receipt', '--owner-token', b.token, '--slate', b.slate, '--session', 'fixture', '--run-id', b.runId, '--state', stateFile, '--repo-dir', b.repo])
+  const { catchupSha } = addBehindCatchup(b, { touch: 'other.txt', content: 'unrelated base change\n' })
+  const carried = expect(b.drive(null, ['--promote', '--codex-state', stateFile, '--codex-repo-dir', b.repo, '--wait-seconds', '10', '--interval-seconds', '1']), 20, 'handoff-complete', 'byte-identical catch-up carries and promotes')
+  assert.equal(carried.outcome.head, catchupSha, 'outcome head matches caught-up head')
+  assert.equal(b.writeCount('update-branch'), 1)
+  assert.equal(b.writeCount('ready'), 1)
+  assert.equal(b.record().outcome, 'ready-for-review')
+  assert.equal(b.record().promotion.head, catchupSha)
+  assert.equal(b.record().stage_transitions.filter((t) => t.stage === 'integration').length, 1, 'server-side catch-up spends no remediation loop')
+  assert.equal(read(stateFile).carry.attests_head, catchupSha, 'carry recorded on checker state')
+  assert.ok(b.record().interventions.some((i) => i.note.includes('integration-review-authority v1 carry ')), 'carry authority captured in run.json')
+}
+console.log('PASS: behind queue head with byte-identical diff catches up, waits CI, carries verdict, re-gates and promotes')
+
+// 6. Behind queue head: non-identical catch-up (carry exits 17) and carry=fresh owe a cycle, never promote.
+for (const [label, policyText, opts] of [
+  ['non-identical diff (carry exits 17)', shipToml, { touch: 'other.txt', content: 'disjoint base update\n', extraCommitFile: 'merge-drift.txt', extraCommitContent: 'introduced during merge\n' }],
+  ['carry=fresh policy', shipToml.replace('carry = "identity"', 'carry = "fresh"'), { touch: 'other.txt', content: 'disjoint change\n' }],
+]) {
+  const c = fixture({ policy: policyText })
+  const { stateFile } = setupCodexClean(c, { policy: policyText })
+  c.sh(process.execPath, [writer, 'checker-cycle-receipt', '--owner-token', c.token, '--slate', c.slate, '--session', 'fixture', '--run-id', c.runId, '--state', stateFile, '--repo-dir', c.repo])
+  addBehindCatchup(c, opts)
+  const resC = expect(c.drive(null, ['--promote', '--codex-state', stateFile, '--codex-repo-dir', c.repo, '--wait-seconds', '10', '--interval-seconds', '1']), 0, 'progress', `${label}: returns progress`)
+  assert.equal(c.writeCount('ready'), 0, `${label}: never calls promote.sh`)
+  assert.equal(c.writeCount('update-branch'), 1)
+  assert.match(resC.outcome.detail, /cycle/i)
+}
+console.log('PASS: non-identical catch-up (carry 17) and carry=fresh owe a cycle and never call promote.sh')
+
+// 7. Ruling 1 & Ruling 2: never request a catch-up twice; foreign/unreadable state stops blocked.
+{
+  // Ruling 1: configured PR-side finder state with a foreign run_id (or unreadable) stops blocked without update-branch.
+  const rf = fixture()
+  const r1Clean = rf.result('collection-clean-stable-head')
+  addBehindCatchup(rf)
+  const foreignState = join(rf.dir, 'claude-review.json')
+  writeFileSync(foreignState, JSON.stringify({ run_id: 'run-999-other', repo: 'example/repo', pr: rf.PR }))
+  expect(rf.drive(r1Clean, ['--promote', '--wait-seconds', '10', '--interval-seconds', '1']), 2, 'terminal-blocker', 'foreign finder run_id stops blocked before update-branch')
+  assert.equal(rf.writeCount('update-branch'), 0, 'update-branch not called when configured PR-side finder state belongs to foreign run')
+  rmSync(foreignState)
+  const corruptDir = join(git(rf.repo, 'rev-parse', '--path-format=absolute', '--git-common-dir'), 'integrate-claude/example/repo')
+  mkdirSync(corruptDir, { recursive: true })
+  const corruptState = join(corruptDir, `${rf.PR}.json`)
+  writeFileSync(corruptState, '{not valid json')
+  expect(rf.drive(r1Clean, ['--promote', '--wait-seconds', '10', '--interval-seconds', '1']), 2, 'terminal-blocker', 'unreadable finder state stops blocked before update-branch')
+  assert.equal(rf.writeCount('update-branch'), 0, 'update-branch not called when finder state is unreadable')
+
+  const r2 = fixture({ policy: shipToml })
+  const { stateFile } = setupCodexClean(r2)
+  r2.sh(process.execPath, [writer, 'checker-cycle-receipt', '--owner-token', r2.token, '--slate', r2.slate, '--session', 'fixture', '--run-id', r2.runId, '--state', stateFile, '--repo-dir', r2.repo])
+  addBehindCatchup(r2)
+  const ubCalls = () => r2.calls().filter((line) => line.includes('update-branch')).length
+  // First attempt: update-branch fails (indeterminate) after recording request.
+  expect(r2.drive(null, ['--promote', '--codex-state', stateFile, '--codex-repo-dir', r2.repo, '--wait-seconds', '10', '--interval-seconds', '1'], { STUB_UB_MODE: 'fail' }), 2, 'terminal-blocker', 'update-branch failure stops blocked')
+  assert.equal(ubCalls(), 1)
+  // Resume with head unmoved: stops blocked without calling update-branch again.
+  expect(r2.drive(null, ['--promote', '--codex-state', stateFile, '--codex-repo-dir', r2.repo, '--wait-seconds', '10', '--interval-seconds', '1']), 2, 'terminal-blocker', 'resume with unmoved head stops blocked without second catch-up')
+  assert.equal(ubCalls(), 1, 'update-branch never requested twice when head unmoved')
+  // Resume with head moved externally: stops stale without calling update-branch again.
+  r2.edit((d) => { d.pr.headRefOid = 'c'.repeat(40) })
+  expect(r2.drive(null, ['--promote', '--codex-state', stateFile, '--codex-repo-dir', r2.repo, '--wait-seconds', '10', '--interval-seconds', '1']), 14, 'terminal-blocker', 'resume with moved head stops stale without second catch-up')
+  assert.equal(ubCalls(), 1, 'update-branch never requested twice when head moved')
+}
+console.log('PASS: Ruling 2 catch-up request guard never requests update-branch twice on unmoved or moved head')
+
+// 8. Interruptions before and after the ready mutation + promote.sh exit-code mapping (AC3 & AC4).
+{
+  // Pre-ready refusal (claim:gemini on issue -> promote.sh exit 16 -> terminal-blocker, PR stays draft; then fixed -> exit 20).
+  const pre = fixture()
+  const preClean = pre.result('collection-clean-stable-head')
+  pre.edit((d) => { d.issue_labels = ['claim:gemini'] })
+  expect(pre.drive(preClean, ['--promote']), 13, 'terminal-blocker', 'pre-ready label blocker keeps PR draft')
+  assert.equal(pre.github().pr.isDraft, true)
+  assert.equal(pre.writeCount('ready'), 0)
+  pre.edit((d) => { d.issue_labels = [] })
+  expect(pre.drive(preClean, ['--promote']), 20, 'handoff-complete', 'restart after pre-ready blocker promotes')
+
+  // Post-ready failures: exit 14 (undo failed) and exit 15 (ready failed/undone) and exit 17 (unrecorded non-draft) never report handoff-complete.
+  const p15 = fixture()
+  const p15Clean = p15.result('collection-clean-stable-head')
+  expect(p15.drive(p15Clean, ['--promote'], { STUB_GH_FAIL: 'after:ready' }), 14, 'terminal-blocker', 'after:ready failure -> promote.sh 15 -> drive-handoff 14 (never handoff-complete)')
+  assert.equal(p15.github().pr.isDraft, true, 'promote.sh undid ready on exit 15')
+
+  const p14 = fixture()
+  const p14Clean = p14.result('collection-clean-stable-head')
+  p14.edit((d) => { d.pr.isDraft = true })
+  // Make gh pr ready succeed, post-ready read fail (via STUB_GH_READY_MISMATCH) AND undo fail -> promote.sh 14!
+  expect(p14.drive(p14Clean, ['--promote'], { STUB_GH_READY_MISMATCH: 'd'.repeat(40), STUB_GH_FAIL: 'before:ready-undo' }), 14, 'terminal-blocker', 'undo failure -> promote.sh 14 -> drive-handoff 14 (never handoff-complete)')
+
+  const p17 = fixture()
+  const p17Clean = p17.result('collection-clean-stable-head')
+  expect(p17.drive(p17Clean), 0, 'progress', 'render body first')
+  p17.edit((d) => { d.pr.isDraft = false })
+  const r17 = expect(p17.drive(p17Clean, ['--promote']), 13, 'terminal-blocker', 'unrecorded non-draft -> promote.sh 17 -> terminal-blocker')
+  assert.ok(refs(r17, 'exit-code').includes('promote.sh:17'))
+
+  // Loop-driven table mapping every promote.sh exit code (0, 10..17) through stage-outcome contract.
+  const stubPromoteBin = join(tmp, 'stub-promote-bin')
+  mkdirSync(stubPromoteBin, { recursive: true })
+  writeFileSync(join(stubPromoteBin, 'bash'), `#!/bin/sh
+if [ "$1" = "${join(integrate, 'promote.sh')}" ]; then
+  exit "\${STUB_PROMOTE_EXIT}"
+fi
+exec "${realBash}" "$@"
+`, { mode: 0o755 })
+  const pt = fixture()
+  const ptClean = pt.result('collection-clean-stable-head')
+  expect(pt.drive(ptClean), 0, 'progress', 'setup rendered body for promote exit table')
+  for (const [pCode, expectedCode, expectedOutcome, expectedKind] of [
+    [0, 20, 'handoff-complete', 'handoff'],
+    [10, 13, 'terminal-blocker', 'stop'],
+    [11, 2, 'terminal-blocker', 'stop'],
+    [12, 0, 'progress', 'continue'],
+    [13, 14, 'terminal-blocker', 'stop'],
+    [14, 14, 'terminal-blocker', 'stop'],
+    [15, 14, 'terminal-blocker', 'stop'],
+    [16, 13, 'terminal-blocker', 'stop'],
+    [17, 13, 'terminal-blocker', 'stop'],
+  ]) {
+    const res = expect(pt.drive(ptClean, ['--promote'], { PATH: `${stubPromoteBin}:${pt.env.PATH}`, STUB_PROMOTE_EXIT: String(pCode) }), expectedCode, expectedOutcome, `promote.sh exit ${pCode}`)
+    assert.equal(res.outcome.next_action.kind, expectedKind, `promote.sh exit ${pCode}: next_action.kind`)
+    assert.ok(refs(res, 'exit-code').includes(`promote.sh:${pCode}`), `promote.sh exit ${pCode}: evidence cites promote.sh:${pCode}`)
+  }
+}
+console.log('PASS: interruptions before/after ready and every promote.sh exit code (0, 10..17) map cleanly through stage-outcome')
 JS

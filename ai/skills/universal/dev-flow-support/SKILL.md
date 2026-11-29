@@ -545,13 +545,20 @@ could not be published or verified.
 
 `integrate/assets/drive-handoff.sh` is mapped there too. It drives the owner
 half of an integrator pass: validate the bounded result, retain it, record a
-supplied adjudication, publish the round's evidence and render the PR body.
-Exit 0 continues integration once all of those are current, and only for a
-complete collection. Exit 10 requests judgment because the retained result's
-findings have no recorded adjudication; the outcome's evidence names each
-finding.
+supplied adjudication, publish the round's evidence and render the PR body;
+with `--promote`, it also evaluates `readiness-gate.sh`, catches a behind draft
+up through `update-branch.sh` (with fresh CI via `settle-wait.sh checks` and
+eligible Codex verdict carry via `check-codex-cloud-review.sh carry`), and
+promotes only through `promote.sh`.
+Exit 0 continues integration once those writes are current (or, under
+`--promote`, when a catch-up needs a new review cycle or integrator pass, or
+`promote.sh` exit 12 asks for a fresh `promoted` audit). Exit 20 reports
+`handoff-complete` only when `promote.sh` exits 0. Exit 10 requests judgment
+because the retained result's findings have no recorded adjudication; the
+outcome's evidence names each finding.
 Exits 11 and 12 carry the integrator result's own `wait` and `retry` actions
-unchanged. A command timeout also exits 12, with the driver's own retry key
+unchanged (or `ci-pending` under `--promote` when CI wait expires). A command
+timeout also exits 12, with the driver's own retry key
 (`drive-handoff.sh:12`) and the timed-out command in the detail. If a helper
 leaves a stale lock, the detail names it and explains how to recover. A timeout
 stops the command's process group. Before the run and head bind, a command

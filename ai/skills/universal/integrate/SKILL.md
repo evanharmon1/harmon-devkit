@@ -1501,18 +1501,24 @@ timing (§2's first bullet), then begin the checks watch. Leave Project fields u
 
   For the owner half that follows a returned integrator result,
   `assets/drive-handoff.sh` composes the receipt, a supplied adjudication, the
-  round's evidence publication and the PR-body render in one resumable command:
+  round's evidence publication and the PR-body render in one resumable command;
+  with `--promote`, it also runs `readiness-gate.sh`, server-side catch-up via
+  `update-branch.sh` (with fresh CI and checker `carry` when eligible), and
+  promotion through `promote.sh` (exiting `20` for `handoff-complete` only on
+  `promote.sh` exit `0`):
 
   ```sh
   "$skill_dir/assets/drive-handoff.sh" --repo OWNER/REPO --pr N --slate SLATE \
-    --session SESSION --owner-token TOKEN --run-id RUN --result RESULT.json \
-    --actor-id ACTOR [--adjudication ADJUDICATION.json] \
+    --session SESSION --owner-token TOKEN --run-id RUN [--result RESULT.json \
+    --actor-id ACTOR] [--adjudication ADJUDICATION.json] \
     [--codex-state STATE.json --codex-repo-dir /path/to/target-clone] \
+    [--promote] [--allow-edited-root ID]... [--wait-seconds N] [--interval-seconds N] \
     [--command-timeout-ms N]
   ```
 
   Pass `--codex-state` and `--codex-repo-dir` together whenever the result
-  carries a Codex cycle; the receipt authenticates the cycle against them.
+  carries a Codex cycle (or when `--promote` runs the checker-only path); the
+  receipt authenticates the cycle against them.
   A stop after the run and its head are bound prints one stage outcome. A
   stop before binding or an interrupted driver prints none. The header lists
   the exits and the signals the driver forwards. When the driver dies,
@@ -1522,7 +1528,9 @@ timing (§2's first bullet), then begin the checks watch. Leave Project fields u
   A write already in flight can still land. A watchdog killed during a
   command's launch, or killed together with the driver, can leave that
   command's group running.
-  The command never writes an adjudication, replies, promotes, or attests readiness.
+  Without `--promote`, the command never writes an adjudication, replies,
+  promotes, or attests readiness; even with `--promote`, it never writes an
+  adjudication or replies in threads, and promotes only through `promote.sh`.
 
   Capture `reserve` immediately. After broker `attach`, the integrator polls
   first. On a terminal clean/findings result, first-window exit 12, final exit
