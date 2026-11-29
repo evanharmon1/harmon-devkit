@@ -613,3 +613,231 @@ for (const [name, expected, error] of [
 }
 console.log('legacy-terminal commit read projects the sha from a >1 MiB response and fails closed on a mismatched sha')
 NODE
+
+# #1940: a receipted quota-exhausted (exit 15) cycle discharges remediation
+# debt only when the run's validated policy classifies that finder as advisory.
+AUTHORITY="$asset_dir/lib/integrator-review-authority.mjs" \
+    POLICY_MOD="$asset_dir/devflow-policy.mjs" \
+    POLICY_SOURCE="$asset_dir/../../../../../.devflow.toml" \
+    REGISTRY_SOURCE="$asset_dir/../../../../../agent-registry.json" \
+    REPO_ROOT="$asset_dir/../../../../.." \
+    AUTH_QUOTA_DIR="$tmp/quota-advisory" \
+    node --input-type=module <<'NODE'
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+
+const { assertRemediationReviewSettled, digestBytes, retainedAuthorities, unreceiptedReviewReservations } =
+  await import(pathToFileURL(process.env.AUTHORITY).href)
+
+const h1 = 'a'.repeat(40)
+const common = join(process.env.AUTH_QUOTA_DIR, 'common')
+mkdirSync(common, { recursive: true })
+const baseToml = readFileSync(process.env.POLICY_SOURCE, 'utf8')
+
+function buildPolicy({ integrationCap = 5, finders, finderEntries }) {
+  const block = [
+    '[stage.integration]',
+    'review_trigger = "after-ci"',
+    `finders = ${JSON.stringify(finders)}`,
+    ...(finderEntries.length > 0 ? ['finder = [', ...finderEntries.map((entry) => `  ${entry},`), ']'] : []),
+  ].join('\n')
+  const stripped = baseToml
+    .replace(/(^\[rounds\.thorough\][\s\S]*?\bintegration[ \t]*=[ \t]*)[0-9]+/m, `$1${integrationCap}`)
+    .replace(/^\[stage\.integration\][\s\S]*?(?=\n\[|(?![\s\S]))/m, `${block}\n`)
+  const tomlPath = join(process.env.AUTH_QUOTA_DIR, 'policy.toml')
+  writeFileSync(tomlPath, stripped)
+  return JSON.parse(execFileSync(process.execPath, [
+    process.env.POLICY_MOD, 'resolve', '--policy', tomlPath,
+    '--registry', process.env.REGISTRY_SOURCE, '--taskfile-dir', process.env.REPO_ROOT,
+    '--rigor', 'thorough', '--json',
+  ], { encoding: 'utf8' }))
+}
+
+const cases = [
+  {
+    name: 'advisory non-codex finder (gates=false) exit 15 is discharged once receipted',
+    slug: 'greptile',
+    policy: buildPolicy({
+      finders: ['codex-cloud', 'greptile'],
+      finderEntries: [
+        '{ id = "codex-cloud", gates = true }',
+        '{ id = "greptile", gates = false, budget = 1 }',
+      ],
+    }),
+    receiptExit: 15,
+    expectedDebts: 0,
+  },
+  {
+    name: 'advisory non-codex finder (budget=0) exit 15 is discharged once receipted',
+    slug: 'greptile',
+    policy: buildPolicy({
+      finders: ['codex-cloud', 'greptile'],
+      finderEntries: [
+        '{ id = "codex-cloud", gates = true }',
+        '{ id = "greptile", gates = false, budget = 0 }',
+      ],
+    }),
+    receiptExit: 15,
+    expectedDebts: 0,
+  },
+  {
+    name: 'advisory codex-cloud finder (gates=false) exit 15 is discharged once receipted',
+    slug: 'codex-cloud',
+    policy: buildPolicy({
+      finders: ['codex-cloud'],
+      finderEntries: ['{ id = "codex-cloud", gates = false, budget = 1 }'],
+    }),
+    receiptExit: 15,
+    expectedDebts: 0,
+  },
+  {
+    name: 'cap-0 integration classifies finder advisory and discharges receipted exit 15',
+    slug: 'greptile',
+    policy: buildPolicy({
+      integrationCap: 0,
+      finders: ['codex-cloud', 'greptile'],
+      finderEntries: ['{ id = "codex-cloud", gates = true }', '{ id = "greptile", gates = true }'],
+    }),
+    receiptExit: 15,
+    expectedDebts: 0,
+  },
+  {
+    name: 'gating codex-cloud exit 15 remains an outstanding remediation debt',
+    slug: 'codex-cloud',
+    policy: buildPolicy({
+      finders: ['codex-cloud'],
+      finderEntries: ['{ id = "codex-cloud", gates = true }'],
+    }),
+    receiptExit: 15,
+    expectedDebts: 1,
+  },
+  {
+    name: 'gating non-codex exit 15 remains an outstanding remediation debt',
+    slug: 'greptile',
+    policy: buildPolicy({
+      finders: ['codex-cloud', 'greptile'],
+      finderEntries: ['{ id = "codex-cloud", gates = true }', '{ id = "greptile", gates = true }'],
+    }),
+    receiptExit: 15,
+    expectedDebts: 1,
+  },
+  {
+    name: 'unreceipted advisory reservation remains an outstanding debt',
+    slug: 'greptile',
+    policy: buildPolicy({
+      finders: ['codex-cloud', 'greptile'],
+      finderEntries: ['{ id = "codex-cloud", gates = true }', '{ id = "greptile", gates = false, budget = 1 }'],
+    }),
+    receiptExit: null,
+    expectedDebts: 1,
+  },
+  {
+    name: 'retry attempt-2 reservation stays unreceipted when only attempt 1 exited 15',
+    slug: 'greptile',
+    policy: buildPolicy({
+      finders: ['codex-cloud', 'greptile'],
+      finderEntries: ['{ id = "codex-cloud", gates = true }', '{ id = "greptile", gates = false, budget = 1 }'],
+    }),
+    receiptExit: 15,
+    reserveAttempt: 2,
+    expectedDebts: 1,
+  },
+  {
+    name: 'missing policy.json fails closed to gating on exit 15',
+    slug: 'greptile',
+    policy: null,
+    receiptExit: 15,
+    expectedDebts: 1,
+  },
+  {
+    name: 'tampered policy.json fails closed to gating on exit 15',
+    slug: 'greptile',
+    policy: { rounds: { integration: 5 }, stages: { integration: { finders: ['greptile'], finder: [{ id: 'greptile', gates: false }] } } },
+    receiptExit: 15,
+    expectedDebts: 1,
+  },
+]
+
+for (const [index, tc] of cases.entries()) {
+  const runId = `quota-case-${index}`
+  const runRoot = join(common, 'dev-flow-v2', 'runs', runId)
+  mkdirSync(join(runRoot, 'rulings'), { recursive: true })
+  mkdirSync(join(runRoot, 'passes'), { recursive: true })
+
+  const finder = tc.slug === 'codex-cloud'
+    ? { slug: 'codex-cloud', actor_id: '199175422', clean_verdict: 'clean' }
+    : { slug: tc.slug, actor_id: '165735046', clean_verdict: 'clean' }
+  const baseState = {
+    repo: 'example/repo', pr: 1, head: h1, phase: 'reserved',
+    trigger_comment_id: null, first_trigger_comment_id: null,
+    requested_at: null, timeout_min: 15, charged_cycles: 1, exempt_cycles: 0,
+    attempt: 1, run_id: runId, reserved_at: '2026-01-01T00:00:00Z', finder,
+  }
+
+  const interventions = []
+  const writeRuling = (kind, snapshot, prev = null) => {
+    const ruling = { schema: 1, kind, captured_at: '2026-01-01T00:01:00Z', previous_authority_digest: prev, snapshot }
+    const bytes = Buffer.from(`${JSON.stringify(ruling)}\n`)
+    const digest = digestBytes(bytes)
+    writeFileSync(join(runRoot, 'rulings', digest), bytes)
+    interventions.push({
+      kind: 'other',
+      note: `integration-review-authority v1 ${kind} sha256=${digest} [ruling dev-flow-v2/runs/${runId}/rulings/${digest} sha256=${digest}]`,
+    })
+    return digest
+  }
+
+  const d1 = writeRuling('reserve', baseState, null)
+  const attached = {
+    ...baseState, phase: 'attached', trigger_comment_id: '200', first_trigger_comment_id: '200',
+    requested_at: '2026-01-01T00:01:00Z', quota_exhausted_at: '2026-01-01T00:02:00Z',
+  }
+  const d2 = writeRuling('attach', attached, d1)
+  let liveState = attached
+  if (tc.reserveAttempt === 2) {
+    const retryReserve = {
+      ...baseState, attempt: 2, first_trigger_comment_id: '200', reserved_at: '2026-01-01T00:03:00Z',
+    }
+    writeRuling('reserve', retryReserve, d2)
+    liveState = retryReserve
+  }
+
+  const receipts = []
+  if (tc.receiptExit !== null) {
+    const cyclePayload = { head: h1, cycle: 1, charged: 1, exempt: 0, attempt: 1, trigger_comment_id: '200', exit_code: tc.receiptExit }
+    const payload = tc.slug === 'codex-cloud'
+      ? { verdict: 'escalate', codex_cycle: cyclePayload, finder_cycles: [{ finder: 'codex-cloud', ...cyclePayload }] }
+      : { verdict: 'escalate', codex_cycle: null, finder_cycles: [{ finder: tc.slug, ...cyclePayload }] }
+    writeFileSync(join(runRoot, 'passes', 'integration-r1-integrator.json'), JSON.stringify({
+      run: { run_id: runId }, role: 'integrator', status: 'completed', head: h1, payload,
+    }))
+    receipts.push({ kind: 'pass', file: 'integration-r1-integrator' })
+  }
+
+  if (tc.policy !== null) {
+    writeFileSync(join(runRoot, 'policy.json'), JSON.stringify(tc.policy))
+  } else {
+    rmSync(join(runRoot, 'policy.json'), { force: true })
+  }
+
+  const record = {
+    run_id: runId,
+    pr_bindings: [{ number: 1, url: 'https://github.com/example/repo/pull/1' }],
+    interventions,
+    receipts,
+  }
+  const entries = retainedAuthorities(record, { common, runId })
+  const debts = unreceiptedReviewReservations(record, entries, { recordDir: runRoot })
+  const expectedDebtCount = tc.reserveAttempt === 2 ? 1 : tc.expectedDebts
+  assert.equal(debts.length, expectedDebtCount, `${tc.name}: unexpected debt count`)
+  if (tc.expectedDebts === 0) {
+    assert.doesNotThrow(() => assertRemediationReviewSettled(record, liveState, entries, { recordDir: runRoot }), tc.name)
+  } else {
+    assert.throws(() => assertRemediationReviewSettled(record, liveState, entries, { recordDir: runRoot }), /integration-receipt-required/, tc.name)
+  }
+}
+console.log('advisory quota-exhausted (exit 15) remediation debt discharge checks OK')
+NODE

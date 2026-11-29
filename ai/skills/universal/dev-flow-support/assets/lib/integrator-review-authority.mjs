@@ -11,7 +11,9 @@ import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import { join, normalize, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+import { validateResolvedPolicy } from '../devflow-policy.mjs'
 import { terminalReviewHistory } from './checker-cycle-history.mjs'
+import { classifyIntegrationFinders } from './integration-finder-requirements.mjs'
 
 export const AUTHORITY_NOTE_PREFIX = 'integration-review-authority v1'
 const SHA = /^[0-9a-f]{64}$/
@@ -673,23 +675,48 @@ export function assertTerminalReviewReceipted(record, state, { recordDir, catchU
   if (requireClean && !receipts.includes(true)) throw new Error(`integration-clean-receipt-required: ${label} has no admitted clean receipt; admit a clean replay receipt while this head is still current`)
 }
 
+function resolveRunPolicy(recordDir, policy) {
+  if (policy !== undefined) return policy
+  if (!recordDir) return null
+  try {
+    return readJson(join(recordDir, 'policy.json'))
+  } catch {
+    return null
+  }
+}
+
+// Classify advisory vs gating strictly from the run's own validated policy
+// projection; missing, unreadable, or invalid policy fails closed to gating.
+function isAdvisoryFinder(record, finder, recordDir, policy) {
+  const resolved = resolveRunPolicy(recordDir, policy)
+  if (!resolved) return false
+  try {
+    validateResolvedPolicy(resolved)
+    return classifyIntegrationFinders(record, resolved, [finder]).classes[finder] === 'advisory'
+  } catch {
+    return false
+  }
+}
+
 // Cycle receipts are the durable completion evidence. A completed retry pays
 // the same cycle's earlier attempt; neither stale files nor a moved PR head
-// can turn that cycle back into a debt.
-function remediationCycleReceipted(record, state, recordDir) {
+// can turn that cycle back into a debt. An advisory finder's receipted quota
+// answer (exit 15) is terminal and discharges remediation debt for that cycle.
+function remediationCycleReceipted(record, state, recordDir, policy) {
   const finder = state.finder?.slug ?? 'codex-cloud'
+  const allowedExits = isAdvisoryFinder(record, finder, recordDir, policy) ? [0, 10, 15] : [0, 10]
   return terminalReviewHistory(record, recordDir).some((item) => item.head === state.head &&
     item.cycles.some((cycle) => cycle.finder === finder && cycle.head === state.head &&
-      [0, 10].includes(cycle.exit_code) && cycle.cycle === state.charged_cycles + state.exempt_cycles &&
+      allowedExits.includes(cycle.exit_code) && cycle.cycle === state.charged_cycles + state.exempt_cycles &&
       cycle.attempt >= state.attempt && (cycle.attempt > state.attempt || state.trigger_comment_id == null ||
         String(cycle.trigger_comment_id) === String(state.trigger_comment_id))))
 }
 
 // This inventory depends only on retained reservations and admitted receipts.
 // A candidate copy is never a way to select which debt the run owes.
-export function unreceiptedReviewReservations(record, entries, { recordDir }) {
+export function unreceiptedReviewReservations(record, entries, { recordDir, policy }) {
   return entries.filter((entry) => entry.kind === 'reserve' &&
-    !remediationCycleReceipted(record, entry.authority.snapshot, recordDir))
+    !remediationCycleReceipted(record, entry.authority.snapshot, recordDir, policy))
 }
 
 // Release history is owner-managed checker evidence, not independent authority.
@@ -740,14 +767,14 @@ export function releasedReviewReservation(reserve, state, entries) {
 
 // Live candidates add only reservations the record has not yet captured. An
 // admitted receipt settles a retained cycle without polling a historical head.
-export function assertRemediationReviewSettled(record, state, entries, { recordDir }) {
+export function assertRemediationReviewSettled(record, state, entries, { recordDir, policy }) {
   if (!validState(state) || state.run_id !== record.run_id) throw new Error('live checker state cannot be bound to this run')
   const reserves = entries.filter((entry) => entry.kind === 'reserve')
   if (reserves.some((entry) => releasedUnusedReviewReservation(entry, state, entries))) return
   if (!reserves.some((entry) => stable(reservationControls(entry.authority.snapshot)) === stable(reservationControls(state)))) {
     throw new Error('uncaptured reservation: live reservation has no retained reserve authority')
   }
-  if (remediationCycleReceipted(record, state, recordDir)) return
+  if (remediationCycleReceipted(record, state, recordDir, policy)) return
   throw new Error('integration-receipt-required: live checker state has no admitted terminal receipt; finish polling, capture the terminal attach, dispatch the integrator and run receipt before remediation')
 }
 

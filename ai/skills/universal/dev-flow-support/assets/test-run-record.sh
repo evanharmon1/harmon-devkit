@@ -1473,6 +1473,8 @@ case "$*" in
       "$0" api repos/example/repo/issues/comments/902 | jq -s '[.]'
     elif [ "${CAPTURE_FINDING:-}" = 1 ]; then
       printf '[[{"id":902,"created_at":"2026-10-01T00:24:00Z","body":"**P1** late finding\\n\\n**Reviewed commit:** `%s`","user":{"id":199175422,"login":"chatgpt-codex-connector[bot]","type":"Bot"}}]]\n' "${CAPTURE_ORIGIN_HEAD:?}"
+    elif [ "${CAPTURE_QUOTA_REPLY:-}" = 1 ]; then
+      printf '[[{"id":907,"created_at":"2026-10-01T00:08:00Z","body":"You have reached your Codex usage limits for code reviews.","user":{"id":199175422,"login":"chatgpt-codex-connector[bot]","type":"Bot"}}]]\n'
     else
       printf '%s\n' '[[]]'
     fi ;;
@@ -2446,6 +2448,74 @@ cp "$tmp/rem-receipted.json" "$rem_dir/run.json"
 pass "cross-worktree transition preserves the record-only reservation check"
 rem_write lock release >/dev/null
 rm "$rem_state" "${rem_state%.json}.spend.json"
+
+# #1940: an advisory finder whose terminal cycle ended in quota exhaustion
+# (checker exit 15, quota_exhausted_at set) discharges remediation debt once its
+# integrator pass is receipted, while unreceipted/non-terminal cycles and any
+# gating (codex-cloud) quota exhaustion still refuse with integration-receipt-required.
+new_run run-quota-remediation
+write_plan s-quota-remediation 1940:run-quota-remediation
+acquire s-quota-remediation alice --issues 1940
+quota_dir="$state/runs/run-quota-remediation"
+quota_branch="fixture-run-quota-remediation"
+git -C "$repo" branch "$quota_branch" "$integration_head"
+git -C "$repo" worktree add -q "$tmp/quota-lane" "$quota_branch"
+printf '{"branch":"%s"}\n' "$quota_branch" >"$quota_dir/branch.json"
+resolve_fixture_policy "$quota_dir/policy.json" 1 after-ci optional-codex
+cp "$quota_dir/policy.json" "$tmp/quota-advisory-policy.json"
+resolve_fixture_policy "$tmp/quota-gating-policy.json" 1 after-ci
+quota_write() {
+    (cd "$tmp/quota-lane" && PATH="$capture_bin:$PATH" CAPTURE_HEAD="$integration_head" CAPTURE_BASE="$capture_base" \
+        RUN_RECORD_OWNER_TOKEN="$(token_for s-quota-remediation)" node "$capture_writer" "$@" \
+        --slate s-quota-remediation --session alice --run-id run-quota-remediation)
+}
+for step in "claim:k" "implement:claimed" "verify:implemented" "challenge:verified" "security:converged" "integration:secure"; do
+    quota_write transition --stage "${step%%:*}" --exit "${step#*:}" --at 2026-10-01T00:05:00Z >/dev/null
+done
+quota_write bind-pr --number 493 --url https://github.com/example/repo/pull/493 --at 2026-10-01T00:05:30Z >/dev/null
+quota_transition() { quota_write transition --stage implement --exit remediating --at 2026-10-01T00:40:00Z "$@"; }
+quota_state="$repo/.git/integrate-codex/example/repo/493.json"
+mkdir -p "$(dirname "$quota_state")"
+jq -n --arg head "$integration_head" --argjson finder "$capture_finder" '{version:2,repo:"example/repo",pr:493,head:$head,phase:"reserved",trigger_comment_id:null,
+  first_trigger_comment_id:null,charged_cycles:1,exempt_cycles:0,attempt:1,run_id:"run-quota-remediation",timeout_min:10,reserved_at:"2026-10-01T00:06:00Z",finder:$finder}' >"$quota_state"
+quota_write integration-review-capture --state "$quota_state" --authority-kind reserve --at 2026-10-01T00:06:30Z >/dev/null
+expect_refused "reserved advisory cycle refuses remediation before attach and receipt" "integration-receipt-required" quota_transition
+jq '.phase="attached" | .trigger_comment_id="200"' "$quota_state" >"$quota_state.next"
+mv "$quota_state.next" "$quota_state"
+CAPTURE_QUOTA_REPLY=1 quota_write integration-review-capture --state "$quota_state" --authority-kind attach --at 2026-10-01T00:08:30Z >/dev/null
+quota_attach_digest="$(jq -r '.interventions[-1].note' "$quota_dir/run.json" | sed -E 's/.*sha256=([0-9a-f]{64}).*/\1/')"
+jq '.snapshot' "$quota_dir/rulings/$quota_attach_digest" >"$quota_state"
+jq -e '.quota_exhausted_at == "2026-10-01T00:08:00Z"' "$quota_state" >/dev/null ||
+    fail "attach capture did not persist quota_exhausted_at from the real checker"
+cp "$quota_dir/run.json" "$tmp/quota-unreceipted.json"
+CAPTURE_QUOTA_REPLY=1 expect_refused "unreceipted advisory exit-15 cycle still refuses remediation" "integration-receipt-required" quota_transition
+quota_pass="$tmp/quota-advisory-pass.json"
+jq --arg head "$integration_head" '.run.run_id="run-quota-remediation" | .head=$head | .produced_at="2026-10-01T00:30:00Z" |
+  .payload.settled_at="2026-10-01T00:30:00Z" | .payload.integration_round=1 | .payload.verdict="escalate" |
+  .payload.codex_cycle={head:$head,cycle:1,charged:1,exempt:0,attempt:1,trigger_comment_id:"200",exit_code:15} |
+  .payload.finder_cycles=[{finder:"codex-cloud",head:$head,cycle:1,charged:1,exempt:0,attempt:1,trigger_comment_id:"200",exit_code:15}]' \
+    "$integration_pass" >"$quota_pass"
+CAPTURE_QUOTA_REPLY=1 quota_write receipt --pass "$quota_pass" --codex-state "$quota_state" --codex-repo-dir "$tmp/quota-lane" >/dev/null
+cp "$quota_dir/run.json" "$tmp/quota-receipted.json"
+cp "$quota_state" "$tmp/quota-attached-state.json"
+# Advisory exit-15 cycle must allow remediation once receipted.
+quota_transition >/dev/null
+# Gating exit-15 cycle and unreceipted/missing-policy/retry variants must still refuse.
+cp "$tmp/quota-receipted.json" "$quota_dir/run.json"
+cp "$tmp/quota-gating-policy.json" "$quota_dir/policy.json"
+expect_refused "gating codex-cloud exit-15 cycle still refuses remediation after receipt" "integration-receipt-required" quota_transition
+rm -f "$quota_dir/policy.json"
+expect_refused "missing policy fails closed on exit-15 remediation" "integration-receipt-required" quota_transition
+cp "$tmp/quota-advisory-policy.json" "$quota_dir/policy.json"
+jq '.charged_cycles=2 | .attempt=1 | .phase="reserved" | .trigger_comment_id=null | .first_trigger_comment_id=null | .requested_at=null | .reserved_at="2026-10-01T00:10:00Z" | del(.quota_exhausted_at, .quota_comment_id, .quota_reset_at)' "$tmp/quota-attached-state.json" >"$quota_state"
+quota_write integration-review-capture --state "$quota_state" --authority-kind reserve --at 2026-10-01T00:10:30Z >/dev/null
+expect_refused "unreceipted cycle-2 reservation after advisory exit-15 receipt still refuses remediation" "integration-receipt-required" quota_transition
+cp "$tmp/quota-attached-state.json" "$quota_state"
+quota_write lock release >/dev/null
+git -C "$repo" worktree remove "$tmp/quota-lane"
+git -C "$repo" branch -D "$quota_branch"
+rm -f "$quota_state" "${quota_state%.json}.spend.json"
+pass "receipted quota-exhausted advisory cycle permits remediation while gating, unreceipted, retry and missing-policy variants refuse"
 
 # reserved_at is the owner host's clock and the trigger's created_at is
 # GitHub's. A host running fast by less than the checker's skew margin still
