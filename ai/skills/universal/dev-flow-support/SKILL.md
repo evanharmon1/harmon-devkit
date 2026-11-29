@@ -557,12 +557,13 @@ Exit 0 continues integration once those writes are current (or, under
 because the retained result's findings have no recorded adjudication; the
 outcome's evidence names each finding.
 Exits 11 and 12 carry the integrator result's own `wait` and `retry` actions
-unchanged (or `ci-pending` under `--promote` when CI wait expires). A command
-timeout also exits 12, with the driver's own retry key
-(`drive-handoff.sh:12`) and the timed-out command in the detail. If a helper
-leaves a stale lock, the detail names it and explains how to recover. A timeout
-stops the command's process group. Before the run and head bind, a command
-timeout writes the diagnostic to stderr with no stdout.
+unchanged (or `wait` with event `CI checks on <head>` under `--promote` when the
+catch-up CI wait expires). A command timeout also exits 12, with the driver's own
+retry key (`drive-handoff.sh:12`) and the timed-out command in the detail (except
+a `promote.sh` timeout or signal, which reports exit 14 — remote state unknown,
+terminal blocker). If a helper leaves a stale lock, the detail names it and
+explains how to recover. A timeout stops the command's process group. Before the
+run and head bind, a command timeout writes the diagnostic to stderr with no stdout.
 
 The driver forwards SIGINT, SIGTERM and SIGHUP to the command's process group,
 then exits by the received signal with no outcome on stdout. A detached

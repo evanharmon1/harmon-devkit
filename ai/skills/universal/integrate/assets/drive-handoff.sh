@@ -140,13 +140,15 @@
 #      predicate that is still pending (or CI pending after catch-up)
 #   12 retry: the result, or what its collection still owes, asks for the one
 #      bounded collection retry. A command timeout uses the driver's own retry
-#      key (drive-handoff.sh:12) and names the command and any stale lock recovery.
+#      key (drive-handoff.sh:12) and names the command and any stale lock recovery
+#      (except promote.sh timeout/signal, which exits 14).
 #      A timeout before the run binds exits 12 with stderr and no stdout.
 #   13 the result is not a handoff: blocked, a stop, no collection record, a
 #      duplicate wakeup that retained no pass, an adjudicated collection that
 #      owes a stop, or a gate/catch-up/promote refusal (promote.sh 10/16/17)
 #   14 stale: the head or the review activity moved since the final snapshot,
-#      or a post-ready mismatch/undo/unknown failure (promote.sh 13/14/15)
+#      or a post-ready mismatch/undo/unknown failure (promote.sh 13/14/15, or
+#      promote.sh timeout/signal leaving remote state unknown)
 #   20 handoff complete: promoted and recorded through promote.sh (exit 0)
 set -euo pipefail
 asset_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
