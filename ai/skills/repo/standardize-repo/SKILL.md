@@ -142,8 +142,10 @@ run; lanes return evidence rather than editing the shared epic. Preview with
 `python3 assets/fleet-report.py render --input /path/to/run-report.json`. Render
 reads live issue bodies from GitHub and writes nothing; it needs GitHub read access.
 An unchanged report makes no edit; missing markers or a failed write stop the
-affected publication. Human gaps append once to the epic's collector, grouped by
-owner, with source lines on tracking issues; the reporter never ticks them.
+affected publication. The epic's collector keeps one reporter-managed line per
+repository with human follow-ups, grouped by owner and rewritten in place with
+the current count and tracking-issue link (a tick survives only when the
+rendered line is otherwise identical); the reporter never ticks items.
 
 ## Mode routing
 
