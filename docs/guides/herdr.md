@@ -388,7 +388,11 @@ neither commit nor push without a per-command escalation on every git write.
    `worktree remove --workspace` is only for throwaway trees Herdr itself
    created, since it deletes the checkout unguarded. Never close panes,
    tabs, or workspaces you did not create unless asked; never
-   `herdr server stop` from a live session.
+   `herdr server stop` from a live session. For Dev Loop lane runs, follow
+   `orchestrate` § Herdr lifecycle and § Lane teardown (retain open-PR sessions,
+   tabs, worktrees, and branches until live-verified merge; obtain maintainer
+   go-ahead before unmerged teardown; treat tab closure, process termination,
+   worktree removal, and branch deletion as separately checked operations).
 8. **Sweep** — the durable leftovers Herdr does not remove: worktrees
    (`worktree list` + `task worktree:rm`), branches (`task clean:branches`
    to review, then `task clean:branches -- --delete` — the bare form is a

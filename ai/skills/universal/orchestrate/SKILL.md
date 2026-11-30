@@ -1180,7 +1180,9 @@ or autostash, and no commits that are not on the PR's head branch. Fetch and
 compare against the live PR's `headRefOid`, never a stale upstream ref; if that
 head cannot be fetched or any local commit is absent from it, stop teardown
 and report the remaining work. Inspect untracked and ignored state too: preserve
-anything outside the disposable state named below before proceeding. Any failed
+anything outside the disposable state named below before proceeding. Confirm no
+remaining consumers (no other live session, lane, or active watcher spec still
+using that worktree or branch). Any failed
 precondition stops teardown and is reported; `--force` never overrides it.
 
 Once those checks pass:
@@ -1231,6 +1233,23 @@ Once those checks pass:
    or `base-move --done <n>` when recomputing after the merge. Use the common
    revision arguments and validated writer from § Planning; retain run records
    and lane reports in the common Git directory. Report any incomplete step.
+
+Tab/pane closure, process termination, worktree removal, and branch deletion
+are separate operations with separately checked preconditions and authority.
+After a live verified merge, close eligible owned tabs and run terminal
+reconciliation autonomously under § Orchestrator autonomy contract without
+waiting for a status or cleanup prompt, while retaining durable evidence
+(`run.json`, `plan.json`, lane reports, and transcripts) under
+`<git-common-dir>`. Terminal reconciliation before declaring completion runs
+idempotently across restarts (via `dev-flow-monitor.sh resume`) and preserves
+unrelated sessions, untracked files, and branch history: reconcile plan/queue
+state (`plan-revise.mjs done` / `base-move` / `queue-order`), verify `claim:*`
+labels are absent, update `lane-status` to `done`, prune terminal active
+pointers (`run-record.mjs prune`), and release the slate lock once all issues
+are `done` (`run-record.mjs lock release` after `plan-revise.mjs membership
+--close`). Assignment alone never implies a live lane, and teardown never
+removes an unowned assignment automatically; any incomplete cleanup stays
+visible in the status report rather than masquerading as a live lane.
 
 **Authority:** teardown of a verified merged lane is a routine orchestrator
 step and needs no per-lane approval. Repository rules still take precedence.
@@ -1428,6 +1447,57 @@ lane watcher is also active, keep its same
 `<git-common-dir>/dev-flow-v2/slates/<slate>/lane-watch.state` across every
 re-arm. A failed Herdr state read remains exit 5 and a failed GitHub read
 remains exit 3; neither is settled.
+
+### Herdr lifecycle
+
+Follow the canonical
+[Herdr guide](https://github.com/evanharmon1/harmon-devkit/blob/main/docs/guides/herdr.md)
+for workspace, tab, pane, and agent primitives:
+
+1. **Startup without focus:** Create an isolated worktree (`task worktree:new`
+   on the conductor, or § Planning foreign provisioning), bind the workspace
+   (`herdr worktree open --path <worktree> --label <lane> --no-focus`, never
+   launching in its root pane), open the named tab or pane using the
+   `--no-focus --env ...` recipe above, and start the resolved harness
+   (`herdr agent start <lane> --kind <kind> --pane <pane-id> -- <native args>`).
+   Record `session`, `workspace`, `tab`, and `pane` IDs in
+   `<git-common-dir>/dev-flow-v2/slates/<slate-id>/orchestrator/<run-id>/<attempt-nonce>/`,
+   confirm prompt delivery (`--wait --until working`) and begin supervision
+   (`assets/lane-watch.sh` / `assets/settle-wait.sh`) without stealing focus
+   (`--no-focus`).
+2. **Tabs, panes, and limits:** One named Herdr tab per local PR-owning lane
+   is the default; use a pane split for side-by-side helper jobs or
+   operator-requested layout overrides, and never create a persistent tab for a
+   transient command or bounded role pass (`challenger`, `reviewer`,
+   `integrator`). Open tabs follow `max_in_flight`, Working slots follow
+   `max_parallel_agents`, and role passes spend only their stage round budgets.
+3. **Process and surface ownership:**
+
+   | Surface | Owner | Completion verification | Wait / resume / replace / retain / close |
+   | --- | --- | --- | --- |
+   | `Foreground command` | Caller session | Command exit status | Wait synchronously within tool timeout; never retain |
+   | `Test fixture worker` | Test script (`trap` cleanup) | Suite exit status | Wait for suite; never touch unrelated sessions or `herdr server stop` |
+   | `Bounded/background job` | Launcher (lane or orchestrator) | Exit line (`GATE-EXIT=`), `settle-wait.sh` exit, or helper sentinel | Poll to exit; signal only via process-ending convention; close helper pane after saving output |
+   | `Watcher process` | Orchestrator (one per slate) | `WATCH-COMPLETE` or bounded pass exit + `PR-MERGED`/`PR-CLOSED` | Re-arm on expiry with same `--state-file`; stop early only via process-ending convention; never stop another session's watcher |
+   | `Persistent agent` | Orchestrator | Sentinel (`DRAFT-PUBLISHED-`/`BLOCKED-`) + report file + live GitHub state (`done`/`idle` alone proves only stopped) | Wait via `settle-wait.sh`/`lane-watch.sh`; resume on `idle`/`done`; replace only after confirming old writer stopped; retain until merge; close per § Lane teardown |
+   | `Herdr tab` | Creator (by recorded ID) | `herdr tab list` + recorded dispatch ID | Retain across handoff/parked/promoted/remediation; close autonomously only after live verified merge (or helper/unmerged surface per § Orchestrator autonomy contract / maintainer approval); never close unrecorded tabs |
+   | `Git worktree` | Repo / orchestrator | Clean tracked, untracked, unpushed, and remaining-consumer checks against live `headRefOid` | Retain through handoff, parked/promoted wait, remediation, and unmerged close; remove via `task worktree:rm -- <name>` (`--force` only on allowlist) |
+
+4. **Retention across states:**
+
+   | State | Session & tab | Worktree & branch | Governing section |
+   | --- | --- | --- | --- |
+   | `Draft publication` | Kept live; Working slot + claim kept | Kept | § Working-slot release and reactivation |
+   | `Parked PR` | Retained idle (`done`/`idle`); PR watched; pane closes only if repo `AGENTS.md` permits | Kept until merge or close | § Working-slot release and reactivation; § Orchestrator autonomy contract |
+   | `Promoted PR` | Retained idle (`done`/`idle`); PR watched until merge/close | Kept until merge or close | § Working-slot release and reactivation; § Merge queue procedure |
+   | `Remediation` | Returned to live session (or relaunched from brief/dispositions if pane closed) | Kept; Working slot + claim restored | § Working-slot release and reactivation |
+   | `Merged PR` | Closed autonomously by recorded ID after live `MERGED` verification | Removed + branch deleted per separately checked preconditions | § Lane teardown |
+   | `Closed-unmerged / blocked / abandoned` | Closed only with maintainer go-ahead (blocked pane may close per autonomy contract) | Kept until maintainer go-ahead | § Lane teardown; § Orchestrator autonomy contract |
+
+   An idle agent (`idle`/`done`), an elapsed timer, or green checks alone never
+   trigger teardown. After compaction or restart, recover durable state via
+   § Durable orchestrator state (`dev-flow-monitor.sh resume`) and recorded
+   surface IDs.
 
 ### Antigravity (agy) lane permission posture
 
