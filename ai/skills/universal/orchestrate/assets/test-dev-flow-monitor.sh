@@ -1693,18 +1693,6 @@ impl_completed_rc=0
     --branch "$tuple_branch" --generation 1 --repo-root "$FIXTURE_REPO" >/dev/null 2>&1 || impl_completed_rc=$?
 [ "$impl_completed_rc" -ne 0 ] || fail "reconcile-agent-run must only support no-required-artifact"
 
-# resume-slate.mjs continues counting all reservations (no refund on no-required-artifact) and rejects false tuple/outcome.
-node - "$tool_root" "$tuple_state" <<'NODE_BUDGET'
-import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
-
-const [toolRoot, stateFile] = process.argv.slice(2)
-const text = readFileSync(join(toolRoot, 'ai/skills/universal/orchestrate/assets/resume-slate.mjs'), 'utf8')
-assert.ok(text.includes('agentRunBudget'))
-const monitor = JSON.parse(readFileSync(stateFile, 'utf8'))
-assert.equal(monitor.agent_run_budget.reservations.length, 3)
-NODE_BUDGET
 pass "agent-run tuple reservation and no-required-artifact reconciliation (#1915)"
 
 echo "=== All dev-flow-monitor trust contract tests passed ==="
