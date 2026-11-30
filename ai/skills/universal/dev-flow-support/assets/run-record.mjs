@@ -111,6 +111,7 @@ import { hostname, tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { validateResolvedPolicy } from './devflow-policy.mjs'
+import { classifyIntegrationFinders } from './lib/integration-finder-requirements.mjs'
 import { authenticateCheckerCycle, authenticateIntegratorReceipt, authenticatePreCycleRemediation, integratorReceiptObservationErrors } from './lib/integrator-receipt-auth.mjs'
 import { AUTHORITY_NOTE_PREFIX, assertRemediationReviewSettled, unreceiptedReviewReservations, releasedReviewReservation, authorityIdentity, authorityNote, consumedRequestTimes, retainedAuthorities, retainedCarryPredecessor, retainedCarryReplay, retainedCycleOrigin, retainedCycleOriginEntry, retainedRetryReservation, retainedReservation, sameAuthoritySnapshot, validateAuthority } from './lib/integrator-review-authority.mjs'
 
@@ -1354,6 +1355,50 @@ function remediationStatePaths({ runDir, commonDir, gitDir }, slug, repo, pr) {
   ])]
 }
 
+// Derive advisory integration finder slugs from the run's own validated policy
+// projection; policies stamped with another run_id fail closed to gating.
+function runAdvisoryFinders(runDir, record) {
+  let raw
+  try {
+    raw = readFileSync(join(runDir, 'policy.json'), 'utf8')
+  } catch (error) {
+    return { finders: new Set(), reason: error?.code === 'ENOENT' ? 'missing' : 'invalid' }
+  }
+  let policy
+  try {
+    policy = JSON.parse(raw)
+    if (!policy || typeof policy !== 'object' || Array.isArray(policy)) {
+      return { finders: new Set(), reason: 'invalid' }
+    }
+    validateResolvedPolicy(policy)
+  } catch {
+    return { finders: new Set(), reason: 'invalid' }
+  }
+  if (Object.hasOwn(policy, 'run_id') && policy.run_id !== undefined) {
+    if (typeof policy.run_id !== 'string' || !policy.run_id.trim()) {
+      return { finders: new Set(), reason: 'invalid' }
+    }
+    if (policy.run_id !== record.run_id) {
+      return { finders: new Set(), reason: 'foreign' }
+    }
+  }
+  try {
+    const selected = (record.finder_selection ?? [])
+      .filter((entry) => entry?.stage === 'integration')
+      .flatMap((entry) => entry?.effective ?? [])
+      .map((entry) => (typeof entry === 'string' ? entry : entry?.finder))
+    const candidates = [...new Set([...(policy.stages?.integration?.finders ?? []), ...selected])]
+    if (candidates.length === 0) return { finders: new Set(), reason: null }
+    const { classes } = classifyIntegrationFinders(record, policy, candidates)
+    return {
+      finders: new Set(candidates.filter((id) => classes[id] === 'advisory')),
+      reason: null,
+    }
+  } catch {
+    return { finders: new Set(), reason: 'invalid' }
+  }
+}
+
 // Resolve the bound branch's worktree, including a cross-worktree conductor.
 // Caller-named files assert a supported live location, never a scratch snapshot.
 function requireRemediationReceipts(record, args, { common, root }) {
@@ -1382,8 +1427,12 @@ function requireRemediationReceipts(record, args, { common, root }) {
     const commonDir = stateRoot(lane).common
     const locations = { runDir, commonDir, gitDir }
     const entries = retainedAuthorities(record, { common, runId: record.run_id })
+    const advisory = runAdvisoryFinders(runDir, record)
+    const policyClause = advisory.reason
+      ? `; every finder was treated as gating because the run policy is ${advisory.reason}`
+      : ''
     const retainedFinders = new Set()
-    const debts = unreceiptedReviewReservations(record, entries, { recordDir: runDir })
+    const debts = unreceiptedReviewReservations(record, entries, { recordDir: runDir, advisoryFinders: advisory.finders })
     for (const entry of entries) {
       const state = entry.authority.snapshot
       if (state.repo !== repo || state.pr !== pr) recover('retained review authority belongs to another PR binding')
@@ -1432,7 +1481,7 @@ function requireRemediationReceipts(record, args, { common, root }) {
       }))
       const debt = debts.find((entry) => (entry.authority.snapshot.finder?.slug ?? 'codex-cloud') === slug &&
         !candidates.some(({ state }) => releasedReviewReservation(entry, state, entries)))
-      if (debt) recover(`integration-receipt-required: retained reservation for ${slug} cycle ${debt.authority.snapshot.charged_cycles + debt.authority.snapshot.exempt_cycles} has no admitted terminal receipt or exact released-unused proof`)
+      if (debt) recover(`integration-receipt-required: retained reservation for ${slug} cycle ${debt.authority.snapshot.charged_cycles + debt.authority.snapshot.exempt_cycles} has no admitted terminal receipt or exact released-unused proof${policyClause}`)
       const hasSpend = candidates.some(({ spendMap }) => spendMap && Object.hasOwn(spendMap, record.run_id) &&
         (spendMap[record.run_id]?.charged !== 0 || spendMap[record.run_id]?.exempt !== 0))
       for (const { file, state, spendMap } of candidates) {
@@ -1456,7 +1505,10 @@ function requireRemediationReceipts(record, args, { common, root }) {
         if (hasRunSpend && spend.charged + spend.exempt > state.charged_cycles + state.exempt_cycles) {
           recover(`${slug} current-run spend exceeds its matching live state's cumulative cycles`)
         }
-        assertRemediationReviewSettled(record, state, entries, { recordDir: runDir })
+        assertRemediationReviewSettled(record, state, entries, {
+          recordDir: runDir,
+          advisoryFinders: advisory.finders,
+        })
         if (canonicalJson(readJson(file, 'live finder state')) !== canonicalJson(state)) {
           recover(`${slug} checker state changed during the remediation check; retry on its current frontier`)
         }
