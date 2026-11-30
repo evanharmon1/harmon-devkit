@@ -220,7 +220,35 @@ trigger)
         bounded_gh_call "$timeout_bin" 60 "$gh_bin" "$@"
     }
     trigger_lock="${state}.lock"
-    mkdir "$trigger_lock" 2>/dev/null || refuse "cycle state lock-held"
+    if ! mkdir "$trigger_lock" 2>/dev/null; then
+        if [ -d "$trigger_lock" ]; then
+            lock_pid=$(cat "$trigger_lock/pid" 2>/dev/null || true)
+            lock_mtime=$(stat -c %Y "$trigger_lock" 2>/dev/null ||
+                stat -f %m "$trigger_lock" 2>/dev/null || true)
+            lock_now=$(date -u '+%s')
+            lock_age=unknown
+            if grep -Eq '^[0-9]+$' <<<"$lock_mtime" &&
+                [ "$lock_now" -ge "$lock_mtime" ]; then
+                lock_age="$((lock_now - lock_mtime))s"
+            fi
+            lock_holder=${lock_pid:-unknown}
+            refuse "cycle state lock-held: holder_pid=$lock_holder age=$lock_age; inspect and remove manually only when safe"
+        fi
+        parent=$(dirname "$trigger_lock")
+        mkdir_err=$(mkdir "$trigger_lock" 2>&1 || true)
+        if grep -qi 'read-only' <<<"$mkdir_err"; then
+            error_class="read-only"
+        elif [ ! -d "$parent" ] || grep -qi 'no such file' <<<"$mkdir_err"; then
+            error_class="missing-parent"
+        elif [ ! -w "$parent" ] || grep -qi 'permission' <<<"$mkdir_err"; then
+            error_class="permission"
+        elif [ -e "$trigger_lock" ]; then
+            error_class="not-a-directory"
+        else
+            error_class="inaccessible"
+        fi
+        refuse "cycle state lock-inaccessible: path=$trigger_lock error_class=$error_class; inspect path and permissions"
+    fi
     trap 'rm -f "$trigger_lock/pid"; rmdir "$trigger_lock" 2>/dev/null || true' EXIT
     printf '%s\n' "$$" >"$trigger_lock/pid"
     jq -e --arg repo "$repo" --argjson pr "$pr" '

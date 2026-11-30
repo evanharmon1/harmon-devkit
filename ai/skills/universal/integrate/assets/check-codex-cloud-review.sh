@@ -266,7 +266,9 @@ re-checks the head strictly and never waits.
 
 State locks are never reclaimed automatically. On lock-held, inspect the
 reported PID and age; removing a lock directory is an explicit human recovery
-action performed outside this helper.
+action performed outside this helper. On lock-inaccessible, inspect the
+reported path and error class; resolve directory access permissions manually.
+Neither path routes around a lock.
 EOF
     exit 2
 }
@@ -1037,20 +1039,36 @@ read_state() {
 
 acquire_state_lock() {
     parent=$(dirname "$state_file")
-    mkdir -p "$parent"
+    mkdir -p "$parent" 2>/dev/null || true
     lock_dir="${state_file}.lock"
     if ! mkdir "$lock_dir" 2>/dev/null; then
-        lock_pid=$(cat "$lock_dir/pid" 2>/dev/null || true)
-        lock_mtime=$(stat -c %Y "$lock_dir" 2>/dev/null ||
-            stat -f %m "$lock_dir" 2>/dev/null || true)
-        lock_now=$(date -u '+%s')
-        lock_age=unknown
-        if grep -Eq '^[0-9]+$' <<<"$lock_mtime" &&
-            [ "$lock_now" -ge "$lock_mtime" ]; then
-            lock_age="$((lock_now - lock_mtime))s"
+        if [ -d "$lock_dir" ]; then
+            lock_pid=$(cat "$lock_dir/pid" 2>/dev/null || true)
+            lock_mtime=$(stat -c %Y "$lock_dir" 2>/dev/null ||
+                stat -f %m "$lock_dir" 2>/dev/null || true)
+            lock_now=$(date -u '+%s')
+            lock_age=unknown
+            if grep -Eq '^[0-9]+$' <<<"$lock_mtime" &&
+                [ "$lock_now" -ge "$lock_mtime" ]; then
+                lock_age="$((lock_now - lock_mtime))s"
+            fi
+            lock_holder=${lock_pid:-unknown}
+            die "lock-held: holder_pid=$lock_holder age=$lock_age; inspect and remove manually only when safe"
         fi
-        lock_holder=${lock_pid:-unknown}
-        die "lock-held: holder_pid=$lock_holder age=$lock_age; inspect and remove manually only when safe"
+        parent=$(dirname "$lock_dir")
+        mkdir_err=$(mkdir "$lock_dir" 2>&1 || true)
+        if grep -qi 'read-only' <<<"$mkdir_err"; then
+            error_class="read-only"
+        elif [ ! -d "$parent" ] || grep -qi 'no such file' <<<"$mkdir_err"; then
+            error_class="missing-parent"
+        elif [ ! -w "$parent" ] || grep -qi 'permission' <<<"$mkdir_err"; then
+            error_class="permission"
+        elif [ -e "$lock_dir" ]; then
+            error_class="not-a-directory"
+        else
+            error_class="inaccessible"
+        fi
+        die "lock-inaccessible: path=$lock_dir error_class=$error_class; inspect path and permissions"
     fi
     printf '%s\n' "$$" >"$lock_dir/pid" || {
         rmdir "$lock_dir" 2>/dev/null || true

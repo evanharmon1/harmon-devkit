@@ -3111,6 +3111,40 @@ for finder_filter in '.phase = "released"' '.repo = "other/repo"' '.pr = 494' '.
     [ ! -d "${finder_state}.lock" ] || fail 'finder refusal leaked its lock'
 done
 
+echo "==> #1913: write broker distinguishes held lock from inaccessible lock directory"
+write_defaults
+cp "${test_tmp}/finder-state-before.json" "$finder_state"
+mkdir "${finder_state}.lock"
+printf '%s\n' 77777777 >"${finder_state}.lock/pid"
+set +e
+broker_held_out="$("${repo_root}/ai/skills/universal/integrate/assets/gh-write-broker.sh" trigger \
+    --finder codex-cloud --repo example/repo --pr 493 2>&1)"
+broker_held_rc=$?
+set -e
+rm -f "${finder_state}.lock/pid"
+rmdir "${finder_state}.lock"
+[ "$broker_held_rc" -eq 2 ] || fail "broker held lock should fail closed: $broker_held_out"
+grep -Fq "cycle state lock-held: holder_pid=77777777 age=" <<<"$broker_held_out" ||
+    fail "broker held lock did not report holder and age: $broker_held_out"
+grep -Fq "inspect and remove manually only when safe" <<<"$broker_held_out" ||
+    fail "broker held lock did not print escalation guidance: $broker_held_out"
+
+finder_dir="$(dirname "$finder_state")"
+chmod 0555 "$finder_dir"
+set +e
+broker_inacc_out="$("${repo_root}/ai/skills/universal/integrate/assets/gh-write-broker.sh" trigger \
+    --finder codex-cloud --repo example/repo --pr 493 2>&1)"
+broker_inacc_rc=$?
+set -e
+chmod 0755 "$finder_dir"
+[ "$broker_inacc_rc" -eq 2 ] || fail "broker inaccessible lock should fail closed: $broker_inacc_out"
+grep -Fq "cycle state lock-inaccessible: path=${finder_state}.lock error_class=permission" <<<"$broker_inacc_out" ||
+    fail "broker inaccessible lock did not report lock-inaccessible with permission: $broker_inacc_out"
+grep -Fq "inspect path and permissions" <<<"$broker_inacc_out" ||
+    fail "broker inaccessible lock did not print escalation guidance: $broker_inacc_out"
+! grep -Fq "lock-held" <<<"$broker_inacc_out" ||
+    fail "broker inaccessible lock reported lock-held: $broker_inacc_out"
+
 echo "==> attach clamps in-window reads and gives post-window retries independent budgets"
 trigger_id=123
 request_time='2026-07-31T08:00:00Z'
@@ -3841,6 +3875,44 @@ rm -f "${state}.lock/pid"
 rmdir "${state}.lock"
 [ "$locked_check_rc" -eq 2 ] ||
     fail "locked check should fail closed: $locked_check_out"
+
+echo "==> #1913: inaccessible state lock directory reports lock-inaccessible with path and error class"
+unwritable_dir="${test_tmp}/unwritable_parent"
+mkdir -p "$unwritable_dir"
+unwritable_state="${unwritable_dir}/state.json"
+chmod 0555 "$unwritable_dir"
+set +e
+inacc_perm_out="$("$helper" reserve \
+    --state "$unwritable_state" --repo example/repo --pr 493 \
+    --head "$head_sha" --attempt 1 2>&1)"
+inacc_perm_rc=$?
+set -e
+chmod 0755 "$unwritable_dir"
+[ "$inacc_perm_rc" -eq 2 ] || fail "inaccessible lock (permission) should fail closed: $inacc_perm_out"
+grep -Fq "lock-inaccessible: path=${unwritable_state}.lock error_class=permission" <<<"$inacc_perm_out" ||
+    fail "unwritable parent did not report lock-inaccessible with permission: $inacc_perm_out"
+grep -Fq "inspect path and permissions" <<<"$inacc_perm_out" ||
+    fail "lock-inaccessible did not print escalation guidance: $inacc_perm_out"
+! grep -Fq "lock-held" <<<"$inacc_perm_out" ||
+    fail "inaccessible lock reported lock-held: $inacc_perm_out"
+rm -rf "$unwritable_dir"
+
+missing_parent_state="${test_tmp}/file_blocker/missing/state.json"
+touch "${test_tmp}/file_blocker"
+set +e
+inacc_missing_out="$("$helper" reserve \
+    --state "$missing_parent_state" --repo example/repo --pr 493 \
+    --head "$head_sha" --attempt 1 2>&1)"
+inacc_missing_rc=$?
+set -e
+rm -f "${test_tmp}/file_blocker"
+[ "$inacc_missing_rc" -eq 2 ] || fail "inaccessible lock (missing-parent) should fail closed: $inacc_missing_out"
+grep -Fq "lock-inaccessible: path=${missing_parent_state}.lock error_class=missing-parent" <<<"$inacc_missing_out" ||
+    fail "missing parent did not report lock-inaccessible with missing-parent: $inacc_missing_out"
+grep -Fq "inspect path and permissions" <<<"$inacc_missing_out" ||
+    fail "lock-inaccessible did not print escalation guidance: $inacc_missing_out"
+! grep -Fq "lock-held" <<<"$inacc_missing_out" ||
+    fail "inaccessible lock reported lock-held: $inacc_missing_out"
 
 echo "==> harmon-devkit#508: a transient evidence-read failure is its own result, inside or outside the window"
 trigger_id=123
