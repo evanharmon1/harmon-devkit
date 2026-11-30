@@ -305,7 +305,7 @@ for pair in \
     "$herdr_lifecycle|https://github.com/evanharmon1/harmon-devkit/blob/main/docs/guides/herdr.md" \
     "$herdr_lifecycle|herdr worktree open --path <worktree> --label <lane> --no-focus" \
     "$wrap_skill|\`orchestrate\` § Herdr lifecycle and § Lane teardown" \
-    "$guide|\`orchestrate\` § Herdr lifecycle and § Lane teardown"; do
+    "$guide|for Dev Loop lane runs, \`orchestrate\` § Herdr lifecycle governs lane layout — one tab per PR-owning lane — and § Lane teardown governs when a lane may be retired"; do
     target="${pair%%|*}"
     needle="${pair#*|}"
     contains "$target" "$needle"

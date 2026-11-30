@@ -265,7 +265,9 @@ git-dir (`.git/worktrees/<lane>`) even with the git common dir in
 `sandbox_workspace_write.writable_roots`, so a sandboxed Codex lane can
 neither commit nor push without a per-command escalation on every git write.
 
-**The loop** (each step is a `herdr` command the orchestrator runs):
+**The loop** (each step is a `herdr` command the orchestrator runs; for Dev Loop
+lane runs, `orchestrate` § Herdr lifecycle governs lane layout — one tab per
+PR-owning lane — and § Lane teardown governs when a lane may be retired):
 
 1. **Lay out** — a fresh tab for the fan-out, one pane per unit, each with
    its cwd (a worktree for work that edits the repo; the checkout itself for
@@ -388,9 +390,7 @@ neither commit nor push without a per-command escalation on every git write.
    `worktree remove --workspace` is only for throwaway trees Herdr itself
    created, since it deletes the checkout unguarded. Never close panes,
    tabs, or workspaces you did not create unless asked; never
-   `herdr server stop` from a live session. For Dev Loop lane runs, follow
-   `orchestrate` § Herdr lifecycle and § Lane teardown (do not retire open-PR or
-   unmerged lanes under ad-hoc rules).
+   `herdr server stop` from a live session.
 8. **Sweep** — the durable leftovers Herdr does not remove: worktrees
    (`worktree list` + `task worktree:rm`), branches (`task clean:branches`
    to review, then `task clean:branches -- --delete` — the bare form is a

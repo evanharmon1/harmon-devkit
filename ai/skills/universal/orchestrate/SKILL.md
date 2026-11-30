@@ -1236,8 +1236,7 @@ Once those checks pass:
 
 Tab/pane closure, process termination, worktree removal, and branch deletion
 are separate operations with separately checked preconditions and authority.
-Once live `MERGED` and every precondition above hold, run steps 1–5
-autonomously where § Orchestrator autonomy contract covers them, keeping durable
+Once live `MERGED` and every precondition above hold, run steps 1–5, keeping durable
 evidence (`run.json`, `plan.json`, and lane reports) under `<git-common-dir>`. Before declaring completion, verify
 `claim:*` absence on issue and PR (assignment alone never implies a live lane
 or authorizes removing an unowned assignment), finish steps 1–5 (skipping
@@ -1452,8 +1451,9 @@ Follow the canonical
 [Herdr guide](https://github.com/evanharmon1/harmon-devkit/blob/main/docs/guides/herdr.md)
 for workspace, tab, pane, and agent primitives:
 
-1. **Startup without focus:** Provision the lane and its isolated worktree
-   under § Lane briefs and bind the workspace
+1. **Startup without focus:** For a conductor lane, create its isolated
+   worktree with `task worktree:new` on the lane branch at the plan base before
+   provisioning; provision under § Lane briefs and bind the workspace
    (`herdr worktree open --path <worktree> --label <lane> --no-focus`, never
    launching in its root pane) before starting its harness: open the named tab
    or pane using the `--no-focus --env ...` recipe above, start the resolved
@@ -1475,7 +1475,7 @@ for workspace, tab, pane, and agent primitives:
    | `Foreground command` | Caller session | Command exit status | Wait synchronously within tool timeout; never retain |
    | `Test fixture worker` | Test script (`trap` cleanup) | Suite exit status | Run in isolated fixture/named session; never touch unrelated sessions or `herdr server stop` |
    | `Bounded/background job` | Launcher (lane or orchestrator) | Exit line (`GATE-EXIT=`), `settle-wait.sh` exit, or helper sentinel | § Lane launch and waits; § Orchestrator autonomy contract |
-   | `Watcher process` | Orchestrator (one per slate) | `WATCH-COMPLETE run: no active specs` (a bounded pass exit or single `PR-MERGED`/`PR-CLOSED` event is not completion) | § Persistent supervision |
+   | `Watcher process` | Orchestrator (one per slate) | `WATCH-COMPLETE run: no active specs` (a bounded pass exit or single `PR-MERGED`/`PR-CLOSED` event is not completion) | § Persistent supervision; § Lane teardown; § Orchestrator autonomy contract |
    | `Persistent agent` | Orchestrator | Sentinel (`DRAFT-PUBLISHED-`/`BLOCKED-`) + report file + live GitHub state (`done`/`idle` alone proves only stopped) | § Working-slot release and reactivation; § Orchestrator autonomy contract; § Lane teardown |
    | `Herdr tab` | Creator (by recorded ID) | `herdr tab list` + recorded dispatch ID | § Working-slot release and reactivation; § Lane teardown; § Orchestrator autonomy contract; repo `AGENTS.md` |
    | `Git worktree` | Repo / orchestrator | § Lane teardown preconditions against live `headRefOid` | § Working-slot release and reactivation; § Lane teardown; § Orchestrator autonomy contract |
