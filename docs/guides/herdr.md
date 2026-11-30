@@ -265,7 +265,9 @@ git-dir (`.git/worktrees/<lane>`) even with the git common dir in
 `sandbox_workspace_write.writable_roots`, so a sandboxed Codex lane can
 neither commit nor push without a per-command escalation on every git write.
 
-**The loop** (each step is a `herdr` command the orchestrator runs):
+**The loop** (each step is a `herdr` command the orchestrator runs; for Dev Loop
+lane runs, `orchestrate` § Herdr lifecycle governs lane layout — one tab per
+PR-owning lane — and § Lane teardown governs when a lane may be retired):
 
 1. **Lay out** — a fresh tab for the fan-out, one pane per unit, each with
    its cwd (a worktree for work that edits the repo; the checkout itself for

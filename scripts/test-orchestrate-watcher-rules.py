@@ -127,6 +127,7 @@ def pin_lane_teardown(errors: list[str], skill: str) -> None:
         "Verify the PR is `MERGED`",
         "**Check preconditions before closing",
         "no commits that are not on the PR's head branch",
+        "remaining consumers",
         "`--force` never overrides it",
         "Once those checks pass:",
         "Close only the lane's own Herdr",
@@ -135,10 +136,78 @@ def pin_lane_teardown(errors: list[str], skill: str) -> None:
         "`assets/delete-merged-branch.sh <owner/repo>",
         "Drop the lane's spec",
         "Record the lane as retired",
+        "separate operations with separately checked preconditions and authority",
+        "Before declaring completion, verify",
     ]
     positions = [teardown.find(anchor) for anchor in ordered]
     if -1 in positions or positions != sorted(positions):
         errors.append("lane teardown: live verification, preconditions and steps are out of order")
+
+
+HERDR_LIFECYCLE_REQUIREMENTS = (
+    ("startup: canonical guide link", "lifecycle",
+     "[Herdr guide](https://github.com/evanharmon1/harmon-devkit/blob/main/docs/guides/herdr.md)"),
+    ("startup: worktree, bind, provision, tab, harness, IDs, delivery, supervision", "lifecycle",
+     "For a conductor lane, create its isolated worktree with `task worktree:new` on the lane branch at the plan base before provisioning; provision under § Lane briefs and bind the workspace (`herdr worktree open --path <worktree> --label <lane> --no-focus`, never launching in its root pane) before starting its harness: open the named tab or pane using the `--no-focus --env ...` recipe above, start the resolved harness (`herdr agent start <lane> --kind <kind> --pane <pane-id> -- <native args>`), record `session`, `workspace`, `tab`, and `pane` IDs in `<git-common-dir>/dev-flow-v2/slates/<slate-id>/orchestrator/<run-id>/<attempt-nonce>/`, confirm prompt delivery (`--wait --until working`), and begin supervision (`assets/lane-watch.sh` / `assets/settle-wait.sh`)."),
+    ("pane selection: tab default vs pane split and limits", "lifecycle",
+     "One named Herdr tab per local PR-owning lane is the default; use a pane split for side-by-side helper jobs or operator-requested layout overrides, and never create a persistent tab for a transient command or bounded role pass (`challenger`, `reviewer`, `integrator`). Open tabs follow `max_in_flight`, Working slots follow `max_parallel_agents`, and role passes spend only their stage round budgets."),
+    ("ownership: foreground command", "lifecycle",
+     "| `Foreground command` | Caller session | Command exit status | Wait synchronously within tool timeout; never retain |"),
+    ("ownership: fixture worker", "lifecycle",
+     "| `Test fixture worker` | Test script (`trap` cleanup) | Suite exit status | Run in isolated fixture/named session; never touch unrelated sessions or `herdr server stop` |"),
+    ("ownership: bounded job", "lifecycle",
+     "| `Bounded/background job` | Launcher (lane or orchestrator) | Exit line (`GATE-EXIT=`), `settle-wait.sh` exit, or helper sentinel | § Lane launch and waits; § Orchestrator autonomy contract |"),
+    ("ownership: watcher process", "lifecycle",
+     "| `Watcher process` | Orchestrator (one per slate) | `WATCH-COMPLETE run: no active specs` (a bounded pass exit or single `PR-MERGED`/`PR-CLOSED` event is not completion) | § Persistent supervision; § Lane teardown; § Orchestrator autonomy contract |"),
+    ("ownership: persistent agent", "lifecycle",
+     "| `Persistent agent` | Orchestrator | Sentinel (`DRAFT-PUBLISHED-`/`BLOCKED-`) + report file + live GitHub state (`done`/`idle` alone proves only stopped) | § Working-slot release and reactivation; § Orchestrator autonomy contract; § Lane teardown |"),
+    ("ownership: Herdr tab", "lifecycle",
+     "| `Herdr tab` | Creator (by recorded ID) | `herdr tab list` + recorded dispatch ID | § Working-slot release and reactivation; § Lane teardown; § Orchestrator autonomy contract; repo `AGENTS.md` |"),
+    ("ownership: Git worktree", "lifecycle",
+     "| `Git worktree` | Repo / orchestrator | § Lane teardown preconditions against live `headRefOid` | § Working-slot release and reactivation; § Lane teardown; § Orchestrator autonomy contract |"),
+    ("retention: draft publication", "lifecycle",
+     "| `Draft publication` | Kept live; Working slot + claim kept | § Working-slot release and reactivation |"),
+    ("retention: parked PR", "lifecycle",
+     "| `Parked PR` | Retained; PR watched; pane closure governed by § Orchestrator autonomy contract and repo `AGENTS.md` | § Working-slot release and reactivation; § Orchestrator autonomy contract |"),
+    ("retention: promoted PR", "lifecycle",
+     "| `Promoted PR` | Retained; PR watched until merge or close | § Working-slot release and reactivation; § Merge queue procedure |"),
+    ("retention: remediation", "lifecycle",
+     "| `Remediation` | Returned to live session (or relaunched per § Working-slot release and reactivation); Working slot + claim restored | § Working-slot release and reactivation |"),
+    ("retention: merged PR", "lifecycle",
+     "| `Merged PR` | Governed by § Lane teardown and § Orchestrator autonomy contract | § Lane teardown |"),
+    ("retention: closed-unmerged or abandoned", "lifecycle",
+     "| `Closed-unmerged / blocked / abandoned` | Governed by § Lane teardown (unmerged teardown requires maintainer go-ahead) and § Orchestrator autonomy contract (blocked pane) | § Lane teardown; § Orchestrator autonomy contract |"),
+    ("retention: non-teardown invariant", "lifecycle",
+     "An idle agent (`idle`/`done`), an elapsed timer, or green checks alone never trigger teardown."),
+    ("recovery: compaction and restart", "lifecycle",
+     "After compaction or restart, recover read-only slate state via § Durable orchestrator state (`dev-flow-monitor.sh resume`), recorded surface IDs, and operator-confirmed lock recovery when needed."),
+    ("teardown: remaining consumers check", "teardown",
+     "Confirm no remaining consumers (no other live session, lane, or active watcher spec still using that worktree or branch)."),
+    ("teardown: separate operations and post-merge reconciliation", "teardown",
+     "Tab/pane closure, process termination, worktree removal, and branch deletion are separate operations with separately checked preconditions and authority. Once live `MERGED` and every precondition above hold, run steps 1–5, keeping durable evidence (`run.json`, `plan.json`, and lane reports) under `<git-common-dir>`. Before declaring completion, verify `claim:*` absence on issue and PR (assignment alone never implies a live lane or authorizes removing an unowned assignment), finish steps 1–5 (skipping `plan-revise.mjs done` if already retired, since repeating it refuses), reconcile `queue-order` if needed, and release the slate lock when all issues are `done`. Because `dev-flow-monitor.sh resume` is read-only and omits retired lanes, check worktrees, branches, and `run-record.mjs prune --dry-run` directly after a restart and recover any lost lock via § Durable orchestrator state (repository-wide `prune` and `membership --close` are not autonomous); keep incomplete cleanup visible rather than masquerading as a live lane."),
+    ("reconcile: wrap skill", "wrap",
+     "For orchestrated lanes, follow `orchestrate` § Herdr lifecycle and § Lane teardown (never remove an unowned assignment automatically)."),
+    ("reconcile: herdr guide", "herdr",
+     "for Dev Loop lane runs, `orchestrate` § Herdr lifecycle governs lane layout — one tab per PR-owning lane — and § Lane teardown governs when a lane may be retired"),
+)
+
+
+def pin_herdr_lifecycle(
+    errors: list[str], skill: str, wrap: str, herdr: str
+) -> None:
+    """Verify Herdr lifecycle, whole-row retention/ownership tables, and doc reconciliation."""
+    section = re.search(r"(?m)^### Herdr lifecycle\n(.*?)(?=^#{2,3} |\Z)", skill, re.S)
+    teardown_section = re.search(r"(?m)^## Lane teardown\n(.*?)(?=^## |\Z)", skill, re.S)
+    if section is None:
+        errors.append("herdr lifecycle: subsection `### Herdr lifecycle` is missing")
+    docs = {
+        "lifecycle": norm(section[1]) if section else "",
+        "teardown": norm(teardown_section[1]) if teardown_section else "",
+        "wrap": norm(wrap),
+        "herdr": norm(herdr),
+    }
+    for name, doc_key, expected in HERDR_LIFECYCLE_REQUIREMENTS:
+        pin_once(errors, f"herdr lifecycle ({name})", docs[doc_key], expected)
 
 
 ALWAYS_ASK = (
@@ -425,6 +494,7 @@ def main() -> int:
         return 2
     root = Path(sys.argv[1]).resolve()
     skill = (root / "ai/skills/universal/orchestrate/SKILL.md").read_text()
+    wrap = (root / "ai/skills/universal/wrap/SKILL.md").read_text()
     herdr = (root / "docs/guides/herdr.md").read_text()
     template = (root / "ai/skills/universal/orchestrate/assets/lane-brief.md").read_text()
     cloud_template = (
@@ -437,6 +507,7 @@ def main() -> int:
     errors: list[str] = []
 
     pin_lane_teardown(errors, skill)
+    pin_herdr_lifecycle(errors, skill, wrap, herdr)
     pin_autonomy_contract(errors, skill, root)
     for phrase in ("lane-status-<attempt_nonce>.json", "lane-status.mjs set",
                    "every orchestrator-gated", "decision-request --request-id"):
