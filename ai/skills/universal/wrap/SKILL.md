@@ -281,9 +281,7 @@ at the final check.
   on the epic run under `orchestrate` § Orchestrator autonomy contract: do them
   without asking, and ask only for what its always-ask list names. For
   orchestrated lanes, follow `orchestrate` § Herdr lifecycle and § Lane teardown
-  (verify ownership, tracked/untracked state, unpublished commits, and remaining
-  consumers; keep open-PR/unmerged lanes retained until verified merge or
-  maintainer go-ahead; never remove an unowned assignment automatically).
+  (never remove an unowned assignment automatically).
 - List anything left dangling as explicit handoff bullets for the next
   session.
 
