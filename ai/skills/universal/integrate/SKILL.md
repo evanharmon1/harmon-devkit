@@ -1512,13 +1512,16 @@ timing (§2's first bullet), then begin the checks watch. Leave Project fields u
     --session SESSION --owner-token TOKEN --run-id RUN [--result RESULT.json \
     --actor-id ACTOR] [--adjudication ADJUDICATION.json] \
     [--codex-state STATE.json --codex-repo-dir /path/to/target-clone] \
-    [--promote] [--allow-edited-root ID]... [--wait-seconds N] [--interval-seconds N] \
+    [--promote] [--retry-catchup] [--allow-edited-root ID]... [--wait-seconds N] [--interval-seconds N] \
     [--command-timeout-ms N]
   ```
 
   Pass `--codex-state` and `--codex-repo-dir` together whenever the result
   carries a Codex cycle (or when `--promote` runs the checker-only path); the
-  receipt authenticates the cycle against them.
+  receipt authenticates the cycle against them. Pending CI (`checks-pending` at
+  `readiness-gate.sh` or `settle-wait.sh` timeout) exits `11` (`wait` for
+  `CI checks on <head>`); pass `--retry-catchup` only after inspecting GitHub when
+  an unresolved catch-up left the PR head unmoved.
   A stop after the run and its head are bound prints one stage outcome. A
   stop before binding or an interrupted driver prints none. The header lists
   the exits and the signals the driver forwards. When the driver dies,

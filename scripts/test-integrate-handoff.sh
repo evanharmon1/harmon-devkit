@@ -1570,13 +1570,33 @@ console.log('PASS: non-identical catch-up (carry 17) and carry=fresh owe a cycle
   // First attempt: update-branch fails (indeterminate) after recording request.
   expect(r2.drive(null, ['--promote', '--codex-state', stateFile, '--codex-repo-dir', r2.repo, '--wait-seconds', '10', '--interval-seconds', '1'], { STUB_UB_MODE: 'fail' }), 2, 'terminal-blocker', 'update-branch failure stops blocked')
   assert.equal(ubCalls(), 1)
-  // Resume with head unmoved: stops blocked without calling update-branch again.
-  expect(r2.drive(null, ['--promote', '--codex-state', stateFile, '--codex-repo-dir', r2.repo, '--wait-seconds', '10', '--interval-seconds', '1']), 2, 'terminal-blocker', 'resume with unmoved head stops blocked without second catch-up')
+  // Resume with head unmoved: stops blocked without calling update-branch again and names --retry-catchup.
+  const uRes = expect(r2.drive(null, ['--promote', '--codex-state', stateFile, '--codex-repo-dir', r2.repo, '--wait-seconds', '10', '--interval-seconds', '1']), 2, 'terminal-blocker', 'resume with unmoved head stops blocked without second catch-up')
   assert.equal(ubCalls(), 1, 'update-branch never requested twice when head unmoved')
-  // Resume with head moved externally: stops stale without calling update-branch again.
+  assert.match(uRes.outcome.next_action.reason, /--retry-catchup/, 'stop message instructs owner about --retry-catchup')
+  // Resume with head moved externally while lane is still at old head: stops stale without calling update-branch again.
   r2.edit((d) => { d.pr.headRefOid = 'c'.repeat(40) })
   expect(r2.drive(null, ['--promote', '--codex-state', stateFile, '--codex-repo-dir', r2.repo, '--wait-seconds', '10', '--interval-seconds', '1']), 14, 'terminal-blocker', 'resume with moved head stops stale without second catch-up')
   assert.equal(ubCalls(), 1, 'update-branch never requested twice when head moved')
+  // Finding 2 (Probe B): once PR head and lane advance to a new level head H2, the stale catch-up record on old head blocks nothing.
+  const r2b = fixture()
+  const h1Clean = r2b.result('collection-clean-stable-head')
+  addBehindCatchup(r2b)
+  expect(r2b.drive(h1Clean, ['--adjudication', r2b.adjudication(1, []), '--promote', '--wait-seconds', '10', '--interval-seconds', '1'], { STUB_UB_MODE: 'fail' }), 2, 'terminal-blocker', 'failed update-branch leaves unresolved catchup on H1')
+  git(r2b.repo, 'switch', '-q', r2b.branch)
+  git(r2b.repo, 'fetch', '-q', 'origin', `refs/heads/${r2b.branch}`)
+  git(r2b.repo, 'merge', '--ff-only', '-q', 'FETCH_HEAD')
+  writeFileSync(join(r2b.repo, 'change.txt'), 'change\nfollow-up\n')
+  git(r2b.repo, 'commit', '-qam', 'fix: follow-up on H2')
+  const h2 = git(r2b.repo, 'rev-parse', 'HEAD')
+  git(r2b.repo, 'push', '-q', 'origin', r2b.branch)
+  r2b.edit((d) => {
+    d.pr.headRefOid = h2
+    d.pr.baseRefOid = d.base_tip || d.pr.baseRefOid
+    d.behind_by = 0
+  })
+  const h2Clean = r2b.result('collection-clean-stable-head', { round: 2, patch: (res) => JSON.parse(JSON.stringify(res).replaceAll(r2b.head, h2)) })
+  expect(r2b.drive(h2Clean, ['--promote']), 20, 'handoff-complete', 'new level head H2 is not blocked by unresolved catchup record on old head')
 }
 console.log('PASS: Ruling 2 catch-up request guard never requests update-branch twice on unmoved or moved head')
 
@@ -1859,4 +1879,130 @@ console.log('PASS: Finding 8 promote.sh timeout maps to exit 14 terminal-blocker
   assert.equal(fsel.calls().filter((line) => line.includes('update-branch')).length, 0, 'no PUT sent when finder_selection state is unsettled')
 }
 console.log('PASS: Finding 9 finder_selection cycle states are passed to update-branch.sh')
+
+// ---------------------------------------------------------------------------
+// #1921 challenge round 2 findings 1..6
+// ---------------------------------------------------------------------------
+
+// 18. R2 Finding 1 (Property A): external carry without prior capture captures carry authority before promote (never skipped via cs.head).
+{
+  const ext = fixture({ policy: shipToml })
+  const { stateFile } = setupCodexClean(ext)
+  ext.sh(process.execPath, [writer, 'checker-cycle-receipt', '--owner-token', ext.token, '--slate', ext.slate, '--session', 'fixture', '--run-id', ext.runId, '--state', stateFile, '--repo-dir', ext.repo])
+  const { catchupSha } = addBehindCatchup(ext)
+  git(ext.repo, 'fetch', '-q', 'origin', `refs/heads/${ext.branch}`)
+  git(ext.repo, 'merge', '--ff-only', '-q', catchupSha)
+  ext.edit((d) => {
+    d.pr.headRefOid = catchupSha
+    d.pr.baseRefOid = d.base_tip || d.pr.baseRefOid
+    d.behind_by = 0
+  })
+  assert.equal(spawnSync('bash', [checker, 'carry', '--state', stateFile, '--head', catchupSha, '--run-id', ext.runId, '--repo-dir', ext.repo], { cwd: ext.repo, env: ext.env, encoding: 'utf8' }).status, 0)
+  assert.match(ext.sh('bash', [checker, 'check', '--state', stateFile, '--run-id', ext.runId, '--repo-dir', ext.repo, '--actor-id', String(ACTOR), '--timeout-min', '10']), /"status":"clean"/)
+  // Fail capture first: must stop blocked without promoting even though gate passes and cs.head != catchupSha.
+  expect(ext.drive(null, ['--promote', '--codex-state', stateFile, '--codex-repo-dir', ext.repo], { STUB_WRITER_FAIL: 'before:integration-review-capture' }), 2, 'terminal-blocker', 'external carry without capture refuses promote when capture fails')
+  assert.equal(ext.writeCount('ready'), 0)
+  // Now re-run without failure: captures carry authority and promotes.
+  expect(ext.drive(null, ['--promote', '--codex-state', stateFile, '--codex-repo-dir', ext.repo]), 20, 'handoff-complete', 'external carry captures carry authority before promote')
+  assert.ok(ext.record().interventions.some((i) => i.note.includes('integration-review-authority v1 carry ')), 'carry authority retained in run.json for external carry')
+}
+console.log('PASS: R2 Finding 1 external carry captures carry authority before promote')
+
+// 19. R2 Finding 2 (Property B): explicit --retry-catchup clears unresolved catch-up request on unmoved head.
+{
+  const rc = fixture({ policy: shipToml })
+  const { stateFile } = setupCodexClean(rc)
+  rc.sh(process.execPath, [writer, 'checker-cycle-receipt', '--owner-token', rc.token, '--slate', rc.slate, '--session', 'fixture', '--run-id', rc.runId, '--state', stateFile, '--repo-dir', rc.repo])
+  const { catchupSha } = addBehindCatchup(rc)
+  expect(rc.drive(null, ['--promote', '--codex-state', stateFile, '--codex-repo-dir', rc.repo, '--wait-seconds', '10', '--interval-seconds', '1'], { STUB_UB_MODE: 'fail' }), 2, 'terminal-blocker', 'failed update-branch leaves unresolved request')
+  expect(rc.drive(null, ['--promote', '--retry-catchup', '--codex-state', stateFile, '--codex-repo-dir', rc.repo, '--wait-seconds', '10', '--interval-seconds', '1']), 20, 'handoff-complete', '--retry-catchup retries on unmoved head and promotes')
+  assert.equal(rc.writeCount('update-branch'), 1)
+  assert.equal(git(rc.repo, 'rev-parse', 'HEAD'), catchupSha)
+}
+console.log('PASS: R2 Finding 2 --retry-catchup retries unresolved same-head request')
+
+// 20. R2 Finding 3 (Property C): final live checker check runs before update-branch; late finding stops without recording or sending PUT.
+{
+  const pc = fixture({ policy: shipToml })
+  const { stateFile, codex } = setupCodexClean(pc)
+  pc.sh(process.execPath, [writer, 'checker-cycle-receipt', '--owner-token', pc.token, '--slate', pc.slate, '--session', 'fixture', '--run-id', pc.runId, '--state', stateFile, '--repo-dir', pc.repo])
+  addBehindCatchup(pc)
+  const lateAt = new Date(Date.now() + 2000).toISOString().replace(/\.\d{3}Z$/, 'Z')
+  pc.edit((d) => {
+    d.comments[pc.PR].push({
+      id: 250,
+      body: `**Reviewed commit:** \`${pc.head}\`\n\nP1: late finding on reviewed head\n`,
+      issue_url: `https://api.github.com/repos/example/repo/issues/${pc.PR}`,
+      created_at: lateAt, updated_at: lateAt, user: codex,
+    })
+  })
+  const preRes = expect(pc.drive(null, ['--promote', '--codex-state', stateFile, '--codex-repo-dir', pc.repo, '--wait-seconds', '10', '--interval-seconds', '1']), 2, 'terminal-blocker', 'late finding stops final pre-catchup checker check')
+  assert.equal(pc.calls().filter((line) => line.includes('update-branch')).length, 0, 'no update-branch PUT when pre-catchup check is not clean')
+  assert.equal(existsSync(join(pc.dir, 'drive-handoff.json')), false, 'no catchup recorded when pre-catchup check fails')
+  assert.match(preRes.outcome.next_action.reason, /findings|10/, 'stop reason names checker answer')
+}
+console.log('PASS: R2 Finding 3 final checker check stops on late finding with nothing recorded or sent')
+
+// 21. R2 Finding 4 & 5 (Property D): separate --codex-repo-dir clone syncs even when lane.head === targetHead, and fetches refs/heads/<branch> despite a matching tag.
+{
+  const sc = fixture({ policy: shipToml })
+  const codexClone = join(tmp, `codex-clone-${sc.n}`)
+  git(tmp, 'clone', '-q', `file://${sc.remote}`, codexClone)
+  identify(codexClone)
+
+  const stateFile = join(git(sc.repo, 'rev-parse', '--path-format=absolute', '--git-common-dir'), 'integrate-codex/example/repo', `${sc.PR}.json`)
+  mkdirSync(join(stateFile, '..'), { recursive: true })
+  const codex = { id: 199175422, login: 'chatgpt-codex-connector[bot]', type: 'Bot' }
+  const now = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z')
+  sc.edit((d) => { d.users = { [codex.login]: codex } })
+  sc.sh('bash', [checker, 'reserve', '--state', stateFile, '--repo', 'example/repo', '--pr', String(sc.PR), '--head', sc.head, '--attempt', '1', '--run-id', sc.runId, '--timeout-min', '10', '--finder', 'codex-cloud'])
+  sc.write('integration-review-capture', '--state', stateFile, '--authority-kind', 'reserve')
+  sc.edit((d) => { d.comments[sc.PR] = [{ id: 200, body: '@codex review', issue_url: `https://api.github.com/repos/example/repo/issues/${sc.PR}`, created_at: now, updated_at: now, user: { id: ACTOR, login: 'solo-writer', type: 'User' } }] })
+  sc.sh('bash', [checker, 'attach', '--state', stateFile, '--trigger-id', '200'])
+  sc.edit((d) => { d.reactions = { 200: [{ id: 901, content: '+1', created_at: now, user: codex }] } })
+  sc.write('integration-review-capture', '--state', stateFile, '--authority-kind', 'attach')
+  assert.match(sc.sh('bash', [checker, 'check', '--state', stateFile, '--run-id', sc.runId, '--repo-dir', codexClone, '--actor-id', String(ACTOR), '--timeout-min', '10']), /"status":"clean"/)
+  sc.sh(process.execPath, [writer, 'checker-cycle-receipt', '--owner-token', sc.token, '--slate', sc.slate, '--session', 'fixture', '--run-id', sc.runId, '--state', stateFile, '--repo-dir', codexClone])
+
+  const { catchupSha } = addBehindCatchup(sc)
+  // Push a matching tag onto remote (and create it in codexClone) after setup (Finding 5).
+  git(sc.repo, 'push', '-q', 'origin', `${sc.head}:refs/tags/${sc.branch}`)
+  git(codexClone, 'tag', sc.branch, sc.head)
+  // Step 1 (Finding 5): fetch refs/heads/<branch> succeeds even with colliding tag, catch-up lands. Simulate separate codexClone fetch failing right after lane ff (Finding 4).
+  const realGit = execFileSync('sh', ['-c', 'command -v git'], { env: baseEnv, encoding: 'utf8' }).trim()
+  const failCodexFetch = join(tmp, 'fail-codex-fetch-git')
+  mkdirSync(failCodexFetch, { recursive: true })
+  writeFileSync(join(failCodexFetch, 'git'), `#!/bin/sh
+if [ "$1" = "-C" ] && [ "$2" = "${codexClone}" ] && [ "$3" = "fetch" ]; then
+  echo "simulated fetch failure" >&2
+  exit 128
+fi
+exec "${realGit}" "$@"
+`, { mode: 0o755 })
+  expect(sc.drive(null, ['--promote', '--codex-state', stateFile, '--codex-repo-dir', codexClone, '--wait-seconds', '10', '--interval-seconds', '1'], { PATH: `${failCodexFetch}:${sc.env.PATH}` }), 2, 'terminal-blocker', 'failed codexRepoDir fetch stops blocked rather than reporting did not carry')
+  assert.equal(git(sc.repo, 'rev-parse', 'HEAD'), catchupSha, 'lane branch already fast-forwarded despite tag collision')
+  // Resume without failing git: even though lane.head === catchupSha, codexClone syncs cleanly, carries, and promotes.
+  const synced = expect(sc.drive(null, ['--promote', '--codex-state', stateFile, '--codex-repo-dir', codexClone, '--wait-seconds', '10', '--interval-seconds', '1']), 20, 'handoff-complete', 'resumed sync of separate codexRepoDir carries and promotes')
+  assert.equal(synced.outcome.head, catchupSha)
+}
+console.log('PASS: R2 Findings 4 and 5 sync checkouts idempotently and fetch refs/heads/<branch> despite tag collision')
+
+// 22. R2 Finding 6 (Property E): checks-pending at gate returns waiting (11), while checks-failing keeps stopping (2).
+{
+  const pg = fixture()
+  const pgClean = pg.result('collection-clean-stable-head')
+  pg.edit((d) => {
+    d.check_runs_by_head = { [pg.head]: [{ name: 'build', status: 'in_progress', conclusion: null }] }
+  })
+  const waitGate = expect(pg.drive(pgClean, ['--promote']), 11, 'waiting', 'checks-pending at gate returns waiting (11)')
+  assert.equal(waitGate.outcome.next_action.kind, 'wait')
+  assert.equal(waitGate.outcome.next_action.event, `CI checks on ${pg.head}`)
+  assert.equal(pg.writeCount('ready'), 0)
+
+  pg.edit((d) => {
+    d.check_runs_by_head = { [pg.head]: [{ name: 'build', status: 'completed', conclusion: 'failure' }] }
+  })
+  expect(pg.drive(pgClean, ['--promote']), 2, 'terminal-blocker', 'failed required check at gate keeps stopping (2)')
+}
+console.log('PASS: R2 Finding 6 checks-pending reports waiting (11) while failed checks still stop (2)')
 JS

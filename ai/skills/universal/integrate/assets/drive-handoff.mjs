@@ -13,7 +13,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 const here = dirname(fileURLToPath(import.meta.url))
 const support = join(here, '../../dev-flow-support/assets')
 const tool = 'drive-handoff.sh'
-const usage = `usage: ${tool} --repo OWNER/REPO --pr N --slate ID --session ID --run-id ID [--result FILE --actor-id ID] [--adjudication FILE] [--codex-state FILE --codex-repo-dir DIR] [--sections LIST] [--repo-root DIR] [--owner-token TOKEN] [--command-timeout-ms N] [--promote] [--allow-edited-root ID]... [--wait-seconds N] [--interval-seconds N]`
+const usage = `usage: ${tool} --repo OWNER/REPO --pr N --slate ID --session ID --run-id ID [--result FILE --actor-id ID] [--adjudication FILE] [--codex-state FILE --codex-repo-dir DIR] [--sections LIST] [--repo-root DIR] [--owner-token TOKEN] [--command-timeout-ms N] [--promote] [--retry-catchup] [--allow-edited-root ID]... [--wait-seconds N] [--interval-seconds N]`
 const EXIT = { rendered: 0, blocked: 2, judgment: 10, waiting: 11, retry: 12, notHandoff: 13, stale: 14, promoted: 20 }
 const COMMAND_TIMEOUT_MS = 180_000
 const COMMAND_GRACE_MS = 1000
@@ -185,7 +185,7 @@ let scratch
 
 function parse(argv) {
   const values = ['repo', 'pr', 'slate', 'session', 'run-id', 'result', 'actor-id', 'adjudication', 'codex-state', 'codex-repo-dir', 'sections', 'repo-root', 'owner-token', 'command-timeout-ms', 'wait-seconds', 'interval-seconds']
-  const o = { promote: false, allowEditedRoots: [] }
+  const o = { promote: false, retryCatchup: false, allowEditedRoots: [] }
   for (let i = 0; i < argv.length; i++) {
     const raw = argv[i]
     if (!raw.startsWith('--')) stop(EXIT.blocked, usage)
@@ -193,6 +193,11 @@ function parse(argv) {
     if (name === 'promote') {
       if (o.promote) stop(EXIT.blocked, usage)
       o.promote = true
+      continue
+    }
+    if (name === 'retry-catchup') {
+      if (o.retryCatchup) stop(EXIT.blocked, usage)
+      o.retryCatchup = true
       continue
     }
     if (name === 'allow-edited-root') {
@@ -207,6 +212,7 @@ function parse(argv) {
   }
   if (['repo', 'pr', 'slate', 'session', 'run-id'].some((n) => !o[n])) stop(EXIT.blocked, usage)
   if (!o.promote && (!o.result || !o['actor-id'])) stop(EXIT.blocked, usage)
+  if (o.retryCatchup && !o.promote) stop(EXIT.blocked, '--retry-catchup requires --promote')
   if (o.result && !o['actor-id']) stop(EXIT.blocked, usage)
   if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(o.repo) || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(o['run-id']) ||
       !/^[1-9][0-9]*$/.test(o.pr) || (o['actor-id'] !== undefined && !/^[1-9][0-9]*$/.test(o['actor-id']))) {
@@ -626,29 +632,83 @@ async function main(o, bind, note) {
     }
   }
 
-  const hasCarryAuthority = (targetHead) => {
-    let entries
-    try { entries = retainedAuthorities(record(), { common, runId: o['run-id'] }) } catch (err) {
-      stop(EXIT.blocked, err.message)
+  const readPrRestMeta = (expectedHead) => {
+    const prRestMeta = JSON.parse(must('gh api pull', run('gh', ['api', `repos/${o.repo}/pulls/${o.pr}`])).stdout)
+    if (prRestMeta.state !== 'open' || prRestMeta.head?.sha !== expectedHead) {
+      stop(EXIT.stale, `PR #${o.pr} moved while syncing head ${expectedHead} (head ${prRestMeta.head?.sha})`)
     }
-    return entries.some((item) => item.kind === 'carry' && item.authority?.snapshot?.carry?.attests_head === targetHead)
+    return { fetchUrl: prRestMeta.head?.repo?.clone_url || 'origin', headRef: prRestMeta.head?.ref || prBefore.headRefName }
   }
 
-  const fastForwardLocal = (targetHead, fetchUrl, headRefName) => {
-    assertLaneBranchCheckedOut()
-    if (run('git', ['cat-file', '-e', `${targetHead}^{commit}`]).status !== 0) {
-      must('git fetch', run('git', ['fetch', fetchUrl, headRefName]))
+  const syncCheckouts = (targetHead, resolveMeta) => {
+    const needLaneSync = lane.head !== targetHead
+    const separateCodex = Boolean(codexRepoDir && realpathSync(codexRepoDir) !== root)
+    const hasCommit = (dir) => run('git', [...(dir ? ['-C', dir] : []), 'cat-file', '-e', `${targetHead}^{commit}`]).status === 0
+    const needLaneFetch = needLaneSync && !hasCommit(null)
+    const needCodexFetch = separateCodex && !hasCommit(codexRepoDir)
+    let meta
+    const getMeta = () => {
+      if (!meta) meta = resolveMeta()
+      const rawRef = meta.headRef || prBefore.headRefName
+      if (!rawRef) stop(EXIT.blocked, `PR #${o.pr} carries no headRefName`)
+      const refSpec = rawRef.startsWith('refs/heads/') ? rawRef : `refs/heads/${rawRef}`
+      return { fetchUrl: meta.fetchUrl || 'origin', refSpec }
     }
-    must('git merge --ff-only', run('git', ['merge', '--ff-only', targetHead]))
-    const localHead = must('git rev-parse HEAD', run('git', ['rev-parse', 'HEAD'])).stdout.trim()
-    if (localHead !== targetHead) stop(EXIT.blocked, `local HEAD after fast-forward is ${localHead}, expected ${targetHead}`)
-    lane.head = targetHead
-    bind(contextRef(targetHead))
-    if (codexRepoDir && realpathSync(codexRepoDir) !== root) {
-      if (run('git', ['-C', codexRepoDir, 'cat-file', '-e', `${targetHead}^{commit}`]).status !== 0) {
-        must('git fetch codex-repo-dir', run('git', ['-C', codexRepoDir, 'fetch', fetchUrl, headRefName]))
+    if (needLaneSync) {
+      assertLaneBranchCheckedOut()
+      if (needLaneFetch) {
+        const { fetchUrl, refSpec } = getMeta()
+        must('git fetch', run('git', ['fetch', fetchUrl, refSpec]))
       }
+      must('git merge --ff-only', run('git', ['merge', '--ff-only', targetHead]))
+      const localHead = must('git rev-parse HEAD', run('git', ['rev-parse', 'HEAD'])).stdout.trim()
+      if (localHead !== targetHead) stop(EXIT.blocked, `local HEAD after fast-forward is ${localHead}, expected ${targetHead}`)
+      lane.head = targetHead
+      bind(contextRef(targetHead))
     }
+    if (needCodexFetch) {
+      const { fetchUrl, refSpec } = getMeta()
+      must('git fetch codex-repo-dir', run('git', ['-C', codexRepoDir, 'fetch', fetchUrl, refSpec]))
+    }
+  }
+
+  const ensureCarryAuthority = (targetHead) => {
+    if (!needCodex || !codexStatePath || !existsSync(codexStatePath)) return
+    const cs = read(codexStatePath)
+    if (cs?.carry?.attests_head !== targetHead) return
+    if (!codexRepoDir) stop(EXIT.blocked, `codex-cloud state attests carried head ${targetHead}; pass --codex-state and --codex-repo-dir`)
+    const retainsCarry = () => {
+      let entries
+      try { entries = retainedAuthorities(record(), { common, runId: o['run-id'] }) } catch (err) {
+        stop(EXIT.blocked, err.message)
+      }
+      return entries.some((item) => item.kind === 'carry' && item.authority?.snapshot?.carry?.attests_head === targetHead)
+    }
+    if (retainsCarry()) return
+    syncCheckouts(targetHead, () => readPrRestMeta(targetHead))
+    writer('integration-review-capture', '--state', codexStatePath, '--authority-kind', 'carry', '--repo-dir', codexRepoDir)
+    note({ kind: 'review', ref: `codex-cloud carried to ${targetHead}` })
+    if (!retainsCarry()) {
+      stop(EXIT.blocked, `codex-cloud state attests carried head ${targetHead}, but run.json lacks retained carry authority`)
+    }
+  }
+
+  const runCodexCheck = (targetHead) => {
+    const res = run('bash', [
+      join(here, 'check-codex-cloud-review.sh'), 'check',
+      '--state', codexStatePath, '--run-id', o['run-id'],
+      '--repo-dir', codexRepoDir, '--actor-id', '199175422',
+    ])
+    checkTimeout('check-codex-cloud-review check', res)
+    if (res.stderr) process.stderr.write(res.stderr)
+    let parsed
+    try { parsed = JSON.parse(res.stdout) } catch { parsed = null }
+    const attested = parsed?.head === targetHead || parsed?.carried?.attests_head === targetHead
+    if (res.status === 0 && parsed?.status === 'clean' && attested) return
+    const answer = parsed?.status
+      ? `${parsed.status}${parsed.detail ? `: ${parsed.detail}` : ''}`
+      : ((res.stderr ?? '').trim().split('\n').at(-1) || `exit ${res.status ?? res.signal}`)
+    stop(res.status === 14 ? EXIT.stale : EXIT.blocked, `check-codex-cloud-review check failed on ${targetHead} (${answer})`)
   }
 
   const settleAndCarry = (targetHead) => {
@@ -675,68 +735,38 @@ async function main(o, bind, note) {
     if (!needCodex) return null
     if (!codexStatePath || !codexRepoDir) stop(EXIT.blocked, 'codex-cloud is required on catch-up head; pass --codex-state and --codex-repo-dir')
     const cs = existsSync(codexStatePath) ? read(codexStatePath) : null
-    if (cs?.head === targetHead) {
-      if (cs?.carry?.attests_head === targetHead) {
-        if (!hasCarryAuthority(targetHead)) {
-          writer('integration-review-capture', '--state', codexStatePath, '--authority-kind', 'carry', '--repo-dir', codexRepoDir)
-          note({ kind: 'review', ref: `codex-cloud carried to ${targetHead}` })
-        }
-        const recheckRes = run('bash', [
-          join(here, 'check-codex-cloud-review.sh'), 'check',
-          '--state', codexStatePath, '--run-id', o['run-id'],
-          '--repo-dir', codexRepoDir, '--actor-id', '199175422',
-        ])
-        checkTimeout('check-codex-cloud-review check', recheckRes)
-        if (recheckRes.stderr) process.stderr.write(recheckRes.stderr)
-        if (recheckRes.status !== 0) {
-          const said = (recheckRes.stderr ?? '').trim().split('\n').at(-1)
-          stop(recheckRes.status === 14 ? EXIT.stale : EXIT.blocked, `check-codex-cloud-review check failed on ${targetHead} (exit ${recheckRes.status ?? recheckRes.signal})${said ? `: ${said}` : ''}`)
+    if (cs?.carry?.attests_head !== targetHead && cs?.head !== targetHead) {
+      const codexEntries = (policy.stages?.integration?.finder ?? []).filter((f) => f.id === 'codex-cloud')
+      if (codexEntries.length > 1) stop(EXIT.blocked, 'duplicate codex-cloud finder policy in policy.json')
+      const carryPolicy = codexEntries[0]?.carry ?? 'identity'
+      if (carryPolicy === 'fresh') {
+        return {
+          _code: EXIT.rendered,
+          detail: `Catch-up landed at ${targetHead} and CI settled, but codex-cloud carry policy is fresh so a new review cycle is owed before promotion.`,
+          next_action: { kind: 'continue', stage: 'integration' },
         }
       }
-      return null
-    }
-
-    const codexEntries = (policy.stages?.integration?.finder ?? []).filter((f) => f.id === 'codex-cloud')
-    if (codexEntries.length > 1) stop(EXIT.blocked, 'duplicate codex-cloud finder policy in policy.json')
-    const carryPolicy = codexEntries[0]?.carry ?? 'identity'
-    if (carryPolicy === 'fresh') {
-      return {
-        _code: EXIT.rendered,
-        detail: `Catch-up landed at ${targetHead} and CI settled, but codex-cloud carry policy is fresh so a new review cycle is owed before promotion.`,
-        next_action: { kind: 'continue', stage: 'integration' },
+      const carryRes = run('bash', [
+        join(here, 'check-codex-cloud-review.sh'), 'carry',
+        '--state', codexStatePath, '--head', targetHead,
+        '--run-id', o['run-id'], '--repo-dir', codexRepoDir,
+      ])
+      checkTimeout('check-codex-cloud-review carry', carryRes)
+      if (carryRes.stderr) process.stderr.write(carryRes.stderr)
+      if (carryRes.status === 17) {
+        return {
+          _code: EXIT.rendered,
+          detail: `Catch-up landed at ${targetHead} and CI settled, but the prior codex-cloud verdict did not carry (exit 17); a new review cycle is owed before promotion.`,
+          next_action: { kind: 'continue', stage: 'integration' },
+        }
+      }
+      if (carryRes.status !== 0) {
+        const said = (carryRes.stderr ?? '').trim().split('\n').at(-1)
+        stop(carryRes.status === 14 ? EXIT.stale : EXIT.blocked, `check-codex-cloud-review carry failed (exit ${carryRes.status ?? carryRes.signal})${said ? `: ${said}` : ''}`)
       }
     }
-    const carryRes = run('bash', [
-      join(here, 'check-codex-cloud-review.sh'), 'carry',
-      '--state', codexStatePath, '--head', targetHead,
-      '--run-id', o['run-id'], '--repo-dir', codexRepoDir,
-    ])
-    checkTimeout('check-codex-cloud-review carry', carryRes)
-    if (carryRes.stderr) process.stderr.write(carryRes.stderr)
-    if (carryRes.status === 17) {
-      return {
-        _code: EXIT.rendered,
-        detail: `Catch-up landed at ${targetHead} and CI settled, but the prior codex-cloud verdict did not carry (exit 17); a new review cycle is owed before promotion.`,
-        next_action: { kind: 'continue', stage: 'integration' },
-      }
-    }
-    if (carryRes.status !== 0) {
-      const said = (carryRes.stderr ?? '').trim().split('\n').at(-1)
-      stop(carryRes.status === 14 ? EXIT.stale : EXIT.blocked, `check-codex-cloud-review carry failed (exit ${carryRes.status ?? carryRes.signal})${said ? `: ${said}` : ''}`)
-    }
-    writer('integration-review-capture', '--state', codexStatePath, '--authority-kind', 'carry', '--repo-dir', codexRepoDir)
-    note({ kind: 'review', ref: `codex-cloud carried to ${targetHead}` })
-    const recheckRes = run('bash', [
-      join(here, 'check-codex-cloud-review.sh'), 'check',
-      '--state', codexStatePath, '--run-id', o['run-id'],
-      '--repo-dir', codexRepoDir, '--actor-id', '199175422',
-    ])
-    checkTimeout('check-codex-cloud-review check', recheckRes)
-    if (recheckRes.stderr) process.stderr.write(recheckRes.stderr)
-    if (recheckRes.status !== 0) {
-      const said = (recheckRes.stderr ?? '').trim().split('\n').at(-1)
-      stop(recheckRes.status === 14 ? EXIT.stale : EXIT.blocked, `check-codex-cloud-review check failed on ${targetHead} (exit ${recheckRes.status ?? recheckRes.signal})${said ? `: ${said}` : ''}`)
-    }
+    ensureCarryAuthority(targetHead)
+    runCodexCheck(targetHead)
     return null
   }
 
@@ -765,12 +795,7 @@ async function main(o, bind, note) {
   }
 
   const runPromote = (targetHead) => {
-    if (!alreadyPromoted && needCodex && codexStatePath && existsSync(codexStatePath)) {
-      const cs = read(codexStatePath)
-      if (cs?.head === targetHead && cs?.carry?.attests_head === targetHead && !hasCarryAuthority(targetHead)) {
-        stop(EXIT.blocked, `codex-cloud state attests carried head ${targetHead}, but run.json lacks retained carry authority`)
-      }
-    }
+    if (!alreadyPromoted) ensureCarryAuthority(targetHead)
     const argv = [
       join(here, 'promote.sh'),
       '--repo', o.repo, '--pr', o.pr, '--head', targetHead, '--record', directory,
@@ -893,30 +918,21 @@ async function main(o, bind, note) {
     return runPromote(lane.head)
   }
 
-  // Invariant 2 (Ruling 2): stop if a catch-up request has neither a landed head nor a guaranteed-writeless refusal.
+  // Unresolved catch-up requests only gate the head they requested unless --retry-catchup is passed.
   const priorCatchup = readState()?.catchup
-  if (priorCatchup && priorCatchup.status !== 'landed' && priorCatchup.status !== 'refused-writeless' && priorCatchup.result_head === undefined) {
-    if (prBefore.headRefOid === priorCatchup.requested_head) {
-      stop(EXIT.blocked, `a catch-up request was already recorded for ${priorCatchup.requested_head} with no result, and the PR head has not moved; inspect GitHub before retrying`)
-    }
-    stop(EXIT.stale, `a catch-up request was already recorded for ${priorCatchup.requested_head} with no result, and the PR head moved to ${prBefore.headRefOid}`)
+  const unresolvedCatchup = priorCatchup && priorCatchup.status !== 'landed' && priorCatchup.status !== 'refused-writeless' && priorCatchup.result_head === undefined
+  if (unresolvedCatchup && prBefore.headRefOid === priorCatchup.requested_head && !o.retryCatchup) {
+    stop(EXIT.blocked, `a catch-up request was already recorded for ${priorCatchup.requested_head} with no result, and the PR head has not moved; inspect GitHub, then re-run with --retry-catchup`)
   }
 
-  // Invariant 1: resume an already-landed catch-up through local ff, CI wait, carry, capture, gate, and promote.
+  // Resume an already-landed catch-up through checkout sync, CI wait, carry, capture, gate, and promote.
   const resumingCatchup = Boolean(priorCatchup?.status === 'landed' && /^[0-9a-f]{40}$/.test(priorCatchup.result_head ?? '') &&
     prBefore.headRefOid === priorCatchup.result_head &&
     (lane.head === priorCatchup.requested_head || lane.head === priorCatchup.result_head))
   if (resumingCatchup) {
     currentHead = priorCatchup.result_head
     bind(contextRef(currentHead))
-    if (lane.head !== currentHead) {
-      assertLaneBranchCheckedOut()
-      const prRestResume = JSON.parse(must('gh api pull', run('gh', ['api', `repos/${o.repo}/pulls/${o.pr}`])).stdout)
-      if (prRestResume.state !== 'open' || prRestResume.head?.sha !== currentHead) {
-        stop(EXIT.stale, `PR #${o.pr} moved while resuming catch-up head ${currentHead} (head ${prRestResume.head?.sha})`)
-      }
-      fastForwardLocal(currentHead, prRestResume.head?.repo?.clone_url || 'origin', prRestResume.head?.ref || prBefore.headRefName)
-    }
+    syncCheckouts(currentHead, () => readPrRestMeta(currentHead))
     if (!prBefore.isDraft) return runPromote(currentHead)
     const resumePending = settleAndCarry(currentHead)
     if (resumePending) return resumePending
@@ -927,11 +943,22 @@ async function main(o, bind, note) {
     if (prBefore.headRefOid !== currentHead) {
       stop(EXIT.stale, `the PR head is ${prBefore.headRefOid}, not ${currentHead}; collect again on the new head`)
     }
+    if (needCodex && codexRepoDir) syncCheckouts(currentHead, () => readPrRestMeta(currentHead))
     if (!prBefore.isDraft) return runPromote(currentHead)
   }
 
   const staleConditions = new Set(['head-moved', 'content-moved', 'base-retargeted', 'codex-stale'])
-  const stopForGate = ({ parsed, res }) => {
+  const stopForGate = ({ parsed, res }, targetHead) => {
+    if (parsed.condition === 'checks-pending') {
+      stop(EXIT.waiting, parsed.detail || `CI checks are still pending on ${targetHead}`, {
+        next_action: {
+          kind: 'wait',
+          event: `CI checks on ${targetHead}`,
+          responsible: 'orchestrator',
+          overdue_after_seconds: o.waitSeconds,
+        },
+      })
+    }
     const code = staleConditions.has(parsed.condition) ? EXIT.stale : EXIT.blocked
     stop(code, parsed.detail || `readiness-gate check failed with ${parsed.condition} (exit ${res.status ?? res.signal})`)
   }
@@ -950,11 +977,10 @@ async function main(o, bind, note) {
         next_action: { kind: 'continue', stage: 'integration' },
       }
     }
-    stopForGate(initialGate)
+    stopForGate(initialGate, currentHead)
   }
 
-  // Behind base: confirm same head/base/lane-branch before recording request, catch up via update-branch.sh,
-  // record landed head or writeless refusal, ff local branch, settle CI, carry, capture, re-gate, and promote.
+  // Behind base: verify live PR head/base, confirm codex check passes before sending catch-up, then record & send.
   const prRest = JSON.parse(must('gh api pull', run('gh', ['api', `repos/${o.repo}/pulls/${o.pr}`])).stdout)
   if (prRest.state !== 'open' || prRest.draft !== true || prRest.head?.sha !== currentHead) {
     stop(EXIT.stale, `PR #${o.pr} state moved before catch-up (state ${prRest.state}, draft ${prRest.draft}, head ${prRest.head?.sha})`)
@@ -967,6 +993,11 @@ async function main(o, bind, note) {
   if (!headRef) stop(EXIT.blocked, `PR #${o.pr} metadata carries no head ref`)
   // Invariant 4: verify repo root is checked out on the lane branch before recording or sending a catch-up.
   assertLaneBranchCheckedOut()
+  if (needCodex) {
+    if (!codexStatePath || !codexRepoDir) stop(EXIT.blocked, 'codex-cloud is required before catch-up; pass --codex-state and --codex-repo-dir')
+    syncCheckouts(currentHead, () => ({ fetchUrl: prRest.head?.repo?.clone_url || 'origin', headRef }))
+    runCodexCheck(currentHead)
+  }
   const finderStates = collectFinderStates()
   const requestedAt = new Date().toISOString()
   recordCatchup({ requested_head: currentHead, base: gatedBase, requested_at: requestedAt })
@@ -994,7 +1025,7 @@ async function main(o, bind, note) {
   if (!/^[0-9a-f]{40}$/.test(newHead)) stop(EXIT.blocked, `update-branch.sh returned invalid catch-up OID: ${newHead}`)
   recordCatchup({ requested_head: currentHead, base: gatedBase, requested_at: requestedAt, result_head: newHead, status: 'landed' })
 
-  fastForwardLocal(newHead, prRest.head?.repo?.clone_url || 'origin', headRef)
+  syncCheckouts(newHead, () => ({ fetchUrl: prRest.head?.repo?.clone_url || 'origin', headRef }))
   const carryPending = settleAndCarry(newHead)
   if (carryPending) return carryPending
 
@@ -1009,7 +1040,7 @@ async function main(o, bind, note) {
       next_action: { kind: 'continue', stage: 'integration' },
     }
   }
-  stopForGate(postGate)
+  stopForGate(postGate, newHead)
 }
 
 async function handoff({ args, port, interrupted }) {

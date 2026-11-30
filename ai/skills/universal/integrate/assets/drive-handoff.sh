@@ -7,7 +7,7 @@
 #   --run-id ID [--result FILE --actor-id ID] [--adjudication FILE]
 #   [--codex-state FILE --codex-repo-dir DIR] [--sections LIST]
 #   [--repo-root DIR] [--owner-token TOKEN] [--command-timeout-ms N]
-#   [--promote] [--allow-edited-root ID]... [--wait-seconds N]
+#   [--promote] [--retry-catchup] [--allow-edited-root ID]... [--wait-seconds N]
 #   [--interval-seconds N]
 #
 # Run it in the lane's worktree (or name it with --repo-root). --result is the
@@ -18,7 +18,9 @@
 # step 8 evaluates readiness-gate.sh, catches a behind draft up through
 # update-branch.sh (with fresh CI via settle-wait.sh checks and eligible Codex
 # verdict carry via check-codex-cloud-review.sh carry), re-runs the gate, and
-# promotes only through promote.sh. The owner token may come from
+# promotes only through promote.sh. --retry-catchup retries an unresolved
+# catch-up request when the PR head has not moved after inspecting GitHub. The
+# owner token may come from
 # RUN_RECORD_OWNER_TOKEN. Each command defaults to a
 # 180000 ms timeout. --command-timeout-ms sets a positive integer in milliseconds.
 # A timeout stops the command's process group. The driver forwards SIGINT,
@@ -137,7 +139,8 @@
 #   10 judgment needed: the retained result's findings have no recorded
 #      adjudication
 #   11 waiting: the result, or what its collection still owes, names a
-#      predicate that is still pending (or CI pending after catch-up)
+#      predicate that is still pending (or CI pending from settle-wait.sh or
+#      readiness-gate.sh checks-pending)
 #   12 retry: the result, or what its collection still owes, asks for the one
 #      bounded collection retry. A command timeout uses the driver's own retry
 #      key (drive-handoff.sh:12) and names the command and any stale lock recovery

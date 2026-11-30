@@ -557,8 +557,10 @@ Exit 0 continues integration once those writes are current (or, under
 because the retained result's findings have no recorded adjudication; the
 outcome's evidence names each finding.
 Exits 11 and 12 carry the integrator result's own `wait` and `retry` actions
-unchanged (or `wait` with event `CI checks on <head>` under `--promote` when the
-catch-up CI wait expires). A command timeout also exits 12, with the driver's own
+unchanged (or `wait` with event `CI checks on <head>` under `--promote` when CI
+checks are still pending on catch-up or at `readiness-gate.sh`; pass
+`--retry-catchup` under `--promote` only after inspecting GitHub when an
+unresolved catch-up left the PR head unmoved). A command timeout also exits 12, with the driver's own
 retry key (`drive-handoff.sh:12`) and the timed-out command in the detail (except
 a `promote.sh` timeout or signal, which reports exit 14 — remote state unknown,
 terminal blocker). If a helper leaves a stale lock, the detail names it and
