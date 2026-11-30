@@ -108,6 +108,16 @@ This renders harmon-init from the repo's own `.copier-answers.yml`, compares the
   ownership and ignore-based leniency cannot override it. Withholding still
   applies to those paths — the manifest says the template owns the path, not
   that the repo's copy is safe to print.
+- **`SUSPECT`** — a **companion triage signal** emitted beside a gating `DRIFT`
+  line for a regular, non-symlink, non-withheld shell script (`*.sh` or shell
+  shebang) whose repo copy defines **no shell function that the render does not
+  define** (`name()` and `function name` both count). Not an exemption: the
+  underlying `DRIFT` still gates, and `SUSPECT` never changes counts or exit
+  codes. It is a heuristic that over-reports on purpose. Limits: staged-only
+  content drift gets no `SUSPECT`; matches functions line-by-line
+  (definition-shaped lines in here-documents can suppress `SUSPECT`); skips
+  non-shell files; and does not flag a copy that retains a function the template
+  removed or renamed (or adds its own).
 
 Ignore rules drive two **independent** axes, because "does this gate?" and "is
 this safe to print?" are different questions:
