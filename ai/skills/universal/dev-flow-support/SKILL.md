@@ -545,17 +545,27 @@ could not be published or verified.
 
 `integrate/assets/drive-handoff.sh` is mapped there too. It drives the owner
 half of an integrator pass: validate the bounded result, retain it, record a
-supplied adjudication, publish the round's evidence and render the PR body.
-Exit 0 continues integration once all of those are current, and only for a
-complete collection. Exit 10 requests judgment because the retained result's
-findings have no recorded adjudication; the outcome's evidence names each
-finding.
+supplied adjudication, publish the round's evidence and render the PR body;
+with `--promote`, it also evaluates `readiness-gate.sh`, catches a behind draft
+up through `update-branch.sh` (with fresh CI via `settle-wait.sh checks` and
+eligible Codex verdict carry via `check-codex-cloud-review.sh carry`), and
+promotes only through `promote.sh`.
+Exit 0 continues integration once those writes are current (or, under
+`--promote`, when a catch-up needs a new review cycle or integrator pass, or
+`promote.sh` exit 12 asks for a fresh `promoted` audit). Exit 20 reports
+`handoff-complete` only when `promote.sh` exits 0. Exit 10 requests judgment
+because the retained result's findings have no recorded adjudication; the
+outcome's evidence names each finding.
 Exits 11 and 12 carry the integrator result's own `wait` and `retry` actions
-unchanged. A command timeout also exits 12, with the driver's own retry key
-(`drive-handoff.sh:12`) and the timed-out command in the detail. If a helper
-leaves a stale lock, the detail names it and explains how to recover. A timeout
-stops the command's process group. Before the run and head bind, a command
-timeout writes the diagnostic to stderr with no stdout.
+unchanged (or `wait` with event `CI checks on <head>` under `--promote` when CI
+checks are still pending on catch-up or at `readiness-gate.sh`; pass
+`--retry-catchup` under `--promote` only after inspecting GitHub when an
+unresolved catch-up left the PR head unmoved). A command timeout also exits 12, with the driver's own
+retry key (`drive-handoff.sh:12`) and the timed-out command in the detail (except
+a `promote.sh` timeout or signal, which reports exit 14 — remote state unknown,
+terminal blocker). If a helper leaves a stale lock, the detail names it and
+explains how to recover. A timeout stops the command's process group. Before the
+run and head bind, a command timeout writes the diagnostic to stderr with no stdout.
 
 The driver forwards SIGINT, SIGTERM and SIGHUP to the command's process group,
 then exits by the received signal with no outcome on stdout. A detached

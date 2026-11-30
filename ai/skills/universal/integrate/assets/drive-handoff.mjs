@@ -2,7 +2,7 @@
 // drive-handoff.mjs — the body of drive-handoff.sh (harmon-devkit#1919). The
 // wrapper's header is the documented contract: usage, the ordered steps, the
 // exit list the stage-outcome table maps, and the resume rules.
-import { readFileSync, writeFileSync, existsSync, realpathSync, mkdtempSync, rmSync, renameSync } from 'node:fs'
+import { readFileSync, writeFileSync, existsSync, lstatSync, readdirSync, realpathSync, mkdtempSync, rmSync, renameSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { createHash, randomBytes } from 'node:crypto'
 import { basename, join, resolve, dirname } from 'node:path'
@@ -13,11 +13,15 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 const here = dirname(fileURLToPath(import.meta.url))
 const support = join(here, '../../dev-flow-support/assets')
 const tool = 'drive-handoff.sh'
-const usage = `usage: ${tool} --repo OWNER/REPO --pr N --slate ID --session ID --run-id ID --result FILE --actor-id ID [--adjudication FILE] [--codex-state FILE --codex-repo-dir DIR] [--sections LIST] [--repo-root DIR] [--owner-token TOKEN] [--command-timeout-ms N]`
-const EXIT = { rendered: 0, blocked: 2, judgment: 10, waiting: 11, retry: 12, notHandoff: 13, stale: 14 }
+const usage = `usage: ${tool} --repo OWNER/REPO --pr N --slate ID --session ID --run-id ID [--result FILE --actor-id ID] [--adjudication FILE] [--codex-state FILE --codex-repo-dir DIR] [--sections LIST] [--repo-root DIR] [--owner-token TOKEN] [--command-timeout-ms N] [--promote] [--retry-catchup] [--allow-edited-root ID]... [--wait-seconds N] [--interval-seconds N]`
+const EXIT = { rendered: 0, blocked: 2, judgment: 10, waiting: 11, retry: 12, notHandoff: 13, stale: 14, promoted: 20 }
 const COMMAND_TIMEOUT_MS = 180_000
 const COMMAND_GRACE_MS = 1000
 const INTERRUPTS = ['SIGINT', 'SIGTERM', 'SIGHUP']
+
+export const commandRunOptions = (root, defaultTimeout, options = {}) => ({
+  cwd: root, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, timeout: defaultTimeout, ...options,
+})
 
 // The child leads its group. A timeout kills the group even if its leader
 // has exited, and a separate deadline closes pipes held open outside it.
@@ -180,16 +184,41 @@ const stop = (code, message, fields) => { throw new Stop(code, message, fields) 
 let scratch
 
 function parse(argv) {
-  const values = ['repo', 'pr', 'slate', 'session', 'run-id', 'result', 'actor-id', 'adjudication', 'codex-state', 'codex-repo-dir', 'sections', 'repo-root', 'owner-token', 'command-timeout-ms']
-  const o = {}
+  const values = ['repo', 'pr', 'slate', 'session', 'run-id', 'result', 'actor-id', 'adjudication', 'codex-state', 'codex-repo-dir', 'sections', 'repo-root', 'owner-token', 'command-timeout-ms', 'wait-seconds', 'interval-seconds']
+  const o = { promote: false, retryCatchup: false, allowEditedRoots: [] }
   for (let i = 0; i < argv.length; i++) {
-    const name = argv[i].replace(/^--/, '')
-    if (!argv[i].startsWith('--') || !values.includes(name) || argv[i + 1] === undefined || o[name] !== undefined) stop(EXIT.blocked, usage)
+    const raw = argv[i]
+    if (!raw.startsWith('--')) stop(EXIT.blocked, usage)
+    const name = raw.slice(2)
+    if (name === 'promote') {
+      if (o.promote) stop(EXIT.blocked, usage)
+      o.promote = true
+      continue
+    }
+    if (name === 'retry-catchup') {
+      if (o.retryCatchup) stop(EXIT.blocked, usage)
+      o.retryCatchup = true
+      continue
+    }
+    if (name === 'allow-edited-root') {
+      if (argv[i + 1] === undefined) stop(EXIT.blocked, usage)
+      const val = argv[++i]
+      if (!val || /\s/.test(val)) stop(EXIT.blocked, 'invalid --allow-edited-root')
+      o.allowEditedRoots.push(val)
+      continue
+    }
+    if (!values.includes(name) || argv[i + 1] === undefined || o[name] !== undefined) stop(EXIT.blocked, usage)
     o[name] = argv[++i]
   }
-  if (['repo', 'pr', 'slate', 'session', 'run-id', 'result', 'actor-id'].some((n) => !o[n])) stop(EXIT.blocked, usage)
+  if (['repo', 'pr', 'slate', 'session', 'run-id'].some((n) => !o[n])) stop(EXIT.blocked, usage)
+  if (!o.promote && (!o.result || !o['actor-id'])) stop(EXIT.blocked, usage)
+  if (o.adjudication && !o.result) stop(EXIT.blocked, '--adjudication requires --result')
+  if (o.retryCatchup && !o.promote) stop(EXIT.blocked, '--retry-catchup requires --promote')
+  if (o.result && !o['actor-id']) stop(EXIT.blocked, usage)
   if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(o.repo) || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(o['run-id']) ||
-      !/^[1-9][0-9]*$/.test(o.pr) || !/^[1-9][0-9]*$/.test(o['actor-id'])) stop(EXIT.blocked, 'invalid --repo, --run-id, --pr or --actor-id')
+      !/^[1-9][0-9]*$/.test(o.pr) || (o['actor-id'] !== undefined && !/^[1-9][0-9]*$/.test(o['actor-id']))) {
+    stop(EXIT.blocked, 'invalid --repo, --run-id, --pr or --actor-id')
+  }
   if (Boolean(o['codex-state']) !== Boolean(o['codex-repo-dir'])) stop(EXIT.blocked, '--codex-state and --codex-repo-dir go together')
   o.sections = (o.sections ?? 'deferred-findings').split(',')
   if (!o.sections.every((section) => /^[a-z][a-z-]*$/.test(section))) stop(EXIT.blocked, 'invalid --sections')
@@ -199,21 +228,26 @@ function parse(argv) {
   if (timeout !== undefined && (!/^[1-9][0-9]*$/.test(timeout) || !Number.isSafeInteger(Number(timeout)))) {
     stop(EXIT.blocked, '--command-timeout-ms must be a positive safe integer')
   }
+  const bound = (raw, label, fallback) => {
+    if (raw === undefined) return fallback
+    if (!/^[1-9][0-9]*$/.test(raw) || Number(raw) > 86_400) stop(EXIT.blocked, `${label} must be an integer from 1 to 86400`)
+    return Number(raw)
+  }
+  o.waitSeconds = bound(o['wait-seconds'], '--wait-seconds', 3600)
+  o.intervalSeconds = bound(o['interval-seconds'], '--interval-seconds', 30)
   return o
 }
 
 async function main(o, bind, note) {
   const root = realpathSync(o['repo-root'] ?? process.cwd())
   const timeout = Number(o['command-timeout-ms'] ?? COMMAND_TIMEOUT_MS)
-  const run = (command, argv, options = {}) => runCommand(command, argv, {
-    cwd: root, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, ...options, timeout,
-  })
-  const checkTimeout = (what, result, locks = [], publishLock) => {
+  const run = (command, argv, options = {}) => runCommand(command, argv, commandRunOptions(root, timeout, options))
+  const checkTimeout = (what, result, locks = [], publishLock, effectiveTimeout = timeout) => {
     if (result.error?.code === 'EINTR') throw result.error
     if (result.error?.code !== 'ETIMEDOUT') return
     const stale = publishLock ? [publishLock] : locks.filter(existsSync)
     const recovery = stale.length === 0 ? '' : `. After confirming no owner is running, remove any stale lock at ${stale.join(', ')} and re-run`
-    throw Object.assign(new Error(`${what} timed out after ${timeout} ms${recovery}`), { code: 'ETIMEDOUT' })
+    throw Object.assign(new Error(`${what} timed out after ${effectiveTimeout} ms${recovery}`), { code: 'ETIMEDOUT' })
   }
   // Match the run-record helpers' synchronous execution contract.
   const execute = (command, argv, options) => {
@@ -235,53 +269,105 @@ async function main(o, bind, note) {
   const read = (p) => JSON.parse(readFileSync(p, 'utf8'))
   const sha = (bytes) => createHash('sha256').update(bytes).digest('hex')
   const { branchHead, assertRunOwner, checkSlateLock, stateRoot } = await import(pathToFileURL(join(support, 'run-record.mjs')).href)
+  const { codexRequired, classifyIntegrationFinders } = await import(pathToFileURL(join(support, 'lib/integration-finder-requirements.mjs')).href)
+  const { retainedAuthorities } = await import(pathToFileURL(join(support, 'lib/integrator-review-authority.mjs')).href)
   const validator = join(support, 'validate-result-schemas.mjs')
   const render = join(support, 'render-dev-flow.sh')
 
   // 1. The run identity every outcome is bound to, then owner authority.
   const common = must('git rev-parse', run('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'])).stdout.trim()
+  const gitDir = must('git rev-parse --git-dir', run('git', ['rev-parse', '--path-format=absolute', '--git-dir'])).stdout.trim()
   const directory = join(common, 'dev-flow-v2/runs', o['run-id'])
   const lane = branchHead(directory, root, execute)
   const pointerPath = join(common, 'dev-flow-v2/active', `${sha(Buffer.from(lane.branch, 'utf8'))}.json`)
   const pointer = existsSync(pointerPath) ? read(pointerPath) : null
-  if (pointer?.run_id !== o['run-id'] || !Number.isInteger(pointer?.generation) || pointer.generation < 1) stop(EXIT.blocked, `run ${o['run-id']} is not the active run of branch ${lane.branch}`)
-  bind({ run: { run_id: o['run-id'], generation: pointer.generation }, head: lane.head })
   const runPath = join(directory, 'run.json')
   const recordLocks = [`${runPath}.wlock`, `${runPath}.wlock.break`]
   const registry = join(common, 'dev-flow-v2/locks/registry')
   const writerLocks = [...recordLocks, `${registry}.wlock`, `${registry}.wlock.break`]
   const record = () => read(runPath)
   const entry = record()
-  if (entry.outcome !== null) stop(EXIT.blocked, `run already ended with outcome ${entry.outcome}`)
+  const alreadyPromoted = o.promote && entry.outcome === 'ready-for-review' && entry.promotion?.head === lane.head
+  const pointerValid = pointer?.run_id === o['run-id'] && Number.isInteger(pointer?.generation) && pointer.generation >= 1
+  if (!alreadyPromoted && !pointerValid) stop(EXIT.blocked, `run ${o['run-id']} is not the active run of branch ${lane.branch}`)
+  if (alreadyPromoted && pointer && !pointerValid) stop(EXIT.blocked, `run ${o['run-id']} is not the active run of branch ${lane.branch}`)
+  const generation = pointerValid ? pointer.generation : 1
+  const contextRef = (headValue) => ({ run: { run_id: o['run-id'], generation }, head: headValue })
+  bind(contextRef(lane.head))
+  if (!alreadyPromoted && entry.outcome !== null) stop(EXIT.blocked, `run already ended with outcome ${entry.outcome}`)
   const { root: state } = stateRoot(root, execute)
   assertRunOwner(state, o.slate, o['run-id'])
   checkSlateLock({ root: state, slate: o.slate, session: o.session, ownerToken: o.token }, execute)
   if (entry.stage_transitions.at(-1).stage !== 'integration') stop(EXIT.blocked, `the run's active stage is ${entry.stage_transitions.at(-1).stage}, not integration`)
   if (entry.pr?.number !== Number(o.pr)) stop(EXIT.blocked, `the run is bound to PR ${entry.pr ? `#${entry.pr.number}` : 'nothing'}, not #${o.pr}`)
   const writer = (command, ...a) => must(`run-record ${command}`, run(process.execPath, [join(support, 'run-record.mjs'), command, '--slate', o.slate, '--session', o.session, '--run-id', o['run-id'], ...a], { env: { ...process.env, RUN_RECORD_OWNER_TOKEN: o.token } }), writerLocks)
+  const issue = /^run-([1-9][0-9]*)-/.exec(o['run-id'])?.[1]
+  const statePath = join(directory, 'drive-handoff.json')
+  const readState = () => (existsSync(statePath) ? read(statePath) : null)
+  const writeState = (nextState) => {
+    const candidate = `${statePath}.tmp.${process.pid}`
+    writeFileSync(candidate, `${JSON.stringify(nextState, null, 2)}\n`)
+    renameSync(candidate, statePath)
+  }
+  const policy = o.promote ? read(join(directory, 'policy.json')) : null
+  const resultFile = o.result ? resolve(root, o.result) : null
+  const passesDir = join(directory, 'passes')
+  const hasIntegratorPass = existsSync(passesDir) && readdirSync(passesDir).some((file) => /^integration-r[1-9][0-9]*-integrator\.json$/.test(file))
+  const codexStatePath = o['codex-state'] ? resolve(root, o['codex-state']) : undefined
+  const codexRepoDir = o['codex-repo-dir'] ? resolve(root, o['codex-repo-dir']) : undefined
+  let currentHead = lane.head
+  let renderedHead
 
+  if (!alreadyPromoted && !resultFile) {
+    const caps = policy?.rounds ?? {}
+    const integrationCap = caps.integration
+    const needCodex = codexRequired(entry, policy, integrationCap)
+    const checkerOnlyFastPath = !hasIntegratorPass && needCodex && Number.isInteger(integrationCap) && integrationCap > 0 && Boolean(codexStatePath && codexRepoDir)
+    if (!checkerOnlyFastPath) {
+      stop(EXIT.blocked, 'omitting --result requires a genuine checker-only run (no integrator passes in passes/, codex-cloud required, positive integration cap, and --codex-state/--codex-repo-dir)')
+    }
+  }
+
+  if (!alreadyPromoted && resultFile) {
   // 2. The bounded integrator result, validated and consumed as is.
-  const resultFile = resolve(root, o.result)
   let bytes
   try { bytes = readFileSync(resultFile) } catch { stop(EXIT.blocked, `result not found: ${o.result}`) }
   must('result validation', run(process.execPath, [validator, 'envelope', resultFile, '--run-id', o['run-id'], '--initiated-by', entry.initiated_by]))
   const result = JSON.parse(bytes.toString('utf8'))
   if (result.role !== 'integrator') stop(EXIT.blocked, `the result is a ${result.role} result, not an integrator result`)
   // One commit on an open draft: the result's head, the branch head and the
-  // PR head. Read-only, and first: a result on a moved head, pending or not,
-  // is answered by the head-moved stop.
-  const prView = () => {
+  // PR head (unless --promote is resuming a landed catch-up after Steps 4-7 already completed).
+  const prView = (allowPromotedResume = false, expectedHead = result.head) => {
     const pr = JSON.parse(must('gh pr view', run('gh', ['pr', 'view', o.pr, '--repo', o.repo, '--json', 'state,isDraft,headRefOid'])).stdout)
     if (!/^[0-9a-f]{40}$/.test(pr?.headRefOid ?? '')) stop(EXIT.blocked, `the read of PR #${o.pr} returned no head`)
-    if (pr.headRefOid !== result.head) stop(EXIT.stale, `the PR head is ${pr.headRefOid}, not the result's head ${result.head}; a result is receipted before its head moves`)
-    if (pr.state !== 'OPEN' || pr.isDraft !== true) stop(EXIT.blocked, `PR #${o.pr} is not an open draft (state ${pr.state}, isDraft ${pr.isDraft})`)
+    if (pr.headRefOid !== expectedHead) stop(EXIT.stale, `the PR head is ${pr.headRefOid}, not the result's head ${expectedHead}; a result is receipted before its head moves`)
+    if (pr.state !== 'OPEN' || (!allowPromotedResume && pr.isDraft !== true)) stop(EXIT.blocked, `PR #${o.pr} is not an open draft (state ${pr.state}, isDraft ${pr.isDraft})`)
     return pr
   }
-  if (result.head !== lane.head) stop(EXIT.stale, `the result reviewed ${result.head}, but ${lane.branch} is at ${lane.head}`)
-  prView()
   const payload = result.payload
   const round = payload.integration_round
   const name = `integration-r${round}-integrator`
+  const passPath = join(directory, 'passes', `${name}.json`)
+  const adjudicationPath = join(directory, 'adjudications', `integration-r${round}.json`)
+  const retained = () => record().receipts.some((receipt) => receipt.kind === 'pass' && receipt.file === name) && existsSync(passPath) && readFileSync(passPath).equals(bytes)
+  const digest = sha(bytes)
+  const recorded = () => {
+    const stored = readState()
+    return stored?.result === digest ? stored : {}
+  }
+  const confirm = (fields) => {
+    const existing = readState()
+    const base = existing?.result === digest ? existing : (existing?.catchup !== undefined ? { catchup: existing.catchup } : {})
+    writeState({ ...base, result: digest, ...fields })
+  }
+  const alreadyRendered = () => recorded().receipt !== undefined && retained() && recorded().body !== undefined &&
+    (payload.findings.length === 0 || (recorded().adjudication !== undefined && recorded().evidence !== undefined))
+  const priorForResult = readState()?.catchup
+  const resumingLandedCatchup = Boolean(o.promote && priorForResult?.status === 'landed' &&
+    priorForResult.requested_head === result.head && /^[0-9a-f]{40}$/.test(priorForResult.result_head ?? '') &&
+    priorForResult.result_head !== priorForResult.requested_head &&
+    (lane.head === priorForResult.requested_head || lane.head === priorForResult.result_head) && alreadyRendered())
+  if (!resumingLandedCatchup && result.head !== lane.head) stop(EXIT.stale, `the result reviewed ${result.head}, but ${lane.branch} is at ${lane.head}`)
   // Integrator passes and review cycles are counted by their own fields only.
   note({ kind: 'record', ref: `integrator-pass ${round}` })
   for (const cycle of [payload.codex_cycle && { finder: 'codex-cloud', ...payload.codex_cycle }, ...(payload.finder_cycles ?? [])].filter(Boolean)) {
@@ -289,6 +375,8 @@ async function main(o, bind, note) {
   }
   // Every outcome for a result with findings carries the finding set.
   for (const finding of payload.findings) note({ kind: 'review', ref: finding.id })
+  const initialPr = prView(Boolean(o.promote && alreadyRendered()), resumingLandedCatchup ? priorForResult.result_head : result.head)
+  if (!resumingLandedCatchup && !(o.promote && !initialPr.isDraft && alreadyRendered())) {
   const collection = payload.collection
   if (!collection) stop(EXIT.notHandoff, 'the result carries no payload.collection record, so it is not the bounded integrator result (harmon-devkit#1897)')
   const next = collection.next_action
@@ -304,9 +392,6 @@ async function main(o, bind, note) {
     if (collection.trigger === 'collection-retry') return { kind: 'stop', reason: `Collection retry spent: ${open}` }
     return { kind: 'retry', retry_key: 'integrator-collection', attempt: 1, max_attempts: 2 }
   }
-  const passPath = join(directory, 'passes', `${name}.json`)
-  const adjudicationPath = join(directory, 'adjudications', `integration-r${round}.json`)
-  const retained = () => record().receipts.some((receipt) => receipt.kind === 'pass' && receipt.file === name) && existsSync(passPath) && readFileSync(passPath).equals(bytes)
   // One invariant: a judgment is requested in exactly one place, step 5, for
   // a retained result whose findings have no recorded adjudication, whatever
   // its next_action says. Every other stop that answers with the result's
@@ -358,17 +443,6 @@ async function main(o, bind, note) {
   // the evidence comment, the published body. A restart adopts an effect
   // exactly when the live state matches that record or the renderer's
   // reservation or completion for this publish, and otherwise takes the stop.
-  const statePath = join(directory, 'drive-handoff.json')
-  const digest = sha(bytes)
-  const recorded = () => {
-    const stored = existsSync(statePath) ? read(statePath) : null
-    return stored?.result === digest ? stored : {}
-  }
-  const confirm = (fields) => {
-    const candidate = `${statePath}.tmp.${process.pid}`
-    writeFileSync(candidate, `${JSON.stringify({ ...recorded(), result: digest, ...fields }, null, 2)}\n`)
-    renameSync(candidate, statePath)
-  }
   const lost = (what) => stop(EXIT.blocked, `this command recorded ${what} for this result, but the run record no longer shows it`)
   // The PR body outside the managed sections this command publishes.
   const outside = (body) => o.sections.reduce((text, section) => text.replace(new RegExp(`<!-- dev-flow:begin:${section} -->[\\s\\S]*?<!-- dev-flow:end:${section} -->`, 'g'), ''), body)
@@ -462,7 +536,6 @@ async function main(o, bind, note) {
   if (recorded().evidence !== undefined && evidenced() !== recorded().evidence) lost('an evidence comment')
   if (adjudicated() !== undefined && recorded().evidence === undefined && evidenced() !== undefined) confirm({ evidence: evidenced() })
   if (adjudicated() !== undefined && recorded().evidence === undefined) {
-    const issue = /^run-([1-9][0-9]*)-/.exec(o['run-id'])?.[1]
     if (!issue) stop(EXIT.blocked, `run id ${o['run-id']} does not name its issue`)
     scratch = mkdtempSync(join(tmpdir(), 'drive-handoff-'))
     const table = must('render round-table', run('bash', [render, 'round-table', '--record', directory, '--stage', 'integration', '--round', String(round)])).stdout.trimEnd()
@@ -522,7 +595,488 @@ async function main(o, bind, note) {
     refuse('the PR body is not the pre-publish body with only this command\'s managed sections changed; collect again before the handoff continues')
   }
   if (activityOf(after) !== activityOf(before, after.body)) refuse('review activity moved while the PR body was published; collect again before the handoff continues')
-  return { detail: `Handoff rendered for ${name}${adjudicated() !== undefined ? ', adjudicated and evidenced' : ' (no findings, no adjudication)'}. Run the integration exit (dev-flow-exit.sh --stage integration), then the handoff check.${answer.changed ? ' The PR body edit re-triggers the guard checks: read CI on this head again first.' : ''}` }
+  if (!o.promote) return { detail: `Handoff rendered for ${name}${adjudicated() !== undefined ? ', adjudicated and evidenced' : ' (no findings, no adjudication)'}. Run the integration exit (dev-flow-exit.sh --stage integration), then the handoff check.${answer.changed ? ' The PR body edit re-triggers the guard checks: read CI on this head again first.' : ''}` }
+  } else if (o.adjudication) {
+    const supplied = resolve(root, o.adjudication)
+    if (!existsSync(supplied) || !existsSync(adjudicationPath) || sha(readFileSync(supplied)) !== sha(readFileSync(adjudicationPath))) {
+      stop(EXIT.blocked, `--adjudication ${o.adjudication} cannot be ignored when result handoff steps are skipped`)
+    }
+  }
+  renderedHead = result.head
+  currentHead = resumingLandedCatchup ? priorForResult.result_head : result.head
+  }
+
+  // 8. Resumable readiness gate, base catch-up, carried review, and promotion.
+  const { mapStageExit } = await import(pathToFileURL(join(support, 'lib/stage-outcome.mjs')).href)
+  const recordCatchup = (catchup) => {
+    const existing = readState() ?? {}
+    writeState({ ...existing, catchup })
+  }
+  const waitTimeout = o['command-timeout-ms'] ? timeout : Math.max(timeout, (o.waitSeconds + 60) * 1000)
+  const promoteTimeout = o['command-timeout-ms'] ? timeout : Math.max(timeout, 720_000)
+  const caps = policy.rounds ?? {}
+  const integrationCap = caps.integration
+  const remediationCap = caps.remediation
+  const integrationExemptCap = caps.integration_exempt
+  if (!alreadyPromoted && (!Number.isInteger(integrationCap) || integrationCap < 0 || !Number.isInteger(remediationCap) || remediationCap < 0)) {
+    stop(EXIT.blocked, 'policy.json does not carry valid non-negative integer integration/remediation caps')
+  }
+  const needCodex = codexRequired(entry, policy, integrationCap)
+
+  const readPrState = () => {
+    const pr = JSON.parse(must('gh pr view', run('gh', ['pr', 'view', o.pr, '--repo', o.repo, '--json', 'state,isDraft,headRefOid,baseRefName,headRefName'])).stdout)
+    if (!/^[0-9a-f]{40}$/.test(pr?.headRefOid ?? '')) stop(EXIT.blocked, `the read of PR #${o.pr} returned no head`)
+    if (pr.state !== 'OPEN') stop(EXIT.notHandoff, `PR #${o.pr} is not open (state ${pr.state})`)
+    return pr
+  }
+
+  const assertLaneBranchCheckedOut = () => {
+    const sym = run('git', ['symbolic-ref', '-q', 'HEAD'])
+    checkTimeout('git symbolic-ref', sym)
+    const headRef = sym.status === 0 ? sym.stdout.trim() : ''
+    if (headRef !== `refs/heads/${lane.branch}`) {
+      stop(EXIT.blocked, `repo root ${root} is checked out at ${headRef || 'detached HEAD'}, not lane branch refs/heads/${lane.branch}`)
+    }
+  }
+
+  const readPrRestMeta = (expectedHead) => {
+    const prRestMeta = JSON.parse(must('gh api pull', run('gh', ['api', `repos/${o.repo}/pulls/${o.pr}`])).stdout)
+    if (prRestMeta.state !== 'open' || prRestMeta.head?.sha !== expectedHead) {
+      stop(EXIT.stale, `PR #${o.pr} moved while syncing head ${expectedHead} (head ${prRestMeta.head?.sha})`)
+    }
+    return { fetchUrl: prRestMeta.head?.repo?.clone_url || 'origin', headRef: prRestMeta.head?.ref || prBefore.headRefName }
+  }
+
+  const syncCheckouts = (targetHead, resolveMeta) => {
+    const needLaneSync = lane.head !== targetHead
+    const separateCodex = Boolean(codexRepoDir && realpathSync(codexRepoDir) !== root)
+    const hasCommit = (dir) => run('git', [...(dir ? ['-C', dir] : []), 'cat-file', '-e', `${targetHead}^{commit}`]).status === 0
+    const needLaneFetch = needLaneSync && !hasCommit(null)
+    const needCodexFetch = separateCodex && !hasCommit(codexRepoDir)
+    let meta
+    const getMeta = () => {
+      if (!meta) meta = resolveMeta()
+      const rawRef = meta.headRef || prBefore.headRefName
+      if (!rawRef) stop(EXIT.blocked, `PR #${o.pr} carries no headRefName`)
+      const refSpec = rawRef.startsWith('refs/heads/') ? rawRef : `refs/heads/${rawRef}`
+      return { fetchUrl: meta.fetchUrl || 'origin', refSpec }
+    }
+    if (needLaneSync) {
+      assertLaneBranchCheckedOut()
+      if (needLaneFetch) {
+        const { fetchUrl, refSpec } = getMeta()
+        must('git fetch', run('git', ['fetch', fetchUrl, refSpec]))
+      }
+      must('git merge --ff-only', run('git', ['merge', '--ff-only', targetHead]))
+      const localHead = must('git rev-parse HEAD', run('git', ['rev-parse', 'HEAD'])).stdout.trim()
+      if (localHead !== targetHead) stop(EXIT.blocked, `local HEAD after fast-forward is ${localHead}, expected ${targetHead}`)
+      lane.head = targetHead
+      bind(contextRef(targetHead))
+    }
+    if (needCodexFetch) {
+      const { fetchUrl, refSpec } = getMeta()
+      must('git fetch codex-repo-dir', run('git', ['-C', codexRepoDir, 'fetch', fetchUrl, refSpec]))
+    }
+  }
+
+  const ensureCarryAuthority = (targetHead) => {
+    if (!needCodex || !codexStatePath || !existsSync(codexStatePath)) return
+    const cs = read(codexStatePath)
+    if (cs?.carry?.attests_head !== targetHead) return
+    if (!codexRepoDir) stop(EXIT.blocked, `codex-cloud state attests carried head ${targetHead}; pass --codex-state and --codex-repo-dir`)
+    const retainsCarry = () => {
+      let entries
+      try { entries = retainedAuthorities(record(), { common, runId: o['run-id'] }) } catch (err) {
+        stop(EXIT.blocked, err.message)
+      }
+      return entries.some((item) => item.kind === 'carry' && item.authority?.snapshot?.carry?.attests_head === targetHead)
+    }
+    if (retainsCarry()) return
+    syncCheckouts(targetHead, () => readPrRestMeta(targetHead))
+    writer('integration-review-capture', '--state', codexStatePath, '--authority-kind', 'carry', '--repo-dir', codexRepoDir)
+    note({ kind: 'review', ref: `codex-cloud carried to ${targetHead}` })
+    if (!retainsCarry()) {
+      stop(EXIT.blocked, `codex-cloud state attests carried head ${targetHead}, but run.json lacks retained carry authority`)
+    }
+  }
+
+  const runCodexCheck = (targetHead) => {
+    const res = run('bash', [
+      join(here, 'check-codex-cloud-review.sh'), 'check',
+      '--state', codexStatePath, '--run-id', o['run-id'],
+      '--repo-dir', codexRepoDir, '--actor-id', '199175422',
+    ])
+    checkTimeout('check-codex-cloud-review check', res)
+    if (res.stderr) process.stderr.write(res.stderr)
+    let parsed
+    try { parsed = JSON.parse(res.stdout) } catch { parsed = null }
+    const attested = parsed?.head === targetHead || parsed?.carried?.attests_head === targetHead
+    if (res.status === 0 && parsed?.status === 'clean' && attested) return
+    const answer = parsed?.status
+      ? `${parsed.status}${parsed.detail ? `: ${parsed.detail}` : ''}`
+      : ((res.stderr ?? '').trim().split('\n').at(-1) || `exit ${res.status ?? res.signal}`)
+    stop(res.status === 14 ? EXIT.stale : EXIT.blocked, `check-codex-cloud-review check failed on ${targetHead} (${answer})`)
+  }
+
+  const settleAndCarry = (targetHead) => {
+    // 8c. Wait for CI settlement; exit 1 continues so readiness-gate classifies required vs optional checks.
+    const settleRes = run('bash', [
+      join(support, 'settle-wait.sh'), 'checks',
+      '--repo', o.repo, '--pr', o.pr, '--head', targetHead,
+      '--timeout-seconds', String(o.waitSeconds), '--interval-seconds', String(o.intervalSeconds),
+    ], { timeout: waitTimeout })
+    checkTimeout('settle-wait checks', settleRes, [], undefined, waitTimeout)
+    if (settleRes.stderr) process.stderr.write(settleRes.stderr)
+    if (settleRes.status === 4) {
+      stop(EXIT.waiting, `CI checks on catch-up head ${targetHead} did not finish within ${o.waitSeconds}s`, {
+        next_action: { kind: 'wait', event: `CI checks on ${targetHead}`, responsible: 'orchestrator', overdue_after_seconds: o.waitSeconds },
+      })
+    }
+    if (settleRes.status === 5) stop(EXIT.notHandoff, `PR #${o.pr} is no longer open while waiting for CI on ${targetHead}`)
+    if (settleRes.status === 1) {
+      note({ kind: 'check', ref: `settle-wait:${targetHead}:failed-runs` })
+    } else if (settleRes.status !== 0) {
+      stop(EXIT.blocked, `CI checks on catch-up head ${targetHead} indeterminate (exit ${settleRes.status ?? settleRes.signal})`)
+    }
+
+    if (!needCodex) return null
+    if (!codexStatePath || !codexRepoDir) stop(EXIT.blocked, 'codex-cloud is required on catch-up head; pass --codex-state and --codex-repo-dir')
+    const cs = existsSync(codexStatePath) ? read(codexStatePath) : null
+    if (cs?.carry?.attests_head !== targetHead && cs?.head !== targetHead) {
+      const codexEntries = (policy.stages?.integration?.finder ?? []).filter((f) => f.id === 'codex-cloud')
+      if (codexEntries.length > 1) stop(EXIT.blocked, 'duplicate codex-cloud finder policy in policy.json')
+      const carryPolicy = codexEntries[0]?.carry ?? 'identity'
+      if (carryPolicy === 'fresh') {
+        return {
+          _code: EXIT.rendered,
+          detail: `Catch-up landed at ${targetHead} and CI settled, but codex-cloud carry policy is fresh so a new review cycle is owed before promotion.`,
+          next_action: { kind: 'continue', stage: 'integration' },
+        }
+      }
+      const carryRes = run('bash', [
+        join(here, 'check-codex-cloud-review.sh'), 'carry',
+        '--state', codexStatePath, '--head', targetHead,
+        '--run-id', o['run-id'], '--repo-dir', codexRepoDir,
+      ])
+      checkTimeout('check-codex-cloud-review carry', carryRes)
+      if (carryRes.stderr) process.stderr.write(carryRes.stderr)
+      if (carryRes.status === 17) {
+        return {
+          _code: EXIT.rendered,
+          detail: `Catch-up landed at ${targetHead} and CI settled, but the prior codex-cloud verdict did not carry (exit 17); a new review cycle is owed before promotion.`,
+          next_action: { kind: 'continue', stage: 'integration' },
+        }
+      }
+      if (carryRes.status !== 0) {
+        const said = (carryRes.stderr ?? '').trim().split('\n').at(-1)
+        stop(carryRes.status === 14 ? EXIT.stale : EXIT.blocked, `check-codex-cloud-review carry failed (exit ${carryRes.status ?? carryRes.signal})${said ? `: ${said}` : ''}`)
+      }
+    }
+    ensureCarryAuthority(targetHead)
+    runCodexCheck(targetHead)
+    return null
+  }
+
+  const runGate = (targetHead) => {
+    const argv = [
+      join(here, 'readiness-gate.sh'), 'check',
+      '--repo', o.repo, '--pr', o.pr, '--head', targetHead, '--record', directory,
+      '--integration-cap', String(integrationCap), '--remediation-cap', String(remediationCap),
+      ...(integrationExemptCap != null ? ['--integration-exempt-cap', String(integrationExemptCap)] : []),
+      ...(resultFile ? ['--integrator-result', resultFile] : []),
+      ...(codexStatePath ? ['--codex-recheck', codexStatePath, '--codex-repo-dir', codexRepoDir] : []),
+      ...o.allowEditedRoots.flatMap((id) => ['--allow-edited-root', id]),
+    ]
+    const res = run('bash', argv)
+    checkTimeout('readiness-gate check', res)
+    if (res.stderr) process.stderr.write(res.stderr)
+    let parsed
+    try { parsed = JSON.parse(res.stdout) } catch {
+      stop(EXIT.blocked, `readiness-gate check returned no JSON result (exit ${res.status ?? res.signal ?? 'unknown'})`)
+    }
+    // AC 1: never act on a gate verdict emitted for another head.
+    if (parsed.head !== targetHead) {
+      stop(EXIT.stale, `readiness-gate check reported head ${parsed.head ?? 'none'}, not expected head ${targetHead}`)
+    }
+    return { res, parsed }
+  }
+
+  const runPromote = (targetHead) => {
+    if (!alreadyPromoted) ensureCarryAuthority(targetHead)
+    const argv = [
+      join(here, 'promote.sh'),
+      '--repo', o.repo, '--pr', o.pr, '--head', targetHead, '--record', directory,
+      '--slate', o.slate, '--session', o.session, '--owner-token', o.token, '--run-id', o['run-id'],
+      '--integration-cap', String(integrationCap), '--remediation-cap', String(remediationCap),
+      ...(integrationExemptCap != null ? ['--integration-exempt-cap', String(integrationExemptCap)] : []),
+      ...(resultFile ? ['--integrator-result', resultFile] : []),
+      ...(codexStatePath ? ['--codex-recheck', codexStatePath, '--codex-repo-dir', codexRepoDir] : []),
+      ...o.allowEditedRoots.flatMap((id) => ['--allow-edited-root', id]),
+      '--branch', lane.branch,
+      ...(issue ? ['--issue', issue] : []),
+    ]
+    const res = run('bash', argv, { timeout: promoteTimeout })
+    if (res.error?.code === 'EINTR') throw res.error
+    if (res.stderr) process.stderr.write(res.stderr)
+    // Invariant 5: promote.sh timed out or killed by a signal leaves remote state unknown -> map via promote exit 14, never retryable.
+    if (res.error?.code === 'ETIMEDOUT' || res.status == null) {
+      note({ kind: 'exit-code', ref: 'promote.sh:14' })
+      const mapped14 = mapStageExit('promote.sh', 14, { ...contextRef(targetHead), attempt: 1 })
+      const stale = writerLocks.filter(existsSync)
+      const lockHint = stale.length === 0 ? '' : `. After confirming no owner is running, remove any stale lock at ${stale.join(', ')}`
+      const detail = res.error?.code === 'ETIMEDOUT'
+        ? `promote.sh timed out after ${promoteTimeout} ms; remote PR state unknown (re-run or reconcile manually)${lockHint}`
+        : `promote.sh exited abnormally (${res.signal ?? 'unknown'}); remote PR state unknown${lockHint}`
+      stop(EXIT.stale, detail, { next_action: mapped14.next_action, detail })
+    }
+    const rc = res.status
+    note({ kind: 'exit-code', ref: `promote.sh:${rc}` })
+    const mapped = mapStageExit('promote.sh', rc, { ...contextRef(targetHead), attempt: 1 })
+    if (rc === 0) {
+      return { _code: EXIT.promoted, detail: mapped.detail ?? `PR #${o.pr} promoted and recorded at ${targetHead}.` }
+    }
+    const said = (res.stderr ?? '').trim().split('\n').at(-1)
+    if (rc === 12) {
+      return { _code: EXIT.rendered, detail: mapped.detail ?? said, next_action: mapped.next_action }
+    }
+    const promoteExitMap = {
+      10: EXIT.notHandoff, 11: EXIT.blocked, 13: EXIT.stale,
+      14: EXIT.stale, 15: EXIT.stale, 16: EXIT.notHandoff, 17: EXIT.notHandoff,
+    }
+    const code = promoteExitMap[rc] ?? EXIT.blocked
+    const reason = said || mapped.next_action?.reason || `promote.sh failed (exit ${rc})`
+    stop(code, reason, { ...(mapped.next_action && { next_action: mapped.next_action }), detail: reason })
+  }
+
+  const collectFinderStates = () => {
+    const isConfiguredFinder = (slug) => {
+      try {
+        classifyIntegrationFinders(entry, policy, [slug], integrationCap)
+        return true
+      } catch (err) {
+        if (err.message.startsWith('unknown integration finder:')) return false
+        stop(EXIT.blocked, err.message)
+      }
+    }
+    let requiredFromPolicy = []
+    try {
+      requiredFromPolicy = classifyIntegrationFinders(entry, policy, [], integrationCap).required
+    } catch (err) {
+      stop(EXIT.blocked, err.message)
+    }
+    const finderIds = new Set([
+      ...requiredFromPolicy,
+      ...(policy.stages?.integration?.finder ?? []).map((f) => f.id),
+      ...(policy.stages?.integration?.finders ?? []),
+    ].filter(Boolean))
+    if (needCodex) finderIds.add('codex-cloud')
+    for (const file of existsSync(directory) ? readdirSync(directory) : []) {
+      const m = /^([a-z0-9]+(?:-[a-z0-9]+)*)-review\.json$/.exec(file)
+      if (m && isConfiguredFinder(m[1])) finderIds.add(m[1])
+    }
+    for (const dir of [common, gitDir]) {
+      for (const entryName of existsSync(dir) ? readdirSync(dir) : []) {
+        if (!entryName.startsWith('integrate-')) continue
+        const slug = entryName === 'integrate-codex' ? 'codex-cloud' : entryName.slice('integrate-'.length)
+        if (isConfiguredFinder(slug)) finderIds.add(slug)
+      }
+    }
+    const seenReal = new Set()
+    const paths = []
+    const checkCandidate = (candidate) => {
+      try { lstatSync(candidate) } catch (err) {
+        if (err.code === 'ENOENT') return
+        stop(EXIT.blocked, `finder state ${candidate} is unreadable: ${err.message}`)
+      }
+      let parsed
+      let real
+      try {
+        real = realpathSync(candidate)
+        parsed = JSON.parse(readFileSync(candidate, 'utf8'))
+      } catch (err) {
+        stop(EXIT.blocked, `finder state ${candidate} is unreadable or invalid JSON: ${err.message}`)
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        stop(EXIT.blocked, `finder state ${candidate} must be a JSON object`)
+      }
+      if (parsed.run_id !== o['run-id']) {
+        stop(EXIT.blocked, `finder state ${candidate} belongs to run ${parsed.run_id ?? 'unknown'}, not ${o['run-id']}`)
+      }
+      if (!seenReal.has(real)) {
+        seenReal.add(real)
+        paths.push(candidate)
+      }
+    }
+    for (const slug of finderIds) {
+      const subdirs = slug === 'codex-cloud' ? ['integrate-codex', 'integrate-codex-cloud'] : [`integrate-${slug}`]
+      const candidates = [
+        ...(slug === 'codex-cloud' && codexStatePath ? [codexStatePath] : []),
+        join(directory, `${slug}-review.json`),
+        ...[common, gitDir].flatMap((dir) => subdirs.map((sub) => join(dir, sub, o.repo, `${o.pr}.json`))),
+      ]
+      for (const candidate of candidates) checkCandidate(candidate)
+    }
+    return paths
+  }
+
+  let prBefore = readPrState()
+  if (alreadyPromoted) {
+    if (o.adjudication && resultFile) {
+      const supplied = resolve(root, o.adjudication)
+      const round = read(resultFile).payload.integration_round
+      const adjFile = join(directory, 'adjudications', `integration-r${round}.json`)
+      if (!existsSync(supplied) || !existsSync(adjFile) || sha(readFileSync(supplied)) !== sha(readFileSync(adjFile))) {
+        stop(EXIT.blocked, `--adjudication ${o.adjudication} cannot be applied after promotion`)
+      }
+    }
+    if (prBefore.headRefOid !== lane.head) stop(EXIT.stale, `the PR head is ${prBefore.headRefOid}, not promoted head ${lane.head}`)
+    return runPromote(lane.head)
+  }
+
+  // Unresolved catch-up requests only gate the head they requested unless --retry-catchup is passed.
+  const priorCatchup = readState()?.catchup
+  const unresolvedCatchup = priorCatchup && priorCatchup.status !== 'landed' && priorCatchup.status !== 'refused-writeless' && priorCatchup.result_head === undefined
+  const hadPriorUnresolved = Boolean(unresolvedCatchup && prBefore.headRefOid === priorCatchup.requested_head)
+  if (hadPriorUnresolved && !o.retryCatchup) {
+    stop(EXIT.blocked, `a catch-up request was already recorded for ${priorCatchup.requested_head} with no result, and the PR head has not moved; inspect GitHub, then re-run with --retry-catchup`)
+  }
+
+  // Resume an already-landed catch-up through checkout sync, CI wait, carry, capture, gate, and promote.
+  const resumingCatchup = Boolean(priorCatchup?.status === 'landed' && /^[0-9a-f]{40}$/.test(priorCatchup.result_head ?? '') &&
+    priorCatchup.result_head !== priorCatchup.requested_head &&
+    prBefore.headRefOid === priorCatchup.result_head &&
+    (lane.head === priorCatchup.requested_head || lane.head === priorCatchup.result_head))
+  if (resumingCatchup) {
+    currentHead = priorCatchup.result_head
+    bind(contextRef(currentHead))
+    syncCheckouts(currentHead, () => readPrRestMeta(currentHead))
+    if (!prBefore.isDraft) return runPromote(currentHead)
+    const resumePending = settleAndCarry(currentHead)
+    if (resumePending) return resumePending
+    prBefore = readPrState()
+    if (prBefore.headRefOid !== currentHead) stop(EXIT.stale, `the PR head is ${prBefore.headRefOid}, not ${currentHead}; collect again on the new head`)
+    if (!prBefore.isDraft) return runPromote(currentHead)
+  } else {
+    if (prBefore.headRefOid !== currentHead) {
+      stop(EXIT.stale, `the PR head is ${prBefore.headRefOid}, not ${currentHead}; collect again on the new head`)
+    }
+    if (needCodex && codexRepoDir) syncCheckouts(currentHead, () => readPrRestMeta(currentHead))
+    if (!prBefore.isDraft) return runPromote(currentHead)
+  }
+
+  const staleConditions = new Set(['head-moved', 'content-moved', 'base-retargeted', 'codex-stale'])
+  const stopForGate = ({ parsed, res }, targetHead) => {
+    if (parsed.condition === 'checks-pending') {
+      stop(EXIT.waiting, parsed.detail || `CI checks are still pending on ${targetHead}`, {
+        next_action: {
+          kind: 'wait',
+          event: `CI checks on ${targetHead}`,
+          responsible: 'orchestrator',
+          overdue_after_seconds: o.waitSeconds,
+        },
+      })
+    }
+    const code = staleConditions.has(parsed.condition) ? EXIT.stale : EXIT.blocked
+    stop(code, parsed.detail || `readiness-gate check failed with ${parsed.condition} (exit ${res.status ?? res.signal})`)
+  }
+
+  const gatedBase = prBefore.baseRefName
+  if (!gatedBase) stop(EXIT.blocked, `PR #${o.pr} carries no baseRefName`)
+  const initialGate = runGate(currentHead)
+  if (initialGate.res.status === 0 && initialGate.parsed.status === 'pass') {
+    return runPromote(currentHead)
+  }
+  if (initialGate.parsed.condition !== 'behind-base') {
+    if (renderedHead && renderedHead !== currentHead && initialGate.parsed.condition === 'codex-indeterminate') {
+      return {
+        _code: EXIT.rendered,
+        detail: initialGate.parsed.detail || `Catch-up landed at ${currentHead}; collect a fresh integrator pass on ${currentHead} before promotion.`,
+        next_action: { kind: 'continue', stage: 'integration' },
+      }
+    }
+    stopForGate(initialGate, currentHead)
+  }
+
+  // Behind base: verify live PR head/base, confirm codex check passes before sending catch-up, then record & send.
+  const prRest = JSON.parse(must('gh api pull', run('gh', ['api', `repos/${o.repo}/pulls/${o.pr}`])).stdout)
+  if (prRest.state !== 'open' || prRest.draft !== true || prRest.head?.sha !== currentHead) {
+    stop(EXIT.stale, `PR #${o.pr} state moved before catch-up (state ${prRest.state}, draft ${prRest.draft}, head ${prRest.head?.sha})`)
+  }
+  // Invariant 3: the base passed to update-branch.sh must match the base the gate read.
+  if (prRest.base?.ref !== gatedBase) {
+    stop(EXIT.stale, `PR #${o.pr} base changed from ${gatedBase} to ${prRest.base?.ref ?? 'unknown'} after the readiness gate; re-run against the new base`)
+  }
+  const headRef = prRest.head?.ref
+  if (!headRef) stop(EXIT.blocked, `PR #${o.pr} metadata carries no head ref`)
+  // Invariant 4: verify repo root is checked out on the lane branch before recording or sending a catch-up.
+  assertLaneBranchCheckedOut()
+  const evidenceComments = record().evidence_comments ?? []
+  for (const pass of record().receipts.filter((receipt) => receipt.kind === 'pass')) {
+    const m = /^integration-r([1-9][0-9]*)-integrator$/.exec(pass.file ?? '')
+    if (!m) continue
+    const r = Number(m[1])
+    const adjExists = existsSync(join(directory, 'adjudications', `integration-r${r}.json`))
+    const hasEvidence = evidenceComments.some((comment) =>
+      comment.marker?.run_id === o['run-id'] && comment.marker?.stage === 'integration' &&
+      comment.marker?.round === r && comment.marker?.destination === 'issue')
+    if (!adjExists || !hasEvidence) {
+      stop(EXIT.judgment, `integration round ${r} of ${pass.file} has no recorded adjudication and posted issue evidence; re-run with --adjudication FILE`)
+    }
+  }
+  if (needCodex) {
+    if (!codexStatePath || !codexRepoDir) stop(EXIT.blocked, 'codex-cloud is required before catch-up; pass --codex-state and --codex-repo-dir')
+    syncCheckouts(currentHead, () => ({ fetchUrl: prRest.head?.repo?.clone_url || 'origin', headRef }))
+    runCodexCheck(currentHead)
+  }
+  const finderStates = collectFinderStates()
+  const requestedAt = new Date().toISOString()
+  recordCatchup({ requested_head: currentHead, base: gatedBase, requested_at: requestedAt })
+
+  const updateRes = run('bash', [
+    join(here, 'update-branch.sh'),
+    '--repo', o.repo, '--pr', o.pr, '--head', currentHead, '--base', gatedBase,
+    '--record', directory,
+    ...finderStates.flatMap((file) => ['--state', file]),
+    ...(issue ? ['--issue', issue] : []),
+    '--wait', String(o.waitSeconds), '--interval', String(o.intervalSeconds),
+  ], { timeout: waitTimeout })
+  checkTimeout('update-branch.sh', updateRes, [], undefined, waitTimeout)
+  if (updateRes.stderr) process.stderr.write(updateRes.stderr)
+  if (updateRes.status !== 0) {
+    // Invariant 2: update-branch.sh exits {2, 10, 11, 16, 17} guarantee no GitHub merge write occurred.
+    const writelessExits = new Set([2, 10, 11, 16, 17])
+    if (writelessExits.has(updateRes.status) && !hadPriorUnresolved) {
+      recordCatchup({ requested_head: currentHead, base: gatedBase, requested_at: requestedAt, status: 'refused-writeless', exit_code: updateRes.status })
+    }
+    const said = (updateRes.stderr ?? '').trim().split('\n').at(-1)
+    stop(updateRes.status === 14 ? EXIT.stale : EXIT.blocked, `update-branch.sh failed (exit ${updateRes.status ?? updateRes.signal})${said ? `: ${said}` : ''}`)
+  }
+  const newHead = updateRes.stdout.trim()
+  if (!/^[0-9a-f]{40}$/.test(newHead)) stop(EXIT.blocked, `update-branch.sh returned invalid catch-up OID: ${newHead}`)
+  if (newHead === currentHead) {
+    if (!hadPriorUnresolved) {
+      recordCatchup({ requested_head: currentHead, base: gatedBase, requested_at: requestedAt, status: 'refused-writeless', detail: 'no-new-commits' })
+    }
+    stop(EXIT.stale, `update-branch.sh returned unchanged head ${newHead} (no new commits landed); re-read PR state and collect again`)
+  }
+  recordCatchup({ requested_head: currentHead, base: gatedBase, requested_at: requestedAt, result_head: newHead, status: 'landed' })
+
+  syncCheckouts(newHead, () => ({ fetchUrl: prRest.head?.repo?.clone_url || 'origin', headRef }))
+  const carryPending = settleAndCarry(newHead)
+  if (carryPending) return carryPending
+
+  const postGate = runGate(newHead)
+  if (postGate.res.status === 0 && postGate.parsed.status === 'pass') {
+    return runPromote(newHead)
+  }
+  if (renderedHead && renderedHead !== newHead && postGate.parsed.condition === 'codex-indeterminate') {
+    return {
+      _code: EXIT.rendered,
+      detail: postGate.parsed.detail || `Catch-up landed at ${newHead}; collect a fresh integrator pass on ${newHead} before promotion.`,
+      next_action: { kind: 'continue', stage: 'integration' },
+    }
+  }
+  stopForGate(postGate, newHead)
 }
 
 async function handoff({ args, port, interrupted }) {
@@ -531,8 +1085,15 @@ async function handoff({ args, port, interrupted }) {
   let fields = {}
   const evidence = []
   try {
-    fields = await main(parse(args), (value) => { context = value },
+    const answer = await main(parse(args), (value) => { context = value },
       (item) => { if (!evidence.some((seen) => seen.kind === item.kind && seen.ref === item.ref)) evidence.push(item) })
+    if (answer && Number.isInteger(answer._code)) {
+      code = answer._code
+      const { _code: _, ...rest } = answer
+      fields = rest
+    } else {
+      fields = answer ?? {}
+    }
   } catch (error) {
     if (Atomics.load(interrupted, 0)) return
     // Anything unanticipated (an unreadable record, unparsable tool output) is

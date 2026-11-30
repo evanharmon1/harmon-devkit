@@ -71,6 +71,7 @@ const table = {
     12: row('retryable', { maxAttempts: 2 }),
     13: row('terminal-blocker'),
     14: row('terminal-blocker'),
+    20: row('handoff-complete', { destination: 'orchestrator' }),
   }),
   'check-codex-cloud-review.sh': Object.freeze({
     0: row('progress', { stage: 'integration' }),

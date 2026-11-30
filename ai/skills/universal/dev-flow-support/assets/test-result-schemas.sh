@@ -2796,6 +2796,7 @@ const expectedOutcomes = {
     11: { outcome: 'waiting', event: 'the predicate the integrator result names', responsible: 'orchestrator', overdueAfterSeconds: 900 },
     12: { outcome: 'retryable', maxAttempts: 2 }, 13: { outcome: 'terminal-blocker' },
     14: { outcome: 'terminal-blocker' },
+    20: { outcome: 'handoff-complete', destination: 'orchestrator' },
   },
   'record-pass.sh': {
     0: { outcome: 'progress', nextStage: 'context' }, 2: { outcome: 'terminal-blocker' },
