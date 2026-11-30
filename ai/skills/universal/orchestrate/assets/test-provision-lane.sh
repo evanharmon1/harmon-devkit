@@ -395,30 +395,46 @@ assert.equal(preflightCapability(registry, { harness: 'claude-code-glm', role: '
     assert.equal(recorded.outcome, 'no-required-artifact')
   }
 
-  // Table: exact identity (unknown model, stage outside vocabulary) must refuse with no escalation offer.
-  for (const [label, flags, expectedLine] of [
-    ['stage outside run vocabulary', ['--stage', 'integrate', '--model', 'haiku', diverged, ref, 'claude-code', 'integrator', 'low'], 'dispatch-preflight: unsupported-stage'],
-    ['unknown model id (typo)', ['--stage', 'integration', '--model', 'haikuu', diverged, ref, 'claude-code', 'integrator', 'low'], 'dispatch-preflight: unsupported-model'],
-    ['unknown model id (case variant)', ['--stage', 'integration', '--model', 'Haiku', diverged, ref, 'claude-code', 'integrator', 'low'], 'dispatch-preflight: unsupported-model'],
-    ['unknown model id (date suffix)', ['--stage', 'integration', '--model', 'claude-haiku-5-5-20251001', diverged, ref, 'claude-code', 'integrator', 'low'], 'dispatch-preflight: unsupported-model'],
-    ['unknown model id (effort-suffixed gemini)', ['--stage', 'implement', '--model', 'gemini-4-hydrogen-high', diverged, ref, 'antigravity', 'implementer', 'high'], 'dispatch-preflight: unsupported-model'],
+  // Stage outside run vocabulary refuses; arbitrary or effort-suffixed launch model strings preflight without unsupported-model refusal.
+  const badStage = runPreflight(['--rigor', 'standard', '--run-id', retryRunId, '--stage', 'integrate', '--model', 'haiku', diverged, ref, 'claude-code', 'integrator', 'low'])
+  assert.equal(badStage.status, 1)
+  assert.equal(badStage.stdout, '')
+  assert.deepEqual(badStage.stderr.trimEnd().split('\n'), ['dispatch-preflight: unsupported-stage'])
+  for (const [label, flags] of [
+    ['gemini-4-hydrogen-high at effort high', ['--stage', 'implement', '--model', 'gemini-4-hydrogen-high', diverged, ref, 'antigravity', 'implementer', 'high']],
+    ['gemini-3.8-flash-high at effort high', ['--stage', 'implement', '--model', 'gemini-3.8-flash-high', diverged, ref, 'antigravity', 'implementer', 'high']],
   ]) {
     const cli = runPreflight(['--rigor', 'standard', '--run-id', retryRunId, ...flags])
-    assert.equal(cli.status, 1, `${label}: expected refusal, got ${cli.status}: ${cli.stdout} ${cli.stderr}`)
-    assert.equal(cli.stdout, '', label)
-    assert.deepEqual(cli.stderr.trimEnd().split('\n'), [expectedLine], label)
+    assert.equal(cli.status, 0, `${label}: expected ok, got ${cli.status}: ${cli.stdout} ${cli.stderr}`)
+    assert.equal(cli.stdout.trim(), 'ok', label)
   }
 
   const cases = [
     {
-      label: 'allowed same-family escalation for integrator (claude-code/haiku -> standard sonnet); another spelling claude-haiku-5-5 is refused',
+      label: 'allowed same-family escalation for integrator (claude-code/haiku -> standard sonnet); respelled claude-haiku-5-5 is a different tuple',
       eventId: 'evt-integrator-economy',
       rigor: 'standard',
       tuple: { harness: 'claude-code', model: 'haiku', effort: 'low', role: 'integrator', stage: 'integration' },
-      alternateSpellings: ['claude-haiku-5-5'],
+      differentTupleModels: ['claude-haiku-5-5'],
       expectedEscalation: 'dispatch-preflight: escalation-option role=integrator rigor=standard tier_escalation=true from=economy to=standard',
       escalatedModel: 'sonnet',
       differentStage: 'implement',
+    },
+    {
+      label: 'launch id with effort suffix (gemini-4-hydrogen-high at effort high) offers standard -> frontier escalation',
+      eventId: 'evt-impl-gemini-effort-suffix',
+      rigor: 'standard',
+      tuple: { harness: 'antigravity', model: 'gemini-4-hydrogen-high', effort: 'high', role: 'implementer', stage: 'implement' },
+      expectedEscalation: 'dispatch-preflight: escalation-option role=implementer rigor=standard tier_escalation=true from=standard to=frontier',
+      escalatedModel: 'gemini-4-argon-high',
+    },
+    {
+      label: 'another version of the same model line (claude-fable-5-2 after claude-fable-5-1) is a different tuple; failed unknown/apex model says no escalation available',
+      eventId: 'evt-impl-fable-5-1',
+      rigor: 'standard',
+      tuple: { harness: 'claude-code', model: 'claude-fable-5-1', effort: 'high', role: 'implementer', stage: 'implement' },
+      differentTupleModels: ['claude-fable-5-2'],
+      expectedEscalation: null,
     },
     {
       label: 'disallowed escalation when rigor disables tier_escalation (cursory)',
@@ -449,37 +465,50 @@ assert.equal(preflightCapability(registry, { harness: 'claude-code-glm', role: '
       expectedEscalation: null,
     },
     {
-      label: 'hyphenated model id after recorded failure at escalated rung gets no offer',
+      label: 'hyphenated model id after recorded failure at escalated rung says no escalation available',
       eventId: 'evt-integrator-already-escalated',
       rigor: 'standard',
       tuple: { harness: 'claude-code', model: 'claude-sonnet-5-5', effort: 'medium', role: 'integrator', stage: 'integration' },
-      alternateSpellings: ['sonnet'],
+      differentTupleModels: ['sonnet'],
       expectedEscalation: null,
     },
     {
-      label: 'failed model below profile rung gets no offer (deep implementer profile is frontier, failed model haiku is economy)',
+      label: 'failed model below profile rung says no escalation available',
       eventId: 'evt-impl-below-profile',
       rigor: 'deep',
       tuple: { harness: 'claude-code', model: 'haiku', effort: 'high', role: 'implementer', stage: 'implement' },
       expectedEscalation: null,
     },
+    {
+      label: 'model that does not resolve in registry says no escalation available',
+      eventId: 'evt-impl-unresolvable-model',
+      rigor: 'standard',
+      tuple: { harness: 'claude-code', model: 'custom-unregistered-model', effort: 'high', role: 'implementer', stage: 'implement' },
+      expectedEscalation: null,
+    },
   ]
 
   for (const [index, testCase] of cases.entries()) {
-    const { label, eventId, rigor, tuple, alternateSpellings = [], expectedEscalation, escalatedModel, differentStage } = testCase
+    const { label, eventId, rigor, tuple, differentTupleModels = [], expectedEscalation, escalatedModel, differentStage } = testCase
     recordNoArtifact(eventId, tuple, index + 1)
     const beforeState = readFileSync(retryState, 'utf8')
-    for (const modelSpelling of [tuple.model, ...alternateSpellings]) {
-      const cli = runPreflight([
-        '--rigor', rigor, '--run-id', retryRunId, '--stage', tuple.stage, '--model', modelSpelling,
+    const cli = runPreflight([
+      '--rigor', rigor, '--run-id', retryRunId, '--stage', tuple.stage, '--model', tuple.model,
+      diverged, ref, tuple.harness, tuple.role, tuple.effort,
+    ])
+    const lines = cli.stderr.trimEnd().split('\n')
+    assert.equal(cli.status, 1, `${label}: expected refusal, got ${cli.status} stdout=${cli.stdout} stderr=${cli.stderr}`)
+    assert.equal(cli.stdout, '', label)
+    assert.equal(lines[0], 'dispatch-preflight: identical-retry-after-no-required-artifact', label)
+    assert.deepEqual(lines.slice(1), [expectedEscalation ?? 'dispatch-preflight: escalation-unavailable: no escalation is available'], label)
+    assert.equal(readFileSync(retryState, 'utf8'), beforeState, `${label}: preflight mutated monitor state`)
+    for (const altModel of differentTupleModels) {
+      const altCli = runPreflight([
+        '--rigor', rigor, '--run-id', retryRunId, '--stage', tuple.stage, '--model', altModel,
         diverged, ref, tuple.harness, tuple.role, tuple.effort,
       ])
-      const lines = cli.stderr.trimEnd().split('\n')
-      assert.equal(cli.status, 1, `${label} (${modelSpelling}): expected refusal, got ${cli.status} stdout=${cli.stdout} stderr=${cli.stderr}`)
-      assert.equal(cli.stdout, '', `${label} (${modelSpelling})`)
-      assert.equal(lines[0], 'dispatch-preflight: identical-retry-after-no-required-artifact', `${label} (${modelSpelling})`)
-      assert.deepEqual(lines.slice(1), expectedEscalation ? [expectedEscalation] : [], `${label} (${modelSpelling})`)
-      assert.equal(readFileSync(retryState, 'utf8'), beforeState, `${label} (${modelSpelling}): preflight mutated monitor state`)
+      assert.equal(altCli.status, 0, `${label} (${altModel}): expected ok for different tuple, got ${altCli.status}: ${altCli.stderr}`)
+      assert.equal(altCli.stdout.trim(), 'ok', `${label} (${altModel})`)
     }
     if (escalatedModel) {
       const escalated = runPreflight([
@@ -516,7 +545,7 @@ assert.equal(preflightCapability(registry, { harness: 'claude-code-glm', role: '
   execFileSync('bash', [retryMonitorBin, 'reserve-agent-run', '--state', deepState, '--event', 'evt-deep-1',
     '--max-agent-runs', '10', '--writer', 'feature-owner', '--active-state', deepActive, '--run-id', deepRunId,
     '--branch', deepBranch, '--generation', '1', '--repo-root', diverged,
-    '--harness', 'claude-code', '--model', 'claude-opus-5-5', '--effort', 'high', '--role', 'implementer', '--stage', 'implement'], { encoding: 'utf8' })
+    '--harness', 'claude-code', '--model', 'opus', '--effort', 'high', '--role', 'implementer', '--stage', 'implement'], { encoding: 'utf8' })
   const deepObs = join(temporary, 'obs-deep-1.json')
   writeFileSync(deepObs, JSON.stringify({ event: 'evt-deep-1', status: 'no-required-artifact' }))
   execFileSync('bash', [retryMonitorBin, 'reconcile-agent-run', '--state', deepState, '--event', 'evt-deep-1',
@@ -531,25 +560,62 @@ assert.equal(preflightCapability(registry, { harness: 'claude-code-glm', role: '
     'dispatch-preflight: identical-retry-after-no-required-artifact',
     'dispatch-preflight: escalation-option role=implementer rigor=deep tier_escalation=true from=frontier to=apex',
   ])
-  // Once the escalated tier (sonnet / standard) has also recorded no-required-artifact, retrying haiku no longer offers escalation.
+  // Once the escalated tier (sonnet / standard) has also recorded no-required-artifact, retrying haiku says no escalation available.
   const exhausted = runPreflight([
     '--rigor', 'standard', '--run-id', retryRunId, '--stage', 'integration', '--model', 'haiku',
     diverged, ref, 'claude-code', 'integrator', 'low',
   ])
   assert.equal(exhausted.status, 1)
-  assert.deepEqual(exhausted.stderr.trimEnd().split('\n'), ['dispatch-preflight: identical-retry-after-no-required-artifact'])
+  assert.deepEqual(exhausted.stderr.trimEnd().split('\n'), [
+    'dispatch-preflight: identical-retry-after-no-required-artifact',
+    'dispatch-preflight: escalation-unavailable: no escalation is available',
+  ])
 }
 {
-  const f = fixture()
-  const provisioned = JSON.parse(node(f.repo, command, [...f.args(), '--model', 'gpt-6.1-sol']))
-  const monitor = JSON.parse(readFileSync(join(provisioned.record_directory, 'monitor.json'), 'utf8'))
-  assert.deepEqual(monitor.agent_run_budget.reservations[0].tuple, {
+  // Provisioning refuses two disagreeing model values, takes facts.codex_model_id or --model, and keeps legacy shape with neither.
+  const fConflict = fixture()
+  fConflict.facts.codex_model_id = 'gpt-6-luna'
+  fConflict.saveFacts()
+  refusal(fConflict, /facts\.codex_model_id \(gpt-6-luna\) disagrees with --model \(gpt-6\.1-sol\)/, command, [...fConflict.args(), '--model', 'gpt-6.1-sol'], 'disagreeing model values')
+
+  const fFacts = fixture()
+  fFacts.facts.codex_model_id = 'gpt-6.1-sol'
+  fFacts.saveFacts()
+  const provisionedFacts = JSON.parse(node(fFacts.repo, command, fFacts.args()))
+  const monitorFacts = JSON.parse(readFileSync(join(provisionedFacts.record_directory, 'monitor.json'), 'utf8'))
+  assert.deepEqual(monitorFacts.agent_run_budget.reservations[0].tuple, {
     harness: 'codex-cli',
     model: 'gpt-6.1-sol',
     effort: 'high',
     role: 'implementer',
     stage: 'implement',
-  }, 'a provisioned implementer reservation carries the tuple')
+  }, 'provisioned implementer reservation carries tuple from facts.codex_model_id')
+
+  const fArg = fixture()
+  fArg.facts.harness = 'antigravity'
+  fArg.facts.codex_model_id = 'n/a'
+  fArg.saveFacts()
+  const provisionedArg = JSON.parse(node(fArg.repo, command, [...fArg.args(), '--model', 'gemini-4-hydrogen-high']))
+  const monitorArg = JSON.parse(readFileSync(join(provisionedArg.record_directory, 'monitor.json'), 'utf8'))
+  assert.deepEqual(monitorArg.agent_run_budget.reservations[0].tuple, {
+    harness: 'antigravity',
+    model: 'gemini-4-hydrogen-high',
+    effort: 'high',
+    role: 'implementer',
+    stage: 'implement',
+  }, 'provisioned implementer reservation carries tuple from --model when facts model is n/a')
+
+  const fNone = fixture()
+  fNone.facts.harness = 'claude-code-glm'
+  fNone.facts.effort = ''
+  fNone.facts.codex_model_id = 'n/a'
+  fNone.saveFacts()
+  const provisionedNone = JSON.parse(node(fNone.repo, command, fNone.args()))
+  const monitorNone = JSON.parse(readFileSync(join(provisionedNone.record_directory, 'monitor.json'), 'utf8'))
+  assert.deepEqual(monitorNone.agent_run_budget.reservations[0], {
+    event: 'dispatch-l1-a1',
+    ordinal: 1,
+  }, 'provisioning with neither facts model nor --model keeps legacy tuple-less reservation')
 }
 {
   const f = fixture()

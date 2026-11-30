@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { execFileSync } from 'node:child_process'
-import { lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
+import { lstatSync, readFileSync, realpathSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { resolveAbsentPolicy, resolvePolicy } from '../../dev-flow-support/assets/devflow-policy.mjs'
@@ -9,7 +9,7 @@ import { authorizedEscalationOption, escalationOption, preflightCapability, pref
 
 const git = (repo, args) => execFileSync('git', ['--no-replace-objects', ...args], { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
 const NON_ESCALATING_REFUSALS = new Set([
-  'monitor-state-invalid', 'unknown-run', 'incomplete-retry-context', 'unsupported-stage', 'unsupported-model',
+  'monitor-state-invalid', 'unknown-run', 'incomplete-retry-context', 'unsupported-stage',
 ])
 
 // Only the fetched default ref is a trusted snapshot; a branch never supplies it.
@@ -35,25 +35,6 @@ function readRegularJson(path) {
   }
 }
 
-function runReservedInPlans(commonDir, runId) {
-  const slatesDir = join(commonDir, 'dev-flow-v2', 'slates')
-  let entries
-  try {
-    entries = readdirSync(slatesDir, { withFileTypes: true })
-  } catch {
-    return false
-  }
-  for (const entry of entries) {
-    if (!entry.isDirectory()) continue
-    const planRead = readRegularJson(join(slatesDir, entry.name, 'plan.json'))
-    if (planRead.absent || planRead.error) continue
-    const latest = Array.isArray(planRead.value?.revisions) ? planRead.value.revisions.at(-1)?.plan : null
-    const lanes = [...(latest?.lanes ?? []), ...(latest?.retained_lanes ?? []).map((item) => item?.lane)]
-    if (lanes.some((lane) => lane?.run_id === runId)) return true
-  }
-  return false
-}
-
 function loadRetryContext({ repo, model, stage, runId }) {
   const hasRetryArg = model !== undefined || stage !== undefined || runId !== undefined
   if (!hasRetryArg) return { active: false }
@@ -71,9 +52,8 @@ function loadRetryContext({ repo, model, stage, runId }) {
 
   const runRead = readRegularJson(join(runDir, 'run.json'))
   if (runRead.error) return { active: true, error: 'monitor-state-invalid' }
-  if (runRead.absent) {
-    if (!runReservedInPlans(commonDir, runId)) return { active: true, error: 'unknown-run' }
-  } else if (runRead.value?.schema !== 2 || runRead.value?.run_id !== runId) {
+  if (runRead.absent) return { active: true, error: 'unknown-run' }
+  if (runRead.value?.schema !== 2 || runRead.value?.run_id !== runId) {
     return { active: true, error: 'monitor-state-invalid' }
   }
 
@@ -96,19 +76,15 @@ function preflightCheck({ repo, defaultRef, harness, role, effort, model, stage,
     return { refusal: 'registry-snapshot-unavailable' }
   }
   const schemas = resolve(dirname(fileURLToPath(import.meta.url)), '../../dev-flow-support/assets/schemas')
-  const capabilityRefusal = preflightCapability(registry, { harness, role, effort }, schemas)
+  const capabilityRefusal = preflightCapability(registry, { harness, role, effort, stage }, schemas)
   if (capabilityRefusal) return { refusal: capabilityRefusal }
   const context = loadRetryContext({ repo, model, stage, runId })
   if (!context.active) return { refusal: null }
   if (context.error) return { refusal: context.error }
   if (context.monitorAbsent) {
-    return {
-      refusal: preflightCapability(registry, { harness, role, effort, model, stage }, schemas),
-      monitor: null,
-      runRigor: context.runRigor,
-    }
+    return { refusal: null, monitor: null, runRigor: context.runRigor }
   }
-  const refusal = preflightRetry(context.monitor, { harness, model, effort, role, stage }, registry)
+  const refusal = preflightRetry(context.monitor, { harness, model, effort, role, stage })
   return { refusal, monitor: context.monitor, runRigor: context.runRigor }
 }
 
@@ -190,6 +166,7 @@ if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToP
           const { option, unavailable } = escalationReport({ repo, defaultRef, role, rigor: options.rigor ?? result.runRigor, retryContext })
           if (unavailable) console.error(`dispatch-preflight: escalation-unavailable: ${unavailable}`)
           else if (option) console.error(`dispatch-preflight: escalation-option role=${option.role} rigor=${option.rigor} tier_escalation=${option.tier_escalation} from=${option.from} to=${option.to}`)
+          else if (retryContext) console.error('dispatch-preflight: escalation-unavailable: no escalation is available')
         }
         process.exitCode = 1
       } else console.log('ok')

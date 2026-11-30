@@ -1177,24 +1177,34 @@ NODE
         die "invalid agent-run budget state"
 }
 
-validate_agent_run_tuple() {
-    local lib_path schemas_dir registry_rev
+validate_agent_run_stage() {
+    local lib_path
     lib_path="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/preflight-capability.mjs"
-    schemas_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/../../dev-flow-support/assets/schemas"
-    registry_rev="$(jq -r '.registry_revision' "$active_state")"
-    node --input-type=module - "$lib_path" "$schemas_dir" "$repo_root" "$registry_rev" "$agent_harness" "$agent_model" "$agent_effort" "$agent_role" "$agent_stage" <<'NODE' ||
-import { execFileSync } from 'node:child_process'
+    node --input-type=module - "$lib_path" "$agent_stage" <<'NODE' ||
 import { pathToFileURL } from 'node:url'
-const [libPath, schemasDir, repoRoot, registryRev, harness, model, effort, role, stage] = process.argv.slice(2)
-const { preflightCapability } = await import(pathToFileURL(libPath).href)
-const registry = JSON.parse(execFileSync('git', ['--no-replace-objects', '-C', repoRoot, 'show', `${registryRev}:agent-registry.json`], { encoding: 'utf8' }))
-const refusal = preflightCapability(registry, { harness, role, effort, model, stage }, schemasDir)
+const [libPath, stage] = process.argv.slice(2)
+const { RUN_STAGES } = await import(pathToFileURL(libPath).href)
+if (!RUN_STAGES.has(stage)) process.exit(1)
+NODE
+        die "agent-run stage $agent_stage is not in the run stage vocabulary"
+}
+
+check_agent_run_retry() {
+    local monitor="$1" lib_path refusal
+    lib_path="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/preflight-capability.mjs"
+    refusal="$(
+        node --input-type=module - "$lib_path" "$monitor" "$agent_harness" "$agent_model" "$agent_effort" "$agent_role" "$agent_stage" <<'NODE'
+import { readFileSync } from 'node:fs'
+import { pathToFileURL } from 'node:url'
+const [libPath, statePath, harness, model, effort, role, stage] = process.argv.slice(2)
+const { preflightRetry } = await import(pathToFileURL(libPath).href)
+const refusal = preflightRetry(JSON.parse(readFileSync(statePath, 'utf8')), { harness, model, effort, role, stage })
 if (refusal) {
-  console.error(`invalid agent-run tuple: ${refusal}`)
+  console.log(refusal)
   process.exit(1)
 }
 NODE
-        die "agent-run tuple did not resolve against the active registry or run stage vocabulary"
+    )" || die "${refusal:-identical retry check failed}"
 }
 
 case "$command_name" in
@@ -1213,7 +1223,7 @@ reserve-agent-run)
         [ -n "$agent_harness" ] && [ -n "$agent_model" ] &&
             [ -n "$agent_role" ] && [ -n "$agent_stage" ] ||
             die "agent-run tuple harness, model, role, and stage must be non-empty"
-        validate_agent_run_tuple
+        validate_agent_run_stage
         has_tuple=true
     fi
     if [ ! -e "$state" ]; then
@@ -1222,6 +1232,9 @@ reserve-agent-run)
         mv "$init_tmp" "$state"
     fi
     validate_agent_run_budget_state "$state"
+    if [ "$has_tuple" = true ]; then
+        check_agent_run_retry "$state"
+    fi
     recorded_max="$(jq -r '.agent_run_budget.max_agent_runs // empty' "$state")"
     if [ -n "$recorded_max" ] && [ "$recorded_max" -ne "$max_agent_runs" ]; then
         die "max agent runs changed (recorded $recorded_max, supplied $max_agent_runs)"

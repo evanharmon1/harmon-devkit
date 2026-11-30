@@ -1341,12 +1341,15 @@ budget. The monitor pins the total implementer ceiling on the first reservation
 and durably accounts every slot under the active-run lock. A crash after
 reservation spends the slot; an exact event re-arm adopts it without spending
 twice. A changed or exhausted budget blocks before dispatch. For every dispatch
-that takes a reservation, pass `--run-id`, `--stage`, and `--model` to
-`assets/dispatch-preflight.mjs` (or `--model` to `assets/provision-lane.mjs`)
-and the matching `--harness`, `--model`, `--effort`, `--role`, and `--stage`
-flags to `reserve-agent-run`; when a reserved session ends without a
-schema-valid result, record `no-required-artifact` via `reconcile-agent-run`
-so the slot stays spent and the identical tuple is refused rather than re-armed.
+that takes a reservation, pass `--run-id`, `--stage` (the run's current stage at
+dispatch), and `--model` to `assets/dispatch-preflight.mjs` before calling
+`reserve-agent-run`, pass the matching `--harness`, `--model`, `--effort`,
+`--role`, and `--stage` flags to `reserve-agent-run` (or pass the launch model
+via `facts.codex_model_id` / `--model` to `assets/provision-lane.mjs`), and
+launch the session with those same `model` and `effort` values. When a reserved
+session ends without the result its brief requires, record `no-required-artifact`
+via `reconcile-agent-run` so both preflight and `reserve-agent-run` refuse an
+identical retry without refunding the slot.
 
 ## Lane launch and waits
 

@@ -1587,12 +1587,11 @@ grep -qF 'reserved agent-run evt-legacy 1/4' <<<"$legacy_out" ||
 jq -e '.agent_run_budget.reservations[0] == {event: "evt-legacy", ordinal: 1}' "$tuple_state" >/dev/null ||
     fail "legacy reserve-agent-run altered reservation shape"
 
-# Partial tuple flags, stage outside run vocabulary, and unknown model must refuse without writes.
+# Partial tuple flags and stage outside run vocabulary must refuse without writes.
 before_invalid="$(cat "$tuple_state")"
 for invalid_spec in \
     'partial:--harness:claude-code:--role:integrator' \
-    'bad_stage:--harness:claude-code:--model:haiku:--effort:low:--role:integrator:--stage:integrate' \
-    'bad_model:--harness:claude-code:--model:haikuu:--effort:low:--role:integrator:--stage:integration'; do
+    'bad_stage:--harness:claude-code:--model:haiku:--effort:low:--role:integrator:--stage:integrate'; do
     case_name="${invalid_spec%%:*}"
     rest="${invalid_spec#*:}"
     IFS=':' read -r -a extra_flags <<<"$rest"
@@ -1664,6 +1663,15 @@ rearm_ended_rc=0
 [ "$rearm_ended_rc" -ne 0 ] || fail "re-arm of a reservation already recorded as no-required-artifact must be refused"
 [ "$(cat "$tuple_state")" = "$before_rearm_ended" ] || fail "refused ended re-arm modified monitor.json"
 
+# A second reservation of a failed tuple under a NEW event must also be refused without spending or refunding a slot.
+new_event_retry_rc=0
+"$MONITOR" reserve-agent-run --state "$tuple_state" --event evt-integrator-retry-new \
+    --max-agent-runs 4 --writer feature-owner --active-state "$tuple_active" \
+    --run-id "$tuple_run" --branch "$tuple_branch" --generation 1 --repo-root "$FIXTURE_REPO" \
+    --harness claude-code-glm --model flash --effort "" --role integrator --stage integration >/dev/null 2>&1 || new_event_retry_rc=$?
+[ "$new_event_retry_rc" -ne 0 ] || fail "new reservation of a failed tuple must be refused"
+[ "$(cat "$tuple_state")" = "$before_rearm_ended" ] || fail "refused new-event retry spent or modified monitor.json"
+
 obs_completed="$tmp/obs-completed.json"
 jq -n '{event: "evt-integrator-1", status: "completed"}' >"$obs_completed"
 completed_rc=0
@@ -1672,11 +1680,11 @@ completed_rc=0
     --branch "$tuple_branch" --generation 1 --repo-root "$FIXTURE_REPO" >/dev/null 2>&1 || completed_rc=$?
 [ "$completed_rc" -ne 0 ] || fail "reconcile-agent-run must refuse completed status"
 
-# Exact registry hyphenated/versioned model reservations succeed, and completed outcome on fresh event is still refused.
+# Launch id with effort suffix (gemini-4-hydrogen-high at effort high) reserves, and completed outcome on fresh event is refused.
 "$MONITOR" reserve-agent-run --state "$tuple_state" --event evt-impl-1 \
     --max-agent-runs 4 --writer feature-owner --active-state "$tuple_active" \
     --run-id "$tuple_run" --branch "$tuple_branch" --generation 1 --repo-root "$FIXTURE_REPO" \
-    --harness antigravity --model gemini-4-hydrogen --effort high --role implementer --stage implement >/dev/null
+    --harness antigravity --model gemini-4-hydrogen-high --effort high --role implementer --stage implement >/dev/null
 obs_impl_completed="$tmp/obs-impl-completed.json"
 jq -n '{event: "evt-impl-1", status: "completed"}' >"$obs_impl_completed"
 impl_completed_rc=0

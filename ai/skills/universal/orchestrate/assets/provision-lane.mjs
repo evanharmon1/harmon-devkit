@@ -151,13 +151,16 @@ function provision(args) {
   if (!existsSync(planFile)) throw new Refusal(`no plan for slate ${slate}`)
   const facts = readJson(args.facts, 'lane facts')
   validateFacts(facts)
+  const factsModel = facts.codex_model_id !== 'n/a' ? facts.codex_model_id : undefined
+  if (factsModel && args.model && factsModel !== args.model) {
+    throw new Refusal(`facts.codex_model_id (${factsModel}) disagrees with --model (${args.model})`)
+  }
+  const provisionedModel = factsModel ?? args.model
   let conductorRef
   try { conductorRef = git(['symbolic-ref', 'refs/remotes/origin/HEAD']) }
   catch { throw new Refusal('dispatch-preflight: registry-snapshot-unavailable') }
-  if (args.model === undefined) {
-    const refusal = dispatchPreflight({ repo: process.cwd(), defaultRef: conductorRef, harness: facts.harness, role: 'implementer', effort: facts.effort })
-    if (refusal) throw new Refusal(`dispatch-preflight: ${refusal}`)
-  }
+  const refusal = dispatchPreflight({ repo: process.cwd(), defaultRef: conductorRef, harness: facts.harness, role: 'implementer', effort: facts.effort })
+  if (refusal) throw new Refusal(`dispatch-preflight: ${refusal}`)
   // Scan one validated immutable copy before taking the plan mutex.
   const scanDir = mkdtempSync(join(tmpdir(), 'provision-scan-'))
   let scanDigest, preparation
@@ -171,19 +174,6 @@ function provision(args) {
     scanDigest = revision.digest
     const lane = revision.plan.lanes.find((entry) => entry.lane === args.lane)
     if (!lane) throw new Refusal(`unknown lane ${args.lane} in the last validated plan revision`)
-    if (args.model !== undefined) {
-      const refusal = dispatchPreflight({
-        repo: process.cwd(),
-        defaultRef: conductorRef,
-        harness: facts.harness,
-        role: 'implementer',
-        effort: facts.effort,
-        model: args.model,
-        stage: 'implement',
-        runId: lane.run_id,
-      })
-      if (refusal) throw new Refusal(`dispatch-preflight: ${refusal}`)
-    }
     if (revision.plan.repo !== undefined) revision.plan.repo = repository(revision.plan.repo)
     const prepared = preparedWorktree(facts, lane, revision.plan, common, args)
     if (prepared.createWorktree) {
@@ -304,8 +294,8 @@ function provision(args) {
       renameSync(candidate, bindingPath)
     }
     const state = monitor(['state-path', '--run-id', lane.run_id])
-    const tupleFlags = args.model !== undefined
-      ? ['--harness', facts.harness, '--model', args.model, '--effort', facts.effort, '--role', 'implementer', '--stage', 'implement']
+    const tupleFlags = provisionedModel !== undefined
+      ? ['--harness', facts.harness, '--model', provisionedModel, '--effort', facts.effort, '--role', 'implementer', '--stage', 'implement']
       : []
     monitor(['reserve-agent-run', '--state', state, '--event', `dispatch-${lane.lane}-${args.nonce}`,
       '--max-agent-runs', String(envelope.breadth.max_agent_runs), '--writer', 'feature-owner',

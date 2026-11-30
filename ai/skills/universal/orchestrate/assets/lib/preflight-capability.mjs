@@ -42,13 +42,17 @@ export function isValidMonitorBudgetState(monitor) {
   )
 }
 
-function versionDisplayId(familySlug, version) {
-  if (typeof version?.display_name !== 'string' || !version.display_name) return null
-  return `${familySlug}-${version.display_name.toLowerCase().replaceAll('.', '-').replaceAll(' ', '-')}`
+function versionDisplayIds(familySlug, version) {
+  if (typeof version?.display_name !== 'string' || !version.display_name) return []
+  const slugified = version.display_name.toLowerCase().replaceAll(' ', '-')
+  return [
+    `${familySlug}-${slugified}`,
+    `${familySlug}-${slugified.replaceAll('.', '-')}`,
+  ]
 }
 
 // Resolve a model identifier strictly through agent-registry.json (no guessing).
-export function resolveModelIdentity(registry, harness, modelName) {
+function resolveModelIdentity(registry, harness, modelName) {
   if (typeof modelName !== 'string' || !modelName) return null
   const harnesses = Array.isArray(registry?.harnesses) ? registry.harnesses : []
   const families = Array.isArray(registry?.families) ? registry.families : []
@@ -70,7 +74,7 @@ export function resolveModelIdentity(registry, harness, modelName) {
       if (cliIdMatch || modelEntry.slug === modelName || `${familyEntry.slug}/${modelEntry.slug}` === modelName) {
         tier = modelEntry.tier ?? null
       } else if (Array.isArray(modelEntry.versions)) {
-        const hit = modelEntry.versions.find((version) => versionDisplayId(familyEntry.slug, version) === modelName)
+        const hit = modelEntry.versions.find((version) => versionDisplayIds(familyEntry.slug, version).includes(modelName))
         if (hit) tier = hit.tier ?? modelEntry.tier ?? null
       }
       if (typeof tier === 'string' && tier) {
@@ -79,6 +83,15 @@ export function resolveModelIdentity(registry, harness, modelName) {
     }
   }
   return matched.length === 1 ? matched[0] : null
+}
+
+function resolveModelForEscalation(registry, harness, modelName, effort) {
+  const direct = resolveModelIdentity(registry, harness, modelName)
+  if (direct) return direct
+  if (typeof modelName === 'string' && typeof effort === 'string' && effort && modelName.endsWith(`-${effort}`)) {
+    return resolveModelIdentity(registry, harness, modelName.slice(0, -(effort.length + 1)))
+  }
+  return null
 }
 
 function familySupportsTier(familyEntry, tier) {
@@ -92,7 +105,7 @@ function familySupportsTier(familyEntry, tier) {
   })
 }
 
-export function preflightCapability(registry, { harness, role, effort, model, stage }, schemasDir) {
+export function preflightCapability(registry, { harness, role, effort, stage }, schemasDir) {
   const selected = Array.isArray(registry?.harnesses) ? registry.harnesses.find((entry) => entry?.slug === harness) : undefined
   if (!selected) return 'unsupported-harness'
   if (!Array.isArray(selected.roles) || !selected.roles.includes(role)) return 'unsupported-role'
@@ -100,28 +113,27 @@ export function preflightCapability(registry, { harness, role, effort, model, st
   const schema = Array.isArray(registry?.roles) ? registry.roles.find((entry) => entry?.slug === role)?.result_schema : undefined
   if (typeof schema !== 'string' || !/^ai\/schemas\/result\.[a-z]+\.schema\.json$/.test(schema) || !existsSync(join(schemasDir, basename(schema)))) return 'missing-result-schema'
   if (stage !== undefined && !RUN_STAGES.has(stage)) return 'unsupported-stage'
-  if (model !== undefined && !resolveModelIdentity(registry, harness, model)) return 'unsupported-model'
   return null
 }
 
-export function preflightRetry(monitor, tuple, registry) {
+function sameTuple(recorded, target) {
+  return (
+    recorded !== null &&
+    typeof recorded === 'object' &&
+    recorded.harness === target.harness &&
+    recorded.model === target.model &&
+    recorded.effort === target.effort &&
+    recorded.role === target.role &&
+    recorded.stage === target.stage
+  )
+}
+
+export function preflightRetry(monitor, tuple) {
   if (!RUN_STAGES.has(tuple?.stage)) return 'unsupported-stage'
-  const target = resolveModelIdentity(registry, tuple?.harness, tuple?.model)
-  if (!target) return 'unsupported-model'
   if (!isValidMonitorBudgetState(monitor)) return 'monitor-state-invalid'
   for (const entry of monitor.agent_run_budget?.reservations ?? []) {
-    if (entry.outcome !== 'no-required-artifact' || !entry.tuple) continue
-    if (
-      entry.tuple.harness === tuple.harness &&
-      entry.tuple.effort === tuple.effort &&
-      entry.tuple.role === tuple.role &&
-      entry.tuple.stage === tuple.stage
-    ) {
-      const prior = resolveModelIdentity(registry, entry.tuple.harness, entry.tuple.model)
-      if (!prior) return 'monitor-state-invalid'
-      if (prior.familySlug === target.familySlug && prior.modelSlug === target.modelSlug) {
-        return 'identical-retry-after-no-required-artifact'
-      }
+    if (entry.outcome === 'no-required-artifact' && sameTuple(entry.tuple, tuple)) {
+      return 'identical-retry-after-no-required-artifact'
     }
   }
   return null
@@ -142,12 +154,12 @@ export function escalationOption(policy, role) {
 // Only offer escalation when the failed model sits on the role's profile rung,
 // [role.*] preferences allow a non-retired higher-tier model in the same family,
 // and no prior no-required-artifact failure already reached the offered rung.
-export function authorizedEscalationOption(policy, registry, { harness, model, role, stage, monitor }) {
+export function authorizedEscalationOption(policy, registry, { harness, model, effort, role, stage, monitor }) {
   const option = escalationOption(policy, role)
   if (!option) return null
   const roleConfig = policy.roles[role]
   if (Array.isArray(roleConfig.harnesses) && roleConfig.harnesses.length > 0 && !roleConfig.harnesses.includes(harness)) return null
-  const resolved = resolveModelIdentity(registry, harness, model)
+  const resolved = resolveModelForEscalation(registry, harness, model, effort)
   if (!resolved || resolved.tier !== option.from) return null
   if (!Array.isArray(roleConfig.families) || !roleConfig.families.includes(resolved.familySlug)) return null
   if (!familySupportsTier(resolved.familyEntry, option.to)) return null
@@ -161,7 +173,7 @@ export function authorizedEscalationOption(policy, registry, { harness, model, r
       entry?.tuple?.role === role &&
       entry?.tuple?.stage === stage
     ) {
-      const prior = resolveModelIdentity(registry, harness, entry.tuple.model)
+      const prior = resolveModelForEscalation(registry, harness, entry.tuple.model, entry.tuple.effort)
       if (!prior) return null
       const priorIndex = ladder.indexOf(prior.tier)
       if (priorIndex < 0 || priorIndex >= toIndex) return null
