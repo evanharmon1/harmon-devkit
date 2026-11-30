@@ -212,6 +212,7 @@ function parse(argv) {
   }
   if (['repo', 'pr', 'slate', 'session', 'run-id'].some((n) => !o[n])) stop(EXIT.blocked, usage)
   if (!o.promote && (!o.result || !o['actor-id'])) stop(EXIT.blocked, usage)
+  if (o.adjudication && !o.result) stop(EXIT.blocked, '--adjudication requires --result')
   if (o.retryCatchup && !o.promote) stop(EXIT.blocked, '--retry-catchup requires --promote')
   if (o.result && !o['actor-id']) stop(EXIT.blocked, usage)
   if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(o.repo) || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(o['run-id']) ||
@@ -364,6 +365,7 @@ async function main(o, bind, note) {
   const priorForResult = readState()?.catchup
   const resumingLandedCatchup = Boolean(o.promote && priorForResult?.status === 'landed' &&
     priorForResult.requested_head === result.head && /^[0-9a-f]{40}$/.test(priorForResult.result_head ?? '') &&
+    priorForResult.result_head !== priorForResult.requested_head &&
     (lane.head === priorForResult.requested_head || lane.head === priorForResult.result_head) && alreadyRendered())
   if (!resumingLandedCatchup && result.head !== lane.head) stop(EXIT.stale, `the result reviewed ${result.head}, but ${lane.branch} is at ${lane.head}`)
   // Integrator passes and review cycles are counted by their own fields only.
@@ -594,6 +596,11 @@ async function main(o, bind, note) {
   }
   if (activityOf(after) !== activityOf(before, after.body)) refuse('review activity moved while the PR body was published; collect again before the handoff continues')
   if (!o.promote) return { detail: `Handoff rendered for ${name}${adjudicated() !== undefined ? ', adjudicated and evidenced' : ' (no findings, no adjudication)'}. Run the integration exit (dev-flow-exit.sh --stage integration), then the handoff check.${answer.changed ? ' The PR body edit re-triggers the guard checks: read CI on this head again first.' : ''}` }
+  } else if (o.adjudication) {
+    const supplied = resolve(root, o.adjudication)
+    if (!existsSync(supplied) || !existsSync(adjudicationPath) || sha(readFileSync(supplied)) !== sha(readFileSync(adjudicationPath))) {
+      stop(EXIT.blocked, `--adjudication ${o.adjudication} cannot be ignored when result handoff steps are skipped`)
+    }
   }
   renderedHead = result.head
   currentHead = resumingLandedCatchup ? priorForResult.result_head : result.head
@@ -914,6 +921,14 @@ async function main(o, bind, note) {
 
   let prBefore = readPrState()
   if (alreadyPromoted) {
+    if (o.adjudication && resultFile) {
+      const supplied = resolve(root, o.adjudication)
+      const round = read(resultFile).payload.integration_round
+      const adjFile = join(directory, 'adjudications', `integration-r${round}.json`)
+      if (!existsSync(supplied) || !existsSync(adjFile) || sha(readFileSync(supplied)) !== sha(readFileSync(adjFile))) {
+        stop(EXIT.blocked, `--adjudication ${o.adjudication} cannot be applied after promotion`)
+      }
+    }
     if (prBefore.headRefOid !== lane.head) stop(EXIT.stale, `the PR head is ${prBefore.headRefOid}, not promoted head ${lane.head}`)
     return runPromote(lane.head)
   }
@@ -921,12 +936,14 @@ async function main(o, bind, note) {
   // Unresolved catch-up requests only gate the head they requested unless --retry-catchup is passed.
   const priorCatchup = readState()?.catchup
   const unresolvedCatchup = priorCatchup && priorCatchup.status !== 'landed' && priorCatchup.status !== 'refused-writeless' && priorCatchup.result_head === undefined
-  if (unresolvedCatchup && prBefore.headRefOid === priorCatchup.requested_head && !o.retryCatchup) {
+  const hadPriorUnresolved = Boolean(unresolvedCatchup && prBefore.headRefOid === priorCatchup.requested_head)
+  if (hadPriorUnresolved && !o.retryCatchup) {
     stop(EXIT.blocked, `a catch-up request was already recorded for ${priorCatchup.requested_head} with no result, and the PR head has not moved; inspect GitHub, then re-run with --retry-catchup`)
   }
 
   // Resume an already-landed catch-up through checkout sync, CI wait, carry, capture, gate, and promote.
   const resumingCatchup = Boolean(priorCatchup?.status === 'landed' && /^[0-9a-f]{40}$/.test(priorCatchup.result_head ?? '') &&
+    priorCatchup.result_head !== priorCatchup.requested_head &&
     prBefore.headRefOid === priorCatchup.result_head &&
     (lane.head === priorCatchup.requested_head || lane.head === priorCatchup.result_head))
   if (resumingCatchup) {
@@ -993,6 +1010,19 @@ async function main(o, bind, note) {
   if (!headRef) stop(EXIT.blocked, `PR #${o.pr} metadata carries no head ref`)
   // Invariant 4: verify repo root is checked out on the lane branch before recording or sending a catch-up.
   assertLaneBranchCheckedOut()
+  const evidenceComments = record().evidence_comments ?? []
+  for (const pass of record().receipts.filter((receipt) => receipt.kind === 'pass')) {
+    const m = /^integration-r([1-9][0-9]*)-integrator$/.exec(pass.file ?? '')
+    if (!m) continue
+    const r = Number(m[1])
+    const adjExists = existsSync(join(directory, 'adjudications', `integration-r${r}.json`))
+    const hasEvidence = evidenceComments.some((comment) =>
+      comment.marker?.run_id === o['run-id'] && comment.marker?.stage === 'integration' &&
+      comment.marker?.round === r && comment.marker?.destination === 'issue')
+    if (!adjExists || !hasEvidence) {
+      stop(EXIT.judgment, `integration round ${r} of ${pass.file} has no recorded adjudication and posted issue evidence; re-run with --adjudication FILE`)
+    }
+  }
   if (needCodex) {
     if (!codexStatePath || !codexRepoDir) stop(EXIT.blocked, 'codex-cloud is required before catch-up; pass --codex-state and --codex-repo-dir')
     syncCheckouts(currentHead, () => ({ fetchUrl: prRest.head?.repo?.clone_url || 'origin', headRef }))
@@ -1015,7 +1045,7 @@ async function main(o, bind, note) {
   if (updateRes.status !== 0) {
     // Invariant 2: update-branch.sh exits {2, 10, 11, 16, 17} guarantee no GitHub merge write occurred.
     const writelessExits = new Set([2, 10, 11, 16, 17])
-    if (writelessExits.has(updateRes.status)) {
+    if (writelessExits.has(updateRes.status) && !hadPriorUnresolved) {
       recordCatchup({ requested_head: currentHead, base: gatedBase, requested_at: requestedAt, status: 'refused-writeless', exit_code: updateRes.status })
     }
     const said = (updateRes.stderr ?? '').trim().split('\n').at(-1)
@@ -1023,6 +1053,12 @@ async function main(o, bind, note) {
   }
   const newHead = updateRes.stdout.trim()
   if (!/^[0-9a-f]{40}$/.test(newHead)) stop(EXIT.blocked, `update-branch.sh returned invalid catch-up OID: ${newHead}`)
+  if (newHead === currentHead) {
+    if (!hadPriorUnresolved) {
+      recordCatchup({ requested_head: currentHead, base: gatedBase, requested_at: requestedAt, status: 'refused-writeless', detail: 'no-new-commits' })
+    }
+    stop(EXIT.stale, `update-branch.sh returned unchanged head ${newHead} (no new commits landed); re-read PR state and collect again`)
+  }
   recordCatchup({ requested_head: currentHead, base: gatedBase, requested_at: requestedAt, result_head: newHead, status: 'landed' })
 
   syncCheckouts(newHead, () => ({ fetchUrl: prRest.head?.repo?.clone_url || 'origin', headRef }))

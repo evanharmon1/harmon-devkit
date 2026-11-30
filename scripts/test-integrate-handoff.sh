@@ -200,6 +200,7 @@ if ((m = /^pulls\/([0-9]+)\/update-branch$/.exec(path)) && a.includes('PUT')) {
     if (ubMode === 'ruleset') die(1, 'HTTP 422: rule violation')
     if (ubMode === 'stale') die(1, 'HTTP 422: expected_head_sha mismatch')
     if (ubMode === 'fail') die(1, 'HTTP 500: internal error')
+    if (ubMode === 'no-new-commits') die(1, 'HTTP 422: No new commits between base and head')
     const expected = (a.find((arg) => arg.startsWith('expected_head_sha=')) || '').slice('expected_head_sha='.length)
     if (expected && expected !== d.pr.headRefOid) die(1, `HTTP 422: expected_head_sha ${expected} != ${d.pr.headRefOid}`)
     const nextSha = d.next_catchup_sha
@@ -1549,17 +1550,18 @@ console.log('PASS: non-identical catch-up (carry 17) and carry=fresh owe a cycle
   // Ruling 1: configured PR-side finder state with a foreign run_id (or unreadable) stops blocked without update-branch.
   const rf = fixture()
   const r1Clean = rf.result('collection-clean-stable-head')
+  const r1Adj = rf.adjudication(1, [])
   addBehindCatchup(rf)
   const foreignState = join(rf.dir, 'claude-review.json')
   writeFileSync(foreignState, JSON.stringify({ run_id: 'run-999-other', repo: 'example/repo', pr: rf.PR }))
-  expect(rf.drive(r1Clean, ['--promote', '--wait-seconds', '10', '--interval-seconds', '1']), 2, 'terminal-blocker', 'foreign finder run_id stops blocked before update-branch')
+  expect(rf.drive(r1Clean, ['--adjudication', r1Adj, '--promote', '--wait-seconds', '10', '--interval-seconds', '1']), 2, 'terminal-blocker', 'foreign finder run_id stops blocked before update-branch')
   assert.equal(rf.writeCount('update-branch'), 0, 'update-branch not called when configured PR-side finder state belongs to foreign run')
   rmSync(foreignState)
   const corruptDir = join(git(rf.repo, 'rev-parse', '--path-format=absolute', '--git-common-dir'), 'integrate-claude/example/repo')
   mkdirSync(corruptDir, { recursive: true })
   const corruptState = join(corruptDir, `${rf.PR}.json`)
   writeFileSync(corruptState, '{not valid json')
-  expect(rf.drive(r1Clean, ['--promote', '--wait-seconds', '10', '--interval-seconds', '1']), 2, 'terminal-blocker', 'unreadable finder state stops blocked before update-branch')
+  expect(rf.drive(r1Clean, ['--adjudication', r1Adj, '--promote', '--wait-seconds', '10', '--interval-seconds', '1']), 2, 'terminal-blocker', 'unreadable finder state stops blocked before update-branch')
   assert.equal(rf.writeCount('update-branch'), 0, 'update-branch not called when finder state is unreadable')
 
   const r2 = fixture({ policy: shipToml })
@@ -1765,16 +1767,17 @@ console.log('PASS: Finding 2 base retarget between gate and catch-up stops stale
     return r
   } })
   const { catchupSha: rrCatchup } = addBehindCatchup(rr)
+  const rrAdj = rr.adjudication(1, [])
   rr.edit((d) => {
     d.workflow_runs_by_head[rrCatchup][0].status = 'in_progress'
     d.workflow_runs_by_head[rrCatchup][0].conclusion = null
   })
-  expect(rr.drive(rrClean, ['--promote', '--codex-state', rrState, '--codex-repo-dir', rr.repo, '--wait-seconds', '1', '--interval-seconds', '1']), 11, 'waiting', '--result path waits cleanly on catch-up CI')
+  expect(rr.drive(rrClean, ['--adjudication', rrAdj, '--promote', '--codex-state', rrState, '--codex-repo-dir', rr.repo, '--wait-seconds', '1', '--interval-seconds', '1']), 11, 'waiting', '--result path waits cleanly on catch-up CI')
   rr.edit((d) => {
     d.workflow_runs_by_head[rrCatchup][0].status = 'completed'
     d.workflow_runs_by_head[rrCatchup][0].conclusion = 'success'
   })
-  expect(rr.drive(rrClean, ['--promote', '--codex-state', rrState, '--codex-repo-dir', rr.repo, '--wait-seconds', '10', '--interval-seconds', '1']), 0, 'progress', '--result path resumes Step 8 after exit 11, carries, and asks for fresh pass on catch-up head')
+  expect(rr.drive(rrClean, ['--adjudication', rrAdj, '--promote', '--codex-state', rrState, '--codex-repo-dir', rr.repo, '--wait-seconds', '10', '--interval-seconds', '1']), 0, 'progress', '--result path resumes Step 8 after exit 11, carries, and asks for fresh pass on catch-up head')
   assert.equal(read(rrState).carry.attests_head, rrCatchup, 'carry completed on resumed --result path')
 }
 console.log('PASS: Finding 3 landed catch-up resumes across CI waiting, pre-ff crash, and --result re-run')
@@ -2005,4 +2008,91 @@ console.log('PASS: R2 Findings 4 and 5 sync checkouts idempotently and fetch ref
   expect(pg.drive(pgClean, ['--promote']), 2, 'terminal-blocker', 'failed required check at gate keeps stopping (2)')
 }
 console.log('PASS: R2 Finding 6 checks-pending reports waiting (11) while failed checks still stop (2)')
+
+// ---------------------------------------------------------------------------
+// #1921 challenge round 3 findings 1, 3, and 6
+// ---------------------------------------------------------------------------
+
+// 23. R3 Finding 1 (P1): clean behind-base result without adjudication & evidence stops with judgment (10) before catch-up; rerun with --adjudication completes; --adjudication is never ignored.
+{
+  const f1 = fixture()
+  const f1Clean = f1.result('collection-clean-stable-head')
+  const f1Adj = f1.adjudication(1, [])
+  const { catchupSha } = addBehindCatchup(f1)
+
+  const jStop = expect(f1.drive(f1Clean, ['--promote', '--wait-seconds', '10', '--interval-seconds', '1']), 10, 'judgment-needed', 'clean behind-base pass without adjudication stops judgment-needed before update-branch')
+  assert.match(jStop.outcome.detail, /--adjudication/, 'judgment stop asks owner for --adjudication')
+  assert.equal(f1.calls().filter((line) => line.includes('update-branch')).length, 0, 'no update-branch PUT sent before round adjudication')
+  assert.equal(read(join(f1.dir, 'drive-handoff.json')).catchup, undefined, 'no catchup recorded before round adjudication')
+
+  const caught = expect(f1.drive(f1Clean, ['--adjudication', f1Adj, '--promote', '--wait-seconds', '10', '--interval-seconds', '1']), 0, 'progress', 'rerun with --adjudication adjudicates, evidences, and catches up')
+  assert.equal(caught.outcome.head, catchupSha)
+  assert.equal(f1.writeCount('update-branch'), 1)
+  assert.equal(f1.record().evidence_comments.length, 1, 'round-1 issue evidence posted on rerun')
+
+  // Reject conflicting/stale --adjudication when resuming landed catch-up (never silently ignored).
+  expect(f1.drive(f1Clean, ['--adjudication', f1.adjudication(1, ['fake-id']), '--promote', '--wait-seconds', '10', '--interval-seconds', '1']), 2, 'terminal-blocker', 'conflicting --adjudication on landed-catchup resume is refused rather than silently ignored')
+
+  const f1R2 = f1.result('collection-clean-stable-head', { round: 2, patch: (r) => JSON.parse(JSON.stringify(r).replaceAll(f1.head, catchupSha)) })
+  expect(f1.drive(f1R2, ['--promote']), 20, 'handoff-complete', 'round-2 pass on caught-up head completes promotion after round-1 adjudication and evidence')
+
+  // First --promote --adjudication FILE run on clean behind-base result works directly; --adjudication without --result refuses.
+  const f1b = fixture()
+  const f1bClean = f1b.result('collection-clean-stable-head')
+  const f1bAdj = f1b.adjudication(1, [])
+  addBehindCatchup(f1b)
+  const noResultAdj = f1b.drive(null, ['--promote', '--adjudication', f1bAdj])
+  assert.equal(noResultAdj.status, 2, '--adjudication without --result exits 2')
+  assert.match(noResultAdj.stderr, /--adjudication requires --result/)
+  expect(f1b.drive(f1bClean, ['--adjudication', f1bAdj, '--promote', '--wait-seconds', '10', '--interval-seconds', '1']), 0, 'progress', 'first --promote --adjudication run on clean behind-base result catches up directly')
+  assert.equal(f1b.writeCount('update-branch'), 1)
+  assert.equal(f1b.record().evidence_comments.length, 1)
+}
+console.log('PASS: R3 Finding 1 requires adjudication and evidence before catch-up and never ignores --adjudication')
+
+// 24. R3 Finding 3 (P2): update-branch no-new-commits (result_head === requested_head) is never landed; next run re-reads live activity.
+{
+  const fn = fixture()
+  const fnClean = fn.result('collection-clean-stable-head')
+  const fnAdj = fn.adjudication(1, [])
+  addBehindCatchup(fn)
+  expect(fn.drive(fnClean, ['--adjudication', fnAdj, '--promote', '--wait-seconds', '10', '--interval-seconds', '1'], { STUB_UB_MODE: 'no-new-commits' }), 14, 'terminal-blocker', 'no-new-commits answer stops stale instead of recording landed')
+  const stateAfter = read(join(fn.dir, 'drive-handoff.json'))
+  assert.notEqual(stateAfter.catchup?.status, 'landed', 'result_head === requested_head never recorded as landed')
+
+  fn.edit((d) => {
+    d.pr.baseRefOid = d.base_tip || d.pr.baseRefOid
+    d.behind_by = 0
+    ;(d.comments[fn.PR] = d.comments[fn.PR] || []).push({
+      id: 301,
+      body: 'new reviewer comment after no-new-commits',
+      issue_url: `https://api.github.com/repos/example/repo/issues/${fn.PR}`,
+      created_at: d.now, updated_at: d.now,
+      user: { id: ACTOR + 1, login: 'reviewer', type: 'User' },
+    })
+  })
+  expect(fn.drive(fnClean, ['--adjudication', fnAdj, '--promote']), 14, 'terminal-blocker', 're-run after no-new-commits re-reads live activity and stops stale on new comment')
+  assert.equal(fn.writeCount('ready'), 0, 'PR must not promote when new comment arrived after no-new-commits')
+}
+console.log('PASS: R3 Finding 3 never records or resumes result_head === requested_head as landed')
+
+// 25. R3 Finding 6 (P2): writeless refusal on --retry-catchup does not erase an earlier unresolved catch-up request.
+{
+  const rw6 = fixture({ policy: shipToml })
+  const { stateFile } = setupCodexClean(rw6)
+  rw6.sh(process.execPath, [writer, 'checker-cycle-receipt', '--owner-token', rw6.token, '--slate', rw6.slate, '--session', 'fixture', '--run-id', rw6.runId, '--state', stateFile, '--repo-dir', rw6.repo])
+  addBehindCatchup(rw6)
+  const ubCalls = () => rw6.calls().filter((line) => line.includes('update-branch')).length
+
+  expect(rw6.drive(null, ['--promote', '--codex-state', stateFile, '--codex-repo-dir', rw6.repo, '--wait-seconds', '10', '--interval-seconds', '1'], { STUB_UB_MODE: 'fail' }), 2, 'terminal-blocker', 'initial update-branch failure leaves unresolved request')
+  assert.equal(ubCalls(), 1)
+  expect(rw6.drive(null, ['--promote', '--retry-catchup', '--codex-state', stateFile, '--codex-repo-dir', rw6.repo, '--wait-seconds', '10', '--interval-seconds', '1'], { STUB_UB_MODE: 'conflict' }), 2, 'terminal-blocker', 'writeless refusal on retried request stops blocked')
+  assert.equal(ubCalls(), 2)
+
+  const blockThird = expect(rw6.drive(null, ['--promote', '--codex-state', stateFile, '--codex-repo-dir', rw6.repo, '--wait-seconds', '10', '--interval-seconds', '1']), 2, 'terminal-blocker', 'subsequent run without --retry-catchup still blocks over earlier unresolved request')
+  assert.match(blockThird.outcome.next_action.reason, /--retry-catchup/)
+  assert.equal(ubCalls(), 2, 'no third PUT sent without --retry-catchup after writeless refusal of retry')
+  assert.equal(rw6.writeCount('ready'), 0)
+}
+console.log('PASS: R3 Finding 6 preserves unresolved catch-up across writeless --retry-catchup refusal')
 JS
