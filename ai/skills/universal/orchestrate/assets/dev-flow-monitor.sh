@@ -57,7 +57,8 @@ Comment reservations authenticate the actor against the governing registry
 revision (the newest revision on the default branch, resolved per write). Comment observations provide a complete comments[] candidate set;
 the monitor filters and hashes it, then adopts the lowest matching comment ID.
 Agent-run reservations durably enforce the run-wide max_agent_runs ceiling;
-an exact event re-arm adopts the already-spent slot without consuming another.
+an exact event re-arm adopts an unreconciled slot without consuming another
+and refuses once reconciled `no-required-artifact`.
 `reconcile` prints adopt, retry, or block and advances the event cursor only
 for an adopted landed action. An operator may cancel an ended run's reserved
 action after recording an absent observation and a reason. A live run's owner
@@ -1162,26 +1163,38 @@ jq -e --arg run "$run_id" --arg branch "$branch" --argjson generation "$generati
 ' "$active_state" >/dev/null || die "run is no longer active for this branch generation"
 mkdir -p "$(dirname "$state")"
 validate_agent_run_budget_state() {
-    local monitor="$1"
-    jq -e '
-        .version == 1 and (.actions | type == "array") and
-        ((.agent_run_budget // null) == null or
-          (.agent_run_budget | type == "object" and
-           (.max_agent_runs | type == "number" and floor == . and . >= 0) and
-           (.reservations | type == "array") and
-           all(.reservations[];
-             (.event | type == "string" and length > 0) and
-             (.ordinal | type == "number" and floor == . and . > 0) and
-             ((.tuple // null) == null or
-               (.tuple | type == "object" and
-                (.harness | type == "string" and length > 0) and
-                (.model | type == "string" and length > 0) and
-                (.effort | type == "string") and
-                (.role | type == "string" and length > 0) and
-                (.stage | type == "string" and length > 0))) and
-             ((.outcome // null) == null or
-               (.outcome == "completed" or .outcome == "no-required-artifact")))))
-    ' "$monitor" >/dev/null || die "invalid agent-run budget state"
+    local monitor="$1" lib_path
+    lib_path="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/preflight-capability.mjs"
+    node --input-type=module - "$lib_path" "$monitor" <<'NODE' >/dev/null 2>&1 ||
+import { lstatSync, readFileSync } from 'node:fs'
+import { pathToFileURL } from 'node:url'
+const [libPath, statePath] = process.argv.slice(2)
+const stat = lstatSync(statePath)
+if (stat.isSymbolicLink() || !stat.isFile()) process.exit(1)
+const { isValidMonitorBudgetState } = await import(pathToFileURL(libPath).href)
+if (!isValidMonitorBudgetState(JSON.parse(readFileSync(statePath, 'utf8')))) process.exit(1)
+NODE
+        die "invalid agent-run budget state"
+}
+
+validate_agent_run_tuple() {
+    local lib_path schemas_dir registry_rev
+    lib_path="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/preflight-capability.mjs"
+    schemas_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/../../dev-flow-support/assets/schemas"
+    registry_rev="$(jq -r '.registry_revision' "$active_state")"
+    node --input-type=module - "$lib_path" "$schemas_dir" "$repo_root" "$registry_rev" "$agent_harness" "$agent_model" "$agent_effort" "$agent_role" "$agent_stage" <<'NODE' ||
+import { execFileSync } from 'node:child_process'
+import { pathToFileURL } from 'node:url'
+const [libPath, schemasDir, repoRoot, registryRev, harness, model, effort, role, stage] = process.argv.slice(2)
+const { preflightCapability } = await import(pathToFileURL(libPath).href)
+const registry = JSON.parse(execFileSync('git', ['--no-replace-objects', '-C', repoRoot, 'show', `${registryRev}:agent-registry.json`], { encoding: 'utf8' }))
+const refusal = preflightCapability(registry, { harness, role, effort, model, stage }, schemasDir)
+if (refusal) {
+  console.error(`invalid agent-run tuple: ${refusal}`)
+  process.exit(1)
+}
+NODE
+        die "agent-run tuple did not resolve against the active registry or run stage vocabulary"
 }
 
 case "$command_name" in
@@ -1200,6 +1213,7 @@ reserve-agent-run)
         [ -n "$agent_harness" ] && [ -n "$agent_model" ] &&
             [ -n "$agent_role" ] && [ -n "$agent_stage" ] ||
             die "agent-run tuple harness, model, role, and stage must be non-empty"
+        validate_agent_run_tuple
         has_tuple=true
     fi
     if [ ! -e "$state" ]; then
@@ -1216,6 +1230,12 @@ reserve-agent-run)
         [.agent_run_budget.reservations[]? | select(.event == $event) | .ordinal][0] // empty
     ' "$state")"
     if [ -n "$reserved_ordinal" ]; then
+        existing_outcome="$(jq -r --arg event "$event" '
+            [.agent_run_budget.reservations[]? | select(.event == $event) | (.outcome // empty)][0] // empty
+        ' "$state")"
+        if [ -n "$existing_outcome" ]; then
+            die "agent-run $event has already ended ($existing_outcome); re-arming it is refused"
+        fi
         if [ "$has_tuple" = true ]; then
             jq -e --arg event "$event" \
                 --arg harness "$agent_harness" --arg model "$agent_model" \
@@ -1278,40 +1298,23 @@ reconcile-agent-run)
         die "unknown or duplicate agent-run reservation $event"
     reservation="$(jq -c --arg event "$event" '.agent_run_budget.reservations[] | select(.event == $event)' "$state")"
     jq -e --arg event "$event" '
-        type == "object" and .event == $event and
-        (.status == "completed" or .status == "no-required-artifact")
-    ' "$observed" >/dev/null 2>&1 || die "agent-run observation is invalid or bound to another event"
-    status="$(jq -r '.status' "$observed")"
+        type == "object" and .event == $event and .status == "no-required-artifact"
+    ' "$observed" >/dev/null 2>&1 || die "agent-run observation must match the reservation event with status no-required-artifact"
     existing_outcome="$(jq -r '.outcome // empty' <<<"$reservation")"
     if [ -n "$existing_outcome" ]; then
-        [ "$existing_outcome" = "$status" ] ||
+        [ "$existing_outcome" = "no-required-artifact" ] ||
             die "agent-run $event is already reconciled as $existing_outcome; history cannot be rewritten"
-        printf 'reconciled agent-run %s %s\n' "$event" "$status"
+        printf 'reconciled agent-run %s no-required-artifact\n' "$event"
         exit 0
     fi
-    if [ "$status" = "completed" ] && jq -e 'has("result_file") and .result_file != null' "$observed" >/dev/null 2>&1; then
-        result_file="$(jq -r '.result_file | select(type == "string" and length > 0)' "$observed" 2>/dev/null || true)"
-        [ -n "$result_file" ] && [ -f "$result_file" ] && [ ! -L "$result_file" ] ||
-            die "observed result_file is missing or not a regular file"
-        validator_script="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/../../dev-flow-support/assets/validate-result-schemas.mjs"
-        [ -f "$validator_script" ] || die "result schema validator is unavailable"
-        expected_role="$(jq -r '.tuple.role // empty' <<<"$reservation")"
-        node "$validator_script" envelope "$result_file" >/dev/null 2>&1 ||
-            die "observed result_file failed schema validation"
-        jq -e --arg run "$run_id" --arg role "$expected_role" '
-            .run.run_id == $run and .status == "completed" and
-            ($role == "" or .role == $role)
-        ' "$result_file" >/dev/null 2>&1 ||
-            die "observed result_file is not a completed result for this run and role"
-    fi
     tmp="${state}.tmp.$$"
-    jq --arg event "$event" --arg outcome "$status" '
+    jq --arg event "$event" '
         .agent_run_budget.reservations |= map(
-            if .event == $event then . + {outcome: $outcome} else . end
+            if .event == $event then . + {outcome: "no-required-artifact"} else . end
         )
     ' "$state" >"$tmp"
     mv "$tmp" "$state"
-    printf 'reconciled agent-run %s %s\n' "$event" "$status"
+    printf 'reconciled agent-run %s no-required-artifact\n' "$event"
     ;;
 reserve)
     [ -n "$action" ] && [ -n "$expected_head" ] && [ -n "$writer" ] || usage

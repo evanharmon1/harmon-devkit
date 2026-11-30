@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Compose existing writers; never acquire a new slate lock or revise a plan.
 // Usage: provision-lane.mjs --slate ID --session ID --owner-token TOKEN
-//                         --lane ID --facts FILE --policy FILE --nonce NONCE [--at UTC]
+//                         --lane ID --facts FILE --policy FILE --nonce NONCE [--model ID] [--at UTC]
 import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -144,6 +144,7 @@ function provision(args) {
   requireId('lane', args.lane)
   requireId('nonce', args.nonce)
   if (!args.facts) throw new UsageError('--facts is required')
+  if (args.model !== undefined && !args.model.trim()) throw new UsageError('--model must be nonempty')
   const at = resolveAt(args.at)
   const { common, root } = stateRoot()
   const planFile = join(root, 'slates', slate, 'plan.json')
@@ -153,8 +154,10 @@ function provision(args) {
   let conductorRef
   try { conductorRef = git(['symbolic-ref', 'refs/remotes/origin/HEAD']) }
   catch { throw new Refusal('dispatch-preflight: registry-snapshot-unavailable') }
-  const refusal = dispatchPreflight({ repo: process.cwd(), defaultRef: conductorRef, harness: facts.harness, role: 'implementer', effort: facts.effort })
-  if (refusal) throw new Refusal(`dispatch-preflight: ${refusal}`)
+  if (args.model === undefined) {
+    const refusal = dispatchPreflight({ repo: process.cwd(), defaultRef: conductorRef, harness: facts.harness, role: 'implementer', effort: facts.effort })
+    if (refusal) throw new Refusal(`dispatch-preflight: ${refusal}`)
+  }
   // Scan one validated immutable copy before taking the plan mutex.
   const scanDir = mkdtempSync(join(tmpdir(), 'provision-scan-'))
   let scanDigest, preparation
@@ -168,6 +171,19 @@ function provision(args) {
     scanDigest = revision.digest
     const lane = revision.plan.lanes.find((entry) => entry.lane === args.lane)
     if (!lane) throw new Refusal(`unknown lane ${args.lane} in the last validated plan revision`)
+    if (args.model !== undefined) {
+      const refusal = dispatchPreflight({
+        repo: process.cwd(),
+        defaultRef: conductorRef,
+        harness: facts.harness,
+        role: 'implementer',
+        effort: facts.effort,
+        model: args.model,
+        stage: 'implement',
+        runId: lane.run_id,
+      })
+      if (refusal) throw new Refusal(`dispatch-preflight: ${refusal}`)
+    }
     if (revision.plan.repo !== undefined) revision.plan.repo = repository(revision.plan.repo)
     const prepared = preparedWorktree(facts, lane, revision.plan, common, args)
     if (prepared.createWorktree) {
@@ -288,9 +304,13 @@ function provision(args) {
       renameSync(candidate, bindingPath)
     }
     const state = monitor(['state-path', '--run-id', lane.run_id])
+    const tupleFlags = args.model !== undefined
+      ? ['--harness', facts.harness, '--model', args.model, '--effort', facts.effort, '--role', 'implementer', '--stage', 'implement']
+      : []
     monitor(['reserve-agent-run', '--state', state, '--event', `dispatch-${lane.lane}-${args.nonce}`,
       '--max-agent-runs', String(envelope.breadth.max_agent_runs), '--writer', 'feature-owner',
-      '--active-state', active, '--run-id', lane.run_id, '--branch', lane.branch, '--generation', String(generation)])
+      '--active-state', active, '--run-id', lane.run_id, '--branch', lane.branch, '--generation', String(generation),
+      ...tupleFlags])
     // orchestrator-dir is deliberately the sole resolver of this layout.
     // mkdir is performed only after the complete brief passed validation.
     mkdirSync(directory, { recursive: true })
@@ -303,7 +323,7 @@ function provision(args) {
 }
 
 function main(argv) {
-  const flags = new Set(['slate', 'session', 'owner-token', 'lane', 'facts', 'policy', 'nonce', 'at', 'repo-root'])
+  const flags = new Set(['slate', 'session', 'owner-token', 'lane', 'facts', 'policy', 'nonce', 'model', 'at', 'repo-root'])
   return provision(parseFlags(argv, flags, new Set(), new Set(['repo-root'])))
 }
 

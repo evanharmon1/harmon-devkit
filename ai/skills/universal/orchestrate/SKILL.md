@@ -825,7 +825,7 @@ transactionally refreshing its claim:
 
 ```sh
 node assets/provision-lane.mjs --slate ID --session ID --owner-token TOKEN \
-  --lane ID --facts lane-facts.json --policy resolved-lane-policy.json --nonce ATTEMPT
+  --lane ID --facts lane-facts.json --policy resolved-lane-policy.json --nonce ATTEMPT [--model ID]
 ```
 
 For an added lane, widen the lock with `run-record.mjs lock acquire --issues`
@@ -1340,7 +1340,13 @@ fallbacks spend the independent rounds envelope and never this implementer
 budget. The monitor pins the total implementer ceiling on the first reservation
 and durably accounts every slot under the active-run lock. A crash after
 reservation spends the slot; an exact event re-arm adopts it without spending
-twice. A changed or exhausted budget blocks before dispatch.
+twice. A changed or exhausted budget blocks before dispatch. For every dispatch
+that takes a reservation, pass `--run-id`, `--stage`, and `--model` to
+`assets/dispatch-preflight.mjs` (or `--model` to `assets/provision-lane.mjs`)
+and the matching `--harness`, `--model`, `--effort`, `--role`, and `--stage`
+flags to `reserve-agent-run`; when a reserved session ends without a
+schema-valid result, record `no-required-artifact` via `reconcile-agent-run`
+so the slot stays spent and the identical tuple is refused rather than re-armed.
 
 ## Lane launch and waits
 

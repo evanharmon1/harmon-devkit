@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { execFileSync } from 'node:child_process'
-import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs'
+import { lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { resolveAbsentPolicy, resolvePolicy } from '../../dev-flow-support/assets/devflow-policy.mjs'
@@ -8,6 +8,9 @@ import { parseToml } from '../../dev-flow-support/assets/lib/toml-lite.mjs'
 import { authorizedEscalationOption, escalationOption, preflightCapability, preflightRetry } from './lib/preflight-capability.mjs'
 
 const git = (repo, args) => execFileSync('git', ['--no-replace-objects', ...args], { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+const NON_ESCALATING_REFUSALS = new Set([
+  'monitor-state-invalid', 'unknown-run', 'incomplete-retry-context', 'unsupported-stage', 'unsupported-model',
+])
 
 // Only the fetched default ref is a trusted snapshot; a branch never supplies it.
 function trustedRef(repo, defaultRef) {
@@ -16,53 +19,101 @@ function trustedRef(repo, defaultRef) {
   return ref
 }
 
-function readMonitorState(repo, { runId, statePath }) {
-  let target = statePath
-  if (target !== undefined) {
-    if (typeof target !== 'string' || !target || !existsSync(target) || lstatSync(target).isSymbolicLink()) {
-      return { error: 'monitor-state-invalid' }
-    }
-  } else {
-    if (typeof runId !== 'string' || !/^[A-Za-z0-9._-]+$/.test(runId) || runId === '.' || runId === '..') {
-      return { error: 'monitor-state-invalid' }
-    }
-    const commonDir = git(repo, ['rev-parse', '--path-format=absolute', '--git-common-dir']).trim()
-    target = join(commonDir, 'dev-flow-v2', 'runs', runId, 'monitor.json')
-    if (!existsSync(target)) return { monitor: null }
-    if (lstatSync(target).isSymbolicLink()) return { error: 'monitor-state-invalid' }
-  }
+function readRegularJson(path) {
+  let stat
   try {
-    return { monitor: JSON.parse(readFileSync(target, 'utf8')) }
+    stat = lstatSync(path)
+  } catch (error) {
+    if (error?.code === 'ENOENT') return { absent: true }
+    return { error: true }
+  }
+  if (stat.isSymbolicLink() || !stat.isFile()) return { error: true }
+  try {
+    return { value: JSON.parse(readFileSync(path, 'utf8')) }
   } catch {
-    return { error: 'monitor-state-invalid' }
+    return { error: true }
   }
 }
 
-function loadRetryContext({ repo, model, stage, runId, statePath }) {
-  const hasRetryArg = model !== undefined || stage !== undefined || runId !== undefined || statePath !== undefined
+function runReservedInPlans(commonDir, runId) {
+  const slatesDir = join(commonDir, 'dev-flow-v2', 'slates')
+  let entries
+  try {
+    entries = readdirSync(slatesDir, { withFileTypes: true })
+  } catch {
+    return false
+  }
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue
+    const planRead = readRegularJson(join(slatesDir, entry.name, 'plan.json'))
+    if (planRead.absent || planRead.error) continue
+    const latest = Array.isArray(planRead.value?.revisions) ? planRead.value.revisions.at(-1)?.plan : null
+    const lanes = [...(latest?.lanes ?? []), ...(latest?.retained_lanes ?? []).map((item) => item?.lane)]
+    if (lanes.some((lane) => lane?.run_id === runId)) return true
+  }
+  return false
+}
+
+function loadRetryContext({ repo, model, stage, runId }) {
+  const hasRetryArg = model !== undefined || stage !== undefined || runId !== undefined
   if (!hasRetryArg) return { active: false }
-  if (typeof model !== 'string' || !model || typeof stage !== 'string' || !stage || (runId === undefined && statePath === undefined) || (runId !== undefined && statePath !== undefined)) {
+  if (typeof model !== 'string' || !model || typeof stage !== 'string' || !stage || typeof runId !== 'string' || !runId) {
     return { active: true, error: 'incomplete-retry-context' }
   }
-  const state = readMonitorState(repo, { runId, statePath })
-  if (state.error) return { active: true, error: state.error }
-  return { active: true, monitor: state.monitor }
+  if (!/^[A-Za-z0-9._-]+$/.test(runId) || runId === '.' || runId === '..') {
+    return { active: true, error: 'monitor-state-invalid' }
+  }
+  const commonDir = git(repo, ['rev-parse', '--path-format=absolute', '--git-common-dir']).trim()
+  const runDir = join(commonDir, 'dev-flow-v2', 'runs', runId)
+
+  const monitorRead = readRegularJson(join(runDir, 'monitor.json'))
+  if (monitorRead.error) return { active: true, error: 'monitor-state-invalid' }
+
+  const runRead = readRegularJson(join(runDir, 'run.json'))
+  if (runRead.error) return { active: true, error: 'monitor-state-invalid' }
+  if (runRead.absent) {
+    if (!runReservedInPlans(commonDir, runId)) return { active: true, error: 'unknown-run' }
+  } else if (runRead.value?.schema !== 2 || runRead.value?.run_id !== runId) {
+    return { active: true, error: 'monitor-state-invalid' }
+  }
+
+  let runRigor
+  const policyRead = readRegularJson(join(runDir, 'policy.json'))
+  if (policyRead.error) return { active: true, error: 'monitor-state-invalid' }
+  if (!policyRead.absent) {
+    const level = policyRead.value?.rigor?.level
+    if (typeof level !== 'string' || !level) return { active: true, error: 'monitor-state-invalid' }
+    runRigor = level
+  }
+  return { active: true, monitorAbsent: Boolean(monitorRead.absent), monitor: monitorRead.absent ? null : monitorRead.value, runRigor }
 }
 
-export function dispatchPreflight({ repo, defaultRef, harness, role, effort, model, stage, runId, statePath }) {
+function preflightCheck({ repo, defaultRef, harness, role, effort, model, stage, runId }) {
   let registry
   try {
     registry = JSON.parse(git(repo, ['show', `${trustedRef(repo, defaultRef)}:agent-registry.json`]))
   } catch {
-    return 'registry-snapshot-unavailable'
+    return { refusal: 'registry-snapshot-unavailable' }
   }
   const schemas = resolve(dirname(fileURLToPath(import.meta.url)), '../../dev-flow-support/assets/schemas')
   const capabilityRefusal = preflightCapability(registry, { harness, role, effort }, schemas)
-  if (capabilityRefusal) return capabilityRefusal
-  const context = loadRetryContext({ repo, model, stage, runId, statePath })
-  if (!context.active) return null
-  if (context.error) return context.error
-  return preflightRetry(context.monitor, { harness, model, effort, role, stage })
+  if (capabilityRefusal) return { refusal: capabilityRefusal }
+  const context = loadRetryContext({ repo, model, stage, runId })
+  if (!context.active) return { refusal: null }
+  if (context.error) return { refusal: context.error }
+  if (context.monitorAbsent) {
+    return {
+      refusal: preflightCapability(registry, { harness, role, effort, model, stage }, schemas),
+      monitor: null,
+      runRigor: context.runRigor,
+    }
+  }
+  const refusal = preflightRetry(context.monitor, { harness, model, effort, role, stage }, registry)
+  return { refusal, monitor: context.monitor, runRigor: context.runRigor }
+}
+
+export function dispatchPreflight(params) {
+  return preflightCheck(params).refusal
 }
 
 // Resolve the trusted default ref's policy and report the escalation option
@@ -86,7 +137,7 @@ export function escalationReport({ repo, defaultRef, role, rigor, retryContext }
 function parseCliArgs(argv) {
   const options = {}
   const positional = []
-  const valueFlags = new Set(['--rigor', '--model', '--stage', '--run-id', '--state'])
+  const valueFlags = new Set(['--rigor', '--model', '--stage', '--run-id'])
   for (let i = 0; i < argv.length; i += 1) {
     const token = argv[i]
     if (valueFlags.has(token)) {
@@ -110,17 +161,17 @@ function parseCliArgs(argv) {
 if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
   const parsed = parseCliArgs(process.argv.slice(2))
   if (parsed.error) {
-    console.error('usage: dispatch-preflight.mjs [--rigor LEVEL] [--run-id ID | --state FILE] [--stage STAGE] [--model MODEL] REPO DEFAULT_REF HARNESS ROLE [EFFORT]')
+    console.error('usage: dispatch-preflight.mjs [--rigor LEVEL] [--run-id ID] [--stage STAGE] [--model MODEL] REPO DEFAULT_REF HARNESS ROLE [EFFORT]')
     process.exitCode = 2
   } else {
     const { options, repo, defaultRef, harness, role, effort } = parsed
     const retryFlagsPresent =
-      options.model !== undefined || options.stage !== undefined || options['run-id'] !== undefined || options.state !== undefined
-    if (retryFlagsPresent && (!options.model || !options.stage || (!options['run-id'] && !options.state) || (options['run-id'] && options.state))) {
-      console.error('usage: dispatch-preflight.mjs [--rigor LEVEL] [--run-id ID | --state FILE] [--stage STAGE] [--model MODEL] REPO DEFAULT_REF HARNESS ROLE [EFFORT]')
+      options.model !== undefined || options.stage !== undefined || options['run-id'] !== undefined
+    if (retryFlagsPresent && (!options.model || !options.stage || !options['run-id'])) {
+      console.error('usage: dispatch-preflight.mjs [--rigor LEVEL] [--run-id ID] [--stage STAGE] [--model MODEL] REPO DEFAULT_REF HARNESS ROLE [EFFORT]')
       process.exitCode = 2
     } else {
-      const refusal = dispatchPreflight({
+      const result = preflightCheck({
         repo,
         defaultRef,
         harness,
@@ -129,23 +180,14 @@ if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToP
         model: options.model,
         stage: options.stage,
         runId: options['run-id'],
-        statePath: options.state,
       })
-      if (refusal) {
-        console.error(`dispatch-preflight: ${refusal}`)
-        if (refusal !== 'monitor-state-invalid' && refusal !== 'incomplete-retry-context') {
-          let retryContext
-          if (refusal === 'identical-retry-after-no-required-artifact') {
-            const loaded = loadRetryContext({
-              repo,
-              model: options.model,
-              stage: options.stage,
-              runId: options['run-id'],
-              statePath: options.state,
-            })
-            retryContext = { harness, model: options.model, effort, role, stage: options.stage, monitor: loaded.monitor }
-          }
-          const { option, unavailable } = escalationReport({ repo, defaultRef, role, rigor: options.rigor, retryContext })
+      if (result.refusal) {
+        console.error(`dispatch-preflight: ${result.refusal}`)
+        if (!NON_ESCALATING_REFUSALS.has(result.refusal)) {
+          const retryContext = result.refusal === 'identical-retry-after-no-required-artifact'
+            ? { harness, model: options.model, effort, role, stage: options.stage, monitor: result.monitor }
+            : undefined
+          const { option, unavailable } = escalationReport({ repo, defaultRef, role, rigor: options.rigor ?? result.runRigor, retryContext })
           if (unavailable) console.error(`dispatch-preflight: escalation-unavailable: ${unavailable}`)
           else if (option) console.error(`dispatch-preflight: escalation-option role=${option.role} rigor=${option.rigor} tier_escalation=${option.tier_escalation} from=${option.from} to=${option.to}`)
         }

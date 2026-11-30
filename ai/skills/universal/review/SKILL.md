@@ -679,7 +679,12 @@ Immediately before that remediation dispatch, the feature owner must
 reserve its deterministic dispatch event through `reserve-agent-run` against
 the same run-pinned `[breadth].max_agent_runs`; an exact re-arm adopts the
 reservation, while exhaustion records `breadth_exhausted`, renders the blocker,
-and stops before invoking the implementer. The stage-invariant round-two
+and stops before invoking the implementer. Pass `--run-id`, `--stage`, and
+`--model` to `orchestrate/assets/dispatch-preflight.mjs` and the matching
+`--harness`, `--model`, `--effort`, `--role`, and `--stage` flags to
+`reserve-agent-run`; if that session ends without a schema-valid result, record
+`no-required-artifact` via `reconcile-agent-run` so the slot stays spent and an
+identical retry is refused. The stage-invariant round-two
 checkpoint above applies before this dispatch and before a no-remediation next
 pass alike.
 `diverging` permits only deletion, restructuring, or splitting out of

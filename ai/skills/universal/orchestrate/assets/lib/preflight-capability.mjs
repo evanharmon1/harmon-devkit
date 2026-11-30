@@ -1,107 +1,84 @@
 import { existsSync } from 'node:fs'
 import { basename, join } from 'node:path'
 
-function isValidAgentRunBudget(budget) {
-  return (
-    budget !== null &&
-    typeof budget === 'object' &&
-    !Array.isArray(budget) &&
-    Number.isSafeInteger(budget.max_agent_runs) &&
-    budget.max_agent_runs >= 0 &&
-    Array.isArray(budget.reservations) &&
-    budget.reservations.every(
-      (entry) =>
-        entry !== null &&
-        typeof entry === 'object' &&
-        !Array.isArray(entry) &&
-        typeof entry.event === 'string' &&
-        entry.event.length > 0 &&
-        Number.isSafeInteger(entry.ordinal) &&
-        entry.ordinal > 0 &&
-        (entry.tuple === undefined ||
-          entry.tuple === null ||
-          (typeof entry.tuple === 'object' &&
-            !Array.isArray(entry.tuple) &&
-            typeof entry.tuple.harness === 'string' &&
-            entry.tuple.harness.length > 0 &&
-            typeof entry.tuple.model === 'string' &&
-            entry.tuple.model.length > 0 &&
-            typeof entry.tuple.effort === 'string' &&
-            typeof entry.tuple.role === 'string' &&
-            entry.tuple.role.length > 0 &&
-            typeof entry.tuple.stage === 'string' &&
-            entry.tuple.stage.length > 0)) &&
-        (entry.outcome === undefined ||
-          entry.outcome === null ||
-          entry.outcome === 'completed' ||
-          entry.outcome === 'no-required-artifact')
-    )
+export const RUN_STAGES = new Set([
+  'kickoff', 'claim', 'explore', 'plan', 'implement', 'verify', 'challenge', 'review', 'security', 'integration',
+])
+
+const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
+
+// One shared rule set for durable monitor budget state (read by both JS and shell).
+export function isValidMonitorBudgetState(monitor) {
+  if (!isPlainObject(monitor) || monitor.version !== 1 || !Array.isArray(monitor.actions)) return false
+  const budget = monitor.agent_run_budget
+  if (budget === undefined || budget === null) return true
+  if (
+    !isPlainObject(budget) ||
+    !Number.isSafeInteger(budget.max_agent_runs) ||
+    budget.max_agent_runs < 0 ||
+    !Array.isArray(budget.reservations)
+  ) {
+    return false
+  }
+  return budget.reservations.every(
+    (entry) =>
+      isPlainObject(entry) &&
+      typeof entry.event === 'string' &&
+      entry.event.length > 0 &&
+      Number.isSafeInteger(entry.ordinal) &&
+      entry.ordinal > 0 &&
+      (entry.tuple === undefined ||
+        entry.tuple === null ||
+        (isPlainObject(entry.tuple) &&
+          typeof entry.tuple.harness === 'string' &&
+          entry.tuple.harness.length > 0 &&
+          typeof entry.tuple.model === 'string' &&
+          entry.tuple.model.length > 0 &&
+          typeof entry.tuple.effort === 'string' &&
+          typeof entry.tuple.role === 'string' &&
+          entry.tuple.role.length > 0 &&
+          RUN_STAGES.has(entry.tuple.stage))) &&
+      (entry.outcome === undefined || entry.outcome === null || entry.outcome === 'no-required-artifact')
   )
 }
 
-function sameTuple(recorded, target) {
-  return (
-    recorded !== null &&
-    typeof recorded === 'object' &&
-    recorded.harness === target.harness &&
-    recorded.model === target.model &&
-    recorded.effort === target.effort &&
-    recorded.role === target.role &&
-    recorded.stage === target.stage
-  )
+function versionDisplayId(familySlug, version) {
+  if (typeof version?.display_name !== 'string' || !version.display_name) return null
+  return `${familySlug}-${version.display_name.toLowerCase().replaceAll('.', '-').replaceAll(' ', '-')}`
 }
 
-function modelMatchesEntry(familySlug, modelEntry, harness, modelName) {
-  if (!modelEntry || typeof modelEntry !== 'object') return null
-  if (modelEntry.cli_ids?.[harness] === modelName || modelEntry.slug === modelName) {
-    return modelEntry.tier ?? null
-  }
-  if (!Array.isArray(modelEntry.versions)) return null
-  for (const version of modelEntry.versions) {
-    if (!version || typeof version !== 'object') continue
-    const candidates = [
-      `${modelEntry.slug}-${version.slug}`,
-      `${familySlug}-${version.slug}-${modelEntry.slug}`,
-      `${familySlug}-${modelEntry.slug}-${version.slug}`,
-    ]
-    if (
-      candidates.includes(modelName) ||
-      modelName.startsWith(`${familySlug}-${version.slug}-${modelEntry.slug}-`) ||
-      modelName.startsWith(`${familySlug}-${modelEntry.slug}-${version.slug}-`)
-    ) {
-      return version.tier ?? modelEntry.tier ?? null
-    }
-  }
-  return null
-}
-
-function resolveModelContext(registry, harness, model) {
+// Resolve a model identifier strictly through agent-registry.json (no guessing).
+export function resolveModelIdentity(registry, harness, modelName) {
+  if (typeof modelName !== 'string' || !modelName) return null
   const harnesses = Array.isArray(registry?.harnesses) ? registry.harnesses : []
   const families = Array.isArray(registry?.families) ? registry.families : []
   const harnessEntry = harnesses.find((entry) => entry?.slug === harness)
-  if (!harnessEntry) return { familySlug: null, familyEntry: null, modelTier: null }
+  if (!harnessEntry) return null
 
-  if (harnessEntry.family_constraint?.kind === 'fixed') {
-    const familySlug = harnessEntry.family_constraint.family
-    const familyEntry = families.find((entry) => entry?.slug === familySlug) ?? null
-    let modelTier = null
-    for (const modelEntry of familyEntry?.models ?? []) {
-      modelTier = modelMatchesEntry(familySlug, modelEntry, harness, model)
-      if (modelTier) break
-    }
-    return { familySlug, familyEntry, modelTier }
-  }
-
+  const fixedFamily = harnessEntry.family_constraint?.kind === 'fixed' ? harnessEntry.family_constraint.family : null
+  const candidateFamilies = fixedFamily ? families.filter((entry) => entry?.slug === fixedFamily) : families
   const matched = []
-  for (const familyEntry of families) {
+
+  for (const familyEntry of candidateFamilies) {
     if (!familyEntry || typeof familyEntry.slug !== 'string') continue
     for (const modelEntry of familyEntry.models ?? []) {
-      const tier = modelMatchesEntry(familyEntry.slug, modelEntry, harness, model)
-      if (tier) matched.push({ familySlug: familyEntry.slug, familyEntry, modelTier: tier })
+      if (!modelEntry || typeof modelEntry.slug !== 'string') continue
+      const cliIdMatch = fixedFamily
+        ? modelEntry.cli_ids?.[harness] === modelName
+        : Object.values(modelEntry.cli_ids ?? {}).includes(modelName)
+      let tier = null
+      if (cliIdMatch || modelEntry.slug === modelName || `${familyEntry.slug}/${modelEntry.slug}` === modelName) {
+        tier = modelEntry.tier ?? null
+      } else if (Array.isArray(modelEntry.versions)) {
+        const hit = modelEntry.versions.find((version) => versionDisplayId(familyEntry.slug, version) === modelName)
+        if (hit) tier = hit.tier ?? modelEntry.tier ?? null
+      }
+      if (typeof tier === 'string' && tier) {
+        matched.push({ familySlug: familyEntry.slug, familyEntry, modelSlug: modelEntry.slug, tier })
+      }
     }
   }
-  if (matched.length === 1) return matched[0]
-  return { familySlug: null, familyEntry: null, modelTier: null }
+  return matched.length === 1 ? matched[0] : null
 }
 
 function familySupportsTier(familyEntry, tier) {
@@ -115,24 +92,37 @@ function familySupportsTier(familyEntry, tier) {
   })
 }
 
-export function preflightCapability(registry, { harness, role, effort }, schemasDir) {
+export function preflightCapability(registry, { harness, role, effort, model, stage }, schemasDir) {
   const selected = Array.isArray(registry?.harnesses) ? registry.harnesses.find((entry) => entry?.slug === harness) : undefined
   if (!selected) return 'unsupported-harness'
   if (!Array.isArray(selected.roles) || !selected.roles.includes(role)) return 'unsupported-role'
   if (typeof effort !== 'string' || !Array.isArray(selected.efforts) || (selected.efforts.length ? !selected.efforts.includes(effort) : Boolean(effort))) return 'unsupported-effort'
   const schema = Array.isArray(registry?.roles) ? registry.roles.find((entry) => entry?.slug === role)?.result_schema : undefined
   if (typeof schema !== 'string' || !/^ai\/schemas\/result\.[a-z]+\.schema\.json$/.test(schema) || !existsSync(join(schemasDir, basename(schema)))) return 'missing-result-schema'
+  if (stage !== undefined && !RUN_STAGES.has(stage)) return 'unsupported-stage'
+  if (model !== undefined && !resolveModelIdentity(registry, harness, model)) return 'unsupported-model'
   return null
 }
 
-export function preflightRetry(monitor, tuple) {
-  if (monitor === null || monitor === undefined) return null
-  if (typeof monitor !== 'object' || Array.isArray(monitor)) return 'monitor-state-invalid'
-  const budget = monitor.agent_run_budget
-  if (budget === undefined || budget === null) return null
-  if (!isValidAgentRunBudget(budget)) return 'monitor-state-invalid'
-  if (budget.reservations.some((entry) => entry.outcome === 'no-required-artifact' && sameTuple(entry.tuple, tuple))) {
-    return 'identical-retry-after-no-required-artifact'
+export function preflightRetry(monitor, tuple, registry) {
+  if (!RUN_STAGES.has(tuple?.stage)) return 'unsupported-stage'
+  const target = resolveModelIdentity(registry, tuple?.harness, tuple?.model)
+  if (!target) return 'unsupported-model'
+  if (!isValidMonitorBudgetState(monitor)) return 'monitor-state-invalid'
+  for (const entry of monitor.agent_run_budget?.reservations ?? []) {
+    if (entry.outcome !== 'no-required-artifact' || !entry.tuple) continue
+    if (
+      entry.tuple.harness === tuple.harness &&
+      entry.tuple.effort === tuple.effort &&
+      entry.tuple.role === tuple.role &&
+      entry.tuple.stage === tuple.stage
+    ) {
+      const prior = resolveModelIdentity(registry, entry.tuple.harness, entry.tuple.model)
+      if (!prior) return 'monitor-state-invalid'
+      if (prior.familySlug === target.familySlug && prior.modelSlug === target.modelSlug) {
+        return 'identical-retry-after-no-required-artifact'
+      }
+    }
   }
   return null
 }
@@ -149,31 +139,33 @@ export function escalationOption(policy, role) {
   return { role, rigor: policy.rigor.level, tier_escalation: true, from, to: ladder[at + 1] }
 }
 
-// Only offer an escalation option that [role.*] preferences and the registry
-// authorize within the same family, without exceeding one rung above the profile.
+// Only offer escalation when the failed model sits on the role's profile rung,
+// [role.*] preferences allow a non-retired higher-tier model in the same family,
+// and no prior no-required-artifact failure already reached the offered rung.
 export function authorizedEscalationOption(policy, registry, { harness, model, role, stage, monitor }) {
   const option = escalationOption(policy, role)
   if (!option) return null
   const roleConfig = policy.roles[role]
   if (Array.isArray(roleConfig.harnesses) && roleConfig.harnesses.length > 0 && !roleConfig.harnesses.includes(harness)) return null
-  const { familySlug, familyEntry, modelTier } = resolveModelContext(registry, harness, model)
-  if (!familySlug || !Array.isArray(roleConfig.families) || !roleConfig.families.includes(familySlug)) return null
-  if (!familySupportsTier(familyEntry, option.to)) return null
+  const resolved = resolveModelIdentity(registry, harness, model)
+  if (!resolved || resolved.tier !== option.from) return null
+  if (!Array.isArray(roleConfig.families) || !roleConfig.families.includes(resolved.familySlug)) return null
+  if (!familySupportsTier(resolved.familyEntry, option.to)) return null
   const ladder = policy.tier_order
   const toIndex = ladder.indexOf(option.to)
-  if (modelTier && ladder.indexOf(modelTier) >= toIndex) return null
   const reservations = monitor?.agent_run_budget?.reservations ?? []
-  if (
-    reservations.some(
-      (entry) =>
-        entry?.outcome === 'no-required-artifact' &&
-        entry?.tuple?.harness === harness &&
-        entry?.tuple?.role === role &&
-        entry?.tuple?.stage === stage &&
-        resolveModelContext(registry, harness, entry.tuple.model).modelTier === option.to
-    )
-  ) {
-    return null
+  for (const entry of reservations) {
+    if (
+      entry?.outcome === 'no-required-artifact' &&
+      entry?.tuple?.harness === harness &&
+      entry?.tuple?.role === role &&
+      entry?.tuple?.stage === stage
+    ) {
+      const prior = resolveModelIdentity(registry, harness, entry.tuple.model)
+      if (!prior) return null
+      const priorIndex = ladder.indexOf(prior.tier)
+      if (priorIndex < 0 || priorIndex >= toIndex) return null
+    }
   }
   return option
 }
