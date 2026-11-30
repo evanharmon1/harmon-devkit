@@ -279,7 +279,9 @@ at the final check.
 - If this session orchestrated lanes, merged-lane teardown (including branch
   deletion), the post-merge tick and close of slate issues, and the run summary
   on the epic run under `orchestrate` § Orchestrator autonomy contract: do them
-  without asking, and ask only for what its always-ask list names.
+  without asking, and ask only for what its always-ask list names. For
+  orchestrated lanes, follow `orchestrate` § Herdr lifecycle and § Lane teardown
+  (never remove an unowned assignment automatically).
 - List anything left dangling as explicit handoff bullets for the next
   session.
 

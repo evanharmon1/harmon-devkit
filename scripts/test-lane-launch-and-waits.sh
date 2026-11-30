@@ -290,4 +290,25 @@ flag_count="$(awk '{ count += gsub(/--dangerously-skip-permissions/, "") } END {
 [ "$flag_count" -eq 3 ] ||
     fail 'The skip-permissions flag must appear only in the Bot bullet and the bot-only sentence (3 occurrences)'
 
+# ── #1895: Herdr lifecycle placement and guide/wrap reconciliation ────
+herdr_lifecycle="$test_tmp/herdr-lifecycle.md"
+awk '
+    /^## Lane launch and waits$/ { in_launch = 1; next }
+    in_launch && /^## / { exit }
+    in_lifecycle && /^(#|##|###) / { exit }
+    in_launch && /^### Herdr lifecycle$/ { in_lifecycle = 1 }
+    in_lifecycle { print }
+' "$skill" >"$herdr_lifecycle"
+[ -s "$herdr_lifecycle" ] || fail "$skill lacks ### Herdr lifecycle inside ## Lane launch and waits"
+wrap_skill=ai/skills/universal/wrap/SKILL.md
+for pair in \
+    "$herdr_lifecycle|https://github.com/evanharmon1/harmon-devkit/blob/main/docs/guides/herdr.md" \
+    "$herdr_lifecycle|herdr worktree open --path <worktree> --label <lane> --no-focus" \
+    "$wrap_skill|\`orchestrate\` § Herdr lifecycle and § Lane teardown" \
+    "$guide|for Dev Loop lane runs, \`orchestrate\` § Herdr lifecycle governs lane layout — one tab per PR-owning lane — and § Lane teardown governs when a lane may be retired"; do
+    target="${pair%%|*}"
+    needle="${pair#*|}"
+    contains "$target" "$needle"
+done
+
 echo "lane launch and waits: ok"
