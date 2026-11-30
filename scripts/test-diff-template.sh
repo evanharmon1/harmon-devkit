@@ -284,3 +284,227 @@ grep -Fq "FAIL: cannot evaluate the index entry for 'docs/direct.txt' (ls-files 
 reset_indexed
 echo 'PASS: unmerged and unreadable index entries exit 2; intent-to-add placeholders carry no staged content'
 echo 'PASS: an index read that fails after the preflight exits 2 instead of reading as absent'
+
+# --- Partial / incoherent merge discriminator (issue 417) --------------------
+# A line-based three-way merge can leave a template-owned file free of conflict
+# markers yet internally incoherent (definitions from one template version, body
+# from another). A regular, non-symlink, non-withheld shell script that gates
+# as DRIFT and defines no shell function the render does not must emit SUSPECT
+# alongside DRIFT without altering DRIFT gating or exit codes.
+partial_src="$tmp/partial-template"
+partial_tgt="$tmp/partial-target"
+mkdir -p "$partial_src/template/scripts" "$partial_tgt/scripts"
+git init -q "$partial_src"
+git -C "$partial_src" config user.name Fixture
+git -C "$partial_src" config user.email fixture@example.invalid
+printf '_subdirectory: template\n' >"$partial_src/copier.yml"
+cat >"$partial_src/template/scripts/env-init.sh" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+EVICT_VARS=(TS_AUTHKEY GH_TOKEN)
+BASE_MANAGED_VARS=(GH_TOKEN)
+check_var() {
+    local name="$1"
+    printf '%s\n' "$name"
+}
+for var in "${BASE_MANAGED_VARS[@]}"; do
+    check_var "$var"
+done
+SH
+chmod +x "$partial_src/template/scripts/env-init.sh"
+cat >"$partial_src/template/scripts/run-hook" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+run_hook() {
+    echo ok
+}
+run_hook
+SH
+chmod +x "$partial_src/template/scripts/run-hook"
+cat >"$partial_src/template/scripts/status.sh" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+status_ok() {
+    echo ok
+}
+status_ok
+SH
+chmod +x "$partial_src/template/scripts/status.sh"
+cat >"$partial_src/template/scripts/ignored-helper.sh" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+helper_ok() {
+    echo ok
+}
+helper_ok
+SH
+chmod +x "$partial_src/template/scripts/ignored-helper.sh"
+printf 'scripts/ignored-helper.sh\n' >"$partial_src/template/.gitignore"
+printf 'key: value\n' >"$partial_src/template/scripts/config.yml"
+git -C "$partial_src" add -Af
+git -C "$partial_src" commit -qm 'test: partial-merge template'
+partial_commit="$(git -C "$partial_src" rev-parse HEAD)"
+
+git init -q "$partial_tgt"
+git -C "$partial_tgt" config user.name Fixture
+git -C "$partial_tgt" config user.email fixture@example.invalid
+printf '_commit: %s\n' "$partial_commit" >"$partial_tgt/.copier-answers.yml"
+cp "$partial_src/template/.gitignore" "$partial_tgt/.gitignore"
+cp "$partial_src/template/scripts/env-init.sh" "$partial_tgt/scripts/env-init.sh"
+cp "$partial_src/template/scripts/run-hook" "$partial_tgt/scripts/run-hook"
+cp "$partial_src/template/scripts/status.sh" "$partial_tgt/scripts/status.sh"
+cp "$partial_src/template/scripts/ignored-helper.sh" "$partial_tgt/scripts/ignored-helper.sh"
+cp "$partial_src/template/scripts/config.yml" "$partial_tgt/scripts/config.yml"
+git -C "$partial_tgt" add -Af
+git -C "$partial_tgt" commit -qm 'test: clean partial-merge baseline'
+
+reset_partial_tgt() {
+    cp "$partial_src/template/.gitignore" "$partial_tgt/.gitignore"
+    cp "$partial_src/template/scripts/env-init.sh" "$partial_tgt/scripts/env-init.sh"
+    cp "$partial_src/template/scripts/run-hook" "$partial_tgt/scripts/run-hook"
+    cp "$partial_src/template/scripts/status.sh" "$partial_tgt/scripts/status.sh"
+    cp "$partial_src/template/scripts/ignored-helper.sh" "$partial_tgt/scripts/ignored-helper.sh"
+    cp "$partial_src/template/scripts/config.yml" "$partial_tgt/scripts/config.yml"
+}
+
+# Clean control: no DRIFT and no SUSPECT.
+audit_partial_rc=0
+audit_partial_out="$(HARMON_INIT="$partial_src" bash "$assets/diff-template.sh" "$partial_tgt" 2>&1)" || audit_partial_rc=$?
+[ "$audit_partial_rc" -eq 0 ] || fail "clean partial-merge baseline returned $audit_partial_rc: $audit_partial_out"
+if grep -Fq 'SUSPECT ' <<<"$audit_partial_out"; then
+    fail "clean baseline emitted unexpected SUSPECT: $audit_partial_out"
+fi
+
+# Loop-driven regression table: case|path|expect_suspect(yes/no)|curated_sum|uncurated_sum
+partial_cases=(
+    'incoherent_vars|scripts/env-init.sh|yes|0 DRIFT + 0 MODE across 1 curated files;|1 uncurated DRIFT + 0 uncurated MODE'
+    'dropped_fn_suspect|scripts/env-init.sh|yes|0 DRIFT + 0 MODE across 1 curated files;|1 uncurated DRIFT + 0 uncurated MODE'
+    'curated_status_partial|scripts/status.sh|yes|1 DRIFT + 0 MODE across 1 curated files;|0 uncurated DRIFT + 0 uncurated MODE'
+    'shebang_no_unique_fn|scripts/run-hook|yes|0 DRIFT + 0 MODE across 1 curated files;|1 uncurated DRIFT + 0 uncurated MODE'
+    'repo_unique_fn_control|scripts/env-init.sh|no|0 DRIFT + 0 MODE across 1 curated files;|1 uncurated DRIFT + 0 uncurated MODE'
+    'repo_unique_keyword_fn|scripts/run-hook|no|0 DRIFT + 0 MODE across 1 curated files;|1 uncurated DRIFT + 0 uncurated MODE'
+    'ignored_withheld_shell|scripts/ignored-helper.sh|no|0 DRIFT + 0 MODE across 1 curated files;|1 uncurated DRIFT + 0 uncurated MODE'
+    'non_shell_excluded|scripts/config.yml|no|0 DRIFT + 0 MODE across 1 curated files;|1 uncurated DRIFT + 0 uncurated MODE'
+)
+
+for entry in "${partial_cases[@]}"; do
+    IFS='|' read -r case_id rel_path expect_suspect expect_cur_sum expect_uncur_sum <<<"$entry"
+    reset_partial_tgt
+    case "$case_id" in
+    incoherent_vars)
+        # Definitions from target template (EVICT_VARS/BASE_MANAGED_VARS) + body
+        # from older baseline referencing ALL_MANAGED_VARS; no repo-unique functions.
+        cat >"$partial_tgt/scripts/env-init.sh" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+EVICT_VARS=(TS_AUTHKEY GH_TOKEN)
+BASE_MANAGED_VARS=(GH_TOKEN)
+check_var() {
+    local name="$1"
+    printf '%s\n' "$name"
+}
+for var in "${ALL_MANAGED_VARS[@]}"; do
+    check_var "$var"
+done
+SH
+        ;;
+    dropped_fn_suspect)
+        # Repo copy lost check_var from the render and defines no repo-unique
+        # function; pins one-sided comm -23 (symmetric comm -3 must not pass).
+        cat >"$partial_tgt/scripts/env-init.sh" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+EVICT_VARS=(TS_AUTHKEY GH_TOKEN)
+BASE_MANAGED_VARS=(GH_TOKEN)
+for var in "${BASE_MANAGED_VARS[@]}"; do
+    printf '%s\n' "$var"
+done
+SH
+        ;;
+    curated_status_partial)
+        cat >"$partial_tgt/scripts/status.sh" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+status_ok() {
+    echo stale
+}
+status_ok
+SH
+        ;;
+    shebang_no_unique_fn)
+        cat >"$partial_tgt/scripts/run-hook" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+run_hook() {
+    echo stale
+}
+run_hook
+SH
+        ;;
+    repo_unique_fn_control)
+        cat >"$partial_tgt/scripts/env-init.sh" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+EVICT_VARS=(TS_AUTHKEY GH_TOKEN)
+BASE_MANAGED_VARS=(GH_TOKEN)
+check_var() {
+    local name="$1"
+    printf '%s\n' "$name"
+}
+repo_custom_hook() {
+    printf 'custom\n'
+}
+for var in "${BASE_MANAGED_VARS[@]}"; do
+    check_var "$var"
+done
+repo_custom_hook
+SH
+        ;;
+    repo_unique_keyword_fn)
+        cat >"$partial_tgt/scripts/run-hook" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+run_hook() {
+    echo customized
+}
+function repo_extra_fn {
+    echo extra
+}
+run_hook
+repo_extra_fn
+SH
+        ;;
+    ignored_withheld_shell)
+        cat >"$partial_tgt/scripts/ignored-helper.sh" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+helper_ok() {
+    echo drifted
+}
+helper_ok
+SH
+        ;;
+    non_shell_excluded)
+        printf 'key: changed\n' >"$partial_tgt/scripts/config.yml"
+        ;;
+    esac
+
+    audit_partial_rc=0
+    audit_partial_out="$(HARMON_INIT="$partial_src" bash "$assets/diff-template.sh" "$partial_tgt" 2>&1)" || audit_partial_rc=$?
+    [ "$audit_partial_rc" -eq 1 ] || fail "$case_id returned $audit_partial_rc (expected 1): $audit_partial_out"
+    grep -Fq "DRIFT    $rel_path" <<<"$audit_partial_out" || fail "$case_id missing DRIFT line: $audit_partial_out"
+    grep -Fq "$expect_cur_sum" <<<"$audit_partial_out" || fail "$case_id curated summary mismatch (expected '$expect_cur_sum'): $audit_partial_out"
+    grep -Fq "$expect_uncur_sum" <<<"$audit_partial_out" || fail "$case_id uncurated summary mismatch (expected '$expect_uncur_sum'): $audit_partial_out"
+    if [ "$expect_suspect" = yes ]; then
+        grep -Fq "SUSPECT  $rel_path" <<<"$audit_partial_out" || fail "$case_id missing SUSPECT line: $audit_partial_out"
+        grep -Fq "  1 SUSPECT (" <<<"$audit_partial_out" || fail "$case_id missing '1 SUSPECT' summary line: $audit_partial_out"
+    else
+        if grep -Fq "SUSPECT  $rel_path" <<<"$audit_partial_out"; then
+            fail "$case_id emitted unexpected SUSPECT line: $audit_partial_out"
+        fi
+        if grep -Fq " SUSPECT (" <<<"$audit_partial_out"; then
+            fail "$case_id emitted unexpected SUSPECT summary line: $audit_partial_out"
+        fi
+    fi
+done
+echo 'PASS: shell partial-merge heuristic emits SUSPECT alongside DRIFT without false-flagging repo-unique functions'
