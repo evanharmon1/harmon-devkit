@@ -26,7 +26,11 @@ Usage:
     [--repo-root DIR]
   dev-flow-monitor.sh reserve-agent-run --state FILE --event ID \
     --max-agent-runs N --writer feature-owner --active-state FILE --run-id ID \
-    --branch BRANCH --generation N [--repo-root DIR]
+    --branch BRANCH --generation N [--repo-root DIR] \
+    [--harness SLUG --model ID --effort LEVEL --role ROLE --stage STAGE]
+  dev-flow-monitor.sh reconcile-agent-run --state FILE --event ID \
+    --observed FILE --active-state FILE --run-id ID --branch BRANCH \
+    --generation N [--repo-root DIR]
   dev-flow-monitor.sh reserve --state FILE --event ID --action assembly|push|comment \
     --expected-head SHA --writer feature-owner --active-state FILE --run-id ID \
     --branch BRANCH --generation N [--repo-root DIR] \
@@ -256,6 +260,16 @@ expected_generation=""
 expected_predecessor=""
 assembly_plan=""
 max_agent_runs=""
+agent_harness=""
+agent_model=""
+agent_effort=""
+agent_role=""
+agent_stage=""
+agent_harness_set=false
+agent_model_set=false
+agent_effort_set=false
+agent_role_set=false
+agent_stage_set=false
 slate_id=""
 now_at=""
 now_set=false
@@ -372,6 +386,36 @@ while [ "$#" -gt 0 ]; do
         ;;
     --max-agent-runs)
         max_agent_runs="${2:-}"
+        shift 2
+        ;;
+    --harness)
+        [ "$#" -ge 2 ] || usage
+        agent_harness="$2"
+        agent_harness_set=true
+        shift 2
+        ;;
+    --model)
+        [ "$#" -ge 2 ] || usage
+        agent_model="$2"
+        agent_model_set=true
+        shift 2
+        ;;
+    --effort)
+        [ "$#" -ge 2 ] || usage
+        agent_effort="$2"
+        agent_effort_set=true
+        shift 2
+        ;;
+    --role)
+        [ "$#" -ge 2 ] || usage
+        agent_role="$2"
+        agent_role_set=true
+        shift 2
+        ;;
+    --stage)
+        [ "$#" -ge 2 ] || usage
+        agent_stage="$2"
+        agent_stage_set=true
         shift 2
         ;;
     *) usage ;;
@@ -1117,16 +1161,8 @@ jq -e --arg run "$run_id" --arg branch "$branch" --argjson generation "$generati
     (.registry_revision | type == "string" and test("^[0-9a-f]{40}$"))
 ' "$active_state" >/dev/null || die "run is no longer active for this branch generation"
 mkdir -p "$(dirname "$state")"
-case "$command_name" in
-reserve-agent-run)
-    [ "$writer" = "feature-owner" ] || die "only the feature-branch owner may reserve an agent run"
-    [[ "$max_agent_runs" =~ ^(0|[1-9][0-9]*)$ ]] ||
-        die "max agent runs must be a non-negative integer"
-    if [ ! -e "$state" ]; then
-        init_tmp="${state}.tmp.init.$$"
-        jq -n '{version: 1, cursor: null, actions: []}' >"$init_tmp"
-        mv "$init_tmp" "$state"
-    fi
+validate_agent_run_budget_state() {
+    local monitor="$1"
     jq -e '
         .version == 1 and (.actions | type == "array") and
         ((.agent_run_budget // null) == null or
@@ -1135,8 +1171,43 @@ reserve-agent-run)
            (.reservations | type == "array") and
            all(.reservations[];
              (.event | type == "string" and length > 0) and
-             (.ordinal | type == "number" and floor == . and . > 0))))
-    ' "$state" >/dev/null || die "invalid agent-run budget state"
+             (.ordinal | type == "number" and floor == . and . > 0) and
+             ((.tuple // null) == null or
+               (.tuple | type == "object" and
+                (.harness | type == "string" and length > 0) and
+                (.model | type == "string" and length > 0) and
+                (.effort | type == "string") and
+                (.role | type == "string" and length > 0) and
+                (.stage | type == "string" and length > 0))) and
+             ((.outcome // null) == null or
+               (.outcome == "completed" or .outcome == "no-required-artifact")))))
+    ' "$monitor" >/dev/null || die "invalid agent-run budget state"
+}
+
+case "$command_name" in
+reserve-agent-run)
+    [ "$writer" = "feature-owner" ] || die "only the feature-branch owner may reserve an agent run"
+    [[ "$max_agent_runs" =~ ^(0|[1-9][0-9]*)$ ]] ||
+        die "max agent runs must be a non-negative integer"
+    has_tuple=false
+    if [ "$agent_harness_set" = true ] || [ "$agent_model_set" = true ] ||
+        [ "$agent_effort_set" = true ] || [ "$agent_role_set" = true ] ||
+        [ "$agent_stage_set" = true ]; then
+        [ "$agent_harness_set" = true ] && [ "$agent_model_set" = true ] &&
+            [ "$agent_effort_set" = true ] && [ "$agent_role_set" = true ] &&
+            [ "$agent_stage_set" = true ] ||
+            die "agent-run tuple requires --harness, --model, --effort, --role, and --stage"
+        [ -n "$agent_harness" ] && [ -n "$agent_model" ] &&
+            [ -n "$agent_role" ] && [ -n "$agent_stage" ] ||
+            die "agent-run tuple harness, model, role, and stage must be non-empty"
+        has_tuple=true
+    fi
+    if [ ! -e "$state" ]; then
+        init_tmp="${state}.tmp.init.$$"
+        jq -n '{version: 1, cursor: null, actions: []}' >"$init_tmp"
+        mv "$init_tmp" "$state"
+    fi
+    validate_agent_run_budget_state "$state"
     recorded_max="$(jq -r '.agent_run_budget.max_agent_runs // empty' "$state")"
     if [ -n "$recorded_max" ] && [ "$recorded_max" -ne "$max_agent_runs" ]; then
         die "max agent runs changed (recorded $recorded_max, supplied $max_agent_runs)"
@@ -1145,6 +1216,23 @@ reserve-agent-run)
         [.agent_run_budget.reservations[]? | select(.event == $event) | .ordinal][0] // empty
     ' "$state")"
     if [ -n "$reserved_ordinal" ]; then
+        if [ "$has_tuple" = true ]; then
+            jq -e --arg event "$event" \
+                --arg harness "$agent_harness" --arg model "$agent_model" \
+                --arg effort "$agent_effort" --arg role "$agent_role" \
+                --arg stage "$agent_stage" '
+                [.agent_run_budget.reservations[] | select(.event == $event)][0] |
+                (.tuple != null) and
+                .tuple.harness == $harness and .tuple.model == $model and
+                .tuple.effort == $effort and .tuple.role == $role and
+                .tuple.stage == $stage
+            ' "$state" >/dev/null || die "agent-run re-arm conflicts with recorded tuple"
+        else
+            jq -e --arg event "$event" '
+                [.agent_run_budget.reservations[] | select(.event == $event)][0] |
+                (.tuple // null) == null
+            ' "$state" >/dev/null || die "agent-run re-arm conflicts with recorded tuple"
+        fi
         printf 'adopt agent-run %s %s/%s\n' "$event" "$reserved_ordinal" "$max_agent_runs"
         exit 0
     fi
@@ -1154,15 +1242,76 @@ reserve-agent-run)
     next_ordinal=$((consumed + 1))
     tmp="${state}.tmp.$$"
     jq --arg event "$event" --argjson max "$max_agent_runs" \
-        --argjson ordinal "$next_ordinal" '
+        --argjson ordinal "$next_ordinal" --argjson has_tuple "$has_tuple" \
+        --arg harness "$agent_harness" --arg model "$agent_model" \
+        --arg effort "$agent_effort" --arg role "$agent_role" \
+        --arg stage "$agent_stage" '
             .agent_run_budget = (.agent_run_budget // {
                 max_agent_runs: $max,
                 reservations: []
             }) |
-            .agent_run_budget.reservations += [{event: $event, ordinal: $ordinal}]
+            .agent_run_budget.reservations += [
+                if $has_tuple then {
+                    event: $event,
+                    ordinal: $ordinal,
+                    tuple: {
+                        harness: $harness,
+                        model: $model,
+                        effort: $effort,
+                        role: $role,
+                        stage: $stage
+                    }
+                } else {
+                    event: $event,
+                    ordinal: $ordinal
+                } end
+            ]
         ' "$state" >"$tmp"
     mv "$tmp" "$state"
     printf 'reserved agent-run %s %s/%s\n' "$event" "$next_ordinal" "$max_agent_runs"
+    ;;
+reconcile-agent-run)
+    [ -n "$observed" ] && [ -f "$observed" ] && [ ! -L "$observed" ] || usage
+    [ -f "$state" ] && [ ! -L "$state" ] || die "monitor state is missing or not a regular file: $state"
+    validate_agent_run_budget_state "$state"
+    [ "$(jq --arg event "$event" '[.agent_run_budget.reservations[]? | select(.event == $event)] | length' "$state")" -eq 1 ] ||
+        die "unknown or duplicate agent-run reservation $event"
+    reservation="$(jq -c --arg event "$event" '.agent_run_budget.reservations[] | select(.event == $event)' "$state")"
+    jq -e --arg event "$event" '
+        type == "object" and .event == $event and
+        (.status == "completed" or .status == "no-required-artifact")
+    ' "$observed" >/dev/null 2>&1 || die "agent-run observation is invalid or bound to another event"
+    status="$(jq -r '.status' "$observed")"
+    existing_outcome="$(jq -r '.outcome // empty' <<<"$reservation")"
+    if [ -n "$existing_outcome" ]; then
+        [ "$existing_outcome" = "$status" ] ||
+            die "agent-run $event is already reconciled as $existing_outcome; history cannot be rewritten"
+        printf 'reconciled agent-run %s %s\n' "$event" "$status"
+        exit 0
+    fi
+    if [ "$status" = "completed" ] && jq -e 'has("result_file") and .result_file != null' "$observed" >/dev/null 2>&1; then
+        result_file="$(jq -r '.result_file | select(type == "string" and length > 0)' "$observed" 2>/dev/null || true)"
+        [ -n "$result_file" ] && [ -f "$result_file" ] && [ ! -L "$result_file" ] ||
+            die "observed result_file is missing or not a regular file"
+        validator_script="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/../../dev-flow-support/assets/validate-result-schemas.mjs"
+        [ -f "$validator_script" ] || die "result schema validator is unavailable"
+        expected_role="$(jq -r '.tuple.role // empty' <<<"$reservation")"
+        node "$validator_script" envelope "$result_file" >/dev/null 2>&1 ||
+            die "observed result_file failed schema validation"
+        jq -e --arg run "$run_id" --arg role "$expected_role" '
+            .run.run_id == $run and .status == "completed" and
+            ($role == "" or .role == $role)
+        ' "$result_file" >/dev/null 2>&1 ||
+            die "observed result_file is not a completed result for this run and role"
+    fi
+    tmp="${state}.tmp.$$"
+    jq --arg event "$event" --arg outcome "$status" '
+        .agent_run_budget.reservations |= map(
+            if .event == $event then . + {outcome: $outcome} else . end
+        )
+    ' "$state" >"$tmp"
+    mv "$tmp" "$state"
+    printf 'reconciled agent-run %s %s\n' "$event" "$status"
     ;;
 reserve)
     [ -n "$action" ] && [ -n "$expected_head" ] && [ -n "$writer" ] || usage

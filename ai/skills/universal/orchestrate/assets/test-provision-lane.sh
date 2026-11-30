@@ -27,7 +27,7 @@ node --input-type=module - "$asset_dir" "$tmp" <<'NODE'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { cpSync, chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 
 const [assets, temporary] = process.argv.slice(2)
 // Imported CLI guards expect argv[1] to name a real path, unlike stdin's '-'.
@@ -324,6 +324,138 @@ assert.equal(preflightCapability(registry, { harness: 'claude-code-glm', role: '
   for (const untrusted of ['refs/heads/main', 'HEAD']) {
     assert.match(escalationReport({ repo: diverged, defaultRef: untrusted, role: 'implementer', rigor: 'standard' }).unavailable ?? '', /is not the trusted/, `untrusted ref ${untrusted}`)
   }
+
+  // #1915: refuse identical retry after no-required-artifact and offer only [role.*]-authorized escalation.
+  const retryMonitorBin = join(assets, 'dev-flow-monitor.sh')
+  const retryRunId = 'run-1915-retry-fixture'
+  const retryBranch = 'feat/retry-fixture'
+  const retryRev = git(diverged, 'rev-parse', `${ref}^{commit}`)
+  const retryActive = execFileSync('bash', [retryMonitorBin, 'active-path', '--branch', retryBranch, '--repo-root', diverged], { encoding: 'utf8' }).trim()
+  const retryState = execFileSync('bash', [retryMonitorBin, 'state-path', '--run-id', retryRunId, '--repo-root', diverged], { encoding: 'utf8' }).trim()
+  mkdirSync(dirname(retryState), { recursive: true })
+  writeFileSync(join(dirname(retryState), 'owner-slate'), 'fixture\n')
+  writeFileSync(join(dirname(retryState), 'run.json'), JSON.stringify({
+    schema: 2, run_id: retryRunId, outcome: null,
+    dispatch_admission: { slate: 'fixture', working: 1, in_flight: 1, at: '2026-11-30T00:00:00Z' },
+  }))
+  execFileSync('bash', [retryMonitorBin, 'activate', '--active-state', retryActive, '--run-id', retryRunId,
+    '--branch', retryBranch, '--expected-predecessor', 'absent', '--expected-generation', '0',
+    '--registry-revision', retryRev, '--writer', 'feature-owner', '--repo-root', diverged], { encoding: 'utf8' })
+
+  const preflightCli = join(assets, 'dispatch-preflight.mjs')
+  const runPreflight = (extraArgs, repoPath = diverged) => spawnSync(process.execPath, [preflightCli, ...extraArgs], { cwd: repoPath, encoding: 'utf8' })
+  // Partial or mutually exclusive retry context must fail closed.
+  const partialPreflight = runPreflight(['--run-id', retryRunId, diverged, ref, 'claude-code', 'integrator'])
+  assert.notEqual(partialPreflight.status, 0, 'partial retry args must refuse')
+  const bothPreflight = runPreflight(['--run-id', retryRunId, '--state', retryState, '--stage', 'integration', '--model', 'haiku', diverged, ref, 'claude-code', 'integrator', 'low'])
+  assert.equal(bothPreflight.status, 2, 'mutually exclusive --run-id and --state must fail closed')
+
+  // First attempt before any failure is permitted.
+  const firstAttempt = runPreflight(['--rigor', 'standard', '--run-id', retryRunId, '--stage', 'integration', '--model', 'haiku', diverged, ref, 'claude-code', 'integrator', 'low'])
+  assert.equal(firstAttempt.status, 0, firstAttempt.stderr)
+  assert.equal(firstAttempt.stdout.trim(), 'ok')
+
+  // Record first failures for each table case via reserve-agent-run + reconcile-agent-run.
+  const recordNoArtifact = (eventId, tuple, ordinal) => {
+    execFileSync('bash', [retryMonitorBin, 'reserve-agent-run', '--state', retryState, '--event', eventId,
+      '--max-agent-runs', '10', '--writer', 'feature-owner', '--active-state', retryActive, '--run-id', retryRunId,
+      '--branch', retryBranch, '--generation', '1', '--repo-root', diverged,
+      '--harness', tuple.harness, '--model', tuple.model, '--effort', tuple.effort, '--role', tuple.role, '--stage', tuple.stage], { encoding: 'utf8' })
+    const obsPath = join(temporary, `obs-${eventId}.json`)
+    writeFileSync(obsPath, JSON.stringify({ event: eventId, status: 'no-required-artifact' }))
+    execFileSync('bash', [retryMonitorBin, 'reconcile-agent-run', '--state', retryState, '--event', eventId,
+      '--observed', obsPath, '--active-state', retryActive, '--run-id', retryRunId,
+      '--branch', retryBranch, '--generation', '1', '--repo-root', diverged], { encoding: 'utf8' })
+    const recorded = JSON.parse(readFileSync(retryState, 'utf8')).agent_run_budget.reservations.find((entry) => entry.event === eventId)
+    assert.equal(recorded.ordinal, ordinal)
+    assert.equal(recorded.outcome, 'no-required-artifact')
+  }
+
+  const cases = [
+    {
+      label: 'allowed same-family escalation for integrator (claude-code/haiku -> standard sonnet)',
+      eventId: 'evt-integrator-economy',
+      rigor: 'standard',
+      tuple: { harness: 'claude-code', model: 'haiku', effort: 'low', role: 'integrator', stage: 'integration' },
+      expectedEscalation: 'dispatch-preflight: escalation-option role=integrator rigor=standard tier_escalation=true from=economy to=standard',
+      escalatedModel: 'sonnet',
+      differentStage: 'implement',
+    },
+    {
+      label: 'disallowed escalation when rigor disables tier_escalation (cursory)',
+      eventId: 'evt-impl-cursory',
+      rigor: 'cursory',
+      tuple: { harness: 'claude-code', model: 'haiku', effort: 'medium', role: 'implementer', stage: 'implement' },
+      expectedEscalation: null,
+    },
+    {
+      label: 'disallowed escalation when [role.*].families excludes tuple family',
+      eventId: 'evt-integrator-disallowed-family',
+      rigor: 'standard',
+      tuple: { harness: 'claude-code-qwen', model: 'flash', effort: '', role: 'integrator', stage: 'integration' },
+      expectedEscalation: null,
+    },
+    {
+      label: 'disallowed escalation when [role.*].harnesses excludes tuple harness',
+      eventId: 'evt-impl-disallowed-harness',
+      rigor: 'standard',
+      tuple: { harness: 'claude-code-action', model: 'sonnet', effort: 'high', role: 'implementer', stage: 'implement' },
+      expectedEscalation: null,
+    },
+    {
+      label: 'disallowed escalation when family has no higher-tier model (no vendor switch)',
+      eventId: 'evt-impl-no-higher-model',
+      rigor: 'standard',
+      tuple: { harness: 'claude-code-deepseek', model: 'flash', effort: 'high', role: 'implementer', stage: 'implement' },
+      expectedEscalation: null,
+    },
+    {
+      label: 'disallowed escalation when failed model is already at escalated rung (no beyond-profile tier change)',
+      eventId: 'evt-integrator-already-escalated',
+      rigor: 'standard',
+      tuple: { harness: 'claude-code', model: 'sonnet', effort: 'medium', role: 'integrator', stage: 'integration' },
+      expectedEscalation: null,
+    },
+  ]
+
+  for (const [index, testCase] of cases.entries()) {
+    const { label, eventId, rigor, tuple, expectedEscalation, escalatedModel, differentStage } = testCase
+    recordNoArtifact(eventId, tuple, index + 1)
+    const beforeState = readFileSync(retryState, 'utf8')
+    const cli = runPreflight([
+      '--rigor', rigor, '--run-id', retryRunId, '--stage', tuple.stage, '--model', tuple.model,
+      diverged, ref, tuple.harness, tuple.role, tuple.effort,
+    ])
+    const lines = cli.stderr.trimEnd().split('\n')
+    assert.equal(cli.status, 1, `${label}: expected refusal, got ${cli.status} stdout=${cli.stdout} stderr=${cli.stderr}`)
+    assert.equal(cli.stdout, '', label)
+    assert.equal(lines[0], 'dispatch-preflight: identical-retry-after-no-required-artifact', label)
+    assert.deepEqual(lines.slice(1), expectedEscalation ? [expectedEscalation] : [], label)
+    assert.equal(readFileSync(retryState, 'utf8'), beforeState, `${label}: preflight mutated monitor state`)
+    if (escalatedModel) {
+      const escalated = runPreflight([
+        '--rigor', rigor, '--run-id', retryRunId, '--stage', tuple.stage, '--model', escalatedModel,
+        diverged, ref, tuple.harness, tuple.role, tuple.effort,
+      ])
+      assert.equal(escalated.status, 0, `${label}: escalated tuple refused: ${escalated.stderr}`)
+      assert.equal(escalated.stdout.trim(), 'ok', label)
+    }
+    if (differentStage) {
+      const otherStage = runPreflight([
+        '--rigor', rigor, '--run-id', retryRunId, '--stage', differentStage, '--model', tuple.model,
+        diverged, ref, tuple.harness, tuple.role, tuple.effort,
+      ])
+      assert.equal(otherStage.status, 0, `${label}: different stage refused: ${otherStage.stderr}`)
+      assert.equal(otherStage.stdout.trim(), 'ok', label)
+    }
+  }
+  // Once the escalated tier (sonnet / standard) has also recorded no-required-artifact, retrying haiku no longer offers escalation.
+  const exhausted = runPreflight([
+    '--rigor', 'standard', '--run-id', retryRunId, '--stage', 'integration', '--model', 'haiku',
+    diverged, ref, 'claude-code', 'integrator', 'low',
+  ])
+  assert.equal(exhausted.status, 1)
+  assert.deepEqual(exhausted.stderr.trimEnd().split('\n'), ['dispatch-preflight: identical-retry-after-no-required-artifact'])
 }
 {
   const f = fixture()
