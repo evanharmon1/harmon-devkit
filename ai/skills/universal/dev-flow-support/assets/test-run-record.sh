@@ -1907,6 +1907,57 @@ for case_spec in \
         --pre-cycle-verification-digest "$pre_cycle_reply_digest"
 done
 pass "pre-cycle writer rejects prior-entry source or verification timestamps on a later integration entry"
+
+node --input-type=module - "$state/runs/run-pre-cycle-bound" "$state/runs/run-pre-cycle" "$asset_dir/dev-flow-exit.mjs" "$tmp" <<'JS'
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+
+const [srcDir, preCycleDir, exitPath, tmpDir] = process.argv.slice(2);
+const { integrationExitForRunDir, ExitIndeterminate } = await import(exitPath);
+
+// (a) Unmodified run-pre-cycle-bound and run-pre-cycle
+for (const [name, dirSrc] of [["bound-copy-a", srcDir], ["pre-cycle-copy-a", preCycleDir]]) {
+  const copy = path.join(tmpDir, name);
+  fs.cpSync(dirSrc, copy, { recursive: true });
+  fs.writeFileSync(path.join(copy, "policy.json"), JSON.stringify({ rounds: { integration: 5, remediation: 5 } }));
+  const res = await integrationExitForRunDir(copy, { integrationCap: 5 });
+  assert.ok(!["pre-cycle-chronology", "remediation-malformed"].includes(res?.code), `${name} is not pre-cycle-chronology or remediation-malformed`);
+}
+
+// Helper to load, mutate run.json on a copy of run-pre-cycle, and run integrationExitForRunDir
+const runMutated = async (name, mutate) => {
+  const dir = path.join(tmpDir, name);
+  fs.cpSync(preCycleDir, dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "policy.json"), JSON.stringify({ rounds: { integration: 5, remediation: 5 } }));
+  const runPath = path.join(dir, "run.json");
+  const run = JSON.parse(fs.readFileSync(runPath, "utf8"));
+  mutate(run);
+  fs.writeFileSync(runPath, JSON.stringify(run, null, 2));
+  return integrationExitForRunDir(dir, { integrationCap: 5 });
+};
+
+// (c) Moving the applicable integration entry's entered_at later than the retained evidence is rejected with pre-cycle-chronology
+await assert.rejects(
+  () => runMutated("bound-copy-c", (run) => {
+    const idx = run.stage_transitions.findIndex((t) => t.stage === "integration");
+    run.stage_transitions[idx].entered_at = "2026-10-01T00:02:30Z";
+  }),
+  (err) => err instanceof ExitIndeterminate && err.code === "pre-cycle-chronology",
+  "applicable integration entry later than retained evidence is rejected with pre-cycle-chronology",
+);
+
+// (d) Unreadable applicable entered_at (2026-02-30T00:00:00Z) fails closed with remediation-malformed
+await assert.rejects(
+  () => runMutated("bound-copy-d", (run) => {
+    const idx = run.stage_transitions.findIndex((t) => t.stage === "integration");
+    run.stage_transitions[idx].entered_at = "2026-02-30T00:00:00Z";
+  }),
+  (err) => err instanceof ExitIndeterminate && err.code === "remediation-malformed",
+  "unreadable applicable entered_at fails closed with remediation-malformed",
+);
+JS
+pass "exit reader validates retained run-pre-cycle-bound and fails closed on invalid entered_at"
 # The fixture GH endpoint supplies the trusted registry at the retained base;
 # that base itself must be on the reviewed branch so the real carry proof can
 # derive both canonical three-dot identities from one local graph.
