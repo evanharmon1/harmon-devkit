@@ -405,7 +405,7 @@ answers (`USE_CODEQL`, `CODEQL_LANGUAGES`, `USE_FOREMAN`, `USE_CODEX_REVIEW`,
 `USE_CODEX_CLOUD_REVIEW`, `USE_SKILLS_SYNC`, `USE_CODERABBIT`), export it for
 that run. When the target release ships `toolchain-floors.json` (requiring
 `node` in `PATH`), `discover` also reads the baseline and target floor
-declarations (`schema_version` 1 or 2), filters active floors against the
+declarations (`schema_version` 1 or 2, both supporting `step` selectors), filters active floors against the
 resolved target answers (probing computed/skipped `when` keys once via Copier),
 and records each local pin's compliance (`below`, `at`, `above`, `absent`,
 `unrecognized`, or `pinless`); a missing target declaration records

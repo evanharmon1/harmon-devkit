@@ -817,6 +817,74 @@ class ReviewScopeTest(unittest.TestCase):
                     'no floor changes applied.'
                 ),
             ),
+            (
+                'none_raised_with_unverified',
+                {
+                    'schema_version': 1,
+                    'status': 'ok',
+                    'target_commit': commit,
+                    'baseline_commit': '0' * 40,
+                    'raised_pins': [],
+                    'unverified_pins': [
+                        {
+                            'tool': 'node',
+                            'path': '.github/workflows/ci.yml',
+                            'current_value': 'unrecognized',
+                            'reason': 'unrecognized pin format',
+                        },
+                        {
+                            'tool': 'pnpm',
+                            'path': 'package.json',
+                            'current_value': 'pnpm@10.0.0',
+                            'reason': 'file is ignored by git (cannot be restored by rollback)',
+                        },
+                    ],
+                    'pinless_floors': [],
+                },
+                (
+                    '### Toolchain floors\n\n'
+                    'Toolchain floors: none changed '
+                    '(not all floors verified — unverified pins require manual review).\n\n'
+                    'Unverified pins (manual review required):\n\n'
+                    '| Tool | Path | Observed | Reason |\n'
+                    '| --- | --- | --- | --- |\n'
+                    '| `node` | `.github/workflows/ci.yml` | `unrecognized` | `unrecognized pin format` |\n'
+                    '| `pnpm` | `package.json` | `pnpm@10.0.0` '
+                    '| `file is ignored by git (cannot be restored by rollback)` |'
+                ),
+            ),
+            (
+                'raised_and_unverified',
+                {
+                    'schema_version': 1,
+                    'status': 'ok',
+                    'target_commit': commit,
+                    'baseline_commit': '0' * 40,
+                    'raised_pins': [
+                        {'tool': 'node', 'path': '.github/actions/setup/action.yml',
+                         'old_value': '22', 'new_value': '24'},
+                    ],
+                    'unverified_pins': [
+                        {
+                            'tool': 'node',
+                            'path': '.github/workflows/extra.yml',
+                            'current_value': '22.x',
+                            'reason': 'unrecognized pin format',
+                        },
+                    ],
+                    'pinless_floors': [],
+                },
+                (
+                    '### Toolchain floors\n\n'
+                    '| Tool | Path | Old value | New value |\n'
+                    '| --- | --- | --- | --- |\n'
+                    '| `node` | `.github/actions/setup/action.yml` | `22` | `24` |\n\n'
+                    'Unverified pins (manual review required):\n\n'
+                    '| Tool | Path | Observed | Reason |\n'
+                    '| --- | --- | --- | --- |\n'
+                    '| `node` | `.github/workflows/extra.yml` | `22.x` | `unrecognized pin format` |'
+                ),
+            ),
         ]
         for name, payload, expected_floors in cases:
             with self.subTest(case=name):
@@ -831,6 +899,10 @@ class ReviewScopeTest(unittest.TestCase):
             ('invalid_json', lambda p: p.write_text('{bad', encoding='utf-8'), 'floors report'),
             ('bad_status', lambda p: p.write_text(json.dumps({'schema_version': 1, 'status': 'bogus'}),
                                                   encoding='utf-8'), 'floors report'),
+            ('bad_unverified', lambda p: p.write_text(json.dumps({
+                'schema_version': 1, 'status': 'ok', 'raised_pins': [],
+                'unverified_pins': [{'tool': 'node'}], 'pinless_floors': [],
+            }), encoding='utf-8'), 'unverified_pins'),
         ):
             with self.subTest(bad=bad_name):
                 bad_path = self.root / f'floors-bad-{bad_name}.json'

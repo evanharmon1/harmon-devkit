@@ -459,9 +459,13 @@ def render_floors_section(floors_report):
         return '\n'.join(lines)
 
     raised = data.get('raised_pins')
+    unverified = data.get('unverified_pins', [])
     pinless = data.get('pinless_floors', [])
-    if not isinstance(raised, list) or not isinstance(pinless, list):
-        raise Invalid(f'invalid floors report {floors_report}: raised_pins and pinless_floors must be arrays')
+    if not isinstance(raised, list) or not isinstance(unverified, list) or not isinstance(pinless, list):
+        raise Invalid(
+            f'invalid floors report {floors_report}: '
+            'raised_pins, unverified_pins, and pinless_floors must be arrays'
+        )
     if raised:
         lines.extend(['| Tool | Path | Old value | New value |', '| --- | --- | --- | --- |'])
         for item in raised:
@@ -472,8 +476,23 @@ def render_floors_section(floors_report):
                 f"| {_inline_cell(item['tool'])} | {_inline_cell(item['path'])} "
                 f"| {_inline_cell(item['old_value'])} | {_inline_cell(item['new_value'])} |"
             )
+    elif unverified:
+        lines.append('Toolchain floors: none changed '
+                     '(not all floors verified — unverified pins require manual review).')
     else:
         lines.append('Toolchain floors: none (no repository pins changed).')
+
+    if unverified:
+        lines.extend(['', 'Unverified pins (manual review required):', '',
+                      '| Tool | Path | Observed | Reason |', '| --- | --- | --- | --- |'])
+        for item in unverified:
+            if not isinstance(item, dict) or not all(isinstance(item.get(k), str) and item.get(k)
+                                                     for k in ('tool', 'path', 'current_value', 'reason')):
+                raise Invalid(f'invalid floors report {floors_report}: malformed unverified_pins entry')
+            lines.append(
+                f"| {_inline_cell(item['tool'])} | {_inline_cell(item['path'])} "
+                f"| {_inline_cell(item['current_value'])} | {_inline_cell(item['reason'])} |"
+            )
 
     if pinless:
         parts = []

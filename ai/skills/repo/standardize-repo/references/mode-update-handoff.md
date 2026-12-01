@@ -56,8 +56,10 @@ python3 "$assets/fleet-decisions.py" \
 If rendering fails, stop before publication and report the error. Include
 the complete output once in the PR body. Preserve the `## Review scope`
 heading, the `### Toolchain floors` subsection (every raised pin as tool, path,
-old value and new value, `none` when no pins changed, or `floors: unknown (no
-declaration)`), and the named `standardize` profile so the carrier's selector
+old value and new value, every unverified pin when present — with `none changed`
+phrasing whenever unverified pins remain — `none` when no pins changed and none
+are unverified, or `floors: unknown (no declaration)`), and the named `standardize`
+profile so the carrier's selector
 matches. Also include the same `### Toolchain floors` summary in single-repo
 update PR bodies from `guarded-update-floors/<branch>`.
 

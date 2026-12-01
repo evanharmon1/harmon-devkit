@@ -652,9 +652,6 @@ function validateDeclaration(rawText, commit) {
         fail(`toolchain-floors: invalid json_pointer for ${floor.tool} ${pin.path} at ${commit}`)
       }
       if (pin.step !== undefined) {
-        if (sv === 1) {
-          fail(`toolchain-floors: pin.step is not valid in schema_version 1 (${floor.tool} ${pin.path}) at ${commit}`)
-        }
         if (!pin.step || typeof pin.step !== 'object' || Array.isArray(pin.step) ||
             typeof pin.step.action !== 'string' || !pin.step.action ||
             typeof pin.step.input !== 'string' || !pin.step.input ||
@@ -829,11 +826,13 @@ function findJsonPointerStringSpan(text, pointer) {
 }
 
 function readYamlSteps(source) {
-  const yqQuery = `[(.runs.steps, .jobs[].steps) | explode(.) | select(tag == "!!seq") | .[]
+  const yqQuery = `[(.runs.steps, .jobs[].steps) | select(tag == "!!seq") | .[]
     | select(tag == "!!map")
     | {"uses": .uses, "line": line, "style": style, "inputStyle": (.with | style),
        "inputs": [(.with | select(tag == "!!map") | to_entries | .[]
          | {"name": .key, "line": (.value | line), "column": (.value | column),
+            "kind": (.value | kind), "style": (.value | style),
+            "tag": (.value | tag), "anchor": (.value | anchor),
             "value": (.value | to_string)})]}]`
   const res = spawnSync('yq', ['-o=json', '-I=0', yqQuery, '-'], { input: source, encoding: 'utf8' })
   if (res.status !== 0) return null
@@ -858,6 +857,66 @@ function yamlOffset(lines, starts, line, column) {
   const text = lines[line - 1] ?? ''
   const prefix = Array.from(text).slice(0, column - 1).join('')
   return starts[line - 1] + prefix.length
+}
+
+function isSingleLineYamlScalar(source, start, inp) {
+  if (!inp || inp.kind !== 'scalar') return false
+  if (inp.anchor !== '') return false
+  if (inp.style !== '' && inp.style !== 'single' && inp.style !== 'double') return false
+  if (inp.tag !== '!!str' && inp.tag !== '!!int' && inp.tag !== '!!float') return false
+  if (typeof inp.value !== 'string' || inp.value.includes('\n') || inp.value.includes('\r')) return false
+  if (inp.style === 'single') {
+    if (source[start] !== "'") return false
+    let i = start + 1
+    while (i < source.length) {
+      const ch = source[i]
+      if (ch === '\n' || ch === '\r') return false
+      if (ch === "'") {
+        if (source[i + 1] === "'") {
+          i += 2
+          continue
+        }
+        return true
+      }
+      i += 1
+    }
+    return false
+  }
+  if (inp.style === 'double') {
+    if (source[start] !== '"') return false
+    let i = start + 1
+    while (i < source.length) {
+      const ch = source[i]
+      if (ch === '\n' || ch === '\r') return false
+      if (ch === '\\') {
+        if (source[i + 1] === '\n' || source[i + 1] === '\r' || i + 1 >= source.length) return false
+        i += 2
+        continue
+      }
+      if (ch === '"') return true
+      i += 1
+    }
+    return false
+  }
+  // Plain scalar: confirm no block/alias/tag/quote starter and single physical line matches yq value.
+  if (start >= source.length || /^['"|>|&*!\[\]{},]/.test(source[start])) return false
+  let end = start
+  while (end < source.length && source[end] !== '\n' && source[end] !== '\r') {
+    if (source[end] === '#' && end > start && /[ \t]/.test(source[end - 1])) break
+    end += 1
+  }
+  while (end > start && /[ \t]/.test(source[end - 1])) end -= 1
+  return source.slice(start, end) === inp.value
+}
+
+function findDockerImageRefSpan(lineText) {
+  const m = /^([ \t]*FROM[ \t]+(?:--[^\s]+[ \t]+)*)([^\s#]+)/i.exec(lineText)
+  if (!m) return null
+  return {
+    start: m[1].length,
+    end: m[1].length + m[2].length,
+    value: m[2]
+  }
 }
 
 function readPinOccurrences(source, pin, compare) {
@@ -902,8 +961,12 @@ function readPinOccurrences(source, pin, compare) {
       }
       const inputs = step.inputs.filter((inp) => inp.name === pin.step.input)
       if (inputs.length !== 1) return { recognized: false, occurrences: [] }
-      const [{ line, column, value }] = inputs
+      const [inp] = inputs
+      const { line, column, value } = inp
       const start = yamlOffset(lines, starts, line, column)
+      if (!isSingleLineYamlScalar(source, start, inp)) {
+        return { recognized: false, occurrences: [] }
+      }
       let captures
       if (pin.step.pattern_scope === 'value') {
         captures = [...value.matchAll(new RegExp(pin.pattern, 'gm'))].map((m) => ({
@@ -937,11 +1000,17 @@ function readPinOccurrences(source, pin, compare) {
     const hasCr = lineEnd > lineStart && source[lineEnd - 1] === '\r'
     const rawLineEnd = hasCr ? lineEnd - 1 : lineEnd
     const lineText = source.slice(lineStart, rawLineEnd)
+    let imgSpan = null
+    if (compare === 'ancestor') {
+      imgSpan = findDockerImageRefSpan(lineText)
+      if (!imgSpan) return { recognized: false, occurrences: [] }
+    }
     occurrences.push({
       kind: 'text',
       captured: m[1],
-      fullValue: compare === 'ancestor' ? lineText : m[1],
+      fullValue: compare === 'ancestor' ? imgSpan.value : m[1],
       lineSpan: { start: lineStart, end: rawLineEnd },
+      imgSpan,
       capSpan: m.indices?.[1] ? { start: m.indices[1][0], end: m.indices[1][1] } : null
     })
   }
@@ -1020,7 +1089,12 @@ function applyEditsToFile(source, pin, compare, minimum, newValue, perOcc, occur
       // Replace one step scalar using helper directly on current text (applied reverse-offset).
       edits.push({ kind: 'step', start: occ.start, replacement: newValue })
     } else if (compare === 'ancestor') {
-      edits.push({ start: occ.lineSpan.start, end: occ.lineSpan.end, replacement: newValue })
+      if (!occ.imgSpan) fail(`toolchain-floors: cannot locate Dockerfile image reference in ${pin.path}`)
+      edits.push({
+        start: occ.lineSpan.start + occ.imgSpan.start,
+        end: occ.lineSpan.start + occ.imgSpan.end,
+        replacement: newValue
+      })
     } else if (occ.capSpan) {
       edits.push({ start: occ.capSpan.start, end: occ.capSpan.end, replacement: newValue })
     } else {
@@ -1139,14 +1213,16 @@ if (mode === 'discover') {
         })
         continue
       }
-      const { status, oldValue } = classifyOccurrences(occurrences, floor.compare, floor.minimum, templateDir)
+      const { status, oldValue, perOcc } = classifyOccurrences(occurrences, floor.compare, floor.minimum, templateDir)
       pinResults.push({
         tool: floor.tool,
         compare: floor.compare,
         minimum: floor.minimum,
         pin,
         status,
-        old_value: oldValue
+        old_value: oldValue,
+        per_occ: perOcc,
+        occ_values: occurrences.map((o) => o.fullValue)
       })
     }
   }
@@ -1171,6 +1247,32 @@ if (mode === 'discover') {
       console.log(`pinless\t${pl.tool}\t${pl.old_value}\t${pl.new_value}`)
     }
   }
+} else if (mode === 'preflight') {
+  const [stateFile, templateDir, targetCommit, targetDiscoveryDir] = args
+  let state
+  try {
+    state = JSON.parse(fs.readFileSync(stateFile, 'utf8'))
+  } catch (err) {
+    fail(`toolchain-floors: invalid or unreadable floors state ${stateFile}: ${err.message}`)
+  }
+  if (!state || state.schema_version !== 1 || state.target_commit !== targetCommit) {
+    fail(`toolchain-floors: floors state ${stateFile} does not match target commit ${targetCommit}`)
+  }
+  const hasDecl = gitIn(templateDir, ['cat-file', '-e', `${targetCommit}:toolchain-floors.json`]).status === 0
+  if (!hasDecl) {
+    if (state.status !== 'unknown') {
+      fail(`toolchain-floors: target commit ${targetCommit} has no declaration but state status is ${state.status}`)
+    }
+    process.exit(0)
+  }
+  const declRaw = execFileSync('git', ['--no-replace-objects', '-C', templateDir, 'show', `${targetCommit}:toolchain-floors.json`], { encoding: 'utf8' })
+  validateDeclaration(declRaw, targetCommit)
+  if (state.status !== 'ok' || !Array.isArray(state.pins)) {
+    fail(`toolchain-floors: floors state ${stateFile} is incomplete for target commit ${targetCommit}`)
+  }
+  if (!targetDiscoveryDir || !fs.existsSync(path.join(targetDiscoveryDir, '.copier-answers.yml'))) {
+    fail('toolchain-floors: converged target discovery render is missing')
+  }
 } else if (mode === 'apply' || mode === 'preview') {
   const [stateFile, templateDir, targetDiscoveryDir, repoRoot, outAppliedFile] = args
   const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'))
@@ -1185,35 +1287,114 @@ if (mode === 'discover') {
         target_commit: state.target_commit,
         baseline_commit: state.baseline_commit,
         raised_pins: [],
+        unverified_pins: [],
         pinless_floors: []
       }, null, 2)}\n`)
     }
     process.exit(0)
   }
 
+  const conflictStanzaRe = /^<<<<<<<(?:[ \t][^\r\n]*)?\r?\n[\s\S]*?^=======[ \t]*\r?\n[\s\S]*?^>>>>>>>(?:[ \t][^\r\n]*)?(?:\r?\n|$)/m
+  const hasPinFileConflict = (relPath, rawContent) => {
+    const unmerged = gitIn(repoRoot, ['diff', '--name-only', '--diff-filter=U', '--', relPath])
+    if (unmerged.status === 0 && unmerged.stdout.trim() !== '') return true
+    if (fs.existsSync(path.join(repoRoot, `${relPath}.rej`))) return true
+    return conflictStanzaRe.test(rawContent)
+  }
+
+  if (mode === 'apply') {
+    for (const entry of state.pins) {
+      const safe = resolveSafeRepoPath(repoRoot, entry.pin.path)
+      if (!safe.exists) continue
+      const content = fs.readFileSync(safe.fullPath, 'utf8')
+      if (hasPinFileConflict(entry.pin.path, content)) {
+        fail(`toolchain-floors: pin file ${entry.pin.path} still has unresolved conflicts; resolve conflicts and rerun apply-floors`)
+      }
+    }
+  }
+
   const raisedPins = []
+  const unverifiedPins = []
   for (const entry of state.pins) {
-    if (entry.status !== 'below') continue
+    if (entry.status !== 'below' && entry.status !== 'unrecognized') continue
     const { tool, compare, minimum, pin, old_value: oldValue } = entry
     const safe = resolveSafeRepoPath(repoRoot, pin.path)
     if (!safe.exists) continue
     const beforeWrite = fs.readFileSync(safe.fullPath, 'utf8')
     const parsed = readPinOccurrences(beforeWrite, pin, compare)
-    if (!parsed.recognized) {
-      fail(`toolchain-floors: pin ${tool} at ${pin.path} became unrecognized before floor apply`)
-    }
-    const current = classifyOccurrences(parsed.occurrences, compare, minimum, templateDir)
-    if (current.status === 'unrecognized') {
-      fail(`toolchain-floors: pin ${tool} at ${pin.path} became unrecognized before floor apply`)
-    }
-    if (current.status === 'at' || current.status === 'above') {
+    const current = parsed.recognized
+      ? classifyOccurrences(parsed.occurrences, compare, minimum, templateDir)
+      : { status: 'unrecognized', oldValue: 'unrecognized', perOcc: [] }
+
+    if (gitIn(repoRoot, ['check-ignore', '-q', '--', pin.path]).status === 0) {
+      const observedVal = parsed.recognized ? current.oldValue : 'unrecognized'
       if (mode === 'preview') {
-        console.log(`floor already satisfied by template update: ${tool} ${pin.path} (${oldValue} -> ${current.oldValue})`)
+        console.log(`unverified floor pin: ${tool} ${pin.path} (${observedVal}) — file is ignored by git (cannot be restored by rollback)`)
       } else {
-        raisedPins.push({ tool, path: pin.path, old_value: oldValue, new_value: current.oldValue })
+        unverifiedPins.push({
+          tool,
+          path: pin.path,
+          current_value: observedVal,
+          reason: 'file is ignored by git (cannot be restored by rollback)'
+        })
       }
       continue
     }
+
+    if (!parsed.recognized || current.status === 'unrecognized') {
+      if (mode === 'preview') {
+        console.log(`unverified floor pin: ${tool} ${pin.path} (unrecognized pin format)`)
+      } else {
+        unverifiedPins.push({
+          tool,
+          path: pin.path,
+          current_value: parsed.recognized ? current.oldValue : 'unrecognized',
+          reason: 'unrecognized pin format'
+        })
+      }
+      continue
+    }
+
+    if (current.status === 'at' || current.status === 'above') {
+      let oldDisplay = oldValue
+      let newDisplay = current.oldValue
+      if (Array.isArray(entry.per_occ) && Array.isArray(entry.occ_values) &&
+          entry.per_occ.length === parsed.occurrences.length &&
+          entry.occ_values.length === parsed.occurrences.length) {
+        const changedIdx = entry.per_occ
+          .map((s, i) => (s === 'below' ? i : -1))
+          .filter((i) => i >= 0)
+        if (changedIdx.length > 0) {
+          oldDisplay = [...new Set(changedIdx.map((i) => entry.occ_values[i]))].join(', ')
+          newDisplay = [...new Set(changedIdx.map((i) => parsed.occurrences[i].fullValue))].join(', ')
+        }
+      }
+      if (mode === 'preview') {
+        console.log(`floor already satisfied by template update: ${tool} ${pin.path} (${oldDisplay} -> ${newDisplay})`)
+      } else {
+        raisedPins.push({ tool, path: pin.path, old_value: oldDisplay, new_value: newDisplay })
+      }
+      continue
+    }
+
+    if (pin.json_pointer !== undefined && !(pin.json_pointer === '/packageManager' && compare === 'major')) {
+      if (mode === 'preview') {
+        console.log(`unverified floor pin: ${tool} ${pin.path} (${current.oldValue}) — unsupported json_pointer ${pin.json_pointer}`)
+      } else {
+        unverifiedPins.push({
+          tool,
+          path: pin.path,
+          current_value: current.oldValue,
+          reason: `json_pointer writes are restricted to /packageManager with compare=major (${pin.json_pointer})`
+        })
+      }
+      continue
+    }
+
+    const belowIndices = current.perOcc
+      .map((s, i) => (s === 'below' ? i : -1))
+      .filter((i) => i >= 0)
+    const actualOldDisplay = [...new Set(belowIndices.map((i) => parsed.occurrences[i].fullValue))].join(', ') || current.oldValue
 
     // Still below floor after Copier update — determine target value.
     let targetValue = null
@@ -1251,7 +1432,7 @@ if (mode === 'discover') {
     }
 
     if (mode === 'preview') {
-      console.log(`would raise floor: ${tool} ${pin.path} (${oldValue} -> ${targetValue})`)
+      console.log(`would raise floor: ${tool} ${pin.path} (${actualOldDisplay} -> ${targetValue})`)
       continue
     }
 
@@ -1268,11 +1449,16 @@ if (mode === 'discover') {
     if (verifiedStatus.status !== 'at' && verifiedStatus.status !== 'above') {
       fail(`toolchain-floors: post-write verification failed for ${tool} ${pin.path}: status ${verifiedStatus.status} after write`)
     }
+    if (verifiedParsed.occurrences.length !== parsed.occurrences.length ||
+        belowIndices.some((i) => verifiedStatus.perOcc[i] !== 'at' && verifiedStatus.perOcc[i] !== 'above')) {
+      fail(`toolchain-floors: post-write verification failed for ${tool} ${pin.path}: occurrence mismatch after write`)
+    }
+    const actualNewDisplay = [...new Set(belowIndices.map((i) => verifiedParsed.occurrences[i].fullValue))].join(', ') || verifiedStatus.oldValue
     raisedPins.push({
       tool,
       path: pin.path,
-      old_value: oldValue,
-      new_value: verifiedStatus.oldValue
+      old_value: actualOldDisplay,
+      new_value: actualNewDisplay
     })
   }
 
@@ -1283,6 +1469,7 @@ if (mode === 'discover') {
       target_commit: state.target_commit,
       baseline_commit: state.baseline_commit,
       raised_pins: raisedPins,
+      unverified_pins: unverifiedPins,
       pinless_floors: state.pinless_floors ?? []
     }, null, 2)}\n`)
   }
@@ -1311,7 +1498,7 @@ guarded_update_discover_floors() {
             return 1
         }
     local target_copier probe_keys probe_out
-    target_copier="$(mktemp "$GUARDED_STATE/floors-copier.XXXXXX.yml")" || return 1
+    target_copier="$(mktemp "$GUARDED_STATE/floors-copier.XXXXXX")" || return 1
     git --no-replace-objects -C "$GUARDED_TEMPLATE" show "$HARMON_INIT_COMMIT:copier.yml" \
         >"$target_copier" || {
         rm -f "$target_copier"
@@ -1351,7 +1538,7 @@ NODE
     }
     probe_out="none"
     if [ "$probe_keys" != "[]" ]; then
-        probe_out="$(mktemp "$GUARDED_STATE/floors-when.XXXXXX.json")" || {
+        probe_out="$(mktemp "$GUARDED_STATE/floors-when.XXXXXX")" || {
             rm -f "$target_copier"
             return 1
         }
@@ -1369,6 +1556,83 @@ NODE
     fi
     rm -f "$target_copier"
     [ "$probe_out" = none ] || rm -f "$probe_out"
+}
+
+guarded_update_check_floors_prereqs() {
+    local floors_state="$GUARDED_STATE/toolchain-floors.json"
+    test -f "$floors_state" && test -r "$floors_state" ||
+        {
+            echo "toolchain-floors: missing or unreadable floors state $floors_state" >&2
+            return 1
+        }
+    if git --no-replace-objects -C "$GUARDED_TEMPLATE" cat-file -e \
+        "$HARMON_INIT_COMMIT:toolchain-floors.json" 2>/dev/null; then
+        command -v node >/dev/null 2>&1 ||
+            {
+                echo "toolchain-floors: node is required to apply toolchain floors" >&2
+                return 1
+            }
+        test -d "${TARGET_DISCOVERY:-}" && test -f "${TARGET_DISCOVERY}/.copier-answers.yml" ||
+            {
+                echo "toolchain-floors: converged target discovery render is missing" >&2
+                return 1
+            }
+        guarded_update_floors_node preflight \
+            "$floors_state" "$GUARDED_TEMPLATE" "$HARMON_INIT_COMMIT" "$TARGET_DISCOVERY" ||
+            return 1
+    else
+        grep -q '"status": "unknown"' "$floors_state" ||
+            {
+                echo "toolchain-floors: floors state $floors_state is unreadable or inconsistent with target commit" >&2
+                return 1
+            }
+    fi
+}
+
+guarded_update_has_conflicts() {
+    if test -n "$(git diff --name-only --diff-filter=U)"; then
+        return 0
+    fi
+    if test -n "$(find . \( -path './.git' -o -path "./$GUARDED_STATE" -o -path './node_modules' \) -prune -o -name '*.rej' -type f -print)"; then
+        return 0
+    fi
+    if command -v node >/dev/null 2>&1; then
+        node --input-type=module - "$(pwd -P)" <<'NODE'
+import { execFileSync } from 'node:child_process'
+import fs from 'node:fs'
+import path from 'node:path'
+
+const [root] = process.argv.slice(2)
+const stanzaRe = /^<<<<<<<(?:[ \t][^\r\n]*)?\r?\n[\s\S]*?^=======[ \t]*\r?\n[\s\S]*?^>>>>>>>(?:[ \t][^\r\n]*)?(?:\r?\n|$)/m
+
+function listPaths(args) {
+  const out = execFileSync('git', args, { cwd: root })
+  return out.toString('utf8').split('\0').filter(Boolean)
+}
+
+const candidates = new Set([
+  ...listPaths(['ls-files', '-z']),
+  ...listPaths(['ls-files', '--others', '--exclude-standard', '-z'])
+])
+
+for (const rel of candidates) {
+  const full = path.join(root, rel)
+  let st
+  try {
+    st = fs.lstatSync(full)
+  } catch {
+    continue
+  }
+  if (!st.isFile() || st.isSymbolicLink()) continue
+  const buf = fs.readFileSync(full)
+  if (buf.includes(0)) continue
+  if (stanzaRe.test(buf.toString('utf8'))) process.exit(0)
+}
+process.exit(1)
+NODE
+        return $?
+    fi
+    return 1
 }
 
 guarded_update_apply_floors() {
@@ -3064,8 +3328,26 @@ write_guarded_phase() {
     return 1
 }
 
-# The real update: every frozen binding rechecked, then the write-ahead
-# applying phase, then Copier.
+write_guarded_floors_phase() {
+    GUARDED_FLOORS_PHASE="$1"
+    GUARDED_FLOORS_PHASE_CANDIDATE="$(
+        mktemp "$GUARDED_STATE/floors-phase.XXXXXX"
+    )" ||
+        {
+            echo "failed to create floors-phase candidate" >&2
+            return 1
+        }
+    if printf '%s\n' "$GUARDED_FLOORS_PHASE" >"$GUARDED_FLOORS_PHASE_CANDIDATE" &&
+        mv "$GUARDED_FLOORS_PHASE_CANDIDATE" "$GUARDED_STATE/floors-phase"; then
+        return 0
+    fi
+    rm -f "$GUARDED_FLOORS_PHASE_CANDIDATE"
+    echo "failed to persist guarded floors phase" >&2
+    return 1
+}
+
+# The real update: every frozen binding rechecked, floor prerequisites checked,
+# then the write-ahead applying phase, Copier, and non-conflicting floors.
 guarded_update_apply() {
     guarded_update_load || exit 1
     test "$(cat "$GUARDED_STATE/start-head")" = "$(git rev-parse HEAD)" &&
@@ -3120,6 +3402,7 @@ guarded_update_apply() {
             echo "resolved answers were never confirmed; do not run Copier" >&2
             exit 1
         }
+    guarded_update_check_floors_prereqs || exit 1
     write_guarded_phase applying ||
         {
             echo "Copier was not started" >&2
@@ -3128,20 +3411,95 @@ guarded_update_apply() {
     if run_guarded_copier update --trust --defaults \
         --vcs-ref="$HARMON_INIT_COMMIT" \
         --data-file="$REVIEWED_DATA"; then
-        guarded_update_apply_floors apply ||
-            {
-                echo "toolchain floor application failed; preserve the applying phase and recovery state" >&2
-                exit 1
-            }
         write_guarded_phase applied ||
             {
                 echo "Copier returned success but phase recording failed; validate the applied state" >&2
                 exit 1
             }
+        write_guarded_floors_phase pending ||
+            {
+                echo "Copier succeeded but floors-phase recording failed; run: assets/guarded-update.sh apply-floors" >&2
+                exit 1
+            }
+        if guarded_update_has_conflicts; then
+            echo "Copier left merge conflicts; resolve conflicts in place, then run: assets/guarded-update.sh apply-floors"
+            return 0
+        fi
+        if guarded_update_apply_floors apply; then
+            write_guarded_floors_phase applied ||
+                {
+                    echo "toolchain floors applied, but floors-phase recording failed; run: assets/guarded-update.sh apply-floors" >&2
+                    exit 1
+                }
+        else
+            echo "toolchain floor application failed (apply-phase=applied, floors-phase=pending); resolve the failure and run: assets/guarded-update.sh apply-floors" >&2
+            exit 1
+        fi
     else
         echo "guarded Copier update failed; preserve the applying phase and recovery state" >&2
         exit 1
     fi
+}
+
+guarded_update_apply_floors_cmd() {
+    guarded_update_load || exit 1
+    test "$(cat "$GUARDED_STATE/start-head")" = "$(git rev-parse HEAD)" &&
+        test "$(cat "$GUARDED_STATE/start-checkout")" = "$(guarded_checkout_id)" &&
+        test "$(cat "$GUARDED_STATE/canonical-answers-oid")" = \
+            "$(git hash-object "$GUARDED_STATE/original-answers.yml")" &&
+        test "$(cat "$GUARDED_STATE/target-commit")" = "$HARMON_INIT_COMMIT" &&
+        test "$(cat "$GUARDED_STATE/template-path")" = "$GUARDED_TEMPLATE" &&
+        test "$(cat "$GUARDED_STATE/cache-path")" = "$GUARDED_COPIER_CACHE" &&
+        test "$(cat "$GUARDED_STATE/reviewed-data-oid")" = \
+            "$(git hash-object "$REVIEWED_DATA")" &&
+        test "$(cat "$GUARDED_STATE/ignored-snapshot-ready")" = ready &&
+        test "$(cat "$GUARDED_STATE/ignored-backup-oid")" = \
+            "$(git hash-object "$GUARDED_STATE/ignored-backup.tar")" &&
+        test "$(cat "$GUARDED_STATE/ignored-managed-paths-oid")" = \
+            "$(git hash-object "$GUARDED_STATE/ignored-managed-paths")" ||
+        {
+            echo "working checkout no longer matches prepared state for apply-floors" >&2
+            exit 1
+        }
+    APPLY_PHASE="$(cat "$GUARDED_STATE/apply-phase" 2>/dev/null || true)"
+    case "$APPLY_PHASE" in
+    applied) ;;
+    applying)
+        echo "Copier did not record a normal return; validate for diagnosis, then use the rollback path" >&2
+        exit 1
+        ;;
+    "")
+        echo "guarded apply has not started" >&2
+        exit 1
+        ;;
+    *)
+        echo "invalid guarded apply phase" >&2
+        exit 1
+        ;;
+    esac
+    FLOORS_PHASE="$(cat "$GUARDED_STATE/floors-phase" 2>/dev/null || true)"
+    case "$FLOORS_PHASE" in
+    pending | applied) ;;
+    "")
+        echo "guarded floor application phase is missing" >&2
+        exit 1
+        ;;
+    *)
+        echo "invalid guarded floors phase: $FLOORS_PHASE" >&2
+        exit 1
+        ;;
+    esac
+    guarded_update_check_floors_prereqs || exit 1
+    guarded_update_apply_floors apply ||
+        {
+            echo "toolchain floor application failed (apply-phase=applied, floors-phase=pending); resolve conflicts/errors and rerun: assets/guarded-update.sh apply-floors" >&2
+            exit 1
+        }
+    write_guarded_floors_phase applied ||
+        {
+            echo "toolchain floors applied, but floors-phase recording failed; rerun: assets/guarded-update.sh apply-floors" >&2
+            exit 1
+        }
 }
 
 # Resolve every rehearsed observation against the real apply, writing
@@ -3357,6 +3715,14 @@ guarded_update_promote() {
         exit 1
         ;;
     esac
+    if test -e "$GUARDED_STATE/toolchain-floors.json" || test -e "$GUARDED_STATE/floors-phase"; then
+        FLOORS_PHASE="$(cat "$GUARDED_STATE/floors-phase" 2>/dev/null || true)"
+        test "$FLOORS_PHASE" = applied ||
+            {
+                echo "toolchain floors have not been applied (floors-phase=${FLOORS_PHASE:-missing}); resolve any conflicts and run: assets/guarded-update.sh apply-floors" >&2
+                exit 1
+            }
+    fi
     test -z "$(git diff --name-only --diff-filter=U)" ||
         {
             echo "resolve every Copier merge conflict before promotion" >&2
@@ -3547,7 +3913,7 @@ guarded_update_rollback() {
 }
 
 guarded_update_usage() {
-    echo "usage: guarded-update.sh prepare|discover|rehearse|present [--confirm]|apply [--pretend]|reconcile|promote|rollback" >&2
+    echo "usage: guarded-update.sh prepare|discover|rehearse|present [--confirm]|apply [--pretend]|apply-floors|reconcile|promote|rollback" >&2
     echo "       (run from the repository root)" >&2
     echo "       . guarded-update.sh load [state-dir]  (bash; restores the frozen values)" >&2
 }
@@ -3589,12 +3955,13 @@ else
             exit 2
         fi
         ;;
-    reconcile | promote | rollback)
+    apply-floors | reconcile | promote | rollback)
         if [ "$#" -ne 1 ]; then
             guarded_update_usage
             exit 2
         fi
         case "$1" in
+        apply-floors) guarded_update_apply_floors_cmd ;;
         reconcile) guarded_update_reconcile ;;
         promote) guarded_update_promote ;;
         rollback) guarded_update_rollback ;;

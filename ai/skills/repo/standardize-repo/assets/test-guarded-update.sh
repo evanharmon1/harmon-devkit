@@ -4491,8 +4491,12 @@ settings:
 EOF
         git_commit_all "$cdir/repo" "custom pins and stale lockfile"
         git -C "$cdir/repo" checkout -q -b renovate/node-25
-        sed -i "s/'20.11.0'/'25.0.0'/" "$cdir/repo/.github/actions/setup/action.yml"
-        sed -i 's/"pnpm@10.30.3+sha512.deadbeef"/"pnpm@12.0.0"/' "$cdir/repo/package.json"
+        sed "s/'20.11.0'/'25.0.0'/" "$cdir/repo/.github/actions/setup/action.yml" \
+            >"$cdir/repo/.github/actions/setup/action.yml.tmp" &&
+            mv "$cdir/repo/.github/actions/setup/action.yml.tmp" "$cdir/repo/.github/actions/setup/action.yml"
+        sed 's/"pnpm@10.30.3+sha512.deadbeef"/"pnpm@12.0.0"/' "$cdir/repo/package.json" \
+            >"$cdir/repo/package.json.tmp" &&
+            mv "$cdir/repo/package.json.tmp" "$cdir/repo/package.json"
         git_commit_all "$cdir/repo" "renovate branch pins"
         git -C "$cdir/repo" checkout -q main
     else
@@ -4721,6 +4725,488 @@ expect_ok "apply succeeds when target render omits major pin file" \
     tf_run "$TF_OMIT_MAJ_CASE/home" "$TF_OMIT_ORIGIN" "$TF_OMIT_MAJ_CASE/repo" "$GUARDED_UPDATE" apply
 expect_ok "apply writes declared minimum when major pin file is omitted from target render" \
     grep -qxF "        node-version: '24'" "$TF_OMIT_MAJ_CASE/repo/extra-node.yml"
+
+# ── challenge round 1 fixes (findings 1-11) ─────────────────────────────
+
+# Finding 5: schema_version 1 declarations with pin.step (like released v5.21.0) pass discover and apply.
+TF_V1STEP_ORIGIN="$TF/v1-step-origin"
+tf_make_template "$TF_V1STEP_ORIGIN"
+TF_V1STEP_BASE="$(git -C "$TF_V1STEP_ORIGIN" rev-parse HEAD)"
+cat >"$TF_V1STEP_ORIGIN/template/.github/actions/setup/action.yml.jinja" <<'EOF'
+name: Setup
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '24'
+    - uses: arduino/setup-task@v2
+      with:
+        version: 3.51.1
+EOF
+git_commit_all "$TF_V1STEP_ORIGIN" "v1 intermediate sha"
+TF_V1STEP_MID="$(git -C "$TF_V1STEP_ORIGIN" rev-parse HEAD)"
+cat >"$TF_V1STEP_ORIGIN/template/[% if devcontainer %].devcontainer[% endif %]/Dockerfile" <<EOF
+FROM ghcr.io/evanharmon1/harmon-devcontainer:sha-${TF_V1STEP_MID}@sha256:2222222222222222222222222222222222222222222222222222222222222222
+EOF
+sed "s/__DEVCONTAINER_SHA__/$TF_V1STEP_MID/g" >"$TF_V1STEP_ORIGIN/toolchain-floors.json" <<'EOF'
+{
+  "schema_version": 1,
+  "floors": [
+    {
+      "tool": "node",
+      "minimum": "24",
+      "compare": "major",
+      "pins": [
+        {
+          "path": ".github/actions/setup/action.yml",
+          "template_path": "template/.github/actions/setup/action.yml.jinja",
+          "step": { "action": "actions/setup-node", "input": "node-version" },
+          "pattern": "^[ ]*node-version:[ \\t]+(?=[\"']?([0-9]+))([\"']?)[0-9]+(?:\\.[0-9]+\\.[0-9]+)?\\2(?:[ \\t]+#[^\\r\\n]*)?[ \\t]*\\r?$"
+        }
+      ]
+    },
+    {
+      "tool": "pnpm",
+      "minimum": "11",
+      "compare": "major",
+      "when": "use_node",
+      "pins": [
+        {
+          "path": "package.json",
+          "template_path": null,
+          "json_pointer": "/packageManager",
+          "pattern": "^pnpm@([0-9]+)\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?(?![\\s\\S])"
+        }
+      ]
+    },
+    {
+      "tool": "copier",
+      "minimum": "9.8.0",
+      "compare": "version",
+      "pins": []
+    },
+    {
+      "tool": "task",
+      "minimum": "3.51.1",
+      "compare": "version",
+      "pins": [
+        {
+          "path": ".github/actions/setup/action.yml",
+          "template_path": "template/.github/actions/setup/action.yml.jinja",
+          "step": { "action": "arduino/setup-task", "input": "version" },
+          "pattern": "^(?=[ ]+version:[ \\t]+[\"']?([0-9]+\\.[0-9]+\\.[0-9]+))(?=([ ]+)version:)(?<=^[ ]*-[ \\t]+(?=(?:[^\\r\\n]*\\r?\\n(?:(?![ ]*-(?:[ \\t]|\\r?$))[^\\r\\n]*\\r?\\n)*?[ ]+)?uses:[ \\t]+arduino/setup-task@[^\\r\\n]+)[^\\r\\n]*\\r?\\n(?:(?![ ]*-(?:[ \\t]|\\r?$))[^\\r\\n]*\\r?\\n)*?([ ]+)with:[ \\t]*(?:#[^\\r\\n]*)?\\r?\\n(?:(?:\\2[^\\r\\n]*|[ \\t]*(?:#[^\\r\\n]*)?)\\r?\\n)*)\\3[ ]+version:[ \\t]+([\"']?)[0-9]+\\.[0-9]+\\.[0-9]+\\4(?:[ \\t]+#[^\\r\\n]*)?[ \\t]*\\r?$"
+        }
+      ]
+    },
+    {
+      "tool": "devcontainer-image",
+      "minimum": "__DEVCONTAINER_SHA__",
+      "compare": "ancestor",
+      "when": "devcontainer",
+      "pins": [
+        {
+          "path": ".devcontainer/Dockerfile",
+          "template_path": "template/[% if devcontainer %].devcontainer[% endif %]/Dockerfile",
+          "pattern": "^FROM ghcr\\.io/evanharmon1/harmon-devcontainer:sha-([0-9a-f]{40})@"
+        }
+      ]
+    }
+  ]
+}
+EOF
+git_commit_all "$TF_V1STEP_ORIGIN" "released v5.21.0-shaped v1 declaration"
+git -C "$TF_V1STEP_ORIGIN" tag v5.21.0
+TF_V1STEP_CASE="$TF/v1-step-case"
+tf_write_repo "$TF_V1STEP_CASE/repo" "$TF_V1STEP_BASE" web-app true "'20'" "'20'" 3.50.0 "pnpm@10.5.0" "$TF_DEVCONTAINER_OLD"
+expect_ok "discover accepts schema_version 1 declaration with step pins" \
+    tf_prepare_discover "$TF_V1STEP_CASE" "$TF_V1STEP_ORIGIN" "$TF_V1STEP_CASE/repo" v5.21.0
+tf_run "$TF_V1STEP_CASE/home" "$TF_V1STEP_ORIGIN" "$TF_V1STEP_CASE/repo" "$GUARDED_UPDATE" rehearse >/dev/null
+tf_run "$TF_V1STEP_CASE/home" "$TF_V1STEP_ORIGIN" "$TF_V1STEP_CASE/repo" "$GUARDED_UPDATE" present --confirm >/dev/null
+expect_ok "apply succeeds with schema_version 1 step declaration" \
+    tf_run "$TF_V1STEP_CASE/home" "$TF_V1STEP_ORIGIN" "$TF_V1STEP_CASE/repo" "$GUARDED_UPDATE" apply
+expect_ok "schema_version 1 step declaration raises task, node, and pnpm" \
+    sh -c 'grep -qxF "  \"packageManager\": \"pnpm@11.0.0\"" "$1/package.json" &&
+        grep -qxF "        version: 3.51.1" "$1/.github/actions/setup/action.yml" &&
+        grep -qxF "        node-version: '\''24'\''" "$1/.github/actions/setup/action.yml"' sh "$TF_V1STEP_CASE/repo"
+
+# Findings 1 & 8: pre-applying prerequisites refuse cleanly before Copier; conflicts defer to apply-floors.
+TF_PREREQ_CASE="$TF/prereq-refusal"
+tf_write_repo "$TF_PREREQ_CASE/repo" "$TF_APPLY_BASE" web-app true "'24'" "'24'" 3.51.1 "pnpm@10.0.0" "$TF_DEVCONTAINER_OLD"
+tf_prepare_discover "$TF_PREREQ_CASE" "$TF_APPLY_ORIGIN" "$TF_PREREQ_CASE/repo" v5.22.1 >/dev/null
+tf_run "$TF_PREREQ_CASE/home" "$TF_APPLY_ORIGIN" "$TF_PREREQ_CASE/repo" "$GUARDED_UPDATE" rehearse >/dev/null
+tf_run "$TF_PREREQ_CASE/home" "$TF_APPLY_ORIGIN" "$TF_PREREQ_CASE/repo" "$GUARDED_UPDATE" present --confirm >/dev/null
+tf_prereq_answers_before="$(git hash-object "$TF_PREREQ_CASE/repo/.copier-answers.yml")"
+expect_fail_contains "apply refuses before applying when node is absent from PATH" \
+    'node is required' \
+    tf_run "$TF_PREREQ_CASE/home" "$TF_APPLY_ORIGIN" "$TF_PREREQ_CASE/repo" \
+    env PATH="$TF_NONODE_BIN" "$GUARDED_UPDATE" apply
+expect_ok "node-missing refusal writes no apply-phase and leaves .copier-answers.yml unchanged" \
+    sh -c '! test -e "$1/.copier-guarded-update/apply-phase" &&
+        test "$(git hash-object "$1/.copier-answers.yml")" = "$2"' sh \
+    "$TF_PREREQ_CASE/repo" "$tf_prereq_answers_before"
+saved_disc_path="$(cat "$TF_PREREQ_CASE/repo/.copier-guarded-update/target-discovery-path")"
+printf '%s/missing-render\n' "$TF" >"$TF_PREREQ_CASE/repo/.copier-guarded-update/target-discovery-path"
+expect_fail_contains "apply refuses before applying when target discovery render is missing" \
+    'target discovery render is missing' \
+    tf_run "$TF_PREREQ_CASE/home" "$TF_APPLY_ORIGIN" "$TF_PREREQ_CASE/repo" "$GUARDED_UPDATE" apply
+expect_ok "missing-render refusal writes no apply-phase and leaves .copier-answers.yml unchanged" \
+    sh -c '! test -e "$1/.copier-guarded-update/apply-phase" &&
+        test "$(git hash-object "$1/.copier-answers.yml")" = "$2"' sh \
+    "$TF_PREREQ_CASE/repo" "$tf_prereq_answers_before"
+printf '%s\n' '{bad-json' >"$TF_PREREQ_CASE/repo/.copier-guarded-update/toolchain-floors.json"
+printf '%s\n' "$saved_disc_path" >"$TF_PREREQ_CASE/repo/.copier-guarded-update/target-discovery-path"
+expect_fail_contains "apply refuses before applying when floors declaration state is unreadable" \
+    'toolchain-floors' \
+    tf_run "$TF_PREREQ_CASE/home" "$TF_APPLY_ORIGIN" "$TF_PREREQ_CASE/repo" "$GUARDED_UPDATE" apply
+expect_ok "corrupt-state refusal writes no apply-phase and leaves .copier-answers.yml unchanged" \
+    sh -c '! test -e "$1/.copier-guarded-update/apply-phase" &&
+        test "$(git hash-object "$1/.copier-answers.yml")" = "$2"' sh \
+    "$TF_PREREQ_CASE/repo" "$tf_prereq_answers_before"
+
+# Conflict workflow end-to-end: conflict on below-floor pin -> apply exit 0 -> promote refuses ->
+# reconcile -> apply-floors refuses with markers -> resolve markers -> apply-floors exit 0 -> promote exit 0.
+TF_CONFLICT_ORIGIN="$TF/conflict-origin"
+tf_make_template "$TF_CONFLICT_ORIGIN"
+cat >>"$TF_CONFLICT_ORIGIN/copier.yml" <<'EOF'
+_skip_if_exists:
+  - .github/workflows/ci.yml
+EOF
+git_commit_all "$TF_CONFLICT_ORIGIN" "baseline owns ci.yml for prepare"
+TF_CONFLICT_BASE="$(git -C "$TF_CONFLICT_ORIGIN" rev-parse HEAD)"
+# Target removes _skip_if_exists on ci.yml so Copier 3-way merges 20->24 over local 22 and conflicts.
+yq -i 'del(._skip_if_exists)' "$TF_CONFLICT_ORIGIN/copier.yml"
+cat >"$TF_CONFLICT_ORIGIN/template/.github/workflows/ci.yml.jinja" <<'EOF'
+name: CI
+on: [push]
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+EOF
+cat >"$TF_CONFLICT_ORIGIN/toolchain-floors.json" <<'EOF'
+{
+  "schema_version": 2,
+  "floors": [
+    {
+      "tool": "node",
+      "minimum": "24",
+      "compare": "major",
+      "pins": [
+        {
+          "path": ".github/workflows/ci.yml",
+          "template_path": "template/.github/workflows/ci.yml.jinja",
+          "step": { "action": "actions/setup-node", "input": "node-version" },
+          "pattern": "^[ ]*node-version:(?:[ \\t]+|[ \\t]*(?:#[^\\r\\n]*)?\\r?\\n[ ]+)(?=[\"']?(0|[1-9][0-9]*))([\"']?)(?:0|[1-9][0-9]*)(?:\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*))?\\2(?:[ \\t]+#[^\\r\\n]*)?[ \\t]*\\r?$"
+        }
+      ]
+    }
+  ]
+}
+EOF
+git_commit_all "$TF_CONFLICT_ORIGIN" "target node 24"
+git -C "$TF_CONFLICT_ORIGIN" tag v3.1.0
+TF_CONFLICT_CASE="$TF/conflict-case"
+tf_write_repo "$TF_CONFLICT_CASE/repo" "$TF_CONFLICT_BASE" web-app false "'20'" "'22'" 3.50.0 "pnpm@10.0.0" "$TF_DEVCONTAINER_OLD"
+# Note: tf_write_repo left ci.yml with '22' while baseline had '20'; Copier 20->24 leaves inline conflict.
+tf_prepare_discover "$TF_CONFLICT_CASE" "$TF_CONFLICT_ORIGIN" "$TF_CONFLICT_CASE/repo" v3.1.0 >/dev/null
+tf_run "$TF_CONFLICT_CASE/home" "$TF_CONFLICT_ORIGIN" "$TF_CONFLICT_CASE/repo" "$GUARDED_UPDATE" rehearse >/dev/null
+tf_run "$TF_CONFLICT_CASE/home" "$TF_CONFLICT_ORIGIN" "$TF_CONFLICT_CASE/repo" "$GUARDED_UPDATE" present --confirm >/dev/null
+tf_conflict_apply_out=""
+if tf_conflict_apply_out="$(tf_run "$TF_CONFLICT_CASE/home" "$TF_CONFLICT_ORIGIN" "$TF_CONFLICT_CASE/repo" "$GUARDED_UPDATE" apply 2>&1)"; then
+    ok "apply exits 0 when Copier leaves inline conflict markers"
+else
+    bad "apply exits 0 when Copier leaves inline conflict markers"
+    printf '%s\n' "$tf_conflict_apply_out" >&2
+fi
+expect_ok "apply prints apply-floors command when conflicts are pending" \
+    grep -qF "assets/guarded-update.sh apply-floors" <<<"$tf_conflict_apply_out"
+expect_ok "apply sets apply-phase=applied and floors-phase=pending on conflict" \
+    sh -c 'grep -qxF applied "$1/.copier-guarded-update/apply-phase" &&
+        grep -qxF pending "$1/.copier-guarded-update/floors-phase"' sh "$TF_CONFLICT_CASE/repo"
+expect_ok "conflict markers remain in ci.yml after conflicted apply" \
+    grep -q "^<<<<<<<" "$TF_CONFLICT_CASE/repo/.github/workflows/ci.yml"
+expect_fail_contains "promote refuses while floors-phase is pending and names apply-floors" \
+    'assets/guarded-update.sh apply-floors' \
+    tf_run "$TF_CONFLICT_CASE/home" "$TF_CONFLICT_ORIGIN" "$TF_CONFLICT_CASE/repo" "$GUARDED_UPDATE" promote
+expect_ok "reconcile succeeds before apply-floors on conflicted update" \
+    tf_run "$TF_CONFLICT_CASE/home" "$TF_CONFLICT_ORIGIN" "$TF_CONFLICT_CASE/repo" "$GUARDED_UPDATE" reconcile
+expect_fail_contains "apply-floors refuses while pin file still has conflict markers" \
+    'conflict' \
+    tf_run "$TF_CONFLICT_CASE/home" "$TF_CONFLICT_ORIGIN" "$TF_CONFLICT_CASE/repo" "$GUARDED_UPDATE" apply-floors
+# Resolve conflict leaving consumer's below-floor value '22', then re-run apply-floors until it succeeds.
+cat >"$TF_CONFLICT_CASE/repo/.github/workflows/ci.yml" <<'EOF'
+name: CI
+on: [push]
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+EOF
+git -C "$TF_CONFLICT_CASE/repo" add .github/workflows/ci.yml
+expect_ok "apply-floors succeeds once conflict markers are resolved" \
+    tf_run "$TF_CONFLICT_CASE/home" "$TF_CONFLICT_ORIGIN" "$TF_CONFLICT_CASE/repo" "$GUARDED_UPDATE" apply-floors
+expect_ok "apply-floors raises resolved below-floor pin and sets floors-phase=applied" \
+    sh -c 'grep -qxF "          node-version: '\''24'\''" "$1/.github/workflows/ci.yml" &&
+        grep -qxF applied "$1/.copier-guarded-update/floors-phase"' sh "$TF_CONFLICT_CASE/repo"
+expect_ok "promote succeeds after reconcile and apply-floors" \
+    tf_run "$TF_CONFLICT_CASE/home" "$TF_CONFLICT_ORIGIN" "$TF_CONFLICT_CASE/repo" "$GUARDED_UPDATE" promote
+
+# Property 4: a floor failure on clean apply leaves apply-phase=applied and floors-phase=pending (recoverable without rollback).
+expect_ok "split-render floor failure leaves apply-phase=applied and floors-phase=pending" \
+    sh -c 'grep -qxF applied "$1/.copier-guarded-update/apply-phase" &&
+        grep -qxF pending "$1/.copier-guarded-update/floors-phase"' sh "$TF_SPLIT_CASE/repo"
+# Verify recovery without rollback by pointing the target render to one uniform valid value and running apply-floors + promote.
+cat >"$(cat "$TF_SPLIT_CASE/repo/.copier-guarded-update/target-discovery-path")/.github/actions/setup/action.yml" <<'EOF'
+name: Setup
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '24'
+EOF
+expect_ok "apply-floors recovers cleanly without rollback once condition is fixed" \
+    tf_run "$TF_SPLIT_CASE/home" "$TF_SPLIT_ORIGIN" "$TF_SPLIT_CASE/repo" "$GUARDED_UPDATE" apply-floors
+tf_split_promote_after_recovery() {
+    tf_run "$TF_SPLIT_CASE/home" "$TF_SPLIT_ORIGIN" "$TF_SPLIT_CASE/repo" "$GUARDED_UPDATE" reconcile &&
+        tf_run "$TF_SPLIT_CASE/home" "$TF_SPLIT_ORIGIN" "$TF_SPLIT_CASE/repo" "$GUARDED_UPDATE" promote
+}
+expect_ok "promote succeeds after floor recovery" \
+    tf_split_promote_after_recovery
+
+# Finding 2: Dockerfile FROM line preserves --platform flags, AS alias, and trailing comments.
+TF_ALIAS_ORIGIN="$TF/alias-origin"
+tf_make_template "$TF_ALIAS_ORIGIN"
+TF_ALIAS_OLD="$(git -C "$TF_ALIAS_ORIGIN" rev-parse HEAD)"
+cat >"$TF_ALIAS_ORIGIN/template/[% if devcontainer %].devcontainer[% endif %]/Dockerfile" <<EOF
+FROM --platform=\$BUILDPLATFORM ghcr.io/evanharmon1/harmon-devcontainer:sha-${TF_ALIAS_OLD}@sha256:1111111111111111111111111111111111111111111111111111111111111111 AS builder # custom alias
+COPY --from=builder /app /app
+EOF
+git_commit_all "$TF_ALIAS_ORIGIN" "baseline dockerfile with platform, alias, and comment"
+TF_ALIAS_BASE="$(git -C "$TF_ALIAS_ORIGIN" rev-parse HEAD)"
+git -C "$TF_ALIAS_ORIGIN" commit --allow-empty -q -m "advance base for alias"
+TF_ALIAS_MIN="$(git -C "$TF_ALIAS_ORIGIN" rev-parse HEAD)"
+cat >>"$TF_ALIAS_ORIGIN/copier.yml" <<'EOF'
+_skip_if_exists:
+  - .devcontainer/Dockerfile
+EOF
+cat >"$TF_ALIAS_ORIGIN/template/[% if devcontainer %].devcontainer[% endif %]/Dockerfile" <<EOF
+FROM ghcr.io/evanharmon1/harmon-devcontainer:sha-${TF_ALIAS_MIN}@sha256:9999999999999999999999999999999999999999999999999999999999999999
+EOF
+sed "s/__DEVCONTAINER_SHA__/$TF_ALIAS_MIN/g" >"$TF_ALIAS_ORIGIN/toolchain-floors.json" <<'EOF'
+{
+  "schema_version": 2,
+  "floors": [
+    {
+      "tool": "devcontainer-image",
+      "minimum": "__DEVCONTAINER_SHA__",
+      "compare": "ancestor",
+      "pins": [
+        {
+          "path": ".devcontainer/Dockerfile",
+          "template_path": "template/[% if devcontainer %].devcontainer[% endif %]/Dockerfile",
+          "pattern": "^FROM(?:[ \\t]+--[^\\s]+)*[ \\t]+ghcr\\.io/evanharmon1/harmon-devcontainer:sha-([0-9a-f]{40})@"
+        }
+      ]
+    }
+  ]
+}
+EOF
+git_commit_all "$TF_ALIAS_ORIGIN" "target dockerfile alias"
+git -C "$TF_ALIAS_ORIGIN" tag v3.1.0
+TF_ALIAS_CASE="$TF/alias-case"
+tf_write_repo "$TF_ALIAS_CASE/repo" "$TF_ALIAS_BASE" web-app true "'20'" "'20'" 3.50.0 "pnpm@10.0.0" "$TF_ALIAS_OLD"
+cat >"$TF_ALIAS_CASE/repo/.devcontainer/Dockerfile" <<EOF
+FROM --platform=\$BUILDPLATFORM ghcr.io/evanharmon1/harmon-devcontainer:sha-${TF_ALIAS_OLD}@sha256:1111111111111111111111111111111111111111111111111111111111111111 AS builder # custom alias
+COPY --from=builder /app /app
+EOF
+git_commit_all "$TF_ALIAS_CASE/repo" "aliased dockerfile"
+tf_prepare_discover "$TF_ALIAS_CASE" "$TF_ALIAS_ORIGIN" "$TF_ALIAS_CASE/repo" v3.1.0 >/dev/null
+tf_run "$TF_ALIAS_CASE/home" "$TF_ALIAS_ORIGIN" "$TF_ALIAS_CASE/repo" "$GUARDED_UPDATE" rehearse >/dev/null
+tf_run "$TF_ALIAS_CASE/home" "$TF_ALIAS_ORIGIN" "$TF_ALIAS_CASE/repo" "$GUARDED_UPDATE" present --confirm >/dev/null
+tf_alias_apply_out="$(tf_run "$TF_ALIAS_CASE/home" "$TF_ALIAS_ORIGIN" "$TF_ALIAS_CASE/repo" "$GUARDED_UPDATE" apply 2>&1 || true)"
+if grep -q "^<<<<<<<" "$TF_ALIAS_CASE/repo/.devcontainer/Dockerfile"; then
+    # Resolve conflict keeping consumer flags, stage alias, and comment with old SHA, then apply-floors!
+    cat >"$TF_ALIAS_CASE/repo/.devcontainer/Dockerfile" <<EOF
+FROM --platform=\$BUILDPLATFORM ghcr.io/evanharmon1/harmon-devcontainer:sha-${TF_ALIAS_BASE}@sha256:1111111111111111111111111111111111111111111111111111111111111111 AS builder # custom alias
+COPY --from=builder /app /app
+EOF
+    tf_run "$TF_ALIAS_CASE/home" "$TF_ALIAS_ORIGIN" "$TF_ALIAS_CASE/repo" "$GUARDED_UPDATE" apply-floors >/dev/null
+fi
+expect_ok "apply preserves --platform, AS builder, and trailing comment on Dockerfile FROM line" \
+    grep -qxF "FROM --platform=\$BUILDPLATFORM ghcr.io/evanharmon1/harmon-devcontainer:sha-${TF_ALIAS_MIN}@sha256:9999999999999999999999999999999999999999999999999999999999999999 AS builder # custom alias" \
+    "$TF_ALIAS_CASE/repo/.devcontainer/Dockerfile"
+
+# Findings 3, 4, 6, 7, 9: gitignored file not edited & reported unverified, non-single-line YAML scalar
+# untouched & reported unverified, non-/packageManager JSON pointer untouched & unverified, and steps
+# 26 + 22 under floor 24 reporting old=22 new=24 (never 26).
+TF_EDGE_ORIGIN="$TF/edge-origin"
+tf_make_template "$TF_EDGE_ORIGIN"
+cat >>"$TF_EDGE_ORIGIN/copier.yml" <<'EOF'
+_skip_if_exists:
+  - .github/workflows/ci.yml
+EOF
+git_commit_all "$TF_EDGE_ORIGIN" "keep local ci.yml in baseline and target"
+TF_EDGE_BASE="$(git -C "$TF_EDGE_ORIGIN" rev-parse HEAD)"
+cat >"$TF_EDGE_ORIGIN/template/.github/workflows/ci.yml.jinja" <<'EOF'
+name: CI
+on: [push]
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+EOF
+cat >"$TF_EDGE_ORIGIN/toolchain-floors.json" <<'EOF'
+{
+  "schema_version": 2,
+  "floors": [
+    {
+      "tool": "node",
+      "minimum": "24",
+      "compare": "major",
+      "pins": [
+        {
+          "path": ".github/workflows/ci.yml",
+          "template_path": "template/.github/workflows/ci.yml.jinja",
+          "step": { "action": "actions/setup-node", "input": "node-version" },
+          "pattern": "^[ ]*node-version:(?:[ \\t]+|[ \\t]*(?:#[^\\r\\n]*)?\\r?\\n[ ]+)(?=[\"']?(0|[1-9][0-9]*))([\"']?)(?:0|[1-9][0-9]*)(?:\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*))?\\2(?:[ \\t]+#[^\\r\\n]*)?[ \\t]*\\r?$"
+        },
+        {
+          "path": ".github/workflows/folded-task.yml",
+          "template_path": null,
+          "step": { "action": "arduino/setup-task", "input": "version", "pattern_scope": "value" },
+          "pattern": "^([0-9]+\\.[0-9]+\\.[0-9]+)(?![\\s\\S])"
+        },
+        {
+          "path": ".github/workflows/anchored-task.yml",
+          "template_path": null,
+          "step": { "action": "arduino/setup-task", "input": "version", "pattern_scope": "value" },
+          "pattern": "^([0-9]+\\.[0-9]+\\.[0-9]+)(?![\\s\\S])"
+        },
+        {
+          "path": ".github/workflows/aliased-task.yml",
+          "template_path": null,
+          "step": { "action": "arduino/setup-task", "input": "version", "pattern_scope": "value" },
+          "pattern": "^([0-9]+\\.[0-9]+\\.[0-9]+)(?![\\s\\S])"
+        },
+        {
+          "path": "engines.json",
+          "template_path": null,
+          "json_pointer": "/engines/node",
+          "pattern": "^>=([0-9]+)\\.[0-9]+\\.[0-9]+$"
+        }
+      ]
+    },
+    {
+      "tool": "pnpm",
+      "minimum": "11",
+      "compare": "major",
+      "pins": [
+        {
+          "path": "package.json",
+          "template_path": null,
+          "json_pointer": "/packageManager",
+          "pattern": "^pnpm@(0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:[-+].*)?$"
+        }
+      ]
+    }
+  ]
+}
+EOF
+git_commit_all "$TF_EDGE_ORIGIN" "edge cases declaration"
+git -C "$TF_EDGE_ORIGIN" tag v3.1.0
+TF_EDGE_CASE="$TF/edge-case"
+tf_write_repo "$TF_EDGE_CASE/repo" "$TF_EDGE_BASE" web-app false "'20'" "'20'" 3.50.0 "pnpm@10.0.0" "$TF_DEVCONTAINER_OLD"
+# Mark package.json as untracked & gitignored.
+git -C "$TF_EDGE_CASE/repo" rm -q --cached package.json
+printf 'package.json\n' >>"$TF_EDGE_CASE/repo/.gitignore"
+# Multi-step ci.yml with 26 then 22 under floor 24 (matches template's other jobs? wait: preserve via _skip_if_exists or no conflict!).
+cat >"$TF_EDGE_CASE/repo/.github/workflows/ci.yml" <<'EOF'
+name: CI
+on: [push]
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+EOF
+cat >"$TF_EDGE_CASE/repo/.github/workflows/folded-task.yml" <<'EOF'
+jobs:
+  verify:
+    steps:
+      - uses: arduino/setup-task@v2
+        with:
+          version: >-
+            3.40.0
+EOF
+cat >"$TF_EDGE_CASE/repo/.github/workflows/anchored-task.yml" <<'EOF'
+jobs:
+  verify:
+    steps:
+      - uses: arduino/setup-task@v2
+        with:
+          version: &tv 3.40.0
+EOF
+cat >"$TF_EDGE_CASE/repo/.github/workflows/aliased-task.yml" <<'EOF'
+jobs:
+  verify:
+    steps:
+      - uses: arduino/setup-task@v2
+        with:
+          version: *tv
+EOF
+cat >"$TF_EDGE_CASE/repo/engines.json" <<'EOF'
+{
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
+EOF
+git_commit_all "$TF_EDGE_CASE/repo" "edge fixtures before discover"
+tf_prepare_discover "$TF_EDGE_CASE" "$TF_EDGE_ORIGIN" "$TF_EDGE_CASE/repo" v3.1.0 >/dev/null
+tf_run "$TF_EDGE_CASE/home" "$TF_EDGE_ORIGIN" "$TF_EDGE_CASE/repo" "$GUARDED_UPDATE" rehearse >/dev/null
+tf_run "$TF_EDGE_CASE/home" "$TF_EDGE_ORIGIN" "$TF_EDGE_CASE/repo" "$GUARDED_UPDATE" present --confirm >/dev/null
+expect_ok "edge apply succeeds without touching gitignored, non-plain YAML, or unsupported json_pointer files" \
+    tf_run "$TF_EDGE_CASE/home" "$TF_EDGE_ORIGIN" "$TF_EDGE_CASE/repo" "$GUARDED_UPDATE" apply
+expect_ok "steps 26 and 22 under floor 24 updates only 22 to 24 and preserves 26" \
+    sh -c 'grep -qxF "          node-version: '\''26'\''" "$1/.github/workflows/ci.yml" &&
+        grep -qxF "          node-version: '\''24'\''" "$1/.github/workflows/ci.yml"' sh "$TF_EDGE_CASE/repo"
+expect_ok "applied report records old=22 and new=24 (never 26) for ci.yml" \
+    jq -e '.raised_pins | any(.path == ".github/workflows/ci.yml" and .old_value == "22" and .new_value == "24")' \
+    "$TF_EDGE_CASE/repo/.copier-guarded-update/toolchain-floors-applied.json" >/dev/null
+expect_ok "gitignored package.json stays untouched at pnpm@10.0.0" \
+    grep -qxF '  "packageManager": "pnpm@10.0.0"' "$TF_EDGE_CASE/repo/package.json"
+expect_ok "folded, anchored, and aliased YAML scalars stay untouched" \
+    sh -c 'grep -qxF "          version: >-" "$1/.github/workflows/folded-task.yml" &&
+        grep -qxF "          version: &tv 3.40.0" "$1/.github/workflows/anchored-task.yml" &&
+        grep -qxF "          version: *tv" "$1/.github/workflows/aliased-task.yml"' sh "$TF_EDGE_CASE/repo"
+expect_ok "non-/packageManager json_pointer pin stays untouched" \
+    grep -qxF '    "node": ">=20.0.0"' "$TF_EDGE_CASE/repo/engines.json"
+expect_ok "applied report records gitignored, non-plain YAML, and unsupported json_pointer pins as unverified" \
+    jq -e '(.unverified_pins | any(.path == "package.json" and (.reason | test("ignored")))) and
+        (.unverified_pins | any(.path == ".github/workflows/folded-task.yml")) and
+        (.unverified_pins | any(.path == ".github/workflows/anchored-task.yml")) and
+        (.unverified_pins | any(.path == ".github/workflows/aliased-task.yml")) and
+        (.unverified_pins | any(.path == "engines.json"))' \
+    "$TF_EDGE_CASE/repo/.copier-guarded-update/toolchain-floors-applied.json" >/dev/null
+expect_ok "finding 11: every mktemp template in guarded-update.sh ends in XXXXXX" \
+    python3 -c 'import re, sys; text = open(sys.argv[1]).read(); bad = [m.group(1) for m in re.finditer(r"mktemp(?:\s+-[A-Za-z]+)*(?:\s+-t)?\s+(\"[^\"]+\"|'\''[^'\'']+'\''|[^\s)]+)", text) if "XXXXXX" in m.group(1) and not re.search(r"XXXXXX[\"'\'']?$", m.group(1))]; sys.exit(1 if bad else 0)' \
+    "$GUARDED_UPDATE"
 
 # ── the assertion inventory ───────────────────────────────────────────
 # Every assertion over the update procedure that existed when this asset was

@@ -29,22 +29,38 @@ commit; re-adopt from the canonical GitHub URL at a reviewed released ref.
 `apply` first rechecks every frozen binding — the starting HEAD and checkout,
 the canonical answers, the target commit, the guarded template and cache, the
 reviewed data's object ID, the ignored-path backup and its object IDs, and a
-clean worktree — and that no ignored managed path changed or appeared since
-preparation. It refuses a state directory whose apply already started, then
-runs the confirmation `--check` and the real trusted update (the template's
-`_tasks` included), followed by raising any toolchain pins whose discovered
-status is `below` (`--pretend` prints planned floor raises without modifying
-files). Only `below` pins change (`at`, `above`, and `unrecognized` pins stay
-untouched): `packageManager` is updated to `pnpm@<minimum>.0.0` without
-re-serializing `package.json`, template-owned `step` and `ancestor` pins take
-their new values from the converged target render (falling back to the declared
-`minimum` when omitted for `major`/`version`, and failing when an `ancestor` pin
-is omitted or two matching steps disagree), and every write is verified on disk
-before marking `apply` complete. Approving this command at the prompt is
-approving that trusted run (see the preflight's permission note):
+clean worktree — and verifies that no ignored managed path changed or appeared
+since preparation, plus every toolchain-floor prerequisite (`node` in `PATH`,
+converged `$TARGET_DISCOVERY`, and a readable declaration state) **before**
+writing `apply-phase=applying` or starting Copier. It refuses a state directory
+whose apply already started, then runs the confirmation `--check` and the real
+trusted update (the template's `_tasks` included). Once Copier returns 0,
+`apply` writes `apply-phase=applied` and `floors-phase=pending`:
+
+- If Copier left conflicts (unmerged index entries, `.rej` files, or inline
+  conflict markers), `apply` exits 0 after printing
+  `assets/guarded-update.sh apply-floors`; resolve conflicts in place, run
+  `reconcile`, and run `assets/guarded-update.sh apply-floors` (rerunnable
+  until clean, refusing while any pin file still holds conflict markers).
+- Otherwise `apply` runs the floor step directly (`--pretend` prints planned
+  raises without modifying files). Any floor error after Copier returns leaves
+  `apply-phase=applied` and `floors-phase=pending` so `apply-floors` can recover
+  without rollback. Only writable `below` pins change: `/packageManager` (`compare: major`) updates to
+  `pnpm@<minimum>.0.0` without re-serializing `package.json`; other `json_pointer`
+  pins are never written and are recorded as `unverified`. Template-owned `step`
+  pins require single-line plain or quoted YAML scalars and take their new values
+  from the converged target render (falling back to `minimum` when omitted for
+  `major`/`version`); folded/literal/anchored/aliased/tagged YAML scalars remain
+  untouched as `unverified`. `ancestor` (`Dockerfile` `FROM`) updates replace only
+  the image reference, preserving `--platform`, `AS` stage aliases, and trailing
+  comments. `git`-ignored pin files are never edited (since rollback cannot
+  restore them) and are recorded as `unverified`. Every write is verified on disk
+  before marking `floors-phase=applied`. Approving `apply` at the prompt is
+  approving that trusted run (see the preflight's permission note):
 
 ```bash
 assets/guarded-update.sh apply
+assets/guarded-update.sh apply-floors   # run after conflict/floor recovery if pending
 ```
 
 The preview and the real invocation pass the same frozen reviewed-data file
@@ -111,9 +127,11 @@ It needs no cleanup on the rollback path — rollback re-runs §1, which
 regenerates the report from scratch.
 
 Copier can return success while leaving merge conflicts. Reconcile those as
-described in §3 before promotion. Then prove that the canonical answers record
+described in §3 and run `assets/guarded-update.sh apply-floors` if floor
+application remained `pending`. Then prove that the canonical answers record
 the applied target and promote its lineage to the canonical URL plus full target
-commit. **Source the asset's loader in your own shell before running `promote`.**
+commit (promotion refuses while `floors-phase` is still `pending`, naming
+`assets/guarded-update.sh apply-floors`). **Source the asset's loader in your own shell before running `promote`.**
 `promote` atomically persists the applied toolchain-floors report to
 `guarded-update-floors/<branch>` in the git directory and removes the guarded
 state directory, so `load` cannot restore the frozen values afterwards, and the
