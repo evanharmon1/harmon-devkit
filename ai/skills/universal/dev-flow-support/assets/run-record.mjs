@@ -940,6 +940,10 @@ function preCycleRemediationRecord(record, stage, args, remediation, context) {
   if (Number.isNaN(integrationEnteredAt)) {
     throw new Refusal('pre-cycle remediation requires a readable entered_at on the applicable integration entry')
   }
+  const chronologyValid = (srcCreated, srcUpdated, verCreated, verUpdated) =>
+    integrationEnteredAt <= Date.parse(srcCreated) && integrationEnteredAt <= Date.parse(verCreated) &&
+    Date.parse(srcCreated) <= Date.parse(srcUpdated) && Date.parse(verCreated) <= Date.parse(verUpdated) &&
+    Date.parse(srcUpdated) <= Date.parse(verUpdated) && Date.parse(verUpdated) <= Date.parse(args.at)
   const sourceCreatedAt = timestamp('pre-cycle-source-created-at')
   const sourceUpdatedAt = timestamp('pre-cycle-source-updated-at')
   const verifiedAt = timestamp('pre-cycle-verification-created-at')
@@ -947,9 +951,7 @@ function preCycleRemediationRecord(record, stage, args, remediation, context) {
   // Bounding source.created_at and verification.created_at to >= integrationEnteredAt
   // also bounds source.updated_at and verification.updated_at because
   // sourceCreatedAt <= sourceUpdatedAt and verifiedAt <= verifiedUpdatedAt are enforced below.
-  if (!(integrationEnteredAt <= Date.parse(sourceCreatedAt) && integrationEnteredAt <= Date.parse(verifiedAt) &&
-      Date.parse(sourceCreatedAt) <= Date.parse(sourceUpdatedAt) && Date.parse(verifiedAt) <= Date.parse(verifiedUpdatedAt) &&
-      Date.parse(sourceUpdatedAt) <= Date.parse(verifiedUpdatedAt) && Date.parse(verifiedUpdatedAt) <= Date.parse(args.at))) {
+  if (!chronologyValid(sourceCreatedAt, sourceUpdatedAt, verifiedAt, verifiedUpdatedAt)) {
     throw new Refusal('pre-cycle source revision, verification, and remediation entry must be chronologically ordered and not precede the applicable integration entry')
   }
   const sourceHead = sha('pre-cycle-source-head')
@@ -1021,10 +1023,11 @@ function preCycleRemediationRecord(record, stage, args, remediation, context) {
       const sha40 = (value) => typeof value === 'string' && /^[0-9a-f]{40}$/.test(value)
       const bodyDigest = (value) => typeof value === 'string' && /^sha256:[0-9a-f]{64}$/.test(value)
       if (!id(source.comment_id) || !id(source.author_actor_id) || !sane(source.created_at) || !sane(source.updated_at) || !sha40(source.head) || !bodyDigest(source.body_digest) ||
-          !id(verification.reply_id) || !id(verification.author_actor_id) || !sane(verification.created_at) || !sane(verification.updated_at) || !bodyDigest(verification.body_digest) || source.head === verification.head ||
-          !(Date.parse(source.created_at) <= Date.parse(source.updated_at) && Date.parse(verification.created_at) <= Date.parse(verification.updated_at) &&
-            Date.parse(source.updated_at) <= Date.parse(verification.updated_at) && Date.parse(verification.updated_at) <= Date.parse(args.at))) {
+          !id(verification.reply_id) || !id(verification.author_actor_id) || !sane(verification.created_at) || !sane(verification.updated_at) || !bodyDigest(verification.body_digest) || source.head === verification.head) {
         throw new UsageError('--pre-cycle-batch has invalid finding evidence timestamps or identities')
+      }
+      if (!chronologyValid(source.created_at, source.updated_at, verification.created_at, verification.updated_at)) {
+        throw new Refusal('--pre-cycle-batch source revision, verification, and remediation entry must be chronologically ordered and not precede the applicable integration entry')
       }
       if (prior.some((item) => item.finding_id === candidate.finding_id) || findings.some((item) => item.finding_id === candidate.finding_id)) throw new Refusal(`pre-cycle finding ${candidate.finding_id} is already retained`)
       const previous = findings.at(-1)

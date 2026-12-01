@@ -2030,6 +2030,40 @@ const resC = await integrationExitForRunDir(copyC, { integrationCap: 5 });
 assert.equal(resC.outcome, "continue", "case C: later integration entry does not invalidate earlier admission");
 JS
 pass "run-pre-cycle-entry proves writer boundary acceptance and reader selection between integration entries"
+
+for batch_case in \
+    "batch member source 1s before entry|2026-10-01T00:04:59Z|2026-10-01T00:05:10Z" \
+    "batch member verification 1s before entry|2026-10-01T00:05:00Z|2026-10-01T00:04:59Z"; do
+    IFS='|' read -r batch_label b_src b_ver <<<"$batch_case"
+    batch_file="$tmp/pre-cycle-batch-bound.json"
+    jq -n --arg src_head "$pre_cycle_source" --arg ver_head "$pre_cycle_fixed" \
+        --arg src_digest "$pre_cycle_source_digest" --arg ver_digest "$pre_cycle_reply_digest" \
+        --arg src_ts "$b_src" --arg ver_ts "$b_ver" \
+        '[{finding_id:"pre-cycle-coderabbit-4483086824",original_priority:"P1",adjudicated_priority:"P1",
+           source:{head:$src_head,comment_id:4483086824,author_actor_id:136622811,created_at:$src_ts,updated_at:$src_ts,body_digest:$src_digest},
+           verification:{head:$ver_head,reply_id:4483086901,author_actor_id:136622811,created_at:$ver_ts,updated_at:"2026-10-01T00:05:15Z",body_digest:$ver_digest}}]' >"$batch_file"
+    expect_refused "pre-cycle writer rejects $batch_label" \
+        "applicable integration entry" \
+        pre_entry_write transition --stage integration --exit fixed --at 2026-10-01T00:05:30Z \
+        --remediation-head "$pre_cycle_fixed" --remediation-findings "" \
+        --pre-cycle-finding-id pre-cycle-coderabbit-4483086825 \
+        --pre-cycle-original-priority P1 \
+        --pre-cycle-adjudicated-priority P1 \
+        --pre-cycle-source-head "$pre_cycle_source" \
+        --pre-cycle-source-comment-id 4483086825 \
+        --pre-cycle-source-actor-id 136622811 \
+        --pre-cycle-source-created-at 2026-10-01T00:05:00Z \
+        --pre-cycle-source-updated-at 2026-10-01T00:05:00Z \
+        --pre-cycle-source-digest "$pre_cycle_source_digest" \
+        --pre-cycle-verification-head "$pre_cycle_fixed" \
+        --pre-cycle-verification-reply-id 4483086902 \
+        --pre-cycle-verification-actor-id 136622811 \
+        --pre-cycle-verification-created-at 2026-10-01T00:05:10Z \
+        --pre-cycle-verification-updated-at 2026-10-01T00:05:10Z \
+        --pre-cycle-verification-digest "$pre_cycle_reply_digest" \
+        --pre-cycle-batch "$batch_file"
+done
+pass "pre-cycle writer rejects batch members predating the applicable integration entry"
 # The fixture GH endpoint supplies the trusted registry at the retained base;
 # that base itself must be on the reviewed branch so the real carry proof can
 # derive both canonical three-dot identities from one local graph.
