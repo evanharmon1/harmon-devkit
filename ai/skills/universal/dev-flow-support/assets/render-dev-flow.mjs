@@ -11,6 +11,7 @@
 //   render-dev-flow.mjs <projection> --record <dir> [options]
 //   render-dev-flow.mjs publish --record <dir> --repo <owner/repo> --pr <n>
 //                                --head <sha> --sections <a,b,...> [options]
+//   render-dev-flow.mjs check-pr-body [--file <path>]
 //
 // Projections:
 //   deferred-findings     Markdown task list of every `defer`-dispositioned
@@ -166,7 +167,8 @@ function usage() {
       '> --record <dir> [--out <file>] [--stage <s>] [--round <n>] ' +
       '[--verdict <file>] [--policy <file>] [--schemas-dir <dir>]\n' +
       '   or: render-dev-flow.mjs publish --record <dir> --repo <owner/repo> --pr <n> ' +
-      '--head <sha> --sections <a,b,...> [--reservation-id <hex>] [--max-retries <n>] [--schemas-dir <dir>]'
+      '--head <sha> --sections <a,b,...> [--reservation-id <hex>] [--max-retries <n>] [--schemas-dir <dir>]\n' +
+      '   or: render-dev-flow.mjs check-pr-body [--file <path>]'
   )
 }
 

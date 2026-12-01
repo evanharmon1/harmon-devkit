@@ -1751,13 +1751,22 @@ assert_rc 0
 } >"$rendered_pd"
 run check-pr-body --file "$rendered_pd"
 assert_rc 0
-if ! run check-pr-body <"$rendered_pd" >/dev/null 2>&1; then
-    fail "check-pr-body must accept valid policy-disclosure on stdin"
-fi
+run check-pr-body <"$rendered_pd"
+assert_rc 0
+run check-pr-body </dev/null
+assert_rc 1
+for valid_case in \
+    $'<!-- dev-flow:begin:policy-disclosure -->\nrigor: `thorough` (`operator`) → challenge ≤4, review ≤4, integration 5 (+2 exempt), remediation 5, min_rounds 1\n<!-- dev-flow:end:policy-disclosure -->\n'; do
+    valid_file="$test_tmp/valid-pr-body.md"
+    printf '%s' "$valid_case" >"$valid_file"
+    run check-pr-body --file "$valid_file"
+    assert_rc 0
+done
 for bad_case in \
     $'## Resolved policy\nHand-written prose.\n' \
-    $'<!-- dev-flow:begin:policy-disclosure -->\n<!-- dev-flow:begin:policy-disclosure -->\n<!-- dev-flow:end:policy-disclosure -->\n' \
+    $'<!-- dev-flow:begin:policy-disclosure -->\nrigor: `thorough` (`operator`) → challenge ≤4, review ≤4, integration 5, remediation 5, min_rounds 1\n<!-- dev-flow:end:policy-disclosure -->\n<!-- dev-flow:begin:policy-disclosure -->\nrigor: `thorough` (`operator`) → challenge ≤4, review ≤4, integration 5, remediation 5, min_rounds 1\n<!-- dev-flow:end:policy-disclosure -->\n' \
     $'<!-- dev-flow:begin:policy-disclosure -->\nrigor: `thorough` (`operator`) → challenge ≤4, review ≤4, integration 5, remediation 5, min_rounds 1\n' \
+    $'<!-- dev-flow:begin:policy-disclosure -->\nrigor: `thorough` (`operator`) → challenge ≤4, review ≤4, integration 5, remediation 5, min_rounds 1 trailing\n<!-- dev-flow:end:policy-disclosure -->\n' \
     $'<!-- dev-flow:begin:policy-disclosure -->\nnot a rigor line\n<!-- dev-flow:end:policy-disclosure -->\n'; do
     bad_file="$test_tmp/bad-pr-body.md"
     printf '%s' "$bad_case" >"$bad_file"

@@ -3859,9 +3859,40 @@ fs.writeFileSync(prPath, JSON.stringify(pr, null, 2));
 ' "$d/pr.json" "$rendered_pd"
 GH_LOG="$d/gh-rendered-pd.log" GH_PR_JSON="$d/pr.json" GH_COMMENTS_DIR="$d/comments" GH_USER_ID="$ACTOR" \
     run_report "$d" --repo o/r --pr "$PR" --stats-script "$d/stats.mjs" --json
-[ "$RC" -eq 0 ] && ! contains "$OUT" 'Caps unknown' && contains "$OUT" '"cap": 4' &&
+[ "$RC" -eq 0 ] && ! contains "$OUT" 'Caps unknown' && jq -e 'any(.. | objects; .stage? == "challenge" and .cap == 4)' <<<"$OUT" >/dev/null &&
     ok 'rendered policy-disclosure from render-dev-flow.mjs reports caps without Caps unknown' ||
     bad "rendered policy-disclosure failed in retro-run-report: $RC $OUT $ERR"
+
+# Shared agreement table: check-pr-body and retro-run-report agree on every PR body case.
+for case_spec in \
+    $'valid|0|<!-- dev-flow:begin:policy-disclosure -->\nrigor: `thorough` (`operator`) → challenge ≤4, review ≤4, integration 5, remediation 5, min_rounds 1\n<!-- dev-flow:end:policy-disclosure -->\n' \
+    $'exempt|0|<!-- dev-flow:begin:policy-disclosure -->\nrigor: `thorough` (`operator`) → challenge ≤4, review ≤4, integration 5 (+2 exempt), remediation 5, min_rounds 1\n<!-- dev-flow:end:policy-disclosure -->\n' \
+    $'dup|1|<!-- dev-flow:begin:policy-disclosure -->\nrigor: `thorough` (`operator`) → challenge ≤4, review ≤4, integration 5, remediation 5, min_rounds 1\n<!-- dev-flow:end:policy-disclosure -->\n<!-- dev-flow:begin:policy-disclosure -->\nrigor: `thorough` (`operator`) → challenge ≤4, review ≤4, integration 5, remediation 5, min_rounds 1\n<!-- dev-flow:end:policy-disclosure -->\n' \
+    $'unclosed|1|<!-- dev-flow:begin:policy-disclosure -->\nrigor: `thorough` (`operator`) → challenge ≤4, review ≤4, integration 5, remediation 5, min_rounds 1\n' \
+    $'trailing|1|<!-- dev-flow:begin:policy-disclosure -->\nrigor: `thorough` (`operator`) → challenge ≤4, review ≤4, integration 5, remediation 5, min_rounds 1 trailing\n<!-- dev-flow:end:policy-disclosure -->\n'; do
+    case_name="${case_spec%%|*}"
+    rest="${case_spec#*|}"
+    want_rc="${rest%%|*}"
+    body_text="${rest#*|}"
+    node -e '
+const fs = require("fs");
+const pr = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+pr.body = process.argv[2];
+fs.writeFileSync(process.argv[1], JSON.stringify(pr, null, 2));
+' "$d/pr.json" "$body_text"
+    set +e
+    printf '%s' "$body_text" | node "$render_script" check-pr-body >/dev/null 2>&1
+    chk_rc=$?
+    set -e
+    [ "$chk_rc" -eq "$want_rc" ] && ok "check-pr-body agreement ($case_name)" || bad "check-pr-body agreement ($case_name): got $chk_rc, want $want_rc"
+    GH_LOG="$d/gh-agree-$case_name.log" GH_PR_JSON="$d/pr.json" GH_COMMENTS_DIR="$d/comments" GH_USER_ID="$ACTOR" \
+        run_report "$d" --repo o/r --pr "$PR" --stats-script "$d/stats.mjs" --json
+    if [ "$want_rc" -eq 0 ]; then
+        jq -e 'any(.. | objects; .stage? == "challenge" and .cap == 4)' <<<"$OUT" >/dev/null && ok "retro agreement ($case_name)" || bad "retro agreement ($case_name) expected cap=4"
+    else
+        jq -e 'any(.. | objects; .stage? == "challenge" and .cap == null)' <<<"$OUT" >/dev/null && ok "retro agreement ($case_name)" || bad "retro agreement ($case_name) expected cap=null"
+    fi
+done
 
 echo "retro-run-report: $pass passed, $fail failed, $skip skipped"
 [ "$fail" -eq 0 ]

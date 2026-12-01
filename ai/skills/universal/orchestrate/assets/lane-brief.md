@@ -347,7 +347,9 @@ and qualifying rounds.
 This section is the lane's integration handoff contract with the supervising
 orchestrator. The lane may gather and report integration evidence requested by
 the brief, but it never adjudicates integration findings, edits the PR body,
-replies to review threads, or promotes the PR. Those actions and the readiness
+replies to review threads, or promotes the PR, and never edits the PR body
+after the draft handoff (the one exception is publishing `policy-disclosure` and
+`deferred-findings` at PR open). Those actions and the readiness
 decision remain orchestrator-owned under `AGENTS.md` § Who decides, and what
 is delegated. Confidence-stage findings use the decision handshake above. When
 the maintainer tells a lane to drive its own integration, follow `integrate/SKILL.md` §2's rule
@@ -374,7 +376,7 @@ never invokes this command; promotion remains orchestrator-owned.
 ## Resolved policy
 
 Publish the `policy-disclosure` and `deferred-findings` sections into the PR
-body with `render-dev-flow.sh publish --sections policy-disclosure,deferred-findings`
+body with `<support-dir>/render-dev-flow.sh publish --record {{record-directory}} --repo <owner/repo> --pr <n> --head <sha> --sections policy-disclosure,deferred-findings`
 — never copy the disclosure block by hand or write a second hand-made policy
 section (disclosure lines not part of the rendered block, such as rulings and
 operator pins, may still be written as prose outside the markers). Use
@@ -394,13 +396,16 @@ ledger denominators. Stop at **{{deadline}}** with a blocker report.
 - State every numbered orchestrator ruling and include the citation map that
   reconciles the brief with `AGENTS.md` § Readiness gate, § "Loop cap and
   exit", and § Stage Ledger.
-- Include `## Deferred findings`, the policy disclosure, actual verification,
-  and any approved environmental-exception line. Sweep the complete sidecar
-  directory before publishing.
+- Include actual verification and any approved environmental-exception line.
+  Sweep the complete sidecar directory before publishing; any deferred note
+  that the run record does not hold goes under `## Unrecorded deferred findings`
+  as unchecked task-list items and is reported to the orchestrator (never write
+  a second hand-written `## Deferred findings` section).
 - Open with `gh pr create --draft`, then require `isDraft == true` on the exact
   pushed `headRefOid`. Publish `policy-disclosure` and `deferred-findings` with
-  `render-dev-flow.sh publish --sections policy-disclosure,deferred-findings`,
-  read the live PR body back, and run `render-dev-flow.sh check-pr-body` on it;
+  `<support-dir>/render-dev-flow.sh publish --record {{record-directory}} --repo <owner/repo> --pr <n> --head <sha> --sections policy-disclosure,deferred-findings`,
+  then pipe the live PR body into `check-pr-body`:
+  `gh pr view <n> --repo <owner/repo> --json body -q .body | <support-dir>/render-dev-flow.sh check-pr-body`;
   a failed check means the step is incomplete — stop and report it. Record the
   draft handoff in `{{report-path}}`; the orchestrator owns integration
   adjudication and promotion. Never merge.
