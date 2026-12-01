@@ -32,8 +32,16 @@ reviewed data's object ID, the ignored-path backup and its object IDs, and a
 clean worktree — and that no ignored managed path changed or appeared since
 preparation. It refuses a state directory whose apply already started, then
 runs the confirmation `--check` and the real trusted update (the template's
-`_tasks` included). Approving this command at the prompt is approving that
-trusted run (see the preflight's permission note):
+`_tasks` included), followed by raising any toolchain pins whose discovered
+status is `below` (`--pretend` prints planned floor raises without modifying
+files). Only `below` pins change (`at`, `above`, and `unrecognized` pins stay
+untouched): `packageManager` is updated to `pnpm@<minimum>.0.0` without
+re-serializing `package.json`, template-owned `step` and `ancestor` pins take
+their new values from the converged target render (falling back to the declared
+`minimum` when omitted for `major`/`version`, and failing when an `ancestor` pin
+is omitted or two matching steps disagree), and every write is verified on disk
+before marking `apply` complete. Approving this command at the prompt is
+approving that trusted run (see the preflight's permission note):
 
 ```bash
 assets/guarded-update.sh apply
@@ -106,9 +114,11 @@ Copier can return success while leaving merge conflicts. Reconcile those as
 described in §3 before promotion. Then prove that the canonical answers record
 the applied target and promote its lineage to the canonical URL plus full target
 commit. **Source the asset's loader in your own shell before running `promote`.**
-`promote` removes the guarded state directory, so `load` cannot restore the
-frozen values afterwards, and the audits below and §5's hand-off still need
-`$HARMON_INIT_COMMIT`, `$GUARDED_TEMPLATE` and `run_guarded_copier`:
+`promote` atomically persists the applied toolchain-floors report to
+`guarded-update-floors/<branch>` in the git directory and removes the guarded
+state directory, so `load` cannot restore the frozen values afterwards, and the
+audits below and §5's hand-off still need `$HARMON_INIT_COMMIT`,
+`$GUARDED_TEMPLATE`, `guarded-update-floors/<branch>`, and `run_guarded_copier`:
 
 ```bash
 . assets/guarded-update.sh load

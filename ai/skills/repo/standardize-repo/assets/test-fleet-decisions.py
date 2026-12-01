@@ -652,16 +652,19 @@ class ReviewScopeTest(unittest.TestCase):
         return self.git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
                         '-c', 'commit.gpgsign=false', 'commit-tree', tree, '-m', 'Release carrier')
 
-    def run_renderer(self, commit, *, env=None):
-        return subprocess.run(
-            ['python3', str(ASSETS / 'fleet-decisions.py'), '--render-review-scope', str(self.template),
-             '--template-commit', commit, '--release', self.release, '--repository', self.repository],
-            capture_output=True, text=True, env=env,
-        )
+    def run_renderer(self, commit, *, env=None, floors_report=None):
+        cmd = ['python3', str(ASSETS / 'fleet-decisions.py'), '--render-review-scope', str(self.template),
+               '--template-commit', commit, '--release', self.release, '--repository', self.repository]
+        if floors_report is not None:
+            cmd.extend(['--floors-report', str(floors_report)])
+        return subprocess.run(cmd, capture_output=True, text=True, env=env)
 
-    def expected_scope(self, profile):
-        return ('## Review scope\n\nApply the `standardize` profile '
+    def expected_scope(self, profile, floors_section=None):
+        base = ('## Review scope\n\nApply the `standardize` profile '
                 f'for harmon-init `{self.release}` in `{self.repository}`.\n\n{profile}\n')
+        if floors_section is not None:
+            return f'{base}\n{floors_section}\n'
+        return base
 
     def test_review_scope_cli_requires_paired_options(self):
         for args, diagnostic in (
@@ -669,6 +672,8 @@ class ReviewScopeTest(unittest.TestCase):
              '--render-review-scope needs --release, --repository and --template-commit '
              'without a decisions file or lane requirements'),
             (['--template-commit', 'f' * 40], '--template-commit requires --render-review-scope'),
+            (['--floors-report', str(self.root / 'floors.json')],
+             '--floors-report requires --render-review-scope'),
         ):
             with self.subTest(args=args):
                 result = subprocess.run(['python3', str(ASSETS / 'fleet-decisions.py'), *args],
@@ -728,6 +733,113 @@ class ReviewScopeTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, self.expected_scope(self.profile))
 
+    def test_render_review_scope_with_floors_report(self):
+        commit = self.pin_carrier(f'## Standardize profile\n\n{self.profile}\n\n{self.end_marker}\n')
+        cases = [
+            (
+                'raised_pins_and_pinless',
+                {
+                    'schema_version': 1,
+                    'status': 'ok',
+                    'target_commit': commit,
+                    'baseline_commit': '0' * 40,
+                    'raised_pins': [
+                        {
+                            'tool': 'pnpm',
+                            'path': 'package.json',
+                            'old_value': 'pnpm@10.30.3',
+                            'new_value': 'pnpm@11.0.0',
+                        },
+                        {
+                            'tool': 'node',
+                            'path': '.github/actions/setup/action.yml',
+                            'old_value': '20',
+                            'new_value': '24',
+                        },
+                    ],
+                    'pinless_floors': [
+                        {'tool': 'copier', 'old_value': '9.4.0', 'new_value': '9.8.0'},
+                    ],
+                },
+                (
+                    '### Toolchain floors\n\n'
+                    '| Tool | Path | Old value | New value |\n'
+                    '| --- | --- | --- | --- |\n'
+                    '| `pnpm` | `package.json` | `pnpm@10.30.3` | `pnpm@11.0.0` |\n'
+                    '| `node` | `.github/actions/setup/action.yml` | `20` | `24` |\n\n'
+                    'Pinless floor requirements: `copier` (`9.4.0` -> `9.8.0`).'
+                ),
+            ),
+            (
+                'none_raised',
+                {
+                    'schema_version': 1,
+                    'status': 'ok',
+                    'target_commit': commit,
+                    'baseline_commit': '0' * 40,
+                    'raised_pins': [],
+                    'pinless_floors': [],
+                },
+                '### Toolchain floors\n\nToolchain floors: none (no repository pins changed).',
+            ),
+            (
+                'none_raised_with_pinless',
+                {
+                    'schema_version': 1,
+                    'status': 'ok',
+                    'target_commit': commit,
+                    'baseline_commit': '0' * 40,
+                    'raised_pins': [],
+                    'pinless_floors': [
+                        {'tool': 'copier', 'old_value': '9.4.0', 'new_value': '9.8.0'},
+                    ],
+                },
+                (
+                    '### Toolchain floors\n\n'
+                    'Toolchain floors: none (no repository pins changed).\n\n'
+                    'Pinless floor requirements: `copier` (`9.4.0` -> `9.8.0`).'
+                ),
+            ),
+            (
+                'no_declaration',
+                {
+                    'schema_version': 1,
+                    'status': 'unknown',
+                    'reason': 'no declaration',
+                    'target_commit': commit,
+                    'baseline_commit': '0' * 40,
+                    'raised_pins': [],
+                    'pinless_floors': [],
+                },
+                (
+                    '### Toolchain floors\n\n'
+                    '`floors: unknown (no declaration)` — target release ships no `toolchain-floors.json`; '
+                    'no floor changes applied.'
+                ),
+            ),
+        ]
+        for name, payload, expected_floors in cases:
+            with self.subTest(case=name):
+                report_path = self.root / f'floors-{name}.json'
+                report_path.write_text(json.dumps(payload), encoding='utf-8')
+                result = self.run_renderer(commit, floors_report=report_path)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, self.expected_scope(self.profile, expected_floors))
+
+        for bad_name, write_fn, err_needle in (
+            ('missing', lambda p: None, 'floors report'),
+            ('invalid_json', lambda p: p.write_text('{bad', encoding='utf-8'), 'floors report'),
+            ('bad_status', lambda p: p.write_text(json.dumps({'schema_version': 1, 'status': 'bogus'}),
+                                                  encoding='utf-8'), 'floors report'),
+        ):
+            with self.subTest(bad=bad_name):
+                bad_path = self.root / f'floors-bad-{bad_name}.json'
+                write_fn(bad_path)
+                result = self.run_renderer(commit, floors_report=bad_path)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertEqual(result.stdout, '')
+                self.assertIn(err_needle, result.stderr)
+
     def test_dispatch_and_handoff_share_pinned_release_scope(self):
         commit = self.pin_carrier(f'## Standardize profile\n\n{self.profile}\n\n{self.end_marker}\n')
         different = f'## Standardize profile\n\nDifferent checkout scope.\n\n{self.end_marker}\n'
@@ -737,25 +849,48 @@ class ReviewScopeTest(unittest.TestCase):
                    template_checkout=str(self.template), template_commit=commit, target_checkout=str(target))
         references = ASSETS.parent / 'references'
         outputs = {}
+        expected_floors = '### Toolchain floors\n\nToolchain floors: none (no repository pins changed).'
         for reference, cwd in (('fleet-decisions.md', self.root), ('mode-update-handoff.md', target)):
             with self.subTest(reference=reference):
                 if cwd == target:
                     branch_carrier = target / 'docs' / 'review-guidelines.md'
                     branch_carrier.parent.mkdir(parents=True)
                     branch_carrier.write_text(different, encoding='utf-8')
+                    subprocess.run(['git', 'init', '-q', '-b', 'main', str(target)], check=True)
+                    floors_file = target / '.git' / 'guarded-update-floors' / 'main'
+                    floors_file.parent.mkdir(parents=True, exist_ok=True)
+                    floors_file.write_text(json.dumps({
+                        'schema_version': 1,
+                        'status': 'ok',
+                        'target_commit': commit,
+                        'baseline_commit': '0' * 40,
+                        'raised_pins': [],
+                        'pinless_floors': [],
+                    }), encoding='utf-8')
                 blocks = re.findall(r'^```sh\n(.*?)^```$', (references / reference).read_text(), re.M | re.S)
                 commands = [block for block in blocks if '--render-review-scope' in block]
                 self.assertEqual(len(commands), 1)
                 result = subprocess.run(['sh', '-ec', commands[0]], cwd=cwd, env=env,
                                         capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(result.stdout, self.expected_scope(self.profile))
+                if reference == 'mode-update-handoff.md':
+                    self.assertEqual(result.stdout, self.expected_scope(self.profile, expected_floors))
+                else:
+                    self.assertEqual(result.stdout, self.expected_scope(self.profile))
                 outputs[reference] = result.stdout
         brief = (ASSETS / 'fleet-lane-brief.md').read_text()
         before, slot, after = brief.partition('{{review-scope}}')
         self.assertEqual(slot, '{{review-scope}}')
         filled = brief.replace(slot, outputs['fleet-decisions.md'], 1)
-        self.assertEqual(filled, before + outputs['mode-update-handoff.md'] + after)
+        self.assertEqual(filled, before + self.expected_scope(self.profile) + after)
+        handoff_cmd = [block for block in re.findall(
+            r'^```sh\n(.*?)^```$', (references / 'mode-update-handoff.md').read_text(), re.M | re.S)
+            if '--render-review-scope' in block][0]
+        (target / '.git' / 'guarded-update-floors' / 'main').unlink()
+        missing = subprocess.run(['sh', '-ec', handoff_cmd], cwd=target, env=env,
+                                 capture_output=True, text=True)
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertEqual(missing.stdout, '')
 
 
 class BriefContractTest(unittest.TestCase):

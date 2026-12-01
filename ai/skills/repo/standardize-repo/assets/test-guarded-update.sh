@@ -3811,6 +3811,917 @@ expect_ok "promoted full-hash answers replace the staged tag lineage" \
     "$GU_TARGET" "$GU_TARGET_COMMIT"
 chmod -R u+w "$GU_SNAPSHOT"
 
+# ── declared toolchain floors (#2049) ──────────────────────────────────
+# Table-driven offline fixtures covering discover, when-gate Copier probing,
+# schema v1/v2 + unknown rejection, pin classification (below/at/above/absent/
+# unrecognized/pinless), apply diff isolation, Renovate/lockfile invariance,
+# post-write verification, and branch-keyed floors report persistence.
+TF="$TMPROOT/toolchain-floors"
+mkdir -p "$TF/tmp"
+
+tf_make_template() { # tf_make_template <origin-dir>
+    local origin="$1"
+    mkdir -p "$origin/template/.github/actions/setup" \
+        "$origin/template/.github/workflows" \
+        "$origin/template/[% if devcontainer %].devcontainer[% endif %]"
+    cat >"$origin/copier.yml" <<'EOF'
+_subdirectory: template
+_envops:
+  block_start_string: "[%"
+  block_end_string: "%]"
+  variable_start_string: "[["
+  variable_end_string: "]]"
+  comment_start_string: "[#"
+  comment_end_string: "#]"
+_templates_suffix: .jinja
+project_type:
+  type: str
+  choices: [general, web-app]
+  default: general
+devcontainer:
+  type: bool
+  default: true
+enable_extra:
+  type: bool
+  default: false
+skipped_true:
+  type: bool
+  default: true
+  when: "[[ enable_extra ]]"
+use_node:
+  type: bool
+  default: "[[ project_type in ['web-astro', 'web-app'] ]]"
+  when: false
+use_foreman:
+  type: bool
+  default: false
+use_codex_review:
+  type: bool
+  default: false
+use_codex_cloud_review:
+  type: bool
+  default: false
+  when: "[[ use_codex_review ]]"
+use_skills_sync:
+  type: bool
+  default: false
+use_coderabbit:
+  type: bool
+  default: false
+use_codeql:
+  type: bool
+  default: false
+codeql_languages:
+  type: str
+  multiselect: true
+  choices: [javascript-typescript, python]
+  default: []
+EOF
+    printf '%s\n' '[[ _copier_answers|to_nice_yaml -]]' \
+        >"$origin/template/.copier-answers.yml.jinja"
+    cat >"$origin/template/.github/actions/setup/action.yml.jinja" <<'EOF'
+name: Setup
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '20'
+    - uses: arduino/setup-task@v2
+      with:
+        version: 3.50.0
+EOF
+    cat >"$origin/template/.github/workflows/ci.yml.jinja" <<'EOF'
+name: CI
+on: [push]
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+EOF
+    cat >"$origin/template/[% if devcontainer %].devcontainer[% endif %]/Dockerfile" <<'EOF'
+FROM ghcr.io/evanharmon1/harmon-devcontainer:sha-1111111111111111111111111111111111111111@sha256:1111111111111111111111111111111111111111111111111111111111111111
+EOF
+    git_init "$origin"
+    git_commit_all "$origin" "v3 boundary"
+    git -C "$origin" tag v3.0.0
+}
+
+tf_write_repo() { # tf_write_repo <repo-dir> <baseline-commit> <project_type> <devcontainer> <node_setup> <node_ci> <task_ver> <pkg_mgr> <docker_sha>
+    local dir="$1" base="$2" ptype="$3" devc="$4" n_setup="$5" n_ci="$6" t_ver="$7" pkg="$8" d_sha="$9"
+    rm -rf "$dir"
+    mkdir -p "$dir/.github/actions/setup" "$dir/.github/workflows" "$dir/.devcontainer"
+    cat >"$dir/.copier-answers.yml" <<EOF
+_commit: $base
+_src_path: https://github.com/evanharmon1/harmon-init
+codeql_languages: []
+devcontainer: $devc
+enable_extra: false
+project_type: $ptype
+use_codeql: false
+use_coderabbit: false
+use_codex_review: false
+use_foreman: false
+use_skills_sync: false
+EOF
+    cat >"$dir/.github/actions/setup/action.yml" <<EOF
+name: Setup
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v4
+      with:
+        node-version: $n_setup
+    - uses: arduino/setup-task@v2
+      with:
+        version: $t_ver
+EOF
+    cat >"$dir/.github/workflows/ci.yml" <<EOF
+name: CI
+on: [push]
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: $n_ci
+EOF
+    cat >"$dir/.devcontainer/Dockerfile" <<EOF
+FROM ghcr.io/evanharmon1/harmon-devcontainer:sha-${d_sha}@sha256:1111111111111111111111111111111111111111111111111111111111111111
+EOF
+    cat >"$dir/package.json" <<EOF
+{
+  "name": "fixture",
+  "private": true,
+  "packageManager": "$pkg"
+}
+EOF
+    git_init "$dir"
+    git_commit_all "$dir" "baseline repo"
+}
+
+tf_run() { # tf_run <home-dir> <origin-dir> <repo-dir> <args...>
+    local home_dir="$1" origin="$2" repo_dir="$3"
+    shift 3
+    (cd "$repo_dir" && env HOME="$home_dir" TMPDIR="$TF/tmp" \
+        GIT_CONFIG_COUNT=2 \
+        "GIT_CONFIG_KEY_0=url.$origin.insteadOf" \
+        "GIT_CONFIG_VALUE_0=https://github.com/evanharmon1/harmon-init.git" \
+        "GIT_CONFIG_KEY_1=url.$origin.insteadOf" \
+        "GIT_CONFIG_VALUE_1=https://github.com/evanharmon1/harmon-init" \
+        "$@")
+}
+
+tf_prepare_discover() { # tf_prepare_discover <case-dir> <origin-dir> <repo-dir> <tag>
+    local cdir="$1" origin="$2" repo_dir="$3" tag="$4"
+    mkdir -p "$cdir/home/git"
+    rm -rf "$cdir/home/git/harmon-init"
+    git clone -q "$origin" "$cdir/home/git/harmon-init"
+    tf_run "$cdir/home" "$origin" "$repo_dir" env HARMON_INIT_REF="$tag" "$GUARDED_UPDATE" prepare >/dev/null
+    chmod go-w "$repo_dir/.copier-guarded-update"
+    # First discover seeds reviewed-data.yml and exits 1; second discover converges.
+    tf_run "$cdir/home" "$origin" "$repo_dir" "$GUARDED_UPDATE" discover >"$cdir/discover.seed.out" 2>"$cdir/discover.seed.err" || true
+    tf_run "$cdir/home" "$origin" "$repo_dir" "$GUARDED_UPDATE" discover >"$cdir/discover.out" 2>"$cdir/discover.err" || {
+        local rc=$?
+        cat "$cdir/discover.err" >&2
+        return "$rc"
+    }
+}
+
+# Build a template repo whose commit history supports ancestor comparisons.
+TF_ORIGIN="$TF/origin"
+tf_make_template "$TF_ORIGIN"
+TF_DEVCONTAINER_OLD="1111111111111111111111111111111111111111"
+TF_DEVCONTAINER_BASE="$(git -C "$TF_ORIGIN" rev-parse HEAD)"
+# Update template pins once at baseline without floors, and make a baseline commit.
+sed "s/__DEVCONTAINER_SHA__/$TF_DEVCONTAINER_BASE/g" >"$TF_ORIGIN/toolchain-floors.json" <<'EOF'
+{
+  "schema_version": 2,
+  "floors": [
+    {
+      "tool": "node",
+      "minimum": "20",
+      "compare": "major",
+      "pins": [
+        {
+          "path": ".github/actions/setup/action.yml",
+          "template_path": "template/.github/actions/setup/action.yml.jinja",
+          "step": { "action": "actions/setup-node", "input": "node-version" },
+          "pattern": "^[ ]*node-version:(?:[ \\t]+|[ \\t]*(?:#[^\\r\\n]*)?\\r?\\n[ ]+)(?=[\"']?(0|[1-9][0-9]*))([\"']?)(?:0|[1-9][0-9]*)(?:\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*))?\\2(?:[ \\t]+#[^\\r\\n]*)?[ \\t]*\\r?$"
+        },
+        {
+          "path": ".github/workflows/ci.yml",
+          "template_path": "template/.github/workflows/ci.yml.jinja",
+          "step": { "action": "actions/setup-node", "input": "node-version" },
+          "pattern": "^[ ]*node-version:(?:[ \\t]+|[ \\t]*(?:#[^\\r\\n]*)?\\r?\\n[ ]+)(?=[\"']?(0|[1-9][0-9]*))([\"']?)(?:0|[1-9][0-9]*)(?:\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*))?\\2(?:[ \\t]+#[^\\r\\n]*)?[ \\t]*\\r?$"
+        }
+      ]
+    },
+    {
+      "tool": "pnpm",
+      "minimum": "10",
+      "compare": "major",
+      "when": "use_node",
+      "pins": [
+        {
+          "path": "package.json",
+          "template_path": null,
+          "json_pointer": "/packageManager",
+          "pattern": "^pnpm@(0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:[-+].*)?$"
+        }
+      ]
+    },
+    {
+      "tool": "copier",
+      "minimum": "9.4.0",
+      "compare": "version",
+      "pins": []
+    },
+    {
+      "tool": "task",
+      "minimum": "3.50.0",
+      "compare": "version",
+      "pins": [
+        {
+          "path": ".github/actions/setup/action.yml",
+          "template_path": "template/.github/actions/setup/action.yml.jinja",
+          "step": { "action": "arduino/setup-task", "input": "version", "pattern_scope": "value" },
+          "pattern": "^([0-9]+\\.[0-9]+\\.[0-9]+)(?![\\s\\S])"
+        }
+      ]
+    },
+    {
+      "tool": "devcontainer-image",
+      "minimum": "__DEVCONTAINER_SHA__",
+      "compare": "ancestor",
+      "when": "devcontainer",
+      "pins": [
+        {
+          "path": ".devcontainer/Dockerfile",
+          "template_path": "template/[% if devcontainer %].devcontainer[% endif %]/Dockerfile",
+          "pattern": "^FROM ghcr\\.io/evanharmon1/harmon-devcontainer:sha-([0-9a-f]{40})@"
+        }
+      ]
+    }
+  ]
+}
+EOF
+git_commit_all "$TF_ORIGIN" "baseline with floors"
+TF_BASE_WITH_FLOORS="$(git -C "$TF_ORIGIN" rev-parse HEAD)"
+
+# Commit raising devcontainer ancestor floor + template pins + new skipped_true floor.
+cat >"$TF_ORIGIN/template/.github/actions/setup/action.yml.jinja" <<'EOF'
+name: Setup
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '24'
+    - uses: arduino/setup-task@v2
+      with:
+        version: 3.51.1
+EOF
+cat >"$TF_ORIGIN/template/.github/workflows/ci.yml.jinja" <<'EOF'
+name: CI
+on: [push]
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+EOF
+git_commit_all "$TF_ORIGIN" "intermediate template commit"
+TF_DEVCONTAINER_MID="$(git -C "$TF_ORIGIN" rev-parse HEAD)"
+cat >"$TF_ORIGIN/template/[% if devcontainer %].devcontainer[% endif %]/Dockerfile" <<EOF
+FROM ghcr.io/evanharmon1/harmon-devcontainer:sha-${TF_DEVCONTAINER_MID}@sha256:2222222222222222222222222222222222222222222222222222222222222222
+EOF
+# Also add an extra unchanged-floor target tag where only template pins moved (AC 5).
+git_commit_all "$TF_ORIGIN" "target pins updated without floors change"
+git -C "$TF_ORIGIN" tag v5.21.5
+TF_TARGET_SAME_FLOORS="$(git -C "$TF_ORIGIN" rev-parse HEAD)"
+
+# Now raise floors in toolchain-floors.json (node 24, pnpm 11, task 3.51.1, copier 9.8.0, devcontainer MID, extra skipped_true floor).
+sed "s/__DEVCONTAINER_SHA__/$TF_DEVCONTAINER_MID/g" >"$TF_ORIGIN/toolchain-floors.json" <<'EOF'
+{
+  "schema_version": 2,
+  "floors": [
+    {
+      "tool": "node",
+      "minimum": "24",
+      "compare": "major",
+      "pins": [
+        {
+          "path": ".github/actions/setup/action.yml",
+          "template_path": "template/.github/actions/setup/action.yml.jinja",
+          "step": { "action": "actions/setup-node", "input": "node-version" },
+          "pattern": "^[ ]*node-version:(?:[ \\t]+|[ \\t]*(?:#[^\\r\\n]*)?\\r?\\n[ ]+)(?=[\"']?(0|[1-9][0-9]*))([\"']?)(?:0|[1-9][0-9]*)(?:\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*))?\\2(?:[ \\t]+#[^\\r\\n]*)?[ \\t]*\\r?$"
+        },
+        {
+          "path": ".github/workflows/ci.yml",
+          "template_path": "template/.github/workflows/ci.yml.jinja",
+          "step": { "action": "actions/setup-node", "input": "node-version" },
+          "pattern": "^[ ]*node-version:(?:[ \\t]+|[ \\t]*(?:#[^\\r\\n]*)?\\r?\\n[ ]+)(?=[\"']?(0|[1-9][0-9]*))([\"']?)(?:0|[1-9][0-9]*)(?:\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*))?\\2(?:[ \\t]+#[^\\r\\n]*)?[ \\t]*\\r?$"
+        }
+      ]
+    },
+    {
+      "tool": "pnpm",
+      "minimum": "11",
+      "compare": "major",
+      "when": "use_node",
+      "pins": [
+        {
+          "path": "package.json",
+          "template_path": null,
+          "json_pointer": "/packageManager",
+          "pattern": "^pnpm@(0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:[-+].*)?$"
+        }
+      ]
+    },
+    {
+      "tool": "copier",
+      "minimum": "9.8.0",
+      "compare": "version",
+      "pins": []
+    },
+    {
+      "tool": "task",
+      "minimum": "3.51.1",
+      "compare": "version",
+      "pins": [
+        {
+          "path": ".github/actions/setup/action.yml",
+          "template_path": "template/.github/actions/setup/action.yml.jinja",
+          "step": { "action": "arduino/setup-task", "input": "version", "pattern_scope": "value" },
+          "pattern": "^([0-9]+\\.[0-9]+\\.[0-9]+)(?![\\s\\S])"
+        }
+      ]
+    },
+    {
+      "tool": "devcontainer-image",
+      "minimum": "__DEVCONTAINER_SHA__",
+      "compare": "ancestor",
+      "when": "devcontainer",
+      "pins": [
+        {
+          "path": ".devcontainer/Dockerfile",
+          "template_path": "template/[% if devcontainer %].devcontainer[% endif %]/Dockerfile",
+          "pattern": "^FROM ghcr\\.io/evanharmon1/harmon-devcontainer:sha-([0-9a-f]{40})@"
+        }
+      ]
+    },
+    {
+      "tool": "extra-skipped",
+      "minimum": "2",
+      "compare": "major",
+      "when": "skipped_true",
+      "pins": [
+        {
+          "path": "extra-pin.txt",
+          "template_path": null,
+          "pattern": "^extra=([0-9]+)$"
+        }
+      ]
+    }
+  ]
+}
+EOF
+git_commit_all "$TF_ORIGIN" "raise floors in v5.22.0"
+git -C "$TF_ORIGIN" tag v5.22.0
+TF_TARGET_WITH_FLOORS="$(git -C "$TF_ORIGIN" rev-parse HEAD)"
+
+# Also create a descendant commit for ancestor "above" checks.
+git -C "$TF_ORIGIN" commit --allow-empty -q -m "descendant commit"
+TF_DEVCONTAINER_ABOVE="$(git -C "$TF_ORIGIN" rev-parse HEAD)"
+
+# Table-driven discover cases: name|tag|ptype|devc|n_setup|n_ci|t_ver|pkg|d_sha|expect_rc|stdout_needle|stderr_needle
+while IFS='|' read -r tf_name tf_tag tf_ptype tf_devc tf_ns tf_nci tf_tv tf_pkg tf_dsha tf_rc tf_out tf_err; do
+    [ -n "$tf_name" ] || continue
+    tf_case="$TF/disc-$tf_name"
+    tf_write_repo "$tf_case/repo" "$TF_BASE_WITH_FLOORS" "$tf_ptype" "$tf_devc" "$tf_ns" "$tf_nci" "$tf_tv" "$tf_pkg" "$tf_dsha"
+    printf 'extra=1\n' >"$tf_case/repo/extra-pin.txt"
+    git_commit_all "$tf_case/repo" "add extra pin"
+    if tf_prepare_discover "$tf_case" "$TF_ORIGIN" "$tf_case/repo" "$tf_tag"; then
+        actual_rc=0
+    else
+        actual_rc=$?
+    fi
+    expect_ok "toolchain-floors discover ($tf_name) exit $tf_rc" test "$actual_rc" -eq "$tf_rc"
+    if [ -n "$tf_out" ]; then
+        expect_ok "toolchain-floors discover ($tf_name) reports '$tf_out'" \
+            grep -qF "$tf_out" "$tf_case/discover.out"
+    fi
+    if [ -n "$tf_err" ]; then
+        expect_ok "toolchain-floors discover ($tf_name) diagnostic '$tf_err'" \
+            grep -qF "$tf_err" "$tf_case/discover.err"
+    fi
+done <<EOF
+raised-web-app|v5.22.0|web-app|true|'20'|'25'|3.50.0|pnpm@10.30.3+sha512.deadbeef|$TF_DEVCONTAINER_BASE|0|below|
+when-gated-off-general|v5.22.0|general|false|'20'|'25'|3.50.0|pnpm@10.30.3|$TF_DEVCONTAINER_BASE|0|extra-skipped|
+at-and-above-pins|v5.22.0|web-app|true|'24'|'25'|3.52.0|pnpm@11.0.0|$TF_DEVCONTAINER_ABOVE|0|above|
+unrecognized-pins|v5.22.0|web-app|true|'24'|'25'|3.52.0|yarn@4.0.0|$TF_DEVCONTAINER_BASE|0|unrecognized|
+unchanged-floors-pin-change|v5.21.5|web-app|true|'20'|'24'|3.50.0|pnpm@10.30.3|$TF_DEVCONTAINER_BASE|0|floors: none|
+EOF
+
+# Verify computed use_node gated pnpm off in general, and skipped_true (default true) remained active.
+expect_ok "discover gates off pnpm when computed use_node is false" \
+    sh -c '! grep -qE "^pin\tpnpm\t" "$1"' sh "$TF/disc-when-gated-off-general/discover.out"
+expect_ok "discover keeps skipped question when its default is true" \
+    grep -qF "extra-skipped" "$TF/disc-when-gated-off-general/discover.out"
+expect_ok "discover omits devcontainer when devcontainer=false" \
+    sh -c '! grep -qE "^pin\tdevcontainer-image\t" "$1"' sh "$TF/disc-when-gated-off-general/discover.out"
+expect_ok "discover reports unrecognized never as at or above" \
+    awk '/package\.json/ { found=1; if ($0 !~ /unrecognized/ || $0 ~ /(^|[[:space:]])(at|above)([[:space:]]|$)/) bad=1 } END { exit (found && !bad ? 0 : 1) }' \
+    "$TF/disc-unrecognized-pins/discover.out"
+
+# Separate checks: target without declaration, missing baseline, schema v1 vs v3, missing node, unsafe path.
+TF_NO_DECL_ORIGIN="$TF/origin-nodecl"
+tf_make_template "$TF_NO_DECL_ORIGIN"
+TF_NO_DECL_BASE="$(git -C "$TF_NO_DECL_ORIGIN" rev-parse HEAD)"
+printf '# target\n' >"$TF_NO_DECL_ORIGIN/template/README.md"
+git_commit_all "$TF_NO_DECL_ORIGIN" "no floors file"
+git -C "$TF_NO_DECL_ORIGIN" tag v1.0.0
+TF_NO_DECL_CASE="$TF/no-decl"
+tf_write_repo "$TF_NO_DECL_CASE/repo" "$TF_NO_DECL_BASE" web-app true "'20'" "'20'" 3.50.0 "pnpm@10.0.0" "$TF_DEVCONTAINER_OLD"
+expect_ok "discover succeeds when target ships no declaration" \
+    tf_prepare_discover "$TF_NO_DECL_CASE" "$TF_NO_DECL_ORIGIN" "$TF_NO_DECL_CASE/repo" v1.0.0
+expect_ok "discover reports unknown when target ships no declaration" \
+    grep -qF "floors: unknown (no declaration)" "$TF_NO_DECL_CASE/discover.out"
+
+# Missing node prerequisite when target has declaration vs absent when target has none.
+TF_NONODE_BIN="$TF/nonode-bin"
+mkdir -p "$TF_NONODE_BIN"
+for tool_cmd in bash sh git yq jq copier mktemp cat cmp comm cp env find grep ls mkdir mv printf rm sed sort tar test touch tr wc chmod dirname basename pwd head tail awk cut paste; do
+    if command -v "$tool_cmd" >/dev/null 2>&1; then
+        ln -sf "$(command -v "$tool_cmd")" "$TF_NONODE_BIN/$tool_cmd"
+    fi
+done
+expect_fail_contains "discover requires node when target ships toolchain-floors.json" \
+    'node' \
+    tf_run "$TF/disc-raised-web-app/home" "$TF_ORIGIN" "$TF/disc-raised-web-app/repo" \
+    env PATH="$TF_NONODE_BIN" "$GUARDED_UPDATE" discover
+expect_ok "discover succeeds without node when target has no declaration" \
+    tf_run "$TF_NO_DECL_CASE/home" "$TF_NO_DECL_ORIGIN" "$TF_NO_DECL_CASE/repo" \
+    env PATH="$TF_NONODE_BIN" "$GUARDED_UPDATE" discover
+
+# Schema v1 accepted, schema v3 rejected naming commit, missing baseline counts all target floors raised.
+TF_SCHEMA_ORIGIN="$TF/origin-schema"
+tf_make_template "$TF_SCHEMA_ORIGIN"
+TF_SCHEMA_NO_BASE="$(git -C "$TF_SCHEMA_ORIGIN" rev-parse HEAD)"
+cat >"$TF_SCHEMA_ORIGIN/toolchain-floors.json" <<'EOF'
+{
+  "schema_version": 1,
+  "floors": [
+    {
+      "tool": "pnpm",
+      "minimum": "11",
+      "compare": "major",
+      "when": "use_node",
+      "pins": [
+        {
+          "path": "package.json",
+          "template_path": null,
+          "json_pointer": "/packageManager",
+          "pattern": "^pnpm@([0-9]+)\\.[0-9]+\\.[0-9]+(?:[-+].*)?$"
+        }
+      ]
+    }
+  ]
+}
+EOF
+git_commit_all "$TF_SCHEMA_ORIGIN" "v1 schema target"
+git -C "$TF_SCHEMA_ORIGIN" tag v1.1.0
+cat >"$TF_SCHEMA_ORIGIN/toolchain-floors.json" <<'EOF'
+{
+  "schema_version": 3,
+  "floors": []
+}
+EOF
+git_commit_all "$TF_SCHEMA_ORIGIN" "unsupported v3 schema"
+git -C "$TF_SCHEMA_ORIGIN" tag v1.2.0
+TF_SCHEMA_BAD_COMMIT="$(git -C "$TF_SCHEMA_ORIGIN" rev-parse HEAD)"
+
+TF_V1_CASE="$TF/schema-v1"
+tf_write_repo "$TF_V1_CASE/repo" "$TF_SCHEMA_NO_BASE" web-app true "'20'" "'20'" 3.50.0 "pnpm@10.0.0" "$TF_DEVCONTAINER_OLD"
+expect_ok "discover accepts schema_version 1 and treats missing baseline as all raised" \
+    tf_prepare_discover "$TF_V1_CASE" "$TF_SCHEMA_ORIGIN" "$TF_V1_CASE/repo" v1.1.0
+expect_ok "discover with schema_version 1 reports pnpm below" \
+    sh -c 'grep -qF "pnpm" "$1" && grep -qF "below" "$1"' sh "$TF_V1_CASE/discover.out"
+
+TF_V3_CASE="$TF/schema-v3"
+tf_write_repo "$TF_V3_CASE/repo" "$TF_SCHEMA_NO_BASE" web-app true "'20'" "'20'" 3.50.0 "pnpm@10.0.0" "$TF_DEVCONTAINER_OLD"
+expect_fail_contains "discover rejects unsupported schema_version 3 and names commit" \
+    "$TF_SCHEMA_BAD_COMMIT" \
+    tf_prepare_discover "$TF_V3_CASE" "$TF_SCHEMA_ORIGIN" "$TF_V3_CASE/repo" v1.2.0
+expect_fail "rejected schema_version leaves no target-discovery-path" \
+    test -e "$TF_V3_CASE/repo/.copier-guarded-update/target-discovery-path"
+
+# Unsafe declared pin.path (../escape and symlink) must be rejected.
+TF_UNSAFE_ORIGIN="$TF/origin-unsafe"
+tf_make_template "$TF_UNSAFE_ORIGIN"
+TF_UNSAFE_BASE="$(git -C "$TF_UNSAFE_ORIGIN" rev-parse HEAD)"
+cat >"$TF_UNSAFE_ORIGIN/toolchain-floors.json" <<'EOF'
+{
+  "schema_version": 2,
+  "floors": [
+    {
+      "tool": "pnpm",
+      "minimum": "11",
+      "compare": "major",
+      "pins": [
+        {
+          "path": "../escape.json",
+          "template_path": null,
+          "json_pointer": "/packageManager",
+          "pattern": "^pnpm@([0-9]+)\\."
+        }
+      ]
+    }
+  ]
+}
+EOF
+git_commit_all "$TF_UNSAFE_ORIGIN" "unsafe path"
+git -C "$TF_UNSAFE_ORIGIN" tag v1.3.0
+TF_UNSAFE_CASE="$TF/unsafe-path"
+tf_write_repo "$TF_UNSAFE_CASE/repo" "$TF_UNSAFE_BASE" web-app true "'20'" "'20'" 3.50.0 "pnpm@10.0.0" "$TF_DEVCONTAINER_OLD"
+expect_fail "discover rejects declared pin.path with .. traversal" \
+    tf_prepare_discover "$TF_UNSAFE_CASE" "$TF_UNSAFE_ORIGIN" "$TF_UNSAFE_CASE/repo" v1.3.0
+
+# Paired apply diff test (without floors vs with floors), quote/comment preservation,
+# at/above preservation, Renovate/lockfile invariance, and promote persistence.
+TF_APPLY_ORIGIN="$TF/apply-origin"
+tf_make_template "$TF_APPLY_ORIGIN"
+# Baseline AND target template keep '24' / 3.51.1 / target Dockerfile so Copier's 3-way merge
+# leaves locally customized repo pins untouched without merge conflicts, letting the floor step
+# prove its exact diff against an update without floors.
+cat >"$TF_APPLY_ORIGIN/template/.github/actions/setup/action.yml.jinja" <<'EOF'
+name: Setup
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '24'
+    - uses: arduino/setup-task@v2
+      with:
+        version: 3.51.1
+EOF
+cat >"$TF_APPLY_ORIGIN/template/.github/workflows/ci.yml.jinja" <<'EOF'
+name: CI
+on: [push]
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+EOF
+git_commit_all "$TF_APPLY_ORIGIN" "apply baseline commit"
+git -C "$TF_APPLY_ORIGIN" tag v5.21.0
+TF_APPLY_BASE="$(git -C "$TF_APPLY_ORIGIN" rev-parse HEAD)"
+cat >"$TF_APPLY_ORIGIN/template/[% if devcontainer %].devcontainer[% endif %]/Dockerfile" <<EOF
+FROM ghcr.io/evanharmon1/harmon-devcontainer:sha-${TF_APPLY_BASE}@sha256:2222222222222222222222222222222222222222222222222222222222222222
+EOF
+git_commit_all "$TF_APPLY_ORIGIN" "target without floors"
+git -C "$TF_APPLY_ORIGIN" tag v5.22.0
+
+sed "s/__DEVCONTAINER_SHA__/$TF_APPLY_BASE/g" >"$TF_APPLY_ORIGIN/toolchain-floors.json" <<'EOF'
+{
+  "schema_version": 2,
+  "floors": [
+    {
+      "tool": "node",
+      "minimum": "24",
+      "compare": "major",
+      "pins": [
+        {
+          "path": ".github/actions/setup/action.yml",
+          "template_path": "template/.github/actions/setup/action.yml.jinja",
+          "step": { "action": "actions/setup-node", "input": "node-version" },
+          "pattern": "^[ ]*node-version:(?:[ \\t]+|[ \\t]*(?:#[^\\r\\n]*)?\\r?\\n[ ]+)(?=[\"']?(0|[1-9][0-9]*))([\"']?)(?:0|[1-9][0-9]*)(?:\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*))?\\2(?:[ \\t]+#[^\\r\\n]*)?[ \\t]*\\r?$"
+        },
+        {
+          "path": ".github/workflows/ci.yml",
+          "template_path": "template/.github/workflows/ci.yml.jinja",
+          "step": { "action": "actions/setup-node", "input": "node-version" },
+          "pattern": "^[ ]*node-version:(?:[ \\t]+|[ \\t]*(?:#[^\\r\\n]*)?\\r?\\n[ ]+)(?=[\"']?(0|[1-9][0-9]*))([\"']?)(?:0|[1-9][0-9]*)(?:\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*))?\\2(?:[ \\t]+#[^\\r\\n]*)?[ \\t]*\\r?$"
+        }
+      ]
+    },
+    {
+      "tool": "pnpm",
+      "minimum": "11",
+      "compare": "major",
+      "when": "use_node",
+      "pins": [
+        {
+          "path": "package.json",
+          "template_path": null,
+          "json_pointer": "/packageManager",
+          "pattern": "^pnpm@(0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:[-+].*)?$"
+        }
+      ]
+    },
+    {
+      "tool": "copier",
+      "minimum": "9.8.0",
+      "compare": "version",
+      "pins": []
+    },
+    {
+      "tool": "task",
+      "minimum": "3.51.1",
+      "compare": "version",
+      "pins": [
+        {
+          "path": ".github/actions/setup/action.yml",
+          "template_path": "template/.github/actions/setup/action.yml.jinja",
+          "step": { "action": "arduino/setup-task", "input": "version", "pattern_scope": "value" },
+          "pattern": "^([0-9]+\\.[0-9]+\\.[0-9]+)(?![\\s\\S])"
+        }
+      ]
+    },
+    {
+      "tool": "devcontainer-image",
+      "minimum": "__DEVCONTAINER_SHA__",
+      "compare": "ancestor",
+      "when": "devcontainer",
+      "pins": [
+        {
+          "path": ".devcontainer/Dockerfile",
+          "template_path": "template/[% if devcontainer %].devcontainer[% endif %]/Dockerfile",
+          "pattern": "^FROM ghcr\\.io/evanharmon1/harmon-devcontainer:sha-([0-9a-f]{40})@"
+        }
+      ]
+    }
+  ]
+}
+EOF
+git_commit_all "$TF_APPLY_ORIGIN" "target with floors"
+git -C "$TF_APPLY_ORIGIN" tag v5.22.1
+
+tf_run_full_apply() { # tf_run_full_apply <case-dir> <tag> <with_renovate_lock>
+    local cdir="$1" tag="$2" extra="${3:-0}"
+    tf_write_repo "$cdir/repo" "$TF_APPLY_BASE" web-app true "'20.11.0' # keep node" "'25'" 3.50.0 "pnpm@10.30.3+sha512.deadbeef" "$TF_DEVCONTAINER_OLD"
+    cat >"$cdir/repo/.github/actions/setup/action.yml" <<'EOF'
+name: Setup
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '20.11.0' # keep node
+    - uses: arduino/setup-task@v2
+      with:
+        version: 3.50.0
+EOF
+    if [ "$extra" -eq 1 ]; then
+        cat >"$cdir/repo/pnpm-lock.yaml" <<'EOF'
+lockfileVersion: '9.0'
+settings:
+  autoInstallPeers: true
+EOF
+        git_commit_all "$cdir/repo" "custom pins and stale lockfile"
+        git -C "$cdir/repo" checkout -q -b renovate/node-25
+        sed -i "s/'20.11.0'/'25.0.0'/" "$cdir/repo/.github/actions/setup/action.yml"
+        sed -i 's/"pnpm@10.30.3+sha512.deadbeef"/"pnpm@12.0.0"/' "$cdir/repo/package.json"
+        git_commit_all "$cdir/repo" "renovate branch pins"
+        git -C "$cdir/repo" checkout -q main
+    else
+        git_commit_all "$cdir/repo" "custom pins"
+    fi
+    tf_prepare_discover "$cdir" "$TF_APPLY_ORIGIN" "$cdir/repo" "$tag"
+    tf_run "$cdir/home" "$TF_APPLY_ORIGIN" "$cdir/repo" "$GUARDED_UPDATE" rehearse >/dev/null
+    tf_run "$cdir/home" "$TF_APPLY_ORIGIN" "$cdir/repo" "$GUARDED_UPDATE" present --confirm >/dev/null
+    tf_run "$cdir/home" "$TF_APPLY_ORIGIN" "$cdir/repo" "$GUARDED_UPDATE" apply
+}
+
+expect_ok "guarded apply succeeds without floors declaration" \
+    tf_run_full_apply "$TF/apply-nofloors" v5.22.0 0
+expect_ok "guarded apply succeeds with floors declaration" \
+    tf_run_full_apply "$TF/apply-floors" v5.22.1 0
+expect_ok "guarded apply succeeds with Renovate branch and stale lockfile" \
+    tf_run_full_apply "$TF/apply-renovate" v5.22.1 1
+
+expect_ok "apply raises packageManager to pnpm@11.0.0 without re-serializing" \
+    grep -qxF '  "packageManager": "pnpm@11.0.0"' "$TF/apply-floors/repo/package.json"
+expect_ok "apply raises node scalar preserving quotes and trailing comment without major-splicing" \
+    grep -qxF "        node-version: '24' # keep node" "$TF/apply-floors/repo/.github/actions/setup/action.yml"
+expect_ok "apply raises task version to 3.51.1" \
+    grep -qxF "        version: 3.51.1" "$TF/apply-floors/repo/.github/actions/setup/action.yml"
+expect_ok "apply updates Dockerfile to target template tag and digest" \
+    grep -qxF "FROM ghcr.io/evanharmon1/harmon-devcontainer:sha-${TF_APPLY_BASE}@sha256:2222222222222222222222222222222222222222222222222222222222222222" \
+    "$TF/apply-floors/repo/.devcontainer/Dockerfile"
+expect_ok "apply leaves already-above pin untouched" \
+    grep -qxF "          node-version: '25'" "$TF/apply-floors/repo/.github/workflows/ci.yml"
+
+expect_ok "diff between update without floors and update with floors contains only below-floor pin lines" \
+    sh -c 'n1="$(diff -u "$1/package.json" "$2/package.json" | grep -cE "^[+-]  \"packageManager\"")" && [ "$n1" -eq 2 ] &&
+        n2="$(diff -u "$1/.github/actions/setup/action.yml" "$2/.github/actions/setup/action.yml" | grep -cE "^[+-][[:space:]]+(node-version|version):")" && [ "$n2" -eq 4 ] &&
+        diff -u "$1/.github/workflows/ci.yml" "$2/.github/workflows/ci.yml"' sh \
+    "$TF/apply-nofloors/repo" "$TF/apply-floors/repo"
+expect_ok "Renovate branch and stale lockfile produce the exact same pin diffs as clean control" \
+    sh -c 'diff -u "$1/package.json" "$2/package.json" &&
+        diff -u "$1/.github/actions/setup/action.yml" "$2/.github/actions/setup/action.yml" &&
+        diff -u "$1/.github/workflows/ci.yml" "$2/.github/workflows/ci.yml" &&
+        diff -u "$1/.devcontainer/Dockerfile" "$2/.devcontainer/Dockerfile"' sh \
+    "$TF/apply-floors/repo" "$TF/apply-renovate/repo"
+
+tf_reconcile_and_promote() {
+    local cdir="$1"
+    tf_run "$cdir/home" "$TF_APPLY_ORIGIN" "$cdir/repo" "$GUARDED_UPDATE" reconcile &&
+        tf_run "$cdir/home" "$TF_APPLY_ORIGIN" "$cdir/repo" "$GUARDED_UPDATE" promote
+}
+expect_ok "reconcile and promote persist guarded-update-floors/<branch>" \
+    tf_reconcile_and_promote "$TF/apply-floors"
+expect_ok "persisted branch-keyed floors report survives guarded-state teardown" \
+    sh -c 'floors_file="$(git -C "$1/repo" rev-parse --path-format=absolute --git-path "guarded-update-floors/main")" &&
+        test -s "$floors_file" &&
+        jq -e ".status == \"ok\" and (.raised_pins | length) >= 3 and (.pinless_floors | length) == 1" "$floors_file" >/dev/null' sh \
+    "$TF/apply-floors"
+
+# Target render holding two different values for one template-owned pin fails apply.
+TF_SPLIT_ORIGIN="$TF/split-origin"
+tf_make_template "$TF_SPLIT_ORIGIN"
+TF_SPLIT_BASE="$(git -C "$TF_SPLIT_ORIGIN" rev-parse HEAD)"
+cat >>"$TF_SPLIT_ORIGIN/copier.yml" <<'EOF'
+_skip_if_exists:
+  - .github/actions/setup/action.yml
+EOF
+cat >"$TF_SPLIT_ORIGIN/template/.github/actions/setup/action.yml.jinja" <<'EOF'
+name: Setup
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '24'
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '25'
+EOF
+cat >"$TF_SPLIT_ORIGIN/toolchain-floors.json" <<'EOF'
+{
+  "schema_version": 2,
+  "floors": [
+    {
+      "tool": "node",
+      "minimum": "24",
+      "compare": "major",
+      "pins": [
+        {
+          "path": ".github/actions/setup/action.yml",
+          "template_path": "template/.github/actions/setup/action.yml.jinja",
+          "step": { "action": "actions/setup-node", "input": "node-version" },
+          "pattern": "^[ ]*node-version:(?:[ \\t]+|[ \\t]*(?:#[^\\r\\n]*)?\\r?\\n[ ]+)(?=[\"']?(0|[1-9][0-9]*))([\"']?)(?:0|[1-9][0-9]*)(?:\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*))?\\2(?:[ \\t]+#[^\\r\\n]*)?[ \\t]*\\r?$"
+        }
+      ]
+    }
+  ]
+}
+EOF
+git_commit_all "$TF_SPLIT_ORIGIN" "split node render"
+git -C "$TF_SPLIT_ORIGIN" tag v3.1.0
+TF_SPLIT_CASE="$TF/split-render"
+tf_write_repo "$TF_SPLIT_CASE/repo" "$TF_SPLIT_BASE" web-app true "'20'" "'20'" 3.50.0 "pnpm@10.0.0" "$TF_DEVCONTAINER_OLD"
+tf_prepare_discover "$TF_SPLIT_CASE" "$TF_SPLIT_ORIGIN" "$TF_SPLIT_CASE/repo" v3.1.0 >/dev/null
+tf_run "$TF_SPLIT_CASE/home" "$TF_SPLIT_ORIGIN" "$TF_SPLIT_CASE/repo" "$GUARDED_UPDATE" rehearse >/dev/null
+tf_run "$TF_SPLIT_CASE/home" "$TF_SPLIT_ORIGIN" "$TF_SPLIT_CASE/repo" "$GUARDED_UPDATE" present --confirm >/dev/null
+expect_fail_contains "apply fails when target render holds two different values for one pin" \
+    'different values' \
+    tf_run "$TF_SPLIT_CASE/home" "$TF_SPLIT_ORIGIN" "$TF_SPLIT_CASE/repo" "$GUARDED_UPDATE" apply
+
+# apply --pretend previews floor raises without modifying files; rehearse clears stale branch floors.
+TF_PRETEND_CASE="$TF/pretend-and-stale"
+tf_write_repo "$TF_PRETEND_CASE/repo" "$TF_BASE_WITH_FLOORS" web-app true "'20'" "'20'" 3.50.0 "pnpm@10.30.3+sha512.deadbeef" "$TF_DEVCONTAINER_OLD"
+stale_floors="$(git -C "$TF_PRETEND_CASE/repo" rev-parse --path-format=absolute --git-path "guarded-update-floors/main")"
+mkdir -p "$(dirname "$stale_floors")"
+printf '{"stale":true}\n' >"$stale_floors"
+tf_prepare_discover "$TF_PRETEND_CASE" "$TF_ORIGIN" "$TF_PRETEND_CASE/repo" v5.22.0 >/dev/null
+tf_run "$TF_PRETEND_CASE/home" "$TF_ORIGIN" "$TF_PRETEND_CASE/repo" "$GUARDED_UPDATE" rehearse >/dev/null
+expect_ok "rehearse clears stale guarded-update-floors/<branch>" test ! -e "$stale_floors"
+tf_run "$TF_PRETEND_CASE/home" "$TF_ORIGIN" "$TF_PRETEND_CASE/repo" "$GUARDED_UPDATE" present --confirm >/dev/null
+tf_apply_pretend_has() {
+    local cdir="$1" origin="$2" needle="$3" output
+    output="$(tf_run "$cdir/home" "$origin" "$cdir/repo" "$GUARDED_UPDATE" apply --pretend 2>&1)" &&
+        [[ "$output" == *"$needle"* ]]
+}
+expect_ok "apply --pretend previews planned floor raises without modifying files" \
+    tf_apply_pretend_has "$TF_PRETEND_CASE" "$TF_ORIGIN" 'pnpm@11.0.0'
+expect_ok "apply --pretend leaves packageManager unchanged on disk" \
+    grep -qxF '  "packageManager": "pnpm@10.30.3+sha512.deadbeef"' "$TF_PRETEND_CASE/repo/package.json"
+
+# Target render omitting a pin's file falls back to declared minimum for major/version, fails for ancestor.
+TF_OMIT_ORIGIN="$TF/omit-origin"
+tf_make_template "$TF_OMIT_ORIGIN"
+TF_OMIT_BASE="$(git -C "$TF_OMIT_ORIGIN" rev-parse HEAD)"
+git -C "$TF_OMIT_ORIGIN" commit --allow-empty -q -m "advance devcontainer sha"
+TF_OMIT_MIN="$(git -C "$TF_OMIT_ORIGIN" rev-parse HEAD)"
+sed "s/__DEVCONTAINER_SHA__/$TF_OMIT_MIN/g" >"$TF_OMIT_ORIGIN/toolchain-floors.json" <<'EOF'
+{
+  "schema_version": 2,
+  "floors": [
+    {
+      "tool": "node",
+      "minimum": "24",
+      "compare": "major",
+      "pins": [
+        {
+          "path": "extra-node.yml",
+          "template_path": "template/[% if enable_extra %]extra-node.yml[% endif %].jinja",
+          "step": { "action": "actions/setup-node", "input": "node-version" },
+          "pattern": "^[ ]*node-version:(?:[ \\t]+|[ \\t]*(?:#[^\\r\\n]*)?\\r?\\n[ ]+)(?=[\"']?(0|[1-9][0-9]*))([\"']?)(?:0|[1-9][0-9]*)(?:\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*))?\\2(?:[ \\t]+#[^\\r\\n]*)?[ \\t]*\\r?$"
+        }
+      ]
+    },
+    {
+      "tool": "devcontainer-image",
+      "minimum": "__DEVCONTAINER_SHA__",
+      "compare": "ancestor",
+      "pins": [
+        {
+          "path": "extra.Dockerfile",
+          "template_path": "template/[% if enable_extra %]extra.Dockerfile[% endif %]",
+          "pattern": "^FROM ghcr\\.io/evanharmon1/harmon-devcontainer:sha-([0-9a-f]{40})@"
+        }
+      ]
+    }
+  ]
+}
+EOF
+git_commit_all "$TF_OMIT_ORIGIN" "target omitting pin files"
+git -C "$TF_OMIT_ORIGIN" tag v3.1.0
+TF_OMIT_ANC_CASE="$TF/omit-ancestor"
+tf_write_repo "$TF_OMIT_ANC_CASE/repo" "$TF_OMIT_BASE" web-app true "'20'" "'20'" 3.50.0 "pnpm@10.0.0" "$TF_DEVCONTAINER_OLD"
+cat >"$TF_OMIT_ANC_CASE/repo/extra-node.yml" <<'EOF'
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '20'
+EOF
+cat >"$TF_OMIT_ANC_CASE/repo/extra.Dockerfile" <<EOF
+FROM ghcr.io/evanharmon1/harmon-devcontainer:sha-${TF_OMIT_BASE}@sha256:1111111111111111111111111111111111111111111111111111111111111111
+EOF
+git_commit_all "$TF_OMIT_ANC_CASE/repo" "local extra pins"
+tf_prepare_discover "$TF_OMIT_ANC_CASE" "$TF_OMIT_ORIGIN" "$TF_OMIT_ANC_CASE/repo" v3.1.0 >/dev/null
+tf_run "$TF_OMIT_ANC_CASE/home" "$TF_OMIT_ORIGIN" "$TF_OMIT_ANC_CASE/repo" "$GUARDED_UPDATE" rehearse >/dev/null
+tf_run "$TF_OMIT_ANC_CASE/home" "$TF_OMIT_ORIGIN" "$TF_OMIT_ANC_CASE/repo" "$GUARDED_UPDATE" present --confirm >/dev/null
+expect_fail_contains "apply fails for ancestor floor when target render omits pin file" \
+    'without a rendered template pin' \
+    tf_run "$TF_OMIT_ANC_CASE/home" "$TF_OMIT_ORIGIN" "$TF_OMIT_ANC_CASE/repo" "$GUARDED_UPDATE" apply
+
+# When omitted pin is major/version (without ancestor omission), apply writes declared minimum.
+cat >"$TF_OMIT_ORIGIN/toolchain-floors.json" <<'EOF'
+{
+  "schema_version": 2,
+  "floors": [
+    {
+      "tool": "node",
+      "minimum": "24",
+      "compare": "major",
+      "pins": [
+        {
+          "path": "extra-node.yml",
+          "template_path": "template/[% if enable_extra %]extra-node.yml[% endif %].jinja",
+          "step": { "action": "actions/setup-node", "input": "node-version" },
+          "pattern": "^[ ]*node-version:(?:[ \\t]+|[ \\t]*(?:#[^\\r\\n]*)?\\r?\\n[ ]+)(?=[\"']?(0|[1-9][0-9]*))([\"']?)(?:0|[1-9][0-9]*)(?:\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*))?\\2(?:[ \\t]+#[^\\r\\n]*)?[ \\t]*\\r?$"
+        }
+      ]
+    }
+  ]
+}
+EOF
+git_commit_all "$TF_OMIT_ORIGIN" "target omitting major pin file only"
+git -C "$TF_OMIT_ORIGIN" tag v3.2.0
+TF_OMIT_MAJ_CASE="$TF/omit-major"
+tf_write_repo "$TF_OMIT_MAJ_CASE/repo" "$TF_OMIT_BASE" web-app false "'20'" "'20'" 3.50.0 "pnpm@10.0.0" "$TF_DEVCONTAINER_OLD"
+cat >"$TF_OMIT_MAJ_CASE/repo/extra-node.yml" <<'EOF'
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '20'
+EOF
+git_commit_all "$TF_OMIT_MAJ_CASE/repo" "local extra node pin"
+tf_prepare_discover "$TF_OMIT_MAJ_CASE" "$TF_OMIT_ORIGIN" "$TF_OMIT_MAJ_CASE/repo" v3.2.0 >/dev/null
+tf_run "$TF_OMIT_MAJ_CASE/home" "$TF_OMIT_ORIGIN" "$TF_OMIT_MAJ_CASE/repo" "$GUARDED_UPDATE" rehearse >/dev/null
+tf_run "$TF_OMIT_MAJ_CASE/home" "$TF_OMIT_ORIGIN" "$TF_OMIT_MAJ_CASE/repo" "$GUARDED_UPDATE" present --confirm >/dev/null
+expect_ok "apply succeeds when target render omits major pin file" \
+    tf_run "$TF_OMIT_MAJ_CASE/home" "$TF_OMIT_ORIGIN" "$TF_OMIT_MAJ_CASE/repo" "$GUARDED_UPDATE" apply
+expect_ok "apply writes declared minimum when major pin file is omitted from target render" \
+    grep -qxF "        node-version: '24'" "$TF_OMIT_MAJ_CASE/repo/extra-node.yml"
+
 # ── the assertion inventory ───────────────────────────────────────────
 # Every assertion over the update procedure that existed when this asset was
 # created is listed with the subcommand it covers (or `stays`) and the file it

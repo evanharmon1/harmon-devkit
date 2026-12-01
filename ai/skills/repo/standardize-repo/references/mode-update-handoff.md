@@ -35,17 +35,31 @@ For a fleet update, render the review scope before publishing the PR body.
 Use the same approved `$release`, target `$repository` (`owner/name`), and
 remote-verified `$template_commit` the parent used at dispatch. Set `$assets`
 to the skill's assets directory and `$template_checkout` to the harmon-init
-repository containing that commit.
+repository containing that commit. Pass `--floors-report` from the persisted
+branch-keyed `guarded-update-floors/<branch>` report (a missing report stops
+handoff rather than omitting the subsection or rendering `none`):
 
 ```sh
+HANDOFF_BRANCH="$(git branch --show-current)"
+test -n "$HANDOFF_BRANCH" ||
+  { echo "detached HEAD: cannot locate guarded-update-floors report" >&2; exit 1; }
+floors_report="$(
+  git rev-parse --path-format=absolute \
+    --git-path "guarded-update-floors/$HANDOFF_BRANCH"
+)"
 python3 "$assets/fleet-decisions.py" \
   --release "$release" --repository "$repository" \
-  --render-review-scope "$template_checkout" --template-commit "$template_commit"
+  --render-review-scope "$template_checkout" --template-commit "$template_commit" \
+  --floors-report "$floors_report"
 ```
 
 If rendering fails, stop before publication and report the error. Include
 the complete output once in the PR body. Preserve the `## Review scope`
-heading and the named `standardize` profile so the carrier's selector matches.
+heading, the `### Toolchain floors` subsection (every raised pin as tool, path,
+old value and new value, `none` when no pins changed, or `floors: unknown (no
+declaration)`), and the named `standardize` profile so the carrier's selector
+matches. Also include the same `### Toolchain floors` summary in single-repo
+update PR bodies from `guarded-update-floors/<branch>`.
 
 Commit on the branch with a Conventional-Commits message
 (`chore: update to harmon-init <version>`). Before publication, read the
@@ -284,3 +298,7 @@ it produced that forbidden state on every run rather than only on a failure. The
 PR is the record from then on; the files are the sole durable copy until it is.
 Removing the directories would take every other branch's with them, which is the
 loss the branch key exists to prevent.
+
+Retire `guarded-update-floors/<branch>` (together with any empty
+`guarded-update-floors` directory) in the same post-PR cleanup once the rendered
+`### Toolchain floors` section has been published into the PR description.

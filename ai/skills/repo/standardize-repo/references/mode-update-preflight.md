@@ -403,7 +403,14 @@ rerun it. It never fills a sentinel with a default. Before the reviewed data
 exists it starts from `.copier-answers.yml`; to override one of those starting
 answers (`USE_CODEQL`, `CODEQL_LANGUAGES`, `USE_FOREMAN`, `USE_CODEX_REVIEW`,
 `USE_CODEX_CLOUD_REVIEW`, `USE_SKILLS_SYNC`, `USE_CODERABBIT`), export it for
-that run. Once it converges with every reviewed value explicit, `rehearse`
+that run. When the target release ships `toolchain-floors.json` (requiring
+`node` in `PATH`), `discover` also reads the baseline and target floor
+declarations (`schema_version` 1 or 2), filters active floors against the
+resolved target answers (probing computed/skipped `when` keys once via Copier),
+and records each local pin's compliance (`below`, `at`, `above`, `absent`,
+`unrecognized`, or `pinless`); a missing target declaration records
+`floors: unknown (no declaration)`. Once it converges with every reviewed value
+explicit, `rehearse` clears any stale `guarded-update-floors/<branch>` artifact,
 snapshots the ignored managed paths, rehearses the update against a scratch
 clone and classifies what Copier did (below); a rerun over a state directory
 that already holds `ignored-snapshot-ready` skips it. Then `present` freezes

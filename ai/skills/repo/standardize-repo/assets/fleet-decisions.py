@@ -434,7 +434,60 @@ def standardize_profile(carrier, source):
     return ''.join(sections[0]).strip()
 
 
-def render_review_scope(template_checkout, template_commit, release, repository):
+def _inline_cell(value):
+    text = str(value).replace('\r', ' ').replace('\n', ' ').replace('|', '\\|')
+    if '`' in text:
+        return text.replace('`', "'")
+    return f'`{text}`'
+
+
+def render_floors_section(floors_report):
+    try:
+        raw = Path(floors_report).read_text(encoding='utf-8')
+        data = json.loads(raw)
+    except (OSError, json.JSONDecodeError) as error:
+        raise Invalid(f'invalid or missing floors report {floors_report}: {error}') from error
+    if not isinstance(data, dict) or data.get('schema_version') != 1:
+        raise Invalid(f'invalid floors report {floors_report}: expected schema_version 1 object')
+    status = data.get('status')
+    if status not in ('ok', 'unknown'):
+        raise Invalid(f'invalid floors report {floors_report}: unsupported status {status!r}')
+    lines = ['### Toolchain floors', '']
+    if status == 'unknown':
+        lines.append('`floors: unknown (no declaration)` — target release ships no `toolchain-floors.json`; '
+                     'no floor changes applied.')
+        return '\n'.join(lines)
+
+    raised = data.get('raised_pins')
+    pinless = data.get('pinless_floors', [])
+    if not isinstance(raised, list) or not isinstance(pinless, list):
+        raise Invalid(f'invalid floors report {floors_report}: raised_pins and pinless_floors must be arrays')
+    if raised:
+        lines.extend(['| Tool | Path | Old value | New value |', '| --- | --- | --- | --- |'])
+        for item in raised:
+            if not isinstance(item, dict) or not all(isinstance(item.get(k), str) and item.get(k)
+                                                     for k in ('tool', 'path', 'old_value', 'new_value')):
+                raise Invalid(f'invalid floors report {floors_report}: malformed raised_pins entry')
+            lines.append(
+                f"| {_inline_cell(item['tool'])} | {_inline_cell(item['path'])} "
+                f"| {_inline_cell(item['old_value'])} | {_inline_cell(item['new_value'])} |"
+            )
+    else:
+        lines.append('Toolchain floors: none (no repository pins changed).')
+
+    if pinless:
+        parts = []
+        for item in pinless:
+            if not isinstance(item, dict) or not all(isinstance(item.get(k), str) and item.get(k)
+                                                     for k in ('tool', 'old_value', 'new_value')):
+                raise Invalid(f'invalid floors report {floors_report}: malformed pinless_floors entry')
+            parts.append(f"{_inline_cell(item['tool'])} ({_inline_cell(item['old_value'])} -> "
+                         f"{_inline_cell(item['new_value'])})")
+        lines.extend(['', f"Pinless floor requirements: {', '.join(parts)}."])
+    return '\n'.join(lines)
+
+
+def render_review_scope(template_checkout, template_commit, release, repository, floors_report=None):
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.+_-]*', release):
         raise Invalid('invalid review scope release')
     if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repository):
@@ -452,9 +505,12 @@ def render_review_scope(template_checkout, template_commit, release, repository)
     profile = standardize_profile(result.stdout, source)
     if not profile:
         raise Invalid(f'{source}: empty Standardize profile section')
+    floors = f'\n{render_floors_section(floors_report)}' if floors_report is not None else ''
     template = Path(__file__).with_name('review-scope.md').read_text(encoding='utf-8')
-    values = {'release': release, 'repository': repository, 'profile': profile}
-    return re.sub(r'\{\{(release|repository|profile)\}\}', lambda match: values[match[1]], template)
+    values = {'release': release, 'repository': repository, 'profile': profile, 'floors': floors}
+    return re.sub(r'\n?\{\{(release|repository|profile|floors)\}\}', lambda match: (
+        ('\n' if match[0].startswith('\n') and values[match[1]] else '') + values[match[1]]
+    ), template)
 
 
 def main():
@@ -470,6 +526,8 @@ def main():
     mode.add_argument('--render-review-scope', type=Path, metavar='TEMPLATE_CHECKOUT',
                       help='render the lane and PR scope from a pinned harmon-init carrier')
     parser.add_argument('--template-commit', help='remote-verified template commit for --render-review-scope')
+    parser.add_argument('--floors-report', type=Path,
+                        help='branch-keyed toolchain floors report for --render-review-scope at handoff')
     parser.add_argument('--inventory', type=Path, help='inventory projection with repositories: [{repository, wave}]')
     parser.add_argument('--approved-by')
     parser.add_argument('--approved-on', default=datetime.date.today().isoformat())
@@ -488,12 +546,14 @@ def main():
                      'without a decisions file or lane requirements')
     if args.template_commit and not args.render_review_scope:
         parser.error('--template-commit requires --render-review-scope')
+    if args.floors_report and not args.render_review_scope:
+        parser.error('--floors-report requires --render-review-scope')
     if not args.render_review_scope and args.file is None:
         parser.error('a decisions file is required')
     try:
         if args.render_review_scope:
             print(render_review_scope(args.render_review_scope, args.template_commit,
-                                      args.release, args.repository), end='')
+                                      args.release, args.repository, args.floors_report), end='')
             return 0
         data = load(args.file)
         if args.questions or args.record_answers:
