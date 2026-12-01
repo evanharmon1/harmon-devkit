@@ -26,7 +26,11 @@ Usage:
     [--repo-root DIR]
   dev-flow-monitor.sh reserve-agent-run --state FILE --event ID \
     --max-agent-runs N --writer feature-owner --active-state FILE --run-id ID \
-    --branch BRANCH --generation N [--repo-root DIR]
+    --branch BRANCH --generation N [--repo-root DIR] \
+    [--harness SLUG --model ID --effort LEVEL --role ROLE --stage STAGE]
+  dev-flow-monitor.sh reconcile-agent-run --state FILE --event ID \
+    --observed FILE --active-state FILE --run-id ID --branch BRANCH \
+    --generation N [--repo-root DIR]
   dev-flow-monitor.sh reserve --state FILE --event ID --action assembly|push|comment \
     --expected-head SHA --writer feature-owner --active-state FILE --run-id ID \
     --branch BRANCH --generation N [--repo-root DIR] \
@@ -53,7 +57,8 @@ Comment reservations authenticate the actor against the governing registry
 revision (the newest revision on the default branch, resolved per write). Comment observations provide a complete comments[] candidate set;
 the monitor filters and hashes it, then adopts the lowest matching comment ID.
 Agent-run reservations durably enforce the run-wide max_agent_runs ceiling;
-an exact event re-arm adopts the already-spent slot without consuming another.
+an exact event re-arm adopts an unreconciled slot without consuming another
+and refuses once reconciled `no-required-artifact`.
 `reconcile` prints adopt, retry, or block and advances the event cursor only
 for an adopted landed action. An operator may cancel an ended run's reserved
 action after recording an absent observation and a reason. A live run's owner
@@ -256,6 +261,16 @@ expected_generation=""
 expected_predecessor=""
 assembly_plan=""
 max_agent_runs=""
+agent_harness=""
+agent_model=""
+agent_effort=""
+agent_role=""
+agent_stage=""
+agent_harness_set=false
+agent_model_set=false
+agent_effort_set=false
+agent_role_set=false
+agent_stage_set=false
 slate_id=""
 now_at=""
 now_set=false
@@ -372,6 +387,36 @@ while [ "$#" -gt 0 ]; do
         ;;
     --max-agent-runs)
         max_agent_runs="${2:-}"
+        shift 2
+        ;;
+    --harness)
+        [ "$#" -ge 2 ] || usage
+        agent_harness="$2"
+        agent_harness_set=true
+        shift 2
+        ;;
+    --model)
+        [ "$#" -ge 2 ] || usage
+        agent_model="$2"
+        agent_model_set=true
+        shift 2
+        ;;
+    --effort)
+        [ "$#" -ge 2 ] || usage
+        agent_effort="$2"
+        agent_effort_set=true
+        shift 2
+        ;;
+    --role)
+        [ "$#" -ge 2 ] || usage
+        agent_role="$2"
+        agent_role_set=true
+        shift 2
+        ;;
+    --stage)
+        [ "$#" -ge 2 ] || usage
+        agent_stage="$2"
+        agent_stage_set=true
         shift 2
         ;;
     *) usage ;;
@@ -1117,26 +1162,79 @@ jq -e --arg run "$run_id" --arg branch "$branch" --argjson generation "$generati
     (.registry_revision | type == "string" and test("^[0-9a-f]{40}$"))
 ' "$active_state" >/dev/null || die "run is no longer active for this branch generation"
 mkdir -p "$(dirname "$state")"
+validate_agent_run_budget_state() {
+    local monitor="$1" lib_path
+    lib_path="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/preflight-capability.mjs"
+    node --input-type=module - "$lib_path" "$monitor" <<'NODE' >/dev/null 2>&1 ||
+import { lstatSync, readFileSync } from 'node:fs'
+import { pathToFileURL } from 'node:url'
+const [libPath, statePath] = process.argv.slice(2)
+const stat = lstatSync(statePath)
+if (stat.isSymbolicLink() || !stat.isFile()) process.exit(1)
+const { isValidMonitorBudgetState } = await import(pathToFileURL(libPath).href)
+if (!isValidMonitorBudgetState(JSON.parse(readFileSync(statePath, 'utf8')))) process.exit(1)
+NODE
+        die "invalid agent-run budget state"
+}
+
+validate_agent_run_stage() {
+    local lib_path
+    lib_path="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/preflight-capability.mjs"
+    node --input-type=module - "$lib_path" "$agent_stage" <<'NODE' ||
+import { pathToFileURL } from 'node:url'
+const [libPath, stage] = process.argv.slice(2)
+const { RUN_STAGES } = await import(pathToFileURL(libPath).href)
+if (!RUN_STAGES.has(stage)) process.exit(1)
+NODE
+        die "agent-run stage $agent_stage is not in the run stage vocabulary"
+}
+
+check_agent_run_retry() {
+    local monitor="$1" lib_path refusal
+    lib_path="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/preflight-capability.mjs"
+    refusal="$(
+        node --input-type=module - "$lib_path" "$monitor" "$agent_harness" "$agent_model" "$agent_effort" "$agent_role" "$agent_stage" <<'NODE'
+import { readFileSync } from 'node:fs'
+import { pathToFileURL } from 'node:url'
+const [libPath, statePath, harness, model, effort, role, stage] = process.argv.slice(2)
+const { preflightRetry } = await import(pathToFileURL(libPath).href)
+const refusal = preflightRetry(JSON.parse(readFileSync(statePath, 'utf8')), { harness, model, effort, role, stage })
+if (refusal) {
+  console.log(refusal)
+  process.exit(1)
+}
+NODE
+    )" || die "${refusal:-identical retry check failed}"
+}
+
 case "$command_name" in
 reserve-agent-run)
     [ "$writer" = "feature-owner" ] || die "only the feature-branch owner may reserve an agent run"
     [[ "$max_agent_runs" =~ ^(0|[1-9][0-9]*)$ ]] ||
         die "max agent runs must be a non-negative integer"
+    has_tuple=false
+    if [ "$agent_harness_set" = true ] || [ "$agent_model_set" = true ] ||
+        [ "$agent_effort_set" = true ] || [ "$agent_role_set" = true ] ||
+        [ "$agent_stage_set" = true ]; then
+        [ "$agent_harness_set" = true ] && [ "$agent_model_set" = true ] &&
+            [ "$agent_effort_set" = true ] && [ "$agent_role_set" = true ] &&
+            [ "$agent_stage_set" = true ] ||
+            die "agent-run tuple requires --harness, --model, --effort, --role, and --stage"
+        [ -n "$agent_harness" ] && [ -n "$agent_model" ] &&
+            [ -n "$agent_role" ] && [ -n "$agent_stage" ] ||
+            die "agent-run tuple harness, model, role, and stage must be non-empty"
+        validate_agent_run_stage
+        has_tuple=true
+    fi
     if [ ! -e "$state" ]; then
         init_tmp="${state}.tmp.init.$$"
         jq -n '{version: 1, cursor: null, actions: []}' >"$init_tmp"
         mv "$init_tmp" "$state"
     fi
-    jq -e '
-        .version == 1 and (.actions | type == "array") and
-        ((.agent_run_budget // null) == null or
-          (.agent_run_budget | type == "object" and
-           (.max_agent_runs | type == "number" and floor == . and . >= 0) and
-           (.reservations | type == "array") and
-           all(.reservations[];
-             (.event | type == "string" and length > 0) and
-             (.ordinal | type == "number" and floor == . and . > 0))))
-    ' "$state" >/dev/null || die "invalid agent-run budget state"
+    validate_agent_run_budget_state "$state"
+    if [ "$has_tuple" = true ]; then
+        check_agent_run_retry "$state"
+    fi
     recorded_max="$(jq -r '.agent_run_budget.max_agent_runs // empty' "$state")"
     if [ -n "$recorded_max" ] && [ "$recorded_max" -ne "$max_agent_runs" ]; then
         die "max agent runs changed (recorded $recorded_max, supplied $max_agent_runs)"
@@ -1145,6 +1243,29 @@ reserve-agent-run)
         [.agent_run_budget.reservations[]? | select(.event == $event) | .ordinal][0] // empty
     ' "$state")"
     if [ -n "$reserved_ordinal" ]; then
+        existing_outcome="$(jq -r --arg event "$event" '
+            [.agent_run_budget.reservations[]? | select(.event == $event) | (.outcome // empty)][0] // empty
+        ' "$state")"
+        if [ -n "$existing_outcome" ]; then
+            die "agent-run $event has already ended ($existing_outcome); re-arming it is refused"
+        fi
+        if [ "$has_tuple" = true ]; then
+            jq -e --arg event "$event" \
+                --arg harness "$agent_harness" --arg model "$agent_model" \
+                --arg effort "$agent_effort" --arg role "$agent_role" \
+                --arg stage "$agent_stage" '
+                [.agent_run_budget.reservations[] | select(.event == $event)][0] |
+                (.tuple != null) and
+                .tuple.harness == $harness and .tuple.model == $model and
+                .tuple.effort == $effort and .tuple.role == $role and
+                .tuple.stage == $stage
+            ' "$state" >/dev/null || die "agent-run re-arm conflicts with recorded tuple"
+        else
+            jq -e --arg event "$event" '
+                [.agent_run_budget.reservations[] | select(.event == $event)][0] |
+                (.tuple // null) == null
+            ' "$state" >/dev/null || die "agent-run re-arm conflicts with recorded tuple"
+        fi
         printf 'adopt agent-run %s %s/%s\n' "$event" "$reserved_ordinal" "$max_agent_runs"
         exit 0
     fi
@@ -1154,15 +1275,59 @@ reserve-agent-run)
     next_ordinal=$((consumed + 1))
     tmp="${state}.tmp.$$"
     jq --arg event "$event" --argjson max "$max_agent_runs" \
-        --argjson ordinal "$next_ordinal" '
+        --argjson ordinal "$next_ordinal" --argjson has_tuple "$has_tuple" \
+        --arg harness "$agent_harness" --arg model "$agent_model" \
+        --arg effort "$agent_effort" --arg role "$agent_role" \
+        --arg stage "$agent_stage" '
             .agent_run_budget = (.agent_run_budget // {
                 max_agent_runs: $max,
                 reservations: []
             }) |
-            .agent_run_budget.reservations += [{event: $event, ordinal: $ordinal}]
+            .agent_run_budget.reservations += [
+                if $has_tuple then {
+                    event: $event,
+                    ordinal: $ordinal,
+                    tuple: {
+                        harness: $harness,
+                        model: $model,
+                        effort: $effort,
+                        role: $role,
+                        stage: $stage
+                    }
+                } else {
+                    event: $event,
+                    ordinal: $ordinal
+                } end
+            ]
         ' "$state" >"$tmp"
     mv "$tmp" "$state"
     printf 'reserved agent-run %s %s/%s\n' "$event" "$next_ordinal" "$max_agent_runs"
+    ;;
+reconcile-agent-run)
+    [ -n "$observed" ] && [ -f "$observed" ] && [ ! -L "$observed" ] || usage
+    [ -f "$state" ] && [ ! -L "$state" ] || die "monitor state is missing or not a regular file: $state"
+    validate_agent_run_budget_state "$state"
+    [ "$(jq --arg event "$event" '[.agent_run_budget.reservations[]? | select(.event == $event)] | length' "$state")" -eq 1 ] ||
+        die "unknown or duplicate agent-run reservation $event"
+    reservation="$(jq -c --arg event "$event" '.agent_run_budget.reservations[] | select(.event == $event)' "$state")"
+    jq -e --arg event "$event" '
+        type == "object" and .event == $event and .status == "no-required-artifact"
+    ' "$observed" >/dev/null 2>&1 || die "agent-run observation must match the reservation event with status no-required-artifact"
+    existing_outcome="$(jq -r '.outcome // empty' <<<"$reservation")"
+    if [ -n "$existing_outcome" ]; then
+        [ "$existing_outcome" = "no-required-artifact" ] ||
+            die "agent-run $event is already reconciled as $existing_outcome; history cannot be rewritten"
+        printf 'reconciled agent-run %s no-required-artifact\n' "$event"
+        exit 0
+    fi
+    tmp="${state}.tmp.$$"
+    jq --arg event "$event" '
+        .agent_run_budget.reservations |= map(
+            if .event == $event then . + {outcome: "no-required-artifact"} else . end
+        )
+    ' "$state" >"$tmp"
+    mv "$tmp" "$state"
+    printf 'reconciled agent-run %s no-required-artifact\n' "$event"
     ;;
 reserve)
     [ -n "$action" ] && [ -n "$expected_head" ] && [ -n "$writer" ] || usage

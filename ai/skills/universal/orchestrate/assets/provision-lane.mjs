@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Compose existing writers; never acquire a new slate lock or revise a plan.
 // Usage: provision-lane.mjs --slate ID --session ID --owner-token TOKEN
-//                         --lane ID --facts FILE --policy FILE --nonce NONCE [--at UTC]
+//                         --lane ID --facts FILE --policy FILE --nonce NONCE [--model ID] [--at UTC]
 import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -144,12 +144,18 @@ function provision(args) {
   requireId('lane', args.lane)
   requireId('nonce', args.nonce)
   if (!args.facts) throw new UsageError('--facts is required')
+  if (args.model !== undefined && !args.model.trim()) throw new UsageError('--model must be nonempty')
   const at = resolveAt(args.at)
   const { common, root } = stateRoot()
   const planFile = join(root, 'slates', slate, 'plan.json')
   if (!existsSync(planFile)) throw new Refusal(`no plan for slate ${slate}`)
   const facts = readJson(args.facts, 'lane facts')
   validateFacts(facts)
+  const factsModel = facts.codex_model_id !== 'n/a' ? facts.codex_model_id : undefined
+  if (factsModel && args.model && factsModel !== args.model) {
+    throw new Refusal(`facts.codex_model_id (${factsModel}) disagrees with --model (${args.model})`)
+  }
+  const provisionedModel = factsModel ?? args.model
   let conductorRef
   try { conductorRef = git(['symbolic-ref', 'refs/remotes/origin/HEAD']) }
   catch { throw new Refusal('dispatch-preflight: registry-snapshot-unavailable') }
@@ -288,9 +294,13 @@ function provision(args) {
       renameSync(candidate, bindingPath)
     }
     const state = monitor(['state-path', '--run-id', lane.run_id])
+    const tupleFlags = provisionedModel !== undefined
+      ? ['--harness', facts.harness, '--model', provisionedModel, '--effort', facts.effort, '--role', 'implementer', '--stage', 'implement']
+      : []
     monitor(['reserve-agent-run', '--state', state, '--event', `dispatch-${lane.lane}-${args.nonce}`,
       '--max-agent-runs', String(envelope.breadth.max_agent_runs), '--writer', 'feature-owner',
-      '--active-state', active, '--run-id', lane.run_id, '--branch', lane.branch, '--generation', String(generation)])
+      '--active-state', active, '--run-id', lane.run_id, '--branch', lane.branch, '--generation', String(generation),
+      ...tupleFlags])
     // orchestrator-dir is deliberately the sole resolver of this layout.
     // mkdir is performed only after the complete brief passed validation.
     mkdirSync(directory, { recursive: true })
@@ -303,7 +313,7 @@ function provision(args) {
 }
 
 function main(argv) {
-  const flags = new Set(['slate', 'session', 'owner-token', 'lane', 'facts', 'policy', 'nonce', 'at', 'repo-root'])
+  const flags = new Set(['slate', 'session', 'owner-token', 'lane', 'facts', 'policy', 'nonce', 'model', 'at', 'repo-root'])
   return provision(parseFlags(argv, flags, new Set(), new Set(['repo-root'])))
 }
 
