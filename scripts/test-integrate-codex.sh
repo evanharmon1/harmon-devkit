@@ -658,6 +658,7 @@ fail() {
 # `gtimeout` (coreutils), Linux ships `timeout`.
 real_timeout_bin="$(command -v timeout 2>/dev/null || true)"
 real_gtimeout_bin="$(command -v gtimeout 2>/dev/null || true)"
+real_mkdir_bin="$(command -v mkdir 2>/dev/null || true)"
 
 # Watchdog for run_check/run_reap below (not a budget assertion — see those
 # functions). Resolved the same way the helper itself resolves it, since the
@@ -997,6 +998,37 @@ SHIM
 }
 [ -z "$real_timeout_bin" ] || write_timeout_shim timeout "$real_timeout_bin"
 [ -z "$real_gtimeout_bin" ] || write_timeout_shim gtimeout "$real_gtimeout_bin"
+
+write_mkdir_shim() {
+    cat >"${bin_dir}/mkdir" <<SHIM
+#!/usr/bin/env bash
+real_mkdir="$real_mkdir_bin"
+if [ -n "\${STUB_MKDIR_FAIL_LOCK_ONCE:-}" ]; then
+	for arg in "\$@"; do
+		case "\$arg" in
+		*.lock)
+			marker="\${STUB_MKDIR_FAIL_LOCK_ONCE_MARKER:-${test_tmp}/mkdir_lock_failed}"
+			if [ ! -f "\$marker" ]; then
+				touch "\$marker"
+				echo "mkdir: cannot create directory '\$arg': Device or resource busy" >&2
+				exit 1
+			fi
+			;;
+		esac
+	done
+fi
+if [ -n "\${STUB_MKDIR_FAIL_PATH:-}" ]; then
+	for arg in "\$@"; do
+		if [ "\$arg" = "\$STUB_MKDIR_FAIL_PATH" ]; then
+			echo "mkdir: cannot create directory '\$arg': Operation not permitted" >&2
+			exit 1
+		fi
+	done
+fi
+exec "\$real_mkdir" "\$@"
+SHIM
+    chmod +x "${bin_dir}/mkdir"
+}
 
 export PATH="${bin_dir}:$PATH"
 export GH_FIXTURES="$fixtures"
@@ -3129,21 +3161,75 @@ grep -Fq "cycle state lock-held: holder_pid=77777777 age=" <<<"$broker_held_out"
 grep -Fq "inspect and remove manually only when safe" <<<"$broker_held_out" ||
     fail "broker held lock did not print escalation guidance: $broker_held_out"
 
-finder_dir="$(dirname "$finder_state")"
-chmod 0555 "$finder_dir"
+echo "==> #1913: broker trigger handles lock release during contention without leaking lock"
+write_defaults
+cp "${test_tmp}/finder-state-before.json" "$finder_state"
+rm -f "${test_tmp}/mkdir_lock_failed"
+write_mkdir_shim
 set +e
-broker_inacc_out="$("${repo_root}/ai/skills/universal/integrate/assets/gh-write-broker.sh" trigger \
+export STUB_MKDIR_FAIL_LOCK_ONCE=1
+export STUB_MKDIR_FAIL_LOCK_ONCE_MARKER="${test_tmp}/mkdir_lock_failed"
+broker_contention_out="$("${repo_root}/ai/skills/universal/integrate/assets/gh-write-broker.sh" trigger \
     --finder codex-cloud --repo example/repo --pr 493 2>&1)"
-broker_inacc_rc=$?
+broker_contention_rc=$?
+unset STUB_MKDIR_FAIL_LOCK_ONCE STUB_MKDIR_FAIL_LOCK_ONCE_MARKER
 set -e
-chmod 0755 "$finder_dir"
-[ "$broker_inacc_rc" -eq 2 ] || fail "broker inaccessible lock should fail closed: $broker_inacc_out"
-grep -Fq "cycle state lock-inaccessible: path=${finder_state}.lock error_class=permission" <<<"$broker_inacc_out" ||
-    fail "broker inaccessible lock did not report lock-inaccessible with permission: $broker_inacc_out"
-grep -Fq "inspect path and permissions" <<<"$broker_inacc_out" ||
-    fail "broker inaccessible lock did not print escalation guidance: $broker_inacc_out"
-! grep -Fq "lock-held" <<<"$broker_inacc_out" ||
-    fail "broker inaccessible lock reported lock-held: $broker_inacc_out"
+rm -f "${bin_dir}/mkdir" "${test_tmp}/mkdir_lock_failed"
+[ "$broker_contention_rc" -eq 2 ] || fail "broker contention should fail closed: $broker_contention_out"
+[ ! -d "${finder_state}.lock" ] || fail "broker contention leaked lock directory: $broker_contention_out"
+grep -Fq "cycle state lock-inaccessible: path=${finder_state}.lock error_class=unknown" <<<"$broker_contention_out" ||
+    fail "broker contention did not report lock-inaccessible error_class=unknown: $broker_contention_out"
+grep -Fq "inspect path and permissions" <<<"$broker_contention_out" ||
+    fail "broker contention did not print escalation guidance: $broker_contention_out"
+
+echo "==> #1913: broker trigger reports not-a-directory for regular file at lock path"
+touch "${finder_state}.lock"
+set +e
+broker_notadir_out="$("${repo_root}/ai/skills/universal/integrate/assets/gh-write-broker.sh" trigger \
+    --finder codex-cloud --repo example/repo --pr 493 2>&1)"
+broker_notadir_rc=$?
+set -e
+rm -f "${finder_state}.lock"
+[ "$broker_notadir_rc" -eq 2 ] || fail "broker not-a-directory should fail closed: $broker_notadir_out"
+grep -Fq "cycle state lock-inaccessible: path=${finder_state}.lock error_class=not-a-directory" <<<"$broker_notadir_out" ||
+    fail "broker did not report not-a-directory: $broker_notadir_out"
+
+echo "==> #1913: broker trigger path containing 'permission' does not misclassify"
+perm_broker_state="$(git rev-parse --git-path integrate-codex/permission-broker-service/repo/493.json)"
+mkdir -p "$(dirname "$perm_broker_state")"
+cp "${test_tmp}/finder-state-before.json" "$perm_broker_state"
+touch "${perm_broker_state}.lock"
+set +e
+broker_permpath_out="$("${repo_root}/ai/skills/universal/integrate/assets/gh-write-broker.sh" trigger \
+    --repo permission-broker-service/repo --pr 493 2>&1)"
+broker_permpath_rc=$?
+set -e
+rm -f "${perm_broker_state}.lock" "$perm_broker_state"
+rm -rf "$(dirname "$perm_broker_state")"
+[ "$broker_permpath_rc" -eq 2 ] || fail "broker permission-path should fail closed: $broker_permpath_out"
+grep -Fq "cycle state lock-inaccessible: path=${perm_broker_state}.lock error_class=not-a-directory" <<<"$broker_permpath_out" ||
+    fail "broker permission-path misclassified: $broker_permpath_out"
+! grep -Fq "error_class=permission" <<<"$broker_permpath_out" ||
+    fail "broker permission-path reported error_class=permission: $broker_permpath_out"
+
+if [ "$(id -u)" -ne 0 ]; then
+    echo "==> #1913: broker trigger reports not-writable for unwritable parent directory"
+    finder_dir="$(dirname "$finder_state")"
+    chmod 0555 "$finder_dir"
+    set +e
+    broker_inacc_out="$("${repo_root}/ai/skills/universal/integrate/assets/gh-write-broker.sh" trigger \
+        --finder codex-cloud --repo example/repo --pr 493 2>&1)"
+    broker_inacc_rc=$?
+    set -e
+    chmod 0755 "$finder_dir"
+    [ "$broker_inacc_rc" -eq 2 ] || fail "broker inaccessible lock should fail closed: $broker_inacc_out"
+    grep -Fq "cycle state lock-inaccessible: path=${finder_state}.lock error_class=not-writable" <<<"$broker_inacc_out" ||
+        fail "broker inaccessible lock did not report lock-inaccessible with not-writable: $broker_inacc_out"
+    grep -Fq "inspect path and permissions" <<<"$broker_inacc_out" ||
+        fail "broker inaccessible lock did not print escalation guidance: $broker_inacc_out"
+    ! grep -Fq "lock-held" <<<"$broker_inacc_out" ||
+        fail "broker inaccessible lock reported lock-held: $broker_inacc_out"
+fi
 
 echo "==> attach clamps in-window reads and gives post-window retries independent budgets"
 trigger_id=123
@@ -3876,39 +3962,126 @@ rmdir "${state}.lock"
 [ "$locked_check_rc" -eq 2 ] ||
     fail "locked check should fail closed: $locked_check_out"
 
-echo "==> #1913: inaccessible state lock directory reports lock-inaccessible with path and error class"
-unwritable_dir="${test_tmp}/unwritable_parent"
-mkdir -p "$unwritable_dir"
-unwritable_state="${unwritable_dir}/state.json"
-chmod 0555 "$unwritable_dir"
+echo "==> #1913: checker reserve handles lock release during contention without leaking lock"
+write_defaults
+contention_state="${test_tmp}/contention_state.json"
+rm -f "${test_tmp}/mkdir_lock_failed"
+write_mkdir_shim
 set +e
-inacc_perm_out="$("$helper" reserve \
-    --state "$unwritable_state" --repo example/repo --pr 493 \
+export STUB_MKDIR_FAIL_LOCK_ONCE=1
+export STUB_MKDIR_FAIL_LOCK_ONCE_MARKER="${test_tmp}/mkdir_lock_failed"
+inacc_contention_out="$("$helper" reserve \
+    --state "$contention_state" --repo example/repo --pr 493 \
     --head "$head_sha" --attempt 1 2>&1)"
-inacc_perm_rc=$?
+inacc_contention_rc=$?
+unset STUB_MKDIR_FAIL_LOCK_ONCE STUB_MKDIR_FAIL_LOCK_ONCE_MARKER
 set -e
-chmod 0755 "$unwritable_dir"
-[ "$inacc_perm_rc" -eq 2 ] || fail "inaccessible lock (permission) should fail closed: $inacc_perm_out"
-grep -Fq "lock-inaccessible: path=${unwritable_state}.lock error_class=permission" <<<"$inacc_perm_out" ||
-    fail "unwritable parent did not report lock-inaccessible with permission: $inacc_perm_out"
-grep -Fq "inspect path and permissions" <<<"$inacc_perm_out" ||
-    fail "lock-inaccessible did not print escalation guidance: $inacc_perm_out"
-! grep -Fq "lock-held" <<<"$inacc_perm_out" ||
-    fail "inaccessible lock reported lock-held: $inacc_perm_out"
-rm -rf "$unwritable_dir"
+rm -f "${bin_dir}/mkdir" "${test_tmp}/mkdir_lock_failed"
+[ "$inacc_contention_rc" -eq 2 ] || fail "checker contention should fail closed: $inacc_contention_out"
+[ ! -d "${contention_state}.lock" ] || fail "checker contention leaked lock directory: $inacc_contention_out"
+grep -Fq "lock-inaccessible: path=${contention_state}.lock error_class=unknown" <<<"$inacc_contention_out" ||
+    fail "checker contention did not report lock-inaccessible error_class=unknown: $inacc_contention_out"
+grep -Fq "inspect path and permissions" <<<"$inacc_contention_out" ||
+    fail "checker contention did not print escalation guidance: $inacc_contention_out"
 
-missing_parent_state="${test_tmp}/file_blocker/missing/state.json"
-touch "${test_tmp}/file_blocker"
+echo "==> #1913: checker reserve reports not-a-directory for regular file at lock path"
+notadir_state="${test_tmp}/notadir_state.json"
+touch "${notadir_state}.lock"
 set +e
+inacc_notadir_out="$("$helper" reserve \
+    --state "$notadir_state" --repo example/repo --pr 493 \
+    --head "$head_sha" --attempt 1 2>&1)"
+inacc_notadir_rc=$?
+set -e
+rm -f "${notadir_state}.lock"
+[ "$inacc_notadir_rc" -eq 2 ] || fail "checker not-a-directory should fail closed: $inacc_notadir_out"
+grep -Fq "lock-inaccessible: path=${notadir_state}.lock error_class=not-a-directory" <<<"$inacc_notadir_out" ||
+    fail "checker did not report not-a-directory: $inacc_notadir_out"
+grep -Fq "inspect path and permissions" <<<"$inacc_notadir_out" ||
+    fail "checker did not print escalation guidance: $inacc_notadir_out"
+
+echo "==> #1913: checker reserve path containing 'permission' does not misclassify"
+perm_checker_dir="${test_tmp}/permission-checker-service"
+mkdir -p "$perm_checker_dir"
+perm_checker_state="${perm_checker_dir}/state.json"
+touch "${perm_checker_state}.lock"
+set +e
+inacc_permpath_out="$("$helper" reserve \
+    --state "$perm_checker_state" --repo example/repo --pr 493 \
+    --head "$head_sha" --attempt 1 2>&1)"
+inacc_permpath_rc=$?
+set -e
+rm -f "${perm_checker_state}.lock"
+rm -rf "$perm_checker_dir"
+[ "$inacc_permpath_rc" -eq 2 ] || fail "checker permission-path should fail closed: $inacc_permpath_out"
+grep -Fq "lock-inaccessible: path=${perm_checker_state}.lock error_class=not-a-directory" <<<"$inacc_permpath_out" ||
+    fail "checker permission-path misclassified: $inacc_permpath_out"
+! grep -Fq "error_class=permission" <<<"$inacc_permpath_out" ||
+    fail "checker permission-path reported error_class=permission: $inacc_permpath_out"
+
+if [ "$(id -u)" -ne 0 ]; then
+    echo "==> #1913: checker reserve path containing 'read-only' does not misclassify"
+    ro_checker_dir="${test_tmp}/read-only-mirror"
+    mkdir -p "$ro_checker_dir"
+    ro_checker_state="${ro_checker_dir}/state.json"
+    chmod 0555 "$ro_checker_dir"
+    set +e
+    inacc_ropath_out="$("$helper" reserve \
+        --state "$ro_checker_state" --repo example/repo --pr 493 \
+        --head "$head_sha" --attempt 1 2>&1)"
+    inacc_ropath_rc=$?
+    set -e
+    chmod 0755 "$ro_checker_dir"
+    rm -rf "$ro_checker_dir"
+    [ "$inacc_ropath_rc" -eq 2 ] || fail "checker read-only-path should fail closed: $inacc_ropath_out"
+    grep -Fq "lock-inaccessible: path=${ro_checker_state}.lock error_class=not-writable" <<<"$inacc_ropath_out" ||
+        fail "checker read-only-path misclassified: $inacc_ropath_out"
+    ! grep -Fq "error_class=read-only" <<<"$inacc_ropath_out" ||
+        fail "checker read-only-path reported error_class=read-only: $inacc_ropath_out"
+
+    echo "==> #1913: inaccessible state lock directory reports lock-inaccessible with not-writable"
+    unwritable_dir="${test_tmp}/unwritable_parent"
+    mkdir -p "$unwritable_dir"
+    unwritable_state="${unwritable_dir}/state.json"
+    chmod 0555 "$unwritable_dir"
+    set +e
+    inacc_perm_out="$("$helper" reserve \
+        --state "$unwritable_state" --repo example/repo --pr 493 \
+        --head "$head_sha" --attempt 1 2>&1)"
+    inacc_perm_rc=$?
+    set -e
+    chmod 0755 "$unwritable_dir"
+    rm -rf "$unwritable_dir"
+    [ "$inacc_perm_rc" -eq 2 ] || fail "inaccessible lock (not-writable) should fail closed: $inacc_perm_out"
+    grep -Fq "lock-inaccessible: path=${unwritable_state}.lock error_class=not-writable" <<<"$inacc_perm_out" ||
+        fail "unwritable parent did not report lock-inaccessible with not-writable: $inacc_perm_out"
+    grep -Fq "inspect path and permissions" <<<"$inacc_perm_out" ||
+        fail "lock-inaccessible did not print escalation guidance: $inacc_perm_out"
+    ! grep -Fq "lock-held" <<<"$inacc_perm_out" ||
+        fail "inaccessible lock reported lock-held: $inacc_perm_out"
+fi
+
+echo "==> #1913: missing-parent reports error_class=missing-parent and keeps parent creation error"
+missing_parent_base="${test_tmp}/missing_parent_target"
+mkdir -p "$missing_parent_base"
+missing_parent_dir="${missing_parent_base}/child_state_dir"
+missing_parent_state="${missing_parent_dir}/state.json"
+write_mkdir_shim
+set +e
+export STUB_MKDIR_FAIL_PATH="$missing_parent_dir"
 inacc_missing_out="$("$helper" reserve \
     --state "$missing_parent_state" --repo example/repo --pr 493 \
     --head "$head_sha" --attempt 1 2>&1)"
 inacc_missing_rc=$?
+unset STUB_MKDIR_FAIL_PATH
 set -e
-rm -f "${test_tmp}/file_blocker"
+rm -f "${bin_dir}/mkdir"
+rm -rf "$missing_parent_base"
 [ "$inacc_missing_rc" -eq 2 ] || fail "inaccessible lock (missing-parent) should fail closed: $inacc_missing_out"
 grep -Fq "lock-inaccessible: path=${missing_parent_state}.lock error_class=missing-parent" <<<"$inacc_missing_out" ||
     fail "missing parent did not report lock-inaccessible with missing-parent: $inacc_missing_out"
+grep -Fq "Operation not permitted" <<<"$inacc_missing_out" ||
+    fail "missing parent did not preserve parent creation error: $inacc_missing_out"
 grep -Fq "inspect path and permissions" <<<"$inacc_missing_out" ||
     fail "lock-inaccessible did not print escalation guidance: $inacc_missing_out"
 ! grep -Fq "lock-held" <<<"$inacc_missing_out" ||
@@ -4434,6 +4607,26 @@ assert_reap '.reaped' 1
     fail "state locked by a live shepherd was deleted"
 [ ! -f "${reap_root}/example/beta/22.json" ] ||
     fail "one locked entry stopped the rest of the sweep"
+assert_reap '[.entries[] | select(.repo == "example/alpha") | .detail] | first | test("^lock-held: holder_pid=")' "true"
+rmdir "${reap_root}/example/alpha/11.json.lock"
+
+echo "==> #1913: reap distinguishes held lock from inaccessible lock directory"
+write_defaults
+rm -rf "$reap_root"
+seed_state example/alpha 11
+printf '%s\n' MERGED >"${fixtures}/pr-state-11"
+touch "${reap_root}/example/alpha/11.json.lock"
+run_reap "$reap_root"
+[ "$reap_rc" -eq 0 ] || fail "reap with inaccessible lock exited $reap_rc: $reap_out"
+assert_reap '.skipped' 1
+assert_reap '.reaped' 0
+! grep -Fq "state is locked by another shepherd" <<<"$reap_out" ||
+    fail "reap reported 'state is locked by another shepherd' for inaccessible lock: $reap_out"
+grep -Fq "lock-inaccessible: path=${reap_root}/example/alpha/11.json.lock error_class=not-a-directory" <<<"$reap_out" ||
+    fail "reap did not report lock-inaccessible diagnosis: $reap_out"
+grep -Fq "inspect path and permissions" <<<"$reap_out" ||
+    fail "reap did not print escalation guidance: $reap_out"
+rm -f "${reap_root}/example/alpha/11.json.lock"
 
 echo "==> non-state siblings are left alone"
 write_defaults
