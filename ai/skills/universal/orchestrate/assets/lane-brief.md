@@ -346,10 +346,11 @@ and qualifying rounds.
 
 This section is the lane's integration handoff contract with the supervising
 orchestrator. The lane may gather and report integration evidence requested by
-the brief, but it never adjudicates integration findings, edits the PR body,
-replies to review threads, or promotes the PR, and never edits the PR body
-after the draft handoff (the one exception is publishing `policy-disclosure` and
-`deferred-findings` at PR open). Those actions and the readiness
+the brief, but it never adjudicates integration findings, replies to review
+threads, or promotes the PR, and never edits the PR body after the draft
+handoff (at PR open, writing the PR body, the non-rendered policy prose items,
+and publishing `policy-disclosure` and `deferred-findings` are the only
+exceptions). Those actions and the readiness
 decision remain orchestrator-owned under `AGENTS.md` § Who decides, and what
 is delegated. Confidence-stage findings use the decision handshake above. When
 the maintainer tells a lane to drive its own integration, follow `integrate/SKILL.md` §2's rule

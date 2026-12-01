@@ -3890,7 +3890,7 @@ fs.writeFileSync(process.argv[1], JSON.stringify(pr, null, 2));
     if [ "$want_rc" -eq 0 ]; then
         jq -e 'any(.. | objects; .stage? == "challenge" and .cap == 4)' <<<"$OUT" >/dev/null && ok "retro agreement ($case_name)" || bad "retro agreement ($case_name) expected cap=4"
     else
-        jq -e 'any(.. | objects; .stage? == "challenge" and .cap == null)' <<<"$OUT" >/dev/null && ok "retro agreement ($case_name)" || bad "retro agreement ($case_name) expected cap=null"
+        jq -e 'any(.. | objects; .stage? == "challenge" and has("cap") and .cap == null)' <<<"$OUT" >/dev/null && ok "retro agreement ($case_name)" || bad "retro agreement ($case_name) expected cap=null"
     fi
 done
 
