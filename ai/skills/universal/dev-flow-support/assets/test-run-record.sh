@@ -1908,22 +1908,20 @@ for case_spec in \
 done
 pass "pre-cycle writer rejects prior-entry source or verification timestamps on a later integration entry"
 
-node --input-type=module - "$state/runs/run-pre-cycle-bound" "$state/runs/run-pre-cycle" "$asset_dir/dev-flow-exit.mjs" "$tmp" <<'JS'
+node --input-type=module - "$state/runs/run-pre-cycle" "$asset_dir/dev-flow-exit.mjs" "$tmp" <<'JS'
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 
-const [srcDir, preCycleDir, exitPath, tmpDir] = process.argv.slice(2);
+const [preCycleDir, exitPath, tmpDir] = process.argv.slice(2);
 const { integrationExitForRunDir, ExitIndeterminate } = await import(exitPath);
 
-// (a) Unmodified run-pre-cycle-bound and run-pre-cycle
-for (const [name, dirSrc] of [["bound-copy-a", srcDir], ["pre-cycle-copy-a", preCycleDir]]) {
-  const copy = path.join(tmpDir, name);
-  fs.cpSync(dirSrc, copy, { recursive: true });
-  fs.writeFileSync(path.join(copy, "policy.json"), JSON.stringify({ rounds: { integration: 5, remediation: 5 } }));
-  const res = await integrationExitForRunDir(copy, { integrationCap: 5 });
-  assert.ok(!["pre-cycle-chronology", "remediation-malformed"].includes(res?.code), `${name} is not pre-cycle-chronology or remediation-malformed`);
-}
+// (a) Unmodified run-pre-cycle
+const copy = path.join(tmpDir, "pre-cycle-copy-a");
+fs.cpSync(preCycleDir, copy, { recursive: true });
+fs.writeFileSync(path.join(copy, "policy.json"), JSON.stringify({ rounds: { integration: 5, remediation: 5 } }));
+const res = await integrationExitForRunDir(copy, { integrationCap: 5 });
+assert.equal(res.outcome, "continue", "pre-cycle-copy-a resolves");
 
 // Helper to load, mutate run.json on a copy of run-pre-cycle, and run integrationExitForRunDir
 const runMutated = async (name, mutate) => {
@@ -1939,7 +1937,7 @@ const runMutated = async (name, mutate) => {
 
 // (c) Moving the applicable integration entry's entered_at later than the retained evidence is rejected with pre-cycle-chronology
 await assert.rejects(
-  () => runMutated("bound-copy-c", (run) => {
+  () => runMutated("pre-cycle-copy-c", (run) => {
     const idx = run.stage_transitions.findIndex((t) => t.stage === "integration");
     run.stage_transitions[idx].entered_at = "2026-10-01T00:02:30Z";
   }),
@@ -1949,7 +1947,7 @@ await assert.rejects(
 
 // (d) Unreadable applicable entered_at (2026-02-30T00:00:00Z) fails closed with remediation-malformed
 await assert.rejects(
-  () => runMutated("bound-copy-d", (run) => {
+  () => runMutated("pre-cycle-copy-d", (run) => {
     const idx = run.stage_transitions.findIndex((t) => t.stage === "integration");
     run.stage_transitions[idx].entered_at = "2026-02-30T00:00:00Z";
   }),
@@ -1957,7 +1955,81 @@ await assert.rejects(
   "unreadable applicable entered_at fails closed with remediation-malformed",
 );
 JS
-pass "exit reader validates retained run-pre-cycle-bound and fails closed on invalid entered_at"
+pass "exit reader validates retained run-pre-cycle and fails closed on invalid entered_at"
+
+git -C "$repo" branch -f fixture-run-pre-cycle-entry "$pre_cycle_fixed"
+git -C "$pre_cycle_lane" checkout -q fixture-run-pre-cycle-entry
+new_run run-pre-cycle-entry
+write_plan s-pre-cycle-entry 1882:run-pre-cycle-entry
+acquire s-pre-cycle-entry alice
+pre_entry_write() {
+    (cd "$pre_cycle_lane" && PATH="$capture_bin:$PATH" CAPTURE_HEAD="$pre_cycle_fixed" CAPTURE_BASE="$integration_base" \
+        CAPTURE_PRE_CYCLE=1 CAPTURE_PRE_CYCLE_SOURCE="$pre_cycle_source" CAPTURE_PRE_CYCLE_REPLY="${CAPTURE_PRE_CYCLE_REPLY:-$pre_cycle_reply}" \
+        RUN_RECORD_OWNER_TOKEN="$(token_for s-pre-cycle-entry)" node "$asset_dir/run-record.mjs" "$@" --slate s-pre-cycle-entry --session alice --run-id run-pre-cycle-entry)
+}
+pre_entry_write transition --stage claim --exit clean --at 2026-10-01T00:00:00Z >/dev/null
+pre_entry_write transition --stage implement --exit clean --at 2026-10-01T00:00:00Z >/dev/null
+pre_entry_write transition --stage verify --exit clean --at 2026-10-01T00:00:00Z >/dev/null
+pre_entry_write transition --stage challenge --exit clean --at 2026-10-01T00:00:00Z >/dev/null
+pre_entry_write transition --stage security --exit clean --at 2026-10-01T00:00:00Z >/dev/null
+pre_entry_write transition --stage integration --exit clean --at 2026-10-01T00:00:30Z >/dev/null
+pre_entry_write bind-pr --number 493 --url https://github.com/example/repo/pull/493 --at 2026-10-01T00:00:35Z >/dev/null
+pre_entry_write transition --stage implement --exit clean --at 2026-10-01T00:00:40Z >/dev/null
+pre_entry_write transition --stage integration --exit clean --at 2026-10-01T00:01:00Z >/dev/null
+pre_entry_write transition --stage implement --exit clean --at 2026-10-01T00:02:30Z >/dev/null
+pre_entry_write transition --stage integration --exit fixed --at 2026-10-01T00:03:00Z "${pre_cycle_args[@]}" >/dev/null
+
+node --input-type=module - "$state/runs/run-pre-cycle-entry" "$asset_dir/dev-flow-exit.mjs" "$tmp" <<'JS'
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+
+const [entryDir, exitPath, tmpDir] = process.argv.slice(2);
+const { integrationExitForRunDir, ExitIndeterminate } = await import(exitPath);
+
+// Case A: unmodified run-pre-cycle-entry resolves
+const copyA = path.join(tmpDir, "pre-cycle-entry-copy-a");
+fs.cpSync(entryDir, copyA, { recursive: true });
+fs.writeFileSync(path.join(copyA, "policy.json"), JSON.stringify({ rounds: { integration: 5, remediation: 5 } }));
+const resA = await integrationExitForRunDir(copyA, { integrationCap: 5 });
+assert.equal(resA.outcome, "continue", "case A: unmodified run-pre-cycle-entry resolves");
+
+// Case B: set second integration entry's entered_at to 2026-10-01T00:01:01Z -> pre-cycle-chronology
+const copyB = path.join(tmpDir, "pre-cycle-entry-copy-b");
+fs.cpSync(entryDir, copyB, { recursive: true });
+fs.writeFileSync(path.join(copyB, "policy.json"), JSON.stringify({ rounds: { integration: 5, remediation: 5 } }));
+const runBPath = path.join(copyB, "run.json");
+const runB = JSON.parse(fs.readFileSync(runBPath, "utf8"));
+const integrationIndices = runB.stage_transitions.map((t, i) => (t.stage === "integration" ? i : -1)).filter((i) => i !== -1);
+assert.equal(integrationIndices.length, 3, "expected 3 integration transitions before continuing");
+runB.stage_transitions[integrationIndices[1]].entered_at = "2026-10-01T00:01:01Z";
+fs.writeFileSync(runBPath, JSON.stringify(runB, null, 2));
+await assert.rejects(
+  () => integrationExitForRunDir(copyB, { integrationCap: 5 }),
+  (err) => err instanceof ExitIndeterminate && err.code === "pre-cycle-chronology",
+  "case B: second integration entry at 00:01:01Z rejects with pre-cycle-chronology",
+);
+JS
+
+pre_entry_write transition --stage implement --exit clean --at 2026-10-01T00:04:00Z >/dev/null
+pre_entry_write transition --stage integration --exit clean --at 2026-10-01T00:05:00Z >/dev/null
+
+node --input-type=module - "$state/runs/run-pre-cycle-entry" "$asset_dir/dev-flow-exit.mjs" "$tmp" <<'JS'
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+
+const [entryDir, exitPath, tmpDir] = process.argv.slice(2);
+const { integrationExitForRunDir } = await import(exitPath);
+
+// Case C: after later implement + integration at 00:05:00Z, copy still resolves
+const copyC = path.join(tmpDir, "pre-cycle-entry-copy-c");
+fs.cpSync(entryDir, copyC, { recursive: true });
+fs.writeFileSync(path.join(copyC, "policy.json"), JSON.stringify({ rounds: { integration: 5, remediation: 5 } }));
+const resC = await integrationExitForRunDir(copyC, { integrationCap: 5 });
+assert.equal(resC.outcome, "continue", "case C: later integration entry does not invalidate earlier admission");
+JS
+pass "run-pre-cycle-entry proves writer boundary acceptance and reader selection between integration entries"
 # The fixture GH endpoint supplies the trusted registry at the retained base;
 # that base itself must be on the reviewed branch so the real carry proof can
 # derive both canonical three-dot identities from one local graph.
