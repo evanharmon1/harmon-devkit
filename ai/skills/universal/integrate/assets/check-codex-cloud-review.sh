@@ -266,7 +266,9 @@ re-checks the head strictly and never waits.
 
 State locks are never reclaimed automatically. On lock-held, inspect the
 reported PID and age; removing a lock directory is an explicit human recovery
-action performed outside this helper.
+action performed outside this helper. On lock-inaccessible, inspect the
+reported path and error class; resolve directory access permissions manually.
+Neither path routes around a lock.
 EOF
     exit 2
 }
@@ -1037,20 +1039,11 @@ read_state() {
 
 acquire_state_lock() {
     parent=$(dirname "$state_file")
-    mkdir -p "$parent"
+    parent_err=$(mkdir -p "$parent" 2>&1 || true)
     lock_dir="${state_file}.lock"
-    if ! mkdir "$lock_dir" 2>/dev/null; then
-        lock_pid=$(cat "$lock_dir/pid" 2>/dev/null || true)
-        lock_mtime=$(stat -c %Y "$lock_dir" 2>/dev/null ||
-            stat -f %m "$lock_dir" 2>/dev/null || true)
-        lock_now=$(date -u '+%s')
-        lock_age=unknown
-        if grep -Eq '^[0-9]+$' <<<"$lock_mtime" &&
-            [ "$lock_now" -ge "$lock_mtime" ]; then
-            lock_age="$((lock_now - lock_mtime))s"
-        fi
-        lock_holder=${lock_pid:-unknown}
-        die "lock-held: holder_pid=$lock_holder age=$lock_age; inspect and remove manually only when safe"
+    if ! mkdir_err=$(mkdir "$lock_dir" 2>&1); then
+        diag=$(state_lock_diagnosis "$lock_dir" "$mkdir_err" "$parent_err")
+        die "$diag"
     fi
     printf '%s\n' "$$" >"$lock_dir/pid" || {
         rmdir "$lock_dir" 2>/dev/null || true
@@ -3990,10 +3983,10 @@ reap)
             # Only a candidate proven dead is worth locking, and only for the
             # unlink itself.
             reap_lock="${candidate}.lock"
-            if ! mkdir "$reap_lock" 2>/dev/null; then
+            if ! reap_err=$(mkdir "$reap_lock" 2>&1); then
                 reap_lock=
                 action=skipped
-                detail="state is locked by another shepherd"
+                detail=$(state_lock_diagnosis "${candidate}.lock" "$reap_err")
             elif [ "$(cat "$candidate" 2>/dev/null)" != "$state_snapshot" ]; then
                 # Rewritten (or removed) while we were asking GitHub — the
                 # answer we hold describes a file that no longer exists.
@@ -4045,8 +4038,8 @@ reap)
         # LEFT BEHIND. Pruning them read as tidiness and was a race:
         # `acquire_state_lock` does `mkdir -p "$parent"` and then
         # `mkdir "$lock_dir"` non-atomically, so an rmdir landing between the
-        # two makes the second call fail ENOENT — and its error says "state is
-        # locked by another shepherd", naming a lock that does not exist, for a
+        # two makes the second call fail ENOENT — reporting lock-inaccessible
+        # with missing-parent, naming a lock that does not exist, for a
         # reservation of a different PR that was entitled to proceed. An empty
         # directory costs an inode inside the git directory, is invisible to
         # `git status`, is never pushed, and is reused verbatim by the next

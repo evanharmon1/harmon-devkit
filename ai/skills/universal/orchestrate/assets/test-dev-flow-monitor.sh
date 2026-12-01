@@ -1567,4 +1567,132 @@ assert.deepEqual(JSON.parse(undispatched.stdout).checkpoint.undispatched, ['fenc
 console.log('  PASS: resume checkpoint projects scope, budgets, pending decisions and next action with provenance, compactly and read-only')
 NODE
 
+# ── #1915: agent-run tuple reservation and no-required-artifact reconciliation ──
+echo ""
+echo "--- Agent-run tuple reservation and reconciliation (#1915) ---"
+tuple_registry="$(jq '. + {trusted_orchestrator_actor_ids: [12345]}' "${source_root}/agent-registry.json")"
+setup_fixture "$tuple_registry"
+tuple_branch="tuple-branch"
+tuple_run="run-agent-tuple"
+tuple_active="$("$MONITOR" active-path --branch "$tuple_branch" --repo-root "$FIXTURE_REPO")"
+tuple_state="$("$MONITOR" state-path --run-id "$tuple_run" --repo-root "$FIXTURE_REPO")"
+activate_run "$FIXTURE_REPO" "$tuple_run" "$tuple_branch" "$FIXTURE_REV" >/dev/null
+
+# Backwards-compatible call without tuple flags behaves identically.
+legacy_out="$("$MONITOR" reserve-agent-run --state "$tuple_state" --event evt-legacy \
+    --max-agent-runs 4 --writer feature-owner --active-state "$tuple_active" \
+    --run-id "$tuple_run" --branch "$tuple_branch" --generation 1 --repo-root "$FIXTURE_REPO")"
+grep -qF 'reserved agent-run evt-legacy 1/4' <<<"$legacy_out" ||
+    fail "legacy reserve-agent-run output changed: $legacy_out"
+jq -e '.agent_run_budget.reservations[0] == {event: "evt-legacy", ordinal: 1}' "$tuple_state" >/dev/null ||
+    fail "legacy reserve-agent-run altered reservation shape"
+
+# Partial tuple flags and stage outside run vocabulary must refuse without writes.
+before_invalid="$(cat "$tuple_state")"
+for invalid_spec in \
+    'partial:--harness:claude-code:--role:integrator' \
+    'bad_stage:--harness:claude-code:--model:haiku:--effort:low:--role:integrator:--stage:integrate'; do
+    case_name="${invalid_spec%%:*}"
+    rest="${invalid_spec#*:}"
+    IFS=':' read -r -a extra_flags <<<"$rest"
+    inv_rc=0
+    "$MONITOR" reserve-agent-run --state "$tuple_state" --event "evt-$case_name" \
+        --max-agent-runs 4 --writer feature-owner --active-state "$tuple_active" \
+        --run-id "$tuple_run" --branch "$tuple_branch" --generation 1 --repo-root "$FIXTURE_REPO" \
+        "${extra_flags[@]}" >/dev/null 2>&1 || inv_rc=$?
+    [ "$inv_rc" -ne 0 ] || fail "reserve-agent-run accepted invalid case: $case_name"
+    [ "$(cat "$tuple_state")" = "$before_invalid" ] || fail "invalid reserve-agent-run ($case_name) modified monitor.json"
+done
+
+# Full tuple reservation records (harness, model, effort, role, stage), allows empty effort, and enforces re-arm parity.
+tuple_out="$("$MONITOR" reserve-agent-run --state "$tuple_state" --event evt-integrator-1 \
+    --max-agent-runs 4 --writer feature-owner --active-state "$tuple_active" \
+    --run-id "$tuple_run" --branch "$tuple_branch" --generation 1 --repo-root "$FIXTURE_REPO" \
+    --harness claude-code-glm --model flash --effort "" --role integrator --stage integration)"
+grep -qF 'reserved agent-run evt-integrator-1 2/4' <<<"$tuple_out" ||
+    fail "tuple reserve-agent-run output mismatch: $tuple_out"
+jq -e '
+    .agent_run_budget.reservations[1] == {
+        event: "evt-integrator-1",
+        ordinal: 2,
+        tuple: {harness: "claude-code-glm", model: "flash", effort: "", role: "integrator", stage: "integration"}
+    }
+' "$tuple_state" >/dev/null || fail "tuple was not recorded accurately in monitor.json"
+
+rearm_out="$("$MONITOR" reserve-agent-run --state "$tuple_state" --event evt-integrator-1 \
+    --max-agent-runs 4 --writer feature-owner --active-state "$tuple_active" \
+    --run-id "$tuple_run" --branch "$tuple_branch" --generation 1 --repo-root "$FIXTURE_REPO" \
+    --harness claude-code-glm --model flash --effort "" --role integrator --stage integration)"
+grep -qF 'adopt agent-run evt-integrator-1 2/4' <<<"$rearm_out" ||
+    fail "identical tuple re-arm did not adopt: $rearm_out"
+
+rearm_conflict_rc=0
+"$MONITOR" reserve-agent-run --state "$tuple_state" --event evt-integrator-1 \
+    --max-agent-runs 4 --writer feature-owner --active-state "$tuple_active" \
+    --run-id "$tuple_run" --branch "$tuple_branch" --generation 1 --repo-root "$FIXTURE_REPO" \
+    --harness claude-code-glm --model flash --effort high --role integrator --stage integration >/dev/null 2>&1 || rearm_conflict_rc=$?
+[ "$rearm_conflict_rc" -ne 0 ] || fail "conflicting tuple re-arm should be refused"
+
+# Reconcile no-required-artifact preserves slot/tuple, is idempotent, and blocks re-arming or completed rewrites.
+obs_no_artifact="$tmp/obs-no-artifact.json"
+jq -n '{event: "evt-integrator-1", status: "no-required-artifact"}' >"$obs_no_artifact"
+rec_out="$("$MONITOR" reconcile-agent-run --state "$tuple_state" --event evt-integrator-1 \
+    --observed "$obs_no_artifact" --active-state "$tuple_active" --run-id "$tuple_run" \
+    --branch "$tuple_branch" --generation 1 --repo-root "$FIXTURE_REPO")"
+grep -qF 'reconciled agent-run evt-integrator-1 no-required-artifact' <<<"$rec_out" ||
+    fail "reconcile-agent-run output mismatch: $rec_out"
+jq -e '
+    (.agent_run_budget.reservations | length) == 2 and
+    .agent_run_budget.reservations[1].ordinal == 2 and
+    .agent_run_budget.reservations[1].outcome == "no-required-artifact" and
+    .agent_run_budget.reservations[1].tuple.stage == "integration"
+' "$tuple_state" >/dev/null || fail "no-required-artifact reconciliation modified budget or lost tuple"
+
+rec_repeat="$("$MONITOR" reconcile-agent-run --state "$tuple_state" --event evt-integrator-1 \
+    --observed "$obs_no_artifact" --active-state "$tuple_active" --run-id "$tuple_run" \
+    --branch "$tuple_branch" --generation 1 --repo-root "$FIXTURE_REPO")"
+grep -qF 'reconciled agent-run evt-integrator-1 no-required-artifact' <<<"$rec_repeat" ||
+    fail "idempotent reconcile-agent-run failed: $rec_repeat"
+
+before_rearm_ended="$(cat "$tuple_state")"
+rearm_ended_rc=0
+"$MONITOR" reserve-agent-run --state "$tuple_state" --event evt-integrator-1 \
+    --max-agent-runs 4 --writer feature-owner --active-state "$tuple_active" \
+    --run-id "$tuple_run" --branch "$tuple_branch" --generation 1 --repo-root "$FIXTURE_REPO" \
+    --harness claude-code-glm --model flash --effort "" --role integrator --stage integration >/dev/null 2>&1 || rearm_ended_rc=$?
+[ "$rearm_ended_rc" -ne 0 ] || fail "re-arm of a reservation already recorded as no-required-artifact must be refused"
+[ "$(cat "$tuple_state")" = "$before_rearm_ended" ] || fail "refused ended re-arm modified monitor.json"
+
+# A second reservation of a failed tuple under a NEW event must also be refused without spending or refunding a slot.
+new_event_retry_rc=0
+"$MONITOR" reserve-agent-run --state "$tuple_state" --event evt-integrator-retry-new \
+    --max-agent-runs 4 --writer feature-owner --active-state "$tuple_active" \
+    --run-id "$tuple_run" --branch "$tuple_branch" --generation 1 --repo-root "$FIXTURE_REPO" \
+    --harness claude-code-glm --model flash --effort "" --role integrator --stage integration >/dev/null 2>&1 || new_event_retry_rc=$?
+[ "$new_event_retry_rc" -ne 0 ] || fail "new reservation of a failed tuple must be refused"
+[ "$(cat "$tuple_state")" = "$before_rearm_ended" ] || fail "refused new-event retry spent or modified monitor.json"
+
+obs_completed="$tmp/obs-completed.json"
+jq -n '{event: "evt-integrator-1", status: "completed"}' >"$obs_completed"
+completed_rc=0
+"$MONITOR" reconcile-agent-run --state "$tuple_state" --event evt-integrator-1 \
+    --observed "$obs_completed" --active-state "$tuple_active" --run-id "$tuple_run" \
+    --branch "$tuple_branch" --generation 1 --repo-root "$FIXTURE_REPO" >/dev/null 2>&1 || completed_rc=$?
+[ "$completed_rc" -ne 0 ] || fail "reconcile-agent-run must refuse completed status"
+
+# Launch id with effort suffix (gemini-4-hydrogen-high at effort high) reserves, and completed outcome on fresh event is refused.
+"$MONITOR" reserve-agent-run --state "$tuple_state" --event evt-impl-1 \
+    --max-agent-runs 4 --writer feature-owner --active-state "$tuple_active" \
+    --run-id "$tuple_run" --branch "$tuple_branch" --generation 1 --repo-root "$FIXTURE_REPO" \
+    --harness antigravity --model gemini-4-hydrogen-high --effort high --role implementer --stage implement >/dev/null
+obs_impl_completed="$tmp/obs-impl-completed.json"
+jq -n '{event: "evt-impl-1", status: "completed"}' >"$obs_impl_completed"
+impl_completed_rc=0
+"$MONITOR" reconcile-agent-run --state "$tuple_state" --event evt-impl-1 \
+    --observed "$obs_impl_completed" --active-state "$tuple_active" --run-id "$tuple_run" \
+    --branch "$tuple_branch" --generation 1 --repo-root "$FIXTURE_REPO" >/dev/null 2>&1 || impl_completed_rc=$?
+[ "$impl_completed_rc" -ne 0 ] || fail "reconcile-agent-run must only support no-required-artifact"
+
+pass "agent-run tuple reservation and no-required-artifact reconciliation (#1915)"
+
 echo "=== All dev-flow-monitor trust contract tests passed ==="

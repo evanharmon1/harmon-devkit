@@ -825,8 +825,11 @@ transactionally refreshing its claim:
 
 ```sh
 node assets/provision-lane.mjs --slate ID --session ID --owner-token TOKEN \
-  --lane ID --facts lane-facts.json --policy resolved-lane-policy.json --nonce ATTEMPT
+  --lane ID --facts lane-facts.json --policy resolved-lane-policy.json --nonce ATTEMPT [--model ID]
 ```
+
+Without a launch model (`--model`, or `facts.codex_model_id`), the reservation
+records no tuple and the identical-retry guard cannot match it.
 
 For an added lane, widen the lock with `run-record.mjs lock acquire --issues`
 and the existing owner token, then publish the plan revision through #1410's
@@ -1340,7 +1343,18 @@ fallbacks spend the independent rounds envelope and never this implementer
 budget. The monitor pins the total implementer ceiling on the first reservation
 and durably accounts every slot under the active-run lock. A crash after
 reservation spends the slot; an exact event re-arm adopts it without spending
-twice. A changed or exhausted budget blocks before dispatch.
+twice. A changed or exhausted budget blocks before dispatch. An initial lane
+dispatch gives its launch model to `assets/provision-lane.mjs` (`--model` or
+`facts.codex_model_id`) and runs no retry preflight. For every dispatch into an
+existing run that takes a reservation, pass `--run-id`, `--stage` (`implement`
+for initial, proposal, or synthesis dispatches; `challenge`, `review`, or
+`integration` for a remediation fixing that stage's findings), and `--model` to
+`assets/dispatch-preflight.mjs` before calling `reserve-agent-run`, pass the
+matching `--harness`, `--model`, `--effort`, `--role`, and `--stage` flags to
+`reserve-agent-run`, and launch the session with those same `model` and `effort`
+values. When a reserved session ends without the result its brief requires,
+record `no-required-artifact` via `reconcile-agent-run` so both preflight and
+`reserve-agent-run` refuse an identical retry without refunding the slot.
 
 ## Lane launch and waits
 
