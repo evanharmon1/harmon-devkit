@@ -377,10 +377,12 @@ never invokes this command; promotion remains orchestrator-owned.
 
 Publish the `policy-disclosure` and `deferred-findings` sections into the PR
 body with `<support-dir>/render-dev-flow.sh publish --record {{record-directory}} --repo <owner/repo> --pr <n> --head <sha> --sections policy-disclosure,deferred-findings`
-— never copy the disclosure block by hand or write a second hand-made policy
-section (disclosure lines not part of the rendered block, such as rulings and
-operator pins, may still be written as prose outside the markers). Use
-challenge **{{challenge-cap}}**, review **{{review-cap}}**, integration
+— never copy the rendered block by hand or write a second hand-made policy
+section, and never write the rigor and rounds line by hand. Everything in the
+"Resolved policy disclosure" block above that the renderer does not emit (rigor
+source, wall-clock ceiling and deadline, breadth, strategy and its source, role
+tiers, operator pins) must still be written into the PR body as prose outside
+the `policy-disclosure` markers. Use challenge **{{challenge-cap}}**, review **{{review-cap}}**, integration
 **{{integration-cap}}**, and remediation **{{remediation-cap}}** as separate
 ledger denominators. Stop at **{{deadline}}** with a blocker report.
 
