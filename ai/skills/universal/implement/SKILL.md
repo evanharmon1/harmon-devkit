@@ -622,7 +622,7 @@ on with the inline procedure.
    --exit "<rule>: <detail>"` (the next enabled stage — `review` after
    `challenge` only when review's cap is above 0 — otherwise `security`;
    `integration` once the draft PR exists), and `bind-pr` the draft.
-   Publish the PR-body projection with `render-dev-flow.sh publish` as
+   Publish the PR-body projection with `render-dev-flow.sh publish --sections policy-disclosure,deferred-findings` as
    `/review` does. `/integrate` then takes `--record <record_directory>` and
    records promotion with `promote`.
 6. **End the run either way.** A run that stops short of promotion — a
@@ -726,6 +726,14 @@ publishing.
 - `gh pr create --draft`, then fetch `headRefOid,isDraft` and require both the
   pushed SHA and `isDraft == true`. A non-draft result is not the normal
   publication path; stop and reconcile it before integrating.
+- **Publish and verify the rendered PR disclosure.** When a dev-flow-v2 run
+  record exists, publish `policy-disclosure` and `deferred-findings` with
+  `render-dev-flow.sh publish --record <record> --repo "$repo" --pr <n> --head <sha> --sections policy-disclosure,deferred-findings`
+  (never hand-write the policy-disclosure block as prose), read the live PR
+  body back (`gh pr view <n> --repo "$repo" --json body -q .body`), and run
+  `render-dev-flow.sh check-pr-body` on it. If `check-pr-body` fails, the
+  PR-open step is incomplete: stop and report it. Where no run record exists,
+  warn that a retro will report the caps as unknown, and carry on.
 - **Record the implementing model** as soon as the draft is confirmed: the
   four values `model-family`, `model`, `model-version` and `model-effort`
   (harmon-devkit#1262) for the model that **actually ran** this

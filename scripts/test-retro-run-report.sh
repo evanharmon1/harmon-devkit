@@ -3843,5 +3843,25 @@ for target_kind in same separate; do
 done
 REPORT="$original_report"
 
+# harmon-devkit#2011: policy-disclosure rendered by render-dev-flow.mjs parses in retro-run-report.mjs and reports caps without "Caps unknown".
+render_script="$(dirname "$REPORT")/../../dev-flow-support/assets/render-dev-flow.mjs"
+cat >"$d/policy.json" <<'JSON'
+{"rigor":{"level":"thorough","source":"operator"},"rounds":{"challenge":4,"review":4,"integration":5,"remediation":5,"min_rounds":1}}
+JSON
+rendered_pd="$(node "$render_script" policy-disclosure --record "$d" --policy "$d/policy.json")"
+node -e '
+const fs = require("fs");
+const prPath = process.argv[1];
+const rendered = process.argv[2];
+const pr = JSON.parse(fs.readFileSync(prPath, "utf8"));
+pr.body = "Closes #1\n\n<!-- dev-flow:begin:policy-disclosure -->\n" + rendered + "\n<!-- dev-flow:end:policy-disclosure -->\n";
+fs.writeFileSync(prPath, JSON.stringify(pr, null, 2));
+' "$d/pr.json" "$rendered_pd"
+GH_LOG="$d/gh-rendered-pd.log" GH_PR_JSON="$d/pr.json" GH_COMMENTS_DIR="$d/comments" GH_USER_ID="$ACTOR" \
+    run_report "$d" --repo o/r --pr "$PR" --stats-script "$d/stats.mjs" --json
+[ "$RC" -eq 0 ] && ! contains "$OUT" 'Caps unknown' && contains "$OUT" '"cap": 4' &&
+    ok 'rendered policy-disclosure from render-dev-flow.mjs reports caps without Caps unknown' ||
+    bad "rendered policy-disclosure failed in retro-run-report: $RC $OUT $ERR"
+
 echo "retro-run-report: $pass passed, $fail failed, $skip skipped"
 [ "$fail" -eq 0 ]

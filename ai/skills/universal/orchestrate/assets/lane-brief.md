@@ -373,8 +373,12 @@ never invokes this command; promotion remains orchestrator-owned.
 
 ## Resolved policy
 
-Copy the Resolved policy disclosure block above verbatim into the PR body and
-use challenge **{{challenge-cap}}**, review **{{review-cap}}**, integration
+Publish the `policy-disclosure` and `deferred-findings` sections into the PR
+body with `render-dev-flow.sh publish --sections policy-disclosure,deferred-findings`
+— never copy the disclosure block by hand or write a second hand-made policy
+section (disclosure lines not part of the rendered block, such as rulings and
+operator pins, may still be written as prose outside the markers). Use
+challenge **{{challenge-cap}}**, review **{{review-cap}}**, integration
 **{{integration-cap}}**, and remediation **{{remediation-cap}}** as separate
 ledger denominators. Stop at **{{deadline}}** with a blocker report.
 
@@ -394,8 +398,12 @@ ledger denominators. Stop at **{{deadline}}** with a blocker report.
   and any approved environmental-exception line. Sweep the complete sidecar
   directory before publishing.
 - Open with `gh pr create --draft`, then require `isDraft == true` on the exact
-  pushed `headRefOid`. Record the draft handoff in `{{report-path}}`; the
-  orchestrator owns integration adjudication and promotion. Never merge.
+  pushed `headRefOid`. Publish `policy-disclosure` and `deferred-findings` with
+  `render-dev-flow.sh publish --sections policy-disclosure,deferred-findings`,
+  read the live PR body back, and run `render-dev-flow.sh check-pr-body` on it;
+  a failed check means the step is incomplete — stop and report it. Record the
+  draft handoff in `{{report-path}}`; the orchestrator owns integration
+  adjudication and promotion. Never merge.
 
 ## Reporting protocol
 

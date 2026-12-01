@@ -1588,3 +1588,15 @@ for required in \
     esac
 done
 echo 'PASS: lane-brief PR requirements require own-line issue references'
+
+# harmon-devkit#2011: lane-brief.md requires publishing policy-disclosure and deferred-findings via render-dev-flow.sh publish and checking the live PR body.
+for required in \
+    'render-dev-flow.sh publish' \
+    '--sections policy-disclosure,deferred-findings' \
+    'check-pr-body'; do
+    grep -Fq -- "$required" "$rendered_file" || fail "lane-brief omits rendered PR disclosure requirement: $required"
+done
+if grep -Fq -- 'Copy the Resolved policy disclosure block above verbatim into the PR body' "$rendered_file"; then
+    fail "lane-brief still instructs copying Resolved policy disclosure verbatim by hand"
+fi
+echo 'PASS: lane-brief requires rendered policy-disclosure publication and check'

@@ -1740,4 +1740,29 @@ assert_contains "$err" "no matching pass supplied"
 [ ! -f "${pub_record}/.publish-lock" ] ||
     fail "a fail()-triggered process.exit mid-render must not leave the lock behind"
 
+echo "==> check-pr-body: accepts rendered policy-disclosure from --file and stdin, rejects missing/malformed"
+rendered_pd="$test_tmp/rendered-pd.md"
+run policy-disclosure --record "$pub_record" --out "$rendered_pd.inner"
+assert_rc 0
+{
+    printf '<!-- dev-flow:begin:policy-disclosure -->\n'
+    cat "$rendered_pd.inner"
+    printf '<!-- dev-flow:end:policy-disclosure -->\n'
+} >"$rendered_pd"
+run check-pr-body --file "$rendered_pd"
+assert_rc 0
+if ! run check-pr-body <"$rendered_pd" >/dev/null 2>&1; then
+    fail "check-pr-body must accept valid policy-disclosure on stdin"
+fi
+for bad_case in \
+    $'## Resolved policy\nHand-written prose.\n' \
+    $'<!-- dev-flow:begin:policy-disclosure -->\n<!-- dev-flow:begin:policy-disclosure -->\n<!-- dev-flow:end:policy-disclosure -->\n' \
+    $'<!-- dev-flow:begin:policy-disclosure -->\nrigor: `thorough` (`operator`) → challenge ≤4, review ≤4, integration 5, remediation 5, min_rounds 1\n' \
+    $'<!-- dev-flow:begin:policy-disclosure -->\nnot a rigor line\n<!-- dev-flow:end:policy-disclosure -->\n'; do
+    bad_file="$test_tmp/bad-pr-body.md"
+    printf '%s' "$bad_case" >"$bad_file"
+    run check-pr-body --file "$bad_file"
+    assert_rc 1
+done
+
 echo "ai/skills/universal/dev-flow-support/assets/render-dev-flow.mjs publish (fake gh, no network): PASS"

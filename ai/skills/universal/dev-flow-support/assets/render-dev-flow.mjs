@@ -186,7 +186,7 @@ function usageError(message) {
 function parseArgs(argv) {
   if (argv.length === 0) usageError('missing projection or subcommand')
   const command = argv[0]
-  if (command !== 'publish' && !PROJECTIONS.includes(command)) {
+  if (command !== 'publish' && command !== 'check-pr-body' && !PROJECTIONS.includes(command)) {
     usageError(`unknown projection or subcommand: ${command}`)
   }
   const options = { command, sections: null }
@@ -201,6 +201,9 @@ function parseArgs(argv) {
     switch (arg) {
       case '--record':
         options.record = need(arg)
+        break
+      case '--file':
+        options.file = need(arg)
         break
       case '--out':
         options.out = need(arg)
@@ -273,9 +276,11 @@ function parseArgs(argv) {
     }
     i += 1
   }
-  if (!options.record) usageError('--record <dir> is required')
-  if (!fs.existsSync(options.record) || !fs.statSync(options.record).isDirectory()) {
-    usageError(`--record ${options.record} is not a directory`)
+  if (command !== 'check-pr-body') {
+    if (!options.record) usageError('--record <dir> is required')
+    if (!fs.existsSync(options.record) || !fs.statSync(options.record).isDirectory()) {
+      usageError(`--record ${options.record} is not a directory`)
+    }
   }
   if (command === 'publish') {
     if (!options.repo) usageError('publish requires --repo <owner/repo>')
@@ -2039,8 +2044,40 @@ function publishLocked(record, options) {
 
 // ── main ────────────────────────────────────────────────────────────────
 
+function checkPrBody(body) {
+  const beginMarker = '<!-- dev-flow:begin:policy-disclosure -->'
+  const endMarker = '<!-- dev-flow:end:policy-disclosure -->'
+  const policyLineRe =
+    /^rigor:\s*`([^`]*)`\s*\(`([^`]*)`\)\s*→\s*challenge ≤(\d+), review ≤(\d+), integration (\d+)(?: \(\+(\d+) exempt\))?, remediation (\d+), min_rounds (\d+)\s*$/
+  if (typeof body !== 'string' || !body.includes(beginMarker)) {
+    fail('the PR body carries no dev-flow policy-disclosure section')
+  }
+  if (body.indexOf(beginMarker) !== body.lastIndexOf(beginMarker)) {
+    fail('the PR body carries more than one policy-disclosure section')
+  }
+  const start = body.indexOf(beginMarker) + beginMarker.length
+  const end = body.indexOf(endMarker, start)
+  if (end === -1) {
+    fail('the PR body policy-disclosure section is not closed by its end marker')
+  }
+  const lines = body
+    .slice(start, end)
+    .replace(/\r/g, '')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+  if (lines.length === 0 || !policyLineRe.test(lines[0])) {
+    fail('the PR body policy-disclosure section does not open with a parseable rigor line')
+  }
+}
+
 function main(argv) {
   const options = parseArgs(argv)
+  if (options.command === 'check-pr-body') {
+    const body = options.file ? fs.readFileSync(options.file, 'utf8') : fs.readFileSync(0, 'utf8')
+    checkPrBody(body)
+    return
+  }
   const schemasDir = options.schemasDir || process.env.RESULT_SCHEMAS_DIR || DEFAULT_SCHEMAS_DIR
   const record = loadRecord(options.record, schemasDir)
   if (options.verdictFile) {
