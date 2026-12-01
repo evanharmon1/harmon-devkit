@@ -4231,12 +4231,17 @@ unchanged-floors-pin-change|v5.21.5|web-app|true|'20'|'24'|3.50.0|pnpm@10.30.3|$
 EOF
 
 # Verify computed use_node gated pnpm off in general, and skipped_true (default true) remained active.
-expect_ok "discover gates off pnpm when computed use_node is false" \
-    sh -c '! grep -qE "^pin\tpnpm\t" "$1"' sh "$TF/disc-when-gated-off-general/discover.out"
+tf_has_discover_pin() { grep -qE "^$(printf 'pin\t%s\t' "$1")" "$2"; }
+expect_fail "discover gates off pnpm when computed use_node is false" \
+    tf_has_discover_pin pnpm "$TF/disc-when-gated-off-general/discover.out"
+expect_ok "positive control: discover emits pnpm pin row when use_node is true" \
+    tf_has_discover_pin pnpm "$TF/disc-raised-web-app/discover.out"
 expect_ok "discover keeps skipped question when its default is true" \
     grep -qF "extra-skipped" "$TF/disc-when-gated-off-general/discover.out"
-expect_ok "discover omits devcontainer when devcontainer=false" \
-    sh -c '! grep -qE "^pin\tdevcontainer-image\t" "$1"' sh "$TF/disc-when-gated-off-general/discover.out"
+expect_fail "discover omits devcontainer when devcontainer=false" \
+    tf_has_discover_pin devcontainer-image "$TF/disc-when-gated-off-general/discover.out"
+expect_ok "positive control: discover emits devcontainer-image pin row when devcontainer is true" \
+    tf_has_discover_pin devcontainer-image "$TF/disc-raised-web-app/discover.out"
 expect_ok "discover reports unrecognized never as at or above" \
     awk '/package\.json/ { found=1; if ($0 !~ /unrecognized/ || $0 ~ /(^|[[:space:]])(at|above)([[:space:]]|$)/) bad=1 } END { exit (found && !bad ? 0 : 1) }' \
     "$TF/disc-unrecognized-pins/discover.out"
@@ -4483,12 +4488,12 @@ runs:
       with:
         version: 3.50.0
 EOF
-    if [ "$extra" -eq 1 ]; then
-        cat >"$cdir/repo/pnpm-lock.yaml" <<'EOF'
+    cat >"$cdir/repo/pnpm-lock.yaml" <<'EOF'
 lockfileVersion: '9.0'
 settings:
   autoInstallPeers: true
 EOF
+    if [ "$extra" -eq 1 ]; then
         git_commit_all "$cdir/repo" "custom pins and stale lockfile"
         git -C "$cdir/repo" checkout -q -b renovate/node-25
         sed "s/'20.11.0'/'25.0.0'/" "$cdir/repo/.github/actions/setup/action.yml" \
@@ -4527,17 +4532,29 @@ expect_ok "apply updates Dockerfile to target template tag and digest" \
 expect_ok "apply leaves already-above pin untouched" \
     grep -qxF "          node-version: '25'" "$TF/apply-floors/repo/.github/workflows/ci.yml"
 
+tf_extract_diff_lines() {
+    { diff -u "$1" "$2" || [ "$?" -eq 1 ]; } | { grep -E '^[+-]' || true; } | { grep -vE '^(\+\+\+|---)' || true; }
+}
+tf_assert_only_below_pins_diff() {
+    local left="$1" right="$2"
+    [ "$(find "$left" "$right" -name action.yml | wc -l)" -eq 2 ] &&
+        test -f "$left/.github/actions/setup/action.yml" &&
+        test -f "$right/.github/actions/setup/action.yml" &&
+        diff -ru -x .git -x .copier-guarded-update -x .copier-answers.yml -x package.json -x action.yml "$left" "$right" &&
+        test "$(tf_extract_diff_lines "$left/.copier-answers.yml" "$right/.copier-answers.yml")" = "$(printf '%s\n%s' '-_commit: v5.22.0' '+_commit: v5.22.1')" &&
+        test "$(tf_extract_diff_lines "$left/package.json" "$right/package.json")" = "$(printf '%s\n%s' '-  "packageManager": "pnpm@10.30.3+sha512.deadbeef"' '+  "packageManager": "pnpm@11.0.0"')" &&
+        test "$(tf_extract_diff_lines "$left/.github/actions/setup/action.yml" "$right/.github/actions/setup/action.yml")" = "$(printf '%s\n%s\n%s\n%s' "-        node-version: '20.11.0' # keep node" "+        node-version: '24' # keep node" '-        version: 3.50.0' '+        version: 3.51.1')"
+}
 expect_ok "diff between update without floors and update with floors contains only below-floor pin lines" \
-    sh -c 'n1="$(diff -u "$1/package.json" "$2/package.json" | grep -cE "^[+-]  \"packageManager\"")" && [ "$n1" -eq 2 ] &&
-        n2="$(diff -u "$1/.github/actions/setup/action.yml" "$2/.github/actions/setup/action.yml" | grep -cE "^[+-][[:space:]]+(node-version|version):")" && [ "$n2" -eq 4 ] &&
-        diff -u "$1/.github/workflows/ci.yml" "$2/.github/workflows/ci.yml"' sh \
-    "$TF/apply-nofloors/repo" "$TF/apply-floors/repo"
-expect_ok "Renovate branch and stale lockfile produce the exact same pin diffs as clean control" \
-    sh -c 'diff -u "$1/package.json" "$2/package.json" &&
-        diff -u "$1/.github/actions/setup/action.yml" "$2/.github/actions/setup/action.yml" &&
-        diff -u "$1/.github/workflows/ci.yml" "$2/.github/workflows/ci.yml" &&
-        diff -u "$1/.devcontainer/Dockerfile" "$2/.devcontainer/Dockerfile"' sh \
-    "$TF/apply-floors/repo" "$TF/apply-renovate/repo"
+    tf_assert_only_below_pins_diff "$TF/apply-nofloors/repo" "$TF/apply-floors/repo"
+rm -rf "$TF/apply-floors-neg"
+cp -R "$TF/apply-floors/repo" "$TF/apply-floors-neg"
+jq '.devDependencies = {"extra": "1.0.0"}' "$TF/apply-floors-neg/package.json" >"$TF/apply-floors-neg/package.json.tmp" &&
+    mv "$TF/apply-floors-neg/package.json.tmp" "$TF/apply-floors-neg/package.json"
+expect_fail "negative control: exclusivity check fails when an unrelated package.json line changes" \
+    tf_assert_only_below_pins_diff "$TF/apply-nofloors/repo" "$TF/apply-floors-neg"
+expect_ok "Renovate branch and stale lockfile produce the exact same whole-tree state as clean control" \
+    diff -ru -x .git -x .copier-guarded-update "$TF/apply-floors/repo" "$TF/apply-renovate/repo"
 
 tf_reconcile_and_promote() {
     local cdir="$1"

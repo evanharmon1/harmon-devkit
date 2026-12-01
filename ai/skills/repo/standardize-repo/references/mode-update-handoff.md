@@ -59,9 +59,10 @@ heading, the `### Toolchain floors` subsection (every raised pin as tool, path,
 old value and new value, every unverified pin when present — with `none changed`
 phrasing whenever unverified pins remain — `none` when no pins changed and none
 are unverified, or `floors: unknown (no declaration)`), and the named `standardize`
-profile so the carrier's selector
-matches. Also include the same `### Toolchain floors` summary in single-repo
-update PR bodies from `guarded-update-floors/<branch>`.
+profile so the carrier's selector matches. Where the PR body is produced without
+the fleet render (single-repo updates have no separate `### Toolchain floors`
+render command), write the `### Toolchain floors` section by hand from the
+persisted `guarded-update-floors/<branch>` report using the same phrasing.
 
 Commit on the branch with a Conventional-Commits message
 (`chore: update to harmon-init <version>`). Before publication, read the
