@@ -1755,6 +1755,15 @@ run check-pr-body <"$rendered_pd"
 assert_rc 0
 run check-pr-body </dev/null
 assert_rc 1
+(
+    sleep 0.2
+    cat "$rendered_pd"
+) | node "$renderer" check-pr-body >/dev/null 2>&1 || fail "check-pr-body must accept delayed piped stdin"
+(
+    head -n 1 "$rendered_pd"
+    sleep 0.2
+    tail -n +2 "$rendered_pd"
+) | node "$renderer" check-pr-body >/dev/null 2>&1 || fail "check-pr-body must accept chunked piped stdin"
 for valid_case in \
     $'<!-- dev-flow:begin:policy-disclosure -->\nrigor: `thorough` (`operator`) → challenge ≤4, review ≤4, integration 5 (+2 exempt), remediation 5, min_rounds 1\n<!-- dev-flow:end:policy-disclosure -->\n'; do
     valid_file="$test_tmp/valid-pr-body.md"

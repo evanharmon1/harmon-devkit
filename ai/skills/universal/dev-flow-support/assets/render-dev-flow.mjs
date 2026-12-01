@@ -2073,10 +2073,23 @@ function checkPrBody(body) {
   }
 }
 
-function main(argv) {
+async function readStdin() {
+  const chunks = []
+  for await (const chunk of process.stdin) {
+    chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk)
+  }
+  return Buffer.concat(chunks).toString('utf8')
+}
+
+async function main(argv) {
   const options = parseArgs(argv)
   if (options.command === 'check-pr-body') {
-    const body = options.file ? fs.readFileSync(options.file, 'utf8') : fs.readFileSync(0, 'utf8')
+    let body
+    try {
+      body = options.file ? fs.readFileSync(options.file, 'utf8') : await readStdin()
+    } catch (error) {
+      fail(`cannot read PR body: ${error.message}`)
+    }
     checkPrBody(body)
     return
   }
