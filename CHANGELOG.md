@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Releases are cut manually with `task release:patch|minor|major` (never
 automatically on merge).
 
+## [0.74.0](https://github.com/evanharmon1/harmon-devkit/compare/v0.73.0...v0.74.0) (2026-11-30)
+
+
+### Features
+
+* **integrate:** advance a rendered handoff through readiness and catch-up to promotion ([#2196](https://github.com/evanharmon1/harmon-devkit/issues/2196)) ([d8036ed](https://github.com/evanharmon1/harmon-devkit/commit/d8036edf55bdce9e6092b701cd96e095d7e64701))
+* **orchestrate:** define the Herdr tab, process and worktree lifecycle ([#2194](https://github.com/evanharmon1/harmon-devkit/issues/2194)) ([6732c43](https://github.com/evanharmon1/harmon-devkit/commit/6732c43bf019d5f1e8a47b7790130b1481b8aeb3))
+* **standardize-repo:** report a Renovate-health row per repository from a read-only probe ([#2181](https://github.com/evanharmon1/harmon-devkit/issues/2181)) ([2f58569](https://github.com/evanharmon1/harmon-devkit/commit/2f58569a2c5dc134b8177186b722931e166aaad6))
+* **standardize-repo:** report a suspected partial merge as its own audit class ([#2187](https://github.com/evanharmon1/harmon-devkit/issues/2187)) ([c8526f8](https://github.com/evanharmon1/harmon-devkit/commit/c8526f8cb51fecc155aa60b4537619cefd151773))
+
+
+### Bug Fixes
+
+* **dev-flow-support:** discharge a receipted quota-exhausted advisory cycle from the remediation debt guard ([#2191](https://github.com/evanharmon1/harmon-devkit/issues/2191)) ([e616211](https://github.com/evanharmon1/harmon-devkit/commit/e616211f9895abfc6c8fda66d22104ced25d93d3))
+* **implement:** write the issue reference on its own line in the PR body ([#2185](https://github.com/evanharmon1/harmon-devkit/issues/2185)) ([97cc973](https://github.com/evanharmon1/harmon-devkit/commit/97cc973a3b7006aefb2103613fdb92fbc4e88b50))
+* **integrate:** check draft state, tolerate head lag and clamp the codex-cloud budget in the cycle driver ([#2179](https://github.com/evanharmon1/harmon-devkit/issues/2179)) ([ad626bf](https://github.com/evanharmon1/harmon-devkit/commit/ad626bf791f1e4c1bc7f4761671bffd7de8bb8a7))
+* **orchestrate:** classify Copier-conditional validator names in the dependency scan ([#2184](https://github.com/evanharmon1/harmon-devkit/issues/2184)) ([86ab9a9](https://github.com/evanharmon1/harmon-devkit/commit/86ab9a98eb95f4288a0cdda6fd1ff2f6334a0140))
+* **orchestrate:** describe the plan-first lock order for capacity checks ([#2177](https://github.com/evanharmon1/harmon-devkit/issues/2177)) ([1655a8a](https://github.com/evanharmon1/harmon-devkit/commit/1655a8a142a7b0b6aba9a5822af54cdc42ae2821))
+* **standardize-repo:** describe the fleet collector as one line per repository in SKILL.md ([#2190](https://github.com/evanharmon1/harmon-devkit/issues/2190)) ([ba50236](https://github.com/evanharmon1/harmon-devkit/commit/ba502360995c77ae3d5d743c52cd485c1bb01fa2))
+
 ## [0.73.0](https://github.com/evanharmon1/harmon-devkit/compare/v0.72.0...v0.73.0) (2026-11-28)
 
 

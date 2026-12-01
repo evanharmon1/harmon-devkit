@@ -4,14 +4,24 @@
 # (harmon-devkit#1919).
 #
 # Usage: drive-handoff.sh --repo OWNER/REPO --pr N --slate ID --session ID
-#   --run-id ID --result FILE --actor-id ID [--adjudication FILE]
+#   --run-id ID [--result FILE --actor-id ID] [--adjudication FILE]
 #   [--codex-state FILE --codex-repo-dir DIR] [--sections LIST]
 #   [--repo-root DIR] [--owner-token TOKEN] [--command-timeout-ms N]
+#   [--promote] [--retry-catchup] [--allow-edited-root ID]... [--wait-seconds N]
+#   [--interval-seconds N]
 #
 # Run it in the lane's worktree (or name it with --repo-root). --result is the
-# integrator's result file, unchanged. --actor-id is the GitHub account that
-# posts the round's evidence. --sections defaults to deferred-findings. The
-# owner token may come from RUN_RECORD_OWNER_TOKEN. Each command defaults to a
+# integrator's result file, unchanged (optional only with --promote on the
+# checker-only path). --actor-id is the GitHub account that posts the round's
+# evidence (required with --result). --sections defaults to deferred-findings.
+# With --promote, after rendering the PR body (or on the checker-only path),
+# step 8 evaluates readiness-gate.sh, catches a behind draft up through
+# update-branch.sh (with fresh CI via settle-wait.sh checks and eligible Codex
+# verdict carry via check-codex-cloud-review.sh carry), re-runs the gate, and
+# promotes only through promote.sh. --retry-catchup retries an unresolved
+# catch-up request when the PR head has not moved after inspecting GitHub. The
+# owner token may come from
+# RUN_RECORD_OWNER_TOKEN. Each command defaults to a
 # 180000 ms timeout. --command-timeout-ms sets a positive integer in milliseconds.
 # A timeout stops the command's process group. The driver forwards SIGINT,
 # SIGTERM and SIGHUP to that group, then exits by the received signal with
@@ -122,20 +132,27 @@
 # every finding id.
 #
 # Exit codes:
-#   0  handoff rendered: receipt, adjudication, evidence and PR body are current
+#   0  handoff rendered (or --promote progress: catch-up needs a fresh cycle/pass,
+#      or promote.sh exit 12 audit of an already-promoted head)
 #   2  indeterminate or refused: usage, run state, or a failed step or read
+#      (including promote.sh exit 11 and duplicate catch-up on unmoved head)
 #   10 judgment needed: the retained result's findings have no recorded
 #      adjudication
 #   11 waiting: the result, or what its collection still owes, names a
-#      predicate that is still pending
+#      predicate that is still pending (or CI pending from settle-wait.sh or
+#      readiness-gate.sh checks-pending)
 #   12 retry: the result, or what its collection still owes, asks for the one
 #      bounded collection retry. A command timeout uses the driver's own retry
-#      key (drive-handoff.sh:12) and names the command and any stale lock recovery.
+#      key (drive-handoff.sh:12) and names the command and any stale lock recovery
+#      (except promote.sh timeout/signal, which exits 14).
 #      A timeout before the run binds exits 12 with stderr and no stdout.
 #   13 the result is not a handoff: blocked, a stop, no collection record, a
-#      duplicate wakeup that retained no pass, or an adjudicated collection
-#      that owes a stop
-#   14 stale: the head or the review activity moved since the final snapshot
+#      duplicate wakeup that retained no pass, an adjudicated collection that
+#      owes a stop, or a gate/catch-up/promote refusal (promote.sh 10/16/17)
+#   14 stale: the head or the review activity moved since the final snapshot,
+#      or a post-ready mismatch/undo/unknown failure (promote.sh 13/14/15, or
+#      promote.sh timeout/signal leaving remote state unknown)
+#   20 handoff complete: promoted and recorded through promote.sh (exit 0)
 set -euo pipefail
 asset_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 exec node "$asset_dir/drive-handoff.mjs" "$@"
