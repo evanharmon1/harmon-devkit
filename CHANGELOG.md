@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Releases are cut manually with `task release:patch|minor|major` (never
 automatically on merge).
 
+## [0.75.0](https://github.com/evanharmon1/harmon-devkit/compare/v0.74.0...v0.75.0) (2026-12-01)
+
+
+### Features
+
+* **orchestrate:** refuse an identical retry after a session returned no artifact ([#2198](https://github.com/evanharmon1/harmon-devkit/issues/2198)) ([b1dafcf](https://github.com/evanharmon1/harmon-devkit/commit/b1dafcff0ec578571a94bb51e75c0ce9cc071b56))
+
+
+### Bug Fixes
+
+* **dev-flow-support:** bound pre-cycle recovery evidence to the applicable integration entry ([#2206](https://github.com/evanharmon1/harmon-devkit/issues/2206)) ([b1e1935](https://github.com/evanharmon1/harmon-devkit/commit/b1e1935d41b542b6d1fa3d08d07a39a197ac5888))
+* **implement:** publish the policy disclosure through render-dev-flow in lane PR bodies ([#2204](https://github.com/evanharmon1/harmon-devkit/issues/2204)) ([691d588](https://github.com/evanharmon1/harmon-devkit/commit/691d588a3c498e953f02d7e2679675429631bce8))
+* **integrate:** report an inaccessible state lock directory apart from a held lock ([#2202](https://github.com/evanharmon1/harmon-devkit/issues/2202)) ([509f753](https://github.com/evanharmon1/harmon-devkit/commit/509f753aeef213c839fe9212e4ae1b3fac073f03))
+
 ## [0.74.0](https://github.com/evanharmon1/harmon-devkit/compare/v0.73.0...v0.74.0) (2026-11-30)
 
 
