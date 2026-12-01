@@ -1128,29 +1128,8 @@ if grep -q '^api user' "${STUB_CALLS}"; then
     fail "killed auth must not make a REST user probe"
 fi
 
-echo "==> the REST fallback is bounded too"
-if command -v timeout >/dev/null 2>&1 || command -v gtimeout >/dev/null 2>&1; then
-    : >"${STUB_CALLS}"
-    out="$(GH_STUB_USER=hangs NETWORK_TIMEOUT=3 run_gh_section proxy-false-negative)"
-    case "$out" in
-    *"not authenticated -- skipping"*) ;;
-    *) fail "an unanswered REST probe must keep the unauthenticated path: ${out}" ;;
-    esac
-    [ "$(grep -c '^api user' "${STUB_CALLS}" || true)" -eq 1 ] ||
-        fail "the bounded-REST case must actually reach its REST probe"
-fi
-
-echo "==> the REST fallback receives only the safe auth-phase remainder"
 phase_timeout="$(command -v timeout || command -v gtimeout || true)"
 if [ -n "$phase_timeout" ]; then
-    # In each row, status.sh must pass REST N - measured_auth - 1 seconds,
-    # hence 1 <= b <= N-D-1. Whole-second SECONDS can overstate elapsed auth
-    # by nearly one second; N >= D_max+6 leaves a positive safe
-    # budget with three seconds of additional auth latency on every row:
-    # Extra auth latency guaranteed tolerated: 7s for (D=4,N=14), 5s for (D=6,N=14).
-    # The immediate REST stub makes this a budget assertion, not a timing
-    # assertion; the 60s outer timeout is only a hang guard.
-    case_values=("4:14" "6:14")
     timeout_dir="${TMP}/budget-bin"
     timeout_wrapper="${timeout_dir}/timeout"
     timeout_calls="${TMP}/budget-timeout-calls"
@@ -1163,52 +1142,105 @@ budget="${1:-}"
 shift
 command_line="$*"
 case "$command_line" in
-*"gh api user"*)
+*"${STUB_TIMEOUT_PATTERN:-gh api user}"*)
     printf '%s\n' "$budget" >>"${STUB_TIMEOUT_CALLS}"
     ;;
 esac
 exec "${STUB_REAL_TIMEOUT}" "${args[@]}"
 BUDGET_TIMEOUT
     chmod +x "${timeout_wrapper}"
-    for row in "${case_values[@]}"; do
-        auth_delay="${row%%:*}"
-        network_timeout="${row##*:}"
+fi
+
+# run_rest_budget_cases LABEL ROW... — verify proxy-false-negative REST fallback
+# behavior and recorded timeout budget 1 <= b <= N - D - 1 across D:N:user_mode:expected_text rows.
+run_rest_budget_cases() {
+    local label="$1" row="" auth_delay="" network_timeout="" user_mode="" expected_text="" out="" rest_budget=""
+    shift
+    for row in "$@"; do
+        IFS=':' read -r auth_delay network_timeout user_mode expected_text <<<"${row}"
         make_stub proxy-false-negative
         : >"${STUB_CALLS}"
         : >"${timeout_calls}"
         out="$(NO_COLOR=1 NETWORK_TIMEOUT="${network_timeout}" \
-            GH_STUB_AUTH_DELAY="${auth_delay}" GH_STUB_USER=success \
+            GH_STUB_AUTH_DELAY="${auth_delay}" GH_STUB_USER="${user_mode}" \
+            STUB_TIMEOUT_PATTERN="gh api user" \
             STUB_TIMEOUT_CALLS="${timeout_calls}" \
             STUB_REAL_TIMEOUT="${phase_timeout}" \
             PATH="${timeout_dir}:${TMP}/bin:${PATH}" \
             "$phase_timeout" 60 "${WITH_BOARD}" gh 2>&1)" ||
-            fail "auth and immediate REST exceeded the hang guard at delay ${auth_delay}: ${out}"
+            fail "${label} exceeded the hang guard at D=${auth_delay}, N=${network_timeout}: ${out}"
         case "$out" in
-        *"could not read token scopes from gh auth status"*) ;;
-        *) fail "immediate REST fallback did not succeed at delay ${auth_delay}: ${out}" ;;
+        *"${expected_text}"*) ;;
+        *) fail "unexpected ${label} output at D=${auth_delay}, N=${network_timeout}: ${out}" ;;
         esac
         [ "$(grep -c '^api user' "${STUB_CALLS}" || true)" -eq 1 ] ||
-            fail "the case must make exactly one REST fallback at auth delay ${auth_delay}"
+            fail "${label} must reach exactly one REST probe at D=${auth_delay}, N=${network_timeout}"
         [ "$(wc -l <"${timeout_calls}" | tr -d ' ')" -eq 1 ] ||
-            fail "the case must record exactly one REST timeout budget at auth delay ${auth_delay}; recorded budgets: $(cat "${timeout_calls}" 2>/dev/null || true)"
+            fail "${label} must record exactly one REST timeout budget at D=${auth_delay}, N=${network_timeout}; recorded budgets: $(cat "${timeout_calls}" 2>/dev/null || true)"
         rest_budget="$(cat "${timeout_calls}")"
         [ "${rest_budget}" -ge 1 ] &&
             [ "${rest_budget}" -le "$((network_timeout - auth_delay - 1))" ] ||
             fail "REST budget ${rest_budget} violates 1 <= b <= N-D-1 at N=${network_timeout}, D=${auth_delay}"
     done
+}
+
+echo "==> the REST fallback is bounded too"
+if [ -n "$phase_timeout" ]; then
+    # Each row is D:N:user_mode:expected_text (D = stubbed first gh delay, N = NETWORK_TIMEOUT).
+    # No assertion reads a wall-clock timestamp or finish time; only bounded termination,
+    # output wording, and the recorded timeout budget 1 <= b <= N - D - 1 are asserted.
+    bounded_rest_cases=(
+        "0:6:hangs:not authenticated -- skipping"                      # remaining = 6 - 0 - 1 = 5; tolerates >= 3 s extra latency (4 s raw, 3 s with 1 s SECONDS overstatement)
+        "3:10:success:could not read token scopes from gh auth status" # remaining = 10 - 3 - 1 = 6; tolerates >= 3 s extra latency (5 s raw, 4 s with 1 s SECONDS overstatement) on top of D=3
+    )
+    run_rest_budget_cases "bounded-REST case" "${bounded_rest_cases[@]}"
+fi
+
+echo "==> the REST fallback receives only the safe auth-phase remainder"
+if [ -n "$phase_timeout" ]; then
+    # In each row, status.sh must pass REST N - measured_auth - 1 seconds,
+    # hence 1 <= b <= N-D-1. Whole-second SECONDS can overstate elapsed auth
+    # by nearly one second; N >= D_max+6 leaves a positive safe
+    # budget with three seconds of additional auth latency on every row:
+    # Extra auth latency guaranteed tolerated: 7s for (D=4,N=14), 5s for (D=6,N=14).
+    # The immediate REST stub makes this a budget assertion, not a timing
+    # assertion; the 60s outer timeout is only a hang guard.
+    shared_budget_cases=(
+        "4:14:success:could not read token scopes from gh auth status" # remaining = 14 - 4 - 1 = 9; tolerates >= 3 s extra latency (8 s raw, 7 s with 1 s SECONDS overstatement)
+        "6:14:success:could not read token scopes from gh auth status" # remaining = 14 - 6 - 1 = 7; tolerates >= 3 s extra latency (6 s raw, 5 s with 1 s SECONDS overstatement)
+    )
+    run_rest_budget_cases "shared-budget case" "${shared_budget_cases[@]}"
 fi
 
 echo "==> no REST call starts when the safe auth-phase remainder is exhausted"
-: >"${STUB_CALLS}"
-out="$(GH_STUB_AUTH_DELAY=1 GH_STUB_USER=success NETWORK_TIMEOUT=2 \
-    run_gh_section proxy-false-negative)"
-case "$out" in
-*"not authenticated -- skipping"*) ;;
-*) fail "an exhausted auth budget must keep the original skip wording: ${out}" ;;
-esac
-if grep -q '^api user' "${STUB_CALLS}"; then
-    fail "REST must not start without time left in the auth phase"
-fi
+# Each row is elapsed_override:expected_api_calls:network_timeout:expected_text.
+# elapsed_override=__UNSET__ leaves STATUS_AUTH_ELAPSED unset; non-numeric values fall back to the real clock.
+exhausted_remainder_cases=(
+    "9:0:10:not authenticated -- skipping"                           # STATUS_AUTH_ELAPSED=9 -> remaining = 10 - 9 - 1 = 0 deterministically; 0 s stub delay leaves 10 s margin before kill
+    "__UNSET__:1:10:could not read token scopes from gh auth status" # unset path: remaining = 10 - 0 - 1 = 9; tolerates >= 3 s extra latency (8 s raw, 7 s with 1 s SECONDS overstatement)
+    "bogus:1:10:could not read token scopes from gh auth status"     # non-numeric ignored -> remaining = 10 - 0 - 1 = 9; tolerates >= 3 s extra latency (8 s raw, 7 s with 1 s SECONDS overstatement)
+    "-1:1:10:could not read token scopes from gh auth status"        # negative ignored -> remaining = 10 - 0 - 1 = 9; tolerates >= 3 s extra latency (8 s raw, 7 s with 1 s SECONDS overstatement)
+)
+for row in "${exhausted_remainder_cases[@]}"; do
+    IFS=':' read -r elapsed_override expected_api_calls network_timeout expected_text <<<"${row}"
+    : >"${STUB_CALLS}"
+    if [ "${elapsed_override}" = "__UNSET__" ]; then
+        out="$( (
+            unset STATUS_AUTH_ELAPSED
+            GH_STUB_AUTH_DELAY=0 GH_STUB_USER=success NETWORK_TIMEOUT="${network_timeout}" \
+                run_gh_section proxy-false-negative
+        ))"
+    else
+        out="$(STATUS_AUTH_ELAPSED="${elapsed_override}" GH_STUB_AUTH_DELAY=0 GH_STUB_USER=success \
+            NETWORK_TIMEOUT="${network_timeout}" run_gh_section proxy-false-negative)"
+    fi
+    case "$out" in
+    *"${expected_text}"*) ;;
+    *) fail "unexpected exhausted-remainder output for STATUS_AUTH_ELAPSED=${elapsed_override}: ${out}" ;;
+    esac
+    [ "$(grep -c '^api user' "${STUB_CALLS}" || true)" -eq "${expected_api_calls}" ] ||
+        fail "expected ${expected_api_calls} REST probe(s) for STATUS_AUTH_ELAPSED=${elapsed_override}"
+done
 
 echo "==> both gh probes are direct children of their bounded calls"
 if [ -n "$phase_timeout" ]; then
@@ -1404,21 +1436,44 @@ if [ -n "$phase_timeout" ]; then
         fail "an exhausted auth phase must not make any further gh call"
 
     echo "==> an old gh retry cannot restart the auth phase deadline"
-    : >"$STUB_CALLS"
-    # After 1s on --active, at most 3s of the 5s phase are safely left. The
-    # retry's 4s reply would succeed under a fresh 5s bound, but must time out.
-    out="$(NETWORK_TIMEOUT=5 GH_STUB_ACTIVE_DELAY=1 GH_STUB_NO_ACTIVE_DELAY=4 \
-        GH_STUB_USER=success run_gh_section no-active-flag)"
-    case "$out" in
-    *"not authenticated"*) fail "a timed-out legacy retry must not report missing auth: ${out}" ;;
-    *"timed out"*) ;;
-    *) fail "the legacy retry received a fresh deadline: ${out}" ;;
-    esac
-    [ "$(grep -c '^auth status' "$STUB_CALLS" || true)" -eq 2 ] ||
-        fail "the remaining-budget case must exercise the legacy retry"
-    if grep -q '^api user' "$STUB_CALLS"; then
-        fail "a timed-out legacy retry must not make a REST user probe"
-    fi
+    # Each row is active_delay:N:no_active_delay:expected_text.
+    # No assertion reads a wall-clock timestamp or finish time; only bounded retry
+    # execution, output wording, and the recorded timeout budget 1 <= b <= N - D - 1 are asserted.
+    legacy_retry_cases=(
+        "1:7:30:timed out"           # remaining = 7 - 1 - 1 = 5; tolerates >= 3 s extra latency (4 s raw, 3 s with 1 s SECONDS overstatement)
+        "4:11:0:token has 'project'" # remaining = 11 - 4 - 1 = 6; tolerates >= 3 s extra latency (5 s raw, 4 s with 1 s SECONDS overstatement) on top of D=4
+    )
+    for row in "${legacy_retry_cases[@]}"; do
+        IFS=':' read -r active_delay network_timeout no_active_delay expected_text <<<"${row}"
+        make_stub no-active-flag
+        : >"$STUB_CALLS"
+        : >"${timeout_calls}"
+        out="$(NO_COLOR=1 NETWORK_TIMEOUT="${network_timeout}" \
+            GH_STUB_ACTIVE_DELAY="${active_delay}" GH_STUB_NO_ACTIVE_DELAY="${no_active_delay}" \
+            GH_STUB_USER=success \
+            STUB_TIMEOUT_PATTERN="gh auth status --hostname" \
+            STUB_TIMEOUT_CALLS="${timeout_calls}" \
+            STUB_REAL_TIMEOUT="${phase_timeout}" \
+            PATH="${timeout_dir}:${TMP}/bin:${PATH}" \
+            "$phase_timeout" 60 "${WITH_BOARD}" gh 2>&1)" ||
+            fail "legacy-retry case failed at D=${active_delay}, N=${network_timeout}: ${out}"
+        case "$out" in
+        *"not authenticated"*) fail "a legacy retry must not report missing auth: ${out}" ;;
+        *"${expected_text}"*) ;;
+        *) fail "unexpected legacy-retry output at D=${active_delay}, N=${network_timeout}: ${out}" ;;
+        esac
+        [ "$(grep -c '^auth status' "$STUB_CALLS" || true)" -eq 2 ] ||
+            fail "the remaining-budget case must exercise the legacy retry at D=${active_delay}, N=${network_timeout}"
+        if grep -q '^api user' "$STUB_CALLS"; then
+            fail "a legacy retry case must not make a REST user probe at D=${active_delay}, N=${network_timeout}"
+        fi
+        [ "$(wc -l <"${timeout_calls}" | tr -d ' ')" -eq 1 ] ||
+            fail "the legacy-retry case must record exactly one retry timeout budget at D=${active_delay}, N=${network_timeout}; recorded budgets: $(cat "${timeout_calls}" 2>/dev/null || true)"
+        retry_budget="$(cat "${timeout_calls}")"
+        [ "${retry_budget}" -ge 1 ] &&
+            [ "${retry_budget}" -le "$((network_timeout - active_delay - 1))" ] ||
+            fail "legacy-retry budget ${retry_budget} violates 1 <= b <= N-D-1 at N=${network_timeout}, D=${active_delay}"
+    done
 
     echo "==> a failed old gh retry recovers with exactly one bounded REST probe"
     : >"$STUB_CALLS"
