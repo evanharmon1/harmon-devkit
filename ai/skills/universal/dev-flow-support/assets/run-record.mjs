@@ -932,13 +932,25 @@ function preCycleRemediationRecord(record, stage, args, remediation, context) {
   if (!['P0', 'P1'].includes(original) || !['P0', 'P1'].includes(adjudicated) || original !== adjudicated) {
     throw new Refusal('pre-cycle remediation preserves its original P0/P1 exactly; it cannot be lowered or re-scored')
   }
+  const integrationEntries = record.stage_transitions.filter((transition) => transition?.stage === 'integration')
+  const latestIntegrationEntry = integrationEntries.at(-1)
+  const integrationEnteredAt = typeof latestIntegrationEntry?.entered_at === 'string'
+    ? Date.parse(latestIntegrationEntry.entered_at)
+    : Number.NaN
+  if (Number.isNaN(integrationEnteredAt)) {
+    throw new Refusal('pre-cycle remediation requires a readable entered_at on the applicable integration entry')
+  }
   const sourceCreatedAt = timestamp('pre-cycle-source-created-at')
   const sourceUpdatedAt = timestamp('pre-cycle-source-updated-at')
   const verifiedAt = timestamp('pre-cycle-verification-created-at')
   const verifiedUpdatedAt = timestamp('pre-cycle-verification-updated-at')
-  if (!(Date.parse(sourceCreatedAt) <= Date.parse(sourceUpdatedAt) && Date.parse(verifiedAt) <= Date.parse(verifiedUpdatedAt) &&
+  // Bounding source.created_at and verification.created_at to >= integrationEnteredAt
+  // also bounds source.updated_at and verification.updated_at because
+  // sourceCreatedAt <= sourceUpdatedAt and verifiedAt <= verifiedUpdatedAt are enforced below.
+  if (!(integrationEnteredAt <= Date.parse(sourceCreatedAt) && integrationEnteredAt <= Date.parse(verifiedAt) &&
+      Date.parse(sourceCreatedAt) <= Date.parse(sourceUpdatedAt) && Date.parse(verifiedAt) <= Date.parse(verifiedUpdatedAt) &&
       Date.parse(sourceUpdatedAt) <= Date.parse(verifiedUpdatedAt) && Date.parse(verifiedUpdatedAt) <= Date.parse(args.at))) {
-    throw new Refusal('pre-cycle source revision, verification, and remediation entry must be chronologically ordered')
+    throw new Refusal('pre-cycle source revision, verification, and remediation entry must be chronologically ordered and not precede the applicable integration entry')
   }
   const sourceHead = sha('pre-cycle-source-head')
   const verificationHead = sha('pre-cycle-verification-head')

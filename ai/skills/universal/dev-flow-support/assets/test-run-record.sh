@@ -1865,6 +1865,48 @@ expect_refused "pre-cycle writer refuses a retained reservation before verificat
     "before the first retained review reservation" \
     pre_write transition --stage integration --exit fixed --at 2026-10-01T00:04:00Z "${pre_cycle_late_args[@]}"
 pass "a real retained reserve authority blocks late pre-cycle recovery before any settlement"
+
+git -C "$repo" branch -f fixture-run-pre-cycle-bound "$pre_cycle_fixed"
+git -C "$pre_cycle_lane" checkout -q fixture-run-pre-cycle-bound
+new_run run-pre-cycle-bound
+write_plan s-pre-cycle-bound 1881:run-pre-cycle-bound
+acquire s-pre-cycle-bound alice
+pre_bound_write() {
+    (cd "$pre_cycle_lane" && PATH="$capture_bin:$PATH" CAPTURE_HEAD="$pre_cycle_fixed" CAPTURE_BASE="$capture_base" RUN_RECORD_OWNER_TOKEN="$(token_for s-pre-cycle-bound)" node "$asset_dir/run-record.mjs" "$@" --slate s-pre-cycle-bound --session alice --run-id run-pre-cycle-bound)
+}
+pre_bound_write transition --stage claim --exit clean --at 2026-10-01T00:00:10Z >/dev/null
+pre_bound_write transition --stage implement --exit clean --at 2026-10-01T00:00:20Z >/dev/null
+pre_bound_write transition --stage verify --exit clean --at 2026-10-01T00:00:30Z >/dev/null
+pre_bound_write transition --stage security --exit clean --at 2026-10-01T00:00:40Z >/dev/null
+pre_bound_write transition --stage integration --exit clean --at 2026-10-01T00:01:00Z >/dev/null
+pre_bound_write bind-pr --number 493 --url https://github.com/example/repo/pull/493 --at 2026-10-01T00:01:05Z >/dev/null
+pre_bound_write transition --stage implement --exit clean --at 2026-10-01T00:02:40Z >/dev/null
+pre_bound_write transition --stage integration --exit clean --at 2026-10-01T00:03:00Z >/dev/null
+for case_spec in \
+    "source 1s before latest integration entry|2026-10-01T00:02:59Z|2026-10-01T00:03:10Z" \
+    "verification 1s before latest integration entry|2026-10-01T00:03:00Z|2026-10-01T00:02:59Z"; do
+    IFS='|' read -r case_label src_ts ver_ts <<<"$case_spec"
+    expect_refused "pre-cycle writer rejects $case_label" \
+        "applicable integration entry" \
+        pre_bound_write transition --stage integration --exit fixed --at 2026-10-01T00:03:30Z \
+        --remediation-head "$pre_cycle_fixed" --remediation-findings "" \
+        --pre-cycle-finding-id pre-cycle-coderabbit-4483086831 \
+        --pre-cycle-original-priority P1 \
+        --pre-cycle-adjudicated-priority P1 \
+        --pre-cycle-source-head "$pre_cycle_source" \
+        --pre-cycle-source-comment-id 4483086831 \
+        --pre-cycle-source-actor-id 136622811 \
+        --pre-cycle-source-created-at "$src_ts" \
+        --pre-cycle-source-updated-at "$src_ts" \
+        --pre-cycle-source-digest "$pre_cycle_source_digest" \
+        --pre-cycle-verification-head "$pre_cycle_fixed" \
+        --pre-cycle-verification-reply-id 4483086901 \
+        --pre-cycle-verification-actor-id 136622811 \
+        --pre-cycle-verification-created-at "$ver_ts" \
+        --pre-cycle-verification-updated-at 2026-10-01T00:03:15Z \
+        --pre-cycle-verification-digest "$pre_cycle_reply_digest"
+done
+pass "pre-cycle writer rejects prior-entry source or verification timestamps on a later integration entry"
 # The fixture GH endpoint supplies the trusted registry at the retained base;
 # that base itself must be on the reviewed branch so the real carry proof can
 # derive both canonical three-dot identities from one local graph.

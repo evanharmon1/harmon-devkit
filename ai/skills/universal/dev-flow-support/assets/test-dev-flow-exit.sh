@@ -1243,6 +1243,24 @@ for (const mutate of [
     (error) => error instanceof ExitIndeterminate && error.code.startsWith("pre-cycle-"),
   );
 }
+for (const { label, integrationEnteredAt, expectedCode } of [
+  { label: "equal to source.created_at", integrationEnteredAt: Date.parse("2026-01-01T00:01:00Z"), expectedCode: null },
+  { label: "before source.created_at", integrationEnteredAt: Date.parse("2026-01-01T00:00:30Z"), expectedCode: null },
+  { label: "source 1s before integration entry", integrationEnteredAt: Date.parse("2026-01-01T00:01:01Z"), expectedCode: "pre-cycle-chronology" },
+]) {
+  const item = preCycle();
+  const entry = { ...reserved(item), integrationEnteredAt };
+  if (expectedCode === null) {
+    const ok = await computeIntegrationExit([cleanCycle], 4, { preCycles: [entry] });
+    assert.equal(ok.action, "settle", label);
+  } else {
+    await assert.rejects(
+      () => computeIntegrationExit([cleanCycle], 4, { preCycles: [entry] }),
+      (error) => error instanceof ExitIndeterminate && error.code === expectedCode,
+      label,
+    );
+  }
+}
 console.log("pre-cycle remediation chronology check OK");
 JS
 
