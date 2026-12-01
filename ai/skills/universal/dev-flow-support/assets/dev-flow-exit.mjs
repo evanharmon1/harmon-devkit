@@ -1879,10 +1879,8 @@ function loadRemediationPushes(runRecord, adjudications = [], dir = null, integr
       if (!admission || admission.transition_index !== index || admission.remediation_head !== rem.head || canonical(admission.findings) !== canonical(rem.pre_cycle?.findings)) {
         throw integrationIndeterminate(`stage_transitions[${index}] has no matching independently retained pre-cycle admission`, 'pre-cycle-admission-missing');
       }
-      const integrationEnteredAt = typeof priorIntegrationEntry?.entered_at === "string"
-        ? Date.parse(priorIntegrationEntry.entered_at)
-        : NaN;
-      if (Number.isNaN(integrationEnteredAt)) {
+      const integrationEnteredAt = realInstant(priorIntegrationEntry?.entered_at);
+      if (integrationEnteredAt === null) {
         throw integrationIndeterminate(`stage_transitions[${index}] has pre-cycle remediation whose preceding integration entry lacks a readable entered_at`, "remediation-malformed");
       }
       usedAdmissions.add(digest);
@@ -1928,7 +1926,10 @@ function validatePreCycleEvidence(preCycles, cycles, requiresCodex = true) {
   }
   let previous = "genesis";
   const ids = new Set();
-  for (const { index, head, at, evidence, firstReservation = null, integrationEnteredAt = null } of preCycles) {
+  for (const { index, head, at, evidence, firstReservation = null, integrationEnteredAt } of preCycles) {
+    if (typeof integrationEnteredAt !== "number" || !Number.isFinite(integrationEnteredAt)) {
+      throw integrationIndeterminate(`pre-cycle remediation at stage_transitions[${index}] has no valid integration entry timestamp`, "remediation-malformed");
+    }
     const source = evidence?.source;
     const verification = evidence?.verification;
     if (!evidence || typeof evidence !== "object" || !source || !verification ||
@@ -1956,7 +1957,7 @@ function validatePreCycleEvidence(preCycles, cycles, requiresCodex = true) {
     // sourceCreatedAt <= sourceUpdatedAt and verificationCreatedAt <= verifiedAt are enforced below.
     if (source.head === verification.head || verification.head !== head || sourceCreatedAt === null || sourceUpdatedAt === null || verificationCreatedAt === null || verifiedAt === null ||
         !(sourceCreatedAt <= sourceUpdatedAt && verificationCreatedAt <= verifiedAt && sourceUpdatedAt <= verifiedAt && verifiedAt <= at &&
-          (integrationEnteredAt === null || (integrationEnteredAt <= sourceCreatedAt && integrationEnteredAt <= verificationCreatedAt)) &&
+          integrationEnteredAt <= sourceCreatedAt && integrationEnteredAt <= verificationCreatedAt &&
           (firstReservation === null || verifiedAt < firstReservation))) {
       throw integrationIndeterminate(`pre-cycle remediation at stage_transitions[${index}] has invalid finding/fix chronology`, "pre-cycle-chronology");
     }
