@@ -4830,7 +4830,7 @@ expect_ok "schema_version 1 step declaration raises task, node, and pnpm" \
         grep -qxF "        version: 3.51.1" "$1/.github/actions/setup/action.yml" &&
         grep -qxF "        node-version: '\''24'\''" "$1/.github/actions/setup/action.yml"' sh "$TF_V1STEP_CASE/repo"
 
-# Findings 1 & 8: pre-applying prerequisites refuse cleanly before Copier; conflicts defer to apply-floors.
+# Prerequisites refuse cleanly before applying phase or Copier.
 TF_PREREQ_CASE="$TF/prereq-refusal"
 tf_write_repo "$TF_PREREQ_CASE/repo" "$TF_APPLY_BASE" web-app true "'24'" "'24'" 3.51.1 "pnpm@10.0.0" "$TF_DEVCONTAINER_OLD"
 tf_prepare_discover "$TF_PREREQ_CASE" "$TF_APPLY_ORIGIN" "$TF_PREREQ_CASE/repo" v5.22.1 >/dev/null
@@ -4863,123 +4863,6 @@ expect_ok "corrupt-state refusal writes no apply-phase and leaves .copier-answer
     sh -c '! test -e "$1/.copier-guarded-update/apply-phase" &&
         test "$(git hash-object "$1/.copier-answers.yml")" = "$2"' sh \
     "$TF_PREREQ_CASE/repo" "$tf_prereq_answers_before"
-
-# Conflict workflow end-to-end: conflict on below-floor pin -> apply exit 0 -> promote refuses ->
-# reconcile -> apply-floors refuses with markers -> resolve markers -> apply-floors exit 0 -> promote exit 0.
-TF_CONFLICT_ORIGIN="$TF/conflict-origin"
-tf_make_template "$TF_CONFLICT_ORIGIN"
-cat >>"$TF_CONFLICT_ORIGIN/copier.yml" <<'EOF'
-_skip_if_exists:
-  - .github/workflows/ci.yml
-EOF
-git_commit_all "$TF_CONFLICT_ORIGIN" "baseline owns ci.yml for prepare"
-TF_CONFLICT_BASE="$(git -C "$TF_CONFLICT_ORIGIN" rev-parse HEAD)"
-# Target removes _skip_if_exists on ci.yml so Copier 3-way merges 20->24 over local 22 and conflicts.
-yq -i 'del(._skip_if_exists)' "$TF_CONFLICT_ORIGIN/copier.yml"
-cat >"$TF_CONFLICT_ORIGIN/template/.github/workflows/ci.yml.jinja" <<'EOF'
-name: CI
-on: [push]
-jobs:
-  verify:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24'
-EOF
-cat >"$TF_CONFLICT_ORIGIN/toolchain-floors.json" <<'EOF'
-{
-  "schema_version": 2,
-  "floors": [
-    {
-      "tool": "node",
-      "minimum": "24",
-      "compare": "major",
-      "pins": [
-        {
-          "path": ".github/workflows/ci.yml",
-          "template_path": "template/.github/workflows/ci.yml.jinja",
-          "step": { "action": "actions/setup-node", "input": "node-version" },
-          "pattern": "^[ ]*node-version:(?:[ \\t]+|[ \\t]*(?:#[^\\r\\n]*)?\\r?\\n[ ]+)(?=[\"']?(0|[1-9][0-9]*))([\"']?)(?:0|[1-9][0-9]*)(?:\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*))?\\2(?:[ \\t]+#[^\\r\\n]*)?[ \\t]*\\r?$"
-        }
-      ]
-    }
-  ]
-}
-EOF
-git_commit_all "$TF_CONFLICT_ORIGIN" "target node 24"
-git -C "$TF_CONFLICT_ORIGIN" tag v3.1.0
-TF_CONFLICT_CASE="$TF/conflict-case"
-tf_write_repo "$TF_CONFLICT_CASE/repo" "$TF_CONFLICT_BASE" web-app false "'20'" "'22'" 3.50.0 "pnpm@10.0.0" "$TF_DEVCONTAINER_OLD"
-# Note: tf_write_repo left ci.yml with '22' while baseline had '20'; Copier 20->24 leaves inline conflict.
-tf_prepare_discover "$TF_CONFLICT_CASE" "$TF_CONFLICT_ORIGIN" "$TF_CONFLICT_CASE/repo" v3.1.0 >/dev/null
-tf_run "$TF_CONFLICT_CASE/home" "$TF_CONFLICT_ORIGIN" "$TF_CONFLICT_CASE/repo" "$GUARDED_UPDATE" rehearse >/dev/null
-tf_run "$TF_CONFLICT_CASE/home" "$TF_CONFLICT_ORIGIN" "$TF_CONFLICT_CASE/repo" "$GUARDED_UPDATE" present --confirm >/dev/null
-tf_conflict_apply_out=""
-if tf_conflict_apply_out="$(tf_run "$TF_CONFLICT_CASE/home" "$TF_CONFLICT_ORIGIN" "$TF_CONFLICT_CASE/repo" "$GUARDED_UPDATE" apply 2>&1)"; then
-    ok "apply exits 0 when Copier leaves inline conflict markers"
-else
-    bad "apply exits 0 when Copier leaves inline conflict markers"
-    printf '%s\n' "$tf_conflict_apply_out" >&2
-fi
-expect_ok "apply prints apply-floors command when conflicts are pending" \
-    grep -qF "assets/guarded-update.sh apply-floors" <<<"$tf_conflict_apply_out"
-expect_ok "apply sets apply-phase=applied and floors-phase=pending on conflict" \
-    sh -c 'grep -qxF applied "$1/.copier-guarded-update/apply-phase" &&
-        grep -qxF pending "$1/.copier-guarded-update/floors-phase"' sh "$TF_CONFLICT_CASE/repo"
-expect_ok "conflict markers remain in ci.yml after conflicted apply" \
-    grep -q "^<<<<<<<" "$TF_CONFLICT_CASE/repo/.github/workflows/ci.yml"
-expect_fail_contains "promote refuses while floors-phase is pending and names apply-floors" \
-    'assets/guarded-update.sh apply-floors' \
-    tf_run "$TF_CONFLICT_CASE/home" "$TF_CONFLICT_ORIGIN" "$TF_CONFLICT_CASE/repo" "$GUARDED_UPDATE" promote
-expect_ok "reconcile succeeds before apply-floors on conflicted update" \
-    tf_run "$TF_CONFLICT_CASE/home" "$TF_CONFLICT_ORIGIN" "$TF_CONFLICT_CASE/repo" "$GUARDED_UPDATE" reconcile
-expect_fail_contains "apply-floors refuses while pin file still has conflict markers" \
-    'conflict' \
-    tf_run "$TF_CONFLICT_CASE/home" "$TF_CONFLICT_ORIGIN" "$TF_CONFLICT_CASE/repo" "$GUARDED_UPDATE" apply-floors
-# Resolve conflict leaving consumer's below-floor value '22', then re-run apply-floors until it succeeds.
-cat >"$TF_CONFLICT_CASE/repo/.github/workflows/ci.yml" <<'EOF'
-name: CI
-on: [push]
-jobs:
-  verify:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-EOF
-git -C "$TF_CONFLICT_CASE/repo" add .github/workflows/ci.yml
-expect_ok "apply-floors succeeds once conflict markers are resolved" \
-    tf_run "$TF_CONFLICT_CASE/home" "$TF_CONFLICT_ORIGIN" "$TF_CONFLICT_CASE/repo" "$GUARDED_UPDATE" apply-floors
-expect_ok "apply-floors raises resolved below-floor pin and sets floors-phase=applied" \
-    sh -c 'grep -qxF "          node-version: '\''24'\''" "$1/.github/workflows/ci.yml" &&
-        grep -qxF applied "$1/.copier-guarded-update/floors-phase"' sh "$TF_CONFLICT_CASE/repo"
-expect_ok "promote succeeds after reconcile and apply-floors" \
-    tf_run "$TF_CONFLICT_CASE/home" "$TF_CONFLICT_ORIGIN" "$TF_CONFLICT_CASE/repo" "$GUARDED_UPDATE" promote
-
-# Property 4: a floor failure on clean apply leaves apply-phase=applied and floors-phase=pending (recoverable without rollback).
-expect_ok "split-render floor failure leaves apply-phase=applied and floors-phase=pending" \
-    sh -c 'grep -qxF applied "$1/.copier-guarded-update/apply-phase" &&
-        grep -qxF pending "$1/.copier-guarded-update/floors-phase"' sh "$TF_SPLIT_CASE/repo"
-# Verify recovery without rollback by pointing the target render to one uniform valid value and running apply-floors + promote.
-cat >"$(cat "$TF_SPLIT_CASE/repo/.copier-guarded-update/target-discovery-path")/.github/actions/setup/action.yml" <<'EOF'
-name: Setup
-runs:
-  using: composite
-  steps:
-    - uses: actions/setup-node@v4
-      with:
-        node-version: '24'
-EOF
-expect_ok "apply-floors recovers cleanly without rollback once condition is fixed" \
-    tf_run "$TF_SPLIT_CASE/home" "$TF_SPLIT_ORIGIN" "$TF_SPLIT_CASE/repo" "$GUARDED_UPDATE" apply-floors
-tf_split_promote_after_recovery() {
-    tf_run "$TF_SPLIT_CASE/home" "$TF_SPLIT_ORIGIN" "$TF_SPLIT_CASE/repo" "$GUARDED_UPDATE" reconcile &&
-        tf_run "$TF_SPLIT_CASE/home" "$TF_SPLIT_ORIGIN" "$TF_SPLIT_CASE/repo" "$GUARDED_UPDATE" promote
-}
-expect_ok "promote succeeds after floor recovery" \
-    tf_split_promote_after_recovery
 
 # Finding 2: Dockerfile FROM line preserves --platform flags, AS alias, and trailing comments.
 TF_ALIAS_ORIGIN="$TF/alias-origin"
@@ -5031,16 +4914,9 @@ git_commit_all "$TF_ALIAS_CASE/repo" "aliased dockerfile"
 tf_prepare_discover "$TF_ALIAS_CASE" "$TF_ALIAS_ORIGIN" "$TF_ALIAS_CASE/repo" v3.1.0 >/dev/null
 tf_run "$TF_ALIAS_CASE/home" "$TF_ALIAS_ORIGIN" "$TF_ALIAS_CASE/repo" "$GUARDED_UPDATE" rehearse >/dev/null
 tf_run "$TF_ALIAS_CASE/home" "$TF_ALIAS_ORIGIN" "$TF_ALIAS_CASE/repo" "$GUARDED_UPDATE" present --confirm >/dev/null
-tf_alias_apply_out="$(tf_run "$TF_ALIAS_CASE/home" "$TF_ALIAS_ORIGIN" "$TF_ALIAS_CASE/repo" "$GUARDED_UPDATE" apply 2>&1 || true)"
-if grep -q "^<<<<<<<" "$TF_ALIAS_CASE/repo/.devcontainer/Dockerfile"; then
-    # Resolve conflict keeping consumer flags, stage alias, and comment with old SHA, then apply-floors!
-    cat >"$TF_ALIAS_CASE/repo/.devcontainer/Dockerfile" <<EOF
-FROM --platform=\$BUILDPLATFORM ghcr.io/evanharmon1/harmon-devcontainer:sha-${TF_ALIAS_BASE}@sha256:1111111111111111111111111111111111111111111111111111111111111111 AS builder # custom alias
-COPY --from=builder /app /app
-EOF
-    tf_run "$TF_ALIAS_CASE/home" "$TF_ALIAS_ORIGIN" "$TF_ALIAS_CASE/repo" "$GUARDED_UPDATE" apply-floors >/dev/null
-fi
-expect_ok "apply preserves --platform, AS builder, and trailing comment on Dockerfile FROM line" \
+expect_ok "alias apply succeeds without error" \
+    tf_run "$TF_ALIAS_CASE/home" "$TF_ALIAS_ORIGIN" "$TF_ALIAS_CASE/repo" "$GUARDED_UPDATE" apply
+expect_ok "alias preserves --platform, AS builder, and trailing comment" \
     grep -qxF "FROM --platform=\$BUILDPLATFORM ghcr.io/evanharmon1/harmon-devcontainer:sha-${TF_ALIAS_MIN}@sha256:9999999999999999999999999999999999999999999999999999999999999999 AS builder # custom alias" \
     "$TF_ALIAS_CASE/repo/.devcontainer/Dockerfile"
 
@@ -5207,6 +5083,333 @@ expect_ok "applied report records gitignored, non-plain YAML, and unsupported js
 expect_ok "finding 11: every mktemp template in guarded-update.sh ends in XXXXXX" \
     python3 -c 'import re, sys; text = open(sys.argv[1]).read(); bad = [m.group(1) for m in re.finditer(r"mktemp(?:\s+-[A-Za-z]+)*(?:\s+-t)?\s+(\"[^\"]+\"|'\''[^'\'']+'\''|[^\s)]+)", text) if "XXXXXX" in m.group(1) and not re.search(r"XXXXXX[\"'\'']?$", m.group(1))]; sys.exit(1 if bad else 0)' \
     "$GUARDED_UPDATE"
+
+# ── challenge round 2 tests (a-i) ─────────────────────────────────────
+
+# (a) Conflicted pin file (unmerged index, .rej, lone <<<<<<<) untouched & unverified; other pins still raised.
+TF_R2A_ORIGIN="$TF/r2a-origin"
+tf_make_template "$TF_R2A_ORIGIN"
+cat >>"$TF_R2A_ORIGIN/copier.yml" <<'EOF'
+_skip_if_exists:
+  - .github/workflows/ci.yml
+EOF
+git_commit_all "$TF_R2A_ORIGIN" "baseline owns ci.yml"
+TF_R2A_BASE="$(git -C "$TF_R2A_ORIGIN" rev-parse HEAD)"
+python3 -c 'import pathlib; p=pathlib.Path("'"$TF_R2A_ORIGIN"'/copier.yml"); p.write_text("\n".join([l for l in p.read_text().splitlines() if "_skip_if_exists" not in l and "ci.yml" not in l])+"\n")'
+cat >"$TF_R2A_ORIGIN/template/.github/workflows/ci.yml.jinja" <<'EOF'
+name: CI
+on: [push]
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+EOF
+cat >"$TF_R2A_ORIGIN/toolchain-floors.json" <<'EOF'
+{
+  "schema_version": 2,
+  "floors": [
+    {
+      "tool": "node",
+      "minimum": "24",
+      "compare": "major",
+      "pins": [
+        {
+          "path": ".github/workflows/ci.yml",
+          "template_path": "template/.github/workflows/ci.yml.jinja",
+          "step": { "action": "actions/setup-node", "input": "node-version" },
+          "pattern": "^[ ]*node-version:(?:[ \\t]+|[ \\t]*(?:#[^\\r\\n]*)?\\r?\\n[ ]+)(?=[\"']?(0|[1-9][0-9]*))([\"']?)(?:0|[1-9][0-9]*)(?:\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*))?\\2(?:[ \\t]+#[^\\r\\n]*)?[ \\t]*\\r?$"
+        }
+      ]
+    },
+    {
+      "tool": "pnpm",
+      "minimum": "11",
+      "compare": "major",
+      "pins": [
+        {
+          "path": "package.json",
+          "template_path": null,
+          "json_pointer": "/packageManager",
+          "pattern": "^pnpm@(0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:[-+].*)?$"
+        }
+      ]
+    }
+  ]
+}
+EOF
+git_commit_all "$TF_R2A_ORIGIN" "target removes skip for conflict"
+git -C "$TF_R2A_ORIGIN" tag v3.1.0
+TF_R2A_CASE="$TF/r2a-case"
+tf_write_repo "$TF_R2A_CASE/repo" "$TF_R2A_BASE" web-app false "'20'" "'22'" 3.50.0 "pnpm@10.0.0" "$TF_DEVCONTAINER_OLD"
+tf_prepare_discover "$TF_R2A_CASE" "$TF_R2A_ORIGIN" "$TF_R2A_CASE/repo" v3.1.0 >/dev/null
+tf_run "$TF_R2A_CASE/home" "$TF_R2A_ORIGIN" "$TF_R2A_CASE/repo" "$GUARDED_UPDATE" rehearse >/dev/null
+tf_run "$TF_R2A_CASE/home" "$TF_R2A_ORIGIN" "$TF_R2A_CASE/repo" "$GUARDED_UPDATE" present --confirm >/dev/null
+expect_ok "r2(a.1): apply exits 0 when Copier leaves a conflicted pin file and still runs floor step" \
+    tf_run "$TF_R2A_CASE/home" "$TF_R2A_ORIGIN" "$TF_R2A_CASE/repo" "$GUARDED_UPDATE" apply
+expect_ok "r2(a.1): conflicted ci.yml stays untouched with markers, non-conflicted packageManager is raised, ci.yml listed unverified with floor and old_value" \
+    sh -c 'grep -q "^<<<<<<<" "$1/.github/workflows/ci.yml" &&
+        grep -qxF "  \"packageManager\": \"pnpm@11.0.0\"" "$1/package.json" &&
+        jq -e ".unverified_pins | any(.path == \".github/workflows/ci.yml\" and .current_value == \"22\" and .floor == \"24\" and (.reason == \"pin file has unresolved merge conflicts; raise it by hand\"))" "$1/.copier-guarded-update/toolchain-floors-applied.json" >/dev/null &&
+        jq -e ".raised_pins | any(.path == \"package.json\" and .old_value == \"pnpm@10.0.0\" and .new_value == \"pnpm@11.0.0\")" "$1/.copier-guarded-update/toolchain-floors-applied.json" >/dev/null' \
+    sh "$TF_R2A_CASE/repo"
+expect_ok "r2(a.1): no apply-floors subcommand or floors-phase file remains" \
+    sh -c '! test -e "$1/.copier-guarded-update/floors-phase" && ! "$2" apply-floors >/dev/null 2>&1' sh "$TF_R2A_CASE/repo" "$GUARDED_UPDATE"
+tf_r2a_promote_without_applied() {
+    rm -f "$1/.copier-guarded-update/toolchain-floors-applied.json"
+    git -C "$1" add .github/workflows/ci.yml
+    tf_run "$2/home" "$3" "$1" "$4" promote
+}
+expect_fail_contains "r2(1): promote stops and names rollback when floors were discovered without applied report" \
+    'rollback' \
+    tf_r2a_promote_without_applied \
+    "$TF_R2A_CASE/repo" "$TF_R2A_CASE" "$TF_R2A_ORIGIN" "$GUARDED_UPDATE"
+
+# (b) Tracked non-pin doc quoting merge markers never triggers conflict refusal in apply.
+TF_R2B_ORIGIN="$TF/r2b-origin"
+tf_make_template "$TF_R2B_ORIGIN"
+TF_R2B_BASE="$(git -C "$TF_R2B_ORIGIN" rev-parse HEAD)"
+cat >"$TF_R2B_ORIGIN/toolchain-floors.json" <<'EOF'
+{
+  "schema_version": 2,
+  "floors": [
+    {
+      "tool": "pnpm",
+      "minimum": "11",
+      "compare": "major",
+      "pins": [
+        {
+          "path": "package.json",
+          "template_path": null,
+          "json_pointer": "/packageManager",
+          "pattern": "^pnpm@(0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:[-+].*)?$"
+        }
+      ]
+    }
+  ]
+}
+EOF
+git_commit_all "$TF_R2B_ORIGIN" "r2b target"
+git -C "$TF_R2B_ORIGIN" tag v3.1.0
+TF_R2B_CASE="$TF/r2b-case"
+tf_write_repo "$TF_R2B_CASE/repo" "$TF_R2B_BASE" web-app false "'20'" "'20'" 3.50.0 "pnpm@10.0.0" "$TF_DEVCONTAINER_OLD"
+mkdir -p "$TF_R2B_CASE/repo/docs"
+{
+    printf '%s\n' '# Merge markers example' '' '```text'
+    printf '%s HEAD\nours\n%s\ntheirs\n%s branch\n' '<<<''<<<<' '===''====' '>>>''>>>>'
+    printf '%s\n' '```'
+} >"$TF_R2B_CASE/repo/docs/merge-example.md"
+git_commit_all "$TF_R2B_CASE/repo" "doc quoting conflict markers"
+tf_prepare_discover "$TF_R2B_CASE" "$TF_R2B_ORIGIN" "$TF_R2B_CASE/repo" v3.1.0 >/dev/null
+tf_run "$TF_R2B_CASE/home" "$TF_R2B_ORIGIN" "$TF_R2B_CASE/repo" "$GUARDED_UPDATE" rehearse >/dev/null
+tf_run "$TF_R2B_CASE/home" "$TF_R2B_ORIGIN" "$TF_R2B_CASE/repo" "$GUARDED_UPDATE" present --confirm >/dev/null
+expect_ok "r2(b): tracked file quoting merge markers does not defer apply" \
+    tf_run "$TF_R2B_CASE/home" "$TF_R2B_ORIGIN" "$TF_R2B_CASE/repo" "$GUARDED_UPDATE" apply
+expect_ok "r2(b): floor is raised normally when non-pin doc quotes markers" \
+    sh -c 'grep -qxF "  \"packageManager\": \"pnpm@11.0.0\"" "$1/package.json" && test -f "$1/.copier-guarded-update/toolchain-floors-applied.json"' \
+    sh "$TF_R2B_CASE/repo"
+
+# (c) discover after apply is refused and leaves toolchain-floors.json byte-identical.
+tf_r2c_before="$(git hash-object "$TF_R2B_CASE/repo/.copier-guarded-update/toolchain-floors.json")"
+expect_fail_contains "r2(c): discover refuses once apply-phase exists" \
+    'apply already started' \
+    tf_run "$TF_R2B_CASE/home" "$TF_R2B_ORIGIN" "$TF_R2B_CASE/repo" "$GUARDED_UPDATE" discover
+expect_ok "r2(c): refused discover leaves toolchain-floors.json byte-identical" \
+    test "$(git hash-object "$TF_R2B_CASE/repo/.copier-guarded-update/toolchain-floors.json")" = "$tf_r2c_before"
+
+# Engine-level tests for (a.2 .rej, a.3 lone <<<<<<<) and (d)-(i) using extracted guarded_update_floors_node:
+expect_ok "r2(a,d-i): floor engine enforces all round 2 invariants" \
+    node --input-type=module - "$GUARDED_UPDATE" "$TF/r2-engine" <<'NODE_R2'
+import assert from 'node:assert/strict'
+import { execFileSync, spawnSync } from 'node:child_process'
+import fs from 'node:fs'
+import path from 'node:path'
+
+const [guPath, workRoot] = process.argv.slice(2)
+fs.mkdirSync(workRoot, { recursive: true })
+const script = fs.readFileSync(guPath, 'utf8')
+const head = "guarded_update_floors_node() {\n    node --input-type=module - \"$@\" <<'NODE'\n"
+const from = script.indexOf(head)
+assert.ok(from >= 0, 'engine header present')
+const end = script.indexOf('\nNODE\n}', from)
+assert.ok(end > from, 'engine footer present')
+const enginePath = path.join(workRoot, 'engine.mjs')
+fs.writeFileSync(enginePath, script.slice(from + head.length, end))
+
+const git = (cwd, ...a) => execFileSync('git', ['-C', cwd, ...a], { encoding: 'utf8' }).trim()
+const write = (root, rel, data) => {
+  const full = path.join(root, rel)
+  fs.mkdirSync(path.dirname(full), { recursive: true })
+  fs.writeFileSync(full, data)
+}
+const commit = (cwd, msg) => {
+  git(cwd, 'add', '-A')
+  git(cwd, '-c', 'user.email=t@example.com', '-c', 'user.name=t', '-c', 'commit.gpgsign=false', 'commit', '-q', '--allow-empty', '-m', msg)
+  return git(cwd, 'rev-parse', 'HEAD')
+}
+const NODE_PIN = {
+  path: 'ci.yml',
+  template_path: 'template/ci.yml.jinja',
+  step: { action: 'actions/setup-node', input: 'node-version', pattern_scope: 'value' },
+  pattern: '^([0-9]+)(?:\\.[0-9]+\\.[0-9]+)?(?![\\s\\S])'
+}
+const PKG_PIN = {
+  path: 'package.json',
+  template_path: null,
+  json_pointer: '/packageManager',
+  pattern: '^pnpm@([0-9]+)\\.[0-9]+\\.[0-9]+(?![\\s\\S])'
+}
+const wf = (...vals) => ['jobs:', '  b:', '    steps:', ...vals.flatMap((v) => ['      - uses: actions/setup-node@v4', '        with:', `          node-version: ${v}`]), ''].join('\n')
+
+function runCase(name, { floors, before, mutateAfterDiscover, render, mode }) {
+  const dir = path.join(workRoot, name)
+  fs.mkdirSync(dir, { recursive: true })
+  const [tpl, repo, rend] = ['tpl', 'repo', 'render'].map((d) => path.join(dir, d))
+  for (const d of [tpl, repo, rend]) fs.mkdirSync(d)
+  git(tpl, 'init', '-q', '-b', 'main')
+  git(repo, 'init', '-q', '-b', 'main')
+  const baseline = commit(tpl, 'baseline')
+  write(tpl, 'toolchain-floors.json', JSON.stringify({ schema_version: 2, floors }))
+  const target = commit(tpl, 'target')
+  for (const [rel, data] of Object.entries(before)) write(repo, rel, data)
+  if (mode) {
+    for (const [rel, m] of Object.entries(mode)) fs.chmodSync(path.join(repo, rel), m)
+  }
+  commit(repo, 'consumer')
+  write(rend, '.copier-answers.yml', '_commit: x\n')
+  for (const [rel, data] of Object.entries(render ?? {})) write(rend, rel, data)
+  const state = path.join(dir, 'state.json')
+  const applied = path.join(dir, 'applied.json')
+  const eng = (...a) => spawnSync('node', [enginePath, ...a], { encoding: 'utf8', timeout: 30000 })
+  const d = eng('discover', tpl, baseline, target, path.join(rend, '.copier-answers.yml'), 'none', repo, state)
+  assert.equal(d.status, 0, `${name} discover failed: ${d.stderr}`)
+  if (mutateAfterDiscover) mutateAfterDiscover(repo)
+  const a = eng('apply', state, tpl, rend, repo, applied)
+  assert.equal(a.status, 0, `${name} apply failed: ${a.stderr}`)
+  return { repo, report: JSON.parse(fs.readFileSync(applied, 'utf8')) }
+}
+
+// a.2: sibling .rej leaves pin untouched + unverified, raises sibling pnpm pin
+{
+  const { repo, report } = runCase('a-rej', {
+    floors: [
+      { tool: 'node', minimum: '24', compare: 'major', pins: [NODE_PIN] },
+      { tool: 'pnpm', minimum: '11', compare: 'major', pins: [PKG_PIN] }
+    ],
+    before: { 'ci.yml': wf("'20'"), 'package.json': '{\n  "packageManager": "pnpm@10.0.0"\n}\n' },
+    render: { 'ci.yml': wf("'24'") },
+    mutateAfterDiscover: (r) => write(r, 'ci.yml.rej', 'rej\n')
+  })
+  assert.equal(fs.readFileSync(path.join(repo, 'ci.yml'), 'utf8'), wf("'20'"))
+  assert.ok(fs.readFileSync(path.join(repo, 'package.json'), 'utf8').includes('pnpm@11.0.0'))
+  assert.ok(report.unverified_pins.some((u) => u.path === 'ci.yml' && u.current_value === '20' && u.floor === '24' && u.reason === 'pin file has unresolved merge conflicts; raise it by hand'))
+  assert.ok(report.raised_pins.some((p) => p.path === 'package.json'))
+}
+
+// a.3: lone <<<<<<< line leaves pin untouched + unverified, raises sibling pnpm pin
+{
+  const { repo, report } = runCase('a-lone', {
+    floors: [
+      { tool: 'node', minimum: '24', compare: 'major', pins: [NODE_PIN] },
+      { tool: 'pnpm', minimum: '11', compare: 'major', pins: [PKG_PIN] }
+    ],
+    before: { 'ci.yml': wf("'20'"), 'package.json': '{\n  "packageManager": "pnpm@10.0.0"\n}\n' },
+    render: { 'ci.yml': wf("'24'") },
+    mutateAfterDiscover: (r) => write(r, 'ci.yml', `${'<<<' + '<<<<'} before updating\n${wf("'20'")}`)
+  })
+  assert.ok(fs.readFileSync(path.join(repo, 'ci.yml'), 'utf8').startsWith(`${'<<<' + '<<<<'} before updating`))
+  assert.ok(fs.readFileSync(path.join(repo, 'package.json'), 'utf8').includes('pnpm@11.0.0'))
+  assert.ok(report.unverified_pins.some((u) => u.path === 'ci.yml' && u.current_value === '20' && u.floor === '24'))
+  assert.ok(report.raised_pins.some((p) => p.path === 'package.json'))
+}
+
+// d: tree at 22 when discover read 20 -> reports old=20, new=24
+{
+  const { repo, report } = runCase('case-d', {
+    floors: [{ tool: 'node', minimum: '24', compare: 'major', pins: [NODE_PIN] }],
+    before: { 'ci.yml': wf("'20'") },
+    render: { 'ci.yml': wf("'24'") },
+    mutateAfterDiscover: (r) => write(r, 'ci.yml', wf("'22'"))
+  })
+  assert.equal(fs.readFileSync(path.join(repo, 'ci.yml'), 'utf8'), wf("'24'"))
+  assert.deepEqual(report.raised_pins, [{ tool: 'node', path: 'ci.yml', old_value: '20', new_value: '24' }])
+}
+
+// e: occurrences 20 and 22; Copier raises first (24), step raises second (24) -> old='20, 22', new='24'
+{
+  const { repo, report } = runCase('case-e', {
+    floors: [{ tool: 'node', minimum: '24', compare: 'major', pins: [NODE_PIN] }],
+    before: { 'ci.yml': wf("'20'", "'22'") },
+    render: { 'ci.yml': wf("'24'") },
+    mutateAfterDiscover: (r) => write(r, 'ci.yml', wf("'24'", "'22'"))
+  })
+  assert.equal(fs.readFileSync(path.join(repo, 'ci.yml'), 'utf8'), wf("'24'", "'24'"))
+  assert.deepEqual(report.raised_pins, [{ tool: 'node', path: 'ci.yml', old_value: '20, 22', new_value: '24' }])
+}
+
+// f: occurrence count changes between discover and apply -> unverified, not written
+{
+  const { repo, report } = runCase('case-f', {
+    floors: [{ tool: 'node', minimum: '24', compare: 'major', pins: [NODE_PIN] }],
+    before: { 'ci.yml': wf("'26'", "'22'") },
+    render: { 'ci.yml': wf("'24'") },
+    mutateAfterDiscover: (r) => write(r, 'ci.yml', wf("'26'", "'22'", "'22'"))
+  })
+  assert.equal(fs.readFileSync(path.join(repo, 'ci.yml'), 'utf8'), wf("'26'", "'22'", "'22'"))
+  assert.equal(report.raised_pins.length, 0)
+  assert.ok(report.unverified_pins.some((u) => u.path === 'ci.yml'))
+}
+
+// g: unrecognized at discover (22.x), readable below at apply ('22') -> untouched and unverified
+{
+  const { repo, report } = runCase('case-g', {
+    floors: [{ tool: 'node', minimum: '24', compare: 'major', pins: [NODE_PIN] }],
+    before: { 'ci.yml': wf('22.x') },
+    render: { 'ci.yml': wf("'24'") },
+    mutateAfterDiscover: (r) => write(r, 'ci.yml', wf("'22'"))
+  })
+  assert.equal(fs.readFileSync(path.join(repo, 'ci.yml'), 'utf8'), wf("'22'"))
+  assert.equal(report.raised_pins.length, 0)
+  assert.ok(report.unverified_pins.some((u) => u.path === 'ci.yml'))
+}
+
+// h: at floor at discover ('24'), below at apply ('22') -> unverified, not written
+{
+  const { repo, report } = runCase('case-h', {
+    floors: [{ tool: 'node', minimum: '24', compare: 'major', pins: [NODE_PIN] }],
+    before: { 'ci.yml': wf("'24'") },
+    render: { 'ci.yml': wf("'24'") },
+    mutateAfterDiscover: (r) => write(r, 'ci.yml', wf("'22'"))
+  })
+  assert.equal(fs.readFileSync(path.join(repo, 'ci.yml'), 'utf8'), wf("'22'"))
+  assert.equal(report.raised_pins.length, 0)
+  assert.ok(report.unverified_pins.some((u) => u.path === 'ci.yml'))
+}
+
+// i: 100755 pin file keeps mode; non-UTF-8 pin file stays byte-identical and unverified
+{
+  const m = runCase('case-i-mode', {
+    floors: [{ tool: 'node', minimum: '24', compare: 'major', pins: [NODE_PIN] }],
+    before: { 'ci.yml': wf("'20'") },
+    render: { 'ci.yml': wf("'24'") },
+    mode: { 'ci.yml': 0o755 }
+  })
+  assert.equal(fs.statSync(path.join(m.repo, 'ci.yml')).mode & 0o777, 0o755)
+  assert.equal(fs.readFileSync(path.join(m.repo, 'ci.yml'), 'utf8'), wf("'24'"))
+
+  const rawLatin = Buffer.concat([Buffer.from('# caf'), Buffer.from([0xe9]), Buffer.from(`\n${wf("'20'")}`)])
+  const b = runCase('case-i-utf8', {
+    floors: [{ tool: 'node', minimum: '24', compare: 'major', pins: [NODE_PIN] }],
+    before: { 'ci.yml': rawLatin },
+    render: { 'ci.yml': wf("'24'") }
+  })
+  assert.equal(Buffer.compare(fs.readFileSync(path.join(b.repo, 'ci.yml')), rawLatin), 0)
+  assert.equal(b.report.raised_pins.length, 0)
+  assert.ok(b.report.unverified_pins.some((u) => u.path === 'ci.yml'))
+}
+NODE_R2
 
 # ── the assertion inventory ───────────────────────────────────────────
 # Every assertion over the update procedure that existed when this asset was

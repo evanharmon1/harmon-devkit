@@ -34,33 +34,34 @@ since preparation, plus every toolchain-floor prerequisite (`node` in `PATH`,
 converged `$TARGET_DISCOVERY`, and a readable declaration state) **before**
 writing `apply-phase=applying` or starting Copier. It refuses a state directory
 whose apply already started, then runs the confirmation `--check` and the real
-trusted update (the template's `_tasks` included). Once Copier returns 0,
-`apply` writes `apply-phase=applied` and `floors-phase=pending`:
+trusted update (the template's `_tasks` included). Once Copier returns 0, `apply`
+runs the toolchain-floor step directly (`--pretend` prints planned raises
+without modifying files) before recording `apply-phase=applied`:
 
-- If Copier left conflicts (unmerged index entries, `.rej` files, or inline
-  conflict markers), `apply` exits 0 after printing
-  `assets/guarded-update.sh apply-floors`; resolve conflicts in place, run
-  `reconcile`, and run `assets/guarded-update.sh apply-floors` (rerunnable
-  until clean, refusing while any pin file still holds conflict markers).
-- Otherwise `apply` runs the floor step directly (`--pretend` prints planned
-  raises without modifying files). Any floor error after Copier returns leaves
-  `apply-phase=applied` and `floors-phase=pending` so `apply-floors` can recover
-  without rollback. Only writable `below` pins change: `/packageManager` (`compare: major`) updates to
-  `pnpm@<minimum>.0.0` without re-serializing `package.json`; other `json_pointer`
-  pins are never written and are recorded as `unverified`. Template-owned `step`
-  pins require single-line plain or quoted YAML scalars and take their new values
-  from the converged target render (falling back to `minimum` when omitted for
-  `major`/`version`); folded/literal/anchored/aliased/tagged YAML scalars remain
-  untouched as `unverified`. `ancestor` (`Dockerfile` `FROM`) updates replace only
-  the image reference, preserving `--platform`, `AS` stage aliases, and trailing
-  comments. `git`-ignored pin files are never edited (since rollback cannot
-  restore them) and are recorded as `unverified`. Every write is verified on disk
-  before marking `floors-phase=applied`. Approving `apply` at the prompt is
-  approving that trusted run (see the preflight's permission note):
+- Any pin file with unresolved merge conflicts (an unmerged index entry, sibling
+  `.rej` file, or conflict markers) is left untouched and listed under
+  unverified pins for a human to raise by hand, while clean sibling pins still
+  proceed.
+- Only pins that were `below` at `discover` are eligible for edits, matching
+  discover occurrences strictly by position: `/packageManager` (`compare: major`)
+  updates to `pnpm@<minimum>.0.0` without re-serializing `package.json` (other
+  `json_pointer` pins are never written and are recorded as `unverified`);
+  template-owned `step` pins require single-line plain or quoted YAML scalars
+  and take their new values from the converged target render (falling back to
+  `minimum` when omitted for `major`/`version`), leaving
+  folded/literal/anchored/aliased/tagged YAML scalars untouched as `unverified`;
+  `ancestor` (`Dockerfile` `FROM`) updates replace only the image reference,
+  preserving `--platform`, `AS` stage aliases, and trailing comments.
+- Non-UTF-8 files, files whose occurrence count changed between `discover` and
+  `apply`, and `git`-ignored pin files (which rollback cannot restore) are left
+  byte-identical and recorded as `unverified`. Existing file modes are
+  preserved and every write is verified on disk before recording
+  `apply-phase=applied`; any floor failure leaves `apply-phase=applying` for the
+  rollback path. Approving `apply` at the prompt is approving that trusted run
+  (see the preflight's permission note):
 
 ```bash
 assets/guarded-update.sh apply
-assets/guarded-update.sh apply-floors   # run after conflict/floor recovery if pending
 ```
 
 The preview and the real invocation pass the same frozen reviewed-data file
@@ -127,11 +128,11 @@ It needs no cleanup on the rollback path — rollback re-runs §1, which
 regenerates the report from scratch.
 
 Copier can return success while leaving merge conflicts. Reconcile those as
-described in §3 and run `assets/guarded-update.sh apply-floors` if floor
-application remained `pending`. Then prove that the canonical answers record
-the applied target and promote its lineage to the canonical URL plus full target
-commit (promotion refuses while `floors-phase` is still `pending`, naming
-`assets/guarded-update.sh apply-floors`). **Source the asset's loader in your own shell before running `promote`.**
+described in §3 (and raise any conflicted pin file listed under unverified pins
+by hand). Then prove that the canonical answers record the applied target and
+promote its lineage to the canonical URL plus full target commit (`promote` stops
+and names `rollback` if `toolchain-floors.json` exists without an applied
+report). **Source the asset's loader in your own shell before running `promote`.**
 `promote` atomically persists the applied toolchain-floors report to
 `guarded-update-floors/<branch>` in the git directory and removes the guarded
 state directory, so `load` cannot restore the frozen values afterwards, and the

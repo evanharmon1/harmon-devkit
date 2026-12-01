@@ -1113,9 +1113,27 @@ function applyEditsToFile(source, pin, compare, minimum, newValue, perOcc, occur
   return updated
 }
 
+const utf8Decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
+
+function readUtf8Checked(filePath) {
+  const buf = fs.readFileSync(filePath)
+  try {
+    return { ok: true, buf, text: utf8Decoder.decode(buf) }
+  } catch (err) {
+    return { ok: false, buf, reason: `invalid UTF-8: ${err.message}` }
+  }
+}
+
 function writeAtomic(filePath, content) {
+  let mode = null
+  try {
+    mode = fs.statSync(filePath).mode & 0o7777
+  } catch (err) {
+    if (err?.code !== 'ENOENT') throw err
+  }
   const tmp = `${filePath}.${process.pid}.tmp`
   fs.writeFileSync(tmp, content, 'utf8')
+  if (mode !== null) fs.chmodSync(tmp, mode)
   fs.renameSync(tmp, filePath)
 }
 
@@ -1200,8 +1218,19 @@ if (mode === 'discover') {
         })
         continue
       }
-      const content = fs.readFileSync(safe.fullPath, 'utf8')
-      const { recognized, occurrences } = readPinOccurrences(content, pin, floor.compare)
+      const utf8 = readUtf8Checked(safe.fullPath)
+      if (!utf8.ok) {
+        pinResults.push({
+          tool: floor.tool,
+          compare: floor.compare,
+          minimum: floor.minimum,
+          pin,
+          status: 'unrecognized',
+          old_value: 'unrecognized'
+        })
+        continue
+      }
+      const { recognized, occurrences } = readPinOccurrences(utf8.text, pin, floor.compare)
       if (!recognized) {
         pinResults.push({
           tool: floor.tool,
@@ -1294,115 +1323,132 @@ if (mode === 'discover') {
     process.exit(0)
   }
 
-  const conflictStanzaRe = /^<<<<<<<(?:[ \t][^\r\n]*)?\r?\n[\s\S]*?^=======[ \t]*\r?\n[\s\S]*?^>>>>>>>(?:[ \t][^\r\n]*)?(?:\r?\n|$)/m
-  const hasPinFileConflict = (relPath, rawContent) => {
+  const conflictMarkerRe = /^(?:<{7}|>{7})(?:[ \t]|(?=\r?$))/m
+  const hasPinFileConflict = (relPath, rawBuf) => {
     const unmerged = gitIn(repoRoot, ['diff', '--name-only', '--diff-filter=U', '--', relPath])
     if (unmerged.status === 0 && unmerged.stdout.trim() !== '') return true
     if (fs.existsSync(path.join(repoRoot, `${relPath}.rej`))) return true
-    return conflictStanzaRe.test(rawContent)
-  }
-
-  if (mode === 'apply') {
-    for (const entry of state.pins) {
-      const safe = resolveSafeRepoPath(repoRoot, entry.pin.path)
-      if (!safe.exists) continue
-      const content = fs.readFileSync(safe.fullPath, 'utf8')
-      if (hasPinFileConflict(entry.pin.path, content)) {
-        fail(`toolchain-floors: pin file ${entry.pin.path} still has unresolved conflicts; resolve conflicts and rerun apply-floors`)
-      }
-    }
+    if (rawBuf !== null && conflictMarkerRe.test(rawBuf.toString('latin1'))) return true
+    return false
   }
 
   const raisedPins = []
   const unverifiedPins = []
+  const recordUnverified = (tool, pinPath, currentVal, minimumVal, reason) => {
+    if (mode === 'preview') {
+      console.log(`unverified floor pin: ${tool} ${pinPath} (${currentVal}) — ${reason}`)
+    } else {
+      unverifiedPins.push({
+        tool,
+        path: pinPath,
+        current_value: currentVal,
+        floor: minimumVal,
+        reason
+      })
+    }
+  }
+
   for (const entry of state.pins) {
-    if (entry.status !== 'below' && entry.status !== 'unrecognized') continue
     const { tool, compare, minimum, pin, old_value: oldValue } = entry
     const safe = resolveSafeRepoPath(repoRoot, pin.path)
-    if (!safe.exists) continue
-    const beforeWrite = fs.readFileSync(safe.fullPath, 'utf8')
-    const parsed = readPinOccurrences(beforeWrite, pin, compare)
+    const rawBuf = safe.exists ? fs.readFileSync(safe.fullPath) : null
+
+    if (hasPinFileConflict(pin.path, rawBuf)) {
+      recordUnverified(tool, pin.path, oldValue, minimum, 'pin file has unresolved merge conflicts; raise it by hand')
+      continue
+    }
+
+    if (entry.status !== 'below') {
+      if (!safe.exists) {
+        if (entry.status !== 'absent') {
+          recordUnverified(tool, pin.path, 'absent', minimum, 'pin file no longer exists after update')
+        }
+        continue
+      }
+      const utf8 = readUtf8Checked(safe.fullPath)
+      if (!utf8.ok) {
+        recordUnverified(tool, pin.path, 'unrecognized', minimum, 'pin file is not valid UTF-8')
+        continue
+      }
+      const parsed = readPinOccurrences(utf8.text, pin, compare)
+      const current = parsed.recognized
+        ? classifyOccurrences(parsed.occurrences, compare, minimum, templateDir)
+        : { status: 'unrecognized', oldValue: 'unrecognized', perOcc: [] }
+      if (!parsed.recognized || current.status === 'unrecognized') {
+        recordUnverified(tool, pin.path, parsed.recognized ? current.oldValue : 'unrecognized', minimum, 'unrecognized pin format')
+      } else if (current.status === 'below') {
+        recordUnverified(tool, pin.path, current.oldValue, minimum, `pin was ${entry.status} at discover and is now below floor ${minimum}; raise it by hand`)
+      }
+      continue
+    }
+
+    if (!safe.exists) {
+      recordUnverified(tool, pin.path, oldValue, minimum, 'pin file no longer exists after update')
+      continue
+    }
+
+    const utf8 = readUtf8Checked(safe.fullPath)
+    if (!utf8.ok) {
+      recordUnverified(tool, pin.path, oldValue, minimum, 'pin file is not valid UTF-8')
+      continue
+    }
+
+    const parsed = readPinOccurrences(utf8.text, pin, compare)
     const current = parsed.recognized
       ? classifyOccurrences(parsed.occurrences, compare, minimum, templateDir)
       : { status: 'unrecognized', oldValue: 'unrecognized', perOcc: [] }
 
     if (gitIn(repoRoot, ['check-ignore', '-q', '--', pin.path]).status === 0) {
       const observedVal = parsed.recognized ? current.oldValue : 'unrecognized'
-      if (mode === 'preview') {
-        console.log(`unverified floor pin: ${tool} ${pin.path} (${observedVal}) — file is ignored by git (cannot be restored by rollback)`)
-      } else {
-        unverifiedPins.push({
-          tool,
-          path: pin.path,
-          current_value: observedVal,
-          reason: 'file is ignored by git (cannot be restored by rollback)'
-        })
-      }
+      recordUnverified(tool, pin.path, observedVal, minimum, 'file is ignored by git (cannot be restored by rollback)')
       continue
     }
 
     if (!parsed.recognized || current.status === 'unrecognized') {
-      if (mode === 'preview') {
-        console.log(`unverified floor pin: ${tool} ${pin.path} (unrecognized pin format)`)
-      } else {
-        unverifiedPins.push({
-          tool,
-          path: pin.path,
-          current_value: parsed.recognized ? current.oldValue : 'unrecognized',
-          reason: 'unrecognized pin format'
-        })
-      }
+      recordUnverified(tool, pin.path, parsed.recognized ? current.oldValue : 'unrecognized', minimum, 'unrecognized pin format')
       continue
     }
 
+    if (!Array.isArray(entry.per_occ) || !Array.isArray(entry.occ_values) ||
+        entry.per_occ.length !== parsed.occurrences.length ||
+        entry.occ_values.length !== parsed.occurrences.length) {
+      recordUnverified(tool, pin.path, current.oldValue, minimum, 'pin occurrence count changed after discover; raise it by hand')
+      continue
+    }
+
+    const discoverBelowIndices = entry.per_occ
+      .map((s, i) => (s === 'below' ? i : -1))
+      .filter((i) => i >= 0)
+    if (discoverBelowIndices.length === 0) {
+      fail(`toolchain-floors: inconsistent discover state for below pin ${tool} ${pin.path}`)
+    }
+    const discoverOldDisplay = [...new Set(discoverBelowIndices.map((i) => entry.occ_values[i]))].join(', ')
+
     if (current.status === 'at' || current.status === 'above') {
-      let oldDisplay = oldValue
-      let newDisplay = current.oldValue
-      if (Array.isArray(entry.per_occ) && Array.isArray(entry.occ_values) &&
-          entry.per_occ.length === parsed.occurrences.length &&
-          entry.occ_values.length === parsed.occurrences.length) {
-        const changedIdx = entry.per_occ
-          .map((s, i) => (s === 'below' ? i : -1))
-          .filter((i) => i >= 0)
-        if (changedIdx.length > 0) {
-          oldDisplay = [...new Set(changedIdx.map((i) => entry.occ_values[i]))].join(', ')
-          newDisplay = [...new Set(changedIdx.map((i) => parsed.occurrences[i].fullValue))].join(', ')
-        }
-      }
+      const finalNewDisplay = [...new Set(discoverBelowIndices.map((i) => parsed.occurrences[i].fullValue))].join(', ')
       if (mode === 'preview') {
-        console.log(`floor already satisfied by template update: ${tool} ${pin.path} (${oldDisplay} -> ${newDisplay})`)
+        console.log(`floor already satisfied by template update: ${tool} ${pin.path} (${discoverOldDisplay} -> ${finalNewDisplay})`)
       } else {
-        raisedPins.push({ tool, path: pin.path, old_value: oldDisplay, new_value: newDisplay })
+        raisedPins.push({ tool, path: pin.path, old_value: discoverOldDisplay, new_value: finalNewDisplay })
       }
       continue
     }
 
     if (pin.json_pointer !== undefined && !(pin.json_pointer === '/packageManager' && compare === 'major')) {
-      if (mode === 'preview') {
-        console.log(`unverified floor pin: ${tool} ${pin.path} (${current.oldValue}) — unsupported json_pointer ${pin.json_pointer}`)
-      } else {
-        unverifiedPins.push({
-          tool,
-          path: pin.path,
-          current_value: current.oldValue,
-          reason: `json_pointer writes are restricted to /packageManager with compare=major (${pin.json_pointer})`
-        })
-      }
+      recordUnverified(tool, pin.path, current.oldValue, minimum, `json_pointer writes are restricted to /packageManager with compare=major (${pin.json_pointer})`)
       continue
     }
-
-    const belowIndices = current.perOcc
-      .map((s, i) => (s === 'below' ? i : -1))
-      .filter((i) => i >= 0)
-    const actualOldDisplay = [...new Set(belowIndices.map((i) => parsed.occurrences[i].fullValue))].join(', ') || current.oldValue
 
     // Still below floor after Copier update — determine target value.
     let targetValue = null
     if (pin.template_path !== null) {
       const renderSafe = resolveSafeRepoPath(targetDiscoveryDir, pin.path)
       if (renderSafe.exists) {
-        const renderContent = fs.readFileSync(renderSafe.fullPath, 'utf8')
-        const renderParsed = readPinOccurrences(renderContent, pin, compare)
+        const renderUtf8 = readUtf8Checked(renderSafe.fullPath)
+        if (!renderUtf8.ok) {
+          fail(`toolchain-floors: target discovery render for ${tool} ${pin.path} is not valid UTF-8`)
+        }
+        const renderParsed = readPinOccurrences(renderUtf8.text, pin, compare)
         if (renderParsed.recognized && renderParsed.occurrences.length > 0) {
           const vals = [...new Set(renderParsed.occurrences.map((o) => o.fullValue))]
           if (vals.length > 1) {
@@ -1432,16 +1478,19 @@ if (mode === 'discover') {
     }
 
     if (mode === 'preview') {
-      console.log(`would raise floor: ${tool} ${pin.path} (${actualOldDisplay} -> ${targetValue})`)
+      console.log(`would raise floor: ${tool} ${pin.path} (${discoverOldDisplay} -> ${targetValue})`)
       continue
     }
 
-    const nextContent = applyEditsToFile(beforeWrite, pin, compare, minimum, targetValue, current.perOcc, parsed.occurrences)
+    const nextContent = applyEditsToFile(utf8.text, pin, compare, minimum, targetValue, current.perOcc, parsed.occurrences)
     writeAtomic(safe.fullPath, nextContent)
 
     // Verify every write using the exact same selector.
-    const verifiedRaw = fs.readFileSync(safe.fullPath, 'utf8')
-    const verifiedParsed = readPinOccurrences(verifiedRaw, pin, compare)
+    const verifiedUtf8 = readUtf8Checked(safe.fullPath)
+    if (!verifiedUtf8.ok) {
+      fail(`toolchain-floors: post-write verification failed for ${tool} ${pin.path}: non-UTF-8 after write`)
+    }
+    const verifiedParsed = readPinOccurrences(verifiedUtf8.text, pin, compare)
     if (!verifiedParsed.recognized) {
       fail(`toolchain-floors: post-write verification failed for ${tool} ${pin.path}: unrecognized after write`)
     }
@@ -1449,16 +1498,20 @@ if (mode === 'discover') {
     if (verifiedStatus.status !== 'at' && verifiedStatus.status !== 'above') {
       fail(`toolchain-floors: post-write verification failed for ${tool} ${pin.path}: status ${verifiedStatus.status} after write`)
     }
+    const currentBelowIndices = current.perOcc
+      .map((s, i) => (s === 'below' ? i : -1))
+      .filter((i) => i >= 0)
     if (verifiedParsed.occurrences.length !== parsed.occurrences.length ||
-        belowIndices.some((i) => verifiedStatus.perOcc[i] !== 'at' && verifiedStatus.perOcc[i] !== 'above')) {
+        currentBelowIndices.some((i) => verifiedStatus.perOcc[i] !== 'at' && verifiedStatus.perOcc[i] !== 'above') ||
+        discoverBelowIndices.some((i) => verifiedStatus.perOcc[i] !== 'at' && verifiedStatus.perOcc[i] !== 'above')) {
       fail(`toolchain-floors: post-write verification failed for ${tool} ${pin.path}: occurrence mismatch after write`)
     }
-    const actualNewDisplay = [...new Set(belowIndices.map((i) => verifiedParsed.occurrences[i].fullValue))].join(', ') || verifiedStatus.oldValue
+    const finalNewDisplay = [...new Set(discoverBelowIndices.map((i) => verifiedParsed.occurrences[i].fullValue))].join(', ')
     raisedPins.push({
       tool,
       path: pin.path,
-      old_value: actualOldDisplay,
-      new_value: actualNewDisplay
+      old_value: discoverOldDisplay,
+      new_value: finalNewDisplay
     })
   }
 
@@ -1589,52 +1642,6 @@ guarded_update_check_floors_prereqs() {
     fi
 }
 
-guarded_update_has_conflicts() {
-    if test -n "$(git diff --name-only --diff-filter=U)"; then
-        return 0
-    fi
-    if test -n "$(find . \( -path './.git' -o -path "./$GUARDED_STATE" -o -path './node_modules' \) -prune -o -name '*.rej' -type f -print)"; then
-        return 0
-    fi
-    if command -v node >/dev/null 2>&1; then
-        node --input-type=module - "$(pwd -P)" <<'NODE'
-import { execFileSync } from 'node:child_process'
-import fs from 'node:fs'
-import path from 'node:path'
-
-const [root] = process.argv.slice(2)
-const stanzaRe = /^<<<<<<<(?:[ \t][^\r\n]*)?\r?\n[\s\S]*?^=======[ \t]*\r?\n[\s\S]*?^>>>>>>>(?:[ \t][^\r\n]*)?(?:\r?\n|$)/m
-
-function listPaths(args) {
-  const out = execFileSync('git', args, { cwd: root })
-  return out.toString('utf8').split('\0').filter(Boolean)
-}
-
-const candidates = new Set([
-  ...listPaths(['ls-files', '-z']),
-  ...listPaths(['ls-files', '--others', '--exclude-standard', '-z'])
-])
-
-for (const rel of candidates) {
-  const full = path.join(root, rel)
-  let st
-  try {
-    st = fs.lstatSync(full)
-  } catch {
-    continue
-  }
-  if (!st.isFile() || st.isSymbolicLink()) continue
-  const buf = fs.readFileSync(full)
-  if (buf.includes(0)) continue
-  if (stanzaRe.test(buf.toString('utf8'))) process.exit(0)
-}
-process.exit(1)
-NODE
-        return $?
-    fi
-    return 1
-}
-
 guarded_update_apply_floors() {
     local mode="$1"
     local floors_state="$GUARDED_STATE/toolchain-floors.json"
@@ -1664,6 +1671,11 @@ guarded_update_apply_floors() {
 
 guarded_update_discover() {
     guarded_update_load_frozen || exit 1
+    test ! -e "$GUARDED_STATE/apply-phase" ||
+        {
+            echo "apply already started; discover cannot overwrite frozen floors state after apply" >&2
+            exit 1
+        }
     # The render path is recorded only when this run converges; a run that stops
     # must not leave an earlier run's render for load to restore.
     rm -f "$GUARDED_STATE/target-discovery-path" ||
@@ -3328,24 +3340,6 @@ write_guarded_phase() {
     return 1
 }
 
-write_guarded_floors_phase() {
-    GUARDED_FLOORS_PHASE="$1"
-    GUARDED_FLOORS_PHASE_CANDIDATE="$(
-        mktemp "$GUARDED_STATE/floors-phase.XXXXXX"
-    )" ||
-        {
-            echo "failed to create floors-phase candidate" >&2
-            return 1
-        }
-    if printf '%s\n' "$GUARDED_FLOORS_PHASE" >"$GUARDED_FLOORS_PHASE_CANDIDATE" &&
-        mv "$GUARDED_FLOORS_PHASE_CANDIDATE" "$GUARDED_STATE/floors-phase"; then
-        return 0
-    fi
-    rm -f "$GUARDED_FLOORS_PHASE_CANDIDATE"
-    echo "failed to persist guarded floors phase" >&2
-    return 1
-}
-
 # The real update: every frozen binding rechecked, floor prerequisites checked,
 # then the write-ahead applying phase, Copier, and non-conflicting floors.
 guarded_update_apply() {
@@ -3411,95 +3405,20 @@ guarded_update_apply() {
     if run_guarded_copier update --trust --defaults \
         --vcs-ref="$HARMON_INIT_COMMIT" \
         --data-file="$REVIEWED_DATA"; then
+        guarded_update_apply_floors apply ||
+            {
+                echo "toolchain floor application failed; preserve the applying phase and use the rollback path" >&2
+                exit 1
+            }
         write_guarded_phase applied ||
             {
                 echo "Copier returned success but phase recording failed; validate the applied state" >&2
                 exit 1
             }
-        write_guarded_floors_phase pending ||
-            {
-                echo "Copier succeeded but floors-phase recording failed; run: assets/guarded-update.sh apply-floors" >&2
-                exit 1
-            }
-        if guarded_update_has_conflicts; then
-            echo "Copier left merge conflicts; resolve conflicts in place, then run: assets/guarded-update.sh apply-floors"
-            return 0
-        fi
-        if guarded_update_apply_floors apply; then
-            write_guarded_floors_phase applied ||
-                {
-                    echo "toolchain floors applied, but floors-phase recording failed; run: assets/guarded-update.sh apply-floors" >&2
-                    exit 1
-                }
-        else
-            echo "toolchain floor application failed (apply-phase=applied, floors-phase=pending); resolve the failure and run: assets/guarded-update.sh apply-floors" >&2
-            exit 1
-        fi
     else
         echo "guarded Copier update failed; preserve the applying phase and recovery state" >&2
         exit 1
     fi
-}
-
-guarded_update_apply_floors_cmd() {
-    guarded_update_load || exit 1
-    test "$(cat "$GUARDED_STATE/start-head")" = "$(git rev-parse HEAD)" &&
-        test "$(cat "$GUARDED_STATE/start-checkout")" = "$(guarded_checkout_id)" &&
-        test "$(cat "$GUARDED_STATE/canonical-answers-oid")" = \
-            "$(git hash-object "$GUARDED_STATE/original-answers.yml")" &&
-        test "$(cat "$GUARDED_STATE/target-commit")" = "$HARMON_INIT_COMMIT" &&
-        test "$(cat "$GUARDED_STATE/template-path")" = "$GUARDED_TEMPLATE" &&
-        test "$(cat "$GUARDED_STATE/cache-path")" = "$GUARDED_COPIER_CACHE" &&
-        test "$(cat "$GUARDED_STATE/reviewed-data-oid")" = \
-            "$(git hash-object "$REVIEWED_DATA")" &&
-        test "$(cat "$GUARDED_STATE/ignored-snapshot-ready")" = ready &&
-        test "$(cat "$GUARDED_STATE/ignored-backup-oid")" = \
-            "$(git hash-object "$GUARDED_STATE/ignored-backup.tar")" &&
-        test "$(cat "$GUARDED_STATE/ignored-managed-paths-oid")" = \
-            "$(git hash-object "$GUARDED_STATE/ignored-managed-paths")" ||
-        {
-            echo "working checkout no longer matches prepared state for apply-floors" >&2
-            exit 1
-        }
-    APPLY_PHASE="$(cat "$GUARDED_STATE/apply-phase" 2>/dev/null || true)"
-    case "$APPLY_PHASE" in
-    applied) ;;
-    applying)
-        echo "Copier did not record a normal return; validate for diagnosis, then use the rollback path" >&2
-        exit 1
-        ;;
-    "")
-        echo "guarded apply has not started" >&2
-        exit 1
-        ;;
-    *)
-        echo "invalid guarded apply phase" >&2
-        exit 1
-        ;;
-    esac
-    FLOORS_PHASE="$(cat "$GUARDED_STATE/floors-phase" 2>/dev/null || true)"
-    case "$FLOORS_PHASE" in
-    pending | applied) ;;
-    "")
-        echo "guarded floor application phase is missing" >&2
-        exit 1
-        ;;
-    *)
-        echo "invalid guarded floors phase: $FLOORS_PHASE" >&2
-        exit 1
-        ;;
-    esac
-    guarded_update_check_floors_prereqs || exit 1
-    guarded_update_apply_floors apply ||
-        {
-            echo "toolchain floor application failed (apply-phase=applied, floors-phase=pending); resolve conflicts/errors and rerun: assets/guarded-update.sh apply-floors" >&2
-            exit 1
-        }
-    write_guarded_floors_phase applied ||
-        {
-            echo "toolchain floors applied, but floors-phase recording failed; rerun: assets/guarded-update.sh apply-floors" >&2
-            exit 1
-        }
 }
 
 # Resolve every rehearsed observation against the real apply, writing
@@ -3715,13 +3634,9 @@ guarded_update_promote() {
         exit 1
         ;;
     esac
-    if test -e "$GUARDED_STATE/toolchain-floors.json" || test -e "$GUARDED_STATE/floors-phase"; then
-        FLOORS_PHASE="$(cat "$GUARDED_STATE/floors-phase" 2>/dev/null || true)"
-        test "$FLOORS_PHASE" = applied ||
-            {
-                echo "toolchain floors have not been applied (floors-phase=${FLOORS_PHASE:-missing}); resolve any conflicts and run: assets/guarded-update.sh apply-floors" >&2
-                exit 1
-            }
+    if test -f "$GUARDED_STATE/toolchain-floors.json" && ! test -f "$GUARDED_STATE/toolchain-floors-applied.json"; then
+        echo "toolchain floors were discovered without an applied report; use rollback and re-run guarded update" >&2
+        exit 1
     fi
     test -z "$(git diff --name-only --diff-filter=U)" ||
         {
@@ -3913,7 +3828,7 @@ guarded_update_rollback() {
 }
 
 guarded_update_usage() {
-    echo "usage: guarded-update.sh prepare|discover|rehearse|present [--confirm]|apply [--pretend]|apply-floors|reconcile|promote|rollback" >&2
+    echo "usage: guarded-update.sh prepare|discover|rehearse|present [--confirm]|apply [--pretend]|reconcile|promote|rollback" >&2
     echo "       (run from the repository root)" >&2
     echo "       . guarded-update.sh load [state-dir]  (bash; restores the frozen values)" >&2
 }
@@ -3955,13 +3870,12 @@ else
             exit 2
         fi
         ;;
-    apply-floors | reconcile | promote | rollback)
+    reconcile | promote | rollback)
         if [ "$#" -ne 1 ]; then
             guarded_update_usage
             exit 2
         fi
         case "$1" in
-        apply-floors) guarded_update_apply_floors_cmd ;;
         reconcile) guarded_update_reconcile ;;
         promote) guarded_update_promote ;;
         rollback) guarded_update_rollback ;;
