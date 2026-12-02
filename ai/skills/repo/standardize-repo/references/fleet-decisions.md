@@ -1,8 +1,8 @@
 # Fleet decisions and lane briefing
 
-This contract supports fleet dispatch without changing the four single-repo
-modes. Fleet orchestration, inventory and
-GitHub reconcile runtime are separate work. The parent supplies the configurable
+The [fleet-run procedure](fleet-run.md) composes this collector for bare
+invocations while explicit single-repository modes remain available. GitHub
+reconcile runtime stays with the existing parent-owned procedure. The parent supplies the configurable
 fleet-home checkout; no private repository name or operational inventory belongs
 in the shipped skill. Operational rulings live in that checkout's versioned
 `fleet/decisions.yaml`, beside `fleet/inventory.yaml`.

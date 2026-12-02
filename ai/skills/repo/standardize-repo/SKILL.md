@@ -99,7 +99,8 @@ the lane question file, never an interactive prompt. The parent records answers,
 confirms Copier answers and runs GitHub-side configuration writes; lanes probe
 and report. Brief release-approved security surfaces up front, and give each CI
 job only the setup its own tasks need. The fictional example is a format aid,
-not approval. This asset contract leaves the four single-repo modes below intact.
+not approval. The fleet-run routing composes this contract; explicit
+single-repository modes below remain available.
 
 ### Fleet container preflight
 
@@ -150,6 +151,20 @@ by owner and rewritten in place with the uncovered count and tracking-issue link
 reporter never ticks items.
 
 ## Mode routing
+
+Bare `/standardize-repo` starts a fleet run through
+[the fleet-run procedure](references/fleet-run.md): read the configured fleet
+home's inventory, collect the existing questions once, prepare and approve the
+issue drafts, publish the epic and tracking sub-issues, then give their waves
+to `/orchestrate` under its `standardize-repo` run profile. Resolve the fleet
+home from operator configuration; if absent, ask for its checkout and repository.
+No operational inventory is bundled with this skill.
+
+Explicit `/standardize-repo <repo-or-path> <new-repo|adopt-existing|update>`
+selects one repository and the named mode below.
+`/standardize-repo <repo-or-path> audit` (or `audit <repo-or-path>`) requests
+only that repository's audit. Ambiguous explicit arguments ask for clarification;
+they never imply permission for fleet writes.
 
 Detect the situation, then follow the matching reference. For **update** mode,
 read the short [update runbook](references/mode-update.md) first. Read each
