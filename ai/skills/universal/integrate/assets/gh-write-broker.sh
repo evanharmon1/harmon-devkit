@@ -312,9 +312,16 @@ trigger)
             jq -e --arg head "$reserved_head" '
                 .state == "OPEN" and .isDraft == true and .headRefOid == $head
             ' <<<"$pr_now" >/dev/null || refuse "PR is not an open draft on the reserved head"
+            # Persist intent under the checker lock before an uncertain POST.
+            intent_tmp="${state}.intent.$$"
+            jq '.post_intent = true' "$state" >"$intent_tmp" && mv "$intent_tmp" "$state" ||
+                refuse "cannot persist POST intent; no trigger was sent"
             trigger_id=$(gh api "repos/$repo/issues/$pr/comments" -f body='@codex review' --jq .id)
             ;;
         1)
+            intent_tmp="${state}.intent.$$"
+            jq '.post_intent = true' "$state" >"$intent_tmp" && mv "$intent_tmp" "$state" ||
+                refuse "cannot persist observed trigger; reservation remains unresolved"
             trigger_id=$(jq -r '.[0].id' <<<"$candidates")
             ;;
         *) refuse "anomaly: multiple matching triggers for this reservation" ;;
@@ -342,6 +349,9 @@ trigger)
     jq -e --arg head "$reserved_head" '
         .state == "OPEN" and .isDraft == true and .headRefOid == $head
     ' <<<"$pr_now" >/dev/null || refuse "PR is not an open draft on the reserved head"
+    intent_tmp="${state}.intent.$$"
+    jq '.post_intent = true' "$state" >"$intent_tmp" && mv "$intent_tmp" "$state" ||
+        refuse "cannot persist POST intent; no trigger was sent"
     # Do not exec: the EXIT trap must release the lock after the POST.
     gh api "repos/$repo/issues/$pr/comments" -f body="$trigger_body" --jq .id
     ;;

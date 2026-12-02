@@ -2068,9 +2068,30 @@ pass "pre-cycle writer rejects batch members predating the applicable integratio
 # that base itself must be on the reviewed branch so the real carry proof can
 # derive both canonical three-dot identities from one local graph.
 jq -n --arg head "$integration_head" --argjson finder "$capture_finder" '{version:2,repo:"example/repo",pr:493,head:$head,phase:"reserved",trigger_comment_id:null,
-  charged_cycles:1,exempt_cycles:0,attempt:1,run_id:"run-integrator",timeout_min:10,reserved_at:"2026-09-30T23:55:00Z",finder:$finder}' >"$capture_state"
+  charged_cycles:1,exempt_cycles:0,attempt:1,run_id:"run-integrator",timeout_min:10,post_intent:false,reserved_at:"2026-09-30T23:55:00Z",finder:$finder}' >"$capture_state"
 (cd "$repo" && PATH="$capture_bin:$PATH" CAPTURE_HEAD="$integration_head" CAPTURE_BASE="$capture_base" RUN_RECORD_OWNER_TOKEN="$(token_for s-integrator)" node "$capture_writer" integration-review-capture \
     --slate s-integrator --session alice --run-id run-integrator --state "$capture_state" --authority-kind reserve --at 2026-09-30T23:55:30Z) >/dev/null
+# A broker POST intent is a later fact and must not invalidate reserve replay.
+jq '.post_intent=true' "$capture_state" >"$capture_state.next"
+mv "$capture_state.next" "$capture_state"
+resume_out="$(cd "$repo" && PATH="$capture_bin:$PATH" CAPTURE_HEAD="$integration_head" CAPTURE_BASE="$capture_base" RUN_RECORD_OWNER_TOKEN="$(token_for s-integrator)" node "$capture_writer" integration-review-capture \
+    --slate s-integrator --session alice --run-id run-integrator --state "$capture_state" --authority-kind reserve --at 2026-09-30T23:55:30Z)" || fail "reserve replay after POST intent refused: $resume_out"
+[[ "$resume_out" == *"no change"* ]] || fail "reserve replay did not adopt the existing capture: $resume_out"
+if (cd "$repo" && PATH="$capture_bin:$PATH" CAPTURE_NOW=2026-10-01T00:05:00Z CAPTURE_HEAD="$integration_head" CAPTURE_BASE="$capture_base" \
+    bash "$fixture_integrate/assets/check-codex-cloud-review.sh" release --state "$capture_state" --note 'uncertain POST' --now 2026-10-01T00:05:00Z) >"$tmp/intent-release.out" 2>&1; then
+    fail "release accepted a reservation with POST intent"
+fi
+grep -qF 'POST intent' "$tmp/intent-release.out" || fail "release refusal did not name POST intent"
+jq '.post_intent=false' "$capture_state" >"$capture_state.next"
+mv "$capture_state.next" "$capture_state"
+# A changed reserve at the same coordinates must prove the predecessor was released.
+cp "$capture_state" "$tmp/forged-replacement.json"
+jq '.reserved_at="2026-10-01T00:00:00Z" | .timeout_min=11 | .superseded_reservations=[]' \
+    "$tmp/forged-replacement.json" >"$capture_state"
+expect_refused "same-coordinate replacement without release" "predecessor" \
+    bash -c 'cd "$1" && PATH="$2" CAPTURE_HEAD="$3" CAPTURE_BASE="$4" RUN_RECORD_OWNER_TOKEN="$5" node "$6" integration-review-capture --slate s-integrator --session alice --run-id run-integrator --state "$7" --authority-kind reserve --at 2026-10-01T00:01:00Z' _ \
+    "$repo" "$capture_bin:$PATH" "$integration_head" "$capture_base" "$(token_for s-integrator)" "$capture_writer" "$capture_state"
+cp "$tmp/forged-replacement.json" "$capture_state"
 # Release a never-triggered capture, then reserve the refunded same cycle.
 # Keep the old ruling: downstream attachment replay and receipt must select
 # the replacement by its reservation time, not become ambiguous.
@@ -2805,6 +2826,22 @@ requested_finder="$(jq -c '
 requested_state="$tmp/requested-reviewer-state.json"
 jq -n --arg head "$integration_head" --argjson finder "$requested_finder" '{version:2,repo:"example/repo",pr:493,head:$head,phase:"reserved",trigger_comment_id:null,
   first_trigger_comment_id:null,charged_cycles:1,exempt_cycles:0,attempt:1,run_id:"run-requested-reviewer",timeout_min:10,reserved_at:"2026-10-01T00:06:00Z",finder:$finder}' >"$requested_state"
+# Authenticate a real cycle-3 request with no receipted earlier finder cycles.
+git -C "$repo" branch fixture-run-requested-reviewer HEAD
+gap_repo="$tmp/finder-gap-repo"
+cp -a "$repo" "$gap_repo"
+gap_state="$tmp/finder-gap-state.json"
+jq '.charged_cycles=3' "$requested_state" >"$gap_state"
+(cd "$gap_repo" && PATH="$capture_bin:$PATH" CAPTURE_NOW=2026-10-01T00:07:30Z CAPTURE_EPOCH=1790813250 CAPTURE_HEAD="$integration_head" CAPTURE_BASE="$capture_base" RUN_RECORD_OWNER_TOKEN="$(token_for s-requested-reviewer)" node "$capture_writer" integration-review-capture \
+    --slate s-requested-reviewer --session alice --run-id run-requested-reviewer --state "$gap_state" --authority-kind reserve --at 2026-10-01T00:06:30Z) >/dev/null
+(cd "$gap_repo" && PATH="$capture_bin:$PATH" CAPTURE_REQUESTED_REVIEWER=large CAPTURE_CLEAN=1 CAPTURE_HEAD="$integration_head" CAPTURE_BASE="$capture_base" RUN_RECORD_OWNER_TOKEN="$(token_for s-requested-reviewer)" node "$capture_writer" integration-review-capture \
+    --slate s-requested-reviewer --session alice --run-id run-requested-reviewer --state "$gap_state" --authority-kind attach --at 2026-10-01T00:07:30Z) >/dev/null
+resolve_fixture_policy "$gap_repo/.git/dev-flow-v2/runs/run-requested-reviewer/policy.json" 1 after-ci optional-codex-required-copilot
+jq --arg head "$integration_head" '.run={run_id:"run-requested-reviewer",initiated_by:"human"} | .head=$head | .payload.integration_round=1 | .produced_at="2026-10-01T00:22:30Z" | .payload.settled_at="2026-10-01T00:22:30Z" | .payload.codex_cycle=null | .payload.finder_cycles=[{finder:"copilot-cloud",head:$head,cycle:3,charged:3,exempt:0,attempt:1,exit_code:0,accepted:{surface:"review",id:"903",reviewed_commit:$head}}]' "$integration_pass" >"$tmp/finder-gap-pass.json"
+expect_refused "authenticated non-Codex finder ordinal gap" "integration-history-incomplete" \
+    bash -c 'cd "$1" && PATH="$2" CAPTURE_REQUESTED_REVIEWER=1 CAPTURE_CLEAN=1 CAPTURE_HEAD="$3" CAPTURE_BASE="$4" RUN_RECORD_OWNER_TOKEN="$5" node "$6" receipt --slate s-requested-reviewer --session alice --run-id run-requested-reviewer --pass "$7"' _ \
+    "$gap_repo" "$capture_bin:$PATH" "$integration_head" "$capture_base" "$(token_for s-requested-reviewer)" "$capture_writer" "$tmp/finder-gap-pass.json"
+
 (cd "$repo" && PATH="$capture_bin:$PATH" CAPTURE_NOW=2026-10-01T00:07:30Z CAPTURE_EPOCH=1790813250 CAPTURE_HEAD="$integration_head" CAPTURE_BASE="$capture_base" RUN_RECORD_OWNER_TOKEN="$(token_for s-requested-reviewer)" node "$capture_writer" integration-review-capture \
     --slate s-requested-reviewer --session alice --run-id run-requested-reviewer --state "$requested_state" --authority-kind reserve --at 2026-10-01T00:06:30Z) >/dev/null
 (cd "$repo" && PATH="$capture_bin:$PATH" CAPTURE_REQUESTED_REVIEWER=large CAPTURE_CLEAN=1 CAPTURE_HEAD="$integration_head" CAPTURE_BASE="$capture_base" RUN_RECORD_OWNER_TOKEN="$(token_for s-requested-reviewer)" node "$capture_writer" integration-review-capture \
@@ -2839,7 +2876,6 @@ jq -e '.rounds.integration == 1 and .stages.integration.finders == ["codex-cloud
   (.stages.integration.finder | sort_by(.id) == [{id:"codex-cloud",gates:false,budget:1},{id:"copilot-cloud",gates:true,budget:1}])' \
     "$state/runs/run-requested-reviewer/policy.json" >/dev/null ||
     fail "production policy reader did not preserve optional Codex plus required Copilot"
-git -C "$repo" branch fixture-run-requested-reviewer HEAD
 requested_pass="$tmp/integration-r1-requested-reviewer.json"
 jq --arg head "$integration_head" '
   .run = {run_id:"run-requested-reviewer",initiated_by:"human"} |
@@ -2868,9 +2904,111 @@ for mutation in fabricated-accepted missing-required duplicate-finder stale-head
         fail "strict receipt validation admitted $mutation Copilot evidence"
     fi
 done
+# Close a separate, valid run before receipt so the guard reaches receipt lookup.
+unreceipted_repo="$tmp/cross-unreceipted-repo"
+cp -a "$repo" "$unreceipted_repo"
+(cd "$unreceipted_repo" && RUN_RECORD_OWNER_TOKEN="$(token_for s-requested-reviewer)" node "$capture_writer" close \
+    --slate s-requested-reviewer --session alice --run-id run-requested-reviewer \
+    --outcome capped --exit 'fixture ended without receipt' --at 2026-10-01T01:00:00Z) >/dev/null
 (cd "$repo" && PATH="$capture_bin:$PATH" CAPTURE_REQUESTED_REVIEWER=1 CAPTURE_CLEAN=1 CAPTURE_HEAD="$integration_head" CAPTURE_BASE="$capture_base" RUN_RECORD_OWNER_TOKEN="$(token_for s-requested-reviewer)" node "$capture_writer" receipt --slate s-requested-reviewer --session alice --run-id run-requested-reviewer --pass "$requested_pass") >/dev/null ||
     fail "public writer rejected the real-registry required-Copilot receipt"
 pass "required Copilot authenticates through strict validation and the public writer while Codex is optional; fabricated, omitted, duplicate, stale-head, and stale-counter evidence refuse"
+
+# Create a valid terminal record whose latest PR binding names a different PR.
+binding_repo="$tmp/cross-other-binding-repo"
+cp -a "$repo" "$binding_repo"
+(cd "$binding_repo" && RUN_RECORD_OWNER_TOKEN="$(token_for s-requested-reviewer)" node "$capture_writer" bind-pr \
+    --slate s-requested-reviewer --session alice --run-id run-requested-reviewer \
+    --number 494 --url https://github.com/example/repo/pull/494 --at 2026-10-01T00:59:00Z) >/dev/null
+(cd "$binding_repo" && RUN_RECORD_OWNER_TOKEN="$(token_for s-requested-reviewer)" node "$capture_writer" close \
+    --slate s-requested-reviewer --session alice --run-id run-requested-reviewer \
+    --outcome capped --exit 'fixture ended on another PR' --at 2026-10-01T01:00:00Z) >/dev/null
+
+# A terminal prior owner run can authorize catch-up in a follow-up run.
+cross_repo="$tmp/cross-run-repo"
+cp -a "$repo" "$cross_repo"
+cp "$cross_repo/.git/dev-flow-v2/runs/run-requested-reviewer/run.json" "$tmp/cross-active.json"
+(cd "$cross_repo" && RUN_RECORD_OWNER_TOKEN="$(token_for s-requested-reviewer)" node "$capture_writer" close \
+    --slate s-requested-reviewer --session alice --run-id run-requested-reviewer \
+    --outcome capped --exit 'fixture ended' --at 2026-10-01T01:00:00Z) >/dev/null
+cross_record="$cross_repo/.git/dev-flow-v2/runs/follow-up"
+mkdir -p "$cross_record"
+jq '.run_id="follow-up"' "$cross_repo/.git/dev-flow-v2/runs/run-requested-reviewer/run.json" >"$cross_record/run.json"
+AUTH_COMMON="$cross_repo/.git" AUTH_RECORD="$cross_repo/.git/dev-flow-v2/runs/run-requested-reviewer/run.json" \
+    AUTHORITY_MODULE="$asset_dir/lib/integrator-review-authority.mjs" node --input-type=module - "$tmp/cross-state.json" <<'CROSS_STATE'
+import { readFileSync, writeFileSync } from 'node:fs'
+import { pathToFileURL } from 'node:url'
+const { retainedAuthorities } = await import(pathToFileURL(process.env.AUTHORITY_MODULE).href)
+const record = JSON.parse(readFileSync(process.env.AUTH_RECORD))
+const entries = retainedAuthorities(record, { common: process.env.AUTH_COMMON, runId: record.run_id })
+writeFileSync(process.argv[2], JSON.stringify(entries.filter(e => e.kind === 'attach').at(-1).authority.snapshot))
+CROSS_STATE
+node "$asset_dir/lib/integrator-review-authority.mjs" require-catch-up-receipt "$cross_record" "$tmp/cross-state.json" "$integration_head" >/dev/null ||
+    fail "terminal previous run should authorize catch-up without its token"
+cross_old="$cross_repo/.git/dev-flow-v2/runs/run-requested-reviewer"
+cp "$cross_old/run.json" "$tmp/cross-original.json"
+# Keep the run and its binding valid while removing terminal checker evidence.
+jq '.last_reviewed_verdict=null' "$tmp/cross-state.json" >"$tmp/cross-no-terminal.json"
+expect_refused "cross-run checker has no terminal review" "previous run checker state has no terminal review to receipt" \
+    node "$asset_dir/lib/integrator-review-authority.mjs" require-catch-up-receipt "$cross_record" "$tmp/cross-no-terminal.json" "$integration_head"
+for cross_case in active forged mismatch other-binding missing unreceipted symlink wrong-run malformed; do
+    cp "$tmp/cross-original.json" "$cross_old/run.json"
+    case "$cross_case" in
+    active)
+        cp "$tmp/cross-active.json" "$cross_old/run.json"
+        cross_reason='previous run is not terminal'
+        ;;
+    forged)
+        jq '.outcome="abandoned"' "$tmp/cross-original.json" >"$cross_old/run.json"
+        cross_reason='previous run record failed strict validation'
+        ;;
+    mismatch)
+        jq '.pr_bindings[-1].number=494' "$tmp/cross-original.json" >"$cross_old/run.json"
+        cross_reason='previous run record failed strict validation'
+        ;;
+    other-binding)
+        mv "$cross_old" "$tmp/cross-receipted"
+        cp -a "$binding_repo/.git/dev-flow-v2/runs/run-requested-reviewer" "$cross_old"
+        cross_reason='previous run does not bind this PR'
+        ;;
+    missing)
+        rm "$cross_old/run.json"
+        cross_reason='ENOENT'
+        ;;
+    unreceipted)
+        mv "$cross_old" "$tmp/cross-receipted"
+        cp -a "$unreceipted_repo/.git/dev-flow-v2/runs/run-requested-reviewer" "$cross_old"
+        cross_reason='integration-receipt-required:'
+        ;;
+    symlink)
+        mv "$cross_old" "$tmp/cross-receipted"
+        ln -s "$tmp/cross-receipted" "$cross_old"
+        cross_reason='previous run directory is not canonical'
+        ;;
+    wrong-run)
+        jq '.run_id="wrong-run"' "$tmp/cross-original.json" >"$cross_old/run.json"
+        cross_reason='previous run id does not match checker state'
+        ;;
+    malformed)
+        printf '{broken\n' >"$cross_old/run.json"
+        cross_reason='previous run record failed strict validation'
+        ;;
+    esac
+    cross_out="$(node "$asset_dir/lib/integrator-review-authority.mjs" require-catch-up-receipt "$cross_record" "$tmp/cross-state.json" "$integration_head" 2>&1)" &&
+        fail "cross-run catch-up accepted $cross_case evidence"
+    grep -qF "$cross_reason" <<<"$cross_out" || fail "$cross_case refused for the wrong reason: $cross_out"
+    case "$cross_case" in
+    unreceipted | other-binding)
+        rm -rf "$cross_old"
+        mv "$tmp/cross-receipted" "$cross_old"
+        ;;
+    symlink)
+        rm "$cross_old"
+        mv "$tmp/cross-receipted" "$cross_old"
+        ;;
+    esac
+done
+cp "$tmp/cross-original.json" "$cross_old/run.json"
 
 # The explicit non-Codex per-PR budget is spent by the admitted head-A
 # receipt. A later head-B receipt must omit that finder instead of fabricating
