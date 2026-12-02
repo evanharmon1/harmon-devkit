@@ -2071,6 +2071,19 @@ jq -n --arg head "$integration_head" --argjson finder "$capture_finder" '{versio
   charged_cycles:1,exempt_cycles:0,attempt:1,run_id:"run-integrator",timeout_min:10,post_intent:false,reserved_at:"2026-09-30T23:55:00Z",finder:$finder}' >"$capture_state"
 (cd "$repo" && PATH="$capture_bin:$PATH" CAPTURE_HEAD="$integration_head" CAPTURE_BASE="$capture_base" RUN_RECORD_OWNER_TOKEN="$(token_for s-integrator)" node "$capture_writer" integration-review-capture \
     --slate s-integrator --session alice --run-id run-integrator --state "$capture_state" --authority-kind reserve --at 2026-09-30T23:55:30Z) >/dev/null
+# A broker POST intent is a later fact and must not invalidate reserve replay.
+jq '.post_intent=true' "$capture_state" >"$capture_state.next"
+mv "$capture_state.next" "$capture_state"
+resume_out="$(cd "$repo" && PATH="$capture_bin:$PATH" CAPTURE_HEAD="$integration_head" CAPTURE_BASE="$capture_base" RUN_RECORD_OWNER_TOKEN="$(token_for s-integrator)" node "$capture_writer" integration-review-capture \
+    --slate s-integrator --session alice --run-id run-integrator --state "$capture_state" --authority-kind reserve --at 2026-09-30T23:55:30Z)" || fail "reserve replay after POST intent refused: $resume_out"
+[[ "$resume_out" == *"no change"* ]] || fail "reserve replay did not adopt the existing capture: $resume_out"
+if (cd "$repo" && PATH="$capture_bin:$PATH" CAPTURE_NOW=2026-10-01T00:05:00Z CAPTURE_HEAD="$integration_head" CAPTURE_BASE="$capture_base" \
+    bash "$fixture_integrate/assets/check-codex-cloud-review.sh" release --state "$capture_state" --note 'uncertain POST' --now 2026-10-01T00:05:00Z) >"$tmp/intent-release.out" 2>&1; then
+    fail "release accepted a reservation with POST intent"
+fi
+grep -qF 'POST intent' "$tmp/intent-release.out" || fail "release refusal did not name POST intent"
+jq '.post_intent=false' "$capture_state" >"$capture_state.next"
+mv "$capture_state.next" "$capture_state"
 # A changed reserve at the same coordinates must prove the predecessor was released.
 cp "$capture_state" "$tmp/forged-replacement.json"
 jq '.reserved_at="2026-10-01T00:00:00Z" | .timeout_min=11 | .superseded_reservations=[]' \
@@ -2891,6 +2904,12 @@ for mutation in fabricated-accepted missing-required duplicate-finder stale-head
         fail "strict receipt validation admitted $mutation Copilot evidence"
     fi
 done
+# Close a separate, valid run before receipt so the guard reaches receipt lookup.
+unreceipted_repo="$tmp/cross-unreceipted-repo"
+cp -a "$repo" "$unreceipted_repo"
+(cd "$unreceipted_repo" && RUN_RECORD_OWNER_TOKEN="$(token_for s-requested-reviewer)" node "$capture_writer" close \
+    --slate s-requested-reviewer --session alice --run-id run-requested-reviewer \
+    --outcome capped --exit 'fixture ended without receipt' --at 2026-10-01T01:00:00Z) >/dev/null
 (cd "$repo" && PATH="$capture_bin:$PATH" CAPTURE_REQUESTED_REVIEWER=1 CAPTURE_CLEAN=1 CAPTURE_HEAD="$integration_head" CAPTURE_BASE="$capture_base" RUN_RECORD_OWNER_TOKEN="$(token_for s-requested-reviewer)" node "$capture_writer" receipt --slate s-requested-reviewer --session alice --run-id run-requested-reviewer --pass "$requested_pass") >/dev/null ||
     fail "public writer rejected the real-registry required-Copilot receipt"
 pass "required Copilot authenticates through strict validation and the public writer while Codex is optional; fabricated, omitted, duplicate, stale-head, and stale-counter evidence refuse"
@@ -2918,19 +2937,57 @@ node "$asset_dir/lib/integrator-review-authority.mjs" require-catch-up-receipt "
     fail "terminal previous run should authorize catch-up without its token"
 cross_old="$cross_repo/.git/dev-flow-v2/runs/run-requested-reviewer"
 cp "$cross_old/run.json" "$tmp/cross-original.json"
-for cross_case in active forged mismatch missing unreceipted; do
+for cross_case in active forged mismatch missing unreceipted symlink wrong-run malformed; do
     cp "$tmp/cross-original.json" "$cross_old/run.json"
     case "$cross_case" in
-    active) cp "$tmp/cross-active.json" "$cross_old/run.json" ;;
-    forged) jq '.outcome="abandoned"' "$tmp/cross-original.json" >"$cross_old/run.json" ;;
-    mismatch) jq '.pr_bindings[-1].number=494' "$tmp/cross-original.json" >"$cross_old/run.json" ;;
-    missing) rm "$cross_old/run.json" ;;
-    unreceipted) mv "$cross_old/passes/integration-r1-integrator.json" "$tmp/cross-pass.json" ;;
+    active)
+        cp "$tmp/cross-active.json" "$cross_old/run.json"
+        cross_reason='previous run is not terminal'
+        ;;
+    forged)
+        jq '.outcome="abandoned"' "$tmp/cross-original.json" >"$cross_old/run.json"
+        cross_reason='previous run record failed strict validation'
+        ;;
+    mismatch)
+        jq '.pr_bindings[-1].number=494' "$tmp/cross-original.json" >"$cross_old/run.json"
+        cross_reason='previous run record failed strict validation'
+        ;;
+    missing)
+        rm "$cross_old/run.json"
+        cross_reason='ENOENT'
+        ;;
+    unreceipted)
+        mv "$cross_old" "$tmp/cross-receipted"
+        cp -a "$unreceipted_repo/.git/dev-flow-v2/runs/run-requested-reviewer" "$cross_old"
+        cross_reason='integration-receipt-required:'
+        ;;
+    symlink)
+        mv "$cross_old" "$tmp/cross-receipted"
+        ln -s "$tmp/cross-receipted" "$cross_old"
+        cross_reason='previous run directory is not canonical'
+        ;;
+    wrong-run)
+        jq '.run_id="wrong-run"' "$tmp/cross-original.json" >"$cross_old/run.json"
+        cross_reason='previous run id does not match checker state'
+        ;;
+    malformed)
+        printf '{broken\n' >"$cross_old/run.json"
+        cross_reason='previous run record failed strict validation'
+        ;;
     esac
-    if node "$asset_dir/lib/integrator-review-authority.mjs" require-catch-up-receipt "$cross_record" "$tmp/cross-state.json" "$integration_head" >/dev/null 2>&1; then
+    cross_out="$(node "$asset_dir/lib/integrator-review-authority.mjs" require-catch-up-receipt "$cross_record" "$tmp/cross-state.json" "$integration_head" 2>&1)" &&
         fail "cross-run catch-up accepted $cross_case evidence"
-    fi
-    [ "$cross_case" != unreceipted ] || mv "$tmp/cross-pass.json" "$cross_old/passes/integration-r1-integrator.json"
+    grep -qF "$cross_reason" <<<"$cross_out" || fail "$cross_case refused for the wrong reason: $cross_out"
+    case "$cross_case" in
+    unreceipted)
+        rm -rf "$cross_old"
+        mv "$tmp/cross-receipted" "$cross_old"
+        ;;
+    symlink)
+        rm "$cross_old"
+        mv "$tmp/cross-receipted" "$cross_old"
+        ;;
+    esac
 done
 cp "$tmp/cross-original.json" "$cross_old/run.json"
 

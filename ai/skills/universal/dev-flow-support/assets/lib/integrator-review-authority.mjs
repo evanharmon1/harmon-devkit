@@ -177,6 +177,16 @@ export function consumedRequestTimes(entries, state) {
 }
 
 export function sameAuthoritySnapshot(left, right) {
+  if (left?.kind === 'reserve' && right?.kind === 'reserve') {
+    // The broker records this after reservation; it is not a changed request.
+    const withoutIntent = (snapshot) => {
+      if (!snapshot || typeof snapshot !== 'object') return snapshot
+      const copy = { ...snapshot }
+      delete copy.post_intent
+      return copy
+    }
+    return stable(withoutIntent(left.snapshot)) === stable(withoutIntent(right.snapshot))
+  }
   return stable(left?.snapshot) === stable(right?.snapshot)
 }
 
@@ -812,10 +822,12 @@ if (isCliEntry()) {
       try {
         execFileSync(process.execPath, [resolve(fileURLToPath(import.meta.url), '../../validate-result-schemas.mjs'), 'run', ownerFile, '--receipts', ownerFile, ...adjudications], { stdio: 'pipe' })
       } catch { throw new Error('previous run record failed strict validation') }
-      if (record?.run_id !== state.run_id || !['capped', 'escalated', 'abandoned', 'ready-for-review'].includes(record.outcome) ||
-          record.outcome_transitions?.at(-1)?.outcome !== record.outcome || !matchesBinding(record)) {
-        throw new Error('previous run is not terminal or does not bind this PR')
+      if (record?.run_id !== state.run_id) throw new Error('previous run id does not match checker state')
+      if (!['capped', 'escalated', 'abandoned', 'ready-for-review'].includes(record.outcome) ||
+          record.outcome_transitions?.at(-1)?.outcome !== record.outcome) {
+        throw new Error('previous run is not terminal')
       }
+      if (!matchesBinding(record)) throw new Error('previous run does not bind this PR')
       if (!['clean', 'findings'].includes(state.last_reviewed_verdict) || state.last_reviewed_head !== state.head) {
         throw new Error('previous run checker state has no terminal review to receipt')
       }
