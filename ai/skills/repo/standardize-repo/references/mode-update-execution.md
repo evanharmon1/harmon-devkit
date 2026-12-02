@@ -29,11 +29,37 @@ commit; re-adopt from the canonical GitHub URL at a reviewed released ref.
 `apply` first rechecks every frozen binding — the starting HEAD and checkout,
 the canonical answers, the target commit, the guarded template and cache, the
 reviewed data's object ID, the ignored-path backup and its object IDs, and a
-clean worktree — and that no ignored managed path changed or appeared since
-preparation. It refuses a state directory whose apply already started, then
-runs the confirmation `--check` and the real trusted update (the template's
-`_tasks` included). Approving this command at the prompt is approving that
-trusted run (see the preflight's permission note):
+clean worktree — and verifies that no ignored managed path changed or appeared
+since preparation, plus every toolchain-floor prerequisite (`node` in `PATH`,
+converged `$TARGET_DISCOVERY`, and a readable declaration state) **before**
+writing `apply-phase=applying` or starting Copier. It refuses a state directory
+whose apply already started, then runs the confirmation `--check` and the real
+trusted update (the template's `_tasks` included). Once Copier returns 0, `apply`
+runs the toolchain-floor step directly (`--pretend` prints planned raises
+without modifying files) before recording `apply-phase=applied`:
+
+- Any pin file with unresolved merge conflicts (an unmerged index entry, sibling
+  `.rej` file, or conflict markers) is left untouched and listed under
+  unverified pins for a human to raise by hand, while clean sibling pins still
+  proceed.
+- Only pins that were `below` at `discover` are eligible for edits, matching
+  discover occurrences strictly by position: `/packageManager` (`compare: major`)
+  updates to `pnpm@<minimum>.0.0` without re-serializing `package.json` (other
+  `json_pointer` pins are never written and are recorded as `unverified`);
+  template-owned `step` pins require single-line plain or quoted YAML scalars
+  and take their new values from the converged target render (falling back to
+  `minimum` when omitted for `major`/`version`), leaving
+  folded/literal/anchored/aliased/tagged YAML scalars untouched as `unverified`;
+  `ancestor` (`Dockerfile` `FROM`) updates replace only the image reference,
+  preserving `--platform`, `AS` stage aliases, and trailing comments.
+- Non-UTF-8 files, files whose occurrence count changed or where an occurrence
+  that was not `below` at `discover` became `below` at `apply`, and pin files
+  untracked and `git`-ignored at `discover` or `git`-ignored after update
+  (which rollback cannot restore) are left byte-identical and recorded as
+  `unverified`. Existing file modes are preserved and every write is verified on
+  disk before recording `apply-phase=applied`; any floor failure leaves `apply-phase=applying` for the
+  rollback path. Approving `apply` at the prompt is approving that trusted run
+  (see the preflight's permission note):
 
 ```bash
 assets/guarded-update.sh apply
@@ -103,12 +129,16 @@ It needs no cleanup on the rollback path — rollback re-runs §1, which
 regenerates the report from scratch.
 
 Copier can return success while leaving merge conflicts. Reconcile those as
-described in §3 before promotion. Then prove that the canonical answers record
-the applied target and promote its lineage to the canonical URL plus full target
-commit. **Source the asset's loader in your own shell before running `promote`.**
-`promote` removes the guarded state directory, so `load` cannot restore the
-frozen values afterwards, and the audits below and §5's hand-off still need
-`$HARMON_INIT_COMMIT`, `$GUARDED_TEMPLATE` and `run_guarded_copier`:
+described in §3 (and raise any conflicted pin file listed under unverified pins
+by hand). Then prove that the canonical answers record the applied target and
+promote its lineage to the canonical URL plus full target commit (`promote` stops
+and names `rollback` if `toolchain-floors.json` exists without an applied
+report). **Source the asset's loader in your own shell before running `promote`.**
+`promote` atomically persists the applied toolchain-floors report to
+`guarded-update-floors/<branch>` in the git directory and removes the guarded
+state directory, so `load` cannot restore the frozen values afterwards, and the
+audits below and §5's hand-off still need `$HARMON_INIT_COMMIT`,
+`$GUARDED_TEMPLATE`, `guarded-update-floors/<branch>`, and `run_guarded_copier`:
 
 ```bash
 . assets/guarded-update.sh load
