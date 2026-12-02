@@ -166,6 +166,17 @@ PID_TOKEI=""
 
 CURRENT_BRANCH="$(git branch --show-current 2>/dev/null || echo "detached")"
 
+# Test seam for scripts/test-status.sh only; production runs never set STATUS_AUTH_ELAPSED.
+gh_auth_remaining_secs() {
+    local elapsed
+    if [[ "${STATUS_AUTH_ELAPSED:-}" =~ ^[0-9]+$ ]]; then
+        elapsed=$((10#${STATUS_AUTH_ELAPSED}))
+    else
+        elapsed=$((SECONDS - gh_auth_started))
+    fi
+    printf '%s\n' "$((NETWORK_TIMEOUT - elapsed - 1))"
+}
+
 # Resolve auth once and keep the output: it normally gates the GitHub
 # section and is the only place the token's scopes are reported, and re-running it
 # per use would spend an extra API call to learn the same thing. Captured with
@@ -209,7 +220,7 @@ if should_show "gh" || [[ "${SECTION}" == "setup" ]]; then
         # Older gh lacks --active. Retry on the same host, within the auth
         # phase. Reserve a second because SECONDS has whole-second resolution:
         # elapsed time may otherwise be understated by almost one second.
-        gh_auth_remaining=$((NETWORK_TIMEOUT - (SECONDS - gh_auth_started) - 1))
+        gh_auth_remaining="$(gh_auth_remaining_secs)"
         gh_auth_rc=124
         if [[ "${gh_auth_remaining}" -gt 0 ]]; then
             gh_auth_rc=0
@@ -231,7 +242,7 @@ if should_show "gh" || [[ "${SECTION}" == "setup" ]]; then
         # A proxy can reject auth status while authenticated REST reads work.
         # Give that direct, bounded read only the safe auth-phase remainder;
         # skip it when none remains, preserving the original skip wording.
-        gh_auth_remaining=$((NETWORK_TIMEOUT - (SECONDS - gh_auth_started) - 1))
+        gh_auth_remaining="$(gh_auth_remaining_secs)"
         if [[ "${gh_auth_remaining}" -gt 0 ]] &&
             run_timeout "${gh_auth_remaining}" gh api user \
                 --hostname "${TARGET_HOST}" >/dev/null 2>&1; then

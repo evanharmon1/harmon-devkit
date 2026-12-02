@@ -178,12 +178,13 @@ writes nothing and prints `{review_trigger, remediation, order}` where order
 is `after-ci` or `with-push`.
 
 `release --state FILE --note REASON` recovers a reserved cycle whose trigger
-was never posted (including a failed broker POST or a moved PR head). It
+was never attempted by the broker. It
 requires a reservation at least 10 minutes old by the local clock and a live,
 complete comment read proving no matching trigger exists at or after
 reserved_at minus 10 minutes, by any author. RELEASE_MARGIN_SEC=600 governs
 both the minimum age and fixed skew margin. Wait 10 minutes after a failed
-trigger before releasing. Attached triggers and indeterminate reads refuse.
+trigger before releasing. Attached triggers and indeterminate reads refuse. An outside POST
+that remains invisible beyond the margin is not excluded by this evidence.
 It records the old head, reserved_at and reason in superseded_reservations,
 refunds the charge taken by an untriggered first attempt in both the counters
 and the run-spend sidecar, and marks the reservation released. Releasing an
@@ -2457,9 +2458,9 @@ reserve)
     valid_sha "$head" || die "head must be a full 40-hex commit"
     valid_uint "$timeout_min" || die "timeout must be a positive integer"
     case "$attempt" in 1 | 2) ;; *) die "attempt must be 1 or 2" ;; esac
-    if [ -n "$run_id" ] || [ -n "$record_dir" ]; then
+    if { [ -n "$run_id" ] || [ -n "$record_dir" ]; } && [ "$attempt" = 1 ]; then
         [ "$timeout_min_set" = 1 ] ||
-            die "owner reserve with --run-id or --record requires explicit --timeout-min (10–15 minutes); no reservation was written"
+            die "owner reserve with --run-id or --record requires explicit --timeout-min of at least 10 minutes; no reservation was written"
         [ "$timeout_min" -ge 10 ] ||
             die "owner reserve with --run-id or --record requires --timeout-min of at least 10; no reservation was written"
     fi
@@ -3090,7 +3091,7 @@ reserve)
         --arg review_order "$review_order" \
         '{
           version:2,repo:$repo,pr:$pr,head:$head,attempt:$attempt,
-          phase:"reserved",reserved_at:$reserved_at,
+          phase:"reserved",reserved_at:$reserved_at, post_intent:false,
           trigger_comment_id:null,requested_at:null,
           previous_head_trigger_comment_id:$previous_head_trigger_comment_id,
           previous_trigger_comment_id:$previous_trigger_comment_id,
@@ -3137,6 +3138,8 @@ release)
         (.finder == null or ((.finder.trigger_mechanism // "review-comment") == "review-comment"
           and (.finder.trigger_body // "@codex review") == "@codex review"))' \
         "$state_file" >/dev/null || die "only an untriggered Codex reservation can be released"
+    jq -e 'has("post_intent") and .post_intent == false' "$state_file" >/dev/null ||
+        die "reservation has a POST intent or lacks a reliable marker; it cannot be refunded"
     state_repo=$(jq -r '.repo' "$state_file")
     state_pr=$(jq -r '.pr' "$state_file")
     release_reserved_at=$(jq -r '.reserved_at' "$state_file")
@@ -3146,7 +3149,7 @@ release)
         die "reservation time cannot be parsed"
     release_now_epoch=$(clock_epoch) || die "cannot read the local clock"
     [ "$release_now_epoch" -ge "$((release_reserved_epoch + RELEASE_MARGIN_SEC))" ] ||
-        die "wait 10 minutes after the reservation (and a failed trigger) before releasing"
+        die "wait 10 minutes after the reservation before releasing"
     release_scan_since=$(jq -nr --argjson at "$release_reserved_epoch" \
         --argjson margin "$RELEASE_MARGIN_SEC" '$at - $margin | todateiso8601') ||
         die "cannot compute the release scan boundary"
@@ -3163,8 +3166,9 @@ release)
     [ "$(jq 'length' <<<"$release_candidates")" = 0 ] ||
         die "a matching trigger exists; reconcile its attachment instead of releasing"
     # Only a first attempt took a charge. Releasing an unused retry must not
-    # refund the review that actually ran on attempt 1. State is written first;
-    # a later retry repairs the sidecar from this authoritative released state.
+    # refund the review that actually ran on attempt 1. Prepare and validate
+    # the sidecar copy first, write state, then rename the sidecar; a later
+    # retry repairs the sidecar from the authoritative released state.
     release_run=$(jq -r '.run_id // empty' "$state_file")
     release_spend="${state_file%.json}.spend.json"
     payload=$(jq --arg reason "$note" --arg at "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" '
@@ -3177,13 +3181,24 @@ release)
           [{head:.head,reserved_at:.reserved_at,reason:$reason,released_at:$at}]) |
         .phase = "released"
     ' "$state_file")
+    if [ -n "$release_run" ]; then
+        release_spend_input='{}'
+        if [ -f "$release_spend" ]; then
+            release_spend_input=$(cat "$release_spend") || die "cannot read spend sidecar; reservation unchanged"
+        fi
+        jq -e 'type == "object"' <<<"$release_spend_input" >/dev/null ||
+            die "invalid spend sidecar; reservation unchanged"
+        jq --arg r "$release_run" --argjson c "$(jq '.charged_cycles' <<<"$payload")" \
+            --argjson e "$(jq '.exempt_cycles' <<<"$payload")" \
+            '.[$r] = {charged:$c, exempt:$e}' <<<"$release_spend_input" >"${release_spend}.next" &&
+            jq -e --arg r "$release_run" --argjson c "$(jq '.charged_cycles' <<<"$payload")" \
+                --argjson e "$(jq '.exempt_cycles' <<<"$payload")" \
+                '.[$r] == {charged:$c, exempt:$e}' "${release_spend}.next" >/dev/null ||
+            die "cannot prepare spend sidecar; reservation unchanged"
+    fi
     write_state "$state_file" "$payload"
     if [ -n "$release_run" ]; then
-        { [ -f "$release_spend" ] || printf '{}' >"$release_spend"; } &&
-            jq --arg r "$release_run" --argjson c "$(jq '.charged_cycles' <<<"$payload")" \
-                --argjson e "$(jq '.exempt_cycles' <<<"$payload")" \
-                '.[$r] = {charged:$c, exempt:$e}' "$release_spend" >"${release_spend}.next" &&
-            mv "${release_spend}.next" "$release_spend" ||
+        mv "${release_spend}.next" "$release_spend" ||
             die "reservation released but spend sidecar repair failed; preserve released state and reconcile before removing it"
     fi
     release_state_lock

@@ -2852,6 +2852,64 @@ set -e
 [ "$(jq -r '.head' "$state")" = "$old_recorded_head" ] ||
     fail "head-change reservation overwrote unresolved state"
 
+echo "==> retry preserves a pre-existing short timeout"
+new_cycle
+jq '.timeout_min = 5 | .run_id = "legacy-short" | .requested_at = "2026-07-31T07:00:00Z"' "$state" >"${state}.next"
+mv "${state}.next" "$state"
+"$helper" reserve --state "$state" --repo example/repo --pr 493 --head "$head_sha" \
+    --attempt 2 --run-id legacy-short --timeout-min 5 >/dev/null || fail 'retry rejected persisted short timeout'
+[ "$(jq -r .timeout_min "$state")" = 5 ] || fail 'retry changed persisted timeout'
+new_cycle
+jq '.phase="reserved" | .trigger_comment_id=null | .requested_at=null' "$state" >"${state}.next"
+mv "${state}.next" "$state"
+printf '%s\n' "$new_live_head" >"${fixtures}/head"
+
+echo "==> release refuses legacy reservations without a POST marker"
+jq 'del(.post_intent)' "$state" >"${state}.next"
+mv "${state}.next" "$state"
+cp "$state" "${test_tmp}/legacy-before.json"
+if "$helper" release --state "$state" --note 'legacy state' >"${test_tmp}/legacy-release.out" 2>&1; then
+    fail 'legacy reservation was refunded without POST evidence'
+fi
+cmp "$state" "${test_tmp}/legacy-before.json" || fail 'legacy refusal changed state'
+jq '.post_intent = false' "$state" >"${state}.next"
+mv "${state}.next" "$state"
+
+echo "==> release refuses a recorded POST intent even when the comment scan is empty"
+jq '.post_intent = true' "$state" >"${state}.next"
+mv "${state}.next" "$state"
+cp "$state" "${test_tmp}/intent-before.json"
+if "$helper" release --state "$state" --note 'uncertain POST' >"${test_tmp}/intent-release.out" 2>&1; then
+    fail 'release refunded a reservation with a POST intent'
+fi
+cmp "$state" "${test_tmp}/intent-before.json" || fail 'intent refusal changed state'
+jq '.post_intent = false' "$state" >"${state}.next"
+mv "${state}.next" "$state"
+
+echo "==> sidecar preparation failure leaves the reservation unchanged"
+jq '.run_id = "bad-sidecar" | .post_intent = false' "$state" >"${state}.next"
+mv "${state}.next" "$state"
+printf '%s\n' 'invalid json' >"${state%.json}.spend.json"
+cp "$state" "${test_tmp}/sidecar-before.json"
+if "$helper" release --state "$state" --note 'bad sidecar' >"${test_tmp}/sidecar-release.out" 2>&1; then
+    fail 'release accepted an invalid sidecar'
+fi
+cmp "$state" "${test_tmp}/sidecar-before.json" || fail 'sidecar failure changed reservation state'
+rm -f "${state%.json}.spend.json"
+
+echo "==> a sidecar temp-file write failure leaves reservation bytes unchanged"
+jq '.run_id = "sidecar-write" | .post_intent = false' "$state" >"${state}.next"
+mv "${state}.next" "$state"
+printf '%s\n' '{"sidecar-write":{"charged":1,"exempt":0}}' >"${state%.json}.spend.json"
+mkdir "${state%.json}.spend.json.next"
+cp "$state" "${test_tmp}/sidecar-write-before.json"
+if "$helper" release --state "$state" --note 'sidecar write failure' >"${test_tmp}/sidecar-write.out" 2>&1; then
+    fail 'release accepted a sidecar temp-file write failure'
+fi
+cmp "$state" "${test_tmp}/sidecar-write-before.json" || fail 'sidecar temp-file failure changed reservation state'
+rmdir "${state%.json}.spend.json.next"
+rm -f "${state%.json}.spend.json"
+
 echo "==> release refunds only its untriggered charge and preserves history"
 jq '.charged_cycles = 2 | .exempt_cycles = 1 | .run_id = "recovery"' \
     "$state" >"${state}.next"
@@ -3052,12 +3110,10 @@ fi
 [ -s "${fixtures}/post-attempts" ] || fail "broker never attempted POST: $(cat "${test_tmp}/broker.out")"
 [ ! -d "${broker_state}.lock" ] || fail 'failed POST leaked the broker lock'
 broker_release_now=$(jq -r '.reserved_at | fromdateiso8601 + 600 | todateiso8601' "$broker_state")
-"$helper" release --state "$broker_state" --note 'trigger POST failed' --now "$broker_release_now" >/dev/null
-"$helper" reserve --state "$broker_state" --repo example/repo --pr 493 \
-    --head "$head_sha" --attempt 1 --timeout-min 15 --run-id failed-post >/dev/null
-jq -e '.phase == "reserved" and .charged_cycles == 1 and
-    .superseded_reservations[-1].reason == "trigger POST failed"' \
-    "$broker_state" >/dev/null || fail 'failed POST recovery lost spend/history'
+if "$helper" release --state "$broker_state" --note 'uncertain POST' --now "$broker_release_now" >/dev/null 2>&1; then
+    fail 'uncertain broker POST was refunded'
+fi
+jq -e '.post_intent == true and .phase == "reserved"' "$broker_state" >/dev/null || fail 'POST intent not retained'
 
 echo "==> timed-out broker POST releases its lock and reports no trigger id"
 : >"${fixtures}/hang-post"
@@ -3128,7 +3184,9 @@ cp "$finder_state" "${test_tmp}/finder-state-before.json"
 [ "$(cat "${test_tmp}/finder-broker.out")" = 9001 ] || fail 'finder did not post'
 [ "$(cat "${fixtures}/finder-lock-rc")" = 2 ] || fail 'release acquired finder POST lock'
 grep -qF lock-held "${fixtures}/finder-lock-result" || fail 'finder release refused for wrong reason'
-cmp "$finder_state" "${test_tmp}/finder-state-before.json" || fail 'release replaced finder reservation'
+jq -e '.post_intent == true' "$finder_state" >/dev/null || fail 'named finder POST did not persist intent'
+jq '.post_intent = true' "${test_tmp}/finder-state-before.json" >"${test_tmp}/finder-intent-expected.json"
+cmp "$finder_state" "${test_tmp}/finder-intent-expected.json" || fail 'finder changed unrelated reservation fields'
 [ ! -d "${finder_state}.lock" ] || fail 'finder broker leaked its lock'
 rm -f "${fixtures}/finder-lock-state" "${fixtures}/finder-lock-helper"
 
