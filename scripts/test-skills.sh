@@ -2591,17 +2591,18 @@ INTEGRATOR_AGENT="$repo/ai/agents/integrator.md"
 STANDARDIZE_SKILL="$repo/ai/skills/repo/standardize-repo/SKILL.md"
 CLAIM_SKILL="$repo/ai/skills/universal/claim/SKILL.md"
 
-assert_codex_release_recipe() {
+assert_release() {
     grep -qF 'release --state "$state" --note "PR changed before trigger"' "$1" &&
-        grep -qF 'release --state "$state" --note "trigger POST failed"' "$1" &&
+        grep -qF 'POST-intent marker' "$1" &&
+        grep -qF 'outside POST still invisible beyond the margin' "$1" &&
         grep -qF 'reserved_at + 600 s' "$1" &&
         grep -qF 'When `reserve` refuses an unresolved reservation for a different head' "$1" &&
         grep -qF 'runs `reserve` once more' "$1"
 }
 for recovery_doc in "$INTEGRATE_SKILL" "$INTEGRATOR_AGENT"; do
-    expect_ok "Codex recovery recipe names release for head changes and failed POSTs: $recovery_doc" \
-        assert_codex_release_recipe "$recovery_doc"
+    expect_ok "Codex release safety: $recovery_doc" assert_release "$recovery_doc"
 done
+# Only unattempted reservations are released.
 # harmon-devkit#1897: collection is finite and supervision is not. Each row is
 # a sentence one of the two contract files must keep: file|label|sentence.
 while IFS='|' read -r bounded_doc bounded_label bounded_sentence; do

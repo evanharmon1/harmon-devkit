@@ -692,19 +692,16 @@ Three cases, mutually exclusive:
   call, and this call needs neither `$helper` nor `$state` from step 1.
   On exit 2, the broker refused before posting. On exit 3, report a blocker
   (§5) with the existing trigger's id; a re-run adopts it only while the
-  reservation and PR state still match. For a failed trigger write with no
-  returned id, run the same recovery command:
-  `"$helper" release --state "$state" --note "trigger POST failed"`.
-  Wait 10 minutes after a failed trigger before releasing: the reservation
-  must be at least 10 minutes old by the local clock, and the live scan must
-  find no matching trigger from any author at or after `reserved_at` minus
-  10 minutes. One `RELEASE_MARGIN_SEC=600` constant sets both boundaries;
-  broker adoption still uses the exact reservation time.
-  Its live scan refuses if the POST actually created a trigger despite a lost
-  response; report that blocker and reconcile the existing id. Never delete
-  state. Successful release preserves charged/exempt spend and records the
-  superseded head, reservation time and reason; the next dispatch may reserve
-  attempt 1 on its head, which charges normally (there is no refund).
+  reservation and PR state still match. A failed trigger write with no
+  returned id leaves the POST-intent marker set: a lost response may hide a
+  successful POST, and release refuses that state. Reconcile or attach an
+  existing trigger, or escalate if the outcome cannot be established. Never
+  delete state. An unattempted reservation with a false marker may be released
+  after the 10-minute age check and a clear live scan from `reserved_at` minus
+  10 minutes; a missing marker or indeterminate scan refuses. The scan only
+  adds a refusal: an outside POST still invisible beyond the margin is not
+  ruled out. A released first attempt refunds its charge; an unused retry
+  refunds nothing. The next reservation charges normally.
   A late retry of `attach --trigger-id` uses independent 60-second liveness
   read budgets, even after the review window, so no state deletion is needed.
 

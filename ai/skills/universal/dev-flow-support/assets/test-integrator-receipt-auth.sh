@@ -12,7 +12,7 @@ fail() {
     exit 1
 }
 
-ASSET="$asset_dir/lib/integrator-receipt-auth.mjs" AUTHORITY="$asset_dir/lib/integrator-review-authority.mjs" AUTH_UNIT_DIR="$tmp" node --input-type=module <<'NODE'
+RUN_RECORD="$asset_dir/run-record.mjs" ASSET="$asset_dir/lib/integrator-receipt-auth.mjs" AUTHORITY="$asset_dir/lib/integrator-review-authority.mjs" AUTH_UNIT_DIR="$tmp" node --input-type=module <<'NODE'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { chmodSync, mkdirSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
@@ -59,6 +59,12 @@ writeFileSync(join(runRoot, 'passes', 'integration-r1-integrator.json'), JSON.st
   run: { run_id: runId }, role: 'integrator', status: 'completed', head: h1,
   payload: { verdict: 'clean', codex_cycle: { head: h1, exit_code: 0, cycle: 1, attempt: 1, trigger_comment_id: '200' } },
 }))
+// Finder ordinals are independent; a Codex mirror is one observation.
+const { assertFinderOrdinals } = await import(pathToFileURL(process.env.RUN_RECORD).href)
+const codexCycle = { head: h1, exit_code: 0, cycle: 1, attempt: 1, trigger_comment_id: '200' }
+assert.throws(() => assertFinderOrdinals(record, { payload: { finder_cycles: [{ finder: 'other-reviewer', ...codexCycle, cycle: 3 }] } }, runRoot), /integration-history-incomplete/)
+assert.doesNotThrow(() => assertFinderOrdinals(record, { payload: { codex_cycle: codexCycle, finder_cycles: [{ finder: 'codex-cloud', ...codexCycle }] } }, runRoot))
+assert.throws(() => assertFinderOrdinals(record, { payload: { codex_cycle: codexCycle, finder_cycles: [{ finder: 'codex-cloud', ...codexCycle, cycle: 2 }] } }, runRoot), /disagrees/)
 // A terminal captured cycle must be receipted before catch-up/remediation.
 assert.doesNotThrow(() => assertTerminalReviewReceipted(record, terminalState, { recordDir: runRoot }))
 assert.throws(() => assertTerminalReviewReceipted({ ...record, receipts: [] }, terminalState, { recordDir: runRoot }), /integration-receipt-required/)
@@ -303,6 +309,9 @@ const retryReserve = { schema: 1, kind: 'reserve', captured_at: '2026-01-01T00:0
   snapshot: { ...state, phase: 'reserved', attempt: 2, trigger_comment_id: null, requested_at: null } }
 const retryPrior = [{ kind: 'reserve', digest: reserveDigest, authority: reserve }, { kind: 'attach', digest: terminalAttachDigest, authority: attach }]
 assert.doesNotThrow(() => validateAuthority(retryReserve, retryPrior, record, { common, runId }))
+const shortOrigin = { ...attach, snapshot: { ...attach.snapshot, timeout_min: 5 } }
+const shortPrior = [{ kind: 'reserve', digest: reserveDigest, authority: reserve }, { kind: 'attach', digest: terminalAttachDigest, authority: shortOrigin }]
+assert.doesNotThrow(() => validateAuthority({ ...retryReserve, snapshot: { ...retryReserve.snapshot, timeout_min: 5 } }, shortPrior, record, { common, runId }))
 assert.throws(() => validateAuthority({ ...retryReserve, snapshot: { ...retryReserve.snapshot, first_trigger_comment_id: '50' } }, retryPrior, record, { common, runId }), /retained first-request controls/)
 assert.throws(() => validateAuthority({ ...retryReserve, snapshot: { ...retryReserve.snapshot, finder: { ...finder, clean_verdict: 'drifted' } } }, retryPrior, record, { common, runId }), /retry reserve authority/)
 // A historical origin supports a same-cycle retry, but cannot revive it after

@@ -7,7 +7,8 @@
 // snapshot through run-record.mjs's existing ruling mechanism.
 // Receipt admission consumes only those snapshots as cycle authority.
 import { createHash } from 'node:crypto'
-import { existsSync, readFileSync, realpathSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { existsSync, readFileSync, realpathSync, readdirSync } from 'node:fs'
 import { join, normalize, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -516,8 +517,16 @@ export function validateAuthority(authority, prior = [], record = null, options 
     if (snapshot.phase !== 'reserved' || snapshot.trigger_comment_id != null) {
       throw new Error('reserve authority must snapshot an un-attached checker reservation')
     }
-    if (!hasOwnerTimeout(snapshot)) {
+    if (Number(snapshot.attempt) === 1 && !hasOwnerTimeout(snapshot)) {
       throw new Error('reserve authority requires an explicit owner timeout of at least 10 minutes')
+    }
+    if (Number(snapshot.attempt) === 1) {
+      const predecessors = prior.filter((entry) => entry.kind === 'reserve' &&
+        authorityCoordinate(entry.authority.snapshot) === authorityCoordinate(snapshot) &&
+        entry.authority.snapshot.reserved_at !== snapshot.reserved_at)
+      if (predecessors.some((entry) => !reservationReleaseEvidence(entry, snapshot, prior))) {
+        throw new Error('replacement reserve must identify its released predecessor')
+      }
     }
     if (Number(snapshot.attempt) === 2) {
       const origin = parentDigest === undefined
@@ -777,14 +786,42 @@ if (isCliEntry()) {
     if (!validCommand || !recordDir || !stateFile || extra.length > 0) {
       throw new Error('usage: integrator-review-authority.mjs require-receipt RECORD_DIR STATE_FILE | require-catch-up-receipt RECORD_DIR STATE_FILE HEAD')
     }
-    const record = readJson(join(recordDir, 'run.json'))
+    const current = readJson(join(recordDir, 'run.json'))
     const state = readJson(stateFile)
-    if (!record?.run_id || !validState(state) || state.run_id !== record.run_id) throw new Error('cannot bind checker state to the owner record')
-    const binding = record.pr_bindings?.at(-1)
-    if (binding?.number !== state.pr || new URL(binding.url).pathname !== `/${state.repo}/pull/${state.pr}`) throw new Error('checker state does not match the run PR binding')
-    // Validate every retained authority before relying on its receipt history.
-    retainedAuthorities(record, { common: resolve(recordDir, '../../..'), runId: record.run_id })
-    assertTerminalReviewReceipted(record, state, { recordDir, catchUpHead })
+    if (!current?.run_id || !validState(state)) throw new Error('cannot bind checker state to the owner record')
+    const matchesBinding = (record) => {
+      const binding = record.pr_bindings?.at(-1)
+      return binding?.number === state.pr && new URL(binding.url).pathname === `/${state.repo}/pull/${state.pr}`
+    }
+    if (!matchesBinding(current)) throw new Error('checker state does not match the run PR binding')
+    let ownerDir = recordDir
+    let record = current
+    if (state.run_id !== current.run_id) {
+      if (command !== 'require-catch-up-receipt' || (!/^[A-Za-z0-9._-]+$/.test(state.run_id ?? '') || ['.', '..'].includes(state.run_id))) {
+        throw new Error('cannot bind checker state to the owner record')
+      }
+      const common = realpathSync(resolve(recordDir, '../../..'))
+      const runs = realpathSync(join(common, 'dev-flow-v2', 'runs'))
+      ownerDir = realpathSync(join(runs, state.run_id))
+      if (ownerDir !== join(runs, state.run_id)) throw new Error('previous run directory is not canonical')
+      const ownerFile = join(ownerDir, 'run.json')
+      record = readJson(ownerFile)
+      const adjudicationDir = join(ownerDir, 'adjudications')
+      const files = existsSync(adjudicationDir) ? readdirSync(adjudicationDir).filter((name) => name.endsWith('.json')).sort() : []
+      const adjudications = files.length ? files.flatMap((name) => ['--adjudication', join(adjudicationDir, name)]) : ['--no-adjudications']
+      try {
+        execFileSync(process.execPath, [resolve(fileURLToPath(import.meta.url), '../../validate-result-schemas.mjs'), 'run', ownerFile, '--receipts', ownerFile, ...adjudications], { stdio: 'pipe' })
+      } catch { throw new Error('previous run record failed strict validation') }
+      if (record?.run_id !== state.run_id || !['capped', 'escalated', 'abandoned', 'ready-for-review'].includes(record.outcome) ||
+          record.outcome_transitions?.at(-1)?.outcome !== record.outcome || !matchesBinding(record)) {
+        throw new Error('previous run is not terminal or does not bind this PR')
+      }
+      if (!['clean', 'findings'].includes(state.last_reviewed_verdict) || state.last_reviewed_head !== state.head) {
+        throw new Error('previous run checker state has no terminal review to receipt')
+      }
+    }
+    retainedAuthorities(record, { common: resolve(ownerDir, '../../..'), runId: record.run_id })
+    assertTerminalReviewReceipted(record, state, { recordDir: ownerDir, catchUpHead })
   } catch (error) {
     process.stderr.write(`${error.message}\n`)
     process.exitCode = 1

@@ -2405,6 +2405,43 @@ function admitPass(record, envelope, runDir) {
   return `${stage}-r${round}-${slot}`
 }
 
+// Check each finder's history independently, counting the Codex mirror once.
+export function assertFinderOrdinals(record, envelope, runDir) {
+  const cycles = [...(envelope.payload?.finder_cycles ?? [])]
+  const mirror = envelope.payload?.codex_cycle
+  const namedCodex = cycles.find((cycle) => cycle.finder === 'codex-cloud')
+  if (mirror && namedCodex) {
+    const { finder: _finder, ...named } = namedCodex
+    if (canonicalJson(named) !== canonicalJson(mirror)) throw new Refusal('codex_cycle disagrees with finder_cycles codex-cloud mirror')
+  }
+  if (envelope.payload?.codex_cycle && !cycles.some((cycle) => cycle.finder === 'codex-cloud')) {
+    cycles.push({ finder: 'codex-cloud', ...envelope.payload.codex_cycle })
+  }
+  if (cycles.length === 0) return
+  const history = terminalReviewHistory(record, runDir)
+  for (const cycle of cycles) {
+    const previous = history.flatMap((item) => item.cycles
+      .filter((entry) => entry.finder === cycle.finder).map((entry) => entry.cycle))
+    // Older receipts may carry Codex solely in finder_cycles; the shared
+    // history projection predates that representation.
+    if (cycle.finder === 'codex-cloud') {
+      for (const receipt of record.receipts ?? []) {
+        if (receipt.kind !== 'pass' || !/^integration-r[1-9][0-9]*-integrator$/.test(receipt.file ?? '')) continue
+        const pass = readJson(join(runDir, 'passes', `${receipt.file}.json`), 'integration pass')
+        if (pass?.run?.run_id !== record.run_id || pass.role !== 'integrator' || pass.status !== 'completed') continue
+        for (const item of pass.payload?.finder_cycles ?? []) {
+          if (item.finder === 'codex-cloud') previous.push(item.cycle)
+        }
+      }
+    }
+    const ordinal = Math.max(0, ...previous)
+    if (cycle.cycle !== ordinal && cycle.cycle !== ordinal + 1) {
+      const prefix = cycle.finder === 'codex-cloud' ? '' : `${cycle.finder} `
+      throw new Refusal(`integration-history-incomplete: ${prefix}cycle ${cycle.cycle} follows receipted cycle ${ordinal}; capture and receipt each terminal integrator pass before moving its head. Restore original authenticated evidence through the owner recovery procedure; never fabricate a historical pass or renumber counters.`)
+    }
+  }
+}
+
 // admitIntegratorPass — integration has one durable coordinator result per
 // pass, rather than one finder slot per confidence round.  Keep it on the
 // same immutable receipt path as confidence evidence: it must describe the
@@ -2449,15 +2486,7 @@ function admitIntegratorPass(record, envelope, runDir, args, { adoptOrphan = fal
       isBefore(envelope.produced_at, active.entered_at) || Date.now() < Date.parse(envelope.produced_at)) {
     refuse(`produced_at ${JSON.stringify(envelope.produced_at)} is outside the stage's span (${active.entered_at} to now)`)
   }
-  const cycle = envelope.payload?.codex_cycle
-  if (cycle) {
-    const previous = terminalReviewHistory(record, runDir)
-      .flatMap((item) => item.cycles.filter((entry) => entry.finder === 'codex-cloud').map((entry) => entry.cycle))
-    const ordinal = Math.max(0, ...previous)
-    if (cycle.cycle !== ordinal && cycle.cycle !== ordinal + 1) {
-      refuse(`integration-history-incomplete: cycle ${cycle.cycle} follows receipted cycle ${ordinal}; capture and receipt each terminal integrator pass before moving its head. Restore original authenticated evidence through the owner recovery procedure; never fabricate a historical pass or renumber counters.`)
-    }
-  }
+  assertFinderOrdinals(record, envelope, runDir)
   const authErrors = authenticateIntegratorReceipt(envelope, {
     record,
     policy: resolution,

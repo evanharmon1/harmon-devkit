@@ -460,8 +460,9 @@ trigger. Report the mismatch, wait until `reserved_at + 600 s`, then run once
 `"$helper" release --state "$state" --note "PR changed before trigger"`
 before returning the mismatch. For a draft flip without a head change, leave
 the reservation untouched and report the draft-flip blocker. It releases only an untriggered Codex reservation
-after the age check and live comment scan with the 10-minute skew margin; attached
-triggers, matching live comments and unreadable evidence refuse recovery. The
+only when its POST-intent marker is false, after the age check and live comment scan
+with the 10-minute skew margin; absent or true markers, attached triggers, matching
+live comments and unreadable evidence refuse recovery. The
 same order binds every per-finder trigger (#804) — its fresh cycle, its
 owner-run attempt-2 retry, and its reconcile path alike.
 
@@ -492,14 +493,16 @@ reserved head, posts, and attaches immediately. It prints a bare integer id;
 callers do not attach again. A failed attach names the posted id for the next
 dispatch's reconciliation or a re-run that adopts instead of posting; report
 a blocker on exit 3. Exit 2 refuses before posting; report other failures
-without blindly re-running. For a failed trigger POST with no returned id, run
-`"$helper" release --state "$state" --note "trigger POST failed"` too: a lost
-response may hide a successful POST, so only the live scan can permit release.
-Wait 10 minutes after a failed trigger before releasing: the reservation must
+without blindly re-running. A failed trigger POST with no returned id leaves its
+intent marker set and cannot be refunded: a lost response may hide a successful
+POST. Reconcile it rather than releasing it. For a reservation whose marker is
+false, wait 10 minutes before releasing: the reservation must
 be at least 10 minutes old by the local clock, and the scan must find no
 matching trigger from any author at or after `reserved_at` minus 10 minutes.
-One `RELEASE_MARGIN_SEC=600` constant sets both boundaries; broker adoption
-still uses the exact reservation time.
+The scan can only refuse a release, never prove no POST was attempted. An
+outside POST still invisible beyond the margin is a residual limitation. One
+`RELEASE_MARGIN_SEC=600` constant sets both boundaries; broker adoption still
+uses the exact reservation time.
 Release records head, reservation time and reason in `superseded_reservations`,
 retains charged/exempt counters and the run-spend file, and permits the next
 `reserve --attempt 1` on either the same or a moved head. Route same-head
