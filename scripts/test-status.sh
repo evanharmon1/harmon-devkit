@@ -37,6 +37,9 @@ rest_lib="./scripts/lib/gh-rest.sh"
 TMP="$(mktemp -d)"
 trap 'rm -rf "${TMP}"' EXIT
 
+# Optional whole-suite latency probe: delay only the first stubbed gh call.
+first_gh_call_delay="${STATUS_TEST_FIRST_GH_CALL_DELAY:-}"
+
 # status.sh branches its remedy text on FOREMAN_DEVCONTAINER (unset = dev
 # posture, "bot", "agent"), and the bot and agent profiles export it — plus a
 # preset GH_TOKEN / GITHUB_TOKEN — into every process; gh and the REST helper
@@ -51,6 +54,9 @@ for _ambient in $(compgen -e); do
     esac
 done
 unset _ambient
+STUB_FIRST_GH_CALL_DELAY="${first_gh_call_delay}"
+STUB_FIRST_GH_CALL_MARKER="${TMP}/first-gh-call-delayed"
+export STUB_FIRST_GH_CALL_DELAY STUB_FIRST_GH_CALL_MARKER
 
 # Four fixture roots, each holding a copy of the script under test:
 #   with-board  — has the board tooling, so the check applies
@@ -153,6 +159,12 @@ make_stub() {
         # network call that a stub happily answers is to look at the log.
         echo 'if [ -n "${STUB_CALLS:-}" ]; then echo "$*" >>"$STUB_CALLS"; fi'
         echo 'if [ -n "${STUB_HOST_AUDIT:-}" ]; then printf "%s|%s|%s\n" "${GH_HOST:-}" "${GH_REPO:-}" "$*" >>"$STUB_HOST_AUDIT"; fi'
+        cat <<'FIRST_CALL_DELAY'
+if [ -n "${STUB_FIRST_GH_CALL_DELAY:-}" ] && [ ! -e "${STUB_FIRST_GH_CALL_MARKER}" ]; then
+    : >"${STUB_FIRST_GH_CALL_MARKER}"
+    sleep "${STUB_FIRST_GH_CALL_DELAY}"
+fi
+FIRST_CALL_DELAY
         cat <<'BOUND_STUB'
 if [ "${GH_STUB_REQUIRE_BOUND:-0}" = 1 ]; then
     case "$1 $2" in
@@ -1238,7 +1250,7 @@ if [ -n "$phase_timeout" ]; then
     # while the genuine D=3 hang row keeps criterion 1's >= 3 s tolerance self-assertion.
     bounded_rest_cases=(
         "0:6:hangs:not authenticated -- skipping:4" # seam elapsed=4 -> remaining = 6 - 4 - 1 = 1 s (1 s kill; real-clock fallback gives 5 > 1 and fails)
-        "3:10:hangs:not authenticated -- skipping"  # remaining = 10 - 3 - 1 = 6; hang outcome tolerates >= 4 s extra latency (5 s raw, 4 s with 1 s SECONDS overstatement) on top of D=3
+        "3:14:hangs:not authenticated -- skipping"  # remaining = 14 - 3 - 1 = 10; preserves >= 3 s of slack after 4 s added latency and 1 s SECONDS overstatement
     )
     run_rest_budget_cases "bounded-REST case" "${bounded_rest_cases[@]}"
 fi
@@ -1518,8 +1530,8 @@ if [ -n "$phase_timeout" ]; then
     # the genuine D=4 rows keep criterion 1's >= 3 s tolerance self-assertion.
     legacy_retry_cases=(
         "0:7:30:timed out:5"         # seam elapsed=5 -> remaining = 7 - 5 - 1 = 1 s (1 s kill; real-clock fallback gives 6 > 1 and fails)
-        "4:11:30:timed out"          # remaining = 11 - 4 - 1 = 6; timeout outcome tolerates >= 4 s extra latency (5 s raw, 4 s with 1 s SECONDS overstatement) on top of D=4
-        "4:11:0:token has 'project'" # remaining = 11 - 4 - 1 = 6; tolerates >= 3 s extra latency (5 s raw, 4 s with 1 s SECONDS overstatement) on top of D=4
+        "4:15:30:timed out"          # remaining = 15 - 4 - 1 = 10; preserves >= 3 s of slack after 4 s added latency and 1 s SECONDS overstatement
+        "4:15:0:token has 'project'" # remaining = 15 - 4 - 1 = 10; preserves >= 3 s of slack after 4 s added latency and 1 s SECONDS overstatement
     )
     for row in "${legacy_retry_cases[@]}"; do
         elapsed_override=""
