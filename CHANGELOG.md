@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Releases are cut manually with `task release:patch|minor|major` (never
 automatically on merge).
 
+## [0.76.0](https://github.com/evanharmon1/harmon-devkit/compare/v0.75.0...v0.76.0) (2026-12-02)
+
+
+### Features
+
+* **standardize-repo:** apply declared toolchain floors in the guarded update ([#2208](https://github.com/evanharmon1/harmon-devkit/issues/2208)) ([aac3ad0](https://github.com/evanharmon1/harmon-devkit/commit/aac3ad0e3e4215e55468b77e98e4630193dba7ea))
+
 ## [0.75.0](https://github.com/evanharmon1/harmon-devkit/compare/v0.74.0...v0.75.0) (2026-12-01)
 
 
