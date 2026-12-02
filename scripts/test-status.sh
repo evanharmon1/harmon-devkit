@@ -707,7 +707,7 @@ run_creds_section() {
             STUB_TIMEOUT_OVERRIDE="${override}" \
             STUB_TIMEOUT_CALLS="${creds_calls}" \
             STUB_REAL_TIMEOUT="${phase_timeout}" \
-            NO_COLOR=1 "${script}" creds 2>&1
+            NO_COLOR=1 "${script}" creds 2>&1 || return $?
         [ -s "${creds_calls}" ] || fail "creds probe recorded no gh timeout budget for ${scenario}"
         while IFS= read -r line; do
             [ "${line}" = 3 ] || fail "expected recorded timeout budget 3 for creds ${scenario}, got ${line}"
