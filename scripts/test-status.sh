@@ -1065,7 +1065,7 @@ echo "==> an unauthenticated gh skips the section without erroring"
 STUB_CALLS="${TMP}/fallback-calls.txt"
 export STUB_CALLS
 : >"${STUB_CALLS}"
-out="$(run_gh_section unauthenticated)"
+out="$(NETWORK_TIMEOUT=10 run_gh_section unauthenticated)"
 case "$out" in
 *"not authenticated"*) ;;
 *) fail "expected the unauthenticated skip, got: ${out}" ;;
@@ -1078,7 +1078,7 @@ esac
 
 echo "==> a REST user read recovers from a proxy's false-negative auth status"
 : >"${STUB_CALLS}"
-out="$(GH_STUB_USER=success run_gh_section proxy-false-negative)"
+out="$(NETWORK_TIMEOUT=10 GH_STUB_USER=success run_gh_section proxy-false-negative)"
 case "$out" in
 *"Open PRs:"*"Recent CI runs:"*"could not read token scopes"*) ;;
 *) fail "a working REST token must render GitHub status with unreadable scopes: ${out}" ;;
@@ -1094,7 +1094,7 @@ assert_rest_only_calls "proxy auth recovery"
 
 echo "==> the fallback probes the Enterprise host selected for auth"
 : >"${STUB_CALLS}"
-out="$(GH_STUB_USER=success run_gh_section proxy-false-negative "${ENTERPRISE}")"
+out="$(NETWORK_TIMEOUT=10 GH_STUB_USER=success run_gh_section proxy-false-negative "${ENTERPRISE}")"
 grep -Fx 'api user --hostname ghe.example.com' "${STUB_CALLS}" >/dev/null ||
     fail "the REST fallback did not target the Enterprise host"
 case "$out" in
@@ -1103,7 +1103,7 @@ case "$out" in
 esac
 
 echo "==> proxy recovery makes the existing setup release line reachable"
-out="$(GH_STUB_USER=success GH_STUB_RELEASES=present GH_REPO_JSON="$public_repo" \
+out="$(NETWORK_TIMEOUT=10 GH_STUB_USER=success GH_STUB_RELEASES=present GH_REPO_JSON="$public_repo" \
     run_setup_section proxy-false-negative "${WITH_RELEASE}")"
 case "$out" in
 *"could not read token scopes"*"Release published"*"v4.47.1"*) ;;
@@ -1152,16 +1152,21 @@ BUDGET_TIMEOUT
 fi
 
 # run_rest_budget_cases LABEL ROW... — verify proxy-false-negative REST fallback
-# behavior and recorded timeout budget 1 <= b <= N - D - 1 across D:N:user_mode:expected_text rows.
+# behavior and recorded timeout budget 1 <= b <= N - effective_elapsed - 1
+# across D:N:user_mode:expected_text[:elapsed_override] rows.
 run_rest_budget_cases() {
-    local label="$1" row="" auth_delay="" network_timeout="" user_mode="" expected_text="" out="" rest_budget=""
+    local label="$1" row="" auth_delay="" network_timeout="" user_mode="" expected_text=""
+    local elapsed_override="" effective_elapsed="" out="" rest_budget=""
     shift
     for row in "$@"; do
-        IFS=':' read -r auth_delay network_timeout user_mode expected_text <<<"${row}"
+        elapsed_override=""
+        IFS=':' read -r auth_delay network_timeout user_mode expected_text elapsed_override <<<"${row}"
+        effective_elapsed="${elapsed_override:-${auth_delay}}"
         make_stub proxy-false-negative
         : >"${STUB_CALLS}"
         : >"${timeout_calls}"
-        out="$(NO_COLOR=1 NETWORK_TIMEOUT="${network_timeout}" \
+        out="$(NO_COLOR=1 STATUS_AUTH_ELAPSED="${elapsed_override}" \
+            NETWORK_TIMEOUT="${network_timeout}" \
             GH_STUB_AUTH_DELAY="${auth_delay}" GH_STUB_USER="${user_mode}" \
             STUB_TIMEOUT_PATTERN="gh api user" \
             STUB_TIMEOUT_CALLS="${timeout_calls}" \
@@ -1179,20 +1184,21 @@ run_rest_budget_cases() {
             fail "${label} must record exactly one REST timeout budget at D=${auth_delay}, N=${network_timeout}; recorded budgets: $(cat "${timeout_calls}" 2>/dev/null || true)"
         rest_budget="$(cat "${timeout_calls}")"
         [ "${rest_budget}" -ge 1 ] &&
-            [ "${rest_budget}" -le "$((network_timeout - auth_delay - 1))" ] ||
-            fail "REST budget ${rest_budget} violates 1 <= b <= N-D-1 at N=${network_timeout}, D=${auth_delay}"
+            [ "${rest_budget}" -le "$((network_timeout - effective_elapsed - 1))" ] ||
+            fail "REST budget ${rest_budget} violates 1 <= b <= $((network_timeout - effective_elapsed - 1)) at N=${network_timeout}, elapsed=${effective_elapsed}"
     done
 }
 
 echo "==> the REST fallback is bounded too"
 if [ -n "$phase_timeout" ]; then
-    # Each row is D:N:user_mode:expected_text (D = stubbed first gh delay, N = NETWORK_TIMEOUT).
+    # Each row is D:N:user_mode:expected_text[:elapsed_override].
     # No assertion reads a wall-clock timestamp or finish time; only bounded termination,
-    # output wording, and the recorded timeout budget 1 <= b <= N - D - 1 are asserted.
+    # output wording, and the recorded timeout budget 1 <= b <= N - effective_elapsed - 1 are asserted.
+    # The seam-driven row checks budget=1 (1 s wait, catching real-clock fallback at REST),
+    # while the genuine D=3 hang row keeps criterion 1's >= 3 s tolerance self-assertion.
     bounded_rest_cases=(
-        "0:6:hangs:not authenticated -- skipping"                      # remaining = 6 - 0 - 1 = 5; tolerates >= 3 s extra latency (4 s raw, 3 s with 1 s SECONDS overstatement)
-        "3:9:hangs:not authenticated -- skipping"                      # remaining = 9 - 3 - 1 = 5; hang outcome tolerates >= 3 s extra latency (4 s raw, 3 s with 1 s SECONDS overstatement) on top of D=3
-        "3:10:success:could not read token scopes from gh auth status" # remaining = 10 - 3 - 1 = 6; tolerates >= 3 s extra latency (5 s raw, 4 s with 1 s SECONDS overstatement) on top of D=3
+        "0:6:hangs:not authenticated -- skipping:4" # seam elapsed=4 -> remaining = 6 - 4 - 1 = 1 s (1 s kill; real-clock fallback gives 5 > 1 and fails)
+        "3:9:hangs:not authenticated -- skipping"   # remaining = 9 - 3 - 1 = 5; hang outcome tolerates >= 3 s extra latency (4 s raw, 3 s with 1 s SECONDS overstatement) on top of D=3
     )
     run_rest_budget_cases "bounded-REST case" "${bounded_rest_cases[@]}"
 fi
@@ -1298,7 +1304,7 @@ TIMEOUT_STUB
     for reject_k in 0 1; do
         : >"$STUB_TIMEOUT_CALLS"
         out="$(PATH="${TMP}/bounded-bin:${PATH}" STUB_REAL_TIMEOUT="$phase_timeout" \
-            STUB_TIMEOUT_CALLS="$STUB_TIMEOUT_CALLS" GH_STUB_REQUIRE_BOUND=1 \
+            STUB_TIMEOUT_CALLS="$STUB_TIMEOUT_CALLS" NETWORK_TIMEOUT=10 GH_STUB_REQUIRE_BOUND=1 \
             GH_STUB_REJECT_K="$reject_k" GH_STUB_USER=success \
             run_gh_section proxy-false-negative)"
         case "$out" in
@@ -1435,7 +1441,7 @@ case "$out" in
 esac
 
 echo "==> gh without --active falls back instead of reading as unauthenticated"
-out="$(run_gh_section no-active-flag)"
+out="$(NETWORK_TIMEOUT=10 run_gh_section no-active-flag)"
 case "$out" in
 *"not authenticated"*) fail "a usage error must not read as a failed login: ${out}" ;;
 *"token has 'project'"*) ;;
@@ -1465,20 +1471,25 @@ if [ -n "$phase_timeout" ]; then
         fail "an exhausted auth phase must not make any further gh call"
 
     echo "==> an old gh retry cannot restart the auth phase deadline"
-    # Each row is active_delay:N:no_active_delay:expected_text.
+    # Each row is active_delay:N:no_active_delay:expected_text[:elapsed_override].
     # No assertion reads a wall-clock timestamp or finish time; only bounded retry
-    # execution, output wording, and the recorded timeout budget 1 <= b <= N - D - 1 are asserted.
+    # execution, output wording, and the recorded timeout budget 1 <= b <= N - effective_elapsed - 1 are asserted.
+    # The seam-driven row waits 1 s and catches real-clock fallback at retry;
+    # the genuine D=4 rows keep criterion 1's >= 3 s tolerance self-assertion.
     legacy_retry_cases=(
-        "1:7:30:timed out"           # remaining = 7 - 1 - 1 = 5; tolerates >= 3 s extra latency (4 s raw, 3 s with 1 s SECONDS overstatement)
+        "0:7:30:timed out:5"         # seam elapsed=5 -> remaining = 7 - 5 - 1 = 1 s (1 s kill; real-clock fallback gives 6 > 1 and fails)
         "4:10:30:timed out"          # remaining = 10 - 4 - 1 = 5; timeout outcome tolerates >= 3 s extra latency (4 s raw, 3 s with 1 s SECONDS overstatement) on top of D=4
         "4:11:0:token has 'project'" # remaining = 11 - 4 - 1 = 6; tolerates >= 3 s extra latency (5 s raw, 4 s with 1 s SECONDS overstatement) on top of D=4
     )
     for row in "${legacy_retry_cases[@]}"; do
-        IFS=':' read -r active_delay network_timeout no_active_delay expected_text <<<"${row}"
+        elapsed_override=""
+        IFS=':' read -r active_delay network_timeout no_active_delay expected_text elapsed_override <<<"${row}"
+        effective_elapsed="${elapsed_override:-${active_delay}}"
         make_stub no-active-flag
         : >"$STUB_CALLS"
         : >"${timeout_calls}"
-        out="$(NO_COLOR=1 NETWORK_TIMEOUT="${network_timeout}" \
+        out="$(NO_COLOR=1 STATUS_AUTH_ELAPSED="${elapsed_override}" \
+            NETWORK_TIMEOUT="${network_timeout}" \
             GH_STUB_ACTIVE_DELAY="${active_delay}" GH_STUB_NO_ACTIVE_DELAY="${no_active_delay}" \
             GH_STUB_USER=success \
             STUB_TIMEOUT_PATTERN="gh auth status --hostname" \
@@ -1501,8 +1512,8 @@ if [ -n "$phase_timeout" ]; then
             fail "the legacy-retry case must record exactly one retry timeout budget at D=${active_delay}, N=${network_timeout}; recorded budgets: $(cat "${timeout_calls}" 2>/dev/null || true)"
         retry_budget="$(cat "${timeout_calls}")"
         [ "${retry_budget}" -ge 1 ] &&
-            [ "${retry_budget}" -le "$((network_timeout - active_delay - 1))" ] ||
-            fail "legacy-retry budget ${retry_budget} violates 1 <= b <= N-D-1 at N=${network_timeout}, D=${active_delay}"
+            [ "${retry_budget}" -le "$((network_timeout - effective_elapsed - 1))" ] ||
+            fail "legacy-retry budget ${retry_budget} violates 1 <= b <= $((network_timeout - effective_elapsed - 1)) at N=${network_timeout}, elapsed=${effective_elapsed}"
     done
 
     echo "==> a failed old gh retry recovers with exactly one bounded REST probe"
@@ -1510,7 +1521,7 @@ if [ -n "$phase_timeout" ]; then
     legacy_bounds="${TMP}/legacy-retry-bounds.txt"
     : >"$legacy_bounds"
     out="$(PATH="${TMP}/bounded-bin:${PATH}" STUB_REAL_TIMEOUT="$phase_timeout" \
-        STUB_TIMEOUT_CALLS="$legacy_bounds" GH_STUB_REQUIRE_BOUND=1 \
+        STUB_TIMEOUT_CALLS="$legacy_bounds" NETWORK_TIMEOUT=10 GH_STUB_REQUIRE_BOUND=1 \
         GH_STUB_NO_ACTIVE_FAIL=1 GH_STUB_USER=success \
         run_gh_section no-active-flag)"
     case "$out" in
