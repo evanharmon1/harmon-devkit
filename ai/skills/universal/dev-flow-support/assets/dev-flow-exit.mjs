@@ -1846,10 +1846,11 @@ function loadRemediationPushes(runRecord, adjudications = [], dir = null, integr
     : null;
   const usedAdmissions = new Set();
   let unrecorded = 0;
-  let integrationSeen = false;
+  let lastIntegrationTransition = null;
   for (const [index, t] of transitions.entries()) {
-    const reentry = t?.stage === "integration" && integrationSeen;
-    if (t?.stage === "integration") integrationSeen = true;
+    const priorIntegrationEntry = lastIntegrationTransition;
+    const reentry = t?.stage === "integration" && priorIntegrationEntry !== null;
+    if (t?.stage === "integration") lastIntegrationTransition = t;
     const rem = t?.remediation;
     if (rem === undefined) {
       if (reentry) unrecorded++;
@@ -1878,8 +1879,12 @@ function loadRemediationPushes(runRecord, adjudications = [], dir = null, integr
       if (!admission || admission.transition_index !== index || admission.remediation_head !== rem.head || canonical(admission.findings) !== canonical(rem.pre_cycle?.findings)) {
         throw integrationIndeterminate(`stage_transitions[${index}] has no matching independently retained pre-cycle admission`, 'pre-cycle-admission-missing');
       }
+      const integrationEnteredAt = realInstant(priorIntegrationEntry?.entered_at);
+      if (integrationEnteredAt === null) {
+        throw integrationIndeterminate(`stage_transitions[${index}] has pre-cycle remediation whose preceding integration entry lacks a readable entered_at`, "remediation-malformed");
+      }
       usedAdmissions.add(digest);
-      for (const evidence of admission.findings) preCycles.push({ index, head: rem.head, at, evidence, firstReservation });
+      for (const evidence of admission.findings) preCycles.push({ index, head: rem.head, at, evidence, firstReservation, integrationEnteredAt });
     }
   }
   if (dir) for (const [digest] of admissions) if (!usedAdmissions.has(digest)) throw integrationIndeterminate('a retained pre-cycle admission has no matching mutable projection', 'pre-cycle-admission-missing');
@@ -1921,7 +1926,10 @@ function validatePreCycleEvidence(preCycles, cycles, requiresCodex = true) {
   }
   let previous = "genesis";
   const ids = new Set();
-  for (const { index, head, at, evidence, firstReservation = null } of preCycles) {
+  for (const { index, head, at, evidence, firstReservation = null, integrationEnteredAt } of preCycles) {
+    if (typeof integrationEnteredAt !== "number" || !Number.isFinite(integrationEnteredAt)) {
+      throw integrationIndeterminate(`pre-cycle remediation at stage_transitions[${index}] has no valid integration entry timestamp`, "remediation-malformed");
+    }
     const source = evidence?.source;
     const verification = evidence?.verification;
     if (!evidence || typeof evidence !== "object" || !source || !verification ||
@@ -1944,8 +1952,12 @@ function validatePreCycleEvidence(preCycles, cycles, requiresCodex = true) {
     const sourceUpdatedAt = realInstant(source.updated_at);
     const verificationCreatedAt = realInstant(verification.created_at);
     const verifiedAt = realInstant(verification.updated_at);
+    // Bounding source.created_at and verification.created_at to >= integrationEnteredAt
+    // also bounds source.updated_at and verification.updated_at because
+    // sourceCreatedAt <= sourceUpdatedAt and verificationCreatedAt <= verifiedAt are enforced below.
     if (source.head === verification.head || verification.head !== head || sourceCreatedAt === null || sourceUpdatedAt === null || verificationCreatedAt === null || verifiedAt === null ||
         !(sourceCreatedAt <= sourceUpdatedAt && verificationCreatedAt <= verifiedAt && sourceUpdatedAt <= verifiedAt && verifiedAt <= at &&
+          integrationEnteredAt <= sourceCreatedAt && integrationEnteredAt <= verificationCreatedAt &&
           (firstReservation === null || verifiedAt < firstReservation))) {
       throw integrationIndeterminate(`pre-cycle remediation at stage_transitions[${index}] has invalid finding/fix chronology`, "pre-cycle-chronology");
     }

@@ -1740,4 +1740,47 @@ assert_contains "$err" "no matching pass supplied"
 [ ! -f "${pub_record}/.publish-lock" ] ||
     fail "a fail()-triggered process.exit mid-render must not leave the lock behind"
 
+echo "==> check-pr-body: accepts rendered policy-disclosure from --file and stdin, rejects missing/malformed"
+rendered_pd="$test_tmp/rendered-pd.md"
+run policy-disclosure --record "$pub_record" --out "$rendered_pd.inner"
+assert_rc 0
+{
+    printf '<!-- dev-flow:begin:policy-disclosure -->\n'
+    cat "$rendered_pd.inner"
+    printf '<!-- dev-flow:end:policy-disclosure -->\n'
+} >"$rendered_pd"
+run check-pr-body --file "$rendered_pd"
+assert_rc 0
+run check-pr-body <"$rendered_pd"
+assert_rc 0
+run check-pr-body </dev/null
+assert_rc 1
+(
+    sleep 0.2
+    cat "$rendered_pd"
+) | node "$renderer" check-pr-body >/dev/null 2>&1 || fail "check-pr-body must accept delayed piped stdin"
+(
+    head -n 1 "$rendered_pd"
+    sleep 0.2
+    tail -n +2 "$rendered_pd"
+) | node "$renderer" check-pr-body >/dev/null 2>&1 || fail "check-pr-body must accept chunked piped stdin"
+for valid_case in \
+    $'<!-- dev-flow:begin:policy-disclosure -->\nrigor: `thorough` (`operator`) → challenge ≤4, review ≤4, integration 5 (+2 exempt), remediation 5, min_rounds 1\n<!-- dev-flow:end:policy-disclosure -->\n'; do
+    valid_file="$test_tmp/valid-pr-body.md"
+    printf '%s' "$valid_case" >"$valid_file"
+    run check-pr-body --file "$valid_file"
+    assert_rc 0
+done
+for bad_case in \
+    $'## Resolved policy\nHand-written prose.\n' \
+    $'<!-- dev-flow:begin:policy-disclosure -->\nrigor: `thorough` (`operator`) → challenge ≤4, review ≤4, integration 5, remediation 5, min_rounds 1\n<!-- dev-flow:end:policy-disclosure -->\n<!-- dev-flow:begin:policy-disclosure -->\nrigor: `thorough` (`operator`) → challenge ≤4, review ≤4, integration 5, remediation 5, min_rounds 1\n<!-- dev-flow:end:policy-disclosure -->\n' \
+    $'<!-- dev-flow:begin:policy-disclosure -->\nrigor: `thorough` (`operator`) → challenge ≤4, review ≤4, integration 5, remediation 5, min_rounds 1\n' \
+    $'<!-- dev-flow:begin:policy-disclosure -->\nrigor: `thorough` (`operator`) → challenge ≤4, review ≤4, integration 5, remediation 5, min_rounds 1 trailing\n<!-- dev-flow:end:policy-disclosure -->\n' \
+    $'<!-- dev-flow:begin:policy-disclosure -->\nnot a rigor line\n<!-- dev-flow:end:policy-disclosure -->\n'; do
+    bad_file="$test_tmp/bad-pr-body.md"
+    printf '%s' "$bad_case" >"$bad_file"
+    run check-pr-body --file "$bad_file"
+    assert_rc 1
+done
+
 echo "ai/skills/universal/dev-flow-support/assets/render-dev-flow.mjs publish (fake gh, no network): PASS"

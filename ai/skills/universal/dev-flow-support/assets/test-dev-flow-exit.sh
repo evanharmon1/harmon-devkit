@@ -1150,8 +1150,9 @@ const rechain = (entry) => {
 const cleanCycle = { round: 1, pass: { envelope: { head: fixedHead, payload: {
   settled_at: "2026-01-01T00:04:00Z", findings: [], codex_cycle: { head: fixedHead, cycle: 1, exit_code: 0 },
 } } }, adjudication: { doc: { adjudications: [] } } };
-const reserved = (evidence) => ({ index: 7, head: fixedHead, at: Date.parse("2026-01-01T00:03:00Z"), evidence, firstReservation: Date.parse("2026-01-01T00:02:45Z") });
-const evidence = { preCycles: [{ index: 7, head: fixedHead, at: Date.parse("2026-01-01T00:03:00Z"), evidence: preCycle(), firstReservation: Date.parse("2026-01-01T00:02:45Z") }] };
+const defaultEntryAt = Date.parse("2026-01-01T00:00:30Z");
+const reserved = (evidence) => ({ index: 7, head: fixedHead, at: Date.parse("2026-01-01T00:03:00Z"), evidence, firstReservation: Date.parse("2026-01-01T00:02:45Z"), integrationEnteredAt: defaultEntryAt });
+const evidence = { preCycles: [{ index: 7, head: fixedHead, at: Date.parse("2026-01-01T00:03:00Z"), evidence: preCycle(), firstReservation: Date.parse("2026-01-01T00:02:45Z"), integrationEnteredAt: defaultEntryAt }] };
 // Before cycle 1 is complete, validated recovery evidence remains non-ready
 // but must reach the ordinary dispatch outcome rather than becoming
 // indeterminate. A later first cycle still binds the remediation head.
@@ -1164,7 +1165,7 @@ assert.equal(exit.outcome, "continue");
 assert.equal(exit.reason, "last_cycle_clean");
 assert.equal(exit.action, "settle", "the exit action used by readiness is a clean-cycle settlement, not a P1 fix");
 await assert.rejects(
-  () => computeIntegrationExit([cleanCycle], 4, { preCycles: [{ index: 7, head: fixedHead, at: Date.parse("2026-01-01T00:03:00Z"), evidence: preCycle() }] }),
+  () => computeIntegrationExit([cleanCycle], 4, { preCycles: [{ index: 7, head: fixedHead, at: Date.parse("2026-01-01T00:03:00Z"), evidence: preCycle(), integrationEnteredAt: defaultEntryAt }] }),
   (error) => error instanceof ExitIndeterminate && error.code === "pre-cycle-reservation-missing",
 );
 // A disabled integration stage admits the same authenticated recovery without
@@ -1183,7 +1184,7 @@ assert.equal(optionalCodex.action, "dispatch");
 const capZeroTampered = preCycle();
 capZeroTampered.digest = "0".repeat(64);
 await assert.rejects(
-  () => computeIntegrationExit([], 0, { preCycles: [{ index: 7, head: fixedHead, at: Date.parse("2026-01-01T00:03:00Z"), evidence: capZeroTampered }] }),
+  () => computeIntegrationExit([], 0, { preCycles: [{ index: 7, head: fixedHead, at: Date.parse("2026-01-01T00:03:00Z"), evidence: capZeroTampered, integrationEnteredAt: defaultEntryAt }] }),
   (error) => error instanceof ExitIndeterminate && error.code === "pre-cycle-tampered",
 );
 // A source edited before its trusted reply remains admissible; the current
@@ -1242,6 +1243,38 @@ for (const mutate of [
     () => computeIntegrationExit([cleanCycle], 4, { preCycles: [reserved(bad)] }),
     (error) => error instanceof ExitIndeterminate && error.code.startsWith("pre-cycle-"),
   );
+}
+for (const { label, integrationEnteredAt, mutate, expectedCode } of [
+  { label: "equal to source.created_at", integrationEnteredAt: Date.parse("2026-01-01T00:01:00Z"), mutate: () => {}, expectedCode: null },
+  { label: "before source.created_at", integrationEnteredAt: Date.parse("2026-01-01T00:00:30Z"), mutate: () => {}, expectedCode: null },
+  { label: "source 1s before integration entry", integrationEnteredAt: Date.parse("2026-01-01T00:01:01Z"), mutate: () => {}, expectedCode: "pre-cycle-chronology" },
+  {
+    label: "verification 1s before integration entry",
+    integrationEnteredAt: Date.parse("2026-01-01T00:02:00Z"),
+    mutate: (entry) => {
+      entry.source.created_at = "2026-01-01T00:02:00Z";
+      entry.source.updated_at = "2026-01-01T00:02:00Z";
+      entry.verification.created_at = "2026-01-01T00:01:59Z";
+      entry.verification.updated_at = "2026-01-01T00:02:10Z";
+      rechain(entry);
+    },
+    expectedCode: "pre-cycle-chronology",
+  },
+  { label: "missing integrationEnteredAt fails closed", integrationEnteredAt: undefined, mutate: () => {}, expectedCode: "remediation-malformed" },
+]) {
+  const item = preCycle();
+  mutate(item);
+  const entry = { ...reserved(item), integrationEnteredAt };
+  if (expectedCode === null) {
+    const ok = await computeIntegrationExit([cleanCycle], 4, { preCycles: [entry] });
+    assert.equal(ok.action, "settle", label);
+  } else {
+    await assert.rejects(
+      () => computeIntegrationExit([cleanCycle], 4, { preCycles: [entry] }),
+      (error) => error instanceof ExitIndeterminate && error.code === expectedCode,
+      label,
+    );
+  }
 }
 console.log("pre-cycle remediation chronology check OK");
 JS

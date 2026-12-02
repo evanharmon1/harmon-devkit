@@ -346,8 +346,11 @@ and qualifying rounds.
 
 This section is the lane's integration handoff contract with the supervising
 orchestrator. The lane may gather and report integration evidence requested by
-the brief, but it never adjudicates integration findings, edits the PR body,
-replies to review threads, or promotes the PR. Those actions and the readiness
+the brief, but it never adjudicates integration findings, replies to review
+threads, or promotes the PR, and never edits the PR body after the draft
+handoff (at PR open, writing the PR body, the non-rendered policy prose items,
+and publishing `policy-disclosure` and `deferred-findings` are the only
+exceptions). Those actions and the readiness
 decision remain orchestrator-owned under `AGENTS.md` § Who decides, and what
 is delegated. Confidence-stage findings use the decision handshake above. When
 the maintainer tells a lane to drive its own integration, follow `integrate/SKILL.md` §2's rule
@@ -373,8 +376,14 @@ never invokes this command; promotion remains orchestrator-owned.
 
 ## Resolved policy
 
-Copy the Resolved policy disclosure block above verbatim into the PR body and
-use challenge **{{challenge-cap}}**, review **{{review-cap}}**, integration
+Publish the `policy-disclosure` and `deferred-findings` sections into the PR
+body with `<support-dir>/render-dev-flow.sh publish --record {{record-directory}} --repo <owner/repo> --pr <n> --head <sha> --sections policy-disclosure,deferred-findings`
+— never copy the rendered block by hand or write a second hand-made policy
+section, and never write the rigor and rounds line by hand. Everything in the
+"Resolved policy disclosure" block above that the renderer does not emit (rigor
+source, wall-clock ceiling and deadline, breadth, strategy and its source, role
+tiers, operator pins) must still be written into the PR body as prose outside
+the `policy-disclosure` markers. Use challenge **{{challenge-cap}}**, review **{{review-cap}}**, integration
 **{{integration-cap}}**, and remediation **{{remediation-cap}}** as separate
 ledger denominators. Stop at **{{deadline}}** with a blocker report.
 
@@ -390,12 +399,19 @@ ledger denominators. Stop at **{{deadline}}** with a blocker report.
 - State every numbered orchestrator ruling and include the citation map that
   reconciles the brief with `AGENTS.md` § Readiness gate, § "Loop cap and
   exit", and § Stage Ledger.
-- Include `## Deferred findings`, the policy disclosure, actual verification,
-  and any approved environmental-exception line. Sweep the complete sidecar
-  directory before publishing.
+- Include actual verification and any approved environmental-exception line.
+  Sweep the complete sidecar directory before publishing; any deferred note
+  that the run record does not hold goes under `## Unrecorded deferred findings`
+  as unchecked task-list items and is reported to the orchestrator (never write
+  a second hand-written `## Deferred findings` section).
 - Open with `gh pr create --draft`, then require `isDraft == true` on the exact
-  pushed `headRefOid`. Record the draft handoff in `{{report-path}}`; the
-  orchestrator owns integration adjudication and promotion. Never merge.
+  pushed `headRefOid`. Publish `policy-disclosure` and `deferred-findings` with
+  `<support-dir>/render-dev-flow.sh publish --record {{record-directory}} --repo <owner/repo> --pr <n> --head <sha> --sections policy-disclosure,deferred-findings`,
+  then pipe the live PR body into `check-pr-body`:
+  `gh pr view <n> --repo <owner/repo> --json body -q .body | <support-dir>/render-dev-flow.sh check-pr-body`;
+  a failed check means the step is incomplete — stop and report it. Record the
+  draft handoff in `{{report-path}}`; the orchestrator owns integration
+  adjudication and promotion. Never merge.
 
 ## Reporting protocol
 
