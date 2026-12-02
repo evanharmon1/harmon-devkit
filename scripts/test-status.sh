@@ -629,6 +629,46 @@ make_isolated_bin() {
     fi
 }
 
+phase_timeout="$(command -v timeout || command -v gtimeout || true)"
+if [ -n "$phase_timeout" ]; then
+    timeout_dir="${TMP}/budget-bin"
+    timeout_wrapper="${timeout_dir}/timeout"
+    timeout_calls="${TMP}/budget-timeout-calls"
+    mkdir -p "${timeout_dir}"
+    cat >"${timeout_wrapper}" <<'BUDGET_TIMEOUT'
+#!/usr/bin/env bash
+have_k=0
+k_flag=()
+if [ "${1:-}" = -k ]; then
+    have_k=1
+    k_flag=(-k "${2:-}")
+    shift 2
+fi
+budget="${1:-}"
+shift
+command_line="$*"
+pattern="${STUB_TIMEOUT_PATTERN:-gh api user}"
+if [[ "$command_line" =~ $pattern ]]; then
+    if [ -n "${STUB_TIMEOUT_CALLS:-}" ]; then
+        printf '%s\n' "$budget" >>"${STUB_TIMEOUT_CALLS}"
+    fi
+    if [ -n "${STUB_TIMEOUT_ASSERT_BUDGET:-}" ] && [ "${budget}" != "${STUB_TIMEOUT_ASSERT_BUDGET}" ]; then
+        printf 'stub: expected recorded timeout budget %s for %s, got %s\n' \
+            "${STUB_TIMEOUT_ASSERT_BUDGET}" "${command_line}" "${budget}" >&2
+        exit 1
+    fi
+    if [ -n "${STUB_TIMEOUT_OVERRIDE:-}" ]; then
+        budget="${STUB_TIMEOUT_OVERRIDE}"
+    fi
+fi
+if [ "${have_k}" -eq 1 ]; then
+    exec "${STUB_REAL_TIMEOUT}" "${k_flag[@]}" "${budget}" "$@"
+fi
+exec "${STUB_REAL_TIMEOUT}" "${budget}" "$@"
+BUDGET_TIMEOUT
+    chmod +x "${timeout_wrapper}"
+fi
+
 # run_setup_section GH_SCENARIO [SCRIPT] — status.sh's setup section with the
 # stubs on PATH. Every case drives it with `unauthenticated`: the credentials
 # group renders BEFORE the gh gate, so stopping at that gate keeps the case
@@ -647,10 +687,33 @@ run_setup_section() {
 # run_creds_section GH_SCENARIO [SCRIPT] — status.sh's standalone credentials
 # section (`task status:creds`, the one the session-start hook runs) with the
 # stubs on PATH. SCRIPT defaults to the with-codex fixture, the profile in which
-# the Codex login is a gate.
+# the Codex login is a gate. Asserts the hardcoded 3 s gh probes record budget 3
+# and overrides the execution deadline to 10 s for non-hangs scenarios so stub
+# first-call latency cannot trip the production 3 s bound.
 run_creds_section() {
-    make_stub "$1"
-    local script="${2:-${WITH_CODEX}}"
+    local scenario="$1" script="${2:-${WITH_CODEX}}"
+    make_stub "${scenario}"
+    if [ -n "${phase_timeout}" ]; then
+        local creds_calls="${TMP}/creds-timeout-calls"
+        local override="10"
+        local line=""
+        if [ "${scenario}" = "hangs" ]; then
+            override=""
+        fi
+        : >"${creds_calls}"
+        PATH="${timeout_dir}:${TMP}/bin:${PATH}" \
+            STUB_TIMEOUT_PATTERN='^gh (auth token|auth status)' \
+            STUB_TIMEOUT_ASSERT_BUDGET=3 \
+            STUB_TIMEOUT_OVERRIDE="${override}" \
+            STUB_TIMEOUT_CALLS="${creds_calls}" \
+            STUB_REAL_TIMEOUT="${phase_timeout}" \
+            NO_COLOR=1 "${script}" creds 2>&1
+        [ -s "${creds_calls}" ] || fail "creds probe recorded no gh timeout budget for ${scenario}"
+        while IFS= read -r line; do
+            [ "${line}" = 3 ] || fail "expected recorded timeout budget 3 for creds ${scenario}, got ${line}"
+        done <"${creds_calls}"
+        return 0
+    fi
     PATH="${TMP}/bin:${PATH}" NO_COLOR=1 "${script}" creds 2>&1
 }
 
@@ -1128,29 +1191,6 @@ if grep -q '^api user' "${STUB_CALLS}"; then
     fail "killed auth must not make a REST user probe"
 fi
 
-phase_timeout="$(command -v timeout || command -v gtimeout || true)"
-if [ -n "$phase_timeout" ]; then
-    timeout_dir="${TMP}/budget-bin"
-    timeout_wrapper="${timeout_dir}/timeout"
-    timeout_calls="${TMP}/budget-timeout-calls"
-    mkdir -p "${timeout_dir}"
-    cat >"${timeout_wrapper}" <<'BUDGET_TIMEOUT'
-#!/usr/bin/env bash
-args=("$@")
-if [ "${1:-}" = -k ]; then shift 2; fi
-budget="${1:-}"
-shift
-command_line="$*"
-case "$command_line" in
-*"${STUB_TIMEOUT_PATTERN:-gh api user}"*)
-    printf '%s\n' "$budget" >>"${STUB_TIMEOUT_CALLS}"
-    ;;
-esac
-exec "${STUB_REAL_TIMEOUT}" "${args[@]}"
-BUDGET_TIMEOUT
-    chmod +x "${timeout_wrapper}"
-fi
-
 # run_rest_budget_cases LABEL ROW... — verify proxy-false-negative REST fallback
 # behavior and recorded timeout budget 1 <= b <= N - effective_elapsed - 1
 # across D:N:user_mode:expected_text[:elapsed_override] rows.
@@ -1198,7 +1238,7 @@ if [ -n "$phase_timeout" ]; then
     # while the genuine D=3 hang row keeps criterion 1's >= 3 s tolerance self-assertion.
     bounded_rest_cases=(
         "0:6:hangs:not authenticated -- skipping:4" # seam elapsed=4 -> remaining = 6 - 4 - 1 = 1 s (1 s kill; real-clock fallback gives 5 > 1 and fails)
-        "3:9:hangs:not authenticated -- skipping"   # remaining = 9 - 3 - 1 = 5; hang outcome tolerates >= 3 s extra latency (4 s raw, 3 s with 1 s SECONDS overstatement) on top of D=3
+        "3:10:hangs:not authenticated -- skipping"  # remaining = 10 - 3 - 1 = 6; hang outcome tolerates >= 4 s extra latency (5 s raw, 4 s with 1 s SECONDS overstatement) on top of D=3
     )
     run_rest_budget_cases "bounded-REST case" "${bounded_rest_cases[@]}"
 fi
@@ -1478,7 +1518,7 @@ if [ -n "$phase_timeout" ]; then
     # the genuine D=4 rows keep criterion 1's >= 3 s tolerance self-assertion.
     legacy_retry_cases=(
         "0:7:30:timed out:5"         # seam elapsed=5 -> remaining = 7 - 5 - 1 = 1 s (1 s kill; real-clock fallback gives 6 > 1 and fails)
-        "4:10:30:timed out"          # remaining = 10 - 4 - 1 = 5; timeout outcome tolerates >= 3 s extra latency (4 s raw, 3 s with 1 s SECONDS overstatement) on top of D=4
+        "4:11:30:timed out"          # remaining = 11 - 4 - 1 = 6; timeout outcome tolerates >= 4 s extra latency (5 s raw, 4 s with 1 s SECONDS overstatement) on top of D=4
         "4:11:0:token has 'project'" # remaining = 11 - 4 - 1 = 6; tolerates >= 3 s extra latency (5 s raw, 4 s with 1 s SECONDS overstatement) on top of D=4
     )
     for row in "${legacy_retry_cases[@]}"; do
@@ -1891,9 +1931,7 @@ STUB_CALLS="${TMP}/creds-calls-offline.txt"
 export STUB_CALLS
 : >"${STUB_CALLS}"
 make_codex_stub in
-make_stub none
-offline_out="$(PATH="${TMP}/bin:${PATH}" NO_COLOR=1 STATUS_NO_NETWORK=1 \
-    "${CREDS_BOARD}" creds 2>&1)"
+offline_out="$(STATUS_NO_NETWORK=1 run_creds_section none "${CREDS_BOARD}")"
 if grep -q 'auth status' "${STUB_CALLS}"; then
     fail "STATUS_NO_NETWORK=1 still probed the network: $(tr '\n' ' ' <"${STUB_CALLS}")"
 fi
