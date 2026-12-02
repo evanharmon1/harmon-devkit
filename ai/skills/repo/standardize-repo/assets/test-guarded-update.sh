@@ -4198,7 +4198,8 @@ git -C "$TF_ORIGIN" tag v5.22.0
 TF_TARGET_WITH_FLOORS="$(git -C "$TF_ORIGIN" rev-parse HEAD)"
 
 # Also create a descendant commit for ancestor "above" checks.
-git -C "$TF_ORIGIN" commit --allow-empty -q -m "descendant commit"
+git -C "$TF_ORIGIN" -c user.email=test@example.com -c user.name=test \
+    -c commit.gpgsign=false commit --allow-empty -q -m "descendant commit"
 TF_DEVCONTAINER_ABOVE="$(git -C "$TF_ORIGIN" rev-parse HEAD)"
 
 # Table-driven discover cases: name|tag|ptype|devc|n_setup|n_ci|t_ver|pkg|d_sha|expect_rc|stdout_needle|stderr_needle
@@ -4644,7 +4645,8 @@ expect_ok "apply --pretend leaves packageManager unchanged on disk" \
 TF_OMIT_ORIGIN="$TF/omit-origin"
 tf_make_template "$TF_OMIT_ORIGIN"
 TF_OMIT_BASE="$(git -C "$TF_OMIT_ORIGIN" rev-parse HEAD)"
-git -C "$TF_OMIT_ORIGIN" commit --allow-empty -q -m "advance devcontainer sha"
+git -C "$TF_OMIT_ORIGIN" -c user.email=test@example.com -c user.name=test \
+    -c commit.gpgsign=false commit --allow-empty -q -m "advance devcontainer sha"
 TF_OMIT_MIN="$(git -C "$TF_OMIT_ORIGIN" rev-parse HEAD)"
 sed "s/__DEVCONTAINER_SHA__/$TF_OMIT_MIN/g" >"$TF_OMIT_ORIGIN/toolchain-floors.json" <<'EOF'
 {
@@ -4891,7 +4893,8 @@ COPY --from=builder /app /app
 EOF
 git_commit_all "$TF_ALIAS_ORIGIN" "baseline dockerfile with platform, alias, and comment"
 TF_ALIAS_BASE="$(git -C "$TF_ALIAS_ORIGIN" rev-parse HEAD)"
-git -C "$TF_ALIAS_ORIGIN" commit --allow-empty -q -m "advance base for alias"
+git -C "$TF_ALIAS_ORIGIN" -c user.email=test@example.com -c user.name=test \
+    -c commit.gpgsign=false commit --allow-empty -q -m "advance base for alias"
 TF_ALIAS_MIN="$(git -C "$TF_ALIAS_ORIGIN" rev-parse HEAD)"
 cat >>"$TF_ALIAS_ORIGIN/copier.yml" <<'EOF'
 _skip_if_exists:
