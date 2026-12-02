@@ -441,8 +441,1275 @@ guarded_update_prepare() {
     run_guarded_copier check-update --output-format json .
 }
 
+# Evaluate any floor `when` keys absent from $TARGET_DISCOVERY/.copier-answers.yml
+# (computed `when: false` answers or skipped questions with defaults) through a
+# throwaway task-free Copier copy of the frozen target copier.yml.
+guarded_update_probe_when_answers() { # guarded_update_probe_when_answers <copier-yml> <keys-json> <out-json>
+    local target_copier="$1" keys_json="$2" out_json="$3"
+    local probe_src probe_dst probe_copier v_start v_end suffix expr_parts
+    probe_src="$(mktemp -d -t copier-when-probe-src-XXXXXX)" || return 1
+    probe_dst="$(mktemp -d -t copier-when-probe-dst-XXXXXX)" || {
+        rm -rf "$probe_src"
+        return 1
+    }
+    probe_copier="$probe_src/copier.yml"
+    if ! cp "$target_copier" "$probe_copier" ||
+        ! yq -i 'del(._tasks, ._migrations, ._skip_if_exists, ._exclude, ._answers_file, ._message_before_copy, ._message_after_copy, ._message_before_update, ._message_after_update) | ._subdirectory = "t"' "$probe_copier"; then
+        rm -rf "$probe_src" "$probe_dst"
+        return 1
+    fi
+    v_start="$(yq -r '._envops.variable_start_string // "{{"' "$probe_copier")"
+    v_end="$(yq -r '._envops.variable_end_string // "}}"' "$probe_copier")"
+    suffix="$(yq -r '._templates_suffix // ".jinja"' "$probe_copier")"
+    mkdir -p "$probe_src/t" || {
+        rm -rf "$probe_src" "$probe_dst"
+        return 1
+    }
+    expr_parts="$(
+        KEYS_JSON="$keys_json" node --input-type=module - "$probe_copier" <<'NODE'
+import { spawnSync } from 'node:child_process'
+import fs from 'node:fs'
+
+const [copierPath] = process.argv.slice(2)
+const keys = JSON.parse(process.env.KEYS_JSON)
+const yqRes = spawnSync('yq', ['-o=json', '-I=0', '.', copierPath], { encoding: 'utf8' })
+if (yqRes.status !== 0) {
+  console.error(yqRes.stderr || 'failed to parse target copier.yml')
+  process.exit(1)
+}
+const cfg = JSON.parse(yqRes.stdout)
+const missing = keys.filter((k) => !Object.prototype.hasOwnProperty.call(cfg, k) || k.startsWith('_'))
+if (missing.length > 0) {
+  console.error(`toolchain-floors: when key(s) absent from target copier.yml: ${missing.join(', ')}`)
+  process.exit(1)
+}
+const pairs = keys.map((k) => `${JSON.stringify(k)}: (${k} if (${k} is defined) else false)`)
+console.log(`{${pairs.join(', ')}} | tojson`)
+NODE
+    )" || {
+        rm -rf "$probe_src" "$probe_dst"
+        return 1
+    }
+    printf '%s %s %s\n' "$v_start" "$expr_parts" "$v_end" >"$probe_src/t/when.json${suffix}" || {
+        rm -rf "$probe_src" "$probe_dst"
+        return 1
+    }
+    if ! run_guarded_copier copy --trust --defaults --skip-tasks \
+        --data-file="$DISCOVERY_DATA" \
+        "$probe_src" "$probe_dst" >/dev/null 2>&1 ||
+        ! test -f "$probe_dst/when.json"; then
+        rm -rf "$probe_src" "$probe_dst"
+        echo "toolchain-floors: failed to evaluate when-gate answers via Copier probe" >&2
+        return 1
+    fi
+    cp "$probe_dst/when.json" "$out_json" || {
+        rm -rf "$probe_src" "$probe_dst"
+        return 1
+    }
+    rm -rf "$probe_src" "$probe_dst"
+}
+
+guarded_update_floors_node() {
+    node --input-type=module - "$@" <<'NODE'
+import { execFileSync, spawnSync } from 'node:child_process'
+import fs from 'node:fs'
+import path from 'node:path'
+
+const [mode, ...args] = process.argv.slice(2)
+
+function fail(msg) {
+  console.error(msg)
+  process.exit(1)
+}
+
+function compareMajor(left, right) {
+  const a = Number(left)
+  const b = Number(right)
+  return a < b ? -1 : a > b ? 1 : 0
+}
+
+function compareVersions(left, right) {
+  const a = left.split('.').map(Number)
+  const b = right.split('.').map(Number)
+  for (let i = 0; i < Math.max(a.length, b.length); i += 1) {
+    const diff = (a[i] ?? 0) - (b[i] ?? 0)
+    if (diff !== 0) return diff < 0 ? -1 : 1
+  }
+  return 0
+}
+
+function gitIn(dir, gitArgs) {
+  return spawnSync('git', ['--no-replace-objects', '-C', dir, ...gitArgs], { encoding: 'utf8' })
+}
+
+function objectType(gitDir, sha) {
+  const res = gitIn(gitDir, ['cat-file', '-t', sha])
+  return res.status === 0 ? res.stdout.trim() : null
+}
+
+function checkAncestor(gitDir, older, newer, { allowMissingCommit = false } = {}) {
+  const olderType = objectType(gitDir, older)
+  const newerType = objectType(gitDir, newer)
+  if (olderType !== 'commit') {
+    if (allowMissingCommit && olderType === null) return 'unrecognized'
+    fail(`toolchain-floors: commit ${older} is ${olderType ?? 'absent'} in guarded template`)
+  }
+  if (newerType !== 'commit') {
+    if (allowMissingCommit && newerType === null) return 'unrecognized'
+    fail(`toolchain-floors: commit ${newer} is ${newerType ?? 'absent'} in guarded template`)
+  }
+  if (older === newer) return 0
+  const res = gitIn(gitDir, ['merge-base', '--is-ancestor', older, newer])
+  if (res.status === 0) return 1
+  if (res.status === 1) {
+    const shallow = gitIn(gitDir, ['rev-parse', '--is-shallow-repository'])
+    if (shallow.stdout.trim() === 'true') {
+      fail('toolchain-floors: cannot verify commit ancestry in a shallow template clone')
+    }
+    return -1
+  }
+  fail(`toolchain-floors: git merge-base failed (${res.status}): ${res.stderr.trim()}`)
+}
+
+function compareToMinimum(compare, minimum, captured, gitDir, opts = {}) {
+  if (compare === 'major') {
+    if (!/^[0-9]+$/.test(captured)) return 'unrecognized'
+    const c = compareMajor(captured, minimum)
+    return c < 0 ? 'below' : c === 0 ? 'at' : 'above'
+  }
+  if (compare === 'version') {
+    if (!/^[0-9]+(?:\.[0-9]+)*$/.test(captured)) return 'unrecognized'
+    const c = compareVersions(captured, minimum)
+    return c < 0 ? 'below' : c === 0 ? 'at' : 'above'
+  }
+  if (compare === 'ancestor') {
+    if (!/^[0-9a-f]{40}$/.test(captured)) return 'unrecognized'
+    const c = checkAncestor(gitDir, minimum, captured, opts)
+    if (c === 'unrecognized') return 'unrecognized'
+    return c < 0 ? 'below' : c === 0 ? 'at' : 'above'
+  }
+  fail(`toolchain-floors: unsupported compare mode ${compare}`)
+}
+
+function validateDeclaration(rawText, commit) {
+  let doc
+  try {
+    doc = JSON.parse(rawText)
+  } catch (err) {
+    fail(`toolchain-floors: invalid JSON at ${commit}: ${err.message}`)
+  }
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) {
+    fail(`toolchain-floors: declaration at ${commit} must be a JSON object`)
+  }
+  const sv = doc.schema_version
+  if (sv !== 1 && sv !== 2) {
+    fail(`toolchain-floors: unsupported schema_version ${JSON.stringify(sv)} at ${commit} (supported: 1, 2)`)
+  }
+  if (!Array.isArray(doc.floors)) {
+    fail(`toolchain-floors: floors must be an array at ${commit}`)
+  }
+  for (const floor of doc.floors) {
+    if (!floor || typeof floor !== 'object' || Array.isArray(floor)) {
+      fail(`toolchain-floors: floor entry must be an object at ${commit}`)
+    }
+    for (const req of ['tool', 'minimum', 'compare']) {
+      if (typeof floor[req] !== 'string' || !floor[req]) {
+        fail(`toolchain-floors: floor missing string ${req} at ${commit}`)
+      }
+    }
+    if (!['major', 'version', 'ancestor'].includes(floor.compare)) {
+      fail(`toolchain-floors: invalid compare mode ${JSON.stringify(floor.compare)} for ${floor.tool} at ${commit}`)
+    }
+    if (floor.compare === 'major' && !/^[0-9]+$/.test(floor.minimum)) {
+      fail(`toolchain-floors: invalid major minimum ${JSON.stringify(floor.minimum)} for ${floor.tool} at ${commit}`)
+    }
+    if (floor.compare === 'version' && !/^[0-9]+(?:\.[0-9]+)*$/.test(floor.minimum)) {
+      fail(`toolchain-floors: invalid version minimum ${JSON.stringify(floor.minimum)} for ${floor.tool} at ${commit}`)
+    }
+    if (floor.compare === 'ancestor' && !/^[0-9a-f]{40}$/.test(floor.minimum)) {
+      fail(`toolchain-floors: invalid ancestor minimum ${JSON.stringify(floor.minimum)} for ${floor.tool} at ${commit}`)
+    }
+    if (floor.when !== undefined && (typeof floor.when !== 'string' || !floor.when)) {
+      fail(`toolchain-floors: invalid when gate for ${floor.tool} at ${commit}`)
+    }
+    if (!Array.isArray(floor.pins)) {
+      fail(`toolchain-floors: pins must be an array for ${floor.tool} at ${commit}`)
+    }
+    for (const pin of floor.pins) {
+      if (!pin || typeof pin !== 'object' || Array.isArray(pin)) {
+        fail(`toolchain-floors: pin entry must be an object for ${floor.tool} at ${commit}`)
+      }
+      if (typeof pin.path !== 'string' || !pin.path) {
+        fail(`toolchain-floors: pin missing string path for ${floor.tool} at ${commit}`)
+      }
+      if (pin.template_path !== null && (typeof pin.template_path !== 'string' || !pin.template_path)) {
+        fail(`toolchain-floors: pin template_path must be string or null for ${floor.tool} at ${commit}`)
+      }
+      if (typeof pin.pattern !== 'string' || !pin.pattern) {
+        fail(`toolchain-floors: pin missing string pattern for ${floor.tool} at ${commit}`)
+      }
+      if (pin.json_pointer !== undefined && (typeof pin.json_pointer !== 'string' || !pin.json_pointer.startsWith('/'))) {
+        fail(`toolchain-floors: invalid json_pointer for ${floor.tool} ${pin.path} at ${commit}`)
+      }
+      if (pin.step !== undefined) {
+        if (!pin.step || typeof pin.step !== 'object' || Array.isArray(pin.step) ||
+            typeof pin.step.action !== 'string' || !pin.step.action ||
+            typeof pin.step.input !== 'string' || !pin.step.input ||
+            (pin.step.pattern_scope !== undefined && pin.step.pattern_scope !== 'value')) {
+          fail(`toolchain-floors: invalid step selector for ${floor.tool} ${pin.path} at ${commit}`)
+        }
+      }
+      try {
+        new RegExp(pin.pattern, pin.step ? 'gmd' : 'gm')
+      } catch (err) {
+        fail(`toolchain-floors: invalid pattern for ${floor.tool} ${pin.path} at ${commit}: ${err.message}`)
+      }
+      const probe = new RegExp(`${pin.pattern}|`, 'm').exec('')
+      if (!probe || probe.length < 2) {
+        fail(`toolchain-floors: pattern has no capture group 1 for ${floor.tool} ${pin.path} at ${commit}`)
+      }
+    }
+  }
+  return doc
+}
+
+function resolveSafeRepoPath(repoRoot, relPath) {
+  if (typeof relPath !== 'string' || !relPath || path.isAbsolute(relPath) || relPath.includes('\\')) {
+    fail(`toolchain-floors: unsafe declared pin path: ${relPath}`)
+  }
+  const parts = relPath.split('/')
+  if (parts.some((p) => !p || p === '.' || p === '..')) {
+    fail(`toolchain-floors: unsafe declared pin path: ${relPath}`)
+  }
+  const rootReal = fs.realpathSync(repoRoot)
+  let cur = rootReal
+  for (let i = 0; i < parts.length; i += 1) {
+    cur = path.join(cur, parts[i])
+    let st
+    try {
+      st = fs.lstatSync(cur)
+    } catch (err) {
+      if (err.code === 'ENOENT') return { exists: false, fullPath: cur }
+      throw err
+    }
+    if (st.isSymbolicLink()) {
+      fail(`toolchain-floors: declared pin path traverses symlink: ${relPath}`)
+    }
+    if (i < parts.length - 1) {
+      if (!st.isDirectory()) {
+        fail(`toolchain-floors: declared pin parent is not a directory: ${relPath}`)
+      }
+    } else if (!st.isFile()) {
+      fail(`toolchain-floors: declared pin path is not a regular file: ${relPath}`)
+    }
+  }
+  const resolved = path.resolve(rootReal, relPath)
+  if (!resolved.startsWith(rootReal + path.sep)) {
+    fail(`toolchain-floors: declared pin path escapes repository: ${relPath}`)
+  }
+  return { exists: true, fullPath: resolved }
+}
+
+function findJsonPointerStringSpan(text, pointer) {
+  const parts = pointer.slice(1).split('/').map((s) => s.replace(/~1/g, '/').replace(/~0/g, '~'))
+  let i = 0
+  const len = text.length
+  const skipWs = () => {
+    while (i < len && ' \t\r\n'.includes(text[i])) i += 1
+  }
+  const readString = () => {
+    const start = i
+    if (text[i] !== '"') throw new Error('expected string')
+    i += 1
+    let out = ''
+    while (i < len) {
+      const ch = text[i]
+      if (ch === '"') {
+        i += 1
+        return { start, end: i, value: out }
+      }
+      if (ch === '\\') {
+        i += 1
+        if (i >= len) throw new Error('unterminated escape')
+        const esc = text[i]
+        if (esc === 'u') {
+          const hex = text.slice(i + 1, i + 5)
+          if (!/^[0-9a-fA-F]{4}$/.test(hex)) throw new Error('bad unicode escape')
+          out += String.fromCharCode(parseInt(hex, 16))
+          i += 5
+        } else {
+          const map = { '"': '"', '\\': '\\', '/': '/', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t' }
+          if (!(esc in map)) throw new Error('bad escape')
+          out += map[esc]
+          i += 1
+        }
+      } else {
+        out += ch
+        i += 1
+      }
+    }
+    throw new Error('unterminated string')
+  }
+  const readValue = (depth) => {
+    skipWs()
+    if (i >= len) throw new Error('unexpected EOF')
+    const ch = text[i]
+    if (ch === '"') {
+      const tok = readString()
+      return depth === parts.length ? tok : null
+    }
+    if (ch === '{') {
+      i += 1
+      skipWs()
+      let found = null
+      if (text[i] === '}') {
+        i += 1
+        return null
+      }
+      while (true) {
+        skipWs()
+        const key = readString()
+        skipWs()
+        if (text[i] !== ':') throw new Error('expected :')
+        i += 1
+        const matchKey = depth < parts.length && key.value === parts[depth]
+        const hit = readValue(matchKey ? depth + 1 : parts.length + 999)
+        if (matchKey && hit) found = hit
+        skipWs()
+        if (text[i] === ',') {
+          i += 1
+          continue
+        }
+        if (text[i] === '}') {
+          i += 1
+          return found
+        }
+        throw new Error('expected , or }')
+      }
+    }
+    if (ch === '[') {
+      i += 1
+      skipWs()
+      let idx = 0
+      let found = null
+      if (text[i] === ']') {
+        i += 1
+        return null
+      }
+      while (true) {
+        const matchIdx = depth < parts.length && parts[depth] === String(idx)
+        const hit = readValue(matchIdx ? depth + 1 : parts.length + 999)
+        if (matchIdx && hit) found = hit
+        idx += 1
+        skipWs()
+        if (text[i] === ',') {
+          i += 1
+          continue
+        }
+        if (text[i] === ']') {
+          i += 1
+          return found
+        }
+        throw new Error('expected , or ]')
+      }
+    }
+    // primitive (number, true, false, null)
+    const m = /^(?:true|false|null|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)/.exec(text.slice(i))
+    if (!m) throw new Error('unexpected token')
+    i += m[0].length
+    return null
+  }
+  const res = readValue(0)
+  skipWs()
+  if (i !== len) throw new Error('trailing tokens')
+  return res
+}
+
+function readYamlSteps(source) {
+  const yqQuery = `[(.runs.steps, .jobs[].steps) | select(tag == "!!seq") | .[]
+    | select(tag == "!!map")
+    | {"uses": .uses, "line": line, "style": style, "inputStyle": (.with | style),
+       "inputs": [(.with | select(tag == "!!map") | to_entries | .[]
+         | {"name": .key, "line": (.value | line), "column": (.value | column),
+            "kind": (.value | kind), "style": (.value | style),
+            "tag": (.value | tag), "anchor": (.value | anchor),
+            "value": (.value | to_string)})]}]`
+  const res = spawnSync('yq', ['-o=json', '-I=0', yqQuery, '-'], { input: source, encoding: 'utf8' })
+  if (res.status !== 0) return null
+  try {
+    return JSON.parse(res.stdout).map((step) => ({
+      ...step,
+      action: typeof step.uses === 'string' ? step.uses.toLowerCase().split('@')[0].replace(/\/\.$/, '') : ''
+    }))
+  } catch {
+    return null
+  }
+}
+
+function lineOffsets(source) {
+  const lines = source.split('\n')
+  const starts = [0]
+  for (const line of lines) starts.push(starts[starts.length - 1] + line.length + 1)
+  return { lines, starts }
+}
+
+function yamlOffset(lines, starts, line, column) {
+  const text = lines[line - 1] ?? ''
+  const prefix = Array.from(text).slice(0, column - 1).join('')
+  return starts[line - 1] + prefix.length
+}
+
+function isSingleLineYamlScalar(source, start, inp) {
+  if (!inp || inp.kind !== 'scalar') return false
+  if (inp.anchor !== '') return false
+  if (inp.style !== '' && inp.style !== 'single' && inp.style !== 'double') return false
+  if (inp.tag !== '!!str' && inp.tag !== '!!int' && inp.tag !== '!!float') return false
+  if (typeof inp.value !== 'string' || inp.value.includes('\n') || inp.value.includes('\r')) return false
+  if (inp.style === 'single') {
+    if (source[start] !== "'") return false
+    let i = start + 1
+    while (i < source.length) {
+      const ch = source[i]
+      if (ch === '\n' || ch === '\r') return false
+      if (ch === "'") {
+        if (source[i + 1] === "'") {
+          i += 2
+          continue
+        }
+        return true
+      }
+      i += 1
+    }
+    return false
+  }
+  if (inp.style === 'double') {
+    if (source[start] !== '"') return false
+    let i = start + 1
+    while (i < source.length) {
+      const ch = source[i]
+      if (ch === '\n' || ch === '\r') return false
+      if (ch === '\\') {
+        if (source[i + 1] === '\n' || source[i + 1] === '\r' || i + 1 >= source.length) return false
+        i += 2
+        continue
+      }
+      if (ch === '"') return true
+      i += 1
+    }
+    return false
+  }
+  // Plain scalar: confirm no block/alias/tag/quote starter and single physical line matches yq value.
+  if (start >= source.length || /^['"|>|&*!\[\]{},]/.test(source[start])) return false
+  let end = start
+  while (end < source.length && source[end] !== '\n' && source[end] !== '\r') {
+    if (source[end] === '#' && end > start && /[ \t]/.test(source[end - 1])) break
+    end += 1
+  }
+  while (end > start && /[ \t]/.test(source[end - 1])) end -= 1
+  return source.slice(start, end) === inp.value
+}
+
+function findDockerImageRefSpan(lineText) {
+  const m = /^([ \t]*FROM[ \t]+(?:--[^\s]+[ \t]+)*)([^\s#]+)/i.exec(lineText)
+  if (!m) return null
+  return {
+    start: m[1].length,
+    end: m[1].length + m[2].length,
+    value: m[2]
+  }
+}
+
+function readPinOccurrences(source, pin, compare) {
+  if (pin.json_pointer !== undefined) {
+    let parsed
+    try {
+      parsed = JSON.parse(source)
+    } catch {
+      return { recognized: false, occurrences: [] }
+    }
+    const parts = pin.json_pointer.slice(1).split('/').map((s) => s.replace(/~1/g, '/').replace(/~0/g, '~'))
+    let cur = parsed
+    for (const seg of parts) {
+      if (!cur || typeof cur !== 'object' || !Object.prototype.hasOwnProperty.call(cur, seg)) {
+        return { recognized: false, occurrences: [] }
+      }
+      cur = cur[seg]
+    }
+    if (typeof cur !== 'string') return { recognized: false, occurrences: [] }
+    const m = new RegExp(pin.pattern, 'm').exec(cur)
+    if (!m || m[1] === undefined) return { recognized: false, occurrences: [] }
+    const span = findJsonPointerStringSpan(source, pin.json_pointer)
+    if (!span) return { recognized: false, occurrences: [] }
+    return {
+      recognized: true,
+      occurrences: [{ kind: 'json_pointer', captured: m[1], fullValue: cur, span }]
+    }
+  }
+  if (pin.step !== undefined) {
+    const steps = readYamlSteps(source)
+    if (!steps) return { recognized: false, occurrences: [] }
+    const covered = steps.filter((s) => s.action === pin.step.action)
+    if (covered.length === 0) return { recognized: false, occurrences: [] }
+    const { lines, starts } = lineOffsets(source)
+    const wholeMatches = pin.step.pattern_scope === 'value'
+      ? null
+      : [...source.matchAll(new RegExp(pin.pattern, 'gmd'))]
+    const occurrences = []
+    for (const step of covered) {
+      if (step.style === 'flow' || step.inputStyle === 'flow') {
+        return { recognized: false, occurrences: [] }
+      }
+      const inputs = step.inputs.filter((inp) => inp.name === pin.step.input)
+      if (inputs.length !== 1) return { recognized: false, occurrences: [] }
+      const [inp] = inputs
+      const { line, column, value } = inp
+      const start = yamlOffset(lines, starts, line, column)
+      if (!isSingleLineYamlScalar(source, start, inp)) {
+        return { recognized: false, occurrences: [] }
+      }
+      let captures
+      if (pin.step.pattern_scope === 'value') {
+        captures = [...value.matchAll(new RegExp(pin.pattern, 'gm'))].map((m) => ({
+          pinned: m[1]
+        }))
+      } else {
+        const valueStart = /^["']/.test(source[start]) ? start + 1 : start
+        captures = wholeMatches
+          .filter((m) => m.indices?.[1]?.[0] === valueStart)
+          .map((m) => ({ pinned: m[1] }))
+      }
+      const pinned = captures[0]?.pinned
+      const matchesValue = pinned === value ||
+        (compare === 'major' && pinned !== undefined && value.startsWith(pinned) &&
+          /^(?:\.[0-9]+)+$/.test(value.slice(pinned.length)))
+      if (captures.length !== 1 || !matchesValue) {
+        return { recognized: false, occurrences: [] }
+      }
+      occurrences.push({ kind: 'step', captured: pinned, fullValue: value, line, column, start })
+    }
+    return { recognized: true, occurrences }
+  }
+  const matches = [...source.matchAll(new RegExp(pin.pattern, 'gmd'))]
+  if (matches.length === 0) return { recognized: false, occurrences: [] }
+  const occurrences = []
+  for (const m of matches) {
+    if (m[1] === undefined) return { recognized: false, occurrences: [] }
+    const lineStart = source.lastIndexOf('\n', m.index) + 1
+    let lineEnd = source.indexOf('\n', m.index)
+    if (lineEnd === -1) lineEnd = source.length
+    const hasCr = lineEnd > lineStart && source[lineEnd - 1] === '\r'
+    const rawLineEnd = hasCr ? lineEnd - 1 : lineEnd
+    const lineText = source.slice(lineStart, rawLineEnd)
+    let imgSpan = null
+    if (compare === 'ancestor') {
+      imgSpan = findDockerImageRefSpan(lineText)
+      if (!imgSpan) return { recognized: false, occurrences: [] }
+    }
+    occurrences.push({
+      kind: 'text',
+      captured: m[1],
+      fullValue: compare === 'ancestor' ? imgSpan.value : m[1],
+      lineSpan: { start: lineStart, end: rawLineEnd },
+      imgSpan,
+      capSpan: m.indices?.[1] ? { start: m.indices[1][0], end: m.indices[1][1] } : null
+    })
+  }
+  return { recognized: true, occurrences }
+}
+
+function classifyOccurrences(occurrences, compare, minimum, gitDir) {
+  if (!occurrences.length) return { status: 'unrecognized', oldValue: 'unrecognized', perOcc: [] }
+  const statuses = []
+  for (const occ of occurrences) {
+    const s = compareToMinimum(compare, minimum, occ.captured, gitDir, { allowMissingCommit: true })
+    statuses.push(s)
+  }
+  if (statuses.includes('unrecognized')) {
+    return { status: 'unrecognized', oldValue: occurrences[0].fullValue, perOcc: statuses }
+  }
+  if (statuses.includes('below')) {
+    const idx = statuses.indexOf('below')
+    return { status: 'below', oldValue: occurrences[idx].fullValue, perOcc: statuses }
+  }
+  if (statuses.every((s) => s === 'above')) {
+    return { status: 'above', oldValue: occurrences[0].fullValue, perOcc: statuses }
+  }
+  return { status: 'at', oldValue: occurrences[0].fullValue, perOcc: statuses }
+}
+
+function replaceYamlScalarAt(source, start, newValue) {
+  const quote = source[start]
+  if (quote === "'" || quote === '"') {
+    let i = start + 1
+    while (i < source.length) {
+      if (quote === "'") {
+        if (source[i] === "'") {
+          if (source[i + 1] === "'") {
+            i += 2
+            continue
+          }
+          const escaped = newValue.replace(/'/g, "''")
+          return source.slice(0, start + 1) + escaped + source.slice(i)
+        }
+        i += 1
+      } else {
+        if (source[i] === '\\') {
+          i += 2
+          continue
+        }
+        if (source[i] === '"') {
+          const escaped = newValue.replace(/\\/g, '\\\\').replace(/"/g, '\\"')
+          return source.slice(0, start + 1) + escaped + source.slice(i)
+        }
+        i += 1
+      }
+    }
+    fail('toolchain-floors: unterminated quoted YAML scalar')
+  }
+  // Plain unquoted scalar: ends before newline or whitespace followed by `#`.
+  let end = start
+  while (end < source.length && source[end] !== '\n' && source[end] !== '\r') {
+    if (source[end] === '#' && end > start && /[ \t]/.test(source[end - 1])) break
+    end += 1
+  }
+  while (end > start && /[ \t]/.test(source[end - 1])) end -= 1
+  const needsQuotes = /[:#\[\]{},&*!|>'"%@`\s]|^(?:true|false|null|yes|no|on|off|~)$/i.test(newValue)
+  const formatted = needsQuotes ? `'${newValue.replace(/'/g, "''")}'` : newValue
+  return source.slice(0, start) + formatted + source.slice(end)
+}
+
+function applyEditsToFile(source, pin, compare, minimum, newValue, perOcc, occurrences) {
+  const edits = []
+  for (let idx = 0; idx < occurrences.length; idx += 1) {
+    if (perOcc[idx] !== 'below') continue
+    const occ = occurrences[idx]
+    if (occ.kind === 'json_pointer') {
+      edits.push({ start: occ.span.start, end: occ.span.end, replacement: JSON.stringify(newValue) })
+    } else if (occ.kind === 'step') {
+      // Replace one step scalar using helper directly on current text (applied reverse-offset).
+      edits.push({ kind: 'step', start: occ.start, replacement: newValue })
+    } else if (compare === 'ancestor') {
+      if (!occ.imgSpan) fail(`toolchain-floors: cannot locate Dockerfile image reference in ${pin.path}`)
+      edits.push({
+        start: occ.lineSpan.start + occ.imgSpan.start,
+        end: occ.lineSpan.start + occ.imgSpan.end,
+        replacement: newValue
+      })
+    } else if (occ.capSpan) {
+      edits.push({ start: occ.capSpan.start, end: occ.capSpan.end, replacement: newValue })
+    } else {
+      fail(`toolchain-floors: cannot locate editable span for ${pin.path}`)
+    }
+  }
+  edits.sort((a, b) => b.start - a.start)
+  let updated = source
+  for (const edit of edits) {
+    if (edit.kind === 'step') {
+      updated = replaceYamlScalarAt(updated, edit.start, edit.replacement)
+    } else {
+      updated = updated.slice(0, edit.start) + edit.replacement + updated.slice(edit.end)
+    }
+  }
+  return updated
+}
+
+const utf8Decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
+
+function readUtf8Checked(filePath) {
+  const buf = fs.readFileSync(filePath)
+  try {
+    return { ok: true, buf, text: utf8Decoder.decode(buf) }
+  } catch (err) {
+    return { ok: false, buf, reason: `invalid UTF-8: ${err.message}` }
+  }
+}
+
+function isTrackedByGit(repoRoot, relPath) {
+  return gitIn(repoRoot, ['ls-files', '--error-unmatch', '--', relPath]).status === 0
+}
+
+function isIgnoredByGit(repoRoot, relPath) {
+  return gitIn(repoRoot, ['check-ignore', '-q', '--', relPath]).status === 0
+}
+
+function writeAtomic(filePath, content) {
+  let mode = null
+  try {
+    mode = fs.statSync(filePath).mode & 0o7777
+  } catch (err) {
+    if (err?.code !== 'ENOENT') throw err
+  }
+  const tmp = `${filePath}.${process.pid}.tmp`
+  fs.writeFileSync(tmp, content, 'utf8')
+  if (mode !== null) fs.chmodSync(tmp, mode)
+  fs.renameSync(tmp, filePath)
+}
+
+if (mode === 'discover') {
+  const [templateDir, baselineCommit, targetCommit, answersFile, probeFile, repoRoot, outStateFile] = args
+  const targetRaw = execFileSync('git', ['--no-replace-objects', '-C', templateDir, 'show', `${targetCommit}:toolchain-floors.json`], { encoding: 'utf8' })
+  const targetDecl = validateDeclaration(targetRaw, targetCommit)
+  let baselineDecl = null
+  const hasBase = gitIn(templateDir, ['cat-file', '-e', `${baselineCommit}:toolchain-floors.json`]).status === 0
+  if (hasBase) {
+    const baseRaw = execFileSync('git', ['--no-replace-objects', '-C', templateDir, 'show', `${baselineCommit}:toolchain-floors.json`], { encoding: 'utf8' })
+    baselineDecl = validateDeclaration(baseRaw, baselineCommit)
+  }
+
+  const probeVals = probeFile && probeFile !== 'none' ? JSON.parse(fs.readFileSync(probeFile, 'utf8')) : {}
+  const ansRes = spawnSync('yq', ['-o=json', '-I=0', '.', answersFile], { encoding: 'utf8' })
+  if (ansRes.status !== 0) fail(`toolchain-floors: failed to read ${answersFile}`)
+  const parsedAnswers = JSON.parse(ansRes.stdout)
+  const answers = parsedAnswers && typeof parsedAnswers === 'object' && !Array.isArray(parsedAnswers) ? parsedAnswers : {}
+
+  const baseByTool = new Map((baselineDecl?.floors ?? []).map((f) => [f.tool, f]))
+  const raisedFloors = []
+  const pinResults = []
+  const pinlessResults = []
+
+  for (const floor of targetDecl.floors) {
+    if (floor.when !== undefined) {
+      let gateVal
+      if (Object.prototype.hasOwnProperty.call(answers, floor.when)) {
+        gateVal = answers[floor.when]
+      } else if (Object.prototype.hasOwnProperty.call(probeVals, floor.when)) {
+        gateVal = probeVals[floor.when]
+      } else {
+        fail(`toolchain-floors: unresolved when gate ${floor.when} for ${floor.tool}`)
+      }
+      if (typeof gateVal !== 'boolean') {
+        fail(`toolchain-floors: when gate ${floor.when} must be boolean, got ${JSON.stringify(gateVal)}`)
+      }
+      if (!gateVal) continue
+    }
+
+    const baseFloor = baseByTool.get(floor.tool)
+    let isRaised = false
+    if (!baselineDecl || !baseFloor || baseFloor.compare !== floor.compare) {
+      isRaised = true
+    } else if (floor.compare === 'major') {
+      isRaised = compareMajor(floor.minimum, baseFloor.minimum) > 0
+    } else if (floor.compare === 'version') {
+      isRaised = compareVersions(floor.minimum, baseFloor.minimum) > 0
+    } else if (floor.compare === 'ancestor') {
+      isRaised = checkAncestor(templateDir, baseFloor.minimum, floor.minimum) > 0
+    }
+    if (!isRaised) continue
+
+    raisedFloors.push({
+      tool: floor.tool,
+      minimum: floor.minimum,
+      compare: floor.compare,
+      baseline_minimum: baseFloor ? baseFloor.minimum : 'none',
+      pins: floor.pins
+    })
+
+    if (floor.pins.length === 0) {
+      pinlessResults.push({
+        tool: floor.tool,
+        old_value: baseFloor ? baseFloor.minimum : 'none',
+        new_value: floor.minimum
+      })
+      continue
+    }
+
+    for (const pin of floor.pins) {
+      const trackedAtDiscover = isTrackedByGit(repoRoot, pin.path)
+      const ignoredAtDiscover = isIgnoredByGit(repoRoot, pin.path)
+      const safe = resolveSafeRepoPath(repoRoot, pin.path)
+      if (!safe.exists) {
+        pinResults.push({
+          tool: floor.tool,
+          compare: floor.compare,
+          minimum: floor.minimum,
+          pin,
+          status: 'absent',
+          old_value: 'absent',
+          tracked_at_discover: trackedAtDiscover,
+          ignored_at_discover: ignoredAtDiscover
+        })
+        continue
+      }
+      const utf8 = readUtf8Checked(safe.fullPath)
+      if (!utf8.ok) {
+        pinResults.push({
+          tool: floor.tool,
+          compare: floor.compare,
+          minimum: floor.minimum,
+          pin,
+          status: 'unrecognized',
+          old_value: 'unrecognized',
+          tracked_at_discover: trackedAtDiscover,
+          ignored_at_discover: ignoredAtDiscover
+        })
+        continue
+      }
+      const { recognized, occurrences } = readPinOccurrences(utf8.text, pin, floor.compare)
+      if (!recognized) {
+        pinResults.push({
+          tool: floor.tool,
+          compare: floor.compare,
+          minimum: floor.minimum,
+          pin,
+          status: 'unrecognized',
+          old_value: 'unrecognized',
+          tracked_at_discover: trackedAtDiscover,
+          ignored_at_discover: ignoredAtDiscover
+        })
+        continue
+      }
+      const { status, oldValue, perOcc } = classifyOccurrences(occurrences, floor.compare, floor.minimum, templateDir)
+      pinResults.push({
+        tool: floor.tool,
+        compare: floor.compare,
+        minimum: floor.minimum,
+        pin,
+        status,
+        old_value: oldValue,
+        per_occ: perOcc,
+        occ_values: occurrences.map((o) => o.fullValue),
+        tracked_at_discover: trackedAtDiscover,
+        ignored_at_discover: ignoredAtDiscover
+      })
+    }
+  }
+
+  const stateDoc = {
+    schema_version: 1,
+    status: 'ok',
+    target_commit: targetCommit,
+    baseline_commit: baselineCommit,
+    raised_floors: raisedFloors,
+    pins: pinResults,
+    pinless_floors: pinlessResults
+  }
+  writeAtomic(outStateFile, `${JSON.stringify(stateDoc, null, 2)}\n`)
+  if (raisedFloors.length === 0) {
+    console.log('floors: none')
+  } else {
+    for (const p of pinResults) {
+      console.log(`pin\t${p.tool}\t${p.pin.path}\t${p.status}\t${p.old_value}\t${p.minimum}`)
+    }
+    for (const pl of pinlessResults) {
+      console.log(`pinless\t${pl.tool}\t${pl.old_value}\t${pl.new_value}`)
+    }
+  }
+} else if (mode === 'preflight') {
+  const [stateFile, templateDir, targetCommit, targetDiscoveryDir] = args
+  let state
+  try {
+    state = JSON.parse(fs.readFileSync(stateFile, 'utf8'))
+  } catch (err) {
+    fail(`toolchain-floors: invalid or unreadable floors state ${stateFile}: ${err.message}`)
+  }
+  if (!state || state.schema_version !== 1 || state.target_commit !== targetCommit) {
+    fail(`toolchain-floors: floors state ${stateFile} does not match target commit ${targetCommit}`)
+  }
+  const hasDecl = gitIn(templateDir, ['cat-file', '-e', `${targetCommit}:toolchain-floors.json`]).status === 0
+  if (!hasDecl) {
+    if (state.status !== 'unknown') {
+      fail(`toolchain-floors: target commit ${targetCommit} has no declaration but state status is ${state.status}`)
+    }
+    process.exit(0)
+  }
+  const declRaw = execFileSync('git', ['--no-replace-objects', '-C', templateDir, 'show', `${targetCommit}:toolchain-floors.json`], { encoding: 'utf8' })
+  validateDeclaration(declRaw, targetCommit)
+  if (state.status !== 'ok' || !Array.isArray(state.pins)) {
+    fail(`toolchain-floors: floors state ${stateFile} is incomplete for target commit ${targetCommit}`)
+  }
+  if (!targetDiscoveryDir || !fs.existsSync(path.join(targetDiscoveryDir, '.copier-answers.yml'))) {
+    fail('toolchain-floors: converged target discovery render is missing')
+  }
+} else if (mode === 'apply' || mode === 'preview') {
+  const [stateFile, templateDir, targetDiscoveryDir, repoRoot, outAppliedFile] = args
+  const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'))
+  if (state.status === 'unknown') {
+    if (mode === 'preview') {
+      console.log('floors: unknown (no declaration)')
+    } else {
+      writeAtomic(outAppliedFile, `${JSON.stringify({
+        schema_version: 1,
+        status: 'unknown',
+        reason: 'no declaration',
+        target_commit: state.target_commit,
+        baseline_commit: state.baseline_commit,
+        raised_pins: [],
+        unverified_pins: [],
+        pinless_floors: []
+      }, null, 2)}\n`)
+    }
+    process.exit(0)
+  }
+
+  const conflictMarkerRe = /^(?:<{7}|>{7})(?:[ \t]|(?=\r?$))/m
+  const hasPinFileConflict = (relPath, rawBuf) => {
+    const unmerged = gitIn(repoRoot, ['diff', '--name-only', '--diff-filter=U', '--', relPath])
+    if (unmerged.status === 0 && unmerged.stdout.trim() !== '') return true
+    if (fs.existsSync(path.join(repoRoot, `${relPath}.rej`))) return true
+    if (rawBuf !== null && conflictMarkerRe.test(rawBuf.toString('latin1'))) return true
+    return false
+  }
+
+  const raisedPins = []
+  const unverifiedPins = []
+  const recordUnverified = (tool, pinPath, currentVal, minimumVal, reason) => {
+    if (mode === 'preview') {
+      console.log(`unverified floor pin: ${tool} ${pinPath} (${currentVal}) — ${reason}`)
+    } else {
+      unverifiedPins.push({
+        tool,
+        path: pinPath,
+        current_value: currentVal,
+        floor: minimumVal,
+        reason
+      })
+    }
+  }
+
+  for (const entry of state.pins) {
+    const { tool, compare, minimum, pin, old_value: oldValue } = entry
+    const safe = resolveSafeRepoPath(repoRoot, pin.path)
+    const rawBuf = safe.exists ? fs.readFileSync(safe.fullPath) : null
+
+    if (hasPinFileConflict(pin.path, rawBuf)) {
+      recordUnverified(tool, pin.path, oldValue, minimum, 'pin file has unresolved merge conflicts; raise it by hand')
+      continue
+    }
+
+    if (entry.status !== 'below') {
+      if (!safe.exists) {
+        if (entry.status !== 'absent') {
+          recordUnverified(tool, pin.path, 'absent', minimum, 'pin file no longer exists after update')
+        }
+        continue
+      }
+      const utf8 = readUtf8Checked(safe.fullPath)
+      if (!utf8.ok) {
+        recordUnverified(tool, pin.path, 'unrecognized', minimum, 'pin file is not valid UTF-8')
+        continue
+      }
+      const parsed = readPinOccurrences(utf8.text, pin, compare)
+      const current = parsed.recognized
+        ? classifyOccurrences(parsed.occurrences, compare, minimum, templateDir)
+        : { status: 'unrecognized', oldValue: 'unrecognized', perOcc: [] }
+      if (!parsed.recognized || current.status === 'unrecognized') {
+        recordUnverified(tool, pin.path, parsed.recognized ? current.oldValue : 'unrecognized', minimum, 'unrecognized pin format')
+      } else if (current.status === 'below') {
+        recordUnverified(tool, pin.path, current.oldValue, minimum, `pin was ${entry.status} at discover and is now below floor ${minimum}; raise it by hand`)
+      }
+      continue
+    }
+
+    if (!safe.exists) {
+      recordUnverified(tool, pin.path, oldValue, minimum, 'pin file no longer exists after update')
+      continue
+    }
+
+    const utf8 = readUtf8Checked(safe.fullPath)
+    if (!utf8.ok) {
+      recordUnverified(tool, pin.path, oldValue, minimum, 'pin file is not valid UTF-8')
+      continue
+    }
+
+    const parsed = readPinOccurrences(utf8.text, pin, compare)
+    const current = parsed.recognized
+      ? classifyOccurrences(parsed.occurrences, compare, minimum, templateDir)
+      : { status: 'unrecognized', oldValue: 'unrecognized', perOcc: [] }
+
+    // Pre-update git state determines rollback coverage: if a consumer-owned pin
+    // file was untracked and ignored at discover, rollback (which restores tracked
+    // paths and .gitignore, and only restores pre-existing ignored managed paths)
+    // cannot restore edits to it even if the template update removes its .gitignore
+    // rule; tracked pin files remain restorable by git and stay editable.
+    const untrackedIgnoredAtDiscover = entry.ignored_at_discover === true && entry.tracked_at_discover === false
+    if (untrackedIgnoredAtDiscover || isIgnoredByGit(repoRoot, pin.path)) {
+      const observedVal = parsed.recognized ? current.oldValue : 'unrecognized'
+      const ignoreReason = untrackedIgnoredAtDiscover
+        ? 'file was untracked and ignored by git at discover (cannot be restored by rollback)'
+        : 'file is ignored by git (cannot be restored by rollback)'
+      recordUnverified(tool, pin.path, observedVal, minimum, ignoreReason)
+      continue
+    }
+
+    if (!parsed.recognized || current.status === 'unrecognized') {
+      recordUnverified(tool, pin.path, parsed.recognized ? current.oldValue : 'unrecognized', minimum, 'unrecognized pin format')
+      continue
+    }
+
+    if (!Array.isArray(entry.per_occ) || !Array.isArray(entry.occ_values) ||
+        entry.per_occ.length !== parsed.occurrences.length ||
+        entry.occ_values.length !== parsed.occurrences.length) {
+      recordUnverified(tool, pin.path, current.oldValue, minimum, 'pin occurrence count changed after discover; raise it by hand')
+      continue
+    }
+
+    const discoverBelowIndices = entry.per_occ
+      .map((s, i) => (s === 'below' ? i : -1))
+      .filter((i) => i >= 0)
+    if (discoverBelowIndices.length === 0) {
+      fail(`toolchain-floors: inconsistent discover state for below pin ${tool} ${pin.path}`)
+    }
+    if (parsed.occurrences.some((_, i) => entry.per_occ[i] !== 'below' && current.perOcc[i] === 'below')) {
+      recordUnverified(tool, pin.path, current.oldValue, minimum, 'pin occurrences changed after discover; raise by hand')
+      continue
+    }
+    const discoverOldDisplay = [...new Set(discoverBelowIndices.map((i) => entry.occ_values[i]))].join(', ')
+
+    if (current.status === 'at' || current.status === 'above') {
+      const finalNewDisplay = [...new Set(discoverBelowIndices.map((i) => parsed.occurrences[i].fullValue))].join(', ')
+      if (mode === 'preview') {
+        console.log(`floor already satisfied by template update: ${tool} ${pin.path} (${discoverOldDisplay} -> ${finalNewDisplay})`)
+      } else {
+        raisedPins.push({ tool, path: pin.path, old_value: discoverOldDisplay, new_value: finalNewDisplay })
+      }
+      continue
+    }
+
+    if (pin.json_pointer !== undefined && !(pin.json_pointer === '/packageManager' && compare === 'major')) {
+      recordUnverified(tool, pin.path, current.oldValue, minimum, `json_pointer writes are restricted to /packageManager with compare=major (${pin.json_pointer})`)
+      continue
+    }
+
+    // Still below floor after Copier update — determine target value.
+    let targetValue = null
+    if (pin.template_path !== null) {
+      const renderSafe = resolveSafeRepoPath(targetDiscoveryDir, pin.path)
+      if (renderSafe.exists) {
+        const renderUtf8 = readUtf8Checked(renderSafe.fullPath)
+        if (!renderUtf8.ok) {
+          fail(`toolchain-floors: target discovery render for ${tool} ${pin.path} is not valid UTF-8`)
+        }
+        const renderParsed = readPinOccurrences(renderUtf8.text, pin, compare)
+        if (renderParsed.recognized && renderParsed.occurrences.length > 0) {
+          const vals = [...new Set(renderParsed.occurrences.map((o) => o.fullValue))]
+          if (vals.length > 1) {
+            fail(`toolchain-floors: target discovery render holds different values for ${tool} ${pin.path}: ${vals.join(', ')}`)
+          }
+          const renderCheck = classifyOccurrences(renderParsed.occurrences, compare, minimum, templateDir)
+          if (renderCheck.status !== 'at' && renderCheck.status !== 'above') {
+            fail(`toolchain-floors: target discovery render for ${tool} ${pin.path} (${vals[0]}) is below floor ${minimum}`)
+          }
+          targetValue = vals[0]
+        }
+      }
+      if (targetValue === null) {
+        if (compare === 'ancestor') {
+          fail(`toolchain-floors: cannot resolve ancestor floor pin ${tool} at ${pin.path} without a rendered template pin`)
+        }
+        targetValue = minimum
+      }
+    } else {
+      if (pin.json_pointer === '/packageManager' && compare === 'major') {
+        targetValue = `pnpm@${minimum}.0.0`
+      } else if (compare === 'major' || compare === 'version') {
+        targetValue = minimum
+      } else {
+        fail(`toolchain-floors: cannot apply consumer-owned ancestor pin ${tool} at ${pin.path}`)
+      }
+    }
+
+    if (mode === 'preview') {
+      console.log(`would raise floor: ${tool} ${pin.path} (${discoverOldDisplay} -> ${targetValue})`)
+      continue
+    }
+
+    const writePerOcc = parsed.occurrences.map((_, i) => (
+      entry.per_occ[i] === 'below' && current.perOcc[i] === 'below' ? 'below' : 'at'
+    ))
+    const nextContent = applyEditsToFile(utf8.text, pin, compare, minimum, targetValue, writePerOcc, parsed.occurrences)
+    writeAtomic(safe.fullPath, nextContent)
+
+    // Verify every write using the exact same selector.
+    const verifiedUtf8 = readUtf8Checked(safe.fullPath)
+    if (!verifiedUtf8.ok) {
+      fail(`toolchain-floors: post-write verification failed for ${tool} ${pin.path}: non-UTF-8 after write`)
+    }
+    const verifiedParsed = readPinOccurrences(verifiedUtf8.text, pin, compare)
+    if (!verifiedParsed.recognized) {
+      fail(`toolchain-floors: post-write verification failed for ${tool} ${pin.path}: unrecognized after write`)
+    }
+    const verifiedStatus = classifyOccurrences(verifiedParsed.occurrences, compare, minimum, templateDir)
+    if (verifiedStatus.status !== 'at' && verifiedStatus.status !== 'above') {
+      fail(`toolchain-floors: post-write verification failed for ${tool} ${pin.path}: status ${verifiedStatus.status} after write`)
+    }
+    const currentBelowIndices = current.perOcc
+      .map((s, i) => (s === 'below' ? i : -1))
+      .filter((i) => i >= 0)
+    if (verifiedParsed.occurrences.length !== parsed.occurrences.length ||
+        currentBelowIndices.some((i) => verifiedStatus.perOcc[i] !== 'at' && verifiedStatus.perOcc[i] !== 'above') ||
+        discoverBelowIndices.some((i) => verifiedStatus.perOcc[i] !== 'at' && verifiedStatus.perOcc[i] !== 'above')) {
+      fail(`toolchain-floors: post-write verification failed for ${tool} ${pin.path}: occurrence mismatch after write`)
+    }
+    const finalNewDisplay = [...new Set(discoverBelowIndices.map((i) => verifiedParsed.occurrences[i].fullValue))].join(', ')
+    raisedPins.push({
+      tool,
+      path: pin.path,
+      old_value: discoverOldDisplay,
+      new_value: finalNewDisplay
+    })
+  }
+
+  if (mode === 'apply') {
+    writeAtomic(outAppliedFile, `${JSON.stringify({
+      schema_version: 1,
+      status: 'ok',
+      target_commit: state.target_commit,
+      baseline_commit: state.baseline_commit,
+      raised_pins: raisedPins,
+      unverified_pins: unverifiedPins,
+      pinless_floors: state.pinless_floors ?? []
+    }, null, 2)}\n`)
+  }
+} else {
+  fail(`toolchain-floors: unknown internal mode ${mode}`)
+}
+NODE
+}
+
+guarded_update_discover_floors() {
+    local floors_state="$GUARDED_STATE/toolchain-floors.json"
+    if ! git --no-replace-objects -C "$GUARDED_TEMPLATE" cat-file -e \
+        "$HARMON_INIT_COMMIT:toolchain-floors.json" 2>/dev/null; then
+        printf '{\n  "schema_version": 1,\n  "status": "unknown",\n  "reason": "no declaration",\n  "target_commit": "%s",\n  "baseline_commit": "%s",\n  "raised_floors": [],\n  "pins": [],\n  "pinless_floors": []\n}\n' \
+            "$HARMON_INIT_COMMIT" "$RECORDED_COMMIT" >"$floors_state" ||
+            {
+                echo "toolchain-floors: failed to write unknown-declaration state" >&2
+                return 1
+            }
+        echo "floors: unknown (no declaration)"
+        return 0
+    fi
+    command -v node >/dev/null 2>&1 ||
+        {
+            echo "toolchain-floors: node is required when target ships toolchain-floors.json" >&2
+            return 1
+        }
+    local target_copier probe_keys probe_out
+    target_copier="$(mktemp "$GUARDED_STATE/floors-copier.XXXXXX")" || return 1
+    git --no-replace-objects -C "$GUARDED_TEMPLATE" show "$HARMON_INIT_COMMIT:copier.yml" \
+        >"$target_copier" || {
+        rm -f "$target_copier"
+        echo "toolchain-floors: failed to read target copier.yml" >&2
+        return 1
+    }
+    probe_keys="$(
+        node --input-type=module - "$GUARDED_TEMPLATE" "$HARMON_INIT_COMMIT" "$TARGET_DISCOVERY/.copier-answers.yml" <<'NODE'
+import { execFileSync, spawnSync } from 'node:child_process'
+import fs from 'node:fs'
+
+const [tpl, commit, answersPath] = process.argv.slice(2)
+const raw = execFileSync('git', ['--no-replace-objects', '-C', tpl, 'show', `${commit}:toolchain-floors.json`], { encoding: 'utf8' })
+let decl
+try {
+  decl = JSON.parse(raw)
+} catch {
+  console.log('[]')
+  process.exit(0)
+}
+const yqRes = spawnSync('yq', ['-o=json', '-I=0', '.', answersPath], { encoding: 'utf8' })
+if (yqRes.status !== 0) process.exit(1)
+const ans = JSON.parse(yqRes.stdout)
+const keys = []
+if ((decl?.schema_version === 1 || decl?.schema_version === 2) && Array.isArray(decl?.floors)) {
+  for (const f of decl.floors) {
+    if (typeof f?.when === 'string' && f.when && !Object.prototype.hasOwnProperty.call(ans, f.when)) {
+      if (!keys.includes(f.when)) keys.push(f.when)
+    }
+  }
+}
+console.log(JSON.stringify(keys))
+NODE
+    )" || {
+        rm -f "$target_copier"
+        return 1
+    }
+    probe_out="none"
+    if [ "$probe_keys" != "[]" ]; then
+        probe_out="$(mktemp "$GUARDED_STATE/floors-when.XXXXXX")" || {
+            rm -f "$target_copier"
+            return 1
+        }
+        if ! guarded_update_probe_when_answers "$target_copier" "$probe_keys" "$probe_out"; then
+            rm -f "$target_copier" "$probe_out"
+            return 1
+        fi
+    fi
+    if ! guarded_update_floors_node discover \
+        "$GUARDED_TEMPLATE" "$RECORDED_COMMIT" "$HARMON_INIT_COMMIT" \
+        "$TARGET_DISCOVERY/.copier-answers.yml" "$probe_out" "$(pwd -P)" "$floors_state"; then
+        rm -f "$target_copier"
+        [ "$probe_out" = none ] || rm -f "$probe_out"
+        return 1
+    fi
+    rm -f "$target_copier"
+    [ "$probe_out" = none ] || rm -f "$probe_out"
+}
+
+guarded_update_check_floors_prereqs() {
+    local floors_state="$GUARDED_STATE/toolchain-floors.json"
+    test -f "$floors_state" && test -r "$floors_state" ||
+        {
+            echo "toolchain-floors: missing or unreadable floors state $floors_state" >&2
+            return 1
+        }
+    if git --no-replace-objects -C "$GUARDED_TEMPLATE" cat-file -e \
+        "$HARMON_INIT_COMMIT:toolchain-floors.json" 2>/dev/null; then
+        command -v node >/dev/null 2>&1 ||
+            {
+                echo "toolchain-floors: node is required to apply toolchain floors" >&2
+                return 1
+            }
+        test -d "${TARGET_DISCOVERY:-}" && test -f "${TARGET_DISCOVERY}/.copier-answers.yml" ||
+            {
+                echo "toolchain-floors: converged target discovery render is missing" >&2
+                return 1
+            }
+        guarded_update_floors_node preflight \
+            "$floors_state" "$GUARDED_TEMPLATE" "$HARMON_INIT_COMMIT" "$TARGET_DISCOVERY" ||
+            return 1
+    else
+        grep -q '"status": "unknown"' "$floors_state" ||
+            {
+                echo "toolchain-floors: floors state $floors_state is unreadable or inconsistent with target commit" >&2
+                return 1
+            }
+    fi
+}
+
+guarded_update_apply_floors() {
+    local mode="$1"
+    local floors_state="$GUARDED_STATE/toolchain-floors.json"
+    local applied_state="$GUARDED_STATE/toolchain-floors-applied.json"
+    test -f "$floors_state" || return 0
+    if grep -q '"status": "unknown"' "$floors_state"; then
+        if [ "$mode" = apply ]; then
+            cp "$floors_state" "$applied_state" || return 1
+        else
+            echo "floors: unknown (no declaration)"
+        fi
+        return 0
+    fi
+    command -v node >/dev/null 2>&1 ||
+        {
+            echo "toolchain-floors: node is required to apply toolchain floors" >&2
+            return 1
+        }
+    test -d "${TARGET_DISCOVERY:-}" ||
+        {
+            echo "toolchain-floors: converged target discovery render is missing" >&2
+            return 1
+        }
+    guarded_update_floors_node "$mode" \
+        "$floors_state" "$GUARDED_TEMPLATE" "$TARGET_DISCOVERY" "$(pwd -P)" "$applied_state"
+}
+
 guarded_update_discover() {
     guarded_update_load_frozen || exit 1
+    test ! -e "$GUARDED_STATE/apply-phase" ||
+        {
+            echo "apply already started; discover cannot overwrite frozen floors state after apply" >&2
+            exit 1
+        }
     # The render path is recorded only when this run converges; a run that stops
     # must not leave an earlier run's render for load to restore.
     rm -f "$GUARDED_STATE/target-discovery-path" ||
@@ -1090,6 +2357,7 @@ guarded_update_discover() {
         exit 1
         ;;
     esac
+    guarded_update_discover_floors || exit 1
     printf '%s\n' "$TARGET_DISCOVERY" >"$GUARDED_STATE/target-discovery-path" ||
         {
             echo "failed to record the converged target render" >&2
@@ -1220,6 +2488,18 @@ guarded_update_rehearse() {
         test -n "$NONADOPT_BRANCH" ||
             {
                 echo "detached HEAD: the guarded update needs a branch to key its report to" >&2
+                exit 1
+            }
+        GUARDED_STALE_FLOORS="$(
+            git rev-parse --path-format=absolute \
+                --git-path "guarded-update-floors/$NONADOPT_BRANCH"
+        )" || {
+            echo "failed to resolve guarded-update-floors for this branch" >&2
+            exit 1
+        }
+        rm -f -- "$GUARDED_STALE_FLOORS" ||
+            {
+                echo "failed to clear the stale guarded-update-floors entry" >&2
                 exit 1
             }
         for NONADOPT_STALE_KEY in guarded-update-nonadoption guarded-update-reconciled; do
@@ -2073,6 +3353,7 @@ guarded_update_preview() {
     run_guarded_copier update --trust --defaults --pretend \
         --vcs-ref="$HARMON_INIT_COMMIT" \
         --data-file="$REVIEWED_DATA"
+    guarded_update_apply_floors preview
 }
 
 write_guarded_phase() {
@@ -2093,8 +3374,8 @@ write_guarded_phase() {
     return 1
 }
 
-# The real update: every frozen binding rechecked, then the write-ahead
-# applying phase, then Copier.
+# The real update: every frozen binding rechecked, floor prerequisites checked,
+# then the write-ahead applying phase, Copier, and non-conflicting floors.
 guarded_update_apply() {
     guarded_update_load || exit 1
     test "$(cat "$GUARDED_STATE/start-head")" = "$(git rev-parse HEAD)" &&
@@ -2149,6 +3430,7 @@ guarded_update_apply() {
             echo "resolved answers were never confirmed; do not run Copier" >&2
             exit 1
         }
+    guarded_update_check_floors_prereqs || exit 1
     write_guarded_phase applying ||
         {
             echo "Copier was not started" >&2
@@ -2157,6 +3439,11 @@ guarded_update_apply() {
     if run_guarded_copier update --trust --defaults \
         --vcs-ref="$HARMON_INIT_COMMIT" \
         --data-file="$REVIEWED_DATA"; then
+        guarded_update_apply_floors apply ||
+            {
+                echo "toolchain floor application failed; preserve the applying phase and use the rollback path" >&2
+                exit 1
+            }
         write_guarded_phase applied ||
             {
                 echo "Copier returned success but phase recording failed; validate the applied state" >&2
@@ -2381,6 +3668,10 @@ guarded_update_promote() {
         exit 1
         ;;
     esac
+    if test -f "$GUARDED_STATE/toolchain-floors.json" && ! test -f "$GUARDED_STATE/toolchain-floors-applied.json"; then
+        echo "toolchain floors were discovered without an applied report; use rollback and re-run guarded update" >&2
+        exit 1
+    fi
     test -z "$(git diff --name-only --diff-filter=U)" ||
         {
             echo "resolve every Copier merge conflict before promotion" >&2
@@ -2454,6 +3745,29 @@ guarded_update_promote() {
                 echo "failed to stage promoted canonical answers" >&2
                 exit 1
             }
+        if test -f "$GUARDED_STATE/toolchain-floors-applied.json"; then
+            GUARDED_FLOORS_BRANCH="$(git branch --show-current)"
+            test -n "$GUARDED_FLOORS_BRANCH" ||
+                {
+                    echo "detached HEAD: no branch to key the toolchain floors report to" >&2
+                    exit 1
+                }
+            GUARDED_FLOORS_FILE="$(
+                git rev-parse --path-format=absolute \
+                    --git-path "guarded-update-floors/$GUARDED_FLOORS_BRANCH"
+            )" ||
+                {
+                    echo "failed to resolve the toolchain floors report path" >&2
+                    exit 1
+                }
+            mkdir -p "$(dirname "$GUARDED_FLOORS_FILE")" &&
+                cp "$GUARDED_STATE/toolchain-floors-applied.json" "$GUARDED_FLOORS_FILE.$$.tmp" &&
+                mv "$GUARDED_FLOORS_FILE.$$.tmp" "$GUARDED_FLOORS_FILE" ||
+                {
+                    echo "failed to persist the toolchain floors report" >&2
+                    exit 1
+                }
+        fi
         test "$GUARDED_STATE" = .copier-guarded-update &&
             test -d "$GUARDED_STATE" &&
             test ! -L "$GUARDED_STATE" &&
