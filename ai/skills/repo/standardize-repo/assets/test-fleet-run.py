@@ -97,7 +97,10 @@ if tail.endswith('/sub_issues'):
  if method=='GET':
   s['link_reads']=s.get('link_reads',0)+1
   if s.get('concurrent_child') and s['link_reads']==2: s.setdefault('links',[]).append(dict(id=9999))
-  finish([s.get('links',[])])
+  children=s.get('links',[])
+  if s.get('lag_links'): children=[child for child in children if child['id']!=1012]
+  if s.get('hide_verification_links') and s['link_reads']==2: children=[]
+  finish([children])
  data=json.load(sys.stdin)
  if s.get('link_error'):
   print('HTTP '+str(s['link_error'])+' '+s.get('link_message','linking refused'),file=sys.stderr); sys.exit(1)
@@ -134,22 +137,10 @@ if name=='check-issue-metadata.sh':
   print('label is proposed more than once',file=sys.stderr); sys.exit(1)
 if name=='triage-apply.sh':
  print('--execute requires TRIAGE_EXECUTE=1',file=sys.stderr); sys.exit(2)
-if name=='triage-scan.sh':
- s=json.loads(Path(os.environ['FAKE_STORE']).read_text()); repo=a[a.index('--repo')+1]; rows=[]
- complete=s.get('scan_complete',False); org=repo in s.get('organizations',[])
- for i in s['issues'].get(repo,{}).values():
-  if s.get('scan_omit')==i['number']: continue
-  cls={k:dict(state='set' if complete or not org else 'unset',value='medium' if k=='impact' else 'low' if k=='risk' else 's') for k in ('impact','risk','complexity')}
-  if s.get('scan_unknown'): cls['risk']['state']='unknown'
-  cls.update(storage='field' if org else 'label',tier=['economy'] if complete else [],tier_pinned=False)
-  rows.append(dict(number=i['number'],labels=i['labels'],axis_state={k:'ok' for k in ('area','layer','domain')},
-                   required_missing=['impact','risk','complexity'] if org and not complete else [],
-                   classification=cls,native_type_state='set' if org else 'n/a',native_type=s.get('native_type','Task') if org else None,
-                   flags=[] if complete else ['tier-missing']))
- print(json.dumps(dict(repo=repo,owner_type='Organization' if org else 'User',open=rows)))
+
 ''')
         for skill, names in {'track-work': ['check-issue-metadata.sh', 'verify-issue-receipt.sh'],
-                             'triage': ['triage-apply.sh', 'triage-scan.sh']}.items():
+                             'triage': ['triage-apply.sh']}.items():
             for name in names:
                 path = self.skills / skill / 'assets' / name
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -168,7 +159,7 @@ if name=='triage-scan.sh':
 
     def publish(self):
         plan = self.plan()
-        return self.run.publish(plan, self.root / 'output', self.skills, self.run.digest(plan), self.metadata)
+        return self.run.publish(plan, self.root / 'output', self.skills, self.run.digest(plan))
 
     def state(self, **updates):
         state = json.loads(self.store.read_text())
@@ -275,7 +266,7 @@ if name=='triage-scan.sh':
 
     def test_handoff_uses_existing_orchestrator(self):
         result = self.publish()
-        self.assertTrue(result['profile'] == 'standardize-repo' and result['input']['kind'] == 'epic'
+        self.assertTrue(result['profile'] == 'standardize-repo' and result['input']['kind'] == 'list'
                         and result['issues'] == ['tools/kit#11', 'orchard/web#12'])
 
     def test_inventory_cli(self):
@@ -379,9 +370,6 @@ if name=='triage-scan.sh':
         self.state(canonical_case=True)
         self.assertEqual(len(self.publish()['issues']), 2)
 
-    def test_final_child_read_controls_handoff(self):
-        self.state(concurrent_child=True)
-        self.assertEqual(self.publish()['input']['kind'], 'list')
 
     def test_home_tracking_is_not_umbrella(self):
         self.inventory['repositories'].append(dict(owner='fleet',repo='home',managed=True,
@@ -469,34 +457,6 @@ console.log(JSON.stringify(await resolveSlateInput({repo:'fleet/home',issues:raw
                 self.plan()
             path.write_text(original)
 
-    def status(self):
-        return self.run.classification_status(self.plan(),self.root/'output',self.skills,self.metadata)
-
-    def test_personal_tier_pending_until_status(self):
-        result = self.publish()
-        self.assertFalse(result['dispatch_ready'])
-        self.assertFalse(self.status()['dispatch_ready'])
-        self.state(scan_complete=True)
-        self.assertTrue(self.status()['dispatch_ready'])
-
-    def test_org_fields_pending_until_status(self):
-        self.metadata['orchard/web'].update(owner_type='organization',issue_type='Task')
-        self.state(organizations=['orchard/web'])
-        self.publish()
-        self.assertFalse(self.status()['dispatch_ready'])
-        self.state(scan_complete=True)
-        self.assertTrue(self.status()['dispatch_ready'])
-
-    def test_status_missing_row_refuses(self):
-        self.publish()
-        self.state(scan_omit=11)
-        with self.assertRaisesRegex(ValueError,'missing.*11|11.*missing'):
-            self.status()
-
-    def test_status_unknown_rating_not_ready(self):
-        self.publish()
-        self.state(scan_complete=True,scan_unknown=True)
-        self.assertFalse(self.status()['dispatch_ready'])
 
     def test_publish_never_calls_triage_or_changes_gate_environment(self):
         before = {k:os.environ.get(k) for k in ['TRIAGE_EXECUTE','TRIAGE_REPO']}
@@ -506,7 +466,7 @@ console.log(JSON.stringify(await resolveSlateInput({repo:'fleet/home',issues:raw
 
     def test_commands_are_one_shell_quoted_line_per_repository(self):
         result = self.publish()
-        self.assertTrue(len(result['classification_commands']) == 3
+        self.assertTrue(len(result['classification_commands']) == 2
                         and all(isinstance(line,str) and '\n' not in line and 'triage -- --execute' in line
                                 for line in result['classification_commands']))
 
@@ -514,18 +474,6 @@ console.log(JSON.stringify(await resolveSlateInput({repo:'fleet/home',issues:raw
         result = self.cli('plan')
         self.assertEqual(json.loads(result.stdout)['plan_digest'],self.run.digest(self.plan()))
 
-    def test_status_cli_refuses_missing_row(self):
-        self.cli('plan')
-        self.cli('publish')
-        self.state(scan_omit=11)
-        result = self.cli('status')
-        self.assertTrue(result.returncode != 0 and '11' in result.stderr)
-
-    def test_status_wrong_native_type_pending(self):
-        self.metadata['orchard/web'].update(owner_type='organization',issue_type='Task')
-        self.state(organizations=['orchard/web'],scan_complete=True,native_type='Bug')
-        self.publish()
-        self.assertFalse(self.status()['dispatch_ready'])
 
     def test_approval_for_other_plan_refused(self):
         plan = self.plan()
@@ -538,7 +486,7 @@ console.log(JSON.stringify(await resolveSlateInput({repo:'fleet/home',issues:raw
         self.cli('plan')
         result = self.cli('publish')
         commands = [line for line in result.stderr.splitlines() if line.startswith('task ')]
-        self.assertEqual(len(commands),3,result.stderr)
+        self.assertEqual(len(commands),2,result.stderr)
 
     def test_missing_epic_metadata_refused(self):
         del self.metadata['epic']
@@ -550,23 +498,73 @@ console.log(JSON.stringify(await resolveSlateInput({repo:'fleet/home',issues:raw
         with self.assertRaisesRegex(ValueError,'tracking metadata'):
             self.plan()
 
-    def test_status_other_run_state_refused(self):
-        self.publish()
-        path = self.root/'output'/'run-state.json'
-        state = json.loads(path.read_text()); state['key'] = 'another-run'
-        path.write_text(json.dumps(state))
-        with self.assertRaisesRegex(ValueError,'another plan'):
-            self.status()
 
-    def test_failed_status_invalidates_old_ready_handoff(self):
-        self.publish()
-        self.state(scan_complete=True)
-        self.assertTrue(self.status()['dispatch_ready'])
-        self.state(scan_omit=11)
-        with self.assertRaisesRegex(ValueError,'missing'):
-            self.status()
+    def test_late_epic_child_cannot_enter_explicit_handoff(self):
+        result = self.publish()
+        state = self.state()
+        state['links'].append(dict(id=4242))
+        self.store.write_text(json.dumps(state))
         handoff = json.loads((self.root/'output'/'handoff.json').read_text())
-        self.assertFalse(handoff['dispatch_ready'])
+        self.assertEqual(handoff['input'],dict(kind='list',urls=[
+            f'https://github.com/{ref.replace("#","/issues/")}' for ref in result['issues']]))
+
+    def test_lagging_link_read_preserves_journal_and_never_reattaches(self):
+        self.publish()
+        self.state(lag_links=True)
+        with self.assertRaisesRegex(ValueError,'saved sub-issue link'):
+            self.publish()
+        state = json.loads((self.root/'output'/'run-state.json').read_text())
+        self.assertEqual(state['links'],[1011,1012])
+        self.assertEqual(self.state()['attaches'],2)
+        self.state(lag_links=False)
+        self.publish()
+        self.assertEqual(self.state()['attaches'],2)
+
+    def test_narrowed_commands_use_only_approved_targets(self):
+        self.publish()
+        state = self.state()
+        state['issues']['tools/kit']['11']['state'] = 'closed'
+        self.store.write_text(json.dumps(state))
+        for entry in self.decisions['releases']['v3']:
+            payload = json.loads(entry['ruling'])
+            if payload['key']=='scope':
+                payload['answer'] = {'kind':'wave','wave':4}
+                entry['ruling'] = json.dumps(payload)
+        del self.metadata['tools/kit']
+        result = self.publish()
+        self.assertEqual(len(result['classification_commands']),1)
+        self.assertIn('#12:',result['classification_commands'][0])
+        self.assertNotIn('#11:',result['classification_commands'][0])
+
+    def test_failed_publish_leaves_no_handoff_file(self):
+        self.publish()
+        state = self.state()
+        issue = state['issues']['orchard/web']['12']
+        issue['body'] = issue['body'].replace('Release: v3','Release: v4')
+        self.store.write_text(json.dumps(state))
+        with self.assertRaisesRegex(ValueError,'release'):
+            self.publish()
+        self.assertFalse((self.root/'output'/'handoff.json').exists())
+
+    def test_handoff_is_informational_only(self):
+        result = self.publish()
+        self.assertFalse(result['dispatch_ready'])
+        self.assertEqual(result['classification_notice'],
+            "classification is completed and verified by the operator's supervised steps; this tool does not verify it")
+        state = json.loads((self.root/'output'/'run-state.json').read_text())
+        self.assertTrue(all('classification' not in issue for issue in state['issues'].values()))
+
+    def test_user_reply_approval_and_named_repository_routing(self):
+        for file in [ASSETS.parent/'SKILL.md',ASSETS.parent/'references'/'fleet-run.md']:
+            text = file.read_text()
+            self.assertTrue("user's reply" in text,file.name)
+            self.assertTrue('names one repository' in text,file.name)
+
+    def test_attached_links_must_be_verified(self):
+        self.state(hide_verification_links=True)
+        with self.assertRaisesRegex(ValueError,'sub-issue links not verified'):
+            self.publish()
+        self.assertFalse((self.root/'output'/'handoff.json').exists())
 
     def test_routing(self):
         text = (ASSETS.parent / 'SKILL.md').read_text()

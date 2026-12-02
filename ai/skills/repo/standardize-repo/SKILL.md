@@ -7,7 +7,8 @@ description: >-
   "adopt the template", "bring this repo up to my standards", "standardize this repo",
   or "audit this repo against my standards / check what's missing". A bare invocation
   starts an inventory-driven fleet run with operator-reviewed plan approval. Explicit
-  single-repository modes are new-repo, adopt-existing, update and audit. Trigger it even if the
+  A request that names one repository selects the single-repository form, never
+  the bare fleet run. Explicit modes are new-repo, adopt-existing, update and audit. Trigger it even if the
   user doesn't say the word "skill".
 allowed-tools: Bash, Read, Write, Edit, Grep, Glob, Task, WebFetch
 ---
@@ -154,13 +155,21 @@ reporter never ticks items.
 
 Bare `/standardize-repo` starts a fleet run through
 [the fleet-run procedure](references/fleet-run.md): read the configured fleet
-home's inventory, collect the existing questions once, prepare and approve the
-issue drafts, require the operator's explicit `--approve-plan` digest, and publish
-the epic and tracking sub-issues. Complete the printed per-repository supervised
-classification steps and run the read-only `status` phase; only a handoff with
-`dispatch_ready: true` may give its waves to `/orchestrate` under its `standardize-repo` run profile. Resolve the fleet
-home from operator configuration; if absent, ask for its checkout and repository.
+home's inventory, collect the existing questions once, and present the plan.
+The approval digest must come from the user's reply after they have seen that
+plan; the agent never supplies it from its own plan output. Use that reply's
+`--approve-plan` digest to publish the epic and tracking sub-issues. The tool
+prints per-target supervised classification commands and an informational
+explicit issue list with `dispatch_ready: false`; classification is completed
+and verified by the operator's supervised steps, not by the builder. The parent
+uses those approved tracking issues with `/orchestrate` under its
+`standardize-repo` profile after those steps. Resolve the fleet home from
+operator configuration; if absent, ask for its checkout and repository.
 No operational inventory is bundled with this skill.
+
+A request that names one repository (including a trigger phrase such as
+“standardize this repo” with a target) routes to the single-repository form,
+never to the bare fleet run.
 
 Explicit `/standardize-repo <repo-or-path> <new-repo|adopt-existing|update>`
 selects one repository and the named mode below.

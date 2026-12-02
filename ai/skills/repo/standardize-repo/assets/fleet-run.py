@@ -243,8 +243,10 @@ def save(path, state):
     candidate.replace(path)
 
 
-def publish(plan, output, skills, approve_plan=None, metadata=None):
+def publish(plan, output, skills, approve_plan=None):
     """One parent writer. Journal confirmed creates before any follow-up read."""
+    output, skills = Path(output), Path(skills)
+    (output / 'handoff.json').unlink(missing_ok=True)
     require(plan.get('schema_version') == 1, 'invalid run plan')
     require(approve_plan == digest(plan), 'explicit approval must match the reviewed plan digest')
     for target in plan['targets']:
@@ -253,7 +255,6 @@ def publish(plan, output, skills, approve_plan=None, metadata=None):
     for skill, name in [('track-work', 'check-issue-metadata.sh'),
                         ('track-work', 'verify-issue-receipt.sh')]:
         helper(skills, skill, name)
-    output, skills = Path(output), Path(skills)
     output.mkdir(parents=True, exist_ok=True)
     state_file = output / 'run-state.json'
     state = json.loads(state_file.read_text()) if state_file.exists() else dict(key=plan['key'], issues={}, links=[])
@@ -309,7 +310,7 @@ def publish(plan, output, skills, approve_plan=None, metadata=None):
             save(state_file, state)
             issue = api(f'repos/{repo}/issues/{number}')
             require(key in (issue.get('body') or '').splitlines(), 'created issue marker missing')
-        state['issues'][key] = dict(repo=repo, number=issue['number'], classification='pending')
+        state['issues'][key] = dict(repo=repo, number=issue['number'])
         save(state_file, state)
         return issue
 
@@ -330,12 +331,11 @@ def publish(plan, output, skills, approve_plan=None, metadata=None):
                 and body.index(begin) < body.index(end), 'invalid epic report markers')
     children = api(f'repos/{plan["fleet_repo"]}/issues/{epic["number"]}/sub_issues?per_page=100', pages=True)
     child_ids = {i['id'] for i in children}
-    issues, waves, unlinked, selected_ids = [], [], [], set()
+    issues, waves, unlinked = [], [], []
     for target in plan['targets']:
         issue = ensure(target)
         ref = f'{target["repo"]}#{issue["number"]}'
         issues.append(ref)
-        selected_ids.add(issue['id'])
         if issue['id'] not in child_ids:
             require(issue['id'] not in state['links'],
                     'saved sub-issue link is not visible; reconcile before attaching again')
@@ -350,11 +350,10 @@ def publish(plan, output, skills, approve_plan=None, metadata=None):
                 if 'HTTP 422' not in message or 'Sub-issues are not supported across organizations' not in message:
                     raise
                 unlinked.append(ref)
-        state['links'] = sorted(child_ids)
+        state['links'] = sorted(set(state['links']) | child_ids)
         save(state_file, state)
     verified = api(f'repos/{plan["fleet_repo"]}/issues/{epic["number"]}/sub_issues?per_page=100', pages=True)
-    verified_ids = {i['id'] for i in verified}
-    require(child_ids <= verified_ids, 'sub-issue links not verified')
+    require(child_ids <= {i['id'] for i in verified}, 'sub-issue links not verified')
     for wave in plan['waves']:
         waves.append(dict(wave=wave['wave'], issues=[ref for ref in issues if ref.rsplit('#', 1)[0]
                                                    in wave['repositories']]))
@@ -370,100 +369,29 @@ def publish(plan, output, skills, approve_plan=None, metadata=None):
             command(args)
             require(api(f'repos/{plan["fleet_repo"]}/issues/{epic["number"]}')['body'] == body,
                     'tracked list not verified')
-    result = dict(profile='standardize-repo', input=dict(kind='epic',
-                  url=f'https://github.com/{plan["fleet_repo"]}/issues/{epic["number"]}'),
-                  issues=issues, waves=waves)
-    if unlinked or verified_ids != selected_ids:
-        result.update(input=dict(kind='list', urls=[f'https://github.com/{ref.replace("#", "/issues/")}'
-                                                  for ref in issues]), unlinked=unlinked)
-    result.update(dispatch_ready=False, classification_commands=classification_commands(plan, state, metadata))
+    result = dict(profile='standardize-repo', input=dict(kind='list',
+                  urls=[f'https://github.com/{ref.replace("#", "/issues/")}' for ref in issues]),
+                  issues=issues, waves=waves, unlinked=unlinked, dispatch_ready=False,
+                  classification_notice="classification is completed and verified by the operator's supervised steps; this tool does not verify it",
+                  classification_commands=classification_commands(plan, issues))
     save(output / 'handoff.json', result)
     return result
 
 
-def classification_commands(plan, state, metadata=None):
-    """Describe the existing supervised boundary; never execute its commands."""
-    by_repo = {}
-    for key, issue in state['issues'].items():
-        if issue.get('classification') != 'completed':
-            by_repo.setdefault(issue['repo'], []).append((key, issue))
+def classification_commands(plan, issues):
+    """Print supervised steps for only the current approved target issues."""
     commands = []
-    for repo, issues in sorted(by_repo.items()):
-        meta = plan['epic_metadata'] if any(key == identity(plan) for key, _ in issues) else None
-        if meta is None:
-            meta = next((t['metadata'] for t in plan['targets'] if t['repo'] == repo), None)
-        if meta is None:
-            meta = metadata_for(metadata, repo)
-        notes = []
-        for key, issue in issues:
-            entry = plan['epic_metadata'] if key == identity(plan) else (
-                next((t['metadata'] for t in plan['targets'] if t['repo'] == repo), None)
-                or metadata_for(metadata, repo))
-            notes.append(f"#{issue['number']}: Impact={entry['impact']}, Risk={entry['risk']}, "
-                         f"Complexity={entry['complexity']}")
-        note = 'Only these issues: ' + '; '.join(notes) + '; preserve existing values and verify derived Tier.'
+    for target, issue in zip(plan['targets'], issues):
+        meta = target['metadata']
+        note = (f"Only {issue}: Impact={meta['impact']}, Risk={meta['risk']}, "
+                f"Complexity={meta['complexity']}; preserve existing values and verify derived Tier.")
         commands.append(shlex.join(['task', '--dir', meta['checkout'], 'triage', '--', '--execute', note]))
     return commands
 
 
-def classification_status(plan, output, skills, metadata):
-    """Read shared classification facts, then update the existing journal/handoff."""
-    output = Path(output)
-    state = json.loads((output / 'run-state.json').read_text())
-    require(state.get('key') == plan['key'], 'run state belongs to another plan')
-    result = json.loads((output / 'handoff.json').read_text())
-    result['dispatch_ready'] = False
-    save(output / 'handoff.json', result)
-    for issue in state['issues'].values():
-        issue['classification'] = 'pending'
-    save(output / 'run-state.json', state)
-    scans, completion = {}, {}
-    for key, issue in state['issues'].items():
-        repo = repository(issue['repo'])
-        require(type(issue.get('number')) is int, f'{repo}: unresolved issue creation')
-        meta = plan['epic_metadata'] if key == identity(plan) else metadata_for(metadata, repo)
-        if repo not in scans:
-            scan = json.loads(command(['bash', helper(skills, 'triage', 'triage-scan.sh'),
-                                       '--repo', repo, '--all'], cwd=meta['checkout']))
-            require(scan.get('repo') == repo and isinstance(scan.get('open'), list),
-                    f'{repo}: invalid classification scan')
-            scans[repo] = scan
-        scan = scans[repo]
-        rows = [row for row in scan['open'] if row.get('number') == issue['number']]
-        require(len(rows) == 1, f'{repo}#{issue["number"]}: missing or ambiguous classification scan row')
-        live = api(f'repos/{repo}/issues/{issue["number"]}')
-        require(key in (live.get('body') or '').splitlines(), f'{repo}: issue identity changed')
-        row = rows[0]
-        cls = row.get('classification', {})
-        personal = meta['owner_type'] == 'personal'
-        expected_labels = list(meta['labels'])
-        if personal:
-            expected_labels += [meta['work_type']] + [f'{k}:{meta[k]}' for k in ['impact','risk','complexity']]
-        complete = (scan.get('owner_type') == ('User' if personal else 'Organization')
-                    and cls.get('storage') == ('label' if personal else 'field')
-                    and set(expected_labels) <= set(row.get('labels', []))
-                    and row.get('required_missing') == []
-                    and all(row.get('axis_state', {}).get(axis) == 'ok'
-                            for axis in meta.get('required_axes', ['area','layer','domain']))
-                    and all(cls.get(axis, {}).get('state') == 'set'
-                            and cls[axis].get('value') == meta[axis] for axis in ['impact','risk','complexity'])
-                    and (personal or (row.get('native_type_state') == 'set'
-                                     and row.get('native_type') == meta['issue_type']))
-                    and len(cls.get('tier', [])) == 1
-                    and not any(flag.startswith('tier-') for flag in row.get('flags', [])))
-        completion[key] = 'completed' if complete else 'pending'
-    for key, value in completion.items():
-        state['issues'][key]['classification'] = value
-    save(output / 'run-state.json', state)
-    result.update(dispatch_ready=all(value == 'completed' for value in completion.values()),
-                  classification_commands=classification_commands(plan, state, metadata))
-    save(output / 'handoff.json', result)
-    return result
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('phase', choices=['inventory', 'plan', 'publish', 'status'])
+    parser.add_argument('phase', choices=['inventory', 'plan', 'publish'])
     parser.add_argument('--inventory', required=True)
     parser.add_argument('--decisions')
     parser.add_argument('--metadata')
@@ -492,8 +420,7 @@ def main():
             reviewed = args.output / 'plan.json'
             require(reviewed.exists() and json.loads(reviewed.read_text()) == plan,
                     'inputs changed or no reviewed plan; run plan again before publish')
-            result = (classification_status(plan, args.output, args.skills_root, metadata)
-                      if args.phase == 'status' else publish(plan, args.output, args.skills_root, args.approve_plan, metadata))
+            result = publish(plan, args.output, args.skills_root, args.approve_plan)
     print(json.dumps(result, indent=2))
     for line in result.get('classification_commands', []):
         print(line, file=sys.stderr)

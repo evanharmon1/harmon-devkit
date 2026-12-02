@@ -2,7 +2,10 @@
 
 The [fleet-run procedure](fleet-run.md) composes this collector for bare
 invocations while explicit single-repository modes remain available. GitHub
-reconcile runtime stays with the existing parent-owned procedure. The parent supplies the configurable
+reconcile runtime stays with the existing parent-owned procedure. The builder
+returns an informational explicit list of approved tracking issues, always with
+`dispatch_ready: false`; the operator completes and verifies classification
+through the printed per-repository supervised steps. The parent supplies the configurable
 fleet-home checkout; no private repository name or operational inventory belongs
 in the shipped skill. Operational rulings live in that checkout's versioned
 `fleet/decisions.yaml`, beside `fleet/inventory.yaml`.
