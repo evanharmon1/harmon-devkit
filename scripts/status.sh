@@ -166,6 +166,17 @@ PID_TOKEI=""
 
 CURRENT_BRANCH="$(git branch --show-current 2>/dev/null || echo "detached")"
 
+# Test seam for scripts/test-status.sh only; production runs never set STATUS_AUTH_ELAPSED.
+gh_auth_remaining_secs() {
+    local elapsed
+    if [[ "${STATUS_AUTH_ELAPSED:-}" =~ ^[0-9]+$ ]]; then
+        elapsed=$((10#${STATUS_AUTH_ELAPSED}))
+    else
+        elapsed=$((SECONDS - gh_auth_started))
+    fi
+    printf '%s\n' "$((NETWORK_TIMEOUT - elapsed - 1))"
+}
+
 # Resolve auth once and keep the output: it normally gates the GitHub
 # section and is the only place the token's scopes are reported, and re-running it
 # per use would spend an extra API call to learn the same thing. Captured with
@@ -190,17 +201,6 @@ GH_AUTH_PROBED=false
 # validating probe would change what that line is entitled to claim. The scope
 # check issue #827 asks for is added there as its own narrowly-scoped call
 # instead — see render_gh_scope_check.
-# Test seam for scripts/test-status.sh only; production runs never set STATUS_AUTH_ELAPSED.
-gh_auth_remaining_secs() {
-    local elapsed
-    if [[ "${STATUS_AUTH_ELAPSED:-}" =~ ^[0-9]+$ ]]; then
-        elapsed=$((10#${STATUS_AUTH_ELAPSED}))
-    else
-        elapsed=$((SECONDS - gh_auth_started))
-    fi
-    printf '%s\n' "$((NETWORK_TIMEOUT - elapsed - 1))"
-}
-
 if should_show "gh" || [[ "${SECTION}" == "setup" ]]; then
     GH_AUTH_PROBED=true
     gh_auth_rc=0
