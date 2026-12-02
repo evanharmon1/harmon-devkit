@@ -52,11 +52,12 @@ without modifying files) before recording `apply-phase=applied`:
   folded/literal/anchored/aliased/tagged YAML scalars untouched as `unverified`;
   `ancestor` (`Dockerfile` `FROM`) updates replace only the image reference,
   preserving `--platform`, `AS` stage aliases, and trailing comments.
-- Non-UTF-8 files, files whose occurrence count changed between `discover` and
-  `apply`, and `git`-ignored pin files (which rollback cannot restore) are left
-  byte-identical and recorded as `unverified`. Existing file modes are
-  preserved and every write is verified on disk before recording
-  `apply-phase=applied`; any floor failure leaves `apply-phase=applying` for the
+- Non-UTF-8 files, files whose occurrence count changed or where an occurrence
+  that was not `below` at `discover` became `below` at `apply`, and pin files
+  untracked and `git`-ignored at `discover` or `git`-ignored after update
+  (which rollback cannot restore) are left byte-identical and recorded as
+  `unverified`. Existing file modes are preserved and every write is verified on
+  disk before recording `apply-phase=applied`; any floor failure leaves `apply-phase=applying` for the
   rollback path. Approving `apply` at the prompt is approving that trusted run
   (see the preflight's permission note):
 

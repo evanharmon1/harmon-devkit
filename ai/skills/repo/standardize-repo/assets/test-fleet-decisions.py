@@ -897,11 +897,23 @@ class ReviewScopeTest(unittest.TestCase):
         for bad_name, write_fn, err_needle in (
             ('missing', lambda p: None, 'floors report'),
             ('invalid_json', lambda p: p.write_text('{bad', encoding='utf-8'), 'floors report'),
-            ('bad_status', lambda p: p.write_text(json.dumps({'schema_version': 1, 'status': 'bogus'}),
-                                                  encoding='utf-8'), 'floors report'),
+            ('missing_target_commit', lambda p: p.write_text(json.dumps({
+                'schema_version': 1, 'status': 'ok', 'raised_pins': [], 'pinless_floors': [],
+            }), encoding='utf-8'), 'target_commit'),
+            ('mismatched_target_commit', lambda p: p.write_text(json.dumps({
+                'schema_version': 1, 'status': 'ok', 'target_commit': '0' * 40,
+                'raised_pins': [], 'pinless_floors': [],
+            }), encoding='utf-8'), 'target_commit'),
+            ('unknown_mismatched_target_commit', lambda p: p.write_text(json.dumps({
+                'schema_version': 1, 'status': 'unknown', 'reason': 'no declaration',
+                'target_commit': '0' * 40, 'raised_pins': [], 'pinless_floors': [],
+            }), encoding='utf-8'), 'target_commit'),
+            ('bad_status', lambda p: p.write_text(json.dumps({
+                'schema_version': 1, 'status': 'bogus', 'target_commit': commit,
+            }), encoding='utf-8'), 'floors report'),
             ('bad_unverified', lambda p: p.write_text(json.dumps({
-                'schema_version': 1, 'status': 'ok', 'raised_pins': [],
-                'unverified_pins': [{'tool': 'node'}], 'pinless_floors': [],
+                'schema_version': 1, 'status': 'ok', 'target_commit': commit,
+                'raised_pins': [], 'unverified_pins': [{'tool': 'node'}], 'pinless_floors': [],
             }), encoding='utf-8'), 'unverified_pins'),
         ):
             with self.subTest(bad=bad_name):

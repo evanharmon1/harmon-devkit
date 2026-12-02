@@ -1124,6 +1124,14 @@ function readUtf8Checked(filePath) {
   }
 }
 
+function isTrackedByGit(repoRoot, relPath) {
+  return gitIn(repoRoot, ['ls-files', '--error-unmatch', '--', relPath]).status === 0
+}
+
+function isIgnoredByGit(repoRoot, relPath) {
+  return gitIn(repoRoot, ['check-ignore', '-q', '--', relPath]).status === 0
+}
+
 function writeAtomic(filePath, content) {
   let mode = null
   try {
@@ -1206,6 +1214,8 @@ if (mode === 'discover') {
     }
 
     for (const pin of floor.pins) {
+      const trackedAtDiscover = isTrackedByGit(repoRoot, pin.path)
+      const ignoredAtDiscover = isIgnoredByGit(repoRoot, pin.path)
       const safe = resolveSafeRepoPath(repoRoot, pin.path)
       if (!safe.exists) {
         pinResults.push({
@@ -1214,7 +1224,9 @@ if (mode === 'discover') {
           minimum: floor.minimum,
           pin,
           status: 'absent',
-          old_value: 'absent'
+          old_value: 'absent',
+          tracked_at_discover: trackedAtDiscover,
+          ignored_at_discover: ignoredAtDiscover
         })
         continue
       }
@@ -1226,7 +1238,9 @@ if (mode === 'discover') {
           minimum: floor.minimum,
           pin,
           status: 'unrecognized',
-          old_value: 'unrecognized'
+          old_value: 'unrecognized',
+          tracked_at_discover: trackedAtDiscover,
+          ignored_at_discover: ignoredAtDiscover
         })
         continue
       }
@@ -1238,7 +1252,9 @@ if (mode === 'discover') {
           minimum: floor.minimum,
           pin,
           status: 'unrecognized',
-          old_value: 'unrecognized'
+          old_value: 'unrecognized',
+          tracked_at_discover: trackedAtDiscover,
+          ignored_at_discover: ignoredAtDiscover
         })
         continue
       }
@@ -1251,7 +1267,9 @@ if (mode === 'discover') {
         status,
         old_value: oldValue,
         per_occ: perOcc,
-        occ_values: occurrences.map((o) => o.fullValue)
+        occ_values: occurrences.map((o) => o.fullValue),
+        tracked_at_discover: trackedAtDiscover,
+        ignored_at_discover: ignoredAtDiscover
       })
     }
   }
@@ -1398,9 +1416,18 @@ if (mode === 'discover') {
       ? classifyOccurrences(parsed.occurrences, compare, minimum, templateDir)
       : { status: 'unrecognized', oldValue: 'unrecognized', perOcc: [] }
 
-    if (gitIn(repoRoot, ['check-ignore', '-q', '--', pin.path]).status === 0) {
+    // Pre-update git state determines rollback coverage: if a consumer-owned pin
+    // file was untracked and ignored at discover, rollback (which restores tracked
+    // paths and .gitignore, and only restores pre-existing ignored managed paths)
+    // cannot restore edits to it even if the template update removes its .gitignore
+    // rule; tracked pin files remain restorable by git and stay editable.
+    const untrackedIgnoredAtDiscover = entry.ignored_at_discover === true && entry.tracked_at_discover === false
+    if (untrackedIgnoredAtDiscover || isIgnoredByGit(repoRoot, pin.path)) {
       const observedVal = parsed.recognized ? current.oldValue : 'unrecognized'
-      recordUnverified(tool, pin.path, observedVal, minimum, 'file is ignored by git (cannot be restored by rollback)')
+      const ignoreReason = untrackedIgnoredAtDiscover
+        ? 'file was untracked and ignored by git at discover (cannot be restored by rollback)'
+        : 'file is ignored by git (cannot be restored by rollback)'
+      recordUnverified(tool, pin.path, observedVal, minimum, ignoreReason)
       continue
     }
 
@@ -1421,6 +1448,10 @@ if (mode === 'discover') {
       .filter((i) => i >= 0)
     if (discoverBelowIndices.length === 0) {
       fail(`toolchain-floors: inconsistent discover state for below pin ${tool} ${pin.path}`)
+    }
+    if (parsed.occurrences.some((_, i) => entry.per_occ[i] !== 'below' && current.perOcc[i] === 'below')) {
+      recordUnverified(tool, pin.path, current.oldValue, minimum, 'pin occurrences changed after discover; raise by hand')
+      continue
     }
     const discoverOldDisplay = [...new Set(discoverBelowIndices.map((i) => entry.occ_values[i]))].join(', ')
 
@@ -1482,7 +1513,10 @@ if (mode === 'discover') {
       continue
     }
 
-    const nextContent = applyEditsToFile(utf8.text, pin, compare, minimum, targetValue, current.perOcc, parsed.occurrences)
+    const writePerOcc = parsed.occurrences.map((_, i) => (
+      entry.per_occ[i] === 'below' && current.perOcc[i] === 'below' ? 'below' : 'at'
+    ))
+    const nextContent = applyEditsToFile(utf8.text, pin, compare, minimum, targetValue, writePerOcc, parsed.occurrences)
     writeAtomic(safe.fullPath, nextContent)
 
     // Verify every write using the exact same selector.

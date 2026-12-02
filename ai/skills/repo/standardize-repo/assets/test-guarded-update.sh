@@ -5429,7 +5429,84 @@ function runCase(name, { floors, before, mutateAfterDiscover, render, mode }) {
   assert.equal(b.report.raised_pins.length, 0)
   assert.ok(b.report.unverified_pins.some((u) => u.path === 'ci.yml'))
 }
+
+// j (integration-r1-codex-cloud-2): [26, 22] at discover -> [20, 22] at apply leaves file unchanged & unverified;
+// [26, 22] staying [26, 22] raises only index 1 ('22' -> '24').
+{
+  const reg = runCase('case-j-regressed-occ', {
+    floors: [{ tool: 'node', minimum: '24', compare: 'major', pins: [NODE_PIN] }],
+    before: { 'ci.yml': wf("'26'", "'22'") },
+    render: { 'ci.yml': wf("'24'") },
+    mutateAfterDiscover: (r) => write(r, 'ci.yml', wf("'20'", "'22'"))
+  })
+  assert.equal(fs.readFileSync(path.join(reg.repo, 'ci.yml'), 'utf8'), wf("'20'", "'22'"))
+  assert.equal(reg.report.raised_pins.length, 0)
+  assert.ok(reg.report.unverified_pins.some((u) => u.path === 'ci.yml' && u.reason === 'pin occurrences changed after discover; raise by hand'))
+
+  const okSame = runCase('case-j-same-occ', {
+    floors: [{ tool: 'node', minimum: '24', compare: 'major', pins: [NODE_PIN] }],
+    before: { 'ci.yml': wf("'26'", "'22'") },
+    render: { 'ci.yml': wf("'24'") }
+  })
+  assert.equal(fs.readFileSync(path.join(okSame.repo, 'ci.yml'), 'utf8'), wf("'26'", "'24'"))
+  assert.deepEqual(okSame.report.raised_pins, [{ tool: 'node', path: 'ci.yml', old_value: '22', new_value: '24' }])
+  assert.equal(okSame.report.unverified_pins.length, 0)
+}
 NODE_R2
+
+# integration-r1-codex-cloud-1: untracked pin ignored at discover stays unverified and untouched when target removes .gitignore rule, and rollback restores repo.
+TF_IR2_IGN_ORIGIN="$TF/ir2-ign-origin"
+tf_make_template "$TF_IR2_IGN_ORIGIN"
+printf 'package.json\n' >"$TF_IR2_IGN_ORIGIN/template/.gitignore"
+git_commit_all "$TF_IR2_IGN_ORIGIN" "baseline ignores package.json"
+TF_IR2_IGN_BASE="$(git -C "$TF_IR2_IGN_ORIGIN" rev-parse HEAD)"
+printf '# clean ignore\n' >"$TF_IR2_IGN_ORIGIN/template/.gitignore"
+cat >"$TF_IR2_IGN_ORIGIN/toolchain-floors.json" <<'EOF'
+{
+  "schema_version": 2,
+  "floors": [
+    {
+      "tool": "pnpm",
+      "minimum": "11",
+      "compare": "major",
+      "pins": [
+        {
+          "path": "package.json",
+          "template_path": null,
+          "json_pointer": "/packageManager",
+          "pattern": "^pnpm@(0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:[-+].*)?$"
+        }
+      ]
+    }
+  ]
+}
+EOF
+git_commit_all "$TF_IR2_IGN_ORIGIN" "target unignores package.json and adds pnpm floor"
+git -C "$TF_IR2_IGN_ORIGIN" tag v3.1.0
+TF_IR2_IGN_CASE="$TF/ir2-ign-case"
+tf_write_repo "$TF_IR2_IGN_CASE/repo" "$TF_IR2_IGN_BASE" web-app false "'20'" "'20'" 3.50.0 "pnpm@10.0.0" "$TF_DEVCONTAINER_OLD"
+git -C "$TF_IR2_IGN_CASE/repo" rm -q --cached package.json
+printf 'package.json\n' >"$TF_IR2_IGN_CASE/repo/.gitignore"
+git_commit_all "$TF_IR2_IGN_CASE/repo" "consumer untracked gitignored package.json"
+tf_ir2_pkg_before="$(git hash-object "$TF_IR2_IGN_CASE/repo/package.json")"
+tf_ir2_gi_before="$(git hash-object "$TF_IR2_IGN_CASE/repo/.gitignore")"
+tf_prepare_discover "$TF_IR2_IGN_CASE" "$TF_IR2_IGN_ORIGIN" "$TF_IR2_IGN_CASE/repo" v3.1.0 >/dev/null
+tf_run "$TF_IR2_IGN_CASE/home" "$TF_IR2_IGN_ORIGIN" "$TF_IR2_IGN_CASE/repo" "$GUARDED_UPDATE" rehearse >/dev/null
+tf_run "$TF_IR2_IGN_CASE/home" "$TF_IR2_IGN_ORIGIN" "$TF_IR2_IGN_CASE/repo" "$GUARDED_UPDATE" present --confirm >/dev/null
+expect_ok "ir2(1): apply succeeds when ignored untracked pin is unignored by target" \
+    tf_run "$TF_IR2_IGN_CASE/home" "$TF_IR2_IGN_ORIGIN" "$TF_IR2_IGN_CASE/repo" "$GUARDED_UPDATE" apply
+expect_ok "ir2(1): untracked pin ignored at discover stays byte-identical and unverified after target drops ignore rule" \
+    sh -c 'test "$(git hash-object "$1/package.json")" = "$2" &&
+        jq -e ".raised_pins | length == 0" "$1/.copier-guarded-update/toolchain-floors-applied.json" >/dev/null &&
+        jq -e ".unverified_pins | any(.path == \"package.json\")" "$1/.copier-guarded-update/toolchain-floors-applied.json" >/dev/null' \
+    sh "$TF_IR2_IGN_CASE/repo" "$tf_ir2_pkg_before"
+expect_ok "ir2(1): rollback restores .gitignore and leaves untracked pin and repo untouched" \
+    tf_run "$TF_IR2_IGN_CASE/home" "$TF_IR2_IGN_ORIGIN" "$TF_IR2_IGN_CASE/repo" env APPROVE_GUARDED_ROLLBACK=true "$GUARDED_UPDATE" rollback
+expect_ok "ir2(1): post-rollback package.json and .gitignore match pre-update hashes" \
+    sh -c 'test "$(git hash-object "$1/package.json")" = "$2" &&
+        test "$(git hash-object "$1/.gitignore")" = "$3" &&
+        test -z "$(git -C "$1" status --porcelain)"' \
+    sh "$TF_IR2_IGN_CASE/repo" "$tf_ir2_pkg_before" "$tf_ir2_gi_before"
 
 # ── the assertion inventory ───────────────────────────────────────────
 # Every assertion over the update procedure that existed when this asset was

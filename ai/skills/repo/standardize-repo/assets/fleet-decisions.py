@@ -441,7 +441,7 @@ def _inline_cell(value):
     return f'`{text}`'
 
 
-def render_floors_section(floors_report):
+def render_floors_section(floors_report, expected_target_commit):
     try:
         raw = Path(floors_report).read_text(encoding='utf-8')
         data = json.loads(raw)
@@ -449,6 +449,12 @@ def render_floors_section(floors_report):
         raise Invalid(f'invalid or missing floors report {floors_report}: {error}') from error
     if not isinstance(data, dict) or data.get('schema_version') != 1:
         raise Invalid(f'invalid floors report {floors_report}: expected schema_version 1 object')
+    target_commit = data.get('target_commit')
+    if not isinstance(target_commit, str) or target_commit != expected_target_commit:
+        raise Invalid(
+            f'invalid floors report {floors_report}: '
+            f'target_commit {target_commit!r} does not match template commit {expected_target_commit!r}'
+        )
     status = data.get('status')
     if status not in ('ok', 'unknown'):
         raise Invalid(f'invalid floors report {floors_report}: unsupported status {status!r}')
@@ -524,7 +530,7 @@ def render_review_scope(template_checkout, template_commit, release, repository,
     profile = standardize_profile(result.stdout, source)
     if not profile:
         raise Invalid(f'{source}: empty Standardize profile section')
-    floors = f'\n{render_floors_section(floors_report)}' if floors_report is not None else ''
+    floors = f'\n{render_floors_section(floors_report, template_commit)}' if floors_report is not None else ''
     template = Path(__file__).with_name('review-scope.md').read_text(encoding='utf-8')
     values = {'release': release, 'repository': repository, 'profile': profile, 'floors': floors}
     return re.sub(r'\n?\{\{(release|repository|profile|floors)\}\}', lambda match: (
