@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 
@@ -104,6 +105,8 @@ def observations(meta, repo):
         result = subprocess.run(['yq', '-o=json', '-I=0', '.'], input=content,
                                 capture_output=True, text=True, check=True)
         values.append(json.loads(result.stdout, object_pairs_hook=decisions.unique_object))
+        require(isinstance(values[-1], dict), f'{repo}: {name} must contain a mapping')
+    require(isinstance(values[1].get('source'), dict), f'{repo}: skills source must contain a mapping')
     return values[0].get('_commit'), values[1].get('source', {}).get('ref')
 
 
@@ -125,6 +128,8 @@ def build_plan(inventory, data, metadata, fleet_repo, release):
     for row in selected:
         repo = row['repository']
         meta = metadata_for(metadata, repo)
+        require(not {'epic', 'umbrella'} & set(meta['labels']),
+                f'{repo}: tracking metadata must not contain epic or umbrella labels')
         current_commit, skills_pin = observations(meta, repo)
         require((current_commit, skills_pin) == (row['template_commit'], row['skills_pin']),
                 f'{repo}: stale inventory observations; refresh before publication')
@@ -136,10 +141,10 @@ def build_plan(inventory, data, metadata, fleet_repo, release):
                             key='standardize-repo/v1/' + digest([fleet_repo, release, repo]),
                             metadata=meta, ruling_ids=sorted([v[0]['id'] for v in rulings.values()]
                                                            + [answer[0]['id']])))
-    metadata_for(metadata, fleet_repo)
+    epic_metadata = metadata_for({fleet_repo: metadata.get('epic')}, fleet_repo)
     return dict(schema_version=1, fleet_repo=fleet_repo, release=release, key=key,
                 inventory_digest=digest(inventory), decisions_digest=digest(data),
-                epic_metadata=metadata[fleet_repo], targets=targets,
+                epic_metadata=epic_metadata, targets=targets,
                 waves=[dict(wave=n, repositories=[r['repo'] for r in targets if r['wave'] == n])
                        for n in sorted({r['wave'] for r in targets})])
 
@@ -203,7 +208,7 @@ def authored(plan, target, body, title, output, skills, number=None):
     body_file.write_text(body)
     labels = list(meta['labels'])
     if meta['owner_type'] == 'personal':
-        labels += [meta['work_type']] + [f'{k}:{meta[k]}' for k in ['impact', 'risk', 'complexity']]
+        labels += [f'{k}:{meta[k]}' for k in ['impact', 'risk', 'complexity']]
     check = [helper(skills, 'track-work', 'check-issue-metadata.sh'), '--repo', repo,
              '--repo-root', meta['checkout'], '--owner-type', meta['owner_type'],
              '--title', title, '--body-file', str(body_file), '--agent-authored']
@@ -216,6 +221,8 @@ def authored(plan, target, body, title, output, skills, number=None):
     for label in labels:
         check += ['--label', label]
     command(['bash', *check])
+    if meta['owner_type'] == 'personal':
+        labels.append(meta['work_type'])
     # Verify the exact gh argv against the receipt before executing it. API creation would evade that binding.
     args = ['gh', 'issue', 'edit' if number else 'create']
     if number:
@@ -236,14 +243,15 @@ def save(path, state):
     candidate.replace(path)
 
 
-def publish(plan, output, skills):
+def publish(plan, output, skills, approve_plan=None, metadata=None):
     """One parent writer. Journal confirmed creates before any follow-up read."""
     require(plan.get('schema_version') == 1, 'invalid run plan')
+    require(approve_plan == digest(plan), 'explicit approval must match the reviewed plan digest')
     for target in plan['targets']:
         metadata_for({target['repo']: target['metadata']}, target['repo'])
     metadata_for({plan['fleet_repo']: plan['epic_metadata']}, plan['fleet_repo'])
     for skill, name in [('track-work', 'check-issue-metadata.sh'),
-                        ('track-work', 'verify-issue-receipt.sh'), ('triage', 'triage-apply.sh')]:
+                        ('track-work', 'verify-issue-receipt.sh')]:
         helper(skills, skill, name)
     output, skills = Path(output), Path(skills)
     output.mkdir(parents=True, exist_ok=True)
@@ -293,20 +301,16 @@ def publish(plan, output, skills):
             state['issues'][key] = dict(repo=repo, pending=True)
             save(state_file, state)
             url = command(args).strip()
-            require(re.fullmatch(r'https://github.com/' + re.escape(repo) + r'/issues/[1-9][0-9]*', url),
+            require(re.fullmatch(r'https://github.com/' + re.escape(repo) + r'/issues/[1-9][0-9]*', url,
+                                 flags=re.IGNORECASE),
                     'create response unverified; reconcile reservation before retry')
             number = int(url.rsplit('/', 1)[1])
             state['issues'][key] = dict(repo=repo, number=number)
             save(state_file, state)
             issue = api(f'repos/{repo}/issues/{number}')
             require(key in (issue.get('body') or '').splitlines(), 'created issue marker missing')
-        state['issues'][key] = dict(repo=repo, number=issue['number'])
+        state['issues'][key] = dict(repo=repo, number=issue['number'], classification='pending')
         save(state_file, state)
-        # Finish interrupted classification without replacing an existing issue's body or criteria.
-        meta = target['metadata'] if target else plan['epic_metadata']
-        command(['bash', helper(skills, 'triage', 'triage-apply.sh'), 'label', '--repo', repo,
-                 '--issue', str(issue['number']), '--impact', meta['impact'], '--risk', meta['risk'],
-                 '--complexity', meta['complexity'], '--execute'], cwd=meta['checkout'])
         return issue
 
     epic = ensure()
@@ -349,7 +353,8 @@ def publish(plan, output, skills):
         state['links'] = sorted(child_ids)
         save(state_file, state)
     verified = api(f'repos/{plan["fleet_repo"]}/issues/{epic["number"]}/sub_issues?per_page=100', pages=True)
-    require(child_ids <= {i['id'] for i in verified}, 'sub-issue links not verified')
+    verified_ids = {i['id'] for i in verified}
+    require(child_ids <= verified_ids, 'sub-issue links not verified')
     for wave in plan['waves']:
         waves.append(dict(wave=wave['wave'], issues=[ref for ref in issues if ref.rsplit('#', 1)[0]
                                                    in wave['repositories']]))
@@ -368,21 +373,103 @@ def publish(plan, output, skills):
     result = dict(profile='standardize-repo', input=dict(kind='epic',
                   url=f'https://github.com/{plan["fleet_repo"]}/issues/{epic["number"]}'),
                   issues=issues, waves=waves)
-    if unlinked or child_ids != selected_ids:
+    if unlinked or verified_ids != selected_ids:
         result.update(input=dict(kind='list', urls=[f'https://github.com/{ref.replace("#", "/issues/")}'
                                                   for ref in issues]), unlinked=unlinked)
+    result.update(dispatch_ready=False, classification_commands=classification_commands(plan, state, metadata))
+    save(output / 'handoff.json', result)
+    return result
+
+
+def classification_commands(plan, state, metadata=None):
+    """Describe the existing supervised boundary; never execute its commands."""
+    by_repo = {}
+    for key, issue in state['issues'].items():
+        if issue.get('classification') != 'completed':
+            by_repo.setdefault(issue['repo'], []).append((key, issue))
+    commands = []
+    for repo, issues in sorted(by_repo.items()):
+        meta = plan['epic_metadata'] if any(key == identity(plan) for key, _ in issues) else None
+        if meta is None:
+            meta = next((t['metadata'] for t in plan['targets'] if t['repo'] == repo), None)
+        if meta is None:
+            meta = metadata_for(metadata, repo)
+        notes = []
+        for key, issue in issues:
+            entry = plan['epic_metadata'] if key == identity(plan) else (
+                next((t['metadata'] for t in plan['targets'] if t['repo'] == repo), None)
+                or metadata_for(metadata, repo))
+            notes.append(f"#{issue['number']}: Impact={entry['impact']}, Risk={entry['risk']}, "
+                         f"Complexity={entry['complexity']}")
+        note = 'Only these issues: ' + '; '.join(notes) + '; preserve existing values and verify derived Tier.'
+        commands.append(shlex.join(['task', '--dir', meta['checkout'], 'triage', '--', '--execute', note]))
+    return commands
+
+
+def classification_status(plan, output, skills, metadata):
+    """Read shared classification facts, then update the existing journal/handoff."""
+    output = Path(output)
+    state = json.loads((output / 'run-state.json').read_text())
+    require(state.get('key') == plan['key'], 'run state belongs to another plan')
+    result = json.loads((output / 'handoff.json').read_text())
+    result['dispatch_ready'] = False
+    save(output / 'handoff.json', result)
+    for issue in state['issues'].values():
+        issue['classification'] = 'pending'
+    save(output / 'run-state.json', state)
+    scans, completion = {}, {}
+    for key, issue in state['issues'].items():
+        repo = repository(issue['repo'])
+        require(type(issue.get('number')) is int, f'{repo}: unresolved issue creation')
+        meta = plan['epic_metadata'] if key == identity(plan) else metadata_for(metadata, repo)
+        if repo not in scans:
+            scan = json.loads(command(['bash', helper(skills, 'triage', 'triage-scan.sh'),
+                                       '--repo', repo, '--all'], cwd=meta['checkout']))
+            require(scan.get('repo') == repo and isinstance(scan.get('open'), list),
+                    f'{repo}: invalid classification scan')
+            scans[repo] = scan
+        scan = scans[repo]
+        rows = [row for row in scan['open'] if row.get('number') == issue['number']]
+        require(len(rows) == 1, f'{repo}#{issue["number"]}: missing or ambiguous classification scan row')
+        live = api(f'repos/{repo}/issues/{issue["number"]}')
+        require(key in (live.get('body') or '').splitlines(), f'{repo}: issue identity changed')
+        row = rows[0]
+        cls = row.get('classification', {})
+        personal = meta['owner_type'] == 'personal'
+        expected_labels = list(meta['labels'])
+        if personal:
+            expected_labels += [meta['work_type']] + [f'{k}:{meta[k]}' for k in ['impact','risk','complexity']]
+        complete = (scan.get('owner_type') == ('User' if personal else 'Organization')
+                    and cls.get('storage') == ('label' if personal else 'field')
+                    and set(expected_labels) <= set(row.get('labels', []))
+                    and row.get('required_missing') == []
+                    and all(row.get('axis_state', {}).get(axis) == 'ok'
+                            for axis in meta.get('required_axes', ['area','layer','domain']))
+                    and all(cls.get(axis, {}).get('state') == 'set'
+                            and cls[axis].get('value') == meta[axis] for axis in ['impact','risk','complexity'])
+                    and (personal or (row.get('native_type_state') == 'set'
+                                     and row.get('native_type') == meta['issue_type']))
+                    and len(cls.get('tier', [])) == 1
+                    and not any(flag.startswith('tier-') for flag in row.get('flags', [])))
+        completion[key] = 'completed' if complete else 'pending'
+    for key, value in completion.items():
+        state['issues'][key]['classification'] = value
+    save(output / 'run-state.json', state)
+    result.update(dispatch_ready=all(value == 'completed' for value in completion.values()),
+                  classification_commands=classification_commands(plan, state, metadata))
     save(output / 'handoff.json', result)
     return result
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('phase', choices=['inventory', 'plan', 'publish'])
+    parser.add_argument('phase', choices=['inventory', 'plan', 'publish', 'status'])
     parser.add_argument('--inventory', required=True)
     parser.add_argument('--decisions')
     parser.add_argument('--metadata')
     parser.add_argument('--fleet-repo')
     parser.add_argument('--release')
+    parser.add_argument('--approve-plan', help='operator-supplied digest printed by the reviewed plan phase')
     parser.add_argument('--output', type=Path)
     parser.add_argument('--skills-root', type=Path, default=(ASSETS.parents[1]
                         if (ASSETS.parents[1] / 'track-work').is_dir() else ASSETS.parents[2]))
@@ -394,18 +481,22 @@ def main():
     else:
         require(all([args.decisions, args.metadata, args.fleet_repo, args.release, args.output]),
                 'plan/publish require decisions, metadata, fleet-repo, release and output')
-        plan = build_plan(data, decisions.load(args.decisions), decisions.read_yaml(args.metadata),
+        metadata = decisions.read_yaml(args.metadata)
+        plan = build_plan(data, decisions.load(args.decisions), metadata,
                           args.fleet_repo, args.release)
         args.output.mkdir(parents=True, exist_ok=True)
         if args.phase == 'plan':
             save(args.output / 'plan.json', plan)
-            result = plan
+            result = dict(plan, plan_digest=digest(plan))
         else:
             reviewed = args.output / 'plan.json'
             require(reviewed.exists() and json.loads(reviewed.read_text()) == plan,
                     'inputs changed or no reviewed plan; run plan again before publish')
-            result = publish(plan, args.output, args.skills_root)
+            result = (classification_status(plan, args.output, args.skills_root, metadata)
+                      if args.phase == 'status' else publish(plan, args.output, args.skills_root, args.approve_plan, metadata))
     print(json.dumps(result, indent=2))
+    for line in result.get('classification_commands', []):
+        print(line, file=sys.stderr)
 
 
 if __name__ == '__main__':

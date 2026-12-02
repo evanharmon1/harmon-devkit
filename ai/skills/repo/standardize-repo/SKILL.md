@@ -5,9 +5,9 @@ description: >-
   security, git hooks, Taskfile) to a repo. Use whenever the user wants to "apply
   harmon-init", "scaffold a new repo with my conventions", "set up a new project",
   "adopt the template", "bring this repo up to my standards", "standardize this repo",
-  or "audit this repo against my standards / check what's missing". Covers three
-  modes: scaffolding a brand-new/empty repo, retrofitting an existing repo with git
-  history, and auditing a repo for drift from the standards. Trigger it even if the
+  or "audit this repo against my standards / check what's missing". A bare invocation
+  starts an inventory-driven fleet run with operator-reviewed plan approval. Explicit
+  single-repository modes are new-repo, adopt-existing, update and audit. Trigger it even if the
   user doesn't say the word "skill".
 allowed-tools: Bash, Read, Write, Edit, Grep, Glob, Task, WebFetch
 ---
@@ -155,8 +155,10 @@ reporter never ticks items.
 Bare `/standardize-repo` starts a fleet run through
 [the fleet-run procedure](references/fleet-run.md): read the configured fleet
 home's inventory, collect the existing questions once, prepare and approve the
-issue drafts, publish the epic and tracking sub-issues, then give their waves
-to `/orchestrate` under its `standardize-repo` run profile. Resolve the fleet
+issue drafts, require the operator's explicit `--approve-plan` digest, and publish
+the epic and tracking sub-issues. Complete the printed per-repository supervised
+classification steps and run the read-only `status` phase; only a handoff with
+`dispatch_ready: true` may give its waves to `/orchestrate` under its `standardize-repo` run profile. Resolve the fleet
 home from operator configuration; if absent, ask for its checkout and repository.
 No operational inventory is bundled with this skill.
 
@@ -166,7 +168,8 @@ selects one repository and the named mode below.
 only that repository's audit. Ambiguous explicit arguments ask for clarification;
 they never imply permission for fleet writes.
 
-Detect the situation, then follow the matching reference. For **update** mode,
+For explicit single-repository invocations, follow the matching reference below.
+For **update** mode,
 read the short [update runbook](references/mode-update.md) first. Read each
 linked step reference only when reaching that step or its recovery case; keep
 the same shell and guarded state across steps. The runbook orders the gates;

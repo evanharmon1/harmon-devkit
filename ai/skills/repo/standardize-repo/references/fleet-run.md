@@ -60,12 +60,12 @@ and retain its commit alongside the builder's semantic content digest.
 ## Review metadata and drafts
 
 Refresh each target's fetched default branch and remote HEAD cache. The metadata
-input is a YAML/JSON map keyed by normalized `owner/repo`, including the fleet
-home. For example, these **fictional** entries illustrate personal and organization
+input is a YAML/JSON map keyed by normalized `owner/repo`, including a separate `epic` entry for the fleet
+epic. For example, these **fictional** entries illustrate personal and organization
 repositories; repeat for every selected target and supply its own vocabulary:
 
 ```yaml
-example/home:
+epic:
   checkout: /path/to/home
   owner_type: personal
   work_type: task
@@ -88,6 +88,9 @@ Resolve authored labels with track-work's `discover-label-guidance.sh` and
 required-axis discovery, not from this example. `required_axes` may explicitly
 list the target manifest's classification axes when they differ from
 `[area, layer, domain]`. Include its explicit `none` values when appropriate.
+The reserved `epic` entry is never reused as a tracking entry. If the fleet
+home is also a target, give its `owner/repo` key separate normal metadata
+without `epic` or `umbrella`; the builder refuses such labels on tracking issues.
 Every issue carries `ai-generated`. Personal targets use one work-type and
 rating labels; organization targets use native Issue Type and rating fields.
 The existing triage helper derives Tier; the builder never chooses policy or
@@ -111,26 +114,40 @@ The builder's body recipe is canonical Problem / Surface / Acceptance criteria /
 Verify / Out of scope / Provenance. Each tracking draft includes release, current
 `_commit`, skills pin, project type, inventory wave, decision IDs/digest and epic
 link. Review that recipe and the plan with the maintainer before publication;
-classification completeness never supplies write approval.
+classification completeness never supplies write approval. The plan output prints
+`plan_digest`. The operator reviews the content, then supplies that exact digest
+as `--approve-plan` to publish. The builder never supplies its own approval; a
+model must not approve its own plan. Missing approval, a mismatched digest or
+changed inputs refuse publication before any issue operation.
 
 ## Publish and resume
 
-Only `publish` writes GitHub. The parent invokes it after approval under the
-existing supervised triage execution context (`TRIAGE_EXECUTE=1`, supplied by
-that workflow, never enabled by the builder). The complete metadata input is
+Only `publish` writes GitHub. The parent invokes it after explicit plan approval.
+It never calls the triage writer, sets `TRIAGE_EXECUTE`, or changes `TRIAGE_REPO`.
+The complete metadata input is
 required even when issues already exist. Use the same arguments as `plan`:
 
 ```bash
 python3 assets/fleet-run.py publish --inventory /path/to/fleet/inventory.yaml \
   --decisions /path/to/fleet/decisions.yaml --metadata /path/to/reviewed-metadata.yaml \
-  --fleet-repo example/home --release v3.0.0 --output /path/to/run
+  --fleet-repo example/home --release v3.0.0 --output /path/to/run \
+  --approve-plan '<operator-approved-digest>'
 ```
 
 The newly calculated plan must equal the reviewed `plan.json`. Missing inputs,
 stale observations or incomplete metadata refuse publication. New issue bodies
 pass track-work's authoring check and exact-argv receipt verification before
-`gh issue create`. Classification uses triage's existing helper in the target
-checkout. A failure is incomplete publication, never a clean slate.
+`gh issue create`. For personal owners the ordinary axes and rating labels
+travel at creation; organization owners receive the ordinary axes and native
+Issue Type, while their ratings still need the supervised field-writing step.
+Publication journals `classification: pending` for each issue in the existing
+run-state file and emits `dispatch_ready: false`. It prints one shell-quoted
+supervised `task --dir <checkout> triage -- --execute <issue-specific note>`
+command per repository. Only the operator runs those commands in their own
+interactive, repository-bound wrappers; a publisher must not attempt to reuse
+one repository's supervised environment for the fleet. Personal derived Tier
+also remains pending until verified, since authoring cannot select that label.
+A failure is incomplete publication, never a clean slate.
 
 The epic has the standalone line `Fleet run key: standardize-repo/v1/<digest>`;
 each child has `Fleet target key: standardize-repo/v1/<digest>`. The SHA-256
@@ -159,9 +176,30 @@ cross-organization capability response uses the spec's fallback: append tracked
 links to the epic, retain each child's epic backlink, and emit an explicit-list
 handoff. Do not interpret a generic 422 or 403 as this capability refusal.
 
+## Verify classification without writes
+
+After supervised classification, run `status` with the same inventory, decisions,
+metadata, release, fleet repository, output and skills-root arguments as `plan`.
+It needs no approval digest because it makes no GitHub writes. It reads each
+recorded issue live and calls the existing `triage-scan.sh --repo <repo> --all`
+from the matching checkout, once per repository. All recorded issues must have
+one scan row: a missing row, including an issue no longer in the open-issue
+scan, is indeterminate and refuses with non-zero exit, never guessed complete.
+
+The shared scanner must attest ordinary axes, the owner-specific ratings and
+native Type, and one valid derived Tier with no outstanding Tier repair flag.
+Organization rating labels never substitute for fields. Unknown or conflicting
+facts keep the issue pending. Status changes only that issue's
+`classification` marker to `completed` or `pending` in the existing run state,
+and refreshes the existing handoff's `dispatch_ready` and remaining operator
+commands. Re-running publish keeps the same issues but requires fresh status
+verification. Only a current `dispatch_ready: true` result authorizes handoff;
+a pending result is not a dispatch instruction. No second classification state
+file, new schema, retry framework or classification writer is introduced.
+
 ## Hand off to orchestrate
 
-`handoff.json` carries profile `standardize-repo`, epic input (or explicit list
+Once status verifies completion, `handoff.json` carries profile `standardize-repo`, epic input (or explicit list
 for the documented fallback or a narrowed scope on an existing epic),
 repository-qualified issues and source wave
 membership. Feed its input to existing `orchestrate/assets/slate-input.mjs`.
