@@ -3166,8 +3166,9 @@ release)
     [ "$(jq 'length' <<<"$release_candidates")" = 0 ] ||
         die "a matching trigger exists; reconcile its attachment instead of releasing"
     # Only a first attempt took a charge. Releasing an unused retry must not
-    # refund the review that actually ran on attempt 1. State is written first;
-    # a later retry repairs the sidecar from this authoritative released state.
+    # refund the review that actually ran on attempt 1. Prepare and validate
+    # the sidecar copy first, write state, then rename the sidecar; a later
+    # retry repairs the sidecar from the authoritative released state.
     release_run=$(jq -r '.run_id // empty' "$state_file")
     release_spend="${state_file%.json}.spend.json"
     payload=$(jq --arg reason "$note" --arg at "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" '

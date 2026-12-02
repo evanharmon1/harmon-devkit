@@ -2914,6 +2914,16 @@ cp -a "$repo" "$unreceipted_repo"
     fail "public writer rejected the real-registry required-Copilot receipt"
 pass "required Copilot authenticates through strict validation and the public writer while Codex is optional; fabricated, omitted, duplicate, stale-head, and stale-counter evidence refuse"
 
+# Create a valid terminal record whose latest PR binding names a different PR.
+binding_repo="$tmp/cross-other-binding-repo"
+cp -a "$repo" "$binding_repo"
+(cd "$binding_repo" && RUN_RECORD_OWNER_TOKEN="$(token_for s-requested-reviewer)" node "$capture_writer" bind-pr \
+    --slate s-requested-reviewer --session alice --run-id run-requested-reviewer \
+    --number 494 --url https://github.com/example/repo/pull/494 --at 2026-10-01T00:59:00Z) >/dev/null
+(cd "$binding_repo" && RUN_RECORD_OWNER_TOKEN="$(token_for s-requested-reviewer)" node "$capture_writer" close \
+    --slate s-requested-reviewer --session alice --run-id run-requested-reviewer \
+    --outcome capped --exit 'fixture ended on another PR' --at 2026-10-01T01:00:00Z) >/dev/null
+
 # A terminal prior owner run can authorize catch-up in a follow-up run.
 cross_repo="$tmp/cross-run-repo"
 cp -a "$repo" "$cross_repo"
@@ -2937,7 +2947,11 @@ node "$asset_dir/lib/integrator-review-authority.mjs" require-catch-up-receipt "
     fail "terminal previous run should authorize catch-up without its token"
 cross_old="$cross_repo/.git/dev-flow-v2/runs/run-requested-reviewer"
 cp "$cross_old/run.json" "$tmp/cross-original.json"
-for cross_case in active forged mismatch missing unreceipted symlink wrong-run malformed; do
+# Keep the run and its binding valid while removing terminal checker evidence.
+jq '.last_reviewed_verdict=null' "$tmp/cross-state.json" >"$tmp/cross-no-terminal.json"
+expect_refused "cross-run checker has no terminal review" "previous run checker state has no terminal review to receipt" \
+    node "$asset_dir/lib/integrator-review-authority.mjs" require-catch-up-receipt "$cross_record" "$tmp/cross-no-terminal.json" "$integration_head"
+for cross_case in active forged mismatch other-binding missing unreceipted symlink wrong-run malformed; do
     cp "$tmp/cross-original.json" "$cross_old/run.json"
     case "$cross_case" in
     active)
@@ -2951,6 +2965,11 @@ for cross_case in active forged mismatch missing unreceipted symlink wrong-run m
     mismatch)
         jq '.pr_bindings[-1].number=494' "$tmp/cross-original.json" >"$cross_old/run.json"
         cross_reason='previous run record failed strict validation'
+        ;;
+    other-binding)
+        mv "$cross_old" "$tmp/cross-receipted"
+        cp -a "$binding_repo/.git/dev-flow-v2/runs/run-requested-reviewer" "$cross_old"
+        cross_reason='previous run does not bind this PR'
         ;;
     missing)
         rm "$cross_old/run.json"
@@ -2979,7 +2998,7 @@ for cross_case in active forged mismatch missing unreceipted symlink wrong-run m
         fail "cross-run catch-up accepted $cross_case evidence"
     grep -qF "$cross_reason" <<<"$cross_out" || fail "$cross_case refused for the wrong reason: $cross_out"
     case "$cross_case" in
-    unreceipted)
+    unreceipted | other-binding)
         rm -rf "$cross_old"
         mv "$tmp/cross-receipted" "$cross_old"
         ;;

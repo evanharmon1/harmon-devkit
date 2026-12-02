@@ -3444,9 +3444,11 @@ restored safely after independent planning edits.
 
 ## Retain each cycle before moving its head
 
-An owner `reserve` naming `--run-id` or `--record "<record dir>"` requires an
-explicit `--timeout-min` (10–15 minutes). A missing window is refused before
-state or counters change. Capture reserve authority immediately, then capture
+An owner attempt-1 `reserve` naming `--run-id` or `--record "<record dir>"`
+requires an explicit `--timeout-min` of at least 10 minutes, with no upper
+bound. A retry inherits attempt 1's persisted timeout. A missing first-attempt
+window is refused before state or counters change. Capture reserve authority
+immediately, then capture
 attach authority once the checker reports a terminal observation. Dispatch
 and receipt the actual integrator pass **before** catch-up or remediation.
 `update-branch --record` enforces this for catch-up; `run-record.mjs
