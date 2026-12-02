@@ -59,7 +59,7 @@ class FleetRunTest(unittest.TestCase):
                 (checkout / '.copier-answers.yml').write_text(json.dumps({'_commit': row['template_commit']}))
                 (checkout / '.skills-sync.yaml').write_text(json.dumps({'source': {'ref': row['skills_pin']}}))
         self.metadata['epic'] = copy.deepcopy(self.metadata['fleet/home'])
-        self.metadata['epic']['labels'] += ['umbrella']
+        self.metadata['epic']['labels'] += ['epic']
         self.fake_tools()
 
     def fake_tools(self):
@@ -131,11 +131,17 @@ else: sys.exit(1)
 from pathlib import Path
 name=Path(sys.argv[1]).name; a=sys.argv[2:]
 with open(os.environ['FAKE_HELPERS'],'a') as f: f.write(name+' '+json.dumps(a)+'\\n')
-if os.environ.get('FAKE_HELPER_EXIT'): sys.exit(int(os.environ['FAKE_HELPER_EXIT']))
+if os.environ.get('FAKE_HELPER_EXIT'):
+ if os.environ.get('FAKE_HELPER_STDERR'): print(os.environ['FAKE_HELPER_STDERR'],file=sys.stderr)
+ if os.environ.get('FAKE_HELPER_STDOUT'): print(os.environ['FAKE_HELPER_STDOUT'])
+ sys.exit(int(os.environ['FAKE_HELPER_EXIT']))
 if name=='check-issue-metadata.sh':
  labels=[a[i+1] for i,x in enumerate(a) if x in ('--label','--work-type-label')]
  if len(set(labels))!=len(labels):
   print('label is proposed more than once',file=sys.stderr); sys.exit(1)
+ family_count=len(set(labels)&{'epic','umbrella'})
+ if family_count>1:
+  print("exclusive label family 'initiative' has "+str(family_count)+" proposed values",file=sys.stderr); sys.exit(1)
 if name=='triage-apply.sh':
  print('--execute requires TRIAGE_EXECUTE=1',file=sys.stderr); sys.exit(2)
 
@@ -265,6 +271,25 @@ if name=='triage-apply.sh':
         os.environ['FAKE_HELPER_EXIT'] = '1'
         with self.assertRaises((ValueError, subprocess.CalledProcessError)):
             self.publish()
+        self.assertEqual(self.state()['creates'], 0)
+
+    def test_cli_reports_helper_stderr(self):
+        self.assertEqual(self.cli('plan').returncode, 0)
+        os.environ.update(FAKE_HELPER_EXIT='7', FAKE_HELPER_STDERR='fixture metadata refusal on stderr',
+                          FAKE_HELPER_STDOUT='fixture stdout must not replace stderr')
+        result = self.cli('publish')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('fixture metadata refusal on stderr', result.stderr)
+        self.assertNotIn('fixture stdout must not replace stderr', result.stderr)
+        self.assertEqual(self.state()['creates'], 0)
+
+    def test_cli_reports_helper_stdout_when_stderr_empty(self):
+        self.assertEqual(self.cli('plan').returncode, 0)
+        os.environ.update(FAKE_HELPER_EXIT='7', FAKE_HELPER_STDERR='',
+                          FAKE_HELPER_STDOUT='fixture metadata refusal on stdout')
+        result = self.cli('publish')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('fixture metadata refusal on stdout', result.stderr)
         self.assertEqual(self.state()['creates'], 0)
 
     def test_link_auth_failure_not_success(self):
@@ -446,7 +471,8 @@ if name=='triage-apply.sh':
         creates = [json.loads(line) for line in self.log.read_text().splitlines()
                    if json.loads(line)[:2] == ['issue','create']]
         labels = [[a[i+1] for i,x in enumerate(a) if x=='--label'] for a in creates]
-        self.assertTrue('umbrella' in labels[0] and all('umbrella' not in group and 'epic' not in group
+        self.assertTrue('epic' in labels[0] and 'umbrella' not in labels[0]
+                        and all('umbrella' not in group and 'epic' not in group
                                                      for group in labels[1:]))
         home = next(i for i in self.state()['issues']['fleet/home'].values()
                     if i['title'].startswith('(standardize)'))
@@ -493,6 +519,7 @@ console.log(JSON.stringify(await resolveSlateInput({repo:'fleet/home',issues:raw
                                        for a in creates))
 
     def test_epic_create_carries_epic_label(self):
+        self.metadata['epic']['labels'].remove('epic')
         self.publish()
         creates = [json.loads(line) for line in self.log.read_text().splitlines()
                    if json.loads(line)[:2] == ['issue', 'create']]
@@ -501,11 +528,27 @@ console.log(JSON.stringify(await resolveSlateInput({repo:'fleet/home',issues:raw
         self.assertTrue(all('epic' not in group for group in labels[1:]))
 
     def test_existing_epic_label_is_not_duplicated(self):
-        self.metadata['epic']['labels'].append('epic')
         self.publish()
         creates = [json.loads(line) for line in self.log.read_text().splitlines()
                    if json.loads(line)[:2] == ['issue', 'create']]
         self.assertEqual([creates[0][i+1] for i,x in enumerate(creates[0]) if x == '--label'].count('epic'), 1)
+
+    def test_epic_from_umbrella_metadata_replaces_initiative(self):
+        self.metadata['epic']['labels'].remove('epic')
+        self.metadata['epic']['labels'].append('umbrella')
+        self.publish()
+        creates = [json.loads(line) for line in self.log.read_text().splitlines()
+                   if json.loads(line)[:2] == ['issue', 'create']]
+        labels = [creates[0][i+1] for i,x in enumerate(creates[0]) if x == '--label']
+        self.assertIn('epic', labels)
+        self.assertNotIn('umbrella', labels)
+
+    def test_existing_epic_with_umbrella_is_not_silently_rewritten(self):
+        self.metadata['epic']['labels'].append('umbrella')
+        with self.assertRaises(subprocess.CalledProcessError) as raised:
+            self.publish()
+        self.assertIn("exclusive label family 'initiative' has 2 proposed values", raised.exception.stderr)
+        self.assertEqual(self.state()['creates'], 0)
 
     def test_missing_ai_generated_refuses_plan(self):
         self.metadata['tools/kit']['labels'].remove('ai-generated')
@@ -665,6 +708,17 @@ console.log(JSON.stringify(await resolveSlateInput({repo:'fleet/home',issues:raw
         self.assertIn('Covers three modes', text)
         self.assertTrue(all(mode in text for mode in ['new-repo', 'adopt-existing', 'update', 'audit']))
         self.assertTrue('bare invocation' in text and 'single-repository form' in text)
+
+    def test_reference_example_and_argument_parse_boundary(self):
+        text = (ASSETS.parent / 'references' / 'fleet-run.md').read_text()
+        example = text.split('```yaml\n', 1)[1].split('```', 1)[0]
+        result = subprocess.run(['yq', '-o=json', '-I=0', '.'], input=example,
+                                capture_output=True, text=True, check=True)
+        labels = json.loads(result.stdout)['epic']['labels']
+        self.assertIn('epic', labels)
+        self.assertNotIn('umbrella', labels)
+        self.assertIn('once the arguments parse', text)
+        self.assertIn('usage error leaves the previous file', text)
 
 
 if __name__ == '__main__':

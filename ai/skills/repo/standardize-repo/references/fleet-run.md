@@ -70,7 +70,7 @@ epic:
   checkout: /path/to/home
   owner_type: personal
   work_type: task
-  labels: [ai-generated, epic, umbrella, area:tooling, layer:integration, domain:delivery]
+  labels: [ai-generated, epic, area:tooling, layer:integration, domain:delivery]
   impact: medium
   risk: low
   complexity: s
@@ -169,9 +169,9 @@ resolve any ambiguous reservation with live evidence before retrying. The state
 file grants no ownership and never overrides a conflicting live marker.
 Saved sub-issue links are the union of links read, so a child detached by hand after publish makes the next publish for that release refuse with "saved sub-issue link is not visible"; re-attach the child or start a new release run.
 
-At the start of every plan or publish phase, before any check can refuse, remove
-`handoff.json`; write it only after the complete publish succeeds. A refused plan
-or failed publish leaves no handoff file. No further
+At the start of the plan and publish phases, once the arguments parse, remove
+`handoff.json`; write it only after the complete publish succeeds. A usage error leaves the previous file.
+A refused plan or failed publish after parsing leaves no handoff file. No further
 lifecycle state is maintained for that rule.
 
 Seed [the existing report marker pairs](fleet-report.md#marked-regions), using

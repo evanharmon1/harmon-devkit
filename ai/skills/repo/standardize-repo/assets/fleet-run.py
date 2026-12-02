@@ -208,6 +208,7 @@ def authored(plan, target, body, title, output, skills, number=None):
     body_file.write_text(body)
     labels = list(meta['labels'])
     if not target and 'epic' not in labels:
+        labels = [label for label in labels if label != 'umbrella']
         labels.append('epic')
     if meta['owner_type'] == 'personal':
         labels += [f'{k}:{meta[k]}' for k in ['impact', 'risk', 'complexity']]
@@ -436,4 +437,6 @@ if __name__ == '__main__':
         main()
     except (ValueError, decisions.Invalid, OSError, subprocess.SubprocessError) as error:
         print(f'fleet-run: {error}', file=sys.stderr)
+        if isinstance(error, subprocess.CalledProcessError):
+            print((error.stderr or error.stdout or '').rstrip(), file=sys.stderr)
         sys.exit(1)
