@@ -4,6 +4,7 @@ import importlib.util
 import copy
 import json
 import os
+import shlex
 import shutil
 from pathlib import Path
 import subprocess
@@ -203,6 +204,14 @@ if name=='triage-apply.sh':
                 entry['ruling'] = json.dumps(payload)
         self.assertEqual([r['repo'] for r in self.plan()['targets']], ['orchard/web'])
 
+    def test_repository_scope_filters_other_targets(self):
+        for entry in self.decisions['releases']['v3']:
+            payload = json.loads(entry['ruling'])
+            if payload['key'] == 'scope':
+                payload['answer'] = {'kind': 'repository', 'repository': 'orchard/web'}
+                entry['ruling'] = json.dumps(payload)
+        self.assertEqual([r['repo'] for r in self.plan()['targets']], ['orchard/web'])
+
     def test_complete_metadata_required(self):
         del self.metadata['orchard/web']['labels']
         with self.assertRaisesRegex(ValueError, 'metadata'):
@@ -303,11 +312,61 @@ if name=='triage-apply.sh':
         result = self.cli('publish')
         self.assertTrue(result.returncode != 0 and not self.log.exists())
 
+    def test_replan_and_refused_publish_leave_no_handoff(self):
+        self.assertEqual(self.cli('plan').returncode, 0)
+        self.assertEqual(self.cli('publish').returncode, 0)
+        handoff = self.root / 'output' / 'handoff.json'
+        self.assertTrue(handoff.is_file())
+        for entry in self.decisions['releases']['v3']:
+            payload = json.loads(entry['ruling'])
+            if payload['key'] == 'scope':
+                payload['answer'] = {'kind': 'repository', 'repository': 'orchard/web'}
+                entry['ruling'] = json.dumps(payload)
+        self.decision_file.write_text(json.dumps(self.decisions))
+        result = self.cli('plan')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(handoff.exists(), 're-plan retained the old handoff')
+        (self.root / 'output' / 'plan.json').unlink()
+        result = self.cli('publish')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('inputs changed or no reviewed plan', result.stderr)
+        self.assertFalse(handoff.exists())
+
+    def test_cli_refusal_clears_handoff_before_input_checks(self):
+        self.assertEqual(self.cli('plan').returncode, 0)
+        self.assertEqual(self.cli('publish').returncode, 0)
+        handoff = self.root / 'output' / 'handoff.json'
+        published = handoff.read_text()
+        self.metadata['epic']['labels'] = []
+        for phase in ['plan', 'publish']:
+            with self.subTest(phase=phase):
+                handoff.write_text(published)
+                result = self.cli(phase, approval=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('metadata', result.stderr)
+                self.assertFalse(handoff.exists())
+
     def test_stale_inventory_refused(self):
         path = Path(self.metadata['tools/kit']['checkout']) / '.skills-sync.yaml'
         path.write_text('{"source":{"ref":"v9"}}')
         with self.assertRaisesRegex(ValueError, 'stale inventory'):
             self.plan()
+
+    def test_moved_default_snapshot_refused(self):
+        command = self.run.command
+        def moved(args, **kwargs):
+            return 'b' * 40 if args[-1] == 'refs/remotes/origin/HEAD' else command(args, **kwargs)
+        with unittest.mock.patch.object(self.run, 'command', side_effect=moved):
+            with self.assertRaisesRegex(ValueError, 'default snapshot moved'):
+                self.plan()
+
+    def test_other_release_run_state_refused(self):
+        output = self.root / 'output'
+        output.mkdir()
+        (output / 'run-state.json').write_text(json.dumps(dict(key='another-release', issues={}, links=[])))
+        with self.assertRaisesRegex(ValueError, 'output directory belongs to another fleet release'):
+            self.publish()
+        self.assertEqual(self.state()['creates'], 0)
 
     def test_pending_create_refuses_retry(self):
         output = self.root / 'output'
@@ -433,6 +492,21 @@ console.log(JSON.stringify(await resolveSlateInput({repo:'fleet/home',issues:raw
         self.assertTrue(creates and all('ai-generated' in [a[i+1] for i,x in enumerate(a) if x=='--label']
                                        for a in creates))
 
+    def test_epic_create_carries_epic_label(self):
+        self.publish()
+        creates = [json.loads(line) for line in self.log.read_text().splitlines()
+                   if json.loads(line)[:2] == ['issue', 'create']]
+        labels = [[a[i+1] for i,x in enumerate(a) if x == '--label'] for a in creates]
+        self.assertIn('epic', labels[0])
+        self.assertTrue(all('epic' not in group for group in labels[1:]))
+
+    def test_existing_epic_label_is_not_duplicated(self):
+        self.metadata['epic']['labels'].append('epic')
+        self.publish()
+        creates = [json.loads(line) for line in self.log.read_text().splitlines()
+                   if json.loads(line)[:2] == ['issue', 'create']]
+        self.assertEqual([creates[0][i+1] for i,x in enumerate(creates[0]) if x == '--label'].count('epic'), 1)
+
     def test_missing_ai_generated_refuses_plan(self):
         self.metadata['tools/kit']['labels'].remove('ai-generated')
         with self.assertRaisesRegex(ValueError,'ai-generated'):
@@ -465,10 +539,19 @@ console.log(JSON.stringify(await resolveSlateInput({repo:'fleet/home',issues:raw
                         and before == {k:os.environ.get(k) for k in before})
 
     def test_commands_are_one_shell_quoted_line_per_repository(self):
+        checkout = Path(self.metadata['tools/kit']['checkout'])
+        spaced = checkout.with_name('tools kit')
+        checkout.rename(spaced)
+        self.metadata['tools/kit']['checkout'] = str(spaced)
         result = self.publish()
         self.assertTrue(len(result['classification_commands']) == 2
                         and all(isinstance(line,str) and '\n' not in line and 'triage -- --execute' in line
                                 for line in result['classification_commands']))
+        note = ('Advisory: classify tools/kit#11 with Impact=medium, Risk=low, '
+                'Complexity=s; preserve existing values and verify derived Tier; '
+                'the execute run is repository-wide.')
+        self.assertEqual(shlex.split(result['classification_commands'][0]),
+                         ['task', '--dir', str(spaced), 'triage', '--', '--execute', note])
 
     def test_plan_prints_approval_digest(self):
         result = self.cli('plan')
@@ -504,9 +587,14 @@ console.log(JSON.stringify(await resolveSlateInput({repo:'fleet/home',issues:raw
         state = self.state()
         state['links'].append(dict(id=4242))
         self.store.write_text(json.dumps(state))
+        self.publish()
         handoff = json.loads((self.root/'output'/'handoff.json').read_text())
         self.assertEqual(handoff['input'],dict(kind='list',urls=[
             f'https://github.com/{ref.replace("#","/issues/")}' for ref in result['issues']]))
+
+    def test_handoff_waves_contain_only_their_target_issues(self):
+        self.assertEqual(self.publish()['waves'], [dict(wave=2, issues=['tools/kit#11']),
+                                                  dict(wave=4, issues=['orchard/web#12'])])
 
     def test_lagging_link_read_preserves_journal_and_never_reattaches(self):
         self.publish()
@@ -533,8 +621,8 @@ console.log(JSON.stringify(await resolveSlateInput({repo:'fleet/home',issues:raw
         del self.metadata['tools/kit']
         result = self.publish()
         self.assertEqual(len(result['classification_commands']),1)
-        self.assertIn('#12:',result['classification_commands'][0])
-        self.assertNotIn('#11:',result['classification_commands'][0])
+        self.assertIn('orchard/web#12 with',result['classification_commands'][0])
+        self.assertNotIn('tools/kit#11',result['classification_commands'][0])
 
     def test_failed_publish_leaves_no_handoff_file(self):
         self.publish()
@@ -570,6 +658,13 @@ console.log(JSON.stringify(await resolveSlateInput({repo:'fleet/home',issues:raw
         text = (ASSETS.parent / 'SKILL.md').read_text()
         self.assertTrue('Bare `/standardize-repo`' in text and 'references/fleet-run.md' in text
                         and '/standardize-repo <repo-or-path> audit' in text)
+
+    def test_description_has_complete_mode_routing(self):
+        text = (ASSETS.parent / 'SKILL.md').read_text().split('---', 2)[1]
+        self.assertNotIn('approval. Explicit\n', text)
+        self.assertIn('Covers three modes', text)
+        self.assertTrue(all(mode in text for mode in ['new-repo', 'adopt-existing', 'update', 'audit']))
+        self.assertTrue('bare invocation' in text and 'single-repository form' in text)
 
 
 if __name__ == '__main__':

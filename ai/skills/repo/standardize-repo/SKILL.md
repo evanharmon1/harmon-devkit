@@ -6,10 +6,10 @@ description: >-
   harmon-init", "scaffold a new repo with my conventions", "set up a new project",
   "adopt the template", "bring this repo up to my standards", "standardize this repo",
   or "audit this repo against my standards / check what's missing". A bare invocation
-  starts an inventory-driven fleet run with operator-reviewed plan approval. Explicit
+  starts an inventory-driven fleet run with operator-reviewed plan approval.
   A request that names one repository selects the single-repository form, never
-  the bare fleet run. Explicit modes are new-repo, adopt-existing, update and audit. Trigger it even if the
-  user doesn't say the word "skill".
+  the bare fleet run. Covers three modes: new-repo, adopt-existing and update,
+  plus a read-only audit. Trigger it even if the user doesn't say the word "skill".
 allowed-tools: Bash, Read, Write, Edit, Grep, Glob, Task, WebFetch
 ---
 

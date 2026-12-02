@@ -166,13 +166,12 @@ the live list. Thus even a lagging list cannot create duplicates. A failed creat
 leaves a pending reservation: if the matching issue is not visible, stop for
 parent reconciliation rather than guessing the write failed. Keep the file;
 resolve any ambiguous reservation with live evidence before retrying. The state
-file grants no ownership and never overrides a conflicting live marker. Saved
-link IDs are retained by union with each read so a lagging read cannot erase
-confirmed attachments; an invisible saved link stops for reconciliation rather
-than being attached a second time.
+file grants no ownership and never overrides a conflicting live marker.
+Saved sub-issue links are the union of links read, so a child detached by hand after publish makes the next publish for that release refuse with "saved sub-issue link is not visible"; re-attach the child or start a new release run.
 
-At the start of publish, remove `handoff.json`; write it only after the complete
-publish succeeds. A failed partial publish leaves no handoff file. No further
+At the start of every plan or publish phase, before any check can refuse, remove
+`handoff.json`; write it only after the complete publish succeeds. A refused plan
+or failed publish leaves no handoff file. No further
 lifecycle state is maintained for that rule.
 
 Seed [the existing report marker pairs](fleet-report.md#marked-regions), using

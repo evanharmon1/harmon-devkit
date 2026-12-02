@@ -207,6 +207,8 @@ def authored(plan, target, body, title, output, skills, number=None):
     body_file = output / ('draft-' + digest([repo, title]) + '.md')
     body_file.write_text(body)
     labels = list(meta['labels'])
+    if not target and 'epic' not in labels:
+        labels.append('epic')
     if meta['owner_type'] == 'personal':
         labels += [f'{k}:{meta[k]}' for k in ['impact', 'risk', 'complexity']]
     check = [helper(skills, 'track-work', 'check-issue-metadata.sh'), '--repo', repo,
@@ -383,8 +385,9 @@ def classification_commands(plan, issues):
     commands = []
     for target, issue in zip(plan['targets'], issues):
         meta = target['metadata']
-        note = (f"Only {issue}: Impact={meta['impact']}, Risk={meta['risk']}, "
-                f"Complexity={meta['complexity']}; preserve existing values and verify derived Tier.")
+        note = (f"Advisory: classify {issue} with Impact={meta['impact']}, Risk={meta['risk']}, "
+                f"Complexity={meta['complexity']}; preserve existing values and verify derived Tier; "
+                "the execute run is repository-wide.")
         commands.append(shlex.join(['task', '--dir', meta['checkout'], 'triage', '--', '--execute', note]))
     return commands
 
@@ -402,6 +405,8 @@ def main():
     parser.add_argument('--skills-root', type=Path, default=(ASSETS.parents[1]
                         if (ASSETS.parents[1] / 'track-work').is_dir() else ASSETS.parents[2]))
     args = parser.parse_args()
+    if args.phase in ('plan', 'publish') and args.output:
+        (args.output / 'handoff.json').unlink(missing_ok=True)
     data = decisions.read_yaml(args.inventory)
     if args.phase == 'inventory':
         result = dict(repositories=[dict(repository=r['repository'], wave=r['wave'])
