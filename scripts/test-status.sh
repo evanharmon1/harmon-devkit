@@ -37,6 +37,9 @@ rest_lib="./scripts/lib/gh-rest.sh"
 TMP="$(mktemp -d)"
 trap 'rm -rf "${TMP}"' EXIT
 
+# Optional latency probe: delay the auth-status call in each marked genuine-delay row.
+first_gh_call_delay="${STATUS_TEST_FIRST_GH_CALL_DELAY:-}"
+
 # status.sh branches its remedy text on FOREMAN_DEVCONTAINER (unset = dev
 # posture, "bot", "agent"), and the bot and agent profiles export it — plus a
 # preset GH_TOKEN / GITHUB_TOKEN — into every process; gh and the REST helper
@@ -51,6 +54,13 @@ for _ambient in $(compgen -e); do
     esac
 done
 unset _ambient
+STUB_FIRST_GH_CALL_DELAY="${first_gh_call_delay}"
+STUB_FIRST_GH_CALL_MARKER="${TMP}/first-gh-call-delayed"
+STUB_FIRST_GH_CALL_LOG="${TMP}/first-gh-call-delay-log"
+: >"${STUB_FIRST_GH_CALL_LOG}"
+export STUB_FIRST_GH_CALL_DELAY STUB_FIRST_GH_CALL_MARKER STUB_FIRST_GH_CALL_LOG
+STUB_FIRST_GH_CALL_PROBE_ID=""
+export STUB_FIRST_GH_CALL_PROBE_ID
 
 # Four fixture roots, each holding a copy of the script under test:
 #   with-board  — has the board tooling, so the check applies
@@ -153,6 +163,13 @@ make_stub() {
         # network call that a stub happily answers is to look at the log.
         echo 'if [ -n "${STUB_CALLS:-}" ]; then echo "$*" >>"$STUB_CALLS"; fi'
         echo 'if [ -n "${STUB_HOST_AUDIT:-}" ]; then printf "%s|%s|%s\n" "${GH_HOST:-}" "${GH_REPO:-}" "$*" >>"$STUB_HOST_AUDIT"; fi'
+        cat <<'FIRST_CALL_DELAY'
+if [ -n "${STUB_FIRST_GH_CALL_DELAY:-}" ] && [ ! -e "${STUB_FIRST_GH_CALL_MARKER}" ]; then
+    : >"${STUB_FIRST_GH_CALL_MARKER}"
+    printf '%s|%s\n' "${STUB_FIRST_GH_CALL_PROBE_ID:-}" "$*" >>"${STUB_FIRST_GH_CALL_LOG}"
+    sleep "${STUB_FIRST_GH_CALL_DELAY}"
+fi
+FIRST_CALL_DELAY
         cat <<'BOUND_STUB'
 if [ "${GH_STUB_REQUIRE_BOUND:-0}" = 1 ]; then
     case "$1 $2" in
@@ -1193,15 +1210,20 @@ fi
 
 # run_rest_budget_cases LABEL ROW... — verify proxy-false-negative REST fallback
 # behavior and recorded timeout budget 1 <= b <= N - effective_elapsed - 1
-# across D:N:user_mode:expected_text[:elapsed_override] rows.
+# across D:N:user_mode:expected_text[:elapsed_override[:delay_probe_id]] rows.
 run_rest_budget_cases() {
     local label="$1" row="" auth_delay="" network_timeout="" user_mode="" expected_text=""
-    local elapsed_override="" effective_elapsed="" out="" rest_budget=""
+    local elapsed_override="" delay_probe_id="" effective_elapsed="" out="" rest_budget=""
     shift
     for row in "$@"; do
         elapsed_override=""
-        IFS=':' read -r auth_delay network_timeout user_mode expected_text elapsed_override <<<"${row}"
+        delay_probe_id=""
+        IFS=':' read -r auth_delay network_timeout user_mode expected_text elapsed_override delay_probe_id <<<"${row}"
         effective_elapsed="${elapsed_override:-${auth_delay}}"
+        STUB_FIRST_GH_CALL_PROBE_ID="${delay_probe_id}"
+        if [ -n "${delay_probe_id}" ] && [ -n "${STUB_FIRST_GH_CALL_DELAY}" ]; then
+            rm -f "${STUB_FIRST_GH_CALL_MARKER}"
+        fi
         make_stub proxy-false-negative
         : >"${STUB_CALLS}"
         : >"${timeout_calls}"
@@ -1226,6 +1248,10 @@ run_rest_budget_cases() {
         [ "${rest_budget}" -ge 1 ] &&
             [ "${rest_budget}" -le "$((network_timeout - effective_elapsed - 1))" ] ||
             fail "REST budget ${rest_budget} violates 1 <= b <= $((network_timeout - effective_elapsed - 1)) at N=${network_timeout}, elapsed=${effective_elapsed}"
+        if [ -n "${delay_probe_id}" ] && [ -n "${STUB_FIRST_GH_CALL_DELAY}" ]; then
+            [ "$(grep -Fxc "${delay_probe_id}|auth status --active --hostname github.com" "${STUB_FIRST_GH_CALL_LOG}" || true)" -eq 1 ] ||
+                fail "${delay_probe_id} did not observe exactly one delayed first auth-status call; the delay marker may not have been reset"
+        fi
     done
 }
 
@@ -1235,10 +1261,11 @@ if [ -n "$phase_timeout" ]; then
     # No assertion reads a wall-clock timestamp or finish time; only bounded termination,
     # output wording, and the recorded timeout budget 1 <= b <= N - effective_elapsed - 1 are asserted.
     # The seam-driven row checks budget=1 (1 s wait, catching real-clock fallback at REST),
-    # while the genuine D=3 hang row keeps criterion 1's >= 3 s tolerance self-assertion.
+    # The genuine D=3 row is delay-probed independently so this suite run proves
+    # the widened row itself still passes under the injected latency.
     bounded_rest_cases=(
-        "0:6:hangs:not authenticated -- skipping:4" # seam elapsed=4 -> remaining = 6 - 4 - 1 = 1 s (1 s kill; real-clock fallback gives 5 > 1 and fails)
-        "3:10:hangs:not authenticated -- skipping"  # remaining = 10 - 3 - 1 = 6; hang outcome tolerates >= 4 s extra latency (5 s raw, 4 s with 1 s SECONDS overstatement) on top of D=3
+        "0:6:hangs:not authenticated -- skipping:4"                            # seam elapsed=4 -> remaining = 6 - 4 - 1 = 1 s (1 s kill; real-clock fallback gives 5 > 1 and fails)
+        "3:14:hangs:not authenticated -- skipping::bounded-rest-genuine-delay" # remaining = 14 - 3 - 1 = 10; probe proves this row itself receives the injected latency
     )
     run_rest_budget_cases "bounded-REST case" "${bounded_rest_cases[@]}"
 fi
@@ -1515,16 +1542,22 @@ if [ -n "$phase_timeout" ]; then
     # No assertion reads a wall-clock timestamp or finish time; only bounded retry
     # execution, output wording, and the recorded timeout budget 1 <= b <= N - effective_elapsed - 1 are asserted.
     # The seam-driven row waits 1 s and catches real-clock fallback at retry;
-    # the genuine D=4 rows keep criterion 1's >= 3 s tolerance self-assertion.
+    # Each genuine D=4 row is independently delay-probed; a missing marker reset
+    # leaves its row id absent from the delay log and fails this table-driven check.
     legacy_retry_cases=(
-        "0:7:30:timed out:5"         # seam elapsed=5 -> remaining = 7 - 5 - 1 = 1 s (1 s kill; real-clock fallback gives 6 > 1 and fails)
-        "4:11:30:timed out"          # remaining = 11 - 4 - 1 = 6; timeout outcome tolerates >= 4 s extra latency (5 s raw, 4 s with 1 s SECONDS overstatement) on top of D=4
-        "4:11:0:token has 'project'" # remaining = 11 - 4 - 1 = 6; tolerates >= 3 s extra latency (5 s raw, 4 s with 1 s SECONDS overstatement) on top of D=4
+        "0:7:30:timed out:5"                                # seam elapsed=5 -> remaining = 7 - 5 - 1 = 1 s (1 s kill; real-clock fallback gives 6 > 1 and fails)
+        "4:15:30:timed out::genuine-delay-timeout"          # remaining = 15 - 4 - 1 = 10; probe proves this row itself receives the injected latency
+        "4:15:0:token has 'project'::genuine-delay-success" # same budget assertion for the no-retry-delay path; also independently probed
     )
     for row in "${legacy_retry_cases[@]}"; do
         elapsed_override=""
-        IFS=':' read -r active_delay network_timeout no_active_delay expected_text elapsed_override <<<"${row}"
+        delay_probe_id=""
+        IFS=':' read -r active_delay network_timeout no_active_delay expected_text elapsed_override delay_probe_id <<<"${row}"
         effective_elapsed="${elapsed_override:-${active_delay}}"
+        STUB_FIRST_GH_CALL_PROBE_ID="${delay_probe_id}"
+        if [ -n "${delay_probe_id}" ] && [ -n "${STUB_FIRST_GH_CALL_DELAY}" ]; then
+            rm -f "${STUB_FIRST_GH_CALL_MARKER}"
+        fi
         make_stub no-active-flag
         : >"$STUB_CALLS"
         : >"${timeout_calls}"
@@ -1554,6 +1587,10 @@ if [ -n "$phase_timeout" ]; then
         [ "${retry_budget}" -ge 1 ] &&
             [ "${retry_budget}" -le "$((network_timeout - effective_elapsed - 1))" ] ||
             fail "legacy-retry budget ${retry_budget} violates 1 <= b <= $((network_timeout - effective_elapsed - 1)) at N=${network_timeout}, elapsed=${effective_elapsed}"
+        if [ -n "${delay_probe_id}" ] && [ -n "${STUB_FIRST_GH_CALL_DELAY}" ]; then
+            [ "$(grep -Fxc "${delay_probe_id}|auth status --active --hostname github.com" "${STUB_FIRST_GH_CALL_LOG}" || true)" -eq 1 ] ||
+                fail "${delay_probe_id} did not observe exactly one delayed first auth-status call; the delay marker may not have been reset"
+        fi
     done
 
     echo "==> a failed old gh retry recovers with exactly one bounded REST probe"
