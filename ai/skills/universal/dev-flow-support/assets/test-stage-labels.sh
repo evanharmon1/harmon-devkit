@@ -85,6 +85,28 @@ objects.issue.labels = objects.issue.labels.filter((label) => label.name !== 'pa
 record.outcome = 'abandoned'
 reconcileLabels(input, gh)
 assert.deepEqual(objects['21'].labels, [])
+// Terminal projection runs after sibling-aware cleanup of this delivery.
+// Closing one run must not undo the helper's retention for another delivery.
+for (const sibling of [true, false]) {
+  objects.issue.labels = [{ name: 'feature' }, { name: 'stage:integration' }]
+  objects['21'].state = 'CLOSED'
+  objects['21'].labels = []
+  objects['22'].state = sibling ? 'OPEN' : 'CLOSED'
+  objects['22'].labels = sibling ? [{ name: 'Stage:Integration' }, { name: 'fixing' }] : []
+  reconcileLabels(input, gh)
+  assert.deepEqual(objects['22'].labels, sibling ? [{ name: 'Stage:Integration' }] : [], 'ended run preserves the open sibling integration marker')
+  assert.deepEqual(objects.issue.labels, [{ name: 'feature' }, ...(sibling ? [{ name: 'stage:integration' }] : [])], 'issue retains integration only while an open delivery carries it')
+  reconcileLabels(input, gh) // retry does not remove the retained marker
+}
+// Handoff and readiness still clear the stage even on an ended run.
+for (const exclusion of ['handoff', 'parked', 'merge-ready']) {
+  objects.issue.labels = [{ name: 'feature' }, { name: 'stage:integration' }]
+  objects['22'].state = 'OPEN'
+  objects['22'].labels = [{ name: 'stage:integration' }, ...(exclusion === 'handoff' ? [] : [{ name: exclusion }])]
+  reconcileLabels({ ...input, handedOff: exclusion === 'handoff' }, gh)
+  assert.deepEqual(objects.issue.labels, [{ name: 'feature' }])
+  assert.deepEqual(objects['22'].labels, exclusion === 'handoff' ? [] : [{ name: exclusion }])
+}
 console.log('test-stage-labels: all cases passed')
 JS
 

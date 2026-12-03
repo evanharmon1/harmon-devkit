@@ -1593,4 +1593,19 @@ case ",$(labels_of pr 11)," in
 esac
 ok "promote re-verifies requires_claim_absent after writes and leaves no merge-ready"
 
+# Challenge round 1: a failed projector must not leave competing stages.
+init_fixture
+python3 - "$state_file" <<'PYCASE'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh: state = json.load(fh)
+state["issues"]["42"]["labels"] = [{"name": "stage:security"}]
+state["prs"]["11"]["labels"] = [{"name": "stage:security"}]
+with open(sys.argv[1], "w", encoding="utf-8") as fh: json.dump(state, fh)
+PYCASE
+[ "$(run_lc review-entry --repo "$repo" --issue 42 --pr 11 --branch 42-feat)" = "0" ] ||
+    die "review-entry must repair stale stages: $(cat "$tmp/stderr")"
+[ "$(labels_of issue 42)" = "stage:integration" ] && [ "$(labels_of pr 11)" = "stage:integration" ] ||
+    die "review-entry left competing stages: issue=$(labels_of issue 42); pr=$(labels_of pr 11)"
+ok "review-entry replaces stage:security on both the issue and delivery PR"
+
 printf 'lifecycle-labels tests: %d passed\n' "$pass"

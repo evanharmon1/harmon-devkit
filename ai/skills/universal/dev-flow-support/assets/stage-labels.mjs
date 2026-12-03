@@ -70,6 +70,14 @@ export function reconcileLabels({ record, issue, branch, handedOff = false }, gi
   const wanted = (current) => {
     const open = current.filter(({ state }) => state === 'OPEN')
     const ready = open.some(({ labels }) => labels.some((label) => ['parked', 'merge-ready'].includes(label.toLowerCase())))
+    // Terminal cleanup belongs to the sibling-aware helper. An ended run
+    // must not erase another open delivery's integration marker.
+    if (record.outcome !== null && !handedOff && !ready) {
+      const carriesIntegration = ({ labels }) => labels.some((label) => label.toLowerCase() === 'stage:integration')
+      const openDelivery = current.slice(1).some((object) => object.state === 'OPEN' && carriesIntegration(object))
+      return current.map((object, index) =>
+        carriesIntegration(object) && (index === 0 ? openDelivery : object.state === 'OPEN') ? ['stage:integration'] : [])
+    }
     const shared = current[0].state === 'OPEN' && !ready ? projected : []
     return current.map(({ state }) => state === 'OPEN' ? shared : [])
   }

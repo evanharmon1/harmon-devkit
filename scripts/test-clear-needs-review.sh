@@ -13,6 +13,25 @@ fail() {
     exit 1
 }
 
+# Legacy consumers must invoke exactly the new helper, preserving argv and IO.
+legacy="$PWD/ai/skills/universal/track-work/assets/clear-needs-review.sh"
+[ -x "$legacy" ] || fail "legacy cleanup forwarding entry point is missing"
+mkdir -p "$tmp/compat"
+cp "$legacy" "$tmp/compat/clear-needs-review.sh"
+cat >"$tmp/compat/clear-stage-integration.sh" <<'FORWARD'
+#!/usr/bin/env bash
+printf '<%s>\n' "$@"
+printf 'forwarded stderr\n' >&2
+exit 37
+FORWARD
+chmod +x "$tmp/compat/clear-stage-integration.sh"
+forward_rc=0
+"$tmp/compat/clear-needs-review.sh" --repo 'test-owner/test.repo' --branch 'space stays one argument' >"$tmp/forward.out" 2>"$tmp/forward.err" || forward_rc=$?
+printf '%s\n' '<--repo>' '<test-owner/test.repo>' '<--branch>' '<space stays one argument>' >"$tmp/forward.expected"
+[ "$forward_rc" = 37 ] || fail "legacy entry point changed the helper exit status"
+cmp -s "$tmp/forward.expected" "$tmp/forward.out" || fail "legacy entry point changed arguments or stdout"
+[ "$(cat "$tmp/forward.err")" = 'forwarded stderr' ] || fail "legacy entry point changed stderr"
+
 mkdir -p "$tmp/bin"
 cat >"$tmp/bin/gh" <<'STUB'
 #!/usr/bin/env bash

@@ -454,7 +454,7 @@ jq -n --slurpfile rules "$tmp/rules.json" --arg ev "$event" '
     | ([ $managed[] | select(.value.remove_events | index($ev)) | .key ]) as $explicit_removes
     | ([ $managed[]
          | select(.key as $k | $adds | index($k))
-         | .value.never_coexists_with[] | select($ev != "review-entry" or (startswith("stage:") | not)) ] | unique) as $coexist_removes
+         | .value.never_coexists_with[] ] | unique) as $coexist_removes
     | (($explicit_removes + $coexist_removes) | unique | map(select((. as $k | $adds | index($k)) | not))) as $removes
     | {
         adds: $adds,
