@@ -4,6 +4,7 @@ import importlib.util
 import copy
 import json
 import os
+import re
 import shlex
 import shutil
 from pathlib import Path
@@ -911,6 +912,51 @@ console.log(JSON.stringify(await resolveSlateInput({repo:'fleet/home',issues:raw
         with unittest.mock.patch.object(self.run, 'helper', return_value='reader'), \
              unittest.mock.patch.object(self.run.subprocess, 'run', return_value=policy):
             self.assertIn('work-type', self.run.evaluate_issue(target, row, scan, self.skills))
+
+    def test_status_rejects_non_dispatchable_labels(self):
+        self.publish()
+        plan, output = self.plan(), self.root / 'output'
+        store = self.state()
+        policy = unittest.mock.Mock(stdout=json.dumps({'issue_tier': {'status': 'derived', 'tier': 'standard'}}))
+        def live(endpoint, *args, **kwargs):
+            parts = endpoint.split('/')
+            return store['issues']['/'.join(parts[1:3])][parts[4]]
+        def scan(args, cwd=None, payload=None):
+            target = next(t for t in plan['targets'] if t['repo'] == args[-1])
+            number = 11 if target['repo'] == 'tools/kit' else 12
+            row = self.scan_row(target, number)
+            row['labels'] = store['issues'][target['repo']][str(number)]['labels']
+            return json.dumps(dict(owner_type='User', classification_axes=dict(tier_values=['standard']), open=[row]))
+        def status(runner):
+            with unittest.mock.patch.object(runner, 'api', side_effect=live), \
+                 unittest.mock.patch.object(runner, 'command', side_effect=scan), \
+                 unittest.mock.patch.object(runner, 'helper', return_value='helper'), \
+                 unittest.mock.patch.object(runner.subprocess, 'run', return_value=policy):
+                return runner.status(plan, output, self.skills)
+        source = (ASSETS / 'fleet-run.py').read_text()
+        check = "    if {label.lower() for label in labels} & NON_DISPATCHABLE_LABELS:\n        missing.append('non-dispatchable-label')\n"
+        self.assertEqual(source.count(check), 1)
+        mutant = types.ModuleType('without_dispatch_check')
+        mutant.__file__ = str(ASSETS / 'fleet-run.py')
+        exec(compile(source.replace(check, ''), str(ASSETS / 'fleet-run.py'), 'exec'), mutant.__dict__)
+        self.assertTrue(status(self.run)['dispatch_ready'])
+        for label in ('umbrella', 'human', 'Human'):
+            with self.subTest(label=label):
+                issue = store['issues']['tools/kit']['11']
+                issue['labels'].append(label)
+                try:
+                    result = status(self.run)
+                    self.assertFalse(result['dispatch_ready'])
+                    self.assertIn('non-dispatchable-label', result['details'][0]['missing'])
+                    self.assertTrue(status(mutant)['dispatch_ready'])
+                finally:
+                    issue['labels'].remove(label)
+
+    def test_non_dispatchable_labels_match_slate_input(self):
+        source = (ASSETS.parents[2] / 'universal/orchestrate/assets/slate-input.mjs').read_text()
+        match = re.search(r"\[([^\]]+)\]\.includes\(label\.toLowerCase\(\)\)", source)
+        self.assertIsNotNone(match)
+        self.assertEqual(self.run.NON_DISPATCHABLE_LABELS, set(re.findall(r"'([^']+)'", match.group(1))))
 
     def test_status_scans_unflagged_and_verifies_live_identity(self):
         self.publish()

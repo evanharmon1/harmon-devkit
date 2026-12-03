@@ -202,6 +202,7 @@ evidence; it makes no GitHub writes. If a recorded issue is closed, reopen that
 same issue and re-publish, or narrow the reviewed plan to exclude its repository
 and re-publish. Status refuses a changed plan until it is published.
 Status also requires the fleet epic to exist and be open.
+Status refuses a target labelled `human` or `umbrella` because dispatch would drop it.
 
 The parent feeds the ready explicit list to the existing
 `orchestrate/assets/slate-input.mjs`.

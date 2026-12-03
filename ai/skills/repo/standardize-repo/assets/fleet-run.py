@@ -17,6 +17,8 @@ import sys
 
 sys.dont_write_bytecode = True
 ASSETS = Path(__file__).resolve().parent
+# Mirrors the exclusion in orchestrate/assets/slate-input.mjs:77.
+NON_DISPATCHABLE_LABELS = {'human', 'umbrella'}
 _spec = importlib.util.spec_from_file_location('fleet_decisions', ASSETS / 'fleet-decisions.py')
 decisions = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(decisions)
@@ -410,6 +412,8 @@ def evaluate_issue(target, row, scan, skills):
     if scan.get('owner_type') != expected_owner:
         missing.append('owner-type')
     labels = set(row.get('labels', []))
+    if {label.lower() for label in labels} & NON_DISPATCHABLE_LABELS:
+        missing.append('non-dispatchable-label')
     expected_labels = set(meta['labels'])
     if meta['owner_type'] == 'personal':
         expected_labels.add(meta['work_type'])
