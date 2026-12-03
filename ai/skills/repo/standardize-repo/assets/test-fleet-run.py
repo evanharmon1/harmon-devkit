@@ -10,6 +10,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 import unittest.mock
 
@@ -846,6 +847,75 @@ console.log(JSON.stringify(await resolveSlateInput({repo:'fleet/home',issues:raw
              unittest.mock.patch.object(self.run, 'status', return_value={}) as status:
             self.run.main()
         self.assertEqual(status.call_args.args[2], self.skills.resolve())
+
+    def test_status_scans_unflagged_and_verifies_live_identity(self):
+        self.publish()
+        plan = self.plan()
+        output = self.root / 'output'
+        original = self.state()
+        state_file = output / 'run-state.json'
+        journal = json.loads(state_file.read_text())
+        policy = unittest.mock.Mock(stdout=json.dumps({'issue_tier': {'status': 'derived', 'tier': 'standard'}}))
+        def run_status(store, filter_scan=False, runner=None):
+            runner = runner or self.run
+            def live(endpoint, *args, **kwargs):
+                parts = endpoint.split('/')
+                return store['issues']['/'.join(parts[1:3])][parts[4]]
+            def scan(args, cwd=None, payload=None):
+                target = next(t for t in plan['targets'] if t['repo'] == args[-1])
+                number = journal['issues'][self.run.identity(plan, target)]['number']
+                row = self.scan_row(target, number)
+                rows = [row] if not filter_scan or '--all' in args or row['flags'] else []
+                return json.dumps(dict(owner_type='User', classification_axes=dict(tier_values=['standard']), open=rows))
+            with unittest.mock.patch.object(runner, 'api', side_effect=live), \
+                 unittest.mock.patch.object(runner, 'command', side_effect=scan), \
+                 unittest.mock.patch.object(runner, 'helper', return_value='helper'), \
+                 unittest.mock.patch.object(runner.subprocess, 'run', return_value=policy):
+                return runner.status(plan, output, self.skills)
+        source = (ASSETS / 'fleet-run.py').read_text()
+        def mutant(name, old, new):
+            self.assertEqual(source.count(old), 1)
+            path = self.root / (name + '.py')
+            path.write_text(source.replace(old, new))
+            module = types.ModuleType(name)
+            module.__file__ = str(ASSETS / 'fleet-run.py')
+            exec(compile(path.read_text(), str(path), 'exec'), module.__dict__)
+            return module
+        with self.subTest(case='unflagged'):
+            self.assertTrue(run_status(original, filter_scan=True)['dispatch_ready'])
+            without_all = mutant('scan-all', "'--all', '--repo', target['repo']", "'--repo', target['repo']")
+            with self.assertRaises(ValueError):
+                run_status(original, filter_scan=True, runner=without_all)
+        without_identity = mutant('verify-live-identity',
+                                  '        verify_tracking_issue(plan, target, epic, live)\n', '')
+        target = plan['targets'][0]
+        repo = target['repo']
+        number = journal['issues'][self.run.identity(plan, target)]['number']
+        issue = original['issues'][repo][str(number)]
+        for name, mutate in [
+            ('repurposed', lambda body: body.replace(self.run.identity(plan, target), 'other marker')),
+            ('release', lambda body: body.replace('Release: v3', 'Release: v4')),
+            ('repository', lambda body: body.replace('Repository: tools/kit', 'Repository: tools/other')),
+            ('epic', lambda body: body.replace('Fleet epic: https://github.com/fleet/home/issues/10', '')),
+        ]:
+            with self.subTest(case=name):
+                store = copy.deepcopy(original)
+                store['issues'][repo][str(number)]['body'] = mutate(issue['body'])
+                with self.assertRaises(ValueError):
+                    run_status(store)
+                self.assertTrue(run_status(store, runner=without_identity)['dispatch_ready'])
+        pull = copy.deepcopy(original)
+        pull['issues'][repo][str(number)]['pull_request'] = {}
+        with self.assertRaises(ValueError):
+            run_status(pull)
+        self.assertTrue(run_status(pull, runner=without_identity)['dispatch_ready'])
+        swapped = copy.deepcopy(original)
+        swapped['issues'][repo]['99'] = dict(issue, number=99, body='unrelated classified issue')
+        journal['issues'][self.run.identity(plan, target)]['number'] = 99
+        state_file.write_text(json.dumps(journal))
+        with self.assertRaises(ValueError):
+            run_status(swapped)
+        self.assertTrue(run_status(swapped, runner=without_identity)['dispatch_ready'])
 
     def test_user_reply_approval_and_named_repository_routing(self):
         for file in [ASSETS.parent/'SKILL.md',ASSETS.parent/'references'/'fleet-run.md']:

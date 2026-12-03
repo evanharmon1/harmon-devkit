@@ -153,6 +153,16 @@ def identity(plan, target=None):
     return ('Fleet target key: ' + target['key']) if target else ('Fleet run key: ' + plan['key'])
 
 
+def verify_tracking_issue(plan, target, epic, issue):
+    lines = (issue.get('body') or '').splitlines()
+    require('pull_request' not in issue and lines.count(identity(plan, target)) == 1
+            and f'Release: {plan["release"]}' in lines,
+            'existing issue release or marker mismatch')
+    require(f'Repository: {target["repo"]}' in lines
+            and f'Fleet epic: https://github.com/{plan["fleet_repo"]}/issues/{epic}' in lines,
+            'existing tracking issue provenance mismatch')
+
+
 def issue_body(plan, target=None, epic=None):
     release = plan['release']
     lines = ['## Problem', '', f'Apply harmon-init {release} through the approved fleet run.', '',
@@ -292,13 +302,12 @@ def publish(plan, output, skills, approve_plan=None):
                 f'(fleet): Standardize to harmon-init {plan["release"]}'
         if matches:
             issue = next(iter(matches.values()))
-            lines = issue['body'].splitlines()
-            require(lines.count(key) == 1 and f'Release: {plan["release"]}' in lines,
-                    'existing issue release or marker mismatch')
             if target:
-                require(f'Repository: {repo}' in lines
-                        and f'Fleet epic: https://github.com/{plan["fleet_repo"]}/issues/{epic}' in lines,
-                        'existing tracking issue provenance mismatch')
+                verify_tracking_issue(plan, target, epic, issue)
+            else:
+                lines = issue['body'].splitlines()
+                require(lines.count(key) == 1 and f'Release: {plan["release"]}' in lines,
+                        'existing issue release or marker mismatch')
         else:
             body = issue_body(plan, target, epic)
             args, _, _ = authored(plan, target, body, title, output, skills)
@@ -444,6 +453,8 @@ def status(plan, output, skills):
     state = json.loads((output / 'run-state.json').read_text())
     require(state.get('key') == plan['key'] and state.get('published_plan_digest') == digest(plan),
             'current plan does not match successful publication')
+    epic = state.get('issues', {}).get(identity(plan), {}).get('number')
+    require(type(epic) is int and epic > 0, 'missing recorded fleet epic')
     scans, issues, waves, details = {}, [], [], []
     for target in plan['targets']:
         issue_status = 'pending'
@@ -454,10 +465,11 @@ def status(plan, output, skills):
         issues.append(ref)
         missing = ['closed']
         live = api(f'repos/{target["repo"]}/issues/{saved["number"]}')
+        verify_tracking_issue(plan, target, epic, live)
         if live.get('state') == 'open':
             if target['repo'] not in scans:
                 scans[target['repo']] = json.loads(command(['bash', helper(skills, 'triage', 'triage-scan.sh'),
-                                                            '--repo', target['repo']], cwd=target['metadata']['checkout']))
+                                                            '--all', '--repo', target['repo']], cwd=target['metadata']['checkout']))
             scan = scans[target['repo']]
             rows = [row for row in scan.get('open', []) if row.get('number') == saved['number']]
             require(len(rows) == 1, f'{ref}: missing or duplicate scan row')
