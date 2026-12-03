@@ -5,10 +5,11 @@ description: >-
   security, git hooks, Taskfile) to a repo. Use whenever the user wants to "apply
   harmon-init", "scaffold a new repo with my conventions", "set up a new project",
   "adopt the template", "bring this repo up to my standards", "standardize this repo",
-  or "audit this repo against my standards / check what's missing". Covers three
-  modes: scaffolding a brand-new/empty repo, retrofitting an existing repo with git
-  history, and auditing a repo for drift from the standards. Trigger it even if the
-  user doesn't say the word "skill".
+  or "audit this repo against my standards / check what's missing". A bare invocation
+  starts an inventory-driven fleet run with operator-reviewed plan approval.
+  A request that names one repository selects the single-repository form, never
+  the bare fleet run. Covers three modes: new-repo, adopt-existing and update,
+  plus a read-only audit. Trigger it even if the user doesn't say the word "skill".
 allowed-tools: Bash, Read, Write, Edit, Grep, Glob, Task, WebFetch
 ---
 
@@ -99,7 +100,8 @@ the lane question file, never an interactive prompt. The parent records answers,
 confirms Copier answers and runs GitHub-side configuration writes; lanes probe
 and report. Brief release-approved security surfaces up front, and give each CI
 job only the setup its own tasks need. The fictional example is a format aid,
-not approval. This asset contract leaves the four single-repo modes below intact.
+not approval. The fleet-run routing composes this contract; explicit
+single-repository modes below remain available.
 
 ### Fleet container preflight
 
@@ -151,7 +153,32 @@ reporter never ticks items.
 
 ## Mode routing
 
-Detect the situation, then follow the matching reference. For **update** mode,
+Bare `/standardize-repo` starts a fleet run through
+[the fleet-run procedure](references/fleet-run.md): read the configured fleet
+home's inventory, collect the existing questions once, and present the plan.
+The approval digest must come from the user's reply after they have seen that
+plan; the agent never supplies it from its own plan output. Use that reply's
+`--approve-plan` digest to publish the epic and tracking sub-issues. The tool
+prints per-target supervised classification commands and an informational
+explicit issue list with `dispatch_ready: false`; classification is completed
+and verified by the operator's supervised steps, not by the builder. The parent
+uses those approved tracking issues with `/orchestrate` under its
+`standardize-repo` profile after those steps. Resolve the fleet home from
+operator configuration; if absent, ask for its checkout and repository.
+No operational inventory is bundled with this skill.
+
+A request that names one repository (including a trigger phrase such as
+“standardize this repo” with a target) routes to the single-repository form,
+never to the bare fleet run.
+
+Explicit `/standardize-repo <repo-or-path> <new-repo|adopt-existing|update>`
+selects one repository and the named mode below.
+`/standardize-repo <repo-or-path> audit` (or `audit <repo-or-path>`) requests
+only that repository's audit. Ambiguous explicit arguments ask for clarification;
+they never imply permission for fleet writes.
+
+For explicit single-repository invocations, follow the matching reference below.
+For **update** mode,
 read the short [update runbook](references/mode-update.md) first. Read each
 linked step reference only when reaching that step or its recovery case; keep
 the same shell and guarded state across steps. The runbook orders the gates;
