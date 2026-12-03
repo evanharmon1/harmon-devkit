@@ -263,6 +263,8 @@ def publish(plan, output, skills, approve_plan=None):
     state = json.loads(state_file.read_text()) if state_file.exists() else dict(key=plan['key'], issues={}, links=[])
     require(state.get('key') == plan['key'], 'output directory belongs to another fleet release')
     require(isinstance(state.get('issues'), dict) and isinstance(state.get('links'), list), 'invalid run state')
+    state.pop('published_plan_digest', None)
+    save(state_file, state)
     for key, saved in state['issues'].items():
         require(isinstance(saved, dict), 'invalid saved issue reservation')
         saved_repo = repository(saved.get('repo'))
@@ -378,6 +380,8 @@ def publish(plan, output, skills, approve_plan=None):
                   classification_notice="classification is completed and verified by the operator's supervised steps; this tool does not verify it",
                   classification_commands=classification_commands(plan, issues))
     save(output / 'handoff.json', result)
+    state['published_plan_digest'] = digest(plan)
+    save(state_file, state)
     return result
 
 
@@ -393,9 +397,92 @@ def classification_commands(plan, issues):
     return commands
 
 
+def evaluate_issue(target, row, scan, skills):
+    """Return the missing facts for one live scan row."""
+    meta = target['metadata']
+    missing = []
+    expected_owner = 'Organization' if meta['owner_type'] == 'organization' else 'User'
+    if scan.get('owner_type') != expected_owner:
+        missing.append('owner-type')
+    labels = set(row.get('labels', []))
+    expected_labels = set(meta['labels'])
+    if meta['owner_type'] == 'personal':
+        expected_labels.add(meta['work_type'])
+    elif row.get('native_type_state') != 'set' or row.get('native_type') != meta['issue_type']:
+        missing.append('issue-type')
+    if not expected_labels <= labels:
+        missing.append('expected-labels')
+        missing.extend(sorted(expected_labels - labels))
+    if row.get('required_missing') != []:
+        missing.append('required-axes')
+        missing.extend(row.get('required_missing') or ['unknown-required-axes'])
+    classification = row.get('classification', {})
+    for axis in ('impact', 'risk', 'complexity'):
+        fact = classification.get(axis, {})
+        if fact.get('state') != 'set' or fact.get('value') != meta[axis]:
+            missing.append(axis)
+    tiers = classification.get('tier', [])
+    if len(tiers) != 1 or tiers[0] not in scan.get('classification_axes', {}).get('tier_values', []):
+        missing.append('tier')
+    if any(flag.startswith('tier-') for flag in row.get('flags', [])):
+        missing.append('tier-flags')
+    if len(tiers) == 1:
+        reader = helper(skills, 'dev-flow-support', 'devflow-policy.mjs')
+        proc = subprocess.run(['node', reader, 'resolve', '--policy', str(Path(meta['checkout']) / '.devflow.toml'),
+                               '--risk=' + meta['risk'], '--complexity=' + meta['complexity'], '--json'],
+                              capture_output=True, text=True)
+        resolution = json.loads(proc.stdout).get('issue_tier', {})
+        if resolution.get('status') != 'derived' or resolution.get('tier') != tiers[0]:
+            missing.append('tier-derived')
+    return missing
+
+
+def status(plan, output, skills):
+    """Read live classification for precisely the published plan."""
+    output = Path(output)
+    (output / 'handoff.json').unlink(missing_ok=True)
+    state = json.loads((output / 'run-state.json').read_text())
+    require(state.get('key') == plan['key'] and state.get('published_plan_digest') == digest(plan),
+            'current plan does not match successful publication')
+    scans, issues, waves, details = {}, [], [], []
+    for target in plan['targets']:
+        issue_status = 'pending'
+        saved = state['issues'].get(identity(plan, target), {})
+        require(saved.get('repo') == target['repo'] and type(saved.get('number')) is int,
+                'missing recorded tracking issue')
+        ref = f'{target["repo"]}#{saved["number"]}'
+        issues.append(ref)
+        missing = ['closed']
+        live = api(f'repos/{target["repo"]}/issues/{saved["number"]}')
+        if live.get('state') == 'open':
+            if target['repo'] not in scans:
+                scans[target['repo']] = json.loads(command(['bash', helper(skills, 'triage', 'triage-scan.sh'),
+                                                            '--repo', target['repo']], cwd=target['metadata']['checkout']))
+            scan = scans[target['repo']]
+            rows = [row for row in scan.get('open', []) if row.get('number') == saved['number']]
+            require(len(rows) == 1, f'{ref}: missing or duplicate scan row')
+            missing = evaluate_issue(target, rows[0], scan, skills)
+        if not missing:
+            issue_status = 'complete'
+        detail = dict(issue=ref, state=issue_status, missing=missing)
+        if missing == ['closed']:
+            detail['recovery'] = (f'Reopen {ref} then re-publish, or narrow the plan to exclude '
+                                  f'{target["repo"]} then re-publish.')
+        details.append(detail)
+    for wave in plan['waves']:
+        waves.append(dict(wave=wave['wave'], issues=[ref for ref in issues if ref.rsplit('#', 1)[0]
+                                                     in wave['repositories']]))
+    result = dict(profile='standardize-repo', input=dict(kind='list',
+                  urls=[f'https://github.com/{ref.replace("#", "/issues/")}' for ref in issues]),
+                  issues=issues, waves=waves, details=details,
+                  dispatch_ready=all(item['state'] == 'complete' for item in details))
+    save(output / 'handoff.json', result)
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('phase', choices=['inventory', 'plan', 'publish'])
+    parser.add_argument('phase', choices=['inventory', 'plan', 'publish', 'status'])
     parser.add_argument('--inventory', required=True)
     parser.add_argument('--decisions')
     parser.add_argument('--metadata')
@@ -406,7 +493,8 @@ def main():
     parser.add_argument('--skills-root', type=Path, default=(ASSETS.parents[1]
                         if (ASSETS.parents[1] / 'track-work').is_dir() else ASSETS.parents[2]))
     args = parser.parse_args()
-    if args.phase in ('plan', 'publish') and args.output:
+    args.skills_root = args.skills_root.resolve()
+    if args.phase in ('plan', 'publish', 'status') and args.output:
         (args.output / 'handoff.json').unlink(missing_ok=True)
     data = decisions.read_yaml(args.inventory)
     if args.phase == 'inventory':
@@ -426,7 +514,8 @@ def main():
             reviewed = args.output / 'plan.json'
             require(reviewed.exists() and json.loads(reviewed.read_text()) == plan,
                     'inputs changed or no reviewed plan; run plan again before publish')
-            result = publish(plan, args.output, args.skills_root, args.approve_plan)
+            result = (publish(plan, args.output, args.skills_root, args.approve_plan)
+                      if args.phase == 'publish' else status(plan, args.output, args.skills_root))
     print(json.dumps(result, indent=2))
     for line in result.get('classification_commands', []):
         print(line, file=sys.stderr)
