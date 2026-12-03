@@ -1837,7 +1837,6 @@ guarded_update_discover() {
     # integrate/assets/update-branch.sh — branch catch-up
     # orchestrate/assets/consumer-pin-audit.sh — consumer pin audit
     # orchestrate/assets/settle-wait.sh — orchestrator settlement polling
-    # track-work/assets/clear-needs-review.sh — issue label cleanup
     # track-work/assets/file-review-finding.sh — finding tracking
     # track-work/assets/lifecycle-labels.sh — lifecycle label transitions
     # END unprobed procedure assets

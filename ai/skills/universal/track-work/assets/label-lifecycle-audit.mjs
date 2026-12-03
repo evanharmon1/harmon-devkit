@@ -158,7 +158,7 @@ function deriveRuleSets(rules) {
         claimPatterns.push(pattern)
       } else {
         exactStateLabels.push(pattern)
-        if (pattern.toLowerCase() !== 'needs-review') {
+        if (pattern.toLowerCase() !== 'stage:integration') {
           handedOffOrBlockedPatterns.push(pattern)
         }
       }
@@ -559,19 +559,6 @@ export async function auditLifecycleLabels(
         const issueMatches = normalizedSet(matchingLabels(labels, pattern))
         const prMatches = normalizedSet(matchingLabels(prLabels, pattern))
         if (setsEqual(issueMatches, prMatches)) continue
-        if (
-          pattern.toLowerCase() === 'needs-review' &&
-          issueMatches.size > 0 &&
-          prMatches.size === 0
-        ) {
-          const siblingHoldsNeedsReview = allDeliveryPrs.some(
-            (other) =>
-              other.number !== pr.number &&
-              other.state === 'OPEN' &&
-              matchingLabels(labelNames(other), 'needs-review').length > 0,
-          )
-          if (siblingHoldsNeedsReview) continue
-        }
         mismatch = true
         break
       }

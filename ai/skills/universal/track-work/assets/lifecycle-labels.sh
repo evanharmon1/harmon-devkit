@@ -5,7 +5,7 @@
 # Canonical contract: docs/dev-loop/label-lifecycle.md
 # - Claim writes delegate exclusively to claim/assets/claim-transaction.sh and
 #   track-work/assets/release-claim.sh; never a second claim writer.
-# - Sibling-aware needs-review clearing delegates to clear-needs-review.sh.
+# - Sibling-aware stage:integration clearing delegates to clear-stage-integration.sh.
 # - `slated` stays outside this asset (owned by dev-flow-support/assets/plan-revise.mjs).
 # - `promote` adds `merge-ready` only when given a passing live-check result
 #   for the current non-draft delivery PR head.
@@ -13,7 +13,7 @@ set -euo pipefail
 
 script_dir="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 release_claim_sh="$script_dir/release-claim.sh"
-clear_needs_review_sh="$script_dir/clear-needs-review.sh"
+clear_needs_review_sh="$script_dir/clear-stage-integration.sh"
 claim_transaction_sh="$script_dir/../../claim/assets/claim-transaction.sh"
 
 usage() {
@@ -24,9 +24,9 @@ Usage:
 
 Events:
   claim          Start a verified claim (delegates to claim-transaction.sh)
-  review-entry   Enter or renew agent review (adds needs-review; claim stays)
-  review-clear   Clear needs-review when review work is complete
-  fix-round      Pull back into fix rounds (claim stays/restores; clears needs-review)
+  review-entry   Enter or renew agent review (adds stage:integration; claim stays)
+  review-clear   Complete review work while retaining the projected stage
+  fix-round      Pull back into fix rounds (claim stays/restores; stage remains)
   park           Park a passed non-head draft PR (requires --branch; releases claim; adds parked)
   unpark         Remove parked when leaving the queue without promoting
   promote        Mark promoted queue head merge-ready (requires --branch and --check-result FILE)
@@ -43,7 +43,7 @@ Options:
   --pr N                       Explicit delivery PR number
   --branch BRANCH              Claim/feature branch (required for park and promote; open Refs PR discovery and keyed claim release)
   --check-result FILE          Passing live handoff-check JSON verdict (required for promote; alias: --gate)
-  --check                      Read-only precheck for promote (allows draft PR; refuses on claim:*/needs-review or unprovisioned merge-ready)
+  --check                      Read-only precheck for promote (allows draft PR; refuses on claims or unprovisioned merge-ready)
   --head SHA                   Expected 40-hex PR head SHA (optional extra guard for promote)
   --record-file FILE           Claim comment record file for claim-transaction.sh
   --claim-label LABEL|none     Claim label for claim-transaction.sh
@@ -91,22 +91,14 @@ rules_json() {
       "object_scope": "issue_and_pr",
       "add_events": ["park"],
       "remove_events": ["promote", "unpark", "resume", "close"],
-      "never_coexists_with": ["claim:*", "merge-ready", "needs-review", "blocked", "stage:implement", "stage:challenge", "stage:review", "stage:security", "stage:integration", "fixing", "verifying"]
+      "never_coexists_with": ["claim:*", "merge-ready", "blocked", "stage:implement", "stage:challenge", "stage:review", "stage:security", "stage:integration", "fixing", "verifying"]
     },
     "merge-ready": {
       "managed": true,
       "object_scope": "issue_and_pr",
       "add_events": ["promote"],
       "remove_events": ["unpromote", "resume", "close"],
-      "never_coexists_with": ["claim:*", "parked", "needs-review", "blocked", "stage:implement", "stage:challenge", "stage:review", "stage:security", "stage:integration", "fixing", "verifying"]
-    },
-    "needs-review": {
-      "managed": true,
-      "delegates_remove": "track-work/assets/clear-needs-review.sh",
-      "object_scope": "issue_and_pr",
-      "add_events": ["review-entry"],
-      "remove_events": ["review-clear", "fix-round", "close"],
-      "never_coexists_with": ["parked", "merge-ready"]
+      "never_coexists_with": ["claim:*", "parked", "blocked", "stage:implement", "stage:challenge", "stage:review", "stage:security", "stage:integration", "fixing", "verifying"]
     },
     "blocked": {
       "managed": true,
@@ -195,7 +187,7 @@ rules_json() {
       "managed": false,
       "outside_asset": "dev-flow-support/assets/stage-labels.mjs",
       "object_scope": "issue_and_pr",
-      "add_events": [],
+      "add_events": ["review-entry"],
       "remove_events": [
         "park",
         "promote",
@@ -462,7 +454,7 @@ jq -n --slurpfile rules "$tmp/rules.json" --arg ev "$event" '
     | ([ $managed[] | select(.value.remove_events | index($ev)) | .key ]) as $explicit_removes
     | ([ $managed[]
          | select(.key as $k | $adds | index($k))
-         | .value.never_coexists_with[] ] | unique) as $coexist_removes
+         | .value.never_coexists_with[] | select($ev != "review-entry" or (startswith("stage:") | not)) ] | unique) as $coexist_removes
     | (($explicit_removes + $coexist_removes) | unique | map(select((. as $k | $adds | index($k)) | not))) as $removes
     | {
         adds: $adds,
@@ -631,7 +623,7 @@ while IFS= read -r delivery; do
             printf '%s\n' "$delivery" >>"$tmp/target-prs"
         elif [ -z "$pr" ] && jq -e '
             any(.labels[]; (.name | ascii_downcase) as $n
-                | $n == "parked" or $n == "merge-ready" or $n == "needs-review" or $n == "blocked"
+                | $n == "parked" or $n == "merge-ready" or $n == "stage:integration" or $n == "blocked"
                   or ($n | startswith("stage:")) or $n == "fixing" or $n == "verifying")
         ' "$tmp/pr-$delivery.json" >/dev/null; then
             printf '%s\n' "$delivery" >>"$tmp/target-prs"
@@ -670,7 +662,7 @@ claim)
     ;;
 review-entry)
     [ "$selected_open_pr_count" -ge 1 ] || {
-        echo "lifecycle-labels: 'review-entry' requires at least one discoverable open delivery PR for issue #$issue (cannot apply 'needs-review')" >&2
+        echo "lifecycle-labels: 'review-entry' requires at least one discoverable open delivery PR for issue #$issue (cannot apply 'stage:integration')" >&2
         exit 1
     }
     ;;
@@ -717,7 +709,7 @@ promote)
         jq -r '
             [ .labels[]?.name
               | select((ascii_downcase) as $n
-                  | ($n | startswith("claim:")) or ($n | startswith("agent:")) or $n == "needs-review")
+                  | ($n | startswith("claim:")) or ($n | startswith("agent:")))
             ][0] // empty
         ' "$1"
     }
@@ -794,7 +786,7 @@ ensure_label_provisioned() {
 add_managed_label() {
     local kind="$1" number="$2" snapshot="$3" add_label="$4"
     case "$add_label" in
-    parked | merge-ready | needs-review | blocked) ;;
+    parked | merge-ready | stage:integration | blocked) ;;
     *)
         echo "lifecycle-labels: internal error: unsupported add label '$add_label'" >&2
         exit 2
@@ -814,7 +806,7 @@ add_managed_label() {
 remove_managed_label() {
     local kind="$1" number="$2" snapshot="$3" wanted="$4" remove_label
     case "$wanted" in
-    parked | merge-ready | needs-review | blocked | stage:implement | stage:challenge | stage:review | stage:security | stage:integration | fixing | verifying) ;;
+    parked | merge-ready | blocked | stage:implement | stage:challenge | stage:review | stage:security | stage:integration | fixing | verifying) ;;
     *)
         echo "lifecycle-labels: internal error: unsupported remove label '$wanted'" >&2
         exit 2
@@ -825,7 +817,7 @@ remove_managed_label() {
     ' "$snapshot")"
     [ -n "$remove_label" ] || return 0
     case "$remove_label" in
-    parked | merge-ready | needs-review | blocked | stage:implement | stage:challenge | stage:review | stage:security | stage:integration | fixing | verifying) ;;
+    parked | merge-ready | blocked | stage:implement | stage:challenge | stage:review | stage:security | stage:integration | fixing | verifying) ;;
     *)
         remove_label="$wanted"
         ;;
@@ -963,25 +955,25 @@ run_clear_needs_review() {
     local cnr_out
     local -a cnr_args
     [ -x "$clear_needs_review_sh" ] || {
-        echo "lifecycle-labels: clear-needs-review helper is unavailable at $clear_needs_review_sh (cannot remove 'needs-review' on issue #$issue)" >&2
+        echo "lifecycle-labels: clear-stage:integration helper is unavailable at $clear_needs_review_sh (cannot remove 'stage:integration' on issue #$issue)" >&2
         exit 1
     }
     cnr_args=(--repo "$repo" --issue "$issue")
     [ -z "$pr" ] || cnr_args+=(--pr "$pr")
     [ -z "$branch" ] || cnr_args+=(--branch "$branch")
     if ! cnr_out="$("$clear_needs_review_sh" "${cnr_args[@]}")"; then
-        echo "lifecycle-labels: clear-needs-review.sh failed while removing 'needs-review' on issue #$issue" >&2
+        echo "lifecycle-labels: clear-stage-integration.sh failed while removing 'stage:integration' on issue #$issue" >&2
         exit 1
     fi
     printf '%s\n' "$cnr_out" >"$tmp/cnr.out"
 }
 
 # For close with an explicit --pr while another open same-repo sibling delivery
-# PR remains open, scope PR state-label cleanup and needs-review delegation to
+# PR remains open, scope PR state-label cleanup and stage:integration delegation to
 # --pr. Retain issue claim and issue state labels only while the issue is OPEN;
 # a CLOSED issue always releases its claim and clears its lifecycle labels
-# (while issue-marker retention of needs-review stays delegated to
-# clear-needs-review.sh).
+# (while issue-marker retention of stage:integration stays delegated to
+# clear-stage-integration.sh).
 close_pr_has_open_sibling=0
 if [ "$event" = "close" ] && [ -n "$pr" ]; then
     while IFS= read -r open_pr; do
@@ -1000,7 +992,7 @@ apply_object_removes() {
     local kind="$1" number="$2" snapshot="$3" skip_needs_review="$4" lbl
     while IFS= read -r lbl; do
         [ -n "$lbl" ] || continue
-        if [ "$lbl" = "needs-review" ] && [ "$skip_needs_review" -eq 1 ]; then
+        if [ "$lbl" = "stage:integration" ] && [ "$skip_needs_review" -eq 1 ]; then
             continue
         fi
         remove_managed_label "$kind" "$number" "$snapshot" "$lbl"
@@ -1040,19 +1032,10 @@ if [ "$releases_claim" = "true" ] && [ "$close_retain_open_issue" -eq 0 ]; then
     fi
 fi
 
-# Step 2: Execute delegated needs-review removal for review-clear, fix-round,
-# and sibling-scoped close.
+# Step 2: Restore the claim for fix rounds and delegate sibling-scoped close.
 needs_review_retained=0
 delegated_needs_review=0
 case "$event" in
-review-clear)
-    delegated_needs_review=1
-    run_clear_needs_review
-    if grep -Fxq "NEEDS-REVIEW-RETAINED" "$tmp/cnr.out"; then
-        needs_review_retained=1
-        printf '%s\n' "NEEDS-REVIEW-RETAINED"
-    fi
-    ;;
 fix-round)
     delegated_needs_review=1
     # Remove parked/merge-ready before restoring claim and pulling back review.
@@ -1062,19 +1045,14 @@ fix-round)
         apply_object_removes pr "$delivery" "$tmp/pr-$delivery.json" 1
     done <"$tmp/target-prs"
     run_claim_add
-    run_clear_needs_review
-    if grep -Fxq "NEEDS-REVIEW-RETAINED" "$tmp/cnr.out"; then
-        echo "lifecycle-labels: NEEDS-REVIEW-RETAINED on issue #$issue; another open delivery PR still carries 'needs-review', refusing fix-round" >&2
-        exit 1
-    fi
     ;;
 close)
     if [ "$close_pr_has_open_sibling" -eq 1 ]; then
         delegated_needs_review=1
         run_clear_needs_review
-        if grep -Fxq "NEEDS-REVIEW-RETAINED" "$tmp/cnr.out"; then
+        if grep -Fxq "STAGE-INTEGRATION-RETAINED" "$tmp/cnr.out"; then
             needs_review_retained=1
-            printf '%s\n' "NEEDS-REVIEW-RETAINED"
+            printf '%s\n' "STAGE-INTEGRATION-RETAINED"
         fi
     fi
     ;;
@@ -1124,7 +1102,7 @@ verify_object_labels() {
 
     while IFS= read -r lbl; do
         [ -n "$lbl" ] || continue
-        if [ "$lbl" = "needs-review" ] && [ "$allow_retained_issue_nr" -eq 1 ]; then
+        if [ "$lbl" = "stage:integration" ] && [ "$allow_retained_issue_nr" -eq 1 ]; then
             continue
         fi
         if jq -e --arg l "$lbl" 'any(.labels[]; (.name | ascii_downcase) == ($l | ascii_downcase))' \
@@ -1172,7 +1150,7 @@ if [ "$close_retain_open_issue" -eq 0 ]; then
 fi
 
 # Determine which PRs must be verified on re-read:
-# - For review-clear, match clear-needs-review.sh's exact selection scope:
+# - For review-clear, match clear-stage-integration.sh's exact selection scope:
 #   explicit --pr clears only that PR; --branch (without --pr) clears only open
 #   same-repo PRs on --branch while preserving closing-linked siblings on other
 #   branches; neither clears all target PRs.

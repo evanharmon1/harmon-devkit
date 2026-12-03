@@ -169,7 +169,7 @@ Use the [harmon-devkit glossary](https://github.com/evanharmon1/harmon-devkit/bl
 and the [label transition table](https://github.com/evanharmon1/harmon-devkit/blob/3b23072e279bbede7ea7aa431ad307b251a01e9d/docs/dev-loop/label-lifecycle.md)
 for **Draft**, **Promoted**, **Merged**, **Closed**, **Working** (`claim:*`),
 **Slated** (`slated`, issue slate membership only; not a state or ownership),
-**Needs review** (`needs-review`), **Parked** (`parked`), **Blocked** (`blocked`),
+**Integration** (`stage:integration`), **Parked** (`parked`), **Blocked** (`blocked`),
 **Merge-ready** (`merge-ready`), **handoff**, and **handoff check**. The `slated`
 label counts toward no ceiling. These are the shared terms; promotion alone is
 never evidence that a PR is merge-ready now. Merged and Closed remain human

@@ -1013,17 +1013,16 @@ timing (§2's first bullet), then begin the checks watch. Leave Project fields u
   esac
   ```
 
-  Follow the canonical table’s `needs-review` review-entry transition.
+  Follow the canonical table’s `stage:integration` review-entry transition.
   Before requesting or starting review work on the delivery PR (including a late
   finding or a new head owing another cycle), remove `merge-ready` and `parked`
-  from each object when present, then apply `needs-review` to both issue and PR.
+  from each object when present, then apply `stage:integration` to both issue and PR.
   Read the live labels first, use case-insensitive exact matches and their exact
-  live spelling, and never create labels. A label-less claim is `n/a`: report
-  `needs-review not added: label-less claim` and CONTINUE the stage. Check
-  provisioning first; a missing or unverifiable label is reported as
-  `needs-review not added: <reason>` and the stage CONTINUES. Do not claim
+  live spelling, and never create labels. This stage is independent of claim
+  labels. Check provisioning first; a missing or unverifiable label is reported as
+  `stage:integration not added: <reason>` and the stage CONTINUES. Do not claim
   paired success for a skipped transition. For a provisioned label, run the
-  lifecycle transition asset to apply `needs-review` to the issue and delivery PR
+  lifecycle transition asset to apply `stage:integration` to the issue and delivery PR
   and verify both afterwards:
 
   ```sh
@@ -1036,14 +1035,8 @@ timing (§2's first bullet), then begin the checks watch. Leave Project fields u
   `--skip-cross-repository` so cross-repository fork PRs emit a one-line
   `NOTE:` and continue without same-repo label writes.
   If a provisioned-label write fails, retry, reconcile and report the result;
-  never claim paired success from only one object. `needs-review` never coexists with `merge-ready`
-  or `parked`. For claim-owned fix rounds, §6's pull-back restores and verifies
-  the exact chain-owned claim labels before removing either review marker;
-  reapply both review markers when review becomes due. A failed or unverified
-  pull-back stops fixes with the marker-state blocker report required by §6.
-  Before the readiness check, §6 requires paired cleanup once every needed
-  review is complete. An issue with an open delivery PR remains outside
-  the Agent queue even after handoff clears `needs-review` and `claim:*`.
+  never claim paired success from only one object. `stage:integration` never coexists with `merge-ready`
+  or `parked`. Fix rounds and pull-backs retain the projected stage and restore the claim. Handoff clears the stage; an issue with an open delivery PR remains outside the Agent queue.
 
   - `order == after-ci` — today's sequence, unchanged: run the checks watch
     to settled-green first, then dispatch the integrator (or drive the cycle
@@ -2835,7 +2828,7 @@ passing verdict before calling:
   --check-result <promoted-pass.json> --head <head>
 ```
 
-`lifecycle-labels.sh promote` refuses while any `claim:*` or `needs-review`
+`lifecycle-labels.sh promote` refuses while any `claim:*` or `agent:*`
 label remains on the issue or any delivery PR.
 
 For App authentication of the gate’s Checks and Statuses reads, see
@@ -2925,32 +2918,9 @@ that loops indefinitely:
      against live GitHub state before trusting it, since a cached clean
      result can go stale between the dispatched pass and this gate.
 
-   **Review-marker invariant (before check).** Before `assets/promote.sh` and
-   the gate check it runs (or any diagnostic `readiness-gate.sh check`), complete
-   these preconditions in order: review-marker cleanup, then the implementer-record
-   re-check below. When the agent owes no review triggers, responses, fixes or
-   adjudications, clear `needs-review` on the delivery PR: `needs-review`
-   never coexists with `merge-ready`/`parked` on the same object, and the issue
-   marker may be retained while another discoverable delivery still owes review.
-   No post-promotion label procedure can substitute for this pre-check invariant.
-
-   A label-less claim is `n/a`: report `needs-review not removed: label-less
-   claim` and CONTINUE. A missing or unverifiable label, or a missing track-work
-   sibling skill, is reported as `needs-review not removed: <reason>` and the
-   stage CONTINUES to the check, without claiming verified paired cleanup.
-   These optional-provisioning skips do not gate integration. For a provisioned
-   label and available helper, run paired cleanup with the known delivery PR:
-
-   ```sh
-   "$skill_dir/../track-work/assets/clear-needs-review.sh" --repo "$repo" --issue <n> --pr <pr>
-   ```
-
-   If the helper prints `NEEDS-REVIEW-RETAINED`, report "issue marker retained (another discoverable delivery still owes review)"; never report "cleared on issue and PR" for that outcome.
-
-   A failed write on a provisioned label is retried, reconciled and reported.
-   A failed or unverified clear leaves the PR DRAFT with a blocker report;
-   do not run the readiness check or promotion on that failed cleanup. Report
-   only verified outcomes, never paired success for a partial write or skip.
+   **Stage invariant.** `stage:integration` remains through review and remediation.
+   Handoff clears stage labels before readiness labels are applied. Verify the
+   implementer record as described below before promotion.
 
    ```sh
    "${CLAUDE_SKILL_DIR}"/assets/readiness-gate.sh check \
@@ -3120,7 +3090,7 @@ that loops indefinitely:
    Before the ready mutation the command rehearses the full promotion-candidate
    validation through read-only `run-record.mjs promote --check` and
    `track-work/assets/lifecycle-labels.sh promote --check` (which refuses with
-   exit 16 before the ready-for-review conversion while any `claim:*` or `needs-review` label
+   exit 16 before the ready-for-review conversion while any `claim:*` or `agent:*` label
    remains on the issue or any delivery PR, or when `merge-ready` is
    unprovisioned), using the captured slate, session, owner token, run, head,
    gate fingerprint, full pass document (`--gate FILE`), and `promoted_at`.
@@ -3323,7 +3293,7 @@ that loops indefinitely:
    any promotion, whether the PR is parked or merge-ready,
    releasing the delivery PR mirrors on the claim branch together with the issue claim and re-reading both
    before `promote.sh` runs (`lifecycle-labels.sh promote` does **not** release
-   claims — it refuses while any `claim:*` or `needs-review` label remains on
+   claims — it refuses while any `claim:*` or `agent:*` label remains on
    the issue or any delivery PR). Follow this explicit ordering (**release,
    then promote**):
    - **Orchestrated runs:** `plan-revise handoff` releases the chain-owned
@@ -3345,8 +3315,7 @@ that loops indefinitely:
    for the single-writer, idempotent `{repo, issue, branch}` release semantics
    (#1975, #1988). If the claim record is missing or unreadable, leave the claim
    labels and report unverified claim-label cleanup instead of guessing.
-   Claim-label release must succeed independently of whether the repository
-   provisions `needs-review`, and must verify both the issue and the delivery
+   Claim-label release must verify both the issue and the delivery
    PR(s) by re-reading. Keep the durable release semantics single-writer and
    idempotent under `{repo, issue, branch}` (#1975).
    Review-marker coordination follows the table on both issue and delivery PR;
@@ -3356,15 +3325,10 @@ that loops indefinitely:
    that capability gap to the orchestrator; do not invent a helper flag or
    substitute full claim release for label-only release. A fresh run that
    resumes actual draft work requests a claim through the same machinery;
-   queue upkeep alone does not reclaim the issue. Follow the table’s paired-helper
-   pull-back procedure before resuming fix rounds: restore and verify the exact
-   chain-owned claim labels before removing `needs-review` from issue or PR.
-   Use the existing claim machinery and paired cleanup helper, not a new label
-   writer. If claim restoration or review-marker cleanup fails or cannot be
-   verified (including `NEEDS-REVIEW-RETAINED`), leave the PR draft, stop fixes,
-   and persist a blocker report naming the verified claim labels and
-   `needs-review` state on the issue and delivery PR. Mark any unreadable state
-   unknown; never infer success from an attempted write. Then stop.
+   queue upkeep alone does not reclaim the issue. Restore and verify the exact
+   chain-owned claim labels before resuming fix rounds. The integration stage
+   remains present during pull-back. If claim restoration fails or cannot be
+   verified, leave the PR draft, stop fixes, and report the blocker.
 
 2. **Cap reached** — checks still fail or findings remain unresolved after
    the resolved **remediation** cap's rounds, or the dispatched integrator
@@ -3579,7 +3543,7 @@ Record integration and remediation transitions through `run-record.mjs`; its
 post-commit stage projection mirrors `stage:integration` and current activity
 onto the issue and open same-repository delivery PRs. A remediation implement
 transition adds `fixing`; verify replaces it with `verifying`; re-entering
-integration clears activity. Keep the existing `needs-review` procedure. A
+integration clears activity. A
 passed recorded handoff clears stage/activity; lifecycle park/promote/close
 clears them before readiness labels. Repair projection warnings with
 `node <support-dir>/stage-labels.mjs reconcile --record <record-directory>`.

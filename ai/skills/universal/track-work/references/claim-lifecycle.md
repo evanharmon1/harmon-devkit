@@ -42,22 +42,16 @@ Both event paths call `../assets/release-claim.sh`, which is also the manual
 and backfill entry point. `GITHUB_TOKEN` with `issues: write` suffices — the
 release invariant costs no new secret.
 
-## Review marker: `needs-review`
+## Integration stage
 
 See the [canonical transition table](https://github.com/evanharmon1/harmon-devkit/blob/main/docs/dev-loop/label-lifecycle.md) for the marker's
-agent-owed meaning, paired issue/PR writes, terminal cleanup, compatibility
-sites and pending wiring. Review labels confer no claim trust or ownership.
-An operator-approved claim pull-back still uses `--approve-review-pullback`;
-that flag waives only the existing review hold, never another claim blocker.
-For `/integrate` fix-round pull-back, restore and verify the exact chain-owned
-claim labels before removing `needs-review` from issue or PR, through the
-existing claim machinery and paired cleanup helper. If either operation fails
-or cannot be verified (including `NEEDS-REVIEW-RETAINED`), leave the PR draft,
-stop fixes, and persist a blocker report naming the verified claim labels and
-`needs-review` state on the issue and delivery PR; unreadable state is unknown.
+paired issue/PR writes and terminal cleanup. `stage:integration` confers no
+claim trust or ownership and remains through fix rounds and pull-back. Restore
+and verify the chain-owned claim before fixes; a sibling stage does not refuse
+the fix round. Failed or unverified claim restoration blocks fixes.
 
 Every issue with an open delivery PR is excluded from the Agent queue, including
-a handed-off issue with no `needs-review` and no `claim:*` labels. Excluding
+a handed-off issue with no `stage:integration` and no `claim:*` labels. Excluding
 only labelled issues would requeue work waiting on a human. The template-owned
 Views predicate must enforce this exclusion alongside its other eligibility
 conditions; Priority (AI) alone admits nothing. The priority rubric delegates

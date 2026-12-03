@@ -420,7 +420,7 @@ cat >"$pr_list_file" <<'EOF'
 [{"number":12,"headRefName":"fix/test","isCrossRepository":false},{"number":13,"headRefName":"fix/test","isCrossRepository":true}]
 EOF
 cat >"$pr_dir/10.json" <<'EOF'
-{"number":10,"state":"OPEN","isCrossRepository":false,"headRefName":"fix/test","labels":[{"name":"claim:gpt"},{"name":"claim:gpt:gpt-5"},{"name":"needs-review"}]}
+{"number":10,"state":"OPEN","isCrossRepository":false,"headRefName":"fix/test","labels":[{"name":"claim:gpt"},{"name":"claim:gpt:gpt-5"},{"name":"stage:integration"}]}
 EOF
 cat >"$pr_dir/11.json" <<'EOF'
 {"number":11,"state":"CLOSED","isCrossRepository":false,"headRefName":"fix/test","labels":[{"name":"claim:gpt"}]}
@@ -446,7 +446,7 @@ env PATH="$stub:$PATH" \
     fail "PR mirror release should succeed: $(cat "$tmp/err")"
 jq -e '([.labels[].name] | sort) == ["bug"] and (.assignees | length) == 0' "$issue_file" >/dev/null ||
     fail "issue claim labels or assignee not cleared: $(cat "$issue_file")"
-jq -e '([.labels[].name] | sort) == ["needs-review"]' "$pr_dir/10.json" >/dev/null ||
+jq -e '([.labels[].name] | sort) == ["stage:integration"]' "$pr_dir/10.json" >/dev/null ||
     fail "open PR #10 claim labels not cleared: $(cat "$pr_dir/10.json")"
 jq -e '.labels == []' "$pr_dir/12.json" >/dev/null ||
     fail "open branch PR #12 claim labels not cleared: $(cat "$pr_dir/12.json")"
@@ -566,7 +566,7 @@ cat >"$pr_list_file" <<'EOF'
 [{"number":10,"headRefName":"fix/test","isCrossRepository":false},{"number":12,"headRefName":"fix/test","isCrossRepository":false}]
 EOF
 cat >"$pr_dir/10.json" <<'EOF'
-{"number":10,"state":"OPEN","isDraft":true,"isCrossRepository":false,"headRefName":"fix/test","labels":[{"name":"claim:gpt"},{"name":"needs-review"}]}
+{"number":10,"state":"OPEN","isDraft":true,"isCrossRepository":false,"headRefName":"fix/test","labels":[{"name":"claim:gpt"},{"name":"stage:integration"}]}
 EOF
 cat >"$pr_dir/11.json" <<'EOF'
 {"number":11,"state":"OPEN","isDraft":true,"isCrossRepository":false,"headRefName":"fix/b","labels":[{"name":"claim:gpt"},{"name":"parked"}]}
@@ -590,8 +590,8 @@ env PATH="$stub:$PATH" \
     fail "explicit --pr 10 release should succeed: $(cat "$tmp/err")"
 jq -e '.labels == [] and (.assignees | length) == 0' "$issue_file" >/dev/null ||
     fail "issue claim labels or assignee not cleared on explicit --pr 10 release"
-jq -e '([.labels[].name] | sort) == ["needs-review"]' "$pr_dir/10.json" >/dev/null ||
-    fail "explicit --pr 10 must clear claim:gpt from PR #10 while keeping needs-review: $(cat "$pr_dir/10.json")"
+jq -e '([.labels[].name] | sort) == ["stage:integration"]' "$pr_dir/10.json" >/dev/null ||
+    fail "explicit --pr 10 must clear claim:gpt from PR #10 while keeping stage:integration: $(cat "$pr_dir/10.json")"
 jq -e '([.labels[].name] | sort) == ["claim:gpt","parked"]' "$pr_dir/11.json" >/dev/null ||
     fail "explicit --pr 10 must leave sibling PR #11 on branch fix/b untouched: $(cat "$pr_dir/11.json")"
 jq -e '([.labels[].name] | sort) == ["claim:gpt"]' "$pr_dir/12.json" >/dev/null ||
@@ -602,7 +602,7 @@ cat >"$issue_file" <<'EOF'
 {"state":"OPEN","assignees":[{"login":"workerbot"}],"labels":[{"name":"claim:gpt"}],"closedByPullRequestsReferences":[{"number":10},{"number":11}]}
 EOF
 cat >"$pr_dir/10.json" <<'EOF'
-{"number":10,"state":"OPEN","isDraft":true,"isCrossRepository":false,"headRefName":"fix/test","labels":[{"name":"claim:gpt"},{"name":"needs-review"}]}
+{"number":10,"state":"OPEN","isDraft":true,"isCrossRepository":false,"headRefName":"fix/test","labels":[{"name":"claim:gpt"},{"name":"stage:integration"}]}
 EOF
 cat >"$pr_dir/11.json" <<'EOF'
 {"number":11,"state":"OPEN","isDraft":true,"isCrossRepository":false,"headRefName":"fix/b","labels":[{"name":"claim:gpt"},{"name":"parked"}]}
@@ -622,7 +622,7 @@ env PATH="$stub:$PATH" \
     fail "no---pr release across multiple delivery PRs should succeed: $(cat "$tmp/err")"
 jq -e '.labels == [] and (.assignees | length) == 0' "$issue_file" >/dev/null ||
     fail "no---pr release must clear issue markers"
-jq -e '([.labels[].name] | sort) == ["needs-review"]' "$pr_dir/10.json" >/dev/null ||
+jq -e '([.labels[].name] | sort) == ["stage:integration"]' "$pr_dir/10.json" >/dev/null ||
     fail "no---pr release must clear claim:gpt from PR #10: $(cat "$pr_dir/10.json")"
 jq -e '([.labels[].name] | sort) == ["parked"]' "$pr_dir/11.json" >/dev/null ||
     fail "no---pr release must clear claim:gpt from PR #11: $(cat "$pr_dir/11.json")"

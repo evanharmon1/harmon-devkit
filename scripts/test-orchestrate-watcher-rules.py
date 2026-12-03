@@ -234,7 +234,7 @@ CONTRACT_ROWS = {
     "prune": "Prunes only remote-tracking refs whose remote branch is already gone. Worktree records are cleaned only by `task worktree:rm`; never `git worktree prune`",
     "stale local branch": "Delete a stale local branch, or unset a stale upstream",
     "stale branch uses the asset": "`assets/delete-merged-branch.sh` accepts it: the local tip is the merged PR's head or an ancestor of it",
-    "labels": "`parked`, `blocked`, `merge-ready`, `needs-review`",
+    "labels": "`parked`, `blocked`, `merge-ready`, `stage:integration`",
     "thread replies": "Reply in review threads",
     "flake re-run": "Re-run a CI job once",
     "triggers and ledger": "Post a Codex or Greptile trigger comment",

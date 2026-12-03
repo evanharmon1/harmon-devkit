@@ -15,7 +15,7 @@ const { desiredLabels, reconcileLabels } = api
 const record = { outcome: null, pr: null, stage_transitions: [] }
 const input = { record, issue: { number: 12, url: 'https://github.com/example/repo/issues/12' }, branch: 'feat/test' }
 const objects = {
-  issue: { state: 'OPEN', labels: [{ name: 'needs-review' }], closedByPullRequestsReferences: [] },
+  issue: { state: 'OPEN', labels: [{ name: 'feature' }], closedByPullRequestsReferences: [] },
   '21': { state: 'OPEN', isCrossRepository: false, labels: [] },
   '22': { state: 'OPEN', isCrossRepository: false, labels: [] },
   '23': { state: 'OPEN', isCrossRepository: true, labels: [] },
@@ -42,9 +42,9 @@ function transition(stage, expected) {
   assert.deepEqual(desiredLabels(record), expected)
   reconcileLabels(input, gh)
   for (const key of published ? ['issue', '21', '22'] : ['issue']) {
-    assert.deepEqual(objects[key].labels.map((label) => label.name).filter((name) => name !== 'needs-review').sort(), [...expected].sort())
+    assert.deepEqual(objects[key].labels.map((label) => label.name).filter((name) => name !== 'feature').sort(), [...expected].sort())
   }
-  assert.ok(objects.issue.labels.some((label) => label.name === 'needs-review'))
+  assert.ok(objects.issue.labels.some((label) => label.name === 'feature'))
 }
 transition('kickoff', [])
 transition('claim', [])
@@ -65,7 +65,7 @@ transition('integration', ['stage:integration'])
 assert.deepEqual(objects['23'].labels, [])
 assert.deepEqual(objects['24'].labels, [])
 // The committed record is unchanged when the projection fails. Retrying repairs
-// both a wrong label and a partial mirror without touching needs-review.
+// both a wrong label and a partial mirror without touching unrelated labels.
 record.stage_transitions.push({ stage: 'implement' })
 const committed = JSON.stringify(record)
 fail = true

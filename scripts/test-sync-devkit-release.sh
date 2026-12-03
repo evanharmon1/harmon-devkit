@@ -968,7 +968,7 @@ seed_compatibility_contract() {
     local dir="$1" mode="$2" value
     mkdir -p "$dir/.github/workflows" "$dir/.claude/skills/track-work/assets"
     printf 'permissions: {pull-requests: write}\njobs: {cleanup: {runs-on: ubuntu-latest}}\n' >"$dir/.github/workflows/claim-release.yml"
-    printf '# selected cleanup helper\n' >"$dir/.claude/skills/track-work/assets/clear-needs-review.sh"
+    printf '# selected cleanup helper\n' >"$dir/.claude/skills/track-work/assets/clear-stage-integration.sh"
     printf '%s\n' '{"labels":[]}' >"$dir/consumer-reply.json"
     cat >"$dir/scripts/test-claim-release-merged.sh" <<'CONTRACT'
 #!/usr/bin/env bash
@@ -976,7 +976,7 @@ set -euo pipefail
 jq -e '.labels | type == "array"' consumer-reply.json >/dev/null
 CONTRACT
     case "$mode" in
-    old-contract) echo needs-review >"$dir/consumer-reply.json" ;;
+    old-contract) echo stage:integration >"$dir/consumer-reply.json" ;;
     missing-test) rm "$dir/scripts/test-claim-release-merged.sh" ;;
     permission) printf 'permissions: {pull-requests: read}\njobs: {cleanup: {runs-on: ubuntu-latest}}\n' >"$dir/.github/workflows/claim-release.yml" ;;
     job-permission) printf 'permissions: {pull-requests: write}\njobs: {cleanup: {permissions: {contents: read}}}\n' >"$dir/.github/workflows/claim-release.yml" ;;

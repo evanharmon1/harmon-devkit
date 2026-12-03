@@ -275,7 +275,7 @@ fi
 # yq is already part of the repository's tooling. A generated repo without
 # track-work can still prove all missing-helper paths are harmless.
 workflow=.github/workflows/claim-release.yml
-helper=.claude/skills/track-work/assets/clear-needs-review.sh
+helper=.claude/skills/track-work/assets/clear-stage-integration.sh
 if [ -f "$workflow" ]; then
     fixture="$tmp/terminal"
     mkdir -p "$fixture/scripts" "$fixture/bin" "$fixture/.claude/skills/track-work/assets"
@@ -285,7 +285,7 @@ if [ -f "$workflow" ]; then
     mkdir -p "$fixture/ai/skills/universal/track-work/assets"
     cp "$tmp/release-claim.sh" "$fixture/ai/skills/universal/track-work/assets/release-claim.sh"
     if [ -f "$helper" ]; then
-        cp "$helper" "$fixture/.claude/skills/track-work/assets/clear-needs-review.sh"
+        cp "$helper" "$fixture/.claude/skills/track-work/assets/clear-stage-integration.sh"
     fi
     cat >"$fixture/bin/gh" <<'STUB'
 #!/usr/bin/env bash
@@ -337,7 +337,7 @@ STUB
         'template/.github/workflows/[% if claim_release_available %]claim-release.yml[% endif %].jinja'; do
         [ -f "$workflow" ] || continue
         for job in on-issue-closed on-pr-closed-unmerged on-pr-merged; do
-            JOB="$job" yq -r '.jobs[strenv(JOB)].steps[] | select(.name // "" | test("^Clear needs-review")) | .run' \
+            JOB="$job" yq -r '.jobs[strenv(JOB)].steps[] | select(.name // "" | test("^Clear stage:integration")) | .run' \
                 "$workflow" >"$fixture/clear.sh"
             [ -s "$fixture/clear.sh" ] || fail "$workflow $job missing cleanup step"
             # Gate regressions are security relevant: check placement, trusted
@@ -351,7 +351,7 @@ STUB
                     fail "$workflow $job lost same-repository filter"
             fi
             if grep -Fq '${{' "$fixture/clear.sh"; then fail "event expression inside run block"; fi
-            cleanup_if="$(JOB="$job" yq -r '.jobs[strenv(JOB)].steps[] | select(.name // "" | test("^Clear needs-review")) | .if' "$workflow")"
+            cleanup_if="$(JOB="$job" yq -r '.jobs[strenv(JOB)].steps[] | select(.name // "" | test("^Clear stage:integration")) | .if' "$workflow")"
             [ "$cleanup_if" = '${{ !cancelled() }}' ] || fail "$workflow $job cleanup must run even if release is skipped or fails"
             bases=main
             if [ "$job" = on-pr-merged ]; then
@@ -372,19 +372,19 @@ STUB
                 for base in $bases; do
                     export GH_REPO=owner/repo PR_NUMBER=1067 ISSUE_NUMBER=42
                     # Issue-close events have no delivery-PR event context.
-                    expected_cleanup='issue edit 42 --repo owner/repo --remove-label needs-review'
+                    expected_cleanup='issue edit 42 --repo owner/repo --remove-label stage:integration'
                     if [ "$job" = on-issue-closed ]; then
                         unset PR_NUMBER
                     elif grep -Fq closedByPullRequestsReferences "$helper"; then
-                        expected_cleanup=$'pr edit 1067 --repo owner/repo --remove-label needs-review\nissue edit 42 --repo owner/repo --remove-label needs-review'
+                        expected_cleanup=$'pr edit 1067 --repo owner/repo --remove-label stage:integration\nissue edit 42 --repo owner/repo --remove-label stage:integration'
                     fi
                     export CLOSED_AT=2026-10-23T11:00:00Z MERGED_AT=2026-10-23T11:00:00Z
                     export HEAD_REF='fix/partial-$(false)' PR_BODY="$body"
                     export FIX="$fixture" RELEASE_LOG="$fixture/releases" RELEASE_STATE="$fixture/release-state"
                     export PATH="$fixture/bin:$PATH"
                     export CLAIM_RELEASE_EVENT CLAIM_RELEASE_ACTION
-                    CLAIM_RELEASE_EVENT="$(JOB="$job" yq -r '.jobs[strenv(JOB)].steps[] | select(.name // "" | test("^Clear needs-review")) | .env.CLAIM_RELEASE_EVENT // "merged"' "$workflow")"
-                    CLAIM_RELEASE_ACTION="$(JOB="$job" yq -r '.jobs[strenv(JOB)].steps[] | select(.name // "" | test("^Clear needs-review")) | .env.CLAIM_RELEASE_ACTION // "release"' "$workflow")"
+                    CLAIM_RELEASE_EVENT="$(JOB="$job" yq -r '.jobs[strenv(JOB)].steps[] | select(.name // "" | test("^Clear stage:integration")) | .env.CLAIM_RELEASE_EVENT // "merged"' "$workflow")"
+                    CLAIM_RELEASE_ACTION="$(JOB="$job" yq -r '.jobs[strenv(JOB)].steps[] | select(.name // "" | test("^Clear stage:integration")) | .env.CLAIM_RELEASE_ACTION // "release"' "$workflow")"
                     # The Refs case has no API closing links: it MUST use the
                     # shared body parser; include a hostile cross-repo link too.
                     export GH_LINKS='[{"number":99,"url":"https://github.com/other/repo/issues/99"}]'
@@ -397,7 +397,7 @@ STUB
                     fi
                     : >"$fixture/writes"
                     : >"$fixture/releases"
-                    printf 'needs-review\nfeature\n' >"$fixture/labels"
+                    printf 'stage:integration\nfeature\n' >"$fixture/labels"
                     cp "$fixture/labels" "$fixture/pr-labels-1067"
                     if [ -f "$helper" ]; then
                         if [ "$job" != on-issue-closed ] && { [ "$job" != on-pr-merged ] || [ "$base" = main ]; }; then
@@ -427,31 +427,31 @@ STUB
                         fi
                         (cd "$fixture" && bash clear.sh) >"$tmp/out" 2>&1 || fail "$job cleanup failed"
                         [ "$(cat "$fixture/writes")" = "$expected_cleanup" ] ||
-                            fail "$job $base $body cleanup did not remove only needs-review on the selected objects"
+                            fail "$job $base $body cleanup did not remove only stage:integration on the selected objects"
                         [ "$(cat "$fixture/labels")" = feature ] || fail "$job changed unrelated issue labels"
                         if [ "$job" != on-issue-closed ] && grep -Fq closedByPullRequestsReferences "$helper"; then
                             [ "$(cat "$fixture/pr-labels-1067")" = feature ] || fail "$job left the PR marker or changed unrelated labels"
                         else
-                            grep -Fxq needs-review "$fixture/pr-labels-1067" || fail 'issue-close event selected an unrelated PR'
+                            grep -Fxq stage:integration "$fixture/pr-labels-1067" || fail 'issue-close event selected an unrelated PR'
                         fi
                         # Stateful issue and PR labels make retries idempotent.
                         : >"$fixture/writes"
                         (cd "$fixture" && bash clear.sh) >"$tmp/out" 2>&1 || fail "$job absent label failed"
-                        [ ! -s "$fixture/writes" ] || fail "$job wrote without needs-review"
-                        printf 'needs-review\nfeature\n' >"$fixture/labels"
+                        [ ! -s "$fixture/writes" ] || fail "$job wrote without stage:integration"
+                        printf 'stage:integration\nfeature\n' >"$fixture/labels"
                         cp "$fixture/labels" "$fixture/pr-labels-1067"
                         (cd "$fixture" && GH_PR_STATE=OPEN GH_LIVE_ISSUE_STATE=OPEN GH_ISSUE_STATE=closed bash clear.sh) >"$tmp/out" 2>&1 ||
                             fail "$job stale or closed-issue cleanup failed"
                         [ ! -s "$fixture/writes" ] || fail "$job cleared a stale event or closed merged reference"
                     fi
-                    if [ -f "$fixture/.claude/skills/track-work/assets/clear-needs-review.sh" ]; then
-                        mv "$fixture/.claude/skills/track-work/assets/clear-needs-review.sh" "$fixture/helper-backup"
+                    if [ -f "$fixture/.claude/skills/track-work/assets/clear-stage-integration.sh" ]; then
+                        mv "$fixture/.claude/skills/track-work/assets/clear-stage-integration.sh" "$fixture/helper-backup"
                     fi
                     : >"$fixture/writes"
                     (cd "$fixture" && bash clear.sh) >"$tmp/out" 2>&1 || fail "$job missing helper failed"
                     [ ! -s "$fixture/writes" ] || fail "$job missing helper wrote"
                     if [ -f "$fixture/helper-backup" ]; then
-                        mv "$fixture/helper-backup" "$fixture/.claude/skills/track-work/assets/clear-needs-review.sh"
+                        mv "$fixture/helper-backup" "$fixture/.claude/skills/track-work/assets/clear-stage-integration.sh"
                     fi
                 done
             done
@@ -460,7 +460,7 @@ STUB
                 # body references. The loop must preserve the query's rc.
                 export PR_BODY='Refs #43'
                 : >"$fixture/writes"
-                printf 'needs-review\nfeature\n' >"$fixture/labels"
+                printf 'stage:integration\nfeature\n' >"$fixture/labels"
                 cp "$fixture/labels" "$fixture/pr-labels-1067"
                 lookup_rc=0
                 (cd "$fixture" && GH_CLOSING_FAIL_RC=9 bash clear.sh) >"$tmp/out" 2>&1 || lookup_rc=$?
@@ -479,29 +479,29 @@ STUB
     done
     if [ -f "$helper" ] && grep -Fq closedByPullRequestsReferences "$helper"; then
         # Issue-close discovers its closing PR without selecting an unrelated PR.
-        printf 'needs-review\nfeature\n' >"$fixture/labels"
+        printf 'stage:integration\nfeature\n' >"$fixture/labels"
         cp "$fixture/labels" "$fixture/pr-labels-1067"
         cp "$fixture/labels" "$fixture/pr-labels-1068"
         : >"$fixture/writes"
         (cd "$fixture" && unset PR_NUMBER && GH_CLOSING_PRS='[{"number":1067,"repository":{"name":"repo","owner":{"login":"owner"}},"url":"https://github.com/owner/repo/pull/1067"}]' \
-            bash .claude/skills/track-work/assets/clear-needs-review.sh --repo owner/repo --issue 42) >"$tmp/out" 2>&1 || fail 'closing PR cleanup failed'
-        [ "$(cat "$fixture/writes")" = $'pr edit 1067 --repo owner/repo --remove-label needs-review\nissue edit 42 --repo owner/repo --remove-label needs-review' ] || fail 'closing PR cleanup selected the wrong objects'
+            bash .claude/skills/track-work/assets/clear-stage-integration.sh --repo owner/repo --issue 42) >"$tmp/out" 2>&1 || fail 'closing PR cleanup failed'
+        [ "$(cat "$fixture/writes")" = $'pr edit 1067 --repo owner/repo --remove-label stage:integration\nissue edit 42 --repo owner/repo --remove-label stage:integration' ] || fail 'closing PR cleanup selected the wrong objects'
         [ "$(cat "$fixture/pr-labels-1067")" = feature ] || fail 'closing PR marker was not cleared'
-        grep -Fxq needs-review "$fixture/pr-labels-1068" || fail 'issue-close event selected an unrelated PR'
+        grep -Fxq stage:integration "$fixture/pr-labels-1068" || fail 'issue-close event selected an unrelated PR'
 
         # A selected branch delivery must leave the issue marker for an open sibling.
-        printf 'needs-review\nfeature\n' >"$fixture/labels"
+        printf 'stage:integration\nfeature\n' >"$fixture/labels"
         cp "$fixture/labels" "$fixture/pr-labels-1067"
         cp "$fixture/labels" "$fixture/pr-labels-1068"
         : >"$fixture/writes"
         (cd "$fixture" && unset PR_NUMBER && GH_SIBLING_STATE=OPEN \
             GH_CLOSING_PRS='[{"number":1068,"repository":{"name":"repo","owner":{"login":"owner"}},"url":"https://github.com/owner/repo/pull/1068"}]' \
             GH_BRANCH_PRS='[{"number":1067,"headRefName":"fix/partial","isCrossRepository":false}]' \
-            bash .claude/skills/track-work/assets/clear-needs-review.sh --repo owner/repo --issue 42 --branch fix/partial) >"$tmp/out" 2>&1 || fail 'sibling retention cleanup failed'
-        [ "$(cat "$fixture/writes")" = 'pr edit 1067 --repo owner/repo --remove-label needs-review' ] || fail 'sibling retention wrote to the wrong objects'
-        grep -Fxq NEEDS-REVIEW-RETAINED "$tmp/out" || fail 'sibling retention was not reported'
-        grep -Fxq needs-review "$fixture/labels" || fail 'sibling retention cleared the issue marker'
-        grep -Fxq needs-review "$fixture/pr-labels-1068" || fail 'sibling retention cleared the sibling marker'
+            bash .claude/skills/track-work/assets/clear-stage-integration.sh --repo owner/repo --issue 42 --branch fix/partial) >"$tmp/out" 2>&1 || fail 'sibling retention cleanup failed'
+        [ "$(cat "$fixture/writes")" = 'pr edit 1067 --repo owner/repo --remove-label stage:integration' ] || fail 'sibling retention wrote to the wrong objects'
+        grep -Fxq STAGE-INTEGRATION-RETAINED "$tmp/out" || fail 'sibling retention was not reported'
+        grep -Fxq stage:integration "$fixture/labels" || fail 'sibling retention cleared the issue marker'
+        grep -Fxq stage:integration "$fixture/pr-labels-1068" || fail 'sibling retention cleared the sibling marker'
     fi
     unset CLAIM_RELEASE_ACTION CLAIM_RELEASE_EVENT
     echo 'terminal delivery cleanup: workflow twins and all three guarded paths passed'

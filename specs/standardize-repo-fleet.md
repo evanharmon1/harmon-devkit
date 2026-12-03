@@ -82,7 +82,7 @@ per-repo report on each tracking issue, and human-only work in the epic's
       working lanes (issues carrying `claim:*`) by `max_parallel_agents` and
       in-flight issues (`claim:*` or an open delivery PR) by `max_in_flight`.
 - [ ] One transition table beside the glossary names, for `claim:<harness>`,
-      `slated`, `parked`, `merge-ready`, `needs-review` and `blocked`, the
+      `slated`, `parked`, `merge-ready`, `stage:integration` and `blocked`, the
       event that adds the label, the event that removes it, and the skill
       that owes the write; `/claim`, `/orchestrate` and `/integrate` link to
       it, and a conformance test holds each skill's label writes to it.

@@ -13,7 +13,7 @@ run-name: releasing claim markers after a close event
 # completed claim for a partial `Refs #N` PR whose issue properly stays open.
 #
 # Accepted gap: when two open PRs reference one issue, ending either clears
-# needs-review even if the other still awaits review. The next review request
+# stage:integration even if the other still awaits review. The next review request
 # re-adds the marker. Cleanup is independent of the claim trust gate.
 #
 # The release LOGIC is not here: this file only wires events to
@@ -124,14 +124,14 @@ jobs:
             --not-after "$CLOSED_AT" --require-closed || rc=$?
           # 3 = no live claim / untrusted claim — benign, the common case.
           [ "$rc" -eq 0 ] || [ "$rc" -eq 3 ] || exit "$rc"
-      - name: Clear needs-review on the closed issue
+      - name: Clear stage:integration on the closed issue
         if: ${{ !cancelled() }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           ISSUE_NUMBER: ${{ github.event.issue.number }}
         run: |
-          script=./.claude/skills/track-work/assets/clear-needs-review.sh
+          script=./.claude/skills/track-work/assets/clear-stage-integration.sh
           if [ ! -e "$script" ]; then
             echo "::notice::$script is not vendored — nothing to clear."
             exit 0
@@ -180,7 +180,7 @@ jobs:
             exit 0
           fi
           ./scripts/claim-release-merged.sh
-      - name: Clear needs-review after the unmerged delivery ends
+      - name: Clear stage:integration after the unmerged delivery ends
         if: ${{ !cancelled() }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -190,7 +190,7 @@ jobs:
           HEAD_REF: ${{ github.event.pull_request.head.ref }}
           PR_BODY: ${{ github.event.pull_request.body }}
           CLAIM_RELEASE_EVENT: closed-unmerged
-          CLAIM_RELEASE_ACTION: clear-needs-review
+          CLAIM_RELEASE_ACTION: clear-stage-integration
         run: ./scripts/claim-release-merged.sh
 
   on-pr-merged:
@@ -236,7 +236,7 @@ jobs:
             exit 0
           fi
           ./scripts/claim-release-merged.sh
-      - name: Clear needs-review on open merged delivery issues
+      - name: Clear stage:integration on open merged delivery issues
         if: ${{ !cancelled() }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -245,5 +245,5 @@ jobs:
           MERGED_AT: ${{ github.event.pull_request.merged_at }}
           HEAD_REF: ${{ github.event.pull_request.head.ref }}
           PR_BODY: ${{ github.event.pull_request.body }}
-          CLAIM_RELEASE_ACTION: clear-needs-review
+          CLAIM_RELEASE_ACTION: clear-stage-integration
         run: ./scripts/claim-release-merged.sh

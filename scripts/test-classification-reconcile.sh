@@ -37,7 +37,7 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 const [root, tmp] = process.argv.slice(2)
-const m = await import(pathToFileURL(join(root, 'scripts/classification-reconcile.mjs')).href)
+const m = await import(pathToFileURL(process.env.RECONCILE_TEST_MODULE || join(root, 'scripts/classification-reconcile.mjs')).href)
 const registry = JSON.parse(readFileSync(join(root, 'label-registry.json'), 'utf8'))
 const vocabulary = m.activeVocabulary(registry)
 const workTypes = vocabulary.workTypes
@@ -1195,6 +1195,77 @@ if (typeof reader.deriveTier === 'function') {
     assert.equal(own.derive, null)
     assert.ok(own.underivable)
   })
+}
+
+// Migration plans are independent of classification and reject ambiguous state.
+for (const [name, labels, expected] of [
+  ['old only', ['needs-review'], 'migrate'],
+  ['both', ['needs-review', 'stage:integration'], 'migrate'],
+  ['new only', ['stage:integration'], 'skip'],
+  ['other stage', ['needs-review', 'stage:review'], 'conflict'],
+  ['parked', ['needs-review', 'parked'], 'conflict'],
+  ['ready', ['needs-review', 'merge-ready'], 'conflict']
+]) {
+  check(`migration plan: ${name}`, () => assert.equal(m.planReviewMigration(labels), expected))
+}
+{
+  const labels = ['needs-review']
+  const calls = []
+  const client = { rest: async (method, path, payload) => {
+    calls.push(method)
+    if (method === 'GET') return { state: 'open', labels: labels.map((name) => ({ name })) }
+    if (method === 'POST') labels.push(...payload.labels)
+    if (method === 'DELETE') labels.splice(labels.indexOf('needs-review'), 1)
+  } }
+  for (const [name, execute, expected] of [['dry run', false, ['GET']], ['apply', true, ['GET', 'POST', 'GET', 'DELETE', 'GET']], ['repeat', true, ['GET']]]) {
+    calls.length = 0
+    try {
+      await m.migrateReviewCarrier(client, 'a/b', 1, execute)
+      check(`migration execution: ${name}`, () => assert.deepEqual(calls, expected))
+    } catch (err) { check(`migration execution: ${name}`, () => { throw err }) }
+  }
+  const failed = []
+  const badClient = { rest: async (method) => {
+    failed.push(method)
+    if (method === 'GET') return { state: 'open', labels: [{ name: 'needs-review' }] }
+  } }
+  try {
+    await assert.rejects(() => m.migrateReviewCarrier(badClient, 'a/b', 2, true), /readback/)
+    check('migration refuses removal when destination readback fails', () => assert.deepEqual(failed, ['GET', 'POST', 'GET']))
+  } catch (err) { check('migration refuses removal when destination readback fails', () => { throw err }) }
+  const conflictCalls = []
+  const conflictClient = { rest: async (method) => {
+    conflictCalls.push(method)
+    return { state: 'open', labels: [{ name: 'needs-review' }, { name: 'stage:review' }] }
+  } }
+  try {
+    const conflict = await m.migrateReviewCarrier(conflictClient, 'a/b', 3, true)
+    check('migration preserves conflicting stage and old label', () => {
+      assert.equal(conflict, 'conflict')
+      assert.deepEqual(conflictCalls, ['GET'])
+    })
+  } catch (err) { check('migration preserves conflicting stage and old label', () => { throw err }) }
+}
+{
+  const item = { state: 'open', labels: [{ name: 'needs-review' }] }
+  const reads = []
+  const fetch = async (url, options) => {
+    reads.push([url, options.method])
+    const page = new URL(url).searchParams.get('page')
+    const rows = page === '1' ? Array.from({ length: 100 }, (_, i) => ({ number: i + 1, labels: [] })) : [{ number: 101, labels: item.labels, pull_request: {} }]
+    return { ok: true, status: 200, json: async () => page ? rows : item }
+  }
+  const output = []
+  const result = await m.migrateReviewLabels({ GH_TOKEN: 'test', GITHUB_REPOSITORY: 'a/b' }, { fetch, print: (s) => output.push(s) })
+  check('migration dry run paginates and discovers PR carriers without writes', () => {
+    assert.equal(result, 0)
+    assert.ok(reads.some(([url]) => url.includes('page=2')))
+    assert.ok(reads.every(([, method]) => method === 'GET'))
+    assert.match(output.join('\n'), /a\/b#101: migrate add stage:integration; remove needs-review/)
+    assert.match(output.join('\n'), /Remaining needs-review carriers: 1/)
+  })
+  await assert.rejects(() => m.migrateReviewLabels({ GH_TOKEN: 'test', GITHUB_REPOSITORY: 'a/b' }, { fetch: async () => ({ ok: true, status: 200, json: async () => ({}) }) }), /incomplete/)
+  passed++
 }
 
 if (process.exitCode) process.exit(process.exitCode)

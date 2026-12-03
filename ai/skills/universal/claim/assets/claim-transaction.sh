@@ -16,7 +16,7 @@ Usage: claim-transaction.sh --repo owner/repo --issue N [--pr N] --record-file F
 Exit: 0 = record committed
       2 = usage, invalid record, or pre-write state could not be verified
       6 = publication/marker state is indeterminate; markers remain visible
-          Includes committed claims with failed/unverified needs-review cleanup; retry same record with --approve-review-pullback.
+          Includes committed claims whose pull-back could not be verified.
 EOF
     exit 2
 }
@@ -652,10 +652,6 @@ claim_blockers_absent() {
         # claimable; GitHub label names compare case-insensitively.
         normalized_label="$(printf '%s' "$live_label" | tr '[:upper:]' '[:lower:]')"
         [ "$normalized_label" != human ] || return 1
-        if [ "$normalized_label" = needs-review ] && [ "$approve_review_pullback" -eq 0 ]; then
-            echo "claim transaction: needs-review requires explicit --approve-review-pullback confirmation" >&2
-            return 1
-        fi
     done < <(jq -r '.labels[]?.name' "$snapshot")
 }
 
@@ -814,7 +810,7 @@ current_record_is_live() {
 # A failed cleanup leaves that record visible so an approved retry can finish it.
 complete_review_pullback() {
     local cleanup_dir lifecycle_sh
-    local -a cnr_extra lc_args
+    local -a lc_args
     [ "$approve_review_pullback" -eq 1 ] || return 0
     cleanup_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../track-work/assets" && pwd -P)" || {
         echo "claim transaction: paired cleanup helper is unavailable" >&2
@@ -828,27 +824,16 @@ complete_review_pullback() {
         if ! "$lifecycle_sh" "${lc_args[@]}" >"$tmp/review-pullback.out"; then
             if ! current_record_is_live "$tmp/issue-after-pullback.json" "$tmp/comments-after-pullback.json" \
                 "$tmp/predecessor-after-pullback.json" "$tmp/timeline-after-pullback.json"; then
-                echo "claim transaction: needs-review removal or the current live claim could not be verified" >&2
+                echo "claim transaction: pull-back or the current live claim could not be verified" >&2
             else
-                echo "claim transaction: needs-review removal failed; the live claim remains visible for recovery" >&2
+                echo "claim transaction: pull-back failed; the live claim remains visible for recovery" >&2
             fi
-            return 1
-        fi
-    else
-        cnr_extra=()
-        [ -z "$pr_number" ] || cnr_extra=(--pr "$pr_number")
-        if ! "$cleanup_dir/clear-needs-review.sh" --repo "$repo" --issue "$issue" --branch "$recorded_branch" ${cnr_extra[@]+"${cnr_extra[@]}"} >"$tmp/review-pullback.out"; then
-            echo "claim transaction: needs-review removal failed; the live claim remains visible for recovery" >&2
-            return 1
-        fi
-        if grep -Fxq NEEDS-REVIEW-RETAINED "$tmp/review-pullback.out"; then
-            echo "claim transaction: NEEDS-REVIEW-RETAINED; paired cleanup is incomplete" >&2
             return 1
         fi
     fi
     if ! current_record_is_live "$tmp/issue-after-pullback.json" "$tmp/comments-after-pullback.json" \
         "$tmp/predecessor-after-pullback.json" "$tmp/timeline-after-pullback.json"; then
-        echo "claim transaction: needs-review removal or the current live claim could not be verified" >&2
+        echo "claim transaction: pull-back or the current live claim could not be verified" >&2
         return 1
     fi
 

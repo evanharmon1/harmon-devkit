@@ -366,7 +366,7 @@ STUB
     [ -f "$DRIVER_STATE" ] || exit 1
     # Track-work is not staged beside integrate here (the subshell below stages
     # it), so the driver takes its designed fallback: say why, then trigger.
-    grep -Fq 'needs-review not added: missing ' "$driver_tmp/output" || exit 1
+    grep -Fq 'stage:integration not added: missing ' "$driver_tmp/output" || exit 1
     run_driver_case carry
     assert_driver 0 $'trigger-timing\ncarry\ncapture-carry\ncheck'
     run_driver_case identity
@@ -496,7 +496,7 @@ STUB
     (
         mkdir -p "$driver_tmp/assets/track-work/assets"
         cp "$repo_root/ai/skills/universal/track-work/assets/lifecycle-labels.sh" \
-            "$repo_root/ai/skills/universal/track-work/assets/clear-needs-review.sh" \
+            "$repo_root/ai/skills/universal/track-work/assets/clear-stage-integration.sh" \
             "$repo_root/ai/skills/universal/track-work/assets/release-claim.sh" \
             "$driver_tmp/assets/track-work/assets/"
         chmod +x "$driver_tmp/assets/track-work/assets/"*.sh
@@ -578,32 +578,32 @@ PYGH
 {"repo_labels":$1,"issue":{"state":"OPEN","labels":[{"name":"parked"}],"assignees":[{"login":"evanharmon1"}],"closedByPullRequestsReferences":[]},"pr":{"number":37,"state":"OPEN","isDraft":true,"isCrossRepository":false,"headRefName":"37-fix","headRefOid":"$DRIVER_HEAD","labels":[{"name":"merge-ready"}]}}
 JSON
         }
-        # 1. Triggering review fires review-entry: clears parked/merge-ready and adds needs-review on issue and PR.
-        init_re_state '["needs-review","parked","merge-ready"]'
+        # 1. Triggering review fires review-entry: clears parked/merge-ready and adds stage:integration on issue and PR.
+        init_re_state '["stage:integration","parked","merge-ready"]'
         run_driver_case clean
         assert_driver 0 "$clean_steps"
-        jq -e 'any(.issue.labels[]; .name == "needs-review") and all(.issue.labels[]; .name != "parked") and any(.pr.labels[]; .name == "needs-review") and all(.pr.labels[]; .name != "merge-ready")' "$re_state" >/dev/null || exit 1
+        jq -e 'any(.issue.labels[]; .name == "stage:integration") and all(.issue.labels[]; .name != "parked") and any(.pr.labels[]; .name == "stage:integration") and all(.pr.labels[]; .name != "merge-ready")' "$re_state" >/dev/null || exit 1
         # 2. Carry does NOT fire review-entry.
-        init_re_state '["needs-review","parked","merge-ready"]'
+        init_re_state '["stage:integration","parked","merge-ready"]'
         run_driver_case carry
         assert_driver 0 $'trigger-timing\ncarry\ncapture-carry\ncheck'
-        jq -e 'all(.issue.labels[]; .name != "needs-review") and any(.issue.labels[]; .name == "parked") and all(.pr.labels[]; .name != "needs-review") and any(.pr.labels[]; .name == "merge-ready")' "$re_state" >/dev/null || exit 1
-        # 3. Unprovisioned needs-review logs diagnostic and continues without failing the cycle.
+        jq -e 'all(.issue.labels[]; .name != "stage:integration") and any(.issue.labels[]; .name == "parked") and all(.pr.labels[]; .name != "stage:integration") and any(.pr.labels[]; .name == "merge-ready")' "$re_state" >/dev/null || exit 1
+        # 3. Unprovisioned stage:integration logs diagnostic and continues without failing the cycle.
         init_re_state '["parked","merge-ready"]'
         run_driver_case clean
         assert_driver 0 "$clean_steps"
-        grep -Fq 'needs-review not added:' "$driver_tmp/output" || exit 1
+        grep -Fq 'stage:integration not added:' "$driver_tmp/output" || exit 1
         # 4. H4: unverifiable label provisioning (gh label list failure) logs diagnostic and continues without failing the cycle.
-        init_re_state '["needs-review","parked","merge-ready"]'
+        init_re_state '["stage:integration","parked","merge-ready"]'
         RE_FAIL_LABEL_LIST=1 run_driver_case clean
         assert_driver 0 "$clean_steps"
-        grep -Fq 'needs-review not added: lifecycle-labels: could not verify repository label provisioning' "$driver_tmp/output" || exit 1
+        grep -Fq 'stage:integration not added: lifecycle-labels: could not verify repository label provisioning' "$driver_tmp/output" || exit 1
         # 5. Provisioned label write failure still fails fatal (exit 1).
-        init_re_state '["needs-review","parked","merge-ready"]'
+        init_re_state '["stage:integration","parked","merge-ready"]'
         RE_FAIL_ISSUE_EDIT=1 run_driver_case clean
         assert_driver 1 $'trigger-timing\nci\nreserve\ncapture-reserve'
         # 6. J1: cross-repository PR emits NOTE from --skip-cross-repository and posts its trigger (exit 0).
-        init_re_state '["needs-review","parked","merge-ready"]'
+        init_re_state '["stage:integration","parked","merge-ready"]'
         jq '.pr.isCrossRepository = true' "$re_state" >"$re_state.j1" && mv "$re_state.j1" "$re_state"
         run_driver_case clean
         assert_driver 0 "$clean_steps"

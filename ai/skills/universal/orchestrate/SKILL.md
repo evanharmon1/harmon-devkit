@@ -197,7 +197,7 @@ and `ok: true`; a failed read must stop planning even when partial candidates
 were returned. An empty
 candidate set creates no dispatch work. Discovery never claims issues or
 writes GitHub metadata. It does not replace the graph, live re-verification,
-`needs-review` ownership checks or exclusion of blocked dependents below.
+`stage:integration` ownership checks or exclusion of blocked dependents below.
 
 Copy the result's `input` object into the complete genesis input as
 `plan.input`: `{kind: "single", url}` or `{kind: "epic", url}`,
@@ -228,19 +228,19 @@ Build and publish the plan in this order:
    for them, and a dependent kept without its blocker would either dangle or
    dispatch early). The dependents re-enter a later plan once a human closes
    the precondition, and the run's human-work summary names all of them.
-   For `needs-review`, use the [canonical label lifecycle](https://github.com/evanharmon1/harmon-devkit/blob/main/docs/dev-loop/label-lifecycle.md)
+   For `stage:integration`, use the [canonical label lifecycle](https://github.com/evanharmon1/harmon-devkit/blob/main/docs/dev-loop/label-lifecycle.md)
    and [glossary](https://github.com/evanharmon1/harmon-devkit/blob/main/docs/glossary.md).
-   Exclude a `needs-review` issue only when it is open and has no lane in the
+   Exclude a `stage:integration` issue only when it is open and has no lane in the
    current plan. Exclude its blocked dependents from dispatch too; retain the
    exclusion reason so they can be reconsidered after the precondition clears.
    A lane this run promoted stays in the plan as awaiting merge, and its
    dependents stay blocked until step 7 releases them. A closed issue is
    recorded `done` whatever its marker says; evaluate closed state before the
-   `needs-review` exclusion. Labels alone never prove a merge or handoff.
+   `stage:integration` exclusion. Labels alone never prove a merge or handoff.
    Current-plan ownership includes `verdict: "handed-off"` issues with a bound
    PR in `plan.issues` or `merge_queue`, whether parked or promoted, even after
    their `plan.lanes` entry releases its Working slot at handoff. Neither parked nor promoted
-   handoffs owned by this plan are excluded when `needs-review` is present; both
+   handoffs owned by this plan are excluded when `stage:integration` is present; both
    stay awaiting merge with dependents blocked until step 7 verifies the merge
    and releases them.
 3. **Overlap.** Compare every pair of dispatchable candidate-file lists. Record
@@ -377,18 +377,18 @@ Build and publish the plan in this order:
    validate, rename and canonical-readback sequence. Original fences of existing
    runs never change; only dated expansions grow.
 
-Apply step 2's `needs-review` exclusion on every step 7 recompute against the
+Apply step 2's `stage:integration` exclusion on every step 7 recompute against the
 current plan's lane membership and live issue state: exclude only open issues
 without a lane in this plan, retain this run's promoted lanes as awaiting merge
 with dependents blocked until their merge is verified, and record closed issues
 as `done` regardless of markers before releasing newly unblocked dependents.
-Exclude a `needs-review` issue only when it is open and has no lane in the
+Exclude a `stage:integration` issue only when it is open and has no lane in the
 current plan. A lane this run promoted stays in the plan as awaiting merge,
 and its dependents stay blocked until step 7 releases them.
 Current-plan ownership includes `verdict: "handed-off"` issues with a bound PR
 in `plan.issues` or `merge_queue`, whether parked or promoted, even after their
 `plan.lanes` entry releases its Working slot at handoff. Neither parked nor promoted handoffs
-owned by this plan are excluded when `needs-review` is present; both stay
+owned by this plan are excluded when `stage:integration` is present; both stay
 awaiting merge with dependents blocked until step 7 verifies the merge and
 releases them.
 
@@ -506,10 +506,7 @@ resolver's explicit `--claim-record-file`, `--claim-label`, `--model-label`,
 `--runtime-environment` / `--allow-label-less` / `--approve-review-pullback`
 for a retained handed-off lane, or without restore flags when reactivating a
 bound pre-handoff draft PR whose claim was never released). Never infer a model
-or re-add a label directly. If a verified late-review fix explicitly requires
-pulling back an existing `needs-review` marker, pass
-`--approve-review-pullback` only with the human's approval; by default the
-claim transaction continues to refuse that pull-back. When restoring a claim on
+or re-add a label directly. The integration stage remains present during pull-back. When restoring a claim on
 reactivation, `claim/assets/claim-transaction.sh` mirrors the active claim
 labels onto both the issue and every open same-repo delivery PR and verifies
 both by re-reading. The writer holds the outer plan mutex first, checks
@@ -1289,7 +1286,7 @@ always the tab/pane ID recorded when the orchestrator created the surface.
 | Fast-forward a lane worktree to a catch-up OID | `/integrate`'s update-branch checks verified the OID (parents, web-flow signature); `git merge --ff-only --no-edit <OID>` on that feature branch after an explicit fetch |
 | `git fetch --prune` | Prunes only remote-tracking refs whose remote branch is already gone. Worktree records are cleaned only by `task worktree:rm`; never `git worktree prune` |
 | Delete a stale local branch, or unset a stale upstream | The remote branch is gone (live read) and, for a deletion, `assets/delete-merged-branch.sh` accepts it: the local tip is the merged PR's head or an ancestor of it; local only |
-| Add or remove `parked`, `blocked`, `merge-ready`, `needs-review` | Its condition changed; the label transition table decides which; a `blocked` label links its reason; route `review-entry`, `review-clear`, `fix-round`, `park`, `unpark`, `promote`, `unpromote`, `block`, `unblock`, `resume` and `close` through `track-work/assets/lifecycle-labels.sh` without `--record-file`; `claim` restoration stays with `/claim` and `plan-revise.mjs reactivate` (see the paragraph that coordinates these labels) |
+| Add or remove `parked`, `blocked`, `merge-ready`, `stage:integration` | Its condition changed; the label transition table decides which; a `blocked` label links its reason; route `review-entry`, `review-clear`, `fix-round`, `park`, `unpark`, `promote`, `unpromote`, `block`, `unblock`, `resume` and `close` through `track-work/assets/lifecycle-labels.sh` without `--record-file`; `claim` restoration stays with `/claim` and `plan-revise.mjs reactivate` (see the paragraph that coordinates these labels) |
 | Reply in review threads with the adjudication; resolve settled threads | The finding is adjudicated and the reply carries the evidence; resolve only a thread the reviewer acknowledged or the agent answered last |
 | Re-run a CI job once | Flake policy: the failing file is untouched by the PR; record the re-run; the second sighting is filed, never re-run |
 | Post a Codex or Greptile trigger comment; post the stage ledger | The `/integrate` cadence calls for it on the current head |
@@ -1813,9 +1810,9 @@ the withdrawal-first maintainer message above. A late review, red required CI,
 or base move removes `merge-ready`; settle or remediate under the linked policy
 before making another ready claim.
 
-Coordinate `claim:*`, `needs-review`, `parked`, `blocked`, and `merge-ready`
+Coordinate `claim:*`, `stage:integration`, `parked`, `blocked`, and `merge-ready`
 through the canonical [label transition table](https://github.com/evanharmon1/harmon-devkit/blob/main/docs/dev-loop/label-lifecycle.md):
-claim marks active work, needs-review marks agent review work owed, parked marks
+claim marks active work, stage:integration marks the recorded integration stage, parked marks
 a passed non-head draft, blocked names the missing human input while the PR
 stays draft, and merge-ready marks only the checked, promoted queue head.
 Use that table’s writer ownership, object scope and coexistence rules; confirm
@@ -1833,7 +1830,7 @@ scopes PR preconditions and mutations (including `unpromote`) solely to the
 selected delivery PR without affecting open siblings. Event-causing scripts wire
 those transitions automatically: `integrate/assets/drive-codex-cycle.sh` fires
 `review-entry` when posting `@codex review`; `integrate/assets/promote.sh` checks
-and fires `promote` (refusing while any `claim:*` or `needs-review` remains on
+and fires `promote` (refusing while any `claim:*` or `agent:*` remains on
 the issue or any delivery PR) and fires `unpromote` on gate failures;
 `integrate/assets/update-branch.sh` fires `unpromote` when catching up a
 promoted PR; and `claim/assets/claim-transaction.sh --approve-review-pullback`
@@ -1885,5 +1882,4 @@ record commits. The `plan-revise.mjs handoff` writer clears them after the
 passed handoff revision commits. A failed GitHub projection never undoes the
 record: reconcile with `node <support-dir>/stage-labels.mjs reconcile --record
 <record-directory>` and verify its result. Reconcile after delivery PR binding
-to mirror onto the newly opened same-repository PR. Keep `needs-review`
-working alongside `stage:integration`; never retire it in this migration.
+to mirror onto the newly opened same-repository PR. Keep `stage:integration` through remediation and pull-back.

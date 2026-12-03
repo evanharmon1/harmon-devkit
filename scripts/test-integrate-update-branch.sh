@@ -1403,7 +1403,7 @@ echo "==> #1952: catching up a promoted PR fires unpromote (clearing merge-ready
     mkdir -p "$ub_assets" "$ub_tw" "$ub_bin"
     cp "${repo_root}/ai/skills/universal/integrate/assets/update-branch.sh" "$ub_assets/"
     cp "${repo_root}/ai/skills/universal/track-work/assets/lifecycle-labels.sh" \
-        "${repo_root}/ai/skills/universal/track-work/assets/clear-needs-review.sh" \
+        "${repo_root}/ai/skills/universal/track-work/assets/clear-stage-integration.sh" \
         "${repo_root}/ai/skills/universal/track-work/assets/release-claim.sh" \
         "$ub_tw/"
     chmod +x "$ub_assets/"*.sh "$ub_tw/"*.sh

@@ -176,7 +176,7 @@ import json, sys
 data = json.load(open(sys.argv[1]))
 assert data == [], f"expected [], got {data}"
 PY
-ok "clean fixture passes with exit 0 and [] (including blocked w/o PR and sibling needs-review)"
+ok "clean fixture passes with exit 0 and [] (including blocked w/o PR and sibling stage:integration)"
 
 # 2. never-coexist fixture
 rc=0
@@ -203,14 +203,14 @@ data = json.load(open(sys.argv[1]))
 got = [(r["object"]["type"], r["object"]["number"], r["class"]) for r in data]
 expected = [
     ("pr", 301, "mirror-mismatch"),
+    ("pr", 302, "mirror-mismatch"),
     ("pr", 303, "mirror-mismatch"),
     ("pr", 304, "mirror-mismatch"),
     ("pr", 305, "mirror-mismatch"),
 ]
 assert sorted(got) == sorted(expected), f"got {got}, expected {expected}"
-assert all(r["object"]["number"] != 302 for r in data), f"unrelated PR #302 must not trigger mirror-mismatch: {data}"
 PY
-ok "mirror-mismatch catches claim:*, needs-review, parked, blocked, merge-ready on claim branch and ignores non-claim-branch PRs"
+ok "mirror-mismatch catches lifecycle and projected-stage drift on delivery PRs"
 
 # 4. Remaining violation classes
 : >"$calls_log"
@@ -234,7 +234,7 @@ assert (702, "closed-with-state-label") in by_pr, got
 assert (703, "closed-with-state-label") in by_pr, got
 assert len(got) == 8, f"unexpected extra violations: {got}"
 PY
-ok "draft-in-integration-unclaimed (incl. needs-review-only), passed-draft-unparked, merge-ready-draft, merge-ready-behind-base, and closed-with-state-label (CLOSED + MERGED) all reported"
+ok "draft-in-integration-unclaimed (incl. stage:integration-only), passed-draft-unparked, merge-ready-draft, merge-ready-behind-base, and closed-with-state-label (CLOSED + MERGED) all reported"
 
 # 5. --slate scoping
 rc=0
@@ -409,13 +409,15 @@ PYASSERT
 done
 
 # The closing-linked sibling must mirror stage and activity labels while its
-# independent claim and needs-review state continues to pass the legacy rules.
+# independent claim and stage:integration state continues to pass the legacy rules.
 for projection_label in stage:integration verifying; do
     for sibling_state in missing mirrored; do
         python3 - "$fixtures/clean.json" "$tmp/stage-sibling.json" "$projection_label" "$sibling_state" <<'PYFIXTURE'
 import json, sys
 data = json.load(open(sys.argv[1]))
 label = {'name': sys.argv[3]}
+for obj in (data['issues']['14'], data['prs']['104'], data['prs']['105']):
+    obj['labels'] = [item for item in obj['labels'] if item['name'] != sys.argv[3]]
 data['issues']['14']['labels'].append(label)
 data['prs']['104']['labels'].append(label)
 if sys.argv[4] == 'mirrored':

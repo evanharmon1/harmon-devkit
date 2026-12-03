@@ -618,7 +618,7 @@ cat >"$init_registry/label-registry.json" <<'HARMON_INIT_RATING_REGISTRY'
           "description": "An update needs to be communicated out"
         },
         {
-          "value": "needs-review",
+          "value": "stage:integration",
           "description": "PR ready for human review; out of the agent queue",
           "writers": ["human", "agent"],
           "writer_note": "the integration stage, at ready-for-review; humans",

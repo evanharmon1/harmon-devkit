@@ -296,7 +296,7 @@ if [ "$phase" = reserved ]; then
             if [ "$review_entry_rc" -ne 0 ]; then
                 case "$review_entry_err" in
                 *"is not provisioned"* | *"could not verify repository label provisioning"*)
-                    printf 'drive-codex-cycle: needs-review not added: %s\n' "$review_entry_err" >&2
+                    printf 'drive-codex-cycle: stage:integration not added: %s\n' "$review_entry_err" >&2
                     ;;
                 *)
                     printf '%s\n' "$review_entry_err" >&2
@@ -307,10 +307,10 @@ if [ "$phase" = reserved ]; then
                 printf '%s\n' "$review_entry_err" >&2
             fi
         else
-            printf 'drive-codex-cycle: needs-review not added: cannot resolve issue for %s#%s\n' "$repo" "$pr" >&2
+            printf 'drive-codex-cycle: stage:integration not added: cannot resolve issue for %s#%s\n' "$repo" "$pr" >&2
         fi
     else
-        printf 'drive-codex-cycle: needs-review not added: missing %s\n' "$lifecycle_sh" >&2
+        printf 'drive-codex-cycle: stage:integration not added: missing %s\n' "$lifecycle_sh" >&2
     fi
     "$broker" trigger --repo "$repo" --pr "$pr" --common-state
 fi

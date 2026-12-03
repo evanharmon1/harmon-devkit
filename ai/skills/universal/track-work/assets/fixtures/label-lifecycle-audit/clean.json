@@ -69,7 +69,7 @@
     "14": {
       "number": 14,
       "state": "OPEN",
-      "labels": [{"name": "slated"}, {"name": "claim:claude"}, {"name": "needs-review"}],
+      "labels": [{"name": "slated"}, {"name": "claim:claude"}, {"name": "stage:integration"}],
       "assignees": [],
       "closedByPullRequestsReferences": [
         {"number": 104, "repository": {"owner": {"login": "evanharmon1"}, "name": "harmon-devkit"}},
@@ -133,7 +133,7 @@
       "headRefName": "feat-14",
       "headRefOid": "4444444444444444444444444444444444444444",
       "baseRefName": "main",
-      "labels": [{"name": "claim:claude"}]
+      "labels": [{"name": "claim:claude"}, {"name": "stage:integration"}]
     },
     "105": {
       "number": 105,
@@ -143,7 +143,7 @@
       "headRefName": "sibling-14",
       "headRefOid": "5555555555555555555555555555555555555555",
       "baseRefName": "main",
-      "labels": [{"name": "needs-review"}]
+      "labels": [{"name": "stage:integration"}]
     },
     "199": {
       "number": 199,

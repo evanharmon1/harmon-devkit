@@ -65,16 +65,16 @@ takes `--help` and each prints why it failed. Where a repo exposes
 `task guard:closing-keywords`, prefer it — same check, no path to resolve.
 `assets/set-issue-status.sh` (§6) is available for an explicitly requested
 manual Project update; claim lifecycle skills never call it.
-`assets/clear-needs-review.sh --repo OWNER/NAME --issue N [--pr N] [--branch BRANCH]`
-removes only `needs-review`, independently of claim trust. Discoverable means
+`assets/clear-stage-integration.sh --repo OWNER/NAME --issue N [--pr N] [--branch BRANCH]`
+removes only `stage:integration` at terminal cleanup, independently of claim trust. Discoverable means
 same-repository closing-linked PRs, or open PRs on the given `--branch`.
 An explicit/event PR scopes clearing to that PR.
-The issue marker is retained only while a discoverable open same-repository delivery PR still carries needs-review.
+The issue marker is retained while a discoverable open same-repository delivery PR still carries the stage.
 A Refs PR on another branch is not discoverable.
 Existing PR-end callers supply `PR_NUMBER` with matching `GH_REPO`. Issue-close
 callers with only `--repo`/`--issue` discover closing links only; an open Refs
 PR needs the claim branch. Exit 0 means selected PRs are clear. A retained issue
-marker is reported by the stable stdout line `NEEDS-REVIEW-RETAINED`; otherwise
+marker is reported by the stable stdout line `STAGE-INTEGRATION-RETAINED`; otherwise
 the issue marker was cleared or absent. Read/write or verification failures
 are non-zero; idempotent retries finish partial cleanup. See
 [claim lifecycle](references/claim-lifecycle.md) for cleanup ownership.
@@ -88,9 +88,9 @@ executes the canonical [label transition table](https://github.com/evanharmon1/h
 events (`claim`, `review-entry`, `review-clear`, `fix-round`, `park`, `unpark`,
 `promote`, `unpromote`, `block`, `unblock`, `resume`, `close`) across the issue
 and every discoverable same-repository delivery PR (closing-linked or open on
-`--branch`, matching `clear-needs-review.sh`). It enforces never-coexist sets,
+`--branch`, matching `clear-stage-integration.sh`). It enforces never-coexist sets,
 delegates claim mutations to `claim-transaction.sh` and `release-claim.sh` and
-sibling-aware review clearing to `clear-needs-review.sh`, requires a passing
+sibling-aware terminal cleanup to `clear-stage-integration.sh`, requires a passing
 current-head `--check-result` verdict on `promote` before adding `merge-ready`,
 re-reads every mutated object, and exits non-zero naming the object and label if
 a write does not stick; `slated` stays outside it in `dev-flow-support/assets/plan-revise.mjs`.
@@ -1369,5 +1369,5 @@ these independently. The writer is `dev-flow-support/assets/stage-labels.mjs`,
 called after recorded transitions and handoff, with a `reconcile --record DIR`
 repair command. The labels mirror onto every open same-repository delivery PR.
 Lifecycle park/promote/close clears them, and they never coexist with `parked`
-or `merge-ready`; `fixing` and `verifying` are mutually exclusive. The existing
-`needs-review` workflow is unchanged. Follow the canonical lifecycle table.
+or `merge-ready`; `fixing` and `verifying` are mutually exclusive. Integration
+remains visible through remediation and pull-back. Follow the canonical lifecycle table.

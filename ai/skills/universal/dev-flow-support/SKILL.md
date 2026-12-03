@@ -667,5 +667,5 @@ Kickoff and claim have none. Implement/verify fix transitions retain the furthes
 stage; `fixing` marks implement after a confidence stage, and `verifying` marks
 any verify transition. The next transition replaces activity. Passed handoff
 and terminal outcome clear both families. Lifecycle park/promote/close clears
-them too. `needs-review` retains its existing meaning and writers alongside
-`stage:integration`. See the canonical label lifecycle table for coexistence.
+them too. `stage:integration` stays through remediation and pull-back. See the
+canonical label lifecycle table for coexistence.
