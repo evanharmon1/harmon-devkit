@@ -201,6 +201,7 @@ ready when every target is complete. The operator must rerun status for current
 evidence; it makes no GitHub writes. If a recorded issue is closed, reopen that
 same issue and re-publish, or narrow the reviewed plan to exclude its repository
 and re-publish. Status refuses a changed plan until it is published.
+Status also requires the fleet epic to exist and be open.
 
 The parent feeds the ready explicit list to the existing
 `orchestrate/assets/slate-input.mjs`.

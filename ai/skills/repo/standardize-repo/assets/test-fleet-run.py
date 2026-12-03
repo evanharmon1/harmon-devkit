@@ -688,7 +688,7 @@ console.log(JSON.stringify(await resolveSlateInput({repo:'fleet/home',issues:raw
 
     def scan_row(self, target, number):
         meta = target['metadata']
-        return dict(number=number, labels=meta['labels'] + [meta['work_type']],
+        return dict(number=number, labels=meta['labels'] + [meta['work_type']], work_type=[meta['work_type']],
                     required_missing=[], flags=[], classification=dict(
                         impact=dict(state='set', value=meta['impact']),
                         risk=dict(state='set', value=meta['risk']),
@@ -847,6 +847,70 @@ console.log(JSON.stringify(await resolveSlateInput({repo:'fleet/home',issues:raw
              unittest.mock.patch.object(self.run, 'status', return_value={}) as status:
             self.run.main()
         self.assertEqual(status.call_args.args[2], self.skills.resolve())
+
+    def test_status_requires_live_open_epic(self):
+        self.publish()
+        plan, output = self.plan(), self.root / 'output'
+        original = self.state()
+        policy = unittest.mock.Mock(stdout=json.dumps({'issue_tier': {'status': 'derived', 'tier': 'standard'}}))
+        def check(store, runner=None):
+            runner = runner or self.run
+            def live(endpoint, *args, **kwargs):
+                parts = endpoint.split('/')
+                issue = store['issues'].get('/'.join(parts[1:3]), {}).get(parts[4])
+                if issue is None:
+                    raise OSError('issue missing')
+                return issue
+            def scan(args, cwd=None, payload=None):
+                target = next(t for t in plan['targets'] if t['repo'] == args[-1])
+                number = 11 if target['repo'] == 'tools/kit' else 12
+                return json.dumps(dict(owner_type='User', classification_axes=dict(tier_values=['standard']),
+                                       open=[self.scan_row(target, number)]))
+            with unittest.mock.patch.object(runner, 'api', side_effect=live), \
+                 unittest.mock.patch.object(runner, 'command', side_effect=scan), \
+                 unittest.mock.patch.object(runner, 'helper', return_value='helper'), \
+                 unittest.mock.patch.object(runner.subprocess, 'run', return_value=policy):
+                return runner.status(plan, output, self.skills)
+        source = (ASSETS / 'fleet-run.py').read_text()
+        epic_check = ("    live_epic = api(f'repos/{plan[\"fleet_repo\"]}/issues/{epic}')\n"
+                      "    verify_tracking_issue(plan, None, None, live_epic)\n"
+                      "    require(live_epic.get('state') == 'open', 'fleet epic is closed; reopen it and run status again')\n")
+        self.assertEqual(source.count(epic_check), 1)
+        mutant = types.ModuleType('without_epic_check')
+        mutant.__file__ = str(ASSETS / 'fleet-run.py')
+        exec(compile(source.replace(epic_check, ''), str(ASSETS / 'fleet-run.py'), 'exec'), mutant.__dict__)
+        for name in ('closed', 'repurposed', 'wrong-release', 'missing'):
+            with self.subTest(case=name):
+                store = copy.deepcopy(original)
+                epic = store['issues']['fleet/home']['10']
+                if name == 'closed':
+                    epic['state'] = 'closed'
+                elif name == 'repurposed':
+                    epic['body'] = epic['body'].replace(self.run.identity(plan), 'other')
+                elif name == 'wrong-release':
+                    epic['body'] = epic['body'].replace('Release: v3', 'Release: v4')
+                else:
+                    del store['issues']['fleet/home']['10']
+                with self.assertRaises((ValueError, OSError)):
+                    check(store)
+                self.assertFalse((output / 'handoff.json').exists())
+                self.assertTrue(check(store, runner=mutant)['dispatch_ready'])
+        reopened = copy.deepcopy(original)
+        reopened['issues']['fleet/home']['10']['state'] = 'closed'
+        with self.assertRaisesRegex(ValueError, 'reopen it and run status again'):
+            check(reopened)
+        reopened['issues']['fleet/home']['10']['state'] = 'open'
+        self.assertTrue(check(reopened)['dispatch_ready'])
+
+    def test_status_rejects_multiple_work_types(self):
+        target = self.plan()['targets'][0]
+        row = self.scan_row(target, 11)
+        row['work_type'] = ['task', 'bug']
+        scan = dict(owner_type='User', classification_axes=dict(tier_values=['standard']))
+        policy = unittest.mock.Mock(stdout=json.dumps({'issue_tier': {'status': 'derived', 'tier': 'standard'}}))
+        with unittest.mock.patch.object(self.run, 'helper', return_value='reader'), \
+             unittest.mock.patch.object(self.run.subprocess, 'run', return_value=policy):
+            self.assertIn('work-type', self.run.evaluate_issue(target, row, scan, self.skills))
 
     def test_status_scans_unflagged_and_verifies_live_identity(self):
         self.publish()

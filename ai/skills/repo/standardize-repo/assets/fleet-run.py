@@ -158,9 +158,10 @@ def verify_tracking_issue(plan, target, epic, issue):
     require('pull_request' not in issue and lines.count(identity(plan, target)) == 1
             and f'Release: {plan["release"]}' in lines,
             'existing issue release or marker mismatch')
-    require(f'Repository: {target["repo"]}' in lines
-            and f'Fleet epic: https://github.com/{plan["fleet_repo"]}/issues/{epic}' in lines,
-            'existing tracking issue provenance mismatch')
+    if target:
+        require(f'Repository: {target["repo"]}' in lines
+                and f'Fleet epic: https://github.com/{plan["fleet_repo"]}/issues/{epic}' in lines,
+                'existing tracking issue provenance mismatch')
 
 
 def issue_body(plan, target=None, epic=None):
@@ -302,12 +303,7 @@ def publish(plan, output, skills, approve_plan=None):
                 f'(fleet): Standardize to harmon-init {plan["release"]}'
         if matches:
             issue = next(iter(matches.values()))
-            if target:
-                verify_tracking_issue(plan, target, epic, issue)
-            else:
-                lines = issue['body'].splitlines()
-                require(lines.count(key) == 1 and f'Release: {plan["release"]}' in lines,
-                        'existing issue release or marker mismatch')
+            verify_tracking_issue(plan, target, epic, issue)
         else:
             body = issue_body(plan, target, epic)
             args, _, _ = authored(plan, target, body, title, output, skills)
@@ -417,6 +413,8 @@ def evaluate_issue(target, row, scan, skills):
     expected_labels = set(meta['labels'])
     if meta['owner_type'] == 'personal':
         expected_labels.add(meta['work_type'])
+        if row.get('work_type') != [meta['work_type']]:
+            missing.append('work-type')
     elif row.get('native_type_state') != 'set' or row.get('native_type') != meta['issue_type']:
         missing.append('issue-type')
     if not expected_labels <= labels:
@@ -455,6 +453,9 @@ def status(plan, output, skills):
             'current plan does not match successful publication')
     epic = state.get('issues', {}).get(identity(plan), {}).get('number')
     require(type(epic) is int and epic > 0, 'missing recorded fleet epic')
+    live_epic = api(f'repos/{plan["fleet_repo"]}/issues/{epic}')
+    verify_tracking_issue(plan, None, None, live_epic)
+    require(live_epic.get('state') == 'open', 'fleet epic is closed; reopen it and run status again')
     scans, issues, waves, details = {}, [], [], []
     for target in plan['targets']:
         issue_status = 'pending'
