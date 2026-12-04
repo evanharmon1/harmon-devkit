@@ -335,8 +335,8 @@ The shipped values per level:
 
 The finder counts, the `deep` row, `[orchestration]` and the batch limits are
 the maintainer's numbers. The `[rigor.by_risk]` map, the effort column and
-the sub-agent budgets for the other levels are first values and are listed
-under Open questions.
+the sub-agent budgets for the other levels are accepted first values. Every
+one is a key, so a repository changes it in its own file.
 
 What moves from schema v2:
 
@@ -477,9 +477,17 @@ also how a solo session and Foreman land an issue.
 
 ### Keeping a batch healthy
 
-After each lane merge, the batch tip runs the CI that `tip_ci` names (default:
-the build-and-test aggregate). A red tip stops further lane merges until a fix
-PR turns it green. This is the only CI a batch pays between lane merges; a
+A lane PR's CI tests that lane alone, so two lanes can each pass and still
+break each other once both are in the batch. `[batch].tip_ci` decides when the
+combination is first tested:
+
+| Value | What runs on the batch branch after each lane merge | Trade |
+|---|---|---|
+| `build` (default) | The build-and-test aggregate | Finds a broken batch at the merge that broke it, for one build per lane merge |
+| `none` | Nothing | Cheapest; a break is found only by the batch PR's CI at seal, across every merged issue |
+| `full` | Build, Preview and end-to-end tests | Most expensive; for a repository whose lanes often interact |
+
+A red batch tip stops further lane merges until a fix PR turns it green. A
 lane PR is never caught up for currency alone.
 
 ### When the default branch moves
@@ -837,9 +845,10 @@ ruleset template belong to harmon-init.
 - **Rebase merge after a catch-up.** Whether GitHub's rebase merge keeps one
   commit per lane PR on a batch that was caught up by a merge commit. The
   spike answers it.
-- **`[rigor.by_risk]` values.** The shipped map is a first guess. omator has
-  run `deep` on almost every issue; a derived map lowers checking for
-  low-Risk issues there unless omator sets its own.
+- **omator's `[rigor.by_risk]` map.** The shipped map is accepted as the
+  default. omator has run `deep` on almost every issue, so the derived map
+  lowers checking for its low-Risk issues unless omator sets its own. The
+  rollout decides.
 - **`rigor:*` labels.** They have never been used. Their place in the order
   is kept from v2.
 - **What `max_agent_runs` counts today.** The v3 meaning is a lane's own
@@ -847,12 +856,8 @@ ruleset template belong to harmon-init.
 - **Rebase-only default branch.** Restricting the default branch to rebase
   merges would stop a batch being squashed by mistake. It is a ruleset change
   and needs its own approval.
-- **Effort and sub-agent budgets** for the levels the maintainer did not set.
 - **Second finder.** No data shows whether a second finder per round shortens
   the rounds. The first runs measure it.
-- **Batch tip CI.** `tip_ci = "build"` is this spec's default and was not
-  discussed. `none` saves one build per lane merge and finds a broken batch
-  only at seal.
 
 ## Notes
 
