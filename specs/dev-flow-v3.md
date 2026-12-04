@@ -1,0 +1,869 @@
+# Spec: Dev flow v3
+
+- **Status:** Draft
+- **Owner:** Evan Harmon
+- **Date:** 2026-12-04
+- **Related:** [Dev flow v2 spec](dev-flow-v2.md),
+  [workflow diagrams](../docs/dev-loop/dev-flow-v3.md),
+  [batch landing ADR](../docs/decisions/2026-12-04-batch-landing.md),
+  [policy scopes ADR](../docs/decisions/2026-12-04-policy-scopes-rigor-and-tier.md),
+  [gate cadence ADR](../docs/decisions/2026-12-04-gate-cadence.md),
+  [PR lifecycle, handoff check and merge queue ADR](../docs/decisions/2026-10-23-pr-lifecycle-handoff-check-and-merge-queue.md),
+  [docs/glossary.md](../docs/glossary.md),
+  [docs/product/domain.md](../docs/product/domain.md).
+
+This spec is the umbrella for a revamp of the dev flow. It records what was
+decided in the design session of 2026-12-04 and what each part must do. It
+does not change any behavior by itself: until an implementing issue lands, the
+v2 flow in `AGENTS.md`, `.devflow.toml` and the stage skills is what runs.
+
+## Problem / Why
+
+The v2 flow was measured on two repositories: 45 merged PRs in harmon-devkit
+(2026-11-24 to 2026-12-04) and 171 runs across 185 PRs in ponderousdev/omator
+(2026-11-16 to 2026-12-04). omator is the highest-priority consumer, and where
+the two repositories disagree, omator decides.
+
+**Landing is where the time and the CI money go.**
+
+- Every lane branches from the default branch and opens its own PR into it. A
+  dependent or overlapping issue waits for its prerequisite's human merge.
+- The default branch requires every PR to be current with it. On omator, 31%
+  of PRs sat parked for a median 3.8 hours, PRs were caught up 1.59 times each
+  on average, and 52% of heavy CI minutes ran on catch-up heads. In
+  harmon-devkit, 54 of 103 PR CI runs were catch-ups and 53% of first CI runs
+  were cancelled by one.
+- The human merge is not the bottleneck: `merge-ready` to merge is a median
+  5 minutes on omator and 12 minutes in harmon-devkit.
+- omator's Preview workflow (deploy plus end-to-end tests) takes 48% of CI
+  wall-minutes, runs on every push, and is not a required check.
+
+**The local loop repeats expensive work.**
+
+- A fix round runs `task verify` twice: once in the implementer and again in
+  the push broker. One fix round has a median of 1.39 hours in harmon-devkit.
+- The first CI run on a PR failed on 0 of 45 harmon-devkit PRs and 9% of
+  omator PRs, so most of that local verification repeats what CI proves.
+- Challenge rounds find real defects late (confirmed P1s by round on omator:
+  61, 19, 10, 2, 1). Review rounds after the first confirmed no P1 in 100
+  rounds across both repositories. The maintainer chose to keep review rounds
+  as they are.
+
+**The flow ships defects it already knew about.**
+
+- About 4 unknown defects escaped per 100 feat and fix PRs on omator, with no
+  reverts. About 30 per 100 came back as a fix for a finding the introducing
+  PR's own review had deferred.
+- omator's one production data-loss escape followed a related finding that
+  was declined as having no demonstrated trigger.
+- Four security-relevant escapes were the same weakness.
+
+**The policy file confuses the agents that read it.**
+
+- "Run" means one issue in code and the glossary, and the whole orchestration
+  in prose. `[run.*]` profiles and "the run's wall clock" add to it.
+- `[breadth.*]` mixes limits for one lane with limits for an orchestration.
+- A chosen rigor replaces the implementer tier the issue asked for. On omator
+  the implementer's tier matched the issue's Tier label in 45 of 86 cases.
+- Three documents give three precedence orders.
+
+**Nothing manages machine load.**
+
+- No lock or admission exists around a gate. `task verify` fans out to about
+  a hundred parallel suites, no worker count is set anywhere, and seven past
+  fixes addressed load-induced flakes.
+- Limits are enforced per slate inside one clone, so two orchestrations on one
+  machine do not see each other.
+
+The maintainer reads a PR's diff about 1–2% of the time and its preview about
+5%. The system, not a human reader, has to make a change trustworthy.
+
+## Goal
+
+In priority order:
+
+1. **Wall-clock time** from claim to the default branch goes down.
+2. **CI minutes** per landed issue go down, most of all on omator.
+3. **Trust without a human reader** is a constraint, not a goal to trade.
+   Nothing in 1 or 2 may weaken it.
+
+Done looks like this:
+
+- Agent work reaches the default branch in batches. One human merge lands
+  several issues, each as its own commit.
+- A fix round costs minutes, and full verification runs once or twice before a
+  PR exists.
+- The policy file has four named scopes, and an agent can tell which one a key
+  belongs to from where the key sits.
+- Rigor decides how hard a change is checked. The issue decides who builds it.
+- Several orchestrations on one machine share it without overloading it.
+
+### Success measures
+
+Measured over a closed cohort, with the v2 numbers above as the baseline:
+
+| Measure | Baseline (omator) | Direction |
+|---|---|---|
+| Claim to default branch, median | 8.9 h | down |
+| Workflow job-minutes per landed issue | about 134 | down |
+| Share of heavy CI minutes on catch-up heads | 52% | down |
+| Fix PRs for a finding the introducing PR deferred, per 100 | about 30 | down |
+| Unknown escaped defects per 100 feat and fix PRs | about 4 | not up |
+| Reverts | 0 | not up |
+
+## Non-goals
+
+- **A cloud merge queue.** GitHub's native merge queue is unavailable on both
+  repositories, and third-party queues solve unrelated contributors, which is
+  not the problem here.
+- **Removing the human merge.** Merging to the default branch stays a human
+  decision in every configuration.
+- **Changing review round caps.** The `[rounds.*]` tables keep their values.
+- **Removing rigor levels or strategies.** All six rigor levels and every
+  `[strategy.*]` table stay.
+- **Foreman batching.** Foreman keeps landing a single issue directly until a
+  follow-up extends it.
+- **Renaming the policy file.** It stays `.devflow.toml`.
+- **Fixing each repository's slow gates.** Duplicate suite runs in
+  harmon-devkit's `verify` and omator's sequential lint are follow-up issues
+  in those repositories.
+
+## Vocabulary
+
+New and changed terms. They enter [the glossary](../docs/glossary.md) as
+planned vocabulary now and replace the current terms when the implementing
+milestone lands.
+
+| Term | Meaning |
+|---|---|
+| machine | One host, shared by every clone, container and orchestration on it. The widest scope. |
+| repo | One repository's checked-in policy. |
+| orchestration | One orchestrator session working a slate. |
+| run | One issue's trip through the flow, executed in a lane. Unchanged. |
+| lane | The worktree, branch and session that execute one run. |
+| batch | A short-lived branch that collects finished issues and reaches the default branch as one PR. |
+| lane PR | The PR that takes one issue's lane branch into a batch. |
+| batch PR | The PR that takes a batch into the default branch. |
+| fix PR | A small PR into a batch that fixes a finding raised on the batch. |
+| filling | A batch that still accepts lane PRs. |
+| sealed | A batch that accepts no new issues and is on its way to the default branch. |
+| rebuild | Re-creating a batch on a fresh branch from the current default branch by replaying its commits. No pushed branch is rewritten. |
+| `batched` | The label on an open issue whose lane PR has merged into a batch that has not reached the default branch. |
+| ready set | The issues whose prerequisites are batched or landed and whose files no live lane holds. Replaces numbered waves. |
+| checker | The challenger and reviewer roles together. |
+| fix round | One correction made before the lane PR exists. |
+| fix push | One correction pushed after the lane PR exists. |
+| cycle | One review request to a PR-side finder on one head. Used for nothing else. |
+| handoff check | The one live predicate before promotion. Replaces "readiness gate" everywhere. |
+| gate runner | The single entry point that runs a gate under machine admission. |
+| admission | The gate runner's decision that the machine has room for a gate now. |
+| lease | A port range or sandbox the gate runner hands to one lane and takes back. |
+| collector | A standing issue that holds one checklist line per P3 finding for an area. |
+| profile | A named bundle of orchestration settings (`[profile.*]`). Replaces `[run.*]`. |
+
+Retired by this spec: **remediation** (it meant both a fix push and the cap
+on fix pushes), **readiness gate**, **wave**, and `[run.*]` as a table name.
+The `remediation` cap key is renamed `fix_pushes`.
+
+## Policy model
+
+### Scopes
+
+Every key belongs to exactly one scope, and its table says which.
+
+| Scope | Lives in | Holds |
+|---|---|---|
+| machine | An optional per-host file outside any repository, plus what the gate runner detects | Shared lock directory, capacity overrides |
+| repo | `.devflow.toml` top level and the tables named below | Defaults, tables that the other scopes select from |
+| orchestration | `[orchestration]`, `[batch]`, `[profile.*]` | Orchestrator tier, lane counts, batch limits |
+| run | `[rigor.*]` and the `[rounds.*]`, `[breadth.*]` and `[gates.*]` tables it selects | How one issue's change is checked |
+
+One file per repository. An implementer never reads the file: it reads the
+resolved projection in its lane brief.
+
+### What decides what
+
+- **The issue's Tier chooses the implementer.** Tier is derived from Risk and
+  Complexity through `[tier.matrix]`, unchanged.
+- **Rigor controls checking only**: the rounds table, the breadth table, the
+  challenger, reviewer and integrator tiers, checker effort, and the gate
+  cadence. A rigor level never names the orchestrator and, by default, never
+  changes the implementer.
+- **Rigor is derived from the issue's Risk** through `[rigor.by_risk]`. An
+  issue with no Risk uses `default_rigor`.
+- **The orchestration decides how many lanes run.**
+
+### Rigor resolution
+
+First match wins:
+
+1. An operator instruction for one issue.
+2. An operator instruction for the orchestration. A scalar instruction beats
+   the profile the orchestration selected.
+3. A trusted `rigor:*` label on the issue, under the existing provenance
+   rules.
+4. The level `[rigor.by_risk]` derives from the issue's Risk.
+5. `default_rigor`.
+
+An operator instruction is exact in both directions. It can put a lane above
+or below its derived level, because the maintainer uses the same instruction
+to say that lighter checking is acceptable. The orchestrator's opening
+announcement lists every lane an instruction put below its derived level, and
+the batch PR's exceptions report repeats the list.
+
+### Tier resolution
+
+**Implementer**, first match wins:
+
+1. An operator tier instruction.
+2. A pinned Tier (`tier:pinned`).
+3. The issue's derived Tier, raised by the resolved rigor level's
+   `implementer_tier_bump` (shipped as 0 on every level).
+4. `[role.implementer].tier`, when the issue has no Tier.
+
+The bump never applies over an operator instruction or a pin. Both are exact
+human choices.
+
+**Checkers.** `challenger_tier` and `reviewer_tier` each take either a tier
+name or an offset from the resolved implementer tier: `"implementer"`,
+`"implementer+1"`, `"implementer+2"`. The result is limited to the range from
+`[tiers].checker_min` to the top of `tier_order`. At the top, a different
+model family supplies the independence. A `tier:<role>:<value>` label still
+targets exactly one role.
+
+**Integrator** stays a fixed tier per level. Its work is mechanical.
+
+**Orchestrator** comes from `[orchestration].tier`.
+
+### File shape (schema v3)
+
+```toml
+schema_version = 3
+default_rigor    = "standard"   # used when the issue has no Risk
+default_strategy = "plan"
+
+[orchestration]                 # one orchestrator session
+tier                = "frontier"
+lanes               = "auto"    # or a number; an operator instruction wins
+max_lanes           = 5         # lanes working at once
+max_in_flight       = 15        # dispatched and not yet merged into a batch
+max_filling_batches = 1
+
+[batch]
+target_issues    = 5
+target_hours     = 24
+max_issues       = 15
+max_hours        = 72
+max_fix_prs      = 3
+alone_at_risk    = "critical"   # this Risk lands as a batch of one
+single_issue     = "direct"     # a batch of one is one PR into the default branch
+tip_ci           = "build"      # none | build | full, after each lane merge
+
+[rigor.by_risk]
+trivial  = "light"
+low      = "standard"
+medium   = "thorough"
+high     = "deep"
+critical = "forensic"
+
+[rigor.deep]                    # one lane: how hard the change is checked
+rounds          = "deep"        # depth
+breadth         = "deep"        # width
+gates           = "default"     # test cadence
+challenger_tier = "implementer+1"
+reviewer_tier   = "implementer+1"
+integrator_tier = "economy"
+effort          = "high"
+implementer_tier_bump = 0
+
+[breadth.deep]
+challenge_finders   = 2
+review_finders      = 2
+max_parallel_agents = 3         # this lane's own sub-agents
+max_agent_runs      = 12
+
+[tiers]
+checker_min = "standard"        # no checker runs below this
+
+[role.implementer]
+tier = "standard"               # used only when the issue has no Tier
+
+[gates.default]
+after_implement = "verify"
+after_fix       = "check"
+targeted_tests  = true
+fix_proof       = "fail-then-pass"
+before_pr       = ["verify", "security"]
+after_pr        = "check"
+every_push      = "security:secrets"
+docs_only       = "check"
+
+[gates.cost]
+check    = "light"
+verify   = "heavy"
+security = "medium"
+
+[stage.challenge]
+finders = ["codex-adversarial"]             # preference order
+
+[stage.review]
+finders = ["codex-verification"]
+
+[stage.lane_pr]
+review_trigger = "with-push"
+preview        = "on-request"
+
+[stage.batch_pr]
+min_other_families = 1          # batch finders from a family that gated no lane
+recommend_ultrareview_at_risk = "critical"
+
+[findings]
+p2 = "fix-before-landing"
+p3 = "collector"
+```
+
+The shipped values per level:
+
+| Level | Finders per round (challenge / review) | Challenger tier | Reviewer tier | Effort |
+|---|---|---|---|---|
+| cursory | 1 / 1 | `implementer` | `implementer` | medium |
+| light | 1 / 1 | `implementer` | `implementer` | medium |
+| standard | 1 / 1 | `implementer+1` | `implementer` | high |
+| thorough | 2 / 2 | `implementer+1` | `implementer+1` | high |
+| deep | 2 / 2 | `implementer+1` | `implementer+1` | high |
+| forensic | 3 / 3 | `implementer+2` | `implementer+1` | xhigh |
+
+The finder counts, the `deep` row, `[orchestration]` and the batch limits are
+the maintainer's numbers. The `[rigor.by_risk]` map, the effort column and
+the sub-agent budgets for the other levels are first values and are listed
+under Open questions.
+
+What moves from schema v2:
+
+| v2 | v3 |
+|---|---|
+| `[rigor.*].orchestrator_tier` | `[orchestration].tier` |
+| `[rigor.*].implementer_tier` | Removed from rigor. The issue's Tier decides; `implementer_tier_bump` is the opt-in. |
+| `[rigor.*].challenger_tier`, `reviewer_tier` as tier names | The same keys, accepting an offset as well |
+| `[breadth.*].max_in_flight`, and lane concurrency read from breadth | `[orchestration].max_lanes`, `max_in_flight` |
+| `[breadth.*].max_agent_runs`, `max_parallel_agents` | The same keys, meaning one lane's own sub-agents |
+| `[breadth.fleet]` | `[profile.*]` values |
+| `[run.*]` | `[profile.*]` |
+| `[rounds.*].remediation` | `[rounds.*].fix_pushes` |
+| `[rounds.*].wall_clock_min` | The same key, documented as one run's limit |
+| `[gates]` flat keys | `[gates.<name>]`, selected by the rigor level |
+| `[role.*].tier` (never read) | The fallback when nothing else names a tier |
+| `[stage.integration]` | `[stage.lane_pr]` and `[stage.batch_pr]` |
+
+Nothing is deleted. The reader's compatibility window for a v2 file follows
+the [versioned compatibility contract](../docs/decisions/2026-08-25-versioned-devflow-compatibility-contract.md).
+
+### Breadth
+
+A breadth table describes how wide one lane's work is.
+
+- **Finders per round.** `challenge_finders` and `review_finders` are counts.
+  Each stage lists its finders in preference order, and a round runs the
+  first N, preferring families that differ from each other and from the
+  implementer's. A stage with fewer finders than N runs what it has and
+  discloses the shortfall.
+- **Sub-agent budget.** `max_parallel_agents` and `max_agent_runs` bound the
+  agents a lane starts for its own purposes, such as exploration or a parallel
+  sub-task. The passes the flow itself dispatches are already bounded by
+  rounds and finders and do not spend this budget.
+
+### Fixed invariants
+
+New behavior is a policy key with a default wherever that is possible. Five
+things are not keys and cannot be configured away:
+
+1. Only a human merges into the default branch.
+2. Every push passes a secret scan.
+3. A finding is settled and never dropped.
+4. A gate is never bypassed.
+5. The policy that governs a change is read from its merge base.
+
+## Landing
+
+### The model
+
+All agent work reaches the default branch through a batch.
+
+1. The orchestrator creates a batch branch from the default branch tip.
+2. Each issue's lane branches from the batch tip and opens a **lane PR** into
+   the batch.
+3. The orchestrator squash-merges a lane PR when its checks are green and
+   every finding is settled. A lane never merges its own PR.
+4. A dependent issue joins the ready set as soon as its prerequisite is
+   `batched`, and its lane branches from the batch tip that contains it.
+5. The orchestrator seals the batch and opens the **batch PR** into the
+   default branch.
+6. The maintainer merges the batch PR by rebase merge. The default branch
+   receives one commit per lane PR and per fix PR.
+
+### Lane PR
+
+| Aspect | Rule |
+|---|---|
+| Base | The batch branch |
+| CI | The build-and-test aggregate and the security scan |
+| Preview and end-to-end tests | Only when the lane asks (`preview = "on-request"`) |
+| Currency with the batch | Not required. A lane catches up only when its merge would conflict. |
+| AI review | The gating PR finder (Codex cloud by default), requested with the push; other PR finders are advisory per repository |
+| Merge | Squash, by the orchestrator, with an explicit commit title and message |
+| Commit title | The lane PR title, a conventional commit |
+| Commit message | Carries the closing keyword for the issue |
+
+The lane PR is where all per-issue PR-side review happens, on the small diff.
+The handoff check applies to it without the currency condition.
+
+The closing keyword travels in the squash commit, because GitHub resolves a
+PR's closing keyword only for the default branch. The issue closes when that
+commit reaches the default branch.
+
+### Batch PR
+
+| Aspect | Rule |
+|---|---|
+| Base | The default branch |
+| CI | Everything deterministic, once: full build, security, Preview deploy, and end-to-end tests as a required check |
+| Currency | Strict, as the default branch requires today |
+| AI review | One required deep review on the sealed batch, alongside CI |
+| Merge | Rebase merge, by the maintainer only |
+| Body | The exceptions report first, then the issue table, then evidence |
+
+The deep review looks for what no lane review could see: interactions between
+the issues, migration and deploy order, and the repository's invariants across
+the whole diff. At least `min_other_families` of the batch finders come from a
+model family that gated none of the batch's lanes. Greptile is advisory on the
+batch. An ultrareview can only be started by the maintainer and is billed
+separately, so the report recommends one when the batch contains an issue at
+or above `recommend_ultrareview_at_risk`; no agent runs it.
+
+### Findings on the batch
+
+A confirmed P0 or P1 from the batch review, or a failure in batch CI, is
+fixed by a **fix PR** into the batch: a short run in a fresh lane that
+branches from the batch tip. It follows the lane PR rules and lands as its own
+commit that references the issue. A batch accepts `max_fix_prs` fix PRs
+(default 3). An issue whose finding is still open at that limit is removed by
+a rebuild without its commits, and it moves to the next batch.
+
+### Limits and sealing
+
+| Limit | Default |
+|---|---|
+| Target size | 5 issues |
+| Target age | 24 hours |
+| Hard cap, size | 15 issues |
+| Hard cap, age | 72 hours |
+
+- A batch seals when it reaches a target and no sealed batch is still waiting
+  ahead of it. While one is waiting, it keeps filling toward the hard cap, so
+  sealed batches do not stack up while the maintainer is away.
+- At a hard cap the batch seals regardless. Unfinished lanes move to the next
+  batch.
+- An issue at or above `alone_at_risk` lands as a batch of one.
+- No file or line cap: nobody reads the diff, and issue count plus age bound
+  what one merge can break.
+- `max_filling_batches` is 1. A sealed batch waiting to land and a batch of
+  one for a critical issue do not count against it. An operator may raise it
+  for a slate with unrelated areas.
+
+A batch of one is a single PR into the default branch when
+`single_issue = "direct"`: no batch branch, the lane PR's review, the batch
+PR's CI, and the deep review when the run's rigor is `deep` or above. This is
+also how a solo session and Foreman land an issue.
+
+### Keeping a batch healthy
+
+After each lane merge, the batch tip runs the CI that `tip_ci` names (default:
+the build-and-test aggregate). A red tip stops further lane merges until a fix
+PR turns it green. This is the only CI a batch pays between lane merges; a
+lane PR is never caught up for currency alone.
+
+### When the default branch moves
+
+The default branch stays strict, because every omator merge deploys to
+production and the tested tree must be the merged tree. Required properties,
+whatever the mechanism:
+
+- After any catch-up, the batch PR's diff contains only the batch's own
+  commits.
+- Each lane commit keeps its title, message and closing keyword.
+- No pushed branch is rewritten.
+- A replayed commit whose diff is byte-identical keeps its review verdict
+  under the existing carry proof. One that needed conflict resolution owes a
+  new review.
+
+The mechanism is a rebuild: a fresh batch branch from the current default
+branch with each commit replayed, a new batch PR that supersedes the old one,
+and full CI again. Whether GitHub's update-branch followed by a rebase merge
+also satisfies the properties is the first build item, a spike on a scratch
+repository. If it does, a clean catch-up uses it and a rebuild is kept for
+conflicts.
+
+The same rule covers a batch that started from a sealed batch's tip: when the
+earlier batch lands, the later one is brought onto the default branch, and
+each open lane PR is retargeted and caught up once. The handoff check's
+`base-retargeted` stop learns this one sanctioned retarget.
+
+### Issue lifecycle
+
+- An issue is complete only when its commit is on the default branch.
+- From its lane PR's merge until then, the open issue carries `batched`.
+- `batched` never coexists with `claim:*`, `parked` or `merge-ready` on the
+  issue. `merge-ready` and `parked` now describe batch PRs.
+- A lane releases its Working slot at the lane handoff check and is torn down
+  when its lane PR merges. It no longer waits for a human merge.
+
+### Merge permission
+
+Agents merge into `batch/**` and nowhere else. This is a security-relevant
+change. Each item below is its own explicit, separately approved change, and
+none of them is made by merging this spec:
+
+1. A "Protect Batch" ruleset on `batch/**`: pull requests required, required
+   checks, squash only, no force-push.
+2. Permission for the orchestrator identity to merge PRs whose base matches
+   `batch/**`.
+3. The merge-guard hook and the `gh pr merge` ask-rule: allow a merge only
+   when a live read shows the PR's base matches `batch/**`.
+4. The wording of the constitution's first rule, which today forbids every
+   `gh pr merge`.
+
+The "Protect Main" ruleset stays the boundary: it requires a code-owner
+approval that no agent identity can give.
+
+### Planning
+
+- `/breakdown` keeps recording blocked-by edges and each issue's file surface.
+- `/orchestrate` plans batches, when live state and machine capacity are
+  known. Grouping: an issue with its prerequisites, then by area, then fill to
+  the target.
+- Numbered waves are replaced by the ready set.
+- Each orchestration has its own filling batch. Before claiming, an
+  orchestrator checks the issue's file surface against every other open
+  batch; an overlapping issue waits or is handed over. Batches land in the
+  order they were sealed.
+
+### What has to change
+
+The v2 tooling assumes one issue, one branch, one PR into the default branch
+in these places. Each is a requirement for the landing milestone.
+
+- The plan schema and `plan-revise.mjs`: batches, a lane's base, the ready
+  set, several lanes per PR base.
+- Lane provisioning, which refuses any base but the default branch tip.
+- Lane briefs and `gh pr create`, which pass no `--base`.
+- `fence-check.sh`, which diffs against the default branch.
+- Closing-keyword handling in `readiness-gate.sh`, `promote.sh` and
+  `update-branch.sh`.
+- The closing-keywords, release-content and tracking guards, which run only
+  for PRs into the default branch. The release-content guard must judge each
+  commit a rebase merge will land, not the batch PR's title.
+- The `base-retargeted` stop.
+- Claim release, which happens only on a default-branch merge.
+- `delete-merged-branch.sh`, which never checks the base.
+- Review carry, which is proved per PR.
+- The run record, which holds one PR.
+- Lifecycle labels, mirrored per issue and PR.
+- Consumer workflows, which must trigger for PRs into `batch/**`.
+
+## Local loop
+
+### Gate cadence
+
+| Moment | Gate |
+|---|---|
+| After implementation | `verify` |
+| After each fix round | `check`, plus the targeted tests the fixing agent names |
+| Before the lane PR | `verify` and `security` |
+| After the lane PR exists | `check` and targeted tests locally; CI is the proof |
+| Every push | The secret scan |
+| A docs-only diff | `check` |
+
+- So a change sees full verification once or twice before its PR exists.
+- **Targeted tests.** For each fix, the agent names the tests that show the
+  fix works and runs them. This is far smaller than `verify` and stronger
+  than `check` alone.
+- **Fail-then-pass.** A fix for a confirmed finding carries a test that fails
+  before the fix and passes after it, where a test can express the defect.
+  Where none can, the adjudication record says why.
+- A fix forced by the final `verify` owes no new confidence round.
+- The gate runner records each gate result against the tree it ran on. A gate
+  already green on an identical tree is not run again, which is what makes the
+  second `verify` free when nothing changed. The record is local evidence for
+  the flow; CI never trusts it.
+
+The cadence is a `[gates.<name>]` table selected by the rigor level, so a
+level can run more.
+
+### Finders
+
+A finder is anything that produces findings for a stage. Three kinds:
+
+| Kind | What runs | Examples |
+|---|---|---|
+| `cli` | An outside tool; the role agent normalizes its output | Codex CLI, CodeRabbit CLI, Greptile CLI |
+| `agent` | The challenger or reviewer agent reviews, on a named harness, family and tier, with a prompt file | A Gemini challenger with a custom prompt |
+| `pr` | A cloud reviewer on the PR | Codex cloud, Greptile, Claude |
+
+- The challenger and reviewer agents stay as they are: the wrapper that runs
+  one pass and returns the typed result, with no writes and no adjudication.
+- An `agent` finder declares its role, harness, family, prompt file, and
+  optionally an exact model, tier and effort. Without a tier it uses the
+  rigor level's checker tier. Its prompt file is read at the review's base
+  revision, like the review guidelines.
+- `task challenge` and `task review` run the stage's resolved finder list
+  and take a finder and a focus on the command line. They are no longer
+  bound to Codex.
+- A lane brief may carry a per-issue focus from the orchestrator.
+- A CLI finder runs only where its tool is installed and logged in. The
+  shipped defaults add no account and no paid dependency.
+- Findings from different finders that match in one round are adjudicated
+  once and marked with every finder that raised them.
+
+### PR-side review timing
+
+`review_trigger = "with-push"` is the default: a review is requested with the
+push while CI runs. `after-ci` and `after-ci-first` remain as values.
+
+### Findings
+
+- **P0 and P1** gate, as today.
+- **P2.** A confirmed P2 is fixed before the change lands. A lane fixes a
+  small one in the round that finds it, and the rest before its lane PR
+  merges, unless the orchestrator moves them to a sweep: fix PRs into the
+  batch before it seals. A batch does not seal with a confirmed P2 that is
+  neither fixed nor declined with evidence. Filing a confirmed P2 as a
+  follow-up needs a recorded reason and appears in the exceptions report.
+- **P3.** One collector issue per area holds a checklist line per P3 with its
+  file and source PR. A lane brief lists the open P3s for the files the lane
+  will touch, to fix in passing. A collector over its threshold becomes one
+  polish issue. Grooming prunes lines whose code has changed.
+
+## Trust controls
+
+- **Audit of adjudication.** When the orchestrator declines a P0 or P1, or
+  downgrades one below P1, a finder from a family other than the
+  orchestrator's and the original finder's checks that decision. Agreement
+  lets it stand. Disagreement restores the finding or escalates it.
+- **Gate guard.** A change that removes assertions, adds skips or
+  suppressions, raises timeouts, or edits CI workflows, hooks, test
+  configuration or the policy file is flagged in the exceptions report. It
+  flags and does not block.
+- **Escape tracking.** A fix for an escaped defect records the PR that
+  introduced it and the stage that should have caught it. A class that recurs
+  becomes an issue for a deterministic check.
+- **Exceptions report.** The batch PR body leads with what the system could
+  not verify, findings declined or downgraded with their audit result,
+  gate-guard flags, sensitive paths touched, off-default resolutions, and
+  lanes run below their derived rigor. Evidence follows.
+
+## Machine capacity
+
+Every heavy gate goes through one gate runner.
+
+- **Admission.** The runner waits until the machine has the memory and CPU
+  the gate needs. It reads machine-wide load from inside the container, so it
+  works with no setup. Where a shared directory is mounted into every
+  container on the host, it also takes a slot there, which makes the
+  accounting exact across orchestrations.
+- **Worker counts.** The runner sets `TASK_CONCURRENCY` and a worker-count
+  variable from its allotment. Repositories pass that to their test runners.
+- **Leases.** The runner hands a lane its port range and sandbox identity and
+  takes them back at teardown.
+- **Cost classes.** `[gates.cost]` marks each gate light, medium or heavy.
+  First estimates: heavy needs 4 cores and 8 GB, medium 2 cores and 3 GB,
+  light 1 core and 1 GB, and the runner keeps 25% of memory free. After a few
+  runs the measured cost of each gate in that repository replaces the
+  estimate.
+- **Lane count.** `lanes = "auto"` is bounded by `max_lanes` and by the
+  machine. An operator instruction for lanes or in-flight count overrides
+  both. A high number cannot overload the machine, because gates still queue
+  at the runner.
+- **Machine file.** An optional per-host file outside the repository names
+  the shared directory and any overrides. Without it everything is detected.
+
+Target environments: local hosts, Coder devcontainers on Linux and on Windows
+under WSL (about 30–40 GB usable), and larger 16-core hosts with 64–128 GB.
+One orchestration per host is supported and not required.
+
+## Sequencing
+
+Five phases, each its own milestone or part of one:
+
+1. **Terms and scopes.** Schema v3, the reader, the vocabulary, the docs.
+2. **Landing.** The rebase-merge spike first. The acceptance test is one real
+   batch of 3–5 low-Risk issues on omator.
+3. **Local loop.** Gate cadence, finders, P2 and P3 handling, trust controls.
+4. **Machine capacity.** The gate runner.
+5. **Rollout to omator**, which pins harmon-devkit v0.69.0 against v0.77.0
+   today.
+
+The work is built and proven in harmon-devkit. Workflow triggers and the
+ruleset template belong to harmon-init.
+
+## Requirements
+
+- [ ] Schema v3 and its reader resolve the four scopes as specified.
+- [ ] Rigor never changes the implementer unless `implementer_tier_bump` says
+      so.
+- [ ] Checker tiers accept offsets and respect `checker_min`.
+- [ ] A lane can branch from, and open a PR into, a batch branch.
+- [ ] The orchestrator can merge a lane PR into `batch/**` and nothing else.
+- [ ] A batch PR lands by rebase merge with one commit per lane PR and fix PR.
+- [ ] An issue is `batched` between its lane merge and its landing, and
+      closes at landing.
+- [ ] The gate cadence resolves from `[gates.<name>]`.
+- [ ] `task challenge` and `task review` run any registered finder.
+- [ ] The gate runner admits, sets worker counts and leases resources.
+- [ ] The batch PR body leads with the exceptions report.
+- [ ] Each security-relevant setting change is made in its own approved step.
+
+## Acceptance criteria (Given / When / Then)
+
+### Scenario: rigor does not choose the builder
+
+- **Given** an issue whose derived Tier is `economy`
+- **When** the operator says `deep` for the orchestration
+- **Then** the implementer resolves at `economy`, the challenger and reviewer
+  at `standard`, and the announcement names the instruction as the source
+
+### Scenario: a checker is never weaker than its floor
+
+- **Given** an issue whose derived Tier is `local` and a resolved level whose
+  reviewer tier is `implementer`
+- **When** the policy resolves
+- **Then** the reviewer runs at `checker_min`
+
+### Scenario: an instruction below the derived level is disclosed
+
+- **Given** an issue whose Risk derives `forensic`
+- **When** the operator says `deep` for the orchestration
+- **Then** the lane runs at `deep`, and both the announcement and the batch
+  PR's exceptions report list it as below its derived level
+
+### Scenario: a dependent starts without a human merge
+
+- **Given** issue B is blocked by issue A in the same batch
+- **When** A's lane PR merges into the batch
+- **Then** A is `batched`, B enters the ready set, and B's lane branches from
+  a batch tip that contains A
+
+### Scenario: a lane cannot merge
+
+- **Given** a lane whose PR has green checks and settled findings
+- **When** the lane attempts to merge its own PR
+- **Then** the attempt is refused, and only the orchestrator's merge succeeds
+
+### Scenario: an agent cannot merge into the default branch
+
+- **Given** a PR whose base is the default branch
+- **When** any agent identity attempts to merge it
+- **Then** the merge guard asks or refuses, and the ruleset rejects it
+
+### Scenario: the default branch gets one commit per issue
+
+- **Given** a sealed batch of four lane PRs and one fix PR
+- **When** the maintainer merges the batch PR
+- **Then** the default branch gains five commits with their conventional
+  titles, and the four issues close
+
+### Scenario: a batch at its target waits behind a sealed one
+
+- **Given** a sealed batch whose PR is not yet merged
+- **When** the filling batch reaches `target_issues`
+- **Then** it keeps accepting lane PRs until `max_issues` or `max_hours`
+
+### Scenario: a batch finding that cannot be fixed removes its issue
+
+- **Given** a batch with `max_fix_prs` fix PRs already merged
+- **When** the deep review confirms another P1 against one issue
+- **Then** the batch is rebuilt without that issue's commits, the issue loses
+  `batched`, and it joins the next batch
+
+### Scenario: a rebuild keeps reviews that still apply
+
+- **Given** a sealed batch and a default branch that has moved
+- **When** the batch is rebuilt and every replayed commit is byte-identical
+- **Then** each lane verdict carries, full CI runs on the new head, and no
+  pushed branch was rewritten
+
+### Scenario: a fix round does not run full verification
+
+- **Given** a lane in its second challenge round with one confirmed P1
+- **When** the fix is committed
+- **Then** `check` and the named targeted tests run, a test fails before the
+  fix and passes after it, and `verify` does not run until the lane PR is due
+
+### Scenario: an unchanged tree is not verified twice
+
+- **Given** a lane whose confidence stages produced no fix
+- **When** the lane reaches the gate before its PR
+- **Then** the recorded `verify` result for that tree is reused and only
+  `security` runs
+
+### Scenario: two finders agree
+
+- **Given** a round with two challenge finders
+- **When** both raise the same defect
+- **Then** it is adjudicated once and records both finders
+
+### Scenario: a declined P1 is audited
+
+- **Given** the orchestrator declines a finding its finder labelled P1
+- **When** the round is adjudicated
+- **Then** a finder from another family checks the decision, and the result
+  appears in the exceptions report
+
+### Scenario: two orchestrations share a machine
+
+- **Given** two orchestrations on one host, each with a lane ready to verify
+- **When** both request `verify` and the machine has room for one
+- **Then** one runs and the other waits at admission, and neither times out
+  from load
+
+### Scenario: an operator sets the lane count
+
+- **Given** `lanes = "auto"` and `max_lanes = 5`
+- **When** the operator says eight lanes and twenty in flight
+- **Then** the orchestration uses those numbers, and gates still queue at the
+  runner
+
+## Open questions
+
+- **Rebase merge after a catch-up.** Whether GitHub's rebase merge keeps one
+  commit per lane PR on a batch that was caught up by a merge commit. The
+  spike answers it.
+- **`[rigor.by_risk]` values.** The shipped map is a first guess. omator has
+  run `deep` on almost every issue; a derived map lowers checking for
+  low-Risk issues there unless omator sets its own.
+- **`rigor:*` labels.** They have never been used. Their place in the order
+  is kept from v2.
+- **What `max_agent_runs` counts today.** The v3 meaning is a lane's own
+  sub-agents; the current enforcement point has to be checked against that.
+- **Rebase-only default branch.** Restricting the default branch to rebase
+  merges would stop a batch being squashed by mistake. It is a ruleset change
+  and needs its own approval.
+- **Effort and sub-agent budgets** for the levels the maintainer did not set.
+- **Second finder.** No data shows whether a second finder per round shortens
+  the rounds. The first runs measure it.
+- **Batch tip CI.** `tip_ci = "build"` is this spec's default and was not
+  discussed. `none` saves one build per lane merge and finds a broken batch
+  only at seal.
+
+## Notes
+
+- Measurements, their windows and their limits are in the Problem section.
+  Test-integrity counts were regular-expression counts; the diffs were not
+  read.
+- The existing merge queue (an ordered list with a promoted head and parked
+  drafts) is a different thing from a batch and keeps its name. Under this
+  spec it orders batch PRs.
+- omator's `milestone/**` branch was an earlier form of this idea. It lived
+  for more than a week, every unit was merged by hand, and it landed as one
+  59,545-line commit that neither a human nor a reviewer could read. The
+  limits, the agent merges and the per-issue commits answer those three
+  failures.
