@@ -232,7 +232,7 @@ def human_rows(row):
         elif item["class"] == "unknown-when-unprivileged":
             task = (f'Restore probe access for {item["item"]}'
                     if item["probe"].partition(":")[0] == "unknown"
-                    else f'Verify {item["item"]}: {item["probe"]}')
+                    else f'Verify {item["item"]}')
             gaps.append(item | {"task": task})
     return gaps
 

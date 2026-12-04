@@ -261,11 +261,11 @@ task or task with shell syntax/arguments is `refused: <reason>`. Only a single
 unknown-when-unprivileged classes never run a write task. Passing items need
 no write; manual/unknown observations do not authorize one.
 
-For `agent-apply-with-fleet-approval` only, the release's approved
-`reconcile_classes` ruling is the recorded human consent forwarded to the task
-as `task --exit-code NAME -- --yes`. Such tasks are expected to accept `--yes`;
-a task that rejects it fails and is recorded failed. `agent-apply` tasks receive
-no extra arguments.
+A fleet-approval row runs its task with no extra arguments. A task that refuses
+a non-interactive change (as `task setup:ruleset` does without `--yes`) is recorded
+failed; the parent must route it to the human collector. Forwarding fleet
+consent to a merge-gate write is deferred to a follow-up with its own design:
+explicit target, scrubbed environment, and recorded approval evidence.
 
 After every attempted task, including a failed task, the writer invokes
 `reconcile-probe.sh` and records the same item's new probe evidence. Only a
@@ -278,15 +278,18 @@ record `applied`. Exits 2 (unavailable), 4 (refused target) and every other
 nonzero exit, including 127 when execution is unavailable, record failure.
 
 The output destination is checked before any write task; a missing or unwritable
-parent refuses with exit 2. The snapshot is saved after each repository completes,
+parent refuses with exit 2. Each snapshot is written to a sibling candidate,
+flushed and synced before atomic replacement, preserving the previous snapshot
+if the write fails. The snapshot is saved after each repository completes,
 before `fleet-report.py` publishes it. A repository-local error is recorded as
 failed and later repositories still run. The existing
 report path routes human-only gaps and unknown-when-unprivileged access gaps
 to the epic's collector with probe evidence on the tracking issue. Provision
 that collector lazily through track-work before invoking the writer. An unknown
 item keeps its class; an unknown outcome asks to restore probe access, while a
-fail or manual outcome asks `Verify <item>: <probe>`, using the fields every
-reconcile row carries. Runtime repository administration and issue-write
+fail or manual outcome asks `Verify <item>`. Probe evidence stays on the tracking
+issue without changing the collector task's identity or a human's tick.
+Runtime repository administration and issue-write
 permissions remain the parent's responsibility; missing access is reported.
 
 Exit 0 means the batch and report publication completed (including explicit

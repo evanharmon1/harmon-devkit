@@ -33,6 +33,20 @@ def read_json(path):
     return json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=decisions.unique_object)
 
 
+def save(path, data):
+    candidate = None
+    try:
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False) as output:
+            candidate = Path(output.name)
+            output.write(json.dumps(data, indent=2) + '\n')
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(candidate, path)
+    finally:
+        if candidate is not None:
+            candidate.unlink(missing_ok=True)
+
+
 def parent_context(path, run_id, data):
     context = read_json(path)
     require(isinstance(context, dict), 'parent run identity must be an object')
@@ -148,11 +162,8 @@ def reconcile(row, checkout, context, approved, gh):
             item['action'] = 'none' if item['probe'].startswith('pass:') else 'refused: probe does not prove a failed item'
         else:
             task = entry['write_task'].split(' ')[1]
-            task_args = ['task', '--exit-code', task]
-            if item['class'] == 'agent-apply-with-fleet-approval':
-                task_args += ['--', '--yes']
             try:
-                result = subprocess.run(task_args, cwd=checkout, env=environment,
+                result = subprocess.run(['task', '--exit-code', task], cwd=checkout, env=environment,
                                         stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
                 write_exit = result.returncode
             except OSError:
@@ -216,7 +227,7 @@ def main():
                     item['action'] = f'failed: {reason}'
                 failed = True
             # Keep each repository's observed effects even if a later one fails.
-            args.output.write_text(json.dumps(data, indent=2) + '\n', encoding='utf-8')
+            save(args.output, data)
         report.write(data, gh)
         return 1 if failed else 0
     except (report.ReportError, decisions.Invalid, OSError, ValueError, KeyError, TypeError,

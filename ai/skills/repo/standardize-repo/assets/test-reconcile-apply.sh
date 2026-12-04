@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import resource
 import subprocess
 import sys
 import tempfile
@@ -67,8 +68,10 @@ state = json.loads(statefile.read_text())
 with (root/'events').open('a') as log:
     log.write(repo+' '+sys.argv[1]+'\n')
 if sys.argv[1] == 'apply':
-    expected = ['--yes'] if state.get('require_yes') else []
-    if sys.argv[2:] != expected:
+    if sys.argv[2:]:
+        sys.exit(99)
+    if state.get('refuse_noninteractive'):
+        print('non-interactive change requires --yes', file=sys.stderr)
         sys.exit(2)
     if not state.get('contradict'):
         state['result'] = 'pass'
@@ -217,7 +220,7 @@ tasks:
         issues = json.loads((self.root/'issues.json').read_text())
         self.assertIn('follow-ups', issues['demo/fleet#10']['body'])
         self.assertIn('original evidence', issues['demo/unknown#2']['body'])
-        self.assertIn('Verify settings: fail: original evidence (item: settings; probe: fail: original evidence)',
+        self.assertIn('Verify settings (item: settings; probe: fail: original evidence)',
                       issues['demo/unknown#2']['body'])
         self.assertNotIn('Restore probe access', issues['demo/unknown#2']['body'])
 
@@ -232,18 +235,15 @@ tasks:
                 self.assertTrue(item['probe'].startswith('fail:' if contradict else 'pass:'), item)
                 self.assertEqual(self.events()[-3:], ['app apply', 'app audit', 'app audit'])
 
-    def test_fleet_approval_class_uses_catalog_task(self):
+    def test_fleet_approval_task_refuses_noninteractive_without_extra_arguments(self):
         self.data['repositories'] = []
         self.parent['checkouts'] = {}
-        _, checkout = self.add_repo('rules', state='merged', entries=[dict(id='rules', label='Rules',
+        self.add_repo('rules', state='merged', entries=[dict(id='rules', label='Rules',
                       **{'class': 'agent-apply-with-fleet-approval'}, write_task='task setup:ruleset')])
-        (self.root/'rules.json').write_text(json.dumps(dict(require_yes=True)))
-        denied = subprocess.run(['task', '--exit-code', 'setup:ruleset'], cwd=checkout,
-                                env=self.env, capture_output=True, text=True)
-        self.assertEqual(denied.returncode, 2, denied.stderr)
-        output = self.run_writer()
-        self.assertIn('applied: task setup:ruleset', output['repositories'][0]['reconcile'][0]['action'])
-        self.assertEqual(self.events()[-3:], ['rules apply', 'rules audit', 'rules audit'])
+        (self.root/'rules.json').write_text(json.dumps(dict(refuse_noninteractive=True)))
+        output = self.run_writer(1)
+        self.assertIn('failed: task setup:ruleset; exit 2;', output['repositories'][0]['reconcile'][0]['action'])
+        self.assertEqual(self.events(), ['rules apply', 'rules audit', 'rules audit'])
 
         self.approved = ['agent-apply']
         before = len(self.events())
@@ -304,6 +304,25 @@ tasks:
                     self.assertFalse((self.root/'gh-calls').exists())
         finally:
             blocked.chmod(0o700)
+
+    def test_failed_checkpoint_write_preserves_last_valid_snapshot(self):
+        previous = self.run_writer()
+        snapshot = self.root/'output.json'
+        original = snapshot.read_bytes()
+        self.assertGreater(len(original), 128)
+        self.save()
+
+        def limit_file_size():
+            resource.setrlimit(resource.RLIMIT_FSIZE, (128, 128))
+
+        result = subprocess.run([str(ASSETS/'reconcile-apply.sh'),
+            '--input', str(self.root/'input.json'), '--decisions', str(self.root/'decisions.json'),
+            '--parent-run', str(self.root/'parent.json'), '--run-id', 'fleet-9', '--output', str(snapshot)],
+            cwd=self.root, env=self.env, preexec_fn=limit_file_size, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn('File too large', result.stderr)
+        self.assertEqual(snapshot.read_bytes(), original)
+        self.assertEqual(json.loads(snapshot.read_text()), previous)
 
     def test_malformed_middle_repository_preserves_snapshots_and_continues(self):
         _, broken = self.add_repo('broken')
