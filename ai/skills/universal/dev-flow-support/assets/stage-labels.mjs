@@ -39,6 +39,8 @@ export function reconcileLabels({ record, issue, branch, handedOff = false }, gi
   const match = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/issues\/([1-9][0-9]*)\/?$/.exec(issue.url)
   if (!match || Number(match[2]) !== Number(String(issue.number).split('#').at(-1))) throw new Error('invalid issue identity')
   const [, repo, number] = match
+  const terminal = record.outcome !== null && !handedOff
+  if (terminal && (typeof branch !== 'string' || !branch)) throw new Error('cannot establish delivery ownership without a branch')
   const json = (argv) => JSON.parse(github(argv))
   const snapshot = json(['issue', 'view', number, '--repo', repo, '--json', 'state,labels,closedByPullRequestsReferences'])
   names(snapshot)
@@ -47,11 +49,14 @@ export function reconcileLabels({ record, issue, branch, handedOff = false }, gi
     `${pr.repository?.owner?.login}/${pr.repository?.name}`.toLowerCase() === repo.toLowerCase()).map((pr) => pr.number))
   const listed = json(['pr', 'list', '--repo', repo, '--state', 'open', '--head', branch, '--limit', '1000', '--json', 'number,headRefName,isCrossRepository'])
   if (!Array.isArray(listed) || listed.length >= 1000) throw new Error('invalid or truncated delivery listing')
-  for (const pr of listed) if (pr.headRefName === branch && pr.isCrossRepository === false) candidates.add(pr.number)
+  if (terminal && listed.some((pr) => !Number.isSafeInteger(pr?.number) || pr.number < 1 || typeof pr.headRefName !== 'string' || typeof pr.isCrossRepository !== 'boolean')) throw new Error('invalid delivery ownership listing')
+  const owned = new Set(listed.filter((pr) => pr.headRefName === branch && pr.isCrossRepository === false).map((pr) => pr.number))
+  for (const number of owned) candidates.add(number)
   if (record.pr) {
     const binding = /^https:\/\/github\.com\/([^/]+\/[^/]+)\/pull\/([1-9][0-9]*)\/?$/.exec(record.pr.url)
     if (!binding || binding[1].toLowerCase() !== repo.toLowerCase() || Number(binding[2]) !== record.pr.number) throw new Error('invalid bound delivery identity')
     candidates.add(record.pr.number)
+    owned.add(record.pr.number)
   }
   const targets = [{ kind: 'issue', number }]
   for (const candidate of candidates) {
@@ -59,7 +64,7 @@ export function reconcileLabels({ record, issue, branch, handedOff = false }, gi
     const pr = json(['pr', 'view', String(candidate), '--repo', repo, '--json', 'state,isCrossRepository,labels'])
     if (typeof pr.isCrossRepository !== 'boolean' || typeof pr.state !== 'string') throw new Error('invalid delivery snapshot')
     names(pr)
-    if (pr.state === 'OPEN' && !pr.isCrossRepository) targets.push({ kind: 'pr', number: String(candidate) })
+    if (!pr.isCrossRepository && (pr.state === 'OPEN' || (terminal && record.pr?.number === candidate))) targets.push({ kind: 'pr', number: String(candidate) })
   }
   const refresh = () => targets.map(({ kind, number }) => {
     const { state, labels } = json([kind, 'view', number, '--repo', repo, '--json', 'state,labels'])
@@ -68,16 +73,18 @@ export function reconcileLabels({ record, issue, branch, handedOff = false }, gi
   })
   const projected = desiredLabels(record, handedOff)
   const wanted = (current) => {
+    // An ended run clears only its own deliveries. Other deliveries retain
+    // all their labels; an integrating sibling retains the issue marker.
+    if (terminal) {
+      const integratingSibling = current.some(({ state, labels }, index) => index > 0 && !owned.has(Number(targets[index].number)) && state === 'OPEN' && labels.some((label) => label.toLowerCase() === 'stage:integration'))
+      return current.map(({ labels }, index) => {
+        const applied = labels.map((label) => label.toLowerCase())
+        if (index === 0) return integratingSibling && !applied.some((label) => ['parked', 'merge-ready'].includes(label)) ? applied.filter((label) => label === 'stage:integration') : []
+        return owned.has(Number(targets[index].number)) ? [] : applied.filter(managed)
+      })
+    }
     const open = current.filter(({ state }) => state === 'OPEN')
     const ready = open.some(({ labels }) => labels.some((label) => ['parked', 'merge-ready'].includes(label.toLowerCase())))
-    // Terminal cleanup belongs to the sibling-aware helper. An ended run
-    // must not erase another open delivery's integration marker.
-    if (record.outcome !== null && !handedOff && !ready) {
-      const carriesIntegration = ({ labels }) => labels.some((label) => label.toLowerCase() === 'stage:integration')
-      const openDelivery = current.slice(1).some((object) => object.state === 'OPEN' && carriesIntegration(object))
-      return current.map((object, index) =>
-        carriesIntegration(object) && (index === 0 ? openDelivery : object.state === 'OPEN') ? ['stage:integration'] : [])
-    }
     const shared = current[0].state === 'OPEN' && !ready ? projected : []
     return current.map(({ state }) => state === 'OPEN' ? shared : [])
   }

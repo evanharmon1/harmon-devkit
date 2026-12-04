@@ -4,6 +4,7 @@ set -euo pipefail
 asset_dir="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 node --input-type=module - "$asset_dir/stage-labels.mjs" <<'JS'
 import assert from 'node:assert/strict'
+import { test } from 'node:test'
 import { pathToFileURL } from 'node:url'
 // Regression: importing from node's stdin entry point must not resolve '-' as a file
 // or execute the reconcile CLI while loading the API.
@@ -85,27 +86,52 @@ objects.issue.labels = objects.issue.labels.filter((label) => label.name !== 'pa
 record.outcome = 'abandoned'
 reconcileLabels(input, gh)
 assert.deepEqual(objects['21'].labels, [])
-// Terminal projection runs after sibling-aware cleanup of this delivery.
-// Closing one run must not undo the helper's retention for another delivery.
-for (const sibling of [true, false]) {
-  objects.issue.labels = [{ name: 'feature' }, { name: 'stage:integration' }]
-  objects['21'].state = 'CLOSED'
-  objects['21'].labels = []
-  objects['22'].state = sibling ? 'OPEN' : 'CLOSED'
-  objects['22'].labels = sibling ? [{ name: 'Stage:Integration' }, { name: 'fixing' }] : []
-  reconcileLabels(input, gh)
-  assert.deepEqual(objects['22'].labels, sibling ? [{ name: 'Stage:Integration' }] : [], 'ended run preserves the open sibling integration marker')
-  assert.deepEqual(objects.issue.labels, [{ name: 'feature' }, ...(sibling ? [{ name: 'stage:integration' }] : [])], 'issue retains integration only while an open delivery carries it')
-  reconcileLabels(input, gh) // retry does not remove the retained marker
-}
-// Handoff and readiness still clear the stage even on an ended run.
-for (const exclusion of ['handoff', 'parked', 'merge-ready']) {
-  objects.issue.labels = [{ name: 'feature' }, { name: 'stage:integration' }]
-  objects['22'].state = 'OPEN'
-  objects['22'].labels = [{ name: 'stage:integration' }, ...(exclusion === 'handoff' ? [] : [{ name: exclusion }])]
-  reconcileLabels({ ...input, handedOff: exclusion === 'handoff' }, gh)
-  assert.deepEqual(objects.issue.labels, [{ name: 'feature' }])
-  assert.deepEqual(objects['22'].labels, exclusion === 'handoff' ? [] : [{ name: exclusion }])
+// A terminal run clears its own deliveries, leaving other deliveries intact.
+for (const scenario of [
+  { name: 'open bound PR closes with its run', outcome: 'abandoned', ownState: 'OPEN', bound: true },
+  { name: 'open branch PR closes with its run', outcome: 'capped', ownState: 'OPEN', bound: false },
+  { name: 'closed owned PR preserves integrating sibling', outcome: 'abandoned', ownState: 'CLOSED', bound: true, sibling: true },
+  { name: 'parked sibling does not clear integrating sibling', outcome: 'capped', ownState: 'CLOSED', bound: true, sibling: true, ready: 'parked' },
+  { name: 'merge-ready sibling does not clear integrating sibling', outcome: 'capped', ownState: 'CLOSED', bound: true, sibling: true, ready: 'merge-ready' },
+  { name: 'ambiguous branch listing refuses before writes', outcome: 'abandoned', ownState: 'OPEN', bound: false, invalidOwnership: true },
+  { name: 'single handed-off delivery is unchanged', outcome: null, ownState: 'OPEN', bound: true, handedOff: true },
+  { name: 'single non-terminal delivery is unchanged', outcome: null, ownState: 'OPEN', bound: true },
+]) {
+  test(scenario.name, () => {
+    const integrating = [{ name: 'Stage:Integration' }, { name: 'fixing' }, { name: 'feature' }]
+    const targets = {
+      issue: { state: 'OPEN', labels: [{ name: 'stage:integration' }], closedByPullRequestsReferences: [21, ...(scenario.sibling ? [22] : []), ...(scenario.ready ? [25] : [])].map((number) => ({ number, repository: { owner: { login: 'example' }, name: 'repo' } })) },
+      21: { state: scenario.ownState, isCrossRepository: false, labels: [{ name: 'stage:integration' }] },
+      22: { state: 'OPEN', isCrossRepository: false, labels: structuredClone(integrating) },
+      25: { state: 'OPEN', isCrossRepository: false, labels: [{ name: scenario.ready }, { name: 'feature' }] },
+    }
+    const lane = { ...input, handedOff: scenario.handedOff, record: { outcome: scenario.outcome, pr: scenario.bound ? { number: 21, url: 'https://github.com/example/repo/pull/21' } : null, stage_transitions: [{ stage: 'integration' }] } }
+    let writes = 0
+    const mock = ([kind, command, number, ...args]) => {
+      if (command === 'list' && scenario.invalidOwnership) return JSON.stringify([{ number: 21 }])
+      if (command === 'list') return JSON.stringify(scenario.bound ? [] : [{ number: 21, headRefName: input.branch, isCrossRepository: false }])
+      const target = kind === 'issue' ? targets.issue : targets[number]
+      if (command === 'edit') {
+        writes++
+        const add = args.indexOf('--add-label'), remove = args.indexOf('--remove-label')
+        if (add !== -1) target.labels.push({ name: args[add + 1] })
+        if (remove !== -1) target.labels = target.labels.filter(({ name }) => name !== args[remove + 1])
+      }
+      return JSON.stringify(target)
+    }
+    if (scenario.invalidOwnership) {
+      assert.throws(() => reconcileLabels(lane, mock), /ownership/, 'unknown ownership must refuse')
+      assert.equal(writes, 0)
+      return
+    }
+    reconcileLabels(lane, mock)
+    const active = scenario.outcome === null && !scenario.handedOff
+    assert.deepEqual(targets[21].labels, active ? [{ name: 'stage:integration' }] : [], 'owned delivery is cleared only for terminal or handed-off runs')
+    assert.deepEqual(targets.issue.labels, active || scenario.sibling ? [{ name: 'stage:integration' }] : [], 'issue marker reflects another integrating delivery')
+    if (scenario.sibling) assert.deepEqual(targets[22].labels, integrating, 'unowned integrating delivery is untouched, including activity and unrelated labels')
+    if (scenario.ready) assert.deepEqual(targets[25].labels, [{ name: scenario.ready }, { name: 'feature' }], 'unowned ready delivery is untouched')
+    reconcileLabels(lane, mock) // retries obey the same ownership boundary
+  })
 }
 console.log('test-stage-labels: all cases passed')
 JS
