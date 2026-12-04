@@ -267,14 +267,19 @@ zero task exit followed by a passing same-class probe records `applied`.
 Contradictory, missing or unavailable re-probes record `failed`, with unknown
 evidence when the item cannot be observed. Each eligible repository then runs
 `task audit:github -- --issue` once. Its `audit:github:status` observation records
-the exit; exits 2 (unavailable) and 4 (refused target) are failures.
+the exit; 0 (clean) and 1 (drift) both mean the status issue was published and
+record `applied`. Exits 2 (unavailable), 4 (refused target) and every other
+nonzero exit, including 127 when execution is unavailable, record failure.
 
-The output snapshot is saved before `fleet-report.py` publishes it. The existing
+The output destination is checked before any write task; a missing or unwritable
+parent refuses with exit 2. The snapshot is saved after each repository completes,
+before `fleet-report.py` publishes it. A repository-local error is recorded as
+failed and later repositories still run. The existing
 report path routes human-only gaps and unknown-when-unprivileged access gaps
 to the epic's collector with probe evidence on the tracking issue. Provision
 that collector lazily through track-work before invoking the writer. An unknown
-item keeps its class; its collector task asks to restore probe access and never
-claims a setting is absent. Runtime repository administration and issue-write
+item keeps its class; an unknown outcome asks to restore probe access, while a
+fail or manual outcome retains the row's task or label. Runtime repository administration and issue-write
 permissions remain the parent's responsibility; missing access is reported.
 
 Exit 0 means the batch and report publication completed (including explicit

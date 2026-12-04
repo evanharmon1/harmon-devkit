@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 from urllib.parse import quote
 
 ASSETS = Path(sys.argv.pop(1))
@@ -52,7 +53,8 @@ def parent_context(path, run_id, data):
 
 
 def command(args, checkout, environment=None):
-    return subprocess.run(args, cwd=checkout, env=environment, capture_output=True, text=True, check=False)
+    return subprocess.run(args, cwd=checkout, env=environment, stdin=subprocess.DEVNULL,
+                          capture_output=True, text=True, check=False)
 
 
 def git(checkout, *args):
@@ -148,7 +150,7 @@ def reconcile(row, checkout, context, approved, gh):
             task = entry['write_task'].split(' ')[1]
             try:
                 result = subprocess.run(['task', '--exit-code', task], cwd=checkout, env=environment,
-                                        capture_output=True, text=True, check=False)
+                                        stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
                 write_exit = result.returncode
             except OSError:
                 write_exit = 127
@@ -166,13 +168,15 @@ def reconcile(row, checkout, context, approved, gh):
             failed |= not applied
     try:
         status = subprocess.run(['task', '--exit-code', 'audit:github', '--', '--issue'], cwd=checkout,
-                                env=environment, capture_output=True, text=True, check=False).returncode
+                                env=environment, stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, check=False).returncode
     except OSError:
         status = 127
+    published = status in (0, 1)
     row.setdefault('reconcile', []).append(dict(item='audit:github:status',
-        probe=f'{"pass" if status == 0 else "fail"}: status issue publication exited {status}',
-        action='applied' if status == 0 else 'failed', **{'class': 'observation'}))
-    return failed or status != 0
+        probe=f'{"pass" if published else "fail"}: status issue publication exited {status}',
+        action='applied' if published else 'failed', **{'class': 'observation'}))
+    return failed or not published
 
 
 def main():
@@ -188,15 +192,28 @@ def main():
         context = parent_context(args.parent_run, args.run_id, data)
         require(os.environ.get('GH_HOST', 'github.com') == 'github.com', 'only github.com is supported')
         approved = decisions.ruling_by_key(decisions.load(args.decisions), context['release'], 'reconcile_classes')[1]
+        # Prove directory creation and destination access before any write task.
+        # Appending opens an existing snapshot without truncating its evidence.
+        with tempfile.TemporaryFile(dir=args.output.parent), args.output.open('a', encoding='utf-8'):
+            pass
         # The parent supplies trusted default-branch checkouts, never a lane's branch.
         # One parent invocation processes repositories serially, including across owners.
         gh = report.GitHub('gh')
         failed = False
         for row in sorted(data['repositories'], key=lambda r: r['repository'].lower()):
             row['reconcile'] = [r for r in row.get('reconcile', []) if r['item'] != 'audit:github:status']
-            failed |= reconcile(row, Path(context['checkouts'][row['repository']]), context, approved, gh)
-        # Retain the observed effects even if report publication later refuses.
-        args.output.write_text(json.dumps(data, indent=2) + '\n', encoding='utf-8')
+            try:
+                failed |= reconcile(row, Path(context['checkouts'][row['repository']]), context, approved, gh)
+            except (report.ReportError, decisions.Invalid, OSError, ValueError, KeyError, TypeError,
+                    subprocess.SubprocessError) as error:
+                if not row['reconcile']:
+                    row['reconcile'].append(dict(item='audit:github', probe=f'unknown: {error}',
+                                                  action='failed', **{'class': 'observation'}))
+                for item in row['reconcile']:
+                    item['action'] = f'failed: {error}'
+                failed = True
+            # Keep each repository's observed effects even if a later one fails.
+            args.output.write_text(json.dumps(data, indent=2) + '\n', encoding='utf-8')
         report.write(data, gh)
         return 1 if failed else 0
     except (report.ReportError, decisions.Invalid, OSError, ValueError, KeyError, TypeError,

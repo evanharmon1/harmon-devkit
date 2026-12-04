@@ -30,6 +30,10 @@ issues = json.loads((root/'issues.json').read_text())
 if args[:2] == ['repo', 'view']:
     repo = args[2]
     value = dict(nameWithOwner=repo, defaultBranchRef=dict(name='main'))
+    snapshot = root/'output.json'
+    if snapshot.exists() and snapshot.read_text().strip():
+        with (root/'snapshots').open('a') as log:
+            log.write(json.dumps(dict(repository=repo, data=json.loads(snapshot.read_text())))+'\n')
 elif args[0] == 'api':
     repo = '/'.join(args[-1].split('/')[1:3])
     value = dict(object=dict(sha=targets[repo]['head']))
@@ -159,15 +163,15 @@ tasks:
             body='Collector scope: demo/fleet#1\n\n## Acceptance criteria\n')
         (self.root/'issues.json').write_text(json.dumps(self.issues))
 
-    def run_writer(self, expected=0, parent=True):
+    def run_writer(self, expected=0, parent=True, output=None):
         self.save()
+        output = output or self.root/'output.json'
         args = [str(ASSETS/'reconcile-apply.sh'), '--input', str(self.root/'input.json'),
-                '--decisions', str(self.root/'decisions.json'), '--output', str(self.root/'output.json')]
+                '--decisions', str(self.root/'decisions.json'), '--output', str(output)]
         if parent:
             args += ['--parent-run', str(self.root/'parent.json'), '--run-id', 'fleet-9']
         result = subprocess.run(args, cwd=self.root, env=self.env, capture_output=True, text=True)
         self.assertEqual(result.returncode, expected, result.stderr + result.stdout)
-        output = self.root/'output.json'
         return json.loads(output.read_text()) if output.exists() else None
 
     def events(self):
@@ -210,7 +214,8 @@ tasks:
         issues = json.loads((self.root/'issues.json').read_text())
         self.assertIn('follow-ups', issues['demo/fleet#10']['body'])
         self.assertIn('original evidence', issues['demo/unknown#2']['body'])
-        self.assertIn('Restore probe access', issues['demo/unknown#2']['body'])
+        self.assertIn('settings (item: settings; probe: fail: original evidence)', issues['demo/unknown#2']['body'])
+        self.assertNotIn('Restore probe access', issues['demo/unknown#2']['body'])
 
     def test_write_is_proven_or_contradicted_and_failed_exit_is_not_applied(self):
         for contradict, write_exit, expected, prefix in [(False, 0, 0, 'applied:'),
@@ -260,16 +265,49 @@ tasks:
         for row in output['repositories'][1:4]:
             self.assertTrue(row['reconcile'][0]['action'].startswith('pending:'))
 
-    def test_status_failures_are_reported_once(self):
-        for code in (2, 4):
+    def test_status_publication_exits_are_reported_once(self):
+        for code in (0, 1, 2, 4, 127):
             with self.subTest(code=code):
                 (self.root/'app.json').write_text(json.dumps(dict(status_exit=code)))
                 before = len(self.events())
-                output = self.run_writer(1)
+                published = code in (0, 1)
+                output = self.run_writer(0 if published else 1)
                 status = output['repositories'][0]['reconcile'][-1]
-                self.assertEqual(status['action'], 'failed')
+                self.assertEqual(status['action'], 'applied' if published else 'failed')
+                self.assertTrue(status['probe'].startswith('pass:' if published else 'fail:'))
                 self.assertIn(f'exited {code}', status['probe'])
                 self.assertEqual(self.events()[before:], ['app apply', 'app audit', 'app audit'])
+
+    def test_output_preflight_refuses_before_any_task(self):
+        blocked = self.root/'blocked'
+        blocked.mkdir(mode=0o500)
+        try:
+            for parent in (self.root/'missing', blocked):
+                with self.subTest(parent=parent.name):
+                    self.assertIsNone(self.run_writer(2, output=parent/'snapshot.json'))
+                    self.assertEqual(self.events(), [])
+                    self.assertFalse((self.root/'gh-calls').exists())
+        finally:
+            blocked.chmod(0o700)
+
+    def test_malformed_middle_repository_preserves_snapshots_and_continues(self):
+        _, broken = self.add_repo('broken')
+        self.add_repo('last')
+        (broken/'.copier-answers.yml').write_text('_commit: [invalid YAML\n')
+        self.git(broken, 'add', '.copier-answers.yml')
+        self.git(broken, 'commit', '-m', 'test: malformed answers fixture')
+        self.targets['demo/broken']['head'] = self.git(broken, 'rev-parse', 'HEAD')
+        output = self.run_writer(1)
+        rows = output['repositories']
+        self.assertTrue(rows[0]['reconcile'][0]['action'].startswith('applied:'))
+        self.assertTrue(rows[1]['reconcile'][0]['action'].startswith('failed:'))
+        self.assertTrue(rows[2]['reconcile'][0]['action'].startswith('applied:'))
+        self.assertEqual(self.events(), ['app apply', 'app audit', 'app audit',
+                                         'last apply', 'last audit', 'last audit'])
+        snapshots = [json.loads(line) for line in (self.root/'snapshots').read_text().splitlines()]
+        self.assertEqual([item['repository'] for item in snapshots], ['demo/broken', 'demo/last'])
+        self.assertTrue(snapshots[0]['data']['repositories'][0]['reconcile'][0]['action'].startswith('applied:'))
+        self.assertTrue(snapshots[1]['data']['repositories'][1]['reconcile'][0]['action'].startswith('failed:'))
 
     def test_release_proof_refusals_and_other_repositories_progress(self):
         for mode in ('wrong-release', 'dirty', 'stale-default', 'pr-open'):

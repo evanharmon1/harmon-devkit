@@ -389,6 +389,31 @@ class FleetReportTests(unittest.TestCase):
         self.assertNotIn('Install the CI App', self.state['sample/app#2']['body'])
         self.assertCountEqual(self.writes(), ['edit demo/fleet#1', 'edit sample/app#2'])
 
+    def test_unknown_class_followup_task_matches_probe_outcome(self):
+        self.add_humans()
+        baseline = copy.deepcopy(self.state)
+        for outcome, fields, expected in [
+            ('unknown', {'task': 'Enable alerts'}, 'Restore probe access for alerts'),
+            ('fail', {'task': 'Enable alerts', 'label': 'Review alerts'}, 'Enable alerts'),
+            ('manual', {'label': 'Verify alerts setup'}, 'Verify alerts setup'),
+            ('fail', {'label': 'Enable missing alerts'}, 'Enable missing alerts'),
+            ('manual', {'task': 'Finish alerts setup'}, 'Finish alerts setup'),
+        ]:
+            with self.subTest(outcome=outcome, fields=fields):
+                self.state = copy.deepcopy(baseline)
+                row = self.data['repositories'][0]
+                row['reconcile'] = [dict(item='alerts', probe=f'{outcome}: observed setting evidence',
+                    action='refused', **{'class': 'unknown-when-unprivileged'}, **fields)]
+                self.save()
+                self.assertEqual(report.human_rows(row)[0]['task'], expected)
+                self.invoke()
+                current = self.load()
+                self.assertIn(expected, current['sample/app#2']['body'])
+                self.assertIn(f'{outcome}: observed setting evidence', current['sample/app#2']['body'])
+                self.assertIn('1 follow-up', current['demo/fleet#8']['body'])
+                if outcome != 'unknown':
+                    self.assertNotIn('Restore probe access', current['sample/app#2']['body'])
+
     def test_embedded_source_text_does_not_merge_distinct_tasks(self):
         self.add_humans()
         row = self.data['repositories'][0]
