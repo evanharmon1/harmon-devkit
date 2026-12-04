@@ -631,6 +631,8 @@ cp "${repo_root}/ai/skills/universal/integrate/assets/asset-freshness.sh" \
     "$fixture_asset_dir/asset-freshness.sh"
 cp "${repo_root}/ai/skills/universal/integrate/assets/gh-write-broker.sh" \
     "$fixture_asset_dir/gh-write-broker.sh"
+cp "${repo_root}/ai/skills/universal/integrate/assets/gh-ro.sh" \
+    "$fixture_asset_dir/gh-ro.sh"
 cp "${repo_root}/ai/skills/universal/integrate/assets/trusted-registry.sh" \
     "$fixture_asset_dir/trusted-registry.sh"
 cp -R "${repo_root}/ai/skills/universal/dev-flow-support/assets/lib" \
@@ -797,6 +799,10 @@ fi
 shift
 if [[ "$*" == *"-f body=@codex review"* ]]; then
     echo 'attempted trigger POST' >>"$GH_FIXTURES/post-attempts"
+    if [ -f "$GH_FIXTURES/race-post" ]; then
+        echo 123
+        exit 0
+    fi
     if [ -f "$GH_FIXTURES/hang-post" ]; then
         sleep 65
         exit 95
@@ -2892,7 +2898,17 @@ fi
 cmp "$state" "${test_tmp}/intent-before.json" || fail 'same-head refusal changed state'
 printf '%s\n' "$new_live_head" >"${fixtures}/head"
 : >"$log"
+if [ -f "${fixtures}/post-attempts" ]; then
+    cp "${fixtures}/post-attempts" "${test_tmp}/posts-before-settlement"
+else
+    : >"${test_tmp}/posts-before-settlement"
+fi
 "$helper" settle-reservation --state "$state" --note 'uncertain POST' >"${test_tmp}/settle-reservation.out" || fail 'moved-head settlement failed'
+if [ -f "${fixtures}/post-attempts" ]; then
+    cmp "${test_tmp}/posts-before-settlement" "${fixtures}/post-attempts" || fail 'settlement posted a trigger'
+else
+    [ ! -s "${test_tmp}/posts-before-settlement" ] || fail 'settlement removed trigger POST evidence'
+fi
 if grep -Eq -- '(^| )(-X|--method) POST( |$)' "$log"; then
     fail 'settlement posted a trigger'
 fi
@@ -3125,6 +3141,54 @@ for release_case in own-trigger other-trigger unreadable malformed invalid-page;
     fi
     cmp "$state" "${test_tmp}/release-before.json" || fail "release mutated state for $release_case"
 done
+
+echo "==> a late broker attach cannot bind a trigger to a replacement reservation"
+trigger_id=123
+write_defaults
+broker_state="$(git rev-parse --git-path integrate-codex/example/repo/493.json)"
+rm -f "$broker_state" "${broker_state%.json}.spend.json"
+"$helper" reserve --state "$broker_state" --repo example/repo --pr 493 \
+    --head "$head_sha" --attempt 1 >/dev/null
+printf '%s\n' "$broker_state" >"${fixtures}/race-state"
+printf '%s\n' "$helper" >"${fixtures}/race-helper"
+printf '%s\n' "$new_live_head" >"${fixtures}/race-head"
+: >"${fixtures}/race-post"
+real_rmdir="$(command -v rmdir)"
+cat >"${bin_dir}/rmdir" <<'RACE_SHIM'
+#!/usr/bin/env bash
+set -euo pipefail
+"$RACE_REAL_RMDIR" "$@"
+if [ -f "$GH_FIXTURES/race-state" ] && [ "${1:-}" = "$(cat "$GH_FIXTURES/race-state").lock" ]; then
+    state=$(cat "$GH_FIXTURES/race-state")
+    helper=$(cat "$GH_FIXTURES/race-helper")
+    head=$(cat "$GH_FIXTURES/race-head")
+    rm "$GH_FIXTURES/race-state"
+    printf '%s\n' "$head" >"$GH_FIXTURES/head"
+    printf '%s\n' "$head" >"$GH_FIXTURES/resolved-head"
+    "$helper" settle-reservation --state "$state" --note 'race fixture' >/dev/null
+    "$helper" reserve --state "$state" --repo example/repo --pr 493 --head "$head" --attempt 1 >/dev/null
+fi
+RACE_SHIM
+chmod +x "${bin_dir}/rmdir"
+broker_race_rc=0
+RACE_REAL_RMDIR="$real_rmdir" "$fixture_asset_dir/gh-write-broker.sh" \
+    trigger --repo example/repo --pr 493 >"${test_tmp}/broker-race.out" 2>&1 || broker_race_rc=$?
+rm -f "${bin_dir}/rmdir" "${fixtures}/race-post"
+[ "$broker_race_rc" -eq 3 ] || fail "late attach was not refused: rc=$broker_race_rc $(cat "${test_tmp}/broker-race.out")"
+grep -q 'reservation changed' "${test_tmp}/broker-race.out" || fail "late attach failed for another reason: $(cat "${test_tmp}/broker-race.out")"
+jq -e --arg head "$new_live_head" '.head == $head and .phase == "reserved" and .trigger_comment_id == null' "$broker_state" >/dev/null ||
+    fail 'late attach changed the replacement reservation'
+legacy_reservation_id=$(jq -r '.reservation_id' "$broker_state")
+jq 'del(.reservation_id)' "$broker_state" >"${broker_state}.next"
+mv "${broker_state}.next" "$broker_state"
+cp "$broker_state" "${test_tmp}/legacy-attach-before.json"
+if "$helper" attach --state "$broker_state" --trigger-id 123 --reservation-id "$legacy_reservation_id" >"${test_tmp}/legacy-attach.out" 2>&1; then
+    fail 'identity-bound attach accepted a legacy reservation'
+fi
+grep -q 'reservation changed' "${test_tmp}/legacy-attach.out" || fail 'legacy identity refusal gave the wrong reason'
+cmp "$broker_state" "${test_tmp}/legacy-attach-before.json" || fail 'legacy identity refusal changed state'
+"$helper" attach --state "$broker_state" --trigger-id 123 >/dev/null || fail 'manual legacy attachment failed'
+rm -f "$broker_state" "${broker_state%.json}.spend.json"
 
 echo "==> a failed broker POST recovers without double charging the unused reservation"
 write_defaults

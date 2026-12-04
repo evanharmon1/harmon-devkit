@@ -474,7 +474,9 @@ When `reserve` refuses an unresolved reservation for a different head, the next
 dispatch follows this same wait-then-release path with
 `"$helper" release --state "$state" --note "PR changed before trigger"`, then
 runs `reserve` once more for its dispatched head. A refused release stays a
-blocker; never retry reserve after that refusal or post a trigger.
+blocker; never retry reserve or post a trigger after that refusal, except that
+the owning session may settle a recorded POST intent after the head moves as
+described below.
 
 `reserve` itself waits a bounded time (`CODEX_RESERVE_HEAD_WAIT_SEC`, default
 30s, at most 120s, never sleeping past it) for GitHub to report a just-pushed
@@ -496,13 +498,15 @@ a blocker on exit 3. Exit 2 refuses before posting; report other failures
 without blindly re-running. A failed trigger POST with no returned id leaves its
 intent marker set and cannot be refunded: a lost response may hide a successful
 POST. Reconcile it rather than releasing it. For a reservation whose marker is
-true and whose PR head has moved, run
+true and whose PR head has moved, the orchestrator or owning session runs
 `"$helper" settle-reservation --state "$state" --note "uncertain POST after head change"`.
 This records the reservation as spent without refunding its charge or posting
 a trigger, and refuses while the reserved head remains current. Preserve the
 state: its spent history prevents another reservation for that old head. A
-failed or unreadable live head check is a blocker. After settlement, reserve
-the new head normally; settlement is not evidence that a review completed.
+failed or unreadable live head check is a blocker. Settlement is not evidence
+that a review completed. For a run-bound reservation, the run record's
+remediation gate (`run-record.mjs`) may still refuse the retained reservation
+until its authority also accepts a spent reservation, a follow-up named in the PR description.
 For a reservation whose marker is
 false, wait 10 minutes before releasing: the reservation must
 be at least 10 minutes old by the local clock, and the scan must find no

@@ -99,7 +99,7 @@ Usage:
                                      [--integration-cap N] [--integration-exempt-cap N] [--record DIR]
                                      [--review-trigger after-ci|with-push|after-ci-first] [--remediation N]
   check-codex-cloud-review.sh trigger-timing --review-trigger after-ci|with-push|after-ci-first --remediation N
-  check-codex-cloud-review.sh attach --state FILE --trigger-id N
+  check-codex-cloud-review.sh attach --state FILE --trigger-id N [--reservation-id ID]
   check-codex-cloud-review.sh attach --state FILE --requested-at ISO8601
   check-codex-cloud-review.sh carry --state FILE --head SHA [--run-id ID] [--repo-dir DIR]
   check-codex-cloud-review.sh check --state FILE [--actor-id N] [--actor-login LOGIN] [--timeout-min N] [--now ISO8601]
@@ -307,6 +307,8 @@ pr=
 head=
 attempt=
 trigger_id=
+reservation_id_arg=
+reservation_id_set=0
 actor_id=
 actor_login='chatgpt-codex-connector[bot]'
 timeout_min=15
@@ -369,7 +371,7 @@ eyes_ceiling_min=30
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
-    --state | --root | --repo | --pr | --head | --attempt | --trigger-id | --actor-id | --actor-login | --timeout-min | --budget-sec | --now | --surface | --id | --disposition | --note | --covers | --finder | --requested-at | --previous-head | --run-id | --record | --integration-cap | --integration-exempt-cap | --review-trigger | --remediation | --repo-dir)
+    --state | --root | --repo | --pr | --head | --attempt | --trigger-id | --reservation-id | --actor-id | --actor-login | --timeout-min | --budget-sec | --now | --surface | --id | --disposition | --note | --covers | --finder | --requested-at | --previous-head | --run-id | --record | --integration-cap | --integration-exempt-cap | --review-trigger | --remediation | --repo-dir)
         [ "$#" -ge 2 ] || usage
         case "$1" in
         --state) state_file=$2 ;;
@@ -379,6 +381,10 @@ while [ "$#" -gt 0 ]; do
         --head) head=$2 ;;
         --attempt) attempt=$2 ;;
         --trigger-id) trigger_id=$2 ;;
+        --reservation-id)
+            reservation_id_arg=$2
+            reservation_id_set=1
+            ;;
         --actor-id) actor_id=$2 ;;
         --actor-login) actor_login=$2 ;;
         --finder) finder_slug=$2 ;;
@@ -1002,6 +1008,7 @@ read_state() {
       (.head | type == "string") and
       (.attempt == 1 or .attempt == 2) and
       (.phase == "reserved" or .phase == "attached" or .phase == "released" or .phase == "spent") and
+      (.reservation_id == null or (.reservation_id | type == "string" and test("^[0-9a-f]{32}$"))) and
       (.spent_reservations == null or ((.spent_reservations | type == "array") and
         (.spent_reservations | all(type == "object" and (.head | type == "string") and
           (.attempt == 1 or .attempt == 2))))) and
@@ -3076,10 +3083,13 @@ reserve)
         fi
     }
 
+    reservation_id=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n') || die "cannot generate reservation id"
+    [[ "$reservation_id" =~ ^[0-9a-f]{32}$ ]] || die "cannot generate reservation id"
     payload=$(jq -cn \
         --arg repo "$repo" \
         --argjson pr "$pr" \
         --arg head "$head" \
+        --arg reservation_id "$reservation_id" \
         --argjson attempt "$attempt" \
         --arg reserved_at "$reserved_at" \
         --argjson timeout_min "$payload_timeout_min" \
@@ -3101,7 +3111,7 @@ reserve)
         --argjson ci_exempt "$payload_ci_exempt" \
         --arg review_order "$review_order" \
         '{
-          version:2,repo:$repo,pr:$pr,head:$head,attempt:$attempt,
+          version:2,repo:$repo,pr:$pr,head:$head,attempt:$attempt,reservation_id:$reservation_id,
           phase:"reserved",reserved_at:$reserved_at, post_intent:false,
           trigger_comment_id:null,requested_at:null,
           previous_head_trigger_comment_id:$previous_head_trigger_comment_id,
@@ -3255,6 +3265,10 @@ attach)
     valid_uint "$timeout_min" || die "timeout must be a positive integer"
     acquire_state_lock
     read_state
+    if [ "$reservation_id_set" = 1 ]; then
+        [ -n "$reservation_id_arg" ] && jq -e --arg id "$reservation_id_arg" '.reservation_id == $id' "$state_file" >/dev/null ||
+            die "reservation changed before trigger attachment"
+    fi
     asset_freshness_check "$(jq -r '.pr' "$state_file")" "$(jq -r '.repo' "$state_file")"
     # harmon-devkit#223: every `run_gh` call below (the head re-check and the
     # trigger-comment fetch) is budgeted off `$timeout_min` via the
