@@ -912,6 +912,22 @@ console.log(JSON.stringify(await resolveSlateInput({repo:'fleet/home',issues:raw
         self.publish()
         self.assertTrue(check()['dispatch_ready'])
 
+    def test_status_refuses_transferred_saved_issues(self):
+        self.publish()
+        plan, output = self.plan(), self.root / 'output'
+        original = self.state()
+        for repo, number in [('fleet/home', '10'), ('tools/kit', '11')]:
+            with self.subTest(repo=repo):
+                store = copy.deepcopy(original)
+                store['issues'][repo][number]['repository_url'] = 'https://api.github.com/repos/other/repo'
+                def live(endpoint, *args, **kwargs):
+                    parts = endpoint.split('/')
+                    return store['issues']['/'.join(parts[1:3])][parts[4]]
+                with unittest.mock.patch.object(self.run, 'api', side_effect=live):
+                    with self.assertRaisesRegex(ValueError, f'saved issue transferred from {repo}.*reconcile'):
+                        self.run.status(plan, output, self.skills)
+                self.assertFalse((output / 'handoff.json').exists())
+
     def test_status_resolves_relative_skills_root_before_checkout(self):
         output = self.root / 'output'
         output.mkdir()
@@ -988,6 +1004,7 @@ console.log(JSON.stringify(await resolveSlateInput({repo:'fleet/home',issues:raw
                 return runner.status(plan, output, self.skills)
         source = (ASSETS / 'fleet-run.py').read_text()
         epic_check = ("    live_epic = api(f'repos/{plan[\"fleet_repo\"]}/issues/{epic}')\n"
+                      "    verify_saved_repository(live_epic, plan['fleet_repo'])\n"
                       "    verify_tracking_issue(plan, None, None, live_epic)\n"
                       "    require(live_epic.get('state') == 'open', 'fleet epic is closed; reopen it and run status again')\n")
         self.assertEqual(source.count(epic_check), 1)

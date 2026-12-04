@@ -155,6 +155,11 @@ def identity(plan, target=None):
     return ('Fleet target key: ' + target['key']) if target else ('Fleet run key: ' + plan['key'])
 
 
+def verify_saved_repository(issue, repo):
+    require((issue.get('repository_url') or '').lower() == f'https://api.github.com/repos/{repo}',
+            f'saved issue transferred from {repo}; reconcile the saved run before retrying')
+
+
 def verify_tracking_issue(plan, target, epic, issue):
     lines = (issue.get('body') or '').splitlines()
     require('pull_request' not in issue and lines.count(identity(plan, target)) == 1
@@ -311,8 +316,7 @@ def publish(plan, output, skills, approve_plan=None):
             current = api(f'repos/{repo}/issues/{saved["number"]}')
             require('pull_request' not in current and key in (current.get('body') or '').splitlines(),
                     'saved issue identity no longer matches live issue')
-            require((current.get('repository_url') or '').lower() == f'https://api.github.com/repos/{repo}',
-                    f'saved issue transferred from {repo}; reconcile the saved run before retrying')
+            verify_saved_repository(current, repo)
             matches[current['number']] = current
         require(len(matches) <= 1, f'duplicate issue marker: {key}')
         epic = state['issues'][identity(plan)]['number'] if target else None
@@ -483,6 +487,7 @@ def status(plan, output, skills):
     epic = state.get('issues', {}).get(identity(plan), {}).get('number')
     require(type(epic) is int and epic > 0, 'missing recorded fleet epic')
     live_epic = api(f'repos/{plan["fleet_repo"]}/issues/{epic}')
+    verify_saved_repository(live_epic, plan['fleet_repo'])
     verify_tracking_issue(plan, None, None, live_epic)
     require(live_epic.get('state') == 'open', 'fleet epic is closed; reopen it and run status again')
     scans, issues, waves, details = {}, [], [], []
@@ -495,6 +500,7 @@ def status(plan, output, skills):
         issues.append(ref)
         missing = ['closed']
         live = api(f'repos/{target["repo"]}/issues/{saved["number"]}')
+        verify_saved_repository(live, saved['repo'])
         verify_tracking_issue(plan, target, epic, live)
         if live.get('state') == 'open':
             if target['repo'] not in scans:
