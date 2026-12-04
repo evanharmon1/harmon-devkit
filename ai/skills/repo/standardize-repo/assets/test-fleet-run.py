@@ -738,6 +738,18 @@ console.log(JSON.stringify(await resolveSlateInput({repo:'fleet/home',issues:raw
             org_row['labels'].append('risk:high')
             org_scan = dict(owner_type='Organization', classification_axes=scan['classification_axes'])
             self.assertEqual(self.run.evaluate_issue(org, org_row, org_scan, self.skills), [])
+            clause = "elif row.get('native_type_state') != 'set' or row.get('native_type') != meta['issue_type']:"
+            self.assertEqual(source.count(clause), 1)
+            mutant = dict(self.run.__dict__)
+            exec(compile(source.replace(clause, 'elif False:'), str(ASSETS / 'fleet-run.py'), 'exec'), mutant)
+            mutant['helper'] = lambda *args: 'reader'
+            for field, value in [('native_type', 'Bug'), ('native_type_state', 'unknown')]:
+                with self.subTest(issue_type_case=field):
+                    invalid = copy.deepcopy(org_row)
+                    invalid[field] = value
+                    self.assertIn('issue-type', self.run.evaluate_issue(org, invalid, org_scan, self.skills))
+                    with self.assertRaises(AssertionError):
+                        self.assertIn('issue-type', mutant['evaluate_issue'](org, invalid, org_scan, self.skills))
             org_row['classification']['risk']['value'] = 'high'
             self.assertIn('risk', self.run.evaluate_issue(org, org_row, org_scan, self.skills))
             stale = copy.deepcopy(row)
