@@ -4,12 +4,14 @@ import importlib.util
 import copy
 import json
 import os
+import re
 import shlex
 import shutil
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 import unittest.mock
 
@@ -684,6 +686,392 @@ console.log(JSON.stringify(await resolveSlateInput({repo:'fleet/home',issues:raw
             "classification is completed and verified by the operator's supervised steps; this tool does not verify it")
         state = json.loads((self.root/'output'/'run-state.json').read_text())
         self.assertTrue(all('classification' not in issue for issue in state['issues'].values()))
+
+    def scan_row(self, target, number):
+        meta = target['metadata']
+        return dict(number=number, labels=meta['labels'] + [meta['work_type']], work_type=[meta['work_type']],
+                    required_missing=[], flags=[], classification=dict(
+                        impact=dict(state='set', value=meta['impact']),
+                        risk=dict(state='set', value=meta['risk']),
+                        complexity=dict(state='set', value=meta['complexity']), tier=['standard']))
+
+    def test_status_completeness_and_mutants(self):
+        target = self.plan()['targets'][0]
+        scan = dict(owner_type='User', classification_axes=dict(tier_values=['standard']))
+        row = self.scan_row(target, 11)
+        policy = unittest.mock.Mock(stdout=json.dumps({'issue_tier': {'status': 'derived', 'tier': 'standard'}}))
+        cases = [
+            ('one-tier-label', lambda r, s: r['classification'].update(tier=['standard', 'standard']), 'tier',
+             "len(tiers) != 1 or ", ''),
+            ('no-tier-flag', lambda r, s: r['flags'].append('tier-conflict'), 'tier-flags',
+             "if any(flag.startswith('tier-') for flag in row.get('flags', [])):", 'if False:'),
+            ('expected-labels', lambda r, s: r['labels'].remove('ai-generated'), 'expected-labels',
+             'if not expected_labels <= labels:', 'if False:'),
+            ('required-missing', lambda r, s: r['required_missing'].append('area'), 'required-axes',
+             "if row.get('required_missing') != []:", 'if False:'),
+            ('owner-type', lambda r, s: s.update(owner_type='Organization'), 'owner-type',
+             "if scan.get('owner_type') != expected_owner:", 'if False:'),
+        ]
+        with unittest.mock.patch.object(self.run, 'helper', return_value='reader'), \
+             unittest.mock.patch.object(self.run.subprocess, 'run', return_value=policy):
+            self.assertEqual(self.run.evaluate_issue(target, row, scan, self.skills), [])
+            source = (ASSETS / 'fleet-run.py').read_text()
+            for name, modify, expected, old, new in cases:
+                with self.subTest(mutant=name):
+                    changed_row, changed_scan = copy.deepcopy(row), copy.deepcopy(scan)
+                    modify(changed_row, changed_scan)
+                    self.assertIn(expected, self.run.evaluate_issue(target, changed_row, changed_scan, self.skills))
+                    self.assertEqual(source.count(old), 1)
+                    mutant = dict(self.run.__dict__)
+                    mutant_file = self.root / (name + '.py')
+                    mutant_file.write_text(source.replace(old, new))
+                    exec(compile(mutant_file.read_text(), str(mutant_file), 'exec'), mutant)
+                    mutant['helper'] = lambda *args: 'reader'
+                    with self.assertRaises(AssertionError):
+                        self.assertIn(expected, mutant['evaluate_issue'](target, changed_row, changed_scan, self.skills))
+
+            org = copy.deepcopy(target)
+            org['metadata']['owner_type'] = 'organization'
+            org['metadata']['issue_type'] = 'Task'
+            org_row = copy.deepcopy(row)
+            org_row.update(native_type_state='set', native_type='Task')
+            org_row['labels'].append('risk:high')
+            org_scan = dict(owner_type='Organization', classification_axes=scan['classification_axes'])
+            self.assertEqual(self.run.evaluate_issue(org, org_row, org_scan, self.skills), [])
+            clause = "elif row.get('native_type_state') != 'set' or row.get('native_type') != meta['issue_type']:"
+            self.assertEqual(source.count(clause), 1)
+            mutant = dict(self.run.__dict__)
+            exec(compile(source.replace(clause, 'elif False:'), str(ASSETS / 'fleet-run.py'), 'exec'), mutant)
+            mutant['helper'] = lambda *args: 'reader'
+            for field, value in [('native_type', 'Bug'), ('native_type_state', 'unknown')]:
+                with self.subTest(issue_type_case=field):
+                    invalid = copy.deepcopy(org_row)
+                    invalid[field] = value
+                    self.assertIn('issue-type', self.run.evaluate_issue(org, invalid, org_scan, self.skills))
+                    with self.assertRaises(AssertionError):
+                        self.assertIn('issue-type', mutant['evaluate_issue'](org, invalid, org_scan, self.skills))
+            org_row['classification']['risk']['value'] = 'high'
+            self.assertIn('risk', self.run.evaluate_issue(org, org_row, org_scan, self.skills))
+            stale = copy.deepcopy(row)
+            stale['classification']['tier'] = ['economy']
+            stale_scan = copy.deepcopy(scan)
+            stale_scan['classification_axes']['tier_values'].append('economy')
+            self.assertIn('tier-derived', self.run.evaluate_issue(target, stale, stale_scan, self.skills))
+
+    def test_status_plan_binding_and_closed_recovery(self):
+        self.publish()
+        plan = self.plan()
+        output = self.root / 'output'
+        def scan(args, cwd=None, payload=None):
+            repo = args[-1]
+            target = next(t for t in plan['targets'] if t['repo'] == repo)
+            number = 11 if repo == 'tools/kit' else 12
+            return json.dumps(dict(owner_type='User', classification_axes=dict(tier_values=['standard']),
+                                   open=[self.scan_row(target, number)]))
+        policy = unittest.mock.Mock(stdout=json.dumps({'issue_tier': {'status': 'derived', 'tier': 'standard'}}))
+        with unittest.mock.patch.object(self.run, 'command', side_effect=scan), \
+             unittest.mock.patch.object(self.run, 'helper', return_value='helper'), \
+             unittest.mock.patch.object(self.run.subprocess, 'run', return_value=policy):
+            # Preserve the real API stub while replacing only the scan command.
+            store = self.state()
+            def live(endpoint, *args, **kwargs):
+                parts = endpoint.split('/')
+                return store['issues']['/'.join(parts[1:3])][parts[4]]
+            with unittest.mock.patch.object(self.run, 'api', side_effect=live):
+                self.assertTrue(self.run.status(plan, output, self.skills)['dispatch_ready'])
+                store['issues']['orchard/web']['12']['state'] = 'closed'
+                result = self.run.status(plan, output, self.skills)
+                self.assertFalse(result['dispatch_ready'])
+                self.assertIn('Reopen orchard/web#12', result['details'][1]['recovery'])
+                source = (ASSETS / 'fleet-run.py').read_text()
+                old = "        issue_status = 'pending'"
+                self.assertEqual(source.count(old), 1)
+                mutant_file = self.root / 'reset-completed-to-pending.py'
+                mutant_file.write_text(source.replace(old, "        issue_status = 'complete'"))
+                mutant = dict(self.run.__dict__)
+                exec(compile(mutant_file.read_text(), str(mutant_file), 'exec'), mutant)
+                mutant['api'] = live
+                mutant['command'] = scan
+                mutant['helper'] = lambda *args: 'helper'
+                with self.assertRaises(AssertionError):
+                    self.assertFalse(mutant['status'](plan, output, self.skills)['dispatch_ready'])
+                changed = copy.deepcopy(plan)
+                changed['targets'].pop()
+                with self.assertRaisesRegex(ValueError, 'publication'):
+                    self.run.status(changed, output, self.skills)
+                store['issues']['orchard/web']['12']['state'] = 'open'
+                with unittest.mock.patch.object(self.run, 'command', return_value=json.dumps(
+                        dict(owner_type='User', classification_axes={}, open=[]))):
+                    with self.assertRaisesRegex(ValueError, 'missing or duplicate scan row'):
+                        self.run.status(plan, output, self.skills)
+
+    def test_status_republish_recovery(self):
+        self.publish()
+        output = self.root / 'output'
+        def check():
+            plan = self.plan()
+            store = self.state()
+            def live(endpoint, *args, **kwargs):
+                parts = endpoint.split('/')
+                return store['issues']['/'.join(parts[1:3])][parts[4]]
+            def scan(args, cwd=None, payload=None):
+                target = next(t for t in plan['targets'] if t['repo'] == args[-1])
+                number = 11 if target['repo'] == 'tools/kit' else 12
+                return json.dumps(dict(owner_type='User', classification_axes=dict(tier_values=['standard']),
+                                       open=[self.scan_row(target, number)]))
+            policy = unittest.mock.Mock(stdout=json.dumps({'issue_tier': {'status': 'derived', 'tier': 'standard'}}))
+            with unittest.mock.patch.object(self.run, 'api', side_effect=live), \
+                 unittest.mock.patch.object(self.run, 'command', side_effect=scan), \
+                 unittest.mock.patch.object(self.run, 'helper', return_value='helper'), \
+                 unittest.mock.patch.object(self.run.subprocess, 'run', return_value=policy):
+                return self.run.status(plan, output, self.skills)
+        store = self.state()
+        store['issues']['tools/kit']['11']['state'] = 'closed'
+        self.store.write_text(json.dumps(store))
+        self.assertFalse(check()['dispatch_ready'])
+        store['issues']['tools/kit']['11']['state'] = 'open'
+        self.store.write_text(json.dumps(store))
+        self.assertTrue(check()['dispatch_ready'])
+        store['issues']['tools/kit']['11']['state'] = 'closed'
+        self.store.write_text(json.dumps(store))
+        for entry in self.decisions['releases']['v3']:
+            payload = json.loads(entry['ruling'])
+            if payload['key'] == 'scope':
+                payload['answer'] = {'kind': 'wave', 'wave': 4}
+                entry['ruling'] = json.dumps(payload)
+        with self.assertRaisesRegex(ValueError, 'publication'):
+            check()
+        self.publish()
+        self.assertTrue(check()['dispatch_ready'])
+
+    def test_status_resolves_relative_skills_root_before_checkout(self):
+        output = self.root / 'output'
+        output.mkdir()
+        plan = self.plan()
+        (output / 'plan.json').write_text(json.dumps(plan))
+        relative_skills = os.path.relpath(self.skills, Path.cwd())
+        args = ['fleet-run.py', 'status', '--inventory', 'inventory', '--decisions', 'decisions',
+                '--metadata', 'metadata', '--fleet-repo', 'fleet/home', '--release', 'v3',
+                '--output', str(output), '--skills-root', relative_skills]
+        with unittest.mock.patch.object(sys, 'argv', args), \
+             unittest.mock.patch.object(self.run.decisions, 'read_yaml', return_value={}), \
+             unittest.mock.patch.object(self.run.decisions, 'load', return_value={}), \
+             unittest.mock.patch.object(self.run, 'build_plan', return_value=plan), \
+             unittest.mock.patch.object(self.run, 'status', return_value={}) as status:
+            self.run.main()
+        self.assertEqual(status.call_args.args[2], self.skills.resolve())
+
+    def test_status_only_reads_github_and_preserves_run_files(self):
+        self.publish()
+        plan, output = self.plan(), self.root / 'output'
+        (output / 'plan.json').write_text(json.dumps(plan))
+        store = self.state()
+        calls = []
+        def live(endpoint, method='GET', payload=None, pages=False):
+            calls.append((endpoint, method))
+            parts = endpoint.split('/')
+            return store['issues']['/'.join(parts[1:3])][parts[4]]
+        def scan(args, cwd=None, payload=None):
+            target = next(t for t in plan['targets'] if t['repo'] == args[-1])
+            number = 11 if target['repo'] == 'tools/kit' else 12
+            return json.dumps(dict(owner_type='User', classification_axes=dict(tier_values=['standard']),
+                                   open=[self.scan_row(target, number)]))
+        def files():
+            return {str(path.relative_to(output)): path.read_bytes() for path in output.rglob('*')
+                    if path.is_file() and path != output / 'handoff.json'}
+        policy = unittest.mock.Mock(stdout=json.dumps({'issue_tier': {'status': 'derived', 'tier': 'standard'}}))
+        before = files()
+        with unittest.mock.patch.object(self.run, 'api', side_effect=live), \
+             unittest.mock.patch.object(self.run, 'command', side_effect=scan), \
+             unittest.mock.patch.object(self.run, 'helper', return_value='helper'), \
+             unittest.mock.patch.object(self.run.subprocess, 'run', return_value=policy):
+            result = self.run.status(plan, output, self.skills)
+            handoff = (output / 'handoff.json').read_bytes()
+            self.run.status(plan, output, self.skills)
+        self.assertTrue(result['dispatch_ready'])
+        self.assertTrue(calls)
+        self.assertTrue(all(method == 'GET' for _, method in calls), calls)
+        self.assertEqual(before, files())
+        self.assertEqual(handoff, (output / 'handoff.json').read_bytes())
+        self.assertEqual(json.loads((output / 'handoff.json').read_text()), result)
+
+    def test_status_requires_live_open_epic(self):
+        self.publish()
+        plan, output = self.plan(), self.root / 'output'
+        original = self.state()
+        policy = unittest.mock.Mock(stdout=json.dumps({'issue_tier': {'status': 'derived', 'tier': 'standard'}}))
+        def check(store, runner=None):
+            runner = runner or self.run
+            def live(endpoint, *args, **kwargs):
+                parts = endpoint.split('/')
+                issue = store['issues'].get('/'.join(parts[1:3]), {}).get(parts[4])
+                if issue is None:
+                    raise OSError('issue missing')
+                return issue
+            def scan(args, cwd=None, payload=None):
+                target = next(t for t in plan['targets'] if t['repo'] == args[-1])
+                number = 11 if target['repo'] == 'tools/kit' else 12
+                return json.dumps(dict(owner_type='User', classification_axes=dict(tier_values=['standard']),
+                                       open=[self.scan_row(target, number)]))
+            with unittest.mock.patch.object(runner, 'api', side_effect=live), \
+                 unittest.mock.patch.object(runner, 'command', side_effect=scan), \
+                 unittest.mock.patch.object(runner, 'helper', return_value='helper'), \
+                 unittest.mock.patch.object(runner.subprocess, 'run', return_value=policy):
+                return runner.status(plan, output, self.skills)
+        source = (ASSETS / 'fleet-run.py').read_text()
+        epic_check = ("    live_epic = api(f'repos/{plan[\"fleet_repo\"]}/issues/{epic}')\n"
+                      "    verify_tracking_issue(plan, None, None, live_epic)\n"
+                      "    require(live_epic.get('state') == 'open', 'fleet epic is closed; reopen it and run status again')\n")
+        self.assertEqual(source.count(epic_check), 1)
+        mutant = types.ModuleType('without_epic_check')
+        mutant.__file__ = str(ASSETS / 'fleet-run.py')
+        exec(compile(source.replace(epic_check, ''), str(ASSETS / 'fleet-run.py'), 'exec'), mutant.__dict__)
+        for name in ('closed', 'repurposed', 'wrong-release', 'missing'):
+            with self.subTest(case=name):
+                store = copy.deepcopy(original)
+                epic = store['issues']['fleet/home']['10']
+                if name == 'closed':
+                    epic['state'] = 'closed'
+                elif name == 'repurposed':
+                    epic['body'] = epic['body'].replace(self.run.identity(plan), 'other')
+                elif name == 'wrong-release':
+                    epic['body'] = epic['body'].replace('Release: v3', 'Release: v4')
+                else:
+                    del store['issues']['fleet/home']['10']
+                with self.assertRaises((ValueError, OSError)):
+                    check(store)
+                self.assertFalse((output / 'handoff.json').exists())
+                self.assertTrue(check(store, runner=mutant)['dispatch_ready'])
+        reopened = copy.deepcopy(original)
+        reopened['issues']['fleet/home']['10']['state'] = 'closed'
+        with self.assertRaisesRegex(ValueError, 'reopen it and run status again'):
+            check(reopened)
+        reopened['issues']['fleet/home']['10']['state'] = 'open'
+        self.assertTrue(check(reopened)['dispatch_ready'])
+
+    def test_status_rejects_multiple_work_types(self):
+        target = self.plan()['targets'][0]
+        row = self.scan_row(target, 11)
+        row['work_type'] = ['task', 'bug']
+        scan = dict(owner_type='User', classification_axes=dict(tier_values=['standard']))
+        policy = unittest.mock.Mock(stdout=json.dumps({'issue_tier': {'status': 'derived', 'tier': 'standard'}}))
+        with unittest.mock.patch.object(self.run, 'helper', return_value='reader'), \
+             unittest.mock.patch.object(self.run.subprocess, 'run', return_value=policy):
+            self.assertIn('work-type', self.run.evaluate_issue(target, row, scan, self.skills))
+
+    def test_status_rejects_non_dispatchable_labels(self):
+        self.publish()
+        plan, output = self.plan(), self.root / 'output'
+        store = self.state()
+        policy = unittest.mock.Mock(stdout=json.dumps({'issue_tier': {'status': 'derived', 'tier': 'standard'}}))
+        def live(endpoint, *args, **kwargs):
+            parts = endpoint.split('/')
+            return store['issues']['/'.join(parts[1:3])][parts[4]]
+        def scan(args, cwd=None, payload=None):
+            target = next(t for t in plan['targets'] if t['repo'] == args[-1])
+            number = 11 if target['repo'] == 'tools/kit' else 12
+            row = self.scan_row(target, number)
+            row['labels'] = store['issues'][target['repo']][str(number)]['labels']
+            return json.dumps(dict(owner_type='User', classification_axes=dict(tier_values=['standard']), open=[row]))
+        def status(runner):
+            with unittest.mock.patch.object(runner, 'api', side_effect=live), \
+                 unittest.mock.patch.object(runner, 'command', side_effect=scan), \
+                 unittest.mock.patch.object(runner, 'helper', return_value='helper'), \
+                 unittest.mock.patch.object(runner.subprocess, 'run', return_value=policy):
+                return runner.status(plan, output, self.skills)
+        source = (ASSETS / 'fleet-run.py').read_text()
+        check = "    if {label.lower() for label in labels} & NON_DISPATCHABLE_LABELS:\n        missing.append('non-dispatchable-label')\n"
+        self.assertEqual(source.count(check), 1)
+        mutant = types.ModuleType('without_dispatch_check')
+        mutant.__file__ = str(ASSETS / 'fleet-run.py')
+        exec(compile(source.replace(check, ''), str(ASSETS / 'fleet-run.py'), 'exec'), mutant.__dict__)
+        self.assertTrue(status(self.run)['dispatch_ready'])
+        for label in ('umbrella', 'human', 'Human'):
+            with self.subTest(label=label):
+                issue = store['issues']['tools/kit']['11']
+                issue['labels'].append(label)
+                try:
+                    result = status(self.run)
+                    self.assertFalse(result['dispatch_ready'])
+                    self.assertIn('non-dispatchable-label', result['details'][0]['missing'])
+                    self.assertTrue(status(mutant)['dispatch_ready'])
+                finally:
+                    issue['labels'].remove(label)
+
+    def test_non_dispatchable_labels_match_slate_input(self):
+        source = (ASSETS.parents[2] / 'universal/orchestrate/assets/slate-input.mjs').read_text()
+        match = re.search(r"\[([^\]]+)\]\.includes\(label\.toLowerCase\(\)\)", source)
+        self.assertIsNotNone(match)
+        self.assertEqual(self.run.NON_DISPATCHABLE_LABELS, set(re.findall(r"'([^']+)'", match.group(1))))
+
+    def test_status_scans_unflagged_and_verifies_live_identity(self):
+        self.publish()
+        plan = self.plan()
+        output = self.root / 'output'
+        original = self.state()
+        state_file = output / 'run-state.json'
+        journal = json.loads(state_file.read_text())
+        policy = unittest.mock.Mock(stdout=json.dumps({'issue_tier': {'status': 'derived', 'tier': 'standard'}}))
+        def run_status(store, filter_scan=False, runner=None):
+            runner = runner or self.run
+            def live(endpoint, *args, **kwargs):
+                parts = endpoint.split('/')
+                return store['issues']['/'.join(parts[1:3])][parts[4]]
+            def scan(args, cwd=None, payload=None):
+                target = next(t for t in plan['targets'] if t['repo'] == args[-1])
+                number = journal['issues'][self.run.identity(plan, target)]['number']
+                row = self.scan_row(target, number)
+                rows = [row] if not filter_scan or '--all' in args or row['flags'] else []
+                return json.dumps(dict(owner_type='User', classification_axes=dict(tier_values=['standard']), open=rows))
+            with unittest.mock.patch.object(runner, 'api', side_effect=live), \
+                 unittest.mock.patch.object(runner, 'command', side_effect=scan), \
+                 unittest.mock.patch.object(runner, 'helper', return_value='helper'), \
+                 unittest.mock.patch.object(runner.subprocess, 'run', return_value=policy):
+                return runner.status(plan, output, self.skills)
+        source = (ASSETS / 'fleet-run.py').read_text()
+        def mutant(name, old, new):
+            self.assertEqual(source.count(old), 1)
+            path = self.root / (name + '.py')
+            path.write_text(source.replace(old, new))
+            module = types.ModuleType(name)
+            module.__file__ = str(ASSETS / 'fleet-run.py')
+            exec(compile(path.read_text(), str(path), 'exec'), module.__dict__)
+            return module
+        with self.subTest(case='unflagged'):
+            self.assertTrue(run_status(original, filter_scan=True)['dispatch_ready'])
+            without_all = mutant('scan-all', "'--all', '--repo', target['repo']", "'--repo', target['repo']")
+            with self.assertRaises(ValueError):
+                run_status(original, filter_scan=True, runner=without_all)
+        without_identity = mutant('verify-live-identity',
+                                  '        verify_tracking_issue(plan, target, epic, live)\n', '')
+        target = plan['targets'][0]
+        repo = target['repo']
+        number = journal['issues'][self.run.identity(plan, target)]['number']
+        issue = original['issues'][repo][str(number)]
+        for name, mutate in [
+            ('repurposed', lambda body: body.replace(self.run.identity(plan, target), 'other marker')),
+            ('release', lambda body: body.replace('Release: v3', 'Release: v4')),
+            ('repository', lambda body: body.replace('Repository: tools/kit', 'Repository: tools/other')),
+            ('epic', lambda body: body.replace('Fleet epic: https://github.com/fleet/home/issues/10', '')),
+        ]:
+            with self.subTest(case=name):
+                store = copy.deepcopy(original)
+                store['issues'][repo][str(number)]['body'] = mutate(issue['body'])
+                with self.assertRaises(ValueError):
+                    run_status(store)
+                self.assertTrue(run_status(store, runner=without_identity)['dispatch_ready'])
+        pull = copy.deepcopy(original)
+        pull['issues'][repo][str(number)]['pull_request'] = {}
+        with self.assertRaises(ValueError):
+            run_status(pull)
+        self.assertTrue(run_status(pull, runner=without_identity)['dispatch_ready'])
+        swapped = copy.deepcopy(original)
+        swapped['issues'][repo]['99'] = dict(issue, number=99, body='unrelated classified issue')
+        journal['issues'][self.run.identity(plan, target)]['number'] = 99
+        state_file.write_text(json.dumps(journal))
+        with self.assertRaises(ValueError):
+            run_status(swapped)
+        self.assertTrue(run_status(swapped, runner=without_identity)['dispatch_ready'])
 
     def test_user_reply_approval_and_named_repository_routing(self):
         for file in [ASSETS.parent/'SKILL.md',ASSETS.parent/'references'/'fleet-run.md']:
