@@ -500,6 +500,7 @@ intent marker set and cannot be refunded: a lost response may hide a successful
 POST. Reconcile it rather than releasing it. For a reservation whose marker is
 true and whose PR head has moved, the orchestrator or owning session runs
 `"$helper" settle-reservation --state "$state" --note "uncertain POST after head change"`.
+Like release, settlement applies only to an untriggered Codex reservation.
 This records the reservation as spent without refunding its charge or posting
 a trigger, and refuses while the reserved head remains current. Preserve the
 state: its spent history prevents another reservation for that old head. A

@@ -1049,6 +1049,12 @@ read_state() {
     ' "$state_file" >/dev/null || die "malformed state file: $state_file"
 }
 
+untriggered_codex_reservation() {
+    jq -e '.phase == "reserved" and .trigger_comment_id == null and
+        (.finder == null or ((.finder.trigger_mechanism // "review-comment") == "review-comment"
+          and (.finder.trigger_body // "@codex review") == "@codex review"))' "$state_file" >/dev/null
+}
+
 acquire_state_lock() {
     parent=$(dirname "$state_file")
     parent_err=$(mkdir -p "$parent" 2>&1 || true)
@@ -3156,7 +3162,8 @@ settle-reservation)
     [ -n "$note" ] || die "settle-reservation requires --note with a recovery reason"
     acquire_state_lock
     read_state
-    jq -e '.phase == "reserved" and .trigger_comment_id == null and .post_intent == true' "$state_file" >/dev/null ||
+    untriggered_codex_reservation || die "only an untriggered Codex reservation can be settled"
+    jq -e '.post_intent == true' "$state_file" >/dev/null ||
         die "only a reserved cycle with a recorded POST intent can be settled"
     state_repo=$(jq -r '.repo' "$state_file")
     state_pr=$(jq -r '.pr' "$state_file")
@@ -3181,10 +3188,7 @@ release)
     [ -n "$note" ] || die "release requires --note with a recovery reason"
     acquire_state_lock
     read_state
-    jq -e '.phase == "reserved" and .trigger_comment_id == null and
-        (.finder == null or ((.finder.trigger_mechanism // "review-comment") == "review-comment"
-          and (.finder.trigger_body // "@codex review") == "@codex review"))' \
-        "$state_file" >/dev/null || die "only an untriggered Codex reservation can be released"
+    untriggered_codex_reservation || die "only an untriggered Codex reservation can be released"
     jq -e 'has("post_intent") and .post_intent == false' "$state_file" >/dev/null ||
         die "reservation has a POST intent or lacks a reliable marker; it cannot be refunded"
     state_repo=$(jq -r '.repo' "$state_file")

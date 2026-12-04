@@ -2890,6 +2890,23 @@ if "$helper" release --state "$state" --note 'uncertain POST' >"${test_tmp}/inte
 fi
 cmp "$state" "${test_tmp}/intent-before.json" || fail 'intent refusal changed state'
 
+echo "==> settlement refuses non-Codex finder reservations without changing state"
+for non_codex_finder in requested-reviewer other-comment; do
+    case "$non_codex_finder" in
+    requested-reviewer) finder_json='{"slug":"other","trigger_mechanism":"requested-reviewer"}' ;;
+    other-comment) finder_json='{"slug":"other","trigger_mechanism":"review-comment","trigger_body":"other trigger"}' ;;
+    esac
+    jq --argjson finder "$finder_json" '.finder = $finder' "${test_tmp}/intent-before.json" >"$state"
+    cp "$state" "${test_tmp}/finder-settle-before.json"
+    if "$helper" settle-reservation --state "$state" --note 'wrong finder' >"${test_tmp}/finder-settle.out" 2>&1; then
+        fail "settlement accepted $non_codex_finder"
+    fi
+    grep -Fq 'only an untriggered Codex reservation can be settled' "${test_tmp}/finder-settle.out" ||
+        fail "settlement gave wrong refusal for $non_codex_finder"
+    cmp "$state" "${test_tmp}/finder-settle-before.json" || fail "settlement changed $non_codex_finder state"
+done
+cp "${test_tmp}/intent-before.json" "$state"
+
 echo "==> uncertain POST settlement keeps spend and refuses the old head"
 printf '%s\n' "$head_sha" >"${fixtures}/head"
 if "$helper" settle-reservation --state "$state" --note 'uncertain POST' >"${test_tmp}/settle-reservation.out" 2>&1; then
