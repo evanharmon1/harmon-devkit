@@ -202,6 +202,87 @@ unknown. A missing audit task reports `not run`. If the probe cannot produce an
 array, report it as `not run`. The probe makes no GitHub write. The lane returns
 rows to the parent.
 
+## Parent reconcile writes
+
+Only the parent invokes `assets/reconcile-apply.sh`. Keep one parent writer for
+the fleet run: it processes repositories in owner/name order, one repository
+and one task at a time. Do not run multiple writers against the same owner.
+Lanes return probe rows and never receive the parent identity file.
+
+Prepare a parent-owned JSON file outside the target checkouts, bound to the
+report's release and epic. `checkouts` names exactly the report repositories
+and their trusted, clean default-branch checkout paths:
+
+```json
+{
+  "role": "parent",
+  "run_id": "fleet-v9",
+  "release": "v9.0.0",
+  "epic": {"repo": "example/fleet", "number": 10},
+  "checkouts": {"example/app": "/path/to/app"}
+}
+```
+
+The run ID is the parent's existing run identity. The file records the parent's
+authority; it is not a credential or a sandbox against a caller who can forge
+parent inputs. Keep it in parent-controlled run storage. Missing identity,
+`role: lane`, a mismatched run ID, release or epic refuses before any GitHub
+call. The helper supports github.com only and refuses a different `GH_HOST`.
+
+From this skill directory:
+
+```sh
+assets/reconcile-apply.sh --parent-run /path/to/parent.json --run-id fleet-v9 \
+  --input /path/to/run-report.json --decisions /path/to/fleet/decisions.yaml \
+  --output /path/to/reconciled-report.json
+```
+
+Use an output path outside every target checkout. The decisions file is the
+existing configurable fleet-home file, not shipped data. The writer uses
+`fleet-decisions.py` to validate it and select the release's active
+`reconcile_classes` ruling, including supersession; missing or conflicting
+approval refuses. No decisions or target catalog is changed.
+
+For each eligible repository, the writer requires the checkout's `origin` to
+match the target, its current branch and HEAD to match the live default branch,
+a clean tree and `_commit` equal to the selected release. When `_commit` records
+an immutable template SHA, supply `template_commit` in the parent file only
+after the parent has verified that SHA against the selected template release.
+For a merged lane PR it also reads the live merged state, default base branch
+and merge commit ancestry. A no-change repository must have `pr: null` and
+`state: no-change`. Blocked, open-PR, closed-unmerged, dirty, unproven-release
+and unavailable checkouts retain `pending: <reason>` rows; they hold no other
+repository back and run no target task, including status publication.
+
+Executable commands come from the proven checkout's `checklist-classes.json`,
+never the returned lane row. An item/class mismatch, unapproved class, null
+task or task with shell syntax/arguments is `refused: <reason>`. Only a single
+`task NAME` from an approved agent-apply class can run. Human-only and
+unknown-when-unprivileged classes never run a write task. Passing items need
+no write; manual/unknown observations do not authorize one.
+
+After every attempted task, including a failed task, the writer invokes
+`reconcile-probe.sh` and records the same item's new probe evidence. Only a
+zero task exit followed by a passing same-class probe records `applied`.
+Contradictory, missing or unavailable re-probes record `failed`, with unknown
+evidence when the item cannot be observed. Each eligible repository then runs
+`task audit:github -- --issue` once. Its `audit:github:status` observation records
+the exit; exits 2 (unavailable) and 4 (refused target) are failures.
+
+The output snapshot is saved before `fleet-report.py` publishes it. The existing
+report path routes human-only gaps and unknown-when-unprivileged access gaps
+to the epic's collector with probe evidence on the tracking issue. Provision
+that collector lazily through track-work before invoking the writer. An unknown
+item keeps its class; its collector task asks to restore probe access and never
+claims a setting is absent. Runtime repository administration and issue-write
+permissions remain the parent's responsibility; missing access is reported.
+
+Exit 0 means the batch and report publication completed (including explicit
+pending/refused rows); exit 1 means a write, re-probe or status publication
+failed; exit 2 means invalid parent/approval input or failed report publication.
+Keep the saved output after a publication failure and inspect/re-probe before
+retrying writes. The writer neither grants PR readiness nor changes lane state.
+
 ### Renovate health probe
 
 Run the read-only Renovate health probe unconditionally (even when reusing

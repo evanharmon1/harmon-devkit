@@ -1,0 +1,293 @@
+#!/usr/bin/env bash
+# Exercise the real parent writer, task runner, Git proofs and report publisher offline.
+set -euo pipefail
+asset_dir="$(cd "$(dirname "$0")" && pwd)"
+python3 -B - "$asset_dir" <<'PY'
+import copy
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ASSETS = Path(sys.argv.pop())
+spec = importlib.util.spec_from_file_location('fleet_report', ASSETS / 'fleet-report.py')
+report = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(report)
+
+GH = r'''#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+root = Path(os.environ['RECONCILE_FIXTURE'])
+args = sys.argv[1:]
+with (root/'gh-calls').open('a') as log:
+    log.write(json.dumps(args)+'\n')
+targets = json.loads((root/'targets.json').read_text())
+issues = json.loads((root/'issues.json').read_text())
+if args[:2] == ['repo', 'view']:
+    repo = args[2]
+    value = dict(nameWithOwner=repo, defaultBranchRef=dict(name='main'))
+elif args[0] == 'api':
+    repo = '/'.join(args[-1].split('/')[1:3])
+    value = dict(object=dict(sha=targets[repo]['head']))
+elif args[:2] == ['pr', 'view']:
+    repo = args[args.index('--repo')+1]
+    value = dict(state=targets[repo].get('pr_state', 'MERGED'), baseRefName='main',
+                 mergeCommit=dict(oid=targets[repo]['head']),
+                 url=f'https://github.com/{repo}/pull/{args[2]}')
+elif args[0] == 'issue':
+    repo = args[args.index('--repo')+1]
+    if args[1] == 'list':
+        value = [v for k,v in issues.items() if k.startswith(repo+'#') and v['title'].startswith('(HUMAN):')]
+    else:
+        key = repo+'#'+args[2]
+        if args[1] == 'edit':
+            assert args[-2:] == ['--body-file', '-']
+            issues[key]['body'] = sys.stdin.read()
+            (root/'issues.json').write_text(json.dumps(issues))
+        value = issues[key]
+else:
+    sys.exit(99)
+print(json.dumps(value))
+'''
+
+AUDIT = r'''import json, os, sys
+from pathlib import Path
+root = Path(os.environ['RECONCILE_FIXTURE'])
+repo = Path.cwd().name
+statefile = root/(repo+'.json')
+state = json.loads(statefile.read_text())
+with (root/'events').open('a') as log:
+    log.write(repo+' '+sys.argv[1]+'\n')
+if sys.argv[1] == 'apply':
+    if not state.get('contradict'):
+        state['result'] = 'pass'
+        statefile.write_text(json.dumps(state))
+    sys.exit(state.get('write_exit', 0))
+if '--issue' in sys.argv:
+    sys.exit(state.get('status_exit', 0))
+if state.get('broken_probe'):
+    print('unreadable audit output')
+    sys.exit(1)
+catalog = json.loads(Path('checklist-classes.json').read_text())
+for entry in catalog['entries']:
+    result = state.get(entry['id'], state.get('result', 'fail'))
+    print(json.dumps(entry | dict(result=result, reason='observed '+entry['id']+' '+result)))
+sys.exit(2 if state.get('result') == 'unknown' else 1 if state.get('result', 'fail') == 'fail' else 0)
+'''
+
+
+class ReconcileApply(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.bin = self.root/'bin'
+        self.bin.mkdir()
+        (self.bin/'gh').write_text(GH)
+        (self.bin/'gh').chmod(0o755)
+        self.env = os.environ | {'PATH': f'{self.bin}:{os.environ["PATH"]}',
+                                'RECONCILE_FIXTURE': str(self.root), 'GH_HOST': 'github.com',
+                                'GITHUB_ACTIONS': 'false'}
+        self.data = dict(version=1, run=dict(release='v9.0.0', epic=dict(repo='demo/fleet', number=1)), repositories=[])
+        self.parent = dict(role='parent', run_id='fleet-9', release='v9.0.0', epic=self.data['run']['epic'], checkouts={})
+        self.targets = {}
+        self.issues = {}
+        self.approved = ['agent-apply', 'agent-apply-with-fleet-approval']
+        self.add_repo('app')
+
+    def git(self, checkout, *args):
+        result = subprocess.run(['git', *args], cwd=checkout, capture_output=True, text=True, check=True)
+        return result.stdout.strip()
+
+    def add_repo(self, name, state='no-change', entries=None, release='v9.0.0'):
+        checkout = self.root/name
+        checkout.mkdir()
+        self.git(checkout, 'init', '--initial-branch=main')
+        self.git(checkout, 'config', 'user.name', 'Fixture')
+        self.git(checkout, 'config', 'user.email', 'fixture@example.org')
+        self.git(checkout, 'config', 'commit.gpgsign', 'false')
+        self.git(checkout, 'remote', 'add', 'origin', f'https://github.com/demo/{name}')
+        entries = entries or [dict(id='settings', label='Settings', **{'class': 'agent-apply'}, write_task='task setup:github')]
+        (checkout/'checklist-classes.json').write_text(json.dumps(dict(schema_version=1, entries=entries)))
+        (checkout/'.copier-answers.yml').write_text(json.dumps(dict(_commit=release)))
+        (checkout/'docs').mkdir()
+        (checkout/'docs/CHECKLIST.md').write_text(''.join(f'<!-- reconcile-id: {e["id"]} -->\n' for e in entries))
+        (checkout/'audit.py').write_text(AUDIT)
+        (checkout/'Taskfile.yml').write_text("""version: '3'
+tasks:
+  setup:github:
+    cmds: ['python3 audit.py apply']
+  setup:ruleset:
+    cmds: ['python3 audit.py apply']
+  audit:github:
+    interactive: true
+    cmds: ['python3 audit.py audit {{.CLI_ARGS}}']
+""")
+        self.git(checkout, 'add', '.')
+        self.git(checkout, 'commit', '-m', 'test: initial fixture')
+        head = self.git(checkout, 'rev-parse', 'HEAD')
+        repo = 'demo/'+name
+        self.targets[repo] = dict(head=head)
+        row = dict(repository=repo, tracking_issue=dict(repo=repo, number=2), state=state,
+                   pr=3 if state == 'merged' else None, head=head,
+                   reconcile=[dict(item=e['id'], probe='fail: original evidence', action='pending',
+                                   **{'class': e['class']}, **({'task': e['label']} if e['class'] == 'human-only' else {}))
+                              for e in entries])
+        self.data['repositories'].append(row)
+        self.parent['checkouts'][repo] = str(checkout)
+        (self.root/(name+'.json')).write_text('{}')
+        return row, checkout
+
+    def save(self):
+        for key, value in [('input', self.data), ('parent', self.parent), ('targets', self.targets)]:
+            (self.root/(key+'.json')).write_text(json.dumps(value))
+        entry = dict(id='RECONCILE-9', scope='release', approved_by='maintainer', approved_on='2026-12-04',
+                     ruling=json.dumps(dict(schema_version=1, key='reconcile_classes', answer=self.approved)))
+        (self.root/'decisions.json').write_text(json.dumps(dict(schema_version=1, fleet=[], releases={'v9.0.0': [entry]})))
+        for kind, ref in [('fleet', self.data['run']['epic']), *[('repository', r['tracking_issue']) for r in self.data['repositories']]]:
+            begin, end = report.markers(self.data['run'], kind)
+            self.issues.setdefault(f'{ref["repo"]}#{ref["number"]}', dict(number=ref['number'], title='Run',
+                state='OPEN', stateReason='', labels=[dict(name='epic')] if kind == 'fleet' else [],
+                milestone=None, parent=None, body=f'{begin}\nold\n{end}\n'))
+        self.issues['demo/fleet#10'] = dict(number=10, title='(HUMAN): Fleet follow-ups', state='OPEN', stateReason='',
+            labels=[dict(name='human'), dict(name='umbrella')], milestone=None,
+            parent=dict(url='https://github.com/demo/fleet/issues/1'),
+            body='Collector scope: demo/fleet#1\n\n## Acceptance criteria\n')
+        (self.root/'issues.json').write_text(json.dumps(self.issues))
+
+    def run_writer(self, expected=0, parent=True):
+        self.save()
+        args = [str(ASSETS/'reconcile-apply.sh'), '--input', str(self.root/'input.json'),
+                '--decisions', str(self.root/'decisions.json'), '--output', str(self.root/'output.json')]
+        if parent:
+            args += ['--parent-run', str(self.root/'parent.json'), '--run-id', 'fleet-9']
+        result = subprocess.run(args, cwd=self.root, env=self.env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, expected, result.stderr + result.stdout)
+        output = self.root/'output.json'
+        return json.loads(output.read_text()) if output.exists() else None
+
+    def events(self):
+        path = self.root/'events'
+        return path.read_text().splitlines() if path.exists() else []
+
+    def test_parent_identity_precedes_any_gh_call(self):
+        for mode in ('missing', 'lane', 'wrong-run', 'wrong-release', 'wrong-epic'):
+            with self.subTest(mode=mode):
+                parent = copy.deepcopy(self.parent)
+                if mode == 'lane':
+                    self.parent['role'] = 'lane'
+                elif mode == 'wrong-run':
+                    self.parent['run_id'] = 'another'
+                elif mode == 'wrong-release':
+                    self.parent['release'] = 'v1.0.0'
+                elif mode == 'wrong-epic':
+                    self.parent['epic'] = dict(repo='demo/fleet', number=9)
+                self.run_writer(2, parent=mode != 'missing')
+                self.assertFalse((self.root/'gh-calls').exists())
+                self.assertEqual(self.events(), [])
+                self.parent = parent
+
+    def test_catalog_and_class_refusals(self):
+        cases = [('approval', 'agent-apply', 'task setup:github', 'not pre-approved'),
+                 ('human', 'human-only', 'task setup:github', 'never writable'),
+                 ('unknown', 'unknown-when-unprivileged', 'task setup:github', 'never writable'),
+                 ('null', 'agent-apply-with-fleet-approval', None, 'write_task is null'),
+                 ('injection', 'agent-apply-with-fleet-approval', 'task setup:github; touch injected', 'without arguments')]
+        self.data['repositories'] = []
+        self.parent['checkouts'] = {}
+        self.approved = ['agent-apply-with-fleet-approval']
+        for name, cls, task, _ in cases:
+            self.add_repo(name, entries=[dict(id='settings', label='Settings', **{'class': cls}, write_task=task)])
+        output = self.run_writer()
+        for row, (_, _, _, reason) in zip(output['repositories'], cases):
+            self.assertIn(reason, row['reconcile'][0]['action'])
+        self.assertFalse(any(e.endswith(' apply') for e in self.events()))
+        self.assertFalse((self.root/'injected').exists())
+        issues = json.loads((self.root/'issues.json').read_text())
+        self.assertIn('follow-ups', issues['demo/fleet#10']['body'])
+        self.assertIn('original evidence', issues['demo/unknown#2']['body'])
+        self.assertIn('Restore probe access', issues['demo/unknown#2']['body'])
+
+    def test_write_is_proven_or_contradicted_and_failed_exit_is_not_applied(self):
+        for contradict, write_exit, expected, prefix in [(False, 0, 0, 'applied:'),
+                (True, 0, 1, 'failed:'), (False, 1, 1, 'failed:')]:
+            with self.subTest(contradict=contradict, write_exit=write_exit):
+                (self.root/'app.json').write_text(json.dumps(dict(contradict=contradict, write_exit=write_exit)))
+                output = self.run_writer(expected)
+                item = output['repositories'][0]['reconcile'][0]
+                self.assertTrue(item['action'].startswith(prefix), item)
+                self.assertTrue(item['probe'].startswith('fail:' if contradict else 'pass:'), item)
+                self.assertEqual(self.events()[-3:], ['app apply', 'app audit', 'app audit'])
+
+    def test_fleet_approval_class_uses_catalog_task(self):
+        self.data['repositories'] = []
+        self.parent['checkouts'] = {}
+        self.add_repo('rules', state='merged', entries=[dict(id='rules', label='Rules',
+                      **{'class': 'agent-apply-with-fleet-approval'}, write_task='task setup:ruleset')])
+        output = self.run_writer()
+        self.assertIn('applied: task setup:ruleset', output['repositories'][0]['reconcile'][0]['action'])
+
+    def test_unknown_only_gap_routes_with_probe_evidence(self):
+        self.data['repositories'] = []
+        self.parent['checkouts'] = {}
+        self.add_repo('access', entries=[dict(id='access', label='Check access',
+                      **{'class': 'unknown-when-unprivileged'}, write_task=None)])
+        self.data['repositories'][0]['reconcile'][0]['probe'] = 'unknown: token lacks permission'
+        self.run_writer()
+        issues = json.loads((self.root/'issues.json').read_text())
+        self.assertIn('1 follow-up', issues['demo/fleet#10']['body'])
+        self.assertIn('token lacks permission', issues['demo/access#2']['body'])
+        self.assertEqual(self.events(), ['access audit'])
+
+    def test_unavailable_same_item_reprobe_never_claims_applied(self):
+        (self.root/'app.json').write_text(json.dumps(dict(broken_probe=True)))
+        output = self.run_writer(1)
+        item = output['repositories'][0]['reconcile'][0]
+        self.assertTrue(item['action'].startswith('failed:'), item)
+        self.assertTrue(item['probe'].startswith('unknown:'), item)
+        self.assertEqual(self.events(), ['app apply', 'app audit', 'app audit'])
+
+    def test_repositories_run_in_series_and_pending_does_not_block(self):
+        for name, state in [('blocked', 'blocked'), ('closed', 'closed'), ('open', 'draft'), ('second', 'merged')]:
+            self.add_repo(name, state)
+        output = self.run_writer()
+        self.assertEqual(self.events(), ['app apply', 'app audit', 'app audit',
+                                         'second apply', 'second audit', 'second audit'])
+        for row in output['repositories'][1:4]:
+            self.assertTrue(row['reconcile'][0]['action'].startswith('pending:'))
+
+    def test_status_failures_are_reported_once(self):
+        for code in (2, 4):
+            with self.subTest(code=code):
+                (self.root/'app.json').write_text(json.dumps(dict(status_exit=code)))
+                before = len(self.events())
+                output = self.run_writer(1)
+                status = output['repositories'][0]['reconcile'][-1]
+                self.assertEqual(status['action'], 'failed')
+                self.assertIn(f'exited {code}', status['probe'])
+                self.assertEqual(self.events()[before:], ['app apply', 'app audit', 'app audit'])
+
+    def test_release_proof_refusals_and_other_repositories_progress(self):
+        for mode in ('wrong-release', 'dirty', 'stale-default', 'pr-open'):
+            with self.subTest(mode=mode):
+                name = mode
+                row, checkout = self.add_repo(name, 'merged' if mode == 'pr-open' else 'no-change',
+                                              release='v1.0.0' if mode == 'wrong-release' else 'v9.0.0')
+                if mode == 'dirty':
+                    (checkout/'dirty').touch()
+                elif mode == 'stale-default':
+                    self.targets['demo/'+name]['head'] = 'a'*40
+                elif mode == 'pr-open':
+                    self.targets['demo/'+name]['pr_state'] = 'OPEN'
+        output = self.run_writer()
+        self.assertEqual(self.events(), ['app apply', 'app audit', 'app audit'])
+        for row in output['repositories'][1:]:
+            self.assertTrue(row['reconcile'][0]['action'].startswith('pending:'), row)
+
+
+unittest.main()
+PY

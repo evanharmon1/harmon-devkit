@@ -1,0 +1,209 @@
+#!/usr/bin/env bash
+# Parent-only GitHub reconciliation; commands come from the proven target catalog.
+set -euo pipefail
+asset_dir="$(cd "$(dirname "$0")" && pwd)"
+exec python3 -B - "$asset_dir" "$@" <<'PY'
+import argparse
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+from urllib.parse import quote
+
+ASSETS = Path(sys.argv.pop(1))
+
+
+def module(name, filename):
+    spec = importlib.util.spec_from_file_location(name, ASSETS / filename)
+    value = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(value)
+    return value
+
+
+decisions = module('fleet_decisions', 'fleet-decisions.py')
+report = module('fleet_report', 'fleet-report.py')
+require = report.require
+
+
+def read_json(path):
+    return json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=decisions.unique_object)
+
+
+def parent_context(path, run_id, data):
+    context = read_json(path)
+    require(isinstance(context, dict), 'parent run identity must be an object')
+    require(context.get('role') == 'parent' and context.get('run_id') == run_id
+            and isinstance(run_id, str) and bool(run_id.strip()), 'parent run identity required')
+    require(context.get('release') == data['run']['release']
+            and report.reference(context.get('epic')) == report.reference(data['run']['epic']),
+            'parent run release/epic does not match report')
+    checkouts = context.get('checkouts')
+    require(isinstance(checkouts, dict) and set(checkouts) == {r['repository'] for r in data['repositories']},
+            'parent checkouts must name exactly the report repositories')
+    require(all(isinstance(p, str) and Path(p).is_absolute() for p in checkouts.values()),
+            'parent checkout paths must be absolute')
+    commit = context.get('template_commit')
+    require(commit is None or (isinstance(commit, str) and re.fullmatch(r'[0-9a-f]{40}', commit)),
+            'template_commit must be an immutable template SHA')
+    return context
+
+
+def command(args, checkout, environment=None):
+    return subprocess.run(args, cwd=checkout, env=environment, capture_output=True, text=True, check=False)
+
+
+def git(checkout, *args):
+    result = command(['git', '--no-replace-objects', *args], checkout)
+    require(result.returncode == 0, f'git {args[0]} failed: {result.stderr.strip()}')
+    return result.stdout.strip()
+
+
+def release_checkout(row, checkout, context, gh):
+    require(row['state'] in ('merged', 'no-change'), 'repository is pending merge or blocked/closed unmerged')
+    require(not (checkout / git(checkout, 'rev-parse', '--git-common-dir') / 'info/grafts').is_file(),
+            'grafted history cannot prove release')
+    remote = git(checkout, 'remote', 'get-url', 'origin')
+    remote = re.sub(r'\.git$', '', remote).rstrip('/')
+    require(remote.lower() in (f'https://github.com/{row["repository"]}'.lower(),
+                              f'git@github.com:{row["repository"]}'.lower()),
+            'origin does not match target repository')
+    live = gh.read('repo', 'view', row['repository'], '--json', 'nameWithOwner,defaultBranchRef')
+    require(live['nameWithOwner'].lower() == row['repository'].lower(), 'repository identity changed')
+    branch = live['defaultBranchRef']['name']
+    default_ref = gh.read('api', '--method', 'GET',
+                          f'repos/{row["repository"]}/git/ref/heads/{quote(branch, safe="")}')
+    head = git(checkout, 'rev-parse', 'HEAD')
+    require(git(checkout, 'branch', '--show-current') == branch
+            and head == default_ref['object']['sha'], 'checkout is not at the live default branch')
+    require(not git(checkout, 'status', '--porcelain'), 'default branch checkout is dirty')
+    answers = decisions.read_yaml(checkout / '.copier-answers.yml')
+    require(answers.get('_commit') in {context['release'], context.get('template_commit')} - {None},
+            'default branch _commit does not equal the selected release')
+    if row.get('pr') is None:
+        require(row['state'] == 'no-change', 'merged repository has no PR proof')
+    else:
+        pr = gh.read('pr', 'view', row['pr'], '--repo', row['repository'], '--json',
+                     'state,baseRefName,mergeCommit,url')
+        require(pr['url'].lower() == f'https://github.com/{row["repository"]}/pull/{row["pr"]}'.lower()
+                and pr['state'] == 'MERGED' and pr['baseRefName'] == branch,
+                'repository PR is not merged into its default branch')
+        merged = (pr.get('mergeCommit') or {}).get('oid', '')
+        require(re.fullmatch(r'[0-9a-f]{40}', merged)
+                and command(['git', '--no-replace-objects', 'merge-base', '--is-ancestor', merged, head],
+                            checkout).returncode == 0, 'merged PR is absent from default branch')
+
+
+def catalog(checkout):
+    data = read_json(checkout / 'checklist-classes.json')
+    require(data.get('schema_version') == 1 and isinstance(data.get('entries'), list), 'invalid catalog')
+    result = {}
+    for entry in data['entries']:
+        key = report.string(entry.get('id'), 'catalog id')
+        require(key not in result, 'duplicate catalog id')
+        result[key] = entry
+    return result
+
+
+def observe(checkout, item, environment):
+    result = command([str(ASSETS / 'reconcile-probe.sh'), str(checkout)], checkout, environment)
+    require(result.returncode == 0, 're-probe failed to run')
+    rows = json.loads(result.stdout)
+    require(isinstance(rows, list), 're-probe did not return rows')
+    matches = [r for r in rows if isinstance(r, dict) and r.get('item') == item]
+    require(len(matches) == 1, 're-probe did not return exactly the same item')
+    report.string(matches[0].get('probe'), 're-probe evidence')
+    return matches[0]
+
+
+def reconcile(row, checkout, context, approved, gh):
+    try:
+        release_checkout(row, checkout, context, gh)
+        entries = catalog(checkout)
+    except (report.ReportError, OSError, ValueError, KeyError, TypeError) as error:
+        for item in row.get('reconcile', []):
+            item['action'] = f'pending: {error}'
+        return False
+    failed = False
+    environment = os.environ | {'GH_REPO': row['repository'], 'GH_HOST': 'github.com'}
+    for item in row.get('reconcile', []):
+        entry = entries.get(item['item'])
+        if item['class'] == 'observation':
+            continue
+        if not entry or entry.get('class') != item['class']:
+            item['action'] = 'refused: item/class does not match target catalog'
+        elif item['class'] not in ('agent-apply', 'agent-apply-with-fleet-approval'):
+            item['action'] = f'refused: class {item["class"]} is never writable'
+        elif item['class'] not in approved:
+            item['action'] = f'refused: class {item["class"]} is not pre-approved for this release'
+        elif entry.get('write_task') is None:
+            item['action'] = 'refused: catalog write_task is null'
+        elif not isinstance(entry['write_task'], str) or not re.fullmatch(r'task [A-Za-z][A-Za-z0-9:_-]*', entry['write_task']):
+            item['action'] = 'refused: catalog write_task must name one task without arguments'
+        elif not item['probe'].startswith('fail:'):
+            item['action'] = 'none' if item['probe'].startswith('pass:') else 'refused: probe does not prove a failed item'
+        else:
+            task = entry['write_task'].split(' ')[1]
+            try:
+                result = subprocess.run(['task', '--exit-code', task], cwd=checkout, env=environment,
+                                        capture_output=True, text=True, check=False)
+                write_exit = result.returncode
+            except OSError:
+                write_exit = 127
+            # Re-probe even when the write reports failure: it may have partially applied.
+            try:
+                observed = observe(checkout, item['item'], environment)
+                require(observed.get('class') == item['class'], 're-probe class changed')
+                item['probe'] = observed['probe']
+                applied = write_exit == 0 and item['probe'].startswith('pass:')
+                item['action'] = f'{"applied" if applied else "failed"}: {entry["write_task"]}; exit {write_exit}; re-probed'
+            except (report.ReportError, OSError, ValueError, KeyError, TypeError) as error:
+                applied = False
+                item['probe'] = f'unknown: {error}'
+                item['action'] = f'failed: {entry["write_task"]}; exit {write_exit}; re-probe unavailable'
+            failed |= not applied
+    try:
+        status = subprocess.run(['task', '--exit-code', 'audit:github', '--', '--issue'], cwd=checkout,
+                                env=environment, capture_output=True, text=True, check=False).returncode
+    except OSError:
+        status = 127
+    row.setdefault('reconcile', []).append(dict(item='audit:github:status',
+        probe=f'{"pass" if status == 0 else "fail"}: status issue publication exited {status}',
+        action='applied' if status == 0 else 'failed', **{'class': 'observation'}))
+    return failed or status != 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Run release-approved writes from a parent-owned fleet run')
+    parser.add_argument('--parent-run', required=True, type=Path)
+    parser.add_argument('--run-id', required=True)
+    parser.add_argument('--input', required=True, type=Path)
+    parser.add_argument('--decisions', required=True, type=Path)
+    parser.add_argument('--output', required=True, type=Path)
+    args = parser.parse_args()
+    try:
+        data = report.validate(read_json(args.input))
+        context = parent_context(args.parent_run, args.run_id, data)
+        require(os.environ.get('GH_HOST', 'github.com') == 'github.com', 'only github.com is supported')
+        approved = decisions.ruling_by_key(decisions.load(args.decisions), context['release'], 'reconcile_classes')[1]
+        # The parent supplies trusted default-branch checkouts, never a lane's branch.
+        # One parent invocation processes repositories serially, including across owners.
+        gh = report.GitHub('gh')
+        failed = False
+        for row in sorted(data['repositories'], key=lambda r: r['repository'].lower()):
+            row['reconcile'] = [r for r in row.get('reconcile', []) if r['item'] != 'audit:github:status']
+            failed |= reconcile(row, Path(context['checkouts'][row['repository']]), context, approved, gh)
+        # Retain the observed effects even if report publication later refuses.
+        args.output.write_text(json.dumps(data, indent=2) + '\n', encoding='utf-8')
+        report.write(data, gh)
+        return 1 if failed else 0
+    except (report.ReportError, decisions.Invalid, OSError, ValueError, KeyError, TypeError,
+            subprocess.SubprocessError) as error:
+        print(f'reconcile-apply: {error}', file=sys.stderr)
+        return 2
+
+
+sys.exit(main())
+PY
