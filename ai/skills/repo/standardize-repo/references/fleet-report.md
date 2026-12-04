@@ -261,6 +261,12 @@ task or task with shell syntax/arguments is `refused: <reason>`. Only a single
 unknown-when-unprivileged classes never run a write task. Passing items need
 no write; manual/unknown observations do not authorize one.
 
+For `agent-apply-with-fleet-approval` only, the release's approved
+`reconcile_classes` ruling is the recorded human consent forwarded to the task
+as `task --exit-code NAME -- --yes`. Such tasks are expected to accept `--yes`;
+a task that rejects it fails and is recorded failed. `agent-apply` tasks receive
+no extra arguments.
+
 After every attempted task, including a failed task, the writer invokes
 `reconcile-probe.sh` and records the same item's new probe evidence. Only a
 zero task exit followed by a passing same-class probe records `applied`.
@@ -279,7 +285,8 @@ report path routes human-only gaps and unknown-when-unprivileged access gaps
 to the epic's collector with probe evidence on the tracking issue. Provision
 that collector lazily through track-work before invoking the writer. An unknown
 item keeps its class; an unknown outcome asks to restore probe access, while a
-fail or manual outcome retains the row's task or label. Runtime repository administration and issue-write
+fail or manual outcome asks `Verify <item>: <probe>`, using the fields every
+reconcile row carries. Runtime repository administration and issue-write
 permissions remain the parent's responsibility; missing access is reported.
 
 Exit 0 means the batch and report publication completed (including explicit

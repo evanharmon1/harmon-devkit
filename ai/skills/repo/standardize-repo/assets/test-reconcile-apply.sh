@@ -67,6 +67,9 @@ state = json.loads(statefile.read_text())
 with (root/'events').open('a') as log:
     log.write(repo+' '+sys.argv[1]+'\n')
 if sys.argv[1] == 'apply':
+    expected = ['--yes'] if state.get('require_yes') else []
+    if sys.argv[2:] != expected:
+        sys.exit(2)
     if not state.get('contradict'):
         state['result'] = 'pass'
         statefile.write_text(json.dumps(state))
@@ -124,9 +127,9 @@ class ReconcileApply(unittest.TestCase):
         (checkout/'Taskfile.yml').write_text("""version: '3'
 tasks:
   setup:github:
-    cmds: ['python3 audit.py apply']
+    cmds: ['python3 audit.py apply {{.CLI_ARGS}}']
   setup:ruleset:
-    cmds: ['python3 audit.py apply']
+    cmds: ['python3 audit.py apply {{.CLI_ARGS}}']
   audit:github:
     interactive: true
     cmds: ['python3 audit.py audit {{.CLI_ARGS}}']
@@ -214,7 +217,8 @@ tasks:
         issues = json.loads((self.root/'issues.json').read_text())
         self.assertIn('follow-ups', issues['demo/fleet#10']['body'])
         self.assertIn('original evidence', issues['demo/unknown#2']['body'])
-        self.assertIn('settings (item: settings; probe: fail: original evidence)', issues['demo/unknown#2']['body'])
+        self.assertIn('Verify settings: fail: original evidence (item: settings; probe: fail: original evidence)',
+                      issues['demo/unknown#2']['body'])
         self.assertNotIn('Restore probe access', issues['demo/unknown#2']['body'])
 
     def test_write_is_proven_or_contradicted_and_failed_exit_is_not_applied(self):
@@ -231,10 +235,21 @@ tasks:
     def test_fleet_approval_class_uses_catalog_task(self):
         self.data['repositories'] = []
         self.parent['checkouts'] = {}
-        self.add_repo('rules', state='merged', entries=[dict(id='rules', label='Rules',
+        _, checkout = self.add_repo('rules', state='merged', entries=[dict(id='rules', label='Rules',
                       **{'class': 'agent-apply-with-fleet-approval'}, write_task='task setup:ruleset')])
+        (self.root/'rules.json').write_text(json.dumps(dict(require_yes=True)))
+        denied = subprocess.run(['task', '--exit-code', 'setup:ruleset'], cwd=checkout,
+                                env=self.env, capture_output=True, text=True)
+        self.assertEqual(denied.returncode, 2, denied.stderr)
         output = self.run_writer()
         self.assertIn('applied: task setup:ruleset', output['repositories'][0]['reconcile'][0]['action'])
+        self.assertEqual(self.events()[-3:], ['rules apply', 'rules audit', 'rules audit'])
+
+        self.approved = ['agent-apply']
+        before = len(self.events())
+        output = self.run_writer()
+        self.assertIn('not pre-approved', output['repositories'][0]['reconcile'][0]['action'])
+        self.assertEqual(self.events()[before:], ['rules audit'])
 
     def test_unknown_only_gap_routes_with_probe_evidence(self):
         self.data['repositories'] = []
@@ -293,21 +308,40 @@ tasks:
     def test_malformed_middle_repository_preserves_snapshots_and_continues(self):
         _, broken = self.add_repo('broken')
         self.add_repo('last')
-        (broken/'.copier-answers.yml').write_text('_commit: [invalid YAML\n')
-        self.git(broken, 'add', '.copier-answers.yml')
-        self.git(broken, 'commit', '-m', 'test: malformed answers fixture')
-        self.targets['demo/broken']['head'] = self.git(broken, 'rev-parse', 'HEAD')
-        output = self.run_writer(1)
-        rows = output['repositories']
-        self.assertTrue(rows[0]['reconcile'][0]['action'].startswith('applied:'))
-        self.assertTrue(rows[1]['reconcile'][0]['action'].startswith('failed:'))
-        self.assertTrue(rows[2]['reconcile'][0]['action'].startswith('applied:'))
-        self.assertEqual(self.events(), ['app apply', 'app audit', 'app audit',
-                                         'last apply', 'last audit', 'last audit'])
-        snapshots = [json.loads(line) for line in (self.root/'snapshots').read_text().splitlines()]
-        self.assertEqual([item['repository'] for item in snapshots], ['demo/broken', 'demo/last'])
-        self.assertTrue(snapshots[0]['data']['repositories'][0]['reconcile'][0]['action'].startswith('applied:'))
-        self.assertTrue(snapshots[1]['data']['repositories'][1]['reconcile'][0]['action'].startswith('failed:'))
+        originals = {name: (broken/name).read_text() for name in ('checklist-classes.json', '.copier-answers.yml')}
+        cases = [('yaml-syntax', '.copier-answers.yml', '_commit: [invalid YAML\n', 'CalledProcessError'),
+                 ('catalog-list', 'checklist-classes.json', '[]', 'AttributeError'),
+                 ('catalog-entry', 'checklist-classes.json', '{"schema_version":1,"entries":[1]}', 'AttributeError'),
+                 ('yaml-list', '.copier-answers.yml', '- v9.0.0\n', 'AttributeError'),
+                 ('yaml-scalar', '.copier-answers.yml', 'v9.0.0\n', 'AttributeError')]
+        for name, filename, content, error_class in cases:
+            with self.subTest(case=name):
+                for path, original in originals.items():
+                    (broken/path).write_text(original)
+                (broken/filename).write_text(content)
+                self.git(broken, 'add', '.')
+                self.git(broken, 'commit', '-m', 'test: malformed '+name+' fixture')
+                self.targets['demo/broken']['head'] = self.git(broken, 'rev-parse', 'HEAD')
+                for path in ('snapshots', 'output.json'):
+                    (self.root/path).unlink(missing_ok=True)
+                before = len(self.events())
+                output = self.run_writer(1)
+                rows = output['repositories']
+                self.assertTrue(rows[0]['reconcile'][0]['action'].startswith('applied:'))
+                failure = rows[1]['reconcile'][0]['action']
+                self.assertTrue(failure.startswith(f'failed: {error_class}: '), failure)
+                if error_class == 'AttributeError':
+                    self.assertIn("has no attribute 'get'", failure)
+                self.assertTrue(rows[2]['reconcile'][0]['action'].startswith('applied:'))
+                self.assertEqual(self.events()[before:], ['app apply', 'app audit', 'app audit',
+                                                         'last apply', 'last audit', 'last audit'])
+                snapshots = [json.loads(line) for line in (self.root/'snapshots').read_text().splitlines()]
+                self.assertEqual([item['repository'] for item in snapshots], ['demo/broken', 'demo/last'])
+                self.assertTrue(snapshots[0]['data']['repositories'][0]['reconcile'][0]['action'].startswith('applied:'))
+                self.assertEqual(snapshots[1]['data']['repositories'][1]['reconcile'][0]['action'], failure)
+                issues = json.loads((self.root/'issues.json').read_text())
+                self.assertIn(f'failed: {error_class}:', issues['demo/broken#2']['body'])
+                self.assertIn('demo/broken', issues['demo/fleet#1']['body'])
 
     def test_release_proof_refusals_and_other_repositories_progress(self):
         for mode in ('wrong-release', 'dirty', 'stale-default', 'pr-open'):

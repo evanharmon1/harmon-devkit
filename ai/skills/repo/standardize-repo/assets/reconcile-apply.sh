@@ -148,8 +148,11 @@ def reconcile(row, checkout, context, approved, gh):
             item['action'] = 'none' if item['probe'].startswith('pass:') else 'refused: probe does not prove a failed item'
         else:
             task = entry['write_task'].split(' ')[1]
+            task_args = ['task', '--exit-code', task]
+            if item['class'] == 'agent-apply-with-fleet-approval':
+                task_args += ['--', '--yes']
             try:
-                result = subprocess.run(['task', '--exit-code', task], cwd=checkout, env=environment,
+                result = subprocess.run(task_args, cwd=checkout, env=environment,
                                         stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
                 write_exit = result.returncode
             except OSError:
@@ -204,13 +207,13 @@ def main():
             row['reconcile'] = [r for r in row.get('reconcile', []) if r['item'] != 'audit:github:status']
             try:
                 failed |= reconcile(row, Path(context['checkouts'][row['repository']]), context, approved, gh)
-            except (report.ReportError, decisions.Invalid, OSError, ValueError, KeyError, TypeError,
-                    subprocess.SubprocessError) as error:
+            except Exception as error:
+                reason = f'{type(error).__name__}: {error}'
                 if not row['reconcile']:
-                    row['reconcile'].append(dict(item='audit:github', probe=f'unknown: {error}',
+                    row['reconcile'].append(dict(item='audit:github', probe=f'unknown: {reason}',
                                                   action='failed', **{'class': 'observation'}))
                 for item in row['reconcile']:
-                    item['action'] = f'failed: {error}'
+                    item['action'] = f'failed: {reason}'
                 failed = True
             # Keep each repository's observed effects even if a later one fails.
             args.output.write_text(json.dumps(data, indent=2) + '\n', encoding='utf-8')

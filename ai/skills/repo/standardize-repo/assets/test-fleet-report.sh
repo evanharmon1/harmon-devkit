@@ -392,18 +392,16 @@ class FleetReportTests(unittest.TestCase):
     def test_unknown_class_followup_task_matches_probe_outcome(self):
         self.add_humans()
         baseline = copy.deepcopy(self.state)
-        for outcome, fields, expected in [
-            ('unknown', {'task': 'Enable alerts'}, 'Restore probe access for alerts'),
-            ('fail', {'task': 'Enable alerts', 'label': 'Review alerts'}, 'Enable alerts'),
-            ('manual', {'label': 'Verify alerts setup'}, 'Verify alerts setup'),
-            ('fail', {'label': 'Enable missing alerts'}, 'Enable missing alerts'),
-            ('manual', {'task': 'Finish alerts setup'}, 'Finish alerts setup'),
+        for outcome, expected in [
+            ('unknown', 'Restore probe access for alerts'),
+            ('fail', 'Verify alerts: fail: observed setting evidence'),
+            ('manual', 'Verify alerts: manual: observed setting evidence'),
         ]:
-            with self.subTest(outcome=outcome, fields=fields):
+            with self.subTest(outcome=outcome):
                 self.state = copy.deepcopy(baseline)
                 row = self.data['repositories'][0]
                 row['reconcile'] = [dict(item='alerts', probe=f'{outcome}: observed setting evidence',
-                    action='refused', **{'class': 'unknown-when-unprivileged'}, **fields)]
+                    action='none', **{'class': 'unknown-when-unprivileged'})]
                 self.save()
                 self.assertEqual(report.human_rows(row)[0]['task'], expected)
                 self.invoke()
