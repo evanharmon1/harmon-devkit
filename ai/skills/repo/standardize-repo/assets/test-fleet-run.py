@@ -849,6 +849,40 @@ console.log(JSON.stringify(await resolveSlateInput({repo:'fleet/home',issues:raw
             self.run.main()
         self.assertEqual(status.call_args.args[2], self.skills.resolve())
 
+    def test_status_only_reads_github_and_preserves_run_files(self):
+        self.publish()
+        plan, output = self.plan(), self.root / 'output'
+        (output / 'plan.json').write_text(json.dumps(plan))
+        store = self.state()
+        calls = []
+        def live(endpoint, method='GET', payload=None, pages=False):
+            calls.append((endpoint, method))
+            parts = endpoint.split('/')
+            return store['issues']['/'.join(parts[1:3])][parts[4]]
+        def scan(args, cwd=None, payload=None):
+            target = next(t for t in plan['targets'] if t['repo'] == args[-1])
+            number = 11 if target['repo'] == 'tools/kit' else 12
+            return json.dumps(dict(owner_type='User', classification_axes=dict(tier_values=['standard']),
+                                   open=[self.scan_row(target, number)]))
+        def files():
+            return {str(path.relative_to(output)): path.read_bytes() for path in output.rglob('*')
+                    if path.is_file() and path != output / 'handoff.json'}
+        policy = unittest.mock.Mock(stdout=json.dumps({'issue_tier': {'status': 'derived', 'tier': 'standard'}}))
+        before = files()
+        with unittest.mock.patch.object(self.run, 'api', side_effect=live), \
+             unittest.mock.patch.object(self.run, 'command', side_effect=scan), \
+             unittest.mock.patch.object(self.run, 'helper', return_value='helper'), \
+             unittest.mock.patch.object(self.run.subprocess, 'run', return_value=policy):
+            result = self.run.status(plan, output, self.skills)
+            handoff = (output / 'handoff.json').read_bytes()
+            self.run.status(plan, output, self.skills)
+        self.assertTrue(result['dispatch_ready'])
+        self.assertTrue(calls)
+        self.assertTrue(all(method == 'GET' for _, method in calls), calls)
+        self.assertEqual(before, files())
+        self.assertEqual(handoff, (output / 'handoff.json').read_bytes())
+        self.assertEqual(json.loads((output / 'handoff.json').read_text()), result)
+
     def test_status_requires_live_open_epic(self):
         self.publish()
         plan, output = self.plan(), self.root / 'output'
