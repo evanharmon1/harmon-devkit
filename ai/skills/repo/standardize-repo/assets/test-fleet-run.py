@@ -79,13 +79,15 @@ if a[:2] in (['issue','create'], ['issue','edit']):
  if a[1]=='create':
   n=s['next']; s['next']+=1; s['creates']+=1
   labels=[a[i+1] for i,x in enumerate(a) if x=='--label']
-  s['issues'].setdefault(repo,{})[str(n)]=dict(number=n,id=n+1000,body=body,title=title,state='open',labels=labels,user=dict(id=1),repository_url='https://api.github.com/repos/'+repo)
+  s['issues'].setdefault(repo,{})[str(n)]=dict(number=n,id=n+1000,body=body,title=title,state='open',labels=labels,user=dict(id=s.get('actor',1)),repository_url='https://api.github.com/repos/'+repo)
  else:
   n=int(a[2]); s['issues'][repo][str(n)].update(body=body,title=title)
  p.write_text(json.dumps(s)); print('https://github.com/'+(repo.title() if s.get('canonical_case') else repo)+'/issues/'+str(n)); sys.exit(0)
 method=value('--method'); endpoint=next(x for x in a if x.startswith('repos/') or x == 'user')
 if endpoint == 'user': print(json.dumps(dict(id=s.get('actor',1)))); sys.exit(0)
 parts=endpoint.split('/'); repo='/'.join(parts[1:3]); tail='/'.join(parts[3:]).split('?')[0]
+if repo in s.get('unavailable_repos',[]):
+ print('HTTP 404 repository unavailable',file=sys.stderr); sys.exit(1)
 def finish(value):
  p.write_text(json.dumps(s)); print(json.dumps(value)); sys.exit(0)
 if not tail: finish(dict(full_name=s.get('renames',{}).get(repo,repo)))
@@ -98,6 +100,9 @@ if tail=='issues' and method=='POST':
  issue=dict(number=n,id=n+1000,body=data['body'],title=data['title'],state='open',labels=data.get('labels',[]),user=dict(id=1),repository_url='https://api.github.com/repos/'+repo)
  s['issues'].setdefault(repo,{})[str(n)]=issue; s['creates']+=1; finish(issue)
 number=parts[4]; issue=s['issues'][repo][number]
+if s.get('fail_post_create_read') and method=='GET' and tail=='issues/'+number:
+ s['fail_post_create_read']=False; p.write_text(json.dumps(s))
+ print('HTTP 503 post-create read failed',file=sys.stderr); sys.exit(1)
 if tail.endswith('/sub_issues'):
  if method=='GET':
   s['link_reads']=s.get('link_reads',0)+1
@@ -269,6 +274,21 @@ if name=='triage-apply.sh':
         self.state(actor=2)
         self.publish()
         self.assertEqual(self.state()['creates'], 3)
+
+    def test_post_create_read_failure_preserves_author_for_other_operator(self):
+        self.state(fail_post_create_read=True)
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.publish()
+        journal = json.loads((self.root / 'output' / 'run-state.json').read_text())
+        self.assertEqual(journal['issues'][self.run.identity(self.plan())]['author_id'], 1)
+        self.state(actor=2)
+        self.publish()
+        self.assertEqual(self.state()['creates'], 3)
+        state = self.state()
+        state['issues']['fleet/home']['10']['user']['id'] = 3
+        self.store.write_text(json.dumps(state))
+        with self.assertRaisesRegex(ValueError, 'marker author'):
+            self.publish()
 
     def test_unsaved_forged_marker_is_not_adopted(self):
         self.publish()
@@ -514,6 +534,21 @@ if name=='triage-apply.sh':
         self.assertTrue(result['input']['kind'] == 'list'
                         and result['issues'] == ['orchard/web#12']
                         and self.state()['creates'] == 3)
+
+    def test_narrowed_plan_never_reads_excluded_unavailable_repository(self):
+        self.publish()
+        self.state(unavailable_repos=['tools/kit'])
+        for entry in self.decisions['releases']['v3']:
+            payload = json.loads(entry['ruling'])
+            if payload['key'] == 'scope':
+                payload['answer'] = {'kind': 'wave', 'wave': 4}
+                entry['ruling'] = json.dumps(payload)
+        self.log.write_text('')
+        result = self.publish()
+        self.assertEqual(result['issues'], ['orchard/web#12'])
+        self.assertEqual(self.state()['creates'], 3)
+        calls = [json.loads(line) for line in self.log.read_text().splitlines()]
+        self.assertFalse(any('repos/tools/kit' in arg for call in calls for arg in call), calls)
 
     def test_personal_authoring_no_duplicate_work_type(self):
         plan = self.plan()
@@ -851,6 +886,8 @@ console.log(JSON.stringify(await resolveSlateInput({repo:'fleet/home',issues:raw
                 result = self.run.status(plan, output, self.skills)
                 self.assertFalse(result['dispatch_ready'])
                 self.assertIn('Reopen orchard/web#12', result['details'][1]['recovery'])
+                self.assertIn('narrow the plan to exclude orchard/web then re-publish',
+                              result['details'][1]['recovery'])
                 source = (ASSETS / 'fleet-run.py').read_text()
                 old = "        issue_status = 'pending'"
                 self.assertEqual(source.count(old), 1)

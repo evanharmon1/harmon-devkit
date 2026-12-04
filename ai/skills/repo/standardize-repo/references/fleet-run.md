@@ -157,9 +157,10 @@ release, plus target repository for children. It excludes mutable titles, wave
 order and lifecycle state. All-state, all-page repository issue lists are matched locally
 by the whole line; the search API is never used. PR results are excluded;
 duplicate markers refuse. Closed matching issues are reused without reopening.
-The marker identity includes the inventory's repository name. If a saved or planned
+The marker identity includes the inventory's repository name. If a current plan's
 repository name redirects to a renamed repository, publication refuses and names
-the old and current names for reconciliation before retrying.
+the old and current names for reconciliation before retrying. Repositories excluded
+from a narrowed plan are not queried by the rename check.
 
 `run-state.json` journals pending creates, confirmed issue numbers and links.
 A successful create is saved before the next list read. On resumption, saved

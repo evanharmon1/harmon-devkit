@@ -296,9 +296,8 @@ def publish(plan, output, skills, approve_plan=None):
         require((key == expected_key or (key == identity(plan) and saved_repo == plan['fleet_repo']))
                 and ((type(saved.get('number')) is int and saved['number'] > 0)
                      or saved.get('pending') is True), 'invalid saved issue reservation')
-    # Check both saved and planned names: GitHub redirects old repository names.
-    for repo in {plan['fleet_repo'], *(t['repo'] for t in plan['targets']),
-                 *(s['repo'] for s in state['issues'].values())}:
+    # Check current plan names: GitHub redirects old repository names.
+    for repo in {plan['fleet_repo'], *(t['repo'] for t in plan['targets'])}:
         canonical = api(f'repos/{repo}').get('full_name', '')
         require(isinstance(canonical, str) and canonical.lower() == repo,
                 f'repository {repo} was renamed to {canonical}; reconcile the saved run before retrying')
@@ -345,7 +344,7 @@ def publish(plan, output, skills, approve_plan=None):
                                  flags=re.IGNORECASE),
                     'create response unverified; reconcile reservation before retry')
             number = int(url.rsplit('/', 1)[1])
-            state['issues'][key] = dict(repo=repo, number=number)
+            state['issues'][key] = dict(repo=repo, number=number, author_id=actor)
             save(state_file, state)
             issue = api(f'repos/{repo}/issues/{number}')
             require(key in (issue.get('body') or '').splitlines(), 'created issue marker missing')
