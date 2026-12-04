@@ -86,53 +86,86 @@ objects.issue.labels = objects.issue.labels.filter((label) => label.name !== 'pa
 record.outcome = 'abandoned'
 reconcileLabels(input, gh)
 assert.deepEqual(objects['21'].labels, [])
-// A terminal run clears its own deliveries, leaving other deliveries intact.
-for (const scenario of [
-  { name: 'open bound PR closes with its run', outcome: 'abandoned', ownState: 'OPEN', bound: true },
-  { name: 'open branch PR closes with its run', outcome: 'capped', ownState: 'OPEN', bound: false },
-  { name: 'closed owned PR preserves integrating sibling', outcome: 'abandoned', ownState: 'CLOSED', bound: true, sibling: true },
-  { name: 'parked sibling does not clear integrating sibling', outcome: 'capped', ownState: 'CLOSED', bound: true, sibling: true, ready: 'parked' },
-  { name: 'merge-ready sibling does not clear integrating sibling', outcome: 'capped', ownState: 'CLOSED', bound: true, sibling: true, ready: 'merge-ready' },
-  { name: 'ambiguous branch listing refuses before writes', outcome: 'abandoned', ownState: 'OPEN', bound: false, invalidOwnership: true },
-  { name: 'single handed-off delivery is unchanged', outcome: null, ownState: 'OPEN', bound: true, handedOff: true },
-  { name: 'single non-terminal delivery is unchanged', outcome: null, ownState: 'OPEN', bound: true },
-]) {
-  test(scenario.name, () => {
-    const integrating = [{ name: 'Stage:Integration' }, { name: 'fixing' }, { name: 'feature' }]
-    const targets = {
-      issue: { state: 'OPEN', labels: [{ name: 'stage:integration' }], closedByPullRequestsReferences: [21, ...(scenario.sibling ? [22] : []), ...(scenario.ready ? [25] : [])].map((number) => ({ number, repository: { owner: { login: 'example' }, name: 'repo' } })) },
-      21: { state: scenario.ownState, isCrossRepository: false, labels: [{ name: 'stage:integration' }] },
-      22: { state: 'OPEN', isCrossRepository: false, labels: structuredClone(integrating) },
-      25: { state: 'OPEN', isCrossRepository: false, labels: [{ name: scenario.ready }, { name: 'feature' }] },
+// State × object matrix: stopping a run never changes an unowned delivery.
+const lifecycleStates = [
+  { name: 'in progress', outcome: null, handedOff: false },
+  { name: 'handed off, promoted', outcome: 'ready-for-review', handedOff: true, promoted: true },
+  { name: 'handed off, outcome pending', outcome: null, handedOff: true },
+  { name: 'ended, abandoned', outcome: 'abandoned', handedOff: false },
+  { name: 'ended, capped', outcome: 'capped', handedOff: false },
+  { name: 'ended by close, escalated', outcome: 'escalated', handedOff: false },
+]
+const objectRows = ['OPEN', 'CLOSED', 'MERGED'].flatMap((ownState) =>
+  [false, true].flatMap((mixedCase) => [false, true].map((parked) => ({ ownState, mixedCase, parked }))))
+objectRows.push({ noPR: true, mixedCase: false }, { noPR: true, mixedCase: true }, { invalid: 'branch', ownState: 'OPEN' }, { invalid: 'listing', ownState: 'OPEN' })
+test('lifecycle state × object label matrix', async (t) => {
+  for (const lifecycle of lifecycleStates) {
+    for (const row of objectRows) {
+      const active = lifecycle.outcome === null && !lifecycle.handedOff
+      if (active && row.invalid) continue // fail-closed ownership is a stopping-run requirement
+      const title = `${lifecycle.name}; ${row.invalid ?? (row.noPR ? 'no PR' : `${row.ownState} bound + branch-only + siblings; parked=${row.parked}`)}; mixed=${!!row.mixedCase}`
+      await t.test(title, () => {
+        const marker = row.mixedCase ? 'Stage:Integration' : 'stage:integration'
+        const fixing = row.mixedCase ? 'Fixing' : 'fixing'
+        const verifying = row.mixedCase ? 'Verifying' : 'verifying'
+        const ready = lifecycle.promoted ? ['merge-ready'] : []
+        const labels = (values) => values.map((name) => ({ name }))
+        const targets = {
+          issue: { state: 'OPEN', labels: labels([marker, verifying, 'feature']), closedByPullRequestsReferences: (row.noPR ? [] : [23, ...(row.parked ? [24] : []), 25, 26, 27]).map((number) => ({ number, repository: { owner: { login: number === 27 ? 'foreign' : 'example' }, name: 'repo' } })) },
+          21: { state: row.ownState, isCrossRepository: false, labels: labels([marker, fixing, 'feature', ...ready]) },
+          22: { state: 'OPEN', isCrossRepository: false, labels: labels([marker, verifying, 'feature']) },
+          23: { state: 'OPEN', isCrossRepository: false, labels: labels([marker, fixing, 'feature']) },
+          24: { state: 'OPEN', isCrossRepository: false, labels: labels(['parked', 'feature']) },
+          25: { state: 'OPEN', isCrossRepository: false, labels: [] },
+          26: { state: 'OPEN', isCrossRepository: true, labels: labels([marker, fixing, 'feature']) },
+          27: { state: 'OPEN', isCrossRepository: false, labels: labels([marker, fixing, 'feature']) },
+        }
+        const initial = structuredClone(targets)
+        const lane = { ...input, branch: row.invalid === 'branch' ? undefined : input.branch, handedOff: lifecycle.handedOff,
+          record: { outcome: lifecycle.outcome, pr: row.noPR ? null : { number: 21, url: 'https://github.com/example/repo/pull/21' }, stage_transitions: [{ stage: 'integration' }] } }
+        let writes = 0
+        const mock = ([kind, command, number, ...args]) => {
+          if (command === 'list') return JSON.stringify(row.invalid === 'listing' ? [{ number: 22 }] : row.noPR ? [] : [{ number: 22, headRefName: input.branch, isCrossRepository: false }])
+          assert.notEqual(number, '27', 'foreign-repository PR must not be read or written')
+          const target = kind === 'issue' ? targets.issue : targets[number]
+          assert.ok(target, `unexpected target ${kind} ${number}`)
+          if (command === 'edit') {
+            writes++
+            assert.ok(number !== '26', 'cross-repository PR must not be changed')
+            if (!active && kind === 'pr') assert.ok(['21', '22'].includes(number), 'a stopped run must not write to any sibling')
+            const add = args.indexOf('--add-label'), remove = args.indexOf('--remove-label')
+            if (add !== -1) target.labels.push({ name: args[add + 1] })
+            if (remove !== -1) target.labels = target.labels.filter(({ name }) => name !== args[remove + 1])
+          }
+          return JSON.stringify(target)
+        }
+        if (row.invalid) {
+          assert.throws(() => reconcileLabels(lane, mock), /ownership/, 'ambiguous stopping-run ownership must refuse')
+          assert.equal(writes, 0)
+          assert.deepEqual(targets, initial)
+          return
+        }
+        // These active expectations are the round-base projection behavior:
+        // a parked delivery suppresses stages globally; closed bound PRs are skipped.
+        const expected = row.noPR ? { issue: active ? [marker, 'feature'] : ['feature'] } : {
+          issue: active && row.parked ? ['feature'] : [marker, 'feature'],
+          21: active && row.ownState !== 'OPEN' ? [marker, fixing, 'feature', ...ready] : [...(active && !row.parked ? [marker] : []), 'feature', ...ready],
+          22: [...(active && !row.parked ? [marker] : []), 'feature'],
+          23: active ? [...(!row.parked ? [marker] : []), 'feature'] : [marker, fixing, 'feature'],
+          ...(row.parked ? { 24: ['parked', 'feature'] } : {}),
+          25: active && !row.parked ? ['stage:integration'] : [],
+          26: [marker, fixing, 'feature'],
+          27: [marker, fixing, 'feature'],
+        }
+        for (let attempt = 0; attempt < 2; attempt++) {
+          reconcileLabels(lane, mock)
+          for (const [object, finalLabels] of Object.entries(expected)) assert.deepEqual(targets[object].labels, labels(finalLabels), `${title}: ${object}, attempt ${attempt + 1}`)
+          if (row.noPR) for (const object of ['21', '22', '23', '24', '25', '26', '27']) assert.deepEqual(targets[object], initial[object], 'a run with no PR touches only the issue')
+        }
+      })
     }
-    const lane = { ...input, handedOff: scenario.handedOff, record: { outcome: scenario.outcome, pr: scenario.bound ? { number: 21, url: 'https://github.com/example/repo/pull/21' } : null, stage_transitions: [{ stage: 'integration' }] } }
-    let writes = 0
-    const mock = ([kind, command, number, ...args]) => {
-      if (command === 'list' && scenario.invalidOwnership) return JSON.stringify([{ number: 21 }])
-      if (command === 'list') return JSON.stringify(scenario.bound ? [] : [{ number: 21, headRefName: input.branch, isCrossRepository: false }])
-      const target = kind === 'issue' ? targets.issue : targets[number]
-      if (command === 'edit') {
-        writes++
-        const add = args.indexOf('--add-label'), remove = args.indexOf('--remove-label')
-        if (add !== -1) target.labels.push({ name: args[add + 1] })
-        if (remove !== -1) target.labels = target.labels.filter(({ name }) => name !== args[remove + 1])
-      }
-      return JSON.stringify(target)
-    }
-    if (scenario.invalidOwnership) {
-      assert.throws(() => reconcileLabels(lane, mock), /ownership/, 'unknown ownership must refuse')
-      assert.equal(writes, 0)
-      return
-    }
-    reconcileLabels(lane, mock)
-    const active = scenario.outcome === null && !scenario.handedOff
-    assert.deepEqual(targets[21].labels, active ? [{ name: 'stage:integration' }] : [], 'owned delivery is cleared only for terminal or handed-off runs')
-    assert.deepEqual(targets.issue.labels, active || scenario.sibling ? [{ name: 'stage:integration' }] : [], 'issue marker reflects another integrating delivery')
-    if (scenario.sibling) assert.deepEqual(targets[22].labels, integrating, 'unowned integrating delivery is untouched, including activity and unrelated labels')
-    if (scenario.ready) assert.deepEqual(targets[25].labels, [{ name: scenario.ready }, { name: 'feature' }], 'unowned ready delivery is untouched')
-    reconcileLabels(lane, mock) // retries obey the same ownership boundary
-  })
-}
+  }
+})
 console.log('test-stage-labels: all cases passed')
 JS
 

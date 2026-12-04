@@ -39,7 +39,7 @@ export function reconcileLabels({ record, issue, branch, handedOff = false }, gi
   const match = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/issues\/([1-9][0-9]*)\/?$/.exec(issue.url)
   if (!match || Number(match[2]) !== Number(String(issue.number).split('#').at(-1))) throw new Error('invalid issue identity')
   const [, repo, number] = match
-  const terminal = record.outcome !== null && !handedOff
+  const terminal = record.outcome !== null || handedOff
   if (terminal && (typeof branch !== 'string' || !branch)) throw new Error('cannot establish delivery ownership without a branch')
   const json = (argv) => JSON.parse(github(argv))
   const snapshot = json(['issue', 'view', number, '--repo', repo, '--json', 'state,labels,closedByPullRequestsReferences'])
@@ -73,8 +73,8 @@ export function reconcileLabels({ record, issue, branch, handedOff = false }, gi
   })
   const projected = desiredLabels(record, handedOff)
   const wanted = (current) => {
-    // An ended run clears only its own deliveries. Other deliveries retain
-    // all their labels; an integrating sibling retains the issue marker.
+    // Ended and handed-off runs clear only their own deliveries. Other
+    // deliveries retain all labels; an integrating sibling retains the issue marker.
     if (terminal) {
       const integratingSibling = current.some(({ state, labels }, index) => index > 0 && !owned.has(Number(targets[index].number)) && state === 'OPEN' && labels.some((label) => label.toLowerCase() === 'stage:integration'))
       return current.map(({ labels }, index) => {
