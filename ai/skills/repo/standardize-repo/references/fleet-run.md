@@ -169,10 +169,11 @@ resolve any ambiguous reservation with live evidence before retrying. The state
 file grants no ownership and never overrides a conflicting live marker.
 Saved sub-issue links are the union of links read, so a child detached by hand after publish makes the next publish for that release refuse with "saved sub-issue link is not visible"; re-attach the child or start a new release run.
 
-At the start of the plan and publish phases, once the arguments parse, remove
+At the start of the plan, publish and status phases, once the arguments parse, remove
 `handoff.json`; write it only after the complete publish succeeds. A usage error leaves the previous file.
-A refused plan or failed publish after parsing leaves no handoff file. No further
-lifecycle state is maintained for that rule.
+A refused plan or failed publish after parsing leaves no handoff file. A
+successful publication records its plan digest in the existing run state;
+status refuses a different plan.
 
 Seed [the existing report marker pairs](fleet-report.md#marked-regions), using
 the returned epic number. The epic's marker-initialization edit is separately
@@ -186,13 +187,24 @@ handoff. Do not interpret a generic 422 or 403 as this capability refusal.
 
 ## Hand off to orchestrate
 
-`handoff.json` is informational only and always has `dispatch_ready: false`.
+The publish phase's `handoff.json` is informational and has `dispatch_ready: false`.
 It states: "classification is completed and verified by the operator's supervised steps; this tool does not verify it".
 It carries profile `standardize-repo`, an explicit list of only the approved
 tracking issue URLs, their repository-qualified issue identities and source
 wave membership. It never uses an epic as the slate selector: later children
 attached to the epic cannot enter the approved list. After the operator's
-supervised steps, the parent feeds that explicit list to the existing
+supervised steps, run `status` with the same arguments as `publish` (without
+`--approve-plan`). It checks the reviewed and published plan digest, reads each
+recorded issue and runs the canonical triage scan in each target checkout.
+It reports missing classification and only marks the explicit-list handoff
+ready when every target is complete. The operator must rerun status for current
+evidence; it makes no GitHub writes. If a recorded issue is closed, reopen that
+same issue and re-publish, or narrow the reviewed plan to exclude its repository
+and re-publish. Status refuses a changed plan until it is published.
+Status also requires the fleet epic to exist and be open.
+Status refuses a target labelled `human` or `umbrella` because dispatch would drop it.
+
+The parent feeds the ready explicit list to the existing
 `orchestrate/assets/slate-input.mjs`.
 The orchestrator resolves the named run profile and uses its existing locked
 `plan-revise.mjs genesis` flow to write the complete validated plan. It supplies
