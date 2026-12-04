@@ -496,6 +496,14 @@ a blocker on exit 3. Exit 2 refuses before posting; report other failures
 without blindly re-running. A failed trigger POST with no returned id leaves its
 intent marker set and cannot be refunded: a lost response may hide a successful
 POST. Reconcile it rather than releasing it. For a reservation whose marker is
+true and whose PR head has moved, run
+`"$helper" settle-reservation --state "$state" --note "uncertain POST after head change"`.
+This records the reservation as spent without refunding its charge or posting
+a trigger, and refuses while the reserved head remains current. Preserve the
+state: its spent history prevents another reservation for that old head. A
+failed or unreadable live head check is a blocker. After settlement, reserve
+the new head normally; settlement is not evidence that a review completed.
+For a reservation whose marker is
 false, wait 10 minutes before releasing: the reservation must
 be at least 10 minutes old by the local clock, and the scan must find no
 matching trigger from any author at or after `reserved_at` minus 10 minutes.

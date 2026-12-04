@@ -93,6 +93,7 @@ usage() {
     cat >&2 <<'EOF'
 Usage:
   check-codex-cloud-review.sh release --state FILE --note REASON
+  check-codex-cloud-review.sh settle-reservation --state FILE --note REASON
   check-codex-cloud-review.sh reserve --state FILE --repo OWNER/REPO --pr N --head SHA --attempt 1|2 [--finder SLUG]
                                      [--previous-head SHA] [--run-id ID]
                                      [--integration-cap N] [--integration-exempt-cap N] [--record DIR]
@@ -1000,7 +1001,10 @@ read_state() {
       (.pr | type == "number") and
       (.head | type == "string") and
       (.attempt == 1 or .attempt == 2) and
-      (.phase == "reserved" or .phase == "attached" or .phase == "released") and
+      (.phase == "reserved" or .phase == "attached" or .phase == "released" or .phase == "spent") and
+      (.spent_reservations == null or ((.spent_reservations | type == "array") and
+        (.spent_reservations | all(type == "object" and (.head | type == "string") and
+          (.attempt == 1 or .attempt == 2))))) and
       (.last_reviewed_verdict == null or .last_reviewed_verdict == "clean" or
         .last_reviewed_verdict == "findings") and
       (.carry == null or ((.carry | type == "object") and
@@ -2547,6 +2551,7 @@ reserve)
     gh_call_timeout_cap=
 
     superseded_reservations='[]'
+    spent_reservations='[]'
     previous_head_trigger_comment_id=null
     replaced_trigger_comment_id=
     carried_first_trigger_comment_id=
@@ -2565,8 +2570,11 @@ reserve)
             valid_uint "$previous_head_trigger_comment_id" || die "invalid previous-head trigger anchor"
         fi
         superseded_reservations=$(jq -c '.superseded_reservations // []' "$state_file")
+        spent_reservations=$(jq -c '.spent_reservations // []' "$state_file")
         [ "$old_repo" = "$repo" ] && [ "$old_pr" = "$pr" ] ||
             die "state belongs to a different PR"
+        jq -e --arg h "$head" 'all(.spent_reservations[]?; .head != $h)' "$state_file" >/dev/null ||
+            die "a reservation with an uncertain POST was already spent on this head"
         # Review round 3, P1 (confirmed): `check` refuses to resume state owned
         # by another run and tells the caller to reserve fresh — but every
         # guard below is written for state belonging to THIS run, so the same
@@ -2632,6 +2640,8 @@ reserve)
         # push or an operator clear the state.
         if [ "$foreign_run_state" = "1" ]; then
             :
+        elif [ "$old_phase" = "spent" ]; then
+            [ "$attempt" = "1" ] || die "a replacement reservation must begin at attempt 1"
         elif [ "$old_phase" = "released" ]; then
             [ "$attempt" = "1" ] || die "a released reservation must restart at attempt 1"
             if [ "$old_head" = "$head" ]; then
@@ -3075,6 +3085,7 @@ reserve)
         --argjson timeout_min "$payload_timeout_min" \
         --argjson settled "$carried_settled" \
         --argjson superseded_reservations "$superseded_reservations" \
+        --argjson spent_reservations "$spent_reservations" \
         --argjson finder "$finder_payload" \
         --argjson previous_head_trigger_comment_id "$previous_head_trigger_comment_id" \
         --argjson previous_trigger_comment_id "$payload_previous_trigger_comment_id" \
@@ -3100,6 +3111,7 @@ reserve)
           timeout_min:$timeout_min,
           settled:$settled,
           superseded_reservations:$superseded_reservations,
+          spent_reservations:$spent_reservations,
           finder:$finder,
           charge:$charge,
           charge_reason:$charge_reason,
@@ -3126,6 +3138,31 @@ reserve)
             die "cannot record this run's spend in $spend_file; the reservation stands but its spend is not durable — re-run the reservation"
         }
     fi
+    release_state_lock
+    printf '%s\n' "$payload"
+    ;;
+
+settle-reservation)
+    [ -n "$note" ] || die "settle-reservation requires --note with a recovery reason"
+    acquire_state_lock
+    read_state
+    jq -e '.phase == "reserved" and .trigger_comment_id == null and .post_intent == true' "$state_file" >/dev/null ||
+        die "only a reserved cycle with a recorded POST intent can be settled"
+    state_repo=$(jq -r '.repo' "$state_file")
+    state_pr=$(jq -r '.pr' "$state_file")
+    state_head=$(jq -r '.head' "$state_file")
+    valid_repo "$state_repo" && valid_uint "$state_pr" && valid_sha "$state_head" || die "invalid reservation identity"
+    asset_freshness_check "$state_pr" "$state_repo"
+    provider_status=0
+    live_head=$(provider_head "$state_pr" "$state_repo") || provider_status=$?
+    [ "$provider_status" -eq 0 ] && valid_sha "$live_head" || die "cannot confirm an open PR head"
+    [ "$live_head" != "$state_head" ] || die "the reserved head is still current"
+    payload=$(jq --arg reason "$note" --arg at "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" '
+        .spent_reservations = ((.spent_reservations // []) +
+          [{head:.head, attempt:.attempt, reserved_at:.reserved_at, settled_at:$at, reason:$reason}]) |
+        .phase = "spent"
+    ' "$state_file") || die "cannot prepare spent reservation"
+    write_state "$state_file" "$payload"
     release_state_lock
     printf '%s\n' "$payload"
     ;;

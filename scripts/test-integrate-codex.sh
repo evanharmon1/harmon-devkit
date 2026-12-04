@@ -2883,6 +2883,34 @@ if "$helper" release --state "$state" --note 'uncertain POST' >"${test_tmp}/inte
     fail 'release refunded a reservation with a POST intent'
 fi
 cmp "$state" "${test_tmp}/intent-before.json" || fail 'intent refusal changed state'
+
+echo "==> uncertain POST settlement keeps spend and refuses the old head"
+printf '%s\n' "$head_sha" >"${fixtures}/head"
+if "$helper" settle-reservation --state "$state" --note 'uncertain POST' >"${test_tmp}/settle-reservation.out" 2>&1; then
+    fail 'settled a reservation on the current head'
+fi
+cmp "$state" "${test_tmp}/intent-before.json" || fail 'same-head refusal changed state'
+printf '%s\n' "$new_live_head" >"${fixtures}/head"
+: >"$log"
+"$helper" settle-reservation --state "$state" --note 'uncertain POST' >"${test_tmp}/settle-reservation.out" || fail 'moved-head settlement failed'
+if grep -Eq -- '(^| )(-X|--method) POST( |$)' "$log"; then
+    fail 'settlement posted a trigger'
+fi
+jq -e --slurpfile before "${test_tmp}/intent-before.json" '
+    .phase == "spent" and .charged_cycles == $before[0].charged_cycles and
+    .exempt_cycles == $before[0].exempt_cycles and
+    .spent_reservations[-1].head == $before[0].head and
+    .spent_reservations[-1].attempt == $before[0].attempt
+' "$state" >/dev/null || fail 'settlement refunded or lost the reservation'
+"$helper" reserve --state "$state" --repo example/repo --pr 493 --head "$new_live_head" --attempt 1 >/dev/null || fail 'replacement after settlement failed'
+jq '.phase = "attached"' "$state" >"${state}.next"
+mv "${state}.next" "$state"
+printf '%s\n' "$head_sha" >"${fixtures}/head"
+if "$helper" reserve --state "$state" --repo example/repo --pr 493 --head "$head_sha" --attempt 1 >"${test_tmp}/settle-reservation.out" 2>&1; then
+    fail 'settled head was reserved again'
+fi
+cp "${test_tmp}/intent-before.json" "$state"
+printf '%s\n' "$new_live_head" >"${fixtures}/head"
 jq '.post_intent = false' "$state" >"${state}.next"
 mv "${state}.next" "$state"
 
