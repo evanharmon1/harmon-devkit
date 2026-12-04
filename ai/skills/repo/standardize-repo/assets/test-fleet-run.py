@@ -79,21 +79,23 @@ if a[:2] in (['issue','create'], ['issue','edit']):
  if a[1]=='create':
   n=s['next']; s['next']+=1; s['creates']+=1
   labels=[a[i+1] for i,x in enumerate(a) if x=='--label']
-  s['issues'].setdefault(repo,{})[str(n)]=dict(number=n,id=n+1000,body=body,title=title,state='open',labels=labels)
+  s['issues'].setdefault(repo,{})[str(n)]=dict(number=n,id=n+1000,body=body,title=title,state='open',labels=labels,user=dict(id=1),repository_url='https://api.github.com/repos/'+repo)
  else:
   n=int(a[2]); s['issues'][repo][str(n)].update(body=body,title=title)
  p.write_text(json.dumps(s)); print('https://github.com/'+(repo.title() if s.get('canonical_case') else repo)+'/issues/'+str(n)); sys.exit(0)
-method=value('--method'); endpoint=next(x for x in a if x.startswith('repos/'))
+method=value('--method'); endpoint=next(x for x in a if x.startswith('repos/') or x == 'user')
+if endpoint == 'user': print(json.dumps(dict(id=s.get('actor',1)))); sys.exit(0)
 parts=endpoint.split('/'); repo='/'.join(parts[1:3]); tail='/'.join(parts[3:]).split('?')[0]
 def finish(value):
  p.write_text(json.dumps(s)); print(json.dumps(value)); sys.exit(0)
+if not tail: finish(dict(full_name=s.get('renames',{}).get(repo,repo)))
 if tail=='issues' and method=='GET':
  rows=[] if s.get('lag') else list(s['issues'].get(repo, {}).values())
  if 'state=all' not in endpoint: rows=[i for i in rows if i['state']=='open']
  finish([rows[:1],rows[1:]] if '--paginate' in a else [rows[:1]])
 if tail=='issues' and method=='POST':
  data=json.load(sys.stdin); n=s['next']; s['next']+=1
- issue=dict(number=n,id=n+1000,body=data['body'],title=data['title'],state='open',labels=data.get('labels',[]))
+ issue=dict(number=n,id=n+1000,body=data['body'],title=data['title'],state='open',labels=data.get('labels',[]),user=dict(id=1),repository_url='https://api.github.com/repos/'+repo)
  s['issues'].setdefault(repo,{})[str(n)]=issue; s['creates']+=1; finish(issue)
 number=parts[4]; issue=s['issues'][repo][number]
 if tail.endswith('/sub_issues'):
@@ -240,6 +242,72 @@ if name=='triage-apply.sh':
         self.publish()
         self.publish()
         self.assertEqual((self.state()['creates'], self.state()['attaches']), (3, 2))
+
+    def test_reuse_rejects_forged_author_transfer_and_missing_epic_label(self):
+        for mutation, message in [('author', 'marker author'), ('transfer', 'transferred'),
+                                  ('label', 'restore the epic label')]:
+            with self.subTest(mutation=mutation):
+                self.publish()
+                state = self.state()
+                issue = state['issues']['fleet/home']['10']
+                original = copy.deepcopy(issue)
+                if mutation == 'author':
+                    issue['user']['id'] = 99
+                elif mutation == 'transfer':
+                    issue['repository_url'] = 'https://api.github.com/repos/other/repo'
+                else:
+                    issue['labels'].remove('epic')
+                self.store.write_text(json.dumps(state))
+                with self.assertRaisesRegex(ValueError, message):
+                    self.publish()
+                state = self.state()
+                state['issues']['fleet/home']['10'] = original
+                self.store.write_text(json.dumps(state))
+
+    def test_reuse_accepts_recorded_author_after_actor_change(self):
+        self.publish()
+        self.state(actor=2)
+        self.publish()
+        self.assertEqual(self.state()['creates'], 3)
+
+    def test_unsaved_forged_marker_is_not_adopted(self):
+        self.publish()
+        state = self.state()
+        state['issues']['fleet/home']['10']['user']['id'] = 99
+        self.store.write_text(json.dumps(state))
+        journal = self.root / 'output' / 'run-state.json'
+        saved = json.loads(journal.read_text())
+        del saved['issues'][self.run.identity(self.plan())]
+        journal.write_text(json.dumps(saved))
+        with self.assertRaisesRegex(ValueError, 'marker author'):
+            self.publish()
+        self.assertEqual(self.state()['creates'], 3)
+
+    def test_non_github_host_refused_before_calls(self):
+        os.environ['GH_HOST'] = 'enterprise.example'
+        with self.assertRaisesRegex(ValueError, 'GH_HOST'):
+            self.publish()
+        self.assertFalse(self.log.exists())
+
+    def test_renamed_saved_repository_refused_before_creation(self):
+        self.publish()
+        self.state(renames={'tools/kit': 'tools/renamed'})
+        with self.assertRaisesRegex(ValueError, 'tools/kit was renamed to tools/renamed'):
+            self.publish()
+        self.assertEqual(self.state()['creates'], 3)
+
+    def test_detached_child_names_recovery_in_same_run(self):
+        self.publish()
+        state = self.state()
+        state['links'] = [link for link in state['links'] if link['id'] != 1011]
+        self.store.write_text(json.dumps(state))
+        with self.assertRaisesRegex(ValueError, 're-attach the child to the epic and retry this run'):
+            self.publish()
+        state = self.state()
+        state['links'].append(dict(id=1011))
+        self.store.write_text(json.dumps(state))
+        self.publish()
+        self.assertEqual(self.state()['creates'], 3)
 
     def test_lagging_list_creates_no_duplicates(self):
         self.publish()
