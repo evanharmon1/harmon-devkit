@@ -100,7 +100,6 @@ storage.
 | Size | Retired: superseded by Effort (human tasks) and Complexity (every issue). |
 | `suggest:*` | Retired: the family suggestion, superseded by Tier; its namespace is removed from the agent registry. |
 | `tier:adaptive` | Retired 2026-10-01: no rung on the Tier scale. The label is removed and the issue resolves through its derived Tier. |
-| `needs-review` | An agent still owes review work on the issue's delivery PR (triggers, responses, fixes, adjudications); keeps the issue out of the agent queue. Removed when the agent owes none, including handoff to a human; a PR waiting on a human uses `merge-ready` or `parked`. Also clears when the PR ends (merged into any branch or closed unmerged) or the issue closes. Until the vendored `integrate` skill picks up harmon-devkit#1608, it still adds the label at handoff; leave it in place until the PR ends, as the Views section of [project-management.md](project-management.md#views) describes. |
 
 ### Retained lanes and Working capacity
 
@@ -122,5 +121,5 @@ rounds retain that stage. `fixing` means a recorded fix implement transition;
 `verifying` means a recorded verify transition. These activity labels are
 mutually exclusive. All seven mirror onto open same-repository delivery PRs
 and clear at passed handoff. They never coexist with `parked` or `merge-ready`.
-`stage:integration` coexists with `needs-review`, whose meaning is unchanged.
+`stage:integration` remains present during remediation and claim pull-back.
 See [Label lifecycle](dev-loop/label-lifecycle.md) for writers and recovery.

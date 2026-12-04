@@ -194,7 +194,9 @@ def check(files, table):
         if found[key] != count:
             errors.append(f'inventory site count mismatch: {key}: expected {count}, found {found[key]}')
     stage_labels = tuple('stage:' + stage for stage in ('implement', 'challenge', 'review', 'security', 'integration')) + ('fixing', 'verifying')
-    canonical_labels = ('claim:*', 'slated', 'parked', 'merge-ready', 'needs-review', 'blocked') + stage_labels
+    canonical_labels = ('claim:*', 'slated', 'parked', 'merge-ready', 'blocked') + stage_labels
+    if re.search(r'^\| `needs-review`\s*\|', table, re.M):
+        errors.append('retired needs-review transition row is forbidden')
     for name in canonical_labels:
         if not re.search(r'^\| `' + re.escape(name) + r'`', table, re.M):
             errors.append(f'missing transition row: {name}')
@@ -278,10 +280,10 @@ def check(files, table):
                 if (rinfo.get('managed') is not False
                         or rinfo.get('outside_asset') != 'dev-flow-support/assets/stage-labels.mjs'
                         or rinfo.get('object_scope') != 'issue_and_pr'
-                        or rinfo.get('add_events') != []
+                        or rinfo.get('add_events') != (['review-entry'] if lname == 'stage:integration' else [])
                         or rinfo.get('remove_events') != ['park', 'promote', 'close']
                         or rinfo.get('never_coexists_with') != trow['coexist']
-                        or trow['asset'] != '`dev-flow-support/assets/stage-labels.mjs` (projection; lifecycle cleanup: `park`, `promote`, `close`)'):
+                        or trow['asset'] != ('`dev-flow-support/assets/stage-labels.mjs` (projection; lifecycle cleanup: `park`, `promote`, `close`); `track-work/assets/lifecycle-labels.sh` (`review-entry`)' if lname == 'stage:integration' else '`dev-flow-support/assets/stage-labels.mjs` (projection; lifecycle cleanup: `park`, `promote`, `close`)')):
                     errors.append(f'{lname}: external stage projection rule or documentation drift')
                 continue
             if lname == 'slated':
@@ -340,7 +342,7 @@ def check(files, table):
             errors.append(f'{lifecycle_path}: missing event dispatch case arm')
         else:
             dispatched = {tok.strip() for tok in dispatch_match.group(1).split('|')}
-            if dispatched != all_rule_events:
+            if dispatched != all_rule_events | {'review-clear', 'review-entry'}:
                 errors.append(
                     f'{lifecycle_path}: event dispatch disagrees with transition rules: '
                     f'dispatch={sorted(dispatched)}, rules={sorted(all_rule_events)}'
@@ -355,7 +357,7 @@ def check(files, table):
     for required_delegate in (
         'claim_transaction_sh="$script_dir/../../claim/assets/claim-transaction.sh"',
         'release_claim_sh="$script_dir/release-claim.sh"',
-        'clear_needs_review_sh="$script_dir/clear-needs-review.sh"',
+        'clear_needs_review_sh="$script_dir/clear-stage-integration.sh"',
     ):
         if required_delegate not in lifecycle_source:
             errors.append(f'{lifecycle_path}: missing required delegation binding: {required_delegate}')
@@ -363,13 +365,10 @@ def check(files, table):
     # The dynamic helper write is paired only while both object callers and
     # the claim transaction's delegated cleanup remain present. Inventory the
     # delegation separately from label flags so an issue-only regression fails.
-    helper = files.get('track-work/assets/clear-needs-review.sh', '')
+    helper = files.get('track-work/assets/clear-stage-integration.sh', '')
     for kind in ('issue', 'pr'):
         if not re.search(r'^\s*clear_marker ' + kind + r' ', helper, re.M):
             errors.append(f'missing paired helper {kind} write')
-    delegation = '"$cleanup_dir/clear-needs-review.sh" --repo "$repo" --issue "$issue" --branch "$recorded_branch"'
-    if delegation not in files.get('claim/assets/claim-transaction.sh', '') or delegation not in table:
-        errors.append('missing inventoried claim paired cleanup')
     return errors, found
 
 
@@ -478,17 +477,13 @@ changed[path] += '\ncreate+=(--label "$label")\n'
 rejects('additional inventoried operand', changed, diagnostic='inventory site count mismatch')
 rejects('uppercase table vocabulary', files, table.replace('| `needs-triage` |', '| `Needs-Triage` |'))
 missing = dict(files)
-missing['track-work/assets/clear-needs-review.sh'] = ''
+missing['track-work/assets/clear-stage-integration.sh'] = ''
 rejects('stale inventory', missing)
 for kind in ('issue', 'pr'):
     changed = dict(files)
-    path = 'track-work/assets/clear-needs-review.sh'
+    path = 'track-work/assets/clear-stage-integration.sh'
     changed[path] = changed[path].replace(f'clear_marker {kind} ', f'retired_marker {kind} ')
     rejects(f'missing paired {kind} write', changed, diagnostic=f'missing paired helper {kind} write')
-changed = dict(files)
-path = 'claim/assets/claim-transaction.sh'
-changed[path] = changed[path].replace('"$cleanup_dir/clear-needs-review.sh"', '"$cleanup_dir/retired-helper.sh"')
-rejects('missing claim paired cleanup', changed, diagnostic='missing inventoried claim paired cleanup')
 
 # Table-to-asset conformance negative probes (#1951).
 rejects(
@@ -518,10 +513,10 @@ changed[lc_path] = changed[lc_path].replace('"unpromote"', '"demote"')
 rejects('asset remove event disagrees with table', changed, diagnostic='transition row merge-ready remove events disagree with asset')
 changed = dict(files)
 changed[lc_path] = changed[lc_path].replace(
-    '"never_coexists_with": ["parked", "merge-ready"]\n    },\n    "blocked"',
-    '"never_coexists_with": ["parked"]\n    },\n    "blocked"',
+    '"never_coexists_with": ["parked", "merge-ready"]\n    },\n    "stage:implement"',
+    '"never_coexists_with": ["parked"]\n    },\n    "stage:implement"',
 )
-rejects('never-coexist set disagrees with table', changed, diagnostic='transition row needs-review never-coexist set disagrees with asset')
+rejects('never-coexist set disagrees with table', changed, diagnostic='transition row blocked never-coexist set disagrees with asset')
 rejects(
     'slated missing outside boundary in table',
     files,
@@ -553,7 +548,7 @@ for path, target in (
     if target not in (root / path).read_text():
         sys.exit(f'{path} does not link the canonical table')
 queue = (root / 'docs/project-management.md').read_text().split('### The Agent queue\n', 1)[1].split('\n### ', 1)[0]
-for name in ('claim:*', 'parked', 'merge-ready', 'needs-review', 'blocked'):
+for name in ('claim:*', 'parked', 'merge-ready', 'stage:integration', 'blocked'):
     if f'`{name}`' not in queue:
         sys.exit(f'Agent queue omission: {name}')
 if 'Working is not a label.' not in table or '**or an open delivery PR**' not in table:

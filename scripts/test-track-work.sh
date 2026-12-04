@@ -5604,16 +5604,16 @@ grep -Fq -- '| `claim/assets/claim-transaction.sh` | `--add-label` | `"$model_la
     fail "the canonical table must preserve model-refinement ownership"
 grep -Fq -- 'Release removes only proven' "$label_table" ||
     fail "the canonical table must retain chain-owned release"
-grep -Fq -- '| `track-work/assets/clear-needs-review.sh` | `--remove-label` | `"$label"` | `needs-review` |' "$label_table" ||
+grep -Fq -- '| `track-work/assets/clear-stage-integration.sh` | `--remove-label` | `"$label"` | `stage:integration` |' "$label_table" ||
     fail "the canonical table must inventory paired review-marker removal"
 grep -Fq -- '| Label | Adding event | Removing event | Writer skill | GitHub object | Never coexists with | Asset |' "$label_table" ||
     fail "the canonical table must include the Asset column"
-grep -Fq -- '| `track-work/assets/lifecycle-labels.sh` | `--add-label` | `"$add_label"` | `parked`, `merge-ready`, `needs-review`, `blocked` |' "$label_table" ||
+grep -Fq -- '| `track-work/assets/lifecycle-labels.sh` | `--add-label` | `"$add_label"` | `parked`, `merge-ready`, `stage:integration`, `blocked` |' "$label_table" ||
     fail "the canonical table must inventory lifecycle-labels.sh add writes"
-grep -Fq -- '| `track-work/assets/lifecycle-labels.sh` | `--remove-label` | `"$remove_label"` | `parked`, `merge-ready`, `needs-review`, `blocked`, `stage:implement`, `stage:challenge`, `stage:review`, `stage:security`, `stage:integration`, `fixing`, `verifying` |' "$label_table" ||
+grep -Fq -- '| `track-work/assets/lifecycle-labels.sh` | `--remove-label` | `"$remove_label"` | `parked`, `merge-ready`, `blocked`, `stage:implement`, `stage:challenge`, `stage:review`, `stage:security`, `stage:integration`, `fixing`, `verifying` |' "$label_table" ||
     fail "the canonical table must inventory lifecycle-labels.sh remove writes"
-grep -Fq -- '"$cleanup_dir/clear-needs-review.sh" --repo "$repo" --issue "$issue" --branch "$recorded_branch"' "$label_table" ||
-    fail "the canonical table must inventory approved claim pull-back delegation"
+grep -Fq -- 'a claimed draft in integration is normal' "$label_table" ||
+    fail "the canonical table must describe stage retention during pull-back"
 
 echo "==> wrap documents the attributable partial-delivery outcome"
 partial_contract="$tmp/wrap-partial-contract.md"

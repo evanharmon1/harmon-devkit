@@ -3,7 +3,7 @@
     "30": {
       "number": 30,
       "state": "OPEN",
-      "labels": [{"name": "slated"}, {"name": "claim:claude"}, {"name": "needs-review"}],
+      "labels": [{"name": "slated"}, {"name": "claim:claude"}, {"name": "stage:integration"}],
       "assignees": [{"login": "evanharmon1"}],
       "closedByPullRequestsReferences": [
         {"number": 301, "repository": {"owner": {"login": "evanharmon1"}, "name": "harmon-devkit"}},

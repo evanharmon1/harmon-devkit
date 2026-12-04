@@ -6687,7 +6687,7 @@ printf '%s\n' "$asset_base_sha" >"${fixtures}/asset-base"
     mkdir -p "$promote_fixture/repo/skills/orchestrate/assets" "$promote_fixture/repo/skills/track-work/assets"
     cp "$repo_root/ai/skills/universal/orchestrate/assets/dev-flow-monitor.sh" "$promote_fixture/repo/skills/orchestrate/assets/"
     cp "$repo_root/ai/skills/universal/track-work/assets/lifecycle-labels.sh" \
-        "$repo_root/ai/skills/universal/track-work/assets/clear-needs-review.sh" \
+        "$repo_root/ai/skills/universal/track-work/assets/clear-stage-integration.sh" \
         "$repo_root/ai/skills/universal/track-work/assets/release-claim.sh" \
         "$promote_fixture/repo/skills/track-work/assets/"
     chmod +x "$promote_fixture/repo/skills/track-work/assets/"*.sh
@@ -6763,7 +6763,7 @@ esac
 case "$1 $2" in
 'label list')
     [ "$PROMOTE_CASE" != hang-precheck ] || exec /bin/sleep 120
-    printf '[{"name":"merge-ready"},{"name":"parked"},{"name":"needs-review"},{"name":"claim:claude"}]\n'
+    printf '[{"name":"merge-ready"},{"name":"parked"},{"name":"stage:integration"},{"name":"claim:claude"}]\n'
     exit 0 ;;
 'issue view')
     jq -c '.issue' "$PROMOTE_LABELS"
@@ -7181,9 +7181,9 @@ JS
     ! grep -q '^pr ready --undo ' "$PROMOTE_LOG" || fail 'real ended run attempted undo'
 
     # #1952 AC2 / Ruling (3): promote.sh refuses (exit 16, before gh pr ready) when claim:*
-    # or needs-review remains on the issue, the delivery PR, or a sibling delivery PR.
+    # remains on the issue, the delivery PR, or a sibling delivery PR. Integration stage is allowed.
     # Also verify promote.sh fires unpromote when the gate fails on red CI or late review.
-    for blocker_case in issue-claim pr-claim sibling-claim issue-needs-review pr-needs-review; do
+    for blocker_case in issue-claim pr-claim sibling-claim issue-stage pr-stage; do
         printf 'draft\n' >"$PROMOTE_STATE"
         rm -f "$PROMOTE_STATE.count"
         : >"$PROMOTE_LOG"
@@ -7204,14 +7204,14 @@ JSON
 {"issue":{"state":"OPEN","labels":[],"assignees":[],"closedByPullRequestsReferences":[]},"prs":{"493":{"number":493,"state":"OPEN","isDraft":true,"isCrossRepository":false,"headRefName":"493-l","labels":[]},"494":{"number":494,"state":"OPEN","isDraft":true,"isCrossRepository":false,"headRefName":"493-l","labels":[{"name":"claim:claude"}]}}}
 JSON
             ;;
-        issue-needs-review)
+        issue-stage)
             cat >"$PROMOTE_LABELS" <<'JSON'
-{"issue":{"state":"OPEN","labels":[{"name":"needs-review"}],"assignees":[],"closedByPullRequestsReferences":[]},"prs":{"493":{"number":493,"state":"OPEN","isDraft":true,"isCrossRepository":false,"headRefName":"493-l","labels":[]}}}
+{"issue":{"state":"OPEN","labels":[{"name":"stage:integration"}],"assignees":[],"closedByPullRequestsReferences":[]},"prs":{"493":{"number":493,"state":"OPEN","isDraft":true,"isCrossRepository":false,"headRefName":"493-l","labels":[]}}}
 JSON
             ;;
-        pr-needs-review)
+        pr-stage)
             cat >"$PROMOTE_LABELS" <<'JSON'
-{"issue":{"state":"OPEN","labels":[],"assignees":[],"closedByPullRequestsReferences":[]},"prs":{"493":{"number":493,"state":"OPEN","isDraft":true,"isCrossRepository":false,"headRefName":"493-l","labels":[{"name":"needs-review"}]}}}
+{"issue":{"state":"OPEN","labels":[],"assignees":[],"closedByPullRequestsReferences":[]},"prs":{"493":{"number":493,"state":"OPEN","isDraft":true,"isCrossRepository":false,"headRefName":"493-l","labels":[{"name":"stage:integration"}]}}}
 JSON
             ;;
         esac
@@ -7222,8 +7222,12 @@ JSON
         b_out="$("$promote_assets/promote.sh" --repo example/repo --pr 493 --head "$PROMOTE_HEAD" \
             --record "$PROMOTE_RECORD" --integration-cap 1 --remediation-cap 1 --codex-recheck checker.json \
             --slate s-promote --session alice --owner-token "$token" --run-id run-promote 2>&1)" || b_rc=$?
-        [ "$b_rc" -eq 16 ] || fail "promote.sh ($blocker_case) must exit 16 (got $b_rc): $b_out"
-        ! grep -q '^pr ready ' "$PROMOTE_LOG" || fail "promote.sh ($blocker_case) must not call gh pr ready"
+        if [[ "$blocker_case" = *-stage ]]; then
+            [ "$b_rc" -eq 0 ] || fail "integration stage must not block promotion: $b_out"
+        else
+            [ "$b_rc" -eq 16 ] || fail "promote.sh ($blocker_case) must exit 16 (got $b_rc): $b_out"
+            ! grep -q '^pr ready ' "$PROMOTE_LOG" || fail "promote.sh ($blocker_case) must not call gh pr ready"
+        fi
     done
 
     for gate_fail in checks-failing changes-requested; do

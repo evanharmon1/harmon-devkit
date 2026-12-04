@@ -156,113 +156,48 @@ expect_status() {
     fi
 }
 
-# Keep this contract block self-contained: other lanes own unrelated skill pins.
-expect_ok "needs-review means agent-owed work and paired handoff excludes queued delivery" \
+# Option B: the recorded integration stage survives remediation and pull-back.
+expect_ok "integration stage and terminal cleanup contract" \
     python3 - "$repo" <<'PYCONTRACT'
 from pathlib import Path
 import sys
 
 root = Path(sys.argv[1])
-canonical = "`needs-review` means an agent still owes review work on the delivery PR (review triggers, responses, fixes, adjudications)."
-paths = [
-    "docs/glossary.md",
-    "docs/decisions/2026-10-23-pr-lifecycle-handoff-check-and-merge-queue.md",
-    "ai/skills/universal/claim/SKILL.md",
-    "ai/skills/universal/track-work/references/claim-lifecycle.md",
-    "ai/skills/universal/integrate/SKILL.md",
-]
-for path in paths:
-    text = " ".join((root / path).read_text().split())
-    assert "label-lifecycle.md" in text, f"{path}: canonical table link missing"
-    assert "awaiting human review" not in text, f"{path}: retired meaning survives"
-    assert "(agent or human)" not in text, f"{path}: mixed review meaning survives"
-
-table = (root / "docs/dev-loop/label-lifecycle.md").read_text()
-assert canonical in " ".join(table.split()), "canonical needs-review meaning drifted"
-integrate = (root / paths[-1]).read_text()
-entry = integrate.split("## 2. Watch", 1)[1].split("- Start every", 1)[0]
-assert '"$skill_dir/../track-work/assets/lifecycle-labels.sh" review-entry' in entry
-assert '--repo "$repo" --issue <n> --pr <pr>' in entry
-assert "--add-label needs-review" not in entry
-assert "remove `merge-ready` and `parked`" in entry
-assert "verify both afterwards" in entry
-ready = integrate.split("## 6. Stop conditions", 1)[1]
-invariant_position = ready.index("**Review-marker invariant (before check).**")
-check_position = ready.index('"${CLAUDE_SKILL_DIR}"/assets/readiness-gate.sh check')
-assert invariant_position < check_position, "cleanup must precede the first readiness check command"
-cleanup = ready[invariant_position:check_position]
-assert '--issue <n> --pr <pr>' in cleanup
-assert 'If the helper prints `NEEDS-REVIEW-RETAINED`, report "issue marker retained (another discoverable delivery still owes review)"; never report "cleared on issue and PR" for that outcome.' in ' '.join(cleanup.split())
-assert "these preconditions in order: review-marker cleanup, then the implementer-record re-check below." in " ".join(cleanup.split())
-assert "Before `assets/promote.sh` and the gate check it runs" in " ".join(cleanup.split())
-assert "If pull-back cleanup prints `NEEDS-REVIEW-RETAINED`, treat it as a failure, report it on stderr, leave the PR draft and do not resume fixes, as `/claim` does." in " ".join(table.split())
-assert "`needs-review` never coexists with `merge-ready`/`parked` on the same object, and the issue marker may be retained while another discoverable delivery still owes review." in " ".join(cleanup.split())
-assert "failed or unverified clear leaves the PR DRAFT with a blocker report" in " ".join(cleanup.split())
-assert "--add-label needs-review" not in ready
-assert "Release the chain-owned `claim:*` labels at handoff-check pass" in ready
-for text, outcome in [(entry, "added"), (cleanup, "removed")]:
-    normalized = " ".join(text.split())
-    assert f"needs-review not {outcome}:" in normalized
-    assert "label-less claim" in normalized and "`n/a`" in normalized
-    assert "missing or unverifiable label" in normalized
-    assert "stage CONTINUES" in normalized
-    assert "provisioned label" in normalized
-    assert "reconciled and reported" in normalized or "reconcile and report" in normalized
-    assert "never claim paired success" in normalized or "never paired success" in normalized
-assert "missing track-work" in cleanup and "sibling skill" in cleanup
-
-lifecycle = " ".join((root / paths[-2]).read_text().split())
-# This is the devkit-owned prose eligibility contract, not a second queue engine.
-# Pin its no-marker handed-off case explicitly; the template owns the live view.
-assert "Every issue with an open delivery PR is excluded from the Agent queue, including a handed-off issue with no `needs-review` and no `claim:*` labels." in lifecycle
-assert "Issue close or delivery PR end" in table
-retention = "The issue marker is retained only while a discoverable open same-repository delivery PR still carries needs-review."
-for path in ["docs/dev-loop/label-lifecycle.md", "ai/skills/universal/track-work/SKILL.md"]:
-    text = " ".join((root / path).read_text().split())
-    assert retention in text, f"{path}: discoverable sibling retention contract drifted"
-    assert "A Refs PR on another branch is not discoverable." in text
-    assert "NEEDS-REVIEW-RETAINED" in text
-
+table = " ".join((root / "docs/dev-loop/label-lifecycle.md").read_text().split())
+claim = " ".join((root / "ai/skills/universal/claim/SKILL.md").read_text().split())
+track = " ".join((root / "ai/skills/universal/track-work/SKILL.md").read_text().split())
+integrate = " ".join((root / "ai/skills/universal/integrate/SKILL.md").read_text().split())
+lifecycle = " ".join((root / "ai/skills/universal/track-work/references/claim-lifecycle.md").read_text().split())
+assert "a claimed draft in integration is normal" in table
+assert "Review-clear and fix-round do not remove it" in table
+assert "STAGE-INTEGRATION-RETAINED" in table and "open same-repository sibling" in table
+assert "remains present during fix rounds and pull-back" in claim
+assert "clear-stage-integration.sh" in track and "terminal cleanup" in track
+assert "stage:integration" in integrate and "Handoff clears stage labels" in integrate
+assert "remains through fix rounds and pull-back" in lifecycle
+assert "Every issue with an open delivery PR is excluded from the Agent queue" in lifecycle
 PYCONTRACT
 
-expect_ok "planning review holds respect lane ownership and pull-back preserves claims" \
+expect_ok "planning integration labels respect lane ownership" \
     python3 - "$repo" <<'PYPLANREVIEW'
 from pathlib import Path
 import sys
 
 root = Path(sys.argv[1])
 orchestrate = (root / "ai/skills/universal/orchestrate/SKILL.md").read_text()
-planning = orchestrate.split("2. **Re-verify.**", 1)[1].split("3. **Overlap.**", 1)[0]
-planning = " ".join(planning.split())
-assert "Exclude a `needs-review` issue only when it is open and has no lane in the current plan." in planning
-assert "A lane this run promoted stays in the plan as awaiting merge, and its dependents stay blocked until step 7 releases them." in planning
-assert "A closed issue is recorded `done` whatever its marker says; evaluate closed state before the `needs-review` exclusion." in planning
-assert "Exclude its blocked dependents from dispatch too; retain the exclusion reason so they can be reconsidered after the precondition clears." in planning
-assert "label-lifecycle.md" in planning and "glossary.md" in planning
+planning = " ".join(orchestrate.split("2. **Re-verify.**", 1)[1].split("3. **Overlap.**", 1)[0].split())
 recompute = " ".join(orchestrate.split("7. **Recompute after every external merge.**", 1)[1].split("### Wave release", 1)[0].split())
-assert "Apply step 2's `needs-review` exclusion on every step 7 recompute" in recompute
-assert "exclude only open issues without a lane in this plan" in recompute
-assert "retain this run's promoted lanes as awaiting merge with dependents blocked until their merge is verified" in recompute
-assert "record closed issues as `done` regardless of markers before releasing newly unblocked dependents" in recompute
 for text in (planning, recompute):
-    assert "Exclude a `needs-review` issue only when it is open and has no lane in the current plan." in text
-    assert "A lane this run promoted stays in the plan as awaiting merge, and its dependents stay blocked until step 7 releases them." in text
-    assert 'Current-plan ownership includes `verdict: "handed-off"` issues with a bound PR in `plan.issues` or `merge_queue`, whether parked or promoted, even after their `plan.lanes` entry releases its Working slot at handoff.' in text
-    assert 'Neither parked nor promoted handoffs owned by this plan are excluded when `needs-review` is present; both stay awaiting merge with dependents blocked until step 7 verifies the merge and releases them.' in text
-integrate = (root / "ai/skills/universal/integrate/SKILL.md").read_text()
-entry = " ".join(integrate.split("For claim-owned fix rounds,", 1)[1].split("Before the readiness check", 1)[0].split())
-assert "restores and verifies the exact chain-owned claim labels before removing either review marker" in entry
-assert "failed or unverified pull-back stops fixes with the marker-state blocker report required by §6" in entry
-pullback = " ".join(integrate.split("pull-back procedure before resuming fix rounds:", 1)[1].split("Then stop.", 1)[0].split())
-lifecycle = (root / "ai/skills/universal/track-work/references/claim-lifecycle.md").read_text()
-lifecycle = " ".join(lifecycle.split("## Review marker: `needs-review`", 1)[1].split("## The claim-record contract", 1)[0].split())
-for text in (pullback, lifecycle):
-    assert "restore and verify the exact chain-owned claim labels before removing `needs-review` from issue or PR" in text
-    assert "existing claim machinery and paired cleanup helper" in text
-    assert "NEEDS-REVIEW-RETAINED" in text
-    assert "leave the PR draft" in text and "stop fixes" in text
-    assert "persist a blocker report naming the verified claim labels and `needs-review` state on the issue and delivery PR" in text
-    assert "unreadable state unknown" in text or "unreadable state is unknown" in text
+    assert "stage:integration" in text
+    assert "Exclude a `stage:integration` issue only when it is open and has no lane in the current plan." in text
+    assert "A lane this run promoted stays in the plan as awaiting merge" in text
+    assert "label-lifecycle.md" in text or "step 2" in text
+    assert 'Current-plan ownership includes `verdict: "handed-off"`' in text
+    assert 'Neither parked nor promoted handoffs owned by this plan' in text
+assert "record closed issues as `done` regardless of markers" in recompute
+assert "retain this run's promoted lanes as awaiting merge" in recompute
+assert "Exclude its blocked dependents from dispatch too" in planning
+assert "A closed issue is recorded `done` whatever its marker says" in planning
 PYPLANREVIEW
 
 echo "==> portable skill layout"
@@ -471,7 +406,7 @@ for requirement in (
     "Before every maintainer-facing message calling a PR merge-ready, run a fresh handoff check in the same turn",
     "For a failure in a file the PR does not touch, permit one recorded re-run",
     "On the second sighting, file and fix the flake; never re-run it again",
-    "Coordinate `claim:*`, `needs-review`, `parked`, `blocked`, and `merge-ready`",
+    "Coordinate `claim:*`, `stage:integration`, `parked`, `blocked`, and `merge-ready`",
     "confirm `parked` and `merge-ready` are provisioned",
     "AGENTS.md#merge-queue-and-ownership",
     "AGENTS.md#handoff-check",
@@ -10459,7 +10394,7 @@ expect_ok "target release skills pin minimum (#1533)" \
 expect_ok "fleet decisions schema, scoped citations, and lane brief contract (#1537)" \
     python3 "$STANDARDIZE_ASSETS/test-fleet-decisions.py"
 
-# #1722: pin documentation and shared guard wiring, outside needs-review pins.
+# #1722: pin documentation and shared guard wiring, outside stage-label pins.
 expect_ok "orchestrate: requires default-tip tools and explains fetch (#1722)" \
     grep -Eq 'git fetch.*alone does not sync the tools' "$ORCH_MD"
 expect_ok "retro: discloses source-tree pin and default pin warning (#1722)" \

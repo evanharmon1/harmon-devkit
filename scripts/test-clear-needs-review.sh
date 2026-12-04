@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-script="$PWD/ai/skills/universal/track-work/assets/clear-needs-review.sh"
+script="$PWD/ai/skills/universal/track-work/assets/clear-stage-integration.sh"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
@@ -12,6 +12,25 @@ fail() {
     echo "TEST FAIL: $*" >&2
     exit 1
 }
+
+# Legacy consumers must invoke exactly the new helper, preserving argv and IO.
+legacy="$PWD/ai/skills/universal/track-work/assets/clear-needs-review.sh"
+[ -x "$legacy" ] || fail "legacy cleanup forwarding entry point is missing"
+mkdir -p "$tmp/compat"
+cp "$legacy" "$tmp/compat/clear-needs-review.sh"
+cat >"$tmp/compat/clear-stage-integration.sh" <<'FORWARD'
+#!/usr/bin/env bash
+printf '<%s>\n' "$@"
+printf 'forwarded stderr\n' >&2
+exit 37
+FORWARD
+chmod +x "$tmp/compat/clear-stage-integration.sh"
+forward_rc=0
+"$tmp/compat/clear-needs-review.sh" --repo 'test-owner/test.repo' --branch 'space stays one argument' >"$tmp/forward.out" 2>"$tmp/forward.err" || forward_rc=$?
+printf '%s\n' '<--repo>' '<test-owner/test.repo>' '<--branch>' '<space stays one argument>' >"$tmp/forward.expected"
+[ "$forward_rc" = 37 ] || fail "legacy entry point changed the helper exit status"
+cmp -s "$tmp/forward.expected" "$tmp/forward.out" || fail "legacy entry point changed arguments or stdout"
+[ "$(cat "$tmp/forward.err")" = 'forwarded stderr' ] || fail "legacy entry point changed stderr"
 
 mkdir -p "$tmp/bin"
 cat >"$tmp/bin/gh" <<'STUB'
@@ -59,16 +78,16 @@ run_helper() {
 
 setup_case() {
     scenario="$1"
-    jq -n --arg label "${2:-needs-review}" '{labels:[{name:"feature"},{name:"claim:gpt"},{name:"needs-review-extra"},{name:$label}],
+    jq -n --arg label "${2:-stage:integration}" '{labels:[{name:"feature"},{name:"claim:gpt"},{name:"stage:integration-extra"},{name:$label}],
         closedByPullRequestsReferences:[{number:73,repository:{owner:{login:"test-owner"},name:"test.repo"},url:"https://github.com/test-owner/test.repo/pull/73"},
             {number:99,repository:{owner:{login:"foreign"},name:"repo"},url:"https://github.com/foreign/repo/pull/99"},
             {number:97,repository:{owner:{login:"test-owner"},name:"other.repo"}},
             {number:98,repository:{owner:{login:"forker"},name:"test.repo"}}]}' >"$tmp/issue.json"
     printf '%s\n' '[]' >"$tmp/branch-prs.json"
-    jq -n '{state:"OPEN",isCrossRepository:false,labels:[{name:"Needs-Review"},{name:"feature"}]}' >"$tmp/pr.json"
+    jq -n '{state:"OPEN",isCrossRepository:false,labels:[{name:"Stage:Integration"},{name:"feature"}]}' >"$tmp/pr.json"
 }
 assert_clear() {
-    jq -e 'all(.labels[]; (.name | ascii_downcase) != "needs-review")' "$1" >/dev/null || fail "$1 retains needs-review"
+    jq -e 'all(.labels[]; (.name | ascii_downcase) != "stage:integration")' "$1" >/dev/null || fail "$1 retains stage:integration"
 }
 
 setup_case present
@@ -76,7 +95,7 @@ setup_case present
 assert_clear "$tmp/issue.json"
 assert_clear "$tmp/pr.json"
 jq -e '.labels | length == 3' "$tmp/issue.json" >/dev/null || fail "cleanup touched unrelated issue labels"
-grep -Fxq 'pr edit 73 --repo test-owner/test.repo --remove-label Needs-Review' "$tmp/calls" || fail "PR removal must use exact live spelling"
+grep -Fxq 'pr edit 73 --repo test-owner/test.repo --remove-label Stage:Integration' "$tmp/calls" || fail "PR removal must use exact live spelling"
 [ "$(run_helper --repo test-owner/test.repo --issue 42)" = 0 ] || fail "retry must be idempotent"
 ! grep -q ' edit ' "$tmp/calls" || fail "absent markers must not write"
 
@@ -110,8 +129,8 @@ for malformed in missing-repository empty-owner empty-name nonstring-owner nonst
     [ "$(run_helper --repo test-owner/test.repo --issue 42)" = 1 ] || fail "$malformed must exit 1"
     grep -Fq 'closing link repository identity is malformed' "$tmp/err" || fail "$malformed must explain refusal"
     ! grep -q ' edit ' "$tmp/calls" || fail "$malformed must perform zero edits"
-    jq -e 'any(.labels[]; .name == "needs-review")' "$tmp/issue.json" >/dev/null || fail "$malformed cleared issue marker"
-    jq -e 'any(.labels[]; .name == "Needs-Review")' "$tmp/pr.json" >/dev/null || fail "$malformed cleared PR marker"
+    jq -e 'any(.labels[]; .name == "stage:integration")' "$tmp/issue.json" >/dev/null || fail "$malformed cleared issue marker"
+    jq -e 'any(.labels[]; .name == "Stage:Integration")' "$tmp/pr.json" >/dev/null || fail "$malformed cleared PR marker"
 done
 
 # A malformed FOREIGN link refuses too, before the intact same-repo link is written.
@@ -125,16 +144,16 @@ grep -Fq 'closing link repository identity is malformed' "$tmp/err" || fail "mal
 # Issue-close callers without a branch or event cannot discover an open Refs PR.
 # Pin the documented limit: the issue clears, but no unrelated PR is inferred.
 setup_case present
-printf '%s\n' '{"labels":[{"name":"needs-review"}],"closedByPullRequestsReferences":[]}' >"$tmp/issue.json"
+printf '%s\n' '{"labels":[{"name":"stage:integration"}],"closedByPullRequestsReferences":[]}' >"$tmp/issue.json"
 printf '%s\n' '[{"number":73,"headRefName":"fix/refs","isCrossRepository":false}]' >"$tmp/branch-prs.json"
 [ "$(run_helper --repo test-owner/test.repo --issue 42)" = 0 ] || fail "issue-close cleanup failed"
 assert_clear "$tmp/issue.json"
-jq -e 'any(.labels[]; .name == "Needs-Review")' "$tmp/pr.json" >/dev/null || fail "unbound Refs PR changed"
+jq -e 'any(.labels[]; .name == "Stage:Integration")' "$tmp/pr.json" >/dev/null || fail "unbound Refs PR changed"
 ! grep -q '^pr ' "$tmp/calls" || fail "issue-close inferred a PR without branch/event/closing link"
 
-setup_case case-variant Needs-Review
+setup_case case-variant Stage:Integration
 [ "$(run_helper --repo test-owner/test.repo --issue 42)" = 0 ] || fail "mixed-case label should be removed"
-grep -Fxq 'issue edit 42 --repo test-owner/test.repo --remove-label Needs-Review' "$tmp/calls" || fail "issue removal must use exact live name"
+grep -Fxq 'issue edit 42 --repo test-owner/test.repo --remove-label Stage:Integration' "$tmp/calls" || fail "issue removal must use exact live name"
 
 # PR-end Refs callers have no closing link; preserve existing argv with event context.
 for binding in explicit event; do
@@ -166,14 +185,14 @@ done
 # A PR write failure leaves the issue marker intact; retry still clears both.
 setup_case pr-write-fail
 [ "$(run_helper --repo test-owner/test.repo --issue 42)" != 0 ] || fail "partial failure must fail"
-jq -e 'any(.labels[]; .name == "needs-review")' "$tmp/issue.json" >/dev/null || fail "failed PR cleanup must retain issue marker"
+jq -e 'any(.labels[]; .name == "stage:integration")' "$tmp/issue.json" >/dev/null || fail "failed PR cleanup must retain issue marker"
 scenario=present
 [ "$(run_helper --repo test-owner/test.repo --issue 42)" = 0 ] || fail "partial retry must complete"
 assert_clear "$tmp/pr.json"
 
 # A1: discover a Refs delivery from the recorded claim branch, with no event.
 setup_case present
-printf '%s\n' '{"labels":[{"name":"needs-review"}],"closedByPullRequestsReferences":[]}' >"$tmp/issue.json"
+printf '%s\n' '{"labels":[{"name":"stage:integration"}],"closedByPullRequestsReferences":[]}' >"$tmp/issue.json"
 printf '%s\n' '[{"number":73,"headRefName":"fix/refs","isCrossRepository":false},{"number":99,"headRefName":"fix/refs","isCrossRepository":true}]' >"$tmp/branch-prs.json"
 [ "$(run_helper --repo test-owner/test.repo --issue 42 --branch fix/refs)" = 0 ] || fail "claim branch discovery failed"
 assert_clear "$tmp/issue.json"
@@ -181,14 +200,14 @@ assert_clear "$tmp/pr.json"
 
 # R4-A: explicit branch discovery ignores unrelated PR-end environment.
 setup_case present
-printf '%s\n' '{"labels":[{"name":"needs-review"}],"closedByPullRequestsReferences":[]}' >"$tmp/issue.json"
+printf '%s\n' '{"labels":[{"name":"stage:integration"}],"closedByPullRequestsReferences":[]}' >"$tmp/issue.json"
 printf '%s\n' '[{"number":73,"headRefName":"fix/refs","isCrossRepository":false}]' >"$tmp/branch-prs.json"
 cp "$tmp/pr.json" "$tmp/pr74.json"
 [ "$(GH_REPO=test-owner/test.repo PR_NUMBER=74 run_helper --repo test-owner/test.repo --issue 42 --branch fix/refs)" = 0 ] || fail "R4-A: branch cleanup failed"
 assert_clear "$tmp/issue.json"
 assert_clear "$tmp/pr.json"
 ! grep -q '^pr .* 74 ' "$tmp/calls" || fail "R4-A: ambient PR was selected"
-jq -e 'any(.labels[]; .name == "Needs-Review")' "$tmp/pr74.json" >/dev/null || fail "R4-A: unrelated PR changed"
+jq -e 'any(.labels[]; .name == "Stage:Integration")' "$tmp/pr74.json" >/dev/null || fail "R4-A: unrelated PR changed"
 
 # Each fail-closed data guard refuses with a reason before any edit.
 for guard in issue-labels branch-shape branch-limit candidate-number pr-labels; do
@@ -225,16 +244,16 @@ for binding in explicit event; do
         result="$(GH_REPO=test-owner/test.repo PR_NUMBER=74 run_helper --repo test-owner/test.repo --issue 42)"
     fi
     [ "$result" = 0 ] || fail "scoped $binding cleanup failed"
-    grep -Fxq NEEDS-REVIEW-RETAINED "$tmp/out" || fail "retained issue outcome must be distinct on stdout"
+    grep -Fxq STAGE-INTEGRATION-RETAINED "$tmp/out" || fail "retained issue outcome must be distinct on stdout"
     assert_clear "$tmp/pr74.json"
-    jq -e 'any(.labels[]; .name == "Needs-Review")' "$tmp/pr.json" >/dev/null || fail "sibling PR was cleared"
-    jq -e 'any(.labels[]; .name == "needs-review")' "$tmp/issue.json" >/dev/null || fail "shared issue marker was cleared"
+    jq -e 'any(.labels[]; .name == "Stage:Integration")' "$tmp/pr.json" >/dev/null || fail "sibling PR was cleared"
+    jq -e 'any(.labels[]; .name == "stage:integration")' "$tmp/issue.json" >/dev/null || fail "shared issue marker was cleared"
     ! grep -q '^pr edit 73 ' "$tmp/calls" || fail "cleanup wrote to sibling"
     jq '.state = "CLOSED"' "$tmp/pr.json" >"$tmp/pr.next"
     mv "$tmp/pr.next" "$tmp/pr.json"
     [ "$(run_helper --repo test-owner/test.repo --issue 42 --pr 74)" = 0 ] || fail "closed sibling retry failed"
     assert_clear "$tmp/issue.json"
-    jq '.labels += [{name:"needs-review"}]' "$tmp/issue.json" >"$tmp/issue.next"
+    jq '.labels += [{name:"stage:integration"}]' "$tmp/issue.json" >"$tmp/issue.next"
     mv "$tmp/issue.next" "$tmp/issue.json"
     jq '.state = "OPEN" | .isCrossRepository = true' "$tmp/pr.json" >"$tmp/pr.next"
     mv "$tmp/pr.next" "$tmp/pr.json"
@@ -244,7 +263,7 @@ for binding in explicit event; do
 done
 
 # S1/S2: branch and explicit-PR pull-back keep closing-linked siblings.
-for issue_marker in needs-review Needs-Review; do
+for issue_marker in stage:integration Stage:Integration; do
     for binding in branch pr; do
         setup_case present "$issue_marker"
         cp "$tmp/pr.json" "$tmp/pr74.json"
@@ -256,9 +275,9 @@ for issue_marker in needs-review Needs-Review; do
         fi
         [ "$result" = 0 ] || fail "$binding pull-back must clear its own delivery"
         assert_clear "$tmp/pr74.json"
-        grep -Fxq NEEDS-REVIEW-RETAINED "$tmp/out" || fail "$binding pull-back must report retained $issue_marker"
+        grep -Fxq STAGE-INTEGRATION-RETAINED "$tmp/out" || fail "$binding pull-back must report retained $issue_marker"
         jq -e --arg marker "$issue_marker" 'any(.labels[]; .name == $marker)' "$tmp/issue.json" >/dev/null || fail "shared issue marker was cleared"
-        jq -e 'any(.labels[]; .name == "Needs-Review")' "$tmp/pr.json" >/dev/null || fail "closing-linked sibling was cleared"
+        jq -e 'any(.labels[]; .name == "Stage:Integration")' "$tmp/pr.json" >/dev/null || fail "closing-linked sibling was cleared"
         ! grep -q '^pr edit 73 ' "$tmp/calls" || fail "pull-back wrote to sibling"
     done
 done
@@ -272,7 +291,7 @@ mv "$tmp/next" "$tmp/issue.json"
 [ ! -s "$tmp/out" ] || fail "absent issue marker must not report retention"
 assert_clear "$tmp/issue.json"
 assert_clear "$tmp/pr74.json"
-jq -e 'any(.labels[]; .name == "Needs-Review")' "$tmp/pr.json" >/dev/null || fail "sibling hold changed"
+jq -e 'any(.labels[]; .name == "Stage:Integration")' "$tmp/pr.json" >/dev/null || fail "sibling hold changed"
 
 scenario=present
 for bad_pr in abc 0 -1 '73;echo bad'; do

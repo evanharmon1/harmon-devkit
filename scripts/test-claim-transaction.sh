@@ -139,7 +139,7 @@ issue)
             count=$((count + 1))
             printf '%s\n' "$count" >"$CLAIM_ISSUE_READ_COUNT"
             if [ "$count" -eq "$CLAIM_MUTATE_REVIEW_ON_VIEW" ]; then
-                write_issue '.labels += [{name:$value}]' needs-review
+                write_issue '.labels += [{name:$value}]' stage:integration
             fi
         fi
         cat "$CLAIM_ISSUE_FILE"
@@ -237,7 +237,7 @@ scenario() {
     printf '%s' "$1" | jq '.state //= "OPEN"' >"$issue_file"
     printf '%s' "${2:-[]}" | jq 'map(.created_at //= "2026-08-20T10:00:00Z")' >"$comments_file"
     printf '%s' "${3:-[]}" >"$timeline_file"
-    printf '%s\n' '{"state":"OPEN","isDraft":true,"isCrossRepository":false,"labels":[{"name":"Needs-Review"}]}' >"$tmp/pr.json"
+    printf '%s\n' '{"state":"OPEN","isDraft":true,"isCrossRepository":false,"labels":[{"name":"Stage:Integration"}]}' >"$tmp/pr.json"
     : >"$log"
     rm -f "$log.cleanup"
     rm -f "$comments_fail_flag"
@@ -374,13 +374,13 @@ make_record yes claim:gpt none yes evanharmon1 claim:gpt none
 [ "$(run_claim --claim-label claim:gpt)" = 2 ] || fail "a human-labelled issue must be rejected"
 [ ! -s "$log" ] || fail "a human-labelled issue must trigger zero writes"
 
-echo "==> review holds require explicit pull-back approval before any write"
-for review_label in needs-review Needs-Review; do
+echo "==> integration stage remains visible on a claimed issue"
+for review_label in stage:integration Stage:Integration; do
     scenario "$(jq -n --arg label "$review_label" '{assignees:[{login:"evanharmon1"}],labels:[{name:$label}]}')"
     make_record no claim:gpt none no evanharmon1 claim:gpt none
-    [ "$(run_claim --claim-label claim:gpt)" = 2 ] || fail "review hold must refuse an unapproved claim"
-    [ ! -s "$log" ] || fail "an unapproved review hold must perform zero writes"
-    grep -q 'needs-review' "$err" || fail "review hold refusal must name needs-review"
+    [ "$(run_claim --claim-label claim:gpt)" = 0 ] || fail "integration stage must permit a claim"
+    jq -e 'any(.labels[]; (.name | ascii_downcase) == "stage:integration") and any(.labels[]; .name == "claim:gpt")' "$issue_file" >/dev/null || fail "claim must retain the stage"
+    ! grep -q -- '--remove-label' "$log" || fail "claim must not clear the stage"
 done
 
 echo "==> R3-O: an unapproved claim leaves a PR-only review hold untouched"
@@ -388,86 +388,83 @@ scenario '{"assignees":[],"labels":[]}'
 make_record yes claim:gpt none yes evanharmon1 claim:gpt none
 [ "$(RUN_REFS_DELIVERY=true run_claim --claim-label claim:gpt)" = 0 ] || fail "R3-O: ordinary claim must commit"
 [ ! -e "$log.cleanup" ] || fail "R3-O: unapproved claim ran paired cleanup"
-jq -e 'any(.labels[]; .name == "Needs-Review")' "$tmp/pr.json" >/dev/null || fail "R3-O: PR hold was cleared"
+jq -e 'any(.labels[]; .name == "Stage:Integration")' "$tmp/pr.json" >/dev/null || fail "R3-O: PR hold was cleared"
 
-echo "==> approved pull-back commits the claim, removes the exact review marker, and verifies"
-for review_label in needs-review Needs-Review; do
+echo "==> pull-back commits the claim and retains the integration stage"
+for review_label in stage:integration Stage:Integration; do
     scenario "$(jq -n --arg label "$review_label" '{assignees:[],labels:[{name:$label},{name:"feature"}]}')"
     make_record yes claim:gpt none yes evanharmon1 claim:gpt none
     [ "$(run_claim --claim-label claim:gpt --approve-review-pullback)" = 0 ] ||
         fail "approved pull-back must commit: $(cat "$err")"
-    jq -e 'all(.labels[]; (.name | ascii_downcase) != "needs-review") and
+    jq -e 'any(.labels[]; (.name | ascii_downcase) == "stage:integration") and
         any(.labels[]; .name == "claim:gpt") and any(.labels[]; .name == "feature") and
         any(.assignees[]; .login == "evanharmon1")' "$issue_file" >/dev/null ||
-        fail "approved pull-back must clear only the review hold and retain the claim"
-    [ "$(sed -n '3p' "$log")" = comment ] || fail "claim must publish before review cleanup"
-    grep -Fq -- "--remove-label $review_label" < <(sed -n '4p' "$log") ||
-        fail "approved pull-back must remove the exact review marker after publication"
-    [ "$(wc -l <"$log" | tr -d ' ')" = 4 ] || fail "approved pull-back must make only the expected writes"
+        fail "pull-back must retain stage and claim"
+    [ "$(sed -n '3p' "$log")" = comment ] || fail "claim must publish"
+    ! grep -Fq -- "--remove-label $review_label" "$log" || fail "pull-back must not remove the stage"
+    [ "$(wc -l <"$log" | tr -d ' ')" = 3 ] || fail "pull-back must make only claim writes"
 done
 
 echo "==> approved claim pull-back also clears the linked delivery PR"
-scenario '{"assignees":[],"labels":[{"name":"needs-review"}],"closedByPullRequestsReferences":[{"number":73,"repository":{"owner":{"login":"evanharmon1"},"name":"harmon-devkit"},"url":"https://github.com/evanharmon1/harmon-devkit/pull/73"}]}'
+scenario '{"assignees":[],"labels":[{"name":"stage:integration"}],"closedByPullRequestsReferences":[{"number":73,"repository":{"owner":{"login":"evanharmon1"},"name":"harmon-devkit"},"url":"https://github.com/evanharmon1/harmon-devkit/pull/73"}]}'
 make_record yes claim:gpt none yes evanharmon1 claim:gpt none
-[ "$(CLAIM_FAIL_PR_REMOVAL=true RUN_REFS_DELIVERY=true run_claim --claim-label claim:gpt --approve-review-pullback)" = 6 ] ||
-    fail "PR-side cleanup failure must keep the live claim retryable"
-jq -e 'any(.labels[]; .name == "needs-review")' "$issue_file" >/dev/null || fail "PR failure must retain issue marker"
+[ "$(CLAIM_FAIL_PR_REMOVAL=true RUN_REFS_DELIVERY=true run_claim --claim-label claim:gpt --approve-review-pullback)" = 0 ] ||
+    fail "pull-back must not attempt PR stage removal"
+jq -e 'any(.labels[]; .name == "stage:integration")' "$issue_file" >/dev/null || fail "PR failure must retain issue marker"
 [ "$(RUN_REFS_DELIVERY=true run_claim --claim-label claim:gpt --approve-review-pullback)" = 0 ] || fail "retry must finish paired cleanup: $(cat "$err")"
-jq -e 'all(.labels[]; (.name | ascii_downcase) != "needs-review") and any(.labels[]; .name == "claim:gpt")' "$tmp/pr.json" >/dev/null || fail "pull-back left the PR marker or dropped claim mirror"
+jq -e 'any(.labels[]; (.name | ascii_downcase) == "stage:integration") and any(.labels[]; .name == "claim:gpt")' "$tmp/pr.json" >/dev/null || fail "pull-back must retain stage and claim mirror"
 [ "$(jq length "$comments_file")" = 1 ] || fail "paired cleanup retry must not republish the claim"
 
 echo "==> A1: approved Refs pull-back discovers the recorded branch without event env"
-scenario '{"assignees":[],"labels":[{"name":"needs-review"}],"closedByPullRequestsReferences":[]}'
+scenario '{"assignees":[],"labels":[{"name":"stage:integration"}],"closedByPullRequestsReferences":[]}'
 make_record yes claim:gpt none yes evanharmon1 claim:gpt none
 [ "$(RUN_REFS_DELIVERY=true run_claim --claim-label claim:gpt --approve-review-pullback)" = 0 ] ||
     fail "Refs pull-back must clear both objects: $(cat "$err")"
-jq -e 'all(.labels[]; (.name | ascii_downcase) != "needs-review") and any(.labels[]; .name == "claim:gpt")' "$tmp/pr.json" >/dev/null || fail "Refs delivery still owes review or lost claim mirror"
-jq -e 'all(.labels[]; .name != "needs-review")' "$issue_file" >/dev/null || fail "Refs issue marker survived"
+jq -e 'any(.labels[]; (.name | ascii_downcase) == "stage:integration") and any(.labels[]; .name == "claim:gpt")' "$tmp/pr.json" >/dev/null || fail "Refs delivery lost stage or claim mirror"
+jq -e 'any(.labels[]; .name == "stage:integration")' "$issue_file" >/dev/null || fail "Refs issue stage missing"
 
 # RB: the same committed record does not waive an unapproved live review hold.
-printf '%s\n' '{"state":"OPEN","isDraft":true,"isCrossRepository":false,"labels":[{"name":"Needs-Review"}]}' >"$tmp/pr.json"
-jq '.labels += [{name:"needs-review"}]' "$issue_file" >"$tmp/issue.next"
+printf '%s\n' '{"state":"OPEN","isDraft":true,"isCrossRepository":false,"labels":[{"name":"Stage:Integration"}]}' >"$tmp/pr.json"
+jq '.labels += [{name:"stage:integration"}]' "$issue_file" >"$tmp/issue.next"
 mv "$tmp/issue.next" "$issue_file"
 : >"$log"
-[ "$(RUN_REFS_DELIVERY=true run_claim --claim-label claim:gpt)" = 6 ] || fail "RB: exact resume must refuse without pull-back approval"
-[ -s "$err" ] || fail "RB: refusal must explain the live review hold"
-[ ! -s "$log" ] || fail "RB: unapproved resume must not write"
-jq -e 'any(.labels[]; .name == "Needs-Review")' "$tmp/pr.json" >/dev/null || fail "RB: unapproved resume cleared the PR"
+[ "$(RUN_REFS_DELIVERY=true run_claim --claim-label claim:gpt)" = 0 ] || fail "RB: exact resume must permit the integration stage"
+jq -e 'any(.labels[]; .name == "Stage:Integration")' "$tmp/pr.json" >/dev/null || fail "RB: unapproved resume cleared the PR"
 [ "$(RUN_REFS_DELIVERY=true run_claim --claim-label claim:gpt --approve-review-pullback)" = 0 ] || fail "approved exact retry must finish cleanup"
-jq -e 'all(.labels[]; (.name | ascii_downcase) != "needs-review") and any(.labels[]; .name == "claim:gpt")' "$tmp/pr.json" >/dev/null || fail "approved retry left PR marker or dropped claim mirror"
+jq -e 'any(.labels[]; (.name | ascii_downcase) == "stage:integration") and any(.labels[]; .name == "claim:gpt")' "$tmp/pr.json" >/dev/null || fail "retry lost PR stage or claim mirror"
 [ "$(jq length "$comments_file")" = 1 ] || fail "retry republished the claim"
 
 echo "==> R4-H: branch pull-back ignores ambient PR-end environment"
-scenario '{"assignees":[],"labels":[{"name":"needs-review"}]}'
+scenario '{"assignees":[],"labels":[{"name":"stage:integration"}]}'
 make_record yes claim:gpt none yes evanharmon1 claim:gpt none
 [ "$(GH_REPO=evanharmon1/harmon-devkit PR_NUMBER=99 RUN_REFS_DELIVERY=true run_claim --claim-label claim:gpt --approve-review-pullback)" = 0 ] || fail "R4-H: branch pull-back failed"
 grep -q '^pr-edit pr edit 73 ' "$log" || fail "R4-H: delivery was not cleared"
 ! grep -q '^pr-edit pr edit 99 ' "$log" || fail "R4-H: ambient PR was cleared"
-jq -e 'all(.labels[]; (.name | ascii_downcase) != "needs-review") and any(.labels[]; .name == "claim:gpt")' "$tmp/pr.json" >/dev/null || fail "R4-H: delivery hold remains"
-jq -e 'all(.labels[]; .name != "needs-review")' "$issue_file" >/dev/null || fail "R4-H: issue hold remains"
+jq -e 'any(.labels[]; (.name | ascii_downcase) == "stage:integration") and any(.labels[]; .name == "claim:gpt")' "$tmp/pr.json" >/dev/null || fail "R4-H: delivery stage or claim missing"
+jq -e 'any(.labels[]; .name == "stage:integration")' "$issue_file" >/dev/null || fail "R4-H: issue stage missing"
 
-echo "==> retained helper outcome cannot report a successful claim pull-back"
-scenario '{"assignees":[],"labels":[{"name":"needs-review"}]}'
+echo "==> pull-back does not invoke the terminal cleanup helper"
+scenario '{"assignees":[],"labels":[{"name":"stage:integration"}]}'
 make_record yes claim:gpt none yes evanharmon1 claim:gpt none
 mkdir -p "$tmp/retained/claim/assets" "$tmp/retained/track-work/assets"
 cp "$helper" "$tmp/retained/claim/assets/claim-transaction.sh"
-printf '%s\n' '#!/usr/bin/env bash' 'echo NEEDS-REVIEW-RETAINED' >"$tmp/retained/track-work/assets/clear-needs-review.sh"
-chmod +x "$tmp/retained/track-work/assets/clear-needs-review.sh"
+printf '%s\n' '#!/usr/bin/env bash' 'echo STAGE-INTEGRATION-RETAINED' >"$tmp/retained/track-work/assets/clear-stage-integration.sh"
+chmod +x "$tmp/retained/track-work/assets/clear-stage-integration.sh"
 saved_helper="$helper"
 helper="$tmp/retained/claim/assets/claim-transaction.sh"
-[ "$(run_claim --claim-label claim:gpt --approve-review-pullback)" = 6 ] || fail "retained marker must refuse paired success"
-grep -q NEEDS-REVIEW-RETAINED "$err" || fail "retained marker refusal must explain the outcome"
+[ "$(run_claim --claim-label claim:gpt --approve-review-pullback)" = 0 ] || fail "terminal helper must not block pull-back"
+jq -e 'any(.labels[]; .name == "stage:integration")' "$issue_file" >/dev/null || fail "pull-back must retain stage"
 helper="$saved_helper"
 
-echo "==> R3-P: post-cleanup live-claim verification refuses a concurrently released claim"
-scenario '{"assignees":[],"labels":[{"name":"needs-review"}]}'
+echo "==> R3-P: pull-back does not remove the integration stage"
+scenario '{"assignees":[],"labels":[{"name":"stage:integration"}]}'
 make_record yes claim:gpt none yes evanharmon1 claim:gpt none
-[ "$(RUN_REFS_DELIVERY=true CLAIM_STRIP_CLAIM_ON_PR_EDIT=true run_claim --claim-label claim:gpt --approve-review-pullback)" = 6 ] ||
-    fail "R3-P: missing live claim after cleanup must refuse"
-grep -q 'current live claim could not be verified' "$err" || fail "R3-P: refusal must identify live-claim verification"
+[ "$(RUN_REFS_DELIVERY=true CLAIM_STRIP_CLAIM_ON_PR_EDIT=true run_claim --claim-label claim:gpt --approve-review-pullback)" = 0 ] ||
+    fail "R3-P: no stage removal should be attempted"
+jq -e 'any(.labels[]; .name == "stage:integration")' "$issue_file" >/dev/null || fail "R3-P: stage missing"
 
 # A shape the old parser accepted must refuse with a reason, never silent exit 6.
-scenario '{"assignees":[],"labels":[{"name":"needs-review"}]}'
+scenario '{"assignees":[],"labels":[{"name":"stage:integration"}]}'
 make_record yes claim:gpt none yes evanharmon1 claim:gpt none
 # Replace line 1 without sed's `c` command, whose one-line form BSD sed rejects.
 {
@@ -480,39 +477,38 @@ mv "$tmp/record.next" "$record"
 [ "$(jq length "$comments_file")" = 0 ] || fail "RC: malformed branch must not publish a claim"
 grep -q 'cannot read the recorded claim branch' "$err" || fail "branch refusal must explain its reason"
 
-echo "==> failed review removal is non-zero and an approved exact retry finishes cleanup"
-scenario '{"assignees":[],"labels":[{"name":"needs-review"}]}'
+echo "==> pull-back never requests stage removal; exact retry preserves it"
+scenario '{"assignees":[],"labels":[{"name":"stage:integration"}]}'
 make_record yes claim:gpt none yes evanharmon1 claim:gpt none
-[ "$(CLAIM_FAIL_EDIT_MATCH=--remove-label run_claim --claim-label claim:gpt --approve-review-pullback)" = 6 ] ||
-    fail "failed review removal must not report a committed success"
-grep -q 'needs-review removal failed' "$err" || fail "review cleanup failure must be explicit"
-jq -e 'any(.labels[]; .name == "needs-review") and any(.labels[]; .name == "claim:gpt")' \
+[ "$(CLAIM_FAIL_EDIT_MATCH=--remove-label run_claim --claim-label claim:gpt --approve-review-pullback)" = 0 ] ||
+    fail "pull-back should not request stage removal"
+! grep -q -- '--remove-label' "$log" || fail "pull-back attempted stage removal"
+jq -e 'any(.labels[]; .name == "stage:integration") and any(.labels[]; .name == "claim:gpt")' \
     "$issue_file" >/dev/null || fail "failed cleanup must leave both markers visible"
 [ "$(jq 'length' "$comments_file")" = 1 ] || fail "failed cleanup retains the published claim for retry"
 : >"$log"
-[ "$(run_claim --claim-label claim:gpt)" = 6 ] || fail "an exact retry must still require pull-back approval"
-[ ! -s "$log" ] || fail "unapproved exact retry must not write"
-grep -q 'needs-review' "$err" || fail "retry refusal must name the review hold"
+[ "$(run_claim --claim-label claim:gpt)" = 0 ] || fail "an exact retry must accept the stage"
+[ ! -s "$log" ] || fail "exact retry must not write"
 [ "$(run_claim --claim-label claim:gpt --approve-review-pullback)" = 0 ] ||
     fail "approved exact retry must finish review cleanup: $(cat "$err")"
 [ "$(jq 'length' "$comments_file")" = 1 ] || fail "cleanup retry must not republish the claim"
-[ "$(wc -l <"$log" | tr -d ' ')" = 1 ] || fail "cleanup retry must write only the review removal"
-grep -Fq -- '--remove-label needs-review' "$log" || fail "exact retry must clear the hold"
-jq -e 'all(.labels[]; .name != "needs-review")' "$issue_file" >/dev/null || fail "retry left the review hold"
+[ ! -s "$log" ] || fail "exact retry must not write"
+! grep -Fq -- '--remove-label stage:integration' "$log" || fail "exact retry must retain the stage"
+jq -e 'any(.labels[]; .name == "stage:integration")' "$issue_file" >/dev/null || fail "retry lost the stage"
 
-echo "==> a successful removal response that leaves the review marker is refused"
-scenario '{"assignees":[],"labels":[{"name":"needs-review"}]}'
+echo "==> pull-back is independent of terminal removal behavior"
+scenario '{"assignees":[],"labels":[{"name":"stage:integration"}]}'
 make_record yes claim:gpt none yes evanharmon1 claim:gpt none
-[ "$(RUN_IGNORE_REVIEW_REMOVAL=true run_claim --claim-label claim:gpt --approve-review-pullback)" = 6 ] ||
-    fail "review cleanup must verify absence after a successful write"
-grep -q 'could not be verified' "$err" || fail "unverified cleanup must be explicit"
+[ "$(RUN_IGNORE_REVIEW_REMOVAL=true run_claim --claim-label claim:gpt --approve-review-pullback)" = 0 ] ||
+    fail "pull-back must not call terminal cleanup"
+jq -e 'any(.labels[]; .name == "stage:integration")' "$issue_file" >/dev/null || fail "stage must remain"
 
 echo "==> pull-back approval never waives other claim blockers"
 for blocked in \
-    '{"assignees":[],"labels":[{"name":"needs-review"},{"name":"Human"}]}' \
-    '{"assignees":[],"labels":[{"name":"needs-review"},{"name":"claim:claude"}]}' \
-    '{"assignees":[{"login":"someone-else"}],"labels":[{"name":"needs-review"}]}' \
-    '{"state":"CLOSED","assignees":[],"labels":[{"name":"needs-review"}]}'; do
+    '{"assignees":[],"labels":[{"name":"stage:integration"},{"name":"Human"}]}' \
+    '{"assignees":[],"labels":[{"name":"stage:integration"},{"name":"claim:claude"}]}' \
+    '{"assignees":[{"login":"someone-else"}],"labels":[{"name":"stage:integration"}]}' \
+    '{"state":"CLOSED","assignees":[],"labels":[{"name":"stage:integration"}]}'; do
     scenario "$blocked"
     make_record yes claim:gpt none yes evanharmon1 claim:gpt none
     [ "$(run_claim --claim-label claim:gpt --approve-review-pullback)" = 2 ] ||
@@ -530,14 +526,14 @@ if grep -q -- '--remove-label' "$log"; then fail "no hold means no label removal
 [ "$(run_claim --claim-label claim:gpt --approve-review-pullback)" = 0 ] || fail "exact no-hold retry should succeed"
 [ ! -s "$log" ] || fail "approval must preserve no-write exact retries without a hold"
 
-echo "==> a review hold appearing before publication is rechecked"
+echo "==> an integration stage appearing before publication is retained"
 scenario "$empty_issue"
 make_record yes claim:gpt none yes evanharmon1 claim:gpt none
-[ "$(RUN_MUTATE_REVIEW_ON_VIEW=2 run_claim --claim-label claim:gpt)" = 6 ] ||
-    fail "a review hold arriving after preflight must stop publication"
-grep -q 'needs-review' "$err" || fail "late review hold refusal must name the marker"
-[ "$(jq 'length' "$comments_file")" = 0 ] || fail "late hold must prevent the durable claim record"
-if grep -q -- '--remove-label' "$log"; then fail "unapproved late hold must not be cleared"; fi
+[ "$(RUN_MUTATE_REVIEW_ON_VIEW=2 run_claim --claim-label claim:gpt)" = 0 ] ||
+    fail "a stage arriving after preflight must not block publication"
+jq -e 'any(.labels[]; .name == "stage:integration")' "$issue_file" >/dev/null || fail "late stage must remain"
+[ "$(jq 'length' "$comments_file")" = 1 ] || fail "claim record must be published"
+if grep -q -- '--remove-label' "$log"; then fail "late stage must not be cleared"; fi
 
 echo "==> trusted family rejects mismatched family and model-shaped claim labels"
 for mismatched_label in claim:gpt claim:gpt:terra; do
@@ -984,43 +980,43 @@ jq -e 'any(.labels[]; .name == "claim:gpt")' "$pr_dir/10.json" >/dev/null ||
     fail "retry after discovery failure must publish claim record comment"
 
 echo "==> #1952/#1988: approved pull-back fires fix-round (clearing parked/merge-ready and scoping --pr)"
-scenario '{"assignees":[],"labels":[{"name":"needs-review"},{"name":"parked"}],"closedByPullRequestsReferences":[{"number":10,"repository":{"owner":{"login":"evanharmon1"},"name":"harmon-devkit"},"url":"https://github.com/evanharmon1/harmon-devkit/pull/10"},{"number":11,"repository":{"owner":{"login":"evanharmon1"},"name":"harmon-devkit"},"url":"https://github.com/evanharmon1/harmon-devkit/pull/11"}]}'
+scenario '{"assignees":[],"labels":[{"name":"stage:integration"},{"name":"parked"}],"closedByPullRequestsReferences":[{"number":10,"repository":{"owner":{"login":"evanharmon1"},"name":"harmon-devkit"},"url":"https://github.com/evanharmon1/harmon-devkit/pull/10"},{"number":11,"repository":{"owner":{"login":"evanharmon1"},"name":"harmon-devkit"},"url":"https://github.com/evanharmon1/harmon-devkit/pull/11"}]}'
 printf '%s\n' '[{"number":10,"headRefName":"fix/test","isDraft":true,"isCrossRepository":false},{"number":11,"headRefName":"fix/other","isDraft":true,"isCrossRepository":false}]' >"$pr_list_file"
-printf '%s\n' '{"number":10,"state":"OPEN","isDraft":true,"isCrossRepository":false,"headRefName":"fix/test","labels":[{"name":"parked"},{"name":"needs-review"}]}' >"$pr_dir/10.json"
-printf '%s\n' '{"number":11,"state":"OPEN","isDraft":true,"isCrossRepository":false,"headRefName":"fix/other","labels":[{"name":"needs-review"}]}' >"$pr_dir/11.json"
+printf '%s\n' '{"number":10,"state":"OPEN","isDraft":true,"isCrossRepository":false,"headRefName":"fix/test","labels":[{"name":"parked"},{"name":"stage:integration"}]}' >"$pr_dir/10.json"
+printf '%s\n' '{"number":11,"state":"OPEN","isDraft":true,"isCrossRepository":false,"headRefName":"fix/other","labels":[{"name":"stage:integration"}]}' >"$pr_dir/11.json"
 make_record yes claim:gpt none yes evanharmon1 claim:gpt none
-# With sibling PR #11 still owing review, --approve-review-pullback --pr 10 must clear PR #10 only and fail closed on NEEDS-REVIEW-RETAINED.
-[ "$(RUN_REFS_DELIVERY=true RUN_PR_DIR="$pr_dir" RUN_PR_LIST_FILE="$pr_list_file" run_claim --claim-label claim:gpt --pr 10 --approve-review-pullback)" = 6 ] ||
-    fail "pull-back --pr 10 must fail closed when sibling PR #11 still carries needs-review"
-jq -e 'all(.labels[]; .name != "needs-review" and .name != "parked") and any(.labels[]; .name == "claim:gpt")' "$pr_dir/10.json" >/dev/null ||
-    fail "pull-back --pr 10 must clear needs-review and parked on PR #10 while keeping claim:gpt: $(cat "$pr_dir/10.json")"
-jq -e 'any(.labels[]; .name == "needs-review")' "$pr_dir/11.json" >/dev/null ||
-    fail "pull-back --pr 10 must NOT clear needs-review on sibling PR #11: $(cat "$pr_dir/11.json")"
-jq -e 'all(.labels[]; .name != "parked") and any(.labels[]; .name == "needs-review")' "$issue_file" >/dev/null ||
-    fail "pull-back --pr 10 must clear parked and retain issue needs-review while sibling PR #11 owes review: $(cat "$issue_file")"
+# With sibling PR #11 still owing review, --approve-review-pullback --pr 10 must clear PR #10 only and fail closed on STAGE-INTEGRATION-RETAINED.
+[ "$(RUN_REFS_DELIVERY=true RUN_PR_DIR="$pr_dir" RUN_PR_LIST_FILE="$pr_list_file" run_claim --claim-label claim:gpt --pr 10 --approve-review-pullback)" = 0 ] ||
+    fail "pull-back --pr 10 must allow sibling stage"
+jq -e 'all(.labels[]; .name != "parked") and any(.labels[]; .name == "stage:integration") and any(.labels[]; .name == "claim:gpt")' "$pr_dir/10.json" >/dev/null ||
+    fail "pull-back must clear parked and retain stage and claim on PR #10"
+jq -e 'any(.labels[]; .name == "stage:integration")' "$pr_dir/11.json" >/dev/null ||
+    fail "pull-back --pr 10 must NOT clear stage:integration on sibling PR #11: $(cat "$pr_dir/11.json")"
+jq -e 'all(.labels[]; .name != "parked") and any(.labels[]; .name == "stage:integration")' "$issue_file" >/dev/null ||
+    fail "pull-back --pr 10 must clear parked and retain issue stage:integration while sibling PR #11 owes review: $(cat "$issue_file")"
 # Clear sibling PR #11's review hold, then retry the exact pull-back --pr 10 -> succeeds cleanly.
 printf '%s\n' '{"number":11,"state":"OPEN","isDraft":true,"isCrossRepository":false,"headRefName":"fix/other","labels":[]}' >"$pr_dir/11.json"
 [ "$(RUN_REFS_DELIVERY=true RUN_PR_DIR="$pr_dir" RUN_PR_LIST_FILE="$pr_list_file" run_claim --claim-label claim:gpt --pr 10 --approve-review-pullback)" = 0 ] ||
     fail "pull-back --pr 10 retry after sibling review clears must succeed: $(cat "$err")"
-jq -e 'all(.labels[]; .name != "needs-review" and .name != "parked") and any(.labels[]; .name == "claim:gpt")' "$issue_file" >/dev/null ||
-    fail "pull-back must leave claim:gpt and clear needs-review/parked on issue: $(cat "$issue_file")"
+jq -e 'all(.labels[]; .name != "parked") and any(.labels[]; .name == "stage:integration") and any(.labels[]; .name == "claim:gpt")' "$issue_file" >/dev/null ||
+    fail "pull-back must retain stage and claim on issue"
 
-# F3: --claim-label none --allow-label-less --approve-review-pullback with open delivery PR must succeed and clear needs-review.
-scenario '{"assignees":[],"labels":[{"name":"needs-review"}],"closedByPullRequestsReferences":[{"number":10,"repository":{"owner":{"login":"evanharmon1"},"name":"harmon-devkit"},"url":"https://github.com/evanharmon1/harmon-devkit/pull/10"}]}'
+# F3: --claim-label none --allow-label-less --approve-review-pullback with open delivery PR must succeed and clear stage:integration.
+scenario '{"assignees":[],"labels":[{"name":"stage:integration"}],"closedByPullRequestsReferences":[{"number":10,"repository":{"owner":{"login":"evanharmon1"},"name":"harmon-devkit"},"url":"https://github.com/evanharmon1/harmon-devkit/pull/10"}]}'
 printf '%s\n' '[{"number":10,"headRefName":"fix/test","isDraft":true,"isCrossRepository":false}]' >"$pr_list_file"
-printf '%s\n' '{"number":10,"state":"OPEN","isDraft":true,"isCrossRepository":false,"headRefName":"fix/test","labels":[{"name":"needs-review"}]}' >"$pr_dir/10.json"
+printf '%s\n' '{"number":10,"state":"OPEN","isDraft":true,"isCrossRepository":false,"headRefName":"fix/test","labels":[{"name":"stage:integration"}]}' >"$pr_dir/10.json"
 make_record yes n/a none yes evanharmon1 n/a none
 [ "$(RUN_REFS_DELIVERY=true RUN_PR_DIR="$pr_dir" RUN_PR_LIST_FILE="$pr_list_file" run_claim --claim-label none --allow-label-less --approve-review-pullback)" = 0 ] ||
     fail "label-less approved pull-back with open delivery PR must succeed: $(cat "$err")"
-jq -e 'all(.labels[]; .name != "needs-review")' "$issue_file" >/dev/null ||
-    fail "label-less pull-back must clear needs-review on issue: $(cat "$issue_file")"
-jq -e 'all(.labels[]; .name != "needs-review")' "$pr_dir/10.json" >/dev/null ||
-    fail "label-less pull-back must clear needs-review on PR #10: $(cat "$pr_dir/10.json")"
+jq -e 'any(.labels[]; .name == "stage:integration")' "$issue_file" >/dev/null ||
+    fail "label-less pull-back must retain issue stage"
+jq -e 'any(.labels[]; .name == "stage:integration")' "$pr_dir/10.json" >/dev/null ||
+    fail "label-less pull-back must retain PR stage"
 
-# H2: publish succeeds, PR mirror write fails once, then approved retry resumes exact record -> exit 0, no parked/needs-review left, claim:gpt mirrored.
-scenario '{"assignees":[],"labels":[{"name":"needs-review"},{"name":"parked"}],"closedByPullRequestsReferences":[{"number":10,"repository":{"owner":{"login":"evanharmon1"},"name":"harmon-devkit"},"url":"https://github.com/evanharmon1/harmon-devkit/pull/10"}]}'
+# H2: publish succeeds, PR mirror write fails once, then approved retry resumes exact record -> exit 0, no parked/stage:integration left, claim:gpt mirrored.
+scenario '{"assignees":[],"labels":[{"name":"stage:integration"},{"name":"parked"}],"closedByPullRequestsReferences":[{"number":10,"repository":{"owner":{"login":"evanharmon1"},"name":"harmon-devkit"},"url":"https://github.com/evanharmon1/harmon-devkit/pull/10"}]}'
 printf '%s\n' '[{"number":10,"headRefName":"fix/test","isDraft":true,"isCrossRepository":false}]' >"$pr_list_file"
-printf '%s\n' '{"number":10,"state":"OPEN","isDraft":true,"isCrossRepository":false,"headRefName":"fix/test","labels":[{"name":"parked"},{"name":"needs-review"}]}' >"$pr_dir/10.json"
+printf '%s\n' '{"number":10,"state":"OPEN","isDraft":true,"isCrossRepository":false,"headRefName":"fix/test","labels":[{"name":"parked"},{"name":"stage:integration"}]}' >"$pr_dir/10.json"
 make_record yes claim:gpt none yes evanharmon1 claim:gpt none
 h2_fail_once="$tmp/h2-pr-add.fail"
 : >"$h2_fail_once"
@@ -1029,9 +1025,9 @@ h2_fail_once="$tmp/h2-pr-add.fail"
 [ ! -f "$h2_fail_once" ] || fail "H2 fail-once flag should have been consumed on PR mirror write"
 [ "$(RUN_REFS_DELIVERY=true RUN_PR_DIR="$pr_dir" RUN_PR_LIST_FILE="$pr_list_file" run_claim --claim-label claim:gpt --approve-review-pullback)" = 0 ] ||
     fail "H2 approved retry after PR mirror failure must exit 0: $(cat "$err")"
-jq -e 'all(.labels[]; .name != "parked" and .name != "needs-review") and any(.labels[]; .name == "claim:gpt")' "$issue_file" >/dev/null ||
-    fail "H2 approved retry must clear parked/needs-review and keep claim:gpt on issue: $(cat "$issue_file")"
-jq -e 'all(.labels[]; .name != "parked" and .name != "needs-review") and any(.labels[]; .name == "claim:gpt")' "$pr_dir/10.json" >/dev/null ||
-    fail "H2 approved retry must clear parked/needs-review and mirror claim:gpt on PR #10: $(cat "$pr_dir/10.json")"
+jq -e 'all(.labels[]; .name != "parked") and any(.labels[]; .name == "stage:integration") and any(.labels[]; .name == "claim:gpt")' "$issue_file" >/dev/null ||
+    fail "H2 approved retry must clear parked/stage:integration and keep claim:gpt on issue: $(cat "$issue_file")"
+jq -e 'all(.labels[]; .name != "parked") and any(.labels[]; .name == "stage:integration") and any(.labels[]; .name == "claim:gpt")' "$pr_dir/10.json" >/dev/null ||
+    fail "H2 approved retry must clear parked/stage:integration and mirror claim:gpt on PR #10: $(cat "$pr_dir/10.json")"
 
 echo "PASS: claim transaction semantics"

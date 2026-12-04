@@ -65,7 +65,7 @@ const write = (op, apply) => {
 }
 if (a[0] === 'repo' && a[1] === 'view') out('https://github.com/example/repo')
 if (a[0] === 'label' && a[1] === 'list') {
-  out(['claim:gemini', 'needs-review', 'parked', 'merge-ready'].map((name) => ({ name })))
+  out(['claim:gemini', 'stage:integration', 'parked', 'merge-ready'].map((name) => ({ name })))
 }
 if (a[0] === 'issue' && a[1] === 'view') {
   const fields = a.includes('--json') ? a[a.indexOf('--json') + 1] : ''

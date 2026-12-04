@@ -495,6 +495,72 @@ export function parseRepositories(raw, fallback) {
   return repos
 }
 
+// This explicit migration is separate from the classification writer and its
+// allowlist. The repository label stays provisioned until the operator retires it.
+const LEGACY_REVIEW = 'needs-review'
+const INTEGRATION = 'stage:integration'
+export function planReviewMigration(labels) {
+  if (!Array.isArray(labels) || labels.some((l) => typeof l !== 'string')) throw new Error('invalid labels')
+  const names = labels.map((l) => l.toLowerCase())
+  if (!names.includes(LEGACY_REVIEW)) return 'skip'
+  if (names.some((l) => (l.startsWith('stage:') && l !== INTEGRATION) || l === 'parked' || l === 'merge-ready')) return 'conflict'
+  return 'migrate'
+}
+
+export async function migrateReviewCarrier(client, repo, number, execute, report = () => {}) {
+  const path = `/repos/${repo}/issues/${number}`
+  const read = async () => {
+    const item = await client.rest('GET', path)
+    if (!item || !['open', 'closed'].includes(item.state) || !Array.isArray(item.labels) || item.labels.some((l) => typeof l.name !== 'string')) throw new Error('incomplete carrier read')
+    return item
+  }
+  let item = await read()
+  if (item.state !== 'open') return 'skip'
+  let names = item.labels.map((l) => l.name.toLowerCase())
+  const plan = planReviewMigration(names)
+  if (plan !== 'migrate') return plan
+  if (!names.includes(INTEGRATION)) report(`add ${INTEGRATION}`)
+  report(`remove ${LEGACY_REVIEW}`)
+  if (!execute) return plan
+  if (!names.includes(INTEGRATION)) {
+    await client.rest('POST', `${path}/labels`, { labels: [INTEGRATION] })
+    item = await read()
+    names = item.labels.map((l) => l.name.toLowerCase())
+    if (item.state !== 'open' || !names.includes(INTEGRATION) || planReviewMigration(names) !== 'migrate') throw new Error('destination readback failed or state changed')
+  }
+  const old = item.labels.find((l) => l.name.toLowerCase() === LEGACY_REVIEW).name
+  await client.rest('DELETE', `${path}/labels/${encodeURIComponent(old)}`)
+  item = await read()
+  names = item.labels.map((l) => l.name.toLowerCase())
+  if (!names.includes(INTEGRATION) || names.includes(LEGACY_REVIEW)) throw new Error('migration readback failed')
+  return 'migrated'
+}
+
+export async function migrateReviewLabels(env, { fetch = globalThis.fetch, print = console.log, execute = false } = {}) {
+  const repos = parseRepositories(env.RECONCILE_REPOSITORIES, env.GITHUB_REPOSITORY)
+  if (!env.GH_TOKEN || repos.length !== 1) throw new Error('migration requires GH_TOKEN and exactly one repository')
+  const repo = repos[0]
+  const client = makeClient(env.GH_TOKEN, fetch, env)
+  async function scan() {
+    const carriers = []
+    for (let page = 1; ; page++) {
+      const rows = await client.rest('GET', `/repos/${repo}/issues?state=open&per_page=100&page=${page}`)
+      if (!Array.isArray(rows) || rows.some((row) => !Number.isSafeInteger(row.number) || !Array.isArray(row.labels) || row.labels.some((l) => typeof l.name !== 'string'))) throw new Error('incomplete issue/PR listing')
+      for (const row of rows) if (row.labels.some((l) => l.name.toLowerCase() === LEGACY_REVIEW)) carriers.push(row.number)
+      if (rows.length < 100) return carriers
+    }
+  }
+  const carriers = await scan()
+  for (const number of carriers) {
+    const actions = []
+    const result = await migrateReviewCarrier(client, repo, number, execute, (action) => actions.push(action))
+    print(`${repo}#${number}: ${result}${actions.length ? ` ${actions.join('; ')}` : ''}`)
+  }
+  const remaining = execute ? (await scan()).length : carriers.length
+  print(`Remaining ${LEGACY_REVIEW} carriers: ${remaining}${execute ? '' : ' (dry run; no writes)'}`)
+  return 0
+}
+
 // Apply one issue's plan, re-read first (a human may have pinned or
 // re-classified since the walk read the issue).
 //
@@ -800,7 +866,13 @@ export async function run(
 
 const isMain = process.argv[1] && fileURLToPath(import.meta.url) === resolvePath(process.argv[1])
 if (isMain) {
-  run(process.env).then(
+  const args = process.argv.slice(2)
+  const migration = args.includes('--migrate-needs-review')
+  if (args.some((arg) => !['--migrate-needs-review', '--execute'].includes(arg)) ||
+      (args.includes('--execute') && !migration) || new Set(args).size !== args.length) {
+    console.error('classification-reconcile: invalid arguments')
+    process.exitCode = 1
+  } else (migration ? migrateReviewLabels(process.env, { execute: args.includes('--execute') }) : run(process.env)).then(
     (code) => {
       process.exitCode = code
     },

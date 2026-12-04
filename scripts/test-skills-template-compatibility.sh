@@ -30,7 +30,7 @@ for workflow in "${workflows[@]}"; do
     # token permissions, so check that separate, observed consumer obligation.
     # Job permissions replace the workflow default when present.
     if ((10#$major > 0 || 10#$minor >= 65)) &&
-        [ -f .claude/skills/track-work/assets/clear-needs-review.sh ]; then
+        [ -f .claude/skills/track-work/assets/clear-stage-integration.sh ]; then
         yq -o=json "$workflow" | jq -e '
             def can_write_prs:
                 if type == "object" then .["pull-requests"] == "write"

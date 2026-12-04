@@ -81,7 +81,7 @@ if [ "${MOCK_CLAIM_FAIL:-}" = yes ]; then
     exit 6
 fi
 if [ "${MOCK_CLAIM_REQUIRE_APPROVAL:-}" = yes ] && [[ " $* " != *" --approve-review-pullback "* ]]; then
-    echo 'needs-review requires --approve-review-pullback' >&2
+    echo 'simulated restore refusal' >&2
     exit 7
 fi
 if [ "${MOCK_CLAIM_REQUIRE_PR:-}" = yes ] && [[ " $* " != *" --pr "* ]]; then
@@ -1524,7 +1524,7 @@ assert.equal((helperLog().match(/--idempotency-key ([a-f0-9]{64})/g) ?? []).leng
 lifecycle.ok('fix-request', { flags: ['--issue', '1'] })
 const beforeFailedReactivation = readFileSync(lifecycle.canonical, 'utf8')
 process.env.MOCK_CLAIM_REQUIRE_APPROVAL = 'yes'
-lifecycle.refuse('reactivate', { flags: ['--issue', '1'] }, /reactivation claim restoration failed.*needs-review requires/)
+lifecycle.refuse('reactivate', { flags: ['--issue', '1'] }, /reactivation claim restoration failed.*simulated restore refusal/)
 assert.equal((helperLog().match(/restore /g) ?? []).length, 1, 'default reactivation reaches helper without approval and is refused')
 delete process.env.MOCK_CLAIM_REQUIRE_APPROVAL
 process.env.MOCK_CLAIM_FAIL = 'yes'
@@ -2499,7 +2499,7 @@ ac5_head="1234567890abcdef1234567890abcdef12345678"
 cat >"$ac5/state.json" <<JSON
 {
   "viewer": "evanharmon1",
-  "repo_labels": ["claim:gpt", "needs-review", "parked", "merge-ready", "blocked", "feature"],
+  "repo_labels": ["claim:gpt", "stage:integration", "parked", "merge-ready", "blocked", "feature"],
   "issues": {
     "1": {
       "number": 1,
@@ -2735,16 +2735,16 @@ PY
     # Publication-time mirror step: claim-transaction takes resume_exact and mirrors active claim labels onto PR #101 without writing a duplicate claim record.
     "$ac5_lc" claim --repo evanharmon1/ac5 --issue 1 --pr 101 --branch issue-1 --record-file "$ac5/claim.md" --claim-label claim:gpt --family gpt --runtime-environment coder --registry-snapshot "$ac5/registry.json" >/dev/null
     "$ac5_lc" review-entry --repo evanharmon1/ac5 --issue 1 --pr 101 --branch issue-1 >/dev/null
-    [ "$(ac5_labels issue 1)" = "claim:gpt,feature,needs-review" ] || fail "AC5 step 2 issue labels wrong: $(ac5_labels issue 1)"
-    [ "$(ac5_labels pr 101)" = "claim:gpt,needs-review" ] || fail "AC5 step 2 PR labels wrong: $(ac5_labels pr 101)"
+    [ "$(ac5_labels issue 1)" = "claim:gpt,feature,stage:integration" ] || fail "AC5 step 2 issue labels wrong: $(ac5_labels issue 1)"
+    [ "$(ac5_labels pr 101)" = "claim:gpt,stage:integration" ] || fail "AC5 step 2 PR labels wrong: $(ac5_labels pr 101)"
     jq -e '.revisions[-1].plan | (.lanes | length == 1) and (.issues[0].verdict == "valid") and (.issues[0].pr == 101) and ((.merge_queue // []) | length == 0)' "$ac5/repo/.git/dev-flow-v2/slates/s/plan.json" >/dev/null || fail "AC5 step 2 plan must retain Working slot"
 
     # Integration fix round keeps claim and Working slot
     node "$ac5_reviser" fix-request --slate s --session owner --owner-token "$ac5_token" --issue 1 --reason 'codex finding' >/dev/null
     "$ac5_lc" fix-round --repo evanharmon1/ac5 --issue 1 --pr 101 --branch issue-1 >/dev/null
     node "$ac5_reviser" reactivate --slate s --session owner --owner-token "$ac5_token" --issue 1 --reason 'fixing finding' >/dev/null
-    [ "$(ac5_labels issue 1)" = "claim:gpt,feature" ] || fail "AC5 step 3 issue labels wrong: $(ac5_labels issue 1)"
-    [ "$(ac5_labels pr 101)" = "claim:gpt" ] || fail "AC5 step 3 PR labels wrong: $(ac5_labels pr 101)"
+    [ "$(ac5_labels issue 1)" = "claim:gpt,feature,stage:integration" ] || fail "AC5 step 3 issue labels wrong: $(ac5_labels issue 1)"
+    [ "$(ac5_labels pr 101)" = "claim:gpt,stage:integration" ] || fail "AC5 step 3 PR labels wrong: $(ac5_labels pr 101)"
     jq -e '.revisions[-1].plan | (.lanes | length == 1) and (.issues[0].verdict == "valid")' "$ac5/repo/.git/dev-flow-v2/slates/s/plan.json" >/dev/null || fail "AC5 step 3 plan must keep Working slot"
 
     # Passing gate handoff releases claim on issue + PR, parks idempotently, and promotes cleanly
@@ -2780,8 +2780,8 @@ assert.equal(await done, 0, stderr)
 assert.match(stderr, /record committed; projection failed:.*retry stage-labels\.mjs reconcile/s)
 console.log('  PASS: real handoff projects after plan and dispatch mutex release, even with a 20-second failing GitHub read')
 JS
-    [ "$(ac5_labels issue 1)" = "feature" ] || fail "AC5 step 4 issue should have claim cleared: $(ac5_labels issue 1)"
-    [ "$(ac5_labels pr 101)" = "" ] || fail "AC5 step 4 PR should have claim cleared: $(ac5_labels pr 101)"
+    [ "$(ac5_labels issue 1)" = "feature,stage:integration" ] || fail "AC5 step 4 issue should have claim cleared and failed projection retained: $(ac5_labels issue 1)"
+    [ "$(ac5_labels pr 101)" = "stage:integration" ] || fail "AC5 step 4 PR should have claim cleared and failed projection retained: $(ac5_labels pr 101)"
     jq -e '.revisions[-1].plan | (.lanes | length == 0) and (.issues[0].verdict == "handed-off") and (.merge_queue == [{issue:1,pr:101}])' "$ac5/repo/.git/dev-flow-v2/slates/s/plan.json" >/dev/null || fail "AC5 step 4 plan handoff wrong"
 
     "$ac5_lc" park --repo evanharmon1/ac5 --issue 1 --pr 101 --branch issue-1 >/dev/null

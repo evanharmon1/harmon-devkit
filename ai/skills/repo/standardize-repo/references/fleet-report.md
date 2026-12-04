@@ -29,7 +29,7 @@ executable path for tests; it is never shell code. GitHub.com issue identities
 are explicit `repo` and `number` pairs; this version does not support other hosts.
 
 At **each lane transition** (including planned, working, draft publication,
-needs-review, blocked, parked, merge-ready, merged, closed, and no-change), the
+stage:integration, blocked, parked, merge-ready, merged, closed, and no-change), the
 lane returns its updated input row to the parent. The parent refreshes the run
 snapshot and runs `python3 assets/fleet-report.py write --input /path/to/run-report.json`.
 The parent runs that same command again **after its reconcile writes and
@@ -126,7 +126,7 @@ There are no generated timestamps.
   and `state`. References use positive issue numbers and `owner/name` strings.
   The epic and tracking targets must all differ. No repository is inferred from
   the shell's current directory or gh defaults.
-- `state` is one of `planned`, `working`, `draft`, `needs-review`, `parked`,
+- `state` is one of `planned`, `working`, `draft`, `stage:integration`, `parked`,
   `merge-ready`, `merged`, `closed`, `blocked`, `no-change`. These are report
   values, not a second set of labels. `pr` is a positive PR number or null;
   `head` is a full lowercase 40-hex commit SHA or null. Absent values mean no PR

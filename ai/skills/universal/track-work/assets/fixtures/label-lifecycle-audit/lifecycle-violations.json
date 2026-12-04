@@ -24,7 +24,7 @@
     "41": {
       "number": 41,
       "state": "OPEN",
-      "labels": [{"name": "slated"}, {"name": "needs-review"}],
+      "labels": [{"name": "slated"}, {"name": "stage:integration"}],
       "assignees": [],
       "closedByPullRequestsReferences": [
         {"number": 402, "repository": {"owner": {"login": "evanharmon1"}, "name": "harmon-devkit"}}
@@ -125,7 +125,7 @@
       "headRefName": "feat-41",
       "headRefOid": "4020402040204020402040204020402040204020",
       "baseRefName": "main",
-      "labels": [{"name": "needs-review"}]
+      "labels": [{"name": "stage:integration"}]
     },
     "501": {
       "number": 501,
@@ -175,7 +175,7 @@
       "headRefName": "feat-70",
       "headRefOid": "7020702070207020702070207020702070207020",
       "baseRefName": "main",
-      "labels": [{"name": "needs-review"}]
+      "labels": [{"name": "stage:integration"}]
     },
     "703": {
       "number": 703,

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # claim-release-merged.sh — process delivery references after a PR ends.
 # CLAIM_RELEASE_EVENT: merged (default) or closed-unmerged.
-# CLAIM_RELEASE_ACTION: release (default) or clear-needs-review. The latter
+# CLAIM_RELEASE_ACTION: release (default) or clear-stage-integration. The latter
 # is independent of claim attribution and no-ops when its helper is absent.
 #
 # A PR may complete one work unit while its issue stays open for a later phase
@@ -28,10 +28,10 @@ closed-unmerged)
 esac
 case "$action" in
 release) release_script="${RELEASE_CLAIM_SCRIPT:-./.claude/skills/track-work/assets/release-claim.sh}" ;;
-clear-needs-review)
-    release_script="${CLEAR_NEEDS_REVIEW_SCRIPT:-./.claude/skills/track-work/assets/clear-needs-review.sh}"
+clear-stage-integration)
+    release_script="${CLEAR_STAGE_INTEGRATION_SCRIPT:-./.claude/skills/track-work/assets/clear-stage-integration.sh}"
     if [ ! -e "$release_script" ]; then
-        echo "needs-review helper is not vendored — nothing to clear"
+        echo "stage:integration helper is not vendored — nothing to clear"
         exit 0
     fi
     ;;
@@ -65,7 +65,7 @@ if [ "$event" = closed-unmerged ]; then
         exit 0
     fi
 fi
-if [ "$event" = closed-unmerged ] || [ "$action" = clear-needs-review ]; then
+if [ "$event" = closed-unmerged ] || [ "$action" = clear-stage-integration ]; then
     # Keep same-repository closing links, including UI-only links that remain
     # open after non-default-base merges. A failed lookup must fail the job,
     # while still processing body-derived candidates through the shared parser.
@@ -205,7 +205,7 @@ fi
 while IFS= read -r issue; do
     [ -n "$issue" ] || continue
     rc=0
-    if [ "$action" = clear-needs-review ]; then
+    if [ "$action" = clear-stage-integration ]; then
         if [ "$event" = merged ]; then
             # Both closing keywords and Refs can leave issues open (notably
             # on a non-default-base merge). The issue-close job covers only
@@ -220,7 +220,7 @@ while IFS= read -r issue; do
         fi
         "$release_script" --repo "$GH_REPO" --issue "$issue" || rc=$?
         if [ "$rc" -ne 0 ]; then
-            echo "issue #$issue: needs-review cleanup failed with exit $rc — continuing" >&2
+            echo "issue #$issue: stage:integration cleanup failed with exit $rc — continuing" >&2
             job_rc="$rc"
         fi
         continue

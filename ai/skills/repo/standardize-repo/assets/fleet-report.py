@@ -131,7 +131,7 @@ def validate(data):
         require(target[0] == name.lower(), "tracking issue must belong to its repository")
         require(target not in targets, "duplicate issue target")
         targets.add(target)
-        require(row.get("state") in ("planned", "working", "draft", "needs-review", "parked",
+        require(row.get("state") in ("planned", "working", "draft", "stage:integration", "parked",
                                     "merge-ready", "merged", "closed", "blocked", "no-change"),
                 "invalid lifecycle state")
         head = row.get("head")

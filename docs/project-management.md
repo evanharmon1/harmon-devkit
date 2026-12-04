@@ -1,5 +1,12 @@
 # Project Management
 
+After the label migration ships, the maintainer runs
+`node scripts/classification-reconcile.mjs --migrate-needs-review` to inspect
+the dry run, then repeats with `--execute` in a quiescent maintenance window.
+Resolve every reported conflict and repeat until the completed run reports zero
+remaining carriers; only then delete the `needs-review` repository label. The
+registry entry protects that label until its subsequent retirement.
+
 How work is tracked for Harmon DevKit in **GitHub Projects**.
 
 ## One default project per owner
@@ -535,7 +542,7 @@ only; the other role tiers come from the resolved rigor profile. A
 
 The Agent queue is the set of issues an agent may start. Per the
 [label transition table](dev-loop/label-lifecycle.md), exclude issues carrying
-`claim:*`, `parked`, `merge-ready`, `needs-review` or `blocked`, and issues with
+`claim:*`, `parked`, `merge-ready`, `stage:integration` or `blocked`, and issues with
 an open delivery PR. `slated` alone is membership, not an exclusion. It requires a human
 **Priority**: an issue with only a Priority (AI) is not startable, and an agent
 asks first. Priority (AI) only orders issues within a Priority rung and admits
@@ -771,7 +778,7 @@ the taxonomy table below is generated from) and the starter set is created by
   the special case
 - **Slate membership** — `slated` marks that an issue belongs to an orchestrator
   slate. It is membership only, not a state or ownership marker; it may coexist
-  with `claim:*`, `parked`, `merge-ready`, `needs-review` and `blocked`, and
+  with `claim:*`, `parked`, `merge-ready`, `stage:integration` and `blocked`, and
   counts toward no ceiling. `/orchestrate` automation that applies and removes
   it is pending harmon-devkit#1688; until it lands, nothing applies the label
   (it is provisioned but unused). The [harmon-devkit label transition table](https://github.com/evanharmon1/harmon-devkit/blob/3b23072e279bbede7ea7aa431ad307b251a01e9d/docs/dev-loop/label-lifecycle.md)
@@ -1964,7 +1971,7 @@ view**). Keep the saved set small; **slice the one board** (below) for the rest.
   exclusions in [The Agent queue](#the-agent-queue), as defined by the
   [label transition table](dev-loop/label-lifecycle.md). The **predicate** is
   authoritative: **open**, **triaged** (no `needs-triage`), no ownership label (**`claim:*`** or a legacy **`agent:*`** alias), not
-  **`human`**, not **`needs-review`**, **no open delivery PR**, not blocked, and **`Priority` set** — an
+  **`human`**, not **`stage:integration`**, **no open delivery PR**, not blocked, and **`Priority` set** — an
   issue with only a `Priority (AI)` is not startable, an agent asks first
   (harmon-init's ADR 2026-09-30 D7). `Status` plays no part in it. **Not blocked** means neither an
   open blocked-by relationship nor the `blocked` label. **Order** is by
@@ -1977,7 +1984,7 @@ view**). Keep the saved set small; **slice the one board** (below) for the rest.
   view only approximates the predicate. It filters on `is:issue` and `is:open`
   (auto-add puts pull requests on the board too). Projects label filters match
   **concrete** values, not prefixes, so it excludes `parked`, `merge-ready`,
-  `needs-review`, `blocked`, each registered
+  `stage:integration`, `blocked`, each registered
   `claim:<family>` label, each `claim:<family>:<model>` refinement label in use
   (a model-level label on its own is still a live claim, one an older claim left
   behind, since current claims always apply the family label too), and each
@@ -2013,20 +2020,18 @@ view**). Keep the saved set small; **slice the one board** (below) for the rest.
   work and whoever takes an item first confirms it has no open blocked-by (the
   issue's `blockedBy` data, see [Blocked is not a
   status](#blocked-is-not-a-status)).
-- **Needs review** — table, `is:issue is:open` and the **`needs-review`**
+- **Integration** — table, `is:issue is:open` and the **`stage:integration`**
   label. On an organization it shows the `Priority` and `Priority (AI)` columns
   and sorts by `Priority`, then `Priority (AI)`. On a personal account both
   priority families are labels and share the single Labels column, where both
   priority labels appear, so it shows that column and is read by effective
-  priority (a view cannot sort by a label). It lists delivery PRs on which an
-  agent still owes review triggers, responses, fixes, or adjudications. The
-  marker clears when the agent owes none, including handoff to a human for
-  review or merge, or when work returns to fix rounds and the claim takes over.
-  The label sits on both the issue and its delivery PR. An issue with an open
+  priority (a view cannot sort by a label). It lists issues whose run has entered
+  integration, including remediation and pull-back. The label sits on both the
+  issue and its delivery PR and clears at handoff. An issue with an open
   delivery PR stays out of the Agent queue even after this label clears.
   It also clears when the issue closes or the delivery PR ends (merged into
   any branch or closed unmerged). A PR waiting on a human uses `merge-ready`
-  or `parked`, not `needs-review`. The close-event
+  or `parked`. The close-event
   workflow calls the vendored cleanup helper independently of claim release;
   an absent helper is a runtime no-op.
 - **Planning** — table, grouped by **`Product`** (or `Type`, on an organization), sorted by

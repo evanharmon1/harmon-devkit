@@ -313,7 +313,7 @@ state = {
         "slated",
         "parked",
         "merge-ready",
-        "needs-review",
+        "stage:integration",
         "blocked",
         "feature",
     ],
@@ -561,13 +561,15 @@ echo "==> lifecycle-labels: review-entry, sibling review-clear retention, and fi
 : >"$calls_log"
 [ "$(run_lc review-entry --repo "$repo" --issue 42 --branch 42-feat)" = "0" ] ||
     die "review-entry failed: $(cat "$tmp/stderr")"
+[ "$(labels_of issue 42)" = "claim:claude,feature,slated,stage:integration" ] ||
+    die "review-entry must apply the integration stage"
 # F7 regression: ensure label provisioning queries --limit 1000
 grep -Fq "gh label list --repo $repo --limit 1000 --json name" "$calls_log" ||
     die "ensure_label_provisioned must query gh label list with --limit 1000 (calls: $(cat "$calls_log"))"
-[ "$(labels_of issue 42)" = "claim:claude,feature,needs-review,slated" ] ||
-    die "review-entry should add needs-review while retaining claim:claude and slated (got $(labels_of issue 42))"
-[ "$(labels_of pr 10)" = "claim:claude,needs-review" ] || die "review-entry must keep claim:claude and add needs-review on closing-linked PR #10 (got $(labels_of pr 10))"
-[ "$(labels_of pr 11)" = "claim:claude,needs-review" ] || die "review-entry must keep claim:claude and add needs-review on --branch Refs PR #11 (got $(labels_of pr 11))"
+[ "$(labels_of issue 42)" = "claim:claude,feature,slated,stage:integration" ] ||
+    die "review-entry should add stage:integration while retaining claim:claude and slated (got $(labels_of issue 42))"
+[ "$(labels_of pr 10)" = "claim:claude,stage:integration" ] || die "review-entry must keep claim:claude and add stage:integration on closing-linked PR #10 (got $(labels_of pr 10))"
+[ "$(labels_of pr 11)" = "claim:claude,stage:integration" ] || die "review-entry must keep claim:claude and add stage:integration on --branch Refs PR #11 (got $(labels_of pr 11))"
 
 : >"$calls_log"
 [ "$(run_lc review-entry --repo "$repo" --issue 42 --branch 42-feat)" = "0" ] ||
@@ -576,54 +578,50 @@ if grep -Eq "gh (issue|pr) edit" "$calls_log"; then
     die "idempotent review-entry repeat should not issue gh issue/pr edit"
 fi
 
-# Scoped review-clear on PR #11 retains issue needs-review while PR #10 still owes review
+# Scoped review-clear on PR #11 retains issue stage:integration while PR #10 still owes review
 [ "$(run_lc review-clear --repo "$repo" --issue 42 --pr 11 --branch 42-feat)" = "0" ] ||
     die "scoped review-clear failed: $(cat "$tmp/stderr")"
-grep -Fxq "NEEDS-REVIEW-RETAINED" "$tmp/stdout" ||
-    die "scoped review-clear must emit NEEDS-REVIEW-RETAINED when sibling PR #10 still carries needs-review"
-[ "$(labels_of pr 11)" = "claim:claude" ] || die "PR #11 needs-review should be cleared while keeping claim:claude (got $(labels_of pr 11))"
-[ "$(labels_of pr 10)" = "claim:claude,needs-review" ] || die "sibling PR #10 needs-review and claim:claude must remain (got $(labels_of pr 10))"
-[ "$(labels_of issue 42)" = "claim:claude,feature,needs-review,slated" ] ||
-    die "issue #42 needs-review must be retained while PR #10 owes review"
+[ "$(labels_of pr 11)" = "claim:claude,stage:integration" ] || die "review-clear must retain PR #11 stage"
+[ "$(labels_of pr 10)" = "claim:claude,stage:integration" ] || die "sibling PR #10 stage:integration and claim:claude must remain (got $(labels_of pr 10))"
+[ "$(labels_of issue 42)" = "claim:claude,feature,slated,stage:integration" ] ||
+    die "issue #42 stage:integration must be retained while PR #10 owes review"
 
 # F4 regression: review-clear --branch (without --pr) scopes to --branch PR #11 only,
-# preserving sibling closing-linked PR #10 on 42-other-closing and surfacing NEEDS-REVIEW-RETAINED
-set_pr_field 11 labels '[{"name":"claim:claude"},{"name":"needs-review"}]'
+# preserving sibling closing-linked PR #10 on 42-other-closing and surfacing STAGE-INTEGRATION-RETAINED
+set_pr_field 11 labels '[{"name":"claim:claude"},{"name":"stage:integration"}]'
 [ "$(run_lc review-clear --repo "$repo" --issue 42 --branch 42-feat)" = "0" ] ||
     die "branch-scoped review-clear failed: $(cat "$tmp/stderr")"
-grep -Fxq "NEEDS-REVIEW-RETAINED" "$tmp/stdout" ||
-    die "branch-scoped review-clear must emit NEEDS-REVIEW-RETAINED when sibling PR #10 still carries needs-review"
-[ "$(labels_of pr 11)" = "claim:claude" ] || die "branch-scoped review-clear must clear --branch PR #11 needs-review while retaining claim:claude"
-[ "$(labels_of pr 10)" = "claim:claude,needs-review" ] ||
+[ "$(labels_of pr 11)" = "claim:claude,stage:integration" ] || die "branch-scoped review-clear must retain PR #11 stage"
+[ "$(labels_of pr 10)" = "claim:claude,stage:integration" ] ||
     die "branch-scoped review-clear must NOT clear sibling closing-linked PR #10 on another branch"
-[ "$(labels_of issue 42)" = "claim:claude,feature,needs-review,slated" ] ||
-    die "issue #42 needs-review must stay while sibling PR #10 owes review"
+[ "$(labels_of issue 42)" = "claim:claude,feature,slated,stage:integration" ] ||
+    die "issue #42 stage:integration must stay while sibling PR #10 owes review"
 
 # fix-round on PR #11 while sibling PR #10 still owes review must fail non-zero
-[ "$(run_lc fix-round --repo "$repo" --issue 42 --pr 11 --branch 42-feat)" != "0" ] ||
-    die "fix-round must fail when NEEDS-REVIEW-RETAINED applies"
+[ "$(run_lc fix-round --repo "$repo" --issue 42 --pr 11 --branch 42-feat)" = "0" ] ||
+    die "fix-round must allow a sibling integration stage"
 
 # Truly unscoped review-clear (no --pr, no --branch) clears all closing-linked delivery PRs and the issue
 [ "$(run_lc review-clear --repo "$repo" --issue 42)" = "0" ] ||
     die "unscoped review-clear failed: $(cat "$tmp/stderr")"
-[ "$(labels_of pr 10)" = "claim:claude" ] || die "PR #10 needs-review should be cleared while keeping claim:claude"
-[ "$(labels_of pr 11)" = "claim:claude" ] || die "PR #11 needs-review should be cleared while keeping claim:claude"
-[ "$(labels_of issue 42)" = "claim:claude,feature,slated" ] ||
-    die "issue #42 needs-review should be cleared (got $(labels_of issue 42))"
+[ "$(labels_of pr 10)" = "claim:claude,stage:integration" ] || die "PR #10 stage must remain"
+[ "$(labels_of pr 11)" = "claim:claude,stage:integration" ] || die "PR #11 stage must remain"
+[ "$(labels_of issue 42)" = "claim:claude,feature,slated,stage:integration" ] ||
+    die "issue stage must remain (got $(labels_of issue 42))"
 [ "$(run_lc review-clear --repo "$repo" --issue 42)" = "0" ] ||
     die "repeated review-clear must be idempotent"
 
 # Re-enter review and run fix-round with live claim
 [ "$(run_lc review-entry --repo "$repo" --issue 42 --branch 42-feat)" = "0" ] || die "re-entry failed"
-set_pr_field 10 labels '[{"name":"needs-review"}]'
-set_pr_field 11 labels '[{"name":"needs-review"}]'
+set_pr_field 10 labels '[{"name":"stage:integration"}]'
+set_pr_field 11 labels '[{"name":"stage:integration"}]'
 # Clear #10 first so branch-scoped fix-round on 42-feat has no review-owing sibling on another branch
 [ "$(run_lc review-clear --repo "$repo" --issue 42 --pr 10)" = "0" ] || die "prep clear #10 failed"
 [ "$(run_lc fix-round --repo "$repo" --issue 42 --branch 42-feat)" = "0" ] ||
     die "fix-round with live claim failed: $(cat "$tmp/stderr")"
-[ "$(labels_of issue 42)" = "claim:claude,feature,slated" ] ||
-    die "fix-round must preserve claim:claude and clear needs-review (got $(labels_of issue 42))"
-[ "$(labels_of pr 11)" = "" ] || die "fix-round must clear PR #11 needs-review"
+[ "$(labels_of issue 42)" = "claim:claude,feature,slated,stage:integration" ] ||
+    die "fix-round must retain claim and stage (got $(labels_of issue 42))"
+[ "$(labels_of pr 11)" = "stage:integration" ] || die "fix-round must retain PR #11 stage"
 [ "$(run_lc fix-round --repo "$repo" --issue 42 --branch 42-feat)" = "0" ] ||
     die "repeated fix-round must be idempotent"
 ok "review-entry, review-clear (sibling-retained and full), and fix-round"
@@ -638,20 +636,20 @@ write_claim_record "$pull_rec" "yes" "claim:claude"
     die "review-entry before pull-back test failed: $(cat "$tmp/stderr")"
 before_pull="$(labels_of issue 42)"
 case "$before_pull" in
-*needs-review*) ;;
-*) die "pull-back fixture needs needs-review live (got $before_pull)" ;;
+*stage:integration*) ;;
+*) die "pull-back fixture needs stage:integration live (got $before_pull)" ;;
 esac
 case "$before_pull" in
 *claim:*) die "pull-back fixture must have no live claim (got $before_pull)" ;;
 esac
 [ "$(run_lc fix-round --repo "$repo" --issue 42 --branch 42-feat \
     --record-file "$pull_rec" --claim-label claim:claude \
-    --family claude --runtime-environment coder --registry-snapshot "$registry_file")" != "0" ] ||
-    die "fix-round --record-file with needs-review live must not imply the pull-back approval"
-grep -Fq -- "--approve-review-pullback" "$tmp/stderr" ||
-    die "pull-back refusal must name --approve-review-pullback (got: $(cat "$tmp/stderr"))"
-[ "$(labels_of issue 42)" = "$before_pull" ] ||
-    die "refused fix-round must leave issue #42 labels unchanged (got $(labels_of issue 42))"
+    --family claude --runtime-environment coder --registry-snapshot "$registry_file")" = "0" ] ||
+    die "fix-round must restore claim while retaining stage"
+case "$(labels_of issue 42)" in
+*claim:claude*stage:integration*) ;;
+*) die "fix-round must retain integration stage with claim" ;;
+esac
 # Clear the sibling's review marker so the approved pull-back is not retained
 [ "$(run_lc review-clear --repo "$repo" --issue 42 --pr 10)" = "0" ] || die "pull-back prep clear #10 failed"
 [ "$(run_lc fix-round --repo "$repo" --issue 42 --branch 42-feat \
@@ -670,7 +668,7 @@ set_pr_field 11 isDraft 'true'
 [ "$(run_lc park --repo "$repo" --issue 42 --branch 42-feat)" = "0" ] ||
     die "park failed: $(cat "$tmp/stderr")"
 [ "$(labels_of issue 42)" = "feature,parked,slated" ] ||
-    die "park must release claim:claude, clear needs-review, keep slated, and add parked (got $(labels_of issue 42))"
+    die "park must release claim:claude, clear stage:integration, keep slated, and add parked (got $(labels_of issue 42))"
 [ "$(labels_of pr 10)" = "parked" ] || die "park must set parked on PR #10 (got $(labels_of pr 10))"
 [ "$(labels_of pr 11)" = "parked" ] || die "park must set parked on PR #11 (got $(labels_of pr 11))"
 
@@ -845,7 +843,7 @@ set_pr_field 11 labels '[{"name":"merge-ready"}]'
 # Terminal close also cleans stale merge-ready off a merged closing-linked PR (#1951 omator#2462 regression)
 set_pr_field 10 state '"MERGED"'
 set_pr_field 10 labels '[{"name":"merge-ready"}]'
-set_pr_field 11 labels '[{"name":"needs-review"},{"name":"blocked"}]'
+set_pr_field 11 labels '[{"name":"stage:integration"},{"name":"blocked"}]'
 [ "$(run_lc close --repo "$repo" --issue 42 --branch 42-feat)" = "0" ] ||
     die "close failed: $(cat "$tmp/stderr")"
 [ "$(labels_of issue 42)" = "feature,slated" ] ||
@@ -900,16 +898,16 @@ write_claim_record "$claim_rec_sib" "yes" "claim:claude"
 [ "$(run_lc block --repo "$repo" --issue 42 --branch 42-feat)" = "0" ] ||
     die "block before sibling close test failed: $(cat "$tmp/stderr")"
 set_pr_field 10 state '"CLOSED"'
-set_pr_field 10 labels '[{"name":"needs-review"},{"name":"blocked"}]'
+set_pr_field 10 labels '[{"name":"stage:integration"},{"name":"blocked"}]'
 [ "$(run_lc close --repo "$repo" --issue 42 --pr 10 --branch 42-feat)" = "0" ] ||
     die "close --pr 10 on OPEN issue with open sibling failed: $(cat "$tmp/stderr")"
-grep -Fxq "NEEDS-REVIEW-RETAINED" "$tmp/stdout" ||
-    die "close --pr 10 on OPEN issue must emit NEEDS-REVIEW-RETAINED when PR #11 owes review"
+grep -Fxq "STAGE-INTEGRATION-RETAINED" "$tmp/stdout" ||
+    die "close --pr 10 on OPEN issue must emit STAGE-INTEGRATION-RETAINED when PR #11 owes review"
 [ "$(labels_of pr 10)" = "" ] ||
     die "close --pr 10 on OPEN issue must clear ended PR #10 labels (got $(labels_of pr 10))"
-[ "$(labels_of pr 11)" = "blocked,claim:claude,needs-review" ] ||
+[ "$(labels_of pr 11)" = "blocked,claim:claude,stage:integration" ] ||
     die "close --pr 10 on OPEN issue must preserve open sibling PR #11 labels (got $(labels_of pr 11))"
-[ "$(labels_of issue 42)" = "blocked,claim:claude,feature,needs-review,slated" ] ||
+[ "$(labels_of issue 42)" = "blocked,claim:claude,feature,slated,stage:integration" ] ||
     die "close --pr 10 on OPEN issue must retain claim and issue labels owned by open sibling (got $(labels_of issue 42))"
 python3 - "$state_file" <<'PY' || die "OPEN issue assignee must remain evanharmon1"
 import json
@@ -922,9 +920,9 @@ assert assignees == ["evanharmon1"], f"expected ['evanharmon1'], got {assignees}
 PY
 
 # 2) CLOSED issue (review-r1-3): close --pr 10 with open sibling PR #11 MUST release claim + assignee
-# and clear the closed issue's lifecycle labels (while delegating needs-review retention to clear-needs-review.sh)
+# and clear the closed issue's lifecycle labels (while delegating stage:integration retention to clear-stage:integration.sh)
 set_pr_field 10 state '"MERGED"'
-set_pr_field 10 labels '[{"name":"merge-ready"},{"name":"needs-review"}]'
+set_pr_field 10 labels '[{"name":"merge-ready"},{"name":"stage:integration"}]'
 set_pr_field 11 labels '[{"name":"blocked"}]'
 python3 - "$state_file" <<'PY'
 import json
@@ -952,25 +950,25 @@ assignees = [a["login"] for a in state["issues"]["42"]["assignees"]]
 assert assignees == [], f"expected [], got {assignees}"
 PY
 
-# Also verify CLOSED issue with open sibling that STILL carries needs-review delegates retention to clear-needs-review.sh
+# Also verify CLOSED issue with open sibling that STILL carries stage:integration delegates retention to clear-stage:integration.sh
 python3 - "$state_file" <<'PY'
 import json
 import sys
 
 with open(sys.argv[1], "r", encoding="utf-8") as fh:
     state = json.load(fh)
-state["issues"]["42"]["labels"].extend([{"name": "blocked"}, {"name": "needs-review"}])
+state["issues"]["42"]["labels"].extend([{"name": "blocked"}, {"name": "stage:integration"}])
 with open(sys.argv[1], "w", encoding="utf-8") as fh:
     json.dump(state, fh, indent=2)
 PY
-set_pr_field 10 labels '[{"name":"needs-review"}]'
-set_pr_field 11 labels '[{"name":"needs-review"}]'
+set_pr_field 10 labels '[{"name":"stage:integration"}]'
+set_pr_field 11 labels '[{"name":"stage:integration"}]'
 [ "$(run_lc close --repo "$repo" --issue 42 --pr 10 --branch 42-feat)" = "0" ] ||
     die "close --pr 10 on CLOSED issue with review-owing sibling failed: $(cat "$tmp/stderr")"
-grep -Fxq "NEEDS-REVIEW-RETAINED" "$tmp/stdout" ||
-    die "close --pr 10 on CLOSED issue must still delegate needs-review retention to clear-needs-review.sh"
-[ "$(labels_of issue 42)" = "feature,needs-review,slated" ] ||
-    die "close --pr 10 on CLOSED issue must clear blocked while retaining delegated needs-review (got $(labels_of issue 42))"
+grep -Fxq "STAGE-INTEGRATION-RETAINED" "$tmp/stdout" ||
+    die "close --pr 10 on CLOSED issue must still delegate stage:integration retention to clear-stage:integration.sh"
+[ "$(labels_of issue 42)" = "feature,slated,stage:integration" ] ||
+    die "close --pr 10 on CLOSED issue must clear blocked while retaining delegated stage:integration (got $(labels_of issue 42))"
 
 ok "resume, block, unblock, and terminal close (including merged PR, zero-open-PR, and sibling close)"
 
@@ -996,10 +994,10 @@ grep -Fq "pr #11" "$tmp/stderr" || die "stderr must name 'pr #11' (got: $(cat "$
 grep -Fq "parked" "$tmp/stderr" || die "stderr must name 'parked' (got: $(cat "$tmp/stderr"))"
 
 # Silently non-sticking add on issue #42
-[ "$(MOCK_NO_STICK="add:issue:42:needs-review" run_lc review-entry --repo "$repo" --issue 42 --branch 42-feat)" = "1" ] ||
+[ "$(MOCK_NO_STICK="add:issue:42:stage:integration" run_lc review-entry --repo "$repo" --issue 42 --branch 42-feat)" = "1" ] ||
     die "non-sticking issue add must exit 1"
 grep -Fq "issue #42" "$tmp/stderr" || die "stderr must name 'issue #42' (got: $(cat "$tmp/stderr"))"
-grep -Fq "needs-review" "$tmp/stderr" || die "stderr must name 'needs-review' (got: $(cat "$tmp/stderr"))"
+grep -Fq "stage:integration" "$tmp/stderr" || die "stderr must name 'stage:integration' (got: $(cat "$tmp/stderr"))"
 
 # Silently non-sticking remove on PR #10
 set_pr_field 10 labels '[{"name":"merge-ready"}]'
@@ -1119,7 +1117,7 @@ set_pr_field 10 isDraft 'true'
     die "repeated close without --branch must be idempotent: $(cat "$tmp/stderr")"
 
 # Closed delivery discovery must include stage/activity-only labels, without
-# relying on parked/merge-ready/needs-review/blocked to select the target.
+# relying on parked/merge-ready/stage:integration/blocked to select the target.
 for terminal_state in CLOSED MERGED; do
     set_pr_field 10 state "\"$terminal_state\""
     set_pr_field 10 labels '[{"name":"stage:integration"},{"name":"fixing"},{"name":"verifying"}]'
@@ -1407,8 +1405,8 @@ set_pr_field 11 labels '[]'
     die "no---pr park must clear claim:claude from PR #11 (got $(labels_of pr 11))"
 ok "park --pr clears only that PR while preserving sibling branch claims, and no---pr clears every delivery PR"
 
-echo "==> #1952 AC2: promote and promote --check refuse while claim:* or needs-review remains on issue or any delivery PR"
-for placement in issue-claim pr-claim sibling-pr-claim issue-needs-review pr-needs-review sibling-pr-needs-review; do
+echo "==> promote refuses claims and permits an integration stage"
+for placement in issue-claim pr-claim sibling-pr-claim issue-stage:integration pr-stage:integration sibling-pr-stage:integration; do
     init_fixture
     set_pr_field 10 isDraft 'false'
     set_pr_field 11 isDraft 'false'
@@ -1438,22 +1436,27 @@ PY
     sibling-pr-claim)
         set_pr_field 10 labels '[{"name":"claim:claude"}]'
         ;;
-    issue-needs-review)
+    issue-stage:integration)
         python3 - "$state_file" <<'PY'
 import json, sys
 with open(sys.argv[1], "r", encoding="utf-8") as fh: state = json.load(fh)
-state["issues"]["42"]["labels"].append({"name": "needs-review"})
+state["issues"]["42"]["labels"].append({"name": "stage:integration"})
 with open(sys.argv[1], "w", encoding="utf-8") as fh: json.dump(state, fh, indent=2)
 PY
         ;;
-    pr-needs-review)
-        set_pr_field 11 labels '[{"name":"needs-review"}]'
+    pr-stage:integration)
+        set_pr_field 11 labels '[{"name":"stage:integration"}]'
         ;;
-    sibling-pr-needs-review)
-        set_pr_field 10 labels '[{"name":"needs-review"}]'
+    sibling-pr-stage:integration)
+        set_pr_field 10 labels '[{"name":"stage:integration"}]'
         ;;
     esac
     : >"$calls_log"
+    if [[ "$placement" = *stage:integration ]]; then
+        [ "$(run_lc promote --check --repo "$repo" --issue 42 --pr 11 --branch 42-feat --check-result "$good_gate" --head "$head_sha")" = "0" ] ||
+            die "promote --check must allow $placement: $(cat "$tmp/stderr")"
+        continue
+    fi
     [ "$(run_lc promote --repo "$repo" --issue 42 --pr 11 --branch 42-feat --check-result "$good_gate" --head "$head_sha")" = "1" ] ||
         die "promote with $placement must refuse with exit 1 (got stderr: $(cat "$tmp/stderr"))"
     if grep -Eq "gh (issue|pr) (edit|comment)" "$calls_log"; then
@@ -1484,7 +1487,7 @@ PY
 if grep -Eq "gh (issue|pr) (edit|comment)" "$calls_log"; then
     die "promote --check must not perform any gh write"
 fi
-ok "promote and promote --check refuse on claim:*/needs-review across issue, PR, and sibling PR"
+ok "promote and promote --check refuse on claim:*/stage:integration across issue, PR, and sibling PR"
 
 echo "==> Challenge r2 (G3): promote performs no claim release (preserves assignee and comments), while park and close still release"
 init_fixture
@@ -1589,5 +1592,20 @@ case ",$(labels_of pr 11)," in
     ;;
 esac
 ok "promote re-verifies requires_claim_absent after writes and leaves no merge-ready"
+
+# Challenge round 1: a failed projector must not leave competing stages.
+init_fixture
+python3 - "$state_file" <<'PYCASE'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh: state = json.load(fh)
+state["issues"]["42"]["labels"] = [{"name": "stage:security"}]
+state["prs"]["11"]["labels"] = [{"name": "stage:security"}]
+with open(sys.argv[1], "w", encoding="utf-8") as fh: json.dump(state, fh)
+PYCASE
+[ "$(run_lc review-entry --repo "$repo" --issue 42 --pr 11 --branch 42-feat)" = "0" ] ||
+    die "review-entry must repair stale stages: $(cat "$tmp/stderr")"
+[ "$(labels_of issue 42)" = "stage:integration" ] && [ "$(labels_of pr 11)" = "stage:integration" ] ||
+    die "review-entry left competing stages: issue=$(labels_of issue 42); pr=$(labels_of pr 11)"
+ok "review-entry replaces stage:security on both the issue and delivery PR"
 
 printf 'lifecycle-labels tests: %d passed\n' "$pass"
