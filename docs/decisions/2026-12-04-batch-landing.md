@@ -61,6 +61,18 @@ merges. Only a human merges into the default branch, in every configuration.
 The ruleset, permission, hook and constitution changes this needs are each
 made as their own explicit, approved step.
 
+An approval requirement alone does not deliver that: today a bot credential
+can merge a PR once a human has approved it. So the default branch also gains
+a server-side restriction on who may merge, and agents merge only through a
+broker that refuses any base outside `batch/**`.
+
+### A batch cannot change its own rules
+
+The policy, registry and policy reader that govern a batch and its lanes are
+read from the default branch commit the batch started from. A lane's merge
+base is the batch, which holds agent-merged changes no human has authorized,
+so the v2 merge-base rule would let one lane lower the gates for the rest.
+
 ### Batches are bounded
 
 Target 5 issues and 24 hours; hard caps 15 issues and 72 hours; a
@@ -79,7 +91,14 @@ keyword in that commit.
 When the default branch moves or an issue must be removed, the batch is
 rebuilt on a fresh branch by replaying its commits. A replayed commit that is
 byte-identical keeps its review; one that needed conflict resolution owes a
-new one.
+new one. Removing an issue removes every issue that depends on it, and the
+rebuilt batch owes full CI and its deep review again.
+
+### A merged lane PR is still watched
+
+The orchestrator watches every lane PR and fix PR until the batch lands, and
+a late finding on any of them fails the batch handoff check until it is
+settled.
 
 ### Alternatives rejected (the explicit "not")
 

@@ -381,7 +381,16 @@ things are not keys and cannot be configured away:
 2. Every push passes a secret scan.
 3. A finding is settled and never dropped.
 4. A gate is never bypassed.
-5. The policy that governs a change is read from its merge base.
+5. The policy, the registry and the policy reader that govern a change are
+   read from the default branch, at the commit its batch started from.
+
+The fifth invariant is the v2 merge-base rule, restated for batches. A lane's
+merge base is the batch, and a batch holds changes an agent merged that no
+human has authorized yet. If the rules came from there, one lane's edit to
+`.devflow.toml` could lower the gates for every later lane in the same batch.
+So nothing in a batch changes the rules for that batch: a policy change takes
+effect when it lands. A rebuilt batch reads the rules from its new starting
+commit. An explicit operator instruction still overrides, as it does today.
 
 ## Landing
 
@@ -447,7 +456,25 @@ fixed by a **fix PR** into the batch: a short run in a fresh lane that
 branches from the batch tip. It follows the lane PR rules and lands as its own
 commit that references the issue. A batch accepts `max_fix_prs` fix PRs
 (default 3). An issue whose finding is still open at that limit is removed by
-a rebuild without its commits, and it moves to the next batch.
+a rebuild, and it moves to the next batch.
+
+Removal takes the issue's dependents with it:
+
+- Every issue in the batch that depends on the removed one, directly or
+  through other issues, is removed in the same rebuild.
+- A live lane that depends on a removed issue stops and moves with it.
+- Any other replayed commit that is not byte-identical owes a new review.
+- The rebuilt batch owes full CI and its deep review again, because its
+  contents changed.
+
+### Late findings on a merged lane PR
+
+A reviewer can post on a lane PR after it has merged into the batch. The
+orchestrator keeps watching every lane PR and fix PR in a batch until the
+batch lands, and the batch handoff check requires, read live, that none of
+them has unsettled review activity. That holds across rebuilds. A late
+finding that needs code becomes a fix PR; one that needs none is settled on
+the lane PR where it was raised.
 
 ### Limits and sealing
 
@@ -539,9 +566,22 @@ none of them is made by merging this spec:
    when a live read shows the PR's base matches `batch/**`.
 4. The wording of the constitution's first rule, which today forbids every
    `gh pr merge`.
+5. A server-side restriction on who may merge into the default branch.
 
-The "Protect Main" ruleset stays the boundary: it requires a code-owner
-approval that no agent identity can give.
+The fifth item closes a gap that exists today and matters more once agents
+merge routinely. The "Protect Main" ruleset requires a code-owner approval,
+which no agent identity can give, but it does not restrict who performs the
+merge: once a human has approved, a bot credential can merge the PR. The bot
+and agent devcontainer profiles also run no merge guard. Required properties,
+whatever the mechanism:
+
+- **Server side.** A merge into the default branch by any identity other than
+  the maintainer is rejected, whatever approvals and checks the PR has.
+- **One merge path.** In every profile, an agent merges only through a merge
+  broker. The broker reads the PR's base and head live, refuses any base
+  outside `batch/**`, merges only the head it checked, and accepts a request
+  only from the orchestration that owns the batch.
+- **Lanes.** A lane never calls the broker.
 
 ### Planning
 
@@ -574,6 +614,9 @@ in these places. Each is a requirement for the landing milestone.
 - Claim release, which happens only on a default-branch merge.
 - `delete-merged-branch.sh`, which never checks the base.
 - Review carry, which is proved per PR.
+- The cloud-review checker, which stops at a merged PR and so would miss a
+  late finding on a lane PR.
+- The policy reader's trusted source, which is the merge base today.
 - The run record, which holds one PR.
 - Lifecycle labels, mirrored per issue and PR.
 - Consumer workflows, which must trigger for PRs into `batch/**`.
@@ -673,11 +716,20 @@ push while CI runs. `after-ci` and `after-ci-first` remain as values.
 
 Every heavy gate goes through one gate runner.
 
-- **Admission.** The runner waits until the machine has the memory and CPU
-  the gate needs. It reads machine-wide load from inside the container, so it
-  works with no setup. Where a shared directory is mounted into every
-  container on the host, it also takes a slot there, which makes the
-  accounting exact across orchestrations.
+- **Admission.** The runner admits a gate only when the machine has the
+  memory and CPU the gate needs. It works in one of two modes and reports
+  which.
+  - **Reserved.** Runners that share a directory take a slot in it atomically
+    before a gate starts, so two requests are never admitted into the same
+    room. Clones in one container share such a directory with no setup.
+    Containers on one host share it when the host mounts one into each.
+  - **Best effort.** Without a shared directory across containers, each
+    runner reads machine-wide load and waits while the machine is busy. Two
+    runners can still admit at the same moment, so this mode reduces overload
+    and does not rule it out.
+
+  A host that runs orchestrations in more than one container should mount the
+  shared directory. The orchestrator's opening announcement names the mode.
 - **Worker counts.** The runner sets `TASK_CONCURRENCY` and a worker-count
   variable from its allotment. Repositories pass that to their test runners.
 - **Leases.** The runner hands a lane its port range and sandbox identity and
@@ -721,6 +773,10 @@ ruleset template belong to harmon-init.
 - [ ] Checker tiers accept offsets and respect `checker_min`.
 - [ ] A lane can branch from, and open a PR into, a batch branch.
 - [ ] The orchestrator can merge a lane PR into `batch/**` and nothing else.
+- [ ] A merge into the default branch by an agent identity is rejected server
+      side, even on an approved PR.
+- [ ] A batch and its lanes read policy from the default branch commit the
+      batch started from.
 - [ ] A batch PR lands by rebase merge with one commit per lane PR and fix PR.
 - [ ] An issue is `batched` between its lane merge and its landing, and
       closes at landing.
@@ -768,9 +824,19 @@ ruleset template belong to harmon-init.
 
 ### Scenario: an agent cannot merge into the default branch
 
-- **Given** a PR whose base is the default branch
-- **When** any agent identity attempts to merge it
-- **Then** the merge guard asks or refuses, and the ruleset rejects it
+- **Given** a PR into the default branch with a human approval and green
+  checks
+- **When** an agent identity attempts to merge it, through the broker, the
+  CLI or the API
+- **Then** the broker refuses, and the server rejects the direct attempts
+
+### Scenario: a batch cannot rewrite its own rules
+
+- **Given** a batch in which lane A's merged change lowers a gate in
+  `.devflow.toml`
+- **When** lane B, dispatched afterwards, resolves its policy
+- **Then** lane B reads the policy from the default branch commit the batch
+  started from, and the lowered gate does not apply to it
 
 ### Scenario: the default branch gets one commit per issue
 
@@ -791,6 +857,20 @@ ruleset template belong to harmon-init.
 - **When** the deep review confirms another P1 against one issue
 - **Then** the batch is rebuilt without that issue's commits, the issue loses
   `batched`, and it joins the next batch
+
+### Scenario: removing an issue removes what depends on it
+
+- **Given** a batch that holds issue A and issue B, where B is blocked by A,
+  and a live lane for issue C that is blocked by B
+- **When** A is removed from the batch
+- **Then** the rebuild leaves out A and B, C's lane stops, all three move to
+  the next batch, and the rebuilt batch runs full CI and its deep review again
+
+### Scenario: a late finding on a merged lane PR blocks the batch
+
+- **Given** a sealed batch whose CI and deep review are green
+- **When** a reviewer posts a finding on one of its merged lane PRs
+- **Then** the batch handoff check fails until that finding is settled
 
 ### Scenario: a rebuild keeps reviews that still apply
 
@@ -828,10 +908,19 @@ ruleset template belong to harmon-init.
 
 ### Scenario: two orchestrations share a machine
 
-- **Given** two orchestrations on one host, each with a lane ready to verify
-- **When** both request `verify` and the machine has room for one
-- **Then** one runs and the other waits at admission, and neither times out
+- **Given** two orchestrations on one host whose containers share the machine
+  directory, each with a lane ready to verify
+- **When** both request `verify` at the same moment and the machine has room
+  for one
+- **Then** exactly one is admitted, the other waits, and neither times out
   from load
+
+### Scenario: a runner without a shared directory says so
+
+- **Given** a container with no machine directory shared with other containers
+- **When** an orchestration starts
+- **Then** its announcement names best-effort admission, and no document or
+  report claims exact accounting for that host
 
 ### Scenario: an operator sets the lane count
 

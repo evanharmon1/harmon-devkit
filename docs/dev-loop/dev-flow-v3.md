@@ -225,6 +225,9 @@ sequenceDiagram
     R-->>LB: admitted, 8 workers, ports leased
 ```
 
-Each container runs its own copy of the runner. They agree because they read
-the same machine, and exactly where the host mounts a shared directory into
-every container.
+Each container runs its own copy of the runner. The diagram shows requests
+that arrive one after the other. When the host mounts a shared directory into
+every container, a runner takes a slot there before it starts a gate, so two
+requests at the same moment are still admitted one at a time. Without that
+directory the runners only read load, and two of them can admit together:
+that mode is best effort and is reported as such.
