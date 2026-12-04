@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Releases are cut manually with `task release:patch|minor|major` (never
 automatically on merge).
 
+## [0.77.0](https://github.com/evanharmon1/harmon-devkit/compare/v0.76.0...v0.77.0) (2026-12-04)
+
+
+### Features
+
+* **dev-flow-support:** replace needs-review with stage:integration ([#2228](https://github.com/evanharmon1/harmon-devkit/issues/2228)) ([f2875b5](https://github.com/evanharmon1/harmon-devkit/commit/f2875b53da38142aef605592d8521b2ea7716404))
+* **standardize-repo:** add a read-only status phase to the fleet run ([#2226](https://github.com/evanharmon1/harmon-devkit/issues/2226)) ([573cf1d](https://github.com/evanharmon1/harmon-devkit/commit/573cf1d943bba4f20765e0e54ba8c9b7c2c82d41))
+* **standardize-repo:** default the slash command to a fleet run built from the inventory ([#2220](https://github.com/evanharmon1/harmon-devkit/issues/2220)) ([0481c12](https://github.com/evanharmon1/harmon-devkit/commit/0481c12ada47fc73c5aba93330a09cbed9f8e03d))
+
+
+### Bug Fixes
+
+* **integrate:** harden the Codex cycle accounting edges deferred from [#1783](https://github.com/evanharmon1/harmon-devkit/issues/1783) ([#2217](https://github.com/evanharmon1/harmon-devkit/issues/2217)) ([a62df3f](https://github.com/evanharmon1/harmon-devkit/commit/a62df3f1512c424e3dbb95e838f431c458f05441))
+* **tests:** give the genuine-delay status rows slack above their latency claim ([#2225](https://github.com/evanharmon1/harmon-devkit/issues/2225)) ([21fa806](https://github.com/evanharmon1/harmon-devkit/commit/21fa806828c951149bdc768cdb399760e4d38c0d))
+* **tests:** remove wall-clock margins below 3 s from the status suite ([#2213](https://github.com/evanharmon1/harmon-devkit/issues/2213)) ([8cc26fc](https://github.com/evanharmon1/harmon-devkit/commit/8cc26fc45e6a08772aa109d2781ba10eee1b34ef))
+
 ## [0.76.0](https://github.com/evanharmon1/harmon-devkit/compare/v0.75.0...v0.76.0) (2026-12-02)
 
 
