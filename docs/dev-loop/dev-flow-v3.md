@@ -39,7 +39,7 @@ flowchart TD
 
     lgate -- "passes" --> merge["Orchestrator squash-merges into the batch"]
     merge --> batched["Issue labelled batched"]
-    batched --> more{"Batch at a target or cap?"}
+    batched --> more{"Target reached with no sealed batch waiting, or a hard cap?"}
     more -- "no" --> plan
     more -- "yes" --> seal["Batch sealed"]
 

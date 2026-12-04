@@ -151,6 +151,8 @@ milestone lands.
 | `batched` | The label on an open issue whose lane PR has merged into a batch that has not reached the default branch. |
 | ready set | The issues whose prerequisites are batched or landed and whose files no live lane holds. Replaces numbered waves. |
 | checker | The challenger and reviewer roles together. |
+| governing input | Anything that decides how a change is checked: policy, registry, reader, review guidelines, finder prompts, gate and scanner configuration. |
+| merge broker | The only path by which an agent merges, and only into a batch. |
 | fix round | One correction made before the lane PR exists. |
 | fix push | One correction pushed after the lane PR exists. |
 | cycle | One review request to a PR-side finder on one head. Used for nothing else. |
@@ -381,16 +383,25 @@ things are not keys and cannot be configured away:
 2. Every push passes a secret scan.
 3. A finding is settled and never dropped.
 4. A gate is never bypassed.
-5. The policy, the registry and the policy reader that govern a change are
-   read from the default branch, at the commit its batch started from.
+5. Every governing input of a change is read from the default branch, at the
+   commit its batch started from.
+
+A **governing input** is anything that decides how a change is checked: the
+policy file, the registry, the policy reader, the review guidelines, finder
+prompt files, the gate-guard and secret-scanner configuration, and anything
+else a gate or a reviewer takes its instructions from. That list illustrates
+the term; the property below defines it, and the implementing work enumerates
+what each gate and reviewer reads and tests each one.
 
 The fifth invariant is the v2 merge-base rule, restated for batches. A lane's
 merge base is the batch, and a batch holds changes an agent merged that no
-human has authorized yet. If the rules came from there, one lane's edit to
-`.devflow.toml` could lower the gates for every later lane in the same batch.
-So nothing in a batch changes the rules for that batch: a policy change takes
-effect when it lands. A rebuilt batch reads the rules from its new starting
-commit. An explicit operator instruction still overrides, as it does today.
+human has authorized yet. If governing inputs came from there, one lane could
+lower the gates or rewrite the reviewers' instructions for every later lane
+in the same batch. So **no governing input is read from a commit that only
+agents have merged.** A change to one takes effect when it lands. A rebuilt
+batch reads them from its new starting commit. For a single PR into the
+default branch, that commit is its merge base, as in v2. An explicit operator
+instruction still overrides, as it does today.
 
 ## Landing
 
@@ -458,14 +469,19 @@ commit that references the issue. A batch accepts `max_fix_prs` fix PRs
 (default 3). An issue whose finding is still open at that limit is removed by
 a rebuild, and it moves to the next batch.
 
-Removal takes the issue's dependents with it:
+Removal is governed by one property, which every batch handoff check tests:
+**no batch lands holding an issue whose prerequisite is not on the default
+branch, in the same batch, or in a batch ahead of it in the landing order.**
 
-- Every issue in the batch that depends on the removed one, directly or
-  through other issues, is removed in the same rebuild.
-- A live lane that depends on a removed issue stops and moves with it.
-- Any other replayed commit that is not byte-identical owes a new review.
-- The rebuilt batch owes full CI and its deep review again, because its
-  contents changed.
+So when an issue is removed:
+
+- Every batched issue that depends on it, directly or through other issues,
+  is removed from whichever open batch holds it, by a rebuild of that batch.
+- A live lane that depends on it stops and moves with it.
+- A batch that started from the tip of a rebuilt batch is rebuilt onto the
+  new one.
+- Any replayed commit that is not byte-identical owes a new review, and a
+  rebuilt batch owes full CI and its deep review again.
 
 ### Late findings on a merged lane PR
 
@@ -539,8 +555,8 @@ repository. If it does, a clean catch-up uses it and a rebuild is kept for
 conflicts.
 
 The same rule covers a batch that started from a sealed batch's tip: when the
-earlier batch lands, the later one is brought onto the default branch, and
-each open lane PR is retargeted and caught up once. The handoff check's
+earlier batch lands or is rebuilt, the later one is brought onto the new
+base, and each open lane PR is retargeted and caught up once. The handoff check's
 `base-retargeted` stop learns this one sanctioned retarget.
 
 ### Issue lifecycle
@@ -562,8 +578,8 @@ none of them is made by merging this spec:
    checks, squash only, no force-push.
 2. Permission for the orchestrator identity to merge PRs whose base matches
    `batch/**`.
-3. The merge-guard hook and the `gh pr merge` ask-rule: allow a merge only
-   when a live read shows the PR's base matches `batch/**`.
+3. A merge broker as the only agent merge path, with the agent profile's
+   blanket `gh pr merge` allowance narrowed to it.
 4. The wording of the constitution's first rule, which today forbids every
    `gh pr merge`.
 5. A server-side restriction on who may merge into the default branch.
@@ -575,13 +591,28 @@ merge: once a human has approved, a bot credential can merge the PR. The bot
 and agent devcontainer profiles also run no merge guard. Required properties,
 whatever the mechanism:
 
-- **Server side.** A merge into the default branch by any identity other than
-  the maintainer is rejected, whatever approvals and checks the PR has.
-- **One merge path.** In every profile, an agent merges only through a merge
-  broker. The broker reads the PR's base and head live, refuses any base
-  outside `batch/**`, merges only the head it checked, and accepts a request
-  only from the orchestration that owns the batch.
-- **Lanes.** A lane never calls the broker.
+- **Bot identities.** A merge into the default branch by any identity other
+  than the maintainer's is rejected by the server, whatever approvals and
+  checks the PR has.
+- **The maintainer's own login.** An attended session on the host or in the
+  `dev/` profile authenticates as the maintainer, so no server rule can tell
+  the agent from the human there. In those sessions every merge asks the
+  human first, into a batch as much as anywhere, as the merge guard and the
+  ask-rule do today. This is not a key.
+- **Unprompted merges need a bot identity.** An agent merges without asking
+  only under an identity the server refuses on the default branch. An
+  orchestration that should merge lane PRs by itself runs under one.
+- **One merge path.** An agent merges only through the merge broker, in
+  every profile. A lane never calls it.
+- **The broker merges only what was checked.** A merge is valid only for the
+  base and the head the lane handoff check read, into a batch the requesting
+  orchestration owns.
+- **A batch holds only what was authorized into it.** At seal and at every
+  batch handoff check, each commit on the batch beyond its starting commit
+  maps to a recorded, passed lane handoff check that named that batch. A
+  commit that does not is removed by a rebuild. This catches a PR retargeted
+  between the check and the merge, whatever the platform lets the broker bind
+  at merge time.
 
 ### Planning
 
@@ -616,7 +647,9 @@ in these places. Each is a requirement for the landing milestone.
 - Review carry, which is proved per PR.
 - The cloud-review checker, which stops at a merged PR and so would miss a
   late finding on a lane PR.
-- The policy reader's trusted source, which is the merge base today.
+- The trusted source of every governing input, which is the merge base
+  today: the policy reader, the review-guidelines read, and the push broker's
+  policy, registry and secret-scanner closure.
 - The run record, which holds one PR.
 - Lifecycle labels, mirrored per issue and PR.
 - Consumer workflows, which must trigger for PRs into `batch/**`.
@@ -664,8 +697,8 @@ A finder is anything that produces findings for a stage. Three kinds:
   one pass and returns the typed result, with no writes and no adjudication.
 - An `agent` finder declares its role, harness, family, prompt file, and
   optionally an exact model, tier and effort. Without a tier it uses the
-  rigor level's checker tier. Its prompt file is read at the review's base
-  revision, like the review guidelines.
+  rigor level's checker tier. Its prompt file is a governing input, like
+  the review guidelines (see Fixed invariants).
 - `task challenge` and `task review` run the stage's resolved finder list
   and take a finder and a focus on the command line. They are no longer
   bound to Codex.
@@ -686,9 +719,9 @@ push while CI runs. `after-ci` and `after-ci-first` remain as values.
 - **P2.** A confirmed P2 is fixed before the change lands. A lane fixes a
   small one in the round that finds it, and the rest before its lane PR
   merges, unless the orchestrator moves them to a sweep: fix PRs into the
-  batch before it seals. A batch does not seal with a confirmed P2 that is
-  neither fixed nor declined with evidence. Filing a confirmed P2 as a
-  follow-up needs a recorded reason and appears in the exceptions report.
+  batch before it seals. A batch seals only when every confirmed P2 is
+  fixed, declined with evidence, or filed as a follow-up with a recorded
+  reason. A filed one appears in the exceptions report.
 - **P3.** One collector issue per area holds a checklist line per P3 with its
   file and source PR. A lane brief lists the open P3s for the files the lane
   will touch, to fix in passing. A collector over its threshold becomes one
@@ -775,8 +808,10 @@ ruleset template belong to harmon-init.
 - [ ] The orchestrator can merge a lane PR into `batch/**` and nothing else.
 - [ ] A merge into the default branch by an agent identity is rejected server
       side, even on an approved PR.
-- [ ] A batch and its lanes read policy from the default branch commit the
-      batch started from.
+- [ ] A batch and its lanes read every governing input from the default
+      branch commit the batch started from.
+- [ ] A batch holds only commits whose lane handoff check named that batch,
+      and no issue whose prerequisite is behind it.
 - [ ] A batch PR lands by rebase merge with one commit per lane PR and fix PR.
 - [ ] An issue is `batched` between its lane merge and its landing, and
       closes at landing.
@@ -826,17 +861,32 @@ ruleset template belong to harmon-init.
 
 - **Given** a PR into the default branch with a human approval and green
   checks
-- **When** an agent identity attempts to merge it, through the broker, the
-  CLI or the API
+- **When** a bot identity attempts to merge it, through the broker, the CLI
+  or the API
 - **Then** the broker refuses, and the server rejects the direct attempts
+
+### Scenario: under the maintainer's login every merge asks
+
+- **Given** an attended session authenticated as the maintainer
+- **When** the agent attempts any merge, into a batch or into the default
+  branch
+- **Then** the human is asked first, and nothing merges without the answer
+
+### Scenario: a retargeted lane PR does not stay in a batch
+
+- **Given** a lane PR that passed its handoff check for one batch
+- **When** it is retargeted and merges into a different batch
+- **Then** that batch's next handoff check finds a commit with no recorded
+  check naming it, and the commit is removed by a rebuild
 
 ### Scenario: a batch cannot rewrite its own rules
 
 - **Given** a batch in which lane A's merged change lowers a gate in
-  `.devflow.toml`
-- **When** lane B, dispatched afterwards, resolves its policy
-- **Then** lane B reads the policy from the default branch commit the batch
-  started from, and the lowered gate does not apply to it
+  `.devflow.toml`, rewrites a finder prompt and loosens the secret-scanner
+  configuration
+- **When** lane B, dispatched afterwards, runs its gates and reviews
+- **Then** lane B reads all three from the default branch commit the batch
+  started from, and none of lane A's changes applies to it
 
 ### Scenario: the default branch gets one commit per issue
 
@@ -865,6 +915,15 @@ ruleset template belong to harmon-init.
 - **When** A is removed from the batch
 - **Then** the rebuild leaves out A and B, C's lane stops, all three move to
   the next batch, and the rebuilt batch runs full CI and its deep review again
+
+### Scenario: a dependent in a later batch does not outlive its prerequisite
+
+- **Given** a sealed batch that holds issue A, and a later batch, started
+  from its tip, that already holds issue B, which is blocked by A
+- **When** A is removed from the sealed batch
+- **Then** the later batch is rebuilt onto the rebuilt sealed batch without
+  B, and neither batch can pass its handoff check while it holds an issue
+  whose prerequisite is behind it
 
 ### Scenario: a late finding on a merged lane PR blocks the batch
 

@@ -64,11 +64,15 @@ made as their own explicit, approved step.
 An approval requirement alone does not deliver that: today a bot credential
 can merge a PR once a human has approved it. So the default branch also gains
 a server-side restriction on who may merge, and agents merge only through a
-broker that refuses any base outside `batch/**`.
+broker, and only into a batch. A session under the maintainer's own login
+cannot be told apart by the server, so every merge there still asks the
+human; an agent merges unprompted only under a bot identity. The spec states
+the properties.
 
 ### A batch cannot change its own rules
 
-The policy, registry and policy reader that govern a batch and its lanes are
+Every governing input of a batch and its lanes (policy, registry, policy
+reader, review guidelines, finder prompts, gate and scanner configuration) is
 read from the default branch commit the batch started from. A lane's merge
 base is the batch, which holds agent-merged changes no human has authorized,
 so the v2 merge-base rule would let one lane lower the gates for the rest.
@@ -91,8 +95,10 @@ keyword in that commit.
 When the default branch moves or an issue must be removed, the batch is
 rebuilt on a fresh branch by replaying its commits. A replayed commit that is
 byte-identical keeps its review; one that needed conflict resolution owes a
-new one. Removing an issue removes every issue that depends on it, and the
-rebuilt batch owes full CI and its deep review again.
+new one. No batch lands holding an issue whose prerequisite is not on the
+default branch, in the same batch, or in a batch ahead of it, so removing an
+issue removes its dependents from every open batch. A rebuilt batch owes full
+CI and its deep review again.
 
 ### A merged lane PR is still watched
 
