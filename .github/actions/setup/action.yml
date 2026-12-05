@@ -48,7 +48,7 @@ runs:
         # renovate: datasource=github-releases depName=koalaman/shellcheck extractVersion=^v(?<version>.+)$
         SHELLCHECK_VERSION=0.11.0
         # renovate: datasource=github-releases depName=mvdan/sh extractVersion=^v?(?<version>.+)$
-        SHFMT_VERSION=3.14.1 # pin-pair: shfmt
+        SHFMT_VERSION=3.15.0 # pin-pair: shfmt
         # renovate: datasource=github-releases depName=rhysd/actionlint extractVersion=^v?(?<version>.+)$
         ACTIONLINT_VERSION=1.7.12
         # renovate: datasource=pypi depName=yamllint
@@ -67,8 +67,8 @@ runs:
           X64|x86_64)
             shellcheck_arch=x86_64
             shfmt_arch=amd64
-            # renovate: datasource=github-release-attachments depName=mvdan/sh digestVersion=v3.14.1
-            shfmt_sha256=76e77641faa025814b77f153b29796b8e6fa2fca03e0c76a691608b86c7ea7bf # pin-pair: shfmt
+            # renovate: datasource=github-release-attachments depName=mvdan/sh digestVersion=v3.15.0
+            shfmt_sha256=f2492d84c0608cccadabf7b1f94f0b669352f17c5d19ecac5f1418b6835f5e41 # pin-pair: shfmt
             actionlint_arch=amd64
             yq_arch=amd64
             # renovate: datasource=github-release-attachments depName=mikefarah/yq digestVersion=v4.54.3
@@ -77,8 +77,8 @@ runs:
           ARM64|arm64|aarch64)
             shellcheck_arch=aarch64
             shfmt_arch=arm64
-            # renovate: datasource=github-release-attachments depName=mvdan/sh digestVersion=v3.14.1
-            shfmt_sha256=5f2db09dae91fca848f7adbdd014632e921a383863a2ad7e0450ad3aba0c6489 # pin-pair: shfmt
+            # renovate: datasource=github-release-attachments depName=mvdan/sh digestVersion=v3.15.0
+            shfmt_sha256=80d76b688845a088c186a33842ab92678de473535e8c4a52a8777d0c69bd435a # pin-pair: shfmt
             actionlint_arch=arm64
             yq_arch=arm64
             # renovate: datasource=github-release-attachments depName=mikefarah/yq digestVersion=v4.54.3
