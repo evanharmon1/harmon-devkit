@@ -5559,7 +5559,7 @@ PY_INVENTORY
 GU_INVENTORY="$STANDARDIZE_ASSETS/guarded-update-assertions.tsv"
 expect_ok "every inventoried assertion is defined exactly once where its row says" \
     inventory_holds "$GU_INVENTORY"
-sed '1,/^[^#]/{/^[^#]/s/^/renamed /}' "$GU_INVENTORY" >"$TMPROOT/inventory-renamed.tsv"
+sed '1,/^[^#]/{/^[^#]/s/^/renamed /;}' "$GU_INVENTORY" >"$TMPROOT/inventory-renamed.tsv"
 expect_fail_contains "a listed assertion missing from its file fails the inventory" \
     'defined 0 times' inventory_holds "$TMPROOT/inventory-renamed.tsv"
 GU_DUP_DIR="$TMPROOT/inventory-dup"

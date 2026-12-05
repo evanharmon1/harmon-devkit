@@ -63,7 +63,7 @@ set -euo pipefail
 script_dir="$(cd "$(dirname "$0")" && pwd)"
 
 usage() {
-    echo "usage: $0 <review|challenge> [--repo-root <path>] [--model <model>] [--reasoning <low|medium|high|xhigh>] [--require-effort] [--envelope --run-id <id> --head <sha> --stage <stage> --round <n> --slot <finder> --tier <tier> --record-dir <dir> [--registry <file>]] [--profile standardize --release <release> --frozen-render <bundle>] [--base <ref>|--uncommitted|--commit <sha>] [focus text ...]" >&2
+    echo "usage: $0 <review|challenge> [--repo-root <path>] [--model <model>] [--reasoning <low|medium|high|xhigh|max|ultra>] [--require-effort] [--envelope --run-id <id> --head <sha> --stage <stage> --round <n> --slot <finder> --tier <tier> --record-dir <dir> [--registry <file>]] [--profile standardize --release <release> --frozen-render <bundle>] [--base <ref>|--uncommitted|--commit <sha>] [focus text ...]" >&2
     echo "--require-effort: fail on mismatched or unknown effective effort (default: warn and preserve CLI status)" >&2
 }
 
@@ -86,10 +86,14 @@ esac
 
 # Ordinarily the trusted runner lives inside the checkout it reviews. A
 # confidence-stage launcher can instead hold these runner/library bytes fixed
-# and point them at a separate candidate checkout. Strip only this runner-owned
-# option; review-scope.sh receives every remaining argument unchanged.
+# and point them at a separate candidate checkout. Strip the runner-owned
+# options; review-scope.sh receives the scope/profile options and focus text.
 repo_root="$script_dir/.."
 repo_root_seen=false
+review_model="gpt-6.1-sol"
+review_reasoning="high"
+model_set=false
+reasoning_set=false
 review_args=()
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -102,6 +106,59 @@ while [ "$#" -gt 0 ]; do
         repo_root="$2"
         repo_root_seen=true
         shift 2
+        ;;
+    --model)
+        [ $# -ge 2 ] || {
+            echo "--model requires a value" >&2
+            exit 2
+        }
+        [ "$model_set" = false ] || {
+            echo "--model may be specified only once" >&2
+            exit 2
+        }
+        [[ "$2" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || {
+            echo "invalid model name: $2" >&2
+            exit 2
+        }
+        review_model="$2"
+        model_set=true
+        shift 2
+        ;;
+    --reasoning)
+        [ $# -ge 2 ] || {
+            echo "--reasoning requires a value" >&2
+            exit 2
+        }
+        [ "$reasoning_set" = false ] || {
+            echo "--reasoning may be specified only once" >&2
+            exit 2
+        }
+        case "$2" in
+        low | medium | high | xhigh | max | ultra) review_reasoning="$2" ;;
+        *)
+            echo "unsupported reasoning level: $2" >&2
+            exit 2
+            ;;
+        esac
+        reasoning_set=true
+        shift 2
+        ;;
+    --base | --commit | --profile | --release | --frozen-render | --run-id | --head | --stage | --round | --slot | --tier | --record-dir | --registry)
+        [ $# -ge 2 ] || {
+            echo "$1 requires a value" >&2
+            exit 2
+        }
+        review_args+=("$1" "$2")
+        shift 2
+        ;;
+    --uncommitted | --require-effort | --envelope)
+        review_args+=("$1")
+        shift
+        ;;
+    -*)
+        echo "unrecognised flag: $1" >&2
+        usage
+        exit 2
         ;;
     *)
         review_args+=("$1")
@@ -134,52 +191,12 @@ if [ "$git_root" != "$repo_root" ]; then
 fi
 cd "$repo_root"
 
-review_model="gpt-6.1-sol"
-review_reasoning="high"
-model_set=false
-reasoning_set=false
 require_effort=false
 while [ $# -gt 0 ]; do
     case "$1" in
-    --model)
-        [ $# -ge 2 ] || {
-            echo "--model requires a value" >&2
-            exit 2
-        }
-        [ "$model_set" = false ] || {
-            echo "--model may be specified only once" >&2
-            exit 2
-        }
-        [[ "$2" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || {
-            echo "invalid model name: $2" >&2
-            exit 2
-        }
-        review_model="$2"
-        model_set=true
-        shift 2
-        ;;
     --require-effort)
         require_effort=true
         shift
-        ;;
-    --reasoning)
-        [ $# -ge 2 ] || {
-            echo "--reasoning requires a value" >&2
-            exit 2
-        }
-        [ "$reasoning_set" = false ] || {
-            echo "--reasoning may be specified only once" >&2
-            exit 2
-        }
-        case "$2" in
-        low | medium | high | xhigh) review_reasoning="$2" ;;
-        *)
-            echo "unsupported reasoning level: $2" >&2
-            exit 2
-            ;;
-        esac
-        reasoning_set=true
-        shift 2
         ;;
     *)
         review_envelope_flag "$@" || break

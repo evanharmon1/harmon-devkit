@@ -1,11 +1,18 @@
 #!/usr/bin/env bash
-# Read-only checklist audit. Stdout is NDJSON; diagnostics go to stderr.
+# Checklist audit. Default: read-only NDJSON; diagnostics go to stderr.
+# --issue explicitly creates/rewrites one trusted marker-owned status issue via gh.
+# Exit 4 refuses an unsafe issue target; exit 2 includes unavailable writes.
+# Optional --human-collector URL#fragment records a human-action link; bare runs
+# preserve recorded links and use a fixed placeholder when no link exists.
 # Requires python3 and gh. No secret value endpoint is ever requested.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 exec python3 -B - "$@" <<'PY'
 import argparse
+from datetime import date
+import tempfile
 import json
+import os
 import re
 import subprocess
 import sys
@@ -17,6 +24,8 @@ parser.add_argument('--all', action='store_true', help='audit every catalog entr
 parser.add_argument('--foreman', action='store_true', help='include Foreman labels in registry comparison')
 parser.add_argument('--release-please', action='store_true', help='include release-please labels in registry comparison')
 parser.add_argument('--bot-collaborator', help='expected bot login for the repository settings probe')
+parser.add_argument('--issue', action='store_true', help='create or rewrite the marker-owned GitHub configuration status issue; unchanged bodies are not edited; exit 4: refused target, 2: unavailable; otherwise retain audit exit codes')
+parser.add_argument('--human-collector', help='https URL with fragment linking to the (HUMAN): collector line for human-only rows; optional; existing links are carried forward, otherwise render collector: not linked')
 args = parser.parse_args()
 
 
@@ -172,6 +181,58 @@ class Evidence:
                 '; '.join(details) if details else reason)
 
 
+def required_checks():
+    """Reuse setup-ruleset.sh's comparison over snapshots read here, GET-only."""
+    script = Path('scripts/setup-ruleset.sh')
+    desired = Path('.github/Branch Protection Ruleset - Protect Main.json')
+    if not script.is_file() or not desired.is_file():
+        raise Unavailable('setup-ruleset.sh or the checked-in ruleset is unavailable')
+    rules = read('rulesets?includes_parents=true', pages=True)
+    name = json.loads(desired.read_text()).get('name')
+    ids = [row.get('id') for row in rules if isinstance(row, dict) and
+           row.get('name') == name and row.get('source_type') == 'Repository']
+    with tempfile.TemporaryDirectory(prefix='audit-github-ruleset-') as tmp:
+        listing, detail = Path(tmp) / 'list.json', Path(tmp) / 'detail.json'
+        listing.write_text(json.dumps(rules))
+        # setup-ruleset.sh owns the exactly-once rule: without a unique match the
+        # detail stays absent and the script refuses before it would read one.
+        if len(ids) == 1 and type(ids[0]) is int:
+            detail.write_text(json.dumps(read('rulesets/' + str(ids[0]))))
+        # Offline snapshots, --dry-run, no --yes and no stdin: no gh call, no write.
+        env = {key: value for key, value in os.environ.items() if not key.startswith('RULESET_')}
+        env.update(RULESET_AUDIT_LIVE_LIST=str(listing), RULESET_AUDIT_LIVE_DETAIL=str(detail))
+        try:
+            result = subprocess.run(['bash', str(script), '--repo', repo, '--dry-run'], env=env,
+                                    stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                    timeout=60, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            raise Unavailable('setup-ruleset.sh comparison unavailable or timed out') from None
+    out, err = result.stdout.splitlines(), result.stderr.splitlines()
+    mismatch = [line[4:] for line in err if line.startswith('  ! ')]
+    # A same-named check bound to another app (or to none) is drift the write
+    # task never repairs: setup-ruleset.sh only adds missing contexts.
+    note = ('; integration_id mismatch needs a manual edit that task setup:ruleset does not repair (task audit:ruleset): '
+            + ', '.join(mismatch)) if mismatch else ''
+    header = next(((index, match) for index, line in enumerate(out) if (match := re.fullmatch(
+        r'RULESET SETUP: .* is missing (\d+) required status check\(s\):', line))), None)
+    if header is not None:
+        missing = []
+        for line in out[header[0] + 1:]:
+            if not line.startswith('  + '):
+                break
+            missing.append(line[4:])
+        if not missing or len(missing) != int(header[1][1]):
+            raise Unavailable('setup-ruleset.sh missing-check report is incomplete')
+        return ('fail', 'live ruleset lacks required checks: ' + ', '.join(missing) + note)
+    if result.returncode == 0 and any(line.startswith('RULESET SETUP CLEAN: ') for line in out):
+        return ('pass', 'live ruleset requires every checked-in required check')
+    if result.returncode == 1 and mismatch and any(line.startswith('RULESET SETUP INCOMPLETE: nothing to add') for line in err):
+        return ('fail', 'live ruleset requires every checked-in context' + note)
+    prefix = 'RULESET SETUP UNAVAILABLE: '
+    refusal = next((line[len(prefix):] for line in err + out if line.startswith(prefix)), None)
+    raise Unavailable('setup-ruleset.sh comparison: ' + (refusal or 'exit ' + str(result.returncode)))
+
+
 def probe(entry):
     if target_error:
         raise Unavailable(target_error)
@@ -285,12 +346,14 @@ def probe(entry):
                 observed = True
                 break
         return ('manual', login + (' review evidence present' if observed else ' not observed in latest 20 updated PRs') + '; connection and service preferences require manual verification')
-    if 'import-the-branch-ruleset-' in item or 'add-closing-keywords-' in item or 'enable-unattributed-' in item:
+    if 'add-closing-keywords-' in item:
+        return required_checks()
+    if 'import-the-branch-ruleset-' in item or 'enable-unattributed-' in item:
         rules = read('rulesets?includes_parents=true', pages=True)
         if 'import-the-branch' in item:
             desired = json.loads(Path('.github/Branch Protection Ruleset - Protect Main.json').read_text())
             return outcome(any(row.get('name') == desired['name'] and row.get('enforcement') == 'active' for row in rules), 'named active ruleset presence only; content comparison: task audit:ruleset')
-        return ('manual', 'read ' + str(len(rules)) + ' rulesets; approval/check conditions require task audit:ruleset and manual applicability review')
+        return ('manual', 'read ' + str(len(rules)) + ' rulesets; approval conditions require task audit:ruleset and manual applicability review')
     if 'disable-github-codeql-' in item:
         return outcome(field(read('code-scanning/default-setup'), 'state') == 'not-configured', 'CodeQL default setup state')
     if 'free-sast-' in item or 'sast-coverage-' in item:
@@ -403,6 +466,99 @@ def probe(entry):
     return ('manual', manual)
 
 
+MARKER = '<!-- harmon-github-config-status -->'
+TRUSTED = {'OWNER', 'MEMBER', 'COLLABORATOR'}
+
+
+class Refused(Exception):
+    pass
+
+
+def issue_read(path, pages=False):
+    # Do not reuse probe-cache data: identity and live body must be read afresh.
+    cache.clear()
+    return read(path, pages=pages)
+
+
+def safe_link(value):
+    return isinstance(value, str) and re.fullmatch(r'https://[^\s<>|()]+#[^\s<>|()]+', value)
+
+
+def owns_status_issue(body):
+    """Only the publisher's exact first marker line establishes ownership."""
+    return isinstance(body, str) and body.partition('\n')[0].rstrip() == MARKER
+
+
+def publish(rows):
+    if target_error:
+        raise Unavailable(target_error)
+    candidates = issue_read('issues?state=open', pages=True)
+    targets = []
+    for candidate in candidates:
+        if 'pull_request' in candidate or not owns_status_issue(candidate.get('body')):
+            continue
+        live = issue_read('issues/' + str(int(candidate['number'])))
+        if live.get('author_association') in TRUSTED:
+            targets.append(live)
+    if len(targets) > 1:
+        raise Refused('multiple trusted open issues carry the status marker; close the extras')
+    live = targets[0] if targets else None
+    if live is not None:
+        # A disappearing marker must refuse, never create a replacement.
+        live = issue_read('issues/' + str(int(live['number'])))
+        if not owns_status_issue(live.get('body')):
+            raise Refused('target issue live body no longer carries the status marker')
+        if live.get('author_association') not in TRUSTED or live.get('state') != 'open':
+            raise Refused('target issue is no longer trusted and open')
+    old_body = live.get('body') or '' if live else ''
+    previous = {}
+    for line in old_body.splitlines():
+        if not line.startswith('| ') or not line.endswith(' |'):
+            continue
+        cells = line[2:-2].split(' | ')
+        if len(cells) == 6:
+            previous[cells[0]] = cells
+    body = [MARKER, '', '# GitHub configuration status', '',
+            'Updated by `task audit:github -- --issue`. Dates record the last change to each probe result and reason.',
+            'Manual results require human verification; this issue contains probe state, not acceptance criteria.', '',
+            '| Item | Class | Last probe result | Evidence | Result changed | Human action |',
+            '| --- | --- | --- | --- | --- | --- |']
+    def cell(value):
+        return re.sub(r'- \[([ xX])\]', r'- &#91;\1&#93;', str(value).replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;').replace('|', '&#124;').replace('\n', ' ').replace('\r', ' '))
+    for row in rows:
+        item, kind, result, reason = (cell(row[key]) for key in ('id', 'class', 'result', 'reason'))
+        old = previous.get(item)
+        changed = old[4] if old and old[2:4] == [result, reason] and re.fullmatch(r'\d{4}-\d{2}-\d{2}', old[4]) else date.today().isoformat()
+        action = '—'
+        if kind == 'human-only':
+            link = args.human_collector
+            if link is None and old:
+                match = re.fullmatch(r'\[\(HUMAN\): collector line\]\((.+)\)', old[5])
+                link = match[1] if match else None
+            if link is not None and not safe_link(link):
+                raise Unavailable('--human-collector must be an https URL with a fragment linking to the (HUMAN): collector line')
+            action = ('[(HUMAN): collector line](' + link + ')' if link is not None
+                      else 'collector: not linked')
+        body.append('| ' + ' | '.join([item, kind, result, reason, changed, action]) + ' |')
+    rendered = '\n'.join(body) + '\n'
+    if rendered == old_body:
+        return
+    # gh issue accepts a body file; no credentials or response bodies are logged.
+    with tempfile.TemporaryDirectory(prefix='audit-github-status-') as tmp:
+        body_file = Path(tmp) / 'body.md'
+        body_file.write_text(rendered)
+        selector = ((host + '/') if host else '') + repo
+        argv = (['gh', 'issue', 'edit', str(live['number'])] if live else
+                ['gh', 'issue', 'create', '--title', '(github): Configuration status'])
+        argv += ['--repo', selector, '--body-file', str(body_file)]
+        try:
+            written = subprocess.run(argv, capture_output=True, text=True, timeout=60, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            raise Unavailable('status issue write unavailable or timed out; inspect before retrying') from None
+        if written.returncode:
+            raise Unavailable('status issue write failed; inspect before retrying')
+
+
 try:
     catalog = json.loads(Path('checklist-classes.json').read_text())
     entries = catalog['entries']
@@ -422,6 +578,7 @@ except (OSError, ValueError, KeyError, TypeError) as error:
     sys.exit(2)
 
 exit_code = 0
+rows = []
 for entry in entries:
     try:
         result, reason = probe(entry)
@@ -431,7 +588,18 @@ for entry in entries:
         exit_code = 2
     elif result == 'fail' and exit_code == 0:
         exit_code = 1
-    print(json.dumps({'id': entry['id'], 'class': entry['class'], 'result': result,
-                      'reason': reason, 'write_task': entry['write_task']}))
+    row = {'id': entry['id'], 'class': entry['class'], 'result': result,
+           'reason': reason, 'write_task': entry['write_task']}
+    rows.append(row)
+    print(json.dumps(row))
+if args.issue:
+    try:
+        publish(rows)
+    except Refused as error:
+        print('audit:github refused: ' + str(error), file=sys.stderr)
+        sys.exit(4)
+    except (Unavailable, KeyError, TypeError, ValueError, OSError) as error:
+        print('audit:github unavailable: ' + str(error), file=sys.stderr)
+        sys.exit(2)
 sys.exit(exit_code)
 PY

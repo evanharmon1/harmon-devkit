@@ -28,9 +28,12 @@ for workflow in "${workflows[@]}"; do
     selected=1
     # v0.65.0 added delivery-PR label writes. Offline gh stubs cannot prove
     # token permissions, so check that separate, observed consumer obligation.
-    # Job permissions replace the workflow default when present.
+    # Job permissions replace the workflow default when present. The helper
+    # is clear-stage-integration.sh since harmon-devkit's stage:integration
+    # rename; older pins vendor only clear-needs-review.sh.
     if ((10#$major > 0 || 10#$minor >= 65)) &&
-        [ -f .claude/skills/track-work/assets/clear-stage-integration.sh ]; then
+        { [ -f .claude/skills/track-work/assets/clear-stage-integration.sh ] ||
+            [ -f .claude/skills/track-work/assets/clear-needs-review.sh ]; }; then
         yq -o=json "$workflow" | jq -e '
             def can_write_prs:
                 if type == "object" then .["pull-requests"] == "write"

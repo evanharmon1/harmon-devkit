@@ -14,7 +14,9 @@
 # the file are read from the review's BASE revision, never the working tree;
 # the unconfigured prompt is held to a golden copy byte for byte; and the
 # severity scale's normative statement in docs/review-guidelines.md and the
-# prompt's copy are compared, so the two sites can never disagree (#964).
+# prompt's copy are compared, so the two sites can never disagree (#964);
+# the calibration examples that follow the scale reach a configured prompt
+# verbatim (#1531).
 # Run via `task test:codex-review`.
 set -euo pipefail
 
@@ -136,6 +138,98 @@ invoke_review() {
 
 run() {
     invoke_review "$@" 2>&1
+}
+
+# Runtime selection must reach argv, rather than disappearing into focus text.
+echo "==> model/reasoning defaults and overrides reach codex argv"
+for mode in review challenge; do
+    out="$(run "$mode")" || fail "default selection failed: $out"
+    grep -Fxq 'STUB-ARGS: exec review --model gpt-6.1-sol --config model_reasoning_effort=high -' "$stub_argv" ||
+        fail "default model/reasoning changed: $out"
+    for level in low medium high xhigh max ultra; do
+        : >"$stub_argv"
+        out="$(run "$mode" --base origin/develop --model gpt-6-astra --reasoning "$level" focus on rollback)" ||
+            fail "explicit selection failed: $out"
+        [ "$(cat "$stub_argv")" = "STUB-ARGS: exec review --model gpt-6-astra --config model_reasoning_effort=$level -" ] ||
+            fail "requested model/reasoning did not reach codex: $out"
+        grep -q 'focus on rollback' <<<"$out" || fail "focus lost with model flags: $out"
+    done
+done
+
+echo "==> invalid runtime options and unknown flags fail before codex"
+selection_cases=14
+assert_bad_selection() {
+    local status=0 out
+    : >"$stub_argv"
+    out="$(run review "$@")" || status=$?
+    [ "$status" -eq 2 ] || fail "expected usage exit 2 for $*: $out"
+    [ ! -s "$stub_argv" ] || fail "codex invoked for invalid options $*: $out"
+    selection_cases=$((selection_cases + 1))
+    return 0
+}
+assert_bad_selection --model
+assert_bad_selection --model ''
+assert_bad_selection --model --uncommitted
+assert_bad_selection --model 'bad model'
+assert_bad_selection --model '$(touch injected)'
+assert_bad_selection --model one --model two
+assert_bad_selection --reasoning
+assert_bad_selection --reasoning ''
+assert_bad_selection --reasoning --uncommitted
+for level in minimal turbo HIGH; do
+    assert_bad_selection --reasoning "$level"
+done
+assert_bad_selection --reasoning invalid
+assert_bad_selection --reasoning low --reasoning high
+assert_bad_selection --modle gpt-6-astra
+assert_bad_selection focus --unknown
+assert_bad_selection -x
+
+standardize_helper=""
+for candidate in .claude/skills/standardize-repo/assets/diff-template.sh \
+    .agents/skills/standardize-repo/assets/diff-template.sh; do
+    if [ -f "$repo/$candidate" ]; then
+        standardize_helper="$repo/$candidate"
+        break
+    fi
+done
+# Pin-independent stub helpers: whatever skills pin is vendored, prove the
+# runner hands a helper its sibling verifier from the merge base only.
+sibling_fixture() {
+    local fixture="$1" base_verifier="$2" head_verifier="$3" assets
+    assets="$fixture/.claude/skills/standardize-repo/assets"
+    mkdir -p "$fixture/scripts/lib" "$assets" "$fixture/src"
+    cp "${repo}/scripts/codex-review.sh" "$fixture/scripts/"
+    cp "${repo}/scripts/lib/review-scope.sh" "$fixture/scripts/lib/"
+    cp -R "${repo}/scripts/lib/review-instructions" "$fixture/scripts/lib/"
+    cat >"$assets/diff-template.sh" <<'SIBLINGHELPER'
+#!/usr/bin/env bash
+dir="$(cd "$(dirname "$0")" && pwd)"
+if [ -f "$dir/render-bundle.sh" ]; then
+    [ "$#" -gt 1 ] || exit 2
+    bash "$dir/render-bundle.sh"
+    exit
+fi
+[ -n "${SIBLING_REQUIRED:-}" ] || { [ "$#" -gt 1 ] && printf 'src/base-excluded.txt\0'; exit; }
+echo "FAIL: authenticated render-bundle.sh verifier is unavailable" >&2
+exit 2
+SIBLINGHELPER
+    [ -z "$base_verifier" ] || printf '%s\n' "$base_verifier" >"$assets/render-bundle.sh"
+    git init -q -b main "$fixture"
+    printf 'old\n' >"$fixture/src/base-excluded.txt"
+    printf 'old\n' >"$fixture/src/head-excluded.txt"
+    git -C "$fixture" add -A
+    git_t -C "$fixture" commit -qm 'test: sibling base'
+    git -C "$fixture" checkout -qb update
+    [ -z "$head_verifier" ] || printf '%s\n' "$head_verifier" >"$assets/render-bundle.sh"
+    printf 'new\n' >"$fixture/src/base-excluded.txt"
+    printf 'new\n' >"$fixture/src/head-excluded.txt"
+    git -C "$fixture" add -A
+    git_t -C "$fixture" commit -qm 'test: sibling head'
+}
+sibling_review() {
+    (cd "$1" && ./scripts/codex-review.sh review --profile standardize --release v2.0.0 \
+        --frozen-render "${test_tmp}/unused-bundle" --base main 2>&1)
 }
 
 . "${repo}/ai/skills/repo/standardize-repo/assets/test-render-bundle.sh" --fixture-functions
@@ -704,6 +798,67 @@ if [ -f "${repo}/docs/review-guidelines.md" ]; then
     fi
 else
     echo "    (docs/review-guidelines.md is absent here; nothing to compare the prompt's scale against)"
+fi
+
+echo "==> the calibration examples after the scale reach the prompt when the guidelines file is configured"
+# The examples (harmon-init#1531) live outside the fenced scale, so the golden
+# built-in prompt above stays byte-identical; they reach Codex only through the
+# guidelines file. Hold the block's shape here, then prove a review of a
+# branch whose base carries this file sends the block verbatim.
+if [ -f "${repo}/docs/review-guidelines.md" ]; then
+    calibration="$(awk '/^\*\*Calibration\.\*\*/ { f = 1 } f && /^- / { l = 1 } f && l && /^$/ { exit } f' "${repo}/docs/review-guidelines.md")"
+    [ -n "$calibration" ] || fail "docs/review-guidelines.md has no **Calibration.** block after the severity scale"
+    # Only the FIRST **Calibration.** line and the first Standardize heading
+    # place the block: a repository's own later calibration paragraph, in its
+    # repository-specific section, must not read as a misplaced block.
+    calibration_in_scale_section() { # shell-robustness: ok — predicate propagates awk validation status, not a reporter
+        awk '/^## Severity scale$/ { s = NR } /^\*\*Calibration\.\*\*/ && !c { c = NR } /^## Standardize profile$/ && !p { p = NR }
+            END { exit !(s && c > s && (!p || c < p)) }' "$1"
+    }
+    calibration_in_scale_section "${repo}/docs/review-guidelines.md" ||
+        fail "the calibration block is not inside the Severity scale section"
+    local_calibration="${test_tmp}/guidelines-local-calibration.md"
+    cp "${repo}/docs/review-guidelines.md" "$local_calibration"
+    printf '\n**Calibration.** A repository-specific example added after the invariants.\n' >>"$local_calibration"
+    calibration_in_scale_section "$local_calibration" ||
+        fail "a second **Calibration.** paragraph in the repository-specific section failed the position check"
+    [ "$(grep -Ec '^- \*\*(P2, not P1|P2 or P3, not P1|P1 stays P1):\*\*' <<<"$calibration")" -eq 4 ] ||
+        fail "the calibration block does not carry its four labelled examples: $calibration"
+    grep -Fq 'pre-existing at' <<<"$calibration" || fail "the calibration block lost its pre-existing-at-base example: $calibration"
+    grep -Fq 'is adjudicated as at least a P2' "${repo}/docs/review-guidelines.md" ||
+        fail "docs/review-guidelines.md lost the off-scale floor next to the calibration"
+    cal="${test_tmp}/guidelines-calibration"
+    guidelines_fixture "$cal"
+    cp "${repo}/docs/review-guidelines.md" "$cal/docs/review-guidelines.md"
+    git -C "$cal" add -A
+    git_t -C "$cal" commit -qm 'test: base with the canonical guidelines'
+    git -C "$cal" checkout -qb feature
+    printf 'change\n' >"$cal/src.txt"
+    git -C "$cal" add -A
+    git_t -C "$cal" commit -qm 'test: work'
+    out="$(cd "$cal" && ./scripts/codex-review.sh challenge --base main 2>&1)" ||
+        fail "challenge with the canonical guidelines failed: $out"
+    prompt="$(prompt_of "$out")"
+    [[ "$prompt" == *"$calibration"* ]] || fail "the calibration examples did not reach the challenge prompt verbatim: $out"
+else
+    echo "    (docs/review-guidelines.md is absent here; no calibration examples to carry)"
+fi
+
+echo "==> the standardize scope and disposition match the canonical guidelines"
+if [ -f "${repo}/docs/review-guidelines.md" ]; then
+    python3 - "$repo" <<'PYPROFILE'
+from pathlib import Path
+import sys
+
+repo = Path(sys.argv[1])
+doc = (repo / "docs/review-guidelines.md").read_text()
+profile = doc.split("## Standardize profile\n\n", 1)[1].split("\n<!-- END SHARED REVIEW GUIDELINES -->\n", 1)[0]
+paragraphs = profile.strip().split("\n\n")
+runner = (repo / "scripts/lib/review-instructions/standardize.txt").read_text().strip().split("\n\n")
+assert len(paragraphs) == 3, "expected selector, scope, and disposition paragraphs"
+assert paragraphs[1] == runner[0], "canonical standardize scope differs from the runner"
+assert paragraphs[2] == runner[-1], "canonical standardize disposition differs from the runner"
+PYPROFILE
 fi
 
 echo "==> guidelines come from the base revision: worktree and branch edits do not reach a --base review"
@@ -2014,4 +2169,4 @@ node "${repo}/ai/skills/universal/dev-flow-support/assets/validate-result-schema
 
 echo "codex-review envelope mode OK (20 cases)"
 
-echo "codex-review + codex-gate guards OK (38 cases)"
+echo "codex-review + codex-gate guards OK"

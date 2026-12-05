@@ -129,6 +129,7 @@ tasks:
       - task: test:round-push
       - task: test:remote-codex-policy
       - task: test:lint-hygiene
+      - task: test:review-guidelines
       - task: test:claude-workflow-result
       - task: test:release-title
       - task: test:notify-release
@@ -164,6 +165,22 @@ tasks:
     desc: Fast local gate — all linters (and TypeScript checking when enabled), in parallel (set TASK_CONCURRENCY=1 for serial execution)
     deps:
       - lint
+      - guard:review-guidelines
+
+  guard:review-guidelines:
+    desc: Fail when reviewer copies drift from the canonical guidelines
+    cmds:
+      - ./scripts/render-review-guidelines.sh --check
+
+  render:review-guidelines:
+    desc: Refresh reviewer copies after editing docs/review-guidelines.md
+    cmds:
+      - ./scripts/render-review-guidelines.sh --write
+
+  test:review-guidelines:
+    desc: Prove hand edits fail the drift guard and re-render repairs them
+    cmds:
+      - ./scripts/test-review-guidelines.sh
 
   audit:agent-instructions:
     desc: Warn when AGENTS.md exceeds Codex's default 32 KiB discovery budget
