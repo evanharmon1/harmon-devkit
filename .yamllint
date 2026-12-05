@@ -2,6 +2,10 @@
 extends: default
 
 ignore:
+  # Git's own directory is never content: dev-flow tooling keeps untracked
+  # YAML run records there, which CI never has, so linting it failed local
+  # verify on a clean tree (#2151).
+  - .git/
   # Vendored agent assets are installer-owned and may be overwritten on
   # reinstall; their YAML follows upstream conventions, not this repo's.
   - .claude/skills/

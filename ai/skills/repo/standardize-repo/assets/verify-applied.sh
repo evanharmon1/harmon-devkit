@@ -874,11 +874,38 @@ $(cat "$composite_file")"
     # checked. Fork classification comes from the asserted value; trusted skips
     # require a predicate, never a success-or-skipped tolerance.
     # On success, print only leaves asserted skipped at the fork boundary.
+    native_docs_helper_is_safe() {
+        # The source helper's docs-only exception was reviewed at devkit
+        # ef4e672792f794ba3816868e1425e87ebcf44375. Pin its implementation,
+        # not a target-provided claim that arbitrary skipped jobs are safe.
+        # Other helper versions still owe the ordinary strict result contract.
+        python3 -I - scripts/verify-ci-results.sh <<'PY_DOCS_HELPER'
+import hashlib
+from pathlib import Path
+import sys
+
+try:
+    digest = hashlib.sha256(Path(sys.argv[1]).read_bytes()).hexdigest()
+except OSError:
+    sys.exit(1)
+sys.exit(0 if digest == '242240e0781d53731cb7b51e10edee7f76a347d949d330c396a62bc7907ef5e2' else 1)
+PY_DOCS_HELPER
+    }
+
+    native_docs_leaf_condition() {
+        cat <<'DOCS_CONDITION'
+!cancelled() && (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && (needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true')))
+DOCS_CONDITION
+    }
+
     aggregate_job_contract_is_safe() {
         local workflow="$1"
         local aggregate_job="$2"
+        local docs_helper_ok=0
+        if native_docs_helper_is_safe; then docs_helper_ok=1; fi
 
-        awk -v target="$aggregate_job" '
+        awk -v target="$aggregate_job" -v docs_helper_ok="$docs_helper_ok" \
+            -v docs_condition="$(native_docs_leaf_condition)" '
         function trim(value) {
             sub(/^[[:space:]]+/, "", value)
             sub(/[[:space:]]+$/, "", value)
@@ -927,6 +954,14 @@ $(cat "$composite_file")"
             if (!(job in job_exists)) return ""
             value = condition(job_if[job])
             if (value == "" || value == "true" || value == same_repo_test) return "1111"
+            # The pinned helper and exact source bindings prove a separate
+            # docs-only PR case: only this leaf may skip, only after successful
+            # classification. Everywhere else it owes success as usual. Its
+            # exact job condition is the other half of that same predicate.
+            if (job == "devcontainer-permissions" && value == docs_condition && docs_helper_ok) {
+                docs_leaf = 1
+                return "1111"
+            }
             if (value == merge_test) return "0101"
             if (value == nonmerge_test " && (" same_repo_test ")") return "1010"
             if (changed_source == "") return ""
@@ -973,6 +1008,20 @@ $(cat "$composite_file")"
             else job_env[name] = ref
             all_refs[ref] = 1
         }
+        function bind_docs(line, name, value) {
+            if (line !~ /^(      |          )(CI_EVENT_NAME|CHANGES_RESULT|DOCS_ONLY|DOCS_ONLY_JOBS):/) return
+            name = trim(substr(line, 1, index(line, ":") - 1))
+            value = trim(substr(line, index(line, ":") + 1))
+            if (name == "DOCS_ONLY" || name == "DOCS_ONLY_JOBS") docs_seen = 1
+            if (in_step) {
+                if (name == "DOCS_ONLY_JOBS") step_docs_jobs = unquote(value)
+                else docs_override = 1
+            } else {
+                if (name == "CI_EVENT_NAME") docs_event = env_expression(value)
+                if (name == "DOCS_ONLY") docs_source = env_expression(value)
+                if (name == "DOCS_ONLY_JOBS") docs_job_override = 1
+            }
+        }
         function resolve(value, name) {
             value = unquote(trim(value))
             if (value ~ /^\$\{\{ needs\.[A-Za-z0-9_-]+\.result \}\}$/) {
@@ -1010,7 +1059,7 @@ $(cat "$composite_file")"
                 line = substr(line, RSTART + RLENGTH)
             }
         }
-        function helper_call(line, expected, arg, value, ref, count) {
+        function helper_call(line, expected, arg, value, ref, count, name, job, key) {
             expected = step_expected
             if (line ~ /^EXPECTED_RESULT=/) {
                 arg = substr(line, 1, index(line, " ") - 1)
@@ -1019,8 +1068,17 @@ $(cat "$composite_file")"
             }
             if (line !~ /^\.\/scripts\/verify-ci-results\.sh[ ]+/) { unsafe = 1; return }
             if (!trusted || !safe_checkout) unsafe = 1
+            if (docs_seen) {
+                if (!docs_helper_ok || docs_event != "github.event_name" ||
+                    docs_source != "needs.changes.outputs.docs_only" ||
+                    job_env["CHANGES_RESULT"] != "needs.changes.result" ||
+                    step_docs_jobs != "devcontainer-permissions" ||
+                    unquote(expected) != "success" || docs_override || docs_job_override) unsafe = 1
+                docs_helper = 1
+            }
             sub(/^\.\/scripts\/verify-ci-results\.sh[ ]+/, "", line)
             count = 0
+            for (key in helper_names) delete helper_names[key]
             # Only quoted name=result arguments are accepted, with no shell
             # operators or ignored trailing words that could mask failure.
             while (match(line, /^"[A-Za-z0-9_-]+=\$[^";`]+"/)) {
@@ -1029,7 +1087,19 @@ $(cat "$composite_file")"
                 sub(/"$/, "", value)
                 ref = resolve(value)
                 if (ref == "") unsafe = 1
-                else record_expectation(ref, expected)
+                else {
+                    if (docs_seen) {
+                        # The helper applies its exception by argument NAME.
+                        # Binding only values would let an attacker repeat the
+                        # eligible label with a different required jobs result.
+                        name = substr(arg, 2, index(arg, "=") - 2)
+                        job = ref
+                        sub(/^needs\./, "", job)
+                        sub(/\.result$/, "", job)
+                        if (name != job || helper_names[name]++) unsafe = 1
+                    }
+                    record_expectation(ref, expected)
+                }
                 count++
                 line = trim(substr(line, RLENGTH + 1))
             }
@@ -1041,7 +1111,7 @@ $(cat "$composite_file")"
             for (key in lines) delete lines[key]
             in_step = 0
             nlines = 0
-            step_if = step_expected = ""
+            step_if = step_expected = step_docs_jobs = ""
             boundary = checkout = uses_any = 0
         }
         function finish_step(i, line, run, command, prefix, fork, has_exit, message, function_count, function_body, in_function, helper_step) {
@@ -1198,6 +1268,7 @@ $(cat "$composite_file")"
                 }
             }
             if (line ~ /^      - /) { finish_step(); in_step = 1 }
+            bind_docs(line)
             bind_result(line)
             if (!in_step) next
             lines[++nlines] = line
@@ -1215,6 +1286,7 @@ $(cat "$composite_file")"
         }
         END {
             finish_step()
+            if ((docs_seen && (!docs_leaf || !docs_helper)) || (docs_leaf && !docs_seen)) unsafe = 1
             count = 0
             for (key in all_refs) {
                 count++
@@ -1239,8 +1311,11 @@ $(cat "$composite_file")"
     workflow_job_has_fork_guard() {
         local workflow="$1"
         local leaf_job="$2"
+        local docs_helper_ok=0
+        if native_docs_helper_is_safe; then docs_helper_ok=1; fi
 
-        awk -v target="$leaf_job" '
+        awk -v target="$leaf_job" -v docs_helper_ok="$docs_helper_ok" \
+            -v docs_condition="$(native_docs_leaf_condition)" '
         BEGIN { q = sprintf("%c", 39) }
         {
             line = $0
@@ -1274,6 +1349,7 @@ $(cat "$composite_file")"
             # Whole expressions only: a positive-looking comparison inside a
             # negation or another grouping is not a fork exclusion.
             same_repo = expression == same_repo_test
+            if (target == "devcontainer-permissions" && docs_helper_ok && expression == docs_condition) same_repo = 1
             merge_only = expression == merge_test
             changed = "needs\\.[A-Za-z0-9_-]+\\.outputs\\.changed == " q "true" q
             suffix = " && " merge_test
@@ -2625,6 +2701,7 @@ $(cat "$composite_file")"
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 
 varpfx = r'project_|author_|github_|organization|repo_url|ci_runner|include_|use_|devcontainer|git_init|bunch_add|obsidian_|run_task_install|projects_directory|bunches_directory|license|current_|country|state'
@@ -2636,6 +2713,77 @@ complete = re.compile(r'\[\[.*?\]\]|\{\{.*?\}\}|\[%.*?%\]')
 quoted = re.compile(r"""'(?:\\.|[^'\\\n])*'|"(?:\\.|[^"\\\n])*"|`(?:\\.|[^`\\\n])*`""")
 shell_quoted = re.compile(r"\$'(?:\\.|[^'\\\n])*'|'[^'\n]*'|\"(?:\\.|[^\"\\\n])*\"")
 ignored_dirs = {'.git', 'node_modules', '.venv', '.terraform', '.task', '.worktrees', 'dist', 'skills'}
+
+
+def fixture_heredoc(line):
+    # Only a literal, single-quoted delimiter on a standalone cat command.
+    # Shell/interpreter heredocs, pipelines and substitutions remain checked.
+    matches = list(re.finditer(r"<<(-?)[ \t]*'([A-Za-z_][A-Za-z0-9_]*)'", line))
+    if len(matches) != 1 or '$(' in line or '`' in line:
+        return None
+    try:
+        lexer = shlex.shlex(line, posix=True, punctuation_chars=';&|<>()')
+        lexer.whitespace_split = True
+        words = list(lexer)
+    except ValueError:
+        return None
+    match = matches[0]
+    if not words or words[0] != 'cat' or words.count('<<') != 1:
+        return None
+    if any(any(char in word for char in ';&|()') for word in words):
+        return None
+    index = words.index('<<')
+    if index + 1 >= len(words) or words[index + 1] != match[1] + match[2]:
+        return None
+    return match[2], bool(match[1])
+
+
+direct_path = re.compile(
+    r'''\$\([ \t]*[A-Za-z_][A-Za-z0-9_]*[ \t]+(?:"(?P<double>[^"\n$`\\]*)"|'(?P<single>[^'\n$`\\]*)')[ \t]*\)''')
+
+
+def mask_substitution_path(line):
+    # Recognize only $(command "template/literal-path") / its single-quote
+    # form. Track quote boundaries so an escaped opener or a closing quote
+    # cannot turn executable text into a supposed literal. Any other expansion
+    # makes this line ambiguous, so leave the original line fully checked.
+    if '`' in line or '${' in line:
+        return line
+    original, result, quote, ansi, i = line, list(line), None, False, 0
+    while i < len(line):
+        char = line[i]
+        if char == '\\' and (quote != "'" or ansi):
+            i += 2
+            continue
+        if quote == "'":
+            if char == "'":
+                quote, ansi = None, False
+            i += 1
+            continue
+        if line.startswith('$(', i):
+            match = direct_path.match(line, i)
+            if not match:
+                return original
+            name = 'double' if match['double'] is not None else 'single'
+            body = match[name]
+            stripped = complete.sub('', body)
+            if (not body.startswith('template/') or answer_marker.search(body)
+                    or any(c.isspace() for c in stripped)):
+                return original
+            masked = complete.sub(lambda m: ' ' * len(m.group()), body)
+            result[match.start(name):match.end(name)] = masked
+            i = match.end()
+            continue
+        if quote == '"':
+            if char == '"':
+                quote = None
+        elif char in "'\"":
+            quote = char
+            ansi = char == "'" and i > 0 and line[i - 1] == '$'
+        elif char == '#':
+            return original
+        i += 1
+    return ''.join(result) if quote is None else original
 
 
 def is_jinja_path(body):
@@ -2670,7 +2818,11 @@ for path in sorted(set(paths)):
     shell = path.suffix in {'.sh', '.bash'}
     shell_test = shell and path.name.startswith('test-')
     javascript = path.suffix in {'.js', '.mjs', '.cjs'}
-    for line in text.splitlines():
+    lines = text.splitlines()
+    literal_until = -1
+    for index, line in enumerate(lines):
+        if index <= literal_until:
+            continue
         # Never infer literal shell data on a line containing executable
         # substitutions: nested quotes can split the opener from the marker.
         # This deliberately keeps ambiguous lines checked without a shell parser.
@@ -2678,6 +2830,17 @@ for path in sorted(set(paths)):
         if shell:
             if shell_test and line.lstrip().startswith('#'):
                 continue
+            if shell_test:
+                heredoc = fixture_heredoc(line)
+                if heredoc:
+                    delimiter, strip_tabs = heredoc
+                    # An unclosed heredoc cannot hide the rest of a file.
+                    for end in range(index + 1, len(lines)):
+                        candidate = lines[end].lstrip('\t') if strip_tabs else lines[end]
+                        if candidate == delimiter:
+                            literal_until = end
+                            break
+                line = mask_substitution_path(line)
             mask_literals = '$' + '(' not in line and '`' not in line
         # Do not skip JavaScript comment-looking lines: they may be part of a
         # multiline template string whose answer-variable markers must fail.
@@ -2745,7 +2908,7 @@ fi
 # dependency maintenance. Compare JSON values, keeping array order significant.
 verify_renovate() (
     local work ref template tool canonical_source recorded_source remote_tag_object
-    local recorded_commit boundary_commit missing=0
+    local recorded_commit boundary_commit skills_source_identity missing=0
     if [ ! -f .copier-answers.yml ]; then
         err "renovate.json: .copier-answers.yml with _commit is required"
         return 2
@@ -2883,6 +3046,103 @@ verify_renovate() (
     if [ ! -f renovate.json ]; then
         err "renovate.json: invalid JSON object"
         return 1
+    fi
+    # A skills source uses its own native links, not its consumer sync job.
+    # Prove BOTH repository identity and that layout before changing only the
+    # expected self-sync manager and consumer note. Actual JSON is never edited;
+    # every other key, value and array position still owes exact comparison.
+    if [ -f .skills-sync.yaml ] && [ ! -L .skills-sync.yaml ]; then
+        if ! have python3 ||
+            ! yq -o=json '.' .skills-sync.yaml >"$work/skills-source.json" ||
+            ! yq -o=json '.' .copier-answers.yml >"$work/source-answers.json"; then
+            err "renovate.json: cannot inspect skills-source identity"
+            return 2
+        fi
+        if ! skills_source_identity="$(
+            python3 -I - "$work/skills-source.json" \
+                "$work/source-answers.json" <<'PY_SKILLS_SOURCE'
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+
+def github_repository(value):
+    if not isinstance(value, str):
+        return None
+    match = re.fullmatch(
+        r"(?:https://github\.com/|ssh://git@github\.com/|git@github\.com:)?"
+        r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?", value)
+    return match.group(1).lower() if match else None
+
+
+def skills_source(manifest, answers):
+    if not isinstance(manifest, dict) or not isinstance(answers, dict):
+        return
+    source = manifest.get('source')
+    if not isinstance(source, dict):
+        return
+    identity = github_repository(source.get('repo'))
+    owner, name = answers.get('github_org'), answers.get('project_slug')
+    if not identity or not isinstance(owner, str) or not isinstance(name, str):
+        return
+    if github_repository(owner + '/' + name) != identity:
+        return
+    remote = subprocess.run(['git', 'remote', 'get-url', 'origin'],
+                            text=True, capture_output=True)
+    if remote.returncode == 0 and github_repository(remote.stdout.strip()) != identity:
+        return
+    destination = manifest.get('dest')
+    if not isinstance(destination, str) or Path(destination).is_absolute():
+        return
+    root = Path.cwd().resolve()
+    try:
+        native = (root / 'ai/skills').resolve(strict=True)
+        dest = (root / destination).resolve(strict=True)
+        if not native.is_dir() or not native.is_relative_to(root) or not dest.is_relative_to(root):
+            return
+        stamp = dest / '.SKILLS_PROVENANCE'
+        if stamp.exists() or stamp.is_symlink():
+            return
+        linked = (dest.is_relative_to(native) and any(dest.rglob('SKILL.md'))) or any(
+            entry.is_symlink() and entry.resolve(strict=True).is_relative_to(native)
+            and (entry / 'SKILL.md').is_file() for entry in dest.iterdir())
+        if not linked:
+            return
+    except (OSError, RuntimeError):
+        return
+    return identity
+
+
+identity = skills_source(json.loads(Path(sys.argv[1]).read_text()),
+                         json.loads(Path(sys.argv[2]).read_text()))
+if identity:
+    print(identity)
+PY_SKILLS_SOURCE
+        )"; then
+            err "renovate.json: skills-source comparison preparation failed"
+            return 2
+        fi
+        if [ -n "$skills_source_identity" ]; then
+            jq -S --arg repo "$skills_source_identity" \
+                --arg consumer 'After approving this update, run `task sync:skills` and push the refreshed `.claude/skills/` as a separate commit; do not amend Renovate'\''s commit.' \
+                --arg note 'This repository is the skills source and uses source dogfood links. Keep those links intact; do not self-vendor. A consumer pin-and-sync refresh does not apply here.' '
+                if (.customManagers | type) == "array" and
+                   ([.customManagers[] | select(.managerFilePatterns == ["/\\.skills-sync\\.ya?ml/"])] | length) == 1
+                then .customManagers |= map(select(.managerFilePatterns != ["/\\.skills-sync\\.ya?ml/"])) |
+                     if .customManagers == [] then del(.customManagers) else . end
+                else . end |
+                if (.packageRules | type) == "array" and
+                   ([.packageRules[] | select(.matchManagers == ["custom.regex"] and
+                       .matchPackageNames == [$repo] and .prBodyNotes == [$consumer])] | length) == 1
+                then .packageRules |= map(if .matchManagers == ["custom.regex"] and
+                     .matchPackageNames == [$repo] and .prBodyNotes == [$consumer]
+                     then .prBodyNotes = [$note] else . end)
+                else . end
+            ' "$work/expected.json" >"$work/normalized.json" || return 2
+            mv "$work/normalized.json" "$work/expected.json" || return 2
+        fi
     fi
     if ! cmp -s "$work/actual.json" "$work/expected.json"; then
         # Include container paths as well as leaves so empty objects, absent
