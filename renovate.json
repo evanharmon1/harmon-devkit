@@ -4,9 +4,12 @@
   "timezone": "America/Chicago",
   "schedule": ["* * * * 6", "* 0-4 * * 0"],
   "updateNotScheduled": false,
+  "rebaseWhen": "behind-base-branch",
   "prConcurrentLimit": 10,
   "automerge": false,
-  "dependencyDashboard": true,
+  "dependencyDashboard": {
+    "enabled": true
+  },
   "vulnerabilityAlerts": {
     "enabled": true
   },
@@ -25,7 +28,7 @@
       "description": "Workflow tool pins — `version:` and `<tool>-version:` (e.g. setup-node's node-version) styles",
       "managerFilePatterns": ["/^\\.github/workflows/.*\\.ya?ml$/"],
       "matchStrings": [
-        "# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)(?: extractVersion=(?<extractVersion>\\S+))?\\s+version:\\s*(?<currentValue>\\S+)",
+        "# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)(?: extractVersion=(?<extractVersion>\\S+))?\\s+version:\\s*[\"']?(?<currentValue>[^\"'\\s]+)[\"']?",
         "# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)(?: extractVersion=(?<extractVersion>\\S+))?\\s+[\\w-]+[-_]version: \"?(?<currentValue>[^\"\\s]+)\"?"
       ]
     },
@@ -63,7 +66,7 @@
       "description": "Composite-action tool pins — a bare `version:` (setup-task) or a `<tool>-version:`/`<tool>_version:` input (setup-node, setup-tflint). The workflow manager above only looks at .github/workflows, so without this manager every pin in .github/actions/ is invisible to Renovate and silently frozen.",
       "managerFilePatterns": ["/^\\.github/actions/.*\\.ya?ml$/"],
       "matchStrings": [
-        "# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)(?: extractVersion=(?<extractVersion>\\S+))?\\s+version:\\s*(?<currentValue>\\S+)",
+        "# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)(?: extractVersion=(?<extractVersion>\\S+))?\\s+version:\\s*[\"']?(?<currentValue>[^\"'\\s]+)[\"']?",
         "# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)(?: extractVersion=(?<extractVersion>\\S+))?\\s+[\\w-]+[-_]version: \"?(?<currentValue>[^\"\\s]+)\"?"
       ]
     }
@@ -144,6 +147,13 @@
         "scripts/run-semgrep.sh"
       ],
       "groupName": "Devcontainer"
+    },
+    {
+      "description": "Reason: Node 25 drops the bundled Corepack that the shared devcontainer image installer and the packageManager convention rely on, and a runtime major moves the runtime under the whole repository at once, so it must never ride along inside the batched GitHub Actions PR. Matches both extractions of the runtime: the annotated regex pins (custom.regex, datasource node-version) and setup-node's node-version input (github-actions manager, uses-with, datasource github-releases). The datasource matcher keeps out node Docker images, which the github-actions manager also extracts as depName node from a job container or service, and package.json engines.node and @types/node are not matched either: none of them is the runtime; Upstream: https://github.com/nodejs/node/pull/51981; Remove when: the runtime moves to the next major deliberately, the shared image provisions pnpm without bundled Corepack, and the canary builds and checks pass on that major; Canary: https://github.com/evanharmon1/harmon-init",
+      "matchManagers": ["github-actions", "custom.regex"],
+      "matchDepNames": ["node"],
+      "matchDatasources": ["node-version", "github-releases"],
+      "allowedVersions": "<25"
     },
     {
       "description": "Keep formatter guidance for updates to prettier, markdownlint-cli2, and Black; lockfile ecosystem rules below select their non-major groups",

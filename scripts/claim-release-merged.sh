@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 # claim-release-merged.sh — process delivery references after a PR ends.
 # CLAIM_RELEASE_EVENT: merged (default) or closed-unmerged.
-# CLAIM_RELEASE_ACTION: release (default) or clear-stage-integration. The latter
-# is independent of claim attribution and no-ops when its helper is absent.
+# CLAIM_RELEASE_ACTION: release (default) or clear-stage-integration
+# (clear-needs-review is an accepted alias). The latter is independent of
+# claim attribution and no-ops when no cleanup helper is vendored. It prefers
+# clear-stage-integration.sh and falls back to clear-needs-review.sh, the only
+# helper a harmon-devkit pin from before the stage:integration rename vendors.
 #
 # A PR may complete one work unit while its issue stays open for a later phase
 # or a HUMAN criterion.  This script joins GitHub's closing references with
@@ -28,8 +31,13 @@ closed-unmerged)
 esac
 case "$action" in
 release) release_script="${RELEASE_CLAIM_SCRIPT:-./.claude/skills/track-work/assets/release-claim.sh}" ;;
-clear-stage-integration)
-    release_script="${CLEAR_STAGE_INTEGRATION_SCRIPT:-./.claude/skills/track-work/assets/clear-stage-integration.sh}"
+clear-stage-integration | clear-needs-review)
+    action=clear-stage-integration
+    release_script="${CLEAR_STAGE_INTEGRATION_SCRIPT:-${CLEAR_NEEDS_REVIEW_SCRIPT:-}}"
+    if [ -z "$release_script" ]; then
+        release_script=./.claude/skills/track-work/assets/clear-stage-integration.sh
+        [ -e "$release_script" ] || release_script=./.claude/skills/track-work/assets/clear-needs-review.sh
+    fi
     if [ ! -e "$release_script" ]; then
         echo "stage:integration helper is not vendored — nothing to clear"
         exit 0
