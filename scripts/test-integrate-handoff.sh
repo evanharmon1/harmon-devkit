@@ -1846,7 +1846,7 @@ console.log('PASS: Finding 7 non-required CI failure on catch-up head passes rea
   mkdirSync(stubTimeoutPromoteBin, { recursive: true })
   writeFileSync(join(stubTimeoutPromoteBin, 'bash'), `#!/bin/sh
 if [ "$1" = "${join(integrate, 'promote.sh')}" ]; then
-  sleep 6
+  sleep ${stubExitMs / 1000}
   exit 0
 fi
 exec "${realBash}" "$@"
@@ -1854,7 +1854,7 @@ exec "${realBash}" "$@"
   const pt2 = fixture()
   const pt2Clean = pt2.result('collection-clean-stable-head')
   expect(pt2.drive(pt2Clean), 0, 'progress', 'setup rendered body for promote timeout test')
-  const timedOut = expect(pt2.drive(pt2Clean, ['--promote', '--command-timeout-ms', '4000'], { PATH: `${stubTimeoutPromoteBin}:${pt2.env.PATH}` }), 14, 'terminal-blocker', 'promote.sh timeout maps to exit 14 terminal-blocker, never retryable')
+  const timedOut = expect(pt2.drive(pt2Clean, ['--promote', '--command-timeout-ms', String(hangTimeoutMs)], { PATH: `${stubTimeoutPromoteBin}:${pt2.env.PATH}` }), 14, 'terminal-blocker', 'promote.sh timeout maps to exit 14 terminal-blocker, never retryable')
   assert.equal(timedOut.outcome.next_action.kind, 'stop')
   assert.ok(refs(timedOut, 'exit-code').includes('promote.sh:14'))
 }

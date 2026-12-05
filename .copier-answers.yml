@@ -1,5 +1,5 @@
 # Changes here will be overwritten by Copier
-_commit: 461457a3339eca7364c8548c15db2675916fb371
+_commit: 8e0616af17cd18a61edd944b6f7b68c47183781f
 _src_path: https://github.com/evanharmon1/harmon-init
 author_email: evan@evanharmon.com
 author_first_name: Evan
@@ -22,6 +22,7 @@ devcontainer_coder_folder_uri: ''
 foreman_additional_trusted_actors: ''
 git_init: false
 github_org: evanharmon1
+github_owner_kind: user
 github_release_init: false
 github_remote_create: false
 include_ansible: false

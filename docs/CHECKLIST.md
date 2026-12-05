@@ -10,13 +10,25 @@ checklist state based on the findings. Only edit a checklist item when the human
 user clearly and explicitly asks for that specific checklist update.
 -->
 
-Work through this after generating the repo from harmon-init. Delete items
-that don't apply, then keep this file as a record of what was configured.
+This is a static setup guide; checklist items still require manual verification.
+Copier re-renders this file; its ticks are not durable configuration state.
 
 Run **`task status:setup`** at any point to audit setup completeness — local
 credentials (gh, Codex), GitHub config, toolchain, devcontainer, and dev
 environment — against the items below
 (✓ done · ✗ missing · ? unknown · – n/a).
+
+Probe state lives in the standing [GitHub configuration status issue](https://github.com/evanharmon1/harmon-devkit/issues?q=is%3Aissue+is%3Aopen+in%3Abody+%22harmon-github-config-status%22).
+Run `task audit:github` for a read-only NDJSON audit, or explicitly publish with
+`task audit:github -- --issue`. Human-only rows without a recorded collector
+show `collector: not linked`. Optionally add
+`--human-collector https://github.com/OWNER/REPO/issues/NUMBER#issuecomment-ID`
+to link the `(HUMAN):` collector line. Existing human-action links are preserved
+when that option is omitted. Unchanged results retain their dates and
+an identical body makes no edit. Standalone `reconcile-id` comments below keep
+probed items in the audit's active index; their results live in the issue
+without task lists. Their setup and migration guidance remains here as prose. Their setup and migration guidance remains here as prose. Partial probes (reviewer preferences,
+ruleset content, language coverage, and Snyk posture) still need the items here.
 
 ## 1. Local setup
 
@@ -81,7 +93,7 @@ environment — against the items below
       of 180 days at most, its own repository list, one per resource owner;
       supplied as `AGENT_GH_TOKEN`, never as `GH_TOKEN`. Procedure:
       [guides/devcontainers.md](guides/devcontainers.md) (agent posture).
-- [ ] **[human-only]** Probe: Read required checks in the live branch ruleset through the GitHub API. Write: none. <!-- reconcile-id: template-add-closing-keywords-to-the-live-bra-014 --> **Add `closing-keywords` to the live branch ruleset** —
+- [ ] **[agent-apply-with-fleet-approval]** Probe: Read the live branch ruleset's required checks through the GitHub API and compare them with the checked-in ruleset. Write: `task setup:ruleset`. <!-- reconcile-id: template-add-closing-keywords-to-the-live-bra-014 --> **Add `closing-keywords` to the live branch ruleset** —
       **required, not optional, and no longer deferrable.** Until
       harmon-init#1328 the guard was enforced *transitively*: the job sat in
       `build.yml` and fed the aggregate `verify` check, so a failing guard
@@ -96,7 +108,12 @@ environment — against the items below
       existing ruleset via `PUT`, preserving live conditions, bypass actors
       and other rules. It only adds missing contexts: extra live checks stay,
       and integration mismatches need a manual edit and exit non-zero even
-      when additions were applied. Non-interactive writes require `--yes`.
+      when additions were applied. Non-interactive writes require `--yes`:
+      a fleet standardization parent holding the release's fleet approval
+      runs the catalog write as `task setup:ruleset -- --yes` (it appends
+      `-- --yes` to the catalog `write_task`), then re-probes with
+      `task audit:github`. That form still refuses when the named ruleset
+      is not live exactly once: the import stays the human-only item above.
       Do **not** re-import the JSON: that creates a duplicate ruleset.
       `task audit:ruleset` confirms the result and reports other policy drift.
       If the API rejects a rule (for example `merge_queue`), add the checks
@@ -107,14 +124,17 @@ environment — against the items below
       additional-approval setting. Do not re-import the JSON: GitHub creates a
       duplicate ruleset rather than updating the live one.
 
-- [ ] **[human-only]** Probe: Read the repository app installation and the Renovate dashboard issue. Write: none. <!-- reconcile-id: template-install-and-activate-renovate-instal-016 --> **Install and activate Renovate** — install the
-      [Renovate app](https://github.com/apps/renovate) for **Only select
-      repositories** and select this repo. In the Mend Developer Portal choose
-      the **Renovate** product and **Scan and Alert** mode. Do not choose **Scan
-      Only**: it puts Renovate in silent mode, which scans without creating
-      checks, issues (including the Dependency Dashboard), or update/remediation
-      PRs. This repo already has `renovate.json`; keep that configuration rather
-      than replacing it with a generic onboarding config.
+<!-- reconcile-id: template-install-and-activate-renovate-instal-016 -->
+
+**Install and activate Renovate** — install the
+[Renovate app](https://github.com/apps/renovate) for **Only select
+repositories** and select this repo. In the Mend Developer Portal choose
+the **Renovate** product and **Scan and Alert** mode. Do not choose **Scan
+Only**: it puts Renovate in silent mode, which scans without creating
+checks, issues (including the Dependency Dashboard), or update/remediation
+PRs. This repo already has `renovate.json`; keep that configuration rather
+than replacing it with a generic onboarding config.
+
 - [ ] **[human-only]** Probe: Read the repository app installation and review settings in the GitHub and CodeRabbit interfaces. Write: none. <!-- reconcile-id: template-install-the-coderabbit-app-https-git-017 --> Install the [CodeRabbit app](https://github.com/apps/coderabbitai) on the repo
       (`.coderabbit.yaml` turns automatic reviews off; the dev loop requests them with
       `@coderabbitai review`). Confirm the organization's **Automatic Review**
@@ -153,10 +173,14 @@ environment — against the items below
       A reviewer that skips drafts first reports *after* promotion, so the
       readiness gate would hand a human a PR it had not actually reviewed.
       Leave it off rather than run it blind to the workbench.
-- [ ] **[human-only]** Probe: Read Actions secret names with gh secret list and compare the expected name. Write: none. <!-- reconcile-id: template-actions-secret-claude-code-oauth-tok-024 --> Actions secret: `CLAUDE_CODE_OAUTH_TOKEN` (claude-* workflows) — generate
-      with `claude setup-token`; the value must start **`sk-ant-oat01-`** (an OAuth
-      token, billed to your Claude subscription), **not** `sk-ant-api03-` (a raw API
-      key, billed at pay-as-you-go API rates). Then `gh secret set CLAUDE_CODE_OAUTH_TOKEN`
+
+<!-- reconcile-id: template-actions-secret-claude-code-oauth-tok-024 -->
+
+Actions secret: `CLAUDE_CODE_OAUTH_TOKEN` (claude-* workflows) — generate
+with `claude setup-token`; the value must start **`sk-ant-oat01-`** (an OAuth
+token, billed to your Claude subscription), **not** `sk-ant-api03-` (a raw API
+key, billed at pay-as-you-go API rates). Then `gh secret set CLAUDE_CODE_OAUTH_TOKEN`
+
 - [ ] **[human-only]** Probe: Read Foreman configuration and the names of its credential references without revealing credentials. Write: none. <!-- reconcile-id: template-foreman-operator-setup-provision-the-025 --> **Foreman operator setup** — provision the separate READ-ONLY PAT that
       foreman hands to dispatched agents: export/store it as
       `FOREMAN_AGENT_GH_TOKEN` where the bot devcontainer's `init-env.sh` can
@@ -236,44 +260,55 @@ environment — against the items below
       installation**; until then, `create-github-app-token` fails and
       claude-implement cannot start. See
       [architecture/security.md](architecture/security.md#ci-automation-identity-github-app).
-- [ ] **[human-only]** Probe: Read GitHub App installations for this repository. Write: none. <!-- reconcile-id: template-install-the-app-on-this-repo-install-036 --> **Install** the App on this repo — **Install App → Only select repositories**
-      (the harmon-init repos that run release-please / claude-* / project-automation),
-      **not "All"**. **Creating the App is not enough:** an App whose credentials are
-      set but which is *not installed* on the repo makes
-      `actions/create-github-app-token` fail at runtime with a **404**
-      (`Not Found` — "not installed on this repository"). This is the single
-      easiest step to miss.
-- [ ] **[human-only]** Probe: Read Actions variable and secret names with gh variable list and gh secret list. Write: none. <!-- reconcile-id: template-set-ci-app-client-id-actions-variabl-037 --> Set `CI_APP_CLIENT_ID` (Actions **variable**) + `CI_APP_PRIVATE_KEY` (Actions
-      **secret**) — **pipe the `.pem` in** (never paste it; flattened newlines break
-      the key), and **scope both to those same repos** (least privilege — the key can
-      act as the App: commits, PRs, releases, workflow edits):
 
-      ```bash
-      gh secret set CI_APP_PRIVATE_KEY --org evanharmon1 \
-        --visibility selected --repos <repo-a>,<repo-b> < evanharmon1-ci.private-key.pem
-      gh variable set CI_APP_CLIENT_ID --org evanharmon1 \
-        --visibility selected --repos <repo-a>,<repo-b> --body "<client-id>"  # Iv…-style, not the numeric App ID
-      ```
+<!-- reconcile-id: template-install-the-app-on-this-repo-install-036 -->
 
-      Personal account: use `--repo evanharmon1/harmon-devkit` instead of
-      `--org`/`--visibility`/`--repos`. Re-running `--repos` **replaces** the list —
-      re-run with the full list to add a repo. Drives release-please, the claude-*
-      workflows, and project-automation; blast-radius + rotation in
-      docs/architecture/security.md.
+**Install** the App on this repo — **Install App → Only select repositories**
+(the harmon-init repos that run release-please / claude-* / project-automation),
+**not "All"**. **Creating the App is not enough:** an App whose credentials are
+set but which is *not installed* on the repo makes
+`actions/create-github-app-token` fail at runtime with a **404**
+(`Not Found` — "not installed on this repository"). This is the single
+easiest step to miss.
+
+<!-- reconcile-id: template-set-ci-app-client-id-actions-variabl-037 -->
+
+Set `CI_APP_CLIENT_ID` (Actions **variable**) + `CI_APP_PRIVATE_KEY` (Actions
+**secret**) — **pipe the `.pem` in** (never paste it; flattened newlines break
+the key), and **scope both to those same repos** (least privilege — the key can
+act as the App: commits, PRs, releases, workflow edits):
+
+```bash
+gh secret set CI_APP_PRIVATE_KEY --org evanharmon1 \
+  --visibility selected --repos <repo-a>,<repo-b> < evanharmon1-ci.private-key.pem
+gh variable set CI_APP_CLIENT_ID --org evanharmon1 \
+  --visibility selected --repos <repo-a>,<repo-b> --body "<client-id>"  # Iv…-style, not the numeric App ID
+```
+
+Personal account: use `--repo evanharmon1/harmon-devkit` instead of
+`--org`/`--visibility`/`--repos`. Re-running `--repos` **replaces** the list —
+re-run with the full list to add a repo. Drives release-please, the claude-*
+workflows, and project-automation; blast-radius + rotation in
+docs/architecture/security.md.
+
 - [ ] **[human-only]** Probe: Read package publishing permissions and the current package list. Write: none. <!-- reconcile-id: template-ghcr-ensure-the-org-user-allows-publ-038 --> GHCR: ensure the org/user allows publishing packages; the first
       devcontainer prebuild populates `ghcr.io/evanharmon1/harmon-devkit-devcontainer` on merge to main
-- [ ] **[agent-apply]** Probe: Read the owner project list and project fields with gh project list and gh project field-list. Write: `task setup:github-project`. <!-- reconcile-id: template-github-project-run-task-setup-github-039 --> GitHub Project: run `task setup:github-project` (needs
-      `gh auth refresh -s project`) to create the owner's default project (titled
-      `evanharmon1 Project`) and idempotently sync its `Status` pipeline —
-      see [project-management.md](project-management.md).
-      On a personal account it also creates Product as a project field (issue
-      fields are org-only; there is deliberately no Priority, Size, Domain, or
-      Layer field — see [project-management.md](project-management.md),
-      "Fields" and "Label or field?"); status automation is a separate
-      follow-up — the board is set up, but issue/PR status isn't auto-synced
-      yet. Re-runs **append** any starter option the Status field is missing
-      (so a value added by a later harmon-init release lands on the next run)
-      and never touch, reorder, or delete the options you added.
+
+<!-- reconcile-id: template-github-project-run-task-setup-github-039 -->
+
+GitHub Project: run `task setup:github-project` (needs
+`gh auth refresh -s project`) to create the owner's default project (titled
+`evanharmon1 Project`) and idempotently sync its `Status` pipeline —
+see [project-management.md](project-management.md).
+On a personal account it also creates Product as a project field (issue
+fields are org-only; there is deliberately no Priority, Size, Domain, or
+Layer field — see [project-management.md](project-management.md),
+"Fields" and "Label or field?"); status automation is a separate
+follow-up — the board is set up, but issue/PR status isn't auto-synced
+yet. Re-runs **append** any starter option the Status field is missing
+(so a value added by a later harmon-init release lands on the next run)
+and never touch, reorder, or delete the options you added.
+
 - [ ] **[human-only]** Probe: Read the project field list and compare it with the documented migration state. Write: none. <!-- reconcile-id: template-upgrading-from-a-release-before-harm-041 --> **Upgrading from a release before harmon-init#875?**
       If this repo's board still carries `Domain`/`Layer` fields from an
       earlier release, they are not deleted automatically.
@@ -303,15 +338,19 @@ environment — against the items below
       associations for matching issues, PRs, and discussions found in its paginated snapshots,
       re-reads them, and only then allows `--prune` to remove zero-association
       retired labels.
-- [ ] **[agent-apply]** Probe: Read repository labels with gh label list and compare them with the label registry. Write: `task setup:github-labels`. <!-- reconcile-id: template-labels-run-task-setup-github-labels-044 --> Labels: run `task setup:github-labels` to seed this repo's starter label
-      families from `label-registry.json`
-      (see the generated taxonomy table in
-      [project-management.md](project-management.md)) — grow `domain:` values
-      there as the product's own problem-space vocabulary and `area:` values as
-      its solution-space subsystems; both starter lists are a floor. `layer:`
-      is product-independent and normally needs no edits. Labels are per-repo,
-      so run it in each repo; org default labels (org Settings → Repository,
-      UI-only) only seed new repos.
+
+<!-- reconcile-id: template-labels-run-task-setup-github-labels-044 -->
+
+Labels: run `task setup:github-labels` to seed this repo's starter label
+families from `label-registry.json`
+(see the generated taxonomy table in
+[project-management.md](project-management.md)) — grow `domain:` values
+there as the product's own problem-space vocabulary and `area:` values as
+its solution-space subsystems; both starter lists are a floor. `layer:`
+is product-independent and normally needs no edits. Labels are per-repo,
+so run it in each repo; org default labels (org Settings → Repository,
+UI-only) only seed new repos.
+
 - [ ] **[human-only]** Probe: Read issue Tier labels and the tier pin labels before classification. Write: none. <!-- reconcile-id: template-pin-any-hand-applied-tier-before-the-045 --> **Pin any hand-applied Tier before the first classification
       write** — on an existing repository an unqualified `tier:<value>` label
       used to be a human's implementer override; it is now the cache automation
@@ -323,13 +362,17 @@ environment — against the items below
       personal-account repository, monthly on an organization one).
       Before that first write, add `tier:pinned` to each open issue whose
       hand-set tier label you want to keep.
-- [ ] **[agent-apply]** Probe: Read the repository label list and compare it with the label registry. Write: `task setup:github-labels`. <!-- reconcile-id: template-after-a-copier-update-that-adds-labe-046 --> **After a `copier update` that adds label families** (e.g. `impact:*` — a
-      pure addition), re-run `task setup:github-labels` to provision the new
-      labels here — it is additive and never deletes, so existing labels and
-      the issues they sit on are untouched — then classify open issues with the
-      added families. A RENAMED family (like `method:*` → `strategy:*` above)
-      is not a pure addition — provision the new destinations first, then
-      migrate the old associations before retiring their labels.
+
+<!-- reconcile-id: template-after-a-copier-update-that-adds-labe-046 -->
+
+**After a `copier update` that adds label families** (e.g. `impact:*` — a
+pure addition), re-run `task setup:github-labels` to provision the new
+labels here — it is additive and never deletes, so existing labels and
+the issues they sit on are untouched — then classify open issues with the
+added families. A RENAMED family (like `method:*` → `strategy:*` above)
+is not a pure addition — provision the new destinations first, then
+migrate the old associations before retiring their labels.
+
 - [ ] **[human-only]** Probe: Read the repository label list and its issue usage before considering retirement. Write: none. <!-- reconcile-id: template-inspect-live-label-drift-before-reti-047 --> **Inspect live label drift before retiring anything** — keep
       the default setup path additive, then run
       `./scripts/setup-github-labels.sh --repo <owner/repo> --report-unregistered`
@@ -340,91 +383,95 @@ environment — against the items below
       live labels, all-state issues and pull requests, and repository
       discussions, and reports separate association counts. An indeterminate read is a stop, not
       permission to clean up.
-- [ ] **[human-only]** Probe: Read legacy label names and their issue usage. Write: none. <!-- reconcile-id: template-retire-any-legacy-agent-claim-labels-048 --> **Retire any legacy `agent:*` claim labels or pre-2026
-      `codex`/`copilot` labels** — use the guarded maintenance flow, never a
-      direct `gh label delete` or a hand-written association list. Perform its
-      write path in a quiescent maintenance window: pause claim/release,
-      Foreman, release-please, and other human/API label writers for the whole
-      run. `--report-unregistered` is read-only, but its counts are a snapshot;
-      run it again immediately before `--prune`.
 
-      `suggest:*` (superseded by the derived Tier) and `tier:adaptive` (no rung
-      on the Tier scale) have no `--migrate` destination, and the command
-      refuses one: remove the label from every issue, pull request and
-      discussion that carries it (an issue then resolves through its derived
-      Tier), then run `--prune`.
+<!-- reconcile-id: template-retire-any-legacy-agent-claim-labels-048 -->
 
-      For fixed-family sources, these mappings are authoritative:
-      `agent:claude-code` → `claim:claude`, `agent:codex` → `claim:gpt`,
-      `agent:gemini-cli` → `claim:gemini`, `agent:kimi-k2` → `claim:kimi`, `agent:qwen-code` →
-      `claim:qwen`, and `claim:codex` → `claim:gpt`. Pass one repeatable
-      `--migrate OLD=NEW` per exact live
-      source, together with `--prune`; for example,
-      `./scripts/setup-github-labels.sh --repo <owner/repo> --prune
-      --migrate agent:gemini-cli=claim:gemini`. `--migrate` does not match a
-      prefix, so each live model-level source needs its own mapping. The
-      `OLD=NEW` form contains exactly one `=`; a label name containing `=` must
-      be relabeled per record instead of passed to bulk migration. Move only
-      the family segment for fixed mappings and preserve the recorded model
-      suffix, e.g. `claim:codex:sol` → `claim:gpt:sol`; model-level labels
-      refine rather
-      than replace their family-level label, and the command retains or adds
-      both associations. If a recognized model-level
-      destination is absent, the command creates it after confirmation by
-      copying metadata from the live family label; missing family labels stop
-      maintenance and require setup first.
+**Retire any legacy `agent:*` claim labels or pre-2026
+`codex`/`copilot` labels** — use the guarded maintenance flow, never a
+direct `gh label delete` or a hand-written association list. Perform its
+write path in a quiescent maintenance window: pause claim/release,
+Foreman, release-please, and other human/API label writers for the whole
+run. `--report-unregistered` is read-only, but its counts are a snapshot;
+run it again immediately before `--prune`.
 
-      Use this association-migration path, not `gh label edit` or a hand-written
-      create-then-delete sequence: the command validates a live registry
-      destination or creates a recognized on-demand model destination as
-      described above, attempts the association move for each matching issue,
-      PR, and discussion found in its paginated snapshots, then permits
-      `--prune` only when a fresh snapshot
-      shows the source has zero associations. Enumerate
-      model-level names explicitly with `gh label list --repo <owner/repo>
-      --limit 1000 --json name --jq '.[].name' | grep -E
-      '^claim:(codex|copilot):'`; for each source, inspect all-state
-      `gh issue list --label <old> --state all --limit 1000` **and**
-      `gh pr list --label <old> --state all --limit 1000`. An exactly-full
-      manual result is capped; increase the limit and rerun before writes. The
-      maintenance path itself uses `gh api --paginate` and refuses an
-      indeterminate read.
+`suggest:*` (superseded by the derived Tier) and `tier:adaptive` (no rung
+on the Tier scale) have no `--migrate` destination, and the command
+refuses one: remove the label from every issue, pull request and
+discussion that carries it (an issue then resolves through its derived
+Tier), then run `--prune`.
 
-      Copilot is a broker, not a fixed family: `mai` is only the picker default
-      and is never a guessed destination. Do **not** pass
-      `agent:github-copilot*` or `claim:copilot*` to bulk
-      `--migrate` — the command rejects broker-derived sources because one
-      destination cannot represent mixed runtime records. For `claim:copilot`,
-      inspect each issue/PR's claim/session record and relabel that record to
-      `claim:<actual-family>`; use `claim:mai` only when the record confirms
-      MAI. Apply the same per-record distinction to
-      `claim:copilot:<model>` and preserve a model
-      suffix only after the actual family is known. Include Discussions in that
-      per-record inventory: the read-only report gives their association count,
-      and the Discussions UI or GraphQL API identifies the records to relabel.
-      If a live claim's record is
-      missing, settle it with its owner or leave the label untouched rather
-      than guess. Add and verify the per-record destination before removing the
-      old association; after every record is handled, a fresh zero-association
-      snapshot may permit guarded `--prune` to attempt retiring the source.
+For fixed-family sources, these mappings are authoritative:
+`agent:claude-code` → `claim:claude`, `agent:codex` → `claim:gpt`,
+`agent:gemini-cli` → `claim:gemini`, `agent:kimi-k2` → `claim:kimi`, `agent:qwen-code` →
+`claim:qwen`, and `claim:codex` → `claim:gpt`. Pass one repeatable
+`--migrate OLD=NEW` per exact live
+source, together with `--prune`; for example,
+`./scripts/setup-github-labels.sh --repo <owner/repo> --prune
+--migrate agent:gemini-cli=claim:gemini`. `--migrate` does not match a
+prefix, so each live model-level source needs its own mapping. The
+`OLD=NEW` form contains exactly one `=`; a label name containing `=` must
+be relabeled per record instead of passed to bulk migration. Move only
+the family segment for fixed mappings and preserve the recorded model
+suffix, e.g. `claim:codex:sol` → `claim:gpt:sol`; model-level labels
+refine rather
+than replace their family-level label, and the command retains or adds
+both associations. If a recognized model-level
+destination is absent, the command creates it after confirmation by
+copying metadata from the live family label; missing family labels stop
+maintenance and require setup first.
 
-      Before moving any in-flight `claim:*`/legacy `agent:*` marker, settle the
-      claim or amend its durable record in the same sitting: its release path
-      names the exact label it will remove, and moving only the issue/PR
-      association strands the replacement marker. Interactive runs confirm on
-      the TTY; automation must state destructive intent again with separate
-      `--yes` (piped stdin is refused).
+Use this association-migration path, not `gh label edit` or a hand-written
+create-then-delete sequence: the command validates a live registry
+destination or creates a recognized on-demand model destination as
+described above, attempts the association move for each matching issue,
+PR, and discussion found in its paginated snapshots, then permits
+`--prune` only when a fresh snapshot
+shows the source has zero associations. Enumerate
+model-level names explicitly with `gh label list --repo <owner/repo>
+--limit 1000 --json name --jq '.[].name' | grep -E
+'^claim:(codex|copilot):'`; for each source, inspect all-state
+`gh issue list --label <old> --state all --limit 1000` **and**
+`gh pr list --label <old> --state all --limit 1000`. An exactly-full
+manual result is capped; increase the limit and rerun before writes. The
+maintenance path itself uses `gh api --paginate` and refuses an
+indeterminate read.
 
-      The command verifies each migration around source removal, then takes one
-      complete, bounded post-migration association snapshot before the deletion
-      batch and fails closed on read/verification errors, but GitHub has no transaction or
-      compare-and-swap that binds the final read to the following edit/DELETE.
-      A concurrent writer can still change labels after that read and before
-      the request, and the command cannot undo a successful concurrent
-      mutation. If writers were not paused or any verification drifts, treat
-      the operation as incomplete, reconcile live associations, and rerun in a
-      new quiet window; do not infer association preservation from a successful
-      exit alone; this is a guarded best-effort operation at that API boundary.
+Copilot is a broker, not a fixed family: `mai` is only the picker default
+and is never a guessed destination. Do **not** pass
+`agent:github-copilot*` or `claim:copilot*` to bulk
+`--migrate` — the command rejects broker-derived sources because one
+destination cannot represent mixed runtime records. For `claim:copilot`,
+inspect each issue/PR's claim/session record and relabel that record to
+`claim:<actual-family>`; use `claim:mai` only when the record confirms
+MAI. Apply the same per-record distinction to
+`claim:copilot:<model>` and preserve a model
+suffix only after the actual family is known. Include Discussions in that
+per-record inventory: the read-only report gives their association count,
+and the Discussions UI or GraphQL API identifies the records to relabel.
+If a live claim's record is
+missing, settle it with its owner or leave the label untouched rather
+than guess. Add and verify the per-record destination before removing the
+old association; after every record is handled, a fresh zero-association
+snapshot may permit guarded `--prune` to attempt retiring the source.
+
+Before moving any in-flight `claim:*`/legacy `agent:*` marker, settle the
+claim or amend its durable record in the same sitting: its release path
+names the exact label it will remove, and moving only the issue/PR
+association strands the replacement marker. Interactive runs confirm on
+the TTY; automation must state destructive intent again with separate
+`--yes` (piped stdin is refused).
+
+The command verifies each migration around source removal, then takes one
+complete, bounded post-migration association snapshot before the deletion
+batch and fails closed on read/verification errors, but GitHub has no transaction or
+compare-and-swap that binds the final read to the following edit/DELETE.
+A concurrent writer can still change labels after that read and before
+the request, and the command cannot undo a successful concurrent
+mutation. If writers were not paused or any verification drifts, treat
+the operation as incomplete, reconcile live associations, and rerun in a
+new quiet window; do not infer association preservation from a successful
+exit alone; this is a guarded best-effort operation at that API boundary.
+
 - [ ] **[human-only]** Probe: none. Write: none. <!-- reconcile-id: template-project-views-create-the-starter-vie-049 --> Project views: create the starter views that the Views section of
       [project-management.md](project-management.md) specifies — including
       Needs review and Human queue — in the Project UI. Projects V2 has no view
