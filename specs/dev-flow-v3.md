@@ -1080,6 +1080,10 @@ ruleset template belong to harmon-init.
 - **Rebase-only default branch.** Restricting the default branch to rebase
   merges would stop a batch being squashed by mistake. It is a ruleset change
   and needs its own approval.
+- **Merges under the maintainer's own login.** Every merge there asks the
+  human, and unprompted lane merges need a bot identity. The maintainer
+  accepted this for now on 2026-12-04 and wants to revisit agent permissions
+  soon. Any loosening is a security-relevant change with its own approval.
 - **Second finder.** No data shows whether a second finder per round shortens
   the rounds. The first runs measure it.
 
