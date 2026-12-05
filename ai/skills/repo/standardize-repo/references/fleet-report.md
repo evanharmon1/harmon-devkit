@@ -262,11 +262,14 @@ task or task with shell syntax/arguments is `refused: <reason>`. Only a single
 unknown-when-unprivileged classes never run a write task. Passing items need
 no write; manual/unknown observations do not authorize one.
 
-A fleet-approval row runs its task with no extra arguments. A task that refuses
-a non-interactive change (as `task setup:ruleset` does without `--yes`) is recorded
-failed; the parent must route it to the human collector. Forwarding fleet
-consent to a merge-gate write is deferred to a follow-up with its own design:
-explicit target, scrubbed environment, and recorded approval evidence.
+After the repository proof and class approval succeed, a fleet-approval row
+runs its task with `-- --repo <proven-repository> --yes`. Its child environment
+contains only PATH, HOME, GitHub credentials/configuration and TLS certificate
+settings, plus the pinned GitHub host and repository; inherited target selectors
+are excluded. The row records the approved class set and decision ID, approver
+and date. Ordinary agent-apply tasks receive neither argument. A task that does
+not accept these arguments fails and is recorded as failed after re-probing;
+the writer does not retry without them.
 
 After every attempted task, including a failed task, the writer invokes
 `reconcile-probe.sh` and records the same item's new probe evidence. Only a
