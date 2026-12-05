@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Releases are cut manually with `task release:patch|minor|major` (never
 automatically on merge).
 
+## [0.78.0](https://github.com/evanharmon1/harmon-devkit/compare/v0.77.0...v0.78.0) (2026-12-05)
+
+
+### Features
+
+* **standardize-repo:** harden fleet-run adoption, host binding and manual-change reconciliation ([#2235](https://github.com/evanharmon1/harmon-devkit/issues/2235)) ([fa6c3cb](https://github.com/evanharmon1/harmon-devkit/commit/fa6c3cbfe10ca4bf9825a4b82ea0585a7f21ba73))
+* **standardize-repo:** run release-approved reconcile writes from a parent-owned fleet run ([#2239](https://github.com/evanharmon1/harmon-devkit/issues/2239)) ([1c189a5](https://github.com/evanharmon1/harmon-devkit/commit/1c189a55bfd3b457e502433f6547640f9ca154d1))
+
 ## [0.77.0](https://github.com/evanharmon1/harmon-devkit/compare/v0.76.0...v0.77.0) (2026-12-04)
 
 
