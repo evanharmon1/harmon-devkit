@@ -294,6 +294,16 @@ trigger)
     ' "$state" >/dev/null || refuse "cycle state is not a matching reservation"
     reserved_head=$(jq -r '.head' "$state")
     if [ -z "$finder" ]; then
+        if jq -e '.reservation_id == null' "$state" >/dev/null; then
+            reservation_id=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n') ||
+                refuse "cannot generate identity for legacy reservation"
+            [[ "$reservation_id" =~ ^[0-9a-f]{32}$ ]] || refuse "cannot generate identity for legacy reservation"
+            identity_tmp="${state}.identity.$$"
+            jq --arg id "$reservation_id" '.reservation_id = $id' "$state" >"$identity_tmp" && mv "$identity_tmp" "$state" ||
+                refuse "cannot persist identity for legacy reservation"
+        fi
+        reservation_id=$(jq -er '.reservation_id | select(type == "string" and test("^[0-9a-f]{32}$"))' "$state") ||
+            refuse "reservation has no valid identity"
         reserved_at=$(jq -er '.reserved_at | select(type == "string" and length > 0)' "$state") ||
             refuse "reservation has no creation time"
         my_id=$(bounded_gh_call "$timeout_bin" 60 "$SCRIPT_DIR/gh-ro.sh" user --jq .id) ||
@@ -330,7 +340,7 @@ trigger)
         rmdir "$trigger_lock"
         trap - EXIT
         if ! "$SCRIPT_DIR/check-codex-cloud-review.sh" attach --state "$state" \
-            --trigger-id "$trigger_id" >/dev/null; then
+            --trigger-id "$trigger_id" --reservation-id "$reservation_id" >/dev/null; then
             printf 'gh-write-broker: trigger comment %s exists but attach failed; report it; a re-run adopts it only while reservation and PR state still match\n' "$trigger_id" >&2
             exit 3
         fi
