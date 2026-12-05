@@ -339,9 +339,32 @@ if name=='triage-apply.sh':
         self.publish()
         state = self.state()
         state['issues']['tools/kit']['11']['body'] += '\nMaintainer note.\n'
+        body = state['issues']['tools/kit']['11']['body']
         self.store.write_text(json.dumps(state))
+        calls_before = len(self.log.read_text().splitlines())
         self.publish()
-        self.assertTrue(self.state()['issues']['tools/kit']['11']['body'].endswith('Maintainer note.\n'))
+        self.assertEqual(self.state()['issues']['tools/kit']['11']['body'], body)
+        calls = [json.loads(line) for line in self.log.read_text().splitlines()[calls_before:]]
+        self.assertFalse(any(call[:3] == ['issue', 'edit', '11'] and 'tools/kit' in call for call in calls))
+
+    def test_reused_child_requires_valid_report_markers(self):
+        self.publish()
+        state = self.state()
+        issue = state['issues']['tools/kit']['11']
+        original = issue['body']
+        begin = '<!-- fleet-report:fleet/home#10:repository:begin -->'
+        end = '<!-- fleet-report:fleet/home#10:repository:end -->'
+        for name, body in [('missing', original.replace(begin, '').replace(end, '')),
+                           ('duplicate', original + begin + '\n'),
+                           ('reversed', original.replace(begin, 'TEMP').replace(end, begin).replace('TEMP', end)),
+                           ('inline', original.replace(begin, 'prefix ' + begin))]:
+            with self.subTest(name=name):
+                issue['body'] = body
+                self.store.write_text(json.dumps(state))
+                with self.assertRaisesRegex(ValueError, r'tools/kit#11: .*restore.*retry'):
+                    self.publish()
+                self.assertFalse((self.root / 'output' / 'handoff.json').exists())
+                self.assertEqual(self.state()['issues']['tools/kit']['11']['body'], body)
 
     def test_duplicate_marker_refused(self):
         self.publish()
@@ -511,7 +534,7 @@ if name=='triage-apply.sh':
     def test_flat_installation_default_helpers(self):
         installed = self.skills / 'standardize-repo' / 'assets'
         installed.mkdir(parents=True)
-        for name in ['fleet-run.py', 'fleet-decisions.py', 'fleet-decisions.schema.json']:
+        for name in ['fleet-run.py', 'fleet-report.py', 'fleet-decisions.py', 'fleet-decisions.schema.json']:
             shutil.copyfile(ASSETS / name, installed / name)
         self.cli('plan')
         result = subprocess.run([sys.executable, str(installed / 'fleet-run.py'), 'publish',
