@@ -107,9 +107,10 @@ verdicts carry only when its diff is byte-identical.
 
 ### A merged lane PR is still watched
 
-The orchestrator watches every lane PR and fix PR until the batch lands, and
-a late finding on any of them fails the batch handoff check until it is
-settled.
+The orchestrator watches every PR in a batch's lineage until the batch lands:
+lane PRs, fix PRs, and any lane PR or batch PR a replay or rebuild
+superseded. A late finding on any of them fails the batch handoff check until
+it is settled. A batch that a removal leaves empty is retired, not rebuilt.
 
 ### Alternatives rejected (the explicit "not")
 

@@ -330,9 +330,8 @@ check    = "light"
 verify   = "heavy"
 security = "medium"
 
-[gates.reuse]                   # gates that read the tree and nothing else
-verify = true
-check  = true
+[gates.reuse]                   # empty by default; a repository opts a gate in
+# verify = true                 # only when the gate reads the tree and nothing else
 
 [stage.challenge]                # preference order; three cover every level
 finders = ["codex-adversarial", "gemini-challenger", "claude-challenger"]
@@ -524,6 +523,12 @@ commit that references the issue. A batch accepts `max_fix_prs` fix PRs
 (default 3). An issue whose finding is still open at that limit is removed by
 a rebuild, and it moves to the next batch.
 
+A removal that leaves a batch with no issues retires it instead of
+rebuilding it: the batch PR is closed with a note, nothing is opened in its
+place, and its issues lose `batched` and return to the ready set. A retired
+batch runs no further CI or review, and its closed PR stays in the lineage
+that is watched until its issues land.
+
 Removal is governed by one property, which every batch handoff check tests:
 **no batch lands holding an issue whose prerequisite is not on the default
 branch, in the same batch, or in a batch ahead of it in the landing order.**
@@ -543,10 +548,12 @@ So when an issue is removed:
 
 ### Late findings on a merged lane PR
 
-A reviewer can post on a lane PR after it has merged into the batch. The
-orchestrator keeps watching every lane PR and fix PR in a batch until the
-batch lands, and the batch handoff check requires, read live, that none of
-them has unsettled review activity. That holds across rebuilds. A late
+A reviewer can post on a lane PR after it has merged into the batch, or on a
+batch PR after a rebuild replaced it. The orchestrator keeps watching every
+PR in the batch's lineage until the batch lands: each lane PR and fix PR,
+each lane PR a replay superseded, and each batch PR a rebuild superseded. The
+batch handoff check requires, read live, that none of them has unsettled
+review activity. That holds across rebuilds. A late
 finding that needs code becomes a fix PR; one that needs none is settled on
 the lane PR where it was raised.
 
@@ -758,7 +765,9 @@ in these places. Each is a requirement for the landing milestone.
 | Every push | The secret scan |
 | A docs-only diff | `check` |
 
-- So a change sees full verification once or twice before its PR exists.
+- So a change sees full verification twice before its PR exists, or once
+  where the repository has opted `verify` into reuse and no fix changed the
+  tree.
 - **Targeted tests.** For each fix, the agent names the tests that show the
   fix works and runs them. This is far smaller than `verify` and stronger
   than `check` alone.
@@ -775,12 +784,15 @@ in these places. Each is a requirement for the landing milestone.
   - Where no PR finder gates (the integration cap is 0, or none is
     configured), the fix owes one confirming round within the stage's cap,
     and an escalation when none remains.
-- **Reuse is for gates that read the tree and nothing else.** A result may be
-  reused only when everything its gate reads is identical. For `verify` and
-  `check` that is the tree, the gate invocation and the governing commit, and
-  `[gates.reuse]` lists the gates a repository declares to be of that kind.
-  That is what makes the second `verify` free when nothing changed, and what
-  forces a new run when a rebuild changes the rules.
+- **Reuse is opt-in, for gates that read the tree and nothing else.** A
+  result may be reused only when everything its gate reads is identical. No
+  gate is reusable by default. A repository lists a gate in `[gates.reuse]`
+  after confirming that it reads only the tree; its result is then keyed by
+  the tree, the gate invocation and the governing commit. Aggregates often
+  fail that test: this repository's own `check` reaches a guard that reads
+  remote refs, so neither its `check` nor its `verify` qualifies today.
+  Where a repository does opt `verify` in, the second `verify` is free when
+  nothing changed.
 - **A gate that reads anything else is never reused.** The secret scan reads
   the history being pushed, where a secret that was added and then removed
   leaves the tree unchanged. It runs on every push, always, and cannot be
@@ -1087,6 +1099,21 @@ ruleset template belong to harmon-init.
   B, and neither batch can pass its handoff check while it holds an issue
   whose prerequisite is behind it
 
+### Scenario: a late finding on a superseded batch PR is not lost
+
+- **Given** a batch that was rebuilt, so its first batch PR is closed and a
+  new one is open
+- **When** a reviewer posts a finding on the closed batch PR
+- **Then** the new batch PR's handoff check fails until that finding is
+  settled
+
+### Scenario: a batch emptied by a removal is retired
+
+- **Given** a batch whose only issues are a prerequisite and its dependents
+- **When** the prerequisite is removed at the fix PR limit
+- **Then** the batch PR is closed, no replacement is opened, and every issue
+  loses `batched` and returns to the ready set
+
 ### Scenario: a late finding on a merged lane PR blocks the batch
 
 - **Given** a sealed batch whose CI and deep review are green
@@ -1109,11 +1136,13 @@ ruleset template belong to harmon-init.
 
 ### Scenario: an unchanged tree is not verified twice
 
-- **Given** a lane whose confidence stages produced no fix
+- **Given** a repository that lists `verify` in `[gates.reuse]`, and a lane
+  whose confidence stages produced no fix
 - **When** the lane reaches the gate before its PR
 - **Then** the recorded `verify` result for that tree, gate and governing
-  commit is reused and only
-  `security` runs
+  commit is reused and only `security` runs
+- **And given** a repository that lists nothing in `[gates.reuse]`
+- **Then** `verify` runs again
 
 ### Scenario: the secret scan is never served from a saved result
 

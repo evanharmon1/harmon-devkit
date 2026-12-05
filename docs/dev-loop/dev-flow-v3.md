@@ -168,7 +168,9 @@ stateDiagram-v2
     Sealed --> MergeReady : batch handoff check passes
     MergeReady --> Sealed : late finding, red CI, or the base moved
     MergeReady --> Landed : maintainer merges
+    Sealed --> Retired : a removal left no issues
     Landed --> [*]
+    Retired --> [*]
 ```
 
 ## How the policy resolves

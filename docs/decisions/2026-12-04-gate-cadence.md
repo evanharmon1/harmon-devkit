@@ -35,11 +35,11 @@ less proven than it is today.
 - **Every push:** the secret scan. This is not configurable.
 - **Each fix for a confirmed finding** carries a test that fails before the
   fix and passes after it, where a test can express the defect.
-- **An unchanged tree is not verified twice.** The gate runner records each
-  `verify` and `check` result against the tree it ran on, the gate, and the
-  governing commit, and reuses it only when all three match. A gate that
-  reads more than the tree is never reused: the secret scan reads history
-  and runs on every push.
+- **An unchanged tree need not be verified twice, where a repository opts
+  in.** No gate result is reused by default. A repository may list a gate
+  that reads only the tree; its result is then keyed by the tree, the gate
+  and the governing commit. A gate that reads more than the tree is never
+  reused: the secret scan reads history and runs on every push.
 - A fix forced by the final `verify` owes no new local confidence round
   where a gating PR finder reviews the published head. Where none gates, it
   owes one confirming round within the cap.
@@ -61,7 +61,8 @@ a level or a repository can run more.
 
 ## Consequences
 
-- A change sees full verification once or twice before its PR exists.
+- A change sees full verification twice before its PR exists, or once where
+  the repository opted `verify` into reuse and no fix changed the tree.
 - A fix round costs minutes.
 - Choosing the targeted tests is a judgment the agent makes and records. A
   poor choice is caught by the `verify` before the PR and by CI, later than
