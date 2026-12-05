@@ -188,6 +188,9 @@ Seed [the existing report marker pairs](fleet-report.md#marked-regions), using
 the returned epic number. The epic's marker-initialization edit is separately
 receipt-checked and verified; child drafts include their report pair at creation.
 An existing issue's notes, criteria and report contents survive reinvocation.
+Reused children must retain a valid repository report marker pair; if it is
+missing, duplicated, reversed or not on standalone lines, restore the markers
+on the named issue and retry the run. Publication does not rewrite the child.
 Missing links are attached once and re-read. Permission, parent-conflict and
 unknown linking failures stop publication. Only an explicit unsupported
 cross-organization capability response uses the spec's fallback: append tracked

@@ -22,6 +22,9 @@ NON_DISPATCHABLE_LABELS = {'human', 'umbrella'}
 _spec = importlib.util.spec_from_file_location('fleet_decisions', ASSETS / 'fleet-decisions.py')
 decisions = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(decisions)
+_spec = importlib.util.spec_from_file_location('fleet_report', ASSETS / 'fleet-report.py')
+report = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(report)
 
 
 def require(condition, message):
@@ -324,6 +327,13 @@ def publish(plan, output, skills, approve_plan=None):
         if matches:
             issue = next(iter(matches.values()))
             verify_tracking_issue(plan, target, epic, issue)
+            if target:
+                try:
+                    report.region_span(issue.get('body') or '',
+                                       {'epic': {'repo': plan['fleet_repo'], 'number': epic}}, 'repository')
+                except report.ReportError as exc:
+                    raise ValueError(f'{repo}#{issue["number"]}: {exc}; restore the repository report markers '
+                                     'and retry this run') from exc
             author = (issue.get('user') or {}).get('id')
             require(type(author) is int and author > 0 and
                     (author == actor or (saved and author == saved.get('author_id'))),
