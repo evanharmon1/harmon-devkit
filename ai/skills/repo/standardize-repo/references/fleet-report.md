@@ -251,8 +251,9 @@ after the parent has verified that SHA against the selected template release.
 For a merged lane PR it also reads the live merged state, default base branch
 and merge commit ancestry. A no-change repository must have `pr: null` and
 `state: no-change`. Blocked, open-PR, closed-unmerged, dirty, unproven-release
-and unavailable checkouts retain `pending: <reason>` rows; they hold no other
-repository back and run no target task, including status publication.
+and unavailable checkouts leave unapplied rows `pending: <reason>` and preserve
+previously recorded `applied:` actions. They hold no other repository back and
+run no target task, including status publication.
 
 Executable commands come from the proven checkout's `checklist-classes.json`,
 never the returned lane row. An item/class mismatch, unapproved class, null

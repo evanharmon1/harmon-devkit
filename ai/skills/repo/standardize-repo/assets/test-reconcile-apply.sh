@@ -2,7 +2,7 @@
 # Exercise the real parent writer, task runner, Git proofs and report publisher offline.
 set -euo pipefail
 asset_dir="$(cd "$(dirname "$0")" && pwd)"
-python3 -B - "$asset_dir" <<'PY'
+python3 -B - "$asset_dir" "$@" <<'PY'
 import copy
 import importlib.util
 import json
@@ -14,7 +14,7 @@ import sys
 import tempfile
 import unittest
 
-ASSETS = Path(sys.argv.pop())
+ASSETS = Path(sys.argv.pop(1))
 spec = importlib.util.spec_from_file_location('fleet_report', ASSETS / 'fleet-report.py')
 report = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(report)
@@ -67,6 +67,10 @@ statefile = root/(repo+'.json')
 state = json.loads(statefile.read_text())
 with (root/'events').open('a') as log:
     log.write(repo+' '+sys.argv[1]+'\n')
+if state.get('binary_output') == ('status' if '--issue' in sys.argv else sys.argv[1]):
+    for stream in (sys.stdout, sys.stderr):
+        stream.buffer.write(b'\xff\xfe\n')
+        stream.flush()
 if sys.argv[1] == 'apply':
     if sys.argv[2:]:
         sys.exit(99)
@@ -234,6 +238,71 @@ tasks:
                 self.assertTrue(item['action'].startswith(prefix), item)
                 self.assertTrue(item['probe'].startswith('fail:' if contradict else 'pass:'), item)
                 self.assertEqual(self.events()[-3:], ['app apply', 'app audit', 'app audit'])
+
+    def test_non_utf8_task_output_keeps_reprobe_and_existing_evidence(self):
+        self.data['repositories'][0]['reconcile'].append(dict(item='earlier',
+            probe='pass: previous evidence', action='applied: previous task', **{'class': 'observation'}))
+        for phase, write_exit, contradict in [('apply', 0, False), ('apply', 1, False),
+                                              ('apply', 0, True), ('status', 0, False)]:
+            with self.subTest(phase=phase, write_exit=write_exit, contradict=contradict):
+                (self.root/'app.json').write_text(json.dumps(dict(binary_output=phase,
+                    write_exit=write_exit, contradict=contradict)))
+                before = len(self.events())
+                applied = write_exit == 0 and not contradict
+                output = self.run_writer(0 if applied else 1)
+                rows = output['repositories'][0]['reconcile']
+                self.assertTrue(rows[0]['action'].startswith('applied:' if applied else 'failed:'), rows[0])
+                self.assertIn(f'exit {write_exit}; re-probed', rows[0]['action'])
+                self.assertTrue(rows[0]['probe'].startswith('fail:' if contradict else 'pass:'))
+                self.assertEqual(rows[1]['action'], 'applied: previous task')
+                self.assertEqual(rows[-1]['action'], 'applied')
+                self.assertEqual(self.events()[before:], ['app apply', 'app audit', 'app audit'])
+
+    def test_snapshot_resume_preserves_applied_actions_on_pass_and_failed_release_proof(self):
+        self.data['repositories'] = []
+        self.parent['checkouts'] = {}
+        _, checkout = self.add_repo('resume', entries=[
+            dict(id='settings', label='Settings', **{'class': 'agent-apply'}, write_task='task setup:github'),
+            dict(id='unapplied', label='Unapplied', **{'class': 'agent-apply'}, write_task=None)])
+        snapshot = self.run_writer()
+        applied = copy.deepcopy(snapshot['repositories'][0]['reconcile'][0])
+        self.assertTrue(applied['action'].startswith('applied:'))
+        for failed_proof in (False, True):
+            with self.subTest(failed_proof=failed_proof):
+                self.data = copy.deepcopy(snapshot)
+                if failed_proof:
+                    (checkout/'dirty').touch()
+                before = len(self.events())
+                output = self.run_writer()
+                rows = output['repositories'][0]['reconcile']
+                self.assertEqual(rows[0], applied)
+                self.assertEqual(self.events()[before:], [] if failed_proof else ['resume audit'])
+                if failed_proof:
+                    self.assertTrue(rows[1]['action'].startswith('pending:'), rows[1])
+
+    def test_shared_tasks_run_once_per_repository_and_reprobe_each_item(self):
+        self.data['repositories'] = []
+        self.parent['checkouts'] = {}
+        entries = [dict(id=key, label=key, **{'class': 'agent-apply'}, write_task=task)
+                   for key, task in [('settings-a', 'task setup:github'),
+                                     ('settings-b', 'task setup:github'), ('rules', 'task setup:ruleset')]]
+        for name in ('shared', 'other'):
+            self.add_repo(name, entries=entries)
+        for write_exit in (0, 1):
+            with self.subTest(write_exit=write_exit):
+                for name in ('shared', 'other'):
+                    (self.root/(name+'.json')).write_text(json.dumps(dict(write_exit=write_exit)))
+                before = len(self.events())
+                output = self.run_writer(0 if write_exit == 0 else 1)
+                events = self.events()[before:]
+                for row in output['repositories']:
+                    name = row['repository'].split('/')[1]
+                    self.assertEqual([event for event in events if event.startswith(name+' ')],
+                        [name+' '+event for event in ('apply', 'audit', 'audit', 'apply', 'audit', 'audit')])
+                    for item, entry in zip(row['reconcile'], entries):
+                        prefix = 'applied' if write_exit == 0 else 'failed'
+                        self.assertEqual(item['action'], f'{prefix}: {entry["write_task"]}; exit {write_exit}; re-probed')
+                        self.assertEqual(item['probe'], f'pass: observed {entry["id"]} pass')
 
     def test_fleet_approval_task_refuses_noninteractive_without_extra_arguments(self):
         self.data['repositories'] = []

@@ -68,7 +68,7 @@ def parent_context(path, run_id, data):
 
 def command(args, checkout, environment=None):
     return subprocess.run(args, cwd=checkout, env=environment, stdin=subprocess.DEVNULL,
-                          capture_output=True, text=True, check=False)
+                          capture_output=True, text=True, errors='replace', check=False)
 
 
 def git(checkout, *args):
@@ -140,10 +140,12 @@ def reconcile(row, checkout, context, approved, gh):
         entries = catalog(checkout)
     except (report.ReportError, OSError, ValueError, KeyError, TypeError) as error:
         for item in row.get('reconcile', []):
-            item['action'] = f'pending: {error}'
+            if not item['action'].startswith('applied:'):
+                item['action'] = f'pending: {error}'
         return False
     failed = False
     environment = os.environ | {'GH_REPO': row['repository'], 'GH_HOST': 'github.com'}
+    write_exits = {}
     for item in row.get('reconcile', []):
         entry = entries.get(item['item'])
         if item['class'] == 'observation':
@@ -158,16 +160,21 @@ def reconcile(row, checkout, context, approved, gh):
             item['action'] = 'refused: catalog write_task is null'
         elif not isinstance(entry['write_task'], str) or not re.fullmatch(r'task [A-Za-z][A-Za-z0-9:_-]*', entry['write_task']):
             item['action'] = 'refused: catalog write_task must name one task without arguments'
+        elif item['probe'].startswith('pass:'):
+            if not item['action'].startswith('applied:'):
+                item['action'] = 'none'
         elif not item['probe'].startswith('fail:'):
-            item['action'] = 'none' if item['probe'].startswith('pass:') else 'refused: probe does not prove a failed item'
+            item['action'] = 'refused: probe does not prove a failed item'
         else:
             task = entry['write_task'].split(' ')[1]
-            try:
-                result = subprocess.run(['task', '--exit-code', task], cwd=checkout, env=environment,
-                                        stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
-                write_exit = result.returncode
-            except OSError:
-                write_exit = 127
+            if task not in write_exits:
+                try:
+                    result = subprocess.run(['task', '--exit-code', task], cwd=checkout, env=environment,
+                                            stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace', check=False)
+                    write_exits[task] = result.returncode
+                except OSError:
+                    write_exits[task] = 127
+            write_exit = write_exits[task]
             # Re-probe even when the write reports failure: it may have partially applied.
             try:
                 observed = observe(checkout, item['item'], environment)
@@ -183,7 +190,7 @@ def reconcile(row, checkout, context, approved, gh):
     try:
         status = subprocess.run(['task', '--exit-code', 'audit:github', '--', '--issue'], cwd=checkout,
                                 env=environment, stdin=subprocess.DEVNULL,
-                                capture_output=True, text=True, check=False).returncode
+                                capture_output=True, text=True, errors='replace', check=False).returncode
     except OSError:
         status = 127
     published = status in (0, 1)
