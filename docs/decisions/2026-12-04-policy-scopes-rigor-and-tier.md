@@ -57,9 +57,9 @@ of the tier order.
 
 Without an instruction, a run's rigor comes from the issue's Risk. An operator
 instruction is used as given, whether it raises or lowers the level: per
-issue first, then per orchestration. Because agents can write Risk, a derived
-level below the repository default applies only when the Risk value's
-provenance verifies; otherwise the default applies. Any lane placed below its derived level
+issue first, then per orchestration. Because agents can write Risk, it is
+read as of the moment the orchestration started, and a later decrease
+applies only when the maintainer confirms it. Any lane placed below its derived level
 is listed in the opening announcement and the exceptions report.
 
 ### Breadth means width

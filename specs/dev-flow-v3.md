@@ -208,21 +208,28 @@ First match wins:
    rules below.
 5. `default_rigor`.
 
-Risk is a classification that agents can write, so deriving rigor from it
-makes it an input to how hard a change is checked. Three rules bound that:
+Risk is a classification that agents can write, and three safeguards are
+keyed to it: the derived rigor, landing alone (`alone_at_risk`), and the
+ultrareview recommendation. One property covers all three: **an orchestration
+cannot reduce a safeguard on an issue it executes by changing that issue's
+classification.**
 
-- **Resolved once.** The orchestrator resolves a run's rigor at kickoff and
-  records it with the Risk value and who last set it. A later change to Risk
-  never lowers a running run.
-- **Raising is free, lowering needs provenance.** A derived level at or above
-  `default_rigor` applies as derived. A derived level below `default_rigor`
-  applies only when the Risk value's provenance verifies under the same
-  trusted-actor rules as a `rigor:*` label, and was not written by the run or
-  by the session that will execute it. Otherwise the run uses
-  `default_rigor`.
-- **Disclosed.** Every run checked below `default_rigor` is listed in the
-  opening announcement and in the exceptions report, with its Risk value and
-  the actor that set it.
+- **Read as of the start.** Every safeguard uses the Risk the issue had when
+  the orchestration started, read from the issue's history and recorded with
+  the actor that set it. The existing trusted-actor rules for a label apply
+  to that value.
+- **Raising is free.** An increase in Risk after the start applies at once,
+  to every safeguard.
+- **Lowering needs the maintainer.** A decrease after the start applies only
+  when the maintainer confirms it. Until then the earlier value governs, at
+  every level and not only below `default_rigor`.
+- **Disclosed.** Every run checked below `default_rigor`, and every
+  unconfirmed decrease that was ignored, is listed in the opening
+  announcement and in the exceptions report.
+
+The boundary of this rule is stated, not hidden: a classification made
+before the orchestration started is trusted as triage output, exactly as the
+derived Tier already is. Guarding triage itself is outside this spec.
 
 An operator instruction is exact in both directions. It can put a lane above
 or below its derived level, because the maintainer uses the same instruction
@@ -620,7 +627,10 @@ and it is tested with the canonical diff digest.
   catch-up would carry the dropped changes back inside the lane's diff, and
   the squash merge would restore what the rebuild removed. The lane's own
   commits are instead replayed onto a fresh branch from the new base, and a
-  new lane PR supersedes the old one. No pushed branch is rewritten.
+  new lane PR supersedes the old one. No pushed branch is rewritten. It is
+  the same run: its budgets, round counts and evidence carry over, and the
+  superseded PR is kept as lineage and stays watched for late findings until
+  the batch lands.
 - A lane PR whose diff is identical after the move keeps its verdicts under
   the carry proof. One whose diff changed owes a new review.
 
@@ -662,14 +672,18 @@ whatever the mechanism:
 - **Bot identities.** A merge into the default branch by any identity other
   than the maintainer's is rejected by the server, whatever approvals and
   checks the PR has.
-- **The maintainer's own login.** An attended session on the host or in the
-  `dev/` profile authenticates as the maintainer, so no server rule can tell
-  the agent from the human there. In those sessions every merge asks the
-  human first, into a batch as much as anywhere, as the merge guard and the
-  ask-rule do today. This is not a key.
-- **Unprompted merges need a bot identity.** An agent merges without asking
-  only under an identity the server refuses on the default branch. An
-  orchestration that should merge lane PRs by itself runs under one.
+- **No agent merge under an identity that can reach the default branch.**
+  The broker runs only under an identity the server refuses on the default
+  branch, and refuses to run under any other. An attended session on the
+  host or in the `dev/` profile authenticates as the maintainer, so the agent
+  there does not merge into a batch at all, asked or not: the platform's
+  merge call binds the head and not the base, so a lane PR retargeted to the
+  default branch after a confirmation would land there on the maintainer's
+  credential. In such a session the maintainer merges a lane PR himself, or
+  the orchestration runs under a bot identity. This is not a key.
+- **A merge into the default branch is unchanged.** It stays a human
+  decision, asked for each merge, as the merge guard and the ask-rule
+  require today.
 - **One merge path.** An agent merges only through the merge broker, in
   every profile. A lane never calls it.
 - **The broker merges only what was checked.** A merge is valid only for the
@@ -928,11 +942,12 @@ ruleset template belong to harmon-init.
 
 ### Scenario: a lowered Risk does not lower checking by itself
 
-- **Given** `default_rigor = "standard"` and an issue whose Risk was set to
-  `trivial` by the session that will execute it
-- **When** the orchestrator resolves the run's rigor
-- **Then** the run uses `standard`, and the announcement says the derived
-  level was not applied and why
+- **Given** an issue whose Risk was `critical` when the orchestration started
+- **When** a session in that orchestration lowers it to `low` before the run
+  kicks off
+- **Then** the run still resolves the level `critical` derives, the issue
+  still lands alone, and the announcement lists the decrease as ignored
+  pending the maintainer's confirmation
 
 ### Scenario: a final-verify fix is still reviewed
 
@@ -966,12 +981,13 @@ ruleset template belong to harmon-init.
   or the API
 - **Then** the broker refuses, and the server rejects the direct attempts
 
-### Scenario: under the maintainer's login every merge asks
+### Scenario: no agent batch merge under the maintainer's login
 
 - **Given** an attended session authenticated as the maintainer
-- **When** the agent attempts any merge, into a batch or into the default
-  branch
-- **Then** the human is asked first, and nothing merges without the answer
+- **When** the orchestrator asks the broker to merge a lane PR into a batch
+- **Then** the broker refuses to run under that identity, the lane PR stays
+  open, and the session reports that the maintainer or a bot identity must
+  merge it
 
 ### Scenario: a retargeted lane PR does not stay in a batch
 
@@ -1130,10 +1146,13 @@ ruleset template belong to harmon-init.
 - **Rebase-only default branch.** Restricting the default branch to rebase
   merges would stop a batch being squashed by mistake. It is a ruleset change
   and needs its own approval.
-- **Merges under the maintainer's own login.** Every merge there asks the
-  human, and unprompted lane merges need a bot identity. The maintainer
-  accepted this for now on 2026-12-04 and wants to revisit agent permissions
-  soon. Any loosening is a security-relevant change with its own approval.
+- **Merges under the maintainer's own login.** On 2026-12-04 the maintainer
+  accepted, for now, that every merge there asks and that unprompted lane
+  merges need a bot identity, and said he wants to revisit agent permissions
+  soon. Challenge round 5 then tightened it: the agent does not merge into a
+  batch under his login at all. That goes further than what he accepted and
+  needs his confirmation. Any loosening is a security-relevant change with
+  its own approval.
 - **Second finder.** No data shows whether a second finder per round shortens
   the rounds. The first runs measure it.
 

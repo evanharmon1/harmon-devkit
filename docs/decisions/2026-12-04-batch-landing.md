@@ -64,10 +64,11 @@ made as their own explicit, approved step.
 An approval requirement alone does not deliver that: today a bot credential
 can merge a PR once a human has approved it. So the default branch also gains
 a server-side restriction on who may merge, and agents merge only through a
-broker, and only into a batch. A session under the maintainer's own login
-cannot be told apart by the server, so every merge there still asks the
-human; an agent merges unprompted only under a bot identity. The spec states
-the properties.
+broker, and only into a batch. The broker runs only under an identity the
+server refuses on the default branch. A session under the maintainer's own
+login cannot be told apart by the server, so the agent there does not merge
+into a batch at all: the maintainer merges, or the orchestration runs under a
+bot identity. The spec states the properties.
 
 ### A batch cannot change its own rules
 

@@ -131,7 +131,7 @@ above describe what runs today.
 |---|---|
 | orchestration | One orchestrator session working a slate. Owns lanes and batches. |
 | batch | A short-lived branch that collects finished issues and reaches the default branch as one PR. |
-| lane PR | The PR that takes one run's branch into a batch; at most one per run. |
+| lane PR | The PR that takes one run's branch into a batch. A run has one active lane PR; a lane replayed onto a rebuilt batch opens a new one, and the superseded PR stays with the run as review lineage. |
 | batch PR | The PR that takes a batch into the default branch; one per batch, replaced on a rebuild. |
 
 ```mermaid
@@ -139,7 +139,7 @@ erDiagram
     ORCHESTRATION ||--o{ BATCH : "fills, one at a time by default"
     ORCHESTRATION ||--|{ RUN : "dispatches, one lane each"
     ISSUE ||--|{ RUN : "has (retries are new runs)"
-    RUN ||--o| LANE_PR : "opens at most one"
+    RUN ||--o{ LANE_PR : "opens: one active, earlier ones superseded"
     BATCH ||--|{ LANE_PR : "collects"
     BATCH ||--o{ FIX_PR : "accepts, up to a cap"
     BATCH ||--|| BATCH_PR : "reaches the default branch through"
