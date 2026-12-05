@@ -101,8 +101,9 @@ new one. No batch lands holding an issue whose prerequisite is not on the
 default branch, in the same batch, or in a batch ahead of it, so removing an
 issue removes its dependents from every open batch. A rebuilt batch owes full
 CI and its deep review again. A lane PR that moves to a rebuilt batch must
-keep a byte-identical diff, or it is replayed onto a fresh branch and
-reviewed again, so removed changes cannot return inside it.
+contain only that lane's own changes, by replaying the lane onto a fresh
+branch where a catch-up would bring removed changes back. Its earlier
+verdicts carry only when its diff is byte-identical.
 
 ### A merged lane PR is still watched
 

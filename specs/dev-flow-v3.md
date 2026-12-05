@@ -330,6 +330,10 @@ check    = "light"
 verify   = "heavy"
 security = "medium"
 
+[gates.reuse]                   # gates that read the tree and nothing else
+verify = true
+check  = true
+
 [stage.challenge]                # preference order; three cover every level
 finders = ["codex-adversarial", "gemini-challenger", "claude-challenger"]
 
@@ -616,9 +620,7 @@ earlier batch lands or is rebuilt, the later one is brought onto the new
 base.
 
 Open lane PRs move with their batch, under one property: **after the move, a
-lane PR's diff against its new base is byte-identical to its diff before the
-move.** That is true exactly when the lane contributes only its own changes,
-and it is tested with the canonical diff digest.
+lane PR's diff against its new base contains only that lane's own changes.**
 
 - When the new base holds the same content as the old one (a batch that
   landed, or a rebuild that replayed every commit), retargeting the PR and
@@ -626,13 +628,18 @@ and it is tested with the canonical diff digest.
 - When the new base dropped something the lane was built on top of, a
   catch-up would carry the dropped changes back inside the lane's diff, and
   the squash merge would restore what the rebuild removed. The lane's own
-  commits are instead replayed onto a fresh branch from the new base, and a
-  new lane PR supersedes the old one. No pushed branch is rewritten. It is
-  the same run: its budgets, round counts and evidence carry over, and the
-  superseded PR is kept as lineage and stays watched for late findings until
-  the batch lands.
-- A lane PR whose diff is identical after the move keeps its verdicts under
-  the carry proof. One whose diff changed owes a new review.
+  commits, as the run recorded them, are instead replayed onto a fresh branch
+  from the new base, and a new lane PR supersedes the old one. No pushed
+  branch is rewritten. It is the same run: its budgets, round counts and
+  evidence carry over, and the superseded PR is kept as lineage and stays
+  watched for late findings until the batch lands.
+
+Whether a review carries across the move is a separate question, answered by
+the canonical diff digest. A lane PR whose diff is byte-identical after the
+move keeps its verdicts under the carry proof. One whose diff changed owes a
+new review, and that includes a clean replay: when the removed issue touched
+the same file elsewhere, the lane's diff changes even though the lane's own
+edits did not.
 
 The handoff check's `base-retargeted` stop learns this sanctioned move and
 still refuses any other retarget.
@@ -768,11 +775,17 @@ in these places. Each is a requirement for the landing milestone.
   - Where no PR finder gates (the integration cap is 0, or none is
     configured), the fix owes one confirming round within the stage's cap,
     and an escalation when none remains.
-- The gate runner records each gate result against three things: the tree it
-  ran on, the gate invocation, and the governing commit. A result is reused
-  only when all three match, which is what makes the second `verify` free
-  when nothing changed, and what forces a new run when a rebuild changes the
-  rules. The record is local evidence for the flow; CI never trusts it.
+- **Reuse is for gates that read the tree and nothing else.** A result may be
+  reused only when everything its gate reads is identical. For `verify` and
+  `check` that is the tree, the gate invocation and the governing commit, and
+  `[gates.reuse]` lists the gates a repository declares to be of that kind.
+  That is what makes the second `verify` free when nothing changed, and what
+  forces a new run when a rebuild changes the rules.
+- **A gate that reads anything else is never reused.** The secret scan reads
+  the history being pushed, where a secret that was added and then removed
+  leaves the tree unchanged. It runs on every push, always, and cannot be
+  listed in `[gates.reuse]`. `security` is not reused either.
+- The record is local evidence for the flow; CI never trusts it.
 
 The cadence is a `[gates.<name>]` table selected by the rigor level, so a
 level can run more.
@@ -906,8 +919,8 @@ ruleset template belong to harmon-init.
       governing commit, including a batch stacked on another.
 - [ ] A batch holds only commits whose lane handoff check named that batch,
       and no issue whose prerequisite is behind it.
-- [ ] A lane PR that moves to a new base keeps a byte-identical diff, or is
-      replayed and reviewed again.
+- [ ] A lane PR that moves to a new base contains only the lane's own
+      changes, and keeps its verdicts only when its diff is byte-identical.
 - [ ] A batch PR lands by rebase merge with one commit per lane PR and fix PR.
 - [ ] An issue is `batched` between its lane merge and its landing, and
       closes at landing.
@@ -1046,9 +1059,17 @@ ruleset template belong to harmon-init.
 - **Given** a batch that held issue A, and a live lane for an unrelated issue
   D that branched from a batch tip containing A
 - **When** the batch is rebuilt without A and D's lane PR moves to it
-- **Then** D's diff against the rebuilt batch is byte-identical to its diff
-  before the move, it contains none of A's changes, and D's lane was replayed
-  onto a fresh branch to achieve that
+- **Then** D's lane is replayed onto a fresh branch, its diff against the
+  rebuilt batch contains none of A's changes, and its earlier verdicts carry
+  only if that diff is byte-identical to the one reviewed
+
+### Scenario: a clean replay that changes the diff is reviewed again
+
+- **Given** the same batch and lane, where A and D edited different parts of
+  one file
+- **When** D is replayed onto the rebuilt batch without conflict
+- **Then** the move is allowed, D's diff digest differs from the reviewed
+  one, and D owes a new review before it can merge
 
 ### Scenario: an issue that lands alone waits for its prerequisites
 
@@ -1093,6 +1114,13 @@ ruleset template belong to harmon-init.
 - **Then** the recorded `verify` result for that tree, gate and governing
   commit is reused and only
   `security` runs
+
+### Scenario: the secret scan is never served from a saved result
+
+- **Given** a branch where a commit added a credential and a later commit
+  removed it, leaving the tree identical to one already scanned clean
+- **When** the branch is pushed
+- **Then** the secret scan runs on the pushed history and reports it
 
 ### Scenario: two finders agree
 
