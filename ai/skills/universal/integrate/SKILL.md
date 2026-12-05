@@ -505,9 +505,9 @@ This records the reservation as spent without refunding its charge or posting
 a trigger, and refuses while the reserved head remains current. Preserve the
 state: its spent history prevents another reservation for that old head. A
 failed or unreadable live head check is a blocker. Settlement is not evidence
-that a review completed. For a run-bound reservation, the run record's
-remediation gate (`run-record.mjs`) may still refuse the retained reservation
-until its authority also accepts a spent reservation, a follow-up named in the PR description.
+that a review completed. The remediation gate accepts settlement only when its
+history binds the retained reservation ID and run ID. Older settlement entries
+without those identities remain unresolved debt and require reconciliation.
 For a reservation whose marker is
 false, wait 10 minutes before releasing: the reservation must
 be at least 10 minutes old by the local clock, and the scan must find no

@@ -3176,7 +3176,8 @@ settle-reservation)
     [ "$live_head" != "$state_head" ] || die "the reserved head is still current"
     payload=$(jq --arg reason "$note" --arg at "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" '
         .spent_reservations = ((.spent_reservations // []) +
-          [{head:.head, attempt:.attempt, reserved_at:.reserved_at, settled_at:$at, reason:$reason}]) |
+          [{head:.head, attempt:.attempt, reserved_at:.reserved_at, settled_at:$at, reason:$reason,
+            reservation_id:.reservation_id, run_id:.run_id}]) |
         .phase = "spent"
     ' "$state_file") || die "cannot prepare spent reservation"
     write_state "$state_file" "$payload"

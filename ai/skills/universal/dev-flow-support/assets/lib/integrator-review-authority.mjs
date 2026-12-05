@@ -764,12 +764,37 @@ export function releasedReviewReservation(reserve, state, entries) {
     Date.parse(state.reserved_at) >= Date.parse(release.released_at)
 }
 
+// A spent reservation is not a review receipt or a refund. Bind the owner's
+// settlement to the retained reservation and refuse legacy unbound history.
+export function spentReviewReservation(reserve, state, entries) {
+  const retained = reserve.authority.snapshot
+  if (!validState(state) || state.repo !== retained.repo || state.pr !== retained.pr ||
+      state.run_id !== retained.run_id || !retained.run_id ||
+      stable(state.finder ?? null) !== stable(retained.finder ?? null) ||
+      !/^[0-9a-f]{32}$/.test(retained.reservation_id ?? '') ||
+      !Number.isFinite(Date.parse(retained.reserved_at)) || !Array.isArray(state.spent_reservations)) return false
+  const matches = state.spent_reservations.filter((spent) => spent.reservation_id === retained.reservation_id &&
+    spent.run_id === retained.run_id && spent.head === retained.head && spent.attempt === retained.attempt &&
+    spent.reserved_at === retained.reserved_at && typeof spent.reason === 'string' && spent.reason.trim() &&
+    Number.isFinite(Date.parse(spent.settled_at)) && Date.parse(spent.settled_at) >= Date.parse(retained.reserved_at))
+  if (matches.length !== 1 || entries.some((entry) => entry.kind !== 'reserve' &&
+      entry.authority.snapshot.reservation_id === retained.reservation_id &&
+      entry.authority.snapshot.run_id === retained.run_id)) return false
+  if (state.reservation_id === retained.reservation_id) {
+    return state.phase === 'spent' && state.trigger_comment_id == null && state.post_intent === true &&
+      stable(reservationControls(state)) === stable(reservationControls(retained))
+  }
+  return Number.isFinite(Date.parse(state.reserved_at)) && Date.parse(state.reserved_at) >= Date.parse(matches[0].settled_at)
+}
+
 // Live candidates add only reservations the record has not yet captured. An
 // admitted receipt settles a retained cycle without polling a historical head.
 export function assertRemediationReviewSettled(record, state, entries, { recordDir, advisoryFinders } = {}) {
   if (!validState(state) || state.run_id !== record.run_id) throw new Error('live checker state cannot be bound to this run')
   const reserves = entries.filter((entry) => entry.kind === 'reserve')
   if (reserves.some((entry) => releasedUnusedReviewReservation(entry, state, entries))) return
+  if (reserves.some((entry) => state.reservation_id === entry.authority.snapshot.reservation_id &&
+      spentReviewReservation(entry, state, entries))) return
   if (!reserves.some((entry) => stable(reservationControls(entry.authority.snapshot)) === stable(reservationControls(state)))) {
     throw new Error('uncaptured reservation: live reservation has no retained reserve authority')
   }

@@ -2190,6 +2190,33 @@ cp "$rem_state" "$tmp/rem-reserve-state.json"
 CAPTURE_CLEAN=1 expect_refused "reserve-only frontier blocks even when reviewer has finished" "integration-receipt-required" rem_transition
 cmp -s "$rem_dir/run.json" "$tmp/rem-reserved.json" || fail "reserve-only refusal changed run"
 pass "reserve-only frontier cannot skip terminal attach capture"
+# Settlement preserves the charge and clears only this exact run's debt.
+jq '.post_intent=true' "$rem_state" >"$rem_state.next"
+mv "$rem_state.next" "$rem_state"
+(cd "$repo" && PATH="$capture_bin:$PATH" CAPTURE_HEAD="$(printf 'f%.0s' {1..40})" CAPTURE_BASE="$capture_base" \
+    bash "$recovery_checker" settle-reservation --state "$rem_state" --note 'uncertain POST') >/dev/null
+cp "$rem_state" "$tmp/rem-spent.json"
+jq -e --slurpfile before "$tmp/rem-reserve-state.json" '.phase == "spent" and
+  .charged_cycles == $before[0].charged_cycles and .exempt_cycles == $before[0].exempt_cycles and
+  (.spent_reservations | length) == 1 and .spent_reservations[0].reservation_id == .reservation_id and
+  .spent_reservations[0].run_id == .run_id' "$rem_state" >/dev/null || fail 'settlement lost identity or changed spend'
+rem_transition >/dev/null
+cp "$tmp/rem-reserved.json" "$rem_dir/run.json"
+for mutation in missing-id wrong-id missing-run wrong-run reserved attached uncertain; do
+    case "$mutation" in
+    missing-id) filter='del(.spent_reservations[0].reservation_id)' ;;
+    wrong-id) filter='.spent_reservations[0].reservation_id=("a" * 32)' ;;
+    missing-run) filter='del(.spent_reservations[0].run_id)' ;;
+    wrong-run) filter='.spent_reservations[0].run_id="other-run"' ;;
+    reserved) filter='.phase="reserved"' ;;
+    attached) filter='.phase="attached" | .trigger_comment_id="200"' ;;
+    uncertain) filter='.phase="reserved" | .post_intent=true' ;;
+    esac
+    jq "$filter" "$tmp/rem-spent.json" >"$rem_state"
+    expect_refused "$mutation cannot clear settlement debt" "integration-receipt-required" rem_transition
+done
+cp "$tmp/rem-reserve-state.json" "$rem_state"
+pass "spent settlement binds the exact reservation and run without refunding"
 # An actual released-unused reservation keeps its immutable identity and refund.
 (cd "$repo" && PATH="$capture_bin:$PATH" CAPTURE_NOW=2026-10-01T00:20:00Z CAPTURE_HEAD="$integration_head" CAPTURE_BASE="$capture_base" \
     bash "$recovery_checker" release --state "$rem_state" --note 'unused remediation fixture' --now 2026-10-01T00:20:00Z) >/dev/null

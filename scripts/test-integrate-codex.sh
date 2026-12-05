@@ -2933,7 +2933,9 @@ jq -e --slurpfile before "${test_tmp}/intent-before.json" '
     .phase == "spent" and .charged_cycles == $before[0].charged_cycles and
     .exempt_cycles == $before[0].exempt_cycles and
     .spent_reservations[-1].head == $before[0].head and
-    .spent_reservations[-1].attempt == $before[0].attempt
+    .spent_reservations[-1].attempt == $before[0].attempt and
+    .spent_reservations[-1].reservation_id == $before[0].reservation_id and
+    .spent_reservations[-1].run_id == $before[0].run_id
 ' "$state" >/dev/null || fail 'settlement refunded or lost the reservation'
 "$helper" reserve --state "$state" --repo example/repo --pr 493 --head "$new_live_head" --attempt 1 >/dev/null || fail 'replacement after settlement failed'
 jq '.phase = "attached"' "$state" >"${state}.next"
