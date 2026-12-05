@@ -36,7 +36,8 @@ less proven than it is today.
 - **Each fix for a confirmed finding** carries a test that fails before the
   fix and passes after it, where a test can express the defect.
 - **An unchanged tree is not verified twice.** The gate runner records each
-  result against the tree it ran on.
+  result against the tree it ran on, the gate, and the governing commit, and
+  reuses it only when all three match.
 - A fix forced by the final `verify` owes no new local confidence round
   where a gating PR finder reviews the published head. Where none gates, it
   owes one confirming round within the cap.

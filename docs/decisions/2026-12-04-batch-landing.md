@@ -99,7 +99,9 @@ byte-identical keeps its review; one that needed conflict resolution owes a
 new one. No batch lands holding an issue whose prerequisite is not on the
 default branch, in the same batch, or in a batch ahead of it, so removing an
 issue removes its dependents from every open batch. A rebuilt batch owes full
-CI and its deep review again.
+CI and its deep review again. A lane PR that moves to a rebuilt batch must
+keep a byte-identical diff, or it is replayed onto a fresh branch and
+reviewed again, so removed changes cannot return inside it.
 
 ### A merged lane PR is still watched
 

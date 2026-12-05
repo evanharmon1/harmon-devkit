@@ -149,7 +149,7 @@ milestone lands.
 | sealed | A batch that accepts no new issues and is on its way to the default branch. |
 | rebuild | Re-creating a batch on a fresh branch from the current default branch by replaying its commits. No pushed branch is rewritten. |
 | `batched` | The label on an open issue whose lane PR has merged into a batch that has not reached the default branch. |
-| ready set | The issues whose prerequisites are batched or landed and whose files no live lane holds. Replaces numbered waves. |
+| ready set | The issues that may be dispatched now: every prerequisite is landed, or batched in the batch the issue will join or in one ahead of it, and no live lane holds its files. An issue that lands alone needs every prerequisite landed. Replaces numbered waves. |
 | checker | The challenger and reviewer roles together. |
 | governing input | Anything that decides how a change is checked: policy, registry, reader, review guidelines, finder prompts, gate and scanner configuration. |
 | merge broker | The only path by which an agent merges, and only into a batch. |
@@ -334,7 +334,8 @@ review_trigger = "with-push"
 preview        = "on-request"
 
 [stage.batch_pr]
-min_other_families = 1          # batch finders from a family that gated no lane
+min_other_families = 1          # from a family other than the lane PR gate's
+on_no_other_family = "disclose" # or "refuse"
 recommend_ultrareview_at_risk = "critical"
 
 [findings]
@@ -493,7 +494,12 @@ commit reaches the default branch.
 The deep review looks for what no lane review could see: interactions between
 the issues, migration and deploy order, and the repository's invariants across
 the whole diff. At least `min_other_families` of the batch finders come from a
-model family that gated none of the batch's lanes. Greptile is advisory on the
+family other than the one whose PR finder gated the batch's lane PRs. The
+local confidence stages do not count against this; at `forensic` they already
+use every shipped family. Where no finder from another family is usable,
+`on_no_other_family` decides: `"disclose"` (default) runs the review with the
+best available finder and lists the gap in the exceptions report, and
+`"refuse"` holds the batch. Greptile is advisory on the
 batch. An ultrareview can only be started by the maintainer and is billed
 separately, so the report recommends one when the batch contains an issue at
 or above `recommend_ultrareview_at_risk`; no agent runs it.
@@ -516,6 +522,9 @@ So when an issue is removed:
 - Every batched issue that depends on it, directly or through other issues,
   is removed from whichever open batch holds it, by a rebuild of that batch.
 - A live lane that depends on it stops and moves with it.
+- A live lane that does not depend on it moves to the rebuilt batch under the
+  lane-move property in "When the default branch moves", so the removed
+  changes cannot return inside its diff.
 - A batch that started from the tip of a rebuilt batch is rebuilt onto the
   new one.
 - Any replayed commit that is not byte-identical owes a new review, and a
@@ -544,7 +553,10 @@ the lane PR where it was raised.
   sealed batches do not stack up while the maintainer is away.
 - At a hard cap the batch seals regardless. Unfinished lanes move to the next
   batch.
-- An issue at or above `alone_at_risk` lands as a batch of one.
+- An issue at or above `alone_at_risk` lands as a batch of one. It enters the
+  ready set only when every prerequisite is on the default branch, because a
+  PR of its own cannot carry an unlanded prerequisite. The same holds for any
+  issue landing through a single direct PR.
 - No file or line cap: nobody reads the diff, and issue count plus age bound
   what one merge can break.
 - `max_filling_batches` is 1. A sealed batch waiting to land and a batch of
@@ -594,8 +606,26 @@ conflicts.
 
 The same rule covers a batch that started from a sealed batch's tip: when the
 earlier batch lands or is rebuilt, the later one is brought onto the new
-base, and each open lane PR is retargeted and caught up once. The handoff check's
-`base-retargeted` stop learns this one sanctioned retarget.
+base.
+
+Open lane PRs move with their batch, under one property: **after the move, a
+lane PR's diff against its new base is byte-identical to its diff before the
+move.** That is true exactly when the lane contributes only its own changes,
+and it is tested with the canonical diff digest.
+
+- When the new base holds the same content as the old one (a batch that
+  landed, or a rebuild that replayed every commit), retargeting the PR and
+  catching it up once satisfies the property.
+- When the new base dropped something the lane was built on top of, a
+  catch-up would carry the dropped changes back inside the lane's diff, and
+  the squash merge would restore what the rebuild removed. The lane's own
+  commits are instead replayed onto a fresh branch from the new base, and a
+  new lane PR supersedes the old one. No pushed branch is rewritten.
+- A lane PR whose diff is identical after the move keeps its verdicts under
+  the carry proof. One whose diff changed owes a new review.
+
+The handoff check's `base-retargeted` stop learns this sanctioned move and
+still refuses any other retarget.
 
 ### Issue lifecycle
 
@@ -724,10 +754,11 @@ in these places. Each is a requirement for the landing milestone.
   - Where no PR finder gates (the integration cap is 0, or none is
     configured), the fix owes one confirming round within the stage's cap,
     and an escalation when none remains.
-- The gate runner records each gate result against the tree it ran on. A gate
-  already green on an identical tree is not run again, which is what makes the
-  second `verify` free when nothing changed. The record is local evidence for
-  the flow; CI never trusts it.
+- The gate runner records each gate result against three things: the tree it
+  ran on, the gate invocation, and the governing commit. A result is reused
+  only when all three match, which is what makes the second `verify` free
+  when nothing changed, and what forces a new run when a rebuild changes the
+  rules. The record is local evidence for the flow; CI never trusts it.
 
 The cadence is a `[gates.<name>]` table selected by the rigor level, so a
 level can run more.
@@ -861,6 +892,8 @@ ruleset template belong to harmon-init.
       governing commit, including a batch stacked on another.
 - [ ] A batch holds only commits whose lane handoff check named that batch,
       and no issue whose prerequisite is behind it.
+- [ ] A lane PR that moves to a new base keeps a byte-identical diff, or is
+      replayed and reviewed again.
 - [ ] A batch PR lands by rebase merge with one commit per lane PR and fix PR.
 - [ ] An issue is `batched` between its lane merge and its landing, and
       closes at landing.
@@ -992,6 +1025,22 @@ ruleset template belong to harmon-init.
 - **Then** the rebuild leaves out A and B, C's lane stops, all three move to
   the next batch, and the rebuilt batch runs full CI and its deep review again
 
+### Scenario: a removed issue does not return inside another lane
+
+- **Given** a batch that held issue A, and a live lane for an unrelated issue
+  D that branched from a batch tip containing A
+- **When** the batch is rebuilt without A and D's lane PR moves to it
+- **Then** D's diff against the rebuilt batch is byte-identical to its diff
+  before the move, it contains none of A's changes, and D's lane was replayed
+  onto a fresh branch to achieve that
+
+### Scenario: an issue that lands alone waits for its prerequisites
+
+- **Given** a critical-Risk issue B that is blocked by issue A, and A is
+  `batched` but not on the default branch
+- **When** the orchestrator computes the ready set
+- **Then** B is not in it, and B is dispatched only after A's batch lands
+
 ### Scenario: a dependent in a later batch does not outlive its prerequisite
 
 - **Given** a sealed batch that holds issue A, and a later batch, started
@@ -1025,7 +1074,8 @@ ruleset template belong to harmon-init.
 
 - **Given** a lane whose confidence stages produced no fix
 - **When** the lane reaches the gate before its PR
-- **Then** the recorded `verify` result for that tree is reused and only
+- **Then** the recorded `verify` result for that tree, gate and governing
+  commit is reused and only
   `security` runs
 
 ### Scenario: two finders agree
