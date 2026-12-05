@@ -267,9 +267,11 @@ runs its task with `-- --repo <proven-repository> --yes`. Its child environment
 contains only PATH, HOME, GitHub credentials/configuration and TLS certificate
 settings, plus the pinned GitHub host and repository; inherited target selectors
 are excluded. The row records the approved class set and decision ID, approver
-and date. Ordinary agent-apply tasks receive neither argument. A task that does
-not accept these arguments fails and is recorded as failed after re-probing;
-the writer does not retry without them.
+and date. Ordinary agent-apply tasks receive neither argument. Go-task silently
+drops both arguments if a task definition does not forward `{{.CLI_ARGS}}`; the
+writer cannot detect that. The shipped `setup-ruleset.sh` then refuses the
+non-interactive change without `--yes`, and the row is recorded failed. A
+diverged task that writes without `--yes` would not receive the explicit target.
 
 After every attempted task, including a failed task, the writer invokes
 `reconcile-probe.sh` and records the same item's new probe evidence. Only a

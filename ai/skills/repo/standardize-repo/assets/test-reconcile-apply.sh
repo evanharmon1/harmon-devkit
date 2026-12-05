@@ -76,7 +76,7 @@ if sys.argv[1] == 'apply':
     target = os.environ.get('NEW_TARGET_SELECTOR') or (
         args[args.index('--repo') + 1] if '--repo' in args else os.environ.get('RULESET_AUDIT_REPO', repo))
     (root/(repo+'-write.json')).write_text(json.dumps(dict(args=args, target=target,
-        inherited=os.environ.get('NEW_TARGET_SELECTOR'))))
+        inherited=os.environ.get('NEW_TARGET_SELECTOR'), xdg_config=os.environ.get('XDG_CONFIG_HOME'))))
     if state.get('refuse_noninteractive') and '--yes' not in args:
         print('non-interactive change requires --yes', file=sys.stderr)
         sys.exit(2)
@@ -317,10 +317,12 @@ tasks:
         self.add_repo('rules', state='merged', entries=[dict(id='rules', label='Rules',
                       **{'class': 'agent-apply-with-fleet-approval'}, write_task='task setup:ruleset')])
         (self.root/'rules.json').write_text(json.dumps(dict(refuse_noninteractive=True)))
-        self.env.update(RULESET_AUDIT_REPO='other/wrong', NEW_TARGET_SELECTOR='other/wrong')
+        self.env.update(RULESET_AUDIT_REPO='other/wrong', NEW_TARGET_SELECTOR='other/wrong',
+                        XDG_CONFIG_HOME=str(self.root/'xdg-config'))
         output = self.run_writer()
         write = json.loads((self.root/'rules-write.json').read_text())
-        self.assertEqual(write, dict(args=['--repo', 'demo/rules', '--yes'], target='demo/rules', inherited=None))
+        self.assertEqual(write, dict(args=['--repo', 'demo/rules', '--yes'], target='demo/rules',
+                                     inherited=None, xdg_config=str(self.root/'xdg-config')))
         self.assertEqual(json.loads((self.root/'rules-probe-env.json').read_text()),
                          dict(target=None, inherited=None))
         action = output['repositories'][0]['reconcile'][0]['action']

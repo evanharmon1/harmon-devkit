@@ -148,7 +148,7 @@ def reconcile(row, checkout, context, approval, gh):
     environment = os.environ | {'GH_REPO': row['repository'], 'GH_HOST': 'github.com'}
     # Only the credentials and execution context needed by a fleet-approved
     # task cross this boundary; inherited target selectors do not.
-    allowed = ('PATH', 'HOME', 'GH_TOKEN', 'GITHUB_TOKEN', 'GH_CONFIG_DIR',
+    allowed = ('PATH', 'HOME', 'GH_TOKEN', 'GITHUB_TOKEN', 'GH_CONFIG_DIR', 'XDG_CONFIG_HOME',
                'SSL_CERT_FILE', 'SSL_CERT_DIR', 'SYSTEMROOT')
     approval_env = {key: os.environ[key] for key in allowed if key in os.environ}
     approval_env.update(GH_REPO=row['repository'], GH_HOST='github.com')
