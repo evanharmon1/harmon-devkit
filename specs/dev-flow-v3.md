@@ -204,8 +204,25 @@ First match wins:
    the profile the orchestration selected.
 3. A trusted `rigor:*` label on the issue, under the existing provenance
    rules.
-4. The level `[rigor.by_risk]` derives from the issue's Risk.
+4. The level `[rigor.by_risk]` derives from the issue's Risk, under the
+   rules below.
 5. `default_rigor`.
+
+Risk is a classification that agents can write, so deriving rigor from it
+makes it an input to how hard a change is checked. Three rules bound that:
+
+- **Resolved once.** The orchestrator resolves a run's rigor at kickoff and
+  records it with the Risk value and who last set it. A later change to Risk
+  never lowers a running run.
+- **Raising is free, lowering needs provenance.** A derived level at or above
+  `default_rigor` applies as derived. A derived level below `default_rigor`
+  applies only when the Risk value's provenance verifies under the same
+  trusted-actor rules as a `rigor:*` label, and was not written by the run or
+  by the session that will execute it. Otherwise the run uses
+  `default_rigor`.
+- **Disclosed.** Every run checked below `default_rigor` is listed in the
+  opening announcement and in the exceptions report, with its Risk value and
+  the actor that set it.
 
 An operator instruction is exact in both directions. It can put a lane above
 or below its derived level, because the maintainer uses the same instruction
@@ -219,12 +236,13 @@ the batch PR's exceptions report repeats the list.
 
 1. An operator tier instruction.
 2. A pinned Tier (`tier:pinned`).
-3. The issue's derived Tier, raised by the resolved rigor level's
+3. A trusted `tier:implementer:<value>` label, as in v2.
+4. The issue's derived Tier, raised by the resolved rigor level's
    `implementer_tier_bump` (shipped as 0 on every level).
-4. `[role.implementer].tier`, when the issue has no Tier.
+5. `[role.implementer].tier`, when the issue has no Tier.
 
-The bump never applies over an operator instruction or a pin. Both are exact
-human choices.
+The bump applies only to the derived Tier. An operator instruction, a pin and
+a scoped label are exact choices.
 
 **Checkers.** `challenger_tier` and `reviewer_tier` each take either a tier
 name or an offset from the resolved implementer tier: `"implementer"`,
@@ -305,11 +323,11 @@ check    = "light"
 verify   = "heavy"
 security = "medium"
 
-[stage.challenge]
-finders = ["codex-adversarial"]             # preference order
+[stage.challenge]                # preference order; three cover every level
+finders = ["codex-adversarial", "gemini-challenger", "claude-challenger"]
 
 [stage.review]
-finders = ["codex-verification"]
+finders = ["codex-verification", "gemini-reviewer", "claude-reviewer"]
 
 [stage.lane_pr]
 review_trigger = "with-push"
@@ -367,8 +385,17 @@ A breadth table describes how wide one lane's work is.
 - **Finders per round.** `challenge_finders` and `review_finders` are counts.
   Each stage lists its finders in preference order, and a round runs the
   first N, preferring families that differ from each other and from the
-  implementer's. A stage with fewer finders than N runs what it has and
-  discloses the shortfall.
+  implementer's.
+- **Enough finders by default.** The shipped stage lists hold three finders
+  each, so every shipped level can be met. The second and third are `agent`
+  finders this spec adds, and their names above are placeholders. One is
+  listed by default only for a family whose harness the repository's
+  `[role.*]` tables already name, so the defaults still add no account.
+- **Shortfall.** When fewer than N of a stage's finders are usable on the
+  machine, `[breadth].on_shortfall` decides: `"disclose"` (default) runs what
+  is available and lists the shortfall in the announcement and the
+  exceptions report; `"refuse"` stops the run. The policy reader warns at
+  resolve time when a stage list is shorter than a level's count.
 - **Sub-agent budget.** `max_parallel_agents` and `max_agent_runs` bound the
   agents a lane starts for its own purposes, such as exploration or a parallel
   sub-task. The passes the flow itself dispatches are already bounded by
@@ -383,8 +410,8 @@ things are not keys and cannot be configured away:
 2. Every push passes a secret scan.
 3. A finding is settled and never dropped.
 4. A gate is never bypassed.
-5. Every governing input of a change is read from the default branch, at the
-   commit its batch started from.
+5. Every governing input of a change is read from its batch's governing
+   commit, which is always a commit on the default branch.
 
 A **governing input** is anything that decides how a change is checked: the
 policy file, the registry, the policy reader, the review guidelines, finder
@@ -398,10 +425,21 @@ merge base is the batch, and a batch holds changes an agent merged that no
 human has authorized yet. If governing inputs came from there, one lane could
 lower the gates or rewrite the reviewers' instructions for every later lane
 in the same batch. So **no governing input is read from a commit that only
-agents have merged.** A change to one takes effect when it lands. A rebuilt
-batch reads them from its new starting commit. For a single PR into the
-default branch, that commit is its merge base, as in v2. An explicit operator
-instruction still overrides, as it does today.
+agents have merged.** A change to one takes effect when it lands. An explicit
+operator instruction still overrides, as it does today.
+
+A batch's **governing commit** is separate from the commit its branch was
+created from, because those differ when one batch is stacked on another:
+
+| Batch | Governing commit |
+|---|---|
+| Created from the default branch | That default-branch commit |
+| Created from another batch's tip | The governing commit of that batch, inherited |
+| Rebuilt onto the default branch | The default-branch commit the rebuilt branch is created from |
+| Rebuilt onto another batch | The governing commit of that batch, inherited |
+| A single PR into the default branch | Its merge base with the default branch, as in v2 |
+
+The plan records it for each batch, and every lane brief carries it.
 
 ## Landing
 
@@ -647,6 +685,8 @@ in these places. Each is a requirement for the landing milestone.
 - Review carry, which is proved per PR.
 - The cloud-review checker, which stops at a merged PR and so would miss a
   late finding on a lane PR.
+- The exit engine's invalidation rule, which has no carried outcome for a
+  fix forced by the final `verify`.
 - The trusted source of every governing input, which is the merge base
   today: the policy reader, the review-guidelines read, and the push broker's
   policy, registry and secret-scanner closure.
@@ -674,7 +714,16 @@ in these places. Each is a requirement for the landing milestone.
 - **Fail-then-pass.** A fix for a confirmed finding carries a test that fails
   before the fix and passes after it, where a test can express the defect.
   Where none can, the adjudication record says why.
-- A fix forced by the final `verify` owes no new confidence round.
+- A fix forced by the final `verify` moves the head after the confidence
+  stages converged, and v2's exit engine treats a moved head as invalidating
+  them. What that fix owes depends on who still reviews the published head:
+  - Where the lane PR has a gating PR finder, that finder reviews the exact
+    head the PR publishes, and the handoff check requires its verdict on that
+    head. The fix owes no new local round, and the exit engine records the
+    convergence as carried to the new head with this reason.
+  - Where no PR finder gates (the integration cap is 0, or none is
+    configured), the fix owes one confirming round within the stage's cap,
+    and an escalation when none remains.
 - The gate runner records each gate result against the tree it ran on. A gate
   already green on an identical tree is not run again, which is what makes the
   second `verify` free when nothing changed. The record is local evidence for
@@ -808,8 +857,8 @@ ruleset template belong to harmon-init.
 - [ ] The orchestrator can merge a lane PR into `batch/**` and nothing else.
 - [ ] A merge into the default branch by an agent identity is rejected server
       side, even on an approved PR.
-- [ ] A batch and its lanes read every governing input from the default
-      branch commit the batch started from.
+- [ ] A batch and its lanes read every governing input from the batch's
+      governing commit, including a batch stacked on another.
 - [ ] A batch holds only commits whose lane handoff check named that batch,
       and no issue whose prerequisite is behind it.
 - [ ] A batch PR lands by rebase merge with one commit per lane PR and fix PR.
@@ -843,6 +892,25 @@ ruleset template belong to harmon-init.
 - **When** the operator says `deep` for the orchestration
 - **Then** the lane runs at `deep`, and both the announcement and the batch
   PR's exceptions report list it as below its derived level
+
+### Scenario: a lowered Risk does not lower checking by itself
+
+- **Given** `default_rigor = "standard"` and an issue whose Risk was set to
+  `trivial` by the session that will execute it
+- **When** the orchestrator resolves the run's rigor
+- **Then** the run uses `standard`, and the announcement says the derived
+  level was not applied and why
+
+### Scenario: a final-verify fix is still reviewed
+
+- **Given** a lane whose confidence stages converged and whose final `verify`
+  forced a fix
+- **When** the lane PR opens with a gating PR finder configured
+- **Then** no new local round runs, the exit engine records the convergence
+  as carried, and the handoff check requires the PR finder's verdict on the
+  published head
+- **And given** no PR finder gates
+- **Then** one confirming round runs within the cap, or the run escalates
 
 ### Scenario: a dependent starts without a human merge
 
@@ -885,8 +953,16 @@ ruleset template belong to harmon-init.
   `.devflow.toml`, rewrites a finder prompt and loosens the secret-scanner
   configuration
 - **When** lane B, dispatched afterwards, runs its gates and reviews
-- **Then** lane B reads all three from the default branch commit the batch
-  started from, and none of lane A's changes applies to it
+- **Then** lane B reads all three from the batch's governing commit, and none
+  of lane A's changes applies to it
+
+### Scenario: a stacked batch is governed from the default branch
+
+- **Given** a sealed batch whose merged lanes changed `.devflow.toml`, and a
+  later batch created from its tip
+- **When** a lane in the later batch resolves its governing inputs
+- **Then** it reads them from the default-branch commit the sealed batch was
+  created from, not from the sealed batch's tip
 
 ### Scenario: the default branch gets one commit per issue
 

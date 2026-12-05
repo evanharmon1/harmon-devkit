@@ -37,7 +37,9 @@ less proven than it is today.
   fix and passes after it, where a test can express the defect.
 - **An unchanged tree is not verified twice.** The gate runner records each
   result against the tree it ran on.
-- A fix forced by the final `verify` owes no new confidence round.
+- A fix forced by the final `verify` owes no new local confidence round
+  where a gating PR finder reviews the published head. Where none gates, it
+  owes one confirming round within the cap.
 
 The cadence is a named `[gates.<name>]` table that a rigor level selects, so
 a level or a repository can run more.

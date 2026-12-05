@@ -73,7 +73,8 @@ the properties.
 
 Every governing input of a batch and its lanes (policy, registry, policy
 reader, review guidelines, finder prompts, gate and scanner configuration) is
-read from the default branch commit the batch started from. A lane's merge
+read from the batch's governing commit, which is always on the default
+branch and is inherited when one batch is stacked on another. A lane's merge
 base is the batch, which holds agent-merged changes no human has authorized,
 so the v2 merge-base rule would let one lane lower the gates for the rest.
 

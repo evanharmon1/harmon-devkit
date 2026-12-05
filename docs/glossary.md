@@ -146,7 +146,8 @@ into the tables above and the retired terms are marked there.
 | `batched` | Label on an open issue whose lane PR has merged into a batch that has not reached the default branch. The issue is complete only when its commit lands. |
 | ready set | The issues whose prerequisites are batched or landed and whose files no live lane holds. Replaces numbered waves. |
 | checker | The challenger and reviewer roles together. Rigor sets their tiers relative to the implementer. |
-| governing input | Anything that decides how a change is checked: policy, registry, reader, review guidelines, finder prompts, gate and scanner configuration. Read from the default branch commit a batch started from, never from a commit only agents have merged. |
+| governing input | Anything that decides how a change is checked: policy, registry, reader, review guidelines, finder prompts, gate and scanner configuration. Read from the batch's governing commit, never from a commit only agents have merged. |
+| governing commit | The default-branch commit a batch's governing inputs are read from. A batch stacked on another inherits that batch's. |
 | merge broker | The only path by which an agent merges, and only into a batch. Unprompted only under an identity the server refuses on the default branch. |
 | fix round | One correction made before the lane PR exists. |
 | fix push | One correction pushed after the lane PR exists. Replaces "remediation push". |
