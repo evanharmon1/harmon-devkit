@@ -2,7 +2,9 @@
 
 The [fleet-run procedure](fleet-run.md) composes this collector for bare
 invocations while explicit single-repository modes remain available. GitHub
-reconcile runtime stays with the existing parent-owned procedure. The builder
+reconcile writes run only through the [parent writer](fleet-report.md#parent-reconcile-writes),
+which reads the selected release's `reconcile_classes` with this decisions reader.
+The builder
 returns an informational explicit list of approved tracking issues, always with
 `dispatch_ready: false`; the operator completes and verifies classification
 through the printed per-repository supervised steps. The parent supplies the configurable

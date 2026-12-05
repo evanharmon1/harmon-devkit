@@ -223,8 +223,18 @@ def fold_reconcile_rows(rows):
 
 def human_rows(row):
     items = fold_reconcile_rows(row.get("reconcile", [])) + row.get("devcontainer", [])
-    return [item for item in items
-            if item["class"] == "human-only" and item["probe"].partition(":")[0] != "pass"]
+    gaps = []
+    for item in items:
+        if item["probe"].partition(":")[0] == "pass":
+            continue
+        if item["class"] == "human-only":
+            gaps.append(item)
+        elif item["class"] == "unknown-when-unprivileged":
+            task = (f'Restore probe access for {item["item"]}'
+                    if item["probe"].partition(":")[0] == "unknown"
+                    else f'Verify {item["item"]}')
+            gaps.append(item | {"task": task})
+    return gaps
 
 
 def reconcile_summary(rows, tracking):
@@ -619,7 +629,7 @@ def report_context(data, gh):
     if any(human_rows(row) for row in data["repositories"]):
         require(epic_label, "fleet parent must carry epic label")
     if epic_label and (prior_human_details
-                       or any(item["class"] == "human-only" for row in data["repositories"]
+                       or any(item["class"] in ("human-only", "unknown-when-unprivileged") for row in data["repositories"]
                               for item in fold_reconcile_rows(row.get("reconcile", [])) + row.get("devcontainer", []))):
         collector, scope = find_collector(gh, data, epic)
     return epic, collector, scope, bodies

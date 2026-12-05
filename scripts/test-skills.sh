@@ -10394,6 +10394,9 @@ expect_ok "target release skills pin minimum (#1533)" \
 expect_ok "fleet decisions schema, scoped citations, and lane brief contract (#1537)" \
     python3 "$STANDARDIZE_ASSETS/test-fleet-decisions.py"
 
+expect_ok "parent reconcile writes and observed effects (#2047)" \
+    bash "$STANDARDIZE_ASSETS/test-reconcile-apply.sh"
+
 # #1722: pin documentation and shared guard wiring, outside stage-label pins.
 expect_ok "orchestrate: requires default-tip tools and explains fetch (#1722)" \
     grep -Eq 'git fetch.*alone does not sync the tools' "$ORCH_MD"

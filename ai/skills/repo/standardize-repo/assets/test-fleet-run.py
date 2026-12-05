@@ -79,23 +79,30 @@ if a[:2] in (['issue','create'], ['issue','edit']):
  if a[1]=='create':
   n=s['next']; s['next']+=1; s['creates']+=1
   labels=[a[i+1] for i,x in enumerate(a) if x=='--label']
-  s['issues'].setdefault(repo,{})[str(n)]=dict(number=n,id=n+1000,body=body,title=title,state='open',labels=labels)
+  s['issues'].setdefault(repo,{})[str(n)]=dict(number=n,id=n+1000,body=body,title=title,state='open',labels=labels,user=dict(id=s.get('actor',1)),repository_url='https://api.github.com/repos/'+repo)
  else:
   n=int(a[2]); s['issues'][repo][str(n)].update(body=body,title=title)
  p.write_text(json.dumps(s)); print('https://github.com/'+(repo.title() if s.get('canonical_case') else repo)+'/issues/'+str(n)); sys.exit(0)
-method=value('--method'); endpoint=next(x for x in a if x.startswith('repos/'))
+method=value('--method'); endpoint=next(x for x in a if x.startswith('repos/') or x == 'user')
+if endpoint == 'user': print(json.dumps(dict(id=s.get('actor',1)))); sys.exit(0)
 parts=endpoint.split('/'); repo='/'.join(parts[1:3]); tail='/'.join(parts[3:]).split('?')[0]
+if repo in s.get('unavailable_repos',[]):
+ print('HTTP 404 repository unavailable',file=sys.stderr); sys.exit(1)
 def finish(value):
  p.write_text(json.dumps(s)); print(json.dumps(value)); sys.exit(0)
+if not tail: finish(dict(full_name=s.get('renames',{}).get(repo,repo)))
 if tail=='issues' and method=='GET':
  rows=[] if s.get('lag') else list(s['issues'].get(repo, {}).values())
  if 'state=all' not in endpoint: rows=[i for i in rows if i['state']=='open']
  finish([rows[:1],rows[1:]] if '--paginate' in a else [rows[:1]])
 if tail=='issues' and method=='POST':
  data=json.load(sys.stdin); n=s['next']; s['next']+=1
- issue=dict(number=n,id=n+1000,body=data['body'],title=data['title'],state='open',labels=data.get('labels',[]))
+ issue=dict(number=n,id=n+1000,body=data['body'],title=data['title'],state='open',labels=data.get('labels',[]),user=dict(id=1),repository_url='https://api.github.com/repos/'+repo)
  s['issues'].setdefault(repo,{})[str(n)]=issue; s['creates']+=1; finish(issue)
 number=parts[4]; issue=s['issues'][repo][number]
+if s.get('fail_post_create_read') and method=='GET' and tail=='issues/'+number:
+ s['fail_post_create_read']=False; p.write_text(json.dumps(s))
+ print('HTTP 503 post-create read failed',file=sys.stderr); sys.exit(1)
 if tail.endswith('/sub_issues'):
  if method=='GET':
   s['link_reads']=s.get('link_reads',0)+1
@@ -240,6 +247,87 @@ if name=='triage-apply.sh':
         self.publish()
         self.publish()
         self.assertEqual((self.state()['creates'], self.state()['attaches']), (3, 2))
+
+    def test_reuse_rejects_forged_author_transfer_and_missing_epic_label(self):
+        for mutation, message in [('author', 'marker author'), ('transfer', 'transferred'),
+                                  ('label', 'restore the epic label')]:
+            with self.subTest(mutation=mutation):
+                self.publish()
+                state = self.state()
+                issue = state['issues']['fleet/home']['10']
+                original = copy.deepcopy(issue)
+                if mutation == 'author':
+                    issue['user']['id'] = 99
+                elif mutation == 'transfer':
+                    issue['repository_url'] = 'https://api.github.com/repos/other/repo'
+                else:
+                    issue['labels'].remove('epic')
+                self.store.write_text(json.dumps(state))
+                with self.assertRaisesRegex(ValueError, message):
+                    self.publish()
+                state = self.state()
+                state['issues']['fleet/home']['10'] = original
+                self.store.write_text(json.dumps(state))
+
+    def test_reuse_accepts_recorded_author_after_actor_change(self):
+        self.publish()
+        self.state(actor=2)
+        self.publish()
+        self.assertEqual(self.state()['creates'], 3)
+
+    def test_post_create_read_failure_preserves_author_for_other_operator(self):
+        self.state(fail_post_create_read=True)
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.publish()
+        journal = json.loads((self.root / 'output' / 'run-state.json').read_text())
+        self.assertEqual(journal['issues'][self.run.identity(self.plan())]['author_id'], 1)
+        self.state(actor=2)
+        self.publish()
+        self.assertEqual(self.state()['creates'], 3)
+        state = self.state()
+        state['issues']['fleet/home']['10']['user']['id'] = 3
+        self.store.write_text(json.dumps(state))
+        with self.assertRaisesRegex(ValueError, 'marker author'):
+            self.publish()
+
+    def test_unsaved_forged_marker_is_not_adopted(self):
+        self.publish()
+        state = self.state()
+        state['issues']['fleet/home']['10']['user']['id'] = 99
+        self.store.write_text(json.dumps(state))
+        journal = self.root / 'output' / 'run-state.json'
+        saved = json.loads(journal.read_text())
+        del saved['issues'][self.run.identity(self.plan())]
+        journal.write_text(json.dumps(saved))
+        with self.assertRaisesRegex(ValueError, 'marker author'):
+            self.publish()
+        self.assertEqual(self.state()['creates'], 3)
+
+    def test_non_github_host_refused_before_calls(self):
+        os.environ['GH_HOST'] = 'enterprise.example'
+        with self.assertRaisesRegex(ValueError, 'GH_HOST'):
+            self.publish()
+        self.assertFalse(self.log.exists())
+
+    def test_renamed_saved_repository_refused_before_creation(self):
+        self.publish()
+        self.state(renames={'tools/kit': 'tools/renamed'})
+        with self.assertRaisesRegex(ValueError, 'tools/kit was renamed to tools/renamed'):
+            self.publish()
+        self.assertEqual(self.state()['creates'], 3)
+
+    def test_detached_child_names_recovery_in_same_run(self):
+        self.publish()
+        state = self.state()
+        state['links'] = [link for link in state['links'] if link['id'] != 1011]
+        self.store.write_text(json.dumps(state))
+        with self.assertRaisesRegex(ValueError, 're-attach the child to the epic and retry this run'):
+            self.publish()
+        state = self.state()
+        state['links'].append(dict(id=1011))
+        self.store.write_text(json.dumps(state))
+        self.publish()
+        self.assertEqual(self.state()['creates'], 3)
 
     def test_lagging_list_creates_no_duplicates(self):
         self.publish()
@@ -446,6 +534,21 @@ if name=='triage-apply.sh':
         self.assertTrue(result['input']['kind'] == 'list'
                         and result['issues'] == ['orchard/web#12']
                         and self.state()['creates'] == 3)
+
+    def test_narrowed_plan_never_reads_excluded_unavailable_repository(self):
+        self.publish()
+        self.state(unavailable_repos=['tools/kit'])
+        for entry in self.decisions['releases']['v3']:
+            payload = json.loads(entry['ruling'])
+            if payload['key'] == 'scope':
+                payload['answer'] = {'kind': 'wave', 'wave': 4}
+                entry['ruling'] = json.dumps(payload)
+        self.log.write_text('')
+        result = self.publish()
+        self.assertEqual(result['issues'], ['orchard/web#12'])
+        self.assertEqual(self.state()['creates'], 3)
+        calls = [json.loads(line) for line in self.log.read_text().splitlines()]
+        self.assertFalse(any('repos/tools/kit' in arg for call in calls for arg in call), calls)
 
     def test_personal_authoring_no_duplicate_work_type(self):
         plan = self.plan()
@@ -783,6 +886,8 @@ console.log(JSON.stringify(await resolveSlateInput({repo:'fleet/home',issues:raw
                 result = self.run.status(plan, output, self.skills)
                 self.assertFalse(result['dispatch_ready'])
                 self.assertIn('Reopen orchard/web#12', result['details'][1]['recovery'])
+                self.assertIn('narrow the plan to exclude orchard/web then re-publish',
+                              result['details'][1]['recovery'])
                 source = (ASSETS / 'fleet-run.py').read_text()
                 old = "        issue_status = 'pending'"
                 self.assertEqual(source.count(old), 1)
@@ -843,6 +948,22 @@ console.log(JSON.stringify(await resolveSlateInput({repo:'fleet/home',issues:raw
             check()
         self.publish()
         self.assertTrue(check()['dispatch_ready'])
+
+    def test_status_refuses_transferred_saved_issues(self):
+        self.publish()
+        plan, output = self.plan(), self.root / 'output'
+        original = self.state()
+        for repo, number in [('fleet/home', '10'), ('tools/kit', '11')]:
+            with self.subTest(repo=repo):
+                store = copy.deepcopy(original)
+                store['issues'][repo][number]['repository_url'] = 'https://api.github.com/repos/other/repo'
+                def live(endpoint, *args, **kwargs):
+                    parts = endpoint.split('/')
+                    return store['issues']['/'.join(parts[1:3])][parts[4]]
+                with unittest.mock.patch.object(self.run, 'api', side_effect=live):
+                    with self.assertRaisesRegex(ValueError, f'saved issue transferred from {repo}.*reconcile'):
+                        self.run.status(plan, output, self.skills)
+                self.assertFalse((output / 'handoff.json').exists())
 
     def test_status_resolves_relative_skills_root_before_checkout(self):
         output = self.root / 'output'
@@ -920,6 +1041,7 @@ console.log(JSON.stringify(await resolveSlateInput({repo:'fleet/home',issues:raw
                 return runner.status(plan, output, self.skills)
         source = (ASSETS / 'fleet-run.py').read_text()
         epic_check = ("    live_epic = api(f'repos/{plan[\"fleet_repo\"]}/issues/{epic}')\n"
+                      "    verify_saved_repository(live_epic, plan['fleet_repo'])\n"
                       "    verify_tracking_issue(plan, None, None, live_epic)\n"
                       "    require(live_epic.get('state') == 'open', 'fleet epic is closed; reopen it and run status again')\n")
         self.assertEqual(source.count(epic_check), 1)
