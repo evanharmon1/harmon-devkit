@@ -131,9 +131,14 @@ jobs:
           GH_REPO: ${{ github.repository }}
           ISSUE_NUMBER: ${{ github.event.issue.number }}
         run: |
+          # Prefer the renamed helper. A skills pin from before harmon-devkit
+          # renamed needs-review to stage:integration vendors only
+          # clear-needs-review.sh, which clears the old marker; at a newer pin
+          # that name is a forwarding stub to the helper tried first.
           script=./.claude/skills/track-work/assets/clear-stage-integration.sh
+          [ -e "$script" ] || script=./.claude/skills/track-work/assets/clear-needs-review.sh
           if [ ! -e "$script" ]; then
-            echo "::notice::$script is not vendored — nothing to clear."
+            echo "::notice::no stage:integration cleanup helper is vendored — nothing to clear."
             exit 0
           fi
           # Preserve the issue release path's stale-close protection.

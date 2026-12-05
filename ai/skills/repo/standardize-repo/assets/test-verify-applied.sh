@@ -116,6 +116,54 @@ if (next !== null) lines.push(`[% if ${GATE_ANSWER[next]} %]`)
         self.write(name, 'path="template/[% if use_codeql %]x[% endif %]"; [[ project_name ]]\n')
         self.run_scan([name])
 
+    def test_quoted_cat_heredoc_is_fixture_data(self):
+        self.write('scripts/test-rows.sh', '''cat >"$rows" <<'ROWS'
+named|scripts/example.py|  - template/[% if devcontainer %]x[% endif %]
+unquoted|template/[% if use_foreman %]taskfiles[% endif %]/x.yml|no waiver
+ROWS
+''')
+        self.write('scripts/test-tabs.sh', "cat <<-'ROWS'\n\t[[ project_name ]]\n\tROWS\n")
+        self.run_scan([])
+        self.write('scripts/test-rows.sh', (self.root / 'scripts/test-rows.sh').read_text()
+                   + '[[ project_name ]]\n')
+        self.run_scan(['scripts/test-rows.sh'])
+
+    def test_heredoc_masking_rejects_executable_or_ambiguous_payloads(self):
+        name = 'scripts/test-heredoc.sh'
+        for opening, closing in [
+            ("cat <<ROWS", 'ROWS'), ("bash <<'ROWS'", 'ROWS'),
+            ("cat <<'ROWS' | bash", 'ROWS'), ("cat <<'ROWS' |& bash", 'ROWS'),
+            ("cat <<'ROWS'; true", 'ROWS'), ("cat <<'ROWS'", 'NOT_ROWS'),
+            ('echo "cat <<\'ROWS\'"', 'ROWS'),
+        ]:
+            with self.subTest(opening=opening, closing=closing):
+                self.write(name, opening + '\n[[ project_name ]]\n' + closing + '\n')
+                self.run_scan([name])
+        self.write('scripts/install.sh', "cat <<'ROWS'\n[[ project_name ]]\nROWS\n")
+        (self.root / name).unlink()
+        self.run_scan(['scripts/install.sh'])
+
+    def test_quoted_template_path_argument_inside_substitution(self):
+        self.write('scripts/test-path.sh', '''[ "$(key "template/scripts/[% if a == 'b' and c != d %]test-x.sh[% endif %]")" = scripts/test-x.sh ] || exit 1
+''')
+        self.run_scan([])
+
+    def test_substitution_literal_does_not_mask_executable_leaks(self):
+        name = 'scripts/test-substitution-path.sh'
+        good = '$(key "template/[% if devcontainer %]x[% endif %]")'
+        for text in [
+            good + '; [[ project_name ]]',
+            'echo "$(key template/[% if devcontainer %]x[% endif %])"',
+            'echo "$(key "template/[[ project_name ]].yml")"',
+            good + '; echo "$([% if use_codeql %])"',
+            'echo "$(echo "x"; [% if use_codeql %])"',
+            'echo "$(key "template/[% if use_codeql %]x[% endif %]"; [% if use_codeql %])"',
+            'echo "' + good,  # Unclosed outer quote.
+        ]:
+            with self.subTest(text=text):
+                self.write(name, text + '\n')
+                self.run_scan([name])
+
     def test_quoted_jinja_paths_in_non_test_scripts(self):
         self.write('scripts/lint-hygiene.sh', '''#!/bin/bash
 case "$f" in
@@ -203,6 +251,230 @@ provenance_scan = source.split('# ── 3a. Skills-sync', 1)[1]
 provenance_scan = provenance_scan.split('# ── 3b.', 1)[0]
 # Discard the heading tail; the implementation begins at the manifest binding.
 provenance_scan = provenance_scan[provenance_scan.index('skills_sync_manifest='):]
+
+
+# Exercise the production contract recognizer without invoking the full gate.
+docs_functions = '    native_docs_helper_is_safe() {' + source.split(
+    '    native_docs_helper_is_safe() {', 1)[1].split('    required_results_helper=', 1)[0]
+NATIVE_DOCS_HELPER = r"""#!/usr/bin/env bash
+# Verify that every named CI leaf has the one result the caller expects.
+#
+# Usage:
+#   EXPECTED_RESULT=success ./scripts/verify-ci-results.sh check=success security=success
+#
+# Fork aggregates deliberately do not invoke this repository-controlled file;
+# they perform the equivalent skipped-only check inline in the trusted workflow.
+set -euo pipefail
+
+expected="${EXPECTED_RESULT:-success}"
+case "$expected" in
+success | skipped) ;;
+*)
+    echo "Invalid expected CI result: ${expected}" >&2
+    exit 2
+    ;;
+esac
+
+if [ "$#" -eq 0 ]; then
+    echo "At least one name=result pair is required." >&2
+    exit 2
+fi
+
+# Only the workflow identifies skip-eligible jobs; check/repo-guards/security
+# remain ordinary required pairs. Classification must itself have succeeded.
+docs_skip=false
+if [ "${DOCS_ONLY:-}" = true ] && [ "${CHANGES_RESULT:-}" = success ] &&
+    [ "${CI_EVENT_NAME:-}" = pull_request ]; then
+    docs_skip=true
+fi
+
+failed=0
+for pair in "$@"; do
+    case "$pair" in
+    *=*) ;;
+    *)
+        echo "Invalid CI result argument (expected name=result): ${pair}" >&2
+        failed=1
+        continue
+        ;;
+    esac
+
+    name="${pair%%=*}"
+    result="${pair#*=}"
+    if [ -z "$name" ] || [ -z "$result" ]; then
+        echo "Invalid CI result argument (name and result are required): ${pair}" >&2
+        failed=1
+    elif [ "$expected" = success ] && [ "$result" = skipped ] &&
+        [ "$docs_skip" = true ] && [[ " ${DOCS_ONLY_JOBS:-} " == *" $name "* ]]; then
+        echo "Job ${name} deliberately skipped: docs-only"
+    elif [ "$result" != "$expected" ]; then
+        echo "Job ${name} result: ${result} (expected ${expected})" >&2
+        failed=1
+    fi
+done
+
+if [ "$failed" -ne 0 ]; then
+    echo "One or more required jobs did not have the expected result." >&2
+    exit 1
+fi
+
+echo "All required jobs satisfied their expected result (${expected}); deliberate docs-only skips are listed above."
+"""
+
+
+class DocsAggregate(unittest.TestCase):
+    workflow = """name: fixture
+defaults:
+  run:
+    shell: bash
+jobs:
+  changes:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+  check:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+  security:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+  devcontainer-permissions:
+    if: >-
+      !cancelled() &&
+      (github.event_name != 'pull_request' ||
+       (github.event.pull_request.head.repo.full_name == github.repository &&
+        (needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true')))
+  verify:
+    if: always()
+    needs: [changes, check, security, devcontainer-permissions]
+    runs-on: ubuntu-latest
+    env:
+      CI_EVENT_NAME: @{{ github.event_name }}
+      CHANGES_RESULT: @{{ needs.changes.result }}
+      DEVCONTAINER_PERMISSIONS_RESULT: @{{ needs.devcontainer-permissions.result }}
+      DOCS_ONLY: @{{ needs.changes.outputs.docs_only }}
+      IS_FORK: @{{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+    steps:
+      - name: Verify deliberate skips at the untrusted-fork boundary
+        if: env.IS_FORK == 'true'
+        env:
+          CHECK_RESULT: @{{ needs.check.result }}
+          SECURITY_RESULT: @{{ needs.security.result }}
+        run: |
+          fail=0
+          check_skipped() {
+            if [ "$2" != "skipped" ]; then
+              echo "Job $1 result: $2 (expected skipped for an untrusted fork)"
+              fail=1
+            fi
+          }
+          check_skipped changes "$CHANGES_RESULT"
+          check_skipped devcontainer-permissions "$DEVCONTAINER_PERMISSIONS_RESULT"
+          check_skipped check "$CHECK_RESULT"
+          check_skipped security "$SECURITY_RESULT"
+          if [ "$fail" -ne 0 ]; then
+            exit 1
+          fi
+          echo "Untrusted fork trust boundary enforced: all repository-controlled jobs were deliberately skipped."
+      - if: env.IS_FORK != 'true'
+        uses: actions/checkout@fixture
+      - name: Verify required jobs succeeded
+        if: env.IS_FORK != 'true'
+        env:
+          EXPECTED_RESULT: success
+          CHECK_RESULT: @{{ needs.check.result }}
+          SECURITY_RESULT: @{{ needs.security.result }}
+          DOCS_ONLY_JOBS: "devcontainer-permissions"
+        run: ./scripts/verify-ci-results.sh "changes=$CHANGES_RESULT" "devcontainer-permissions=$DEVCONTAINER_PERMISSIONS_RESULT" "check=$CHECK_RESULT" "security=$SECURITY_RESULT"
+"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        (self.root / '.github/workflows').mkdir(parents=True)
+        (self.root / 'scripts').mkdir()
+        self.helper = self.root / 'scripts/verify-ci-results.sh'
+        self.helper.write_text(NATIVE_DOCS_HELPER)
+        self.helper.chmod(0o755)
+
+    def run_contract(self, workflow=None, success=True):
+        (self.root / '.github/workflows/build.yml').write_text(
+            (workflow or self.workflow).replace('@{{', chr(36) + '{{'))
+        result = subprocess.run(['bash', '-c', 'set -euo pipefail\n' + docs_functions + """
+aggregate_job_contract_is_safe .github/workflows/build.yml verify > leaves || exit 1
+while IFS= read -r leaf; do
+    workflow_job_has_fork_guard .github/workflows/build.yml "$leaf" || exit 1
+done < leaves
+"""], cwd=self.root, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0 if success else 1,
+                         result.stdout + result.stderr)
+        return result
+
+    def test_native_docs_contract_and_each_fork_leaf(self):
+        self.run_contract()
+        self.assertEqual(set((self.root / 'leaves').read_text().splitlines()),
+                         {'changes', 'check', 'security', 'devcontainer-permissions'})
+
+    def test_docs_contract_rejects_forged_bindings_and_skips(self):
+        mutations = [
+            ('DOCS_ONLY: @{{ needs.changes.outputs.docs_only }}', 'DOCS_ONLY: true'),
+            ('CHANGES_RESULT: @{{ needs.changes.result }}',
+             'CHANGES_RESULT: @{{ needs.check.result }}'),
+            ('CI_EVENT_NAME: @{{ github.event_name }}', 'CI_EVENT_NAME: pull_request'),
+            ('DOCS_ONLY_JOBS: "devcontainer-permissions"', 'DOCS_ONLY_JOBS: "security"'),
+            ('EXPECTED_RESULT: success', 'EXPECTED_RESULT: skipped'),
+            ('CHECK_RESULT: @{{ needs.check.result }}', 'CHECK_RESULT: skipped'),
+            ('"security=$SECURITY_RESULT"', '"devcontainer-permissions=$SECURITY_RESULT"'),
+            ('"devcontainer-permissions=$DEVCONTAINER_PERMISSIONS_RESULT"',
+             '"security=$DEVCONTAINER_PERMISSIONS_RESULT"'),
+            ('DEVCONTAINER_PERMISSIONS_RESULT: @{{ needs.devcontainer-permissions.result }}',
+             'DEVCONTAINER_PERMISSIONS_RESULT: @{{ needs.security.result }}'),
+            ("needs.changes.outputs.docs_only != 'true'", "false"),
+            ('check_skipped check "$CHECK_RESULT"',
+             'check_skipped check "$DEVCONTAINER_PERMISSIONS_RESULT"'),
+            ("      - if: env.IS_FORK != 'true'\n        uses:",
+             '      - uses:'),
+            ('          EXPECTED_RESULT: success',
+             '          DOCS_ONLY: true\n          EXPECTED_RESULT: success'),
+        ]
+        for before, after in mutations:
+            with self.subTest(before=before):
+                self.assertIn(before, self.workflow)
+                self.run_contract(self.workflow.replace(before, after), success=False)
+
+    def test_changed_docs_helper_cannot_claim_the_native_proof(self):
+        self.helper.write_text(NATIVE_DOCS_HELPER.replace(
+            '[ "$docs_skip" = true ]', 'true'))
+        self.run_contract(success=False)
+
+    def test_normal_consumer_contract_still_works(self):
+        workflow = self.workflow
+        start = workflow.index('    if: >-')
+        end = workflow.index('  verify:', start)
+        workflow = (workflow[:start] + "    if: github.event_name != 'pull_request' || "
+                    "github.event.pull_request.head.repo.full_name == github.repository\n"
+                    + workflow[end:])
+        workflow = workflow.replace('      DOCS_ONLY: @{{ needs.changes.outputs.docs_only }}\n', '')
+        workflow = workflow.replace('          DOCS_ONLY_JOBS: "devcontainer-permissions"\n', '')
+        self.run_contract(workflow)
+
+    def test_pinned_helper_requires_all_docs_skip_predicates(self):
+        valid = dict(os.environ, EXPECTED_RESULT='success', DOCS_ONLY='true',
+                     CHANGES_RESULT='success', CI_EVENT_NAME='pull_request',
+                     DOCS_ONLY_JOBS='devcontainer-permissions')
+        cases = [
+            ({}, ['changes=success', 'check=success', 'security=success',
+                  'devcontainer-permissions=skipped'], 0),
+            ({'DOCS_ONLY': 'false'}, ['devcontainer-permissions=skipped'], 1),
+            ({'CHANGES_RESULT': 'failure'}, ['devcontainer-permissions=skipped'], 1),
+            ({'CI_EVENT_NAME': 'push'}, ['devcontainer-permissions=skipped'], 1),
+            ({}, ['check=skipped'], 1),
+            ({}, ['security=skipped'], 1),
+            ({}, ['changes=failure', 'devcontainer-permissions=skipped'], 1),
+        ]
+        for overrides, args, expected in cases:
+            with self.subTest(overrides=overrides, args=args):
+                result = subprocess.run([str(self.helper), *args],
+                                        env=dict(valid, **overrides),
+                                        text=True, capture_output=True)
+                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
 
 
 class SkillsProvenance(unittest.TestCase):
@@ -529,6 +801,102 @@ sys.exit(subprocess.run([REAL, *args]).returncode)
     def test_clean_and_reordered_keys(self):
         (self.root / 'renovate.json').write_text(json.dumps(
             dict(reversed(list(self.expected.items()))), indent=4))
+        self.run_audit(True)
+
+    def skills_source_fixture(self, only_self_manager=False):
+        consumer_note = ('After approving this update, run `task sync:skills` and push '
+                         'the refreshed `.claude/skills/` as a separate commit; do not '
+                         "amend Renovate's commit.")
+        source_note = ('This repository is the skills source and uses source dogfood '
+                       'links. Keep those links intact; do not self-vendor. A consumer '
+                       'pin-and-sync refresh does not apply here.')
+        manager = {'managerFilePatterns': [r'/\.skills-sync\.ya?ml/'],
+                   'matchStrings': ['preserve the canonical manager contents']}
+        if only_self_manager:
+            self.expected['customManagers'] = [manager]
+        else:
+            self.expected['customManagers'].append(manager)
+        self.expected['packageRules'] = [
+            {'matchManagers': ['custom.regex'], 'matchPackageNames': ['example/source'],
+             'groupName': 'skills', 'prBodyNotes': [consumer_note]},
+            {'matchPackageNames': ['other/package'], 'prBodyNotes': ['keep me']}]
+        (self.root / 'expected.json').write_text(json.dumps(self.expected))
+        actual = json.loads(json.dumps(self.expected))
+        if only_self_manager:
+            del actual['customManagers']
+        else:
+            actual['customManagers'].pop()
+        actual['packageRules'][0]['prBodyNotes'] = [source_note]
+        (self.root / 'renovate.json').write_text(json.dumps(actual))
+        with (self.root / '.copier-answers.yml').open('a') as answers:
+            answers.write('github_org: example\nproject_slug: source\n')
+        (self.root / '.skills-sync.yaml').write_text(
+            'source:\n  repo: https://github.com/example/source.git\ndest: skills\n')
+        native = self.root / 'ai/skills/universal/demo'
+        native.mkdir(parents=True)
+        (native / 'SKILL.md').write_text('fixture skill\n')
+        (self.root / 'skills').mkdir()
+        (self.root / 'skills/demo').symlink_to(native, target_is_directory=True)
+        return actual
+
+    def renovate_only(self):
+        env = dict(self.env, PATH=str(self.bin) + os.pathsep + self.env['PATH'])
+        return subprocess.run(['bash', str(verifier), '--renovate-only', str(self.root)],
+                              env=env, text=True, capture_output=True)
+
+    def test_skills_source_exact_overrides_pass_renovate_only(self):
+        self.skills_source_fixture()
+        result = self.renovate_only()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_skills_source_only_manager_drops_empty_key(self):
+        self.skills_source_fixture(only_self_manager=True)
+        self.run_audit(True)
+
+    def test_skills_source_unexpected_drift_still_names_key(self):
+        actual = self.skills_source_fixture()
+        actual['packageRules'][1]['prBodyNotes'] = ['unexpected']
+        (self.root / 'renovate.json').write_text(json.dumps(actual))
+        result = self.renovate_only()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('["packageRules",1,"prBodyNotes",0]', result.stderr)
+
+    def test_consumer_missing_self_manager_still_fails(self):
+        actual = self.skills_source_fixture()
+        (self.root / '.skills-sync.yaml').write_text(
+            'source:\n  repo: https://github.com/other/source.git\ndest: skills\n')
+        actual['packageRules'] = self.expected['packageRules']
+        (self.root / 'renovate.json').write_text(json.dumps(actual))
+        result = self.renovate_only()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('customManagers', result.stderr)
+
+    def test_skills_source_requires_links_and_no_vendored_stamp(self):
+        self.skills_source_fixture()
+        link = self.root / 'skills/demo'
+        link.unlink()
+        link.mkdir()
+        (link / 'SKILL.md').write_text('a copy is not a source link\n')
+        self.assertIn('customManagers', self.run_audit(False).stderr)
+        (link / 'SKILL.md').unlink()
+        link.rmdir()
+        link.symlink_to(self.root / 'ai/skills/universal/demo', target_is_directory=True)
+        for content in ['# managed: demo\n', 'legacy provenance\n']:
+            with self.subTest(content=content):
+                (self.root / 'skills/.SKILLS_PROVENANCE').write_text(content)
+                self.assertIn('customManagers', self.run_audit(False).stderr)
+
+    def test_skills_source_rejects_foreign_origin(self):
+        self.skills_source_fixture()
+        subprocess.run([self.real_git, 'init', '-q', str(self.root)], check=True)
+        subprocess.run([self.real_git, '-C', str(self.root), 'remote', 'add',
+                        'origin', 'git@github.com:other/source.git'], check=True)
+        self.assertIn('customManagers', self.run_audit(False).stderr)
+
+    def test_skills_source_native_destination_passes(self):
+        self.skills_source_fixture()
+        manifest = self.root / '.skills-sync.yaml'
+        manifest.write_text(manifest.read_text().replace('dest: skills', 'dest: ai/skills'))
         self.run_audit(True)
 
     def test_stale_file_match_and_each_differing_key(self):

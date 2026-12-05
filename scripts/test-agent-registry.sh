@@ -31,7 +31,7 @@ const registry = JSON.parse(await readFile(process.argv[2], 'utf8'))
 const expectedInventory = {
     claude: ['fable|Fable|apex', 'opus|Opus|frontier', 'sonnet|Sonnet|standard', 'haiku|Haiku|economy'],
     gpt: ['astra|Astra|apex', 'sol|Sol|frontier', 'terra|Terra|standard', 'luna|Luna|economy'],
-    mai: ['code-flash|Code Flash|economy', 'thinking|Thinking|standard'],
+    mai: ['code|Code|frontier', 'thinking|Thinking|standard', 'code-flash|Code Flash|economy'],
     qwen: [
         'max|Max|frontier',
         'coder-plus|Coder Plus|standard',
@@ -42,17 +42,18 @@ const expectedInventory = {
     ],
     deepseek: ['flash|Flash|standard'],
     glm: ['glm|GLM|standard', 'flash|Flash|economy'],
-    kimi: ['k|K|standard'],
-    minimax: ['m|M|standard'],
+    kimi: ['k-pro|K Pro|frontier', 'k|K|standard'],
+    minimax: ['m|M|standard', 'flash|Flash|economy'],
     gemini: [
         'carbon|Carbon|apex',
+        'neon|Neon|frontier',
         'argon|Argon|frontier',
         'pro|Pro|frontier',
         'hydrogen|Hydrogen|standard',
         'flash|Flash|economy',
         'flash-lite|Flash-Lite|economy'
     ],
-    mistral: ['medium|Medium|frontier', 'small|Small|standard']
+    mistral: ['large|Large|frontier', 'medium|Medium|frontier', 'small|Small|standard']
 }
 const actualInventory = Object.fromEntries(
     registry.families.map((entry) => [
@@ -60,7 +61,7 @@ const actualInventory = Object.fromEntries(
         entry.models.map(({ slug, display_name: displayName, tier }) => `${slug}|${displayName}|${tier}`)
     ])
 )
-deepStrictEqual(actualInventory, expectedInventory, 'shipped model inventory must match the 2026-09 refresh')
+deepStrictEqual(actualInventory, expectedInventory, 'shipped model inventory must match harmon-init v5.22.4 with source-only exclusions')
 
 // Model lines carry their releases newest first (#1268, mirroring
 // harmon-init#1516). Each entry is `slug|display_name`, plus `|retired` and a
@@ -75,13 +76,14 @@ const expectedVersions = {
     'claude/opus': ['5.5|Opus 5.5'],
     'claude/sonnet': ['5.5|Sonnet 5.5'],
     'claude/haiku': ['5.5|Haiku 5.5'],
-    'gpt/astra': ['6|Astra 6'],
-    'gpt/sol': ['6.1|Sol 6.1', '5.6|Sol 5.6|retired'],
+    'gpt/astra': ['6.2|Astra 6.2', '6|Astra 6|retired'],
+    'gpt/sol': ['6.2|Sol 6.2', '6.1|Sol 6.1|retired', '5.6|Sol 5.6|retired'],
     'gpt/terra': ['6.1|Terra 6.1', '5.6|Terra 5.6|retired'],
     'gpt/luna': ['6|Luna 6'],
-    'mai/code-flash': ['1.1|Code-1.1-Flash'],
+    'mai/code': ['2|Code-2'],
+    'mai/code-flash': ['2|Code-2-Flash', '1.1|Code-1.1-Flash|retired'],
     'mai/thinking': ['1|Thinking-1'],
-    'qwen/max': ['3.8|3.8 Max'],
+    'qwen/max': ['4|4 Max', '3.8|3.8 Max|retired'],
     'qwen/coder-plus': ['3|3 Coder Plus'],
     'qwen/coder': ['3|3 Coder'],
     'qwen/flash': ['3.8|3.8 Flash'],
@@ -90,14 +92,18 @@ const expectedVersions = {
     'deepseek/flash': ['4.1|V4.1 Flash', '4|V4 Flash|retired|economy'],
     'glm/glm': ['5.3|5.3', '5.2|5.2|retired'],
     'glm/flash': ['5.3|5.3 Flash', '4.7|4.7 Flash|retired'],
+    'kimi/k-pro': ['3.1|K3.1 Pro'],
     'kimi/k': ['3|K3'],
     'minimax/m': ['3|M3'],
+    'minimax/flash': ['3.1|M3.1 Flash'],
     'gemini/carbon': ['4|4 Carbon'],
+    'gemini/neon': ['4|4 Neon'],
     'gemini/argon': ['4|4 Argon'],
     'gemini/pro': ['3.1|3.1 Pro'],
     'gemini/hydrogen': ['4|4 Hydrogen'],
     'gemini/flash': ['3.8|3.8 Flash', '3.7|3.7 Flash|retired|standard', '3.6|3.6 Flash|retired|standard'],
     'gemini/flash-lite': ['3.5|3.5 Flash-Lite'],
+    'mistral/large': ['4|Large 4'],
     'mistral/medium': ['3.5|Medium 3.5'],
     'mistral/small': ['4|Small 4']
 }
@@ -124,13 +130,13 @@ deepStrictEqual(actualVersions, expectedVersions, "model line versions must matc
 // harmon-init#2047): harmon-devkit's readiness gate and implementer-record
 // validator validate against this repository's registry. A harness absent here
 // records [] until its effort control is verified for the model it resolves.
-deepStrictEqual(registry.effort_ladder, ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
+deepStrictEqual(registry.effort_ladder, ['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'])
 const verifiedEfforts = {
     'claude-code': ['low', 'medium', 'high', 'xhigh', 'max'],
     'claude-code-action': ['low', 'medium', 'high', 'xhigh', 'max'],
     'claude-code-deepseek': ['low', 'high', 'max'],
     'claude-code-kimi': ['low', 'high', 'max'],
-    'codex-cli': ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+    'codex-cli': ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
     'copilot-cli': ['low', 'medium', 'high', 'xhigh', 'max'],
     'qwen-code': ['low', 'medium', 'high', 'xhigh', 'max'],
     antigravity: ['low', 'medium', 'high', 'xhigh'],
@@ -180,7 +186,7 @@ NODE
 # REGISTRY_PARITY_REV. The test runs offline: when harmon-init changes this
 # shape, refresh the literal from that revision (the same projection run over
 # its schema) and move the pin, never edit one side to suit the other.
-REGISTRY_PARITY_REV="a4c16972c9d45fbdfbf5959d0a00a32d1f742c35"
+REGISTRY_PARITY_REV="8e0616af17cd18a61edd944b6f7b68c47183781f"
 check_shape_parity() {
     node --input-type=module - "$1" "$REGISTRY_PARITY_REV" <<'NODE'
 import { readFile } from 'node:fs/promises'
@@ -231,7 +237,8 @@ const expectedShape = {
             "medium",
             "high",
             "xhigh",
-            "max"
+            "max",
+            "ultra"
         ]
     },
     "model": {
@@ -892,6 +899,12 @@ switch (mutation) {
   case 'harness-effort-off-ladder':
     registry.effort_ladder = registry.effort_ladder.filter((effort) => effort !== 'max')
     break
+  case 'harness-ultra-off-ladder':
+    registry.effort_ladder = registry.effort_ladder.filter((effort) => effort !== 'ultra')
+    break
+  case 'effort-ladder-ultra-out-of-order':
+    registry.effort_ladder = ['minimal', 'low', 'medium', 'high', 'xhigh', 'ultra', 'max']
+    break
   case 'harness-efforts-out-of-order':
     harness('codex-cli').efforts.reverse()
     break
@@ -951,6 +964,9 @@ switch (mutation) {
     ]
     break
   }
+  case 'codex-minimal-on-ladder':
+    harness('codex-cli').efforts.unshift('minimal')
+    break
   case 'effort-ladder-subset':
     registry.effort_ladder = registry.effort_ladder.filter((effort) => effort !== 'minimal')
     for (const entry of registry.harnesses) {
@@ -1328,9 +1344,15 @@ rejects "a harness with no efforts list" \
 rejects "a harness effort that is not on the ladder" \
     'harness-effort-off-ladder' \
     'harness claude-code declares effort(s) max that are not on effort_ladder'
+rejects "codex-cli ultra missing from the ladder" \
+    'harness-ultra-off-ladder' \
+    'harness codex-cli declares effort(s) ultra that are not on effort_ladder'
+rejects "ultra before max on the ladder" \
+    'effort-ladder-ultra-out-of-order' \
+    'effort_ladder ["minimal","low","medium","high","xhigh","ultra","max"] is out of order'
 rejects "harness efforts out of ladder order" \
     'harness-efforts-out-of-order' \
-    'harness codex-cli efforts ["max","xhigh","high","medium","low","minimal"] are out of ladder order'
+    'harness codex-cli efforts ["ultra","max","xhigh","high","medium","low"] are out of ladder order'
 rejects "a repeated harness effort" \
     'harness-duplicate-effort' \
     'items must be unique'
@@ -1396,6 +1418,8 @@ accepts "versions listed newest first (3.8, 3.7, 3.6)" \
     'versions-newest-first'
 accepts "numeric version components compared as numbers (3.10 before 3.9)" \
     'versions-numeric-order'
+accepts "codex-cli declaring minimal when it is on the ladder" \
+    'codex-minimal-on-ladder'
 accepts "an effort_ladder that omits a level but keeps canonical order" \
     'effort-ladder-subset'
 rejects "an empty trusted_orchestrator_actor_ids allowlist" \
