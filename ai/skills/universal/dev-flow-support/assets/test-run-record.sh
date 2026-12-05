@@ -2193,7 +2193,7 @@ pass "reserve-only frontier cannot skip terminal attach capture"
 # Settlement preserves the charge and clears only this exact run's debt.
 jq '.post_intent=true' "$rem_state" >"$rem_state.next"
 mv "$rem_state.next" "$rem_state"
-(cd "$repo" && PATH="$capture_bin:$PATH" CAPTURE_HEAD="$(printf 'f%.0s' {1..40})" CAPTURE_BASE="$capture_base" \
+(cd "$repo" && PATH="$capture_bin:$PATH" CAPTURE_NOW=2026-10-01T00:20:00Z CAPTURE_HEAD="$(printf 'f%.0s' {1..40})" CAPTURE_BASE="$capture_base" \
     bash "$recovery_checker" settle-reservation --state "$rem_state" --note 'uncertain POST') >/dev/null
 cp "$rem_state" "$tmp/rem-spent.json"
 jq -e --slurpfile before "$tmp/rem-reserve-state.json" '.phase == "spent" and
@@ -2215,6 +2215,85 @@ for mutation in missing-id wrong-id missing-run wrong-run reserved attached unce
     jq "$filter" "$tmp/rem-spent.json" >"$rem_state"
     expect_refused "$mutation cannot clear settlement debt" "integration-receipt-required" rem_transition
 done
+# Exercise each settlement predicate directly as well as the public transition
+# above: outer writer checks otherwise mask mutations in the authority helper.
+node --input-type=module - "$asset_dir/lib/integrator-review-authority.mjs" "$tmp/rem-reserve-state.json" "$tmp/rem-spent.json" <<'NODE' || fail 'spent reservation predicate table failed'
+import { readFileSync } from 'node:fs'
+const { spentReviewReservation } = await import(process.argv[2])
+const retained = JSON.parse(readFileSync(process.argv[3]))
+const spent = JSON.parse(readFileSync(process.argv[4]))
+const fixture = () => {
+  const reserve = { kind: 'reserve', authority: { snapshot: structuredClone(retained) } }
+  return { reserve, state: structuredClone(spent), entries: [reserve] }
+}
+const accepts = ({ reserve, state, entries }) => spentReviewReservation(reserve, state, entries)
+if (!accepts(fixture())) throw new Error('exact spent reservation must be accepted')
+const cases = {
+  'invalid state': f => { f.state = null },
+  'wrong repository': f => { f.state.repo = 'other/repo' },
+  'wrong PR': f => { f.state.pr++ },
+  'wrong owner run': f => { f.state.run_id = 'other-run' },
+  'unowned reservation': f => { f.state.run_id = null; f.reserve.authority.snapshot.run_id = null; f.state.spent_reservations[0].run_id = null },
+  'wrong finder': f => { f.state.finder.slug = 'other' },
+  'invalid retained ID': f => { f.reserve.authority.snapshot.reservation_id = 'invalid'; f.state.reservation_id = 'invalid'; f.state.spent_reservations[0].reservation_id = 'invalid' },
+  'missing history': f => { delete f.state.spent_reservations },
+  'wrong history ID': f => { f.state.spent_reservations[0].reservation_id = 'a'.repeat(32) },
+  'wrong history run': f => { f.state.spent_reservations[0].run_id = 'other-run' },
+  'wrong history head': f => { f.state.spent_reservations[0].head = 'f'.repeat(40) },
+  'wrong history attempt': f => { f.state.spent_reservations[0].attempt = 2 },
+  'wrong history time': f => { f.state.spent_reservations[0].reserved_at = '2026-10-01T00:06:01Z' },
+  'missing reason': f => { delete f.state.spent_reservations[0].reason },
+  'blank reason': f => { f.state.spent_reservations[0].reason = ' ' },
+  'invalid settlement time': f => { f.state.spent_reservations[0].settled_at = 'invalid' },
+  'settled before reserve': f => { f.state.spent_reservations[0].settled_at = '2026-10-01T00:00:00Z' },
+  'duplicate settlement': f => { f.state.spent_reservations.push(structuredClone(f.state.spent_reservations[0])) },
+  'captured attach': f => { f.entries.push({ kind: 'attach', authority: { snapshot: structuredClone(f.reserve.authority.snapshot) } }) },
+  'not spent': f => { f.state.phase = 'reserved' },
+  'trigger attached': f => { f.state.trigger_comment_id = '200' },
+  'no POST intent': f => { f.state.post_intent = false },
+  'changed controls': f => { f.state.charged_cycles++ },
+}
+for (const [name, mutate] of Object.entries(cases)) {
+  const f = fixture()
+  mutate(f)
+  if (accepts(f)) throw new Error(`${name} incorrectly accepted`)
+}
+const newer = fixture()
+newer.state.reservation_id = 'b'.repeat(32)
+newer.state.reserved_at = '2026-10-01T00:21:00Z'
+if (!accepts(newer)) throw new Error('historical settlement should discharge its own debt')
+for (const [name, mutate] of Object.entries({
+  'historical wrong repository': f => { f.state.repo = 'other/repo' },
+  'historical wrong PR': f => { f.state.pr++ },
+  'historical wrong finder': f => { f.state.finder.slug = 'other' },
+})) {
+  const f = structuredClone(newer)
+  mutate(f)
+  if (accepts(f)) throw new Error(`${name} incorrectly accepted`)
+}
+for (const [name, time] of [['invalid replacement time', 'invalid'], ['replacement before settlement', '2026-10-01T00:19:59Z']]) {
+  const f = structuredClone(newer)
+  f.state.reserved_at = time
+  if (accepts(f)) throw new Error(`${name} incorrectly accepted`)
+}
+NODE
+
+# A later independently released reservation clears its own debt, while the
+# historical spent entry clears the first, all through the checker and writer.
+cp "$tmp/rem-spent.json" "$rem_state"
+old_integration_head="$integration_head"
+integration_head="$(printf 'f%.0s' {1..40})"
+(cd "$repo" && PATH="$capture_bin:$PATH" CAPTURE_NOW=2026-10-01T00:21:00Z CAPTURE_HEAD="$integration_head" CAPTURE_BASE="$capture_base" \
+    bash "$recovery_checker" reserve --state "$rem_state" --repo example/repo --pr 493 \
+    --head "$integration_head" --attempt 1 --run-id run-remediation --timeout-min 10 --finder codex-cloud) >/dev/null
+rem_write integration-review-capture --state "$rem_state" --authority-kind reserve --at 2026-10-01T00:21:30Z >/dev/null
+expect_refused "spent R1 cannot authorize pending R2" "integration-receipt-required" rem_transition
+(cd "$repo" && PATH="$capture_bin:$PATH" CAPTURE_NOW=2026-10-01T00:32:00Z CAPTURE_HEAD="$integration_head" CAPTURE_BASE="$capture_base" \
+    bash "$recovery_checker" release --state "$rem_state" --note 'new reservation unused' --now 2026-10-01T00:32:00Z) >/dev/null
+rem_transition >/dev/null
+cp "$tmp/rem-reserved.json" "$rem_dir/run.json"
+integration_head="$old_integration_head"
+pass "historical spent reservation and newer released reservation settle independently"
 cp "$tmp/rem-reserve-state.json" "$rem_state"
 pass "spent settlement binds the exact reservation and run without refunding"
 # An actual released-unused reservation keeps its immutable identity and refund.

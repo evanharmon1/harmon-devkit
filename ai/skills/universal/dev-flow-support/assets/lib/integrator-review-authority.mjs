@@ -771,12 +771,11 @@ export function spentReviewReservation(reserve, state, entries) {
   if (!validState(state) || state.repo !== retained.repo || state.pr !== retained.pr ||
       state.run_id !== retained.run_id || !retained.run_id ||
       stable(state.finder ?? null) !== stable(retained.finder ?? null) ||
-      !/^[0-9a-f]{32}$/.test(retained.reservation_id ?? '') ||
-      !Number.isFinite(Date.parse(retained.reserved_at)) || !Array.isArray(state.spent_reservations)) return false
+      !/^[0-9a-f]{32}$/.test(retained.reservation_id ?? '') || !Array.isArray(state.spent_reservations)) return false
   const matches = state.spent_reservations.filter((spent) => spent.reservation_id === retained.reservation_id &&
     spent.run_id === retained.run_id && spent.head === retained.head && spent.attempt === retained.attempt &&
     spent.reserved_at === retained.reserved_at && typeof spent.reason === 'string' && spent.reason.trim() &&
-    Number.isFinite(Date.parse(spent.settled_at)) && Date.parse(spent.settled_at) >= Date.parse(retained.reserved_at))
+    Date.parse(spent.settled_at) >= Date.parse(retained.reserved_at))
   if (matches.length !== 1 || entries.some((entry) => entry.kind !== 'reserve' &&
       entry.authority.snapshot.reservation_id === retained.reservation_id &&
       entry.authority.snapshot.run_id === retained.run_id)) return false
@@ -784,7 +783,7 @@ export function spentReviewReservation(reserve, state, entries) {
     return state.phase === 'spent' && state.trigger_comment_id == null && state.post_intent === true &&
       stable(reservationControls(state)) === stable(reservationControls(retained))
   }
-  return Number.isFinite(Date.parse(state.reserved_at)) && Date.parse(state.reserved_at) >= Date.parse(matches[0].settled_at)
+  return Date.parse(state.reserved_at) >= Date.parse(matches[0].settled_at)
 }
 
 // Live candidates add only reservations the record has not yet captured. An
