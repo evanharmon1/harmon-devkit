@@ -138,7 +138,14 @@ The parent updates the complete snapshot and, from this skill directory, runs:
 python3 assets/fleet-report.py write --input /path/to/run-report.json
 ```
 
-The parent runs that same command **after its reconcile writes and re-probes**,
+For reconcile writes, the parent uses `assets/reconcile-apply.sh` with its
+run identity, trusted default-branch checkouts and release decisions as described
+in [Parent reconcile writes](references/fleet-report.md#parent-reconcile-writes).
+The helper runs approved catalog tasks serially, re-probes each affected item,
+updates each eligible repository's standing status issue and publishes the
+result through `assets/fleet-report.py`. Lanes never invoke the writer.
+
+The parent runs that same reporting command **after its reconcile writes and re-probes**,
 including post-merge metadata and image results. Serialize publication for the
 run; lanes return evidence rather than editing the shared epic. Preview with
 `python3 assets/fleet-report.py render --input /path/to/run-report.json`. Render

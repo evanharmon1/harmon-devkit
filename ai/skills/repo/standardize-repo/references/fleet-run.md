@@ -157,7 +157,10 @@ release, plus target repository for children. It excludes mutable titles, wave
 order and lifecycle state. All-state, all-page repository issue lists are matched locally
 by the whole line; the search API is never used. PR results are excluded;
 duplicate markers refuse. Closed matching issues are reused without reopening.
-The marker identity is the inventory's repository name; renaming a repository in the inventory is treated as a new repository.
+The marker identity includes the inventory's repository name. If a current plan's
+repository name redirects to a renamed repository, publication refuses and names
+the old and current names for reconciliation before retrying. Repositories excluded
+from a narrowed plan are not queried by the rename check.
 
 `run-state.json` journals pending creates, confirmed issue numbers and links.
 A successful create is saved before the next list read. On resumption, saved
@@ -167,7 +170,13 @@ leaves a pending reservation: if the matching issue is not visible, stop for
 parent reconciliation rather than guessing the write failed. Keep the file;
 resolve any ambiguous reservation with live evidence before retrying. The state
 file grants no ownership and never overrides a conflicting live marker.
-Saved sub-issue links are the union of links read, so a child detached by hand after publish makes the next publish for that release refuse with "saved sub-issue link is not visible"; re-attach the child or start a new release run.
+Reused issues must be authored by the authenticated user or the author recorded
+for that issue in the saved run; saved issue reads must still belong to the saved
+repository. A reused epic must retain its `epic` label. Fleet GitHub calls refuse
+`GH_HOST` values other than `github.com`. Saved sub-issue links are the union of
+links read, so a child detached by hand after publish makes the next publish
+refuse with "saved sub-issue link is not visible"; re-attach the child to the
+epic and retry the same run.
 
 At the start of the plan, publish and status phases, once the arguments parse, remove
 `handoff.json`; write it only after the complete publish succeeds. A usage error leaves the previous file.
