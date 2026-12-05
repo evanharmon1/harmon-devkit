@@ -61,7 +61,7 @@ print(json.dumps(value))
 
 AUDIT = r'''import json, os, sys
 from pathlib import Path
-root = Path(os.environ['RECONCILE_FIXTURE'])
+root = Path(os.environ['HOME'])
 repo = Path.cwd().name
 statefile = root/(repo+'.json')
 state = json.loads(statefile.read_text())
@@ -72,10 +72,15 @@ if state.get('binary_output') == ('status' if '--issue' in sys.argv else sys.arg
         stream.buffer.write(b'\xff\xfe\n')
         stream.flush()
 if sys.argv[1] == 'apply':
-    if sys.argv[2:]:
-        sys.exit(99)
-    if state.get('refuse_noninteractive'):
+    args = sys.argv[2:]
+    target = os.environ.get('NEW_TARGET_SELECTOR') or (
+        args[args.index('--repo') + 1] if '--repo' in args else os.environ.get('RULESET_AUDIT_REPO', repo))
+    (root/(repo+'-write.json')).write_text(json.dumps(dict(args=args, target=target,
+        inherited=os.environ.get('NEW_TARGET_SELECTOR'), xdg_config=os.environ.get('XDG_CONFIG_HOME'))))
+    if state.get('refuse_noninteractive') and '--yes' not in args:
         print('non-interactive change requires --yes', file=sys.stderr)
+        sys.exit(2)
+    if state.get('reject_arguments') and args:
         sys.exit(2)
     if not state.get('contradict'):
         state['result'] = 'pass'
@@ -83,6 +88,8 @@ if sys.argv[1] == 'apply':
     sys.exit(state.get('write_exit', 0))
 if '--issue' in sys.argv:
     sys.exit(state.get('status_exit', 0))
+(root/(repo+'-probe-env.json')).write_text(json.dumps(dict(target=os.environ.get('RULESET_AUDIT_REPO'),
+                                                           inherited=os.environ.get('NEW_TARGET_SELECTOR'))))
 if state.get('broken_probe'):
     print('unreadable audit output')
     sys.exit(1)
@@ -105,7 +112,7 @@ class ReconcileApply(unittest.TestCase):
         (self.bin/'gh').chmod(0o755)
         self.env = os.environ | {'PATH': f'{self.bin}:{os.environ["PATH"]}',
                                 'RECONCILE_FIXTURE': str(self.root), 'GH_HOST': 'github.com',
-                                'GITHUB_ACTIONS': 'false'}
+                                'GITHUB_ACTIONS': 'false', 'HOME': str(self.root)}
         self.data = dict(version=1, run=dict(release='v9.0.0', epic=dict(repo='demo/fleet', number=1)), repositories=[])
         self.parent = dict(role='parent', run_id='fleet-9', release='v9.0.0', epic=self.data['run']['epic'], checkouts={})
         self.targets = {}
@@ -304,21 +311,74 @@ tasks:
                         self.assertEqual(item['action'], f'{prefix}: {entry["write_task"]}; exit {write_exit}; re-probed')
                         self.assertEqual(item['probe'], f'pass: observed {entry["id"]} pass')
 
-    def test_fleet_approval_task_refuses_noninteractive_without_extra_arguments(self):
+    def test_fleet_approval_target_isolation_and_evidence(self):
         self.data['repositories'] = []
         self.parent['checkouts'] = {}
         self.add_repo('rules', state='merged', entries=[dict(id='rules', label='Rules',
                       **{'class': 'agent-apply-with-fleet-approval'}, write_task='task setup:ruleset')])
         (self.root/'rules.json').write_text(json.dumps(dict(refuse_noninteractive=True)))
-        output = self.run_writer(1)
-        self.assertIn('failed: task setup:ruleset; exit 2;', output['repositories'][0]['reconcile'][0]['action'])
+        self.env.update(RULESET_AUDIT_REPO='other/wrong', NEW_TARGET_SELECTOR='other/wrong',
+                        XDG_CONFIG_HOME=str(self.root/'xdg-config'))
+        output = self.run_writer()
+        write = json.loads((self.root/'rules-write.json').read_text())
+        self.assertEqual(write, dict(args=['--repo', 'demo/rules', '--yes'], target='demo/rules',
+                                     inherited=None, xdg_config=str(self.root/'xdg-config')))
+        self.assertEqual(json.loads((self.root/'rules-probe-env.json').read_text()),
+                         dict(target=None, inherited=None))
+        action = output['repositories'][0]['reconcile'][0]['action']
+        for evidence in ('applied:', '"decision_id":"RECONCILE-9"', '"approved_by":"maintainer"',
+                         '"approved_on":"2026-12-04"', '"approved_classes":["agent-apply","agent-apply-with-fleet-approval"]'):
+            self.assertIn(evidence, action)
         self.assertEqual(self.events(), ['rules apply', 'rules audit', 'rules audit'])
 
         self.approved = ['agent-apply']
+        self.data['repositories'][0]['reconcile'][0]['probe'] = 'fail: original evidence'
         before = len(self.events())
         output = self.run_writer()
         self.assertIn('not pre-approved', output['repositories'][0]['reconcile'][0]['action'])
         self.assertEqual(self.events()[before:], ['rules audit'])
+
+    def test_approval_never_leaks_to_plain_rows_and_unsupported_task_fails(self):
+        self.data['repositories'] = []
+        self.parent['checkouts'] = {}
+        for name, cls in [('plain', 'agent-apply'), ('unsupported', 'agent-apply-with-fleet-approval')]:
+            self.add_repo(name, entries=[dict(id='rules', label='Rules', **{'class': cls}, write_task='task setup:ruleset')])
+        (self.root/'unsupported.json').write_text(json.dumps(dict(reject_arguments=True)))
+        output = self.run_writer(1)
+        self.assertEqual(json.loads((self.root/'plain-write.json').read_text())['args'], [])
+        action = output['repositories'][1]['reconcile'][0]['action']
+        self.assertIn('failed: task setup:ruleset; exit 2;', action)
+        self.assertIn('"decision_id":"RECONCILE-9"', action)
+
+    def test_shared_task_different_classes_and_unproven_target(self):
+        self.data['repositories'] = []
+        self.parent['checkouts'] = {}
+        entries = [dict(id=cls, label=cls, **{'class': cls}, write_task='task setup:ruleset')
+                   for cls in ('agent-apply', 'agent-apply-with-fleet-approval')]
+        self.add_repo('shared', entries=entries)
+        _, checkout = self.add_repo('unproven', entries=entries)
+        self.git(checkout, 'remote', 'set-url', 'origin', 'https://github.com/other/wrong')
+        output = self.run_writer()
+        self.assertEqual([event for event in self.events() if event == 'shared apply'], ['shared apply'] * 2)
+        self.assertEqual(json.loads((self.root/'shared-write.json').read_text())['args'],
+                         ['--repo', 'demo/shared', '--yes'])
+        self.assertFalse((self.root/'unproven-write.json').exists())
+        for item in output['repositories'][1]['reconcile']:
+            self.assertIn('origin does not match target', item['action'])
+
+    def test_fleet_approval_refusals_never_run_task(self):
+        self.data['repositories'] = []
+        self.parent['checkouts'] = {}
+        entry = dict(id='rules', label='Rules', **{'class': 'agent-apply-with-fleet-approval'},
+                     write_task='task setup:ruleset')
+        for name in ('mismatch', 'unknown'):
+            self.add_repo(name, entries=[entry])
+        self.data['repositories'][0]['reconcile'][0]['class'] = 'agent-apply'
+        self.data['repositories'][1]['reconcile'][0]['probe'] = 'unknown: no evidence'
+        output = self.run_writer()
+        for row, reason in zip(output['repositories'], ('item/class does not match', 'probe does not prove')):
+            self.assertIn(reason, row['reconcile'][0]['action'])
+            self.assertFalse((self.root/(row['repository'].split('/')[1]+'-write.json')).exists())
 
     def test_unknown_only_gap_routes_with_probe_evidence(self):
         self.data['repositories'] = []

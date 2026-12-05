@@ -134,7 +134,8 @@ def observe(checkout, item, environment):
     return matches[0]
 
 
-def reconcile(row, checkout, context, approved, gh):
+def reconcile(row, checkout, context, approval, gh):
+    decision, approved = approval
     try:
         release_checkout(row, checkout, context, gh)
         entries = catalog(checkout)
@@ -145,6 +146,15 @@ def reconcile(row, checkout, context, approved, gh):
         return False
     failed = False
     environment = os.environ | {'GH_REPO': row['repository'], 'GH_HOST': 'github.com'}
+    # Only the credentials and execution context needed by a fleet-approved
+    # task cross this boundary; inherited target selectors do not.
+    allowed = ('PATH', 'HOME', 'GH_TOKEN', 'GITHUB_TOKEN', 'GH_CONFIG_DIR', 'XDG_CONFIG_HOME',
+               'SSL_CERT_FILE', 'SSL_CERT_DIR', 'SYSTEMROOT')
+    approval_env = {key: os.environ[key] for key in allowed if key in os.environ}
+    approval_env.update(GH_REPO=row['repository'], GH_HOST='github.com')
+    evidence = json.dumps({'approved_classes': approved, 'decision_id': decision['id'],
+                           'approved_by': decision['approved_by'], 'approved_on': decision['approved_on']},
+                          sort_keys=True, separators=(',', ':'))
     write_exits = {}
     for item in row.get('reconcile', []):
         entry = entries.get(item['item'])
@@ -167,17 +177,22 @@ def reconcile(row, checkout, context, approved, gh):
             item['action'] = 'refused: probe does not prove a failed item'
         else:
             task = entry['write_task'].split(' ')[1]
-            if task not in write_exits:
+            fleet_approval = item['class'] == 'agent-apply-with-fleet-approval'
+            task_key = (task, item['class'])
+            if task_key not in write_exits:
                 try:
-                    result = subprocess.run(['task', '--exit-code', task], cwd=checkout, env=environment,
+                    args = ['task', '--exit-code', task]
+                    if fleet_approval:
+                        args += ['--', '--repo', row['repository'], '--yes']
+                    result = subprocess.run(args, cwd=checkout, env=approval_env if fleet_approval else environment,
                                             stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace', check=False)
-                    write_exits[task] = result.returncode
+                    write_exits[task_key] = result.returncode
                 except OSError:
-                    write_exits[task] = 127
-            write_exit = write_exits[task]
+                    write_exits[task_key] = 127
+            write_exit = write_exits[task_key]
             # Re-probe even when the write reports failure: it may have partially applied.
             try:
-                observed = observe(checkout, item['item'], environment)
+                observed = observe(checkout, item['item'], approval_env if fleet_approval else environment)
                 require(observed.get('class') == item['class'], 're-probe class changed')
                 item['probe'] = observed['probe']
                 applied = write_exit == 0 and item['probe'].startswith('pass:')
@@ -186,6 +201,8 @@ def reconcile(row, checkout, context, approved, gh):
                 applied = False
                 item['probe'] = f'unknown: {error}'
                 item['action'] = f'failed: {entry["write_task"]}; exit {write_exit}; re-probe unavailable'
+            if fleet_approval:
+                item['action'] += f'; approval: {evidence}'
             failed |= not applied
     try:
         status = subprocess.run(['task', '--exit-code', 'audit:github', '--', '--issue'], cwd=checkout,
@@ -212,7 +229,7 @@ def main():
         data = report.validate(read_json(args.input))
         context = parent_context(args.parent_run, args.run_id, data)
         require(os.environ.get('GH_HOST', 'github.com') == 'github.com', 'only github.com is supported')
-        approved = decisions.ruling_by_key(decisions.load(args.decisions), context['release'], 'reconcile_classes')[1]
+        approval = decisions.ruling_by_key(decisions.load(args.decisions), context['release'], 'reconcile_classes')
         # Prove directory creation and destination access before any write task.
         # Appending opens an existing snapshot without truncating its evidence.
         with tempfile.TemporaryFile(dir=args.output.parent), args.output.open('a', encoding='utf-8'):
@@ -224,7 +241,7 @@ def main():
         for row in sorted(data['repositories'], key=lambda r: r['repository'].lower()):
             row['reconcile'] = [r for r in row.get('reconcile', []) if r['item'] != 'audit:github:status']
             try:
-                failed |= reconcile(row, Path(context['checkouts'][row['repository']]), context, approved, gh)
+                failed |= reconcile(row, Path(context['checkouts'][row['repository']]), context, approval, gh)
             except Exception as error:
                 reason = f'{type(error).__name__}: {error}'
                 if not row['reconcile']:
