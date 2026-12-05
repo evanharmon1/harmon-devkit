@@ -35,3 +35,12 @@ record is still open to edits.
 - [2026-10-26-fleet-standardization-runs.md](2026-10-26-fleet-standardization-runs.md)
   — fleet standardization runs: home, units, wave release, reconcile ownership
   and review scope (Accepted).
+- [2026-12-04-batch-landing.md](2026-12-04-batch-landing.md)
+  — batch landing: lane PRs into a batch, one human-merged batch PR, agent
+  merges into `batch/**` only (Proposed).
+- [2026-12-04-policy-scopes-rigor-and-tier.md](2026-12-04-policy-scopes-rigor-and-tier.md)
+  — four policy scopes; rigor controls checking, the issue's Tier chooses the
+  implementer, checker tiers are relative (Proposed).
+- [2026-12-04-gate-cadence.md](2026-12-04-gate-cadence.md)
+  — gate cadence: verify after implementation and before the PR, check and
+  targeted tests per fix round (Proposed).
