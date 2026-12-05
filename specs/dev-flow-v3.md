@@ -403,10 +403,15 @@ A breadth table describes how wide one lane's work is.
   listed by default only for a family whose harness the repository's
   `[role.*]` tables already name, so the defaults still add no account.
 - **Shortfall.** When fewer than N of a stage's finders are usable on the
-  machine, `[breadth].on_shortfall` decides: `"disclose"` (default) runs what
-  is available and lists the shortfall in the announcement and the
-  exceptions report; `"refuse"` stops the run. The policy reader warns at
-  resolve time when a stage list is shorter than a level's count.
+  machine, but at least one is, `[breadth].on_shortfall` decides:
+  `"disclose"` (default) runs what is available and lists the shortfall in
+  the announcement and the exceptions report; `"refuse"` stops the run. The
+  policy reader warns at resolve time when a stage list is shorter than a
+  level's count.
+- **Never zero.** A round of a stage whose cap is above 0 counts only when at
+  least one finder completed a pass. When none is usable, or none completes,
+  the run stops and reports the finder as unavailable, as it does today. No
+  key changes this, and a later PR review does not stand in for the stage.
 - **Sub-agent budget.** `max_parallel_agents` and `max_agent_runs` bound the
   agents a lane starts for its own purposes, such as exploration or a parallel
   sub-task. The passes the flow itself dispatches are already bounded by
@@ -523,11 +528,13 @@ commit that references the issue. A batch accepts `max_fix_prs` fix PRs
 (default 3). An issue whose finding is still open at that limit is removed by
 a rebuild, and it moves to the next batch.
 
-A removal that leaves a batch with no issues retires it instead of
-rebuilding it: the batch PR is closed with a note, nothing is opened in its
-place, and its issues lose `batched` and return to the ready set. A retired
-batch runs no further CI or review, and its closed PR stays in the lineage
-that is watched until its issues land.
+**A batch with no issues in it is retired, however it got there.** That
+covers a removal that takes the last issue out, and a batch that reaches a
+limit with nothing merged because every lane failed or escalated. Retiring
+means: no batch PR is opened, an open one is closed with a note, nothing
+replaces it, and any issue it held loses `batched` and returns to the ready
+set. A retired batch runs no further CI or review, and a closed batch PR
+stays in the lineage that is watched until its issues land.
 
 Removal is governed by one property, which every batch handoff check tests:
 **no batch lands holding an issue whose prerequisite is not on the default
@@ -571,6 +578,7 @@ the lane PR where it was raised.
   sealed batches do not stack up while the maintainer is away.
 - At a hard cap the batch seals regardless. Unfinished lanes move to the next
   batch.
+- A batch that reaches a limit holding no issues is retired, not sealed.
 - An issue at or above `alone_at_risk` lands as a batch of one. It enters the
   ready set only when every prerequisite is on the default branch, because a
   PR of its own cannot carry an unlanded prerequisite. The same holds for any
@@ -1114,6 +1122,13 @@ ruleset template belong to harmon-init.
 - **Then** the batch PR is closed, no replacement is opened, and every issue
   loses `batched` and returns to the ready set
 
+### Scenario: a batch with nothing merged is retired at its limit
+
+- **Given** a batch whose every lane failed or escalated before merging
+- **When** the batch reaches its age limit
+- **Then** it is retired without a batch PR, and its unfinished lanes move to
+  the next batch
+
 ### Scenario: a late finding on a merged lane PR blocks the batch
 
 - **Given** a sealed batch whose CI and deep review are green
@@ -1150,6 +1165,15 @@ ruleset template belong to harmon-init.
   removed it, leaving the tree identical to one already scanned clean
 - **When** the branch is pushed
 - **Then** the secret scan runs on the pushed history and reports it
+
+### Scenario: no usable finder stops the run
+
+- **Given** a level that asks for two challenge finders, `on_shortfall =
+  "disclose"`, and a machine where every listed challenge finder is
+  unavailable or out of quota
+- **When** the challenge stage starts
+- **Then** no round is counted, the run stops and reports the finder as
+  unavailable, and no lane PR is opened
 
 ### Scenario: two finders agree
 

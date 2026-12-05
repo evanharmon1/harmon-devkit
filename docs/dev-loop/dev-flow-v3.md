@@ -129,7 +129,7 @@ flowchart TD
     scan1 --> stage
     adj -- "no, stage converged" --> next{"Both stages converged?"}
     next -- "no" --> stage
-    next -- "yes" --> same{"Tree unchanged since the first verify?"}
+    next -- "yes" --> same{"verify opted into reuse, and tree unchanged since the first verify?"}
     same -- "yes" --> sec["security"]
     same -- "no" --> verify2["verify"]
     verify2 --> sec
@@ -169,6 +169,7 @@ stateDiagram-v2
     MergeReady --> Sealed : late finding, red CI, or the base moved
     MergeReady --> Landed : maintainer merges
     Sealed --> Retired : a removal left no issues
+    Filling --> Retired : limit reached with nothing merged
     Landed --> [*]
     Retired --> [*]
 ```
