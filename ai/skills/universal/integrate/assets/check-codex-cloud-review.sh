@@ -93,12 +93,13 @@ usage() {
     cat >&2 <<'EOF'
 Usage:
   check-codex-cloud-review.sh release --state FILE --note REASON
+  check-codex-cloud-review.sh settle-reservation --state FILE --note REASON
   check-codex-cloud-review.sh reserve --state FILE --repo OWNER/REPO --pr N --head SHA --attempt 1|2 [--finder SLUG]
                                      [--previous-head SHA] [--run-id ID]
                                      [--integration-cap N] [--integration-exempt-cap N] [--record DIR]
                                      [--review-trigger after-ci|with-push|after-ci-first] [--remediation N]
   check-codex-cloud-review.sh trigger-timing --review-trigger after-ci|with-push|after-ci-first --remediation N
-  check-codex-cloud-review.sh attach --state FILE --trigger-id N
+  check-codex-cloud-review.sh attach --state FILE --trigger-id N [--reservation-id ID]
   check-codex-cloud-review.sh attach --state FILE --requested-at ISO8601
   check-codex-cloud-review.sh carry --state FILE --head SHA [--run-id ID] [--repo-dir DIR]
   check-codex-cloud-review.sh check --state FILE [--actor-id N] [--actor-login LOGIN] [--timeout-min N] [--now ISO8601]
@@ -306,6 +307,8 @@ pr=
 head=
 attempt=
 trigger_id=
+reservation_id_arg=
+reservation_id_set=0
 actor_id=
 actor_login='chatgpt-codex-connector[bot]'
 timeout_min=15
@@ -368,7 +371,7 @@ eyes_ceiling_min=30
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
-    --state | --root | --repo | --pr | --head | --attempt | --trigger-id | --actor-id | --actor-login | --timeout-min | --budget-sec | --now | --surface | --id | --disposition | --note | --covers | --finder | --requested-at | --previous-head | --run-id | --record | --integration-cap | --integration-exempt-cap | --review-trigger | --remediation | --repo-dir)
+    --state | --root | --repo | --pr | --head | --attempt | --trigger-id | --reservation-id | --actor-id | --actor-login | --timeout-min | --budget-sec | --now | --surface | --id | --disposition | --note | --covers | --finder | --requested-at | --previous-head | --run-id | --record | --integration-cap | --integration-exempt-cap | --review-trigger | --remediation | --repo-dir)
         [ "$#" -ge 2 ] || usage
         case "$1" in
         --state) state_file=$2 ;;
@@ -378,6 +381,10 @@ while [ "$#" -gt 0 ]; do
         --head) head=$2 ;;
         --attempt) attempt=$2 ;;
         --trigger-id) trigger_id=$2 ;;
+        --reservation-id)
+            reservation_id_arg=$2
+            reservation_id_set=1
+            ;;
         --actor-id) actor_id=$2 ;;
         --actor-login) actor_login=$2 ;;
         --finder) finder_slug=$2 ;;
@@ -1000,7 +1007,11 @@ read_state() {
       (.pr | type == "number") and
       (.head | type == "string") and
       (.attempt == 1 or .attempt == 2) and
-      (.phase == "reserved" or .phase == "attached" or .phase == "released") and
+      (.phase == "reserved" or .phase == "attached" or .phase == "released" or .phase == "spent") and
+      (.reservation_id == null or (.reservation_id | type == "string" and test("^[0-9a-f]{32}$"))) and
+      (.spent_reservations == null or ((.spent_reservations | type == "array") and
+        (.spent_reservations | all(type == "object" and (.head | type == "string") and
+          (.attempt == 1 or .attempt == 2))))) and
       (.last_reviewed_verdict == null or .last_reviewed_verdict == "clean" or
         .last_reviewed_verdict == "findings") and
       (.carry == null or ((.carry | type == "object") and
@@ -1036,6 +1047,12 @@ read_state() {
         (.ci_exempt.reserved_reason | type == "string") and
         (.ci_exempt.failed_runs | type == "array")))
     ' "$state_file" >/dev/null || die "malformed state file: $state_file"
+}
+
+untriggered_codex_reservation() {
+    jq -e '.phase == "reserved" and .trigger_comment_id == null and
+        (.finder == null or ((.finder.trigger_mechanism // "review-comment") == "review-comment"
+          and (.finder.trigger_body // "@codex review") == "@codex review"))' "$state_file" >/dev/null
 }
 
 acquire_state_lock() {
@@ -2547,6 +2564,7 @@ reserve)
     gh_call_timeout_cap=
 
     superseded_reservations='[]'
+    spent_reservations='[]'
     previous_head_trigger_comment_id=null
     replaced_trigger_comment_id=
     carried_first_trigger_comment_id=
@@ -2565,8 +2583,11 @@ reserve)
             valid_uint "$previous_head_trigger_comment_id" || die "invalid previous-head trigger anchor"
         fi
         superseded_reservations=$(jq -c '.superseded_reservations // []' "$state_file")
+        spent_reservations=$(jq -c '.spent_reservations // []' "$state_file")
         [ "$old_repo" = "$repo" ] && [ "$old_pr" = "$pr" ] ||
             die "state belongs to a different PR"
+        jq -e --arg h "$head" 'all(.spent_reservations[]?; .head != $h)' "$state_file" >/dev/null ||
+            die "a reservation with an uncertain POST was already spent on this head"
         # Review round 3, P1 (confirmed): `check` refuses to resume state owned
         # by another run and tells the caller to reserve fresh — but every
         # guard below is written for state belonging to THIS run, so the same
@@ -2632,6 +2653,8 @@ reserve)
         # push or an operator clear the state.
         if [ "$foreign_run_state" = "1" ]; then
             :
+        elif [ "$old_phase" = "spent" ]; then
+            [ "$attempt" = "1" ] || die "a replacement reservation must begin at attempt 1"
         elif [ "$old_phase" = "released" ]; then
             [ "$attempt" = "1" ] || die "a released reservation must restart at attempt 1"
             if [ "$old_head" = "$head" ]; then
@@ -3066,15 +3089,19 @@ reserve)
         fi
     }
 
+    reservation_id=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n') || die "cannot generate reservation id"
+    [[ "$reservation_id" =~ ^[0-9a-f]{32}$ ]] || die "cannot generate reservation id"
     payload=$(jq -cn \
         --arg repo "$repo" \
         --argjson pr "$pr" \
         --arg head "$head" \
+        --arg reservation_id "$reservation_id" \
         --argjson attempt "$attempt" \
         --arg reserved_at "$reserved_at" \
         --argjson timeout_min "$payload_timeout_min" \
         --argjson settled "$carried_settled" \
         --argjson superseded_reservations "$superseded_reservations" \
+        --argjson spent_reservations "$spent_reservations" \
         --argjson finder "$finder_payload" \
         --argjson previous_head_trigger_comment_id "$previous_head_trigger_comment_id" \
         --argjson previous_trigger_comment_id "$payload_previous_trigger_comment_id" \
@@ -3090,7 +3117,7 @@ reserve)
         --argjson ci_exempt "$payload_ci_exempt" \
         --arg review_order "$review_order" \
         '{
-          version:2,repo:$repo,pr:$pr,head:$head,attempt:$attempt,
+          version:2,repo:$repo,pr:$pr,head:$head,attempt:$attempt,reservation_id:$reservation_id,
           phase:"reserved",reserved_at:$reserved_at, post_intent:false,
           trigger_comment_id:null,requested_at:null,
           previous_head_trigger_comment_id:$previous_head_trigger_comment_id,
@@ -3100,6 +3127,7 @@ reserve)
           timeout_min:$timeout_min,
           settled:$settled,
           superseded_reservations:$superseded_reservations,
+          spent_reservations:$spent_reservations,
           finder:$finder,
           charge:$charge,
           charge_reason:$charge_reason,
@@ -3130,14 +3158,37 @@ reserve)
     printf '%s\n' "$payload"
     ;;
 
+settle-reservation)
+    [ -n "$note" ] || die "settle-reservation requires --note with a recovery reason"
+    acquire_state_lock
+    read_state
+    untriggered_codex_reservation || die "only an untriggered Codex reservation can be settled"
+    jq -e '.post_intent == true' "$state_file" >/dev/null ||
+        die "only a reserved cycle with a recorded POST intent can be settled"
+    state_repo=$(jq -r '.repo' "$state_file")
+    state_pr=$(jq -r '.pr' "$state_file")
+    state_head=$(jq -r '.head' "$state_file")
+    valid_repo "$state_repo" && valid_uint "$state_pr" && valid_sha "$state_head" || die "invalid reservation identity"
+    asset_freshness_check "$state_pr" "$state_repo"
+    provider_status=0
+    live_head=$(provider_head "$state_pr" "$state_repo") || provider_status=$?
+    [ "$provider_status" -eq 0 ] && valid_sha "$live_head" || die "cannot confirm an open PR head"
+    [ "$live_head" != "$state_head" ] || die "the reserved head is still current"
+    payload=$(jq --arg reason "$note" --arg at "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" '
+        .spent_reservations = ((.spent_reservations // []) +
+          [{head:.head, attempt:.attempt, reserved_at:.reserved_at, settled_at:$at, reason:$reason}]) |
+        .phase = "spent"
+    ' "$state_file") || die "cannot prepare spent reservation"
+    write_state "$state_file" "$payload"
+    release_state_lock
+    printf '%s\n' "$payload"
+    ;;
+
 release)
     [ -n "$note" ] || die "release requires --note with a recovery reason"
     acquire_state_lock
     read_state
-    jq -e '.phase == "reserved" and .trigger_comment_id == null and
-        (.finder == null or ((.finder.trigger_mechanism // "review-comment") == "review-comment"
-          and (.finder.trigger_body // "@codex review") == "@codex review"))' \
-        "$state_file" >/dev/null || die "only an untriggered Codex reservation can be released"
+    untriggered_codex_reservation || die "only an untriggered Codex reservation can be released"
     jq -e 'has("post_intent") and .post_intent == false' "$state_file" >/dev/null ||
         die "reservation has a POST intent or lacks a reliable marker; it cannot be refunded"
     state_repo=$(jq -r '.repo' "$state_file")
@@ -3218,6 +3269,10 @@ attach)
     valid_uint "$timeout_min" || die "timeout must be a positive integer"
     acquire_state_lock
     read_state
+    if [ "$reservation_id_set" = 1 ]; then
+        [ -n "$reservation_id_arg" ] && jq -e --arg id "$reservation_id_arg" '.reservation_id == $id' "$state_file" >/dev/null ||
+            die "reservation changed before trigger attachment"
+    fi
     asset_freshness_check "$(jq -r '.pr' "$state_file")" "$(jq -r '.repo' "$state_file")"
     # harmon-devkit#223: every `run_gh` call below (the head re-check and the
     # trigger-comment fetch) is budgeted off `$timeout_min` via the

@@ -5598,7 +5598,9 @@ run_broker
 [ "$(grep -c '^api repos/' "$log")" -eq 1 ] || fail "broker did not post once"
 grep -Fxq "api repos/example/repo/issues/493/comments -f body=@codex review --jq .id" "$log" ||
     fail "gh-write-broker trigger forwarded unexpected arguments: $(cat "$log")"
-grep -Fxq 'attach --state .git/integrate-codex/example/repo/493.json --trigger-id 9001' \
+broker_reservation_id=$(jq -er '.reservation_id | select(type == "string" and test("^[0-9a-f]{32}$"))' "$broker_state") ||
+    fail "broker did not retain a reservation identity"
+grep -Fxq "attach --state .git/integrate-codex/example/repo/493.json --trigger-id 9001 --reservation-id $broker_reservation_id" \
     "$fixtures/broker-attach.log" || fail "broker did not attach the posted id"
 jq -e '.phase == "attached" and .trigger_comment_id == "9001"' "$broker_state" >/dev/null ||
     fail "broker state did not end attached"
