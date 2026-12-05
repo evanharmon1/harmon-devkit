@@ -32,6 +32,7 @@ This is the **hub** — read it when you're unsure where something belongs. It
 | Product — vision, roadmap, domain | [product/](product/index.md) |
 | Architecture (subject hubs) | [architecture/](architecture/index.md) — ci-cd, security, branch-protection, tests |
 | Decisions (ADRs) | [decisions/](decisions/index.md) |
+| Dev loop reference | [dev-loop/label-lifecycle.md](dev-loop/label-lifecycle.md) — label transitions; [dev-loop/dev-flow-v3.md](dev-loop/dev-flow-v3.md) — diagrams of the planned v3 flow |
 | Guides (calm how-tos) | [guides/](guides/index.md) — onboarding, deploying, troubleshooting, devcontainers, devflow, skills-pin-policy |
 | Runbooks (crisis procedures) | [runbooks/](runbooks/index.md) |
 | Project management (GitHub Projects) | [project-management.md](project-management.md) |

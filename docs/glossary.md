@@ -123,3 +123,42 @@ mutually exclusive. All seven mirror onto open same-repository delivery PRs
 and clear at passed handoff. They never coexist with `parked` or `merge-ready`.
 `stage:integration` remains present during remediation and claim pull-back.
 See [Label lifecycle](dev-loop/label-lifecycle.md) for writers and recovery.
+
+## Planned: dev flow v3
+
+Vocabulary for the flow that [specs/dev-flow-v3.md](../specs/dev-flow-v3.md)
+specifies. **None of it is in force yet.** Every term above keeps its current
+meaning until the implementing milestone lands; at that point these rows move
+into the tables above and the retired terms are marked there.
+[Diagrams](dev-loop/dev-flow-v3.md) show how the terms fit together.
+
+| Term | Planned meaning |
+|---|---|
+| machine | One host, shared by every clone, container and orchestration on it. The widest policy scope. |
+| orchestration | One orchestrator session working a slate. The scope that holds lane counts and batch limits. Avoid: run (a run is one issue). |
+| lane | The worktree, branch and session that execute one run. |
+| batch | A short-lived branch that collects finished issues and reaches the default branch as one PR. Avoid: merge queue (the ordered list of PRs waiting to merge), milestone branch. |
+| lane PR | The PR that takes one issue's lane branch into a batch. The orchestrator merges it. |
+| batch PR | The PR that takes a batch into the default branch. Only a human merges it. |
+| fix PR | A small PR into a batch that fixes a finding raised on the batch. |
+| filling / sealed | A batch's two working states: still accepting lane PRs, or closed to new issues and on its way to the default branch. |
+| rebuild | Re-creating a batch on a fresh branch from the current default branch by replaying its commits. No pushed branch is rewritten. |
+| `batched` | Label on an open issue whose lane PR has merged into a batch that has not reached the default branch. The issue is complete only when its commit lands. |
+| ready set | The issues that may be dispatched now: every prerequisite is landed, or batched in the batch the issue will join or in one ahead of it, and no live lane holds its files. An issue that lands alone needs every prerequisite landed. Replaces numbered waves. |
+| checker | The challenger and reviewer roles together. Rigor sets their tiers relative to the implementer. |
+| governing input | Anything that decides how a change is checked: policy, registry, reader, review guidelines, finder prompts, gate and scanner configuration. Read from the batch's governing commit, never from a commit only agents have merged. |
+| governing commit | The default-branch commit a batch's governing inputs are read from. A batch stacked on another inherits that batch's. |
+| merge broker | The only path by which an agent merges, and only into a batch. Runs only under an identity the server refuses on the default branch. |
+| fix round | One correction made before the lane PR exists. |
+| fix push | One correction pushed after the lane PR exists. Replaces "remediation push". |
+| cycle | One review request to a PR-side finder on one head. Used for nothing else. |
+| gate runner | The single entry point that runs a gate under machine admission, sets its worker count and leases its ports and sandboxes. |
+| admission | The gate runner's decision that the machine has room for a gate now. |
+| lease | A port range or sandbox the gate runner hands to one lane and takes back at teardown. |
+| collector | A standing issue that holds one checklist line per P3 finding for an area. |
+| profile | A named bundle of orchestration settings (`[profile.*]`). Replaces `[run.*]`. |
+| exceptions report | The opening section of a batch PR body: what the system could not verify, findings declined or downgraded, gate-guard flags, sensitive paths touched, and lanes run below their derived rigor. |
+
+To be retired when v3 lands: **remediation** (it names both a fix push and the
+cap on fix pushes), **readiness gate** (use handoff check), **wave** (use
+ready set), and `[run.*]` as a table name.

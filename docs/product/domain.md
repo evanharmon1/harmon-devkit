@@ -121,6 +121,40 @@ Stages 5–10 are what the orchestrator drives without a human (the
 "unattended" span the dev-flow success metric measures); a human owns 11 and
 whatever is optional.
 
+## Planned: dev flow v3
+
+[specs/dev-flow-v3.md](../../specs/dev-flow-v3.md) changes this model. It is
+a design, not yet the model in force; the concepts, diagram and lifecycle
+above describe what runs today.
+
+| Concept | Planned definition |
+|---|---|
+| orchestration | One orchestrator session working a slate. Owns lanes and batches. |
+| batch | A short-lived branch that collects finished issues and reaches the default branch as one PR. |
+| lane PR | The PR that takes one run's branch into a batch. A run has one active lane PR; a lane replayed onto a rebuilt batch opens a new one, and the superseded PR stays with the run as review lineage. |
+| batch PR | The PR that takes a batch into the default branch; one per batch, replaced on a rebuild. |
+
+```mermaid
+erDiagram
+    ORCHESTRATION ||--o{ BATCH : "fills, one at a time by default"
+    ORCHESTRATION ||--|{ RUN : "dispatches, one lane each"
+    ISSUE ||--|{ RUN : "has (retries are new runs)"
+    RUN ||--o{ LANE_PR : "opens: one active, earlier ones superseded"
+    BATCH ||--|{ LANE_PR : "collects"
+    BATCH ||--o{ FIX_PR : "accepts, up to a cap"
+    BATCH ||--|| BATCH_PR : "reaches the default branch through"
+```
+
+Planned rules:
+
+- An issue is complete only when its commit is on the default branch.
+- Only a human merges a batch PR. The orchestrator merges lane PRs and fix
+  PRs, and a lane merges nothing.
+- Rigor decides how a run is checked. The issue's Tier decides who builds it.
+
+The workflow, branch and state diagrams are in
+[docs/dev-loop/dev-flow-v3.md](../dev-loop/dev-flow-v3.md).
+
 ## Business rules & invariants
 
 The rules that must always hold — constraints, validations, policies. These are
