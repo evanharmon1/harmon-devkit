@@ -272,6 +272,7 @@ drops both arguments if a task definition does not forward `{{.CLI_ARGS}}`; the
 writer cannot detect that. The shipped `setup-ruleset.sh` then refuses the
 non-interactive change without `--yes`, and the row is recorded failed. A
 diverged task that writes without `--yes` would not receive the explicit target.
+The parent must route a failed fleet-approval row to the human collector.
 
 After every attempted task, including a failed task, the writer invokes
 `reconcile-probe.sh` and records the same item's new probe evidence. Only a
