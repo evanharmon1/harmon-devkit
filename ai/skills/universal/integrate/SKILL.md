@@ -505,9 +505,12 @@ This records the reservation as spent without refunding its charge or posting
 a trigger, and refuses while the reserved head remains current. Preserve the
 state: its spent history prevents another reservation for that old head. A
 failed or unreadable live head check is a blocker. Settlement is not evidence
-that a review completed. The remediation gate accepts settlement only when its
-history binds the retained reservation ID and run ID. Older settlement entries
-without those identities remain unresolved debt and require reconciliation.
+that a review completed. For a first-attempt reservation, the remediation gate
+accepts settlement only when its history binds the retained reservation ID and
+run ID. Older settlement entries without those identities remain unresolved debt
+and require reconciliation. The gate does not yet accept a settled retry
+(attempt 2) reservation, so the run's transition to a fix round is still refused
+as unreceipted debt (harmon-devkit#2238).
 For a reservation whose marker is
 false, wait 10 minutes before releasing: the reservation must
 be at least 10 minutes old by the local clock, and the scan must find no
