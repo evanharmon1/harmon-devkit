@@ -46,8 +46,8 @@
         "required": ["attempt", "requested", "effective", "source", "matched"],
         "properties": {
           "attempt": { "type": "integer", "minimum": 1 },
-          "requested": { "enum": ["low", "medium", "high", "xhigh"] },
-          "effective": { "enum": ["low", "medium", "high", "xhigh", "unknown"] },
+          "requested": { "enum": ["low", "medium", "high", "xhigh", "max", "ultra"] },
+          "effective": { "enum": ["low", "medium", "high", "xhigh", "max", "ultra", "unknown"] },
           "source": { "enum": ["banner", "unknown"] },
           "matched": { "type": "boolean" }
         }
