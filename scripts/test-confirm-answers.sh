@@ -412,6 +412,13 @@ cp "$FIX/data.yml" "$FIX/approved.yml"
 run_coupled() {
     PATH="$FIX/bin:$PATH" "$COUPLED" copy "$1" source "$FIX/dest" "$FIX/data.yml" "$2" deadbeef "$FIX/state"
 }
+expect_ok "copy checks the snapshot passed to Copier" \
+    sh -c 'sed -n "/^guarded_copy() {/,/^}/p" "$1" |
+        grep -F -- "--data-file \"\$GUARDED_SNAPSHOT_DATA\" --recorded" >/dev/null' sh "$COUPLED"
+rm -f "$FIX/args"
+expect_fail_contains "copy rejects a different recorded path with identical bytes" \
+    "recorded answers must name the destination answers file" run_coupled adopt "$FIX/recorded.yml"
+expect_fail "different recorded path never starts copier" test -e "$FIX/args"
 expect_ok "adopt copy consumes a checked data snapshot" run_coupled adopt "$FIX/dest/.copier-answers.yml"
 expect_ok "copy stub receives approved bytes after original mutation" cmp "$FIX/approved.yml" "$FIX/captured"
 expect_ok "adopt passes overwrite" grep -qxF -- '--overwrite' "$FIX/args"
@@ -424,6 +431,10 @@ cp "$FIX/approved.yml" "$FIX/data.yml"
 expect_ok "confirm new-repo fixture" run_asset --template-copier "$FIX/copier.yml" --recorded none \
     --data-file "$FIX/data.yml" --template-commit deadbeef --state-dir "$FIX/state" --confirm
 rm "$FIX/dest/.copier-answers.yml"
+rm -f "$FIX/args"
+expect_fail_contains "copy rejects recorded answers absent from destination" \
+    "destination has no recorded answers file" run_coupled adopt "$FIX/recorded.yml"
+expect_fail "absent destination answers never start copier" test -e "$FIX/args"
 expect_ok "new-repo copy consumes a checked data snapshot" run_coupled new-repo none
 expect_fail "new-repo omits overwrite" grep -qxF -- '--overwrite' "$FIX/args"
 for copy_flag in copy --trust --defaults --vcs-ref=deadbeef; do
@@ -449,6 +460,23 @@ expect_fail "refused check never runs copier" test -e "$FIX/args"
 expect_ok "restore confirmation fixture" run_asset --template-copier "$FIX/copier.yml" \
     --recorded "$FIX/recorded.yml" --data-file "$FIX/data.yml" \
     --template-commit deadbeef --state-dir "$FIX/state" --confirm
+
+# A repository attribute must not change the OID when the same CRLF data is
+# copied into the private snapshot outside that repository.
+ATTR_FIX="$TMPROOT/attributes"
+mkdir -p "$ATTR_FIX/state" "$ATTR_FIX/dest"
+chmod 700 "$ATTR_FIX/state"
+git -C "$ATTR_FIX" init -q
+printf '%s\n' 'state/*.yml text eol=lf' >"$ATTR_FIX/.gitattributes"
+awk '{ printf "%s\r\n", $0 }' "$FIX/approved.yml" >"$ATTR_FIX/state/data.yml"
+expect_ok "confirm CRLF answers under text attributes" \
+    sh -c 'cd "$1" && "$2" --template-copier "$3" --recorded none \
+        --data-file state/data.yml --template-commit deadbeef --state-dir state --confirm' \
+    sh "$ATTR_FIX" "$ASSET" "$FIX/copier.yml"
+expect_ok "copy accepts identical snapshot bytes despite path attributes" \
+    sh -c 'cd "$1" && PATH="$2:$PATH" STUB_ORIGINAL="$1/state/data.yml" \
+        "$3" copy new-repo source dest state/data.yml none deadbeef state' \
+    sh "$ATTR_FIX" "$FIX/bin" "$COUPLED"
 
 # The recorded answers are an answer source too (copier --defaults fills omitted
 # questions from them), so editing that file after approval also fails closed.

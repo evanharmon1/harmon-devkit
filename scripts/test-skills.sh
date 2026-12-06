@@ -2785,12 +2785,37 @@ expect_ok "the confirmation asset is executable (and 100755 in the index)" \
         m="$(git -C "$1" ls-files -s -- "$a" | cut -d" " -f1)"
         test -z "$m" || test "$m" = 100755' \
     sh "$repo"
+coupled_copy_recipe() {
+    python3 -c '
+import sys
+from pathlib import Path
+doc, mode = Path(sys.argv[1]).read_text(), sys.argv[2]
+if mode == "adopt":
+    first = "assets/guarded-update.sh copy adopt \"$HARMON_INIT_SOURCE\" ."
+    second = "  \"$ADOPT_STATE/adopt-data.yml\" \"$RECORDED_ANSWERS\""
+    third = "  \"$HARMON_INIT_COMMIT\" \"$ADOPT_STATE\""
+else:
+    first = "assets/guarded-update.sh copy new-repo \"$HARMON_INIT_SOURCE\" <dest>"
+    second = "  \"$NEW_REPO_STATE/new-repo-data.yml\" none"
+    third = "  \"$HARMON_INIT_COMMIT\" \"$NEW_REPO_STATE\""
+command = [first + " " + chr(92), second + " " + chr(92), third]
+blocks = doc.split("```")
+sys.exit(not any(lines[i:i + 3] == command
+                 for block in blocks[1::2]
+                 for lines in [block.splitlines()]
+                 for i in range(len(lines))))
+' "$1" "$2"
+}
 for guarded_mode in mode-update mode-adopt-existing mode-new-repo; do
     guarded_doc="$(standardize_reference "$guarded_mode.md")"
     if [ "$guarded_mode" = mode-update ]; then
-        expect_ok "$guarded_mode invokes guarded apply" grep -qF 'guarded-update.sh apply' "$guarded_doc"
+        expect_ok "$guarded_mode invokes guarded apply" \
+            python3 -c 'import sys; from pathlib import Path; blocks = Path(sys.argv[1]).read_text().split("```"); sys.exit(not any("assets/guarded-update.sh apply" in b.splitlines() for b in blocks[1::2]))' \
+            "$STANDARDIZE_REFS/mode-update-execution.md"
     else
-        expect_ok "$guarded_mode invokes coupled copy" grep -qF 'assets/guarded-update.sh copy' "$guarded_doc"
+        copy_mode=adopt
+        [ "$guarded_mode" != mode-new-repo ] || copy_mode=new-repo
+        expect_ok "$guarded_mode invokes coupled copy" coupled_copy_recipe "$guarded_doc" "$copy_mode"
     fi
     expect_ok "$guarded_mode presents the resolved answers before confirming" \
         grep -qF -- '--template-copier' "$guarded_doc"
@@ -2806,6 +2831,9 @@ for guarded_mode in mode-update mode-adopt-existing mode-new-repo; do
     expect_ok "$guarded_mode names the permission rule the user may add" \
         grep -Eq "$guarded_rule" "$guarded_doc"
 done
+expect_ok "interactive new-repo permission guidance covers the actual copier command" \
+    sh -c 'sed -n "/^Copier prompts for each asked question/,/^## 3\./p" "$1" |
+        grep -F "Bash(copier copy:*)" >/dev/null' sh "$STANDARDIZE_REFS/mode-new-repo.md"
 expect_ok "mode-adopt-existing compares a re-adopt against the stale recorded answers" \
     sh -c 'grep -qF "RECORDED_ANSWERS=.copier-answers.yml" "$1" &&
         grep -qF -- "--recorded \"\$RECORDED_ANSWERS\"" "$1"' sh \
@@ -4656,14 +4684,9 @@ expect_ok "status setup keeps CodeRabbit access removal human-visible" \
     grep -qF 'checkline unknown "CodeRabbit app access"' \
     "$repo/scripts/status.sh"
 expect_ok "new-repo production scaffolding pins the immutable verified commit" \
-    sh -c 'grep -qF -- "--trust --vcs-ref=\"\$HARMON_INIT_COMMIT\"" "$1" &&
-        grep -qF -- "\"\$HARMON_INIT_COMMIT\"" "$1" &&
-        grep -qF -- "--vcs-ref=\"\$copy_commit\"" "$2"' sh \
-    "$STANDARDIZE_REFS/mode-new-repo.md" "$STANDARDIZE_ASSETS/guarded-update.sh"
+    coupled_copy_recipe "$STANDARDIZE_REFS/mode-new-repo.md" new-repo
 expect_ok "adopt production scaffolding pins the immutable verified commit" \
-    sh -c 'grep -qF -- "\"\$HARMON_INIT_COMMIT\"" "$1" &&
-        grep -qF -- "--vcs-ref=\"\$copy_commit\"" "$2"' sh \
-    "$STANDARDIZE_REFS/mode-adopt-existing.md" "$STANDARDIZE_ASSETS/guarded-update.sh"
+    coupled_copy_recipe "$STANDARDIZE_REFS/mode-adopt-existing.md" adopt
 expect_fail "production copy commands do not reuse the mutable release tag" \
     grep -RF -- '--vcs-ref="$HARMON_INIT_REF"' \
     "$STANDARDIZE_SKILL" \

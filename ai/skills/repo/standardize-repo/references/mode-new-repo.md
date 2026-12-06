@@ -80,10 +80,12 @@ Copier prompts for each asked question. Answer them; everything else falls back
 to the hidden defaults. **Those prompts are the confirmation checkpoint in this
 form** — the user sees and answers every asked question before any `_tasks` run,
 so no separate presentation is owed. What is still owed is the permission note
-below: `copier copy --trust` may be denied by Claude Code auto-mode's
-classifier, and the prompts are where the user approves the single run — or,
-deliberately, adds a `Bash(assets/guarded-update.sh copy:*)` rule, a standing prefix-wide grant
-that also covers every later trusted copy. Agents never self-grant permissions.
+below: the interactive `copier copy` may be denied by Claude Code auto-mode's
+classifier. The user may approve that single command or deliberately add a
+`Bash(copier copy:*)` rule. The non-interactive form instead runs
+`assets/guarded-update.sh copy`, which needs its own single-command approval or
+a `Bash(assets/guarded-update.sh copy:*)` rule. Each rule is a standing grant
+for later matching commands. Agents never self-grant permissions.
 
 ## 3. Generate — non-interactive form
 

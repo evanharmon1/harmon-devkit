@@ -1161,6 +1161,12 @@ fx_snapshot_invocations() {
     [ "$preview_path" != "$apply_path" ] && [ ! -e "$preview_path" ] && [ ! -e "$apply_path" ]
 }
 expect_ok "preview and apply use separate cleaned snapshots" fx_snapshot_invocations
+for fx_step in preview apply; do
+    expect_ok "$fx_step checks the snapshot passed to Copier" \
+        sh -c 'sed -n "/^guarded_update_$2() {/,/^}/p" "$1" |
+            awk '\''/confirm-answers.sh --check/ { getline; if ($0 ~ /--data-file "\$GUARDED_SNAPSHOT_DATA"/) found=1 } END { exit !found }'\''' \
+        sh "$GUARDED_UPDATE" "$fx_step"
+done
 : >"$FX_CASE.copier-log"
 # Back to the prepared tree, so every binding holds and only the phase refuses.
 git -C "$FX_CASE" reset -q --hard

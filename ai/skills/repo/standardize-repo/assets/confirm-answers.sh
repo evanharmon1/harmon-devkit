@@ -284,7 +284,7 @@ recorded_answers_oid() {
     if [ "$recorded" = none ]; then
         printf 'none'
     else
-        git hash-object "$recorded"
+        git hash-object --no-filters "$recorded"
     fi
 }
 
@@ -314,7 +314,7 @@ if [ "$mode" = check ]; then
     marker_data_oid="$(awk '$1 == "data-file-oid" { print $2 }' "$marker")"
     marker_recorded_oid="$(awk '$1 == "recorded-oid" { print $2 }' "$marker")"
     marker_commit="$(awk '$1 == "template-commit" { print $2 }' "$marker")"
-    current_oid="$(git hash-object "$data_file")"
+    current_oid="$(git hash-object --no-filters "$data_file")"
     current_recorded_oid="$(recorded_answers_oid)"
     [ -n "$marker_data_oid" ] || not_confirmed "marker records no data-file OID"
     [ "$marker_data_oid" = "$current_oid" ] ||
@@ -500,7 +500,7 @@ write_choices_snapshot() {
 write_choices_snapshot "$template_copier" "$work/active-questions" \
     "$work/choices.tsv" || exit 2
 current_choices_oid="$(git hash-object "$work/choices.tsv")"
-current_data_oid="$(git hash-object "$data_file")"
+current_data_oid="$(git hash-object --no-filters "$data_file")"
 # --confirm binds the WHOLE data file, so every key in it must be on the
 # table: a data-file answer outside the active set would otherwise be approved
 # unseen. Report such keys as UNREVIEWED and refuse to confirm while any exist
