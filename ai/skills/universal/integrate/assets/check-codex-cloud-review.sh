@@ -461,6 +461,18 @@ checker_write_state() {
     write_state "$1" "$2" || die "cannot write state file: $1"
 }
 
+visible_trigger_floor() {
+    local floor_repo=$1 floor_pr=$2 carried_floor=$3 actor_id comments
+    actor_id=$(run_gh api user | jq -er '.id') || die "cannot read authenticated actor id"
+    valid_uint "$actor_id" || die "invalid authenticated actor id"
+    comments=$(run_gh api --paginate --slurp "repos/$floor_repo/issues/$floor_pr/comments?per_page=100") ||
+        die "cannot read existing triggers"
+    reservation_trigger_candidates '1970-01-01T00:00:00Z' <<<"$comments" |
+        jq -er --argjson actor "$actor_id" --argjson carried "$carried_floor" \
+            '[.[] | select(.user.id == $actor) | .id] + [($carried // 0)] | max' ||
+        die "cannot classify existing triggers"
+}
+
 valid_time() {
     grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$' <<<"$1"
 }
@@ -2554,8 +2566,6 @@ reserve)
     superseded_reservations='[]'
     spent_reservations='[]'
     trigger_floor=null
-    old_trigger_comment_id=null
-    old_previous_head_trigger_comment_id=null
     previous_head_trigger_comment_id=null
     replaced_trigger_comment_id=
     carried_first_trigger_comment_id=
@@ -2566,9 +2576,7 @@ reserve)
         old_head=$(jq -r '.head' "$state_file")
         old_attempt=$(jq -r '.attempt' "$state_file")
         old_phase=$(jq -r '.phase' "$state_file")
-        old_trigger_comment_id=$(jq -r '.trigger_comment_id // null' "$state_file")
         previous_head_trigger_comment_id=$(jq -r '.previous_head_trigger_comment_id // null' "$state_file")
-        old_previous_head_trigger_comment_id=$previous_head_trigger_comment_id
         if [ "$old_head" != "$head" ]; then
             previous_head_trigger_comment_id=$(jq -r '.trigger_comment_id // .previous_trigger_comment_id // .previous_head_trigger_comment_id // null' "$state_file")
         fi
@@ -2709,6 +2717,7 @@ reserve)
             [ "$attempt" = "1" ] ||
                 die "a new head must begin at attempt 1"
         fi
+        trigger_floor=$(visible_trigger_floor "$repo" "$pr" "$trigger_floor") || exit 2
     elif [ "$attempt" != "1" ]; then
         die "attempt 2 requires an attached attempt-1 state"
     fi
@@ -3064,16 +3073,6 @@ reserve)
     else
         payload_previous_trigger_comment_id=null
     fi
-    # Every known prior trigger is an exclusive adoption boundary, including
-    # one attached on a different head or before floors were introduced.
-    for prior_trigger in "$previous_head_trigger_comment_id" "$old_previous_head_trigger_comment_id" \
-        "$old_trigger_comment_id" "${replaced_trigger_comment_id:-null}"; do
-        [ "$prior_trigger" != null ] || continue
-        valid_uint "$prior_trigger" || die "invalid prior trigger id"
-        if [ "$trigger_floor" = null ] || [ "$prior_trigger" -gt "$trigger_floor" ]; then
-            trigger_floor=$prior_trigger
-        fi
-    done
 
     # Greptile, P1 (confirmed): the sidecar used to be written here, BEFORE the
     # reservation state. A failed `write_state` then left spend recorded for a
@@ -3185,14 +3184,11 @@ settle-reservation)
     live_head=$(provider_head "$state_pr" "$state_repo") || provider_status=$?
     [ "$provider_status" -eq 0 ] && valid_sha "$live_head" || die "cannot confirm an open PR head"
     [ "$live_head" != "$state_head" ] || die "the reserved head is still current"
-    actor_id=$(run_gh api user --jq .id) || die "cannot read authenticated actor id"
-    valid_uint "$actor_id" || die "invalid authenticated actor id"
-    comments=$(run_gh api --paginate --slurp "repos/$state_repo/issues/$state_pr/comments") || die "cannot read existing triggers"
     # A floor excludes visible old triggers only; a delayed old POST or delayed
     # comment visibility can still put an old trigger above this floor.
-    trigger_floor=$(reservation_trigger_candidates '1970-01-01T00:00:00Z' <<<"$comments" |
-        jq -er --argjson actor "$actor_id" '[.[] | select(.user.id == $actor) | .id] | max // 0') ||
-        die "cannot classify existing triggers"
+    carried_floor=$(jq -er 'if .trigger_floor == null then "null" else .trigger_floor | select(type == "number" and . >= 0 and floor == .) end' "$state_file") ||
+        die "reservation has an invalid trigger floor"
+    trigger_floor=$(visible_trigger_floor "$state_repo" "$state_pr" "$carried_floor") || exit 2
     payload=$(jq --arg reason "$note" --arg at "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" --argjson floor "$trigger_floor" '
         .spent_reservations = ((.spent_reservations // []) +
           [{head:.head, attempt:.attempt, reserved_at:.reserved_at, settled_at:$at, reason:$reason}]) |

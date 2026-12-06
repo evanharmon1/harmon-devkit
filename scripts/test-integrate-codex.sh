@@ -661,6 +661,7 @@ fail() {
 real_timeout_bin="$(command -v timeout 2>/dev/null || true)"
 real_gtimeout_bin="$(command -v gtimeout 2>/dev/null || true)"
 real_mkdir_bin="$(command -v mkdir 2>/dev/null || true)"
+real_mktemp_bin="$(command -v mktemp)"
 
 # Watchdog for run_check/run_reap below (not a budget assertion — see those
 # functions). Resolved the same way the helper itself resolves it, since the
@@ -798,6 +799,10 @@ fi
 [ "${1:-}" = api ] || exit 90
 shift
 if [ "${1:-}" = user ] && [ "${2:-}" = --jq ] && [ "${3:-}" = .id ]; then
+    if [ -f "$GH_FIXTURES/bad-actor-id" ]; then
+        printf '%s\n' 'not-an-id'
+        exit 0
+    fi
     echo 37220977
     exit 0
 fi
@@ -860,7 +865,20 @@ if [ -f "$GH_FIXTURES/slow-endpoint" ] &&
 fi
 
 case "$endpoint" in
-user) echo 37220977; exit 0 ;;
+user)
+    if [[ " $* " == *" --jq .id "* ]]; then
+        if [ -f "$GH_FIXTURES/bad-actor-id" ]; then
+            printf '%s\n' 'not-an-id'
+        else
+            printf '%s\n' 37220977
+        fi
+    elif [ -f "$GH_FIXTURES/bad-actor-id" ]; then
+        printf '%s\n' '{"id":"not-an-id"}'
+    else
+        printf '%s\n' '{"id":37220977}'
+    fi
+    exit 0
+    ;;
 users/*) file=actor.json ;;
 */reactions?per_page=100)
     reaction_id="${endpoint%/reactions?per_page=100}"
@@ -2863,12 +2881,18 @@ set -e
     fail "head-change reservation overwrote unresolved state"
 
 echo "==> retry preserves a pre-existing short timeout"
+write_defaults
+rm -f "$state" "${state%.json}.spend.json"
+"$helper" reserve --state "$state" --repo example/repo --pr 493 --head "$head_sha" --attempt 1 >/dev/null
+jq -e '.trigger_floor == null' "$state" >/dev/null || fail 'first reservation unexpectedly acquired a floor'
 new_cycle
 jq '.requested_at = "2026-01-01T00:00:00Z"' "$state" >"${state}.next"
 mv "${state}.next" "$state"
+jq '[[.]]' "${fixtures}/trigger.json" >"${fixtures}/comments.pages.json"
 "$helper" reserve --state "$state" --repo example/repo --pr 493 --head "$head_sha" --attempt 2 >/dev/null || fail 'retry with trigger floor failed'
 jq -e --argjson id "$trigger_id" '.trigger_floor == $id and .previous_trigger_comment_id == $id' "$state" >/dev/null || fail 'retry did not advance the trigger floor'
 new_cycle
+jq '[[.]]' "${fixtures}/trigger.json" >"${fixtures}/comments.pages.json"
 printf '%s\n' "$new_live_head" >"${fixtures}/head"
 "$helper" reserve --state "$state" --repo example/repo --pr 493 --head "$new_live_head" --attempt 1 >/dev/null || fail 'new-head reservation without settlement failed'
 jq -e --argjson id "$trigger_id" '.trigger_floor == $id and .previous_head_trigger_comment_id == $id' "$state" >/dev/null || fail 'new head omitted its prior trigger floor'
@@ -2987,24 +3011,48 @@ fi
 grep -Fq 'settled reservation has no valid trigger floor' "${test_tmp}/spent-no-floor.out" || fail 'spent floor refusal gave wrong reason'
 cmp "$state" "${test_tmp}/spent-no-floor.json" || fail 'spent floor refusal changed state'
 cp "${test_tmp}/spent-with-floor.json" "$state"
+for floor_read_failure in comments actor; do
+    cp "$state" "${test_tmp}/reserve-floor-before.json"
+    if [ "$floor_read_failure" = comments ]; then
+        printf '%s\n' 'issues/493/comments' >"${fixtures}/fail-endpoint"
+        floor_error='cannot read existing triggers'
+    else
+        : >"${fixtures}/bad-actor-id"
+        floor_error='invalid authenticated actor id'
+    fi
+    floor_read_rc=0
+    "$helper" reserve --state "$state" --repo example/repo --pr 493 --head "$new_live_head" --attempt 1 >"${test_tmp}/reserve-floor-failure.out" 2>&1 || floor_read_rc=$?
+    rm -f "${fixtures}/fail-endpoint" "${fixtures}/bad-actor-id"
+    [ "$floor_read_rc" -eq 2 ] || fail "reserve $floor_read_failure read returned $floor_read_rc"
+    grep -Fq "$floor_error" "${test_tmp}/reserve-floor-failure.out" || fail "reserve $floor_read_failure refusal lacks diagnostic"
+    cmp "$state" "${test_tmp}/reserve-floor-before.json" || fail "reserve $floor_read_failure failure changed state"
+done
+printf '%s\n' '[[]]' >"${fixtures}/comments.pages.json"
 "$helper" reserve --state "$state" --repo example/repo --pr 493 --head "$new_live_head" --attempt 1 >/dev/null || fail 'replacement after settlement failed'
 jq -e '.trigger_floor == 123' "$state" >/dev/null || fail 'replacement lost trigger floor'
 printf '%s\n' '[[]]' >"${fixtures}/comments.pages.json"
 echo "==> a later head excludes the replacement's attached trigger"
 broker_state="$(git rev-parse --git-path integrate-codex/example/repo/493.json)"
 mkdir -p "$(dirname "$broker_state")"
-jq '.phase = "attached" | .trigger_comment_id = 200 | .previous_head_trigger_comment_id = 300 |
+jq '.phase = "attached" | .trigger_comment_id = 200 |
     .requested_at = "2026-01-01T00:00:00Z"' "$state" >"$broker_state"
 later_head="$(printf '%040d' 7)"
 printf '%s\n' "$later_head" >"${fixtures}/head"
+jq --argjson actor "$trusted_trigger_actor_id" '[[. | .user.id = $actor | .id = 301 | .created_at = "2026-01-01T00:00:00Z"]]' "${fixtures}/trigger.json" >"${fixtures}/comments.pages.json"
 "$helper" reserve --state "$broker_state" --repo example/repo --pr 493 --head "$later_head" --attempt 1 >/dev/null || fail 'later-head reservation failed'
-jq --argjson actor "$trusted_trigger_actor_id" '[[. | .user.id = $actor | .id = 200]]' "${fixtures}/trigger.json" >"${fixtures}/comments.pages.json"
 : >"${fixtures}/post-attempts"
 if "$fixture_asset_dir/gh-write-broker.sh" trigger --repo example/repo --pr 493 >"${test_tmp}/later-floor.out" 2>&1; then
     fail 'later head adopted the earlier trigger'
 fi
 [ -s "${fixtures}/post-attempts" ] || fail 'later head did not attempt a fresh trigger'
-jq -e '.trigger_floor == 300 and .previous_head_trigger_comment_id == 200' "$broker_state" >/dev/null || fail 'later head retained a stale floor'
+jq -e '.trigger_floor == 301 and .previous_head_trigger_comment_id == 200' "$broker_state" >/dev/null || fail 'later head retained a stale floor'
+jq '.id = 302 | .created_at = "2026-01-01T00:00:01Z"' "${fixtures}/trigger.json" >"${fixtures}/trigger.next"
+mv "${fixtures}/trigger.next" "${fixtures}/trigger.json"
+jq --argjson actor "$trusted_trigger_actor_id" '[[. | .user.id = $actor | .id = 301, (. | .id = 302)]]' "${fixtures}/trigger.json" >"${fixtures}/comments.pages.json"
+printf '%s\n' "$later_head" >"${fixtures}/resolved-head"
+"$fixture_asset_dir/gh-write-broker.sh" trigger --repo example/repo --pr 493 >"${test_tmp}/later-adopt.out" 2>&1 || fail "later trigger was not adopted: $(cat "${test_tmp}/later-adopt.out")"
+jq -e '.phase == "attached" and .trigger_comment_id == 302' "$broker_state" >/dev/null || fail 'replacement did not attach the post-reserve trigger'
+printf '%s\n' "$head_sha" >"${fixtures}/resolved-head"
 rm -f "$broker_state" "${broker_state%.json}.spend.json"
 printf '%s\n' '[[]]' >"${fixtures}/comments.pages.json"
 jq '.phase = "attached"' "$state" >"${state}.next"
@@ -3319,24 +3367,51 @@ bsd_mode=$(
 )
 written_mode=$(portable_mode "${test_tmp}/mode-state.json")
 [ "$written_mode" = 600 ] || fail 'state writer did not restrict a loose temporary file'
-echo "==> checker state-write failures retain their diagnostic and exit status"
-readonly_state_dir="${test_tmp}/readonly-state"
-mkdir "$readonly_state_dir"
-chmod 500 "$readonly_state_dir"
-checker_write_rc=0
-(
-    . "$fixture_asset_dir/gh-write-broker.sh"
-    die() {
-        printf 'codex-cloud-review: %s\n' "$*" >&2
-        exit 2
-    }
-    eval "$(sed -n '/^checker_write_state() {/,/^}/p' "$helper")"
-    checker_write_state "${readonly_state_dir}/state.json" '{}'
-) >"${test_tmp}/checker-write.out" 2>&1 || checker_write_rc=$?
-chmod 700 "$readonly_state_dir"
-[ "$checker_write_rc" -eq 2 ] || fail "checker write failure returned $checker_write_rc instead of 2"
-grep -Fq "cannot write state file: ${readonly_state_dir}/state.json" "${test_tmp}/checker-write.out" ||
-    fail 'checker write failure omitted the state path'
+if [ "$(id -u)" -ne 0 ]; then
+    echo "==> checker commands report state-write failures from a read-only directory"
+    readonly_state_dir="${test_tmp}/readonly-state"
+    mkdir "$readonly_state_dir"
+    readonly_state="${readonly_state_dir}/state.json"
+    printf '%s\n' '#!/usr/bin/env bash' \
+        'case "${1:-}" in "${TEST_RO_DIR:-/nonexistent}"/state.json.tmp.*) chmod 500 "$TEST_RO_DIR"; : >"$GH_FIXTURES/readonly-write-hit" ;; esac' \
+        'exec "$TEST_REAL_MKTEMP" "$@"' >"${bin_dir}/mktemp"
+    chmod +x "${bin_dir}/mktemp"
+    export TEST_REAL_MKTEMP="$real_mktemp_bin"
+    for write_case in settle-reservation reserve release; do
+        new_cycle
+        case "$write_case" in
+        settle-reservation)
+            jq '.phase="reserved" | .trigger_comment_id=null | .requested_at=null | .post_intent=true' "$state" >"$readonly_state"
+            printf '%s\n' "$new_live_head" >"${fixtures}/head"
+            write_args=(settle-reservation --state "$readonly_state" --note 'write test')
+            ;;
+        reserve)
+            cp "$state" "$readonly_state"
+            printf '%s\n' "$new_live_head" >"${fixtures}/head"
+            write_args=(reserve --state "$readonly_state" --repo example/repo --pr 493 --head "$new_live_head" --attempt 1)
+            ;;
+        release)
+            jq '.phase="reserved" | .trigger_comment_id=null | .requested_at=null | .post_intent=false | .reserved_at="2026-01-01T00:00:00Z"' "$state" >"$readonly_state"
+            write_args=(release --state "$readonly_state" --note 'write test' --now '2030-01-01T00:00:00Z')
+            ;;
+        esac
+        cp "$readonly_state" "${test_tmp}/readonly-before.json"
+        rm -f "${fixtures}/readonly-write-hit"
+        checker_write_rc=0
+        TEST_RO_DIR="$readonly_state_dir" TEST_REAL_MKTEMP="$real_mktemp_bin" "$helper" "${write_args[@]}" >"${test_tmp}/checker-write.out" 2>&1 || checker_write_rc=$?
+        chmod 700 "$readonly_state_dir"
+        rm -rf "${readonly_state}.lock"
+        [ -f "${fixtures}/readonly-write-hit" ] || fail "$write_case did not reach the state write"
+        [ "$checker_write_rc" -eq 2 ] || fail "$write_case write failure returned $checker_write_rc instead of 2"
+        grep -Fq 'cannot write' "${test_tmp}/checker-write.out" && grep -Fq "$readonly_state" "${test_tmp}/checker-write.out" ||
+            fail "$write_case write failure omitted the state path"
+        cmp "$readonly_state" "${test_tmp}/readonly-before.json" || fail "$write_case write failure changed state"
+    done
+    rm -f "${bin_dir}/mktemp"
+    unset TEST_REAL_MKTEMP
+else
+    echo "==> skip read-only state-write tests as root"
+fi
 if (
     . "$fixture_asset_dir/gh-write-broker.sh"
     mv() { return 1; } # shell-robustness: ok — inject a rename failure
