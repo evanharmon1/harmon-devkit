@@ -124,6 +124,8 @@ def verify(args, script):
         return 3
     if operation not in ('create', 'new', 'edit'):
         raise ValueError('unclassified gh issue operation ' + operation)
+    if os.environ.get('GH_HOST') == '':
+        raise ValueError('GH_HOST must not be empty')
     if operation == 'new':
         operation = 'create'
     values, labels, positional = global_values, [], []

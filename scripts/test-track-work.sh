@@ -3445,6 +3445,11 @@ PY_RECEIPT
 )" || fail "receipt key must hash canonical draft"
 [ "$(run_receipt -- "${receipt_create[@]}")" = 0 ] || fail "matching comma-joined labels must pass"
 [ "$(run_receipt -- "${receipt_create[@]}")" = 0 ] || fail "receipt must remain reusable"
+receipt_empty_rc=0
+GH_REPO="" GH_HOST="" "$receipt_verifier" --repo-root "$metadata_repo" -- "${receipt_create[@]}" \
+    >"$tmp/receipt.out" 2>&1 || receipt_empty_rc=$?
+[ "$receipt_empty_rc" = 2 ] || fail "empty GH_HOST must be refused"
+grep -qF 'GH_HOST must not be empty' "$tmp/receipt.out" || fail "empty GH_HOST refusal must name the cause"
 
 echo "==> receipts: guarded fleet provisioning yields writable report bodies"
 fleet_epic="$tmp/fleet-epic.md"
