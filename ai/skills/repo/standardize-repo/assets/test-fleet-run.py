@@ -8,6 +8,7 @@ import os
 import re
 import shlex
 import shutil
+import socket
 from pathlib import Path
 import subprocess
 import sys
@@ -72,7 +73,7 @@ class FleetRunTest(unittest.TestCase):
         fake = self.bin / 'gh'
         fake.write_text('''#!/usr/bin/env python3
 import json, os, sys
-from urllib.request import urlopen
+from urllib.request import build_opener, ProxyHandler
 from pathlib import Path
 p=Path(os.environ['FAKE_STORE']); s=json.loads(p.read_text()); a=sys.argv[1:]
 with open(os.environ['FAKE_LOG'], 'a') as f: f.write(json.dumps(a)+'\\n')
@@ -88,7 +89,7 @@ if a[:2] in (['issue','create'], ['issue','edit']):
  p.write_text(json.dumps(s)); print('https://github.com/'+(repo.title() if s.get('canonical_case') else repo)+'/issues/'+str(n)); sys.exit(0)
 method=value('--method'); endpoint=next(x for x in a if x.startswith('repos/') or x == 'user')
 if endpoint == os.environ.get('FAKE_REDIRECT_ENDPOINT'):
- print(urlopen(os.environ['FAKE_REDIRECT_URL'], timeout=5).read().decode()); sys.exit(0)
+ print(build_opener(ProxyHandler({})).open(os.environ['FAKE_REDIRECT_URL'], timeout=5).read().decode()); sys.exit(0)
 if endpoint == 'user': print(json.dumps(dict(id=s.get('actor',1)))); sys.exit(0)
 parts=endpoint.split('/'); repo='/'.join(parts[1:3]); tail='/'.join(parts[3:]).split('?')[0]
 if repo in s.get('unavailable_repos',[]):
@@ -353,12 +354,16 @@ if name=='triage-apply.sh':
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            with unittest.mock.patch.dict(os.environ, {
-                'FAKE_REDIRECT_ENDPOINT': 'repos/fleet/home/issues/10',
-                'FAKE_REDIRECT_URL': f'http://127.0.0.1:{server.server_port}/original',
-            }):
-                with self.assertRaisesRegex(ValueError, 'saved issue transferred from fleet/home'):
-                    self.run.status(self.plan(), self.root / 'output', self.skills)
+            with socket.socket() as closed_proxy:
+                closed_proxy.bind(('127.0.0.1', 0))
+                with unittest.mock.patch.dict(os.environ, {
+                    'FAKE_REDIRECT_ENDPOINT': 'repos/fleet/home/issues/10',
+                    'FAKE_REDIRECT_URL': f'http://127.0.0.1:{server.server_port}/original',
+                    'http_proxy': f'http://127.0.0.1:{closed_proxy.getsockname()[1]}',
+                    'no_proxy': '',
+                }):
+                    with self.assertRaisesRegex(ValueError, 'saved issue transferred from fleet/home'):
+                        self.run.status(self.plan(), self.root / 'output', self.skills)
             self.assertEqual(requests, ['/original', '/transferred'])
         finally:
             server.shutdown()

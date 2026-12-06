@@ -124,8 +124,6 @@ def verify(args, script):
         return 3
     if operation not in ('create', 'new', 'edit'):
         raise ValueError('unclassified gh issue operation ' + operation)
-    if os.environ.get('GH_HOST') == '':
-        raise ValueError('GH_HOST must not be empty')
     if operation == 'new':
         operation = 'create'
     values, labels, positional = global_values, [], []
@@ -168,6 +166,8 @@ def verify(args, script):
         if not field_flags:
             raise ValueError('field-less edit opens the interactive field picker')
         return 3
+    if os.environ.get('GH_HOST') == '':
+        raise ValueError('GH_HOST must not be empty')
     if '--body' in values and '--body-file' in values:
         raise ValueError('choose --body or --body-file')
     if operation == 'create' and positional:
