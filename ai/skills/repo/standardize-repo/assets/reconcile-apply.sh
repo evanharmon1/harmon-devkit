@@ -31,6 +31,14 @@ require = report.require
 TIMEOUT = 300
 
 
+class Interrupted(Exception):
+    pass
+
+
+def interrupted(signum, _frame):
+    raise Interrupted(f'interrupted by {signal.Signals(signum).name}')
+
+
 def read_json(path):
     return json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=decisions.unique_object)
 
@@ -79,10 +87,20 @@ def bounded(args, checkout, environment):
                                errors='replace', start_new_session=True)
     try:
         stdout, stderr = process.communicate(timeout=TIMEOUT)
-    except subprocess.TimeoutExpired:
-        os.killpg(process.pid, signal.SIGKILL)
-        process.communicate()
-        raise TimeoutError(f'timeout after {TIMEOUT:g}s') from None
+    except BaseException as error:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        try:
+            process.communicate(timeout=1)
+        except subprocess.TimeoutExpired:
+            process.stdout.close()
+            process.stderr.close()
+            process.wait(timeout=1)
+        if isinstance(error, subprocess.TimeoutExpired):
+            raise TimeoutError(f'timeout after {TIMEOUT:g}s') from None
+        raise
     return subprocess.CompletedProcess(args, process.returncode, stdout, stderr)
 
 
@@ -154,15 +172,18 @@ def reconcile(row, checkout, context, approval, gh):
     try:
         release_checkout(row, checkout, context, gh)
         entries = catalog(checkout)
-        taskfile = next((checkout / name for name in ('Taskfile.yml', 'Taskfile.yaml', 'taskfile.yml',
-                         'taskfile.yaml', 'Taskfile.dist.yml', 'Taskfile.dist.yaml',
-                         'taskfile.dist.yml', 'taskfile.dist.yaml') if (checkout / name).is_file()), None)
-        require(taskfile is not None, 'target has no Taskfile')
     except (report.ReportError, OSError, ValueError, KeyError, TypeError) as error:
         for item in row.get('reconcile', []):
             if not item['action'].startswith('applied:'):
                 item['action'] = f'pending: {error}'
         return False
+    taskfile = next((checkout / name for name in ('Taskfile.yml', 'Taskfile.yaml', 'taskfile.yml',
+                     'taskfile.yaml', 'Taskfile.dist.yml', 'Taskfile.dist.yaml',
+                     'taskfile.dist.yml', 'taskfile.dist.yaml') if (checkout / name).is_file()), None)
+    if taskfile is None:
+        row.setdefault('reconcile', []).append(dict(item='audit:github:status',
+            probe='fail: target has no Taskfile', action='failed', **{'class': 'observation'}))
+        return True
     failed = False
     environment = os.environ | {'GH_REPO': row['repository'], 'GH_HOST': 'github.com'}
     # Only the credentials and execution context needed by a fleet-approved
@@ -198,21 +219,32 @@ def reconcile(row, checkout, context, approval, gh):
             task = entry['write_task'].split(' ')[1]
             fleet_approval = item['class'] == 'agent-apply-with-fleet-approval'
             task_env = approval_env if fleet_approval else environment
+            task_key = (task, item['class'])
             try:
                 observed = observe(checkout, item['item'], task_env)
                 require(observed.get('class') == item['class'], 'pre-write re-probe class changed')
-                item['probe'] = observed['probe']
-                if item['probe'].startswith('pass:'):
-                    if not item['action'].startswith('applied:'):
+                probe = observed['probe']
+                if probe.startswith('pass:'):
+                    item['probe'] = probe
+                    if task_key in write_exits:
+                        write_exit = write_exits[task_key]
+                        applied = write_exit == 0
+                        item['action'] = f'{"applied" if applied else "failed"}: {entry["write_task"]}; exit {write_exit}; re-probed'
+                        if fleet_approval:
+                            item['action'] += f'; approval: {evidence}'
+                        failed |= not applied
+                    elif not item['action'].startswith('applied:'):
                         item['action'] = 'none'
                     continue
-                require(item['probe'].startswith('fail:'), 'pre-write re-probe did not prove failure')
+                require(probe.startswith('fail:'), f'pre-write re-probe did not prove failure: {probe}')
+                item['probe'] = probe
+            except Interrupted as error:
+                item['action'] = f'failed: pre-write re-probe: {error}'
+                raise
             except (report.ReportError, OSError, ValueError, KeyError, TypeError, TimeoutError) as error:
-                item['probe'] = f'unknown: {error}'
                 item['action'] = f'failed: pre-write re-probe unavailable: {error}'
                 failed = True
                 continue
-            task_key = (task, item['class'])
             if task_key not in write_exits:
                 try:
                     args = ['task', '--taskfile', str(taskfile), '--exit-code', task]
@@ -220,6 +252,11 @@ def reconcile(row, checkout, context, approval, gh):
                         args += ['--', '--repo', row['repository'], '--yes']
                     result = bounded(args, checkout, task_env)
                     write_exits[task_key] = result.returncode
+                except Interrupted as error:
+                    item['action'] = f'failed: {entry["write_task"]}; {error}'
+                    if fleet_approval:
+                        item['action'] += f'; approval: {evidence}'
+                    raise
                 except TimeoutError as error:
                     write_exits[task_key] = str(error)
                 except OSError:
@@ -232,6 +269,11 @@ def reconcile(row, checkout, context, approval, gh):
                 item['probe'] = observed['probe']
                 applied = write_exit == 0 and item['probe'].startswith('pass:')
                 item['action'] = f'{"applied" if applied else "failed"}: {entry["write_task"]}; exit {write_exit}; re-probed'
+            except Interrupted as error:
+                item['action'] = f'failed: {entry["write_task"]}; exit {write_exit}; re-probe: {error}'
+                if fleet_approval:
+                    item['action'] += f'; approval: {evidence}'
+                raise
             except (report.ReportError, OSError, ValueError, KeyError, TypeError, TimeoutError) as error:
                 applied = False
                 item['probe'] = f'unknown: {error}'
@@ -240,7 +282,7 @@ def reconcile(row, checkout, context, approval, gh):
                 item['action'] += f'; approval: {evidence}'
             failed |= not applied
     try:
-        audit = bounded(['task', '--taskfile', str(taskfile), '--silent', '--exit-code',
+        audit = bounded(['task', '--taskfile', str(taskfile), '--color=false', '--silent', '--exit-code',
                          '--output=interleaved', 'audit:github', '--', '--issue'], checkout, environment)
         status = audit.returncode
         lines = audit.stdout.splitlines()
@@ -258,6 +300,10 @@ def reconcile(row, checkout, context, approval, gh):
         except ValueError:
             drift = False
         published = status == 0 or (status == 1 and drift and 'Traceback (most recent call last):' not in audit.stderr)
+    except Interrupted as error:
+        row.setdefault('reconcile', []).append(dict(item='audit:github:status', probe=f'unknown: {error}',
+                                                    action=f'failed: {error}', **{'class': 'observation'}))
+        raise
     except TimeoutError as error:
         status = str(error)
         published = False
@@ -280,6 +326,8 @@ def main():
     parser.add_argument('--output', required=True, type=Path)
     parser.add_argument('--timeout', type=float, default=300, help='per task or probe timeout in seconds')
     args = parser.parse_args()
+    signal.signal(signal.SIGINT, interrupted)
+    signal.signal(signal.SIGTERM, interrupted)
     try:
         data = report.validate(read_json(args.input))
         context = parent_context(args.parent_run, args.run_id, data)
@@ -303,6 +351,12 @@ def main():
             row['reconcile'] = [r for r in row.get('reconcile', []) if r['item'] != 'audit:github:status']
             try:
                 failed |= reconcile(row, Path(context['checkouts'][row['repository']]), context, approval, gh)
+            except Interrupted as error:
+                if not any(item['item'] == 'audit:github:status' for item in row['reconcile']):
+                    row['reconcile'].append(dict(item='audit:github:status', probe=f'not run: {error}',
+                                                 action='pending', **{'class': 'observation'}))
+                save(args.output, data)
+                return 1
             except Exception as error:
                 reason = f'{type(error).__name__}: {error}'
                 if not row['reconcile']:

@@ -9,9 +9,11 @@ import json
 import os
 from pathlib import Path
 import resource
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 ASSETS = Path(sys.argv.pop(1))
@@ -59,7 +61,7 @@ else:
 print(json.dumps(value))
 '''
 
-AUDIT = r'''import json, os, sys, time
+AUDIT = r'''import json, os, subprocess, sys, time
 from pathlib import Path
 root = Path(os.environ['HOME'])
 repo = Path.cwd().name
@@ -68,7 +70,14 @@ state = json.loads(statefile.read_text())
 with (root/'events').open('a') as log:
     log.write(repo+' '+sys.argv[1]+'\n')
 phase = 'status' if '--issue' in sys.argv else sys.argv[1]
-if state.get('sleep') == phase or (state.get('sleep') == 'post-probe' and phase == 'audit'
+if phase == 'apply' and state.get('spawn_child'):
+    child = subprocess.Popen([sys.executable, '-c',
+        'import pathlib,sys,time; time.sleep(float(sys.argv[2])); pathlib.Path(sys.argv[1]).touch()',
+        str(root/(repo+'-child-finished')), '12' if state.get('escape') else '3'],
+        start_new_session=state.get('escape', False))
+    (root/(repo+'-child-pid')).write_text(str(child.pid))
+if state.get('sleep') == phase or (state.get('sleep') == 'second-apply' and phase == 'apply'
+                                  and state.get('first', False)) or (state.get('sleep') == 'post-probe' and phase == 'audit'
                                   and state.get('result') == 'pass'):
     time.sleep(10)
 if state.get('binary_output') == ('status' if '--issue' in sys.argv else sys.argv[1]):
@@ -87,7 +96,10 @@ if sys.argv[1] == 'apply':
     if state.get('reject_arguments') and args:
         sys.exit(2)
     if not state.get('contradict'):
-        state['result'] = 'pass'
+        if state.get('first_only'):
+            state['first'] = 'pass'
+        else:
+            state['result'] = 'pass'
         statefile.write_text(json.dumps(state))
     sys.exit(state.get('write_exit', 0))
 if '--issue' in sys.argv:
@@ -320,7 +332,7 @@ tasks:
                         [name+' '+event for event in ('audit', 'apply', 'audit', 'audit', 'audit', 'audit')])
                     for item, entry in zip(row['reconcile'], entries):
                         prefix = 'applied' if write_exit == 0 else 'failed'
-                        expected = f'{prefix}: {entry["write_task"]}; exit {write_exit}; re-probed' if entry == entries[0] else 'none'
+                        expected = f'{prefix}: {entry["write_task"]}; exit {write_exit}; re-probed' if entry != entries[2] else 'none'
                         self.assertEqual(item['action'], expected)
                         self.assertEqual(item['probe'], f'pass: observed {entry["id"]} pass')
 
@@ -410,7 +422,7 @@ tasks:
         output = self.run_writer(1)
         item = output['repositories'][0]['reconcile'][0]
         self.assertTrue(item['action'].startswith('failed:'), item)
-        self.assertTrue(item['probe'].startswith('unknown:'), item)
+        self.assertEqual(item['probe'], 'fail: original evidence')
         self.assertEqual(self.events(), ['app audit', 'app audit'])
 
     def test_repositories_run_in_series_and_pending_does_not_block(self):
@@ -446,7 +458,9 @@ tasks:
                 self.assertEqual(output['repositories'][0]['reconcile'][-1]['action'],
                                  'applied' if published else 'failed')
 
-        self.env['GITHUB_ACTIONS'] = 'true'
+        for key in ('NO_COLOR', 'FORCE_COLOR', 'CLICOLOR_FORCE'):
+            self.env.pop(key, None)
+        self.env.update(CI='true', GITHUB_ACTIONS='true')
         (self.root/'app.json').write_text(json.dumps(dict(status_exit=1, status_rows=True)))
         self.assertEqual(self.run_writer()['repositories'][0]['reconcile'][-1]['action'], 'applied')
 
@@ -457,6 +471,100 @@ tasks:
         self.assertTrue(item['probe'].startswith('pass:'))
         self.assertEqual(item['action'], 'none')
         self.assertNotIn('app apply', self.events())
+
+    def test_preprobe_failure_keeps_original_evidence_for_retry(self):
+        for state in (dict(broken_probe=True), dict(result='unknown')):
+            with self.subTest(state=state):
+                (self.root/'app.json').write_text(json.dumps(state))
+                output = self.run_writer(1)
+                item = output['repositories'][0]['reconcile'][0]
+                self.assertEqual(item['probe'], 'fail: original evidence')
+                self.assertTrue(item['action'].startswith('failed: pre-write'))
+                self.data = output
+                (self.root/'app.json').write_text('{}')
+                output = self.run_writer()
+                self.assertTrue(output['repositories'][0]['reconcile'][0]['action'].startswith('applied:'))
+                self.data['repositories'][0]['reconcile'][0].update(probe='fail: original evidence', action='pending')
+
+    def test_interrupt_kills_entire_write_group_and_saves_failure(self):
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            with self.subTest(signal=signum):
+                (self.root/'app.json').write_text(json.dumps(dict(sleep='apply', spawn_child=True)))
+                child_pid = self.root/'app-child-pid'
+                child_pid.unlink(missing_ok=True)
+                self.save()
+                output = self.root/'output.json'
+                process = subprocess.Popen([str(ASSETS/'reconcile-apply.sh'), '--input', str(self.root/'input.json'),
+                    '--decisions', str(self.root/'decisions.json'), '--parent-run', str(self.root/'parent.json'),
+                    '--run-id', 'fleet-9', '--output', str(output), '--timeout', '20'],
+                    cwd=self.root, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                try:
+                    deadline = time.monotonic() + 20
+                    while not child_pid.exists() and time.monotonic() < deadline and process.poll() is None:
+                        time.sleep(0.05)
+                    self.assertTrue(child_pid.exists(), 'write did not start')
+                    process.send_signal(signum)
+                    _, stderr = process.communicate(timeout=10)
+                    self.assertEqual(process.returncode, 1, stderr)
+                    self.assertIn(signal.Signals(signum).name,
+                                  json.loads(output.read_text())['repositories'][0]['reconcile'][0]['action'])
+                    time.sleep(3.5)
+                    self.assertFalse((self.root/'app-child-finished').exists())
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                        process.communicate()
+
+    def test_interrupt_preserves_completed_and_untouched_rows(self):
+        self.data['repositories'] = []
+        self.parent['checkouts'] = {}
+        entries = [dict(id=name, label=name, **{'class': cls}, write_task=task) for name, cls, task in (
+            ('first', 'agent-apply-with-fleet-approval', 'task setup:github'),
+            ('second', 'agent-apply-with-fleet-approval', 'task setup:ruleset'),
+            ('later', 'agent-apply', 'task setup:github'))]
+        self.add_repo('app2', entries=entries)
+        (self.root/'app2.json').write_text(json.dumps(dict(first_only=True, sleep='second-apply')))
+        self.save()
+        output = self.root/'output.json'
+        process = subprocess.Popen([str(ASSETS/'reconcile-apply.sh'), '--input', str(self.root/'input.json'),
+            '--decisions', str(self.root/'decisions.json'), '--parent-run', str(self.root/'parent.json'),
+            '--run-id', 'fleet-9', '--output', str(output), '--timeout', '20'],
+            cwd=self.root, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            deadline = time.monotonic() + 20
+            while self.events().count('app2 apply') < 2 and time.monotonic() < deadline and process.poll() is None:
+                time.sleep(0.05)
+            self.assertEqual(self.events().count('app2 apply'), 2)
+            process.send_signal(signal.SIGTERM)
+            _, stderr = process.communicate(timeout=10)
+            self.assertEqual(process.returncode, 1, stderr)
+            rows = json.loads(output.read_text())['repositories'][0]['reconcile']
+            self.assertTrue(rows[0]['action'].startswith('applied:'), rows)
+            self.assertIn('"decision_id":"RECONCILE-9"', rows[0]['action'])
+            self.assertTrue(rows[1]['action'].startswith('failed:'), rows)
+            self.assertIn('SIGTERM', rows[1]['action'])
+            self.assertIn('"decision_id":"RECONCILE-9"', rows[1]['action'])
+            self.assertEqual(rows[2]['action'], 'pending')
+            self.assertFalse(any(row['item'] == 'audit:github:status' and row['action'] == 'applied' for row in rows))
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.communicate()
+
+    def test_timeout_does_not_wait_for_escaped_pipe_holder(self):
+        (self.root/'app.json').write_text(json.dumps(dict(sleep='apply', spawn_child=True, escape=True)))
+        start = time.monotonic()
+        try:
+            output = self.run_writer(1, timeout=2)
+            self.assertLess(time.monotonic() - start, 10)
+            self.assertIn('timeout', output['repositories'][0]['reconcile'][0]['action'])
+        finally:
+            pidfile = self.root/'app-child-pid'
+            if pidfile.exists():
+                try:
+                    os.kill(int(pidfile.read_text()), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
 
     def test_timeouts_fail_and_continue(self):
         self.add_repo('second')
@@ -477,15 +585,23 @@ tasks:
         self.git(checkout, 'add', '-u')
         self.git(checkout, 'commit', '-m', 'test: remove taskfile')
         self.targets['demo/app']['head'] = self.git(checkout, 'rev-parse', 'HEAD')
-        output = self.run_writer()
-        self.assertIn('target has no Taskfile', output['repositories'][0]['reconcile'][0]['action'])
+        output = self.run_writer(1)
+        self.assertIn('target has no Taskfile', output['repositories'][0]['reconcile'][-1]['probe'])
         self.assertEqual(self.events(), [])
+        self.data['repositories'][0]['reconcile'] = []
+        output = self.run_writer(1)
+        self.assertIn('target has no Taskfile', output['repositories'][0]['reconcile'][-1]['probe'])
 
     def test_output_inside_checkout_refused_before_creation(self):
         output = self.root/'app'/'snapshot.json'
         self.assertIsNone(self.run_writer(2, output=output))
         self.assertFalse(output.exists())
         self.assertEqual(self.events(), [])
+
+        outside = self.root/'outside-link'
+        outside.symlink_to(self.root/'app', target_is_directory=True)
+        self.assertIsNone(self.run_writer(2, output=outside/'snapshot.json'))
+        self.assertFalse(output.exists())
 
     def test_snapshot_replacement_semantics(self):
         target = self.root/'target.json'
@@ -520,6 +636,7 @@ tasks:
         def limit_file_size():
             resource.setrlimit(resource.RLIMIT_FSIZE, (128, 128))
 
+        before = set(self.root.iterdir())
         result = subprocess.run([str(ASSETS/'reconcile-apply.sh'),
             '--input', str(self.root/'input.json'), '--decisions', str(self.root/'decisions.json'),
             '--parent-run', str(self.root/'parent.json'), '--run-id', 'fleet-9', '--output', str(snapshot)],
@@ -528,6 +645,7 @@ tasks:
         self.assertIn('File too large', result.stderr)
         self.assertEqual(snapshot.read_bytes(), original)
         self.assertEqual(json.loads(snapshot.read_text()), previous)
+        self.assertEqual(set(self.root.iterdir()), before)
 
     def test_malformed_middle_repository_preserves_snapshots_and_continues(self):
         _, broken = self.add_repo('broken')

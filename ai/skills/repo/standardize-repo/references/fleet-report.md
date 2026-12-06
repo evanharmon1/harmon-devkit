@@ -279,7 +279,9 @@ write that already passes. The write, each probe and the status audit have a
 300-second bound (override with `--timeout` in seconds); a timeout records a
 failure and later repositories continue. The writer uses the target's own
 Taskfile and refuses targets without one. It refuses an output inside any
-target checkout before creating the output.
+target checkout before creating the output. A missing Taskfile records a failed
+status row; an interrupted writer terminates the running task's process group
+and saves the interruption in the snapshot when possible.
 
 After every attempted task, including a failed task, the writer invokes
 `reconcile-probe.sh` and records the same item's new probe evidence. Only a
