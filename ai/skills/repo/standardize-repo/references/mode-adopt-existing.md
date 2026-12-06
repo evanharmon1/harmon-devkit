@@ -250,16 +250,12 @@ assets/confirm-answers.sh \
   --state-dir "$ADOPT_STATE"
 # Present that table, get explicit approval, then rerun the SAME command with
 # --confirm appended. Only then may the trusted copy below run.
-assets/confirm-answers.sh --check \
-  --data-file "$ADOPT_STATE/adopt-data.yml" \
-  --recorded "$RECORDED_ANSWERS" \
-  --template-commit "$HARMON_INIT_COMMIT" \
-  --state-dir "$ADOPT_STATE" ||
-  { echo "resolved answers were never confirmed; do not run Copier" >&2; exit 1; }
-copier copy --trust "$HARMON_INIT_SOURCE" . \
-  --vcs-ref="$HARMON_INIT_COMMIT" --defaults --overwrite \
-  --data-file "$ADOPT_STATE/adopt-data.yml"
+assets/guarded-update.sh copy adopt "$HARMON_INIT_SOURCE" . \
+  "$ADOPT_STATE/adopt-data.yml" "$RECORDED_ANSWERS" \
+  "$HARMON_INIT_COMMIT" "$ADOPT_STATE"
 ```
+
+The asset checks a private read-only snapshot of the data file and passes it to Copier; it does not protect against a same-user process deliberately targeting the snapshot. Copier reads the destination's recorded answers itself, so a change to that file after the check is not prevented (this applies to re-adoption with an existing answers file).
 
 **The answers go through a data file so they can be reviewed as a set.** A
 fresh Path B adoption has no `.copier-answers.yml` to compare against, so
@@ -274,10 +270,10 @@ class precisely so a stray `true` cannot pass unnoticed. Confirmation is bound t
 the data file's object ID and to `HARMON_INIT_COMMIT`; editing an answer
 afterwards invalidates it and the `--check` fails closed.
 
-`copier copy --trust` is what Claude Code auto-mode's classifier denies, because
+`assets/guarded-update.sh copy` is what Claude Code auto-mode's classifier denies, because
 it executes the template's `_tasks`. This checkpoint is where the user settles
 that: preferably by approving the single run at the prompt, or by adding a
-`Bash(copier copy:*)` permission rule — a standing, prefix-wide grant that also
+`Bash(assets/guarded-update.sh copy:*)` permission rule — a standing, prefix-wide grant that also
 authorizes every later trusted copy, so add one deliberately. Agents
 never self-grant permissions, and a parallel worker prints the set, stops, and
 returns it to the parent/human rather than passing `--confirm` itself.

@@ -4,7 +4,7 @@
 #
 # Fully hermetic and offline: builds a throwaway copier.yml, a recorded answers
 # file and a data file in a temp dir, then drives the real asset against them.
-# It never runs copier — the asset under test never does either. Run via
+# The coupled-copy tests invoke a stub instead of Copier. Run via
 # `task test:confirm-answers`.
 set -euo pipefail
 
@@ -295,9 +295,9 @@ expect_ok "the summary calls out SENSITIVE separately" \
 expect_ok "the guidance names the auto-mode classifier" \
     grep -qF 'auto-mode' "$TABLE"
 # #2043: one mode-independent note — update mode's trusted run is the asset's
-# apply, the copy modes' is copier copy, which no copier update rule covers.
+# apply, and copy modes use the asset's copy step.
 expect_ok "the guidance names the permission rule to add" \
-    sh -c 'grep -qF "Bash(copier copy:*)" "$1" &&
+    sh -c 'grep -qF "Bash(assets/guarded-update.sh copy:*)" "$1" &&
         grep -qF "guarded-update.sh apply" "$1" &&
         ! grep -qF "Bash(copier update:*)" "$1"' sh "$TABLE"
 expect_ok "the guidance forbids self-granting" \
@@ -389,6 +389,94 @@ expect_fail_contains "--check fails when the template commit moved" \
     "template commit changed after confirmation" \
     run_asset --check --data-file "$FIX/data.yml" --state-dir "$FIX/state" \
     --recorded "$FIX/recorded.yml" --template-commit cafebabe
+
+# Exercise the coupled copy entry point with a stub, never a real trusted run.
+COUPLED="$repo/ai/skills/repo/standardize-repo/assets/guarded-update.sh"
+mkdir -p "$FIX/bin" "$FIX/dest"
+cp "$FIX/recorded.yml" "$FIX/dest/.copier-answers.yml"
+cat >"$FIX/bin/copier" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$@" >"$STUB_ARGS"
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = --data-file ]; then shift; snapshot="$1"; break; fi
+    shift
+done
+printf '%s\n' "$snapshot" >"$STUB_PATH"
+printf '%s\n' 'original changed after check' >>"$STUB_ORIGINAL"
+cat "$snapshot" >"$STUB_CAPTURE"
+exit "${STUB_EXIT:-0}"
+STUB
+chmod +x "$FIX/bin/copier"
+export STUB_ARGS="$FIX/args" STUB_PATH="$FIX/path" STUB_ORIGINAL="$FIX/data.yml" STUB_CAPTURE="$FIX/captured"
+cp "$FIX/data.yml" "$FIX/approved.yml"
+run_coupled() {
+    PATH="$FIX/bin:$PATH" "$COUPLED" copy "$1" source "$FIX/dest" "$FIX/data.yml" "$2" deadbeef "$FIX/state"
+}
+expect_ok "copy checks the snapshot passed to Copier" \
+    sh -c 'sed -n "/^guarded_copy() {/,/^}/p" "$1" |
+        grep -F -- "--data-file \"\$GUARDED_SNAPSHOT_DATA\" --recorded" >/dev/null' sh "$COUPLED"
+rm -f "$FIX/args"
+expect_fail_contains "copy rejects a different recorded path with identical bytes" \
+    "recorded answers must name the destination answers file" run_coupled adopt "$FIX/recorded.yml"
+expect_fail "different recorded path never starts copier" test -e "$FIX/args"
+expect_ok "adopt copy consumes a checked data snapshot" run_coupled adopt "$FIX/dest/.copier-answers.yml"
+expect_ok "copy stub receives approved bytes after original mutation" cmp "$FIX/approved.yml" "$FIX/captured"
+expect_ok "adopt passes overwrite" grep -qxF -- '--overwrite' "$FIX/args"
+for copy_flag in copy --trust --defaults --vcs-ref=deadbeef; do
+    expect_ok "adopt passes $copy_flag" grep -qxF -- "$copy_flag" "$FIX/args"
+done
+expect_fail "successful copy removes snapshot" test -e "$(cat "$FIX/path")"
+cp "$FIX/approved.yml" "$FIX/data.yml"
+# New repo has no recorded answers: create a matching marker for this case.
+expect_ok "confirm new-repo fixture" run_asset --template-copier "$FIX/copier.yml" --recorded none \
+    --data-file "$FIX/data.yml" --template-commit deadbeef --state-dir "$FIX/state" --confirm
+rm "$FIX/dest/.copier-answers.yml"
+rm -f "$FIX/args"
+expect_fail_contains "copy rejects recorded answers absent from destination" \
+    "destination has no recorded answers file" run_coupled adopt "$FIX/recorded.yml"
+expect_fail "absent destination answers never start copier" test -e "$FIX/args"
+expect_ok "new-repo copy consumes a checked data snapshot" run_coupled new-repo none
+expect_fail "new-repo omits overwrite" grep -qxF -- '--overwrite' "$FIX/args"
+for copy_flag in copy --trust --defaults --vcs-ref=deadbeef; do
+    expect_ok "new-repo passes $copy_flag" grep -qxF -- "$copy_flag" "$FIX/args"
+done
+expect_fail "new-repo snapshot removed" test -e "$(cat "$FIX/path")"
+cp "$FIX/approved.yml" "$FIX/data.yml"
+export STUB_EXIT=7
+expect_fail "failed copier returns failure" run_coupled new-repo none
+expect_fail "failed copier removes snapshot" test -e "$(cat "$FIX/path")"
+unset STUB_EXIT
+cp "$FIX/approved.yml" "$FIX/data.yml"
+cp "$FIX/recorded.yml" "$FIX/dest/.copier-answers.yml"
+expect_ok "confirm re-adoption fixture" run_asset --template-copier "$FIX/copier.yml" \
+    --recorded "$FIX/dest/.copier-answers.yml" --data-file "$FIX/data.yml" \
+    --template-commit deadbeef --state-dir "$FIX/state" --confirm
+printf '%s\n' 'ordinary_thing: changed' >>"$FIX/dest/.copier-answers.yml"
+rm -f "$FIX/args"
+expect_fail_contains "changed recorded answers refuse copy" "recorded answers changed after confirmation" \
+    run_coupled adopt "$FIX/dest/.copier-answers.yml"
+expect_fail "refused check never runs copier" test -e "$FIX/args"
+# Restore the marker used by the rest of the tests.
+expect_ok "restore confirmation fixture" run_asset --template-copier "$FIX/copier.yml" \
+    --recorded "$FIX/recorded.yml" --data-file "$FIX/data.yml" \
+    --template-commit deadbeef --state-dir "$FIX/state" --confirm
+
+# A repository attribute must not change the OID when the same CRLF data is
+# copied into the private snapshot outside that repository.
+ATTR_FIX="$TMPROOT/attributes"
+mkdir -p "$ATTR_FIX/state" "$ATTR_FIX/dest"
+chmod 700 "$ATTR_FIX/state"
+git -C "$ATTR_FIX" init -q
+printf '%s\n' 'state/*.yml text eol=lf' >"$ATTR_FIX/.gitattributes"
+awk '{ printf "%s\r\n", $0 }' "$FIX/approved.yml" >"$ATTR_FIX/state/data.yml"
+expect_ok "confirm CRLF answers under text attributes" \
+    sh -c 'cd "$1" && "$2" --template-copier "$3" --recorded none \
+        --data-file state/data.yml --template-commit deadbeef --state-dir state --confirm' \
+    sh "$ATTR_FIX" "$ASSET" "$FIX/copier.yml"
+expect_ok "copy accepts identical snapshot bytes despite path attributes" \
+    sh -c 'cd "$1" && PATH="$2:$PATH" STUB_ORIGINAL="$1/state/data.yml" \
+        "$3" copy new-repo source dest state/data.yml none deadbeef state' \
+    sh "$ATTR_FIX" "$FIX/bin" "$COUPLED"
 
 # The recorded answers are an answer source too (copier --defaults fills omitted
 # questions from them), so editing that file after approval also fails closed.

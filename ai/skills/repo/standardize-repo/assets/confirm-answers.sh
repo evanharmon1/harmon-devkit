@@ -284,7 +284,7 @@ recorded_answers_oid() {
     if [ "$recorded" = none ]; then
         printf 'none'
     else
-        git hash-object "$recorded"
+        git hash-object --no-filters "$recorded"
     fi
 }
 
@@ -314,7 +314,7 @@ if [ "$mode" = check ]; then
     marker_data_oid="$(awk '$1 == "data-file-oid" { print $2 }' "$marker")"
     marker_recorded_oid="$(awk '$1 == "recorded-oid" { print $2 }' "$marker")"
     marker_commit="$(awk '$1 == "template-commit" { print $2 }' "$marker")"
-    current_oid="$(git hash-object "$data_file")"
+    current_oid="$(git hash-object --no-filters "$data_file")"
     current_recorded_oid="$(recorded_answers_oid)"
     [ -n "$marker_data_oid" ] || not_confirmed "marker records no data-file OID"
     [ "$marker_data_oid" = "$current_oid" ] ||
@@ -500,7 +500,7 @@ write_choices_snapshot() {
 write_choices_snapshot "$template_copier" "$work/active-questions" \
     "$work/choices.tsv" || exit 2
 current_choices_oid="$(git hash-object "$work/choices.tsv")"
-current_data_oid="$(git hash-object "$data_file")"
+current_data_oid="$(git hash-object --no-filters "$data_file")"
 # --confirm binds the WHOLE data file, so every key in it must be on the
 # table: a data-file answer outside the active set would otherwise be approved
 # unseen. Report such keys as UNREVIEWED and refuse to confirm while any exist
@@ -842,7 +842,7 @@ print_block "UNREVIEWED (in the data file but outside the active question set â€
 
 # One checkpoint note on every path, single and --batch (#2043): it names the
 # trusted run each mode's human approves, because update mode's is the asset's
-# apply and the copy modes' is copier copy, and no caller has to say which.
+# apply and the copy modes' is the asset's copy step, without caller input.
 cat <<'NOTE'
 
 The next step executes the template's `_tasks` under `--trust`. The trusted
@@ -850,12 +850,12 @@ run you approve at the prompt depends on the mode. In update mode it is
 `guarded-update.sh apply` (after `guarded-update.sh apply --pretend`): the asset
 starts Copier itself, runs the template's `_tasks`, and runs `--check`
 immediately before each Copier run. In adopt-existing and new-repo it is
-`copier copy --trust`. Claude Code auto-mode's classifier may deny that run for
+`guarded-update.sh copy`. Claude Code auto-mode's classifier may deny that run for
 exactly that reason; the earlier `--skip-tasks` discovery, audit and rehearsal
 renders are denied by the same classifier. THIS is the checkpoint where you
 settle that. Prefer approving the single run when prompted: that approval
 covers this command, this data file, this template commit. An allowlist such
-as `Bash(copier copy:*)`, or one covering `guarded-update.sh apply`, is a
+as `Bash(assets/guarded-update.sh copy:*)`, or one covering `guarded-update.sh apply`, is a
 standing grant that authorizes every later trusted run with no further prompt,
 so add one only deliberately. Agents never self-grant it, and a parallel worker
 never confirms on your behalf: it prints this set, stops, and returns it.

@@ -338,8 +338,8 @@ The confirmation checkpoint is the natural place to settle it, and the trusted
 run the user approves at the prompt depends on the mode. In update mode it is
 `guarded-update.sh apply` (after `apply --pretend`): the asset starts Copier
 itself and runs the template's `_tasks`. In adopt-existing and new-repo it is
-`copier copy --trust`. Preferably the user approves the single run at the
-prompt. An allowlist such as `Bash(copier copy:*)`, or one covering
+`guarded-update.sh copy`. Preferably the user approves the single run at the
+prompt. An allowlist such as `Bash(assets/guarded-update.sh copy:*)`, or one covering
 `guarded-update.sh apply`, is a standing grant that authorizes every later
 trusted run with no further prompt, so it is added deliberately, never as the
 default, and agents never self-grant it. The `--skip-tasks` discovery and
