@@ -462,14 +462,12 @@ checker_write_state() {
 }
 
 visible_trigger_floor() {
-    local floor_repo=$1 floor_pr=$2 carried_floor=$3 actor_id comments
-    actor_id=$(run_gh api user | jq -er '.id') || die "cannot read authenticated actor id"
-    valid_uint "$actor_id" || die "invalid authenticated actor id"
+    local floor_repo=$1 floor_pr=$2 carried_floor=$3 comments
     comments=$(run_gh api --paginate --slurp "repos/$floor_repo/issues/$floor_pr/comments?per_page=100") ||
         die "cannot read existing triggers"
     reservation_trigger_candidates '1970-01-01T00:00:00Z' <<<"$comments" |
-        jq -er --argjson actor "$actor_id" --argjson carried "$carried_floor" \
-            '[.[] | select(.user.id == $actor) | .id] + [($carried // 0)] | max' ||
+        jq -er --argjson carried "$carried_floor" \
+            '[.[].id] + [($carried // 0)] | max' ||
         die "cannot classify existing triggers"
 }
 
@@ -2717,7 +2715,9 @@ reserve)
             [ "$attempt" = "1" ] ||
                 die "a new head must begin at attempt 1"
         fi
-        trigger_floor=$(visible_trigger_floor "$repo" "$pr" "$trigger_floor") || exit 2
+        if [ -z "$finder_slug" ]; then
+            trigger_floor=$(visible_trigger_floor "$repo" "$pr" "$trigger_floor") || exit 2
+        fi
     elif [ "$attempt" != "1" ]; then
         die "attempt 2 requires an attached attempt-1 state"
     fi

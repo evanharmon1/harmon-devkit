@@ -661,7 +661,6 @@ fail() {
 real_timeout_bin="$(command -v timeout 2>/dev/null || true)"
 real_gtimeout_bin="$(command -v gtimeout 2>/dev/null || true)"
 real_mkdir_bin="$(command -v mkdir 2>/dev/null || true)"
-real_mktemp_bin="$(command -v mktemp)"
 
 # Watchdog for run_check/run_reap below (not a budget assertion — see those
 # functions). Resolved the same way the helper itself resolves it, since the
@@ -839,6 +838,10 @@ for arg in "$@"; do
 done
 [ -n "$endpoint" ] || exit 91
 
+if [ -n "${TEST_RO_DIR:-}" ] && [[ "$endpoint" == */issues/493/comments?* ]]; then
+    chmod 500 "$TEST_RO_DIR"
+    : >"$GH_FIXTURES/readonly-write-hit"
+fi
 if [ -f "$GH_FIXTURES/fail-endpoint" ] &&
     grep -Fq "$(cat "$GH_FIXTURES/fail-endpoint")" <<<"$endpoint"; then
     exit 92
@@ -874,6 +877,8 @@ user)
         fi
     elif [ -f "$GH_FIXTURES/bad-actor-id" ]; then
         printf '%s\n' '{"id":"not-an-id"}'
+    elif [ -f "$GH_FIXTURES/checker-actor-id" ]; then
+        printf '{"id":%s}\n' "$(cat "$GH_FIXTURES/checker-actor-id")"
     else
         printf '%s\n' '{"id":37220977}'
     fi
@@ -2997,11 +3002,15 @@ fi
 jq -e --slurpfile before "${test_tmp}/intent-before.json" '
     .phase == "spent" and .charged_cycles == $before[0].charged_cycles and
     .exempt_cycles == $before[0].exempt_cycles and
-    .trigger_floor == 123 and
+    .trigger_floor == 999 and
     .spent_reservations[-1].head == $before[0].head and
     .spent_reservations[-1].attempt == $before[0].attempt
 ' "$state" >/dev/null || fail 'settlement refunded or lost the reservation'
 cp "$state" "${test_tmp}/spent-with-floor.json"
+jq '.trigger_floor = 1001' "${test_tmp}/intent-before.json" >"$state"
+"$helper" settle-reservation --state "$state" --note 'preserve carried floor' >/dev/null || fail 'settlement with carried floor failed'
+jq -e '.trigger_floor == 1001' "$state" >/dev/null || fail 'settlement lowered its carried floor'
+cp "${test_tmp}/spent-with-floor.json" "$state"
 jq 'del(.trigger_floor)' "$state" >"${state}.next"
 mv "${state}.next" "$state"
 cp "$state" "${test_tmp}/spent-no-floor.json"
@@ -3011,35 +3020,29 @@ fi
 grep -Fq 'settled reservation has no valid trigger floor' "${test_tmp}/spent-no-floor.out" || fail 'spent floor refusal gave wrong reason'
 cmp "$state" "${test_tmp}/spent-no-floor.json" || fail 'spent floor refusal changed state'
 cp "${test_tmp}/spent-with-floor.json" "$state"
-for floor_read_failure in comments actor; do
-    cp "$state" "${test_tmp}/reserve-floor-before.json"
-    if [ "$floor_read_failure" = comments ]; then
-        printf '%s\n' 'issues/493/comments' >"${fixtures}/fail-endpoint"
-        floor_error='cannot read existing triggers'
-    else
-        : >"${fixtures}/bad-actor-id"
-        floor_error='invalid authenticated actor id'
-    fi
-    floor_read_rc=0
-    "$helper" reserve --state "$state" --repo example/repo --pr 493 --head "$new_live_head" --attempt 1 >"${test_tmp}/reserve-floor-failure.out" 2>&1 || floor_read_rc=$?
-    rm -f "${fixtures}/fail-endpoint" "${fixtures}/bad-actor-id"
-    [ "$floor_read_rc" -eq 2 ] || fail "reserve $floor_read_failure read returned $floor_read_rc"
-    grep -Fq "$floor_error" "${test_tmp}/reserve-floor-failure.out" || fail "reserve $floor_read_failure refusal lacks diagnostic"
-    cmp "$state" "${test_tmp}/reserve-floor-before.json" || fail "reserve $floor_read_failure failure changed state"
-done
+cp "$state" "${test_tmp}/reserve-floor-before.json"
+printf '%s\n' 'issues/493/comments' >"${fixtures}/fail-endpoint"
+floor_read_rc=0
+"$helper" reserve --state "$state" --repo example/repo --pr 493 --head "$new_live_head" --attempt 1 >"${test_tmp}/reserve-floor-failure.out" 2>&1 || floor_read_rc=$?
+rm -f "${fixtures}/fail-endpoint"
+[ "$floor_read_rc" -eq 2 ] || fail "reserve comments read returned $floor_read_rc"
+grep -Fq 'cannot read existing triggers' "${test_tmp}/reserve-floor-failure.out" || fail 'reserve comments refusal lacks diagnostic'
+cmp "$state" "${test_tmp}/reserve-floor-before.json" || fail 'reserve comments failure changed state'
 printf '%s\n' '[[]]' >"${fixtures}/comments.pages.json"
 "$helper" reserve --state "$state" --repo example/repo --pr 493 --head "$new_live_head" --attempt 1 >/dev/null || fail 'replacement after settlement failed'
-jq -e '.trigger_floor == 123' "$state" >/dev/null || fail 'replacement lost trigger floor'
+jq -e '.trigger_floor == 999' "$state" >/dev/null || fail 'replacement lost trigger floor'
 printf '%s\n' '[[]]' >"${fixtures}/comments.pages.json"
 echo "==> a later head excludes the replacement's attached trigger"
 broker_state="$(git rev-parse --git-path integrate-codex/example/repo/493.json)"
 mkdir -p "$(dirname "$broker_state")"
-jq '.phase = "attached" | .trigger_comment_id = 200 |
+jq '.phase = "attached" | .trigger_comment_id = 200 | .trigger_floor = 123 |
     .requested_at = "2026-01-01T00:00:00Z"' "$state" >"$broker_state"
 later_head="$(printf '%040d' 7)"
 printf '%s\n' "$later_head" >"${fixtures}/head"
 jq --argjson actor "$trusted_trigger_actor_id" '[[. | .user.id = $actor | .id = 301 | .created_at = "2026-01-01T00:00:00Z"]]' "${fixtures}/trigger.json" >"${fixtures}/comments.pages.json"
+printf '%s\n' "$outsider_id" >"${fixtures}/checker-actor-id"
 "$helper" reserve --state "$broker_state" --repo example/repo --pr 493 --head "$later_head" --attempt 1 >/dev/null || fail 'later-head reservation failed'
+rm -f "${fixtures}/checker-actor-id"
 : >"${fixtures}/post-attempts"
 if "$fixture_asset_dir/gh-write-broker.sh" trigger --repo example/repo --pr 493 >"${test_tmp}/later-floor.out" 2>&1; then
     fail 'later head adopted the earlier trigger'
@@ -3367,16 +3370,12 @@ bsd_mode=$(
 )
 written_mode=$(portable_mode "${test_tmp}/mode-state.json")
 [ "$written_mode" = 600 ] || fail 'state writer did not restrict a loose temporary file'
+! grep -En '^[[:space:]]*write_state[[:space:]]+[^|]*$' "$helper" || fail 'checker has an unguarded state write'
 if [ "$(id -u)" -ne 0 ]; then
     echo "==> checker commands report state-write failures from a read-only directory"
     readonly_state_dir="${test_tmp}/readonly-state"
     mkdir "$readonly_state_dir"
     readonly_state="${readonly_state_dir}/state.json"
-    printf '%s\n' '#!/usr/bin/env bash' \
-        'case "${1:-}" in "${TEST_RO_DIR:-/nonexistent}"/state.json.tmp.*) chmod 500 "$TEST_RO_DIR"; : >"$GH_FIXTURES/readonly-write-hit" ;; esac' \
-        'exec "$TEST_REAL_MKTEMP" "$@"' >"${bin_dir}/mktemp"
-    chmod +x "${bin_dir}/mktemp"
-    export TEST_REAL_MKTEMP="$real_mktemp_bin"
     for write_case in settle-reservation reserve release; do
         new_cycle
         case "$write_case" in
@@ -3398,17 +3397,15 @@ if [ "$(id -u)" -ne 0 ]; then
         cp "$readonly_state" "${test_tmp}/readonly-before.json"
         rm -f "${fixtures}/readonly-write-hit"
         checker_write_rc=0
-        TEST_RO_DIR="$readonly_state_dir" TEST_REAL_MKTEMP="$real_mktemp_bin" "$helper" "${write_args[@]}" >"${test_tmp}/checker-write.out" 2>&1 || checker_write_rc=$?
+        TEST_RO_DIR="$readonly_state_dir" "$helper" "${write_args[@]}" >"${test_tmp}/checker-write.out" 2>&1 || checker_write_rc=$?
         chmod 700 "$readonly_state_dir"
         rm -rf "${readonly_state}.lock"
-        [ -f "${fixtures}/readonly-write-hit" ] || fail "$write_case did not reach the state write"
+        [ -f "${fixtures}/readonly-write-hit" ] || fail "$write_case did not reach the locked comments read"
         [ "$checker_write_rc" -eq 2 ] || fail "$write_case write failure returned $checker_write_rc instead of 2"
         grep -Fq 'cannot write' "${test_tmp}/checker-write.out" && grep -Fq "$readonly_state" "${test_tmp}/checker-write.out" ||
             fail "$write_case write failure omitted the state path"
         cmp "$readonly_state" "${test_tmp}/readonly-before.json" || fail "$write_case write failure changed state"
     done
-    rm -f "${bin_dir}/mktemp"
-    unset TEST_REAL_MKTEMP
 else
     echo "==> skip read-only state-write tests as root"
 fi
@@ -3502,6 +3499,22 @@ jq -e '.first_trigger_comment_id == null and .previous_trigger_comment_id == nul
 
 echo "==> finder trigger holds the checker lock through its POST"
 write_defaults
+echo "==> named finder replacement needs neither actor nor comment reads"
+base64 <"${repo_root}/agent-registry.json" >"${fixtures}/registry.b64"
+named_floor_state="${test_tmp}/named-floor.json"
+"$helper" reserve --state "$named_floor_state" --repo example/repo --pr 493 \
+    --head "$head_sha" --attempt 1 --finder codex-cloud >/dev/null
+jq '.phase = "attached" | .trigger_comment_id = 123 | .requested_at = "2026-01-01T00:00:00Z"' "$named_floor_state" >"${test_tmp}/named-floor-before.json"
+printf '%s\n' "$new_live_head" >"${fixtures}/head"
+for unavailable in user 'repos/example/repo/issues/493/comments?per_page=100'; do
+    cp "${test_tmp}/named-floor-before.json" "$named_floor_state"
+    printf '%s\n' "$unavailable" >"${fixtures}/fail-endpoint-exact"
+    "$helper" reserve --state "$named_floor_state" --repo example/repo --pr 493 \
+        --head "$new_live_head" --attempt 1 --finder codex-cloud >/dev/null || fail "named replacement required $unavailable"
+    jq -e '.finder.slug == "codex-cloud" and .trigger_floor == null' "$named_floor_state" >/dev/null || fail 'named replacement wrote a trigger floor'
+done
+rm -f "${fixtures}/fail-endpoint-exact" "$named_floor_state" "${named_floor_state%.json}.spend.json"
+printf '%s\n' "$head_sha" >"${fixtures}/head"
 finder_state="$(git rev-parse --git-path integrate-codex-cloud/example/repo/493.json)"
 "$helper" reserve --state "$finder_state" --repo example/repo --pr 493 \
     --head "$head_sha" --attempt 1 >/dev/null
