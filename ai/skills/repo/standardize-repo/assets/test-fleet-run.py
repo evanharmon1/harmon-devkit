@@ -54,6 +54,10 @@ class FleetRunTest(unittest.TestCase):
         for repo in ['fleet/home', 'orchard/web', 'tools/kit']:
             checkout = self.root / repo.replace('/', '-')
             checkout.mkdir()
+            scan = checkout / '.agents/skills/triage/assets/triage-scan.sh'
+            scan.parent.mkdir(parents=True)
+            scan.write_text('#!/bin/sh\nprintf "scan %s\\n" "$*"\n')
+            scan.chmod(0o755)
             self.metadata[repo] = dict(snapshot_ref='a' * 40, checkout=str(checkout), owner_type='personal',
                                        work_type='task', labels=['ai-generated', 'area:tooling',
                                        'layer:integration', 'domain:delivery'],
@@ -835,15 +839,45 @@ console.log(JSON.stringify(await resolveSlateInput({repo:'fleet/home',issues:raw
         spaced = checkout.with_name('tools kit')
         checkout.rename(spaced)
         self.metadata['tools/kit']['checkout'] = str(spaced)
+        (spaced / 'Taskfile.yml').write_text('version: "3"\ntasks:\n  triage:\n    cmds: [true]\n')
+        wrapper = spaced / 'scripts/triage.sh'
+        wrapper.parent.mkdir()
+        wrapper.write_text('#!/bin/sh\nexit 0\n')
+        wrapper.chmod(0o755)
+        self.metadata['epic']['owner_type'] = 'organization'
+        self.metadata['epic']['issue_type'] = 'Task'
+        vendor = Path(self.metadata['orchard/web']['checkout']) / '.agents/skills'
+        shutil.rmtree(vendor / 'triage')
+        for skill in ('triage', 'label-registry-support', 'issue-title-support', 'dev-flow-support'):
+            shutil.copytree(ASSETS.parents[2] / 'universal' / skill, vendor / skill)
+        stub_bin = self.root / 'scan-bin'
+        stub_bin.mkdir()
+        gh = stub_bin / 'gh'
+        gh.write_text('#!/bin/sh\ncase "$1 $2" in\n'
+                      '  "api repos/"*) echo User ;;\n'
+                      '  "label list"|"issue list") echo "[]" ;;\n'
+                      '  *) exit 1 ;;\nesac\n')
+        gh.chmod(0o755)
         result = self.publish()
-        self.assertTrue(len(result['classification_commands']) == 2
-                        and all(isinstance(line,str) and '\n' not in line and 'triage -- --execute' in line
-                                for line in result['classification_commands']))
-        note = ('Advisory: classify tools/kit#11 with Impact=medium, Risk=low, '
-                'Complexity=s; preserve existing values and verify derived Tier; '
-                'the execute run is repository-wide.')
-        self.assertEqual(shlex.split(result['classification_commands'][0]),
-                         ['task', '--dir', str(spaced), 'triage', '--', '--execute', note])
+        lines = result['classification_commands']
+        self.assertEqual(len(lines), 9)
+        self.assertTrue(all('\n' not in line for line in lines))
+        self.assertIn('writes labels, native Issue Types, and the rolling report', lines[0])
+        self.assertIn('triage -- --execute', lines[2])
+        self.assertIn('no supervised write entry point', lines[5])
+        self.assertIn('fleet/home#10', lines[6])
+        self.assertIn('no supervised write entry point', lines[8])
+        self.assertNotIn('TRIAGE_' + 'EXECUTE', '\n'.join(lines))
+        for index, repo in ((1, 'tools/kit'), (4, 'orchard/web'), (7, 'fleet/home')):
+            shell = shlex.split(lines[index])
+            self.assertTrue(Path(shell[3]).is_file())
+            env = dict(self.env, PATH=str(stub_bin) + os.pathsep + self.env['PATH']) if index == 4 else self.env
+            completed = subprocess.run(lines[index], shell=True, env=env, capture_output=True, text=True)
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            if index == 4:
+                self.assertEqual(json.loads(completed.stdout)['repo'], repo)
+            else:
+                self.assertIn('--repo ' + repo, completed.stdout)
 
     def test_plan_prints_approval_digest(self):
         result = self.cli('plan')
@@ -860,8 +894,9 @@ console.log(JSON.stringify(await resolveSlateInput({repo:'fleet/home',issues:raw
     def test_cli_prints_plain_operator_commands(self):
         self.cli('plan')
         result = self.cli('publish')
-        commands = [line for line in result.stderr.splitlines() if line.startswith('task ')]
+        commands = [line for line in result.stderr.splitlines() if line.startswith('cd ')]
         self.assertEqual(len(commands),2,result.stderr)
+        self.assertEqual(result.stderr.count('no supervised write entry point'), 2)
 
     def test_missing_epic_metadata_refused(self):
         del self.metadata['epic']
@@ -912,9 +947,9 @@ console.log(JSON.stringify(await resolveSlateInput({repo:'fleet/home',issues:raw
                 entry['ruling'] = json.dumps(payload)
         del self.metadata['tools/kit']
         result = self.publish()
-        self.assertEqual(len(result['classification_commands']),1)
+        self.assertEqual(len(result['classification_commands']),3)
         self.assertIn('orchard/web#12 with',result['classification_commands'][0])
-        self.assertNotIn('tools/kit#11',result['classification_commands'][0])
+        self.assertNotIn('tools/kit#11','\n'.join(result['classification_commands']))
 
     def test_failed_publish_leaves_no_handoff_file(self):
         self.publish()

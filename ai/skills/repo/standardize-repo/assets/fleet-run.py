@@ -426,22 +426,53 @@ def publish(plan, output, skills, approve_plan=None):
                   urls=[f'https://github.com/{ref.replace("#", "/issues/")}' for ref in issues]),
                   issues=issues, waves=waves, unlinked=unlinked, dispatch_ready=False,
                   classification_notice="classification is completed and verified by the operator's supervised steps; this tool does not verify it",
-                  classification_commands=classification_commands(plan, issues))
+                  classification_commands=classification_commands(plan, issues, epic['number']))
     save(output / 'handoff.json', result)
     state['published_plan_digest'] = digest(plan)
     save(state_file, state)
     return result
 
 
-def classification_commands(plan, issues):
-    """Print supervised steps for only the current approved target issues."""
+def classification_commands(plan, issues, epic):
+    """Print repository-local advisory steps for the approved issues."""
     commands = []
-    for target, issue in zip(plan['targets'], issues):
-        meta = target['metadata']
+    entries = [(target['repo'], target['metadata'], issue)
+               for target, issue in zip(plan['targets'], issues)]
+    if plan['epic_metadata']['owner_type'] == 'organization':
+        entries.append((plan['fleet_repo'], plan['epic_metadata'], f"{plan['fleet_repo']}#{epic}"))
+    for repo, meta, issue in entries:
+        checkout = Path(meta['checkout']).resolve()
         note = (f"Advisory: classify {issue} with Impact={meta['impact']}, Risk={meta['risk']}, "
                 f"Complexity={meta['complexity']}; preserve existing values and verify derived Tier; "
-                "the execute run is repository-wide.")
-        commands.append(shlex.join(['task', '--dir', meta['checkout'], 'triage', '--', '--execute', note]))
+                "an execute run writes labels, native Issue Types, and the rolling report in the repository.")
+        commands.append(note)
+        scan = None
+        for root in (checkout / '.agents/skills', checkout / '.claude/skills', checkout / 'ai/skills/universal'):
+            try:
+                candidate = Path(helper(root, 'triage', 'triage-scan.sh'))
+            except ValueError:
+                continue
+            if os.access(candidate, os.X_OK):
+                scan = candidate
+                break
+        if scan:
+            commands.append(f"cd {shlex.quote(str(checkout))} && " +
+                            shlex.join([str(scan), '--repo', repo, '--all']))
+        else:
+            commands.append(f'{issue}: no executable vendored triage scan found in {checkout}.')
+        wrapper = checkout / 'scripts/triage.sh'
+        taskfile = next((checkout / name for name in ('Taskfile.yml', 'Taskfile.yaml',
+                        'taskfile.yml', 'taskfile.yaml') if (checkout / name).is_file()), None)
+        has_task = False
+        if taskfile and wrapper.is_file() and os.access(wrapper, os.X_OK):
+            parsed = subprocess.run(['yq', '-o=json', '-I=0', '.'], input=taskfile.read_text(),
+                                    capture_output=True, text=True, check=True)
+            doc = json.loads(parsed.stdout)
+            has_task = isinstance(doc, dict) and isinstance(doc.get('tasks'), dict) and 'triage' in doc['tasks']
+        if has_task:
+            commands.append(shlex.join(['task', '--dir', str(checkout), 'triage', '--', '--execute', note]))
+        else:
+            commands.append(f'{issue}: no supervised write entry point; this issue stays unclassified until one is adopted.')
     return commands
 
 

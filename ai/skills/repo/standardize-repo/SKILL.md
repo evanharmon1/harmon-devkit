@@ -166,7 +166,8 @@ home's inventory, collect the existing questions once, and present the plan.
 The approval digest must come from the user's reply after they have seen that
 plan; the agent never supplies it from its own plan output. Use that reply's
 `--approve-plan` digest to publish the epic and tracking sub-issues. The tool
-prints per-target supervised classification commands and an informational
+prints advisory classification steps, including vendored read-only scans and
+supervised commands where the checkout provides them, plus an informational
 explicit issue list with `dispatch_ready: false`; classification is completed
 and verified by the operator's supervised steps, not by the builder. The parent
 uses those approved tracking issues with `/orchestrate` under its
