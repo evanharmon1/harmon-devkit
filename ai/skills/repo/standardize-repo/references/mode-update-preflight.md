@@ -457,8 +457,9 @@ in the parallel-worker topology a worker prints the set, stops, and returns it
 to the parent/human rather than passing `--confirm` itself.
 
 The next two Copier runs execute the template's `_tasks` under `--trust`, so
-`apply` runs a fail-closed `confirm-answers.sh --check` immediately before
-each and refuses without starting Copier when it fails. The first is the
+`apply` snapshots the reviewed data, runs a fail-closed
+`confirm-answers.sh --check` against that snapshot before each run, and passes
+the same snapshot to Copier; it refuses without starting Copier when the check fails. The first is the
 preview:
 
 ```bash

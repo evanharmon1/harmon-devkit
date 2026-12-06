@@ -80,10 +80,12 @@ Copier prompts for each asked question. Answer them; everything else falls back
 to the hidden defaults. **Those prompts are the confirmation checkpoint in this
 form** — the user sees and answers every asked question before any `_tasks` run,
 so no separate presentation is owed. What is still owed is the permission note
-below: `copier copy --trust` may be denied by Claude Code auto-mode's
-classifier, and the prompts are where the user approves the single run — or,
-deliberately, adds a `Bash(copier copy:*)` rule, a standing prefix-wide grant
-that also covers every later trusted copy. Agents never self-grant permissions.
+below: the interactive `copier copy` may be denied by Claude Code auto-mode's
+classifier. The user may approve that single command or deliberately add a
+`Bash(copier copy:*)` rule. The non-interactive form instead runs
+`assets/guarded-update.sh copy`, which needs its own single-command approval or
+a `Bash(assets/guarded-update.sh copy:*)` rule. Each rule is a standing grant
+for later matching commands. Agents never self-grant permissions.
 
 ## 3. Generate — non-interactive form
 
@@ -151,16 +153,12 @@ assets/confirm-answers.sh \
   --state-dir "$NEW_REPO_STATE"
 # Present that table, get explicit approval, then rerun the SAME command with
 # --confirm appended. Only then may the trusted copy below run.
-assets/confirm-answers.sh --check \
-  --data-file "$NEW_REPO_STATE/new-repo-data.yml" \
-  --recorded none \
-  --template-commit "$HARMON_INIT_COMMIT" \
-  --state-dir "$NEW_REPO_STATE" ||
-  { echo "resolved answers were never confirmed; do not run Copier" >&2; exit 1; }
-copier copy "$HARMON_INIT_SOURCE" <dest> \
-  --trust --vcs-ref="$HARMON_INIT_COMMIT" --defaults \
-  --data-file "$NEW_REPO_STATE/new-repo-data.yml"
+assets/guarded-update.sh copy new-repo "$HARMON_INIT_SOURCE" <dest> \
+  "$NEW_REPO_STATE/new-repo-data.yml" none \
+  "$HARMON_INIT_COMMIT" "$NEW_REPO_STATE"
 ```
+
+The asset checks a private read-only snapshot of the data file and passes it to Copier; it does not protect against a same-user process deliberately targeting the snapshot. Copier reads the destination's recorded answers itself, so a change to that file after the check is not prevented (this applies to re-adoption with an existing answers file).
 
 **There are no prompts in this form, so the confirmation is explicit.** The
 answers live in a data file, the asset prints the complete resolved set with
@@ -170,10 +168,10 @@ effect, and the trusted `copier copy` is gated on a `--check` bound to that
 file's object ID and to `HARMON_INIT_COMMIT`. Edit an answer after approving and
 the check fails closed.
 
-`copier copy --trust` executes the template's `_tasks`, which is why Claude Code
+`assets/guarded-update.sh copy` executes the template's `_tasks`, which is why Claude Code
 auto-mode's classifier may deny it. The confirmation checkpoint is where the
 user settles that: preferably by approving the single run at the prompt, or by
-adding a `Bash(copier copy:*)` permission rule — a standing, prefix-wide grant
+adding a `Bash(assets/guarded-update.sh copy:*)` permission rule — a standing, prefix-wide grant
 that also authorizes every later trusted copy, so add one deliberately. Agents
 never self-grant permissions, and a parallel worker prints the set, stops, and
 returns it rather than passing `--confirm` itself.
