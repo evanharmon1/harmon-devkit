@@ -59,7 +59,7 @@ else:
 print(json.dumps(value))
 '''
 
-AUDIT = r'''import json, os, sys
+AUDIT = r'''import json, os, sys, time
 from pathlib import Path
 root = Path(os.environ['HOME'])
 repo = Path.cwd().name
@@ -67,6 +67,10 @@ statefile = root/(repo+'.json')
 state = json.loads(statefile.read_text())
 with (root/'events').open('a') as log:
     log.write(repo+' '+sys.argv[1]+'\n')
+phase = 'status' if '--issue' in sys.argv else sys.argv[1]
+if state.get('sleep') == phase or (state.get('sleep') == 'post-probe' and phase == 'audit'
+                                  and state.get('result') == 'pass'):
+    time.sleep(10)
 if state.get('binary_output') == ('status' if '--issue' in sys.argv else sys.argv[1]):
     for stream in (sys.stdout, sys.stderr):
         stream.buffer.write(b'\xff\xfe\n')
@@ -87,6 +91,12 @@ if sys.argv[1] == 'apply':
         statefile.write_text(json.dumps(state))
     sys.exit(state.get('write_exit', 0))
 if '--issue' in sys.argv:
+    if state.get('status_invalid'):
+        print('not a row', flush=True)
+    if state.get('status_rows'):
+        print(json.dumps({'id': 'settings', 'class': 'agent-apply', 'result': 'fail', 'reason': 'drift'}), flush=True)
+    if state.get('status_crash'):
+        raise RuntimeError('publication crashed')
     sys.exit(state.get('status_exit', 0))
 (root/(repo+'-probe-env.json')).write_text(json.dumps(dict(target=os.environ.get('RULESET_AUDIT_REPO'),
                                                            inherited=os.environ.get('NEW_TARGET_SELECTOR'))))
@@ -180,13 +190,15 @@ tasks:
             body='Collector scope: demo/fleet#1\n\n## Acceptance criteria\n')
         (self.root/'issues.json').write_text(json.dumps(self.issues))
 
-    def run_writer(self, expected=0, parent=True, output=None):
+    def run_writer(self, expected=0, parent=True, output=None, timeout=None):
         self.save()
         output = output or self.root/'output.json'
         args = [str(ASSETS/'reconcile-apply.sh'), '--input', str(self.root/'input.json'),
                 '--decisions', str(self.root/'decisions.json'), '--output', str(output)]
         if parent:
             args += ['--parent-run', str(self.root/'parent.json'), '--run-id', 'fleet-9']
+        if timeout is not None:
+            args += ['--timeout', str(timeout)]
         result = subprocess.run(args, cwd=self.root, env=self.env, capture_output=True, text=True)
         self.assertEqual(result.returncode, expected, result.stderr + result.stdout)
         return json.loads(output.read_text()) if output.exists() else None
@@ -263,7 +275,7 @@ tasks:
                 self.assertTrue(rows[0]['probe'].startswith('fail:' if contradict else 'pass:'))
                 self.assertEqual(rows[1]['action'], 'applied: previous task')
                 self.assertEqual(rows[-1]['action'], 'applied')
-                self.assertEqual(self.events()[before:], ['app apply', 'app audit', 'app audit'])
+                self.assertEqual(self.events()[before:], ['app audit', 'app apply', 'app audit', 'app audit'])
 
     def test_snapshot_resume_preserves_applied_actions_on_pass_and_failed_release_proof(self):
         self.data['repositories'] = []
@@ -305,10 +317,11 @@ tasks:
                 for row in output['repositories']:
                     name = row['repository'].split('/')[1]
                     self.assertEqual([event for event in events if event.startswith(name+' ')],
-                        [name+' '+event for event in ('apply', 'audit', 'audit', 'apply', 'audit', 'audit')])
+                        [name+' '+event for event in ('audit', 'apply', 'audit', 'audit', 'audit', 'audit')])
                     for item, entry in zip(row['reconcile'], entries):
                         prefix = 'applied' if write_exit == 0 else 'failed'
-                        self.assertEqual(item['action'], f'{prefix}: {entry["write_task"]}; exit {write_exit}; re-probed')
+                        expected = f'{prefix}: {entry["write_task"]}; exit {write_exit}; re-probed' if entry == entries[0] else 'none'
+                        self.assertEqual(item['action'], expected)
                         self.assertEqual(item['probe'], f'pass: observed {entry["id"]} pass')
 
     def test_fleet_approval_target_isolation_and_evidence(self):
@@ -329,7 +342,7 @@ tasks:
         for evidence in ('applied:', '"decision_id":"RECONCILE-9"', '"approved_by":"maintainer"',
                          '"approved_on":"2026-12-04"', '"approved_classes":["agent-apply","agent-apply-with-fleet-approval"]'):
             self.assertIn(evidence, action)
-        self.assertEqual(self.events(), ['rules apply', 'rules audit', 'rules audit'])
+        self.assertEqual(self.events(), ['rules audit', 'rules apply', 'rules audit', 'rules audit'])
 
         self.approved = ['agent-apply']
         self.data['repositories'][0]['reconcile'][0]['probe'] = 'fail: original evidence'
@@ -359,9 +372,9 @@ tasks:
         _, checkout = self.add_repo('unproven', entries=entries)
         self.git(checkout, 'remote', 'set-url', 'origin', 'https://github.com/other/wrong')
         output = self.run_writer()
-        self.assertEqual([event for event in self.events() if event == 'shared apply'], ['shared apply'] * 2)
+        self.assertEqual([event for event in self.events() if event == 'shared apply'], ['shared apply'])
         self.assertEqual(json.loads((self.root/'shared-write.json').read_text())['args'],
-                         ['--repo', 'demo/shared', '--yes'])
+                         [])
         self.assertFalse((self.root/'unproven-write.json').exists())
         for item in output['repositories'][1]['reconcile']:
             self.assertIn('origin does not match target', item['action'])
@@ -398,21 +411,21 @@ tasks:
         item = output['repositories'][0]['reconcile'][0]
         self.assertTrue(item['action'].startswith('failed:'), item)
         self.assertTrue(item['probe'].startswith('unknown:'), item)
-        self.assertEqual(self.events(), ['app apply', 'app audit', 'app audit'])
+        self.assertEqual(self.events(), ['app audit', 'app audit'])
 
     def test_repositories_run_in_series_and_pending_does_not_block(self):
         for name, state in [('blocked', 'blocked'), ('closed', 'closed'), ('open', 'draft'), ('second', 'merged')]:
             self.add_repo(name, state)
         output = self.run_writer()
-        self.assertEqual(self.events(), ['app apply', 'app audit', 'app audit',
-                                         'second apply', 'second audit', 'second audit'])
+        self.assertEqual(self.events(), ['app audit', 'app apply', 'app audit', 'app audit',
+                                         'second audit', 'second apply', 'second audit', 'second audit'])
         for row in output['repositories'][1:4]:
             self.assertTrue(row['reconcile'][0]['action'].startswith('pending:'))
 
     def test_status_publication_exits_are_reported_once(self):
         for code in (0, 1, 2, 4, 127):
             with self.subTest(code=code):
-                (self.root/'app.json').write_text(json.dumps(dict(status_exit=code)))
+                (self.root/'app.json').write_text(json.dumps(dict(status_exit=code, status_rows=code == 1)))
                 before = len(self.events())
                 published = code in (0, 1)
                 output = self.run_writer(0 if published else 1)
@@ -420,7 +433,70 @@ tasks:
                 self.assertEqual(status['action'], 'applied' if published else 'failed')
                 self.assertTrue(status['probe'].startswith('pass:' if published else 'fail:'))
                 self.assertIn(f'exited {code}', status['probe'])
-                self.assertEqual(self.events()[before:], ['app apply', 'app audit', 'app audit'])
+                self.assertEqual(self.events()[before:], ['app audit', 'app apply', 'app audit', 'app audit'])
+
+    def test_status_drift_requires_rows_and_no_traceback(self):
+        for options, published in [(dict(status_exit=1, status_rows=True), True),
+                                   (dict(status_exit=1), False),
+                                   (dict(status_exit=1, status_rows=True, status_invalid=True), False),
+                                   (dict(status_rows=True, status_crash=True), False)]:
+            with self.subTest(options=options):
+                (self.root/'app.json').write_text(json.dumps(options))
+                output = self.run_writer(0 if published else 1)
+                self.assertEqual(output['repositories'][0]['reconcile'][-1]['action'],
+                                 'applied' if published else 'failed')
+
+        self.env['GITHUB_ACTIONS'] = 'true'
+        (self.root/'app.json').write_text(json.dumps(dict(status_exit=1, status_rows=True)))
+        self.assertEqual(self.run_writer()['repositories'][0]['reconcile'][-1]['action'], 'applied')
+
+    def test_stale_failure_is_reprobed_before_write(self):
+        (self.root/'app.json').write_text(json.dumps(dict(result='pass')))
+        output = self.run_writer()
+        item = output['repositories'][0]['reconcile'][0]
+        self.assertTrue(item['probe'].startswith('pass:'))
+        self.assertEqual(item['action'], 'none')
+        self.assertNotIn('app apply', self.events())
+
+    def test_timeouts_fail_and_continue(self):
+        self.add_repo('second')
+        for phase in ('apply', 'audit', 'post-probe', 'status'):
+            with self.subTest(phase=phase):
+                (self.root/'app.json').write_text(json.dumps(dict(sleep=phase)))
+                (self.root/'second.json').write_text('{}')
+                before = len(self.events())
+                output = self.run_writer(1, timeout=2)
+                rows = output['repositories'][0]['reconcile']
+                self.assertTrue(any('timeout' in str(row) and 'fail' in str(row) for row in rows), rows)
+                self.assertIn('second apply', self.events()[before:])
+
+    def test_parent_taskfile_is_not_used(self):
+        checkout = self.root/'app'
+        (self.root/'Taskfile.yml').write_text((checkout/'Taskfile.yml').read_text())
+        (checkout/'Taskfile.yml').unlink()
+        self.git(checkout, 'add', '-u')
+        self.git(checkout, 'commit', '-m', 'test: remove taskfile')
+        self.targets['demo/app']['head'] = self.git(checkout, 'rev-parse', 'HEAD')
+        output = self.run_writer()
+        self.assertIn('target has no Taskfile', output['repositories'][0]['reconcile'][0]['action'])
+        self.assertEqual(self.events(), [])
+
+    def test_output_inside_checkout_refused_before_creation(self):
+        output = self.root/'app'/'snapshot.json'
+        self.assertIsNone(self.run_writer(2, output=output))
+        self.assertFalse(output.exists())
+        self.assertEqual(self.events(), [])
+
+    def test_snapshot_replacement_semantics(self):
+        target = self.root/'target.json'
+        target.write_text('old')
+        target.chmod(0o664)
+        output = self.root/'link.json'
+        output.symlink_to(target)
+        self.run_writer(output=output)
+        self.assertFalse(output.is_symlink())
+        self.assertEqual(target.read_text(), 'old')
+        self.assertEqual(output.stat().st_mode & 0o777, 0o600)
 
     def test_output_preflight_refuses_before_any_task(self):
         blocked = self.root/'blocked'
@@ -464,6 +540,8 @@ tasks:
                  ('yaml-scalar', '.copier-answers.yml', 'v9.0.0\n', 'AttributeError')]
         for name, filename, content, error_class in cases:
             with self.subTest(case=name):
+                for target in ('app', 'last'):
+                    (self.root/(target+'.json')).write_text('{}')
                 for path, original in originals.items():
                     (broken/path).write_text(original)
                 (broken/filename).write_text(content)
@@ -481,8 +559,8 @@ tasks:
                 if error_class == 'AttributeError':
                     self.assertIn("has no attribute 'get'", failure)
                 self.assertTrue(rows[2]['reconcile'][0]['action'].startswith('applied:'))
-                self.assertEqual(self.events()[before:], ['app apply', 'app audit', 'app audit',
-                                                         'last apply', 'last audit', 'last audit'])
+                self.assertEqual(self.events()[before:], ['app audit', 'app apply', 'app audit', 'app audit',
+                                                         'last audit', 'last apply', 'last audit', 'last audit'])
                 snapshots = [json.loads(line) for line in (self.root/'snapshots').read_text().splitlines()]
                 self.assertEqual([item['repository'] for item in snapshots], ['demo/broken', 'demo/last'])
                 self.assertTrue(snapshots[0]['data']['repositories'][0]['reconcile'][0]['action'].startswith('applied:'))
@@ -504,7 +582,7 @@ tasks:
                 elif mode == 'pr-open':
                     self.targets['demo/'+name]['pr_state'] = 'OPEN'
         output = self.run_writer()
-        self.assertEqual(self.events(), ['app apply', 'app audit', 'app audit'])
+        self.assertEqual(self.events(), ['app audit', 'app apply', 'app audit', 'app audit'])
         for row in output['repositories'][1:]:
             self.assertTrue(row['reconcile'][0]['action'].startswith('pending:'), row)
 
