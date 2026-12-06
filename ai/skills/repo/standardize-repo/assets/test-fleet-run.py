@@ -863,7 +863,8 @@ console.log(JSON.stringify(await resolveSlateInput({repo:'fleet/home',issues:raw
         self.assertEqual(len(lines), 9)
         self.assertTrue(all('\n' not in line for line in lines))
         self.assertIn('writes labels, native Issue Types, and the rolling report', lines[0])
-        self.assertIn('triage -- --execute', lines[2])
+        self.assertEqual(shlex.split(lines[2]),
+                         ['task', '--dir', str(spaced.resolve()), 'triage', '--', '--execute', lines[0]])
         self.assertIn('no supervised write entry point', lines[5])
         self.assertIn('fleet/home#10', lines[6])
         self.assertIn('no supervised write entry point', lines[8])
@@ -871,8 +872,9 @@ console.log(JSON.stringify(await resolveSlateInput({repo:'fleet/home',issues:raw
         for index, repo in ((1, 'tools/kit'), (4, 'orchard/web'), (7, 'fleet/home')):
             shell = shlex.split(lines[index])
             self.assertTrue(Path(shell[3]).is_file())
+            self.assertEqual(shell[4:], ['--repo', repo, '--all'])
             env = dict(self.env, PATH=str(stub_bin) + os.pathsep + self.env['PATH']) if index == 4 else self.env
-            completed = subprocess.run(lines[index], shell=True, env=env, capture_output=True, text=True)
+            completed = subprocess.run(['bash', '-c', lines[index]], env=env, capture_output=True, text=True)
             self.assertEqual(completed.returncode, 0, completed.stderr)
             if index == 4:
                 self.assertEqual(json.loads(completed.stdout)['repo'], repo)
@@ -884,12 +886,17 @@ console.log(JSON.stringify(await resolveSlateInput({repo:'fleet/home',issues:raw
         plan['targets'] = plan['targets'][:1]
         for variant in ('wrapper_not_executable', 'missing_task', 'missing_wrapper',
                         'scan_not_executable', 'claude_scan', 'source_scan',
-                        'relative_checkout', 'missing_scan'):
+                        'relative_checkout', 'missing_scan', 'Taskfile.yaml', 'taskfile.yml',
+                        'taskfile.yaml', 'no_taskfile', 'non_mapping_tasks'):
             with self.subTest(variant=variant):
                 root = self.root / variant
                 root.mkdir()
-                (root / 'Taskfile.yml').write_text('version: "3"\ntasks:\n  ' +
-                    ('other' if variant == 'missing_task' else 'triage') + ':\n    cmds: [true]\n')
+                name = variant if variant in ('Taskfile.yaml', 'taskfile.yml', 'taskfile.yaml') else 'Taskfile.yml'
+                if variant != 'no_taskfile':
+                    contents = ('version: "3"\ntasks: [triage]\n' if variant == 'non_mapping_tasks' else
+                                'version: "3"\ntasks:\n  ' +
+                                ('other' if variant == 'missing_task' else 'triage') + ':\n    cmds: [true]\n')
+                    (root / name).write_text(contents)
                 wrapper = root / 'scripts/triage.sh'
                 wrapper.parent.mkdir()
                 if variant != 'missing_wrapper':
@@ -912,7 +919,8 @@ console.log(JSON.stringify(await resolveSlateInput({repo:'fleet/home',issues:raw
                     self.assertEqual(parts[1], str(root.resolve()))
                     self.assertEqual(parts[3], str(scan.resolve()))
                     self.assertTrue(Path(parts[3]).is_file())
-                if variant in ('wrapper_not_executable', 'missing_task', 'missing_wrapper'):
+                if variant in ('wrapper_not_executable', 'missing_task', 'missing_wrapper',
+                               'no_taskfile', 'non_mapping_tasks'):
                     self.assertIn('no supervised write entry point', lines[2])
                 else:
                     self.assertIn('triage -- --execute', lines[2])
@@ -948,6 +956,29 @@ console.log(JSON.stringify(await resolveSlateInput({repo:'fleet/home',issues:raw
                                                 return_value=outcome):
                     lines = self.run.classification_commands(plan, ['tools/kit#11'], 10)
                 self.assertIn('no supervised write entry point', lines[2])
+
+    def test_timed_out_taskfile_probe_does_not_abort_publish(self):
+        checkout = Path(self.metadata['tools/kit']['checkout'])
+        (checkout / 'Taskfile.yml').write_text('timeout-fixture: true\n')
+        wrapper = checkout / 'scripts/triage.sh'
+        wrapper.parent.mkdir()
+        wrapper.write_text('#!/bin/sh\nexit 0\n')
+        wrapper.chmod(0o755)
+        real_run = subprocess.run
+        probes = []
+
+        def run(args, **kwargs):
+            if args[0] == 'yq' and kwargs.get('input') == 'timeout-fixture: true\n':
+                probes.append(kwargs.get('timeout'))
+                raise subprocess.TimeoutExpired(args, 10)
+            return real_run(args, **kwargs)
+
+        with unittest.mock.patch.object(self.run.subprocess, 'run', side_effect=run):
+            result = self.publish()
+        self.assertEqual(probes, [10])
+        self.assertIn('no supervised write entry point', result['classification_commands'][2])
+        self.assertTrue((self.root / 'output/handoff.json').is_file())
+        self.assertIn('published_plan_digest', json.loads((self.root / 'output/run-state.json').read_text()))
 
     def test_plan_prints_approval_digest(self):
         result = self.cli('plan')

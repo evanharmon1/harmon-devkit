@@ -467,7 +467,7 @@ def classification_commands(plan, issues, epic):
         if taskfile and wrapper.is_file() and os.access(wrapper, os.X_OK):
             try:
                 parsed = subprocess.run(['yq', '-o=json', '-I=0', '.'], input=taskfile.read_text(),
-                                        capture_output=True, text=True, check=True)
+                                        capture_output=True, text=True, check=True, timeout=10)
                 doc = json.loads(parsed.stdout)
                 has_task = isinstance(doc, dict) and isinstance(doc.get('tasks'), dict) and 'triage' in doc['tasks']
             except (OSError, UnicodeError, ValueError, subprocess.SubprocessError):
