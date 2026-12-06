@@ -465,10 +465,13 @@ def classification_commands(plan, issues, epic):
                         'taskfile.yml', 'taskfile.yaml') if (checkout / name).is_file()), None)
         has_task = False
         if taskfile and wrapper.is_file() and os.access(wrapper, os.X_OK):
-            parsed = subprocess.run(['yq', '-o=json', '-I=0', '.'], input=taskfile.read_text(),
-                                    capture_output=True, text=True, check=True)
-            doc = json.loads(parsed.stdout)
-            has_task = isinstance(doc, dict) and isinstance(doc.get('tasks'), dict) and 'triage' in doc['tasks']
+            try:
+                parsed = subprocess.run(['yq', '-o=json', '-I=0', '.'], input=taskfile.read_text(),
+                                        capture_output=True, text=True, check=True)
+                doc = json.loads(parsed.stdout)
+                has_task = isinstance(doc, dict) and isinstance(doc.get('tasks'), dict) and 'triage' in doc['tasks']
+            except (OSError, UnicodeError, ValueError, subprocess.SubprocessError):
+                pass  # An unreadable or malformed Taskfile cannot prove a supervised entry point.
         if has_task:
             commands.append(shlex.join(['task', '--dir', str(checkout), 'triage', '--', '--execute', note]))
         else:
