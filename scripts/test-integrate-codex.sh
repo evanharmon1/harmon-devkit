@@ -2864,10 +2864,14 @@ set -e
 
 echo "==> retry preserves a pre-existing short timeout"
 new_cycle
-jq '.trigger_floor = 0 | .requested_at = "2026-01-01T00:00:00Z"' "$state" >"${state}.next"
+jq '.requested_at = "2026-01-01T00:00:00Z"' "$state" >"${state}.next"
 mv "${state}.next" "$state"
 "$helper" reserve --state "$state" --repo example/repo --pr 493 --head "$head_sha" --attempt 2 >/dev/null || fail 'retry with trigger floor failed'
 jq -e --argjson id "$trigger_id" '.trigger_floor == $id and .previous_trigger_comment_id == $id' "$state" >/dev/null || fail 'retry did not advance the trigger floor'
+new_cycle
+printf '%s\n' "$new_live_head" >"${fixtures}/head"
+"$helper" reserve --state "$state" --repo example/repo --pr 493 --head "$new_live_head" --attempt 1 >/dev/null || fail 'new-head reservation without settlement failed'
+jq -e --argjson id "$trigger_id" '.trigger_floor == $id and .previous_head_trigger_comment_id == $id' "$state" >/dev/null || fail 'new head omitted its prior trigger floor'
 new_cycle
 jq '.timeout_min = 5 | .run_id = "legacy-short" | .requested_at = "2026-07-31T07:00:00Z"' "$state" >"${state}.next"
 mv "${state}.next" "$state"
@@ -2946,7 +2950,8 @@ if "$helper" settle-reservation --state "$state" --note 'uncertain POST' >"${tes
 fi
 cmp "$state" "${test_tmp}/intent-before.json" || fail 'same-head refusal changed state'
 printf '%s\n' "$new_live_head" >"${fixtures}/head"
-jq --argjson actor "$trusted_trigger_actor_id" '[[. | .user.id = $actor | .id = 123 | .created_at = "2099-01-01T00:00:00Z"]]' \
+jq --argjson actor "$trusted_trigger_actor_id" --argjson other "$outsider_id" \
+    '[[. | .user.id = $actor | .id = 123 | .created_at = "2099-01-01T00:00:00Z", (. | .user.id = $other | .id = 999)]]' \
     "${fixtures}/trigger.json" >"${fixtures}/comments.pages.json"
 jq '.finder = {slug:"named-codex",trigger_mechanism:"review-comment",trigger_body:"@codex review"}' "$state" >"${state}.next"
 mv "${state}.next" "$state"
@@ -2972,8 +2977,35 @@ jq -e --slurpfile before "${test_tmp}/intent-before.json" '
     .spent_reservations[-1].head == $before[0].head and
     .spent_reservations[-1].attempt == $before[0].attempt
 ' "$state" >/dev/null || fail 'settlement refunded or lost the reservation'
+cp "$state" "${test_tmp}/spent-with-floor.json"
+jq 'del(.trigger_floor)' "$state" >"${state}.next"
+mv "${state}.next" "$state"
+cp "$state" "${test_tmp}/spent-no-floor.json"
+if "$helper" reserve --state "$state" --repo example/repo --pr 493 --head "$new_live_head" --attempt 1 >"${test_tmp}/spent-no-floor.out" 2>&1; then
+    fail 'replacement accepted a spent reservation without a floor'
+fi
+grep -Fq 'settled reservation has no valid trigger floor' "${test_tmp}/spent-no-floor.out" || fail 'spent floor refusal gave wrong reason'
+cmp "$state" "${test_tmp}/spent-no-floor.json" || fail 'spent floor refusal changed state'
+cp "${test_tmp}/spent-with-floor.json" "$state"
 "$helper" reserve --state "$state" --repo example/repo --pr 493 --head "$new_live_head" --attempt 1 >/dev/null || fail 'replacement after settlement failed'
 jq -e '.trigger_floor == 123' "$state" >/dev/null || fail 'replacement lost trigger floor'
+printf '%s\n' '[[]]' >"${fixtures}/comments.pages.json"
+echo "==> a later head excludes the replacement's attached trigger"
+broker_state="$(git rev-parse --git-path integrate-codex/example/repo/493.json)"
+mkdir -p "$(dirname "$broker_state")"
+jq '.phase = "attached" | .trigger_comment_id = 200 | .previous_head_trigger_comment_id = 300 |
+    .requested_at = "2026-01-01T00:00:00Z"' "$state" >"$broker_state"
+later_head="$(printf '%040d' 7)"
+printf '%s\n' "$later_head" >"${fixtures}/head"
+"$helper" reserve --state "$broker_state" --repo example/repo --pr 493 --head "$later_head" --attempt 1 >/dev/null || fail 'later-head reservation failed'
+jq --argjson actor "$trusted_trigger_actor_id" '[[. | .user.id = $actor | .id = 200]]' "${fixtures}/trigger.json" >"${fixtures}/comments.pages.json"
+: >"${fixtures}/post-attempts"
+if "$fixture_asset_dir/gh-write-broker.sh" trigger --repo example/repo --pr 493 >"${test_tmp}/later-floor.out" 2>&1; then
+    fail 'later head adopted the earlier trigger'
+fi
+[ -s "${fixtures}/post-attempts" ] || fail 'later head did not attempt a fresh trigger'
+jq -e '.trigger_floor == 300 and .previous_head_trigger_comment_id == 200' "$broker_state" >/dev/null || fail 'later head retained a stale floor'
+rm -f "$broker_state" "${broker_state%.json}.spend.json"
 printf '%s\n' '[[]]' >"${fixtures}/comments.pages.json"
 jq '.phase = "attached"' "$state" >"${state}.next"
 mv "${state}.next" "$state"
@@ -3262,7 +3294,49 @@ if "$helper" release --state "$broker_state" --note 'uncertain POST' --now "$bro
     fail 'uncertain broker POST was refunded'
 fi
 jq -e '.post_intent == true and .phase == "reserved"' "$broker_state" >/dev/null || fail 'POST intent not retained'
-[ "$(stat -c %a "$broker_state")" = 600 ] || fail 'broker state permissions are not 0600'
+portable_mode() {
+    stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"
+}
+broker_mode=$(portable_mode "$broker_state")
+[ "$broker_mode" = 600 ] || fail 'broker state permissions are not 0600'
+bsd_mode=$(
+    stat() {
+        [ "$1" = -f ] && [ "$2" = %Lp ] && [ "$3" = "$broker_state" ] || return 1
+        printf '%s\n' 600
+    }
+    portable_mode "$broker_state"
+)
+[ "$bsd_mode" = 600 ] || fail 'portable mode read did not use the BSD fallback'
+(
+    . "$fixture_asset_dir/gh-write-broker.sh"
+    mktemp() {
+        local path
+        path=$(command mktemp "$@") || return 1
+        chmod 666 "$path"
+        printf '%s\n' "$path"
+    }
+    write_state "${test_tmp}/mode-state.json" '{}'
+)
+written_mode=$(portable_mode "${test_tmp}/mode-state.json")
+[ "$written_mode" = 600 ] || fail 'state writer did not restrict a loose temporary file'
+echo "==> checker state-write failures retain their diagnostic and exit status"
+readonly_state_dir="${test_tmp}/readonly-state"
+mkdir "$readonly_state_dir"
+chmod 500 "$readonly_state_dir"
+checker_write_rc=0
+(
+    . "$fixture_asset_dir/gh-write-broker.sh"
+    die() {
+        printf 'codex-cloud-review: %s\n' "$*" >&2
+        exit 2
+    }
+    eval "$(sed -n '/^checker_write_state() {/,/^}/p' "$helper")"
+    checker_write_state "${readonly_state_dir}/state.json" '{}'
+) >"${test_tmp}/checker-write.out" 2>&1 || checker_write_rc=$?
+chmod 700 "$readonly_state_dir"
+[ "$checker_write_rc" -eq 2 ] || fail "checker write failure returned $checker_write_rc instead of 2"
+grep -Fq "cannot write state file: ${readonly_state_dir}/state.json" "${test_tmp}/checker-write.out" ||
+    fail 'checker write failure omitted the state path'
 if (
     . "$fixture_asset_dir/gh-write-broker.sh"
     mv() { return 1; } # shell-robustness: ok — inject a rename failure

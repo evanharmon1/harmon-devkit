@@ -457,6 +457,10 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 # shellcheck source=gh-write-broker.sh
 . "$SCRIPT_DIR/gh-write-broker.sh"
 
+checker_write_state() {
+    write_state "$1" "$2" || die "cannot write state file: $1"
+}
+
 valid_time() {
     grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$' <<<"$1"
 }
@@ -570,7 +574,7 @@ persist_adopted_timeout() {
     [ "$timeout_min_adopted" = 1 ] || return 0
     payload=$(jq --argjson timeout_min "$timeout_min" \
         '.version = 2 | .timeout_min = $timeout_min' "$state_file")
-    write_state "$state_file" "$payload"
+    checker_write_state "$state_file" "$payload"
 }
 
 now_utc() {
@@ -1497,7 +1501,7 @@ persist_quota_evidence() {
          .quota_exhausted_at = $detected |
          .quota_reset_at = (if $reset == "" then null else $reset end)' \
         "$state_file") || die "cannot record the usage-limit answer"
-    write_state "$state_file" "$payload"
+    checker_write_state "$state_file" "$payload"
 }
 
 # Reports the usage-limit answer and stops. Codex cloud-review cycle 2 on PR
@@ -2550,6 +2554,8 @@ reserve)
     superseded_reservations='[]'
     spent_reservations='[]'
     trigger_floor=null
+    old_trigger_comment_id=null
+    old_previous_head_trigger_comment_id=null
     previous_head_trigger_comment_id=null
     replaced_trigger_comment_id=
     carried_first_trigger_comment_id=
@@ -2560,7 +2566,9 @@ reserve)
         old_head=$(jq -r '.head' "$state_file")
         old_attempt=$(jq -r '.attempt' "$state_file")
         old_phase=$(jq -r '.phase' "$state_file")
+        old_trigger_comment_id=$(jq -r '.trigger_comment_id // null' "$state_file")
         previous_head_trigger_comment_id=$(jq -r '.previous_head_trigger_comment_id // null' "$state_file")
+        old_previous_head_trigger_comment_id=$previous_head_trigger_comment_id
         if [ "$old_head" != "$head" ]; then
             previous_head_trigger_comment_id=$(jq -r '.trigger_comment_id // .previous_trigger_comment_id // .previous_head_trigger_comment_id // null' "$state_file")
         fi
@@ -3053,12 +3061,19 @@ reserve)
         valid_uint "$replaced_trigger_comment_id" ||
             die "attempt 1 state has an invalid trigger id to carry forward"
         payload_previous_trigger_comment_id=$replaced_trigger_comment_id
-        if [ "$trigger_floor" != null ] && [ "$replaced_trigger_comment_id" -gt "$trigger_floor" ]; then
-            trigger_floor=$replaced_trigger_comment_id
-        fi
     else
         payload_previous_trigger_comment_id=null
     fi
+    # Every known prior trigger is an exclusive adoption boundary, including
+    # one attached on a different head or before floors were introduced.
+    for prior_trigger in "$previous_head_trigger_comment_id" "$old_previous_head_trigger_comment_id" \
+        "$old_trigger_comment_id" "${replaced_trigger_comment_id:-null}"; do
+        [ "$prior_trigger" != null ] || continue
+        valid_uint "$prior_trigger" || die "invalid prior trigger id"
+        if [ "$trigger_floor" = null ] || [ "$prior_trigger" -gt "$trigger_floor" ]; then
+            trigger_floor=$prior_trigger
+        fi
+    done
 
     # Greptile, P1 (confirmed): the sidecar used to be written here, BEFORE the
     # reservation state. A failed `write_state` then left spend recorded for a
@@ -3138,7 +3153,7 @@ reserve)
         }')
     write_state "$state_file" "$payload" || {
         restore_spend
-        die "cannot write the reservation state; the run's spend is left as it was"
+        die "cannot write the reservation state $state_file; the run's spend is left as it was"
     }
     if [ -n "$run_id" ]; then
         [ -f "$spend_file" ] || printf '{}' >"$spend_file"
@@ -3183,7 +3198,7 @@ settle-reservation)
           [{head:.head, attempt:.attempt, reserved_at:.reserved_at, settled_at:$at, reason:$reason}]) |
         .phase = "spent" | .trigger_floor = $floor
     ' "$state_file") || die "cannot prepare spent reservation"
-    write_state "$state_file" "$payload"
+    checker_write_state "$state_file" "$payload"
     release_state_lock
     printf '%s\n' "$payload"
     ;;
@@ -3251,7 +3266,7 @@ release)
                 '.[$r] == {charged:$c, exempt:$e}' "${release_spend}.next" >/dev/null ||
             die "cannot prepare spend sidecar; reservation unchanged"
     fi
-    write_state "$state_file" "$payload"
+    checker_write_state "$state_file" "$payload"
     if [ -n "$release_run" ]; then
         mv "${release_spend}.next" "$release_spend" ||
             die "reservation released but spend sidecar repair failed; preserve released state and reconcile before removing it"
@@ -3326,7 +3341,7 @@ attach)
               .trigger_comment_id = null |
               .requested_at = $requested_at
             ' "$state_file")
-        write_state "$state_file" "$payload"
+        checker_write_state "$state_file" "$payload"
         release_state_lock
         printf '%s\n' "$payload"
         exit 0
@@ -3662,7 +3677,7 @@ attach)
           .check_suite_boundary = (if $check_suite_boundary == ""
             then null else $check_suite_boundary end)
         ' "$state_file")
-    write_state "$state_file" "$payload"
+    checker_write_state "$state_file" "$payload"
     release_state_lock
     printf '%s\n' "$payload"
     ;;
@@ -3893,7 +3908,7 @@ carry)
             carried_at: $carried_at
           }
         ' "$state_file")
-    write_state "$state_file" "$carry_payload"
+    checker_write_state "$state_file" "$carry_payload"
     release_state_lock
     emit carried \
         "the reviewed change is unchanged (change identity $carry_head_identity); the clean verdict for $carry_cycle_head attests $head with no cycle spent" \
@@ -6466,7 +6481,7 @@ settle)
             }]
           )
         ' "$state_file")
-    write_state "$state_file" "$payload"
+    checker_write_state "$state_file" "$payload"
     release_state_lock
     printf '%s\n' "$payload"
     ;;
