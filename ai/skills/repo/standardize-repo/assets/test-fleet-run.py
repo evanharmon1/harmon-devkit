@@ -2,15 +2,18 @@
 """Offline fleet builder contracts; fake executables prohibit live GitHub calls."""
 import importlib.util
 import copy
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 import re
 import shlex
 import shutil
+import socket
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import types
 import unittest
 import unittest.mock
@@ -70,6 +73,7 @@ class FleetRunTest(unittest.TestCase):
         fake = self.bin / 'gh'
         fake.write_text('''#!/usr/bin/env python3
 import json, os, sys
+from urllib.request import build_opener, ProxyHandler
 from pathlib import Path
 p=Path(os.environ['FAKE_STORE']); s=json.loads(p.read_text()); a=sys.argv[1:]
 with open(os.environ['FAKE_LOG'], 'a') as f: f.write(json.dumps(a)+'\\n')
@@ -84,6 +88,8 @@ if a[:2] in (['issue','create'], ['issue','edit']):
   n=int(a[2]); s['issues'][repo][str(n)].update(body=body,title=title)
  p.write_text(json.dumps(s)); print('https://github.com/'+(repo.title() if s.get('canonical_case') else repo)+'/issues/'+str(n)); sys.exit(0)
 method=value('--method'); endpoint=next(x for x in a if x.startswith('repos/') or x == 'user')
+if endpoint == os.environ.get('FAKE_REDIRECT_ENDPOINT'):
+ print(build_opener(ProxyHandler({})).open(os.environ['FAKE_REDIRECT_URL'], timeout=5).read().decode()); sys.exit(0)
 if endpoint == 'user': print(json.dumps(dict(id=s.get('actor',1)))); sys.exit(0)
 parts=endpoint.split('/'); repo='/'.join(parts[1:3]); tail='/'.join(parts[3:]).split('?')[0]
 if repo in s.get('unavailable_repos',[]):
@@ -304,10 +310,65 @@ if name=='triage-apply.sh':
         self.assertEqual(self.state()['creates'], 3)
 
     def test_non_github_host_refused_before_calls(self):
+        plan = self.plan()
+        for host in ['enterprise.example', '']:
+            with self.subTest(host=host):
+                os.environ['GH_HOST'] = host
+                with self.assertRaisesRegex(ValueError, 'GH_HOST'):
+                    self.run.command(['gh', 'api', '--method', 'GET', 'user'])
+                with unittest.mock.patch.object(self.run, 'command', side_effect=AssertionError('called')):
+                    with self.assertRaisesRegex(ValueError, 'GH_HOST'):
+                        self.run.publish(plan, self.root / 'output', self.skills, self.run.digest(plan))
+                self.assertFalse(self.log.exists())
+
+    def test_status_refuses_non_github_host(self):
+        self.publish()
         os.environ['GH_HOST'] = 'enterprise.example'
+        self.log.unlink()
         with self.assertRaisesRegex(ValueError, 'GH_HOST'):
-            self.publish()
+            self.run.status(self.plan(), self.root / 'output', self.skills)
         self.assertFalse(self.log.exists())
+
+    def test_status_refuses_transferred_issue_after_http_redirect(self):
+        self.publish()
+        issue = copy.deepcopy(self.state()['issues']['fleet/home']['10'])
+        issue['repository_url'] = 'https://api.github.com/repos/other/repo'
+        requests = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                requests.append(self.path)
+                if self.path == '/original':
+                    self.send_response(301)
+                    self.send_header('Location', '/transferred')
+                    self.end_headers()
+                else:
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(json.dumps(issue).encode())
+
+            def log_message(self, format, *args):
+                pass
+
+        server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with socket.socket() as closed_proxy:
+                closed_proxy.bind(('127.0.0.1', 0))
+                with unittest.mock.patch.dict(os.environ, {
+                    'FAKE_REDIRECT_ENDPOINT': 'repos/fleet/home/issues/10',
+                    'FAKE_REDIRECT_URL': f'http://127.0.0.1:{server.server_port}/original',
+                    'http_proxy': f'http://127.0.0.1:{closed_proxy.getsockname()[1]}',
+                    'no_proxy': '',
+                }):
+                    with self.assertRaisesRegex(ValueError, 'saved issue transferred from fleet/home'):
+                        self.run.status(self.plan(), self.root / 'output', self.skills)
+            self.assertEqual(requests, ['/original', '/transferred'])
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
 
     def test_renamed_saved_repository_refused_before_creation(self):
         self.publish()
