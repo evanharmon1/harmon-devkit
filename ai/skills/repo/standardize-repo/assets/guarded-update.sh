@@ -118,6 +118,55 @@ run_guarded_copier() {
         copier "$@"
 }
 
+# Snapshot the reviewed data before checking it; Copier reads this same file.
+# The private snapshot does not defend against a process owned by this user
+# that deliberately targets it. Cleanup runs on normal exit and signals.
+guarded_snapshot_data() {
+    GUARDED_SNAPSHOT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/guarded-answers.XXXXXXXX")" || return 1
+    trap 'rm -rf -- "$GUARDED_SNAPSHOT_DIR"' EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    chmod 700 "$GUARDED_SNAPSHOT_DIR" || return 1
+    cp -- "$1" "$GUARDED_SNAPSHOT_DIR/data.yml" || return 1
+    chmod 400 "$GUARDED_SNAPSHOT_DIR/data.yml" || return 1
+    GUARDED_SNAPSHOT_DATA="$GUARDED_SNAPSHOT_DIR/data.yml"
+}
+
+guarded_copy() {
+    [ "$#" -eq 7 ] || {
+        guarded_update_usage
+        return 2
+    }
+    local copy_mode="$1" copy_source="$2" copy_destination="$3" copy_data="$4"
+    local copy_recorded="$5" copy_commit="$6" copy_state="$7"
+    case "$copy_mode" in adopt | new-repo) ;; *)
+        guarded_update_usage
+        return 2
+        ;;
+    esac
+    if [ -f "$copy_destination/.copier-answers.yml" ]; then
+        [ "$copy_recorded" != none ] && [ "$copy_recorded" -ef "$copy_destination/.copier-answers.yml" ] || {
+            echo "recorded answers must name the destination answers file" >&2
+            return 1
+        }
+    elif [ "$copy_recorded" != none ]; then
+        echo "destination has no recorded answers file" >&2
+        return 1
+    fi
+    guarded_snapshot_data "$copy_data" || return 1
+    "$GUARDED_UPDATE_SKILL_DIR"/assets/confirm-answers.sh --check \
+        --data-file "$GUARDED_SNAPSHOT_DATA" --recorded "$copy_recorded" \
+        --template-commit "$copy_commit" --state-dir "$copy_state" || return 1
+    if [ "$copy_mode" = adopt ]; then
+        copier copy --trust "$copy_source" "$copy_destination" \
+            --vcs-ref="$copy_commit" --defaults --overwrite --data-file "$GUARDED_SNAPSHOT_DATA"
+    else
+        copier copy "$copy_source" "$copy_destination" \
+            --trust --vcs-ref="$copy_commit" --defaults --data-file "$GUARDED_SNAPSHOT_DATA"
+    fi
+}
+
 # Restore the values prepare froze. Every subcommand after prepare starts here.
 guarded_update_load_frozen() {
     GUARDED_STATE="${1:-.copier-guarded-update}"
@@ -3340,8 +3389,9 @@ guarded_update_present() {
 # The --pretend preview: the same confirmed answers, nothing written.
 guarded_update_preview() {
     guarded_update_load || exit 1
+    guarded_snapshot_data "$REVIEWED_DATA" || exit 1
     "$GUARDED_UPDATE_SKILL_DIR"/assets/confirm-answers.sh --check \
-        --data-file "$REVIEWED_DATA" \
+        --data-file "$GUARDED_SNAPSHOT_DATA" \
         --recorded "$GUARDED_STATE/original-answers.yml" \
         --template-commit "$HARMON_INIT_COMMIT" \
         --state-dir "$GUARDED_STATE" ||
@@ -3351,7 +3401,7 @@ guarded_update_preview() {
         }
     run_guarded_copier update --trust --defaults --pretend \
         --vcs-ref="$HARMON_INIT_COMMIT" \
-        --data-file="$REVIEWED_DATA"
+        --data-file="$GUARDED_SNAPSHOT_DATA"
     guarded_update_apply_floors preview
 }
 
@@ -3420,8 +3470,9 @@ guarded_update_apply() {
             echo "apply already started; do not rerun Copier—continue with applied-state validation" >&2
             exit 1
         }
+    guarded_snapshot_data "$REVIEWED_DATA" || exit 1
     "$GUARDED_UPDATE_SKILL_DIR"/assets/confirm-answers.sh --check \
-        --data-file "$REVIEWED_DATA" \
+        --data-file "$GUARDED_SNAPSHOT_DATA" \
         --recorded "$GUARDED_STATE/original-answers.yml" \
         --template-commit "$HARMON_INIT_COMMIT" \
         --state-dir "$GUARDED_STATE" ||
@@ -3437,7 +3488,7 @@ guarded_update_apply() {
         }
     if run_guarded_copier update --trust --defaults \
         --vcs-ref="$HARMON_INIT_COMMIT" \
-        --data-file="$REVIEWED_DATA"; then
+        --data-file="$GUARDED_SNAPSHOT_DATA"; then
         guarded_update_apply_floors apply ||
             {
                 echo "toolchain floor application failed; preserve the applying phase and use the rollback path" >&2
@@ -3862,6 +3913,7 @@ guarded_update_rollback() {
 
 guarded_update_usage() {
     echo "usage: guarded-update.sh prepare|discover|rehearse|present [--confirm]|apply [--pretend]|reconcile|promote|rollback" >&2
+    echo "       guarded-update.sh copy <adopt|new-repo> <source> <destination> <data> <recorded|none> <commit> <state-dir>" >&2
     echo "       (run from the repository root)" >&2
     echo "       . guarded-update.sh load [state-dir]  (bash; restores the frozen values)" >&2
 }
@@ -3880,6 +3932,10 @@ if [ "${BASH_SOURCE[0]}" != "$0" ]; then
 else
     set -eu
     case "${1:-}" in
+    copy)
+        shift
+        guarded_copy "$@"
+        ;;
     prepare) guarded_update_prepare ;;
     discover) guarded_update_discover ;;
     rehearse) guarded_update_rehearse ;;

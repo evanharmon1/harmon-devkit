@@ -19,7 +19,7 @@ standardize historical rigor expansion stays in the past tense	stays	scripts/tes
 the confirmation asset never invokes copier as a command	present	ai/skills/repo/standardize-repo/assets/test-guarded-update.sh
 mode-update presents every active question, not the reviewed subset	present	ai/skills/repo/standardize-repo/assets/test-guarded-update.sh
 mode-update never narrows the confirmation table to reviewed-keys	present	ai/skills/repo/standardize-repo/assets/test-guarded-update.sh
-every mode's --check binds the recorded answers too	present	ai/skills/repo/standardize-repo/assets/test-guarded-update.sh
+the coupled asset checks recorded answers	present	ai/skills/repo/standardize-repo/assets/test-guarded-update.sh
 mode-update checks the confirmation before the --pretend rehearsal	present	ai/skills/repo/standardize-repo/assets/test-guarded-update.sh
 standards catalog covers fixed Status handling and old pins	stays	scripts/test-skills.sh
 $retired_fields_doc does not prescribe the retired field list	stays	scripts/test-skills.sh
@@ -34,7 +34,7 @@ update guidance removes the vendored foreman tree on migration	stays	scripts/tes
 update guidance sweeps every retired foreman artifact	stays	scripts/test-skills.sh
 update guidance branches the migration on the use_foreman answer	stays	scripts/test-skills.sh
 inventory guidance gates the wrapper proof on the reviewed answer	stays	scripts/test-skills.sh
-update guidance passes one frozen reviewed-data file to rehearsal, preview and apply	rehearse	ai/skills/repo/standardize-repo/assets/test-guarded-update.sh
+preview and apply consume checked data snapshots	rehearse	ai/skills/repo/standardize-repo/assets/test-guarded-update.sh
 update guidance starts from the recorded CodeRabbit answer	discover	ai/skills/repo/standardize-repo/assets/test-guarded-update.sh
 update guidance starts from the recorded Codex cloud answer	discover	ai/skills/repo/standardize-repo/assets/test-guarded-update.sh
 update guidance reviews the Codex controller and conditional option	discover	ai/skills/repo/standardize-repo/assets/test-guarded-update.sh

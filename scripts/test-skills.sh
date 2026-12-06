@@ -2787,8 +2787,11 @@ expect_ok "the confirmation asset is executable (and 100755 in the index)" \
     sh "$repo"
 for guarded_mode in mode-update mode-adopt-existing mode-new-repo; do
     guarded_doc="$(standardize_reference "$guarded_mode.md")"
-    expect_ok "$guarded_mode gates its trusted run on confirm-answers.sh --check" \
-        grep -qF 'assets/confirm-answers.sh --check' "$guarded_doc"
+    if [ "$guarded_mode" = mode-update ]; then
+        expect_ok "$guarded_mode invokes guarded apply" grep -qF 'guarded-update.sh apply' "$guarded_doc"
+    else
+        expect_ok "$guarded_mode invokes coupled copy" grep -qF 'assets/guarded-update.sh copy' "$guarded_doc"
+    fi
     expect_ok "$guarded_mode presents the resolved answers before confirming" \
         grep -qF -- '--template-copier' "$guarded_doc"
     expect_ok "$guarded_mode names the auto-mode classifier denial" \
@@ -2797,7 +2800,7 @@ for guarded_mode in mode-update mode-adopt-existing mode-new-repo; do
         grep -qF 'never self-grant permissions' "$guarded_doc"
     # In update mode the asset starts Copier (#2043), so the rule a user may add
     # names the asset's apply, not copier.
-    guarded_rule='Bash\(copier (update|copy):\*\)'
+    guarded_rule='Bash\(assets/guarded-update\.sh copy:\*\)'
     [ "$guarded_mode" != mode-update ] ||
         guarded_rule='Bash\(assets/guarded-update\.sh apply:\*\)'
     expect_ok "$guarded_mode names the permission rule the user may add" \
@@ -4450,9 +4453,9 @@ expect_ok "production guidance verifies the selected tag with the Copier source"
     "$STANDARDIZE_REFS/mode-new-repo.md"
 expect_ok "new-repo production commands use the verified canonical source" \
     test "$(grep -Fc 'copier copy "$HARMON_INIT_SOURCE" <dest>' \
-        "$STANDARDIZE_REFS/mode-new-repo.md")" -eq 2
+        "$STANDARDIZE_REFS/mode-new-repo.md")" -eq 1
 expect_ok "adopt guidance uses the verified canonical source" \
-    grep -qF 'copier copy --trust "$HARMON_INIT_SOURCE" .' \
+    grep -qF 'guarded-update.sh copy adopt "$HARMON_INIT_SOURCE" .' \
     "$STANDARDIZE_REFS/mode-adopt-existing.md"
 for canonical_doc in \
     "$STANDARDIZE_REFS/mode-new-repo.md" \
@@ -4653,11 +4656,14 @@ expect_ok "status setup keeps CodeRabbit access removal human-visible" \
     grep -qF 'checkline unknown "CodeRabbit app access"' \
     "$repo/scripts/status.sh"
 expect_ok "new-repo production scaffolding pins the immutable verified commit" \
-    test "$(grep -Fc -- '--trust --vcs-ref="$HARMON_INIT_COMMIT"' \
-        "$STANDARDIZE_REFS/mode-new-repo.md")" -eq 2
+    sh -c 'grep -qF -- "--trust --vcs-ref=\"\$HARMON_INIT_COMMIT\"" "$1" &&
+        grep -qF -- "\"\$HARMON_INIT_COMMIT\"" "$1" &&
+        grep -qF -- "--vcs-ref=\"\$copy_commit\"" "$2"' sh \
+    "$STANDARDIZE_REFS/mode-new-repo.md" "$STANDARDIZE_ASSETS/guarded-update.sh"
 expect_ok "adopt production scaffolding pins the immutable verified commit" \
-    grep -qF -- '--vcs-ref="$HARMON_INIT_COMMIT"' \
-    "$STANDARDIZE_REFS/mode-adopt-existing.md"
+    sh -c 'grep -qF -- "\"\$HARMON_INIT_COMMIT\"" "$1" &&
+        grep -qF -- "--vcs-ref=\"\$copy_commit\"" "$2"' sh \
+    "$STANDARDIZE_REFS/mode-adopt-existing.md" "$STANDARDIZE_ASSETS/guarded-update.sh"
 expect_fail "production copy commands do not reuse the mutable release tag" \
     grep -RF -- '--vcs-ref="$HARMON_INIT_REF"' \
     "$STANDARDIZE_SKILL" \

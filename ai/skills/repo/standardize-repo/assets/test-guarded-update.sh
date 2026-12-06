@@ -1068,8 +1068,8 @@ fx_phrases() { # fx_phrases <file> <phrase>...: each phrase, whitespace-folded
 fx_checkpoint_note() {
     local out update_run copy_run grant
     update_run='In update mode it is `guarded-update.sh apply`'
-    copy_run='In adopt-existing and new-repo it is `copier copy --trust`'
-    grant='An allowlist such as `Bash(copier copy:*)`, or one covering `guarded-update.sh apply`, is a standing grant that authorizes every later trusted run'
+    copy_run='In adopt-existing and new-repo it is `guarded-update.sh copy`'
+    grant='An allowlist such as `Bash(assets/guarded-update.sh copy:*)`, or one covering `guarded-update.sh apply`, is a standing grant that authorizes every later trusted run'
     "$STANDARDIZE_ASSETS/confirm-answers.sh" --batch "$FX/batch.json" \
         >"$FX/batch.out" 2>&1 || return 1
     for out in "$FX/present.out" "$FX/batch.out"; do
@@ -1149,10 +1149,18 @@ expect_ok "the apply recorded the target's new question with its reviewed answer
     sh -c 'test "$(yq -r .new_flag "$1")" = false &&
         test "$(yq -r ._commit "$1")" != "$2"' sh \
     "$FX_CASE/.copier-answers.yml" "$FX_BASELINE"
-expect_ok "the preview and the apply each ran Copier once, with one argument set" \
-    test "$(cat "$FX_CASE.copier-log")" = "$(printf '%s\n' \
-        "update --trust --defaults --pretend --vcs-ref=$FX_TARGET_COMMIT --data-file=.copier-guarded-update/reviewed-data.yml" \
-        "update --trust --defaults --vcs-ref=$FX_TARGET_COMMIT --data-file=.copier-guarded-update/reviewed-data.yml")"
+fx_snapshot_invocations() {
+    local preview apply preview_path apply_path
+    [ "$(wc -l <"$FX_CASE.copier-log")" -eq 2 ] || return 1
+    preview="$(sed -n '1p' "$FX_CASE.copier-log")"
+    apply="$(sed -n '2p' "$FX_CASE.copier-log")"
+    case "$preview" in "update --trust --defaults --pretend --vcs-ref=$FX_TARGET_COMMIT --data-file="*) ;; *) return 1 ;; esac
+    case "$apply" in "update --trust --defaults --vcs-ref=$FX_TARGET_COMMIT --data-file="*) ;; *) return 1 ;; esac
+    preview_path="${preview##*--data-file=}"
+    apply_path="${apply##*--data-file=}"
+    [ "$preview_path" != "$apply_path" ] && [ ! -e "$preview_path" ] && [ ! -e "$apply_path" ]
+}
+expect_ok "preview and apply use separate cleaned snapshots" fx_snapshot_invocations
 : >"$FX_CASE.copier-log"
 # Back to the prepared tree, so every binding holds and only the phase refuses.
 git -C "$FX_CASE" reset -q --hard
@@ -1469,13 +1477,8 @@ expect_ok "mode-update presents every active question, not the reviewed subset" 
 expect_fail "mode-update never narrows the confirmation table to reviewed-keys" \
     grep -qF -- '--active-keys "$GUARDED_STATE/reviewed-keys"' \
     "$UPDATE_PROCEDURE"
-expect_ok "every mode's --check binds the recorded answers too" \
-    sh -c 'for d in "$2" "$1/mode-adopt-existing.md" "$1/mode-new-repo.md"; do
-        awk "/assets\/confirm-answers.sh --check/ { inblock = 1; next }
-             inblock && /--recorded/ { found++ }
-             inblock && /--state-dir/ { inblock = 0 }
-             END { exit found > 0 ? 0 : 1 }" "$d" || exit 1
-    done' sh "$STANDARDIZE_REFS" "$UPDATE_PROCEDURE"
+expect_ok "the coupled asset checks recorded answers" \
+    grep -qF -- '--recorded "$copy_recorded"' "$UPDATE_PROCEDURE"
 expect_ok "mode-update checks the confirmation before the --pretend rehearsal" \
     sh -c 'awk "/assets\/confirm-answers.sh --check/ { seen = 1 } /run_guarded_copier update --trust --defaults --pretend/ { exit seen ? 0 : 1 }" "$1"' \
     sh "$UPDATE_PROCEDURE"
@@ -1580,13 +1583,11 @@ expect_ok "update guidance loads the frozen values before promote removes them" 
 # Moved unchanged with the code they cover, in their original order; like the
 # prepare/discover assertions above, they read the whole procedure, with the
 # asset in the place its steps ran.
-# Rehearsal, preview and apply must all be handed the SAME frozen payload — a
-# rehearsal run with different answers predicts a different update. Since
-# #2043 all three sites are in the asset, and none is left in the Markdown.
-expect_ok "update guidance passes one frozen reviewed-data file to rehearsal, preview and apply" \
-    sh -c 'test "$(grep -Fc -- "--data-file=\"\$REVIEWED_DATA\"" "$1")" -eq 3 &&
-        test "$(grep -Fc -- "--data-file=\"\$REVIEWED_DATA\"" "$2")" -eq 3' sh \
-    "$GUARDED_UPDATE" "$UPDATE_PROCEDURE"
+# The rehearsal uses reviewed data; preview and apply use checked snapshots.
+expect_ok "preview and apply consume checked data snapshots" \
+    sh -c 'test "$(grep -Fc -- "--data-file=\"\$REVIEWED_DATA\"" "$1")" -eq 1 &&
+        test "$(grep -Fc -- "--data-file=\"\$GUARDED_SNAPSHOT_DATA\"" "$1")" -eq 2' sh \
+    "$GUARDED_UPDATE"
 # The §1 non-adoption classifier is lifted out of the asset (it sits in the
 # assembled procedure, #2042) and RUN against the
 # guarded-update fixture far below, so the marker pair has to stay unique: a
@@ -2155,13 +2156,14 @@ rehearsal_mirrors_apply() {
             'run_guarded_copier update --trust --defaults --pretend \')" &&
         apply="$(copier_update_args "$GUARDED_UPDATE" \
             'if run_guarded_copier update --trust --defaults \')" || return 1
+    rehearsal="${rehearsal//\$REVIEWED_DATA/\$GUARDED_SNAPSHOT_DATA}"
     [ "$(grep -cxF -- --skip-tasks <<<"$rehearsal")" -eq 1 ] &&
         [ "$(tail -n 1 <<<"$rehearsal")" = '"$NONADOPT_SCRATCH/repo"' ] &&
         [ "$(sed '$d' <<<"$rehearsal" | grep -vxF -- --skip-tasks)" = "$apply" ] &&
         [ "$(grep -cxF -- --pretend <<<"$preview")" -eq 1 ] &&
         [ "$(grep -vxF -- --pretend <<<"$preview")" = "$apply" ] &&
         [ "$apply" = "$(printf '%s\n' --trust --defaults \
-            '--vcs-ref="$HARMON_INIT_COMMIT"' '--data-file="$REVIEWED_DATA"')" ]
+            '--vcs-ref="$HARMON_INIT_COMMIT"' '--data-file="$GUARDED_SNAPSHOT_DATA"')" ]
 }
 expect_ok "the rehearsal mirrors the real update's invocation" \
     rehearsal_mirrors_apply

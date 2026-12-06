@@ -65,9 +65,11 @@ without modifying files) before recording `apply-phase=applied`:
 assets/guarded-update.sh apply
 ```
 
-The preview and the real invocation pass the same frozen reviewed-data file
-and the same `--vcs-ref`; no answer is retyped or omitted between those two
-steps. The `--check` is re-run immediately before the mutating call for the
+The preview and the real invocation each check and pass a private read-only
+snapshot of the frozen reviewed-data file and the same `--vcs-ref`; no answer
+is retyped or omitted between those two steps. Copier reads the destination's
+recorded answers itself, so a change to that file after the check is not
+prevented. The `--check` is re-run immediately before the mutating call for the
 same reason the OID freeze is re-verified: an answer edited between the
 rehearsal and the apply is an unconfirmed answer, and the gate fails closed
 rather than trusting the earlier approval. The `applying` phase is
