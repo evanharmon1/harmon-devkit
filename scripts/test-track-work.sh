@@ -3445,6 +3445,35 @@ PY_RECEIPT
 )" || fail "receipt key must hash canonical draft"
 [ "$(run_receipt -- "${receipt_create[@]}")" = 0 ] || fail "matching comma-joined labels must pass"
 [ "$(run_receipt -- "${receipt_create[@]}")" = 0 ] || fail "receipt must remain reusable"
+receipt_empty_rc=0
+GH_REPO="" GH_HOST="" "$receipt_verifier" --repo-root "$metadata_repo" -- "${receipt_create[@]}" \
+    >"$tmp/receipt.out" 2>&1 || receipt_empty_rc=$?
+[ "$receipt_empty_rc" = 2 ] || fail "empty GH_HOST must be refused"
+grep -qF 'GH_HOST must not be empty' "$tmp/receipt.out" || fail "empty GH_HOST refusal must name the cause"
+for receipt_op in edit-covered edit-label create-help edit-help; do
+    case "$receipt_op" in
+    edit-covered)
+        receipt_args=(gh issue edit 10 --repo testowner/testrepo --title 'Receipt contract')
+        expected_rc=2
+        ;;
+    edit-label)
+        receipt_args=(gh issue edit 10 --repo testowner/testrepo --add-label feature)
+        expected_rc=3
+        ;;
+    create-help)
+        receipt_args=(gh issue create --help)
+        expected_rc=3
+        ;;
+    edit-help)
+        receipt_args=(gh issue edit --help)
+        expected_rc=3
+        ;;
+    esac
+    receipt_empty_rc=0
+    GH_REPO="" GH_HOST="" "$receipt_verifier" --repo-root "$metadata_repo" -- "${receipt_args[@]}" \
+        >"$tmp/receipt.out" 2>&1 || receipt_empty_rc=$?
+    [ "$receipt_empty_rc" = "$expected_rc" ] || fail "empty GH_HOST: $receipt_op returned $receipt_empty_rc, expected $expected_rc"
+done
 
 echo "==> receipts: guarded fleet provisioning yields writable report bodies"
 fleet_epic="$tmp/fleet-epic.md"
