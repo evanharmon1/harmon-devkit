@@ -280,8 +280,11 @@ write that already passes. The write, each probe and the status audit have a
 failure and later repositories continue. The writer uses the target's own
 Taskfile and refuses targets without one. It refuses an output inside any
 target checkout before creating the output. A missing Taskfile records a failed
-status row; an interrupted writer terminates the running task's process group
-and saves the interruption in the snapshot when possible.
+status row. On SIGINT, SIGTERM, SIGHUP or SIGQUIT, the writer terminates the
+running child process group and saves known outcomes in the snapshot when
+possible; completed rows are retained, the interrupted operation is marked
+failed, and later work remains pending. An interruption during report
+publication saves the snapshot without retrying an already-written report.
 
 After every attempted task, including a failed task, the writer invokes
 `reconcile-probe.sh` and records the same item's new probe evidence. Only a

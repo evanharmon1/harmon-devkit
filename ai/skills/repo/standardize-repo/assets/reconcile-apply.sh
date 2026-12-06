@@ -81,12 +81,13 @@ def command(args, checkout, environment=None):
                           capture_output=True, text=True, errors='replace', check=False)
 
 
-def bounded(args, checkout, environment):
-    process = subprocess.Popen(args, cwd=checkout, env=environment, stdin=subprocess.DEVNULL,
+def bounded(args, checkout, environment, body=None):
+    process = subprocess.Popen(args, cwd=checkout, env=environment,
+                               stdin=subprocess.PIPE if body is not None else subprocess.DEVNULL,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                errors='replace', start_new_session=True)
     try:
-        stdout, stderr = process.communicate(timeout=TIMEOUT)
+        stdout, stderr = process.communicate(input=body, timeout=TIMEOUT)
     except BaseException as error:
         try:
             os.killpg(process.pid, signal.SIGKILL)
@@ -102,6 +103,15 @@ def bounded(args, checkout, environment):
             raise TimeoutError(f'timeout after {TIMEOUT:g}s') from None
         raise
     return subprocess.CompletedProcess(args, process.returncode, stdout, stderr)
+
+
+class ReportGitHub(report.GitHub):
+    def call(self, *args, body=None):
+        result = bounded([self.executable, *map(str, args)], Path.cwd(), None, body)
+        if result.returncode != 0 and 'Unknown JSON field: "parent"' in result.stderr:
+            raise report.ReportError('fleet-report requires GitHub CLI 2.94.0 or newer for the issue parent JSON field')
+        require(result.returncode == 0, f'gh operation failed ({result.returncode}): {result.stderr.strip()}')
+        return result.stdout
 
 
 def git(checkout, *args):
@@ -316,7 +326,7 @@ def reconcile(row, checkout, context, approval, gh):
     return failed or not published
 
 
-def main():
+def run():
     global TIMEOUT
     parser = argparse.ArgumentParser(description='Run release-approved writes from a parent-owned fleet run')
     parser.add_argument('--parent-run', required=True, type=Path)
@@ -326,8 +336,7 @@ def main():
     parser.add_argument('--output', required=True, type=Path)
     parser.add_argument('--timeout', type=float, default=300, help='per task or probe timeout in seconds')
     args = parser.parse_args()
-    signal.signal(signal.SIGINT, interrupted)
-    signal.signal(signal.SIGTERM, interrupted)
+    checkpoint_ready = False
     try:
         data = report.validate(read_json(args.input))
         context = parent_context(args.parent_run, args.run_id, data)
@@ -343,6 +352,7 @@ def main():
         # Appending opens an existing snapshot without truncating its evidence.
         with tempfile.TemporaryFile(dir=args.output.parent), args.output.open('a', encoding='utf-8'):
             pass
+        checkpoint_ready = True
         # The parent supplies trusted default-branch checkouts, never a lane's branch.
         # One parent invocation processes repositories serially, including across owners.
         gh = report.GitHub('gh')
@@ -367,12 +377,27 @@ def main():
                 failed = True
             # Keep each repository's observed effects even if a later one fails.
             save(args.output, data)
-        report.write(data, gh)
+        report.write(data, ReportGitHub('gh'))
         return 1 if failed else 0
+    except Interrupted as error:
+        if checkpoint_ready:
+            save(args.output, data)
+        print(f'reconcile-apply: {error}', file=sys.stderr)
+        return 1
     except (report.ReportError, decisions.Invalid, OSError, ValueError, KeyError, TypeError,
             subprocess.SubprocessError) as error:
         print(f'reconcile-apply: {error}', file=sys.stderr)
         return 2
+
+def main():
+    previous = {}
+    try:
+        for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT):
+            previous[signum] = signal.signal(signum, interrupted)
+        return run()
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
 
 
 sys.exit(main())

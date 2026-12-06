@@ -22,12 +22,21 @@ report = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(report)
 
 GH = r'''#!/usr/bin/env python3
-import json, os, sys
+import json, os, subprocess, sys, time
 from pathlib import Path
 root = Path(os.environ['RECONCILE_FIXTURE'])
 args = sys.argv[1:]
 with (root/'gh-calls').open('a') as log:
     log.write(json.dumps(args)+'\n')
+if args[:2] == ['issue', 'edit'] and (root/'pause-report').exists():
+    marker = root/'report-first-write'
+    if marker.exists():
+        subprocess.Popen([sys.executable, '-c', 'import pathlib,sys,time; time.sleep(3); pathlib.Path(sys.argv[1]).touch()',
+                          str(root/'signal-child-finished')])
+        (root/'signal-child-started').touch()
+        time.sleep(20)
+    else:
+        marker.touch()
 targets = json.loads((root/'targets.json').read_text())
 issues = json.loads((root/'issues.json').read_text())
 if args[:2] == ['repo', 'view']:
@@ -70,6 +79,16 @@ state = json.loads(statefile.read_text())
 with (root/'events').open('a') as log:
     log.write(repo+' '+sys.argv[1]+'\n')
 phase = 'status' if '--issue' in sys.argv else sys.argv[1]
+signal_phase = state.get('signal_phase')
+selected = ((signal_phase == 'pre-probe' and phase == 'audit' and state.get('result') != 'pass')
+            or (signal_phase == 'post-probe' and phase == 'audit' and state.get('result') == 'pass')
+            or (signal_phase == 'write' and phase == 'apply')
+            or (signal_phase in ('audit', 'pending-status') and phase == 'status'))
+if selected:
+    subprocess.Popen([sys.executable, '-c', 'import pathlib,sys,time; time.sleep(3); pathlib.Path(sys.argv[1]).touch()',
+                      str(root/'signal-child-finished')])
+    (root/'signal-child-started').touch()
+    time.sleep(20)
 if phase == 'apply' and state.get('spawn_child'):
     child = subprocess.Popen([sys.executable, '-c',
         'import pathlib,sys,time; time.sleep(float(sys.argv[2])); pathlib.Path(sys.argv[1]).touch()',
@@ -487,7 +506,7 @@ tasks:
                 self.data['repositories'][0]['reconcile'][0].update(probe='fail: original evidence', action='pending')
 
     def test_interrupt_kills_entire_write_group_and_saves_failure(self):
-        for signum in (signal.SIGINT, signal.SIGTERM):
+        for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT):
             with self.subTest(signal=signum):
                 (self.root/'app.json').write_text(json.dumps(dict(sleep='apply', spawn_child=True)))
                 child_pid = self.root/'app-child-pid'
@@ -550,6 +569,94 @@ tasks:
             if process.poll() is None:
                 process.kill()
                 process.communicate()
+
+    def test_interrupt_each_phase_preserves_snapshot_and_stops_children(self):
+        for signum in (signal.SIGINT, signal.SIGHUP):
+            for phase in ('pre-probe', 'write', 'post-probe', 'audit', 'pending-status', 'report'):
+                selected = os.environ.get('RECONCILE_SIGNAL_CASE')
+                if selected and selected != f'{signal.Signals(signum).name}:{phase}':
+                    continue
+                with self.subTest(signal=signum, phase=phase):
+                    case = ReconcileApply()
+                    case.setUp()
+                    try:
+                        rows = case.data['repositories'][0]['reconcile']
+                        rows.insert(0, dict(item='finished', probe='pass: done', action='applied: earlier',
+                                            **{'class': 'observation'}))
+                        rows.append(dict(item='later', probe='unknown: waiting', action='pending',
+                                         **{'class': 'observation'}))
+                        if phase == 'pending-status':
+                            rows[1]['probe'] = 'pass: already done'
+                        (case.root/'app.json').write_text(json.dumps(dict(signal_phase=phase)))
+                        if phase == 'report':
+                            (case.root/'pause-report').touch()
+                        case.save()
+                        output = case.root/'output.json'
+                        process = subprocess.Popen([str(ASSETS/'reconcile-apply.sh'), '--input', str(case.root/'input.json'),
+                            '--decisions', str(case.root/'decisions.json'), '--parent-run', str(case.root/'parent.json'),
+                            '--run-id', 'fleet-9', '--output', str(output), '--timeout', '30'], cwd=case.root,
+                            env=case.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                        try:
+                            started = case.root/'signal-child-started'
+                            deadline = time.monotonic() + 30
+                            while not started.exists() and time.monotonic() < deadline and process.poll() is None:
+                                time.sleep(0.05)
+                            self.assertTrue(started.exists(), f'{phase} did not start')
+                            process.send_signal(signum)
+                            _, stderr = process.communicate(timeout=10)
+                            self.assertEqual(process.returncode, 1, stderr)
+                            saved = json.loads(output.read_text())['repositories'][0]['reconcile']
+                            self.assertEqual(saved[0]['action'], 'applied: earlier')
+                            self.assertEqual(saved[2]['action'], 'pending')
+                            self.assertNotIn('Traceback', stderr)
+                            statuses = [row for row in saved if row['item'] == 'audit:github:status']
+                            self.assertEqual(len(statuses), 1, saved)
+                            status = statuses[0]
+                            if phase in ('pre-probe', 'write', 'post-probe'):
+                                self.assertTrue(saved[1]['action'].startswith('failed:'), saved)
+                                self.assertEqual(status['action'], 'pending')
+                            elif phase in ('audit', 'pending-status'):
+                                self.assertTrue(status['action'].startswith('failed:'), saved)
+                                if phase == 'audit':
+                                    self.assertTrue(saved[1]['action'].startswith('applied:'), saved)
+                            else:
+                                self.assertEqual(status['action'], 'applied')
+                                self.assertTrue(saved[1]['action'].startswith('applied:'), saved)
+                                calls = [json.loads(line) for line in (case.root/'gh-calls').read_text().splitlines()]
+                                self.assertEqual(sum(call[:2] == ['issue', 'edit'] for call in calls), 2)
+                            time.sleep(3.5)
+                            self.assertFalse((case.root/'signal-child-finished').exists(), phase)
+                        finally:
+                            if process.poll() is None:
+                                process.kill()
+                                process.communicate()
+                    finally:
+                        case.doCleanups()
+
+    def test_signal_handlers_restore_after_return_and_exception(self):
+        source = (ASSETS/'reconcile-apply.sh').read_text().split("<<'PY'\n", 1)[1].rsplit('\nsys.exit(main())', 1)[0]
+        argv = sys.argv
+        try:
+            sys.argv = ['writer', str(ASSETS)]
+            scope = {'__name__': 'writer_test'}
+            exec(compile(source, 'reconcile-apply', 'exec'), scope)
+        finally:
+            sys.argv = argv
+        signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
+        before = {signum: signal.getsignal(signum) for signum in signals}
+        for raises in (False, True):
+            def fake_run():
+                self.assertTrue(all(signal.getsignal(signum) is scope['interrupted'] for signum in signals))
+                if raises:
+                    raise RuntimeError('fixture')
+                return 1
+            scope['run'] = fake_run
+            if raises:
+                with self.assertRaises(RuntimeError):
+                    scope['main']()
+            else:
+                self.assertEqual(scope['main'](), 1)
+            self.assertEqual({signum: signal.getsignal(signum) for signum in signals}, before)
 
     def test_timeout_does_not_wait_for_escaped_pipe_holder(self):
         (self.root/'app.json').write_text(json.dumps(dict(sleep='apply', spawn_child=True, escape=True)))
