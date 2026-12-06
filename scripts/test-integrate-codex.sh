@@ -797,6 +797,10 @@ fi
 
 [ "${1:-}" = api ] || exit 90
 shift
+if [ "${1:-}" = user ] && [ "${2:-}" = --jq ] && [ "${3:-}" = .id ]; then
+    echo 37220977
+    exit 0
+fi
 if [[ "$*" == *"-f body=@codex review"* ]]; then
     echo 'attempted trigger POST' >>"$GH_FIXTURES/post-attempts"
     if [ -f "$GH_FIXTURES/race-post" ]; then
@@ -2860,6 +2864,11 @@ set -e
 
 echo "==> retry preserves a pre-existing short timeout"
 new_cycle
+jq '.trigger_floor = 0 | .requested_at = "2026-01-01T00:00:00Z"' "$state" >"${state}.next"
+mv "${state}.next" "$state"
+"$helper" reserve --state "$state" --repo example/repo --pr 493 --head "$head_sha" --attempt 2 >/dev/null || fail 'retry with trigger floor failed'
+jq -e --argjson id "$trigger_id" '.trigger_floor == $id and .previous_trigger_comment_id == $id' "$state" >/dev/null || fail 'retry did not advance the trigger floor'
+new_cycle
 jq '.timeout_min = 5 | .run_id = "legacy-short" | .requested_at = "2026-07-31T07:00:00Z"' "$state" >"${state}.next"
 mv "${state}.next" "$state"
 "$helper" reserve --state "$state" --repo example/repo --pr 493 --head "$head_sha" \
@@ -2904,6 +2913,29 @@ for non_codex_finder in requested-reviewer other-comment; do
     grep -Fq 'only an untriggered Codex reservation can be settled' "${test_tmp}/finder-settle.out" ||
         fail "settlement gave wrong refusal for $non_codex_finder"
     cmp "$state" "${test_tmp}/finder-settle-before.json" || fail "settlement changed $non_codex_finder state"
+    jq '.post_intent = false' "$state" >"${state}.next"
+    mv "${state}.next" "$state"
+    if "$helper" release --state "$state" --note 'wrong finder' >"${test_tmp}/finder-release.out" 2>&1; then
+        fail "release accepted $non_codex_finder"
+    fi
+    grep -Fq 'only an untriggered Codex reservation can be released' "${test_tmp}/finder-release.out" ||
+        fail "release gave wrong refusal for $non_codex_finder"
+done
+cp "${test_tmp}/intent-before.json" "$state"
+
+echo "==> settlement independently refuses each missing guard"
+for settle_case in no-intent wrong-phase trigger-id; do
+    case "$settle_case" in
+    no-intent) settle_edit='.post_intent = false' ;;
+    wrong-phase) settle_edit='.phase = "attached"' ;;
+    trigger-id) settle_edit='.trigger_comment_id = 123' ;;
+    esac
+    jq "$settle_edit" "${test_tmp}/intent-before.json" >"$state"
+    cp "$state" "${test_tmp}/settle-guard-before.json"
+    if "$helper" settle-reservation --state "$state" --note "$settle_case" >"${test_tmp}/settle-guard.out" 2>&1; then
+        fail "settlement accepted $settle_case"
+    fi
+    cmp "$state" "${test_tmp}/settle-guard-before.json" || fail "settlement changed $settle_case"
 done
 cp "${test_tmp}/intent-before.json" "$state"
 
@@ -2914,6 +2946,10 @@ if "$helper" settle-reservation --state "$state" --note 'uncertain POST' >"${tes
 fi
 cmp "$state" "${test_tmp}/intent-before.json" || fail 'same-head refusal changed state'
 printf '%s\n' "$new_live_head" >"${fixtures}/head"
+jq --argjson actor "$trusted_trigger_actor_id" '[[. | .user.id = $actor | .id = 123 | .created_at = "2099-01-01T00:00:00Z"]]' \
+    "${fixtures}/trigger.json" >"${fixtures}/comments.pages.json"
+jq '.finder = {slug:"named-codex",trigger_mechanism:"review-comment",trigger_body:"@codex review"}' "$state" >"${state}.next"
+mv "${state}.next" "$state"
 : >"$log"
 if [ -f "${fixtures}/post-attempts" ]; then
     cp "${fixtures}/post-attempts" "${test_tmp}/posts-before-settlement"
@@ -2932,10 +2968,13 @@ fi
 jq -e --slurpfile before "${test_tmp}/intent-before.json" '
     .phase == "spent" and .charged_cycles == $before[0].charged_cycles and
     .exempt_cycles == $before[0].exempt_cycles and
+    .trigger_floor == 123 and
     .spent_reservations[-1].head == $before[0].head and
     .spent_reservations[-1].attempt == $before[0].attempt
 ' "$state" >/dev/null || fail 'settlement refunded or lost the reservation'
 "$helper" reserve --state "$state" --repo example/repo --pr 493 --head "$new_live_head" --attempt 1 >/dev/null || fail 'replacement after settlement failed'
+jq -e '.trigger_floor == 123' "$state" >/dev/null || fail 'replacement lost trigger floor'
+printf '%s\n' '[[]]' >"${fixtures}/comments.pages.json"
 jq '.phase = "attached"' "$state" >"${state}.next"
 mv "${state}.next" "$state"
 printf '%s\n' "$head_sha" >"${fixtures}/head"
@@ -3223,6 +3262,42 @@ if "$helper" release --state "$broker_state" --note 'uncertain POST' --now "$bro
     fail 'uncertain broker POST was refunded'
 fi
 jq -e '.post_intent == true and .phase == "reserved"' "$broker_state" >/dev/null || fail 'POST intent not retained'
+[ "$(stat -c %a "$broker_state")" = 600 ] || fail 'broker state permissions are not 0600'
+if (
+    . "$fixture_asset_dir/gh-write-broker.sh"
+    mv() { return 1; } # shell-robustness: ok — inject a rename failure
+    write_state "${test_tmp}/failed-write.json" '{}'
+); then
+    fail 'state writer accepted a failed rename'
+fi
+if compgen -G "${test_tmp}/failed-write.json.tmp.*" >/dev/null; then
+    fail 'state writer leaked a temporary file after failed rename'
+fi
+
+echo "==> a resumed legacy reservation is refused without rewriting authority"
+jq 'del(.reservation_id)' "$broker_state" >"${broker_state}.next"
+mv "${broker_state}.next" "$broker_state"
+cp "$broker_state" "${test_tmp}/legacy-broker-before.json"
+if "$fixture_asset_dir/gh-write-broker.sh" trigger --repo example/repo --pr 493 >"${test_tmp}/legacy-broker.out" 2>&1; then
+    fail 'broker resumed a legacy reservation without an identity'
+fi
+grep -Fq 'legacy reservation has no identity' "${test_tmp}/legacy-broker.out" || fail 'legacy refusal lacks a clear message'
+cmp "$broker_state" "${test_tmp}/legacy-broker-before.json" || fail 'legacy refusal changed authority'
+jq --arg id 0123456789abcdef0123456789abcdef '.reservation_id = $id' "$broker_state" >"${broker_state}.next"
+mv "${broker_state}.next" "$broker_state"
+
+echo "==> replacement ignores an old trigger despite a later server timestamp"
+jq '.trigger_floor = 123 | .reserved_at = "2026-07-31T08:00:00Z"' "$broker_state" >"${broker_state}.next"
+mv "${broker_state}.next" "$broker_state"
+jq --argjson actor "$trusted_trigger_actor_id" '[[. | .user.id = $actor | .id = 123 | .created_at = "2099-01-01T00:00:00Z"]]' \
+    "${fixtures}/trigger.json" >"${fixtures}/comments.pages.json"
+: >"${fixtures}/post-attempts"
+if "$fixture_asset_dir/gh-write-broker.sh" trigger --repo example/repo --pr 493 >"${test_tmp}/floor-broker.out" 2>&1; then
+    fail 'failed POST unexpectedly succeeded'
+fi
+[ -s "${fixtures}/post-attempts" ] || fail 'broker adopted the old trigger instead of posting'
+jq -e '.phase == "reserved" and .trigger_comment_id == null' "$broker_state" >/dev/null || fail 'old trigger was attached'
+printf '%s\n' '[[]]' >"${fixtures}/comments.pages.json"
 
 echo "==> timed-out broker POST releases its lock and reports no trigger id"
 : >"${fixtures}/hang-post"

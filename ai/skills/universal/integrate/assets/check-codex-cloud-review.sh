@@ -921,22 +921,6 @@ change_identity() {
     return 0
 }
 
-write_state() {
-    destination=$1
-    payload=$2
-    parent=$(dirname "$destination")
-    mkdir -p "$parent"
-    temporary=$(mktemp "${destination}.tmp.XXXXXX") ||
-        die "cannot create temporary state beside $destination"
-    if printf '%s\n' "$payload" >"$temporary"; then
-        chmod 600 "$temporary"
-        mv "$temporary" "$destination"
-    else
-        rm -f "$temporary"
-        die "cannot write $destination"
-    fi
-}
-
 asset_freshness_check() {
     local freshness_status=0
     local freshness_context=${3:-}
@@ -2565,6 +2549,7 @@ reserve)
 
     superseded_reservations='[]'
     spent_reservations='[]'
+    trigger_floor=null
     previous_head_trigger_comment_id=null
     replaced_trigger_comment_id=
     carried_first_trigger_comment_id=
@@ -2584,6 +2569,12 @@ reserve)
         fi
         superseded_reservations=$(jq -c '.superseded_reservations // []' "$state_file")
         spent_reservations=$(jq -c '.spent_reservations // []' "$state_file")
+        if jq -e '.trigger_floor != null' "$state_file" >/dev/null; then
+            trigger_floor=$(jq -er '.trigger_floor | select(type == "number" and . >= 0 and floor == .)' "$state_file") ||
+                die "reservation has an invalid trigger floor"
+        elif [ "$old_phase" = spent ]; then
+            die "settled reservation has no valid trigger floor"
+        fi
         [ "$old_repo" = "$repo" ] && [ "$old_pr" = "$pr" ] ||
             die "state belongs to a different PR"
         jq -e --arg h "$head" 'all(.spent_reservations[]?; .head != $h)' "$state_file" >/dev/null ||
@@ -3062,6 +3053,9 @@ reserve)
         valid_uint "$replaced_trigger_comment_id" ||
             die "attempt 1 state has an invalid trigger id to carry forward"
         payload_previous_trigger_comment_id=$replaced_trigger_comment_id
+        if [ "$trigger_floor" != null ] && [ "$replaced_trigger_comment_id" -gt "$trigger_floor" ]; then
+            trigger_floor=$replaced_trigger_comment_id
+        fi
     else
         payload_previous_trigger_comment_id=null
     fi
@@ -3102,6 +3096,7 @@ reserve)
         --argjson settled "$carried_settled" \
         --argjson superseded_reservations "$superseded_reservations" \
         --argjson spent_reservations "$spent_reservations" \
+        --argjson trigger_floor "$trigger_floor" \
         --argjson finder "$finder_payload" \
         --argjson previous_head_trigger_comment_id "$previous_head_trigger_comment_id" \
         --argjson previous_trigger_comment_id "$payload_previous_trigger_comment_id" \
@@ -3128,6 +3123,7 @@ reserve)
           settled:$settled,
           superseded_reservations:$superseded_reservations,
           spent_reservations:$spent_reservations,
+          trigger_floor:$trigger_floor,
           finder:$finder,
           charge:$charge,
           charge_reason:$charge_reason,
@@ -3174,10 +3170,18 @@ settle-reservation)
     live_head=$(provider_head "$state_pr" "$state_repo") || provider_status=$?
     [ "$provider_status" -eq 0 ] && valid_sha "$live_head" || die "cannot confirm an open PR head"
     [ "$live_head" != "$state_head" ] || die "the reserved head is still current"
-    payload=$(jq --arg reason "$note" --arg at "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" '
+    actor_id=$(run_gh api user --jq .id) || die "cannot read authenticated actor id"
+    valid_uint "$actor_id" || die "invalid authenticated actor id"
+    comments=$(run_gh api --paginate --slurp "repos/$state_repo/issues/$state_pr/comments") || die "cannot read existing triggers"
+    # A floor excludes visible old triggers only; a delayed old POST or delayed
+    # comment visibility can still put an old trigger above this floor.
+    trigger_floor=$(reservation_trigger_candidates '1970-01-01T00:00:00Z' <<<"$comments" |
+        jq -er --argjson actor "$actor_id" '[.[] | select(.user.id == $actor) | .id] | max // 0') ||
+        die "cannot classify existing triggers"
+    payload=$(jq --arg reason "$note" --arg at "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" --argjson floor "$trigger_floor" '
         .spent_reservations = ((.spent_reservations // []) +
           [{head:.head, attempt:.attempt, reserved_at:.reserved_at, settled_at:$at, reason:$reason}]) |
-        .phase = "spent"
+        .phase = "spent" | .trigger_floor = $floor
     ' "$state_file") || die "cannot prepare spent reservation"
     write_state "$state_file" "$payload"
     release_state_lock

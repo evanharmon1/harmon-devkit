@@ -5521,7 +5521,7 @@ broker_defaults() {
     : >"$fixtures/broker-attach.log"
     printf '[[]]\n' >"$fixtures/broker-comments.json"
     jq -n --arg head "$head_sha" \
-        '{phase:"reserved",repo:"example/repo",pr:493,head:$head,
+        '{phase:"reserved",repo:"example/repo",pr:493,head:$head,reservation_id:"0123456789abcdef0123456789abcdef",
           reserved_at:"2026-10-09T00:00:00Z"}' >"$broker_state"
     jq -n --arg head "$head_sha" \
         '{state:"OPEN",isDraft:true,headRefOid:$head}' >"$fixtures/broker-pr.json"
