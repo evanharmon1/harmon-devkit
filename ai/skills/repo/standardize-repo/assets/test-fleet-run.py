@@ -427,6 +427,66 @@ if name=='triage-apply.sh':
                 self.assertFalse((self.root / 'output' / 'handoff.json').exists())
                 self.assertEqual(self.state()['issues']['tools/kit']['11']['body'], body)
 
+    def test_reused_report_markers_reject_quoted_duplicates(self):
+        self.publish()
+        original = self.state()
+        verify = self.run.verify_report_markers
+        for repo, number, kind in [('fleet/home', '10', 'fleet'), ('tools/kit', '11', 'repository')]:
+            with self.subTest(kind=kind):
+                state = copy.deepcopy(original)
+                issue = state['issues'][repo][number]
+                marker = f'<!-- fleet-report:fleet/home#10:{kind}:begin -->'
+                issue['body'] += f'Quoted: {marker}\n'
+                body = issue['body']
+                self.store.write_text(json.dumps(state))
+                with self.assertRaisesRegex(ValueError, rf'{repo}#{number}: .*restore.*retry'):
+                    self.publish()
+                self.assertEqual(self.state()['issues'][repo][number]['body'], body)
+                with unittest.mock.patch.object(self.run, 'verify_report_markers',
+                                                side_effect=lambda plan, epic, issue, repo, actual:
+                                                None if actual == kind else verify(plan, epic, issue, repo, actual)):
+                    self.publish()
+                self.assertEqual(self.state()['issues'][repo][number]['body'], body)
+
+    def test_reused_epic_marker_validation_and_initialization(self):
+        self.publish()
+        original = self.state()
+        body = original['issues']['fleet/home']['10']['body']
+        begin = '<!-- fleet-report:fleet/home#10:fleet:begin -->'
+        end = '<!-- fleet-report:fleet/home#10:fleet:end -->'
+        cases = [('one marker', body.replace(end, ''), 'missing or duplicate'),
+                 ('duplicate', body + begin + '\n', 'missing or duplicate'),
+                 ('reversed', body.replace(begin, 'TEMP').replace(end, begin).replace('TEMP', end), 'reversed'),
+                 ('quoted', body + 'Quoted: ' + begin + '\n', 'missing or duplicate'),
+                 ('not standalone', body.replace(begin, 'prefix ' + begin), 'standalone')]
+        for name, damaged, message in cases:
+            with self.subTest(case=name):
+                state = copy.deepcopy(original)
+                state['issues']['fleet/home']['10']['body'] = damaged
+                self.store.write_text(json.dumps(state))
+                calls_before = len(self.log.read_text().splitlines())
+                with self.assertRaisesRegex(ValueError, rf'fleet/home#10: .*{message}.*restore.*retry'):
+                    self.publish()
+                self.assertEqual(self.state()['issues']['fleet/home']['10']['body'], damaged)
+                calls = [json.loads(line) for line in self.log.read_text().splitlines()[calls_before:]]
+                self.assertFalse(any(call[:2] in (['issue', 'edit'], ['issue', 'create'])
+                                     or '--method' in call and call[call.index('--method') + 1] != 'GET'
+                                     for call in calls))
+                verify = self.run.verify_report_markers
+                with unittest.mock.patch.object(self.run, 'verify_report_markers',
+                                                side_effect=lambda plan, epic, issue, repo, kind:
+                                                None if kind == 'fleet' else verify(plan, epic, issue, repo, kind)):
+                    self.publish()
+        self.store.write_text(json.dumps(original))
+        self.publish()
+        self.assertEqual(self.state()['issues']['fleet/home']['10']['body'], body)
+        uninitialized = copy.deepcopy(original)
+        missing = body.replace(begin, '').replace(end, '')
+        uninitialized['issues']['fleet/home']['10']['body'] = missing
+        self.store.write_text(json.dumps(uninitialized))
+        self.publish()
+        self.assertEqual(self.state()['issues']['fleet/home']['10']['body'], missing + f'\n{begin}\n{end}\n')
+
     def test_duplicate_marker_refused(self):
         self.publish()
         state = self.state()
@@ -1131,7 +1191,9 @@ console.log(JSON.stringify(await resolveSlateInput({repo:'fleet/home',issues:raw
         self.assertEqual(source.count(epic_check), 1)
         mutant = types.ModuleType('without_epic_check')
         mutant.__file__ = str(ASSETS / 'fleet-run.py')
-        exec(compile(source.replace(epic_check, ''), str(ASSETS / 'fleet-run.py'), 'exec'), mutant.__dict__)
+        mutant_source = source.replace(epic_check, '').replace(
+            "    verify_report_markers(plan, epic, live_epic, plan['fleet_repo'], 'fleet')\n", '')
+        exec(compile(mutant_source, str(ASSETS / 'fleet-run.py'), 'exec'), mutant.__dict__)
         for name in ('closed', 'repurposed', 'wrong-release', 'missing'):
             with self.subTest(case=name):
                 store = copy.deepcopy(original)
@@ -1154,6 +1216,48 @@ console.log(JSON.stringify(await resolveSlateInput({repo:'fleet/home',issues:raw
             check(reopened)
         reopened['issues']['fleet/home']['10']['state'] = 'open'
         self.assertTrue(check(reopened)['dispatch_ready'])
+
+    def test_status_requires_valid_report_markers(self):
+        self.publish()
+        plan, output, original = self.plan(), self.root / 'output', self.state()
+        policy = unittest.mock.Mock(stdout=json.dumps({'issue_tier': {'status': 'derived', 'tier': 'standard'}}))
+        def check(store):
+            def live(endpoint, *args, **kwargs):
+                parts = endpoint.split('/')
+                return store['issues']['/'.join(parts[1:3])][parts[4]]
+            def scan(args, cwd=None, payload=None):
+                target = next(t for t in plan['targets'] if t['repo'] == args[-1])
+                number = 11 if target['repo'] == 'tools/kit' else 12
+                return json.dumps(dict(owner_type='User', classification_axes=dict(tier_values=['standard']),
+                                       open=[self.scan_row(target, number)]))
+            with unittest.mock.patch.object(self.run, 'api', side_effect=live), \
+                 unittest.mock.patch.object(self.run, 'command', side_effect=scan), \
+                 unittest.mock.patch.object(self.run, 'helper', return_value='helper'), \
+                 unittest.mock.patch.object(self.run.subprocess, 'run', return_value=policy):
+                return self.run.status(plan, output, self.skills)
+        self.assertTrue(check(original)['dispatch_ready'])
+        verify = self.run.verify_report_markers
+        for repo, number, kind in [('fleet/home', '10', 'fleet'), ('tools/kit', '11', 'repository')]:
+            begin = f'<!-- fleet-report:fleet/home#10:{kind}:begin -->'
+            end = f'<!-- fleet-report:fleet/home#10:{kind}:end -->'
+            body = original['issues'][repo][number]['body']
+            for name, damaged in [('missing', body.replace(begin, '').replace(end, '')),
+                                  ('duplicate', body + begin + '\n'),
+                                  ('reversed', body.replace(begin, 'TEMP').replace(end, begin).replace('TEMP', end)),
+                                  ('inline', body.replace(begin, 'prefix ' + begin)),
+                                  ('quoted', body + 'Quoted: ' + begin + '\n')]:
+                with self.subTest(kind=kind, case=name):
+                    store = copy.deepcopy(original)
+                    store['issues'][repo][number]['body'] = damaged
+                    with self.assertRaisesRegex(ValueError, rf'{repo}#{number}: .*restore.*retry'):
+                        check(store)
+                    self.assertFalse((output / 'handoff.json').exists())
+                    self.assertEqual(store['issues'][repo][number]['body'], damaged)
+                    with unittest.mock.patch.object(self.run, 'verify_report_markers',
+                                                    side_effect=lambda plan, epic, issue, repo, actual:
+                                                    None if actual == kind else verify(plan, epic, issue, repo, actual)):
+                        self.assertTrue(check(store)['dispatch_ready'])
+        self.assertEqual(original, self.state())
 
     def test_status_rejects_multiple_work_types(self):
         target = self.plan()['targets'][0]
@@ -1272,7 +1376,8 @@ console.log(JSON.stringify(await resolveSlateInput({repo:'fleet/home',issues:raw
             run_status(pull)
         self.assertTrue(run_status(pull, runner=without_identity)['dispatch_ready'])
         swapped = copy.deepcopy(original)
-        swapped['issues'][repo]['99'] = dict(issue, number=99, body='unrelated classified issue')
+        swapped['issues'][repo]['99'] = dict(
+            issue, number=99, body=issue['body'].replace(self.run.identity(plan, target), 'unrelated classified issue'))
         journal['issues'][self.run.identity(plan, target)]['number'] = 99
         state_file.write_text(json.dumps(journal))
         with self.assertRaises(ValueError):

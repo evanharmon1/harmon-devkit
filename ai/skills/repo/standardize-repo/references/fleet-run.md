@@ -188,9 +188,12 @@ Seed [the existing report marker pairs](fleet-report.md#marked-regions), using
 the returned epic number. The epic's marker-initialization edit is separately
 receipt-checked and verified; child drafts include their report pair at creation.
 An existing issue's notes, criteria and report contents survive reinvocation.
-Reused children must retain a valid repository report marker pair; if it is
-missing, duplicated, reversed or not on standalone lines, restore the markers
-on the named issue and retry the run. Publication does not rewrite the child.
+Reused epic and child report pairs use the report tool's validation: markers
+must occur exactly once, in order, on standalone lines, including when a marker
+is quoted elsewhere in the body. Restore invalid markers on the named issue and
+retry the run. Publication does not repair an invalid pair.
+A reused epic with both markers deleted is initialized again because it cannot
+be distinguished from one awaiting initialization; its other content is not rewritten.
 Missing links are attached once and re-read. Permission, parent-conflict and
 unknown linking failures stop publication. Only an explicit unsupported
 cross-organization capability response uses the spec's fallback: append tracked
@@ -213,7 +216,8 @@ ready when every target is complete. The operator must rerun status for current
 evidence; it makes no GitHub writes. If a recorded issue is closed, reopen that
 same issue and re-publish, or narrow the reviewed plan to exclude its repository
 and re-publish. Status refuses a changed plan until it is published.
-Status also requires the fleet epic to exist and be open.
+Status also requires the fleet epic to exist and be open, and validates the
+report markers on the live epic and every tracking issue before writing a handoff.
 Status refuses a target labelled `human` or `umbrella` because dispatch would drop it.
 
 The parent feeds the ready explicit list to the existing
