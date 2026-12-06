@@ -174,6 +174,15 @@ def verify_tracking_issue(plan, target, epic, issue):
                 'existing tracking issue provenance mismatch')
 
 
+def verify_report_markers(plan, epic, issue, repo, kind):
+    try:
+        report.region_span(issue.get('body') or '',
+                           {'epic': {'repo': plan['fleet_repo'], 'number': epic}}, kind)
+    except report.ReportError as exc:
+        raise ValueError(f'{repo}#{issue["number"]}: {exc}; restore the {kind} report markers '
+                         'and retry this run') from exc
+
+
 def issue_body(plan, target=None, epic=None):
     release = plan['release']
     lines = ['## Problem', '', f'Apply harmon-init {release} through the approved fleet run.', '',
@@ -328,12 +337,7 @@ def publish(plan, output, skills, approve_plan=None):
             issue = next(iter(matches.values()))
             verify_tracking_issue(plan, target, epic, issue)
             if target:
-                try:
-                    report.region_span(issue.get('body') or '',
-                                       {'epic': {'repo': plan['fleet_repo'], 'number': epic}}, 'repository')
-                except report.ReportError as exc:
-                    raise ValueError(f'{repo}#{issue["number"]}: {exc}; restore the repository report markers '
-                                     'and retry this run') from exc
+                verify_report_markers(plan, epic, issue, repo, 'repository')
             author = (issue.get('user') or {}).get('id')
             require(type(author) is int and author > 0 and
                     (author == actor or (saved and author == saved.get('author_id'))),
@@ -377,8 +381,7 @@ def publish(plan, output, skills, approve_plan=None):
         require(api(f'repos/{plan["fleet_repo"]}/issues/{epic["number"]}')["body"] == body,
                 'epic marker initialization not verified')
     else:
-        require(body.splitlines().count(begin) == body.splitlines().count(end) == 1
-                and body.index(begin) < body.index(end), 'invalid epic report markers')
+        verify_report_markers(plan, epic['number'], epic, plan['fleet_repo'], 'fleet')
     children = api(f'repos/{plan["fleet_repo"]}/issues/{epic["number"]}/sub_issues?per_page=100', pages=True)
     child_ids = {i['id'] for i in children}
     issues, waves, unlinked = [], [], []
@@ -499,6 +502,7 @@ def status(plan, output, skills):
     verify_saved_repository(live_epic, plan['fleet_repo'])
     verify_tracking_issue(plan, None, None, live_epic)
     require(live_epic.get('state') == 'open', 'fleet epic is closed; reopen it and run status again')
+    verify_report_markers(plan, epic, live_epic, plan['fleet_repo'], 'fleet')
     scans, issues, waves, details = {}, [], [], []
     for target in plan['targets']:
         issue_status = 'pending'
@@ -511,6 +515,7 @@ def status(plan, output, skills):
         live = api(f'repos/{target["repo"]}/issues/{saved["number"]}')
         verify_saved_repository(live, saved['repo'])
         verify_tracking_issue(plan, target, epic, live)
+        verify_report_markers(plan, epic, live, target['repo'], 'repository')
         if live.get('state') == 'open':
             if target['repo'] not in scans:
                 scans[target['repo']] = json.loads(command(['bash', helper(skills, 'triage', 'triage-scan.sh'),
