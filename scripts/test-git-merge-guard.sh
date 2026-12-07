@@ -118,7 +118,7 @@ if LC_ALL=C git -C "$rb" pull --ff-only >"${tmp}/rebase-diverged.log" 2>&1; then
     exit 1
 fi
 if [[ $(git -C "$rb" rev-parse HEAD) != "$local_head" ||
-$(git -C "$rb" rev-parse refs/remotes/origin/main) != "$(git -C "$rb_source" rev-parse HEAD)" ]] ||
+    $(git -C "$rb" rev-parse refs/remotes/origin/main) != "$(git -C "$rb_source" rev-parse HEAD)" ]] ||
     ! grep -q 'Not possible to fast-forward' "${tmp}/rebase-diverged.log"; then
     cat "${tmp}/rebase-diverged.log" >&2
     echo "TEST FAIL: --ff-only must fetch then refuse divergence without rewriting HEAD" >&2

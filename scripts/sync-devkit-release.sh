@@ -373,13 +373,13 @@ assert_expected_scope() {
     # .agents/skills/, .agents//skills) matches as it should. "." and ".."
     # components are left for the safety case below — a `..` traversal must stay
     # rejected, not be normalized away.
-    while case "$_aes_pdir" in ./*) true ;; *) false ;; esac do
+    while case "$_aes_pdir" in ./*) true ;; *) false ;; esac; do
         _aes_pdir="${_aes_pdir#./}"
     done
-    while case "$_aes_pdir" in *//*) true ;; *) false ;; esac do
+    while case "$_aes_pdir" in *//*) true ;; *) false ;; esac; do
         _aes_pdir="${_aes_pdir//\/\//\/}"
     done
-    while case "$_aes_pdir" in */) true ;; *) false ;; esac do
+    while case "$_aes_pdir" in */) true ;; *) false ;; esac; do
         _aes_pdir="${_aes_pdir%/}"
     done
     case "$_aes_pdir" in

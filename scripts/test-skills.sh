@@ -3000,7 +3000,7 @@ CATALOG_ASK_ACTUAL="$TMPROOT/catalog-ask-actual"
 printf '%s\n' 'Bash(gh pr merge)' 'Bash(gh pr merge:*)' \
     'Bash(git push origin main)' 'Bash(git push origin main:*)' \
     'Bash(git push -f:*)' 'Bash(git push --force:*)' | LC_ALL=C sort \
-    >"$CATALOG_ASK_EXPECTED"
+        >"$CATALOG_ASK_EXPECTED"
 sed -n '/permissions.ask/,/Codex gate controls/p' "$CATALOG_AI_STEERING" |
     grep -oE 'Bash\([^)]*\)' | LC_ALL=C sort >"$CATALOG_ASK_ACTUAL"
 expect_ok "catalog lists exactly the six template merge/push ask literals" \

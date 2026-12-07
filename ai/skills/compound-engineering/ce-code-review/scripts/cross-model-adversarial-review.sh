@@ -432,7 +432,7 @@ MAX_PEERS="${CROSS_MODEL_MAX_PEERS:-1}"
 case "$MAX_PEERS" in '' | *[!0-9]*) MAX_PEERS=1 ;; esac
 [ "$MAX_PEERS" -gt 2 ] && MAX_PEERS=2
 
-in_csv() { case ",$2," in *",$1,"*) return 0 ;; *) return 1 ;; esac }
+in_csv() { case ",$2," in *",$1,"*) return 0 ;; *) return 1 ;; esac; }
 # Usable peer output must be findings-shaped — bare JSON (or a non-array
 # findings field) must not block stdout recovery.
 out_missing_or_invalid() {

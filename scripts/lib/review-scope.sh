@@ -997,9 +997,9 @@ review_envelope_prepare() {
     envelope_initiated_by="$(jq -er --arg run "$envelope_run_id" \
         'select(.run_id == $run) | .initiated_by | select(. == "human" or . == "foreman")' \
         "$envelope_record_dir/run.json" 2>/dev/null)" || {
-        echo "run.json does not bind run id '$envelope_run_id' to a valid initiated_by" >&2
-        exit 1
-    }
+            echo "run.json does not bind run id '$envelope_run_id' to a valid initiated_by" >&2
+            exit 1
+        }
     # A pass fills its own slot, or substitutes for another configured primary
     # of this stage. Whether THIS finder is in that primary's fallback chain is
     # policy, and the exit computation enforces it against .devflow.toml; the
@@ -1009,9 +1009,9 @@ review_envelope_prepare() {
         slot_entry="$(jq -c --arg slot "$envelope_slot" --arg stage "$mode" \
             '.finders[] | select(.slug == $slot and .surface == "local-cli" and ((.stages // []) | index($stage) != null))' \
             "$envelope_registry")" || {
-            echo "could not read $envelope_registry" >&2
-            exit 2
-        }
+                echo "could not read $envelope_registry" >&2
+                exit 2
+            }
         [ -n "$slot_entry" ] || {
             echo "--slot $envelope_slot is not a registered local-cli finder for stage $mode" >&2
             exit 1
@@ -1080,9 +1080,9 @@ review_envelope_bind_scope() {
     local governing
     governing="$(git diff --no-ext-diff --name-only "$envelope_merge_base" "$envelope_head" -- \
         agent-registry.json .devflow.toml "${review_envelope_package_roots[@]}")" || {
-        echo "could not check the captured range for governing-file edits" >&2
-        exit 2
-    }
+            echo "could not check the captured range for governing-file edits" >&2
+            exit 2
+        }
     [ -z "$governing" ] || {
         echo "the captured range edits $(printf '%s' "$governing" | tr '\n' ' ')— envelope mode resolves its inputs from this checkout, so it cannot review a change to them; use the role agents" >&2
         exit 1
@@ -1195,9 +1195,9 @@ review_envelope_publish() {
          .finder == $finder and .slot == $slot and
          (if $sub == "" then has("substitutes_for") | not else .substitutes_for == $sub end)' \
         "$tmp_payload" >/dev/null || {
-        echo "finder payload does not bind the captured stage, round, head, finder and slot; no pass published" >&2
-        exit 1
-    }
+            echo "finder payload does not bind the captured stage, round, head, finder and slot; no pass published" >&2
+            exit 1
+        }
 
     jq -n \
         --arg role "$envelope_role" \
@@ -1225,9 +1225,9 @@ review_envelope_publish() {
     node "$envelope_support_dir/validate-result-schemas.mjs" envelope "$tmp_envelope" \
         --run-id "$envelope_run_id" --initiated-by "$envelope_initiated_by" \
         --known-ids "$tmp_ids" --receipt >&2 || {
-        echo "envelope failed receipt validation; no pass published" >&2
-        exit 1
-    }
+            echo "envelope failed receipt validation; no pass published" >&2
+            exit 1
+        }
 
     if ! ln -- "$tmp_envelope" "$envelope_pass_path" 2>/dev/null; then
         if [ -e "$envelope_pass_path" ]; then

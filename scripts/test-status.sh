@@ -1315,7 +1315,7 @@ for row in "${exhausted_remainder_cases[@]}"; do
                 STUB_TIMEOUT_PATTERN="gh api user" STUB_TIMEOUT_CALLS="${timeout_calls:-}" \
                 STUB_REAL_TIMEOUT="${phase_timeout}" PATH="${stub_path}" \
                 "${WITH_BOARD}" gh 2>&1
-        ))" || fail "status probe aborted for STATUS_AUTH_ELAPSED=${elapsed_override}"
+        ) )" || fail "status probe aborted for STATUS_AUTH_ELAPSED=${elapsed_override}"
     else
         out="$(NO_COLOR=1 STATUS_AUTH_ELAPSED="${elapsed_override}" GH_STUB_AUTH_DELAY=0 \
             GH_STUB_USER=success NETWORK_TIMEOUT="${network_timeout}" \
