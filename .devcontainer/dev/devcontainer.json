@@ -46,8 +46,10 @@
   ],
   "features": {
     "ghcr.io/devcontainers/features/python:1": {
-      "version": "3.15"
+      "version": "3.15",
+      "installTools": false
     },
+    "../config/python-tools": {},
     "ghcr.io/devcontainers/features/docker-in-docker:2": {
       "dockerDashComposeVersion": "v2"
     },

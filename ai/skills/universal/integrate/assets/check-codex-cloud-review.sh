@@ -457,6 +457,20 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 # shellcheck source=gh-write-broker.sh
 . "$SCRIPT_DIR/gh-write-broker.sh"
 
+checker_write_state() {
+    write_state "$1" "$2" || die "cannot write state file: $1"
+}
+
+visible_trigger_floor() {
+    local floor_repo=$1 floor_pr=$2 carried_floor=$3 comments
+    comments=$(run_gh api --paginate --slurp "repos/$floor_repo/issues/$floor_pr/comments?per_page=100") ||
+        die "cannot read existing triggers"
+    reservation_trigger_candidates '1970-01-01T00:00:00Z' <<<"$comments" |
+        jq -er --argjson carried "$carried_floor" \
+            '[.[].id] + [($carried // 0)] | max' ||
+        die "cannot classify existing triggers"
+}
+
 valid_time() {
     grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$' <<<"$1"
 }
@@ -570,7 +584,7 @@ persist_adopted_timeout() {
     [ "$timeout_min_adopted" = 1 ] || return 0
     payload=$(jq --argjson timeout_min "$timeout_min" \
         '.version = 2 | .timeout_min = $timeout_min' "$state_file")
-    write_state "$state_file" "$payload"
+    checker_write_state "$state_file" "$payload"
 }
 
 now_utc() {
@@ -919,22 +933,6 @@ change_identity() {
     fi
     change_identity_value=$ci_output
     return 0
-}
-
-write_state() {
-    destination=$1
-    payload=$2
-    parent=$(dirname "$destination")
-    mkdir -p "$parent"
-    temporary=$(mktemp "${destination}.tmp.XXXXXX") ||
-        die "cannot create temporary state beside $destination"
-    if printf '%s\n' "$payload" >"$temporary"; then
-        chmod 600 "$temporary"
-        mv "$temporary" "$destination"
-    else
-        rm -f "$temporary"
-        die "cannot write $destination"
-    fi
 }
 
 asset_freshness_check() {
@@ -1513,7 +1511,7 @@ persist_quota_evidence() {
          .quota_exhausted_at = $detected |
          .quota_reset_at = (if $reset == "" then null else $reset end)' \
         "$state_file") || die "cannot record the usage-limit answer"
-    write_state "$state_file" "$payload"
+    checker_write_state "$state_file" "$payload"
 }
 
 # Reports the usage-limit answer and stops. Codex cloud-review cycle 2 on PR
@@ -2565,6 +2563,7 @@ reserve)
 
     superseded_reservations='[]'
     spent_reservations='[]'
+    trigger_floor=null
     previous_head_trigger_comment_id=null
     replaced_trigger_comment_id=
     carried_first_trigger_comment_id=
@@ -2584,6 +2583,12 @@ reserve)
         fi
         superseded_reservations=$(jq -c '.superseded_reservations // []' "$state_file")
         spent_reservations=$(jq -c '.spent_reservations // []' "$state_file")
+        if jq -e '.trigger_floor != null' "$state_file" >/dev/null; then
+            trigger_floor=$(jq -er '.trigger_floor | select(type == "number" and . >= 0 and floor == .)' "$state_file") ||
+                die "reservation has an invalid trigger floor"
+        elif [ "$old_phase" = spent ]; then
+            die "settled reservation has no valid trigger floor"
+        fi
         [ "$old_repo" = "$repo" ] && [ "$old_pr" = "$pr" ] ||
             die "state belongs to a different PR"
         jq -e --arg h "$head" 'all(.spent_reservations[]?; .head != $h)' "$state_file" >/dev/null ||
@@ -2709,6 +2714,9 @@ reserve)
         else
             [ "$attempt" = "1" ] ||
                 die "a new head must begin at attempt 1"
+        fi
+        if [ -z "$finder_slug" ]; then
+            trigger_floor=$(visible_trigger_floor "$repo" "$pr" "$trigger_floor") || exit 2
         fi
     elif [ "$attempt" != "1" ]; then
         die "attempt 2 requires an attached attempt-1 state"
@@ -3102,6 +3110,7 @@ reserve)
         --argjson settled "$carried_settled" \
         --argjson superseded_reservations "$superseded_reservations" \
         --argjson spent_reservations "$spent_reservations" \
+        --argjson trigger_floor "$trigger_floor" \
         --argjson finder "$finder_payload" \
         --argjson previous_head_trigger_comment_id "$previous_head_trigger_comment_id" \
         --argjson previous_trigger_comment_id "$payload_previous_trigger_comment_id" \
@@ -3128,6 +3137,7 @@ reserve)
           settled:$settled,
           superseded_reservations:$superseded_reservations,
           spent_reservations:$spent_reservations,
+          trigger_floor:$trigger_floor,
           finder:$finder,
           charge:$charge,
           charge_reason:$charge_reason,
@@ -3142,7 +3152,7 @@ reserve)
         }')
     write_state "$state_file" "$payload" || {
         restore_spend
-        die "cannot write the reservation state; the run's spend is left as it was"
+        die "cannot write the reservation state $state_file; the run's spend is left as it was"
     }
     if [ -n "$run_id" ]; then
         [ -f "$spend_file" ] || printf '{}' >"$spend_file"
@@ -3174,12 +3184,17 @@ settle-reservation)
     live_head=$(provider_head "$state_pr" "$state_repo") || provider_status=$?
     [ "$provider_status" -eq 0 ] && valid_sha "$live_head" || die "cannot confirm an open PR head"
     [ "$live_head" != "$state_head" ] || die "the reserved head is still current"
-    payload=$(jq --arg reason "$note" --arg at "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" '
+    # A floor excludes visible old triggers only; a delayed old POST or delayed
+    # comment visibility can still put an old trigger above this floor.
+    carried_floor=$(jq -er 'if .trigger_floor == null then "null" else .trigger_floor | select(type == "number" and . >= 0 and floor == .) end' "$state_file") ||
+        die "reservation has an invalid trigger floor"
+    trigger_floor=$(visible_trigger_floor "$state_repo" "$state_pr" "$carried_floor") || exit 2
+    payload=$(jq --arg reason "$note" --arg at "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" --argjson floor "$trigger_floor" '
         .spent_reservations = ((.spent_reservations // []) +
           [{head:.head, attempt:.attempt, reserved_at:.reserved_at, settled_at:$at, reason:$reason}]) |
-        .phase = "spent"
+        .phase = "spent" | .trigger_floor = $floor
     ' "$state_file") || die "cannot prepare spent reservation"
-    write_state "$state_file" "$payload"
+    checker_write_state "$state_file" "$payload"
     release_state_lock
     printf '%s\n' "$payload"
     ;;
@@ -3247,7 +3262,7 @@ release)
                 '.[$r] == {charged:$c, exempt:$e}' "${release_spend}.next" >/dev/null ||
             die "cannot prepare spend sidecar; reservation unchanged"
     fi
-    write_state "$state_file" "$payload"
+    checker_write_state "$state_file" "$payload"
     if [ -n "$release_run" ]; then
         mv "${release_spend}.next" "$release_spend" ||
             die "reservation released but spend sidecar repair failed; preserve released state and reconcile before removing it"
@@ -3322,7 +3337,7 @@ attach)
               .trigger_comment_id = null |
               .requested_at = $requested_at
             ' "$state_file")
-        write_state "$state_file" "$payload"
+        checker_write_state "$state_file" "$payload"
         release_state_lock
         printf '%s\n' "$payload"
         exit 0
@@ -3658,7 +3673,7 @@ attach)
           .check_suite_boundary = (if $check_suite_boundary == ""
             then null else $check_suite_boundary end)
         ' "$state_file")
-    write_state "$state_file" "$payload"
+    checker_write_state "$state_file" "$payload"
     release_state_lock
     printf '%s\n' "$payload"
     ;;
@@ -3889,7 +3904,7 @@ carry)
             carried_at: $carried_at
           }
         ' "$state_file")
-    write_state "$state_file" "$carry_payload"
+    checker_write_state "$state_file" "$carry_payload"
     release_state_lock
     emit carried \
         "the reviewed change is unchanged (change identity $carry_head_identity); the clean verdict for $carry_cycle_head attests $head with no cycle spent" \
@@ -6462,7 +6477,7 @@ settle)
             }]
           )
         ' "$state_file")
-    write_state "$state_file" "$payload"
+    checker_write_state "$state_file" "$payload"
     release_state_lock
     printf '%s\n' "$payload"
     ;;

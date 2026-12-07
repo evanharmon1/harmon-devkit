@@ -1,0 +1,7 @@
+{
+  "id": "python-tools",
+  "version": "1.0.0",
+  "name": "Python convenience tools",
+  "description": "Preinstall isolated Python CLI tools for the devcontainer user.",
+  "installsAfter": ["ghcr.io/devcontainers/features/python"]
+}
