@@ -141,14 +141,20 @@ pass track-work's authoring check and exact-argv receipt verification before
 `gh issue create`. For personal owners the ordinary axes and rating labels
 travel at creation; organization owners receive the ordinary axes and native
 Issue Type, while their ratings still need the supervised field-writing step.
-Publication does not track or verify classification completion. It prints one
-shell-quoted supervised `task --dir <checkout> triage -- --execute <issue-specific note>`
-command per current approved target repository, never for a repository from an
-earlier or wider scope. Only the operator runs those commands in their own
-interactive, repository-bound wrappers; a publisher must not attempt to reuse
-one repository's supervised environment for the fleet. The operator completes
-and verifies the ordinary axes, organization fields and derived Tier through
-those supervised steps. A failure is incomplete publication, never a clean slate.
+Publication does not track or verify classification completion. For every current
+approved target issue and an organization-owned fleet epic, it prints an advisory
+and a read-only command using that checkout's vendored triage scan. A personal
+epic receives its rating labels at creation; the target steps remain separate.
+When the checkout has a `triage` Taskfile task and an executable
+`scripts/triage.sh`, it also prints the supervised task command. An execute run
+writes labels, native Issue Types, and the rolling report in that repository.
+When that entry point is absent, the issue stays unclassified until one is
+adopted; no unavailable write command is printed. A missing vendored scan is
+reported explicitly. Only the operator runs supervised commands in their own
+interactive, repository-bound wrappers; the publisher never reuses one
+repository's supervised environment for the fleet. The operator completes and
+verifies ordinary axes, organization fields and derived Tier through those
+supervised steps. A failure is incomplete publication, never a clean slate.
 
 The epic has the standalone line `Fleet run key: standardize-repo/v1/<digest>`;
 each child has `Fleet target key: standardize-repo/v1/<digest>`. The SHA-256
