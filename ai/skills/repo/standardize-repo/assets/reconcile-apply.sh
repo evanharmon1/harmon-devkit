@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -27,6 +28,15 @@ def module(name, filename):
 decisions = module('fleet_decisions', 'fleet-decisions.py')
 report = module('fleet_report', 'fleet-report.py')
 require = report.require
+TIMEOUT = 300
+
+
+class Interrupted(Exception):
+    pass
+
+
+def interrupted(signum, _frame):
+    raise Interrupted(f'interrupted by {signal.Signals(signum).name}')
 
 
 def read_json(path):
@@ -69,6 +79,39 @@ def parent_context(path, run_id, data):
 def command(args, checkout, environment=None):
     return subprocess.run(args, cwd=checkout, env=environment, stdin=subprocess.DEVNULL,
                           capture_output=True, text=True, errors='replace', check=False)
+
+
+def bounded(args, checkout, environment, body=None):
+    process = subprocess.Popen(args, cwd=checkout, env=environment,
+                               stdin=subprocess.PIPE if body is not None else subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                               errors='replace', start_new_session=True)
+    try:
+        stdout, stderr = process.communicate(input=body, timeout=TIMEOUT)
+    except BaseException as error:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        try:
+            process.communicate(timeout=1)
+        except subprocess.TimeoutExpired:
+            process.stdout.close()
+            process.stderr.close()
+            process.wait(timeout=1)
+        if isinstance(error, subprocess.TimeoutExpired):
+            raise TimeoutError(f'timeout after {TIMEOUT:g}s') from None
+        raise
+    return subprocess.CompletedProcess(args, process.returncode, stdout, stderr)
+
+
+class ReportGitHub(report.GitHub):
+    def call(self, *args, body=None):
+        result = bounded([self.executable, *map(str, args)], Path.cwd(), None, body)
+        if result.returncode != 0 and 'Unknown JSON field: "parent"' in result.stderr:
+            raise report.ReportError('fleet-report requires GitHub CLI 2.94.0 or newer for the issue parent JSON field')
+        require(result.returncode == 0, f'gh operation failed ({result.returncode}): {result.stderr.strip()}')
+        return result.stdout
 
 
 def git(checkout, *args):
@@ -124,7 +167,7 @@ def catalog(checkout):
 
 
 def observe(checkout, item, environment):
-    result = command([str(ASSETS / 'reconcile-probe.sh'), str(checkout)], checkout, environment)
+    result = bounded([str(ASSETS / 'reconcile-probe.sh'), str(checkout)], checkout, environment)
     require(result.returncode == 0, 're-probe failed to run')
     rows = json.loads(result.stdout)
     require(isinstance(rows, list), 're-probe did not return rows')
@@ -144,6 +187,13 @@ def reconcile(row, checkout, context, approval, gh):
             if not item['action'].startswith('applied:'):
                 item['action'] = f'pending: {error}'
         return False
+    taskfile = next((checkout / name for name in ('Taskfile.yml', 'Taskfile.yaml', 'taskfile.yml',
+                     'taskfile.yaml', 'Taskfile.dist.yml', 'Taskfile.dist.yaml',
+                     'taskfile.dist.yml', 'taskfile.dist.yaml') if (checkout / name).is_file()), None)
+    if taskfile is None:
+        row.setdefault('reconcile', []).append(dict(item='audit:github:status',
+            probe='fail: target has no Taskfile', action='failed', **{'class': 'observation'}))
+        return True
     failed = False
     environment = os.environ | {'GH_REPO': row['repository'], 'GH_HOST': 'github.com'}
     # Only the credentials and execution context needed by a fleet-approved
@@ -178,15 +228,47 @@ def reconcile(row, checkout, context, approval, gh):
         else:
             task = entry['write_task'].split(' ')[1]
             fleet_approval = item['class'] == 'agent-apply-with-fleet-approval'
+            task_env = approval_env if fleet_approval else environment
             task_key = (task, item['class'])
+            try:
+                observed = observe(checkout, item['item'], task_env)
+                require(observed.get('class') == item['class'], 'pre-write re-probe class changed')
+                probe = observed['probe']
+                if probe.startswith('pass:'):
+                    item['probe'] = probe
+                    if task_key in write_exits:
+                        write_exit = write_exits[task_key]
+                        applied = write_exit == 0
+                        item['action'] = f'{"applied" if applied else "failed"}: {entry["write_task"]}; exit {write_exit}; re-probed'
+                        if fleet_approval:
+                            item['action'] += f'; approval: {evidence}'
+                        failed |= not applied
+                    elif not item['action'].startswith('applied:'):
+                        item['action'] = 'none'
+                    continue
+                require(probe.startswith('fail:'), f'pre-write re-probe did not prove failure: {probe}')
+                item['probe'] = probe
+            except Interrupted as error:
+                item['action'] = f'failed: pre-write re-probe: {error}'
+                raise
+            except (report.ReportError, OSError, ValueError, KeyError, TypeError, TimeoutError) as error:
+                item['action'] = f'failed: pre-write re-probe unavailable: {error}'
+                failed = True
+                continue
             if task_key not in write_exits:
                 try:
-                    args = ['task', '--exit-code', task]
+                    args = ['task', '--taskfile', str(taskfile), '--exit-code', task]
                     if fleet_approval:
                         args += ['--', '--repo', row['repository'], '--yes']
-                    result = subprocess.run(args, cwd=checkout, env=approval_env if fleet_approval else environment,
-                                            stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace', check=False)
+                    result = bounded(args, checkout, task_env)
                     write_exits[task_key] = result.returncode
+                except Interrupted as error:
+                    item['action'] = f'failed: {entry["write_task"]}; {error}'
+                    if fleet_approval:
+                        item['action'] += f'; approval: {evidence}'
+                    raise
+                except TimeoutError as error:
+                    write_exits[task_key] = str(error)
                 except OSError:
                     write_exits[task_key] = 127
             write_exit = write_exits[task_key]
@@ -197,43 +279,80 @@ def reconcile(row, checkout, context, approval, gh):
                 item['probe'] = observed['probe']
                 applied = write_exit == 0 and item['probe'].startswith('pass:')
                 item['action'] = f'{"applied" if applied else "failed"}: {entry["write_task"]}; exit {write_exit}; re-probed'
-            except (report.ReportError, OSError, ValueError, KeyError, TypeError) as error:
+            except Interrupted as error:
+                item['action'] = f'failed: {entry["write_task"]}; exit {write_exit}; re-probe: {error}'
+                if fleet_approval:
+                    item['action'] += f'; approval: {evidence}'
+                raise
+            except (report.ReportError, OSError, ValueError, KeyError, TypeError, TimeoutError) as error:
                 applied = False
                 item['probe'] = f'unknown: {error}'
-                item['action'] = f'failed: {entry["write_task"]}; exit {write_exit}; re-probe unavailable'
+                item['action'] = f'failed: {entry["write_task"]}; exit {write_exit}; re-probe unavailable: {error}'
             if fleet_approval:
                 item['action'] += f'; approval: {evidence}'
             failed |= not applied
     try:
-        status = subprocess.run(['task', '--exit-code', 'audit:github', '--', '--issue'], cwd=checkout,
-                                env=environment, stdin=subprocess.DEVNULL,
-                                capture_output=True, text=True, errors='replace', check=False).returncode
+        audit = bounded(['task', '--taskfile', str(taskfile), '--color=false', '--silent', '--exit-code',
+                         '--output=interleaved', 'audit:github', '--', '--issue'], checkout, environment)
+        status = audit.returncode
+        lines = audit.stdout.splitlines()
+        if os.environ.get('GITHUB_ACTIONS') == 'true' and status == 1:
+            task_error = audit.stderr.rstrip('\n').rsplit('\n', 1)[-1]
+            match = re.fullmatch(r'task: Failed to run task "([^"]+)": exit status 1', task_error)
+            if match and lines and lines[-1] == f"::error title=Task '{match[1]}' failed::exit status 1":
+                lines.pop()
+        try:
+            rows = [json.loads(line) for line in lines if line.strip()]
+            drift = (bool(rows) and all(isinstance(r, dict) and isinstance(r.get('id'), str)
+                     and isinstance(r.get('class'), str) and isinstance(r.get('reason'), str)
+                     and r.get('result') in ('pass', 'fail', 'manual', 'unknown') for r in rows)
+                     and any(r['result'] == 'fail' for r in rows))
+        except ValueError:
+            drift = False
+        published = status == 0 or (status == 1 and drift and 'Traceback (most recent call last):' not in audit.stderr)
+    except Interrupted as error:
+        row.setdefault('reconcile', []).append(dict(item='audit:github:status', probe=f'unknown: {error}',
+                                                    action=f'failed: {error}', **{'class': 'observation'}))
+        raise
+    except TimeoutError as error:
+        status = str(error)
+        published = False
     except OSError:
         status = 127
-    published = status in (0, 1)
+        published = False
     row.setdefault('reconcile', []).append(dict(item='audit:github:status',
         probe=f'{"pass" if published else "fail"}: status issue publication exited {status}',
         action='applied' if published else 'failed', **{'class': 'observation'}))
     return failed or not published
 
 
-def main():
+def run():
+    global TIMEOUT
     parser = argparse.ArgumentParser(description='Run release-approved writes from a parent-owned fleet run')
     parser.add_argument('--parent-run', required=True, type=Path)
     parser.add_argument('--run-id', required=True)
     parser.add_argument('--input', required=True, type=Path)
     parser.add_argument('--decisions', required=True, type=Path)
     parser.add_argument('--output', required=True, type=Path)
+    parser.add_argument('--timeout', type=float, default=300, help='per task or probe timeout in seconds')
     args = parser.parse_args()
+    checkpoint_ready = False
     try:
         data = report.validate(read_json(args.input))
         context = parent_context(args.parent_run, args.run_id, data)
+        require(0 < args.timeout < float('inf'), 'timeout must be positive and finite')
+        TIMEOUT = args.timeout
+        destinations = (Path(os.path.abspath(args.output)), args.output.resolve())
+        require(all(not destination.is_relative_to(root) for p in context['checkouts'].values()
+                    for root in (Path(os.path.abspath(p)), Path(p).resolve()) for destination in destinations),
+                'output must be outside every target checkout')
         require(os.environ.get('GH_HOST', 'github.com') == 'github.com', 'only github.com is supported')
         approval = decisions.ruling_by_key(decisions.load(args.decisions), context['release'], 'reconcile_classes')
         # Prove directory creation and destination access before any write task.
         # Appending opens an existing snapshot without truncating its evidence.
         with tempfile.TemporaryFile(dir=args.output.parent), args.output.open('a', encoding='utf-8'):
             pass
+        checkpoint_ready = True
         # The parent supplies trusted default-branch checkouts, never a lane's branch.
         # One parent invocation processes repositories serially, including across owners.
         gh = report.GitHub('gh')
@@ -242,6 +361,12 @@ def main():
             row['reconcile'] = [r for r in row.get('reconcile', []) if r['item'] != 'audit:github:status']
             try:
                 failed |= reconcile(row, Path(context['checkouts'][row['repository']]), context, approval, gh)
+            except Interrupted as error:
+                if not any(item['item'] == 'audit:github:status' for item in row['reconcile']):
+                    row['reconcile'].append(dict(item='audit:github:status', probe=f'not run: {error}',
+                                                 action='pending', **{'class': 'observation'}))
+                save(args.output, data)
+                return 1
             except Exception as error:
                 reason = f'{type(error).__name__}: {error}'
                 if not row['reconcile']:
@@ -252,12 +377,27 @@ def main():
                 failed = True
             # Keep each repository's observed effects even if a later one fails.
             save(args.output, data)
-        report.write(data, gh)
+        report.write(data, ReportGitHub('gh'))
         return 1 if failed else 0
+    except Interrupted as error:
+        if checkpoint_ready:
+            save(args.output, data)
+        print(f'reconcile-apply: {error}', file=sys.stderr)
+        return 1
     except (report.ReportError, decisions.Invalid, OSError, ValueError, KeyError, TypeError,
             subprocess.SubprocessError) as error:
         print(f'reconcile-apply: {error}', file=sys.stderr)
         return 2
+
+def main():
+    previous = {}
+    try:
+        for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT):
+            previous[signum] = signal.signal(signum, interrupted)
+        return run()
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
 
 
 sys.exit(main())

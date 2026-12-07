@@ -274,21 +274,39 @@ non-interactive change without `--yes`, and the row is recorded failed. A
 diverged task that writes without `--yes` would not receive the explicit target.
 The parent must route a failed fleet-approval row to the human collector.
 
+Immediately before an eligible write the writer re-probes the item and skips a
+write that already passes. The write, each probe and the status audit have a
+300-second bound (override with `--timeout` in seconds); a timeout records a
+failure and later repositories continue. The writer uses the target's own
+Taskfile and refuses targets without one. It refuses an output inside any
+target checkout before creating the output. A missing Taskfile records a failed
+status row. On SIGINT, SIGTERM, SIGHUP or SIGQUIT, the writer terminates the
+running child process group and saves known outcomes in the snapshot when
+possible; completed rows are retained, the interrupted operation is marked
+failed, and later work remains pending. An interruption during report
+publication saves the snapshot without retrying an already-written report.
+
 After every attempted task, including a failed task, the writer invokes
 `reconcile-probe.sh` and records the same item's new probe evidence. Only a
 zero task exit followed by a passing same-class probe records `applied`.
 Contradictory, missing or unavailable re-probes record `failed`, with unknown
 evidence when the item cannot be observed. Each eligible repository then runs
 `task audit:github -- --issue` once. Its `audit:github:status` observation records
-the exit; 0 (clean) and 1 (drift) both mean the status issue was published and
-record `applied`. Exits 2 (unavailable), 4 (refused target) and every other
+the exit; 0 means the status issue was published. Exit 1 records `applied` only
+when every nonempty output line is a JSON row, at least one row reports `fail`,
+and stderr has no Python traceback. The audit has no completion marker, so an
+exit 1 after complete drift rows without a traceback can still read as published.
+Exits 2 (unavailable), 4 (refused target) and every other
 nonzero exit, including 127 when execution is unavailable, record failure.
 
 The output destination is checked before any write task; a missing or unwritable
 parent refuses with exit 2. Each snapshot is written to a sibling candidate,
 flushed and synced before atomic replacement, preserving the previous snapshot
-if the write fails. The snapshot is saved after each repository completes,
-before `fleet-report.py` publishes it. A repository-local error is recorded as
+if the write fails. Atomic replacement replaces a destination symlink rather
+than its target, uses the candidate's mode (normally 0600), detaches hard links,
+and can leave a candidate behind if the process is killed before cleanup. The
+snapshot is saved after each repository completes, before `fleet-report.py`
+publishes it. A repository-local error is recorded as
 failed and later repositories still run. The existing
 report path routes human-only gaps and unknown-when-unprivileged access gaps
 to the epic's collector with probe evidence on the tracking issue. Provision
