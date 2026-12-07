@@ -82,9 +82,9 @@ fi
 # limitation.
 commits="$(git log --no-merges --format='%h %s' --abbrev=7 "${prev_tag}..${tag}" \
     -E --grep='^(feat|fix)(\(.+\))?!?:' 2>/dev/null)" || {
-    echo "check-changelog-coverage: unable to list commits in ${prev_tag}..${tag} — range may not exist in this checkout (shallow clone?)" >&2
-    exit 2
-}
+        echo "check-changelog-coverage: unable to list commits in ${prev_tag}..${tag} — range may not exist in this checkout (shallow clone?)" >&2
+        exit 2
+    }
 
 if [ -z "$commits" ]; then
     echo "check-changelog-coverage: no feat/fix commits in ${prev_tag}..${tag}"

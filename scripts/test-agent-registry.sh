@@ -359,9 +359,9 @@ console.log(JSON.stringify(resolvePolicy(readBranchPolicy(process.argv[3]))))
 NODE
         jq -er '.stages.integration.finders | if type == "array" then .[] else error("invalid finders") end' \
             "${test_tmp}/resolved.json" >"$slugs" || {
-            # jq -e returns 4 for an empty array; distinguish it from invalid output.
-            jq -e '.stages.integration.finders == []' "${test_tmp}/resolved.json" >/dev/null || return 2
-        }
+                # jq -e returns 4 for an empty array; distinguish it from invalid output.
+                jq -e '.stages.integration.finders == []' "${test_tmp}/resolved.json" >/dev/null || return 2
+            }
         if [ ! -s "$slugs" ]; then
             echo "SKIP: the integration policy names no finders"
             return 0

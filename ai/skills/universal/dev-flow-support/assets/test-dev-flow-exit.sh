@@ -405,10 +405,10 @@ if ! task devflow:policy -- resolve --policy ai/schemas/fixtures/exit/single-rou
 fi
 grep -v -e '^::group::' -e '^::endgroup::' "${scratch}/dfp-task-resolve-$$.out" |
     node -e 'JSON.parse(require("node:fs").readFileSync(0, "utf8"))' || {
-    cat "${scratch}/dfp-task-resolve-$$.out" >&2
-    rm -f "${scratch}/dfp-task-resolve-$$.out" "${scratch}/dfp-task-resolve-$$.err"
-    fail "task devflow:policy -- resolve --json (its Taskfile ::group::/::endgroup:: wrapper stripped) did not produce valid JSON"
-}
+        cat "${scratch}/dfp-task-resolve-$$.out" >&2
+        rm -f "${scratch}/dfp-task-resolve-$$.out" "${scratch}/dfp-task-resolve-$$.err"
+        fail "task devflow:policy -- resolve --json (its Taskfile ::group::/::endgroup:: wrapper stripped) did not produce valid JSON"
+    }
 rm -f "${scratch}/dfp-task-resolve-$$.out" "${scratch}/dfp-task-resolve-$$.err"
 echo "OK: task devflow:policy -- resolve produces valid JSON through the Taskfile wrapper"
 echo "   (Taskfile.yml's global output: group wraps every task's stdout in"
@@ -960,9 +960,9 @@ node ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs --run "${disa
     --policy "${disagree_dir}/policy.toml" --current-head 0101010101010101010101010101010101010101 \
     --heads "${disagree_dir}/heads.json" --add-finder review:copilot-cli --json \
     >"${scratch}/dfe-disagree-$$.out" 2>"${scratch}/dfe-disagree-$$.err" && {
-    rm -rf "${disagree_dir}"
-    fail "#810: persisted finder_selection + conflicting --add-finder should exit non-zero"
-}
+        rm -rf "${disagree_dir}"
+        fail "#810: persisted finder_selection + conflicting --add-finder should exit non-zero"
+    }
 grep -q "disagrees with the flags" "${scratch}/dfe-disagree-$$.err" || {
     cat "${scratch}/dfe-disagree-$$.err" >&2
     rm -rf "${disagree_dir}"
@@ -980,9 +980,9 @@ moved_fixture="ai/schemas/fixtures/exit/fix-moved-head-p2-then-clean-converges"
 node ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs --run "${moved_fixture}/run" --stage challenge \
     --policy "${moved_fixture}/policy.toml" --current-head 0202020202020202020202020202020202020202 \
     --verification-only --json >"${scratch}/dfe-moved.out" 2>"${scratch}/dfe-moved.err" || {
-    cat "${scratch}/dfe-moved.out" "${scratch}/dfe-moved.err" >&2
-    fail "#1240: --verification-only on the fix-moved-head fixture exited non-zero"
-}
+        cat "${scratch}/dfe-moved.out" "${scratch}/dfe-moved.err" >&2
+        fail "#1240: --verification-only on the fix-moved-head fixture exited non-zero"
+    }
 node -e '
   const body = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
   const assert = require("node:assert/strict");

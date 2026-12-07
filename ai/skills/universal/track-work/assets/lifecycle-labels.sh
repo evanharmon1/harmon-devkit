@@ -525,9 +525,9 @@ read_issue_snapshot() {
     local dest="$1"
     gh issue view "$issue" --repo "$repo" \
         --json state,labels,assignees,closedByPullRequestsReferences >"$dest" || {
-        echo "lifecycle-labels: could not read issue #$issue in $repo" >&2
-        return 1
-    }
+            echo "lifecycle-labels: could not read issue #$issue in $repo" >&2
+            return 1
+        }
     jq -e '
         (.state | type == "string")
         and (.labels | type == "array")
@@ -546,9 +546,9 @@ read_pr_snapshot() {
     local number="$1" dest="$2"
     gh pr view "$number" --repo "$repo" \
         --json number,state,isDraft,isCrossRepository,headRefName,headRefOid,labels >"$dest" || {
-        echo "lifecycle-labels: could not read pr #$number in $repo" >&2
-        return 1
-    }
+            echo "lifecycle-labels: could not read pr #$number in $repo" >&2
+            return 1
+        }
     jq -e '
         (.labels | type == "array")
         and (.state | type == "string")
@@ -570,9 +570,9 @@ jq -r --arg repo "$repo" '
 if [ -n "$branch" ]; then
     gh pr list --repo "$repo" --state open --head "$branch" --limit 100 \
         --json number,headRefName,isCrossRepository >"$tmp/branch-prs.json" || {
-        echo "lifecycle-labels: could not list open PRs for branch '$branch' in $repo" >&2
-        exit 1
-    }
+            echo "lifecycle-labels: could not list open PRs for branch '$branch' in $repo" >&2
+            exit 1
+        }
     jq -e 'type == "array" and length < 100' "$tmp/branch-prs.json" >/dev/null || {
         echo "lifecycle-labels: branch PR listing is invalid or reached the 100-result limit" >&2
         exit 1

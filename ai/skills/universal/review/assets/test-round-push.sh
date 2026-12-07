@@ -1501,10 +1501,10 @@ if command -v zsh >/dev/null 2>&1; then
     code_sha="$(commit_on "${root}/work" "test: code" code.sh "code change")"
     set +e
     HELPER="$helper" ROUND_PUSH_TEST_BARE="$(git config --get roundpush.testBare)" \
-    SHA="$code_sha" MERGE_BASE="$merge_base" MERGE_BASE_SHA="$merge_base_sha" \
-    POLICY="${policy_args[1]}" DEVFLOW_SCRIPT="${policy_args[3]}" \
-    GITLEAKS_SCRIPT="${scan_args[1]}" GITLEAKS_CONFIG="${scan_args[3]}" \
-    REGISTRY="${policy_args[5]}" TASK_TARGETS="${policy_args[7]}" \
+        SHA="$code_sha" MERGE_BASE="$merge_base" MERGE_BASE_SHA="$merge_base_sha" \
+        POLICY="${policy_args[1]}" DEVFLOW_SCRIPT="${policy_args[3]}" \
+        GITLEAKS_SCRIPT="${scan_args[1]}" GITLEAKS_CONFIG="${scan_args[3]}" \
+        REGISTRY="${policy_args[5]}" TASK_TARGETS="${policy_args[7]}" \
         zsh -c '"$HELPER" push --remote origin --branch main --host github.com --repo owner/repo \
             --sha "$SHA" --expect absent \
             --against "$MERGE_BASE" --closure-base "$MERGE_BASE_SHA" \

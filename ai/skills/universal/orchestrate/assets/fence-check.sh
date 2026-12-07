@@ -291,9 +291,9 @@ fi
 
 git -C "$worktree_path" diff -C --find-copies-harder --name-status -z \
     "$comparison_base...HEAD" -- >"$changed_raw" || {
-    echo "fence-check: could not collect the lane diff" >&2
-    exit 1
-}
+        echo "fence-check: could not collect the lane diff" >&2
+        exit 1
+    }
 : >"$offenders"
 : >"$claims"
 

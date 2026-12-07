@@ -115,18 +115,18 @@ resolve_git_dir() {
     # F8/F11/F17; review round 1, finding F19).
     admin_dir="$(git -c safe.directory="$workspace_root" -C "$workspace_root" \
         rev-parse --path-format=absolute --git-dir 2>/dev/null)" || {
-        echo "ERROR: could not resolve the Git admin directory for $workspace_root" >&2
-        return 1
-    }
+            echo "ERROR: could not resolve the Git admin directory for $workspace_root" >&2
+            return 1
+        }
     [ -n "$admin_dir" ] || {
         echo "ERROR: Git reported an empty admin directory for $workspace_root" >&2
         return 1
     }
     git_dir="$(git -c safe.directory="$workspace_root" -C "$workspace_root" \
         rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || {
-        echo "ERROR: could not resolve the Git directory for $workspace_root" >&2
-        return 1
-    }
+            echo "ERROR: could not resolve the Git directory for $workspace_root" >&2
+            return 1
+        }
     [ -n "$git_dir" ] || {
         echo "ERROR: Git reported an empty common directory for $workspace_root" >&2
         return 1
@@ -320,9 +320,9 @@ reconcile_git_metadata_ownership() {
     # repository's, and mutating the clone's copy mutated the source's).
     sudo find "$git_dir" \( -type d -o \( -type f -a -links 1 \) \) \
         -exec chown "$(id -u):${orig_gid}" {} + || {
-        reconcile_step_failed "could not reclaim ownership of the Git directory at $git_dir"
-        return 1
-    }
+            reconcile_step_failed "could not reclaim ownership of the Git directory at $git_dir"
+            return 1
+        }
     # Privileged (sudo), like the chown pass above: the container user does
     # not yet own — and, before this exact call, may not even be able to
     # TRAVERSE into — every directory here. chown alone does not add the
@@ -333,9 +333,9 @@ reconcile_git_metadata_ownership() {
     # 3, Gemini findings on the same shape as the ownership pass above).
     sudo find "$git_dir" \( -type d -o \( -type f -a -links 1 \) \) \
         -exec chmod u=rwX,g=rwX,o=rX {} + || {
-        reconcile_step_failed "could not set permissions under $git_dir"
-        return 1
-    }
+            reconcile_step_failed "could not set permissions under $git_dir"
+            return 1
+        }
 
     # The pass above deliberately skips multi-linked regular files under
     # objects/ (F23) — Git's immutable, hash-addressed loose objects and

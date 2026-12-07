@@ -132,7 +132,7 @@ else
         *:*) # scp-like [user@]host:path (no port; the colon starts the path) — git's rule: no '/' before the first colon
             origin_authority="${origin_url%%:*}"
             case "${origin_authority}" in
-            \[* | *@\[*)                              # a bracketed (IPv6) host: the first colon is inside the brackets, so take [host] whole
+            \[* | *@\[*) # a bracketed (IPv6) host: the first colon is inside the brackets, so take [host] whole
                 origin_authority="${origin_url%%\[*}" # '' or 'user@': the part before the bracket
                 case "${origin_authority}" in
                 */*) origin_authority="" ;; # a local path

@@ -199,9 +199,9 @@ MARKDOWN
         copier copy --trust --defaults --skip-tasks \
             --data project_name='Review heading fixture' "$source_dir" "$render_dir" \
             >"$scratch/jinja-render.log" 2>&1 || {
-            cat "$scratch/jinja-render.log" >&2
-            exit 1
-        }
+                cat "$scratch/jinja-render.log" >&2
+                exit 1
+            }
         # The include is readable from the source root, but is never shipped.
         [ ! -e "$render_dir/partials" ]
         mkdir -p "$render_dir/scripts"

@@ -513,9 +513,9 @@ fi
 claim_id="$(jq -r '.id' <<<"$claim_json")"
 claim_created="$(jq -er '.created | select(type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"))' \
     <<<"$claim_json")" || {
-    echo "$repo#$issue: claim timestamp is unreadable — cannot prove marker continuity" >&2
-    exit 2
-}
+        echo "$repo#$issue: claim timestamp is unreadable — cannot prove marker continuity" >&2
+        exit 2
+    }
 claim_author="$(jq -r '.author // empty' <<<"$claim_json")"
 claim_lineage_fingerprint="$(jq -c '[.lineage[] | {id, updated}]' <<<"$claim_json")"
 claim_author_was_live=0
@@ -1196,9 +1196,9 @@ if [ "$record_present" -eq 1 ]; then
         case "$(lower "$expected_proven_model")" in no | n/a | none | '') expected_proven_model=none ;; esac
         [ "$(sed -n '1p' <<<"$proven_labels")" = "$expected_proven_label" ] &&
             [ "$(sed -n '2p' <<<"$proven_labels")" = "$expected_proven_model" ] || {
-            echo "$repo#$issue: current label cleanup targets do not match proven lineage — fail closed" >&2
-            exit 2
-        }
+                echo "$repo#$issue: current label cleanup targets do not match proven lineage — fail closed" >&2
+                exit 2
+            }
         expected_proven_displaced="${label_displaced:-none}"
         [ "$proven_displaced" = "$expected_proven_displaced" ] || {
             echo "$repo#$issue: current displaced-label target does not match proven lineage — fail closed" >&2
