@@ -190,7 +190,14 @@ It records the old head, reserved_at and reason in superseded_reservations,
 refunds the charge taken by an untriggered first attempt in both the counters
 and the run-spend sidecar, and marks the reservation released. Releasing an
 unused retry refunds nothing: attempt 1 already ran. A following reserve
-begins at attempt 1 and charges normally. Never delete state to recover.
+begins at attempt 1 and charges normally. Never delete state to recover a
+refused release.
+
+`settle-reservation --state FILE --note REASON` handles an untriggered Codex
+reservation with recorded POST intent when the open PR head has moved. It
+records the old head as spent without refunding the charge or posting a trigger;
+it is not evidence of a completed review. An unreadable or unchanged head
+refuses settlement. The spent head remains refused while its state file exists.
 
 `carry` (harmon-init#752) answers one question before a cycle is reserved:
 does the previously reviewed clean verdict still attest THIS head? It does
@@ -4164,6 +4171,10 @@ check)
     # because it is never called; the resume path has to, so the guard lives
     # here where the resume actually happens.
     [ "$state_phase" = "attached" ] || {
+        if [ "$state_phase" = "spent" ]; then
+            emit indeterminate "head was spent by a settled reservation"
+            exit 2
+        fi
         emit indeterminate "review request was reserved but its exact trigger is not attached"
         exit 2
     }

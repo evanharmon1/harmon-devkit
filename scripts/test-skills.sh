@@ -2537,6 +2537,7 @@ assert_release() {
 for recovery_doc in "$INTEGRATE_SKILL" "$INTEGRATOR_AGENT"; do
     expect_ok "Codex release safety: $recovery_doc" assert_release "$recovery_doc"
 done
+expect_ok "integrator documents settlement after a refused release" grep -qF 'the owning session settles a recorded POST intent after the head moves' "$INTEGRATOR_AGENT"
 # Only unattempted reservations are released.
 # harmon-devkit#1897: collection is finite and supervision is not. Each row is
 # a sentence one of the two contract files must keep: file|label|sentence.
