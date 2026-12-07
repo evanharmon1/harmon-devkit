@@ -212,6 +212,9 @@ def reconcile(row, checkout, context, approval, gh):
             continue
         if not entry or entry.get('class') != item['class']:
             item['action'] = 'refused: item/class does not match target catalog'
+        elif item['probe'].startswith('pass:') and item['class'] not in approved:
+            if not item['action'].startswith('applied:'):
+                item['action'] = 'none'
         elif item['class'] not in ('agent-apply', 'agent-apply-with-fleet-approval'):
             item['action'] = f'refused: class {item["class"]} is never writable'
         elif item['class'] not in approved:

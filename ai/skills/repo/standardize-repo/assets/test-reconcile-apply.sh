@@ -2,6 +2,8 @@
 # Exercise the real parent writer, task runner, Git proofs and report publisher offline.
 set -euo pipefail
 asset_dir="$(cd "$(dirname "$0")" && pwd)"
+grep -Fq 'parent continues from the writer' "$asset_dir/../references/fleet-report.md"
+grep -Fq 'least harmon-init v5.20.0' "$asset_dir/../references/fleet-report.md"
 python3 -B - "$asset_dir" "$@" <<'PY'
 import copy
 import importlib.util
@@ -51,8 +53,8 @@ elif args[0] == 'api':
     value = dict(object=dict(sha=targets[repo]['head']))
 elif args[:2] == ['pr', 'view']:
     repo = args[args.index('--repo')+1]
-    value = dict(state=targets[repo].get('pr_state', 'MERGED'), baseRefName='main',
-                 mergeCommit=dict(oid=targets[repo]['head']),
+    value = dict(state=targets[repo].get('pr_state', 'MERGED'), baseRefName=targets[repo].get('base', 'main'),
+                 mergeCommit=dict(oid=targets[repo].get('merge', targets[repo]['head'])),
                  url=f'https://github.com/{repo}/pull/{args[2]}')
 elif args[0] == 'issue':
     repo = args[args.index('--repo')+1]
@@ -108,7 +110,8 @@ if sys.argv[1] == 'apply':
     target = os.environ.get('NEW_TARGET_SELECTOR') or (
         args[args.index('--repo') + 1] if '--repo' in args else os.environ.get('RULESET_AUDIT_REPO', repo))
     (root/(repo+'-write.json')).write_text(json.dumps(dict(args=args, target=target,
-        inherited=os.environ.get('NEW_TARGET_SELECTOR'), xdg_config=os.environ.get('XDG_CONFIG_HOME'))))
+        inherited=os.environ.get('NEW_TARGET_SELECTOR'), xdg_config=os.environ.get('XDG_CONFIG_HOME'),
+        gh_repo=os.environ.get('GH_REPO'))))
     if state.get('refuse_noninteractive') and '--yes' not in args:
         print('non-interactive change requires --yes', file=sys.stderr)
         sys.exit(2)
@@ -130,7 +133,8 @@ if '--issue' in sys.argv:
         raise RuntimeError('publication crashed')
     sys.exit(state.get('status_exit', 0))
 (root/(repo+'-probe-env.json')).write_text(json.dumps(dict(target=os.environ.get('RULESET_AUDIT_REPO'),
-                                                           inherited=os.environ.get('NEW_TARGET_SELECTOR'))))
+                                                           inherited=os.environ.get('NEW_TARGET_SELECTOR'),
+                                                           gh_repo=os.environ.get('GH_REPO'))))
 if state.get('broken_probe'):
     print('unreadable audit output')
     sys.exit(1)
@@ -209,7 +213,7 @@ tasks:
             (self.root/(key+'.json')).write_text(json.dumps(value))
         entry = dict(id='RECONCILE-9', scope='release', approved_by='maintainer', approved_on='2026-12-04',
                      ruling=json.dumps(dict(schema_version=1, key='reconcile_classes', answer=self.approved)))
-        (self.root/'decisions.json').write_text(json.dumps(dict(schema_version=1, fleet=[], releases={'v9.0.0': [entry]})))
+        (self.root/'decisions.json').write_text(json.dumps(dict(schema_version=1, fleet=[], releases={'v9.0.0': getattr(self, 'decision_entries', [entry])})))
         for kind, ref in [('fleet', self.data['run']['epic']), *[('repository', r['tracking_issue']) for r in self.data['repositories']]]:
             begin, end = report.markers(self.data['run'], kind)
             self.issues.setdefault(f'{ref["repo"]}#{ref["number"]}', dict(number=ref['number'], title='Run',
@@ -366,9 +370,9 @@ tasks:
         output = self.run_writer()
         write = json.loads((self.root/'rules-write.json').read_text())
         self.assertEqual(write, dict(args=['--repo', 'demo/rules', '--yes'], target='demo/rules',
-                                     inherited=None, xdg_config=str(self.root/'xdg-config')))
+                                     inherited=None, xdg_config=str(self.root/'xdg-config'), gh_repo='demo/rules'))
         self.assertEqual(json.loads((self.root/'rules-probe-env.json').read_text()),
-                         dict(target=None, inherited=None))
+                         dict(target=None, inherited=None, gh_repo='demo/rules'))
         action = output['repositories'][0]['reconcile'][0]['action']
         for evidence in ('applied:', '"decision_id":"RECONCILE-9"', '"approved_by":"maintainer"',
                          '"approved_on":"2026-12-04"', '"approved_classes":["agent-apply","agent-apply-with-fleet-approval"]'):
@@ -810,6 +814,74 @@ tasks:
         self.assertEqual(self.events(), ['app audit', 'app apply', 'app audit', 'app audit'])
         for row in output['repositories'][1:]:
             self.assertTrue(row['reconcile'][0]['action'].startswith('pending:'), row)
+
+    def test_additional_release_proofs(self):
+        self.data['repositories'] = []
+        self.parent['checkouts'] = {}
+        for mode in ('branch', 'graft', 'base', 'ancestry', 'null-pr'):
+            row, checkout = self.add_repo(mode, 'merged' if mode in ('base', 'ancestry', 'null-pr') else 'no-change')
+            if mode == 'branch':
+                self.git(checkout, 'checkout', '-b', 'other')
+            elif mode == 'graft':
+                (checkout/'.git/info/grafts').write_text('')
+            elif mode == 'base':
+                self.targets['demo/'+mode]['base'] = 'other'
+            elif mode == 'ancestry':
+                self.targets['demo/'+mode]['merge'] = 'a'*40
+            else:
+                row['pr'] = None
+        output = self.run_writer()
+        for row in output['repositories']:
+            self.assertTrue(row['reconcile'][0]['action'].startswith('pending:'), row)
+        self.assertFalse(any(event.endswith(' apply') for event in self.events()))
+
+    def test_template_commit_acceptance(self):
+        commit = 'a'*40
+        self.data['repositories'] = []
+        self.parent['checkouts'] = {}
+        self.add_repo('sha', release=commit)
+        self.parent['template_commit'] = commit
+        output = self.run_writer()
+        self.assertTrue(output['repositories'][0]['reconcile'][0]['action'].startswith('applied:'))
+
+    def test_missing_and_conflicting_approval_refused(self):
+        entry = dict(id='RECONCILE-9', scope='release', approved_by='maintainer', approved_on='2026-12-04',
+                     ruling=json.dumps(dict(schema_version=1, key='reconcile_classes', answer=self.approved)))
+        for entries in ([], [entry, entry | {'id': 'RECONCILE-10'}]):
+            with self.subTest(count=len(entries)):
+                self.decision_entries = entries
+                self.run_writer(2)
+                self.assertEqual(self.events(), [])
+
+    def test_plain_task_receives_repository_and_stale_status_is_replaced(self):
+        self.env['GH_REPO'] = 'wrong/repository'
+        snapshot = self.run_writer()
+        self.assertEqual(json.loads((self.root/'app-write.json').read_text())['gh_repo'], 'demo/app')
+        self.assertEqual(json.loads((self.root/'app-probe-env.json').read_text())['gh_repo'], 'demo/app')
+        self.data = snapshot
+        output = self.run_writer()
+        statuses = [row for row in output['repositories'][0]['reconcile'] if row['item'] == 'audit:github:status']
+        self.assertEqual(len(statuses), 1)
+        self.assertEqual(statuses[0]['action'], 'applied')
+
+    def test_passing_unwritable_rows_are_not_refusals(self):
+        self.data['repositories'] = []
+        self.parent['checkouts'] = {}
+        for name, cls in [('human', 'human-only'), ('unapproved', 'agent-apply-with-fleet-approval')]:
+            row, _ = self.add_repo(name, entries=[dict(id='settings', label='Settings', **{'class': cls}, write_task='task setup:github')])
+            row['reconcile'][0]['probe'] = 'pass: already correct'
+        self.approved = ['agent-apply']
+        output = self.run_writer()
+        for row in output['repositories']:
+            self.assertEqual(row['reconcile'][0]['action'], 'none')
+        self.assertFalse(any(event.endswith(' apply') for event in self.events()))
+
+    def test_no_change_with_merged_pr_is_accepted(self):
+        self.data['repositories'][0]['pr'] = 3
+        output = self.run_writer()
+        self.assertTrue(output['repositories'][0]['reconcile'][0]['action'].startswith('applied:'))
+        calls = [json.loads(line) for line in (self.root/'gh-calls').read_text().splitlines()]
+        self.assertTrue(any(call[:3] == ['pr', 'view', '3'] for call in calls))
 
 
 unittest.main()
