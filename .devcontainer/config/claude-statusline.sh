@@ -179,7 +179,7 @@ IFS=$'\037' read -r cur_dir proj_dir model effort fast thinking cc_ver style \
 now=$(date +%s)
 
 # ---- helpers (results land in $REPLY) ----
-num() { case "${1:-}" in '' | *[!0-9]*) return 1 ;; esac }
+num() { case "${1:-}" in '' | *[!0-9]*) return 1 ;; esac; }
 
 # sane <value> <default> <min> <max> — a bounded integer, whatever was passed.
 #

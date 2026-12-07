@@ -54,6 +54,10 @@ class FleetRunTest(unittest.TestCase):
         for repo in ['fleet/home', 'orchard/web', 'tools/kit']:
             checkout = self.root / repo.replace('/', '-')
             checkout.mkdir()
+            scan = checkout / '.agents/skills/triage/assets/triage-scan.sh'
+            scan.parent.mkdir(parents=True)
+            scan.write_text('#!/bin/sh\nprintf "scan %s\\n" "$*"\n')
+            scan.chmod(0o755)
             self.metadata[repo] = dict(snapshot_ref='a' * 40, checkout=str(checkout), owner_type='personal',
                                        work_type='task', labels=['ai-generated', 'area:tooling',
                                        'layer:integration', 'domain:delivery'],
@@ -835,15 +839,146 @@ console.log(JSON.stringify(await resolveSlateInput({repo:'fleet/home',issues:raw
         spaced = checkout.with_name('tools kit')
         checkout.rename(spaced)
         self.metadata['tools/kit']['checkout'] = str(spaced)
+        (spaced / 'Taskfile.yml').write_text('version: "3"\ntasks:\n  triage:\n    cmds: [true]\n')
+        wrapper = spaced / 'scripts/triage.sh'
+        wrapper.parent.mkdir()
+        wrapper.write_text('#!/bin/sh\nexit 0\n')
+        wrapper.chmod(0o755)
+        self.metadata['epic']['owner_type'] = 'organization'
+        self.metadata['epic']['issue_type'] = 'Task'
+        vendor = Path(self.metadata['orchard/web']['checkout']) / '.agents/skills'
+        shutil.rmtree(vendor / 'triage')
+        for skill in ('triage', 'label-registry-support', 'issue-title-support', 'dev-flow-support'):
+            shutil.copytree(ASSETS.parents[2] / 'universal' / skill, vendor / skill)
+        stub_bin = self.root / 'scan-bin'
+        stub_bin.mkdir()
+        gh = stub_bin / 'gh'
+        gh.write_text('#!/bin/sh\ncase "$1 $2" in\n'
+                      '  "api repos/"*) echo User ;;\n'
+                      '  "label list"|"issue list") echo "[]" ;;\n'
+                      '  *) exit 1 ;;\nesac\n')
+        gh.chmod(0o755)
         result = self.publish()
-        self.assertTrue(len(result['classification_commands']) == 2
-                        and all(isinstance(line,str) and '\n' not in line and 'triage -- --execute' in line
-                                for line in result['classification_commands']))
-        note = ('Advisory: classify tools/kit#11 with Impact=medium, Risk=low, '
-                'Complexity=s; preserve existing values and verify derived Tier; '
-                'the execute run is repository-wide.')
-        self.assertEqual(shlex.split(result['classification_commands'][0]),
-                         ['task', '--dir', str(spaced), 'triage', '--', '--execute', note])
+        lines = result['classification_commands']
+        self.assertEqual(len(lines), 9)
+        self.assertTrue(all('\n' not in line for line in lines))
+        self.assertIn('writes labels, native Issue Types, and the rolling report', lines[0])
+        self.assertEqual(shlex.split(lines[2]),
+                         ['task', '--dir', str(spaced.resolve()), 'triage', '--', '--execute', lines[0]])
+        self.assertIn('no supervised write entry point', lines[5])
+        self.assertIn('fleet/home#10', lines[6])
+        self.assertIn('no supervised write entry point', lines[8])
+        self.assertNotIn('TRIAGE_' + 'EXECUTE', '\n'.join(lines))
+        for index, repo in ((1, 'tools/kit'), (4, 'orchard/web'), (7, 'fleet/home')):
+            shell = shlex.split(lines[index])
+            self.assertTrue(Path(shell[3]).is_file())
+            self.assertEqual(shell[4:], ['--repo', repo, '--all'])
+            env = dict(self.env, PATH=str(stub_bin) + os.pathsep + self.env['PATH']) if index == 4 else self.env
+            completed = subprocess.run(['bash', '-c', lines[index]], env=env, capture_output=True, text=True)
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            if index == 4:
+                self.assertEqual(json.loads(completed.stdout)['repo'], repo)
+            else:
+                self.assertIn('--repo ' + repo, completed.stdout)
+
+        plan = self.plan()
+        plan['epic_metadata']['owner_type'] = 'personal'
+        plan['targets'] = plan['targets'][:1]
+        for variant in ('wrapper_not_executable', 'missing_task', 'missing_wrapper',
+                        'scan_not_executable', 'claude_scan', 'source_scan',
+                        'relative_checkout', 'missing_scan', 'Taskfile.yaml', 'taskfile.yml',
+                        'taskfile.yaml', 'no_taskfile', 'non_mapping_tasks'):
+            with self.subTest(variant=variant):
+                root = self.root / variant
+                root.mkdir()
+                name = variant if variant in ('Taskfile.yaml', 'taskfile.yml', 'taskfile.yaml') else 'Taskfile.yml'
+                if variant != 'no_taskfile':
+                    contents = ('version: "3"\ntasks: [triage]\n' if variant == 'non_mapping_tasks' else
+                                'version: "3"\ntasks:\n  ' +
+                                ('other' if variant == 'missing_task' else 'triage') + ':\n    cmds: [true]\n')
+                    (root / name).write_text(contents)
+                wrapper = root / 'scripts/triage.sh'
+                wrapper.parent.mkdir()
+                if variant != 'missing_wrapper':
+                    wrapper.write_text('#!/bin/sh\nexit 0\n')
+                    wrapper.chmod(0o644 if variant == 'wrapper_not_executable' else 0o755)
+                vendor_root = {'claude_scan': '.claude/skills', 'source_scan': 'ai/skills/universal'}.get(
+                    variant, '.agents/skills')
+                scan = root / vendor_root / 'triage/assets/triage-scan.sh'
+                scan.parent.mkdir(parents=True)
+                if variant != 'missing_scan':
+                    scan.write_text('#!/bin/sh\nexit 0\n')
+                    scan.chmod(0o644 if variant == 'scan_not_executable' else 0o755)
+                plan['targets'][0]['metadata']['checkout'] = (
+                    os.path.relpath(root) if variant == 'relative_checkout' else str(root))
+                lines = self.run.classification_commands(plan, ['tools/kit#11'], 10)
+                if variant in ('missing_scan', 'scan_not_executable'):
+                    self.assertIn('no executable vendored triage scan found', lines[1])
+                else:
+                    parts = shlex.split(lines[1])
+                    self.assertEqual(parts[1], str(root.resolve()))
+                    self.assertEqual(parts[3], str(scan.resolve()))
+                    self.assertTrue(Path(parts[3]).is_file())
+                if variant in ('wrapper_not_executable', 'missing_task', 'missing_wrapper',
+                               'no_taskfile', 'non_mapping_tasks'):
+                    self.assertIn('no supervised write entry point', lines[2])
+                else:
+                    self.assertIn('triage -- --execute', lines[2])
+
+    def test_malformed_taskfile_does_not_abort_publish(self):
+        checkout = Path(self.metadata['tools/kit']['checkout'])
+        (checkout / 'Taskfile.yml').write_text('tasks:\n\ttriage: [broken\n')
+        wrapper = checkout / 'scripts/triage.sh'
+        wrapper.parent.mkdir()
+        wrapper.write_text('#!/bin/sh\nexit 0\n')
+        wrapper.chmod(0o755)
+        result = self.publish()
+        self.assertIn('no supervised write entry point', result['classification_commands'][2])
+        self.assertTrue((self.root / 'output/handoff.json').is_file())
+        self.assertIn('published_plan_digest', json.loads((self.root / 'output/run-state.json').read_text()))
+
+    def test_unreadable_probe_results_do_not_abort(self):
+        plan = self.plan()
+        plan['targets'] = plan['targets'][:1]
+        checkout = Path(plan['targets'][0]['metadata']['checkout'])
+        (checkout / 'Taskfile.yml').write_text('tasks: {}\n')
+        wrapper = checkout / 'scripts/triage.sh'
+        wrapper.parent.mkdir()
+        wrapper.write_text('#!/bin/sh\nexit 0\n')
+        wrapper.chmod(0o755)
+        outcomes = [OSError('missing yq'), subprocess.CalledProcessError(1, 'yq'),
+                    subprocess.CompletedProcess([], 0, 'invalid json'),
+                    subprocess.CompletedProcess([], 0, '[]')]
+        for outcome in outcomes:
+            with self.subTest(outcome=outcome):
+                with unittest.mock.patch.object(self.run.subprocess, 'run',
+                                                side_effect=outcome if isinstance(outcome, Exception) else None,
+                                                return_value=outcome):
+                    lines = self.run.classification_commands(plan, ['tools/kit#11'], 10)
+                self.assertIn('no supervised write entry point', lines[2])
+
+    def test_timed_out_taskfile_probe_does_not_abort_publish(self):
+        checkout = Path(self.metadata['tools/kit']['checkout'])
+        (checkout / 'Taskfile.yml').write_text('timeout-fixture: true\n')
+        wrapper = checkout / 'scripts/triage.sh'
+        wrapper.parent.mkdir()
+        wrapper.write_text('#!/bin/sh\nexit 0\n')
+        wrapper.chmod(0o755)
+        real_run = subprocess.run
+        probes = []
+
+        def run(args, **kwargs):
+            if args[0] == 'yq' and kwargs.get('input') == 'timeout-fixture: true\n':
+                probes.append(kwargs.get('timeout'))
+                raise subprocess.TimeoutExpired(args, 10)
+            return real_run(args, **kwargs)
+
+        with unittest.mock.patch.object(self.run.subprocess, 'run', side_effect=run):
+            result = self.publish()
+        self.assertEqual(probes, [10])
+        self.assertIn('no supervised write entry point', result['classification_commands'][2])
+        self.assertTrue((self.root / 'output/handoff.json').is_file())
+        self.assertIn('published_plan_digest', json.loads((self.root / 'output/run-state.json').read_text()))
 
     def test_plan_prints_approval_digest(self):
         result = self.cli('plan')
@@ -860,8 +995,9 @@ console.log(JSON.stringify(await resolveSlateInput({repo:'fleet/home',issues:raw
     def test_cli_prints_plain_operator_commands(self):
         self.cli('plan')
         result = self.cli('publish')
-        commands = [line for line in result.stderr.splitlines() if line.startswith('task ')]
+        commands = [line for line in result.stderr.splitlines() if line.startswith('cd ')]
         self.assertEqual(len(commands),2,result.stderr)
+        self.assertEqual(result.stderr.count('no supervised write entry point'), 2)
 
     def test_missing_epic_metadata_refused(self):
         del self.metadata['epic']
@@ -912,9 +1048,9 @@ console.log(JSON.stringify(await resolveSlateInput({repo:'fleet/home',issues:raw
                 entry['ruling'] = json.dumps(payload)
         del self.metadata['tools/kit']
         result = self.publish()
-        self.assertEqual(len(result['classification_commands']),1)
+        self.assertEqual(len(result['classification_commands']),3)
         self.assertIn('orchard/web#12 with',result['classification_commands'][0])
-        self.assertNotIn('tools/kit#11',result['classification_commands'][0])
+        self.assertNotIn('tools/kit#11','\n'.join(result['classification_commands']))
 
     def test_failed_publish_leaves_no_handoff_file(self):
         self.publish()

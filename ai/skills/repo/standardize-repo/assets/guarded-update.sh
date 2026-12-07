@@ -469,7 +469,7 @@ guarded_update_prepare() {
         LC_ALL=C sort -u >"$GUARDED_STATE/baseline-questions" &&
         git -C "$GUARDED_TEMPLATE" show "$HARMON_INIT_COMMIT":copier.yml |
         yq -r 'keys | .[] | select(test("^_") | not)' |
-            LC_ALL=C sort -u >"$GUARDED_STATE/target-questions" &&
+        LC_ALL=C sort -u >"$GUARDED_STATE/target-questions" &&
         LC_ALL=C comm -13 \
             "$GUARDED_STATE/baseline-questions" \
             "$GUARDED_STATE/target-questions" \
@@ -1637,10 +1637,10 @@ guarded_update_discover_floors() {
     target_copier="$(mktemp "$GUARDED_STATE/floors-copier.XXXXXX")" || return 1
     git --no-replace-objects -C "$GUARDED_TEMPLATE" show "$HARMON_INIT_COMMIT:copier.yml" \
         >"$target_copier" || {
-        rm -f "$target_copier"
-        echo "toolchain-floors: failed to read target copier.yml" >&2
-        return 1
-    }
+            rm -f "$target_copier"
+            echo "toolchain-floors: failed to read target copier.yml" >&2
+            return 1
+        }
     probe_keys="$(
         node --input-type=module - "$GUARDED_TEMPLATE" "$HARMON_INIT_COMMIT" "$TARGET_DISCOVERY/.copier-answers.yml" <<'NODE'
 import { execFileSync, spawnSync } from 'node:child_process'

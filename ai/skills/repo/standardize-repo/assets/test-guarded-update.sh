@@ -1091,9 +1091,9 @@ fx_checkpoint_note() {
         flat="$(tr -s ' \n' '  ' <"$doc")"
         [ "$(grep -oF -- '`Bash(copier update:*)`' <<<"$flat" | wc -l)" -eq \
             "$(grep -oF -- '`Bash(copier update:*)` rule does not cover it' <<<"$flat" | wc -l)" ] || {
-            echo "$doc presents a Bash(copier update:*) rule as the update-mode checkpoint" >&2
-            return 1
-        }
+                echo "$doc presents a Bash(copier update:*) rule as the update-mode checkpoint" >&2
+                return 1
+            }
     done
 }
 expect_ok "the checkpoint note names each mode's trusted run and both warnings, single and --batch" \
@@ -2762,8 +2762,8 @@ for na_side in BASE TGT; do
     eval "na_dir=\$GU_NA_$na_side"
     (cd "$na_dir" && find . \( -type f -o -type l \) -print) |
         sed 's#^\./##' | LC_ALL=C sort -u \
-        >"$GU_NA_STATE/$(test "$na_side" = BASE &&
-            printf baseline || printf target)-managed-paths"
+            >"$GU_NA_STATE/$(test "$na_side" = BASE &&
+                printf baseline || printf target)-managed-paths"
 done
 : >"$GU_NA_STATE/ignored-absent-paths"
 : >"$GU_NA_STATE/ignored-existing-paths"
@@ -3055,8 +3055,8 @@ copier copy --trust --defaults --skip-tasks --vcs-ref="$SCOPE_TGT_COMMIT" \
 for scope_side in base target; do
     (cd "$SCOPE_ROOT/$scope_side-render" && find . \( -type f -o -type l \) -print) |
         sed 's#^\./##' | LC_ALL=C sort -u \
-        >"$SCOPE_STATE/$(test "$scope_side" = base &&
-            printf baseline || printf target)-managed-paths"
+            >"$SCOPE_STATE/$(test "$scope_side" = base &&
+                printf baseline || printf target)-managed-paths"
 done
 : >"$SCOPE_STATE/ignored-existing-paths"
 : >"$SCOPE_STATE/ignored-absent-paths"
@@ -3395,8 +3395,8 @@ copier copy --trust --defaults --skip-tasks --vcs-ref="$ISO_TGT_COMMIT" \
 for iso_side in base target; do
     (cd "$ISO_ROOT/$iso_side-render" && find . \( -type f -o -type l \) -print) |
         sed 's#^\./##' | LC_ALL=C sort -u \
-        >"$ISO_STATE/$(test "$iso_side" = base &&
-            printf baseline || printf target)-managed-paths"
+            >"$ISO_STATE/$(test "$iso_side" = base &&
+                printf baseline || printf target)-managed-paths"
 done
 : >"$ISO_STATE/ignored-absent-paths"
 : >"$ISO_STATE/ignored-existing-paths"
@@ -3510,8 +3510,8 @@ copier copy --trust --defaults --skip-tasks --vcs-ref="$MIG_TGT_COMMIT" \
 for mig_side in base target; do
     (cd "$MIG_ROOT/$mig_side-render" && find . \( -type f -o -type l \) -print) |
         sed 's#^\./##' | LC_ALL=C sort -u \
-        >"$MIG_STATE/$(test "$mig_side" = base &&
-            printf baseline || printf target)-managed-paths"
+            >"$MIG_STATE/$(test "$mig_side" = base &&
+                printf baseline || printf target)-managed-paths"
 done
 : >"$MIG_STATE/ignored-absent-paths"
 : >"$MIG_STATE/ignored-existing-paths"

@@ -64,7 +64,7 @@ gh_target_host() {
     fi
     url="$(git config --get remote.origin.url 2>/dev/null || true)"
     case "${url}" in
-    *://*)                 # scheme://[user@]host[:port]/path
+    *://*) # scheme://[user@]host[:port]/path
         host="${url#*://}" # drop the scheme
         host="${host#*@}"  # drop any userinfo
         host="${host%%/*}" # drop the path

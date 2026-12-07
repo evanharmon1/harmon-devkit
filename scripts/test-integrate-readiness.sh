@@ -62,6 +62,9 @@ fail() {
     exit 1
 }
 
+sed -n '/^`release --state FILE/,/^`carry`/p' "$assets/check-codex-cloud-review.sh" |
+    grep -F '`settle-reservation --state FILE --note REASON`' >/dev/null || fail 'checker header omits settlement recovery'
+
 # Watchdog for gate invocations, same idiom as test-integrate-codex.sh: a
 # fired watchdog means the helper hung, which is a distinct failure from any
 # assertion below.
@@ -5521,7 +5524,7 @@ broker_defaults() {
     : >"$fixtures/broker-attach.log"
     printf '[[]]\n' >"$fixtures/broker-comments.json"
     jq -n --arg head "$head_sha" \
-        '{phase:"reserved",repo:"example/repo",pr:493,head:$head,
+        '{phase:"reserved",repo:"example/repo",pr:493,head:$head,reservation_id:"0123456789abcdef0123456789abcdef",
           reserved_at:"2026-10-09T00:00:00Z"}' >"$broker_state"
     jq -n --arg head "$head_sha" \
         '{state:"OPEN",isDraft:true,headRefOid:$head}' >"$fixtures/broker-pr.json"
