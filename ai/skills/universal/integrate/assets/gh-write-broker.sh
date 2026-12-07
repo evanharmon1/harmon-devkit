@@ -78,6 +78,18 @@ reservation_trigger_candidates() {
             and .created_at >= $since))'
 }
 
+# Shared atomic state writer for the checker and broker.
+write_state() {
+    local destination=$1 payload=$2 temporary
+    mkdir -p "$(dirname "$destination")" || return 1
+    temporary=$(mktemp "${destination}.tmp.XXXXXX") || return 1
+    if printf '%s\n' "$payload" >"$temporary" && chmod 600 "$temporary" && mv "$temporary" "$destination"; then
+        return 0
+    fi
+    rm -f "$temporary"
+    return 1
+}
+
 # One timeout primitive for checker reads and broker calls under the cycle lock.
 bounded_gh_call() {
     local timeout_command=$1 budget=$2
@@ -294,14 +306,8 @@ trigger)
     ' "$state" >/dev/null || refuse "cycle state is not a matching reservation"
     reserved_head=$(jq -r '.head' "$state")
     if [ -z "$finder" ]; then
-        if jq -e '.reservation_id == null' "$state" >/dev/null; then
-            reservation_id=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n') ||
-                refuse "cannot generate identity for legacy reservation"
-            [[ "$reservation_id" =~ ^[0-9a-f]{32}$ ]] || refuse "cannot generate identity for legacy reservation"
-            identity_tmp="${state}.identity.$$"
-            jq --arg id "$reservation_id" '.reservation_id = $id' "$state" >"$identity_tmp" && mv "$identity_tmp" "$state" ||
-                refuse "cannot persist identity for legacy reservation"
-        fi
+        jq -e '.reservation_id != null' "$state" >/dev/null ||
+            refuse "legacy reservation has no identity; do not resume this reservation"
         reservation_id=$(jq -er '.reservation_id | select(type == "string" and test("^[0-9a-f]{32}$"))' "$state") ||
             refuse "reservation has no valid identity"
         reserved_at=$(jq -er '.reserved_at | select(type == "string" and length > 0)' "$state") ||
@@ -311,8 +317,12 @@ trigger)
         valid_uint "$my_id" || refuse "invalid authenticated actor id"
         top_level=$(bounded_gh_call "$timeout_bin" 60 "$SCRIPT_DIR/gh-ro.sh" --paginate --slurp "repos/$repo/issues/$pr/comments") ||
             refuse "cannot read existing triggers"
-        candidates=$(reservation_trigger_candidates "$reserved_at" <<<"$top_level" |
-            jq -c --argjson my_id "$my_id" 'map(select(.user.id == $my_id))') ||
+        floor=$(jq -er 'if .trigger_floor == null then "none" else .trigger_floor | select(type == "number" and . >= 0 and floor == .) end' "$state") ||
+            refuse "invalid trigger floor"
+        scan_since=$reserved_at
+        [ "$floor" = none ] || scan_since='1970-01-01T00:00:00Z'
+        candidates=$(reservation_trigger_candidates "$scan_since" <<<"$top_level" |
+            jq -c --argjson my_id "$my_id" --arg floor "$floor" 'map(select(.user.id == $my_id and ($floor == "none" or .id > ($floor | tonumber))))') ||
             refuse "cannot classify existing triggers"
         candidate_count=$(jq -r 'length' <<<"$candidates")
         case "$candidate_count" in
@@ -323,14 +333,12 @@ trigger)
                 .state == "OPEN" and .isDraft == true and .headRefOid == $head
             ' <<<"$pr_now" >/dev/null || refuse "PR is not an open draft on the reserved head"
             # Persist intent under the checker lock before an uncertain POST.
-            intent_tmp="${state}.intent.$$"
-            jq '.post_intent = true' "$state" >"$intent_tmp" && mv "$intent_tmp" "$state" ||
+            intent_payload=$(jq '.post_intent = true' "$state") && write_state "$state" "$intent_payload" ||
                 refuse "cannot persist POST intent; no trigger was sent"
             trigger_id=$(gh api "repos/$repo/issues/$pr/comments" -f body='@codex review' --jq .id)
             ;;
         1)
-            intent_tmp="${state}.intent.$$"
-            jq '.post_intent = true' "$state" >"$intent_tmp" && mv "$intent_tmp" "$state" ||
+            intent_payload=$(jq '.post_intent = true' "$state") && write_state "$state" "$intent_payload" ||
                 refuse "cannot persist observed trigger; reservation remains unresolved"
             trigger_id=$(jq -r '.[0].id' <<<"$candidates")
             ;;
@@ -359,8 +367,7 @@ trigger)
     jq -e --arg head "$reserved_head" '
         .state == "OPEN" and .isDraft == true and .headRefOid == $head
     ' <<<"$pr_now" >/dev/null || refuse "PR is not an open draft on the reserved head"
-    intent_tmp="${state}.intent.$$"
-    jq '.post_intent = true' "$state" >"$intent_tmp" && mv "$intent_tmp" "$state" ||
+    intent_payload=$(jq '.post_intent = true' "$state") && write_state "$state" "$intent_payload" ||
         refuse "cannot persist POST intent; no trigger was sent"
     # Do not exec: the EXIT trap must release the lock after the POST.
     gh api "repos/$repo/issues/$pr/comments" -f body="$trigger_body" --jq .id
