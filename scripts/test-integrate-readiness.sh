@@ -62,6 +62,9 @@ fail() {
     exit 1
 }
 
+sed -n '/^`release --state FILE/,/^`carry`/p' "$assets/check-codex-cloud-review.sh" |
+    grep -F '`settle-reservation --state FILE --note REASON`' >/dev/null || fail 'checker header omits settlement recovery'
+
 # Watchdog for gate invocations, same idiom as test-integrate-codex.sh: a
 # fired watchdog means the helper hung, which is a distinct failure from any
 # assertion below.

@@ -3007,6 +3007,9 @@ jq -e --slurpfile before "${test_tmp}/intent-before.json" '
     .spent_reservations[-1].attempt == $before[0].attempt
 ' "$state" >/dev/null || fail 'settlement refunded or lost the reservation'
 cp "$state" "${test_tmp}/spent-with-floor.json"
+spent_check_rc=0
+"$helper" check --state "$state" >"${test_tmp}/spent-check.out" 2>&1 || spent_check_rc=$?
+[ "$spent_check_rc" -eq 2 ] && grep -Fq 'head was spent by a settled reservation' "${test_tmp}/spent-check.out" || fail 'spent check gave wrong status or message'
 jq '.trigger_floor = 1001' "${test_tmp}/intent-before.json" >"$state"
 "$helper" settle-reservation --state "$state" --note 'preserve carried floor' >/dev/null || fail 'settlement with carried floor failed'
 jq -e '.trigger_floor == 1001' "$state" >/dev/null || fail 'settlement lowered its carried floor'
