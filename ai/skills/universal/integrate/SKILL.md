@@ -505,9 +505,8 @@ This records the reservation as spent without refunding its charge or posting
 a trigger, and refuses while the reserved head remains current. Preserve the
 state: its spent history prevents another reservation for that old head for the
 life of the state file, including across runs. If a force-push returns to that
-head and it must be reserved again, delete the state file only after accepting
-that its counters and history are lost; reconcile the run-spend sidecar too,
-whose counters are maintained separately. A
+head, report a blocker to the maintainer, who owns any removal of state; removal
+also drops the refusal and could repeat an uncertain old POST. A
 failed or unreadable live head check is a blocker. Settlement is not evidence
 that a review completed. For a run-bound reservation, the run record's
 remediation gate (`run-record.mjs`) may still refuse the retained reservation

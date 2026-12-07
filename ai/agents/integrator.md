@@ -495,7 +495,7 @@ dispatch follows this same wait-then-release path with
 `"$helper" release --state "$state" --note "PR changed before trigger"`, then
 runs `reserve` once more for its dispatched head. A refused release stays a
 blocker; never retry reserve or post a trigger after that refusal, except when
-the owning session settles a recorded POST intent after the head moves.
+the orchestrator or owning session settles a recorded POST intent after the head moves.
 
 Release succeeds only for an untriggered Codex reservation after a live comment
 scan with the 10-minute skew margin proves no trigger exists; a refusal remains a blocker. The next
@@ -696,11 +696,13 @@ Three cases, mutually exclusive:
   reservation and PR state still match. A failed trigger write with no
   returned id leaves the POST-intent marker set: a lost response may hide a
   successful POST, and release refuses that state. Reconcile or attach an
-  existing trigger. If the PR head has moved, the owning session may run
+  existing trigger. If the PR head has moved, the orchestrator or owning session may run
   `"$helper" settle-reservation --state "$state" --note "uncertain POST after head change"`
   for an untriggered Codex reservation with a recorded POST intent, then reserve
   the new head; settlement retains the charge and does not establish a review.
-  A failed or unreadable head check remains a blocker. Never delete state to
+  A dispatched integrator reports this state as a blocker and waits for that
+  session to run settlement; it does not run the command itself. A failed or
+  unreadable head check remains a blocker. Never delete state to
   recover the failed trigger; the integrate guide describes the distinct
   spent-head recovery. An unattempted reservation with a false marker may be released
   after the 10-minute age check and a clear live scan from `reserved_at` minus
