@@ -2,8 +2,15 @@
 # Exercise the real parent writer, task runner, Git proofs and report publisher offline.
 set -euo pipefail
 asset_dir="$(cd "$(dirname "$0")" && pwd)"
-grep -Fq 'parent continues from the writer' "$asset_dir/../references/fleet-report.md"
-grep -Fq 'least harmon-init v5.20.0' "$asset_dir/../references/fleet-report.md"
+reference_text="$(tr -s '[:space:]' ' ' <"$asset_dir/../references/fleet-report.md")"
+if ! grep -F "parent continues from the writer's \`--output\` snapshot" <<<"$reference_text" >/dev/null; then
+    echo 'fleet-report.md must state that the parent continues from the writer snapshot' >&2
+    exit 1
+fi
+if ! grep -F 'at least harmon-init v5.20.0' <<<"$reference_text" >/dev/null; then
+    echo 'fleet-report.md must state the minimum harmon-init release v5.20.0' >&2
+    exit 1
+fi
 python3 -B - "$asset_dir" "$@" <<'PY'
 import copy
 import importlib.util
@@ -427,6 +434,13 @@ tasks:
         for row, reason in zip(output['repositories'], ('item/class does not match', 'probe does not prove')):
             self.assertIn(reason, row['reconcile'][0]['action'])
             self.assertFalse((self.root/(row['repository'].split('/')[1]+'-write.json')).exists())
+
+    def test_missing_catalog_item_is_refused(self):
+        self.data['repositories'][0]['reconcile'][0]['item'] = 'ghost'
+        output = self.run_writer()
+        self.assertEqual(output['repositories'][0]['reconcile'][0]['action'],
+                         'refused: item/class does not match target catalog')
+        self.assertFalse(any(event.endswith(' apply') for event in self.events()))
 
     def test_unknown_only_gap_routes_with_probe_evidence(self):
         self.data['repositories'] = []
@@ -875,6 +889,19 @@ tasks:
         for row in output['repositories']:
             self.assertEqual(row['reconcile'][0]['action'], 'none')
         self.assertFalse(any(event.endswith(' apply') for event in self.events()))
+
+    def test_resume_preserves_applied_action_when_approval_narrows(self):
+        self.data['repositories'] = []
+        self.parent['checkouts'] = {}
+        self.add_repo('resume', entries=[dict(id='settings', label='Settings',
+                      **{'class': 'agent-apply-with-fleet-approval'}, write_task='task setup:ruleset')])
+        snapshot = self.run_writer()
+        applied = snapshot['repositories'][0]['reconcile'][0]['action']
+        self.assertTrue(applied.startswith('applied:'))
+        self.data = snapshot
+        self.approved = ['agent-apply']
+        output = self.run_writer()
+        self.assertEqual(output['repositories'][0]['reconcile'][0]['action'], applied)
 
     def test_no_change_with_merged_pr_is_accepted(self):
         self.data['repositories'][0]['pr'] = 3

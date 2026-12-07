@@ -264,7 +264,8 @@ never the returned lane row. An item/class mismatch, unapproved class, null
 task or task with shell syntax/arguments is `refused: <reason>`. Only a single
 `task NAME` from an approved agent-apply class can run. Human-only and
 unknown-when-unprivileged classes never run a write task. Passing items need
-no write; manual/unknown observations do not authorize one.
+no write; a passing unapproved or never-writable row records `none` unless it
+already records an `applied:` action. Manual/unknown observations do not authorize one.
 
 After the repository proof and class approval succeed, a fleet-approval row
 runs its task with `-- --repo <proven-repository> --yes`. Its child environment
