@@ -577,9 +577,9 @@ elif [ "$template_is_explicit" -eq 0 ]; then
     if [ -n "$remote_tag_object" ]; then
         [ "$(git -C "$guarded_template" rev-parse "refs/tags/$src_ref")" = \
             "$remote_tag_object" ] || {
-            echo "FAIL: recorded tag changed during guarded audit preparation" >&2
-            exit 2
-        }
+                echo "FAIL: recorded tag changed during guarded audit preparation" >&2
+                exit 2
+            }
     fi
     recorded_commit="$(git -C "$guarded_template" rev-parse "$src_ref^{commit}")" ||
         {
@@ -588,9 +588,9 @@ elif [ "$template_is_explicit" -eq 0 ]; then
         }
     git -C "$guarded_template" merge-base --is-ancestor \
         "$recorded_commit" origin/main || {
-        echo "FAIL: recorded baseline is not on canonical origin/main" >&2
-        exit 2
-    }
+            echo "FAIL: recorded baseline is not on canonical origin/main" >&2
+            exit 2
+        }
     v3_commit="$(git -C "$guarded_template" rev-parse "v3.0.0^{commit}")" ||
         {
             echo "FAIL: cannot resolve the v3 migration boundary" >&2
@@ -598,9 +598,9 @@ elif [ "$template_is_explicit" -eq 0 ]; then
         }
     git -C "$guarded_template" merge-base --is-ancestor \
         "$v3_commit" "$recorded_commit" || {
-        echo "FAIL: recorded baseline predates v3; use adoption mode" >&2
-        exit 2
-    }
+            echo "FAIL: recorded baseline predates v3; use adoption mode" >&2
+            exit 2
+        }
     if git -C "$guarded_template" cat-file -e \
         "$recorded_commit:.gitmodules" 2>/dev/null; then
         echo "FAIL: guarded audits do not support template submodules" >&2
@@ -629,9 +629,9 @@ src_ref="$src_commit"
 
 copier copy "$template" "$render" --vcs-ref="$src_ref" --trust --defaults \
     --data-file "$datafile" "${data_args[@]}" >/dev/null 2>&1 || {
-    echo "FAIL: copier render failed (template ref: $src_ref)" >&2
-    exit 2
-}
+        echo "FAIL: copier render failed (template ref: $src_ref)" >&2
+        exit 2
+    }
 
 # --- What the target actually is ---------------------------------------------
 # Settled once, before anything resolves a path inside it, because three
@@ -972,9 +972,9 @@ mkdir -p "$workdir/empty-git-template" || {
 for ignore_eval_root in "$render_ignore_root" "$render_withhold_root"; do
     git init -q --template="$workdir/empty-git-template" \
         "$ignore_eval_root" >/dev/null 2>&1 || {
-        echo "FAIL: cannot initialize the template ignore evaluator" >&2
-        exit 2
-    }
+            echo "FAIL: cannot initialize the template ignore evaluator" >&2
+            exit 2
+        }
 done
 # Every .gitignore in the render, at its own relative path: a nested one only
 # governs its own subtree, so flattening them would change what they mean. Today
@@ -1441,9 +1441,9 @@ if [ "$skip_decl_available" -eq 1 ]; then
     # rather than a hand-rolled glob that would drift from it.
     git init -q --template="$workdir/empty-git-template" "$skip_decl_root" \
         >/dev/null 2>&1 || {
-        echo "FAIL: cannot initialize the _skip_if_exists evaluator" >&2
-        exit 2
-    }
+            echo "FAIL: cannot initialize the _skip_if_exists evaluator" >&2
+            exit 2
+        }
     cp "$skip_decl_patterns" "$skip_decl_root/.gitignore" || {
         echo "FAIL: cannot stage the _skip_if_exists declaration for evaluation" >&2
         exit 2

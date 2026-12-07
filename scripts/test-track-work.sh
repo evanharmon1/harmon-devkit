@@ -2814,7 +2814,7 @@ jq '.families |= map(
     >"$metadata_open_enumerated/label-registry.json"
 _rc=0
 METADATA_GH_LABELS="$(printf '%s\n' enhancement 'Area:track-work' domain:fixture needs-triage)" \
-PATH="$metadata_stub:$PATH" isolated_metadata "$metadata" --repo testowner/testrepo \
+    PATH="$metadata_stub:$PATH" isolated_metadata "$metadata" --repo testowner/testrepo \
     --repo-root "$metadata_open_enumerated" --owner-type personal \
     --title '(tests): Allow a case-insensitive open member' --body-file "$valid_body" \
     --human-authored --label feature --label 'Area:track-work' \
