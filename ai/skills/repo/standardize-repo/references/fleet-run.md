@@ -141,14 +141,20 @@ pass track-work's authoring check and exact-argv receipt verification before
 `gh issue create`. For personal owners the ordinary axes and rating labels
 travel at creation; organization owners receive the ordinary axes and native
 Issue Type, while their ratings still need the supervised field-writing step.
-Publication does not track or verify classification completion. It prints one
-shell-quoted supervised `task --dir <checkout> triage -- --execute <issue-specific note>`
-command per current approved target repository, never for a repository from an
-earlier or wider scope. Only the operator runs those commands in their own
-interactive, repository-bound wrappers; a publisher must not attempt to reuse
-one repository's supervised environment for the fleet. The operator completes
-and verifies the ordinary axes, organization fields and derived Tier through
-those supervised steps. A failure is incomplete publication, never a clean slate.
+Publication does not track or verify classification completion. For every current
+approved target issue and an organization-owned fleet epic, it prints an advisory
+and a read-only command using that checkout's vendored triage scan. A personal
+epic receives its rating labels at creation; the target steps remain separate.
+When the checkout has a `triage` Taskfile task and an executable
+`scripts/triage.sh`, it also prints the supervised task command. An execute run
+writes labels, native Issue Types, and the rolling report in that repository.
+When that entry point is absent, the issue stays unclassified until one is
+adopted; no unavailable write command is printed. A missing vendored scan is
+reported explicitly. Only the operator runs supervised commands in their own
+interactive, repository-bound wrappers; the publisher never reuses one
+repository's supervised environment for the fleet. The operator completes and
+verifies ordinary axes, organization fields and derived Tier through those
+supervised steps. A failure is incomplete publication, never a clean slate.
 
 The epic has the standalone line `Fleet run key: standardize-repo/v1/<digest>`;
 each child has `Fleet target key: standardize-repo/v1/<digest>`. The SHA-256
@@ -188,9 +194,12 @@ Seed [the existing report marker pairs](fleet-report.md#marked-regions), using
 the returned epic number. The epic's marker-initialization edit is separately
 receipt-checked and verified; child drafts include their report pair at creation.
 An existing issue's notes, criteria and report contents survive reinvocation.
-Reused children must retain a valid repository report marker pair; if it is
-missing, duplicated, reversed or not on standalone lines, restore the markers
-on the named issue and retry the run. Publication does not rewrite the child.
+Reused epic and child report pairs use the report tool's validation: markers
+must occur exactly once, in order, on standalone lines, including when a marker
+is quoted elsewhere in the body. Restore invalid markers on the named issue and
+retry the run. Publication does not repair an invalid pair.
+A reused epic with both markers deleted is initialized again because it cannot
+be distinguished from one awaiting initialization; its other content is not rewritten.
 Missing links are attached once and re-read. Permission, parent-conflict and
 unknown linking failures stop publication. Only an explicit unsupported
 cross-organization capability response uses the spec's fallback: append tracked
@@ -213,7 +222,8 @@ ready when every target is complete. The operator must rerun status for current
 evidence; it makes no GitHub writes. If a recorded issue is closed, reopen that
 same issue and re-publish, or narrow the reviewed plan to exclude its repository
 and re-publish. Status refuses a changed plan until it is published.
-Status also requires the fleet epic to exist and be open.
+Status also requires the fleet epic to exist and be open, and validates the
+report markers on the live epic and every tracking issue before writing a handoff.
 Status refuses a target labelled `human` or `umbrella` because dispatch would drop it.
 
 The parent feeds the ready explicit list to the existing
