@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Releases are cut manually with `task release:patch|minor|major` (never
 automatically on merge).
 
+## [0.78.0](https://github.com/evanharmon1/harmon-devkit/compare/v0.77.0...v0.78.0) (2026-12-07)
+
+
+### Features
+
+* **standardize-repo:** harden fleet-run adoption, host binding and manual-change reconciliation ([#2235](https://github.com/evanharmon1/harmon-devkit/issues/2235)) ([fa6c3cb](https://github.com/evanharmon1/harmon-devkit/commit/fa6c3cbfe10ca4bf9825a4b82ea0585a7f21ba73))
+* **standardize-repo:** run release-approved reconcile writes from a parent-owned fleet run ([#2239](https://github.com/evanharmon1/harmon-devkit/issues/2239)) ([1c189a5](https://github.com/evanharmon1/harmon-devkit/commit/1c189a55bfd3b457e502433f6547640f9ca154d1))
+
+
+### Bug Fixes
+
+* **devcontainer:** preinstall Python tools in user environments ([#2353](https://github.com/evanharmon1/harmon-devkit/issues/2353)) ([bc5a876](https://github.com/evanharmon1/harmon-devkit/commit/bc5a876bb0c0c759944e28f47bce8b121e8416bc))
+* **integrate:** bind a replacement Codex reservation to its own trigger comment ([#2348](https://github.com/evanharmon1/harmon-devkit/issues/2348)) ([9fd34e4](https://github.com/evanharmon1/harmon-devkit/commit/9fd34e40bf9c2fb6f8fbda4b83e440c293b2c663))
+* **integrate:** document settle-reservation in the integrator recipe and the checker ([#2354](https://github.com/evanharmon1/harmon-devkit/issues/2354)) ([5532917](https://github.com/evanharmon1/harmon-devkit/commit/55329179b339649457fac70813efa7f8d50cbb5d))
+* **integrate:** settle a failed-trigger Codex reservation after the head moves ([#2242](https://github.com/evanharmon1/harmon-devkit/issues/2242)) ([96d7767](https://github.com/evanharmon1/harmon-devkit/commit/96d7767402dd1054d68e3a73f32ea2ec03577a99))
+* **standardize-repo:** bound the reconcile writer and re-probe before writing ([#2340](https://github.com/evanharmon1/harmon-devkit/issues/2340)) ([ec2c18f](https://github.com/evanharmon1/harmon-devkit/commit/ec2c18ff8067311e87b0179ec7f0b9ee9fe73074))
+* **standardize-repo:** couple the answers check to the trusted copier run ([#2341](https://github.com/evanharmon1/harmon-devkit/issues/2341)) ([8722b65](https://github.com/evanharmon1/harmon-devkit/commit/8722b655dc45087f479549f2ea6e89350ec76a78))
+* **standardize-repo:** cover the fleet-run host guards and handle an empty GH_HOST consistently ([#2339](https://github.com/evanharmon1/harmon-devkit/issues/2339)) ([7c20925](https://github.com/evanharmon1/harmon-devkit/commit/7c2092595590ada14fec195198e15d6099c639c7))
+* **standardize-repo:** forward fleet approval to merge-gate writes with an explicit target ([#2332](https://github.com/evanharmon1/harmon-devkit/issues/2332)) ([4d15797](https://github.com/evanharmon1/harmon-devkit/commit/4d15797d075dca5b22cd683c21f9b3bb97cf04fa))
+* **standardize-repo:** print classification steps that resolve in the target checkout ([#2346](https://github.com/evanharmon1/harmon-devkit/issues/2346)) ([5fbfed5](https://github.com/evanharmon1/harmon-devkit/commit/5fbfed5fd73f5a6231471803bb3c85ef5a47cbea))
+* **standardize-repo:** validate fleet report markers consistently ([#2343](https://github.com/evanharmon1/harmon-devkit/issues/2343)) ([7679c2b](https://github.com/evanharmon1/harmon-devkit/commit/7679c2b17ee98c2bf3dee056330bdd2a6ee9b768))
+* **standardize-repo:** validate reused fleet report markers ([#2254](https://github.com/evanharmon1/harmon-devkit/issues/2254)) ([940f73e](https://github.com/evanharmon1/harmon-devkit/commit/940f73efbb11648aa7c7005d9e482822793a5b28))
+* **template:** apply harmon-init v5.22.4 ([#2252](https://github.com/evanharmon1/harmon-devkit/issues/2252)) ([edb32ca](https://github.com/evanharmon1/harmon-devkit/commit/edb32cae6fc43d02a44f3ed35646c2ee4003af38)), closes [#2234](https://github.com/evanharmon1/harmon-devkit/issues/2234)
+* update ShellCheck and format shared shell assets ([#2251](https://github.com/evanharmon1/harmon-devkit/issues/2251)) ([b0c16cd](https://github.com/evanharmon1/harmon-devkit/commit/b0c16cd958ada85e6dfd54aa77a36e11b317a5a4))
+
 ## [0.77.0](https://github.com/evanharmon1/harmon-devkit/compare/v0.76.0...v0.77.0) (2026-12-04)
 
 
