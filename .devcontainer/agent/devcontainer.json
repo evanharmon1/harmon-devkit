@@ -50,8 +50,10 @@
   ],
   "features": {
     "ghcr.io/devcontainers/features/python:1": {
-      "version": "3.15"
+      "version": "3.15",
+      "installTools": false
     },
+    "../config/python-tools": {},
     // No docker-in-docker, no 1Password, no Tailscale (see the header).
     // Keep until the Dockerfile's image pin ships /usr/local/bin/gh in its core tier; that pin-bump PR deletes this.
     "ghcr.io/devcontainers/features/github-cli:1": {}
