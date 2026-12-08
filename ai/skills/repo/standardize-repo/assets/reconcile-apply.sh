@@ -385,7 +385,10 @@ def run():
                     row['reconcile'].append(dict(item='audit:github', probe=f'unknown: {reason}',
                                                   action='failed', **{'class': 'observation'}))
                 for item in row['reconcile']:
+                    previous_approval = item['action'].partition('; approval: ')[2]
                     item['action'] = f'failed: {reason}'
+                    if previous_approval and previous_approval not in item['action']:
+                        item['action'] += f'; approval: {previous_approval}'
                 failed = True
             # Keep each repository's observed effects even if a later one fails.
             save(args.output, data)

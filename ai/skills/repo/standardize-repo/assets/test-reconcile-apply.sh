@@ -11,6 +11,14 @@ if ! grep -F 'at least harmon-init v5.20.0' <<<"$reference_text" >/dev/null; the
     echo 'fleet-report.md must state the minimum harmon-init release v5.20.0' >&2
     exit 1
 fi
+if ! grep -F "the writer's \`HTTPS_PROXY\`, \`https_proxy\`, \`NO_PROXY\` and \`no_proxy\`" <<<"$reference_text" >/dev/null; then
+    echo 'fleet-report.md must state the forwarded proxy settings' >&2
+    exit 1
+fi
+if ! grep -F 'retains earlier approval evidence when a resumed snapshot changes its action, including a refusal or unexpected failure' <<<"$reference_text" >/dev/null; then
+    echo 'fleet-report.md must state approval evidence retention' >&2
+    exit 1
+fi
 python3 -B - "$asset_dir" "$@" <<'PY'
 import copy
 import importlib.util
@@ -140,11 +148,12 @@ if '--issue' in sys.argv:
     if state.get('status_crash'):
         raise RuntimeError('publication crashed')
     sys.exit(state.get('status_exit', 0))
-(root/(repo+'-probe-env.json')).write_text(json.dumps(dict(target=os.environ.get('RULESET_AUDIT_REPO'),
-                                                           inherited=os.environ.get('NEW_TARGET_SELECTOR'),
-                                                           gh_repo=os.environ.get('GH_REPO'),
-                                                           proxies={k: os.environ.get(k) for k in
-                                                           ('HTTPS_PROXY', 'https_proxy', 'NO_PROXY', 'no_proxy')})))
+probe_env = dict(target=os.environ.get('RULESET_AUDIT_REPO'),
+                 inherited=os.environ.get('NEW_TARGET_SELECTOR'), gh_repo=os.environ.get('GH_REPO'),
+                 proxies={k: os.environ.get(k) for k in ('HTTPS_PROXY', 'https_proxy', 'NO_PROXY', 'no_proxy')})
+(root/(repo+'-probe-env.json')).write_text(json.dumps(probe_env))
+with (root/(repo+'-probe-envs.jsonl')).open('a') as log:
+    log.write(json.dumps(probe_env)+'\n')
 if state.get('broken_probe'):
     print('unreadable audit output')
     sys.exit(1)
@@ -387,6 +396,9 @@ tasks:
                                      proxies=proxies))
         self.assertEqual(json.loads((self.root/'rules-probe-env.json').read_text()),
                          dict(target=None, inherited=None, gh_repo='demo/rules', proxies=proxies))
+        probes = [json.loads(line) for line in (self.root/'rules-probe-envs.jsonl').read_text().splitlines()]
+        self.assertEqual(len(probes), 2)
+        self.assertEqual(probes[0], dict(target=None, inherited=None, gh_repo='demo/rules', proxies=proxies))
         action = output['repositories'][0]['reconcile'][0]['action']
         for evidence in ('applied:', '"decision_id":"RECONCILE-9"', '"approved_by":"maintainer"',
                          '"approved_on":"2026-12-04"', '"approved_classes":["agent-apply","agent-apply-with-fleet-approval"]'):
@@ -935,6 +947,38 @@ tasks:
                 result = self.run_writer()['repositories'][0]['reconcile'][0]['action']
                 self.assertTrue(result.startswith(prefix), result)
                 self.assertIn(evidence, result)
+
+    def test_resume_keeps_approval_evidence_on_pending_release_proof(self):
+        self.data['repositories'] = []
+        self.parent['checkouts'] = {}
+        _, checkout = self.add_repo('pending', entries=[dict(id='rules', label='Rules',
+            **{'class': 'agent-apply-with-fleet-approval'}, write_task='task setup:ruleset')])
+        (self.root/'pending.json').write_text(json.dumps(dict(write_exit=1)))
+        self.data = self.run_writer(1)
+        evidence = self.data['repositories'][0]['reconcile'][0]['action'].partition('; approval: ')[2]
+        self.assertIn('"decision_id":"RECONCILE-9"', evidence)
+        (checkout/'dirty').touch()
+        action = self.run_writer()['repositories'][0]['reconcile'][0]['action']
+        self.assertTrue(action.startswith('pending:'), action)
+        self.assertIn('; approval: ' + evidence, action)
+
+    def test_resume_keeps_approval_evidence_on_unexpected_catalog_failure(self):
+        self.data['repositories'] = []
+        self.parent['checkouts'] = {}
+        _, checkout = self.add_repo('badcatalog', entries=[dict(id='rules', label='Rules',
+            **{'class': 'agent-apply-with-fleet-approval'}, write_task='task setup:ruleset')])
+        self.data = self.run_writer()
+        row = self.data['repositories'][0]
+        evidence = row['reconcile'][0]['action'].partition('; approval: ')[2]
+        self.assertIn('"decision_id":"RECONCILE-9"', evidence)
+        (checkout/'checklist-classes.json').write_text(json.dumps(dict(schema_version=1, entries=['invalid'])))
+        self.git(checkout, 'add', 'checklist-classes.json')
+        self.git(checkout, 'commit', '-m', 'test: invalid catalog')
+        self.targets['demo/badcatalog']['head'] = self.git(checkout, 'rev-parse', 'HEAD')
+        row['head'] = self.targets['demo/badcatalog']['head']
+        action = self.run_writer(1)['repositories'][0]['reconcile'][0]['action']
+        self.assertTrue(action.startswith("failed: AttributeError:"), action)
+        self.assertIn('; approval: ' + evidence, action)
 
     def test_no_change_with_merged_pr_is_accepted(self):
         self.data['repositories'][0]['pr'] = 3
