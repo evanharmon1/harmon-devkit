@@ -45,6 +45,9 @@
 #   A run-owned cycle attesting the captured head also needs an admitted clean
 #   receipt. If the only receipt is for findings, admit a clean replay of the
 #   same cycle before moving the head.
+#   When state attests the captured head or --record is given, previous-run
+#   state is accepted only if that run is terminal, passes strict validation,
+#   binds the same PR, and has its terminal review receipted.
 #   Repeat --state for every configured PR-side finder; every named state is
 #   structurally guarded. With --record, the run record's resolved policy
 #   classifies each state by finder slug: a required finder's cycle must be
@@ -145,6 +148,8 @@ Rebase is refused. A non-draft PR requires --maintainer-requested or
 A run-owned cycle attesting --head needs a final clean checker check and an
 admitted clean receipt. Admit a clean replay on that head before catch-up if
 the cycle has only a findings receipt.
+When state attests --head or --record is given, previous-run state requires a
+terminal, strictly validated run binding the same PR with its terminal review receipted.
 Callers should pass --state once per configured PR-side finder; repeats guard
 every named state. With --record, a finder the run's resolved policy does not
 require (gates=false, budget 0, or integration cap 0) is reported, not blocked,

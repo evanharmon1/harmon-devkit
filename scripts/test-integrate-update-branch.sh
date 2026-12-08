@@ -293,6 +293,18 @@ cp "${fixtures}/clean-pass.json" "$record_dir/passes/integration-r1-integrator.j
 run_default --state "${fixtures}/state.json" --record "$record_dir"
 expect "terminal receipted cycle" 0 ""
 
+echo "==> a foreign-run Codex state requires a strictly valid previous owner record"
+reset
+checker_json '"clean"' | jq '.run_id="run-previous" | .charged_cycles=1 | .exempt_cycles=0 | .attempt=1 | .trigger_comment_id="200"' >"${fixtures}/state.json"
+foreign_runs="${fixtures}/foreign-common/dev-flow-v2/runs"
+record_dir="$foreign_runs/run-current"
+mkdir -p "$record_dir" "$foreign_runs/run-previous"
+printf '%s\n' '{"run_id":"run-current","pr_bindings":[{"number":7,"url":"https://github.com/o/r/pull/7"}],"receipts":[]}' >"$record_dir/run.json"
+printf '%s\n' '{}' >"$foreign_runs/run-previous/run.json"
+run_default --state "${fixtures}/state.json" --record "$record_dir"
+expect "foreign-run invalid owner record" 17 "previous run record failed strict validation"
+no_put "foreign-run invalid owner record"
+
 echo "==> an unsettled carry for the captured head refuses catch-up"
 reset
 checker_json '"findings"' | jq -c --arg old "$other_sha" --arg current "$head_sha" \

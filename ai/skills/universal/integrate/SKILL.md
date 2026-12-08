@@ -1500,7 +1500,8 @@ timing (§2's first bullet), then begin the checks watch. Leave Project fields u
   `--common-state` selects this shared state; existing callers without it keep
   their checkout-local state. Do not mix the two state locations for a cycle.
   `--wait-seconds` bounds each CI/check wait (default 3600), and
-  `--timeout-min` fixes the review window (10–15, default 15). Only checker
+  `--timeout-min` fixes the review window (10–15, default 15); on `--attempt 2`,
+  omitting it inherits the persisted attempt-1 value. Only checker
   pending/transient reads are polled; every failed operation stops with its
   nonzero status, without reading a producer status through a pipeline.
   Exit 12 retains the first request and returns to the owner for receipt and
@@ -2613,6 +2614,9 @@ the integrator to replay the same cycle. Admit the clean pass with
 The helper checks recorded state and receipts before any GitHub write
 (harmon-devkit#1947). If the head already moved and the original clean receipt
 is missing, stop for owner recovery.
+When state attests the captured head or `--record` is given, previous-run state
+is accepted only if that run is terminal, passes strict validation, binds the
+same PR, and has its terminal review receipted; these checks do not apply otherwise.
 
 **Standard path — GitHub update-branch, on the server.** When the base merges
 cleanly, GitHub makes the merge commit and the agent pushes nothing. A

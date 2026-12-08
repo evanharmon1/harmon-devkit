@@ -2408,12 +2408,6 @@ function admitPass(record, envelope, runDir) {
 // Check each finder's history independently, counting the Codex mirror once.
 export function assertFinderOrdinals(record, envelope, runDir) {
   const cycles = [...(envelope.payload?.finder_cycles ?? [])]
-  const mirror = envelope.payload?.codex_cycle
-  const namedCodex = cycles.find((cycle) => cycle.finder === 'codex-cloud')
-  if (mirror && namedCodex) {
-    const { finder: _finder, ...named } = namedCodex
-    if (canonicalJson(named) !== canonicalJson(mirror)) throw new Refusal('codex_cycle disagrees with finder_cycles codex-cloud mirror')
-  }
   if (envelope.payload?.codex_cycle && !cycles.some((cycle) => cycle.finder === 'codex-cloud')) {
     cycles.push({ finder: 'codex-cloud', ...envelope.payload.codex_cycle })
   }

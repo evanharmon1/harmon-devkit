@@ -12,6 +12,7 @@ repo_dir=.
 remediation=0
 attempt=1
 timeout_min=15
+timeout_set=0
 wait_seconds=3600
 interval_seconds=30
 
@@ -36,6 +37,8 @@ then capture attach.
 No automatic retry trigger: exit 12 returns control to the owner, who may invoke
 --attempt 2 after retaining/receipting the first request. Resume reserved or
 attached same-head requests without reserving or triggering them again.
+An omitted retry timeout inherits the persisted first-attempt timeout; an
+explicit timeout must agree with it.
 The optional immutable parent selector applies to the starting capture. A retry
 reserve consumes its cycle-origin selector; attach then resolves the newly
 retained reservation. Attached/terminal resumes use the selector for attach.
@@ -72,7 +75,10 @@ while [ "$#" -gt 0 ]; do
     --repo-dir) repo_dir=$2 ;;
     --remediation) remediation=$2 ;;
     --attempt) attempt=$2 ;;
-    --timeout-min) timeout_min=$2 ;;
+    --timeout-min)
+        timeout_min=$2
+        timeout_set=1
+        ;;
     --wait-seconds) wait_seconds=$2 ;;
     --interval-seconds) interval_seconds=$2 ;;
     *) refuse "unknown option $1" ;;
@@ -89,6 +95,10 @@ done
 [[ "$remediation" =~ ^(0|[1-9][0-9]*)$ ]] || refuse 'invalid --remediation'
 case "$attempt" in 1 | 2) ;; *) refuse 'invalid --attempt' ;; esac
 case "$timeout_min" in 10 | 11 | 12 | 13 | 14 | 15) ;; *) refuse 'invalid --timeout-min' ;; esac
+timeout_args=()
+if [ "$timeout_set" = 1 ]; then timeout_args=(--timeout-min "$timeout_min"); fi
+reserve_timeout_args=(${timeout_args[@]+"${timeout_args[@]}"})
+if [ "$attempt" = 1 ] && [ "$timeout_set" = 0 ]; then reserve_timeout_args=(--timeout-min "$timeout_min"); fi
 for value in "$wait_seconds" "$interval_seconds"; do
     [[ "$value" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$value" -le 86400 ] || refuse 'durations must be 1..86400 seconds'
 done
@@ -245,7 +255,7 @@ if [ "$phase" = new ]; then
     "$checker" reserve --state "$state" --repo "$repo" --pr "$pr" --head "$head" \
         --attempt "$attempt" --run-id "$run_id" --record "$record" \
         --integration-cap "$integration_cap" --integration-exempt-cap "$exempt_cap" \
-        --review-trigger "$review_trigger" --remediation "$remediation" --timeout-min "$timeout_min"
+        --review-trigger "$review_trigger" --remediation "$remediation" ${reserve_timeout_args[@]+"${reserve_timeout_args[@]}"}
     phase=reserved
 fi
 assert_head
@@ -321,7 +331,7 @@ fi
 deadline=$(($(date -u +%s) + wait_seconds))
 while :; do
     assert_head
-    if "$checker" check --state "$state" --run-id "$run_id" --repo-dir "$repo_dir" --actor-id 199175422 --timeout-min "$timeout_min"; then
+    if "$checker" check --state "$state" --run-id "$run_id" --repo-dir "$repo_dir" --actor-id 199175422 ${timeout_args[@]+"${timeout_args[@]}"}; then
         rc=0
     else
         rc=$?
