@@ -242,6 +242,9 @@ existing configurable fleet-home file, not shipped data. The writer uses
 `fleet-decisions.py` to validate it and select the release's active
 `reconcile_classes` ruling, including supersession; missing or conflicting
 approval refuses. No decisions or target catalog is changed.
+After the writer completes, the parent continues from the writer's `--output`
+snapshot so subsequent reports retain its observed outcomes. Targets need at
+least harmon-init v5.20.0 for `task audit:github -- --issue`.
 
 For each eligible repository, the writer requires the checkout's `origin` to
 match the target, its current branch and HEAD to match the live default branch,
@@ -249,8 +252,9 @@ a clean tree and `_commit` equal to the selected release. When `_commit` records
 an immutable template SHA, supply `template_commit` in the parent file only
 after the parent has verified that SHA against the selected template release.
 For a merged lane PR it also reads the live merged state, default base branch
-and merge commit ancestry. A no-change repository must have `pr: null` and
-`state: no-change`. Blocked, open-PR, closed-unmerged, dirty, unproven-release
+and merge commit ancestry. A repository with `pr: null` must have
+`state: no-change`; a no-change repository may instead name a PR merged into
+the default branch, subject to the same PR proof. Blocked, open-PR, closed-unmerged, dirty, unproven-release
 and unavailable checkouts leave unapplied rows `pending: <reason>` and preserve
 previously recorded `applied:` actions. They hold no other repository back and
 run no target task, including status publication.
@@ -260,7 +264,8 @@ never the returned lane row. An item/class mismatch, unapproved class, null
 task or task with shell syntax/arguments is `refused: <reason>`. Only a single
 `task NAME` from an approved agent-apply class can run. Human-only and
 unknown-when-unprivileged classes never run a write task. Passing items need
-no write; manual/unknown observations do not authorize one.
+no write; a passing unapproved or never-writable row records `none` unless it
+already records an `applied:` action. Manual/unknown observations do not authorize one.
 
 After the repository proof and class approval succeed, a fleet-approval row
 runs its task with `-- --repo <proven-repository> --yes`. Its child environment
