@@ -64,7 +64,6 @@ const { assertFinderOrdinals } = await import(pathToFileURL(process.env.RUN_RECO
 const codexCycle = { head: h1, exit_code: 0, cycle: 1, attempt: 1, trigger_comment_id: '200' }
 assert.throws(() => assertFinderOrdinals(record, { payload: { finder_cycles: [{ finder: 'other-reviewer', ...codexCycle, cycle: 3 }] } }, runRoot), /integration-history-incomplete/)
 assert.doesNotThrow(() => assertFinderOrdinals(record, { payload: { codex_cycle: codexCycle, finder_cycles: [{ finder: 'codex-cloud', ...codexCycle }] } }, runRoot))
-assert.throws(() => assertFinderOrdinals(record, { payload: { codex_cycle: codexCycle, finder_cycles: [{ finder: 'codex-cloud', ...codexCycle, cycle: 2 }] } }, runRoot), /disagrees/)
 // A terminal captured cycle must be receipted before catch-up/remediation.
 assert.doesNotThrow(() => assertTerminalReviewReceipted(record, terminalState, { recordDir: runRoot }))
 assert.throws(() => assertTerminalReviewReceipted({ ...record, receipts: [] }, terminalState, { recordDir: runRoot }), /integration-receipt-required/)
@@ -504,6 +503,50 @@ for malformed_state in 'null' '[]' '"scalar"' '{}'; do
     esac
 done
 echo "public strict validator contains malformed legacy checker-state diagnostics"
+
+# Exercise mirror disagreement through receipt authentication, with the
+# external checker and GitHub reads stubbed but the real registry parser used.
+mirror_bin="$tmp/mirror-bin"
+mkdir -p "$mirror_bin"
+cat >"$mirror_bin/gh" <<'STUB'
+#!/bin/bash
+if [ "$1" = pr ]; then
+    printf '%040d\n' 1
+else
+    base64 <"$MIRROR_REGISTRY"
+fi
+STUB
+cat >"$mirror_bin/bash" <<'STUB'
+#!/bin/bash
+case "${1:-}:${2:-}" in
+*check-codex-cloud-review.sh:check) printf '%s\n' '{"status":"clean","attempt":1}' ;;
+*check-codex-cloud-review.sh:ci-split) printf '%s\n' '{}' ;;
+*) exec /bin/bash "$@" ;;
+esac
+STUB
+chmod +x "$mirror_bin/gh" "$mirror_bin/bash"
+PATH="$mirror_bin:$PATH" MIRROR_REGISTRY="$asset_dir/../../../../../agent-registry.json" \
+    MIRROR_POLICY="$legacy_context/record/policy.json" MIRROR_ROOT="$asset_dir/../../../../.." \
+    MIRROR_ASSET="$asset_dir/lib/integrator-receipt-auth.mjs" MIRROR_TMP="$tmp" node --input-type=module <<'NODE'
+import assert from 'node:assert/strict'
+import { readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+const { authenticateIntegratorReceipt } = await import(pathToFileURL(process.env.MIRROR_ASSET).href)
+const head = 'a'.repeat(40)
+const cycle = { head, cycle: 1, charged: 1, exempt: 0, attempt: 1, trigger_comment_id: '200', exit_code: 0 }
+const envelope = { run: { run_id: 'mirror-test' }, head, payload: {
+  codex_cycle: cycle, finder_cycles: [{ finder: 'codex-cloud', ...cycle, charged: 2 }],
+} }
+const record = { run_id: 'mirror-test', pr_bindings: [{ number: 1, url: 'https://github.com/example/repo/pull/1' }] }
+const stateFile = join(process.env.MIRROR_TMP, 'mirror-state.json')
+writeFileSync(stateFile, JSON.stringify({ repo: 'example/repo', pr: 1, head, phase: 'attached',
+  charged_cycles: 1, exempt_cycles: 0, attempt: 1, trigger_comment_id: '200' }))
+const errors = authenticateIntegratorReceipt(envelope, { record,
+  policy: JSON.parse(readFileSync(process.env.MIRROR_POLICY)), stateFile, repoDir: process.env.MIRROR_ROOT })
+assert(errors.some((error) => error.includes('must exactly mirror codex_cycle')), errors.join('\n'))
+console.log('receipt authentication refuses a mismatched Codex mirror')
+NODE
 
 # Bound pre-cycle retrieval to the two retained comment IDs before Node buffers
 # the CLI output. Unrelated comments span more than execFileSync's 1 MiB default.
