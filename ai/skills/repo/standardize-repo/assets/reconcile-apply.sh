@@ -177,6 +177,14 @@ def observe(checkout, item, environment):
     return matches[0]
 
 
+def keep_approval(item, previous_approval):
+    existing = item['action'].split('; approval: ')[1:]
+    for evidence in previous_approval.split('; approval: ') if previous_approval else []:
+        if evidence not in existing:
+            item['action'] += f'; approval: {evidence}'
+            existing.append(evidence)
+
+
 def reconcile(row, checkout, context, approval, gh):
     decision, approved = approval
     try:
@@ -185,7 +193,9 @@ def reconcile(row, checkout, context, approval, gh):
     except (report.ReportError, OSError, ValueError, KeyError, TypeError) as error:
         for item in row.get('reconcile', []):
             if not item['action'].startswith('applied:'):
+                previous_approval = item['action'].partition('; approval: ')[2]
                 item['action'] = f'pending: {error}'
+                keep_approval(item, previous_approval)
         return False
     taskfile = next((checkout / name for name in ('Taskfile.yml', 'Taskfile.yaml', 'taskfile.yml',
                      'taskfile.yaml', 'Taskfile.dist.yml', 'Taskfile.dist.yaml',
@@ -199,7 +209,8 @@ def reconcile(row, checkout, context, approval, gh):
     # Only the credentials and execution context needed by a fleet-approved
     # task cross this boundary; inherited target selectors do not.
     allowed = ('PATH', 'HOME', 'GH_TOKEN', 'GITHUB_TOKEN', 'GH_CONFIG_DIR', 'XDG_CONFIG_HOME',
-               'SSL_CERT_FILE', 'SSL_CERT_DIR', 'SYSTEMROOT')
+               'SSL_CERT_FILE', 'SSL_CERT_DIR', 'SYSTEMROOT',
+               'HTTPS_PROXY', 'https_proxy', 'NO_PROXY', 'no_proxy')
     approval_env = {key: os.environ[key] for key in allowed if key in os.environ}
     approval_env.update(GH_REPO=row['repository'], GH_HOST='github.com')
     evidence = json.dumps({'approved_classes': approved, 'decision_id': decision['id'],
@@ -207,93 +218,97 @@ def reconcile(row, checkout, context, approval, gh):
                           sort_keys=True, separators=(',', ':'))
     write_exits = {}
     for item in row.get('reconcile', []):
-        entry = entries.get(item['item'])
-        if item['class'] == 'observation':
-            continue
-        if not entry or entry.get('class') != item['class']:
-            item['action'] = 'refused: item/class does not match target catalog'
-        elif item['probe'].startswith('pass:') and item['class'] not in approved:
-            if not item['action'].startswith('applied:'):
-                item['action'] = 'none'
-        elif item['class'] not in ('agent-apply', 'agent-apply-with-fleet-approval'):
-            item['action'] = f'refused: class {item["class"]} is never writable'
-        elif item['class'] not in approved:
-            item['action'] = f'refused: class {item["class"]} is not pre-approved for this release'
-        elif entry.get('write_task') is None:
-            item['action'] = 'refused: catalog write_task is null'
-        elif not isinstance(entry['write_task'], str) or not re.fullmatch(r'task [A-Za-z][A-Za-z0-9:_-]*', entry['write_task']):
-            item['action'] = 'refused: catalog write_task must name one task without arguments'
-        elif item['probe'].startswith('pass:'):
-            if not item['action'].startswith('applied:'):
-                item['action'] = 'none'
-        elif not item['probe'].startswith('fail:'):
-            item['action'] = 'refused: probe does not prove a failed item'
-        else:
-            task = entry['write_task'].split(' ')[1]
-            fleet_approval = item['class'] == 'agent-apply-with-fleet-approval'
-            task_env = approval_env if fleet_approval else environment
-            task_key = (task, item['class'])
-            try:
-                observed = observe(checkout, item['item'], task_env)
-                require(observed.get('class') == item['class'], 'pre-write re-probe class changed')
-                probe = observed['probe']
-                if probe.startswith('pass:'):
+        previous_approval = item['action'].partition('; approval: ')[2]
+        try:
+            entry = entries.get(item['item'])
+            if item['class'] == 'observation':
+                continue
+            if not entry or entry.get('class') != item['class']:
+                item['action'] = 'refused: item/class does not match target catalog'
+            elif item['probe'].startswith('pass:') and item['class'] not in approved:
+                if not item['action'].startswith('applied:'):
+                    item['action'] = 'none'
+            elif item['class'] not in ('agent-apply', 'agent-apply-with-fleet-approval'):
+                item['action'] = f'refused: class {item["class"]} is never writable'
+            elif item['class'] not in approved:
+                item['action'] = f'refused: class {item["class"]} is not pre-approved for this release'
+            elif entry.get('write_task') is None:
+                item['action'] = 'refused: catalog write_task is null'
+            elif not isinstance(entry['write_task'], str) or not re.fullmatch(r'task [A-Za-z][A-Za-z0-9:_-]*', entry['write_task']):
+                item['action'] = 'refused: catalog write_task must name one task without arguments'
+            elif item['probe'].startswith('pass:'):
+                if not item['action'].startswith('applied:'):
+                    item['action'] = 'none'
+            elif not item['probe'].startswith('fail:'):
+                item['action'] = 'refused: probe does not prove a failed item'
+            else:
+                task = entry['write_task'].split(' ')[1]
+                fleet_approval = item['class'] == 'agent-apply-with-fleet-approval'
+                task_env = approval_env if fleet_approval else environment
+                task_key = (task, item['class'])
+                try:
+                    observed = observe(checkout, item['item'], task_env)
+                    require(observed.get('class') == item['class'], 'pre-write re-probe class changed')
+                    probe = observed['probe']
+                    if probe.startswith('pass:'):
+                        item['probe'] = probe
+                        if task_key in write_exits:
+                            write_exit = write_exits[task_key]
+                            applied = write_exit == 0
+                            item['action'] = f'{"applied" if applied else "failed"}: {entry["write_task"]}; exit {write_exit}; re-probed'
+                            if fleet_approval:
+                                item['action'] += f'; approval: {evidence}'
+                            failed |= not applied
+                        elif not item['action'].startswith('applied:'):
+                            item['action'] = 'none'
+                        continue
+                    require(probe.startswith('fail:'), f'pre-write re-probe did not prove failure: {probe}')
                     item['probe'] = probe
-                    if task_key in write_exits:
-                        write_exit = write_exits[task_key]
-                        applied = write_exit == 0
-                        item['action'] = f'{"applied" if applied else "failed"}: {entry["write_task"]}; exit {write_exit}; re-probed'
+                except Interrupted as error:
+                    item['action'] = f'failed: pre-write re-probe: {error}'
+                    raise
+                except (report.ReportError, OSError, ValueError, KeyError, TypeError, TimeoutError) as error:
+                    item['action'] = f'failed: pre-write re-probe unavailable: {error}'
+                    failed = True
+                    continue
+                if task_key not in write_exits:
+                    try:
+                        args = ['task', '--taskfile', str(taskfile), '--exit-code', task]
+                        if fleet_approval:
+                            args += ['--', '--repo', row['repository'], '--yes']
+                        result = bounded(args, checkout, task_env)
+                        write_exits[task_key] = result.returncode
+                    except Interrupted as error:
+                        item['action'] = f'failed: {entry["write_task"]}; {error}'
                         if fleet_approval:
                             item['action'] += f'; approval: {evidence}'
-                        failed |= not applied
-                    elif not item['action'].startswith('applied:'):
-                        item['action'] = 'none'
-                    continue
-                require(probe.startswith('fail:'), f'pre-write re-probe did not prove failure: {probe}')
-                item['probe'] = probe
-            except Interrupted as error:
-                item['action'] = f'failed: pre-write re-probe: {error}'
-                raise
-            except (report.ReportError, OSError, ValueError, KeyError, TypeError, TimeoutError) as error:
-                item['action'] = f'failed: pre-write re-probe unavailable: {error}'
-                failed = True
-                continue
-            if task_key not in write_exits:
+                        raise
+                    except TimeoutError as error:
+                        write_exits[task_key] = str(error)
+                    except OSError:
+                        write_exits[task_key] = 127
+                write_exit = write_exits[task_key]
+                # Re-probe even when the write reports failure: it may have partially applied.
                 try:
-                    args = ['task', '--taskfile', str(taskfile), '--exit-code', task]
-                    if fleet_approval:
-                        args += ['--', '--repo', row['repository'], '--yes']
-                    result = bounded(args, checkout, task_env)
-                    write_exits[task_key] = result.returncode
+                    observed = observe(checkout, item['item'], approval_env if fleet_approval else environment)
+                    require(observed.get('class') == item['class'], 're-probe class changed')
+                    item['probe'] = observed['probe']
+                    applied = write_exit == 0 and item['probe'].startswith('pass:')
+                    item['action'] = f'{"applied" if applied else "failed"}: {entry["write_task"]}; exit {write_exit}; re-probed'
                 except Interrupted as error:
-                    item['action'] = f'failed: {entry["write_task"]}; {error}'
+                    item['action'] = f'failed: {entry["write_task"]}; exit {write_exit}; re-probe: {error}'
                     if fleet_approval:
                         item['action'] += f'; approval: {evidence}'
                     raise
-                except TimeoutError as error:
-                    write_exits[task_key] = str(error)
-                except OSError:
-                    write_exits[task_key] = 127
-            write_exit = write_exits[task_key]
-            # Re-probe even when the write reports failure: it may have partially applied.
-            try:
-                observed = observe(checkout, item['item'], approval_env if fleet_approval else environment)
-                require(observed.get('class') == item['class'], 're-probe class changed')
-                item['probe'] = observed['probe']
-                applied = write_exit == 0 and item['probe'].startswith('pass:')
-                item['action'] = f'{"applied" if applied else "failed"}: {entry["write_task"]}; exit {write_exit}; re-probed'
-            except Interrupted as error:
-                item['action'] = f'failed: {entry["write_task"]}; exit {write_exit}; re-probe: {error}'
+                except (report.ReportError, OSError, ValueError, KeyError, TypeError, TimeoutError) as error:
+                    applied = False
+                    item['probe'] = f'unknown: {error}'
+                    item['action'] = f'failed: {entry["write_task"]}; exit {write_exit}; re-probe unavailable: {error}'
                 if fleet_approval:
                     item['action'] += f'; approval: {evidence}'
-                raise
-            except (report.ReportError, OSError, ValueError, KeyError, TypeError, TimeoutError) as error:
-                applied = False
-                item['probe'] = f'unknown: {error}'
-                item['action'] = f'failed: {entry["write_task"]}; exit {write_exit}; re-probe unavailable: {error}'
-            if fleet_approval:
-                item['action'] += f'; approval: {evidence}'
-            failed |= not applied
+                failed |= not applied
+        finally:
+            keep_approval(item, previous_approval)
     try:
         audit = bounded(['task', '--taskfile', str(taskfile), '--color=false', '--silent', '--exit-code',
                          '--output=interleaved', 'audit:github', '--', '--issue'], checkout, environment)
@@ -376,7 +391,9 @@ def run():
                     row['reconcile'].append(dict(item='audit:github', probe=f'unknown: {reason}',
                                                   action='failed', **{'class': 'observation'}))
                 for item in row['reconcile']:
+                    previous_approval = item['action'].partition('; approval: ')[2]
                     item['action'] = f'failed: {reason}'
+                    keep_approval(item, previous_approval)
                 failed = True
             # Keep each repository's observed effects even if a later one fails.
             save(args.output, data)
