@@ -9,8 +9,22 @@ unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE \
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 helper="${repo_root}/ai/skills/universal/integrate/assets/check-codex-cloud-review.sh"
+driver_source="${repo_root}/ai/skills/universal/integrate/assets/drive-codex-cycle.sh"
 test_tmp="$(mktemp -d -t integrate-codex-test-XXXXXX)"
 trap 'rm -rf "$test_tmp"' EXIT
+
+# Every optional timeout array expansion must be guarded for bash 3.2 with set -u.
+python3 - "$driver_source" <<'PYARRAY'
+import re
+import sys
+from pathlib import Path
+
+source = Path(sys.argv[1]).read_text()
+for name in ('timeout_args', 'reserve_timeout_args'):
+    guarded = '${' + name + '[@]+"${' + name + '[@]}"}'
+    assert guarded in source, f'{name}: no guarded expansion found'
+    assert not re.search(r'\$\{' + name + r'\[@\]\}', source.replace(guarded, '')), f'{name}: unguarded expansion'
+PYARRAY
 
 # #1471: bash 3.2 scans quoted heredocs inside command substitutions for
 # backquotes. Keep every such checker heredoc backquote-free, including comments.
@@ -90,6 +104,7 @@ reserve)
         esac
         shift
     done
+    printf '%s\n' "$supplied_timeout" >"$DRIVER_LOG.timeout"
     if [ "$DRIVER_CASE" = retry-timeout ]; then
         persisted=$(jq -r '.timeout_min' "$DRIVER_STATE")
         [ -z "$supplied_timeout" ] || [ "$supplied_timeout" = "$persisted" ] || exit 89
@@ -262,7 +277,7 @@ STUB
     run_driver_case() {
         DRIVER_CASE=$1
         export DRIVER_CASE
-        rm -f "$DRIVER_STATE" "$DRIVER_LOG" "$DRIVER_LOG.reserved" "$DRIVER_LOG.moved" "$DRIVER_LOG.synced" "$DRIVER_LOG.caps" "$DRIVER_LOG.polled" "$DRIVER_LOG.hang" "$DRIVER_LOG.timeouts" "$DRIVER_LOG.parents"
+        rm -f "$DRIVER_STATE" "$DRIVER_LOG" "$DRIVER_LOG.reserved" "$DRIVER_LOG.moved" "$DRIVER_LOG.synced" "$DRIVER_LOG.caps" "$DRIVER_LOG.timeout" "$DRIVER_LOG.polled" "$DRIVER_LOG.hang" "$DRIVER_LOG.timeouts" "$DRIVER_LOG.parents"
         printf '%s\n' 1700000000 >"$DRIVER_CLOCK"
         cp "$driver_tmp/lock.json" "$common/dev-flow-v2/locks/slate-test.json"
         printf '%s\n' slate-test >"$common/dev-flow-v2/runs/run-test/owner-slate"
@@ -384,6 +399,9 @@ STUB
     done
     run_driver_case clean
     assert_driver 0 "$clean_steps"
+    [ "$(cat "$DRIVER_LOG.timeout")" = 15 ] || {
+        echo 'attempt 1 omitted its default timeout' >&2; exit 1
+    }
     [ -f "$DRIVER_STATE" ] || exit 1
     # Track-work is not staged beside integrate here (the subshell below stages
     # it), so the driver takes its designed fallback: say why, then trigger.

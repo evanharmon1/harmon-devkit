@@ -97,7 +97,7 @@ case "$attempt" in 1 | 2) ;; *) refuse 'invalid --attempt' ;; esac
 case "$timeout_min" in 10 | 11 | 12 | 13 | 14 | 15) ;; *) refuse 'invalid --timeout-min' ;; esac
 timeout_args=()
 if [ "$timeout_set" = 1 ]; then timeout_args=(--timeout-min "$timeout_min"); fi
-reserve_timeout_args=("${timeout_args[@]}")
+reserve_timeout_args=(${timeout_args[@]+"${timeout_args[@]}"})
 if [ "$attempt" = 1 ] && [ "$timeout_set" = 0 ]; then reserve_timeout_args=(--timeout-min "$timeout_min"); fi
 for value in "$wait_seconds" "$interval_seconds"; do
     [[ "$value" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$value" -le 86400 ] || refuse 'durations must be 1..86400 seconds'
@@ -255,7 +255,7 @@ if [ "$phase" = new ]; then
     "$checker" reserve --state "$state" --repo "$repo" --pr "$pr" --head "$head" \
         --attempt "$attempt" --run-id "$run_id" --record "$record" \
         --integration-cap "$integration_cap" --integration-exempt-cap "$exempt_cap" \
-        --review-trigger "$review_trigger" --remediation "$remediation" "${reserve_timeout_args[@]}"
+        --review-trigger "$review_trigger" --remediation "$remediation" ${reserve_timeout_args[@]+"${reserve_timeout_args[@]}"}
     phase=reserved
 fi
 assert_head
@@ -331,7 +331,7 @@ fi
 deadline=$(($(date -u +%s) + wait_seconds))
 while :; do
     assert_head
-    if "$checker" check --state "$state" --run-id "$run_id" --repo-dir "$repo_dir" --actor-id 199175422 "${timeout_args[@]}"; then
+    if "$checker" check --state "$state" --run-id "$run_id" --repo-dir "$repo_dir" --actor-id 199175422 ${timeout_args[@]+"${timeout_args[@]}"}; then
         rc=0
     else
         rc=$?
