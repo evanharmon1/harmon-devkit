@@ -835,6 +835,32 @@ tasks:
                 self.assertIn(f'failed: {error_class}:', issues['demo/broken#2']['body'])
                 self.assertIn('demo/broken', issues['demo/fleet#1']['body'])
 
+    def test_empty_reconcile_release_failure_is_recorded_and_cleared_on_retry(self):
+        self.data['repositories'] = []
+        self.parent['checkouts'] = {}
+        checkouts = []
+        for mode in ('empty', 'absent'):
+            row, checkout = self.add_repo(mode)
+            if mode == 'empty':
+                row['reconcile'] = []
+            else:
+                del row['reconcile']
+            (checkout/'dirty').touch()
+            checkouts.append(checkout)
+        output = self.run_writer()
+        self.assertEqual(self.events(), [])
+        for row in output['repositories']:
+            self.assertEqual(row['reconcile'], [])
+            self.assertEqual(row['reconcile_reason'], 'pending: default branch checkout is dirty')
+            issue = json.loads((self.root/'issues.json').read_text())[row['repository']+'#2']
+            self.assertIn(row['reconcile_reason'], issue['body'])
+        for checkout in checkouts:
+            (checkout/'dirty').unlink()
+        self.data = output
+        output = self.run_writer()
+        for row in output['repositories']:
+            self.assertNotIn('reconcile_reason', row)
+
     def test_release_proof_refusals_and_other_repositories_progress(self):
         for mode in ('wrong-release', 'dirty', 'stale-default', 'pr-open'):
             with self.subTest(mode=mode):

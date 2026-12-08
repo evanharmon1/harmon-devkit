@@ -258,6 +258,10 @@ the default branch, subject to the same PR proof. Blocked, open-PR, closed-unmer
 and unavailable checkouts leave unapplied rows `pending: <reason>` and preserve
 previously recorded `applied:` actions. They hold no other repository back and
 run no target task, including status publication.
+If the repository has no reconcile items, the writer instead records the
+failure as `pending: <reason>` in the repository row's `reconcile_reason`;
+the fleet summary and repository report render that field. A later attempt
+replaces or clears the reason according to its current release proof.
 
 Executable commands come from the proven checkout's `checklist-classes.json`,
 never the returned lane row. An item/class mismatch, unapproved class, null

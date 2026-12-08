@@ -154,6 +154,13 @@ class FleetReportTests(unittest.TestCase):
         self.assertIn('pin: v1.0.0', body)
         self.assertIn('keep local task', body)
 
+    def test_repository_reconcile_reason_is_rendered(self):
+        self.data['repositories'][0]['reconcile_reason'] = 'pending: checkout is dirty'
+        reports = json.loads(self.invoke('render').stdout)['reports']
+        for rendered in reports:
+            self.assertIn('pending: checkout is dirty', rendered['body'])
+        self.assertNotIn('### Reconcile\n\nnot run', reports[1]['body'])
+
     def test_rebuild_queue_is_wave_ordered_and_unique(self):
         self.data['rebuild_queue'] = [
             {'wave': 2, 'workspace': 'coder-b', 'command': 'coder update b'},
