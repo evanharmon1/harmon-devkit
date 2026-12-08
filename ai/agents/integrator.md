@@ -446,9 +446,9 @@ is for findings, the coordinator settles them and runs a final clean checker
 the still-current head. The coordinator admits that pass with
 `run-record.mjs receipt` before invoking `update-branch.sh`. If the head already
 moved without the needed clean receipt, report it for owner recovery.
-If checker state belongs to another run, catch-up accepts it only when the
-previous run is terminal, passes strict validation, binds the same PR, and its
-terminal review has been receipted.
+When state attests the captured head or `--record` is given, previous-run state
+is accepted only if that run is terminal, passes strict validation, binds the
+same PR, and has its terminal review receipted; these checks do not apply otherwise.
 
 The owner persists state under the git directory so a resumed dispatch — this
 one retried, or a fresh one after this process died — finds what an earlier
