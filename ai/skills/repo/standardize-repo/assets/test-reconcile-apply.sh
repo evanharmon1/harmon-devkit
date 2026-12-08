@@ -118,7 +118,8 @@ if sys.argv[1] == 'apply':
         args[args.index('--repo') + 1] if '--repo' in args else os.environ.get('RULESET_AUDIT_REPO', repo))
     (root/(repo+'-write.json')).write_text(json.dumps(dict(args=args, target=target,
         inherited=os.environ.get('NEW_TARGET_SELECTOR'), xdg_config=os.environ.get('XDG_CONFIG_HOME'),
-        gh_repo=os.environ.get('GH_REPO'))))
+        gh_repo=os.environ.get('GH_REPO'), proxies={k: os.environ.get(k) for k in
+        ('HTTPS_PROXY', 'https_proxy', 'NO_PROXY', 'no_proxy')})))
     if state.get('refuse_noninteractive') and '--yes' not in args:
         print('non-interactive change requires --yes', file=sys.stderr)
         sys.exit(2)
@@ -141,7 +142,9 @@ if '--issue' in sys.argv:
     sys.exit(state.get('status_exit', 0))
 (root/(repo+'-probe-env.json')).write_text(json.dumps(dict(target=os.environ.get('RULESET_AUDIT_REPO'),
                                                            inherited=os.environ.get('NEW_TARGET_SELECTOR'),
-                                                           gh_repo=os.environ.get('GH_REPO'))))
+                                                           gh_repo=os.environ.get('GH_REPO'),
+                                                           proxies={k: os.environ.get(k) for k in
+                                                           ('HTTPS_PROXY', 'https_proxy', 'NO_PROXY', 'no_proxy')})))
 if state.get('broken_probe'):
     print('unreadable audit output')
     sys.exit(1)
@@ -374,12 +377,16 @@ tasks:
         (self.root/'rules.json').write_text(json.dumps(dict(refuse_noninteractive=True)))
         self.env.update(RULESET_AUDIT_REPO='other/wrong', NEW_TARGET_SELECTOR='other/wrong',
                         XDG_CONFIG_HOME=str(self.root/'xdg-config'))
+        proxies = dict(HTTPS_PROXY='https://upper-proxy', https_proxy='http://lower-proxy',
+                       NO_PROXY='upper.example', no_proxy='lower.example')
+        self.env.update(proxies)
         output = self.run_writer()
         write = json.loads((self.root/'rules-write.json').read_text())
         self.assertEqual(write, dict(args=['--repo', 'demo/rules', '--yes'], target='demo/rules',
-                                     inherited=None, xdg_config=str(self.root/'xdg-config'), gh_repo='demo/rules'))
+                                     inherited=None, xdg_config=str(self.root/'xdg-config'), gh_repo='demo/rules',
+                                     proxies=proxies))
         self.assertEqual(json.loads((self.root/'rules-probe-env.json').read_text()),
-                         dict(target=None, inherited=None, gh_repo='demo/rules'))
+                         dict(target=None, inherited=None, gh_repo='demo/rules', proxies=proxies))
         action = output['repositories'][0]['reconcile'][0]['action']
         for evidence in ('applied:', '"decision_id":"RECONCILE-9"', '"approved_by":"maintainer"',
                          '"approved_on":"2026-12-04"', '"approved_classes":["agent-apply","agent-apply-with-fleet-approval"]'):
@@ -902,6 +909,32 @@ tasks:
         self.approved = ['agent-apply']
         output = self.run_writer()
         self.assertEqual(output['repositories'][0]['reconcile'][0]['action'], applied)
+
+    def test_resume_keeps_approval_evidence_when_action_changes(self):
+        for name, probe, approved, prefix in (
+            ('passing', 'pass: now healthy', True, 'none'),
+            ('unavailable', 'unknown: no probe', True, 'refused:'),
+            ('drift', 'fail: drift', False, 'refused:'),
+        ):
+            with self.subTest(name=name):
+                self.data['repositories'] = []
+                self.parent['checkouts'] = {}
+                self.add_repo(name, entries=[dict(id='rules', label='Rules',
+                    **{'class': 'agent-apply-with-fleet-approval'}, write_task='task setup:ruleset')])
+                self.approved = ['agent-apply-with-fleet-approval']
+                if name != 'drift':
+                    (self.root/(name+'.json')).write_text(json.dumps(dict(write_exit=1)))
+                self.data = self.run_writer(0 if name == 'drift' else 1)
+                row = self.data['repositories'][0]['reconcile'][0]
+                evidence = '; approval: ' + row['action'].partition('; approval: ')[2]
+                self.assertIn('"decision_id":"RECONCILE-9"', evidence)
+                row['probe'] = probe
+                if name == 'unavailable':
+                    row['action'] = 'failed: task setup:ruleset; re-probe unavailable' + evidence
+                self.approved = ['agent-apply-with-fleet-approval'] if approved else ['agent-apply']
+                result = self.run_writer()['repositories'][0]['reconcile'][0]['action']
+                self.assertTrue(result.startswith(prefix), result)
+                self.assertIn(evidence, result)
 
     def test_no_change_with_merged_pr_is_accepted(self):
         self.data['repositories'][0]['pr'] = 3

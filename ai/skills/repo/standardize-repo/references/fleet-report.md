@@ -269,10 +269,12 @@ already records an `applied:` action. Manual/unknown observations do not authori
 
 After the repository proof and class approval succeed, a fleet-approval row
 runs its task with `-- --repo <proven-repository> --yes`. Its child environment
-contains only PATH, HOME, GitHub credentials/configuration and TLS certificate
+contains only PATH, HOME, GitHub credentials/configuration, TLS certificate
+settings and the writer's `HTTPS_PROXY`, `https_proxy`, `NO_PROXY` and `no_proxy`
 settings, plus the pinned GitHub host and repository; inherited target selectors
-are excluded. The row records the approved class set and decision ID, approver
-and date. Ordinary agent-apply tasks receive neither argument. Go-task silently
+are excluded. Its re-probes use the same environment. The row records the approved
+class set and decision ID, approver and date, and retains earlier approval evidence
+when a resumed snapshot changes its action, including a refusal. Ordinary agent-apply tasks receive neither argument. Go-task silently
 drops both arguments if a task definition does not forward `{{.CLI_ARGS}}`; the
 writer cannot detect that. The shipped `setup-ruleset.sh` then refuses the
 non-interactive change without `--yes`, and the row is recorded failed. A
