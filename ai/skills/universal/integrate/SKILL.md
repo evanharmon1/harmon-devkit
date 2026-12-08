@@ -2613,6 +2613,9 @@ the integrator to replay the same cycle. Admit the clean pass with
 The helper checks recorded state and receipts before any GitHub write
 (harmon-devkit#1947). If the head already moved and the original clean receipt
 is missing, stop for owner recovery.
+When checker state belongs to another run, catch-up accepts it only if that
+previous run is terminal, passes strict validation, binds the same PR, and its
+terminal review has been receipted.
 
 **Standard path — GitHub update-branch, on the server.** When the base merges
 cleanly, GitHub makes the merge commit and the agent pushes nothing. A

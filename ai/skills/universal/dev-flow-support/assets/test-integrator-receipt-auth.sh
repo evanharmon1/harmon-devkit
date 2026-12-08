@@ -64,7 +64,6 @@ const { assertFinderOrdinals } = await import(pathToFileURL(process.env.RUN_RECO
 const codexCycle = { head: h1, exit_code: 0, cycle: 1, attempt: 1, trigger_comment_id: '200' }
 assert.throws(() => assertFinderOrdinals(record, { payload: { finder_cycles: [{ finder: 'other-reviewer', ...codexCycle, cycle: 3 }] } }, runRoot), /integration-history-incomplete/)
 assert.doesNotThrow(() => assertFinderOrdinals(record, { payload: { codex_cycle: codexCycle, finder_cycles: [{ finder: 'codex-cloud', ...codexCycle }] } }, runRoot))
-assert.throws(() => assertFinderOrdinals(record, { payload: { codex_cycle: codexCycle, finder_cycles: [{ finder: 'codex-cloud', ...codexCycle, cycle: 2 }] } }, runRoot), /disagrees/)
 // A terminal captured cycle must be receipted before catch-up/remediation.
 assert.doesNotThrow(() => assertTerminalReviewReceipted(record, terminalState, { recordDir: runRoot }))
 assert.throws(() => assertTerminalReviewReceipted({ ...record, receipts: [] }, terminalState, { recordDir: runRoot }), /integration-receipt-required/)

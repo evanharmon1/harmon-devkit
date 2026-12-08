@@ -80,29 +80,42 @@ reserve)
     supplied_attempt=1
     supplied_cap=
     supplied_exempt_cap=
+    supplied_timeout=
     while [ "$#" -gt 0 ]; do
         case "$1" in
         --attempt) supplied_attempt=$2 ;;
         --integration-cap) supplied_cap=$2 ;;
         --integration-exempt-cap) supplied_exempt_cap=$2 ;;
+        --timeout-min) supplied_timeout=$2 ;;
         esac
         shift
     done
+    if [ "$DRIVER_CASE" = retry-timeout ]; then
+        persisted=$(jq -r '.timeout_min' "$DRIVER_STATE")
+        [ -z "$supplied_timeout" ] || [ "$supplied_timeout" = "$persisted" ] || exit 89
+        supplied_timeout=$persisted
+    fi
     printf '%s:%s\n' "$supplied_cap" "$supplied_exempt_cap" >"$DRIVER_LOG.caps"
     if [ "$DRIVER_CASE" = released ]; then
         jq -e '.phase == "released" and .first_trigger_comment_id == 42' "$DRIVER_STATE" >/dev/null || exit 94
     fi
     mkdir -p "$(dirname "$DRIVER_STATE")"
-    printf '{"head":"%s","run_id":"run-test","attempt":%s,"phase":"reserved"}\n' "$DRIVER_HEAD" "$supplied_attempt" >"$DRIVER_STATE"
+    printf '{"head":"%s","run_id":"run-test","attempt":%s,"phase":"reserved","timeout_min":%s}\n' "$DRIVER_HEAD" "$supplied_attempt" "${supplied_timeout:-15}" >"$DRIVER_STATE"
     if [ "$DRIVER_CASE" = moved-reserve ]; then touch "$DRIVER_LOG.moved"; fi
     case "$DRIVER_CASE" in lagging-reserve | c-lag-fresh | c-lag-prior-head) touch "$DRIVER_LOG.synced" ;; esac ;;
 check)
     supplied_actor=
+    supplied_timeout=
     while [ "$#" -gt 0 ]; do
         if [ "$1" = --actor-id ]; then supplied_actor=$2; fi
+        if [ "$1" = --timeout-min ]; then supplied_timeout=$2; fi
         shift
     done
     [ "$supplied_actor" = 199175422 ] || exit 93
+    if [ "$DRIVER_CASE" = retry-timeout ]; then
+        persisted=$(jq -r '.timeout_min' "$DRIVER_STATE")
+        [ "$persisted" = 10 ] && { [ -z "$supplied_timeout" ] || [ "$supplied_timeout" = "$persisted" ]; } || exit 89
+    fi
     case "$DRIVER_CASE" in
     slow-ci)
         polls=$(cat "$DRIVER_LOG.polled" 2>/dev/null || echo 0)
@@ -266,6 +279,10 @@ STUB
         printf '{"rounds":{"integration":%s,"integration_exempt":%s},"stages":{"integration":{"review_trigger":"%s"}}}\n' \
             "$int_cap" "$exempt_cap" "$trigger" >"$common/dev-flow-v2/runs/run-test/policy.json"
         case "$DRIVER_CASE" in
+        retry-timeout)
+            mkdir -p "$(dirname "$DRIVER_STATE")"
+            printf '{"head":"%s","run_id":"run-test","attempt":1,"phase":"attached","timeout_min":10}\n' "$DRIVER_HEAD" >"$DRIVER_STATE"
+            ;;
         fresh | identity)
             jq --arg carry "$DRIVER_CASE" '.stages.integration.finder = [
               {id:"another-finder", carry:"fresh"}, {id:"codex-cloud", carry:$carry}]' \
@@ -281,6 +298,10 @@ STUB
         extra_args=()
         export DRIVER_PARENT=dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
         case "$DRIVER_CASE" in
+        retry-timeout)
+            extra_args=(--attempt 2)
+            if [ -n "${DRIVER_RETRY_TIMEOUT:-}" ]; then extra_args+=(--timeout-min "$DRIVER_RETRY_TIMEOUT"); fi
+            ;;
         parent-attach | parent-carry) extra_args=(--parent-authority-digest "$DRIVER_PARENT") ;;
         parent-retry | parent-retry-reserved | parent-retry-attach | parent-retry-terminal)
             extra_args=(--attempt 2 --parent-authority-digest "$DRIVER_PARENT")
@@ -367,6 +388,12 @@ STUB
     # Track-work is not staged beside integrate here (the subshell below stages
     # it), so the driver takes its designed fallback: say why, then trigger.
     grep -Fq 'stage:integration not added: missing ' "$driver_tmp/output" || exit 1
+    run_driver_case retry-timeout
+    assert_driver 0 $'trigger-timing\ncarry\nci\nreserve\ncapture-reserve\ntrigger\ncheck\ncapture-attach'
+    DRIVER_RETRY_TIMEOUT=10 run_driver_case retry-timeout
+    assert_driver 0 $'trigger-timing\ncarry\nci\nreserve\ncapture-reserve\ntrigger\ncheck\ncapture-attach'
+    DRIVER_RETRY_TIMEOUT=11 run_driver_case retry-timeout
+    assert_driver 89 $'trigger-timing\ncarry\nci\nreserve'
     run_driver_case carry
     assert_driver 0 $'trigger-timing\ncarry\ncapture-carry\ncheck'
     run_driver_case identity
@@ -3332,7 +3359,7 @@ cmp "$broker_state" "${test_tmp}/legacy-attach-before.json" || fail 'legacy iden
 "$helper" attach --state "$broker_state" --trigger-id 123 >/dev/null || fail 'manual legacy attachment failed'
 rm -f "$broker_state" "${broker_state%.json}.spend.json"
 
-echo "==> a failed broker POST recovers without double charging the unused reservation"
+echo "==> a failed broker POST refuses to refund the uncertain reservation"
 write_defaults
 broker_state="$(git rev-parse --git-path integrate-codex/example/repo/493.json)"
 "$helper" reserve --state "$broker_state" --repo example/repo --pr 493 \

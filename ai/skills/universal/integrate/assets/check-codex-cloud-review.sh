@@ -179,19 +179,23 @@ writes nothing and prints `{review_trigger, remediation, order}` where order
 is `after-ci` or `with-push`.
 
 `release --state FILE --note REASON` recovers a reserved cycle whose trigger
-was never attempted by the broker. It
-requires a reservation at least 10 minutes old by the local clock and a live,
+was never attempted by the broker. It requires a recorded false POST-intent
+marker, a reservation at least 10 minutes old by the local clock and a live,
 complete comment read proving no matching trigger exists at or after
 reserved_at minus 10 minutes, by any author. RELEASE_MARGIN_SEC=600 governs
-both the minimum age and fixed skew margin. Wait 10 minutes after a failed
-trigger before releasing. Attached triggers and indeterminate reads refuse. An outside POST
+both the minimum age and fixed skew margin. A failed broker POST has recorded
+intent and cannot be refunded by release. Attached triggers and indeterminate reads refuse. An outside POST
 that remains invisible beyond the margin is not excluded by this evidence.
 It records the old head, reserved_at and reason in superseded_reservations,
 refunds the charge taken by an untriggered first attempt in both the counters
 and the run-spend sidecar, and marks the reservation released. Releasing an
 unused retry refunds nothing: attempt 1 already ran. A following reserve
-begins at attempt 1 and charges normally. Never delete state to recover a
-refused release.
+begins at attempt 1 and charges normally. If the final sidecar rename fails,
+preserve the released state: the next successful reserve for the same run reads
+its counters and rewrites the sidecar. A replacement reserve's retained
+authority must identify the released predecessor, but unlike the release debt
+check it does not require the replacement timestamp to follow the release.
+Never delete state to recover a refused release.
 
 `settle-reservation --state FILE --note REASON` handles an untriggered Codex
 reservation with recorded POST intent when the open PR head has moved. It
