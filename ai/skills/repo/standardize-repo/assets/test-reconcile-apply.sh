@@ -15,6 +15,10 @@ if ! grep -F "the writer's \`HTTPS_PROXY\`, \`https_proxy\`, \`NO_PROXY\` and \`
     echo 'fleet-report.md must state the forwarded proxy settings' >&2
     exit 1
 fi
+if ! grep -F 'Its re-probes use the same environment.' <<<"$reference_text" >/dev/null; then
+    echo 'fleet-report.md must state the re-probe environment' >&2
+    exit 1
+fi
 if ! grep -F 'retains earlier approval evidence when a resumed snapshot changes its action, including a refusal or unexpected failure' <<<"$reference_text" >/dev/null; then
     echo 'fleet-report.md must state approval evidence retention' >&2
     exit 1
@@ -947,6 +951,26 @@ tasks:
                 result = self.run_writer()['repositories'][0]['reconcile'][0]['action']
                 self.assertTrue(result.startswith(prefix), result)
                 self.assertIn(evidence, result)
+
+    def test_resume_deduplicates_multiple_approval_records(self):
+        self.data['repositories'] = []
+        self.parent['checkouts'] = {}
+        self.add_repo('repeat', entries=[dict(id='rules', label='Rules',
+            **{'class': 'agent-apply-with-fleet-approval'}, write_task='task setup:ruleset')])
+        self.data = self.run_writer()
+        row = self.data['repositories'][0]['reconcile'][0]
+        current = row['action'].split('; approval: ')[1]
+        older = '{"decision_id":"older"}'
+        row['action'] += '; approval: ' + older
+        actions = []
+        for _ in range(3):
+            row['probe'] = 'fail: drift'
+            (self.root/'repeat.json').write_text('{}')
+            self.data = self.run_writer()
+            row = self.data['repositories'][0]['reconcile'][0]
+            actions.append(row['action'])
+            self.assertEqual(row['action'].split('; approval: ')[1:], [current, older])
+        self.assertEqual(actions[0], actions[2])
 
     def test_resume_keeps_approval_evidence_on_pending_release_proof(self):
         self.data['repositories'] = []

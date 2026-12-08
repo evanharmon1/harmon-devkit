@@ -177,6 +177,14 @@ def observe(checkout, item, environment):
     return matches[0]
 
 
+def keep_approval(item, previous_approval):
+    existing = item['action'].split('; approval: ')[1:]
+    for evidence in previous_approval.split('; approval: ') if previous_approval else []:
+        if evidence not in existing:
+            item['action'] += f'; approval: {evidence}'
+            existing.append(evidence)
+
+
 def reconcile(row, checkout, context, approval, gh):
     decision, approved = approval
     try:
@@ -187,8 +195,7 @@ def reconcile(row, checkout, context, approval, gh):
             if not item['action'].startswith('applied:'):
                 previous_approval = item['action'].partition('; approval: ')[2]
                 item['action'] = f'pending: {error}'
-                if previous_approval:
-                    item['action'] += f'; approval: {previous_approval}'
+                keep_approval(item, previous_approval)
         return False
     taskfile = next((checkout / name for name in ('Taskfile.yml', 'Taskfile.yaml', 'taskfile.yml',
                      'taskfile.yaml', 'Taskfile.dist.yml', 'Taskfile.dist.yaml',
@@ -301,8 +308,7 @@ def reconcile(row, checkout, context, approval, gh):
                     item['action'] += f'; approval: {evidence}'
                 failed |= not applied
         finally:
-            if previous_approval and previous_approval not in item['action']:
-                item['action'] += f'; approval: {previous_approval}'
+            keep_approval(item, previous_approval)
     try:
         audit = bounded(['task', '--taskfile', str(taskfile), '--color=false', '--silent', '--exit-code',
                          '--output=interleaved', 'audit:github', '--', '--issue'], checkout, environment)
@@ -387,8 +393,7 @@ def run():
                 for item in row['reconcile']:
                     previous_approval = item['action'].partition('; approval: ')[2]
                     item['action'] = f'failed: {reason}'
-                    if previous_approval and previous_approval not in item['action']:
-                        item['action'] += f'; approval: {previous_approval}'
+                    keep_approval(item, previous_approval)
                 failed = True
             # Keep each repository's observed effects even if a later one fails.
             save(args.output, data)
