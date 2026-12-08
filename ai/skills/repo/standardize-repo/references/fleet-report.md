@@ -141,7 +141,9 @@ There are no generated timestamps.
   The report summarizes pin, minimum, latest, lag, verdict, ruling, planned
   action and reason. The producer owns its preflight verdict.
 - `reconcile` and `devcontainer` are optional arrays. Absent or empty arrays
-  render **not run**. Every row has unique `item` text within its array and
+  render **not run**, except that an absent or empty `reconcile` array renders
+  the repository's `reconcile_reason` instead when present. `reconcile_reason`
+  is optional nonempty text. Every row has unique `item` text within its array and
   nonempty `probe`, `action`, `class` text. Include empirical evidence in
   `probe`, actual action or pending status in `action`, and the classified
   producer value in `class`. `human-only` also requires a nonempty `task`.
@@ -168,8 +170,9 @@ There are no generated timestamps.
   It reports pending/completed/failed metadata work without implying PR readiness.
 
 The epic's Reconcile column contains per-repository counts for pass, fail,
-manual, unknown, not run, and other outcomes when present. The linked tracking
-issue carries the full set of rows and evidence.
+manual, unknown, not run, and other outcomes when present. If there are no
+items and the row has `reconcile_reason`, it shows the reason instead of counts.
+The linked tracking issue carries the full set of rows and evidence.
 
 ## Reconcile probe
 

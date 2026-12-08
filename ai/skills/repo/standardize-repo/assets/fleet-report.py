@@ -258,7 +258,7 @@ def render(data, collector=None, *, collector_routed=True):
         pr = f"[#{row['pr']}](https://github.com/{name}/pull/{row['pr']})" if row.get("pr") else "none"
         head = row.get("head") or "not run"
         reconcile = fold_reconcile_rows(row.get("reconcile", []))
-        reconcile_reason = row.get("reconcile_reason")
+        reconcile_reason = row.get("reconcile_reason") if not reconcile else None
         count = len(row.get("non_adoption", []))
         metadata = text(row.get("post_merge_metadata", "not run"))
         fleet_rows.append([issue_link(row["tracking_issue"]), pr, head, row["state"], str(count),

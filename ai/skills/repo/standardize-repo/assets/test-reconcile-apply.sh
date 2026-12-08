@@ -23,6 +23,10 @@ if ! grep -F 'retains earlier approval evidence when a resumed snapshot changes 
     echo 'fleet-report.md must state approval evidence retention' >&2
     exit 1
 fi
+if ! grep -F 'the fleet summary and repository report render that field.' <<<"$reference_text" >/dev/null; then
+    echo 'fleet-report.md must state where the reconcile reason is rendered' >&2
+    exit 1
+fi
 python3 -B - "$asset_dir" "$@" <<'PY'
 import copy
 import importlib.util
@@ -876,6 +880,7 @@ tasks:
         output = self.run_writer()
         self.assertEqual(self.events(), ['app audit', 'app apply', 'app audit', 'app audit'])
         for row in output['repositories'][1:]:
+            self.assertNotIn('reconcile_reason', row)
             self.assertTrue(row['reconcile'][0]['action'].startswith('pending:'), row)
 
     def test_additional_release_proofs(self):
