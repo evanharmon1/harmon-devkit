@@ -5,7 +5,7 @@
     {
       "seq": 0,
       "prev_digest": "genesis",
-      "digest": "242c91db7801a068f96eb7cf798b267c9669a944944fa054747c036eca8e18b7",
+      "digest": "9304ee0ad0b041a52864444d599d2f4a08890d6f3b6c739e93aa29c7a55769ec",
       "at": "2026-09-13T17:00:00Z",
       "reason": "initial slate plan",
       "plan": {
@@ -203,9 +203,7 @@
             "state": "filling",
             "start_sha": "3f6e4c13e332fcaec39bc9249335161d2175d4d8",
             "governing_sha": "3f6e4c13e332fcaec39bc9249335161d2175d4d8",
-            "issues": [
-              935
-            ]
+            "issues": []
           }
         ]
       }

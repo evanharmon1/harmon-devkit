@@ -40,6 +40,8 @@
 // base-move then have no waves to renumber. Batches and each lane's base (the
 // default branch or a batch the plan declares) are checked at publication by
 // `validate-result-schemas.mjs plan`, so every command refuses an undeclared base.
+// add-issue and reactivate refuse a batch base outright: provisioning does not
+// start a lane from a batch until #2275.
 //   plan-revise.mjs base-move --slate ID --session ID --new-base SHA --reason TEXT
 //                             [--repo owner/name] [--repo-root PATH] [--input VERIFICATIONS]
 //                             [--done N]... [--reverified N]... [--at TS] [--milestone N] [--issues N,N,...]
@@ -938,6 +940,7 @@ function appendIssue(plan, input, policyFile) {
   if (plan.issues.some((issue) => issue.number === input.issue.number)) throw new Refusal(`issue #${input.issue.number} already exists`)
   if (input.issue.verdict === 'done') throw new Refusal('an added issue must be live')
   if (input.lane.issue !== input.issue.number) throw new Refusal('added lane must name the added issue')
+  refuseBatchBase(input.lane)
   if (!plan.lane_profiles) {
     throw new Refusal('before adding an issue, hand-append a validated revision recording complete lane_profiles, per orchestrate SKILL.md § Planning')
   }
@@ -965,6 +968,14 @@ function appendIssue(plan, input, policyFile) {
     else plan.waves.push({ number: input.lane.wave, issues: [input.issue.number] })
   }
   return input.waves
+}
+
+// Provisioning builds every lane from the plan's default-branch base, so a lane
+// on a batch would silently start from the wrong commit (#2275).
+function refuseBatchBase(lane) {
+  if (lane.base?.kind === 'batch') {
+    throw new Refusal(`lane ${lane.lane} names batch base ${JSON.stringify(lane.base.branch)}; provisioning from a batch base is not supported yet (#2275)`)
+  }
 }
 
 // A plan without waves dispatches from the ready set (blocked_by and
@@ -1265,6 +1276,7 @@ function decisionWrite(command, args) {
       if (!isRetained && !isBoundLive) {
         throw new Refusal('fix round requires a retained handed-off lane or a live lane with a bound draft PR')
       }
+      if (command === 'reactivate') refuseBatchBase(isRetained ? retained.lane : liveLane)
       const url = issue.url.replace(/\/issues\/[^/]+$/, `/pull/${issue.pr}`)
       let pr
       try { pr = JSON.parse(execFileSync('gh', ['pr', 'view', url, '--json', 'state,isDraft'], { encoding: 'utf8' })) }

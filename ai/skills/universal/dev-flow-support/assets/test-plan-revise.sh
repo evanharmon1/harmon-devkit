@@ -1973,26 +1973,28 @@ for (const edge of ['blocked_by', 'overlap']) {
 }
 console.log('  PASS: issue and queue PR bindings release preferences; blocked_by and overlap dependencies wait for merge')
 
-// #2272: a wave-less plan with a batch. Lane bases are validated at
-// publication; wave commands refuse instead of guessing a wave.
+// #2272: a wave-less plan with a batch. Provisioning cannot start a lane from
+// a batch yet (#2275), so a batch base is refused before publication, declared
+// or not; wave commands refuse instead of guessing a wave.
 {
   const w = fixture('1,2,3')
   const git = (...args) => execFileSync('git', args, { cwd: w.repo, encoding: 'utf8' }).trim()
   const batchBase = { kind: 'batch', branch: 'batch/b1' }
   const withLane = (n, extra) => { const a = addition(n); const { wave, ...lane } = a.lane; return { ...a, lane: { ...lane, ...extra } } }
-  const genesis = { ...content(w.plan.base_sha, [withLane(1, { base: batchBase })]),
-    batches: [{ branch: 'batch/b1', state: 'filling', start_sha: w.plan.base_sha, governing_sha: w.plan.base_sha, issues: [1] }] }
+  const genesis = { ...content(w.plan.base_sha, [withLane(1, {})]),
+    batches: [{ branch: 'batch/b1', state: 'filling', start_sha: w.plan.base_sha, governing_sha: w.plan.base_sha, issues: [] }] }
   delete genesis.waves
   current = w.ok('genesis', { input: genesis })
   assert.equal(current.waves, undefined)
   for (const [input, message] of [
-    [withLane(2, { base: { kind: 'batch', branch: 'batch/missing' } }), /batch "batch\/missing" is not declared/],
+    [withLane(2, { base: { kind: 'batch', branch: 'batch/missing' } }), /provisioning from a batch base is not supported yet \(#2275\)/],
+    [withLane(2, { base: batchBase }), /lane l2 names batch base "batch\/b1"; provisioning from a batch base is not supported yet \(#2275\)/],
     [addition(2), /declares no waves; an addition cannot be placed in a wave/],
     [{ ...withLane(2, {}), waves: [{ number: 1, issues: [2] }] }, /declares no waves; an addition cannot be placed in a wave/],
   ]) w.refuse('add-issue', { input }, message)
-  current = w.ok('add-issue', { input: withLane(2, { base: batchBase }) })
+  current = w.ok('add-issue', { input: withLane(2, {}) })
   current = w.ok('add-issue', { input: withLane(3, { base: { kind: 'default' } }) })
-  assert.deepEqual(current.lanes.map((lane) => lane.base), [batchBase, batchBase, { kind: 'default' }])
+  assert.deepEqual(current.lanes.map((lane) => lane.base), [undefined, undefined, { kind: 'default' }])
   assert.equal(current.waves, undefined)
   w.refuse('wave-release', { flags: ['--wave', '2'] }, /declares no waves; there is no wave to release/)
   w.refuse('done', { flags: ['--issue', '1'], input: { waves: [] } }, /declares no waves; wave placement needs a waved plan/)
@@ -2008,7 +2010,30 @@ console.log('  PASS: issue and queue PR bindings release preferences; blocked_by
   assert.equal(current.waves, undefined)
   assert.deepEqual(current.batches, genesis.batches)
 }
-console.log('  PASS: wave-less plans with batch lane bases: undeclared bases and wave commands refuse; done and base-move keep no waves')
+console.log('  PASS: wave-less plans with batches: batch lane bases (#2275) and wave commands refuse; done and base-move keep no waves')
+
+// #2272 challenge round 1: reactivating a retained lane recorded on a batch
+// base is refused before any GitHub call or claim restoration (#2275).
+{
+  const r = fixture('1,2')
+  r.ok('genesis', { input: content(r.plan.base_sha, [addition(1), addition(2)]) })
+  r.ok('handoff', { flags: ['--issue', '1', '--pr', '101'] })
+  r.ok('fix-request', { flags: ['--issue', '1'] })
+  const doc = JSON.parse(readFileSync(r.canonical))
+  const plan = structuredClone(doc.revisions.at(-1).plan)
+  plan.batches = [{ branch: 'batch/b1', state: 'filling', start_sha: plan.base_sha, governing_sha: plan.base_sha, issues: [1] }]
+  plan.retained_lanes[0].lane.base = { kind: 'batch', branch: 'batch/b1' }
+  const prev_digest = doc.revisions.at(-1).digest
+  const revision = { seq: doc.revisions.length, plan, at: '2026-10-22T12:00:00Z', reason: 'fixture: retained lane on a batch' }
+  doc.revisions.push({ ...revision, prev_digest, digest: chainDigest(revision, prev_digest) })
+  writeFileSync(r.canonical, JSON.stringify(doc))
+  const validation = spawnSync(process.execPath, [join(assets, 'validate-result-schemas.mjs'), 'plan', r.canonical], { encoding: 'utf8' })
+  assert.equal(validation.status, 0, validation.stderr)
+  const helperCalls = (helperLog().match(/restore /g) ?? []).length
+  r.refuse('reactivate', { flags: ['--issue', '1'] }, /lane l1 names batch base "batch\/b1"; provisioning from a batch base is not supported yet \(#2275\)/)
+  assert.equal((helperLog().match(/restore /g) ?? []).length, helperCalls, 'a batch-base refusal must precede claim restoration')
+}
+console.log('  PASS: reactivate refuses a retained lane on a batch base (#2275)')
 
 NODE
 
