@@ -701,8 +701,10 @@ Three cases, mutually exclusive:
   successful POST, and release refuses that state. Reconcile or attach an
   existing trigger. If the PR head has moved, the orchestrator or owning session may run
   `"$helper" settle-reservation --state "$state" --note "uncertain POST after head change"`
-  for an untriggered Codex reservation with a recorded POST intent, then reserve
-  the new head; settlement retains the charge and does not establish a review.
+  for an untriggered Codex reservation with a recorded POST intent. For a recorded
+  run, that session must capture the settlement with `integration-review-capture
+  --authority-kind settle` before reserving the new head, as the integrate guide
+  describes; settlement retains the charge and does not establish a review.
   A dispatched integrator reports this state as a blocker and waits for that
   session to run settlement; it does not run the command itself. A failed or
   unreadable head check remains a blocker. Never delete state to
