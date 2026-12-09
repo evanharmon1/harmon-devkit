@@ -203,7 +203,10 @@ jobs:
           COPIER_VERSION=9.19.1
           python -m pip install "copier==${COPIER_VERSION}"
       # The source project tier owns all skill/agent and dev-flow tests.
+      # Bound Task scheduling on shared runners.
       - run: task test
+        env:
+          TASK_CONCURRENCY: "4"
 
   devcontainer-permissions:
     needs: changes
