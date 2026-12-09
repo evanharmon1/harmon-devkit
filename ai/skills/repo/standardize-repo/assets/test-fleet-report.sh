@@ -163,6 +163,13 @@ class FleetReportTests(unittest.TestCase):
         self.assertIn(r'pending: checkout \| dirty retry needed', fleet_row)
         self.assertNotIn('### Reconcile\n\nnot run', reports[1]['body'])
 
+    def test_invalid_reconcile_reason_is_refused(self):
+        for value in ('', 5):
+            with self.subTest(value=value):
+                self.data['repositories'][0]['reconcile_reason'] = value
+                result = self.invoke('render', success=False)
+                self.assertIn('reconcile_reason', result.stderr)
+
     def test_populated_reconcile_rows_take_precedence_over_reason(self):
         row = self.data['repositories'][0]
         row['reconcile_reason'] = 'pending: stale reason'
