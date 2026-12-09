@@ -3,7 +3,7 @@
 // and their owner-captured request authority without polling an obsolete head.
 import { readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { digestBytes, retainedAuthorities } from './integrator-review-authority.mjs'
+import { AUTHORITY_NOTE_PREFIX, digestBytes, retainedAuthorities } from './integrator-review-authority.mjs'
 
 export function checkerCycleHistory(record, recordDir) {
   const receipts = record.checker_cycle_receipts ?? []
@@ -59,4 +59,40 @@ export function terminalReviewHistory(record, recordDir) {
     history.push({ source: 'integrator', run_id: record.run_id, head: pass.head, verdict: pass.payload?.verdict, cycles })
   }
   return history
+}
+
+// Settlement is retained budget/debt evidence, never a terminal review receipt.
+// Re-read and validate its owner ruling every time; mutable spent history is
+// insufficient once a replacement has overwritten the live reservation.
+export function settledCycleHistory(record, recordDir) {
+  if (!(record.interventions ?? []).some((entry) =>
+    entry.note?.startsWith(`${AUTHORITY_NOTE_PREFIX} settle`))) return []
+  const entries = retainedAuthorities(record, { common: resolve(recordDir, '../../..'), runId: record.run_id })
+  const history = entries.filter((entry) => entry.kind === 'settle').map(({ authority }) => {
+    const state = authority.snapshot
+    return { finder: state.finder?.slug ?? 'codex-cloud', head: state.head,
+      cycle: state.charged_cycles + state.exempt_cycles, charged: state.charged_cycles,
+      exempt: state.exempt_cycles, settled_at: authority.captured_at }
+  })
+  const keys = history.map((entry) => `${entry.finder}:${entry.cycle}`)
+  if (new Set(keys).size !== keys.length) throw new Error('ambiguous settled cycle history')
+  return history
+}
+
+export function hasSettledCycleGap(history, finder, previous, next, before) {
+  if (!Number.isSafeInteger(next) || next <= previous + 1) return false
+  const paid = new Set(history.filter((entry) => entry.finder === finder &&
+    Number.isSafeInteger(entry.cycle) && entry.cycle > previous && entry.cycle < next &&
+    Date.parse(entry.settled_at) <= Date.parse(before)).map((entry) => entry.cycle))
+  return paid.size === next - previous - 1
+}
+
+// The integration exit consumes the primary cycle mirror, while admission
+// checks every finder independently. Keep that provider projection here with
+// the receipt codec, out of the product-independent exit computation.
+export function integrationSettlementHistory(record, recordDir) {
+  const cycles = record && recordDir ? settledCycleHistory(record, recordDir)
+    .filter((entry) => entry.finder === 'codex-cloud') : []
+  return { cycles, hasGap: (previous, next, before) =>
+    hasSettledCycleGap(cycles, 'codex-cloud', previous, next, before) }
 }

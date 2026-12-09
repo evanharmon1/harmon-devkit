@@ -508,9 +508,15 @@ life of the state file, including across runs. If a force-push returns to that
 head, report a blocker to the maintainer, who owns any removal of state; removal
 also drops the refusal and could repeat an uncertain old POST. A
 failed or unreadable live head check is a blocker. Settlement is not evidence
-that a review completed. For a run-bound reservation, the run record's
-remediation gate (`run-record.mjs`) may still refuse the retained reservation
-until its authority also accepts a spent reservation, a follow-up named in the PR description.
+that a review completed. For a run-bound reservation, before reserving again,
+the owner records `run-record.mjs integration-review-capture --authority-kind settle`
+with `--state "$state"` and the existing run's slate, session, owner token and
+run id. This binds the settlement to the exact retained reservation, including
+a retry's first-request lineage. Missing or ambiguous identity requires owner
+recovery. The retained settlement resolves that debt and accounts for its spent
+ordinal at replacement receipt and exit evaluation; it retains the budget cost
+and contributes no completed review or clean-streak cycle. A pending replacement
+still blocks remediation and the current head still needs its own review.
 For a reservation whose marker is
 false, wait 10 minutes before releasing: the reservation must
 be at least 10 minutes old by the local clock, and the scan must find no
@@ -3453,7 +3459,8 @@ longer configured, including finders discovered only from spend sidecars.
 The guard performs two independent checks, in order. First, it inventories
 **every retained reservation** against admitted cycle receipts, independently of
 which candidate files exist. A terminal attempt-2 receipt settles that cycle's
-first attempt as well. Each remaining debt must have **exact released-unused
+first attempt as well. An owner-retained settlement resolves its exact
+reservation and proven same-cycle retry lineage. Each remaining debt must have **exact released-unused
 proof** in a supported canonical candidate: the reservation identity and refund
 history must match that particular debt. Historical release evidence may
 discharge that exact retained debt after a later reservation replaces it. These
@@ -3461,7 +3468,8 @@ owner-managed history entries are not independently authenticated: the guard
 binds the repo, PR, run and full finder container, exact head and reservation
 time, coherent release/replacement times, and refuses ambiguous history or a
 contradictory retained attachment. This historical proof never settles the
-replacement candidate; it must independently be receipted or exactly released.
+replacement candidate; it must independently have a receipt, an exact release,
+or its own owner-retained settlement.
 Missing or mismatched proof refuses;
 an older released state cannot discharge a newer reservation, even if a refund
 reused the cycle ordinal. No new release record is written by this check.
@@ -3470,7 +3478,8 @@ Second, it checks live candidates for reservations the record cannot know.
 Only candidates whose `run_id` matches this run count. A candidate covered by a
 retained, receipted cycle is settled **without invoking the checker**, including
 when the PR head moved before an `after-ci` reservation. Exact released-unused
-candidates are settled too. An uncaptured reservation refuses; otherwise the
+candidates and spent candidates matched to owner-retained settlement authority
+are settled too. An uncaptured reservation refuses; otherwise the
 checker runs only to distinguish pending from terminal-but-unreceipted recovery,
 never to turn either into success. Another run's state is ignored unless this
 run retains authority or spend for that finder, which still refuses. Unreadable
@@ -3485,7 +3494,8 @@ leaves the original cycle's receipt debt outstanding.
 
 `integration-remediation-unsettled` leaves the stage unchanged. Finish polling,
 capture the terminal attachment and receipt the actual integrator result before
-retrying the transition. A reserve-only frontier or a pending attach never
+retrying the transition. If the reservation is already spent, capture its
+settlement instead of attempting a terminal review receipt. A reserve-only frontier or a pending attach never
 counts as completed. Restore missing canonical state from the original evidence;
 never supply an older terminal snapshot while a newer reservation is live. A
 missing PR binding fails closed: use `bind-pr` with the original PR number and
@@ -3513,10 +3523,13 @@ and its reviewed head is still current, capture them through
 `integration-review-capture`, dispatch the integrator, and receipt the truthful
 result. When original authority is unavailable or the head already moved,
 stop for owner recovery; never fabricate a historical role result, renumber
-cycles or reset spend. Receipt refuses an ordinal gap up front with
+cycles or reset spend. Receipt refuses an ordinal gap without exact
+owner-retained settlement proof up front with
 `integration-history-incomplete`; readiness uses the same named condition for
-an existing incomplete record. The exit reader still requires contiguous
-cycles. This prevention contract does not backfill missing history (#1630).
+an existing incomplete record. The exit reader likewise requires every ordinal
+to be accounted for by review or settlement evidence. Spent ordinals retain
+their budget cost and create no completed review or clean-streak cycle; this
+does not backfill missing review history (#1630).
 
 **Before-cycle recovery is narrower.** When a reviewer finding is authenticated
 and fixed after integration opened but before any Codex cycle was reserved, use

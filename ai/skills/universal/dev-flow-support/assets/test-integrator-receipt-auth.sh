@@ -916,3 +916,67 @@ assert.doesNotThrow(
 )
 console.log('standalone lib/ fail-closed load check OK')
 NODE
+
+# Settlement validation pins exact identity independently of the earlier debt
+# inventory: a missing live-frontier guard cannot hide behind an old debt.
+AUTHORITY="$asset_dir/lib/integrator-review-authority.mjs" node --input-type=module <<'NODE'
+import assert from 'node:assert/strict'
+import { pathToFileURL } from 'node:url'
+const { validateAuthority, settledReviewReservation, assertRemediationReviewSettled } =
+  await import(pathToFileURL(process.env.AUTHORITY).href)
+const state = { repo:'example/repo', pr:493, run_id:'run-spent', head:'a'.repeat(40),
+  reservation_id:'1'.repeat(32), reserved_at:'2026-10-01T00:00:00Z',
+  attempt:1, charged_cycles:1, exempt_cycles:0, phase:'reserved', trigger_comment_id:null,
+  timeout_min:10, finder:{slug:'codex-cloud', trigger_mechanism:'review-comment', trigger_body:'@codex review'} }
+const reserve = { kind:'reserve', digest:'1'.repeat(64), authority:{snapshot:state} }
+const record = { run_id:state.run_id, pr_bindings:[{number:493,url:'https://github.com/example/repo/pull/493'}] }
+const spent = { head:state.head, attempt:1, reserved_at:state.reserved_at,
+  settled_at:'2026-10-01T00:02:00Z', reason:'uncertain POST after head change' }
+const settlement = { schema:1, kind:'settle', captured_at:'2026-10-01T00:03:00Z',
+  previous_authority_digest:reserve.digest, parent_authority_digest:reserve.digest,
+  snapshot:{...state, phase:'spent', post_intent:true, settlement_head:'b'.repeat(40), spent_reservations:[spent]} }
+assert.doesNotThrow(() => validateAuthority(settlement, [reserve], record))
+const cases = [
+  ['reservation id', s => {s.reservation_id='2'.repeat(32)}],
+  ['run', s => {s.run_id='another-run'}],
+  ['repo', s => {s.repo='other/repo'}],
+  ['PR', s => {s.pr=494}],
+  ['finder', s => {s.finder.slug='other'}],
+  ['head', s => {s.head='c'.repeat(40)}],
+  ['attempt', s => {s.attempt=2}],
+  ['reservation time', s => {s.reserved_at='2026-10-01T00:01:00Z'}],
+  ['charged split', s => {s.charged_cycles=0;s.exempt_cycles=1}],
+  ['phase', s => {s.phase='reserved'}],
+  ['uncertain intent', s => {s.post_intent=false}],
+  ['attached request', s => {s.trigger_comment_id='200'}],
+  ['carry', s => {s.carry={}}],
+  ['unchanged head', s => {s.settlement_head=s.head}],
+  ['foreign explicit history id', s => {s.spent_reservations[0].reservation_id='2'.repeat(32)}],
+  ['foreign explicit history run', s => {s.spent_reservations[0].run_id='another-run'}],
+  ['history identity', s => {s.spent_reservations[0].head='c'.repeat(40)}],
+  ['history attempt', s => {s.spent_reservations[0].attempt=2}],
+  ['history time', s => {s.spent_reservations[0].reserved_at='2026-10-01T00:01:00Z'}],
+  ['empty reason', s => {s.spent_reservations[0].reason=' '}],
+  ['early settlement', s => {s.spent_reservations[0].settled_at='2025-01-01T00:00:00Z'}],
+  ['future settlement', s => {s.spent_reservations[0].settled_at='2027-01-01T00:00:00Z'}],
+  ['duplicate settlement', s => {s.spent_reservations.push({...spent})}],
+]
+for (const [name, mutate] of cases) {
+  const candidate=structuredClone(settlement)
+  mutate(candidate.snapshot)
+  assert.throws(() => validateAuthority(candidate,[reserve],record), /settlement/, name)
+}
+const paid = {kind:'settle',digest:'2'.repeat(64),authority:settlement}
+const entries=[reserve,paid]
+assert.equal(settledReviewReservation(reserve,entries),true)
+assert.doesNotThrow(() => assertRemediationReviewSettled(record,settlement.snapshot,entries))
+const replacement={...state,reservation_id:'3'.repeat(32),head:'b'.repeat(40),reserved_at:'2026-10-01T00:04:00Z'}
+assert.throws(() => assertRemediationReviewSettled(record,replacement,entries), /uncaptured reservation/)
+// Keep the public tuple identical to isolate the live id guard, not a debt or
+// control mismatch: removal of this guard MUST make this assertion fail.
+assert.throws(() => assertRemediationReviewSettled(record,
+  {...settlement.snapshot,reservation_id:'3'.repeat(32)},entries), /integration-receipt-required/)
+const foreign={...reserve,digest:'3'.repeat(64)}
+assert.equal(settledReviewReservation(foreign,entries),false)
+console.log('settlement exact identity, counter and uncaptured-frontier guards OK')
+NODE

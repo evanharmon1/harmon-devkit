@@ -1983,7 +1983,7 @@ function foldLateRound(cycle, entries) {
 // Assembles completed cycles from integration rounds in order (the rules in
 // the section comment above), plus the review history: every head a new
 // completed cycle reviewed or a carry attested, with the round that did it.
-function assembleIntegrationCycles(rounds, accounting) {
+function assembleIntegrationCycles(rounds, accounting, settlements) {
   const cycles = [];
   const reviewed = [];
   let streak = 0;
@@ -2007,7 +2007,9 @@ function assembleIntegrationCycles(rounds, accounting) {
     // 3, …; a carry or a retry repeats the current one, a new one is exactly
     // the next, so no cycle is ever missing from the record.
     if (cc !== null) {
-      if (cc.cycle !== ordinal && cc.cycle !== ordinal + 1) {
+      const spentGap = settlements.hasGap(ordinal, cc.cycle,
+        new Date(settledAt(r)).toISOString());
+      if (cc.cycle !== ordinal && cc.cycle !== ordinal + 1 && !spentGap) {
         throw integrationIndeterminate(`integration round ${r.round} reports cycle ${cc.cycle} after cycle ${ordinal} — cycle ordinals run 1, 2, 3, … with a carry or retry repeating the current one`, "cycle-sequence");
       }
       ordinal = cc.cycle;
@@ -2074,9 +2076,11 @@ function integrationCycle(r) {
   return r.checker?.cycle ?? r.pass.envelope.payload?.codex_cycle ?? null;
 }
 
-async function computeIntegrationExit(rounds, integrationCap, { pushes = [], preCycles = [], unrecorded = 0, confidence = new Map(), run = null, requiresCodex = integrationCap !== 0 } = {}) {
+async function computeIntegrationExit(rounds, integrationCap, { pushes = [], preCycles = [], unrecorded = 0, confidence = new Map(), run = null, recordDir = null, requiresCodex = integrationCap !== 0 } = {}) {
   // Deferred until invocation, after the CLI's closure delegation boundary.
   const { integrationCycleAccounting, authorizedCeiling } = await import("./lib/cap-authorizations.mjs");
+  const { integrationSettlementHistory } = await import("./lib/checker-cycle-history.mjs");
+  const settlements = integrationSettlementHistory(run, recordDir);
   const accounting = (cycle) => {
     let spend;
     try {
@@ -2094,8 +2098,9 @@ async function computeIntegrationExit(rounds, integrationCap, { pushes = [], pre
   };
   // Check incomplete attempts too: awaiting adjudication cannot hide spend.
   for (const r of rounds) accounting(integrationCycle(r));
+  for (const cycle of settlements.cycles) accounting(cycle);
   const ceiling = authorizedCeiling(run, "integration", integrationCap);
-  const { cycles, reviewed, streak, awaiting } = assembleIntegrationCycles(rounds, accounting);
+  const { cycles, reviewed, streak, awaiting } = assembleIntegrationCycles(rounds, accounting, settlements);
   validatePreCycleEvidence(preCycles, cycles, requiresCodex);
   // A remediation push is judged only by the rounds that completed before
   // its re-entry and reviewed another head, never by its findings' origin: a
@@ -2149,7 +2154,7 @@ async function computeIntegrationExit(rounds, integrationCap, { pushes = [], pre
       }
     }
     // The state before the push: only rounds that reviewed another head.
-    const prefix = assembleIntegrationCycles(before.filter((r) => roundHead(r) !== push.head), accounting);
+    const prefix = assembleIntegrationCycles(before.filter((r) => roundHead(r) !== push.head), accounting, settlements);
     const prior = prefix.cycles.at(-1) ?? null;
     // A pure base reconciliation, or a push before the first cycle, has
     // nothing to judge. The reconciliation stays open after convergence: a
@@ -2220,7 +2225,7 @@ async function integrationExitForRunDir(dir, { integrationCap, validatorPath = D
   const { codexRequired } = await import("./lib/integration-finder-requirements.mjs");
   const requiresCodex = codexRequired(runDir.runRecord, policy, integrationCap);
   return computeIntegrationExit(await loadIntegrationRounds(runDir, validatorPath), integrationCap, {
-    ...loadRemediationPushes(runDir.runRecord, runDir.adjudications, dir, integrationCap, requiresCodex), run: runDir.runRecord, requiresCodex,
+    ...loadRemediationPushes(runDir.runRecord, runDir.adjudications, dir, integrationCap, requiresCodex), run: runDir.runRecord, recordDir: dir, requiresCodex,
   });
 }
 
@@ -2557,6 +2562,7 @@ async function main() {
         {
           ...loadRemediationPushes(runDir.runRecord, runDir.adjudications, args.run, resolved.rounds.integration, requiresCodex),
           run: runDir.runRecord,
+          recordDir: args.run,
           requiresCodex,
         },
       );

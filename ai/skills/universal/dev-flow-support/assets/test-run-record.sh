@@ -2190,6 +2190,100 @@ cp "$rem_state" "$tmp/rem-reserve-state.json"
 CAPTURE_CLEAN=1 expect_refused "reserve-only frontier blocks even when reviewer has finished" "integration-receipt-required" rem_transition
 cmp -s "$rem_dir/run.json" "$tmp/rem-reserved.json" || fail "reserve-only refusal changed run"
 pass "reserve-only frontier cannot skip terminal attach capture"
+# Settlement is a spent ordinal, not a fabricated historical review. Drive both
+# first-attempt and retry recovery through the real checker, writer and gate.
+cp "$rem_dir/policy.json" "$tmp/spent-policy-before.json"
+resolve_fixture_policy "$rem_dir/policy.json" 5
+jq '.rigor.source = (.rigor.chosen_by // "default_rigor")' "$rem_dir/policy.json" >"$rem_dir/policy.json.next"
+mv "$rem_dir/policy.json.next" "$rem_dir/policy.json"
+spent_old_head="$integration_head"
+spent_new_head="$(printf 'settlement replacement\n' | git -C "$repo" commit-tree "$integration_head^{tree}" -p "$integration_head")"
+spent_checker() {
+    (cd "$repo" && PATH="$capture_bin:$PATH" CAPTURE_NOW="${CAPTURE_NOW:-2026-10-01T00:20:00Z}" \
+        CAPTURE_HEAD="$integration_head" CAPTURE_BASE="$capture_base" bash "$recovery_checker" "$@")
+}
+for spent_attempt in 1 2; do
+    cp "$tmp/rem-reserved.json" "$rem_dir/run.json"
+    cp "$tmp/rem-reserve-state.json" "$rem_state"
+    rm -f "${rem_state%.json}.spend.json"
+    if [ "$spent_attempt" -eq 2 ]; then
+        jq '.phase="attached" | .trigger_comment_id="200"' "$rem_state" >"$rem_state.next"
+        mv "$rem_state.next" "$rem_state"
+        rem_write integration-review-capture --state "$rem_state" --authority-kind attach --at 2026-10-01T00:08:00Z >/dev/null
+        spent_attach="$(jq -r '.interventions[-1].note' "$rem_dir/run.json" | sed -E 's/.*sha256=([0-9a-f]{64}).*/\1/')"
+        jq '.snapshot' "$rem_dir/rulings/$spent_attach" >"$rem_state"
+        CAPTURE_NOW=2026-10-01T00:19:00Z spent_checker reserve --state "$rem_state" --repo example/repo --pr 493 \
+            --head "$integration_head" --attempt 2 --run-id run-remediation --timeout-min 10 --finder codex-cloud --record "$rem_dir" >/dev/null
+        rem_write integration-review-capture --state "$rem_state" --authority-kind reserve --at 2026-10-01T00:19:30Z >/dev/null
+        spent_retry="$(jq -r '.interventions[-1].note' "$rem_dir/run.json" | sed -E 's/.*sha256=([0-9a-f]{64}).*/\1/')"
+        jq -e --slurpfile live "$rem_state" '.snapshot.reservation_id == $live[0].reservation_id and
+          .snapshot.reserved_at == $live[0].reserved_at' "$rem_dir/rulings/$spent_retry" >/dev/null ||
+            fail 'retry capture replaced the real reservation identity'
+    fi
+    jq '.post_intent=true' "$rem_state" >"$rem_state.next"
+    mv "$rem_state.next" "$rem_state"
+    git -C "$repo" update-ref "refs/heads/$integration_branch" "$spent_new_head" "$spent_old_head"
+    integration_head="$spent_new_head"
+    expect_refused "uncertain attempt $spent_attempt without settlement still owes debt" "integration-receipt-required" rem_transition
+    spent_checker settle-reservation --state "$rem_state" --note 'uncertain POST after head change' >/dev/null
+    expect_refused "mutable spent history alone is not owner evidence" "integration-receipt-required" rem_transition
+    cp "$rem_state" "$tmp/spent-live.json"
+    for spent_bad in reservation_id run_id; do
+        jq --arg field "$spent_bad" '.[$field]="foreign"' "$tmp/spent-live.json" >"$rem_state"
+        expect_refused "foreign settlement $spent_bad" "exact retained reservation identity" \
+            rem_write integration-review-capture --state "$rem_state" --authority-kind settle --at 2026-10-01T00:20:30Z
+        expect_refused "foreign settlement $spent_bad cannot clear debt" "integration-receipt-required" rem_transition
+    done
+    cp "$tmp/spent-live.json" "$rem_state"
+    rem_write integration-review-capture --state "$rem_state" --authority-kind settle --at 2026-10-01T00:20:30Z >/dev/null
+    spent_captures="$(jq '.interventions|length' "$rem_dir/run.json")"
+    rem_write integration-review-capture --state "$rem_state" --authority-kind settle --at 2026-10-01T00:20:31Z >/dev/null
+    [ "$(jq '.interventions|length' "$rem_dir/run.json")" -eq "$spent_captures" ] || fail 'settlement replay added evidence twice'
+    rem_write transition --stage implement --exit remediating --at 2026-10-01T00:21:00Z >/dev/null
+    # Use real transitions back to integration, retaining the spent ruling.
+    rem_write transition --stage integration --exit recovered --at 2026-10-01T00:22:00Z \
+        --remediation-head "$integration_head" --remediation-findings '' >/dev/null
+    CAPTURE_NOW=2026-10-01T00:23:00Z spent_checker reserve --state "$rem_state" --repo example/repo --pr 493 \
+        --head "$integration_head" --attempt 1 --run-id run-remediation --timeout-min 10 --finder codex-cloud \
+        --record "$rem_dir" --integration-cap 5 >/dev/null
+    expect_refused "spent attempt $spent_attempt cannot hide uncaptured replacement" "uncaptured reservation" rem_transition
+    rem_write integration-review-capture --state "$rem_state" --authority-kind reserve --at 2026-10-01T00:23:30Z >/dev/null
+    expect_refused "spent attempt $spent_attempt cannot pay retained replacement" "integration-receipt-required" rem_transition
+    jq '.phase="attached" | .trigger_comment_id="202"' "$rem_state" >"$rem_state.next"
+    mv "$rem_state.next" "$rem_state"
+    CAPTURE_CLEAN=1 CAPTURE_REACTION_AT=2026-10-01T00:25:00Z \
+        rem_write integration-review-capture --state "$rem_state" --authority-kind attach --at 2026-10-01T00:25:30Z >/dev/null
+    spent_attach="$(jq -r '.interventions[-1].note' "$rem_dir/run.json" | sed -E 's/.*sha256=([0-9a-f]{64}).*/\1/')"
+    jq '.snapshot' "$rem_dir/rulings/$spent_attach" >"$rem_state"
+    jq --arg head "$integration_head" '.run.run_id="run-remediation" | .head=$head | .produced_at="2026-10-01T00:35:00Z" |
+      .payload.settled_at=.produced_at | .payload.integration_round=1 |
+      .payload.codex_cycle={head:$head,cycle:2,charged:2,exempt:0,attempt:1,trigger_comment_id:"202",exit_code:0,
+        accepted:{surface:"reaction",id:"901",reviewed_commit:$head}}' "$integration_pass" >"$tmp/spent-replacement-pass.json"
+    CAPTURE_CLEAN=1 CAPTURE_REACTION_AT=2026-10-01T00:25:00Z \
+        rem_write receipt --pass "$tmp/spent-replacement-pass.json" --codex-state "$rem_state" --codex-repo-dir "$repo" >/dev/null
+    jq -n --arg head "$integration_head" '{schema:2,run_id:"run-remediation",stage:"integration",round:1,reviewed_head:$head,adjudications:[]}' \
+        >"$tmp/spent-replacement-adjudication.json"
+    rem_write adjudicate --file "$tmp/spent-replacement-adjudication.json" >/dev/null
+    node --input-type=module -e '
+      const { integrationExitForRunDir } = await import(process.argv[2]);
+      const result = await integrationExitForRunDir(process.argv[1], { integrationCap:5 });
+      if (result.rounds_counted !== 1 || result.clean_streak !== 1 || result.cycles[0].cycle !== 2)
+        throw new Error(JSON.stringify(result));
+    ' "$rem_dir" "$asset_dir/dev-flow-exit.mjs" || fail 'settlement counted as a completed or clean review'
+    MIXED_REAL_CHECKER="$recovery_checker" MIXED_CHECKER_PATH="$capture_bin:$PATH" \
+        CAPTURE_HEAD="$integration_head" CAPTURE_BASE="$capture_base" CAPTURE_CLEAN=1 \
+        CAPTURE_REACTION_AT=2026-10-01T00:25:00Z \
+        bash "$source_root/scripts/test-integrate-readiness.sh" --checker-history-record "$rem_dir" "$rem_state" "$repo" \
+        >"$tmp/spent-readiness-$spent_attempt.log" 2>&1 || fail "settled attempt $spent_attempt handoff: $(cat "$tmp/spent-readiness-$spent_attempt.log")"
+    git -C "$repo" update-ref "refs/heads/$integration_branch" "$spent_old_head" "$spent_new_head"
+    integration_head="$spent_old_head"
+    rm -f "$rem_dir/passes/integration-r1-integrator.json" "$rem_dir/adjudications/integration-r1.json"
+    pass "settled attempt $spent_attempt retains spend and reaches replacement receipt and handoff"
+done
+cp "$tmp/rem-reserved.json" "$rem_dir/run.json"
+cp "$tmp/rem-reserve-state.json" "$rem_state"
+cp "$tmp/spent-policy-before.json" "$rem_dir/policy.json"
+rm -f "${rem_state%.json}.spend.json"
 # An actual released-unused reservation keeps its immutable identity and refund.
 (cd "$repo" && PATH="$capture_bin:$PATH" CAPTURE_NOW=2026-10-01T00:20:00Z CAPTURE_HEAD="$integration_head" CAPTURE_BASE="$capture_base" \
     bash "$recovery_checker" release --state "$rem_state" --note 'unused remediation fixture' --now 2026-10-01T00:20:00Z) >/dev/null
