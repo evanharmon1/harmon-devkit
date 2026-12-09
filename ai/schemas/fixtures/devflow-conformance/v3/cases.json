@@ -15,16 +15,21 @@
     { "name": "orchestration: a number of lanes", "base": "v3", "expect": "valid", "tables": ["orchestration"], "set": { "/orchestration/lanes": 3 } },
     { "name": "orchestration: lanes is auto or a number", "base": "v3", "expect": "invalid", "tables": ["orchestration"], "set": { "/orchestration/lanes": "many" }, "error": "$.orchestration.lanes: oneOf" },
     { "name": "orchestration: tier is required", "base": "v3", "expect": "invalid", "tables": ["orchestration"], "delete": ["/orchestration/tier"], "error": "$.orchestration: missing required tier" },
+    { "name": "orchestration: an integral float is an integer (Draft 2020-12)", "base": "v3", "expect": "valid", "tables": ["orchestration"], "set": { "/orchestration/max_lanes": 5.0 } },
+    { "name": "orchestration: max_lanes is an integer", "base": "v3", "expect": "invalid", "tables": ["orchestration"], "set": { "/orchestration/max_lanes": 5.5 }, "error": "$.orchestration.max_lanes: expected integer" },
     { "name": "orchestration: max_lanes is at least 1", "base": "v3", "expect": "invalid", "tables": ["orchestration"], "set": { "/orchestration/max_lanes": 0 }, "error": "$.orchestration.max_lanes: numeric bounds" },
 
     { "name": "batch: no tip CI and no fix PRs", "base": "v3", "expect": "valid", "tables": ["batch"], "set": { "/batch/tip_ci": "none", "/batch/max_fix_prs": 0 } },
     { "name": "batch: tip_ci is none, build or full", "base": "v3", "expect": "invalid", "tables": ["batch"], "set": { "/batch/tip_ci": "always" }, "error": "$.batch.tip_ci: enum mismatch" },
     { "name": "batch: alone_at_risk is a Risk", "base": "v3", "expect": "invalid", "tables": ["batch"], "set": { "/batch/alone_at_risk": "severe" }, "error": "$.batch.alone_at_risk: enum mismatch" },
+    { "name": "batch: every key is optional", "base": "v3", "expect": "valid", "tables": ["batch"], "set": { "/batch": { "target_issues": 1, "single_issue": "direct" } } },
+    { "name": "batch: single_issue is direct", "base": "v3", "expect": "invalid", "tables": ["batch"], "set": { "/batch/single_issue": "driect" }, "error": "$.batch.single_issue: enum mismatch" },
     { "name": "batch: unknown key", "base": "v3", "expect": "invalid", "tables": ["batch"], "set": { "/batch/max_files": 100 }, "error": "$.batch.max_files: not allowed" },
 
     { "name": "profile: the [run.*] keys alone", "base": "v3", "expect": "valid", "tables": ["profile"], "set": { "/profile/light": { "rigor": "light", "breadth": "light", "strategy": "plan" } } },
     { "name": "profile: gates names a [gates.<name>] table, not v2 overrides", "base": "v3", "expect": "invalid", "tables": ["profile"], "set": { "/profile/fleet/gates": { "round_code": "verify" } }, "error": "$.profile.fleet.gates: expected string" },
-    { "name": "profile: strategy is required", "base": "v3", "expect": "invalid", "tables": ["profile"], "delete": ["/profile/fleet/strategy"], "error": "$.profile.fleet: missing required strategy" },
+    { "name": "profile: orchestration settings alone, no rigor", "base": "v3", "expect": "valid", "tables": ["profile"], "set": { "/profile/lanes2": { "lanes": 2 } } },
+    { "name": "profile: names at least one setting", "base": "v3", "expect": "invalid", "tables": ["profile"], "set": { "/profile/empty": {} }, "error": "$.profile.empty: minProperties" },
 
     { "name": "rigor.by_risk: any level per Risk", "base": "v3", "expect": "valid", "tables": ["rigor.by_risk"], "set": { "/rigor/by_risk/critical": "deep" } },
     { "name": "rigor.by_risk: every Risk is mapped", "base": "v3", "expect": "invalid", "tables": ["rigor.by_risk"], "delete": ["/rigor/by_risk/critical"], "error": "$.rigor.by_risk: missing required critical" },
@@ -34,6 +39,8 @@
     { "name": "rigor.<level>: a checker tier by name", "base": "v3", "expect": "valid", "tables": ["rigor.<level>"], "set": { "/rigor/deep/challenger_tier": "apex", "/rigor/deep/reviewer_tier": "implementer+2" } },
     { "name": "rigor.<level>: v2's optional keys stay optional", "base": "v3", "expect": "valid", "tables": ["rigor.<level>"], "set": { "/rigor/deep/description": "Rigor: deep", "/rigor/deep/tier_escalation": false, "/rigor/deep/implementer_tier_bump": 1 } },
     { "name": "rigor.<level>: checker offsets stop at implementer+2", "base": "v3", "expect": "invalid", "tables": ["rigor.<level>"], "set": { "/rigor/deep/challenger_tier": "implementer+3" }, "error": "$.rigor.deep.challenger_tier: anyOf" },
+    { "name": "rigor.<level>: effort on the registry ladder", "base": "v3", "expect": "valid", "tables": ["rigor.<level>"], "set": { "/rigor/deep/effort": "ultra" } },
+    { "name": "rigor.<level>: effort is an effort_ladder value", "base": "v3", "expect": "invalid", "tables": ["rigor.<level>"], "set": { "/rigor/deep/effort": "unlimited" }, "error": "$.rigor.deep.effort: enum mismatch" },
     { "name": "rigor.<level>: implementer_tier_bump is required", "base": "v3", "expect": "invalid", "tables": ["rigor.<level>"], "delete": ["/rigor/deep/implementer_tier_bump"], "error": "$.rigor.deep: missing required implementer_tier_bump" },
     { "name": "rigor.<level>: implementer_tier_bump is not negative", "base": "v3", "expect": "invalid", "tables": ["rigor.<level>"], "set": { "/rigor/deep/implementer_tier_bump": -1 }, "error": "$.rigor.deep.implementer_tier_bump: numeric bounds" },
 
@@ -42,12 +49,17 @@
     { "name": "tiers: checker_min is required", "base": "v3", "expect": "invalid", "tables": ["tiers"], "delete": ["/tiers/checker_min"], "error": "$.tiers: missing required checker_min" },
 
     { "name": "gates.<name>: a second cadence with docs-only paths", "base": "v3", "expect": "valid", "tables": ["gates.<name>"], "set": { "/gates/thorough": { "after_implement": "verify", "after_fix": "verify", "targeted_tests": true, "fix_proof": "fail-then-pass", "before_pr": ["verify", "security"], "after_pr": "verify", "every_push": "security:secrets", "docs_only": "check", "docs_only_paths": ["docs/**"] } } },
+    { "name": "gates.<name>: one named cadence beside cost, no reuse", "base": "v3", "expect": "valid", "tables": ["gates.<name>"], "delete": ["/gates/reuse"] },
+    { "name": "gates.<name>: at least one named cadence besides cost and reuse", "base": "v3", "expect": "invalid", "tables": ["gates.<name>"], "delete": ["/gates/default"], "error": "$.gates: minProperties" },
+    { "name": "gates.<name>: at least one named cadence besides cost", "base": "v3", "expect": "invalid", "tables": ["gates.<name>"], "delete": ["/gates/default", "/gates/reuse"], "error": "$.gates: minProperties" },
+    { "name": "gates.<name>: before_pr edited by array index", "base": "v3", "expect": "valid", "tables": ["gates.<name>"], "set": { "/gates/default/before_pr/0": "check", "/gates/default/before_pr/-": "test" } },
+    { "name": "gates.<name>: a before_pr entry names a gate", "base": "v3", "expect": "invalid", "tables": ["gates.<name>"], "set": { "/gates/default/before_pr/1": "" }, "error": "$.gates.default.before_pr[1]: string length" },
     { "name": "gates.<name>: every_push is required", "base": "v3", "expect": "invalid", "tables": ["gates.<name>"], "delete": ["/gates/default/every_push"], "error": "$.gates.default: missing required every_push" },
     { "name": "gates.<name>: every_push names a gate", "base": "v3", "expect": "invalid", "tables": ["gates.<name>"], "set": { "/gates/default/every_push": "" }, "error": "$.gates.default.every_push: string length" },
 
     { "name": "gates.cost: another gate's cost", "base": "v3", "expect": "valid", "tables": ["gates.cost"], "set": { "/gates/cost/security": "heavy", "/gates/cost/test": "medium" } },
     { "name": "gates.cost: light, medium or heavy", "base": "v3", "expect": "invalid", "tables": ["gates.cost"], "set": { "/gates/cost/verify": "huge" }, "error": "$.gates.cost.verify: enum mismatch" },
-    { "name": "gates.cost: is required", "base": "v3", "expect": "invalid", "tables": ["gates.cost"], "delete": ["/gates/cost"], "error": "$.gates: missing required cost" },
+    { "name": "gates.cost: is required", "base": "v3", "expect": "invalid", "tables": ["gates.cost"], "set": { "/gates/check-only": { "after_implement": "check", "after_fix": "check", "targeted_tests": true, "fix_proof": "fail-then-pass", "before_pr": ["check"], "after_pr": "check", "every_push": "security:secrets", "docs_only": "check" } }, "delete": ["/gates/cost"], "error": "$.gates: missing required cost" },
 
     { "name": "gates.reuse: a tree-only gate opted in", "base": "v3", "expect": "valid", "tables": ["gates.reuse"], "set": { "/gates/reuse/verify": true } },
     { "name": "gates.reuse: may be omitted", "base": "v3", "expect": "valid", "tables": ["gates.reuse"], "delete": ["/gates/reuse"] },
@@ -61,6 +73,8 @@
 
     { "name": "breadth.on_shortfall: refuse", "base": "v3", "expect": "valid", "tables": ["breadth.on_shortfall"], "set": { "/breadth/on_shortfall": "refuse" } },
     { "name": "breadth.on_shortfall: may be omitted", "base": "v3", "expect": "valid", "tables": ["breadth.on_shortfall"], "delete": ["/breadth/on_shortfall"] },
+    { "name": "breadth.on_shortfall: needs a level table beside it", "base": "v3", "expect": "invalid", "tables": ["breadth.on_shortfall"], "set": { "/breadth": { "on_shortfall": "refuse" } }, "error": "$.breadth: minProperties" },
+    { "name": "breadth.<level>: one level table without on_shortfall", "base": "v3", "expect": "valid", "tables": ["breadth.<level>"], "set": { "/breadth": { "deep": { "challenge_finders": 2, "review_finders": 2, "max_parallel_agents": 3, "max_agent_runs": 12 } } } },
     { "name": "breadth.on_shortfall: disclose or refuse", "base": "v3", "expect": "invalid", "tables": ["breadth.on_shortfall"], "set": { "/breadth/on_shortfall": "ignore" }, "error": "$.breadth.on_shortfall: enum mismatch" },
 
     { "name": "rounds.<level>: no fix pushes", "base": "v3", "expect": "valid", "tables": ["rounds.<level>"], "set": { "/rounds/deep/fix_pushes": 0 } },
@@ -74,7 +88,9 @@
     { "name": "stage.batch_pr: disclose or refuse", "base": "v3", "expect": "invalid", "tables": ["stage.batch_pr"], "set": { "/stage/batch_pr/on_no_other_family": "ask" }, "error": "$.stage.batch_pr.on_no_other_family: enum mismatch" },
     { "name": "stage.batch_pr: min_other_families is not negative", "base": "v3", "expect": "invalid", "tables": ["stage.batch_pr"], "set": { "/stage/batch_pr/min_other_families": -1 }, "error": "$.stage.batch_pr.min_other_families: numeric bounds" },
 
-    { "name": "findings: another P3 route", "base": "v3", "expect": "valid", "tables": ["findings"], "set": { "/findings/p3": "issue" } },
+    { "name": "findings: the spec's dispositions", "base": "v3", "expect": "valid", "tables": ["findings"], "set": { "/findings/p2": "fix-before-landing", "/findings/p3": "collector" } },
+    { "name": "findings: p2 is fix-before-landing", "base": "v3", "expect": "invalid", "tables": ["findings"], "set": { "/findings/p2": "drop" }, "error": "$.findings.p2: enum mismatch" },
+    { "name": "findings: p3 is collector", "base": "v3", "expect": "invalid", "tables": ["findings"], "set": { "/findings/p3": "collecter" }, "error": "$.findings.p3: enum mismatch" },
     { "name": "findings: p2 is required", "base": "v3", "expect": "invalid", "tables": ["findings"], "delete": ["/findings/p2"], "error": "$.findings: missing required p2" },
     { "name": "findings: only p2 and p3", "base": "v3", "expect": "invalid", "tables": ["findings"], "set": { "/findings/p4": "drop" }, "error": "$.findings.p4: not allowed" },
 
@@ -100,6 +116,7 @@
     { "name": "v2: [spend.*].max_usd is positive", "base": "v2", "expect": "invalid", "set": { "/spend": { "capped": { "max_usd": 0 } } }, "error": "$.spend.capped.max_usd: exclusiveMinimum" },
     { "name": "v2: a lead-and-workers strategy requires min_agents", "base": "v2", "expect": "invalid", "delete": ["/strategy/orchestrate/min_agents"], "error": "$.strategy.orchestrate: missing required min_agents" },
 
+    { "name": "runner: an unknown keyword no fixture reaches is refused", "base": "v3", "expect": "unsupported", "schema_set": { "/$defs/stage_profiles_v3/properties/implement/patternProperties": {} }, "error": "unsupported schema keywords: ['patternProperties'] at #/$defs/stage_profiles_v3/properties/implement" },
     { "name": "runner: an unknown schema keyword is refused", "base": "v3", "expect": "unsupported", "schema_set": { "/$defs/findings/patternProperties": {} }, "error": "unsupported schema keywords: ['patternProperties']" }
   ]
 }

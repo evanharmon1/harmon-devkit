@@ -1035,7 +1035,10 @@ schema_runner="$fixtures/v3/validate-schema-fixtures.py"
 if python3 "$schema_runner" --repo "$repo_root" >"$scratch/schema-fixtures.log" 2>&1; then
     echo "  ✓ $(tail -1 "$scratch/schema-fixtures.log")"
 else
-    err "schema fixtures failed: $(grep '^FAIL:' "$scratch/schema-fixtures.log" | head -5)"
+    # Print the whole runner log: a traceback has no FAIL: line, and the exit
+    # trap deletes the log.
+    err "schema fixtures failed; runner output:"
+    sed 's/^/    /' "$scratch/schema-fixtures.log" >&2
 fi
 
 if [ "$fail" -ne 0 ]; then

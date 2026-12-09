@@ -10,7 +10,8 @@ The validator is a port of harmon-init's offline `validate_schema`
 d8a0eb16e50264c3e713cd2b7e50ddb4d93edd2a), the stdlib validator that already
 checks this schema upstream. It covers the keywords the schema uses and
 refuses any other keyword, so a schema edit cannot pass by using a keyword this
-runner would ignore. Errors name the instance path so each invalid case
+runner would ignore. The refusal walks the whole schema before any fixture is
+validated, so a keyword in a position no fixture reaches is refused too. Errors name the instance path so each invalid case
 proves why it was rejected.
 
 Usage: validate-schema-fixtures.py --repo <repo root>
@@ -46,6 +47,28 @@ class Unsupported(RuntimeError):
     """The schema uses a keyword this validator does not evaluate."""
 
 
+def check_keywords(spec, where="#"):
+    """Refuse an unsupported keyword anywhere in the schema, reached or not."""
+    if isinstance(spec, bool):
+        return
+    if not isinstance(spec, dict):
+        raise Unsupported(f"{where}: a schema must be an object or a boolean")
+    unknown = set(spec) - SUPPORTED
+    if unknown:
+        raise Unsupported(f"unsupported schema keywords: {sorted(unknown)} at {where}")
+    if "$ref" in spec and not spec["$ref"].startswith("#/"):
+        raise Unsupported(f"non-local schema ref: {spec['$ref']}")
+    for key in ("$defs", "properties"):
+        for name, sub in spec.get(key, {}).items():
+            check_keywords(sub, f"{where}/{key}/{name}")
+    for key in ("additionalProperties", "items", "not", "if", "then", "else"):
+        if key in spec:
+            check_keywords(spec[key], f"{where}/{key}")
+    for key in ("allOf", "anyOf", "oneOf"):
+        for i, sub in enumerate(spec.get(key, [])):
+            check_keywords(sub, f"{where}/{key}/{i}")
+
+
 def validate(value, spec, schema, where="$"):
     if isinstance(spec, bool):
         if not spec:
@@ -78,7 +101,9 @@ def validate(value, spec, schema, where="$"):
         "array": isinstance(value, list),
         "string": isinstance(value, str),
         "boolean": isinstance(value, bool),
-        "integer": isinstance(value, int) and not isinstance(value, bool),
+        # Draft 2020-12: a number with a zero fractional part is an integer.
+        "integer": not isinstance(value, bool)
+        and (isinstance(value, int) or (isinstance(value, float) and value.is_integer())),
         "number": isinstance(value, (int, float)) and not isinstance(value, bool),
         "null": value is None,
     }
@@ -132,19 +157,37 @@ def pointer_parts(pointer: str) -> list[str]:
     return [p.replace("~1", "/").replace("~0", "~") for p in pointer[1:].split("/")]
 
 
+def token(node, part: str, pointer: str, append: bool = False):
+    """An RFC 6901 reference token: an array index on a list, a key otherwise."""
+    if not isinstance(node, list):
+        return part
+    if append and part == "-":
+        return len(node)
+    if not re.fullmatch(r"0|[1-9][0-9]*", part):
+        raise SystemExit(f"cases.json: {pointer!r}: {part!r} is not an array index")
+    return int(part)
+
+
+def walk(doc, parents: list[str], pointer: str):
+    node = doc
+    for part in parents:
+        node = node[token(node, part, pointer)]
+    return node
+
+
 def apply_edits(doc, case):
     for pointer, value in case.get("set", {}).items():
         *parents, leaf = pointer_parts(pointer)
-        node = doc
-        for part in parents:
-            node = node[part]
-        node[leaf] = value
+        node = walk(doc, parents, pointer)
+        index = token(node, leaf, pointer, append=True)
+        if isinstance(node, list) and index == len(node):
+            node.append(value)
+        else:
+            node[index] = value
     for pointer in case.get("delete", []):
         *parents, leaf = pointer_parts(pointer)
-        node = doc
-        for part in parents:
-            node = node[part]
-        del node[leaf]
+        node = walk(doc, parents, pointer)
+        del node[token(node, leaf, pointer)]
     return doc
 
 
@@ -161,6 +204,13 @@ def main() -> int:
         for name, rel in corpus["bases"].items()
     }
 
+    # Refuse an unsupported keyword anywhere in the schema before any fixture runs.
+    try:
+        check_keywords(schema)
+    except Unsupported as err:
+        print(f"FAIL: .devflow.schema.json: {err}", file=sys.stderr)
+        return 1
+
     failures: list[str] = []
     coverage: dict[str, set[str]] = {}
     for case in corpus["cases"]:
@@ -168,6 +218,7 @@ def main() -> int:
         doc = apply_edits(copy.deepcopy(bases[case["base"]]), case)
         case_schema = apply_edits(copy.deepcopy(schema), {"set": case.get("schema_set", {})})
         try:
+            check_keywords(case_schema)
             validate(doc, case_schema, case_schema)
             outcome, detail = "valid", ""
         except Unsupported as err:

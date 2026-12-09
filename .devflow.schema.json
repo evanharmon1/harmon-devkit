@@ -691,19 +691,9 @@
       }
     },
     "batch": {
-      "description": "Batch landing limits (spec: Landing, Limits and sealing).",
+      "description": "Batch landing limits (spec: Landing, Limits and sealing). Every key is optional: the reader resolves an absent key to the spec's default (#2266).",
       "type": "object",
       "additionalProperties": false,
-      "required": [
-        "target_issues",
-        "target_hours",
-        "max_issues",
-        "max_hours",
-        "max_fix_prs",
-        "alone_at_risk",
-        "single_issue",
-        "tip_ci"
-      ],
       "properties": {
         "target_issues": { "$ref": "#/$defs/positive_integer" },
         "target_hours": { "$ref": "#/$defs/positive_integer" },
@@ -711,15 +701,18 @@
         "max_hours": { "$ref": "#/$defs/positive_integer" },
         "max_fix_prs": { "type": "integer", "minimum": 0 },
         "alone_at_risk": { "$ref": "#/$defs/risk" },
-        "single_issue": { "type": "string", "minLength": 1 },
+        "single_issue": {
+          "description": "How a batch of one lands. The spec names one mode, direct (one PR into the default branch), so this is a one-member enum.",
+          "enum": ["direct"]
+        },
         "tip_ci": { "enum": ["none", "build", "full"] }
       }
     },
     "profile_v3": {
-      "description": "A named bundle of orchestration settings; replaces v2 [run.*]. Carries the [run.*] keys (gates now names a [gates.<name>] table) plus the [orchestration] keys.",
+      "description": "A named bundle of orchestration settings; replaces v2 [run.*]. Carries the [run.*] keys (gates now names a [gates.<name>] table) plus the [orchestration] keys. Every key is optional and a profile names at least one setting: rigor derives from each issue's Risk through [rigor.by_risk], so a profile is never forced to set one.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["rigor", "breadth", "strategy"],
+      "minProperties": 1,
       "properties": {
         "rigor": { "type": "string", "minLength": 1 },
         "breadth": { "type": "string", "minLength": 1 },
@@ -780,7 +773,10 @@
         "challenger_tier": { "$ref": "#/$defs/checker_tier" },
         "reviewer_tier": { "$ref": "#/$defs/checker_tier" },
         "integrator_tier": { "$ref": "#/$defs/tier" },
-        "effort": { "type": "string", "minLength": 1 },
+        "effort": {
+          "description": "The checkers' requested effort, on agent-registry.json's effort_ladder.",
+          "enum": ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
+        },
         "implementer_tier_bump": { "type": "integer", "minimum": 0 },
         "tier_escalation": { "type": "boolean" },
         "description": { "type": "string", "minLength": 1, "maxLength": 100 },
@@ -814,9 +810,11 @@
       "additionalProperties": { "$ref": "#/$defs/round_profile_v3" }
     },
     "breadth_v3": {
-      "description": "[breadth].on_shortfall beside the [breadth.<level>] profiles (spec: Breadth); a level cannot be named on_shortfall.",
+      "description": "[breadth].on_shortfall beside the [breadth.<level>] profiles (spec: Breadth); a level cannot be named on_shortfall. At least one level table is required, with or without on_shortfall.",
       "type": "object",
-      "minProperties": 1,
+      "if": { "required": ["on_shortfall"] },
+      "then": { "minProperties": 2 },
+      "else": { "minProperties": 1 },
       "properties": { "on_shortfall": { "enum": ["disclose", "refuse"] } },
       "additionalProperties": { "$ref": "#/$defs/breadth_profile_v3" }
     },
@@ -839,10 +837,12 @@
       "properties": { "checker_min": { "$ref": "#/$defs/tier" } }
     },
     "gates_v3": {
-      "description": "[gates.cost] and [gates.reuse] beside the named [gates.<name>] cadence tables a rigor level selects. v2's flat keys are not gate tables, so they are rejected.",
+      "description": "[gates.cost] and [gates.reuse] beside the named [gates.<name>] cadence tables a rigor level selects. At least one named cadence table is required besides cost and reuse. v2's flat keys are not gate tables, so they are rejected.",
       "type": "object",
-      "minProperties": 2,
       "required": ["cost"],
+      "if": { "required": ["reuse"] },
+      "then": { "minProperties": 3 },
+      "else": { "minProperties": 2 },
       "properties": {
         "cost": { "$ref": "#/$defs/gate_costs" },
         "reuse": { "$ref": "#/$defs/gate_reuse" }
@@ -881,7 +881,7 @@
       "additionalProperties": { "enum": ["light", "medium", "heavy"] }
     },
     "gate_reuse": {
-      "description": "Gates a repository opts into tree-keyed reuse; empty by default. The secret scan reads the pushed history and security is never reused (spec: Gate cadence), so neither can be listed.",
+      "description": "Gates a repository opts into tree-keyed reuse; empty by default. The secret scan reads the pushed history and security is never reused (spec: Gate cadence), so neither can be listed. The schema refuses those two literal names only; refusing whatever gate a cadence's every_push names needs a cross-value check, which is the reader's job (#2261).",
       "type": "object",
       "properties": { "security": false, "security:secrets": false },
       "additionalProperties": { "type": "boolean" }
@@ -927,8 +927,14 @@
       "additionalProperties": false,
       "required": ["p2", "p3"],
       "properties": {
-        "p2": { "type": "string", "minLength": 1 },
-        "p3": { "type": "string", "minLength": 1 }
+        "p2": {
+          "description": "Where a confirmed P2 goes. The spec names one disposition, fix-before-landing, so this is a one-member enum.",
+          "enum": ["fix-before-landing"]
+        },
+        "p3": {
+          "description": "Where a P3 goes. The spec names one disposition, collector (a standing per-area issue), so this is a one-member enum.",
+          "enum": ["collector"]
+        }
       }
     }
   }
