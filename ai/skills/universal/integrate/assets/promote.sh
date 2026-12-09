@@ -226,7 +226,7 @@ undo() {
 # writer repeats every check after the remote mutation; this read-only check
 # is only a pre-mutation refusal boundary.
 promoted_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)" || exit 11
-if ! node "$support_dir/run-record.mjs" "$writer_command" "${writer_args[@]}" --check \
+if ! node "$support_dir/run-record.mjs" "$writer_command" ${writer_args[@]+"${writer_args[@]}"} --check \
     --slate "$slate" --session "$session" --owner-token "$owner_token" --run-id "$run_id" \
     --head "$head" --fingerprint "$gate_fingerprint" --gate "$gate_document" --at "$promoted_at"; then
     echo 'BLOCKER: promotion precheck refused; no promotion attempted' >&2
@@ -266,7 +266,7 @@ if [ "$ready_rc" -ne 0 ]; then
     undo_code=15
     undo
 fi
-if ! node "$support_dir/run-record.mjs" "$writer_command" "${writer_args[@]}" \
+if ! node "$support_dir/run-record.mjs" "$writer_command" ${writer_args[@]+"${writer_args[@]}"} \
     --slate "$slate" --session "$session" --owner-token "$owner_token" --run-id "$run_id" \
     --head "$head" --fingerprint "$gate_fingerprint" --gate "$gate_document" --at "$promoted_at"; then
     # Accept only an exact lost-response success, including the submitted time.

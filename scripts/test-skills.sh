@@ -10353,7 +10353,10 @@ for required in (
     assert required in flat, required
 assert 'Then complete the ordinary current-head' not in takeover
 assert 'writer_command=takeover-promote' in promoter
-assert '"$writer_command" "${writer_args[@]}" --check' in promoter
+writer_call_prefix = ('node "$support_dir/run-record.mjs" "$writer_command" '
+                      '${writer_args[@]+"${writer_args[@]}"}')
+assert writer_call_prefix + ' --check' in promoter
+assert promoter.count(writer_call_prefix) == 2
 assert '"$gate" check "${gate_args[@]}"' in promoter
 PY1675
 
