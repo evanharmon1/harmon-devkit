@@ -154,6 +154,33 @@ class FleetReportTests(unittest.TestCase):
         self.assertIn('pin: v1.0.0', body)
         self.assertIn('keep local task', body)
 
+    def test_repository_reconcile_reason_is_rendered(self):
+        self.data['repositories'][0]['reconcile_reason'] = 'pending: checkout | dirty\nretry needed'
+        reports = json.loads(self.invoke('render').stdout)['reports']
+        for rendered in reports:
+            self.assertIn(r'pending: checkout \| dirty retry needed', rendered['body'])
+        fleet_row = next(line for line in reports[0]['body'].splitlines() if '[sample/app#2]' in line)
+        self.assertIn(r'pending: checkout \| dirty retry needed', fleet_row)
+        self.assertNotIn('### Reconcile\n\nnot run', reports[1]['body'])
+
+    def test_invalid_reconcile_reason_is_refused(self):
+        for value in ('', 5):
+            with self.subTest(value=value):
+                self.data['repositories'][0]['reconcile_reason'] = value
+                result = self.invoke('render', success=False)
+                self.assertIn('reconcile_reason', result.stderr)
+
+    def test_populated_reconcile_rows_take_precedence_over_reason(self):
+        row = self.data['repositories'][0]
+        row['reconcile_reason'] = 'pending: stale reason'
+        row['reconcile'] = [dict(item='settings', probe='fail: drift', action='pending: proof',
+                                 **{'class': 'agent-apply'})]
+        reports = json.loads(self.invoke('render').stdout)['reports']
+        for rendered in reports:
+            self.assertNotIn('pending: stale reason', rendered['body'])
+        self.assertIn('fail 1', reports[0]['body'])
+        self.assertIn('pending: proof', reports[1]['body'])
+
     def test_rebuild_queue_is_wave_ordered_and_unique(self):
         self.data['rebuild_queue'] = [
             {'wave': 2, 'workspace': 'coder-b', 'command': 'coder update b'},
