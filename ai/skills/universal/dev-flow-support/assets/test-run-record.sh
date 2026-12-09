@@ -1325,7 +1325,7 @@ case "$*" in
   *'pr view 493 --repo example/repo --json baseRefOid --jq .baseRefOid'*)
     printf '%s\n' "${CAPTURE_BASE:?}" ;;
   *'pr view 493 --repo example/repo --json state,isDraft,headRefOid'*)
-    printf '{"state":"OPEN","isDraft":true,"headRefOid":"%s"}\n' "${CAPTURE_HEAD:?}" ;;
+    printf '{"state":"OPEN","isDraft":%s,"headRefOid":"%s"}\n' "${CAPTURE_DRAFT:-true}" "${CAPTURE_HEAD:?}" ;;
   *'pr view 493 --repo example/repo --json headRefOid,state'*)
     printf '{"state":"OPEN","headRefOid":"%s"}\n' "${CAPTURE_HEAD:?}" ;;
   *'contents/agent-registry.json?ref='*)
@@ -2198,6 +2198,8 @@ jq '.rigor.source = (.rigor.chosen_by // "default_rigor")' "$rem_dir/policy.json
 mv "$rem_dir/policy.json.next" "$rem_dir/policy.json"
 spent_old_head="$integration_head"
 spent_new_head="$(printf 'settlement replacement\n' | git -C "$repo" commit-tree "$integration_head^{tree}" -p "$integration_head")"
+spent_remote="$tmp/spent-origin.git"
+git init -q --bare "$spent_remote"
 spent_checker() {
     (cd "$repo" && PATH="$capture_bin:$PATH" CAPTURE_NOW="${CAPTURE_NOW:-2026-10-01T00:20:00Z}" \
         CAPTURE_HEAD="$integration_head" CAPTURE_BASE="$capture_base" bash "$recovery_checker" "$@")
@@ -2214,6 +2216,14 @@ for spent_attempt in 1 2; do
         jq '.snapshot' "$rem_dir/rulings/$spent_attach" >"$rem_state"
         CAPTURE_NOW=2026-10-01T00:19:00Z spent_checker reserve --state "$rem_state" --repo example/repo --pr 493 \
             --head "$integration_head" --attempt 2 --run-id run-remediation --timeout-min 10 --finder codex-cloud --record "$rem_dir" >/dev/null
+        cp "$rem_state" "$tmp/spent-retry-live.json"
+        for spent_retry_change in '.timeout_min=11' '.reserved_at="2026-10-01T00:06:59Z"' \
+            '.phase="attached"' '.reserved_at="2099-01-01T00:00:00Z"' '.reservation_id="invalid"'; do
+            jq "$spent_retry_change" "$tmp/spent-retry-live.json" >"$rem_state"
+            expect_refused "retry refuses $spent_retry_change" "live identity or controls differ" \
+                rem_write integration-review-capture --state "$rem_state" --authority-kind reserve --at 2026-10-01T00:19:30Z
+        done
+        cp "$tmp/spent-retry-live.json" "$rem_state"
         rem_write integration-review-capture --state "$rem_state" --authority-kind reserve --at 2026-10-01T00:19:30Z >/dev/null
         spent_retry="$(jq -r '.interventions[-1].note' "$rem_dir/run.json" | sed -E 's/.*sha256=([0-9a-f]{64}).*/\1/')"
         jq -e --slurpfile live "$rem_state" '.snapshot.reservation_id == $live[0].reservation_id and
@@ -2235,14 +2245,29 @@ for spent_attempt in 1 2; do
         expect_refused "foreign settlement $spent_bad cannot clear debt" "integration-receipt-required" rem_transition
     done
     cp "$tmp/spent-live.json" "$rem_state"
+    CAPTURE_DRAFT=false expect_refused 'settlement requires the moved PR to remain draft' 'requires an open draft' \
+        rem_write integration-review-capture --state "$rem_state" --authority-kind settle --at 2026-10-01T00:20:30Z
+    # Historical entries with the same head but another attempt or clock do
+    # not belong to this settlement; owner capture retains only its exact one.
+    jq '.spent_reservations += [.spent_reservations[0] | .attempt=(3-.attempt),.reserved_at="2026-10-01T00:00:01Z"]' \
+        "$tmp/spent-live.json" >"$rem_state"
     rem_write integration-review-capture --state "$rem_state" --authority-kind settle --at 2026-10-01T00:20:30Z >/dev/null
     spent_captures="$(jq '.interventions|length' "$rem_dir/run.json")"
     rem_write integration-review-capture --state "$rem_state" --authority-kind settle --at 2026-10-01T00:20:31Z >/dev/null
     [ "$(jq '.interventions|length' "$rem_dir/run.json")" -eq "$spent_captures" ] || fail 'settlement replay added evidence twice'
     rem_write transition --stage implement --exit remediating --at 2026-10-01T00:21:00Z >/dev/null
-    # Use real transitions back to integration, retaining the spent ruling.
+    # Commit and push a distinct remediation head to an offline bare remote,
+    # then record that exact push through the production re-entry command.
+    printf 'fixed attempt %s\n' "$spent_attempt" >"$repo/settled-remediation.txt"
+    git -C "$repo" add settled-remediation.txt
+    git -C "$repo" -c user.name=t -c user.email=t@t commit -q -m 'settlement remediation fixture'
+    integration_head="$(git -C "$repo" rev-parse HEAD)"
+    git -C "$repo" push -q "$spent_remote" "HEAD:refs/heads/attempt-$spent_attempt"
     rem_write transition --stage integration --exit recovered --at 2026-10-01T00:22:00Z \
         --remediation-head "$integration_head" --remediation-findings '' >/dev/null
+    [ "$(git --git-dir="$spent_remote" rev-parse "refs/heads/attempt-$spent_attempt")" = "$integration_head" ] || fail 'fixture push head differs'
+    jq -e --arg head "$integration_head" '.stage_transitions[-1].remediation.head==$head' "$rem_dir/run.json" >/dev/null ||
+        fail 'remediation push was not durably recorded'
     CAPTURE_NOW=2026-10-01T00:23:00Z spent_checker reserve --state "$rem_state" --repo example/repo --pr 493 \
         --head "$integration_head" --attempt 1 --run-id run-remediation --timeout-min 10 --finder codex-cloud \
         --record "$rem_dir" --integration-cap 5 >/dev/null
@@ -2275,7 +2300,9 @@ for spent_attempt in 1 2; do
         CAPTURE_REACTION_AT=2026-10-01T00:25:00Z \
         bash "$source_root/scripts/test-integrate-readiness.sh" --checker-history-record "$rem_dir" "$rem_state" "$repo" \
         >"$tmp/spent-readiness-$spent_attempt.log" 2>&1 || fail "settled attempt $spent_attempt handoff: $(cat "$tmp/spent-readiness-$spent_attempt.log")"
-    git -C "$repo" update-ref "refs/heads/$integration_branch" "$spent_old_head" "$spent_new_head"
+    git -C "$repo" update-ref "refs/heads/$integration_branch" "$spent_old_head" "$integration_head"
+    git -C "$repo" reset -q "$spent_old_head" -- settled-remediation.txt
+    rm -f "$repo/settled-remediation.txt"
     integration_head="$spent_old_head"
     rm -f "$rem_dir/passes/integration-r1-integrator.json" "$rem_dir/adjudications/integration-r1.json"
     pass "settled attempt $spent_attempt retains spend and reaches replacement receipt and handoff"

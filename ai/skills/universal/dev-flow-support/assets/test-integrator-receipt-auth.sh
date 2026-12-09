@@ -919,10 +919,13 @@ NODE
 
 # Settlement validation pins exact identity independently of the earlier debt
 # inventory: a missing live-frontier guard cannot hide behind an old debt.
-AUTHORITY="$asset_dir/lib/integrator-review-authority.mjs" node --input-type=module <<'NODE'
+AUTHORITY="$asset_dir/lib/integrator-review-authority.mjs" AUTH_UNIT_DIR="$tmp" node --input-type=module <<'NODE'
 import assert from 'node:assert/strict'
+import { mkdirSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-const { validateAuthority, settledReviewReservation, assertRemediationReviewSettled } =
+const { validateAuthority, settledReviewReservation, assertRemediationReviewSettled,
+  unreceiptedReviewReservations, retainedCycleOrigin, digestBytes, authorityNote } =
   await import(pathToFileURL(process.env.AUTHORITY).href)
 const state = { repo:'example/repo', pr:493, run_id:'run-spent', head:'a'.repeat(40),
   reservation_id:'1'.repeat(32), reserved_at:'2026-10-01T00:00:00Z',
@@ -945,6 +948,7 @@ const cases = [
   ['head', s => {s.head='c'.repeat(40)}],
   ['attempt', s => {s.attempt=2}],
   ['reservation time', s => {s.reserved_at='2026-10-01T00:01:00Z'}],
+  ['owner timeout', s => {s.timeout_min=11}],
   ['charged split', s => {s.charged_cycles=0;s.exempt_cycles=1}],
   ['phase', s => {s.phase='reserved'}],
   ['uncertain intent', s => {s.post_intent=false}],
@@ -978,5 +982,72 @@ assert.throws(() => assertRemediationReviewSettled(record,
   {...settlement.snapshot,reservation_id:'3'.repeat(32)},entries), /integration-receipt-required/)
 const foreign={...reserve,digest:'3'.repeat(64)}
 assert.equal(settledReviewReservation(foreign,entries),false)
+assert.deepEqual(unreceiptedReviewReservations(record,entries),[])
+assert.throws(()=>assertRemediationReviewSettled(record,
+  {...settlement.snapshot,timeout_min:11},entries),/uncaptured reservation/)
+assert.throws(()=>assertRemediationReviewSettled(record,settlement.snapshot,[reserve]),/integration-receipt-required/)
+assert.throws(()=>validateAuthority({...settlement,parent_authority_digest:'9'.repeat(64)},[reserve],record),/settlement/)
+for (const binding of [{number:494,url:record.pr_bindings[0].url},
+  {number:493,url:'https://github.com/other/repo/pull/493'}]) {
+  assert.throws(()=>validateAuthority(settlement,[reserve],{...record,pr_bindings:[binding]}),/settlement/)
+}
+for (const [key,value] of [['trigger_mechanism','requested-reviewer'],['trigger_body','another request']]) {
+  const candidate=structuredClone(settlement), parent=structuredClone(reserve)
+  candidate.snapshot.finder[key]=value
+  parent.authority.snapshot.finder[key]=value
+  assert.throws(()=>validateAuthority(candidate,[parent],record),/settlement/)
+}
+// Retry discharge must follow exactly the first attachment's retained reserve,
+// including nonterminal origin, owning run, live id, controls and attempt pair.
+const origin={kind:'attach',digest:'3'.repeat(64),authority:{snapshot:{...state,phase:'attached',trigger_comment_id:'200'}}}
+const retry={kind:'reserve',digest:'4'.repeat(64),authority:{parent_authority_digest:origin.digest,
+  snapshot:{...state,attempt:2,reservation_id:'4'.repeat(32)}}}
+const retryPaid={kind:'settle',digest:'5'.repeat(64),authority:{parent_authority_digest:retry.digest}}
+const lineage=[reserve,origin,retry,retryPaid]
+assert.equal(settledReviewReservation(reserve,lineage),true)
+for (const [label,change] of [
+  ['terminal origin', o=>{o.authority.snapshot.last_reviewed_verdict='clean'}],
+  ['foreign origin run', o=>{o.authority.snapshot.run_id='foreign'}],
+  ['foreign origin id', o=>{o.authority.snapshot.reservation_id='f'.repeat(32)}],
+  ['different origin controls', o=>{o.authority.snapshot.timeout_min=11}],
+  ['unattached origin', o=>{o.kind='reserve'}],
+]) {
+  const modified=structuredClone(lineage)
+  change(modified[1])
+  assert.equal(settledReviewReservation(modified[0],modified),false,label)
+}
+const wrongAttempt=structuredClone(lineage)
+wrongAttempt[2].authority.snapshot.attempt=1
+assert.equal(settledReviewReservation(wrongAttempt[0],wrongAttempt),false,'only retry attempt 2 pays attempt 1')
+// Exercise the public retained-origin reader with an otherwise valid chain:
+// a paid retry cannot be revived after its current frontier is settlement.
+const common=join(process.env.AUTH_UNIT_DIR,'settled-frontier'), runRoot=join(common,'dev-flow-v2','runs',state.run_id)
+mkdirSync(join(runRoot,'rulings'),{recursive:true})
+let previous=null
+const retained={...record,interventions:[]}
+const retain=(kind,snapshot,parent) => {
+  const authority={schema:1,kind,captured_at:'2026-10-01T00:03:00Z',previous_authority_digest:previous,
+    ...(parent?{parent_authority_digest:parent}:{}),snapshot}
+  const bytes=Buffer.from(JSON.stringify(authority)), digest=digestBytes(bytes)
+  writeFileSync(join(runRoot,'rulings',digest),bytes)
+  retained.interventions.push({kind:'other',note:`${authorityNote(kind,digest)} [ruling dev-flow-v2/runs/${state.run_id}/rulings/${digest} sha256=${digest}]`})
+  previous=digest
+  return digest
+}
+retain('reserve',state)
+const attached={...state,phase:'attached',trigger_comment_id:'200',first_trigger_comment_id:'200'}
+const originDigest=retain('attach',attached)
+const retryState={...state,attempt:2,first_trigger_comment_id:'200',reservation_id:'4'.repeat(32)}
+const retryDigest=retain('reserve',retryState,originDigest)
+retain('settle',{...settlement.snapshot,...retryState,phase:'spent',
+  spent_reservations:[{...spent,attempt:2}]},retryDigest)
+assert.throws(()=>retainedCycleOrigin(retained,retryState,{common,runId:state.run_id},originDigest),/current cycle frontier/)
+const {assertFinderOrdinals}=await import(new URL('../run-record.mjs',pathToFileURL(process.env.AUTHORITY)))
+const replacementPass={produced_at:'2026-10-01T00:05:00Z',payload:{settled_at:'2026-10-01T00:02:30Z',
+  codex_cycle:{cycle:2}}}
+assert.throws(()=>assertFinderOrdinals(retained,replacementPass,runRoot),/integration-history-incomplete/,
+  'settlement captured after cycle completion cannot authorize admission even if the envelope was produced later')
+replacementPass.payload.settled_at='2026-10-01T00:04:00Z'
+assert.doesNotThrow(()=>assertFinderOrdinals(retained,replacementPass,runRoot))
 console.log('settlement exact identity, counter and uncaptured-frontier guards OK')
 NODE

@@ -94,5 +94,7 @@ export function integrationSettlementHistory(record, recordDir) {
   const cycles = record && recordDir ? settledCycleHistory(record, recordDir)
     .filter((entry) => entry.finder === 'codex-cloud') : []
   return { cycles, hasGap: (previous, next, before) =>
-    hasSettledCycleGap(cycles, 'codex-cloud', previous, next, before) }
+    hasSettledCycleGap(cycles, 'codex-cloud', previous, next, before),
+  hasHead: (head, after, before) => cycles.some((entry) => entry.head === head &&
+    Date.parse(entry.settled_at) > after && Date.parse(entry.settled_at) <= before) }
 }

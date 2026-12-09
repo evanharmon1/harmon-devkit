@@ -1917,11 +1917,12 @@ function preCycleDigest(evidence, previous) {
 // a fictional integrator receipt. The writer authenticated the source comment
 // and its reply while recording; this reader proves the retained, chained
 // bytes bind the recorded remediation head and, when Codex is required,
-// the exact head that cycle 1 subsequently reviewed.
-function validatePreCycleEvidence(preCycles, cycles, requiresCodex = true) {
+// the exact head that the first completed cycle subsequently reviewed.
+function validatePreCycleEvidence(preCycles, cycles, requiresCodex, settlements) {
   if (preCycles.length === 0) return;
   const first = cycles.at(0) ?? null;
-  if (requiresCodex && first && first.cycle !== 1) {
+  if (requiresCodex && first && first.cycle !== 1 &&
+      !settlements.hasGap(0, first.cycle, new Date(first.settled_at).toISOString())) {
     throw integrationIndeterminate("pre-cycle remediation evidence exists but no genuine first completed Codex cycle can bind its verified fix", "pre-cycle-missing-cycle");
   }
   let previous = "genesis";
@@ -1965,7 +1966,7 @@ function validatePreCycleEvidence(preCycles, cycles, requiresCodex = true) {
       throw integrationIndeterminate('pre-cycle admission has no independently retained first review reservation', 'pre-cycle-reservation-missing');
     }
     if (requiresCodex && first && (first.head !== verification.head || !(at < first.settled_at))) {
-      throw integrationIndeterminate(`pre-cycle remediation at stage_transitions[${index}] is not covered by clean cycle 1 on its verified fix head`, "pre-cycle-wrong-head");
+      throw integrationIndeterminate(`pre-cycle remediation at stage_transitions[${index}] is not covered by the first completed cycle on its verified fix head`, "pre-cycle-wrong-head");
     }
   }
 }
@@ -2098,10 +2099,11 @@ async function computeIntegrationExit(rounds, integrationCap, { pushes = [], pre
   };
   // Check incomplete attempts too: awaiting adjudication cannot hide spend.
   for (const r of rounds) accounting(integrationCycle(r));
-  for (const cycle of settlements.cycles) accounting(cycle);
+  const settledSpend = settlements.cycles.reduce((spent, cycle) =>
+    Math.max(spent, accounting(cycle).charged), 0);
   const ceiling = authorizedCeiling(run, "integration", integrationCap);
   const { cycles, reviewed, streak, awaiting } = assembleIntegrationCycles(rounds, accounting, settlements);
-  validatePreCycleEvidence(preCycles, cycles, requiresCodex);
+  validatePreCycleEvidence(preCycles, cycles, requiresCodex, settlements);
   // A remediation push is judged only by the rounds that completed before
   // its re-entry and reviewed another head, never by its findings' origin: a
   // finding first adjudicated on the pushed head, or later, never authorizes
@@ -2132,7 +2134,8 @@ async function computeIntegrationExit(rounds, integrationCap, { pushes = [], pre
       throw integrationIndeterminate(`the remediation push recorded at stage_transitions[${push.index}] names ${push.head}, a head already reviewed before that push`, "remediation-head-order");
     }
     const following = reviewed.filter((e) => e.at > push.at && e.at <= nextAt);
-    if (following.length === 0 && k !== pushes.length - 1) {
+    if (following.length === 0 && k !== pushes.length - 1 &&
+        !settlements.hasHead(push.head, push.at, nextAt)) {
       throw integrationIndeterminate(`the remediation push recorded at stage_transitions[${push.index}] names ${push.head}, but no cycle or carry reviewed anything before the next push`, "remediation-head-unreviewed");
     }
     // A carry attests an identical diff, so it can follow only a pure base
@@ -2198,16 +2201,21 @@ async function computeIntegrationExit(rounds, integrationCap, { pushes = [], pre
   }
   const latest = cycles.at(-1);
   if (awaiting !== null) return { ...base, outcome: "continue", reason: "awaiting_adjudication", action: "adjudicate" };
-  if (!latest) return { ...base, outcome: "continue", reason: "no_completed_cycle", action: "dispatch", next_round: 1 };
+  if (!latest) {
+    if (settledSpend >= ceiling) return { ...base, outcome: "capped", reason: "cap_reached_without_completed_cycle", action: "escalate" };
+    const ordinal = settlements.cycles.reduce((last, cycle) => Math.max(last, cycle.cycle), 0);
+    return { ...base, outcome: "continue", reason: "no_completed_cycle", action: "dispatch", next_round: ordinal + 1 };
+  }
   if (isTell(latest)) {
     return !latest.clean
       ? { ...base, outcome: "diverging", reason: "tell_with_gating_findings", action: "escalate" }
       : { ...base, outcome: "diverging", reason: "tell", action: "stop-fix-loop" };
   }
   if (streak >= 2) return { ...base, outcome: "converged", reason: "two_consecutive_clean", action: "settle-without-push" };
-  if (streak === 0 && latest.charged >= ceiling) return { ...base, outcome: "capped", reason: "cap_reached_with_gating_findings", action: "escalate" };
-  if (streak === 0) return { ...base, outcome: "continue", reason: "gating_findings", action: "fix", next_round: latest.cycle + 1 };
-  return { ...base, outcome: "continue", reason: "last_cycle_clean", action: "settle", next_round: latest.cycle + 1 };
+  if (streak === 0 && Math.max(latest.charged, settledSpend) >= ceiling) return { ...base, outcome: "capped", reason: "cap_reached_with_gating_findings", action: "escalate" };
+  const ordinal = settlements.cycles.reduce((last, cycle) => Math.max(last, cycle.cycle), latest.cycle);
+  if (streak === 0) return { ...base, outcome: "continue", reason: "gating_findings", action: "fix", next_round: ordinal + 1 };
+  return { ...base, outcome: "continue", reason: "last_cycle_clean", action: "settle", next_round: ordinal + 1 };
 }
 
 // The one entry point both the CLI and readiness-gate.sh use: load, validate,

@@ -2431,7 +2431,7 @@ export function assertFinderOrdinals(record, envelope, runDir) {
     }
     const ordinal = Math.max(0, ...previous)
     if (cycle.cycle !== ordinal && cycle.cycle !== ordinal + 1 &&
-        !hasSettledCycleGap(spent, cycle.finder, ordinal, cycle.cycle, envelope.produced_at)) {
+        !hasSettledCycleGap(spent, cycle.finder, ordinal, cycle.cycle, envelope.payload?.settled_at)) {
       const prefix = cycle.finder === 'codex-cloud' ? '' : `${cycle.finder} `
       throw new Refusal(`integration-history-incomplete: ${prefix}cycle ${cycle.cycle} follows receipted cycle ${ordinal}; capture and receipt each terminal integrator pass before moving its head. Restore original authenticated evidence through the owner recovery procedure; never fabricate a historical pass or renumber counters.`)
     }
