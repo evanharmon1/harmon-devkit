@@ -884,12 +884,16 @@ console.log(JSON.stringify(await resolveSlateInput({repo:'fleet/home',issues:raw
         plan = self.plan()
         plan['epic_metadata']['owner_type'] = 'personal'
         plan['targets'] = plan['targets'][:1]
-        for variant in ('wrapper_not_executable', 'missing_task', 'missing_wrapper',
-                        'scan_not_executable', 'claude_scan', 'source_scan',
-                        'relative_checkout', 'missing_scan', 'Taskfile.yaml', 'taskfile.yml',
-                        'taskfile.yaml', 'no_taskfile', 'non_mapping_tasks'):
+        variants = ('wrapper_not_executable', 'missing_task', 'missing_wrapper',
+                    'scan_not_executable', 'claude_scan', 'source_scan',
+                    'relative_checkout', 'missing_scan', 'Taskfile.yaml', 'taskfile.yml',
+                    'taskfile.yaml', 'no_taskfile', 'non_mapping_tasks')
+        for index, variant in enumerate(variants):
             with self.subTest(variant=variant):
-                root = self.root / variant
+                # Distinct numeric prefixes keep filesystem directories unique
+                # on case-insensitive filesystems while the Taskfile filename
+                # variants below still exercise their exact case.
+                root = self.root / f'{index:02d}-{variant}'
                 root.mkdir()
                 name = variant if variant in ('Taskfile.yaml', 'taskfile.yml', 'taskfile.yaml') else 'Taskfile.yml'
                 if variant != 'no_taskfile':
