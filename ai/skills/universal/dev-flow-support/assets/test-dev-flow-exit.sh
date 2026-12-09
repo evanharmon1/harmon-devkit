@@ -1403,6 +1403,8 @@ for (const [cap, rounds] of [[2,[round(1,10,[entry])]], [1,[]]]) {
 assert.equal((await computeIntegrationExit([],4,fixture())).next_round,2);
 assert.equal((await computeIntegrationExit([round(1,10,[entry])],4,fixture(2))).next_round,3);
 assert.equal((await computeIntegrationExit([round(1,10)],4,fixture(2))).next_round,3);
+await assert.rejects(()=>computeIntegrationExit([round(1,10),round(2,40,[{...entry,finding_id:'integration-r2-codex-cloud-1'}])],4),
+  (e)=>e.code==='checkpoint-missing','a completed predecessor still requires the checkpoint');
 await assert.rejects(()=>computeIntegrationExit([],1,fixture(2)), (e)=>e.code==='cycle-over-cap');
 // A different finder's settlement cannot spend or bridge the primary budget.
 assert.equal((await computeIntegrationExit([],1,fixture(1,'other-reviewer'))).action,'dispatch');

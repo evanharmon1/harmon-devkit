@@ -2038,10 +2038,12 @@ function assembleIntegrationCycles(rounds, accounting, settlements) {
       if (roundGating) streak = 0;
       continue;
     }
-    if (cc.cycle >= 2) {
+    // Spent ordinals are not earlier reviews whose remediation a finding can
+    // attack. The schema separately requires checkpoints from integration round 2.
+    if (cc.cycle >= 2 && latest) {
       const missing = entries.find((e) => e.checkpoint === undefined);
       if (missing) {
-        throw integrationIndeterminate(`${missing.finding_id} (cycle ${cc.cycle}) records no checkpoint — integration owes it from cycle 2`, "checkpoint-missing");
+        throw integrationIndeterminate(`${missing.finding_id} (cycle ${cc.cycle}) records no checkpoint after a completed review`, "checkpoint-missing");
       }
     }
     const cycle = {

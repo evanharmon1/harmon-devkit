@@ -1325,14 +1325,15 @@ case "$*" in
   *'pr view 493 --repo example/repo --json baseRefOid --jq .baseRefOid'*)
     printf '%s\n' "${CAPTURE_BASE:?}" ;;
   *'pr view 493 --repo example/repo --json state,isDraft,headRefOid'*)
-    printf '{"state":"OPEN","isDraft":%s,"headRefOid":"%s"}\n' "${CAPTURE_DRAFT:-true}" "${CAPTURE_HEAD:?}" ;;
+    printf '{"state":"%s","isDraft":%s,"headRefOid":"%s"}\n' "${CAPTURE_PR_STATE:-OPEN}" "${CAPTURE_DRAFT:-true}" "${CAPTURE_HEAD:?}" ;;
   *'pr view 493 --repo example/repo --json headRefOid,state'*)
     printf '{"state":"OPEN","headRefOid":"%s"}\n' "${CAPTURE_HEAD:?}" ;;
   *'contents/agent-registry.json?ref='*)
     if [ "${CAPTURE_CUSTOM:-}" = 1 ] && [ "${CAPTURE_CODEX_SETTLEMENT:-}" != 1 ]; then cat "$(dirname "$0")/custom-registry.b64"; else cat "$(dirname "$0")/registry.b64"; fi ;;
   *'repos/example/repo/issues/comments/902'*)
     jq -n --arg head "${CAPTURE_HEAD:?}" --argjson actor "${CAPTURE_CUSTOM_ACTOR:-175728472}" --arg suffix "${CAPTURE_CUSTOM_SUFFIX:-}" \
-      '{id:902,body:("**P2** custom finding" + $suffix + "\n\n**Reviewed commit:** `" + $head + "`"),issue_url:"https://api.github.com/repos/example/repo/issues/493",created_at:"2026-10-01T00:22:00Z",updated_at:"2026-10-01T00:22:00Z",user:{id:$actor,login:(if $actor == 199175422 then "chatgpt-codex-connector[bot]" else "Copilot" end),type:"Bot"}}' ;;
+      --arg at "${CAPTURE_CUSTOM_AT:-2026-10-01T00:22:00Z}" \
+      '{id:902,body:("**P2** custom finding" + $suffix + "\n\n**Reviewed commit:** `" + $head + "`"),issue_url:"https://api.github.com/repos/example/repo/issues/493",created_at:$at,updated_at:$at,user:{id:$actor,login:(if $actor == 199175422 then "chatgpt-codex-connector[bot]" else "Copilot" end),type:"Bot"}}' ;;
   *'repos/example/repo/issues/comments/200'*)
     printf '%s\n' '{"id":200,"body":"@codex review","issue_url":"https://api.github.com/repos/example/repo/issues/493","created_at":"2026-10-01T00:07:00Z","user":{"id":37220977,"login":"fixture-owner","type":"User"}}' ;;
   *'repos/example/repo/issues/comments/201'*)
@@ -2204,7 +2205,10 @@ spent_checker() {
     (cd "$repo" && PATH="$capture_bin:$PATH" CAPTURE_NOW="${CAPTURE_NOW:-2026-10-01T00:20:00Z}" \
         CAPTURE_HEAD="$integration_head" CAPTURE_BASE="$capture_base" bash "$recovery_checker" "$@")
 }
-for spent_attempt in 1 2; do
+for spent_case in 1:clean 2:clean 1:findings; do
+    spent_attempt="${spent_case%%:*}"
+    spent_finding=0
+    [ "${spent_case#*:}" != findings ] || spent_finding=1
     cp "$tmp/rem-reserved.json" "$rem_dir/run.json"
     cp "$tmp/rem-reserve-state.json" "$rem_state"
     rm -f "${rem_state%.json}.spend.json"
@@ -2247,6 +2251,14 @@ for spent_attempt in 1 2; do
     cp "$tmp/spent-live.json" "$rem_state"
     CAPTURE_DRAFT=false expect_refused 'settlement requires the moved PR to remain draft' 'requires an open draft' \
         rem_write integration-review-capture --state "$rem_state" --authority-kind settle --at 2026-10-01T00:20:30Z
+    integration_head="$spent_old_head"
+    expect_refused 'settlement refuses a PR still on the reserved head' 'requires an open draft whose head moved' \
+        rem_write integration-review-capture --state "$rem_state" --authority-kind settle --at 2026-10-01T00:20:30Z
+    integration_head="$spent_new_head"
+    for spent_pr_state in CLOSED MERGED; do
+        CAPTURE_PR_STATE="$spent_pr_state" expect_refused "settlement refuses a $spent_pr_state PR" 'requires an open draft' \
+            rem_write integration-review-capture --state "$rem_state" --authority-kind settle --at 2026-10-01T00:20:30Z
+    done
     # Historical entries with the same head but another attempt or clock do
     # not belong to this settlement; owner capture retains only its exact one.
     jq '.spent_reservations += [.spent_reservations[0] | .attempt=(3-.attempt),.reserved_at="2026-10-01T00:00:01Z"]' \
@@ -2262,10 +2274,10 @@ for spent_attempt in 1 2; do
     git -C "$repo" add settled-remediation.txt
     git -C "$repo" -c user.name=t -c user.email=t@t commit -q -m 'settlement remediation fixture'
     integration_head="$(git -C "$repo" rev-parse HEAD)"
-    git -C "$repo" push -q "$spent_remote" "HEAD:refs/heads/attempt-$spent_attempt"
+    git -C "$repo" push -q "$spent_remote" "HEAD:refs/heads/attempt-$spent_attempt-$spent_finding"
     rem_write transition --stage integration --exit recovered --at 2026-10-01T00:22:00Z \
         --remediation-head "$integration_head" --remediation-findings '' >/dev/null
-    [ "$(git --git-dir="$spent_remote" rev-parse "refs/heads/attempt-$spent_attempt")" = "$integration_head" ] || fail 'fixture push head differs'
+    [ "$(git --git-dir="$spent_remote" rev-parse "refs/heads/attempt-$spent_attempt-$spent_finding")" = "$integration_head" ] || fail 'fixture push head differs'
     jq -e --arg head "$integration_head" '.stage_transitions[-1].remediation.head==$head' "$rem_dir/run.json" >/dev/null ||
         fail 'remediation push was not durably recorded'
     CAPTURE_NOW=2026-10-01T00:23:00Z spent_checker reserve --state "$rem_state" --repo example/repo --pr 493 \
@@ -2276,7 +2288,8 @@ for spent_attempt in 1 2; do
     expect_refused "spent attempt $spent_attempt cannot pay retained replacement" "integration-receipt-required" rem_transition
     jq '.phase="attached" | .trigger_comment_id="202"' "$rem_state" >"$rem_state.next"
     mv "$rem_state.next" "$rem_state"
-    CAPTURE_CLEAN=1 CAPTURE_REACTION_AT=2026-10-01T00:25:00Z \
+    CAPTURE_CLEAN=1 CAPTURE_REACTION_AT=2026-10-01T00:25:00Z CAPTURE_CUSTOM="$spent_finding" \
+        CAPTURE_CODEX_SETTLEMENT=1 CAPTURE_CUSTOM_ACTOR=199175422 CAPTURE_CUSTOM_AT=2026-10-01T00:25:00Z \
         rem_write integration-review-capture --state "$rem_state" --authority-kind attach --at 2026-10-01T00:25:30Z >/dev/null
     spent_attach="$(jq -r '.interventions[-1].note' "$rem_dir/run.json" | sed -E 's/.*sha256=([0-9a-f]{64}).*/\1/')"
     jq '.snapshot' "$rem_dir/rulings/$spent_attach" >"$rem_state"
@@ -2284,28 +2297,48 @@ for spent_attempt in 1 2; do
       .payload.settled_at=.produced_at | .payload.integration_round=1 |
       .payload.codex_cycle={head:$head,cycle:2,charged:2,exempt:0,attempt:1,trigger_comment_id:"202",exit_code:0,
         accepted:{surface:"reaction",id:"901",reviewed_commit:$head}}' "$integration_pass" >"$tmp/spent-replacement-pass.json"
-    CAPTURE_CLEAN=1 CAPTURE_REACTION_AT=2026-10-01T00:25:00Z \
+    if [ "$spent_finding" -eq 1 ]; then
+        spent_check_exit=0
+        spent_checked="$(CAPTURE_CLEAN=1 CAPTURE_CUSTOM=1 CAPTURE_CODEX_SETTLEMENT=1 CAPTURE_CUSTOM_ACTOR=199175422 \
+            CAPTURE_CUSTOM_AT=2026-10-01T00:25:00Z spent_checker check --state "$rem_state" --run-id run-remediation --repo-dir "$repo" --read-only)" || spent_check_exit=$?
+        [ "$spent_check_exit" -eq 10 ] || fail "replacement did not carry findings: $spent_checked"
+        jq --arg head "$integration_head" --argjson checked "$spent_checked" '.payload.verdict="findings" |
+          .payload.codex_cycle.exit_code=10 | .payload.codex_cycle.accepted=$checked.accepted |
+          .payload.findings=[{id:"integration-r1-codex-cloud-1",source_id:"902",body:("**P2** custom finding\n\n**Reviewed commit:** `"+$head+"`")}] |
+          del(.payload.applied_dispositions)' "$tmp/spent-replacement-pass.json" >"$tmp/spent-findings-pass.json"
+        mv "$tmp/spent-findings-pass.json" "$tmp/spent-replacement-pass.json"
+    fi
+    CAPTURE_CLEAN=1 CAPTURE_REACTION_AT=2026-10-01T00:25:00Z CAPTURE_CUSTOM="$spent_finding" \
+        CAPTURE_CODEX_SETTLEMENT=1 CAPTURE_CUSTOM_ACTOR=199175422 CAPTURE_CUSTOM_AT=2026-10-01T00:25:00Z \
         rem_write receipt --pass "$tmp/spent-replacement-pass.json" --codex-state "$rem_state" --codex-repo-dir "$repo" >/dev/null
     jq -n --arg head "$integration_head" '{schema:2,run_id:"run-remediation",stage:"integration",round:1,reviewed_head:$head,adjudications:[]}' \
         >"$tmp/spent-replacement-adjudication.json"
+    if [ "$spent_finding" -eq 1 ]; then
+        jq '.adjudications=[{finding_id:"integration-r1-codex-cloud-1",reviewer_priority:null,adjudicated_priority:"P2",disposition:"decline",
+          reason:"fixture finding adjudicated independently",evidence:"exact owner-captured finding retained",override:null}]' \
+            "$tmp/spent-replacement-adjudication.json" >"$tmp/spent-findings-adjudication.json"
+        mv "$tmp/spent-findings-adjudication.json" "$tmp/spent-replacement-adjudication.json"
+    fi
     rem_write adjudicate --file "$tmp/spent-replacement-adjudication.json" >/dev/null
     node --input-type=module -e '
       const { integrationExitForRunDir } = await import(process.argv[2]);
       const result = await integrationExitForRunDir(process.argv[1], { integrationCap:5 });
-      if (result.rounds_counted !== 1 || result.clean_streak !== 1 || result.cycles[0].cycle !== 2)
+      if (result.rounds_counted !== 1 || result.clean_streak !== 1 || result.cycles[0].cycle !== 2 || result.action !== "settle")
         throw new Error(JSON.stringify(result));
     ' "$rem_dir" "$asset_dir/dev-flow-exit.mjs" || fail 'settlement counted as a completed or clean review'
-    MIXED_REAL_CHECKER="$recovery_checker" MIXED_CHECKER_PATH="$capture_bin:$PATH" \
-        CAPTURE_HEAD="$integration_head" CAPTURE_BASE="$capture_base" CAPTURE_CLEAN=1 \
-        CAPTURE_REACTION_AT=2026-10-01T00:25:00Z \
-        bash "$source_root/scripts/test-integrate-readiness.sh" --checker-history-record "$rem_dir" "$rem_state" "$repo" \
-        >"$tmp/spent-readiness-$spent_attempt.log" 2>&1 || fail "settled attempt $spent_attempt handoff: $(cat "$tmp/spent-readiness-$spent_attempt.log")"
+    if [ "$spent_finding" -eq 0 ]; then
+        MIXED_REAL_CHECKER="$recovery_checker" MIXED_CHECKER_PATH="$capture_bin:$PATH" \
+            CAPTURE_HEAD="$integration_head" CAPTURE_BASE="$capture_base" CAPTURE_CLEAN=1 \
+            CAPTURE_REACTION_AT=2026-10-01T00:25:00Z \
+            bash "$source_root/scripts/test-integrate-readiness.sh" --checker-history-record "$rem_dir" "$rem_state" "$repo" \
+            >"$tmp/spent-readiness-$spent_attempt.log" 2>&1 || fail "settled attempt $spent_attempt handoff: $(cat "$tmp/spent-readiness-$spent_attempt.log")"
+    fi
     git -C "$repo" update-ref "refs/heads/$integration_branch" "$spent_old_head" "$integration_head"
     git -C "$repo" reset -q "$spent_old_head" -- settled-remediation.txt
     rm -f "$repo/settled-remediation.txt"
     integration_head="$spent_old_head"
     rm -f "$rem_dir/passes/integration-r1-integrator.json" "$rem_dir/adjudications/integration-r1.json"
-    pass "settled attempt $spent_attempt retains spend and reaches replacement receipt and handoff"
+    pass "settled attempt $spent_case retains spend and reaches replacement receipt and normal exit"
 done
 cp "$tmp/rem-reserved.json" "$rem_dir/run.json"
 cp "$tmp/rem-reserve-state.json" "$rem_state"
