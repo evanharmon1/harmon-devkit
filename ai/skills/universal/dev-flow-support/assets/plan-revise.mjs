@@ -36,6 +36,10 @@
 // Done/release input: {releases?: [{lane, paths}], addition?: ADDITION, waves?: [...]}.
 // A newly introduced receiver uses addition; existing receivers gain dated expansions.
 // Optional waves are the operator's complete placement decision; no wave is guessed.
+// A plan without waves refuses wave-release and every wave placement; done and
+// base-move then have no waves to renumber. Batches and each lane's base (the
+// default branch or a batch the plan declares) are checked at publication by
+// `validate-result-schemas.mjs plan`, so every command refuses an undeclared base.
 //   plan-revise.mjs base-move --slate ID --session ID --new-base SHA --reason TEXT
 //                             [--repo owner/name] [--repo-root PATH] [--input VERIFICATIONS]
 //                             [--done N]... [--reverified N]... [--at TS] [--milestone N] [--issues N,N,...]
@@ -737,17 +741,19 @@ export function reviseForBaseMove(previous, { newBase, done, changed, reverified
   for (const issue of plan.issues) if (doneSet.has(issue.number)) issue.verdict = 'done'
   if (plan.retained_lanes) plan.retained_lanes = plan.retained_lanes.filter((entry) => !doneSet.has(entry.lane.issue))
   const renumber = new Map()
-  plan.waves = plan.waves
-    .map((wave) => ({ ...wave, issues: wave.issues.filter((number) => !doneSet.has(number)) }))
-    .filter((wave) => wave.issues.length > 0)
-    .sort((a, b) => a.number - b.number)
-    .map((wave, index) => {
-      renumber.set(wave.number, index + 1)
-      return { ...wave, number: index + 1 }
-    })
+  if (plan.waves !== undefined) {
+    plan.waves = plan.waves
+      .map((wave) => ({ ...wave, issues: wave.issues.filter((number) => !doneSet.has(number)) }))
+      .filter((wave) => wave.issues.length > 0)
+      .sort((a, b) => a.number - b.number)
+      .map((wave, index) => {
+        renumber.set(wave.number, index + 1)
+        return { ...wave, number: index + 1 }
+      })
+  }
   plan.lanes = plan.lanes
     .filter((lane) => !doneSet.has(lane.issue))
-    .map((lane) => ({ ...lane, wave: renumber.get(lane.wave) ?? lane.wave }))
+    .map((lane) => (plan.waves === undefined ? lane : { ...lane, wave: renumber.get(lane.wave) ?? lane.wave }))
   if (plan.lane_profiles !== undefined) {
     const lanes = new Set(plan.lanes.map((lane) => lane.lane))
     plan.lane_profiles = plan.lane_profiles.filter((entry) => lanes.has(entry.lane))
@@ -951,7 +957,9 @@ function appendIssue(plan, input, policyFile) {
   plan.issues.push(structuredClone(input.issue))
   plan.lanes.push(structuredClone(input.lane))
   plan.lane_profiles.push(structuredClone(input.profile))
-  if (!input.waves) {
+  if (plan.waves === undefined) {
+    if (input.lane.wave !== undefined || input.waves !== undefined) throw new Refusal(noWaves('an addition cannot be placed in a wave'))
+  } else if (!input.waves) {
     const wave = plan.waves.find((entry) => entry.number === input.lane.wave)
     if (wave) wave.issues.push(input.issue.number)
     else plan.waves.push({ number: input.lane.wave, issues: [input.issue.number] })
@@ -959,8 +967,15 @@ function appendIssue(plan, input, policyFile) {
   return input.waves
 }
 
+// A plan without waves dispatches from the ready set (blocked_by and
+// candidate_files). Commands that need waves refuse it rather than guess one.
+function noWaves(what) {
+  return `this plan declares no waves; ${what}`
+}
+
 function placeWaves(plan, waves) {
   if (waves === undefined) return
+  if (plan.waves === undefined) throw new Refusal(noWaves('wave placement needs a waved plan'))
   if (!Array.isArray(waves)) throw new Refusal('waves must be an array')
   const placed = structuredClone(waves)
   // Refuse placement changes to released work; retirement already carries surviving memberships.
@@ -1014,13 +1029,15 @@ function retireIssue(plan, number, verdict = 'done') {
   plan.lanes = plan.lanes.filter((lane) => lane.issue !== number)
   if (plan.lane_profiles) plan.lane_profiles = plan.lane_profiles.filter((entry) => !lanes.has(entry.lane))
   if (verdict === 'done') {
-    const remap = new Map()
-    plan.waves = plan.waves.map((wave) => ({ ...wave, issues: wave.issues.filter((n) => n !== number) }))
-      .filter((wave) => wave.issues.length).sort((a, b) => a.number - b.number).map((wave, index) => {
-        remap.set(wave.number, index + 1)
-        return { ...wave, number: index + 1 }
-      })
-    for (const lane of plan.lanes) lane.wave = remap.get(lane.wave)
+    if (plan.waves !== undefined) {
+      const remap = new Map()
+      plan.waves = plan.waves.map((wave) => ({ ...wave, issues: wave.issues.filter((n) => n !== number) }))
+        .filter((wave) => wave.issues.length).sort((a, b) => a.number - b.number).map((wave, index) => {
+          remap.set(wave.number, index + 1)
+          return { ...wave, number: index + 1 }
+        })
+      for (const lane of plan.lanes) lane.wave = remap.get(lane.wave)
+    }
     plan.overlaps = plan.overlaps.filter((entry) => entry.issue_a !== number && entry.issue_b !== number)
     if (plan.merge_queue !== undefined) plan.merge_queue = plan.merge_queue.filter((entry) => entry.issue !== number)
   }
@@ -1079,6 +1096,7 @@ function expandLane(plan, laneName, paths, at, reason, { source, fresh = false }
 // labels alone are never input to this writer. Live dispatch ceilings are
 // checked at dispatch (#1704), not when recording this eligibility decision.
 function releaseWave(plan, number) {
+  if (plan.waves === undefined) throw new Refusal(noWaves('there is no wave to release'))
   const wave = plan.waves.find((entry) => entry.number === number)
   if (!wave) throw new Refusal(`unknown wave ${number}`)
   if (number === 1 || wave.released) throw new Refusal(`wave ${number} is already released`)

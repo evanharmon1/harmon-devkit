@@ -152,7 +152,7 @@
 // file, a paired flag given alone, or a --receipt-required flag missing)
 // exits 2.
 import { pathMatches } from './lib/fence-match.mjs'
-import { planGraph, itemRepository, repository } from './run-record.mjs'
+import { planGraph, issueKey, itemRepository, repository } from './run-record.mjs'
 import { validateCapAuthorizations } from './lib/cap-authorizations.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -2691,7 +2691,10 @@ function planPredecessors(plan) {
 function checkPlanCoherence(document, errors, previousPlan) {
   const issues = Array.isArray(document.issues) ? document.issues : []
   const overlaps = Array.isArray(document.overlaps) ? document.overlaps : []
-  const waves = Array.isArray(document.waves) ? document.waves : []
+  // A plan without waves dispatches from the ready set (blocked_by and
+  // candidate_files); one with waves keeps the wave rules below.
+  const waved = Array.isArray(document.waves)
+  const waves = waved ? document.waves : []
   const lanes = Array.isArray(document.lanes) ? document.lanes : []
 
   for (const number of duplicates(issues.map((issue) => issue.number))) {
@@ -2753,8 +2756,46 @@ function checkPlanCoherence(document, errors, previousPlan) {
       waveByIssue.set(issueNumber, wave.number)
     }
   }
-  for (const issueNumber of expectedIssues) {
+  for (const issueNumber of waved ? expectedIssues : []) {
     if (!waveByIssue.has(issueNumber)) errors.push(`$plan.waves: dispatchable issue ${issueNumber} is not assigned to a wave`)
+  }
+  for (const [index, lane] of [...lanes, ...retained.map((entry) => entry.lane)].entries()) {
+    const field = index < lanes.length ? `lanes[${index}]` : `retained_lanes[${index - lanes.length}].lane`
+    if (waved && lane.wave === undefined) errors.push(`$plan.${field}.wave: required when the plan declares waves`)
+    if (!waved && lane.wave !== undefined) errors.push(`$plan.${field}.wave: the plan declares no waves`)
+  }
+
+  // Batches: each (repository, branch) once; members are known issues of the
+  // batch's repository, and an issue belongs to at most one open batch.
+  const batches = Array.isArray(document.batches) ? document.batches : []
+  const batchKey = (repo, branch) => `${repo ?? ''}:${branch}`
+  const batchByKey = new Map()
+  const openBatchByIssue = new Map()
+  for (const [index, batch] of batches.entries()) {
+    const repo = itemRepository(document, batch)
+    const key = batchKey(repo, batch.branch)
+    if (batchByKey.has(key)) errors.push(`$plan.batches[${index}].branch: duplicate batch ${JSON.stringify(batch.branch)}`)
+    batchByKey.set(key, batch)
+    for (const number of duplicates(batch.issues || [])) errors.push(`$plan.batches[${index}].issues: duplicate issue ${number}`)
+    for (const number of new Set(batch.issues || [])) {
+      const member = issueKey(document, number, batch.repo)
+      if (!issueByNumber.has(member)) errors.push(`$plan.batches[${index}].issues: unknown issue ${number} in the batch's repository`)
+      if (batch.state === 'retired') continue
+      const other = openBatchByIssue.get(member)
+      if (other !== undefined) errors.push(`$plan.batches[${index}].issues: issue ${number} is already in open batch ${JSON.stringify(other)}`)
+      else openBatchByIssue.set(member, batch.branch)
+    }
+  }
+  // A lane's base is the default branch or a batch the plan declares; a live
+  // lane may start only from a batch that has not landed or been retired.
+  for (const [index, lane] of [...lanes, ...retained.map((entry) => entry.lane)].entries()) {
+    if (lane.base?.kind !== 'batch') continue
+    const field = index < lanes.length ? `lanes[${index}]` : `retained_lanes[${index - lanes.length}].lane`
+    const batch = batchByKey.get(batchKey(itemRepository(document, lane), lane.base.branch))
+    if (!batch) errors.push(`$plan.${field}.base: batch ${JSON.stringify(lane.base.branch)} is not declared in the lane's repository`)
+    else if (index < lanes.length && !['filling', 'sealed'].includes(batch.state)) {
+      errors.push(`$plan.${field}.base: live lane cannot start from ${batch.state} batch ${JSON.stringify(lane.base.branch)}`)
+    }
   }
 
   // Preference order may advance on handoff; code dependencies still need
@@ -2804,7 +2845,7 @@ function checkPlanCoherence(document, errors, previousPlan) {
     if (laneByIssue.has(lane.issue)) errors.push(`$plan.lanes: issue ${lane.issue} has more than one lane`)
     laneByIssue.set(lane.issue, lane)
     const plannedWave = waveByIssue.get(lane.issue)
-    if (plannedWave !== undefined && lane.wave !== plannedWave) {
+    if (plannedWave !== undefined && lane.wave !== undefined && lane.wave !== plannedWave) {
       errors.push(`$plan.lanes[${index}].wave: ${lane.wave} does not match issue ${lane.issue}'s wave ${plannedWave}`)
     }
   }
@@ -2992,14 +3033,17 @@ function checkPlanCoherence(document, errors, previousPlan) {
       ],
     ]),
   )
+  // Waved plans own literal fence paths per wave; a wave-less plan has every
+  // live lane of a repository in flight together.
   const literalFenceOwnersByWave = new Map()
   for (const lane of lanes) {
-    const literalFenceOwner = literalFenceOwnersByWave.get(`${itemRepository(document, lane) ?? ""}:${lane.wave}`) || new Map()
-    literalFenceOwnersByWave.set(`${itemRepository(document, lane) ?? ""}:${lane.wave}`, literalFenceOwner)
+    const scope = waved ? lane.wave : 'live'
+    const literalFenceOwner = literalFenceOwnersByWave.get(`${itemRepository(document, lane) ?? ""}:${scope}`) || new Map()
+    literalFenceOwnersByWave.set(`${itemRepository(document, lane) ?? ""}:${scope}`, literalFenceOwner)
     for (const path of effectiveFenceByLane.get(lane.lane) || []) {
       const owner = literalFenceOwner.get(path)
       if (owner) {
-        errors.push(`$plan.lanes: byte-identical effective-fence path ${JSON.stringify(path)} must not belong to lanes ${JSON.stringify(owner)} and ${JSON.stringify(lane.lane)} in wave ${lane.wave}`)
+        errors.push(`$plan.lanes: byte-identical effective-fence path ${JSON.stringify(path)} must not belong to lanes ${JSON.stringify(owner)} and ${JSON.stringify(lane.lane)} ${waved ? `in wave ${lane.wave}` : 'among live lanes'}`)
       } else {
         literalFenceOwner.set(path, lane.lane)
       }
@@ -3015,7 +3059,7 @@ function checkDispatchPlan(document, errors) {
   for (const revision of wireRevisions) {
     const plan = revision.plan
     try {
-      const qualified = [...(plan.issues ?? []), ...(plan.lanes ?? []), ...(plan.overlaps ?? []), ...(plan.merge_queue ?? [])].some((item) => item.repo !== undefined) ||
+      const qualified = [...(plan.issues ?? []), ...(plan.lanes ?? []), ...(plan.overlaps ?? []), ...(plan.merge_queue ?? []), ...(plan.batches ?? [])].some((item) => item.repo !== undefined) ||
         (plan.waves ?? []).some((wave) => wave.issues.some((id) => typeof id === 'string'))
       if (qualified && plan.repo === undefined) throw new Error('repository-qualified plan requires conductor repo')
       if (plan.repo !== undefined) {
