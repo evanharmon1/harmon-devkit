@@ -1,69 +1,78 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://evanharmon1.github.io/harmon-init/devflow.schema.json",
-  "title": "Harmon Init devflow configuration v2",
-  "description": "Structural contract for schema-version 2 policy files; cross-file references are validated by scripts/test-devflow-config.sh and the policy reader.",
+  "title": "Harmon Init devflow configuration (schema versions 2 and 3)",
+  "description": "Structural contract for policy files. schema_version selects the shape: 2 is validated by $defs.policy_v2 exactly as before v3 existed, 3 by $defs.policy_v3. Cross-file references are validated by the policy reader.",
   "type": "object",
-  "additionalProperties": false,
-  "required": [
-    "schema_version",
-    "default_rigor",
-    "default_strategy",
-    "rigor_order",
-    "tier_order",
-    "rigor",
-    "rounds",
-    "breadth",
-    "gates",
-    "convergence",
-    "role",
-    "stage",
-    "strategy"
-  ],
-  "properties": {
-    "schema_version": { "const": 2 },
-    "default_rigor": { "type": "string" },
-    "default_strategy": { "type": "string" },
-    "rigor_order": { "$ref": "#/$defs/strings" },
-    "tier_order": { "$ref": "#/$defs/strings" },
-    "rigor": { "$ref": "#/$defs/rigor_profiles" },
-    "rounds": { "$ref": "#/$defs/round_profiles" },
-    "breadth": { "$ref": "#/$defs/breadth_profiles" },
-    "run": { "$ref": "#/$defs/run_profiles" },
-    "review_guidelines": { "$ref": "#/$defs/review_guidelines" },
-    "spend": { "$ref": "#/$defs/spend_profiles" },
-    "tier": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["matrix"],
-      "properties": { "matrix": { "$ref": "#/$defs/tier_matrix" } }
-    },
-    "gates": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["round_code", "round_docs", "secret_scan", "pre_pr", "docs_only_paths"],
-      "properties": {
-        "round_code": { "type": "string" },
-        "round_docs": { "type": "string" },
-        "secret_scan": { "type": "string" },
-        "pre_pr": { "type": "string" },
-        "docs_only_paths": { "$ref": "#/$defs/strings" }
-      }
-    },
-    "convergence": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["converged", "diverging"],
-      "properties": {
-        "converged": { "$ref": "#/$defs/convergence_expression" },
-        "diverging": { "$ref": "#/$defs/convergence_expression" }
-      }
-    },
-    "role": { "$ref": "#/$defs/role_profiles" },
-    "stage": { "$ref": "#/$defs/stage_profiles" },
-    "strategy": { "$ref": "#/$defs/strategy_profiles" }
-  },
+  "required": ["schema_version"],
+  "properties": { "schema_version": { "enum": [2, 3] } },
+  "if": { "required": ["schema_version"], "properties": { "schema_version": { "const": 3 } } },
+  "then": { "$ref": "#/$defs/policy_v3" },
+  "else": { "$ref": "#/$defs/policy_v2" },
   "$defs": {
+    "policy_v2": {
+      "description": "Structural contract for schema-version 2 policy files; cross-file references are validated by scripts/test-devflow-config.sh and the policy reader.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "default_rigor",
+        "default_strategy",
+        "rigor_order",
+        "tier_order",
+        "rigor",
+        "rounds",
+        "breadth",
+        "gates",
+        "convergence",
+        "role",
+        "stage",
+        "strategy"
+      ],
+      "properties": {
+        "schema_version": { "const": 2 },
+        "default_rigor": { "type": "string" },
+        "default_strategy": { "type": "string" },
+        "rigor_order": { "$ref": "#/$defs/strings" },
+        "tier_order": { "$ref": "#/$defs/strings" },
+        "rigor": { "$ref": "#/$defs/rigor_profiles" },
+        "rounds": { "$ref": "#/$defs/round_profiles" },
+        "breadth": { "$ref": "#/$defs/breadth_profiles" },
+        "run": { "$ref": "#/$defs/run_profiles" },
+        "review_guidelines": { "$ref": "#/$defs/review_guidelines" },
+        "spend": { "$ref": "#/$defs/spend_profiles" },
+        "tier": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["matrix"],
+          "properties": { "matrix": { "$ref": "#/$defs/tier_matrix" } }
+        },
+        "gates": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["round_code", "round_docs", "secret_scan", "pre_pr", "docs_only_paths"],
+          "properties": {
+            "round_code": { "type": "string" },
+            "round_docs": { "type": "string" },
+            "secret_scan": { "type": "string" },
+            "pre_pr": { "type": "string" },
+            "docs_only_paths": { "$ref": "#/$defs/strings" }
+          }
+        },
+        "convergence": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["converged", "diverging"],
+          "properties": {
+            "converged": { "$ref": "#/$defs/convergence_expression" },
+            "diverging": { "$ref": "#/$defs/convergence_expression" }
+          }
+        },
+        "role": { "$ref": "#/$defs/role_profiles" },
+        "stage": { "$ref": "#/$defs/stage_profiles" },
+        "strategy": { "$ref": "#/$defs/strategy_profiles" }
+      }
+    },
     "review_guidelines": {
       "description": "Where the repository's reviewer instructions live (harmon-init#1530; the interface shared with harmon-devkit#1289). file is a repo-relative POSIX path (no leading / or -, no .. segment, no backslash or NUL, at most 255 bytes); text is the inline alternative (at most 16 KiB) and the two are mutually exclusive; each *_focus string (at most 2 KiB) is appended to the matching local pass only when the CLI gives no focus text. Readers never open the file: codex-review.sh reads it from the review's base revision.",
       "type": "object",
@@ -609,6 +618,317 @@
       "properties": {
         "converged": { "$ref": "#/$defs/convergence_expression" },
         "diverging": { "$ref": "#/$defs/convergence_expression" }
+      }
+    },
+    "positive_integer": { "type": "integer", "minimum": 1 },
+    "risk": { "enum": ["trivial", "low", "medium", "high", "critical"] },
+    "checker_tier": {
+      "description": "A tier name, or an offset from the resolved implementer tier (spec: Tier resolution, Checkers). The reader clamps the result to [tiers].checker_min..top of tier_order.",
+      "anyOf": [
+        { "$ref": "#/$defs/tier" },
+        { "enum": ["implementer", "implementer+1", "implementer+2"] }
+      ]
+    },
+    "policy_v3": {
+      "description": "Schema-version 3 policy (specs/dev-flow-v3.md, section 'File shape (schema v3)'). Closed: every v2 construct that section's 'What moves from schema v2' table moves or renames ([run.*], [stage.integration], flat [gates] keys, [rigor.*].orchestrator_tier and implementer_tier, [rounds.*].remediation, [breadth.*].max_in_flight) has no place here, so a file mixing v2 and v3 tables is rejected. Every key the spec's sketch shows for a new or reshaped table is required; tables the sketch does not reshape keep their v2 definition. Cross-table references (a rigor level naming a [rounds.*], [breadth.*] or [gates.<name>] table, the secret-scan gate a [gates.<name>].every_push names) are the policy reader's to validate.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "default_rigor",
+        "default_strategy",
+        "rigor_order",
+        "tier_order",
+        "orchestration",
+        "batch",
+        "rigor",
+        "rounds",
+        "breadth",
+        "tiers",
+        "gates",
+        "convergence",
+        "role",
+        "stage",
+        "strategy",
+        "findings"
+      ],
+      "properties": {
+        "schema_version": { "const": 3 },
+        "default_rigor": { "type": "string" },
+        "default_strategy": { "type": "string" },
+        "rigor_order": { "$ref": "#/$defs/strings" },
+        "tier_order": { "$ref": "#/$defs/strings" },
+        "orchestration": { "$ref": "#/$defs/orchestration" },
+        "batch": { "$ref": "#/$defs/batch" },
+        "profile": { "$ref": "#/$defs/profiles_v3" },
+        "rigor": { "$ref": "#/$defs/rigor_v3" },
+        "rounds": { "$ref": "#/$defs/round_profiles_v3" },
+        "breadth": { "$ref": "#/$defs/breadth_v3" },
+        "tiers": { "$ref": "#/$defs/tiers" },
+        "review_guidelines": { "$ref": "#/$defs/review_guidelines" },
+        "spend": { "$ref": "#/$defs/spend_profiles" },
+        "tier": { "$ref": "#/$defs/policy_v2/properties/tier" },
+        "gates": { "$ref": "#/$defs/gates_v3" },
+        "convergence": { "$ref": "#/$defs/policy_v2/properties/convergence" },
+        "role": { "$ref": "#/$defs/role_profiles" },
+        "stage": { "$ref": "#/$defs/stage_profiles_v3" },
+        "strategy": { "$ref": "#/$defs/strategy_profiles" },
+        "findings": { "$ref": "#/$defs/findings" }
+      }
+    },
+    "lanes": { "oneOf": [{ "const": "auto" }, { "$ref": "#/$defs/positive_integer" }] },
+    "orchestration": {
+      "description": "One orchestrator session: its tier and lane counts (replaces [rigor.*].orchestrator_tier and the lane concurrency v2 read from [breadth.*]).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tier", "lanes", "max_lanes", "max_in_flight", "max_filling_batches"],
+      "properties": {
+        "tier": { "$ref": "#/$defs/tier" },
+        "lanes": { "$ref": "#/$defs/lanes" },
+        "max_lanes": { "$ref": "#/$defs/positive_integer" },
+        "max_in_flight": { "$ref": "#/$defs/positive_integer" },
+        "max_filling_batches": { "$ref": "#/$defs/positive_integer" }
+      }
+    },
+    "batch": {
+      "description": "Batch landing limits (spec: Landing, Limits and sealing).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "target_issues",
+        "target_hours",
+        "max_issues",
+        "max_hours",
+        "max_fix_prs",
+        "alone_at_risk",
+        "single_issue",
+        "tip_ci"
+      ],
+      "properties": {
+        "target_issues": { "$ref": "#/$defs/positive_integer" },
+        "target_hours": { "$ref": "#/$defs/positive_integer" },
+        "max_issues": { "$ref": "#/$defs/positive_integer" },
+        "max_hours": { "$ref": "#/$defs/positive_integer" },
+        "max_fix_prs": { "type": "integer", "minimum": 0 },
+        "alone_at_risk": { "$ref": "#/$defs/risk" },
+        "single_issue": { "type": "string", "minLength": 1 },
+        "tip_ci": { "enum": ["none", "build", "full"] }
+      }
+    },
+    "profile_v3": {
+      "description": "A named bundle of orchestration settings; replaces v2 [run.*]. Carries the [run.*] keys (gates now names a [gates.<name>] table) plus the [orchestration] keys.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["rigor", "breadth", "strategy"],
+      "properties": {
+        "rigor": { "type": "string", "minLength": 1 },
+        "breadth": { "type": "string", "minLength": 1 },
+        "strategy": { "type": "string", "minLength": 1 },
+        "gates": { "type": "string", "minLength": 1 },
+        "tier": { "$ref": "#/$defs/tier" },
+        "lanes": { "$ref": "#/$defs/lanes" },
+        "max_lanes": { "$ref": "#/$defs/positive_integer" },
+        "max_in_flight": { "$ref": "#/$defs/positive_integer" },
+        "max_filling_batches": { "$ref": "#/$defs/positive_integer" }
+      }
+    },
+    "profiles_v3": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": { "$ref": "#/$defs/profile_v3" }
+    },
+    "rigor_v3": {
+      "description": "[rigor.by_risk] beside the [rigor.<level>] profiles; a level cannot be named by_risk.",
+      "type": "object",
+      "minProperties": 2,
+      "required": ["by_risk"],
+      "properties": { "by_risk": { "$ref": "#/$defs/rigor_by_risk" } },
+      "additionalProperties": { "$ref": "#/$defs/rigor_profile_v3" }
+    },
+    "rigor_by_risk": {
+      "description": "The rigor level each issue Risk derives (spec: Rigor resolution).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["trivial", "low", "medium", "high", "critical"],
+      "properties": {
+        "trivial": { "type": "string", "minLength": 1 },
+        "low": { "type": "string", "minLength": 1 },
+        "medium": { "type": "string", "minLength": 1 },
+        "high": { "type": "string", "minLength": 1 },
+        "critical": { "type": "string", "minLength": 1 }
+      }
+    },
+    "rigor_profile_v3": {
+      "description": "One lane: how hard the change is checked. Never names the orchestrator or, except through implementer_tier_bump, the implementer.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "rounds",
+        "breadth",
+        "gates",
+        "challenger_tier",
+        "reviewer_tier",
+        "integrator_tier",
+        "effort",
+        "implementer_tier_bump"
+      ],
+      "properties": {
+        "rounds": { "type": "string", "minLength": 1 },
+        "breadth": { "type": "string", "minLength": 1 },
+        "gates": { "type": "string", "minLength": 1 },
+        "spend": { "type": "string", "minLength": 1 },
+        "challenger_tier": { "$ref": "#/$defs/checker_tier" },
+        "reviewer_tier": { "$ref": "#/$defs/checker_tier" },
+        "integrator_tier": { "$ref": "#/$defs/tier" },
+        "effort": { "type": "string", "minLength": 1 },
+        "implementer_tier_bump": { "type": "integer", "minimum": 0 },
+        "tier_escalation": { "type": "boolean" },
+        "description": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "convergence": { "$ref": "#/$defs/convergence_override" }
+      }
+    },
+    "round_profile_v3": {
+      "description": "The v2 round profile with remediation renamed fix_pushes; wall_clock_min is one run's limit.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "challenge",
+        "review",
+        "integration",
+        "fix_pushes",
+        "min_rounds",
+        "wall_clock_min"
+      ],
+      "properties": {
+        "challenge": { "type": "integer", "minimum": 0 },
+        "review": { "type": "integer", "minimum": 0 },
+        "integration": { "type": "integer", "minimum": 0 },
+        "fix_pushes": { "type": "integer", "minimum": 0 },
+        "min_rounds": { "type": "integer", "minimum": 0 },
+        "wall_clock_min": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "round_profiles_v3": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": { "$ref": "#/$defs/round_profile_v3" }
+    },
+    "breadth_v3": {
+      "description": "[breadth].on_shortfall beside the [breadth.<level>] profiles (spec: Breadth); a level cannot be named on_shortfall.",
+      "type": "object",
+      "minProperties": 1,
+      "properties": { "on_shortfall": { "enum": ["disclose", "refuse"] } },
+      "additionalProperties": { "$ref": "#/$defs/breadth_profile_v3" }
+    },
+    "breadth_profile_v3": {
+      "description": "How wide one lane's work is: finders per round, and the lane's own sub-agent budget.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["challenge_finders", "review_finders", "max_parallel_agents", "max_agent_runs"],
+      "properties": {
+        "challenge_finders": { "$ref": "#/$defs/positive_integer" },
+        "review_finders": { "$ref": "#/$defs/positive_integer" },
+        "max_parallel_agents": { "$ref": "#/$defs/positive_integer" },
+        "max_agent_runs": { "$ref": "#/$defs/positive_integer" }
+      }
+    },
+    "tiers": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["checker_min"],
+      "properties": { "checker_min": { "$ref": "#/$defs/tier" } }
+    },
+    "gates_v3": {
+      "description": "[gates.cost] and [gates.reuse] beside the named [gates.<name>] cadence tables a rigor level selects. v2's flat keys are not gate tables, so they are rejected.",
+      "type": "object",
+      "minProperties": 2,
+      "required": ["cost"],
+      "properties": {
+        "cost": { "$ref": "#/$defs/gate_costs" },
+        "reuse": { "$ref": "#/$defs/gate_reuse" }
+      },
+      "additionalProperties": { "$ref": "#/$defs/gate_profile" }
+    },
+    "gate_profile": {
+      "description": "One gate cadence (spec: Gate cadence). docs_only_paths carries v2's [gates].docs_only_paths.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "after_implement",
+        "after_fix",
+        "targeted_tests",
+        "fix_proof",
+        "before_pr",
+        "after_pr",
+        "every_push",
+        "docs_only"
+      ],
+      "properties": {
+        "after_implement": { "type": "string", "minLength": 1 },
+        "after_fix": { "type": "string", "minLength": 1 },
+        "targeted_tests": { "type": "boolean" },
+        "fix_proof": { "type": "string", "minLength": 1 },
+        "before_pr": { "$ref": "#/$defs/strings" },
+        "after_pr": { "type": "string", "minLength": 1 },
+        "every_push": { "type": "string", "minLength": 1 },
+        "docs_only": { "type": "string", "minLength": 1 },
+        "docs_only_paths": { "$ref": "#/$defs/strings" }
+      }
+    },
+    "gate_costs": {
+      "description": "Each gate's cost class, keyed by gate name.",
+      "type": "object",
+      "additionalProperties": { "enum": ["light", "medium", "heavy"] }
+    },
+    "gate_reuse": {
+      "description": "Gates a repository opts into tree-keyed reuse; empty by default. The secret scan reads the pushed history and security is never reused (spec: Gate cadence), so neither can be listed.",
+      "type": "object",
+      "properties": { "security": false, "security:secrets": false },
+      "additionalProperties": { "type": "boolean" }
+    },
+    "lane_pr_stage_profile": {
+      "description": "PR-side review of a lane PR; replaces v2 [stage.integration], whose keys it keeps.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["review_trigger", "preview"],
+      "properties": {
+        "finder": { "type": "array", "items": { "$ref": "#/$defs/integration_finder" } },
+        "finders": { "$ref": "#/$defs/strings_allow_empty" },
+        "finder_fallbacks": { "$ref": "#/$defs/strings_allow_empty" },
+        "pool": { "$ref": "#/$defs/strings_allow_empty" },
+        "review_trigger": { "$ref": "#/$defs/review_trigger" },
+        "preview": { "type": "string", "minLength": 1 }
+      }
+    },
+    "batch_pr_stage_profile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["min_other_families", "on_no_other_family", "recommend_ultrareview_at_risk"],
+      "properties": {
+        "min_other_families": { "type": "integer", "minimum": 0 },
+        "on_no_other_family": { "enum": ["disclose", "refuse"] },
+        "recommend_ultrareview_at_risk": { "$ref": "#/$defs/risk" }
+      }
+    },
+    "stage_profiles_v3": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["challenge", "review", "lane_pr", "batch_pr"],
+      "properties": {
+        "implement": { "$ref": "#/$defs/stage_profile" },
+        "challenge": { "$ref": "#/$defs/stage_profile" },
+        "review": { "$ref": "#/$defs/stage_profile" },
+        "lane_pr": { "$ref": "#/$defs/lane_pr_stage_profile" },
+        "batch_pr": { "$ref": "#/$defs/batch_pr_stage_profile" }
+      }
+    },
+    "findings": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["p2", "p3"],
+      "properties": {
+        "p2": { "type": "string", "minLength": 1 },
+        "p3": { "type": "string", "minLength": 1 }
       }
     }
   }

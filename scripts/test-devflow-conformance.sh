@@ -43,6 +43,13 @@
 # pin must make the corpus FAIL, proving the runner actually exercises the
 # tier rungs rather than passing on output it never inspects.
 #
+# After it, devkit's own schema-fixture corpus
+# (ai/schemas/fixtures/devflow-conformance/v3/, harmon-devkit#2260) checks
+# .devflow.schema.json. It holds a valid and an invalid case for each
+# schema v3 table, the v2/v3 mixing rejections, and a v2 regression set,
+# and it has its own stdlib validator. It is not vendored from harmon-init and
+# has no blob pin.
+#
 # Run via `task test:devflow-conformance`. Needs node, python3, and task.
 set -euo pipefail
 
@@ -1017,6 +1024,18 @@ else
     else
         err "the mutant failed, but not on a pin case — inspect: $(head -3 "$scratch/mutant.log")"
     fi
+fi
+
+# harmon-devkit#2260: devkit's own schema-fixture corpus. It checks the schema
+# shapes (v3 tables, v2/v3 mixing, the v2 regression set) against
+# .devflow.schema.json. No reader resolves these files, and the
+# blob-pinned harmon-init inputs above stay untouched.
+echo "==> .devflow.schema.json against the v2 and v3 schema fixtures"
+schema_runner="$fixtures/v3/validate-schema-fixtures.py"
+if python3 "$schema_runner" --repo "$repo_root" >"$scratch/schema-fixtures.log" 2>&1; then
+    echo "  ✓ $(tail -1 "$scratch/schema-fixtures.log")"
+else
+    err "schema fixtures failed: $(grep '^FAIL:' "$scratch/schema-fixtures.log" | head -5)"
 fi
 
 if [ "$fail" -ne 0 ]; then
