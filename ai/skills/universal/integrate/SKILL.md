@@ -2211,7 +2211,10 @@ the document without it.
   cycle. `gating_findings`: fix within the remediation cap, then the next
   cycle.
 - **`capped`** with gating findings is stop condition 2 — escalate, PR stays
-  draft. Indeterminate is never a pass: fix the record or escalate.
+  draft. `capped` / `cap_reached_without_completed_cycle` means spent
+  reservations exhausted the available integration budget before any completed
+  cycle; escalate and keep the PR draft.
+  Indeterminate is never a pass: fix the record or escalate.
 
 **Record every remediation push explicitly** (harmon-devkit#1386). The
 engine classifies a head move from the run record, never from a cycle's

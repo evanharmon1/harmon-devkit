@@ -1917,12 +1917,11 @@ function preCycleDigest(evidence, previous) {
 // a fictional integrator receipt. The writer authenticated the source comment
 // and its reply while recording; this reader proves the retained, chained
 // bytes bind the recorded remediation head and, when Codex is required,
-// the exact head that the first completed cycle subsequently reviewed.
-function validatePreCycleEvidence(preCycles, cycles, requiresCodex, settlements) {
+// the exact head that cycle 1 subsequently reviewed.
+function validatePreCycleEvidence(preCycles, cycles, requiresCodex = true) {
   if (preCycles.length === 0) return;
   const first = cycles.at(0) ?? null;
-  if (requiresCodex && first && first.cycle !== 1 &&
-      !settlements.hasGap(0, first.cycle, new Date(first.settled_at).toISOString())) {
+  if (requiresCodex && first && first.cycle !== 1) {
     throw integrationIndeterminate("pre-cycle remediation evidence exists but no genuine first completed Codex cycle can bind its verified fix", "pre-cycle-missing-cycle");
   }
   let previous = "genesis";
@@ -1966,7 +1965,7 @@ function validatePreCycleEvidence(preCycles, cycles, requiresCodex, settlements)
       throw integrationIndeterminate('pre-cycle admission has no independently retained first review reservation', 'pre-cycle-reservation-missing');
     }
     if (requiresCodex && first && (first.head !== verification.head || !(at < first.settled_at))) {
-      throw integrationIndeterminate(`pre-cycle remediation at stage_transitions[${index}] is not covered by the first completed cycle on its verified fix head`, "pre-cycle-wrong-head");
+      throw integrationIndeterminate(`pre-cycle remediation at stage_transitions[${index}] is not covered by clean cycle 1 on its verified fix head`, "pre-cycle-wrong-head");
     }
   }
 }
@@ -2103,7 +2102,7 @@ async function computeIntegrationExit(rounds, integrationCap, { pushes = [], pre
     Math.max(spent, accounting(cycle).charged), 0);
   const ceiling = authorizedCeiling(run, "integration", integrationCap);
   const { cycles, reviewed, streak, awaiting } = assembleIntegrationCycles(rounds, accounting, settlements);
-  validatePreCycleEvidence(preCycles, cycles, requiresCodex, settlements);
+  validatePreCycleEvidence(preCycles, cycles, requiresCodex);
   // A remediation push is judged only by the rounds that completed before
   // its re-entry and reviewed another head, never by its findings' origin: a
   // finding first adjudicated on the pushed head, or later, never authorizes

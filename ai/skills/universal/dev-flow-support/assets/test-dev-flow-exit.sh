@@ -1349,7 +1349,7 @@ assert.throws(() => integrationCycleAccounting({cycle:3,charged:2}), /counts/);
 console.log("integration authorization accounting OK");
 JS
 
-echo "== settled ordinals retain cost across exit, pushes and pre-cycle evidence =="
+echo "== settled ordinals retain cost across exit and pushes =="
 SETTLEMENT_TMP="$scratch" node --input-type=module <<'JS'
 import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync } from 'node:fs';
@@ -1402,6 +1402,7 @@ for (const [cap, rounds] of [[2,[round(1,10,[entry])]], [1,[]]]) {
 }
 assert.equal((await computeIntegrationExit([],4,fixture())).next_round,2);
 assert.equal((await computeIntegrationExit([round(1,10,[entry])],4,fixture(2))).next_round,3);
+assert.equal((await computeIntegrationExit([round(1,10)],4,fixture(2))).next_round,3);
 await assert.rejects(()=>computeIntegrationExit([],1,fixture(2)), (e)=>e.code==='cycle-over-cap');
 // A different finder's settlement cannot spend or bridge the primary budget.
 assert.equal((await computeIntegrationExit([],1,fixture(1,'other-reviewer'))).action,'dispatch');
@@ -1430,20 +1431,7 @@ for (const changed of [{head:head(8)}, {at:Date.parse(at(21))}]) {
 }
 await assert.rejects(()=>computeIntegrationExit([round(1,10,[entry]),round(3)],5,
   {...fixture(2),pushes:[pushes[0],{...pushes[1],at:Date.parse(at(19))}]}),(e)=>e.code==='remediation-head-unreviewed');
-// S4: authenticated pre-cycle recovery remains bound to its verified fix,
-// while the first completed review may follow exactly paid spent ordinals.
-const canonical = (v) => v===null||typeof v!=='object'?JSON.stringify(v):Array.isArray(v)
-  ?`[${v.map(canonical).join(',')}]`:`{${Object.keys(v).sort().map((k)=>`${JSON.stringify(k)}:${canonical(v[k])}`).join(',')}}`;
-const digest = (v) => createHash('sha256').update(v).digest('hex');
-const evidence = {seq:0,finding_id:'pre-cycle-coderabbit-1',original_priority:'P1',adjudicated_priority:'P1',
-  source:{comment_id:1,author_actor_id:99,created_at:at(1),updated_at:at(1),head:head(8),body_digest:`sha256:${digest('finding')}`},
-  verification:{reply_id:2,author_actor_id:7,created_at:at(2),updated_at:at(2),head:head(2),body_digest:`sha256:${digest('fixed')}`},prev_digest:'genesis'};
-const {seq,...chained} = evidence;
-evidence.digest = digest(canonical(chained));
-const preCycles = [{index:7,head:head(2),at:Date.parse(at(3)),evidence,firstReservation:Date.parse(at(4)),integrationEnteredAt:Date.parse(at(0))}];
-assert.equal((await computeIntegrationExit([round(2)],4,{...fixture(),preCycles})).action,'settle');
-await assert.rejects(()=>computeIntegrationExit([round(3)],4,{...fixture(),preCycles}),(e)=>e.code==='cycle-sequence');
-console.log('settlement gap, cap, remediation and pre-cycle fixtures OK');
+console.log('settlement gap, cap and remediation fixtures OK');
 JS
 
 echo "== conformance fixture corpus (ai/schemas/fixtures/exit/) =="
