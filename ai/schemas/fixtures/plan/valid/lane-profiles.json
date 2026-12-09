@@ -5,7 +5,7 @@
     {
       "seq": 0,
       "prev_digest": "genesis",
-      "digest": "9d8f25bb79e72c9b416df85ce472565bc1776cd3f9fd5364cea394bb928b95ca",
+      "digest": "242c91db7801a068f96eb7cf798b267c9669a944944fa054747c036eca8e18b7",
       "at": "2026-09-13T17:00:00Z",
       "reason": "initial slate plan",
       "plan": {
@@ -195,6 +195,17 @@
               },
               "operator_pins": []
             }
+          }
+        ],
+        "batches": [
+          {
+            "branch": "batch/m7-1",
+            "state": "filling",
+            "start_sha": "3f6e4c13e332fcaec39bc9249335161d2175d4d8",
+            "governing_sha": "3f6e4c13e332fcaec39bc9249335161d2175d4d8",
+            "issues": [
+              935
+            ]
           }
         ]
       }
