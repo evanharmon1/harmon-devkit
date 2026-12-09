@@ -533,6 +533,25 @@ for matt_provenance in "$repo"/ai/skills/matt-pocock/*/UPSTREAM.md; do
         grep -qF 'Imported commit: `6654f6b60cd9d5be8b54c6fafe44346dabeb3b76`' \
         "$matt_provenance"
 done
+# The official Obsidian skills are vendored byte-identical at one pinned
+# upstream commit; every skill must carry the license and matching provenance.
+obsidian_skills=(defuddle json-canvas knap obsidian-bases obsidian-cli
+    obsidian-headless obsidian-markdown)
+expect_ok "the obsidian category vendors exactly the pinned upstream skill set" \
+    test "$(find "$repo/ai/skills/obsidian" -mindepth 1 -maxdepth 1 -type d \
+        -exec basename {} \; | LC_ALL=C sort | tr '\n' ' ')" \
+    = "${obsidian_skills[*]} "
+for obsidian_skill in "${obsidian_skills[@]}"; do
+    obsidian_dir="$repo/ai/skills/obsidian/$obsidian_skill"
+    expect_ok "$obsidian_skill provenance pins the obsidian-skills 1.2.3 import" \
+        grep -qF 'Imported commit: `9c9560a870fd490b0e1a847f2c8401a50e2d931d`' \
+        "$obsidian_dir/UPSTREAM.md"
+    expect_ok "$obsidian_skill provenance records the plugin version" \
+        grep -qF 'Plugin version: `1.2.3`' "$obsidian_dir/UPSTREAM.md"
+    expect_ok "$obsidian_skill carries the upstream MIT license notice" \
+        grep -qF 'Copyright (c) 2026 Steph Ango (@kepano)' \
+        "$obsidian_dir/LICENSE.upstream"
+done
 
 git_commit_all() {
     git -C "$1" add -A
