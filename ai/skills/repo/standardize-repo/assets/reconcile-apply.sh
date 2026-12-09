@@ -187,10 +187,13 @@ def keep_approval(item, previous_approval):
 
 def reconcile(row, checkout, context, approval, gh):
     decision, approved = approval
+    row.pop('reconcile_reason', None)
     try:
         release_checkout(row, checkout, context, gh)
         entries = catalog(checkout)
     except (report.ReportError, OSError, ValueError, KeyError, TypeError) as error:
+        if not row.get('reconcile'):
+            row['reconcile_reason'] = f'pending: {error}'
         for item in row.get('reconcile', []):
             if not item['action'].startswith('applied:'):
                 previous_approval = item['action'].partition('; approval: ')[2]

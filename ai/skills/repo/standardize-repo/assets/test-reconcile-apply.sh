@@ -23,6 +23,10 @@ if ! grep -F 'retains earlier approval evidence when a resumed snapshot changes 
     echo 'fleet-report.md must state approval evidence retention' >&2
     exit 1
 fi
+if ! grep -F 'the fleet summary and repository report render that field.' <<<"$reference_text" >/dev/null; then
+    echo 'fleet-report.md must state where the reconcile reason is rendered' >&2
+    exit 1
+fi
 python3 -B - "$asset_dir" "$@" <<'PY'
 import copy
 import importlib.util
@@ -835,6 +839,32 @@ tasks:
                 self.assertIn(f'failed: {error_class}:', issues['demo/broken#2']['body'])
                 self.assertIn('demo/broken', issues['demo/fleet#1']['body'])
 
+    def test_empty_reconcile_release_failure_is_recorded_and_cleared_on_retry(self):
+        self.data['repositories'] = []
+        self.parent['checkouts'] = {}
+        checkouts = []
+        for mode in ('empty', 'absent'):
+            row, checkout = self.add_repo(mode)
+            if mode == 'empty':
+                row['reconcile'] = []
+            else:
+                del row['reconcile']
+            (checkout/'dirty').touch()
+            checkouts.append(checkout)
+        output = self.run_writer()
+        self.assertEqual(self.events(), [])
+        for row in output['repositories']:
+            self.assertEqual(row['reconcile'], [])
+            self.assertEqual(row['reconcile_reason'], 'pending: default branch checkout is dirty')
+            issue = json.loads((self.root/'issues.json').read_text())[row['repository']+'#2']
+            self.assertIn(row['reconcile_reason'], issue['body'])
+        for checkout in checkouts:
+            (checkout/'dirty').unlink()
+        self.data = output
+        output = self.run_writer()
+        for row in output['repositories']:
+            self.assertNotIn('reconcile_reason', row)
+
     def test_release_proof_refusals_and_other_repositories_progress(self):
         for mode in ('wrong-release', 'dirty', 'stale-default', 'pr-open'):
             with self.subTest(mode=mode):
@@ -850,6 +880,7 @@ tasks:
         output = self.run_writer()
         self.assertEqual(self.events(), ['app audit', 'app apply', 'app audit', 'app audit'])
         for row in output['repositories'][1:]:
+            self.assertNotIn('reconcile_reason', row)
             self.assertTrue(row['reconcile'][0]['action'].startswith('pending:'), row)
 
     def test_additional_release_proofs(self):

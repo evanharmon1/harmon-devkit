@@ -33,6 +33,7 @@ ai/skills/
 ├── infra/       # Terraform / Cloudflare / CI
 ├── matt-pocock/ # attributed third-party skills by Matt Pocock
 ├── mobile/      # Expo / React Native (future)
+├── obsidian/    # official Obsidian skills, vendored unmodified
 └── repo/        # repo standardization / conventions
     └── standardize-repo/SKILL.md
 ```
@@ -146,6 +147,7 @@ nothing is linted or counted twice.
 | `infra` | Terraform, Cloudflare, CI/CD |
 | `matt-pocock` | Opt-in, attributed skills originally written by Matt Pocock |
 | `mobile` | Expo / React Native (reserved for future use) |
+| `obsidian` | Opt-in, official Obsidian skills (vaults, Markdown, Bases, Canvas, CLI, Sync/Publish) |
 | `repo` | Repo standardization and conventions |
 
 Consumers request whole **categories**, so a skill can move between categories
@@ -199,6 +201,24 @@ code review skill that runs correctness, standards, and domain-specific
 reviewer personas in parallel and merges their findings into a structured
 report. It retains `LICENSE.upstream` and `UPSTREAM.md` provenance and ships its
 own supporting runtime scripts under `scripts/`.
+
+The `obsidian` category vendors the official Obsidian agent skills from
+[obsidianmd/obsidian-skills](https://github.com/obsidianmd/obsidian-skills)
+(MIT; formerly `kepano/obsidian-skills`): `defuddle`, `json-canvas`, `knap`,
+`obsidian-bases`, `obsidian-cli`, `obsidian-headless`, and
+`obsidian-markdown`, from the repository's `plugins/obsidian/skills/`
+directory at plugin version `1.2.3`. Unlike the other third-party categories,
+these skills are kept **byte-identical** to upstream, with no attribution
+notice added to `SKILL.md` and no lint reformatting:
+attribution travels in each skill's `LICENSE.upstream` and `UPSTREAM.md`, and
+the category-level `ai/skills/obsidian/.markdownlint.json` turns off the style
+rules upstream's Markdown does not follow, so no lint run or `--fix` rewrites
+it. That file sits above the skill directories, so it is never vendored. `task test:skills` checks every skill's provenance against the
+recorded version and commit. To update the category, copy the upstream
+`plugins/obsidian/skills/<skill>/` directories over the existing ones at the
+new commit, copy `plugins/obsidian/LICENSE` to each `LICENSE.upstream`, and
+bump the plugin version and commit in every `UPSTREAM.md` and in
+`scripts/test-skills.sh`; add or remove skill directories to match upstream.
 
 ## The unique-name rule
 
