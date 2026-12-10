@@ -623,12 +623,19 @@ whatever the mechanism:
   under the existing carry proof. One that needed conflict resolution owes a
   new review.
 
-The mechanism is a rebuild: a fresh batch branch from the current default
-branch with each commit replayed, a new batch PR that supersedes the old one,
-and full CI again. Whether GitHub's update-branch followed by a rebase merge
-also satisfies the properties is the first build item, a spike on a scratch
-repository. If it does, a clean catch-up uses it and a rebuild is kept for
-conflicts.
+A clean catch-up uses GitHub's update-branch, in merge mode, pinned with
+`expected_head_sha`. The spike
+([docs/research/2270-rebase-merge-after-catch-up.md](../docs/research/2270-rebase-merge-after-catch-up.md))
+showed that a rebase merge after such a catch-up lands one commit per lane PR,
+with each title, message and closing keyword intact, drops the catch-up merge
+commit, and passes a linear-history ruleset. The batch lands only when its
+caught-up head reports `rebaseable: true`. Everything else is a rebuild: a
+fresh batch branch from the current default branch with each commit replayed,
+a new batch PR that supersedes the old one, and full CI again. A rebuild is
+required when update-branch refuses the catch-up (a conflict) or the
+caught-up head reports `rebaseable: false`. A conflict is never resolved in a
+merge commit on the batch: GitHub then refuses the rebase merge, while the PR
+still reads as cleanly mergeable.
 
 The same rule covers a batch that started from a sealed batch's tip: when the
 earlier batch lands or is rebuilt, the later one is brought onto the new
@@ -1213,9 +1220,13 @@ ruleset template belong to harmon-init.
 
 ## Open questions
 
-- **Rebase merge after a catch-up.** Whether GitHub's rebase merge keeps one
-  commit per lane PR on a batch that was caught up by a merge commit. The
-  spike answers it.
+- **Rebase merge after a catch-up.** Answered by the spike
+  ([docs/research/2270-rebase-merge-after-catch-up.md](../docs/research/2270-rebase-merge-after-catch-up.md)).
+  Yes for a clean catch-up: after an update-branch merge commit, the rebase
+  merge kept one commit per lane PR, and a linear-history ruleset accepted it.
+  No for a catch-up that resolves a conflict: GitHub refuses that rebase merge.
+  The rule is in § "When the default branch moves": update-branch when it
+  succeeds and the head stays rebaseable, otherwise a rebuild.
 - **omator's `[rigor.by_risk]` map.** The shipped map is accepted as the
   default. omator has run `deep` on almost every issue, so the derived map
   lowers checking for its low-Risk issues unless omator sets its own. The
