@@ -632,14 +632,13 @@ publish_one_skill() {
     rmdir "$_pos_publish"
 }
 
-# apply_sync_journal DEST OLD INCOMING atomically publishes each staged skill,
-# then atomically replaces the provenance stamp last. The original stamp stays
-# live until this final move, so it remains the only authority for removals.
+# apply_sync_journal DEST OLD INCOMING atomically publishes each staged skill
+# and marks the journal ready for finalization. The original stamp stays live
+# until cmd_sync has also de-vendored any companion destinations it authorized.
 apply_sync_journal() {
     _asj_dest="$1" _asj_old="$2" _asj_incoming="$3"
     _asj_path="$(journal_path "$_asj_dest")"
     if [ "${SYNC_JOURNAL_COMPLETE:-0}" -eq 1 ]; then
-        retire_sync_journal "$_asj_dest"
         return 0
     fi
     while IFS= read -r _asj_name; do
@@ -664,7 +663,6 @@ EOF
     done <<EOF
 $_asj_incoming
 EOF
-    _asj_prov="$_asj_dest/.SKILLS_PROVENANCE"
     if [ -e "$_asj_path/PUBLISHED" ] || [ -L "$_asj_path/PUBLISHED" ]; then
         [ -f "$_asj_path/PUBLISHED" ] && [ ! -L "$_asj_path/PUBLISHED" ] &&
             grep -Fqx published "$_asj_path/PUBLISHED" ||
@@ -673,18 +671,33 @@ EOF
     _asj_marker="$(mktemp "$_asj_path/.PUBLISHED.XXXXXX")"
     printf '%s\n' published >"$_asj_marker"
     mv "$_asj_marker" "$_asj_path/PUBLISHED"
-    if [ -f "$_asj_path/old/.SKILLS_PROVENANCE" ]; then
-        [ ! -L "$_asj_prov" ] ||
+}
+
+# finalize_sync_journal DEST — replace provenance only after every deletion
+# authorized by the previous stamp (including optional companion assets) has
+# completed. A journal left at PUBLISHED is safely retryable.
+finalize_sync_journal() {
+    _fsj_dest="$1" _fsj_path="$(journal_path "$1")"
+    if [ "${SYNC_JOURNAL_COMPLETE:-0}" -eq 1 ]; then
+        retire_sync_journal "$_fsj_dest"
+        return 0
+    fi
+    [ -f "$_fsj_path/PUBLISHED" ] && [ ! -L "$_fsj_path/PUBLISHED" ] &&
+        grep -Fqx published "$_fsj_path/PUBLISHED" ||
+        die "interrupted skills sync journal is not ready to finalize — inspect it before retrying"
+    _fsj_prov="$_fsj_dest/.SKILLS_PROVENANCE"
+    if [ -f "$_fsj_path/old/.SKILLS_PROVENANCE" ]; then
+        [ ! -L "$_fsj_prov" ] ||
             die "skills provenance changed while sync was interrupted — inspect it before retrying"
-        cmp -s "$_asj_prov" "$_asj_path/old/.SKILLS_PROVENANCE" ||
+        cmp -s "$_fsj_prov" "$_fsj_path/old/.SKILLS_PROVENANCE" ||
             die "skills provenance changed while sync was interrupted — inspect it before retrying"
-    elif [ -e "$_asj_prov" ] || [ -L "$_asj_prov" ]; then
+    elif [ -e "$_fsj_prov" ] || [ -L "$_fsj_prov" ]; then
         die "skills provenance appeared while sync was interrupted — inspect it before retrying"
     fi
-    _asj_publish="$(mktemp "$_asj_path/.publish-provenance.XXXXXX")"
-    cp "$_asj_path/new/.SKILLS_PROVENANCE" "$_asj_publish"
-    mv "$_asj_publish" "$_asj_prov"
-    retire_sync_journal "$_asj_dest"
+    _fsj_publish="$(mktemp "$_fsj_path/.publish-provenance.XXXXXX")"
+    cp "$_fsj_path/new/.SKILLS_PROVENANCE" "$_fsj_publish"
+    mv "$_fsj_publish" "$_fsj_prov"
+    retire_sync_journal "$_fsj_dest"
 }
 
 # clone_ref REF OUTDIR — shallow-clone the manifest source at REF into OUTDIR
@@ -1415,20 +1428,9 @@ EOF
     fi
     apply_sync_journal "$dest" "$old_managed" "$incoming"
 
-    n=0
-    while IFS= read -r name; do
-        [ -n "$name" ] || continue
-        n=$((n + 1))
-    done <<EOF
-$incoming
-EOF
-    cats="$(manifest_get '.categories | join(", ")')"
-    if [ "$n" -eq 0 ]; then
-        echo "vendored [$cats] → $dest @ $ref (0 skills — categories are empty at this ref)"
-    else
-        echo "vendored $n skill(s) [$cats] → $dest @ $ref"
-    fi
-
+    # The old skills stamp is still live here. Its companion-destination
+    # breadcrumbs authorize these removals, so complete them before replacing
+    # that stamp and retiring the recovery journal.
     if [ -n "$_cs_orphan" ]; then
         if agents_enabled; then
             devendor_agents "$_cs_orphan" "agents.dest moved to $(agents_dest)"
@@ -1443,6 +1445,22 @@ EOF
             devendor_schemas "$_cs_sorphan"
         fi
     fi
+    finalize_sync_journal "$dest"
+
+    n=0
+    while IFS= read -r name; do
+        [ -n "$name" ] || continue
+        n=$((n + 1))
+    done <<EOF
+$incoming
+EOF
+    cats="$(manifest_get '.categories | join(", ")')"
+    if [ "$n" -eq 0 ]; then
+        echo "vendored [$cats] → $dest @ $ref (0 skills — categories are empty at this ref)"
+    else
+        echo "vendored $n skill(s) [$cats] → $dest @ $ref"
+    fi
+
     if agents_enabled; then agents_apply "$resolved"; fi
     if schemas_enabled; then schemas_apply "$resolved"; fi
 }

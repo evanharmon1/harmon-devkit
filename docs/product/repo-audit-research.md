@@ -40,3 +40,9 @@ Apply documented standards and ecosystem conventions within each area. Check doc
 3. Follow each selected workflow across boundaries. In harmon-devkit, one productive first trace would follow a canonical skill through packaging or sync into a consumer, then inspect which test would detect an omitted support file.
 4. For each finding, give the affected path, trigger, consequence, supporting evidence, severity under the repo’s P0–P3 scale, and a way to verify a fix. Keep leads needing measurement separate. Group symptoms with one root cause.
 5. Return a read-only report ordered by consequence. A short coverage table and prioritized findings let the maintainer decide what to investigate or fix without an aggregate health score hiding a serious defect.
+
+## Tracking findings after the audit
+
+The skills draw the line at different places. Oren Segal's audit produces a ticketed remediation plan and retains findings rejected on review. Dividedby's repo-audit produces one private report and delegates issue creation to a later, explicit step. Pietz's code-audit consolidates findings from different reviewers that describe the same underlying problem. [Oren Segal](https://github.com/OrenSegal/codebase-audit) · [dividedby](https://github.com/dividedby/skills/blob/main/skills/engineering/repo-audit/SKILL.md) · [pietz](https://github.com/pietz/skills/blob/main/skills/code-audit/SKILL.md)
+
+Google SRE gives accepted actions a tracking number, owner, priority, and verifiable end state. GitHub code scanning retains a dismissal reason and supports reopening an alert. For Harmon, a dated report preserves evidence and coverage at a commit. The issue or PR linked to each finding tracks delivery. [Google SRE Workbook](https://sre.google/workbook/postmortem-culture/) · [GitHub alert resolution](https://docs.github.com/en/code-security/how-tos/manage-security-alerts/manage-code-scanning-alerts/resolve-alerts)

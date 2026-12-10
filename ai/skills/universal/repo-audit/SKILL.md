@@ -161,3 +161,28 @@ Return one report with:
 
 An audit with no confirmed findings is still useful only when it names exactly
 what was examined and what remained unverified.
+
+## Keep findings traceable across runs
+
+1. Save one dated report in the maintainer's chosen location. By default,
+   write it outside the target checkout and return its path. Include the
+   commit SHA and give each finding a permanent ID within that report, such
+   as `2026-12-10/F01`. Add a run suffix for a second audit on the same day.
+   Put sensitive evidence in an access-controlled location.
+2. Look for earlier findings and accessible issues or PRs about the same
+   broken contract and root cause. File paths and line numbers can change.
+   Cite the prior ID and work item on a repeat or regression. Record any
+   limits on access to earlier reports or the tracker.
+3. Propose one work item per independently shippable fix. Several findings
+   can share a PR if it addresses each of their acceptance checks. When a
+   maintainer asks to file work, use the repository's normal tracker workflow
+   (`/track-work` where available). Include finding IDs, impact, evidence,
+   an owner or owning team when known, priority, and the acceptance check.
+4. Keep the original observation tied to its revision. The linked work item
+   owns current status. A dismissal includes its reason and evidence. An
+   accepted risk records who accepted it and when to revisit the decision.
+   Keep unconfirmed leads in the report with the evidence needed to decide.
+5. On a later audit, mark a finding **verified fixed** only after checking
+   its acceptance criterion at a named target-branch commit. Record an
+   open PR as **fix proposed**. If the audit skips that surface, record
+   **not rechecked** and preserve the earlier disposition.

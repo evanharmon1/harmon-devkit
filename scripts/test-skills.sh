@@ -1830,6 +1830,31 @@ write_agents_and_schemas_manifest_at() {
     } >"$dir/.skills-sync.yaml"
 }
 
+# Companion de-vendoring is authorized solely by breadcrumbs in the old skills
+# stamp. It must complete before that stamp is replaced, even if cleanup of the
+# completed skills journal is interrupted immediately afterwards.
+COC="$TMPROOT/consumer-optional-cleanup"
+mkdir -p "$COC/fault-bin"
+write_agents_and_schemas_manifest_at "$COC" v0.2.0-schemas "[ag-one]" \
+    vendored/agents "[sch-one]" vendored/schemas
+expect_ok "optional-cleanup fixture vendors companions first" run_sync_at "$COC" sync
+write_manifest_at "$COC" v0.2.0-schemas universal
+cp "$cleanup_consumer/fault-bin/rm" "$COC/fault-bin/rm"
+PATH="$COC/fault-bin:$PATH" CLEANUP_INTERRUPTED="$COC/interrupted" \
+    run_sync_at "$COC" sync >"$COC/sync.log" 2>&1 || :
+expect_ok "optional-cleanup fixture interrupted journal retirement" test -f "$COC/interrupted"
+expect_ok "agents are de-vendored before journal retirement" \
+    test ! -e "$COC/vendored/agents/ag-one.md"
+expect_ok "agent provenance is de-vendored before journal retirement" \
+    test ! -e "$COC/vendored/agents/.AGENTS_PROVENANCE"
+expect_ok "schemas are de-vendored before journal retirement" \
+    test ! -e "$COC/vendored/schemas/sch-one.schema.json"
+expect_ok "schema provenance is de-vendored before journal retirement" \
+    test ! -e "$COC/vendored/schemas/.SCHEMAS_PROVENANCE"
+expect_ok "offline verification survives optional cleanup interruption" run_sync_at "$COC" verify-offline
+expect_ok "online verification survives optional cleanup interruption" run_sync_at "$COC" verify
+expect_ok "optional cleanup retry succeeds" run_sync_at "$COC" sync
+
 # --- a manifest with NO schemas block is untouched by any of this --------
 SCH_NONE="$TMPROOT/consumer-noschemas"
 mkdir -p "$SCH_NONE"
