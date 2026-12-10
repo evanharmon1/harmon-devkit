@@ -1,0 +1,300 @@
+# Schema v3 base policy for the schema-fixture corpus (harmon-devkit#2260).
+#
+# Part 1 is the sketch from specs/dev-flow-v3.md § "File shape (schema v3)",
+# copied verbatim. Part 2 adds what a complete file needs beyond the sketch:
+# the other rigor, rounds and breadth levels at the spec's shipped values,
+# one [profile.*], and the tables v3 carries unchanged from v2 (rigor_order,
+# tier_order, [convergence], [role.*], [strategy.*], [tier.matrix]).
+# cases.json mutates this file; run.py validates every case against
+# .devflow.schema.json. Schema fixture only — no reader resolves it.
+
+# ── Part 1: the spec sketch, verbatim ──────────────────────────────────────
+schema_version = 3
+default_rigor    = "standard"   # used when the issue has no Risk
+default_strategy = "plan"
+# Part 2 note: top-level keys v3 carries from v2 must precede the first table.
+rigor_order = ["cursory", "light", "standard", "thorough", "deep", "forensic"]
+tier_order  = ["local", "economy", "standard", "frontier", "apex"]
+
+[orchestration]               # one orchestrator session
+tier                = "frontier"
+lanes               = "auto"    # or a number; an operator instruction wins
+max_lanes           = 5         # lanes working at once
+max_in_flight       = 15        # dispatched and not yet merged into a batch
+max_filling_batches = 1
+
+[batch]
+target_issues    = 5
+target_hours     = 24
+max_issues       = 15
+max_hours        = 72
+max_fix_prs      = 3
+alone_at_risk    = "critical"   # this Risk lands as a batch of one
+single_issue     = "direct"     # a batch of one is one PR into the default branch
+tip_ci           = "build"      # none | build | full, after each lane merge
+
+[rigor.by_risk]
+trivial  = "light"
+low      = "standard"
+medium   = "thorough"
+high     = "deep"
+critical = "forensic"
+
+[rigor.deep]                    # one lane: how hard the change is checked
+rounds          = "deep"        # depth
+breadth         = "deep"        # width
+gates           = "default"     # test cadence
+challenger_tier = "implementer+1"
+reviewer_tier   = "implementer+1"
+integrator_tier = "economy"
+effort          = "high"
+implementer_tier_bump = 0
+
+[breadth.deep]
+challenge_finders   = 2
+review_finders      = 2
+max_parallel_agents = 3         # this lane's own sub-agents
+max_agent_runs      = 12
+
+[tiers]
+checker_min = "standard"        # no checker runs below this
+
+[role.implementer]
+tier = "standard"               # used only when the issue has no Tier
+# Part 2 note: v3 keeps the v2 [role.*] shape, so families is still required.
+families  = ["claude", "gpt", "gemini"]
+harnesses = ["claude-code", "codex-cli", "antigravity"]
+
+[gates.default]
+after_implement = "verify"
+after_fix       = "check"
+targeted_tests  = true
+fix_proof       = "fail-then-pass"
+before_pr       = ["verify", "security"]
+after_pr        = "check"
+every_push      = "security:secrets"
+docs_only       = "check"
+
+[gates.cost]
+check    = "light"
+verify   = "heavy"
+security = "medium"
+
+[gates.reuse]                   # empty by default; a repository opts a gate in
+# verify = true                 # only when the gate reads the tree and nothing else
+
+[stage.challenge]                # preference order; three cover every level
+finders = ["codex-adversarial", "gemini-challenger", "claude-challenger"]
+
+[stage.review]
+finders = ["codex-verification", "gemini-reviewer", "claude-reviewer"]
+
+[stage.lane_pr]
+review_trigger = "with-push"
+preview        = "on-request"
+
+[stage.batch_pr]
+min_other_families = 1          # from a family other than the lane PR gate's
+on_no_other_family = "disclose" # or "refuse"
+recommend_ultrareview_at_risk = "critical"
+
+[findings]
+p2 = "fix-before-landing"
+p3 = "collector"
+
+# ── Part 2: completing the file ─────────────────────────────────────────────
+[breadth]
+on_shortfall = "disclose"       # spec § Breadth: disclose (default) or refuse
+
+# The other rigor levels, at the spec's shipped values table.
+[rigor.cursory]
+rounds          = "cursory"
+breadth         = "cursory"
+gates           = "default"
+challenger_tier = "implementer"
+reviewer_tier   = "implementer"
+integrator_tier = "economy"
+effort          = "medium"
+implementer_tier_bump = 0
+
+[rigor.light]
+rounds          = "light"
+breadth         = "light"
+gates           = "default"
+challenger_tier = "implementer"
+reviewer_tier   = "implementer"
+integrator_tier = "economy"
+effort          = "medium"
+implementer_tier_bump = 0
+
+[rigor.standard]
+rounds          = "standard"
+breadth         = "standard"
+gates           = "default"
+challenger_tier = "implementer+1"
+reviewer_tier   = "implementer"
+integrator_tier = "economy"
+effort          = "high"
+implementer_tier_bump = 0
+
+[rigor.thorough]
+rounds          = "thorough"
+breadth         = "thorough"
+gates           = "default"
+challenger_tier = "implementer+1"
+reviewer_tier   = "implementer+1"
+integrator_tier = "economy"
+effort          = "high"
+implementer_tier_bump = 0
+
+[rigor.forensic]
+rounds          = "forensic"
+breadth         = "forensic"
+gates           = "default"
+challenger_tier = "implementer+2"
+reviewer_tier   = "implementer+1"
+integrator_tier = "economy"
+effort          = "xhigh"
+implementer_tier_bump = 0
+
+# v2's round caps, with remediation renamed fix_pushes.
+[rounds.cursory]
+challenge      = 1
+review         = 1
+integration    = 1
+fix_pushes     = 2
+min_rounds     = 1
+wall_clock_min = 180
+
+[rounds.light]
+challenge      = 2
+review         = 2
+integration    = 3
+fix_pushes     = 3
+min_rounds     = 1
+wall_clock_min = 360
+
+[rounds.standard]
+challenge      = 3
+review         = 3
+integration    = 4
+fix_pushes     = 4
+min_rounds     = 1
+wall_clock_min = 720
+
+[rounds.thorough]
+challenge      = 4
+review         = 4
+integration    = 5
+fix_pushes     = 5
+min_rounds     = 1
+wall_clock_min = 1440
+
+[rounds.deep]
+challenge      = 5
+review         = 5
+integration    = 6
+fix_pushes     = 6
+min_rounds     = 1
+wall_clock_min = 2880
+
+[rounds.forensic]
+challenge      = 6
+review         = 6
+integration    = 8
+fix_pushes     = 8
+min_rounds     = 2
+wall_clock_min = 4320
+
+# Finder counts from the shipped values table; sub-agent budgets carried from v2.
+[breadth.cursory]
+challenge_finders   = 1
+review_finders      = 1
+max_parallel_agents = 1
+max_agent_runs      = 2
+
+[breadth.light]
+challenge_finders   = 1
+review_finders      = 1
+max_parallel_agents = 2
+max_agent_runs      = 3
+
+[breadth.standard]
+challenge_finders   = 1
+review_finders      = 1
+max_parallel_agents = 3
+max_agent_runs      = 6
+
+[breadth.thorough]
+challenge_finders   = 2
+review_finders      = 2
+max_parallel_agents = 4
+max_agent_runs      = 12
+
+[breadth.forensic]
+challenge_finders   = 3
+review_finders      = 3
+max_parallel_agents = 6
+max_agent_runs      = 30
+
+# [profile.*] replaces v2 [run.*]: the [run.*] keys plus the [orchestration] keys.
+[profile.fleet]
+rigor         = "standard"
+breadth       = "standard"
+strategy      = "orchestrate"
+gates         = "default"
+tier          = "frontier"
+lanes         = 3
+max_lanes     = 3
+max_in_flight = 9
+
+# Carried unchanged from v2.
+[convergence]
+converged = { all = [ { predicate = "no_gating_findings" } ] }
+diverging = { any = [
+  { predicate = "count_rising", increases = 2 },
+  { predicate = "repeat_after_fix" },
+  { predicate = "provenance_share", min = 0.5, exclude_classes = ["design"] },
+] }
+
+[role.orchestrator]
+tier     = "apex"
+families = ["claude", "gpt"]
+
+[role.challenger]
+tier      = "frontier"
+families  = ["gpt", "claude", "gemini"]
+harnesses = ["codex-cli", "claude-code"]
+
+[role.reviewer]
+tier      = "standard"
+families  = ["gpt", "claude", "gemini"]
+harnesses = ["codex-cli", "claude-code"]
+
+[role.integrator]
+tier      = "economy"
+families  = ["claude", "gpt"]
+harnesses = ["claude-code"]
+
+[strategy.plan]
+topology    = "single-agent"
+planning    = "explicit"
+delegation  = "optional"
+human_gates = []
+description = "Strategy: agent plans then implements; no human plan gate"
+
+[strategy.orchestrate]
+topology     = "lead-and-workers"
+planning     = "explicit"
+delegation   = "required"
+coordination = "parallel-when-independent"
+min_agents   = 2
+human_gates  = []
+description  = "Strategy: lead agent delegates bounded work to parallel workers"
+
+[tier.matrix]
+xs = { trivial = "local",    low = "local",    medium = "economy",  high = "standard", critical = "frontier" }
+s  = { trivial = "local",    low = "economy",  medium = "standard", high = "standard", critical = "frontier" }
+m  = { trivial = "economy",  low = "standard", medium = "standard", high = "frontier", critical = "apex" }
+l  = { trivial = "standard", low = "standard", medium = "frontier", high = "frontier", critical = "apex" }
+xl = { trivial = "frontier", low = "frontier", medium = "frontier", high = "apex",     critical = "apex" }
