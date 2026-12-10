@@ -864,16 +864,30 @@
         "docs_only"
       ],
       "properties": {
-        "after_implement": { "type": "string", "minLength": 1 },
-        "after_fix": { "type": "string", "minLength": 1 },
+        "after_implement": { "$ref": "#/$defs/gate_name" },
+        "after_fix": { "$ref": "#/$defs/gate_name" },
         "targeted_tests": { "type": "boolean" },
-        "fix_proof": { "type": "string", "minLength": 1 },
-        "before_pr": { "$ref": "#/$defs/strings" },
-        "after_pr": { "type": "string", "minLength": 1 },
-        "every_push": { "type": "string", "minLength": 1 },
-        "docs_only": { "type": "string", "minLength": 1 },
+        "fix_proof": {
+          "description": "How a fix is proved. The spec names one mode, fail-then-pass (a test fails before the fix and passes after it), so this is a one-member enum.",
+          "enum": ["fail-then-pass"]
+        },
+        "before_pr": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/gate_name" }
+        },
+        "after_pr": { "$ref": "#/$defs/gate_name" },
+        "every_push": { "$ref": "#/$defs/gate_name" },
+        "docs_only": { "$ref": "#/$defs/gate_name" },
         "docs_only_paths": { "$ref": "#/$defs/strings" }
       }
+    },
+    "gate_name": {
+      "description": "A bare Taskfile target a consumer runs as task <target>: lowercase words joined by hyphens, namespaced by colons, with no spaces, slashes or arguments. The same syntax the v2 reader enforces on [gates] values (GATE_SLUG_RE in dev-flow-support's devflow-policy.mjs).",
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*(?::[a-z0-9]+(?:-[a-z0-9]+)*)*$"
     },
     "gate_costs": {
       "description": "Each gate's cost class, keyed by gate name.",
@@ -897,7 +911,10 @@
         "finder_fallbacks": { "$ref": "#/$defs/strings_allow_empty" },
         "pool": { "$ref": "#/$defs/strings_allow_empty" },
         "review_trigger": { "$ref": "#/$defs/review_trigger" },
-        "preview": { "type": "string", "minLength": 1 }
+        "preview": {
+          "description": "When a lane PR gets a preview. The spec names one mode, on-request, so this is a one-member enum.",
+          "enum": ["on-request"]
+        }
       }
     },
     "batch_pr_stage_profile": {

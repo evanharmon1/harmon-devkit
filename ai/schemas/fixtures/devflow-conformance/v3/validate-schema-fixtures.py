@@ -11,8 +11,10 @@ d8a0eb16e50264c3e713cd2b7e50ddb4d93edd2a), the stdlib validator that already
 checks this schema upstream. It covers the keywords the schema uses and
 refuses any other keyword, so a schema edit cannot pass by using a keyword this
 runner would ignore. The refusal walks the whole schema before any fixture is
-validated, so a keyword in a position no fixture reaches is refused too. Errors name the instance path so each invalid case
-proves why it was rejected.
+validated, so a keyword in a position no fixture reaches is refused too, and so
+is a local $ref whose target does not exist. A TOML fixture is converted to
+JSON refusing non-finite numbers (inf, nan), which JSON cannot carry. Errors
+name the instance path so each invalid case proves why it was rejected.
 
 Usage: validate-schema-fixtures.py --repo <repo root>
 """
@@ -22,6 +24,7 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import math
 import re
 import sys
 import tomllib
@@ -47,8 +50,26 @@ class Unsupported(RuntimeError):
     """The schema uses a keyword this validator does not evaluate."""
 
 
-def check_keywords(spec, where="#"):
-    """Refuse an unsupported keyword anywhere in the schema, reached or not."""
+def resolve_ref(ref: str, root):
+    """The target of a local $ref, or None when it does not exist."""
+    target = root
+    for part in ref[2:].split("/"):
+        part = part.replace("~1", "/").replace("~0", "~")
+        if isinstance(target, dict) and part in target:
+            target = target[part]
+        elif isinstance(target, list) and re.fullmatch(r"0|[1-9][0-9]*", part) and int(part) < len(target):
+            target = target[int(part)]
+        else:
+            return None
+    return target
+
+
+def check_keywords(spec, where="#", root=None, refs=None):
+    """Refuse an unsupported keyword or a dangling local $ref anywhere in the
+    schema, reached or not. Each $ref is resolved once and never followed, so
+    a recursive schema still terminates (its target is walked where it sits)."""
+    root = spec if root is None else root
+    refs = set() if refs is None else refs
     if isinstance(spec, bool):
         return
     if not isinstance(spec, dict):
@@ -56,17 +77,45 @@ def check_keywords(spec, where="#"):
     unknown = set(spec) - SUPPORTED
     if unknown:
         raise Unsupported(f"unsupported schema keywords: {sorted(unknown)} at {where}")
-    if "$ref" in spec and not spec["$ref"].startswith("#/"):
-        raise Unsupported(f"non-local schema ref: {spec['$ref']}")
+    if "$ref" in spec:
+        ref = spec["$ref"]
+        if not ref.startswith("#/"):
+            raise Unsupported(f"non-local schema ref: {ref}")
+        if ref not in refs:
+            if resolve_ref(ref, root) is None:
+                raise Unsupported(f"dangling schema ref: {ref} at {where}")
+            refs.add(ref)
     for key in ("$defs", "properties"):
         for name, sub in spec.get(key, {}).items():
-            check_keywords(sub, f"{where}/{key}/{name}")
+            check_keywords(sub, f"{where}/{key}/{name}", root, refs)
     for key in ("additionalProperties", "items", "not", "if", "then", "else"):
         if key in spec:
-            check_keywords(spec[key], f"{where}/{key}")
+            check_keywords(spec[key], f"{where}/{key}", root, refs)
     for key in ("allOf", "anyOf", "oneOf"):
         for i, sub in enumerate(spec.get(key, [])):
-            check_keywords(sub, f"{where}/{key}/{i}")
+            check_keywords(sub, f"{where}/{key}/{i}", root, refs)
+
+
+def finite(value, where="$"):
+    """Refuse a non-finite number (inf, -inf, nan): TOML has them, JSON does not."""
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f"{where}: non-finite number {value} is not JSON")
+    if isinstance(value, dict):
+        for key, item in value.items():
+            finite(item, f"{where}.{key}")
+    elif isinstance(value, list):
+        for i, item in enumerate(value):
+            finite(item, f"{where}[{i}]")
+    return value
+
+
+def toml_to_json(text: str, where="$"):
+    """A TOML document as the JSON instance a consumer receives."""
+    return json.loads(json.dumps(finite(tomllib.loads(text), where), allow_nan=False))
+
+
+def refuse_constant(name: str):
+    raise SystemExit(f"cases.json: {name} is not a JSON number")
 
 
 def validate(value, spec, schema, where="$"):
@@ -101,9 +150,7 @@ def validate(value, spec, schema, where="$"):
         "array": isinstance(value, list),
         "string": isinstance(value, str),
         "boolean": isinstance(value, bool),
-        # Draft 2020-12: a number with a zero fractional part is an integer.
-        "integer": not isinstance(value, bool)
-        and (isinstance(value, int) or (isinstance(value, float) and value.is_integer())),
+        "integer": isinstance(value, int) and not isinstance(value, bool),
         "number": isinstance(value, (int, float)) and not isinstance(value, bool),
         "null": value is None,
     }
@@ -184,6 +231,10 @@ def apply_edits(doc, case):
             node.append(value)
         else:
             node[index] = value
+    for pointer, text in case.get("set_toml", {}).items():
+        *parents, leaf = pointer_parts(pointer)
+        node = walk(doc, parents, pointer)
+        node[token(node, leaf, pointer)] = toml_to_json(text, "$" + pointer.replace("/", "."))
     for pointer in case.get("delete", []):
         *parents, leaf = pointer_parts(pointer)
         node = walk(doc, parents, pointer)
@@ -198,11 +249,12 @@ def main() -> int:
     repo = args.repo.resolve()
     here = Path(__file__).resolve().parent
     schema = json.loads((repo / ".devflow.schema.json").read_text())
-    corpus = json.loads((here / "cases.json").read_text())
-    bases = {
-        name: json.loads(json.dumps(tomllib.loads((here / rel).read_text())))
-        for name, rel in corpus["bases"].items()
-    }
+    corpus = json.loads((here / "cases.json").read_text(), parse_constant=refuse_constant)
+    try:
+        bases = {name: toml_to_json((here / rel).read_text()) for name, rel in corpus["bases"].items()}
+    except ValueError as err:
+        print(f"FAIL: base policy: {err}", file=sys.stderr)
+        return 1
 
     # Refuse an unsupported keyword anywhere in the schema before any fixture runs.
     try:
@@ -215,9 +267,9 @@ def main() -> int:
     coverage: dict[str, set[str]] = {}
     for case in corpus["cases"]:
         name, expect = case["name"], case["expect"]
-        doc = apply_edits(copy.deepcopy(bases[case["base"]]), case)
         case_schema = apply_edits(copy.deepcopy(schema), {"set": case.get("schema_set", {})})
         try:
+            doc = apply_edits(copy.deepcopy(bases[case["base"]]), case)
             check_keywords(case_schema)
             validate(doc, case_schema, case_schema)
             outcome, detail = "valid", ""

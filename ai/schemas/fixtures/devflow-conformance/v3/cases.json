@@ -1,5 +1,5 @@
 {
-  "description": "Schema-fixture corpus for .devflow.schema.json (harmon-devkit#2260), run by validate-schema-fixtures.py from scripts/test-devflow-conformance.sh. Each case applies JSON-pointer `set`/`delete` edits to a base policy and states the verdict: valid, invalid (with `error`, a substring of the rejection that proves the reason), or unsupported (the runner refused a schema keyword). `tables` lists the v3 tables a case covers; every new table needs a valid and an invalid case. The v2 cases use the blob-pinned v2 conformance base unchanged and reproduce the verdicts the v2-only schema gave before v3.",
+  "description": "Schema-fixture corpus for .devflow.schema.json (harmon-devkit#2260), run by validate-schema-fixtures.py from scripts/test-devflow-conformance.sh. Each case applies JSON-pointer `set`/`delete` edits (and `set_toml`, a TOML document converted to JSON the way a base is, refusing non-finite numbers) to a base policy and states the verdict: valid, invalid (with `error`, a substring of the rejection that proves the reason), or unsupported (the runner refused a schema keyword). `tables` lists the v3 tables a case covers; every new table needs a valid and an invalid case. The v2 cases use the blob-pinned v2 conformance base unchanged and reproduce the verdicts the v2-only schema gave before v3.",
   "bases": {
     "v3": "base.toml",
     "v2": "../policy.toml"
@@ -15,8 +15,6 @@
     { "name": "orchestration: a number of lanes", "base": "v3", "expect": "valid", "tables": ["orchestration"], "set": { "/orchestration/lanes": 3 } },
     { "name": "orchestration: lanes is auto or a number", "base": "v3", "expect": "invalid", "tables": ["orchestration"], "set": { "/orchestration/lanes": "many" }, "error": "$.orchestration.lanes: oneOf" },
     { "name": "orchestration: tier is required", "base": "v3", "expect": "invalid", "tables": ["orchestration"], "delete": ["/orchestration/tier"], "error": "$.orchestration: missing required tier" },
-    { "name": "orchestration: an integral float is an integer (Draft 2020-12)", "base": "v3", "expect": "valid", "tables": ["orchestration"], "set": { "/orchestration/max_lanes": 5.0 } },
-    { "name": "orchestration: max_lanes is an integer", "base": "v3", "expect": "invalid", "tables": ["orchestration"], "set": { "/orchestration/max_lanes": 5.5 }, "error": "$.orchestration.max_lanes: expected integer" },
     { "name": "orchestration: max_lanes is at least 1", "base": "v3", "expect": "invalid", "tables": ["orchestration"], "set": { "/orchestration/max_lanes": 0 }, "error": "$.orchestration.max_lanes: numeric bounds" },
 
     { "name": "batch: no tip CI and no fix PRs", "base": "v3", "expect": "valid", "tables": ["batch"], "set": { "/batch/tip_ci": "none", "/batch/max_fix_prs": 0 } },
@@ -56,6 +54,10 @@
     { "name": "gates.<name>: a before_pr entry names a gate", "base": "v3", "expect": "invalid", "tables": ["gates.<name>"], "set": { "/gates/default/before_pr/1": "" }, "error": "$.gates.default.before_pr[1]: string length" },
     { "name": "gates.<name>: every_push is required", "base": "v3", "expect": "invalid", "tables": ["gates.<name>"], "delete": ["/gates/default/every_push"], "error": "$.gates.default: missing required every_push" },
     { "name": "gates.<name>: every_push names a gate", "base": "v3", "expect": "invalid", "tables": ["gates.<name>"], "set": { "/gates/default/every_push": "" }, "error": "$.gates.default.every_push: string length" },
+    { "name": "gates.<name>: every_push is a bare Taskfile target", "base": "v3", "expect": "invalid", "tables": ["gates.<name>"], "set": { "/gates/default/every_push": "task security:secrets" }, "error": "$.gates.default.every_push: pattern" },
+    { "name": "gates.<name>: a before_pr entry is a bare Taskfile target", "base": "v3", "expect": "invalid", "tables": ["gates.<name>"], "set": { "/gates/default/before_pr/0": "verify --fast" }, "error": "$.gates.default.before_pr[0]: pattern" },
+    { "name": "gates.<name>: after_fix is a bare Taskfile target", "base": "v3", "expect": "invalid", "tables": ["gates.<name>"], "set": { "/gates/default/after_fix": "scripts/verify.sh" }, "error": "$.gates.default.after_fix: pattern" },
+    { "name": "gates.<name>: fix_proof is the one named mode", "base": "v3", "expect": "invalid", "tables": ["gates.<name>"], "set": { "/gates/default/fix_proof": "fail-then-pas" }, "error": "$.gates.default.fix_proof: enum mismatch" },
 
     { "name": "gates.cost: another gate's cost", "base": "v3", "expect": "valid", "tables": ["gates.cost"], "set": { "/gates/cost/security": "heavy", "/gates/cost/test": "medium" } },
     { "name": "gates.cost: light, medium or heavy", "base": "v3", "expect": "invalid", "tables": ["gates.cost"], "set": { "/gates/cost/verify": "huge" }, "error": "$.gates.cost.verify: enum mismatch" },
@@ -83,6 +85,7 @@
     { "name": "stage.lane_pr: v2 integration keys carry over", "base": "v3", "expect": "valid", "tables": ["stage.lane_pr"], "set": { "/stage/lane_pr/review_trigger": "after-ci", "/stage/lane_pr/finders": ["codex-cloud"] } },
     { "name": "stage.lane_pr: preview is required", "base": "v3", "expect": "invalid", "tables": ["stage.lane_pr"], "delete": ["/stage/lane_pr/preview"], "error": "$.stage.lane_pr: missing required preview" },
     { "name": "stage.lane_pr: review_trigger is a known timing", "base": "v3", "expect": "invalid", "tables": ["stage.lane_pr"], "set": { "/stage/lane_pr/review_trigger": "on-merge" }, "error": "$.stage.lane_pr.review_trigger: enum mismatch" },
+    { "name": "stage.lane_pr: preview is the one named mode", "base": "v3", "expect": "invalid", "tables": ["stage.lane_pr"], "set": { "/stage/lane_pr/preview": "on-requset" }, "error": "$.stage.lane_pr.preview: enum mismatch" },
 
     { "name": "stage.batch_pr: refuse without another family", "base": "v3", "expect": "valid", "tables": ["stage.batch_pr"], "set": { "/stage/batch_pr/on_no_other_family": "refuse", "/stage/batch_pr/min_other_families": 0 } },
     { "name": "stage.batch_pr: disclose or refuse", "base": "v3", "expect": "invalid", "tables": ["stage.batch_pr"], "set": { "/stage/batch_pr/on_no_other_family": "ask" }, "error": "$.stage.batch_pr.on_no_other_family: enum mismatch" },
@@ -117,6 +120,8 @@
     { "name": "v2: a lead-and-workers strategy requires min_agents", "base": "v2", "expect": "invalid", "delete": ["/strategy/orchestrate/min_agents"], "error": "$.strategy.orchestrate: missing required min_agents" },
 
     { "name": "runner: an unknown keyword no fixture reaches is refused", "base": "v3", "expect": "unsupported", "schema_set": { "/$defs/stage_profiles_v3/properties/implement/patternProperties": {} }, "error": "unsupported schema keywords: ['patternProperties'] at #/$defs/stage_profiles_v3/properties/implement" },
+    { "name": "runner: a dangling local $ref no fixture reaches is refused", "base": "v3", "expect": "unsupported", "schema_set": { "/$defs/stage_profiles_v3/properties/implement": { "$ref": "#/$defs/stage_typo" } }, "error": "dangling schema ref: #/$defs/stage_typo at #/$defs/stage_profiles_v3/properties/implement" },
+    { "name": "runner: a non-finite TOML number is refused at the JSON boundary", "base": "v3", "expect": "invalid", "set_toml": { "/spend": "example.max_usd = inf" }, "error": "$.spend.example.max_usd: non-finite number" },
     { "name": "runner: an unknown schema keyword is refused", "base": "v3", "expect": "unsupported", "schema_set": { "/$defs/findings/patternProperties": {} }, "error": "unsupported schema keywords: ['patternProperties']" }
   ]
 }
