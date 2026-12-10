@@ -75,7 +75,7 @@ workflow_calls_project_groups() {
     expected=$(printf '%s\n' test:project:{contracts,helpers,shared,skills} | sort)
     actual=$(group_members "$taskfile" test | sort)
     [ "$actual" = "$expected" ] || return 1
-    if block "$taskfile" test | grep -Eq '^    cmds:'; then return 1; fi
+    if block "$taskfile" test | grep -E '^    cmds:' >/dev/null; then return 1; fi
     group_members "$taskfile" test:suite | grep -Fx 'test:project:shared' >/dev/null || return 1
     needs=$(block "$workflow" verify | grep '^    needs:') || return 1
     for group in contracts helpers skills; do
