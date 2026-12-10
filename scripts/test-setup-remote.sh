@@ -1422,6 +1422,9 @@ proc = pathlib.Path("/proc/self/stat").exists()
 if clock == "stepped" and not proc:
     print("SKIP: stepped clock needs boot-relative identity (/proc); see the no-/proc row")
     sys.exit(0)
+embedded = pathlib.Path(script).read_text().split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+defs = {"__name__": "hook"}
+exec(embedded.split("\nrole = sys.argv[1]\n", 1)[0], defs)  # definitions only
 root = pathlib.Path(script).parent.parent
 state = root / ".git/session-start-remote"
 log, pid_file, release, deadline, step = (root / name for name in (
@@ -1476,8 +1479,8 @@ try:
     # task.json is already written: the task has exec'd.
     record = json.loads((run / "task.json").read_text())
     assert isinstance(record["boot"], int) == proc, (record, proc)
-    has_boot_id = pathlib.Path("/proc/sys/kernel/random/boot_id").exists()
-    assert isinstance(record["boot_id"], str) == has_boot_id, record
+    # Availability is decided as the hook decides it: its own boot_id() reads.
+    assert record["boot_id"] == defs["boot_id"](), record
     if clock == "stepped":
         step.touch()
     elif clock == "legacy":
@@ -1703,11 +1706,14 @@ try:
     else:
         print("SKIP: start ticks and boot ID need /proc; the no-/proc rows below still run")
     # A host without /proc: no boot identity on either side, so the documented
-    # fallback is the wall-clock lstart, which a clock step does move.
+    # fallback is the wall-clock lstart, which a clock step does move. ps is
+    # stubbed to a fixed lstart so these rows never depend on the real clock.
     hook["boot_start"] = hook["boot_id"] = lambda *pid: None
-    assert alive(start=start, boot=None, boot_id=None), "no /proc: matching lstart is alive"
-    assert not alive(start=start[:-4] + "1999", boot=None, boot_id=None), "no /proc: lstart decides"
-    assert alive(start=start, boot=12345, boot_id="recorded-elsewhere"), "no current identity: lstart decides"
+    fixed = "Thu Jan  1 00:00:00 2026"
+    hook["process_start"] = lambda pid: ("S", fixed)
+    assert alive(start=fixed, boot=None, boot_id=None), "no /proc: matching lstart is alive"
+    assert not alive(start=fixed[:-4] + "1999", boot=None, boot_id=None), "no /proc: lstart decides"
+    assert alive(start=fixed, boot=12345, boot_id="recorded-elsewhere"), "no current identity: lstart decides"
 finally:
     live.kill()
     live.wait()
