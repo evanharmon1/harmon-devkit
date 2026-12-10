@@ -630,7 +630,7 @@
       ]
     },
     "policy_v3": {
-      "description": "Schema-version 3 policy (specs/dev-flow-v3.md, section 'File shape (schema v3)'). Closed: every v2 construct that section's 'What moves from schema v2' table moves or renames ([run.*], [stage.integration], flat [gates] keys, [rigor.*].orchestrator_tier and implementer_tier, [rounds.*].remediation, [breadth.*].max_in_flight) has no place here, so a file mixing v2 and v3 tables is rejected. Every key the spec's sketch shows for a new or reshaped table is required; tables the sketch does not reshape keep their v2 definition. Cross-table references (a rigor level naming a [rounds.*], [breadth.*] or [gates.<name>] table, the secret-scan gate a [gates.<name>].every_push names) are the policy reader's to validate.",
+      "description": "Schema-version 3 policy (specs/dev-flow-v3.md, section 'File shape (schema v3)'). Closed: every v2 construct that section's 'What moves from schema v2' table moves or renames ([run.*], [stage.integration], flat [gates] keys, [rigor.*].orchestrator_tier and implementer_tier, [rounds.*].remediation, [breadth.*].max_in_flight) has no place here, so a file mixing v2 and v3 tables is rejected. A key the spec's sketch shows for a new or reshaped table is required unless the spec gives it a default the reader resolves when it is absent; those keys are optional: every [batch] key, [orchestration].max_filling_batches (1), [rigor.<level>].implementer_tier_bump (the opt-in), [gates.reuse] (empty), [stage.lane_pr].review_trigger (with-push) and preview (on-request), and [stage.batch_pr].on_no_other_family (disclose). Tables the sketch does not reshape keep their v2 definition. Cross-table references (a rigor level naming a [rounds.*], [breadth.*] or [gates.<name>] table, the secret-scan gate a [gates.<name>].every_push names) are the policy reader's to validate.",
       "type": "object",
       "additionalProperties": false,
       "required": [
@@ -678,10 +678,10 @@
     },
     "lanes": { "oneOf": [{ "const": "auto" }, { "$ref": "#/$defs/positive_integer" }] },
     "orchestration": {
-      "description": "One orchestrator session: its tier and lane counts (replaces [rigor.*].orchestrator_tier and the lane concurrency v2 read from [breadth.*]).",
+      "description": "One orchestrator session: its tier and lane counts (replaces [rigor.*].orchestrator_tier and the lane concurrency v2 read from [breadth.*]). max_filling_batches is optional: the spec and the batch-landing ADR default it to 1.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["tier", "lanes", "max_lanes", "max_in_flight", "max_filling_batches"],
+      "required": ["tier", "lanes", "max_lanes", "max_in_flight"],
       "properties": {
         "tier": { "$ref": "#/$defs/tier" },
         "lanes": { "$ref": "#/$defs/lanes" },

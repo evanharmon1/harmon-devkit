@@ -8,13 +8,29 @@ only: no policy reader resolves these files (reader behaviour is #2261 on).
 The validator is a port of harmon-init's offline `validate_schema`
 (scripts/test-devflow-config.sh at harmon-init
 d8a0eb16e50264c3e713cd2b7e50ddb4d93edd2a), the stdlib validator that already
-checks this schema upstream. It covers the keywords the schema uses and
-refuses any other keyword, so a schema edit cannot pass by using a keyword this
-runner would ignore. The refusal walks the whole schema before any fixture is
-validated, so a keyword in a position no fixture reaches is refused too, and so
-is a local $ref whose target does not exist. A TOML fixture is converted to
-JSON refusing non-finite numbers (inf, nan), which JSON cannot carry. Errors
-name the instance path so each invalid case proves why it was rejected.
+checks this schema upstream. Errors name the instance path so each invalid
+case proves why it was rejected.
+
+What the runner checks, and nothing more:
+
+- Keyword names. It evaluates the keywords in SUPPORTED and refuses any other
+  keyword, anywhere in the schema: the walk covers every subschema position
+  before any fixture runs, so a keyword no fixture reaches is refused too.
+- Local references. Every $ref is a local JSON pointer resolved from the
+  document root by one resolver (resolve_ref), used by both the walk and
+  validate(). A pointer whose target is missing, or is not a schema (an
+  object or a boolean), is refused.
+- A root-only $id. A $id below the root would change the base URI a Draft
+  2020-12 validator resolves $ref against; this runner resolves every $ref
+  from the root, so it refuses a nested $id rather than ignore it.
+- Finite numbers. Every instance and case schema is checked once, after all
+  of a case's edits are applied, for a non-finite number (inf, nan), which
+  JSON cannot carry. That refusal, and a malformed `set_toml` document, are a
+  runner error (outcome "error"), never a schema verdict.
+
+It does NOT validate keyword VALUES against the Draft 2020-12 metaschema: a
+supported keyword with a value the metaschema rejects (a negative minLength,
+say) is evaluated as written. Metaschema validity is not this runner's job.
 
 Usage: validate-schema-fixtures.py --repo <repo root>
 """
@@ -47,11 +63,19 @@ NEW_TABLES = {
 
 
 class Unsupported(RuntimeError):
-    """The schema uses a keyword this validator does not evaluate."""
+    """The schema uses a keyword or reference this validator does not evaluate."""
 
 
-def resolve_ref(ref: str, root):
-    """The target of a local $ref, or None when it does not exist."""
+class RunnerError(RuntimeError):
+    """The runner refused a case's input before any schema verdict."""
+
+
+def resolve_ref(ref: str, root, where: str = "#"):
+    """The schema a local $ref names, resolved from the document root. The one
+    resolver: the keyword walk and validate() both call it, so they cannot
+    disagree about a pointer."""
+    if not ref.startswith("#/"):
+        raise Unsupported(f"non-local schema ref: {ref}")
     target = root
     for part in ref[2:].split("/"):
         part = part.replace("~1", "/").replace("~0", "~")
@@ -60,14 +84,17 @@ def resolve_ref(ref: str, root):
         elif isinstance(target, list) and re.fullmatch(r"0|[1-9][0-9]*", part) and int(part) < len(target):
             target = target[int(part)]
         else:
-            return None
+            raise Unsupported(f"dangling schema ref: {ref} at {where}")
+    if not isinstance(target, (dict, bool)):
+        raise Unsupported(f"schema ref {ref} at {where} does not name a schema")
     return target
 
 
 def check_keywords(spec, where="#", root=None, refs=None):
-    """Refuse an unsupported keyword or a dangling local $ref anywhere in the
-    schema, reached or not. Each $ref is resolved once and never followed, so
-    a recursive schema still terminates (its target is walked where it sits)."""
+    """Refuse an unsupported keyword, a $ref resolve_ref refuses, or a $id
+    below the root anywhere in the schema, reached or not. Each $ref is
+    resolved once and never followed, so a recursive schema still terminates
+    (its target is walked where it sits)."""
     root = spec if root is None else root
     refs = set() if refs is None else refs
     if isinstance(spec, bool):
@@ -77,14 +104,11 @@ def check_keywords(spec, where="#", root=None, refs=None):
     unknown = set(spec) - SUPPORTED
     if unknown:
         raise Unsupported(f"unsupported schema keywords: {sorted(unknown)} at {where}")
-    if "$ref" in spec:
-        ref = spec["$ref"]
-        if not ref.startswith("#/"):
-            raise Unsupported(f"non-local schema ref: {ref}")
-        if ref not in refs:
-            if resolve_ref(ref, root) is None:
-                raise Unsupported(f"dangling schema ref: {ref} at {where}")
-            refs.add(ref)
+    if "$id" in spec and where != "#":
+        raise Unsupported(f"non-root $id at {where}: every $ref resolves from the root")
+    if "$ref" in spec and spec["$ref"] not in refs:
+        resolve_ref(spec["$ref"], root, where)
+        refs.add(spec["$ref"])
     for key in ("$defs", "properties"):
         for name, sub in spec.get(key, {}).items():
             check_keywords(sub, f"{where}/{key}/{name}", root, refs)
@@ -97,9 +121,10 @@ def check_keywords(spec, where="#", root=None, refs=None):
 
 
 def finite(value, where="$"):
-    """Refuse a non-finite number (inf, -inf, nan): TOML has them, JSON does not."""
+    """Refuse a non-finite number (inf, -inf, nan): TOML and Python's JSON
+    parser produce them (1e400 overflows to inf), JSON cannot carry them."""
     if isinstance(value, float) and not math.isfinite(value):
-        raise ValueError(f"{where}: non-finite number {value} is not JSON")
+        raise RunnerError(f"{where}: non-finite number {value} is not JSON")
     if isinstance(value, dict):
         for key, item in value.items():
             finite(item, f"{where}.{key}")
@@ -109,13 +134,12 @@ def finite(value, where="$"):
     return value
 
 
-def toml_to_json(text: str, where="$"):
-    """A TOML document as the JSON instance a consumer receives."""
-    return json.loads(json.dumps(finite(tomllib.loads(text), where), allow_nan=False))
-
-
-def refuse_constant(name: str):
-    raise SystemExit(f"cases.json: {name} is not a JSON number")
+def as_json(value, where="$"):
+    """The value as JSON carries it, checked once after every edit is applied."""
+    try:
+        return json.loads(json.dumps(finite(value, where), allow_nan=False))
+    except (TypeError, ValueError) as err:
+        raise RunnerError(f"{where}: not JSON: {err}") from err
 
 
 def validate(value, spec, schema, where="$"):
@@ -138,13 +162,7 @@ def validate(value, spec, schema, where="$"):
             return False
 
     if "$ref" in spec:
-        ref = spec["$ref"]
-        if not ref.startswith("#/"):
-            raise Unsupported(f"non-local schema ref: {ref}")
-        target = schema
-        for key in ref[2:].split("/"):
-            target = target[key.replace("~1", "/").replace("~0", "~")]
-        check(value, target)
+        check(value, resolve_ref(spec["$ref"], schema))
     types = {
         "object": isinstance(value, dict),
         "array": isinstance(value, list),
@@ -234,7 +252,10 @@ def apply_edits(doc, case):
     for pointer, text in case.get("set_toml", {}).items():
         *parents, leaf = pointer_parts(pointer)
         node = walk(doc, parents, pointer)
-        node[token(node, leaf, pointer)] = toml_to_json(text, "$" + pointer.replace("/", "."))
+        try:
+            node[token(node, leaf, pointer)] = tomllib.loads(text)
+        except tomllib.TOMLDecodeError as err:
+            raise RunnerError(f"set_toml {pointer}: {err}") from err
     for pointer in case.get("delete", []):
         *parents, leaf = pointer_parts(pointer)
         node = walk(doc, parents, pointer)
@@ -249,10 +270,10 @@ def main() -> int:
     repo = args.repo.resolve()
     here = Path(__file__).resolve().parent
     schema = json.loads((repo / ".devflow.schema.json").read_text())
-    corpus = json.loads((here / "cases.json").read_text(), parse_constant=refuse_constant)
+    corpus = json.loads((here / "cases.json").read_text())
     try:
-        bases = {name: toml_to_json((here / rel).read_text()) for name, rel in corpus["bases"].items()}
-    except ValueError as err:
+        bases = {name: tomllib.loads((here / rel).read_text()) for name, rel in corpus["bases"].items()}
+    except tomllib.TOMLDecodeError as err:
         print(f"FAIL: base policy: {err}", file=sys.stderr)
         return 1
 
@@ -267,12 +288,17 @@ def main() -> int:
     coverage: dict[str, set[str]] = {}
     for case in corpus["cases"]:
         name, expect = case["name"], case["expect"]
-        case_schema = apply_edits(copy.deepcopy(schema), {"set": case.get("schema_set", {})})
         try:
-            doc = apply_edits(copy.deepcopy(bases[case["base"]]), case)
+            # Every edit is applied first; the finite/JSON check then runs once
+            # on each result, whichever edit (set, set_toml, schema_set) or
+            # base carried the value.
+            case_schema = as_json(apply_edits(copy.deepcopy(schema), {"set": case.get("schema_set", {})}), "#")
+            doc = as_json(apply_edits(copy.deepcopy(bases[case["base"]]), case))
             check_keywords(case_schema)
             validate(doc, case_schema, case_schema)
             outcome, detail = "valid", ""
+        except RunnerError as err:
+            outcome, detail = "error", str(err)
         except Unsupported as err:
             outcome, detail = "unsupported", str(err)
         except ValueError as err:
