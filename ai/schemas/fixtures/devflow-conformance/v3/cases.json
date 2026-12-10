@@ -39,7 +39,7 @@
     { "name": "rigor.<level>: checker offsets stop at implementer+2", "base": "v3", "expect": "invalid", "tables": ["rigor.<level>"], "set": { "/rigor/deep/challenger_tier": "implementer+3" }, "error": "$.rigor.deep.challenger_tier: anyOf" },
     { "name": "rigor.<level>: effort on the registry ladder", "base": "v3", "expect": "valid", "tables": ["rigor.<level>"], "set": { "/rigor/deep/effort": "ultra" } },
     { "name": "rigor.<level>: effort is an effort_ladder value", "base": "v3", "expect": "invalid", "tables": ["rigor.<level>"], "set": { "/rigor/deep/effort": "unlimited" }, "error": "$.rigor.deep.effort: enum mismatch" },
-    { "name": "rigor.<level>: implementer_tier_bump is required", "base": "v3", "expect": "invalid", "tables": ["rigor.<level>"], "delete": ["/rigor/deep/implementer_tier_bump"], "error": "$.rigor.deep: missing required implementer_tier_bump" },
+    { "name": "rigor.<level>: implementer_tier_bump may be omitted (the opt-in)", "base": "v3", "expect": "valid", "tables": ["rigor.<level>"], "delete": ["/rigor/deep/implementer_tier_bump"] },
     { "name": "rigor.<level>: implementer_tier_bump is not negative", "base": "v3", "expect": "invalid", "tables": ["rigor.<level>"], "set": { "/rigor/deep/implementer_tier_bump": -1 }, "error": "$.rigor.deep.implementer_tier_bump: numeric bounds" },
 
     { "name": "tiers: any tier as the checker floor", "base": "v3", "expect": "valid", "tables": ["tiers"], "set": { "/tiers/checker_min": "economy" } },
@@ -83,11 +83,14 @@
     { "name": "rounds.<level>: fix_pushes is required", "base": "v3", "expect": "invalid", "tables": ["rounds.<level>"], "delete": ["/rounds/deep/fix_pushes"], "error": "$.rounds.deep: missing required fix_pushes" },
 
     { "name": "stage.lane_pr: v2 integration keys carry over", "base": "v3", "expect": "valid", "tables": ["stage.lane_pr"], "set": { "/stage/lane_pr/review_trigger": "after-ci", "/stage/lane_pr/finders": ["codex-cloud"] } },
-    { "name": "stage.lane_pr: preview is required", "base": "v3", "expect": "invalid", "tables": ["stage.lane_pr"], "delete": ["/stage/lane_pr/preview"], "error": "$.stage.lane_pr: missing required preview" },
+    { "name": "stage.lane_pr: preview may be omitted (on-request)", "base": "v3", "expect": "valid", "tables": ["stage.lane_pr"], "delete": ["/stage/lane_pr/preview"] },
+    { "name": "stage.lane_pr: review_trigger may be omitted (with-push)", "base": "v3", "expect": "valid", "tables": ["stage.lane_pr"], "delete": ["/stage/lane_pr/review_trigger"] },
+    { "name": "stage.lane_pr: every key may be omitted", "base": "v3", "expect": "valid", "tables": ["stage.lane_pr"], "set": { "/stage/lane_pr": {} } },
     { "name": "stage.lane_pr: review_trigger is a known timing", "base": "v3", "expect": "invalid", "tables": ["stage.lane_pr"], "set": { "/stage/lane_pr/review_trigger": "on-merge" }, "error": "$.stage.lane_pr.review_trigger: enum mismatch" },
     { "name": "stage.lane_pr: preview is the one named mode", "base": "v3", "expect": "invalid", "tables": ["stage.lane_pr"], "set": { "/stage/lane_pr/preview": "on-requset" }, "error": "$.stage.lane_pr.preview: enum mismatch" },
 
     { "name": "stage.batch_pr: refuse without another family", "base": "v3", "expect": "valid", "tables": ["stage.batch_pr"], "set": { "/stage/batch_pr/on_no_other_family": "refuse", "/stage/batch_pr/min_other_families": 0 } },
+    { "name": "stage.batch_pr: on_no_other_family may be omitted (disclose)", "base": "v3", "expect": "valid", "tables": ["stage.batch_pr"], "delete": ["/stage/batch_pr/on_no_other_family"] },
     { "name": "stage.batch_pr: disclose or refuse", "base": "v3", "expect": "invalid", "tables": ["stage.batch_pr"], "set": { "/stage/batch_pr/on_no_other_family": "ask" }, "error": "$.stage.batch_pr.on_no_other_family: enum mismatch" },
     { "name": "stage.batch_pr: min_other_families is not negative", "base": "v3", "expect": "invalid", "tables": ["stage.batch_pr"], "set": { "/stage/batch_pr/min_other_families": -1 }, "error": "$.stage.batch_pr.min_other_families: numeric bounds" },
 

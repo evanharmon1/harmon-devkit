@@ -762,8 +762,7 @@
         "challenger_tier",
         "reviewer_tier",
         "integrator_tier",
-        "effort",
-        "implementer_tier_bump"
+        "effort"
       ],
       "properties": {
         "rounds": { "type": "string", "minLength": 1 },
@@ -904,7 +903,6 @@
       "description": "PR-side review of a lane PR; replaces v2 [stage.integration], whose keys it keeps.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["review_trigger", "preview"],
       "properties": {
         "finder": { "type": "array", "items": { "$ref": "#/$defs/integration_finder" } },
         "finders": { "$ref": "#/$defs/strings_allow_empty" },
@@ -920,7 +918,7 @@
     "batch_pr_stage_profile": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["min_other_families", "on_no_other_family", "recommend_ultrareview_at_risk"],
+      "required": ["min_other_families", "recommend_ultrareview_at_risk"],
       "properties": {
         "min_other_families": { "type": "integer", "minimum": 0 },
         "on_no_other_family": { "enum": ["disclose", "refuse"] },
