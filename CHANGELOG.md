@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Releases are cut manually with `task release:patch|minor|major` (never
 automatically on merge).
 
+## [0.79.1](https://github.com/evanharmon1/harmon-devkit/compare/v0.79.0...v0.79.1) (2026-12-10)
+
+
+### Bug Fixes
+
+* **dev-flow-support:** let a settled Codex reservation recover end to end ([#2371](https://github.com/evanharmon1/harmon-devkit/issues/2371)) ([e7b5dfa](https://github.com/evanharmon1/harmon-devkit/commit/e7b5dfaef48a937cfbf9d8ecc8df017a8f2d3a95))
+* **review:** restore Bash 3.2 evidence publisher parsing ([#2380](https://github.com/evanharmon1/harmon-devkit/issues/2380)) ([0e0116e](https://github.com/evanharmon1/harmon-devkit/commit/0e0116e71be6fbf6edd3e57d2dcdd0e4b2d95d54)), closes [#2079](https://github.com/evanharmon1/harmon-devkit/issues/2079)
+
 ## [0.79.0](https://github.com/evanharmon1/harmon-devkit/compare/v0.78.0...v0.79.0) (2026-12-09)
 
 
