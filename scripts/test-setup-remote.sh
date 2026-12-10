@@ -1352,7 +1352,8 @@ PYDEADWORKER
     # recorded itself, ps reports a different lstart for every process, as a
     # time sync would. A live task must still be recognized by its boot-relative
     # start, and no hook may report it ended or start a second setup. The legacy
-    # row drops that start from task.json, as a hook before #2382 wrote it: such
+    # row drops that start and the boot ID from task.json, as a hook before
+    # #2382 wrote it: such
     # a run, in flight across the upgrade, is still recognized by its lstart.
     # That fallback cannot survive a real clock step, so the legacy row pins
     # lstart for every process instead of reading the host's wall clock.
@@ -1414,6 +1415,13 @@ import sys
 import time
 
 script, path, clock, real_ps = sys.argv[1:]
+# Boot identity exists only where /proc does. Without it (macOS) the hook falls
+# back to lstart, which a clock step moves: the stepped row has nothing to prove
+# there, and the stubbed no-/proc row below pins that documented fallback.
+proc = pathlib.Path("/proc/self/stat").exists()
+if clock == "stepped" and not proc:
+    print("SKIP: stepped clock needs boot-relative identity (/proc); see the no-/proc row")
+    sys.exit(0)
 root = pathlib.Path(script).parent.parent
 state = root / ".git/session-start-remote"
 log, pid_file, release, deadline, step = (root / name for name in (
@@ -1466,11 +1474,14 @@ try:
     command = subprocess.check_output([real_ps, "-p", str(supervisor), "-o", "command="], text=True).rstrip("\n")
     assert command.endswith(f" - launch {root} {state}"), command
     # task.json is already written: the task has exec'd.
+    record = json.loads((run / "task.json").read_text())
+    assert isinstance(record["boot"], int) == proc, (record, proc)
+    has_boot_id = pathlib.Path("/proc/sys/kernel/random/boot_id").exists()
+    assert isinstance(record["boot_id"], str) == has_boot_id, record
     if clock == "stepped":
         step.touch()
     elif clock == "legacy":
-        record = json.loads((run / "task.json").read_text())
-        assert isinstance(record.pop("boot"), int), record
+        del record["boot"], record["boot_id"]
         (run / "task.json").write_text(json.dumps(record))
     # This test alone ends the supervisor, and only the supervisor: task keeps running.
     os.kill(supervisor, signal.SIGKILL)
@@ -1596,6 +1607,15 @@ try:
     supervisor = active["pid"]
     command = subprocess.check_output([real_ps, "-p", str(supervisor), "-o", "command="], text=True).strip()
     assert supervisor != task_pid and command.endswith(f" - launch {root} {state}"), command
+    if case != "unavailable-zombie":
+        # With boot identity recorded, the tick comparison decides before the
+        # unknown-identity fallback is reached. Drop it, as a host without
+        # /proc records nothing there, so these cases exercise that fallback.
+        record = json.loads((run / "task.json").read_text())
+        assert isinstance(record["boot"], int) == Path("/proc/self/stat").exists(), record
+        record["boot"] = record["boot_id"] = None
+        (run / "task.json.tmp").write_text(json.dumps(record))
+        (run / "task.json.tmp").replace(run / "task.json")  # the first hook may be reading it
     os.kill(supervisor, signal.SIGKILL)  # fixture only; never signal preparation
     with (state / "run.lock").open("a") as probe:
         def unlocked():
@@ -1646,6 +1666,53 @@ print(f"OK: {case}: unknown start normalized; liveness and replacement preserved
 PYIDENTITY
     done
     rm "${TMP}/hook-bin/ps"
+
+    echo "==> SessionStart task identity: start ticks and boot ID decide; without /proc, lstart does"
+    python3 - "${REPO_ROOT}/scripts/session-start-remote.sh" "${TMP}" <<'PYTICKS'
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+script, fixture_tmp = sys.argv[1:]
+embedded = Path(script).read_text().split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+hook = {"__name__": "hook"}
+exec(embedded.split("\nrole = sys.argv[1]\n", 1)[0], hook)  # definitions only
+run = Path(tempfile.mkdtemp(dir=fixture_tmp))
+live = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+
+
+def alive(**record):
+    (run / "task.json").write_text(json.dumps(dict(record, pid=live.pid)))
+    return hook["task_alive"](run)
+
+
+try:
+    start = hook["process_start"](live.pid)[1]
+    assert start, "ps must report the live process start"
+    ticks, boot = hook["boot_start"](live.pid), hook["boot_id"]()
+    if Path("/proc/self/stat").exists():
+        assert isinstance(ticks, int), ticks
+        assert alive(start=start, boot=ticks, boot_id=boot), "the live task itself"
+        # lstart still matches, so only the tick comparison can reject these.
+        assert not alive(start=start, boot=ticks + 1, boot_id=boot), "a live PID with other ticks is reused"
+        assert alive(start=start, boot=ticks), "a record without a boot ID falls back as before"
+        if boot is not None:
+            assert not alive(start=start, boot=ticks, boot_id=boot + "-other"), "a record from another boot"
+    else:
+        print("SKIP: start ticks and boot ID need /proc; the no-/proc rows below still run")
+    # A host without /proc: no boot identity on either side, so the documented
+    # fallback is the wall-clock lstart, which a clock step does move.
+    hook["boot_start"] = hook["boot_id"] = lambda *pid: None
+    assert alive(start=start, boot=None, boot_id=None), "no /proc: matching lstart is alive"
+    assert not alive(start=start[:-4] + "1999", boot=None, boot_id=None), "no /proc: lstart decides"
+    assert alive(start=start, boot=12345, boot_id="recorded-elsewhere"), "no current identity: lstart decides"
+finally:
+    live.kill()
+    live.wait()
+print("OK: ticks and boot ID reject a reused live PID; without /proc lstart decides")
+PYTICKS
 
     echo "==> SessionStart bounds superseded run directories and never deletes one still in use"
     make_fixture hook-prune -
