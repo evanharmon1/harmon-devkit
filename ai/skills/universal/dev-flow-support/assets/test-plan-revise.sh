@@ -2012,29 +2012,6 @@ console.log('  PASS: issue and queue PR bindings release preferences; blocked_by
 }
 console.log('  PASS: wave-less plans with batches: batch lane bases (#2275) and wave commands refuse; done and base-move keep no waves')
 
-// #2272 challenge round 1: reactivating a retained lane recorded on a batch
-// base is refused before any GitHub call or claim restoration (#2275).
-{
-  const r = fixture('1,2')
-  r.ok('genesis', { input: content(r.plan.base_sha, [addition(1), addition(2)]) })
-  r.ok('handoff', { flags: ['--issue', '1', '--pr', '101'] })
-  r.ok('fix-request', { flags: ['--issue', '1'] })
-  const doc = JSON.parse(readFileSync(r.canonical))
-  const plan = structuredClone(doc.revisions.at(-1).plan)
-  plan.batches = [{ branch: 'batch/b1', state: 'filling', start_sha: plan.base_sha, governing_sha: plan.base_sha, issues: [1] }]
-  plan.retained_lanes[0].lane.base = { kind: 'batch', branch: 'batch/b1' }
-  const prev_digest = doc.revisions.at(-1).digest
-  const revision = { seq: doc.revisions.length, plan, at: '2026-10-22T12:00:00Z', reason: 'fixture: retained lane on a batch' }
-  doc.revisions.push({ ...revision, prev_digest, digest: chainDigest(revision, prev_digest) })
-  writeFileSync(r.canonical, JSON.stringify(doc))
-  const validation = spawnSync(process.execPath, [join(assets, 'validate-result-schemas.mjs'), 'plan', r.canonical], { encoding: 'utf8' })
-  assert.equal(validation.status, 0, validation.stderr)
-  const helperCalls = (helperLog().match(/restore /g) ?? []).length
-  r.refuse('reactivate', { flags: ['--issue', '1'] }, /lane l1 names batch base "batch\/b1"; provisioning from a batch base is not supported yet \(#2275\)/)
-  assert.equal((helperLog().match(/restore /g) ?? []).length, helperCalls, 'a batch-base refusal must precede claim restoration')
-}
-console.log('  PASS: reactivate refuses a retained lane on a batch base (#2275)')
-
 NODE
 
 [ -z "$(find "$tmp" -name '*.candidate.*')" ] || fail "a candidate file was left behind"

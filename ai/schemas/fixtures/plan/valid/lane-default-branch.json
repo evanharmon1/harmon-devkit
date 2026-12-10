@@ -74,7 +74,11 @@
                 "path": "a/**"
               }
             ],
-            "expansions": []
+            "expansions": [],
+            "base": {
+              "kind": "batch",
+              "branch": "batch/m7-1"
+            }
           },
           {
             "lane": "lane-2",
@@ -98,11 +102,13 @@
             "state": "filling",
             "start_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "governing_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "issues": []
+            "issues": [
+              1
+            ]
           }
         ]
       },
-      "digest": "8b75162605f56904f83881510fd9847e711e56042e15300e1f1ee1136b45b63c"
+      "digest": "92b3ae42e3d58f0f7718f1f72f6c5f61c47281bfb7ffce5b2afc5fc9d699082e"
     }
   ]
 }

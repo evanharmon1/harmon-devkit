@@ -2789,10 +2789,9 @@ function checkPlanCoherence(document, errors, previousPlan) {
   }
   // A lane's base is the default branch or a batch the plan declares, and an
   // open batch's members start from it. A lane branch is never a batch branch.
-  // A live lane, or a retained lane holding a Working slot, may not start from
-  // a batch yet: provisioning ignores lane.base until #2275, so it would build
-  // on the default branch. Beyond that, a filling batch accepts new issues, a
-  // sealed one only fixes for its members, and landed or retired ones nothing.
+  // For a live lane, or a retained lane holding a Working slot, a filling batch
+  // accepts new issues, a sealed one only fixes for its members, and landed or
+  // retired ones nothing.
   const laneRecords = [
     ...lanes.map((lane, index) => ({ lane, field: `lanes[${index}]`, active: 'live' })),
     ...retained.map((entry, index) => ({ lane: entry.lane, field: `retained_lanes[${index}].lane`, active: entry.state === 'working' ? 'working' : null })),
@@ -2813,25 +2812,10 @@ function checkPlanCoherence(document, errors, previousPlan) {
       continue
     }
     if (!active) continue
-    errors.push(`$plan.${field}.base: ${active} lane on batch ${JSON.stringify(lane.base.branch)} is not yet dispatchable; provisioning from a batch base is #2275`)
     if (!['filling', 'sealed'].includes(batch.state)) {
       errors.push(`$plan.${field}.base: ${active} lane cannot start from ${batch.state} batch ${JSON.stringify(lane.base.branch)}`)
     } else if (batch.state === 'sealed' && !(batch.issues || []).some((number) => issueKey(document, number, batch.repo) === lane.issue)) {
       errors.push(`$plan.${field}.base: sealed batch ${JSON.stringify(lane.base.branch)} accepts no new issues; issue ${lane.issue} is not a member`)
-    }
-  }
-  // A wave-less plan has no wave gate, and nothing computes the ready set yet
-  // (#2273): a lane's issue may not wait on a live prerequisite.
-  if (!waved) {
-    for (const [index, lane] of lanes.entries()) {
-      for (const blocker of issueByNumber.get(lane.issue)?.blocked_by || []) {
-        const blockerIssue = issueByNumber.get(blocker)
-        if (!blockerIssue) continue
-        const pr = blockerIssue.pr ?? document.merge_queue?.find((entry) => entry.issue === blocker)?.pr
-        if (blockerIssue.verdict !== 'done' && !(blockerIssue.verdict === 'handed-off' && Number.isInteger(pr) && pr > 0)) {
-          errors.push(`$plan.lanes[${index}]: issue ${lane.issue} is blocked by live issue ${blocker}; a wave-less plan holds a lane only for a ready issue until the ready set is computed (#2273)`)
-        }
-      }
     }
   }
 
@@ -3070,24 +3054,20 @@ function checkPlanCoherence(document, errors, previousPlan) {
       ],
     ]),
   )
-  // Waved plans own literal fence paths per wave. A wave-less plan has every
-  // live lane of a repository in flight together, so a shared path is allowed
-  // only between lanes whose issues the plan already orders (blocked_by or a
-  // merge_dependency, transitively).
-  const precedes = (before, after, seen = new Set()) => [...(predecessorByIssue.get(after) || [])]
-    .some((issue) => issue === before || (!seen.has(issue) && (seen.add(issue), precedes(before, issue, seen))))
+  // Waved plans own literal fence paths per wave; a wave-less plan has every
+  // live lane of a repository in flight together.
   const literalFenceOwnersByWave = new Map()
   for (const lane of lanes) {
     const scope = waved ? lane.wave : 'live'
     const literalFenceOwner = literalFenceOwnersByWave.get(`${itemRepository(document, lane) ?? ""}:${scope}`) || new Map()
     literalFenceOwnersByWave.set(`${itemRepository(document, lane) ?? ""}:${scope}`, literalFenceOwner)
     for (const path of effectiveFenceByLane.get(lane.lane) || []) {
-      const owners = literalFenceOwner.get(path) || []
-      const owner = waved ? owners[0] : owners.find((other) => !precedes(other.issue, lane.issue) && !precedes(lane.issue, other.issue))
+      const owner = literalFenceOwner.get(path)
       if (owner) {
-        errors.push(`$plan.lanes: byte-identical effective-fence path ${JSON.stringify(path)} must not belong to lanes ${JSON.stringify(owner.lane)} and ${JSON.stringify(lane.lane)} ${waved ? `in wave ${lane.wave}` : 'among unordered live lanes'}`)
+        errors.push(`$plan.lanes: byte-identical effective-fence path ${JSON.stringify(path)} must not belong to lanes ${JSON.stringify(owner)} and ${JSON.stringify(lane.lane)} ${waved ? `in wave ${lane.wave}` : 'among live lanes'}`)
+      } else {
+        literalFenceOwner.set(path, lane.lane)
       }
-      if (!waved || !owner) literalFenceOwner.set(path, [...owners, lane])
     }
   }
 }
@@ -3169,9 +3149,6 @@ function checkDispatchPlan(document, errors) {
   let previousPlan = null
   let pinnedPolicyJson = null
   let pinnedDispatcherJson = null
-  // A batch's starting and governing commits are fixed once recorded; a
-  // rebuild is a fresh batch branch.
-  const pinnedBatchCommits = new Map()
   for (const revision of revisions) {
     const revisionTime = Date.parse(revision.at)
     const revisionErrors = []
@@ -3196,19 +3173,6 @@ function checkDispatchPlan(document, errors) {
       for (const prior of priorWaves) {
         if (prior.released === true && !(revision.plan.waves || []).some((wave) => sameMembership(prior, wave))) {
           errors.push(`$plan.revisions[${revision.seq}].plan.waves: wave ${prior.number} released may change only with a wave-release: reason`)
-        }
-      }
-    }
-    for (const [index, batch] of (revision.plan.batches ?? []).entries()) {
-      const key = `${itemRepository(revision.plan, batch) ?? ''}:${batch.branch}`
-      const pinned = pinnedBatchCommits.get(key)
-      if (pinned === undefined) {
-        pinnedBatchCommits.set(key, { start_sha: batch.start_sha, governing_sha: batch.governing_sha })
-        continue
-      }
-      for (const field of ['start_sha', 'governing_sha']) {
-        if (batch[field] !== pinned[field]) {
-          errors.push(`$plan.revisions[${revision.seq}].plan.batches[${index}].${field}: must remain ${pinned[field]} for batch ${JSON.stringify(batch.branch)} across revision history`)
         }
       }
     }

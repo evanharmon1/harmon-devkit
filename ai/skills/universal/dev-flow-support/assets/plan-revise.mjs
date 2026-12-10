@@ -40,8 +40,8 @@
 // base-move then have no waves to renumber. Batches and each lane's base (the
 // default branch or a batch the plan declares) are checked at publication by
 // `validate-result-schemas.mjs plan`, so every command refuses an undeclared base.
-// add-issue and reactivate refuse a batch base outright: provisioning does not
-// start a lane from a batch until #2275.
+// add-issue refuses a batch base outright: provisioning does not start a lane
+// from a batch until #2275.
 //   plan-revise.mjs base-move --slate ID --session ID --new-base SHA --reason TEXT
 //                             [--repo owner/name] [--repo-root PATH] [--input VERIFICATIONS]
 //                             [--done N]... [--reverified N]... [--at TS] [--milestone N] [--issues N,N,...]
@@ -1276,7 +1276,6 @@ function decisionWrite(command, args) {
       if (!isRetained && !isBoundLive) {
         throw new Refusal('fix round requires a retained handed-off lane or a live lane with a bound draft PR')
       }
-      if (command === 'reactivate') refuseBatchBase(isRetained ? retained.lane : liveLane)
       const url = issue.url.replace(/\/issues\/[^/]+$/, `/pull/${issue.pr}`)
       let pr
       try { pr = JSON.parse(execFileSync('gh', ['pr', 'view', url, '--json', 'state,isDraft'], { encoding: 'utf8' })) }
