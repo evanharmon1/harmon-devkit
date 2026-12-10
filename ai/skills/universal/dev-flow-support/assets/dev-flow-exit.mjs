@@ -1983,7 +1983,7 @@ function foldLateRound(cycle, entries) {
 // Assembles completed cycles from integration rounds in order (the rules in
 // the section comment above), plus the review history: every head a new
 // completed cycle reviewed or a carry attested, with the round that did it.
-function assembleIntegrationCycles(rounds, accounting) {
+function assembleIntegrationCycles(rounds, accounting, settlements) {
   const cycles = [];
   const reviewed = [];
   let streak = 0;
@@ -2007,7 +2007,9 @@ function assembleIntegrationCycles(rounds, accounting) {
     // 3, …; a carry or a retry repeats the current one, a new one is exactly
     // the next, so no cycle is ever missing from the record.
     if (cc !== null) {
-      if (cc.cycle !== ordinal && cc.cycle !== ordinal + 1) {
+      const spentGap = settlements.hasGap(ordinal, cc.cycle,
+        new Date(settledAt(r)).toISOString());
+      if (cc.cycle !== ordinal && cc.cycle !== ordinal + 1 && !spentGap) {
         throw integrationIndeterminate(`integration round ${r.round} reports cycle ${cc.cycle} after cycle ${ordinal} — cycle ordinals run 1, 2, 3, … with a carry or retry repeating the current one`, "cycle-sequence");
       }
       ordinal = cc.cycle;
@@ -2036,10 +2038,12 @@ function assembleIntegrationCycles(rounds, accounting) {
       if (roundGating) streak = 0;
       continue;
     }
-    if (cc.cycle >= 2) {
+    // Spent ordinals are not earlier reviews whose remediation a finding can
+    // attack. The schema separately requires checkpoints from integration round 2.
+    if (cc.cycle >= 2 && latest) {
       const missing = entries.find((e) => e.checkpoint === undefined);
       if (missing) {
-        throw integrationIndeterminate(`${missing.finding_id} (cycle ${cc.cycle}) records no checkpoint — integration owes it from cycle 2`, "checkpoint-missing");
+        throw integrationIndeterminate(`${missing.finding_id} (cycle ${cc.cycle}) records no checkpoint after a completed review`, "checkpoint-missing");
       }
     }
     const cycle = {
@@ -2074,9 +2078,11 @@ function integrationCycle(r) {
   return r.checker?.cycle ?? r.pass.envelope.payload?.codex_cycle ?? null;
 }
 
-async function computeIntegrationExit(rounds, integrationCap, { pushes = [], preCycles = [], unrecorded = 0, confidence = new Map(), run = null, requiresCodex = integrationCap !== 0 } = {}) {
+async function computeIntegrationExit(rounds, integrationCap, { pushes = [], preCycles = [], unrecorded = 0, confidence = new Map(), run = null, recordDir = null, requiresCodex = integrationCap !== 0 } = {}) {
   // Deferred until invocation, after the CLI's closure delegation boundary.
   const { integrationCycleAccounting, authorizedCeiling } = await import("./lib/cap-authorizations.mjs");
+  const { integrationSettlementHistory } = await import("./lib/checker-cycle-history.mjs");
+  const settlements = integrationSettlementHistory(run, recordDir);
   const accounting = (cycle) => {
     let spend;
     try {
@@ -2094,8 +2100,10 @@ async function computeIntegrationExit(rounds, integrationCap, { pushes = [], pre
   };
   // Check incomplete attempts too: awaiting adjudication cannot hide spend.
   for (const r of rounds) accounting(integrationCycle(r));
+  const settledSpend = settlements.cycles.reduce((spent, cycle) =>
+    Math.max(spent, accounting(cycle).charged), 0);
   const ceiling = authorizedCeiling(run, "integration", integrationCap);
-  const { cycles, reviewed, streak, awaiting } = assembleIntegrationCycles(rounds, accounting);
+  const { cycles, reviewed, streak, awaiting } = assembleIntegrationCycles(rounds, accounting, settlements);
   validatePreCycleEvidence(preCycles, cycles, requiresCodex);
   // A remediation push is judged only by the rounds that completed before
   // its re-entry and reviewed another head, never by its findings' origin: a
@@ -2127,7 +2135,8 @@ async function computeIntegrationExit(rounds, integrationCap, { pushes = [], pre
       throw integrationIndeterminate(`the remediation push recorded at stage_transitions[${push.index}] names ${push.head}, a head already reviewed before that push`, "remediation-head-order");
     }
     const following = reviewed.filter((e) => e.at > push.at && e.at <= nextAt);
-    if (following.length === 0 && k !== pushes.length - 1) {
+    if (following.length === 0 && k !== pushes.length - 1 &&
+        !settlements.hasHead(push.head, push.at, nextAt)) {
       throw integrationIndeterminate(`the remediation push recorded at stage_transitions[${push.index}] names ${push.head}, but no cycle or carry reviewed anything before the next push`, "remediation-head-unreviewed");
     }
     // A carry attests an identical diff, so it can follow only a pure base
@@ -2149,7 +2158,7 @@ async function computeIntegrationExit(rounds, integrationCap, { pushes = [], pre
       }
     }
     // The state before the push: only rounds that reviewed another head.
-    const prefix = assembleIntegrationCycles(before.filter((r) => roundHead(r) !== push.head), accounting);
+    const prefix = assembleIntegrationCycles(before.filter((r) => roundHead(r) !== push.head), accounting, settlements);
     const prior = prefix.cycles.at(-1) ?? null;
     // A pure base reconciliation, or a push before the first cycle, has
     // nothing to judge. The reconciliation stays open after convergence: a
@@ -2193,16 +2202,21 @@ async function computeIntegrationExit(rounds, integrationCap, { pushes = [], pre
   }
   const latest = cycles.at(-1);
   if (awaiting !== null) return { ...base, outcome: "continue", reason: "awaiting_adjudication", action: "adjudicate" };
-  if (!latest) return { ...base, outcome: "continue", reason: "no_completed_cycle", action: "dispatch", next_round: 1 };
+  if (!latest) {
+    if (settledSpend >= ceiling) return { ...base, outcome: "capped", reason: "cap_reached_without_completed_cycle", action: "escalate" };
+    const ordinal = settlements.cycles.reduce((last, cycle) => Math.max(last, cycle.cycle), 0);
+    return { ...base, outcome: "continue", reason: "no_completed_cycle", action: "dispatch", next_round: ordinal + 1 };
+  }
   if (isTell(latest)) {
     return !latest.clean
       ? { ...base, outcome: "diverging", reason: "tell_with_gating_findings", action: "escalate" }
       : { ...base, outcome: "diverging", reason: "tell", action: "stop-fix-loop" };
   }
   if (streak >= 2) return { ...base, outcome: "converged", reason: "two_consecutive_clean", action: "settle-without-push" };
-  if (streak === 0 && latest.charged >= ceiling) return { ...base, outcome: "capped", reason: "cap_reached_with_gating_findings", action: "escalate" };
-  if (streak === 0) return { ...base, outcome: "continue", reason: "gating_findings", action: "fix", next_round: latest.cycle + 1 };
-  return { ...base, outcome: "continue", reason: "last_cycle_clean", action: "settle", next_round: latest.cycle + 1 };
+  if (streak === 0 && Math.max(latest.charged, settledSpend) >= ceiling) return { ...base, outcome: "capped", reason: "cap_reached_with_gating_findings", action: "escalate" };
+  const ordinal = settlements.cycles.reduce((last, cycle) => Math.max(last, cycle.cycle), latest.cycle);
+  if (streak === 0) return { ...base, outcome: "continue", reason: "gating_findings", action: "fix", next_round: ordinal + 1 };
+  return { ...base, outcome: "continue", reason: "last_cycle_clean", action: "settle", next_round: ordinal + 1 };
 }
 
 // The one entry point both the CLI and readiness-gate.sh use: load, validate,
@@ -2220,7 +2234,7 @@ async function integrationExitForRunDir(dir, { integrationCap, validatorPath = D
   const { codexRequired } = await import("./lib/integration-finder-requirements.mjs");
   const requiresCodex = codexRequired(runDir.runRecord, policy, integrationCap);
   return computeIntegrationExit(await loadIntegrationRounds(runDir, validatorPath), integrationCap, {
-    ...loadRemediationPushes(runDir.runRecord, runDir.adjudications, dir, integrationCap, requiresCodex), run: runDir.runRecord, requiresCodex,
+    ...loadRemediationPushes(runDir.runRecord, runDir.adjudications, dir, integrationCap, requiresCodex), run: runDir.runRecord, recordDir: dir, requiresCodex,
   });
 }
 
@@ -2557,6 +2571,7 @@ async function main() {
         {
           ...loadRemediationPushes(runDir.runRecord, runDir.adjudications, args.run, resolved.rounds.integration, requiresCodex),
           run: runDir.runRecord,
+          recordDir: args.run,
           requiresCodex,
         },
       );

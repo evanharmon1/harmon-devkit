@@ -19,7 +19,7 @@
 //   run-record.mjs intervention --slate ID --session ID --run-id ID --kind asked|other|prompt --note TEXT [--ruling FILE] [--at TS]
 //                               [--decision approved|denied --command TEXT [--answered-by orchestrator|human]]
 //   run-record.mjs integration-review-capture --slate ID --session ID --run-id ID --state FILE
-//                               --authority-kind reserve|attach|carry [--parent-authority-digest SHA256] [--repo-dir DIR] [--at TS]
+//                               --authority-kind reserve|attach|carry|settle [--parent-authority-digest SHA256] [--repo-dir DIR] [--at TS]
 //   run-record.mjs bind-pr      --slate ID --session ID --run-id ID --number N --url URL [--at TS]
 //   run-record.mjs promote [--check] --slate ID --session ID --run-id ID --head SHA --fingerprint TEXT --gate FILE [--exit TEXT] [--at TS]
 //   run-record.mjs takeover --slate ID --session ID --owner-token TOKEN --run-id ID --actor TEXT --reason TEXT --number N --url URL [--at TS]
@@ -117,7 +117,7 @@ import { AUTHORITY_NOTE_PREFIX, assertRemediationReviewSettled, unreceiptedRevie
 
 import { projectRecordBestEffort } from './stage-labels.mjs'
 
-import { checkerCycleHistory, terminalReviewHistory } from './lib/checker-cycle-history.mjs'
+import { checkerCycleHistory, terminalReviewHistory, settledCycleHistory, hasSettledCycleGap } from './lib/checker-cycle-history.mjs'
 
 const ASSET_DIR = dirname(realpathSync(fileURLToPath(import.meta.url)))
 const VALIDATOR = join(ASSET_DIR, 'validate-result-schemas.mjs')
@@ -2413,6 +2413,7 @@ export function assertFinderOrdinals(record, envelope, runDir) {
   }
   if (cycles.length === 0) return
   const history = terminalReviewHistory(record, runDir)
+  const spent = settledCycleHistory(record, runDir)
   for (const cycle of cycles) {
     const previous = history.flatMap((item) => item.cycles
       .filter((entry) => entry.finder === cycle.finder).map((entry) => entry.cycle))
@@ -2429,7 +2430,8 @@ export function assertFinderOrdinals(record, envelope, runDir) {
       }
     }
     const ordinal = Math.max(0, ...previous)
-    if (cycle.cycle !== ordinal && cycle.cycle !== ordinal + 1) {
+    if (cycle.cycle !== ordinal && cycle.cycle !== ordinal + 1 &&
+        !hasSettledCycleGap(spent, cycle.finder, ordinal, cycle.cycle, envelope.payload?.settled_at)) {
       const prefix = cycle.finder === 'codex-cloud' ? '' : `${cycle.finder} `
       throw new Refusal(`integration-history-incomplete: ${prefix}cycle ${cycle.cycle} follows receipted cycle ${ordinal}; capture and receipt each terminal integrator pass before moving its head. Restore original authenticated evidence through the owner recovery procedure; never fabricate a historical pass or renumber counters.`)
     }
@@ -2911,6 +2913,21 @@ function rederiveRetryReservation(source, record, context, parentDigest) {
       }
       retry.first_requested_at = origin.first_requested_at
     }
+    // Older captures have no live random identity. Keep their existing
+    // canonical retry path; they cannot authorize an exact-id settlement.
+    if (source.reservation_id == null) return retry
+    // Re-derive controls, but retain the live reservation's random identity
+    // and original clock boundary. A scratch reserve is not the paid request.
+    const controls = ['repo', 'pr', 'head', 'run_id', 'attempt', 'timeout_min',
+      'first_trigger_comment_id', 'charged_cycles', 'exempt_cycles', 'finder']
+    if (source.phase !== 'reserved' || source.trigger_comment_id != null ||
+        !/^[0-9a-f]{32}$/.test(source.reservation_id ?? '') || !TIMESTAMP.test(source.reserved_at ?? '') ||
+        !(Date.parse(source.reserved_at) >= Date.parse(origin.requested_at)) || Date.parse(source.reserved_at) > Date.now() ||
+        controls.some((key) => canonicalJson(source[key] ?? null) !== canonicalJson(retry[key] ?? null))) {
+      throw new Refusal('retry reservation live identity or controls differ from its canonical retained origin')
+    }
+    retry.reservation_id = source.reservation_id
+    retry.reserved_at = source.reserved_at
     return retry
   } catch (error) {
     throw new Refusal(`retry reservation did not complete the canonical retained-origin transition: ${(error.stderr || error.stdout || error.message).trim()}`)
@@ -2979,6 +2996,20 @@ function rederiveCarry(source, repoDir, record, context, parentDigest) {
 }
 
 function observeAuthority(kind, source, repoDir, record, context, parentDigest) {
+  if (kind === 'settle') {
+    const entries = retainedAuthorities(record, context)
+    const reserve = entries.find((entry) => entry.digest === parentDigest && entry.kind === 'reserve')
+    if (!reserve) throw new Refusal('settlement requires an exact retained reserve parent')
+    const state = reserve.authority.snapshot
+    const pr = ghJson(['pr', 'view', String(state.pr), '--repo', state.repo, '--json', 'state,isDraft,headRefOid'])
+    if (pr?.state !== 'OPEN' || pr.isDraft !== true || !/^[0-9a-f]{40}$/.test(pr.headRefOid ?? '') || pr.headRefOid === state.head) {
+      throw new Refusal('settlement capture requires an open draft whose head moved from the reservation')
+    }
+    const spent = Array.isArray(source.spent_reservations) ? source.spent_reservations.filter((item) => item.head === source.head &&
+      item.attempt === source.attempt && item.reserved_at === source.reserved_at) : null
+    // Retain just this settlement, not integrator-supplied historical entries.
+    return { ...source, settlement_head: pr.headRefOid, spent_reservations: spent }
+  }
   if (kind === 'reserve' && Number(source.attempt) === 2) source = rederiveRetryReservation(source, record, context, parentDigest)
   if (kind === 'attach') {
     let reservation
@@ -3094,7 +3125,7 @@ function captureIntegrationReviewAuthority(args) {
   const session = requireId('session', args.session)
   const runId = requireId('run-id', args['run-id'])
   const kind = args['authority-kind']
-  if (!['reserve', 'attach', 'carry'].includes(kind)) throw new UsageError('--authority-kind must be reserve, attach or carry')
+  if (!['reserve', 'attach', 'carry', 'settle'].includes(kind)) throw new UsageError('--authority-kind must be reserve, attach, carry or settle')
   let parentDigest = args['parent-authority-digest']
   if (parentDigest !== undefined && !/^[0-9a-f]{64}$/.test(parentDigest)) {
     throw new UsageError('--parent-authority-digest must be a 64-hex retained ruling digest')
@@ -3113,6 +3144,15 @@ function captureIntegrationReviewAuthority(args) {
   }
   const priorRecord = readJson(canonical, 'run record')
   const priorAuthorities = retainedAuthorities(priorRecord, { common, runId })
+  if (kind === 'settle') {
+    const matches = priorAuthorities.filter((entry) => entry.kind === 'reserve' &&
+      entry.authority.snapshot.reservation_id === source.reservation_id &&
+      entry.authority.snapshot.run_id === source.run_id)
+    if (matches.length !== 1 || (parentDigest !== undefined && parentDigest !== matches[0].digest)) {
+      throw new Refusal('settlement requires one exact retained reservation identity')
+    }
+    parentDigest = matches[0].digest
+  }
   if (kind === 'reserve' && Number(source.attempt) === 2) {
     try {
       // Persist the canonical selected parent even when this first retry did
