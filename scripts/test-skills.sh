@@ -980,6 +980,22 @@ write_manifest v0.0.0-test universal frontend
 
 run_sync() { (cd "$CON" && bash "$SCRIPTS/sync-skills.sh" "$@"); }
 
+# Follow the manual include instructions through Task's public entry points.
+# Extract the actual include example so a future namespace change is exercised.
+manual_consumer="$TMPROOT/manual-include"
+mkdir -p "$manual_consumer/scripts"
+cp "$CON/.skills-sync.yaml" "$manual_consumer/"
+cp "$SCRIPTS/sync-skills.sh" "$manual_consumer/scripts/"
+cp "$repo/templates/skills-sync/Taskfile.skills.yml" "$manual_consumer/"
+{
+    echo 'version: "3"'
+    sed -n '/^#   includes:/,/^#$/s/^#   //p' "$manual_consumer/Taskfile.skills.yml"
+} >"$manual_consumer/Taskfile.yml"
+for entrypoint in sync:skills verify:skills verify:skills:offline; do
+    expect_ok "manual include exposes task $entrypoint" task -d "$manual_consumer" "$entrypoint"
+done
+expect_ok "manual include installs the nested skill helper" test -f "$manual_consumer/vendored/skills/fe-one/assets/helper.sh"
+
 # Before the first sync there is no provenance -> drift checks skip cleanly.
 # This is what keeps a fresh scaffold's CI + pre-push green until first sync.
 expect_ok "verify skips cleanly before first sync (no clone)" run_sync verify
@@ -1089,6 +1105,137 @@ expect_ok "sync succeeds alongside a pre-existing local skill" run_sync_at "$CM"
 expect_ok "local skill survives the sync" test -f "$CM/vendored/skills/local-note/SKILL.md"
 expect_ok "managed line lists exactly the vendored dirs" \
     grep -q "^# managed: fe-one, uni-one$" "$CM/vendored/skills/.SKILLS_PROVENANCE"
+
+# A failed copy after a complete skill has been staged must not publish a
+# partial live directory. The test-local cp wrapper fails only after copying
+# the requested source, which leaves the engine's ready journal behind for a
+# real retry (the engine itself has no test-only fault-injection switch).
+CR="$TMPROOT/consumer-recovery"
+mkdir -p "$CR/vendored/skills" "$CR/fault-bin"
+write_manifest_at "$CR" v0.0.0-test universal frontend
+mkskill "$CR/vendored/skills/local-note" local-note "LOCAL skill — recovery must never touch this."
+{
+    echo '#!/usr/bin/env bash'
+    echo 'set -euo pipefail'
+    echo '/bin/cp "$@"'
+    echo 'input=""'
+    echo 'for arg in "$@"; do'
+    echo '    case "$arg" in -*) continue ;; esac'
+    echo '    input="$arg"'
+    echo '    break'
+    echo 'done'
+    echo 'if [ -n "${SYNC_TEST_CP_MATCH:-}" ] && [ ! -e "${SYNC_TEST_CP_MARKER:?}" ]; then'
+    echo '    case "$input" in *"$SYNC_TEST_CP_MATCH"*) : >"$SYNC_TEST_CP_MARKER"; exit 75 ;; esac'
+    echo 'fi'
+} >"$CR/fault-bin/cp"
+chmod +x "$CR/fault-bin/cp"
+run_sync_fault_at() {
+    local dir="$1" match="$2"
+    (
+        cd "$dir"
+        PATH="$dir/fault-bin:$PATH" \
+            SYNC_TEST_CP_MATCH="$match" \
+            SYNC_TEST_CP_MARKER="$dir/cp-interrupted" \
+            bash "$SCRIPTS/sync-skills.sh" sync
+    )
+}
+
+expect_fail "interruption during staged skill copy leaves a recoverable journal" \
+    run_sync_fault_at "$CR" '/.SKILLS_SYNC_JOURNAL/new/uni-one'
+expect_ok "interrupted copy never publishes a partial skill directory" \
+    test ! -e "$CR/vendored/skills/uni-one"
+expect_ok "interrupted copy preserves local skills" \
+    test -f "$CR/vendored/skills/local-note/SKILL.md"
+expect_fail_contains "networked verify reports the interrupted skills transaction" \
+    "interrupted skills sync detected" run_sync_at "$CR" verify
+expect_fail_contains "offline verify reports the interrupted skills transaction" \
+    "interrupted skills sync detected" run_sync_at "$CR" verify-offline
+
+# A changed manifest cannot consume the journal. Restoring the matching
+# manifest leaves the journal retryable, and a path a user creates meanwhile
+# remains theirs rather than being overwritten by the resumed install.
+write_manifest_at "$CR" v0.0.0-test universal
+expect_fail_contains "manifest changes cannot resume an interrupted transaction" \
+    "does not match the current manifest" run_sync_at "$CR" sync
+write_manifest_at "$CR" v0.0.0-test universal frontend
+mkskill "$CR/vendored/skills/uni-one" uni-one "LOCAL path created while sync was interrupted."
+expect_fail_contains "recovery refuses a changed destination path" \
+    "appeared or changed while sync was interrupted" run_sync_at "$CR" sync
+expect_ok "recovery leaves a changed destination path intact" \
+    grep -q "LOCAL path created" "$CR/vendored/skills/uni-one/SKILL.md"
+rm -rf "$CR/vendored/skills/uni-one"
+expect_ok "matching manifest safely retries the interrupted transaction" run_sync_at "$CR" sync
+expect_ok "successful retry consumes the skills journal" \
+    test ! -e "$CR/vendored/skills/.SKILLS_SYNC_JOURNAL"
+expect_ok "successful retry preserves local skills" \
+    test -f "$CR/vendored/skills/local-note/SKILL.md"
+
+# The final provenance replacement is separately atomic. Interrupt just after
+# its private copy, then confirm verification refuses the incomplete state and
+# a matching retry can complete it.
+CRP="$TMPROOT/consumer-recovery-provenance"
+mkdir -p "$CRP/vendored/skills"
+write_manifest_at "$CRP" v0.0.0-test universal
+cp "$CR/fault-bin/cp" "$CRP/cp"
+mkdir "$CRP/fault-bin"
+mv "$CRP/cp" "$CRP/fault-bin/cp"
+expect_fail "interruption while staging provenance leaves a recoverable journal" \
+    run_sync_fault_at "$CRP" '/.SKILLS_SYNC_JOURNAL/new/.SKILLS_PROVENANCE'
+expect_fail_contains "verification detects interrupted provenance publication" \
+    "interrupted skills sync detected" run_sync_at "$CRP" verify-offline
+expect_ok "retry completes interrupted provenance publication" run_sync_at "$CRP" sync
+expect_ok "retry removes the provenance journal" \
+    test ! -e "$CRP/vendored/skills/.SKILLS_SYNC_JOURNAL"
+
+# An unchanged manifest can point at a branch whose tip advances mid-sync.
+# Finish the interrupted generation first, then let a fresh sync advance it.
+moving_source="$TMPROOT/moving-source"
+moving_consumer="$TMPROOT/moving-consumer"
+git clone -q "$SRC" "$moving_source"
+git -C "$moving_source" switch -qc fixture-moving v0.0.0-test
+mkdir -p "$moving_consumer/fault-bin"
+cp "$CR/fault-bin/cp" "$moving_consumer/fault-bin/cp"
+SRC="$moving_source" write_manifest_at "$moving_consumer" fixture-moving universal
+expect_fail "interrupt a sync from a branch pin" \
+    run_sync_fault_at "$moving_consumer" '/.SKILLS_SYNC_JOURNAL/new/uni-one'
+echo "new branch tip" >"$moving_source/ai/skills/universal/uni-one/version.txt"
+git_commit_all "$moving_source" "advance fixture branch"
+expect_ok "retry completes the original generation after branch movement" run_sync_at "$moving_consumer" sync
+expect_ok "retry installs the interrupted generation's payload" test -f "$moving_consumer/vendored/skills/uni-one/SKILL.md"
+expect_ok "retry does not mix the later branch tip into recovered bytes" test ! -e "$moving_consumer/vendored/skills/uni-one/version.txt"
+expect_ok "a fresh sync advances to the new branch tip" run_sync_at "$moving_consumer" sync
+expect_ok "new branch bytes arrive together" grep -Fxq "new branch tip" "$moving_consumer/vendored/skills/uni-one/version.txt"
+
+# Interrupt recursive garbage collection after removing one recovery file.
+# The committed install must remain verifiable even if cleanup never resumes.
+cleanup_consumer="$TMPROOT/consumer-cleanup"
+mkdir -p "$cleanup_consumer/fault-bin"
+write_manifest_at "$cleanup_consumer" v0.0.0-test universal
+cat >"$cleanup_consumer/fault-bin/rm" <<'SH'
+#!/usr/bin/env bash
+set -eu
+for operand in "$@"; do
+    case "$operand" in -*) continue ;; esac
+    case "$operand" in
+        vendored/skills/*)
+            ready=$(find "$operand" -type f -name READY -print 2>/dev/null | head -n 1)
+            if [ -n "$ready" ]; then
+                /bin/rm -f "$ready"
+                touch "$CLEANUP_INTERRUPTED"
+                exit 75
+            fi
+            ;;
+    esac
+done
+exec /bin/rm "$@"
+SH
+chmod +x "$cleanup_consumer/fault-bin/rm"
+PATH="$cleanup_consumer/fault-bin:$PATH" CLEANUP_INTERRUPTED="$cleanup_consumer/interrupted" \
+    run_sync_at "$cleanup_consumer" sync >"$cleanup_consumer/sync.log" 2>&1 || :
+expect_ok "the cleanup interruption fixture ran" test -f "$cleanup_consumer/interrupted"
+expect_ok "offline verification survives interrupted garbage collection" run_sync_at "$cleanup_consumer" verify-offline
+expect_ok "online verification survives interrupted garbage collection" run_sync_at "$cleanup_consumer" verify
+expect_ok "the next sync succeeds after partial garbage collection" run_sync_at "$cleanup_consumer" sync
 
 # (b) verify ignores local-skill edits but still catches vendored drift.
 expect_ok "verify passes with a local skill present" run_sync_at "$CM" verify

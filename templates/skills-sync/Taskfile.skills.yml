@@ -4,7 +4,9 @@
 # this file from it:
 #
 #   includes:
-#     skills: ./Taskfile.skills.yml
+#     skills:
+#       taskfile: ./Taskfile.skills.yml
+#       flatten: true
 #
 # Requires `scripts/sync-skills.sh` (copy it from harmon-devkit) and `yq`.
 # Action-first names (`sync:skills`, not `skills:sync`) match the harmon-init

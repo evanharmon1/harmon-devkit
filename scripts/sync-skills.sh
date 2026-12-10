@@ -73,12 +73,24 @@ STATUS_NEVER_VENDORED=10
 STATUS_PIN_MOVED=11
 STATUS_UPSTREAM_NEWER=12
 
+# A synchronisation journal lives in the shared skills destination while the
+# installed tree is between provenance generations. It makes interruption a
+# visible state instead of letting a missing stamp look like a fresh scaffold.
+JOURNAL_NAME=".SKILLS_SYNC_JOURNAL"
+
 WORKDIR=""
+STAGEDIR=""
+LOCKFD=""
 # Keep the trap's own exit status at 0 — when WORKDIR is unset (the
 # verify-offline path) a bare `[ -n "$WORKDIR" ] && rm` would return non-zero
 # and clobber the script's real exit code.
 cleanup() {
     [ -n "$WORKDIR" ] && rm -rf "$WORKDIR"
+    [ -n "$STAGEDIR" ] && rm -rf "$STAGEDIR"
+    if [ -n "$LOCKFD" ]; then
+        exec 9<&-
+        LOCKFD=""
+    fi
     return 0
 }
 trap cleanup EXIT
@@ -376,6 +388,303 @@ EOF
 prov_list() {
     prov_field "$1" "$2" | tr ',' '\n' |
         sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | grep -v '^$' | sort || true
+}
+
+# names_equal LEFT RIGHT — compare two newline name lists as sets.
+names_equal() {
+    [ "$(printf '%s\n' "$1" | grep -v '^$' | sort -u)" = \
+        "$(printf '%s\n' "$2" | grep -v '^$' | sort -u)" ]
+}
+
+names_csv() {
+    printf '%s\n' "$1" | grep -v '^$' | sort -u | paste -sd ',' - |
+        sed 's/,/, /g' || true
+}
+
+journal_path() {
+    printf '%s/%s' "$1" "$JOURNAL_NAME"
+}
+
+# retire_sync_journal DEST — make completed recovery state invisible before
+# deleting it. A crash during recursive cleanup then leaves only private
+# discarded scratch, never a journal that blocks verify or the next sync.
+retire_sync_journal() {
+    _rsj_path="$(journal_path "$1")"
+    _rsj_cleanup="$(mktemp -d "$1/.skills-sync-cleanup.XXXXXX")"
+    mv "$_rsj_path" "$_rsj_cleanup/journal"
+    rm -rf "$_rsj_cleanup"
+}
+
+journal_resolved_commit() {
+    _jrc_plan="$(journal_path "$1")/plan"
+    [ -f "$_jrc_plan" ] && [ ! -L "$_jrc_plan" ] ||
+        die "interrupted skills sync journal '$_jrc_plan' is incomplete — inspect it before re-syncing"
+    _jrc_commit="$(prov_field "$_jrc_plan" "resolved")"
+    [[ "$_jrc_commit" =~ ^[0-9a-fA-F]{40}$ ]] ||
+        die "interrupted skills sync journal has an invalid recorded commit — inspect it before re-syncing"
+    printf '%s\n' "$_jrc_commit"
+}
+
+# checkout_recorded_commit CLONE COMMIT — a moving branch may advance while a
+# ready journal waits. Fetch the exact recorded object from the same source and
+# resume that generation; the following ordinary sync will pick up the move.
+checkout_recorded_commit() {
+    git -C "$1" fetch --quiet --depth 1 origin "$2" ||
+        die "recorded interrupted-sync commit '$2' is no longer available from the manifest source"
+    git -C "$1" checkout --quiet --detach "$2" ||
+        die "could not check out recorded interrupted-sync commit '$2'"
+    _crc_actual="$(git -C "$1" rev-parse HEAD)"
+    [ "$_crc_actual" = "$2" ] ||
+        die "manifest source returned a different commit while resuming interrupted sync"
+}
+
+# acquire_sync_lock DEST — prevent two writers from creating competing plans.
+# The descriptor stays open in this shell, so the kernel releases the lock on
+# every exit path, including SIGKILL. Linux hosts use flock(1); macOS uses
+# Perl's Fcntl flock on the inherited descriptor. A host with neither refuses
+# to sync rather than risking concurrent journal writers.
+acquire_sync_lock() {
+    exec 9<"$1"
+    if command -v flock >/dev/null 2>&1; then
+        flock -n 9 || die "another skills sync is already writing '$1'"
+    elif command -v perl >/dev/null 2>&1; then
+        perl -MFcntl=:flock -e 'flock(STDIN, LOCK_EX | LOCK_NB) or exit 1' <&9 ||
+            die "another skills sync is already writing '$1'"
+    else
+        die "sync requires flock (Linux) or Perl with Fcntl flock (macOS) to serialize skills writes"
+    fi
+    LOCKFD=9
+}
+
+# tree_equal uses Git's no-index comparison with attributes, text conversion,
+# and external diff disabled. It observes tree shape, symlinks, executable
+# modes, and bytes without following a symlink as diff -r can.
+tree_equal() {
+    git -c core.attributesfile=/dev/null -c diff.external= \
+        diff --no-index --no-ext-diff --no-textconv -- "$1" "$2" \
+        >/dev/null 2>&1
+}
+
+# Journal path components are recovery authority. Do not follow a symlink from
+# a destination-controlled journal into another part of the checkout while
+# recovering or publishing. Payloads may legitimately contain symlinks, so
+# this validates only each directory root the writer traverses.
+assert_real_directory() {
+    _ard_tree="$1" _ard_label="$2"
+    [ -d "$_ard_tree" ] && [ ! -L "$_ard_tree" ] ||
+        die "$_ard_label must be a real directory, not a symlink"
+}
+
+assert_safe_journal_tree() {
+    _asjt_path="$1"
+    assert_real_directory "$_asjt_path/new" "interrupted skills sync journal new tree"
+    assert_real_directory "$_asjt_path/old" "interrupted skills sync journal old tree"
+    [ -f "$_asjt_path/new/.SKILLS_PROVENANCE" ] && [ ! -L "$_asjt_path/new/.SKILLS_PROVENANCE" ] ||
+        die "interrupted skills sync journal has unsafe new provenance"
+    if [ -e "$_asjt_path/old/.SKILLS_PROVENANCE" ] || [ -L "$_asjt_path/old/.SKILLS_PROVENANCE" ]; then
+        [ -f "$_asjt_path/old/.SKILLS_PROVENANCE" ] && [ ! -L "$_asjt_path/old/.SKILLS_PROVENANCE" ] ||
+            die "interrupted skills sync journal has unsafe old provenance"
+    fi
+    for _asjt_entry in "$_asjt_path/new"/* "$_asjt_path/old"/*; do
+        [ -e "$_asjt_entry" ] || [ -L "$_asjt_entry" ] || continue
+        [ -d "$_asjt_entry" ] && [ ! -L "$_asjt_entry" ] ||
+            die "interrupted skills sync journal contains an unsafe entry ($_asjt_entry)"
+    done
+}
+
+journal_field_equals() {
+    grep -Fqx -- "# $2: $3" "$1/plan" ||
+        die "interrupted skills sync journal '$1' does not match the current manifest — inspect it before re-syncing"
+}
+
+assert_no_sync_journal() {
+    _ansj_path="$(journal_path "$1")"
+    if [ -e "$_ansj_path" ] || [ -L "$_ansj_path" ]; then
+        die "interrupted skills sync detected ($_ansj_path) — re-run 'task sync:skills' with the same manifest before verifying"
+    fi
+}
+
+# prepare_sync_journal DEST OLD INCOMING RESOLVED AGENTS_DEST SCHEMAS_DEST
+# stages every new skill and the next provenance before touching the live tree.
+# The ready journal is published by a same-directory rename, so an interrupted
+# copy remains disposable scratch and never becomes recovery authority.
+prepare_sync_journal() {
+    _psj_dest="$1" _psj_old="$2" _psj_incoming="$3" _psj_resolved="$4"
+    _psj_journal="$(journal_path "$_psj_dest")"
+    [ ! -e "$_psj_journal" ] && [ ! -L "$_psj_journal" ] ||
+        die "interrupted skills sync journal '$_psj_journal' already exists — inspect it before syncing"
+    STAGEDIR="$(mktemp -d "$_psj_dest/.skills-sync-stage.XXXXXX")"
+    _psj_stage="$STAGEDIR"
+    mkdir "$_psj_stage/new" "$_psj_stage/old"
+    if [ -f "$_psj_dest/.SKILLS_PROVENANCE" ]; then
+        cp "$_psj_dest/.SKILLS_PROVENANCE" "$_psj_stage/old/.SKILLS_PROVENANCE"
+    fi
+    {
+        echo "# source: $(manifest_get '.source.repo')"
+        echo "# ref: $(manifest_get '.source.ref')"
+        echo "# resolved: $_psj_resolved"
+        echo "# dest: $_psj_dest"
+        echo "# path: $(manifest_get '.source.path // "ai/skills"')"
+        echo "# categories: $(manifest_get '.categories | join(", ")')"
+        echo "# incoming: $(names_csv "$_psj_incoming")"
+    } >"$_psj_stage/plan.tmp"
+    mv "$_psj_stage/plan.tmp" "$_psj_stage/plan"
+    while IFS= read -r _psj_name; do
+        [ -n "$_psj_name" ] || continue
+        cp -R "$WORKDIR/vendor/$_psj_name" "$_psj_stage/new/$_psj_name"
+    done <<EOF
+$_psj_incoming
+EOF
+    write_provenance "$_psj_stage/new/.SKILLS_PROVENANCE.tmp" "$_psj_incoming" \
+        "$_psj_resolved" "$5" "$6"
+    mv "$_psj_stage/new/.SKILLS_PROVENANCE.tmp" "$_psj_stage/new/.SKILLS_PROVENANCE"
+    printf '%s\n' ready >"$_psj_stage/READY.tmp"
+    mv "$_psj_stage/READY.tmp" "$_psj_stage/READY"
+    mv "$_psj_stage" "$_psj_journal"
+    STAGEDIR=""
+    assert_safe_journal_tree "$_psj_journal"
+}
+
+# load_sync_journal DEST INCOMING RESOLVED AGENTS_DEST SCHEMAS_DEST validates
+# recovery material against both the current manifest and the pinned checkout.
+load_sync_journal() {
+    _lsj_path="$(journal_path "$1")"
+    [ -d "$_lsj_path" ] && [ ! -L "$_lsj_path" ] &&
+        [ -f "$_lsj_path/READY" ] && [ ! -L "$_lsj_path/READY" ] &&
+        [ -f "$_lsj_path/plan" ] && [ ! -L "$_lsj_path/plan" ] &&
+        [ -d "$_lsj_path/new" ] && [ -d "$_lsj_path/old" ] ||
+        die "interrupted skills sync journal '$_lsj_path' is incomplete — inspect it before re-syncing"
+    assert_safe_journal_tree "$_lsj_path"
+    journal_field_equals "$_lsj_path" "source" "$(manifest_get '.source.repo')"
+    journal_field_equals "$_lsj_path" "ref" "$(manifest_get '.source.ref')"
+    journal_field_equals "$_lsj_path" "resolved" "$3"
+    journal_field_equals "$_lsj_path" "dest" "$1"
+    journal_field_equals "$_lsj_path" "path" "$(manifest_get '.source.path // "ai/skills"')"
+    journal_field_equals "$_lsj_path" "categories" "$(manifest_get '.categories | join(", ")')"
+    names_equal "$(prov_list "$_lsj_path/plan" "incoming")" "$2" ||
+        die "interrupted skills sync journal '$_lsj_path' does not match the current incoming skills — inspect it before re-syncing"
+    names_equal "$(list_skill_dirs "$_lsj_path/new")" "$2" ||
+        die "interrupted skills sync journal '$_lsj_path' has an unexpected staged skill set — inspect it before re-syncing"
+    write_provenance "$WORKDIR/expected-provenance" "$2" "$3" "$4" "$5"
+    cmp -s "$_lsj_path/new/.SKILLS_PROVENANCE" "$WORKDIR/expected-provenance" ||
+        die "interrupted skills sync journal '$_lsj_path' has unexpected staged provenance — inspect it before re-syncing"
+    while IFS= read -r _lsj_name; do
+        [ -n "$_lsj_name" ] || continue
+        assert_sane_name "$_lsj_name"
+        assert_real_directory "$_lsj_path/new/$_lsj_name" "staged skill '$_lsj_name'"
+        tree_equal "$_lsj_path/new/$_lsj_name" "$WORKDIR/vendor/$_lsj_name" ||
+            die "interrupted skills sync journal '$_lsj_path' differs from the pinned source — inspect it before re-syncing"
+    done <<EOF
+$2
+EOF
+    # The original stamp must remain live until the final publication. It is
+    # the sole authorization for any old managed directory the recovery may
+    # remove; a journal list is never sufficient authority for deletion.
+    _lsj_prov="$1/.SKILLS_PROVENANCE"
+    if [ -e "$_lsj_path/PUBLISHED" ] || [ -L "$_lsj_path/PUBLISHED" ]; then
+        [ -f "$_lsj_path/PUBLISHED" ] && [ ! -L "$_lsj_path/PUBLISHED" ] &&
+            grep -Fqx published "$_lsj_path/PUBLISHED" ||
+            die "interrupted skills sync journal has unsafe publication marker"
+        [ ! -L "$_lsj_prov" ] ||
+            die "skills provenance changed while sync was interrupted — inspect it before retrying"
+        if cmp -s "$_lsj_prov" "$_lsj_path/new/.SKILLS_PROVENANCE"; then
+            SYNC_JOURNAL_COMPLETE=1
+            return 0
+        fi
+    fi
+    if [ -f "$_lsj_path/old/.SKILLS_PROVENANCE" ]; then
+        [ ! -L "$_lsj_prov" ] ||
+            die "skills provenance changed while sync was interrupted — inspect it before retrying"
+        cmp -s "$_lsj_prov" "$_lsj_path/old/.SKILLS_PROVENANCE" ||
+            die "skills provenance changed while sync was interrupted — inspect it before retrying"
+    elif [ -e "$_lsj_prov" ] || [ -L "$_lsj_prov" ]; then
+        die "skills provenance appeared while sync was interrupted — inspect it before retrying"
+    fi
+}
+
+# publish_one_skill JOURNAL DEST NAME OLD_MANAGED publishes a complete staged
+# directory by rename. Only a name still authorized by the old provenance may
+# be removed. A new name already present must exactly match the staged input.
+publish_one_skill() {
+    _pos_journal="$1" _pos_dest="$2" _pos_name="$3" _pos_old="$4"
+    _pos_target="$_pos_dest/$_pos_name"
+    _pos_staged="$_pos_journal/new/$_pos_name"
+    assert_real_directory "$_pos_staged" "staged skill '$_pos_name'"
+    if grep -Fqx "$_pos_name" <<<"$_pos_old" &&
+        [ ! -e "$_pos_journal/old/$_pos_name" ] && [ ! -L "$_pos_journal/old/$_pos_name" ]; then
+        if [ -e "$_pos_target" ] || [ -L "$_pos_target" ]; then
+            assert_real_directory "$_pos_target" "managed skill '$_pos_name'"
+            mv "$_pos_target" "$_pos_journal/old/$_pos_name"
+        fi
+    fi
+    if [ -e "$_pos_journal/old/$_pos_name" ] || [ -L "$_pos_journal/old/$_pos_name" ]; then
+        assert_real_directory "$_pos_journal/old/$_pos_name" "saved managed skill '$_pos_name'"
+    fi
+    if [ -e "$_pos_target" ] || [ -L "$_pos_target" ]; then
+        assert_real_directory "$_pos_target" "published skill '$_pos_name'"
+        tree_equal "$_pos_target" "$_pos_staged" ||
+            die "local skill '$_pos_name' appeared or changed while sync was interrupted — inspect it before retrying"
+        return 0
+    fi
+    _pos_publish="$(mktemp -d "$_pos_journal/.publish.XXXXXX")"
+    cp -R "$_pos_staged" "$_pos_publish/$_pos_name"
+    mv "$_pos_publish/$_pos_name" "$_pos_target"
+    rmdir "$_pos_publish"
+}
+
+# apply_sync_journal DEST OLD INCOMING atomically publishes each staged skill,
+# then atomically replaces the provenance stamp last. The original stamp stays
+# live until this final move, so it remains the only authority for removals.
+apply_sync_journal() {
+    _asj_dest="$1" _asj_old="$2" _asj_incoming="$3"
+    _asj_path="$(journal_path "$_asj_dest")"
+    if [ "${SYNC_JOURNAL_COMPLETE:-0}" -eq 1 ]; then
+        retire_sync_journal "$_asj_dest"
+        return 0
+    fi
+    while IFS= read -r _asj_name; do
+        [ -n "$_asj_name" ] || continue
+        assert_sane_name "$_asj_name"
+        if ! grep -Fqx "$_asj_name" <<<"$_asj_incoming"; then
+            if [ ! -e "$_asj_path/old/$_asj_name" ] && [ ! -L "$_asj_path/old/$_asj_name" ] &&
+                { [ -e "$_asj_dest/$_asj_name" ] || [ -L "$_asj_dest/$_asj_name" ]; }; then
+                assert_real_directory "$_asj_dest/$_asj_name" "managed skill '$_asj_name'"
+                mv "$_asj_dest/$_asj_name" "$_asj_path/old/$_asj_name"
+            elif [ -e "$_asj_dest/$_asj_name" ] || [ -L "$_asj_dest/$_asj_name" ]; then
+                assert_real_directory "$_asj_path/old/$_asj_name" "saved managed skill '$_asj_name'"
+                die "local skill '$_asj_name' appeared while sync was interrupted — inspect it before retrying"
+            fi
+        fi
+    done <<EOF
+$_asj_old
+EOF
+    while IFS= read -r _asj_name; do
+        [ -n "$_asj_name" ] || continue
+        publish_one_skill "$_asj_path" "$_asj_dest" "$_asj_name" "$_asj_old"
+    done <<EOF
+$_asj_incoming
+EOF
+    _asj_prov="$_asj_dest/.SKILLS_PROVENANCE"
+    if [ -e "$_asj_path/PUBLISHED" ] || [ -L "$_asj_path/PUBLISHED" ]; then
+        [ -f "$_asj_path/PUBLISHED" ] && [ ! -L "$_asj_path/PUBLISHED" ] &&
+            grep -Fqx published "$_asj_path/PUBLISHED" ||
+            die "interrupted skills sync journal has unsafe publication marker"
+    fi
+    _asj_marker="$(mktemp "$_asj_path/.PUBLISHED.XXXXXX")"
+    printf '%s\n' published >"$_asj_marker"
+    mv "$_asj_marker" "$_asj_path/PUBLISHED"
+    if [ -f "$_asj_path/old/.SKILLS_PROVENANCE" ]; then
+        [ ! -L "$_asj_prov" ] ||
+            die "skills provenance changed while sync was interrupted — inspect it before retrying"
+        cmp -s "$_asj_prov" "$_asj_path/old/.SKILLS_PROVENANCE" ||
+            die "skills provenance changed while sync was interrupted — inspect it before retrying"
+    elif [ -e "$_asj_prov" ] || [ -L "$_asj_prov" ]; then
+        die "skills provenance appeared while sync was interrupted — inspect it before retrying"
+    fi
+    _asj_publish="$(mktemp "$_asj_path/.publish-provenance.XXXXXX")"
+    cp "$_asj_path/new/.SKILLS_PROVENANCE" "$_asj_publish"
+    mv "$_asj_publish" "$_asj_prov"
+    retire_sync_journal "$_asj_dest"
 }
 
 # clone_ref REF OUTDIR — shallow-clone the manifest source at REF into OUTDIR
@@ -1020,6 +1329,8 @@ cmd_sync() {
     # dest is committed config (.skills-sync.yaml), but sync deletes paths under
     # it — so refuse anything that could reach outside the repo before any rm.
     assert_safe_dest "$dest" "skills"
+    mkdir -p "$dest"
+    acquire_sync_lock "$dest"
     # Validate the agents and schemas dests too, before the skills pass starts
     # deleting: a manifest that would be rejected halfway through should be
     # rejected before anything is removed.
@@ -1027,12 +1338,20 @@ cmd_sync() {
     if schemas_enabled; then schemas_dest >/dev/null; fi
     ref="$(manifest_get '.source.ref')"
     [ -n "$ref" ] && [ "$ref" != "null" ] || die "manifest: .source.ref is required"
+    prov="$dest/.SKILLS_PROVENANCE"
+    journal="$(journal_path "$dest")"
 
     resolved="$(clone_ref "$ref" "$WORKDIR/devkit")"
+    if [ -e "$journal" ] || [ -L "$journal" ]; then
+        _cs_recorded="$(journal_resolved_commit "$dest")"
+        if [ "$_cs_recorded" != "$resolved" ]; then
+            checkout_recorded_commit "$WORKDIR/devkit" "$_cs_recorded"
+            resolved="$_cs_recorded"
+        fi
+    fi
     vendor_categories "$WORKDIR/devkit" "$(manifest_get '.categories[]')" "$WORKDIR/vendor"
     incoming="$(list_skill_dirs "$WORKDIR/vendor")"
 
-    prov="$dest/.SKILLS_PROVENANCE"
     if [ -f "$prov" ] && ! grep '^# managed:' "$prov" >/dev/null; then
         echo "sync-skills: legacy provenance stamp — computing the vendored set from the old pin, then upgrading the stamp"
     fi
@@ -1040,14 +1359,16 @@ cmd_sync() {
 
     # Collision gate BEFORE any deletion: an existing dir that we do not own
     # and that an incoming skill wants is local work — never overwrite it.
-    while IFS= read -r name; do
-        [ -n "$name" ] || continue
-        if [ -e "$dest/$name" ] && ! grep -xF "$name" <<<"$old_managed" >/dev/null; then
-            die "local skill '$name' collides with an incoming vendored skill — rename the local dir or drop its category from $MANIFEST"
-        fi
-    done <<EOF
+    if [ ! -e "$journal" ] && [ ! -L "$journal" ]; then
+        while IFS= read -r name; do
+            [ -n "$name" ] || continue
+            if [ -e "$dest/$name" ] && ! grep -Fqx "$name" <<<"$old_managed"; then
+                die "local skill '$name' collides with an incoming vendored skill — rename the local dir or drop its category from $MANIFEST"
+            fi
+        done <<EOF
 $incoming
 EOF
+    fi
 
     # Capture the de-vendor breadcrumbs BEFORE anything rewrites the stamp. The
     # skills pass deletes and re-writes $prov further down, and the new stamp is
@@ -1077,31 +1398,30 @@ EOF
     # replace skills and then fail, leaving assets skewed across pins.
     if agents_enabled; then agents_preflight "$WORKDIR/devkit"; fi
     if schemas_enabled; then schemas_preflight "$WORKDIR/devkit"; fi
-
-    # Replace only what we own.
-    while IFS= read -r name; do
-        [ -n "$name" ] || continue
-        assert_sane_name "$name"
-        rm -rf "${dest:?}/${name:?}"
-    done <<EOF
-$old_managed
-EOF
-    rm -f "$prov"
-    mkdir -p "$dest"
-    n=0
-    while IFS= read -r name; do
-        [ -n "$name" ] || continue
-        cp -R "$WORKDIR/vendor/$name" "$dest/$name"
-        n=$((n + 1))
-    done <<EOF
-$incoming
-EOF
     _cs_adest=""
     if agents_enabled; then _cs_adest="$(agents_dest)"; fi
     _cs_sdest=""
     if schemas_enabled; then _cs_sdest="$(schemas_dest)"; fi
-    write_provenance "$prov" "$incoming" "$resolved" "$_cs_adest" "$_cs_sdest"
 
+    # The skills pass is transactional on its own: a ready journal contains a
+    # complete staged candidate, but the previous provenance remains live until
+    # the final atomic stamp replacement. Agents and schemas retain their
+    # established passes below; their preflight above prevents a skewed run.
+    SYNC_JOURNAL_COMPLETE=0
+    if [ -e "$journal" ] || [ -L "$journal" ]; then
+        load_sync_journal "$dest" "$incoming" "$resolved" "$_cs_adest" "$_cs_sdest"
+    else
+        prepare_sync_journal "$dest" "$old_managed" "$incoming" "$resolved" "$_cs_adest" "$_cs_sdest"
+    fi
+    apply_sync_journal "$dest" "$old_managed" "$incoming"
+
+    n=0
+    while IFS= read -r name; do
+        [ -n "$name" ] || continue
+        n=$((n + 1))
+    done <<EOF
+$incoming
+EOF
     cats="$(manifest_get '.categories | join(", ")')"
     if [ "$n" -eq 0 ]; then
         echo "vendored [$cats] → $dest @ $ref (0 skills — categories are empty at this ref)"
@@ -1253,6 +1573,7 @@ EOF
 cmd_verify() {
     require_tools
     real="$(manifest_get '.dest')"
+    assert_no_sync_journal "$real"
     prov="$real/.SKILLS_PROVENANCE"
     # Fresh scaffold / not synced yet: no provenance means nothing to drift-check.
     # Skip cleanly (no clone) so a new repo's CI and pre-push stay green until the
@@ -1343,6 +1664,7 @@ cmd_verify_offline() {
         return 0
     fi
     dest="$(manifest_get '.dest')"
+    assert_no_sync_journal "$dest"
     prov="$dest/.SKILLS_PROVENANCE"
     ref="$(manifest_get '.source.ref')"
     # Not synced yet -> skip cleanly (keeps fresh scaffolds green).

@@ -23,6 +23,7 @@ ai/skills/
 │   ├── wrap/SKILL.md        # /wrap — wrap up + rename done-<name>
 │   ├── triage/SKILL.md      # /triage — manifest-governed backlog classifier
 │   ├── groom/SKILL.md       # /groom — verify, dispose, regroup, and record decisions across a backlog
+│   ├── repo-audit/SKILL.md  # /repo-audit — whole-repository health audit
 │   ├── track-work/SKILL.md  # issue/PR tracking hygiene (model-invoked)
 │   └── label-registry-support/SKILL.md  # shared runtime, not a workflow
 ├── backend/     # server / data / Convex
