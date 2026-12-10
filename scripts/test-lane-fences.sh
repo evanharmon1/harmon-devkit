@@ -578,8 +578,10 @@ for clause in \
 done
 
 test_deps="$(yq -r '.tasks.test.deps[]' Taskfile.yml)"
+skills_deps="$(yq -r '.tasks."test:project:skills".deps[]' Taskfile.yml)"
 verify_cmds="$(yq -r '.tasks.verify.cmds[].task' Taskfile.yml)"
-grep -Fxq 'test:lane-fences' <<<"$test_deps" || fail "test:lane-fences is not wired into test deps"
+grep -Fxq 'test:project:skills' <<<"$test_deps" || fail "the skills group is missing from test deps"
+grep -Fxq 'test:lane-fences' <<<"$skills_deps" || fail "test:lane-fences is missing from the skills group"
 if grep -Fxq 'test:lane-fences' <<<"$verify_cmds"; then
     fail "test:lane-fences is duplicated in verify cmds"
 fi
