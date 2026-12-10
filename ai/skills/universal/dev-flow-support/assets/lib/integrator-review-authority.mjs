@@ -80,7 +80,7 @@ export function isAutomaticCapture(entry, record) {
 
 // Intervention notes deliberately remain human-readable.  This parser owns the
 // machine suffix so callers cannot turn arbitrary ruling prose into authority.
-const NOTE = /^integration-review-authority v1 (reserve|attach|carry) sha256=([0-9a-f]{64}) \[ruling ([^\]]+) sha256=([0-9a-f]{64})\]$/
+const NOTE = /^integration-review-authority v1 (reserve|attach|carry|settle) sha256=([0-9a-f]{64}) \[ruling ([^\]]+) sha256=([0-9a-f]{64})\]$/
 
 export function retainedAuthorities(record, options) {
   const { common, runId } = options
@@ -131,6 +131,7 @@ export function authorityIdentity(authority) {
   // A released, untriggered reservation refunds its cycle and attempt. Its
   // replacement is a distinct reservation even at those same coordinates.
   if (kind === 'reserve') return `${kind}:${authorityCoordinate(snapshot)}:${snapshot.reserved_at ?? ''}`
+  if (kind === 'settle') return `${kind}:${authorityCoordinate(snapshot)}:${snapshot.reservation_id ?? ''}`
   if (kind !== 'carry') return `${kind}:${authorityCoordinate(snapshot)}:${snapshot.trigger_comment_id ?? ''}`
   const carry = snapshot.carry ?? {}
   return `${kind}:${authorityCoordinate(snapshot)}:${carry.from_head ?? ''}:${carry.attests_head ?? ''}:${carry.generation ?? ''}:${parent}`
@@ -320,7 +321,7 @@ function currentCycleOrigin(prior, origin) {
   // cycle this finder has already advanced past. Select the frontier from the
   // origin's retained finder identity, not mutable capture input.
   const frontier = currentAuthorityFrontier(prior, origin.authority.snapshot)
-  if (!frontier || !samePublicCycle(frontier.authority.snapshot, origin.authority.snapshot)) {
+  if (!frontier || frontier.kind === 'settle' || !samePublicCycle(frontier.authority.snapshot, origin.authority.snapshot)) {
     throw new Error('retained first-request parent is not this finder’s current cycle frontier')
   }
   return origin
@@ -516,13 +517,42 @@ export function retainedCarryReplay(record, state, options, parentDigest) {
 
 export function validateAuthority(authority, prior = [], record = null, options = null) {
   const { kind, snapshot } = authority ?? {}
-  if (!['reserve', 'attach', 'carry'].includes(kind)) throw new Error('unknown integration review authority kind')
+  if (!['reserve', 'attach', 'carry', 'settle'].includes(kind)) throw new Error('unknown integration review authority kind')
   if (!validState(snapshot)) throw new Error('authority snapshot has no complete checker control tuple')
   const previous = authority.previous_authority_digest ?? null
   const expectedPrevious = prior.at(-1)?.digest ?? null
   if (previous !== expectedPrevious) throw new Error('authority is not linked to the immediately preceding retained capture')
   const parentDigest = authority.parent_authority_digest
   if (parentDigest !== undefined && !SHA.test(parentDigest)) throw new Error('authority parent selector is not an immutable authority digest')
+  if (kind === 'settle') {
+    const reserve = currentAuthorityFrontier(prior, snapshot)
+    const retained = reserve?.authority.snapshot
+    const binding = record?.pr_bindings?.at(-1)
+    const spent = snapshot.spent_reservations
+    if (reserve?.kind !== 'reserve' || parentDigest !== reserve.digest ||
+        !/^[0-9a-f]{32}$/.test(snapshot.reservation_id ?? '') ||
+        snapshot.reservation_id !== retained.reservation_id ||
+        snapshot.run_id !== record?.run_id || snapshot.run_id !== retained.run_id ||
+        binding?.number !== snapshot.pr ||
+        new URL(binding.url).pathname !== `/${snapshot.repo}/pull/${snapshot.pr}` ||
+        stable(reservationControls(snapshot)) !== stable(reservationControls(retained)) ||
+        snapshot.charged_cycles !== retained.charged_cycles || snapshot.exempt_cycles !== retained.exempt_cycles ||
+        snapshot.phase !== 'spent' || snapshot.post_intent !== true || snapshot.trigger_comment_id != null ||
+        snapshot.carry != null || !SHA40.test(snapshot.settlement_head ?? '') || snapshot.settlement_head === snapshot.head ||
+        (snapshot.finder?.trigger_mechanism ?? 'review-comment') !== 'review-comment' ||
+        (snapshot.finder?.trigger_body ?? '@codex review') !== '@codex review' ||
+        !Array.isArray(spent) || spent.length !== 1 ||
+        spent[0].head !== snapshot.head || spent[0].attempt !== snapshot.attempt ||
+        spent[0].reserved_at !== snapshot.reserved_at ||
+        (spent[0].reservation_id != null && spent[0].reservation_id !== snapshot.reservation_id) ||
+        (spent[0].run_id != null && spent[0].run_id !== snapshot.run_id) ||
+        typeof spent[0].reason !== 'string' || spent[0].reason.trim() === '' ||
+        !(Date.parse(spent[0].settled_at) >= Date.parse(snapshot.reserved_at)) ||
+        !(Date.parse(authority.captured_at) >= Date.parse(spent[0].settled_at))) {
+      throw new Error('settlement does not bind the exact untriggered retained reservation and unchanged spend')
+    }
+    return
+  }
   if (kind === 'reserve') {
     if (snapshot.phase !== 'reserved' || snapshot.trigger_comment_id != null) {
       throw new Error('reserve authority must snapshot an un-attached checker reservation')
@@ -715,7 +745,26 @@ function remediationCycleReceipted(record, state, recordDir, advisoryFinders) {
 // A candidate copy is never a way to select which debt the run owes.
 export function unreceiptedReviewReservations(record, entries, { recordDir, advisoryFinders } = {}) {
   return entries.filter((entry) => entry.kind === 'reserve' &&
+    !settledReviewReservation(entry, entries) &&
     !remediationCycleReceipted(record, entry.authority.snapshot, recordDir, advisoryFinders))
+}
+
+// A settlement pays only its own immutable reserve or the first attempt that
+// its retained retry explicitly extends. It is spend accounting, never review.
+export function settledReviewReservation(reserve, entries) {
+  return entries.some((entry) => {
+    if (entry.kind !== 'settle') return false
+    const paid = entries.find((item) => item.digest === entry.authority.parent_authority_digest)
+    if (paid?.kind !== 'reserve') return false
+    if (paid.digest === reserve.digest) return true
+    if (paid.authority.snapshot.attempt !== 2 || reserve.authority.snapshot.attempt !== 1) return false
+    const origin = entries.find((item) => item.digest === paid.authority.parent_authority_digest)
+    return origin?.kind === 'attach' &&
+      !['clean', 'findings'].includes(origin.authority.snapshot.last_reviewed_verdict) &&
+      origin.authority.snapshot.run_id === reserve.authority.snapshot.run_id &&
+      origin.authority.snapshot.reservation_id === reserve.authority.snapshot.reservation_id &&
+      stable(reservationControls(origin.authority.snapshot)) === stable(reservationControls(reserve.authority.snapshot))
+  })
 }
 
 // Release history is owner-managed checker evidence, not independent authority.
@@ -769,6 +818,10 @@ export function releasedReviewReservation(reserve, state, entries) {
 export function assertRemediationReviewSettled(record, state, entries, { recordDir, advisoryFinders } = {}) {
   if (!validState(state) || state.run_id !== record.run_id) throw new Error('live checker state cannot be bound to this run')
   const reserves = entries.filter((entry) => entry.kind === 'reserve')
+  if (state.phase === 'spent' && reserves.some((entry) =>
+    entry.authority.snapshot.reservation_id === state.reservation_id &&
+    stable(reservationControls(entry.authority.snapshot)) === stable(reservationControls(state)) &&
+    settledReviewReservation(entry, entries))) return
   if (reserves.some((entry) => releasedUnusedReviewReservation(entry, state, entries))) return
   if (!reserves.some((entry) => stable(reservationControls(entry.authority.snapshot)) === stable(reservationControls(state)))) {
     throw new Error('uncaptured reservation: live reservation has no retained reserve authority')

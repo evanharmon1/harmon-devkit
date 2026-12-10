@@ -6708,6 +6708,9 @@ printf '%s\n' "$asset_base_sha" >"${fixtures}/asset-base"
     git update-ref refs/remotes/origin/main "$current_tools_head"
     git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
     export PROMOTE_LOG="$promote_fixture/calls" PROMOTE_STATE="$promote_fixture/state"
+    export PROMOTE_WRITER_ARGS="$promote_fixture/writer-args.jsonl"
+    promote_normal_bash="$(command -v bash)"
+    export PROMOTE_HELPER_SHELL="$promote_normal_bash"
     export PROMOTE_LABELS="$promote_fixture/labels.json"
     export PROMOTE_RECORD="$promote_fixture/repo/.git/dev-flow-v2/runs/run-promote"
     export PROMOTE_HEAD=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
@@ -6905,13 +6908,16 @@ STUB
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs'
 const a = process.argv.slice(2)
 const value = key => a[a.indexOf(key) + 1]
+const slateIndex = a.indexOf('--slate')
+if (slateIndex < 0) throw new Error('writer args omitted --slate boundary')
+appendFileSync(process.env.PROMOTE_WRITER_ARGS, `${JSON.stringify(a.slice(0, slateIndex))}\n`)
 if (!a.includes('--gate')) throw new Error('missing readiness pass document')
 const gate = JSON.parse(readFileSync(value('--gate'), 'utf8'))
 if (gate.status !== 'pass' || gate.condition !== 'ready' ||
     gate.head !== value('--head') || gate.fingerprint !== value('--fingerprint')) {
   throw new Error('writer did not receive the same complete readiness verdict')
 }
-if (a[0] === 'promote' && a.includes('--check')) {
+if (a.includes('--check')) {
   appendFileSync(process.env.PROMOTE_LOG, 'promotion precheck\n')
   process.exit(['stale-token', 'foreign-owned', 'ended-run'].includes(process.env.PROMOTE_CASE) ? 1 : 0)
 }
@@ -6932,12 +6938,21 @@ STUB
     export PATH="$promote_fixture/bin:$PATH"
     promote_call() {
         local run_id="${1:-run-promote}" record="${2:-$PROMOTE_RECORD}"
-        "$watchdog_bin" "$watchdog_sec" "$promote_assets/promote.sh" \
-            --repo example/repo --pr 493 --head "$PROMOTE_HEAD" --record "$record" \
-            --issue 493 --branch 493-l \
-            --integration-cap 5 --remediation-cap 5 --codex-recheck checker.json \
-            --integration-exempt-cap 5 --allow-edited-root 12 --codex-repo-dir "$PWD" \
-            --slate s-promote --session alice --owner-token fixture-token --run-id "$run_id"
+        if [ "${3:-}" = takeover ]; then
+            "$watchdog_bin" "$watchdog_sec" "$PROMOTE_HELPER_SHELL" "$promote_assets/promote.sh" \
+                --repo example/repo --pr 493 --head "$PROMOTE_HEAD" --record "$record" \
+                --issue 493 --branch 493-l \
+                --integration-cap 5 --remediation-cap 5 --codex-recheck checker.json \
+                --integration-exempt-cap 5 --allow-edited-root 12 --codex-repo-dir "$PWD" \
+                --slate s-promote --session alice --owner-token fixture-token --run-id "$run_id" --takeover
+        else
+            "$watchdog_bin" "$watchdog_sec" "$PROMOTE_HELPER_SHELL" "$promote_assets/promote.sh" \
+                --repo example/repo --pr 493 --head "$PROMOTE_HEAD" --record "$record" \
+                --issue 493 --branch 493-l \
+                --integration-cap 5 --remediation-cap 5 --codex-recheck checker.json \
+                --integration-exempt-cap 5 --allow-edited-root 12 --codex-repo-dir "$PWD" \
+                --slate s-promote --session alice --owner-token fixture-token --run-id "$run_id"
+        fi
     }
     reset_promote_labels() {
         cat >"$PROMOTE_LABELS" <<'JSON'
@@ -6957,13 +6972,18 @@ JSON
     git checkout -q --detach "$current_tools_head"
 
     promotion_case() {
-        local label=$1 expected=$2 rc=0
+        local label=$1 expected=$2 rc=0 takeover_arg=
         export PROMOTE_CASE=$label
         : >"$PROMOTE_LOG"
         rm -f "$PROMOTE_STATE.count" "$PROMOTE_STATE.promoted_count"
         printf 'draft\n' >"$PROMOTE_STATE"
         reset_promote_labels
         printf '{"run_id":"run-promote"}\n' >"$PROMOTE_RECORD/run.json"
+        if [ "$label" = takeover-success ]; then
+            printf '{"run_id":"run-promote","pr":{"number":493,"url":"https://github.com/example/repo/pull/493"}}\n' \
+                >"$PROMOTE_RECORD/run.json"
+            takeover_arg=takeover
+        fi
         case "$label" in already*) printf 'ready\n' >"$PROMOTE_STATE" ;; esac
         case "$label" in
         already-recorded)
@@ -6975,7 +6995,7 @@ JSON
             mv "$promote_fixture/run.next" "$PROMOTE_RECORD/run.json"
             ;;
         esac
-        promotion_output="$(promote_call 2>&1)" || rc=$?
+        promotion_output="$(promote_call run-promote "$PROMOTE_RECORD" "$takeover_arg" 2>&1)" || rc=$?
         check_watchdog "$rc" "promote $label" "$promotion_output"
         [ "$rc" -eq "$expected" ] || fail "promote $label: expected $expected got $rc: $promotion_output"
         # The owner token must never be persisted by the command or logged.
@@ -7012,6 +7032,30 @@ JSON
         promotion_case "$case_name" 0
         [ "$(grep -c '^pr ready 493 ' "$PROMOTE_LOG")" = 1 ] || fail 'promote must mutate ready once'
         ! grep -q -- --undo "$PROMOTE_LOG" || fail "promote $case_name unexpectedly undid"
+    done
+    # Under set -u, Bash 3.2 rejects expanding an unset-as-empty array. Exercise
+    # both real writer call sites and assert argument boundaries at the Node
+    # boundary: the ordinary path has no writer args, while takeover forwards
+    # its URL as one value to both precheck and final write.
+    for PROMOTE_HELPER_SHELL in /bin/bash "$promote_normal_bash"; do
+        : >"$PROMOTE_WRITER_ARGS"
+        promotion_case success 0
+        jq -se 'length == 2 and
+          .[0] == ["promote","--check"] and .[1] == ["promote"]' "$PROMOTE_WRITER_ARGS" >/dev/null ||
+            fail "ordinary promotion writer argv changed or contains an empty arg: $(cat "$PROMOTE_WRITER_ARGS")"
+
+        printf '{"run_id":"run-promote","pr":{"number":493,"url":"https://github.com/example/repo/pull/493"}}\n' \
+            >"$PROMOTE_RECORD/run.json"
+        : >"$PROMOTE_WRITER_ARGS"
+        promotion_case takeover-success 0
+        jq -se 'length == 2 and
+          .[0][0] == "takeover-promote" and .[0][1] == "--number" and .[0][2] == "493" and
+          .[0][3] == "--url" and .[0][4] == "https://github.com/example/repo/pull/493" and .[0][5] == "--check" and
+          .[1][0] == "takeover-promote" and .[1][1] == "--number" and .[1][2] == "493" and
+          .[1][3] == "--url" and .[1][4] == "https://github.com/example/repo/pull/493" and
+          (.[0] | length) == 6 and (.[1] | length) == 5' \
+            "$PROMOTE_WRITER_ARGS" >/dev/null ||
+            fail "takeover promotion writer argv lost argument boundaries: $(cat "$PROMOTE_WRITER_ARGS")"
     done
     promotion_case success 0
     # Exact order includes the head read AFTER the content fingerprint.
