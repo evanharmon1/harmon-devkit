@@ -62,7 +62,8 @@ fi
 #   * Never signal preparation. Observers only read.
 #   * The run lock says the supervisor lives; it does not say setup lives. The
 #     supervisor can die alone while task keeps running. So task records
-#     itself (PID plus start time when known, to detect a reused PID) in its run
+#     itself (PID plus start time when known, to detect a reused PID; on Linux
+#     the boot-relative start, which a wall-clock step cannot move) in its run
 #     directory's task.json *before* it execs, still holding the run lock it
 #     inherited from the supervisor: the lock is held without a gap until the
 #     record exists. A launcher that finds the lock free but a recorded task
@@ -115,11 +116,31 @@ def process_start(pid):
     return (fields[0], fields[1].strip() or None) if len(fields) == 2 else (None, None)
 
 
-def process_state(pid):
-    """Read Linux state even when ps is unavailable (comm may contain spaces or ')')."""
+def proc_stat(pid):
+    """Linux /proc/<pid>/stat fields from state (field 3) on; comm may hold spaces or ')'."""
     try:
-        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
     except (OSError, IndexError):
+        return []
+
+
+def process_state(pid):
+    """Read Linux state even when ps is unavailable."""
+    fields = proc_stat(pid)
+    return fields[0] if fields else None
+
+
+def boot_start(pid):
+    """Linux start time in clock ticks since boot (field 22); None elsewhere.
+
+    ps lstart is derived from the wall clock, so a clock step (NTP, WSL2 time
+    sync) moves a live process's lstart and would make it look replaced. This
+    value never moves, so it is the identity whenever both sides have it.
+    """
+    fields = proc_stat(pid)
+    try:
+        return int(fields[19])
+    except (IndexError, ValueError):
         return None
 
 
@@ -138,6 +159,13 @@ def task_alive(directory):
     stat, start = process_start(pid)
     if (stat and stat.startswith(("Z", "X"))) or process_state(pid) in ("Z", "X"):
         return False
+    recorded_boot = record.get("boot")
+    if isinstance(recorded_boot, int):
+        current_boot = boot_start(pid)
+        if current_boot is not None:
+            return current_boot == recorded_boot
+    # No boot-relative identity on both sides (no /proc, or a task.json written
+    # before it was recorded): fall back to the wall-clock lstart string.
     recorded = record.get("start")
     if recorded and start:
         return start == recorded
@@ -204,7 +232,9 @@ def supervise(root, directory):
             try:
                 # Still holding the inherited run lock: record before exec,
                 # which then drops that descriptor (close-on-exec).
-                write_json(directory / "task.json", {"pid": os.getpid(), "start": process_start(os.getpid())[1]})
+                pid = os.getpid()
+                write_json(directory / "task.json",
+                           {"pid": pid, "start": process_start(pid)[1], "boot": boot_start(pid)})
                 os.closerange(3, 65536)
                 os.execvp("task", ["task", "--dir", root, "setup:remote"])
             except BaseException as error:
