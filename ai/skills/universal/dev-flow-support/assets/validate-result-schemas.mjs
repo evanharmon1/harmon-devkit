@@ -2787,11 +2787,12 @@ function checkPlanCoherence(document, errors, previousPlan) {
       else openBatchByIssue.set(member, batch.branch)
     }
   }
-  // A lane's base is the default branch or a batch the plan declares, and an
-  // open batch's members start from it. A lane branch is never a batch branch.
-  // For a live lane, or a retained lane holding a Working slot, a filling batch
-  // accepts new issues, a sealed one only fixes for its members, and landed or
-  // retired ones nothing.
+  // A lane's base is the default branch or a batch the plan declares. A lane
+  // branch is never a batch branch. An active lane (live, or retained holding
+  // a Working slot) of an open batch's member starts from that batch; a filling
+  // batch accepts new issues, a sealed one only fixes for its members, and
+  // landed or retired ones nothing. An idle retained lane keeps the base it
+  // recorded.
   const laneRecords = [
     ...lanes.map((lane, index) => ({ lane, field: `lanes[${index}]`, active: 'live' })),
     ...retained.map((entry, index) => ({ lane: entry.lane, field: `retained_lanes[${index}].lane`, active: entry.state === 'working' ? 'working' : null })),
@@ -2802,7 +2803,7 @@ function checkPlanCoherence(document, errors, previousPlan) {
       errors.push(`$plan.${field}.branch: ${JSON.stringify(lane.branch)} is a batch branch, not a lane branch`)
     }
     const memberOf = openBatchByIssue.get(lane.issue)
-    if (memberOf !== undefined && (lane.base?.kind !== 'batch' || lane.base.branch !== memberOf)) {
+    if (active && memberOf !== undefined && (lane.base?.kind !== 'batch' || lane.base.branch !== memberOf)) {
       errors.push(`$plan.${field}.base: issue ${lane.issue} is a member of batch ${JSON.stringify(memberOf)} and must start from it`)
     }
     if (lane.base?.kind !== 'batch') continue
@@ -2817,6 +2818,19 @@ function checkPlanCoherence(document, errors, previousPlan) {
     } else if (batch.state === 'sealed' && !(batch.issues || []).some((number) => issueKey(document, number, batch.repo) === lane.issue)) {
       errors.push(`$plan.${field}.base: sealed batch ${JSON.stringify(lane.base.branch)} accepts no new issues; issue ${lane.issue} is not a member`)
     }
+  }
+
+  // Batch and lane branches of one repository coexist as Git refs, so no
+  // branch name may be a path prefix of another (batch/a and batch/a/b).
+  const branchesByRepo = new Map()
+  for (const item of [...batches, ...laneRecords.map((record) => record.lane)]) {
+    if (typeof item.branch !== 'string') continue
+    const repo = itemRepository(document, item) ?? ''
+    if (!branchesByRepo.has(repo)) branchesByRepo.set(repo, new Set())
+    branchesByRepo.get(repo).add(item.branch)
+  }
+  for (const names of branchesByRepo.values()) for (const name of names) for (const other of names) {
+    if (other.startsWith(`${name}/`)) errors.push(`$plan: branch ${JSON.stringify(other)} cannot coexist with branch ${JSON.stringify(name)} as a Git ref`)
   }
 
   // Preference order may advance on handoff; code dependencies still need
@@ -3045,8 +3059,11 @@ function checkPlanCoherence(document, errors, previousPlan) {
     errors.push('$plan.overlaps: merge-dependency graph must be acyclic')
   }
 
+  // A wave-less plan has every live lane, and every retained lane holding a
+  // Working slot, of a repository in flight together.
+  const fenceOwners = waved ? lanes : [...lanes, ...retained.filter((entry) => entry.state === 'working').map((entry) => entry.lane)]
   const effectiveFenceByLane = new Map(
-    lanes.map((lane) => [
+    fenceOwners.map((lane) => [
       lane.lane,
       [
         ...(lane.fence || []).map((item) => (typeof item === 'string' ? item : item?.path)).filter(Boolean),
@@ -3054,17 +3071,16 @@ function checkPlanCoherence(document, errors, previousPlan) {
       ],
     ]),
   )
-  // Waved plans own literal fence paths per wave; a wave-less plan has every
-  // live lane of a repository in flight together.
+  // Waved plans own literal fence paths per wave.
   const literalFenceOwnersByWave = new Map()
-  for (const lane of lanes) {
+  for (const lane of fenceOwners) {
     const scope = waved ? lane.wave : 'live'
     const literalFenceOwner = literalFenceOwnersByWave.get(`${itemRepository(document, lane) ?? ""}:${scope}`) || new Map()
     literalFenceOwnersByWave.set(`${itemRepository(document, lane) ?? ""}:${scope}`, literalFenceOwner)
     for (const path of effectiveFenceByLane.get(lane.lane) || []) {
       const owner = literalFenceOwner.get(path)
       if (owner) {
-        errors.push(`$plan.lanes: byte-identical effective-fence path ${JSON.stringify(path)} must not belong to lanes ${JSON.stringify(owner)} and ${JSON.stringify(lane.lane)} ${waved ? `in wave ${lane.wave}` : 'among live lanes'}`)
+        errors.push(`$plan.lanes: byte-identical effective-fence path ${JSON.stringify(path)} must not belong to lanes ${JSON.stringify(owner)} and ${JSON.stringify(lane.lane)} ${waved ? `in wave ${lane.wave}` : 'among live and Working lanes'}`)
       } else {
         literalFenceOwner.set(path, lane.lane)
       }
@@ -3140,6 +3156,7 @@ function checkDispatchPlan(document, errors) {
   const pinnedLaneProfiles = new Map()
   const pinnedRetainedProfiles = new Map()
   let laneProfilesRecorded = false
+  let wavesRecorded = false
   // Tracks revisions[seq-1].at across the loop below (this whole document is
   // one plan's revision history, so "the preceding revision" is unambiguous)
   // and the first revision's canonical policy/dispatcher, so a newly
@@ -3175,6 +3192,12 @@ function checkDispatchPlan(document, errors) {
           errors.push(`$plan.revisions[${revision.seq}].plan.waves: wave ${prior.number} released may change only with a wave-release: reason`)
         }
       }
+    }
+    // Removing waves would lift an unreleased wave's gate without a
+    // wave-release revision, so a plan that has waves keeps them.
+    if (Array.isArray(revision.plan.waves)) wavesRecorded = true
+    else if (wavesRecorded) {
+      errors.push(`$plan.revisions[${revision.seq}].plan.waves: must remain present across revision history once recorded`)
     }
     previousPlan = revision.plan
     const policyJson = canonicalJsonForDigest(revision.plan.policy)

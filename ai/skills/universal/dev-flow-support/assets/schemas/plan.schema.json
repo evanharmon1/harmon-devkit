@@ -254,7 +254,7 @@
       }
     },
     "repository": { "type": "string", "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$" },
-    "batchBranch": { "type": "string", "pattern": "^batch/(?!\\.)(?!.*\\.\\.)(?!.*/\\.)(?!.*\\.lock(/|$))(?!.*\\.$)[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$", "description": "A branch under batch/, the only branches an agent merges into. Git ref-format rules apply: no component starts with a dot or ends in .lock, no .., and no trailing dot." },
+    "batchBranch": { "type": "string", "pattern": "^batch/(?!\\.)(?!.*\\.\\.)(?!.*/\\.)(?!.*\\.lock(/|$))(?!.*\\.$)[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$", "description": "A batch branch name, under batch/: the branch that collects a batch's finished issues and reaches the default branch as one PR. The name is a naming constraint only and grants no permission to merge into the branch. Git ref-format rules apply: no component starts with a dot or ends in .lock, no .., and no trailing dot." },
     "issueReference": {
       "description": "A conductor issue number or a repository-qualified foreign issue reference.",
       "oneOf": [
