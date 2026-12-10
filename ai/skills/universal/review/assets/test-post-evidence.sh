@@ -3,6 +3,15 @@
 set -euo pipefail
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_PREFIX
 asset_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+if [ "${POST_EVIDENCE_TEST_SHELL:-}" != "set" ]; then
+    for evidence_shell in bash /bin/bash; do
+        "$evidence_shell" -n "$asset_dir/post-evidence.sh"
+        "$evidence_shell" -n "$asset_dir/../../orchestrate/assets/dev-flow-monitor.sh"
+        "$evidence_shell" -n "$0"
+        POST_EVIDENCE_TEST_SHELL=set POST_EVIDENCE_HELPER_SHELL="$evidence_shell" "$evidence_shell" "$0"
+    done
+    exit 0
+fi
 test_tmp="$(mktemp -d)"
 trap 'rm -rf "$test_tmp"' EXIT
 
@@ -27,6 +36,8 @@ import { execFileSync, spawnSync, spawn } from 'node:child_process';
 import { join, dirname } from 'node:path';
 import { createHash } from 'node:crypto';
 const [assets, tmp, taskfileRoot] = process.argv.slice(2);
+const evidenceShell = process.env.POST_EVIDENCE_HELPER_SHELL;
+assert.ok(evidenceShell, 'POST_EVIDENCE_HELPER_SHELL is required for the interpreter matrix');
 const monitor = join(assets, '../../orchestrate/assets/dev-flow-monitor.sh');
 const sha = (s) => createHash('sha256').update(s).digest('hex');
 const canon = (v) => v === null || typeof v !== 'object' ? JSON.stringify(v)
@@ -163,11 +174,14 @@ function reset(extra={}) {
 }
 const argv = ['--repo','example/repo','--repo-root',repo,'--run',run,'--branch','test','--generation','1','--active-state',active,'--head',head,'--actor-id','12345','--role','challenger','--finder','codex','--issue','1','--marker-file',markerFile,'--body-file',bodyFile,'--scratch-dir',tmp];
 function invoke(expected=0, needle='', helper=join(assets,'post-evidence.sh'), invocationArgs=argv) {
-  const r=spawnSync('bash',[helper,...invocationArgs],{env,encoding:'utf8'});
+  const r=spawnSync(evidenceShell,[helper,...invocationArgs],{env,encoding:'utf8'});
   assert.equal(r.status,expected,r.stderr);
   if(needle) assert.ok(r.stderr.includes(needle),r.stderr);
   return r;
 }
+const usage=spawnSync(evidenceShell,[join(assets,'post-evidence.sh')],{env,encoding:'utf8'});
+assert.equal(usage.status,2,usage.stderr);
+assert.ok(usage.stderr.includes('usage: post-evidence.sh'),usage.stderr);
 reset();
 invoke();
 let d=read(data); assert.equal(d.posts,1); assert.equal(d.comments[0].body,body);
@@ -248,7 +262,7 @@ console.log('PASS: torn orphan body is replaced; reserve refusal leaves no pinne
 console.log('PASS: crash recovery uses persisted bytes with no caller body; destination/body changes refuse before POST');
 reset({delayMs:400});
 const concurrent=()=>new Promise((resolve,reject)=>{
-  const child=spawn('bash',[join(assets,'post-evidence.sh'),...argv],{env});
+  const child=spawn(evidenceShell,[join(assets,'post-evidence.sh'),...argv],{env});
   let stdout='',stderr=''; child.stdout.on('data',(s)=>stdout+=s); child.stderr.on('data',(s)=>stderr+=s);
   child.on('error',reject); child.on('close',(status)=>resolve({status,stdout,stderr}));
 });
