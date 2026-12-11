@@ -1,0 +1,96 @@
+{
+  "schema": 1,
+  "slate_id": "waveless-live-lane-open-blocker",
+  "revisions": [
+    {
+      "seq": 0,
+      "prev_digest": "genesis",
+      "at": "2026-12-09T12:00:00Z",
+      "reason": "genesis",
+      "plan": {
+        "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "policy": {
+          "rigor": "deep",
+          "rigor_source": "explicit operator input",
+          "caps": {
+            "challenge": 5,
+            "review": 5,
+            "integration": 6,
+            "remediation": 6,
+            "min_rounds": 1,
+            "wall_clock_min": 480
+          },
+          "breadth": {
+            "max_agent_runs": 20,
+            "max_parallel_agents": 4
+          },
+          "strategy": "plan",
+          "strategy_source": "default_strategy",
+          "role_tiers": {
+            "orchestrator": "apex",
+            "implementer": "frontier",
+            "challenger": "apex",
+            "reviewer": "frontier",
+            "integrator": "economy"
+          },
+          "operator_pins": []
+        },
+        "dispatcher": {
+          "kind": "interactive",
+          "parallel_cap": 4,
+          "foreman_max_parallel": null
+        },
+        "issues": [
+          {
+            "number": 1,
+            "title": "Issue 1",
+            "url": "https://github.com/example/repo/issues/1",
+            "verdict": "handed-off",
+            "candidate_files": [
+              "a/**"
+            ],
+            "blocked_by": [],
+            "pr": 101
+          },
+          {
+            "number": 2,
+            "title": "Issue 2",
+            "url": "https://github.com/example/repo/issues/2",
+            "verdict": "valid",
+            "candidate_files": [
+              "b/**"
+            ],
+            "blocked_by": [
+              1
+            ]
+          }
+        ],
+        "overlaps": [],
+        "lanes": [
+          {
+            "lane": "lane-2",
+            "issue": 2,
+            "branch": "feat/2",
+            "run_id": "run-2",
+            "fence": [
+              {
+                "path": "b/**"
+              }
+            ],
+            "expansions": [],
+            "base": {
+              "kind": "default"
+            }
+          }
+        ],
+        "merge_queue": [
+          {
+            "issue": 1,
+            "pr": 101
+          }
+        ]
+      },
+      "digest": "1656c32e1379618ad3f51de41f4201a93cd550ef6d3a833a58cc7216cbb4aed8"
+    }
+  ]
+}
