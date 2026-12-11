@@ -625,10 +625,10 @@ whatever the mechanism:
 
 The mechanism is a rebuild: a fresh batch branch from the current default
 branch with each commit replayed, a new batch PR that supersedes the old one,
-and full CI again. Whether GitHub's update-branch followed by a rebase merge
-also satisfies the properties is the first build item, a spike on a scratch
-repository. If it does, a clean catch-up uses it and a rebuild is kept for
-conflicts.
+and full CI again. The spike's answer on update-branch followed by a rebase
+merge is under § "Open questions"; adopting it is evanharmon1/harmon-devkit#2287,
+and until that lands a batch that has to be brought current (the merge-queue
+head) is rebuilt.
 
 The same rule covers a batch that started from a sealed batch's tip: when the
 earlier batch lands or is rebuilt, the later one is brought onto the new
@@ -1213,9 +1213,15 @@ ruleset template belong to harmon-init.
 
 ## Open questions
 
-- **Rebase merge after a catch-up.** Whether GitHub's rebase merge keeps one
-  commit per lane PR on a batch that was caught up by a merge commit. The
-  spike answers it.
+- **Rebase merge after a catch-up.** Answered by the spike
+  ([research note](../docs/research/2270-rebase-merge-after-catch-up.md)).
+  After a clean update-branch catch-up, a rebase merge kept one commit per
+  lane PR (variants A and B). A catch-up that resolves a conflict leaves the
+  batch PR not rebaseable, and its rebase merge is refused (405), so that
+  batch must be rebuilt (variant C). The linear-history ruleset accepted the
+  rebase merges and refused a merge-commit merge and a merge-commit push.
+  Adopting update-branch for clean catch-ups is specified and implemented by
+  evanharmon1/harmon-devkit#2287, under the constraints the note lists.
 - **omator's `[rigor.by_risk]` map.** The shipped map is accepted as the
   default. omator has run `deep` on almost every issue, so the derived map
   lowers checking for its low-Risk issues unless omator sets its own. The
