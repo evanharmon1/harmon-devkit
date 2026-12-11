@@ -144,6 +144,11 @@ export function renderBrief(templateFile, skillFile, values) {
   if (!equal(names, catalog) || !equal(names, new Set(Object.keys(values)))) {
     throw new Refusal('template, source catalog and brief values placeholder sets differ')
   }
+  // The reactivated-lane hold renders only when the envelope carries
+  // entry_head_sha; the resume procedure itself is #2399.
+  const reactivated = JSON.parse(values['brief-envelope-json']).entry_head_sha !== undefined
+  const held = template.replace(/<!-- reactivated-lane -->\n([\s\S]*?)<!-- \/reactivated-lane -->\n/,
+    (_, body) => (reactivated ? body : ''))
   // Values that contain a token remain literal; never scan inserted values.
-  return template.replace(/\{\{([^}]*)\}\}/g, (_, key) => values[key])
+  return held.replace(/\{\{([^}]*)\}\}/g, (_, key) => values[key])
 }

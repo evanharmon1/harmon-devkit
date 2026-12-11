@@ -230,6 +230,16 @@ exactly `{{worktree-path}}`, that the recorded base is `{{base-sha}}`, and that
 the entry `HEAD` is the envelope's `entry_head_sha` (or `{{base-sha}}` when the
 envelope has none) with the recorded base its ancestor; report BLOCKED on any
 mismatch. Continue with the provisioned branch and worktree.
+<!-- reactivated-lane -->
+
+**Reactivated lane: hold before `/implement`.** This envelope carries
+`entry_head_sha`, so this lane resumes work already bound to a PR. Do not
+invoke or read `/implement`. Set lane status `blocked`, write to
+`{{report-path}}` the bound PR and
+"reactivated lane: awaiting orchestrator instructions (#2399)", and end with the
+BLOCKED sentinel (§ "Reporting protocol"). Do not commit, push or publish until
+the orchestrator instructs you.
+<!-- /reactivated-lane -->
 
 ### Claude Code (Skill tool)
 

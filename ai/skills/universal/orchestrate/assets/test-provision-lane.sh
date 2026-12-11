@@ -1357,6 +1357,8 @@ assert.ok(brief.includes('An inserted {{branch}} remains literal.'))
 assert.ok(brief.includes('Support {{branch}} and'))
 assert.ok(brief.includes('2026-10-20T07:30:00Z'), 'lane profile must override slate profile')
 assert.ok(brief.includes('tests/one') && brief.includes('owned section'))
+assert.ok(!brief.includes('reactivated lane: awaiting orchestrator instructions (#2399)') && !brief.includes('reactivated-lane -->'),
+  'a fresh lane brief carries no reactivated-lane hold')
 const pointer = JSON.parse(readFileSync(first.active_state_path))
 assert.equal(pointer.run_id, 'run-one')
 const budget = JSON.parse(readFileSync(join(first.record_directory, 'monitor.json'))).agent_run_budget
@@ -1759,6 +1761,10 @@ function reactivatedLane(name) {
   const envelope = JSON.parse(/```json\n(.*)\n```/.exec(readFileSync(result.brief_path, 'utf8'))[1])
   assert.equal(envelope.base_sha, f.plan.base_sha, 'brief base fact stays the plan base')
   assert.equal(envelope.entry_head_sha, head, 'brief entry HEAD fact is the lane HEAD')
+  const held = readFileSync(result.brief_path, 'utf8')
+  assert.ok(held.includes('reactivated lane: awaiting orchestrator instructions (#2399)') && !held.includes('reactivated-lane -->'),
+    'a reactivated lane brief holds before /implement until #2399')
+  assert.ok(held.indexOf('Reactivated lane: hold before') < held.indexOf('### Claude Code (Skill tool)'), 'the hold precedes /implement')
   assert.ok(existsSync(result.active_state_path), 'reactivated lane gets an active pointer')
   const state = execFileSync('bash', [join(assets, 'dev-flow-monitor.sh'), 'state-path', '--run-id', 'run-one-a2', '--repo-root', f.repo], { encoding: 'utf8' }).trim()
   assert.ok(existsSync(state), 'reactivated lane gets a monitor')
