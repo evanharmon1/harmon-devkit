@@ -1345,16 +1345,24 @@ PYDEADWORKER
     make_fixture hook-dead-worker-venv -
     run_dead_worker "${TMP}/worker-venv/bin"
 
-    echo "==> SessionStart never starts a second setup beside a live task whose supervisor died"
-    make_fixture hook-supervisor-death -
+    # Ordered on barriers, never on elapsed time (#2382): the stand-in task
+    # waits for the release file, and the stand-in deadline "expires" only when
+    # the case creates the deadline file, after it has proved the supervisor
+    # dead. The stepped row simulates a wall-clock step: once the task has
+    # recorded itself, ps reports a different lstart for every process, as a
+    # time sync would. A live task must still be recognized by its boot-relative
+    # start, and no hook may report it ended or start a second setup. The legacy
+    # row drops that start and the boot ID from task.json, as a hook before
+    # #2382 wrote it: such
+    # a run, in flight across the upgrade, is still recognized by its lstart.
+    # That fallback cannot survive a real clock step, so the legacy row pins
+    # lstart for every process instead of reading the host's wall clock.
     cat >"${TMP}/hook-bin/task" <<'EOF2'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"${HOOK_TASK_LOG}"
 echo "$$" >"${HOOK_TASK_PID}"
 # Finite: wait for the test's release, never for a signal. The bound (2400 x
-# 0.05 s = 120 s) must outlast every hook the case runs before releasing, even
-# on a slow runner; at 20 s the stand-in could finish early and make the second
-# hook report "ended without a status" (#2133).
+# 0.05 s = 120 s) only stops a broken case from hanging; it is not a margin.
 n=0
 while [ ! -f "${HOOK_RELEASE}" ] && [ "$n" -lt 2400 ]; do
     sleep 0.05
@@ -1362,14 +1370,40 @@ while [ ! -f "${HOOK_RELEASE}" ] && [ "$n" -lt 2400 ]; do
 done
 echo 'task completed' >>"${HOOK_TASK_LOG}"
 EOF2
-    cat >"${TMP}/hook-bin/timeout" <<EOF2
+    cat >"${TMP}/hook-bin/timeout" <<'EOF2'
 #!/usr/bin/env bash
-[ "\$1" = '90s' ] || exit 99
+# The hook's 90 s budget ends when its waiter does or when the case creates the
+# deadline file, whichever is first; the 120 s bound only stops a hang.
+[ "$1" = '90s' ] || exit 99
 shift
-exec "${REAL_TIMEOUT}" 1s "\$@"
+"$@" &
+waiter=$!
+n=0
+while kill -0 "$waiter" 2>/dev/null; do
+    if [ -f "${HOOK_DEADLINE}" ] || [ "$n" -ge 2400 ]; then
+        kill "$waiter" 2>/dev/null
+        wait "$waiter"
+        exit 124
+    fi
+    sleep 0.05
+    n=$((n + 1))
+done
+wait "$waiter"
 EOF2
-    chmod +x "${TMP}/hook-bin/task" "${TMP}/hook-bin/timeout"
-    python3 - "${FIX}/scripts/session-start-remote.sh" "${TMP}/hook-bin:${MIN_BIN}" "${TMP}" <<'PYSUPERVISOR'
+    cat >"${TMP}/hook-bin/ps" <<'EOF2'
+#!/usr/bin/env bash
+out="$("${HOOK_REAL_PS}" "$@")" || exit
+case "${HOOK_PS_CLOCK}:$*" in
+legacy:*lstart*) out="$(printf '%s\n' "$out" | sed -E 's/^([^ ]+) .*$/\1 Thu Jan  1 00:00:00 2026/')" ;;
+stepped:*lstart*) [ ! -f "${HOOK_CLOCK_STEP}" ] || out="$(printf '%s\n' "$out" | sed -E 's/[0-9]{4}$/1999/')" ;;
+esac
+printf '%s\n' "$out"
+EOF2
+    chmod +x "${TMP}/hook-bin/task" "${TMP}/hook-bin/timeout" "${TMP}/hook-bin/ps"
+    for clock in steady stepped legacy; do
+        echo "==> SessionStart never starts a second setup beside a live task whose supervisor died: ${clock} clock"
+        make_fixture "hook-supervisor-death-${clock}" -
+        python3 - "${FIX}/scripts/session-start-remote.sh" "${TMP}/hook-bin:${MIN_BIN}" "${clock}" "$(command -v ps)" <<'PYSUPERVISOR'
 import fcntl
 import json
 import os
@@ -1380,83 +1414,119 @@ import subprocess
 import sys
 import time
 
-script, path, fixture_tmp = sys.argv[1:]
+script, path, clock, real_ps = sys.argv[1:]
+# Boot identity exists only where /proc does. Without it (macOS) the hook falls
+# back to lstart, which a clock step moves: the stepped row has nothing to prove
+# there, and the stubbed no-/proc row below pins that documented fallback.
+proc = pathlib.Path("/proc/self/stat").exists()
+if clock == "stepped" and not proc:
+    print("SKIP: stepped clock needs boot-relative identity (/proc); see the no-/proc row")
+    sys.exit(0)
+embedded = pathlib.Path(script).read_text().split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+defs = {"__name__": "hook"}
+exec(embedded.split("\nrole = sys.argv[1]\n", 1)[0], defs)  # definitions only
 root = pathlib.Path(script).parent.parent
 state = root / ".git/session-start-remote"
-log, pid_file, release = (pathlib.Path(fixture_tmp) / name for name in ("sup.log", "sup.pid", "sup.release"))
+log, pid_file, release, deadline, step = (root / name for name in (
+    "sup.log", "sup.pid", "sup.release", "sup.deadline", "sup.clock-step"))
 env = dict(os.environ, CLAUDE_CODE_REMOTE="true", PATH=path, HOOK_TASK_LOG=str(log),
-           HOOK_TASK_PID=str(pid_file), HOOK_RELEASE=str(release))
+           HOOK_TASK_PID=str(pid_file), HOOK_RELEASE=str(release), HOOK_DEADLINE=str(deadline),
+           HOOK_CLOCK_STEP=str(step), HOOK_PS_CLOCK=clock, HOOK_REAL_PS=real_ps)
+
+
+def wait_for(predicate, what):
+    # A barrier wait. The 120 s ceiling only turns a broken case into a failure.
+    for _ in range(12000):
+        if predicate():
+            return
+        time.sleep(0.01)
+    raise AssertionError(f"barrier never reached: {what}")
 
 
 def hook():
-    return subprocess.run(["bash", script], env=env, capture_output=True, text=True, timeout=30)
+    return subprocess.run(["bash", script], env=env, capture_output=True, text=True, timeout=120)
 
 
-def pid_of(result):
-    return int(re.search(r"worker PID (\d+)", result.stdout).group(1))
+def running(out, pid):
+    assert "setup:remote still running" in out and "ended without a status" not in out, out
+    assert int(re.search(r"worker PID (\d+)", out).group(1)) == pid, (out, pid)
 
 
 def setups():
     return log.read_text().count("--dir ")
 
 
+def run_lock_free():
+    with (state / "run.lock").open("a") as probe:
+        try:
+            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            return False
+
+
 first = subprocess.Popen(["bash", script], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 try:
-    for _ in range(500):
-        if pid_file.exists() and pid_file.read_text().strip():
-            break
-        time.sleep(0.01)
+    wait_for(lambda: pid_file.exists() and pid_file.read_text().strip(), "task started")
     task_pid = int(pid_file.read_text())
+    wait_for(lambda: (state / "active.json").exists(), "launch published the active run")
     active = json.loads((state / "active.json").read_text())
+    run = pathlib.Path(active["directory"])
     supervisor = active["pid"]
     assert supervisor != task_pid, active
-    command = subprocess.check_output(["ps", "-p", str(supervisor), "-o", "command="], text=True).rstrip("\n")
+    command = subprocess.check_output([real_ps, "-p", str(supervisor), "-o", "command="], text=True).rstrip("\n")
     assert command.endswith(f" - launch {root} {state}"), command
+    # task.json is already written: the task has exec'd.
+    record = json.loads((run / "task.json").read_text())
+    assert isinstance(record["boot"], int) == proc, (record, proc)
+    # Availability is decided as the hook decides it: its own boot_id() reads.
+    assert record["boot_id"] == defs["boot_id"](), record
+    if clock == "stepped":
+        step.touch()
+    elif clock == "legacy":
+        del record["boot"], record["boot_id"]
+        (run / "task.json").write_text(json.dumps(record))
     # This test alone ends the supervisor, and only the supervisor: task keeps running.
     os.kill(supervisor, signal.SIGKILL)
-    with (state / "run.lock").open("a") as probe:
-        for _ in range(500):
-            try:
-                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                time.sleep(0.01)
-        else:
-            raise AssertionError("the run lock outlived its supervisor")
+    wait_for(run_lock_free, "the run lock released by the dead supervisor")
     os.kill(task_pid, 0)
-    out, err = first.communicate(timeout=30)
-    assert first.returncode == 0 and "setup:remote still running" in out, (out, err)
-    assert pid_of(subprocess.CompletedProcess([], 0, out)) == task_pid, out
+    deadline.touch()  # only now may the first hook stop waiting and check
+    out, err = first.communicate(timeout=120)
+    assert first.returncode == 0, (out, err)
+    running(out, task_pid)
     assert "kill -0" in out and "no longer running" in out and "takes no lock" in out, out
 
     second = hook()
-    assert second.returncode == 0 and "setup:remote still running" in second.stdout, second
-    assert pid_of(second) == task_pid, (second, task_pid)
-    assert "ended without a status" not in second.stdout, second
+    assert second.returncode == 0, second
+    running(second.stdout, task_pid)
     assert setups() == 1, "a second setup started beside the live one:\n" + log.read_text()
     assert len(list(state.glob("run-*"))) == 1, "a second run directory was created"
-    run = pathlib.Path(json.loads((state / "active.json").read_text())["directory"])
     assert not (run / "status").exists()
     os.kill(task_pid, 0)  # the hook never signalled the running task
 finally:
     release.touch()
-    for _ in range(400):
-        if log.exists() and "task completed" in log.read_text():
-            break
-        time.sleep(0.02)
-assert "task completed" in log.read_text(), log.read_text()
-for _ in range(200):  # task has exited; wait for the process to be gone or reaped
-    probe = subprocess.run(["ps", "-o", "stat=", "-p", str(task_pid)], capture_output=True, text=True).stdout.strip()
-    if not probe or probe.startswith("Z"):
-        break
-    time.sleep(0.02)
-# With task gone and no status ever published, the next hook may start fresh.
+    wait_for(lambda: log.exists() and "task completed" in log.read_text(), "task completed")
+# The task has exited; wait for it to be gone or reaped.
+wait_for(lambda: subprocess.run([real_ps, "-o", "stat=", "-p", str(task_pid)], capture_output=True,
+                                text=True).stdout.strip()[:1] in ("", "Z"), "task gone")
+# With task gone and no status ever published, the next hook may start fresh;
+# without the deadline file it waits for that fresh run's status.
+deadline.unlink()
 third = hook()
 assert third.returncode == 0 and "setup:remote completed." in third.stdout, third
 assert setups() == 2, log.read_text()
 assert (run / "superseded").exists(), "the dead run was not superseded"
-print("OK: a dead supervisor with a live task is observed, never duplicated; a finished one is replaced")
+print(f"OK: {clock} clock: a dead supervisor with a live task is observed, never duplicated; a finished one is replaced")
 PYSUPERVISOR
+    done
+    rm "${TMP}/hook-bin/ps"
+    # The identity cases below keep the one-second stand-in deadline.
+    cat >"${TMP}/hook-bin/timeout" <<EOF2
+#!/usr/bin/env bash
+[ "\$1" = '90s' ] || exit 99
+shift
+exec "${REAL_TIMEOUT}" 1s "\$@"
+EOF2
 
     # Keep the working-ps supervisor-only-death case above unchanged. Exercise
     # unknown identity separately, including a real unreaped child on Linux.
@@ -1540,6 +1610,15 @@ try:
     supervisor = active["pid"]
     command = subprocess.check_output([real_ps, "-p", str(supervisor), "-o", "command="], text=True).strip()
     assert supervisor != task_pid and command.endswith(f" - launch {root} {state}"), command
+    if case != "unavailable-zombie":
+        # With boot identity recorded, the tick comparison decides before the
+        # unknown-identity fallback is reached. Drop it, as a host without
+        # /proc records nothing there, so these cases exercise that fallback.
+        record = json.loads((run / "task.json").read_text())
+        assert isinstance(record["boot"], int) == Path("/proc/self/stat").exists(), record
+        record["boot"] = record["boot_id"] = None
+        (run / "task.json.tmp").write_text(json.dumps(record))
+        (run / "task.json.tmp").replace(run / "task.json")  # the first hook may be reading it
     os.kill(supervisor, signal.SIGKILL)  # fixture only; never signal preparation
     with (state / "run.lock").open("a") as probe:
         def unlocked():
@@ -1590,6 +1669,56 @@ print(f"OK: {case}: unknown start normalized; liveness and replacement preserved
 PYIDENTITY
     done
     rm "${TMP}/hook-bin/ps"
+
+    echo "==> SessionStart task identity: start ticks and boot ID decide; without /proc, lstart does"
+    python3 - "${REPO_ROOT}/scripts/session-start-remote.sh" "${TMP}" <<'PYTICKS'
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+script, fixture_tmp = sys.argv[1:]
+embedded = Path(script).read_text().split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+hook = {"__name__": "hook"}
+exec(embedded.split("\nrole = sys.argv[1]\n", 1)[0], hook)  # definitions only
+run = Path(tempfile.mkdtemp(dir=fixture_tmp))
+live = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+
+
+def alive(**record):
+    (run / "task.json").write_text(json.dumps(dict(record, pid=live.pid)))
+    return hook["task_alive"](run)
+
+
+try:
+    start = hook["process_start"](live.pid)[1]
+    assert start, "ps must report the live process start"
+    ticks, boot = hook["boot_start"](live.pid), hook["boot_id"]()
+    if Path("/proc/self/stat").exists():
+        assert isinstance(ticks, int), ticks
+        assert alive(start=start, boot=ticks, boot_id=boot), "the live task itself"
+        # lstart still matches, so only the tick comparison can reject these.
+        assert not alive(start=start, boot=ticks + 1, boot_id=boot), "a live PID with other ticks is reused"
+        assert alive(start=start, boot=ticks), "a record without a boot ID falls back as before"
+        if boot is not None:
+            assert not alive(start=start, boot=ticks, boot_id=boot + "-other"), "a record from another boot"
+    else:
+        print("SKIP: start ticks and boot ID need /proc; the no-/proc rows below still run")
+    # A host without /proc: no boot identity on either side, so the documented
+    # fallback is the wall-clock lstart, which a clock step does move. ps is
+    # stubbed to a fixed lstart so these rows never depend on the real clock.
+    hook["boot_start"] = hook["boot_id"] = lambda *pid: None
+    fixed = "Thu Jan  1 00:00:00 2026"
+    hook["process_start"] = lambda pid: ("S", fixed)
+    assert alive(start=fixed, boot=None, boot_id=None), "no /proc: matching lstart is alive"
+    assert not alive(start=fixed[:-4] + "1999", boot=None, boot_id=None), "no /proc: lstart decides"
+    assert alive(start=fixed, boot=12345, boot_id="recorded-elsewhere"), "no current identity: lstart decides"
+finally:
+    live.kill()
+    live.wait()
+print("OK: ticks and boot ID reject a reused live PID; without /proc lstart decides")
+PYTICKS
 
     echo "==> SessionStart bounds superseded run directories and never deletes one still in use"
     make_fixture hook-prune -
