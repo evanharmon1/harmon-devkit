@@ -73,6 +73,8 @@ def source_files(repo, revision):
             raise ValueError(result.stderr.decode(errors="replace").strip())
         return result.stdout
 
+    if git("rev-parse", "--show-prefix").rstrip(b"\n"):
+        raise ValueError("--repo must name the audited Git checkout root")
     if git("rev-parse", "--verify", revision + "^{commit}").decode().strip() != revision:
         raise ValueError("revision must be the full object ID of a commit in the audited repository")
     names = git("ls-tree", "--full-tree", "-rz", "--name-only", revision)
@@ -136,7 +138,7 @@ def validate(repo, index, report):
     serious.update(item.strip().casefold() for item in string_list(
         index.get("serious_priorities", []), "serious_priorities"
     ))
-    ordinary = {"p2", "p3"}
+    ordinary = {"p2", "p3"} - serious
     ordinary.update(item.strip().casefold() for item in string_list(
         index.get("other_priorities", []), "other_priorities"
     ))

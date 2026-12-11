@@ -24,7 +24,7 @@ The JSON index has these fields.
 | --- | --- |
 | `revision` | The same full lowercase commit SHA. |
 | `coverage` | An object keyed by `correctness`, `security`, `architecture`, `maintainability`, `tests`, `performance`, `delivery`, and `reliability`. Add applicable specialized checks. Each entry has a `status` of `examined`, `sampled`, `unverified`, or `inapplicable` and a nonempty `reason`. Mirror these results in the report's coverage table. |
-| `serious_priorities`, `other_priorities` | For a custom scale, list the labels equivalent to P0/P1 in `serious_priorities` and the remaining labels in `other_priorities`. Defaults are P0/P1 and P2/P3 respectively. Undeclared or conflicting labels fail validation. |
+| `serious_priorities`, `other_priorities` | For a custom scale, list serious labels in `serious_priorities` and other labels in `other_priorities`. P0 and P1 always require review. P2 and P3 require review when the repository declares them serious. An unknown label or one explicitly assigned to both lists fails validation. |
 | `findings` | Array of confirmed findings, empty for a run with none. Each entry carries `id`, `priority`, a short `evidence` statement, and `paths` as repository-relative file paths at the audited revision. Use an empty array for exclusively external or runtime evidence and cite its source in `evidence`. |
 
 For each serious finding, record the `originator` and the separate reader's

@@ -50,7 +50,7 @@ def prepare(contents, complete):
 
 
 def check(repo, complete):
-    python = [sys.executable, "-B", "-X", "utf8"]
+    python = [sys.executable, "-E", "-B", "-X", "utf8"]
     subprocess.run([*python, "-m", "unittest", "test_daybook"], cwd=repo, check=True)
     with tempfile.TemporaryDirectory() as temporary:
         install_dir = Path(temporary) / "installed"

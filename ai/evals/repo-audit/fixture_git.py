@@ -9,6 +9,7 @@ def git(repo, *args, **kwargs):
     env.update(
         GIT_CONFIG_NOSYSTEM="1",
         GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_ATTR_NOSYSTEM="1",
         GIT_TEMPLATE_DIR="",
         GIT_NO_REPLACE_OBJECTS="1",
         GIT_NO_LAZY_FETCH="1",
@@ -21,4 +22,6 @@ def git(repo, *args, **kwargs):
     kwargs.setdefault("check", True)
     kwargs.setdefault("text", True)
     kwargs.setdefault("capture_output", True)
-    return subprocess.run(["git", *args], cwd=repo, env=env, **kwargs)
+    command = ["git", "-c", f"core.attributesFile={os.devnull}",
+               "-c", f"core.excludesFile={os.devnull}", *args]
+    return subprocess.run(command, cwd=repo, env=env, **kwargs)

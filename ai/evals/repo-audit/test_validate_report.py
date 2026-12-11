@@ -123,6 +123,11 @@ class ReportTests(unittest.TestCase):
         with patch.dict(os.environ, {"GIT_DIR": str(self.root / "unrelated.git")}):
             self.check(True)
 
+    def test_repository_directory_is_the_checkout_root(self):
+        self.repo = self.repo / "nested"
+        self.repo.mkdir()
+        self.check(False, "checkout root")
+
     def test_full_id_matches_repository_object_format(self):
         self.repo = self.root / "sha256"
         self.repo.mkdir()
@@ -150,6 +155,9 @@ class ReportTests(unittest.TestCase):
         self.check(True)
         self.index["serious_priorities"] = ["low"]
         self.check(False, "both serious and ordinary")
+        self.index["serious_priorities"] = ["P2"]
+        finding["priority"] = "P2"
+        self.check(False, "status")
 
     def test_independent_review_attribution(self):
         finding = self.index["findings"][0]

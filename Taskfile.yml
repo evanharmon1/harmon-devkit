@@ -1011,6 +1011,7 @@ tasks:
       - ./scripts/test-skills.sh
       - ./scripts/test-breakdown-labels.sh
       - python3 -B ai/evals/repo-audit/test_validate_report.py
+      - python3 -B ai/evals/repo-audit/test_prepare.py
 
   test:claim-label-resolution:
     desc: Behavior-test portable claim identity and ownership-label resolution
