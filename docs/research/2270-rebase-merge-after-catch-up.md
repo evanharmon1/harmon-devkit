@@ -31,12 +31,19 @@ linear-history ruleset accept the result?
   rebased"). A rebuild of the same batch from the current default branch
   landed one commit per lane PR (variant C).
 
-**Rebuild rule.** Catch a batch up with update-branch, in merge mode, pinned
-with `expected_head_sha`. Land it by rebase merge only when the caught-up head
-reports `rebaseable: true`. When update-branch refuses (a conflict), or the
-caught-up head reports `rebaseable: false`, rebuild the batch on a fresh branch
-from the current default branch. Never resolve a conflict in a merge commit on
-the batch: GitHub will not rebase-merge it.
+**Rebuild rule.** For a sealed batch created from the default branch, with an
+open batch PR (the only shape the spike exercised): catch it up with
+update-branch, in merge mode, pinned with `expected_head_sha`. Land it by
+rebase merge only when the caught-up head reports `rebaseable: true`. When
+update-branch refuses with a merge conflict, or the caught-up head reports
+`rebaseable: false`, rebuild the batch on a fresh branch from the current
+default branch, replaying only its lane and fix commits. Never resolve a
+conflict in a merge commit on the batch: GitHub will not rebase-merge it. A
+`rebaseable: null` read is pending, not false, and a refusal for a stale
+`expected_head_sha` is a newer push, not a conflict; neither orders a rebuild.
+A catch-up re-runs the batch's CI, and its review carries only under the
+canonical diff digest. The full scoped rule, including stacked and
+still-filling batches, is in the spec's § "When the default branch moves".
 
 ## Setup
 
@@ -241,6 +248,23 @@ replayed cleanly.
   variants test GitHub's merge mechanics and the linear-history rule only.
 - omator's rules were not read. Whether its default branch allows rebase merges
   is unknown, and the rollout should read it.
+- Only `main` had a ruleset. The batch branches had none, so update-branch
+  writing its merge commit to a branch under the planned "Protect Batch"
+  ruleset (pull requests required, required checks, squash only, no
+  force-push), and under the orchestrator identity, is untested. Whether it is
+  allowed there is unknown.
+- `rebaseable` was read after mergeability settled. GitHub can report it as
+  `null` while it is still computing: a later read of PR #21, during the
+  challenge of this note, returned `rebaseable: null` and
+  `mergeable_state: unknown`. The rule treats `null` as pending.
+- Not exercised: a stale `expected_head_sha` (inferred to be refused as a newer
+  push, not a conflict), a batch stacked on another batch's tip, a batch with no
+  batch PR yet, and a rebuild of a batch that had already taken a catch-up
+  merge.
+- No CI ran and no review was carried, so nothing here shows that a batch's
+  review covers its caught-up head. Variant B kept `rebaseable: true` while the
+  default branch changed a lane's file, so the batch diff can change under a
+  clean catch-up.
 
 ## Reproducing
 

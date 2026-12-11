@@ -163,7 +163,8 @@ stateDiagram-v2
     Filling --> Filling : lane PR merged
     Filling --> Sealed : target reached with nothing waiting ahead, or a hard cap
     Sealed --> Sealed : fix PR merged
-    Sealed --> Rebuilt : default branch moved, or an issue removed
+    Sealed --> Sealed : default branch moved, clean update-branch catch-up, CI again
+    Sealed --> Rebuilt : catch-up conflict or not rebaseable, stacked parent rebuilt, or an issue removed
     Rebuilt --> Sealed : fresh branch, full CI again
     Sealed --> MergeReady : batch handoff check passes
     MergeReady --> Sealed : late finding, red CI, or the base moved

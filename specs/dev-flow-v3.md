@@ -147,7 +147,7 @@ milestone lands.
 | fix PR | A small PR into a batch that fixes a finding raised on the batch. |
 | filling | A batch that still accepts lane PRs. |
 | sealed | A batch that accepts no new issues and is on its way to the default branch. |
-| rebuild | Re-creating a batch on a fresh branch from the current default branch by replaying its commits. No pushed branch is rewritten. |
+| rebuild | Re-creating a batch on a fresh branch from the current default branch by replaying its recorded lane and fix commits, never a catch-up merge. No pushed branch is rewritten. |
 | `batched` | The label on an open issue whose lane PR has merged into a batch that has not reached the default branch. |
 | ready set | The issues that may be dispatched now: every prerequisite is landed, or batched in the batch the issue will join or in one ahead of it, and no live lane holds its files. An issue that lands alone needs every prerequisite landed. Replaces numbered waves. |
 | checker | The challenger and reviewer roles together. |
@@ -451,6 +451,7 @@ created from, because those differ when one batch is stacked on another:
 |---|---|
 | Created from the default branch | That default-branch commit |
 | Created from another batch's tip | The governing commit of that batch, inherited |
+| Caught up onto the default branch by update-branch | The default-branch commit the verified catch-up merge brought in (its second parent) |
 | Rebuilt onto the default branch | The default-branch commit the rebuilt branch is created from |
 | Rebuilt onto another batch | The governing commit of that batch, inherited |
 | A single PR into the default branch | Its merge base with the default branch, as in v2 |
@@ -623,23 +624,67 @@ whatever the mechanism:
   under the existing carry proof. One that needed conflict resolution owes a
   new review.
 
-A clean catch-up uses GitHub's update-branch, in merge mode, pinned with
-`expected_head_sha`. The spike
-([docs/research/2270-rebase-merge-after-catch-up.md](../docs/research/2270-rebase-merge-after-catch-up.md))
-showed that a rebase merge after such a catch-up lands one commit per lane PR,
-with each title, message and closing keyword intact, drops the catch-up merge
-commit, and passes a linear-history ruleset. The batch lands only when its
-caught-up head reports `rebaseable: true`. Everything else is a rebuild: a
-fresh batch branch from the current default branch with each commit replayed,
-a new batch PR that supersedes the old one, and full CI again. A rebuild is
-required when update-branch refuses the catch-up (a conflict) or the
-caught-up head reports `rebaseable: false`. A conflict is never resolved in a
-merge commit on the batch: GitHub then refuses the rebase merge, while the PR
-still reads as cleanly mergeable.
+**What the spike observed**
+([docs/research/2270-rebase-merge-after-catch-up.md](../docs/research/2270-rebase-merge-after-catch-up.md)),
+on a batch PR into a default branch with a linear-history ruleset and a batch
+branch with no ruleset: after a GitHub update-branch catch-up (merge mode,
+pinned with `expected_head_sha`), a rebase merge landed one commit per lane PR
+with each title, message and closing keyword intact, left the catch-up merge
+commit out, and passed the ruleset. A conflicting catch-up was refused by
+update-branch (HTTP 422). A conflict resolved in a merge commit on the batch
+left the PR reading `mergeable_state: clean` but `rebaseable: false`, and
+GitHub refused its rebase merge (HTTP 405).
 
-The same rule covers a batch that started from a sealed batch's tip: when the
-earlier batch lands or is rebuilt, the later one is brought onto the new
-base.
+**The catch-up rule** applies only to a sealed batch that was created from
+the default branch and has an open batch PR. A still-filling batch has no
+batch PR for update-branch to act on, and a batch stacked on another batch's
+tip was not exercised; when either is brought onto a new base, that is a
+rebuild. A
+stacked batch is never caught up onto a rebuilt parent, because a clean merge
+there would keep what the rebuild removed: a parent rebuild rebuilds the
+child onto it, as § "Findings on the batch" already requires.
+
+For a batch in scope, the orchestrator requests update-branch with the batch
+head it read as `expected_head_sha`, under the catch-up provenance the
+current policy states, and acts on the outcome:
+
+- **The head moves to a verified catch-up merge** (parents exactly the
+  captured head, then the default-branch tip read; committer GitHub;
+  web-flow signature verified). Read `rebaseable` on that head. `true` lets
+  the batch go on to its handoff check; `false` requires a rebuild; `null`
+  means GitHub is still computing it and is re-read within a bounded wait,
+  after which a value still `null` is indeterminate: the handoff check does
+  not pass, and that read alone orders no rebuild.
+- **update-branch refuses with a merge conflict** (observed: HTTP 422,
+  "merge conflict between base and head", with the PR `mergeable: false`).
+  This requires a rebuild.
+- **The head moved to anything else, or the refusal names a stale
+  `expected_head_sha`.** That is a newer push, not a conflict, and orders no
+  rebuild: the head is re-read and the catch-up retried from it. Inferred:
+  the spike never sent a stale `expected_head_sha`.
+- **Any other outcome** is indeterminate and reported; it orders nothing by
+  itself.
+
+A conflict is never resolved in a merge commit on the batch.
+
+After a catch-up, the batch's required CI runs again on the caught-up head,
+and the batch handoff check reads it there. The batch's deep review is not
+assumed to cover the new head: it carries only under the canonical diff
+digest carry proof, and a changed diff owes the review its reviewer's rule
+names. A non-conflicting base edit to a lane's file (the spike's variant B)
+stays `rebaseable: true` and can still change that diff.
+
+A **rebuild** creates a fresh batch branch from the current default branch
+(or from the rebuilt parent, for a stacked batch) and replays, in order, only
+the lane and fix commits the run recorded for the batch. It never replays a
+catch-up merge commit or anything that came in through one. A new batch PR
+supersedes the old one, and the rebuilt batch owes full CI and its deep
+review again.
+
+Inferred, not observed: the spike's batch branch had no ruleset, so
+update-branch on a batch branch under the planned "Protect Batch" ruleset
+(§ "Merge permission") and the orchestrator identity is untested. A refusal
+there falls under "any other outcome" above until it is tested.
 
 Open lane PRs move with their batch, under one property: **after the move, a
 lane PR's diff against its new base contains only that lane's own changes.**
@@ -720,8 +765,11 @@ whatever the mechanism:
   orchestration owns.
 - **A batch holds only what was authorized into it.** At seal and at every
   batch handoff check, each commit on the batch beyond its starting commit
-  maps to a recorded, passed lane handoff check that named that batch. A
-  commit that does not is removed by a rebuild. This catches a PR retargeted
+  maps to a recorded, passed lane handoff check that named that batch. Two
+  kinds of commit are not batch content and are exempt: a commit already on
+  the default branch, and a verified catch-up merge as § "When the default
+  branch moves" defines it, whose second parent is on the default branch. A
+  commit that is none of these is removed by a rebuild. This catches a PR retargeted
   between the check and the merge, whatever the platform lets the broker bind
   at merge time.
 
@@ -1225,8 +1273,11 @@ ruleset template belong to harmon-init.
   Yes for a clean catch-up: after an update-branch merge commit, the rebase
   merge kept one commit per lane PR, and a linear-history ruleset accepted it.
   No for a catch-up that resolves a conflict: GitHub refuses that rebase merge.
-  The rule is in § "When the default branch moves": update-branch when it
-  succeeds and the head stays rebaseable, otherwise a rebuild.
+  The rule is in § "When the default branch moves": for a sealed batch with a
+  batch PR, created from the default branch, update-branch when it succeeds
+  and the head reads `rebaseable: true`; a rebuild on a conflict or
+  `rebaseable: false`; stacked and still-filling batches are rebuilt. Not yet
+  tested: update-branch under the planned "Protect Batch" ruleset.
 - **omator's `[rigor.by_risk]` map.** The shipped map is accepted as the
   default. omator has run `deep` on almost every issue, so the derived map
   lowers checking for its low-Risk issues unless omator sets its own. The
