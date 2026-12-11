@@ -627,7 +627,8 @@ The mechanism is a rebuild: a fresh batch branch from the current default
 branch with each commit replayed, a new batch PR that supersedes the old one,
 and full CI again. The spike's answer on update-branch followed by a rebase
 merge is under § "Open questions"; adopting it is evanharmon1/harmon-devkit#2287,
-and until that lands every default-branch move is a rebuild.
+and until that lands a batch that has to be brought current (the merge-queue
+head) is rebuilt.
 
 The same rule covers a batch that started from a sealed batch's tip: when the
 earlier batch lands or is rebuilt, the later one is brought onto the new

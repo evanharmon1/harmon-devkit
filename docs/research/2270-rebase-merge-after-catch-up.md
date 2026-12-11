@@ -37,7 +37,9 @@ exercised): a clean catch-up by update-branch, followed by a rebase merge,
 keeps one commit per lane PR. A catch-up that conflicts (update-branch
 refuses it), or one that leaves the batch PR not rebaseable, means the batch
 is rebuilt on a fresh branch from the current default branch; a conflict
-resolved in a merge commit on the batch cannot be rebase-merged. Inferred and
+resolved in a merge commit on the batch cannot be rebase-merged. Every lane in
+the spike still had a change to replay; a lane whose patch is already on the
+default branch was not tested (see Limits). Inferred and
 untested: whether update-branch may write to a batch branch under the planned
 "Protect Batch" ruleset (it was never exercised), and how a stale
 `expected_head_sha` is answered (none was ever sent). How the landing
@@ -233,8 +235,11 @@ replayed cleanly.
   `main` are `creation`, `deletion`, `non_fast_forward`, `pull_request`
   (`allowed_merge_methods: ["squash","rebase"]`),
   `required_linear_history` and `required_status_checks`. It has no signature
-  rule. A rebase merge of a batch PR is therefore an allowed method there.
-  Inferred from the rule read; no batch has landed there yet.
+  rule. The repository setting `allow_rebase_merge` is also `true` (live read,
+  2026-12-11); a rule that lists rebase does not enable it without that
+  setting. A rebase merge of a batch PR is therefore an allowed method there.
+  Inferred from those two reads, the branch rules and the repository setting;
+  no batch has landed there yet.
 
 ## Constraints for the landing procedure (#2287)
 
@@ -255,7 +260,8 @@ must handle, with a test where it can have one.
   `rebaseable: true` does not establish membership; the removal rule must
   still hold.
 - **Indeterminate outcomes (challenge-r1-codex-adversarial-3).** A
-  `rebaseable: null` or `mergeable_state: unknown` read is pending, and a
+  `rebaseable: null` or `mergeable_state: unknown` read on an open PR is
+  pending (inferred; not observed on an open PR, see Limits), and a
   refusal for a stale `expected_head_sha` is a newer push, not a conflict.
   Neither may order a rebuild or supersede a batch PR.
 - **Protect Batch ruleset (challenge-r1-codex-adversarial-4,
@@ -316,6 +322,11 @@ must handle, with a test where it can have one.
   caught-up merge result. The tree it lands must equal the tree CI tested on
   the caught-up head. Variants A and B observed equality; a divergence is
   unevidenced, so the procedure checks it rather than assuming it.
+- **Lane patch already upstream (challenge-r3-codex-adversarial-2).** When
+  the default branch already holds a lane's exact change, that lane's replay is
+  empty. Plain `git rebase` drops such a commit, and its closing keyword with
+  it; whether GitHub's rebase merge does the same is untested. The procedure
+  must handle this case and check the landed commits and issue state.
 
 ## Limits
 
@@ -327,16 +338,24 @@ must handle, with a test where it can have one.
 - No CI or required checks were configured on the scratch repository. The
   variants test GitHub's merge mechanics and the linear-history rule only.
 - omator's rules were not read. Whether its default branch allows rebase merges
-  is unknown, and the rollout should read it.
+  is unknown, and the rollout should read both its branch rules and its
+  `allow_rebase_merge` repository setting.
+- Every lane in every variant still had a non-empty change to replay. A lane
+  whose patch is already on the default branch was not tested: plain
+  `git rebase` skips such a commit, and its closing keyword with it, and
+  whether GitHub's rebase merge does the same is unknown. The one-commit-per-lane
+  result does not cover that shape.
 - Only `main` had a ruleset. The batch branches had none, so update-branch
   writing its merge commit to a branch under the planned "Protect Batch"
   ruleset (pull requests required, required checks, squash only, no
   force-push), and under the orchestrator identity, is untested. Whether it is
   allowed there is unknown.
-- `rebaseable` was read after mergeability settled. GitHub can report it as
-  `null` while it is still computing: a later read of PR #21, during the
-  challenge of this note, returned `rebaseable: null` and
-  `mergeable_state: unknown`.
+- `rebaseable` was read after mergeability settled. A later read of PR #21,
+  during the challenge of this note, returned `rebaseable: null` and
+  `mergeable_state: unknown`, but PR #21 was already closed as superseded, so
+  that read is not evidence of an open PR still computing. That an open PR can
+  read `null` while GitHub computes mergeability is inferred, not observed
+  here.
 - Not exercised: a stale `expected_head_sha` (inferred to be refused as a newer
   push, not a conflict), a batch stacked on another batch's tip, a batch with no
   batch PR yet, and a rebuild of a batch that had already taken a catch-up
