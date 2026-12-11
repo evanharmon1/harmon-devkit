@@ -43,6 +43,9 @@ disposition. An excerpt from a finding might look like this.
 
 Run the installed skill's helper from any directory, using the checkout that
 contains the audited commit and the actual report and index paths.
+The helper reads local objects with Git transports disabled. Missing tree
+objects in a partial clone leave the check unverified until a complete
+snapshot is available.
 
 ```sh
 python3 "$skill_dir/assets/validate-report.py" \

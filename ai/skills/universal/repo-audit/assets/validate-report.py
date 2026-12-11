@@ -58,10 +58,14 @@ def string_list(value, field):
 def source_files(repo, revision):
     # Ask Git about the audited tree. Do not open paths in the working copy,
     # follow symlinks, run filters, or require checkout of that commit.
+    # Older Git versions do not honor GIT_NO_LAZY_FETCH. Disallow every
+    # transport as well so a missing promisor object always fails offline.
+    local_only = {**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""}
+
     def git(*args):
         result = subprocess.run(
             ["git", "--no-replace-objects", "-C", str(repo), *args],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+            env=local_only, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
         )
         if result.returncode:
             raise ValueError(result.stderr.decode(errors="replace").strip())

@@ -65,6 +65,17 @@ class ReportTests(unittest.TestCase):
                 self.index["findings"][0]["paths"] = [path]
                 self.check(False, "path absent")
 
+    def test_partial_clone_stays_offline(self):
+        subprocess.run(["git", "-C", str(self.repo), "config", "uploadpack.allowFilter", "true"], check=True)
+        partial = self.root / "partial"
+        subprocess.run(["git", "clone", "--quiet", "--no-checkout", "--filter=tree:0",
+                        self.repo.as_uri(), str(partial)], check=True)
+        self.repo = partial
+        packs = partial / ".git/objects/pack"
+        original_objects = set(packs.iterdir())
+        self.check(False)
+        self.assertEqual(original_objects, set(packs.iterdir()))
+
     def test_external_evidence_and_empty_findings(self):
         self.index["findings"][0]["paths"] = []
         self.index["findings"][0]["evidence"] = "Documented runtime output in the operator transcript."

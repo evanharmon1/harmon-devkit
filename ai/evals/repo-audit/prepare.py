@@ -24,7 +24,7 @@ def prepare(complete):
     git("init", "-q")
     git("add", ".")
     git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.org",
-        "commit", "-qm", "Publish Daybook labels")
+        "-c", "commit.gpgsign=false", "commit", "-qm", "Publish Daybook labels")
     return repo
 
 
