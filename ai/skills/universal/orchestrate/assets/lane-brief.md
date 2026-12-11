@@ -26,7 +26,9 @@ running in **{{harness}}**. An orchestrator session supervises you and reads
 
 - Repository: `{{repository}}`. Qualify every non-conductor PR reference as `owner/repo#N`.
 - Run: `{{run-id}}` · Lane: `{{lane-name}}` · Branch: `{{branch}}` (already
-  created off `{{default-branch}}` @ `{{base-sha}}`; you are in its worktree).
+  provisioned on `{{default-branch}}`'s plan base `{{base-sha}}`; you are in its
+  worktree). A reactivated lane may enter ahead of that base; the envelope's
+  `entry_head_sha` then names its entry HEAD, which contains the base.
   Worktree: `{{worktree-path}}`.
 - **Single writer:** commit and push only `{{branch}}`. Never create branches
   and never touch `{{default-branch}}`. Never set gate or approval environment
@@ -188,8 +190,9 @@ an honest PR without it.
 
 The values those sections need for this lane:
 
-- Entry branch and HEAD: `{{branch}}` @ `{{base-sha}}`, re-read and compared
-  before you report.
+- Entry branch and HEAD: `{{branch}}` @ the envelope's `entry_head_sha` (or
+  `{{base-sha}}` when the envelope has none), re-read and compared before you
+  report.
 - Report file and sentinels: `{{report-path}}` and § "Reporting protocol" below.
   This lane is a PR-owning pane, so rule 5's report-and-sentinel half is the
   one that applies to you.
@@ -223,8 +226,10 @@ for another branch is drift, not a delegated claim.
 This lane's branch and worktree were provisioned before dispatch. Override
 `/implement` step 3: do not fetch-and-switch or create a branch. Verify that
 `git branch --show-current` is exactly `{{branch}}`, that the worktree root is
-exactly `{{worktree-path}}`, and that the recorded base is `{{base-sha}}`; report
-BLOCKED on any mismatch. Continue with the provisioned branch and worktree.
+exactly `{{worktree-path}}`, that the recorded base is `{{base-sha}}`, and that
+the entry `HEAD` is the envelope's `entry_head_sha` (or `{{base-sha}}` when the
+envelope has none) with the recorded base its ancestor; report BLOCKED on any
+mismatch. Continue with the provisioned branch and worktree.
 
 ### Claude Code (Skill tool)
 

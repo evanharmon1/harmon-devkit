@@ -9,7 +9,7 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   originRepository, repository, itemRepository, assertDispatchCapacity, checkSlateLock,
-  Refusal, UsageError, assertRunOwner, currentPlan, laneInit, lanePolicyProjection,
+  Refusal, UsageError, assertRunOwner, currentPlan, itemKey, laneInit, lanePolicyProjection,
   parseFlags, readJson, requireId, resolveAt, runCli, stateRoot, validateFile, withMutex,
 } from '../../dev-flow-support/assets/run-record.mjs'
 import { dispatchPreflight } from './dispatch-preflight.mjs'
@@ -35,7 +35,38 @@ function monitor(args) {
   }
 }
 
-function preparedWorktree(facts, lane, plan, common, args) {
+// The one rule for where a lane branch may stand when it is provisioned
+// (#2102; #2275 and #2289 reuse it). HEAD at the recorded base always passes.
+// HEAD ahead of it passes only when the caller allows it, the base is an
+// ancestor of HEAD and the worktree is clean. Returns the verified entry HEAD.
+export function laneEntryHead(worktree, base, { allowAhead = false } = {}) {
+  const head = git(['rev-parse', 'HEAD'], worktree)
+  if (head === base) return head
+  if (!allowAhead) throw new Refusal('facts.worktree_path must be the prepared lane branch at the validated plan base in this clone')
+  try {
+    execFileSync('git', ['--no-replace-objects', 'merge-base', '--is-ancestor', base, head], { cwd: worktree, stdio: 'ignore',
+      env: { ...process.env, GIT_NO_REPLACE_OBJECTS: '1' } })
+  } catch (error) {
+    if (error.status === 1) throw new Refusal(`reactivated lane branch does not contain the validated plan base ${base}`)
+    throw new Refusal('could not verify the provisioned worktree or Git history')
+  }
+  if (git(['status', '--porcelain', '--untracked-files=all'], worktree)) {
+    throw new Refusal('reactivated lane worktree must be clean before provisioning')
+  }
+  return head
+}
+
+// A reactivated lane: its issue is bound to a delivery PR and an earlier plan
+// revision recorded this lane under another run id (`reactivate --run-id`).
+export function isReactivatedLane(document, plan, lane) {
+  const issue = plan.issues.find((entry) => itemKey(plan, entry) === itemKey(plan, lane, 'issue'))
+  if (!Number.isInteger(issue?.pr) || issue.pr < 1) return false
+  return document.revisions.some(({ plan: earlier }) =>
+    [...earlier.lanes, ...(earlier.retained_lanes ?? []).map((entry) => entry.lane)]
+      .some((entry) => entry.lane === lane.lane && entry.run_id !== lane.run_id))
+}
+
+function preparedWorktree(facts, lane, plan, common, args, allowAhead = false) {
   validateFacts(facts)
   const targetRepo = itemRepository(plan, lane)
   const foreign = targetRepo !== undefined && targetRepo !== plan.repo
@@ -51,13 +82,13 @@ function preparedWorktree(facts, lane, plan, common, args) {
   const base = foreign ? plan.repository_bases?.find((entry) => repository(entry.repo) === targetRepo)?.base_sha : plan.base_sha
   if (!base) throw new Refusal(`foreign lane ${targetRepo} needs a recorded base_sha`)
   const worktree = createWorktree ? worktreePath : realpathSync(worktreePath)
-  if (!createWorktree && (git(['rev-parse', '--show-toplevel'], worktree) !== worktree ||
+  if (createWorktree) return { worktree, clone, createWorktree, base, entryHead: base }
+  if (git(['rev-parse', '--show-toplevel'], worktree) !== worktree ||
       git(['rev-parse', '--path-format=absolute', '--git-common-dir'], worktree) !== targetCommon ||
-      git(['branch', '--show-current'], worktree) !== lane.branch ||
-      git(['rev-parse', 'HEAD'], worktree) !== base)) {
+      git(['branch', '--show-current'], worktree) !== lane.branch) {
     throw new Refusal('facts.worktree_path must be the prepared lane branch at the validated plan base in this clone')
   }
-  return { worktree, clone, createWorktree, base }
+  return { worktree, clone, createWorktree, base, entryHead: laneEntryHead(worktree, base, { allowAhead }) }
 }
 
 // Resolve by verified origin identity, never by a directory's spelling. An
@@ -175,7 +206,7 @@ function provision(args) {
     const lane = revision.plan.lanes.find((entry) => entry.lane === args.lane)
     if (!lane) throw new Refusal(`unknown lane ${args.lane} in the last validated plan revision`)
     if (revision.plan.repo !== undefined) revision.plan.repo = repository(revision.plan.repo)
-    const prepared = preparedWorktree(facts, lane, revision.plan, common, args)
+    const prepared = preparedWorktree(facts, lane, revision.plan, common, args, isReactivatedLane(document, revision.plan, lane))
     if (prepared.createWorktree) {
       // Validate foreign creation authority before preparing its recorded base.
       const grafts = git(['rev-parse', '--path-format=absolute', '--git-path', 'info/grafts'], prepared.clone)
@@ -221,7 +252,8 @@ function provision(args) {
   return withMutex(planFile, () => {
     const plan = currentPlan(root, slate)
     if (plan.repo !== undefined) plan.repo = repository(plan.repo)
-    if (readJson(planFile, 'plan').revisions.at(-1).digest !== scanDigest) {
+    const document = readJson(planFile, 'plan')
+    if (document.revisions.at(-1).digest !== scanDigest) {
       throw new Refusal('plan revised during the fence scan; retry')
     }
     const lane = plan.lanes.find((entry) => entry.lane === args.lane)
@@ -233,8 +265,8 @@ function provision(args) {
     assertRunOwner(root, slate, lane.run_id)
     assertDisjointFences(plan, lane)
     lanePolicyProjection(plan, lane, args.policy)
-    const prepared = preparedWorktree(facts, lane, plan, common, args)
-    const { worktree, clone, createWorktree, base } = prepared
+    const prepared = preparedWorktree(facts, lane, plan, common, args, isReactivatedLane(document, plan, lane))
+    const { worktree, clone, createWorktree, base, entryHead } = prepared
     facts.worktree_path = worktree
     const grafts = git(['rev-parse', '--path-format=absolute', '--git-path', 'info/grafts'], clone)
     if (existsSync(grafts)) throw new Refusal('grafted history cannot prove the plan base')
@@ -265,7 +297,7 @@ function provision(args) {
     const setup = foreign ? preparation ?? (taskPreparation(prepared, lane)
       ? { task: true, notice: PREPARED_NOTICE } : worktreeSetup(clone, true)) : undefined
     if (setup) facts.verified_facts_and_rulings += `\n\n${setup.notice}`
-    const { values, envelope } = buildBriefValues({ plan, lane, facts, nonce: args.nonce, at, generation, active, runDir, defaultBranch })
+    const { values, envelope } = buildBriefValues({ plan, lane, facts, nonce: args.nonce, at, generation, active, runDir, defaultBranch, entryHead })
     const brief = renderBrief(join(ASSETS, 'lane-brief.md'), resolve(ASSETS, '..', 'SKILL.md'), values)
     // Validate the brief before publishing any run state.
     const temporary = mkdtempSync(join(tmpdir(), 'provision-lane-'))

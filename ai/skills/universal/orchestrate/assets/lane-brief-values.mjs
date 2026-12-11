@@ -56,7 +56,7 @@ export function assertDisjointFences(wire, selected) {
   }
 }
 
-export function buildBriefValues({ plan, lane, facts, nonce, at, generation, active, runDir, defaultBranch }) {
+export function buildBriefValues({ plan, lane, facts, nonce, at, generation, active, runDir, defaultBranch, entryHead }) {
   validateFacts(facts)
   requireId('lane', lane.lane)
   requireId('nonce', nonce)
@@ -93,6 +93,7 @@ export function buildBriefValues({ plan, lane, facts, nonce, at, generation, act
   const envelope = {
     run_id: lane.run_id, branch: lane.branch, generation, active_state_path: active, record_directory: runDir,
     policy_projection: projection, default_branch: defaultBranch, base_sha: lane.base_sha ?? plan.base_sha,
+    ...(entryHead === undefined ? {} : { entry_head_sha: entryHead }),
     worktree_path: facts.worktree_path, report_path: report, harness: facts.harness, fence,
     live_lane_overlaps: overlaps, rigor: profile.rigor, rigor_source: profile.rigor_source,
     caps: profile.caps, deadline, breadth: profile.breadth, strategy: profile.strategy,
