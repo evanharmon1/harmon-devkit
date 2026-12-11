@@ -59,6 +59,14 @@ class ReportTests(unittest.TestCase):
         self.report += "\nPrevious run/F02.\n\n~~~~markdown\n<!-- audit-finding: run/F03 -->\n~~~~\n"
         self.check(True)
 
+    def test_markers_follow_markdown_line_and_list_boundaries(self):
+        marker = "<!-- audit-finding: run/F01 -->"
+        report = self.report
+        self.report = report.replace(marker, "text\u2028" + marker)
+        self.check(False, "index only")
+        self.report = report.replace(marker, "- Evidence\n\n  ~~~\n  example\n    ~~~\n\n" + marker)
+        self.check(True)
+
     def test_raw_html_cannot_supply_a_finding_marker(self):
         marker = "<!-- audit-finding: run/F01 -->"
         for example in (f"<pre>\n{marker}\n</pre>", f"<!-- example\n{marker}\n-->"):
@@ -132,6 +140,10 @@ class ReportTests(unittest.TestCase):
 
     def test_repository_directory_is_the_checkout_root(self):
         root = self.repo
+        alias = root.with_name(root.name.upper())
+        if alias.exists() and alias.samefile(root):
+            self.repo = alias
+            self.check(True)
         (root / "nested").mkdir()
         for subdir in ("nested", ".git"):
             with self.subTest(subdir=subdir):
@@ -140,8 +152,12 @@ class ReportTests(unittest.TestCase):
 
     def test_paths_use_utf8_even_in_an_ascii_locale(self):
         name = "caf\N{LATIN SMALL LETTER E WITH ACUTE}.txt"
-        (self.repo / name).touch()
-        git(self.repo, "add", name)
+        # Pass the filename as ASCII source with a Unicode escape. The child
+        # creates it in UTF-8 even when the parent uses an ASCII filesystem locale.
+        subprocess.run([sys.executable, "-E", "-X", "utf8", "-c",
+                        "from pathlib import Path; Path(" + ascii(name) + ").touch()"],
+                       cwd=self.repo, check=True)
+        git(self.repo, "add", "--", "*.txt")
         git(self.repo, "commit", "-qm", "add UTF-8 path")
         revision = git(self.repo, "rev-parse", "HEAD").stdout.strip()
         self.report = self.report.replace(self.index["revision"], revision)

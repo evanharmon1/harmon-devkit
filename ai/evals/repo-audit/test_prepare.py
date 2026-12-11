@@ -94,7 +94,7 @@ class FixtureTests(unittest.TestCase):
                                     text=False).stdout, french.read_bytes())
             candidate_suite, _ = seed_subject(scratch / "candidate", author_suite / "fixture")
             result = subprocess.run(
-                [sys.executable, "-B", candidate_suite / "prepare.py"], cwd=scratch,
+                [sys.executable, "-E", "-B", "-X", "utf8", candidate_suite / "prepare.py"], cwd=scratch,
                 env=dict(os.environ, TMPDIR=tmp), capture_output=True, encoding="utf-8",
             )
             self.assertNotEqual(result.returncode, 0)

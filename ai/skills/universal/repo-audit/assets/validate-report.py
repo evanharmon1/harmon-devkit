@@ -74,7 +74,7 @@ def source_files(repo, revision):
         return result.stdout
 
     top_level = git("rev-parse", "--show-toplevel")
-    if Path(os.fsdecode(top_level[:-1])).resolve() != repo.resolve():
+    if not repo.samefile(os.fsdecode(top_level[:-1])):
         raise ValueError("--repo must name the audited Git checkout root")
     if git("rev-parse", "--verify", revision + "^{commit}").decode().strip() != revision:
         raise ValueError("revision must be the full object ID of a commit in the audited repository")
@@ -86,7 +86,10 @@ def read_markers(report):
     revisions = []
     ids = set()
     fence = ""
-    for line in report.splitlines():
+    list_indent = 0
+    # read_text normalizes CRLF and CR to LF. Unicode separators remain
+    # characters within a Markdown line.
+    for line in report.split("\n"):
         # Fenced examples can quote the marker syntax. Only declarations at
         # column one, outside an example, contribute to the report index.
         candidate = line.lstrip(" ")
@@ -95,6 +98,15 @@ def read_markers(report):
             closing = candidate.rstrip(" \t")
             if indent <= 3 and closing.startswith(fence) and not closing.strip(fence[0]):
                 fence = ""
+            continue
+        # Markers belong at column one. A list item's nested blocks cannot
+        # contain one, and their fence indentation is relative to the item.
+        if list_indent and (not candidate or indent >= list_indent):
+            continue
+        list_indent = 0
+        item = re.match(r" {0,3}(?:[-+*]|\d{1,9}[.)])( +|$)", line)
+        if item:
+            list_indent = item.start(1) + (len(item[1]) if 1 <= len(item[1]) <= 4 else 1)
             continue
         opener = re.match(r"(`{3,}|~{3,})(.*)$", candidate)
         if indent <= 3 and opener and (opener[1][0] == "~" or "`" not in opener[2]):
