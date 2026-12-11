@@ -1722,7 +1722,6 @@ console.log('PASS: two-repository provisioning selects verified clone origins, r
 // #2102: a reactivated lane whose branch is ahead of the plan base provisions
 // under its fresh run id, through the real bind-pr/close/prune/reactivate path.
 const plansRevise = join(support, 'plan-revise.mjs')
-const prUrl = 'https://example.test/pull/101'
 const commitAll = (repo, message, ...extra) => git(repo, '-c', 'user.name=test', '-c', 'user.email=test@example.test', 'commit', '-qam', message, ...extra)
 function reactivatedLane(name) {
   const f = fixture()
@@ -1737,8 +1736,6 @@ function reactivatedLane(name) {
   writeFileSync(join(tree, 'tests/one'), 'lane regression test\n')
   git(tree, 'add', 'tests/one')
   commitAll(tree, 'lane change')
-  // The bound draft is open and its head is the lane's pushed commit.
-  live(f, { [prUrl]: { state: 'OPEN', isDraft: true, headRefOid: git(tree, 'rev-parse', 'HEAD') } })
   const owner = ['--slate', 's', '--session', 'owner', '--owner-token', f.token]
   for (const stage of ['claim', 'implement', 'verify', 'challenge', 'review', 'security', 'integration']) {
     node(f.repo, writer, ['transition', ...owner, '--run-id', 'run-one', '--stage', stage, ...(stage === 'claim' ? [] : ['--exit', 'fixture gate passed']), '--at', at])
@@ -1762,10 +1759,6 @@ function reactivatedLane(name) {
   const envelope = JSON.parse(/```json\n(.*)\n```/.exec(readFileSync(result.brief_path, 'utf8'))[1])
   assert.equal(envelope.base_sha, f.plan.base_sha, 'brief base fact stays the plan base')
   assert.equal(envelope.entry_head_sha, head, 'brief entry HEAD fact is the lane HEAD')
-  const rendered = readFileSync(result.brief_path, 'utf8')
-  assert.ok(rendered.includes(`Reactivated lane: this run resumes bound delivery PR ${prUrl}, verified open with head ${head}`),
-    'brief names the bound PR the reactivated lane resumes')
-  assert.ok(rendered.includes('never run `gh pr create`, and never open a second PR'), 'brief states the fix-round procedure')
   assert.ok(existsSync(result.active_state_path), 'reactivated lane gets an active pointer')
   const state = execFileSync('bash', [join(assets, 'dev-flow-monitor.sh'), 'state-path', '--run-id', 'run-one-a2', '--repo-root', f.repo], { encoding: 'utf8' }).trim()
   assert.ok(existsSync(state), 'reactivated lane gets a monitor')
@@ -1828,14 +1821,20 @@ for (const [name, pattern, prepare] of [
     git(tree, 'reset', '-q', '--hard', orphan)
   }],
   ['dirty worktree', /reactivated lane worktree must be clean/, ({ tree }) => writeFileSync(join(tree, 'stray'), 'untracked\n')],
-  ['bound PR closed', /bound delivery PR https:\/\/example\.test\/pull\/101 is not open/, ({ f, head }) => {
-    live(f, { [prUrl]: { state: 'CLOSED', headRefOid: head } })
+  // Every path an ahead lane changed since the base must be in its effective fence.
+  ['unfenced addition', /changes paths outside its effective fence since the plan base: scripts\/test-lane\.sh$/m, ({ tree }) => {
+    mkdirSync(join(tree, 'scripts'))
+    writeFileSync(join(tree, 'scripts/test-lane.sh'), 'src/one\n')
+    git(tree, 'add', 'scripts/test-lane.sh')
+    commitAll(tree, 'unpublished unfenced addition')
   }],
-  ['bound PR head missing from the lane HEAD', /does not contain the bound delivery PR head/, ({ f, tree }) => {
-    // A sibling of the lane commit: descends from the base, absent from HEAD.
-    const sibling = execFileSync('git', ['commit-tree', `${f.plan.base_sha}^{tree}`, '-p', f.plan.base_sha, '-m', 'remote-only draft commit'], { cwd: tree, encoding: 'utf8',
-      env: { ...process.env, GIT_AUTHOR_NAME: 'test', GIT_AUTHOR_EMAIL: 'test@example.test', GIT_COMMITTER_NAME: 'test', GIT_COMMITTER_EMAIL: 'test@example.test' } }).trim()
-    live(f, { [prUrl]: { state: 'OPEN', isDraft: true, headRefOid: sibling } })
+  ['unfenced modification', /changes paths outside its effective fence since the plan base: src\/two$/m, ({ tree }) => {
+    writeFileSync(join(tree, 'src/two'), 'unpublished lane edit\n')
+    commitAll(tree, 'unpublished unfenced modification')
+  }],
+  ['unfenced deletion', /changes paths outside its effective fence since the plan base: src\/two$/m, ({ tree }) => {
+    git(tree, 'rm', '-q', 'src/two')
+    commitAll(tree, 'unpublished unfenced deletion')
   }],
 ]) {
   const lane = reactivatedLane(name.replace(/\W+/g, '-'))
@@ -1855,7 +1854,6 @@ for (const [name, pattern, prepare] of [
   // run-id replacement of a never-provisioned lane is not one.
   const f = fixture()
   commitAll(f.repo, 'empty change', '--allow-empty')
-  live(f, { [prUrl]: { state: 'OPEN', isDraft: true, headRefOid: git(f.repo, 'rev-parse', 'HEAD') } })
   f.plan.issues[0].pr = 101
   f.publish('bind-pr')
   // As replace-unprovisioned does: a new run starts with its expansions folded in.
@@ -1880,18 +1878,29 @@ const plant = (dir, marker) => writeFileSync(join(dir, 'fnmatch.py'), `open(${JS
 {
   const { f, tree } = reactivatedLane('base-scan')
   const marker = join(temporary, 'planted-ahead')
-  plant(tree, marker)
-  // A lane-authored consumer of a fenced source: absent from the base, so not scanned.
-  mkdirSync(join(tree, 'scripts'))
-  writeFileSync(join(tree, 'scripts/test-lane.sh'), 'src/one\n')
-  git(tree, 'add', 'fnmatch.py', 'scripts/test-lane.sh')
-  // A fenced source the lane deleted: still present in the scanned base.
+  // A module beside the conductor's cwd is never importable by the scanner.
+  plant(f.repo, marker)
+  // A fenced source the lane deleted: still present in the scanned base. Its
+  // fenced addition tests/one (a folded expansion) is scanned.
   git(tree, 'rm', '-q', 'src/one')
-  commitAll(tree, 'lane-authored consumer and module, fenced source deleted')
+  commitAll(tree, 'fenced source deleted')
   const result = JSON.parse(node(f.repo, command, f.args()))
   assert.equal(result.run_id, 'run-one-a2')
-  assert.equal(existsSync(marker), false, 'scanner imported a module committed by the reactivated lane')
-  console.log('PASS: a reactivated lane is scanned at the recorded base plus its fenced additions, never its other commits or modules')
+  assert.equal(existsSync(marker), false, 'scanner imported a module from the conductor checkout')
+  console.log('PASS: a reactivated lane changing only fenced paths is scanned at the recorded base plus its fenced additions')
+}
+{
+  // An inherited GIT_INDEX_FILE (as inside a Git hook) names another
+  // repository's index; materializing the base must never write it.
+  const { f, tree } = reactivatedLane('inherited-index')
+  const index = git(tree, 'rev-parse', '--path-format=absolute', '--git-path', 'index')
+  const before = readFileSync(index)
+  const listed = git(tree, 'ls-files', '-s')
+  const result = spawnSync(process.execPath, [command, ...f.args()], { cwd: f.repo, encoding: 'utf8', env: { ...process.env, GIT_INDEX_FILE: index } })
+  assert.equal(result.status, 0, result.stderr)
+  assert.equal(git(tree, 'ls-files', '-s'), listed, 'the inherited index lost or gained entries')
+  assert.ok(readFileSync(index).equals(before), 'the inherited index was rewritten')
+  console.log('PASS: an exported GIT_INDEX_FILE is never touched by the scratch base materialization')
 }
 {
   const { isReactivatedLane } = await import(command)
