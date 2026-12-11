@@ -2820,17 +2820,19 @@ function checkPlanCoherence(document, errors, previousPlan) {
     }
   }
 
-  // Batch and lane branches of one repository coexist as Git refs, so no
-  // branch name may be a path prefix of another (batch/a and batch/a/b).
-  const branchesByRepo = new Map()
-  for (const item of [...batches, ...laneRecords.map((record) => record.lane)]) {
-    if (typeof item.branch !== 'string') continue
-    const repo = itemRepository(document, item) ?? ''
-    if (!branchesByRepo.has(repo)) branchesByRepo.set(repo, new Set())
-    branchesByRepo.get(repo).add(item.branch)
-  }
-  for (const names of branchesByRepo.values()) for (const name of names) for (const other of names) {
-    if (other.startsWith(`${name}/`)) errors.push(`$plan: branch ${JSON.stringify(other)} cannot coexist with branch ${JSON.stringify(name)} as a Git ref`)
+  // An open (filling or sealed) batch branch coexists as a Git ref with the
+  // lane branches and other open batch branches of its repository, so neither
+  // name may be a path prefix of the other (batch/a and batch/a/b). Pairs with
+  // no open batch, and so every plan without batches, are not checked.
+  const refs = [
+    ...batches.filter((batch) => ['filling', 'sealed'].includes(batch.state)).map((batch) => ({ item: batch, open: true })),
+    ...laneRecords.map((record) => ({ item: record.lane, open: false })),
+  ].filter(({ item }) => typeof item.branch === 'string')
+    .map(({ item, open }) => ({ repo: itemRepository(document, item) ?? '', branch: item.branch, open }))
+  for (const ref of refs) for (const other of refs) {
+    if ((ref.open || other.open) && ref.repo === other.repo && other.branch.startsWith(`${ref.branch}/`)) {
+      errors.push(`$plan: branch ${JSON.stringify(other.branch)} cannot coexist with branch ${JSON.stringify(ref.branch)} as a Git ref`)
+    }
   }
 
   // Preference order may advance on handoff; code dependencies still need

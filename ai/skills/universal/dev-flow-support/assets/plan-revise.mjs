@@ -40,9 +40,9 @@
 // base-move then have no waves to renumber. Batches and each lane's base (the
 // default branch or a batch the plan declares) are checked at publication by
 // `validate-result-schemas.mjs plan`, so every command refuses an undeclared base.
-// Every command that introduces a lane (genesis, add-issue, and a done or
-// release addition) refuses a batch base outright: provisioning does not start
-// a lane from a batch until #2275.
+// Every command refuses to publish a revision in which a Working lane (live, or
+// retained holding a Working slot) has a batch base: provisioning does not
+// start a lane from a batch until #2275.
 //   plan-revise.mjs base-move --slate ID --session ID --new-base SHA --reason TEXT
 //                             [--repo owner/name] [--repo-root PATH] [--input VERIFICATIONS]
 //                             [--done N]... [--reverified N]... [--at TS] [--milestone N] [--issues N,N,...]
@@ -941,7 +941,6 @@ function appendIssue(plan, input, policyFile) {
   if (plan.issues.some((issue) => issue.number === input.issue.number)) throw new Refusal(`issue #${input.issue.number} already exists`)
   if (input.issue.verdict === 'done') throw new Refusal('an added issue must be live')
   if (input.lane.issue !== input.issue.number) throw new Refusal('added lane must name the added issue')
-  refuseBatchBase(input.lane)
   if (!plan.lane_profiles) {
     throw new Refusal('before adding an issue, hand-append a validated revision recording complete lane_profiles, per orchestrate SKILL.md § Planning')
   }
@@ -971,10 +970,13 @@ function appendIssue(plan, input, policyFile) {
   return input.waves
 }
 
-// Provisioning builds every lane from the plan's default-branch base, so a lane
-// on a batch would silently start from the wrong commit (#2275).
-function refuseBatchBase(lane) {
-  if (lane?.base?.kind === 'batch') {
+// Provisioning builds every lane from the plan's default-branch base, so a
+// Working lane (live, or retained holding a Working slot) on a batch would
+// silently start from the wrong commit (#2275). Every revision this writer
+// publishes is checked once, whichever command produced it.
+function refuseBatchBase(plan) {
+  const lane = workingLanes(plan).find((entry) => entry?.base?.kind === 'batch')
+  if (lane) {
     throw new Refusal(`lane ${lane.lane} names batch base ${JSON.stringify(lane.base.branch)}; provisioning from a batch base is not supported yet (#2275)`)
   }
 }
@@ -1192,7 +1194,6 @@ function decisionWrite(command, args) {
       if (!Array.isArray(plan.lanes)) throw new UsageError('plan.lanes must be an array')
       for (const issue of plan.issues) if (issue?.verdict !== 'done') decisionPaths(issue?.candidate_files, 'issue.candidate_files')
       for (const lane of plan.lanes) decisionPaths(lane?.fence, 'lane.fence', true)
-      for (const lane of plan.lanes) refuseBatchBase(lane)
       const outside = plan.issues?.filter((issue) => !held.issues.map((n) => issueKey(plan, n)).includes(issue.number)) ?? []
       if (outside.length) throw new Refusal(`genesis issues outside the lock reservation: ${outside.map((issue) => issue.number).join(', ')}`)
     } else if (command === 'add-issue') {
@@ -1402,6 +1403,7 @@ function decisionWrite(command, args) {
       decisions = [...plan.overlaps, ...(input.addition?.overlaps ?? []).map(({ paths, ...decision }) => decision)]
     }
     computeOverlaps(plan, decisions)
+    refuseBatchBase(plan)
     if (['handoff', 'done', 'release'].includes(command)) queueWaitingHandoffs(plan)
     const seq = document.revisions.length
     const prev_digest = last?.digest ?? 'genesis'

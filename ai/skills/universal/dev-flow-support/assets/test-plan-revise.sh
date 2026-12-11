@@ -1974,8 +1974,9 @@ for (const edge of ['blocked_by', 'overlap']) {
 console.log('  PASS: issue and queue PR bindings release preferences; blocked_by and overlap dependencies wait for merge')
 
 // #2272: a wave-less plan with a batch. Provisioning cannot start a lane from
-// a batch yet (#2275), so genesis and add-issue refuse a batch base before
-// publication, declared or not; wave commands refuse instead of guessing a wave.
+// a batch yet (#2275), so no command publishes a Working lane (live or
+// retained Working) on a batch base, declared or not; wave commands refuse
+// instead of guessing a wave.
 {
   const w = fixture('1,2,3')
   const git = (...args) => execFileSync('git', args, { cwd: w.repo, encoding: 'utf8' }).trim()
@@ -1985,6 +1986,9 @@ console.log('  PASS: issue and queue PR bindings release preferences; blocked_by
     batches: [{ branch: 'batch/b1', state: 'filling', start_sha: w.plan.base_sha, governing_sha: w.plan.base_sha, issues: [] }] }
   delete genesis.waves
   w.refuse('genesis', { input: { ...genesis, lanes: genesis.lanes.map((lane) => ({ ...lane, base: batchBase })) } },
+    /lane l1 names batch base "batch\/b1"; provisioning from a batch base is not supported yet \(#2275\)/)
+  w.refuse('genesis', { input: { ...genesis, issues: genesis.issues.map((issue) => ({ ...issue, verdict: 'handed-off', pr: 9 })), lanes: [],
+    retained_lanes: genesis.lanes.map((lane) => ({ lane: { ...lane, base: batchBase }, policy: genesis.policy, state: 'working' })) } },
     /lane l1 names batch base "batch\/b1"; provisioning from a batch base is not supported yet \(#2275\)/)
   current = w.ok('genesis', { input: genesis })
   assert.equal(current.waves, undefined)
@@ -2012,7 +2016,7 @@ console.log('  PASS: issue and queue PR bindings release preferences; blocked_by
   assert.equal(current.waves, undefined)
   assert.deepEqual(current.batches, genesis.batches)
 }
-console.log('  PASS: wave-less plans with batches: genesis and add-issue batch lane bases (#2275) and wave commands refuse; done and base-move keep no waves')
+console.log('  PASS: wave-less plans with batches: Working lanes on batch bases (#2275, live or retained) and wave commands refuse; done and base-move keep no waves')
 
 NODE
 
