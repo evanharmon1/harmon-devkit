@@ -33,3 +33,7 @@ onward (diagrams and component deep-dives also live here):
 - [security.md](security.md) — the posture across config, secret state, and GitHub settings; holds the threat-model framing, not the config.
 - [branch-protection.md](branch-protection.md) — in-repo (CODEOWNERS) + out-of-repo (ruleset, Actions toggles, bot model) stitched into one picture (grep can't see GitHub settings).
 - [tests.md](tests.md) — the testing strategy holistically (shape, layers, what's tested where); routes to the testing decision and the guides.
+
+## Repository audits
+
+- [December 10, 2026](audits/2026-12-10.md) examines skill installation, serverless templates, release automation, and CI test coverage.

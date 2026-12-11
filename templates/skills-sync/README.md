@@ -7,9 +7,10 @@ drift check (CI) plus a fast `verify:skills:offline` check (git hook) keep the
 vendored copies from silently rotting against the pinned ref.
 
 harmon-devkit is the single source of truth; each consumer declares what it
-wants in a small `.skills-sync.yaml` manifest. Pure `git` + `task` + `yq` — no
-submodules, no package registry, tool-agnostic (skills stay portable `SKILL.md`
-files).
+wants in a small `.skills-sync.yaml` manifest. The engine uses Bash, Git and
+`yq`, with Task providing the consumer commands. Sync takes an advisory lock
+on the destination using `flock` or Perl's core `Fcntl` module. Skills ship
+as portable `SKILL.md` files.
 
 > **If your repo is generated from [harmon-init](https://github.com/evanharmon1/harmon-init), skills-sync is already built in** — the engine, manifest, tasks, CI drift check, and pre-push hook are rendered for you (categories seeded from your `project_type`). Just set the manifest `ref` and run `task sync:skills`. This bundle is the reference for **manually** adopting skills-sync in a repo that does _not_ use harmon-init.
 
@@ -23,7 +24,7 @@ files).
 - **Harness compatibility.** The example preserves the historical Claude-first destination so updating consumers do not strand their old managed tree. Codex and other harnesses can expose those same files through `.agents/skills`; harmon-init maintains migration-safe per-skill links automatically. Do not vendor two copies, because duplicated skill trees drift independently.
 - **Provenance.** Every synced destination gets a `.SKILLS_PROVENANCE` stamp recording the source, ref, resolved commit SHA, and the `# managed:` list of vendored dirs, with a do-not-edit marker for the managed skills.
 - **Agents ride along, optionally.** An `agents:` block vendors shared subagents (single `<name>.md` files) into their own dest, at the **same pinned ref**, in the same `task sync:skills` run. Omit the block and nothing about the sync changes.
-- **Schemas ride along too, optionally.** A `schemas:` block vendors shared JSON schemas (single `<name>.schema.json` files) into their own dest, at the **same pinned ref**, in the same `task sync:skills` run. Omit the block and nothing about the sync changes. The example manifest ships this block **commented out**, since no harmon-devkit release has shipped `ai/schemas` yet — see "Schemas" below before uncommenting it.
+- **Optional schemas.** A `schemas:` block vendors JSON schemas alongside skills at the same pinned ref. The example leaves this block commented out because its default pin predates schema distribution. See [Schemas](#schemas) to enable it.
 
 ## Agents
 
@@ -61,7 +62,7 @@ That works because the skills stamp records `# agents-dest:`. It has to: `agents
 
 ## Schemas
 
-> **Ships commented out in the example manifest.** No harmon-devkit release has vendored `ai/schemas` yet, so pointing `ref` at one and requesting schemas would fail. Uncomment the block once `ref` is a harmon-devkit release that ships `ai/schemas` — v0.38.0 or later.
+> **Available from v0.38.0.** The example pins v0.17.0. Choose a schema-capable release at or after v0.38.0 before enabling the `schemas:` block. Check that the chosen release contains the schemas your consumer needs.
 
 Shared JSON schemas live in harmon-devkit under `ai/schemas/<name>.schema.json` — flat, no categories. Add a `schemas:` block to request them:
 
@@ -123,7 +124,7 @@ Delete the `schemas:` block and re-run `task sync:skills`. The vendored schemas 
    dest: .claude/skills
    ```
 
-3. **Add the tasks.** Paste the tasks from `Taskfile.skills.yml` into your `Taskfile.yml`, or `includes:` the file.
+3. **Add the tasks.** Paste the tasks from [Taskfile.skills.yml](./Taskfile.skills.yml) into your root `Taskfile.yml`, or copy the file beside it and use the include example at the top of that file. Its `flatten: true` exposes `task sync:skills` and both verification commands at the root.
 
 4. **Sync and commit:**
 
@@ -224,6 +225,14 @@ pre-push:
 ```
 
 ## Updating the pinned ref
+
+If a skills install stops partway through, keep the manifest and pin used by
+that run and retry `task sync:skills`. The engine stages complete skills before
+publishing them and records the pending installation in the skills destination.
+Both verification modes report an unfinished installation. If recovery reports
+a conflicting local edit, preserve that work and inspect the named path before
+retrying. For a branch pin, recovery finishes at the recorded commit. A
+subsequent sync picks up a newer branch tip.
 
 1. Bump `source.ref` in `.skills-sync.yaml` to the new harmon-devkit tag.
 2. Run `task sync:skills`.
