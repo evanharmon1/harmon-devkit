@@ -2857,25 +2857,6 @@ function checkPlanCoherence(document, errors, previousPlan) {
     }
   }
 
-  // A wave-less plan has no wave release to hold a blocked issue back, and
-  // dispatch capacity reads no blocked_by, so fail closed: an active
-  // default-based lane (live, or retained holding a Working slot) has no open
-  // blocker. Each blocked_by issue (repository-scoped keys from planGraph) is
-  // done, or absent from the plan. A batch-based lane is skipped: it stacks on
-  // its blocker through the batch branch, no plan command creates a Working one
-  // today (refuseBatchBase), and its dispatch boundary belongs to #2275. Waved
-  // plans keep the wave-release rules above.
-  if (!waved) {
-    for (const { lane, field, active } of laneRecords) {
-      if (!active || lane.base?.kind === 'batch') continue
-      for (const blocker of issueByNumber.get(lane.issue)?.blocked_by ?? []) {
-        const blockerIssue = issueByNumber.get(blocker)
-        if (blockerIssue === undefined || blockerIssue.verdict === 'done') continue
-        errors.push(`$plan.${field}: ${active} lane ${JSON.stringify(lane.lane)} for issue ${lane.issue} has open blocker ${blocker} (verdict ${blockerIssue.verdict}); in a wave-less plan a default-based lane dispatches only unblocked issues until ready-set dispatch (#2273); batch bases are #2275`)
-      }
-    }
-  }
-
   const laneNames = lanes.map((lane) => lane.lane)
   if (document.lane_profiles !== undefined) {
     const profiles = document.lane_profiles
