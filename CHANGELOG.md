@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Releases are cut manually with `task release:patch|minor|major` (never
 automatically on merge).
 
+## [0.79.1](https://github.com/evanharmon1/harmon-devkit/compare/v0.79.0...v0.79.1) (2026-12-10)
+
+
+### Bug Fixes
+
+* **dev-flow-support:** let a settled Codex reservation recover end to end ([#2371](https://github.com/evanharmon1/harmon-devkit/issues/2371)) ([e7b5dfa](https://github.com/evanharmon1/harmon-devkit/commit/e7b5dfaef48a937cfbf9d8ecc8df017a8f2d3a95))
+* **review:** restore Bash 3.2 evidence publisher parsing ([#2380](https://github.com/evanharmon1/harmon-devkit/issues/2380)) ([0e0116e](https://github.com/evanharmon1/harmon-devkit/commit/0e0116e71be6fbf6edd3e57d2dcdd0e4b2d95d54)), closes [#2079](https://github.com/evanharmon1/harmon-devkit/issues/2079)
+
+## [0.79.0](https://github.com/evanharmon1/harmon-devkit/compare/v0.78.0...v0.79.0) (2026-12-09)
+
+
+### Features
+
+* **skills:** vendor the official Obsidian agent skills ([#2368](https://github.com/evanharmon1/harmon-devkit/issues/2368)) ([531f39b](https://github.com/evanharmon1/harmon-devkit/commit/531f39b2721297720d0679615516ac24a1000a12))
+
+
+### Bug Fixes
+
+* **integrate:** close the Codex cycle accounting leftovers ([#2362](https://github.com/evanharmon1/harmon-devkit/issues/2362)) ([f142a63](https://github.com/evanharmon1/harmon-devkit/commit/f142a6353369f58b60ccee7ce433ea2a10315811))
+* **integrate:** preserve Bash 3.2 promotion arguments ([#2369](https://github.com/evanharmon1/harmon-devkit/issues/2369)) ([8792df9](https://github.com/evanharmon1/harmon-devkit/commit/8792df941d081a1506f78fddec8a573d88155756)), closes [#2370](https://github.com/evanharmon1/harmon-devkit/issues/2370)
+* **standardize-repo:** carry proxy settings into reconcile re-probes and keep approval evidence ([#2363](https://github.com/evanharmon1/harmon-devkit/issues/2363)) ([d3c1f74](https://github.com/evanharmon1/harmon-devkit/commit/d3c1f7408d70f3da8a54c5c9d4697d2b77baad49))
+* **standardize-repo:** cover reconcile writer refusals ([#2357](https://github.com/evanharmon1/harmon-devkit/issues/2357)) ([b7a6cb9](https://github.com/evanharmon1/harmon-devkit/commit/b7a6cb9f56c1f5c10755e315c7e5dfa95c04d410))
+* **standardize-repo:** record a failed release proof on a repository with no reconcile rows ([#2366](https://github.com/evanharmon1/harmon-devkit/issues/2366)) ([de3d346](https://github.com/evanharmon1/harmon-devkit/commit/de3d346a9a95d7aa9599b0e062d1278e574fff86))
+
 ## [0.78.0](https://github.com/evanharmon1/harmon-devkit/compare/v0.77.0...v0.78.0) (2026-12-07)
 
 

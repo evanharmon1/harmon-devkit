@@ -63,9 +63,11 @@ scheduling only.
   head before merge, which arrives as a `synchronize`.
   **One list, not two**: `repo-guards` runs `task ci:repo-guards`, which
   calls the instruction audit and `test:suite`. This skills source preserves its
-  native dogfood links and omits consumer `verify:skills` checks. Native schema,
-  helper, and skill tests keep their independent required jobs; `check` also
-  runs project validation.
+  native dogfood links and omits consumer `verify:skills` checks. The three
+  project test jobs each run their matching Taskfile group. Local `task test`
+  combines those groups with the shared project tests that CI runs in
+  `repo-guards`. The parity guard checks for missing groups and duplicate
+  ownership. The `check` job also runs project validation.
   The suite is the Taskfile's one list of `test:*` guards shared with local
   `verify`. `task test:verify-ci-parity` remains a separate workflow step,
   outside the aggregate it guards: it fails if the workflow drops the

@@ -136,15 +136,9 @@ jobs:
           # renovate: datasource=pypi depName=copier
           COPIER_VERSION=9.19.1
           python -m pip install "copier==${COPIER_VERSION}"
-      # Shared guards run once through repo-guards' ci:repo-guards. These native
-      # project checks remain in their independent required jobs.
-      - run: task test:dev-flow-stats
-      - run: task test:result-schemas
-      - run: task test:result-schema-composition
-      - run: task test:schema-parity
-      - run: task test:finder-normalization
-      - run: task test:finder-review
-      - run: task test:groom-skill
+      - run: task test:project:contracts
+        env:
+          TASK_CONCURRENCY: "4"
 
   test-helpers:
     # Runner switch: CI_RUNS_ON repo/org variable unset -> the rendered
@@ -170,11 +164,9 @@ jobs:
           # renovate: datasource=pypi depName=copier
           COPIER_VERSION=9.19.1
           python -m pip install "copier==${COPIER_VERSION}"
-      # Shared guards run once through repo-guards' ci:repo-guards. These native
-      # project checks remain in their independent required jobs.
-      - run: task test:track-work
-      - run: task test:claim-label-resolution
-      - run: task test:hooks
+      - run: task test:project:helpers
+        env:
+          TASK_CONCURRENCY: "4"
 
   test-skills:
     # Runner switch: CI_RUNS_ON repo/org variable unset -> the rendered
@@ -202,8 +194,9 @@ jobs:
           # renovate: datasource=pypi depName=copier
           COPIER_VERSION=9.19.1
           python -m pip install "copier==${COPIER_VERSION}"
-      # The source project tier owns all skill/agent and dev-flow tests.
-      - run: task test
+      - run: task test:project:skills
+        env:
+          TASK_CONCURRENCY: "4"
 
   devcontainer-permissions:
     needs: changes

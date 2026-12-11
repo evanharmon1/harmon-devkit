@@ -1,4 +1,3 @@
-import json
 from flask import jsonify
 
 
@@ -10,6 +9,8 @@ def calculate(request):
         # Validate input
         if request_json is None:
             raise ValueError("Request body must be valid JSON.")
+        if not isinstance(request_json, dict):
+            raise ValueError("Request body must be a JSON object.")
 
         num1 = request_json.get("num1")
         num2 = request_json.get("num2")
@@ -18,7 +19,8 @@ def calculate(request):
             raise ValueError("Both 'num1' and 'num2' are required.")
 
         # Ensure the inputs are numbers
-        if not isinstance(num1, (int, float)) or not isinstance(num2, (int, float)):
+        # Python booleans are integers, but JSON booleans are not numbers.
+        if not all(type(value) in (int, float) for value in (num1, num2)):
             raise ValueError("'num1' and 'num2' must be numbers.")
 
         # Perform a simple calculation (e.g., addition)

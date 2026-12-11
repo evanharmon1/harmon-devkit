@@ -17,8 +17,7 @@ for ((i = 0; i + 1 < ${#arguments[@]}; i++)); do
 done
 # Evaluate the embedded module with a real asset path as argv[1], so sibling
 # modules can distinguish imports from direct CLI execution.
-js_source="$(
-    cat <<'JS'
+IFS= read -r -d '' js_source <<'JS' || :
 import { readFileSync, writeFileSync, renameSync, rmSync, mkdtempSync, realpathSync, existsSync, readdirSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -214,7 +213,6 @@ try {
   process.exitCode = 2;
 }
 JS
-)"
 runner=(node --input-type=module --eval "$js_source" "$asset_dir" "$@")
 if [ -n "$run_file" ]; then
     command -v python3 >/dev/null 2>&1 || {
