@@ -1,0 +1,116 @@
+{
+  "schema": 1,
+  "slate_id": "batch-branch-outside-namespace",
+  "revisions": [
+    {
+      "seq": 0,
+      "prev_digest": "genesis",
+      "at": "2026-12-09T12:00:00Z",
+      "reason": "genesis",
+      "plan": {
+        "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "policy": {
+          "rigor": "deep",
+          "rigor_source": "explicit operator input",
+          "caps": {
+            "challenge": 5,
+            "review": 5,
+            "integration": 6,
+            "remediation": 6,
+            "min_rounds": 1,
+            "wall_clock_min": 480
+          },
+          "breadth": {
+            "max_agent_runs": 20,
+            "max_parallel_agents": 4
+          },
+          "strategy": "plan",
+          "strategy_source": "default_strategy",
+          "role_tiers": {
+            "orchestrator": "apex",
+            "implementer": "frontier",
+            "challenger": "apex",
+            "reviewer": "frontier",
+            "integrator": "economy"
+          },
+          "operator_pins": []
+        },
+        "dispatcher": {
+          "kind": "interactive",
+          "parallel_cap": 4,
+          "foreman_max_parallel": null
+        },
+        "issues": [
+          {
+            "number": 1,
+            "title": "Issue 1",
+            "url": "https://github.com/example/repo/issues/1",
+            "verdict": "valid",
+            "candidate_files": [
+              "a/**"
+            ],
+            "blocked_by": []
+          },
+          {
+            "number": 2,
+            "title": "Issue 2",
+            "url": "https://github.com/example/repo/issues/2",
+            "verdict": "valid",
+            "candidate_files": [
+              "b/**"
+            ],
+            "blocked_by": []
+          }
+        ],
+        "overlaps": [],
+        "lanes": [
+          {
+            "lane": "lane-1",
+            "issue": 1,
+            "branch": "feat/1",
+            "run_id": "run-1",
+            "fence": [
+              {
+                "path": "a/**"
+              }
+            ],
+            "expansions": [],
+            "base": {
+              "kind": "batch",
+              "branch": "main"
+            }
+          },
+          {
+            "lane": "lane-2",
+            "issue": 2,
+            "branch": "feat/2",
+            "run_id": "run-2",
+            "fence": [
+              {
+                "path": "b/**"
+              }
+            ],
+            "expansions": [],
+            "base": {
+              "kind": "batch",
+              "branch": "main"
+            }
+          }
+        ],
+        "batches": [
+          {
+            "branch": "main",
+            "state": "filling",
+            "start_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "governing_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "issues": [
+              1,
+              2
+            ]
+          }
+        ]
+      },
+      "digest": "a97b333b3ddb6f9cff107b7322c6a4b50c08ab44b3154c551abed1fcd01ed8ba"
+    }
+  ]
+}
