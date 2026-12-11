@@ -100,12 +100,11 @@ tasks:
       - task: test:label-lifecycle
       - task: test:review-skill
       - task: test:consumer-pin-audit
-      - task: test:result-schemas
+      - task: test:project:shared
       - task: test:skills-template-compatibility
       - task: test:registry-drift
       - task: test:registry-docs
       - task: test:label-registry
-      - task: test:tasks
       - task: test:pnpm-install
       - task: test:grep-q-pipes
       - task: test:mktemp-explicit
@@ -416,17 +415,41 @@ tasks:
   test:
     desc: Run all project tests
     deps:
+      - test:project:shared
+      - test:project:contracts
+      - test:project:helpers
+      - test:project:skills
+
+  test:project:shared:
+    # Shared with test:suite, which owns these targets in CI.
+    deps:
       - test:tasks
+      - test:result-schemas
+
+  test:project:contracts:
+    deps:
+      - test:dev-flow-stats
+      - test:result-schema-composition
+      - test:schema-parity
+      - test:finder-normalization
+      - test:finder-review
+      - test:groom-skill
+
+  test:project:helpers:
+    deps:
+      - test:track-work
+      - test:claim-label-resolution
       - test:hooks
+
+  test:project:skills:
+    deps:
       - test:skills
       - test:ensure-missing-labels
+      - test:serverless-functions
       - test:agents
       - test:hygiene
       - test:archive-hook
-      - test:track-work
-      - test:claim-label-resolution
       - test:triage-skill
-      - test:groom-skill
       - test:shared-issue-assets
       - test:skill-index-lifecycle
       - test:independence
@@ -436,11 +459,7 @@ tasks:
       - test:fleet-run
       - test:verify-applied
       - test:migrate-label-family
-      - test:result-schemas
       - test:integrator-receipt-auth
-      - test:result-schema-composition
-      - test:schema-parity
-      - test:dev-flow-stats
       - test:dev-flow-exit
       - test:run-record
       - test:inline-record
@@ -455,8 +474,6 @@ tasks:
       - test:advance-to-integration
       - test:render-dev-flow
       - test:retro-run-report
-      - test:finder-normalization
-      - test:finder-review
       - test:lane-brief-template
       - test:lane-fences
       - test:lint-shell-robustness
@@ -837,6 +854,7 @@ tasks:
     desc: Unit-test the harmon-init release dispatch (offline, stubbed gh)
     cmds:
       - ./scripts/test-notify-devkit-release.sh
+      - ./scripts/test-close-milestone-on-release.sh
 
   test:claim-release-merged:
     desc: Unit-test terminal delivery claim release and review cleanup (offline, stubbed gh)
@@ -1043,6 +1061,11 @@ tasks:
     cmds:
       - bash ai/skills/repo/standardize-repo/assets/test-ensure-missing-labels.sh
       - python3 ai/skills/repo/standardize-repo/assets/test-fleet-decisions.py
+
+  test:serverless-functions:
+    desc: Check the shared AWS and GCP calculation input contract
+    cmds:
+      - python3 -B scripts/test-serverless-functions.py
 
   test:fleet-report:
     desc: Offline fleet report rendering, marker updates and human collector tests

@@ -4,7 +4,12 @@ import json
 def lambda_handler(event, context):
     try:
         # Parse the input from the event (assumed to be passed as JSON)
-        body = json.loads(event.get("body", "{}"))
+        raw_body = event.get("body", "{}")
+        if not isinstance(raw_body, (str, bytes, bytearray)):
+            raise ValueError("Request body must be a JSON object.")
+        body = json.loads(raw_body)
+        if not isinstance(body, dict):
+            raise ValueError("Request body must be a JSON object.")
 
         # Extract two numbers from the input
         num1 = body.get("num1")
@@ -15,7 +20,8 @@ def lambda_handler(event, context):
             raise ValueError("Both 'num1' and 'num2' are required.")
 
         # Ensure the inputs are numbers
-        if not isinstance(num1, (int, float)) or not isinstance(num2, (int, float)):
+        # Python booleans are integers, but JSON booleans are not numbers.
+        if not all(type(value) in (int, float) for value in (num1, num2)):
             raise ValueError("'num1' and 'num2' must be numbers.")
 
         # Perform a simple calculation (e.g., addition)
