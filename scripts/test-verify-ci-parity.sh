@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # `verify` and the required Build workflow run their `test:*` targets through
 # ONE aggregate Taskfile task (test:suite) and the project's own test tier
-# through `task test`, so local `verify` and CI cannot drift
+# through `task test` or its disjoint CI groups, so local and CI cannot drift
 # (harmon-init#962, #1461, #1681). This is the whole guard: it fails when the
 # Build workflow's repo-guards job stops calling `task ci:repo-guards`, when
 # that task stops calling `test:suite`, when the project
-# test job stops calling `task test`, when `verify` stops calling either, or
+# test jobs stop covering the project tier, when `verify` stops calling either, or
 # when `verify` gains a `test:*` entry of its own that the workflow would never
 # run. Plain text only — a block is the lines from its key to the next key at
 # the same two-space indent; no YAML or shell is parsed, and `task` itself is
@@ -63,6 +63,38 @@ workflow_calls_test() {
     return 1
 }
 
+# This repo runs the three project groups on independent runners. The shared
+# group already runs in repo-guards. Require every local group in exactly one
+# gated CI job and reject overlapping group members.
+group_members() {
+    block "$1" "$2" | awk '/^      - / { sub(/^      - (task: )?/, ""); print $1 }'
+}
+
+workflow_calls_project_groups() {
+    local taskfile=$1 workflow=$2 group job target steps needs expected actual members
+    expected=$(printf '%s\n' test:project:{contracts,helpers,shared,skills} | sort)
+    actual=$(group_members "$taskfile" test | sort)
+    [ "$actual" = "$expected" ] || return 1
+    if block "$taskfile" test | grep -E '^    cmds:' >/dev/null; then return 1; fi
+    group_members "$taskfile" test:suite | grep -Fx 'test:project:shared' >/dev/null || return 1
+    needs=$(block "$workflow" verify | grep '^    needs:') || return 1
+    for group in contracts helpers skills; do
+        job=test-$group
+        target=test:project:$group
+        steps=$(block "$workflow" "$job" | awk '/^      (- )?run: task / { sub(/^      (- )?run: task /, ""); print }')
+        [ "$steps" = "$target" ] || return 1
+        grep -Eq "(\[|,) *$job *(,|\])" <<<"$needs" || return 1
+        block "$workflow" verify | grep -F "needs.$job.result" >/dev/null || return 1
+    done
+    members=$(
+        group_members "$taskfile" test:suite | grep -vx 'test:project:shared'
+        for group in contracts helpers shared skills; do
+            group_members "$taskfile" "test:project:$group"
+        done
+    )
+    [ -z "$(sort <<<"$members" | uniq -d)" ]
+}
+
 # The CI aggregate must call the same suite directly; checking only the
 # workflow would miss deletion of the suite from the Taskfile aggregate.
 repo_guards_runs_suite() {
@@ -116,8 +148,12 @@ project_test_tier_active() {
 # `task: test` in `verify` for every consumer repository).
 guard_test_tier() {
     if project_test_tier_active "$1" "$2"; then
-        workflow_calls_test "$2" ||
-            fail "the Build workflow no longer runs \`task test\` in a job — add an uncommented \`run: task test\` step rather than enumerating test:* targets in build.yml"
+        if [ -n "$(block "$1" test:project:shared)" ]; then
+            workflow_calls_project_groups "$1" "$2" || fail "the CI project jobs must cover the local project test groups exactly once"
+        else
+            workflow_calls_test "$2" ||
+                fail "the Build workflow no longer runs \`task test\` in a job — add an uncommented \`run: task test\` step rather than enumerating test:* targets in build.yml"
+        fi
     fi
     if ! is_template_source_root "$1"; then
         verify_runs_test "$1" ||
@@ -201,6 +237,15 @@ sed 's/run: .\/scripts\/verify-ci-results.sh/# run: .\/scripts\/verify-ci-result
     fail "planted case: a commented-out result check still passed"
 
 if project_test_tier_active "$taskfile" "$workflow"; then
+    if [ -n "$(block "$taskfile" test:project:shared)" ]; then
+        sed '/run: task test:project:helpers/d' "$workflow" >"${scratch}/removed-group.yml"
+        ! workflow_calls_project_groups "$taskfile" "${scratch}/removed-group.yml" ||
+            fail "planted case: CI omitted a project group"
+        sed '/^  test:project:helpers:/,/^  test:project:skills:/ s/^    deps:$/&\
+      - test:result-schemas/' "$taskfile" >"${scratch}/overlap.Taskfile"
+        ! workflow_calls_project_groups "${scratch}/overlap.Taskfile" "$workflow" ||
+            fail "planted case: repo-guards and the helpers job both ran result-schemas"
+    fi
     grep -Ev 'run:[[:space:]]+task test([[:space:]]|$)' "$workflow" >"${scratch}/test-removed-live.yml"
     ! workflow_calls_test "${scratch}/test-removed-live.yml" ||
         fail "planted case: the live workflow without its task test step still passed"

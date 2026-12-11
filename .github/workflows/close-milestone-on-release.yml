@@ -23,9 +23,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           TAG: ${{ github.event.release.tag_name }}
+        shell: bash
         run: |
-          number=$(gh api "repos/$REPO/milestones?state=open" --paginate |
-            jq -r --arg t "$TAG" '.[] | select(.title == $t) | .number' | head -n1)
+          pages=$(gh api "repos/$REPO/milestones?state=open" --paginate --slurp)
+          number=$(jq -r --arg t "$TAG" 'first(.[][] | select(.title == $t) | .number) // empty' <<<"$pages")
           if [ -n "$number" ]; then
             gh api --method PATCH "repos/$REPO/milestones/$number" -f state=closed >/dev/null
             echo "Closed milestone #$number matching $TAG"
