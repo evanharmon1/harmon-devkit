@@ -56,6 +56,11 @@ Build a concise map that lets a reader locate the repository's real surfaces:
    boundaries, persistence, external calls, produced artifacts, and consumers.
    Mark a surface as examined, sampled, unverified, or inapplicable with a
    reason.
+5. At consequential handoffs, record the assumption, who relies on it, who
+   enforces it, and the source location or observation that shows enforcement.
+   Follow the alternate caller, retry, or old-data path where applicable.
+   If both sides delegate a check to each other, trace a reachable consequence
+   before raising a finding. Preserve unresolved assumptions in the report.
 
 Run independent lenses in parallel when that improves coverage and the
 environment supports it. A lens is an investigative viewpoint, not proof. A
@@ -131,6 +136,12 @@ include accessibility and critical user journeys. Library and CLI audits include
 public compatibility and packaging. Template and agent-skill audits include
 portability, provenance, synchronized copies, and a consumer-install path.
 
+Use the [specialized checks](references/specialized-checks.md) for agent
+handoffs, multi-device UI journeys, or competing architecture designs.
+Use the same guide for fleet consistency when a shared standard applies and
+market positioning when the scope includes product comparison. Name the
+applicable checks and evidence limits in coverage.
+
 ## Evidence and findings
 
 Report only findings that have a supported trigger and consequence. Each
@@ -145,6 +156,16 @@ finding includes:
 
 Group duplicate symptoms under one root cause. Keep unconfirmed leads separate
 from findings. Do not turn absence of inspection into a clean result.
+
+Before confirming a P0/P1 or equivalent, have a second reader who did not
+originate the claim try to disprove it at the audited revision. Give them the
+trigger, claimed impact and evidence. Ask them to trace the actual entry
+point, look for an existing guard or incompatible precondition, and judge the
+severity independently. Record who checked, what they found, and the final
+disposition. Resolve disagreements against the source. Retain rejected claims
+with the evidence that ruled them out. If independent review is unavailable
+or inconclusive, prominently report the candidate, potential severity,
+evidence, and missing check as an open lead. Flag urgent exposure immediately.
 
 ## Report
 
@@ -161,6 +182,9 @@ Return one report with:
 
 An audit with no confirmed findings is still useful only when it names exactly
 what was examined and what remained unverified.
+
+Keep the finding inventory while the lenses run. Before delivery, reconcile it
+with the report using the [report validation procedure](references/report-validation.md).
 
 ## Keep findings traceable across runs
 

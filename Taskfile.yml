@@ -1010,6 +1010,7 @@ tasks:
     cmds:
       - ./scripts/test-skills.sh
       - ./scripts/test-breakdown-labels.sh
+      - python3 -B ai/evals/repo-audit/test_validate_report.py
 
   test:claim-label-resolution:
     desc: Behavior-test portable claim identity and ownership-label resolution
