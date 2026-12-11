@@ -1,11 +1,15 @@
 """Exercise the shipped validator with a real disposable Git snapshot."""
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
+
+from fixture_git import git
 
 
 VALIDATOR = Path(__file__).resolve().parents[2] / "skills/universal/repo-audit/assets/validate-report.py"
@@ -20,16 +24,12 @@ class ReportTests(unittest.TestCase):
         self.repo = self.root / "subject"
         self.repo.mkdir()
 
-        def git(*args):
-            return subprocess.check_output(["git", "-C", str(self.repo), *args], text=True).strip()
-
-        git("init", "--quiet")
+        git(self.repo, "init", "--quiet")
         original = self.repo / "source file.txt"
         original.write_text("published=true\n", encoding="utf-8")
-        git("add", "source file.txt")
-        git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
-            "-c", "commit.gpgsign=false", "commit", "-qm", "snapshot")
-        revision = git("rev-parse", "HEAD")
+        git(self.repo, "add", "source file.txt")
+        git(self.repo, "commit", "-qm", "snapshot")
+        revision = git(self.repo, "rev-parse", "HEAD").stdout.strip()
         original.unlink()
         (self.repo / "untracked").touch()
         self.index = {
@@ -66,10 +66,10 @@ class ReportTests(unittest.TestCase):
                 self.check(False, "path absent")
 
     def test_partial_clone_stays_offline(self):
-        subprocess.run(["git", "-C", str(self.repo), "config", "uploadpack.allowFilter", "true"], check=True)
+        git(self.repo, "config", "uploadpack.allowFilter", "true")
         partial = self.root / "partial"
-        subprocess.run(["git", "clone", "--quiet", "--no-checkout", "--filter=tree:0",
-                        self.repo.as_uri(), str(partial)], check=True)
+        git(self.root, "clone", "--quiet", "--no-checkout", "--filter=tree:0",
+            self.repo.as_uri(), str(partial))
         self.repo = partial
         packs = partial / ".git/objects/pack"
         original_objects = set(packs.iterdir())
@@ -118,6 +118,38 @@ class ReportTests(unittest.TestCase):
     def test_revision_must_match(self):
         self.report = self.report.replace(self.index["revision"], "1" * 40)
         self.check(False, "revision marker")
+
+    def test_caller_git_directory_does_not_select_snapshot(self):
+        with patch.dict(os.environ, {"GIT_DIR": str(self.root / "unrelated.git")}):
+            self.check(True)
+
+    def test_full_id_matches_repository_object_format(self):
+        self.repo = self.root / "sha256"
+        self.repo.mkdir()
+        if git(self.repo, "init", "--quiet", "--object-format=sha256", check=False).returncode:
+            self.skipTest("installed Git lacks SHA-256 repository support")
+        (self.repo / "source file.txt").write_text("marker", encoding="utf-8")
+        git(self.repo, "add", "source file.txt")
+        git(self.repo, "commit", "-qm", "snapshot")
+        full = git(self.repo, "rev-parse", "HEAD").stdout.strip()
+        self.report = self.report.replace(self.index["revision"], full)
+        self.index["revision"] = full
+        self.check(True)
+        self.report = self.report.replace(full, full[:40])
+        self.index["revision"] = full[:40]
+        self.check(False, "full object ID")
+
+    def test_unknown_and_conflicting_priorities(self):
+        finding = self.index["findings"][0]
+        del finding["independent_review"]
+        finding["priority"] = "[P1]"
+        self.check(False, "undeclared priority")
+        finding["priority"] = "Low"
+        self.check(False, "undeclared priority")
+        self.index["other_priorities"] = ["Low"]
+        self.check(True)
+        self.index["serious_priorities"] = ["low"]
+        self.check(False, "both serious and ordinary")
 
     def test_independent_review_attribution(self):
         finding = self.index["findings"][0]

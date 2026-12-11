@@ -60,7 +60,9 @@ def source_files(repo, revision):
     # follow symlinks, run filters, or require checkout of that commit.
     # Older Git versions do not honor GIT_NO_LAZY_FETCH. Disallow every
     # transport as well so a missing promisor object always fails offline.
-    local_only = {**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""}
+    local_only = {key: value for key, value in os.environ.items()
+                  if not key.upper().startswith("GIT_")}
+    local_only.update(GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="")
 
     def git(*args):
         result = subprocess.run(
@@ -71,8 +73,8 @@ def source_files(repo, revision):
             raise ValueError(result.stderr.decode(errors="replace").strip())
         return result.stdout
 
-    if git("cat-file", "-t", revision).strip() != b"commit":
-        raise ValueError("revision must identify a commit")
+    if git("rev-parse", "--verify", revision + "^{commit}").decode().strip() != revision:
+        raise ValueError("revision must be the full object ID of a commit in the audited repository")
     names = git("ls-tree", "--full-tree", "-rz", "--name-only", revision)
     return set(os.fsdecode(names).split("\0"))
 
@@ -134,6 +136,12 @@ def validate(repo, index, report):
     serious.update(item.strip().casefold() for item in string_list(
         index.get("serious_priorities", []), "serious_priorities"
     ))
+    ordinary = {"p2", "p3"}
+    ordinary.update(item.strip().casefold() for item in string_list(
+        index.get("other_priorities", []), "other_priorities"
+    ))
+    if serious & ordinary:
+        raise ValueError("a priority cannot be both serious and ordinary")
     if not isinstance(index.get("findings"), list):
         raise ValueError("findings must be a list")
     ids = set()
@@ -146,7 +154,10 @@ def validate(repo, index, report):
         for path in string_list(finding.get("paths"), "paths"):
             if path not in files or any(part in ("", ".", "..") for part in path.split("/")):
                 raise ValueError(f"{finding_id}: path absent from audited tree: {path!r}")
-        if text_field(finding, "priority").strip().casefold() in serious:
+        priority = text_field(finding, "priority").strip().casefold()
+        if priority not in serious | ordinary:
+            raise ValueError(f"{finding_id}: undeclared priority {priority!r}")
+        if priority in serious:
             originator = text_field(finding, "originator").strip().casefold()
             review = finding.get("independent_review")
             if text_field(review, "status") != "confirmed":
