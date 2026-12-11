@@ -59,6 +59,13 @@ class ReportTests(unittest.TestCase):
         self.report += "\nPrevious run/F02.\n\n~~~~markdown\n<!-- audit-finding: run/F03 -->\n~~~~\n"
         self.check(True)
 
+    def test_raw_html_cannot_supply_a_finding_marker(self):
+        marker = "<!-- audit-finding: run/F01 -->"
+        for example in (f"<pre>\n{marker}\n</pre>", f"<!-- example\n{marker}\n-->"):
+            with self.subTest(example=example):
+                self.report = f"<!-- audit-revision: {self.index['revision']} -->\n\n{example}"
+                self.check(False, "raw HTML")
+
     def test_source_path_must_exist_at_named_revision(self):
         for path in ["untracked", "../index.json", "/tmp/file", "missing", "a/../source file.txt"]:
             with self.subTest(path=path):
@@ -69,7 +76,7 @@ class ReportTests(unittest.TestCase):
         git(self.repo, "config", "uploadpack.allowFilter", "true")
         partial = self.root / "partial"
         git(self.root, "clone", "--quiet", "--no-checkout", "--filter=tree:0",
-            self.repo.as_uri(), str(partial))
+            self.repo.as_uri(), str(partial), allow_file_transport=True)
         self.repo = partial
         packs = partial / ".git/objects/pack"
         original_objects = set(packs.iterdir())
@@ -124,9 +131,24 @@ class ReportTests(unittest.TestCase):
             self.check(True)
 
     def test_repository_directory_is_the_checkout_root(self):
-        self.repo = self.repo / "nested"
-        self.repo.mkdir()
-        self.check(False, "checkout root")
+        root = self.repo
+        (root / "nested").mkdir()
+        for subdir in ("nested", ".git"):
+            with self.subTest(subdir=subdir):
+                self.repo = root / subdir
+                self.check(False)
+
+    def test_paths_use_utf8_even_in_an_ascii_locale(self):
+        name = "caf\N{LATIN SMALL LETTER E WITH ACUTE}.txt"
+        (self.repo / name).touch()
+        git(self.repo, "add", name)
+        git(self.repo, "commit", "-qm", "add UTF-8 path")
+        revision = git(self.repo, "rev-parse", "HEAD").stdout.strip()
+        self.report = self.report.replace(self.index["revision"], revision)
+        self.index["revision"] = revision
+        self.index["findings"][0]["paths"] = [name]
+        with patch.dict(os.environ, {"LC_ALL": "C", "PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0"}):
+            self.check(True)
 
     def test_full_id_matches_repository_object_format(self):
         self.repo = self.root / "sha256"
@@ -153,6 +175,9 @@ class ReportTests(unittest.TestCase):
         self.check(False, "undeclared priority")
         self.index["other_priorities"] = ["Low"]
         self.check(True)
+        finding["priority"] = "P2"
+        self.check(False, "undeclared priority")
+        finding["priority"] = "Low"
         self.index["serious_priorities"] = ["low"]
         self.check(False, "both serious and ordinary")
         self.index["serious_priorities"] = ["P2"]

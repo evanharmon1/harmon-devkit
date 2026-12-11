@@ -73,12 +73,13 @@ def source_files(repo, revision):
             raise ValueError(result.stderr.decode(errors="replace").strip())
         return result.stdout
 
-    if git("rev-parse", "--show-prefix").rstrip(b"\n"):
+    top_level = git("rev-parse", "--show-toplevel")
+    if Path(os.fsdecode(top_level[:-1])).resolve() != repo.resolve():
         raise ValueError("--repo must name the audited Git checkout root")
     if git("rev-parse", "--verify", revision + "^{commit}").decode().strip() != revision:
         raise ValueError("revision must be the full object ID of a commit in the audited repository")
     names = git("ls-tree", "--full-tree", "-rz", "--name-only", revision)
-    return set(os.fsdecode(names).split("\0"))
+    return set(names.split(b"\0"))
 
 
 def read_markers(report):
@@ -100,6 +101,10 @@ def read_markers(report):
             fence = opener[1]
             continue
         if not line.startswith(("<!-- audit-revision:", "<!-- audit-finding:")):
+            # Raw HTML blocks can quote a declaration at column one, including
+            # in a multiline HTML comment. Use fenced examples in this format.
+            if indent <= 3 and re.match(r"<(?:[!?]|/?[A-Za-z][A-Za-z0-9-]*(?:\s|/?>|$))", candidate):
+                raise ValueError("use a fenced code block for raw HTML in a validated report")
             continue
         revision = re.fullmatch(r"<!-- audit-revision: (" + FULL_SHA + r") -->", line)
         if revision:
@@ -138,7 +143,8 @@ def validate(repo, index, report):
     serious.update(item.strip().casefold() for item in string_list(
         index.get("serious_priorities", []), "serious_priorities"
     ))
-    ordinary = {"p2", "p3"} - serious
+    custom = "serious_priorities" in index or "other_priorities" in index
+    ordinary = set() if custom else {"p2", "p3"}
     ordinary.update(item.strip().casefold() for item in string_list(
         index.get("other_priorities", []), "other_priorities"
     ))
@@ -154,7 +160,9 @@ def validate(repo, index, report):
         ids.add(finding_id)
         text_field(finding, "evidence")
         for path in string_list(finding.get("paths"), "paths"):
-            if path not in files or any(part in ("", ".", "..") for part in path.split("/")):
+            if path.encode("utf-8", errors="surrogateescape") not in files or any(
+                part in ("", ".", "..") for part in path.split("/")
+            ):
                 raise ValueError(f"{finding_id}: path absent from audited tree: {path!r}")
         priority = text_field(finding, "priority").strip().casefold()
         if priority not in serious | ordinary:
