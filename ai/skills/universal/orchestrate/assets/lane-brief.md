@@ -27,8 +27,9 @@ running in **{{harness}}**. An orchestrator session supervises you and reads
 - Repository: `{{repository}}`. Qualify every non-conductor PR reference as `owner/repo#N`.
 - Run: `{{run-id}}` · Lane: `{{lane-name}}` · Branch: `{{branch}}` (already
   provisioned on `{{default-branch}}`'s plan base `{{base-sha}}`; you are in its
-  worktree). A reactivated lane may enter ahead of that base; the envelope's
-  `entry_head_sha` then names its entry HEAD, which contains the base.
+  worktree). Only a reactivated lane carries the envelope's `entry_head_sha`:
+  its entry HEAD, which contains the base and may be ahead of it (§ Procedure,
+  "Reactivated lane").
   Worktree: `{{worktree-path}}`.
 - **Single writer:** commit and push only `{{branch}}`. Never create branches
   and never touch `{{default-branch}}`. Never set gate or approval environment
@@ -230,6 +231,23 @@ exactly `{{worktree-path}}`, that the recorded base is `{{base-sha}}`, and that
 the entry `HEAD` is the envelope's `entry_head_sha` (or `{{base-sha}}` when the
 envelope has none) with the recorded base its ancestor; report BLOCKED on any
 mismatch. Continue with the provisioned branch and worktree.
+
+**Reactivated lane.** This applies only when the envelope carries
+`entry_head_sha`; a lane without it skips this paragraph. Provisioning wrote
+that field because `plan-revise.mjs reactivate` gave this lane a fresh run on an
+issue already bound to an open delivery PR, whose head your entry `HEAD`
+contains; the "Reactivated lane" line under Verified facts and rulings names
+that PR. This attempt is a fix round on that existing PR, not a first
+implementation. Resume on it: treat it as the PR `/implement` step 1's "Already
+implemented" outcome finds, and continue rather than stop (every other step-1
+refusal stands). Make only the round the orchestrator sends, as commits on
+`{{branch}}` under the resolved gates, and push them through the round broker
+(`review/assets/push-fix-round.sh`) under this run. Never run `/implement`'s
+draft-publication step, never run `gh pr create`, and never open a second PR.
+After the push, re-read the bound PR: it must be open, still a draft, and its
+`headRefOid` must equal your pushed `HEAD`. Record that in `{{report-path}}` and
+use the handoff sentinel as for a verified draft publication; report BLOCKED
+on any mismatch.
 
 ### Claude Code (Skill tool)
 
