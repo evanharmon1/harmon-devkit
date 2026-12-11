@@ -105,16 +105,6 @@ contain only that lane's own changes, by replaying the lane onto a fresh
 branch where a catch-up would bring removed changes back. Its earlier
 verdicts carry only when its diff is byte-identical.
 
-> **Amended 2026-12-11 by the #2270 spike.** When the default branch moves, a
-> sealed batch created from the default branch, with an open batch PR, is
-> caught up with GitHub's update-branch where that is clean, and rebuilt only
-> on a conflict or `rebaseable: false`. Still-filling and stacked batches, and
-> every removal, keep the rebuild above. The scoped rule is in
-> [specs/dev-flow-v3.md](../../specs/dev-flow-v3.md) § "When the default
-> branch moves"; the evidence is in
-> [docs/research/2270-rebase-merge-after-catch-up.md](../research/2270-rebase-merge-after-catch-up.md).
-> The text above is kept as decided.
-
 ### A merged lane PR is still watched
 
 The orchestrator watches every PR in a batch's lineage until the batch lands:

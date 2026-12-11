@@ -31,19 +31,18 @@ linear-history ruleset accept the result?
   rebased"). A rebuild of the same batch from the current default branch
   landed one commit per lane PR (variant C).
 
-**Rebuild rule.** For a sealed batch created from the default branch, with an
-open batch PR (the only shape the spike exercised): catch it up with
-update-branch, in merge mode, pinned with `expected_head_sha`. Land it by
-rebase merge only when the caught-up head reports `rebaseable: true`. When
-update-branch refuses with a merge conflict, or the caught-up head reports
-`rebaseable: false`, rebuild the batch on a fresh branch from the current
-default branch, replaying only its lane and fix commits. Never resolve a
-conflict in a merge commit on the batch: GitHub will not rebase-merge it. A
-`rebaseable: null` read is pending, not false, and a refusal for a stale
-`expected_head_sha` is a newer push, not a conflict; neither orders a rebuild.
-A catch-up re-runs the batch's CI, and its review carries only under the
-canonical diff digest. The full scoped rule, including stacked and
-still-filling batches, is in the spec's § "When the default branch moves".
+**Rebuild rule.** What the observations imply, for a sealed batch created
+from the default branch with an open batch PR (the only shape the spike
+exercised): a clean catch-up by update-branch, followed by a rebase merge,
+keeps one commit per lane PR. A catch-up that conflicts (update-branch
+refuses it), or one that leaves the batch PR not rebaseable, means the batch
+is rebuilt on a fresh branch from the current default branch; a conflict
+resolved in a merge commit on the batch cannot be rebase-merged. Inferred and
+untested: whether update-branch may write to a batch branch under the planned
+"Protect Batch" ruleset (it was never exercised), and how a stale
+`expected_head_sha` is answered (none was ever sent). How the landing
+procedure adopts this is evanharmon1/harmon-devkit#2287, under the
+constraints below.
 
 ## Setup
 
@@ -237,13 +236,94 @@ replayed cleanly.
   rule. A rebase merge of a batch PR is therefore an allowed method there.
   Inferred from the rule read; no batch has landed there yet.
 
+## Constraints for the landing procedure (#2287)
+
+Each case below came from the challenge of this change, when it still wrote
+the procedure into the spec. That procedure was deleted and handed to
+evanharmon1/harmon-devkit#2287; every case is a required case that procedure
+must handle, with a test where it can have one.
+
+- **Authorization guard (challenge-r1-codex-adversarial-1).** A batch caught
+  up by update-branch holds a GitHub merge commit and default-branch ancestry
+  that map to no lane handoff (batch PR #13 showed 4 commits for 3 lanes). The
+  "batch holds only what was authorized" guard must accept a verified server
+  catch-up (parents, GitHub committer, web-flow signature) without accepting
+  an arbitrary merge commit, or every clean catch-up orders a rebuild.
+- **Superseded parent batch (challenge-r1-codex-adversarial-2).** A stacked
+  batch whose parent was rebuilt without an issue can catch up cleanly onto
+  the rebuilt parent while still carrying that issue's commits.
+  `rebaseable: true` does not establish membership; the removal rule must
+  still hold.
+- **Indeterminate outcomes (challenge-r1-codex-adversarial-3).** A
+  `rebaseable: null` or `mergeable_state: unknown` read is pending, and a
+  refusal for a stale `expected_head_sha` is a newer push, not a conflict.
+  Neither may order a rebuild or supersede a batch PR.
+- **Protect Batch ruleset (challenge-r1-codex-adversarial-4,
+  challenge-r2-codex-adversarial-3).** The spike never ran update-branch on a
+  batch branch under the planned ruleset or the orchestrator identity. The
+  procedure must test it there, and route a confirmed policy refusal to a
+  rebuild while keeping timeouts and ambiguous writes indeterminate, so a
+  clean base move cannot strand the queue-head batch.
+- **Review and CI after a clean catch-up (challenge-r1-codex-adversarial-5).**
+  Variant B shows the batch diff can change under a clean catch-up while
+  `rebaseable` stays true. Full CI runs on the caught-up head, and the batch's
+  deep review carries only under the canonical diff digest; otherwise the
+  owed review is requested.
+- **Rebuild input (challenge-r1-codex-adversarial-6).** A batch that took a
+  clean catch-up and later needs a rebuild must replay its recorded lane and
+  fix commits only, never the earlier catch-up merge or base ancestry.
+- **Still-filling batch (challenge-r1-codex-adversarial-7).** update-branch
+  needs a pull request, and a batch has none until it seals. A batch still
+  filling when its predecessor lands needs a defined way onto the new base.
+- **ADR, diagram and governing commit (challenge-r1-codex-adversarial-8).**
+  The batch-landing ADR's "a batch is never rewritten" section, the
+  `Sealed --> Rebuilt` transition in `docs/dev-loop/dev-flow-v3.md`, and the
+  spec's governing-commit table must all be updated with the procedure, so no
+  document still orders a rebuild where the procedure catches up.
+- **Governing inputs after a catch-up (challenge-r2-codex-adversarial-1).** A
+  catch-up moves the batch's governing commit. If the default branch changed a
+  finder prompt or the review guidelines without touching a batch file, the
+  diff digest is unchanged, yet the review ran under inputs that no longer
+  govern. Required reviewers and their inputs are resolved at the new
+  governing commit, and only verdicts that still satisfy them carry.
+- **Rebuild keeps the batch's state (challenge-r2-codex-adversarial-2).** A
+  rebuild of a still-filling batch must not open a batch PR, supersede one, or
+  owe seal-time CI and review. The batch PR, CI and review obligations follow
+  the batch's state, unchanged by the rebuild.
+- **Newer head on catch-up (challenge-r2-codex-adversarial-4).** An
+  `expected_head_sha` refusal invalidates the snapshot that authorized the
+  write. The procedure returns to the live gate (base, head, currency,
+  authorization) under the existing "no newer push" contract; it never
+  retries the write from the new head.
+- **Stacked child of an unlanded parent (challenge-r2-codex-adversarial-5).**
+  When the parent took a clean catch-up and is neither landed nor rebuilt, a
+  rebuilt child starts from the parent's current tip, not the default branch,
+  or it drops the parent content its commits were built on.
+- **Parked batches are not caught up (challenge-r2-codex-adversarial-6).** A
+  sealed batch parked behind another is not caught up on each default-branch
+  move; only the merge-queue head is, and a parked batch's drift is reported.
+- **Authorization acceptance criterion (challenge-r2-codex-adversarial-7).**
+  The spec's checklist line "A batch holds only commits whose lane handoff
+  check named that batch" must be restated in terms of batch content, with a
+  positive case for a verified catch-up merge beside the retarget negative
+  case.
+- **Glossary rebuild entry (challenge-r2-codex-adversarial-8).**
+  `docs/glossary.md` defines a rebuild as replaying "its commits" from the
+  current default branch; it must exclude catch-up merges and name the right
+  base for a stacked rebuild.
+- **Tested tree equals landed tree (challenge round 2, attack scenario
+  as-12).** A rebase merge replays the lane commits rather than landing the
+  caught-up merge result. The tree it lands must equal the tree CI tested on
+  the caught-up head. Variants A and B observed equality; a divergence is
+  unevidenced, so the procedure checks it rather than assuming it.
+
 ## Limits
 
 - Each variant ran once, on 2026-12-10, against github.com. GitHub documents
   that a rebase merge is refused when rebasing is "considered unsafe", without
   a complete definition. Variant B is one non-conflicting same-file case, not a
-  proof for every content shape. The rule above therefore checks
-  `rebaseable` on the exact head rather than predicting it.
+  proof for every content shape, so `rebaseable` has to be read on the exact
+  head rather than predicted.
 - No CI or required checks were configured on the scratch repository. The
   variants test GitHub's merge mechanics and the linear-history rule only.
 - omator's rules were not read. Whether its default branch allows rebase merges
@@ -256,7 +336,7 @@ replayed cleanly.
 - `rebaseable` was read after mergeability settled. GitHub can report it as
   `null` while it is still computing: a later read of PR #21, during the
   challenge of this note, returned `rebaseable: null` and
-  `mergeable_state: unknown`. The rule treats `null` as pending.
+  `mergeable_state: unknown`.
 - Not exercised: a stale `expected_head_sha` (inferred to be refused as a newer
   push, not a conflict), a batch stacked on another batch's tip, a batch with no
   batch PR yet, and a rebuild of a batch that had already taken a catch-up
