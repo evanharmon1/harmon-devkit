@@ -904,8 +904,11 @@ function workingLanes(plan) {
 // {state, labels} read from GitHub, and `provisioned(lane)` says whether a
 // lane's run directory exists.
 //
-// A live lane is a provisioned lane (its run.json exists) or a retained
-// lane holding a Working slot. A live lane's effective fence may not overlap
+// `provisioned(lane)` answers true, false or 'indeterminate' (dispatch
+// evidence without a run record, dispatchEvidence()): an indeterminate lane
+// still holds its fence and its issue waits until the evidence is resolved.
+// A live lane is a provisioned or indeterminate lane, or a retained lane
+// holding a Working slot. A live lane's effective fence may not overlap
 // the issue's candidate files or planned fence, except on a path a recorded
 // `split` overlap of the pair covers; the writers already refuse an
 // unresolved fence overlap between recorded lanes. An issue with a recorded,
@@ -920,7 +923,7 @@ export function readySet(wire, { live, provisioned = () => false }) {
   for (const overlap of plan.overlaps) predecessors.get(overlap.merge_dependency.after)?.add(overlap.merge_dependency.before)
   const waveOf = new Map((plan.waves ?? []).flatMap((wave) => wave.issues.map((number) => [number, wave])))
   const liveLanes = [
-    ...plan.lanes.filter((lane) => provisioned(lane)),
+    ...plan.lanes.filter((lane) => provisioned(lane) !== false),
     ...(plan.retained_lanes ?? []).filter((entry) => entry.state === 'working').map((entry) => entry.lane),
   ]
   const glob = (pattern) => /[*?]/.test(pattern)
@@ -934,13 +937,16 @@ export function readySet(wire, { live, provisioned = () => false }) {
     const key = issue.number
     const repo = itemRepository(plan, issue)
     const own = plan.lanes.find((lane) => lane.issue === key)
-    if (own && liveLanes.includes(own)) {
-      result.dispatched.push({ issue: key, url: issue.url, lane: own.lane, provisioned: provisioned(own) })
+    if (own && provisioned(own) === true) {
+      result.dispatched.push({ issue: key, url: issue.url, lane: own.lane, provisioned: true })
       continue
     }
     const state = live[key]
     if (!state || !Array.isArray(state.labels)) throw new Refusal(`no live state for issue ${issue.url}`)
     const reasons = []
+    if (own && provisioned(own) === 'indeterminate') {
+      reasons.push(`lane ${own.lane} has dispatch evidence without a run record; resolve it before dispatch`)
+    }
     if (state.state !== 'open') reasons.push('the issue is closed; recompute the plan')
     // Ownership labels match the claim workflow: claim:* and legacy agent:*, any case.
     for (const label of state.labels) {
@@ -951,7 +957,7 @@ export function readySet(wire, { live, provisioned = () => false }) {
     const wave = waveOf.get(key)
     if (wave && wave.number !== 1 && wave.released !== true) reasons.push(`wave ${wave.number} not released`)
     for (const prerequisite of predecessors.get(key)) {
-      if (verdict.get(prerequisite) !== 'done') reasons.push(`prerequisite ${prerequisite} is not closed as completed (done)`)
+      if (verdict.get(prerequisite) !== 'done') reasons.push(`prerequisite ${prerequisite} is not done (any closed issue counts as done)`)
     }
     const surface = [...issue.candidate_files, ...(own ? effectiveFence(own).map((entry) => entry.path) : [])]
     for (const lane of liveLanes.filter((entry) => entry.issue !== key && itemRepository(plan, entry) === repo)) {
@@ -966,6 +972,20 @@ export function readySet(wire, { live, provisioned = () => false }) {
     else result.ready.push(entry)
   }
   return result
+}
+
+// The dispatch classification resume-slate.mjs reconstructs from: a run with
+// a run.json is dispatched; one without, but with a non-empty run directory,
+// orchestrator attempt records, or an active pointer naming it, is
+// indeterminate; otherwise it is undispatched.
+export function dispatchEvidence(root, slate, runId) {
+  const runDir = join(root, 'runs', runId)
+  if (existsSync(join(runDir, 'run.json'))) return 'dispatched'
+  const list = (dir) => (existsSync(dir) ? readdirSync(dir) : [])
+  const active = list(join(root, 'active')).filter((name) => name.endsWith('.json'))
+    .some((name) => readJson(join(root, 'active', name), 'active pointer').run_id === runId)
+  return list(runDir).length > 0 || list(join(root, 'slates', slate, 'orchestrator', runId)).length > 0 || active
+    ? 'indeterminate' : 'undispatched'
 }
 
 function githubGet(endpoint) {
@@ -998,8 +1018,8 @@ function readyCommand(args) {
     }
     live[issue.number] = { state: raw.state, labels: raw.labels.map((label) => label.name) }
   }
-  // A lane is dispatched once its run record exists, as resume-slate.mjs reads it; a bare run directory is not.
-  const provisioned = (lane) => existsSync(join(root, 'runs', requireId('run-id', lane.run_id), 'run.json'))
+  const provisioned = (lane) => ({ dispatched: true, undispatched: false, indeterminate: 'indeterminate' })[
+    dispatchEvidence(root, slate, requireId('run-id', lane.run_id))]
   const result = readySet(last.plan, { live, provisioned })
   return JSON.stringify({ slate, plan_revision: last.seq, base_sha: last.plan.base_sha, ...result }, null, 2)
 }

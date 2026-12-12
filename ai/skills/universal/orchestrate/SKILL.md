@@ -371,10 +371,13 @@ Build and publish the plan in this order:
    Legacy plans without that map use their consistent foreign lane bases.
    The conductor continues to use `base_sha`. It refuses, naming the paths or issues, whenever the move
    needs judgment: the new commits touch a live lane's fence or candidate
-   files, or a done issue releases a dependent. After read-only re-verification
-   against the new base, pass repeatable `--reverified <issue>` with a non-empty
-   `--reason` to accept collisions for a live planned lane only when its run
-   directory does not exist. The revision records the decision; original fences
+   files, or, in an older plan described under [Ready set](#ready-set), a done
+   issue releases a dependent (a plan that records lanes only at dispatch
+   leaves that to the ready set). After read-only re-verification against the
+   new base, pass repeatable `--reverified <issue>` with a non-empty `--reason`
+   to accept collisions for a live planned lane only when its run directory
+   does not exist, or, in a plan that records lanes only at dispatch, for a
+   waiting issue that has no lane (its candidate files alone). The revision records the decision; original fences
    and candidate files stay unchanged. Other collisions and judgment refusals
    still block the whole revision. Fence expansions and overlap
    choices stay yours; supply those decisions to the writers
@@ -415,15 +418,17 @@ label (`claim:*` or legacy `agent:*`, in any case), and no `stage:integration`
 label unless it has a lane in this plan, and:
 
 - **Prerequisites.** Every prerequisite (each `blocked_by` issue and each
-  overlap merge dependency's `before`) is `done` in the plan, which means
-  closed as completed (done). A handed-off prerequisite with an unmerged PR is
-  never enough.
+  overlap merge dependency's `before`) is `done` in the plan; any closed issue
+  counts as done, as step 2 records it. A handed-off prerequisite with an
+  unmerged PR is never enough.
 - **File surface.** No live lane's effective fence may overlap the issue's
   candidate files or planned fence. The comparison is glob-aware and within one
   repository. A recorded `split` overlap of the pair exempts only the paths it
-  covers. A live lane is a provisioned lane (its `run.json` exists) or a
-  retained lane holding a Working slot; the writers already refuse an
-  unresolved fence overlap between recorded lanes.
+  covers. A live lane is a provisioned lane (its `run.json` exists), a lane
+  with dispatch evidence but no run record (classified as the resume command
+  classifies it; it keeps its fence and its issue waits until the evidence is
+  resolved), or a retained lane holding a Working slot; the writers already
+  refuse an unresolved fence overlap between recorded lanes.
 - **Older plans with waves.** An issue in a wave that is not released waits
   (see [Older plans with waves](#older-plans-with-waves)). A plan without waves
   has no such barrier.

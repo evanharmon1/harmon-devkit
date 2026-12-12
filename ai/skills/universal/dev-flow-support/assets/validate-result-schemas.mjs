@@ -2821,7 +2821,7 @@ function checkPlanCoherence(document, errors, previousPlan) {
   }
 
   // In a plan without waves a lane is recorded at dispatch: each blocked_by
-  // prerequisite of its issue is closed as completed (`done`); a handed-off prerequisite
+  // prerequisite of its issue is `done` (any closed issue); a handed-off prerequisite
   // with an unmerged PR is not enough. An overlap's merge dependency may be
   // recorded for a lane that is not yet provisioned, so `plan-revise.mjs
   // ready` applies it before provisioning instead. The plan schema's batch

@@ -9,7 +9,7 @@ import {
   itemRepository, parseFlags, readJson, requireId, stateRoot, validateFile,
 } from '../../dev-flow-support/assets/run-record.mjs'
 import { authorizedCeiling } from '../../dev-flow-support/assets/lib/cap-authorizations.mjs'
-import { effectiveFence } from '../../dev-flow-support/assets/plan-revise.mjs'
+import { dispatchEvidence, effectiveFence } from '../../dev-flow-support/assets/plan-revise.mjs'
 
 const assets = dirname(fileURLToPath(import.meta.url))
 const optionalJson = file => existsSync(file) ? readJson(file, file) : null
@@ -298,11 +298,9 @@ function main() {
     const runFile = join(runDir, 'run.json')
     try {
       const activeFile = join(root, 'active', `${digest(lane.branch)}.json`)
-      if (!existsSync(runFile)) {
-        const active = entries(join(root, 'active')).filter(name => name.endsWith('.json'))
-          .some(name => readJson(join(root, 'active', name), 'active pointer').run_id === runId)
-        if (retained.has(runId) || entries(runDir).length > 0 ||
-            entries(join(root, 'slates', slate, 'orchestrator', runId)).length > 0 || active) {
+      const evidence = dispatchEvidence(root, slate, runId)
+      if (evidence !== 'dispatched') {
+        if (retained.has(runId) || evidence === 'indeterminate') {
           throw new Error('missing run record with surviving dispatch evidence')
         }
         result.undispatched.push({ lane: lane.lane, run_id: runId })
