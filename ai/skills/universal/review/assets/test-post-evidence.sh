@@ -70,6 +70,10 @@ mkdirSync(bin);
 const data = join(tmp, 'github.json');
 env.POST_EVIDENCE_TEST_DATA = data;
 env.PATH = `${bin}:${env.PATH}`;
+// harmon-devkit#2103: a concurrent publisher waits for the first one's whole
+// transaction. Host load must not decide that race, so the suite gives the
+// lock wait a generous bound; the lock cases below pin the bound itself.
+env.POST_EVIDENCE_LOCK_WAIT_SECONDS = '600';
 writeFileSync(join(bin, 'gh'), `#!/usr/bin/env node
 const fs = require('node:fs');
 const p = process.env.POST_EVIDENCE_TEST_DATA;
@@ -272,6 +276,75 @@ assert.equal(read(data).posts,1); assert.equal(read(data).comments.length,1);
 assert.equal(readFileSync(data+'.posts','utf8').trim().split('\n').length,1);
 assert.equal(read(run).evidence_registrations.length,1); assert.equal(read(state).actions.length,1);
 console.log('PASS: two concurrent invocations serialize the complete transaction: exactly one comment and registration');
+// harmon-devkit#2103: a fixture takes the same publication flock the helper
+// takes, then releases it after a fixed delay or once `release` exists. Its
+// own deadline is an outer bound for an abandoned fixture, never an assertion.
+const holdPublicationLock=(holdMs,release='')=>{
+  const held=join(tmp,'publication-lock-held');
+  rmSync(held,{force:true});
+  const child=spawn('python3',['-B','-c',`
+import fcntl, os, sys, time
+lock, held, posts, hold_ms, release = sys.argv[1:6]
+fd = os.open(lock, os.O_CREAT | os.O_RDWR, 0o600)
+fcntl.flock(fd, fcntl.LOCK_EX)
+open(held, "w").write("held")
+if release:
+    deadline = time.monotonic() + 600
+    while not os.path.exists(release):
+        if time.monotonic() >= deadline:
+            sys.exit("publication-lock fixture release was abandoned")
+        time.sleep(0.02)
+else:
+    time.sleep(int(hold_ms) / 1000)
+with open(posts, "a") as audit:
+    audit.write("holder-released\\n")
+`,join(dirname(run),'post-evidence.lock'),held,data+'.posts',String(holdMs),release],{env});
+  let stderr=''; child.stderr.on('data',(chunk)=>stderr+=chunk);
+  const done=new Promise((resolve,reject)=>{child.on('error',reject);child.on('close',(status)=>resolve({status,stderr}));});
+  return {held,done};
+};
+const untilFile=async(file,barrier)=>{
+  const deadline=Date.now()+600000;
+  while(!existsSync(file)) {
+    assert.ok(Date.now()<deadline,`fixture did not reach barrier: ${barrier}`);
+    await new Promise((resolve)=>setTimeout(resolve,20));
+  }
+};
+// A publisher delayed behind a slow holder (a loaded host) still lands, after
+// the holder lets go, under the configured wait.
+reset();
+const slowHolder=holdPublicationLock(3000);
+await untilFile(slowHolder.held,'delayed holder took the publication lock');
+const delayed=await concurrent();
+assert.equal(delayed.status,0,delayed.stderr);
+assert.equal((await slowHolder.done).status,0);
+assert.deepEqual(readFileSync(data+'.posts','utf8').trim().split('\n').map((line)=>line==='holder-released'?line:'post'),
+  ['holder-released','post'],'publisher posted before the delayed holder released the lock');
+assert.equal(read(data).posts,1); assert.equal(read(run).evidence_registrations.length,1);
+console.log('PASS: a publisher delayed behind a slow lock holder waits and lands exactly once');
+// The configured wait is the bound actually enforced, and nothing is reserved
+// or posted when it expires.
+reset();
+const lockRelease=join(tmp,'publication-lock-release');
+rmSync(lockRelease,{force:true});
+const stuckHolder=holdPublicationLock(0,lockRelease);
+try {
+  await untilFile(stuckHolder.held,'stuck holder took the publication lock');
+  const expired=spawnSync(evidenceShell,[join(assets,'post-evidence.sh'),...argv],
+    {env:{...env,POST_EVIDENCE_LOCK_WAIT_SECONDS:'1'},encoding:'utf8'});
+  assert.equal(expired.status,2,expired.stderr);
+  assert.ok(expired.stderr.includes('publication lock unavailable after 1 seconds'),expired.stderr);
+} finally {writeFileSync(lockRelease,'release');}
+assert.equal((await stuckHolder.done).status,0);
+assert.equal(read(data).posts,0); assert.equal(read(state).actions.length,0);
+for(const value of ['0','010','abc','-5']) {
+  const refused=spawnSync(evidenceShell,[join(assets,'post-evidence.sh'),...argv],
+    {env:{...env,POST_EVIDENCE_LOCK_WAIT_SECONDS:value},encoding:'utf8'});
+  assert.equal(refused.status,2,`${value}: ${refused.stderr}`);
+  assert.ok(refused.stderr.includes('POST_EVIDENCE_LOCK_WAIT_SECONDS must be a positive integer'),refused.stderr);
+}
+assert.equal(read(data).posts,0); assert.equal(read(state).actions.length,0);
+console.log('PASS: an expired lock wait reports its configured bound and refuses invalid bounds before any reservation or POST');
 // Queue the real transition CLI and helper behind the same run-record mutex.
 // While it is held, even a completed POST cannot register; after release,
 // both read/modify/writes must survive regardless of their acquisition order.
@@ -291,27 +364,32 @@ const holding=launch(['--input-type=module','-e',`
   import {writeFileSync,existsSync} from 'node:fs';
   withMutex(${JSON.stringify(run)},()=>{
     writeFileSync(${JSON.stringify(held)},'held');
-    const deadline=Date.now()+10000;
+    // Outer bound for an abandoned fixture only (harmon-devkit#1777).
+    const deadline=Date.now()+600000;
     while(!existsSync(${JSON.stringify(release)})) {
-      if(Date.now()>deadline) throw new Error('test release deadline exceeded');
+      if(Date.now()>deadline) throw new Error('mutex holder: test release deadline exceeded');
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,20);
     }
   });
 `,run]);
-const waitFor=async(predicate)=>{
-  const deadline=Date.now()+8000;
+// Barriers are reached by the event they name; the deadline is an outer bound
+// for a fixture that never gets there, not a budget host load can spend.
+const waitFor=async(predicate,barrier)=>{
+  const deadline=Date.now()+600000;
   while(!predicate()) {
-    assert.ok(Date.now()<deadline,'concurrent fixture did not reach its barrier');
+    assert.ok(Date.now()<deadline,`concurrent fixture did not reach barrier: ${barrier}`);
     await new Promise((resolve)=>setTimeout(resolve,20));
   }
 };
 let transitioning, publishing;
 try {
-  await waitFor(()=>{try{return readFileSync(held,'utf8')==='held';}catch{return false;}});
+  await waitFor(()=>{try{return readFileSync(held,'utf8')==='held';}catch{return false;}},'holder took the run-record mutex');
+  publishing=concurrent();
+  await waitFor(()=>{try{return readFileSync(data+'.posts','utf8').trim().length>0;}catch{return false;}},'publisher posted its comment');
+  // run-record.mjs gives a mutex waiter 15 s. Starting the transition only
+  // after the POST keeps the publisher's scan and POST time out of that wait.
   transitioning=launch([runWriter,'transition','--slate','test-slate','--session','test-session','--owner-token',ownerToken,'--issues','1',
     '--run-id',runID,'--stage','implement','--exit','fixture remediation','--at','2026-08-20T09:02:00Z']);
-  publishing=concurrent();
-  await waitFor(()=>{try{return readFileSync(data+'.posts','utf8').trim().length>0;}catch{return false;}});
   await new Promise((resolve)=>setTimeout(resolve,700));
   assert.equal(read(run).evidence_registrations.length,0,'registration bypassed the shared writer mutex');
   assert.equal(read(run).stage_transitions.at(-1).stage,'challenge');

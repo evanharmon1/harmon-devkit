@@ -219,8 +219,18 @@ if [ -n "$run_file" ]; then
         echo 'post-evidence: python3 is required for the publication lock' >&2
         exit 2
     }
+    # How long a second publisher waits for the first to finish its whole
+    # transaction. A caller on a loaded host (or a test) may raise it.
+    lock_wait="${POST_EVIDENCE_LOCK_WAIT_SECONDS:-30}"
+    case "$lock_wait" in
+    '' | *[!0-9]* | 0*)
+        echo 'post-evidence: POST_EVIDENCE_LOCK_WAIT_SECONDS must be a positive integer' >&2
+        exit 2
+        ;;
+    esac
     runner=(python3 -B -c '
 import fcntl, os, sys, time
+wait = int(sys.argv.pop(1))
 run = os.path.realpath(sys.argv[1])
 if not os.path.isfile(run):
     sys.exit("post-evidence: run file does not exist")
@@ -229,17 +239,17 @@ if fd != 9:
     os.dup2(fd, 9)
     os.close(fd)
 os.set_inheritable(9, True)
-deadline = time.monotonic() + 30
+deadline = time.monotonic() + wait
 while True:
     try:
         fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
         break
     except BlockingIOError:
         if time.monotonic() >= deadline:
-            sys.stderr.write("post-evidence: publication lock unavailable after 30 seconds\n")
+            sys.stderr.write("post-evidence: publication lock unavailable after %d seconds\n" % wait)
             sys.exit(2)
         time.sleep(0.1)
 os.execvp(sys.argv[2], sys.argv[2:])
-' "$run_file" "${runner[@]}")
+' "$lock_wait" "$run_file" "${runner[@]}")
 fi
 exec "${runner[@]}"

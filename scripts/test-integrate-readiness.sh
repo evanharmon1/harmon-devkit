@@ -76,7 +76,13 @@ elif command -v gtimeout >/dev/null 2>&1; then
 else
     fail "GNU timeout is required for the test suite's hang watchdog (coreutils; gtimeout on macOS)"
 fi
-watchdog_sec=120
+# The watchdog only guards against a hang and never decides an assertion, so
+# its bound is generous: a host busy with other gates must not trip it
+# (harmon-devkit#2103). READINESS_TEST_WATCHDOG_SEC raises or lowers it.
+watchdog_sec="${READINESS_TEST_WATCHDOG_SEC:-600}"
+case "$watchdog_sec" in
+'' | *[!0-9]* | 0*) fail "READINESS_TEST_WATCHDOG_SEC must be a positive integer, got: $watchdog_sec" ;;
+esac
 
 check_watchdog() {
     rc=$1
@@ -6755,22 +6761,39 @@ malformed) printf '{"status":"pass"}\n'; exit 0 ;;
 esac
 jq -n --arg head "$PROMOTE_HEAD" '{status:"pass",condition:"ready",head:$head,fingerprint:"fp"}'
 STUB
+    # harmon-devkit#2103: one predicate decides which stubbed gh call hangs.
+    # The gh stub hangs on it and the timeout stub below gives only those
+    # calls the short test window, so a live call delayed by host load keeps
+    # the production window and is never killed.
+    export PROMOTE_WOULD_HANG="$promote_fixture/would-hang" PROMOTE_BOUNDED_LOG="$promote_fixture/bounded"
+    cat >"$PROMOTE_WOULD_HANG" <<'STUB'
+#!/usr/bin/env bash
+cross=false
+[[ " $* " != *"isCrossRepository"* ]] || cross=true
+case "$PROMOTE_CASE:${1:-} ${2:-}" in
+'all-hang:pr ready') exit 0 ;;
+'all-hang:pr view') [ "$cross" = true ] || exit 0 ;;
+'hang-precheck:label list') exit 0 ;;
+'hung-read:pr view') [ "$cross" = true ] || [ "$(cat "$PROMOTE_STATE")" != ready ] || exit 0 ;;
+esac
+exit 1
+STUB
+    chmod +x "$PROMOTE_WOULD_HANG"
     cat >"$promote_fixture/bin/gh" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
 case "$1 $2" in
 'pr ready')
-    printf '%s\n' "$*" >>"$PROMOTE_LOG"
-    [ "$PROMOTE_CASE" != all-hang ] || exec /bin/sleep 120 ;;
+    printf '%s\n' "$*" >>"$PROMOTE_LOG" ;;
 'pr view')
-    if [[ " $* " != *"isCrossRepository"* ]]; then
-        printf '%s\n' "$*" >>"$PROMOTE_LOG"
-        [ "$PROMOTE_CASE" != all-hang ] || exec /bin/sleep 120
-    fi ;;
+    [[ " $* " == *"isCrossRepository"* ]] || printf '%s\n' "$*" >>"$PROMOTE_LOG" ;;
 esac
+# exec avoids leaving a child behind when the timeout expires.
+! "$PROMOTE_WOULD_HANG" "$@" || exec /bin/sleep 120
+# An injected delay stands in for a loaded host on every call that answers.
+[ -z "${PROMOTE_GH_DELAY:-}" ] || /bin/sleep "$PROMOTE_GH_DELAY"
 case "$1 $2" in
 'label list')
-    [ "$PROMOTE_CASE" != hang-precheck ] || exec /bin/sleep 120
     printf '[{"name":"merge-ready"},{"name":"parked"},{"name":"stage:integration"},{"name":"claim:claude"}]\n'
     exit 0 ;;
 'issue view')
@@ -6841,10 +6864,6 @@ case "$1 $2" in
         jq -c --arg p "$pr_num" --argjson draft "$draft" --arg head "$head" \
             '.prs[$p] + (if $p == "493" then {isDraft:$draft,headRefOid:$head} else {} end)' "$PROMOTE_LABELS"
         exit 0
-    fi
-    if [ "$PROMOTE_CASE" = hung-read ] && [ "$(cat "$PROMOTE_STATE")" = ready ]; then
-        # exec avoids leaving a child behind when the watchdog expires.
-        exec /bin/sleep 120
     fi
     count=0
     [ ! -f "$PROMOTE_STATE.count" ] || count="$(cat "$PROMOTE_STATE.count")"
@@ -7100,6 +7119,8 @@ JSON
     # Exercise the real timeout utility with a short test-only duration while
     # asserting the production wrapper always requests -k 1 60. No process is
     # explicitly terminated by the test; the timeout utility owns its child.
+    # Only a call the hang predicate names gets the short window; every live
+    # call keeps the 60 s it asked for, and each call is logged as hung or live.
     real_timeout="$(command -v "$watchdog_bin")"
     cat >"$promote_fixture/bin/timeout" <<STUB
 #!/usr/bin/env bash
@@ -7107,24 +7128,43 @@ set -euo pipefail
 if [ "\${1:-}" = -k ]; then
     [ "\$1 \$2 \$3" = '-k 1 60' ] || exit 98
     shift 3
-    exec "$real_timeout" -k 1 1 "\$@"
+    if "\$PROMOTE_WOULD_HANG" "\${@:2}"; then
+        printf 'hung %s\n' "\${*:2}" >>"\$PROMOTE_BOUNDED_LOG"
+        exec "$real_timeout" -k 1 1 "\$@"
+    fi
+    printf 'live %s\n' "\${*:2}" >>"\$PROMOTE_BOUNDED_LOG"
+    exec "$real_timeout" -k 1 60 "\$@"
 fi
 exec "$real_timeout" "\$@"
 STUB
     chmod +x "$promote_fixture/bin/timeout"
-    promotion_case hung-read 13
-    [ "$(grep -c '^pr ready --undo ' "$PROMOTE_LOG")" = 1 ] || fail 'hung read did not undo once'
-    # Every GitHub operation hangs: four one-second windows must terminate
-    # inside the ten-call network budget (with scheduling/grace allowance).
-    started=$SECONDS
-    promotion_case all-hang 14
-    [ "$((SECONDS - started))" -le 20 ] || fail 'all-hang exceeded ten-call bounded budget'
-    [ "$(grep -c '^pr ready --undo ' "$PROMOTE_LOG")" = 1 ] || fail 'all-hang retried undo'
-    [ "$(grep -c '^pr view ' "$PROMOTE_LOG")" = 2 ] || fail 'all-hang retried reads'
-    started=$SECONDS
-    promotion_case hang-precheck 16
-    [ "$((SECONDS - started))" -le 10 ] || fail 'hang-precheck exceeded bounded budget'
-    ! grep -q '^pr ready ' "$PROMOTE_LOG" || fail 'hang-precheck reached ready'
+    # The bounded budget is counted, not timed (harmon-devkit#2103): how many
+    # GitHub calls ran and how many hit the short window. Host load changes
+    # neither, where the old elapsed-seconds bound failed on a busy host.
+    bounded_case() {
+        local label=$1 expected=$2 hung=$3 most=$4 hung_seen calls_seen
+        : >"$PROMOTE_BOUNDED_LOG"
+        promotion_case "$label" "$expected"
+        hung_seen="$(grep -c '^hung ' "$PROMOTE_BOUNDED_LOG" || true)"
+        calls_seen="$(grep -c '' "$PROMOTE_BOUNDED_LOG" || true)"
+        [ "$hung_seen" = "$hung" ] && [ "$calls_seen" -le "$most" ] ||
+            fail "promote $label (gh delay ${PROMOTE_GH_DELAY:-none}): expected $hung hung and at most $most bounded calls: $(cat "$PROMOTE_BOUNDED_LOG")"
+    }
+    # The second pass delays every call that answers by longer than the old
+    # one-second window gave it, standing in for a loaded host.
+    for PROMOTE_GH_DELAY in '' 1.5; do
+        export PROMOTE_GH_DELAY
+        bounded_case hung-read 13 1 10
+        [ "$(grep -c '^pr ready --undo ' "$PROMOTE_LOG")" = 1 ] || fail 'hung read did not undo once'
+        # pr ready and pr view hang: four short windows inside the ten-call
+        # network budget.
+        bounded_case all-hang 14 4 10
+        [ "$(grep -c '^pr ready --undo ' "$PROMOTE_LOG")" = 1 ] || fail 'all-hang retried undo'
+        [ "$(grep -c '^pr view ' "$PROMOTE_LOG")" = 2 ] || fail 'all-hang retried reads'
+        bounded_case hang-precheck 16 1 10
+        ! grep -q '^pr ready ' "$PROMOTE_LOG" || fail 'hang-precheck reached ready'
+    done
+    unset PROMOTE_GH_DELAY
     rm "$promote_fixture/bin/timeout"
 
     mv "$promote_support" "$promote_fixture/support.saved"
