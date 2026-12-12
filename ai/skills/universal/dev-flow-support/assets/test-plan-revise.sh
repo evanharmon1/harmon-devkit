@@ -1973,6 +1973,51 @@ for (const edge of ['blocked_by', 'overlap']) {
 }
 console.log('  PASS: issue and queue PR bindings release preferences; blocked_by and overlap dependencies wait for merge')
 
+// #2272: a wave-less plan with a batch. Provisioning cannot start a lane from
+// a batch yet (#2275), so no command publishes a Working lane (live or
+// retained Working) on a batch base, declared or not; wave commands refuse
+// instead of guessing a wave.
+{
+  const w = fixture('1,2,3')
+  const git = (...args) => execFileSync('git', args, { cwd: w.repo, encoding: 'utf8' }).trim()
+  const batchBase = { kind: 'batch', branch: 'batch/b1' }
+  const withLane = (n, extra) => { const a = addition(n); const { wave, ...lane } = a.lane; return { ...a, lane: { ...lane, ...extra } } }
+  const genesis = { ...content(w.plan.base_sha, [withLane(1, {})]),
+    batches: [{ branch: 'batch/b1', state: 'filling', start_sha: w.plan.base_sha, governing_sha: w.plan.base_sha, issues: [] }] }
+  delete genesis.waves
+  w.refuse('genesis', { input: { ...genesis, lanes: genesis.lanes.map((lane) => ({ ...lane, base: batchBase })) } },
+    /lane l1 names batch base "batch\/b1"; provisioning from a batch base is not supported yet \(#2275\)/)
+  w.refuse('genesis', { input: { ...genesis, issues: genesis.issues.map((issue) => ({ ...issue, verdict: 'handed-off', pr: 9 })), lanes: [],
+    retained_lanes: genesis.lanes.map((lane) => ({ lane: { ...lane, base: batchBase }, policy: genesis.policy, state: 'working' })) } },
+    /lane l1 names batch base "batch\/b1"; provisioning from a batch base is not supported yet \(#2275\)/)
+  current = w.ok('genesis', { input: genesis })
+  assert.equal(current.waves, undefined)
+  for (const [input, message] of [
+    [withLane(2, { base: { kind: 'batch', branch: 'batch/missing' } }), /provisioning from a batch base is not supported yet \(#2275\)/],
+    [withLane(2, { base: batchBase }), /lane l2 names batch base "batch\/b1"; provisioning from a batch base is not supported yet \(#2275\)/],
+    [addition(2), /declares no waves; an addition cannot be placed in a wave/],
+    [{ ...withLane(2, {}), waves: [{ number: 1, issues: [2] }] }, /declares no waves; an addition cannot be placed in a wave/],
+  ]) w.refuse('add-issue', { input }, message)
+  current = w.ok('add-issue', { input: withLane(2, {}) })
+  current = w.ok('add-issue', { input: withLane(3, { base: { kind: 'default' } }) })
+  assert.deepEqual(current.lanes.map((lane) => lane.base), [undefined, undefined, { kind: 'default' }])
+  assert.equal(current.waves, undefined)
+  w.refuse('wave-release', { flags: ['--wave', '2'] }, /declares no waves; there is no wave to release/)
+  w.refuse('done', { flags: ['--issue', '1'], input: { waves: [] } }, /declares no waves; wave placement needs a waved plan/)
+  current = w.ok('done', { flags: ['--issue', '1'] })
+  assert.deepEqual(current.lanes.map((lane) => [lane.issue, lane.wave]), [[2, undefined], [3, undefined]])
+  assert.equal(current.waves, undefined)
+  writeFileSync(join(w.repo, 'elsewhere.txt'), 'outside every fence\n')
+  git('add', 'elsewhere.txt')
+  git('-c', 'user.name=t', '-c', 'user.email=t@example.test', 'commit', '-qm', 'unrelated move')
+  const moved = git('rev-parse', 'HEAD')
+  current = w.ok('base-move', { flags: ['--new-base', moved] })
+  assert.equal(current.base_sha, moved)
+  assert.equal(current.waves, undefined)
+  assert.deepEqual(current.batches, genesis.batches)
+}
+console.log('  PASS: wave-less plans with batches: Working lanes on batch bases (#2275, live or retained) and wave commands refuse; done and base-move keep no waves')
+
 NODE
 
 [ -z "$(find "$tmp" -name '*.candidate.*')" ] || fail "a candidate file was left behind"

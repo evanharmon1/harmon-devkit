@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/evanharmon1/harmon-devkit/ai/schemas/plan.schema.json",
   "title": "Dev flow v2 dispatch plan",
-  "$comment": "Orchestrator-authored durable slate plan. Every digest-chained revision carries one complete plan snapshot; ai/skills/universal/dev-flow-support/assets/validate-result-schemas.mjs enforces the chain, dispatcher cap, graph references, wave/lane projection, ownership, and complete pairwise overlap set for every revision.",
+  "$comment": "Orchestrator-authored durable slate plan. Every digest-chained revision carries one complete plan snapshot; ai/skills/universal/dev-flow-support/assets/validate-result-schemas.mjs enforces the chain, dispatcher cap, graph references, wave/lane projection, batch membership and lane bases, ownership, and complete pairwise overlap set for every revision. Batches, lane bases and wave-less plans (dev flow v3, specs/dev-flow-v3.md § Landing) are optional additions: a plan written before them still validates.",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema", "slate_id", "revisions"],
@@ -31,7 +31,7 @@
     "planContent": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["base_sha", "policy", "dispatcher", "issues", "overlaps", "waves", "lanes"],
+      "required": ["base_sha", "policy", "dispatcher", "issues", "overlaps", "lanes"],
       "properties": {
         "repo": { "$ref": "#/$defs/repository" },
         "base_sha": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
@@ -135,7 +135,31 @@
             }
           }
         },
+        "batches": {
+          "description": "Short-lived batch branches that collect finished issues and reach the default branch as one PR. Optional; a plan without batches lands every lane directly. The ready-set inputs are each issue's blocked_by and candidate_files.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["branch", "state", "start_sha", "governing_sha", "issues"],
+            "properties": {
+              "repo": { "$ref": "#/$defs/repository" },
+              "branch": { "$ref": "#/$defs/batchBranch" },
+              "state": { "enum": ["filling", "sealed", "landed", "retired"] },
+              "start_sha": { "type": "string", "pattern": "^[0-9a-f]{40}$", "description": "The commit the batch branch was created from." },
+              "governing_sha": { "type": "string", "pattern": "^[0-9a-f]{40}$", "description": "The default-branch commit every governing input of this batch's changes is read from; inherited when the batch starts from another batch." },
+              "issues": { "type": "array", "items": { "type": "integer", "minimum": 1 }, "description": "Member issue numbers in the batch's repository." }
+            },
+            "allOf": [
+              {
+                "if": { "properties": { "state": { "enum": ["sealed", "landed"] } } },
+                "then": { "properties": { "issues": { "minItems": 1 } } }
+              }
+            ]
+          }
+        },
         "waves": {
+          "description": "Numbered preference waves. Optional: a plan without waves dispatches from the ready set, and its lanes carry no wave.",
           "type": "array",
           "items": {
             "type": "object",
@@ -181,13 +205,33 @@
           "items": {
             "type": "object",
             "additionalProperties": false,
-            "required": ["lane", "issue", "wave", "branch", "run_id", "fence", "expansions"],
+            "required": ["lane", "issue", "branch", "run_id", "fence", "expansions"],
             "properties": {
               "repo": { "$ref": "#/$defs/repository" },
               "lane": { "type": "string", "minLength": 1 },
               "base_sha": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
               "issue": { "type": "integer", "minimum": 1 },
-              "wave": { "type": "integer", "minimum": 1 },
+              "wave": { "type": "integer", "minimum": 1, "$comment": "Required exactly when the plan declares waves." },
+              "base": {
+                "description": "The branch this lane starts from and opens its PR into: the default branch, or a batch this plan declares in the lane's repository, named by its branch. Absent means the default branch. Several lanes may share one batch base.",
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["kind"],
+                    "properties": { "kind": { "const": "default" } }
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["kind", "branch"],
+                    "properties": {
+                      "kind": { "const": "batch" },
+                      "branch": { "$ref": "#/$defs/batchBranch" }
+                    }
+                  }
+                ]
+              },
               "branch": { "type": "string", "minLength": 1 },
               "run_id": { "type": "string", "minLength": 1, "pattern": "^[A-Za-z0-9._-]+$" },
               "fence": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/fenceItem" } },
@@ -210,6 +254,7 @@
       }
     },
     "repository": { "type": "string", "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$" },
+    "batchBranch": { "type": "string", "pattern": "^batch/(?!\\.)(?!.*\\.\\.)(?!.*/\\.)(?!.*\\.lock(/|$))(?!.*\\.$)[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$", "description": "A batch branch name, under batch/: the branch that collects a batch's finished issues and reaches the default branch as one PR. The name is a naming constraint only and grants no permission to merge into the branch. Git ref-format rules apply: no component starts with a dot or ends in .lock, no .., and no trailing dot." },
     "issueReference": {
       "description": "A conductor issue number or a repository-qualified foreign issue reference.",
       "oneOf": [

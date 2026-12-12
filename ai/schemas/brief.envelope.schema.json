@@ -15,6 +15,7 @@
     "policy_projection": { "type": "string", "minLength": 1 },
     "default_branch": { "type": "string", "minLength": 1 },
     "base_sha": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+    "entry_head_sha": { "description": "Present only for a reactivated lane: the lane branch HEAD provisioning verified, which contains base_sha and may be ahead of it. Absent, the lane is fresh and enters at base_sha.", "type": "string", "pattern": "^[0-9a-f]{40}$" },
     "worktree_path": { "type": "string", "minLength": 1 },
     "report_path": { "type": "string", "minLength": 1 },
     "harness": { "type": "string", "minLength": 1 },

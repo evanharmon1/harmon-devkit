@@ -56,7 +56,7 @@ export function assertDisjointFences(wire, selected) {
   }
 }
 
-export function buildBriefValues({ plan, lane, facts, nonce, at, generation, active, runDir, defaultBranch }) {
+export function buildBriefValues({ plan, lane, facts, nonce, at, generation, active, runDir, defaultBranch, entryHead }) {
   validateFacts(facts)
   requireId('lane', lane.lane)
   requireId('nonce', nonce)
@@ -93,6 +93,7 @@ export function buildBriefValues({ plan, lane, facts, nonce, at, generation, act
   const envelope = {
     run_id: lane.run_id, branch: lane.branch, generation, active_state_path: active, record_directory: runDir,
     policy_projection: projection, default_branch: defaultBranch, base_sha: lane.base_sha ?? plan.base_sha,
+    ...(entryHead === undefined ? {} : { entry_head_sha: entryHead }),
     worktree_path: facts.worktree_path, report_path: report, harness: facts.harness, fence,
     live_lane_overlaps: overlaps, rigor: profile.rigor, rigor_source: profile.rigor_source,
     caps: profile.caps, deadline, breadth: profile.breadth, strategy: profile.strategy,
@@ -143,6 +144,11 @@ export function renderBrief(templateFile, skillFile, values) {
   if (!equal(names, catalog) || !equal(names, new Set(Object.keys(values)))) {
     throw new Refusal('template, source catalog and brief values placeholder sets differ')
   }
+  // The reactivated-lane hold renders only when the envelope carries
+  // entry_head_sha; the resume procedure itself is #2399.
+  const reactivated = JSON.parse(values['brief-envelope-json']).entry_head_sha !== undefined
+  const held = template.replace(/<!-- reactivated-lane -->\n([\s\S]*?)<!-- \/reactivated-lane -->\n/,
+    (_, body) => (reactivated ? body : ''))
   // Values that contain a token remain literal; never scan inserted values.
-  return template.replace(/\{\{([^}]*)\}\}/g, (_, key) => values[key])
+  return held.replace(/\{\{([^}]*)\}\}/g, (_, key) => values[key])
 }

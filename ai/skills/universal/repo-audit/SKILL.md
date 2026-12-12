@@ -4,7 +4,9 @@ description: >-
   Perform a read-only, evidence-based audit of a repository snapshot. Use when
   a maintainer wants to find cross-cutting defects, technical debt, security,
   reliability, testing, performance, delivery, or architecture problems that
-  may not appear in a pull-request review. Invoke as /repo-audit [scope].
+  may not appear in a pull-request review. Invoke as /repo-audit [scope]. A
+  separately authorized publish action can record a saved audit's confirmed
+  findings in the repository's evergreen audit collector.
 ---
 
 # Repository Audit
@@ -17,10 +19,22 @@ each pass their isolated tests while disagreeing about the artifact they share.
 `/repo-audit` is distinct from deep review. Deep review examines a sealed batch
 of pull requests together. This skill examines a repository snapshot.
 
+## Modes
+
+- `/repo-audit [scope]` audits a recorded repository snapshot and is read-only.
+- `/repo-audit publish <report>` records confirmed findings from one named,
+  saved report only after explicit authorization. Read the
+  [collector workflow](references/collector.md).
+- `/repo-audit groom <finding-id> <disposition>` changes one published finding
+  only after explicit authorization. It uses the same collector workflow.
+
 ## Scope and safety
 
 - Audit mode is read-only. Do not edit the target repository, create a branch,
   commit, push, alter settings, or write to issues or pull requests.
+- Publication and grooming are distinct actions, never a final audit step.
+  An audit request, a report path, or a proposed remediation plan does not
+  authorize tracker writes.
 - Put temporary output outside the target checkout. A disposable copy at the
   audited revision lets normal build and test commands write their usual
   outputs. Record which inputs from the target are absent in that copy.
@@ -56,6 +70,11 @@ Build a concise map that lets a reader locate the repository's real surfaces:
    boundaries, persistence, external calls, produced artifacts, and consumers.
    Mark a surface as examined, sampled, unverified, or inapplicable with a
    reason.
+5. At consequential handoffs, record the assumption, who relies on it, who
+   enforces it, and the source location or observation that shows enforcement.
+   Follow the alternate caller, retry, or old-data path where applicable.
+   If both sides delegate a check to each other, trace a reachable consequence
+   before raising a finding. Preserve unresolved assumptions in the report.
 
 Run independent lenses in parallel when that improves coverage and the
 environment supports it. A lens is an investigative viewpoint, not proof. A
@@ -131,6 +150,12 @@ include accessibility and critical user journeys. Library and CLI audits include
 public compatibility and packaging. Template and agent-skill audits include
 portability, provenance, synchronized copies, and a consumer-install path.
 
+Use the [specialized checks](references/specialized-checks.md) for agent
+handoffs, multi-device UI journeys, or competing architecture designs.
+Use the same guide for fleet consistency when a shared standard applies and
+market positioning when the scope includes product comparison. Name the
+applicable checks and evidence limits in coverage.
+
 ## Evidence and findings
 
 Report only findings that have a supported trigger and consequence. Each
@@ -145,6 +170,16 @@ finding includes:
 
 Group duplicate symptoms under one root cause. Keep unconfirmed leads separate
 from findings. Do not turn absence of inspection into a clean result.
+
+Before confirming a P0/P1 or equivalent, have a second reader who did not
+originate the claim try to disprove it at the audited revision. Give them the
+trigger, claimed impact and evidence. Ask them to trace the actual entry
+point, look for an existing guard or incompatible precondition, and judge the
+severity independently. Record who checked, what they found, and the final
+disposition. Resolve disagreements against the source. Retain rejected claims
+with the evidence that ruled them out. If independent review is unavailable
+or inconclusive, prominently report the candidate, potential severity,
+evidence, and missing check as an open lead. Flag urgent exposure immediately.
 
 ## Report
 
@@ -162,6 +197,9 @@ Return one report with:
 An audit with no confirmed findings is still useful only when it names exactly
 what was examined and what remained unverified.
 
+Keep the finding inventory while the lenses run. Before delivery, reconcile it
+with the report using the [report validation procedure](references/report-validation.md).
+
 ## Keep findings traceable across runs
 
 1. Save one dated report in the maintainer's chosen location. By default,
@@ -174,10 +212,10 @@ what was examined and what remained unverified.
    Cite the prior ID and work item on a repeat or regression. Record any
    limits on access to earlier reports or the tracker.
 3. Propose one work item per independently shippable fix. Several findings
-   can share a PR if it addresses each of their acceptance checks. When a
-   maintainer asks to file work, use the repository's normal tracker workflow
-   (`/track-work` where available). Include finding IDs, impact, evidence,
-   an owner or owning team when known, priority, and the acceptance check.
+   can share a PR if it addresses each of their acceptance checks. The proposal
+   is not a commitment to file or implement work. Include finding IDs, impact,
+   evidence, an owner or owning team when known, priority, and the acceptance
+   check.
 4. Keep the original observation tied to its revision. The linked work item
    owns current status. A dismissal includes its reason and evidence. An
    accepted risk records who accepted it and when to revisit the decision.
