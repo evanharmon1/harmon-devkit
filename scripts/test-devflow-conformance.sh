@@ -1066,10 +1066,6 @@ const refused = [
         d.rounds.forensic.review = 0;
         d.rounds.forensic.min_rounds = 1;
     }, /\[rounds\.forensic\]: forensic rigor requires min_rounds >= 2 \(got 1\)/],
-    ["7 unselected profile enables a stage that has no finders", (d) => {
-        d.rounds.standard.review = 0;
-        d.stage.review.finders = [];
-    }, /\[rigor\.cursory\]: \[stage\.review\] has no finders configured but \[rounds\.cursory\]\.review is 1 \(> 0\)/],
     ["2 an authored profile_tier on a role table does not lift the floor", (d) => {
         delete d.rigor.standard.reviewer_tier;
         d.role.reviewer.tier = "local";
@@ -1121,12 +1117,6 @@ assert.ok(runtime.disclosures.some((d) => d.code === "role-tier-floor"));
 // The retained projection replays: the floor is checked on authored tiers.
 assert.doesNotThrow(() => validateResolvedPolicy(JSON.parse(JSON.stringify(runtime))));
 console.log("  ✓ controls: an absent ladder level resolves; a runtime override stays a disclosure and replays");
-const codexOff = structuredClone(base);
-for (const name of Object.keys(codexOff.rounds)) Object.assign(codexOff.rounds[name], { challenge: 0, review: 0, min_rounds: 0 });
-codexOff.stage.challenge.finders = [];
-codexOff.stage.review.finders = [];
-assert.doesNotThrow(() => resolvePolicy(codexOff));
-console.log("  ✓ control: every stage off with no finders resolves");
 JS
 then
     cat "$scratch/malformed.log"
@@ -1157,17 +1147,42 @@ if (!r.cross_validation.indeterminate.some((e) => e.startsWith("indeterminate: n
         err "a $shape --task-targets file did not resolve indeterminate (exit $targets_status): $(head -2 "$scratch/targets-$shape.err")"
     fi
 done
-# A --task-targets with no path is a usage error (exit 2), not an indeterminate.
+# A --task-targets with no path, or an empty one, is a usage error (exit 2).
+for shape in valueless empty; do
+    if [ "$shape" = valueless ]; then path_arg=(); else path_arg=(""); fi
+    set +e
+    node "$support/devflow-policy.mjs" resolve --policy "$fixtures/policy.toml" \
+        --registry "$fixtures/agent-registry.json" --task-targets "${path_arg[@]}" --json \
+        >"$scratch/targets-$shape.out" 2>"$scratch/targets-$shape.err"
+    targets_status=$?
+    set -e
+    if [ "$targets_status" -eq 2 ] && grep -Fq 'option --task-targets requires a file path' "$scratch/targets-$shape.err"; then
+        echo "  ✓ gap 8 a --task-targets with an $shape path is a usage error"
+    else
+        err "an $shape --task-targets did not exit 2 as a usage error (exit $targets_status): $(head -2 "$scratch/targets-$shape.err")"
+    fi
+done
+
+# A branch whose only difference is an empty [stage.review].finders still
+# resolves under the merge-base policy (exit 0); the gap is reported in
+# branch_cross_validation, not raised while reading the candidate.
+sed 's/^finders = \["codex-verification"\]$/finders = []/' "$fixtures/policy.toml" >"$scratch/branch-nofinders.toml"
+printf '%s\n' '["check","verify","security","security:secrets","challenge:codex","review:codex"]' >"$scratch/targets-mb.json"
 set +e
-node "$support/devflow-policy.mjs" resolve --policy "$fixtures/policy.toml" \
-    --registry "$fixtures/agent-registry.json" --task-targets --json \
-    >"$scratch/targets-valueless.out" 2>"$scratch/targets-valueless.err"
-targets_status=$?
+node "$support/devflow-policy.mjs" resolve --policy "$scratch/branch-nofinders.toml" \
+    --merge-base-policy "$fixtures/policy.toml" --registry "$fixtures/agent-registry.json" \
+    --merge-base-registry "$fixtures/agent-registry.json" --task-targets "$scratch/targets-mb.json" --json \
+    >"$scratch/mb-nofinders.out" 2>"$scratch/mb-nofinders.err"
+mb_status=$?
 set -e
-if [ "$targets_status" -eq 2 ] && grep -Fq 'option --task-targets requires a file path' "$scratch/targets-valueless.err"; then
-    echo "  ✓ gap 8 a --task-targets with no path is a usage error"
+if [ "$mb_status" -eq 0 ] && node -e '
+const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+if (r.source !== "merge-base") process.exit(1);
+if (!r.branch_cross_validation.errors.includes("[stage.review] has no finders configured but [rounds.standard].review is 3 (> 0)")) process.exit(1);
+' "$scratch/mb-nofinders.out"; then
+    echo "  ✓ a branch-only empty review finder list resolves under the merge base and is reported"
 else
-    err "a valueless --task-targets did not exit 2 as a usage error (exit $targets_status): $(head -2 "$scratch/targets-valueless.err")"
+    err "merge-base resolve of a branch with no review finders (exit $mb_status): $(head -2 "$scratch/mb-nofinders.err")"
 fi
 
 # harmon-devkit#2260: devkit's own schema-fixture corpus. It checks the schema

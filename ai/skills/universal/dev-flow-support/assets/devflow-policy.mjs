@@ -1783,22 +1783,12 @@ function resolveV2Core(doc, opts = {}) {
   for (const other of order) {
     if (doc.rigor?.[other] === undefined) continue;
     const { profile: otherProfile } = resolveRigorLevel(doc, other);
-    const otherRounds = resolveRounds(doc, otherProfile, other);
+    resolveRounds(doc, otherProfile, other);
     resolveBreadth(doc, otherProfile, other);
     resolveSpend(doc, otherProfile);
     resolveConvergence(doc, other);
     resolveRoles(doc, otherProfile, other, tierOrder, { replay });
     checkTierEscalation(otherProfile, other);
-    // A dormant profile that enables a stage with no finders configured would
-    // pass until selected; crossValidate reports the selected profile's case.
-    if (other === level) continue;
-    for (const stage of [...CONFIDENCE_STAGES, "integration"]) {
-      if (otherRounds[stage] > 0 && stages[stage].finders.length === 0) {
-        throw new PolicyError(
-          `[rigor.${other}]: [stage.${stage}] has no finders configured but [rounds.${otherRounds.policy}].${stage} is ${otherRounds[stage]} (> 0)`,
-        );
-      }
-    }
   }
   const tierMatrix = resolveTierMatrix(doc, tierOrder);
   return {
@@ -3514,9 +3504,12 @@ function main() {
     // usage error (exit 2) rather than a policy refusal (exit 1).
     if (cmd === "resolve") {
       tierInputsFromArgs(args);
-      // A legacy option with no value parses as `true`; for --task-targets that
-      // must be a usage error before any read, not an indeterminate result.
-      if (args["task-targets"] === true) throw new PolicyError("option --task-targets requires a file path");
+      // A legacy option with no value parses as `true`; for --task-targets that,
+      // and an explicit empty path, must be a usage error before any read, not
+      // an indeterminate result or a silent fall-back to --taskfile-dir.
+      if (args["task-targets"] === true || args["task-targets"] === "") {
+        throw new PolicyError("option --task-targets requires a file path");
+      }
     }
   } catch (err) {
     if (err instanceof PolicyError) {
