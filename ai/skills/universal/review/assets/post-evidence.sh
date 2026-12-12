@@ -248,10 +248,12 @@ while True:
         fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
         break
     except BlockingIOError:
-        if time.monotonic() >= deadline:
-            sys.stderr.write("post-evidence: publication lock unavailable after %d seconds\n" % wait)
-            sys.exit(2)
         time.sleep(0.1)
+    # Checked before every retry: a contender that wakes past its deadline
+    # gives up even if the lock has since been released.
+    if time.monotonic() >= deadline:
+        sys.stderr.write("post-evidence: publication lock unavailable after %d seconds\n" % wait)
+        sys.exit(2)
 os.execvp(sys.argv[2], sys.argv[2:])
 ' "$lock_wait" "$run_file" "${runner[@]}")
 fi

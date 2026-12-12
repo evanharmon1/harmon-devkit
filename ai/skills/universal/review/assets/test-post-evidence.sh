@@ -332,10 +332,17 @@ mkdirSync(fakeClock,{recursive:true}); rmSync(clockLog,{force:true});
 writeFileSync(join(fakeClock,'sitecustomize.py'),`import atexit, os, time
 log = os.environ.get("POST_EVIDENCE_FAKE_CLOCK_LOG")
 if log:
-    real_sleep, start, offset = time.sleep, time.monotonic(), [0.0]
+    real_sleep, real_clock, start, offset = time.sleep, time.monotonic, time.monotonic(), [0.0]
+    gate, step = os.environ.get("POST_EVIDENCE_FAKE_CLOCK_GATE"), os.environ.get("POST_EVIDENCE_FAKE_CLOCK_STEP")
     time.monotonic = lambda: start + offset[0]
     def fake_sleep(seconds):
-        offset[0] += seconds
+        # A gated sleep announces itself and waits for the test to open it.
+        if gate:
+            open(os.path.join(gate, "sleeping"), "w").close()
+            bound = real_clock() + 600
+            while not os.path.exists(os.path.join(gate, "go")) and real_clock() < bound:
+                real_sleep(0.02)
+        offset[0] += float(step) if step else seconds
         real_sleep(0)
     time.sleep = fake_sleep
     @atexit.register
@@ -360,6 +367,31 @@ try {
 } finally {writeFileSync(lockRelease,'release');}
 assert.equal((await stuckHolder.done).status,0);
 assert.equal(read(data).posts,0); assert.equal(read(state).actions.length,0);
+// A contender that wakes past its deadline gives up even though the lock is
+// free by then: its first sleep is held open until the holder has exited, and
+// that one sleep carries the fake clock past the configured 2 seconds.
+reset(); rmSync(clockLog,{force:true}); rmSync(lockRelease,{force:true});
+const clockGate=join(tmp,'fake-clock-gate');
+rmSync(clockGate,{recursive:true,force:true}); mkdirSync(clockGate);
+const wakeHolder=holdPublicationLock(0,lockRelease);
+await untilFile(wakeHolder.held,'holder took the publication lock before the late contender');
+const late=new Promise((resolve,reject)=>{
+  const child=spawn(evidenceShell,[join(assets,'post-evidence.sh'),...argv],
+    {env:{...env,POST_EVIDENCE_LOCK_WAIT_SECONDS:'2',POST_EVIDENCE_FAKE_CLOCK_LOG:clockLog,
+      POST_EVIDENCE_FAKE_CLOCK_GATE:clockGate,POST_EVIDENCE_FAKE_CLOCK_STEP:'5',
+      PYTHONPATH:[fakeClock,env.PYTHONPATH].filter(Boolean).join(':')}});
+  let stderr=''; child.stderr.on('data',(chunk)=>stderr+=chunk); child.stdout.resume();
+  child.on('error',reject); child.on('close',(status)=>resolve({status,stderr}));
+});
+try {
+  await untilFile(join(clockGate,'sleeping'),'late contender found the lock held and slept');
+} finally {writeFileSync(lockRelease,'release');}
+assert.equal((await wakeHolder.done).status,0);
+writeFileSync(join(clockGate,'go'),'go');
+const lateResult=await late;
+assert.equal(lateResult.status,2,`a contender past its deadline took the released lock: ${lateResult.stderr}`);
+assert.ok(lateResult.stderr.includes('publication lock unavailable after 2 seconds'),lateResult.stderr);
+assert.equal(read(data).posts,0); assert.equal(read(state).actions.length,0);
 // Only an unset bound takes the default. Each refusal, including a value too
 // large for the deadline arithmetic, happens before the lock file is opened.
 const publicationLock=join(dirname(run),'post-evidence.lock');
@@ -372,7 +404,7 @@ for(const value of ['','0','010','abc','-5','86401','1'.repeat(311)]) {
   assert.ok(!existsSync(publicationLock),`${value.slice(0,12)}: the lock file was opened before the bound was refused`);
 }
 assert.equal(read(data).posts,0); assert.equal(read(state).actions.length,0);
-console.log('PASS: an expired lock wait reports its configured bound and refuses invalid bounds before any reservation or POST');
+console.log('PASS: an expired lock wait reports its configured bound, even once the lock is free, and refuses invalid bounds before any reservation or POST');
 // Queue the real transition CLI and helper behind the same run-record mutex.
 // While it is held, even a completed POST cannot register; after release,
 // both read/modify/writes must survive regardless of their acquisition order.
