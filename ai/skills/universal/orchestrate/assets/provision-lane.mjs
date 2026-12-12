@@ -9,9 +9,10 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   originRepository, repository, itemRepository, assertDispatchCapacity, checkSlateLock,
-  Refusal, UsageError, assertRunOwner, currentPlan, laneInit, lanePolicyProjection,
+  Refusal, UsageError, assertRunOwner, currentPlan, itemKey, laneInit, lanePolicyProjection,
   parseFlags, readJson, requireId, resolveAt, runCli, stateRoot, validateFile, withMutex,
 } from '../../dev-flow-support/assets/run-record.mjs'
+import { effectiveFence, pathMatches } from '../../dev-flow-support/assets/plan-revise.mjs'
 import { dispatchPreflight } from './dispatch-preflight.mjs'
 import { assertDisjointFences, buildBriefValues, renderBrief, validateFacts } from './lane-brief-values.mjs'
 
@@ -35,7 +36,158 @@ function monitor(args) {
   }
 }
 
-function preparedWorktree(facts, lane, plan, common, args) {
+function contains(worktree, ancestor, descendant) {
+  if (ancestor === descendant) return true
+  try {
+    execFileSync('git', ['--no-replace-objects', 'merge-base', '--is-ancestor', ancestor, descendant], { cwd: worktree, stdio: 'ignore',
+      env: { ...process.env, GIT_NO_REPLACE_OBJECTS: '1' } })
+    return true
+  } catch (error) {
+    if (error.status === 1) return false
+    throw new Refusal('could not verify the provisioned worktree or Git history')
+  }
+}
+
+// The one rule for where a lane branch may stand when it is provisioned
+// (#2102; #2275 and #2289 reuse it). HEAD is read once. HEAD at the recorded
+// base always passes. HEAD ahead of it passes only when the caller allows it,
+// the base is an ancestor of HEAD and the worktree is clean. `expectedHead`
+// refuses a HEAD that moved since an earlier verification. Returns the
+// verified entry HEAD.
+export function laneEntryHead(worktree, base, { allowAhead = false, expectedHead } = {}) {
+  const head = git(['rev-parse', 'HEAD'], worktree)
+  if (expectedHead !== undefined && head !== expectedHead) {
+    throw new Refusal(`lane branch HEAD moved from ${expectedHead} to ${head} after the fence scan; retry`)
+  }
+  if (head !== base) {
+    if (!allowAhead) throw new Refusal('facts.worktree_path must be the prepared lane branch at the validated plan base in this clone')
+    if (!contains(worktree, base, head)) throw new Refusal(`reactivated lane branch does not contain the validated plan base ${base}`)
+    if (git(['status', '--porcelain', '--untracked-files=all'], worktree)) {
+      throw new Refusal('reactivated lane worktree must be clean before provisioning')
+    }
+  }
+  return head
+}
+
+// A reactivated lane: `plan-revise.mjs reactivate --run-id` gave this lane its
+// current run id. The revision that introduced that run id must replace the
+// same lane (issue, branch, repository) while the issue stays bound to the same
+// delivery PR, and the replaced run must be a terminal run this slate owns.
+// `replace-unprovisioned` cannot produce that: it refuses a replaced run whose
+// directory this slate owns, so a lane renamed or replaced before it ever ran
+// never counts as reactivated.
+export function isReactivatedLane(document, plan, lane, root, slate) {
+  const issueKeyOf = itemKey(plan, lane, 'issue')
+  const boundPr = (snapshot) => snapshot.issues.find((entry) => itemKey(snapshot, entry) === issueKeyOf)?.pr
+  const pr = boundPr(plan)
+  if (!Number.isInteger(pr) || pr < 1) return false
+  const plans = document.revisions.map((revision) => revision.plan)
+  const at = plans.findIndex((snapshot) => snapshot.lanes.some((entry) => entry.lane === lane.lane && entry.run_id === lane.run_id))
+  if (at < 1) return false
+  const previous = plans[at - 1]
+  const before = previous.lanes.find((entry) => entry.lane === lane.lane)
+  if (!before || before.run_id === lane.run_id || before.branch !== lane.branch ||
+      itemKey(previous, before, 'issue') !== issueKeyOf || itemRepository(previous, before) !== itemRepository(plan, lane) ||
+      boundPr(previous) !== pr || boundPr(plans[at]) !== pr) return false
+  const runDir = join(root, 'runs', requireId('run-id', before.run_id))
+  const ownerFile = join(runDir, 'owner-slate')
+  const runFile = join(runDir, 'run.json')
+  if (!existsSync(ownerFile) || readFileSync(ownerFile, 'utf8').trim() !== slate || !existsSync(runFile)) return false
+  validateFile('run', runFile, 'reactivated lane predecessor run')
+  const run = readJson(runFile, 'reactivated lane predecessor run')
+  return run.run_id === before.run_id && run.outcome !== null
+}
+
+// Git's own list of repository-local variables (GIT_DIR, GIT_WORK_TREE,
+// GIT_INDEX_FILE, GIT_OBJECT_DIRECTORY, GIT_COMMON_DIR, ...). Every scratch
+// command drops all of them and names its repository explicitly, so an
+// inherited override (a Git hook exports GIT_INDEX_FILE) never selects another
+// repository, object store or index.
+let localGitVars
+function isolatedGitEnv(selection = {}) {
+  localGitVars ??= execFileSync('git', ['rev-parse', '--local-env-vars'], { cwd: tmpdir(), encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+    env: Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_'))) }).split('\n').filter(Boolean)
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !localGitVars.includes(key)))
+  return { ...env, GIT_NO_REPLACE_OBJECTS: '1', ...selection }
+}
+
+// Listings scale with the change, not with the repository, but a large change
+// must still refuse clearly rather than as an unexplained Git failure.
+const SCRATCH_MAX_BUFFER = 256 * 1024 * 1024
+function scratchGit(args, cwd, selection) {
+  try {
+    return execFileSync('git', ['--no-replace-objects', ...args], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+      maxBuffer: SCRATCH_MAX_BUFFER, env: isolatedGitEnv(selection) })
+  } catch (error) {
+    if (error.code === 'ENOBUFS') throw new Refusal(`git ${args[0]} output exceeds ${SCRATCH_MAX_BUFFER} bytes; the lane change is too large to scan`)
+    throw new Refusal('could not verify the provisioned worktree or Git history')
+  }
+}
+
+// An ahead lane's change since the recorded base, from one raw diff: every
+// path it touches must lie in its effective fence (fence plus expansions;
+// `reactivate` folds the earlier run's expansions into the fence), or the
+// unpublished commits would reach the next push unchecked. Returns the fenced
+// additions with their mode and object.
+function aheadLaneAdditions(source, selection, base, entryHead, lane) {
+  const fence = effectiveFence(lane).map((entry) => entry.path)
+  const fields = scratchGit(['diff', '--raw', '-z', '--no-abbrev', '--no-renames', '--no-ext-diff', '--no-textconv',
+    '--ignore-submodules=none', base, entryHead], source, selection).split('\0')
+  const changes = []
+  for (let index = 0; index + 1 < fields.length; index += 2) {
+    const [, mode, object, status] = /^:\d+ (\d+) [0-9a-f]+ ([0-9a-f]+) (\S+)$/.exec(fields[index]) ?? []
+    if (!status) throw new Refusal('could not verify the provisioned worktree or Git history')
+    changes.push({ mode, object, status, path: fields[index + 1] })
+  }
+  const outside = changes.filter(({ path }) => !fence.some((pattern) => pathMatches(path, pattern))).map(({ path }) => path)
+  if (outside.length) {
+    throw new Refusal(`reactivated lane changes paths outside its effective fence since the plan base: ${outside.slice(0, 10).join(', ')}` +
+      `${outside.length > 10 ? `, and ${outside.length - 10} more` : ''}`)
+  }
+  return changes.filter(({ status, mode }) => status === 'A' && mode !== '160000')
+}
+
+// The fence scan reads the recorded base. A lane at the base is scanned in its
+// own checkout, as before. A lane ahead of it (a reactivated lane) must change
+// only fenced paths (aheadLaneAdditions), and is scanned from a scratch
+// repository (its own index, objects borrowed through alternates) holding the
+// base tree plus the paths the lane added since the base. Its deletions and
+// modifications are not scanned and cannot change the verdict. Either way the
+// scanner runs from an empty scratch directory with the source named by
+// GIT_DIR/GIT_WORK_TREE and every other repository-local Git variable cleared,
+// and with Python's isolated-mode environment (no PYTHON* variables, no user
+// site, no cwd on sys.path), so no module in any checkout is importable.
+function scanRecordedBase(prepared, entryHead, scanPlan, lane) {
+  const scratch = mkdtempSync(join(tmpdir(), 'provision-base-'))
+  try {
+    let source = prepared.worktree
+    let selection = { GIT_DIR: scratchGit(['rev-parse', '--absolute-git-dir'], source).trim(), GIT_WORK_TREE: source }
+    if (entryHead !== prepared.base) {
+      source = join(scratch, 'base')
+      mkdirSync(source)
+      const objects = scratchGit(['rev-parse', '--path-format=absolute', '--git-path', 'objects'], prepared.clone).trim()
+      scratchGit(['init', '-q', source], scratch)
+      selection = { GIT_DIR: join(source, '.git'), GIT_WORK_TREE: source, GIT_INDEX_FILE: join(source, '.git', 'index') }
+      writeFileSync(join(source, '.git', 'objects', 'info', 'alternates'), `${objects}\n`)
+      const added = aheadLaneAdditions(source, selection, prepared.base, entryHead, lane)
+      scratchGit(['read-tree', prepared.base], source, selection)
+      for (const { mode, object, path } of added) {
+        scratchGit(['update-index', '--add', '--cacheinfo', `${mode},${object},${path}`], source, selection)
+      }
+      scratchGit(['checkout-index', '-a', '-f'], source, selection)
+    }
+    const empty = join(scratch, 'cwd')
+    mkdirSync(empty)
+    const env = Object.fromEntries(Object.entries(isolatedGitEnv(selection)).filter(([key]) => !key.startsWith('PYTHON')))
+    Object.assign(env, { PYTHONSAFEPATH: '1', PYTHONNOUSERSITE: '1' })
+    execFileSync('bash', [join(ASSETS, 'validator-dependency-scan.sh'), '--check-plan', scanPlan, '--lane', lane.lane],
+      { cwd: empty, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+  } finally {
+    rmSync(scratch, { recursive: true, force: true })
+  }
+}
+
+function preparedWorktree(facts, lane, plan, common, args, entryRule = {}) {
   validateFacts(facts)
   const targetRepo = itemRepository(plan, lane)
   const foreign = targetRepo !== undefined && targetRepo !== plan.repo
@@ -51,13 +203,13 @@ function preparedWorktree(facts, lane, plan, common, args) {
   const base = foreign ? plan.repository_bases?.find((entry) => repository(entry.repo) === targetRepo)?.base_sha : plan.base_sha
   if (!base) throw new Refusal(`foreign lane ${targetRepo} needs a recorded base_sha`)
   const worktree = createWorktree ? worktreePath : realpathSync(worktreePath)
-  if (!createWorktree && (git(['rev-parse', '--show-toplevel'], worktree) !== worktree ||
+  if (createWorktree) return { worktree, clone, createWorktree, base, entryHead: base }
+  if (git(['rev-parse', '--show-toplevel'], worktree) !== worktree ||
       git(['rev-parse', '--path-format=absolute', '--git-common-dir'], worktree) !== targetCommon ||
-      git(['branch', '--show-current'], worktree) !== lane.branch ||
-      git(['rev-parse', 'HEAD'], worktree) !== base)) {
+      git(['branch', '--show-current'], worktree) !== lane.branch) {
     throw new Refusal('facts.worktree_path must be the prepared lane branch at the validated plan base in this clone')
   }
-  return { worktree, clone, createWorktree, base }
+  return { worktree, clone, createWorktree, base, entryHead: laneEntryHead(worktree, base, entryRule) }
 }
 
 // Resolve by verified origin identity, never by a directory's spelling. An
@@ -163,7 +315,7 @@ function provision(args) {
   if (refusal) throw new Refusal(`dispatch-preflight: ${refusal}`)
   // Scan one validated immutable copy before taking the plan mutex.
   const scanDir = mkdtempSync(join(tmpdir(), 'provision-scan-'))
-  let scanDigest, preparation
+  let scanDigest, preparation, scannedHead, scannedReactivated
   try {
     const scanPlan = join(scanDir, 'plan.json')
     writeFileSync(scanPlan, readFileSync(planFile))
@@ -175,7 +327,11 @@ function provision(args) {
     const lane = revision.plan.lanes.find((entry) => entry.lane === args.lane)
     if (!lane) throw new Refusal(`unknown lane ${args.lane} in the last validated plan revision`)
     if (revision.plan.repo !== undefined) revision.plan.repo = repository(revision.plan.repo)
-    const prepared = preparedWorktree(facts, lane, revision.plan, common, args)
+    const reactivated = isReactivatedLane(document, revision.plan, lane, root, slate)
+    scannedReactivated = reactivated
+    const prepared = preparedWorktree(facts, lane, revision.plan, common, args, { allowAhead: reactivated })
+    scannedHead = prepared.entryHead
+    if (reactivated && prepared.createWorktree) throw new Refusal('reactivated lane must resume in its existing worktree')
     if (prepared.createWorktree) {
       // Validate foreign creation authority before preparing its recorded base.
       const grafts = git(['rev-parse', '--path-format=absolute', '--git-path', 'info/grafts'], prepared.clone)
@@ -200,17 +356,15 @@ function provision(args) {
           throw new Refusal('target task worktree:new failed; inspect its worktree before retrying')
         }
       } else git(['worktree', 'add', '-b', lane.branch, prepared.worktree, prepared.base], prepared.clone)
-      preparedWorktree(facts, lane, revision.plan, common, args)
+      scannedHead = preparedWorktree(facts, lane, revision.plan, common, args).entryHead
       if (preparation.task) taskPreparation(prepared, lane, true)
     }
-    // Scan the lane checkout at the recorded base. A refused scan retains it
-    // for inspection/retry without publishing any run state.
-    const scannedWorktree = prepared.worktree
+    // Scan the recorded base (scanRecordedBase). A refused scan retains the
+    // lane worktree for inspection/retry without publishing any run state.
     try {
-      execFileSync('bash', [join(ASSETS, 'validator-dependency-scan.sh'), '--check-plan', scanPlan,
-        '--lane', lane.lane],
-      { cwd: scannedWorktree, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+      scanRecordedBase(prepared, scannedHead, scanPlan, lane)
     } catch (error) {
+      if (error instanceof Refusal) throw error
       throw new Refusal(`fence completeness scan refused: ${[error.stdout, error.stderr].filter(Boolean).join('\n').trim() || String(error.message)}; prepared worktree retained, inspect before retrying`)
     }
   } finally {
@@ -221,7 +375,8 @@ function provision(args) {
   return withMutex(planFile, () => {
     const plan = currentPlan(root, slate)
     if (plan.repo !== undefined) plan.repo = repository(plan.repo)
-    if (readJson(planFile, 'plan').revisions.at(-1).digest !== scanDigest) {
+    const document = readJson(planFile, 'plan')
+    if (document.revisions.at(-1).digest !== scanDigest) {
       throw new Refusal('plan revised during the fence scan; retry')
     }
     const lane = plan.lanes.find((entry) => entry.lane === args.lane)
@@ -233,8 +388,12 @@ function provision(args) {
     assertRunOwner(root, slate, lane.run_id)
     assertDisjointFences(plan, lane)
     lanePolicyProjection(plan, lane, args.policy)
-    const prepared = preparedWorktree(facts, lane, plan, common, args)
-    const { worktree, clone, createWorktree, base } = prepared
+    // The plan digest is unchanged since the scan, so this is the same
+    // reactivation verdict; HEAD must still be the one verified there.
+    const reactivated = isReactivatedLane(document, plan, lane, root, slate)
+    if (reactivated !== scannedReactivated) throw new Refusal('reactivation verdict changed during the fence scan; retry')
+    const prepared = preparedWorktree(facts, lane, plan, common, args, { allowAhead: reactivated, expectedHead: scannedHead })
+    const { worktree, clone, createWorktree, base, entryHead } = prepared
     facts.worktree_path = worktree
     const grafts = git(['rev-parse', '--path-format=absolute', '--git-path', 'info/grafts'], clone)
     if (existsSync(grafts)) throw new Refusal('grafted history cannot prove the plan base')
@@ -265,7 +424,9 @@ function provision(args) {
     const setup = foreign ? preparation ?? (taskPreparation(prepared, lane)
       ? { task: true, notice: PREPARED_NOTICE } : worktreeSetup(clone, true)) : undefined
     if (setup) facts.verified_facts_and_rulings += `\n\n${setup.notice}`
-    const { values, envelope } = buildBriefValues({ plan, lane, facts, nonce: args.nonce, at, generation, active, runDir, defaultBranch })
+    // entry_head_sha marks a reactivated lane; a fresh lane enters at base_sha.
+    const { values, envelope } = buildBriefValues({ plan, lane, facts, nonce: args.nonce, at, generation, active, runDir, defaultBranch,
+      entryHead: reactivated ? entryHead : undefined })
     const brief = renderBrief(join(ASSETS, 'lane-brief.md'), resolve(ASSETS, '..', 'SKILL.md'), values)
     // Validate the brief before publishing any run state.
     const temporary = mkdtempSync(join(tmpdir(), 'provision-lane-'))
