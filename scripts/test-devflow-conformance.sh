@@ -1055,17 +1055,12 @@ const refused = [
     ["5 nested composition sibling key", (d) => {
         d.convergence.diverging.any.push({ all: [{ predicate: "no_gating_findings" }], note: "x" });
     }, /accepts only "all", not note/],
-    ["7 unselected profile names a missing rounds table", (d) => { d.rigor.forensic.rounds = "missing"; }, /\[rounds\.missing\] is missing \(pointed to by \[rigor\.forensic\]\)/],
-    ["7 unselected profile breaks the tier floor", (d) => {
-        d.rigor.cursory.implementer_tier = "apex";
-    }, /\[rigor\.cursory\]: role "orchestrator"/],
-    ["7 unselected profile has a scalar convergence override", (d) => { d.rigor.deep.convergence = "x"; }, /\[rigor\.deep\]\.convergence must be a table/],
     ["7 selected profile's own breadth is missing under a --breadth override", (d) => { d.rigor.standard.breadth = "missing"; },
         /\[breadth\.missing\] is missing \(pointed to by \[rigor\.standard\]\)/, { breadth: "light" }],
-    ["7 forensic with a confidence stage enabled and min_rounds below 2", (d) => {
+    ["forensic with a confidence stage enabled and min_rounds below 2", (d) => {
         d.rounds.forensic.review = 0;
         d.rounds.forensic.min_rounds = 1;
-    }, /\[rounds\.forensic\]: forensic rigor requires min_rounds >= 2 \(got 1\)/],
+    }, /\[rounds\.forensic\]: forensic rigor requires min_rounds >= 2 \(got 1\)/, { rigor: "forensic" }],
     ["2 an authored profile_tier on a role table does not lift the floor", (d) => {
         delete d.rigor.standard.reviewer_tier;
         d.role.reviewer.tier = "local";
@@ -1103,24 +1098,22 @@ assert.deepEqual(poolErrors(["codex-cli"], rolesless), []);
 console.log("  ✓ gap 6 control: a fit harness, or one with no roles field, is accepted");
 
 // Controls: the refusals are no wider than the gaps.
-const absentLevel = structuredClone(base);
-delete absentLevel.rigor.forensic;
-assert.doesNotThrow(() => resolvePolicy(absentLevel));
 // harmon-init renders this [rounds.forensic] when use_codex_review is false:
-// with both confidence stages off, the forensic two-round minimum does not apply.
+// with every reviewed stage off, the forensic two-round minimum does not apply.
 const zeroCapForensic = structuredClone(base);
 Object.assign(zeroCapForensic.rounds.forensic, { challenge: 0, review: 0, integration: 0, min_rounds: 0 });
-assert.doesNotThrow(() => resolvePolicy(zeroCapForensic));
+assert.doesNotThrow(() => resolvePolicy(zeroCapForensic, { rigor: "forensic" }));
 // Integration still enabled: the forensic floor applies.
 const integrationOnlyForensic = structuredClone(base);
 Object.assign(integrationOnlyForensic.rounds.forensic, { challenge: 0, review: 0, integration: 8, min_rounds: 0 });
-assert.throws(() => resolvePolicy(integrationOnlyForensic), /\[rounds\.forensic\]: forensic rigor requires min_rounds >= 2 \(got 0\)/);
-console.log("  ✓ control: a zero-cap forensic profile resolves at standard rigor");
+assert.throws(() => resolvePolicy(integrationOnlyForensic, { rigor: "forensic" }),
+    /\[rounds\.forensic\]: forensic rigor requires min_rounds >= 2 \(got 0\)/);
+console.log("  ✓ forensic: the two-round floor is waived only with every reviewed stage off");
 const runtime = resolvePolicy(base, { tierOverrides: { implementer: "apex" } });
 assert.ok(runtime.disclosures.some((d) => d.code === "role-tier-floor"));
 // The retained projection replays: the floor is checked on authored tiers.
 assert.doesNotThrow(() => validateResolvedPolicy(JSON.parse(JSON.stringify(runtime))));
-console.log("  ✓ controls: an absent ladder level resolves; a runtime override stays a disclosure and replays");
+console.log("  ✓ control: a runtime override stays a disclosure and replays");
 JS
 then
     cat "$scratch/malformed.log"
@@ -1188,38 +1181,6 @@ if (!r.branch_cross_validation.errors.includes("[stage.review] has no finders co
 else
     err "merge-base resolve of a branch with no review finders (exit $mb_status): $(head -2 "$scratch/mb-nofinders.err")"
 fi
-
-# The whole-catalog check binds the candidate, not the immutable merge base:
-# a dormant broken profile in the merge base must not refuse resolution at
-# another level (it would block the PR that repairs it), while the same file
-# as the sole policy is still refused.
-awk '/^\[rigor\.deep\]/{d=1} d && /^breadth /{sub(/"deep"/, "\"missing\""); d=0} {print}' \
-    "$fixtures/policy.toml" >"$scratch/mb-deep-missing.toml"
-for case in merge-base sole; do
-    if [ "$case" = merge-base ]; then
-        policy_args=(--policy "$fixtures/policy.toml" --merge-base-policy "$scratch/mb-deep-missing.toml"
-            --merge-base-registry "$fixtures/agent-registry.json")
-    else
-        policy_args=(--policy "$scratch/mb-deep-missing.toml")
-    fi
-    set +e
-    node "$support/devflow-policy.mjs" resolve "${policy_args[@]}" --registry "$fixtures/agent-registry.json" \
-        --task-targets "$scratch/targets-mb.json" --rigor standard --json \
-        >"$scratch/deep-missing-$case.out" 2>"$scratch/deep-missing-$case.err"
-    dm_status=$?
-    set -e
-    if [ "$case" = merge-base ] && { [ "$dm_status" -eq 0 ] || [ "$dm_status" -eq 3 ]; } && node -e '
-const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
-if (r.source !== "merge-base") process.exit(1);
-' "$scratch/deep-missing-$case.out"; then
-        echo "  ✓ a dormant broken profile in the merge base does not refuse resolution at standard"
-    elif [ "$case" = sole ] && [ "$dm_status" -eq 1 ] &&
-        grep -Fq '[breadth.missing] is missing (pointed to by [rigor.deep])' "$scratch/deep-missing-$case.err"; then
-        echo "  ✓ the same dormant broken profile in the sole policy is refused"
-    else
-        err "dormant broken [rigor.deep] as $case policy (exit $dm_status): $(head -2 "$scratch/deep-missing-$case.err")"
-    fi
-done
 
 # harmon-devkit#2260: devkit's own schema-fixture corpus. It checks the schema
 # shapes (v3 tables, v2/v3 mixing, the v2 regression set) against

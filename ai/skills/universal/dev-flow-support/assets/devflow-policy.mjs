@@ -549,8 +549,8 @@ function resolveRounds(doc, profile, levelName) {
   // The floor is waived only when every reviewed stage is off: a cap of 0
   // never opens a stage (AGENTS.md "Loop cap and exit"), and harmon-init
   // renders challenge = review = integration = min_rounds = 0 here when Codex
-  // review is off. Every present profile is validated on every run
-  // (harmon-devkit#734), so an unconditional floor would refuse that policy.
+  // review is off, so an unconditional floor would refuse selecting forensic
+  // rigor in such a repository (harmon-devkit#734, #2055).
   const reviewedStageOn = rounds.challenge > 0 || rounds.review > 0 || rounds.integration > 0;
   if (levelName === "forensic" && reviewedStageOn && rounds.min_rounds < 2) {
     throw new PolicyError(`[rounds.${policyName}]: forensic rigor requires min_rounds >= 2 (got ${rounds.min_rounds})`);
@@ -957,11 +957,6 @@ function resolveConvergence(doc, levelName) {
 // only, so on replay it reads `profile_tier`. A module-private key keeps an
 // authored [role.*].profile_tier from ever lifting the floor at load.
 const REPLAY_AUTHORED_TIERS = Symbol("replay-authored-tiers");
-// The whole-ladder sweep in resolveV2Core binds the candidate (branch or sole)
-// policy only. The governing merge-base policy is immutable for the PR, so it
-// resolves just the selected profile and its dependencies: a dormant error in
-// one of its unused profiles must not block the PR that repairs it.
-const SELECTED_PROFILE_ONLY = Symbol("selected-profile-only");
 
 function resolveRoles(doc, profile, levelName, tierOrder, { replay = false } = {}) {
   const result = {};
@@ -1780,23 +1775,10 @@ function resolveV2Core(doc, opts = {}) {
   // false convention); rejecting only a present non-boolean carries no
   // such ripple, since an omitted field is untouched by this check.
   checkTierEscalation(profile, level);
-  // Every ladder level whose [rigor.<level>] table is present is validated,
-  // not only the selected one, so a broken profile fails now rather than on
-  // the run that first selects it (harmon-devkit#734 gap 7). Absent levels
-  // stay allowed; selecting one is refused by resolveRigorLevel. The selected
-  // level is checked again here because a --breadth or run-profile override
-  // replaced its authored breadth pointer above, leaving that unvalidated.
-  // Skipped for the governing merge-base policy (SELECTED_PROFILE_ONLY).
-  for (const other of opts[SELECTED_PROFILE_ONLY] === true ? [] : order) {
-    if (doc.rigor?.[other] === undefined) continue;
-    const { profile: otherProfile } = resolveRigorLevel(doc, other);
-    resolveRounds(doc, otherProfile, other);
-    resolveBreadth(doc, otherProfile, other);
-    resolveSpend(doc, otherProfile);
-    resolveConvergence(doc, other);
-    resolveRoles(doc, otherProfile, other, tierOrder, { replay });
-    checkTierEscalation(otherProfile, other);
-  }
+  // A --breadth or run-profile override replaced the selected profile's
+  // authored breadth pointer above; validate that pointer too, so the
+  // override cannot mask a broken one (harmon-devkit#734).
+  if (requestedBreadth !== undefined) resolveBreadth(doc, profile, level);
   const tierMatrix = resolveTierMatrix(doc, tierOrder);
   return {
     source: "operating",
@@ -2576,7 +2558,7 @@ function resolveGoverningPolicy(doc, opts) {
 function resolveMergeBase(opts) {
   const mbDetection = detectShape(opts.mergeBaseDoc);
   if (mbDetection.shape === "v2") {
-    return { ...resolveV2WithSources(opts.mergeBaseDoc, { ...opts, [SELECTED_PROFILE_ONLY]: true }), source: "merge-base" };
+    return { ...resolveV2WithSources(opts.mergeBaseDoc, opts), source: "merge-base" };
   }
   if (mbDetection.shape === "legacy" || mbDetection.shape === "v1") {
     return decodeHistoricalPolicy(opts.mergeBaseDoc, mbDetection, opts);
