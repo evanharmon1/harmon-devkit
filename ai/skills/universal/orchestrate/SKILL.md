@@ -438,7 +438,10 @@ Take ready issues in the operator's preference order (higher-impact first
 unless told otherwise). A ready entry that names a `lane` already has a
 recorded, unprovisioned lane: provision that lane with
 `assets/provision-lane.mjs`, and never add the issue again. A recorded lane that
-`ready` lists as waiting is not provisioned until it is ready. An entry with no
+`ready` lists as waiting is not provisioned until it is ready. The lane's own
+claim does not hold it back: when the claim of record (the latest trusted
+`Claiming —` comment) names the lane's branch, a claim-before-provision retry
+stays ready, while a claim for another branch still waits. An entry with no
 `lane` gets one with `add-issue`, then is provisioned. The validator fails
 closed as well: in a plan without waves, a lane whose `blocked_by` prerequisite
 is not `done` is invalid, so no writer can publish it. An overlap's merge
@@ -461,7 +464,10 @@ before releasing the next wave. Then use `dev-flow-support/assets/plan-revise.mj
 wave-release --wave <n> --reason <handoff-evidence>` with the common revision
 arguments below. It appends a validated, digest-chained revision with
 `released: true` on the next wave, and refuses a skipped wave, incomplete
-predecessor handoffs, or an unmerged prerequisite. New plans carry no waves.
+predecessor handoffs, or an unmerged prerequisite. Adding an issue to such a
+plan with `add-issue` needs the lane's `wave` (and optionally complete `waves`
+placement); the lane-less waiting form is only for plans without waves. New
+plans carry no waves.
 
 Being ready establishes eligibility; dispatch must respect both Working lanes
 (`max_parallel_agents`) and all in-flight issues (`max_in_flight`, defaulting

@@ -2890,6 +2890,10 @@ const rows = [
     lanes: [lane(1, ['f/**'], { wave: 1 }), lane(2, ['f/2.txt'], { wave: 1 })] }), {}, { provisioned: (entry) => entry.issue === 1 }, 2, false, 'live lane lane-1 holds'],
   // Live issue state; challenge-r1-codex-adversarial-2 adds umbrella and an unowned stage:integration.
   ['claimed', plan({ issues: [issue(2)] }), { 2: open(['claim:gpt']) }, {}, 2, false, 'carries claim:gpt'],
+  // review-r1-codex-verification-1: the recorded lane's own claim is a claim-before-provision retry.
+  ['own claim on the lane branch', plan({ issues: [issue(2)], lanes: [lane(2)] }), { 2: { ...open(['claim:claude']), claim_branch: 'feat/2' } }, {}, 2, true, 'lane-2'],
+  ['claim for another branch competes', plan({ issues: [issue(2)], lanes: [lane(2)] }), { 2: { ...open(['claim:claude']), claim_branch: 'feat/other' } }, {}, 2, false, 'carries claim:claude'],
+  ['claim without a claim of record competes', plan({ issues: [issue(2)], lanes: [lane(2)] }), { 2: open(['agent:codex']) }, {}, 2, false, 'carries agent:codex'],
   // challenge-r2-codex-adversarial-9: the claim workflow's ownership labels, any case.
   ['legacy agent claim', plan({ issues: [issue(2)] }), { 2: open(['agent:codex']) }, {}, 2, false, 'carries agent:codex'],
   ['claim label in another case', plan({ issues: [issue(2)] }), { 2: open(['Claim:GPT']) }, {}, 2, false, 'carries Claim:GPT'],
@@ -2951,9 +2955,12 @@ printf '%s\n' "$*" >>"${READY_GH_LOG:?}"
 [ "$1 $2 $3 $4 $5" = 'api --hostname github.com --method GET' ] || { echo "unexpected gh call: $*" >&2; exit 1; }
 [ "${READY_GH_FAIL:-}" != yes ] || { echo 'simulated read failure' >&2; exit 1; }
 case "$6" in
+repos/example/repo/issues/*/comments*) cat "${READY_COMMENTS:?}" ;;
 repos/example/repo/issues/*)
     n="${6##*/}"
-    printf '{"number":%s,"html_url":"https://github.com/example/repo/issues/%s","state":"open","labels":[{"name":"risk:low"}]}\n' "$n" "$n" ;;
+    labels='[{"name":"risk:low"}]'
+    [ "$n" != "${READY_CLAIM_ISSUE:-}" ] || labels='[{"name":"claim:claude"}]'
+    printf '{"number":%s,"html_url":"https://github.com/example/repo/issues/%s","state":"open","labels":%s}\n' "$n" "$n" "$labels" ;;
 *) echo "unexpected endpoint: $6" >&2; exit 1 ;;
 esac
 READY_GH
@@ -2989,6 +2996,23 @@ ready_run_json="$(cd "$ready_repo" && PATH="$tmp/ready-bin:$PATH" READY_GH_LOG="
 jq -e '.ready == [] and (.dispatched | map(.lane)) == ["lane-3"]' <<<"$ready_run_json" >/dev/null ||
     fail "a run.json did not count as dispatch: $ready_run_json"
 rm -r "$ready_repo/.git/dev-flow-v2/runs/run-3"
+
+# review-r1-codex-verification-1: claim before provision, then retry provisioning
+# before run.json exists. The lane's own claim of record (its branch) keeps it
+# ready; a trusted claim for another branch, or a later release, does not.
+printf '[[{"author_association":"OWNER","user":{"login":"owner"},"body":"Claiming — starting implementation on branch feat/3 (session s)."}]]\n' >"$tmp/ready-own-claim.json"
+printf '[[{"author_association":"OWNER","user":{"login":"owner"},"body":"Claiming — starting implementation on branch other/3 (session s)."}]]\n' >"$tmp/ready-other-claim.json"
+printf '[[{"author_association":"NONE","user":{"login":"stranger"},"body":"Claiming — starting implementation on branch feat/3 (session s)."}]]\n' >"$tmp/ready-untrusted-claim.json"
+ready_claim() {
+    (cd "$ready_repo" && PATH="$tmp/ready-bin:$PATH" READY_GH_LOG="$tmp/ready-gh.log" READY_CLAIM_ISSUE=3 READY_COMMENTS="$1" node "$reviser" ready --slate ready-set)
+}
+ready_own="$(ready_claim "$tmp/ready-own-claim.json")" || fail "ready failed on an own claim: $ready_own"
+jq -e '(.ready | map(.lane)) == ["lane-3"]' <<<"$ready_own" >/dev/null || fail "a lane's own claim blocked its provisioning retry: $ready_own"
+for competing in other untrusted; do
+    ready_competing="$(ready_claim "$tmp/ready-$competing-claim.json")" || fail "ready failed on a $competing claim: $ready_competing"
+    jq -e '.ready == [] and (.waiting[] | select(.issue == 3) | .reasons | index("the issue carries claim:claude")) != null' <<<"$ready_competing" >/dev/null ||
+        fail "a $competing claim did not compete: $ready_competing"
+done
 
 # challenge-r1-codex-adversarial-12: a plan filed under another slate is refused.
 mkdir -p "$ready_repo/.git/dev-flow-v2/slates/misplaced"

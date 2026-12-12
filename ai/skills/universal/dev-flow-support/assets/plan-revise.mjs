@@ -948,10 +948,14 @@ export function readySet(wire, { live, provisioned = () => false }) {
       reasons.push(`lane ${own.lane} has dispatch evidence without a run record; resolve it before dispatch`)
     }
     if (state.state !== 'open') reasons.push('the issue is closed; recompute the plan')
-    // Ownership labels match the claim workflow: claim:* and legacy agent:*, any case.
+    // Ownership labels match the claim workflow: claim:* and legacy agent:*, any
+    // case. The recorded lane's own claim (its claim of record names the lane's
+    // branch, `claim_branch`) is not competing: a claim-before-provision retry.
+    const ownClaim = own !== undefined && state.claim_branch === own.branch
     for (const label of state.labels) {
       const name = label.toLowerCase()
-      if (['human', 'umbrella'].includes(name) || name.startsWith('claim:') || name.startsWith('agent:') ||
+      const ownership = name.startsWith('claim:') || name.startsWith('agent:')
+      if (['human', 'umbrella'].includes(name) || (ownership && !ownClaim) ||
           (name === 'stage:integration' && !own)) reasons.push(`the issue carries ${label}`)
     }
     const wave = waveOf.get(key)
@@ -988,9 +992,30 @@ export function dispatchEvidence(root, slate, runId) {
     ? 'indeterminate' : 'undispatched'
 }
 
-function githubGet(endpoint) {
+// The branch the claim of record names: the latest trusted `Claiming —`
+// comment after the latest trusted `Claim released —` comment, as the claim
+// workflow reads it; null when no claim is active.
+function claimOfRecordBranch(comments) {
+  const trusted = (comment) => ['OWNER', 'MEMBER', 'COLLABORATOR'].includes(comment?.author_association)
+  let branch = null
+  for (const comment of comments) {
+    const first = typeof comment?.body === 'string' ? comment.body.split(/\r?\n/, 1)[0].trim() : ''
+    // The claim-release workflow posts releases as github-actions[bot].
+    if (first.startsWith('Claiming —') && trusted(comment)) branch = /\bon branch (\S+)/.exec(first)?.[1] ?? null
+    else if (first.startsWith('Claim released —') && (trusted(comment) || comment?.user?.login === 'github-actions[bot]')) branch = null
+  }
+  return branch
+}
+
+function githubGetPages(endpoint) {
+  const pages = githubGet(endpoint, ['--paginate', '--slurp'])
+  if (!Array.isArray(pages) || pages.some((page) => !Array.isArray(page))) throw new Refusal(`ready: expected paginated arrays from ${endpoint}`)
+  return pages.flat()
+}
+
+function githubGet(endpoint, extra = []) {
   try {
-    return JSON.parse(execFileSync('gh', ['api', '--hostname', 'github.com', '--method', 'GET', endpoint],
+    return JSON.parse(execFileSync('gh', ['api', '--hostname', 'github.com', '--method', 'GET', endpoint, ...extra],
       { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }))
   } catch (error) {
     throw new Refusal(`ready: GitHub read failed for ${endpoint}: ${error.stderr?.toString().trim() || error.message}`)
@@ -1016,7 +1041,11 @@ function readyCommand(args) {
         !['open', 'closed'].includes(raw.state) || !Array.isArray(raw.labels) || raw.labels.some((label) => typeof label?.name !== 'string')) {
       throw new Refusal(`ready: incomplete or mismatched issue data for ${issue.url}`)
     }
-    live[issue.number] = { state: raw.state, labels: raw.labels.map((label) => label.name) }
+    const labels = raw.labels.map((label) => label.name)
+    const claimed = labels.some((label) => /^(claim|agent):/i.test(label))
+    const own = plan.lanes.find((lane) => lane.issue === issue.number)
+    live[issue.number] = { state: raw.state, labels,
+      ...(claimed && own ? { claim_branch: claimOfRecordBranch(githubGetPages(`repos/${repo}/issues/${number}/comments?per_page=100`)) } : {}) }
   }
   const provisioned = (lane) => ({ dispatched: true, undispatched: false, indeterminate: 'indeterminate' })[
     dispatchEvidence(root, slate, requireId('run-id', lane.run_id))]
