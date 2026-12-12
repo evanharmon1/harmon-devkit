@@ -957,6 +957,11 @@ function resolveConvergence(doc, levelName) {
 // only, so on replay it reads `profile_tier`. A module-private key keeps an
 // authored [role.*].profile_tier from ever lifting the floor at load.
 const REPLAY_AUTHORED_TIERS = Symbol("replay-authored-tiers");
+// The whole-ladder sweep in resolveV2Core binds the candidate (branch or sole)
+// policy only. The governing merge-base policy is immutable for the PR, so it
+// resolves just the selected profile and its dependencies: a dormant error in
+// one of its unused profiles must not block the PR that repairs it.
+const SELECTED_PROFILE_ONLY = Symbol("selected-profile-only");
 
 function resolveRoles(doc, profile, levelName, tierOrder, { replay = false } = {}) {
   const result = {};
@@ -1781,7 +1786,8 @@ function resolveV2Core(doc, opts = {}) {
   // stay allowed; selecting one is refused by resolveRigorLevel. The selected
   // level is checked again here because a --breadth or run-profile override
   // replaced its authored breadth pointer above, leaving that unvalidated.
-  for (const other of order) {
+  // Skipped for the governing merge-base policy (SELECTED_PROFILE_ONLY).
+  for (const other of opts[SELECTED_PROFILE_ONLY] === true ? [] : order) {
     if (doc.rigor?.[other] === undefined) continue;
     const { profile: otherProfile } = resolveRigorLevel(doc, other);
     resolveRounds(doc, otherProfile, other);
@@ -2570,7 +2576,7 @@ function resolveGoverningPolicy(doc, opts) {
 function resolveMergeBase(opts) {
   const mbDetection = detectShape(opts.mergeBaseDoc);
   if (mbDetection.shape === "v2") {
-    return { ...resolveV2WithSources(opts.mergeBaseDoc, opts), source: "merge-base" };
+    return { ...resolveV2WithSources(opts.mergeBaseDoc, { ...opts, [SELECTED_PROFILE_ONLY]: true }), source: "merge-base" };
   }
   if (mbDetection.shape === "legacy" || mbDetection.shape === "v1") {
     return decodeHistoricalPolicy(opts.mergeBaseDoc, mbDetection, opts);

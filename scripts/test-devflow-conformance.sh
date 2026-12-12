@@ -1189,6 +1189,38 @@ else
     err "merge-base resolve of a branch with no review finders (exit $mb_status): $(head -2 "$scratch/mb-nofinders.err")"
 fi
 
+# The whole-catalog check binds the candidate, not the immutable merge base:
+# a dormant broken profile in the merge base must not refuse resolution at
+# another level (it would block the PR that repairs it), while the same file
+# as the sole policy is still refused.
+awk '/^\[rigor\.deep\]/{d=1} d && /^breadth /{sub(/"deep"/, "\"missing\""); d=0} {print}' \
+    "$fixtures/policy.toml" >"$scratch/mb-deep-missing.toml"
+for case in merge-base sole; do
+    if [ "$case" = merge-base ]; then
+        policy_args=(--policy "$fixtures/policy.toml" --merge-base-policy "$scratch/mb-deep-missing.toml"
+            --merge-base-registry "$fixtures/agent-registry.json")
+    else
+        policy_args=(--policy "$scratch/mb-deep-missing.toml")
+    fi
+    set +e
+    node "$support/devflow-policy.mjs" resolve "${policy_args[@]}" --registry "$fixtures/agent-registry.json" \
+        --task-targets "$scratch/targets-mb.json" --rigor standard --json \
+        >"$scratch/deep-missing-$case.out" 2>"$scratch/deep-missing-$case.err"
+    dm_status=$?
+    set -e
+    if [ "$case" = merge-base ] && { [ "$dm_status" -eq 0 ] || [ "$dm_status" -eq 3 ]; } && node -e '
+const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+if (r.source !== "merge-base") process.exit(1);
+' "$scratch/deep-missing-$case.out"; then
+        echo "  ✓ a dormant broken profile in the merge base does not refuse resolution at standard"
+    elif [ "$case" = sole ] && [ "$dm_status" -eq 1 ] &&
+        grep -Fq '[breadth.missing] is missing (pointed to by [rigor.deep])' "$scratch/deep-missing-$case.err"; then
+        echo "  ✓ the same dormant broken profile in the sole policy is refused"
+    else
+        err "dormant broken [rigor.deep] as $case policy (exit $dm_status): $(head -2 "$scratch/deep-missing-$case.err")"
+    fi
+done
+
 # harmon-devkit#2260: devkit's own schema-fixture corpus. It checks the schema
 # shapes (v3 tables, v2/v3 mixing, the v2 regression set) against
 # .devflow.schema.json. No reader resolves these files, and the
