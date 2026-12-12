@@ -1206,6 +1206,7 @@ registry_rows=(
     'finders-object|r.finders = {}|3|cross_validation|registry finders is not an array||fixture|'
     'families-scalar|r.families = "claude"|3|cross_validation|registry families is not an array||fixture|'
     'families-null-entry|r.families.unshift(null)|3|cross_validation|registry families[0] is not an object||fixture|'
+    'family-models-null-entry|r.families[0].models.unshift(null)|3|cross_validation|registry families[0].models[0] is not an object||fixture|'
     'harnesses-string-entry|r.harnesses.push("codex-cli")|3|cross_validation|is not an object||fixture|'
     'finders-array-entry|r.finders.unshift([])|3|cross_validation|registry finders[0] is not an object||fixture|'
     'top-level-array|r = []|3|cross_validation|the registry is not a JSON object||fixture|'

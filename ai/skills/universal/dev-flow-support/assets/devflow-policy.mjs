@@ -1373,6 +1373,18 @@ export function registryShapeErrors(registryDoc) {
     const index = collection.findIndex((entry) => !isObject(entry));
     if (index !== -1) errors.push(`indeterminate: registry ${key}[${index}] is not an object — ${unchecked}`);
   }
+  // A family's models list stays optional (no tier evidence when absent or
+  // not an array), but the entries of one that IS an array are read as
+  // objects (`m.tier`), so each must be one.
+  if (Array.isArray(registryDoc.families)) {
+    registryDoc.families.forEach((family, familyIndex) => {
+      if (!isObject(family) || !Array.isArray(family.models)) return;
+      const modelIndex = family.models.findIndex((model) => !isObject(model));
+      if (modelIndex !== -1) {
+        errors.push(`indeterminate: registry families[${familyIndex}].models[${modelIndex}] is not an object — ${unchecked}`);
+      }
+    });
+  }
   return errors;
 }
 
