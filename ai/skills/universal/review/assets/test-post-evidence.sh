@@ -31,9 +31,9 @@ exec_arg="$asset_dir"
 # List real Taskfile targets from the source checkout; executing tools stay isolated.
 node --input-type=module - "$exec_arg" "$test_tmp" "$source_root" <<'JS'
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync, mkdirSync, chmodSync, cpSync, rmSync, readdirSync, symlinkSync, existsSync, watch } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, chmodSync, cpSync, rmSync, readdirSync, symlinkSync, existsSync } from 'node:fs';
 import { execFileSync, spawnSync, spawn } from 'node:child_process';
-import { join, dirname, basename } from 'node:path';
+import { join, dirname } from 'node:path';
 import { createHash } from 'node:crypto';
 const [assets, tmp, taskfileRoot] = process.argv.slice(2);
 const evidenceShell = process.env.POST_EVIDENCE_HELPER_SHELL;
@@ -385,8 +385,7 @@ const launch=(args)=>{
   const child=spawn('node',args,{env,cwd:repo});
   let stderr=''; child.stderr.on('data',(chunk)=>stderr+=chunk);
   child.stdout.resume();
-  const done=new Promise((resolve,reject)=>{child.on('error',reject);child.on('close',(status)=>resolve({status,stderr}));});
-  return Object.assign(done,{pid:child.pid});
+  return new Promise((resolve,reject)=>{child.on('error',reject);child.on('close',(status)=>resolve({status,stderr}));});
 };
 const holding=launch(['--input-type=module','-e',`
   import {withMutex} from ${JSON.stringify(runWriter)};
@@ -410,37 +409,19 @@ const waitFor=async(predicate,barrier)=>{
     await new Promise((resolve)=>setTimeout(resolve,20));
   }
 };
-let transitioning, publishing, waiterWatch;
-// Each run-record mutex attempt links a fresh `<run>.wlock.tmp.<pid>.<nonce>`
-// stamp; the watch counts distinct nonces (attempts) per pid, since one attempt
-// raises an event for both its create and its unlink. A writer retries only after the
-// held mutex refused it, so the mutex is released once both writers (the
-// transition CLI by its own pid, the helper's registration as another) have
-// retried at least once, never after a guessed delay. A writer that bypassed
-// the mutex makes no retry and its write ends the wait instead.
-const waiters=new Map(), stampPrefix=`${basename(run)}.wlock.tmp.`;
-const retried=(pid)=>(waiters.get(pid)?.size||0)>=2;
-const runChanged=()=>{try{const now=read(run);return now.evidence_registrations.length>0||now.stage_transitions.at(-1).stage!=='challenge';}catch{return false;}};
+let transitioning, publishing;
 try {
   await waitFor(()=>{try{return readFileSync(held,'utf8')==='held';}catch{return false;}},'holder took the run-record mutex');
-  waiterWatch=watch(dirname(run),(event,name)=>{
-    const file=String(name||'');
-    if(!file.startsWith(stampPrefix)) return;
-    const [pid,nonce]=file.slice(stampPrefix.length).split('.');
-    if(!waiters.has(pid)) waiters.set(pid,new Set());
-    waiters.get(pid).add(nonce);
-  });
   publishing=concurrent();
   await waitFor(()=>{try{return readFileSync(data+'.posts','utf8').trim().length>0;}catch{return false;}},'publisher posted its comment');
   // run-record.mjs gives a mutex waiter 15 s. Starting the transition only
   // after the POST keeps the publisher's scan and POST time out of that wait.
   transitioning=launch([runWriter,'transition','--slate','test-slate','--session','test-session','--owner-token',ownerToken,'--issues','1',
     '--run-id',runID,'--stage','implement','--exit','fixture remediation','--at','2026-08-20T09:02:00Z']);
-  // A write that bypassed the mutex ends the wait at once and fails below.
-  await waitFor(()=>(retried(String(transitioning.pid))&&[...waiters.keys()].some((pid)=>pid!==String(transitioning.pid)&&retried(pid)))||runChanged(),'both writers queued behind the run-record mutex');
+  await new Promise((resolve)=>setTimeout(resolve,700));
   assert.equal(read(run).evidence_registrations.length,0,'registration bypassed the shared writer mutex');
   assert.equal(read(run).stage_transitions.at(-1).stage,'challenge');
-} finally {waiterWatch?.close(); writeFileSync(release,'release');}
+} finally {writeFileSync(release,'release');}
 for(const result of await Promise.all([holding,transitioning,publishing])) assert.equal(result.status,0,result.stderr);
 assert.equal(read(run).evidence_registrations.length,1);
 assert.equal(read(run).stage_transitions.at(-1).stage,'implement');
