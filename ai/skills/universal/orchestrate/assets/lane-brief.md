@@ -84,11 +84,10 @@ branch-update dependency): {{live-lane-overlaps}}
 ## Ready set and dispatch ceilings
 
 The orchestrator dispatches only issues that `plan-revise.mjs ready` lists as
-ready: every `blocked_by` or overlap merge prerequisite is `done` (merged), or
-batched in the batch the issue joins or a sealed one ahead of it, and no live
-lane holds the issue's files. An issue that lands alone or through a direct PR
-needs every prerequisite `done`; a handed-off prerequisite with an unmerged PR
-is not enough. A lane never computes or widens its own ready set.
+ready: every `blocked_by` or overlap merge prerequisite is `done` (merged to
+the default branch), and no live lane holds the issue's files. A handed-off
+prerequisite with an unmerged PR is not enough. A lane never computes or widens
+its own ready set.
 Dispatch must keep Working lanes within `max_parallel_agents` and issues with
 `claim:*` or an open delivery PR within `max_in_flight` **{{max-in-flight}}**,
 counting each issue once, including parked and promoted PRs. Being ready is

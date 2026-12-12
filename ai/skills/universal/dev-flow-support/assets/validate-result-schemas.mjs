@@ -2820,18 +2820,21 @@ function checkPlanCoherence(document, errors, previousPlan) {
     }
   }
 
-  // In a plan without waves a lane is dispatch: each blocked_by prerequisite of
-  // its issue is merged (`done`), or batched ahead of it — a member of its own
-  // open base batch, or of a sealed batch while that base is filling. A
-  // handed-off prerequisite with an unmerged PR is not enough.
+  // In a plan without waves a lane is dispatch: every prerequisite of its
+  // issue (each blocked_by issue and overlap merge-dependency predecessor) is
+  // merged (`done`). A handed-off prerequisite with an unmerged PR is not
+  // enough. The ready set lands directly until batch provisioning lands; the
+  // plan schema's batch shape (#2392) keeps its one exception, dormant while
+  // writers refuse batch bases (#2275): a prerequisite in the lane's own open
+  // base batch, or in a sealed batch while that base is filling.
   if (!waved) for (const [index, lane] of lanes.entries()) {
     const base = lane.base?.kind === 'batch' ? batchByKey.get(batchKey(itemRepository(document, lane), lane.base.branch)) : undefined
-    for (const blocker of issueByNumber.get(lane.issue)?.blocked_by || []) {
+    for (const blocker of predecessorByIssue.get(lane.issue) || []) {
       if (issueByNumber.get(blocker)?.verdict === 'done') continue
       const holder = batches.find((batch) => ['filling', 'sealed'].includes(batch.state) &&
         (batch.issues || []).some((number) => issueKey(document, number, batch.repo) === blocker))
       if (base && holder && (holder === base || (holder.state === 'sealed' && base.state === 'filling'))) continue
-      errors.push(`$plan.lanes[${index}]: issue ${lane.issue} has a lane while its blocker ${blocker} is not done`)
+      errors.push(`$plan.lanes[${index}]: issue ${lane.issue} has a lane while its prerequisite ${blocker} is not done`)
     }
   }
 

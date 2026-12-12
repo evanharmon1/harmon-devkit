@@ -4,7 +4,7 @@
 // harmon-devkit#1296).
 //
 // Usage:
-//   plan-revise.mjs ready --slate ID [--alone-at-risk trivial|low|medium|high|critical]
+//   plan-revise.mjs ready --slate ID
 //   plan-revise.mjs genesis --slate ID --session ID --owner-token TOKEN --input PLAN --reason TEXT
 //   plan-revise.mjs add-issue --slate ID --session ID --input ADDITION [--policy RESOLVED_JSON_FILE] --reason TEXT
 //   plan-revise.mjs replace-unprovisioned --slate ID --session ID --lane ID --run-id FRESH --policy FILE --reason TEXT
@@ -30,8 +30,8 @@
 // paths are computed. It requires a held reservation and never acquires a lock.
 // `ready` is read-only (no lock, no write): it prints the ready set as JSON,
 // computed by readySet() from the current revision and live GitHub issue
-// state (GET only); --alone-at-risk defaults to critical. Dispatch only an
-// issue it lists as ready.
+// state (GET only), direct landing only. Dispatch only an issue it lists as
+// ready; an entry naming a lane is provisioned, not added again.
 // Addition input: {issue, lane, repository_base?: {repo, base_sha}, overlaps?: [...], waves?: [...]}.
 // With --policy, derive the profile from resolved-policy JSON; otherwise the
 // addition must include the legacy profile: {lane, policy}.
@@ -73,7 +73,8 @@
 // decisions cover only named, touched provisioned lanes and are retained in reason.
 // Without that input the mechanical default refuses those collisions.
 // --reverified N records a read-only re-verification of a colliding live issue
-// whose planned lane has no run directory; it preserves its fence and candidates.
+// whose planned lane has no run directory, or, in a plan without waves, of a
+// waiting issue with no lane; it preserves its fence and candidates.
 // Handed-off issues are excluded from the live set below: their candidate
 // paths do not block a base move, and eligible waiting handoffs queue mechanically.
 // Everything that is orchestrator judgment is refused, naming what needs it,
@@ -97,7 +98,7 @@
 
 import { projectRecordBestEffort } from './stage-labels.mjs'
 import { execFileSync } from 'node:child_process'
-import { RISK_SCALE, validateResolvedPolicy } from './devflow-policy.mjs'
+import { validateResolvedPolicy } from './devflow-policy.mjs'
 import { pathMatches } from './lib/fence-match.mjs'
 export { pathMatches } from './lib/fence-match.mjs'
 import { createHash, randomBytes } from 'node:crypto'
@@ -691,17 +692,22 @@ export function reviseForBaseMove(previous, { newBase, done, changed, reverified
   for (const number of reverifiedSet) {
     const issue = live.find((item) => item.number === number)
     const lane = plan.lanes.find((item) => item.issue === number)
-    if (!issue || !lane) throw new Refusal(`--reverified #${number} is not a live issue with a planned lane`)
-    const runId = requireId('run-id', lane.run_id)
-    let provisioned = true
-    try { lstatSync(join(root, 'runs', runId)) } catch (error) {
-      if (error.code !== 'ENOENT') throw error
-      provisioned = false
+    // A plan without waves records a waiting issue with no lane; its
+    // re-verification covers its candidate files alone.
+    const waiting = plan.waves === undefined && issue !== undefined && lane === undefined
+    if (!issue || (!lane && !waiting)) throw new Refusal(`--reverified #${number} is not a live issue with a planned lane`)
+    if (lane) {
+      const runId = requireId('run-id', lane.run_id)
+      let provisioned = true
+      try { lstatSync(join(root, 'runs', runId)) } catch (error) {
+        if (error.code !== 'ENOENT') throw error
+        provisioned = false
+      }
+      if (provisioned) {
+        throw new Refusal(`--reverified #${number} names provisioned lane ${lane.lane} (run ${lane.run_id})`)
+      }
     }
-    if (provisioned) {
-      throw new Refusal(`--reverified #${number} names provisioned lane ${lane.lane} (run ${lane.run_id})`)
-    }
-    const patterns = [...fencePaths(lane), ...issue.candidate_files]
+    const patterns = [...(lane ? fencePaths(lane) : []), ...issue.candidate_files]
     for (const pattern of patterns) if (uninterpretable(pattern)) throw new Refusal(`pattern needs orchestrator judgment (not matched here): ${pattern}`)
     if (!changed.some((path) => patterns.some((pattern) => pathMatches(path, pattern)))) {
       throw new Refusal(`--reverified #${number} has no fence or candidate collision`)
@@ -890,47 +896,36 @@ function workingLanes(plan) {
   return [...plan.lanes, ...(plan.retained_lanes ?? []).filter((entry) => entry.state === 'working').map((entry) => entry.lane)]
 }
 
-// One Risk label, on the scale, or unknown. Two different Risk labels are
-// unknown, never the lower one.
-function labelRisk(labels) {
-  const values = [...new Set(labels.filter((label) => label.startsWith('risk:')).map((label) => label.slice(5)))]
-  return values.length === 1 && RISK_SCALE.includes(values[0]) ? values[0] : undefined
-}
-
 // readySet — the issues the orchestrator may dispatch now (orchestrate
-// § Ready set, specs/dev-flow-v3.md § Landing). Pure: `live` maps each live
-// plan issue's graph key to {state, labels, owner_type} read from GitHub, and
-// `provisioned(lane)` says whether a lane's run directory exists.
+// § Ready set). Direct landing only until batch provisioning lands: an issue
+// is ready when every prerequisite (a `blocked_by` issue or an overlap's
+// merge-dependency `before`) is `done` in the plan, and no live lane holds
+// its files. Pure: `live` maps each live plan issue's graph key to
+// {state, labels} read from GitHub, and `provisioned(lane)` says whether a
+// lane's run directory exists.
 //
-// A prerequisite (a `blocked_by` issue or an overlap's merge-dependency
-// `before`) is satisfied when it is `done` in the plan, or when the issue
-// lands through a batch and the prerequisite carries the live `batched` label
-// as a member of the batch the issue joins, or of a sealed batch while the
-// issue joins a filling one. An issue joins its own open batch, else its
-// repository's filling batch; with neither it lands through a direct PR. An
-// issue whose Risk is at or above `aloneAtRisk`, or unknown, lands alone. A
-// direct or alone landing needs every prerequisite done. A live lane is a
-// retained lane holding a Working slot, a provisioned lane, or any lane of a
-// plan without waves (it records a lane only at dispatch); an issue is not
-// ready while a live lane's effective fence may overlap its candidate files
-// or planned fence, unless the pair's recorded overlap is a `split`.
-export function readySet(wire, { live, aloneAtRisk = 'critical', provisioned = () => false }) {
-  if (!RISK_SCALE.includes(aloneAtRisk)) throw new UsageError(`--alone-at-risk must be one of ${RISK_SCALE.join(', ')}`)
+// A live lane is a retained lane holding a Working slot, a provisioned lane,
+// or any lane of a plan without waves (it records a lane only at dispatch). A
+// live lane's effective fence may not overlap the issue's candidate files or
+// planned fence, except on a path a recorded `split` overlap of the pair
+// covers. An issue that already has a planned, unprovisioned lane is listed
+// with that lane, which is provisioned rather than added again.
+export function readySet(wire, { live, provisioned = () => false }) {
   const plan = planGraph(wire)
   const verdict = new Map(plan.issues.map((issue) => [issue.number, issue.verdict]))
   const predecessors = new Map(plan.issues.map((issue) => [issue.number, new Set(issue.blocked_by ?? [])]))
   for (const overlap of plan.overlaps) predecessors.get(overlap.merge_dependency.after)?.add(overlap.merge_dependency.before)
-  const open = (plan.batches ?? []).filter((batch) => ['filling', 'sealed'].includes(batch.state)).map((batch) => ({
-    branch: batch.branch, state: batch.state, repo: itemRepository(plan, batch),
-    members: batch.issues.map((number) => issueKey(plan, number, batch.repo)),
-  }))
-  const batchOf = (key) => open.find((batch) => batch.members.includes(key))
   const waved = Array.isArray(plan.waves)
   const liveLanes = [
     ...plan.lanes.filter((lane) => !waved || provisioned(lane)),
     ...(plan.retained_lanes ?? []).filter((entry) => entry.state === 'working').map((entry) => entry.lane),
   ]
-  const result = { alone_at_risk: aloneAtRisk, ready: [], waiting: [], dispatched: [],
+  const glob = (pattern) => /[*?]/.test(pattern)
+  const splitCovers = (overlap, a, b) => overlap.paths.some((path) =>
+    (a === b && path === a) ||
+    (!glob(a) && pathMatches(a, path) && pathMatches(a, b)) ||
+    (!glob(b) && pathMatches(b, path) && pathMatches(b, a)))
+  const result = { ready: [], waiting: [], dispatched: [],
     live_lanes: liveLanes.map((lane) => ({ lane: lane.lane, issue: lane.issue })) }
   for (const issue of plan.issues.filter((entry) => ['valid', 'partial'].includes(entry.verdict))) {
     const key = issue.number
@@ -944,32 +939,23 @@ export function readySet(wire, { live, aloneAtRisk = 'critical', provisioned = (
     if (!state || !Array.isArray(state.labels)) throw new Refusal(`no live state for issue ${issue.url}`)
     const reasons = []
     if (state.state !== 'open') reasons.push('the issue is closed; recompute the plan')
-    for (const label of state.labels.filter((name) => name.toLowerCase() === 'human' || name.startsWith('claim:'))) {
-      reasons.push(`the issue carries ${label}`)
+    for (const label of state.labels) {
+      const name = label.toLowerCase()
+      if (['human', 'umbrella'].includes(name) || label.startsWith('claim:') ||
+          (name === 'stage:integration' && !own)) reasons.push(`the issue carries ${label}`)
     }
-    const joins = batchOf(key) ?? open.find((batch) => batch.repo === repo && batch.state === 'filling')
-    const risk = state.owner_type === 'User' ? labelRisk(state.labels) : undefined
-    const alone = risk === undefined || RISK_SCALE.indexOf(risk) >= RISK_SCALE.indexOf(aloneAtRisk)
-    const landing = !joins ? 'direct' : alone ? 'alone' : `batch ${joins.branch}`
     for (const prerequisite of predecessors.get(key)) {
-      if (verdict.get(prerequisite) === 'done') continue
-      if (joins && !alone) {
-        const holder = batchOf(prerequisite)
-        if (live[prerequisite]?.labels?.includes('batched') && holder &&
-            (holder === joins || (holder.state === 'sealed' && joins.state === 'filling'))) continue
-        reasons.push(`prerequisite ${prerequisite} is not batched in ${joins.branch} or a sealed batch ahead of it`)
-      } else {
-        reasons.push(`prerequisite ${prerequisite} is not on the default branch (${landing} landing)`)
-      }
+      if (verdict.get(prerequisite) !== 'done') reasons.push(`prerequisite ${prerequisite} is not merged to the default branch`)
     }
     const surface = [...issue.candidate_files, ...(own ? effectiveFence(own).map((entry) => entry.path) : [])]
     for (const lane of liveLanes.filter((entry) => entry.issue !== key && itemRepository(plan, entry) === repo)) {
-      if (plan.overlaps.some((overlap) => overlap.resolution === 'split' &&
-          [overlap.issue_a, overlap.issue_b].includes(key) && [overlap.issue_a, overlap.issue_b].includes(lane.issue))) continue
-      const held = surface.find((path) => effectiveFence(lane).some((entry) => mayOverlap(path, entry.path)))
+      const splits = plan.overlaps.filter((overlap) => overlap.resolution === 'split' &&
+        [overlap.issue_a, overlap.issue_b].includes(key) && [overlap.issue_a, overlap.issue_b].includes(lane.issue))
+      const held = surface.find((path) => effectiveFence(lane).some((entry) =>
+        mayOverlap(path, entry.path) && !splits.some((overlap) => splitCovers(overlap, path, entry.path))))
       if (held !== undefined) reasons.push(`live lane ${lane.lane} holds ${held}`)
     }
-    const entry = { issue: key, url: issue.url, landing, risk: risk ?? null }
+    const entry = { issue: key, url: issue.url, ...(own ? { lane: own.lane } : {}) }
     if (reasons.length) result.waiting.push({ ...entry, reasons })
     else result.ready.push(entry)
   }
@@ -985,9 +971,7 @@ function githubGet(endpoint) {
   }
 }
 
-// Read-only: no lock, no write. Reads each live issue's state and labels, and
-// each repository's owner type, because Risk is a label only on a user-owned
-// repository (on an organization it is an issue field, read as unknown here).
+// Read-only: no lock, no write. Reads each live issue's state and labels.
 function readyCommand(args) {
   const { root } = stateRoot()
   const slate = requireId('slate', args.slate)
@@ -995,26 +979,21 @@ function readyCommand(args) {
   if (!existsSync(canonical)) throw new Refusal(`no plan for slate ${slate}`)
   validateFile('plan', canonical, 'ready plan')
   const document = readJson(canonical, 'ready plan')
+  if (document.slate_id !== slate) throw new Refusal('plan slate_id does not match its directory')
   const last = document.revisions.at(-1)
   const plan = planGraph(last.plan)
-  const owners = new Map()
   const live = {}
   for (const issue of plan.issues.filter((entry) => entry.verdict !== 'done')) {
     const { repo, number } = issueCoordinates(issue)
-    if (!owners.has(repo.toLowerCase())) {
-      const type = githubGet(`repos/${repo}`)?.owner?.type
-      if (!['User', 'Organization'].includes(type)) throw new Refusal(`ready: unknown owner type for ${repo}`)
-      owners.set(repo.toLowerCase(), type)
-    }
     const raw = githubGet(`repos/${repo}/issues/${number}`)
     if (String(raw?.number) !== number || raw.html_url?.toLowerCase() !== issue.url.toLowerCase().replace(/\/$/, '') ||
         !['open', 'closed'].includes(raw.state) || !Array.isArray(raw.labels) || raw.labels.some((label) => typeof label?.name !== 'string')) {
       throw new Refusal(`ready: incomplete or mismatched issue data for ${issue.url}`)
     }
-    live[issue.number] = { state: raw.state, labels: raw.labels.map((label) => label.name), owner_type: owners.get(repo.toLowerCase()) }
+    live[issue.number] = { state: raw.state, labels: raw.labels.map((label) => label.name) }
   }
   const provisioned = (lane) => existsSync(join(root, 'runs', requireId('run-id', lane.run_id)))
-  const result = readySet(last.plan, { live, aloneAtRisk: args['alone-at-risk'], provisioned })
+  const result = readySet(last.plan, { live, provisioned })
   return JSON.stringify({ slate, plan_revision: last.seq, base_sha: last.plan.base_sha, ...result }, null, 2)
 }
 
@@ -1611,7 +1590,7 @@ function main(argv) {
   if (command === 'overlap' && rest.length === 1 && rest[0] === '--help') return 'plan-revise.mjs overlap --slate ID --session ID --owner-token TOKEN --lane-a ID --lane-b ID --path PATH... --resolution serialize|split --before N --after N --reason TEXT [--repo OWNER/REPO]'
   const usage = 'plan-revise.mjs ready|genesis|overlap|add-issue|expand|release|done|bind-pr|handoff|fix-request|reactivate|wave-release|queue-order|replace-unprovisioned|base-move|membership … (see the header)'
   if (!['ready', 'genesis', 'add-issue', 'overlap', 'expand', 'release', 'done', 'bind-pr', 'handoff', 'fix-request', 'reactivate', 'wave-release', 'queue-order', 'replace-unprovisioned', 'base-move', 'membership'].includes(command)) throw new UsageError(usage)
-  if (command === 'ready') return readyCommand(parseFlags(rest, new Set(['slate', 'alone-at-risk'])))
+  if (command === 'ready') return readyCommand(parseFlags(rest, new Set(['slate'])))
   if (command === 'membership') return membershipCommand(parseFlags(rest, new Set(['slate', 'session', 'owner-token']), new Set(['close', 'abandoned', 'dry-run'])))
   const allowed = command === 'base-move'
     ? ['repo', 'repo-root', 'slate', 'session', 'owner-token', 'new-base', 'input', 'reason', 'done', 'reverified', 'at', 'milestone', 'issues']

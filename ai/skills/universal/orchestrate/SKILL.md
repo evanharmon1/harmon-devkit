@@ -400,49 +400,41 @@ releases them.
 ### Ready set
 
 Dispatch only from the ready set.
-`dev-flow-support/assets/plan-revise.mjs ready --slate <slate-id> [--alone-at-risk <risk>]`
-is read-only: it takes no lock and writes nothing. It validates the current plan revision, reads each
-live issue's state and labels from GitHub (GET only), and prints JSON naming
-the `ready` issues with their landing, the `waiting` issues with every reason,
-the `dispatched` issues, and the live lanes it compared. A failed live read
-refuses (exit 1) rather than guessing. An issue is ready when it is open,
-carries no `human` or `claim:*` label, and:
+`dev-flow-support/assets/plan-revise.mjs ready --slate <slate-id>`
+is read-only: it takes no lock and writes nothing. It refuses a plan whose
+`slate_id` differs from `--slate`, validates the current plan revision, reads
+each live issue's state and labels from GitHub (GET only), and prints JSON
+naming the `ready` issues, the `waiting` issues with every reason, the
+`dispatched` issues, and the live lanes it compared. A failed live read refuses
+(exit 1) rather than guessing.
+
+The ready set lands directly, through one PR per issue into the default branch,
+until batch provisioning lands; batch landing is separate work. An issue is
+ready when it is open, carries no `human`, `umbrella` or `claim:*` label and no
+`stage:integration` label unless it has a lane in this plan, and:
 
 - **Prerequisites.** Every prerequisite (each `blocked_by` issue and each
   overlap merge dependency's `before`) is `done` in the plan, which means merged
-  to the default branch, or is batched ahead of it. Batched ahead means it
-  carries the live `batched` label and is a member of the open batch the issue
-  joins, or of a sealed batch while the issue joins a filling one. An issue
-  joins its own open batch, or else its repository's filling batch. With
-  neither, it lands through a direct PR. A handed-off prerequisite with an
-  unmerged PR is never enough.
-- **Landing alone.** Three kinds of issue need every prerequisite `done`: one
-  whose Risk is at or above `alone_at_risk`, one whose Risk is unknown, and one
-  landing through a direct PR. `--alone-at-risk` defaults to `critical`, the
-  spec's value, until the policy reader resolves `alone_at_risk`
-  (harmon-devkit#2266). Risk is the `risk:*` label on a user-owned repository.
-  On an organization repository Risk is an issue field the command does not
-  read, so the issue lands alone.
+  to the default branch. A handed-off prerequisite with an unmerged PR is never
+  enough.
 - **File surface.** No live lane's effective fence may overlap the issue's
-  candidate files or planned fence. The comparison is glob-aware, within one
-  repository, and a pair whose recorded overlap is a `split` does not block. A
-  live lane is a retained lane holding a Working slot, a provisioned lane (its
-  run directory exists), or any recorded lane of a plan that records lanes only
-  at dispatch.
+  candidate files or planned fence. The comparison is glob-aware and within one
+  repository. A recorded `split` overlap of the pair exempts only the paths it
+  covers. A live lane is a retained lane holding a Working slot, a provisioned
+  lane (its run directory exists), or any recorded lane of a plan that records
+  lanes only at dispatch.
 
-Until a plan has a batch, every issue lands through a direct PR, so an issue is
-ready only when every prerequisite is merged. Creating and sealing batches is
-separate work. Run `ready` after each step 7 recompute and immediately before
-each dispatch. Take ready issues in the operator's preference order
-(higher-impact first unless told otherwise), record each one's lane with
-`add-issue`, then provision it. The validator fails closed as well: in a plan
-that records lanes only at dispatch, a lane whose `blocked_by` prerequisite is
-not `done` is invalid, unless that prerequisite is in the lane's own open base
-batch or a sealed batch ahead of it. So no writer can publish it. A plan
-published before the ready set keeps its legacy ordering field valid and
-resumable. The field carries no dispatch meaning, the ready set governs that
-plan too, and `plan-revise.mjs`'s header documents the commands that maintain
-it.
+Run `ready` after each step 7 recompute and immediately before each dispatch.
+Take ready issues in the operator's preference order (higher-impact first
+unless told otherwise). A ready entry that names a `lane` already has a planned,
+unprovisioned lane: provision that lane with `assets/provision-lane.mjs`, and
+never add the issue again. Otherwise record its lane with `add-issue`, then
+provision it. The validator fails closed as well: in a plan that records lanes
+only at dispatch, a lane whose prerequisite is not `done` is invalid, so no
+writer can publish it. A plan published before the ready set keeps its legacy
+ordering field valid and resumable. The field carries no dispatch meaning, the
+ready set governs that plan too, and `plan-revise.mjs`'s header documents the
+commands that maintain it.
 
 Being ready establishes eligibility; dispatch must respect both Working lanes
 (`max_parallel_agents`) and all in-flight issues (`max_in_flight`, defaulting
