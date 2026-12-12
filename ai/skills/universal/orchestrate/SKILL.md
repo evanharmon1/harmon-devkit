@@ -415,13 +415,13 @@ label (`claim:*` or legacy `agent:*`, in any case), and no `stage:integration`
 label unless it has a lane in this plan, and:
 
 - **Prerequisites.** Every prerequisite (each `blocked_by` issue and each
-  overlap merge dependency's `before`) is `done` in the plan, which means merged
-  to the default branch. A handed-off prerequisite with an unmerged PR is never
-  enough.
+  overlap merge dependency's `before`) is `done` in the plan, which means
+  closed as completed (done). A handed-off prerequisite with an unmerged PR is
+  never enough.
 - **File surface.** No live lane's effective fence may overlap the issue's
   candidate files or planned fence. The comparison is glob-aware and within one
   repository. A recorded `split` overlap of the pair exempts only the paths it
-  covers. A live lane is a provisioned lane (its run directory exists) or a
+  covers. A live lane is a provisioned lane (its `run.json` exists) or a
   retained lane holding a Working slot; the writers already refuse an
   unresolved fence overlap between recorded lanes.
 - **Older plans with waves.** An issue in a wave that is not released waits

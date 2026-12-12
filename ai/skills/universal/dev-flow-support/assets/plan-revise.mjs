@@ -904,7 +904,7 @@ function workingLanes(plan) {
 // {state, labels} read from GitHub, and `provisioned(lane)` says whether a
 // lane's run directory exists.
 //
-// A live lane is a provisioned lane (its run directory exists) or a retained
+// A live lane is a provisioned lane (its run.json exists) or a retained
 // lane holding a Working slot. A live lane's effective fence may not overlap
 // the issue's candidate files or planned fence, except on a path a recorded
 // `split` overlap of the pair covers; the writers already refuse an
@@ -951,7 +951,7 @@ export function readySet(wire, { live, provisioned = () => false }) {
     const wave = waveOf.get(key)
     if (wave && wave.number !== 1 && wave.released !== true) reasons.push(`wave ${wave.number} not released`)
     for (const prerequisite of predecessors.get(key)) {
-      if (verdict.get(prerequisite) !== 'done') reasons.push(`prerequisite ${prerequisite} is not merged to the default branch`)
+      if (verdict.get(prerequisite) !== 'done') reasons.push(`prerequisite ${prerequisite} is not closed as completed (done)`)
     }
     const surface = [...issue.candidate_files, ...(own ? effectiveFence(own).map((entry) => entry.path) : [])]
     for (const lane of liveLanes.filter((entry) => entry.issue !== key && itemRepository(plan, entry) === repo)) {
@@ -998,7 +998,8 @@ function readyCommand(args) {
     }
     live[issue.number] = { state: raw.state, labels: raw.labels.map((label) => label.name) }
   }
-  const provisioned = (lane) => existsSync(join(root, 'runs', requireId('run-id', lane.run_id)))
+  // A lane is dispatched once its run record exists, as resume-slate.mjs reads it; a bare run directory is not.
+  const provisioned = (lane) => existsSync(join(root, 'runs', requireId('run-id', lane.run_id), 'run.json'))
   const result = readySet(last.plan, { live, provisioned })
   return JSON.stringify({ slate, plan_revision: last.seq, base_sha: last.plan.base_sha, ...result }, null, 2)
 }

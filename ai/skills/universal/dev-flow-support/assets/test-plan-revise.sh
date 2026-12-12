@@ -2860,10 +2860,10 @@ const split = (paths, before = 2, after = 1) => ({ issue_a: 1, issue_b: 2, paths
 const pair = (a, extra = {}) => plan({ issues: [issue(1, a), issue(2, { blocked_by: [1] })], ...extra })
 const rows = [
   // Prerequisites must be merged: handed off is not enough, and batches do not count.
-  ['handed-off prerequisite', pair({ verdict: 'handed-off', pr: 9 }), {}, {}, 2, false, 'prerequisite 1 is not merged'],
+  ['handed-off prerequisite', pair({ verdict: 'handed-off', pr: 9 }), {}, {}, 2, false, 'prerequisite 1 is not closed as completed'],
   ['merged prerequisite', pair({ verdict: 'done' }), {}, {}, 2, true, undefined],
   ['batched prerequisite still waits', pair({ verdict: 'handed-off', pr: 9 }, { batches: [batch('batch/one', 'filling', [1, 2])] }),
-    { 1: open(['batched']) }, {}, 2, false, 'prerequisite 1 is not merged'],
+    { 1: open(['batched']) }, {}, 2, false, 'prerequisite 1 is not closed as completed'],
   ['merge dependency is a prerequisite', plan({ issues: [issue(1, { verdict: 'handed-off', pr: 9 }), issue(2)],
     overlaps: [{ issue_a: 1, issue_b: 2, paths: ['x'], resolution: 'serialize', merge_dependency: { before: 1, after: 2 } }] }), {}, {}, 2, false, 'prerequisite 1'],
   // A live lane's effective fence, glob-aware, keeps an issue waiting.
@@ -2961,7 +2961,7 @@ chmod +x "$tmp/ready-bin/gh"
 before_ready="$(cat "$ready_dir/plan.json")"
 ready_out="$(cd "$ready_repo" && PATH="$tmp/ready-bin:$PATH" READY_GH_LOG="$tmp/ready-gh.log" node "$reviser" ready --slate ready-set)" ||
     fail "ready command failed: $ready_out"
-jq -e '(.waiting | map(.issue)) == [2] and (.waiting[0].reasons == ["prerequisite 1 is not merged to the default branch"])
+jq -e '(.waiting | map(.issue)) == [2] and (.waiting[0].reasons == ["prerequisite 1 is not closed as completed (done)"])
   and .ready == [{issue: 3, url: "https://github.com/example/repo/issues/3", lane: "lane-3"}] and .dispatched == [] and .plan_revision == 0' <<<"$ready_out" >/dev/null ||
     fail "ready command output wrong: $ready_out"
 [ "$(cat "$ready_dir/plan.json")" = "$before_ready" ] || fail "ready command changed the plan"
@@ -2969,6 +2969,19 @@ jq -e '(.waiting | map(.issue)) == [2] and (.waiting[0].reasons == ["prerequisit
 grep -Eqv -- '--method GET' "$tmp/ready-gh.log" && fail "ready command made a non-GET call: $(cat "$tmp/ready-gh.log")"
 expect_refused "ready refuses a failed live read" "GitHub read failed" \
     bash -c "cd '$ready_repo' && PATH='$tmp/ready-bin:$PATH' READY_GH_LOG='$tmp/ready-gh.log' READY_GH_FAIL=yes node '$reviser' ready --slate ready-set"
+# challenge-r3-codex-adversarial-8: a bare run directory is not dispatch; a run.json is.
+mkdir -p "$ready_repo/.git/dev-flow-v2/runs/run-3"
+ready_dir_only="$(cd "$ready_repo" && PATH="$tmp/ready-bin:$PATH" READY_GH_LOG="$tmp/ready-gh.log" node "$reviser" ready --slate ready-set)" ||
+    fail "ready failed with a bare run directory: $ready_dir_only"
+jq -e '(.ready | map(.lane)) == ["lane-3"] and .dispatched == []' <<<"$ready_dir_only" >/dev/null ||
+    fail "a bare run directory counted as dispatch: $ready_dir_only"
+printf '{}\n' >"$ready_repo/.git/dev-flow-v2/runs/run-3/run.json"
+ready_run_json="$(cd "$ready_repo" && PATH="$tmp/ready-bin:$PATH" READY_GH_LOG="$tmp/ready-gh.log" node "$reviser" ready --slate ready-set)" ||
+    fail "ready failed with a run.json: $ready_run_json"
+jq -e '.ready == [] and (.dispatched | map(.lane)) == ["lane-3"]' <<<"$ready_run_json" >/dev/null ||
+    fail "a run.json did not count as dispatch: $ready_run_json"
+rm -r "$ready_repo/.git/dev-flow-v2/runs/run-3"
+
 # challenge-r1-codex-adversarial-12: a plan filed under another slate is refused.
 mkdir -p "$ready_repo/.git/dev-flow-v2/slates/misplaced"
 cp "$ready_dir/plan.json" "$ready_repo/.git/dev-flow-v2/slates/misplaced/plan.json"
@@ -3026,7 +3039,7 @@ pass "base-move accepts a waiting issue's re-verification in a plan without wave
 ready_after="$(cd "$ready_repo" && PATH="$tmp/ready-bin:$PATH" READY_GH_LOG="$tmp/ready-gh.log" node "$reviser" ready --slate ready-set)" ||
     fail "ready failed after the overlap: $ready_after"
 jq -e '(.ready | map(.issue)) == [3] and (.waiting | map(.issue)) == [2, 4]
-  and (.waiting[] | select(.issue == 4) | .lane == "lane-4" and (.reasons | index("prerequisite 3 is not merged to the default branch")) != null)' <<<"$ready_after" >/dev/null ||
+  and (.waiting[] | select(.issue == 4) | .lane == "lane-4" and (.reasons | index("prerequisite 3 is not closed as completed (done)")) != null)' <<<"$ready_after" >/dev/null ||
     fail "ready after the overlap is wrong: $ready_after"
 pass "an overlap is recorded between unprovisioned lanes and ready holds the later lane"
 
