@@ -1036,7 +1036,7 @@ if node --input-type=module - "$support/devflow-policy.mjs" "$fixtures/policy.to
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
-const { readBranchPolicy, resolvePolicy, crossValidate, PolicyError } = await import(pathToFileURL(process.argv[2]));
+const { readBranchPolicy, resolvePolicy, validateResolvedPolicy, crossValidate, PolicyError } = await import(pathToFileURL(process.argv[2]));
 const base = readBranchPolicy(process.argv[3]);
 const registry = JSON.parse(readFileSync(process.argv[4], "utf8"));
 const floorBreak = (role) => (d) => {
@@ -1066,6 +1066,15 @@ const refused = [
         d.rounds.forensic.review = 0;
         d.rounds.forensic.min_rounds = 1;
     }, /\[rounds\.forensic\]: forensic rigor requires min_rounds >= 2 \(got 1\)/],
+    ["7 unselected profile enables a stage that has no finders", (d) => {
+        d.rounds.standard.review = 0;
+        d.stage.review.finders = [];
+    }, /\[rigor\.cursory\]: \[stage\.review\] has no finders configured but \[rounds\.cursory\]\.review is 1 \(> 0\)/],
+    ["2 an authored profile_tier on a role table does not lift the floor", (d) => {
+        delete d.rigor.standard.reviewer_tier;
+        d.role.reviewer.tier = "local";
+        d.role.reviewer.profile_tier = "apex";
+    }, /role "reviewer" tier "local" is below the implementer tier/],
 ];
 for (const [name, mutate, message, opts = {}] of refused) {
     const doc = structuredClone(base);
@@ -1109,7 +1118,15 @@ assert.doesNotThrow(() => resolvePolicy(zeroCapForensic));
 console.log("  ✓ control: a zero-cap forensic profile resolves at standard rigor");
 const runtime = resolvePolicy(base, { tierOverrides: { implementer: "apex" } });
 assert.ok(runtime.disclosures.some((d) => d.code === "role-tier-floor"));
-console.log("  ✓ controls: an absent ladder level resolves; a runtime override stays a disclosure");
+// The retained projection replays: the floor is checked on authored tiers.
+assert.doesNotThrow(() => validateResolvedPolicy(JSON.parse(JSON.stringify(runtime))));
+console.log("  ✓ controls: an absent ladder level resolves; a runtime override stays a disclosure and replays");
+const codexOff = structuredClone(base);
+for (const name of Object.keys(codexOff.rounds)) Object.assign(codexOff.rounds[name], { challenge: 0, review: 0, min_rounds: 0 });
+codexOff.stage.challenge.finders = [];
+codexOff.stage.review.finders = [];
+assert.doesNotThrow(() => resolvePolicy(codexOff));
+console.log("  ✓ control: every stage off with no finders resolves");
 JS
 then
     cat "$scratch/malformed.log"
@@ -1140,6 +1157,18 @@ if (!r.cross_validation.indeterminate.some((e) => e.startsWith("indeterminate: n
         err "a $shape --task-targets file did not resolve indeterminate (exit $targets_status): $(head -2 "$scratch/targets-$shape.err")"
     fi
 done
+# A --task-targets with no path is a usage error (exit 2), not an indeterminate.
+set +e
+node "$support/devflow-policy.mjs" resolve --policy "$fixtures/policy.toml" \
+    --registry "$fixtures/agent-registry.json" --task-targets --json \
+    >"$scratch/targets-valueless.out" 2>"$scratch/targets-valueless.err"
+targets_status=$?
+set -e
+if [ "$targets_status" -eq 2 ] && grep -Fq 'option --task-targets requires a file path' "$scratch/targets-valueless.err"; then
+    echo "  ✓ gap 8 a --task-targets with no path is a usage error"
+else
+    err "a valueless --task-targets did not exit 2 as a usage error (exit $targets_status): $(head -2 "$scratch/targets-valueless.err")"
+fi
 
 # harmon-devkit#2260: devkit's own schema-fixture corpus. It checks the schema
 # shapes (v3 tables, v2/v3 mixing, the v2 regression set) against

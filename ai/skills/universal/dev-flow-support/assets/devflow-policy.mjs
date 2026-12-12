@@ -950,8 +950,16 @@ function resolveConvergence(doc, levelName) {
   return { converged: overConverged, diverging: overDiverging, overridden: true };
 }
 
-function resolveRoles(doc, profile, levelName, tierOrder) {
+// validateResolvedPolicy replays a retained projection whose role tables carry
+// the effective tier (after operator, pin, label or derived inputs) beside the
+// authored `profile_tier`. The cross-role floor governs authored configuration
+// only, so on replay it reads `profile_tier`. A module-private key keeps an
+// authored [role.*].profile_tier from ever lifting the floor at load.
+const REPLAY_AUTHORED_TIERS = Symbol("replay-authored-tiers");
+
+function resolveRoles(doc, profile, levelName, tierOrder, { replay = false } = {}) {
   const result = {};
+  const floorTier = {};
   for (const role of ROLES) {
     const profileKey = `${role}_tier`;
     const roleTable = doc.role?.[role] || {};
@@ -973,6 +981,7 @@ function resolveRoles(doc, profile, levelName, tierOrder) {
     if (Array.isArray(tierOrder) && !tierOrder.includes(tier)) {
       throw new PolicyError(`role "${role}" tier "${tier}" is not in tier_order (${tierOrder.join(", ")})`);
     }
+    floorTier[role] = replay && fromProfile === undefined ? authoredTierOf(roleTable) : tier;
     result[role] = {
       tier,
       source: fromProfile !== undefined ? "rigor-profile" : "role-baseline",
@@ -987,11 +996,11 @@ function resolveRoles(doc, profile, levelName, tierOrder) {
   // configured tiers only; a runtime override that breaks the floor stays a
   // `role-tier-floor` disclosure in applyTierInputs.
   if (Array.isArray(tierOrder)) {
-    const implementerRank = tierOrder.indexOf(result.implementer.tier);
+    const implementerRank = tierOrder.indexOf(floorTier.implementer);
     for (const role of FLOOR_ROLES) {
-      if (tierOrder.indexOf(result[role].tier) < implementerRank) {
+      if (tierOrder.indexOf(floorTier[role]) < implementerRank) {
         throw new PolicyError(
-          `[rigor.${levelName}]: role "${role}" tier "${result[role].tier}" is below the implementer tier "${result.implementer.tier}"; ${FLOOR_ROLES.join(", ")} must each be at least as capable as the implementer`,
+          `[rigor.${levelName}]: role "${role}" tier "${floorTier[role]}" is below the implementer tier "${floorTier.implementer}"; ${FLOOR_ROLES.join(", ")} must each be at least as capable as the implementer`,
         );
       }
     }
@@ -1749,7 +1758,8 @@ function resolveV2Core(doc, opts = {}) {
   if (tierOrder.length !== BUILTIN_TIER_ORDER.length || tierOrder.some((v, i) => v !== BUILTIN_TIER_ORDER[i])) {
     throw new PolicyError(`policy's tier_order must be exactly [${BUILTIN_TIER_ORDER.join(", ")}] (weakest to strongest), got [${tierOrder.join(", ")}]`);
   }
-  const roles = resolveRoles(doc, profile, level, tierOrder);
+  const replay = opts[REPLAY_AUTHORED_TIERS] === true;
+  const roles = resolveRoles(doc, profile, level, tierOrder, { replay });
   const stages = resolveStages(doc);
   const strategy = resolveStrategy(doc, requestedStrategy);
 
@@ -1773,12 +1783,22 @@ function resolveV2Core(doc, opts = {}) {
   for (const other of order) {
     if (doc.rigor?.[other] === undefined) continue;
     const { profile: otherProfile } = resolveRigorLevel(doc, other);
-    resolveRounds(doc, otherProfile, other);
+    const otherRounds = resolveRounds(doc, otherProfile, other);
     resolveBreadth(doc, otherProfile, other);
     resolveSpend(doc, otherProfile);
     resolveConvergence(doc, other);
-    resolveRoles(doc, otherProfile, other, tierOrder);
+    resolveRoles(doc, otherProfile, other, tierOrder, { replay });
     checkTierEscalation(otherProfile, other);
+    // A dormant profile that enables a stage with no finders configured would
+    // pass until selected; crossValidate reports the selected profile's case.
+    if (other === level) continue;
+    for (const stage of [...CONFIDENCE_STAGES, "integration"]) {
+      if (otherRounds[stage] > 0 && stages[stage].finders.length === 0) {
+        throw new PolicyError(
+          `[rigor.${other}]: [stage.${stage}] has no finders configured but [rounds.${otherRounds.policy}].${stage} is ${otherRounds[stage]} (> 0)`,
+        );
+      }
+    }
   }
   const tierMatrix = resolveTierMatrix(doc, tierOrder);
   return {
@@ -2458,7 +2478,7 @@ export function validateResolvedPolicy(policy) {
       }
     }
   }
-  const checked = resolveV2WithSources(doc, checkedOptions);
+  const checked = resolveV2WithSources(doc, { ...checkedOptions, [REPLAY_AUTHORED_TIERS]: true });
   // Defaults in authored TOML must not silently repair an incomplete resolved
   // document: the retained execution fields must already be the full output.
   const fields = {
@@ -3494,6 +3514,9 @@ function main() {
     // usage error (exit 2) rather than a policy refusal (exit 1).
     if (cmd === "resolve") {
       tierInputsFromArgs(args);
+      // A legacy option with no value parses as `true`; for --task-targets that
+      // must be a usage error before any read, not an indeterminate result.
+      if (args["task-targets"] === true) throw new PolicyError("option --task-targets requires a file path");
     }
   } catch (err) {
     if (err instanceof PolicyError) {
