@@ -1182,6 +1182,63 @@ else
     err "merge-base resolve of a branch with no review finders (exit $mb_status): $(head -2 "$scratch/mb-nofinders.err")"
 fi
 
+# harmon-devkit#730: a registry whose top level, collection, or collection
+# entry is the wrong shape resolves indeterminate (exit 3, structured JSON),
+# never an uncaught TypeError. Each row: name | mutation of the fixture
+# registry `r` | expected exit | report field | entry the field must hold |
+# extra resolve arguments. The branch row puts the malformed registry on the
+# candidate side of a merge-base resolve, which reports it without gating.
+echo "==> malformed registry collections resolve indeterminate (harmon-devkit#730)"
+registry_rows=(
+    'families-object|r.families = {}|3|cross_validation|registry families is not an array|'
+    'harnesses-object|r.harnesses = {}|3|cross_validation|registry harnesses is not an array|'
+    'finders-object|r.finders = {}|3|cross_validation|registry finders is not an array|'
+    'families-scalar|r.families = "claude"|3|cross_validation|registry families is not an array|'
+    'families-null-entry|r.families.unshift(null)|3|cross_validation|registry families[0] is not an object|'
+    'harnesses-string-entry|r.harnesses.push("codex-cli")|3|cross_validation|is not an object|'
+    'finders-array-entry|r.finders.unshift([])|3|cross_validation|registry finders[0] is not an object|'
+    'top-level-array|r = []|3|cross_validation|the registry is not a JSON object|'
+    'added-finder|r.finders = {}|3|cross_validation|per-run finder additions could not be checked|--add-finder review:codex-adversarial'
+    'branch-registry|r.families = {}|0|branch_cross_validation|registry families is not an array|--merge-base-policy BASE_POLICY --merge-base-registry BASE_REGISTRY'
+    'absent-collection-control|delete r.families|any|cross_validation||'
+)
+for row in "${registry_rows[@]}"; do
+    IFS='|' read -r name mutation want_status field needle extra <<<"$row"
+    node -e '
+const fs = require("fs");
+const r = new Function("r", `${process.argv[2]}; return r;`)(JSON.parse(fs.readFileSync(process.argv[1], "utf8")));
+fs.writeFileSync(process.argv[3], JSON.stringify(r));
+' "$fixtures/agent-registry.json" "$mutation" "$scratch/registry-$name.json"
+    extra_args=()
+    for word in $extra; do
+        case "$word" in
+        BASE_POLICY) extra_args+=("$fixtures/policy.toml") ;;
+        BASE_REGISTRY) extra_args+=("$fixtures/agent-registry.json") ;;
+        *) extra_args+=("$word") ;;
+        esac
+    done
+    set +e
+    node "$support/devflow-policy.mjs" resolve --policy "$fixtures/policy.toml" \
+        --registry "$scratch/registry-$name.json" --task-targets "$fixtures/task-targets.json" \
+        ${extra_args[@]+"${extra_args[@]}"} --json \
+        >"$scratch/registry-$name.out" 2>"$scratch/registry-$name.err"
+    registry_status=$?
+    set -e
+    if { [ "$want_status" = any ] || [ "$registry_status" -eq "$want_status" ]; } && node -e '
+const fs = require("fs");
+const [out, errFile, field, needle] = process.argv.slice(1);
+if (/TypeError/.test(fs.readFileSync(errFile, "utf8"))) process.exit(1);
+const entries = JSON.parse(fs.readFileSync(out, "utf8"))[field].indeterminate;
+const shape = entries.filter((e) => / is not an (array|object)/.test(e));
+if (needle === "" ? shape.length > 0 : !entries.some((e) => e.includes(needle))) process.exit(1);
+if (entries.some((e) => e.includes("no registry was supplied"))) process.exit(1);
+' "$scratch/registry-$name.out" "$scratch/registry-$name.err" "$field" "$needle"; then
+        echo "  ✓ registry $name resolves as expected (exit $registry_status)"
+    else
+        err "registry $name (exit $registry_status, want $want_status): $(head -3 "$scratch/registry-$name.err")"
+    fi
+done
+
 # harmon-devkit#2260: devkit's own schema-fixture corpus. It checks the schema
 # shapes (v3 tables, v2/v3 mixing, the v2 regression set) against
 # .devflow.schema.json. No reader resolves these files, and the

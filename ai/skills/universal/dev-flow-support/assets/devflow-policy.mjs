@@ -1285,6 +1285,9 @@ function resolveStrategy(doc, requestedStrategy) {
  * passes `{ registryRequired: false }`, which the CLI does only when there is
  * no policy file and no registry was requested: the built-in fallback is then
  * the whole policy and there is nothing to cross-validate against.
+ * A registry of the wrong shape (registryShapeErrors) is reported the same
+ * way, as indeterminate entries naming what is malformed, and its
+ * registry-dependent checks are skipped rather than run against it.
  * `taskTargets` is a Set<string> of bare target names, or null.
  */
 // The tier a role's AUTHORED configuration resolves to, before any issue,
@@ -1342,6 +1345,31 @@ function hasExecutableTuple({
       );
     });
   });
+}
+
+const REGISTRY_COLLECTIONS = ["families", "harnesses", "finders"];
+
+// The registry shape every lookup below assumes: a JSON object whose
+// families/harnesses/finders, where present, are arrays of objects. A missing
+// collection stays an empty one. Anything else is reported indeterminate
+// (harmon-devkit#730): the registry cannot be checked against, and a lookup
+// over it would throw a TypeError or silently match nothing.
+export function registryShapeErrors(registryDoc) {
+  const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+  const unchecked = "finders/pools/families/harnesses could not be checked";
+  if (!isObject(registryDoc)) return [`indeterminate: the registry is not a JSON object — ${unchecked}`];
+  const errors = [];
+  for (const key of REGISTRY_COLLECTIONS) {
+    const collection = registryDoc[key];
+    if (collection === undefined) continue;
+    if (!Array.isArray(collection)) {
+      errors.push(`indeterminate: registry ${key} is not an array — ${unchecked}`);
+      continue;
+    }
+    const index = collection.findIndex((entry) => !isObject(entry));
+    if (index !== -1) errors.push(`indeterminate: registry ${key}[${index}] is not an object — ${unchecked}`);
+  }
+  return errors;
 }
 
 export function crossValidate(
@@ -1465,7 +1493,9 @@ export function crossValidate(
     }
   }
 
-  if (registryDoc) {
+  const registryShape = registryDoc ? registryShapeErrors(registryDoc) : [];
+  errors.push(...registryShape);
+  if (registryDoc && registryShape.length === 0) {
     const familySlugs = new Set((registryDoc.families || []).map((f) => f.slug));
     const familyBySlug = new Map((registryDoc.families || []).map((f) => [f.slug, f]));
     const harnessSlugs = new Set((registryDoc.harnesses || []).map((h) => h.slug));
@@ -1645,7 +1675,7 @@ export function crossValidate(
         );
       }
     }
-  } else if (registryRequired) {
+  } else if (!registryDoc && registryRequired) {
     errors.push("indeterminate: no registry was supplied — finders/pools/families/harnesses could not be checked");
   }
 
@@ -2310,7 +2340,8 @@ function applyTierInputs(resolved, opts = {}) {
  * escalated on failure where tier_escalation allows or stopped with a report.
  */
 export function tierAchievabilityWarnings(resolved, registryDoc) {
-  if (!registryDoc) return [];
+  // A malformed registry is already indeterminate in crossValidate.
+  if (!registryDoc || registryShapeErrors(registryDoc).length > 0) return [];
   const familyBySlug = new Map((registryDoc.families || []).map((f) => [f.slug, f]));
   const harnessBySlug = new Map((registryDoc.harnesses || []).map((h) => [h.slug, h]));
   const warnings = [];
@@ -2880,9 +2911,11 @@ export function applyFinderSelection(resolved, addRequests, selectRequests) {
 // permit the stage it was added to.
 export function validateSelectedFinders(resolved, registryDoc, disclosures) {
   const errors = [];
-  if (!registryDoc) {
+  if (!registryDoc || registryShapeErrors(registryDoc).length > 0) {
     if (disclosures.some((d) => d.requested.length > 0)) {
-      errors.push("indeterminate: no registry was supplied — per-run finder additions could not be checked");
+      errors.push(
+        `indeterminate: ${registryDoc ? "the registry is malformed" : "no registry was supplied"} — per-run finder additions could not be checked`,
+      );
     }
     return errors;
   }
