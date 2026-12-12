@@ -6766,6 +6766,9 @@ STUB
     # calls the short test window, so a live call delayed by host load keeps
     # the production window and is never killed.
     export PROMOTE_WOULD_HANG="$promote_fixture/would-hang" PROMOTE_BOUNDED_LOG="$promote_fixture/bounded"
+    # Calls that reach the gh stub without the timeout stub's marker went
+    # around run_gh; the bounded cases below require there are none.
+    export PROMOTE_UNWRAPPED_LOG="$promote_fixture/unwrapped"
     cat >"$PROMOTE_WOULD_HANG" <<'STUB'
 #!/usr/bin/env bash
 cross=false
@@ -6782,6 +6785,7 @@ STUB
     cat >"$promote_fixture/bin/gh" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
+[ -n "${PROMOTE_VIA_TIMEOUT:-}" ] || printf '%s\n' "$*" >>"$PROMOTE_UNWRAPPED_LOG"
 case "$1 $2" in
 'pr ready')
     printf '%s\n' "$*" >>"$PROMOTE_LOG" ;;
@@ -7128,6 +7132,8 @@ set -euo pipefail
 if [ "\${1:-}" = -k ]; then
     [ "\$1 \$2 \$3" = '-k 1 60' ] || exit 98
     shift 3
+    # Marks the wrapped child, so a gh call that bypassed run_gh is visible.
+    export PROMOTE_VIA_TIMEOUT=1
     if "\$PROMOTE_WOULD_HANG" "\${@:2}"; then
         printf 'hung %s\n' "\${*:2}" >>"\$PROMOTE_BOUNDED_LOG"
         exec "$real_timeout" -k 1 1 "\$@"
@@ -7144,7 +7150,12 @@ STUB
     bounded_case() {
         local label=$1 expected=$2 hung=$3 most=$4 hung_seen calls_seen
         : >"$PROMOTE_BOUNDED_LOG"
+        : >"$PROMOTE_UNWRAPPED_LOG"
         promotion_case "$label" "$expected"
+        # The wrapper-log counts only see wrapped calls; a retry made with a
+        # direct gh call must still fail here.
+        [ ! -s "$PROMOTE_UNWRAPPED_LOG" ] ||
+            fail "promote $label: gh called outside the timeout wrapper: $(cat "$PROMOTE_UNWRAPPED_LOG")"
         hung_seen="$(grep -c '^hung ' "$PROMOTE_BOUNDED_LOG" || true)"
         calls_seen="$(grep -c '' "$PROMOTE_BOUNDED_LOG" || true)"
         [ "$hung_seen" = "$hung" ] && [ "$calls_seen" -le "$most" ] ||
