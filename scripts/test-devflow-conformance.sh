@@ -1026,6 +1026,162 @@ else
     fi
 fi
 
+# harmon-devkit#734: malformed v2 input is refused, never silently accepted.
+# Each row mutates the corpus base policy (the blob-pinned file itself is
+# never edited) and names the gap it pins. Controls beside the table prove
+# the refusals are no wider than the gaps.
+echo "==> malformed v2 policy input is refused (harmon-devkit#734)"
+if node --input-type=module - "$support/devflow-policy.mjs" "$fixtures/policy.toml" \
+    "$fixtures/agent-registry.json" >"$scratch/malformed.log" 2>&1 <<'JS'
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+const { readBranchPolicy, resolvePolicy, validateResolvedPolicy, crossValidate, PolicyError } = await import(pathToFileURL(process.argv[2]));
+const base = readBranchPolicy(process.argv[3]);
+const registry = JSON.parse(readFileSync(process.argv[4], "utf8"));
+const floorBreak = (role) => (d) => {
+    for (const r of ["orchestrator", "implementer", "challenger", "reviewer"]) d.rigor.standard[`${r}_tier`] = "frontier";
+    d.rigor.standard[`${role}_tier`] = "standard";
+};
+const refused = [
+    ["1 absent default_strategy", (d) => { delete d.default_strategy; }, /policy has no default_strategy/],
+    ["2 orchestrator below implementer", floorBreak("orchestrator"), /role "orchestrator" tier "standard" is below the implementer tier "frontier"/],
+    ["2 challenger below implementer", floorBreak("challenger"), /role "challenger" tier "standard" is below the implementer tier "frontier"/],
+    ["2 reviewer below implementer", floorBreak("reviewer"), /role "reviewer" tier "standard" is below the implementer tier "frontier"/],
+    ["3 scalar families", (d) => { d.role.reviewer.families = "gpt"; }, /\[role\.reviewer\]\.families must be an array/],
+    ["3 scalar harnesses", (d) => { d.role.reviewer.harnesses = "codex-cli"; }, /\[role\.reviewer\]\.harnesses must be an array/],
+    ["4 scalar convergence override", (d) => { d.rigor.standard.convergence = "stricter"; }, /\[rigor\.standard\]\.convergence must be a table/],
+    ["5 composition sibling key", (d) => { d.convergence.converged.require_finder = "codex"; }, /accepts only "all", not require_finder/],
+    ["5 nested composition sibling key", (d) => {
+        d.convergence.diverging.any.push({ all: [{ predicate: "no_gating_findings" }], note: "x" });
+    }, /accepts only "all", not note/],
+    ["7 selected profile's own breadth is missing under a --breadth override", (d) => { d.rigor.standard.breadth = "missing"; },
+        /\[breadth\.missing\] is missing \(pointed to by \[rigor\.standard\]\)/, { breadth: "light" }],
+    ["forensic with a confidence stage enabled and min_rounds below 2", (d) => {
+        d.rounds.forensic.review = 0;
+        d.rounds.forensic.min_rounds = 1;
+    }, /\[rounds\.forensic\]: forensic rigor requires min_rounds >= 2 \(got 1\)/, { rigor: "forensic" }],
+    ["2 an authored profile_tier on a role table does not lift the floor", (d) => {
+        delete d.rigor.standard.reviewer_tier;
+        d.role.reviewer.tier = "local";
+        d.role.reviewer.profile_tier = "apex";
+    }, /role "reviewer" tier "local" is below the implementer tier/],
+];
+for (const [name, mutate, message, opts = {}] of refused) {
+    const doc = structuredClone(base);
+    mutate(doc);
+    assert.throws(() => resolvePolicy(doc, opts), (e) => e instanceof PolicyError && message.test(e.message), name);
+    console.log(`  ✓ gap ${name} is refused`);
+}
+
+// Gap 6: a stage pool harness must be registered for that stage's role.
+const poolErrors = (pool, reg = registry) => {
+    const doc = structuredClone(base);
+    doc.stage.review.pool = pool;
+    return crossValidate(resolvePolicy(doc), reg, null, {}).filter((e) => e.includes(".pool"));
+};
+assert.deepEqual(poolErrors(["copilot-cli"]), [
+    '[stage.review].pool includes "copilot-cli", whose registry entry permits only role(s) implementer, not reviewer',
+]);
+console.log("  ✓ gap 6 a pool harness without the stage's role is refused");
+const scalarRoles = structuredClone(registry);
+scalarRoles.harnesses.find((h) => h.slug === "copilot-cli").roles = "implementer";
+assert.deepEqual(poolErrors(["copilot-cli"], scalarRoles), [
+    '[stage.review].pool includes "copilot-cli", whose registry roles field is not an array',
+]);
+console.log("  ✓ gap 6 a pool harness whose roles field is not an array is refused");
+// codex-cli is in [role.reviewer].harnesses, so it is otherwise eligible.
+assert.deepEqual(poolErrors(["codex-cli"]), []);
+const rolesless = structuredClone(registry);
+delete rolesless.harnesses.find((h) => h.slug === "codex-cli").roles;
+assert.deepEqual(poolErrors(["codex-cli"], rolesless), []);
+console.log("  ✓ gap 6 control: a fit harness, or one with no roles field, is accepted");
+
+// Controls: the refusals are no wider than the gaps.
+// harmon-init renders this [rounds.forensic] when use_codex_review is false:
+// with every reviewed stage off, the forensic two-round minimum does not apply.
+const zeroCapForensic = structuredClone(base);
+Object.assign(zeroCapForensic.rounds.forensic, { challenge: 0, review: 0, integration: 0, min_rounds: 0 });
+assert.doesNotThrow(() => resolvePolicy(zeroCapForensic, { rigor: "forensic" }));
+// Integration still enabled: the forensic floor applies.
+const integrationOnlyForensic = structuredClone(base);
+Object.assign(integrationOnlyForensic.rounds.forensic, { challenge: 0, review: 0, integration: 8, min_rounds: 0 });
+assert.throws(() => resolvePolicy(integrationOnlyForensic, { rigor: "forensic" }),
+    /\[rounds\.forensic\]: forensic rigor requires min_rounds >= 2 \(got 0\)/);
+console.log("  ✓ forensic: the two-round floor is waived only with every reviewed stage off");
+const runtime = resolvePolicy(base, { tierOverrides: { implementer: "apex" } });
+assert.ok(runtime.disclosures.some((d) => d.code === "role-tier-floor"));
+// The retained projection replays: the floor is checked on authored tiers.
+assert.doesNotThrow(() => validateResolvedPolicy(JSON.parse(JSON.stringify(runtime))));
+console.log("  ✓ control: a runtime override stays a disclosure and replays");
+JS
+then
+    cat "$scratch/malformed.log"
+else
+    err "malformed-input refusals failed; output:"
+    sed 's/^/    /' "$scratch/malformed.log" >&2
+fi
+
+# Gap 8: a malformed --task-targets file is the same indeterminate result as
+# a failed --taskfile-dir (exit 3, structured JSON), never an exception.
+printf '[' >"$scratch/targets-truncated.json"
+printf '{"not":"an array"}' >"$scratch/targets-object.json"
+printf '[1]' >"$scratch/targets-numbers.json"
+for shape in truncated object numbers; do
+    set +e
+    node "$support/devflow-policy.mjs" resolve --policy "$fixtures/policy.toml" \
+        --registry "$fixtures/agent-registry.json" \
+        --task-targets "$scratch/targets-$shape.json" --json \
+        >"$scratch/targets-$shape.out" 2>"$scratch/targets-$shape.err"
+    targets_status=$?
+    set -e
+    if [ "$targets_status" -eq 3 ] && node -e '
+const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+if (!r.cross_validation.indeterminate.some((e) => e.startsWith("indeterminate: no Taskfile target list"))) process.exit(1);
+' "$scratch/targets-$shape.out"; then
+        echo "  ✓ gap 8 a $shape --task-targets file resolves indeterminate"
+    else
+        err "a $shape --task-targets file did not resolve indeterminate (exit $targets_status): $(head -2 "$scratch/targets-$shape.err")"
+    fi
+done
+# A --task-targets with no path, or an empty one, is a usage error (exit 2).
+for shape in valueless empty; do
+    if [ "$shape" = valueless ]; then path_arg=(); else path_arg=(""); fi
+    set +e
+    node "$support/devflow-policy.mjs" resolve --policy "$fixtures/policy.toml" \
+        --registry "$fixtures/agent-registry.json" --task-targets ${path_arg[@]+"${path_arg[@]}"} --json \
+        >"$scratch/targets-$shape.out" 2>"$scratch/targets-$shape.err"
+    targets_status=$?
+    set -e
+    if [ "$targets_status" -eq 2 ] && grep -Fq 'option --task-targets requires a file path' "$scratch/targets-$shape.err"; then
+        echo "  ✓ gap 8 a --task-targets with an $shape path is a usage error"
+    else
+        err "an $shape --task-targets did not exit 2 as a usage error (exit $targets_status): $(head -2 "$scratch/targets-$shape.err")"
+    fi
+done
+
+# A branch whose only difference is an empty [stage.review].finders still
+# resolves under the merge-base policy (exit 0); the gap is reported in
+# branch_cross_validation, not raised while reading the candidate.
+sed 's/^finders = \["codex-verification"\]$/finders = []/' "$fixtures/policy.toml" >"$scratch/branch-nofinders.toml"
+printf '%s\n' '["check","verify","security","security:secrets","challenge:codex","review:codex"]' >"$scratch/targets-mb.json"
+set +e
+node "$support/devflow-policy.mjs" resolve --policy "$scratch/branch-nofinders.toml" \
+    --merge-base-policy "$fixtures/policy.toml" --registry "$fixtures/agent-registry.json" \
+    --merge-base-registry "$fixtures/agent-registry.json" --task-targets "$scratch/targets-mb.json" --json \
+    >"$scratch/mb-nofinders.out" 2>"$scratch/mb-nofinders.err"
+mb_status=$?
+set -e
+if [ "$mb_status" -eq 0 ] && node -e '
+const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+if (r.source !== "merge-base") process.exit(1);
+if (!r.branch_cross_validation.errors.includes("[stage.review] has no finders configured but [rounds.standard].review is 3 (> 0)")) process.exit(1);
+' "$scratch/mb-nofinders.out"; then
+    echo "  ✓ a branch-only empty review finder list resolves under the merge base and is reported"
+else
+    err "merge-base resolve of a branch with no review finders (exit $mb_status): $(head -2 "$scratch/mb-nofinders.err")"
+fi
+
 # harmon-devkit#2260: devkit's own schema-fixture corpus. It checks the schema
 # shapes (v3 tables, v2/v3 mixing, the v2 regression set) against
 # .devflow.schema.json. No reader resolves these files, and the

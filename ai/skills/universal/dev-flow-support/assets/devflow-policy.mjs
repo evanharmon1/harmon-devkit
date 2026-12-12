@@ -546,7 +546,13 @@ function resolveRounds(doc, profile, levelName) {
   // stage" — review round 3, confirmed: forensic accepted min_rounds 0 or
   // 1 like any other level, letting its first empty round exit through the
   // shortcut the ladder's strongest level is specifically meant to forbid.
-  if (levelName === "forensic" && rounds.min_rounds < 2) {
+  // The floor is waived only when every reviewed stage is off: a cap of 0
+  // never opens a stage (AGENTS.md "Loop cap and exit"), and harmon-init
+  // renders challenge = review = integration = min_rounds = 0 here when Codex
+  // review is off, so an unconditional floor would refuse selecting forensic
+  // rigor in such a repository (harmon-devkit#734, #2055).
+  const reviewedStageOn = rounds.challenge > 0 || rounds.review > 0 || rounds.integration > 0;
+  if (levelName === "forensic" && reviewedStageOn && rounds.min_rounds < 2) {
     throw new PolicyError(`[rounds.${policyName}]: forensic rigor requires min_rounds >= 2 (got ${rounds.min_rounds})`);
   }
   // harmon-init#1326. `integration` bounds cycles that review something new. A
@@ -762,6 +768,14 @@ function validatePredicateExpr(expr, errorPath) {
   const kinds = Object.keys(expr).filter((k) => k === "all" || k === "any");
   if (kinds.length !== 1) throw new PolicyError(`${errorPath} must have exactly one of "all"/"any"`);
   const kind = kinds[0];
+  // A composition node is closed exactly like a leaf (PREDICATE_ALLOWED_KEYS):
+  // a sibling key such as `require_finder` beside `all` would otherwise be
+  // silently ignored and read as a condition it never enforces
+  // (harmon-devkit#734 gap 5).
+  const siblingKeys = Object.keys(expr).filter((k) => k !== kind);
+  if (siblingKeys.length > 0) {
+    throw new PolicyError(`${errorPath}: a composition node accepts only "${kind}", not ${siblingKeys.join(", ")}`);
+  }
   const list = expr[kind];
   if (!Array.isArray(list) || list.length === 0) throw new PolicyError(`${errorPath}.${kind} must be a non-empty array`);
   // A predicate name appearing twice in one composition list is rejected
@@ -915,8 +929,14 @@ function resolveConvergence(doc, levelName) {
   const baseDiverging = validatePredicateExpr(base.diverging, "[convergence].diverging");
 
   const overrideTable = doc.rigor?.[levelName]?.convergence;
-  if (!overrideTable) {
+  if (overrideTable === undefined) {
     return { converged: baseConverged, diverging: baseDiverging, overridden: false };
+  }
+  // Present but not a table (e.g. `convergence = "stricter"`) exposes no
+  // converged/diverging and would otherwise report `overridden: true` while
+  // overriding nothing (harmon-devkit#734 gap 4).
+  if (overrideTable === null || typeof overrideTable !== "object" || Array.isArray(overrideTable)) {
+    throw new PolicyError(`[rigor.${levelName}].convergence must be a table, got ${JSON.stringify(overrideTable)}`);
   }
   const overConverged = overrideTable.converged
     ? validatePredicateExpr(overrideTable.converged, `[rigor.${levelName}.convergence].converged`)
@@ -931,8 +951,16 @@ function resolveConvergence(doc, levelName) {
   return { converged: overConverged, diverging: overDiverging, overridden: true };
 }
 
-function resolveRoles(doc, profile, levelName, tierOrder) {
+// validateResolvedPolicy replays a retained projection whose role tables carry
+// the effective tier (after operator, pin, label or derived inputs) beside the
+// authored `profile_tier`. The cross-role floor governs authored configuration
+// only, so on replay it reads `profile_tier`. A module-private key keeps an
+// authored [role.*].profile_tier from ever lifting the floor at load.
+const REPLAY_AUTHORED_TIERS = Symbol("replay-authored-tiers");
+
+function resolveRoles(doc, profile, levelName, tierOrder, { replay = false } = {}) {
   const result = {};
+  const floorTier = {};
   for (const role of ROLES) {
     const profileKey = `${role}_tier`;
     const roleTable = doc.role?.[role] || {};
@@ -954,12 +982,29 @@ function resolveRoles(doc, profile, levelName, tierOrder) {
     if (Array.isArray(tierOrder) && !tierOrder.includes(tier)) {
       throw new PolicyError(`role "${role}" tier "${tier}" is not in tier_order (${tierOrder.join(", ")})`);
     }
+    floorTier[role] = replay && fromProfile === undefined ? authoredTierOf(roleTable) : tier;
     result[role] = {
       tier,
       source: fromProfile !== undefined ? "rigor-profile" : "role-baseline",
-      families: Array.isArray(roleTable.families) ? roleTable.families : [],
-      harnesses: Array.isArray(roleTable.harnesses) ? roleTable.harnesses : [],
+      // A present scalar (`harnesses = "codex-cli"`) is rejected, never
+      // widened to [] — no restriction at all (harmon-devkit#734 gap 3).
+      families: resolveStageArray(roleTable.families, `[role.${role}].families`, []),
+      harnesses: resolveStageArray(roleTable.harnesses, `[role.${role}].harnesses`, []),
     };
+  }
+  // specs/dev-flow-v2.md: "Orchestrator, challenger, and reviewer are each at
+  // least as capable as implementer" (harmon-devkit#734 gap 2). This checks the
+  // configured tiers only; a runtime override that breaks the floor stays a
+  // `role-tier-floor` disclosure in applyTierInputs.
+  if (Array.isArray(tierOrder)) {
+    const implementerRank = tierOrder.indexOf(floorTier.implementer);
+    for (const role of FLOOR_ROLES) {
+      if (tierOrder.indexOf(floorTier[role]) < implementerRank) {
+        throw new PolicyError(
+          `[rigor.${levelName}]: role "${role}" tier "${floorTier[role]}" is below the implementer tier "${floorTier.implementer}"; ${FLOOR_ROLES.join(", ")} must each be at least as capable as the implementer`,
+        );
+      }
+    }
   }
   return result;
 }
@@ -1552,6 +1597,18 @@ export function crossValidate(
         for (const slug of s.pool) {
           if (!harnessSlugs.has(slug)) {
             errors.push(`[stage.${stage}].pool references unknown harness "${slug}"`);
+            continue;
+          }
+          // Role fitness, as for [role.*].harnesses above. Only an ABSENT
+          // roles field (a registry predating it) stays unrestricted; a
+          // present non-array is malformed (harmon-devkit#734 gap 6).
+          const harness = harnessBySlug.get(slug);
+          const role = STAGE_ROLES[stage];
+          if (harness.roles === undefined) continue;
+          if (!Array.isArray(harness.roles)) {
+            errors.push(`[stage.${stage}].pool includes "${slug}", whose registry roles field is not an array`);
+          } else if (!harness.roles.includes(role)) {
+            errors.push(`[stage.${stage}].pool includes "${slug}", whose registry entry permits only role(s) ${harness.roles.join(", ")}, not ${role}`);
           }
         }
       }
@@ -1702,7 +1759,8 @@ function resolveV2Core(doc, opts = {}) {
   if (tierOrder.length !== BUILTIN_TIER_ORDER.length || tierOrder.some((v, i) => v !== BUILTIN_TIER_ORDER[i])) {
     throw new PolicyError(`policy's tier_order must be exactly [${BUILTIN_TIER_ORDER.join(", ")}] (weakest to strongest), got [${tierOrder.join(", ")}]`);
   }
-  const roles = resolveRoles(doc, profile, level, tierOrder);
+  const replay = opts[REPLAY_AUTHORED_TIERS] === true;
+  const roles = resolveRoles(doc, profile, level, tierOrder, { replay });
   const stages = resolveStages(doc);
   const strategy = resolveStrategy(doc, requestedStrategy);
 
@@ -1716,9 +1774,11 @@ function resolveV2Core(doc, opts = {}) {
   // mechanical ripple to every fixture relying on the absent-defaults-
   // false convention); rejecting only a present non-boolean carries no
   // such ripple, since an omitted field is untouched by this check.
-  if (Object.hasOwn(profile, "tier_escalation") && typeof profile.tier_escalation !== "boolean") {
-    throw new PolicyError(`[rigor.${level}].tier_escalation must be a boolean, got ${JSON.stringify(profile.tier_escalation)}`);
-  }
+  checkTierEscalation(profile, level);
+  // A --breadth or run-profile override replaced the selected profile's
+  // authored breadth pointer above; validate that pointer too, so the
+  // override cannot mask a broken one (harmon-devkit#734).
+  if (requestedBreadth !== undefined) resolveBreadth(doc, profile, level);
   const tierMatrix = resolveTierMatrix(doc, tierOrder);
   return {
     source: "operating",
@@ -1742,6 +1802,12 @@ function resolveV2Core(doc, opts = {}) {
       },
     } : {}),
   };
+}
+
+function checkTierEscalation(profile, level) {
+  if (Object.hasOwn(profile, "tier_escalation") && typeof profile.tier_escalation !== "boolean") {
+    throw new PolicyError(`[rigor.${level}].tier_escalation must be a boolean, got ${JSON.stringify(profile.tier_escalation)}`);
+  }
 }
 
 // A TOML table with exactly `keys` — no more, no fewer. [tier.matrix] is a
@@ -2391,7 +2457,7 @@ export function validateResolvedPolicy(policy) {
       }
     }
   }
-  const checked = resolveV2WithSources(doc, checkedOptions);
+  const checked = resolveV2WithSources(doc, { ...checkedOptions, [REPLAY_AUTHORED_TIERS]: true });
   // Defaults in authored TOML must not silently repair an incomplete resolved
   // document: the retained execution fields must already be the full output.
   const fields = {
@@ -2516,8 +2582,16 @@ function resolveMergeBase(opts) {
 // gate-slug checking is indeterminate rather than silently cwd-scoped.
 function readTaskTargets(explicitFile, taskfileDir) {
   if (explicitFile) {
-    const list = JSON.parse(readFileSync(explicitFile, "utf8"));
-    return new Set(list);
+    // A truncated or wrong-shaped file resolves indeterminate, exactly like a
+    // failed --taskfile-dir below, never an uncaught exception
+    // (harmon-devkit#734 gap 8).
+    try {
+      const list = JSON.parse(readFileSync(explicitFile, "utf8"));
+      if (!Array.isArray(list) || list.some((name) => typeof name !== "string")) return null;
+      return new Set(list);
+    } catch {
+      return null;
+    }
   }
   if (taskfileDir) {
     try {
@@ -3419,6 +3493,12 @@ function main() {
     // usage error (exit 2) rather than a policy refusal (exit 1).
     if (cmd === "resolve") {
       tierInputsFromArgs(args);
+      // A legacy option with no value parses as `true`; for --task-targets that,
+      // and an explicit empty path, must be a usage error before any read, not
+      // an indeterminate result or a silent fall-back to --taskfile-dir.
+      if (args["task-targets"] === true || args["task-targets"] === "") {
+        throw new PolicyError("option --task-targets requires a file path");
+      }
     }
   } catch (err) {
     if (err instanceof PolicyError) {
