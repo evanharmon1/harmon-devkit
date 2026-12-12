@@ -78,7 +78,7 @@ export function buildBriefValues({ plan, lane, facts, nonce, at, generation, act
         return `\`${path}\` (${lane.lane}: ${notes[lane.lane]}; ${other.lane}: ${notes[other.lane]})`
       }).join(', ')} — resolution ${overlap.resolution}; #${overlap.merge_dependency.before} merges before #${overlap.merge_dependency.after}`
       : 'has a disjoint effective fence'
-    return `lane \`${other.lane}\` (${itemRepository(plan, other) ?? ''}#${other.issue}, branch \`${other.branch}\`, wave ${other.wave}) ${detail}.`
+    return `lane \`${other.lane}\` (${itemRepository(plan, other) ?? ''}#${other.issue}, branch \`${other.branch}\`) ${detail}.`
   })
   const report = `${runDir}/lane-report-${nonce}.md`
   const fence = effectiveFence(lane).map((entry) => {

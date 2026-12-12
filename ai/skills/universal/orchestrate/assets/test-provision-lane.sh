@@ -128,7 +128,7 @@ function snapshot(root) {
   return entries
 }
 let serial = 0
-function fixture(maxInFlight, parallel = 4, conductor, extraFence = [], originalFence, issueOneUrl) {
+function fixture(maxInFlight, parallel = 4, conductor, extraFence = [], originalFence, issueOneUrl, waveless = false) {
   const selectedPolicy = structuredClone(policy)
   selectedPolicy.breadth.max_parallel_agents = parallel
   if (maxInFlight !== undefined) selectedPolicy.breadth.max_in_flight = maxInFlight
@@ -147,14 +147,14 @@ function fixture(maxInFlight, parallel = 4, conductor, extraFence = [], original
   git(repo, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main')
   const root = join(repo, '.git/dev-flow-v2')
   const token = node(repo, writer, ['lock', 'acquire', '--slate', 's', '--session', 'owner', '--issues', '1'])
-  const lane = { lane: 'l1', issue: 1, wave: 1, branch: 'lane-one', run_id: 'run-one',
+  const lane = { lane: 'l1', issue: 1, ...(waveless ? {} : { wave: 1 }), branch: 'lane-one', run_id: 'run-one',
     fence: originalFence ?? [{ path: 'src/one', note: 'owned section' }, ...extraFence], expansions: [] }
   const plan = {
     ...(conductor ? { repo: conductor } : {}), base_sha: base, policy: selectedPolicy,
     lane_profiles: [{ lane: 'l1', policy: { ...selectedPolicy, caps: { ...selectedPolicy.caps, wall_clock_min: 90 } } }],
     dispatcher: { kind: 'interactive', parallel_cap: parallel, foreman_max_parallel: null },
     issues: [{ number: 1, title: 'Support {{branch}} and `quotes`', url: issueOneUrl ?? (conductor ? `https://github.com/${conductor}/issues/1` : 'https://example.test/issues/1'), verdict: 'valid', candidate_files: ['src/one'], blocked_by: [] }],
-    overlaps: [], waves: [{ number: 1, issues: [1] }], lanes: [lane],
+    overlaps: [], ...(waveless ? {} : { waves: [{ number: 1, issues: [1] }] }), lanes: [lane],
   }
   const facts = {
     worktree_path: repo, harness: 'codex-cli', harness_text: 'Codex CLI', effort: 'high',
@@ -1464,6 +1464,26 @@ const addedBrief = readFileSync(result.brief_path, 'utf8')
 assert.ok(addedBrief.includes('lane `l1`'))
 assert.ok(!JSON.parse(addedBrief.match(/```json\n([^\n]+)\n```/)[1]).live_lane_overlaps.some((line) => line.includes('lane `l2`')))
 console.log('PASS: nonempty slate, widen → fixture plan revision → added-lane provision → intervention')
+
+// A plan without waves (harmon-devkit#2273) provisions and briefs a lane with
+// no wave number anywhere, and its live-lane tuple still validates.
+{
+  const waveless = fixture(undefined, 4, undefined, [], undefined, undefined, true)
+  node(waveless.repo, command, waveless.args())
+  node(waveless.repo, writer, ['lock', 'acquire', '--slate', 's', '--session', 'owner', '--owner-token', waveless.token, '--issues', '1,2'])
+  waveless.plan.issues.push({ number: 2, title: 'ready issue', url: 'https://example.test/issues/2', verdict: 'valid', candidate_files: ['src/two'], blocked_by: [] })
+  waveless.plan.lanes.push({ lane: 'l2', issue: 2, branch: 'lane-two', run_id: 'run-two', fence: ['src/two'], expansions: [] })
+  waveless.plan.lane_profiles.push({ lane: 'l2', policy })
+  waveless.publish()
+  git(waveless.repo, 'switch', '-q', '-c', 'lane-two')
+  waveless.facts.claim_handoff.branch = 'lane-two'; waveless.saveFacts()
+  const provisioned = JSON.parse(node(waveless.repo, command, waveless.args('l2')))
+  const brief = readFileSync(provisioned.brief_path, 'utf8')
+  assert.deepEqual(JSON.parse(brief.match(/```json\n([^\n]+)\n```/)[1]).live_lane_overlaps,
+    ['lane `l1` (#1, branch `lane-one`) has a disjoint effective fence.'])
+  assert.ok(!/\bwave\b/i.test(brief), 'a wave-less lane brief names no wave')
+  console.log('PASS: a plan without waves provisions a lane whose brief names no wave')
+}
 
 function withOther(fence, expansion, recorded = false) {
   const overlap = fixture()

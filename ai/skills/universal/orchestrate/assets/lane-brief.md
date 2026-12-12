@@ -81,16 +81,16 @@ check and attributed re-brief must precede the edit.
 Live lanes and overlaps (shared files must name disjoint sections and their
 branch-update dependency): {{live-lane-overlaps}}
 
-## Wave release and dispatch ceilings
+## Ready set and dispatch ceilings
 
-A preference-ordered next wave releases after every issue of earlier waves is
-`done` or `handed-off` with a bound PR following the live handoff check
-(`parked` or `merge-ready`). A `blocked_by` or overlap merge prerequisite still
-requires `done` after merge. The orchestrator records the release and reason
-with `plan-revise.mjs wave-release`; a lane never releases its own wave.
+The orchestrator dispatches only issues that `plan-revise.mjs ready` lists as
+ready: every `blocked_by` or overlap merge prerequisite is `done` (any closed
+issue counts as done), and no live lane holds the issue's files. A handed-off
+prerequisite with an unmerged PR is not enough. A lane never computes or widens
+its own ready set.
 Dispatch must keep Working lanes within `max_parallel_agents` and issues with
 `claim:*` or an open delivery PR within `max_in_flight` **{{max-in-flight}}**,
-counting each issue once, including parked and promoted PRs. Release is
+counting each issue once, including parked and promoted PRs. Being ready is
 eligibility, not a slot reservation. `lane-init` admits a slate lane once against
 both ceilings and records the admission on the run; monitor `activate` refuses
 an unadmitted run.

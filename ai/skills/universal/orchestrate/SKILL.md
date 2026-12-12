@@ -143,8 +143,8 @@ harmon-init#1475. Disclose it; never guess a Tier.
 Multi-repository slates record the conductor origin as `plan.repo`. Each issue,
 lane, overlap and merge-queue binding may carry `repo` (`owner/name`); omission
 means the conductor. Identity is `(repo, number)`, never the number alone.
-Foreign wave members and queue-order selectors use `owner/repo#N`; legacy
-integer members remain conductor-local. `blocked_by` numbers and overlap merge
+Foreign queue-order selectors use `owner/repo#N`; integer selectors remain
+conductor-local. `blocked_by` numbers and overlap merge
 edges are local to their issue/overlap repository; cross-repository edges are
 not supported. Independent repositories may own the same file path.
 
@@ -211,20 +211,20 @@ work from lanes; step 2 still owes live verification and dependency filtering.
 Build and publish the plan in this order:
 
 1. **Graph.** When `.foreman.toml` exists and the slate is milestone-backed,
-   consume `task foreman:plan -- --milestone <n>` for dependencies, waves, and
-   the ready set instead of reimplementing Foreman's graph. Otherwise read
+   consume `task foreman:plan -- --milestone <n>` for dependencies instead of
+   reimplementing Foreman's graph. Otherwise read
    native blocked-by edges and the fixed `Blocked by:` fallback lines from
    `breakdown` §4. For single-issue, explicit-list or epic input in a Foreman
    repository, include its containing milestone in the graph input or stop if
    no authoritative Foreman graph can cover the candidate set.
 2. **Re-verify.** Check every ready issue read-only against the live target
    tree. Record `valid`, `partial`, or `done` and a complete candidate-file
-   list; issue-body line numbers are hints, never evidence. Remove `done`
-   issues from dispatch waves without erasing their verified verdict. An
+   list; issue-body line numbers are hints, never evidence. A `done`
+   issue is never dispatched, and its verified verdict is never erased. An
    issue labelled `human` — a `(HUMAN):`/`(QA):` collector or other
    human-only work — is never dispatched, so drop it from the slate before
    re-verifying, together with every slate issue it blocks: none of them
-   enters `plan.issues`, a wave, or a lane (the plan schema has no verdict
+   enters `plan.issues` or a lane (the plan schema has no verdict
    for them, and a dependent kept without its blocker would either dangle or
    dispatch early). The dependents re-enter a later plan once a human closes
    the precondition, and the run's human-work summary names all of them.
@@ -263,7 +263,12 @@ Build and publish the plan in this order:
    or blocked lane's pane may close under § Orchestrator autonomy contract.
 5. **Project.** In a complete revision `plan`, record the resolved policy
    snapshot; re-verified issues and candidate files; pairwise overlaps and
-   resolutions; waves; and lane, issue, branch, run id, and fence assignments.
+   resolutions; and each dispatched issue's lane, branch, run id, and fence
+   assignment. A waiting issue is recorded without a lane (`add-issue` with no
+   `lane` or `profile`), and the same command assigns its lane, naming the
+   identical issue record, when it is dispatched from the
+   [ready set](#ready-set). New plans omit the ordering field the plan schema
+   still accepts, except where [Ready set](#ready-set) allows it.
    Each lane fence uses exactly the `brief.envelope.schema.json` `fence` item
    shape. Later authorized expansions append `{path, at, reason}` entries to
    that lane's `expansions` array instead of rewriting its original fence. An
@@ -340,7 +345,7 @@ Build and publish the plan in this order:
    last revision's `plan.base_sha`; when they differ, recompute and validate the
    plan before dispatching.
 7. **Recompute after every external merge.** Re-read the new default-branch
-   head, release newly unblocked dependents, rebuild waves, and repeat live
+   head, recompute the [ready set](#ready-set), and repeat live
    re-verification and pairwise overlap checks. Recompute the plan’s merge queue
    under [Merge queue procedure](#merge-queue-procedure); if its head merged,
    advance only the next eligible PR through catch-up and the live handoff check.
@@ -366,13 +371,16 @@ Build and publish the plan in this order:
    Legacy plans without that map use their consistent foreign lane bases.
    The conductor continues to use `base_sha`. It refuses, naming the paths or issues, whenever the move
    needs judgment: the new commits touch a live lane's fence or candidate
-   files, or a done issue releases a dependent. After read-only re-verification
-   against the new base, pass repeatable `--reverified <issue>` with a non-empty
-   `--reason` to accept collisions for a live planned lane only when its run
-   directory does not exist. The revision records the decision; original fences
+   files, or, in an older plan described under [Ready set](#ready-set), a done
+   issue releases a dependent (a plan that records lanes only at dispatch
+   leaves that to the ready set). After read-only re-verification against the
+   new base, pass repeatable `--reverified <issue>` with a non-empty `--reason`
+   to accept collisions for a live planned lane only when its run directory
+   does not exist, or, in a plan that records lanes only at dispatch, for a
+   waiting issue that has no lane (its candidate files alone). The revision records the decision; original fences
    and candidate files stay unchanged. Other collisions and judgment refusals
-   still block the whole revision. Fence expansions, overlap
-   choices and wave changes stay yours; supply those decisions to the writers
+   still block the whole revision. Fence expansions and overlap
+   choices stay yours; supply those decisions to the writers
    below. Every writer extends the digest chain and runs the same candidate,
    validate, rename and canonical-readback sequence. Original fences of existing
    runs never change; only dated expansions grow.
@@ -392,33 +400,82 @@ owned by this plan are excluded when `stage:integration` is present; both stay
 awaiting merge with dependents blocked until step 7 verifies the merge and
 releases them.
 
-### Wave release
+### Ready set
 
-Wave boundaries express preference order; `blocked_by` and overlap merge
+Dispatch only from the ready set.
+`dev-flow-support/assets/plan-revise.mjs ready --slate <slate-id>`
+is read-only: it takes no lock and writes nothing. It refuses a plan whose
+`slate_id` differs from `--slate`, validates the current plan revision, reads
+each live issue's state and labels from GitHub (GET only), and prints JSON
+naming the `ready` issues, the `waiting` issues with every reason, the
+`dispatched` issues, and the live lanes it compared. A failed live read refuses
+(exit 1) rather than guessing.
+
+The ready set lands directly, through one PR per issue into the default branch,
+until batch provisioning lands; batch landing is separate work. An issue is
+ready when it is open, carries no `human` or `umbrella` label, no ownership
+label (`claim:*` or legacy `agent:*`, in any case), and no `stage:integration`
+label unless it has a lane in this plan, and:
+
+- **Prerequisites.** Every prerequisite (each `blocked_by` issue and each
+  overlap merge dependency's `before`) is `done` in the plan; any closed issue
+  counts as done, as step 2 records it. A handed-off prerequisite with an
+  unmerged PR is never enough.
+- **File surface.** No live lane's effective fence may overlap the issue's
+  candidate files or planned fence. The comparison is glob-aware and within one
+  repository. A recorded `split` overlap of the pair exempts only the paths it
+  covers. A live lane is a provisioned lane (its `run.json` exists), a lane
+  with dispatch evidence but no run record (classified as the resume command
+  classifies it; it keeps its fence and its issue waits until the evidence is
+  resolved), or a retained lane holding a Working slot; the writers already
+  refuse an unresolved fence overlap between recorded lanes.
+- **Plans with waves.** An issue in a wave that is not released waits
+  (see [Plans with waves](#plans-with-waves)). A plan without waves
+  has no such barrier.
+
+Run `ready` after each step 7 recompute and immediately before each dispatch.
+Take ready issues in the operator's preference order (higher-impact first
+unless told otherwise). A ready entry that names a `lane` already has a
+recorded, unprovisioned lane: provision that lane with
+`assets/provision-lane.mjs`, and never add the issue again. A recorded lane that
+`ready` lists as waiting is not provisioned until it is ready. The lane's own
+claim does not hold it back: when the claim of record (the latest trusted
+`Claiming —` comment) names the lane's branch, a claim-before-provision retry
+stays ready, while a claim for another branch still waits. An entry with no
+`lane` gets one with `add-issue`, then is provisioned. The validator fails
+closed as well: in a plan without waves, a lane whose `blocked_by` prerequisite
+is not `done` is invalid, so no writer can publish it. An overlap's merge
+dependency may still be recorded for an unprovisioned lane with
+`plan-revise.mjs overlap`; `ready` holds that lane until its predecessor merges.
+
+#### Plans with waves
+
+A plan published before the ready set may carry numbered waves. So may a new
+plan for a fleet rollout (standardize-repo's fleet runs), or any plan that
+needs a staged handoff barrier; every other plan is created without waves. A
+plan with waves stays valid and resumable, and the ready set governs its
+dispatch, with one addition: the
+wave-release barrier still holds, so an issue in an unreleased wave is never
+ready. Wave boundaries express preference order; `blocked_by` and overlap merge
 prerequisites express code dependencies. Wave 1 is implicitly released. To
 release the next wave, every issue in earlier waves must be `done` or
 `handed-off` with a bound PR, and every merge prerequisite of an issue being
 released must be `done`. A parked draft or merge-ready queue head qualifies
 only after the live handoff check passes; labels alone prove nothing. Record
 that check with `plan-revise.mjs handoff --issue <n> --pr <n> --check-result <gate.json> --reason <evidence>`
-before releasing the next wave. The binding may be on the issue or in
-`merge_queue` in older plans. A code dependency still waits for its merge,
-recorded as `done`; a preference wave does not wait for human merges.
+before releasing the next wave. Then use `dev-flow-support/assets/plan-revise.mjs
+wave-release --wave <n> --reason <handoff-evidence>` with the common revision
+arguments below. It appends a validated, digest-chained revision with
+`released: true` on the next wave, and refuses a skipped wave, incomplete
+predecessor handoffs, or an unmerged prerequisite. Adding an issue to such a
+plan with `add-issue` needs the lane's `wave` (and optionally complete `waves`
+placement); the lane-less waiting form is only for plans without waves.
 
-Use `dev-flow-support/assets/plan-revise.mjs wave-release --wave <n> --reason
-<handoff-evidence>` with the common revision arguments below. It appends a
-validated, digest-chained revision with `released: true` on the next wave and
-the supplied reason, preserving issue membership, PR bindings, lane assignments
-and merge order. It refuses a skipped wave, incomplete predecessor handoffs,
-or an unmerged prerequisite. Existing plans without release markers retain
-their implicitly released first wave; later waves need an explicit release.
-The validator still rejects an oversized wave even after earlier lanes release their Working slots.
-
-Release establishes eligibility; dispatch must respect both Working lanes
+Being ready establishes eligibility; dispatch must respect both Working lanes
 (`max_parallel_agents`) and all in-flight issues (`max_in_flight`, defaulting
 to `max_parallel_agents` for older profiles). Count an issue once when it has
-`claim:*` or an open delivery PR, including parked and promoted PRs. A release
-does not reserve a slot or dispatch lanes. `run-record.mjs` enforces both
+`claim:*` or an open delivery PR, including parked and promoted PRs. Being
+ready does not reserve a slot or dispatch a lane. `run-record.mjs` enforces both
 ceilings at `lane-init` and `plan-revise.mjs reactivate` enforces them at
 reactivation (for both retained handed-off lanes and bound pre-handoff draft
 lanes), each under the outer plan mutex first, before taking the shared
@@ -446,8 +503,7 @@ addition or removal writes a structured session, slate and action comment.
 If a GitHub write fails after the plan commits, rerun `plan-revise.mjs
 membership --slate <id> --session <session> --owner-token <token>` to reconcile
 the recorded plan; do not append another revision merely to retry. A repository
-without the `slated` label is reported as skipped. `wave-release` writes no
-GitHub labels.
+without the `slated` label is reported as skipped. `ready` writes nothing.
 
 ### Working-slot release and reactivation
 
@@ -465,9 +521,9 @@ integration. When a draft PR opens, run two commands in order:
 
 Send every pre-handoff draft remediation round to that live lane while it
 holds its Working slot and claim (`fix-request` and `reactivate` accept bound
-draft PRs in `plan.lanes` alongside retained handed-off lanes; `wave-release`
-and `merge_queue` eligibility stay keyed on `handed-off` / `done`, never a
-bound unhanded draft).
+draft PRs in `plan.lanes` alongside retained handed-off lanes; the ready set
+(keyed on `done`) and `merge_queue` eligibility (keyed on `handed-off`) never
+count a bound unhanded draft).
 
 Handoff releases a Working slot; it does not tear down a lane. Only after a
 passing live handoff check, run
@@ -544,17 +600,18 @@ closed under § Orchestrator autonomy contract.
 its queue grows. Use `dev-flow-support/assets/plan-revise.mjs add-issue --input
 <issue.json>` rather than creating a slate per issue. All revision commands
 also require `--slate`, `--session`, `--owner-token` and `--reason`. The input is
-`{issue, lane, profile: {lane, policy}, overlaps?: [...], waves?: [...]}`:
-the new issue and lane, its complete resolved profile, resolutions and merge
-dependencies for its overlaps with live lanes, and optional complete wave
-placement. The writer computes pairwise intersections, stores the profile in
+`{issue, lane, profile: {lane, policy}, overlaps?: [...]}`: the new issue and
+lane, its complete resolved profile, and resolutions and merge dependencies for
+its overlaps with live lanes. Omit `lane` and `profile` to record a waiting
+issue; supply the identical issue record with them to dispatch it from the
+[ready set](#ready-set). The writer computes pairwise intersections, stores the profile in
 `plan.lane_profiles`, and widens the held lock through its existing owner-checked
 acquire path before publication. Existing reservations remain held.
 
 Use `dev-flow-support/assets/plan-revise.mjs expand --lane <lane> --path <path>`
 for one authorized expansion. It stamps `{path, at, reason}` itself and refuses
 a timestamp earlier than the last revision or a path covered by any other live
-lane's effective fence, including globs and lanes in other waves. The optional
+lane's effective fence, including globs. The optional
 `--at` timestamp is for reproducible operator input, never backdating.
 
 After verifying an external merge, use
@@ -564,16 +621,14 @@ a base move. For a path handoff use
 `dev-flow-support/assets/plan-revise.mjs release --issue <finished-issue>
 --lane <receiver> --path <path>... --reason <evidence>` instead. Both retire the
 source and apply supplied release decisions in ONE revision. Their optional
-`--input` file is `{releases?: [{lane, paths}], addition?: <add-issue input>,
-waves?: [...]}`. Existing receivers gain dated expansions; a receiver first
+`--input` file is `{releases?: [{lane, paths}], addition?: <add-issue input>}`. Existing receivers gain dated expansions; a receiver first
 introduced by `addition` gets the paths in its original fence. A previously
 planned receiver always keeps its original fence, even before dispatch. Released
 paths must belong to the finished lane and must not remain covered by another
-live lane. Supply complete `waves` when a merge changes placement; the writer
-updates lane wave assignments and validates the resulting graph.
+live lane. The writer validates the resulting graph.
 
 Candidate overlaps and effective fences are checked with glob-aware coverage
-across all live lanes in the same repository, not just one wave. An unresolved collision is refused.
+across all live lanes in the same repository. An unresolved collision is refused.
 The schema records exact candidate-file intersections: when a glob-only
 intersection cannot be represented, the writer refuses and asks for a shared
 candidate entry plus the operator's resolution. It never invents fence scope or
@@ -611,7 +666,7 @@ reconstructing history. `--now <UTC timestamp>` fixes the evaluation instant
 (default: the current time in whole seconds, so `evaluated_at` can be passed back
 as `--now`; an explicit empty `--now` is refused); there is no environment clock,
 and the instant used is reported as `evaluated_at`. Per lane it gives the approved scope (issue,
-wave, the lane's own `base_sha` or else the plan's with the source named, the
+the lane's own `base_sha` or else the plan's with the source named, the
 complete fence items with their section notes, the pinned plan revision), the constraints (caps, breadth with the
 brief builder's `max_in_flight` default applied, parallel cap, role tiers, and
 the operator pins' count and digest, with the pins themselves only when a lane
