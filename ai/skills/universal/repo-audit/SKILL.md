@@ -4,7 +4,9 @@ description: >-
   Perform a read-only, evidence-based audit of a repository snapshot. Use when
   a maintainer wants to find cross-cutting defects, technical debt, security,
   reliability, testing, performance, delivery, or architecture problems that
-  may not appear in a pull-request review. Invoke as /repo-audit [scope].
+  may not appear in a pull-request review. Invoke as /repo-audit [scope]. A
+  separately authorized publish action can record a saved audit's confirmed
+  findings in the repository's evergreen audit collector.
 ---
 
 # Repository Audit
@@ -17,10 +19,22 @@ each pass their isolated tests while disagreeing about the artifact they share.
 `/repo-audit` is distinct from deep review. Deep review examines a sealed batch
 of pull requests together. This skill examines a repository snapshot.
 
+## Modes
+
+- `/repo-audit [scope]` audits a recorded repository snapshot and is read-only.
+- `/repo-audit publish <report>` records confirmed findings from one named,
+  saved report only after explicit authorization. Read the
+  [collector workflow](references/collector.md).
+- `/repo-audit groom <finding-id> <disposition>` changes one published finding
+  only after explicit authorization. It uses the same collector workflow.
+
 ## Scope and safety
 
 - Audit mode is read-only. Do not edit the target repository, create a branch,
   commit, push, alter settings, or write to issues or pull requests.
+- Publication and grooming are distinct actions, never a final audit step.
+  An audit request, a report path, or a proposed remediation plan does not
+  authorize tracker writes.
 - Put temporary output outside the target checkout. A disposable copy at the
   audited revision lets normal build and test commands write their usual
   outputs. Record which inputs from the target are absent in that copy.
@@ -198,10 +212,10 @@ with the report using the [report validation procedure](references/report-valida
    Cite the prior ID and work item on a repeat or regression. Record any
    limits on access to earlier reports or the tracker.
 3. Propose one work item per independently shippable fix. Several findings
-   can share a PR if it addresses each of their acceptance checks. When a
-   maintainer asks to file work, use the repository's normal tracker workflow
-   (`/track-work` where available). Include finding IDs, impact, evidence,
-   an owner or owning team when known, priority, and the acceptance check.
+   can share a PR if it addresses each of their acceptance checks. The proposal
+   is not a commitment to file or implement work. Include finding IDs, impact,
+   evidence, an owner or owning team when known, priority, and the acceptance
+   check.
 4. Keep the original observation tied to its revision. The linked work item
    owns current status. A dismissal includes its reason and evidence. An
    accepted risk records who accepted it and when to revisit the decision.
