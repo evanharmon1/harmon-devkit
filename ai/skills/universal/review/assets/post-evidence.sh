@@ -220,14 +220,17 @@ if [ -n "$run_file" ]; then
         exit 2
     }
     # How long a second publisher waits for the first to finish its whole
-    # transaction. A caller on a loaded host (or a test) may raise it.
-    lock_wait="${POST_EVIDENCE_LOCK_WAIT_SECONDS:-30}"
+    # transaction. A caller on a loaded host (or a test) may raise it. Only an
+    # unset value takes the default; an empty one is refused like any other
+    # invalid bound, and so is anything above a day, before the lock is opened.
+    lock_wait="${POST_EVIDENCE_LOCK_WAIT_SECONDS-30}"
     case "$lock_wait" in
-    '' | *[!0-9]* | 0*)
-        echo 'post-evidence: POST_EVIDENCE_LOCK_WAIT_SECONDS must be a positive integer' >&2
-        exit 2
-        ;;
+    '' | *[!0-9]* | 0* | ??????*) lock_wait=invalid ;;
     esac
+    if [ "$lock_wait" = invalid ] || [ "$lock_wait" -gt 86400 ]; then
+        echo 'post-evidence: POST_EVIDENCE_LOCK_WAIT_SECONDS must be a positive integer no greater than 86400' >&2
+        exit 2
+    fi
     runner=(python3 -B -c '
 import fcntl, os, sys, time
 wait = int(sys.argv.pop(1))

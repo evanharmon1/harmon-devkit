@@ -7159,8 +7159,11 @@ STUB
         # pr ready and pr view hang: four short windows inside the ten-call
         # network budget.
         bounded_case all-hang 14 4 10
-        [ "$(grep -c '^pr ready --undo ' "$PROMOTE_LOG")" = 1 ] || fail 'all-hang retried undo'
-        [ "$(grep -c '^pr view ' "$PROMOTE_LOG")" = 2 ] || fail 'all-hang retried reads'
+        # Count the attempts from the wrapper's log, written before the short
+        # window starts: a hung child starved of that window may never log.
+        [ "$(grep -c '^hung pr ready --undo ' "$PROMOTE_BOUNDED_LOG")" = 1 ] || fail 'all-hang retried undo'
+        [ "$(grep -E '^(hung|live) pr view ' "$PROMOTE_BOUNDED_LOG" | grep -vc isCrossRepository)" = 2 ] ||
+            fail 'all-hang retried reads'
         bounded_case hang-precheck 16 1 10
         ! grep -q '^pr ready ' "$PROMOTE_LOG" || fail 'hang-precheck reached ready'
     done

@@ -31,9 +31,9 @@ exec_arg="$asset_dir"
 # List real Taskfile targets from the source checkout; executing tools stay isolated.
 node --input-type=module - "$exec_arg" "$test_tmp" "$source_root" <<'JS'
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync, mkdirSync, chmodSync, cpSync, rmSync, readdirSync, symlinkSync, existsSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, chmodSync, cpSync, rmSync, readdirSync, symlinkSync, existsSync, watch } from 'node:fs';
 import { execFileSync, spawnSync, spawn } from 'node:child_process';
-import { join, dirname } from 'node:path';
+import { join, dirname, basename } from 'node:path';
 import { createHash } from 'node:crypto';
 const [assets, tmp, taskfileRoot] = process.argv.slice(2);
 const evidenceShell = process.env.POST_EVIDENCE_HELPER_SHELL;
@@ -323,25 +323,53 @@ assert.deepEqual(readFileSync(data+'.posts','utf8').trim().split('\n').map((line
 assert.equal(read(data).posts,1); assert.equal(read(run).evidence_registrations.length,1);
 console.log('PASS: a publisher delayed behind a slow lock holder waits and lands exactly once');
 // The configured wait is the bound actually enforced, and nothing is reserved
-// or posted when it expires.
+// or posted when it expires. A fake clock, loaded into the helper's Python
+// through sitecustomize, advances only by the lock loop's own sleeps, so the
+// deadline it gave up at is measured in loop time, never host speed.
 reset();
+const fakeClock=join(tmp,'fake-clock'), clockLog=join(tmp,'fake-clock.log');
+mkdirSync(fakeClock,{recursive:true}); rmSync(clockLog,{force:true});
+writeFileSync(join(fakeClock,'sitecustomize.py'),`import atexit, os, time
+log = os.environ.get("POST_EVIDENCE_FAKE_CLOCK_LOG")
+if log:
+    real_sleep, start, offset = time.sleep, time.monotonic(), [0.0]
+    time.monotonic = lambda: start + offset[0]
+    def fake_sleep(seconds):
+        offset[0] += seconds
+        real_sleep(0)
+    time.sleep = fake_sleep
+    @atexit.register
+    def record():
+        if offset[0]:
+            with open(log, "a") as out:
+                out.write("%.3f\\n" % offset[0])
+`);
 const lockRelease=join(tmp,'publication-lock-release');
 rmSync(lockRelease,{force:true});
 const stuckHolder=holdPublicationLock(0,lockRelease);
 try {
   await untilFile(stuckHolder.held,'stuck holder took the publication lock');
   const expired=spawnSync(evidenceShell,[join(assets,'post-evidence.sh'),...argv],
-    {env:{...env,POST_EVIDENCE_LOCK_WAIT_SECONDS:'1'},encoding:'utf8'});
+    {env:{...env,POST_EVIDENCE_LOCK_WAIT_SECONDS:'2',POST_EVIDENCE_FAKE_CLOCK_LOG:clockLog,
+      PYTHONPATH:[fakeClock,env.PYTHONPATH].filter(Boolean).join(':')},encoding:'utf8'});
   assert.equal(expired.status,2,expired.stderr);
-  assert.ok(expired.stderr.includes('publication lock unavailable after 1 seconds'),expired.stderr);
+  assert.ok(expired.stderr.includes('publication lock unavailable after 2 seconds'),expired.stderr);
+  const waited=readFileSync(clockLog,'utf8').trim().split('\n').map(Number);
+  assert.equal(waited.length,1,`one fake-clock lock wait expected: ${waited}`);
+  assert.ok(waited[0]>=2&&waited[0]<2.5,`lock wait gave up after ${waited[0]} fake seconds, not the configured 2`);
 } finally {writeFileSync(lockRelease,'release');}
 assert.equal((await stuckHolder.done).status,0);
 assert.equal(read(data).posts,0); assert.equal(read(state).actions.length,0);
-for(const value of ['0','010','abc','-5']) {
+// Only an unset bound takes the default. Each refusal, including a value too
+// large for the deadline arithmetic, happens before the lock file is opened.
+const publicationLock=join(dirname(run),'post-evidence.lock');
+rmSync(publicationLock,{force:true});
+for(const value of ['','0','010','abc','-5','86401','1'.repeat(311)]) {
   const refused=spawnSync(evidenceShell,[join(assets,'post-evidence.sh'),...argv],
     {env:{...env,POST_EVIDENCE_LOCK_WAIT_SECONDS:value},encoding:'utf8'});
-  assert.equal(refused.status,2,`${value}: ${refused.stderr}`);
-  assert.ok(refused.stderr.includes('POST_EVIDENCE_LOCK_WAIT_SECONDS must be a positive integer'),refused.stderr);
+  assert.equal(refused.status,2,`${value.slice(0,12)}: ${refused.stderr}`);
+  assert.ok(refused.stderr.includes('POST_EVIDENCE_LOCK_WAIT_SECONDS must be a positive integer no greater than 86400'),refused.stderr);
+  assert.ok(!existsSync(publicationLock),`${value.slice(0,12)}: the lock file was opened before the bound was refused`);
 }
 assert.equal(read(data).posts,0); assert.equal(read(state).actions.length,0);
 console.log('PASS: an expired lock wait reports its configured bound and refuses invalid bounds before any reservation or POST');
@@ -357,7 +385,8 @@ const launch=(args)=>{
   const child=spawn('node',args,{env,cwd:repo});
   let stderr=''; child.stderr.on('data',(chunk)=>stderr+=chunk);
   child.stdout.resume();
-  return new Promise((resolve,reject)=>{child.on('error',reject);child.on('close',(status)=>resolve({status,stderr}));});
+  const done=new Promise((resolve,reject)=>{child.on('error',reject);child.on('close',(status)=>resolve({status,stderr}));});
+  return Object.assign(done,{pid:child.pid});
 };
 const holding=launch(['--input-type=module','-e',`
   import {withMutex} from ${JSON.stringify(runWriter)};
@@ -381,19 +410,37 @@ const waitFor=async(predicate,barrier)=>{
     await new Promise((resolve)=>setTimeout(resolve,20));
   }
 };
-let transitioning, publishing;
+let transitioning, publishing, waiterWatch;
+// Each run-record mutex attempt links a fresh `<run>.wlock.tmp.<pid>.<nonce>`
+// stamp; the watch counts distinct nonces (attempts) per pid, since one attempt
+// raises an event for both its create and its unlink. A writer retries only after the
+// held mutex refused it, so the mutex is released once both writers (the
+// transition CLI by its own pid, the helper's registration as another) have
+// retried at least once, never after a guessed delay. A writer that bypassed
+// the mutex makes no retry and its write ends the wait instead.
+const waiters=new Map(), stampPrefix=`${basename(run)}.wlock.tmp.`;
+const retried=(pid)=>(waiters.get(pid)?.size||0)>=2;
+const runChanged=()=>{try{const now=read(run);return now.evidence_registrations.length>0||now.stage_transitions.at(-1).stage!=='challenge';}catch{return false;}};
 try {
   await waitFor(()=>{try{return readFileSync(held,'utf8')==='held';}catch{return false;}},'holder took the run-record mutex');
+  waiterWatch=watch(dirname(run),(event,name)=>{
+    const file=String(name||'');
+    if(!file.startsWith(stampPrefix)) return;
+    const [pid,nonce]=file.slice(stampPrefix.length).split('.');
+    if(!waiters.has(pid)) waiters.set(pid,new Set());
+    waiters.get(pid).add(nonce);
+  });
   publishing=concurrent();
   await waitFor(()=>{try{return readFileSync(data+'.posts','utf8').trim().length>0;}catch{return false;}},'publisher posted its comment');
   // run-record.mjs gives a mutex waiter 15 s. Starting the transition only
   // after the POST keeps the publisher's scan and POST time out of that wait.
   transitioning=launch([runWriter,'transition','--slate','test-slate','--session','test-session','--owner-token',ownerToken,'--issues','1',
     '--run-id',runID,'--stage','implement','--exit','fixture remediation','--at','2026-08-20T09:02:00Z']);
-  await new Promise((resolve)=>setTimeout(resolve,700));
+  // A write that bypassed the mutex ends the wait at once and fails below.
+  await waitFor(()=>(retried(String(transitioning.pid))&&[...waiters.keys()].some((pid)=>pid!==String(transitioning.pid)&&retried(pid)))||runChanged(),'both writers queued behind the run-record mutex');
   assert.equal(read(run).evidence_registrations.length,0,'registration bypassed the shared writer mutex');
   assert.equal(read(run).stage_transitions.at(-1).stage,'challenge');
-} finally {writeFileSync(release,'release');}
+} finally {waiterWatch?.close(); writeFileSync(release,'release');}
 for(const result of await Promise.all([holding,transitioning,publishing])) assert.equal(result.status,0,result.stderr);
 assert.equal(read(run).evidence_registrations.length,1);
 assert.equal(read(run).stage_transitions.at(-1).stage,'implement');
