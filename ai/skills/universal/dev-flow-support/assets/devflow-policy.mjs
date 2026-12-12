@@ -546,7 +546,12 @@ function resolveRounds(doc, profile, levelName) {
   // stage" — review round 3, confirmed: forensic accepted min_rounds 0 or
   // 1 like any other level, letting its first empty round exit through the
   // shortcut the ladder's strongest level is specifically meant to forbid.
-  if (levelName === "forensic" && rounds.min_rounds < 2) {
+  // The floor guards a confidence stage, so it applies only when one is
+  // enabled: a cap of 0 never opens a stage (AGENTS.md "Loop cap and exit"),
+  // and harmon-init renders challenge = review = min_rounds = 0 here when
+  // Codex review is off. Every present profile is validated on every run
+  // (harmon-devkit#734), so an unconditional floor would refuse that policy.
+  if (levelName === "forensic" && (rounds.challenge > 0 || rounds.review > 0) && rounds.min_rounds < 2) {
     throw new PolicyError(`[rounds.${policyName}]: forensic rigor requires min_rounds >= 2 (got ${rounds.min_rounds})`);
   }
   // harmon-init#1326. `integration` bounds cycles that review something new. A
@@ -1584,11 +1589,15 @@ export function crossValidate(
             errors.push(`[stage.${stage}].pool references unknown harness "${slug}"`);
             continue;
           }
-          // Role fitness, as for [role.*].harnesses above; a harness with no
-          // roles array stays unrestricted (harmon-devkit#734 gap 6).
+          // Role fitness, as for [role.*].harnesses above. Only an ABSENT
+          // roles field (a registry predating it) stays unrestricted; a
+          // present non-array is malformed (harmon-devkit#734 gap 6).
           const harness = harnessBySlug.get(slug);
           const role = STAGE_ROLES[stage];
-          if (Array.isArray(harness.roles) && !harness.roles.includes(role)) {
+          if (harness.roles === undefined) continue;
+          if (!Array.isArray(harness.roles)) {
+            errors.push(`[stage.${stage}].pool includes "${slug}", whose registry roles field is not an array`);
+          } else if (!harness.roles.includes(role)) {
             errors.push(`[stage.${stage}].pool includes "${slug}", whose registry entry permits only role(s) ${harness.roles.join(", ")}, not ${role}`);
           }
         }
@@ -1758,9 +1767,11 @@ function resolveV2Core(doc, opts = {}) {
   // Every ladder level whose [rigor.<level>] table is present is validated,
   // not only the selected one, so a broken profile fails now rather than on
   // the run that first selects it (harmon-devkit#734 gap 7). Absent levels
-  // stay allowed; selecting one is refused by resolveRigorLevel.
+  // stay allowed; selecting one is refused by resolveRigorLevel. The selected
+  // level is checked again here because a --breadth or run-profile override
+  // replaced its authored breadth pointer above, leaving that unvalidated.
   for (const other of order) {
-    if (other === level || doc.rigor?.[other] === undefined) continue;
+    if (doc.rigor?.[other] === undefined) continue;
     const { profile: otherProfile } = resolveRigorLevel(doc, other);
     resolveRounds(doc, otherProfile, other);
     resolveBreadth(doc, otherProfile, other);

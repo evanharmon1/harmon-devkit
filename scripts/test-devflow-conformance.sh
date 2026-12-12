@@ -1060,11 +1060,17 @@ const refused = [
         d.rigor.cursory.implementer_tier = "apex";
     }, /\[rigor\.cursory\]: role "orchestrator"/],
     ["7 unselected profile has a scalar convergence override", (d) => { d.rigor.deep.convergence = "x"; }, /\[rigor\.deep\]\.convergence must be a table/],
+    ["7 selected profile's own breadth is missing under a --breadth override", (d) => { d.rigor.standard.breadth = "missing"; },
+        /\[breadth\.missing\] is missing \(pointed to by \[rigor\.standard\]\)/, { breadth: "light" }],
+    ["7 forensic with a confidence stage enabled and min_rounds below 2", (d) => {
+        d.rounds.forensic.review = 0;
+        d.rounds.forensic.min_rounds = 1;
+    }, /\[rounds\.forensic\]: forensic rigor requires min_rounds >= 2 \(got 1\)/],
 ];
-for (const [name, mutate, message] of refused) {
+for (const [name, mutate, message, opts = {}] of refused) {
     const doc = structuredClone(base);
     mutate(doc);
-    assert.throws(() => resolvePolicy(doc), (e) => e instanceof PolicyError && message.test(e.message), name);
+    assert.throws(() => resolvePolicy(doc, opts), (e) => e instanceof PolicyError && message.test(e.message), name);
     console.log(`  ✓ gap ${name} is refused`);
 }
 
@@ -1078,16 +1084,29 @@ assert.deepEqual(poolErrors(["copilot-cli"]), [
     '[stage.review].pool includes "copilot-cli", whose registry entry permits only role(s) implementer, not reviewer',
 ]);
 console.log("  ✓ gap 6 a pool harness without the stage's role is refused");
+const scalarRoles = structuredClone(registry);
+scalarRoles.harnesses.find((h) => h.slug === "copilot-cli").roles = "implementer";
+assert.deepEqual(poolErrors(["copilot-cli"], scalarRoles), [
+    '[stage.review].pool includes "copilot-cli", whose registry roles field is not an array',
+]);
+console.log("  ✓ gap 6 a pool harness whose roles field is not an array is refused");
+// codex-cli is in [role.reviewer].harnesses, so it is otherwise eligible.
 assert.deepEqual(poolErrors(["codex-cli"]), []);
 const rolesless = structuredClone(registry);
-delete rolesless.harnesses.find((h) => h.slug === "copilot-cli").roles;
-assert.deepEqual(poolErrors(["copilot-cli"], rolesless), []);
-console.log("  ✓ gap 6 control: a fit harness, or one with no roles list, is accepted");
+delete rolesless.harnesses.find((h) => h.slug === "codex-cli").roles;
+assert.deepEqual(poolErrors(["codex-cli"], rolesless), []);
+console.log("  ✓ gap 6 control: a fit harness, or one with no roles field, is accepted");
 
 // Controls: the refusals are no wider than the gaps.
 const absentLevel = structuredClone(base);
 delete absentLevel.rigor.forensic;
 assert.doesNotThrow(() => resolvePolicy(absentLevel));
+// harmon-init renders this [rounds.forensic] when use_codex_review is false:
+// with both confidence stages off, the forensic two-round minimum does not apply.
+const zeroCapForensic = structuredClone(base);
+Object.assign(zeroCapForensic.rounds.forensic, { challenge: 0, review: 0, min_rounds: 0 });
+assert.doesNotThrow(() => resolvePolicy(zeroCapForensic));
+console.log("  ✓ control: a zero-cap forensic profile resolves at standard rigor");
 const runtime = resolvePolicy(base, { tierOverrides: { implementer: "apex" } });
 assert.ok(runtime.disclosures.some((d) => d.code === "role-tier-floor"));
 console.log("  ✓ controls: an absent ladder level resolves; a runtime override stays a disclosure");
