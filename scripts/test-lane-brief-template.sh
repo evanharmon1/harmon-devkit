@@ -1559,7 +1559,7 @@ done
 # The skill names waves only in § Ready set, for older plans that carry them.
 outside_ready="$(awk '/^### /{inside = ($0 == "### Ready set")} !inside' ai/skills/universal/orchestrate/SKILL.md)"
 ! grep -Eiq 'wave' <<<"$outside_ready" || fail "orchestrate SKILL.md speaks of waves outside § Ready set: $(grep -Ei 'wave' <<<"$outside_ready" | head -1)"
-grep -Fq '#### Older plans with waves' ai/skills/universal/orchestrate/SKILL.md || fail "orchestrate SKILL.md lost the wave-release barrier for older plans"
+grep -Fq '#### Plans with waves' ai/skills/universal/orchestrate/SKILL.md || fail "orchestrate SKILL.md lost the wave-release barrier for plans with waves"
 
 # Every activation path checks capacity under the outer plan mutex before any dispatch mutex.
 dispatch_contract="$(tr '\n' ' ' <ai/skills/universal/orchestrate/SKILL.md | tr -s '[:space:]' ' ')"

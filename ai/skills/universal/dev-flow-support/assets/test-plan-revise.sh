@@ -2959,8 +2959,12 @@ repos/example/repo/issues/*/comments*) cat "${READY_COMMENTS:?}" ;;
 repos/example/repo/issues/*)
     n="${6##*/}"
     labels='[{"name":"risk:low"}]'
-    [ "$n" != "${READY_CLAIM_ISSUE:-}" ] || labels='[{"name":"claim:claude"}]'
-    printf '{"number":%s,"html_url":"https://github.com/example/repo/issues/%s","state":"open","labels":%s}\n' "$n" "$n" "$labels" ;;
+    assignees='[]'
+    if [ "$n" = "${READY_CLAIM_ISSUE:-}" ]; then
+        labels='[{"name":"claim:claude"}]'
+        assignees="[{\"login\":\"${READY_ASSIGNEE:-nobody}\"}]"
+    fi
+    printf '{"number":%s,"html_url":"https://github.com/example/repo/issues/%s","state":"open","labels":%s,"assignees":%s}\n' "$n" "$n" "$labels" "$assignees" ;;
 *) echo "unexpected endpoint: $6" >&2; exit 1 ;;
 esac
 READY_GH
@@ -2999,20 +3003,36 @@ rm -r "$ready_repo/.git/dev-flow-v2/runs/run-3"
 
 # review-r1-codex-verification-1: claim before provision, then retry provisioning
 # before run.json exists. The lane's own claim of record (its branch) keeps it
-# ready; a trusted claim for another branch, or a later release, does not.
-printf '[[{"author_association":"OWNER","user":{"login":"owner"},"body":"Claiming — starting implementation on branch feat/3 (session s)."}]]\n' >"$tmp/ready-own-claim.json"
-printf '[[{"author_association":"OWNER","user":{"login":"owner"},"body":"Claiming — starting implementation on branch other/3 (session s)."}]]\n' >"$tmp/ready-other-claim.json"
-printf '[[{"author_association":"NONE","user":{"login":"stranger"},"body":"Claiming — starting implementation on branch feat/3 (session s)."}]]\n' >"$tmp/ready-untrusted-claim.json"
+# ready; a claim for another branch, or by an untrusted author, does not.
+# review-r2-codex-verification-2: trust is claim-transaction.sh's — the
+# repository owner or a current assignee with write association.
+claim_comment() { printf '[[{"author_association":"%s","user":{"login":"%s"},"body":"Claiming — starting implementation on branch %s (session s)."}]]\n' "$1" "$2" "$3"; }
+claim_comment OWNER example feat/3 >"$tmp/ready-own-claim.json"
+claim_comment COLLABORATOR assigned feat/3 >"$tmp/ready-assignee-claim.json"
+claim_comment OWNER example other/3 >"$tmp/ready-other-claim.json"
+claim_comment NONE stranger feat/3 >"$tmp/ready-untrusted-claim.json"
+claim_comment COLLABORATOR collaborator feat/3 >"$tmp/ready-nonassignee-claim.json"
 ready_claim() {
-    (cd "$ready_repo" && PATH="$tmp/ready-bin:$PATH" READY_GH_LOG="$tmp/ready-gh.log" READY_CLAIM_ISSUE=3 READY_COMMENTS="$1" node "$reviser" ready --slate ready-set)
+    (cd "$ready_repo" && PATH="$tmp/ready-bin:$PATH" READY_GH_LOG="$tmp/ready-gh.log" READY_CLAIM_ISSUE=3 READY_ASSIGNEE=assigned READY_COMMENTS="$1" node "$reviser" ready --slate ready-set)
 }
-ready_own="$(ready_claim "$tmp/ready-own-claim.json")" || fail "ready failed on an own claim: $ready_own"
-jq -e '(.ready | map(.lane)) == ["lane-3"]' <<<"$ready_own" >/dev/null || fail "a lane's own claim blocked its provisioning retry: $ready_own"
-for competing in other untrusted; do
+for own in own assignee; do
+    ready_own="$(ready_claim "$tmp/ready-$own-claim.json")" || fail "ready failed on an $own claim: $ready_own"
+    jq -e '(.ready | map(.lane)) == ["lane-3"]' <<<"$ready_own" >/dev/null || fail "a lane's own ($own) claim blocked its provisioning retry: $ready_own"
+done
+for competing in other untrusted nonassignee; do
     ready_competing="$(ready_claim "$tmp/ready-$competing-claim.json")" || fail "ready failed on a $competing claim: $ready_competing"
     jq -e '.ready == [] and (.waiting[] | select(.issue == 3) | .reasons | index("the issue carries claim:claude")) != null' <<<"$ready_competing" >/dev/null ||
         fail "a $competing claim did not compete: $ready_competing"
 done
+# review-r2-codex-verification-3: a dispatched lane is never looked up (no comments read).
+mkdir -p "$ready_repo/.git/dev-flow-v2/runs/run-3"
+printf '{}\n' >"$ready_repo/.git/dev-flow-v2/runs/run-3/run.json"
+: >"$tmp/ready-gh.log"
+ready_dispatched="$(cd "$ready_repo" && PATH="$tmp/ready-bin:$PATH" READY_GH_LOG="$tmp/ready-gh.log" READY_CLAIM_ISSUE=3 node "$reviser" ready --slate ready-set)" ||
+    fail "ready read comments for a dispatched lane: $ready_dispatched"
+jq -e '(.dispatched | map(.lane)) == ["lane-3"]' <<<"$ready_dispatched" >/dev/null || fail "dispatched lane misreported: $ready_dispatched"
+! grep -q '/comments' "$tmp/ready-gh.log" || fail "ready looked up claim comments for a dispatched lane"
+rm -r "$ready_repo/.git/dev-flow-v2/runs/run-3"
 
 # challenge-r1-codex-adversarial-12: a plan filed under another slate is refused.
 mkdir -p "$ready_repo/.git/dev-flow-v2/slates/misplaced"

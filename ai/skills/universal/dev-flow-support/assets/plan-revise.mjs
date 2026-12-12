@@ -993,10 +993,17 @@ export function dispatchEvidence(root, slate, runId) {
 }
 
 // The branch the claim of record names: the latest trusted `Claiming —`
-// comment after the latest trusted `Claim released —` comment, as the claim
-// workflow reads it; null when no claim is active.
-function claimOfRecordBranch(comments) {
-  const trusted = (comment) => ['OWNER', 'MEMBER', 'COLLABORATOR'].includes(comment?.author_association)
+// comment after the latest trusted `Claim released —` comment; null when no
+// claim is active. Trust is claim-transaction.sh's: the author is the
+// repository owner or a current assignee, with write association; a release
+// may also come from the release workflow's github-actions[bot].
+function claimOfRecordBranch(comments, { owner, assignees }) {
+  const writers = ['OWNER', 'MEMBER', 'COLLABORATOR']
+  const trusted = (comment) => {
+    const login = String(comment?.user?.login ?? '').toLowerCase()
+    return writers.includes(comment?.author_association) &&
+      (login === owner.toLowerCase() || assignees.some((name) => name.toLowerCase() === login))
+  }
   let branch = null
   for (const comment of comments) {
     const first = typeof comment?.body === 'string' ? comment.body.split(/\r?\n/, 1)[0].trim() : ''
@@ -1016,7 +1023,8 @@ function githubGetPages(endpoint) {
 function githubGet(endpoint, extra = []) {
   try {
     return JSON.parse(execFileSync('gh', ['api', '--hostname', 'github.com', '--method', 'GET', endpoint, ...extra],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }))
+      // A long comment history must not overflow the read and refuse the slate.
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 64 * 1024 * 1024 }))
   } catch (error) {
     throw new Refusal(`ready: GitHub read failed for ${endpoint}: ${error.stderr?.toString().trim() || error.message}`)
   }
@@ -1033,6 +1041,8 @@ function readyCommand(args) {
   if (document.slate_id !== slate) throw new Refusal('plan slate_id does not match its directory')
   const last = document.revisions.at(-1)
   const plan = planGraph(last.plan)
+  const provisioned = (lane) => ({ dispatched: true, undispatched: false, indeterminate: 'indeterminate' })[
+    dispatchEvidence(root, slate, requireId('run-id', lane.run_id))]
   const live = {}
   for (const issue of plan.issues.filter((entry) => entry.verdict !== 'done')) {
     const { repo, number } = issueCoordinates(issue)
@@ -1044,11 +1054,13 @@ function readyCommand(args) {
     const labels = raw.labels.map((label) => label.name)
     const claimed = labels.some((label) => /^(claim|agent):/i.test(label))
     const own = plan.lanes.find((lane) => lane.issue === issue.number)
+    // Only an undispatched recorded lane can be a claim-before-provision retry.
+    const lookup = claimed && own !== undefined && provisioned(own) !== true
+    const assignees = Array.isArray(raw.assignees) ? raw.assignees.map((entry) => String(entry?.login ?? '')) : []
     live[issue.number] = { state: raw.state, labels,
-      ...(claimed && own ? { claim_branch: claimOfRecordBranch(githubGetPages(`repos/${repo}/issues/${number}/comments?per_page=100`)) } : {}) }
+      ...(lookup ? { claim_branch: claimOfRecordBranch(githubGetPages(`repos/${repo}/issues/${number}/comments?per_page=100`),
+        { owner: repo.split('/')[0], assignees }) } : {}) }
   }
-  const provisioned = (lane) => ({ dispatched: true, undispatched: false, indeterminate: 'indeterminate' })[
-    dispatchEvidence(root, slate, requireId('run-id', lane.run_id))]
   const result = readySet(last.plan, { live, provisioned })
   return JSON.stringify({ slate, plan_revision: last.seq, base_sha: last.plan.base_sha, ...result }, null, 2)
 }

@@ -267,8 +267,8 @@ Build and publish the plan in this order:
    assignment. A waiting issue is recorded without a lane (`add-issue` with no
    `lane` or `profile`), and the same command assigns its lane, naming the
    identical issue record, when it is dispatched from the
-   [ready set](#ready-set). New plans omit the legacy ordering field the plan
-   schema still accepts.
+   [ready set](#ready-set). New plans omit the ordering field the plan schema
+   still accepts, except where [Ready set](#ready-set) allows it.
    Each lane fence uses exactly the `brief.envelope.schema.json` `fence` item
    shape. Later authorized expansions append `{path, at, reason}` entries to
    that lane's `expansions` array instead of rewriting its original fence. An
@@ -429,8 +429,8 @@ label unless it has a lane in this plan, and:
   classifies it; it keeps its fence and its issue waits until the evidence is
   resolved), or a retained lane holding a Working slot; the writers already
   refuse an unresolved fence overlap between recorded lanes.
-- **Older plans with waves.** An issue in a wave that is not released waits
-  (see [Older plans with waves](#older-plans-with-waves)). A plan without waves
+- **Plans with waves.** An issue in a wave that is not released waits
+  (see [Plans with waves](#plans-with-waves)). A plan without waves
   has no such barrier.
 
 Run `ready` after each step 7 recompute and immediately before each dispatch.
@@ -448,10 +448,13 @@ is not `done` is invalid, so no writer can publish it. An overlap's merge
 dependency may still be recorded for an unprovisioned lane with
 `plan-revise.mjs overlap`; `ready` holds that lane until its predecessor merges.
 
-#### Older plans with waves
+#### Plans with waves
 
-A plan published before the ready set may carry numbered waves. It stays valid
-and resumable, and the ready set governs its dispatch, with one addition: the
+A plan published before the ready set may carry numbered waves. So may a new
+plan for a fleet rollout (standardize-repo's fleet runs), or any plan that
+needs a staged handoff barrier; every other plan is created without waves. A
+plan with waves stays valid and resumable, and the ready set governs its
+dispatch, with one addition: the
 wave-release barrier still holds, so an issue in an unreleased wave is never
 ready. Wave boundaries express preference order; `blocked_by` and overlap merge
 prerequisites express code dependencies. Wave 1 is implicitly released. To
@@ -466,8 +469,7 @@ arguments below. It appends a validated, digest-chained revision with
 `released: true` on the next wave, and refuses a skipped wave, incomplete
 predecessor handoffs, or an unmerged prerequisite. Adding an issue to such a
 plan with `add-issue` needs the lane's `wave` (and optionally complete `waves`
-placement); the lane-less waiting form is only for plans without waves. New
-plans carry no waves.
+placement); the lane-less waiting form is only for plans without waves.
 
 Being ready establishes eligibility; dispatch must respect both Working lanes
 (`max_parallel_agents`) and all in-flight issues (`max_in_flight`, defaulting
