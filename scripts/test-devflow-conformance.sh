@@ -1066,6 +1066,11 @@ const refused = [
         d.role.reviewer.tier = "local";
         d.role.reviewer.profile_tier = "apex";
     }, /role "reviewer" tier "local" is below the implementer tier/],
+    // harmon-devkit#733: a present spend pointer that is not a table name.
+    ["#733 numeric spend pointer", (d) => { d.rigor.standard.spend = 123; },
+        /\[rigor\.standard\]: "spend" must be a string naming an existing \[spend\.\*\] table, got 123$/],
+    ["#733 boolean spend pointer", (d) => { d.rigor.standard.spend = true; },
+        /\[rigor\.standard\]: "spend" must be a string naming an existing \[spend\.\*\] table, got true$/],
 ];
 for (const [name, mutate, message, opts = {}] of refused) {
     const doc = structuredClone(base);
@@ -1098,6 +1103,15 @@ assert.deepEqual(poolErrors(["codex-cli"], rolesless), []);
 console.log("  ✓ gap 6 control: a fit harness, or one with no roles field, is accepted");
 
 // Controls: the refusals are no wider than the gaps.
+// #733: an absent spend pointer still means no spend policy, and a pointer
+// naming a present [spend.*] table still resolves.
+assert.ok(!Object.hasOwn(base.rigor.standard, "spend"), "the corpus base must leave [rigor.standard].spend absent");
+assert.deepEqual(resolvePolicy(base).spend, { policy: null, max_tokens: null, max_usd: null, status: "UNENFORCED" });
+const namedSpend = structuredClone(base);
+namedSpend.spend = { capped: { max_tokens: 100 } };
+namedSpend.rigor.standard.spend = "capped";
+assert.deepEqual(resolvePolicy(namedSpend).spend, { policy: "capped", max_tokens: 100, max_usd: null, status: "UNENFORCED" });
+console.log("  ✓ #733 control: an absent spend pointer stays UNENFORCED and a named one resolves");
 // harmon-init renders this [rounds.forensic] when use_codex_review is false:
 // with every reviewed stage off, the forensic two-round minimum does not apply.
 const zeroCapForensic = structuredClone(base);
