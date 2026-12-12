@@ -1109,8 +1109,12 @@ assert.doesNotThrow(() => resolvePolicy(absentLevel));
 // harmon-init renders this [rounds.forensic] when use_codex_review is false:
 // with both confidence stages off, the forensic two-round minimum does not apply.
 const zeroCapForensic = structuredClone(base);
-Object.assign(zeroCapForensic.rounds.forensic, { challenge: 0, review: 0, min_rounds: 0 });
+Object.assign(zeroCapForensic.rounds.forensic, { challenge: 0, review: 0, integration: 0, min_rounds: 0 });
 assert.doesNotThrow(() => resolvePolicy(zeroCapForensic));
+// Integration still enabled: the forensic floor applies.
+const integrationOnlyForensic = structuredClone(base);
+Object.assign(integrationOnlyForensic.rounds.forensic, { challenge: 0, review: 0, integration: 8, min_rounds: 0 });
+assert.throws(() => resolvePolicy(integrationOnlyForensic), /\[rounds\.forensic\]: forensic rigor requires min_rounds >= 2 \(got 0\)/);
 console.log("  ✓ control: a zero-cap forensic profile resolves at standard rigor");
 const runtime = resolvePolicy(base, { tierOverrides: { implementer: "apex" } });
 assert.ok(runtime.disclosures.some((d) => d.code === "role-tier-floor"));
@@ -1152,7 +1156,7 @@ for shape in valueless empty; do
     if [ "$shape" = valueless ]; then path_arg=(); else path_arg=(""); fi
     set +e
     node "$support/devflow-policy.mjs" resolve --policy "$fixtures/policy.toml" \
-        --registry "$fixtures/agent-registry.json" --task-targets "${path_arg[@]}" --json \
+        --registry "$fixtures/agent-registry.json" --task-targets ${path_arg[@]+"${path_arg[@]}"} --json \
         >"$scratch/targets-$shape.out" 2>"$scratch/targets-$shape.err"
     targets_status=$?
     set -e

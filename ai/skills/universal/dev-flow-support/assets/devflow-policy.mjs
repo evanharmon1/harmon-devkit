@@ -546,12 +546,13 @@ function resolveRounds(doc, profile, levelName) {
   // stage" — review round 3, confirmed: forensic accepted min_rounds 0 or
   // 1 like any other level, letting its first empty round exit through the
   // shortcut the ladder's strongest level is specifically meant to forbid.
-  // The floor guards a confidence stage, so it applies only when one is
-  // enabled: a cap of 0 never opens a stage (AGENTS.md "Loop cap and exit"),
-  // and harmon-init renders challenge = review = min_rounds = 0 here when
-  // Codex review is off. Every present profile is validated on every run
+  // The floor is waived only when every reviewed stage is off: a cap of 0
+  // never opens a stage (AGENTS.md "Loop cap and exit"), and harmon-init
+  // renders challenge = review = integration = min_rounds = 0 here when Codex
+  // review is off. Every present profile is validated on every run
   // (harmon-devkit#734), so an unconditional floor would refuse that policy.
-  if (levelName === "forensic" && (rounds.challenge > 0 || rounds.review > 0) && rounds.min_rounds < 2) {
+  const reviewedStageOn = rounds.challenge > 0 || rounds.review > 0 || rounds.integration > 0;
+  if (levelName === "forensic" && reviewedStageOn && rounds.min_rounds < 2) {
     throw new PolicyError(`[rounds.${policyName}]: forensic rigor requires min_rounds >= 2 (got ${rounds.min_rounds})`);
   }
   // harmon-init#1326. `integration` bounds cycles that review something new. A
