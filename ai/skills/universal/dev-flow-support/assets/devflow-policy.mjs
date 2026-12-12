@@ -1288,6 +1288,10 @@ function resolveStrategy(doc, requestedStrategy) {
  * A registry of the wrong shape (registryShapeErrors) is reported the same
  * way, as indeterminate entries naming what is malformed, and its
  * registry-dependent checks are skipped rather than run against it.
+ * `{ registrySupplied }` says whether a registry was supplied at all; it
+ * defaults to "registryDoc is not null/undefined", and the CLI passes it
+ * explicitly so a supplied file whose JSON is `null` is refused as not an
+ * object instead of reported as absent.
  * `taskTargets` is a Set<string> of bare target names, or null.
  */
 // The tier a role's AUTHORED configuration resolves to, before any issue,
@@ -1376,7 +1380,7 @@ export function crossValidate(
   resolved,
   registryDoc,
   taskTargets,
-  { registryRequired = true } = {},
+  { registryRequired = true, registrySupplied = registryDoc !== null && registryDoc !== undefined } = {},
 ) {
   const errors = [];
 
@@ -1493,9 +1497,40 @@ export function crossValidate(
     }
   }
 
-  const registryShape = registryDoc ? registryShapeErrors(registryDoc) : [];
+  // Supplied-ness is tracked apart from the parsed value: a --registry file
+  // holding null, false, 0 or "" was supplied, and is refused as not an
+  // object rather than reported as absent (harmon-devkit#730).
+  const registryShape = registrySupplied ? registryShapeErrors(registryDoc) : [];
   errors.push(...registryShape);
-  if (registryDoc && registryShape.length === 0) {
+  if (registrySupplied) {
+    // These two read only the resolved policy, so a malformed registry
+    // does not skip them: they ran whenever a registry was supplied before
+    // the shape check existed, and still do (harmon-devkit#730).
+    //
+    // Same historical-decode exemption as the stage-finders check above,
+    // for the same reason: builtinRolesDefault() always reports empty
+    // families on that path by construction (addendum 6's registry-
+    // sourced roles is deferred) — a documented, deferred limitation,
+    // not a genuine [role.*] misconfiguration on the operating path.
+    for (const [role, r] of Object.entries(resolved.roles)) {
+      if (r.families.length === 0 && resolved.decodedFrom === undefined) {
+        errors.push(`[role.${role}] has no resolvable family: "families" is empty`);
+      }
+    }
+    // Present-but-empty is not the documented "unrestricted" default
+    // (that's absent/null) — it is a narrower-than-anything allowlist
+    // admitting NO harness at all, so dispatch for this stage can never
+    // succeed. Shepherd-stage cloud finding (round 3), confirmed: `[]`
+    // is truthy in JS, so `if (s.pool)` entered the pool branch, but the
+    // loop over zero entries raised nothing — the stage's dispatch
+    // deadlock was never reported as a policy validation error.
+    for (const [stage, s] of Object.entries(resolved.stages)) {
+      if (s.pool && s.pool.length === 0) {
+        errors.push(`[stage.${stage}].pool is present but empty — no harness could ever implement this stage; omit it for "every eligible harness" or list at least one`);
+      }
+    }
+  }
+  if (registrySupplied && registryShape.length === 0) {
     const familySlugs = new Set((registryDoc.families || []).map((f) => f.slug));
     const familyBySlug = new Map((registryDoc.families || []).map((f) => [f.slug, f]));
     const harnessSlugs = new Set((registryDoc.harnesses || []).map((h) => h.slug));
@@ -1503,14 +1538,6 @@ export function crossValidate(
     const finderBySlug = new Map((registryDoc.finders || []).map((f) => [f.slug, f]));
 
     for (const [role, r] of Object.entries(resolved.roles)) {
-      // Same historical-decode exemption as the stage-finders check above,
-      // for the same reason: builtinRolesDefault() always reports empty
-      // families on that path by construction (addendum 6's registry-
-      // sourced roles is deferred) — a documented, deferred limitation,
-      // not a genuine [role.*] misconfiguration on the operating path.
-      if (r.families.length === 0 && resolved.decodedFrom === undefined) {
-        errors.push(`[role.${role}] has no resolvable family: "families" is empty`);
-      }
       for (const fam of r.families) {
         if (!familySlugs.has(fam)) errors.push(`[role.${role}].families references unknown family "${fam}"`);
       }
@@ -1613,17 +1640,7 @@ export function crossValidate(
         }
       }
       if (s.pool) {
-        // Present-but-empty is not the documented "unrestricted" default
-        // (that's absent/null) — it is a narrower-than-anything allowlist
-        // admitting NO harness at all, so dispatch for this stage can never
-        // succeed. Shepherd-stage cloud finding (round 3), confirmed: `[]`
-        // is truthy in JS, so `if (s.pool)` already entered this branch,
-        // but the loop below trivially passes over zero entries and raises
-        // nothing — the stage's dispatch deadlock was never reported as a
-        // policy validation error.
-        if (s.pool.length === 0) {
-          errors.push(`[stage.${stage}].pool is present but empty — no harness could ever implement this stage; omit it for "every eligible harness" or list at least one`);
-        }
+        // An empty pool is reported above, independent of the registry.
         for (const slug of s.pool) {
           if (!harnessSlugs.has(slug)) {
             errors.push(`[stage.${stage}].pool references unknown harness "${slug}"`);
@@ -1675,7 +1692,7 @@ export function crossValidate(
         );
       }
     }
-  } else if (!registryDoc && registryRequired) {
+  } else if (!registrySupplied && registryRequired) {
     errors.push("indeterminate: no registry was supplied — finders/pools/families/harnesses could not be checked");
   }
 
@@ -2909,12 +2926,17 @@ export function applyFinderSelection(resolved, addRequests, selectRequests) {
 // three rules crossValidate uses for a configured finder: it must exist, it
 // must not be pr-cloud on a pre-PR stage, and its own registry entry must
 // permit the stage it was added to.
-export function validateSelectedFinders(resolved, registryDoc, disclosures) {
+export function validateSelectedFinders(
+  resolved,
+  registryDoc,
+  disclosures,
+  { registrySupplied = registryDoc !== null && registryDoc !== undefined } = {},
+) {
   const errors = [];
-  if (!registryDoc || registryShapeErrors(registryDoc).length > 0) {
+  if (!registrySupplied || registryShapeErrors(registryDoc).length > 0) {
     if (disclosures.some((d) => d.requested.length > 0)) {
       errors.push(
-        `indeterminate: ${registryDoc ? "the registry is malformed" : "no registry was supplied"} — per-run finder additions could not be checked`,
+        `indeterminate: ${registrySupplied ? "the registry is malformed" : "no registry was supplied"} — per-run finder additions could not be checked`,
       );
     }
     return errors;
@@ -3131,6 +3153,7 @@ function cliResolve(args) {
   const usesMergeBase = mergeBaseDoc !== null || mergeBasePolicyAbsent;
   const registryPath = usesMergeBase ? args["merge-base-registry"] : args.registry;
   let registryDoc = null;
+  const registrySupplied = Boolean(registryPath);
   if (registryPath) {
     try {
       registryDoc = JSON.parse(readFileSync(registryPath, "utf8"));
@@ -3153,7 +3176,7 @@ function cliResolve(args) {
     usesMergeBase ||
     args.registry !== undefined ||
     args["merge-base-registry"] !== undefined;
-  const crossErrors = crossValidate(resolved, registryDoc, taskTargets, { registryRequired });
+  const crossErrors = crossValidate(resolved, registryDoc, taskTargets, { registryRequired, registrySupplied });
   const selectionResult = applyFinderSelection(resolved, args.addFinders ?? [], args.selectFinders ?? []);
   if (selectionResult.error) {
     console.error(`devflow-policy: ${selectionResult.error}`);
@@ -3169,7 +3192,7 @@ function cliResolve(args) {
   // Added finders are checked against the registry — existence, surface,
   // and stage affinity — because an added slug the registry does not know
   // is exactly as unrunnable as a configured one.
-  crossErrors.push(...validateSelectedFinders(resolved, registryDoc, selectionResult.disclosures ?? []));
+  crossErrors.push(...validateSelectedFinders(resolved, registryDoc, selectionResult.disclosures ?? [], { registrySupplied }));
 
   // A derived Tier the governing policy cannot compute is indeterminate, not
   // an error and never a guess (applyTierInputs): it folds into exit 3.
@@ -3207,7 +3230,7 @@ function cliResolve(args) {
     }
     try {
       const branchResolved = resolveV2WithSources(doc, resolutionOptions);
-      const branchErrors = crossValidate(branchResolved, branchRegistryDoc, taskTargets);
+      const branchErrors = crossValidate(branchResolved, branchRegistryDoc, taskTargets, { registrySupplied: true });
       branchCrossValidation = {
         errors: branchErrors.filter((e) => !e.startsWith("indeterminate:")),
         indeterminate: branchErrors.filter((e) => e.startsWith("indeterminate:")),
@@ -3288,6 +3311,12 @@ function cliResolve(args) {
     if (branchCrossValidation && branchCrossValidation.errors.length > 0) {
       console.log("branch cross-validation errors (branch copy, not the merge-base values this run operates under):");
       for (const e of branchCrossValidation.errors) console.log(`  - ${e}`);
+    }
+    // Advisory like the errors above: a malformed branch registry is
+    // reported, never folded into this command's exit (harmon-devkit#730).
+    if (branchCrossValidation && branchCrossValidation.indeterminate.length > 0) {
+      console.log("branch cross-validation indeterminate (branch copy, not the merge-base values this run operates under):");
+      for (const e of branchCrossValidation.indeterminate) console.log(`  - ${e}`);
     }
   }
 

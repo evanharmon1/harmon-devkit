@@ -1185,30 +1185,48 @@ fi
 # harmon-devkit#730: a registry whose top level, collection, or collection
 # entry is the wrong shape resolves indeterminate (exit 3, structured JSON),
 # never an uncaught TypeError. Each row: name | mutation of the fixture
-# registry `r` | expected exit | report field | entry the field must hold |
-# extra resolve arguments. The branch row puts the malformed registry on the
-# candidate side of a merge-base resolve, which reports it without gating.
+# registry `r` | expected exit | report field | entry the field's
+# indeterminate list must hold (empty: no shape diagnostic at all) | entry its
+# errors list must hold (empty: unchecked) | policy (fixture, or
+# empty-implement-pool) | extra resolve arguments. The branch row puts the
+# malformed registry on the candidate side of a merge-base resolve, which
+# reports it without gating. A malformed registry never hides the checks that
+# read only the policy (empty-pool-malformed-registry), and a supplied falsy
+# top level is refused as not an object, never reported as absent.
 echo "==> malformed registry collections resolve indeterminate (harmon-devkit#730)"
+node -e '
+const fs = require("fs");
+const s = fs.readFileSync(process.argv[1], "utf8");
+if (!s.includes("[stage.implement]\n")) process.exit(1);
+fs.writeFileSync(process.argv[2], s.replace("[stage.implement]\n", "[stage.implement]\npool = []\n"));
+' "$fixtures/policy.toml" "$scratch/registry-empty-implement-pool.toml"
 registry_rows=(
-    'families-object|r.families = {}|3|cross_validation|registry families is not an array|'
-    'harnesses-object|r.harnesses = {}|3|cross_validation|registry harnesses is not an array|'
-    'finders-object|r.finders = {}|3|cross_validation|registry finders is not an array|'
-    'families-scalar|r.families = "claude"|3|cross_validation|registry families is not an array|'
-    'families-null-entry|r.families.unshift(null)|3|cross_validation|registry families[0] is not an object|'
-    'harnesses-string-entry|r.harnesses.push("codex-cli")|3|cross_validation|is not an object|'
-    'finders-array-entry|r.finders.unshift([])|3|cross_validation|registry finders[0] is not an object|'
-    'top-level-array|r = []|3|cross_validation|the registry is not a JSON object|'
-    'added-finder|r.finders = {}|3|cross_validation|per-run finder additions could not be checked|--add-finder review:codex-adversarial'
-    'branch-registry|r.families = {}|0|branch_cross_validation|registry families is not an array|--merge-base-policy BASE_POLICY --merge-base-registry BASE_REGISTRY'
-    'absent-collection-control|delete r.families|any|cross_validation||'
+    'families-object|r.families = {}|3|cross_validation|registry families is not an array||fixture|'
+    'harnesses-object|r.harnesses = {}|3|cross_validation|registry harnesses is not an array||fixture|'
+    'finders-object|r.finders = {}|3|cross_validation|registry finders is not an array||fixture|'
+    'families-scalar|r.families = "claude"|3|cross_validation|registry families is not an array||fixture|'
+    'families-null-entry|r.families.unshift(null)|3|cross_validation|registry families[0] is not an object||fixture|'
+    'harnesses-string-entry|r.harnesses.push("codex-cli")|3|cross_validation|is not an object||fixture|'
+    'finders-array-entry|r.finders.unshift([])|3|cross_validation|registry finders[0] is not an object||fixture|'
+    'top-level-array|r = []|3|cross_validation|the registry is not a JSON object||fixture|'
+    'top-level-null|r = null|3|cross_validation|the registry is not a JSON object||fixture|'
+    'top-level-false|r = false|3|cross_validation|the registry is not a JSON object||fixture|'
+    'top-level-zero|r = 0|3|cross_validation|the registry is not a JSON object||fixture|'
+    'top-level-empty-string|r = ""|3|cross_validation|the registry is not a JSON object||fixture|'
+    'empty-pool-malformed-registry|r.families.push("stray")|1|cross_validation|is not an object|[stage.implement].pool is present but empty|empty-implement-pool|'
+    'added-finder|r.finders = {}|3|cross_validation|per-run finder additions could not be checked||fixture|--add-finder review:codex-adversarial'
+    'branch-registry|r.families = {}|0|branch_cross_validation|registry families is not an array||fixture|--merge-base-policy BASE_POLICY --merge-base-registry BASE_REGISTRY'
+    'absent-collection-control|delete r.families|1|cross_validation||references unknown family|fixture|'
 )
 for row in "${registry_rows[@]}"; do
-    IFS='|' read -r name mutation want_status field needle extra <<<"$row"
+    IFS='|' read -r name mutation want_status field needle error_needle policy extra <<<"$row"
     node -e '
 const fs = require("fs");
 const r = new Function("r", `${process.argv[2]}; return r;`)(JSON.parse(fs.readFileSync(process.argv[1], "utf8")));
 fs.writeFileSync(process.argv[3], JSON.stringify(r));
 ' "$fixtures/agent-registry.json" "$mutation" "$scratch/registry-$name.json"
+    policy_file="$fixtures/policy.toml"
+    [ "$policy" = empty-implement-pool ] && policy_file="$scratch/registry-empty-implement-pool.toml"
     extra_args=()
     for word in $extra; do
         case "$word" in
@@ -1218,26 +1236,44 @@ fs.writeFileSync(process.argv[3], JSON.stringify(r));
         esac
     done
     set +e
-    node "$support/devflow-policy.mjs" resolve --policy "$fixtures/policy.toml" \
+    node "$support/devflow-policy.mjs" resolve --policy "$policy_file" \
         --registry "$scratch/registry-$name.json" --task-targets "$fixtures/task-targets.json" \
         ${extra_args[@]+"${extra_args[@]}"} --json \
         >"$scratch/registry-$name.out" 2>"$scratch/registry-$name.err"
     registry_status=$?
     set -e
-    if { [ "$want_status" = any ] || [ "$registry_status" -eq "$want_status" ]; } && node -e '
+    if [ "$registry_status" -eq "$want_status" ] && node -e '
 const fs = require("fs");
-const [out, errFile, field, needle] = process.argv.slice(1);
+const [out, errFile, field, needle, errorNeedle] = process.argv.slice(1);
 if (/TypeError/.test(fs.readFileSync(errFile, "utf8"))) process.exit(1);
-const entries = JSON.parse(fs.readFileSync(out, "utf8"))[field].indeterminate;
+const report = JSON.parse(fs.readFileSync(out, "utf8"))[field];
+const entries = report.indeterminate;
 const shape = entries.filter((e) => / is not an (array|object)/.test(e));
 if (needle === "" ? shape.length > 0 : !entries.some((e) => e.includes(needle))) process.exit(1);
 if (entries.some((e) => e.includes("no registry was supplied"))) process.exit(1);
-' "$scratch/registry-$name.out" "$scratch/registry-$name.err" "$field" "$needle"; then
+if (errorNeedle !== "" && !report.errors.some((e) => e.includes(errorNeedle))) process.exit(1);
+' "$scratch/registry-$name.out" "$scratch/registry-$name.err" "$field" "$needle" "$error_needle"; then
         echo "  ✓ registry $name resolves as expected (exit $registry_status)"
     else
         err "registry $name (exit $registry_status, want $want_status): $(head -3 "$scratch/registry-$name.err")"
     fi
 done
+# The text report shows a malformed branch registry too, without gating on
+# it: the merge base governs the exit.
+set +e
+node "$support/devflow-policy.mjs" resolve --policy "$fixtures/policy.toml" \
+    --registry "$scratch/registry-branch-registry.json" --task-targets "$fixtures/task-targets.json" \
+    --merge-base-policy "$fixtures/policy.toml" --merge-base-registry "$fixtures/agent-registry.json" \
+    >"$scratch/registry-branch-text.out" 2>"$scratch/registry-branch-text.err"
+registry_status=$?
+set -e
+if [ "$registry_status" -eq 0 ] &&
+    grep -qF 'branch cross-validation indeterminate' "$scratch/registry-branch-text.out" &&
+    grep -qF 'registry families is not an array' "$scratch/registry-branch-text.out"; then
+    echo "  ✓ registry branch-registry-text reports the branch registry in the text report (exit 0)"
+else
+    err "registry branch-registry-text (exit $registry_status, want 0 with the branch indeterminate entry printed): $(head -3 "$scratch/registry-branch-text.err")"
+fi
 
 # harmon-devkit#2260: devkit's own schema-fixture corpus. It checks the schema
 # shapes (v3 tables, v2/v3 mixing, the v2 regression set) against
