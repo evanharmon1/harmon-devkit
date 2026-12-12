@@ -954,6 +954,10 @@ mkskill "$SRC/ai/skills/frontend/fe-one" fe-one
 # fe-one carries nested content (like the real skills' assets/ + references/).
 mkdir -p "$SRC/ai/skills/frontend/fe-one/assets" "$SRC/ai/skills/frontend/fe-one/references"
 echo "echo hi" >"$SRC/ai/skills/frontend/fe-one/assets/helper.sh"
+chmod +x "$SRC/ai/skills/frontend/fe-one/assets/helper.sh"
+ln -s helper.sh "$SRC/ai/skills/frontend/fe-one/assets/helper-link"
+ln -s absent "$SRC/ai/skills/frontend/fe-one/assets/dangling-link"
+echo "hidden content" >"$SRC/ai/skills/frontend/fe-one/assets/.hidden"
 echo "# reference doc" >"$SRC/ai/skills/frontend/fe-one/references/doc.md"
 mkdir -p "$SRC/ai/skills/emptycat" # a present-but-empty category
 touch "$SRC/ai/skills/emptycat/.gitkeep"
@@ -995,6 +999,138 @@ for entrypoint in sync:skills verify:skills verify:skills:offline; do
     expect_ok "manual include exposes task $entrypoint" task -d "$manual_consumer" "$entrypoint"
 done
 expect_ok "manual include installs the nested skill helper" test -f "$manual_consumer/vendored/skills/fe-one/assets/helper.sh"
+
+# Invalid category selectors fail through the actual consumer Task interface,
+# before managed files/provenance, local skills, or executable/link identity
+# change. A fresh scaffold must reject them too, rather than skip verification.
+cp "$manual_consumer/.skills-sync.yaml" "$TMPROOT/categories-valid.yaml"
+mkskill "$manual_consumer/vendored/skills/local-note" local-note "consumer-owned"
+categories_before="$(snapshot_path "$manual_consumer/vendored")"
+for selector in missing null universal '{"name": "universal"}' '[null]' '[42]' \
+    '[""]' '[["universal"]]' '[{"name": "universal"}]' \
+    '["\n"]' '["universal\nother"]' '["\r"]' \
+    '["\0"]' '["\u0000"]' '["univer\u0000sal"]'; do
+    cp "$TMPROOT/categories-valid.yaml" "$manual_consumer/.skills-sync.yaml"
+    yq -i 'del(.categories)' "$manual_consumer/.skills-sync.yaml"
+    # Load literal YAML escapes, including NUL, through the manifest parser;
+    # yq's assignment expression treats unicode escapes as literal text.
+    if [ "$selector" != missing ]; then
+        printf 'categories: %s\n' "$selector" >>"$manual_consumer/.skills-sync.yaml"
+    fi
+    for entrypoint in sync:skills verify:skills verify:skills:offline; do
+        expect_fail_contains "categories $selector rejected by $entrypoint" 'manifest: categories' \
+            task -d "$manual_consumer" "$entrypoint"
+    done
+    expect_ok "categories $selector preserves installed bytes and provenance" \
+        test "$categories_before" = "$(snapshot_path "$manual_consumer/vendored")"
+    expect_ok "categories $selector preserves executable permission" \
+        test -x "$manual_consumer/vendored/skills/fe-one/assets/helper.sh"
+    expect_ok "categories $selector preserves symlink target" \
+        test "$(readlink "$manual_consumer/vendored/skills/fe-one/assets/helper-link")" = helper.sh
+    expect_ok "categories $selector preserves dangling symlink" \
+        test -L "$manual_consumer/vendored/skills/fe-one/assets/dangling-link"
+    expect_ok "categories $selector creates no recovery journal" \
+        test ! -e "$manual_consumer/vendored/skills/.SKILLS_SYNC_JOURNAL"
+done
+
+fresh_categories="$TMPROOT/categories-fresh"
+mkdir -p "$fresh_categories/scripts"
+cp "$manual_consumer/Taskfile"*.yml "$fresh_categories/"
+cp "$SCRIPTS/sync-skills.sh" "$fresh_categories/scripts/"
+cp "$TMPROOT/categories-valid.yaml" "$fresh_categories/.skills-sync.yaml"
+yq -i 'del(.categories)' "$fresh_categories/.skills-sync.yaml"
+for entrypoint in sync:skills verify:skills verify:skills:offline; do
+    expect_fail_contains "fresh scaffold rejects missing categories in $entrypoint" 'manifest: categories' \
+        task -d "$fresh_categories" "$entrypoint"
+done
+expect_ok "invalid fresh selector creates no destination" test ! -e "$fresh_categories/vendored"
+
+cp "$TMPROOT/categories-valid.yaml" "$manual_consumer/.skills-sync.yaml"
+yq -i '.categories = []' "$manual_consumer/.skills-sync.yaml"
+for entrypoint in sync:skills verify:skills verify:skills:offline; do
+    expect_ok "explicit empty categories passes $entrypoint" task -d "$manual_consumer" "$entrypoint"
+done
+expect_ok "explicit empty categories removes only managed skills" \
+    test ! -e "$manual_consumer/vendored/skills/fe-one"
+expect_ok "explicit empty categories keeps the local skill" \
+    test -f "$manual_consumer/vendored/skills/local-note/SKILL.md"
+cp "$TMPROOT/categories-valid.yaml" "$manual_consumer/.skills-sync.yaml"
+expect_ok "valid categories restore the managed installation" task -d "$manual_consumer" sync:skills
+
+# Byte equality is insufficient: direct helper execution and link semantics
+# are part of the installed artifact, regardless of ambient Git settings.
+manual_assets="$manual_consumer/vendored/skills/fe-one/assets"
+chmod -x "$manual_assets/helper.sh"
+expect_fail_contains "public verify detects lost executable permission" "vendored skill 'fe-one' differs" \
+    task -d "$manual_consumer" verify:skills
+chmod +x "$manual_assets/helper.sh"
+chmod u-x "$manual_assets/helper.sh"
+expect_fail_contains "public verify detects lost owner execute bit even with group/other execute set" "vendored skill 'fe-one' differs" \
+    task -d "$manual_consumer" verify:skills
+chmod u+x "$manual_assets/helper.sh"
+chmod +x "$manual_assets/.hidden"
+expect_fail_contains "public verify detects added executable permission on hidden files" "vendored skill 'fe-one' differs" \
+    task -d "$manual_consumer" verify:skills
+chmod -x "$manual_assets/.hidden"
+rm "$manual_assets/helper-link"
+cp "$manual_assets/helper.sh" "$manual_assets/helper-link"
+expect_fail_contains "public verify rejects a same-byte file replacing a symlink" "vendored skill 'fe-one' differs" \
+    task -d "$manual_consumer" verify:skills
+rm "$manual_assets/helper-link"
+ln -s ./helper.sh "$manual_assets/helper-link"
+expect_fail_contains "public verify detects a changed link target resolving to the same file" "vendored skill 'fe-one' differs" \
+    task -d "$manual_consumer" verify:skills
+rm "$manual_assets/helper-link"
+ln -s helper.sh "$manual_assets/helper-link"
+rm "$manual_assets/dangling-link"
+ln -s other-absent "$manual_assets/dangling-link"
+expect_fail_contains "public verify detects changed dangling link targets" "vendored skill 'fe-one' differs" \
+    task -d "$manual_consumer" verify:skills
+expect_ok "sync repairs artifact identity drift" task -d "$manual_consumer" sync:skills
+expect_ok "public verify accepts intact executable and dangling-link identity" \
+    task -d "$manual_consumer" verify:skills
+
+cat >"$TMPROOT/flatten-links.gitconfig" <<'EOF'
+[core]
+    symlinks = false
+EOF
+expect_ok "ambient core.symlinks=false preserves authoritative reference links" \
+    env GIT_CONFIG_GLOBAL="$TMPROOT/flatten-links.gitconfig" \
+    task -d "$manual_consumer" verify:skills
+rm "$manual_assets/helper-link" "$manual_assets/dangling-link"
+printf helper.sh >"$manual_assets/helper-link"
+printf absent >"$manual_assets/dangling-link"
+expect_fail_contains "ambient core.symlinks=false cannot hide target-text files replacing links" "vendored skill 'fe-one' differs" \
+    env GIT_CONFIG_GLOBAL="$TMPROOT/flatten-links.gitconfig" \
+    task -d "$manual_consumer" verify:skills
+expect_ok "sync restores links despite ambient core.symlinks=false" \
+    env GIT_CONFIG_GLOBAL="$TMPROOT/flatten-links.gitconfig" \
+    task -d "$manual_consumer" sync:skills
+expect_ok "sync restores the real symlink type" test -L "$manual_assets/helper-link"
+expect_ok "sync restores the dangling symlink type" test -L "$manual_assets/dangling-link"
+expect_ok "restored links verify despite ambient core.symlinks=false" \
+    env GIT_CONFIG_GLOBAL="$TMPROOT/flatten-links.gitconfig" \
+    task -d "$manual_consumer" verify:skills
+
+cat >"$TMPROOT/ignore-diff" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+chmod +x "$TMPROOT/ignore-diff"
+cat >"$TMPROOT/ignore-mode.gitconfig" <<EOF
+[core]
+    filemode = false
+[diff]
+    external = $TMPROOT/ignore-diff
+EOF
+chmod -x "$manual_assets/helper.sh"
+expect_fail_contains "ambient Git filemode and external diff cannot hide mode drift" "vendored skill 'fe-one' differs" \
+    env GIT_CONFIG_GLOBAL="$TMPROOT/ignore-mode.gitconfig" GIT_EXTERNAL_DIFF="$TMPROOT/ignore-diff" \
+    task -d "$manual_consumer" verify:skills
+chmod +x "$manual_assets/helper.sh"
+echo 'local changes are outside the managed set' >>"$manual_consumer/vendored/skills/local-note/SKILL.md"
+expect_ok "authoritative verification still ignores unrelated local edits" \
+    task -d "$manual_consumer" verify:skills
 
 # Before the first sync there is no provenance -> drift checks skip cleanly.
 # This is what keeps a fresh scaffold's CI + pre-push green until first sync.
