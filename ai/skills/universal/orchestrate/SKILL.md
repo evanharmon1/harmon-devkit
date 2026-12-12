@@ -410,8 +410,9 @@ naming the `ready` issues, the `waiting` issues with every reason, the
 
 The ready set lands directly, through one PR per issue into the default branch,
 until batch provisioning lands; batch landing is separate work. An issue is
-ready when it is open, carries no `human`, `umbrella` or `claim:*` label and no
-`stage:integration` label unless it has a lane in this plan, and:
+ready when it is open, carries no `human` or `umbrella` label, no ownership
+label (`claim:*` or legacy `agent:*`, in any case), and no `stage:integration`
+label unless it has a lane in this plan, and:
 
 - **Prerequisites.** Every prerequisite (each `blocked_by` issue and each
   overlap merge dependency's `before`) is `done` in the plan, which means merged
@@ -420,21 +421,42 @@ ready when it is open, carries no `human`, `umbrella` or `claim:*` label and no
 - **File surface.** No live lane's effective fence may overlap the issue's
   candidate files or planned fence. The comparison is glob-aware and within one
   repository. A recorded `split` overlap of the pair exempts only the paths it
-  covers. A live lane is a retained lane holding a Working slot, a provisioned
-  lane (its run directory exists), or any recorded lane of a plan that records
-  lanes only at dispatch.
+  covers. A live lane is a provisioned lane (its run directory exists) or a
+  retained lane holding a Working slot; the writers already refuse an
+  unresolved fence overlap between recorded lanes.
+- **Older plans with waves.** An issue in a wave that is not released waits
+  (see [Older plans with waves](#older-plans-with-waves)). A plan without waves
+  has no such barrier.
 
 Run `ready` after each step 7 recompute and immediately before each dispatch.
 Take ready issues in the operator's preference order (higher-impact first
-unless told otherwise). A ready entry that names a `lane` already has a planned,
-unprovisioned lane: provision that lane with `assets/provision-lane.mjs`, and
-never add the issue again. Otherwise record its lane with `add-issue`, then
-provision it. The validator fails closed as well: in a plan that records lanes
-only at dispatch, a lane whose prerequisite is not `done` is invalid, so no
-writer can publish it. A plan published before the ready set keeps its legacy
-ordering field valid and resumable. The field carries no dispatch meaning, the
-ready set governs that plan too, and `plan-revise.mjs`'s header documents the
-commands that maintain it.
+unless told otherwise). A ready entry that names a `lane` already has a
+recorded, unprovisioned lane: provision that lane with
+`assets/provision-lane.mjs`, and never add the issue again. A recorded lane that
+`ready` lists as waiting is not provisioned until it is ready. An entry with no
+`lane` gets one with `add-issue`, then is provisioned. The validator fails
+closed as well: in a plan without waves, a lane whose `blocked_by` prerequisite
+is not `done` is invalid, so no writer can publish it. An overlap's merge
+dependency may still be recorded for an unprovisioned lane with
+`plan-revise.mjs overlap`; `ready` holds that lane until its predecessor merges.
+
+#### Older plans with waves
+
+A plan published before the ready set may carry numbered waves. It stays valid
+and resumable, and the ready set governs its dispatch, with one addition: the
+wave-release barrier still holds, so an issue in an unreleased wave is never
+ready. Wave boundaries express preference order; `blocked_by` and overlap merge
+prerequisites express code dependencies. Wave 1 is implicitly released. To
+release the next wave, every issue in earlier waves must be `done` or
+`handed-off` with a bound PR, and every merge prerequisite of an issue being
+released must be `done`. A parked draft or merge-ready queue head qualifies
+only after the live handoff check passes; labels alone prove nothing. Record
+that check with `plan-revise.mjs handoff --issue <n> --pr <n> --check-result <gate.json> --reason <evidence>`
+before releasing the next wave. Then use `dev-flow-support/assets/plan-revise.mjs
+wave-release --wave <n> --reason <handoff-evidence>` with the common revision
+arguments below. It appends a validated, digest-chained revision with
+`released: true` on the next wave, and refuses a skipped wave, incomplete
+predecessor handoffs, or an unmerged prerequisite. New plans carry no waves.
 
 Being ready establishes eligibility; dispatch must respect both Working lanes
 (`max_parallel_agents`) and all in-flight issues (`max_in_flight`, defaulting

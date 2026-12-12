@@ -2878,18 +2878,32 @@ const rows = [
     overlaps: [{ issue_a: 1, issue_b: 2, paths: ['f/2.txt'], resolution: 'serialize', merge_dependency: { before: 2, after: 1 } }] }), {}, {}, 2, false, 'live lane lane-1 holds f/2.txt'],
   ['disjoint fence', plan({ issues: [issue(1), issue(2)], lanes: [lane(1, ['g/**'])] }), {}, {}, 2, true, undefined],
   ['another repository', plan({ repo: 'example/repo', issues: [issue(1, { repo: 'example/other', url: 'https://github.com/example/other/issues/1' }), issue(2)],
-    lanes: [lane(1, ['f/**'], { repo: 'example/other' })] }), {}, {}, 2, true, undefined],
+    lanes: [lane(1, ['f/**'], { repo: 'example/other' })] }), {}, { provisioned: () => true }, 2, true, undefined],
   ['retained Working lane holds', plan({ issues: [issue(1, { verdict: 'handed-off', pr: 9 }), issue(2)],
     retained_lanes: [{ lane: lane(1, ['f/**']), policy: {}, state: 'working' }] }), {}, {}, 2, false, 'live lane lane-1 holds'],
   ['idle retained lane does not', plan({ issues: [issue(1, { verdict: 'handed-off', pr: 9 }), issue(2)],
     retained_lanes: [{ lane: lane(1, ['f/**']), policy: {}, state: 'idle' }] }), {}, {}, 2, true, undefined],
   // challenge-r1-codex-adversarial-11: an older plan's planned, unprovisioned lane is named for provisioning.
   ['older plan: planned lane is named', plan({ issues: [issue(1), issue(2)], waves: [{ number: 1, issues: [1, 2] }],
-    lanes: [lane(1, ['f/**'], { wave: 1 }), lane(2, ['f/2.txt'], { wave: 1 })] }), {}, {}, 2, true, 'lane-2'],
+    lanes: [lane(1, ['f/**'], { wave: 1 }), lane(2, ['f/2.txt'], { wave: 1 })] }), {}, { provisioned: () => false }, 2, true, 'lane-2'],
   ['older plan: provisioned lane holds', plan({ issues: [issue(1), issue(2)], waves: [{ number: 1, issues: [1, 2] }],
     lanes: [lane(1, ['f/**'], { wave: 1 }), lane(2, ['f/2.txt'], { wave: 1 })] }), {}, { provisioned: (entry) => entry.issue === 1 }, 2, false, 'live lane lane-1 holds'],
   // Live issue state; challenge-r1-codex-adversarial-2 adds umbrella and an unowned stage:integration.
   ['claimed', plan({ issues: [issue(2)] }), { 2: open(['claim:gpt']) }, {}, 2, false, 'carries claim:gpt'],
+  // challenge-r2-codex-adversarial-9: the claim workflow's ownership labels, any case.
+  ['legacy agent claim', plan({ issues: [issue(2)] }), { 2: open(['agent:codex']) }, {}, 2, false, 'carries agent:codex'],
+  ['claim label in another case', plan({ issues: [issue(2)] }), { 2: open(['Claim:GPT']) }, {}, 2, false, 'carries Claim:GPT'],
+  // challenge-r2-codex-adversarial-5: an older plan keeps its wave-release barrier.
+  ['unreleased wave waits', plan({ issues: [issue(1), issue(2)], waves: [{ number: 1, issues: [1] }, { number: 2, issues: [2] }],
+    lanes: [lane(1, undefined, { wave: 1 }), lane(2, undefined, { wave: 2 })] }), {}, {}, 2, false, 'wave 2 not released'],
+  ['released wave is eligible', plan({ issues: [issue(1), issue(2)], waves: [{ number: 1, issues: [1] }, { number: 2, issues: [2], released: true }],
+    lanes: [lane(1, undefined, { wave: 1 }), lane(2, undefined, { wave: 2 })] }), {}, {}, 2, true, 'lane-2'],
+  ['first wave is implicitly released', plan({ issues: [issue(1), issue(2)], waves: [{ number: 1, issues: [1] }, { number: 2, issues: [2] }],
+    lanes: [lane(1, undefined, { wave: 1 }), lane(2, undefined, { wave: 2 })] }), {}, { provisioned: () => false }, 1, true, 'lane-1'],
+  // challenge-r2-codex-adversarial-6: a recorded, unprovisioned lane is not provisioned while an
+  // overlap's merge dependency is unmerged; the overlap itself may be recorded.
+  ['recorded lane waits on its merge dependency', plan({ issues: [issue(1, { verdict: 'handed-off', pr: 9 }), issue(2)], lanes: [lane(2)],
+    overlaps: [{ issue_a: 1, issue_b: 2, paths: ['f/2.txt'], resolution: 'serialize', merge_dependency: { before: 1, after: 2 } }] }), {}, {}, 2, false, 'prerequisite 1'],
   ['human', plan({ issues: [issue(2)] }), { 2: open(['Human']) }, {}, 2, false, 'carries Human'],
   ['umbrella', plan({ issues: [issue(2)] }), { 2: open(['umbrella']) }, {}, 2, false, 'carries umbrella'],
   ['integration owned elsewhere', plan({ issues: [issue(2)] }), { 2: open(['stage:integration']) }, {}, 2, false, 'carries stage:integration'],
@@ -2898,23 +2912,26 @@ const rows = [
   ['closed', plan({ issues: [issue(2)] }), { 2: { ...open(), state: 'closed' } }, {}, 2, false, 'recompute the plan'],
 ]
 for (const [name, wire, overrides, options, number, ready, detail] of rows) {
-  const result = readySet(wire, { live: liveFor(wire, overrides), ...options })
+  // Issue 1's lane is the provisioned peer unless a row says otherwise.
+  const result = readySet(wire, { live: liveFor(wire, overrides), provisioned: (entry) => entry.issue === 1, ...options })
   const found = [...result.ready, ...result.waiting].find((entry) => entry.issue === number)
   assert.ok(found, `${name}: issue ${number} missing from ${JSON.stringify(result)}`)
   assert.equal(result.ready.includes(found), ready, `${name}: ${JSON.stringify(found)}`)
   assert.ok(ready ? found.lane === detail : found.reasons.some((reason) => reason.includes(detail)), `${name}: ${JSON.stringify(found)}`)
   assert.ok(!('landing' in found) && !('risk' in found), `${name}: direct landing only: ${JSON.stringify(found)}`)
 }
-// A recorded lane in a plan without waves is dispatched, never ready again.
-const dispatched = readySet(plan({ issues: [issue(2)], lanes: [lane(2)] }), { live: {} })
-assert.deepEqual(dispatched.dispatched, [{ issue: 2, url: 'https://github.com/example/repo/issues/2', lane: 'lane-2', provisioned: false }])
+// A provisioned lane is dispatched, never ready again; an unprovisioned one is named for provisioning.
+const recorded = plan({ issues: [issue(2)], lanes: [lane(2)] })
+const dispatched = readySet(recorded, { live: {}, provisioned: () => true })
+assert.deepEqual(dispatched.dispatched, [{ issue: 2, url: 'https://github.com/example/repo/issues/2', lane: 'lane-2', provisioned: true }])
+assert.deepEqual(readySet(recorded, { live: liveFor(recorded) }).ready, [{ issue: 2, url: 'https://github.com/example/repo/issues/2', lane: 'lane-2' }])
 assert.throws(() => readySet(plan({ issues: [issue(2)] }), { live: {} }), /no live state/)
 console.log(`  PASS: readySet table (${rows.length} rows)`)
 READY_TABLE
 
 # The command reads live state with GET only, writes nothing, and refuses a
 # failed read. Its fixture is the wave-less corpus plan: #2 waits on handed-off
-# #1, and #3's recorded lane is dispatched.
+# #1, and #3's recorded, unprovisioned lane is ready to provision.
 ready_repo="$(new_repo ready-cli)"
 ready_dir="$ready_repo/.git/dev-flow-v2/slates/ready-set"
 mkdir -p "$ready_dir" "$tmp/ready-bin"
@@ -2944,8 +2961,8 @@ chmod +x "$tmp/ready-bin/gh"
 before_ready="$(cat "$ready_dir/plan.json")"
 ready_out="$(cd "$ready_repo" && PATH="$tmp/ready-bin:$PATH" READY_GH_LOG="$tmp/ready-gh.log" node "$reviser" ready --slate ready-set)" ||
     fail "ready command failed: $ready_out"
-jq -e '.ready == [] and (.waiting | map(.issue)) == [2] and (.waiting[0].reasons == ["prerequisite 1 is not merged to the default branch"])
-  and (.dispatched | map(.issue)) == [3] and .plan_revision == 0' <<<"$ready_out" >/dev/null ||
+jq -e '(.waiting | map(.issue)) == [2] and (.waiting[0].reasons == ["prerequisite 1 is not merged to the default branch"])
+  and .ready == [{issue: 3, url: "https://github.com/example/repo/issues/3", lane: "lane-3"}] and .dispatched == [] and .plan_revision == 0' <<<"$ready_out" >/dev/null ||
     fail "ready command output wrong: $ready_out"
 [ "$(cat "$ready_dir/plan.json")" = "$before_ready" ] || fail "ready command changed the plan"
 [ ! -e "$ready_repo/.git/dev-flow-v2/locks/ready-set.json" ] || fail "ready command took the slate lock"
@@ -2999,5 +3016,18 @@ ready_move_cmd --reverified 2 >/dev/null || fail "base-move refused a waiting is
 jq -e --arg base "$ready_move" '.revisions[-1].plan | .base_sha == $base and (.issues | map(.number)) == [1,2,3,4] and (.lanes | map(.issue)) == [3,4]' "$ready_dir/plan.json" >/dev/null ||
     fail "base-move with a waiting issue's re-verification wrote the wrong plan"
 pass "base-move accepts a waiting issue's re-verification in a plan without waves"
+
+# challenge-r2-codex-adversarial-6: an overlap is recorded on a plan without
+# waves between two recorded, unprovisioned lanes, and `ready` then holds the
+# later one until the earlier merges.
+(cd "$ready_repo" && node "$reviser" overlap --slate ready-set --session alice --owner-token "$(cat "$tmp/token-ready")" \
+    --lane-a lane-3 --lane-b lane-4 --path f/3.txt --resolution serialize --before 3 --after 4 --reason "shared validator") >/dev/null ||
+    fail "overlap refused on a plan without waves"
+ready_after="$(cd "$ready_repo" && PATH="$tmp/ready-bin:$PATH" READY_GH_LOG="$tmp/ready-gh.log" node "$reviser" ready --slate ready-set)" ||
+    fail "ready failed after the overlap: $ready_after"
+jq -e '(.ready | map(.issue)) == [3] and (.waiting | map(.issue)) == [2, 4]
+  and (.waiting[] | select(.issue == 4) | .lane == "lane-4" and (.reasons | index("prerequisite 3 is not merged to the default branch")) != null)' <<<"$ready_after" >/dev/null ||
+    fail "ready after the overlap is wrong: $ready_after"
+pass "an overlap is recorded between unprovisioned lanes and ready holds the later lane"
 
 echo "test-plan-revise: all cases passed"

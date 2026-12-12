@@ -1551,11 +1551,15 @@ for surface in "$template" ai/skills/universal/orchestrate/SKILL.md; do
         grep -Fq "$required" "$surface" || fail "$surface omits the ready-set contract: $required"
     done
 done
-for surface in "$template" ai/skills/universal/orchestrate/SKILL.md \
+for surface in "$template" \
     ai/skills/universal/orchestrate/assets/resume-slate.mjs \
     ai/skills/universal/orchestrate/assets/lane-brief-values.mjs; do
     ! grep -Eiq 'wave' "$surface" || fail "$surface still speaks of waves: $(grep -Ein 'wave' "$surface" | head -1)"
 done
+# The skill names waves only in § Ready set, for older plans that carry them.
+outside_ready="$(awk '/^### /{inside = ($0 == "### Ready set")} !inside' ai/skills/universal/orchestrate/SKILL.md)"
+! grep -Eiq 'wave' <<<"$outside_ready" || fail "orchestrate SKILL.md speaks of waves outside § Ready set: $(grep -Ei 'wave' <<<"$outside_ready" | head -1)"
+grep -Fq '#### Older plans with waves' ai/skills/universal/orchestrate/SKILL.md || fail "orchestrate SKILL.md lost the wave-release barrier for older plans"
 
 # Every activation path checks capacity under the outer plan mutex before any dispatch mutex.
 dispatch_contract="$(tr '\n' ' ' <ai/skills/universal/orchestrate/SKILL.md | tr -s '[:space:]' ' ')"

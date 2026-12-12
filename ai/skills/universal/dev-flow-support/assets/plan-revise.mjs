@@ -904,20 +904,23 @@ function workingLanes(plan) {
 // {state, labels} read from GitHub, and `provisioned(lane)` says whether a
 // lane's run directory exists.
 //
-// A live lane is a retained lane holding a Working slot, a provisioned lane,
-// or any lane of a plan without waves (it records a lane only at dispatch). A
-// live lane's effective fence may not overlap the issue's candidate files or
-// planned fence, except on a path a recorded `split` overlap of the pair
-// covers. An issue that already has a planned, unprovisioned lane is listed
-// with that lane, which is provisioned rather than added again.
+// A live lane is a provisioned lane (its run directory exists) or a retained
+// lane holding a Working slot. A live lane's effective fence may not overlap
+// the issue's candidate files or planned fence, except on a path a recorded
+// `split` overlap of the pair covers; the writers already refuse an
+// unresolved fence overlap between recorded lanes. An issue with a recorded,
+// unprovisioned lane is evaluated like any other and listed with that lane,
+// which is provisioned only once it is ready, never added again. A plan that
+// still has waves keeps its release barrier: an issue in an unreleased wave
+// (wave 1 is implicitly released) waits.
 export function readySet(wire, { live, provisioned = () => false }) {
   const plan = planGraph(wire)
   const verdict = new Map(plan.issues.map((issue) => [issue.number, issue.verdict]))
   const predecessors = new Map(plan.issues.map((issue) => [issue.number, new Set(issue.blocked_by ?? [])]))
   for (const overlap of plan.overlaps) predecessors.get(overlap.merge_dependency.after)?.add(overlap.merge_dependency.before)
-  const waved = Array.isArray(plan.waves)
+  const waveOf = new Map((plan.waves ?? []).flatMap((wave) => wave.issues.map((number) => [number, wave])))
   const liveLanes = [
-    ...plan.lanes.filter((lane) => !waved || provisioned(lane)),
+    ...plan.lanes.filter((lane) => provisioned(lane)),
     ...(plan.retained_lanes ?? []).filter((entry) => entry.state === 'working').map((entry) => entry.lane),
   ]
   const glob = (pattern) => /[*?]/.test(pattern)
@@ -939,11 +942,14 @@ export function readySet(wire, { live, provisioned = () => false }) {
     if (!state || !Array.isArray(state.labels)) throw new Refusal(`no live state for issue ${issue.url}`)
     const reasons = []
     if (state.state !== 'open') reasons.push('the issue is closed; recompute the plan')
+    // Ownership labels match the claim workflow: claim:* and legacy agent:*, any case.
     for (const label of state.labels) {
       const name = label.toLowerCase()
-      if (['human', 'umbrella'].includes(name) || label.startsWith('claim:') ||
+      if (['human', 'umbrella'].includes(name) || name.startsWith('claim:') || name.startsWith('agent:') ||
           (name === 'stage:integration' && !own)) reasons.push(`the issue carries ${label}`)
     }
+    const wave = waveOf.get(key)
+    if (wave && wave.number !== 1 && wave.released !== true) reasons.push(`wave ${wave.number} not released`)
     for (const prerequisite of predecessors.get(key)) {
       if (verdict.get(prerequisite) !== 'done') reasons.push(`prerequisite ${prerequisite} is not merged to the default branch`)
     }
