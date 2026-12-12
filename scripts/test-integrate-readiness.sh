@@ -6769,6 +6769,7 @@ STUB
     # Calls that reach the gh stub without the timeout stub's marker went
     # around run_gh; the bounded cases below require there are none.
     export PROMOTE_UNWRAPPED_LOG="$promote_fixture/unwrapped"
+    unset PROMOTE_VIA_TIMEOUT # only the timeout stub sets it, for its own child
     cat >"$PROMOTE_WOULD_HANG" <<'STUB'
 #!/usr/bin/env bash
 cross=false
