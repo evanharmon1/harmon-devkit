@@ -2840,4 +2840,141 @@ JS
 )
 pass 'AC5 end-to-end keep-claim-through-integration lifecycle verified'
 
+# -- ready set (harmon-devkit#2273) -------------------------------------------
+# readySet() is pure: one table row per rule, each naming the issue under test
+# and whether it is ready, plus the reason fragment when it waits.
+REVISER="$reviser" node --input-type=module <<'READY_TABLE'
+import assert from 'node:assert/strict'
+const { readySet } = await import(process.env.REVISER)
+const issue = (number, extra = {}) => ({ number, title: `Issue ${number}`, url: `https://github.com/example/repo/issues/${number}`,
+  verdict: 'valid', candidate_files: [`f/${number}.txt`], blocked_by: [], ...extra })
+const lane = (number, fence = [`f/${number}.txt`], extra = {}) => ({ lane: `lane-${number}`, issue: number, branch: `feat/${number}`,
+  run_id: `run-${number}`, fence: fence.map((path) => ({ path })), expansions: [], ...extra })
+const batch = (branch, state, issues) => ({ branch, state, start_sha: 'a'.repeat(40), governing_sha: 'a'.repeat(40), issues })
+const plan = (extra) => ({ base_sha: 'a'.repeat(40), issues: [], overlaps: [], lanes: [], ...extra })
+const open = (labels = []) => ({ state: 'open', labels, owner_type: 'User' })
+const liveFor = (wire, overrides = {}) => Object.fromEntries(wire.issues.map((entry) => [entry.number, overrides[entry.number] ?? open(['risk:low'])]))
+// B (#2) is blocked by A (#1) throughout; `a` is A's plan record.
+const pair = (a, extra = {}) => plan({ issues: [issue(1, a), issue(2, { blocked_by: [1] })], ...extra })
+const batched = open(['risk:low', 'batched'])
+const rows = [
+  // AC2: batched in the same batch, or a sealed one ahead, is ready; a later batch is not.
+  ['same batch', pair({}, { batches: [batch('batch/one', 'filling', [1, 2])] }), { 1: batched }, {}, 2, true, 'batch batch/one'],
+  ['joins the filling batch as a non-member', pair({}, { batches: [batch('batch/one', 'filling', [1])] }), { 1: batched }, {}, 2, true, 'batch batch/one'],
+  ['sealed batch ahead', pair({}, { batches: [batch('batch/zero', 'sealed', [1]), batch('batch/one', 'filling', [2])] }), { 1: batched }, {}, 2, true, 'batch batch/one'],
+  ['prerequisite in a later batch', pair({}, { batches: [batch('batch/zero', 'sealed', [2]), batch('batch/one', 'filling', [1])] }), { 1: batched }, {}, 2, false, 'not batched in batch/zero'],
+  ['member whose lane PR has not merged', pair({}, { batches: [batch('batch/one', 'filling', [1, 2])] }), {}, {}, 2, false, 'not batched'],
+  // AC3: at or above alone_at_risk, unknown Risk, or a direct PR needs the prerequisite landed.
+  ['critical lands alone', pair({}, { batches: [batch('batch/one', 'filling', [1, 2])] }), { 1: batched, 2: open(['risk:critical']) }, {}, 2, false, 'not on the default branch (alone landing)'],
+  ['raised threshold', pair({}, { batches: [batch('batch/one', 'filling', [1, 2])] }), { 1: batched, 2: open(['risk:high']) }, { aloneAtRisk: 'high' }, 2, false, '(alone landing)'],
+  ['below the threshold', pair({}, { batches: [batch('batch/one', 'filling', [1, 2])] }), { 1: batched, 2: open(['risk:high']) }, {}, 2, true, 'batch batch/one'],
+  ['unknown Risk lands alone', pair({}, { batches: [batch('batch/one', 'filling', [1, 2])] }), { 1: batched, 2: open([]) }, {}, 2, false, '(alone landing)'],
+  ['conflicting Risk lands alone', pair({}, { batches: [batch('batch/one', 'filling', [1, 2])] }), { 1: batched, 2: open(['risk:low', 'risk:high']) }, {}, 2, false, '(alone landing)'],
+  ['organization Risk is unread', pair({}, { batches: [batch('batch/one', 'filling', [1, 2])] }), { 1: batched, 2: { ...open(['risk:low']), owner_type: 'Organization' } }, {}, 2, false, '(alone landing)'],
+  ['direct PR, handed-off prerequisite', pair({ verdict: 'handed-off', pr: 9 }), {}, {}, 2, false, 'not on the default branch (direct landing)'],
+  ['direct PR, merged prerequisite', pair({ verdict: 'done' }), {}, {}, 2, true, 'direct'],
+  ['critical, merged prerequisite', pair({ verdict: 'done' }, { batches: [batch('batch/one', 'filling', [2])] }), { 2: open(['risk:critical']) }, {}, 2, true, 'alone'],
+  ['merge dependency is a prerequisite', plan({ issues: [issue(1, { verdict: 'handed-off', pr: 9 }), issue(2)],
+    overlaps: [{ issue_a: 1, issue_b: 2, paths: ['x'], resolution: 'serialize', merge_dependency: { before: 1, after: 2 } }] }), {}, {}, 2, false, 'prerequisite 1'],
+  // AC4: a live lane's effective fence, glob-aware, keeps an issue waiting.
+  ['literal path held', plan({ issues: [issue(1), issue(2)], lanes: [lane(1, ['f/2.txt'])] }), {}, {}, 2, false, 'live lane lane-1 holds f/2.txt'],
+  ['glob holds the path', plan({ issues: [issue(1), issue(2)], lanes: [lane(1, ['f/**'])] }), {}, {}, 2, false, 'live lane lane-1 holds f/2.txt'],
+  ['expansion holds the path', plan({ issues: [issue(1), issue(2)], lanes: [lane(1, ['g.txt'], { expansions: [{ path: 'f/2.txt', at: '2026-01-01T00:00:00Z', reason: 'r' }] })] }), {}, {}, 2, false, 'holds f/2.txt'],
+  ['split overlap may share', plan({ issues: [issue(1), issue(2)], lanes: [lane(1, ['f/**'])],
+    overlaps: [{ issue_a: 1, issue_b: 2, paths: ['f/2.txt'], resolution: 'split', merge_dependency: { before: 2, after: 1 } }] }), {}, {}, 2, true, 'direct'],
+  ['serialize overlap still waits', plan({ issues: [issue(1), issue(2)], lanes: [lane(1, ['f/**'])],
+    overlaps: [{ issue_a: 1, issue_b: 2, paths: ['f/2.txt'], resolution: 'serialize', merge_dependency: { before: 2, after: 1 } }] }), {}, {}, 2, false, 'live lane lane-1 holds f/2.txt'],
+  ['disjoint fence', plan({ issues: [issue(1), issue(2)], lanes: [lane(1, ['g/**'])] }), {}, {}, 2, true, 'direct'],
+  ['another repository', plan({ repo: 'example/repo', issues: [issue(1, { repo: 'example/other', url: 'https://github.com/example/other/issues/1' }), issue(2)],
+    lanes: [lane(1, ['f/**'], { repo: 'example/other' })] }), {}, {}, 2, true, 'direct'],
+  ['retained Working lane holds', plan({ issues: [issue(1, { verdict: 'handed-off', pr: 9 }), issue(2)],
+    retained_lanes: [{ lane: lane(1, ['f/**']), policy: {}, state: 'working' }] }), {}, {}, 2, false, 'live lane lane-1 holds'],
+  ['idle retained lane does not', plan({ issues: [issue(1, { verdict: 'handed-off', pr: 9 }), issue(2)],
+    retained_lanes: [{ lane: lane(1, ['f/**']), policy: {}, state: 'idle' }] }), {}, {}, 2, true, 'direct'],
+  ['older plan: unprovisioned lane does not hold', plan({ issues: [issue(1), issue(2)], waves: [{ number: 1, issues: [1, 2] }],
+    lanes: [lane(1, ['f/**'], { wave: 1 }), lane(2, ['f/2.txt'], { wave: 1 })] }), {}, {}, 2, true, 'direct'],
+  ['older plan: provisioned lane holds', plan({ issues: [issue(1), issue(2)], waves: [{ number: 1, issues: [1, 2] }],
+    lanes: [lane(1, ['f/**'], { wave: 1 }), lane(2, ['f/2.txt'], { wave: 1 })] }), {}, { provisioned: (entry) => entry.issue === 1 }, 2, false, 'live lane lane-1 holds'],
+  // Live issue state.
+  ['claimed', plan({ issues: [issue(2)] }), { 2: open(['risk:low', 'claim:gpt']) }, {}, 2, false, 'carries claim:gpt'],
+  ['human', plan({ issues: [issue(2)] }), { 2: open(['Human']) }, {}, 2, false, 'carries Human'],
+  ['closed', plan({ issues: [issue(2)] }), { 2: { ...open(), state: 'closed' } }, {}, 2, false, 'recompute the plan'],
+]
+for (const [name, wire, overrides, options, number, ready, detail] of rows) {
+  const result = readySet(wire, { live: liveFor(wire, overrides), ...options })
+  const found = [...result.ready, ...result.waiting].find((entry) => entry.issue === number)
+  assert.ok(found, `${name}: issue ${number} missing from ${JSON.stringify(result)}`)
+  assert.equal(result.ready.includes(found), ready, `${name}: ${JSON.stringify(found)}`)
+  assert.ok(ready ? found.landing === detail : found.reasons.some((reason) => reason.includes(detail)), `${name}: ${JSON.stringify(found)}`)
+}
+// A recorded lane in a plan without waves is dispatched, never ready again.
+const dispatched = readySet(plan({ issues: [issue(2)], lanes: [lane(2)] }), { live: {} })
+assert.deepEqual(dispatched.dispatched, [{ issue: 2, url: 'https://github.com/example/repo/issues/2', lane: 'lane-2', provisioned: false }])
+assert.throws(() => readySet(plan({ issues: [issue(2)] }), { live: {} }), /no live state/)
+assert.throws(() => readySet(plan({ issues: [issue(2)] }), { live: liveFor(plan({ issues: [issue(2)] })), aloneAtRisk: 'severe' }), /--alone-at-risk/)
+console.log(`  PASS: readySet table (${rows.length} rows)`)
+READY_TABLE
+
+# The command reads live state with GET only, writes nothing, and refuses a
+# failed read. Its fixture is the wave-less corpus plan: #2 waits on handed-off
+# #1, and #3's recorded lane is dispatched.
+ready_repo="$(new_repo ready-cli)"
+ready_dir="$ready_repo/.git/dev-flow-v2/slates/ready-set"
+mkdir -p "$ready_dir" "$tmp/ready-bin"
+cp "$source_root/ai/schemas/fixtures/plan/valid/waveless-waiting-issue.json" "$ready_dir/plan.json"
+cat >"$tmp/ready-bin/gh" <<'READY_GH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"${READY_GH_LOG:?}"
+[ "$1 $2 $3 $4 $5" = 'api --hostname github.com --method GET' ] || { echo "unexpected gh call: $*" >&2; exit 1; }
+[ "${READY_GH_FAIL:-}" != yes ] || { echo 'simulated read failure' >&2; exit 1; }
+case "$6" in
+repos/example/repo) printf '{"owner":{"type":"User"}}\n' ;;
+repos/example/repo/issues/*)
+    n="${6##*/}"
+    printf '{"number":%s,"html_url":"https://github.com/example/repo/issues/%s","state":"open","labels":[{"name":"risk:low"}]}\n' "$n" "$n" ;;
+*) echo "unexpected endpoint: $6" >&2; exit 1 ;;
+esac
+READY_GH
+chmod +x "$tmp/ready-bin/gh"
+before_ready="$(cat "$ready_dir/plan.json")"
+ready_out="$(cd "$ready_repo" && PATH="$tmp/ready-bin:$PATH" READY_GH_LOG="$tmp/ready-gh.log" node "$reviser" ready --slate ready-set)" ||
+    fail "ready command failed: $ready_out"
+jq -e '.ready == [] and (.waiting | map(.issue)) == [2] and (.waiting[0].reasons == ["prerequisite 1 is not on the default branch (direct landing)"])
+  and (.dispatched | map(.issue)) == [3] and .alone_at_risk == "critical" and .plan_revision == 0' <<<"$ready_out" >/dev/null ||
+    fail "ready command output wrong: $ready_out"
+[ "$(cat "$ready_dir/plan.json")" = "$before_ready" ] || fail "ready command changed the plan"
+[ ! -e "$ready_repo/.git/dev-flow-v2/locks/ready-set.json" ] || fail "ready command took the slate lock"
+grep -Eqv -- '--method GET' "$tmp/ready-gh.log" && fail "ready command made a non-GET call: $(cat "$tmp/ready-gh.log")"
+expect_refused "ready refuses a failed live read" "GitHub read failed" \
+    bash -c "cd '$ready_repo' && PATH='$tmp/ready-bin:$PATH' READY_GH_LOG='$tmp/ready-gh.log' READY_GH_FAIL=yes node '$reviser' ready --slate ready-set"
+pass "ready command reads live state, writes nothing and refuses a failed read"
+
+# A plan without waves records a waiting issue without a lane, assigns its lane
+# at dispatch from the identical issue record, and refuses a lane whose
+# blocker is handed off but not merged (#2392 challenge-r5-codex-adversarial-4).
+(cd "$ready_repo" && node "$writer" lock acquire --slate ready-set --session alice) >"$tmp/token-ready"
+ready_add() {
+    (cd "$ready_repo" && node "$reviser" add-issue --slate ready-set --session alice --owner-token "$(cat "$tmp/token-ready")" --input "$1" --reason "$2")
+}
+jq -c '.revisions[0].plan.policy' "$ready_dir/plan.json" >"$tmp/ready-policy.json"
+waiting_issue='{"number":4,"title":"Issue 4","url":"https://github.com/example/repo/issues/4","verdict":"valid","candidate_files":["f/4.txt"],"blocked_by":[]}'
+printf '{"issue":%s}\n' "$waiting_issue" >"$tmp/ready-waiting.json"
+ready_add "$tmp/ready-waiting.json" "record waiting issue 4" >/dev/null || fail "add-issue refused a waiting issue"
+jq -e '.revisions[-1].plan | (.issues | map(.number)) == [1,2,3,4] and (.lanes | map(.issue)) == [3]' "$ready_dir/plan.json" >/dev/null ||
+    fail "waiting issue was not recorded without a lane"
+lane_json='{"lane":"lane-4","issue":4,"branch":"feat/4","run_id":"run-4","fence":[{"path":"f/4.txt"}],"expansions":[]}'
+jq -nc --argjson issue "$waiting_issue" --argjson lane "$lane_json" --slurpfile policy "$tmp/ready-policy.json" \
+    '{issue: ($issue | .title = "Changed"), lane: $lane, profile: {lane: "lane-4", policy: $policy[0]}}' >"$tmp/ready-changed.json"
+expect_refused "lane assignment with a changed issue record" "already exists" ready_add "$tmp/ready-changed.json" "assign changed"
+jq -nc --argjson issue "$waiting_issue" --argjson lane "$lane_json" --slurpfile policy "$tmp/ready-policy.json" \
+    '{issue: $issue, lane: $lane, profile: {lane: "lane-4", policy: $policy[0]}}' >"$tmp/ready-assign.json"
+ready_add "$tmp/ready-assign.json" "dispatch issue 4 from the ready set" >/dev/null || fail "add-issue refused a lane for the waiting issue"
+jq -e '.revisions[-1].plan | (.issues | map(.number)) == [1,2,3,4] and (.lanes | map(.issue)) == [3,4]' "$ready_dir/plan.json" >/dev/null ||
+    fail "waiting issue's lane was not assigned"
+issue_two="$(jq -c '.revisions[-1].plan.issues[] | select(.number == 2)' "$ready_dir/plan.json")"
+jq -nc --argjson issue "$issue_two" --slurpfile policy "$tmp/ready-policy.json" \
+    '{issue: $issue, lane: {lane: "lane-2", issue: 2, branch: "feat/2", run_id: "run-2", fence: [{path: "f/2.txt"}], expansions: []}, profile: {lane: "lane-2", policy: $policy[0]}}' >"$tmp/ready-blocked.json"
+expect_refused "lane for an issue whose blocker is unmerged" "has a lane while its blocker 1 is not done" ready_add "$tmp/ready-blocked.json" "dispatch blocked issue 2"
+pass "a plan without waves records waiting issues and refuses a lane with an unmerged blocker"
+
 echo "test-plan-revise: all cases passed"

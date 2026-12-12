@@ -1543,11 +1543,18 @@ done
 echo "implementer-brief template: ok"
 echo "lane-brief template: ok"
 
-# Wave release remains distinct from merge dependencies and dispatch counting.
+# Dispatch comes from the ready set, distinct from dispatch counting, and
+# numbered waves are gone from the skill, the brief and the status output
+# (harmon-devkit#2273).
 for surface in "$template" ai/skills/universal/orchestrate/SKILL.md; do
-    for required in 'wave-release' 'blocked_by' 'max_in_flight'; do
-        grep -Fq "$required" "$surface" || fail "$surface omits wave-release contract: $required"
+    for required in 'plan-revise.mjs ready' 'blocked_by' 'max_in_flight'; do
+        grep -Fq "$required" "$surface" || fail "$surface omits the ready-set contract: $required"
     done
+done
+for surface in "$template" ai/skills/universal/orchestrate/SKILL.md \
+    ai/skills/universal/orchestrate/assets/resume-slate.mjs \
+    ai/skills/universal/orchestrate/assets/lane-brief-values.mjs; do
+    ! grep -Eiq 'wave' "$surface" || fail "$surface still speaks of waves: $(grep -Ein 'wave' "$surface" | head -1)"
 done
 
 # Every activation path checks capacity under the outer plan mutex before any dispatch mutex.

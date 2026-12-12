@@ -200,7 +200,7 @@ function buildCheckpoint(ctx, plan, planDoc, planFile, blockers) {
   return {
     authority: AUTHORITY,
     evaluated_at: new Date(nowMs).toISOString().replace('.000Z', 'Z'),
-    scope: { issue: lane.issue, wave: lane.wave, base_sha: plannedBase, base_sha_source: baseSource, fence: planItems, input: plan.input ?? null,
+    scope: { issue: lane.issue, base_sha: plannedBase, base_sha_source: baseSource, fence: planItems, input: plan.input ?? null,
       plan_revision: { seq: revisions.at(-1).seq, digest: revisions.at(-1).digest, revisions: revisions.length }, source: 'plan.json' },
     constraints: { policy_source: policySource, rigor: policy?.rigor, caps, breadth: normalizeBreadth(policy?.breadth), parallel_cap: plan.dispatcher?.parallel_cap,
       role_tiers: policy?.role_tiers,
