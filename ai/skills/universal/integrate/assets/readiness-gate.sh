@@ -1474,6 +1474,17 @@ if [ "$unsettled_count" -gt 0 ]; then
     first_unsettled="$(jq -r '.deferred_findings.unsettled[0].finding_id' <<<"$readiness_input")"
     fail_condition deferred-unsettled "$unsettled_count deferred finding(s) not yet settled, e.g.: $first_unsettled"
 fi
+# A finding filed as a follow-up instead of fixed records why (harmon-devkit#2303,
+# specs/dev-flow-v3.md § Findings). The run-record schema checks only the
+# reason's shape; this gate is the one place that requires it, so a `file`
+# settlement without a recorded reason does not settle its finding here.
+reasonless_filed="$(jq -r '[.deferred_findings.settled[] |
+  select(.disposition == "file" and .reason_recorded != true) | .finding_id] |
+  (length | tostring) + " " + (.[0] // "")' <<<"$readiness_input")" ||
+    indeterminate malformed-data "readiness-input's settled deferred findings could not be read"
+if [ "${reasonless_filed%% *}" != 0 ]; then
+    fail_condition deferred-unsettled "${reasonless_filed%% *} deferred finding(s) filed as a follow-up with no recorded reason, e.g.: ${reasonless_filed#* } (record the reason on its settlement)"
+fi
 
 # 7. Every thread needs an agent reply, then resolution or the agent speaking
 # last (SKILL.md §2). Guard the identity lookup as carefully

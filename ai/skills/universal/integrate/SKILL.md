@@ -1365,11 +1365,12 @@ timing (§2's first bullet), then begin the checks watch. Leave Project fields u
 - **A confirmed P2 is fixed before the lane PR merges** (specs/dev-flow-v3.md
   § Findings, harmon-devkit#2303). Fix is the default settlement. Decline one
   only with evidence; file one as a follow-up only with a recorded `reason`,
-  which lists it for the exceptions report. The record validator, which the
-  readiness gate runs, refuses a `file` settlement settled on or after
-  `FILE_REASON_REQUIRED_FROM` in `validate-result-schemas.mjs` without a
-  non-blank `reason`; one settled before that rule is a pre-rule record and
-  still settles. P0/P1 gating, the stage caps and the integration fixing
+  which lists it for the exceptions report. The readiness gate is the one
+  place that requires the reason: a `file` settlement without one is
+  unsettled there (`deferred-unsettled`), while the run-record validator
+  checks only its shape. A run still in integration whose `file` settlement
+  predates this rule gains its `reason` in place — the only in-place edit a
+  settlement takes. P0/P1 gating, the stage caps and the integration fixing
   ceiling are unchanged: after two clean cycles a P2 is still settled without
   a push, declined with evidence or filed with its reason.
 - **Settle by writing the record, not by editing PR-body text.** When a

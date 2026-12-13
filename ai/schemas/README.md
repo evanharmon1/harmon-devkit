@@ -663,13 +663,12 @@ instance being validated:
 - **A `file` settlement records its reason** (harmon-devkit#2303,
   specs/dev-flow-v3.md § Findings). A deferred finding settles only as
   fixed, declined with evidence, or filed with a recorded `reason`. The
-  validator refuses a `file` settlement whose `settled_at` is on or after
-  `FILE_REASON_REQUIRED_FROM` (`2026-12-14T00:00:00Z`, the change that
-  introduced the rule) unless its `reason` is non-empty after trimming
-  (`checkFileSettlementReason`); the readiness gate runs that validation on
-  the run record. A settlement dated earlier is a pre-rule record and stays
-  valid without one — the schema keeps `reason` optional for exactly that,
-  and `settled_at` cannot predate the run's own `started_at`.
+  schema and this validator check only the reason's shape: optional, and a
+  trimmed non-empty string when present. `readiness-gate.sh` is the one place
+  that requires it, reading `reason_recorded` from `readiness-input`: a
+  `file` settlement without a reason is unsettled there. A run still in
+  integration whose `file` settlement predates the rule gains its reason in
+  place, the one in-place edit a settlement takes.
 - **`marker.destination` and `marker.round`** — spec § Evidence describes
   three comment kinds sharing one mechanism: a per-round comment ("each
   round's evidence is posted to the issue... one comment per round"), a
@@ -3569,7 +3568,7 @@ has ever seen.
   "head": "<--head, verbatim>",
   "deferred_findings": {
     "settled": [
-      { "finding_id": "…", "disposition": "fix|decline|file", "reference": { "type": "…", "value": "…" }, "settled_at": "…" }
+      { "finding_id": "…", "disposition": "fix|decline|file", "reference": { "type": "…", "value": "…" }, "settled_at": "…", "reason_recorded": true }
     ],
     "unsettled": [
       { "finding_id": "…", "adjudicated_priority": "P0|P1|P2|P3", "stage": "challenge|review", "round": 1 }
@@ -3586,7 +3585,9 @@ has ever seen.
 `settled`/`unsettled` partition every `disposition: defer` adjudication
 entry across the supplied `adjudications/*.json` by whether `run.json`
 `settlements[]` names its `finding_id`; `reference` is `settlements[]`'s own
-field, carried through unchanged.
+field, carried through unchanged. `reason_recorded` says whether the
+settlement records a non-blank `reason`; the readiness gate refuses a `file`
+settlement where it is `false`.
 
 `exceptions_report.filed` lists every P0–P2 finding filed as a follow-up
 instead of fixed: an adjudication entry with `disposition: file`

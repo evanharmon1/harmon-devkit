@@ -1223,8 +1223,8 @@ function settlementSuffix(settlement) {
     // round 3).
     const value = String(reference.value)
     const filed = `${SETTLEMENT_GRAMMAR.file} ${value.includes('#') ? value : `#${value}`}`
-    // A settlement made before the reason rule took effect has none to show
-    // (validate-result-schemas.mjs FILE_REASON_REQUIRED_FROM).
+    // A reasonless filing renders as recorded; the readiness gate refuses it
+    // (readiness-input's reason_recorded flag), so nothing is invented here.
     return settlement.reason === undefined ? filed : `${filed} — reason: ${neutralizeMarkers(settlement.reason)}`
   }
   if (disposition === 'decline') return `${SETTLEMENT_GRAMMAR.decline} see comment ${neutralizeMarkers(reference.value)}`
@@ -1750,7 +1750,11 @@ function renderReadinessInput(record, options = {}) {
         finding_id: row.entry.finding_id,
         disposition: settlement.disposition,
         reference: settlement.reference,
-        settled_at: settlement.settled_at
+        settled_at: settlement.settled_at,
+        // A flag, never the text: the readiness gate requires a reason on
+        // every `file` settlement it gates (harmon-devkit#2303), and this
+        // projection carries no free text.
+        reason_recorded: typeof settlement.reason === 'string' && settlement.reason.trim() !== ''
       })
     } else {
       unsettled.push({

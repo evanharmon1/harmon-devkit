@@ -4905,42 +4905,27 @@ run_gate --integrator-result "$disposition_result"
 assert_gate 1 fail disposition-unsettled
 
 # --- #2303: a confirmed P2 deferred past its round settles only as fixed,
-# --- declined with evidence, or filed with a recorded reason. A file
-# --- settlement settled on or after the rule's cutoff
-# --- (validate-result-schemas.mjs FILE_REASON_REQUIRED_FROM) without a reason
-# --- is refused through the gate's own run-record validation; one settled
-# --- before it is a pre-rule record and still settles. Columns: case |
-# --- disposition | reference type | reference value | reason | rc | status |
-# --- condition | fragment the gate output must contain ("-" = none) |
-# --- hand-written settled_at ("-" = none). The last column models a record
-# --- written without the validator, which refuses it at write time: the record
-# --- is completed and validated as written, then its settled_at is patched,
-# --- and the gate runs on it as-is.
+# --- declined with evidence, or filed with a recorded reason. The run-record
+# --- schema checks only the reason's shape; this gate is the one place that
+# --- requires it. Columns: case | disposition | reference type | reference
+# --- value | reason | rc | status | condition | fragment the gate output must
+# --- contain ("-" = none).
 while IFS='|' read -r case_name s_disp s_type s_value s_reason \
-    want_rc want_status want_condition want_fragment s_settled_at; do
+    want_rc want_status want_condition want_fragment; do
     echo "==> #2303: ${case_name}"
     write_defaults
     write_deferred_adjudication
     write_record_with_settlement "$s_disp" "$s_type" "$s_value" "$s_reason"
-    if [ "$s_settled_at" != "-" ]; then
-        ensure_issue_evidence_markers
-        jq -c --arg at "$s_settled_at" '.settlements[0].settled_at = $at' "${record_dir}/run.json" \
-            >"${record_dir}/run.json.tmp"
-        mv "${record_dir}/run.json.tmp" "${record_dir}/run.json"
-        skip_evidence_markers=1
-    fi
     run_gate
-    skip_evidence_markers=0
     assert_gate "$want_rc" "$want_status" "$want_condition"
     if [ "$want_fragment" != "-" ]; then
         grep -Fq "$want_fragment" <<<"$gate_out" ||
             fail "#2303 ${case_name}: gate output lacks '${want_fragment}': $gate_out"
     fi
 done <<'CASES'
-a pre-rule file settlement with no reason still settles|file|issue_number|9002||0|pass|ready|-|-
-a file settlement with a recorded reason settles|file|issue_number|9002|needs its own migration|0|pass|ready|-|-
-a file settlement on or after the cutoff with no reason is refused|file|issue_number|9002||2|indeterminate|malformed-data|must record why the finding was filed instead of fixed|2026-12-14T00:00:00Z
-a file settlement on or after the cutoff with a reason settles|file|issue_number|9002|needs its own migration|0|pass|ready|-|2026-12-14T00:00:00Z
+a file settlement with no recorded reason does not settle|file|issue_number|9002||1|fail|deferred-unsettled|filed as a follow-up with no recorded reason, e.g.: review-r1-codex-cli-9
+a file settlement with a recorded reason settles|file|issue_number|9002|needs its own migration|0|pass|ready|-
+a decline needs no reason field (its evidence is the comment it cites)|decline|comment_id|9001||0|pass|ready|-
 CASES
 
 # --- #685 criterion 7: every adjudicated round has a matching issue evidence

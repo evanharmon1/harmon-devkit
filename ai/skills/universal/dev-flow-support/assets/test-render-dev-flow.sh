@@ -255,21 +255,24 @@ jq -e '.settlements[] | select(.finding_id == "review-r2-codex-cli-1") | .reason
     "${record_dir}/run.json" >/dev/null ||
     fail "the fixture record's filed settlement must carry a reason for the pin above to mean anything"
 
-echo "==> #2303: a pre-rule file settlement with no reason still settles and renders without one"
-pre_rule_record="${test_tmp}/pre-rule-filing"
-cp -R "$record_dir" "$pre_rule_record"
+echo "==> #2303: readiness-input flags whether each settlement records a reason; a reasonless filing is flagged false"
+jq -e '(.deferred_findings.settled | map(select(.finding_id == "review-r2-codex-cli-1"))[0].reason_recorded) == true' \
+    "${golden_dir}/readiness-input.json" >/dev/null ||
+    fail "the fixture's reasoned filing should be flagged reason_recorded: true"
+reasonless_record="${test_tmp}/reasonless-filing"
+cp -R "$record_dir" "$reasonless_record"
 jq '(.settlements[] | select(.finding_id == "review-r2-codex-cli-1")) |= del(.reason)' \
-    "$pre_rule_record/run.json" >"${test_tmp}/pre-rule-run.json"
-mv "${test_tmp}/pre-rule-run.json" "$pre_rule_record/run.json"
-run readiness-input --record "$pre_rule_record" --head "$render_head"
+    "$reasonless_record/run.json" >"${test_tmp}/reasonless-run.json"
+mv "${test_tmp}/reasonless-run.json" "$reasonless_record/run.json"
+run readiness-input --record "$reasonless_record" --head "$render_head"
 assert_rc 0
-jq -e '(.deferred_findings.settled | any(.finding_id == "review-r2-codex-cli-1" and .disposition == "file"))
+jq -e '(.deferred_findings.settled | any(.finding_id == "review-r2-codex-cli-1" and .disposition == "file" and .reason_recorded == false))
        and (.exceptions_report.filed | any(.finding_id == "review-r2-codex-cli-1"))' <<<"$out" >/dev/null ||
-    fail "a pre-rule filing should settle and be listed for the exceptions report: $out"
-run deferred-findings --record "$pre_rule_record"
+    fail "a reasonless filing should project reason_recorded: false for the gate to refuse: $out"
+run deferred-findings --record "$reasonless_record"
 assert_rc 0
 grep -Fxq -- '- [x] `review-r2-codex-cli-1` ai/skills/universal/dev-flow-support/assets/render-dev-flow.mjs:210 — only reproduced under load, not in the fixture-driven suite — filed as #900' <<<"$out" ||
-    fail "a pre-rule filing should render settled with no reason suffix: $out"
+    fail "a reasonless filing should render as recorded, with no invented reason: $out"
 assert_contains "$(cat "${golden_dir}/deferred-findings.txt")" 'filed as #900 — reason: needs a load-test harness the fixture suite does not have'
 
 echo "==> blocker-comment and readiness-input refuse to guess --head"

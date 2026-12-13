@@ -11,7 +11,8 @@
           "type": "sha",
           "value": "c0ffeec0ffeec0ffeec0ffeec0ffeec0ffeec0ff"
         },
-        "settled_at": "2026-08-30T13:05:00Z"
+        "settled_at": "2026-08-30T13:05:00Z",
+        "reason_recorded": false
       },
       {
         "finding_id": "review-r1-codex-cli-3",
@@ -20,7 +21,8 @@
           "type": "comment_id",
           "value": "2222222222"
         },
-        "settled_at": "2026-08-30T13:06:00Z"
+        "settled_at": "2026-08-30T13:06:00Z",
+        "reason_recorded": false
       },
       {
         "finding_id": "review-r2-codex-cli-1",
@@ -29,7 +31,8 @@
           "type": "issue_number",
           "value": "900"
         },
-        "settled_at": "2026-08-30T13:07:00Z"
+        "settled_at": "2026-08-30T13:07:00Z",
+        "reason_recorded": true
       }
     ],
     "unsettled": [

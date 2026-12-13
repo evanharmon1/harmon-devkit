@@ -42,11 +42,12 @@
     {
       "finding_id": "challenge-r1-codex-cli-1",
       "disposition": "file",
-      "settled_at": "2026-12-14T00:00:00Z",
+      "settled_at": "2026-08-29T10:00:00Z",
       "reference": {
         "type": "issue_number",
         "value": "2305"
-      }
+      },
+      "reason": ""
     }
   ],
   "promotion": null,

@@ -184,14 +184,6 @@ const DOUBLE_BRACE_PLACEHOLDER = /\{\{[A-Za-z0-9_-]+\}\}/
 // bare-only pattern made a schema-valid settlement impossible for the
 // cross-repo case the integrate skill's own text documents).
 const ISSUE_NUMBER_PATTERN = /^(?:[1-9][0-9]*|[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#[1-9][0-9]*)$/
-// A `file` settlement settled on or after this instant must record its
-// `reason` (harmon-devkit#2303, specs/dev-flow-v3.md § Findings: a finding
-// filed as a follow-up instead of fixed records why). The rule took effect
-// with that change; a settlement dated earlier is a pre-rule record and stays
-// valid without one. `settled_at` cannot predate its run's `started_at`
-// (checkRunChronology), so only a run already under way before the rule can
-// carry a reasonless filing.
-const FILE_REASON_REQUIRED_FROM = '2026-12-14T00:00:00Z'
 
 function usage() {
   console.error(
@@ -2134,23 +2126,6 @@ function checkSettlementReferenceType(document, errors) {
       errors.push(`$run.settlements[${index}].reference.value: type issue_number requires a positive integer string or an owner/repo#<n> qualified string`)
     } else if (reference.type === 'comment_id' && typeof reference.value === 'string' && reference.value.trim() === '') {
       errors.push(`$run.settlements[${index}].reference.value: type comment_id requires a non-empty value`)
-    }
-  }
-}
-
-// checkFileSettlementReason — a `file` settlement settled on or after
-// FILE_REASON_REQUIRED_FROM carries a reason that is non-empty after
-// trimming (harmon-devkit#2303). The schema keeps `reason` optional so a
-// pre-rule record stays valid; a malformed settled_at is the schema's to
-// reject and is treated as in force here, never as pre-rule.
-function checkFileSettlementReason(document, errors) {
-  for (const [index, entry] of (document.settlements ?? []).entries()) {
-    if (entry?.disposition !== 'file') continue
-    if (typeof entry.settled_at === 'string' && isChronologicallyBefore(entry.settled_at, FILE_REASON_REQUIRED_FROM)) continue
-    if (typeof entry.reason !== 'string' || entry.reason.trim() === '') {
-      errors.push(
-        `$run.settlements[${index}].reason: a file settlement settled on or after ${FILE_REASON_REQUIRED_FROM} must record why the finding was filed instead of fixed`
-      )
     }
   }
 }
@@ -4291,7 +4266,6 @@ function main() {
       checkRunOutcomeTransitionsBound(instance, errors)
       checkRunFlatProjections(instance, checkRunChainIntegrity(instance, errors), errors)
       checkSettlementReferenceType(instance, errors)
-      checkFileSettlementReason(instance, errors)
       checkStageTransitionsOrder(instance, errors)
       checkLaneAssemblies(instance, errors)
       checkRemediationPushes(instance, errors)
