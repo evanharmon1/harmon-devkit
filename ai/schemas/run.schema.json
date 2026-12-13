@@ -396,7 +396,7 @@
       }
     },
     "settlements": {
-      "description": "Append-only. Each entry terminalizes exactly one finding's `defer` disposition (recorded in some round's adjudication.schema.json document) to one of the three terminal answers the readiness gate accepts. Immutable once appended, except that a `file` settlement written before `reason` was required gains its `reason` in place (harmon-devkit#2303) — a finding still has exactly one adjudication (in adjudication.schema.json) and one terminal settlement (here), and neither document is edited in place to reflect the other.",
+      "description": "Append-only. Each entry terminalizes exactly one finding's `defer` disposition (recorded in some round's adjudication.schema.json document) to one of the three terminal answers the readiness gate accepts. Immutable once appended — a finding still has exactly one adjudication (in adjudication.schema.json) and one terminal settlement (here), and neither document is edited in place to reflect the other.",
       "type": "array",
       "items": {
         "type": "object",
@@ -414,12 +414,6 @@
           "settled_at": {
             "type": "string",
             "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$"
-          },
-          "reason": {
-            "description": "Why the finding was settled this way, in one line: a trimmed non-empty string when present. Optional in the schema, which checks shape only; the readiness gate is the one place that requires it, treating a `file` settlement without a reason as unsettled, because a finding filed as a follow-up instead of fixed records its reason and the exceptions report reads it from here (specs/dev-flow-v3.md § Findings, harmon-devkit#2303). A run still in integration whose `file` settlement predates the rule gains its reason in place — the one in-place edit a settlement takes.",
-            "type": "string",
-            "minLength": 1,
-            "pattern": "\\S"
           },
           "reference": {
             "description": "The evidence a human or CI can follow to confirm the settlement: the fix commit's sha, the comment id explaining a decline, or the follow-up issue number.",

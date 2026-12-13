@@ -239,42 +239,6 @@ unsettled_count="$(node -e "process.stdout.write(String(JSON.parse(require('fs')
 [ "$settled_count" = 3 ] || fail "expected 3 settled deferred findings, got $settled_count"
 [ "$unsettled_count" = 1 ] || fail "expected 1 unsettled deferred finding, got $unsettled_count"
 
-echo "==> #2303: the exceptions report lists every P0-P2 filed finding, filed directly or settled as filed"
-filed_ids="$(jq -r '[.exceptions_report.filed[] | "\(.finding_id):\(.source)"] | join(",")' "${golden_dir}/readiness-input.json")"
-[ "$filed_ids" = "review-r1-codex-cli-2:adjudication,review-r2-codex-cli-1:settlement" ] ||
-    fail "exceptions_report.filed should list the direct and the settled filing, got: $filed_ids"
-
-# readiness-input is consumed as JSON and never secret-scanned, so it carries
-# ids and flags only: both filings in the record have a free-text reason (the
-# adjudication's and the settlement's), and neither may reach it.
-echo "==> #2303: readiness-input carries no free text — no reason, evidence or summary key anywhere"
-jq -e '[.. | objects | (has("reason") or has("evidence") or has("summary"))] | any | not' \
-    "${golden_dir}/readiness-input.json" >/dev/null ||
-    fail "readiness-input carries a free-text field: $(cat "${golden_dir}/readiness-input.json")"
-jq -e '.settlements[] | select(.finding_id == "review-r2-codex-cli-1") | .reason | length > 0' \
-    "${record_dir}/run.json" >/dev/null ||
-    fail "the fixture record's filed settlement must carry a reason for the pin above to mean anything"
-
-echo "==> #2303: readiness-input flags whether each settlement records a reason; a reasonless filing is flagged false"
-jq -e '(.deferred_findings.settled | map(select(.finding_id == "review-r2-codex-cli-1"))[0].reason_recorded) == true' \
-    "${golden_dir}/readiness-input.json" >/dev/null ||
-    fail "the fixture's reasoned filing should be flagged reason_recorded: true"
-reasonless_record="${test_tmp}/reasonless-filing"
-cp -R "$record_dir" "$reasonless_record"
-jq '(.settlements[] | select(.finding_id == "review-r2-codex-cli-1")) |= del(.reason)' \
-    "$reasonless_record/run.json" >"${test_tmp}/reasonless-run.json"
-mv "${test_tmp}/reasonless-run.json" "$reasonless_record/run.json"
-run readiness-input --record "$reasonless_record" --head "$render_head"
-assert_rc 0
-jq -e '(.deferred_findings.settled | any(.finding_id == "review-r2-codex-cli-1" and .disposition == "file" and .reason_recorded == false))
-       and (.exceptions_report.filed | any(.finding_id == "review-r2-codex-cli-1"))' <<<"$out" >/dev/null ||
-    fail "a reasonless filing should project reason_recorded: false for the gate to refuse: $out"
-run deferred-findings --record "$reasonless_record"
-assert_rc 0
-grep -Fxq -- '- [x] `review-r2-codex-cli-1` ai/skills/universal/dev-flow-support/assets/render-dev-flow.mjs:210 — only reproduced under load, not in the fixture-driven suite — filed as #900' <<<"$out" ||
-    fail "a reasonless filing should render as recorded, with no invented reason: $out"
-assert_contains "$(cat "${golden_dir}/deferred-findings.txt")" 'filed as #900 — reason: needs a load-test harness the fixture suite does not have'
-
 echo "==> blocker-comment and readiness-input refuse to guess --head"
 run blocker-comment --record "$record_dir" --verdict "${record_dir}/verdict.json"
 assert_rc 1

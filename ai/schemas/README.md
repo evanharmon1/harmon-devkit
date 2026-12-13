@@ -660,15 +660,6 @@ instance being validated:
   cross-repository follow-up), `decline → comment_id` (non-empty) — the evidence a
   human or CI can actually follow has to be shaped for what it claims to be
   (`checkSettlementReferenceType`).
-- **A `file` settlement records its reason** (harmon-devkit#2303,
-  specs/dev-flow-v3.md § Findings). A deferred finding settles only as
-  fixed, declined with evidence, or filed with a recorded `reason`. The
-  schema and this validator check only the reason's shape: optional, and a
-  trimmed non-empty string when present. `readiness-gate.sh` is the one place
-  that requires it, reading `reason_recorded` from `readiness-input`: a
-  `file` settlement without a reason is unsettled there. A run still in
-  integration whose `file` settlement predates the rule gains its reason in
-  place, the one in-place edit a settlement takes.
 - **`marker.destination` and `marker.round`** — spec § Evidence describes
   three comment kinds sharing one mechanism: a per-round comment ("each
   round's evidence is posted to the issue... one comment per round"), a
@@ -3568,15 +3559,10 @@ has ever seen.
   "head": "<--head, verbatim>",
   "deferred_findings": {
     "settled": [
-      { "finding_id": "…", "disposition": "fix|decline|file", "reference": { "type": "…", "value": "…" }, "settled_at": "…", "reason_recorded": true }
+      { "finding_id": "…", "disposition": "fix|decline|file", "reference": { "type": "…", "value": "…" }, "settled_at": "…" }
     ],
     "unsettled": [
       { "finding_id": "…", "adjudicated_priority": "P0|P1|P2|P3", "stage": "challenge|review", "round": 1 }
-    ]
-  },
-  "exceptions_report": {
-    "filed": [
-      { "finding_id": "…", "adjudicated_priority": "P0|P1|P2", "stage": "challenge|review|integration", "round": 1, "source": "adjudication|settlement", "reference": { "type": "issue_number", "value": "…" } }
     ]
   }
 }
@@ -3585,21 +3571,7 @@ has ever seen.
 `settled`/`unsettled` partition every `disposition: defer` adjudication
 entry across the supplied `adjudications/*.json` by whether `run.json`
 `settlements[]` names its `finding_id`; `reference` is `settlements[]`'s own
-field, carried through unchanged. `reason_recorded` says whether the
-settlement records a non-blank `reason`; the readiness gate refuses a `file`
-settlement where it is `false`.
-
-`exceptions_report.filed` lists every P0–P2 finding filed as a follow-up
-instead of fixed: an adjudication entry with `disposition: file`
-(`source: adjudication`, its own optional `reference` or `null`) or a
-deferred finding settled as `file` (`source: settlement`). P3s are left to
-the per-area collector. The list is the record's mark for the batch
-exceptions report, which reads each finding's reason from the run record.
-
-The projection carries ids, flags and references only — no `reason`,
-evidence or other free text. It is consumed as JSON by the readiness gate and
-never secret-scanned, so free text stays in the record and in the projections
-that are scanned before posting.
+field, carried through unchanged.
 
 Breadth projections in plans and brief envelopes accept optional `max_in_flight`.
 Plans carry it on their resolved breadth, defaulting to `max_parallel_agents`;

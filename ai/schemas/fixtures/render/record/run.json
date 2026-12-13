@@ -83,7 +83,6 @@
       "finding_id": "review-r2-codex-cli-1",
       "disposition": "file",
       "settled_at": "2026-08-30T13:07:00Z",
-      "reason": "needs a load-test harness the fixture suite does not have",
       "reference": {
         "type": "issue_number",
         "value": "900"

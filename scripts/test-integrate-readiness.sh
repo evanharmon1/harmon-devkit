@@ -4866,12 +4866,11 @@ for disposition in decline file; do
         fail "#685(9) ${disposition}: gate did not name the unsettled finding: $gate_out"
 done
 
-# $1 settlement disposition, $2 reference type, $3 reference value, $4 the
-# settlement's reason (optional; omitted when empty). Writes a
+# $1 settlement disposition, $2 reference type, $3 reference value. Writes a
 # whole record rather than patching: write_defaults resets run.json via
 # write_default_record, so every case here restates it in full.
 write_record_with_settlement() {
-    jq -cn --arg disp "$1" --arg reftype "$2" --arg refvalue "$3" --arg reason "${4:-}" --argjson transitions "$(lifecycle_transitions "" 1)" '
+    jq -cn --arg disp "$1" --arg reftype "$2" --arg refvalue "$3" --argjson transitions "$(lifecycle_transitions "" 1)" '
       {schema:2, run_id:"test-run", initiated_by:"human",
        started_at:"2026-01-01T00:00:00Z",
        stage_transitions:$transitions,
@@ -4880,8 +4879,7 @@ write_record_with_settlement() {
        evidence_comments:[],
        settlements:[{finding_id:"review-r1-codex-cli-9", disposition:$disp,
                      settled_at:"2026-01-01T00:13:00Z",
-                     reference:{type:$reftype, value:$refvalue}}
-                    + (if $reason == "" then {} else {reason:$reason} end)],
+                     reference:{type:$reftype, value:$refvalue}}],
        promotion:null, evidence_registrations:[], outcome_transitions:[],
        pr_bindings:[{seq:0,prev_digest:"genesis",
          digest:"ec64b9703afdb8ec84d58495e89b4b11dc8c0a96720b330f649e0fe10a498ec1",
@@ -4899,34 +4897,27 @@ assert_gate 0 pass ready
 
 echo "==> #685(9): a settlement recording file where the pass applied decline is disposition-unsettled"
 write_defaults
-write_record_with_settlement file issue_number 9002 "needs its own migration"
+write_record_with_settlement file issue_number 9002
 write_deferred_adjudication
 run_gate --integrator-result "$disposition_result"
 assert_gate 1 fail disposition-unsettled
 
-# --- #2303: a confirmed P2 deferred past its round settles only as fixed,
-# --- declined with evidence, or filed with a recorded reason. The run-record
-# --- schema checks only the reason's shape; this gate is the one place that
-# --- requires it. Columns: case | disposition | reference type | reference
-# --- value | reason | rc | status | condition | fragment the gate output must
-# --- contain ("-" = none).
-while IFS='|' read -r case_name s_disp s_type s_value s_reason \
-    want_rc want_status want_condition want_fragment; do
-    echo "==> #2303: ${case_name}"
-    write_defaults
-    write_deferred_adjudication
-    write_record_with_settlement "$s_disp" "$s_type" "$s_value" "$s_reason"
-    run_gate
-    assert_gate "$want_rc" "$want_status" "$want_condition"
-    if [ "$want_fragment" != "-" ]; then
-        grep -Fq "$want_fragment" <<<"$gate_out" ||
-            fail "#2303 ${case_name}: gate output lacks '${want_fragment}': $gate_out"
-    fi
-done <<'CASES'
-a file settlement with no recorded reason does not settle|file|issue_number|9002||1|fail|deferred-unsettled|filed as a follow-up with no recorded reason, e.g.: review-r1-codex-cli-9
-a file settlement with a recorded reason settles|file|issue_number|9002|needs its own migration|0|pass|ready|-
-a decline needs no reason field (its evidence is the comment it cites)|decline|comment_id|9001||0|pass|ready|-
-CASES
+# --- #2303: a confirmed P2 deferred past its round blocks the handoff check
+# --- until it is fixed, declined with evidence, or filed as a follow-up issue.
+echo "==> #2303: a deferred P2 with no settlement fails the handoff check"
+write_defaults
+write_deferred_adjudication
+run_gate
+assert_gate 1 fail deferred-unsettled
+grep -Fq 'review-r1-codex-cli-9' <<<"$gate_out" ||
+    fail "#2303: deferred-unsettled did not name the deferred P2: $gate_out"
+
+echo "==> #2303: the same deferred P2, filed as a follow-up issue, passes the handoff check"
+write_defaults
+write_record_with_settlement file issue_number 9002
+write_deferred_adjudication
+run_gate
+assert_gate 0 pass ready
 
 # --- #685 criterion 7: every adjudicated round has a matching issue evidence
 # --- marker, and a pr-destination marker does not substitute. The validator

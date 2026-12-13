@@ -1357,29 +1357,20 @@ timing (§2's first bullet), then begin the checks watch. Leave Project fields u
   treat every `unsettled` entry as an open finding and settle it like any
   other (§3). A record with no deferred findings at all (both arrays empty)
   means there was nothing to defer; that is a valid state, not a missing
-  section to chase down. Its `exceptions_report.filed[]` lists, by id, every
-  P0–P2 finding filed as a follow-up instead of fixed — filed at first
-  judgement (`source: adjudication`) or deferred then filed
-  (`source: settlement`); the batch exceptions report reads each one's reason
-  from the run record.
+  section to chase down.
 - **A confirmed P2 is fixed before the lane PR merges** (specs/dev-flow-v3.md
-  § Findings, harmon-devkit#2303). Fix is the default settlement. Decline one
-  only with evidence; file one as a follow-up only with a recorded `reason`,
-  which lists it for the exceptions report. The readiness gate is the one
-  place that requires the reason: a `file` settlement without one is
-  unsettled there (`deferred-unsettled`), while the run-record validator
-  checks only its shape. A run still in integration whose `file` settlement
-  predates this rule gains its `reason` in place — the only in-place edit a
-  settlement takes. P0/P1 gating, the stage caps and the integration fixing
-  ceiling are unchanged: after two clean cycles a P2 is still settled without
-  a push, declined with evidence or filed with its reason.
+  § Findings, harmon-devkit#2303). Fix is the default settlement; otherwise a
+  deferred P2 is declined with evidence or filed as a follow-up issue before
+  handoff. The readiness gate fails `deferred-unsettled` while any deferred
+  finding has none of the three settlements. P0/P1 gating, the stage caps and
+  the integration fixing ceiling are unchanged: after two clean cycles a P2 is
+  still settled without a push, declined with evidence or filed.
 - **Settle by writing the record, not by editing PR-body text.** When a
   finding resolves — `fixed in <sha>`, `declined: <reason>`, or
   `filed as <owner/repo>#<n>` — append a `run.schema.json`-shaped settlement
-  (`{finding_id, disposition, settled_at, reference, reason}`, `reference` per
+  (`{finding_id, disposition, settled_at, reference}`, `reference` per
   disposition: `{type: sha, value: <sha>}` / `{type: comment_id, value: <id>}`
-  / `{type: issue_number, value: <n>}`; `reason` is one line, required on a
-  `file` settlement) to `run.json`'s `settlements[]` in
+  / `{type: issue_number, value: <n>}`) to `run.json`'s `settlements[]` in
   the record directory, then validate the updated file
   (`node dev-flow-support/assets/validate-result-schemas.mjs run <record>/run.json --receipt
   --adjudication <record>/adjudications/*.json`) before publishing anything

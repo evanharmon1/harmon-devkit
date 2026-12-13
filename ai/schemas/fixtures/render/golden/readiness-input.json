@@ -11,8 +11,7 @@
           "type": "sha",
           "value": "c0ffeec0ffeec0ffeec0ffeec0ffeec0ffeec0ff"
         },
-        "settled_at": "2026-08-30T13:05:00Z",
-        "reason_recorded": false
+        "settled_at": "2026-08-30T13:05:00Z"
       },
       {
         "finding_id": "review-r1-codex-cli-3",
@@ -21,8 +20,7 @@
           "type": "comment_id",
           "value": "2222222222"
         },
-        "settled_at": "2026-08-30T13:06:00Z",
-        "reason_recorded": false
+        "settled_at": "2026-08-30T13:06:00Z"
       },
       {
         "finding_id": "review-r2-codex-cli-1",
@@ -31,8 +29,7 @@
           "type": "issue_number",
           "value": "900"
         },
-        "settled_at": "2026-08-30T13:07:00Z",
-        "reason_recorded": true
+        "settled_at": "2026-08-30T13:07:00Z"
       }
     ],
     "unsettled": [
@@ -41,29 +38,6 @@
         "adjudicated_priority": "P2",
         "stage": "review",
         "round": 2
-      }
-    ]
-  },
-  "exceptions_report": {
-    "filed": [
-      {
-        "finding_id": "review-r1-codex-cli-2",
-        "adjudicated_priority": "P2",
-        "stage": "review",
-        "round": 1,
-        "source": "adjudication",
-        "reference": null
-      },
-      {
-        "finding_id": "review-r2-codex-cli-1",
-        "adjudicated_priority": "P2",
-        "stage": "review",
-        "round": 2,
-        "source": "settlement",
-        "reference": {
-          "type": "issue_number",
-          "value": "900"
-        }
       }
     ]
   }

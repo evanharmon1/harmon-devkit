@@ -43,10 +43,8 @@
 //                         (see ai/schemas/README.md).
 //   readiness-input       JSON: settled/unsettled deferred findings by id,
 //                         for the readiness gate to consume instead of
-//                         parsing Markdown, plus exceptions_report.filed
-//                         (P0-P2 findings filed instead of fixed).
-//                         Requires --head, same reasoning as
-//                         blocker-comment.
+//                         parsing Markdown. Requires --head, same reasoning
+//                         as blocker-comment.
 //
 // A record directory (--record <dir>) holds:
 //   run.json              One run.schema.json document. Required except when
@@ -1162,51 +1160,10 @@ function buildSettlementIndex(run) {
   return byId
 }
 
-const EXCEPTION_PRIORITIES = new Set(['P0', 'P1', 'P2'])
-
-// filedExceptions — every P0–P2 finding filed as a follow-up instead of
-// fixed, whether filed at first judgement (adjudication disposition `file`)
-// or deferred and then settled as filed. This is the record's mark for the
-// batch exceptions report (specs/dev-flow-v3.md § Findings: "A filed one
-// appears in the exceptions report"; rendered by harmon-devkit#2311). P3s
-// belong to the per-area collector, not the report. Ids and flags only: the
-// report reads each reason from the run record itself, so readiness-input,
-// which is consumed as JSON and never secret-scanned, carries no free text
-// (harmon-devkit#2303).
-function filedExceptions(record, settlements) {
-  const filed = []
-  for (const row of buildFindingIndex(record).sort(compareRows)) {
-    if (!EXCEPTION_PRIORITIES.has(row.entry.adjudicated_priority)) continue
-    let source = null
-    let reference = null
-    if (row.entry.disposition === 'file') {
-      source = 'adjudication'
-      reference = row.entry.reference ?? null
-    } else if (row.entry.disposition === 'defer') {
-      const settlement = settlements.get(row.entry.finding_id)
-      if (settlement?.disposition !== 'file') continue
-      source = 'settlement'
-      reference = settlement.reference
-    } else {
-      continue
-    }
-    filed.push({
-      finding_id: row.entry.finding_id,
-      adjudicated_priority: row.entry.adjudicated_priority,
-      stage: row.stage,
-      round: row.round,
-      source,
-      reference: reference && { type: reference.type, value: reference.value }
-    })
-  }
-  return filed
-}
-
 // The settlement schema carries only a bare comment id for a decline (see
 // ai/schemas/README.md and run.schema.json's own reference.type comment) —
-// no issue/PR number to build a permalink from; a decline's reason lives in
-// the referenced comment itself. A `file` settlement's own `reason` is
-// rendered beside it (harmon-devkit#2303). This
+// no issue/PR number to build a permalink from, and no free-text reason: the
+// reason lives in the referenced comment itself, not in this record. This
 // renders exactly what the record has rather than guessing a URL shape.
 // disposition (not reference.type) is authoritative — "there it is settled
 // to fix, decline, or file" (specs/dev-flow-v2.md § Results) — validated by
@@ -1222,10 +1179,7 @@ function settlementSuffix(settlement) {
     // "filed as #owner/repo#<n>" (harmon-devkit#639 gauntlet challenge
     // round 3).
     const value = String(reference.value)
-    const filed = `${SETTLEMENT_GRAMMAR.file} ${value.includes('#') ? value : `#${value}`}`
-    // A reasonless filing renders as recorded; the readiness gate refuses it
-    // (readiness-input's reason_recorded flag), so nothing is invented here.
-    return settlement.reason === undefined ? filed : `${filed} — reason: ${neutralizeMarkers(settlement.reason)}`
+    return `${SETTLEMENT_GRAMMAR.file} ${value.includes('#') ? value : `#${value}`}`
   }
   if (disposition === 'decline') return `${SETTLEMENT_GRAMMAR.decline} see comment ${neutralizeMarkers(reference.value)}`
   fail(`run.json: settlement for ${settlement.finding_id} has unknown disposition ${disposition}`)
@@ -1750,11 +1704,7 @@ function renderReadinessInput(record, options = {}) {
         finding_id: row.entry.finding_id,
         disposition: settlement.disposition,
         reference: settlement.reference,
-        settled_at: settlement.settled_at,
-        // A flag, never the text: the readiness gate requires a reason on
-        // every `file` settlement it gates (harmon-devkit#2303), and this
-        // projection carries no free text.
-        reason_recorded: typeof settlement.reason === 'string' && settlement.reason.trim() !== ''
+        settled_at: settlement.settled_at
       })
     } else {
       unsettled.push({
@@ -1770,8 +1720,7 @@ function renderReadinessInput(record, options = {}) {
       schema: 'dev-flow-render.readiness-input.v1',
       run_id: record.run.run_id,
       head: options.head,
-      deferred_findings: { settled, unsettled },
-      exceptions_report: { filed: filedExceptions(record, settlements) }
+      deferred_findings: { settled, unsettled }
     },
     null,
     2
@@ -2178,9 +2127,7 @@ async function main(argv) {
   // readiness-input is the one projection never posted anywhere — the
   // readiness gate's own shell/jq logic is its only consumer — and it is
   // pure structured data (finding ids, dispositions, references, an ISO
-  // timestamp — and exceptions_report.filed holds ids and flags only, its
-  // reasons staying in the run record, harmon-devkit#2303), never free text a
-  // reviewer or contributor wrote, so the
+  // timestamp), never free text a reviewer or contributor wrote, so the
   // evidence-scanning spec's own rationale ("something that can be posted to
   // GitHub") does not apply to it. Scanning it anyway bought nothing but an
   // external `gitleaks` dependency on the readiness gate's hot path (review
