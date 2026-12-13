@@ -96,15 +96,27 @@ resolution always exits 3 (resolved, indeterminate) and never 0. Tier inputs
 passed with a v3 file are reported as not applied. Per-run finder selection and
 overrides are refused for a v3 file.
 
-The merge-base rule below applies to v3 unchanged. A branch policy is validated
-under its own shape, with only that shape's options, and the merge base governs
-with all of them, whichever shape each one is. A branch that moves the policy to
-v3 resolves the merge base's v2 values, and `--run` reaches that v2 base. As for
-v2, the trusted caller launches the materialized merge-base reader itself;
-`--closure <dir>` is that hand-off, made before this reader resolves anything.
-`--profile`, `--lanes` and `--max-in-flight` cross into a `--closure` reader only
-when it carries their capability marker; an older reader is refused rather than
-left to drop them.
+The merge-base rule below applies to v3 unchanged. The merge base governs with
+every operator selection, whichever shape each document is. A branch policy of
+the same shape is validated under those selections; one of the other shape is
+validated with none of them, because they name the governing document's tables.
+A branch that moves the policy to v3 therefore resolves the merge base's v2
+values, and `--run` or `--breadth` reaches that v2 base.
+
+That holds only when the merge base already contains this reader. A v3
+migration branch whose merge base predates it is governed by an older reader,
+which refuses the v3 branch with exit 1. The only path is then an
+operator-pinned reader supplied from outside the branch, fed the materialized
+merge-base policy and registry (see "First adoption" in the `dev-flow-support`
+skill).
+
+The trust boundary is launching the materialized merge-base reader directly.
+`--closure <dir>` on a reader the branch launched is only a hand-off: that
+module and its imports have already run, so passing it a closure path cannot
+create the boundary. It moves the work to the trusted copy before this reader
+resolves anything. `--profile`, `--lanes` and `--max-in-flight` cross into a
+`--closure` reader only when it carries their capability marker; an older reader
+is refused rather than left to drop them.
 
 The `orchestration`/`run` output comes only from the command line. A library
 caller of `resolvePolicy` receives it only with `acceptSchemaV3: true`. Every
