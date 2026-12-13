@@ -132,6 +132,16 @@ case "$1 $2" in
     ;;
 'issue view')
     if [[ "$*" == *'--json state,title,labels,body'* ]]; then
+        # body-race edits the collector once, between the first read and the
+        # pre-edit re-read; body-churn edits it before every later read.
+        views="$(grep -c '^gh issue view .*state,title,labels,body' "$FR_CALLS")"
+        if { [ "$FR_SCENARIO" = body-race ] && [ "$views" = 2 ]; } ||
+            { [ "$FR_SCENARIO" = body-churn ] && [ "$views" -ge 2 ]; }; then
+            RACE="- [ ] [CI] \`docs/race$views.md\` — raced (from https://github.com/owner/repo/pull/11)" awk '
+              { print } index($0, "- [ ] [CI] `scripts/x.sh:3`") == 1 { print ENVIRON["RACE"] }
+            ' "$FR_COLLECTOR_BODY" >"$FR_COLLECTOR_BODY.race"
+            mv "$FR_COLLECTOR_BODY.race" "$FR_COLLECTOR_BODY"
+        fi
         # GitHub may return CRLF bodies; the helper must normalize them.
         while IFS= read -r body_line || [ -n "$body_line" ]; do
             printf '%s\r\n' "$body_line"
@@ -347,7 +357,14 @@ for owner in personal organization; do
     grep -q -- '--priority-ai p3 --execute' "$tmp/calls" || fail 'collector Priority (AI) is not p3'
     grep -Fxq -- "$(p3_line ' ' scripts/x.sh:3)" "$tmp/body" || fail 'first P3 line missing from new collector'
     grep -Fxq 'Collector scope: area:skills' "$tmp/body" || fail 'collector scope line missing'
-    grep -Fq 'a changed file' "$tmp/body" || fail 'collector Verify text lost the recheck rule'
+    # Verify carries the recheck recipe as a fenced shell block on the line fields.
+    awk '$0 == "```sh" { fenced = 1; next } fenced && $0 == "```" { exit } fenced { print }' "$tmp/body" >"$tmp/verify-cmd"
+    grep -Fxq 'git log --oneline <source-PR-head>..HEAD -- <file>  # branch source: <branch>..HEAD' "$tmp/verify-cmd" ||
+        fail 'collector Verify lacks the fenced git log recheck'
+    grep -Fxq "sed -n '<line>p' <file>  # no line cited: git grep -n -e '<text>' -- <file>" "$tmp/verify-cmd" ||
+        fail 'collector Verify lacks the fenced cited-line recheck'
+    grep -Fq 'A line is live only while that output still shows the finding' "$tmp/body" ||
+        fail 'collector Verify lost the liveness rule'
     # The checker stub re-copies every preflighted body; keep the created one.
     cp "$tmp/body" "$tmp/seed.md"
     # Not this area's P3 collector: a (HUMAN) title, another scope, or a scope
@@ -433,6 +450,21 @@ for owner in personal organization; do
         "$tmp/collector.md" || fail 'line appended after the fenced heading'
     [ "$(open_lines)" = 2 ] || fail 'fenced heading append lost or duplicated a line'
     # Every write gate refuses before the edit.
+    # A body change between the first read and the edit rebuilds the next
+    # body, preflights and verifies it again, then edits the fresh body once.
+    scenario=body-race p3_file=docs/q.md
+    [ "$(run_helper)" = 0 ] || fail "$owner body race: $(cat "$tmp/err")"
+    [ "$(grep -c '^preflight ' "$tmp/calls")" = 2 ] || fail 'body race did not re-run the preflight'
+    [ "$(grep -c '^receipt ' "$tmp/calls")" = 2 ] || fail 'body race did not re-verify the receipt'
+    [ "$(grep -c '^gh issue edit 7 .*--body-file' "$tmp/calls")" = 1 ] || fail 'body race must edit once'
+    grep -Fq '`docs/race2.md`' "$tmp/collector.md" || fail 'body race edit dropped the concurrent line'
+    grep -Fxq -- "$(p3_line ' ' docs/q.md)" "$tmp/collector.md" || fail 'body race lost the appended line'
+    # A body that keeps changing gives up after the bounded retries.
+    scenario=body-churn p3_file=docs/p.md
+    [ "$(run_helper)" != 0 ] || fail 'churning collector reported collected'
+    ! grep -q '^gh issue edit ' "$tmp/calls" || fail 'churning collector was edited'
+    grep -Fq 'changed before each of 3 edits' "$tmp/err" || fail 'churn diagnostic lost'
+    scenario=normal
     for scenario in preflight-fail receipt-fail; do
         p3_file=docs/t.md
         [ "$(run_helper)" != 0 ] || fail "$scenario append accepted"

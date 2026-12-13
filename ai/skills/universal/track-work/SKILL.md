@@ -1287,10 +1287,20 @@ already on the collector with the same file, finding and source, ticked or not,
 is not appended again. Otherwise the helper re-reads the body and inserts the
 line after the last rendered line of `## Acceptance
 criteria`. It runs the full metadata preflight on the next body and verifies the
-receipt for the exact `gh issue edit` argv, then edits, then re-reads to confirm
-the line is there exactly once. An issue-body edit is last-write-wins, so an
-unconfirmed append exits non-zero; re-read the collector before retrying.
-Stdout is the collector's number.
+receipt for the exact `gh issue edit` argv. Immediately before the edit it
+re-reads the collector and byte-compares it with the first read; on a difference
+it rebuilds the next body, preflights and verifies it again, and gives up after
+three changed reads. Then it edits and re-reads to confirm the line is there
+exactly once. An issue-body edit is last-write-wins, so this narrows the race
+but cannot prevent it; an unconfirmed append exits non-zero, so re-read the
+collector before retrying. Stdout is the collector's number.
+
+A new collector's `## Verify` carries the recheck recipe as a fenced shell
+block, filled from each line's fields: `git log --oneline
+<source-PR-head>..HEAD -- <file>` (`<branch>..HEAD` for a branch source), then
+`sed -n '<line>p' <file>`, or `git grep -n -e '<text>' -- <file>` when no line
+is cited. A line is live only while that output still shows the finding;
+otherwise it is stale and is pruned rather than fixed.
 
 When the collector has more open lines than `--polish-threshold` (default 10),
 stderr reports `polish issue due for <owner/repo>#<n>` and names every open

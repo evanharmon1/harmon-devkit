@@ -271,22 +271,32 @@ if [ "$collect" = 1 ]; then
     ?*)
         collector="$matches"
         read_collector
-        if [ "$(count_key)" != 0 ]; then
-            echo "file-review-finding: already collected in $repo#$collector" >&2
-        else
-            # Append after the section's last rendered line. An issue-body edit
-            # is last-write-wins, so the edit is re-read and must hold it once.
+        appended=0 tries=0
+        # Append after the section's last rendered line. An issue-body edit is
+        # last-write-wins: re-reading right before the edit narrows the race
+        # (it cannot close it), and the edit is re-read and must hold it once.
+        while [ "$(count_key)" = 0 ]; do
             LINE="$line" awk -v at="$([ "$last" -gt 0 ] && echo "$last" || echo "$start")" \
                 '{ print } NR == at { print ENVIRON["LINE"] }' "$tmp/collector.md" >"$tmp/next.md"
             preflight "$collector_title" "$tmp/next.md"
             edit=(gh issue edit "$collector" --repo "$repo" --body-file "$tmp/next.md")
             "$asset_dir/verify-issue-receipt.sh" --repo-root . -- "${edit[@]}" >&2
-            "${edit[@]}" >&2 </dev/null ||
-                die "collector $repo#$collector append failed; re-read it before retrying"
+            cp "$tmp/collector.md" "$tmp/first.md"
             read_collector
-            [ "$(count_key)" = 1 ] ||
-                die "collector $repo#$collector append unverified; re-read it before retrying"
-        fi
+            if cmp -s "$tmp/first.md" "$tmp/collector.md"; then
+                "${edit[@]}" >&2 </dev/null ||
+                    die "collector $repo#$collector append failed; re-read it before retrying"
+                read_collector
+                [ "$(count_key)" = 1 ] ||
+                    die "collector $repo#$collector append unverified; re-read it before retrying"
+                appended=1
+                break
+            fi
+            tries=$((tries + 1))
+            [ "$tries" -lt 3 ] ||
+                die "collector $repo#$collector changed before each of $tries edits; re-run later"
+        done
+        [ "$appended" = 1 ] || echo "file-review-finding: already collected in $repo#$collector" >&2
         printf '%s\n' "$collector"
         report_polish
         exit 0
@@ -300,9 +310,15 @@ if [ "$collect" = 1 ]; then
         printf 'pull request. Fix a line in passing when touching its file; when the open\n'
         printf 'lines pass the polish threshold, they become one polish issue.\n\n'
         printf '## Acceptance criteria\n\n%s\n\n' "$line"
-        printf '## Verify\n\nEach line names its file. A line whose cited code has changed and no longer\n'
-        printf 'shows the finding is stale and is pruned rather than fixed; a changed file\n'
-        printf 'alone only prompts a recheck.\n\n'
+        printf '%s\n' '## Verify' '' \
+            'Recheck a line with its own fields: the commits since its source that touch' \
+            'its file, then the cited line (or a search for the finding'"'"'s text when no line' \
+            'is cited). A line is live only while that output still shows the finding;' \
+            'otherwise it is stale and is pruned rather than fixed. A changed file alone' \
+            'only prompts this recheck.' '' '```sh' \
+            "git log --oneline <source-PR-head>..HEAD -- <file>  # branch source: <branch>..HEAD" \
+            "sed -n '<line>p' <file>  # no line cited: git grep -n -e '<text>' -- <file>" \
+            '```' ''
         printf '## Provenance\n\n%s\nPriority (AI): %s\n' "$scope" "$priority_ai"
     } >"$tmp/body.md"
 else
