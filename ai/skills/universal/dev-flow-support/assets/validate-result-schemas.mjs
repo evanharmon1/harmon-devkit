@@ -351,7 +351,7 @@ function checkBriefFacts(instance, errors) {
   for (const entry of overlaps) {
     // Every entry must first parse as the builder's canonical lane tuple.
     // Free-form prose cannot bypass the identity comparison.
-    const identity = /^lane `([^`\r\n]+)` \((?:([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+))?#([1-9][0-9]*), branch `([^`\r\n]+)`, wave [1-9][0-9]*\)(?: [^\r\n]+)?$/.exec(entry)
+    const identity = /^lane `([^`\r\n]+)` \((?:([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+))?#([1-9][0-9]*), branch `([^`\r\n]+)`(?:, wave [1-9][0-9]*)?\)(?: [^\r\n]+)?$/.exec(entry)
     if (!identity) {
       errors.push('$brief.live_lane_overlaps: non-canonical lane tuple')
       continue
@@ -2820,6 +2820,25 @@ function checkPlanCoherence(document, errors, previousPlan) {
     }
   }
 
+  // In a plan without waves a lane is recorded at dispatch: each blocked_by
+  // prerequisite of its issue is `done` (any closed issue); a handed-off prerequisite
+  // with an unmerged PR is not enough. An overlap's merge dependency may be
+  // recorded for a lane that is not yet provisioned, so `plan-revise.mjs
+  // ready` applies it before provisioning instead. The plan schema's batch
+  // shape (#2392) keeps its one exception, dormant while writers refuse batch
+  // bases (#2275): a prerequisite in the lane's own open base batch, or in a
+  // sealed batch while that base is filling.
+  if (!waved) for (const [index, lane] of lanes.entries()) {
+    const base = lane.base?.kind === 'batch' ? batchByKey.get(batchKey(itemRepository(document, lane), lane.base.branch)) : undefined
+    for (const blocker of issueByNumber.get(lane.issue)?.blocked_by || []) {
+      if (issueByNumber.get(blocker)?.verdict === 'done') continue
+      const holder = batches.find((batch) => ['filling', 'sealed'].includes(batch.state) &&
+        (batch.issues || []).some((number) => issueKey(document, number, batch.repo) === blocker))
+      if (base && holder && (holder === base || (holder.state === 'sealed' && base.state === 'filling'))) continue
+      errors.push(`$plan.lanes[${index}]: issue ${lane.issue} has a lane while its prerequisite ${blocker} is not done`)
+    }
+  }
+
   // An open (filling or sealed) batch branch coexists as a Git ref with the
   // lane branches and other open batch branches of its repository, so neither
   // name may be a path prefix of the other (batch/a and batch/a/b). Pairs with
@@ -2886,7 +2905,9 @@ function checkPlanCoherence(document, errors, previousPlan) {
       errors.push(`$plan.lanes[${index}].wave: ${lane.wave} does not match issue ${lane.issue}'s wave ${plannedWave}`)
     }
   }
-  for (const issueNumber of expectedIssues) {
+  // A plan without waves records a lane only at dispatch, so a waiting issue
+  // has none; a waved plan assigns every dispatchable issue a lane up front.
+  for (const issueNumber of waved ? expectedIssues : []) {
     if (!laneByIssue.has(issueNumber)) errors.push(`$plan.lanes: dispatchable issue ${issueNumber} has no lane assignment`)
   }
   for (const [index, lane] of lanes.entries()) {

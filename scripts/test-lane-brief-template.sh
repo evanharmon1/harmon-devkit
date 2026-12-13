@@ -1543,12 +1543,23 @@ done
 echo "implementer-brief template: ok"
 echo "lane-brief template: ok"
 
-# Wave release remains distinct from merge dependencies and dispatch counting.
+# Dispatch comes from the ready set, distinct from dispatch counting, and
+# numbered waves are gone from the skill, the brief and the status output
+# (harmon-devkit#2273).
 for surface in "$template" ai/skills/universal/orchestrate/SKILL.md; do
-    for required in 'wave-release' 'blocked_by' 'max_in_flight'; do
-        grep -Fq "$required" "$surface" || fail "$surface omits wave-release contract: $required"
+    for required in 'plan-revise.mjs ready' 'blocked_by' 'max_in_flight'; do
+        grep -Fq "$required" "$surface" || fail "$surface omits the ready-set contract: $required"
     done
 done
+for surface in "$template" \
+    ai/skills/universal/orchestrate/assets/resume-slate.mjs \
+    ai/skills/universal/orchestrate/assets/lane-brief-values.mjs; do
+    ! grep -Eiq 'wave' "$surface" || fail "$surface still speaks of waves: $(grep -Ein 'wave' "$surface" | head -1)"
+done
+# The skill names waves only in § Ready set, for older plans that carry them.
+outside_ready="$(awk '/^### /{inside = ($0 == "### Ready set")} !inside' ai/skills/universal/orchestrate/SKILL.md)"
+! grep -Eiq 'wave' <<<"$outside_ready" || fail "orchestrate SKILL.md speaks of waves outside § Ready set: $(grep -Ei 'wave' <<<"$outside_ready" | head -1)"
+grep -Fq '#### Plans with waves' ai/skills/universal/orchestrate/SKILL.md || fail "orchestrate SKILL.md lost the wave-release barrier for plans with waves"
 
 # Every activation path checks capacity under the outer plan mutex before any dispatch mutex.
 dispatch_contract="$(tr '\n' ' ' <ai/skills/universal/orchestrate/SKILL.md | tr -s '[:space:]' ' ')"
