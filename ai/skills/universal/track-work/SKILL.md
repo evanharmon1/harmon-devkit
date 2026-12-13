@@ -1255,6 +1255,41 @@ reference too. The run settlement reference remains `{type, value}`; its schema
 has not gained `priority_ai`. Filing a P0/P1 for escalation still leaves that
 finding gating; only P2 filing settles a readiness blocker.
 
+#### A P3 finding goes to its area's collector
+
+An adjudicated P3 does not get an issue of its own, and it is not dropped. The
+same helper, called with `--adjudicated-priority P3`, takes `--file <path>`
+(the file the finding cites, optionally `:line`) in place of `--body-file`, and
+uses `--title` as the one-line finding. Exactly one `area:*` label names the
+area. The helper adds one line to that area's **P3 collector**:
+
+```text
+- [ ] [CI] `<file>` — <finding> (from <source PR or branch>)
+```
+
+The collector is the one open issue labelled `umbrella` plus the area label,
+whose title starts `(P3):` and whose `## Provenance` holds the line
+`Collector scope: <area label>`. `umbrella` keeps it out of dispatch, and it is
+never labelled `human`, because the lines are agent work. Unlike a `(HUMAN):`
+collector, only an open collector is used. When none is open, the helper files
+`(P3): Polish open findings in <area>` through the same preflight, receipt,
+classification and read-back pipeline as any other filing. The classification
+arguments then classify the collector, so pass the `task` work type
+(`--issue-type Task` on an organization). Two open collectors for one area are
+refused until they are merged.
+
+A line already on the collector with the same file, finding and source, ticked
+or not, is not appended again. Otherwise the helper re-reads the body, appends
+the line at the end of `## Acceptance criteria`, and re-reads it again to
+confirm the line is there exactly once. An issue-body edit is last-write-wins,
+so an unconfirmed append exits non-zero; re-read the collector before retrying.
+Stdout is the collector's number.
+
+When the collector has more open lines than `--polish-threshold` (default 10),
+stderr reports `polish issue due for <owner/repo>#<n>` and names every open
+line. Folding those lines into one polish issue is a separate filing; the
+helper only reports that it is due.
+
 ### Delegated creation is a self-contained contract
 
 A brief delegating issue creation must carry the **target repository**, the

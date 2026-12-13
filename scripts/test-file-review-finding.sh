@@ -107,20 +107,35 @@ case "$1 $2" in
 'api orgs/owner/issue-types') printf '%s\n' Bug Task Feature ;;
 'label list')
     printf '%s\n' bug area:skills layer:logic domain:agent-workflow ai-generated needs-triage \
-        impact:medium risk:low complexity:s priority-ai:p0 priority-ai:p1 priority-ai:p2 priority-ai:p3 tier:standard
+        impact:medium risk:low complexity:s priority-ai:p0 priority-ai:p1 priority-ai:p2 priority-ai:p3 tier:standard \
+        umbrella
     ;;
+'issue list') cat "$FR_COLLECTORS" ;;
 'issue create')
     [ "${FR_SCENARIO:-}" != create-fail ] || exit 7
     printf '%s\n' 'https://github.com/owner/repo/issues/42'
     ;;
 'issue edit')
-    case "$*" in *--add-label\ needs-triage) ;; *) exit 9 ;; esac
+    case "$*" in
+    *--add-label\ needs-triage) ;;
+    *--body-file\ *)
+        [ "$FR_SCENARIO" != edit-fail ] || exit 1
+        # edit-lost models a concurrent last-write-wins edit dropping ours.
+        if [ "$FR_SCENARIO" != edit-lost ]; then "$FR_REAL_CAT" "${@: -1}" >"$FR_COLLECTOR_BODY"; fi
+        ;;
+    *) exit 9 ;;
+    esac
     ;;
 'issue view')
+    if [[ "$*" == *'--json body'* ]]; then
+        # GitHub may return CRLF bodies; the helper must normalize them.
+        sed 's/$/\r/' "$FR_COLLECTOR_BODY"
+        exit 0
+    fi
     [ "${FR_SCENARIO:-}" != read-fail ] || exit 1
     priority="$(cat "$FR_PRIORITY")"
     if [ "${FR_SCENARIO:-}" = wrong-priority ]; then priority=p4; fi
-    labels='["area:skills","layer:logic","domain:agent-workflow","ai-generated","tier:standard"]'
+    labels='["area:skills","layer:logic","domain:agent-workflow","ai-generated","tier:standard","umbrella"]'
     case "$FR_SCENARIO" in
     pinned-only) labels="$(jq 'map(select(. != "tier:standard")) + ["tier:pinned"]' <<<"$labels")" ;;
     pinned-with-value) labels="$(jq '. + ["tier:pinned"]' <<<"$labels")" ;;
@@ -167,12 +182,20 @@ Retain the defect and its design constraints.
 - [ ] [CI] The regression has a verified follow-up
 BODY
 cp "$tmp/draft.md" "$tmp/base-draft.md"
+echo '[]' >"$tmp/collectors.json"
+: >"$tmp/collector.md"
 
 run_helper() {
-    local rc=0 type_args=() classification_args=(--label area:skills)
+    local rc=0 type_args=() classification_args=(--label area:skills) body_args=(--body-file "$tmp/draft.md")
     : >"$tmp/calls"
     : >"$tmp/priority"
     if [ "$owner" = personal ]; then type_args=(--work-type-label bug); else type_args=(--issue-type Bug); fi
+    # A P3 is collected from --file; p3_file= and p3_body=1 build refusal cases.
+    if [ "$adjudicated" = P3 ]; then
+        body_args=()
+        [ -z "${p3_file-scripts/x.sh:3}" ] || body_args+=(--file "${p3_file-scripts/x.sh:3}")
+        [ "${p3_body:-0}" = 0 ] || body_args+=(--body-file "$tmp/draft.md")
+    fi
     [ "$scenario" != inapplicable ] || classification_args=()
     (
         if [ "${triage_authorization:-set}" = unset ]; then
@@ -185,8 +208,9 @@ run_helper() {
             FR_REAL_PREFLIGHT="${real_preflight:-0}" FR_REAL_CHECKER="$real_checker" \
             FR_REAL_RECEIPT="${use_real_receipt:-0}" FR_REAL_RECEIPT_CHECKER="$real_receipt" \
             FR_REAL_CAT="$real_cat" FR_DRAFT="$tmp/draft.md" \
+            FR_COLLECTORS="$tmp/collectors.json" FR_COLLECTOR_BODY="$tmp/collector.md" \
             "$script" --repo owner/repo --repo-root "$tmp" --owner-type "$owner" \
-            --title '(review): Preserve the finding' --body-file "$tmp/draft.md" \
+            --title '(review): Preserve the finding' "${body_args[@]+"${body_args[@]}"}" \
             --source-pr https://github.com/owner/repo/pull/10 --reviewer 'Codex cloud review' \
             --reviewer-priority "$badge" --adjudicated-priority "$adjudicated" \
             --impact medium --risk low --complexity s "${type_args[@]}" \
@@ -196,8 +220,9 @@ run_helper() {
     printf '%s\n' "$rc"
 }
 scenario=normal
+# P0-P2 file one standalone issue each, unchanged by the P3 collector.
 for owner in personal organization; do
-    for badge in P0 P1 P2 P3; do
+    for badge in P0 P1 P2; do
         adjudicated="$badge"
         expected="$(printf '%s' "$adjudicated" | tr '[:upper:]' '[:lower:]')"
         [ "$(run_helper)" = 0 ] || fail "$owner $badge: $(cat "$tmp/err")"
@@ -215,6 +240,7 @@ for owner in personal organization; do
         grep -Fq 'Reviewer: Codex cloud review' "$tmp/body" || fail 'reviewer lost'
         grep -Fq "Reviewer badge: $badge" "$tmp/body" || fail 'raw badge lost'
         [ "$(grep -c '^gh issue create ' "$tmp/calls")" = 1 ] || fail 'must create exactly once'
+        ! grep -q '^gh issue list \|--label umbrella' "$tmp/calls" || fail "$badge consulted a P3 collector"
     done
     badge=P1 adjudicated=P2
     [ "$(run_helper)" = 0 ] || fail 'downgraded finding failed'
@@ -264,6 +290,105 @@ for owner in personal organization; do
     [ "$(run_helper)" != 0 ] || fail 'p4 adjudication accepted'
     [ ! -s "$tmp/calls" ] || fail 'invalid adjudication reached a dependency'
 done
+# P3: one line on the area's collector, created through the real metadata
+# checker when none is open; appended once; a polish issue reported past N.
+p3_line() {
+    printf -- '- [%s] [CI] `%s` — (review): Preserve the finding (from https://github.com/owner/repo/pull/10)\n' "$1" "$2"
+}
+open_collectors() {
+    jq -n --rawfile b "$tmp/collector.md" --arg t "${1:-(P3): Polish open findings in skills}" \
+        '[{number: 7, title: $t, body: $b}]' >"$tmp/collectors.json"
+}
+badge=P2 adjudicated=P3 scenario=normal
+for owner in personal organization; do
+    echo '[]' >"$tmp/collectors.json"
+    real_preflight=1
+    [ "$(run_helper)" = 0 ] || fail "$owner P3 collector create: $(cat "$tmp/err")"
+    real_preflight=0
+    [ "$(cat "$tmp/out")" = 42 ] || fail 'P3 create must print the new collector number'
+    grep -Fq -- '--title (P3): Polish open findings in skills' "$tmp/calls" || fail 'collector title lost'
+    grep -Fq -- '--label umbrella' "$tmp/calls" || fail 'collector not labelled umbrella'
+    grep -q -- '--priority-ai p3 --execute' "$tmp/calls" || fail 'collector Priority (AI) is not p3'
+    grep -Fxq -- "$(p3_line ' ' scripts/x.sh:3)" "$tmp/body" || fail 'first P3 line missing from new collector'
+    grep -Fxq 'Collector scope: area:skills' "$tmp/body" || fail 'collector scope line missing'
+    cp "$tmp/body" "$tmp/collector.md"
+    open_collectors
+    # Collectors that are not this area's P3 collector are ignored.
+    for decoy in '(HUMAN): Complete manual setup for repository' '(P3): Polish open findings in other'; do
+        sed 's/^Collector scope: area:skills$/Collector scope: area:other/' "$tmp/body" >"$tmp/collector.md"
+        [ "$decoy" = '(P3): Polish open findings in other' ] || cp "$tmp/body" "$tmp/collector.md"
+        open_collectors "$decoy"
+        [ "$(run_helper)" = 0 ] && [ "$(cat "$tmp/out")" = 42 ] || fail "decoy collector adopted: $decoy"
+    done
+    cp "$tmp/body" "$tmp/collector.md"
+    open_collectors
+    p3_file=docs/y.md
+    [ "$(run_helper)" = 0 ] || fail "$owner P3 append: $(cat "$tmp/err")"
+    [ "$(cat "$tmp/out")" = 7 ] || fail 'P3 append must print the collector number'
+    ! grep -q '^gh issue create \|^triage ' "$tmp/calls" || fail 'P3 append filed or classified an issue'
+    [ "$(grep -c '^gh issue edit 7 .*--body-file' "$tmp/calls")" = 1 ] || fail 'P3 append must edit once'
+    [ "$(grep -cFx -- "$(p3_line ' ' docs/y.md)" "$tmp/collector.md")" = 1 ] || fail 'appended line missing'
+    [ "$(grep -cFx -- "$(p3_line ' ' scripts/x.sh:3)" "$tmp/collector.md")" = 1 ] || fail 'existing line lost'
+    awk -v l="$(p3_line ' ' docs/y.md)" '$0 == l { seen = 1 } /^## Verify/ { exit !seen }' "$tmp/collector.md" ||
+        fail 'line not appended inside Acceptance criteria'
+    # The same file, finding and source is collected once, ticked or not.
+    for state in open ticked; do
+        [ "$state" = open ] || sed -i 's/^- \[ \] \(\[CI\] `docs\/y\.md`\)/- [x] \1/' "$tmp/collector.md"
+        [ "$(run_helper)" = 0 ] || fail "$owner P3 duplicate ($state): $(cat "$tmp/err")"
+        ! grep -q '^gh issue edit ' "$tmp/calls" || fail "duplicate ($state) was appended"
+        grep -Fq 'already collected in owner/repo#7' "$tmp/err" || fail 'duplicate diagnostic lost'
+    done
+    p3_file=docs/z.md
+    [ "$(run_helper)" = 0 ] || fail "$owner P3 third line: $(cat "$tmp/err")"
+    ! grep -q 'polish' "$tmp/err" || fail 'polish reported at or under the default threshold'
+    [ "$(run_helper --polish-threshold 1)" = 0 ] || fail "$owner P3 threshold: $(cat "$tmp/err")"
+    grep -Fq 'polish issue due for owner/repo#7: 2 open lines exceed threshold 1' "$tmp/err" ||
+        fail 'polish issue not reported past the threshold'
+    for open in scripts/x.sh:3 docs/z.md; do
+        grep -Fxq "file-review-finding: polish line: $(p3_line ' ' "$open")" "$tmp/err" || fail "polish line $open not named"
+    done
+    ! grep -Fq 'polish line: - [x]' "$tmp/err" || fail 'ticked line named as open'
+    [ "$(run_helper --polish-threshold 2)" = 0 ] || fail 'threshold equal to open lines failed'
+    ! grep -q 'polish' "$tmp/err" || fail 'polish reported at exactly the threshold'
+    for scenario in edit-lost edit-fail; do
+        p3_file=docs/w.md
+        [ "$(run_helper)" != 0 ] || fail "$scenario reported collected"
+        [ ! -s "$tmp/out" ] || fail "$scenario printed a collector number"
+    done
+    grep -Fq 'append failed; re-read it before retrying' "$tmp/err" || fail 'edit failure diagnostic lost'
+    scenario=normal
+    jq '. + [.[0] | .number = 8]' "$tmp/collectors.json" >"$tmp/two.json"
+    mv "$tmp/two.json" "$tmp/collectors.json"
+    [ "$(run_helper)" != 0 ] || fail 'two open collectors accepted'
+    grep -Fq 'several open area:skills collectors (7 8)' "$tmp/err" || fail 'duplicate collector diagnostic lost'
+    ! grep -q '^gh issue edit \|^gh issue create ' "$tmp/calls" || fail 'duplicate collectors were written'
+    unset p3_file
+    # Refused before any dependency runs.
+    for refusal in no-file backtick body threshold two-areas no-area; do
+        args=()
+        case "$refusal" in
+        no-file) p3_file= ;;
+        backtick) p3_file='a`b' ;;
+        body) p3_body=1 ;;
+        threshold) args=(--polish-threshold 0) ;;
+        two-areas) args=(--label area:other) ;;
+        no-area) scenario=inapplicable ;;
+        esac
+        [ "$(run_helper "${args[@]+"${args[@]}"}")" != 0 ] || fail "P3 $refusal accepted"
+        [ ! -s "$tmp/calls" ] || fail "P3 $refusal reached a dependency"
+        unset p3_file p3_body
+        scenario=normal
+    done
+    adjudicated=P2
+    for args in '--file scripts/x.sh' '--polish-threshold 3'; do
+        # shellcheck disable=SC2086 # deliberate split into flag and value
+        [ "$(run_helper $args)" != 0 ] || fail "P2 accepted P3-only $args"
+        [ ! -s "$tmp/calls" ] || fail "P2 with $args reached a dependency"
+    done
+    adjudicated=P3
+done
+echo 'PASS: P3 findings collect once per area collector and report a due polish issue'
+badge=P2 adjudicated=P2
 # Exercise the helper's exact preflight argv and generated body against the
 # real checker. Only GitHub/network and the post-preflight writer are stubbed;
 # all receipts remain in the throwaway target checkout.
