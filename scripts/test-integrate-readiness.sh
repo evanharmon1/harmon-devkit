@@ -4902,6 +4902,23 @@ write_deferred_adjudication
 run_gate --integrator-result "$disposition_result"
 assert_gate 1 fail disposition-unsettled
 
+# --- #2303: a confirmed P2 deferred past its round blocks the handoff check
+# --- until it is fixed, declined with evidence, or filed as a follow-up issue.
+echo "==> #2303: a deferred P2 with no settlement fails the handoff check"
+write_defaults
+write_deferred_adjudication
+run_gate
+assert_gate 1 fail deferred-unsettled
+grep -Fq 'review-r1-codex-cli-9' <<<"$gate_out" ||
+    fail "#2303: deferred-unsettled did not name the deferred P2: $gate_out"
+
+echo "==> #2303: the same deferred P2, filed as a follow-up issue, passes the handoff check"
+write_defaults
+write_record_with_settlement file issue_number 9002
+write_deferred_adjudication
+run_gate
+assert_gate 0 pass ready
+
 # --- #685 criterion 7: every adjudicated round has a matching issue evidence
 # --- marker, and a pr-destination marker does not substitute. The validator
 # --- enforces this over a run record once it is promoted; this is the

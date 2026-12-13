@@ -1358,6 +1358,14 @@ timing (§2's first bullet), then begin the checks watch. Leave Project fields u
   other (§3). A record with no deferred findings at all (both arrays empty)
   means there was nothing to defer; that is a valid state, not a missing
   section to chase down.
+- **A confirmed P2 is fixed before the lane PR merges** (specs/dev-flow-v3.md
+  § Findings, harmon-devkit#2303). Fix is the default settlement; otherwise a
+  deferred P2 is declined with evidence or filed as a follow-up issue before
+  handoff. The readiness gate reads the deferred findings in the run record
+  and fails `deferred-unsettled` while any of them has none of the three
+  settlements. P0/P1 gating, the stage caps and the integration fixing
+  ceiling are unchanged: after two consecutive clean cycles a P2 is still
+  settled without a push, declined with evidence or filed.
 - **Settle by writing the record, not by editing PR-body text.** When a
   finding resolves — `fixed in <sha>`, `declined: <reason>`, or
   `filed as <owner/repo>#<n>` — append a `run.schema.json`-shaped settlement

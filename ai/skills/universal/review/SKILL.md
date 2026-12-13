@@ -93,6 +93,17 @@ A rewrite of `continue`, remediation, or exit handling must preserve
 this checkpoint; no path may harden round-one scaffolding first and classify it
 later.
 
+**A confirmed P2 is fixed before the change lands** (specs/dev-flow-v3.md
+§ Findings, harmon-devkit#2303). P0 and P1 still gate the local loops and the
+exit rules below are unchanged: a P2 never holds a confidence stage open. Fix a
+small confirmed P2 in the round that finds it — but only in a round that
+leaves the stage open. A P2 found in a round that ends the stage (it converges,
+or it is the capped final round) is adjudicated `defer`, never fixed in place,
+because a fix there would land with no round left to review it. Adjudicate the
+rest `defer` too, and integration settles each before the lane PR merges: a
+deferred finding settles only as fixed, declined with evidence, or filed as a
+follow-up issue (`integrate/SKILL.md`, "Findings deferred into this stage").
+
 **Splitting the mechanism out** is the disposition for scaffolding that is
 still wanted — deletion drops work that is genuinely needed, and restructuring
 to an invariant is unavailable because the subject is code rather than accreted
@@ -815,7 +826,8 @@ retain the command for retry. The validated transition remains committed.
 This advance recipe covers stages whose resolved cap is at least `1`. The next
 stage is `review` after a terminal `challenge`; a terminal `review` enters
 `security`. A cap-zero advance is outside this recipe and tracked in #957.
-Deferred P2s remain recorded for integration.
+Deferred P2s remain recorded for integration, which settles each before the
+lane PR merges (§ Stage invariants).
 
 For a foreign lane, `record-pass.sh --repo-root` and `post-evidence.sh
 --repo-root` name the conductor checkout that owns the run and monitor.
