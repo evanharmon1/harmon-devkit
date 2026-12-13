@@ -597,10 +597,19 @@ function resolveBreadth(doc, profile, levelName, requestedBreadth) {
   return breadth;
 }
 
-function resolveSpend(doc, profile) {
-  const policyName = profile.spend;
-  if (typeof policyName !== "string") {
+function resolveSpend(doc, profile, levelName) {
+  // Only an absent pointer means "no spend policy". A present one that is not
+  // a non-empty string (`spend = 123`, `spend = true`) is malformed and is
+  // refused, matching .devflow.schema.json, rather than silently resolving to
+  // no ceilings at all (harmon-devkit#733).
+  if (!Object.hasOwn(profile, "spend")) {
     return { policy: null, max_tokens: null, max_usd: null, status: "UNENFORCED" };
+  }
+  const policyName = profile.spend;
+  if (typeof policyName !== "string" || policyName.length === 0) {
+    throw new PolicyError(
+      `[rigor.${levelName}]: "spend" must be a string naming an existing [spend.*] table, got ${JSON.stringify(policyName)}`,
+    );
   }
   const table = doc.spend?.[policyName];
   if (!table || typeof table !== "object") {
@@ -1801,7 +1810,7 @@ function resolveV2Core(doc, opts = {}) {
   const { level, profile, order } = resolveRigorLevel(doc, requestedRigor);
   const rounds = resolveRounds(doc, profile, level);
   const breadth = resolveBreadth(doc, profile, level, requestedBreadth);
-  const spend = resolveSpend(doc, profile);
+  const spend = resolveSpend(doc, profile, level);
   const gates = resolveGates(doc, { overrides: selectedRun?.gates ?? null });
   const convergence = resolveConvergence(doc, level);
   const tierOrder = doc.tier_order;
