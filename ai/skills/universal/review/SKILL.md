@@ -832,8 +832,10 @@ node "$support_dir/run-record.mjs" transition --slate <slate> --session <session
 ```
 
 `--record-digest` is the sha256 of the exact `run.json` bytes read by the exit
-computation that authorized the advance, captured immediately before that
-computation. `--generation` is the active run generation the run was
+computation that authorized the advance. The round's evidence registration
+changes `run.json`, so hash it after that registration, then recompute the exit
+on those bytes and advance from that verdict. A digest refusal is then never
+the routine first result. `--generation` is the active run generation the run was
 dispatched under. The binding is required for every transition out of
 `challenge` or `review` other than one back to `implement`. While holding the
 mutex, the writer also checks all of the following, and refuses before
