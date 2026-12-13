@@ -1363,13 +1363,9 @@ timing (§2's first bullet), then begin the checks watch. Leave Project fields u
   deferred P2 is declined with evidence or filed as a follow-up issue before
   handoff. The readiness gate reads the deferred findings in the run record
   and fails `deferred-unsettled` while any of them has none of the three
-  settlements. It does not read the deferred-findings sidecar or the PR body,
-  so the orchestrator adjudicates every `## Unrecorded deferred findings`
-  entry itself (fix it, decline it with evidence, or file a follow-up issue)
-  and ticks it in the PR body before the handoff check. P0/P1 gating, the
-  stage caps and the integration fixing ceiling are unchanged: after two
-  consecutive clean cycles a P2 is still settled without a push, declined
-  with evidence or filed.
+  settlements. P0/P1 gating, the stage caps and the integration fixing
+  ceiling are unchanged: after two consecutive clean cycles a P2 is still
+  settled without a push, declined with evidence or filed.
 - **Settle by writing the record, not by editing PR-body text.** When a
   finding resolves — `fixed in <sha>`, `declined: <reason>`, or
   `filed as <owner/repo>#<n>` — append a `run.schema.json`-shaped settlement
