@@ -396,7 +396,7 @@
       }
     },
     "settlements": {
-      "description": "Append-only. Each entry terminalizes exactly one finding's `defer` disposition (recorded in some round's adjudication.schema.json document) to one of the three terminal answers the readiness gate accepts. Immutable once appended — a finding still has exactly one adjudication (in adjudication.schema.json) and one terminal settlement (here), and neither document is edited in place to reflect the other.",
+      "description": "Append-only. Each entry terminalizes exactly one finding's `defer` disposition (recorded in some round's adjudication.schema.json document) to one of the terminal answers the readiness gate accepts. Immutable once appended — a finding still has exactly one adjudication (in adjudication.schema.json) and one terminal settlement (here), and neither document is edited in place to reflect the other.",
       "type": "array",
       "items": {
         "type": "object",
@@ -408,20 +408,26 @@
             "pattern": "^(challenge|review|integration)-r[1-9][0-9]*-[a-z0-9-]+-[1-9][0-9]*$"
           },
           "disposition": {
-            "description": "A settlement narrows a deferred finding to one of the three terminal answers — restructure/delete/defer are not valid settlement outcomes (specs/dev-flow-v2.md: 'there it is settled to fix, decline, or file').",
-            "enum": ["fix", "decline", "file"]
+            "description": "A settlement narrows a deferred finding to a terminal answer — restructure/delete/defer are not valid settlement outcomes (specs/dev-flow-v2.md: 'there it is settled to fix, decline, or file'). `sweep` records that the orchestrator moved the finding to the batch sweep (specs/dev-flow-v3.md § Findings: fix PRs into the batch before it seals); the readiness gate accepts it only on a pull request whose base is the batch branch it names, never the default branch (harmon-devkit#2303).",
+            "enum": ["fix", "decline", "file", "sweep"]
           },
           "settled_at": {
             "type": "string",
             "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$"
           },
+          "reason": {
+            "description": "Why the finding was settled this way, in one line. The readiness gate requires it on a `file` settlement — a finding filed as a follow-up instead of fixed records its reason and is listed for the exceptions report (specs/dev-flow-v3.md § Findings, harmon-devkit#2303). Optional in the schema so a record written before the field existed stays valid; a reasonless `file` settlement simply does not settle its finding.",
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          },
           "reference": {
-            "description": "The evidence a human or CI can follow to confirm the settlement: the fix commit's sha, the comment id explaining a decline, or the follow-up issue number.",
+            "description": "The evidence a human or CI can follow to confirm the settlement: the fix commit's sha, the comment id explaining a decline, the follow-up issue number, or the batch branch a swept finding moved to.",
             "type": "object",
             "additionalProperties": false,
             "required": ["type", "value"],
             "properties": {
-              "type": { "enum": ["sha", "comment_id", "issue_number"] },
+              "type": { "enum": ["sha", "comment_id", "issue_number", "batch_branch"] },
               "value": { "type": "string", "minLength": 1 }
             }
           }

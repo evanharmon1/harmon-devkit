@@ -1350,20 +1350,38 @@ timing (§2's first bullet), then begin the checks watch. Leave Project fields u
   Markdown.** Project the current settlement state:
   `render-dev-flow.sh readiness-input --record <dir> --head <headRefOid>`.
   Its `deferred_findings.unsettled[]` names every finding still open
-  (`finding_id`, `adjudicated_priority`, `stage`, `round`); `.settled[]`
+  (`finding_id`, `adjudicated_priority`, `stage`, `round`, and a `gap` when
+  a settlement exists but does not settle it); `.settled[]`
   names every one already resolved (`finding_id`, `disposition`,
-  `reference`, `settled_at`). The PR body's own "Deferred findings" section
+  `reference`, `settled_at`, and `reason` when recorded). The PR body's own "Deferred findings" section
   is a **rendered view** of this same record, not a second copy to parse —
   treat every `unsettled` entry as an open finding and settle it like any
   other (§3). A record with no deferred findings at all (both arrays empty)
   means there was nothing to defer; that is a valid state, not a missing
-  section to chase down.
+  section to chase down. Its `exceptions_report.filed[]` lists every P0–P2
+  finding filed as a follow-up instead of fixed — filed at first judgement
+  (`source: adjudication`) or deferred then filed (`source: settlement`) —
+  with its reason; that list is what the batch exceptions report shows.
+- **A confirmed P2 is fixed before the lane PR merges** (specs/dev-flow-v3.md
+  § Findings, harmon-devkit#2303). Fix is the default settlement. Decline one
+  only with evidence; file one as a follow-up only with a recorded `reason`,
+  which lists it for the exceptions report; record a move to the batch sweep
+  (`disposition: sweep`) only when the orchestrator moved it and this PR is a
+  lane PR into that batch branch. The readiness gate fails
+  `deferred-unsettled` on a filed settlement with no reason and on a sweep
+  whose PR targets the default branch or a branch other than the one it names
+  (an unreadable default branch is indeterminate). P0/P1 gating, the stage
+  caps and the integration fixing ceiling are unchanged: after two clean
+  cycles a P2 is still settled without a push, declined with evidence or
+  filed with its reason.
 - **Settle by writing the record, not by editing PR-body text.** When a
-  finding resolves — `fixed in <sha>`, `declined: <reason>`, or
-  `filed as <owner/repo>#<n>` — append a `run.schema.json`-shaped settlement
-  (`{finding_id, disposition, settled_at, reference}`, `reference` per
+  finding resolves — `fixed in <sha>`, `declined: <reason>`,
+  `filed as <owner/repo>#<n>`, or moved to the batch sweep — append a
+  `run.schema.json`-shaped settlement
+  (`{finding_id, disposition, settled_at, reference, reason}`, `reference` per
   disposition: `{type: sha, value: <sha>}` / `{type: comment_id, value: <id>}`
-  / `{type: issue_number, value: <n>}`) to `run.json`'s `settlements[]` in
+  / `{type: issue_number, value: <n>}` / `{type: batch_branch, value: <the
+  PR's base branch>}`; `reason` is one line, required for `file`) to `run.json`'s `settlements[]` in
   the record directory, then validate the updated file
   (`node dev-flow-support/assets/validate-result-schemas.mjs run <record>/run.json --receipt
   --adjudication <record>/adjudications/*.json`) before publishing anything

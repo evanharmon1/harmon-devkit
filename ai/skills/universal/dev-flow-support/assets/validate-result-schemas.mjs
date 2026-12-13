@@ -184,6 +184,10 @@ const DOUBLE_BRACE_PLACEHOLDER = /\{\{[A-Za-z0-9_-]+\}\}/
 // bare-only pattern made a schema-valid settlement impossible for the
 // cross-repo case the integrate skill's own text documents).
 const ISSUE_NUMBER_PATTERN = /^(?:[1-9][0-9]*|[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#[1-9][0-9]*)$/
+// A batch branch a swept finding moved to (harmon-devkit#2303): a ref name
+// with no whitespace or control character, the part of git's ref-format
+// rules that matters for comparing it with the PR's baseRefName.
+const BRANCH_NAME_PATTERN = /^[^\s\x00-\x1f\x7f]+$/
 
 function usage() {
   console.error(
@@ -2101,11 +2105,13 @@ function checkSettlements(document, errors) {
 }
 
 // checkSettlementReferenceType — a settlement's reference.type must match
-// its disposition (fix -> sha, file -> issue_number, decline -> comment_id)
-// and the value must be shaped for that type. Same-document: disposition
-// and reference are sibling fields of one settlement entry.
+// its disposition (fix -> sha, file -> issue_number, decline -> comment_id,
+// sweep -> batch_branch) and the value must be shaped for that type.
+// Same-document: disposition and reference are sibling fields of one
+// settlement entry. Whether a sweep's batch branch is really the PR's base
+// is a live question only the readiness gate can answer (harmon-devkit#2303).
 function checkSettlementReferenceType(document, errors) {
-  const expectedType = { fix: 'sha', file: 'issue_number', decline: 'comment_id' }
+  const expectedType = { fix: 'sha', file: 'issue_number', decline: 'comment_id', sweep: 'batch_branch' }
   for (const [index, entry] of (document.settlements ?? []).entries()) {
     const reference = entry.reference
     if (!reference || typeof reference !== 'object') continue
@@ -2126,6 +2132,12 @@ function checkSettlementReferenceType(document, errors) {
       errors.push(`$run.settlements[${index}].reference.value: type issue_number requires a positive integer string or an owner/repo#<n> qualified string`)
     } else if (reference.type === 'comment_id' && typeof reference.value === 'string' && reference.value.trim() === '') {
       errors.push(`$run.settlements[${index}].reference.value: type comment_id requires a non-empty value`)
+    } else if (
+      reference.type === 'batch_branch' &&
+      typeof reference.value === 'string' &&
+      !BRANCH_NAME_PATTERN.test(reference.value)
+    ) {
+      errors.push(`$run.settlements[${index}].reference.value: type batch_branch requires a branch name without whitespace or control characters`)
     }
   }
 }

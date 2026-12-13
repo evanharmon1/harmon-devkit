@@ -43,8 +43,10 @@
 //                         (see ai/schemas/README.md).
 //   readiness-input       JSON: settled/unsettled deferred findings by id,
 //                         for the readiness gate to consume instead of
-//                         parsing Markdown. Requires --head, same reasoning
-//                         as blocker-comment.
+//                         parsing Markdown, plus exceptions_report.filed
+//                         (P0-P2 findings filed instead of fixed).
+//                         Requires --head, same reasoning as
+//                         blocker-comment.
 //
 // A record directory (--record <dir>) holds:
 //   run.json              One run.schema.json document. Required except when
@@ -153,7 +155,7 @@ const STAGE_ORDER = { challenge: 0, review: 1, integration: 2 }
 // integration accept exactly one role each; a challenger pass never carries a
 // review-stage finding (its own schema fixes `stage` to a `const`).
 const STAGE_ROLES = { challenge: ['challenger', 'reviewer'], review: ['reviewer'], integration: ['integrator'] }
-const SETTLEMENT_GRAMMAR = { fix: 'fixed in', decline: 'declined:', file: 'filed as' }
+const SETTLEMENT_GRAMMAR = { fix: 'fixed in', decline: 'declined:', file: 'filed as', sweep: 'moved to the batch sweep on' }
 // No `split` entry, deliberately (#813): a split receipt must not be published
 // until the renderer applies the semantic reference check
 // validate-result-schemas.mjs owns, so renderThreadReplyPlan fails closed on
@@ -792,7 +794,7 @@ function buildFindingIndex(record, options = {}) {
   return entries
 }
 
-const EXPECTED_REFERENCE_TYPE = { fix: 'sha', decline: 'comment_id', file: 'issue_number' }
+const EXPECTED_REFERENCE_TYPE = { fix: 'sha', decline: 'comment_id', file: 'issue_number', sweep: 'batch_branch' }
 // issue_number: a bare positive integer (same-repo) or an owner/repo#N
 // qualified form (cross-repository) -- kept in sync with
 // validate-result-schemas.mjs's ISSUE_NUMBER_PATTERN (harmon-devkit#639
@@ -800,7 +802,9 @@ const EXPECTED_REFERENCE_TYPE = { fix: 'sha', decline: 'comment_id', file: 'issu
 // cross-repo settlement shape the integrate skill's own text requires).
 const REFERENCE_VALUE_PATTERN = {
   sha: /^[0-9a-f]{40}$/,
-  issue_number: /^(?:[1-9][0-9]*|[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#[1-9][0-9]*)$/
+  issue_number: /^(?:[1-9][0-9]*|[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#[1-9][0-9]*)$/,
+  // kept in sync with validate-result-schemas.mjs's BRANCH_NAME_PATTERN
+  batch_branch: /^[^\s\x00-\x1f\x7f]+$/
 }
 
 // validateCrossDocumentConsistency — the local (single-record-directory)
@@ -1160,10 +1164,71 @@ function buildSettlementIndex(run) {
   return byId
 }
 
+// settlementGap — why a schema-valid settlement still does not settle its
+// finding, or null when it does. A finding filed as a follow-up instead of
+// fixed must record why (specs/dev-flow-v3.md § Findings, harmon-devkit#2303);
+// `reason` stays schema-optional so older records keep validating, so the
+// requirement lives here, in the one projection every gate reads. Whether a
+// `sweep` names the PR's real base is a live read the readiness gate makes.
+function settlementGap(settlement) {
+  if (settlement.disposition === 'file' && !(typeof settlement.reason === 'string' && settlement.reason.trim() !== '')) {
+    return 'filed as a follow-up with no recorded reason'
+  }
+  return null
+}
+
+function settledBy(settlements, findingId) {
+  const settlement = settlements.get(findingId)
+  return settlement && settlementGap(settlement) === null ? settlement : null
+}
+
+const EXCEPTION_PRIORITIES = new Set(['P0', 'P1', 'P2'])
+
+// filedExceptions — every P0–P2 finding filed as a follow-up instead of
+// fixed, whether filed at first judgement (adjudication disposition `file`)
+// or deferred and then settled as filed. This is the record's mark for the
+// batch exceptions report (specs/dev-flow-v3.md § Findings: "A filed one
+// appears in the exceptions report"; rendered by harmon-devkit#2311). P3s
+// belong to the per-area collector, not the report. A settlement with a gap
+// is not listed: it is still unsettled, and the gate reports it as such.
+function filedExceptions(record, settlements) {
+  const filed = []
+  for (const row of buildFindingIndex(record).sort(compareRows)) {
+    if (!EXCEPTION_PRIORITIES.has(row.entry.adjudicated_priority)) continue
+    let source = null
+    let reference = null
+    let reason = null
+    if (row.entry.disposition === 'file') {
+      source = 'adjudication'
+      reference = row.entry.reference ?? null
+      reason = row.entry.reason
+    } else if (row.entry.disposition === 'defer') {
+      const settlement = settledBy(settlements, row.entry.finding_id)
+      if (settlement?.disposition !== 'file') continue
+      source = 'settlement'
+      reference = settlement.reference
+      reason = settlement.reason
+    } else {
+      continue
+    }
+    filed.push({
+      finding_id: row.entry.finding_id,
+      adjudicated_priority: row.entry.adjudicated_priority,
+      stage: row.stage,
+      round: row.round,
+      source,
+      reference,
+      reason
+    })
+  }
+  return filed
+}
+
 // The settlement schema carries only a bare comment id for a decline (see
 // ai/schemas/README.md and run.schema.json's own reference.type comment) —
-// no issue/PR number to build a permalink from, and no free-text reason: the
-// reason lives in the referenced comment itself, not in this record. This
+// no issue/PR number to build a permalink from; a decline's reason lives in
+// the referenced comment itself. A `file` settlement's own `reason` is
+// rendered beside it (harmon-devkit#2303). This
 // renders exactly what the record has rather than guessing a URL shape.
 // disposition (not reference.type) is authoritative — "there it is settled
 // to fix, decline, or file" (specs/dev-flow-v2.md § Results) — validated by
@@ -1179,9 +1244,12 @@ function settlementSuffix(settlement) {
     // "filed as #owner/repo#<n>" (harmon-devkit#639 gauntlet challenge
     // round 3).
     const value = String(reference.value)
-    return `${SETTLEMENT_GRAMMAR.file} ${value.includes('#') ? value : `#${value}`}`
+    const filed = `${SETTLEMENT_GRAMMAR.file} ${value.includes('#') ? value : `#${value}`}`
+    const gap = settlementGap(settlement)
+    return gap ? `${filed} — not settled: ${gap}` : `${filed} — reason: ${neutralizeMarkers(settlement.reason)}`
   }
   if (disposition === 'decline') return `${SETTLEMENT_GRAMMAR.decline} see comment ${neutralizeMarkers(reference.value)}`
+  if (disposition === 'sweep') return `${SETTLEMENT_GRAMMAR.sweep} \`${neutralizeMarkers(reference.value).replaceAll('`', '')}\``
   fail(`run.json: settlement for ${settlement.finding_id} has unknown disposition ${disposition}`)
   return ''
 }
@@ -1337,7 +1405,10 @@ function renderDeferredFindings(record) {
       const loc = location(row)
       const text = neutralizeMarkers(summary(row))
       if (settlement) {
-        lines.push(`- [x] \`${id}\` ${loc} — ${text} — ${settlementSuffix(settlement)}`)
+        // A settlement with a gap (a reasonless `file`) renders its outcome
+        // but stays unchecked: the checkbox is the resolution state.
+        const box = settlementGap(settlement) === null ? 'x' : ' '
+        lines.push(`- [${box}] \`${id}\` ${loc} — ${text} — ${settlementSuffix(settlement)}`)
       } else {
         lines.push(`- [ ] \`${id}\` ${loc} — ${text}`)
       }
@@ -1548,7 +1619,7 @@ function renderBlockerComment(record, options = {}) {
   const finalBlockedRound =
     blockedStageRows.length > 0 ? Math.max(...blockedStageRows.map((row) => row.round)) : null
   const unresolved = rows.filter((row) => {
-    const deferredAndUnsettled = row.entry.disposition === 'defer' && !settlements.has(row.entry.finding_id)
+    const deferredAndUnsettled = row.entry.disposition === 'defer' && !settledBy(settlements, row.entry.finding_id)
     const finalRoundGating =
       confidenceFindingsRemain &&
       row.stage === lastTransition.stage &&
@@ -1699,19 +1770,22 @@ function renderReadinessInput(record, options = {}) {
   const unsettled = []
   for (const row of rows.sort(compareRows)) {
     const settlement = settlements.get(row.entry.finding_id)
-    if (settlement) {
+    const gap = settlement ? settlementGap(settlement) : null
+    if (settlement && gap === null) {
       settled.push({
         finding_id: row.entry.finding_id,
         disposition: settlement.disposition,
         reference: settlement.reference,
-        settled_at: settlement.settled_at
+        settled_at: settlement.settled_at,
+        ...(settlement.reason === undefined ? {} : { reason: settlement.reason })
       })
     } else {
       unsettled.push({
         finding_id: row.entry.finding_id,
         adjudicated_priority: row.entry.adjudicated_priority,
         stage: row.stage,
-        round: row.round
+        round: row.round,
+        ...(gap === null ? {} : { gap })
       })
     }
   }
@@ -1720,7 +1794,8 @@ function renderReadinessInput(record, options = {}) {
       schema: 'dev-flow-render.readiness-input.v1',
       run_id: record.run.run_id,
       head: options.head,
-      deferred_findings: { settled, unsettled }
+      deferred_findings: { settled, unsettled },
+      exceptions_report: { filed: filedExceptions(record, settlements) }
     },
     null,
     2

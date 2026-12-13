@@ -1471,8 +1471,37 @@ projected_head="$(jq -er '.head | select(type == "string")' \
     indeterminate malformed-data "readiness-input projected head $projected_head, not the gated $head"
 unsettled_count="$(jq -r '.deferred_findings.unsettled | length' <<<"$readiness_input")"
 if [ "$unsettled_count" -gt 0 ]; then
-    first_unsettled="$(jq -r '.deferred_findings.unsettled[0].finding_id' <<<"$readiness_input")"
+    # A settlement the projection does not accept (a `file` with no recorded
+    # reason, harmon-devkit#2303) arrives here with a `gap`; name it so the
+    # remedy is visible rather than looking like a missing settlement.
+    first_unsettled="$(jq -r '.deferred_findings.unsettled[0] |
+      .finding_id + (if .gap then " (" + .gap + ")" else "" end)' <<<"$readiness_input")"
     fail_condition deferred-unsettled "$unsettled_count deferred finding(s) not yet settled, e.g.: $first_unsettled"
+fi
+# 6b. A finding moved to the batch sweep (harmon-devkit#2303, specs/dev-flow-v3.md
+# § Findings) is settled for THIS pull request only when it is a lane PR into
+# the batch branch the settlement names. Into the default branch there is no
+# batch whose seal step would ever fix it, so the move would drop the finding.
+# Both values are read live: the base from this check's own PR payload (it
+# follows a retarget), the default branch from the repository. An unreadable
+# default branch is indeterminate, never a pass. Read only when a sweep exists,
+# so a record without one makes no extra call.
+swept_tsv="$(jq -r '.deferred_findings.settled[] | select(.disposition == "sweep") |
+  [.finding_id, .reference.value] | @tsv' <<<"$readiness_input")" ||
+    indeterminate malformed-data "readiness-input's settled deferred findings could not be read"
+if [ -n "$swept_tsv" ]; then
+    sweep_base="$(jq -er '.baseRefName | select(type == "string" and length > 0)' <<<"$scalars")" ||
+        indeterminate malformed-data "PR payload carries no base branch name to check a batch-sweep settlement against"
+    sweep_default="$(run_gh api "repos/${repo}" | jq -er '.default_branch | select(type == "string" and length > 0)')" ||
+        indeterminate fetch-failed "cannot read the repository's default branch to check a batch-sweep settlement"
+    while IFS=$'\t' read -r swept_id swept_branch; do
+        if [ "$sweep_base" = "$sweep_default" ]; then
+            fail_condition deferred-unsettled "$swept_id is recorded as moved to the batch sweep, but this pull request targets the default branch ${sweep_default}; fix it, decline it with evidence, or file it with a reason"
+        fi
+        if [ "$swept_branch" != "$sweep_base" ]; then
+            fail_condition deferred-unsettled "$swept_id is recorded as moved to the batch sweep on ${swept_branch}, but this pull request targets ${sweep_base}"
+        fi
+    done <<<"$swept_tsv"
 fi
 
 # 7. Every thread needs an agent reply, then resolution or the agent speaking

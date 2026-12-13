@@ -29,7 +29,8 @@
           "type": "issue_number",
           "value": "900"
         },
-        "settled_at": "2026-08-30T13:07:00Z"
+        "settled_at": "2026-08-30T13:07:00Z",
+        "reason": "needs a load-test harness the fixture suite does not have"
       }
     ],
     "unsettled": [
@@ -38,6 +39,31 @@
         "adjudicated_priority": "P2",
         "stage": "review",
         "round": 2
+      }
+    ]
+  },
+  "exceptions_report": {
+    "filed": [
+      {
+        "finding_id": "review-r1-codex-cli-2",
+        "adjudicated_priority": "P2",
+        "stage": "review",
+        "round": 1,
+        "source": "adjudication",
+        "reference": null,
+        "reason": "tracked as follow-up UX polish, not blocking"
+      },
+      {
+        "finding_id": "review-r2-codex-cli-1",
+        "adjudicated_priority": "P2",
+        "stage": "review",
+        "round": 2,
+        "source": "settlement",
+        "reference": {
+          "type": "issue_number",
+          "value": "900"
+        },
+        "reason": "needs a load-test harness the fixture suite does not have"
       }
     ]
   }

@@ -211,6 +211,14 @@ if [ -f "$GH_FIXTURES/fail-endpoint" ] &&
     exit 92
 fi
 
+# The repository object itself (its default_branch), read only when a
+# deferred finding was moved to the batch sweep (harmon-devkit#2303). A case
+# with no repo.json makes the read fail.
+if [[ "$endpoint" =~ ^repos/[^/]+/[^/]+$ ]]; then
+    cat "$GH_FIXTURES/repo.json"
+    exit $?
+fi
+
 case "$endpoint" in
 repos/*/rules/branches/*)
     if [ -f "$GH_FIXTURES/rules.pages.json" ]; then
@@ -767,7 +775,7 @@ write_defaults() {
     rm -f "${fixtures}/fail-closing-references"
     rm -f "${fixtures}/pr-view-count" "${fixtures}/pr-view-second.json" "${fixtures}/pr-view-third.json"
     rm -f "${fixtures}/second-closing-view.json"
-    rm -f "${fixtures}"/issue-*.json
+    rm -f "${fixtures}"/issue-*.json "${fixtures}/repo.json"
     rm -f "${fixtures}"/count-* "${fixtures}"/second-* "${fixtures}"/third-*
     rm -f "${fixtures}/ro-exit"
     : >"$log"
@@ -4866,11 +4874,12 @@ for disposition in decline file; do
         fail "#685(9) ${disposition}: gate did not name the unsettled finding: $gate_out"
 done
 
-# $1 settlement disposition, $2 reference type, $3 reference value. Writes a
+# $1 settlement disposition, $2 reference type, $3 reference value, $4 the
+# settlement's reason (optional; omitted when empty). Writes a
 # whole record rather than patching: write_defaults resets run.json via
 # write_default_record, so every case here restates it in full.
 write_record_with_settlement() {
-    jq -cn --arg disp "$1" --arg reftype "$2" --arg refvalue "$3" --argjson transitions "$(lifecycle_transitions "" 1)" '
+    jq -cn --arg disp "$1" --arg reftype "$2" --arg refvalue "$3" --arg reason "${4:-}" --argjson transitions "$(lifecycle_transitions "" 1)" '
       {schema:2, run_id:"test-run", initiated_by:"human",
        started_at:"2026-01-01T00:00:00Z",
        stage_transitions:$transitions,
@@ -4879,7 +4888,8 @@ write_record_with_settlement() {
        evidence_comments:[],
        settlements:[{finding_id:"review-r1-codex-cli-9", disposition:$disp,
                      settled_at:"2026-01-01T00:13:00Z",
-                     reference:{type:$reftype, value:$refvalue}}],
+                     reference:{type:$reftype, value:$refvalue}}
+                    + (if $reason == "" then {} else {reason:$reason} end)],
        promotion:null, evidence_registrations:[], outcome_transitions:[],
        pr_bindings:[{seq:0,prev_digest:"genesis",
          digest:"ec64b9703afdb8ec84d58495e89b4b11dc8c0a96720b330f649e0fe10a498ec1",
@@ -4897,10 +4907,43 @@ assert_gate 0 pass ready
 
 echo "==> #685(9): a settlement recording file where the pass applied decline is disposition-unsettled"
 write_defaults
-write_record_with_settlement file issue_number 9002
+write_record_with_settlement file issue_number 9002 "needs its own migration"
 write_deferred_adjudication
 run_gate --integrator-result "$disposition_result"
 assert_gate 1 fail disposition-unsettled
+
+# --- #2303: a confirmed P2 deferred past its round settles only as fixed,
+# --- declined with evidence, filed with a recorded reason, or moved to the
+# --- batch sweep — and the sweep only on a lane PR into the batch branch it
+# --- names. Columns: case | disposition | reference type | reference value |
+# --- reason | PR base | default branch ("-" = repo.json absent) | rc |
+# --- status | condition | fragment the gate output must contain ("-" = none).
+while IFS='|' read -r case_name s_disp s_type s_value s_reason s_base s_default \
+    want_rc want_status want_condition want_fragment; do
+    echo "==> #2303: ${case_name}"
+    write_defaults
+    write_deferred_adjudication
+    write_record_with_settlement "$s_disp" "$s_type" "$s_value" "$s_reason"
+    jq -c --arg base "$s_base" '.baseRefName = $base' "${fixtures}/pr-view.json" \
+        >"${fixtures}/pr-view.json.tmp"
+    mv "${fixtures}/pr-view.json.tmp" "${fixtures}/pr-view.json"
+    if [ "$s_default" != "-" ]; then
+        jq -cn --arg default "$s_default" '{default_branch:$default}' >"${fixtures}/repo.json"
+    fi
+    run_gate
+    assert_gate "$want_rc" "$want_status" "$want_condition"
+    if [ "$want_fragment" != "-" ]; then
+        grep -Fq "$want_fragment" <<<"$gate_out" ||
+            fail "#2303 ${case_name}: gate output lacks '${want_fragment}': $gate_out"
+    fi
+done <<'CASES'
+a file settlement with no recorded reason does not settle|file|issue_number|9002||main|main|1|fail|deferred-unsettled|review-r1-codex-cli-9 (filed as a follow-up with no recorded reason)
+a file settlement with a recorded reason settles|file|issue_number|9002|needs its own migration|main|main|0|pass|ready|-
+a sweep on a pull request into the default branch does not settle|sweep|batch_branch|main||main|main|1|fail|deferred-unsettled|targets the default branch main
+a sweep on a lane PR into the batch branch it names settles|sweep|batch_branch|batch/v3-low-risk||batch/v3-low-risk|main|0|pass|ready|-
+a sweep naming a different batch branch than the PR base does not settle|sweep|batch_branch|batch/other||batch/v3-low-risk|main|1|fail|deferred-unsettled|moved to the batch sweep on batch/other
+a sweep whose default branch cannot be read is indeterminate|sweep|batch_branch|batch/v3-low-risk||batch/v3-low-risk|-|2|indeterminate|fetch-failed|default branch
+CASES
 
 # --- #685 criterion 7: every adjudicated round has a matching issue evidence
 # --- marker, and a pr-destination marker does not substitute. The validator

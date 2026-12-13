@@ -93,6 +93,19 @@ A rewrite of `continue`, remediation, or exit handling must preserve
 this checkpoint; no path may harden round-one scaffolding first and classify it
 later.
 
+**A confirmed P2 is fixed before the change lands** (specs/dev-flow-v3.md
+§ Findings, harmon-devkit#2303). P0 and P1 still gate the local loops and the
+exit rules below are unchanged: a P2 never holds a confidence stage open. Fix a
+small confirmed P2 in the round that finds it; adjudicate the rest `defer`, and
+integration settles each before the lane PR merges. A deferred finding settles
+only as fixed, declined with evidence, filed as a follow-up with a recorded
+`reason` (filed findings are listed for the batch exceptions report), or moved
+to the batch sweep by the orchestrator. The readiness gate refuses anything
+else, including a filed settlement with no reason and a sweep on a pull request
+into the default branch (`integrate/SKILL.md`, "Findings deferred into this
+stage"). A P2 filed at first judgement (`disposition: file`) carries its
+`reason` already and is listed for the report the same way.
+
 **Splitting the mechanism out** is the disposition for scaffolding that is
 still wanted — deletion drops work that is genuinely needed, and restructuring
 to an invariant is unavailable because the subject is code rather than accreted
@@ -815,7 +828,8 @@ retain the command for retry. The validated transition remains committed.
 This advance recipe covers stages whose resolved cap is at least `1`. The next
 stage is `review` after a terminal `challenge`; a terminal `review` enters
 `security`. A cap-zero advance is outside this recipe and tracked in #957.
-Deferred P2s remain recorded for integration.
+Deferred P2s remain recorded for integration, which settles each before the
+lane PR merges (§ Stage invariants).
 
 For a foreign lane, `record-pass.sh --repo-root` and `post-evidence.sh
 --repo-root` name the conductor checkout that owns the run and monitor.

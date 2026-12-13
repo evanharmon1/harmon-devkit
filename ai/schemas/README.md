@@ -657,9 +657,24 @@ instance being validated:
   `disposition`** — `fix → sha` (a 40-hex value), `file → issue_number`
   (`^(?:[1-9][0-9]*|[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#[1-9][0-9]*)$` — a bare
   positive integer, or an `owner/repo#<n>` qualified form for a
-  cross-repository follow-up), `decline → comment_id` (non-empty) — the evidence a
+  cross-repository follow-up), `decline → comment_id` (non-empty),
+  `sweep → batch_branch` (a branch name with no whitespace or control
+  character) — the evidence a
   human or CI can actually follow has to be shaped for what it claims to be
   (`checkSettlementReferenceType`).
+- **A deferred finding is settled only when the settlement is complete**
+  (harmon-devkit#2303, specs/dev-flow-v3.md § Findings). A `file`
+  settlement must carry a non-blank `reason`; the schema keeps `reason`
+  optional so records written before it existed still validate, and
+  `render-dev-flow.mjs readiness-input` reports a reasonless `file` under
+  `deferred_findings.unsettled[]` with a `gap` instead of as settled. A
+  `sweep` (moved to the batch sweep) is accepted by `readiness-gate.sh` only
+  on a pull request whose base is the batch branch the settlement names and
+  is not the repository's default branch — a live read no schema can make.
+  The same projection's `exceptions_report.filed[]` lists every P0–P2
+  finding filed instead of fixed, from an adjudication `file` or a `file`
+  settlement, with its reason: the record's mark for the batch exceptions
+  report.
 - **`marker.destination` and `marker.round`** — spec § Evidence describes
   three comment kinds sharing one mechanism: a per-round comment ("each
   round's evidence is posted to the issue... one comment per round"), a
@@ -1093,7 +1108,7 @@ decisions):
   state" (§ Results) and that a settlement is "appended, never edited in" —
   an adjudication, once authored, never changes (a `defer` disposition stays
   `defer` forever in its own document; the settlement that later resolves it
-  to `fix | decline | file` is a new entry in the run record instead, so
+  to `fix | decline | file | sweep` is a new entry in the run record instead, so
   neither document is edited to reflect the other).
 - **`interventions[].kind` is `asked | other | prompt`.** `asked` answers an
   implementer's blocked question; `other` records other human action. `prompt`

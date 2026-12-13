@@ -239,6 +239,40 @@ unsettled_count="$(node -e "process.stdout.write(String(JSON.parse(require('fs')
 [ "$settled_count" = 3 ] || fail "expected 3 settled deferred findings, got $settled_count"
 [ "$unsettled_count" = 1 ] || fail "expected 1 unsettled deferred finding, got $unsettled_count"
 
+echo "==> #2303: the exceptions report lists every P0-P2 filed finding, filed directly or settled as filed"
+filed_ids="$(jq -r '[.exceptions_report.filed[] | "\(.finding_id):\(.source)"] | join(",")' "${golden_dir}/readiness-input.json")"
+[ "$filed_ids" = "review-r1-codex-cli-2:adjudication,review-r2-codex-cli-1:settlement" ] ||
+    fail "exceptions_report.filed should list the direct and the settled filing, got: $filed_ids"
+
+# #2303 settlement table (fields split on '@', which no jq filter here uses): replace review-r2-codex-cli-1's settlement (a P2
+# deferred in review round 2) and check readiness-input and the deferred
+# section agree. Columns: case | settlement jq | rc | readiness jq that must
+# be true | deferred-findings line fragment (or the error fragment on rc 1).
+settlement_case_record="${test_tmp}/settlement-case"
+while IFS='@' read -r case_name settlement_jq want_rc readiness_check fragment; do
+    echo "==> #2303: ${case_name}"
+    rm -rf "$settlement_case_record"
+    cp -R "$record_dir" "$settlement_case_record"
+    jq "(.settlements[] | select(.finding_id == \"review-r2-codex-cli-1\")) |= (${settlement_jq})" \
+        "$settlement_case_record/run.json" >"${test_tmp}/settlement-case-run.json"
+    mv "${test_tmp}/settlement-case-run.json" "$settlement_case_record/run.json"
+    run readiness-input --record "$settlement_case_record" --head "$render_head"
+    assert_rc "$want_rc"
+    if [ "$want_rc" = 0 ]; then
+        jq -e "$readiness_check" <<<"$out" >/dev/null ||
+            fail "${case_name}: readiness-input did not satisfy ${readiness_check}: $out"
+        run deferred-findings --record "$settlement_case_record"
+        assert_rc 0
+        assert_contains "$out" "$fragment"
+    else
+        assert_contains "$err" "$fragment"
+    fi
+done <<'CASES'
+a file settlement with no reason stays unsettled and is not an exception@del(.reason)@0@(.deferred_findings.unsettled | any(.finding_id == "review-r2-codex-cli-1" and .gap == "filed as a follow-up with no recorded reason")) and (.exceptions_report.filed | all(.finding_id != "review-r2-codex-cli-1"))@- [ ] `review-r2-codex-cli-1` ai/skills/universal/dev-flow-support/assets/render-dev-flow.mjs:210 — only reproduced under load, not in the fixture-driven suite — filed as #900 — not settled: filed as a follow-up with no recorded reason
+a sweep naming a batch branch settles and is not an exception@.disposition = "sweep" | .reference = {type: "batch_branch", value: "batch/v3-low-risk"}@0@(.deferred_findings.settled | any(.finding_id == "review-r2-codex-cli-1" and .disposition == "sweep" and .reference.value == "batch/v3-low-risk")) and (.exceptions_report.filed | all(.finding_id != "review-r2-codex-cli-1"))@- [x] `review-r2-codex-cli-1` ai/skills/universal/dev-flow-support/assets/render-dev-flow.mjs:210 — only reproduced under load, not in the fixture-driven suite — moved to the batch sweep on `batch/v3-low-risk`
+a sweep whose reference is not a batch branch is refused@.disposition = "sweep"@1@true@has disposition 'sweep' but reference.type 'issue_number' (expected 'batch_branch')
+CASES
+
 echo "==> blocker-comment and readiness-input refuse to guess --head"
 run blocker-comment --record "$record_dir" --verdict "${record_dir}/verdict.json"
 assert_rc 1

@@ -1,0 +1,1 @@
+type batch_branch requires a branch name without whitespace or control characters
