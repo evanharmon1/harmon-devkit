@@ -12,6 +12,7 @@ cp ai/skills/universal/label-registry-support/assets/label-registry.sh \
 printf '# top-level fixture policy\n' >"$tmp/.devflow.toml"
 printf '# incorrect subdirectory policy\n' >"$tmp/subdirectory/.devflow.toml"
 cp ai/skills/universal/track-work/assets/file-review-finding.sh \
+    ai/skills/universal/track-work/assets/github-remote.sh \
     ai/skills/universal/track-work/assets/parse-issue-markdown.sh \
     ai/skills/universal/track-work/assets/parse-issue-markdown.awk "$tmp/skills/track-work/assets/"
 real_checker="$PWD/ai/skills/universal/track-work/assets/check-issue-metadata.sh"
@@ -99,6 +100,7 @@ cat >"$tmp/bin/gh" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
 printf 'gh %s\n' "$*" >>"$FR_CALLS"
+printf 'gh-host %s\n' "${GH_HOST-unset}" >>"$FR_CALLS"
 case "$1 $2" in
 'api repos/owner/repo')
     if [ "$FR_OWNER" = personal ]; then echo User; else echo Organization; fi
@@ -440,6 +442,27 @@ for owner in personal organization; do
     [ "$(run_helper --repo-root "$mismatch")" != 0 ] || fail 'mismatched remote accepted'
     ! grep -q '^gh ' "$tmp/calls" || fail 'mismatched remote reached GitHub'
     grep -Fq 'has no GitHub remote matching --repo owner/repo' "$tmp/err" || fail 'mismatch diagnostic lost'
+    # Only https, http, ssh and scp-like remotes bind; other schemes never do.
+    for scheme_url in file:///srv/github.com/owner/repo.git git://github.com/owner/repo.git \
+        ftp://github.com/owner/repo.git; do
+        scheme_root="$tmp/scheme-${scheme_url%%:*}"
+        [ -d "$scheme_root" ] || git init -q "$scheme_root"
+        git -C "$scheme_root" remote remove origin 2>/dev/null || true
+        git -C "$scheme_root" remote add origin "$scheme_url"
+        [ "$(run_helper --repo-root "$scheme_root")" != 0 ] || fail "$scheme_url remote accepted"
+        ! grep -q '^gh ' "$tmp/calls" || fail "$scheme_url remote reached GitHub"
+    done
+    # With GH_HOST unset and gh configured only for another host, every gh
+    # call still targets github.com.
+    mkdir -p "$tmp/gh-foreign"
+    printf 'ghe.example.com:\n    user: someone\n' >"$tmp/gh-foreign/hosts.yml"
+    p3_file=docs/s.md
+    [ "$(unset GH_HOST && export GH_CONFIG_DIR="$tmp/gh-foreign" && run_helper)" = 0 ] ||
+        fail "unset GH_HOST collection: $(cat "$tmp/err")"
+    unset p3_file
+    grep -q '^gh-host ' "$tmp/calls" || fail 'GH_HOST row made no gh call'
+    awk '/^gh-host / && $0 != "gh-host github.com" { bad = 1 } END { exit bad }' "$tmp/calls" ||
+        fail 'a gh call left github.com'
     [ "$(export GH_HOST=ghe.example.com && run_helper)" != 0 ] || fail 'foreign GH_HOST accepted'
     [ ! -s "$tmp/calls" ] || fail 'foreign GH_HOST reached a dependency'
     grep -Fq 'supports github.com only' "$tmp/err" || fail 'GH_HOST diagnostic lost'

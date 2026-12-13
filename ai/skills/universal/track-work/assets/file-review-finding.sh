@@ -44,6 +44,7 @@ die() {
 }
 
 asset_dir="$(cd "$(dirname "$0")" && pwd -P)"
+. "$asset_dir/github-remote.sh"
 triage="$asset_dir/../../triage/assets/triage-apply.sh"
 repo="" root="" owner_type="" title="" body="" source_pr="" reviewer=""
 reviewer_priority="" adjudicated_priority="" impact="" risk="" complexity=""
@@ -124,6 +125,8 @@ if [ "$collect" = 1 ]; then
     # collector read and write must go to github.com as well.
     [ "${GH_HOST:-github.com}" = github.com ] ||
         die "P3 collection supports github.com only; GH_HOST is $GH_HOST"
+    # Pin it, so no gh call or child helper falls back to another configured host.
+    export GH_HOST=github.com
     # The collector is agent work of the task type, never a human item.
     case "$owner_type:$work_type:$issue_type" in
     personal:task: | organization::Task) ;;
@@ -183,22 +186,11 @@ preflight() {
 # text is never a scope line, a heading or a criterion. A line's key is the
 # text after its checkbox: a ticked copy counts as already collected.
 bind_repo() {
-    local name url host path
+    local name remote_repo want
+    want="$(printf 'github.com/%s' "$repo" | tr '[:upper:]' '[:lower:]')"
     for name in $(git remote); do
-        url="$(git remote get-url "$name" 2>/dev/null)" || continue
-        case "$url" in
-        *://*/*) url="${url#*://}" host="${url%%/*}" path="${url#*/}" ;;
-        *://*) continue ;;
-        *:*) host="${url%%:*}" path="${url#*:}" ;;
-        *) continue ;;
-        esac
-        host="${host##*@}"
-        case "${host##*:}" in '' | *[!0-9]*) ;; *) host="${host%:*}" ;; esac
-        host="$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]')"
-        [ "$host" != ssh.github.com ] || host=github.com
-        while [ "${path%/}" != "$path" ]; do path="${path%/}"; done
-        path="$(printf '%s' "${path%.git}" | tr '[:upper:]' '[:lower:]')"
-        [ "$host/$path" != "github.com/$(printf '%s' "$repo" | tr '[:upper:]' '[:lower:]')" ] || return 0
+        remote_repo="$(normalize_github_remote "$(git remote get-url "$name" 2>/dev/null)" || true)"
+        [ "$remote_repo" != "$want" ] || return 0
     done
     die "--repo-root has no GitHub remote matching --repo $repo"
 }
