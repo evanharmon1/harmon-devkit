@@ -75,6 +75,8 @@ const identity = JSON.parse(sh(process.execPath,[writer,'solo-init','--owner-tok
 const dir = identity.record_directory;
 assert.deepEqual(read(join(dir,'policy.json')).disclosures,policy.disclosures,'solo-init changed the reader disclosure projection');
 const write = (command,...a) => sh(process.execPath,[writer,command,'--owner-token',token,'--slate',slate,'--session','fixture','--run-id',runId,...a]);
+// The stage-advance binding out of an open confidence stage (harmon-devkit#958).
+const bound = (from) => ['--from-stage',from,'--record-digest',`sha256:${createHash('sha256').update(readFileSync(join(dir,'run.json'))).digest('hex')}`,'--generation',String(identity.generation)];
 write('transition','--stage','claim');
 for (const stage of ['implement','verify','challenge']) write('transition','--stage',stage,'--exit','fixture done');
 const envelope = (stage, findings = []) => ({schema:2,role:stage === 'challenge' ? 'challenger':'reviewer',status:'completed',head,
@@ -151,7 +153,7 @@ for (const [failureStage,failureRound] of [['challenge',2],['review',1]]) {
   rmSync(dir,{recursive:true}); cpSync(multiRun,dir,{recursive:true});
   if (failureStage === 'review') {
     // A failure may name only a stage this run has actually visited.
-    for (const stage of ['review','implement','verify','challenge']) write('transition','--stage',stage,'--exit','fixture loop');
+    for (const stage of ['review','implement','verify','challenge']) write('transition','--stage',stage,'--exit','fixture loop',...(stage === 'review' ? bound('challenge') : []));
   }
   const unrelated = read(join(dir,'run.json'));
   unrelated.slot_failures = [{stage:failureStage,round:failureRound,slot:secondSlot,reason:'finder_unavailable',head}];
@@ -218,7 +220,7 @@ assert.equal(r.status,20,r.stdout+r.stderr);
 assert.deepEqual(readFileSync(join(dir,'passes',`challenge-r1-${policy.stages.challenge.finders[0]}.json`)),passBytes);
 assert.deepEqual(readFileSync(join(dir,'adjudications/challenge-r1.json')),adjudBytes);
 console.log('PASS: resume and replay keep immutable receipts and adjudication and compute the empty-round exit');
-write('transition','--stage','review','--exit','empty_round');
+write('transition','--stage','review','--exit','empty_round',...bound('challenge'));
 const finder = policy.stages.review.finders[0];
 const finding = {id:`review-r1-${finder}-1`,path:'change.txt',line:1,class:'hardening',provenance:'original',fingerprint:'new',priority:'P2',recommended_disposition:'defer',evidence:'fixture finding'};
 put(passFile,envelope('review',[finding])); put(adjFile,adjudication('review',[finding]));

@@ -1174,19 +1174,29 @@ build_solo_record() {
             --policy .devflow.toml --registry agent-registry.json --json >policy.json || rc=$?
         [ "$rc" -eq 0 ] || [ "$rc" -eq 3 ] || exit 1
         owner_token="$(node "$writer" lock acquire --slate "$slate" --session "$session" --issues 380)" || exit 1
-        node "$writer" solo-init --owner-token "$owner_token" --session "$session" --run-id "$run" --issue 380 --title "A change" \
+        identity="$(node "$writer" solo-init --owner-token "$owner_token" --session "$session" --run-id "$run" --issue 380 --title "A change" \
             --url https://github.com/example/repo/issues/380 --branch feature-branch \
             --base "$(git rev-parse main)" --policy policy.json \
             --actor-id "$(jq -r '.trusted_orchestrator_actor_ids[0]' agent-registry.json)" \
-            --strategy-source default_strategy >/dev/null || exit 1
+            --strategy-source default_strategy)" || exit 1
         w() { node "$writer" "$1" --slate "$slate" --session "$session" --owner-token "$owner_token" --run-id "$run" "${@:2}" >/dev/null || exit 1; }
+        # The stage-advance binding out of an open confidence stage (harmon-devkit#958).
+        bound() {
+            printf '%s\n' --from-stage "$1" --generation "$(jq -r .generation <<<"$identity")" --record-digest \
+                "sha256:$(node -e 'process.stdout.write(require("crypto").createHash("sha256").update(require("fs").readFileSync(process.argv[1])).digest("hex"))' \
+                    "$(jq -r .record_directory <<<"$identity")/run.json")"
+        }
         w transition --stage claim
         w transition --stage implement --exit claimed
         w transition --stage verify --exit "committed $head_sha"
         for stage in challenge review; do
             role=challenger finder=codex-adversarial
             [ "$stage" = review ] && role=reviewer finder=codex-verification
-            w transition --stage "$stage" --exit green
+            binding=()
+            if [ "$stage" = review ]; then
+                while IFS= read -r line; do binding+=("$line"); done < <(bound challenge)
+            fi
+            w transition --stage "$stage" --exit green ${binding[@]+"${binding[@]}"}
             now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
             jq -n --arg role "$role" --arg stage "$stage" --arg finder "$finder" --arg head "$head_sha" \
                 --arg now "$now" --arg run "$run" '
@@ -1202,7 +1212,9 @@ build_solo_record() {
                 '{schema:2, run_id:$run, stage:$stage, round:1, reviewed_head:$head, adjudications:[]}' >adj.json || exit 1
             w adjudicate --file adj.json
         done
-        w transition --stage security --exit "converged: empty_round"
+        binding=()
+        while IFS= read -r line; do binding+=("$line"); done < <(bound review)
+        w transition --stage security --exit "converged: empty_round" "${binding[@]}"
         w transition --stage integration --exit clean
         w bind-pr --number 493 --url https://github.com/example/repo/pull/493
     ) || fail "the inline path's real writers could not build a solo record"
@@ -7234,9 +7246,22 @@ JS
       evidence_comments:[],evidence_registrations:[],pr_bindings:[],outcome_transitions:[],settlements:[],promotion:null,receipts:[]}' \
         >"$PROMOTE_RECORD/run.json"
     token="$(node "$real_writer" lock acquire --slate s-promote --session alice --issues 493)"
+    # Leaving challenge is a bound stage advance (harmon-devkit#958): bind the
+    # run to its lane branch at generation 1 for that one transition, then
+    # remove the binding so the rest of the fixture is unchanged.
+    promote_pointer="$(bash "$repo_root/ai/skills/universal/orchestrate/assets/dev-flow-monitor.sh" active-path --branch 493-l --repo-root "$PWD")"
+    promote_bound=()
     for stage in claim implement verify challenge security integration; do
+        if [ "$stage" = security ]; then
+            printf '{"branch":"493-l"}\n' >"$PROMOTE_RECORD/branch.json"
+            mkdir -p "$(dirname "$promote_pointer")"
+            printf '{"version":1,"run_id":"run-promote","branch":"493-l","generation":1}\n' >"$promote_pointer"
+            promote_bound=(--from-stage challenge --generation 1 --record-digest "sha256:$(node -e 'process.stdout.write(require("crypto").createHash("sha256").update(require("fs").readFileSync(process.argv[1])).digest("hex"))' "$PROMOTE_RECORD/run.json")")
+        fi
         node "$real_writer" transition --slate s-promote --session alice --owner-token "$token" \
-            --run-id run-promote --stage "$stage" --exit fixture --at 2026-01-01T00:01:00Z >/dev/null
+            --run-id run-promote --stage "$stage" --exit fixture --at 2026-01-01T00:01:00Z ${promote_bound[@]+"${promote_bound[@]}"} >/dev/null
+        if [ "$stage" = security ]; then rm "$PROMOTE_RECORD/branch.json" "$promote_pointer"; fi
+        promote_bound=()
     done
     node "$real_writer" bind-pr --slate s-promote --session alice --owner-token "$token" \
         --run-id run-promote --number 493 --url https://example.test/pr/493 --at 2026-01-01T00:02:00Z >/dev/null

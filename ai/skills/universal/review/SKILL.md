@@ -797,8 +797,13 @@ other readiness condition still applies unchanged).
 ### Stage advance write
 
 Without that recorded upward override, an `action: advance` result is the sole
-authority to advance the run record. Take the shared `run.json.wlock` mutex
-and read/validate `run.json` inside it. First recognize and
+authority to advance the run record. `run-record.mjs transition` (below) takes
+the shared `run.json.wlock` mutex itself and performs the read, the checks, the
+append, the publication and the readback inside it. Never hold that mutex
+around the command: it is not reentrant, so the command would wait on it and
+fail after 15 seconds. A hand-written writer outside the command uses
+`withMutex` and `writeValidated` instead. Inside the mutex, the command reads
+and validates `run.json`, then works through these steps. First recognize and
 validate an exact already-applied current-to-next transition; adopt it and
 complete the remaining readback, publication, and next-stage steps without
 appending a second transition. Otherwise require the last transition to name
@@ -816,6 +821,44 @@ transition shape. Publish the close and append together through
 `run-record.mjs`'s `writeValidated('run', runPath, document)` while still
 holding the shared mutex. Its validated canonical readback must succeed
 before publishing evidence or entering the next stage.
+
+Perform this write with `run-record.mjs transition`, bound to the record the
+verdict was computed from (harmon-devkit#958):
+
+```sh
+node "$support_dir/run-record.mjs" transition --slate <slate> --session <session> \
+  --owner-token <token> --run-id <run-id> --stage <next> --exit "<rule>: <detail>" \
+  --at <timestamp> --from-stage <current> --record-digest sha256:<hex> --generation <generation>
+```
+
+`--record-digest` is the sha256 of the exact `run.json` bytes read by the exit
+computation that authorized the advance. The round's evidence registration
+changes `run.json`, so hash it after that registration, then recompute the exit
+on those bytes and advance from that verdict. A digest refusal is then never
+the routine first result. `--generation` is the active run generation the run was
+dispatched under. The binding is required for every transition out of
+`challenge` or `review` other than one back to `implement`. While holding the
+mutex, the writer also checks all of the following, and refuses before
+renaming any candidate if one fails:
+
+- the run's active pointer names this run at `--generation`;
+- the last transition is `--from-stage`;
+- the current `run.json` bytes still hash to `--record-digest`.
+
+Any write since that read moves the digest, so a concurrent advance or an
+upward override recorded after the verdict is never overwritten. That includes
+this orchestrator's own evidence registration. After a digest refusal, re-read
+the record first. If it records an outstanding upward override, honor it as the
+rule at the top of this section requires: dispatch the extra pass instead of
+advancing over it. An override is outstanding while its extra pass has not yet
+been adjudicated, that is while the intervention is dated after this stage's
+last adjudicated round. Once that pass is adjudicated the override is spent, and
+the new exit verdict governs. With no outstanding override, recompute the exit
+and advance from that verdict and the new digest. The writer adopts an already-applied
+transition only when it is this exact advance: same `<next>`, `--exit` and
+`--at`, and undoing it reproduces the bound bytes. So retry with the same
+captured timestamp. A duplicate advance with any other exit or timestamp is
+refused.
 
 After releasing the shared mutex, run
 `node "$support_dir/stage-labels.mjs" reconcile --record "$record_dir"` for both

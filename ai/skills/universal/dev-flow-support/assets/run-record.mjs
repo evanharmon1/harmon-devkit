@@ -5,6 +5,7 @@
 //
 // Usage:
 //   run-record.mjs transition   --slate ID --session ID --run-id ID --stage STAGE [--exit TEXT] [--at TS]
+//                               [--from-stage STAGE --record-digest sha256:HEX --generation N]
 //                               [--remediation-head SHA --remediation-findings ID,ID,...]
 //                               [--pre-cycle-finding-id ID --pre-cycle-original-priority P0|P1
 //                                --pre-cycle-adjudicated-priority P0|P1 --pre-cycle-source-head SHA
@@ -72,6 +73,18 @@
 // failure is reported without undoing or refusing the terminal outcome.
 // `prune` is the recovery path for terminal pointers left behind by a failed
 // retirement; it takes per-pointer monitor locks and can run as `--dry-run`.
+//
+// `--from-stage`/`--record-digest`/`--generation` bind a stage advance to the
+// record its verdict was computed from (harmon-devkit#958). They are required
+// for every transition that leaves `challenge` or `review` for a stage other
+// than `implement`, and checked whenever supplied. While the run.json mutex is
+// held the writer requires the run's active pointer to name this run at that
+// generation, the open last transition to be `--from-stage`, and the sha256 of
+// run.json's current bytes to equal `--record-digest` (the caller hashes the
+// file it read, e.g. `sha256sum run.json`). Any write since that read — a
+// concurrent advance, or an upward-override intervention — moves the digest
+// and refuses before replacement. A retry of an advance that already landed
+// (same stage, `--exit` and `--at`, applied to exactly that record) is a no-op.
 //
 // `--remediation-head`/`--remediation-findings` record an integration
 // remediation push on the transition that re-enters integration after it
@@ -1042,11 +1055,73 @@ function preCycleRemediationRecord(record, stage, args, remediation, context) {
   return findings
 }
 
+// Stage advance compare-and-swap (harmon-devkit#958). Runs under the run.json
+// mutex, against the record and digest read inside it. Returns true when the
+// requested advance already landed on exactly the bound record (a retry).
+const ADVANCE_FLAGS = ['from-stage', 'record-digest', 'generation']
+const ADVANCE_FROM = new Set(['challenge', 'review'])
+
+function serializedDigest(document) {
+  return `sha256:${createHash('sha256').update(`${JSON.stringify(document, null, 2)}\n`).digest('hex')}`
+}
+
+function checkAdvanceBinding(record, args, { root, recordDigest }) {
+  const transitions = record.stage_transitions
+  const last = transitions.at(-1)
+  const supplied = ADVANCE_FLAGS.filter((name) => args[name] !== undefined)
+  const required = ADVANCE_FROM.has(last.stage) && args.stage !== 'implement'
+  if (supplied.length === 0 && !required) return false
+  if (supplied.length !== ADVANCE_FLAGS.length) {
+    throw new UsageError(`a stage advance needs --from-stage, --record-digest and --generation together (run is in ${last.stage})`)
+  }
+  const expected = args['record-digest']
+  if (!/^sha256:[0-9a-f]{64}$/.test(expected)) throw new UsageError('--record-digest must be sha256:<64 lowercase hex>')
+  if (!/^[1-9][0-9]*$/.test(args.generation)) throw new UsageError('--generation must be a positive integer')
+
+  // Active-run generation: only the run the branch's pointer names, at the
+  // generation the caller was dispatched under, may advance.
+  const bindingFile = join(root, 'runs', record.run_id, 'branch.json')
+  if (!existsSync(bindingFile)) throw new Refusal(`${bindingFile} is missing; a stage advance cannot prove the active generation`)
+  const { branch } = readJson(bindingFile, 'run branch binding')
+  if (typeof branch !== 'string' || branch === '') throw new Refusal(`${bindingFile} names no branch`)
+  const pointer = readJson(activePointerPath(root, branch), 'active run pointer')
+  if (pointer?.run_id !== record.run_id) {
+    throw new Refusal(`branch ${branch} is active for run ${JSON.stringify(pointer?.run_id)}, not ${record.run_id}; a superseded run cannot advance`)
+  }
+  if (pointer.generation !== Number(args.generation)) {
+    throw new Refusal(`run ${record.run_id} is active at generation ${JSON.stringify(pointer.generation)}, not ${args.generation}; a stale generation cannot advance`)
+  }
+
+  // A retry of this exact advance: undoing it must reproduce the bound record.
+  const receipt = record.receipts?.at(-1)
+  const previous = transitions.at(-2)
+  if (recordDigest !== expected && last.stage === args.stage && last.entered_at === args.at && last.exit === undefined &&
+      previous?.stage === args['from-stage'] && previous.exit === args.exit && args.exit !== undefined &&
+      receipt?.kind === 'transition' && receipt.stage === args.stage && receipt.entered_at === args.at &&
+      Object.keys(last).length === 2 && Object.keys(receipt).length === 3) {
+    const before = structuredClone(record)
+    before.stage_transitions.pop()
+    delete before.stage_transitions.at(-1).exit
+    before.receipts.pop()
+    if (serializedDigest(before) === expected) return true
+  }
+
+  if (last.stage !== args['from-stage']) {
+    throw new Refusal(`run is in stage ${last.stage}, not ${args['from-stage']}; the advance was computed from a record that has since moved`)
+  }
+  if (last.exit !== undefined) throw new Refusal(`stage ${last.stage} already recorded exit ${JSON.stringify(last.exit)}; only an open stage can advance`)
+  if (recordDigest !== expected) {
+    throw new Refusal(`run.json is ${recordDigest}, not ${expected}; it changed since the advance was computed — re-read it, recompute the exit and retry`)
+  }
+  return false
+}
+
 const MUTATORS = {
   transition(record, args, context) {
     if (record.outcome !== null) throw new Refusal(`run already ended with outcome ${record.outcome}`)
     const stage = args.stage
     if (typeof stage !== 'string' || stage === '') throw new UsageError('--stage is required')
+    if (checkAdvanceBinding(record, args, context)) return null
     guardTimestamp(record, args.at)
     const remediation = remediationRecord(record, stage, args)
     const preCycle = preCycleRemediationRecord(record, stage, args, remediation, context)
@@ -1232,9 +1307,13 @@ function recordMutation(command, args, { check = false } = {}) {
     acquireSlateLock({ root, slate, session, ownerToken: args['owner-token'], milestone: args.milestone, issues: args.issues })
     bindRunToSlate(root, slate, runId)
   }
+  if (command !== 'transition' && ADVANCE_FLAGS.some((name) => args[name] !== undefined)) {
+    throw new UsageError('--from-stage, --record-digest and --generation apply only to transition')
+  }
   const canonical = join(root, 'runs', runId, 'run.json')
   const summary = withMutex(canonical, () => {
     const record = readJson(canonical, 'run record')
+    const recordDigest = `sha256:${sha256File(canonical)}`
     if (record.run_id !== runId) throw new Refusal(`${canonical} records run_id ${JSON.stringify(record.run_id)}, not ${runId}`)
     if (!Array.isArray(record.stage_transitions) || record.stage_transitions.length === 0) {
       throw new Refusal(`${canonical} has no stage_transitions`)
@@ -1245,7 +1324,7 @@ function recordMutation(command, args, { check = false } = {}) {
       if (retained && retained.state !== 'working') throw new Refusal('retained lane must pass reactivation admission before a fix round')
     }
     const candidate = check ? structuredClone(record) : record
-    const mutation = MUTATORS[command](candidate, args, { common })
+    const mutation = MUTATORS[command](candidate, args, { common, root, recordDigest })
     if (mutation === null) return null
     const { summary: result, afterValidate = null } = typeof mutation === 'string'
       ? { summary: mutation }
@@ -3215,7 +3294,7 @@ const VALUE_FLAGS = new Set([
   'slate', 'session', 'owner-token', 'run-id', 'stage', 'exit', 'at', 'kind', 'note', 'ruling', 'number', 'url',
   'decision', 'command', 'answered-by',
   'head', 'fingerprint', 'gate', 'outcome', 'milestone', 'issues', 'reason',
-  'remediation-head', 'remediation-findings', 'finder-state',
+  'remediation-head', 'remediation-findings', 'finder-state', 'from-stage', 'record-digest', 'generation',
   'pre-cycle-finding-id', 'pre-cycle-original-priority', 'pre-cycle-adjudicated-priority',
   'pre-cycle-source-head', 'pre-cycle-source-comment-id', 'pre-cycle-source-actor-id',
   'pre-cycle-source-created-at', 'pre-cycle-source-updated-at', 'pre-cycle-source-digest', 'pre-cycle-verification-head',
