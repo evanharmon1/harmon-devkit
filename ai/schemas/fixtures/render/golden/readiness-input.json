@@ -29,8 +29,7 @@
           "type": "issue_number",
           "value": "900"
         },
-        "settled_at": "2026-08-30T13:07:00Z",
-        "reason": "needs a load-test harness the fixture suite does not have"
+        "settled_at": "2026-08-30T13:07:00Z"
       }
     ],
     "unsettled": [
@@ -50,8 +49,7 @@
         "stage": "review",
         "round": 1,
         "source": "adjudication",
-        "reference": null,
-        "reason": "tracked as follow-up UX polish, not blocking"
+        "reference": null
       },
       {
         "finding_id": "review-r2-codex-cli-1",
@@ -62,8 +60,7 @@
         "reference": {
           "type": "issue_number",
           "value": "900"
-        },
-        "reason": "needs a load-test harness the fixture suite does not have"
+        }
       }
     ]
   }

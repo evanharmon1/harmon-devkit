@@ -244,34 +244,33 @@ filed_ids="$(jq -r '[.exceptions_report.filed[] | "\(.finding_id):\(.source)"] |
 [ "$filed_ids" = "review-r1-codex-cli-2:adjudication,review-r2-codex-cli-1:settlement" ] ||
     fail "exceptions_report.filed should list the direct and the settled filing, got: $filed_ids"
 
-# #2303 settlement table (fields split on '@', which no jq filter here uses): replace review-r2-codex-cli-1's settlement (a P2
-# deferred in review round 2) and check readiness-input and the deferred
-# section agree. Columns: case | settlement jq | rc | readiness jq that must
-# be true | deferred-findings line fragment (or the error fragment on rc 1).
-settlement_case_record="${test_tmp}/settlement-case"
-while IFS='@' read -r case_name settlement_jq want_rc readiness_check fragment; do
-    echo "==> #2303: ${case_name}"
-    rm -rf "$settlement_case_record"
-    cp -R "$record_dir" "$settlement_case_record"
-    jq "(.settlements[] | select(.finding_id == \"review-r2-codex-cli-1\")) |= (${settlement_jq})" \
-        "$settlement_case_record/run.json" >"${test_tmp}/settlement-case-run.json"
-    mv "${test_tmp}/settlement-case-run.json" "$settlement_case_record/run.json"
-    run readiness-input --record "$settlement_case_record" --head "$render_head"
-    assert_rc "$want_rc"
-    if [ "$want_rc" = 0 ]; then
-        jq -e "$readiness_check" <<<"$out" >/dev/null ||
-            fail "${case_name}: readiness-input did not satisfy ${readiness_check}: $out"
-        run deferred-findings --record "$settlement_case_record"
-        assert_rc 0
-        assert_contains "$out" "$fragment"
-    else
-        assert_contains "$err" "$fragment"
-    fi
-done <<'CASES'
-a legacy file settlement with no reason still settles and is reported as legacy@del(.reason)@0@(.deferred_findings.settled | any(.finding_id == "review-r2-codex-cli-1" and .legacy == true and (has("reason") | not))) and (.deferred_findings.unsettled | all(.finding_id != "review-r2-codex-cli-1")) and (.exceptions_report.filed | any(.finding_id == "review-r2-codex-cli-1" and .reason == null and .legacy == true))@- [x] `review-r2-codex-cli-1` ai/skills/universal/dev-flow-support/assets/render-dev-flow.mjs:210 — only reproduced under load, not in the fixture-driven suite — filed as #900 — legacy record: no reason recorded
-a sweep naming a batch branch settles for readiness, renders unchecked, and is not an exception@.disposition = "sweep" | .reference = {type: "batch_branch", value: "batch/v3-low-risk"}@0@(.deferred_findings.settled | any(.finding_id == "review-r2-codex-cli-1" and .disposition == "sweep" and .reference.value == "batch/v3-low-risk")) and (.exceptions_report.filed | all(.finding_id != "review-r2-codex-cli-1"))@- [ ] `review-r2-codex-cli-1` ai/skills/universal/dev-flow-support/assets/render-dev-flow.mjs:210 — only reproduced under load, not in the fixture-driven suite — moved to the batch sweep on `batch/v3-low-risk`; the batch sweep settles it
-a sweep whose reference is not a batch branch is refused@.disposition = "sweep"@1@true@has disposition 'sweep' but reference.type 'issue_number' (expected 'batch_branch')
-CASES
+# readiness-input is consumed as JSON and never secret-scanned, so it carries
+# ids and flags only: both filings in the record have a free-text reason (the
+# adjudication's and the settlement's), and neither may reach it.
+echo "==> #2303: readiness-input carries no free text — no reason, evidence or summary key anywhere"
+jq -e '[.. | objects | (has("reason") or has("evidence") or has("summary"))] | any | not' \
+    "${golden_dir}/readiness-input.json" >/dev/null ||
+    fail "readiness-input carries a free-text field: $(cat "${golden_dir}/readiness-input.json")"
+jq -e '.settlements[] | select(.finding_id == "review-r2-codex-cli-1") | .reason | length > 0' \
+    "${record_dir}/run.json" >/dev/null ||
+    fail "the fixture record's filed settlement must carry a reason for the pin above to mean anything"
+
+echo "==> #2303: a pre-rule file settlement with no reason still settles and renders without one"
+pre_rule_record="${test_tmp}/pre-rule-filing"
+cp -R "$record_dir" "$pre_rule_record"
+jq '(.settlements[] | select(.finding_id == "review-r2-codex-cli-1")) |= del(.reason)' \
+    "$pre_rule_record/run.json" >"${test_tmp}/pre-rule-run.json"
+mv "${test_tmp}/pre-rule-run.json" "$pre_rule_record/run.json"
+run readiness-input --record "$pre_rule_record" --head "$render_head"
+assert_rc 0
+jq -e '(.deferred_findings.settled | any(.finding_id == "review-r2-codex-cli-1" and .disposition == "file"))
+       and (.exceptions_report.filed | any(.finding_id == "review-r2-codex-cli-1"))' <<<"$out" >/dev/null ||
+    fail "a pre-rule filing should settle and be listed for the exceptions report: $out"
+run deferred-findings --record "$pre_rule_record"
+assert_rc 0
+grep -Fxq -- '- [x] `review-r2-codex-cli-1` ai/skills/universal/dev-flow-support/assets/render-dev-flow.mjs:210 — only reproduced under load, not in the fixture-driven suite — filed as #900' <<<"$out" ||
+    fail "a pre-rule filing should render settled with no reason suffix: $out"
+assert_contains "$(cat "${golden_dir}/deferred-findings.txt")" 'filed as #900 — reason: needs a load-test harness the fixture suite does not have'
 
 echo "==> blocker-comment and readiness-input refuse to guess --head"
 run blocker-comment --record "$record_dir" --verdict "${record_dir}/verdict.json"

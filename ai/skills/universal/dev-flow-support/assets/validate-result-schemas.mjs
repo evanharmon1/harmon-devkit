@@ -184,11 +184,14 @@ const DOUBLE_BRACE_PLACEHOLDER = /\{\{[A-Za-z0-9_-]+\}\}/
 // bare-only pattern made a schema-valid settlement impossible for the
 // cross-repo case the integrate skill's own text documents).
 const ISSUE_NUMBER_PATTERN = /^(?:[1-9][0-9]*|[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#[1-9][0-9]*)$/
-// A batch branch a swept finding moved to (harmon-devkit#2303):
-// plan.schema.json's batchBranch pattern verbatim (under batch/, git
-// ref-format rules), so a sweep can only name a branch a plan could name.
-// Kept identical to readiness-gate.sh step 6b (the gate re-checks it live).
-const BATCH_BRANCH_PATTERN = /^batch\/(?!\.)(?!.*\.\.)(?!.*\/\.)(?!.*\.lock(\/|$))(?!.*\.$)[A-Za-z0-9_.-]+(\/[A-Za-z0-9_.-]+)*$/
+// A `file` settlement settled on or after this instant must record its
+// `reason` (harmon-devkit#2303, specs/dev-flow-v3.md § Findings: a finding
+// filed as a follow-up instead of fixed records why). The rule took effect
+// with that change; a settlement dated earlier is a pre-rule record and stays
+// valid without one. `settled_at` cannot predate its run's `started_at`
+// (checkRunChronology), so only a run already under way before the rule can
+// carry a reasonless filing.
+const FILE_REASON_REQUIRED_FROM = '2026-12-14T00:00:00Z'
 
 function usage() {
   console.error(
@@ -2106,13 +2109,11 @@ function checkSettlements(document, errors) {
 }
 
 // checkSettlementReferenceType — a settlement's reference.type must match
-// its disposition (fix -> sha, file -> issue_number, decline -> comment_id,
-// sweep -> batch_branch) and the value must be shaped for that type.
-// Same-document: disposition and reference are sibling fields of one
-// settlement entry. Whether a sweep's batch branch is really the PR's base
-// is a live question only the readiness gate can answer (harmon-devkit#2303).
+// its disposition (fix -> sha, file -> issue_number, decline -> comment_id)
+// and the value must be shaped for that type. Same-document: disposition
+// and reference are sibling fields of one settlement entry.
 function checkSettlementReferenceType(document, errors) {
-  const expectedType = { fix: 'sha', file: 'issue_number', decline: 'comment_id', sweep: 'batch_branch' }
+  const expectedType = { fix: 'sha', file: 'issue_number', decline: 'comment_id' }
   for (const [index, entry] of (document.settlements ?? []).entries()) {
     const reference = entry.reference
     if (!reference || typeof reference !== 'object') continue
@@ -2133,12 +2134,23 @@ function checkSettlementReferenceType(document, errors) {
       errors.push(`$run.settlements[${index}].reference.value: type issue_number requires a positive integer string or an owner/repo#<n> qualified string`)
     } else if (reference.type === 'comment_id' && typeof reference.value === 'string' && reference.value.trim() === '') {
       errors.push(`$run.settlements[${index}].reference.value: type comment_id requires a non-empty value`)
-    } else if (
-      reference.type === 'batch_branch' &&
-      typeof reference.value === 'string' &&
-      !BATCH_BRANCH_PATTERN.test(reference.value)
-    ) {
-      errors.push(`$run.settlements[${index}].reference.value: type batch_branch requires a plan batch-branch name under batch/`)
+    }
+  }
+}
+
+// checkFileSettlementReason — a `file` settlement settled on or after
+// FILE_REASON_REQUIRED_FROM carries a reason that is non-empty after
+// trimming (harmon-devkit#2303). The schema keeps `reason` optional so a
+// pre-rule record stays valid; a malformed settled_at is the schema's to
+// reject and is treated as in force here, never as pre-rule.
+function checkFileSettlementReason(document, errors) {
+  for (const [index, entry] of (document.settlements ?? []).entries()) {
+    if (entry?.disposition !== 'file') continue
+    if (typeof entry.settled_at === 'string' && isChronologicallyBefore(entry.settled_at, FILE_REASON_REQUIRED_FROM)) continue
+    if (typeof entry.reason !== 'string' || entry.reason.trim() === '') {
+      errors.push(
+        `$run.settlements[${index}].reason: a file settlement settled on or after ${FILE_REASON_REQUIRED_FROM} must record why the finding was filed instead of fixed`
+      )
     }
   }
 }
@@ -4279,6 +4291,7 @@ function main() {
       checkRunOutcomeTransitionsBound(instance, errors)
       checkRunFlatProjections(instance, checkRunChainIntegrity(instance, errors), errors)
       checkSettlementReferenceType(instance, errors)
+      checkFileSettlementReason(instance, errors)
       checkStageTransitionsOrder(instance, errors)
       checkLaneAssemblies(instance, errors)
       checkRemediationPushes(instance, errors)

@@ -155,7 +155,7 @@ const STAGE_ORDER = { challenge: 0, review: 1, integration: 2 }
 // integration accept exactly one role each; a challenger pass never carries a
 // review-stage finding (its own schema fixes `stage` to a `const`).
 const STAGE_ROLES = { challenge: ['challenger', 'reviewer'], review: ['reviewer'], integration: ['integrator'] }
-const SETTLEMENT_GRAMMAR = { fix: 'fixed in', decline: 'declined:', file: 'filed as', sweep: 'moved to the batch sweep on' }
+const SETTLEMENT_GRAMMAR = { fix: 'fixed in', decline: 'declined:', file: 'filed as' }
 // No `split` entry, deliberately (#813): a split receipt must not be published
 // until the renderer applies the semantic reference check
 // validate-result-schemas.mjs owns, so renderThreadReplyPlan fails closed on
@@ -794,7 +794,7 @@ function buildFindingIndex(record, options = {}) {
   return entries
 }
 
-const EXPECTED_REFERENCE_TYPE = { fix: 'sha', decline: 'comment_id', file: 'issue_number', sweep: 'batch_branch' }
+const EXPECTED_REFERENCE_TYPE = { fix: 'sha', decline: 'comment_id', file: 'issue_number' }
 // issue_number: a bare positive integer (same-repo) or an owner/repo#N
 // qualified form (cross-repository) -- kept in sync with
 // validate-result-schemas.mjs's ISSUE_NUMBER_PATTERN (harmon-devkit#639
@@ -802,13 +802,7 @@ const EXPECTED_REFERENCE_TYPE = { fix: 'sha', decline: 'comment_id', file: 'issu
 // cross-repo settlement shape the integrate skill's own text requires).
 const REFERENCE_VALUE_PATTERN = {
   sha: /^[0-9a-f]{40}$/,
-  issue_number: /^(?:[1-9][0-9]*|[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#[1-9][0-9]*)$/,
-  // Only the shape the projection needs (one token, no whitespace or control
-  // character). The batch/ naming rule is validate-result-schemas.mjs's
-  // BATCH_BRANCH_PATTERN at write time and readiness-gate.sh's at the gate,
-  // which reports a non-batch sweep as unsettled rather than leaving this
-  // projection to fail it as malformed.
-  batch_branch: /^[^\s\x00-\x1f\x7f]+$/
+  issue_number: /^(?:[1-9][0-9]*|[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#[1-9][0-9]*)$/
 }
 
 // validateCrossDocumentConsistency — the local (single-record-directory)
@@ -1168,17 +1162,6 @@ function buildSettlementIndex(run) {
   return byId
 }
 
-// legacyFiling — a `file` settlement written before settlements carried a
-// `reason` (harmon-devkit#2303). Every writer and skill path now records one
-// (specs/dev-flow-v3.md § Findings), but a run record written earlier must
-// not be stranded: its filing still settles the finding and is reported as
-// legacy wherever it is projected, so a reader sees the missing reason
-// instead of an invented one. Whether a `sweep` names the PR's real base is
-// a live read the readiness gate makes.
-function legacyFiling(settlement) {
-  return settlement.disposition === 'file' && !(typeof settlement.reason === 'string' && settlement.reason.trim() !== '')
-}
-
 const EXCEPTION_PRIORITIES = new Set(['P0', 'P1', 'P2'])
 
 // filedExceptions — every P0–P2 finding filed as a follow-up instead of
@@ -1186,25 +1169,24 @@ const EXCEPTION_PRIORITIES = new Set(['P0', 'P1', 'P2'])
 // or deferred and then settled as filed. This is the record's mark for the
 // batch exceptions report (specs/dev-flow-v3.md § Findings: "A filed one
 // appears in the exceptions report"; rendered by harmon-devkit#2311). P3s
-// belong to the per-area collector, not the report. A legacy filing is
-// listed with `reason: null` and `legacy: true`.
+// belong to the per-area collector, not the report. Ids and flags only: the
+// report reads each reason from the run record itself, so readiness-input,
+// which is consumed as JSON and never secret-scanned, carries no free text
+// (harmon-devkit#2303).
 function filedExceptions(record, settlements) {
   const filed = []
   for (const row of buildFindingIndex(record).sort(compareRows)) {
     if (!EXCEPTION_PRIORITIES.has(row.entry.adjudicated_priority)) continue
     let source = null
     let reference = null
-    let reason = null
     if (row.entry.disposition === 'file') {
       source = 'adjudication'
       reference = row.entry.reference ?? null
-      reason = row.entry.reason
     } else if (row.entry.disposition === 'defer') {
       const settlement = settlements.get(row.entry.finding_id)
       if (settlement?.disposition !== 'file') continue
       source = 'settlement'
       reference = settlement.reference
-      reason = legacyFiling(settlement) ? null : settlement.reason
     } else {
       continue
     }
@@ -1214,9 +1196,7 @@ function filedExceptions(record, settlements) {
       stage: row.stage,
       round: row.round,
       source,
-      reference,
-      reason,
-      ...(reason === null && source === 'settlement' ? { legacy: true } : {})
+      reference: reference && { type: reference.type, value: reference.value }
     })
   }
   return filed
@@ -1243,14 +1223,11 @@ function settlementSuffix(settlement) {
     // round 3).
     const value = String(reference.value)
     const filed = `${SETTLEMENT_GRAMMAR.file} ${value.includes('#') ? value : `#${value}`}`
-    return legacyFiling(settlement)
-      ? `${filed} — legacy record: no reason recorded`
-      : `${filed} — reason: ${neutralizeMarkers(settlement.reason)}`
+    // A settlement made before the reason rule took effect has none to show
+    // (validate-result-schemas.mjs FILE_REASON_REQUIRED_FROM).
+    return settlement.reason === undefined ? filed : `${filed} — reason: ${neutralizeMarkers(settlement.reason)}`
   }
   if (disposition === 'decline') return `${SETTLEMENT_GRAMMAR.decline} see comment ${neutralizeMarkers(reference.value)}`
-  if (disposition === 'sweep') {
-    return `${SETTLEMENT_GRAMMAR.sweep} \`${neutralizeMarkers(reference.value).replaceAll('`', '')}\`; the batch sweep settles it`
-  }
   fail(`run.json: settlement for ${settlement.finding_id} has unknown disposition ${disposition}`)
   return ''
 }
@@ -1406,12 +1383,7 @@ function renderDeferredFindings(record) {
       const loc = location(row)
       const text = neutralizeMarkers(summary(row))
       if (settlement) {
-        // A sweep renders its move but stays unchecked: the checkbox is the
-        // resolution state, and only the batch sweep resolves the finding.
-        // Whether the move is valid for this PR is the readiness gate's live
-        // check, which no rendered line can attest.
-        const box = settlement.disposition === 'sweep' ? ' ' : 'x'
-        lines.push(`- [${box}] \`${id}\` ${loc} — ${text} — ${settlementSuffix(settlement)}`)
+        lines.push(`- [x] \`${id}\` ${loc} — ${text} — ${settlementSuffix(settlement)}`)
       } else {
         lines.push(`- [ ] \`${id}\` ${loc} — ${text}`)
       }
@@ -1778,9 +1750,7 @@ function renderReadinessInput(record, options = {}) {
         finding_id: row.entry.finding_id,
         disposition: settlement.disposition,
         reference: settlement.reference,
-        settled_at: settlement.settled_at,
-        ...(settlement.reason === undefined ? {} : { reason: settlement.reason }),
-        ...(legacyFiling(settlement) ? { legacy: true } : {})
+        settled_at: settlement.settled_at
       })
     } else {
       unsettled.push({
@@ -2204,7 +2174,9 @@ async function main(argv) {
   // readiness-input is the one projection never posted anywhere — the
   // readiness gate's own shell/jq logic is its only consumer — and it is
   // pure structured data (finding ids, dispositions, references, an ISO
-  // timestamp), never free text a reviewer or contributor wrote, so the
+  // timestamp — and exceptions_report.filed holds ids and flags only, its
+  // reasons staying in the run record, harmon-devkit#2303), never free text a
+  // reviewer or contributor wrote, so the
   // evidence-scanning spec's own rationale ("something that can be posted to
   // GitHub") does not apply to it. Scanning it anyway bought nothing but an
   // external `gitleaks` dependency on the readiness gate's hot path (review

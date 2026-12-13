@@ -41,11 +41,11 @@
   "settlements": [
     {
       "finding_id": "challenge-r1-codex-cli-1",
-      "disposition": "sweep",
-      "settled_at": "2026-08-29T10:00:00Z",
+      "disposition": "file",
+      "settled_at": "2026-12-14T00:00:00Z",
       "reference": {
-        "type": "batch_branch",
-        "value": "batch v3"
+        "type": "issue_number",
+        "value": "2305"
       }
     }
   ],

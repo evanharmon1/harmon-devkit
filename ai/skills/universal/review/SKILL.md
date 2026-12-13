@@ -101,15 +101,11 @@ leaves the stage open. A P2 found in a round that ends the stage (it converges,
 or it is the capped final round) is adjudicated `defer`, never fixed in place,
 because a fix there would land with no round left to review it. Adjudicate the
 rest `defer` too, and integration settles each before the lane PR merges. A
-deferred finding settles only as fixed, declined with evidence, filed as a
-follow-up with a recorded `reason` (filed findings are listed for the batch
-exceptions report), or moved to the batch sweep by the orchestrator. Every new
-`file` settlement records its `reason`; one without it is accepted only as a
-legacy record written before the field existed. The readiness gate refuses a
-sweep on a pull request into the default branch or naming anything but a
-`batch/` branch (`integrate/SKILL.md`, "Findings deferred into this stage"). A
-P2 filed at first judgement (`disposition: file`) carries its `reason` already
-and is listed for the report the same way.
+deferred finding settles only as fixed, declined with evidence, or filed as a
+follow-up with a recorded `reason`; filed findings are listed for the batch
+exceptions report (`integrate/SKILL.md`, "Findings deferred into this stage").
+A P2 filed at first judgement (`disposition: file`) carries its `reason`
+already and is listed for the report the same way.
 
 **Splitting the mechanism out** is the disposition for scaffolding that is
 still wanted — deletion drops work that is genuinely needed, and restructuring
