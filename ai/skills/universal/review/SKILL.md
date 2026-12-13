@@ -841,10 +841,13 @@ renaming any candidate if one fails:
 Any write since that read moves the digest, so a concurrent advance or an
 upward override recorded after the verdict is never overwritten. That includes
 this orchestrator's own evidence registration. After a digest refusal, re-read
-the record first. If it records an upward override, honor it as the rule at the
-top of this section requires: dispatch the extra pass instead of advancing over
-it. Only when no upward override is recorded, recompute the exit and advance
-from that verdict and the new digest. The writer adopts an already-applied
+the record first. If it records an outstanding upward override, honor it as the
+rule at the top of this section requires: dispatch the extra pass instead of
+advancing over it. An override is outstanding while its extra pass has not yet
+been adjudicated, that is while the intervention is dated after this stage's
+last adjudicated round. Once that pass is adjudicated the override is spent, and
+the new exit verdict governs. With no outstanding override, recompute the exit
+and advance from that verdict and the new digest. The writer adopts an already-applied
 transition only when it is this exact advance: same `<next>`, `--exit` and
 `--at`, and undoing it reproduces the bound bytes. So retry with the same
 captured timestamp. A duplicate advance with any other exit or timestamp is

@@ -623,9 +623,11 @@ on with the inline procedure.
    `challenge` only when review's cap is above 0 — otherwise `security`;
    `integration` once the draft PR exists), and `bind-pr` the draft.
    Leaving `challenge` or `review` also passes `--from-stage <stage>
-   --record-digest sha256:<hex> --generation <identity generation>`, where
-   the digest hashes the `run.json` bytes step 4's exit command read
-   (`/review` § Stage advance write).
+   --record-digest sha256:<hex> --generation <identity generation>`. Step
+   4.5's evidence registration changes `run.json`, so after it, hash
+   `run.json`, re-run step 4.4's exit command on those bytes, and bind the
+   advance to that digest and verdict; a digest refusal is then never the
+   routine first result (`/review` § Stage advance write).
    Publish the PR-body projection (`policy-disclosure` and
    `deferred-findings`) with `render-dev-flow.sh`'s `publish` subcommand as
    `/review` does. `/integrate` then takes `--record <record_directory>` and
