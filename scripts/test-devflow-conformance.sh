@@ -1071,6 +1071,12 @@ const refused = [
         /\[rigor\.standard\]: "spend" must be a string naming an existing \[spend\.\*\] table, got 123$/],
     ["#733 boolean spend pointer", (d) => { d.rigor.standard.spend = true; },
         /\[rigor\.standard\]: "spend" must be a string naming an existing \[spend\.\*\] table, got true$/],
+    // Falsy pointers pin presence, not truthiness: a `!profile.spend` or
+    // `== null` absence test would silently accept these as "no policy".
+    ["#733 empty spend pointer", (d) => { d.rigor.standard.spend = ""; },
+        /\[rigor\.standard\]: "spend" must be a string naming an existing \[spend\.\*\] table, got ""$/],
+    ["#733 null spend pointer", (d) => { d.rigor.standard.spend = null; },
+        /\[rigor\.standard\]: "spend" must be a string naming an existing \[spend\.\*\] table, got null$/],
 ];
 for (const [name, mutate, message, opts = {}] of refused) {
     const doc = structuredClone(base);
