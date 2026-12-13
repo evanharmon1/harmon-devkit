@@ -26,10 +26,13 @@ unfinished filing: retain that number and resolve the blocker, never recreate.
 An adjudicated P3 is not filed on its own. Its line "- [ ] [CI] `PATH` — TITLE
 (from SOURCE)" goes to the one open collector for its single area:* label: the
 issue labelled umbrella and that area whose title starts "(P3): " and whose
-body holds "Collector scope: <area label>". A line already there, ticked or
-not, is not appended again. With no open collector, one is filed through the
-same pipeline (the classification arguments then classify the collector; pass
-the task work type) and labelled umbrella. Stdout is the collector number.
+rendered Provenance holds "Collector scope: <area label>"; fenced text never
+counts. P3 requires the task work type and refuses --label human. A line
+already there, ticked or not, is not appended again; the append is preflighted
+and its exact edit receipt verified. A collector still labelled needs-triage is
+a blocker. With no open collector, one is filed through the same pipeline (the
+classification arguments classify it) and labelled umbrella. Stdout is the
+collector number.
 When its open lines number more than N (default 10), stderr reports that a
 polish issue is due and names every open line.
 HELP
@@ -117,9 +120,15 @@ if [ "$collect" = 1 ]; then
     esac
     threshold="${threshold:-10}"
     [[ "$threshold" =~ ^[1-9][0-9]*$ ]] || die "--polish-threshold must be a positive integer"
+    # The collector is agent work of the task type, never a human item.
+    case "$owner_type:$work_type:$issue_type" in
+    personal:task: | organization::Task) ;;
+    *) die "a P3 collector requires the task work type (--work-type-label task or --issue-type Task)" ;;
+    esac
     area=""
     for label in "${labels[@]+"${labels[@]}"}"; do
         case "$label" in
+        human) die "a P3 collector is agent work; --label human is refused" ;;
         area:*)
             [ -z "$area" ] || die "a P3 finding needs exactly one area:* label"
             area="$label"
@@ -147,18 +156,94 @@ cd "$root"
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/file-review-finding.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 
-# P3 collector: the line's key is everything after its checkbox, so a ticked
-# copy of the same file, finding and source also counts as already collected.
+# Full metadata preflight for a draft title and body; every create and the
+# collector's body edit run it, then verify their exact argv's receipt.
+preflight() {
+    local metadata=(--repo "$repo" --repo-root . --owner-type "$owner_type"
+        --title "$1" --body-file "$2" --agent-authored)
+    if [ "$owner_type" = personal ]; then
+        metadata+=(--work-type-label "$work_type")
+    else
+        metadata+=(--issue-type "$issue_type" --impact "$impact" --risk "$risk" --complexity "$complexity")
+    fi
+    for label in "${labels[@]+"${labels[@]}"}"; do
+        # --work-type-label already supplies this label to the checker.
+        if [ "$owner_type" = personal ] && [ "$label" = "$work_type" ]; then continue; fi
+        metadata+=(--label "$label")
+    done
+    for axis in "${inapplicable[@]+"${inapplicable[@]}"}"; do metadata+=(--inapplicable "$axis"); done
+    "$asset_dir/check-issue-metadata.sh" "${metadata[@]}" >&2
+}
+
+# P3 collector. Reads go through the shared structure pass, so fenced example
+# text is never a scope line, a heading or a criterion. A line's key is the
+# text after its checkbox: a ticked copy counts as already collected.
+bind_repo() {
+    local name url host path
+    for name in $(git remote); do
+        url="$(git remote get-url "$name" 2>/dev/null)" || continue
+        case "$url" in
+        *://*/*) url="${url#*://}" host="${url%%/*}" path="${url#*/}" ;;
+        *://*) continue ;;
+        *:*) host="${url%%:*}" path="${url#*:}" ;;
+        *) continue ;;
+        esac
+        host="${host##*@}"
+        case "${host##*:}" in '' | *[!0-9]*) ;; *) host="${host%:*}" ;; esac
+        host="$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]')"
+        [ "$host" != ssh.github.com ] || host=github.com
+        while [ "${path%/}" != "$path" ]; do path="${path%/}"; done
+        path="$(printf '%s' "${path%.git}" | tr '[:upper:]' '[:lower:]')"
+        [ "$host/$path" != "github.com/$(printf '%s' "$repo" | tr '[:upper:]' '[:lower:]')" ] || return 0
+    done
+    die "--repo-root has no GitHub remote matching --repo $repo"
+}
+# Prints "<acceptance start> <last nonblank line in it> <section end> <scope 0|1>".
+analyze() {
+    bash "$asset_dir/parse-issue-markdown.sh" --structure "$1" >"$1.structure" ||
+        die "collector body is outside the issue authoring profile: $1"
+    SCOPE="$scope" awk '
+      match($0, /^ ? ? ?##[[:space:]]+/) {
+        section = substr($0, RSTART + RLENGTH)
+        sub(/[[:space:]]+#+[[:space:]]*$/, "", section)
+        sub(/[[:space:]]+$/, "", section)
+        section = tolower(section)
+        if (section == "acceptance criteria") { if (!start) start = NR }
+        else if (start && !end) end = NR
+        next
+      }
+      section == "acceptance criteria" && !end && /[^[:space:]]/ { last = NR }
+      section == "provenance" && $0 == ENVIRON["SCOPE"] { scope = 1 }
+      END { printf "%d %d %d %d\n", start, last, end ? end : NR + 1, scope }
+    ' "$1.structure"
+}
+# Rendered task items inside Acceptance criteria; --criteria lists open ones.
+section_items() {
+    bash "$asset_dir/parse-issue-markdown.sh" "$1" "$tmp/collector.md" |
+        awk -F: -v start="$start" -v end="$end" '$1 > start && $1 < end { sub(/^[0-9]+:/, ""); print }'
+}
 read_collector() {
-    gh issue view "$collector" --repo "$repo" --json body --jq '.body' >"$tmp/raw" ||
+    gh issue view "$collector" --repo "$repo" --json state,title,labels,body >"$tmp/view.json" ||
         die "could not read collector $repo#$collector"
-    tr -d '\r' <"$tmp/raw" >"$tmp/collector.md"
+    jq -r '.body // ""' "$tmp/view.json" | tr -d '\r' >"$tmp/collector.md" ||
+        die "could not read collector $repo#$collector"
+    jq -e --arg area "$area" '.state == "OPEN" and (.title | startswith("(P3): ")) and
+        ([.labels[].name] | index("umbrella") != null and index($area) != null)' \
+        "$tmp/view.json" >/dev/null || die "$repo#$collector is no longer an open $area P3 collector"
+    ! jq -e '[.labels[].name] | index("needs-triage") != null' "$tmp/view.json" >/dev/null ||
+        die "collector $repo#$collector still carries needs-triage; finish its classification first"
+    collector_title="$(jq -r .title "$tmp/view.json")"
+    analyze "$tmp/collector.md" >"$tmp/bounds"
+    read -r start last end scope_found <"$tmp/bounds"
+    [ "$start" -gt 0 ] && [ "$scope_found" = 1 ] ||
+        die "collector $repo#$collector lacks a rendered Acceptance criteria section or scope line"
+    section_items --tasks >"$tmp/tasks" || die "could not read collector $repo#$collector criteria"
+    section_items --criteria >"$tmp/open" || die "could not read collector $repo#$collector criteria"
 }
 count_key() {
-    KEY="$key" awk 'sub(/^- \[[ xX]\] /, "") && $0 == ENVIRON["KEY"] { n++ } END { print n + 0 }' "$1"
+    KEY="$key" awk 'sub(/^- \[[ xX]\] /, "") && $0 == ENVIRON["KEY"] { n++ } END { print n + 0 }' "$tmp/tasks"
 }
 report_polish() {
-    grep -E '^- \[ \] \[CI\] ' "$1" >"$tmp/open" || true
     open_count="$(wc -l <"$tmp/open" | tr -d ' ')"
     [ "$open_count" -gt "$threshold" ] || return 0
     echo "file-review-finding: polish issue due for $repo#$collector: $open_count open lines exceed threshold $threshold" >&2
@@ -167,60 +252,58 @@ report_polish() {
     done <"$tmp/open"
 }
 if [ "$collect" = 1 ]; then
+    bind_repo
     line="- [ ] [CI] \`$file\` — $title (from $source_pr)"
     key="${line#- \[ \] }"
     scope="Collector scope: $area"
-    found="$(gh issue list --repo "$repo" --state open --label umbrella --label "$area" \
-        --limit 1000 --json number,title,body)" || die "could not list $area collectors"
-    matches="$(jq -r --arg scope "$scope" '[.[] | select((.title | startswith("(P3): ")) and
-        ((.body // "") | gsub("\r"; "") | split("\n") | index($scope) != null)) | .number] |
-        sort | map(tostring) | join(" ")' <<<"$found")" || die "could not read $area collectors"
+    labels+=(umbrella)
+    gh issue list --repo "$repo" --state open --label umbrella --label "$area" \
+        --limit 1000 --json number,title,labels,body >"$tmp/found.json" || die "could not list $area collectors"
+    matches=""
+    while IFS= read -r candidate; do
+        jq -r --argjson n "$candidate" '.[] | select(.number == $n) | .body // ""' "$tmp/found.json" |
+            tr -d '\r' >"$tmp/candidate.md"
+        analyze "$tmp/candidate.md" >"$tmp/bounds"
+        read -r _ _ _ scope_found <"$tmp/bounds"
+        [ "$scope_found" = 0 ] || matches="${matches:+$matches }$candidate"
+    done < <(jq -r '[.[] | select(.title | startswith("(P3): ")) | .number] | sort | .[]' "$tmp/found.json")
     case "$matches" in
     *' '*) die "several open $area collectors ($matches); merge them before collecting" ;;
     ?*)
         collector="$matches"
         read_collector
-        if [ "$(count_key "$tmp/collector.md")" != 0 ]; then
+        if [ "$(count_key)" != 0 ]; then
             echo "file-review-finding: already collected in $repo#$collector" >&2
         else
-            # Append at the end of Acceptance criteria. An issue-body edit is
-            # last-write-wins, so the edit is re-read and must hold the line once.
-            LINE="$line" awk '
-              NR == FNR {
-                lower = tolower($0)
-                if (lower ~ /^ ? ? ?##[[:space:]]/) {
-                  section = lower ~ /^ ? ? ?##[[:space:]]+acceptance criteria[[:space:]]*$/
-                  if (section && !start) start = FNR
-                } else if (section && $0 ~ /[^[:space:]]/) last = FNR
-                next
-              }
-              { print }
-              FNR == (last ? last : start) { print ENVIRON["LINE"] }
-              END { exit !start }
-            ' "$tmp/collector.md" "$tmp/collector.md" >"$tmp/next.md" ||
-                die "collector $repo#$collector has no Acceptance criteria section"
-            gh issue edit "$collector" --repo "$repo" --body-file "$tmp/next.md" >&2 ||
+            # Append after the section's last rendered line. An issue-body edit
+            # is last-write-wins, so the edit is re-read and must hold it once.
+            LINE="$line" awk -v at="$([ "$last" -gt 0 ] && echo "$last" || echo "$start")" \
+                '{ print } NR == at { print ENVIRON["LINE"] }' "$tmp/collector.md" >"$tmp/next.md"
+            preflight "$collector_title" "$tmp/next.md"
+            edit=(gh issue edit "$collector" --repo "$repo" --body-file "$tmp/next.md")
+            "$asset_dir/verify-issue-receipt.sh" --repo-root . -- "${edit[@]}" >&2
+            "${edit[@]}" >&2 </dev/null ||
                 die "collector $repo#$collector append failed; re-read it before retrying"
             read_collector
-            [ "$(count_key "$tmp/collector.md")" = 1 ] ||
+            [ "$(count_key)" = 1 ] ||
                 die "collector $repo#$collector append unverified; re-read it before retrying"
         fi
         printf '%s\n' "$collector"
-        report_polish "$tmp/collector.md"
+        report_polish
         exit 0
         ;;
     esac
     # No open collector: file one through the ordinary pipeline below.
     title="(P3): Polish open findings in ${area#area:}"
-    labels+=(umbrella)
     {
         printf '## Problem\n\nOpen P3 review findings for %s, one line each with its file and source\n' \
             "\`$area\`"
         printf 'pull request. Fix a line in passing when touching its file; when the open\n'
         printf 'lines pass the polish threshold, they become one polish issue.\n\n'
         printf '## Acceptance criteria\n\n%s\n\n' "$line"
-        printf '## Verify\n\nEach line names its file. A line whose file or cited code has changed is\n'
-        printf 'stale and is pruned rather than fixed.\n\n'
+        printf '## Verify\n\nEach line names its file. A line whose cited code has changed and no longer\n'
+        printf 'shows the finding is stale and is pruned rather than fixed; a changed file\n'
+        printf 'alone only prompts a recheck.\n\n'
         printf '## Provenance\n\n%s\nPriority (AI): %s\n' "$scope" "$priority_ai"
     } >"$tmp/body.md"
 else
@@ -249,20 +332,7 @@ else
     } >>"$tmp/body.md"
 fi
 
-metadata=(--repo "$repo" --repo-root . --owner-type "$owner_type"
-    --title "$title" --body-file "$tmp/body.md" --agent-authored)
-if [ "$owner_type" = personal ]; then
-    metadata+=(--work-type-label "$work_type")
-else
-    metadata+=(--issue-type "$issue_type" --impact "$impact" --risk "$risk" --complexity "$complexity")
-fi
-for label in "${labels[@]+"${labels[@]}"}"; do
-    # --work-type-label already supplies this label to the checker.
-    if [ "$owner_type" = personal ] && [ "$label" = "$work_type" ]; then continue; fi
-    metadata+=(--label "$label")
-done
-for axis in "${inapplicable[@]+"${inapplicable[@]}"}"; do metadata+=(--inapplicable "$axis"); done
-"$asset_dir/check-issue-metadata.sh" "${metadata[@]}" >&2
+preflight "$title" "$tmp/body.md"
 
 create=(gh issue create --repo "$repo" --title "$title" --body-file "$tmp/body.md")
 for label in "${labels[@]+"${labels[@]}"}"; do create+=(--label "$label"); done

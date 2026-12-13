@@ -64,7 +64,7 @@ if [ "$FR_SCENARIO" = subdirectory ]; then
     printf 'triage-policy top-level\n' >>"$FR_CALLS"
 fi
 if [ "$1" = native-type ]; then
-    echo '{"state":"set","name":"Bug"}'
+    printf '{"state":"set","name":"%s"}\n' "$FR_ISSUE_TYPE"
     exit 0
 fi
 [ "${TRIAGE_EXECUTE:-}" = 1 ] || exit 9
@@ -108,7 +108,7 @@ case "$1 $2" in
 'label list')
     printf '%s\n' bug area:skills layer:logic domain:agent-workflow ai-generated needs-triage \
         impact:medium risk:low complexity:s priority-ai:p0 priority-ai:p1 priority-ai:p2 priority-ai:p3 tier:standard \
-        umbrella
+        umbrella task
     ;;
 'issue list') cat "$FR_COLLECTORS" ;;
 'issue create')
@@ -127,9 +127,12 @@ case "$1 $2" in
     esac
     ;;
 'issue view')
-    if [[ "$*" == *'--json body'* ]]; then
+    if [[ "$*" == *'--json state,title,labels,body'* ]]; then
         # GitHub may return CRLF bodies; the helper must normalize them.
-        sed 's/$/\r/' "$FR_COLLECTOR_BODY"
+        while IFS= read -r body_line || [ -n "$body_line" ]; do
+            printf '%s\r\n' "$body_line"
+        done <"$FR_COLLECTOR_BODY" >"$FR_COLLECTOR_BODY.crlf"
+        jq --rawfile b "$FR_COLLECTOR_BODY.crlf" '.[0] | {state: "OPEN", title, labels, body: $b}' "$FR_COLLECTORS"
         exit 0
     fi
     [ "${FR_SCENARIO:-}" != read-fail ] || exit 1
@@ -144,7 +147,7 @@ case "$1 $2" in
     inapplicable) labels="$(jq 'map(select(. != "area:skills")) + ["needs-triage"]' <<<"$labels")" ;;
     esac
     if [ "$FR_OWNER" = personal ]; then
-        labels="$(jq '. + ["bug","impact:medium","risk:low","complexity:s"]' <<<"$labels")"
+        labels="$(jq '. + ["bug","task","impact:medium","risk:low","complexity:s"]' <<<"$labels")"
         labels="$(jq --arg p "priority-ai:$priority" '. + [$p]' <<<"$labels")"
     fi
     jq '{labels: map({name:.})}' <<<"$labels"
@@ -189,7 +192,13 @@ run_helper() {
     local rc=0 type_args=() classification_args=(--label area:skills) body_args=(--body-file "$tmp/draft.md")
     : >"$tmp/calls"
     : >"$tmp/priority"
-    if [ "$owner" = personal ]; then type_args=(--work-type-label bug); else type_args=(--issue-type Bug); fi
+    local work=bug
+    # A P3 collector takes the task work type; p3_type=bug builds its refusal.
+    [ "$adjudicated" != P3 ] || work="${p3_type:-task}"
+    if [ "$owner" = personal ]; then type_args=(--work-type-label "$work"); else
+        work="$(printf '%s' "${work:0:1}" | tr '[:lower:]' '[:upper:]')${work:1}"
+        type_args=(--issue-type "$work")
+    fi
     # A P3 is collected from --file; p3_file= and p3_body=1 build refusal cases.
     if [ "$adjudicated" = P3 ]; then
         body_args=()
@@ -208,7 +217,7 @@ run_helper() {
             FR_REAL_PREFLIGHT="${real_preflight:-0}" FR_REAL_CHECKER="$real_checker" \
             FR_REAL_RECEIPT="${use_real_receipt:-0}" FR_REAL_RECEIPT_CHECKER="$real_receipt" \
             FR_REAL_CAT="$real_cat" FR_DRAFT="$tmp/draft.md" \
-            FR_COLLECTORS="$tmp/collectors.json" FR_COLLECTOR_BODY="$tmp/collector.md" \
+            FR_COLLECTORS="$tmp/collectors.json" FR_COLLECTOR_BODY="$tmp/collector.md" FR_ISSUE_TYPE="$work" \
             "$script" --repo owner/repo --repo-root "$tmp" --owner-type "$owner" \
             --title '(review): Preserve the finding' "${body_args[@]+"${body_args[@]}"}" \
             --source-pr https://github.com/owner/repo/pull/10 --reviewer 'Codex cloud review' \
@@ -291,14 +300,32 @@ for owner in personal organization; do
     [ ! -s "$tmp/calls" ] || fail 'invalid adjudication reached a dependency'
 done
 # P3: one line on the area's collector, created through the real metadata
-# checker when none is open; appended once; a polish issue reported past N.
+# checker when none is open, appended once through the same preflight and
+# exact-argv receipt, a polish issue reported past N, fenced text ignored.
 p3_line() {
     printf -- '- [%s] [CI] `%s` — (review): Preserve the finding (from https://github.com/owner/repo/pull/10)\n' "$1" "$2"
 }
 open_collectors() {
-    jq -n --rawfile b "$tmp/collector.md" --arg t "${1:-(P3): Polish open findings in skills}" \
-        '[{number: 7, title: $t, body: $b}]' >"$tmp/collectors.json"
+    jq -n --rawfile b "$tmp/collector.md" --arg t "${1:-(P3): Polish open findings in skills}" --arg extra "${2:-}" \
+        '[{number: 7, title: $t, body: $b,
+           labels: [("umbrella", "area:skills", "task", $extra) | select(. != "") | {name: .}]}]' \
+        >"$tmp/collectors.json"
 }
+# Portable in-place rewrite (no sed -i): rewrite FILE AWK-PROGRAM.
+rewrite() {
+    awk "$2" "$1" >"$1.next"
+    mv "$1.next" "$1"
+}
+fence_after() {
+    # Wrap ARG2 in a text fence and place it after the line equal to ARG1.
+    rewrite "$tmp/collector.md" "{ print } \$0 == \"$1\" { print \"\"; print \"\`\`\`text\"; print \"$2\"; print \"\`\`\`\" }"
+}
+open_lines() {
+    awk '/^- \[ \] \[CI\] /' "$tmp/collector.md" | wc -l | tr -d ' '
+}
+mismatch="$tmp/mismatch"
+git init -q "$mismatch"
+git -C "$mismatch" remote add origin https://github.com/someone/else.git
 badge=P2 adjudicated=P3 scenario=normal
 for owner in personal organization; do
     echo '[]' >"$tmp/collectors.json"
@@ -308,23 +335,45 @@ for owner in personal organization; do
     [ "$(cat "$tmp/out")" = 42 ] || fail 'P3 create must print the new collector number'
     grep -Fq -- '--title (P3): Polish open findings in skills' "$tmp/calls" || fail 'collector title lost'
     grep -Fq -- '--label umbrella' "$tmp/calls" || fail 'collector not labelled umbrella'
+    if [ "$owner" = personal ]; then
+        grep -q '^gh issue create .*--label task' "$tmp/calls" || fail 'personal collector is not a task'
+    else
+        grep -q '^gh issue create .*--type Task' "$tmp/calls" || fail 'organization collector is not a Task'
+    fi
     grep -q -- '--priority-ai p3 --execute' "$tmp/calls" || fail 'collector Priority (AI) is not p3'
     grep -Fxq -- "$(p3_line ' ' scripts/x.sh:3)" "$tmp/body" || fail 'first P3 line missing from new collector'
     grep -Fxq 'Collector scope: area:skills' "$tmp/body" || fail 'collector scope line missing'
-    cp "$tmp/body" "$tmp/collector.md"
-    open_collectors
-    # Collectors that are not this area's P3 collector are ignored.
-    for decoy in '(HUMAN): Complete manual setup for repository' '(P3): Polish open findings in other'; do
-        sed 's/^Collector scope: area:skills$/Collector scope: area:other/' "$tmp/body" >"$tmp/collector.md"
-        [ "$decoy" = '(P3): Polish open findings in other' ] || cp "$tmp/body" "$tmp/collector.md"
-        open_collectors "$decoy"
+    grep -Fq 'a changed file' "$tmp/body" || fail 'collector Verify text lost the recheck rule'
+    # The checker stub re-copies every preflighted body; keep the created one.
+    cp "$tmp/body" "$tmp/seed.md"
+    # Not this area's P3 collector: a (HUMAN) title, another scope, or a scope
+    # line that only appears inside a fence.
+    for decoy in human-title other-scope fenced-scope; do
+        cp "$tmp/seed.md" "$tmp/collector.md"
+        decoy_title=''
+        case "$decoy" in
+        human-title) decoy_title='(HUMAN): Complete manual setup for repository' ;;
+        other-scope) rewrite "$tmp/collector.md" '$0 == "Collector scope: area:skills" { $0 = "Collector scope: area:other" } { print }' ;;
+        fenced-scope)
+            rewrite "$tmp/collector.md" '$0 == "Collector scope: area:skills" { print "```text"; print; print "```"; next } { print }'
+            ;;
+        esac
+        open_collectors "$decoy_title"
         [ "$(run_helper)" = 0 ] && [ "$(cat "$tmp/out")" = 42 ] || fail "decoy collector adopted: $decoy"
     done
-    cp "$tmp/body" "$tmp/collector.md"
+    cp "$tmp/seed.md" "$tmp/collector.md"
     open_collectors
-    p3_file=docs/y.md
+    # The append runs the real checker on the next body and the real receipt
+    # verifier on the exact edit argv before editing.
+    p3_file=docs/y.md real_preflight=1 use_real_receipt=1
     [ "$(run_helper)" = 0 ] || fail "$owner P3 append: $(cat "$tmp/err")"
+    real_preflight=0 use_real_receipt=0
     [ "$(cat "$tmp/out")" = 7 ] || fail 'P3 append must print the collector number'
+    grep -Fq 'verify-issue-receipt: fresh matching receipt' "$tmp/err" || fail 'append edit receipt not verified'
+    preflight_at="$(grep -n '^preflight .*--title (P3): Polish open findings in skills' "$tmp/calls" | cut -d: -f1)"
+    edit_at="$(grep -n '^gh issue edit 7 .*--body-file' "$tmp/calls" | cut -d: -f1)"
+    [ -n "$preflight_at" ] && [ -n "$edit_at" ] && [ "$preflight_at" -lt "$edit_at" ] ||
+        fail 'append edit was not preceded by the metadata preflight'
     ! grep -q '^gh issue create \|^triage ' "$tmp/calls" || fail 'P3 append filed or classified an issue'
     [ "$(grep -c '^gh issue edit 7 .*--body-file' "$tmp/calls")" = 1 ] || fail 'P3 append must edit once'
     [ "$(grep -cFx -- "$(p3_line ' ' docs/y.md)" "$tmp/collector.md")" = 1 ] || fail 'appended line missing'
@@ -333,11 +382,13 @@ for owner in personal organization; do
         fail 'line not appended inside Acceptance criteria'
     # The same file, finding and source is collected once, ticked or not.
     for state in open ticked; do
-        [ "$state" = open ] || sed -i 's/^- \[ \] \(\[CI\] `docs\/y\.md`\)/- [x] \1/' "$tmp/collector.md"
+        [ "$state" = open ] ||
+            rewrite "$tmp/collector.md" 'index($0, "- [ ] [CI] `docs/y.md`") == 1 { $0 = "- [x]" substr($0, 6) } { print }'
         [ "$(run_helper)" = 0 ] || fail "$owner P3 duplicate ($state): $(cat "$tmp/err")"
         ! grep -q '^gh issue edit ' "$tmp/calls" || fail "duplicate ($state) was appended"
         grep -Fq 'already collected in owner/repo#7' "$tmp/err" || fail 'duplicate diagnostic lost'
     done
+    grep -Fxq -- "$(p3_line x docs/y.md)" "$tmp/collector.md" || fail 'ticked fixture did not apply'
     p3_file=docs/z.md
     [ "$(run_helper)" = 0 ] || fail "$owner P3 third line: $(cat "$tmp/err")"
     ! grep -q 'polish' "$tmp/err" || fail 'polish reported at or under the default threshold'
@@ -350,6 +401,39 @@ for owner in personal organization; do
     ! grep -Fq 'polish line: - [x]' "$tmp/err" || fail 'ticked line named as open'
     [ "$(run_helper --polish-threshold 2)" = 0 ] || fail 'threshold equal to open lines failed'
     ! grep -q 'polish' "$tmp/err" || fail 'polish reported at exactly the threshold'
+    # A fenced example criterion is neither a duplicate nor an open line.
+    fence_after "$(p3_line ' ' scripts/x.sh:3)" "$(p3_line ' ' docs/v.md)"
+    open_collectors
+    p3_file=docs/v.md
+    [ "$(run_helper --polish-threshold 2)" = 0 ] || fail "$owner fenced example: $(cat "$tmp/err")"
+    [ "$(grep -c '^gh issue edit 7 .*--body-file' "$tmp/calls")" = 1 ] || fail 'fenced example counted as collected'
+    [ "$(grep -cFx -- "$(p3_line ' ' docs/v.md)" "$tmp/collector.md")" = 2 ] || fail 'rendered v line not appended'
+    grep -Fq 'polish issue due for owner/repo#7: 3 open lines exceed threshold 2' "$tmp/err" ||
+        fail 'fenced example miscounted as an open line'
+    # A fenced Acceptance criteria heading is not the section to append to.
+    cp "$tmp/seed.md" "$tmp/collector.md"
+    fence_after 'lines pass the polish threshold, they become one polish issue.' '## Acceptance criteria'
+    open_collectors
+    p3_file=docs/u.md
+    [ "$(run_helper)" = 0 ] || fail "$owner fenced heading: $(cat "$tmp/err")"
+    awk -v l="$(p3_line ' ' docs/u.md)" '/^## Acceptance criteria$/ { n++ } $0 == l { exit !(n == 2) }' \
+        "$tmp/collector.md" || fail 'line appended after the fenced heading'
+    [ "$(open_lines)" = 2 ] || fail 'fenced heading append lost or duplicated a line'
+    # Every write gate refuses before the edit.
+    for scenario in preflight-fail receipt-fail; do
+        p3_file=docs/t.md
+        [ "$(run_helper)" != 0 ] || fail "$scenario append accepted"
+        ! grep -q '^gh issue edit ' "$tmp/calls" || fail "$scenario append still edited"
+    done
+    scenario=normal
+    [ "$(run_helper --repo-root "$mismatch")" != 0 ] || fail 'mismatched remote accepted'
+    ! grep -q '^gh ' "$tmp/calls" || fail 'mismatched remote reached GitHub'
+    grep -Fq 'has no GitHub remote matching --repo owner/repo' "$tmp/err" || fail 'mismatch diagnostic lost'
+    open_collectors '' needs-triage
+    [ "$(run_helper)" != 0 ] || fail 'needs-triage collector adopted'
+    grep -Fq 'still carries needs-triage' "$tmp/err" || fail 'needs-triage diagnostic lost'
+    ! grep -q '^gh issue edit \|^gh issue create ' "$tmp/calls" || fail 'needs-triage collector was written'
+    open_collectors
     for scenario in edit-lost edit-fail; do
         p3_file=docs/w.md
         [ "$(run_helper)" != 0 ] || fail "$scenario reported collected"
@@ -364,7 +448,7 @@ for owner in personal organization; do
     ! grep -q '^gh issue edit \|^gh issue create ' "$tmp/calls" || fail 'duplicate collectors were written'
     unset p3_file
     # Refused before any dependency runs.
-    for refusal in no-file backtick body threshold two-areas no-area; do
+    for refusal in no-file backtick body threshold two-areas no-area human bug-type; do
         args=()
         case "$refusal" in
         no-file) p3_file= ;;
@@ -373,12 +457,15 @@ for owner in personal organization; do
         threshold) args=(--polish-threshold 0) ;;
         two-areas) args=(--label area:other) ;;
         no-area) scenario=inapplicable ;;
+        human) args=(--label human) ;;
+        bug-type) p3_type=bug ;;
         esac
-        [ "$(run_helper "${args[@]+"${args[@]}"}")" != 0 ] || fail "P3 $refusal accepted"
-        [ ! -s "$tmp/calls" ] || fail "P3 $refusal reached a dependency"
-        unset p3_file p3_body
+        [ "$(run_helper "${args[@]+"${args[@]}"}")" != 0 ] || fail "$owner P3 $refusal accepted"
+        [ ! -s "$tmp/calls" ] || fail "$owner P3 $refusal reached a dependency"
+        unset p3_file p3_body p3_type
         scenario=normal
     done
+    grep -Fq 'requires the task work type' "$tmp/err" || fail 'work-type diagnostic lost'
     adjudicated=P2
     for args in '--file scripts/x.sh' '--polish-threshold 3'; do
         # shellcheck disable=SC2086 # deliberate split into flag and value
