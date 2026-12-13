@@ -797,8 +797,13 @@ other readiness condition still applies unchanged).
 ### Stage advance write
 
 Without that recorded upward override, an `action: advance` result is the sole
-authority to advance the run record. Take the shared `run.json.wlock` mutex
-and read/validate `run.json` inside it. First recognize and
+authority to advance the run record. `run-record.mjs transition` (below) takes
+the shared `run.json.wlock` mutex itself and performs the read, the checks, the
+append, the publication and the readback inside it. Never hold that mutex
+around the command: it is not reentrant, so the command would wait on it and
+fail after 15 seconds. A hand-written writer outside the command uses
+`withMutex` and `writeValidated` instead. Inside the mutex, the command reads
+and validates `run.json`, then works through these steps. First recognize and
 validate an exact already-applied current-to-next transition; adopt it and
 complete the remaining readback, publication, and next-stage steps without
 appending a second transition. Otherwise require the last transition to name
