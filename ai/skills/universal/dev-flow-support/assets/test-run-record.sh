@@ -198,6 +198,34 @@ new_run() {
 # Capture acquisition stdout; never recover tokens from status or the lock file.
 token_for() { cat "$tmp/token-$1" 2>/dev/null || true; }
 pointer_for_run() { "$monitor" active-path --branch "fixture-$1" --repo-root "$repo"; }
+# bind_advance RUN FROM — print, one per line, the advance binding for RUN's
+# open FROM stage (harmon-devkit#958): its run.json digest and the generation
+# of its branch's active pointer. Binds an unbound fixture run to fixture-RUN.
+bind_advance() {
+    local dir="$state/runs/$1" branch pointer
+    [ -f "$dir/branch.json" ] || printf '{"branch":"fixture-%s"}\n' "$1" >"$dir/branch.json"
+    branch="$(jq -r .branch "$dir/branch.json")"
+    pointer="$("$monitor" active-path --branch "$branch" --repo-root "$repo")"
+    printf '%s\n' --from-stage "$2" --record-digest "sha256:$(sha256_file "$dir/run.json")" --generation "$(jq -r .generation "$pointer")"
+}
+# advance_bound RUN FROM CMD... — run the advance CMD with RUN's binding
+# appended. A fixture whose branch.json is absent, or names a branch whose
+# active pointer is not this run's, is bound to its activated fixture-RUN
+# branch for this one call only; its branch.json is restored byte for byte.
+advance_bound() {
+    local run_id="$1" from="$2" dir="$state/runs/$1" saved="" rc=0 binding pointer
+    shift 2
+    if [ -f "$dir/branch.json" ]; then
+        saved="$tmp/branch-binding.$run_id"
+        cp "$dir/branch.json" "$saved"
+        pointer="$("$monitor" active-path --branch "$(jq -r .branch "$dir/branch.json")" --repo-root "$repo")"
+        jq -e --arg run "$run_id" '.run_id == $run' "$pointer" >/dev/null 2>&1 || rm "$dir/branch.json"
+    fi
+    mapfile -t binding < <(bind_advance "$run_id" "$from")
+    "$@" "${binding[@]}" || rc=$?
+    if [ -n "$saved" ]; then mv "$saved" "$dir/branch.json"; else rm -f "$dir/branch.json"; fi
+    return "$rc"
+}
 
 # Replace this repo's [stage.integration] reviewer declaration (the per-reviewer
 # `finder = [ ... ]` table or a legacy `finders = [...]` line) with the given
@@ -556,9 +584,8 @@ walk() {
         rr alice transition --run-id "$run_id" --stage "${step%%:*}" --exit "${step#*:}" --at 2026-01-01T00:03:00Z >/dev/null
     done
     [ -z "$disposition" ] || adjudicate "$run_id" "$disposition"
-    for step in "security:converged" "integration:secure"; do
-        rr alice transition --run-id "$run_id" --stage "${step%%:*}" --exit "${step#*:}" --at 2026-01-01T00:03:00Z >/dev/null
-    done
+    advance_bound "$run_id" challenge rr alice transition --run-id "$run_id" --stage security --exit converged --at 2026-01-01T00:03:00Z >/dev/null
+    rr alice transition --run-id "$run_id" --stage integration --exit secure --at 2026-01-01T00:03:00Z >/dev/null
 }
 
 walk run-a
@@ -1127,7 +1154,9 @@ write_plan s13 20:run-f
 acquire s13 alice
 rf() { (cd "$repo" && node "$writer" transition --slate s13 --session alice --owner-token "$(token_for s13)" --run-id run-f "$@"); }
 for step in "claim:k" "implement:claimed" "verify:implemented" "challenge:verified" "security:converged" "integration:secure"; do
-    rf --stage "${step%%:*}" --exit "${step#*:}" --at 2026-01-01T00:06:00Z >/dev/null
+    bound=()
+    [ "${step%%:*}" != security ] || bound=(advance_bound run-f challenge)
+    "${bound[@]}" rf --stage "${step%%:*}" --exit "${step#*:}" --at 2026-01-01T00:06:00Z >/dev/null
 done
 fix_head=cccccccccccccccccccccccccccccccccccccccc
 expect_refused "remediation outside an integration re-entry" "only on a transition that re-enters integration" \
@@ -1155,7 +1184,9 @@ acquire s-integrator alice
 ri() { (cd "$repo" && node "$writer" transition --slate s-integrator --session alice --owner-token "$(token_for s-integrator)" --run-id run-integrator "$@"); }
 rri() { (cd "$repo" && RUN_RECORD_OWNER_TOKEN="$(token_for s-integrator)" node "$writer" "$@" --slate s-integrator --session alice); }
 for step in "claim:k" "implement:claimed" "verify:implemented" "challenge:verified" "security:converged" "integration:secure"; do
-    ri --stage "${step%%:*}" --exit "${step#*:}" --at 2026-01-01T00:06:00Z >/dev/null
+    bound=()
+    [ "${step%%:*}" != security ] || bound=(advance_bound run-integrator challenge)
+    "${bound[@]}" ri --stage "${step%%:*}" --exit "${step#*:}" --at 2026-01-01T00:06:00Z >/dev/null
 done
 integration_branch="fixture-run-integrator"
 integration_base="$(git -C "$repo" rev-parse HEAD)"
@@ -1236,7 +1267,9 @@ write_plan s-collector 1897:run-collector
 acquire s-collector alice
 collector() { (cd "$repo" && RUN_RECORD_OWNER_TOKEN="$(token_for s-collector)" node "$writer" "$@" --slate s-collector --session alice --run-id run-collector); }
 for step in "claim:k" "implement:claimed" "verify:implemented" "challenge:verified" "security:converged" "integration:secure"; do
-    collector transition --stage "${step%%:*}" --exit "${step#*:}" --at 2026-01-01T00:06:00Z >/dev/null
+    bound=()
+    [ "${step%%:*}" != security ] || bound=(advance_bound run-collector challenge)
+    "${bound[@]}" collector transition --stage "${step%%:*}" --exit "${step#*:}" --at 2026-01-01T00:06:00Z >/dev/null
 done
 collector_dir="$state/runs/run-collector"
 git -C "$repo" branch fixture-run-collector "$integration_head"
@@ -1530,7 +1563,9 @@ pre_write() {
         RUN_RECORD_OWNER_TOKEN="$(token_for s-pre-cycle)" node "$writer" "$@" --slate s-pre-cycle --session alice --run-id run-pre-cycle)
 }
 for step in "claim:k" "implement:claimed" "verify:implemented" "challenge:verified" "security:converged" "integration:secure"; do
-    pre_write transition --stage "${step%%:*}" --exit "${step#*:}" --at 2026-10-01T00:00:00Z >/dev/null
+    bound=()
+    [ "${step%%:*}" != security ] || bound=(advance_bound run-pre-cycle challenge)
+    "${bound[@]}" pre_write transition --stage "${step%%:*}" --exit "${step#*:}" --at 2026-10-01T00:00:00Z >/dev/null
 done
 pre_write bind-pr --number 493 --url https://github.com/example/repo/pull/493 --at 2026-10-01T00:00:30Z >/dev/null
 pre_cycle_args=(
@@ -1793,7 +1828,9 @@ pre_batch_write() {
         node "$writer" "$@" --slate s-pre-cycle-batch --session alice --run-id run-pre-cycle-batch)
 }
 for step in "claim:k" "implement:claimed" "verify:implemented" "challenge:verified" "security:converged" "integration:secure"; do
-    pre_batch_write transition --stage "${step%%:*}" --exit "${step#*:}" --at 2026-10-01T00:00:00Z >/dev/null
+    bound=()
+    [ "${step%%:*}" != security ] || bound=(advance_bound run-pre-cycle-batch challenge)
+    "${bound[@]}" pre_batch_write transition --stage "${step%%:*}" --exit "${step#*:}" --at 2026-10-01T00:00:00Z >/dev/null
 done
 pre_batch_write bind-pr --number 493 --url https://github.com/example/repo/pull/493 --at 2026-10-01T00:00:30Z >/dev/null
 pre_batch_write transition --stage implement --exit remediating --at 2026-10-01T00:00:40Z >/dev/null
@@ -1972,7 +2009,7 @@ pre_entry_write transition --stage claim --exit clean --at 2026-10-01T00:00:00Z 
 pre_entry_write transition --stage implement --exit clean --at 2026-10-01T00:00:00Z >/dev/null
 pre_entry_write transition --stage verify --exit clean --at 2026-10-01T00:00:00Z >/dev/null
 pre_entry_write transition --stage challenge --exit clean --at 2026-10-01T00:00:00Z >/dev/null
-pre_entry_write transition --stage security --exit clean --at 2026-10-01T00:00:00Z >/dev/null
+advance_bound run-pre-cycle-entry challenge pre_entry_write transition --stage security --exit clean --at 2026-10-01T00:00:00Z >/dev/null
 pre_entry_write transition --stage integration --exit clean --at 2026-10-01T00:00:30Z >/dev/null
 pre_entry_write bind-pr --number 493 --url https://github.com/example/repo/pull/493 --at 2026-10-01T00:00:35Z >/dev/null
 pre_entry_write transition --stage implement --exit clean --at 2026-10-01T00:00:40Z >/dev/null
@@ -2161,7 +2198,9 @@ rem_write() {
         --slate s-remediation --session alice --run-id run-remediation)
 }
 for step in "claim:k" "implement:claimed" "verify:implemented" "challenge:verified" "security:converged" "integration:secure"; do
-    rem_write transition --stage "${step%%:*}" --exit "${step#*:}" --at 2026-10-01T00:05:00Z >/dev/null
+    bound=()
+    [ "${step%%:*}" != security ] || bound=(advance_bound run-remediation challenge)
+    "${bound[@]}" rem_write transition --stage "${step%%:*}" --exit "${step#*:}" --at 2026-10-01T00:05:00Z >/dev/null
 done
 rem_transition() { rem_write transition --stage implement --exit remediating --at 2026-10-01T00:40:00Z "$@"; }
 cp "$rem_dir/run.json" "$tmp/rem-unbound.json"
@@ -2856,7 +2895,9 @@ quota_write() {
         --slate s-quota-remediation --session alice --run-id run-quota-remediation)
 }
 for step in "claim:k" "implement:claimed" "verify:implemented" "challenge:verified" "security:converged" "integration:secure"; do
-    quota_write transition --stage "${step%%:*}" --exit "${step#*:}" --at 2026-10-01T00:05:00Z >/dev/null
+    bound=()
+    [ "${step%%:*}" != security ] || bound=(advance_bound run-quota-remediation challenge)
+    "${bound[@]}" quota_write transition --stage "${step%%:*}" --exit "${step#*:}" --at 2026-10-01T00:05:00Z >/dev/null
 done
 quota_write bind-pr --number 493 --url https://github.com/example/repo/pull/493 --at 2026-10-01T00:05:30Z >/dev/null
 quota_transition() { quota_write transition --stage implement --exit remediating --at 2026-10-01T00:40:00Z "$@"; }
@@ -2957,10 +2998,11 @@ pass "attach capture tolerates bounded host clock skew without re-attaching a co
 new_run run-requested-reviewer
 write_plan s-requested-reviewer 25:run-requested-reviewer
 acquire s-requested-reviewer alice --issues 25
+requested_transition() { (cd "$repo" && RUN_RECORD_OWNER_TOKEN="$(token_for s-requested-reviewer)" node "$capture_writer" transition --slate s-requested-reviewer --session alice --run-id run-requested-reviewer "$@"); }
 for transition in 'claim:kicked' 'implement:claimed' 'verify:implemented' 'challenge:verified' 'security:converged' 'integration:secure'; do
-    (cd "$repo" && RUN_RECORD_OWNER_TOKEN="$(token_for s-requested-reviewer)" node "$capture_writer" transition \
-        --slate s-requested-reviewer --session alice --run-id run-requested-reviewer \
-        --stage "${transition%%:*}" --exit "${transition#*:}" --at 2026-10-01T00:05:00Z) >/dev/null
+    bound=()
+    [ "${transition%%:*}" != security ] || bound=(advance_bound run-requested-reviewer challenge)
+    "${bound[@]}" requested_transition --stage "${transition%%:*}" --exit "${transition#*:}" --at 2026-10-01T00:05:00Z >/dev/null
 done
 (cd "$repo" && RUN_RECORD_OWNER_TOKEN="$(token_for s-requested-reviewer)" node "$capture_writer" bind-pr \
     --slate s-requested-reviewer --session alice --run-id run-requested-reviewer --number 493 \
@@ -3240,7 +3282,9 @@ custom_writer() {
     (cd "$repo" && PATH="$capture_bin:$PATH" CAPTURE_CUSTOM=1 CAPTURE_HEAD="$integration_head" CAPTURE_BASE="$capture_base" RUN_RECORD_OWNER_TOKEN="$(token_for s-custom-settlement)" node "$capture_writer" "$@" --slate s-custom-settlement --session alice --run-id run-custom-settlement)
 }
 for transition in 'claim:kicked' 'implement:claimed' 'verify:implemented' 'challenge:verified' 'security:converged' 'integration:secure'; do
-    custom_writer transition --stage "${transition%%:*}" --exit "${transition#*:}" --at 2026-10-01T00:05:00Z >/dev/null
+    bound=()
+    [ "${transition%%:*}" != security ] || bound=(advance_bound run-custom-settlement challenge)
+    "${bound[@]}" custom_writer transition --stage "${transition%%:*}" --exit "${transition#*:}" --at 2026-10-01T00:05:00Z >/dev/null
 done
 custom_writer bind-pr --number 493 --url https://github.com/example/repo/pull/493 --at 2026-10-01T00:06:00Z >/dev/null
 custom_record="$state/runs/run-custom-settlement/run.json"
@@ -3316,7 +3360,9 @@ codex_settlement_writer() {
     (cd "$repo" && PATH="$capture_bin:$PATH" CAPTURE_CUSTOM=1 CAPTURE_CODEX_SETTLEMENT=1 CAPTURE_HEAD="$integration_head" CAPTURE_BASE="$capture_base" RUN_RECORD_OWNER_TOKEN="$(token_for s-codex-settlement)" node "$capture_writer" "$@" --slate s-codex-settlement --session alice --run-id run-codex-settlement)
 }
 for transition in 'claim:kicked' 'implement:claimed' 'verify:implemented' 'challenge:verified' 'security:converged' 'integration:secure'; do
-    codex_settlement_writer transition --stage "${transition%%:*}" --exit "${transition#*:}" --at 2026-10-01T00:05:00Z >/dev/null
+    bound=()
+    [ "${transition%%:*}" != security ] || bound=(advance_bound run-codex-settlement challenge)
+    "${bound[@]}" codex_settlement_writer transition --stage "${transition%%:*}" --exit "${transition#*:}" --at 2026-10-01T00:05:00Z >/dev/null
 done
 codex_settlement_writer bind-pr --number 493 --url https://github.com/example/repo/pull/493 --at 2026-10-01T00:06:00Z >/dev/null
 codex_settlement_record="$state/runs/run-codex-settlement/run.json"
@@ -3858,7 +3904,9 @@ acquire s-integrator-failed alice
 rif() { (cd "$repo" && node "$writer" transition --slate s-integrator-failed --session alice --owner-token "$(token_for s-integrator-failed)" --run-id run-integrator-after-ci-failure "$@"); }
 rrif() { (cd "$repo" && RUN_RECORD_OWNER_TOKEN="$(token_for s-integrator-failed)" node "$writer" "$@" --slate s-integrator-failed --session alice); }
 for step in "claim:k" "implement:claimed" "verify:implemented" "challenge:verified" "security:converged" "integration:secure"; do
-    rif --stage "${step%%:*}" --exit "${step#*:}" --at 2026-01-01T00:06:00Z >/dev/null
+    bound=()
+    [ "${step%%:*}" != security ] || bound=(advance_bound run-integrator-after-ci-failure challenge)
+    "${bound[@]}" rif --stage "${step%%:*}" --exit "${step#*:}" --at 2026-01-01T00:06:00Z >/dev/null
 done
 after_ci_branch="fixture-run-integrator-after-ci-failure"
 git -C "$repo" branch "$after_ci_branch" HEAD
@@ -3897,7 +3945,9 @@ acquire s-integrator-optional alice
 rio() { (cd "$repo" && node "$writer" transition --slate s-integrator-optional --session alice --owner-token "$(token_for s-integrator-optional)" --run-id run-integrator-optional-codex "$@"); }
 rrio() { (cd "$repo" && RUN_RECORD_OWNER_TOKEN="$(token_for s-integrator-optional)" node "$writer" "$@" --slate s-integrator-optional --session alice); }
 for step in "claim:k" "implement:claimed" "verify:implemented" "challenge:verified" "security:converged" "integration:secure"; do
-    rio --stage "${step%%:*}" --exit "${step#*:}" --at 2026-01-01T00:06:00Z >/dev/null
+    bound=()
+    [ "${step%%:*}" != security ] || bound=(advance_bound run-integrator-optional-codex challenge)
+    "${bound[@]}" rio --stage "${step%%:*}" --exit "${step#*:}" --at 2026-01-01T00:06:00Z >/dev/null
 done
 optional_branch="fixture-run-integrator-optional-codex"
 git -C "$repo" branch "$optional_branch" HEAD
@@ -3941,9 +3991,11 @@ for requirement in configured selected; do
     new_run "$cap_run"
     write_plan "$cap_slate" "28:$cap_run"
     acquire "$cap_slate" alice
+    cap_transition() { (cd "$repo" && RUN_RECORD_OWNER_TOKEN="$(token_for "$cap_slate")" node "$writer" transition --slate "$cap_slate" --session alice --run-id "$cap_run" "$@"); }
     for step in "claim:k" "implement:claimed" "verify:implemented" "challenge:verified" "security:converged" "integration:secure"; do
-        (cd "$repo" && RUN_RECORD_OWNER_TOKEN="$(token_for "$cap_slate")" node "$writer" transition \
-            --slate "$cap_slate" --session alice --run-id "$cap_run" --stage "${step%%:*}" --exit "${step#*:}" --at 2026-01-01T00:06:00Z) >/dev/null
+        cap_bound=()
+        [ "${step%%:*}" != security ] || cap_bound=(advance_bound "$cap_run" challenge)
+        "${cap_bound[@]}" cap_transition --stage "${step%%:*}" --exit "${step#*:}" --at 2026-01-01T00:06:00Z >/dev/null
     done
     cap_branch="fixture-$cap_run"
     git -C "$repo" branch "$cap_branch" HEAD
@@ -3979,7 +4031,9 @@ acquire s-input-snapshot alice
 ris() { (cd "$repo" && node "$writer" transition --slate s-input-snapshot --session alice --owner-token "$(token_for s-input-snapshot)" --run-id run-input-snapshot "$@"); }
 rris() { (cd "$repo" && RUN_RECORD_OWNER_TOKEN="$(token_for s-input-snapshot)" node "$writer" "$@" --slate s-input-snapshot --session alice); }
 for step in "claim:k" "implement:claimed" "verify:implemented" "challenge:verified" "security:converged" "integration:secure"; do
-    ris --stage "${step%%:*}" --exit "${step#*:}" --at 2026-01-01T00:06:00Z >/dev/null
+    bound=()
+    [ "${step%%:*}" != security ] || bound=(advance_bound run-input-snapshot challenge)
+    "${bound[@]}" ris --stage "${step%%:*}" --exit "${step#*:}" --at 2026-01-01T00:06:00Z >/dev/null
 done
 snapshot_branch="fixture-run-input-snapshot"
 git -C "$repo" branch "$snapshot_branch" HEAD
@@ -4764,4 +4818,121 @@ NODE
     jq -e '. == []' "$projection_labels" >/dev/null || fail 'claim reconcile retained a stale stage label'
     cmp -s "$projection_record" "$tmp/projection-committed.json" || fail 'reconcile rewrote the committed run record'
     pass 'transition commits before failed label write; independent reconcile repairs labels and preserves record bytes'
+)
+
+# Stage advance compare-and-swap (harmon-devkit#958): an advance out of
+# challenge or review is bound to the active generation, the open from-stage
+# and the exact bytes of the run.json its verdict was computed from.
+(
+    adv=run-advance
+    new_run "$adv"
+    write_plan s-advance 900958:run-advance
+    acquire s-advance alice
+    adv_dir="$state/runs/$adv"
+    adv_run="$adv_dir/run.json"
+    adv_pointer="$(pointer_for_run "$adv")"
+    printf '{"branch":"fixture-%s"}\n' "$adv" >"$adv_dir/branch.json"
+    aw() { (cd "$repo" && RUN_RECORD_OWNER_TOKEN="$(token_for s-advance)" node "$writer" "$@" --slate s-advance --session alice --run-id "$adv") </dev/null; }
+    adv_digest() {
+        printf 'sha256:%s' "$(sha256_file "$adv_run")"
+        return 0
+    }
+    minute=1
+    for stage in claim implement verify challenge; do
+        aw transition --stage "$stage" --exit fixture --at "2026-01-01T00:0${minute}:00Z" >/dev/null
+        minute=$((minute + 1))
+    done
+    cp "$adv_run" "$tmp/advance-open.json"
+    d0="$(adv_digest)"
+    bind=(--from-stage challenge --record-digest "$d0" --generation 1)
+    at=2026-01-01T00:10:00Z
+
+    # The binding is required for an advance and all-or-nothing.
+    expect_usage 'unbound advance' '--from-stage, --record-digest and --generation together' \
+        aw transition --stage review --exit converged --at "$at"
+    expect_usage 'partial binding' '--from-stage, --record-digest and --generation together' \
+        aw transition --stage review --exit converged --at "$at" --from-stage challenge
+    expect_usage 'malformed digest' '--record-digest must be sha256' \
+        aw transition --stage review --exit converged --at "$at" --from-stage challenge --record-digest "$(sha256_file "$adv_run")" --generation 1
+    expect_usage 'binding on another command' 'apply only to transition' \
+        aw intervention --kind other --note x --at "$at" --generation 1
+    cmp -s "$adv_run" "$tmp/advance-open.json" || fail 'a usage error changed the record'
+    pass 'advance out of challenge requires --from-stage, --record-digest and --generation together'
+
+    # Every stale binding refuses before canonical replacement.
+    cp "$adv_pointer" "$tmp/advance-pointer.json"
+    while IFS='|' read -r label pattern mutate args; do
+        eval "$mutate"
+        read -r -a extra <<<"$args"
+        expect_refused "$label" "$pattern" aw transition --stage review --exit converged --at "$at" "${extra[@]}"
+        cp "$tmp/advance-pointer.json" "$adv_pointer"
+        printf '{"branch":"fixture-%s"}\n' "$adv" >"$adv_dir/branch.json"
+        cmp -s "$adv_run" "$tmp/advance-open.json" || fail "$label: refusal changed the record"
+        no_candidates "$label"
+    done <<ROWS
+stale generation|a stale generation cannot advance|:|--from-stage challenge --record-digest $d0 --generation 2
+superseded run|a superseded run cannot advance|jq '.run_id = "run-other"' "\$tmp/advance-pointer.json" >"\$adv_pointer"|--from-stage challenge --record-digest $d0 --generation 1
+retired pointer|active run pointer not found|rm "\$adv_pointer"|--from-stage challenge --record-digest $d0 --generation 1
+unbound branch|cannot prove the active generation|rm "\$adv_dir/branch.json"|--from-stage challenge --record-digest $d0 --generation 1
+wrong from-stage|run is in stage challenge, not review|:|--from-stage review --record-digest $d0 --generation 1
+moved record|changed since the advance was computed|:|--from-stage challenge --record-digest sha256:$(printf '0%.0s' {1..64}) --generation 1
+ROWS
+    pass 'stale generation, superseded or unbound run, wrong from-stage and moved record refuse before replacement'
+
+    # An upward override recorded after the verdict's read moves the digest:
+    # the stale advance refuses and the override survives.
+    aw intervention --kind other --note 'upward override: one more challenge pass (maintainer)' --at 2026-01-01T00:09:00Z >/dev/null
+    cp "$adv_run" "$tmp/advance-override.json"
+    expect_refused 'advance over an override' 'changed since the advance was computed' \
+        aw transition --stage review --exit converged --at "$at" "${bind[@]}"
+    cmp -s "$adv_run" "$tmp/advance-override.json" || fail 'refused advance rewrote the overridden record'
+    jq -e '.stage_transitions[-1].stage == "challenge" and (.interventions[-1].note | startswith("upward override"))' "$adv_run" >/dev/null ||
+        fail 'upward override was lost'
+    pass 'an upward override recorded after the read refuses the stale advance and is preserved'
+
+    # Two writers that read the same record race; exactly one publishes. A
+    # retry of the same command (same exit and --at) adopts, anything else refuses.
+    while IFS='|' read -r label exit_b at_b loser_rc; do
+        cp "$tmp/advance-override.json" "$adv_run"
+        d1="$(adv_digest)"
+        race=(--from-stage challenge --record-digest "$d1" --generation 1)
+        aw transition --stage review --exit converged-a --at "$at" "${race[@]}" >"$tmp/race-a.out" 2>&1 &
+        pid_a=$!
+        aw transition --stage review --exit "$exit_b" --at "$at_b" "${race[@]}" >"$tmp/race-b.out" 2>&1 &
+        pid_b=$!
+        rc_a=0 rc_b=0
+        wait "$pid_a" || rc_a=$?
+        wait "$pid_b" || rc_b=$?
+        jq -e '[.stage_transitions[] | select(.stage == "review")] | length == 1' "$adv_run" >/dev/null ||
+            fail "$label: race published more than one advance"
+        jq -e '[.receipts[] | select(.kind == "transition" and .stage == "review")] | length == 1' "$adv_run" >/dev/null ||
+            fail "$label: race published more than one transition receipt"
+        published="$(jq -r '"\(.stage_transitions[-2].exit)@\(.stage_transitions[-1].entered_at)"' "$adv_run")"
+        if [ "converged-a@$at" = "$exit_b@$at_b" ]; then
+            # Identical writers are indistinguishable: both succeed, one adopts.
+            [ "$rc_a" -eq 0 ] && [ "$rc_b" -eq 0 ] || fail "$label: identical writers exited $rc_a/$rc_b"
+            [ "$(cat "$tmp/race-a.out" "$tmp/race-b.out" | grep -cF 'no change (already recorded)')" -eq 1 ] ||
+                fail "$label: exactly one identical writer must adopt the other's advance"
+        else
+            if [ "$published" = "converged-a@$at" ]; then win=$rc_a lose=$rc_b out="$tmp/race-b.out"; else win=$rc_b lose=$rc_a out="$tmp/race-a.out"; fi
+            [ "$published" = "converged-a@$at" ] || [ "$published" = "$exit_b@$at_b" ] || fail "$label: published $published"
+            [ "$win" -eq 0 ] || fail "$label: the published writer reported $win"
+            [ "$lose" -eq "$loser_rc" ] || fail "$label: the other writer exited $lose, expected $loser_rc: $(cat "$out")"
+        fi
+        no_candidates "$label"
+    done <<ROWS
+different verdicts|converged-b|$at|1
+duplicate advance at another time|converged-a|2026-01-01T00:11:00Z|1
+identical retry|converged-a|$at|0
+ROWS
+    pass 'concurrent writers on one record publish exactly one advance; only an identical retry adopts'
+
+    # Retrying the landed advance is a no-op; the next advance needs a fresh read.
+    cp "$adv_run" "$tmp/advance-landed.json"
+    aw transition --stage review --exit converged-a --at "$at" --from-stage challenge --record-digest "$d1" --generation 1 >"$tmp/retry.out"
+    grep -Fq 'no change (already recorded)' "$tmp/retry.out" || fail 'landed advance retry was not adopted'
+    cmp -s "$adv_run" "$tmp/advance-landed.json" || fail 'adopted retry rewrote the record'
+    aw transition --stage implement --exit 'fix round' --at 2026-01-01T00:12:00Z >/dev/null ||
+        fail 'review -> implement (a fix dispatch) required an advance binding'
+    pass 'a landed advance adopts on retry and a fix dispatch out of review needs no binding'
 )

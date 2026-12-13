@@ -45,6 +45,7 @@ import assert from 'node:assert/strict'
 import { readFileSync, writeFileSync, mkdirSync, chmodSync, cpSync, existsSync, readdirSync, rmSync } from 'node:fs'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { join } from 'node:path'
+import { createHash } from 'node:crypto'
 import { pathToFileURL } from 'node:url'
 
 const [source, tmp] = process.argv.slice(2)
@@ -237,6 +238,10 @@ const refused = (slateArgs, args, pattern) => {
 }
 const slateArgs = ['--slate', identity.slate_id, '--session', SESSION, ...ownerArgs(identity.slate_id), '--run-id', RUN]
 const write = writer(slateArgs)
+// The stage-advance binding (harmon-devkit#958): the open stage, the digest of
+// the run.json the verdict was computed from, and the active generation.
+const bound = (file, from, generation) => ['--from-stage', from,
+  '--record-digest', `sha256:${createHash('sha256').update(readFileSync(file)).digest('hex')}`, '--generation', String(generation)]
 write('transition', '--stage', 'claim')
 write('transition', '--stage', 'implement', '--exit', 'claimed by this session')
 write('transition', '--stage', 'verify', '--exit', `committed ${head}`)
@@ -499,7 +504,8 @@ assert.ok(read(db).comments[ISSUE][0].body.startsWith(`<!-- dev-flow-v2-evidence
 pass('the inline challenge round is published through post-evidence.sh and registered in run.json')
 
 // Advance exactly as /review's stage-advance write does, then run review.
-write('transition', '--stage', 'review', '--exit', 'converged: empty_round after challenge round 1/' + policy.rounds.challenge)
+write('transition', '--stage', 'review', '--exit', 'converged: empty_round after challenge round 1/' + policy.rounds.challenge,
+  ...bound(runJson, 'challenge', identity.generation))
 refused(slateArgs, ['adjudicate', '--file', adjFile('challenge-r2-late', adjudication('challenge', 2, []))],
   /adjudication is for stage challenge, but the run's active stage is review/)
 assert.equal(existsSync(join(record, 'adjudications', 'challenge-r2.json')), false)
@@ -531,7 +537,8 @@ assert.equal(existsSync(join(record, 'history.json')), false)
 pass('review continues on a P2-only round (its provenance and fingerprint verified against the ledger) and converges on the empty round 2; every round carries its marker; the review ledger is its own history.review.json and leaves history.challenge.json untouched')
 
 write('intervention', '--kind', 'asked', '--note', 'maintainer confirmed deferring the P2 to integration')
-write('transition', '--stage', 'security', '--exit', 'converged: empty_round after review round 2/' + policy.rounds.review)
+write('transition', '--stage', 'security', '--exit', 'converged: empty_round after review round 2/' + policy.rounds.review,
+  ...bound(runJson, 'review', identity.generation))
 write('transition', '--stage', 'integration', '--exit', 'task security SECURITY-EXIT=0; draft PR opened')
 write('bind-pr', '--number', String(PR), '--url', `https://github.com/example/repo/pull/${PR}`)
 sh('node', [join(support, 'validate-result-schemas.mjs'), 'run', runJson, '--receipts', runJson,
@@ -778,7 +785,8 @@ const singleStage = ({ disabled, enabled, issue }) => {
     projection.stages[enabled].finders[0], [], { runId, reviewed: tip })))
   const verdict = adjudicateRound(slate, ident.record_directory, enabled, 1, tip, adjudication(enabled, 1, [], { runId, reviewed: tip }), toml)
   assert.equal(verdict.status, 20, JSON.stringify(verdict.json) + verdict.stderr)
-  w('transition', '--stage', 'security', '--exit', `converged: empty_round after ${enabled} round 1/${projection.rounds[enabled]}`)
+  w('transition', '--stage', 'security', '--exit', `converged: empty_round after ${enabled} round 1/${projection.rounds[enabled]}`,
+    ...bound(join(ident.record_directory, 'run.json'), enabled, ident.generation))
   const doc = read(join(ident.record_directory, 'run.json'))
   assert.deepEqual(doc.stage_transitions.map((t) => t.stage), ['kickoff', 'claim', 'implement', 'verify', enabled, 'security'])
   sh('node', [join(support, 'validate-result-schemas.mjs'), 'run', join(ident.record_directory, 'run.json'), '--receipts',

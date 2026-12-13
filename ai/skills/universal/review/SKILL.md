@@ -817,6 +817,36 @@ transition shape. Publish the close and append together through
 holding the shared mutex. Its validated canonical readback must succeed
 before publishing evidence or entering the next stage.
 
+Perform this write with `run-record.mjs transition`, bound to the record the
+verdict was computed from (harmon-devkit#958):
+
+```sh
+node "$support_dir/run-record.mjs" transition --slate <slate> --session <session> \
+  --owner-token <token> --run-id <run-id> --stage <next> --exit "<rule>: <detail>" \
+  --at <timestamp> --from-stage <current> --record-digest sha256:<hex> --generation <generation>
+```
+
+`--record-digest` is the sha256 of the exact `run.json` bytes read by the exit
+computation that authorized the advance, captured immediately before that
+computation. `--generation` is the active run generation the run was
+dispatched under. The binding is required for every transition out of
+`challenge` or `review` other than one back to `implement`. While holding the
+mutex, the writer also checks all of the following, and refuses before
+renaming any candidate if one fails:
+
+- the run's active pointer names this run at `--generation`;
+- the last transition is `--from-stage`;
+- the current `run.json` bytes still hash to `--record-digest`.
+
+Any write since that read moves the digest, so a concurrent advance or an
+upward override recorded after the verdict is never overwritten. That includes
+this orchestrator's own evidence registration: re-read the record, recompute
+the exit and advance from the new digest. The writer adopts an already-applied
+transition only when it is this exact advance: same `<next>`, `--exit` and
+`--at`, and undoing it reproduces the bound bytes. So retry with the same
+captured timestamp. A duplicate advance with any other exit or timestamp is
+refused.
+
 After releasing the shared mutex, run
 `node "$support_dir/stage-labels.mjs" reconcile --record "$record_dir"` for both
 a fresh write and an adopted already-applied transition. Use the active run's
