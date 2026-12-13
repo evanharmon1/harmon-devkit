@@ -1361,13 +1361,15 @@ timing (§2's first bullet), then begin the checks watch. Leave Project fields u
 - **A confirmed P2 is fixed before the lane PR merges** (specs/dev-flow-v3.md
   § Findings, harmon-devkit#2303). Fix is the default settlement; otherwise a
   deferred P2 is declined with evidence or filed as a follow-up issue before
-  handoff. The readiness gate reads the deferred findings in the run record,
-  never the PR body, and fails `deferred-unsettled` while any of them has none
-  of the three settlements; so the orchestrator reconciles every
-  `## Unrecorded deferred findings` entry into the record before the handoff
-  check. P0/P1 gating, the stage caps and the integration fixing ceiling are
-  unchanged: after two consecutive clean cycles a P2 is still settled without
-  a push, declined with evidence or filed.
+  handoff. The readiness gate reads the deferred findings in the run record
+  and fails `deferred-unsettled` while any of them has none of the three
+  settlements. It does not read the deferred-findings sidecar or the PR body,
+  so the orchestrator adjudicates every `## Unrecorded deferred findings`
+  entry itself (fix it, decline it with evidence, or file a follow-up issue)
+  and ticks it in the PR body before the handoff check. P0/P1 gating, the
+  stage caps and the integration fixing ceiling are unchanged: after two
+  consecutive clean cycles a P2 is still settled without a push, declined
+  with evidence or filed.
 - **Settle by writing the record, not by editing PR-body text.** When a
   finding resolves — `fixed in <sha>`, `declined: <reason>`, or
   `filed as <owner/repo>#<n>` — append a `run.schema.json`-shaped settlement
