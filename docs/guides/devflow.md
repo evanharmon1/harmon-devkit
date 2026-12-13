@@ -105,10 +105,11 @@ values, and `--run` or `--breadth` reaches that v2 base.
 
 That holds only when the merge base already contains this reader. A v3
 migration branch whose merge base predates it is governed by an older reader,
-which refuses the v3 branch with exit 1. The only path is then an
-operator-pinned reader supplied from outside the branch, fed the materialized
-merge-base policy and registry (see "First adoption" in the `dev-flow-support`
-skill).
+which refuses the v3 branch with exit 1. Land the reader upgrade first and
+update the migration branch to a base that contains it. The operator-pinned
+reader in "First adoption" (dev-flow-support skill) applies only when the
+merge base predates the reader altogether, not to a base whose reader merely
+lacks v3 support.
 
 The trust boundary is launching the materialized merge-base reader directly.
 `--closure <dir>` on a reader the branch launched is only a hand-off: that
