@@ -361,10 +361,16 @@ for owner in personal organization; do
     awk '$0 == "```sh" { fenced = 1; next } fenced && $0 == "```" { exit } fenced { print }' "$tmp/body" >"$tmp/verify-cmd"
     grep -Fxq 'git log --oneline <source-PR-head>..HEAD -- <file>  # branch source: <branch>..HEAD' "$tmp/verify-cmd" ||
         fail 'collector Verify lacks the fenced git log recheck'
-    grep -Fxq "sed -n '<line>p' <file>  # no line cited: git grep -n -e '<text>' -- <file>" "$tmp/verify-cmd" ||
+    grep -Fxq "sed -n '<line>p' <file>  # no line cited: git grep -n -e '<distinctive source token>' -- <file>" \
+        "$tmp/verify-cmd" ||
         fail 'collector Verify lacks the fenced cited-line recheck'
-    grep -Fq 'A line is live only while that output still shows the finding' "$tmp/body" ||
-        fail 'collector Verify lost the liveness rule'
+    verify_prose="$(tr '\n' ' ' <"$tmp/body")"
+    for rule in 'prune a line only once the defect is confirmed gone.' \
+        'Pruning stays a groom decision, never the result of one lookup.' \
+        'A changed file alone only prompts this recheck.' 'a distinctive source token'; do
+        grep -Fq -- "$rule" <<<"$verify_prose" || fail "collector Verify lost: $rule"
+    done
+    ! grep -Fq 'live only while' <<<"$verify_prose" || fail 'collector Verify kept the prune-on-miss rule'
     # The checker stub re-copies every preflighted body; keep the created one.
     cp "$tmp/body" "$tmp/seed.md"
     # Not this area's P3 collector: a (HUMAN) title, another scope, or a scope

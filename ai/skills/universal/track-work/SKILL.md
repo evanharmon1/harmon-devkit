@@ -1298,9 +1298,13 @@ collector before retrying. Stdout is the collector's number.
 A new collector's `## Verify` carries the recheck recipe as a fenced shell
 block, filled from each line's fields: `git log --oneline
 <source-PR-head>..HEAD -- <file>` (`<branch>..HEAD` for a branch source), then
-`sed -n '<line>p' <file>`, or `git grep -n -e '<text>' -- <file>` when no line
-is cited. A line is live only while that output still shows the finding;
-otherwise it is stale and is pruned rather than fixed.
+`sed -n '<line>p' <file>`, or `git grep -n -e '<distinctive source token>' --
+<file>` when no line is cited, searching for a distinctive source token. If that
+output does not show the finding, recheck the code at the cited location (the
+line may have moved, and a finding's text is a description, not source text);
+prune a line only once the defect is confirmed gone. Pruning stays a groom
+decision, never the result of one lookup. A changed file alone only prompts this
+recheck.
 
 When the collector has more open lines than `--polish-threshold` (default 10),
 stderr reports `polish issue due for <owner/repo>#<n>` and names every open

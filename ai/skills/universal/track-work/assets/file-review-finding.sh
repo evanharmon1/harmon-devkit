@@ -312,12 +312,14 @@ if [ "$collect" = 1 ]; then
         printf '## Acceptance criteria\n\n%s\n\n' "$line"
         printf '%s\n' '## Verify' '' \
             'Recheck a line with its own fields: the commits since its source that touch' \
-            'its file, then the cited line (or a search for the finding'"'"'s text when no line' \
-            'is cited). A line is live only while that output still shows the finding;' \
-            'otherwise it is stale and is pruned rather than fixed. A changed file alone' \
-            'only prompts this recheck.' '' '```sh' \
+            'its file, then the cited line (or a search for a distinctive source token' \
+            'when no line is cited). If that output does not show the finding, recheck the' \
+            'code at the cited location (the line may have moved, and a finding'"'"'s text is a' \
+            'description, not source text); prune a line only once the defect is confirmed' \
+            'gone. Pruning stays a groom decision, never the result of one lookup. A changed' \
+            'file alone only prompts this recheck.' '' '```sh' \
             "git log --oneline <source-PR-head>..HEAD -- <file>  # branch source: <branch>..HEAD" \
-            "sed -n '<line>p' <file>  # no line cited: git grep -n -e '<text>' -- <file>" \
+            "sed -n '<line>p' <file>  # no line cited: git grep -n -e '<distinctive source token>' -- <file>" \
             '```' ''
         printf '## Provenance\n\n%s\nPriority (AI): %s\n' "$scope" "$priority_ai"
     } >"$tmp/body.md"
