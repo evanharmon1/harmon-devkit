@@ -96,15 +96,20 @@ later.
 **A confirmed P2 is fixed before the change lands** (specs/dev-flow-v3.md
 § Findings, harmon-devkit#2303). P0 and P1 still gate the local loops and the
 exit rules below are unchanged: a P2 never holds a confidence stage open. Fix a
-small confirmed P2 in the round that finds it; adjudicate the rest `defer`, and
-integration settles each before the lane PR merges. A deferred finding settles
-only as fixed, declined with evidence, filed as a follow-up with a recorded
-`reason` (filed findings are listed for the batch exceptions report), or moved
-to the batch sweep by the orchestrator. The readiness gate refuses anything
-else, including a filed settlement with no reason and a sweep on a pull request
-into the default branch (`integrate/SKILL.md`, "Findings deferred into this
-stage"). A P2 filed at first judgement (`disposition: file`) carries its
-`reason` already and is listed for the report the same way.
+small confirmed P2 in the round that finds it — but only in a round that
+leaves the stage open. A P2 found in a round that ends the stage (it converges,
+or it is the capped final round) is adjudicated `defer`, never fixed in place,
+because a fix there would land with no round left to review it. Adjudicate the
+rest `defer` too, and integration settles each before the lane PR merges. A
+deferred finding settles only as fixed, declined with evidence, filed as a
+follow-up with a recorded `reason` (filed findings are listed for the batch
+exceptions report), or moved to the batch sweep by the orchestrator. Every new
+`file` settlement records its `reason`; one without it is accepted only as a
+legacy record written before the field existed. The readiness gate refuses a
+sweep on a pull request into the default branch or naming anything but a
+`batch/` branch (`integrate/SKILL.md`, "Findings deferred into this stage"). A
+P2 filed at first judgement (`disposition: file`) carries its `reason` already
+and is listed for the report the same way.
 
 **Splitting the mechanism out** is the disposition for scaffolding that is
 still wanted — deletion drops work that is genuinely needed, and restructuring

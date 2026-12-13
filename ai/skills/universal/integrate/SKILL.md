@@ -1350,10 +1350,10 @@ timing (§2's first bullet), then begin the checks watch. Leave Project fields u
   Markdown.** Project the current settlement state:
   `render-dev-flow.sh readiness-input --record <dir> --head <headRefOid>`.
   Its `deferred_findings.unsettled[]` names every finding still open
-  (`finding_id`, `adjudicated_priority`, `stage`, `round`, and a `gap` when
-  a settlement exists but does not settle it); `.settled[]`
+  (`finding_id`, `adjudicated_priority`, `stage`, `round`); `.settled[]`
   names every one already resolved (`finding_id`, `disposition`,
-  `reference`, `settled_at`, and `reason` when recorded). The PR body's own "Deferred findings" section
+  `reference`, `settled_at`, `reason` when recorded, and `legacy: true` on a
+  pre-change `file` settlement that has none). The PR body's own "Deferred findings" section
   is a **rendered view** of this same record, not a second copy to parse —
   treat every `unsettled` entry as an open finding and settle it like any
   other (§3). A record with no deferred findings at all (both arrays empty)
@@ -1365,15 +1365,24 @@ timing (§2's first bullet), then begin the checks watch. Leave Project fields u
 - **A confirmed P2 is fixed before the lane PR merges** (specs/dev-flow-v3.md
   § Findings, harmon-devkit#2303). Fix is the default settlement. Decline one
   only with evidence; file one as a follow-up only with a recorded `reason`,
-  which lists it for the exceptions report; record a move to the batch sweep
-  (`disposition: sweep`) only when the orchestrator moved it and this PR is a
-  lane PR into that batch branch. The readiness gate fails
-  `deferred-unsettled` on a filed settlement with no reason and on a sweep
-  whose PR targets the default branch or a branch other than the one it names
-  (an unreadable default branch is indeterminate). P0/P1 gating, the stage
-  caps and the integration fixing ceiling are unchanged: after two clean
-  cycles a P2 is still settled without a push, declined with evidence or
-  filed with its reason.
+  which lists it for the exceptions report. Every `file` settlement you write
+  carries its `reason`: one without it is accepted only from a run record
+  written before the field existed, which the projection reports as
+  `legacy: true` rather than refusing. Record a move to the batch sweep
+  (`disposition: sweep`) only when the orchestrator moved it, the finding was
+  deferred by a confidence stage (a `challenge-` or `review-` finding id —
+  an integration finding is settled in this stage, never swept), and this PR
+  is a lane PR into that batch branch. The readiness gate fails
+  `deferred-unsettled` on a sweep whose PR targets the default branch, whose
+  branch is not a `batch/` branch, or whose branch is not the PR's base (an
+  unreadable default branch is indeterminate). An integrator result never
+  echoes a swept finding as `fix`, `decline` or `file` in
+  `applied_dispositions` — nothing was applied to it here; leave it out, or
+  echo it as `defer`. Echoing a terminal disposition would make the gate
+  demand a matching settlement and fail it `disposition-unsettled`. P0/P1
+  gating, the stage caps and the integration fixing ceiling are unchanged:
+  after two clean cycles a P2 is still settled without a push, declined with
+  evidence or filed with its reason.
 - **Settle by writing the record, not by editing PR-body text.** When a
   finding resolves — `fixed in <sha>`, `declined: <reason>`,
   `filed as <owner/repo>#<n>`, or moved to the batch sweep — append a
@@ -1381,7 +1390,8 @@ timing (§2's first bullet), then begin the checks watch. Leave Project fields u
   (`{finding_id, disposition, settled_at, reference, reason}`, `reference` per
   disposition: `{type: sha, value: <sha>}` / `{type: comment_id, value: <id>}`
   / `{type: issue_number, value: <n>}` / `{type: batch_branch, value: <the
-  PR's base branch>}`; `reason` is one line, required for `file`) to `run.json`'s `settlements[]` in
+  PR's base batch/ branch>}`; `reason` is one line, required on every new
+  `file` settlement) to `run.json`'s `settlements[]` in
   the record directory, then validate the updated file
   (`node dev-flow-support/assets/validate-result-schemas.mjs run <record>/run.json --receipt
   --adjudication <record>/adjudications/*.json`) before publishing anything

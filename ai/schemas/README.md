@@ -658,23 +658,21 @@ instance being validated:
   (`^(?:[1-9][0-9]*|[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#[1-9][0-9]*)$` — a bare
   positive integer, or an `owner/repo#<n>` qualified form for a
   cross-repository follow-up), `decline → comment_id` (non-empty),
-  `sweep → batch_branch` (a branch name with no whitespace or control
-  character) — the evidence a
+  `sweep → batch_branch` (a `batch/` branch name, `plan.schema.json`'s
+  `batchBranch` pattern) — the evidence a
   human or CI can actually follow has to be shaped for what it claims to be
   (`checkSettlementReferenceType`).
-- **A deferred finding is settled only when the settlement is complete**
-  (harmon-devkit#2303, specs/dev-flow-v3.md § Findings). A `file`
-  settlement must carry a non-blank `reason`; the schema keeps `reason`
-  optional so records written before it existed still validate, and
-  `render-dev-flow.mjs readiness-input` reports a reasonless `file` under
-  `deferred_findings.unsettled[]` with a `gap` instead of as settled. A
-  `sweep` (moved to the batch sweep) is accepted by `readiness-gate.sh` only
-  on a pull request whose base is the batch branch the settlement names and
-  is not the repository's default branch — a live read no schema can make.
-  The same projection's `exceptions_report.filed[]` lists every P0–P2
-  finding filed instead of fixed, from an adjudication `file` or a `file`
-  settlement, with its reason: the record's mark for the batch exceptions
-  report.
+- **What settles a deferred finding** (harmon-devkit#2303,
+  specs/dev-flow-v3.md § Findings). Every new `file` settlement carries a
+  non-blank `reason`. The schema keeps `reason` optional so a run record
+  written before the field existed still validates, and such a reasonless
+  `file` still settles its finding: `render-dev-flow.mjs readiness-input`
+  marks it `legacy: true` instead of stranding the record. A `sweep` (moved
+  to the batch sweep) names a `batch/` branch, which this validator checks;
+  `readiness-gate.sh` additionally accepts it only on a pull request whose
+  base is that branch and is not the repository's default branch — a live
+  read no schema can make. See "`readiness-input`: JSON for the readiness
+  gate" below for the projection's fields.
 - **`marker.destination` and `marker.round`** — spec § Evidence describes
   three comment kinds sharing one mechanism: a per-round comment ("each
   round's evidence is posted to the issue... one comment per round"), a
@@ -3574,10 +3572,15 @@ has ever seen.
   "head": "<--head, verbatim>",
   "deferred_findings": {
     "settled": [
-      { "finding_id": "…", "disposition": "fix|decline|file", "reference": { "type": "…", "value": "…" }, "settled_at": "…" }
+      { "finding_id": "…", "disposition": "fix|decline|file|sweep", "reference": { "type": "…", "value": "…" }, "settled_at": "…", "reason": "… (when recorded)", "legacy": true }
     ],
     "unsettled": [
       { "finding_id": "…", "adjudicated_priority": "P0|P1|P2|P3", "stage": "challenge|review", "round": 1 }
+    ]
+  },
+  "exceptions_report": {
+    "filed": [
+      { "finding_id": "…", "adjudicated_priority": "P0|P1|P2", "stage": "challenge|review|integration", "round": 1, "source": "adjudication|settlement", "reference": { "type": "issue_number", "value": "…" }, "reason": "…", "legacy": true }
     ]
   }
 }
@@ -3586,7 +3589,22 @@ has ever seen.
 `settled`/`unsettled` partition every `disposition: defer` adjudication
 entry across the supplied `adjudications/*.json` by whether `run.json`
 `settlements[]` names its `finding_id`; `reference` is `settlements[]`'s own
-field, carried through unchanged.
+field, carried through unchanged, and so is `reason` when the settlement has
+one. `legacy: true` appears only on a `file` settlement with no `reason` — a
+record written before the field existed (harmon-devkit#2303); it still
+settles. A `sweep` entry is settled for the projection, but only for the
+readiness gate's live check: the gate accepts it on a pull request whose base
+is the `batch/` branch it names and is not the default branch, and the
+rendered `## Deferred findings` line stays unchecked because only the batch
+sweep resolves it.
+
+`exceptions_report.filed` lists every P0–P2 finding filed as a follow-up
+instead of fixed: an adjudication entry with `disposition: file`
+(`source: adjudication`, its own optional `reference` or `null`, its required
+`reason`) or a deferred finding settled as `file` (`source: settlement`). A
+legacy filing appears with `reason: null` and `legacy: true`. P3s are left to
+the per-area collector. This list is the record's mark for the batch
+exceptions report.
 
 Breadth projections in plans and brief envelopes accept optional `max_in_flight`.
 Plans carry it on their resolved breadth, defaulting to `max_parallel_agents`;

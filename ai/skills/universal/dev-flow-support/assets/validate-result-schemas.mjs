@@ -184,10 +184,11 @@ const DOUBLE_BRACE_PLACEHOLDER = /\{\{[A-Za-z0-9_-]+\}\}/
 // bare-only pattern made a schema-valid settlement impossible for the
 // cross-repo case the integrate skill's own text documents).
 const ISSUE_NUMBER_PATTERN = /^(?:[1-9][0-9]*|[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#[1-9][0-9]*)$/
-// A batch branch a swept finding moved to (harmon-devkit#2303): a ref name
-// with no whitespace or control character, the part of git's ref-format
-// rules that matters for comparing it with the PR's baseRefName.
-const BRANCH_NAME_PATTERN = /^[^\s\x00-\x1f\x7f]+$/
+// A batch branch a swept finding moved to (harmon-devkit#2303):
+// plan.schema.json's batchBranch pattern verbatim (under batch/, git
+// ref-format rules), so a sweep can only name a branch a plan could name.
+// Kept identical to readiness-gate.sh step 6b (the gate re-checks it live).
+const BATCH_BRANCH_PATTERN = /^batch\/(?!\.)(?!.*\.\.)(?!.*\/\.)(?!.*\.lock(\/|$))(?!.*\.$)[A-Za-z0-9_.-]+(\/[A-Za-z0-9_.-]+)*$/
 
 function usage() {
   console.error(
@@ -2135,9 +2136,9 @@ function checkSettlementReferenceType(document, errors) {
     } else if (
       reference.type === 'batch_branch' &&
       typeof reference.value === 'string' &&
-      !BRANCH_NAME_PATTERN.test(reference.value)
+      !BATCH_BRANCH_PATTERN.test(reference.value)
     ) {
-      errors.push(`$run.settlements[${index}].reference.value: type batch_branch requires a branch name without whitespace or control characters`)
+      errors.push(`$run.settlements[${index}].reference.value: type batch_branch requires a plan batch-branch name under batch/`)
     }
   }
 }

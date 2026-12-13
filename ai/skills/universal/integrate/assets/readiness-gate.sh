@@ -1471,11 +1471,7 @@ projected_head="$(jq -er '.head | select(type == "string")' \
     indeterminate malformed-data "readiness-input projected head $projected_head, not the gated $head"
 unsettled_count="$(jq -r '.deferred_findings.unsettled | length' <<<"$readiness_input")"
 if [ "$unsettled_count" -gt 0 ]; then
-    # A settlement the projection does not accept (a `file` with no recorded
-    # reason, harmon-devkit#2303) arrives here with a `gap`; name it so the
-    # remedy is visible rather than looking like a missing settlement.
-    first_unsettled="$(jq -r '.deferred_findings.unsettled[0] |
-      .finding_id + (if .gap then " (" + .gap + ")" else "" end)' <<<"$readiness_input")"
+    first_unsettled="$(jq -r '.deferred_findings.unsettled[0].finding_id' <<<"$readiness_input")"
     fail_condition deferred-unsettled "$unsettled_count deferred finding(s) not yet settled, e.g.: $first_unsettled"
 fi
 # 6b. A finding moved to the batch sweep (harmon-devkit#2303, specs/dev-flow-v3.md
@@ -1494,9 +1490,17 @@ if [ -n "$swept_tsv" ]; then
         indeterminate malformed-data "PR payload carries no base branch name to check a batch-sweep settlement against"
     sweep_default="$(run_gh api "repos/${repo}" | jq -er '.default_branch | select(type == "string" and length > 0)')" ||
         indeterminate fetch-failed "cannot read the repository's default branch to check a batch-sweep settlement"
+    # plan.schema.json's batchBranch pattern verbatim: a sweep names a batch
+    # branch a plan could create, never an arbitrary non-default branch such
+    # as release/1.x. Whether the branch is a LIVE batch in the plan is the
+    # seal step's to bind (harmon-devkit#2305).
+    batch_branch_pattern='^batch/(?!\.)(?!.*\.\.)(?!.*/\.)(?!.*\.lock(/|$))(?!.*\.$)[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$'
     while IFS=$'\t' read -r swept_id swept_branch; do
         if [ "$sweep_base" = "$sweep_default" ]; then
             fail_condition deferred-unsettled "$swept_id is recorded as moved to the batch sweep, but this pull request targets the default branch ${sweep_default}; fix it, decline it with evidence, or file it with a reason"
+        fi
+        if ! jq -en --arg b "$swept_branch" --arg p "$batch_branch_pattern" '$b | test($p)' >/dev/null; then
+            fail_condition deferred-unsettled "$swept_id is recorded as moved to the batch sweep on ${swept_branch}, which is not a batch branch (batch/...)"
         fi
         if [ "$swept_branch" != "$sweep_base" ]; then
             fail_condition deferred-unsettled "$swept_id is recorded as moved to the batch sweep on ${swept_branch}, but this pull request targets ${sweep_base}"

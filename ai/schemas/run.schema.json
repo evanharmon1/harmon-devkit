@@ -408,7 +408,7 @@
             "pattern": "^(challenge|review|integration)-r[1-9][0-9]*-[a-z0-9-]+-[1-9][0-9]*$"
           },
           "disposition": {
-            "description": "A settlement narrows a deferred finding to a terminal answer — restructure/delete/defer are not valid settlement outcomes (specs/dev-flow-v2.md: 'there it is settled to fix, decline, or file'). `sweep` records that the orchestrator moved the finding to the batch sweep (specs/dev-flow-v3.md § Findings: fix PRs into the batch before it seals); the readiness gate accepts it only on a pull request whose base is the batch branch it names, never the default branch (harmon-devkit#2303).",
+            "description": "A settlement narrows a deferred finding to a terminal answer — restructure/delete/defer are not valid settlement outcomes (specs/dev-flow-v2.md: 'there it is settled to fix, decline, or file'). `sweep` records that the orchestrator moved a confidence-stage deferral to the batch sweep (specs/dev-flow-v3.md § Findings: fix PRs into the batch before it seals); its reference names a `batch/` branch, and the readiness gate accepts it only on a pull request whose base is that branch, never the default branch (harmon-devkit#2303).",
             "enum": ["fix", "decline", "file", "sweep"]
           },
           "settled_at": {
@@ -416,7 +416,7 @@
             "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$"
           },
           "reason": {
-            "description": "Why the finding was settled this way, in one line. The readiness gate requires it on a `file` settlement — a finding filed as a follow-up instead of fixed records its reason and is listed for the exceptions report (specs/dev-flow-v3.md § Findings, harmon-devkit#2303). Optional in the schema so a record written before the field existed stays valid; a reasonless `file` settlement simply does not settle its finding.",
+            "description": "Why the finding was settled this way, in one line. Every new `file` settlement records it — a finding filed as a follow-up instead of fixed records its reason and is listed for the exceptions report (specs/dev-flow-v3.md § Findings, harmon-devkit#2303). Optional in the schema so a record written before the field existed stays valid: such a `file` settlement still settles its finding and is projected with `legacy: true`.",
             "type": "string",
             "minLength": 1,
             "pattern": "\\S"

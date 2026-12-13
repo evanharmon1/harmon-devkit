@@ -4915,11 +4915,16 @@ assert_gate 1 fail disposition-unsettled
 # --- #2303: a confirmed P2 deferred past its round settles only as fixed,
 # --- declined with evidence, filed with a recorded reason, or moved to the
 # --- batch sweep — and the sweep only on a lane PR into the batch branch it
-# --- names. Columns: case | disposition | reference type | reference value |
+# --- names, under batch/. A pre-change file settlement with no reason still
+# --- settles (it is reported as legacy by the projection). Columns: case | disposition | reference type | reference value |
 # --- reason | PR base | default branch ("-" = repo.json absent) | rc |
-# --- status | condition | fragment the gate output must contain ("-" = none).
+# --- status | condition | fragment the gate output must contain ("-" = none) |
+# --- hand-written reference value ("-" = none). The last column models a
+# --- record written without the validator, which rejects a non-batch branch at
+# --- write time: the record is completed and validated with the column-4
+# --- value, then patched, and the gate is run on it as-is.
 while IFS='|' read -r case_name s_disp s_type s_value s_reason s_base s_default \
-    want_rc want_status want_condition want_fragment; do
+    want_rc want_status want_condition want_fragment s_patch; do
     echo "==> #2303: ${case_name}"
     write_defaults
     write_deferred_adjudication
@@ -4930,19 +4935,28 @@ while IFS='|' read -r case_name s_disp s_type s_value s_reason s_base s_default 
     if [ "$s_default" != "-" ]; then
         jq -cn --arg default "$s_default" '{default_branch:$default}' >"${fixtures}/repo.json"
     fi
+    if [ "$s_patch" != "-" ]; then
+        ensure_issue_evidence_markers
+        jq -c --arg v "$s_patch" '.settlements[0].reference.value = $v' "${record_dir}/run.json" \
+            >"${record_dir}/run.json.tmp"
+        mv "${record_dir}/run.json.tmp" "${record_dir}/run.json"
+        skip_evidence_markers=1
+    fi
     run_gate
+    skip_evidence_markers=0
     assert_gate "$want_rc" "$want_status" "$want_condition"
     if [ "$want_fragment" != "-" ]; then
         grep -Fq "$want_fragment" <<<"$gate_out" ||
             fail "#2303 ${case_name}: gate output lacks '${want_fragment}': $gate_out"
     fi
 done <<'CASES'
-a file settlement with no recorded reason does not settle|file|issue_number|9002||main|main|1|fail|deferred-unsettled|review-r1-codex-cli-9 (filed as a follow-up with no recorded reason)
-a file settlement with a recorded reason settles|file|issue_number|9002|needs its own migration|main|main|0|pass|ready|-
-a sweep on a pull request into the default branch does not settle|sweep|batch_branch|main||main|main|1|fail|deferred-unsettled|targets the default branch main
-a sweep on a lane PR into the batch branch it names settles|sweep|batch_branch|batch/v3-low-risk||batch/v3-low-risk|main|0|pass|ready|-
-a sweep naming a different batch branch than the PR base does not settle|sweep|batch_branch|batch/other||batch/v3-low-risk|main|1|fail|deferred-unsettled|moved to the batch sweep on batch/other
-a sweep whose default branch cannot be read is indeterminate|sweep|batch_branch|batch/v3-low-risk||batch/v3-low-risk|-|2|indeterminate|fetch-failed|default branch
+a legacy file settlement with no recorded reason still settles (pre-change record)|file|issue_number|9002||main|main|0|pass|ready|-|-
+a file settlement with a recorded reason settles|file|issue_number|9002|needs its own migration|main|main|0|pass|ready|-|-
+a sweep on a pull request into the default branch does not settle|sweep|batch_branch|batch/v3-low-risk||main|main|1|fail|deferred-unsettled|targets the default branch main|-
+a sweep naming a non-batch branch does not settle, even as the PR base|sweep|batch_branch|batch/v3-low-risk||release/1.x|main|1|fail|deferred-unsettled|which is not a batch branch (batch/...)|release/1.x
+a sweep on a lane PR into the batch branch it names settles|sweep|batch_branch|batch/v3-low-risk||batch/v3-low-risk|main|0|pass|ready|-|-
+a sweep naming a different batch branch than the PR base does not settle|sweep|batch_branch|batch/other||batch/v3-low-risk|main|1|fail|deferred-unsettled|moved to the batch sweep on batch/other|-
+a sweep whose default branch cannot be read is indeterminate|sweep|batch_branch|batch/v3-low-risk||batch/v3-low-risk|-|2|indeterminate|fetch-failed|default branch|-
 CASES
 
 # --- #685 criterion 7: every adjudicated round has a matching issue evidence

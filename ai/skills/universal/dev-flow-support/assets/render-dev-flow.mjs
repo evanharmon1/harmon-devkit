@@ -803,7 +803,11 @@ const EXPECTED_REFERENCE_TYPE = { fix: 'sha', decline: 'comment_id', file: 'issu
 const REFERENCE_VALUE_PATTERN = {
   sha: /^[0-9a-f]{40}$/,
   issue_number: /^(?:[1-9][0-9]*|[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#[1-9][0-9]*)$/,
-  // kept in sync with validate-result-schemas.mjs's BRANCH_NAME_PATTERN
+  // Only the shape the projection needs (one token, no whitespace or control
+  // character). The batch/ naming rule is validate-result-schemas.mjs's
+  // BATCH_BRANCH_PATTERN at write time and readiness-gate.sh's at the gate,
+  // which reports a non-batch sweep as unsettled rather than leaving this
+  // projection to fail it as malformed.
   batch_branch: /^[^\s\x00-\x1f\x7f]+$/
 }
 
@@ -1164,22 +1168,15 @@ function buildSettlementIndex(run) {
   return byId
 }
 
-// settlementGap — why a schema-valid settlement still does not settle its
-// finding, or null when it does. A finding filed as a follow-up instead of
-// fixed must record why (specs/dev-flow-v3.md § Findings, harmon-devkit#2303);
-// `reason` stays schema-optional so older records keep validating, so the
-// requirement lives here, in the one projection every gate reads. Whether a
-// `sweep` names the PR's real base is a live read the readiness gate makes.
-function settlementGap(settlement) {
-  if (settlement.disposition === 'file' && !(typeof settlement.reason === 'string' && settlement.reason.trim() !== '')) {
-    return 'filed as a follow-up with no recorded reason'
-  }
-  return null
-}
-
-function settledBy(settlements, findingId) {
-  const settlement = settlements.get(findingId)
-  return settlement && settlementGap(settlement) === null ? settlement : null
+// legacyFiling — a `file` settlement written before settlements carried a
+// `reason` (harmon-devkit#2303). Every writer and skill path now records one
+// (specs/dev-flow-v3.md § Findings), but a run record written earlier must
+// not be stranded: its filing still settles the finding and is reported as
+// legacy wherever it is projected, so a reader sees the missing reason
+// instead of an invented one. Whether a `sweep` names the PR's real base is
+// a live read the readiness gate makes.
+function legacyFiling(settlement) {
+  return settlement.disposition === 'file' && !(typeof settlement.reason === 'string' && settlement.reason.trim() !== '')
 }
 
 const EXCEPTION_PRIORITIES = new Set(['P0', 'P1', 'P2'])
@@ -1189,8 +1186,8 @@ const EXCEPTION_PRIORITIES = new Set(['P0', 'P1', 'P2'])
 // or deferred and then settled as filed. This is the record's mark for the
 // batch exceptions report (specs/dev-flow-v3.md § Findings: "A filed one
 // appears in the exceptions report"; rendered by harmon-devkit#2311). P3s
-// belong to the per-area collector, not the report. A settlement with a gap
-// is not listed: it is still unsettled, and the gate reports it as such.
+// belong to the per-area collector, not the report. A legacy filing is
+// listed with `reason: null` and `legacy: true`.
 function filedExceptions(record, settlements) {
   const filed = []
   for (const row of buildFindingIndex(record).sort(compareRows)) {
@@ -1203,11 +1200,11 @@ function filedExceptions(record, settlements) {
       reference = row.entry.reference ?? null
       reason = row.entry.reason
     } else if (row.entry.disposition === 'defer') {
-      const settlement = settledBy(settlements, row.entry.finding_id)
+      const settlement = settlements.get(row.entry.finding_id)
       if (settlement?.disposition !== 'file') continue
       source = 'settlement'
       reference = settlement.reference
-      reason = settlement.reason
+      reason = legacyFiling(settlement) ? null : settlement.reason
     } else {
       continue
     }
@@ -1218,7 +1215,8 @@ function filedExceptions(record, settlements) {
       round: row.round,
       source,
       reference,
-      reason
+      reason,
+      ...(reason === null && source === 'settlement' ? { legacy: true } : {})
     })
   }
   return filed
@@ -1245,11 +1243,14 @@ function settlementSuffix(settlement) {
     // round 3).
     const value = String(reference.value)
     const filed = `${SETTLEMENT_GRAMMAR.file} ${value.includes('#') ? value : `#${value}`}`
-    const gap = settlementGap(settlement)
-    return gap ? `${filed} — not settled: ${gap}` : `${filed} — reason: ${neutralizeMarkers(settlement.reason)}`
+    return legacyFiling(settlement)
+      ? `${filed} — legacy record: no reason recorded`
+      : `${filed} — reason: ${neutralizeMarkers(settlement.reason)}`
   }
   if (disposition === 'decline') return `${SETTLEMENT_GRAMMAR.decline} see comment ${neutralizeMarkers(reference.value)}`
-  if (disposition === 'sweep') return `${SETTLEMENT_GRAMMAR.sweep} \`${neutralizeMarkers(reference.value).replaceAll('`', '')}\``
+  if (disposition === 'sweep') {
+    return `${SETTLEMENT_GRAMMAR.sweep} \`${neutralizeMarkers(reference.value).replaceAll('`', '')}\`; the batch sweep settles it`
+  }
   fail(`run.json: settlement for ${settlement.finding_id} has unknown disposition ${disposition}`)
   return ''
 }
@@ -1405,9 +1406,11 @@ function renderDeferredFindings(record) {
       const loc = location(row)
       const text = neutralizeMarkers(summary(row))
       if (settlement) {
-        // A settlement with a gap (a reasonless `file`) renders its outcome
-        // but stays unchecked: the checkbox is the resolution state.
-        const box = settlementGap(settlement) === null ? 'x' : ' '
+        // A sweep renders its move but stays unchecked: the checkbox is the
+        // resolution state, and only the batch sweep resolves the finding.
+        // Whether the move is valid for this PR is the readiness gate's live
+        // check, which no rendered line can attest.
+        const box = settlement.disposition === 'sweep' ? ' ' : 'x'
         lines.push(`- [${box}] \`${id}\` ${loc} — ${text} — ${settlementSuffix(settlement)}`)
       } else {
         lines.push(`- [ ] \`${id}\` ${loc} — ${text}`)
@@ -1619,7 +1622,7 @@ function renderBlockerComment(record, options = {}) {
   const finalBlockedRound =
     blockedStageRows.length > 0 ? Math.max(...blockedStageRows.map((row) => row.round)) : null
   const unresolved = rows.filter((row) => {
-    const deferredAndUnsettled = row.entry.disposition === 'defer' && !settledBy(settlements, row.entry.finding_id)
+    const deferredAndUnsettled = row.entry.disposition === 'defer' && !settlements.has(row.entry.finding_id)
     const finalRoundGating =
       confidenceFindingsRemain &&
       row.stage === lastTransition.stage &&
@@ -1770,22 +1773,21 @@ function renderReadinessInput(record, options = {}) {
   const unsettled = []
   for (const row of rows.sort(compareRows)) {
     const settlement = settlements.get(row.entry.finding_id)
-    const gap = settlement ? settlementGap(settlement) : null
-    if (settlement && gap === null) {
+    if (settlement) {
       settled.push({
         finding_id: row.entry.finding_id,
         disposition: settlement.disposition,
         reference: settlement.reference,
         settled_at: settlement.settled_at,
-        ...(settlement.reason === undefined ? {} : { reason: settlement.reason })
+        ...(settlement.reason === undefined ? {} : { reason: settlement.reason }),
+        ...(legacyFiling(settlement) ? { legacy: true } : {})
       })
     } else {
       unsettled.push({
         finding_id: row.entry.finding_id,
         adjudicated_priority: row.entry.adjudicated_priority,
         stage: row.stage,
-        round: row.round,
-        ...(gap === null ? {} : { gap })
+        round: row.round
       })
     }
   }

@@ -1,1 +1,1 @@
-type batch_branch requires a branch name without whitespace or control characters
+type batch_branch requires a plan batch-branch name under batch/
