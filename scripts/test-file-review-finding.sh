@@ -110,7 +110,9 @@ case "$1 $2" in
         impact:medium risk:low complexity:s priority-ai:p0 priority-ai:p1 priority-ai:p2 priority-ai:p3 tier:standard \
         umbrella task
     ;;
-'issue list') cat "$FR_COLLECTORS" ;;
+'issue list')
+    if [ "$FR_SCENARIO" = list-garbage ]; then echo 'not json'; else cat "$FR_COLLECTORS"; fi
+    ;;
 'issue create')
     [ "${FR_SCENARIO:-}" != create-fail ] || exit 7
     printf '%s\n' 'https://github.com/owner/repo/issues/42'
@@ -401,11 +403,20 @@ for owner in personal organization; do
     ! grep -Fq 'polish line: - [x]' "$tmp/err" || fail 'ticked line named as open'
     [ "$(run_helper --polish-threshold 2)" = 0 ] || fail 'threshold equal to open lines failed'
     ! grep -q 'polish' "$tmp/err" || fail 'polish reported at exactly the threshold'
-    # A fenced example criterion is neither a duplicate nor an open line.
+    # A fence inside Acceptance criteria is outside the authoring profile: the
+    # real checker refuses the next body and the collector is never edited.
+    cp "$tmp/collector.md" "$tmp/before.md"
     fence_after "$(p3_line ' ' scripts/x.sh:3)" "$(p3_line ' ' docs/v.md)"
     open_collectors
-    p3_file=docs/v.md
+    p3_file=docs/v.md real_preflight=1
+    [ "$(run_helper)" != 0 ] || fail 'real checker accepted a fence inside Acceptance criteria'
+    ! grep -q '^gh issue edit ' "$tmp/calls" || fail 'refused body still edited the collector'
+    # A fenced example criterion in Problem is neither a duplicate nor an open line.
+    cp "$tmp/before.md" "$tmp/collector.md"
+    fence_after 'lines pass the polish threshold, they become one polish issue.' "$(p3_line ' ' docs/v.md)"
+    open_collectors
     [ "$(run_helper --polish-threshold 2)" = 0 ] || fail "$owner fenced example: $(cat "$tmp/err")"
+    real_preflight=0
     [ "$(grep -c '^gh issue edit 7 .*--body-file' "$tmp/calls")" = 1 ] || fail 'fenced example counted as collected'
     [ "$(grep -cFx -- "$(p3_line ' ' docs/v.md)" "$tmp/collector.md")" = 2 ] || fail 'rendered v line not appended'
     grep -Fq 'polish issue due for owner/repo#7: 3 open lines exceed threshold 2' "$tmp/err" ||
@@ -429,6 +440,13 @@ for owner in personal organization; do
     [ "$(run_helper --repo-root "$mismatch")" != 0 ] || fail 'mismatched remote accepted'
     ! grep -q '^gh ' "$tmp/calls" || fail 'mismatched remote reached GitHub'
     grep -Fq 'has no GitHub remote matching --repo owner/repo' "$tmp/err" || fail 'mismatch diagnostic lost'
+    [ "$(export GH_HOST=ghe.example.com && run_helper)" != 0 ] || fail 'foreign GH_HOST accepted'
+    [ ! -s "$tmp/calls" ] || fail 'foreign GH_HOST reached a dependency'
+    grep -Fq 'supports github.com only' "$tmp/err" || fail 'GH_HOST diagnostic lost'
+    scenario=list-garbage
+    [ "$(run_helper)" != 0 ] || fail 'non-JSON collector listing accepted'
+    ! grep -q '^gh issue create \|^gh issue edit ' "$tmp/calls" || fail 'non-JSON listing led to a write'
+    scenario=normal
     open_collectors '' needs-triage
     [ "$(run_helper)" != 0 ] || fail 'needs-triage collector adopted'
     grep -Fq 'still carries needs-triage' "$tmp/err" || fail 'needs-triage diagnostic lost'

@@ -1282,9 +1282,10 @@ collectors for one area are refused until they are merged, and a collector still
 labelled `needs-triage` is a blocker until its classification is finished.
 
 Before its first read, the helper requires a `--repo-root` remote matching
-`--repo`. A line already on the collector with the same file, finding and
-source, ticked or not, is not appended again. Otherwise the helper re-reads the
-body and inserts the line after the last rendered line of `## Acceptance
+`--repo`, on github.com: a `GH_HOST` naming another host is refused. A line
+already on the collector with the same file, finding and source, ticked or not,
+is not appended again. Otherwise the helper re-reads the body and inserts the
+line after the last rendered line of `## Acceptance
 criteria`. It runs the full metadata preflight on the next body and verifies the
 receipt for the exact `gh issue edit` argv, then edits, then re-reads to confirm
 the line is there exactly once. An issue-body edit is last-write-wins, so an

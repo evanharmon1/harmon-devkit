@@ -120,6 +120,10 @@ if [ "$collect" = 1 ]; then
     esac
     threshold="${threshold:-10}"
     [[ "$threshold" =~ ^[1-9][0-9]*$ ]] || die "--polish-threshold must be a positive integer"
+    # --repo is OWNER/REPO and the remote binding is to github.com, so every
+    # collector read and write must go to github.com as well.
+    [ "${GH_HOST:-github.com}" = github.com ] ||
+        die "P3 collection supports github.com only; GH_HOST is $GH_HOST"
     # The collector is agent work of the task type, never a human item.
     case "$owner_type:$work_type:$issue_type" in
     personal:task: | organization::Task) ;;
@@ -260,13 +264,16 @@ if [ "$collect" = 1 ]; then
     gh issue list --repo "$repo" --state open --label umbrella --label "$area" \
         --limit 1000 --json number,title,labels,body >"$tmp/found.json" || die "could not list $area collectors"
     matches=""
+    candidates="$(jq -r '[.[] | select(.title | startswith("(P3): ")) | .number] | sort | .[]' \
+        "$tmp/found.json")" || die "could not read $area collectors"
     while IFS= read -r candidate; do
+        [ -n "$candidate" ] || continue
         jq -r --argjson n "$candidate" '.[] | select(.number == $n) | .body // ""' "$tmp/found.json" |
             tr -d '\r' >"$tmp/candidate.md"
         analyze "$tmp/candidate.md" >"$tmp/bounds"
         read -r _ _ _ scope_found <"$tmp/bounds"
         [ "$scope_found" = 0 ] || matches="${matches:+$matches }$candidate"
-    done < <(jq -r '[.[] | select(.title | startswith("(P3): ")) | .number] | sort | .[]' "$tmp/found.json")
+    done <<<"$candidates"
     case "$matches" in
     *' '*) die "several open $area collectors ($matches); merge them before collecting" ;;
     ?*)
