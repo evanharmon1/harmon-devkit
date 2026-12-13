@@ -5,8 +5,10 @@
 # the other rigor, rounds and breadth levels at the spec's shipped values,
 # one [profile.*], and the tables v3 carries unchanged from v2 (rigor_order,
 # tier_order, [convergence], [role.*], [strategy.*], [tier.matrix]).
-# cases.json mutates this file; run.py validates every case against
-# .devflow.schema.json. Schema fixture only — no reader resolves it.
+# cases.json mutates this file and validate-schema-fixtures.py validates every
+# case against .devflow.schema.json. The policy reader also resolves it
+# (scripts/test-devflow-conformance.sh, harmon-devkit#2261): [profile.fleet]
+# and the levels' rounds/breadth/gates values are what those cases assert.
 
 # ── Part 1: the spec sketch, verbatim ──────────────────────────────────────
 schema_version = 3

@@ -1296,6 +1296,217 @@ else
     err "registry branch-registry-text (exit $registry_status, want 0 with the branch indeterminate entry printed): $(head -3 "$scratch/registry-branch-text.err")"
 fi
 
+# harmon-devkit#2261: the reader resolves a schema v3 file into its
+# orchestration and run scopes. One table of library cases over the v3 base
+# fixture (each mutates a copy and states the expected answer or refusal),
+# then the CLI contract: exit 3 for every v3 resolution, the v3-only options,
+# and --closure delegation ahead of any v3 code.
+echo "==> schema v3 resolves into the orchestration and run scopes (harmon-devkit#2261)"
+v3_base="$fixtures/v3/base.toml"
+if node --input-type=module - "$support/devflow-policy.mjs" "$v3_base" "$fixtures/policy.toml" \
+    >"$scratch/v3-library.log" 2>&1 <<'JS'
+import assert from "node:assert/strict";
+import { pathToFileURL } from "node:url";
+const { readBranchPolicy, resolvePolicy, detectShape, V3_SOURCES } = await import(pathToFileURL(process.argv[2]));
+const v3 = readBranchPolicy(process.argv[3]);
+const v2 = readBranchPolicy(process.argv[4]);
+const copy = (doc, edit = () => {}) => { const d = structuredClone(doc); edit(d); return d; };
+const resolve = (edit, opts = {}) => resolvePolicy(copy(v3, edit), opts);
+// Every value in both blocks is { value, source } with a source from the
+// closed set, and an override names what it replaced.
+const entries = (r) => [
+  ...Object.entries(r.orchestration).map(([k, e]) => [`orchestration.${k}`, e]),
+  ["run.rigor", r.run.rigor], ["run.strategy", r.run.strategy],
+  ...["rounds", "breadth", "gates", "roles"].flatMap((b) => Object.entries(r.run[b]).map(([k, e]) => [`run.${b}.${k}`, e])),
+];
+const checkEntries = (r) => {
+  for (const [name, e] of entries(r)) {
+    assert.ok(e && Object.hasOwn(e, "value") && V3_SOURCES.includes(e.source), `${name} names no valid source: ${JSON.stringify(e)}`);
+    if (e.overrides) assert.ok(V3_SOURCES.includes(e.overrides.source), `${name} override names no valid source`);
+  }
+  return r;
+};
+const at = (r, name) => entries(r).find(([n]) => n === name)?.[1];
+const answers = [
+  // [case, edit, opts, { entry name: [value, source, overridden value?, overridden source?] }]
+  ["defaults", null, {}, {
+    "orchestration.tier": ["frontier", "default"], "orchestration.lanes": ["auto", "default"],
+    "orchestration.profile": [null, "default"], "orchestration.max_filling_batches": [1, "default"],
+    "run.rigor": ["standard", "default"], "run.strategy": ["plan", "default"],
+    "run.rounds.table": ["standard", "derived"], "run.rounds.fix_pushes": [4, "derived"],
+    "run.breadth.challenge_finders": [1, "derived"], "run.gates.every_push": ["security:secrets", "derived"],
+    "run.roles.challenger_tier": ["implementer+1", "derived"],
+  }],
+  ["operator rigor", null, { rigor: "deep" }, {
+    "run.rigor": ["deep", "operator", "standard", "default"], "run.rounds.fix_pushes": [6, "derived"],
+    "run.breadth.table": ["deep", "derived"],
+  }],
+  ["label rigor", null, { rigor: "light", rigorSource: "label" }, { "run.rigor": ["light", "label", "standard", "default"] }],
+  ["operator breadth", null, { breadth: "forensic" }, {
+    "run.breadth.table": ["forensic", "operator", "standard", "derived"], "run.breadth.review_finders": [3, "operator"],
+  }],
+  ["profile selects orchestration and run settings", null, { profile: "fleet" }, {
+    "orchestration.profile": ["fleet", "operator"], "orchestration.tier": ["frontier", "profile"],
+    "orchestration.lanes": [3, "profile"], "orchestration.max_lanes": [3, "profile"],
+    "orchestration.max_in_flight": [9, "profile"], "run.rigor": ["standard", "profile"],
+    "run.strategy": ["orchestrate", "profile"], "run.gates.table": ["default", "profile"],
+  }],
+  ["an operator rigor overrides the profile", null, { profile: "fleet", rigor: "deep" }, {
+    "run.rigor": ["deep", "operator", "standard", "profile"],
+  }],
+  ["operator lanes and in-flight override [orchestration]", null, { lanes: 8, maxInFlight: 20 }, {
+    "orchestration.lanes": [8, "operator", "auto", "default"],
+    "orchestration.max_in_flight": [20, "operator", 15, "default"],
+    "orchestration.max_lanes": [8, "operator", 5, "default"],
+  }],
+  ["operator lanes and in-flight override the profile", null, { profile: "fleet", lanes: 8, maxInFlight: 20 }, {
+    "orchestration.lanes": [8, "operator", 3, "profile"],
+    "orchestration.max_in_flight": [20, "operator", 9, "profile"],
+  }],
+  ["an operator lane count within max_lanes leaves it", null, { lanes: 4 }, {
+    "orchestration.lanes": [4, "operator", "auto", "default"], "orchestration.max_lanes": [5, "default"],
+  }],
+];
+for (const [name, edit, opts, want] of answers) {
+  const r = checkEntries(resolve(edit ?? undefined, opts));
+  assert.equal(r.policy_schema_version, 3, name);
+  assert.equal(r.source, "operating", name);
+  assert.match(r.indeterminate[0], /not resolved yet/, `${name}: a v3 resolution is always indeterminate`);
+  for (const [entry, [value, source, overValue, overSource]] of Object.entries(want)) {
+    const e = at(r, entry);
+    assert.deepEqual([e?.value, e?.source], [value, source], `${name}: ${entry}`);
+    if (overSource === undefined) assert.equal(e.overrides, undefined, `${name}: ${entry} reports no override`);
+    else assert.deepEqual(e.overrides, { value: overValue, source: overSource }, `${name}: ${entry} override`);
+  }
+  console.log(`  ✓ ${name}`);
+}
+// A label the profile replaces is warned about, never silently dropped.
+const labelled = resolve(undefined, { profile: "fleet", rigor: "deep", rigorSource: "label" });
+assert.deepEqual([labelled.run.rigor.value, labelled.run.rigor.source], ["standard", "profile"]);
+assert.equal(labelled.warnings[0]?.code, "profile-override");
+console.log("  ✓ a profile replacing a label rigor warns");
+// fix_pushes is the cap's one name: remediation appears nowhere.
+assert.ok(!JSON.stringify(resolve()).includes("remediation"), "a v3 resolution reports no remediation key");
+console.log("  ✓ the fix_pushes cap is reported under one name");
+const tiers = resolve(undefined, { issueTier: { risk: "low", complexity: "s" } });
+assert.match(tiers.indeterminate.at(-1), /tier inputs \(--risk\/--complexity\/--stored-tier\) are not applied/);
+console.log("  ✓ tier inputs are reported as not applied");
+assert.equal(detectShape(v3).shape, "unknown", "detect is unchanged for v3 until #2268");
+console.log("  ✓ detectShape still reports a v3 file as unknown");
+
+const refused = [
+  ["[run.*] in a v3 file names [profile.*]", (d) => { d.run = { lane: { rigor: "standard" } }; }, {},
+    /\[run\.\*\] is not a schema v3 table: v3 names its profiles \[profile\.\*\]/],
+  ["--run against a v3 file names [profile.*]", null, { run: "fleet" }, /a schema v3 policy names its profiles \[profile\.\*\]/],
+  ["an unknown profile", null, { profile: "nope" }, /profile "nope" has no \[profile\.nope\] table/],
+  ["a profile key outside the v3 set", (d) => { d.profile.fleet.round_code = "check"; }, { profile: "fleet" },
+    /\[profile\.fleet\] has unknown key "round_code"/],
+  ["a profile lane count that is not a count", (d) => { d.profile.fleet.lanes = 0; }, { profile: "fleet" },
+    /\[profile\.fleet\]\.lanes must be "auto" or an integer >= 1/],
+  ["an unknown top-level table", (d) => { d.method = {}; }, {}, /schema v3 policy has unknown key "method"/],
+  ["no [orchestration]", (d) => { delete d.orchestration; }, {}, /no \[orchestration\] table/],
+  ["[orchestration] without tier", (d) => { delete d.orchestration.tier; }, {}, /\[orchestration\] is missing "tier"/],
+  ["[orchestration].lanes not a count", (d) => { d.orchestration.lanes = "many"; }, {}, /\[orchestration\]\.lanes must be "auto" or an integer >= 1/],
+  ["an [orchestration] tier off the ladder", (d) => { d.orchestration.tier = "mythic"; }, {}, /\[orchestration\]\.tier must be a tier in tier_order/],
+  ["an operator lane count that is not a count", null, { lanes: 0 }, /operator\.lanes must be "auto" or an integer >= 1/],
+  ["a v2 orchestrator_tier names [orchestration].tier", (d) => { d.rigor.standard.orchestrator_tier = "apex"; }, {},
+    /orchestrator_tier moved to \[orchestration\]\.tier/],
+  ["a v2 implementer_tier is refused", (d) => { d.rigor.standard.implementer_tier = "frontier"; }, {},
+    /implementer_tier is not a schema v3 rigor key/],
+  ["a v2 remediation cap names fix_pushes", (d) => { d.rounds.standard.remediation = 4; }, {}, /remediation is renamed fix_pushes/],
+  ["a rounds table without fix_pushes", (d) => { delete d.rounds.standard.fix_pushes; }, {}, /missing numeric "fix_pushes"/],
+  ["forensic below two rounds", (d) => { d.rounds.forensic.min_rounds = 1; }, { rigor: "forensic" }, /forensic rigor requires min_rounds >= 2/],
+  ["a missing breadth table", (d) => { d.rigor.standard.breadth = "missing"; }, {}, /\[breadth\.missing\] is missing/],
+  ["a gates pointer at a settings table", (d) => { d.rigor.standard.gates = "cost"; }, {}, /\[gates\.cost\] is missing/],
+  ["v3 options against a v2 policy", "v2", { profile: "fleet" }, /--profile select schema v3 orchestration settings/],
+];
+for (const [name, edit, opts, pattern] of refused) {
+  const doc = edit === "v2" ? copy(v2) : copy(v3, edit ?? undefined);
+  assert.throws(() => resolvePolicy(doc, opts), pattern, name);
+  console.log(`  ✓ refused: ${name}`);
+}
+
+// The merge-base rule holds for v3 unchanged: the branch is validated under
+// its own shape and the merge base governs, whichever shape each is.
+const poisoned = copy(v3, (d) => { d.orchestration.max_in_flight = 999; });
+const mbV2 = resolvePolicy(poisoned, { mergeBaseDoc: copy(v2) });
+assert.equal(mbV2.source, "merge-base");
+assert.equal(mbV2.policy_schema_version, undefined, "a v2 merge base governs with its v2 resolution");
+console.log("  ✓ a v3 branch over a v2 merge base is governed by the merge base");
+assert.throws(() => resolvePolicy(copy(v3, (d) => { d.run = {}; }), { mergeBaseDoc: copy(v2) }), /\[profile\.\*\]/);
+console.log("  ✓ a malformed v3 branch is refused even when a merge base governs");
+const mbV3 = resolvePolicy(copy(v2), { mergeBaseDoc: copy(v3) });
+assert.deepEqual([mbV3.policy_schema_version, mbV3.source], [3, "merge-base"]);
+console.log("  ✓ a v3 merge base governs a branch");
+const v3OverV3 = resolvePolicy(poisoned, { mergeBaseDoc: copy(v3) });
+assert.equal(v3OverV3.orchestration.max_in_flight.value, 15, "the branch's own value never governs");
+console.log("  ✓ a v3 branch edit does not govern its own resolution");
+const deleted = resolvePolicy(null, { mergeBaseDoc: copy(v3) });
+assert.deepEqual([deleted.policy_schema_version, deleted.source], [3, "merge-base"]);
+console.log("  ✓ a branch that deletes a v3 policy is governed by the merge base");
+const absent = resolvePolicy(copy(v3), { mergeBasePolicyAbsent: true });
+assert.equal(absent.policy_schema_version, undefined, "an absent merge base governs with the built-in fallback");
+assert.throws(() => resolvePolicy(copy(v3, (d) => { delete d.orchestration; }), { mergeBasePolicyAbsent: true }), /\[orchestration\]/);
+assert.throws(() => resolvePolicy(copy(v3), { mergeBasePolicyAbsent: true, lanes: 4 }), /--lanes select schema v3/);
+console.log("  ✓ an added v3 policy is validated and governed by the built-in fallback");
+JS
+then
+    cat "$scratch/v3-library.log"
+else
+    err "schema v3 library cases failed:"
+    sed 's/^/    /' "$scratch/v3-library.log" >&2
+fi
+
+# v3_cli NAME WANT_STATUS PATTERN STREAM ARGS... — one resolve against the v3
+# base; PATTERN must appear in STREAM (out or err).
+v3_cli() {
+    local name="$1" want="$2" pattern="$3" stream="$4" status
+    shift 4
+    set +e
+    node "$support/devflow-policy.mjs" resolve "$@" >"$scratch/v3-cli.out" 2>"$scratch/v3-cli.err"
+    status=$?
+    set -e
+    if [ "$status" -eq "$want" ] && grep -Fq -- "$pattern" "$scratch/v3-cli.$stream"; then
+        echo "  ✓ $name (exit $status)"
+    else
+        err "$name (exit $status, want $want with '$pattern' on std$stream): $(head -3 "$scratch/v3-cli.err")"
+    fi
+}
+v3_cli "resolve on a v3 file reports both scopes and exits 3" 3 '"orchestration": {' out --policy "$v3_base" --json
+v3_cli "the JSON output carries the run scope" 3 '"fix_pushes": {' out --policy "$v3_base" --json
+v3_cli "the text report names an operator override" 3 'lanes=8 (operator; overrides "auto" from default)' out \
+    --policy "$v3_base" --lanes 8 --max-in-flight 20
+v3_cli "--profile selects a profile" 3 'tier="frontier" (profile)' out --policy "$v3_base" --profile fleet
+v3_cli "--run against a v3 file names [profile.*]" 1 '[profile.*]' err --policy "$v3_base" --run fleet
+v3_cli "--profile against a v2 file is refused" 1 'select schema v3 orchestration settings' err \
+    --policy "$fixtures/policy.toml" --registry "$fixtures/agent-registry.json" --profile fleet
+v3_cli "--lanes must be auto or a count" 2 '--lanes must be "auto" or an integer >= 1' err --policy "$v3_base" --lanes many
+v3_cli "--max-in-flight must be a count" 2 '--max-in-flight must be an integer >= 1' err --policy "$v3_base" --max-in-flight 0
+v3_cli "per-run finder selection is refused for v3" 2 'not supported for a schema v3 policy yet' err \
+    --policy "$v3_base" --add-finder review:codex-verification
+v3_cli "a v3 merge base governs" 3 '"source": "merge-base"' out \
+    --policy "$fixtures/policy.toml" --merge-base-policy "$v3_base" --json
+v3_cli "a v3 branch over a v2 merge base resolves the merge base's v2 values" 0 '"source": "merge-base"' out \
+    --policy "$v3_base" --merge-base-policy "$fixtures/policy.toml" --merge-base-registry "$fixtures/agent-registry.json" \
+    --registry "$fixtures/agent-registry.json" --task-targets "$fixtures/task-targets.json" --json
+v3_cli "the v3 branch is reported advisory-indeterminate" 0 'the branch policy is schema v3' out \
+    --policy "$v3_base" --merge-base-policy "$fixtures/policy.toml" --merge-base-registry "$fixtures/agent-registry.json" \
+    --registry "$fixtures/agent-registry.json" --task-targets "$fixtures/task-targets.json" --json
+# --closure hands a v3 resolution to the trusted reader before any of this
+# file's v3 code runs (the stub from the closure checks above).
+v3_cli "--closure delegates a v3 resolution to the trusted reader" 0 'STUB-CLOSURE-RAN' out \
+    --closure "$scratch/anyclosure" --policy "$v3_base" --profile fleet --json
+set +e
+node "$support/devflow-policy.mjs" detect --policy "$v3_base" --json >"$scratch/v3-detect.out" 2>/dev/null
+v3_detect_status=$?
+set -e
+if [ "$v3_detect_status" -eq 1 ] && grep -Fq '"policy_schema_version":3' "$scratch/v3-detect.out" &&
+    grep -Fq '"shape":"unknown"' "$scratch/v3-detect.out"; then
+    echo "  ✓ detect is unchanged for a v3 file (exit 1, version 3) until #2268"
+else
+    err "detect changed for a v3 file (exit $v3_detect_status): $(cat "$scratch/v3-detect.out")"
+fi
+
 # harmon-devkit#2260: devkit's own schema-fixture corpus. It checks the schema
 # shapes (v3 tables, v2/v3 mixing, the v2 regression set) against
 # .devflow.schema.json. No reader resolves these files, and the

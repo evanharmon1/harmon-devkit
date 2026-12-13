@@ -43,6 +43,64 @@ resolve in, not the trust decisions behind them.
 reader. Generated repositories receive the declarative policy and schema; the
 reader is distributed separately at a pinned harmon-devkit release.
 
+## Schema v3 (in progress)
+
+`.devflow.schema.json` also accepts `schema_version = 3`, the shape in
+[specs/dev-flow-v3.md](../../specs/dev-flow-v3.md) § "File shape (schema v3)".
+Nothing consumes it yet: this repository's own policy stays v2 until
+[#2318](https://github.com/evanharmon1/harmon-devkit/issues/2318), and every
+vendored skill's `policy-contract.json` still declares version 2 until
+[#2268](https://github.com/evanharmon1/harmon-devkit/issues/2268). `detect` is
+unchanged, so a v3 file still detects as `unknown` and declares version 3.
+
+`resolve` reads a v3 file
+([#2261](https://github.com/evanharmon1/harmon-devkit/issues/2261)) into the
+spec's two scopes for one orchestration and one lane:
+
+- **`orchestration`**: `[orchestration]` (`tier`, `lanes`, `max_lanes`,
+  `max_in_flight`, `max_filling_batches`), overridden by the selected
+  `[profile.<name>]`. `--profile <name>` selects it. `[profile.*]` replaces v2's
+  `[run.*]`: a v3 file containing `[run.*]`, or `--run` against a v3 file, is
+  refused with a message naming `[profile.*]`.
+- **`run`**: the rigor level and strategy, and the `[rounds.*]`, `[breadth.*]`
+  and `[gates.<name>]` tables the level selects, plus its checker keys
+  (`challenger_tier`, `reviewer_tier`, `integrator_tier`, `effort`,
+  `implementer_tier_bump`). The fix-push cap is read from `[rounds.*].fix_pushes`
+  and reported under that name only. A v3 `remediation` key is refused, naming
+  `fix_pushes`.
+
+Every value is reported as `{ "value": …, "source": … }`. The source is one of:
+
+- `operator`: an explicit instruction;
+- `profile`: the selected `[profile.*]`;
+- `label`: `--rigor-source label` or `--strategy-source label`;
+- `derived`: selected by the rigor level;
+- `default`: the repository's own `[orchestration]` or `default_*` value.
+
+An operator value records what it replaced under `overrides`. That covers
+`--lanes <auto|n>`, `--max-in-flight <n>`, `--rigor`, `--strategy` and
+`--breadth`. An operator lane count above `max_lanes` raises `max_lanes` with it,
+so eight lanes under `max_lanes = 5` means eight. An operator value wins over the
+profile. A profile replaces a label value with a `profile-override` warning.
+`--profile`, `--lanes` and `--max-in-flight` are refused against a policy that
+is not v3.
+
+The reader reports breadth, gates and the checker tier keys exactly as the file
+has them and derives nothing from them. Risk-derived rigor
+([#2262](https://github.com/evanharmon1/harmon-devkit/issues/2262)), tier offsets
+([#2263](https://github.com/evanharmon1/harmon-devkit/issues/2263)), breadth
+([#2264](https://github.com/evanharmon1/harmon-devkit/issues/2264)) and gates
+([#2265](https://github.com/evanharmon1/harmon-devkit/issues/2265)) give them
+meaning. Until those land and #2268 adds v3 registry cross-validation, a v3
+resolution always exits 3 (resolved, indeterminate) and never 0. Tier inputs
+passed with a v3 file are reported as not applied. Per-run finder selection and
+overrides are refused for a v3 file.
+
+The merge-base rule below applies to v3 unchanged. A branch policy is validated
+under its own shape and the merge base governs, whichever shape each one is: a
+branch that moves the policy to v3 resolves the merge base's v2 values. The
+`--closure` delegation runs before any v3 code.
+
 ## Resolution
 
 Resolve rigor and strategy in this order:
