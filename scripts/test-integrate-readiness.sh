@@ -1193,8 +1193,10 @@ build_solo_record() {
             role=challenger finder=codex-adversarial
             [ "$stage" = review ] && role=reviewer finder=codex-verification
             binding=()
-            [ "$stage" != review ] || mapfile -t binding < <(bound challenge)
-            w transition --stage "$stage" --exit green "${binding[@]}"
+            if [ "$stage" = review ]; then
+                while IFS= read -r line; do binding+=("$line"); done < <(bound challenge)
+            fi
+            w transition --stage "$stage" --exit green ${binding[@]+"${binding[@]}"}
             now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
             jq -n --arg role "$role" --arg stage "$stage" --arg finder "$finder" --arg head "$head_sha" \
                 --arg now "$now" --arg run "$run" '
@@ -1210,7 +1212,8 @@ build_solo_record() {
                 '{schema:2, run_id:$run, stage:$stage, round:1, reviewed_head:$head, adjudications:[]}' >adj.json || exit 1
             w adjudicate --file adj.json
         done
-        mapfile -t binding < <(bound review)
+        binding=()
+        while IFS= read -r line; do binding+=("$line"); done < <(bound review)
         w transition --stage security --exit "converged: empty_round" "${binding[@]}"
         w transition --stage integration --exit clean
         w bind-pr --number 493 --url https://github.com/example/repo/pull/493
@@ -7256,7 +7259,7 @@ JS
             promote_bound=(--from-stage challenge --generation 1 --record-digest "sha256:$(node -e 'process.stdout.write(require("crypto").createHash("sha256").update(require("fs").readFileSync(process.argv[1])).digest("hex"))' "$PROMOTE_RECORD/run.json")")
         fi
         node "$real_writer" transition --slate s-promote --session alice --owner-token "$token" \
-            --run-id run-promote --stage "$stage" --exit fixture --at 2026-01-01T00:01:00Z "${promote_bound[@]}" >/dev/null
+            --run-id run-promote --stage "$stage" --exit fixture --at 2026-01-01T00:01:00Z ${promote_bound[@]+"${promote_bound[@]}"} >/dev/null
         if [ "$stage" = security ]; then rm "$PROMOTE_RECORD/branch.json" "$promote_pointer"; fi
         promote_bound=()
     done

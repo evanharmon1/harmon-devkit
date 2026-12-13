@@ -528,6 +528,8 @@ assert.deepEqual([verified.provenance_status, verified.fingerprint_status], ['ve
 publish('review', 1, 'reviewer', reviewFinder)
 write('receipt', '--pass', passFile('review-r2', envelope('reviewer', 'review', 2, reviewFinder, [])))
 v = adjudicateRound(slateArgs, record, 'review', 2, head, adjudication('review', 2, []))
+// Capture the binding of the record the converging verdict was computed from.
+const reviewVerdictBinding = bound(runJson, 'review', identity.generation)
 assert.equal(v.status, 20, JSON.stringify(v.json))
 publish('review', 2, 'reviewer', reviewFinder)
 assert.equal(read(runJson).evidence_comments.length, 3)
@@ -537,6 +539,13 @@ assert.equal(existsSync(join(record, 'history.json')), false)
 pass('review continues on a P2-only round (its provenance and fingerprint verified against the ledger) and converges on the empty round 2; every round carries its marker; the review ledger is its own history.review.json and leaves history.challenge.json untouched')
 
 write('intervention', '--kind', 'asked', '--note', 'maintainer confirmed deferring the P2 to integration')
+// The evidence registration and intervention moved run.json after the verdict
+// was computed, so an advance bound to that read is stale (harmon-devkit#958):
+// it refuses without writing, and the re-read binding advances.
+const beforeStaleAdvance = readFileSync(runJson)
+refused(slateArgs, ['transition', '--stage', 'security', '--exit', 'converged: empty_round after review round 2/' + policy.rounds.review,
+  '--at', now(), ...reviewVerdictBinding], /changed since the advance was computed/)
+assert.deepEqual(readFileSync(runJson), beforeStaleAdvance, 'a stale bound advance rewrote run.json')
 write('transition', '--stage', 'security', '--exit', 'converged: empty_round after review round 2/' + policy.rounds.review,
   ...bound(runJson, 'review', identity.generation))
 write('transition', '--stage', 'integration', '--exit', 'task security SECURITY-EXIT=0; draft PR opened')

@@ -213,7 +213,7 @@ bind_advance() {
 # active pointer is not this run's, is bound to its activated fixture-RUN
 # branch for this one call only; its branch.json is restored byte for byte.
 advance_bound() {
-    local run_id="$1" from="$2" dir="$state/runs/$1" saved="" rc=0 binding pointer
+    local run_id="$1" from="$2" dir="$state/runs/$1" saved="" rc=0 binding line pointer
     shift 2
     if [ -f "$dir/branch.json" ]; then
         saved="$tmp/branch-binding.$run_id"
@@ -221,7 +221,8 @@ advance_bound() {
         pointer="$("$monitor" active-path --branch "$(jq -r .branch "$dir/branch.json")" --repo-root "$repo")"
         jq -e --arg run "$run_id" '.run_id == $run' "$pointer" >/dev/null 2>&1 || rm "$dir/branch.json"
     fi
-    mapfile -t binding < <(bind_advance "$run_id" "$from")
+    binding=()
+    while IFS= read -r line; do binding+=("$line"); done < <(bind_advance "$run_id" "$from")
     "$@" "${binding[@]}" || rc=$?
     if [ -n "$saved" ]; then mv "$saved" "$dir/branch.json"; else rm -f "$dir/branch.json"; fi
     return "$rc"
@@ -1156,7 +1157,7 @@ rf() { (cd "$repo" && node "$writer" transition --slate s13 --session alice --ow
 for step in "claim:k" "implement:claimed" "verify:implemented" "challenge:verified" "security:converged" "integration:secure"; do
     bound=()
     [ "${step%%:*}" != security ] || bound=(advance_bound run-f challenge)
-    "${bound[@]}" rf --stage "${step%%:*}" --exit "${step#*:}" --at 2026-01-01T00:06:00Z >/dev/null
+    ${bound[@]+"${bound[@]}"} rf --stage "${step%%:*}" --exit "${step#*:}" --at 2026-01-01T00:06:00Z >/dev/null
 done
 fix_head=cccccccccccccccccccccccccccccccccccccccc
 expect_refused "remediation outside an integration re-entry" "only on a transition that re-enters integration" \
@@ -1186,7 +1187,7 @@ rri() { (cd "$repo" && RUN_RECORD_OWNER_TOKEN="$(token_for s-integrator)" node "
 for step in "claim:k" "implement:claimed" "verify:implemented" "challenge:verified" "security:converged" "integration:secure"; do
     bound=()
     [ "${step%%:*}" != security ] || bound=(advance_bound run-integrator challenge)
-    "${bound[@]}" ri --stage "${step%%:*}" --exit "${step#*:}" --at 2026-01-01T00:06:00Z >/dev/null
+    ${bound[@]+"${bound[@]}"} ri --stage "${step%%:*}" --exit "${step#*:}" --at 2026-01-01T00:06:00Z >/dev/null
 done
 integration_branch="fixture-run-integrator"
 integration_base="$(git -C "$repo" rev-parse HEAD)"
@@ -1269,7 +1270,7 @@ collector() { (cd "$repo" && RUN_RECORD_OWNER_TOKEN="$(token_for s-collector)" n
 for step in "claim:k" "implement:claimed" "verify:implemented" "challenge:verified" "security:converged" "integration:secure"; do
     bound=()
     [ "${step%%:*}" != security ] || bound=(advance_bound run-collector challenge)
-    "${bound[@]}" collector transition --stage "${step%%:*}" --exit "${step#*:}" --at 2026-01-01T00:06:00Z >/dev/null
+    ${bound[@]+"${bound[@]}"} collector transition --stage "${step%%:*}" --exit "${step#*:}" --at 2026-01-01T00:06:00Z >/dev/null
 done
 collector_dir="$state/runs/run-collector"
 git -C "$repo" branch fixture-run-collector "$integration_head"
@@ -1565,7 +1566,7 @@ pre_write() {
 for step in "claim:k" "implement:claimed" "verify:implemented" "challenge:verified" "security:converged" "integration:secure"; do
     bound=()
     [ "${step%%:*}" != security ] || bound=(advance_bound run-pre-cycle challenge)
-    "${bound[@]}" pre_write transition --stage "${step%%:*}" --exit "${step#*:}" --at 2026-10-01T00:00:00Z >/dev/null
+    ${bound[@]+"${bound[@]}"} pre_write transition --stage "${step%%:*}" --exit "${step#*:}" --at 2026-10-01T00:00:00Z >/dev/null
 done
 pre_write bind-pr --number 493 --url https://github.com/example/repo/pull/493 --at 2026-10-01T00:00:30Z >/dev/null
 pre_cycle_args=(
@@ -1830,7 +1831,7 @@ pre_batch_write() {
 for step in "claim:k" "implement:claimed" "verify:implemented" "challenge:verified" "security:converged" "integration:secure"; do
     bound=()
     [ "${step%%:*}" != security ] || bound=(advance_bound run-pre-cycle-batch challenge)
-    "${bound[@]}" pre_batch_write transition --stage "${step%%:*}" --exit "${step#*:}" --at 2026-10-01T00:00:00Z >/dev/null
+    ${bound[@]+"${bound[@]}"} pre_batch_write transition --stage "${step%%:*}" --exit "${step#*:}" --at 2026-10-01T00:00:00Z >/dev/null
 done
 pre_batch_write bind-pr --number 493 --url https://github.com/example/repo/pull/493 --at 2026-10-01T00:00:30Z >/dev/null
 pre_batch_write transition --stage implement --exit remediating --at 2026-10-01T00:00:40Z >/dev/null
@@ -2200,7 +2201,7 @@ rem_write() {
 for step in "claim:k" "implement:claimed" "verify:implemented" "challenge:verified" "security:converged" "integration:secure"; do
     bound=()
     [ "${step%%:*}" != security ] || bound=(advance_bound run-remediation challenge)
-    "${bound[@]}" rem_write transition --stage "${step%%:*}" --exit "${step#*:}" --at 2026-10-01T00:05:00Z >/dev/null
+    ${bound[@]+"${bound[@]}"} rem_write transition --stage "${step%%:*}" --exit "${step#*:}" --at 2026-10-01T00:05:00Z >/dev/null
 done
 rem_transition() { rem_write transition --stage implement --exit remediating --at 2026-10-01T00:40:00Z "$@"; }
 cp "$rem_dir/run.json" "$tmp/rem-unbound.json"
@@ -2897,7 +2898,7 @@ quota_write() {
 for step in "claim:k" "implement:claimed" "verify:implemented" "challenge:verified" "security:converged" "integration:secure"; do
     bound=()
     [ "${step%%:*}" != security ] || bound=(advance_bound run-quota-remediation challenge)
-    "${bound[@]}" quota_write transition --stage "${step%%:*}" --exit "${step#*:}" --at 2026-10-01T00:05:00Z >/dev/null
+    ${bound[@]+"${bound[@]}"} quota_write transition --stage "${step%%:*}" --exit "${step#*:}" --at 2026-10-01T00:05:00Z >/dev/null
 done
 quota_write bind-pr --number 493 --url https://github.com/example/repo/pull/493 --at 2026-10-01T00:05:30Z >/dev/null
 quota_transition() { quota_write transition --stage implement --exit remediating --at 2026-10-01T00:40:00Z "$@"; }
@@ -3002,7 +3003,7 @@ requested_transition() { (cd "$repo" && RUN_RECORD_OWNER_TOKEN="$(token_for s-re
 for transition in 'claim:kicked' 'implement:claimed' 'verify:implemented' 'challenge:verified' 'security:converged' 'integration:secure'; do
     bound=()
     [ "${transition%%:*}" != security ] || bound=(advance_bound run-requested-reviewer challenge)
-    "${bound[@]}" requested_transition --stage "${transition%%:*}" --exit "${transition#*:}" --at 2026-10-01T00:05:00Z >/dev/null
+    ${bound[@]+"${bound[@]}"} requested_transition --stage "${transition%%:*}" --exit "${transition#*:}" --at 2026-10-01T00:05:00Z >/dev/null
 done
 (cd "$repo" && RUN_RECORD_OWNER_TOKEN="$(token_for s-requested-reviewer)" node "$capture_writer" bind-pr \
     --slate s-requested-reviewer --session alice --run-id run-requested-reviewer --number 493 \
@@ -3284,7 +3285,7 @@ custom_writer() {
 for transition in 'claim:kicked' 'implement:claimed' 'verify:implemented' 'challenge:verified' 'security:converged' 'integration:secure'; do
     bound=()
     [ "${transition%%:*}" != security ] || bound=(advance_bound run-custom-settlement challenge)
-    "${bound[@]}" custom_writer transition --stage "${transition%%:*}" --exit "${transition#*:}" --at 2026-10-01T00:05:00Z >/dev/null
+    ${bound[@]+"${bound[@]}"} custom_writer transition --stage "${transition%%:*}" --exit "${transition#*:}" --at 2026-10-01T00:05:00Z >/dev/null
 done
 custom_writer bind-pr --number 493 --url https://github.com/example/repo/pull/493 --at 2026-10-01T00:06:00Z >/dev/null
 custom_record="$state/runs/run-custom-settlement/run.json"
@@ -3362,7 +3363,7 @@ codex_settlement_writer() {
 for transition in 'claim:kicked' 'implement:claimed' 'verify:implemented' 'challenge:verified' 'security:converged' 'integration:secure'; do
     bound=()
     [ "${transition%%:*}" != security ] || bound=(advance_bound run-codex-settlement challenge)
-    "${bound[@]}" codex_settlement_writer transition --stage "${transition%%:*}" --exit "${transition#*:}" --at 2026-10-01T00:05:00Z >/dev/null
+    ${bound[@]+"${bound[@]}"} codex_settlement_writer transition --stage "${transition%%:*}" --exit "${transition#*:}" --at 2026-10-01T00:05:00Z >/dev/null
 done
 codex_settlement_writer bind-pr --number 493 --url https://github.com/example/repo/pull/493 --at 2026-10-01T00:06:00Z >/dev/null
 codex_settlement_record="$state/runs/run-codex-settlement/run.json"
@@ -3906,7 +3907,7 @@ rrif() { (cd "$repo" && RUN_RECORD_OWNER_TOKEN="$(token_for s-integrator-failed)
 for step in "claim:k" "implement:claimed" "verify:implemented" "challenge:verified" "security:converged" "integration:secure"; do
     bound=()
     [ "${step%%:*}" != security ] || bound=(advance_bound run-integrator-after-ci-failure challenge)
-    "${bound[@]}" rif --stage "${step%%:*}" --exit "${step#*:}" --at 2026-01-01T00:06:00Z >/dev/null
+    ${bound[@]+"${bound[@]}"} rif --stage "${step%%:*}" --exit "${step#*:}" --at 2026-01-01T00:06:00Z >/dev/null
 done
 after_ci_branch="fixture-run-integrator-after-ci-failure"
 git -C "$repo" branch "$after_ci_branch" HEAD
@@ -3947,7 +3948,7 @@ rrio() { (cd "$repo" && RUN_RECORD_OWNER_TOKEN="$(token_for s-integrator-optiona
 for step in "claim:k" "implement:claimed" "verify:implemented" "challenge:verified" "security:converged" "integration:secure"; do
     bound=()
     [ "${step%%:*}" != security ] || bound=(advance_bound run-integrator-optional-codex challenge)
-    "${bound[@]}" rio --stage "${step%%:*}" --exit "${step#*:}" --at 2026-01-01T00:06:00Z >/dev/null
+    ${bound[@]+"${bound[@]}"} rio --stage "${step%%:*}" --exit "${step#*:}" --at 2026-01-01T00:06:00Z >/dev/null
 done
 optional_branch="fixture-run-integrator-optional-codex"
 git -C "$repo" branch "$optional_branch" HEAD
@@ -3995,7 +3996,7 @@ for requirement in configured selected; do
     for step in "claim:k" "implement:claimed" "verify:implemented" "challenge:verified" "security:converged" "integration:secure"; do
         cap_bound=()
         [ "${step%%:*}" != security ] || cap_bound=(advance_bound "$cap_run" challenge)
-        "${cap_bound[@]}" cap_transition --stage "${step%%:*}" --exit "${step#*:}" --at 2026-01-01T00:06:00Z >/dev/null
+        ${cap_bound[@]+"${cap_bound[@]}"} cap_transition --stage "${step%%:*}" --exit "${step#*:}" --at 2026-01-01T00:06:00Z >/dev/null
     done
     cap_branch="fixture-$cap_run"
     git -C "$repo" branch "$cap_branch" HEAD
@@ -4033,7 +4034,7 @@ rris() { (cd "$repo" && RUN_RECORD_OWNER_TOKEN="$(token_for s-input-snapshot)" n
 for step in "claim:k" "implement:claimed" "verify:implemented" "challenge:verified" "security:converged" "integration:secure"; do
     bound=()
     [ "${step%%:*}" != security ] || bound=(advance_bound run-input-snapshot challenge)
-    "${bound[@]}" ris --stage "${step%%:*}" --exit "${step#*:}" --at 2026-01-01T00:06:00Z >/dev/null
+    ${bound[@]+"${bound[@]}"} ris --stage "${step%%:*}" --exit "${step#*:}" --at 2026-01-01T00:06:00Z >/dev/null
 done
 snapshot_branch="fixture-run-input-snapshot"
 git -C "$repo" branch "$snapshot_branch" HEAD

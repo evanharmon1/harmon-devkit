@@ -737,7 +737,7 @@ STUB
             binding=()
             [ "$transition" != security ] || binding=(--from-stage challenge --generation 1 --record-digest
                 "sha256:$(node -e 'process.stdout.write(require("crypto").createHash("sha256").update(require("fs").readFileSync(process.argv[1])).digest("hex"))' "$record_dir/run.json")")
-            record_write transition --stage "$transition" --exit fixture --at 2026-10-01T00:00:00Z "${binding[@]}" >/dev/null
+            record_write transition --stage "$transition" --exit fixture --at 2026-10-01T00:00:00Z ${binding[@]+"${binding[@]}"} >/dev/null
         done
         record_write bind-pr --number 7 --url https://github.com/o/r/pull/7 --at 2026-10-01T00:00:00Z >/dev/null
         jq -cn --arg head "$head_sha" --arg surface "$surface" '
