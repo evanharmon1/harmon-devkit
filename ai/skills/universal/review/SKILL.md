@@ -840,8 +840,11 @@ renaming any candidate if one fails:
 
 Any write since that read moves the digest, so a concurrent advance or an
 upward override recorded after the verdict is never overwritten. That includes
-this orchestrator's own evidence registration: re-read the record, recompute
-the exit and advance from the new digest. The writer adopts an already-applied
+this orchestrator's own evidence registration. After a digest refusal, re-read
+the record first. If it records an upward override, honor it as the rule at the
+top of this section requires: dispatch the extra pass instead of advancing over
+it. Only when no upward override is recorded, recompute the exit and advance
+from that verdict and the new digest. The writer adopts an already-applied
 transition only when it is this exact advance: same `<next>`, `--exit` and
 `--at`, and undoing it reproduces the bound bytes. So retry with the same
 captured timestamp. A duplicate advance with any other exit or timestamp is

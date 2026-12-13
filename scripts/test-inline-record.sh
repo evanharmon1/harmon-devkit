@@ -541,13 +541,18 @@ pass('review continues on a P2-only round (its provenance and fingerprint verifi
 write('intervention', '--kind', 'asked', '--note', 'maintainer confirmed deferring the P2 to integration')
 // The evidence registration and intervention moved run.json after the verdict
 // was computed, so an advance bound to that read is stale (harmon-devkit#958):
-// it refuses without writing, and the re-read binding advances.
+// it refuses without writing. As the recipe prescribes, re-read the record,
+// recompute the exit, and advance from that verdict and its digest.
 const beforeStaleAdvance = readFileSync(runJson)
 refused(slateArgs, ['transition', '--stage', 'security', '--exit', 'converged: empty_round after review round 2/' + policy.rounds.review,
   '--at', now(), ...reviewVerdictBinding], /changed since the advance was computed/)
 assert.deepEqual(readFileSync(runJson), beforeStaleAdvance, 'a stale bound advance rewrote run.json')
-write('transition', '--stage', 'security', '--exit', 'converged: empty_round after review round 2/' + policy.rounds.review,
-  ...bound(runJson, 'review', identity.generation))
+const recomputedBinding = bound(runJson, 'review', identity.generation)
+const recomputed = exitFor(slateArgs, record, 'review', head, false)
+assert.equal(recomputed.json?.action, 'advance', JSON.stringify(recomputed.json) + recomputed.stderr)
+assert.notDeepEqual(recomputedBinding, reviewVerdictBinding, 'the re-read record must carry a new digest')
+write('transition', '--stage', 'security', '--exit', `${recomputed.json.outcome}: ${recomputed.json.reason} after review round 2/${policy.rounds.review}`,
+  ...recomputedBinding)
 write('transition', '--stage', 'integration', '--exit', 'task security SECURITY-EXIT=0; draft PR opened')
 write('bind-pr', '--number', String(PR), '--url', `https://github.com/example/repo/pull/${PR}`)
 sh('node', [join(support, 'validate-result-schemas.mjs'), 'run', runJson, '--receipts', runJson,
