@@ -1455,12 +1455,16 @@ assert.equal(absent.policy_schema_version, undefined, "an absent merge base gove
 assert.throws(() => resolvePolicy(copy(v3, (d) => { delete d.orchestration; }), { ...V3, mergeBasePolicyAbsent: true }), /\[orchestration\]/);
 assert.throws(() => resolvePolicy(copy(v3), { ...V3, mergeBasePolicyAbsent: true, lanes: 4 }), /--lanes select schema v3/);
 console.log("  ✓ an added v3 policy is validated and governed by the built-in fallback");
-// Each shape's options go to the document of that shape: the candidate is
-// validated with its own, the governing base receives them all.
+// A candidate of the other shape is validated with no operator selections;
+// the governing base receives them all.
 const v2WithRun = copy(v2, (d) => { d.run = { "standardize-repo": { rigor: "standard", breadth: "standard", strategy: "plan" } }; });
 const runOverV3Candidate = resolvePolicy(copy(v3), { ...V3, mergeBaseDoc: v2WithRun, run: "standardize-repo" });
 assert.deepEqual([runOverV3Candidate.source, runOverV3Candidate.run?.name], ["merge-base", "standardize-repo"]);
 console.log("  ✓ --run reaches a v2 base while the v3 candidate is validated without it");
+const v2WithFleetBreadth = copy(v2, (d) => { d.breadth.fleet = structuredClone(d.breadth.standard); });
+const breadthOverV3Candidate = resolvePolicy(copy(v3), { ...V3, mergeBaseDoc: v2WithFleetBreadth, breadth: "fleet" });
+assert.deepEqual([breadthOverV3Candidate.source, breadthOverV3Candidate.breadth.policy], ["merge-base", "fleet"]);
+console.log("  ✓ --breadth naming a table only the v2 base has resolves from the base, not the v3 candidate");
 const profileOverV2Candidate = resolvePolicy(copy(v2), { ...V3, mergeBaseDoc: copy(v3), profile: "fleet", lanes: 4 });
 assert.deepEqual([profileOverV2Candidate.source, profileOverV2Candidate.orchestration.profile.value, profileOverV2Candidate.orchestration.lanes.value],
   ["merge-base", "fleet", 4]);
@@ -1533,8 +1537,9 @@ v3_cli "--closure refuses --profile for a reader that predates it" 1 'predates -
 v3_cli "--closure refuses --max-in-flight= for a reader that predates it" 1 'predates --profile/--lanes/--max-in-flight' err \
     --closure "$scratch/anyclosure" --policy "$v3_base" --max-in-flight=9 --json
 mkdir -p "$scratch/v3closure"
-printf '%s\n' '// devflow-schema-v3-scopes-v1' 'process.stdout.write("V3-CLOSURE-RAN\n");' >"$scratch/v3closure/devflow-policy.mjs"
-v3_cli "--closure passes the v3 options to a capable reader" 0 'V3-CLOSURE-RAN' out \
+printf '%s\n' '// devflow-schema-v3-scopes-v1' 'process.stdout.write(`V3-CLOSURE-RAN ${process.argv.slice(2).join(" ")}\n`);' \
+    >"$scratch/v3closure/devflow-policy.mjs"
+v3_cli "--closure passes the v3 options to a capable reader" 0 '--profile fleet --lanes 4' out \
     --closure "$scratch/v3closure" --policy "$v3_base" --profile fleet --lanes 4 --json
 # Stage entry points that import the reader without opting in refuse a v3
 # file with the v2 reader's message, never a TypeError.

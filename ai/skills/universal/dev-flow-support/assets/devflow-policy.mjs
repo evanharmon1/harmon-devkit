@@ -2854,7 +2854,8 @@ function resolveGoverningPolicy(doc, opts) {
     // instead of the usual invalid-policy exit. (harmon-init's reader
     // validates the whole catalog instead; harmon-init#1484 tracks the
     // convergence.)
-    validateBranchPolicy(doc, candidateOptions(doc, opts));
+    // The built-in fallback governs, and it is v2-shaped.
+    validateBranchPolicy(doc, candidateOptions(doc, null, opts));
     refuseV3Options(opts);
     return resolveAbsentPolicy(opts);
   }
@@ -2887,7 +2888,7 @@ function resolveGoverningPolicy(doc, opts) {
   // decoder exists for) skipped it entirely. A v3 branch is held to the same
   // rule under its own shape (harmon-devkit#2261): validated by resolveV3,
   // governed by whatever the merge base is.
-  validateBranchPolicy(doc, candidateOptions(doc, opts));
+  validateBranchPolicy(doc, candidateOptions(doc, opts.mergeBaseDoc, opts));
 
   return resolveMergeBase(opts);
 }
@@ -2910,16 +2911,17 @@ function acceptsV3(doc, opts) {
   return isV3Policy(doc) && opts.acceptSchemaV3 === true;
 }
 
-// The options a candidate is validated with when it does not govern: its own
-// shape's, never the other shape's. A v2-only `--run` belongs to a v2 merge base
-// and the v3-only options to a v3 one, so a v3 candidate over a v2 base (or the
-// reverse) is checked on its own terms while the governing base gets them all.
-const V2_ONLY_OPTIONS = ["run"];
-const V3_ONLY_OPTIONS = ["profile", "lanes", "maxInFlight"];
-function candidateOptions(doc, opts) {
-  const own = { ...opts };
-  for (const key of isV3Policy(doc) ? V2_ONLY_OPTIONS : V3_ONLY_OPTIONS) delete own[key];
-  return own;
+// The options a candidate that does not govern is validated with. Operator
+// selections name tables in the GOVERNING document: a candidate of the same
+// shape is validated under them, exactly as before, but a candidate of the
+// other shape is validated with none of them, because nothing guarantees it
+// has the tables they name. The governing base always receives them all.
+const SELECTION_OPTIONS = ["rigor", "rigorSource", "strategy", "strategySource", "breadth", "run", "profile", "lanes", "maxInFlight"];
+function candidateOptions(doc, governingDoc, opts) {
+  if (isV3Policy(doc) === isV3Policy(governingDoc)) return opts;
+  const unselected = { ...opts };
+  for (const key of SELECTION_OPTIONS) delete unselected[key];
+  return unselected;
 }
 
 function resolveMergeBase(opts) {
