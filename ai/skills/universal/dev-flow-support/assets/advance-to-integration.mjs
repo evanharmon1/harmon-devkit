@@ -159,6 +159,10 @@ async function main(o, bind) {
     if (projection.stage !== stage || rejected.length) stop(EXIT.blocked, `exit engine evidence rejected: ${rejected.map((d) => d.reason).join('; ') || 'stage mismatch'}`)
     return projection
   }
+  // Bind the advance to the exact run.json the verdict is computed from
+  // (harmon-devkit#958): any record write after this read, such as an upward
+  // override, refuses the transition instead of being overwritten.
+  const recordDigest = `sha256:${createHash('sha256').update(readFileSync(join(directory, 'run.json'))).digest('hex')}`
   const verdict = compute()
   const verification = compute('--verification-only')
   // The stage was chosen from the retained policy.json rounds; the verdict ran
@@ -168,7 +172,10 @@ async function main(o, bind) {
   if (verdict.action !== 'advance') stop(EXIT.judgment, `${stage} verdict is ${verdict.outcome}/${verdict.reason} (action ${verdict.action}), not advance`)
   const last = (verification.rounds ?? []).at(-1)
   if (last && last.reviewed_head !== head) stop(EXIT.judgment, `${stage} round ${last.round} reviewed ${last.reviewed_head}, but the branch head is ${head}`)
-  if (active !== 'security') writer('transition', '--stage', 'security', '--exit', `${verdict.outcome}: ${verdict.reason}${last ? `, round ${last.round}` : ''} at ${head}`)
+  if (active !== 'security') {
+    writer('transition', '--stage', 'security', '--exit', `${verdict.outcome}: ${verdict.reason}${last ? `, round ${last.round}` : ''} at ${head}`,
+      '--from-stage', active, '--record-digest', recordDigest, '--generation', String(pointer.generation))
+  }
 
   // 4. The configured pre-PR gate on exactly this head. Only exit 0 passes.
   const target = policy.gates?.pre_pr

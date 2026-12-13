@@ -31,6 +31,7 @@ import assert from 'node:assert/strict'
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { cpSync, chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
+import { createHash } from 'node:crypto'
 
 const [assets, temporary] = process.argv.slice(2)
 // Imported CLI guards expect argv[1] to name a real path, unlike stdin's '-'.
@@ -110,6 +111,18 @@ function git(repo, ...args) {
 }
 function upstreamMerge(repo, branch) {
   try { return git(repo, 'config', '--get', `branch.${branch}.merge`) } catch { return '' }
+}
+// The stage-advance binding (harmon-devkit#958) for a fixture walk's
+// transition out of an open confidence stage: the run.json digest and the
+// generation of the run branch's active pointer.
+const ADVANCE_FROM = { review: 'challenge', security: 'review' }
+function advanceBinding(repo, runId, from) {
+  if (from === undefined) return []
+  const runs = join(git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir'), 'dev-flow-v2', 'runs', runId)
+  const { branch } = JSON.parse(readFileSync(join(runs, 'branch.json'), 'utf8'))
+  const pointer = JSON.parse(readFileSync(join(runs, '..', '..', 'active', `${createHash('sha256').update(branch, 'utf8').digest('hex')}.json`), 'utf8'))
+  return ['--from-stage', from, '--record-digest', `sha256:${createHash('sha256').update(readFileSync(join(runs, 'run.json'))).digest('hex')}`,
+    '--generation', String(pointer.generation)]
 }
 function node(repo, file, args) {
   return execFileSync(process.execPath, [file, ...args], { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
@@ -919,7 +932,7 @@ for (const outcome of ['ready-for-review', 'capped', 'escalated', 'abandoned']) 
   if (outcome === 'ready-for-review') {
     for (const stage of ['claim', 'implement', 'verify', 'challenge', 'review', 'security', 'integration']) {
       node(f.repo, writer, ['transition', '--slate', 's', '--session', 'owner', '--owner-token', f.token,
-        '--run-id', 'run-one', '--stage', stage, ...(stage === 'claim' ? [] : ['--exit', 'fixture gate passed']), '--at', at])
+        '--run-id', 'run-one', '--stage', stage, ...(stage === 'claim' ? [] : ['--exit', 'fixture gate passed']), '--at', at, ...advanceBinding(f.repo, 'run-one', ADVANCE_FROM[stage])])
     }
     node(f.repo, writer, ['bind-pr', '--slate', 's', '--session', 'owner', '--owner-token', f.token,
       '--run-id', 'run-one', '--number', '101', '--url', 'https://example.test/pull/101', '--at', at])
@@ -1072,7 +1085,7 @@ for (const binding of ['issue', 'queue', 'run']) {
   } else {
     for (const stage of ['claim', 'implement', 'verify', 'challenge', 'review', 'security', 'integration']) {
       node(f.repo, writer, ['transition', '--slate', 's', '--session', 'owner', '--owner-token', f.token,
-        '--run-id', 'run-one', '--stage', stage, ...(stage === 'claim' ? [] : ['--exit', 'fixture gate passed']), '--at', at])
+        '--run-id', 'run-one', '--stage', stage, ...(stage === 'claim' ? [] : ['--exit', 'fixture gate passed']), '--at', at, ...advanceBinding(f.repo, 'run-one', ADVANCE_FROM[stage])])
     }
     node(f.repo, writer, ['bind-pr', '--slate', 's', '--session', 'owner', '--owner-token', f.token,
       '--run-id', 'run-one', '--number', '101', '--url', 'https://example.test/pull/101', '--at', at])
@@ -1093,7 +1106,7 @@ addSecond(remediating)
 git(remediating.repo, 'worktree', 'add', '-q', join(temporary, 'remediation-lane-one'), 'lane-one')
 for (const stage of ['claim', 'implement', 'verify', 'challenge', 'review', 'security', 'integration']) {
   node(remediating.repo, writer, ['transition', '--slate', 's', '--session', 'owner', '--owner-token', remediating.token,
-    '--run-id', 'run-one', '--stage', stage, ...(stage === 'claim' ? [] : ['--exit', 'fixture gate passed']), '--at', at])
+    '--run-id', 'run-one', '--stage', stage, ...(stage === 'claim' ? [] : ['--exit', 'fixture gate passed']), '--at', at, ...advanceBinding(remediating.repo, 'run-one', ADVANCE_FROM[stage])])
 }
 // Remediation requires its original PR even when no reviewer was reserved.
 node(remediating.repo, writer, ['bind-pr', '--slate', 's', '--session', 'owner', '--owner-token', remediating.token,
@@ -1109,7 +1122,7 @@ node(handedOff.repo, command, handedOff.args())
 addSecond(handedOff)
 for (const stage of ['claim', 'implement', 'verify', 'challenge', 'review', 'security', 'integration']) {
   node(handedOff.repo, writer, ['transition', '--slate', 's', '--session', 'owner', '--owner-token', handedOff.token,
-    '--run-id', 'run-one', '--stage', stage, ...(stage === 'claim' ? [] : ['--exit', 'fixture gate passed']), '--at', at])
+    '--run-id', 'run-one', '--stage', stage, ...(stage === 'claim' ? [] : ['--exit', 'fixture gate passed']), '--at', at, ...advanceBinding(handedOff.repo, 'run-one', ADVANCE_FROM[stage])])
 }
 live(handedOff, { 'https://example.test/issues/1': { state: 'OPEN', labels: [{ name: 'claim:gpt' }] } })
 refusal(handedOff, /max_parallel_agents 1/, command, handedOff.args('l2'))
@@ -1125,7 +1138,7 @@ addSecond(equal)
 live(equal, { 'https://github.com/owner/repo/issues/1': { state: 'OPEN', labels: [] } })
 for (const stage of ['claim', 'implement', 'verify', 'challenge', 'review', 'security', 'integration']) {
   node(equal.repo, writer, ['transition', '--slate', 's', '--session', 'owner', '--owner-token', equal.token,
-    '--run-id', 'run-one', '--stage', stage, ...(stage === 'claim' ? [] : ['--exit', 'fixture gate passed']), '--at', at])
+    '--run-id', 'run-one', '--stage', stage, ...(stage === 'claim' ? [] : ['--exit', 'fixture gate passed']), '--at', at, ...advanceBinding(equal.repo, 'run-one', ADVANCE_FROM[stage])])
 }
 process.env.PROVISION_RELEASE_UNCLAIMED = '1'
 const equalGateFile = join(equal.repo, 'handoff-gate.json')
@@ -1760,7 +1773,7 @@ function reactivatedLane(name) {
   commitAll(tree, 'lane change')
   const owner = ['--slate', 's', '--session', 'owner', '--owner-token', f.token]
   for (const stage of ['claim', 'implement', 'verify', 'challenge', 'review', 'security', 'integration']) {
-    node(f.repo, writer, ['transition', ...owner, '--run-id', 'run-one', '--stage', stage, ...(stage === 'claim' ? [] : ['--exit', 'fixture gate passed']), '--at', at])
+    node(f.repo, writer, ['transition', ...owner, '--run-id', 'run-one', '--stage', stage, ...(stage === 'claim' ? [] : ['--exit', 'fixture gate passed']), '--at', at, ...advanceBinding(f.repo, 'run-one', ADVANCE_FROM[stage])])
   }
   node(f.repo, writer, ['bind-pr', ...owner, '--run-id', 'run-one', '--number', '101', '--url', 'https://example.test/pull/101', '--at', at])
   node(f.repo, plansRevise, ['bind-pr', ...owner, '--issue', '1', '--pr', '101', '--reason', 'fixture draft', '--at', at])
