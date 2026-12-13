@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // devflow-run-profiles-v1
+// devflow-schema-v3-scopes-v1
 // dev-flow-capability: merge-base-absent-v1
 // (The marker trusted callers select a governing copy by — dev-flow-support
 // SKILL.md, step 0, "First adoption". Keep the line exact.)
@@ -1845,7 +1846,7 @@ function checkV3Keys(table, allowed, kind, errorPath) {
 }
 
 function checkOrchestrationValue(key, value, errorPath, tierOrder) {
-  const positive = Number.isInteger(value) && value >= 1;
+  const positive = Number.isSafeInteger(value) && value >= 1;
   const ok = key === "tier" ? typeof value === "string" && tierOrder.includes(value)
     : key === "lanes" ? value === "auto" || positive
       : positive;
@@ -1925,7 +1926,7 @@ export function resolveV3(doc, opts = {}) {
   // An operator lane count is this orchestration's ceiling too: eight lanes
   // under max_lanes = 5 means eight (the spec's "an operator sets the lane
   // count" scenario), so the ceiling rises with it, reported as an override.
-  if (Number.isInteger(opts.lanes) && opts.lanes > orchestration.max_lanes.value) {
+  if (Number.isSafeInteger(opts.lanes) && opts.lanes > orchestration.max_lanes.value) {
     orchestration.max_lanes = v3Entry(opts.lanes, "operator", orchestration.max_lanes);
   }
 
@@ -1938,6 +1939,10 @@ export function resolveV3(doc, opts = {}) {
       throw new PolicyError(`${axis}Source must be "operator" or "label", got ${JSON.stringify(source)}`);
     }
     if (value === undefined && source !== undefined) throw new PolicyError(`${axis}Source was given without a ${axis} selection`);
+    // An explicitly empty selection is refused, never read as "no selection".
+    if (value !== undefined && (typeof value !== "string" || value.length === 0)) {
+      throw new PolicyError(`${axis} selection must be a non-empty name, got ${JSON.stringify(value)}`);
+    }
     const fromProfile = profile !== null && Object.hasOwn(profile, axis) ? { value: profile[axis], source: "profile" } : null;
     const lower = fromProfile ?? fallback;
     if (value === undefined) return v3Entry(lower.value, lower.source);
@@ -2849,7 +2854,7 @@ function resolveGoverningPolicy(doc, opts) {
     // instead of the usual invalid-policy exit. (harmon-init's reader
     // validates the whole catalog instead; harmon-init#1484 tracks the
     // convergence.)
-    validateBranchPolicy(doc, opts);
+    validateBranchPolicy(doc, candidateOptions(doc, opts));
     refuseV3Options(opts);
     return resolveAbsentPolicy(opts);
   }
@@ -2882,22 +2887,44 @@ function resolveGoverningPolicy(doc, opts) {
   // decoder exists for) skipped it entirely. A v3 branch is held to the same
   // rule under its own shape (harmon-devkit#2261): validated by resolveV3,
   // governed by whatever the merge base is.
-  validateBranchPolicy(doc, opts);
+  validateBranchPolicy(doc, candidateOptions(doc, opts));
 
   return resolveMergeBase(opts);
 }
 
 // The branch (or operating) policy resolved under its own shape: a v3 file by
-// resolveV3, anything else exactly as before — refused unless it is v2.
+// resolveV3 (only for a caller that opted in, see acceptsV3), anything else
+// exactly as before — refused unless it is v2.
 function validateBranchPolicy(doc, opts) {
-  if (isV3Policy(doc)) return resolveV3(doc, opts);
+  if (acceptsV3(doc, opts)) return resolveV3(doc, opts);
   requireOperatingV2(doc);
   return resolveV2WithSources(doc, opts);
 }
 
+// A v3 resolution is a different shape from the v2 projection every stage
+// entry point reads (dev-flow-exit.mjs, record-pass.sh, dispatch-preflight.mjs
+// …), so a library caller receives one only by asking with
+// `acceptSchemaV3: true`; the CLI asks. Any other caller keeps the v2 reader's
+// refusal of a v3 file, byte for byte, until #2268 moves them.
+function acceptsV3(doc, opts) {
+  return isV3Policy(doc) && opts.acceptSchemaV3 === true;
+}
+
+// The options a candidate is validated with when it does not govern: its own
+// shape's, never the other shape's. A v2-only `--run` belongs to a v2 merge base
+// and the v3-only options to a v3 one, so a v3 candidate over a v2 base (or the
+// reverse) is checked on its own terms while the governing base gets them all.
+const V2_ONLY_OPTIONS = ["run"];
+const V3_ONLY_OPTIONS = ["profile", "lanes", "maxInFlight"];
+function candidateOptions(doc, opts) {
+  const own = { ...opts };
+  for (const key of isV3Policy(doc) ? V2_ONLY_OPTIONS : V3_ONLY_OPTIONS) delete own[key];
+  return own;
+}
+
 function resolveMergeBase(opts) {
   // Checked first: detectShape reports a v3 file as `unknown`.
-  if (isV3Policy(opts.mergeBaseDoc)) {
+  if (acceptsV3(opts.mergeBaseDoc, opts)) {
     return { ...resolveV3(opts.mergeBaseDoc, opts), source: "merge-base" };
   }
   const mbDetection = detectShape(opts.mergeBaseDoc);
@@ -3364,7 +3391,19 @@ export function readBranchPolicy(policyPath) {
 
 // Report a v3 resolution (resolveV3). It always carries an indeterminate
 // entry, so it exits 3: resolved, never fully validated, until #2268.
-function cliReportV3(resolved, args) {
+function cliReportV3(resolved, args, { usesMergeBase, doc }) {
+  // The registry files a v2 resolution would read are read here too, so a
+  // supplied file that cannot be read exits 2 exactly as it does for v2,
+  // although v3 registry cross-validation does not exist yet.
+  const registryPaths = usesMergeBase ? [args["merge-base-registry"], doc !== null ? args.registry : undefined] : [args.registry];
+  for (const registryPath of registryPaths.filter(Boolean)) {
+    try {
+      JSON.parse(readFileSync(registryPath, "utf8"));
+    } catch (err) {
+      console.error(`devflow-policy: could not read/parse --registry: ${err.message}`);
+      return 2;
+    }
+  }
   const finderInputs = [
     ...(args.addFinders.length > 0 ? ["--add-finder"] : []),
     ...(args.selectFinders.length > 0 ? ["--select-finder"] : []),
@@ -3444,6 +3483,7 @@ function cliResolve(args) {
       profile: args.profile,
       lanes: args.lanes === undefined || args.lanes === "auto" ? args.lanes : Number(args.lanes),
       maxInFlight: args["max-in-flight"] === undefined ? undefined : Number(args["max-in-flight"]),
+      acceptSchemaV3: true,
       mergeBaseDoc,
       mergeBasePolicyAbsent,
       ...tierInputsFromArgs(args),
@@ -3456,7 +3496,9 @@ function cliResolve(args) {
     }
     throw err;
   }
-  if (resolved.policy_schema_version === V3_POLICY_SCHEMA_VERSION) return cliReportV3(resolved, args);
+  if (resolved.policy_schema_version === V3_POLICY_SCHEMA_VERSION) {
+    return cliReportV3(resolved, args, { usesMergeBase: mergeBaseDoc !== null || mergeBasePolicyAbsent, doc });
+  }
 
   // Runs even against a historical-decode result: its roles/stages are the
   // built-in defaults (empty families, empty finders), so cross-validation
@@ -3810,6 +3852,25 @@ function tryDelegateToClosure(argv) {
       return 1;
     }
   }
+  // The same hazard for the schema v3 orchestration options
+  // (harmon-devkit#2261): a reader written before them would drop --profile,
+  // --lanes or --max-in-flight, or reject them, and only the marker tells.
+  const wantsV3Options = passthrough.some((a) => V3_OPTIONS.some((flag) => a === `--${flag}` || a.startsWith(`--${flag}=`)));
+  if (wantsV3Options) {
+    let trustedSource = "";
+    try {
+      trustedSource = readFileSync(trustedScript, "utf8");
+    } catch (err) {
+      console.error(`devflow-policy: could not read the --closure reader to check its flag support: ${err.message}`);
+      return 1;
+    }
+    if (!trustedSource.includes("devflow-schema-v3-scopes-v1")) {
+      console.error(
+        `devflow-policy: the --closure reader (${trustedScript}) predates --profile/--lanes/--max-in-flight and would drop them — refusing`,
+      );
+      return 1;
+    }
+  }
   // The same hazard for the explicit absent merge-base policy: a reader
   // written before it (one that accepts any flag) would ignore
   // --merge-base-policy-absent and let the branch's own policy govern, the
@@ -3905,10 +3966,11 @@ function main() {
       if (args["task-targets"] === true || args["task-targets"] === "") {
         throw new PolicyError("option --task-targets requires a file path");
       }
-      if (args.lanes !== undefined && args.lanes !== "auto" && !/^[1-9][0-9]*$/.test(args.lanes)) {
+      const count = (value) => /^[1-9][0-9]*$/.test(value) && Number.isSafeInteger(Number(value));
+      if (args.lanes !== undefined && args.lanes !== "auto" && !count(args.lanes)) {
         throw new PolicyError('option --lanes must be "auto" or an integer >= 1');
       }
-      if (args["max-in-flight"] !== undefined && !/^[1-9][0-9]*$/.test(args["max-in-flight"])) {
+      if (args["max-in-flight"] !== undefined && !count(args["max-in-flight"])) {
         throw new PolicyError("option --max-in-flight must be an integer >= 1");
       }
     }

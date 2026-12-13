@@ -97,9 +97,19 @@ passed with a v3 file are reported as not applied. Per-run finder selection and
 overrides are refused for a v3 file.
 
 The merge-base rule below applies to v3 unchanged. A branch policy is validated
-under its own shape and the merge base governs, whichever shape each one is: a
-branch that moves the policy to v3 resolves the merge base's v2 values. The
-`--closure` delegation runs before any v3 code.
+under its own shape, with only that shape's options, and the merge base governs
+with all of them, whichever shape each one is. A branch that moves the policy to
+v3 resolves the merge base's v2 values, and `--run` reaches that v2 base. As for
+v2, the trusted caller launches the materialized merge-base reader itself;
+`--closure <dir>` is that hand-off, made before this reader resolves anything.
+`--profile`, `--lanes` and `--max-in-flight` cross into a `--closure` reader only
+when it carries their capability marker; an older reader is refused rather than
+left to drop them.
+
+The `orchestration`/`run` output comes only from the command line. A library
+caller of `resolvePolicy` receives it only with `acceptSchemaV3: true`. Every
+other caller, including the stage entry points that import the reader, keeps
+the v2 reader's refusal of a v3 file, unchanged, until #2268.
 
 ## Resolution
 

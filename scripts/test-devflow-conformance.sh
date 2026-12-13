@@ -1311,7 +1311,9 @@ const { readBranchPolicy, resolvePolicy, detectShape, V3_SOURCES } = await impor
 const v3 = readBranchPolicy(process.argv[3]);
 const v2 = readBranchPolicy(process.argv[4]);
 const copy = (doc, edit = () => {}) => { const d = structuredClone(doc); edit(d); return d; };
-const resolve = (edit, opts = {}) => resolvePolicy(copy(v3, edit), opts);
+// A library caller opts in to the v3 projection; the CLI always does.
+const V3 = { acceptSchemaV3: true };
+const resolve = (edit, opts = {}) => resolvePolicy(copy(v3, edit), { ...V3, ...opts });
 // Every value in both blocks is { value, source } with a source from the
 // closed set, and an override names what it replaced.
 const entries = (r) => [
@@ -1419,36 +1421,58 @@ const refused = [
   ["a missing breadth table", (d) => { d.rigor.standard.breadth = "missing"; }, {}, /\[breadth\.missing\] is missing/],
   ["a gates pointer at a settings table", (d) => { d.rigor.standard.gates = "cost"; }, {}, /\[gates\.cost\] is missing/],
   ["v3 options against a v2 policy", "v2", { profile: "fleet" }, /--profile select schema v3 orchestration settings/],
+  ["an explicitly empty rigor", null, { rigor: "" }, /rigor selection must be a non-empty name, got ""/],
+  ["an explicitly empty strategy", null, { strategy: "" }, /strategy selection must be a non-empty name, got ""/],
+  ["a lane count past the safe integers", null, { lanes: 2 ** 53 }, /operator\.lanes must be "auto" or an integer >= 1/],
+  ["an in-flight count past the safe integers", null, { maxInFlight: 2 ** 53 + 2 }, /operator\.max_in_flight must be an integer >= 1/],
 ];
 for (const [name, edit, opts, pattern] of refused) {
   const doc = edit === "v2" ? copy(v2) : copy(v3, edit ?? undefined);
-  assert.throws(() => resolvePolicy(doc, opts), pattern, name);
+  assert.throws(() => resolvePolicy(doc, { ...V3, ...opts }), pattern, name);
   console.log(`  ✓ refused: ${name}`);
 }
 
 // The merge-base rule holds for v3 unchanged: the branch is validated under
 // its own shape and the merge base governs, whichever shape each is.
 const poisoned = copy(v3, (d) => { d.orchestration.max_in_flight = 999; });
-const mbV2 = resolvePolicy(poisoned, { mergeBaseDoc: copy(v2) });
+const mbV2 = resolvePolicy(poisoned, { ...V3, mergeBaseDoc: copy(v2) });
 assert.equal(mbV2.source, "merge-base");
 assert.equal(mbV2.policy_schema_version, undefined, "a v2 merge base governs with its v2 resolution");
 console.log("  ✓ a v3 branch over a v2 merge base is governed by the merge base");
-assert.throws(() => resolvePolicy(copy(v3, (d) => { d.run = {}; }), { mergeBaseDoc: copy(v2) }), /\[profile\.\*\]/);
+assert.throws(() => resolvePolicy(copy(v3, (d) => { d.run = {}; }), { ...V3, mergeBaseDoc: copy(v2) }), /\[profile\.\*\]/);
 console.log("  ✓ a malformed v3 branch is refused even when a merge base governs");
-const mbV3 = resolvePolicy(copy(v2), { mergeBaseDoc: copy(v3) });
+const mbV3 = resolvePolicy(copy(v2), { ...V3, mergeBaseDoc: copy(v3) });
 assert.deepEqual([mbV3.policy_schema_version, mbV3.source], [3, "merge-base"]);
 console.log("  ✓ a v3 merge base governs a branch");
-const v3OverV3 = resolvePolicy(poisoned, { mergeBaseDoc: copy(v3) });
+const v3OverV3 = resolvePolicy(poisoned, { ...V3, mergeBaseDoc: copy(v3) });
 assert.equal(v3OverV3.orchestration.max_in_flight.value, 15, "the branch's own value never governs");
 console.log("  ✓ a v3 branch edit does not govern its own resolution");
-const deleted = resolvePolicy(null, { mergeBaseDoc: copy(v3) });
+const deleted = resolvePolicy(null, { ...V3, mergeBaseDoc: copy(v3) });
 assert.deepEqual([deleted.policy_schema_version, deleted.source], [3, "merge-base"]);
 console.log("  ✓ a branch that deletes a v3 policy is governed by the merge base");
-const absent = resolvePolicy(copy(v3), { mergeBasePolicyAbsent: true });
+const absent = resolvePolicy(copy(v3), { ...V3, mergeBasePolicyAbsent: true });
 assert.equal(absent.policy_schema_version, undefined, "an absent merge base governs with the built-in fallback");
-assert.throws(() => resolvePolicy(copy(v3, (d) => { delete d.orchestration; }), { mergeBasePolicyAbsent: true }), /\[orchestration\]/);
-assert.throws(() => resolvePolicy(copy(v3), { mergeBasePolicyAbsent: true, lanes: 4 }), /--lanes select schema v3/);
+assert.throws(() => resolvePolicy(copy(v3, (d) => { delete d.orchestration; }), { ...V3, mergeBasePolicyAbsent: true }), /\[orchestration\]/);
+assert.throws(() => resolvePolicy(copy(v3), { ...V3, mergeBasePolicyAbsent: true, lanes: 4 }), /--lanes select schema v3/);
 console.log("  ✓ an added v3 policy is validated and governed by the built-in fallback");
+// Each shape's options go to the document of that shape: the candidate is
+// validated with its own, the governing base receives them all.
+const v2WithRun = copy(v2, (d) => { d.run = { "standardize-repo": { rigor: "standard", breadth: "standard", strategy: "plan" } }; });
+const runOverV3Candidate = resolvePolicy(copy(v3), { ...V3, mergeBaseDoc: v2WithRun, run: "standardize-repo" });
+assert.deepEqual([runOverV3Candidate.source, runOverV3Candidate.run?.name], ["merge-base", "standardize-repo"]);
+console.log("  ✓ --run reaches a v2 base while the v3 candidate is validated without it");
+const profileOverV2Candidate = resolvePolicy(copy(v2), { ...V3, mergeBaseDoc: copy(v3), profile: "fleet", lanes: 4 });
+assert.deepEqual([profileOverV2Candidate.source, profileOverV2Candidate.orchestration.profile.value, profileOverV2Candidate.orchestration.lanes.value],
+  ["merge-base", "fleet", 4]);
+console.log("  ✓ --profile and --lanes reach a v3 base while the v2 candidate is validated without them");
+assert.throws(() => resolvePolicy(copy(v3), { ...V3, mergeBaseDoc: copy(v2), profile: "fleet" }), /--profile select schema v3/);
+const v2WithFleet = copy(v2, (d) => { d.run = { fleet: { rigor: "standard", breadth: "standard", strategy: "plan" } }; });
+assert.throws(() => resolvePolicy(v2WithFleet, { ...V3, mergeBaseDoc: copy(v3), run: "fleet" }), /\[profile\.\*\]/);
+console.log("  ✓ an option the governing base's shape does not take is still refused");
+// Without the opt-in, a library caller gets the v2 reader's refusal unchanged.
+assert.throws(() => resolvePolicy(copy(v3)), /is not schema_version 2 .* cannot operate a newer policy/);
+assert.throws(() => resolvePolicy(copy(v2), { mergeBaseDoc: copy(v3) }), /cannot be decoded: the merge-base \.devflow\.toml is not schema_version 2/);
+console.log("  ✓ a library caller that has not opted in keeps the v2 refusal of a v3 file");
 JS
 then
     cat "$scratch/v3-library.log"
@@ -1482,6 +1506,13 @@ v3_cli "--profile against a v2 file is refused" 1 'select schema v3 orchestratio
     --policy "$fixtures/policy.toml" --registry "$fixtures/agent-registry.json" --profile fleet
 v3_cli "--lanes must be auto or a count" 2 '--lanes must be "auto" or an integer >= 1' err --policy "$v3_base" --lanes many
 v3_cli "--max-in-flight must be a count" 2 '--max-in-flight must be an integer >= 1' err --policy "$v3_base" --max-in-flight 0
+v3_cli "--lanes past the safe integers is a usage error" 2 '--lanes must be "auto" or an integer >= 1' err \
+    --policy "$v3_base" --lanes 9007199254740993
+v3_cli "an explicitly empty --rigor is refused" 1 'rigor selection must be a non-empty name' err --policy "$v3_base" --rigor ""
+v3_cli "a supplied --registry that cannot be read exits 2" 2 'could not read/parse --registry' err \
+    --policy "$v3_base" --registry "$scratch/no-such-registry.json"
+v3_cli "a supplied --merge-base-registry that cannot be read exits 2" 2 'could not read/parse --registry' err \
+    --policy "$v3_base" --merge-base-policy "$v3_base" --merge-base-registry "$scratch/no-such-registry.json"
 v3_cli "per-run finder selection is refused for v3" 2 'not supported for a schema v3 policy yet' err \
     --policy "$v3_base" --add-finder review:codex-verification
 v3_cli "a v3 merge base governs" 3 '"source": "merge-base"' out \
@@ -1493,9 +1524,31 @@ v3_cli "the v3 branch is reported advisory-indeterminate" 0 'the branch policy i
     --policy "$v3_base" --merge-base-policy "$fixtures/policy.toml" --merge-base-registry "$fixtures/agent-registry.json" \
     --registry "$fixtures/agent-registry.json" --task-targets "$fixtures/task-targets.json" --json
 # --closure hands a v3 resolution to the trusted reader before any of this
-# file's v3 code runs (the stub from the closure checks above).
+# file's v3 code runs (the stub from the closure checks above). The v3 options
+# cross only into a reader carrying their capability marker.
 v3_cli "--closure delegates a v3 resolution to the trusted reader" 0 'STUB-CLOSURE-RAN' out \
+    --closure "$scratch/anyclosure" --policy "$v3_base" --json
+v3_cli "--closure refuses --profile for a reader that predates it" 1 'predates --profile/--lanes/--max-in-flight' err \
     --closure "$scratch/anyclosure" --policy "$v3_base" --profile fleet --json
+v3_cli "--closure refuses --max-in-flight= for a reader that predates it" 1 'predates --profile/--lanes/--max-in-flight' err \
+    --closure "$scratch/anyclosure" --policy "$v3_base" --max-in-flight=9 --json
+mkdir -p "$scratch/v3closure"
+printf '%s\n' '// devflow-schema-v3-scopes-v1' 'process.stdout.write("V3-CLOSURE-RAN\n");' >"$scratch/v3closure/devflow-policy.mjs"
+v3_cli "--closure passes the v3 options to a capable reader" 0 'V3-CLOSURE-RAN' out \
+    --closure "$scratch/v3closure" --policy "$v3_base" --profile fleet --lanes 4 --json
+# Stage entry points that import the reader without opting in refuse a v3
+# file with the v2 reader's message, never a TypeError.
+set +e
+node "$support/dev-flow-exit.mjs" --run "$scratch" --stage review --policy "$v3_base" --json \
+    >"$scratch/v3-exit.out" 2>"$scratch/v3-exit.err"
+v3_exit_status=$?
+set -e
+if [ "$v3_exit_status" -eq 1 ] && grep -Fq 'cannot operate a newer policy' "$scratch/v3-exit.err" &&
+    ! grep -Eq 'TypeError|at .*\.mjs:' "$scratch/v3-exit.err"; then
+    echo "  ✓ dev-flow-exit.mjs refuses a v3 policy with the v2 reader's message (exit 1)"
+else
+    err "dev-flow-exit.mjs on a v3 policy (exit $v3_exit_status, want 1 with a controlled refusal): $(head -3 "$scratch/v3-exit.err")"
+fi
 set +e
 node "$support/devflow-policy.mjs" detect --policy "$v3_base" --json >"$scratch/v3-detect.out" 2>/dev/null
 v3_detect_status=$?
