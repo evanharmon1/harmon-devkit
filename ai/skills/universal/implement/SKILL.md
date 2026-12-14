@@ -628,10 +628,11 @@ on with the inline procedure.
    `run.json`, re-run step 4.4's exit command on those bytes, and bind the
    advance to that digest and verdict; a digest refusal is then never the
    routine first result (`/review` § Stage advance write). Before advancing,
-   read `run.json`'s `interventions`: if an upward override is outstanding
-   (its extra pass is not yet adjudicated; see that section), dispatch that
-   pass instead of advancing. The digest binding cannot see an override
-   recorded before the hash.
+   read `run.json`'s `upward_overrides`: an entry for this stage whose round
+   has no `adjudications/<stage>-r<round>.json` yet is outstanding, so
+   dispatch that round's pass instead of advancing (the writer refuses the
+   advance until it is adjudicated). A retry of a landed advance repeats its
+   explicit `--at`; without one it is refused.
    Publish the PR-body projection (`policy-disclosure` and
    `deferred-findings`) with `render-dev-flow.sh`'s `publish` subcommand as
    `/review` does. `/integrate` then takes `--record <record_directory>` and
