@@ -1475,6 +1475,29 @@ if [ "$unsettled_count" -gt 0 ]; then
     fail_condition deferred-unsettled "$unsettled_count deferred finding(s) not yet settled, e.g.: $first_unsettled"
 fi
 
+# 6b. Unrecorded deferred findings (harmon-devkit#2432) — the one deferred
+# list with no record to project from. A deferred note the run record lacks
+# goes into the PR body under "## Unrecorded deferred findings" as an
+# unchecked task-list item (implement/SKILL.md step 8), and nothing can add it
+# to the record afterwards, so the body is its only home and is read here
+# directly, independent of where the note came from. The section runs from
+# that level-2 heading to the next level-1 or level-2 heading; an unchecked
+# item anywhere in it is unsettled until it is ticked with its disposition.
+unrecorded="$(jq -r '
+  reduce (.body | split("\n") | .[] | sub("\r$"; "")) as $line
+    ({section: false, count: 0, first: null};
+     if ($line | test("^ {0,3}#{1,2}([[:blank:]]|$)")) then
+       .section = ($line | test("^ {0,3}##[[:blank:]]+unrecorded deferred findings[[:blank:]#]*$"; "i"))
+     elif .section and ($line | test("^[[:blank:]]*([-*+]|[0-9]+[.)])[[:blank:]]+\\[ \\]")) then
+       .count += 1 | .first //= $line
+     else . end)
+  | "\(.count)\t\(.first // "")"' <<<"$scalars" 2>/dev/null)" ||
+    indeterminate malformed-data "cannot read the PR body for unrecorded deferred findings"
+unrecorded_count="${unrecorded%%$'\t'*}"
+if [ "$unrecorded_count" -gt 0 ]; then
+    fail_condition deferred-unsettled "$unrecorded_count unrecorded deferred finding(s) in the PR body not yet settled, e.g.: ${unrecorded#*$'\t'}"
+fi
+
 # 7. Every thread needs an agent reply, then resolution or the agent speaking
 # last (SKILL.md §2). Guard the identity lookup as carefully
 # as the fetch: if `gh api user` fails while the comments endpoint works,
