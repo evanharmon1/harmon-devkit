@@ -370,7 +370,8 @@ $other_content"
         else
             printf '%s\n' "$body" |
                 gh issue edit "$target" --repo "$repo" --title "$title" \
-                    --body-file - >/dev/null || {
+                    --body-file - >/dev/null ||
+                {
                     dump_body
                     die 1 "write failed: gh issue edit $repo#$target"
                 }
@@ -390,7 +391,8 @@ $other_content"
         )"
         created="$(printf '%s\n' "$create_body" |
             gh issue create --repo "$repo" --title "$title" \
-                --body-file -)" || {
+                --body-file -)" ||
+            {
                 dump_body
                 dump_parts_from 1
                 die 1 "write failed: gh issue create in $repo"
@@ -400,7 +402,8 @@ $other_content"
             post_removal_parts "$repo" "${created##*/}"
             printf '%s\n' "$body" |
                 gh issue edit "${created##*/}" --repo "$repo" \
-                    --body-file - >/dev/null || {
+                    --body-file - >/dev/null ||
+                {
                     dump_body
                     die 1 "write failed: gh issue edit $repo#${created##*/}"
                 }

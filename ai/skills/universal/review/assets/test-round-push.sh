@@ -1500,7 +1500,7 @@ if command -v zsh >/dev/null 2>&1; then
     merge_base_sha=$mark_base_sha
     code_sha="$(commit_on "${root}/work" "test: code" code.sh "code change")"
     set +e
-    HELPER="$helper" ROUND_PUSH_TEST_BARE="$(git config --get roundpush.testBare)" \
+    env HELPER="$helper" ROUND_PUSH_TEST_BARE="$(git config --get roundpush.testBare)" \
         SHA="$code_sha" MERGE_BASE="$merge_base" MERGE_BASE_SHA="$merge_base_sha" \
         POLICY="${policy_args[1]}" DEVFLOW_SCRIPT="${policy_args[3]}" \
         GITLEAKS_SCRIPT="${scan_args[1]}" GITLEAKS_CONFIG="${scan_args[3]}" \

@@ -321,7 +321,7 @@ yq 'with_entries(select(.key | test("^_") | not))' .copier-answers.yml \
 LC_ALL=C comm -23 \
     <(git ls-files 'scripts/*' |
         while IFS= read -r SCRIPT_PATH; do
-          case "$SCRIPT_PATH" in *.app/*) continue ;; esac
+          case "$SCRIPT_PATH" in (*.app/*) continue ;; esac
           if test -e "$SCRIPT_PATH" || test -L "$SCRIPT_PATH"; then
             printf '%s\n' "$SCRIPT_PATH"
           fi

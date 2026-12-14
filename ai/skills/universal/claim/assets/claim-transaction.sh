@@ -195,7 +195,8 @@ case "$claim_label" in
 none) ;;
 claim:*)
     [ -n "$family" ] &&
-        [[ "$claim_label" =~ ^claim:${family}(:[a-z0-9]+(-[a-z0-9]+)*)?$ ]] || {
+        [[ "$claim_label" =~ ^claim:${family}(:[a-z0-9]+(-[a-z0-9]+)*)?$ ]] ||
+        {
             echo "claim transaction: family claim label does not match the trusted family" >&2
             exit 2
         }
@@ -720,7 +721,8 @@ case "$record_assignee" in yes | no) ;; *)
 esac
 { [ "$label_required" -eq 0 ] && [ "$record_label" = n/a ]; } ||
     { [ "$label_required" -eq 1 ] &&
-        { [ "$record_label" = "$claim_label" ] || [ "$record_label" = no ]; }; } || {
+        { [ "$record_label" = "$claim_label" ] || [ "$record_label" = no ]; }; } ||
+    {
         echo "claim transaction: direct family-label ownership does not match the requested marker" >&2
         exit 2
     }
@@ -775,7 +777,8 @@ case "$chain_model" in
 '' | no | n/a) ;;
 *)
     [[ "$chain_model" =~ ^claim:[a-z0-9]+(-[a-z0-9]+)*:[a-z0-9]+(-[a-z0-9]+)*$ ]] &&
-        [ -n "$family" ] && [ "${chain_model%:*}" = "claim:$family" ] || {
+        [ -n "$family" ] && [ "${chain_model%:*}" = "claim:$family" ] ||
+        {
             echo "claim transaction: claim-chain model label is invalid" >&2
             exit 2
         }

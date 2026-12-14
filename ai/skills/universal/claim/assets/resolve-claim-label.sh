@@ -158,7 +158,8 @@ if [ -n "$registry" ]; then
     if [ -n "$claim_model" ]; then
         jq -e --arg family "$family" --arg model "$claim_model" \
             '.families[] | select(.slug == $family) | .models[]? | select(.slug == $model)' \
-            "$registry" >/dev/null || {
+            "$registry" >/dev/null ||
+            {
                 echo "claim identity: trusted model '$claim_model' is not registered for family '$family'" >&2
                 exit 20
             }

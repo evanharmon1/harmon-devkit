@@ -452,7 +452,8 @@ assert_slate_owner() {
 assert_authorized() {
     [ -n "$fixture" ] && return 0
     _state_and_reason="$(gh issue view "$issue" --repo "$repo" --json state,stateReason \
-        --template '{{.state}}:{{.stateReason}}' 2>/dev/null)" || {
+        --template '{{.state}}:{{.stateReason}}' 2>/dev/null)" ||
+        {
             echo "tick-criteria: could not read the state of $repo#$issue" >&2
             exit 2
         }
@@ -520,7 +521,8 @@ assert_authorized() {
         exit 2
     }
     _assignees="$(gh issue view "$issue" --repo "$repo" --json assignees \
-        --jq '[.assignees[].login] | join(" ")' 2>/dev/null)" || {
+        --jq '[.assignees[].login] | join(" ")' 2>/dev/null)" ||
+        {
             echo "tick-criteria: could not read the assignees of $repo#$issue" >&2
             exit 2
         }

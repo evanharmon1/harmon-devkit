@@ -576,7 +576,8 @@ elif [ "$template_is_explicit" -eq 0 ]; then
         }
     if [ -n "$remote_tag_object" ]; then
         [ "$(git -C "$guarded_template" rev-parse "refs/tags/$src_ref")" = \
-            "$remote_tag_object" ] || {
+            "$remote_tag_object" ] ||
+            {
                 echo "FAIL: recorded tag changed during guarded audit preparation" >&2
                 exit 2
             }
@@ -587,7 +588,8 @@ elif [ "$template_is_explicit" -eq 0 ]; then
             exit 2
         }
     git -C "$guarded_template" merge-base --is-ancestor \
-        "$recorded_commit" origin/main || {
+        "$recorded_commit" origin/main ||
+        {
             echo "FAIL: recorded baseline is not on canonical origin/main" >&2
             exit 2
         }
@@ -597,7 +599,8 @@ elif [ "$template_is_explicit" -eq 0 ]; then
             exit 2
         }
     git -C "$guarded_template" merge-base --is-ancestor \
-        "$v3_commit" "$recorded_commit" || {
+        "$v3_commit" "$recorded_commit" ||
+        {
             echo "FAIL: recorded baseline predates v3; use adoption mode" >&2
             exit 2
         }
@@ -628,7 +631,8 @@ src_commit="$(git -C "$template" rev-parse --verify -q "$src_ref^{commit}")" || 
 src_ref="$src_commit"
 
 copier copy "$template" "$render" --vcs-ref="$src_ref" --trust --defaults \
-    --data-file "$datafile" "${data_args[@]}" >/dev/null 2>&1 || {
+    --data-file "$datafile" "${data_args[@]}" >/dev/null 2>&1 ||
+    {
         echo "FAIL: copier render failed (template ref: $src_ref)" >&2
         exit 2
     }
@@ -971,7 +975,8 @@ mkdir -p "$workdir/empty-git-template" || {
 }
 for ignore_eval_root in "$render_ignore_root" "$render_withhold_root"; do
     git init -q --template="$workdir/empty-git-template" \
-        "$ignore_eval_root" >/dev/null 2>&1 || {
+        "$ignore_eval_root" >/dev/null 2>&1 ||
+        {
             echo "FAIL: cannot initialize the template ignore evaluator" >&2
             exit 2
         }
@@ -1440,7 +1445,8 @@ if [ "$skip_decl_available" -eq 1 ]; then
     # by the same implementation the render-ignore probes above already use,
     # rather than a hand-rolled glob that would drift from it.
     git init -q --template="$workdir/empty-git-template" "$skip_decl_root" \
-        >/dev/null 2>&1 || {
+        >/dev/null 2>&1 ||
+        {
             echo "FAIL: cannot initialize the _skip_if_exists evaluator" >&2
             exit 2
         }
