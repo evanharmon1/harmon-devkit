@@ -1393,8 +1393,18 @@ console.log("  ✓ the fix_pushes cap is reported under one name");
 const tiers = resolve(undefined, { issueTier: { risk: "low", complexity: "s" } });
 assert.match(tiers.indeterminate.at(-1), /tier inputs \(--risk\/--complexity\/--stored-tier\) are not applied/);
 console.log("  ✓ tier inputs are reported as not applied");
-assert.equal(detectShape(v3).shape, "unknown", "detect is unchanged for v3 until #2268");
-console.log("  ✓ detectShape still reports a v3 file as unknown");
+assert.equal(detectShape(v3).shape, "v3", "detectShape reports a v3 file as v3 (#2268)");
+// A scalar [rigor] entry is malformed, never a shape marker: detection does not
+// throw, and resolution refuses it with a policy error, never a TypeError.
+for (const [label, doc, opts] of [["v3", v3, V3], ["v2", v2, {}]]) {
+  const scalar = copy(doc, (d) => { d.rigor.standard = "standard"; });
+  assert.doesNotThrow(() => detectShape(scalar), `detectShape on a scalar ${label} rigor entry`);
+  assert.throws(() => resolvePolicy(scalar, { ...opts, rigor: "standard" }),
+    (e) => e.constructor.name === "PolicyError", `a scalar ${label} rigor entry is a policy error`);
+}
+console.log("  ✓ a scalar [rigor] entry is a policy error in v2 and v3, never a TypeError");
+assert.equal(detectShape(copy(v3, (d) => { d.default_method = "plan"; })).shape, "mixed", "a v3 file with a legacy marker is mixed");
+console.log("  ✓ detectShape reports a v3 file as v3, and as mixed with an older marker");
 
 const refused = [
   ["[run.*] in a v3 file names [profile.*]", (d) => { d.run = { lane: { rigor: "standard" } }; }, {},
@@ -1405,7 +1415,10 @@ const refused = [
     /\[profile\.fleet\] has unknown key "round_code"/],
   ["a profile lane count that is not a count", (d) => { d.profile.fleet.lanes = 0; }, { profile: "fleet" },
     /\[profile\.fleet\]\.lanes must be "auto" or an integer >= 1/],
-  ["an unknown top-level table", (d) => { d.method = {}; }, {}, /schema v3 policy has unknown key "method"/],
+  ["an unknown top-level table", (d) => { d.bogus = {}; }, {}, /schema v3 policy has unknown key "bogus"/],
+  // A legacy [method] table makes the file mixed: refused before resolution,
+  // naming the stray key (harmon-devkit#2268).
+  ["a legacy [method] table", (d) => { d.method = {}; }, {}, /mixes shapes: it declares schema_version 3 .*\[method\] — remove those keys/],
   ["no [orchestration]", (d) => { delete d.orchestration; }, {}, /no \[orchestration\] table/],
   ["[orchestration] without tier", (d) => { delete d.orchestration.tier; }, {}, /\[orchestration\] is missing "tier"/],
   ["[orchestration].lanes not a count", (d) => { d.orchestration.lanes = "many"; }, {}, /\[orchestration\]\.lanes must be "auto" or an integer >= 1/],
@@ -1541,28 +1554,62 @@ printf '%s\n' '// devflow-schema-v3-scopes-v1' 'process.stdout.write(`V3-CLOSURE
     >"$scratch/v3closure/devflow-policy.mjs"
 v3_cli "--closure passes the v3 options to a capable reader" 0 '--profile fleet --lanes 4' out \
     --closure "$scratch/v3closure" --policy "$v3_base" --profile fleet --lanes 4 --json
-# Stage entry points that import the reader without opting in refuse a v3
-# file with the v2 reader's message, never a TypeError.
+# harmon-devkit#2268: a stage entry point accepts a v3 policy and stops it as
+# indeterminate (dev-flow-exit exit 2), refuses a mixed file with the reader's
+# message (exit 1), and still resolves v2; never a TypeError.
+v3_moved="$scratch/v3-moved.toml"
+sed 's/^fix_pushes     = 4$/remediation    = 4/' "$v3_base" >"$v3_moved"
+v3_mixed="$scratch/v3-mixed.toml"
+{
+    printf 'default_method = "plan"\n'
+    cat "$v3_base"
+} >"$v3_mixed"
+for row in "v3|$v3_base|2|schema v3 policy accepted" \
+    "v3 moved key|$v3_moved|1|remediation is renamed fix_pushes" \
+    "v2 mixed|$repo_root/ai/schemas/fixtures/exit/shape-refusal-mixed/policy.toml|1|detected shape: mixed"; do
+    label="${row%%|*}"
+    rest="${row#*|}"
+    file="${rest%%|*}"
+    rest="${rest#*|}"
+    want="${rest%%|*}"
+    needle="${rest#*|}"
+    set +e
+    node "$support/dev-flow-exit.mjs" --run "$scratch" --stage review --policy "$file" --json \
+        >"$scratch/v3-exit.out" 2>"$scratch/v3-exit.err"
+    v3_exit_status=$?
+    set -e
+    if [ "$v3_exit_status" -eq "$want" ] && grep -Fq "$needle" "$scratch/v3-exit.err" &&
+        ! grep -Eq 'TypeError|at .*\.mjs:' "$scratch/v3-exit.err"; then
+        echo "  ✓ dev-flow-exit.mjs on a $label policy: exit $want with the reader's message"
+    else
+        err "dev-flow-exit.mjs on a $label policy (exit $v3_exit_status, want $want with '$needle'): $(head -3 "$scratch/v3-exit.err")"
+    fi
+done
 set +e
 node "$support/dev-flow-exit.mjs" --run "$scratch" --stage review --policy "$v3_base" --json \
-    >"$scratch/v3-exit.out" 2>"$scratch/v3-exit.err"
-v3_exit_status=$?
+    >"$scratch/v3-exit-json.out" 2>/dev/null
 set -e
-if [ "$v3_exit_status" -eq 1 ] && grep -Fq 'cannot operate a newer policy' "$scratch/v3-exit.err" &&
-    ! grep -Eq 'TypeError|at .*\.mjs:' "$scratch/v3-exit.err"; then
-    echo "  ✓ dev-flow-exit.mjs refuses a v3 policy with the v2 reader's message (exit 1)"
+if grep -Fq '"code": "policy-v3-indeterminate"' "$scratch/v3-exit-json.out"; then
+    echo "  ✓ the v3 indeterminate outcome carries its code under --json"
 else
-    err "dev-flow-exit.mjs on a v3 policy (exit $v3_exit_status, want 1 with a controlled refusal): $(head -3 "$scratch/v3-exit.err")"
+    err "dev-flow-exit.mjs --json on a v3 policy did not report code policy-v3-indeterminate"
 fi
 set +e
 node "$support/devflow-policy.mjs" detect --policy "$v3_base" --json >"$scratch/v3-detect.out" 2>/dev/null
 v3_detect_status=$?
+node "$support/devflow-policy.mjs" detect --policy "$v3_mixed" --json >"$scratch/v3-mixed-detect.out" 2>/dev/null
+v3_mixed_detect_status=$?
 set -e
-if [ "$v3_detect_status" -eq 1 ] && grep -Fq '"policy_schema_version":3' "$scratch/v3-detect.out" &&
-    grep -Fq '"shape":"unknown"' "$scratch/v3-detect.out"; then
-    echo "  ✓ detect is unchanged for a v3 file (exit 1, version 3) until #2268"
+if [ "$v3_detect_status" -eq 0 ] && grep -Fq '"policy_schema_version":3' "$scratch/v3-detect.out" &&
+    grep -Fq '"shape":"v3"' "$scratch/v3-detect.out" && grep -Fq '"migration":null' "$scratch/v3-detect.out"; then
+    echo "  ✓ detect accepts a v3 file (exit 0, shape v3, version 3)"
 else
-    err "detect changed for a v3 file (exit $v3_detect_status): $(cat "$scratch/v3-detect.out")"
+    err "detect on a v3 file (exit $v3_detect_status): $(cat "$scratch/v3-detect.out")"
+fi
+if [ "$v3_mixed_detect_status" -eq 1 ] && grep -Fq '"shape":"mixed"' "$scratch/v3-mixed-detect.out"; then
+    echo "  ✓ detect refuses a v3 file with an older-shape marker as mixed (exit 1)"
+else
+    err "detect on a mixed v3 file (exit $v3_mixed_detect_status): $(cat "$scratch/v3-mixed-detect.out")"
 fi
 
 # harmon-devkit#2260: devkit's own schema-fixture corpus. It checks the schema

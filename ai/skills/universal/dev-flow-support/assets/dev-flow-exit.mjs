@@ -2478,7 +2478,7 @@ async function main() {
   // top-level imports, above. Resolves relative to THIS file, same as a
   // static import would; the only difference that matters is WHEN it runs.
   const { parseToml, TomlError } = await import("./lib/toml-lite.mjs");
-  const { resolvePolicy, crossValidate, PolicyError, applyFinderSelection, readBranchPolicy } =
+  const { resolveStagePolicy, PolicyIndeterminate, crossValidate, PolicyError, applyFinderSelection, readBranchPolicy } =
     await import("./devflow-policy.mjs");
   // The over-cap authorization predicate (harmon-devkit#1239), deferred for
   // the same reason as the two modules above.
@@ -2523,8 +2523,11 @@ async function main() {
 
   let resolved;
   try {
-    resolved = resolvePolicy(policyDoc, { rigor: args.rigor, mergeBaseDoc, mergeBasePolicyAbsent });
+    // The stage entry point (harmon-devkit#2268): a schema v3 policy is
+    // accepted and stopped as indeterminate; an older or mixed one is refused.
+    resolved = resolveStagePolicy(policyDoc, { rigor: args.rigor, mergeBaseDoc, mergeBasePolicyAbsent });
   } catch (err) {
+    if (err instanceof PolicyIndeterminate) return indeterminate(args, err.message, "policy-v3-indeterminate");
     if (err instanceof PolicyError || err instanceof TomlError) {
       console.error(`dev-flow-exit: ${err.message}`);
       return 1;

@@ -47,11 +47,21 @@ reader is distributed separately at a pinned harmon-devkit release.
 
 `.devflow.schema.json` also accepts `schema_version = 3`, the shape in
 [specs/dev-flow-v3.md](../../specs/dev-flow-v3.md) § "File shape (schema v3)".
-Nothing consumes it yet: this repository's own policy stays v2 until
-[#2318](https://github.com/evanharmon1/harmon-devkit/issues/2318), and every
-vendored skill's `policy-contract.json` still declares version 2 until
-[#2268](https://github.com/evanharmon1/harmon-devkit/issues/2268). `detect` is
-unchanged, so a v3 file still detects as `unknown` and declares version 3.
+This repository's own policy stays v2 until
+[#2318](https://github.com/evanharmon1/harmon-devkit/issues/2318).
+
+The stage skills accept a v3 policy but do not operate under it yet
+([#2268](https://github.com/evanharmon1/harmon-devkit/issues/2268)). `detect`
+reports a v3 file as shape `v3` and exits 0, or as `mixed` when it also
+carries an older-shape key, and every vendored skill's `policy-contract.json`
+lists versions 2 and 3. A stage that resolves the policy (the exit engine,
+`record-pass.sh`, the handoff driver) stops on a v3 resolution as
+**indeterminate**, naming the semantics that are not resolved yet (finders,
+breadth, gates and tier offsets:
+[#2263](https://github.com/evanharmon1/harmon-devkit/issues/2263) to
+[#2265](https://github.com/evanharmon1/harmon-devkit/issues/2265)). It is not
+refused as an older shape. A mixed file is refused, with a repair that names
+its stray keys.
 
 `resolve` reads a v3 file
 ([#2261](https://github.com/evanharmon1/harmon-devkit/issues/2261)) into the
@@ -91,7 +101,7 @@ has them and derives nothing from them. Risk-derived rigor
 ([#2263](https://github.com/evanharmon1/harmon-devkit/issues/2263)), breadth
 ([#2264](https://github.com/evanharmon1/harmon-devkit/issues/2264)) and gates
 ([#2265](https://github.com/evanharmon1/harmon-devkit/issues/2265)) give them
-meaning. Until those land and #2268 adds v3 registry cross-validation, a v3
+meaning. Until those land and v3 registry cross-validation exists, a v3
 resolution always exits 3 (resolved, indeterminate) and never 0. Tier inputs
 passed with a v3 file are reported as not applied. Per-run finder selection and
 overrides are refused for a v3 file.
@@ -121,8 +131,9 @@ is refused rather than left to drop them.
 
 The `orchestration`/`run` output comes only from the command line. A library
 caller of `resolvePolicy` receives it only with `acceptSchemaV3: true`. Every
-other caller, including the stage entry points that import the reader, keeps
-the v2 reader's refusal of a v3 file, unchanged, until #2268.
+other caller, including the stage entry points that import the reader, goes
+through resolveStagePolicy: they accept a v3 file and stop on its resolution
+as indeterminate (see above).
 
 ## Resolution
 

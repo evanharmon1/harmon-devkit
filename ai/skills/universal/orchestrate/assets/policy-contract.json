@@ -1,8 +1,12 @@
 {
-  "$comment": "The .devflow.toml schema version this skill operates under. Vendored with the skill, so a consumer's own checkout carries the requirement its pinned skills actually impose. orchestrate/assets/consumer-pin-audit.sh requires the vendored skills to agree on ONE version and the policy to declare exactly that version: a schema version names an incompatible shape, not a minimum capability level, so a set declaring two different versions is refused as indeterminate rather than resolved to either. A pre-Dev-flow-v2 skill ships no such file, which is how an unadvanced pin correctly reads as requiring nothing. Declared per skill rather than once centrally because a consumer vendors skills individually and may hold any subset of them.",
+  "$comment": "The .devflow.toml schema versions this skill operates under. Vendored with the skill, so a consumer's own checkout carries the requirement its pinned skills actually impose. orchestrate/assets/consumer-pin-audit.sh intersects the version sets of every vendored skill and requires the policy to declare a version in that intersection: a schema version names an incompatible shape, not a minimum capability level, so the set lists every shape the skill reads and nothing is inferred from order. An empty intersection is refused as indeterminate rather than resolved to any one version. An older contract declares one version as policy_schema_version, which the audit reads as a one-member set, so a pre-v3 pin under a v3 policy is a mismatch. A pre-Dev-flow-v2 skill ships no such file, which is how an unadvanced pin correctly reads as requiring nothing. Declared per skill rather than once centrally because a consumer vendors skills individually and may hold any subset of them.",
   "skill": "orchestrate",
-  "policy_schema_version": 2,
+  "policy_schema_versions": [
+    2,
+    3
+  ],
   "since": "harmon-devkit#604",
+  "versions_since": "harmon-devkit#2268",
   "requires_skills": [
     "implement"
   ],

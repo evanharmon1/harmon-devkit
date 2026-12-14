@@ -84,9 +84,8 @@
 // Values are passed with the `--opt=value` spelling, so a label value can
 // never be read by the reader as a flag of its own.
 
-import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { dirname } from "node:path";
-import { parseToml } from "./lib/toml-lite.mjs";
+import { readFileSync, realpathSync } from "node:fs";
+import { policyCatalog, readBranchPolicy } from "./devflow-policy.mjs";
 import { fileURLToPath } from "node:url";
 
 // The same ladders devflow-policy.mjs requires a v2 policy to declare
@@ -233,7 +232,8 @@ export function tierInputs(input = {}) {
     }
     selectedRun = policy?.runs?.[operator.run] ?? null;
     if (!selectedRun) {
-      throw new TierInputError(`operator.run ${JSON.stringify(operator.run)} names no [run.${operator.run}] profile in the governing policy`);
+      const v3 = policy?.schema_version === 3 ? " (a schema v3 policy names its profiles [profile.*])" : "";
+      throw new TierInputError(`operator.run ${JSON.stringify(operator.run)} names no [run.${operator.run}] profile in the governing policy${v3}`);
     }
     args.push("--run", operator.run);
     inputs.run = {
@@ -688,66 +688,33 @@ function readJson(source) {
 }
 
 /**
- * The names a rigor:/strategy: label may select under the policy at `file`:
- * its [rigor.*] and [strategy.*] tables. Only a path with no final entry in
- * a resolvable directory takes the built-in fallback, which supports only
- * standard rigor and plan strategy (devflow-policy.mjs resolveAbsentPolicy).
- * A dangling symlink, an unresolvable or non-directory parent, or a file that
- * cannot be read or parsed throws — the caller reports it rather than guessing.
+ * The names a rigor:/strategy: label may select under the policy at `file`,
+ * read through the shared reader (devflow-policy.mjs readBranchPolicy and
+ * policyCatalog), so this file decodes no policy table itself
+ * (harmon-devkit#2268): its rigor levels, strategies and profiles. Only a path
+ * with no final entry in a resolvable directory takes the built-in fallback,
+ * which supports only standard rigor and plan strategy (devflow-policy.mjs
+ * resolveAbsentPolicy). A dangling symlink, an unresolvable or non-directory
+ * parent, or a file that cannot be read or parsed throws — the caller reports
+ * it rather than guessing.
  */
 export function policySummary(file) {
-  let text;
-  try {
-    text = readFileSync(file, "utf8");
-  } catch (err) {
-    if (err?.code === "ENOENT") {
-      try {
-        lstatSync(file);
-      } catch (statErr) {
-        if (statErr?.code !== "ENOENT") throw statErr;
-        if (!statSync(realpathSync(dirname(file))).isDirectory()) {
-          throw new Error("parent is not a directory");
-        }
-        return {
-          rigors: ["standard"],
-          strategies: ["plan"],
-          runs: {},
-          rigor_breadths: {},
-          default_rigor: "standard",
-          default_strategy: "plan",
-          rigor_order: ["standard"],
-        };
-      }
-    }
-    throw err;
+  const doc = readBranchPolicy(file);
+  if (doc === null) {
+    return {
+      schema_version: null,
+      rigors: ["standard"],
+      strategies: ["plan"],
+      runs: {},
+      profiles: {},
+      rigor_breadths: {},
+      default_rigor: "standard",
+      default_strategy: "plan",
+      rigor_order: ["standard"],
+    };
   }
-  const doc = parseToml(text);
-  const tableNames = (t) => (t && typeof t === "object" && !Array.isArray(t) ? Object.keys(t) : []);
-  const runs = {};
-  for (const [name, profile] of Object.entries(doc.run ?? {})) {
-    if (profile && typeof profile === "object") {
-      runs[name] = {
-        rigor: profile.rigor,
-        breadth: profile.breadth,
-        strategy: profile.strategy,
-      };
-    }
-  }
-  const rigorBreadths = {};
-  for (const [name, profile] of Object.entries(doc.rigor ?? {})) {
-    if (profile && typeof profile === "object" && typeof profile.breadth === "string") {
-      rigorBreadths[name] = profile.breadth;
-    }
-  }
-  return {
-    rigors: tableNames(doc.rigor),
-    strategies: tableNames(doc.strategy),
-    runs,
-    rigor_breadths: rigorBreadths,
-    default_rigor: typeof doc.default_rigor === "string" ? doc.default_rigor : null,
-    default_strategy: typeof doc.default_strategy === "string" ? doc.default_strategy : null,
-    rigor_order: Array.isArray(doc.rigor_order) ? doc.rigor_order.filter((v) => typeof v === "string") : RIGOR_ORDER,
-  };
+  const catalog = policyCatalog(doc);
+  return { ...catalog, rigor_order: catalog.rigor_order ?? RIGOR_ORDER };
 }
 
 function main(argv) {

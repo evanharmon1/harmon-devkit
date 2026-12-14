@@ -310,6 +310,16 @@ async function main(o, bind, note) {
     renameSync(candidate, statePath)
   }
   const policy = o.promote ? read(join(directory, 'policy.json')) : null
+  // Caps reach the gates through the reader in the names they expect: a v3
+  // projection's fix-push cap is --remediation-cap (harmon-devkit#2268). A v3
+  // projection is accepted but stops here as indeterminate until its finders
+  // resolve; reading its absent stages.integration would drop the Codex gate.
+  let policyCaps = {}
+  if (policy) {
+    const { stageRounds, requireStageResolution } = await import(pathToFileURL(join(support, 'devflow-policy.mjs')).href)
+    try { requireStageResolution(policy) } catch (error) { stop(EXIT.blocked, `policy.json: ${error.message}`) }
+    policyCaps = stageRounds(policy)
+  }
   const resultFile = o.result ? resolve(root, o.result) : null
   const passesDir = join(directory, 'passes')
   const hasIntegratorPass = existsSync(passesDir) && readdirSync(passesDir).some((file) => /^integration-r[1-9][0-9]*-integrator\.json$/.test(file))
@@ -319,8 +329,7 @@ async function main(o, bind, note) {
   let renderedHead
 
   if (!alreadyPromoted && !resultFile) {
-    const caps = policy?.rounds ?? {}
-    const integrationCap = caps.integration
+    const integrationCap = policyCaps.integration
     const needCodex = codexRequired(entry, policy, integrationCap)
     const checkerOnlyFastPath = !hasIntegratorPass && needCodex && Number.isInteger(integrationCap) && integrationCap > 0 && Boolean(codexStatePath && codexRepoDir)
     if (!checkerOnlyFastPath) {
@@ -614,10 +623,9 @@ async function main(o, bind, note) {
   }
   const waitTimeout = o['command-timeout-ms'] ? timeout : Math.max(timeout, (o.waitSeconds + 60) * 1000)
   const promoteTimeout = o['command-timeout-ms'] ? timeout : Math.max(timeout, 720_000)
-  const caps = policy.rounds ?? {}
-  const integrationCap = caps.integration
-  const remediationCap = caps.remediation
-  const integrationExemptCap = caps.integration_exempt
+  const integrationCap = policyCaps.integration
+  const remediationCap = policyCaps.remediation
+  const integrationExemptCap = policyCaps.integration_exempt
   if (!alreadyPromoted && (!Number.isInteger(integrationCap) || integrationCap < 0 || !Number.isInteger(remediationCap) || remediationCap < 0)) {
     stop(EXIT.blocked, 'policy.json does not carry valid non-negative integer integration/remediation caps')
   }
