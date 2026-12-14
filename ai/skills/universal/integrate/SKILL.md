@@ -77,7 +77,7 @@ stage does not run on it. The gate requires
 a real dev-flow-v2 record directory — `run.json` plus `adjudications/*.json` —
 as `--record`; `/review` (harmon-devkit#638) writes it, so that half of the
 transition is done. What can still be missing is the policy shape, and the
-answer to a policy that has not migrated (legacy, v1, or a mixed marker set)
+answer to a policy that has not migrated (legacy, v1)
 is a **refusal, not a fallback**: the reader stops with one actionable message — run `copier update` against the
 harmon-init release that ships the version-2 template, and keep
 `.skills-sync.yaml` pinned to the last pre-v2 skills release until it has. No

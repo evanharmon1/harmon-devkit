@@ -3040,7 +3040,7 @@ export function policyCatalog(doc) {
   const table = (value) => (isPlainTable(value) ? value : {});
   const order = Array.isArray(doc.rigor_order) ? doc.rigor_order.filter((v) => typeof v === "string") : [];
   const ladder = order.length > 0 ? order : CANONICAL_RIGOR_ORDER;
-  const levels = Object.entries(table(doc.rigor)).filter(([name, level]) => (!isV3 || ladder.includes(name)) && isPlainTable(level));
+  const levels = Object.entries(table(doc.rigor)).filter(([name]) => !isV3 || ladder.includes(name));
   const profiles = (value) => Object.fromEntries(Object.entries(table(value)).filter(([, p]) => isPlainTable(p))
     .map(([name, p]) => [name, { rigor: p.rigor, breadth: p.breadth, strategy: p.strategy }]));
   return {
@@ -3049,7 +3049,7 @@ export function policyCatalog(doc) {
     strategies: Object.keys(table(doc.strategy)),
     runs: isV3 ? {} : profiles(doc.run),
     profiles: isV3 ? profiles(doc.profile) : {},
-    rigor_breadths: Object.fromEntries(levels.filter(([, level]) => typeof level.breadth === "string").map(([name, level]) => [name, level.breadth])),
+    rigor_breadths: Object.fromEntries(levels.filter(([, level]) => isPlainTable(level) && typeof level.breadth === "string").map(([name, level]) => [name, level.breadth])),
     default_rigor: typeof doc.default_rigor === "string" ? doc.default_rigor : null,
     default_strategy: typeof doc.default_strategy === "string" ? doc.default_strategy : null,
     rigor_order: order.length > 0 ? order : null,

@@ -930,6 +930,22 @@ if need_fixtures 2; then
     done
 fi
 
+echo "==> a malformed governing rigor level is still named, never downgraded (harmon-devkit#2268)"
+if need_fixtures; then
+    scalar_policy="$scratch/scalar-deep.toml"
+    awk 'BEGIN { skip = 0; done = 0 }
+        /^\[rigor\.deep\]/ { skip = 1; next }
+        /^\[/ { skip = 0 }
+        /^\[rigor\./ && !done { print "[rigor]"; print "deep = \"deep\""; print ""; done = 1 }
+        !skip { print }' "$base_policy" >"$scalar_policy"
+    scalar_out="$(TRANSLATE_POLICY="$scalar_policy" translate '{"labels":["rigor:deep"],"authorized_labels":["rigor:deep"]}' 2>&1 || true)"
+    if printf '%s' "$scalar_out" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const a=JSON.parse(s).args;process.exit(a.includes("deep")&&!a.includes("light")?0:1)})' 2>/dev/null; then
+        ok
+    else
+        fail "an authorized rigor:deep over a scalar [rigor] deep must stay deep, never light: $scalar_out"
+    fi
+fi
+
 if [ "$skipped" -gt 0 ]; then
     echo "skipped: $skipped case(s) need source-tree fixtures (ai/schemas/fixtures/devflow-conformance), absent in this copy"
 fi
