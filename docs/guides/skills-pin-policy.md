@@ -283,7 +283,8 @@ skills tree. For example, moving a brace onto the line following a logical
 operator keeps multiline commands stable across 3.14.1 and 3.15.0. Update
 the pinned Init commits in the test deliberately as consumer support moves.
 
-The test uses Git and Go to obtain the pinned sources. For a local run
+The test fetches pinned Init commits with Git and checks downloaded shfmt
+and ShellCheck binaries against their SHA-256 digests. For a local run
 without downloads, set `HARMON_INIT_CHECKOUT` to an absolute checkout path
 containing both commits and `CONSUMER_SHFMT` to an absolute path to shfmt
 3.14.1 and `CONSUMER_SHELLCHECK` to ShellCheck 0.11.0. Install the same Copier and ShellCheck versions as Build & Validate.
