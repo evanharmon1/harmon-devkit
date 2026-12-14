@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process'
 import { lstatSync, readFileSync, realpathSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { resolveAbsentPolicy, resolvePolicy } from '../../dev-flow-support/assets/devflow-policy.mjs'
+import { resolveAbsentPolicy, resolveStagePolicy } from '../../dev-flow-support/assets/devflow-policy.mjs'
 import { parseToml } from '../../dev-flow-support/assets/lib/toml-lite.mjs'
 import { authorizedEscalationOption, escalationOption, preflightCapability, preflightRetry } from './lib/preflight-capability.mjs'
 
@@ -99,7 +99,9 @@ export function escalationReport({ repo, defaultRef, role, rigor, retryContext }
     const ref = trustedRef(repo, defaultRef)
     const selection = rigor === undefined ? {} : { rigor }
     const present = git(repo, ['ls-tree', '--full-tree', '--name-only', ref, '--', '.devflow.toml']).trim() !== ''
-    const policy = present ? resolvePolicy(parseToml(git(repo, ['show', `${ref}:.devflow.toml`])), selection) : resolveAbsentPolicy(selection)
+    // The stage entry point (harmon-devkit#2268): a v3 policy is accepted and
+    // reported unavailable as indeterminate; an older or mixed one is refused.
+    const policy = present ? resolveStagePolicy(parseToml(git(repo, ['show', `${ref}:.devflow.toml`])), selection) : resolveAbsentPolicy(selection)
     if (retryContext) {
       const registry = JSON.parse(git(repo, ['show', `${ref}:agent-registry.json`]))
       return { option: authorizedEscalationOption(policy, registry, retryContext) }

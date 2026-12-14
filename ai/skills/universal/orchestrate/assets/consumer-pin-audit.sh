@@ -2,8 +2,9 @@
 # consumer-pin-audit.sh — check that a repository's vendored-skill pin and its
 # `.devflow.toml` policy shape agree.
 #
-# Dev flow v2's stage skills operate under `schema_version = 2` and carry no
-# interpreter for the pre-v1 legacy shape or the v1 shape (harmon-devkit#604).
+# Dev flow's stage skills operate under `schema_version = 2` or `3` and carry
+# no interpreter for the pre-v1 legacy shape or the v1 shape
+# (harmon-devkit#604, #2268).
 # Skills sync and the harmon-init `copier update` run on independent cadences,
 # so the two halves migrate at different times, and both orders of skew are
 # real:
@@ -20,13 +21,15 @@
 #
 # What "the vendored skills require" is read from the skills themselves, not
 # from a version table this script would have to keep current: every stage
-# skill that resolves policy ships `assets/policy-contract.json` declaring its
-# `policy_schema_version`. The requirement is the SINGLE version every managed
-# contract agrees on — a schema version names an incompatible shape, not a
-# minimum capability level, so a managed set declaring two different versions
-# is refused as indeterminate rather than resolved to either one. A pre-v2
-# skill ships no such file and therefore requires nothing, which is exactly
-# right for an unadvanced pin.
+# skill that resolves policy ships `assets/policy-contract.json` declaring the
+# set of schema versions it reads (`policy_schema_versions`; an older contract
+# declares one `policy_schema_version`, read as a one-member set). The
+# requirement is the INTERSECTION of every managed contract's set — a schema
+# version names an incompatible shape, not a minimum capability level, so a
+# policy must declare a version every vendored skill lists, and a managed set
+# with no version in common is refused as indeterminate rather than resolved to
+# any one. A pre-v2 skill ships no such file and therefore requires nothing,
+# which is exactly right for an unadvanced pin.
 #
 # Usage:
 #   consumer-pin-audit.sh [--repo-root DIR] [--manifest FILE] [--policy FILE]
@@ -133,10 +136,11 @@ ref_predates_v2_skills() {
     fi
 }
 
-# The schema version the shipped reader can operate under. Used only to warn
-# when a policy has moved ahead of the toolchain — the requirement itself is
-# still read from the vendored contracts, never from this constant.
-POLICY_SCHEMA_VERSION_SUPPORTED=2
+# The newest schema version the shipped reader can operate under (it reads 2
+# and 3). Used only to warn when a policy has moved ahead of the toolchain —
+# the requirement itself is still read from the vendored contracts, never from
+# this constant.
+POLICY_SCHEMA_VERSION_SUPPORTED=3
 
 die() {
     echo "consumer-pin-audit: $*" >&2
@@ -180,8 +184,8 @@ assert_sane_name() {
 #   * the VENDORED STATE disagrees with itself — a provenance stamp missing
 #     its `# ref:`/`# managed:` lines, a managed name with no directory or no
 #     `SKILL.md` payload, vendored contract-carrying skills with no stamp at
-#     all (an interrupted sync), a contract whose version is not a positive
-#     integer, or managed contracts that do not agree on one version.
+#     all (an interrupted sync), a contract whose versions are not positive
+#     integers, or managed contracts that share no version.
 indeterminate() {
     echo "consumer-pin-audit: indeterminate — $*" >&2
     echo "consumer-pin-audit: an input the shared reader refuses, or a stamp inconsistent with the tree, is never a pass" >&2
@@ -191,7 +195,7 @@ indeterminate() {
 # The policy shapes the audit can give a pin verdict on. `absent` is this
 # script's own sentinel for "no policy file"; every other value the reader can
 # return (`mixed`, `unknown`) is incoherent by the invariant above.
-COHERENT_POLICY_SHAPES="v2 v1 legacy absent"
+COHERENT_POLICY_SHAPES="v3 v2 v1 legacy absent"
 
 repo_root="."
 manifest=""
@@ -504,16 +508,17 @@ fi
 # ── what those skills require of the policy ──────────────────────────────────
 
 # A policy schema version names an INCOMPATIBLE SHAPE, not a minimum
-# capability level (the reader itself requires `schema_version === 2`
-# exactly), so the vendored skills must agree on ONE version and the policy
-# must equal it. Challenge round 2, confirmed: aggregating to the highest
-# declared version and comparing with `-ge` let a version-2 skill be reported
-# satisfied by a hypothetical version-3 policy — a shape it cannot read.
-# Two different declared versions among the vendored skills is a broken
-# vendored set that no single policy can satisfy, so it is indeterminate here
-# rather than silently resolved to either one.
+# capability level, so each vendored skill lists the versions it reads and the
+# policy must declare one that EVERY vendored skill lists. Challenge round 2,
+# confirmed: aggregating to the highest declared version and comparing with
+# `-ge` let a version-2 skill be reported satisfied by a version-3 policy — a
+# shape it cannot read. Sets with no version in common are a broken vendored
+# set that no single policy can satisfy, so that is indeterminate here rather
+# than silently resolved to any one version (harmon-devkit#2268).
 required=0
-declared_versions=""
+required_max=0
+common_versions=""
+seen_contract=no
 requiring_skills=""
 while IFS= read -r skill_name; do
     [ -n "$skill_name" ] || continue
@@ -540,35 +545,73 @@ while IFS= read -r skill_name; do
     fi
     contract="$dest/$skill_name/assets/policy-contract.json"
     [ -f "$contract" ] || continue
+    # Exactly one declaration: the set (`policy_schema_versions`) or an older
+    # contract's single version (`policy_schema_version`). Both at once could
+    # disagree, so that is indeterminate rather than a choice between them.
+    # Exactly one JSON object: jq reads concatenated documents one by one, so
+    # two objects would otherwise union their versions (harmon-devkit#2268).
+    contract_docs="$(jq -s 'if length == 1 and (.[0] | type) == "object" then "one" else length end' "$contract" 2>/dev/null || echo unreadable)"
+    [ "$contract_docs" = '"one"' ] ||
+        indeterminate "'$contract' must hold exactly one JSON object (found: $contract_docs)"
+    has_set="$(jq -r 'has("policy_schema_versions")' "$contract" 2>/dev/null || true)"
+    has_one="$(jq -r 'has("policy_schema_version")' "$contract" 2>/dev/null || true)"
+    if [ "$has_set" = true ] && [ "$has_one" = true ]; then
+        indeterminate "'$contract' declares both policy_schema_versions and policy_schema_version — declare the set alone"
+    fi
     # Check the JSON TYPE, not the rendered text: `jq -r` prints the string
     # "2" and the number 2 identically, so a digit test alone accepted
     # malformed metadata. Codex cloud review round 2, confirmed.
-    jq -e '(.policy_schema_version | type) == "number"' "$contract" >/dev/null 2>&1 ||
-        indeterminate "'$contract' must declare policy_schema_version as a JSON number, not a string or other type"
-    declared="$(jq -r '.policy_schema_version // empty' "$contract" 2>/dev/null || true)"
-    # A contract version must be a POSITIVE integer — the coherence invariant
-    # again: `0` and a non-integer are both indistinguishable from "declares
-    # no contract", so trusting either would let a damaged contract read as a
-    # legitimate pre-v2 skill.
-    case "$declared" in
-    '' | *[!0-9]*)
-        indeterminate "'$contract' declares no integer policy_schema_version"
-        ;;
-    esac
-    [ "$declared" -gt 0 ] ||
-        indeterminate "'$contract' declares policy_schema_version $declared — it must be positive; 0 is indistinguishable from a skill that declares no contract at all"
-    declared_versions="$declared_versions $declared"
+    if [ "$has_set" = true ]; then
+        jq -e '(.policy_schema_versions | type) == "array" and (.policy_schema_versions | length) > 0 and all(.policy_schema_versions[]; type == "number")' "$contract" >/dev/null 2>&1 ||
+            indeterminate "'$contract' must declare policy_schema_versions as a non-empty array of JSON numbers"
+        declared="$(jq -r '.policy_schema_versions[]' "$contract" 2>/dev/null || true)"
+    else
+        jq -e '(.policy_schema_version | type) == "number"' "$contract" >/dev/null 2>&1 ||
+            indeterminate "'$contract' must declare policy_schema_version as a JSON number, not a string or other type"
+        declared="$(jq -r '.policy_schema_version // empty' "$contract" 2>/dev/null || true)"
+    fi
+    # Every contract version must be a POSITIVE integer — the coherence
+    # invariant again: `0` and a non-integer are both indistinguishable from
+    # "declares no contract", so trusting either would let a damaged contract
+    # read as a legitimate pre-v2 skill.
+    [ -n "$declared" ] || indeterminate "'$contract' declares no integer policy schema version"
+    skill_versions=""
+    for v in $declared; do
+        case "$v" in
+        *[!0-9]*) indeterminate "'$contract' declares no integer policy schema version ($v)" ;;
+        esac
+        [ "$v" -gt 0 ] ||
+            indeterminate "'$contract' declares policy schema version $v — it must be positive; 0 is indistinguishable from a skill that declares no contract at all"
+        skill_versions="$skill_versions $v"
+    done
+    # shellcheck disable=SC2086 # deliberate word-splitting: collapse to a set
+    skill_versions="$(printf '%s\n' $skill_versions | sort -n -u | paste -sd' ' -)"
+    if [ "$seen_contract" = no ]; then
+        common_versions="$skill_versions"
+        seen_contract=yes
+    else
+        kept=""
+        for v in $common_versions; do
+            case " $skill_versions " in
+            *" $v "*) kept="$kept $v" ;;
+            esac
+        done
+        common_versions="$kept"
+    fi
+    all_declared="${all_declared:-} $skill_name=[$(printf '%s' "$skill_versions" | tr ' ' ,)]"
     requiring_skills="$requiring_skills $skill_name"
 done <<EOF
 $managed
 EOF
-# shellcheck disable=SC2086 # deliberate word-splitting: collapse to a set
-declared_versions="$(printf '%s\n' $declared_versions | sort -u | paste -sd, -)"
-case "$declared_versions" in
-'') required=0 ;;
-*,*) indeterminate "the vendored skills declare more than one policy schema version ($declared_versions) — no single policy can satisfy that set; re-run 'task sync:skills' so every vendored skill comes from one pin" ;;
-*) required="$declared_versions" ;;
-esac
+if [ "$seen_contract" = yes ]; then
+    # shellcheck disable=SC2086 # deliberate word-splitting: rebuild as a CSV
+    required="$(printf '%s\n' $common_versions | sort -n -u | paste -sd, -)"
+    [ -n "$required" ] ||
+        indeterminate "the vendored skills share no policy schema version (${all_declared# }) — no single policy can satisfy that set; re-run 'task sync:skills' so every vendored skill comes from one pin"
+    required_max="${required##*,}"
+fi
+# The requirement as prose: "3", "2 or 3".
+required_text="$(printf '%s' "$required" | sed 's/,\([^,]*\)$/ or \1/; s/,/, /g')"
 # shellcheck disable=SC2086 # deliberate word-splitting: rebuild as a sorted CSV
 requiring_skills="$(printf '%s\n' $requiring_skills | sort -u | paste -sd, -)"
 [ -n "$requiring_skills" ] || requiring_skills=none
@@ -598,11 +641,12 @@ if [ -f "$policy" ]; then
     migration="$(printf '%s' "$detect_out" | jq -r '.migration // ""')"
     # #850: cross-check the reader's exit status against the reported shape.
     # Exit 1 is the reader's "I refuse this policy" signal, used for older and
-    # mixed shapes. A reader that exits 1 but reports shape 'v2' is a
+    # mixed shapes. A reader that exits 1 but reports shape 'v2' or 'v3' is a
     # contradiction: the status says refused, the shape says compatible. Exit 0
-    # remains the only accepted signal for a v2-compatible verdict.
-    if [ "$detect_status" -eq 1 ] && [ "$shape" = v2 ]; then
-        indeterminate "policy reader exited 1 (refusing the policy) but reported shape 'v2' — the exit status and the reported shape contradict; the reader's refusal is authoritative"
+    # remains the only accepted signal for a compatible verdict, v3 included
+    # (harmon-devkit#2268).
+    if [ "$detect_status" -eq 1 ] && { [ "$shape" = v2 ] || [ "$shape" = v3 ]; }; then
+        indeterminate "policy reader exited 1 (refusing the policy) but reported shape '$shape' — the exit status and the reported shape contradict; the reader's refusal is authoritative"
     fi
     # The reader reports the POLICY's own declared schema version, and null
     # for a shape that declares none.
@@ -636,7 +680,10 @@ if [ "$shape" = unknown ] && [ "$policy_version" -gt "$POLICY_SCHEMA_VERSION_SUP
     policy_is_coherent=yes
 fi
 if [ "$policy_is_coherent" = no ]; then
-    if [ "$shape" = unknown ] && [ "$policy_version" -gt 0 ] && [ "$policy_version" -le "$POLICY_SCHEMA_VERSION_SUPPORTED" ]; then
+    if [ "$shape" = mixed ]; then
+        # The reader's message names the stray older-shape keys and the repair.
+        indeterminate "policy '$policy' mixes shapes, so no pin verdict applies until it is repaired — ${migration:-the reader gave no repair message}"
+    elif [ "$shape" = unknown ] && [ "$policy_version" -gt 0 ] && [ "$policy_version" -le "$POLICY_SCHEMA_VERSION_SUPPORTED" ]; then
         indeterminate "policy '$policy' has shape '$shape' but declares schema_version $policy_version (at or below the supported $POLICY_SCHEMA_VERSION_SUPPORTED) — an incomplete marker set for a version this reader should recognize is malformed, not ahead of the toolchain; the delta spec requires it be rejected rather than guessed into either shape"
     else
         indeterminate "policy '$policy' has shape '$shape' and declares no usable schema version — the reader cannot classify it as exactly one recognized shape, and the delta spec requires such a marker set be rejected rather than guessed into one. ${migration:-}"
@@ -656,7 +703,30 @@ fi
 # below rather than being trivially satisfied by every policy.
 
 satisfied=no
-[ "$required" -gt 0 ] && [ "$shape" = v2 ] && [ "$policy_version" -eq "$required" ] && satisfied=yes
+policy_in_required=no
+case ",$required," in
+*",$policy_version,"*) policy_in_required=yes ;;
+esac
+# The one required version to publish: the matched version when the policy
+# declares one the skills accept, the sole member of a one-version set, and
+# otherwise null — the set itself is published beside it.
+case "$required" in
+0) required_published=0 ;;
+*)
+    if [ "$policy_in_required" = yes ]; then
+        required_published="$policy_version"
+    elif [ "$required" = "${required%,*}" ]; then
+        required_published="$required"
+    else
+        required_published=null
+    fi
+    ;;
+esac
+if [ "$required" != 0 ] && [ "$policy_in_required" = yes ]; then
+    case "$shape:$policy_version" in
+    v2:2 | v3:3) satisfied=yes ;;
+    esac
+fi
 
 # #859: `detect` answers "what shape is this", not "can the stages run against
 # it". Resolve every detected-v2 policy BEFORE selecting any verdict — not only
@@ -674,7 +744,7 @@ satisfied=no
 # rather than a verdict, because "the reader says no" is never a pass and is
 # also not the `incompatible` the exit-1 code means (that one names a SHAPE
 # mismatch the pin can describe).
-if [ "$shape" = v2 ]; then
+if [ "$shape" = v2 ] || [ "$shape" = v3 ]; then
     resolve_err=""
     set +e
     resolve_err="$(node "$reader" resolve --policy "$policy" --json 2>&1 >/dev/null)"
@@ -690,7 +760,7 @@ if [ "$vendored" = no ]; then
     status=not-vendored
     code=0
     detail="no '.SKILLS_PROVENANCE' stamp under '$dest', so no skills are vendored here — the source.ref '$manifest_ref' in $manifest states an intent, not a state. Run 'task sync:skills' to vendor them, then re-run this audit. NOTE: with no stamp this audit cannot tell a contract-free local skill from the residue of an interrupted PRE-v2 sync, because sync-skills.sh's own rule is that nothing is managed without provenance; run 'task verify:skills', which clones the pinned ref and diffs, for that question."
-elif [ "$required" -eq 0 ]; then
+elif [ "$required" = 0 ]; then
     # No vendored skill declares a requirement, so `satisfied` is not the
     # question here — whether the POLICY has migrated ahead of the pin is. And
     # "ahead of the pin" is decided by the RELEASE BOUNDARY, not by which skill
@@ -730,7 +800,7 @@ elif [ "$required" -eq 0 ]; then
             status=pin-lag
             code=3
             detail="the policy has migrated to schema_version $policy_version but the pin $vendored_ref predates $V2_SKILLS_FIRST_RELEASE, the first release shipping the version-2 stage skills, so nothing vendored declares a policy contract — advance source.ref in $manifest to a release whose stage skills declare policy_schema_version $policy_version, then re-run 'task sync:skills'"
-            if [ "$policy_version" -ne "$POLICY_SCHEMA_VERSION_SUPPORTED" ]; then
+            if [ "$policy_version" -gt "$POLICY_SCHEMA_VERSION_SUPPORTED" ]; then
                 detail="$detail. Note that this reader supports schema_version $POLICY_SCHEMA_VERSION_SUPPORTED, so no released skill set is known to declare $policy_version yet — treat this as a policy ahead of the toolchain rather than a pin you can simply advance"
             fi
         fi
@@ -746,28 +816,28 @@ elif [ "$required" -eq 0 ]; then
 elif [ "$satisfied" = yes ]; then
     status=compatible
     code=0
-    detail="the skills vendored at $vendored_ref require schema_version $required and the policy declares schema_version $policy_version (requiring skills: $requiring_skills)"
+    detail="the skills vendored at $vendored_ref require schema_version $required_text and the policy declares schema_version $policy_version (requiring skills: $requiring_skills)"
 else
     status=incompatible
     code=1
     if [ "$shape" = absent ]; then
-        detail="the skills vendored at $vendored_ref require schema_version $required (requiring skills: $requiring_skills) but '$policy' does not exist — render it with 'copier update' before running any Dev flow stage"
+        detail="the skills vendored at $vendored_ref require schema_version $required_text (requiring skills: $requiring_skills) but '$policy' does not exist — render it with 'copier update' before running any Dev flow stage"
     else
-        if [ "$policy_version" -gt "$required" ]; then
+        if [ "$policy_version" -gt "$required_max" ]; then
             # The reader's migration message says "migrate to schema_version
             # 2", which for a policy ALREADY past 2 is a downgrade that could
             # never make these skills compatible. Codex cloud review,
             # confirmed. Point at newer skills instead, as the contract-free
             # branch already does.
-            detail="the policy declares schema_version $policy_version but the skills vendored at $vendored_ref declare schema_version $required (requiring skills: $requiring_skills) — the policy is ahead of these skills, so advance source.ref in $manifest to a release whose stage skills declare schema_version $policy_version rather than migrating the policy backwards"
-        elif [ "$required" -gt "$POLICY_SCHEMA_VERSION_SUPPORTED" ]; then
+            detail="the policy declares schema_version $policy_version but the skills vendored at $vendored_ref declare schema_version $required_text (requiring skills: $requiring_skills) — the policy is ahead of these skills, so advance source.ref in $manifest to a release whose stage skills declare schema_version $policy_version rather than migrating the policy backwards"
+        elif [ "${required%%,*}" -gt "$POLICY_SCHEMA_VERSION_SUPPORTED" ]; then
             # #846: the reader's migration message says "migrate to
             # schema_version 2", but these skills need a version ABOVE
             # what this reader supports — copier update to the schema-2
             # template can never satisfy them.
-            detail="the skills vendored at $vendored_ref require schema_version $required (requiring skills: $requiring_skills) but the policy is '$shape', declaring schema_version $policy_version — upgrade the policy tooling to one that supports schema_version $required rather than running 'copier update' to the schema-$POLICY_SCHEMA_VERSION_SUPPORTED template, which cannot satisfy these skills"
+            detail="the skills vendored at $vendored_ref require schema_version $required_text (requiring skills: $requiring_skills) but the policy is '$shape', declaring schema_version $policy_version — upgrade the policy tooling to one that supports schema_version $required_text rather than running 'copier update' to the current template, which cannot satisfy these skills"
         else
-            detail="the skills vendored at $vendored_ref require schema_version $required (requiring skills: $requiring_skills) but the policy is '$shape', declaring schema_version $policy_version — $migration"
+            detail="the skills vendored at $vendored_ref require schema_version $required_text (requiring skills: $requiring_skills) but the policy is '$shape', declaring schema_version $policy_version — $migration"
         fi
     fi
 fi
@@ -784,20 +854,22 @@ if [ "$as_json" = yes ]; then
         --arg requiring_skills "$requiring_skills" \
         --arg v2_skills_first_release "$V2_SKILLS_FIRST_RELEASE" \
         --arg detail "$detail" \
-        --argjson required "$required" \
+        --argjson required "$required_published" \
+        --argjson required_set "[${required/#0/}]" \
         --argjson exit_code "$code" \
         '{status: $status, exit_code: $exit_code, vendored: ($vendored == "yes"),
           pin: $pin, pin_source: $pin_source,
           manifest_ref: $manifest_ref, policy_shape: $shape,
           policy_schema_version: $policy_version,
           required_policy_schema_version: $required,
+          required_policy_schema_versions: $required_set,
           requiring_skills: $requiring_skills,
           v2_skills_first_release: $v2_skills_first_release,
           detail: $detail}'
 else
     echo "pin:             $vendored_ref (from $pin_source; manifest declares $manifest_ref)"
     echo "policy shape:    $shape (declares schema_version $policy_version)"
-    echo "skills require:  schema_version $required (requiring skills: $requiring_skills)"
+    echo "skills require:  schema_version $required_text (requiring skills: $requiring_skills)"
     echo "status:          $status"
     echo "$detail"
 fi

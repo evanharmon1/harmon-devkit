@@ -49,7 +49,10 @@ run directory, and the active run identity. The policy is a
 `dev-flow-support/assets/devflow-policy.mjs`; this skill carries no interpreter for the legacy
 or v1 shape, and a reader refusal is a blocker carrying the reader's own
 migration message, never grounds to hand-decode the file or guess a cap
-(harmon-devkit#604). Create the record directory before
+(harmon-devkit#604). A `schema_version = 3` policy is accepted and stops as
+indeterminate at the stage entry point (`resolveStagePolicy`, which
+`assets/record-pass.sh` and the exit engine use), naming the v3 semantics the
+reader has not resolved yet (harmon-devkit#2268); that stop is a blocker too. Create the record directory before
 the first dispatch and retain `run.json`, `policy.json`, `passes/`,
 `adjudications/`, and `verdict.json` there; `/integrate` consumes that exact
 directory. Capture and refresh base and canonical head before every logical

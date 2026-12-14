@@ -98,7 +98,11 @@ try {
   const rigor = o.rigor ?? read(join(directory, 'policy.json')).rigor.level;
   const policyDoc = reader.readBranchPolicy(resolve(root, o.policy));
   const mergeBaseDoc = o['merge-base-policy'] ? reader.readBranchPolicy(realpathSync(resolve(root, o['merge-base-policy']))) : undefined;
-  const resolution = reader.resolvePolicy(policyDoc, { rigor, mergeBaseDoc, mergeBasePolicyAbsent: Boolean(o['merge-base-policy-absent']) });
+  // The stage entry point (harmon-devkit#2268) accepts a v3 policy and stops
+  // it as indeterminate (exit 2). A governing engine's reader that predates it
+  // has only resolvePolicy, which refuses v3 itself.
+  const resolveStage = reader.resolveStagePolicy ?? reader.resolvePolicy;
+  const resolution = resolveStage(policyDoc, { rigor, mergeBaseDoc, mergeBasePolicyAbsent: Boolean(o['merge-base-policy-absent']) });
   const errors = reader.crossValidate(resolution, null, null).filter((e) => !e.startsWith('indeterminate:'));
   if (errors.length) fail(`policy fails cross-validation: ${errors[0]}`);
   const requests = (flag) => extra.filter((_, i) => i % 2 === 1 && extra[i - 1] === flag);
