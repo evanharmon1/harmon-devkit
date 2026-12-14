@@ -68,6 +68,12 @@ exercise() (
         -d github_remote_create=false -d github_release_init=false -d run_task_install=false \
         "$work/$pin" "$dest"
     cd "$dest"
+    if [ "$profile" = iac ]; then
+        # Lock the fixture before its baseline commit. The template allows
+        # multiple Black releases, but this one caught the v0.80.0 regression.
+        uv lock --upgrade-package 'black==26.10.1'
+        export UV_LOCKED=1
+    fi
     git init -q -b main
     git add -A
     fixture_commit . 'test: rendered consumer'
@@ -95,6 +101,12 @@ exercise() (
     git ls-files --error-unmatch .claude/skills/claim/assets/claim-transaction.sh >/dev/null
     fixture_commit . "test: sync candidate into consumer"
     task verify:skills
+    if [ "$profile" = iac ]; then
+        git ls-files --error-unmatch .claude/skills/repo-audit/assets/validate-report.py >/dev/null
+        # Check both views of the synced tree. A bare render also contains
+        # Init-owned hooks outside the skills release with independent drift.
+        task lint:python -- .claude/skills .agents/skills
+    fi
     if [ "$profile" = general ]; then
         # Includes check, schema tests and the cleanup contract. The other
         # profiles need application dependencies absent from a bare render.
@@ -110,9 +122,9 @@ exercise() (
 )
 
 render_release v5.22.5 dd792bfe7da6657563f8a07bd0462e2bd36d8174
+exercise v5.22.5 iac true
 exercise v5.22.5 general false
 exercise v5.22.5 web-astro true
-exercise v5.22.5 iac true
 # v5.22.4 is the deployed template immediately before the ShellCheck bump.
 # Its lint wrapper verifies the version before it checks any files.
 if [ -n "${CONSUMER_SHELLCHECK:-}" ]; then
