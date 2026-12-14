@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Releases are cut manually with `task release:patch|minor|major` (never
 automatically on merge).
 
+## [0.80.0](https://github.com/evanharmon1/harmon-devkit/compare/v0.79.1...v0.80.0) (2026-12-14)
+
+
+### Features
+
+* **dev-flow-support:** accept a schema v3 policy in every stage skill ([#2441](https://github.com/evanharmon1/harmon-devkit/issues/2441)) ([4d34339](https://github.com/evanharmon1/harmon-devkit/commit/4d34339d1da3c088073d041524ab2260df33facb))
+* **devflow-policy:** define the schema v3 policy file shape with conformance fixtures ([#2383](https://github.com/evanharmon1/harmon-devkit/issues/2383)) ([b353240](https://github.com/evanharmon1/harmon-devkit/commit/b3532409dd4699405531b3bc5b833f91bdc3b6e6))
+* **devflow-policy:** read schema v3 and resolve the orchestration and run scopes ([#2434](https://github.com/evanharmon1/harmon-devkit/issues/2434)) ([3917b6b](https://github.com/evanharmon1/harmon-devkit/commit/3917b6b6fe3ca7030b028b7ea7cd7f533eb55594))
+* **orchestrate:** dispatch from the ready set instead of numbered waves ([#2427](https://github.com/evanharmon1/harmon-devkit/issues/2427)) ([33b8622](https://github.com/evanharmon1/harmon-devkit/commit/33b8622b95b8ffd121c9abd682ec5c1e0b73327f))
+* **plan:** add batches, lane bases and the ready-set inputs to the plan schema ([#2392](https://github.com/evanharmon1/harmon-devkit/issues/2392)) ([cb839a4](https://github.com/evanharmon1/harmon-devkit/commit/cb839a48b876b3fff9ba34715f59bb41ce160d92))
+* **repo-audit:** track findings in an evergreen collector ([#2397](https://github.com/evanharmon1/harmon-devkit/issues/2397)) ([8b205e0](https://github.com/evanharmon1/harmon-devkit/commit/8b205e0fe4f770590e88051294e7901085510f31))
+* **repo-audit:** verify findings and add specialized audit checks ([#2390](https://github.com/evanharmon1/harmon-devkit/issues/2390)) ([9703f60](https://github.com/evanharmon1/harmon-devkit/commit/9703f60e1573ae44090b834307f7e0e43b9eb9a2))
+* **review:** fix confirmed P2 findings before the lane PR merges ([#2431](https://github.com/evanharmon1/harmon-devkit/issues/2431)) ([326bb84](https://github.com/evanharmon1/harmon-devkit/commit/326bb843b15614909ac01baf922837caceae165c))
+* **skills:** add repo audit and fix pilot findings ([#2385](https://github.com/evanharmon1/harmon-devkit/issues/2385)) ([8a514d5](https://github.com/evanharmon1/harmon-devkit/commit/8a514d5285857ce8ce0c1f7c30234b4c998dcb52))
+* **track-work:** collect P3 findings in one issue per area ([#2439](https://github.com/evanharmon1/harmon-devkit/issues/2439)) ([d115dc5](https://github.com/evanharmon1/harmon-devkit/commit/d115dc5c54475d7536e542a96279b37b4f0bcb9f))
+
+
+### Bug Fixes
+
+* **devflow-policy:** refuse a non-string spend pointer instead of disabling spend limits ([#2430](https://github.com/evanharmon1/harmon-devkit/issues/2430)) ([f96e200](https://github.com/evanharmon1/harmon-devkit/commit/f96e2002d3a82d82d99533a87e7fe6819b97e6e3))
+* **devflow-policy:** refuse malformed registry collections instead of crashing ([#2408](https://github.com/evanharmon1/harmon-devkit/issues/2408)) ([1661a7d](https://github.com/evanharmon1/harmon-devkit/commit/1661a7d4b5c3735e91f1507387f9c004a7aa20c5))
+* **devflow-policy:** reject malformed v2 policy input instead of accepting it ([#2407](https://github.com/evanharmon1/harmon-devkit/issues/2407)) ([0ac302a](https://github.com/evanharmon1/harmon-devkit/commit/0ac302a817dfd0e78d8cb687edef76bc9d65a99f))
+* **orchestrate:** provision a reactivated lane whose branch is ahead of the plan base ([#2402](https://github.com/evanharmon1/harmon-devkit/issues/2402)) ([fb404d1](https://github.com/evanharmon1/harmon-devkit/commit/fb404d151d137401136242b58c32551efdfee8f6))
+* **run-record:** bind stage advance to the read record and active generation ([#2436](https://github.com/evanharmon1/harmon-devkit/issues/2436)) ([2459aa8](https://github.com/evanharmon1/harmon-devkit/commit/2459aa845cdc680799441ebd130637af03259013))
+* **scripts:** keep setup-remote liveness correct across wall-clock steps ([#2386](https://github.com/evanharmon1/harmon-devkit/issues/2386)) ([d39cd72](https://github.com/evanharmon1/harmon-devkit/commit/d39cd7246e113ec1a93d4e747c2ae587ab821135))
+* **skills:** validate selections and verify artifact identity ([#2400](https://github.com/evanharmon1/harmon-devkit/issues/2400)) ([5c08541](https://github.com/evanharmon1/harmon-devkit/commit/5c08541c1c2d9d3b0a45af6da568d69db5e12d45))
+* **tests:** make the post-evidence and readiness tests deterministic under host load ([#2420](https://github.com/evanharmon1/harmon-devkit/issues/2420)) ([893605d](https://github.com/evanharmon1/harmon-devkit/commit/893605de9ba4621042f4229805936a75b158c750))
+* validate skills releases against downstream consumer toolchains ([#2444](https://github.com/evanharmon1/harmon-devkit/issues/2444)) ([b2b56ce](https://github.com/evanharmon1/harmon-devkit/commit/b2b56cec05663455f2ad99a1d75d32a25c708812))
+
 ## [0.79.1](https://github.com/evanharmon1/harmon-devkit/compare/v0.79.0...v0.79.1) (2026-12-10)
 
 

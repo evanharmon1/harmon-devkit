@@ -58,6 +58,7 @@ tasks:
       - task: guard:closing-keywords
       - task: verify
       - task: test:devcontainer:permissions
+      - task: test:skills-consumers
       - task: security
 
   verify:
@@ -132,6 +133,7 @@ tasks:
       - task: test:claude-workflow-result
       - task: test:release-title
       - task: test:notify-release
+      - task: test:skills-sync-report
       - task: test:claim-release-merged
       - task: test:claim-skill
       - task: test:setup-github
@@ -486,6 +488,11 @@ tasks:
     desc: Schema-check the machine-readable agent registry and its cross-record invariants
     cmds:
       - ./scripts/test-agent-registry.sh
+
+  test:skills-consumers:
+    desc: Render pinned Init consumers and exercise the working skills tree (network)
+    cmds:
+      - ./scripts/test-skills-consumers.sh
 
   test:skills-template-compatibility:
     desc: Exercise selected skills against the consumer cleanup contract before publication
@@ -855,6 +862,16 @@ tasks:
     desc: Unit-test the release-content title guard (require-release-title.sh)
     cmds:
       - ./scripts/test-release-title.sh
+
+  skills:sync-report:
+    desc: Show the latest scheduled sync result in each named repository
+    cmds:
+      - ./scripts/skills-sync-report.sh {{.CLI_ARGS}}
+
+  test:skills-sync-report:
+    desc: Exercise the read-only sync report with offline GitHub responses
+    cmds:
+      - ./scripts/test-skills-sync-report.sh
 
   test:notify-release:
     desc: Unit-test the harmon-init release dispatch (offline, stubbed gh)

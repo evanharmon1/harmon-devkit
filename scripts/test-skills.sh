@@ -9715,6 +9715,9 @@ expect_ok "AC5: dev-flow-support stays out of the slash-command menu" \
     grep -q '^user-invocable: false$' "$AC5_SKILLS/dev-flow-support/SKILL.md"
 expect_ok "AC5: the package carries its own schemas copy" \
     test -f "$AC5_SKILLS/dev-flow-support/assets/schemas/result.envelope.schema.json"
+expect_ok "AC5: the vendored formatter pin matches the CI formatter" \
+    sh -c 'expected="$(sed -nE "s/^[[:space:]]*SHFMT_VERSION=([0-9]+\\.[0-9]+\\.[0-9]+)[[:space:]]*(#.*)?$/\\1/p" "$1/.github/actions/setup/action.yml")"; actual="$(cat "$2/dev-flow-support/assets/shfmt-version")"; [ -n "$expected" ] && [ "$expected" = "$actual" ]' sh \
+    "$repo" "$AC5_SKILLS"
 
 # run_vendored DESC EXPECT PATH INTERP — execute a vendored entrypoint from
 # INSIDE the consumer and require it to emit ITS OWN diagnostic, matched against

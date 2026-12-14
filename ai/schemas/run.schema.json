@@ -216,6 +216,39 @@
         }
       }
     },
+    "upward_overrides": {
+      "description": "Optional record of attributable operators' upward overrides of a converged challenge or review stage (harmon-devkit#2437): each authorizes exactly one extra pass, bound to its stage and to that stage's next unadjudicated round, within the resolved cap (above the cap, cap_authorizations is the authority). Written only by run-record.mjs upward-override, at most one per (stage, round). Spent is derived, never written: an entry is spent once adjudications/<stage>-r<round>.json exists in the run directory, and outstanding until then. run-record.mjs transition refuses an advance out of a stage with an outstanding override, and advance-to-integration.mjs stops on one.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["stage", "round", "actor", "instruction", "at"],
+        "properties": {
+          "stage": { "enum": ["challenge", "review"] },
+          "round": {
+            "description": "The extra round the override authorizes.",
+            "type": "integer",
+            "minimum": 1
+          },
+          "actor": {
+            "description": "Who gave the override: the operator's login or another attributable identity.",
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          },
+          "instruction": {
+            "description": "The operator's reason, verbatim.",
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          },
+          "at": {
+            "type": "string",
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$"
+          }
+        }
+      }
+    },
     "interventions": {
       "description": "Touchpoints between kickoff and gh pr ready: asked answers an implementer blocked_question; other records other human action; prompt records an answered harness approval prompt. The fields decision, command and answered_by are forbidden on asked and other entries. Answered prompts (kind prompt) never count against the success metric, which is unchanged; asked is reported separately — docs/glossary.md intervention.",
       "type": "array",
