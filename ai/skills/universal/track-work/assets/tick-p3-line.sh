@@ -29,8 +29,9 @@
 #         refused: close the collector with groom's close op instead.
 #
 # Every edit changes only the named lines (one line per tick, removed lines per
-# prune), proves every other line unchanged, and refuses a result the shared
-# structure pass rejects, such as a nested item left without its line. Like
+# prune), proves every other line unchanged, refuses a named line that has
+# nested items under it, and refuses a result the shared structure pass
+# rejects. Like
 # file-review-finding.sh's append, it re-reads the collector immediately before
 # `gh issue edit` and byte-compares it with the read it built the edit from,
 # rebuilding up to three times, then reads the edit back. An issue-body edit
@@ -229,6 +230,14 @@ while :; do
         exit 0
     fi
     targets || die "each --line must be open exactly once in $repo#$collector Acceptance criteria"
+    # A named line whose next line is an indented list item has nested items;
+    # removing it would reparent them onto the previous item.
+    LINES="$(tr '\n' ' ' <"$tmp/targets")" awk '
+      BEGIN { n = split(ENVIRON["LINES"], t, " "); for (i = 1; i <= n; i++) after[t[i] + 1] = 1 }
+      (NR in after) && /^[ \t]+([-*+]|[0-9]+[.)])[ \t]/ { nested = 1 }
+      END { exit nested }
+    ' "$tmp/collector.md" ||
+        die "refusing to $cmd: a named line has nested items under it; edit $repo#$collector by hand"
     [ "$cmd" = tick ] || [ "$(wc -l <"$tmp/tasks")" -gt "$(wc -l <"$tmp/targets")" ] ||
         die "pruning would leave $repo#$collector with no Acceptance criteria item; close the collector with groom's close op instead"
     LINES="$(tr '\n' ' ' <"$tmp/targets")" DONE="${done_line:-}" CMD="$cmd" awk '

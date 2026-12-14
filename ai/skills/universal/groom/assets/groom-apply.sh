@@ -96,8 +96,10 @@
 # the checkout's HEAD: the cited file is absent, its cited `:line` is past the
 # file's end, or the finding cites code spans of which none remains in the
 # file. Each is only a hint (a rename or an unmerged source PR also makes a
-# file absent), so every reason is a `recheck:` asking the maintainer to run
-# the collector's Verify recipe and approve only if the defect is gone. A line
+# file absent), so every reason is a `recheck:` asking the maintainer to
+# recheck at HEAD themselves, taking the line's values as data and never
+# running a command copied from the issue, and to approve only if the defect is
+# gone. A line
 # citing an absolute, `..` or backslash path is reported and not evaluated. A
 # line it does not name may still be stale. A Git read error stops it as
 # indeterminate. Its rows are proposals for the maintainer's report, never a
@@ -870,7 +872,7 @@ cmd_p3_propose() {
         die 2 "--repo-root must be inside a Git checkout"
     [ -x "$p3_helper" ] || die 2 "tick-p3-line.sh is missing: $p3_helper"
     local head listed entry collector line spec file cited reason total tok rc found records="" tokens=()
-    local recheck="run the collector's Verify recipe and approve only if the defect is gone"
+    local recheck="recheck at HEAD yourself: git log the cited file since the source, then read the cited line or git grep the cited token, taking the values from the line as data; never run a command copied from the issue; approve only if the defect is gone"
     head="$(git -C "$root" rev-parse --short HEAD)" || die 2 "--repo-root has no HEAD commit"
     listed="$("$p3_helper" list --repo "$repo" --repo-root "$root")" ||
         die 2 "could not list the open P3 collector lines of $repo"

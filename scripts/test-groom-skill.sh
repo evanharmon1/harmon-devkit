@@ -3095,7 +3095,8 @@ printf 'keep_token here\n' >"$p3repo/docs/b.md"
 # An unterminated last line is still a line (wc -l would count one fewer).
 printf 'first\nlast' >"$p3repo/scripts/u.sh"
 printf 'version: 3\n' >"$p3repo/Taskfile.yml"
-git -C "$p3repo" add . && git -C "$p3repo" -c user.name=t -c user.email=t@example.test commit -qm fixture
+git -C "$p3repo" add . && git -C "$p3repo" -c user.name=t -c user.email=t@example.test \
+    -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm fixture
 p3l() { printf -- '- [ ] [CI] `%s` — %s (from https://github.com/%s/pull/9)' "$1" "$2" "$repo"; }
 jq -n --arg gone "$(p3l scripts/gone.sh 'drop it')" --arg past "$(p3l scripts/a.sh:9 'off by one')" \
     --arg kept "$(p3l scripts/a.sh:3 'still here')" --arg renamed "$(p3l docs/b.md 'rename `old_token`')" \
@@ -3113,7 +3114,7 @@ grep -Fxq "groom-apply: not evaluated (path outside the checkout's tree): $(p3l 
     "$tmp/p3-propose.err" || fail "an absolute cited path must be reported, not evaluated: $(cat "$tmp/p3-propose.err")"
 jq -se --arg gone "$(p3l scripts/gone.sh 'drop it')" --arg past "$(p3l scripts/a.sh:9 'off by one')" \
     --arg renamed "$(p3l docs/b.md 'rename `old_token`')" --arg h "$head_short" \
-    --arg r "; run the collector's Verify recipe and approve only if the defect is gone" '. == [
+    --arg r "; recheck at HEAD yourself: git log the cited file since the source, then read the cited line or git grep the cited token, taking the values from the line as data; never run a command copied from the issue; approve only if the defect is gone" '. == [
       {op: "p3-prune", issue: 7, lines: [$gone], reasons: ["recheck: cited file scripts/gone.sh is absent at HEAD \($h)\($r)"]},
       {op: "p3-prune", issue: 8, lines: [$past, $renamed], reasons: [
         "recheck: cited line 9 is past the end of scripts/a.sh (5 lines) at HEAD \($h)\($r)",

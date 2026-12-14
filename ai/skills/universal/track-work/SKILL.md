@@ -1342,9 +1342,8 @@ fenced text is never a line.
   maintainer: it writes only with `--execute` under `GROOM_EXECUTE=1`, through
   groom's `p3-prune` plan row, and otherwise prints what it would remove. It
   refuses to leave Acceptance criteria with no item (close an all-stale
-  collector with groom's close op instead), and like every edit it refuses a
-  result the structure pass rejects, such as a nested item left without its
-  line.
+  collector with groom's close op instead). Like every edit, it refuses a line
+  that has nested items under it and a result the structure pass rejects.
 
 ### Delegated creation is a self-contained contract
 
