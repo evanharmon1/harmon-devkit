@@ -3029,13 +3029,10 @@ export function resolveStagePolicy(doc, opts = {}) {
 // only names on its rigor ladder: [rigor.by_risk] is a Risk mapping, not a
 // level), the [strategy.*] names, and the profiles ([profile.*] in v3, [run.*]
 // otherwise). A legacy or v1 file is listed too: a merge-base copy of either
-// governs during first adoption. A mixed or unknown file is refused with the
-// reader's message. Names only: resolve validates the tables they point at.
+// governs during first adoption. Names only: resolve validates the tables
+// they point at, and refuses a mixed or unknown file.
 export function policyCatalog(doc) {
   const detection = detectShape(doc);
-  if (detection.shape === "mixed" || detection.shape === "unknown") {
-    throw new PolicyError(shapeRefusalMessage(detection, { forOperating: true, declaredVersion: declaredSchemaVersion(doc), doc }));
-  }
   const isV3 = detection.shape === "v3";
   const table = (value) => (isPlainTable(value) ? value : {});
   const order = Array.isArray(doc.rigor_order) ? doc.rigor_order.filter((v) => typeof v === "string") : [];

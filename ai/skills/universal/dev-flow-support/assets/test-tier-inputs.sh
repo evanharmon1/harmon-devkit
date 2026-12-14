@@ -869,13 +869,8 @@ NODE
 ok
 
 echo "==> policySummary reads the policy through the reader, v2 and v3 (harmon-devkit#2268)"
-if need_fixtures 4; then
+if need_fixtures 3; then
     v3_policy="$fixture_dir/v3/base.toml"
-    mixed_policy="$scratch/mixed-v2.toml"
-    {
-        printf 'default_method = "plan"\n'
-        cat "$base_policy"
-    } >"$mixed_policy"
     summary_check() {
         HELPER="$helper" POLICY="$1" node --input-type=module -e "
 const { policySummary } = await import(process.env.HELPER);
@@ -894,11 +889,6 @@ if (!check(s)) { console.error(JSON.stringify(s)); process.exit(1); }
         ok
     else
         fail "a v3 policy summary lists its levels (never by_risk) and [profile.*] profiles: $(cat "$scratch/summary.err")"
-    fi
-    if summary_check "$mixed_policy" '(s) => typeof s.error === "string" && s.error.includes("default_method") && s.error.includes("remove those keys")' 2>"$scratch/summary.err"; then
-        ok
-    else
-        fail "a mixed policy is refused with the reader's repair message: $(cat "$scratch/summary.err")"
     fi
     by_risk_out="$(TRANSLATE_POLICY="$v3_policy" translate '{"labels":["rigor:by_risk"],"authorized_labels":["rigor:by_risk"]}' 2>&1 || true)"
     if printf '%s' "$by_risk_out" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const o=JSON.parse(s);process.exit(!o.args.includes("by_risk")&&o.warnings.some(w=>w.code==="rigor-label-unknown")?0:1)})' 2>/dev/null; then

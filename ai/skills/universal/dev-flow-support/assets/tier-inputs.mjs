@@ -691,8 +691,7 @@ function readJson(source) {
  * The names a rigor:/strategy: label may select under the policy at `file`,
  * read through the shared reader (devflow-policy.mjs readBranchPolicy and
  * policyCatalog), so this file decodes no policy table itself
- * (harmon-devkit#2268). A v2 or v3 file lists its rigor levels, strategies and
- * profiles; any other shape is refused with the reader's message. Only a path
+ * (harmon-devkit#2268): its rigor levels, strategies and profiles. Only a path
  * with no final entry in a resolvable directory takes the built-in fallback,
  * which supports only standard rigor and plan strategy (devflow-policy.mjs
  * resolveAbsentPolicy). A dangling symlink, an unresolvable or non-directory
