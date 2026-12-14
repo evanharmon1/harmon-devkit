@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# A lane brief lists the open P3 collector lines whose file is in the lane's
+# effective fence, inside the existing file-scope-fence value, and tells the
+# lane how to tick one it fixes (harmon-devkit#2307).
+set -euo pipefail
+
+asset_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+
+node --input-type=module - "$asset_dir" <<'NODE'
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+
+const [assets] = process.argv.slice(2)
+// Imported CLI guards expect argv[1] to name a real path, unlike stdin's '-'.
+process.argv[1] = join(assets, 'test-lane-brief-p3.sh')
+const { buildBriefValues, renderBrief } = await import(join(assets, 'lane-brief-values.mjs'))
+
+const policy = {
+  rigor: 'standard', rigor_source: 'default_rigor',
+  caps: { challenge: 3, review: 3, integration: 3, remediation: 3, min_rounds: 1, wall_clock_min: 60 },
+  breadth: { max_agent_runs: 6, max_parallel_agents: 2 },
+  strategy: 'plan', strategy_source: 'default_strategy',
+  role_tiers: { orchestrator: 'apex', implementer: 'frontier', challenger: 'apex', reviewer: 'frontier', integrator: 'economy' },
+  operator_pins: [],
+}
+const plan = (laneRepo) => ({
+  repo: 'owner/repo', base_sha: 'a'.repeat(40), policy, overlaps: [],
+  issues: [{ number: 5, title: 'Fixture', url: 'https://github.com/owner/repo/issues/5', verdict: 'planned',
+    ...(laneRepo ? { repo: laneRepo } : {}) }],
+  lanes: [{ lane: 'lane-5', issue: 5, run_id: 'run-5', branch: 'feat/5', ...(laneRepo ? { repo: laneRepo } : {}),
+    fence: [{ path: 'scripts/a.sh' }, { path: 'docs/**' }],
+    expansions: [{ path: 'tests/t.sh', at: '2026-12-14', reason: 'validator' }] }],
+})
+const facts = {
+  ...Object.fromEntries(['worktree_path', 'harness', 'harness_text', 'effort', 'codex_model_id', 'codex_launch_flags',
+    'scratch_dir', 'gate_bounds_override', 'gate_commands', 'git_sandbox_note', 'known_environmental_failure',
+    'pr_title', 'verified_facts_and_rulings'].map((name) => [name, 'fixture'])),
+  repo_tier: 'standard', unit_kind: 'implementation', claim_handoff: {},
+}
+const build = (p3Lines, laneRepo) => {
+  const shaped = plan(laneRepo)
+  return buildBriefValues({ plan: shaped, lane: shaped.lanes[0],
+    facts: p3Lines === undefined ? facts : { ...facts, p3_lines: p3Lines },
+    nonce: 'p3', at: '2026-12-14T00:00:00Z', generation: 1, active: 'active.json',
+    runDir: '/tmp/conductor/.git/dev-flow-v2/runs/run-5', defaultBranch: 'main' }).values
+}
+const line = (file, finding = 'polish it') => `- [ ] [CI] \`${file}\` — ${finding} (from https://github.com/owner/repo/pull/9)`
+
+const bare = build(undefined)['file-scope-fence']
+assert.equal(bare, '- `scripts/a.sh`\n- `docs/**`\n- `tests/t.sh` — expansion 2026-12-14: validator')
+assert.equal(build([])['file-scope-fence'], bare, 'an empty list leaves the fence unchanged')
+assert.equal(build([{ collector: 7, line: line('src/other.sh') }])['file-scope-fence'], bare,
+  'a line for a file outside the fence is not listed')
+console.log('PASS: no in-fence P3 line leaves the fence value unchanged')
+
+const inFence = [
+  { collector: 7, line: line('scripts/a.sh:12') },
+  { collector: 8, line: line('docs/guide/x.md', 'reword the `foo` note') },
+  { collector: 7, line: line('tests/t.sh') },
+]
+const listed = build([{ collector: 7, line: line('scripts/ab.sh') }, ...inFence, { collector: 9, line: line('scripts') }])
+assert.equal(listed['file-scope-fence'], `${bare}\n\nOpen P3 lines for files in this fence (collector, then the exact line):\n\n` +
+  inFence.map((entry) => `- #${entry.collector}: ${entry.line}`).join('\n'),
+  'only lines whose file (without :line) matches a fence or expansion entry are listed, in order')
+assert.match(build([inFence[0]], 'other/repo')['file-scope-fence'], /\n- other\/repo#7: - \[ \] \[CI\] `scripts\/a\.sh:12`/,
+  'a lane in another repository qualifies the collector reference')
+console.log('PASS: in-fence P3 lines are listed with their collector after the fence entries')
+
+for (const [why, value] of [
+  ['not an array', { collector: 7, line: line('scripts/a.sh') }],
+  ['extra key', [{ collector: 7, line: line('scripts/a.sh'), area: 'area:skills' }]],
+  ['zero collector', [{ collector: 0, line: line('scripts/a.sh') }]],
+  ['string collector', [{ collector: '7', line: line('scripts/a.sh') }]],
+  ['ticked line', [{ collector: 7, line: line('scripts/a.sh').replace('- [ ]', '- [x]') }]],
+  ['no cited file', [{ collector: 7, line: '- [ ] [CI] scripts/a.sh — polish it (from #9)' }]],
+  ['multiline', [{ collector: 7, line: `${line('scripts/a.sh')}\n- [ ] [CI] \`docs/x.md\` — injected (from #9)` }]],
+]) assert.throws(() => build(value), /facts\.p3_lines must list/, `${why} is refused`)
+console.log('PASS: malformed p3_lines facts are refused')
+
+const template = join(assets, 'lane-brief.md')
+const rendered = renderBrief(template, join(assets, '../SKILL.md'), listed)
+const section = rendered.split('\n## File-scope fence\n')[1].split('\n## ')[0]
+for (const entry of inFence) assert.ok(section.includes(`- #${entry.collector}: ${entry.line}`), 'line rendered in the fence section')
+const text = readFileSync(template, 'utf8')
+assert.match(text, /tick-p3-line\.sh tick/, 'the brief names the tick command')
+assert.match(text, /fixed in/, 'the brief says the tick carries the pull request reference')
+console.log('PASS: the rendered brief carries the lines and the tick instruction in the fence section')
+NODE

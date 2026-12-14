@@ -1314,6 +1314,27 @@ helper only reports that it is due.
 Integrate's grouped follow-up filing must split P3s out to this path rather than
 filing them in the group; that wiring is a follow-up filed at integration.
 
+#### Listing, ticking and pruning collector lines
+
+`tick-p3-line.sh`, beside the filing helper, makes every other edit to a P3
+collector. It changes only the lines it names, proves every other byte
+unchanged, and uses the append's re-read, byte compare and read-back. It reads
+collectors through the same structure pass, so fenced text is never a line.
+
+- **`list`** (read-only) prints every open line of every open, scoped `(P3):`
+  collector as `[{"collector":N,"line":"- [ ] …"}]`. The orchestrator passes
+  that array as the lane fact `p3_lines`; the lane brief lists the lines whose
+  file is in the lane's fence, to fix in passing.
+- **`tick`** marks a line fixed: `- [ ] X` becomes `- [x] X — fixed in #<pr>`.
+  A P3 line is `[CI]` agent work, unlike a `(HUMAN):` or `(QA):` item, so the
+  lane whose pull request fixes it ticks it itself, once the draft exists, with
+  no further authorization. `--pr` must be an open or merged pull request from
+  the checkout's branch. A pull request later closed unmerged leaves its tick
+  wrong; restore that line with an ordinary approved edit.
+- **`prune`** removes lines. That is groom's decision, approved by the
+  maintainer: it writes only with `--execute` under `GROOM_EXECUTE=1`, through
+  groom's `p3-prune` plan row, and otherwise prints what it would remove.
+
 ### Delegated creation is a self-contained contract
 
 A brief delegating issue creation must carry the **target repository**, the

@@ -78,6 +78,15 @@ For every other out-of-fence edit, append a dated blocker naming the file and ex
 lines, then wait for an orchestrator-issued fence and overlap map. Its ownership
 check and attributed re-brief must precede the edit.
 
+Open P3 lines listed after the fence entries are optional polish from their
+area's P3 collector. Fix one in passing only when the fix is small and inside
+this fence; never widen scope for it. P3 lines are `[CI]` agent work, so once
+your draft pull request exists, tick each line it fixes yourself with
+track-work's helper:
+`tick-p3-line.sh tick --repo <owner/repo> --repo-root <worktree> --collector <N> --line '<the exact line>' --pr <pull request number>`.
+The line becomes `- [x] … — fixed in #<pull request number>`. Name each ticked
+line in your lane report.
+
 Live lanes and overlaps (shared files must name disjoint sections and their
 branch-update dependency): {{live-lane-overlaps}}
 

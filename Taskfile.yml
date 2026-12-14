@@ -475,6 +475,7 @@ tasks:
       - test:render-dev-flow
       - test:retro-run-report
       - test:lane-brief-template
+      - test:lane-brief-p3
       - test:lane-fences
       - test:lint-shell-robustness
       - test:lane-watch
@@ -626,6 +627,11 @@ tasks:
     desc: Render and validate the orchestrator lane-brief template contract
     cmds:
       - ./scripts/test-lane-brief-template.sh
+
+  test:lane-brief-p3:
+    desc: Check that a lane brief lists the open P3 collector lines in its fence
+    cmds:
+      - ./ai/skills/universal/orchestrate/assets/test-lane-brief-p3.sh
 
   test:lane-fences:
     desc: Verify orchestrated lane fence derivation and enforcement

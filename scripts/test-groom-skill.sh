@@ -3047,4 +3047,94 @@ else
     echo "   (skipped: no pty allocator available in this environment)"
 fi
 
+# ── groom-apply.sh: P3 collector prunes ────────────────────────────────────
+# groom-apply.sh proposes prunes read-only and applies an approved p3-prune row
+# only through track-work's tick-p3-line.sh, stubbed here (its own edits are
+# tested in scripts/test-file-review-finding.sh).
+p3tree="$tmp/p3skills"
+mkdir -p "$p3tree/groom/assets" "$p3tree/track-work/assets"
+cp ai/skills/universal/groom/assets/groom-apply.sh ai/skills/universal/groom/assets/validate-plan-row.sh \
+    "$p3tree/groom/assets/"
+cat >"$p3tree/track-work/assets/tick-p3-line.sh" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >>"${P3_LOG:?}"
+case "$1" in
+list) cat "${P3_LIST:?}" ;;
+prune)
+    case " $* " in
+    *' --execute '*) [ "${GROOM_EXECUTE:-0}" = 1 ] || exit 1 ;;
+    *) exit "${P3_DRY_RC:-0}" ;;
+    esac
+    ;;
+*) exit 9 ;;
+esac
+STUB
+chmod +x "$p3tree/track-work/assets/tick-p3-line.sh"
+p3apply="$p3tree/groom/assets/groom-apply.sh"
+p3repo="$tmp/p3repo"
+git init -q "$p3repo"
+mkdir -p "$p3repo/scripts" "$p3repo/docs"
+printf 'one\ntwo\nthree\nfour\nfive\n' >"$p3repo/scripts/a.sh"
+printf 'keep_token here\n' >"$p3repo/docs/b.md"
+git -C "$p3repo" add . && git -C "$p3repo" -c user.name=t -c user.email=t@example.test commit -qm fixture
+p3l() { printf -- '- [ ] [CI] `%s` — %s (from https://github.com/%s/pull/9)' "$1" "$2" "$repo"; }
+jq -n --arg gone "$(p3l scripts/gone.sh 'drop it')" --arg past "$(p3l scripts/a.sh:9 'off by one')" \
+    --arg kept "$(p3l scripts/a.sh:3 'still here')" --arg renamed "$(p3l docs/b.md 'rename `old_token`')" \
+    --arg cited "$(p3l docs/b.md 'reword `keep_token`')" --arg plain "$(p3l docs/b.md 'tighten the wording')" \
+    '[{collector: 7, line: $gone}, {collector: 7, line: $kept}, {collector: 8, line: $past},
+      {collector: 8, line: $renamed}, {collector: 8, line: $cited}, {collector: 8, line: $plain}]' >"$tmp/p3-list.json"
+head_short="$(git -C "$p3repo" rev-parse --short HEAD)"
+P3_LOG="$tmp/p3.log" P3_LIST="$tmp/p3-list.json" "$p3apply" p3-propose --repo "$repo" --repo-root "$p3repo" \
+    >"$tmp/p3-propose.jsonl" || fail "p3-propose failed"
+jq -se --arg gone "$(p3l scripts/gone.sh 'drop it')" --arg past "$(p3l scripts/a.sh:9 'off by one')" \
+    --arg renamed "$(p3l docs/b.md 'rename `old_token`')" --arg h "$head_short" '. == [
+      {op: "p3-prune", issue: 7, lines: [$gone], reasons: ["cited file scripts/gone.sh is absent at HEAD \($h)"]},
+      {op: "p3-prune", issue: 8, lines: [$past, $renamed], reasons: [
+        "cited line 9 is past the end of scripts/a.sh (5 lines) at HEAD \($h)",
+        "no code span the finding cites remains in docs/b.md at HEAD \($h)"]}]' "$tmp/p3-propose.jsonl" >/dev/null ||
+    fail "p3-propose must propose exactly the lines whose cited code is gone: $(cat "$tmp/p3-propose.jsonl")"
+grep -qvx -- "list --repo $repo --repo-root $p3repo" "$tmp/p3.log" && fail "p3-propose made a call other than list"
+while IFS= read -r p3_row; do
+    ./ai/skills/universal/groom/assets/validate-plan-row.sh --repo "$repo" --row "$p3_row" ||
+        fail "a proposed p3-prune row must be a valid plan row: $p3_row"
+done <"$tmp/p3-propose.jsonl"
+echo "PASS: p3-propose proposes, read-only, the lines whose cited file, line or code span is gone"
+
+head -1 "$tmp/p3-propose.jsonl" >"$tmp/p3-plan.jsonl"
+p3_run() {
+    : >"$tmp/p3.log"
+    rm -f "$tmp/p3-apply.log" "$tmp/p3-outcomes.jsonl"
+    env -u GROOM_EXECUTE P3_LOG="$tmp/p3.log" "$@" "$p3apply" apply-plan --repo "$repo" \
+        --plan-file "$tmp/p3-plan.jsonl" --log "$tmp/p3-apply.log" --outcomes "$tmp/p3-outcomes.jsonl" \
+        ${p3_execute:+--execute} >"$tmp/p3-out" 2>"$tmp/p3-err"
+}
+p3_execute="" && p3_run || fail "p3-prune dry run: $(cat "$tmp/p3-err")"
+grep -Fq "PLAN $p3tree/groom/assets/../../track-work/assets/tick-p3-line.sh prune --repo $repo --repo-root . --collector 7 --line" \
+    "$tmp/p3-out" || fail "p3-prune dry run must print the helper prune command: $(cat "$tmp/p3-out")"
+grep -Fq -- '--execute' "$tmp/p3-out" || fail 'p3-prune PLAN line must carry the helper --execute it would run'
+[ ! -s "$tmp/p3.log" ] || fail 'p3-prune dry run called the helper'
+p3_execute=1
+p3_run && fail 'p3-prune --execute ran without GROOM_EXECUTE=1'
+[ ! -s "$tmp/p3.log" ] || fail 'p3-prune without GROOM_EXECUTE called the helper'
+p3_run GROOM_EXECUTE=1 || fail "p3-prune execute: $(cat "$tmp/p3-err")"
+[ "$(grep -c '^prune --repo testowner/testrepo --repo-root \. --collector 7 --line ' "$tmp/p3.log")" = 2 ] ||
+    fail "p3-prune must validate then write through the helper: $(cat "$tmp/p3.log")"
+[ "$(tail -1 "$tmp/p3.log" | sed -n 's/.* --execute$/execute/p')" = execute ] ||
+    fail 'p3-prune write must pass the helper --execute'
+grep -q '^WRITE .*tick-p3-line.sh prune .* --execute$' "$tmp/p3-apply.log" || fail 'p3-prune write not logged'
+jq -e '.op == "p3-prune" and .issue == 7 and .status == "DONE"' "$tmp/p3-outcomes.jsonl" >/dev/null ||
+    fail 'p3-prune outcome not recorded'
+# A row the live collector no longer matches refuses in pass 1, before any
+# earlier row in the plan is written.
+printf '%s\n' '{"op":"close","issue":101,"reason":"not planned","comment":"stale"}' >"$tmp/p3-plan.jsonl"
+head -1 "$tmp/p3-propose.jsonl" >>"$tmp/p3-plan.jsonl"
+: >"$tmp/gh.log"
+p3_run GROOM_EXECUTE=1 P3_DRY_RC=1 GH_STUB_LOG="$tmp/gh.log" GH_STUB_DIR="$stub_dir" PATH="$tmp/bin:$PATH" &&
+    fail 'a stale p3-prune row was applied'
+grep -q 'no longer matches the live collector' "$tmp/p3-err" || fail "stale p3-prune diagnostic lost: $(cat "$tmp/p3-err")"
+! grep -q '^issue close' "$tmp/gh.log" || fail 'an earlier row was written before the stale p3-prune refused'
+! grep -q -- ' --execute$' "$tmp/p3.log" || fail 'a stale p3-prune reached the helper write'
+echo "PASS: an approved p3-prune row is applied only through the helper under GROOM_EXECUTE"
+
 echo "All groom skill tests passed."
