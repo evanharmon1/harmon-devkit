@@ -101,7 +101,7 @@ has them and derives nothing from them. Risk-derived rigor
 ([#2263](https://github.com/evanharmon1/harmon-devkit/issues/2263)), breadth
 ([#2264](https://github.com/evanharmon1/harmon-devkit/issues/2264)) and gates
 ([#2265](https://github.com/evanharmon1/harmon-devkit/issues/2265)) give them
-meaning. Until those land and #2268 adds v3 registry cross-validation, a v3
+meaning. Until those land and v3 registry cross-validation exists, a v3
 resolution always exits 3 (resolved, indeterminate) and never 0. Tier inputs
 passed with a v3 file are reported as not applied. Per-run finder selection and
 overrides are refused for a v3 file.
@@ -131,8 +131,9 @@ is refused rather than left to drop them.
 
 The `orchestration`/`run` output comes only from the command line. A library
 caller of `resolvePolicy` receives it only with `acceptSchemaV3: true`. Every
-other caller, including the stage entry points that import the reader, keeps
-the v2 reader's refusal of a v3 file, unchanged, until #2268.
+other caller, including the stage entry points that import the reader, goes
+through resolveStagePolicy: they accept a v3 file and stop on its resolution
+as indeterminate (see above).
 
 ## Resolution
 

@@ -3560,7 +3560,7 @@ function cliReportV3(resolved, args, { usesMergeBase, doc }) {
     ...["finder-overrides", "run-id"].filter((key) => args[key] !== undefined).map((key) => `--${key}`),
   ];
   if (finderInputs.length > 0) {
-    console.error(`devflow-policy: ${finderInputs.join(", ")} are not supported for a schema v3 policy yet (harmon-devkit#2268)`);
+    console.error(`devflow-policy: ${finderInputs.join(", ")} are not supported for a schema v3 policy yet`);
     return 2;
   }
   const { indeterminate, ...reported } = resolved;
@@ -3759,7 +3759,7 @@ function cliResolve(args) {
       // resolveV3 above, but v3 registry cross-validation does not exist yet.
       branchCrossValidation = {
         errors: [],
-        indeterminate: ["indeterminate: the branch policy is schema v3, whose registry cross-validation is not implemented yet (harmon-devkit#2268)"],
+        indeterminate: ["indeterminate: the branch policy is schema v3, whose registry cross-validation is not implemented yet"],
       };
     } else {
       try {
