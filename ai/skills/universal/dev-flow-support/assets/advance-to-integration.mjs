@@ -167,7 +167,7 @@ async function main(o, bind) {
   const bound = readFileSync(join(directory, 'run.json'))
   const recordDigest = `sha256:${createHash('sha256').update(bound).digest('hex')}`
   const [override] = active === stage ? outstandingOverrides(JSON.parse(bound), directory, stage) : []
-  if (override) stop(EXIT.judgment, `an upward override of ${stage} round ${override.round} (${override.actor}) is outstanding: dispatch and adjudicate that pass before advancing`)
+  if (override) stop(EXIT.judgment, `an upward override of ${stage} round ${override.round} (${override.actor}) is outstanding until that round is adjudicated: dispatch its extra pass, adjudicate a pass already receipted for it, or escalate when dev-flow-exit leaves no finder to run it`)
   const verdict = compute()
   const verification = compute('--verification-only')
   // The stage was chosen from the retained policy.json rounds; the verdict ran

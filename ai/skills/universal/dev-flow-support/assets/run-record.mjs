@@ -95,8 +95,10 @@
 // `upward-override` records an attributable operator's upward override of a
 // converged challenge or review stage: one extra pass, bound to the stage and
 // to its next unadjudicated round within the recorded cap (above the cap,
-// `authorize-cap` is the authority). The override is spent once that round's
-// adjudication exists, and outstanding until then.
+// `authorize-cap` is the authority), never before the stage's first
+// adjudicated round. It also appends a `kind: other` intervention. The
+// override is spent once that round's adjudication exists, and outstanding
+// until then; no transition, bound or not, leaves its stage while it is.
 //
 // `--remediation-head`/`--remediation-findings` record an integration
 // remediation push on the transition that re-enters integration after it
@@ -1205,6 +1207,13 @@ export function outstandingOverrides(record, runDir, stage) {
 function checkAdvanceBinding(record, args, { root, recordDigest, atExplicit, holdPointerLock }) {
   const transitions = record.stage_transitions
   const last = transitions.at(-1)
+  // No transition leaves a stage while an upward override of it is
+  // outstanding, bound or not: an unbound fix dispatch to implement would
+  // otherwise let the run walk on past the owed pass (harmon-devkit#2437).
+  const [override] = outstandingOverrides(record, join(root, 'runs', record.run_id), last.stage)
+  if (override) {
+    throw new Refusal(`an upward override of ${last.stage} round ${override.round} (${override.actor}) is outstanding; no transition leaves ${last.stage} until that round is adjudicated`)
+  }
   const supplied = ADVANCE_FLAGS.filter((name) => args[name] !== undefined)
   const required = ADVANCE_FROM.has(last.stage) && args.stage !== 'implement'
   if (supplied.length === 0 && !required) return false
@@ -1255,10 +1264,6 @@ function checkAdvanceBinding(record, args, { root, recordDigest, atExplicit, hol
     throw new Refusal(`run is in stage ${last.stage}, not ${args['from-stage']}; the advance was computed from a record that has since moved`)
   }
   if (last.exit !== undefined) throw new Refusal(`stage ${last.stage} already recorded exit ${JSON.stringify(last.exit)}; only an open stage can advance`)
-  const [override] = outstandingOverrides(record, join(root, 'runs', record.run_id), last.stage)
-  if (override) {
-    throw new Refusal(`an upward override of ${last.stage} round ${override.round} (${override.actor}) is outstanding; dispatch and adjudicate that pass before advancing`)
-  }
   if (recordDigest !== expected) {
     throw new Refusal(`run.json is ${recordDigest}, not ${expected}; it changed since the advance was computed — re-read it, recompute the exit and retry`)
   }
@@ -1335,6 +1340,9 @@ const MUTATORS = {
     const runDir = join(root, 'runs', record.run_id)
     const round = Number(args.round)
     const next = Math.max(0, ...adjudicatedRounds(runDir, stage)) + 1
+    // Only a stage that has converged on an adjudicated round can be
+    // overridden upward, so round 1 is never an extra pass.
+    if (next === 1) throw new Refusal(`${stage} has no adjudicated round; an upward override follows a converged round`)
     if (round !== next) throw new Refusal(`an upward override authorizes the next unadjudicated ${stage} round, ${next}`)
     const cap = readJson(join(runDir, 'policy.json'), 'run policy projection')?.rounds?.[stage]
     if (!Number.isInteger(cap)) throw new Refusal(`policy.json records no ${stage} cap`)
@@ -1343,6 +1351,9 @@ const MUTATORS = {
       throw new Refusal(`${stage} round ${round} already has an upward override`)
     }
     record.upward_overrides = [...(record.upward_overrides ?? []), { stage, round, actor: args.actor, instruction: args.instruction, at: args.at }]
+    // The override is also a human touchpoint: the retro and dev-flow stats
+    // count it from interventions, in the same candidate.
+    record.interventions.push({ kind: 'other', at: args.at, note: `upward override: ${stage} round ${round} (${args.actor}): ${args.instruction}` })
     return `upward override (${stage} round ${round})`
   },
   intervention(record, args, context) {

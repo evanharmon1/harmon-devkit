@@ -4945,7 +4945,7 @@ ROWS
 
 # Upward overrides (harmon-devkit#2437): bound to the open stage and its next
 # unadjudicated round within the recorded cap, once, and outstanding until
-# that round is adjudicated; no advance leaves the stage while one is.
+# that round is adjudicated; no transition leaves the stage while one is.
 (
     ov=run-override
     new_run "$ov"
@@ -4954,7 +4954,7 @@ ROWS
     ov_dir="$state/runs/$ov"
     ov_run="$ov_dir/run.json"
     printf '{"branch":"fixture-%s"}\n' "$ov" >"$ov_dir/branch.json"
-    printf '{"rounds":{"challenge":1,"review":1}}\n' >"$ov_dir/policy.json"
+    printf '{"rounds":{"challenge":2,"review":1}}\n' >"$ov_dir/policy.json"
     ow() { (cd "$repo" && RUN_RECORD_OWNER_TOKEN="$(token_for s-override)" node "$writer" "$@" --slate s-override --session alice --run-id "$ov") </dev/null; }
     minute=1
     for stage in claim implement verify challenge; do
@@ -4963,33 +4963,44 @@ ROWS
     done
     cp "$ov_run" "$tmp/override-open.json"
     override=(upward-override --actor maintainer --instruction 'one more challenge pass' --at 2026-01-01T00:06:00Z)
-    expect_usage 'override of a non-confidence stage' '--stage must be challenge or review' ow "${override[@]}" --stage verify --round 1
+    expect_usage 'override of a non-confidence stage' '--stage must be challenge or review' ow "${override[@]}" --stage verify --round 2
     expect_usage 'override without a round' '--round must be a positive integer' ow "${override[@]}" --stage challenge --round 0
+    # Only a converged stage is overridden upward: never before its first
+    # adjudicated round.
+    expect_refused 'override before any adjudicated round' 'has no adjudicated round' ow "${override[@]}" --stage challenge --round 1
+    cmp -s "$ov_run" "$tmp/override-open.json" || fail 'a refused round-1 override changed the record'
+    adjudicate "$ov" defer
     while IFS='|' read -r label pattern mutate args; do
         eval "$mutate"
         read -r -a extra <<<"$args"
         expect_refused "$label" "$pattern" ow "${override[@]}" "${extra[@]}"
-        printf '{"rounds":{"challenge":1,"review":1}}\n' >"$ov_dir/policy.json"
+        printf '{"rounds":{"challenge":2,"review":1}}\n' >"$ov_dir/policy.json"
         cmp -s "$ov_run" "$tmp/override-open.json" || fail "$label: refusal changed the record"
     done <<'ROWS'
-stage not open|is not the run's open stage|:|--stage review --round 1
-not the next round|next unadjudicated challenge round, 1|:|--stage challenge --round 2
-above the cap|record a cap authorization (authorize-cap) instead|printf '{"rounds":{"challenge":0,"review":1}}\n' >"$ov_dir/policy.json"|--stage challenge --round 1
+stage not open|is not the run's open stage|:|--stage review --round 2
+not the next round|next unadjudicated challenge round, 2|:|--stage challenge --round 3
+above the cap|record a cap authorization (authorize-cap) instead|printf '{"rounds":{"challenge":1,"review":1}}\n' >"$ov_dir/policy.json"|--stage challenge --round 2
 ROWS
-    ow "${override[@]}" --stage challenge --round 1 >/dev/null || fail 'the upward override was not recorded'
-    jq -e '.upward_overrides == [{stage: "challenge", round: 1, actor: "maintainer", instruction: "one more challenge pass", at: "2026-01-01T00:06:00Z"}]' "$ov_run" >/dev/null ||
+    ow "${override[@]}" --stage challenge --round 2 >/dev/null || fail 'the upward override was not recorded'
+    jq -e '.upward_overrides == [{stage: "challenge", round: 2, actor: "maintainer", instruction: "one more challenge pass", at: "2026-01-01T00:06:00Z"}]' "$ov_run" >/dev/null ||
         fail 'the upward override was not recorded bound to its stage and round'
-    expect_refused 'duplicate override' 'already has an upward override' ow "${override[@]}" --stage challenge --round 1
-    pass 'an upward override binds the open stage, its next round and cap headroom, once'
+    # It is also a human touchpoint the retro and dev-flow stats count.
+    jq -e '.interventions[-1] == {kind: "other", at: "2026-01-01T00:06:00Z", note: "upward override: challenge round 2 (maintainer): one more challenge pass"}' "$ov_run" >/dev/null ||
+        fail 'the upward override did not record its kind:other intervention'
+    expect_refused 'duplicate override' 'already has an upward override' ow "${override[@]}" --stage challenge --round 2
+    pass 'an upward override follows an adjudicated round, binds the open stage, its next round and cap headroom, once, with its intervention'
 
     cp "$ov_run" "$tmp/override-recorded.json"
     binding=()
     while IFS= read -r line; do binding+=("$line"); done < <(bind_advance "$ov" challenge)
-    expect_refused 'advance over an outstanding override' 'upward override of challenge round 1 (maintainer) is outstanding' \
+    expect_refused 'advance over an outstanding override' 'upward override of challenge round 2 (maintainer) is outstanding' \
         ow transition --stage review --exit converged --at 2026-01-01T00:07:00Z "${binding[@]}"
-    cmp -s "$ov_run" "$tmp/override-recorded.json" || fail 'a refused advance rewrote the overridden record'
-    no_candidates 'advance over an outstanding override'
-    pass 'no bound advance leaves a stage while its upward override is outstanding'
+    # An unbound fix dispatch would otherwise walk the run past the owed pass.
+    expect_refused 'fix dispatch over an outstanding override' 'upward override of challenge round 2 (maintainer) is outstanding' \
+        ow transition --stage implement --exit 'fix round' --at 2026-01-01T00:07:00Z
+    cmp -s "$ov_run" "$tmp/override-recorded.json" || fail 'a refused transition rewrote the overridden record'
+    no_candidates 'transition over an outstanding override'
+    pass 'no transition, bound advance or unbound fix dispatch, leaves a stage while its upward override is outstanding'
 )
 
 # The advance holds the monitor's pointer lock from its generation check
