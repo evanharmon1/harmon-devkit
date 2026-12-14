@@ -477,7 +477,9 @@ export function strayShapeKeys(doc) {
       if (field in table) keys.push(`[rigor.${level}].${field}`);
     }
   }
+  // detectShape's [review.*] criterion is any non-empty object, an array too.
   if (isPlainTable(doc?.review)) keys.push(...Object.keys(doc.review).map((name) => `[review.${name}]`));
+  else if (doc?.review && typeof doc.review === "object" && Object.keys(doc.review).length > 0) keys.push("review");
   if (typeof doc?.default_method === "string") keys.push("default_method");
   if (doc?.method && typeof doc.method === "object") keys.push("[method]");
   return keys;
@@ -493,7 +495,9 @@ export function shapeRefusalMessage(detection, { forOperating = true, declaredVe
     (declaredVersion === POLICY_SCHEMA_VERSION || declaredVersion === V3_POLICY_SCHEMA_VERSION);
   if (mixedReadable) {
     const stray = doc ? strayShapeKeys(doc) : [];
-    const named = stray.length > 0 ? stray.join(", ") : markers;
+    // Never name what the declared version requires (schema_version, rigor_order).
+    const removable = detection.markers.filter((m) => !m.startsWith("schema_version") && m !== "rigor_order");
+    const named = (stray.length > 0 ? stray : removable).join(", ") || "none identified";
     const found = `it declares schema_version ${declaredVersion} but also carries older-shape (legacy or v1) keys: ${named}`;
     // A merge-base copy is history: it is named, never told to change.
     if (!forOperating) return `${scope} mixes shapes: ${found} (detected shape: mixed; markers found: ${markers})`;

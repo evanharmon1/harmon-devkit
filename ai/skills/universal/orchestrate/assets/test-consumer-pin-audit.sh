@@ -1526,7 +1526,15 @@ echo "== consumer-pin-audit: challenge round 1 (harmon-devkit#2268) =="
 # and from the audit, never "no usable schema version" or a tooling upgrade.
 mixed_v2="$TMPROOT/mixed-v2.toml"
 awk '{ print } /^\[rigor\.standard\]/ { print "shepherd = 3" }' "$V2_POLICY" >"$mixed_v2"
-for row in "v3|$mixed_v3|[rigor.light].challenge|schema_version 3" "v2|$mixed_v2|[rigor.standard].shepherd|schema_version 2"; do
+# A non-table review (review-r1-codex-verification-1): named as `review`, and
+# the required schema_version and rigor_order are never offered for removal.
+mixed_v2_review="$TMPROOT/mixed-v2-review.toml"
+{
+    printf 'review = ["codex"]\n'
+    cat "$V2_POLICY"
+} >"$mixed_v2_review"
+for row in "v3|$mixed_v3|[rigor.light].challenge|schema_version 3" "v2|$mixed_v2|[rigor.standard].shepherd|schema_version 2" \
+    "v2-review-array|$mixed_v2_review|older-shape (legacy or v1) keys: review —|schema_version 2"; do
     label="${row%%|*}"
     rest="${row#*|}"
     src="${rest%%|*}"
