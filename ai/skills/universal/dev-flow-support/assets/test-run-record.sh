@@ -35,7 +35,24 @@ tmp="$(mktemp -d "${TMPDIR:-/tmp}/run-record.XXXXXX")"
 tmp="$(cd "$tmp" && pwd -P)"
 gate_document="$tmp/readiness-pass.json"
 printf '%s\n' '{"status":"pass","condition":"ready","head":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","fingerprint":"fp"}' >"$gate_document"
-trap 'rm -rf "$tmp"' EXIT
+# Background helpers (pointer-lock holders, racers, activators) start inside
+# subshells, so they register their pids in a file: a failed assertion before
+# a helper is released then cannot leak it (or its children) past the run. On
+# success every helper has already been waited for, so nothing is killed.
+track_background() { printf '%s\n' "$1" >>"$tmp/background.pids"; }
+kill_tree() {
+    local child
+    for child in $(pgrep -P "$1" 2>/dev/null); do kill_tree "$child"; done
+    kill "$1" 2>/dev/null || true
+}
+cleanup() {
+    local status=$? pid
+    if [ "$status" -ne 0 ] && [ -f "$tmp/background.pids" ]; then
+        while IFS= read -r pid; do kill_tree "$pid"; done <"$tmp/background.pids"
+    fi
+    rm -rf "$tmp"
+}
+trap cleanup EXIT
 
 source_root="$(git -C "$asset_dir" rev-parse --show-toplevel)"
 # Execute tools from a current, isolated Git root, independent of the outer branch.
@@ -4933,7 +4950,185 @@ ROWS
     aw transition --stage review --exit converged-a --at "$at" --from-stage challenge --record-digest "$d1" --generation 1 >"$tmp/retry.out"
     grep -Fq 'no change (already recorded)' "$tmp/retry.out" || fail 'landed advance retry was not adopted'
     cmp -s "$adv_run" "$tmp/advance-landed.json" || fail 'adopted retry rewrote the record'
+    # A replay with a defaulted --at is refused, never adopted: the default is
+    # the current second, which a concurrent advance can share (#2437).
+    expect_refused 'replay without --at' 'adopts it only with the explicit --at' \
+        aw transition --stage review --exit converged-a --from-stage challenge --record-digest "$d1" --generation 1
+    cmp -s "$adv_run" "$tmp/advance-landed.json" || fail 'a refused replay without --at rewrote the record'
     aw transition --stage implement --exit 'fix round' --at 2026-01-01T00:12:00Z >/dev/null ||
         fail 'review -> implement (a fix dispatch) required an advance binding'
-    pass 'a landed advance adopts on retry and a fix dispatch out of review needs no binding'
+    pass 'a landed advance adopts only on a retry with its explicit --at; a fix dispatch out of review needs no binding'
+)
+
+# Upward overrides (harmon-devkit#2437): bound to the open stage and its next
+# unadjudicated round within the recorded cap, once, and outstanding until
+# that round is adjudicated; no transition leaves the stage while one is.
+(
+    ov=run-override
+    new_run "$ov"
+    write_plan s-override 902437:run-override
+    acquire s-override alice
+    ov_dir="$state/runs/$ov"
+    ov_run="$ov_dir/run.json"
+    printf '{"branch":"fixture-%s"}\n' "$ov" >"$ov_dir/branch.json"
+    printf '{"rounds":{"challenge":2,"review":1}}\n' >"$ov_dir/policy.json"
+    ow() { (cd "$repo" && RUN_RECORD_OWNER_TOKEN="$(token_for s-override)" node "$writer" "$@" --slate s-override --session alice --run-id "$ov") </dev/null; }
+    minute=1
+    for stage in claim implement verify challenge; do
+        ow transition --stage "$stage" --exit fixture --at "2026-01-01T00:0${minute}:00Z" >/dev/null
+        minute=$((minute + 1))
+    done
+    cp "$ov_run" "$tmp/override-open.json"
+    override=(upward-override --actor maintainer --instruction 'one more challenge pass' --at 2026-01-01T00:06:00Z)
+    expect_usage 'override of a non-confidence stage' '--stage must be challenge or review' ow "${override[@]}" --stage verify --round 2
+    expect_usage 'override without a round' '--round must be a positive integer' ow "${override[@]}" --stage challenge --round 0
+    # Only a converged stage is overridden upward: never before its first
+    # adjudicated round.
+    expect_refused 'override before any adjudicated round' 'has no adjudicated round' ow "${override[@]}" --stage challenge --round 1
+    cmp -s "$ov_run" "$tmp/override-open.json" || fail 'a refused round-1 override changed the record'
+    adjudicate "$ov" defer
+    while IFS='|' read -r label pattern mutate args; do
+        eval "$mutate"
+        read -r -a extra <<<"$args"
+        expect_refused "$label" "$pattern" ow "${override[@]}" "${extra[@]}"
+        printf '{"rounds":{"challenge":2,"review":1}}\n' >"$ov_dir/policy.json"
+        cmp -s "$ov_run" "$tmp/override-open.json" || fail "$label: refusal changed the record"
+    done <<'ROWS'
+stage not open|is not the run's open stage|:|--stage review --round 2
+not the next round|next unadjudicated challenge round, 2|:|--stage challenge --round 3
+above the cap|record a cap authorization (authorize-cap) instead|printf '{"rounds":{"challenge":1,"review":1}}\n' >"$ov_dir/policy.json"|--stage challenge --round 2
+ROWS
+    ow "${override[@]}" --stage challenge --round 2 >/dev/null || fail 'the upward override was not recorded'
+    jq -e '.upward_overrides == [{stage: "challenge", round: 2, actor: "maintainer", instruction: "one more challenge pass", at: "2026-01-01T00:06:00Z"}]' "$ov_run" >/dev/null ||
+        fail 'the upward override was not recorded bound to its stage and round'
+    # It is also a human touchpoint the retro and dev-flow stats count.
+    jq -e '.interventions[-1] == {kind: "other", at: "2026-01-01T00:06:00Z", note: "upward override: challenge round 2 (maintainer): one more challenge pass"}' "$ov_run" >/dev/null ||
+        fail 'the upward override did not record its kind:other intervention'
+    expect_refused 'duplicate override' 'already has an upward override' ow "${override[@]}" --stage challenge --round 2
+    pass 'an upward override follows an adjudicated round, binds the open stage, its next round and cap headroom, once, with its intervention'
+
+    cp "$ov_run" "$tmp/override-recorded.json"
+    binding=()
+    while IFS= read -r line; do binding+=("$line"); done < <(bind_advance "$ov" challenge)
+    expect_refused 'advance over an outstanding override' 'upward override of challenge round 2 (maintainer) is outstanding' \
+        ow transition --stage review --exit converged --at 2026-01-01T00:07:00Z "${binding[@]}"
+    # An unbound fix dispatch would otherwise walk the run past the owed pass.
+    expect_refused 'fix dispatch over an outstanding override' 'upward override of challenge round 2 (maintainer) is outstanding' \
+        ow transition --stage implement --exit 'fix round' --at 2026-01-01T00:07:00Z
+    cmp -s "$ov_run" "$tmp/override-recorded.json" || fail 'a refused transition rewrote the overridden record'
+    no_candidates 'transition over an outstanding override'
+    pass 'no transition, bound advance or unbound fix dispatch, leaves a stage while its upward override is outstanding'
+)
+
+# The advance holds the monitor's pointer lock from its generation check
+# through publication (harmon-devkit#2437). The lock is dev-flow-monitor.sh's
+# own protocol, so each language waits on the other's live owner and breaks
+# the other's dead one; these cases pin the two copies together.
+monitor_stamp() { printf '%s|%s|%s|n%s.fixture|%s\n' "$1" "$(hostname)" "$(id -u)" "$1" "$2"; }
+process_start() { LC_ALL=C TZ=UTC ps -o lstart= -p "$1" 2>/dev/null | sed 's/^ *//;s/ *$//'; }
+wait_for_file() {
+    local attempt
+    for attempt in $(seq 1 200); do
+        [ ! -e "$1" ] || return 0
+        sleep 0.05
+    done
+    fail "$2"
+}
+cat >"$tmp/hold-pointer-lock.mjs" <<'JS'
+import { existsSync, writeFileSync } from 'node:fs'
+import { pathToFileURL } from 'node:url'
+const [writer, pointer, held, release] = process.argv.slice(2)
+const { acquirePointerLock } = await import(pathToFileURL(writer).href)
+const unlock = acquirePointerLock(pointer)
+writeFileSync(held, `${process.pid}\n`)
+while (!existsSync(release)) await new Promise((resolve) => setTimeout(resolve, 50))
+unlock()
+JS
+(
+    lk=run-locks
+    new_run "$lk"
+    write_plan s-locks 902438:run-locks
+    acquire s-locks alice
+    lk_dir="$state/runs/$lk"
+    lk_run="$lk_dir/run.json"
+    lk_pointer="$(pointer_for_run "$lk")"
+    printf '{"branch":"fixture-%s"}\n' "$lk" >"$lk_dir/branch.json"
+    lw() { (cd "$repo" && RUN_RECORD_OWNER_TOKEN="$(token_for s-locks)" node "$writer" "$@" --slate s-locks --session alice --run-id "$lk") </dev/null; }
+    minute=1
+    for stage in claim implement verify challenge; do
+        lw transition --stage "$stage" --exit fixture --at "2026-01-01T00:0${minute}:00Z" >/dev/null
+        minute=$((minute + 1))
+    done
+    cp "$lk_run" "$tmp/locks-open.json"
+
+    # The monitor (a live owner of its own stamp) bumps the generation while
+    # the advance waits on its lock: the advance reads the bump and refuses.
+    binding=()
+    while IFS= read -r line; do binding+=("$line"); done < <(bind_advance "$lk" challenge)
+    monitor_stamp "$$" "$(process_start "$$")" >"$lk_pointer.lock"
+    lw transition --stage review --exit converged --at 2026-01-01T00:10:00Z "${binding[@]}" >"$tmp/locks-race.out" 2>&1 &
+    racer=$!
+    track_background "$racer"
+    sleep 1
+    kill -0 "$racer" 2>/dev/null || fail "the advance did not wait on the monitor's held pointer lock: $(cat "$tmp/locks-race.out")"
+    jq '.generation = 2' "$lk_pointer" >"$lk_pointer.bumped"
+    mv "$lk_pointer.bumped" "$lk_pointer"
+    rm "$lk_pointer.lock"
+    rc=0
+    wait "$racer" || rc=$?
+    { [ "$rc" -eq 1 ] && grep -qF 'a stale generation cannot advance' "$tmp/locks-race.out"; } ||
+        fail "a generation bump during the advance was not refused (exit $rc): $(cat "$tmp/locks-race.out")"
+    cmp -s "$lk_run" "$tmp/locks-open.json" || fail 'the refused advance rewrote the record'
+    no_candidates 'generation bump during the advance'
+    pass 'a generation bump while the advance waits on the pointer lock refuses the advance'
+
+    # A dead monitor owner's stamp is broken by the Node writer, which publishes.
+    dead_pid="$(sh -c 'echo $$')"
+    monitor_stamp "$dead_pid" 'Thu Jan  1 00:00:00 2026' >"$lk_pointer.lock"
+    binding=()
+    while IFS= read -r line; do binding+=("$line"); done < <(bind_advance "$lk" challenge)
+    lw transition --stage review --exit converged --at 2026-01-01T00:11:00Z "${binding[@]}" >/dev/null ||
+        fail "the advance did not break a dead monitor owner's pointer lock"
+    [ ! -e "$lk_pointer.lock" ] || fail 'the advance left the pointer lock behind'
+    jq -e '.stage_transitions[-1].stage == "review"' "$lk_run" >/dev/null || fail 'the advance did not publish'
+    pass "the advance breaks a dead monitor owner's pointer lock and releases its own"
+)
+(
+    # The monitor's activate waits on a live Node owner past its two-second
+    # stale window, and breaks a killed Node owner's stamp.
+    activate_fixture() {
+        "$monitor" activate --active-state "$(pointer_for_run "$1")" --run-id "$1" --branch "fixture-$1" \
+            --expected-predecessor absent --expected-generation 0 --registry-revision "$(git -C "$repo" rev-parse HEAD)" \
+            --writer feature-owner --repo-root "$repo"
+    }
+    for xl in run-xlock-live run-xlock-dead; do
+        new_record "$xl"
+        printf 'fixture\n' >"$state/runs/$xl/owner-slate"
+        xl_pointer="$(pointer_for_run "$xl")"
+        node "$tmp/hold-pointer-lock.mjs" "$writer" "$xl_pointer" "$tmp/$xl.held" "$tmp/$xl.release" &
+        holder=$!
+        track_background "$holder"
+        wait_for_file "$tmp/$xl.held" "$xl: the Node holder never took the pointer lock"
+        [ "$(cut -d'|' -f1 "$xl_pointer.lock")" = "$holder" ] || fail "$xl: the lock does not carry the Node holder's stamp"
+        if [ "$xl" = run-xlock-live ]; then
+            activate_fixture "$xl" >"$tmp/$xl.out" 2>&1 &
+            activator=$!
+            track_background "$activator"
+            sleep 3
+            kill -0 "$activator" 2>/dev/null || fail "$xl: the monitor took a pointer lock a live Node owner held: $(cat "$tmp/$xl.out")"
+            [ ! -e "$xl_pointer" ] || fail "$xl: the monitor activated under a live Node owner's lock"
+            : >"$tmp/$xl.release"
+            wait "$holder" || fail "$xl: the Node holder failed"
+            wait "$activator" || fail "$xl: activation failed after the Node owner released: $(cat "$tmp/$xl.out")"
+        else
+            kill -9 "$holder"
+            wait "$holder" 2>/dev/null || true
+            [ -e "$xl_pointer.lock" ] || fail "$xl: the killed Node holder left no lock to break"
+            activate_fixture "$xl" >"$tmp/$xl.out" 2>&1 || fail "$xl: the monitor did not break a dead Node owner's lock: $(cat "$tmp/$xl.out")"
+        fi
+        jq -e --arg run "$xl" '.run_id == $run and .generation == 1' "$xl_pointer" >/dev/null || fail "$xl: activation did not publish generation 1"
+        [ ! -e "$xl_pointer.lock" ] || fail "$xl: the monitor left the pointer lock behind"
+        rm "$state/runs/$xl/owner-slate"
+    done
+    pass "the monitor waits on a live Node pointer-lock owner and breaks a dead one's stamp"
 )

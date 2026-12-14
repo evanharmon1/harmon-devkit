@@ -713,10 +713,13 @@ restate `verdict.split_candidate` into a report by hand in the meantime: it is
 branch-controlled, and corroborating it against the record is exactly the work
 that issue exists to do. A `converged` result advances by default, but an attributable
 operator may override it upward to exactly one additional pass while the
-resolved stage cap still has headroom. Before dispatch, append that operator's
-reason and attribution to `run.json.interventions` as `kind: other`. Above the
+resolved stage cap still has headroom. Before dispatch, record it with
+`run-record.mjs upward-override --stage <stage> --round <next round> --actor
+<operator> --instruction "<reason>"`, bound to the stage and its next
+unadjudicated round (§ Stage advance write), never as a free-text
+`run.json.interventions` entry, which nothing binds or spends. Above the
 cap, require the explicit cap authorization below instead of treating an
-intervention as authority. Never override an exit downward or reinterpret
+override as authority. Never override an exit downward or reinterpret
 the script's outcome.
 
 ### Maintainer-authorized rounds above the cap
@@ -841,26 +844,34 @@ on those bytes and advance from that verdict. A digest refusal is then never
 the routine first result. `--generation` is the active run generation the run was
 dispatched under. The binding is required for every transition out of
 `challenge` or `review` other than one back to `implement`. While holding the
-mutex, the writer also checks all of the following, and refuses before
-renaming any candidate if one fails:
+mutex, the writer takes the active pointer's monitor lock (after the mutex, the
+order `lane-init`'s activation uses) and holds it through publication, so no
+generation bump can land between its check and the rename (harmon-devkit#2437).
+Under both it checks all of the following, and refuses before renaming any
+candidate if one fails:
 
 - the run's active pointer names this run at `--generation`;
 - the last transition is `--from-stage`;
+- no upward override of `--from-stage` is outstanding;
 - the current `run.json` bytes still hash to `--record-digest`.
 
 Any write since that read moves the digest, so a concurrent advance or an
 upward override recorded after the verdict is never overwritten. That includes
-this orchestrator's own evidence registration. After a digest refusal, re-read
-the record first. If it records an outstanding upward override, honor it as the
-rule at the top of this section requires: dispatch the extra pass instead of
-advancing over it. An override is outstanding while its extra pass has not yet
-been adjudicated, that is while the intervention is dated after this stage's
-last adjudicated round. Once that pass is adjudicated the override is spent, and
-the new exit verdict governs. With no outstanding override, recompute the exit
-and advance from that verdict and the new digest. The writer adopts an already-applied
-transition only when it is this exact advance: same `<next>`, `--exit` and
+this orchestrator's own evidence registration. After a refusal, re-read the
+record first. If its `upward_overrides` holds an entry for this stage whose
+round has no `adjudications/<stage>-r<round>.json` yet, the override is
+outstanding: honor it as the rule at the top of this section requires and
+dispatch that round's pass, or, when dev-flow-exit already reports action
+adjudicate for a pass receipted for that round, adjudicate that pass instead,
+rather than advancing over it. Once that round is
+adjudicated the override is spent, and the new exit verdict governs. With no
+outstanding override, recompute the exit and advance from that verdict and the
+new digest. The writer adopts an already-applied transition only when it is
+this exact advance: same `<next>` and `--exit`, the same explicitly supplied
 `--at`, and undoing it reproduces the bound bytes. So retry with the same
-captured timestamp. A duplicate advance with any other exit or timestamp is
+captured timestamp, passed as `--at`; a retry without `--at` is refused,
+because the defaulted timestamp is the current second, which a concurrent
+advance can share. A duplicate advance with any other exit or timestamp is
 refused.
 
 After releasing the shared mutex, run

@@ -52,7 +52,7 @@ async function main(o, bind) {
   const git = (...a) => must(EXIT.blocked, `git ${a[0]}`, run('git', a)).stdout.trim()
   const read = (p) => JSON.parse(readFileSync(p, 'utf8'))
   const support = here
-  const { branchHead, assertRunOwner, checkSlateLock, stateRoot } = await import(pathToFileURL(join(support, 'run-record.mjs')).href)
+  const { branchHead, assertRunOwner, checkSlateLock, outstandingOverrides, stateRoot } = await import(pathToFileURL(join(support, 'run-record.mjs')).href)
   const { codexRequired } = await import(pathToFileURL(join(support, 'lib/integration-finder-requirements.mjs')).href)
 
   // 1. Capture the head and the run identity every later outcome is bound to.
@@ -161,8 +161,13 @@ async function main(o, bind) {
   }
   // Bind the advance to the exact run.json the verdict is computed from
   // (harmon-devkit#958): any record write after this read, such as an upward
-  // override, refuses the transition instead of being overwritten.
-  const recordDigest = `sha256:${createHash('sha256').update(readFileSync(join(directory, 'run.json'))).digest('hex')}`
+  // override, refuses the transition instead of being overwritten. An override
+  // already in those bytes and not yet adjudicated is owed its pass first
+  // (harmon-devkit#2437).
+  const bound = readFileSync(join(directory, 'run.json'))
+  const recordDigest = `sha256:${createHash('sha256').update(bound).digest('hex')}`
+  const [override] = active === stage ? outstandingOverrides(JSON.parse(bound), directory, stage) : []
+  if (override) stop(EXIT.judgment, `an upward override of ${stage} round ${override.round} (${override.actor}) is outstanding until that round is adjudicated: dispatch its extra pass, adjudicate a pass already receipted for it, or escalate when dev-flow-exit leaves no finder to run it`)
   const verdict = compute()
   const verification = compute('--verification-only')
   // The stage was chosen from the retained policy.json rounds; the verdict ran
