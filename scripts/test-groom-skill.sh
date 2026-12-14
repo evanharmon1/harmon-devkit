@@ -3077,6 +3077,8 @@ printf '%s\n' "$*" >>"${P3_LOG:?}"
 case "$1" in
 list) cat "${P3_LIST:?}" ;;
 prune)
+    # P3_DRY_GONE: every named line is already gone (args: --repo R ... --collector N).
+    [ -z "${P3_DRY_GONE:-}" ] || echo "tick-p3-line: nothing to prune on $3#$7; already done" >&2
     case " $* " in
     *' --execute '*) [ "${GROOM_EXECUTE:-0}" = 1 ] || exit 1 ;;
     *) exit "${P3_DRY_RC:-0}" ;;
@@ -3169,7 +3171,7 @@ echo "PASS: an approved p3-prune row is applied only through the helper under GR
 
 # One table row per plan: run it in dry run and --execute, and expect either
 # success or the given exit code and diagnostic, with a refused plan reaching
-# neither gh nor the helper (harmon-devkit#2451).
+# neither gh nor a helper write (harmon-devkit#2451).
 p3_expect() {
     local label="$1" want_rc="$2" want_text="$3" rc
     shift 3
@@ -3183,8 +3185,8 @@ p3_expect() {
         [ "$want_rc" = 0 ] && continue
         grep -Fq -- "$want_text" "$tmp/p3-err" ||
             fail "$label (execute='$p3_execute'): diagnostic lost: $(cat "$tmp/p3-err")"
-        [ ! -s "$tmp/gh.log" ] && [ ! -s "$tmp/p3.log" ] && ! grep -q '^PLAN' "$tmp/p3-out" ||
-            fail "$label (execute='$p3_execute'): a refused plan reached gh, the helper or a PLAN line"
+        [ ! -s "$tmp/gh.log" ] && ! grep -q -- ' --execute$' "$tmp/p3.log" && ! grep -q '^PLAN' "$tmp/p3-out" ||
+            fail "$label (execute='$p3_execute'): a refused plan reached gh, a helper write or a PLAN line"
     done
     p3_execute=""
 }
@@ -3199,6 +3201,8 @@ p3_close7='{"op":"close","issue":7,"reason":"not planned","comment":"stale"}'
 # row comes first.
 p3_expect "close then prune of #7" 2 "both closes and prunes P3 collector #7" "$p3_close7" "$p3_row7"
 p3_expect "prune then close of #7" 2 "both closes and prunes P3 collector #7" "$p3_row7" "$p3_close7"
+p3_expect "close of 007 then prune of 7" 2 "both closes and prunes P3 collector #7" \
+    "$(jq -c '.issue = "007"' <<<"$p3_close7")" "$p3_row7"
 echo "PASS: a plan that closes and prunes the same collector is refused before any row is written"
 
 # A p3-prune row applies only while every cited file is unchanged between its
@@ -3218,6 +3222,13 @@ p3_expect "a line citing no file" 4 "citing no file" \
 p3_expect "a line citing a path outside the tree" 4 "outside the checkout's tree" \
     "$(jq -c --arg l "$(p3l ../x.sh 'outside')" '.lines = [$l] | .reasons = ["r"]' <<<"$p3_row8")"
 p3_expect "a row without a revision" 2 "needs the full commit id" "$(jq -c 'del(.revision)' <<<"$p3_row8")"
+# A retry after a partial run: every line of the now-stale row is already
+# gone, so --execute applies it as an idempotent no-op.
+printf '%s\n' "$p3_row8" >"$tmp/p3-plan.jsonl"
+p3_execute=1
+p3_run GROOM_EXECUTE=1 P3_DRY_GONE=1 || fail "an already-pruned stale row must be a no-op: $(cat "$tmp/p3-err")"
+grep -q '^APPLIED p3-prune' "$tmp/p3-out" || fail "an already-pruned row must be reported as applied: $(cat "$tmp/p3-out")"
+p3_execute=""
 echo "PASS: a p3-prune row is applied only against the revision its proposal was checked at"
 
 echo "All groom skill tests passed."

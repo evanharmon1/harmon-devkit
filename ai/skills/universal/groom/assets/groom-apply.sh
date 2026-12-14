@@ -88,7 +88,8 @@
 # those lines behind a re-read and byte compare. In --execute mode pass 1 runs
 # that helper's own dry run against the live collector, so a row with a line
 # no longer open exactly once refuses before any row is written. A row whose
-# lines are all already gone is an idempotent no-op, reported as applied.
+# lines are all already gone is an idempotent no-op, reported as applied, and
+# skips the revision check below.
 #
 # A p3-prune row's "revision" is the commit its proposal was checked against,
 # so an approval is bound to the code the maintainer rechecked. Pass 1, in
@@ -877,13 +878,19 @@ validate_p3_revision() {
 }
 
 validate_p3_prune() {
-    local repo="$1" row="$2" execute="$3"
+    local repo="$1" row="$2" execute="$3" issue err rc=0
+    issue="$(jq -r .issue <<<"$row")"
+    if [ "$execute" -eq 1 ]; then
+        [ -x "$p3_helper" ] || die 2 "tick-p3-line.sh is missing: $p3_helper"
+        p3_prune_cmd "$repo" "$row"
+        err="$("${p3_cmd[@]}" 2>&1 >/dev/null)" || rc=$?
+        [ -z "$err" ] || printf '%s\n' "$err" >&2
+        [ "$rc" = 0 ] || die 4 "refused: p3-prune of $repo#$issue no longer matches the live collector"
+        # Every line is already gone (a retry after a partial run): the row is
+        # an idempotent no-op with nothing left to bind to a revision.
+        [[ "$err" != *"nothing to prune on $repo#$issue; already done"* ]] || return 0
+    fi
     validate_p3_revision "$repo" "$row"
-    [ "$execute" -eq 1 ] || return 0
-    [ -x "$p3_helper" ] || die 2 "tick-p3-line.sh is missing: $p3_helper"
-    p3_prune_cmd "$repo" "$row"
-    "${p3_cmd[@]}" >/dev/null ||
-        die 4 "refused: p3-prune of $repo#$(jq -r .issue <<<"$row") no longer matches the live collector"
 }
 
 apply_p3_prune() {
@@ -940,12 +947,12 @@ cmd_p3_propose() {
             continue
             ;;
         esac
-        found="$(git --literal-pathspecs -C "$root" ls-tree -z --name-only HEAD -- "$file" | tr -d '\0')" ||
+        found="$(git --literal-pathspecs -C "$root" ls-tree -z --name-only "$revision" -- "$file" | tr -d '\0')" ||
             die 2 "could not read $file at HEAD $head; proposals are indeterminate"
         if [ -z "$found" ]; then
             reason="recheck: cited file $file is absent at HEAD $head; $recheck"
         elif [ -n "$cited" ]; then
-            total="$(git -C "$root" show "HEAD:$file" | awk 'END { print NR }')" ||
+            total="$(git -C "$root" show "$revision:$file" | awk 'END { print NR }')" ||
                 die 2 "could not read $file at HEAD $head; proposals are indeterminate"
             [ "$cited" -le "$total" ] ||
                 reason="recheck: cited line $cited is past the end of $file ($total lines) at HEAD $head; $recheck"
@@ -956,7 +963,7 @@ cmd_p3_propose() {
             found=0
             for tok in "${tokens[@]+"${tokens[@]}"}"; do
                 rc=0
-                git --literal-pathspecs -C "$root" grep -qF -e "$tok" HEAD -- "$file" || rc=$?
+                git --literal-pathspecs -C "$root" grep -qF -e "$tok" "$revision" -- "$file" || rc=$?
                 case "$rc" in
                 0) found=1 ;;
                 1) ;;
@@ -1070,6 +1077,8 @@ cmd_apply_plan() {
         op="$(jq -r '.op // empty' <<<"$line")"
         issue_field="$(jq -r '.issue // empty' <<<"$line")"
         [ -n "$issue_field" ] || continue
+        # "007" and 7 name the same issue; a non-number is refused in pass 1.
+        case "$issue_field" in *[!0-9]*) ;; *) issue_field="$((10#$issue_field))" ;; esac
         key="$op:$issue_field"
         if grep -qxF "$key" <<<"$seen_keys"; then
             die 2 "refused: plan file has more than one '$op' row for" \
