@@ -630,8 +630,10 @@ on with the inline procedure.
    routine first result (`/review` § Stage advance write). Before advancing,
    read `run.json`'s `upward_overrides`: an entry for this stage whose round
    has no `adjudications/<stage>-r<round>.json` yet is outstanding, so
-   dispatch that round's pass instead of advancing (the writer refuses the
-   advance until it is adjudicated). A retry of a landed advance repeats its
+   dispatch that round's pass, or, when dev-flow-exit already reports action
+   adjudicate for a pass receipted for that round, adjudicate that pass
+   instead, rather than advancing (the writer refuses the advance until it is
+   adjudicated). A retry of a landed advance repeats its
    explicit `--at`; without one it is refused.
    Publish the PR-body projection (`policy-disclosure` and
    `deferred-findings`) with `render-dev-flow.sh`'s `publish` subcommand as

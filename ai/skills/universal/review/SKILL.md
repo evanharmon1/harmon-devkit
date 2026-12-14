@@ -861,7 +861,9 @@ this orchestrator's own evidence registration. After a refusal, re-read the
 record first. If its `upward_overrides` holds an entry for this stage whose
 round has no `adjudications/<stage>-r<round>.json` yet, the override is
 outstanding: honor it as the rule at the top of this section requires and
-dispatch that round's pass instead of advancing over it. Once that round is
+dispatch that round's pass, or, when dev-flow-exit already reports action
+adjudicate for a pass receipted for that round, adjudicate that pass instead,
+rather than advancing over it. Once that round is
 adjudicated the override is spent, and the new exit verdict governs. With no
 outstanding override, recompute the exit and advance from that verdict and the
 new digest. The writer adopts an already-applied transition only when it is

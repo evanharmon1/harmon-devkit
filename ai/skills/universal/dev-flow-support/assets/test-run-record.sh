@@ -35,7 +35,24 @@ tmp="$(mktemp -d "${TMPDIR:-/tmp}/run-record.XXXXXX")"
 tmp="$(cd "$tmp" && pwd -P)"
 gate_document="$tmp/readiness-pass.json"
 printf '%s\n' '{"status":"pass","condition":"ready","head":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","fingerprint":"fp"}' >"$gate_document"
-trap 'rm -rf "$tmp"' EXIT
+# Background helpers (pointer-lock holders, racers, activators) start inside
+# subshells, so they register their pids in a file: a failed assertion before
+# a helper is released then cannot leak it (or its children) past the run. On
+# success every helper has already been waited for, so nothing is killed.
+track_background() { printf '%s\n' "$1" >>"$tmp/background.pids"; }
+kill_tree() {
+    local child
+    for child in $(pgrep -P "$1" 2>/dev/null); do kill_tree "$child"; done
+    kill "$1" 2>/dev/null || true
+}
+cleanup() {
+    local status=$? pid
+    if [ "$status" -ne 0 ] && [ -f "$tmp/background.pids" ]; then
+        while IFS= read -r pid; do kill_tree "$pid"; done <"$tmp/background.pids"
+    fi
+    rm -rf "$tmp"
+}
+trap cleanup EXIT
 
 source_root="$(git -C "$asset_dir" rev-parse --show-toplevel)"
 # Execute tools from a current, isolated Git root, independent of the outer branch.
@@ -5051,6 +5068,7 @@ JS
     monitor_stamp "$$" "$(process_start "$$")" >"$lk_pointer.lock"
     lw transition --stage review --exit converged --at 2026-01-01T00:10:00Z "${binding[@]}" >"$tmp/locks-race.out" 2>&1 &
     racer=$!
+    track_background "$racer"
     sleep 1
     kill -0 "$racer" 2>/dev/null || fail "the advance did not wait on the monitor's held pointer lock: $(cat "$tmp/locks-race.out")"
     jq '.generation = 2' "$lk_pointer" >"$lk_pointer.bumped"
@@ -5089,11 +5107,13 @@ JS
         xl_pointer="$(pointer_for_run "$xl")"
         node "$tmp/hold-pointer-lock.mjs" "$writer" "$xl_pointer" "$tmp/$xl.held" "$tmp/$xl.release" &
         holder=$!
+        track_background "$holder"
         wait_for_file "$tmp/$xl.held" "$xl: the Node holder never took the pointer lock"
         [ "$(cut -d'|' -f1 "$xl_pointer.lock")" = "$holder" ] || fail "$xl: the lock does not carry the Node holder's stamp"
         if [ "$xl" = run-xlock-live ]; then
             activate_fixture "$xl" >"$tmp/$xl.out" 2>&1 &
             activator=$!
+            track_background "$activator"
             sleep 3
             kill -0 "$activator" 2>/dev/null || fail "$xl: the monitor took a pointer lock a live Node owner held: $(cat "$tmp/$xl.out")"
             [ ! -e "$xl_pointer" ] || fail "$xl: the monitor activated under a live Node owner's lock"
