@@ -345,7 +345,8 @@ export function detectShape(doc) {
 
   const hasRigorOrder = Array.isArray(doc.rigor_order);
   const hasReviewTables = !!(doc.review && typeof doc.review === "object" && Object.keys(doc.review).length > 0);
-  const hasReviewPointer = rigorLevels.some((l) => typeof rigorTable[l]?.review === "string");
+  // A scalar [rigor] entry is malformed, never a marker: resolve refuses it.
+  const hasReviewPointer = rigorLevels.some((l) => isPlainTable(rigorTable[l]) && typeof rigorTable[l].review === "string");
   const v1Markers = [];
   if (hasRigorOrder) v1Markers.push("rigor_order");
   if (hasReviewTables) v1Markers.push("[review.*]");
@@ -355,7 +356,7 @@ export function detectShape(doc) {
   const directCapFields = ["challenge", "review", "shepherd", "min_rounds"];
   const hasDirectCaps = rigorLevels.some((l) => {
     const level = rigorTable[l];
-    return level && directCapFields.every((f) => typeof level[f] === "number");
+    return isPlainTable(level) && directCapFields.every((f) => typeof level[f] === "number");
   });
   // Any ONE direct-cap field — not only a complete four-field set — is
   // itself a legacy marker for the mixed-with-v2 check below. Shepherd-
@@ -376,7 +377,7 @@ export function detectShape(doc) {
   // whether the marker is present at all.
   const hasAnyDirectCapField = rigorLevels.some((l) => {
     const level = rigorTable[l];
-    return level && directCapFields.some((f) => f in level);
+    return isPlainTable(level) && directCapFields.some((f) => f in level);
   });
   const hasDefaultMethod = typeof doc.default_method === "string";
   const hasMethodTable = !!(doc.method && typeof doc.method === "object");
@@ -490,11 +491,13 @@ export function shapeRefusalMessage(detection, { forOperating = true, declaredVe
   // tooling upgrade (harmon-devkit#2268).
   const mixedReadable = detection.shape === "mixed" &&
     (declaredVersion === POLICY_SCHEMA_VERSION || declaredVersion === V3_POLICY_SCHEMA_VERSION);
-  // A merge-base copy is history: it is named, never told to change.
-  if (mixedReadable && forOperating) {
+  if (mixedReadable) {
     const stray = doc ? strayShapeKeys(doc) : [];
     const named = stray.length > 0 ? stray.join(", ") : markers;
-    return `${scope} mixes shapes: it declares schema_version ${declaredVersion} but also carries older-shape (legacy or v1) keys: ${named} — ` +
+    const found = `it declares schema_version ${declaredVersion} but also carries older-shape (legacy or v1) keys: ${named}`;
+    // A merge-base copy is history: it is named, never told to change.
+    if (!forOperating) return `${scope} mixes shapes: ${found} (detected shape: mixed; markers found: ${markers})`;
+    return `${scope} mixes shapes: ${found} — ` +
       `remove those keys to keep schema_version ${declaredVersion}; they mean nothing in it (detected shape: mixed; markers found: ${markers})`;
   }
   const ahead = !mixedReadable && Number.isInteger(declaredVersion) && declaredVersion > POLICY_SCHEMA_VERSION;
@@ -3022,28 +3025,30 @@ export function resolveStagePolicy(doc, opts = {}) {
 
 // The names a label or operator selection may name in a policy, for a caller
 // that checks selections before it resolves (tier-inputs.mjs), so no skill
-// reads a .devflow.toml table itself. A v2 or v3 file lists its rigor levels
-// (only names on its rigor ladder: v3's [rigor.by_risk] is a Risk mapping,
-// not a level), its [strategy.*] names, and its profiles ([run.*] in v2,
-// [profile.*] in v3). Any other shape is refused with the reader's message.
-// Names only: resolve validates the tables they point at.
+// reads a .devflow.toml table itself. It lists the [rigor.*] levels (in v3
+// only names on its rigor ladder: [rigor.by_risk] is a Risk mapping, not a
+// level), the [strategy.*] names, and the profiles ([profile.*] in v3, [run.*]
+// otherwise). A legacy or v1 file is listed too: a merge-base copy of either
+// governs during first adoption. A mixed or unknown file is refused with the
+// reader's message. Names only: resolve validates the tables they point at.
 export function policyCatalog(doc) {
   const detection = detectShape(doc);
-  if (detection.shape !== "v2" && detection.shape !== "v3") {
+  if (detection.shape === "mixed" || detection.shape === "unknown") {
     throw new PolicyError(shapeRefusalMessage(detection, { forOperating: true, declaredVersion: declaredSchemaVersion(doc), doc }));
   }
+  const isV3 = detection.shape === "v3";
   const table = (value) => (isPlainTable(value) ? value : {});
   const order = Array.isArray(doc.rigor_order) ? doc.rigor_order.filter((v) => typeof v === "string") : [];
   const ladder = order.length > 0 ? order : CANONICAL_RIGOR_ORDER;
-  const levels = Object.entries(table(doc.rigor)).filter(([name, level]) => ladder.includes(name) && isPlainTable(level));
+  const levels = Object.entries(table(doc.rigor)).filter(([name, level]) => (!isV3 || ladder.includes(name)) && isPlainTable(level));
   const profiles = (value) => Object.fromEntries(Object.entries(table(value)).filter(([, p]) => isPlainTable(p))
     .map(([name, p]) => [name, { rigor: p.rigor, breadth: p.breadth, strategy: p.strategy }]));
   return {
-    schema_version: detection.shape === "v3" ? V3_POLICY_SCHEMA_VERSION : POLICY_SCHEMA_VERSION,
+    schema_version: isV3 ? V3_POLICY_SCHEMA_VERSION : detection.shape === "v2" ? POLICY_SCHEMA_VERSION : null,
     rigors: levels.map(([name]) => name),
     strategies: Object.keys(table(doc.strategy)),
-    runs: detection.shape === "v2" ? profiles(doc.run) : {},
-    profiles: detection.shape === "v3" ? profiles(doc.profile) : {},
+    runs: isV3 ? {} : profiles(doc.run),
+    profiles: isV3 ? profiles(doc.profile) : {},
     rigor_breadths: Object.fromEntries(levels.filter(([, level]) => typeof level.breadth === "string").map(([name, level]) => [name, level.breadth])),
     default_rigor: typeof doc.default_rigor === "string" ? doc.default_rigor : null,
     default_strategy: typeof doc.default_strategy === "string" ? doc.default_strategy : null,

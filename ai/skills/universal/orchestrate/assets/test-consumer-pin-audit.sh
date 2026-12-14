@@ -1632,6 +1632,13 @@ for (const [label, base] of [["a v2 merge base", process.env.V2], ["a v3 merge b
     check(e.message.includes("[rigor.light].challenge") && e.message.includes("remove those keys"), "the mixed v3 refusal under " + label + " names the stray key: " + e.message);
   }
 }
+// Round 2, finding 5: a mixed v3 merge base is history — named with its stray
+// keys, never told to change.
+try { m.resolveStagePolicy(load(process.env.V2), { mergeBaseDoc: load(process.env.MIXED_V3) }); fails.push("a mixed v3 merge base was accepted"); }
+catch (e) {
+  check(e.message.includes("merge-base .devflow.toml mixes shapes") && e.message.includes("[rigor.light].challenge"), "a mixed v3 merge base is named with its stray key: " + e.message);
+  check(!e.message.includes("remove those keys") && !e.message.includes("must be schema_version"), "a mixed v3 merge base gets no change instruction: " + e.message);
+}
 const v3 = m.resolvePolicy(load(process.env.V3), { acceptSchemaV3: true });
 const caps = m.stageRounds(v3);
 check(caps.remediation === 7 && caps.remediation === v3.run.rounds.fix_pushes.value, "fix_pushes reaches the gates as remediation, got " + JSON.stringify(caps));
@@ -1674,7 +1681,7 @@ scan_skill_assets() {
         f="${abs#"$root/"}"
         f="${f#*/}"
         [ "$f" = dev-flow-support/assets/devflow-policy.mjs ] && continue
-        if grep -Eq 'parseToml\(|readBranchPolicy\(' "$abs"; then
+        if grep -Eq 'parseToml\(|readBranchPolicy\(|tomllib|tomli|toml\.load' "$abs"; then
             case "
 $POLICY_READ_ALLOWED
 " in
@@ -1691,7 +1698,7 @@ $f
         if grep -Eq '(^|[^A-Za-z0-9_])resolvePolicy[[:space:]]*\(' "$abs"; then
             printf 'direct-resolve %s\n' "$f"
         fi
-    done < <(find "$root" -path '*/assets/*' -type f \( -name '*.mjs' -o -name '*.js' -o -name '*.sh' \) ! -name 'test-*' -print0)
+    done < <(find "$root" -path '*/assets/*' -type f \( -name '*.mjs' -o -name '*.js' -o -name '*.sh' -o -name '*.py' \) ! -name 'test-*' -print0)
 }
 # The scan must fail on a planted decoder before its silence on the real tree
 # means anything: one planted file per rule, one with a space in its path.
@@ -1700,8 +1707,9 @@ mkdir -p "$planted/universal/demo/assets/with space"
 printf 'const d = parseToml(text); console.log(d.rigor);\n' >"$planted/universal/demo/assets/with space/decoder.mjs"
 printf 'const cap = r.run.rounds.fix_pushes.value;\n' >"$planted/universal/demo/assets/vocab.mjs"
 printf 'const r = reader.resolvePolicy(doc, {});\n' >"$planted/universal/demo/assets/direct.sh"
+printf 'import tomllib\npolicy = tomllib.load(open(".devflow.toml", "rb"))\n' >"$planted/universal/demo/assets/decoder.py"
 planted_out="$(scan_skill_assets "$planted")"
-for want in "reads-policy demo/assets/with space/decoder.mjs" "v3-vocabulary demo/assets/vocab.mjs" "direct-resolve demo/assets/direct.sh"; do
+for want in "reads-policy demo/assets/with space/decoder.mjs" "v3-vocabulary demo/assets/vocab.mjs" "direct-resolve demo/assets/direct.sh" "reads-policy demo/assets/decoder.py"; do
     case "
 $planted_out
 " in
@@ -1716,7 +1724,7 @@ $want
         bad "the scan missed a planted violation: $want (scan printed: ${planted_out:-nothing})"
     fi
 done
-asset_count="$(find "$repo/ai/skills" -path '*/assets/*' -type f \( -name '*.mjs' -o -name '*.js' -o -name '*.sh' \) ! -name 'test-*' | wc -l | tr -d ' ')"
+asset_count="$(find "$repo/ai/skills" -path '*/assets/*' -type f \( -name '*.mjs' -o -name '*.js' -o -name '*.sh' -o -name '*.py' \) ! -name 'test-*' | wc -l | tr -d ' ')"
 [ "$asset_count" -gt 0 ] || bad "the hand-decoding scan found no skill assets at all"
 real_out="$(scan_skill_assets "$repo/ai/skills")"
 if [ -z "$real_out" ]; then

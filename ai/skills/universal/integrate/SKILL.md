@@ -832,13 +832,16 @@ That is the decoder's business, reported in the resolved JSON; it is not a
 recipe for this skill to apply, and the operating policy is version 2 or 3
 either way.
 
-**A legacy, v1, or mixed operating policy is a refusal, not a fallback.** A
-version-3 one is accepted and stops as indeterminate (the stage entry point
-names what the reader has not resolved yet); report that as a blocker too. For
-a refused shape the reader exits 1 with one actionable message — `copier update`, the harmon-init release
-that ships the `schema_version = 2` template, and the instruction to keep
+**A legacy, v1, mixed, or unknown operating policy is a refusal, not a
+fallback.** A version-3 one is accepted and stops as indeterminate (the stage
+entry point names what the reader has not resolved yet); report that as a
+blocker too. For a legacy, v1, or unknown shape the reader exits 1 with one
+actionable message — `copier update`, the harmon-init release that ships the
+`schema_version = 2` template, and the instruction to keep
 `.skills-sync.yaml` pinned to the last pre-v2 skills release until the file
-has migrated. Report that message as a blocker and terminate the stage, per
+has migrated. A mixed v2 or v3 file instead gets the reader's message naming
+the stray older-shape keys to remove; relay it as given. Report either
+message as a blocker and terminate the stage, per
 the preamble — never hand-decode the file, guess caps, advance the pin, or
 continue by another route to get past it. `task devflow:policy -- detect --policy .devflow.toml --json` answers
 the same question on its own (exit 0 version 2 or 3, exit 1 an older or mixed

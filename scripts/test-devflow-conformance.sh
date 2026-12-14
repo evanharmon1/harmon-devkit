@@ -1394,6 +1394,15 @@ const tiers = resolve(undefined, { issueTier: { risk: "low", complexity: "s" } }
 assert.match(tiers.indeterminate.at(-1), /tier inputs \(--risk\/--complexity\/--stored-tier\) are not applied/);
 console.log("  ✓ tier inputs are reported as not applied");
 assert.equal(detectShape(v3).shape, "v3", "detectShape reports a v3 file as v3 (#2268)");
+// A scalar [rigor] entry is malformed, never a shape marker: detection does not
+// throw, and resolution refuses it with a policy error, never a TypeError.
+for (const [label, doc, opts] of [["v3", v3, V3], ["v2", v2, {}]]) {
+  const scalar = copy(doc, (d) => { d.rigor.standard = "standard"; });
+  assert.doesNotThrow(() => detectShape(scalar), `detectShape on a scalar ${label} rigor entry`);
+  assert.throws(() => resolvePolicy(scalar, { ...opts, rigor: "standard" }),
+    (e) => e.constructor.name === "PolicyError", `a scalar ${label} rigor entry is a policy error`);
+}
+console.log("  ✓ a scalar [rigor] entry is a policy error in v2 and v3, never a TypeError");
 assert.equal(detectShape(copy(v3, (d) => { d.default_method = "plan"; })).shape, "mixed", "a v3 file with a legacy marker is mixed");
 console.log("  ✓ detectShape reports a v3 file as v3, and as mixed with an older marker");
 

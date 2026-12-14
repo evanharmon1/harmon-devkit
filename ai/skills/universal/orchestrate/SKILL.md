@@ -63,11 +63,12 @@ accepted but not yet operated (harmon-devkit#2268): `resolve` exits 3 with an
 indeterminate entry naming the v3 semantics not resolved yet, and the stage
 gates that resolve it — the exit engine (`dev-flow-exit.mjs`) and
 `record-pass.sh` — stop on it as indeterminate. Report it as a blocker and
-start no run. A legacy, v1, mixed, or unknown `.devflow.toml` is refused with
-one actionable message
-(`copier update` against the harmon-init release shipping the version-2
-template, and hold `.skills-sync.yaml` at the last pre-v2 skills release until
-it has migrated). Report that message as a blocker and start no run; never
+start no run. A legacy, v1, or unknown `.devflow.toml` is refused with one
+actionable message (`copier update` against the harmon-init release shipping
+the version-2 template, and hold `.skills-sync.yaml` at the last pre-v2 skills
+release until it has migrated). A mixed v2 or v3 file is refused with the
+reader's message naming the stray older-shape keys to remove; relay it as
+given. Report either message as a blocker and start no run; never
 hand-decode an older shape, invent caps, or advance the pin to get past it
 (harmon-devkit#604). `assets/consumer-pin-audit.sh` is the standing check
 that a repository's vendored-skill pin and its policy shape agree: each

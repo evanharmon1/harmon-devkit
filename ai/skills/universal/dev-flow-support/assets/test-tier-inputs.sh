@@ -908,6 +908,28 @@ if (!check(s)) { console.error(JSON.stringify(s)); process.exit(1); }
     fi
 fi
 
+echo "==> a legacy or v1 merge-base policy still translates, exactly as before (harmon-devkit#2268)"
+# Step 0's first-adoption path runs this helper against the merge-base policy,
+# which can be legacy or v1. Pinned to the output the pre-#2268 helper gave.
+if need_fixtures 2; then
+    exit_fixtures="$repo_root/ai/schemas/fixtures/exit"
+    older_input='{"labels":["rigor:deep","strategy:plan"],"authorized_labels":["rigor:deep","strategy:plan"]}'
+    for row in \
+        'legacy|{"args":[],"warnings":[{"code":"rigor-label-unknown","message":"rigor:deep names no rigor level in the governing policy and is ignored"},{"code":"strategy-label-unknown","message":"strategy:plan names no [strategy.plan] in the governing policy and is ignored"}],"inputs":{"rigor":{"value":null,"source":"default"},"strategy":{"value":null,"source":"default"},"classification":{}}}' \
+        'v1|{"args":["--rigor","deep","--rigor-source=label"],"warnings":[{"code":"strategy-label-unknown","message":"strategy:plan names no [strategy.plan] in the governing policy and is ignored"}],"inputs":{"rigor":{"value":"deep","source":"label"},"strategy":{"value":null,"source":"default"},"classification":{}}}'; do
+        shape="${row%%|*}"
+        want="${row#*|}"
+        older_status=0
+        got="$(TRANSLATE_POLICY="$exit_fixtures/shape-refusal-$shape/policy.toml" translate "$older_input" 2>&1)" || older_status=$?
+        compact="$(printf '%s' "$got" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{console.log(JSON.stringify(JSON.parse(s)))}catch{console.log(s)}})')"
+        if [ "$older_status" -eq 0 ] && [ "$compact" = "$want" ]; then
+            ok
+        else
+            fail "a $shape policy must translate as before (exit $older_status): $compact"
+        fi
+    done
+fi
+
 if [ "$skipped" -gt 0 ]; then
     echo "skipped: $skipped case(s) need source-tree fixtures (ai/schemas/fixtures/devflow-conformance), absent in this copy"
 fi
