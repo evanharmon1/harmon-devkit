@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Releases are cut manually with `task release:patch|minor|major` (never
 automatically on merge).
 
+## [0.80.1](https://github.com/evanharmon1/harmon-devkit/compare/v0.80.0...v0.80.1) (2026-12-14)
+
+
+### Bug Fixes
+
+* check vendored Python formatting in infrastructure consumers ([#2449](https://github.com/evanharmon1/harmon-devkit/issues/2449)) ([1b74d86](https://github.com/evanharmon1/harmon-devkit/commit/1b74d8630773ce801052f3f6c77c1ad9f616267c))
+* **run-record:** close the remaining stage-advance races and model upward overrides ([#2445](https://github.com/evanharmon1/harmon-devkit/issues/2445)) ([b0f720b](https://github.com/evanharmon1/harmon-devkit/commit/b0f720b102509efaafe4d78043b7270923dc8115))
+
 ## [0.80.0](https://github.com/evanharmon1/harmon-devkit/compare/v0.79.1...v0.80.0) (2026-12-14)
 
 
