@@ -1406,7 +1406,10 @@ const refused = [
     /\[profile\.fleet\] has unknown key "round_code"/],
   ["a profile lane count that is not a count", (d) => { d.profile.fleet.lanes = 0; }, { profile: "fleet" },
     /\[profile\.fleet\]\.lanes must be "auto" or an integer >= 1/],
-  ["an unknown top-level table", (d) => { d.method = {}; }, {}, /schema v3 policy has unknown key "method"/],
+  ["an unknown top-level table", (d) => { d.bogus = {}; }, {}, /schema v3 policy has unknown key "bogus"/],
+  // A legacy [method] table makes the file mixed: refused before resolution,
+  // naming the stray key (harmon-devkit#2268).
+  ["a legacy [method] table", (d) => { d.method = {}; }, {}, /mixes shapes: it declares schema_version 3 .*\[method\] — remove those keys/],
   ["no [orchestration]", (d) => { delete d.orchestration; }, {}, /no \[orchestration\] table/],
   ["[orchestration] without tier", (d) => { delete d.orchestration.tier; }, {}, /\[orchestration\] is missing "tier"/],
   ["[orchestration].lanes not a count", (d) => { d.orchestration.lanes = "many"; }, {}, /\[orchestration\]\.lanes must be "auto" or an integer >= 1/],

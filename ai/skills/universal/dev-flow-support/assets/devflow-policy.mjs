@@ -464,10 +464,40 @@ const AHEAD_MIGRATION_DIRECTION =
   "(and the vendored skills, whose contracts must declare the policy's version) " +
   "rather than migrating the policy backwards";
 
-export function shapeRefusalMessage(detection, { forOperating = true, declaredVersion = null } = {}) {
+// The exact older-shape (legacy or v1) keys a file carries, by the same
+// markers detectShape counts — rigor_order excepted, since v2 and v3 require
+// it. A mixed file's repair is removing these, so its refusal names them.
+export function strayShapeKeys(doc) {
+  const keys = [];
+  const rigorTable = isPlainTable(doc?.rigor) ? doc.rigor : {};
+  for (const [level, table] of Object.entries(rigorTable)) {
+    if (!isPlainTable(table)) continue;
+    for (const field of ["challenge", "review", "shepherd", "min_rounds"]) {
+      if (field in table) keys.push(`[rigor.${level}].${field}`);
+    }
+  }
+  if (isPlainTable(doc?.review)) keys.push(...Object.keys(doc.review).map((name) => `[review.${name}]`));
+  if (typeof doc?.default_method === "string") keys.push("default_method");
+  if (doc?.method && typeof doc.method === "object") keys.push("[method]");
+  return keys;
+}
+
+export function shapeRefusalMessage(detection, { forOperating = true, declaredVersion = null, doc = null } = {}) {
   const markers = detection.markers.length > 0 ? detection.markers.join(", ") : "none";
   const scope = forOperating ? "the operating .devflow.toml" : "the merge-base .devflow.toml";
-  const ahead = Number.isInteger(declaredVersion) && declaredVersion > POLICY_SCHEMA_VERSION;
+  // A mixed file that declares a version this reader reads is one repair away
+  // from that version: name the stray keys rather than a migration or a
+  // tooling upgrade (harmon-devkit#2268).
+  const mixedReadable = detection.shape === "mixed" &&
+    (declaredVersion === POLICY_SCHEMA_VERSION || declaredVersion === V3_POLICY_SCHEMA_VERSION);
+  // A merge-base copy is history: it is named, never told to change.
+  if (mixedReadable && forOperating) {
+    const stray = doc ? strayShapeKeys(doc) : [];
+    const named = stray.length > 0 ? stray.join(", ") : markers;
+    return `${scope} mixes shapes: it declares schema_version ${declaredVersion} but also carries older-shape (legacy or v1) keys: ${named} — ` +
+      `remove those keys to keep schema_version ${declaredVersion}; they mean nothing in it (detected shape: mixed; markers found: ${markers})`;
+  }
+  const ahead = !mixedReadable && Number.isInteger(declaredVersion) && declaredVersion > POLICY_SCHEMA_VERSION;
   const direction = ahead
     ? AHEAD_MIGRATION_DIRECTION
     : forOperating
@@ -486,10 +516,20 @@ export function requireOperatingV2(doc) {
   const detection = detectShape(doc);
   if (detection.shape !== "v2") {
     throw new PolicyError(
-      shapeRefusalMessage(detection, { forOperating: true, declaredVersion: declaredSchemaVersion(doc) }),
+      shapeRefusalMessage(detection, { forOperating: true, declaredVersion: declaredSchemaVersion(doc), doc }),
     );
   }
   return detection;
+}
+
+// A schema v3 file is refused when it carries an older-shape key, before any
+// resolution reads it — the same rule requireOperatingV2 applies to v2, so a
+// mixed v3 candidate cannot pass under a merge base that governs.
+function refuseMixedV3(doc, { forOperating = true } = {}) {
+  const detection = detectShape(doc);
+  if (detection.shape === "mixed") {
+    throw new PolicyError(shapeRefusalMessage(detection, { forOperating, declaredVersion: declaredSchemaVersion(doc), doc }));
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -2910,7 +2950,10 @@ function resolveGoverningPolicy(doc, opts) {
 // resolveV3 (only for a caller that opted in, see acceptsV3), anything else
 // exactly as before — refused unless it is v2.
 function validateBranchPolicy(doc, opts) {
-  if (acceptsV3(doc, opts)) return resolveV3(doc, opts);
+  if (acceptsV3(doc, opts)) {
+    refuseMixedV3(doc);
+    return resolveV3(doc, opts);
+  }
   requireOperatingV2(doc);
   return resolveV2WithSources(doc, opts);
 }
@@ -2977,6 +3020,37 @@ export function resolveStagePolicy(doc, opts = {}) {
   return requireStageResolution(resolvePolicy(doc, { ...opts, acceptSchemaV3: true }));
 }
 
+// The names a label or operator selection may name in a policy, for a caller
+// that checks selections before it resolves (tier-inputs.mjs), so no skill
+// reads a .devflow.toml table itself. A v2 or v3 file lists its rigor levels
+// (only names on its rigor ladder: v3's [rigor.by_risk] is a Risk mapping,
+// not a level), its [strategy.*] names, and its profiles ([run.*] in v2,
+// [profile.*] in v3). Any other shape is refused with the reader's message.
+// Names only: resolve validates the tables they point at.
+export function policyCatalog(doc) {
+  const detection = detectShape(doc);
+  if (detection.shape !== "v2" && detection.shape !== "v3") {
+    throw new PolicyError(shapeRefusalMessage(detection, { forOperating: true, declaredVersion: declaredSchemaVersion(doc), doc }));
+  }
+  const table = (value) => (isPlainTable(value) ? value : {});
+  const order = Array.isArray(doc.rigor_order) ? doc.rigor_order.filter((v) => typeof v === "string") : [];
+  const ladder = order.length > 0 ? order : CANONICAL_RIGOR_ORDER;
+  const levels = Object.entries(table(doc.rigor)).filter(([name, level]) => ladder.includes(name) && isPlainTable(level));
+  const profiles = (value) => Object.fromEntries(Object.entries(table(value)).filter(([, p]) => isPlainTable(p))
+    .map(([name, p]) => [name, { rigor: p.rigor, breadth: p.breadth, strategy: p.strategy }]));
+  return {
+    schema_version: detection.shape === "v3" ? V3_POLICY_SCHEMA_VERSION : POLICY_SCHEMA_VERSION,
+    rigors: levels.map(([name]) => name),
+    strategies: Object.keys(table(doc.strategy)),
+    runs: detection.shape === "v2" ? profiles(doc.run) : {},
+    profiles: detection.shape === "v3" ? profiles(doc.profile) : {},
+    rigor_breadths: Object.fromEntries(levels.filter(([, level]) => typeof level.breadth === "string").map(([name, level]) => [name, level.breadth])),
+    default_rigor: typeof doc.default_rigor === "string" ? doc.default_rigor : null,
+    default_strategy: typeof doc.default_strategy === "string" ? doc.default_strategy : null,
+    rigor_order: order.length > 0 ? order : null,
+  };
+}
+
 // The options a candidate that does not govern is validated with. Operator
 // selections name tables in the GOVERNING document: a candidate of the same
 // shape is validated under them, exactly as before, but a candidate of the
@@ -2993,6 +3067,7 @@ function candidateOptions(doc, governingDoc, opts) {
 function resolveMergeBase(opts) {
   // Checked first: an opted-in caller resolves a v3 merge base under v3.
   if (acceptsV3(opts.mergeBaseDoc, opts)) {
+    refuseMixedV3(opts.mergeBaseDoc, { forOperating: false });
     return { ...resolveV3(opts.mergeBaseDoc, opts), source: "merge-base" };
   }
   const mbDetection = detectShape(opts.mergeBaseDoc);
@@ -3398,7 +3473,7 @@ function cliDetect(args) {
   // drift from this file's own (harmon-devkit#604).
   const migration = accepted
     ? null
-    : shapeRefusalMessage(detection, { forOperating: true, declaredVersion: declaredSchemaVersion(doc) });
+    : shapeRefusalMessage(detection, { forOperating: true, declaredVersion: declaredSchemaVersion(doc), doc });
   // `policy_schema_version` describes THIS POLICY, not the reader: null only
   // where the policy declares no version at all. Emitting the reader's own
   // supported version unconditionally would be a field whose name says one
@@ -3459,7 +3534,7 @@ export function readBranchPolicy(policyPath) {
 }
 
 // Report a v3 resolution (resolveV3). It always carries an indeterminate
-// entry, so it exits 3: resolved, never fully validated, until #2268.
+// entry, so it exits 3: resolved, never fully validated, until #2263-#2265.
 function cliReportV3(resolved, args, { usesMergeBase, doc }) {
   // The registry files a v2 resolution would read are read here too, so a
   // supplied file that cannot be read exits 2 exactly as it does for v2,

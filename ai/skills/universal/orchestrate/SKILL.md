@@ -59,9 +59,10 @@ category as a unit rather than resolving a runtime path some other way.
 Resolve and announce policy with `dev-flow-support/assets/devflow-policy.mjs`; record resolved
 rigor, rounds, breadth, roles, strategy, and disclosures in the run. That
 reader operates under `schema_version = 2`. A `schema_version = 3` policy is
-accepted and stops as indeterminate at the stage entry point
-(`resolveStagePolicy`, which `assets/dispatch-preflight.mjs` uses), naming the
-v3 semantics not resolved yet (harmon-devkit#2268): report it as a blocker and
+accepted but not yet operated (harmon-devkit#2268): `resolve` exits 3 with an
+indeterminate entry naming the v3 semantics not resolved yet, and the stage
+gates that resolve it — the exit engine (`dev-flow-exit.mjs`) and
+`record-pass.sh` — stop on it as indeterminate. Report it as a blocker and
 start no run. A legacy, v1, mixed, or unknown `.devflow.toml` is refused with
 one actionable message
 (`copier update` against the harmon-init release shipping the version-2

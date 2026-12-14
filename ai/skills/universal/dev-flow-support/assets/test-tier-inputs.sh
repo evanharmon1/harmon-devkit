@@ -868,6 +868,46 @@ if (available === '1') {
 NODE
 ok
 
+echo "==> policySummary reads the policy through the reader, v2 and v3 (harmon-devkit#2268)"
+if need_fixtures 4; then
+    v3_policy="$fixture_dir/v3/base.toml"
+    mixed_policy="$scratch/mixed-v2.toml"
+    {
+        printf 'default_method = "plan"\n'
+        cat "$base_policy"
+    } >"$mixed_policy"
+    summary_check() {
+        HELPER="$helper" POLICY="$1" node --input-type=module -e "
+const { policySummary } = await import(process.env.HELPER);
+let s;
+try { s = policySummary(process.env.POLICY); } catch (e) { s = { error: e.message }; }
+const check = $2;
+if (!check(s)) { console.error(JSON.stringify(s)); process.exit(1); }
+"
+    }
+    if summary_check "$run_profile_policy" '(s) => s.schema_version === 2 && s.rigors.includes("standard") && s.runs["standardize-repo"]?.strategy === "orchestrate" && Object.keys(s.profiles).length === 0' 2>"$scratch/summary.err"; then
+        ok
+    else
+        fail "a v2 policy summary lists its levels and [run.*] profiles: $(cat "$scratch/summary.err")"
+    fi
+    if summary_check "$v3_policy" '(s) => s.schema_version === 3 && s.rigors.includes("standard") && !s.rigors.includes("by_risk") && s.profiles.fleet?.strategy === "orchestrate" && Object.keys(s.runs).length === 0' 2>"$scratch/summary.err"; then
+        ok
+    else
+        fail "a v3 policy summary lists its levels (never by_risk) and [profile.*] profiles: $(cat "$scratch/summary.err")"
+    fi
+    if summary_check "$mixed_policy" '(s) => typeof s.error === "string" && s.error.includes("default_method") && s.error.includes("remove those keys")' 2>"$scratch/summary.err"; then
+        ok
+    else
+        fail "a mixed policy is refused with the reader's repair message: $(cat "$scratch/summary.err")"
+    fi
+    by_risk_out="$(TRANSLATE_POLICY="$v3_policy" translate '{"labels":["rigor:by_risk"],"authorized_labels":["rigor:by_risk"]}' 2>&1 || true)"
+    if printf '%s' "$by_risk_out" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const o=JSON.parse(s);process.exit(!o.args.includes("by_risk")&&o.warnings.some(w=>w.code==="rigor-label-unknown")?0:1)})' 2>/dev/null; then
+        ok
+    else
+        fail "rigor:by_risk must be ignored as no rigor level on the v3 policy: $by_risk_out"
+    fi
+fi
+
 if [ "$skipped" -gt 0 ]; then
     echo "skipped: $skipped case(s) need source-tree fixtures (ai/schemas/fixtures/devflow-conformance), absent in this copy"
 fi

@@ -1462,16 +1462,14 @@ expect_status "a set narrowed to version 2 refuses a v3 policy" 1
 
 # A mixed file is refused with the reader's message, never resolved.
 mixed_v3="$TMPROOT/mixed-v3.toml"
-# A top-level legacy marker, which must precede the first table.
-{
-    printf 'default_method = "plan"\n'
-    cat "$V3_POLICY"
-} >"$mixed_v3"
+# A real mixed file: a v2-era direct cap under a v3 rigor level, which only the
+# shape markers reject (challenge round 1, finding 2).
+awk '{ print } /^\[rigor\.light\]/ { print "challenge = 3" }' "$V3_POLICY" >"$mixed_v3"
 moved_v3="$TMPROOT/moved-v3.toml"
 cp "$V3_POLICY" "$moved_v3"
 sed_inplace 's/^fix_pushes     = 4$/remediation    = 4/' "$moved_v3"
 for row in "v2-mixed|$MIXED_POLICY|detected shape: mixed" \
-    "v3-legacy-marker|$mixed_v3|detected shape: mixed" \
+    "v3-legacy-marker|$mixed_v3|[rigor.light].challenge" \
     "v3-moved-key|$moved_v3|remediation is renamed fix_pushes"; do
     name="${row%%|*}"
     rest="${row#*|}"
@@ -1523,15 +1521,84 @@ for row in 'both|{"skill":"review","policy_schema_versions":[2,3],"policy_schema
 done
 
 echo
+echo "== consumer-pin-audit: challenge round 1 (harmon-devkit#2268) =="
+# Finding 6: a mixed file gets a repair naming its stray keys, from the reader
+# and from the audit, never "no usable schema version" or a tooling upgrade.
+mixed_v2="$TMPROOT/mixed-v2.toml"
+awk '{ print } /^\[rigor\.standard\]/ { print "shepherd = 3" }' "$V2_POLICY" >"$mixed_v2"
+for row in "v3|$mixed_v3|[rigor.light].challenge|schema_version 3" "v2|$mixed_v2|[rigor.standard].shepherd|schema_version 2"; do
+    label="${row%%|*}"
+    rest="${row#*|}"
+    src="${rest%%|*}"
+    rest="${rest#*|}"
+    key="${rest%%|*}"
+    version="${rest#*|}"
+    c="$(make_consumer "repair-$label" "$src" v9.0.0 review:set integrate:set)"
+    run_audit "$c"
+    expect_status "a mixed $label policy is indeterminate" 2
+    expect_says "the mixed $label refusal names the stray key" "$key"
+    expect_says "the mixed $label refusal keeps the declared version" "remove those keys to keep $version"
+    expect_not_says "the mixed $label refusal is not called versionless" "declares no usable schema version"
+    expect_not_says "the mixed $label refusal never asks for a tooling upgrade" "upgrade the tooling"
+done
+
+# Finding 7: a reader that refuses (exit 1) while naming shape v3 is believed.
+v3_refuse_reader="$TMPROOT/v3-refuse-reader.mjs"
+cat >"$v3_refuse_reader" <<'READER'
+if (process.argv[2] === "resolve") process.exit(3);
+process.stdout.write(JSON.stringify({shape:"v3",policy_schema_version:3,migration:null}));
+process.exit(1);
+READER
+c="$(make_consumer reader-v3-exit1 "$V3_POLICY" v9.0.0 review:set)"
+run_audit "$c" --reader "$v3_refuse_reader"
+expect_status "a reader that exits 1 with shape v3 is indeterminate" 2
+expect_says "it says the exit status and the v3 shape contradict" "contradict"
+expect_not_says "a refused v3 policy is never compatible" "status:          compatible"
+
+# Finding 8: two concatenated objects are not one contract.
+c="$(make_consumer two-docs "$V3_POLICY" v9.0.0 review:set)"
+printf '{"skill":"review","policy_schema_version":2}\n{"skill":"review","policy_schema_version":3}\n' \
+    >"$c/.claude/skills/review/assets/policy-contract.json"
+run_audit "$c"
+expect_status "a contract holding two JSON documents is indeterminate" 2
+expect_says "the two-document error says one object is required" "exactly one JSON object"
+
+# Finding 9: the published single version is the one matched, never the
+# highest the skills accept.
+for row in "$V2_POLICY|2" "$V3_POLICY|3"; do
+    src="${row%%|*}"
+    want="${row#*|}"
+    c="$(make_consumer "published-$want" "$src" v9.0.0 review:set integrate:set)"
+    run_audit "$c" --json
+    if printf '%s' "$out" | jq -e --argjson want "$want" '.required_policy_schema_version == $want and .required_policy_schema_versions == [2, 3] and .status == "compatible"' >/dev/null 2>&1; then
+        ok "a version-$want policy over current skills publishes required version $want and the set [2, 3]"
+    else
+        bad "a version-$want policy over current skills did not publish the matched version"
+        printf '%s\n' "$out" | sed 's/^/      /' >&2
+    fi
+done
+c="$(make_consumer published-unmatched "$LEGACY_POLICY" v9.0.0 review:set)"
+run_audit "$c" --json
+if printf '%s' "$out" | jq -e '.required_policy_schema_version == null and .required_policy_schema_versions == [2, 3]' >/dev/null 2>&1; then
+    ok "an unmatched policy under a two-version set publishes no single required version"
+else
+    bad "an unmatched policy under a two-version set published a single required version"
+    printf '%s\n' "$out" | sed 's/^/      /' >&2
+fi
+
+echo
 echo "== devflow-policy: every stage entry accepts v3 and stops it as indeterminate (harmon-devkit#2268) =="
 # Criterion 1 at the one entry every stage resolves through, and criterion 4:
 # the fix_pushes cap reaches the gates as `remediation`
-# (readiness-gate.sh --remediation-cap).
+# (readiness-gate.sh --remediation-cap). The cap is read at stageRounds, the
+# one function drive-handoff.mjs takes its gate arguments from; while the reader
+# still marks a v3 resolution indeterminate, requireStageResolution stops the
+# stage first, so the mapping is proven here rather than through a gate run.
 v3_caps="$TMPROOT/v3-caps.toml"
 cp "$V3_POLICY" "$v3_caps"
 # A fix_pushes value no other standard cap holds, so the mapping is proven.
 sed_inplace 's/^fix_pushes     = 4$/fix_pushes     = 7/' "$v3_caps"
-if READER_PATH="$READER" V3="$v3_caps" V2="$V2_POLICY" MIXED="$MIXED_POLICY" MOVED="$moved_v3" \
+if READER_PATH="$READER" V3="$v3_caps" V2="$V2_POLICY" MIXED="$MIXED_POLICY" MOVED="$moved_v3" MIXED_V3="$mixed_v3" \
     node --input-type=module -e '
 import { readFileSync } from "node:fs";
 const m = await import(process.env.READER_PATH);
@@ -1554,6 +1621,17 @@ for (const [label, file, needle] of [["v2 mixed", process.env.MIXED, "detected s
     check(e.message.includes(needle), label + " carries the reader message: " + e.message);
   }
 }
+// Finding 2: a mixed v3 candidate is refused before any governing resolution,
+// under a v2 merge base and a v3 one alike, with the repair message.
+for (const [label, base] of [["a v2 merge base", process.env.V2], ["a v3 merge base", process.env.V3], ["no merge base", null]]) {
+  try {
+    m.resolveStagePolicy(load(process.env.MIXED_V3), base ? { mergeBaseDoc: load(base) } : {});
+    fails.push("a mixed v3 candidate under " + label + " was accepted");
+  } catch (e) {
+    check(e instanceof m.PolicyError && !(e instanceof m.PolicyIndeterminate), "a mixed v3 candidate under " + label + " is refused, not indeterminate: " + e.message);
+    check(e.message.includes("[rigor.light].challenge") && e.message.includes("remove those keys"), "the mixed v3 refusal under " + label + " names the stray key: " + e.message);
+  }
+}
 const v3 = m.resolvePolicy(load(process.env.V3), { acceptSchemaV3: true });
 const caps = m.stageRounds(v3);
 check(caps.remediation === 7 && caps.remediation === v3.run.rounds.fix_pushes.value, "fix_pushes reaches the gates as remediation, got " + JSON.stringify(caps));
@@ -1573,46 +1651,79 @@ echo
 echo "== no skill decodes a policy table by hand (harmon-devkit#2268) =="
 # The reader (devflow-policy.mjs) is the one place a .devflow.toml table is
 # read. Every other skill asset hands a parsed document to it unread, reaches
-# round caps through stageRounds, and never names a v3-only key. A file listed
-# here parses the policy only to pass it to the reader at once; each entry says
-# where. tier-inputs.mjs is the one known hand decoder: its policySummary reads
-# the [rigor.*]/[strategy.*]/[run.*] names for label checking, and moving it
-# into the reader belongs to harmon-devkit#2263, which owns that file.
-PARSE_ALLOWED="dev-flow-support/assets/devflow-policy.mjs
-dev-flow-support/assets/lib/toml-lite.mjs
+# round caps through stageRounds, and never names a v3-only key or calls
+# resolvePolicy itself (stages use resolveStagePolicy). A file listed here
+# reads or parses the policy only to pass the document straight to the reader:
+#   dev-flow-exit.mjs        -> resolveStagePolicy (branch and merge-base docs)
+#   dispatch-preflight.mjs   -> resolveStagePolicy
+#   record-pass.sh           -> resolveStagePolicy (readBranchPolicy docs)
+#   tier-inputs.mjs          -> policyCatalog (readBranchPolicy doc)
+#   lib/toml-lite.mjs        -> defines parseToml
+POLICY_READ_ALLOWED="dev-flow-support/assets/lib/toml-lite.mjs
 dev-flow-support/assets/dev-flow-exit.mjs
 orchestrate/assets/dispatch-preflight.mjs
+review/assets/record-pass.sh
 dev-flow-support/assets/tier-inputs.mjs"
-skill_assets="$(find "$repo/ai/skills" -path '*/assets/*' -type f \( -name '*.mjs' -o -name '*.js' -o -name '*.sh' \) ! -name 'test-*' | sort)"
-hand_parsers=""
-v3_vocabulary=""
-direct_resolve=""
-for abs in $skill_assets; do
-    # <category>/<skill>/assets/... -> <skill>/assets/...
-    f="${abs#"$repo/ai/skills/"}"
-    f="${f#*/}"
-    [ "$f" = dev-flow-support/assets/devflow-policy.mjs ] && continue
-    if grep -q 'parseToml(' "$abs"; then
-        case "
-$PARSE_ALLOWED
+# scan_skill_assets ROOT — scan every non-test asset under ROOT (an ai/skills
+# tree) and print one line per violation: `<rule> <skill>/assets/<path>`.
+# NUL-delimited, so a path with whitespace is one path.
+scan_skill_assets() {
+    local root="$1" abs f
+    while IFS= read -r -d '' abs; do
+        # <category>/<skill>/assets/... -> <skill>/assets/...
+        f="${abs#"$root/"}"
+        f="${f#*/}"
+        [ "$f" = dev-flow-support/assets/devflow-policy.mjs ] && continue
+        if grep -Eq 'parseToml\(|readBranchPolicy\(' "$abs"; then
+            case "
+$POLICY_READ_ALLOWED
 " in
-        *"
+            *"
 $f
 "*) ;;
-        *) hand_parsers="$hand_parsers $f" ;;
-        esac
-    fi
-    if grep -Eq 'fix_pushes|acceptSchemaV3' "$abs"; then
-        v3_vocabulary="$v3_vocabulary $f"
-    fi
-    if grep -Eq '(^|[^.A-Za-z_])resolvePolicy\(' "$abs"; then
-        direct_resolve="$direct_resolve $f"
+            *) printf 'reads-policy %s\n' "$f" ;;
+            esac
+        fi
+        if grep -Eq 'fix_pushes|acceptSchemaV3' "$abs"; then
+            printf 'v3-vocabulary %s\n' "$f"
+        fi
+        # Any call, `reader.resolvePolicy(` included.
+        if grep -Eq '(^|[^A-Za-z0-9_])resolvePolicy[[:space:]]*\(' "$abs"; then
+            printf 'direct-resolve %s\n' "$f"
+        fi
+    done < <(find "$root" -path '*/assets/*' -type f \( -name '*.mjs' -o -name '*.js' -o -name '*.sh' \) ! -name 'test-*' -print0)
+}
+# The scan must fail on a planted decoder before its silence on the real tree
+# means anything: one planted file per rule, one with a space in its path.
+planted="$TMPROOT/planted-skills"
+mkdir -p "$planted/universal/demo/assets/with space"
+printf 'const d = parseToml(text); console.log(d.rigor);\n' >"$planted/universal/demo/assets/with space/decoder.mjs"
+printf 'const cap = r.run.rounds.fix_pushes.value;\n' >"$planted/universal/demo/assets/vocab.mjs"
+printf 'const r = reader.resolvePolicy(doc, {});\n' >"$planted/universal/demo/assets/direct.sh"
+planted_out="$(scan_skill_assets "$planted")"
+for want in "reads-policy demo/assets/with space/decoder.mjs" "v3-vocabulary demo/assets/vocab.mjs" "direct-resolve demo/assets/direct.sh"; do
+    case "
+$planted_out
+" in
+    *"
+$want
+"*) found=yes ;;
+    *) found=no ;;
+    esac
+    if [ "$found" = yes ]; then
+        ok "the scan catches a planted violation: $want"
+    else
+        bad "the scan missed a planted violation: $want (scan printed: ${planted_out:-nothing})"
     fi
 done
-[ -n "$skill_assets" ] || bad "the hand-decoding scan found no skill assets at all"
-if [ -z "$hand_parsers" ]; then ok "no skill asset outside the reader parses the policy except to hand it over"; else bad "skill assets parse the policy themselves:$hand_parsers"; fi
-if [ -z "$v3_vocabulary" ]; then ok "no skill asset outside the reader names a v3 key or the v3 opt-in"; else bad "skill assets name v3 policy vocabulary:$v3_vocabulary"; fi
-if [ -z "$direct_resolve" ]; then ok "no skill asset calls resolvePolicy directly; stages use resolveStagePolicy"; else bad "skill assets call resolvePolicy directly:$direct_resolve"; fi
+asset_count="$(find "$repo/ai/skills" -path '*/assets/*' -type f \( -name '*.mjs' -o -name '*.js' -o -name '*.sh' \) ! -name 'test-*' | wc -l | tr -d ' ')"
+[ "$asset_count" -gt 0 ] || bad "the hand-decoding scan found no skill assets at all"
+real_out="$(scan_skill_assets "$repo/ai/skills")"
+if [ -z "$real_out" ]; then
+    ok "no skill asset outside the reader reads the policy, names v3 vocabulary, or calls resolvePolicy ($asset_count assets scanned)"
+else
+    bad "skill assets decode the policy outside the reader: $(printf '%s' "$real_out" | paste -sd';' -)"
+fi
 for f in dev-flow-support/assets/dev-flow-exit.mjs review/assets/record-pass.sh orchestrate/assets/dispatch-preflight.mjs integrate/assets/drive-handoff.mjs; do
     if grep -Eq 'resolveStagePolicy|stageRounds' "$repo/ai/skills/universal/$f"; then
         ok "$f reaches the policy through the stage entry"

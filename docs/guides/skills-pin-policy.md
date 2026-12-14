@@ -49,9 +49,15 @@ It reads three things and compares them:
 - **the pin actually vendored** — the `# ref:` line of
   `<dest>/.SKILLS_PROVENANCE`, which outranks `source.ref` in the manifest
   because anyone can edit the manifest without re-running the sync;
-- **what those skills require** — the single `policy_schema_version` that every
-  *managed* skill's `assets/policy-contract.json` agrees on (a set declaring
-  two different versions is refused as indeterminate, not resolved to either).
+- **what those skills require** — the versions every *managed* skill's
+  `assets/policy-contract.json` lists (`policy_schema_versions`; an older
+  contract's single `policy_schema_version` counts as a one-version set). The
+  requirement is the intersection of those sets; sets with no version in
+  common are refused as indeterminate, never resolved to any one version. A
+  v3 policy under a pre-v3 pin is therefore a mismatch. A v3 policy under
+  current skills reports `compatible`, although every stage still stops on it
+  as indeterminate until the v3 semantics resolve (see
+  [devflow.md](devflow.md) § "Schema v3").
   Only directories on
   the provenance `# managed:` line count, so a local skill (or, in
   harmon-devkit itself, a `.claude/skills/<name>` symlink into `ai/skills/`) is
@@ -169,12 +175,14 @@ script exists to prevent. It covers:
 - a policy reader that exits successfully but emits output that is not a valid
   JSON object (exit 2, not the raw `jq` status that would be exit 5);
 - a reader whose exit status contradicts its reported shape — exit 1 (refused)
-  with shape `v2` is a contradiction, since exit 0 is required for a
-  v2-compatible verdict;
+  with shape `v2` or `v3` is a contradiction, since exit 0 is required for a
+  compatible verdict;
 - a manifest declaring an absolute or path-traversal destination (the audit
   would escape the repository root; `sync-skills.sh` rejects both);
-- a contract whose version is not a positive integer;
-- managed contracts that disagree on a version;
+- a contract whose versions are not positive integers, that declares both
+  `policy_schema_versions` and `policy_schema_version`, or that holds more
+  than one JSON document;
+- managed contracts that share no version;
 - a managed name containing a path separator or `..` (path traversal —
   matching `sync-skills.sh`'s `assert_sane_name` guard);
 - a managed entry that is a symlink (`sync-skills.sh` creates real
@@ -206,18 +214,20 @@ policy ahead of the toolchain, reported as such.
 incoherent input, so a newly discovered one is a new row in that table rather
 than a new branch in the script.
 
-Compatibility needs **both** a successful shape detection and an equal version,
-not either alone. A policy declaring `schema_version = 2` while still carrying
-a legacy marker detects as `mixed` — the reader refuses it — yet it does
-declare version 2, so a version-equality test on its own would report it
+Compatibility needs **both** a successful shape detection (`v2` or `v3`) and a
+version in the skills' common set, not either alone. A policy declaring
+`schema_version = 2` or `3` while still carrying a legacy key detects as
+`mixed` — the reader refuses it, naming the stray keys to remove — yet it does
+declare a listed version, so a version test on its own would report it
 compatible and undo the whole point of the check. `mixed` is therefore refused
 before the pin is considered at all: no pin is right for a policy that is two
-shapes at once. Conversely, testing the shape alone would let a version-2
-policy satisfy a skill declaring version 3.
+shapes at once. Conversely, testing the shape alone would let a version-3
+policy satisfy a pre-v3 skill whose contract lists only version 2.
 
 `ai/skills/universal/dev-flow-support/assets/devflow-policy.mjs` has its own documented exit codes (`detect`: 0
-version 2, 1 an older or mixed shape, 2 unreadable; `resolve`: 0 resolved, 1
-refused, 2 unreadable, 3 indeterminate cross-validation). `detect --json`
+version 2 or 3, 1 an older or mixed shape, 2 unreadable; `resolve`: 0 resolved, 1
+refused, 2 unreadable, 3 indeterminate cross-validation, which every v3
+resolution is for now). `detect --json`
 carries the actionable refusal in its `migration` field, which is where every
 non-Node caller gets the wording rather than composing its own.
 

@@ -548,6 +548,11 @@ while IFS= read -r skill_name; do
     # Exactly one declaration: the set (`policy_schema_versions`) or an older
     # contract's single version (`policy_schema_version`). Both at once could
     # disagree, so that is indeterminate rather than a choice between them.
+    # Exactly one JSON object: jq reads concatenated documents one by one, so
+    # two objects would otherwise union their versions (harmon-devkit#2268).
+    contract_docs="$(jq -s 'if length == 1 and (.[0] | type) == "object" then "one" else length end' "$contract" 2>/dev/null || echo unreadable)"
+    [ "$contract_docs" = '"one"' ] ||
+        indeterminate "'$contract' must hold exactly one JSON object (found: $contract_docs)"
     has_set="$(jq -r 'has("policy_schema_versions")' "$contract" 2>/dev/null || true)"
     has_one="$(jq -r 'has("policy_schema_version")' "$contract" 2>/dev/null || true)"
     if [ "$has_set" = true ] && [ "$has_one" = true ]; then
@@ -636,11 +641,12 @@ if [ -f "$policy" ]; then
     migration="$(printf '%s' "$detect_out" | jq -r '.migration // ""')"
     # #850: cross-check the reader's exit status against the reported shape.
     # Exit 1 is the reader's "I refuse this policy" signal, used for older and
-    # mixed shapes. A reader that exits 1 but reports shape 'v2' is a
+    # mixed shapes. A reader that exits 1 but reports shape 'v2' or 'v3' is a
     # contradiction: the status says refused, the shape says compatible. Exit 0
-    # remains the only accepted signal for a v2-compatible verdict.
-    if [ "$detect_status" -eq 1 ] && [ "$shape" = v2 ]; then
-        indeterminate "policy reader exited 1 (refusing the policy) but reported shape 'v2' — the exit status and the reported shape contradict; the reader's refusal is authoritative"
+    # remains the only accepted signal for a compatible verdict, v3 included
+    # (harmon-devkit#2268).
+    if [ "$detect_status" -eq 1 ] && { [ "$shape" = v2 ] || [ "$shape" = v3 ]; }; then
+        indeterminate "policy reader exited 1 (refusing the policy) but reported shape '$shape' — the exit status and the reported shape contradict; the reader's refusal is authoritative"
     fi
     # The reader reports the POLICY's own declared schema version, and null
     # for a shape that declares none.
@@ -674,7 +680,10 @@ if [ "$shape" = unknown ] && [ "$policy_version" -gt "$POLICY_SCHEMA_VERSION_SUP
     policy_is_coherent=yes
 fi
 if [ "$policy_is_coherent" = no ]; then
-    if [ "$shape" = unknown ] && [ "$policy_version" -gt 0 ] && [ "$policy_version" -le "$POLICY_SCHEMA_VERSION_SUPPORTED" ]; then
+    if [ "$shape" = mixed ]; then
+        # The reader's message names the stray older-shape keys and the repair.
+        indeterminate "policy '$policy' mixes shapes, so no pin verdict applies until it is repaired — ${migration:-the reader gave no repair message}"
+    elif [ "$shape" = unknown ] && [ "$policy_version" -gt 0 ] && [ "$policy_version" -le "$POLICY_SCHEMA_VERSION_SUPPORTED" ]; then
         indeterminate "policy '$policy' has shape '$shape' but declares schema_version $policy_version (at or below the supported $POLICY_SCHEMA_VERSION_SUPPORTED) — an incomplete marker set for a version this reader should recognize is malformed, not ahead of the toolchain; the delta spec requires it be rejected rather than guessed into either shape"
     else
         indeterminate "policy '$policy' has shape '$shape' and declares no usable schema version — the reader cannot classify it as exactly one recognized shape, and the delta spec requires such a marker set be rejected rather than guessed into one. ${migration:-}"
@@ -697,6 +706,21 @@ satisfied=no
 policy_in_required=no
 case ",$required," in
 *",$policy_version,"*) policy_in_required=yes ;;
+esac
+# The one required version to publish: the matched version when the policy
+# declares one the skills accept, the sole member of a one-version set, and
+# otherwise null — the set itself is published beside it.
+case "$required" in
+0) required_published=0 ;;
+*)
+    if [ "$policy_in_required" = yes ]; then
+        required_published="$policy_version"
+    elif [ "$required" = "${required%,*}" ]; then
+        required_published="$required"
+    else
+        required_published=null
+    fi
+    ;;
 esac
 if [ "$required" != 0 ] && [ "$policy_in_required" = yes ]; then
     case "$shape:$policy_version" in
@@ -830,7 +854,7 @@ if [ "$as_json" = yes ]; then
         --arg requiring_skills "$requiring_skills" \
         --arg v2_skills_first_release "$V2_SKILLS_FIRST_RELEASE" \
         --arg detail "$detail" \
-        --argjson required "$required_max" \
+        --argjson required "$required_published" \
         --argjson required_set "[${required/#0/}]" \
         --argjson exit_code "$code" \
         '{status: $status, exit_code: $exit_code, vendored: ($vendored == "yes"),

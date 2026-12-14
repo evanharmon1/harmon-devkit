@@ -598,7 +598,9 @@ answers, is one remediation unit.
 `rounds.integration` and `rounds.remediation`, and a `schema_version = 3` one
 names the second `fix_pushes`. The reader's `stageRounds` hands both to the
 gates under the names they expect (`--remediation-cap` for the fix-push cap),
-so no step here reads either name from the file. This skill operates under
+so no step here reads either name from the file. While a v3 resolution is
+still indeterminate, the stage stops on it before any cap reaches a gate; the
+cap is read at `stageRounds`, which is where its name is proven. This skill operates under
 version 2, accepts version 3 as an indeterminate stop, and carries no
 interpreter for the pre-v1 legacy shape or the v1 shape, and never resolves
 either by hand
