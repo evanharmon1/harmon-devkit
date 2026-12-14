@@ -290,7 +290,8 @@ if [ -f "$report" ]; then
 fi
 
 git -C "$worktree_path" diff -C --find-copies-harder --name-status -z \
-    "$comparison_base...HEAD" -- >"$changed_raw" || {
+    "$comparison_base...HEAD" -- >"$changed_raw" ||
+    {
         echo "fence-check: could not collect the lane diff" >&2
         exit 1
     }

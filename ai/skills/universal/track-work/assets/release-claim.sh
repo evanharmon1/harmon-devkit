@@ -512,7 +512,8 @@ if [ "$(jq -r '.too_new' <<<"$claim_json")" = "true" ]; then
 fi
 claim_id="$(jq -r '.id' <<<"$claim_json")"
 claim_created="$(jq -er '.created | select(type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"))' \
-    <<<"$claim_json")" || {
+    <<<"$claim_json")" ||
+    {
         echo "$repo#$issue: claim timestamp is unreadable — cannot prove marker continuity" >&2
         exit 2
     }
@@ -1195,7 +1196,8 @@ if [ "$record_present" -eq 1 ]; then
         case "$(lower "$expected_proven_label")" in no | n/a | none | '') expected_proven_label=none ;; esac
         case "$(lower "$expected_proven_model")" in no | n/a | none | '') expected_proven_model=none ;; esac
         [ "$(sed -n '1p' <<<"$proven_labels")" = "$expected_proven_label" ] &&
-            [ "$(sed -n '2p' <<<"$proven_labels")" = "$expected_proven_model" ] || {
+            [ "$(sed -n '2p' <<<"$proven_labels")" = "$expected_proven_model" ] ||
+            {
                 echo "$repo#$issue: current label cleanup targets do not match proven lineage — fail closed" >&2
                 exit 2
             }

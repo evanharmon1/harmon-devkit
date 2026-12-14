@@ -389,7 +389,8 @@ fi
 # Inspect entries before lookup: yq's key lookup collapses duplicate keys and
 # its per-document output cannot be treated as one marker presence value.
 yq -r '([to_entries | .[] | select(.key == "_sensitive_questions")] | length | tostring) + " " + ((tag != "!!null") | tostring)' \
-    "$template_copier" >"$work/marker-counts" || {
+    "$template_copier" >"$work/marker-counts" ||
+    {
         echo "FAIL: could not read _sensitive_questions from $template_copier" >&2
         exit 2
     }
@@ -544,7 +545,8 @@ resolve_template_commit() { # guarded snapshot path, recorded _commit value
 
     if git check-ref-format "refs/tags/$commit_ref" >/dev/null 2>&1; then
         resolved="$(git -C "$snapshot" rev-parse --verify --quiet \
-            "refs/tags/$commit_ref^{commit}" 2>/dev/null)" && {
+            "refs/tags/$commit_ref^{commit}" 2>/dev/null)" &&
+            {
                 printf '%s\n' "$resolved"
                 return 0
             }
@@ -664,7 +666,8 @@ elif [ -n "$state_dir" ] && [ -f "$state_dir/template-path" ] &&
         yq -r 'to_entries | .[] | select(.key | test("^_") | not) | .key' \
             "$work/prior-copier.yml" >"$work/prior-template-keys" &&
             yq -r 'to_entries | .[] | select(.key | test("^_") | not) | .key' \
-                "$recorded" >"$work/prior-recorded-keys" || {
+                "$recorded" >"$work/prior-recorded-keys" ||
+            {
                 echo "Cannot compare with the prior confirmation at template commit $prior_commit: could not read its question set."
                 prior_commit=""
             }
@@ -672,14 +675,16 @@ elif [ -n "$state_dir" ] && [ -f "$state_dir/template-path" ] &&
             LC_ALL=C sort -u "$work/prior-template-keys" >"$work/prior-template-keys.sorted" &&
                 LC_ALL=C sort -u "$work/prior-recorded-keys" >"$work/prior-recorded-keys.sorted" &&
                 LC_ALL=C comm -12 "$work/prior-template-keys.sorted" \
-                    "$work/prior-recorded-keys.sorted" >"$work/prior-active-questions" || {
+                    "$work/prior-recorded-keys.sorted" >"$work/prior-active-questions" ||
+                {
                     echo "Cannot compare with the prior confirmation at template commit $prior_commit: could not derive its active question set."
                     prior_commit=""
                 }
         fi
         if [ -n "$prior_commit" ]; then
             write_choices_snapshot "$work/prior-copier.yml" \
-                "$work/prior-active-questions" "$work/prior-choices.tsv" || {
+                "$work/prior-active-questions" "$work/prior-choices.tsv" ||
+                {
                     echo "Cannot compare with the prior confirmation at template commit $prior_commit: could not read its choices."
                     prior_commit=""
                 }

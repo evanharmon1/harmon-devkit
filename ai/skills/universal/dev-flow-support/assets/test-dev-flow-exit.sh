@@ -404,7 +404,8 @@ if ! task devflow:policy -- resolve --policy ai/schemas/fixtures/exit/single-rou
     fail "task devflow:policy -- resolve unexpectedly failed"
 fi
 grep -v -e '^::group::' -e '^::endgroup::' "${scratch}/dfp-task-resolve-$$.out" |
-    node -e 'JSON.parse(require("node:fs").readFileSync(0, "utf8"))' || {
+    node -e 'JSON.parse(require("node:fs").readFileSync(0, "utf8"))' ||
+    {
         cat "${scratch}/dfp-task-resolve-$$.out" >&2
         rm -f "${scratch}/dfp-task-resolve-$$.out" "${scratch}/dfp-task-resolve-$$.err"
         fail "task devflow:policy -- resolve --json (its Taskfile ::group::/::endgroup:: wrapper stripped) did not produce valid JSON"
@@ -959,7 +960,8 @@ cp -r "${disagree_fixture}/." "${disagree_dir}/"
 node ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs --run "${disagree_dir}/run" --stage review \
     --policy "${disagree_dir}/policy.toml" --current-head 0101010101010101010101010101010101010101 \
     --heads "${disagree_dir}/heads.json" --add-finder review:copilot-cli --json \
-    >"${scratch}/dfe-disagree-$$.out" 2>"${scratch}/dfe-disagree-$$.err" && {
+    >"${scratch}/dfe-disagree-$$.out" 2>"${scratch}/dfe-disagree-$$.err" &&
+    {
         rm -rf "${disagree_dir}"
         fail "#810: persisted finder_selection + conflicting --add-finder should exit non-zero"
     }
@@ -979,7 +981,8 @@ echo "== harmon-devkit#1240: the issue's verify command counts both clean rounds
 moved_fixture="ai/schemas/fixtures/exit/fix-moved-head-p2-then-clean-converges"
 node ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs --run "${moved_fixture}/run" --stage challenge \
     --policy "${moved_fixture}/policy.toml" --current-head 0202020202020202020202020202020202020202 \
-    --verification-only --json >"${scratch}/dfe-moved.out" 2>"${scratch}/dfe-moved.err" || {
+    --verification-only --json >"${scratch}/dfe-moved.out" 2>"${scratch}/dfe-moved.err" ||
+    {
         cat "${scratch}/dfe-moved.out" "${scratch}/dfe-moved.err" >&2
         fail "#1240: --verification-only on the fix-moved-head fixture exited non-zero"
     }
