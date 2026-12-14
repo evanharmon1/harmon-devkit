@@ -21,10 +21,15 @@ import re
 import subprocess
 import sys
 
-
 REQUIRED_AREAS = {
-    "correctness", "security", "architecture", "maintainability",
-    "tests", "performance", "delivery", "reliability",
+    "correctness",
+    "security",
+    "architecture",
+    "maintainability",
+    "tests",
+    "performance",
+    "delivery",
+    "reliability",
 }
 COVERAGE_STATES = {"examined", "sampled", "unverified", "inapplicable"}
 FINDING_ID = r"[A-Za-z0-9][A-Za-z0-9._/-]*"
@@ -60,14 +65,20 @@ def source_files(repo, revision):
     # follow symlinks, run filters, or require checkout of that commit.
     # Older Git versions do not honor GIT_NO_LAZY_FETCH. Disallow every
     # transport as well so a missing promisor object always fails offline.
-    local_only = {key: value for key, value in os.environ.items()
-                  if not key.upper().startswith("GIT_")}
+    local_only = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.upper().startswith("GIT_")
+    }
     local_only.update(GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="")
 
     def git(*args):
         result = subprocess.run(
             ["git", "--no-replace-objects", "-C", str(repo), *args],
-            env=local_only, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+            env=local_only,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
         )
         if result.returncode:
             raise ValueError(result.stderr.decode(errors="replace").strip())
@@ -76,8 +87,13 @@ def source_files(repo, revision):
     top_level = git("rev-parse", "--show-toplevel")
     if not repo.samefile(os.fsdecode(top_level[:-1])):
         raise ValueError("--repo must name the audited Git checkout root")
-    if git("rev-parse", "--verify", revision + "^{commit}").decode().strip() != revision:
-        raise ValueError("revision must be the full object ID of a commit in the audited repository")
+    if (
+        git("rev-parse", "--verify", revision + "^{commit}").decode().strip()
+        != revision
+    ):
+        raise ValueError(
+            "revision must be the full object ID of a commit in the audited repository"
+        )
     names = git("ls-tree", "--full-tree", "-rz", "--name-only", revision)
     return set(names.split(b"\0"))
 
@@ -96,7 +112,11 @@ def read_markers(report):
         indent = len(line) - len(candidate)
         if fence:
             closing = candidate.rstrip(" \t")
-            if indent <= 3 and closing.startswith(fence) and not closing.strip(fence[0]):
+            if (
+                indent <= 3
+                and closing.startswith(fence)
+                and not closing.strip(fence[0])
+            ):
                 fence = ""
             continue
         # Markers belong at column one. A list item's nested blocks cannot
@@ -106,7 +126,9 @@ def read_markers(report):
         list_indent = 0
         item = re.match(r" {0,3}(?:[-+*]|\d{1,9}[.)])( +|$)", line)
         if item:
-            list_indent = item.start(1) + (len(item[1]) if 1 <= len(item[1]) <= 4 else 1)
+            list_indent = item.start(1) + (
+                len(item[1]) if 1 <= len(item[1]) <= 4 else 1
+            )
             continue
         opener = re.match(r"(`{3,}|~{3,})(.*)$", candidate)
         if indent <= 3 and opener and (opener[1][0] == "~" or "`" not in opener[2]):
@@ -115,8 +137,12 @@ def read_markers(report):
         if not line.startswith(("<!-- audit-revision:", "<!-- audit-finding:")):
             # Raw HTML blocks can quote a declaration at column one, including
             # in a multiline HTML comment. Use fenced examples in this format.
-            if indent <= 3 and re.match(r"<(?:[!?]|/?[A-Za-z][A-Za-z0-9-]*(?:\s|/?>|$))", candidate):
-                raise ValueError("use a fenced code block for raw HTML in a validated report")
+            if indent <= 3 and re.match(
+                r"<(?:[!?]|/?[A-Za-z][A-Za-z0-9-]*(?:\s|/?>|$))", candidate
+            ):
+                raise ValueError(
+                    "use a fenced code block for raw HTML in a validated report"
+                )
             continue
         revision = re.fullmatch(r"<!-- audit-revision: (" + FULL_SHA + r") -->", line)
         if revision:
@@ -152,14 +178,18 @@ def validate(repo, index, report):
         text_field(entry, "reason")
 
     serious = {"p0", "p1"}
-    serious.update(item.strip().casefold() for item in string_list(
-        index.get("serious_priorities", []), "serious_priorities"
-    ))
+    serious.update(
+        item.strip().casefold()
+        for item in string_list(
+            index.get("serious_priorities", []), "serious_priorities"
+        )
+    )
     custom = "serious_priorities" in index or "other_priorities" in index
     ordinary = set() if custom else {"p2", "p3"}
-    ordinary.update(item.strip().casefold() for item in string_list(
-        index.get("other_priorities", []), "other_priorities"
-    ))
+    ordinary.update(
+        item.strip().casefold()
+        for item in string_list(index.get("other_priorities", []), "other_priorities")
+    )
     if serious & ordinary:
         raise ValueError("a priority cannot be both serious and ordinary")
     if not isinstance(index.get("findings"), list):
@@ -175,7 +205,9 @@ def validate(repo, index, report):
             if path.encode("utf-8", errors="surrogateescape") not in files or any(
                 part in ("", ".", "..") for part in path.split("/")
             ):
-                raise ValueError(f"{finding_id}: path absent from audited tree: {path!r}")
+                raise ValueError(
+                    f"{finding_id}: path absent from audited tree: {path!r}"
+                )
         priority = text_field(finding, "priority").strip().casefold()
         if priority not in serious | ordinary:
             raise ValueError(f"{finding_id}: undeclared priority {priority!r}")
@@ -183,23 +215,37 @@ def validate(repo, index, report):
             originator = text_field(finding, "originator").strip().casefold()
             review = finding.get("independent_review")
             if text_field(review, "status") != "confirmed":
-                raise ValueError(f"{finding_id}: serious finding needs a confirmed independent review")
+                raise ValueError(
+                    f"{finding_id}: serious finding needs a confirmed independent review"
+                )
             if text_field(review, "reviewer").strip().casefold() == originator:
                 raise ValueError(f"{finding_id}: reviewer must differ from originator")
             text_field(review, "evidence")
 
     if ids != report_ids:
-        raise ValueError(f"IDs differ: index only {sorted(ids - report_ids)}, report only {sorted(report_ids - ids)}")
+        raise ValueError(
+            f"IDs differ: index only {sorted(ids - report_ids)}, report only {sorted(report_ids - ids)}"
+        )
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--repo", required=True, type=Path, help="local Git checkout containing the audited commit")
-    parser.add_argument("--report", required=True, type=Path, help="dated Markdown report")
+    parser.add_argument(
+        "--repo",
+        required=True,
+        type=Path,
+        help="local Git checkout containing the audited commit",
+    )
+    parser.add_argument(
+        "--report", required=True, type=Path, help="dated Markdown report"
+    )
     parser.add_argument("--index", required=True, type=Path, help="audit JSON index")
     args = parser.parse_args()
     try:
-        index = json.loads(args.index.read_text(encoding="utf-8"), object_pairs_hook=fail_on_duplicate_keys)
+        index = json.loads(
+            args.index.read_text(encoding="utf-8"),
+            object_pairs_hook=fail_on_duplicate_keys,
+        )
         validate(args.repo, index, args.report.read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
         print(f"validate-report: {error}", file=sys.stderr)
