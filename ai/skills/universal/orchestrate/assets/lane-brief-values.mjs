@@ -10,6 +10,10 @@ import { pathMatches, effectiveFence, mayOverlap } from '../../dev-flow-support/
 // and tick-p3-line.sh list reports it. The cited file may carry `:line`.
 const P3_LINE = /^- \[ \] \[CI\] `([^`]+)` — \S.*$/
 const p3File = (line) => P3_LINE.exec(line)[1].replace(/:\d+(?:-\d+)?$/, '')
+// The fence matcher does not resolve `.`/`..` or treat `\\` as a separator, so
+// a cited path that is not a plain relative path is never listed.
+const plainPath = (path) => !path.startsWith('/') && !path.includes('\\') &&
+  !path.split('/').some((part) => part === '.' || part === '..')
 
 export { effectiveFence } from '../../dev-flow-support/assets/plan-revise.mjs'
 
@@ -99,7 +103,7 @@ export function buildBriefValues({ plan, lane, facts, nonce, at, generation, act
     return note ? { ...entry, note: [entry.note, note].filter(Boolean).join(' — ') } : entry
   })
   // Open P3 lines whose file this lane may edit, to fix in passing.
-  const p3 = (facts.p3_lines ?? []).filter((entry) =>
+  const p3 = (facts.p3_lines ?? []).filter((entry) => plainPath(p3File(entry.line)) &&
     effectiveFence(lane).some((item) => pathMatches(p3File(entry.line), item.path)))
   const p3Note = p3.length
     ? `\n\nOpen P3 lines for files in this fence (collector, then the exact line):\n\n${p3.map((entry) =>

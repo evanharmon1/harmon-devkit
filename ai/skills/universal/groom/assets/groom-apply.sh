@@ -86,17 +86,21 @@
 # every approved line. The write is delegated to track-work's
 # tick-p3-line.sh prune, the collector's one line-edit path, which changes only
 # those lines behind a re-read and byte compare. In --execute mode pass 1 runs
-# that helper's own dry run against the live collector (each line must still
-# be open exactly once), so a stale row refuses before any row is written.
+# that helper's own dry run against the live collector, so a row with a line
+# no longer open exactly once refuses before any row is written. A row whose
+# lines are all already gone is an idempotent no-op, reported as applied.
 #
 # `groom-apply.sh p3-propose --repo R [--repo-root DIR]` is read-only. It
 # reads every open line through `tick-p3-line.sh list` and prints one
 # p3-prune row per collector for lines whose cited code no longer exists at
-# the checkout's HEAD: the cited file is absent, its cited `:line` is past the
-# file's end, or the finding cites code spans of which none remains in the
-# file. A line it does not name may still be stale; deciding that needs the
-# collector's recheck recipe and a person, never this lookup. Its rows are
-# proposals for the maintainer's report, never a plan by themselves.
+# the checkout's HEAD: the cited file is absent; or, tagged `recheck:` because
+# each is only a hint, its cited `:line` is past the file's end or the finding
+# cites code spans of which none remains in the file. A recheck reason asks the
+# maintainer to run the collector's Verify recipe and approve only if the
+# defect is gone. A line it does not name may still be stale; deciding that
+# needs the recipe and a person, never this lookup. A Git read error stops it
+# as indeterminate. Its rows are proposals for the maintainer's report, never
+# a plan by themselves.
 #
 # A "close" row's optional "unticked" field is a plan-authoring hint only
 # (surfaced as a dry-run NOTE); the real gate is the live-body re-check below,
@@ -864,39 +868,51 @@ cmd_p3_propose() {
     root="$(git -C "$root" rev-parse --show-toplevel 2>/dev/null)" ||
         die 2 "--repo-root must be inside a Git checkout"
     [ -x "$p3_helper" ] || die 2 "tick-p3-line.sh is missing: $p3_helper"
-    local head listed entry collector line spec file cited reason total tok found tokens=()
+    local head listed entry collector line spec file cited reason total tok rc found records="" tokens=()
+    local recheck="run the collector's Verify recipe and approve only if the defect is gone"
     head="$(git -C "$root" rev-parse --short HEAD)" || die 2 "--repo-root has no HEAD commit"
     listed="$("$p3_helper" list --repo "$repo" --repo-root "$root")" ||
         die 2 "could not list the open P3 collector lines of $repo"
     # One record per parseable line: collector, line, cited file spec, and
-    # the code spans its finding cites (the text before " (from …)").
-    jq -c '.[] | . as $e | ($e.line | capture("^- \\[ \\] \\[CI\\] `(?<spec>[^`]+)` — (?<rest>.*)$")) |
+    # the code spans its finding cites (the text before " (from …)"). A Git
+    # read error is indeterminate and stops the run, never read as absence.
+    while IFS= read -r entry; do
+        collector="$(jq -r .collector <<<"$entry")" line="$(jq -r .line <<<"$entry")"
+        spec="$(jq -r .spec <<<"$entry")" file="$spec" cited="" reason=""
+        if [[ "$spec" =~ ^(.+):([0-9]+)(-[0-9]+)?$ ]]; then file="${BASH_REMATCH[1]}" cited="${BASH_REMATCH[2]}"; fi
+        found="$(git --literal-pathspecs -C "$root" ls-tree -z --name-only HEAD -- "$file" | tr -d '\0')" ||
+            die 2 "could not read $file at HEAD $head; proposals are indeterminate"
+        if [ "$found" != "$file" ]; then
+            reason="cited file $file is absent at HEAD $head"
+        elif [ -n "$cited" ]; then
+            total="$(git -C "$root" show "HEAD:$file" | awk 'END { print NR }')" ||
+                die 2 "could not read $file at HEAD $head; proposals are indeterminate"
+            [ "$cited" -le "$total" ] ||
+                reason="recheck: cited line $cited is past the end of $file ($total lines) at HEAD $head; $recheck"
+        fi
+        if [ -z "$reason" ]; then
+            tokens=()
+            while IFS= read -r tok; do [ -z "$tok" ] || tokens+=("$tok"); done < <(jq -r '.tokens[]' <<<"$entry")
+            found=0
+            for tok in "${tokens[@]+"${tokens[@]}"}"; do
+                rc=0
+                git --literal-pathspecs -C "$root" grep -qF -e "$tok" HEAD -- "$file" || rc=$?
+                case "$rc" in
+                0) found=1 ;;
+                1) ;;
+                *) die 2 "could not search $file at HEAD $head; proposals are indeterminate" ;;
+                esac
+            done
+            [ "${#tokens[@]}" = 0 ] || [ "$found" = 1 ] ||
+                reason="recheck: no code span the finding cites remains in $file at HEAD $head; $recheck"
+        fi
+        [ -z "$reason" ] || records+="$(jq -nc --argjson n "$collector" --arg l "$line" --arg r "$reason" \
+            '{issue: $n, line: $l, reason: $r}')"$'\n'
+    done < <(jq -c '.[] | . as $e | ($e.line | capture("^- \\[ \\] \\[CI\\] `(?<spec>[^`]+)` — (?<rest>.*)$")) |
         {collector: $e.collector, line: $e.line, spec,
-         tokens: [.rest | sub(" \\(from [^()]*\\)$"; "") | scan("`([^`]+)`") | .[0]]}' <<<"$listed" |
-        while IFS= read -r entry; do
-            collector="$(jq -r .collector <<<"$entry")" line="$(jq -r .line <<<"$entry")"
-            spec="$(jq -r .spec <<<"$entry")" file="$spec" cited=""
-            if [[ "$spec" =~ ^(.+):([0-9]+)(-[0-9]+)?$ ]]; then file="${BASH_REMATCH[1]}" cited="${BASH_REMATCH[2]}"; fi
-            reason=""
-            if ! git -C "$root" cat-file -e "HEAD:$file" 2>/dev/null; then
-                reason="cited file $file is absent at HEAD $head"
-            elif [ -n "$cited" ] &&
-                total="$(git -C "$root" show "HEAD:$file" | wc -l | tr -d ' ')" && [ "$cited" -gt "$total" ]; then
-                reason="cited line $cited is past the end of $file ($total lines) at HEAD $head"
-            else
-                tokens=()
-                while IFS= read -r tok; do [ -z "$tok" ] || tokens+=("$tok"); done < <(jq -r '.tokens[]' <<<"$entry")
-                found=0
-                for tok in "${tokens[@]+"${tokens[@]}"}"; do
-                    if git --literal-pathspecs -C "$root" grep -qF -e "$tok" HEAD -- "$file"; then found=1; fi
-                done
-                [ "${#tokens[@]}" = 0 ] || [ "$found" = 1 ] ||
-                    reason="no code span the finding cites remains in $file at HEAD $head"
-            fi
-            [ -z "$reason" ] ||
-                jq -nc --argjson n "$collector" --arg l "$line" --arg r "$reason" '{issue: $n, line: $l, reason: $r}'
-        done | jq -sc 'group_by(.issue)[] |
-            {op: "p3-prune", issue: .[0].issue, lines: map(.line), reasons: map(.reason)}'
+         tokens: [.rest | sub(" \\(from [^()]*\\)$"; "") | scan("`([^`]+)`") | .[0]]}' <<<"$listed")
+    printf '%s' "$records" | jq -sc 'group_by(.issue)[] |
+        {op: "p3-prune", issue: .[0].issue, lines: map(.line), reasons: map(.reason)}'
 }
 
 cmd_apply_plan() {

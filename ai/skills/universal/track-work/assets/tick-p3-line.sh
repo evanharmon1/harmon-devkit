@@ -3,30 +3,39 @@
 # (track-work SKILL.md, "A P3 finding goes to its area's collector"). Appending
 # a line stays file-review-finding.sh's job; this helper owns the other edits.
 #
+# A P3 line is `- [ ] [CI] `<file>` — <finding> (from <source>)`, as the
+# filing helper writes it; every subcommand accepts only that shape.
+#
 #   list  --repo OWNER/REPO --repo-root DIR
 #         Read-only. Prints a JSON array of {"collector":N,"line":"- [ ] ..."}
-#         for every unticked line in Acceptance criteria of every open `(P3):`
+#         for every open P3 line in Acceptance criteria of every open `(P3):`
 #         umbrella collector whose Provenance names its area label in
-#         `Collector scope: <area label>`. This is the shape a lane brief's
-#         `p3_lines` fact takes.
-#   tick  --repo OWNER/REPO --repo-root DIR --collector N --line TEXT --pr N [--dry-run]
+#         `Collector scope: <area label>`, and reports any other open item on
+#         stderr. This is the shape a lane brief's `p3_lines` fact takes.
+#   tick  --repo OWNER/REPO --repo-root DIR --collector N (--line TEXT | --line-file PATH) --pr N [--dry-run]
 #         Ticks one open line that the pull request fixed: `- [ ] X` becomes
-#         `- [x] X — fixed in #N`. P3 lines are [CI] agent work, so a lane
-#         ticks its own. --pr must be an open or merged pull request of
-#         OWNER/REPO whose head branch is the --repo-root checkout's branch.
+#         `- [x] X`, the marker the filing helper already reads as collected,
+#         so a re-filing of the same finding is not appended again. P3 lines are
+#         [CI] agent work, so a lane ticks its own. --pr must be an open or
+#         merged, same-repository pull request of OWNER/REPO whose head branch
+#         is the --repo-root checkout's branch and whose changed files include
+#         the line's cited file. --line-file reads the line from a one-line
+#         file, so a lane never pastes finding text into a shell command.
 #   prune --repo OWNER/REPO --repo-root DIR --collector N --line TEXT... [--execute]
 #         Removes the named open lines. A prune is a groom decision approved by
 #         the maintainer, so it writes only with --execute and GROOM_EXECUTE=1
 #         (groom-apply.sh's p3-prune op); otherwise it prints what it would do.
+#         A prune that would leave Acceptance criteria with no task item is
+#         refused: close the collector with groom's close op instead.
 #
 # Every edit changes only the named lines (one line per tick, removed lines per
-# prune) and proves every other byte unchanged. Like file-review-finding.sh's
+# prune) and proves every other line unchanged. Like file-review-finding.sh's
 # append, it re-reads the collector immediately before `gh issue edit` and
 # byte-compares it with the read it built the edit from, rebuilding up to three
 # times, then reads the edit back. An issue-body edit is last-write-wins, so
 # this narrows the race but cannot prevent it; an unconfirmed edit exits
-# non-zero, so re-read the collector before retrying. A line already ticked
-# with this pull request, or already absent for a prune, is not edited again.
+# non-zero, so re-read the collector before retrying. A line already ticked,
+# or already absent for a prune, is not edited again.
 #
 # Exit: 0 done (or nothing to do, or a dry run), 1 refused or failed, 2 usage.
 set -euo pipefail
@@ -39,7 +48,7 @@ die() {
     exit 1
 }
 usage() {
-    echo "Usage: $0 list|tick|prune --repo OWNER/REPO --repo-root DIR [--collector N] [--line TEXT]... [--pr N] [--dry-run|--execute]" >&2
+    echo "Usage: $0 list|tick|prune --repo OWNER/REPO --repo-root DIR [--collector N] [--line TEXT | --line-file PATH]... [--pr N] [--dry-run|--execute]" >&2
     exit 2
 }
 
@@ -57,6 +66,10 @@ while [ "$#" -gt 0 ]; do
     --repo-root) root="$2" ;;
     --collector) collector="$2" ;;
     --line) lines+=("$2") ;;
+    --line-file)
+        [ -f "$2" ] && [ "$(awk 'END { print NR }' "$2")" = 1 ] || die "--line-file must hold exactly one line"
+        lines+=("$(cat "$2")")
+        ;;
     --pr) pr="$2" ;;
     *) usage ;;
     esac
@@ -72,12 +85,11 @@ prune) [[ "$collector" =~ ^[1-9][0-9]*$ ]] && [ -z "$pr" ] && [ "${#lines[@]}" -
 esac
 [ "$cmd" = tick ] || [ "$dry_run" = 0 ] || usage
 [ "$cmd" = prune ] || [ "$execute" = 0 ] || usage
+# The one P3 line shape, shared by list, tick and prune.
+p3_re='^- \[ \] \[CI\] `([^`]+)` — [^[:space:]]'
 for line in "${lines[@]+"${lines[@]}"}"; do
-    case "$line" in
-    '- [ ] '*) ;;
-    *) die "--line must be an open collector line starting '- [ ] '" ;;
-    esac
     case "$line" in *$'\r'* | *$'\n'*) die "--line must be one line" ;; esac
+    [[ "$line" =~ $p3_re ]] || die "--line must be an open P3 line: - [ ] [CI] \`<file>\` — <finding>"
 done
 # Collectors are github.com issues, matched to a github.com remote.
 [ "${GH_HOST:-github.com}" = github.com ] || die "P3 collectors are on github.com only; GH_HOST is $GH_HOST"
@@ -143,8 +155,15 @@ if [ "$cmd" = list ]; then
             continue
         }
         # shellcheck disable=SC2086 # two numbers
-        items --criteria "$tmp/body.md" $bounds | sed 's/^[0-9]*://' |
-            jq -R --argjson n "$n" '{collector: $n, line: .}' >>"$tmp/out.jsonl"
+        items --criteria "$tmp/body.md" $bounds | sed 's/^[0-9]*://' >"$tmp/open-items"
+        while IFS= read -r open_line; do
+            if [[ "$open_line" =~ $p3_re ]]; then
+                printf '%s\n' "$open_line"
+            else
+                printf 'tick-p3-line: skipped an open item of %s#%s that is not a P3 line: %s\n' \
+                    "$repo" "$n" "$open_line" >&2
+            fi
+        done <"$tmp/open-items" | jq -R --argjson n "$n" '{collector: $n, line: .}' >>"$tmp/out.jsonl"
     done
     jq -s . "$tmp/out.jsonl"
     exit 0
@@ -152,11 +171,18 @@ fi
 
 if [ "$cmd" = tick ]; then
     branch="$(git -C "$root" branch --show-current)"
-    gh pr view "$pr" --repo "$repo" --json state,headRefName >"$tmp/pr.json" || die "could not read $repo#$pr"
-    jq -e --arg b "$branch" '(.state == "OPEN" or .state == "MERGED") and .headRefName == $b and $b != ""' \
-        "$tmp/pr.json" >/dev/null || die "$repo#$pr is not an open or merged pull request from branch '$branch'"
+    gh pr view "$pr" --repo "$repo" --json state,headRefName,isCrossRepository,files >"$tmp/pr.json" ||
+        die "could not read $repo#$pr"
+    jq -e --arg b "$branch" '(.state == "OPEN" or .state == "MERGED") and .isCrossRepository == false and
+        .headRefName == $b and $b != ""' "$tmp/pr.json" >/dev/null ||
+        die "$repo#$pr is not an open or merged same-repository pull request from branch '$branch'"
     line="${lines[0]}"
-    done_line="- [x]${line#- \[ \]} — fixed in #$pr"
+    [[ "$line" =~ $p3_re ]]
+    cited="${BASH_REMATCH[1]}"
+    [[ ! "$cited" =~ ^(.+):[0-9]+(-[0-9]+)?$ ]] || cited="${BASH_REMATCH[1]}"
+    jq -e --arg f "$cited" '[.files[].path] | index($f) != null' "$tmp/pr.json" >/dev/null ||
+        die "$repo#$pr does not change $cited, the file the line cites"
+    done_line="- [x]${line#- \[ \]}"
 fi
 
 # Reads the collector into $tmp/collector.md and its open and all items into
@@ -173,14 +199,15 @@ read_collector() {
     items --tasks "$tmp/collector.md" $bounds >"$tmp/tasks"
 }
 # Line numbers of the open lines named by --line; fails unless each is open once.
-count() { awk -v l="$2" 'substr($0, index($0, ":") + 1) == l { n++ } END { print n + 0 }' "$1"; }
+# The selector goes through ENVIRON: awk -v would expand backslash escapes in it.
+count() { SEL="$2" awk 'substr($0, index($0, ":") + 1) == ENVIRON["SEL"] { n++ } END { print n + 0 }' "$1"; }
 targets() {
     local line n
     : >"$tmp/targets"
     for line in "${lines[@]}"; do
         n="$(count "$tmp/open" "$line")"
         [ "$n" = 1 ] || return 1
-        awk -v l="$line" 'substr($0, index($0, ":") + 1) == l { print substr($0, 1, index($0, ":") - 1) }' \
+        SEL="$line" awk 'substr($0, index($0, ":") + 1) == ENVIRON["SEL"] { print substr($0, 1, index($0, ":") - 1) }' \
             "$tmp/open" >>"$tmp/targets"
     done
 }
@@ -201,6 +228,8 @@ while :; do
         exit 0
     fi
     targets || die "each --line must be open exactly once in $repo#$collector Acceptance criteria"
+    [ "$cmd" = tick ] || [ "$(wc -l <"$tmp/tasks")" -gt "$(wc -l <"$tmp/targets")" ] ||
+        die "pruning would leave $repo#$collector with no Acceptance criteria item; close the collector with groom's close op instead"
     LINES="$(tr '\n' ' ' <"$tmp/targets")" DONE="${done_line:-}" CMD="$cmd" awk '
       BEGIN { n = split(ENVIRON["LINES"], t, " "); for (i = 1; i <= n; i++) want[t[i] + 0] = 1 }
       !(NR in want) { print; next }

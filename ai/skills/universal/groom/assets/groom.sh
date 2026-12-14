@@ -11,7 +11,9 @@
 #     all, so its own tool grant carries no write-capable script (issue #1015
 #     finding 10 / challenge round 1; challenge round 2 finding 7 — a fan-out
 #     session has no business calling groom-apply.sh/groom-decide.sh, since
-#     it never runs with GROOM_EXECUTE=1 anyway).
+#     it never runs with GROOM_EXECUTE=1 anyway). The one exception is
+#     `groom-apply.sh p3-propose`, a read-only subcommand that Step 3 runs;
+#     the grant is prefixed by that subcommand, so apply-plan stays ungranted.
 #   - `task groom -- --execute <script> [args…]` is apply mode: exec exactly
 #     ONE named groom script with the operator's own arguments — nothing
 #     else. `<script>` must be one of `groom-apply.sh`, `groom-decide.sh`, or
@@ -300,6 +302,8 @@ grants+=(
     "Bash(\"$skill_dir/assets/groom-verdicts.sh\":*)"
     "Bash($skill_dir/assets/groom-report.sh:*)"
     "Bash(\"$skill_dir/assets/groom-report.sh\":*)"
+    "Bash($skill_dir/assets/groom-apply.sh p3-propose:*)"
+    "Bash(\"$skill_dir/assets/groom-apply.sh\" p3-propose:*)"
 )
 if [ -n "$triage_dir" ]; then
     # The audit worker is allowed to run the sibling scanner.  Bind that

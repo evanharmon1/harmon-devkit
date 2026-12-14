@@ -674,13 +674,18 @@ case "$1 $2" in
     view
     ;;
 'issue edit') [ "$TP_SCENARIO" = edit-lost ] || cp "${@: -1}" "$TP_BODY" ;;
-'pr view') jq -n --arg s "$TP_PR_STATE" --arg h "$TP_PR_HEAD" '{state: $s, headRefName: $h}' ;;
+'pr view')
+    jq -n --arg s "$TP_PR_STATE" --arg h "$TP_PR_HEAD" --arg c "$TP_PR_CROSS" --arg f "$TP_PR_FILES" \
+        '{state: $s, headRefName: $h, isCrossRepository: ($c == "true"), files: ($f | split(" ") | map({path: .}))}'
+    ;;
 *) exit 9 ;;
 esac
 STUB
 chmod +x "$p3/bin/gh" "$tick"
 line_a='- [ ] [CI] `scripts/a.sh:3` — first (from https://github.com/owner/repo/pull/10)'
 line_b='- [ ] [CI] `docs/b.md` — second (from https://github.com/owner/repo/pull/11)'
+# A literal backslash must match as itself, never as an escape.
+line_bs='- [ ] [CI] `docs/c.md` — match `\d+` not `\n` (from https://github.com/owner/repo/pull/12)'
 cat >"$p3/seed.md" <<BODY
 ## Problem
 
@@ -694,7 +699,9 @@ Open P3 review findings, for example:
 
 $line_a
 $line_b
-- [x] [CI] \`docs/c.md\` — done (from #12) — fixed in #13
+$line_bs
+- [ ] [HUMAN] Confirm the wording by hand
+- [x] [CI] \`docs/c.md\` — done (from #12)
 
 ## Verify
 
@@ -706,12 +713,13 @@ Collector scope: area:skills
 Priority (AI): p3
 BODY
 sed '/^Collector scope:/d' "$p3/seed.md" >"$p3/other.md"
+awk -v a="$line_a" 'index($0, "- [") != 1 || $0 == a' "$p3/seed.md" >"$p3/single.md"
 tp_run() {
     : >"$p3/calls"
     local rc=0
     env -u GH_HOST -u GROOM_EXECUTE PATH="$p3/bin:$PATH" TP_CALLS="$p3/calls" TP_BODY="$p3/body.md" \
-        TP_OTHER="$p3/other.md" TP_TITLE="$tp_title" TP_SCENARIO="$tp_scenario" \
-        TP_PR_STATE="$tp_pr_state" TP_PR_HEAD="$tp_pr_head" ${tp_host:+"GH_HOST=$tp_host"} \
+        TP_OTHER="$p3/other.md" TP_TITLE="$tp_title" TP_SCENARIO="$tp_scenario" TP_PR_STATE="$tp_pr_state" \
+        TP_PR_HEAD="$tp_pr_head" TP_PR_CROSS="$tp_pr_cross" TP_PR_FILES="$tp_pr_files" ${tp_host:+"GH_HOST=$tp_host"} \
         ${tp_groom:+GROOM_EXECUTE=1} "$tick" "$@" --repo owner/repo --repo-root "$p3/repo" \
         >"$p3/out" 2>"$p3/err" || rc=$?
     echo "$rc"
@@ -719,66 +727,97 @@ tp_run() {
 tp_reset() {
     cp "$p3/seed.md" "$p3/body.md"
     tp_title='(P3): Polish open findings in skills' tp_scenario="" tp_pr_state=OPEN tp_pr_head=feat/p3
-    tp_host="" tp_groom=""
+    tp_pr_cross=false tp_pr_files='scripts/a.sh docs/b.md docs/c.md' tp_host="" tp_groom=""
 }
 tp_edits() { grep -c '^gh issue edit 7 --repo owner/repo --body-file ' "$p3/calls" || true; }
-ticked_a="- [x]${line_a#- \[ \]} — fixed in #20"
+ticked_a="- [x]${line_a#- \[ \]}"
+printf '%s\n' "$line_a" >"$p3/line-a.txt"
+printf '%s\n%s\n' "$line_a" "$line_b" >"$p3/two-lines.txt"
 
 tp_reset
 [ "$(tp_run list)" = 0 ] || fail "p3 list: $(cat "$p3/err")"
-jq -e --arg a "$line_a" --arg b "$line_b" '. == [{collector: 7, line: $a}, {collector: 7, line: $b}]' \
-    "$p3/out" >/dev/null || fail "p3 list must hold only the rendered open lines: $(cat "$p3/out")"
+jq -e --arg a "$line_a" --arg b "$line_b" --arg c "$line_bs" \
+    '. == [{collector: 7, line: $a}, {collector: 7, line: $b}, {collector: 7, line: $c}]' \
+    "$p3/out" >/dev/null || fail "p3 list must hold only the rendered open P3 lines: $(cat "$p3/out")"
 grep -Fq 'skipped owner/repo#8' "$p3/err" || fail 'a collector without a scope line was not reported'
+grep -Fq 'not a P3 line: - [ ] [HUMAN] Confirm the wording by hand' "$p3/err" || fail 'a non-P3 open item was not reported'
 [ "$(tp_edits)" = 0 ] || fail 'p3 list wrote'
-echo 'PASS: tick-p3-line list reads open rendered lines of scoped collectors'
+echo 'PASS: tick-p3-line list reads the open P3 lines of scoped collectors'
 
 tp_reset
-[ "$(tp_run tick --collector 7 --line "$line_a" --pr 20 --dry-run)" = 0 ] || fail "tick dry run: $(cat "$p3/err")"
+[ "$(tp_run tick --collector 7 --line-file "$p3/line-a.txt" --pr 20 --dry-run)" = 0 ] ||
+    fail "tick dry run: $(cat "$p3/err")"
 grep -Fxq "would tick: $ticked_a" "$p3/out" || fail 'tick dry run did not show the ticked line'
 [ "$(tp_edits)" = 0 ] || fail 'tick dry run edited'
-[ "$(tp_run tick --collector 7 --line "$line_a" --pr 20)" = 0 ] || fail "tick: $(cat "$p3/err")"
+[ "$(tp_run tick --collector 7 --line-file "$p3/line-a.txt" --pr 20)" = 0 ] || fail "tick: $(cat "$p3/err")"
 [ "$(tp_edits)" = 1 ] || fail 'tick must edit once'
 LINE="$line_a" DONE="$ticked_a" awk '$0 == ENVIRON["LINE"] { $0 = ENVIRON["DONE"] } { print }' \
-    "$p3/seed.md" | cmp -s - "$p3/body.md" || fail 'tick changed more than its line'
+    "$p3/seed.md" | cmp -s - "$p3/body.md" || fail 'tick changed more than its marker'
 [ "$(tp_run tick --collector 7 --line "$line_a" --pr 20)" = 0 ] || fail "tick re-run: $(cat "$p3/err")"
 [ "$(tp_edits)" = 0 ] || fail 'tick re-run edited again'
 grep -Fq 'already done' "$p3/err" || fail 'tick re-run diagnostic lost'
 tp_reset
 tp_scenario=race
-[ "$(tp_run tick --collector 7 --line "$line_b" --pr 20)" = 0 ] || fail "tick race: $(cat "$p3/err")"
+[ "$(tp_run tick --collector 7 --line "$line_bs" --pr 20)" = 0 ] || fail "tick race: $(cat "$p3/err")"
 [ "$(tp_edits)" = 1 ] || fail 'tick race must edit once'
 grep -Fq '`docs/race2.md`' "$p3/body.md" || fail 'tick race dropped the concurrent line'
-grep -Fxq -- "- [x]${line_b#- \[ \]} — fixed in #20" "$p3/body.md" || fail 'tick race lost the tick'
-for case in other-branch closed-pr missing-line ticked-line not-p3 foreign-host churn edit-lost; do
+grep -Fxq -- "- [x]${line_bs#- \[ \]}" "$p3/body.md" || fail 'tick race lost the backslash line tick'
+for case in other-branch closed-pr cross-repo file-not-changed missing-line ticked-line human-line two-line-file \
+    not-p3 foreign-host churn edit-lost; do
     tp_reset
-    want="$line_a" why='is not an open or merged pull request'
+    args=(--line "$line_a") why='is not an open or merged same-repository pull request'
     case "$case" in
     other-branch) tp_pr_head=feat/other ;;
     closed-pr) tp_pr_state=CLOSED ;;
-    missing-line) want='- [ ] [CI] `docs/none.md` — absent (from #1)' why='must be open exactly once' ;;
-    ticked-line) want="$ticked_a" why='must be an open collector line' ;;
+    cross-repo) tp_pr_cross=true ;;
+    file-not-changed) tp_pr_files='docs/b.md' why='does not change scripts/a.sh' ;;
+    missing-line)
+        args=(--line '- [ ] [CI] `docs/none.md` — absent (from #1)') tp_pr_files='docs/none.md'
+        why='must be open exactly once'
+        ;;
+    ticked-line) args=(--line "$ticked_a") why='must be an open P3 line' ;;
+    human-line) args=(--line '- [ ] [HUMAN] Confirm the wording by hand') why='must be an open P3 line' ;;
+    two-line-file) args=(--line-file "$p3/two-lines.txt") why='exactly one line' ;;
     not-p3) tp_title='(epic): Not a collector' why='is not an open P3 collector' ;;
     foreign-host) tp_host=example.com why='github.com only' ;;
     churn) tp_scenario=churn why='changed before each of 3 edits' ;;
     edit-lost) tp_scenario=edit-lost why='tick unverified' ;;
     esac
-    [ "$(tp_run tick --collector 7 --line "$want" --pr 20)" != 0 ] || fail "tick $case accepted"
+    [ "$(tp_run tick --collector 7 "${args[@]}" --pr 20)" != 0 ] || fail "tick $case accepted"
     grep -Fq "$why" "$p3/err" || fail "tick $case refused for another reason: $(cat "$p3/err")"
     [ "$case" = edit-lost ] || [ "$(tp_edits)" = 0 ] || fail "tick $case edited the collector"
 done
-echo 'PASS: tick-p3-line tick changes one line with the PR reference behind the re-read compare'
+echo 'PASS: tick-p3-line tick flips one P3 line for a same-repository PR that changes its file'
+
+# File -> tick -> refile: the filing helper still reads a ticked line as collected.
+tp_reset
+cp "$tmp/seed.md" "$p3/body.md"
+tp_pr_files='scripts/x.sh'
+[ "$(tp_run tick --collector 7 --line "$(p3_line ' ' scripts/x.sh:3)" --pr 20)" = 0 ] ||
+    fail "round-trip tick: $(cat "$p3/err")"
+cp "$p3/body.md" "$tmp/collector.md"
+open_collectors
+owner=personal badge=P2 adjudicated=P3 scenario=normal p3_file=scripts/x.sh:3
+[ "$(run_helper)" = 0 ] || fail "refile after tick: $(cat "$tmp/err")"
+grep -Fq 'already collected in owner/repo#7' "$tmp/err" || fail 'a ticked line was not read as collected'
+! grep -q '^gh issue edit ' "$tmp/calls" || fail 'refiling a ticked finding appended a duplicate'
+echo 'PASS: a finding ticked fixed is not appended again when refiled'
 
 tp_reset
-[ "$(tp_run prune --collector 7 --line "$line_a" --line "$line_b")" = 0 ] || fail "prune dry run: $(cat "$p3/err")"
+[ "$(tp_run prune --collector 7 --line "$line_a" --line "$line_bs")" = 0 ] || fail "prune dry run: $(cat "$p3/err")"
 grep -Fxq "would prune: $line_a" "$p3/out" || fail 'prune dry run did not name the line'
 [ "$(tp_edits)" = 0 ] || fail 'prune without --execute edited'
 [ "$(tp_run prune --collector 7 --line "$line_a" --execute)" != 0 ] || fail 'prune ran without GROOM_EXECUTE'
 [ "$(tp_edits)" = 0 ] || fail 'prune without GROOM_EXECUTE edited'
 tp_groom=1
-[ "$(tp_run prune --collector 7 --line "$line_a" --line "$line_b" --execute)" = 0 ] || fail "prune: $(cat "$p3/err")"
+[ "$(tp_run prune --collector 7 --line "$line_a" --line "$line_bs" --execute)" = 0 ] || fail "prune: $(cat "$p3/err")"
 [ "$(tp_edits)" = 1 ] || fail 'prune must edit once'
-grep -Fxv -e "$line_a" -e "$line_b" "$p3/seed.md" | cmp -s - "$p3/body.md" || fail 'prune changed more than its lines'
+grep -Fxv -e "$line_a" -e "$line_bs" "$p3/seed.md" | cmp -s - "$p3/body.md" || fail 'prune changed more than its lines'
 [ "$(tp_run prune --collector 7 --line "$line_a" --execute)" = 0 ] || fail "prune re-run: $(cat "$p3/err")"
 [ "$(tp_edits)" = 0 ] || fail 'prune re-run edited again'
-echo 'PASS: tick-p3-line prune removes only approved lines under GROOM_EXECUTE'
+cp "$p3/single.md" "$p3/body.md"
+[ "$(tp_run prune --collector 7 --line "$line_a" --execute)" != 0 ] || fail 'prune emptied Acceptance criteria'
+grep -Fq "groom's close op" "$p3/err" || fail "emptying prune diagnostic lost: $(cat "$p3/err")"
+[ "$(tp_edits)" = 0 ] || fail 'an emptying prune edited the collector'
+echo 'PASS: tick-p3-line prune removes only approved lines under GROOM_EXECUTE and never empties the section'
 printf 'ALL PASS: review filing mapping, provenance, owner storage, and failure propagation\n'

@@ -2568,10 +2568,15 @@ assert_audit_dir_grants() {
     grep -qxF "GRANT:Read(//${expected_dir#/}/**)" "$GH_STUB_LOG" ||
         fail "audit mode must grant Read on the exact skill directory '$expected_dir'"
     actual_grants="$(sed -n 's/^GRANT:\(Bash(.*\/assets\/groom-.*)\)$/\1/p' "$GH_STUB_LOG" | sort)"
-    expected_grants="$(printf 'Bash(%s/assets/%s:*)\nBash("%s/assets/%s":*)\n' \
-        "$named_dir" groom-scan.sh "$named_dir" groom-scan.sh \
-        "$named_dir" groom-verdicts.sh "$named_dir" groom-verdicts.sh \
-        "$named_dir" groom-report.sh "$named_dir" groom-report.sh | sort)"
+    expected_grants="$({
+        printf 'Bash(%s/assets/%s:*)\nBash("%s/assets/%s":*)\n' \
+            "$named_dir" groom-scan.sh "$named_dir" groom-scan.sh \
+            "$named_dir" groom-verdicts.sh "$named_dir" groom-verdicts.sh \
+            "$named_dir" groom-report.sh "$named_dir" groom-report.sh
+        # Only the read-only p3-propose subcommand of groom-apply.sh.
+        printf 'Bash(%s/assets/groom-apply.sh p3-propose:*)\nBash("%s/assets/groom-apply.sh" p3-propose:*)\n' \
+            "$named_dir" "$named_dir"
+    } | sort)"
     [ "$actual_grants" = "$expected_grants" ] ||
         fail "every groom Bash grant must emit both plain and quoted forms using the prompt's exact DIR: $actual_grants"
 }
@@ -2648,8 +2653,16 @@ for tool_grant in Agent Task Glob Grep "Bash(gh issue view:*)" "Bash(gh issue li
     grep -qxF "GRANT:$tool_grant" "$GH_STUB_LOG" ||
         fail "audit mode's tool grant must be unchanged — missing '$tool_grant'"
 done
-grep -qF "groom-apply.sh" "$GH_STUB_LOG" &&
-    fail "audit mode's tool grant must not include groom-apply.sh (finding 7 — a fan-out session never applies)"
+# groom-apply.sh is granted only for its read-only p3-propose subcommand
+# (Step 3); apply-plan, the write path, stays ungranted (finding 7).
+grep -q '^GRANT:Bash(.*/assets/groom-apply\.sh p3-propose:\*)$' "$GH_STUB_LOG" ||
+    fail "audit mode must grant groom-apply.sh p3-propose"
+grep -q '^GRANT:Bash(".*/assets/groom-apply\.sh" p3-propose:\*)$' "$GH_STUB_LOG" ||
+    fail "audit mode must grant the quoted groom-apply.sh p3-propose form"
+awk '/^GRANT:.*groom-apply\.sh/ && !/groom-apply\.sh"? p3-propose:\*\)$/ { bad = 1 } END { exit bad }' "$GH_STUB_LOG" ||
+    fail "audit mode's tool grant must include groom-apply.sh only for p3-propose"
+grep -qF "apply-plan" "$GH_STUB_LOG" &&
+    fail "audit mode's tool grant must not include groom-apply.sh apply-plan (finding 7 — a fan-out session never applies)"
 grep -qF "groom-decide.sh" "$GH_STUB_LOG" &&
     fail "audit mode's tool grant must not include groom-decide.sh (finding 7 — a fan-out session never decides)"
 
@@ -2989,6 +3002,8 @@ for special_case in "space:My Projects/space repo:My Projects/space out" "comma:
         "Bash(\"$special_groom/assets/groom-verdicts.sh\":*)" \
         "Bash($special_groom/assets/groom-report.sh:*)" \
         "Bash(\"$special_groom/assets/groom-report.sh\":*)" \
+        "Bash($special_groom/assets/groom-apply.sh p3-propose:*)" \
+        "Bash(\"$special_groom/assets/groom-apply.sh\" p3-propose:*)" \
         "Bash($special_triage/assets/triage-scan.sh:*)" \
         "Bash(\"$special_triage/assets/triage-scan.sh\":*)" \
         "Bash(gh issue view:*)" \
@@ -3003,8 +3018,8 @@ for special_case in "space:My Projects/space repo:My Projects/space out" "comma:
             fail "$label-path audit lost or split grant '$intact_grant': $(grep '^GRANT:' "$GH_STUB_LOG")"
     done
     grant_count="$(grep -c '^GRANT:' "$GH_STUB_LOG")"
-    [ "$grant_count" -eq 20 ] ||
-        fail "$label-path audit must pass exactly 20 intact grants (got $grant_count): $(grep '^GRANT:' "$GH_STUB_LOG")"
+    [ "$grant_count" -eq 22 ] ||
+        fail "$label-path audit must pass exactly 22 intact grants (got $grant_count): $(grep '^GRANT:' "$GH_STUB_LOG")"
     [ -f "$special_scratch/report.html" ] ||
         fail "$label-path audit report.html must survive in '$special_scratch'"
     [ -f "$special_scratch/report.md" ] ||
@@ -3077,22 +3092,28 @@ git init -q "$p3repo"
 mkdir -p "$p3repo/scripts" "$p3repo/docs"
 printf 'one\ntwo\nthree\nfour\nfive\n' >"$p3repo/scripts/a.sh"
 printf 'keep_token here\n' >"$p3repo/docs/b.md"
+# An unterminated last line is still a line (wc -l would count one fewer).
+printf 'first\nlast' >"$p3repo/scripts/u.sh"
 git -C "$p3repo" add . && git -C "$p3repo" -c user.name=t -c user.email=t@example.test commit -qm fixture
 p3l() { printf -- '- [ ] [CI] `%s` — %s (from https://github.com/%s/pull/9)' "$1" "$2" "$repo"; }
 jq -n --arg gone "$(p3l scripts/gone.sh 'drop it')" --arg past "$(p3l scripts/a.sh:9 'off by one')" \
     --arg kept "$(p3l scripts/a.sh:3 'still here')" --arg renamed "$(p3l docs/b.md 'rename `old_token`')" \
     --arg cited "$(p3l docs/b.md 'reword `keep_token`')" --arg plain "$(p3l docs/b.md 'tighten the wording')" \
+    --arg last "$(p3l scripts/u.sh:2 'last line')" \
     '[{collector: 7, line: $gone}, {collector: 7, line: $kept}, {collector: 8, line: $past},
-      {collector: 8, line: $renamed}, {collector: 8, line: $cited}, {collector: 8, line: $plain}]' >"$tmp/p3-list.json"
+      {collector: 8, line: $renamed}, {collector: 8, line: $cited}, {collector: 8, line: $plain},
+      {collector: 8, line: $last}]' >"$tmp/p3-list.json"
 head_short="$(git -C "$p3repo" rev-parse --short HEAD)"
 P3_LOG="$tmp/p3.log" P3_LIST="$tmp/p3-list.json" "$p3apply" p3-propose --repo "$repo" --repo-root "$p3repo" \
     >"$tmp/p3-propose.jsonl" || fail "p3-propose failed"
 jq -se --arg gone "$(p3l scripts/gone.sh 'drop it')" --arg past "$(p3l scripts/a.sh:9 'off by one')" \
-    --arg renamed "$(p3l docs/b.md 'rename `old_token`')" --arg h "$head_short" '. == [
+    --arg renamed "$(p3l docs/b.md 'rename `old_token`')" --arg h "$head_short" \
+    --arg r "; run the collector's Verify recipe and approve only if the defect is gone" '. == [
       {op: "p3-prune", issue: 7, lines: [$gone], reasons: ["cited file scripts/gone.sh is absent at HEAD \($h)"]},
       {op: "p3-prune", issue: 8, lines: [$past, $renamed], reasons: [
-        "cited line 9 is past the end of scripts/a.sh (5 lines) at HEAD \($h)",
-        "no code span the finding cites remains in docs/b.md at HEAD \($h)"]}]' "$tmp/p3-propose.jsonl" >/dev/null ||
+        "recheck: cited line 9 is past the end of scripts/a.sh (5 lines) at HEAD \($h)\($r)",
+        "recheck: no code span the finding cites remains in docs/b.md at HEAD \($h)\($r)"]}]' \
+    "$tmp/p3-propose.jsonl" >/dev/null ||
     fail "p3-propose must propose exactly the lines whose cited code is gone: $(cat "$tmp/p3-propose.jsonl")"
 grep -qvx -- "list --repo $repo --repo-root $p3repo" "$tmp/p3.log" && fail "p3-propose made a call other than list"
 while IFS= read -r p3_row; do

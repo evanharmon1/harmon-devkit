@@ -78,12 +78,19 @@ for (const [why, value] of [
 ]) assert.throws(() => build(value), /facts\.p3_lines must list/, `${why} is refused`)
 console.log('PASS: malformed p3_lines facts are refused')
 
+// A cited path the fence matcher would match without resolving it is dropped.
+assert.equal(build(['docs/../ai/x.md', 'docs/./x.md', 'docs/a\\b.md', '/docs/x.md']
+  .map((file) => ({ collector: 7, line: line(file) })))['file-scope-fence'], bare,
+  'a cited path with a leading /, a . or .. segment, or a backslash is never listed')
+console.log('PASS: non-plain cited paths are never listed')
+
 const template = join(assets, 'lane-brief.md')
 const rendered = renderBrief(template, join(assets, '../SKILL.md'), listed)
 const section = rendered.split('\n## File-scope fence\n')[1].split('\n## ')[0]
 for (const entry of inFence) assert.ok(section.includes(`- #${entry.collector}: ${entry.line}`), 'line rendered in the fence section')
 const text = readFileSync(template, 'utf8')
-assert.match(text, /tick-p3-line\.sh tick/, 'the brief names the tick command')
-assert.match(text, /fixed in/, 'the brief says the tick carries the pull request reference')
+assert.match(text, /tick-p3-line\.sh tick [^\n]*--line-file [^\n]*--pr /, 'the brief names the tick command with a line file')
+assert.doesNotMatch(text, /--line '/, 'the brief never pastes the line into a shell command')
+assert.match(text, /pull request body/, 'the brief has the PR body name each fixed line')
 console.log('PASS: the rendered brief carries the lines and the tick instruction in the fence section')
 NODE
