@@ -773,6 +773,26 @@ expect_refused "promotion over an unsettled deferred finding" "has no settlement
 cmp -s "$state/runs/run-c/run.json" "$tmp/before-unsettled-promotion.json" ||
     fail "a refused promotion over an unsettled finding changed the canonical record"
 pass "a promotion over an unsettled deferred finding is refused with a byte-identical canonical record"
+
+# harmon-devkit#2432: a new P2 `file` adjudication names its follow-up issue.
+# The writer's check runs before any pass lookup, so run-c (in integration,
+# with no integration pass) refuses the referenced document only further on.
+# p2_file_case LABEL REFERENCE EXPECTED — REFERENCE is a jq value or null.
+p2_file_case() {
+    jq -n --argjson reference "$2" '{schema:2,run_id:"run-c",stage:"integration",round:1,
+      reviewed_head:("a"*40),adjudications:[{finding_id:"integration-r1-codex-cloud-1",reviewer_priority:null,
+      adjudicated_priority:"P2",disposition:"file",reason:"filed for later",evidence:"e",override:null}
+      + (if $reference == null then {} else {reference:$reference} end)]}' >"$tmp/p2-file-adjudication.json"
+    expect_refused "$1" "$3" rr alice adjudicate --run-id run-c --file "$tmp/p2-file-adjudication.json"
+    [ ! -e "$state/runs/run-c/adjudications/integration-r1.json" ] || fail "$1: an adjudication was published"
+}
+p2_file_case "P2 file without a reference" null "a P2 adjudicated file must name its follow-up issue"
+p2_file_case "P2 file with a comment reference" '{"type":"comment_id","value":"7"}' "a P2 adjudicated file must name its follow-up issue"
+p2_file_case "P2 file naming its issue" '{"type":"issue_number","value":"12"}' "has no receipted pass to adjudicate"
+jq 'del(.adjudications[0].reference)' "$tmp/p2-file-adjudication.json" >"$tmp/p2-file-retained.json"
+node "$asset_dir/validate-result-schemas.mjs" adjudication "$tmp/p2-file-retained.json" >/dev/null ||
+    fail "a retained P2 file record without a reference no longer validates"
+pass "a new P2 file adjudication must name its follow-up issue; a retained record without one still validates"
 cp "$run" "$tmp/before-promotion.json"
 expect_refused "promotion before PR binding" "before PR binding #42" \
     rr alice promote --run-id run-a --head "$head_sha" --fingerprint fp --gate "$gate_document" --at 2026-01-01T00:04:30Z
