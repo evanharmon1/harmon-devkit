@@ -87,8 +87,9 @@ track-work's helper. Never paste the line into a shell command: write it
 exactly, without its `#N:` prefix and the space after it, to a one-line file in your scratch
 directory with your file-writing tool, then run
 `tick-p3-line.sh tick --repo <owner/repo> --repo-root <worktree> --collector <N> --line-file <that file> --pr <pull request number>`.
-The tick refuses unless the pull request changes the line's cited file. Name
-each ticked line in your lane report.
+The line becomes `- [x] … — fixed in #<pull request number>`. The tick refuses
+unless the pull request changes the line's cited file. Name each ticked line in
+your lane report.
 
 Live lanes and overlaps (shared files must name disjoint sections and their
 branch-update dependency): {{live-lane-overlaps}}

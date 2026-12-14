@@ -714,6 +714,8 @@ Priority (AI): p3
 BODY
 sed '/^Collector scope:/d' "$p3/seed.md" >"$p3/other.md"
 awk -v a="$line_a" 'index($0, "- [") != 1 || $0 == a' "$p3/seed.md" >"$p3/single.md"
+# A nested item under line_a: pruning line_a alone would orphan it.
+LINE="$line_a" awk '{ print } $0 == ENVIRON["LINE"] { print "  - [ ] child step" }' "$p3/seed.md" >"$p3/nested.md"
 tp_run() {
     : >"$p3/calls"
     local rc=0
@@ -730,7 +732,7 @@ tp_reset() {
     tp_pr_cross=false tp_pr_files='scripts/a.sh docs/b.md docs/c.md' tp_host="" tp_groom=""
 }
 tp_edits() { grep -c '^gh issue edit 7 --repo owner/repo --body-file ' "$p3/calls" || true; }
-ticked_a="- [x]${line_a#- \[ \]}"
+ticked_a="- [x]${line_a#- \[ \]} — fixed in #20"
 printf '%s\n' "$line_a" >"$p3/line-a.txt"
 printf '%s\n%s\n' "$line_a" "$line_b" >"$p3/two-lines.txt"
 
@@ -752,7 +754,7 @@ grep -Fxq "would tick: $ticked_a" "$p3/out" || fail 'tick dry run did not show t
 [ "$(tp_run tick --collector 7 --line-file "$p3/line-a.txt" --pr 20)" = 0 ] || fail "tick: $(cat "$p3/err")"
 [ "$(tp_edits)" = 1 ] || fail 'tick must edit once'
 LINE="$line_a" DONE="$ticked_a" awk '$0 == ENVIRON["LINE"] { $0 = ENVIRON["DONE"] } { print }' \
-    "$p3/seed.md" | cmp -s - "$p3/body.md" || fail 'tick changed more than its marker'
+    "$p3/seed.md" | cmp -s - "$p3/body.md" || fail 'tick changed more than its line'
 [ "$(tp_run tick --collector 7 --line "$line_a" --pr 20)" = 0 ] || fail "tick re-run: $(cat "$p3/err")"
 [ "$(tp_edits)" = 0 ] || fail 'tick re-run edited again'
 grep -Fq 'already done' "$p3/err" || fail 'tick re-run diagnostic lost'
@@ -761,7 +763,7 @@ tp_scenario=race
 [ "$(tp_run tick --collector 7 --line "$line_bs" --pr 20)" = 0 ] || fail "tick race: $(cat "$p3/err")"
 [ "$(tp_edits)" = 1 ] || fail 'tick race must edit once'
 grep -Fq '`docs/race2.md`' "$p3/body.md" || fail 'tick race dropped the concurrent line'
-grep -Fxq -- "- [x]${line_bs#- \[ \]}" "$p3/body.md" || fail 'tick race lost the backslash line tick'
+grep -Fxq -- "- [x]${line_bs#- \[ \]} — fixed in #20" "$p3/body.md" || fail 'tick race lost the backslash line tick'
 for case in other-branch closed-pr cross-repo file-not-changed missing-line ticked-line human-line two-line-file \
     not-p3 foreign-host churn edit-lost; do
     tp_reset
@@ -787,7 +789,7 @@ for case in other-branch closed-pr cross-repo file-not-changed missing-line tick
     grep -Fq "$why" "$p3/err" || fail "tick $case refused for another reason: $(cat "$p3/err")"
     [ "$case" = edit-lost ] || [ "$(tp_edits)" = 0 ] || fail "tick $case edited the collector"
 done
-echo 'PASS: tick-p3-line tick flips one P3 line for a same-repository PR that changes its file'
+echo 'PASS: tick-p3-line tick marks one P3 line fixed in a same-repository PR that changes its file'
 
 # File -> tick -> refile: the filing helper still reads a ticked line as collected.
 tp_reset
@@ -801,7 +803,8 @@ owner=personal badge=P2 adjudicated=P3 scenario=normal p3_file=scripts/x.sh:3
 [ "$(run_helper)" = 0 ] || fail "refile after tick: $(cat "$tmp/err")"
 grep -Fq 'already collected in owner/repo#7' "$tmp/err" || fail 'a ticked line was not read as collected'
 ! grep -q '^gh issue edit ' "$tmp/calls" || fail 'refiling a ticked finding appended a duplicate'
-echo 'PASS: a finding ticked fixed is not appended again when refiled'
+grep -Fq -- "— fixed in #20" "$tmp/collector.md" || fail 'the round-trip tick lost its pull request reference'
+echo 'PASS: a finding ticked fixed in a PR is not appended again when refiled'
 
 tp_reset
 [ "$(tp_run prune --collector 7 --line "$line_a" --line "$line_bs")" = 0 ] || fail "prune dry run: $(cat "$p3/err")"
@@ -819,5 +822,12 @@ cp "$p3/single.md" "$p3/body.md"
 [ "$(tp_run prune --collector 7 --line "$line_a" --execute)" != 0 ] || fail 'prune emptied Acceptance criteria'
 grep -Fq "groom's close op" "$p3/err" || fail "emptying prune diagnostic lost: $(cat "$p3/err")"
 [ "$(tp_edits)" = 0 ] || fail 'an emptying prune edited the collector'
+for mode in dry-run execute; do
+    cp "$p3/nested.md" "$p3/body.md"
+    [ "$(tp_run prune --collector 7 --line "$line_a" $([ "$mode" = dry-run ] || echo --execute))" != 0 ] ||
+        fail "prune ($mode) orphaned a nested item"
+    grep -Fq 'outside the issue authoring profile' "$p3/err" || fail "orphaning prune diagnostic lost: $(cat "$p3/err")"
+    [ "$(tp_edits)" = 0 ] || fail "an orphaning prune ($mode) edited the collector"
+done
 echo 'PASS: tick-p3-line prune removes only approved lines under GROOM_EXECUTE and never empties the section'
 printf 'ALL PASS: review filing mapping, provenance, owner storage, and failure propagation\n'

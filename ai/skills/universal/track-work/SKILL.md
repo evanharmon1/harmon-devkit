@@ -1327,22 +1327,24 @@ fenced text is never a line.
   other open item on stderr. The orchestrator passes that array as the lane
   fact `p3_lines`; the lane brief lists the lines whose file is in the lane's
   fence, to fix in passing.
-- **`tick`** marks a line fixed: `- [ ] X` becomes `- [x] X`, with nothing
-  appended, so the filing helper still reads a ticked line as collected and
-  never files the same finding again. A P3 line is `[CI]` agent work, unlike a
-  `(HUMAN):` or `(QA):` item, so the lane whose pull request fixes it ticks it
-  itself, once the draft exists, with no further authorization; its pull
-  request body names the line. `--pr` must be an open or merged,
+- **`tick`** marks a line fixed: `- [ ] X` becomes `- [x] X — fixed in #<pr>`.
+  The filing helper strips that suffix and still reads the line as collected,
+  so it never files the same finding again. A P3 line is `[CI]` agent work,
+  unlike a `(HUMAN):` or `(QA):` item, so the lane whose pull request fixes it
+  ticks it itself, once the draft exists, with no further authorization; its
+  pull request body names the line. `--pr` must be an open or merged,
   same-repository pull request from the checkout's branch that changes the
   line's cited file. Pass the line with `--line-file`, a one-line file, rather
   than pasting finding text into a shell command. A pull request later closed
-  unmerged leaves its tick wrong; restore that line with an ordinary approved
-  edit.
+  unmerged, or merged with the fix dropped, leaves its tick wrong; restore that
+  line with an ordinary approved edit.
 - **`prune`** removes lines. That is groom's decision, approved by the
   maintainer: it writes only with `--execute` under `GROOM_EXECUTE=1`, through
   groom's `p3-prune` plan row, and otherwise prints what it would remove. It
-  refuses to leave Acceptance criteria with no item; close an all-stale
-  collector with groom's close op instead.
+  refuses to leave Acceptance criteria with no item (close an all-stale
+  collector with groom's close op instead), and like every edit it refuses a
+  result the structure pass rejects, such as a nested item left without its
+  line.
 
 ### Delegated creation is a self-contained contract
 

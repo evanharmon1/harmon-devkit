@@ -216,13 +216,14 @@ Propose them read-only:
 
 Each output row is one collector's proposal, of the shape
 `{"op":"p3-prune","issue":N,"lines":[…],"reasons":[…]}`. It names the open lines
-whose cited file is absent at HEAD and, as `recheck:` reasons because each is
-only a hint, those whose cited `:line` is past the file's end or whose finding
-cites code spans none of which remains in the file. Carry each row into
-`proposals.json` below as a process finding, so the maintainer sees it in the
-report: `finding` names the collector and each line with its reason;
-`recommended_action` is "approve the p3-prune row for #N", and for a `recheck:`
-line "run the collector's Verify recipe; approve only if the defect is gone".
+whose cited file is absent at HEAD, whose cited `:line` is past the file's end,
+or whose finding cites code spans none of which remains in the file. Each is
+only a hint, since a rename or an unmerged source PR also makes a file absent,
+so every reason is a `recheck:`. Carry each row into `proposals.json` below as
+a process finding, so the maintainer sees it in the report: `finding` names the
+collector and each line with its reason; `recommended_action` is "run the
+collector's Verify recipe; approve the p3-prune row for #N only for lines whose
+defect is gone".
 A prune that would leave a collector with no item is refused; propose a close
 of that collector instead. A line the scan does
 not flag may still be stale. Propose it the same way only with the collector's

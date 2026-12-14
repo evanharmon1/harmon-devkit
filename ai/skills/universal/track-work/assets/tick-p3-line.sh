@@ -14,8 +14,8 @@
 #         stderr. This is the shape a lane brief's `p3_lines` fact takes.
 #   tick  --repo OWNER/REPO --repo-root DIR --collector N (--line TEXT | --line-file PATH) --pr N [--dry-run]
 #         Ticks one open line that the pull request fixed: `- [ ] X` becomes
-#         `- [x] X`, the marker the filing helper already reads as collected,
-#         so a re-filing of the same finding is not appended again. P3 lines are
+#         `- [x] X — fixed in #N`. The filing helper strips that suffix and
+#         reads the line as collected, so a re-filing is not appended. P3 lines are
 #         [CI] agent work, so a lane ticks its own. --pr must be an open or
 #         merged, same-repository pull request of OWNER/REPO whose head branch
 #         is the --repo-root checkout's branch and whose changed files include
@@ -29,13 +29,14 @@
 #         refused: close the collector with groom's close op instead.
 #
 # Every edit changes only the named lines (one line per tick, removed lines per
-# prune) and proves every other line unchanged. Like file-review-finding.sh's
-# append, it re-reads the collector immediately before `gh issue edit` and
-# byte-compares it with the read it built the edit from, rebuilding up to three
-# times, then reads the edit back. An issue-body edit is last-write-wins, so
-# this narrows the race but cannot prevent it; an unconfirmed edit exits
-# non-zero, so re-read the collector before retrying. A line already ticked,
-# or already absent for a prune, is not edited again.
+# prune), proves every other line unchanged, and refuses a result the shared
+# structure pass rejects, such as a nested item left without its line. Like
+# file-review-finding.sh's append, it re-reads the collector immediately before
+# `gh issue edit` and byte-compares it with the read it built the edit from,
+# rebuilding up to three times, then reads the edit back. An issue-body edit
+# is last-write-wins, so this narrows the race but cannot prevent it; an
+# unconfirmed edit exits non-zero, so re-read the collector before retrying. A
+# line already ticked, or already absent for a prune, is not edited again.
 #
 # Exit: 0 done (or nothing to do, or a dry run), 1 refused or failed, 2 usage.
 set -euo pipefail
@@ -181,8 +182,8 @@ if [ "$cmd" = tick ]; then
     cited="${BASH_REMATCH[1]}"
     [[ ! "$cited" =~ ^(.+):[0-9]+(-[0-9]+)?$ ]] || cited="${BASH_REMATCH[1]}"
     jq -e --arg f "$cited" '[.files[].path] | index($f) != null' "$tmp/pr.json" >/dev/null ||
-        die "$repo#$pr does not change $cited, the file the line cites"
-    done_line="- [x]${line#- \[ \]}"
+        die "$repo#$pr does not change $cited, the file the line cites, or the PR lists 100 files or more"
+    done_line="- [x]${line#- \[ \]} — fixed in #$pr"
 fi
 
 # Reads the collector into $tmp/collector.md and its open and all items into
@@ -241,6 +242,8 @@ while :; do
     [ "$(wc -l <"$tmp/next.md")" -eq "$expected" ] || die "refusing to write: unexpected line count"
     changed="$(diff "$tmp/collector.md" "$tmp/next.md" | grep -c '^<' || true)"
     [ "$changed" -eq "$(wc -l <"$tmp/targets")" ] || die "refusing to write: other lines changed"
+    bash "$asset_dir/parse-issue-markdown.sh" --structure "$tmp/next.md" >/dev/null 2>&1 ||
+        die "refusing to $cmd: the result is outside the issue authoring profile (a nested item left without its line?)"
     if [ "$dry_run" = 1 ] || { [ "$cmd" = prune ] && [ "$execute" = 0 ]; }; then
         { diff "$tmp/collector.md" "$tmp/next.md" || true; } | sed -n 's/^[<>] /would '"$cmd"': /p'
         exit 0

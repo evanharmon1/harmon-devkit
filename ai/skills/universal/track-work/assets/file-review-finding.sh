@@ -184,7 +184,8 @@ preflight() {
 
 # P3 collector. Reads go through the shared structure pass, so fenced example
 # text is never a scope line, a heading or a criterion. A line's key is the
-# text after its checkbox: a ticked copy counts as already collected.
+# text after its checkbox: a ticked copy counts as already collected, with or
+# without the " — fixed in #N" that tick-p3-line.sh appends.
 bind_repo() {
     local name remote_repo want
     want="$(printf 'github.com/%s' "$repo" | tr '[:upper:]' '[:lower:]')"
@@ -237,7 +238,8 @@ read_collector() {
     section_items --criteria >"$tmp/open" || die "could not read collector $repo#$collector criteria"
 }
 count_key() {
-    KEY="$key" awk 'sub(/^- \[[ xX]\] /, "") && $0 == ENVIRON["KEY"] { n++ } END { print n + 0 }' "$tmp/tasks"
+    KEY="$key" awk 'sub(/^- \[[ xX]\] /, "") { sub(/ — fixed in #[0-9]+$/, ""); if ($0 == ENVIRON["KEY"]) n++ }
+        END { print n + 0 }' "$tmp/tasks"
 }
 report_polish() {
     open_count="$(wc -l <"$tmp/open" | tr -d ' ')"

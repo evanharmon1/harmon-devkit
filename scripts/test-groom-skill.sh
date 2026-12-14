@@ -3094,22 +3094,27 @@ printf 'one\ntwo\nthree\nfour\nfive\n' >"$p3repo/scripts/a.sh"
 printf 'keep_token here\n' >"$p3repo/docs/b.md"
 # An unterminated last line is still a line (wc -l would count one fewer).
 printf 'first\nlast' >"$p3repo/scripts/u.sh"
+printf 'version: 3\n' >"$p3repo/Taskfile.yml"
 git -C "$p3repo" add . && git -C "$p3repo" -c user.name=t -c user.email=t@example.test commit -qm fixture
 p3l() { printf -- '- [ ] [CI] `%s` — %s (from https://github.com/%s/pull/9)' "$1" "$2" "$repo"; }
 jq -n --arg gone "$(p3l scripts/gone.sh 'drop it')" --arg past "$(p3l scripts/a.sh:9 'off by one')" \
     --arg kept "$(p3l scripts/a.sh:3 'still here')" --arg renamed "$(p3l docs/b.md 'rename `old_token`')" \
     --arg cited "$(p3l docs/b.md 'reword `keep_token`')" --arg plain "$(p3l docs/b.md 'tighten the wording')" \
-    --arg last "$(p3l scripts/u.sh:2 'last line')" \
+    --arg last "$(p3l scripts/u.sh:2 'last line')" --arg dotted "$(p3l ./Taskfile.yml:1 'tidy the tasks')" \
+    --arg absolute "$(p3l /etc/hosts 'outside the tree')" \
     '[{collector: 7, line: $gone}, {collector: 7, line: $kept}, {collector: 8, line: $past},
       {collector: 8, line: $renamed}, {collector: 8, line: $cited}, {collector: 8, line: $plain},
-      {collector: 8, line: $last}]' >"$tmp/p3-list.json"
+      {collector: 8, line: $last}, {collector: 8, line: $dotted}, {collector: 8, line: $absolute}]' \
+    >"$tmp/p3-list.json"
 head_short="$(git -C "$p3repo" rev-parse --short HEAD)"
 P3_LOG="$tmp/p3.log" P3_LIST="$tmp/p3-list.json" "$p3apply" p3-propose --repo "$repo" --repo-root "$p3repo" \
-    >"$tmp/p3-propose.jsonl" || fail "p3-propose failed"
+    >"$tmp/p3-propose.jsonl" 2>"$tmp/p3-propose.err" || fail "p3-propose failed: $(cat "$tmp/p3-propose.err")"
+grep -Fxq "groom-apply: not evaluated (path outside the checkout's tree): $(p3l /etc/hosts 'outside the tree')" \
+    "$tmp/p3-propose.err" || fail "an absolute cited path must be reported, not evaluated: $(cat "$tmp/p3-propose.err")"
 jq -se --arg gone "$(p3l scripts/gone.sh 'drop it')" --arg past "$(p3l scripts/a.sh:9 'off by one')" \
     --arg renamed "$(p3l docs/b.md 'rename `old_token`')" --arg h "$head_short" \
     --arg r "; run the collector's Verify recipe and approve only if the defect is gone" '. == [
-      {op: "p3-prune", issue: 7, lines: [$gone], reasons: ["cited file scripts/gone.sh is absent at HEAD \($h)"]},
+      {op: "p3-prune", issue: 7, lines: [$gone], reasons: ["recheck: cited file scripts/gone.sh is absent at HEAD \($h)\($r)"]},
       {op: "p3-prune", issue: 8, lines: [$past, $renamed], reasons: [
         "recheck: cited line 9 is past the end of scripts/a.sh (5 lines) at HEAD \($h)\($r)",
         "recheck: no code span the finding cites remains in docs/b.md at HEAD \($h)\($r)"]}]' \

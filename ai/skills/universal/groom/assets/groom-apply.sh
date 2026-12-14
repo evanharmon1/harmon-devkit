@@ -92,15 +92,16 @@
 #
 # `groom-apply.sh p3-propose --repo R [--repo-root DIR]` is read-only. It
 # reads every open line through `tick-p3-line.sh list` and prints one
-# p3-prune row per collector for lines whose cited code no longer exists at
-# the checkout's HEAD: the cited file is absent; or, tagged `recheck:` because
-# each is only a hint, its cited `:line` is past the file's end or the finding
-# cites code spans of which none remains in the file. A recheck reason asks the
-# maintainer to run the collector's Verify recipe and approve only if the
-# defect is gone. A line it does not name may still be stale; deciding that
-# needs the recipe and a person, never this lookup. A Git read error stops it
-# as indeterminate. Its rows are proposals for the maintainer's report, never
-# a plan by themselves.
+# p3-prune row per collector for lines whose cited code may no longer exist at
+# the checkout's HEAD: the cited file is absent, its cited `:line` is past the
+# file's end, or the finding cites code spans of which none remains in the
+# file. Each is only a hint (a rename or an unmerged source PR also makes a
+# file absent), so every reason is a `recheck:` asking the maintainer to run
+# the collector's Verify recipe and approve only if the defect is gone. A line
+# citing an absolute, `..` or backslash path is reported and not evaluated. A
+# line it does not name may still be stale. A Git read error stops it as
+# indeterminate. Its rows are proposals for the maintainer's report, never a
+# plan by themselves.
 #
 # A "close" row's optional "unticked" field is a plan-authoring hint only
 # (surfaced as a dry-run NOTE); the real gate is the live-body re-check below,
@@ -880,10 +881,18 @@ cmd_p3_propose() {
         collector="$(jq -r .collector <<<"$entry")" line="$(jq -r .line <<<"$entry")"
         spec="$(jq -r .spec <<<"$entry")" file="$spec" cited="" reason=""
         if [[ "$spec" =~ ^(.+):([0-9]+)(-[0-9]+)?$ ]]; then file="${BASH_REMATCH[1]}" cited="${BASH_REMATCH[2]}"; fi
+        # Git cannot resolve an absolute, `..` or backslash path inside the
+        # checkout; such a line is reported and left for a person.
+        case "/$file/" in
+        //* | */../* | *\\*)
+            echo "groom-apply: not evaluated (path outside the checkout's tree): $line" >&2
+            continue
+            ;;
+        esac
         found="$(git --literal-pathspecs -C "$root" ls-tree -z --name-only HEAD -- "$file" | tr -d '\0')" ||
             die 2 "could not read $file at HEAD $head; proposals are indeterminate"
-        if [ "$found" != "$file" ]; then
-            reason="cited file $file is absent at HEAD $head"
+        if [ -z "$found" ]; then
+            reason="recheck: cited file $file is absent at HEAD $head; $recheck"
         elif [ -n "$cited" ]; then
             total="$(git -C "$root" show "HEAD:$file" | awk 'END { print NR }')" ||
                 die 2 "could not read $file at HEAD $head; proposals are indeterminate"
