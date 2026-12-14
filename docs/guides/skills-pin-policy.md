@@ -283,8 +283,13 @@ v5.22.5 and a web application from v5.22.4. It exercises sync with and
 without shared agents, drift detection, the cleanup and schema contracts,
 shell formatting and repeat synchronization. It checks generated shell
 lint with each release’s ShellCheck pin and runs the full `task verify` suite
-on the general consumer. It does not build downstream applications. Consumer CI
-remains responsible for each project's dependencies and application checks.
+on the general consumer.
+
+The infrastructure fixture uses uv and the template's Python 3.14 pin.
+It locks Black 26.10.1, the version that rejected the v0.80.0 repo-audit
+validator, and runs `task lint:python -- .claude/skills .agents/skills` after
+sync. This covers vendored Python files through both consumer paths. The
+consumer's own CI still checks its hooks, application code and dependencies.
 
 DevKit declares the producer shfmt version in
 `ai/skills/universal/dev-flow-support/assets/shfmt-version`. Keep it aligned
@@ -295,10 +300,12 @@ operator keeps multiline commands stable across 3.14.1 and 3.15.0. Update
 the pinned Init commits in the test deliberately as consumer support moves.
 
 The test fetches pinned Init commits with Git and checks downloaded shfmt
-and ShellCheck binaries against their SHA-256 digests. For a local run
-without downloads, set `HARMON_INIT_CHECKOUT` to an absolute checkout path
+and ShellCheck binaries against their SHA-256 digests. To reuse local tools
+and Init sources, set `HARMON_INIT_CHECKOUT` to an absolute checkout path
 containing both commits and `CONSUMER_SHFMT` to an absolute path to shfmt
-3.14.1 and `CONSUMER_SHELLCHECK` to ShellCheck 0.11.0. Install the same Copier and ShellCheck versions as Build & Validate.
+3.14.1 and `CONSUMER_SHELLCHECK` to ShellCheck 0.11.0. Install the same Copier
+and ShellCheck versions as Build & Validate. The infrastructure fixture still
+needs access to the Python packages and interpreter through uv.
 
 All nine repositories in the v0.79.1 incident used v5.22.4. Earlier Init
 versions such as v5.21.0 lack the claim cleanup fixture changes shipped
