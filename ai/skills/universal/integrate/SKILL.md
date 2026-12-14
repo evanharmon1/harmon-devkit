@@ -67,14 +67,18 @@ checker or gate. Neither script fetches automatically.
 
 **Arguments:** $ARGUMENTS
 
-**Version 2 only.** This skill and its readiness gate
+**Version 2, and version 3 accepted.** This skill and its readiness gate
 (`assets/readiness-gate.sh`) operate under a `schema_version = 2`
-`.devflow.toml` and under nothing else (harmon-devkit#604). The gate requires
+`.devflow.toml` (harmon-devkit#604). A `schema_version = 3` policy is accepted
+(harmon-devkit#2268): its stage entry point stops it as **indeterminate**,
+naming the v3 semantics the reader has not resolved yet, rather than refusing
+it as an older shape. An indeterminate stop is a blocker like any other — the
+stage does not run on it. The gate requires
 a real dev-flow-v2 record directory — `run.json` plus `adjudications/*.json` —
 as `--record`; `/review` (harmon-devkit#638) writes it, so that half of the
 transition is done. What can still be missing is the policy shape, and the
-answer to a policy that has not migrated is a **refusal, not a fallback**: the
-reader stops with one actionable message — run `copier update` against the
+answer to a policy that has not migrated (legacy, v1, or a mixed marker set)
+is a **refusal, not a fallback**: the reader stops with one actionable message — run `copier update` against the
 harmon-init release that ships the version-2 template, and keep
 `.skills-sync.yaml` pinned to the last pre-v2 skills release until it has. No
 compatibility mode is added here and none is coming (harmon-devkit#604).
@@ -141,7 +145,8 @@ A consumer that has not advanced its pin still has the retired single-stage
 skill at the pin it is on, which is exactly why the pin waits for the policy;
 `orchestrate/assets/consumer-pin-audit.sh` is the check that the two agree. harmon-devkit's
 `.devflow.toml` is `schema_version = 2` (harmon-devkit#862), so this skill
-operates there natively; a consumer that has not yet migrated still has the
+operates there natively (the skill's policy contract lists versions 2
+and 3); a consumer that has not yet migrated still has the
 retired single-stage skill at its pin and refuses as described above. Do
 not fabricate a `run.json` to route around any of this; there is nothing that
 would keep it truthful.
@@ -590,9 +595,13 @@ answers, is one remediation unit.
 **Resolve them through the policy reader, and never hand-decode a shape.**
 `dev-flow-support/assets/devflow-policy.mjs` is the one implementation of this resolution; a
 `schema_version = 2` `.devflow.toml` names the two caps directly as
-`rounds.integration` and `rounds.remediation`. This skill operates under
-version 2 and under nothing else — it carries no interpreter for the pre-v1
-legacy shape or the v1 shape, and never resolves either by hand
+`rounds.integration` and `rounds.remediation`, and a `schema_version = 3` one
+names the second `fix_pushes`. The reader's `stageRounds` hands both to the
+gates under the names they expect (`--remediation-cap` for the fix-push cap),
+so no step here reads either name from the file. This skill operates under
+version 2, accepts version 3 as an indeterminate stop, and carries no
+interpreter for the pre-v1 legacy shape or the v1 shape, and never resolves
+either by hand
 (harmon-devkit#604). The reader is the one place shape detection lives, and
 its refusal names the markers it actually found, so no procedure here has to
 restate an older shape's vocabulary in order to reject it.
@@ -818,17 +827,19 @@ that value and charge one unit per legacy round (one fix push **or** one
 no-change adjudication cycle, never both for the same round), so a migration
 run can neither gain rounds nor cap earlier than the older policy allowed.
 That is the decoder's business, reported in the resolved JSON; it is not a
-recipe for this skill to apply, and the operating policy is version 2 either
-way.
+recipe for this skill to apply, and the operating policy is version 2 or 3
+either way.
 
-**A non-version-2 operating policy is a refusal, not a fallback.** The reader
-exits 1 with one actionable message — `copier update`, the harmon-init release
+**A legacy, v1, or mixed operating policy is a refusal, not a fallback.** A
+version-3 one is accepted and stops as indeterminate (the stage entry point
+names what the reader has not resolved yet); report that as a blocker too. For
+a refused shape the reader exits 1 with one actionable message — `copier update`, the harmon-init release
 that ships the `schema_version = 2` template, and the instruction to keep
 `.skills-sync.yaml` pinned to the last pre-v2 skills release until the file
 has migrated. Report that message as a blocker and terminate the stage, per
 the preamble — never hand-decode the file, guess caps, advance the pin, or
 continue by another route to get past it. `task devflow:policy -- detect --policy .devflow.toml --json` answers
-the same question on its own (exit 0 version 2, exit 1 an older or mixed
+the same question on its own (exit 0 version 2 or 3, exit 1 an older or mixed
 shape with the message in `migration`, exit 2 unreadable), and
 `orchestrate/assets/consumer-pin-audit.sh` is the standing check that a repository's
 vendored-skill pin and its policy shape agree.

@@ -118,8 +118,10 @@ expect_not_says() {
 
 # make_consumer NAME POLICY_SRC PIN SKILL_SPEC... — build a throwaway consumer
 # repository. POLICY_SRC is a fixture path, or `none` for no .devflow.toml at
-# all. Each SKILL_SPEC is `<name>:v2` (vendored WITH a policy contract),
-# `<name>:v3` (vendored declaring a FUTURE schema version), `<name>:pre`
+# all. Each SKILL_SPEC is `<name>:v<N>` (vendored with an older, one-version
+# contract declaring `policy_schema_version` N — `v2` is a pre-v3 pin, `v4` a
+# FUTURE schema version), `<name>:set` (the current contract, declaring
+# `policy_schema_versions` [2, 3]), `<name>:pre`
 # (vendored WITHOUT one — a pre-Dev-flow-v2 skill), or
 # `<name>:local` (present in dest but NOT on the provenance `# managed:`
 # line, i.e. a local skill the sync never vendored). Prints the repo root.
@@ -145,10 +147,15 @@ YAML
         mkdir -p "$dest/$skill"
         printf -- '---\nname: %s\ndescription: fixture\n---\n' "$skill" >"$dest/$skill/SKILL.md"
         case "$kind" in
-        v2 | v3)
+        v[0-9])
             mkdir -p "$dest/$skill/assets"
             printf '{"skill":"%s","policy_schema_version":%s}\n' \
                 "$skill" "${kind#v}" >"$dest/$skill/assets/policy-contract.json"
+            ;;
+        set)
+            mkdir -p "$dest/$skill/assets"
+            printf '{"skill":"%s","policy_schema_versions":[2,3]}\n' \
+                "$skill" >"$dest/$skill/assets/policy-contract.json"
             ;;
         esac
         if [ "$kind" != local ]; then
@@ -299,13 +306,13 @@ echo
 echo "== consumer-pin-audit: the required version is compared, not assumed =="
 # Challenge round 1: `satisfied` was set from `shape = v2` alone, so a skill
 # declaring a FUTURE schema version was reported satisfied by a v2 policy.
-c="$(make_consumer future-version "$V2_POLICY" v9.0.0 review:v3)"
+c="$(make_consumer future-version "$V2_POLICY" v9.0.0 review:v4)"
 run_audit "$c"
-expect_status "a version-2 policy does not satisfy a skill declaring version 3" 1
-expect_says "the refusal names the version actually required" "require schema_version 3"
+expect_status "a version-2 policy does not satisfy a skill declaring version 4" 1
+expect_says "the refusal names the version actually required" "require schema_version 4"
 expect_says "the refusal names the version the policy declares" "declaring schema_version 2"
 run_audit "$c" --json
-if printf '%s' "$out" | jq -e '.policy_schema_version == 2 and .required_policy_schema_version == 3 and .status == "incompatible"' >/dev/null 2>&1; then
+if printf '%s' "$out" | jq -e '.policy_schema_version == 2 and .required_policy_schema_version == 4 and .required_policy_schema_versions == [4] and .status == "incompatible"' >/dev/null 2>&1; then
     ok "--json reports both versions separately"
 else
     bad "--json did not report the policy and required versions separately"
@@ -405,15 +412,17 @@ expect_says "the unorderable-pin error says it cannot be ordered" "cannot be ord
 echo
 echo "== consumer-pin-audit: schema versions are shapes, not capability levels =="
 # Challenge round 2, confirmed: `-ge` treated a newer policy as satisfying an
-# older skill. The reader itself requires `schema_version === 2` exactly.
+# older skill. Each skill lists the versions it reads; nothing is inferred
+# from order.
 c="$(make_consumer newer-policy "$V2_POLICY" v0.41.0 review:v2)"
 run_audit "$c"
 expect_status "an exactly-matching version pair is compatible" 0
 
 c="$(make_consumer mixed-declared "$V2_POLICY" v0.41.0 review:v2 integrate:v3)"
 run_audit "$c"
-expect_status "vendored skills declaring two different versions is indeterminate" 2
-expect_says "the mixed-set error names both versions" "more than one policy schema version"
+expect_status "vendored skills sharing no version is indeterminate" 2
+expect_says "the disjoint-set error says no version is shared" "share no policy schema version"
+expect_says "the disjoint-set error names each skill's versions" "integrate=[3]"
 
 echo
 echo "== consumer-pin-audit: a malformed manifest is indeterminate, not incompatible =="
@@ -428,21 +437,22 @@ expect_says "the malformed-manifest error says it could not be parsed" "could no
 
 echo
 echo "== consumer-pin-audit: a policy past this reader's version is still versioned =="
-# Challenge round 3, confirmed: `schema_version = 3` detects as `unknown`, so
+# Challenge round 3, confirmed: a version past the reader's (then 3, now 4)
+# detected as `unknown`, so
 # the reported version was null, the audit read it as 0, and pre-v2 skills over
 # an already-migrated policy came back `compatible` — defeating the equality
 # comparison the previous round introduced.
 future_policy="$TMPROOT/future-policy.toml"
-printf 'schema_version = 3\ndefault_rigor = "standard"\n' >"$future_policy"
+printf 'schema_version = 4\ndefault_rigor = "standard"\n' >"$future_policy"
 c="$(make_consumer future-policy "$future_policy" v0.34.1 integrate:pre review:pre)"
 run_audit "$c"
-expect_status "pre-v2 skills under a version-3 policy is pin lag, not compatible" 3
-expect_says "pin lag reports the version the policy actually declares" "schema_version 3"
+expect_status "pre-v2 skills under a version-4 policy is pin lag, not compatible" 3
+expect_says "pin lag reports the version the policy actually declares" "schema_version 4"
 # Review round 2: the remedy must name the version the policy declares. Telling
-# the operator to install version-2 skills for a version-3 policy is advice
+# the operator to install version-2 skills for a version-4 policy is advice
 # exact-equality comparison can never satisfy.
 expect_says "the remedy names the version the skills must declare" \
-    "declare policy_schema_version 3"
+    "declare policy_schema_version 4"
 expect_not_says "the remedy does not send them after version-2 skills" \
     "ships the version-2 stage skills"
 expect_says "it warns that the policy is ahead of this toolchain" \
@@ -450,17 +460,17 @@ expect_says "it warns that the policy is ahead of this toolchain" \
 
 c="$(make_consumer v2-skills-future-policy "$future_policy" v0.41.0 review:v2)"
 run_audit "$c"
-expect_status "version-2 skills under a version-3 policy are incompatible" 1
+expect_status "version-2 skills under a version-4 policy are incompatible" 1
 
 # #846: skills requiring a version ABOVE what this reader supports, over an
 # older policy, must NOT get the schema-2 copier-update advice — that template
 # can never satisfy them.
-c="$(make_consumer v3-skills-over-legacy "$LEGACY_POLICY" v0.41.0 review:v3)"
+c="$(make_consumer v4-skills-over-legacy "$LEGACY_POLICY" v0.41.0 review:v4)"
 run_audit "$c"
-expect_status "#846: v3 skills over a legacy policy are incompatible" 1
+expect_status "#846: v4 skills over a legacy policy are incompatible" 1
 expect_says "#846: the advice says to upgrade the policy tooling" "upgrade the policy tooling"
 expect_says "#846: it says copier update cannot satisfy these skills" "which cannot satisfy these skills"
-expect_says "#846: the advice names the version the skills require" "schema_version 3"
+expect_says "#846: the advice names the version the skills require" "schema_version 4"
 
 # The ordinary case (v2 skills, at the supported version) keeps its copier
 # update remedy — already tested above by the v2-over-legacy cases, but assert
@@ -477,7 +487,7 @@ out="$(node "$READER" detect --policy "$future_policy" --json 2>/dev/null)"
 status=$?
 set -e
 expect_status "detect still refuses a version this reader cannot operate under" 1
-if printf '%s' "$out" | jq -e '.policy_schema_version == 3 and .migration != null' >/dev/null 2>&1; then
+if printf '%s' "$out" | jq -e '.policy_schema_version == 4 and .migration != null' >/dev/null 2>&1; then
     ok "detect reports the declared version while still refusing it"
 else
     bad "detect did not report the declared version of an unoperatable policy"
@@ -614,7 +624,7 @@ expect_not_says "#851: it is never reported compatible" "compatible"
 # the coherence check explicitly.
 c="$(make_consumer inv-future-coherent "$future_policy" v0.41.0 review:v2)"
 run_audit "$c"
-expect_status "#851: schema_version 3 with unknown shape is still coherent" 1
+expect_status "#851: schema_version 4 with unknown shape is still coherent" 1
 expect_not_says "#851: the future policy is not called indeterminate" "indeterminate"
 
 echo
@@ -1006,10 +1016,10 @@ echo "== the successor stage skills declare the contract the audit reads =="
 for skill in review integrate orchestrate; do
     contract="$repo/ai/skills/universal/$skill/assets/policy-contract.json"
     if [ -f "$contract" ] &&
-        jq -e --arg s "$skill" '.policy_schema_version == 2 and .skill == $s' "$contract" >/dev/null 2>&1; then
-        ok "/$skill declares policy_schema_version 2"
+        jq -e --arg s "$skill" '.policy_schema_versions == [2, 3] and (has("policy_schema_version") | not) and .skill == $s' "$contract" >/dev/null 2>&1; then
+        ok "/$skill declares policy_schema_versions [2, 3]"
     else
-        bad "/$skill does not declare policy_schema_version 2 in assets/policy-contract.json"
+        bad "/$skill does not declare policy_schema_versions [2, 3] in assets/policy-contract.json"
     fi
 done
 
@@ -1414,6 +1424,207 @@ expect_status "#859: a symlinked stamp is indeterminate" 2
 expect_says "#859: it says sync-skills writes a real file" "real file"
 expect_says "#859: it says the stamp is a symlink" "symlink"
 expect_not_says "#859: it is never compatible" "compatible"
+
+echo
+echo "== consumer-pin-audit: schema v3 is accepted beside v2 (harmon-devkit#2268) =="
+V3_POLICY="$repo/ai/schemas/fixtures/devflow-conformance/v3/base.toml"
+[ -f "$V3_POLICY" ] || bad "missing v3 policy fixture: $V3_POLICY"
+c="$(make_consumer set-over-v3 "$V3_POLICY" v9.0.0 review:set integrate:set orchestrate:set)"
+run_audit "$c"
+expect_status "current skills (versions 2 and 3) over a v3 policy are compatible" 0
+expect_says "it names both versions the skills read" "schema_version 2 or 3"
+run_audit "$c" --json
+if printf '%s' "$out" | jq -e '.policy_shape == "v3" and .policy_schema_version == 3 and .required_policy_schema_versions == [2, 3] and .status == "compatible"' >/dev/null 2>&1; then
+    ok "--json reports the v3 shape and the version set"
+else
+    bad "--json did not report the v3 shape and the version set"
+    printf '%s\n' "$out" | sed 's/^/      /' >&2
+fi
+c="$(make_consumer set-over-v2 "$V2_POLICY" v9.0.0 review:set integrate:set)"
+run_audit "$c"
+expect_status "current skills over a v2 policy are compatible" 0
+
+# Criterion: a v3 policy with a pre-v3 skills pin is a mismatch. A pre-v3 pin
+# vendors one-version contracts declaring 2.
+c="$(make_consumer pre-v3-pin-over-v3 "$V3_POLICY" v0.79.1 review:v2 integrate:v2 orchestrate:v2)"
+run_audit "$c"
+expect_status "a v3 policy with a pre-v3 skills pin is a mismatch" 1
+expect_says "the mismatch says the policy is ahead of these skills" "ahead of these skills"
+expect_not_says "the mismatch never sends a v3 policy back with copier update" "copier update"
+
+# One skill from a pre-v3 pin beside current ones narrows the set to 2.
+c="$(make_consumer narrowed-over-v2 "$V2_POLICY" v9.0.0 review:set integrate:v2)"
+run_audit "$c"
+expect_status "a set narrowed to version 2 still accepts a v2 policy" 0
+c="$(make_consumer narrowed-over-v3 "$V3_POLICY" v9.0.0 review:set integrate:v2)"
+run_audit "$c"
+expect_status "a set narrowed to version 2 refuses a v3 policy" 1
+
+# A mixed file is refused with the reader's message, never resolved.
+mixed_v3="$TMPROOT/mixed-v3.toml"
+# A top-level legacy marker, which must precede the first table.
+{
+    printf 'default_method = "plan"\n'
+    cat "$V3_POLICY"
+} >"$mixed_v3"
+moved_v3="$TMPROOT/moved-v3.toml"
+cp "$V3_POLICY" "$moved_v3"
+sed_inplace 's/^fix_pushes     = 4$/remediation    = 4/' "$moved_v3"
+for row in "v2-mixed|$MIXED_POLICY|detected shape: mixed" \
+    "v3-legacy-marker|$mixed_v3|detected shape: mixed" \
+    "v3-moved-key|$moved_v3|remediation is renamed fix_pushes"; do
+    name="${row%%|*}"
+    rest="${row#*|}"
+    src="${rest%%|*}"
+    needle="${rest#*|}"
+    c="$(make_consumer "set-over-$name" "$src" v9.0.0 review:set integrate:set)"
+    run_audit "$c"
+    expect_status "$name: a mixed policy under current skills is indeterminate" 2
+    expect_says "$name: the refusal carries the reader's message" "$needle"
+    expect_not_says "$name: it is never compatible" "status:          compatible"
+done
+set +e
+out="$(node "$READER" detect --policy "$mixed_v3" --json 2>/dev/null)"
+status=$?
+set -e
+expect_status "detect refuses a v3 file carrying an older-shape marker" 1
+if printf '%s' "$out" | jq -e '.shape == "mixed" and (.markers | index("schema_version = 3")) != null' >/dev/null 2>&1; then
+    ok "detect reports a v3 file with a legacy marker as mixed"
+else
+    bad "detect did not report a v3 file with a legacy marker as mixed"
+    printf '%s\n' "$out" | sed 's/^/      /' >&2
+fi
+set +e
+out="$(node "$READER" detect --policy "$V3_POLICY" --json 2>/dev/null)"
+status=$?
+set -e
+expect_status "detect accepts a v3 policy" 0
+if printf '%s' "$out" | jq -e '.shape == "v3" and .policy_schema_version == 3 and .migration == null' >/dev/null 2>&1; then
+    ok "detect reports shape v3, version 3, and no migration"
+else
+    bad "detect did not report a v3 policy as shape v3"
+    printf '%s\n' "$out" | sed 's/^/      /' >&2
+fi
+
+# A damaged version set is indeterminate, by the coherence invariant.
+for row in 'both|{"skill":"review","policy_schema_versions":[2,3],"policy_schema_version":2}|declares both' \
+    'empty|{"skill":"review","policy_schema_versions":[]}|non-empty array' \
+    'string|{"skill":"review","policy_schema_versions":[2,"3"]}|non-empty array of JSON numbers' \
+    'zero|{"skill":"review","policy_schema_versions":[0,3]}|must be positive'; do
+    name="${row%%|*}"
+    rest="${row#*|}"
+    body="${rest%%|*}"
+    needle="${rest#*|}"
+    c="$(make_consumer "bad-set-$name" "$V2_POLICY" v9.0.0 review:set)"
+    printf '%s\n' "$body" >"$c/.claude/skills/review/assets/policy-contract.json"
+    run_audit "$c"
+    expect_status "a $name version set is indeterminate" 2
+    expect_says "the $name version set error says why" "$needle"
+done
+
+echo
+echo "== devflow-policy: every stage entry accepts v3 and stops it as indeterminate (harmon-devkit#2268) =="
+# Criterion 1 at the one entry every stage resolves through, and criterion 4:
+# the fix_pushes cap reaches the gates as `remediation`
+# (readiness-gate.sh --remediation-cap).
+v3_caps="$TMPROOT/v3-caps.toml"
+cp "$V3_POLICY" "$v3_caps"
+# A fix_pushes value no other standard cap holds, so the mapping is proven.
+sed_inplace 's/^fix_pushes     = 4$/fix_pushes     = 7/' "$v3_caps"
+if READER_PATH="$READER" V3="$v3_caps" V2="$V2_POLICY" MIXED="$MIXED_POLICY" MOVED="$moved_v3" \
+    node --input-type=module -e '
+import { readFileSync } from "node:fs";
+const m = await import(process.env.READER_PATH);
+const { parseToml } = await import(new URL("./lib/toml-lite.mjs", "file://" + process.env.READER_PATH).href);
+const load = (p) => parseToml(readFileSync(p, "utf8"));
+const fails = [];
+const check = (cond, msg) => { if (!cond) fails.push(msg); };
+const v2 = m.resolveStagePolicy(load(process.env.V2));
+check(v2.rounds && v2.policy_schema_version !== 3, "a v2 policy resolves for a stage");
+check(m.stageRounds(v2).remediation === v2.rounds.remediation, "stageRounds keeps the v2 remediation cap");
+try { m.resolveStagePolicy(load(process.env.V3)); fails.push("a v3 policy was handed to a stage"); }
+catch (e) {
+  check(e instanceof m.PolicyIndeterminate, "a v3 policy stops as PolicyIndeterminate, got " + e.constructor.name + ": " + e.message);
+  check(/accepted/.test(e.message) && /#2263/.test(e.message) && !/#2268/.test(e.message), "the indeterminate message names the open issues only: " + e.message);
+}
+for (const [label, file, needle] of [["v2 mixed", process.env.MIXED, "detected shape: mixed"], ["v3 moved key", process.env.MOVED, "renamed fix_pushes"]]) {
+  try { m.resolveStagePolicy(load(file)); fails.push(label + " was accepted"); }
+  catch (e) {
+    check(e instanceof m.PolicyError && !(e instanceof m.PolicyIndeterminate), label + " is refused, not indeterminate");
+    check(e.message.includes(needle), label + " carries the reader message: " + e.message);
+  }
+}
+const v3 = m.resolvePolicy(load(process.env.V3), { acceptSchemaV3: true });
+const caps = m.stageRounds(v3);
+check(caps.remediation === 7 && caps.remediation === v3.run.rounds.fix_pushes.value, "fix_pushes reaches the gates as remediation, got " + JSON.stringify(caps));
+check(caps.integration === v3.run.rounds.integration.value && caps.integration_exempt === caps.integration, "integration and its derived exempt cap carry over");
+check(!("fix_pushes" in caps), "no stage-facing cap is named fix_pushes");
+let stopped = false;
+try { m.requireStageResolution(v3); } catch (e) { stopped = e instanceof m.PolicyIndeterminate; }
+check(stopped, "requireStageResolution stops a v3 projection");
+if (fails.length) { console.error(fails.join("\n")); process.exit(1); }
+' 2>"$TMPROOT/stage-entry.err"; then
+    ok "resolveStagePolicy accepts v2, stops v3 as indeterminate, refuses mixed; fix_pushes reaches the gates as remediation"
+else
+    bad "the stage entry point: $(cat "$TMPROOT/stage-entry.err")"
+fi
+
+echo
+echo "== no skill decodes a policy table by hand (harmon-devkit#2268) =="
+# The reader (devflow-policy.mjs) is the one place a .devflow.toml table is
+# read. Every other skill asset hands a parsed document to it unread, reaches
+# round caps through stageRounds, and never names a v3-only key. A file listed
+# here parses the policy only to pass it to the reader at once; each entry says
+# where. tier-inputs.mjs is the one known hand decoder: its policySummary reads
+# the [rigor.*]/[strategy.*]/[run.*] names for label checking, and moving it
+# into the reader belongs to harmon-devkit#2263, which owns that file.
+PARSE_ALLOWED="dev-flow-support/assets/devflow-policy.mjs
+dev-flow-support/assets/lib/toml-lite.mjs
+dev-flow-support/assets/dev-flow-exit.mjs
+orchestrate/assets/dispatch-preflight.mjs
+dev-flow-support/assets/tier-inputs.mjs"
+skill_assets="$(find "$repo/ai/skills" -path '*/assets/*' -type f \( -name '*.mjs' -o -name '*.js' -o -name '*.sh' \) ! -name 'test-*' | sort)"
+hand_parsers=""
+v3_vocabulary=""
+direct_resolve=""
+for abs in $skill_assets; do
+    # <category>/<skill>/assets/... -> <skill>/assets/...
+    f="${abs#"$repo/ai/skills/"}"
+    f="${f#*/}"
+    [ "$f" = dev-flow-support/assets/devflow-policy.mjs ] && continue
+    if grep -q 'parseToml(' "$abs"; then
+        case "
+$PARSE_ALLOWED
+" in
+        *"
+$f
+"*) ;;
+        *) hand_parsers="$hand_parsers $f" ;;
+        esac
+    fi
+    if grep -Eq 'fix_pushes|acceptSchemaV3' "$abs"; then
+        v3_vocabulary="$v3_vocabulary $f"
+    fi
+    if grep -Eq '(^|[^.A-Za-z_])resolvePolicy\(' "$abs"; then
+        direct_resolve="$direct_resolve $f"
+    fi
+done
+[ -n "$skill_assets" ] || bad "the hand-decoding scan found no skill assets at all"
+if [ -z "$hand_parsers" ]; then ok "no skill asset outside the reader parses the policy except to hand it over"; else bad "skill assets parse the policy themselves:$hand_parsers"; fi
+if [ -z "$v3_vocabulary" ]; then ok "no skill asset outside the reader names a v3 key or the v3 opt-in"; else bad "skill assets name v3 policy vocabulary:$v3_vocabulary"; fi
+if [ -z "$direct_resolve" ]; then ok "no skill asset calls resolvePolicy directly; stages use resolveStagePolicy"; else bad "skill assets call resolvePolicy directly:$direct_resolve"; fi
+for f in dev-flow-support/assets/dev-flow-exit.mjs review/assets/record-pass.sh orchestrate/assets/dispatch-preflight.mjs integrate/assets/drive-handoff.mjs; do
+    if grep -Eq 'resolveStagePolicy|stageRounds' "$repo/ai/skills/universal/$f"; then
+        ok "$f reaches the policy through the stage entry"
+    else
+        bad "$f does not reach the policy through resolveStagePolicy or stageRounds"
+    fi
+done
+if grep -Eq 'policy\??\.rounds' "$repo/ai/skills/universal/integrate/assets/drive-handoff.mjs"; then
+    bad "drive-handoff.mjs reads policy.rounds itself instead of stageRounds"
+else
+    ok "drive-handoff.mjs reads no round cap by hand"
+fi
 
 echo
 echo "consumer-pin-audit tests: $pass passed, $fail failed"

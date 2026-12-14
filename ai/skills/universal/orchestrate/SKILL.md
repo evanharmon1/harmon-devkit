@@ -58,14 +58,21 @@ category as a unit rather than resolving a runtime path some other way.
 
 Resolve and announce policy with `dev-flow-support/assets/devflow-policy.mjs`; record resolved
 rigor, rounds, breadth, roles, strategy, and disclosures in the run. That
-reader operates under `schema_version = 2` and under nothing else: a legacy,
-v1, mixed, or unknown `.devflow.toml` is refused with one actionable message
+reader operates under `schema_version = 2`. A `schema_version = 3` policy is
+accepted and stops as indeterminate at the stage entry point
+(`resolveStagePolicy`, which `assets/dispatch-preflight.mjs` uses), naming the
+v3 semantics not resolved yet (harmon-devkit#2268): report it as a blocker and
+start no run. A legacy, v1, mixed, or unknown `.devflow.toml` is refused with
+one actionable message
 (`copier update` against the harmon-init release shipping the version-2
 template, and hold `.skills-sync.yaml` at the last pre-v2 skills release until
 it has migrated). Report that message as a blocker and start no run; never
 hand-decode an older shape, invent caps, or advance the pin to get past it
 (harmon-devkit#604). `assets/consumer-pin-audit.sh` is the standing check
-that a repository's vendored-skill pin and its policy shape agree. Runtime
+that a repository's vendored-skill pin and its policy shape agree: each
+vendored `policy-contract.json` lists the versions its skill reads, and the
+policy must declare one every vendored skill lists, so a v3 policy under a
+pre-v3 pin is a mismatch. Runtime
 isolation is optional; its absence alone is not a dispatch blocker. Every role
 still stays within its declared scope. Use one worktree and branch per lane,
 record ownership, scope, dependencies, and the complete file overlap.

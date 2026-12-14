@@ -26,14 +26,16 @@
 // stage skills branch on them, so treat them as the contract):
 //
 //   detect --policy <file>
-//     0  the policy is schema_version 2
+//     0  the policy is schema_version 2 or 3 (shape `v2` or `v3`; a v3 file
+//        carrying an older-shape marker is `mixed`). Detection reads shape
+//        markers only; `resolve` decides whether the tables are valid.
 //     1  it is not — a legacy, v1, mixed, or unknown shape. With --json the
 //        `migration` field carries the one actionable refusal message
 //        (`copier update`, the release to run it against, and the pin
 //        guidance). `policy_schema_version` reports whatever version the
 //        POLICY declares, which is null only when it declares no positive
 //        integer `schema_version` at all — a shape this reader cannot
-//        operate under (say version 3) is still reported as that version,
+//        operate under (say version 4) is still reported as that version,
 //        so a caller can tell "no version" from "a version I refuse".
 //        Without --json the same message goes to stderr.
 //     2  usage error, or the file could not be read or parsed as TOML
@@ -55,7 +57,8 @@
 //        its output is the `orchestration` and `run` scopes, every value a
 //        { value, source } pair, and v3 registry cross-validation, tier
 //        offsets, breadth and gates are not resolved yet (see resolveV3).
-//        `detect` is unchanged: a v3 file still detects as `unknown`.
+//        A stage entry point (resolveStagePolicy) stops on that as
+//        indeterminate rather than refusing the file (harmon-devkit#2268).
 //
 //   The tier inputs (--rigor-source, --tier-overrides, --tier-labels, --risk,
 //   --complexity, --stored-tier, --pinned-tier, --pin-marker-trusted,
@@ -332,7 +335,7 @@ export function resolveAbsentPolicy({
 /**
  * Detect which `.devflow.toml` shape a parsed document is, from controlling
  * markers only (never [tier.*], which can occur in either older shape).
- * Returns { shape: "v2"|"v1"|"legacy"|"mixed"|"unknown", markers: string[] }.
+ * Returns { shape: "v3"|"v2"|"v1"|"legacy"|"mixed"|"unknown", markers: string[] }.
  */
 export function detectShape(doc) {
   const hasV2 = doc.schema_version === 2;
@@ -404,6 +407,15 @@ export function detectShape(doc) {
     return { shape: "mixed", markers: ["schema_version = 2", ...v1Markers, ...legacyMarkers] };
   }
   if (hasV2) return { shape: "v2", markers: ["schema_version = 2"] };
+  // Schema v3 under the same rule (harmon-devkit#2268): a stray older marker
+  // makes it mixed. Whether its tables are valid v3 is resolveV3's question,
+  // not a shape marker's — a v2 key moved in v3 is refused there by name.
+  if (doc.schema_version === V3_POLICY_SCHEMA_VERSION) {
+    if (hasV1ExclusiveMarker || legacyMarkers.length > 0) {
+      return { shape: "mixed", markers: ["schema_version = 3", ...v1Markers, ...legacyMarkers] };
+    }
+    return { shape: "v3", markers: ["schema_version = 3"] };
+  }
   if (hasV1 && hasLegacy) return { shape: "mixed", markers: [...v1Markers, ...legacyMarkers] };
   if (hasV1) return { shape: "v1", markers: v1Markers };
   if (hasLegacy) return { shape: "legacy", markers: legacyMarkers };
@@ -1780,14 +1792,15 @@ export function resolveV2(doc, opts = {}) {
 //
 // Deliberately partial. Breadth, gates and the checker tier keys are reported
 // exactly as the file has them: Risk-derived rigor (#2262), tier offsets
-// (#2263), breadth (#2264) and gates (#2265) give them meaning, and no stage
-// consumes a v3 resolution until #2268. So a v3 resolution always carries an
-// `indeterminate` entry, and the CLI exits 3 for it, never 0.
+// (#2263), breadth (#2264) and gates (#2265) give them meaning. So a v3
+// resolution always carries an `indeterminate` entry, and the CLI exits 3 for
+// it, never 0.
 //
-// `detectShape` and the `detect` command are unchanged: a v3 file still
-// detects as `unknown`, declaring version 3, which is what the consumer-pin
-// audit and every vendored skill's policy-contract.json (version 2) expect
-// until #2268 moves them together.
+// A stage accepts a v3 policy (harmon-devkit#2268): `detect` reports it as
+// shape `v3`, every vendored policy-contract.json lists version 3 beside 2,
+// and a stage entry point resolves through resolveStagePolicy, which stops a
+// v3 resolution as indeterminate — naming the entries above — rather than
+// refusing it as an older shape or handing a stage values it cannot read yet.
 export const V3_POLICY_SCHEMA_VERSION = 3;
 export const V3_SOURCES = Object.freeze(["operator", "profile", "label", "derived", "default"]);
 // The top-level keys .devflow.schema.json's policy_v3 allows.
@@ -1817,7 +1830,7 @@ const V3_MOVED_KEYS = {
 const V3_TIER_INPUT_OPTIONS = { tierOverrides: "--tier-overrides", tierLabels: "--tier-labels", issueTier: "--risk/--complexity/--stored-tier", pinnedTier: "--pinned-tier" };
 const V3_INDETERMINATE =
   "indeterminate: schema v3 is resolved for its orchestration and run scopes only — registry cross-validation, " +
-  "tier offsets, breadth and gate semantics are not resolved yet (harmon-devkit#2263, #2264, #2265, #2268)";
+  "tier offsets, breadth and gate semantics are not resolved yet (harmon-devkit#2263, #2264, #2265)";
 
 export function isV3Policy(doc) {
   return doc !== null && typeof doc === "object" && doc.schema_version === V3_POLICY_SCHEMA_VERSION;
@@ -2905,10 +2918,63 @@ function validateBranchPolicy(doc, opts) {
 // A v3 resolution is a different shape from the v2 projection every stage
 // entry point reads (dev-flow-exit.mjs, record-pass.sh, dispatch-preflight.mjs
 // …), so a library caller receives one only by asking with
-// `acceptSchemaV3: true`; the CLI asks. Any other caller keeps the v2 reader's
-// refusal of a v3 file, byte for byte, until #2268 moves them.
+// `acceptSchemaV3: true`; the CLI and resolveStagePolicy ask. Any other caller
+// keeps the v2 reader's refusal of a v3 file, byte for byte.
 function acceptsV3(doc, opts) {
   return isV3Policy(doc) && opts.acceptSchemaV3 === true;
+}
+
+// ---------------------------------------------------------------------------
+// Stage entry (harmon-devkit#2268)
+// ---------------------------------------------------------------------------
+
+// A schema v3 policy a stage has accepted but cannot operate under yet. A
+// PolicyError, so a caller that only knows refusal still fails closed; a
+// caller with an indeterminate outcome checks for this first.
+export class PolicyIndeterminate extends PolicyError {}
+
+// The one place a stage turns a resolution into the round caps it reads, in
+// the names the stage gates expect: v3's [rounds.*].fix_pushes is the gates'
+// `remediation` cap (readiness-gate.sh --remediation-cap), and
+// integration_exempt is derived equal to integration exactly as resolveRounds
+// derives it for v2. No stage reads `fix_pushes` or a v3 `run` block itself.
+export function stageRounds(resolution) {
+  if (resolution?.policy_schema_version === V3_POLICY_SCHEMA_VERSION) {
+    const rounds = resolution.run?.rounds ?? {};
+    const value = (key) => rounds[key]?.value;
+    return {
+      challenge: value("challenge"),
+      review: value("review"),
+      integration: value("integration"),
+      integration_exempt: value("integration"),
+      remediation: value("fix_pushes"),
+      min_rounds: value("min_rounds"),
+      wall_clock_min: value("wall_clock_min"),
+    };
+  }
+  const rounds = resolution?.rounds ?? {};
+  return Object.fromEntries(["challenge", "review", "integration", "integration_exempt", "remediation", "min_rounds", "wall_clock_min"]
+    .map((key) => [key, rounds[key]]));
+}
+
+// A resolution a stage may operate under, or PolicyIndeterminate. A v3
+// resolution is accepted here but never operated: its finders, breadth, gates
+// and tiers are not resolved yet (V3_INDETERMINATE), and a stage reading the
+// v2 fields of a v3 object would fail open — no `stages.integration.finders`
+// reads as "no Codex review required".
+export function requireStageResolution(resolution) {
+  if (resolution?.policy_schema_version !== V3_POLICY_SCHEMA_VERSION) return resolution;
+  const entries = Array.isArray(resolution.indeterminate) && resolution.indeterminate.length > 0
+    ? resolution.indeterminate
+    : ["indeterminate: no stage reads a schema v3 resolution yet"];
+  throw new PolicyIndeterminate(`schema v3 policy accepted, but the stage cannot operate under it yet — ${entries.join("; ")}`);
+}
+
+// The stage entry point: resolvePolicy that accepts v3 and stops it as
+// indeterminate. An older or mixed shape is refused with the reader's own
+// message, exactly as resolvePolicy refuses it.
+export function resolveStagePolicy(doc, opts = {}) {
+  return requireStageResolution(resolvePolicy(doc, { ...opts, acceptSchemaV3: true }));
 }
 
 // The options a candidate that does not govern is validated with. Operator
@@ -2925,7 +2991,7 @@ function candidateOptions(doc, governingDoc, opts) {
 }
 
 function resolveMergeBase(opts) {
-  // Checked first: detectShape reports a v3 file as `unknown`.
+  // Checked first: an opted-in caller resolves a v3 merge base under v3.
   if (acceptsV3(opts.mergeBaseDoc, opts)) {
     return { ...resolveV3(opts.mergeBaseDoc, opts), source: "merge-base" };
   }
@@ -3322,14 +3388,15 @@ function cliDetect(args) {
     return 2;
   }
   const detection = detectShape(doc);
-  const isV2 = detection.shape === "v2";
+  // A shape a stage accepts: v2, or v3 (harmon-devkit#2268).
+  const accepted = detection.shape === "v2" || detection.shape === "v3";
   // The refusal message rides the detection result rather than being
   // rebuilt by each caller: `detect` is the shape oracle every non-Node
   // consumer (orchestrate/assets/consumer-pin-audit.sh, a vendored skill's shell
   // recipe) reaches for, and a caller that has to compose its own migration
   // wording is a second place for the release name and the pin guidance to
   // drift from this file's own (harmon-devkit#604).
-  const migration = isV2
+  const migration = accepted
     ? null
     : shapeRefusalMessage(detection, { forOperating: true, declaredVersion: declaredSchemaVersion(doc) });
   // `policy_schema_version` describes THIS POLICY, not the reader: null only
@@ -3341,21 +3408,21 @@ function cliDetect(args) {
   // confirmed.
   //
   // A version this reader cannot OPERATE under is still a version it can
-  // REPORT. Challenge round 3, confirmed: `schema_version = 3` detects as
-  // `unknown` and reported null, so the pin audit read a policy that had
-  // migrated past v2 as having no version at all and called pre-v2 skills
-  // over it compatible — defeating the equality comparison outright. Refusal
-  // is unaffected: `detect` still exits non-zero and `requireOperatingV2`
-  // still admits only 2.
-  const policySchemaVersion = isV2 ? POLICY_SCHEMA_VERSION : declaredSchemaVersion(doc);
+  // REPORT. Challenge round 3, confirmed: a version past the reader's then
+  // supported one detected as `unknown` and reported null, so the pin audit
+  // read a policy that had migrated ahead as having no version at all and
+  // called pre-v2 skills over it compatible — defeating the equality
+  // comparison outright. Refusal is unaffected: `detect` still exits non-zero
+  // for any version it does not accept (now above 3).
+  const policySchemaVersion = detection.shape === "v2" ? POLICY_SCHEMA_VERSION : declaredSchemaVersion(doc);
   if (args.json) {
     console.log(JSON.stringify({ ...detection, policy_schema_version: policySchemaVersion, migration }));
   } else {
     console.log(`shape: ${detection.shape}`);
     console.log(`markers: ${detection.markers.join(", ") || "none"}`);
   }
-  if (!isV2) console.error(`devflow-policy: ${migration}`);
-  return isV2 ? 0 : 1;
+  if (!accepted) console.error(`devflow-policy: ${migration}`);
+  return accepted ? 0 : 1;
 }
 
 // readBranchPolicy PATH — the one rule for a --policy file: its parsed
