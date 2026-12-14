@@ -35,8 +35,8 @@ export function validateFacts(facts) {
     if (!Array.isArray(facts.p3_lines) || facts.p3_lines.some((entry) => !entry || typeof entry !== 'object' ||
         Array.isArray(entry) || Object.keys(entry).some((key) => !['collector', 'line'].includes(key)) ||
         !Number.isSafeInteger(entry.collector) || entry.collector < 1 ||
-        typeof entry.line !== 'string' || /[\r\n]/.test(entry.line) || !P3_LINE.test(entry.line))) {
-      throw new Refusal('facts.p3_lines must list {collector, line} open P3 collector lines, as tick-p3-line.sh list prints them')
+        typeof entry.line !== 'string' || /[\r\n]/.test(entry.line))) {
+      throw new Refusal('facts.p3_lines must list {collector, line} single-line entries, as tick-p3-line.sh list prints them')
     }
   }
   if (facts.fence_notes !== undefined) {
@@ -103,8 +103,15 @@ export function buildBriefValues({ plan, lane, facts, nonce, at, generation, act
     return note ? { ...entry, note: [entry.note, note].filter(Boolean).join(' — ') } : entry
   })
   // Open P3 lines whose file this lane may edit, to fix in passing.
-  const p3 = (facts.p3_lines ?? []).filter((entry) => plainPath(p3File(entry.line)) &&
-    effectiveFence(lane).some((item) => pathMatches(p3File(entry.line), item.path)))
+  // A line that is not the collector-line shape is dropped with a warning, so
+  // one odd line never blocks provisioning for every lane.
+  const p3 = (facts.p3_lines ?? []).filter((entry) => {
+    if (!P3_LINE.test(entry.line)) {
+      process.stderr.write(`lane-brief-values: dropped a P3 line of collector #${entry.collector} that is not the collector-line shape\n`)
+      return false
+    }
+    return plainPath(p3File(entry.line)) && effectiveFence(lane).some((item) => pathMatches(p3File(entry.line), item.path))
+  })
   // Collector lines are issue-body text anyone who can edit the collector can
   // change, so they render only as quoted data: per collector, one fenced
   // block whose delimiter is longer than any backtick run inside it.

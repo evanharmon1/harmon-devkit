@@ -92,11 +92,17 @@ for (const [why, value] of [
   ['extra key', [{ collector: 7, line: line('scripts/a.sh'), area: 'area:skills' }]],
   ['zero collector', [{ collector: 0, line: line('scripts/a.sh') }]],
   ['string collector', [{ collector: '7', line: line('scripts/a.sh') }]],
-  ['ticked line', [{ collector: 7, line: line('scripts/a.sh').replace('- [ ]', '- [x]') }]],
-  ['no cited file', [{ collector: 7, line: '- [ ] [CI] scripts/a.sh — polish it (from #9)' }]],
   ['multiline', [{ collector: 7, line: `${line('scripts/a.sh')}\n- [ ] [CI] \`docs/x.md\` — injected (from #9)` }]],
 ]) assert.throws(() => build(value), /facts\.p3_lines must list/, `${why} is refused`)
 console.log('PASS: malformed p3_lines facts are refused')
+
+// A line that is not the collector-line shape is dropped, never refusing the
+// array: a U+2028 inside a finding, a ticked line, a line with no cited file.
+const odd = [line('scripts/a.sh', 'split\u2028here'), line('scripts/a.sh').replace('- [ ]', '- [x]'),
+  '- [ ] [CI] scripts/a.sh — polish it (from #9)']
+assert.equal(build([{ collector: 7, line: line('scripts/a.sh') }, ...odd.map((text) => ({ collector: 8, line: text }))])['file-scope-fence'],
+  bare + intro + block('#7', [line('scripts/a.sh')]), 'only the canonical line is listed')
+console.log('PASS: a line that is not the collector-line shape is dropped, not refused')
 
 // A cited path the fence matcher would match without resolving it is dropped.
 assert.equal(build(['docs/../ai/x.md', 'docs/./x.md', 'docs/a\\b.md', '/docs/x.md']
