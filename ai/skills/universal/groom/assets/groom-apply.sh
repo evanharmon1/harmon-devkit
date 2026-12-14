@@ -87,17 +87,19 @@
 # tick-p3-line.sh prune, the collector's one line-edit path, which changes only
 # those lines behind a re-read and byte compare. In --execute mode pass 1 runs
 # that helper's own dry run against the live collector, so a row with a line
-# no longer open exactly once refuses before any row is written. A row whose
-# lines are all already gone is an idempotent no-op, reported as applied, and
-# skips the revision check below.
+# no longer open exactly once refuses before any row is written. Under
+# --execute, a row whose lines are all already gone is an idempotent no-op,
+# reported as applied, and skips the revision check below; the dry run reads
+# no collector, so it still checks the revision and can refuse such a row.
 #
 # A p3-prune row's "revision" is the commit its proposal was checked against,
 # so an approval is bound to the code the maintainer rechecked. Pass 1, in
 # dry run and --execute alike, compares each line's cited file at that commit
 # with the same file at the HEAD of the checkout apply-plan runs in (absent at
 # both is a match) and refuses the row as stale (exit 4) on any difference, on
-# a revision this checkout does not have, or on a line citing no file inside
-# the checkout. A plan may not hold both a "close" row and a "p3-prune" row
+# a revision this checkout does not have, on a line citing no file inside
+# the checkout, or on a cited path with a symlinked component at either
+# commit. A plan may not hold both a "close" row and a "p3-prune" row
 # for the same collector: pass 0 refuses it (exit 2), since the close would
 # land and the prune then refuse against the closed collector partway through.
 #
@@ -112,7 +114,8 @@
 # recheck at HEAD themselves, taking the line's values as data and never
 # running a command copied from the issue, and to approve only if the defect is
 # gone. A line
-# citing an absolute, `..` or backslash path is reported and not evaluated. A
+# citing an absolute, `..` or backslash path, or a path with a symlinked
+# component, is reported and not evaluated. A
 # line it does not name may still be stale. A Git read error stops it as
 # indeterminate. Its rows are proposals for the maintainer's report, never a
 # plan by themselves.
@@ -852,8 +855,24 @@ p3_tree_entry() {
 
 # Bind the approval to the revision the proposal was checked against: every
 # cited file must be the same at that commit and at this checkout's HEAD.
+# Returns 0 when any component of <file> is a symlink at <commit>, 1 when none
+# is, 2 on a Git read error. A link's own tree entry can stay identical while
+# its target changes, and a path under a linked directory reads absent, so a
+# symlinked citation cannot be bound to a revision.
+p3_symlinked() {
+    local top="$1" rev="$2" file="$3" prefix="" part entry parts=()
+    IFS=/ read -r -a parts <<<"$file"
+    for part in "${parts[@]+"${parts[@]}"}"; do
+        case "$part" in '' | .) continue ;; esac
+        prefix="${prefix:+$prefix/}$part"
+        entry="$(git --literal-pathspecs -C "$top" ls-tree "$rev" -- "$prefix")" || return 2
+        case "$entry" in 120000\ *) return 0 ;; '') return 1 ;; esac
+    done
+    return 1
+}
+
 validate_p3_revision() {
-    local repo="$1" row="$2" issue rev top line spec file at_rev at_head
+    local repo="$1" row="$2" issue rev top line spec file at at_rev at_head rc
     local cited_re='^- \[ \] \[CI\] `([^`]+)` — '
     issue="$(jq -r .issue <<<"$row")" rev="$(jq -r .revision <<<"$row")"
     top="$(git rev-parse --show-toplevel 2>/dev/null)" ||
@@ -870,6 +889,15 @@ validate_p3_revision() {
             die 4 "refused as stale: p3-prune of $repo#$issue names a line citing a path outside the checkout's tree: $line"
             ;;
         esac
+        for at in "$rev" HEAD; do
+            rc=0
+            p3_symlinked "$top" "$at" "$file" || rc=$?
+            case "$rc" in
+            0) die 4 "refused as stale: p3-prune of $repo#$issue cites $file, a symlinked path that cannot be bound to a revision: $line" ;;
+            1) ;;
+            *) die 2 "could not read $file at $at; the p3-prune revision check is indeterminate" ;;
+            esac
+        done
         at_rev="$(p3_tree_entry "$top" "$rev" "$file")" || exit $?
         at_head="$(p3_tree_entry "$top" HEAD "$file")" || exit $?
         [ "$at_rev" = "$at_head" ] ||
@@ -946,6 +974,17 @@ cmd_p3_propose() {
             echo "groom-apply: not evaluated (path outside the checkout's tree): $line" >&2
             continue
             ;;
+        esac
+        # A symlinked path cannot be bound to a revision (apply refuses it).
+        rc=0
+        p3_symlinked "$root" "$revision" "$file" || rc=$?
+        case "$rc" in
+        0)
+            echo "groom-apply: not evaluated (symlinked path): $line" >&2
+            continue
+            ;;
+        1) ;;
+        *) die 2 "could not read $file at HEAD $head; proposals are indeterminate" ;;
         esac
         found="$(git --literal-pathspecs -C "$root" ls-tree -z --name-only "$revision" -- "$file" | tr -d '\0')" ||
             die 2 "could not read $file at HEAD $head; proposals are indeterminate"

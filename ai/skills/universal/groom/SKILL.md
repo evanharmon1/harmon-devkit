@@ -374,7 +374,11 @@ At execute those are computed again from the live issue, so they can differ
 from the dry run if the issue changed in between; the call refuses only on a
 change during its own run, so re-run the dry run first if time has passed or
 the issue was edited — then re-run with the script's own `--execute`
-appended — only when your runner's mode is APPLY. Run these, in order:
+appended — only when your runner's mode is APPLY. On a retry after a partial
+run, first drop from the plan every row already recorded `DONE` in
+`$SCRATCH/outcomes.jsonl` (or whose lines are already gone): the dry run reads
+no live state, so it can refuse a finished `p3-prune` row as stale. Run these,
+in order:
 
 1. `task groom -- --execute groom-apply.sh apply-plan --repo "$REPO" \
    --plan-file "$SCRATCH/plan.jsonl" --log "$SCRATCH/apply.log" \

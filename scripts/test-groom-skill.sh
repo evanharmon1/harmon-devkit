@@ -3229,6 +3229,24 @@ p3_execute=1
 p3_run GROOM_EXECUTE=1 P3_DRY_GONE=1 || fail "an already-pruned stale row must be a no-op: $(cat "$tmp/p3-err")"
 grep -q '^APPLIED p3-prune' "$tmp/p3-out" || fail "an already-pruned row must be reported as applied: $(cat "$tmp/p3-out")"
 p3_execute=""
+# A symlinked path, as the final component or a parent directory, cannot be
+# bound to a revision: p3-propose skips it and apply refuses it.
+ln -s docs/b.md "$p3repo/LINK.md" && ln -s docs "$p3repo/linkdir" && p3_commit "symlinks"
+p3_rev="$(git -C "$p3repo" rev-parse HEAD)"
+for p3_link in LINK.md linkdir/b.md; do
+    p3_expect "a symlinked citation ($p3_link)" 4 "a symlinked path that cannot be bound to a revision" \
+        "$(jq -nc --arg rev "$p3_rev" --arg l "$(p3l "$p3_link" 'gone')" \
+            '{op: "p3-prune", issue: 9, revision: $rev, lines: [$l], reasons: ["r"]}')"
+done
+jq -n --arg a "$(p3l LINK.md 'gone')" --arg b "$(p3l linkdir/b.md 'gone')" \
+    '[{collector: 9, line: $a}, {collector: 9, line: $b}]' >"$tmp/p3-links.json"
+P3_LOG="$tmp/p3.log" P3_LIST="$tmp/p3-links.json" "$p3apply" p3-propose --repo "$repo" --repo-root "$p3repo" \
+    >"$tmp/p3-propose.jsonl" 2>"$tmp/p3-propose.err" || fail "p3-propose over symlinks failed: $(cat "$tmp/p3-propose.err")"
+[ ! -s "$tmp/p3-propose.jsonl" ] || fail "p3-propose must not propose a symlinked citation: $(cat "$tmp/p3-propose.jsonl")"
+for p3_link in LINK.md linkdir/b.md; do
+    grep -Fxq "groom-apply: not evaluated (symlinked path): $(p3l "$p3_link" 'gone')" "$tmp/p3-propose.err" ||
+        fail "p3-propose must report a symlinked citation ($p3_link) as not evaluated: $(cat "$tmp/p3-propose.err")"
+done
 echo "PASS: a p3-prune row is applied only against the revision its proposal was checked at"
 
 echo "All groom skill tests passed."
