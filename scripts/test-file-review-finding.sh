@@ -718,6 +718,11 @@ awk -v a="$line_a" 'index($0, "- [") != 1 || $0 == a' "$p3/seed.md" >"$p3/single
 # first item) or silently reparented onto the previous item (under line_b).
 LINE="$line_a" awk '{ print } $0 == ENVIRON["LINE"] { print "  - [ ] child step" }' "$p3/seed.md" >"$p3/nested.md"
 LINE="$line_b" awk '{ print } $0 == ENVIRON["LINE"] { print "  - [ ] child step" }' "$p3/seed.md" >"$p3/reparent.md"
+# The same child after a blank line, or after a continuation line, of line_b.
+LINE="$line_b" awk '{ print } $0 == ENVIRON["LINE"] { print ""; print "  - [ ] child step" }' \
+    "$p3/seed.md" >"$p3/blank.md"
+LINE="$line_b" awk '{ print } $0 == ENVIRON["LINE"] { print "  continued text"; print "  - [ ] child step" }' \
+    "$p3/seed.md" >"$p3/continuation.md"
 tp_run() {
     : >"$p3/calls"
     local rc=0
@@ -824,12 +829,13 @@ cp "$p3/single.md" "$p3/body.md"
 [ "$(tp_run prune --collector 7 --line "$line_a" --execute)" != 0 ] || fail 'prune emptied Acceptance criteria'
 grep -Fq "groom's close op" "$p3/err" || fail "emptying prune diagnostic lost: $(cat "$p3/err")"
 [ "$(tp_edits)" = 0 ] || fail 'an emptying prune edited the collector'
-for case in nested:"$line_a" reparent:"$line_b"; do
+for case in nested:"$line_a" reparent:"$line_b" blank:"$line_b" continuation:"$line_b"; do
     for mode in dry-run execute; do
         cp "$p3/${case%%:*}.md" "$p3/body.md"
         [ "$(tp_run prune --collector 7 --line "${case#*:}" $([ "$mode" = dry-run ] || echo --execute))" != 0 ] ||
             fail "prune (${case%%:*}, $mode) moved a nested item"
-        grep -Fq 'has nested items under it' "$p3/err" || fail "nested-item prune diagnostic lost: $(cat "$p3/err")"
+        grep -Fq 'holds an indented or non-task line' "$p3/err" ||
+            fail "nested-item prune (${case%%:*}, $mode) refused for another reason: $(cat "$p3/err")"
         [ "$(tp_edits)" = 0 ] || fail "a nested-item prune (${case%%:*}, $mode) edited the collector"
     done
 done
