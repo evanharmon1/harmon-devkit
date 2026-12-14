@@ -155,6 +155,10 @@ try_break_stale_lock() {
     return 0
 }
 
+# run-record.mjs acquirePointerLock mirrors this protocol (the claim-file link,
+# the pid|host|uid|nonce|lstart stamp, liveness and the .break guard) to hold
+# an active pointer's lock across a stage advance (harmon-devkit#2437). Change
+# both together; test-run-record.sh pins each against the other.
 acquire_lock() {
     local lock_wait_limit="${2:-600}"
     candidate_lock_file="${1}.lock"
