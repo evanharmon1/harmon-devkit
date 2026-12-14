@@ -232,6 +232,20 @@ validate_sub_issue_link() {
         die 2 "refused: sub-issue-link parent and child cannot be the same issue (#$parent)"
 }
 
+# A p3-prune row names one P3 collector and the open lines to remove from it,
+# each once and on one line; reasons, when given, pair one-to-one with lines.
+# The live collector check is tick-p3-line.sh's own dry run (groom-apply.sh).
+validate_p3_prune() {
+    local row="$1" issue
+    issue="$(jq -r '.issue // empty' <<<"$row")"
+    guard_issue_number "$issue"
+    jq -e '(.lines | type == "array" and length > 0 and length == (unique | length) and
+            all(type == "string" and startswith("- [ ] ") and (test("[\r\n]") | not))) and
+           (.reasons == null or ((.reasons | type == "array") and (.reasons | length) == (.lines | length) and
+            (.reasons | all(type == "string"))))' <<<"$row" >/dev/null 2>&1 ||
+        die 2 "refused: #$issue p3-prune needs a nonempty list of distinct one-line open lines ('- [ ] …'), and one reason per line when reasons are given"
+}
+
 validate_row() {
     local repo="$1" row="$2" execute="$3" manifest="$4"
     local op
@@ -242,6 +256,7 @@ validate_row() {
     label) validate_label "$repo" "$row" "$execute" "$manifest" ;;
     milestone-assign) validate_milestone_assign "$repo" "$row" "$execute" ;;
     sub-issue-link) validate_sub_issue_link "$repo" "$row" "$execute" ;;
+    p3-prune) validate_p3_prune "$row" ;;
     *) die 4 "refused: unknown op '$op'" ;;
     esac
 }

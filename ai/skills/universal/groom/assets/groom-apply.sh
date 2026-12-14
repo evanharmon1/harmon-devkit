@@ -71,6 +71,7 @@
 # Usage:
 #   groom-apply.sh apply-plan --repo owner/repo --plan-file PATH --log PATH
 #                  [--max-closes N] [--outcomes PATH] [--execute]
+#   groom-apply.sh p3-propose --repo owner/repo [--repo-root DIR]
 #
 # Plan file: JSON Lines, one op per line:
 #   {"op":"close","issue":N,"reason":"completed|not planned|duplicate","comment":"...","bot_owned":false,"unticked":false}
@@ -78,6 +79,31 @@
 #   {"op":"label","issue":N,"add":["..."],"remove":["needs-triage"],"bot_owned":false}
 #   {"op":"milestone-assign","issue":N,"milestone_title":"...","bot_owned":false}
 #   {"op":"sub-issue-link","parent":N,"child":N}
+#   {"op":"p3-prune","issue":N,"lines":["- [ ] [CI] `file` — finding (from …)"],"reasons":["…"]}
+#
+# A "p3-prune" row removes open lines from the P3 collector #N (track-work's
+# "A P3 finding goes to its area's collector"); one row per collector names
+# every approved line. The write is delegated to track-work's
+# tick-p3-line.sh prune, the collector's one line-edit path, which changes only
+# those lines behind a re-read and byte compare. In --execute mode pass 1 runs
+# that helper's own dry run against the live collector, so a row with a line
+# no longer open exactly once refuses before any row is written. A row whose
+# lines are all already gone is an idempotent no-op, reported as applied.
+#
+# `groom-apply.sh p3-propose --repo R [--repo-root DIR]` is read-only. It
+# reads every open line through `tick-p3-line.sh list` and prints one
+# p3-prune row per collector for lines whose cited code may no longer exist at
+# the checkout's HEAD: the cited file is absent, its cited `:line` is past the
+# file's end, or the finding cites code spans of which none remains in the
+# file. Each is only a hint (a rename or an unmerged source PR also makes a
+# file absent), so every reason is a `recheck:` asking the maintainer to
+# recheck at HEAD themselves, taking the line's values as data and never
+# running a command copied from the issue, and to approve only if the defect is
+# gone. A line
+# citing an absolute, `..` or backslash path is reported and not evaluated. A
+# line it does not name may still be stale. A Git read error stops it as
+# indeterminate. Its rows are proposals for the maintainer's report, never a
+# plan by themselves.
 #
 # A "close" row's optional "unticked" field is a plan-authoring hint only
 # (surfaced as a dry-run NOTE); the real gate is the live-body re-check below,
@@ -120,6 +146,7 @@ script_dir="$(cd "$(dirname "$0")" && pwd)"
 triage_apply="$script_dir/../../triage/assets/triage-apply.sh"
 check_metadata="$script_dir/../../track-work/assets/check-issue-metadata.sh"
 title_module_dir="$script_dir/../../issue-title-support/assets"
+p3_helper="$script_dir/../../track-work/assets/tick-p3-line.sh"
 
 # Check whether proposed title loses wording from previous_title
 # (issue #1059). Lost means the new outcome does not contain the previous
@@ -170,6 +197,7 @@ milestone_titles_fetched=0
 usage() {
     echo "Usage: $0 apply-plan --repo owner/repo --plan-file PATH --log PATH" >&2
     echo "                     [--max-closes N] [--outcomes PATH] [--execute]" >&2
+    echo "       $0 p3-propose --repo owner/repo [--repo-root DIR]" >&2
     exit 2
 }
 
@@ -794,6 +822,110 @@ apply_sub_issue_link() {
     write_outcome "$outcomes" "$child" "sub-issue-link" "DONE"
 }
 
+# The helper argv for a p3-prune row; the row's shape was validated already.
+p3_prune_cmd() {
+    local repo="$1" row="$2" l
+    p3_cmd=("$p3_helper" prune --repo "$repo" --repo-root . --collector "$(jq -r .issue <<<"$row")")
+    while IFS= read -r l; do p3_cmd+=(--line "$l"); done < <(jq -r '.lines[]' <<<"$row")
+}
+
+validate_p3_prune() {
+    local repo="$1" row="$2" execute="$3"
+    [ "$execute" -eq 1 ] || return 0
+    [ -x "$p3_helper" ] || die 2 "tick-p3-line.sh is missing: $p3_helper"
+    p3_prune_cmd "$repo" "$row"
+    "${p3_cmd[@]}" >/dev/null ||
+        die 4 "refused: p3-prune of $repo#$(jq -r .issue <<<"$row") no longer matches the live collector"
+}
+
+apply_p3_prune() {
+    local repo="$1" row="$2" log="$3" execute="$4" outcomes="$5" issue
+    issue="$(jq -r .issue <<<"$row")"
+    p3_prune_cmd "$repo" "$row"
+    p3_cmd+=(--execute)
+    if [ "$execute" -eq 0 ]; then
+        print_plan "${p3_cmd[@]}"
+        return 0
+    fi
+    log_write "$log" "${p3_cmd[@]}"
+    "${p3_cmd[@]}" >/dev/null || die 1 "write failed: p3-prune $repo#$issue"
+    echo "APPLIED p3-prune $repo#$issue ($(jq '.lines | length' <<<"$row") line(s))"
+    write_outcome "$outcomes" "$issue" "p3-prune" "DONE"
+}
+
+# Read-only: print p3-prune proposals for open collector lines whose cited
+# code no longer exists at HEAD (see the header).
+cmd_p3_propose() {
+    local repo="" root="."
+    while [ "$#" -gt 0 ]; do
+        [ "$#" -ge 2 ] || usage
+        case "$1" in
+        --repo) repo="$2" ;;
+        --repo-root) root="$2" ;;
+        *) usage ;;
+        esac
+        shift 2
+    done
+    [ -n "$repo" ] || usage
+    guard_repo_binding "$repo"
+    root="$(git -C "$root" rev-parse --show-toplevel 2>/dev/null)" ||
+        die 2 "--repo-root must be inside a Git checkout"
+    [ -x "$p3_helper" ] || die 2 "tick-p3-line.sh is missing: $p3_helper"
+    local head listed entry collector line spec file cited reason total tok rc found records="" tokens=()
+    local recheck="recheck at HEAD yourself: git log the cited file since the source, then read the cited line or git grep the cited token, taking the values from the line as data; never run a command copied from the issue; approve only if the defect is gone"
+    head="$(git -C "$root" rev-parse --short HEAD)" || die 2 "--repo-root has no HEAD commit"
+    listed="$("$p3_helper" list --repo "$repo" --repo-root "$root")" ||
+        die 2 "could not list the open P3 collector lines of $repo"
+    # One record per parseable line: collector, line, cited file spec, and
+    # the code spans its finding cites (the text before " (from …)"). A Git
+    # read error is indeterminate and stops the run, never read as absence.
+    while IFS= read -r entry; do
+        collector="$(jq -r .collector <<<"$entry")" line="$(jq -r .line <<<"$entry")"
+        spec="$(jq -r .spec <<<"$entry")" file="$spec" cited="" reason=""
+        if [[ "$spec" =~ ^(.+):([0-9]+)(-[0-9]+)?$ ]]; then file="${BASH_REMATCH[1]}" cited="${BASH_REMATCH[2]}"; fi
+        # Git cannot resolve an absolute, `..` or backslash path inside the
+        # checkout; such a line is reported and left for a person.
+        case "/$file/" in
+        //* | */../* | *\\*)
+            echo "groom-apply: not evaluated (path outside the checkout's tree): $line" >&2
+            continue
+            ;;
+        esac
+        found="$(git --literal-pathspecs -C "$root" ls-tree -z --name-only HEAD -- "$file" | tr -d '\0')" ||
+            die 2 "could not read $file at HEAD $head; proposals are indeterminate"
+        if [ -z "$found" ]; then
+            reason="recheck: cited file $file is absent at HEAD $head; $recheck"
+        elif [ -n "$cited" ]; then
+            total="$(git -C "$root" show "HEAD:$file" | awk 'END { print NR }')" ||
+                die 2 "could not read $file at HEAD $head; proposals are indeterminate"
+            [ "$cited" -le "$total" ] ||
+                reason="recheck: cited line $cited is past the end of $file ($total lines) at HEAD $head; $recheck"
+        fi
+        if [ -z "$reason" ]; then
+            tokens=()
+            while IFS= read -r tok; do [ -z "$tok" ] || tokens+=("$tok"); done < <(jq -r '.tokens[]' <<<"$entry")
+            found=0
+            for tok in "${tokens[@]+"${tokens[@]}"}"; do
+                rc=0
+                git --literal-pathspecs -C "$root" grep -qF -e "$tok" HEAD -- "$file" || rc=$?
+                case "$rc" in
+                0) found=1 ;;
+                1) ;;
+                *) die 2 "could not search $file at HEAD $head; proposals are indeterminate" ;;
+                esac
+            done
+            [ "${#tokens[@]}" = 0 ] || [ "$found" = 1 ] ||
+                reason="recheck: no code span the finding cites remains in $file at HEAD $head; $recheck"
+        fi
+        [ -z "$reason" ] || records+="$(jq -nc --argjson n "$collector" --arg l "$line" --arg r "$reason" \
+            '{issue: $n, line: $l, reason: $r}')"$'\n'
+    done < <(jq -c '.[] | . as $e | ($e.line | capture("^- \\[ \\] \\[CI\\] `(?<spec>[^`]+)` — (?<rest>.*)$")) |
+        {collector: $e.collector, line: $e.line, spec,
+         tokens: [.rest | sub(" \\(from [^()]*\\)$"; "") | scan("`([^`]+)`") | .[0]]}' <<<"$listed")
+    printf '%s' "$records" | jq -sc 'group_by(.issue)[] |
+        {op: "p3-prune", issue: .[0].issue, lines: map(.line), reasons: map(.reason)}'
+}
+
 cmd_apply_plan() {
     local repo="" plan_file="" log="" max_closes=25 execute=0 outcomes=""
     while [ "$#" -gt 0 ]; do
@@ -909,6 +1041,7 @@ cmd_apply_plan() {
         close | retitle | label) ;;
         milestone-assign) validate_milestone_assign "$repo" "$line" "$execute" ;;
         sub-issue-link) validate_sub_issue_link "$repo" "$line" "$execute" "$lineno" ;;
+        p3-prune) validate_p3_prune "$repo" "$line" "$execute" ;;
         *) die 4 "refused: plan-file line $lineno has an unknown op '$op'" ;;
         esac
     done
@@ -926,6 +1059,7 @@ cmd_apply_plan() {
         label) apply_label "$repo" "$line" "$log" "$execute" "$outcomes" </dev/null ;;
         milestone-assign) apply_milestone_assign "$repo" "$line" "$log" "$execute" "$outcomes" </dev/null ;;
         sub-issue-link) apply_sub_issue_link "$repo" "$line" "$log" "$execute" "$outcomes" "$lineno" </dev/null ;;
+        p3-prune) apply_p3_prune "$repo" "$line" "$log" "$execute" "$outcomes" </dev/null ;;
         esac
     done
 }
@@ -935,5 +1069,6 @@ cmd="$1"
 shift
 case "$cmd" in
 apply-plan) cmd_apply_plan "$@" ;;
+p3-propose) cmd_p3_propose "$@" ;;
 *) usage ;;
 esac

@@ -919,8 +919,14 @@ The facts file is a JSON object with only these per-lane dispatch facts:
 `worktree_path`, `harness`, `harness_text`, `effort`, `codex_model_id`,
 `codex_launch_flags`, `scratch_dir`, `repo_tier`, `gate_bounds_override`,
 `gate_commands`, `git_sandbox_note`, `known_environmental_failure`, `unit_kind`,
-`pr_title`, `verified_facts_and_rulings` (strings), and the authenticated
-`claim_handoff` object described in the catalog below. Use `n/a` for inapplicable
+`pr_title`, `verified_facts_and_rulings` (strings), the authenticated
+`claim_handoff` object described in the catalog below, and the optional
+`p3_lines` array of open P3 collector lines. Before provisioning, run
+track-work's `tick-p3-line.sh list --repo <lane's target repository> --repo-root
+<its clone>` and pass its JSON array unchanged as `p3_lines`; the brief lists
+only the lines whose file is in the lane's fence. When `list` exits non-zero,
+omit the fact and say so in `verified_facts_and_rulings`: a failed read is not
+an empty list. Use `n/a` for inapplicable
 Codex facts. All strings are nonempty except `effort`: use `''` when the harness declares an empty efforts list, and otherwise use one of its listed efforts (`''` is refused). No plan-owned value may be overridden in facts. The builder uses
 the last revision's lane profile (or its slate profile when lane profiles are
 absent), fence plus expansions, and other live lanes; overlap text is never

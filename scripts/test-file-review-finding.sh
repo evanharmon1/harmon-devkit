@@ -635,4 +635,209 @@ nonrepo="$(mktemp -d)"
 rmdir "$nonrepo"
 grep -Fq -- '--repo-root must be inside a Git checkout' "$tmp/err" || fail 'non-checkout diagnostic lost'
 [ ! -s "$tmp/calls" ] || fail 'non-checkout reached a dependency'
+
+# tick-p3-line.sh: list, tick and prune collector lines, with its own gh stub.
+p3="$tmp/p3"
+mkdir -p "$p3/bin"
+cp ai/skills/universal/track-work/assets/tick-p3-line.sh "$tmp/skills/track-work/assets/"
+tick="$tmp/skills/track-work/assets/tick-p3-line.sh"
+git init -q "$p3/repo"
+git -C "$p3/repo" remote add origin https://github.com/owner/repo.git
+git -C "$p3/repo" checkout -q -b feat/p3
+cat >"$p3/bin/gh" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'gh %s\n' "$*" >>"$TP_CALLS"
+crlf() { while IFS= read -r l || [ -n "$l" ]; do printf '%s\r\n' "$l"; done <"$1"; }
+view() {
+    crlf "$TP_BODY" >"$TP_BODY.crlf"
+    jq -n --rawfile b "$TP_BODY.crlf" --arg t "$TP_TITLE" \
+        '{number: 7, state: "OPEN", title: $t, labels: [{name: "umbrella"}, {name: "area:skills"}], body: $b}'
+}
+case "$1 $2" in
+'issue list')
+    view | jq -s --rawfile b "$TP_OTHER" '. + [
+      {number: 8, state: "OPEN", title: "(P3): Polish open findings in docs",
+       labels: [{name: "umbrella"}, {name: "area:docs"}], body: $b},
+      {number: 9, state: "OPEN", title: "(epic): Not a collector", labels: [{name: "umbrella"}], body: $b}]'
+    ;;
+'issue view')
+    # race edits the collector once, between the first read and the pre-edit
+    # re-read; churn edits it before every later read.
+    n="$(grep -c '^gh issue view' "$TP_CALLS")"
+    if { [ "$TP_SCENARIO" = race ] && [ "$n" = 2 ]; } || { [ "$TP_SCENARIO" = churn ] && [ "$n" -ge 2 ]; }; then
+        RACE="- [ ] [CI] \`docs/race$n.md\` — raced (from #30)" awk '
+          { print } index($0, "- [x] [CI] `docs/c.md`") == 1 { print ENVIRON["RACE"] }
+        ' "$TP_BODY" >"$TP_BODY.race"
+        mv "$TP_BODY.race" "$TP_BODY"
+    fi
+    view
+    ;;
+'issue edit') [ "$TP_SCENARIO" = edit-lost ] || cp "${@: -1}" "$TP_BODY" ;;
+'pr view')
+    jq -n --arg s "$TP_PR_STATE" --arg h "$TP_PR_HEAD" --arg c "$TP_PR_CROSS" --arg f "$TP_PR_FILES" \
+        '{state: $s, headRefName: $h, isCrossRepository: ($c == "true"), files: ($f | split(" ") | map({path: .}))}'
+    ;;
+*) exit 9 ;;
+esac
+STUB
+chmod +x "$p3/bin/gh" "$tick"
+line_a='- [ ] [CI] `scripts/a.sh:3` — first (from https://github.com/owner/repo/pull/10)'
+line_b='- [ ] [CI] `docs/b.md` — second (from https://github.com/owner/repo/pull/11)'
+# A literal backslash must match as itself, never as an escape.
+line_bs='- [ ] [CI] `docs/c.md` — match `\d+` not `\n` (from https://github.com/owner/repo/pull/12)'
+cat >"$p3/seed.md" <<BODY
+## Problem
+
+Open P3 review findings, for example:
+
+\`\`\`markdown
+- [ ] [CI] \`fake.sh\` — fenced example (from #1)
+\`\`\`
+
+## Acceptance criteria
+
+$line_a
+$line_b
+$line_bs
+- [ ] [HUMAN] Confirm the wording by hand
+- [x] [CI] \`docs/c.md\` — done (from #12)
+
+## Verify
+
+Recheck each line.
+
+## Provenance
+
+Collector scope: area:skills
+Priority (AI): p3
+BODY
+sed '/^Collector scope:/d' "$p3/seed.md" >"$p3/other.md"
+awk -v a="$line_a" 'index($0, "- [") != 1 || $0 == a' "$p3/seed.md" >"$p3/single.md"
+# A nested item under the pruned line would be orphaned (under line_a, the
+# first item) or silently reparented onto the previous item (under line_b).
+LINE="$line_a" awk '{ print } $0 == ENVIRON["LINE"] { print "  - [ ] child step" }' "$p3/seed.md" >"$p3/nested.md"
+LINE="$line_b" awk '{ print } $0 == ENVIRON["LINE"] { print "  - [ ] child step" }' "$p3/seed.md" >"$p3/reparent.md"
+# The same child after a blank line, or after a continuation line, of line_b.
+LINE="$line_b" awk '{ print } $0 == ENVIRON["LINE"] { print ""; print "  - [ ] child step" }' \
+    "$p3/seed.md" >"$p3/blank.md"
+LINE="$line_b" awk '{ print } $0 == ENVIRON["LINE"] { print "  continued text"; print "  - [ ] child step" }' \
+    "$p3/seed.md" >"$p3/continuation.md"
+tp_run() {
+    : >"$p3/calls"
+    local rc=0
+    env -u GH_HOST -u GROOM_EXECUTE PATH="$p3/bin:$PATH" TP_CALLS="$p3/calls" TP_BODY="$p3/body.md" \
+        TP_OTHER="$p3/other.md" TP_TITLE="$tp_title" TP_SCENARIO="$tp_scenario" TP_PR_STATE="$tp_pr_state" \
+        TP_PR_HEAD="$tp_pr_head" TP_PR_CROSS="$tp_pr_cross" TP_PR_FILES="$tp_pr_files" ${tp_host:+"GH_HOST=$tp_host"} \
+        ${tp_groom:+GROOM_EXECUTE=1} "$tick" "$@" --repo owner/repo --repo-root "$p3/repo" \
+        >"$p3/out" 2>"$p3/err" || rc=$?
+    echo "$rc"
+}
+tp_reset() {
+    cp "$p3/seed.md" "$p3/body.md"
+    tp_title='(P3): Polish open findings in skills' tp_scenario="" tp_pr_state=OPEN tp_pr_head=feat/p3
+    tp_pr_cross=false tp_pr_files='scripts/a.sh docs/b.md docs/c.md' tp_host="" tp_groom=""
+}
+tp_edits() { grep -c '^gh issue edit 7 --repo owner/repo --body-file ' "$p3/calls" || true; }
+ticked_a="- [x]${line_a#- \[ \]} — fixed in #20"
+printf '%s\n' "$line_a" >"$p3/line-a.txt"
+printf '%s\n%s\n' "$line_a" "$line_b" >"$p3/two-lines.txt"
+
+tp_reset
+[ "$(tp_run list)" = 0 ] || fail "p3 list: $(cat "$p3/err")"
+jq -e --arg a "$line_a" --arg b "$line_b" --arg c "$line_bs" \
+    '. == [{collector: 7, line: $a}, {collector: 7, line: $b}, {collector: 7, line: $c}]' \
+    "$p3/out" >/dev/null || fail "p3 list must hold only the rendered open P3 lines: $(cat "$p3/out")"
+grep -Fq 'skipped owner/repo#8' "$p3/err" || fail 'a collector without a scope line was not reported'
+grep -Fq 'not a P3 line: - [ ] [HUMAN] Confirm the wording by hand' "$p3/err" || fail 'a non-P3 open item was not reported'
+[ "$(tp_edits)" = 0 ] || fail 'p3 list wrote'
+echo 'PASS: tick-p3-line list reads the open P3 lines of scoped collectors'
+
+tp_reset
+[ "$(tp_run tick --collector 7 --line-file "$p3/line-a.txt" --pr 20 --dry-run)" = 0 ] ||
+    fail "tick dry run: $(cat "$p3/err")"
+grep -Fxq "would tick: $ticked_a" "$p3/out" || fail 'tick dry run did not show the ticked line'
+[ "$(tp_edits)" = 0 ] || fail 'tick dry run edited'
+[ "$(tp_run tick --collector 7 --line-file "$p3/line-a.txt" --pr 20)" = 0 ] || fail "tick: $(cat "$p3/err")"
+[ "$(tp_edits)" = 1 ] || fail 'tick must edit once'
+LINE="$line_a" DONE="$ticked_a" awk '$0 == ENVIRON["LINE"] { $0 = ENVIRON["DONE"] } { print }' \
+    "$p3/seed.md" | cmp -s - "$p3/body.md" || fail 'tick changed more than its line'
+[ "$(tp_run tick --collector 7 --line "$line_a" --pr 20)" = 0 ] || fail "tick re-run: $(cat "$p3/err")"
+[ "$(tp_edits)" = 0 ] || fail 'tick re-run edited again'
+grep -Fq 'already done' "$p3/err" || fail 'tick re-run diagnostic lost'
+tp_reset
+tp_scenario=race
+[ "$(tp_run tick --collector 7 --line "$line_bs" --pr 20)" = 0 ] || fail "tick race: $(cat "$p3/err")"
+[ "$(tp_edits)" = 1 ] || fail 'tick race must edit once'
+grep -Fq '`docs/race2.md`' "$p3/body.md" || fail 'tick race dropped the concurrent line'
+grep -Fxq -- "- [x]${line_bs#- \[ \]} — fixed in #20" "$p3/body.md" || fail 'tick race lost the backslash line tick'
+for case in other-branch closed-pr cross-repo file-not-changed missing-line ticked-line human-line two-line-file \
+    not-p3 foreign-host churn edit-lost; do
+    tp_reset
+    args=(--line "$line_a") why='is not an open or merged same-repository pull request'
+    case "$case" in
+    other-branch) tp_pr_head=feat/other ;;
+    closed-pr) tp_pr_state=CLOSED ;;
+    cross-repo) tp_pr_cross=true ;;
+    file-not-changed) tp_pr_files='docs/b.md' why='does not change scripts/a.sh' ;;
+    missing-line)
+        args=(--line '- [ ] [CI] `docs/none.md` — absent (from #1)') tp_pr_files='docs/none.md'
+        why='must be open exactly once'
+        ;;
+    ticked-line) args=(--line "$ticked_a") why='must be an open P3 line' ;;
+    human-line) args=(--line '- [ ] [HUMAN] Confirm the wording by hand') why='must be an open P3 line' ;;
+    two-line-file) args=(--line-file "$p3/two-lines.txt") why='exactly one line' ;;
+    not-p3) tp_title='(epic): Not a collector' why='is not an open P3 collector' ;;
+    foreign-host) tp_host=example.com why='github.com only' ;;
+    churn) tp_scenario=churn why='changed before each of 3 edits' ;;
+    edit-lost) tp_scenario=edit-lost why='tick unverified' ;;
+    esac
+    [ "$(tp_run tick --collector 7 "${args[@]}" --pr 20)" != 0 ] || fail "tick $case accepted"
+    grep -Fq "$why" "$p3/err" || fail "tick $case refused for another reason: $(cat "$p3/err")"
+    [ "$case" = edit-lost ] || [ "$(tp_edits)" = 0 ] || fail "tick $case edited the collector"
+done
+echo 'PASS: tick-p3-line tick marks one P3 line fixed in a same-repository PR that changes its file'
+
+# File -> tick -> refile: the filing helper still reads a ticked line as collected.
+tp_reset
+cp "$tmp/seed.md" "$p3/body.md"
+tp_pr_files='scripts/x.sh'
+[ "$(tp_run tick --collector 7 --line "$(p3_line ' ' scripts/x.sh:3)" --pr 20)" = 0 ] ||
+    fail "round-trip tick: $(cat "$p3/err")"
+cp "$p3/body.md" "$tmp/collector.md"
+open_collectors
+owner=personal badge=P2 adjudicated=P3 scenario=normal p3_file=scripts/x.sh:3
+[ "$(run_helper)" = 0 ] || fail "refile after tick: $(cat "$tmp/err")"
+grep -Fq 'already collected in owner/repo#7' "$tmp/err" || fail 'a ticked line was not read as collected'
+! grep -q '^gh issue edit ' "$tmp/calls" || fail 'refiling a ticked finding appended a duplicate'
+grep -Fq -- "— fixed in #20" "$tmp/collector.md" || fail 'the round-trip tick lost its pull request reference'
+echo 'PASS: a finding ticked fixed in a PR is not appended again when refiled'
+
+tp_reset
+[ "$(tp_run prune --collector 7 --line "$line_a" --line "$line_bs")" = 0 ] || fail "prune dry run: $(cat "$p3/err")"
+grep -Fxq "would prune: $line_a" "$p3/out" || fail 'prune dry run did not name the line'
+[ "$(tp_edits)" = 0 ] || fail 'prune without --execute edited'
+[ "$(tp_run prune --collector 7 --line "$line_a" --execute)" != 0 ] || fail 'prune ran without GROOM_EXECUTE'
+[ "$(tp_edits)" = 0 ] || fail 'prune without GROOM_EXECUTE edited'
+tp_groom=1
+[ "$(tp_run prune --collector 7 --line "$line_a" --line "$line_bs" --execute)" = 0 ] || fail "prune: $(cat "$p3/err")"
+[ "$(tp_edits)" = 1 ] || fail 'prune must edit once'
+grep -Fxv -e "$line_a" -e "$line_bs" "$p3/seed.md" | cmp -s - "$p3/body.md" || fail 'prune changed more than its lines'
+[ "$(tp_run prune --collector 7 --line "$line_a" --execute)" = 0 ] || fail "prune re-run: $(cat "$p3/err")"
+[ "$(tp_edits)" = 0 ] || fail 'prune re-run edited again'
+cp "$p3/single.md" "$p3/body.md"
+[ "$(tp_run prune --collector 7 --line "$line_a" --execute)" != 0 ] || fail 'prune emptied Acceptance criteria'
+grep -Fq "groom's close op" "$p3/err" || fail "emptying prune diagnostic lost: $(cat "$p3/err")"
+[ "$(tp_edits)" = 0 ] || fail 'an emptying prune edited the collector'
+for case in nested:"$line_a" reparent:"$line_b" blank:"$line_b" continuation:"$line_b"; do
+    for mode in dry-run execute; do
+        cp "$p3/${case%%:*}.md" "$p3/body.md"
+        [ "$(tp_run prune --collector 7 --line "${case#*:}" $([ "$mode" = dry-run ] || echo --execute))" != 0 ] ||
+            fail "prune (${case%%:*}, $mode) moved a nested item"
+        grep -Fq 'holds an indented or non-task line' "$p3/err" ||
+            fail "nested-item prune (${case%%:*}, $mode) refused for another reason: $(cat "$p3/err")"
+        [ "$(tp_edits)" = 0 ] || fail "a nested-item prune (${case%%:*}, $mode) edited the collector"
+    done
+done
+echo 'PASS: tick-p3-line prune removes only approved lines under GROOM_EXECUTE and never empties the section'
 printf 'ALL PASS: review filing mapping, provenance, owner storage, and failure propagation\n'

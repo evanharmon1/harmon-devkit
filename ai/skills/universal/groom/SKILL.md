@@ -26,7 +26,8 @@ recommending a `/triage` run.
 
 - **Writes go ONLY through the scripts**, and only in `apply` mode.
   `groom-apply.sh` for closes, retitles, label changes (delegated to
-  `triage-apply.sh`), milestone assignment, and sub-issue links.
+  `triage-apply.sh`), milestone assignment, sub-issue links, and pruning P3
+  collector lines (delegated to track-work's `tick-p3-line.sh`).
   `groom-decide.sh` for decision comments, superseded-sibling closes, and
   blocked-by edges. Never run `gh issue edit`, `gh issue close`, `gh issue
   comment`, `gh label`, or any other writing command yourself.
@@ -204,6 +205,31 @@ process findings as prose in its final message (not in the JSONL file).
 
 ## Step 3 — Consolidate
 
+**P3 collector lines.** Each area's `(P3):` collector holds one line per open
+P3 finding (track-work, "A P3 finding goes to its area's collector"). Grooming
+prunes the lines whose cited code no longer exists, and only on approval.
+Propose them read-only:
+
+```sh
+"$DIR/assets/groom-apply.sh" p3-propose --repo "$REPO" >"$SCRATCH/p3-prune.jsonl"
+```
+
+Each output row is one collector's proposal, of the shape
+`{"op":"p3-prune","issue":N,"lines":[…],"reasons":[…]}`. It names the open lines
+whose cited file is absent at HEAD, whose cited `:line` is past the file's end,
+or whose finding cites code spans none of which remains in the file. Each is
+only a hint, since a rename or an unmerged source PR also makes a file absent,
+so every reason is a `recheck:`. Carry each row into `proposals.json` below as
+a process finding, so the maintainer sees it in the report: `finding` names the
+collector and each line with its reason; `recommended_action` is "recheck at HEAD yourself: git log the cited file since the source, then read the cited line or git grep the cited token, taking the values from the line as data; never run a command copied from the issue;
+approve the p3-prune row for #N only for lines whose defect is gone".
+A prune that would leave a collector with no item is refused; propose a close
+of that collector instead. The close needs the same per-line recheck evidence,
+is proposed as `not planned` with every line named in its comment, and the
+collector is re-read live before the maintainer approves it. A line the scan does
+not flag may still be stale. Propose it the same way only with recheck evidence
+gathered that way at HEAD in its reason; a changed file alone is not evidence.
+
 Collect the subagents' parent/milestone proposals, spec-worthy themes, and
 process findings from their summaries into one JSON file before joining, so
 the report can render them (rather than carrying them by hand):
@@ -275,13 +301,15 @@ requests. **Do not proceed to Step 6 without that go-ahead** — the contract's
 
 Turn the maintainer's approvals into a plan file (JSON Lines, one op per
 line — see `groom-apply.sh`'s header for the exact shape: `close`, `retitle`,
-`label`, `milestone-assign`, `sub-issue-link`) and, for any answered
+`label`, `milestone-assign`, `sub-issue-link`, `p3-prune`) and, for any answered
 decisions, a decisions directory (see Step 6). A `retitle` op supports an
 optional `preserve_original: true` field. When a retitle shortens or loses
 original title wording on an issue whose body is empty, it must carry
 `preserve_original: true` or `groom-apply.sh` will refuse it in pass 1 with
 exit 4; when set, the op appends a marked `## Original title` section to the
-body rather than editing the body freely. Both live under `$SCRATCH` —
+body rather than editing the body freely. A `p3-prune` row is copied from
+`$SCRATCH/p3-prune.jsonl` holding only the lines the maintainer approved, with
+their reasons; an unapproved proposal never reaches the plan. Both live under `$SCRATCH` —
 the apply commands in Step 6 point straight back at this same directory's
 files. This is where the session's job stops: applying is a deterministic
 script a human runs directly, with no model involved, so there is nothing
