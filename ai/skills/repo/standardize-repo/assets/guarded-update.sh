@@ -467,9 +467,11 @@ guarded_update_prepare() {
     git -C "$GUARDED_TEMPLATE" show "$RECORDED_COMMIT":copier.yml |
         yq -r 'keys | .[] | select(test("^_") | not)' |
         LC_ALL=C sort -u >"$GUARDED_STATE/baseline-questions" &&
-        git -C "$GUARDED_TEMPLATE" show "$HARMON_INIT_COMMIT":copier.yml |
-        yq -r 'keys | .[] | select(test("^_") | not)' |
-        LC_ALL=C sort -u >"$GUARDED_STATE/target-questions" &&
+        {
+            git -C "$GUARDED_TEMPLATE" show "$HARMON_INIT_COMMIT":copier.yml |
+                yq -r 'keys | .[] | select(test("^_") | not)' |
+                LC_ALL=C sort -u >"$GUARDED_STATE/target-questions"
+        } &&
         LC_ALL=C comm -13 \
             "$GUARDED_STATE/baseline-questions" \
             "$GUARDED_STATE/target-questions" \
@@ -1636,7 +1638,8 @@ guarded_update_discover_floors() {
     local target_copier probe_keys probe_out
     target_copier="$(mktemp "$GUARDED_STATE/floors-copier.XXXXXX")" || return 1
     git --no-replace-objects -C "$GUARDED_TEMPLATE" show "$HARMON_INIT_COMMIT:copier.yml" \
-        >"$target_copier" || {
+        >"$target_copier" ||
+        {
             rm -f "$target_copier"
             echo "toolchain-floors: failed to read target copier.yml" >&2
             return 1

@@ -259,3 +259,52 @@ each checkout and the judgement to schedule each `copier update`.
   round caps in `.devflow.toml` bound.
 - [`../../openspec/changes/dev-flow-v2/specs/config/spec.md`](../../openspec/changes/dev-flow-v2/specs/config/spec.md)
   — the normative contract for shape detection and refusal.
+
+## Check a candidate before release
+
+Run `task test:skills-consumers` from DevKit. The required Build & Validate
+check and `task ci` run this networked test. Stage new assets first. The
+fixture packages tracked working files in a temporary repository and uses
+its local branch as the candidate. It never publishes a tag or a PR.
+
+The test renders general, Astro and infrastructure consumers from Init
+v5.22.5 and a web application from v5.22.4. It exercises sync with and
+without shared agents, drift detection, the cleanup and schema contracts,
+shell formatting and repeat synchronization. It checks generated shell
+lint with each release’s ShellCheck pin and runs the full `task verify` suite
+on the general consumer. It does not build downstream applications. Consumer CI
+remains responsible for each project's dependencies and application checks.
+
+DevKit declares the producer shfmt version in
+`ai/skills/universal/dev-flow-support/assets/shfmt-version`. Keep it aligned
+with the CI tool pin. Older consumers still apply shfmt 3.14.1 to every
+tracked script. Before updating either formatter, run both against the full
+skills tree. For example, moving a brace onto the line following a logical
+operator keeps multiline commands stable across 3.14.1 and 3.15.0. Update
+the pinned Init commits in the test deliberately as consumer support moves.
+
+The test uses Git and Go to obtain the pinned sources. For a local run
+without downloads, set `HARMON_INIT_CHECKOUT` to an absolute checkout path
+containing both commits and `CONSUMER_SHFMT` to an absolute path to shfmt
+3.14.1 and `CONSUMER_SHELLCHECK` to ShellCheck 0.11.0. Install the same Copier and ShellCheck versions as Build & Validate.
+
+All nine repositories in the v0.79.1 incident used v5.22.4. Earlier Init
+versions such as v5.21.0 lack the claim cleanup fixture changes shipped
+in [Init #2159](https://github.com/evanharmon1/harmon-init/pull/2159)
+and [Init #2158](https://github.com/evanharmon1/harmon-init/pull/2158).
+Update those templates before advancing past that boundary.
+
+## Diagnose a blocked rollout
+
+Run `task skills:sync-report -- owner/first owner/second` with read access
+to Actions in each repository. This reports the latest scheduled workflow
+per repository and exits nonzero on failure, pending or unavailable runs.
+The last column reports checks on the open sync PR independently.
+A successful workflow can mean no update was needed. A dash means no structured candidate or gate was available,
+including older workflows. Follow the run link for the underlying error.
+
+Correct shared defects in DevKit, then let the next approved release reach
+the rolling sync branch. Adopt the Init template update in consumers to
+enable prepublication checks and producer-aware formatting. Do not reformat
+managed copies locally. The next sync would replace those edits and the
+integrity check would reject them.

@@ -53,7 +53,8 @@ resolve_trusted_registry() {
     }
 
     registry_b64="$(gh api "repos/$repo/contents/agent-registry.json?ref=$base_oid" \
-        --jq .content 2>/dev/null)" || {
+        --jq .content 2>/dev/null)" ||
+        {
             printf 'trusted-registry: cannot read agent-registry.json at %s in %s\n' \
                 "$base_oid" "$repo" >&2
             return 1
@@ -122,14 +123,16 @@ resolve_finder_profile() {
     case "$mechanism" in
     review-comment)
         jq -e '(.collection.trigger.body | type) == "string" and (.collection.trigger.body | length) > 0' \
-            "$destination" >/dev/null 2>&1 || {
+            "$destination" >/dev/null 2>&1 ||
+            {
                 printf 'finder-profile: review-comment finder "%s" has no trigger body\n' "$slug" >&2
                 return 1
             }
         ;;
     requested-reviewer)
         jq -e '(.collection.trigger.reviewer_login | type) == "string" and (.collection.trigger.reviewer_login | length) > 0' \
-            "$destination" >/dev/null 2>&1 || {
+            "$destination" >/dev/null 2>&1 ||
+            {
                 printf 'finder-profile: requested-reviewer finder "%s" has no reviewer_login\n' "$slug" >&2
                 return 1
             }
