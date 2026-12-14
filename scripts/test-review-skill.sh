@@ -235,6 +235,18 @@ for target_skill in "$skill" ai/skills/universal/implement/SKILL.md; do
         fail "$target_skill does not state the terminal and clean Codex requirement"
     grep -Fq 'pending or an empty check list is indeterminate, never a pass' "$target_skill" ||
         fail "$target_skill does not state the fail-closed pending/empty check list rule"
+    # harmon-devkit#2432: the fix-before-merge rule (#2303) and its
+    # last-round deferral bind the inline procedure as they bind /review.
+    target_flat="$(tr '\n' ' ' <"$target_skill" | tr -s '[:space:]' ' ')"
+    for text in 'A confirmed P2 is fixed before the change lands' \
+        'in the round that finds it — but only in a round that leaves the stage open' \
+        'P2 found in a round that ends the stage (it converges, or it is the capped final round)' \
+        'never fixed in place, because a fix there would land with no round left to review it'; do
+        case "$target_flat" in
+        *"$text"*) ;;
+        *) fail "$target_skill does not state the confirmed-P2 rule: $text" ;;
+        esac
+    done
 done
 grep -Fq 'for an active dev-flow-v2 run, in the run record' ai/skills/universal/implement/SKILL.md ||
     fail "implement skill does not condition the run-record requirement on an active v2 run"
