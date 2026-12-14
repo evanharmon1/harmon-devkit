@@ -1221,6 +1221,36 @@ assert_rc 0
     fail "a finding's own evidence text must never reproduce a literal marker token: $out"
 assert_contains "$out" '&lt;!-- dev-flow:end:deferred-findings --&gt;'
 
+echo "==> a closing keyword in free text cannot close an issue from the PR body (#2432)"
+# Each phrase goes into a finding's evidence and reason; both projections must
+# keep the words readable while leaving nothing the gate's closing-claim regex
+# (readiness-gate.sh assert_closing_linkage, plus GH-n) would read as a claim.
+word_joiner="$(printf '\342\201\240')"
+closing_claim='(^|[^A-Za-z0-9_-])(close[sd]?|fix(es|ed)?|resolve[sd]?)[[:blank:]]*:?[[:blank:]]*(https?://|[A-Za-z0-9._-]+/[A-Za-z0-9._-]+#[0-9]|#[0-9]|GH-[0-9])'
+for phrase in 'Fixes #12' 'closes: owner/repo#5' 'Resolved https://github.com/owner/repo/issues/3' \
+    'fixes#7' 'CLOSE GH-9'; do
+    closing_record="${test_tmp}/closing-keyword"
+    rm -rf "$closing_record"
+    mkdir -p "$closing_record"
+    cp -r "${record_dir}/." "$closing_record/"
+    PHRASE="$phrase" node -e "
+const fs = require('fs');
+const p = '${closing_record}/adjudications/review-r2.json';
+const doc = JSON.parse(fs.readFileSync(p, 'utf8'));
+const entry = doc.adjudications.find((a) => a.finding_id === 'review-r2-codex-cli-3');
+entry.evidence = 'follow-up: ' + process.env.PHRASE;
+entry.reason = 'tracked, ' + process.env.PHRASE;
+fs.writeFileSync(p, JSON.stringify(doc, null, 2));
+"
+    for projection in deferred-findings adjudication-record; do
+        run "$projection" --record "$closing_record"
+        assert_rc 0
+        ! grep -qiE "$closing_claim" <<<"$out" ||
+            fail "$projection kept a working closing keyword for '$phrase': $out"
+        assert_contains "$out" "${phrase:0:1}${word_joiner}${phrase:1}"
+    done
+done
+
 echo "==> a credential in a finding's evidence is redacted, never posted in the clear"
 # The test secret is built by runtime concatenation on both the JS and bash
 # sides — never written as one contiguous literal in this file's own source
