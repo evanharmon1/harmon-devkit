@@ -1255,6 +1255,65 @@ reference too. The run settlement reference remains `{type, value}`; its schema
 has not gained `priority_ai`. Filing a P0/P1 for escalation still leaves that
 finding gating; only P2 filing settles a readiness blocker.
 
+#### A P3 finding goes to its area's collector
+
+An adjudicated P3 does not get an issue of its own, and it is not dropped. The
+same helper, called with `--adjudicated-priority P3`, takes `--file <path>`
+(the file the finding cites, optionally `:line`) in place of `--body-file`, and
+uses `--title` as the one-line finding. Exactly one `area:*` label names the
+area. The helper adds one line to that area's **P3 collector**:
+
+```text
+- [ ] [CI] `<file>` — <finding> (from <source PR or branch>)
+```
+
+The collector is the one open issue labelled `umbrella` plus the area label,
+whose title starts `(P3):` and whose `## Provenance` holds the line
+`Collector scope: <area label>`. The helper reads the scope line, the headings
+and the criteria through the shared structure pass, so text inside a fence is
+never any of them. `umbrella` keeps the collector out of dispatch. It is agent
+work, so `--label human` is refused and the work type must be `task`
+(`--work-type-label task`, or `--issue-type Task` on an organization); the
+classification arguments classify the collector when one is filed. Unlike a
+`(HUMAN):` collector, only an open collector is used. When none is open, the
+helper files `(P3): Polish open findings in <area>` through the same preflight,
+receipt, classification and read-back pipeline as any other filing. Two open
+collectors for one area are refused until they are merged, and a collector still
+labelled `needs-triage` is a blocker until its classification is finished.
+
+Before its first read, the helper requires a `--repo-root` remote matching
+`--repo`, on github.com: a `GH_HOST` naming another host is refused. A line
+already on the collector with the same file, finding and source, ticked or not,
+is not appended again. Otherwise the helper re-reads the body and inserts the
+line after the last rendered line of `## Acceptance
+criteria`. It runs the full metadata preflight on the next body and verifies the
+receipt for the exact `gh issue edit` argv. Immediately before the edit it
+re-reads the collector and byte-compares it with the first read; on a difference
+it rebuilds the next body, preflights and verifies it again, and gives up after
+three changed reads. Then it edits and re-reads to confirm the line is there
+exactly once. An issue-body edit is last-write-wins, so this narrows the race
+but cannot prevent it; an unconfirmed append exits non-zero, so re-read the
+collector before retrying. Stdout is the collector's number.
+
+A new collector's `## Verify` carries the recheck recipe as a fenced shell
+block, filled from each line's fields: `git log --oneline
+<source-PR-head>..HEAD -- <file>` (`<branch>..HEAD` for a branch source), then
+`sed -n '<line>p' <file>`, or `git grep -n -e '<distinctive source token>' --
+<file>` when no line is cited, searching for a distinctive source token. If that
+output does not show the finding, recheck the code at the cited location (the
+line may have moved, and a finding's text is a description, not source text);
+prune a line only once the defect is confirmed gone. Pruning stays a groom
+decision, never the result of one lookup. A changed file alone only prompts this
+recheck.
+
+When the collector has more open lines than `--polish-threshold` (default 10),
+stderr reports `polish issue due for <owner/repo>#<n>` and names every open
+line. Folding those lines into one polish issue is a separate filing; the
+helper only reports that it is due.
+
+Integrate's grouped follow-up filing must split P3s out to this path rather than
+filing them in the group; that wiring is a follow-up filed at integration.
+
 ### Delegated creation is a self-contained contract
 
 A brief delegating issue creation must carry the **target repository**, the
