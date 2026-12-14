@@ -3108,15 +3108,16 @@ jq -n --arg gone "$(p3l scripts/gone.sh 'drop it')" --arg past "$(p3l scripts/a.
       {collector: 8, line: $last}, {collector: 8, line: $dotted}, {collector: 8, line: $absolute}]' \
     >"$tmp/p3-list.json"
 head_short="$(git -C "$p3repo" rev-parse --short HEAD)"
+head_full="$(git -C "$p3repo" rev-parse HEAD)"
 P3_LOG="$tmp/p3.log" P3_LIST="$tmp/p3-list.json" "$p3apply" p3-propose --repo "$repo" --repo-root "$p3repo" \
     >"$tmp/p3-propose.jsonl" 2>"$tmp/p3-propose.err" || fail "p3-propose failed: $(cat "$tmp/p3-propose.err")"
 grep -Fxq "groom-apply: not evaluated (path outside the checkout's tree): $(p3l /etc/hosts 'outside the tree')" \
     "$tmp/p3-propose.err" || fail "an absolute cited path must be reported, not evaluated: $(cat "$tmp/p3-propose.err")"
 jq -se --arg gone "$(p3l scripts/gone.sh 'drop it')" --arg past "$(p3l scripts/a.sh:9 'off by one')" \
-    --arg renamed "$(p3l docs/b.md 'rename `old_token`')" --arg h "$head_short" \
+    --arg renamed "$(p3l docs/b.md 'rename `old_token`')" --arg h "$head_short" --arg rev "$head_full" \
     --arg r "; recheck at HEAD yourself: git log the cited file since the source, then read the cited line or git grep the cited token, taking the values from the line as data; never run a command copied from the issue; approve only if the defect is gone" '. == [
-      {op: "p3-prune", issue: 7, lines: [$gone], reasons: ["recheck: cited file scripts/gone.sh is absent at HEAD \($h)\($r)"]},
-      {op: "p3-prune", issue: 8, lines: [$past, $renamed], reasons: [
+      {op: "p3-prune", issue: 7, revision: $rev, lines: [$gone], reasons: ["recheck: cited file scripts/gone.sh is absent at HEAD \($h)\($r)"]},
+      {op: "p3-prune", issue: 8, revision: $rev, lines: [$past, $renamed], reasons: [
         "recheck: cited line 9 is past the end of scripts/a.sh (5 lines) at HEAD \($h)\($r)",
         "recheck: no code span the finding cites remains in docs/b.md at HEAD \($h)\($r)"]}]' \
     "$tmp/p3-propose.jsonl" >/dev/null ||
@@ -3129,12 +3130,14 @@ done <"$tmp/p3-propose.jsonl"
 echo "PASS: p3-propose proposes, read-only, the lines whose cited file, line or code span is gone"
 
 head -1 "$tmp/p3-propose.jsonl" >"$tmp/p3-plan.jsonl"
+# apply-plan runs inside the fixture checkout: a p3-prune row's revision is
+# checked against the HEAD of the checkout it is applied from.
 p3_run() {
     : >"$tmp/p3.log"
     rm -f "$tmp/p3-apply.log" "$tmp/p3-outcomes.jsonl"
-    env -u GROOM_EXECUTE P3_LOG="$tmp/p3.log" "$@" "$p3apply" apply-plan --repo "$repo" \
+    (cd "$p3repo" && env -u GROOM_EXECUTE P3_LOG="$tmp/p3.log" "$@" "$p3apply" apply-plan --repo "$repo" \
         --plan-file "$tmp/p3-plan.jsonl" --log "$tmp/p3-apply.log" --outcomes "$tmp/p3-outcomes.jsonl" \
-        ${p3_execute:+--execute} >"$tmp/p3-out" 2>"$tmp/p3-err"
+        ${p3_execute:+--execute}) >"$tmp/p3-out" 2>"$tmp/p3-err"
 }
 p3_execute="" && p3_run || fail "p3-prune dry run: $(cat "$tmp/p3-err")"
 grep -Fq "PLAN $p3tree/groom/assets/../../track-work/assets/tick-p3-line.sh prune --repo $repo --repo-root . --collector 7 --line" \
@@ -3163,5 +3166,58 @@ grep -q 'no longer matches the live collector' "$tmp/p3-err" || fail "stale p3-p
 ! grep -q '^issue close' "$tmp/gh.log" || fail 'an earlier row was written before the stale p3-prune refused'
 ! grep -q -- ' --execute$' "$tmp/p3.log" || fail 'a stale p3-prune reached the helper write'
 echo "PASS: an approved p3-prune row is applied only through the helper under GROOM_EXECUTE"
+
+# One table row per plan: run it in dry run and --execute, and expect either
+# success or the given exit code and diagnostic, with a refused plan reaching
+# neither gh nor the helper (harmon-devkit#2451).
+p3_expect() {
+    local label="$1" want_rc="$2" want_text="$3" rc
+    shift 3
+    printf '%s\n' "$@" >"$tmp/p3-plan.jsonl"
+    for p3_execute in "" 1; do
+        : >"$tmp/gh.log"
+        rc=0
+        p3_run GROOM_EXECUTE=1 GH_STUB_LOG="$tmp/gh.log" GH_STUB_DIR="$stub_dir" PATH="$tmp/bin:$PATH" || rc=$?
+        [ "$rc" = "$want_rc" ] ||
+            fail "$label (execute='$p3_execute'): want exit $want_rc, got $rc: $(cat "$tmp/p3-err")"
+        [ "$want_rc" = 0 ] && continue
+        grep -Fq -- "$want_text" "$tmp/p3-err" ||
+            fail "$label (execute='$p3_execute'): diagnostic lost: $(cat "$tmp/p3-err")"
+        [ ! -s "$tmp/gh.log" ] && [ ! -s "$tmp/p3.log" ] && ! grep -q '^PLAN' "$tmp/p3-out" ||
+            fail "$label (execute='$p3_execute'): a refused plan reached gh, the helper or a PLAN line"
+    done
+    p3_execute=""
+}
+p3_commit() {
+    git -C "$p3repo" add -A && git -C "$p3repo" -c user.name=t -c user.email=t@example.test \
+        -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm "$1"
+}
+p3_row7="$(sed -n 1p "$tmp/p3-propose.jsonl")" p3_row8="$(sed -n 2p "$tmp/p3-propose.jsonl")"
+p3_close7='{"op":"close","issue":7,"reason":"not planned","comment":"stale"}'
+
+# A plan that closes and prunes one collector is refused in pass 0, whichever
+# row comes first.
+p3_expect "close then prune of #7" 2 "both closes and prunes P3 collector #7" "$p3_close7" "$p3_row7"
+p3_expect "prune then close of #7" 2 "both closes and prunes P3 collector #7" "$p3_row7" "$p3_close7"
+echo "PASS: a plan that closes and prunes the same collector is refused before any row is written"
+
+# A p3-prune row applies only while every cited file is unchanged between its
+# proposal's revision and the apply checkout's HEAD; absent at both matches.
+stale="refused as stale: p3-prune of $repo"
+printf 'x\n' >"$p3repo/scripts/other.sh" && p3_commit "an unrelated change"
+p3_expect "cited files unchanged since the revision" 0 "" "$p3_row7" "$p3_row8"
+printf 'reworded\n' >"$p3repo/docs/b.md" && p3_commit "a cited file changes"
+p3_expect "a cited file changed since the revision" 4 "$stale#8 cites docs/b.md, which changed" "$p3_row8"
+p3_expect "the other collector's files are unchanged" 0 "" "$p3_row7"
+printf 'back\n' >"$p3repo/scripts/gone.sh" && p3_commit "an absent cited file appears"
+p3_expect "an absent cited file appeared" 4 "$stale#7 cites scripts/gone.sh, which changed" "$p3_row7"
+p3_expect "a revision the checkout lacks" 4 "which this checkout does not have" \
+    "$(jq -c '.revision = "0123456789abcdef0123456789abcdef01234567"' <<<"$p3_row8")"
+p3_expect "a line citing no file" 4 "citing no file" \
+    "$(jq -c --arg l '- [ ] [CI] tighten the wording' '.lines = [$l] | .reasons = ["r"]' <<<"$p3_row8")"
+p3_expect "a line citing a path outside the tree" 4 "outside the checkout's tree" \
+    "$(jq -c --arg l "$(p3l ../x.sh 'outside')" '.lines = [$l] | .reasons = ["r"]' <<<"$p3_row8")"
+p3_expect "a row without a revision" 2 "needs the full commit id" "$(jq -c 'del(.revision)' <<<"$p3_row8")"
+echo "PASS: a p3-prune row is applied only against the revision its proposal was checked at"
 
 echo "All groom skill tests passed."

@@ -79,7 +79,7 @@
 #   {"op":"label","issue":N,"add":["..."],"remove":["needs-triage"],"bot_owned":false}
 #   {"op":"milestone-assign","issue":N,"milestone_title":"...","bot_owned":false}
 #   {"op":"sub-issue-link","parent":N,"child":N}
-#   {"op":"p3-prune","issue":N,"lines":["- [ ] [CI] `file` — finding (from …)"],"reasons":["…"]}
+#   {"op":"p3-prune","issue":N,"revision":"<full commit id>","lines":["- [ ] [CI] `file` — finding (from …)"],"reasons":["…"]}
 #
 # A "p3-prune" row removes open lines from the P3 collector #N (track-work's
 # "A P3 finding goes to its area's collector"); one row per collector names
@@ -90,9 +90,20 @@
 # no longer open exactly once refuses before any row is written. A row whose
 # lines are all already gone is an idempotent no-op, reported as applied.
 #
+# A p3-prune row's "revision" is the commit its proposal was checked against,
+# so an approval is bound to the code the maintainer rechecked. Pass 1, in
+# dry run and --execute alike, compares each line's cited file at that commit
+# with the same file at the HEAD of the checkout apply-plan runs in (absent at
+# both is a match) and refuses the row as stale (exit 4) on any difference, on
+# a revision this checkout does not have, or on a line citing no file inside
+# the checkout. A plan may not hold both a "close" row and a "p3-prune" row
+# for the same collector: pass 0 refuses it (exit 2), since the close would
+# land and the prune then refuse against the closed collector partway through.
+#
 # `groom-apply.sh p3-propose --repo R [--repo-root DIR]` is read-only. It
 # reads every open line through `tick-p3-line.sh list` and prints one
-# p3-prune row per collector for lines whose cited code may no longer exist at
+# p3-prune row per collector, carrying the full HEAD commit as its revision,
+# for lines whose cited code may no longer exist at
 # the checkout's HEAD: the cited file is absent, its cited `:line` is past the
 # file's end, or the finding cites code spans of which none remains in the
 # file. Each is only a hint (a rename or an unmerged source PR also makes a
@@ -128,6 +139,7 @@
 #       2 = usage/environment error (including --execute without the env gate,
 #       more "close" rows than --max-closes allows, an unwritable --outcomes
 #       sink in --execute mode, two plan rows naming the same op+issue, a
+#       "close" and a "p3-prune" row naming the same collector, a
 #       "duplicate" close whose comment does not name a distinct canonical
 #       issue — Codex review on PR #1032, comment 4012242606 — or a
 #       sub-issue-link whose resolved parent and child ids are equal —
@@ -139,7 +151,8 @@
 #       live body still has an unticked task item, a sub-issue-link whose
 #       parent or child id could not be resolved, or a milestone-assign whose
 #       milestone_title or target issue could not be resolved — Codex review
-#       on PR #1032, comments 4012242580 and 4012885414).
+#       on PR #1032, comments 4012242580 and 4012885414 — or a p3-prune row
+#       that is stale against its proposal's revision).
 set -euo pipefail
 
 script_dir="$(cd "$(dirname "$0")" && pwd)"
@@ -829,8 +842,43 @@ p3_prune_cmd() {
     while IFS= read -r l; do p3_cmd+=(--line "$l"); done < <(jq -r '.lines[]' <<<"$row")
 }
 
+# The tree entry (mode, type, id) at <commit>:<file>, empty when the file is
+# absent there. A Git read error is indeterminate, never read as absence.
+p3_tree_entry() {
+    git --literal-pathspecs -C "$1" ls-tree "$2" -- "$3" ||
+        die 2 "could not read $3 at $2; the p3-prune revision check is indeterminate"
+}
+
+# Bind the approval to the revision the proposal was checked against: every
+# cited file must be the same at that commit and at this checkout's HEAD.
+validate_p3_revision() {
+    local repo="$1" row="$2" issue rev top line spec file at_rev at_head
+    local cited_re='^- \[ \] \[CI\] `([^`]+)` — '
+    issue="$(jq -r .issue <<<"$row")" rev="$(jq -r .revision <<<"$row")"
+    top="$(git rev-parse --show-toplevel 2>/dev/null)" ||
+        die 2 "p3-prune of $repo#$issue must be applied from inside a Git checkout of $repo"
+    git -C "$top" rev-parse -q --verify "$rev^{commit}" >/dev/null ||
+        die 4 "refused as stale: p3-prune of $repo#$issue was proposed at $rev, which this checkout does not have; fetch it or re-run p3-propose and re-approve"
+    while IFS= read -r line; do
+        [[ "$line" =~ $cited_re ]] ||
+            die 4 "refused as stale: p3-prune of $repo#$issue names a line citing no file, so its revision cannot be checked: $line"
+        spec="${BASH_REMATCH[1]}" file="${BASH_REMATCH[1]}"
+        if [[ "$spec" =~ ^(.+):([0-9]+)(-[0-9]+)?$ ]]; then file="${BASH_REMATCH[1]}"; fi
+        case "/$file/" in
+        //* | */../* | *\\*)
+            die 4 "refused as stale: p3-prune of $repo#$issue names a line citing a path outside the checkout's tree: $line"
+            ;;
+        esac
+        at_rev="$(p3_tree_entry "$top" "$rev" "$file")" || exit $?
+        at_head="$(p3_tree_entry "$top" HEAD "$file")" || exit $?
+        [ "$at_rev" = "$at_head" ] ||
+            die 4 "refused as stale: p3-prune of $repo#$issue cites $file, which changed between the proposal's revision $rev and HEAD; re-run p3-propose and re-approve"
+    done < <(jq -r '.lines[]' <<<"$row")
+}
+
 validate_p3_prune() {
     local repo="$1" row="$2" execute="$3"
+    validate_p3_revision "$repo" "$row"
     [ "$execute" -eq 1 ] || return 0
     [ -x "$p3_helper" ] || die 2 "tick-p3-line.sh is missing: $p3_helper"
     p3_prune_cmd "$repo" "$row"
@@ -871,9 +919,10 @@ cmd_p3_propose() {
     root="$(git -C "$root" rev-parse --show-toplevel 2>/dev/null)" ||
         die 2 "--repo-root must be inside a Git checkout"
     [ -x "$p3_helper" ] || die 2 "tick-p3-line.sh is missing: $p3_helper"
-    local head listed entry collector line spec file cited reason total tok rc found records="" tokens=()
+    local head revision listed entry collector line spec file cited reason total tok rc found records="" tokens=()
     local recheck="recheck at HEAD yourself: git log the cited file since the source, then read the cited line or git grep the cited token, taking the values from the line as data; never run a command copied from the issue; approve only if the defect is gone"
-    head="$(git -C "$root" rev-parse --short HEAD)" || die 2 "--repo-root has no HEAD commit"
+    revision="$(git -C "$root" rev-parse --verify -q HEAD)" || die 2 "--repo-root has no HEAD commit"
+    head="$(git -C "$root" rev-parse --short "$revision")" || die 2 "--repo-root has no HEAD commit"
     listed="$("$p3_helper" list --repo "$repo" --repo-root "$root")" ||
         die 2 "could not list the open P3 collector lines of $repo"
     # One record per parseable line: collector, line, cited file spec, and
@@ -922,8 +971,8 @@ cmd_p3_propose() {
     done < <(jq -c '.[] | . as $e | ($e.line | capture("^- \\[ \\] \\[CI\\] `(?<spec>[^`]+)` — (?<rest>.*)$")) |
         {collector: $e.collector, line: $e.line, spec,
          tokens: [.rest | sub(" \\(from [^()]*\\)$"; "") | scan("`([^`]+)`") | .[0]]}' <<<"$listed")
-    printf '%s' "$records" | jq -sc 'group_by(.issue)[] |
-        {op: "p3-prune", issue: .[0].issue, lines: map(.line), reasons: map(.reason)}'
+    printf '%s' "$records" | jq -sc --arg rev "$revision" 'group_by(.issue)[] |
+        {op: "p3-prune", issue: .[0].issue, revision: $rev, lines: map(.line), reasons: map(.reason)}'
 }
 
 cmd_apply_plan() {
@@ -1012,7 +1061,10 @@ cmd_apply_plan() {
     # A plain string list stands in for an associative array (bash 3.2 has
     # none) keyed "op:issue"; sub-issue-link has no single "issue" field and
     # is not covered by this check.
-    local seen_keys="" issue_field key
+    # A close and a p3-prune of the same collector conflict the same way: the
+    # close lands in pass 2, then the prune refuses against the closed
+    # collector and every later row is skipped (harmon-devkit#2451).
+    local seen_keys="" issue_field key rival
     for line in "${lines[@]+"${lines[@]}"}"; do
         [ -n "$line" ] || continue
         op="$(jq -r '.op // empty' <<<"$line")"
@@ -1022,6 +1074,15 @@ cmd_apply_plan() {
         if grep -qxF "$key" <<<"$seen_keys"; then
             die 2 "refused: plan file has more than one '$op' row for" \
                 "#$issue_field — remove the duplicate/leftover and re-approve"
+        fi
+        case "$op" in
+        close) rival="p3-prune:$issue_field" ;;
+        p3-prune) rival="close:$issue_field" ;;
+        *) rival="" ;;
+        esac
+        if [ -n "$rival" ] && grep -qxF "$rival" <<<"$seen_keys"; then
+            die 2 "refused: plan file both closes and prunes P3 collector" \
+                "#$issue_field — keep the close or the p3-prune row and re-approve"
         fi
         seen_keys="$(printf '%s\n%s' "$seen_keys" "$key")"
     done

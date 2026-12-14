@@ -215,7 +215,8 @@ Propose them read-only:
 ```
 
 Each output row is one collector's proposal, of the shape
-`{"op":"p3-prune","issue":N,"lines":[…],"reasons":[…]}`. It names the open lines
+`{"op":"p3-prune","issue":N,"revision":"<commit>","lines":[…],"reasons":[…]}`,
+where `revision` is the full HEAD commit the proposal was checked against. It names the open lines
 whose cited file is absent at HEAD, whose cited `:line` is past the file's end,
 or whose finding cites code spans none of which remains in the file. Each is
 only a hint, since a rename or an unmerged source PR also makes a file absent,
@@ -226,9 +227,12 @@ approve the p3-prune row for #N only for lines whose defect is gone".
 A prune that would leave a collector with no item is refused; propose a close
 of that collector instead. The close needs the same per-line recheck evidence,
 is proposed as `not planned` with every line named in its comment, and the
-collector is re-read live before the maintainer approves it. A line the scan does
+collector is re-read live before the maintainer approves it. A plan never holds
+both a close and a p3-prune row for the same collector: `groom-apply.sh` refuses
+it before any row is written. A line the scan does
 not flag may still be stale. Propose it the same way only with recheck evidence
-gathered that way at HEAD in its reason; a changed file alone is not evidence.
+gathered that way at HEAD in its reason, and with that HEAD's full commit as the
+row's `revision`; a changed file alone is not evidence.
 
 Collect the subagents' parent/milestone proposals, spec-worthy themes, and
 process findings from their summaries into one JSON file before joining, so
@@ -309,7 +313,10 @@ original title wording on an issue whose body is empty, it must carry
 exit 4; when set, the op appends a marked `## Original title` section to the
 body rather than editing the body freely. A `p3-prune` row is copied from
 `$SCRATCH/p3-prune.jsonl` holding only the lines the maintainer approved, with
-their reasons; an unapproved proposal never reaches the plan. Both live under `$SCRATCH` —
+their reasons and its `revision` unchanged; an unapproved proposal never reaches the plan.
+Apply binds the approval to that revision: each cited file must be the same at
+the row's `revision` and at the apply checkout's HEAD, or the row is refused as
+stale before any row is written, and the prune is re-proposed and re-approved. Both live under `$SCRATCH` —
 the apply commands in Step 6 point straight back at this same directory's
 files. This is where the session's job stops: applying is a deterministic
 script a human runs directly, with no model involved, so there is nothing

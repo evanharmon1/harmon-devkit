@@ -234,11 +234,15 @@ validate_sub_issue_link() {
 
 # A p3-prune row names one P3 collector and the open lines to remove from it,
 # each once and on one line; reasons, when given, pair one-to-one with lines.
-# The live collector check is tick-p3-line.sh's own dry run (groom-apply.sh).
+# Its revision is the full commit id its proposal was checked against.
+# The live collector check is tick-p3-line.sh's own dry run, and the revision
+# compare runs against the apply checkout (both in groom-apply.sh).
 validate_p3_prune() {
     local row="$1" issue
     issue="$(jq -r '.issue // empty' <<<"$row")"
     guard_issue_number "$issue"
+    jq -e '.revision | type == "string" and test("^([0-9a-f]{40}|[0-9a-f]{64})$")' <<<"$row" >/dev/null 2>&1 ||
+        die 2 "refused: #$issue p3-prune needs the full commit id its proposal was checked against as 'revision' (re-run p3-propose)"
     jq -e '(.lines | type == "array" and length > 0 and length == (unique | length) and
             all(type == "string" and startswith("- [ ] ") and (test("[\r\n]") | not))) and
            (.reasons == null or ((.reasons | type == "array") and (.reasons | length) == (.lines | length) and
