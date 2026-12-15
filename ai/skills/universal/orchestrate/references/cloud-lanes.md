@@ -64,6 +64,13 @@ as fence-check.sh does).
 | `{{gate-bounds-override}}` | Repository gate bounds, including tier |
 | `{{github-rest-read-path}}` | Environment's provided REST read command |
 
+Cloud lanes carry no `p3_lines` yet, so a cloud lane gets no offer to fix open
+P3 findings in its fence. Local dispatch passes them as a lane fact the `brief`
+builder renders, but the cloud brief is rendered by hand from the fields above
+and has no slot for them. Adding one changes this catalog and the cloud brief
+template together, and the shared template test pins both, so it is its own
+change.
+
 Launch from the target checkout in a new Herdr tab using the lane-launch section's
 editor environment. In its terminal, or under a pseudo-terminal, run:
 
