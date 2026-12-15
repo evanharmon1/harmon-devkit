@@ -2394,6 +2394,8 @@ that is its own receipt-level requirement, not a schema one.
   adjudications/<stage>-r<round>.json     — one adjudication document per round
 ```
 
+Retro passes `--receipts-partial` to skip adjacency checks between distinct stages when receipts can omit intervening visits. The engine rejects `receipts_partial` in `run.json`.
+
 Every **complete** round needs its own adjudication document, even a
 clean, zero-finding one (`adjudications: []` is schema-valid — no
 `minItems`) — review round 2, confirmed: checking only "does every

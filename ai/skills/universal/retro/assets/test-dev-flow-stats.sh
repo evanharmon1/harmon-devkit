@@ -3455,7 +3455,11 @@ function writeScenario(name, db) {
     writeFileSync(path.join(runDir, "passes", "integration-r1.json"), JSON.stringify(envelope, null, 2));
     writeFileSync(path.join(runDir, "adjudications", "integration-r1.json"), JSON.stringify({ schema: 2, run_id: runId, stage: "integration", round: 1, reviewed_head: envelope.head, adjudications: [] }, null, 2));
     const run2 = JSON.parse(readFileSync(path.join(runDir, "run.json"), "utf8"));
-    run2.receipts = [...(run2.receipts || []), { kind: "transition", stage: "integration" }, { kind: "pass", file: "integration-r1" }];
+    run2.receipts.push(
+      { kind: "transition", stage: "security" },
+      { kind: "transition", stage: "integration" },
+      { kind: "pass", file: "integration-r1" },
+    );
     writeFileSync(path.join(runDir, "run.json"), JSON.stringify(run2, null, 2));
     writeScenario("review-and-integration-complete", { issues: [{ number: 218, pull_request: null }], comments: { "218": [ev] }, commits: {}, meta: { runId, trustedActorIds: [TRUSTED_ORCHESTRATOR] } });
   }
@@ -3661,15 +3665,8 @@ function writeScenario(name, db) {
     const runId = "run-226-review-then-challenge-reentry";
     const at = "2026-09-01T00:00:00Z";
     const ev = evidenceSummaryComment(TRUSTED_ORCHESTRATOR, "orchestrator", runId, "review", "issue", 1, 1, at);
-    // lifecycleTo has no "review -> challenge re-entry" destination — built
-    // inline here rather than extending a helper 200+ other fixtures share,
-    // same reasoning as run-221-challenge-still-active above. Unlike the
-    // engine's own receipts (no edge-legality check at all — see
-    // ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs's own comment on that), stage_transitions IS
-    // checked against ai/skills/universal/dev-flow-support/assets/validate-result-schemas.mjs's ALLOWED_EDGES, which
-    // has no direct review->challenge edge — only review->implement, then
-    // implement->verify, then verify->challenge (the exact "review ->
-    // implement -> verify -> challenge" shape Codex's own finding named).
+    // Both the full history and the recorded receipts re-enter challenge
+    // through implement and verify.
     const reentryStages = ["kickoff", "claim", "implement", "verify", "review", "implement", "verify", "challenge"];
     const runBody = {
       schema: 2, run_id: runId, initiated_by: "human", started_at: at,
@@ -3686,11 +3683,10 @@ function writeScenario(name, db) {
     writeFileSync(path.join(runDir, "run.json"), JSON.stringify({ ...runBody, ...deriveDefaultChains(runBody) }, null, 2));
     writeZeroFindingAdjudication(runDir, runId, "review", 1);
     writeCompletedZeroFindingPass(runDir, runId, "review", 1);
-    // The re-entry itself: a bare transition receipt into "challenge", no
-    // pass of its own — the minimal shape that exercises the engine's fix,
-    // mirroring exactly how ai/skills/universal/dev-flow-support/assets/test-dev-flow-exit.sh proves it there.
     const run2 = JSON.parse(readFileSync(path.join(runDir, "run.json"), "utf8"));
-    run2.receipts = [...(run2.receipts || []), { kind: "transition", stage: "challenge" }];
+    for (const stage of reentryStages.slice(reentryStages.indexOf("review") + 1)) {
+      run2.receipts.push({ kind: "transition", stage });
+    }
     writeFileSync(path.join(runDir, "run.json"), JSON.stringify(run2, null, 2));
     writeScenario("review-then-challenge-reentry", { issues: [{ number: 226, pull_request: null }], comments: { "226": [ev] }, commits: {}, meta: { runId, trustedActorIds: [TRUSTED_ORCHESTRATOR] } });
   }
@@ -4853,6 +4849,18 @@ out="$(node ai/skills/universal/retro/assets/dev-flow-stats.mjs --repo o/r --run
 echo "$out" | jq -e '(.rounds | length) == 1 and .rounds[0].stage == "review" and .rounds[0].round == 1 and .rounds[0].pass_count == 1 and .rounds[0].finding_count == 0 and .rounds[0].has_adjudication == true' >/dev/null ||
     fail "review+integration complete: expected the review round to compute cleanly alongside the completed integration adjudication: $out"
 
+echo "== retained local receipts reject review -> security -> review during verification =="
+run_file="$tmp/local-records/$run_id/run.json"
+cp "$run_file" "$run_file.saved"
+jq '.receipts = [{kind:"transition",stage:"review"},{kind:"transition",stage:"security"}] + .receipts' "$run_file.saved" >"$run_file"
+set +e
+out="$(node ai/skills/universal/retro/assets/dev-flow-stats.mjs --repo o/r --run "$run_id" --record-dir "$tmp/local-records" --trusted-actor-id 9001 --json 2>&1)"
+rc=$?
+set -e
+mv "$run_file.saved" "$run_file"
+[ "$rc" -eq 3 ] && grep -Fq 'exit script could not verify this trajectory: run.json receipts contain illegal transition "security" -> "review"' <<<"$out" ||
+    fail "retained illegal edge: expected verification to be indeterminate, got rc=$rc: $out"
+
 echo "== a live-directory corruption after the freeze does not affect the harvested output (harmon-devkit#1001 challenge round 5/7, finding #2, fixed round 6/7) =="
 # Races a corruption of the live review-r1-blocked.json against the frozen
 # snapshot: localPassFileByName must resolve to the SNAPSHOT's copy, not
@@ -5427,6 +5435,63 @@ echo "$out" | jq -e '.initiated_by == "foreman"' >/dev/null || fail "foreman: ex
 out="$(node ai/skills/universal/retro/assets/dev-flow-stats.mjs --repo o/r --trusted-actor-id 9001 --json)"
 echo "$out" | jq -e '.cohort_size == 0' >/dev/null || fail "foreman: a payload claiming initiated_by=foreman must not self-authenticate under an unrelated trusted set"
 
+echo "== replay passes --receipts-partial to the real exit engine =="
+node --input-type=module - "$tmp" <<'NODE'
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { readFileSync, writeFileSync } from "node:fs";
+import { buildRunDirectory, DEFAULT_EXIT_SCRIPT } from "./ai/skills/universal/retro/assets/dev-flow-stats.mjs";
+
+const fixture = "ai/schemas/fixtures/exit/earlier-stage-adjudication-with-its-pass-accepted";
+const read = (file) => JSON.parse(readFileSync(file, "utf8"));
+const { run_id, initiated_by } = read(`${fixture}/run/run.json`);
+const head = read(`${fixture}/invoke.json`)["current-head"];
+function evidence([stage, round], index) {
+  const payload = {};
+  if (stage === "integration") {
+    const pass = read("ai/schemas/fixtures/result.integrator.schema/valid/verdict-findings.json");
+    pass.run = { run_id, initiated_by };
+    payload.passes = [pass];
+  } else {
+    const pass = read(`${fixture}/run/passes/${stage}-r1-codex-cli.json`);
+    pass.payload.round = round;
+    payload.passes = [pass];
+    payload.adjudication = { ...read(`${fixture}/run/adjudications/${stage}-r1.json`), round };
+  }
+  return { dest: "issue", stage, round, payload, commentIds: [index + 1] };
+}
+
+for (const [stage, rounds] of [
+  ["review", [["review", 1], ["integration", 1]]],
+  ["challenge", [["challenge", 1], ["review", 1], ["challenge", 2]]],
+]) {
+  const dir = buildRunDirectory({ run_id, initiated_by }, rounds.map(evidence).reverse(), `${process.argv[2]}/replay-${stage}`);
+  const run = read(`${dir}/run.json`);
+  assert.equal(Object.hasOwn(run, "receipts_partial"), false);
+  assert.deepEqual(run.receipts.filter((r) => r.kind === "transition").map((r) => r.stage), rounds.map(([s]) => s));
+  const exit = (...flags) => spawnSync(process.execPath, [DEFAULT_EXIT_SCRIPT, "--run", dir, "--stage", stage,
+    "--policy", `${fixture}/policy.toml`, "--current-head", head, ...flags, "--json"], { encoding: "utf8" });
+  const replay = exit("--receipts-partial");
+  assert.equal(replay.status, 20, replay.stderr || replay.stdout); // converged
+  assert.equal(JSON.parse(replay.stdout).rounds_counted, rounds.filter(([s]) => s === stage).length);
+
+  const rejected = (record, reason, ...flags) => {
+    writeFileSync(`${dir}/run.json`, JSON.stringify(record));
+    const result = exit(...flags);
+    assert.equal(result.status, 2, result.stderr || result.stdout);
+    assert.ok(JSON.parse(result.stdout).reason.includes(reason), result.stdout);
+  };
+  rejected(run, `illegal transition "review" -> "${rounds.at(-1)[0]}"`);
+  rejected({ ...run, receipts_partial: true }, "receipts_partial");
+  rejected({ ...run, receipts_partial: false }, "receipts_partial", "--receipts-partial");
+  const first = run.receipts[0];
+  rejected({ ...run, receipts: [first, first] }, `illegal transition "${stage}" -> "${stage}"`, "--receipts-partial");
+  const unknown = { ...run, receipts: [{ kind: "transition", stage: "unknown" }] };
+  rejected(unknown, "unknown stage");
+  rejected(unknown, "unknown stage", "--receipts-partial");
+}
+NODE
+
 echo "== --replay: fake exit-script, policy unchanged -> no diff =="
 cat >"$tmp/fake-exit-script.mjs" <<'FAKE'
 #!/usr/bin/env node
@@ -5450,6 +5515,7 @@ function parseArgs(argv) {
   return a;
 }
 const args = parseArgs(process.argv.slice(2));
+if (args["receipts-partial"] !== true) throw new Error("replay omitted --receipts-partial");
 // Records every --current-head this fake was invoked with, keyed by
 // stage, so the bash test can assert on it afterward — proving
 // ai/skills/universal/retro/assets/dev-flow-stats.mjs derives a real head for a non-promoted (capped) run

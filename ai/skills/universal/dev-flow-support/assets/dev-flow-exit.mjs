@@ -23,7 +23,7 @@
 //     [--merge-base-policy <file> | --merge-base-policy-absent] \
 //     [--current-head <sha>] [--history <file> | --repo-root <dir>] \
 //     [--heads <file>] [--closure <dir>] [--validator <path>]
-//     [--verification-only] [--json]
+//     [--verification-only] [--receipts-partial] [--json]
 //
 // No --registry / --merge-base-registry / --task-targets here on purpose:
 // exit computation reads the RESOLVED policy shape (rounds, convergence,
@@ -267,6 +267,9 @@ function loadRunDir(dir) {
   const runRecordPath = path.join(dir, "run.json");
   if (!existsSync(runRecordPath)) throw new ExitIndeterminate(`run directory ${dir} has no run.json`);
   const runRecord = loadJson(runRecordPath);
+  if (Object.hasOwn(runRecord, "receipts_partial")) {
+    throw new ExitIndeterminate("run.json must not contain receipts_partial — only the caller can select partial receipts");
+  }
   // `receipts` is read by several callers before validateReceipts ever gets
   // to apply its own Array.isArray guard — latestActiveStage's for...of is
   // the first — so a present-but-non-array value threw a raw TypeError, and
@@ -352,7 +355,50 @@ function validateAdjudicationSchema(validatorPath, adjFile, passFiles) {
 // Receipt validation: run binding, chronology, finding-id uniqueness
 // ---------------------------------------------------------------------------
 
-function validateReceipts(runRecord, passes, { validatorPath, tmpDir }) {
+// Run-span edges shared with checkStageTransitionsOrder in the schema
+// validator. Escalation is an outcome. Full-run history and policy-dependent
+// skips are checked separately by the readers that have that context.
+const ALLOWED_EDGES = {
+  kickoff: new Set(["claim"]),
+  claim: new Set(["explore", "plan", "implement"]),
+  explore: new Set(["plan"]),
+  plan: new Set(["implement"]),
+  implement: new Set(["verify", "integration"]),
+  verify: new Set(["challenge", "review", "security"]),
+  challenge: new Set(["implement", "review", "security"]),
+  review: new Set(["implement", "security"]),
+  security: new Set(["integration", "implement"]),
+  integration: new Set(["implement"]),
+};
+
+function isRunStage(stage) {
+  return typeof stage === "string" && Object.hasOwn(ALLOWED_EDGES, stage);
+}
+
+function isAllowedStageEdge(from, to) {
+  return isRunStage(from) && ALLOWED_EDGES[from].has(to);
+}
+
+// Retro's comment projection can omit stages between different round
+// stages. A mid-run start alone does not imply gaps between receipts.
+function receiptTransitions(runRecord, receiptsPartial = false) {
+  const receipts = Array.isArray(runRecord.receipts) ? runRecord.receipts : [];
+  const transitions = [];
+  for (const [seq, receipt] of receipts.entries()) {
+    if (receipt?.kind !== "transition") continue;
+    if (!isRunStage(receipt.stage)) throw new ExitIndeterminate(`run.json transition at seq ${seq} names unknown stage ${JSON.stringify(receipt.stage)}`);
+    const previous = transitions.at(-1);
+    if (previous && (!receiptsPartial || previous.stage === receipt.stage) && !isAllowedStageEdge(previous.stage, receipt.stage)) {
+      throw new ExitIndeterminate(
+        `run.json receipts contain illegal transition ${JSON.stringify(previous.stage)} -> ${JSON.stringify(receipt.stage)} (seq ${previous.seq}, ${seq})`,
+      );
+    }
+    transitions.push({ ...receipt, seq });
+  }
+  return transitions;
+}
+
+function validateReceipts(runRecord, passes, { validatorPath, tmpDir, receiptsPartial = false }) {
   // A run record with no trusted identity of its own cannot bind anything
   // to it — every pass's run/initiated_by check below would otherwise
   // silently short-circuit to "nothing to compare against, so accept",
@@ -365,6 +411,7 @@ function validateReceipts(runRecord, passes, { validatorPath, tmpDir }) {
   }
   const diagnostics = [];
   const receipts = Array.isArray(runRecord.receipts) ? runRecord.receipts : [];
+  const transitionsInOrder = receiptTransitions(runRecord, receiptsPartial);
   const passSeqByName = new Map();
   receipts.forEach((r, idx) => {
     if (r.kind !== "pass") return;
@@ -395,34 +442,6 @@ function validateReceipts(runRecord, passes, { validatorPath, tmpDir }) {
   for (const [name, seq] of passSeqByName) {
     if (!passNamesOnDisk.has(name)) {
       throw new ExitIndeterminate(`run.json receipts name pass "${name}" (seq ${seq}) but no matching file exists under passes/ — receipt without evidence`);
-    }
-  }
-  // All transitions in receipt order, regardless of stage — used below to
-  // find whichever stage was ACTIVE immediately before a given pass arrived
-  // (not merely "some transition into this pass's stage happened earlier",
-  // which a stale pass arriving after the run moved on to a later stage
-  // would also satisfy).
-  const transitionsInOrder = receipts
-    .map((r, idx) => ({ ...r, seq: idx }))
-    .filter((r) => r.kind === "transition");
-
-  // Full lifecycle-edge legality (which stage-to-stage transitions are ever
-  // structurally legal — matching run.schema.json's own ALLOWED_EDGES) is
-  // deliberately NOT implemented here: this repo's own stage-regression
-  // valve (AGENTS.md) makes review -> challenge a LEGITIMATE re-entry, so a
-  // naive "no backward transition" rule would reject real trajectories, and
-  // getting the full graph right needs docs/product/domain.md's exact
-  // edges — out of scope for this pass; deferred as a P2 (see the PR's
-  // deferred findings). What IS caught here, cheaply and unambiguously
-  // regardless of which edges are legal: two transitions into the exact
-  // same stage with nothing between them is never meaningful (there is
-  // nothing a repeated "we are now in stage X" transition could legitimately
-  // record that the first one did not already).
-  for (let i = 1; i < transitionsInOrder.length; i++) {
-    if (transitionsInOrder[i].stage === transitionsInOrder[i - 1].stage) {
-      throw new ExitIndeterminate(
-        `run.json receipts contain two consecutive transitions into stage "${transitionsInOrder[i].stage}" (seq ${transitionsInOrder[i - 1].seq}, ${transitionsInOrder[i].seq}) with no transition between them`,
-      );
     }
   }
 
@@ -1730,8 +1749,9 @@ function isGatingEntry(entry) {
 // integrator pass per round (stage integration accepts exactly one --pass),
 // each schema- and run-bound, and each adjudication validated against its
 // own pass. Returns the rounds in ascending order.
-async function loadIntegrationRounds(runDir, validatorPath) {
+async function loadIntegrationRounds(runDir, validatorPath, receiptsPartial = false) {
   const { runRecord } = runDir;
+  receiptTransitions(runRecord, receiptsPartial);
   if (typeof runRecord.run_id !== "string" || !runRecord.run_id) {
     throw integrationIndeterminate("run.json has no run_id — cannot bind any integrator pass to an active run identity", "run-unbound");
   }
@@ -2549,9 +2569,12 @@ async function main() {
     return 1;
   }
 
+  const receiptsPartial = args["receipts-partial"] === true;
   let runDir;
   try {
     runDir = loadRunDir(args.run);
+    // Stage selection (including stage-not-active) assumes a valid history.
+    receiptTransitions(runDir.runRecord, receiptsPartial);
   } catch (err) {
     if (err instanceof ExitIndeterminate) {
       return indeterminate(args, err.message);
@@ -2569,7 +2592,7 @@ async function main() {
     let verdict;
     try {
       verdict = await computeIntegrationExit(
-        await loadIntegrationRounds(runDir, args.validator || DEFAULT_VALIDATOR),
+        await loadIntegrationRounds(runDir, args.validator || DEFAULT_VALIDATOR, receiptsPartial),
         resolved.rounds.integration,
         {
           ...loadRemediationPushes(runDir.runRecord, runDir.adjudications, args.run, resolved.rounds.integration, requiresCodex),
@@ -2842,6 +2865,7 @@ async function main() {
     ({ validPasses, diagnostics } = validateReceipts(runDir.runRecord, runDir.passes, {
       validatorPath,
       tmpDir,
+      receiptsPartial,
     }));
   } catch (err) {
     if (err instanceof ExitIndeterminate) {
@@ -3329,6 +3353,8 @@ if (isMain) {
 }
 
 export {
+  isRunStage,
+  isAllowedStageEdge,
   ExitIndeterminate,
   computeSplitCandidate,
   loadRunDir,

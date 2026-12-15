@@ -1,0 +1,14 @@
+{
+  "run_id": "run-transition-graph-integration-to-challenge-rejected",
+  "initiated_by": "human",
+  "receipts": [
+    {
+      "kind": "transition",
+      "stage": "integration"
+    },
+    {
+      "kind": "transition",
+      "stage": "challenge"
+    }
+  ]
+}
