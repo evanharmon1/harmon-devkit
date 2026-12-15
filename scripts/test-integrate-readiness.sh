@@ -1808,6 +1808,46 @@ mv "${fixtures}/pr.json.tmp" "${fixtures}/pr.json"
 run_gate
 assert_gate 2 indeterminate fetch-failed
 
+# harmon-devkit#2432: a deferred note the run record lacks lives only in the PR
+# body's "## Unrecorded deferred findings" section, so the gate reads it there.
+# unrecorded_case LABEL RC STATUS CONDITION SECTION — append SECTION to the
+# default body on both body surfaces and require the gate's verdict.
+unrecorded_case() {
+    local body
+    echo "==> unrecorded deferred findings: $1"
+    write_defaults
+    body="$(default_body)$(printf '\n\n%b' "$5")"
+    jq --arg body "$body" '.body = $body' \
+        "${fixtures}/closing-view.json" >"${fixtures}/closing-view.json.tmp"
+    mv "${fixtures}/closing-view.json.tmp" "${fixtures}/closing-view.json"
+    jq --arg body "$body" '.body = $body' \
+        "${fixtures}/pr.json" >"${fixtures}/pr.json.tmp"
+    mv "${fixtures}/pr.json.tmp" "${fixtures}/pr.json"
+    run_gate
+    assert_gate "$2" "$3" "$4"
+}
+unrecorded_case "an unchecked entry fails" 1 fail deferred-unsettled \
+    '## Unrecorded deferred findings\n\n- [ ] scripts/x.sh:3 — a note the record lacks'
+unrecorded_case "an unchecked starred entry fails" 1 fail deferred-unsettled \
+    '## Unrecorded deferred findings\n\n* [ ] scripts/x.sh:3 — a note the record lacks'
+unrecorded_case "an unchecked ordered entry with CRLF line ends fails" 1 fail deferred-unsettled \
+    '## Unrecorded deferred findings\r\n\r\n1. [ ] scripts/x.sh:3 — a note the record lacks\r\n'
+unrecorded_case "an unchecked entry under a level-3 subheading fails" 1 fail deferred-unsettled \
+    '## Unrecorded deferred findings\n\n### From review\n\n- [ ] scripts/x.sh:3 — a note the record lacks'
+unrecorded_case "a ticked entry passes" 0 pass ready \
+    '## Unrecorded deferred findings\n\n- [x] scripts/x.sh:3 — a note the record lacks — declined: not reachable'
+unrecorded_case "a fenced example heading opens no section" 0 pass ready \
+    '```markdown\n## Unrecorded deferred findings\n```\n\n- [ ] an unrelated task'
+unrecorded_case "a fenced heading-like line does not end the section" 1 fail deferred-unsettled \
+    '## Unrecorded deferred findings\n\n~~~sh\n# a comment\n## not a heading\n~~~\n\n- [ ] scripts/x.sh:3 — after the fence'
+unrecorded_case "an unchecked item in a later section passes" 0 pass ready \
+    '## Unrecorded deferred findings\n\n- [x] scripts/x.sh:3 — settled — filed as #12\n\n## Follow-ups\n\n- [ ] an unrelated task'
+grep -Fq 'unrecorded deferred finding(s) in the PR body not yet settled, e.g.: - [ ]' <<<"$(
+    unrecorded_case "the detail names the entry" 1 fail deferred-unsettled \
+        '## Unrecorded deferred findings\n\n- [ ] scripts/x.sh:3 — named'
+    printf '%s' "$gate_out"
+)" || fail "deferred-unsettled did not name the unrecorded entry"
+
 # ---- SKILL.md base-reconciliation contract (harmon-devkit#873, #836) -------
 # Prose, not behaviour — but the prose is the whole fix for #873, and a
 # directional distinction that quietly disappears from a document fails

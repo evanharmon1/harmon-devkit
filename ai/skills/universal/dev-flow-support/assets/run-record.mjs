@@ -2610,6 +2610,17 @@ export function runRepository(runDir, conductorRoot = process.cwd(), execute) {
 }
 
 // Shared refs resolve the lane head even when the lane worktree is elsewhere.
+// A new P2 `file` adjudication names its follow-up issue (harmon-devkit#2432):
+// the refusal message, or null. adjudicate and record-pass.sh's preflight
+// share it; both skip a byte-identical replay of an already-published round.
+export function unreferencedP2Filing(document) {
+  const unreferenced = (Array.isArray(document?.adjudications) ? document.adjudications : []).filter(
+    (entry) => entry?.disposition === 'file' && entry.adjudicated_priority === 'P2' && entry.reference?.type !== 'issue_number',
+  )
+  if (unreferenced.length === 0) return null
+  return `a P2 adjudicated file must name its follow-up issue (reference type issue_number): ${unreferenced.map((entry) => entry.finding_id).join(', ')}`
+}
+
 export function branchHead(runDir, conductorRoot = process.cwd(), execute) {
   const binding = join(runDir, 'branch.json')
   if (!existsSync(binding)) throw new Refusal(`${binding} is missing; the run is bound to no branch`)
@@ -2972,6 +2983,12 @@ const SIDE_EFFECTS = {
       if (!readFileSync(target).equals(bytes)) throw new Refusal(`${target} already exists with different content; a round is adjudicated once`)
       return null
     }
+    // A P2 filed at adjudication time names the follow-up issue it was filed
+    // as, so the filing can be found (harmon-devkit#2432). Enforced here, at
+    // write time, rather than in the schema: retained records written before
+    // this rule stay valid, and the replay above still accepts them.
+    const unreferenced = unreferencedP2Filing(document)
+    if (unreferenced !== null) throw new Refusal(unreferenced)
     const active = record.stage_transitions.at(-1).stage
     if (stage !== active) throw new Refusal(`adjudication is for stage ${stage}, but the run's active stage is ${active}`)
     const passes = receiptedPassNames(record)
