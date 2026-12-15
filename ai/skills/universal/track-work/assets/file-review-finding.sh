@@ -30,9 +30,10 @@ rendered Provenance holds "Collector scope: <area label>"; fenced text never
 counts. P3 requires the task work type and refuses --label human. A line
 already there, ticked or not, is not appended again; the append is preflighted
 and its exact edit receipt verified. A collector still labelled needs-triage is
-a blocker. With no open collector, one is filed through the same pipeline (the
-classification arguments classify it) and labelled umbrella. Stdout is the
-collector number.
+a blocker. New collectors carry umbrella and needs-triage through verification.
+If first creates race, the later writer verifies its finding on the earliest
+collector and closes its own unchanged duplicate. Stdout is the winning number
+on success or the newly created number on a post-create failure.
 When its open lines number more than N (default 10), stderr reports that a
 polish issue is due and names every open line.
 HELP
@@ -128,12 +129,15 @@ if [ "$collect" = 1 ]; then
     # Pin it, so no gh call or child helper falls back to another configured host.
     export GH_HOST=github.com
     # The collector is agent work of the task type, never a human item.
+    work_type="$(printf '%s' "$work_type" | tr '[:upper:]' '[:lower:]')"
     case "$owner_type:$work_type:$issue_type" in
     personal:task: | organization::Task) ;;
     *) die "a P3 collector requires the task work type (--work-type-label task or --issue-type Task)" ;;
     esac
     area=""
-    for label in "${labels[@]+"${labels[@]}"}"; do
+    for i in "${!labels[@]}"; do
+        label="$(printf '%s' "${labels[$i]}" | tr '[:upper:]' '[:lower:]')"
+        labels[$i]="$label"
         case "$label" in
         human) die "a P3 collector is agent work; --label human is refused" ;;
         area:*)
@@ -210,7 +214,7 @@ analyze() {
         next
       }
       section == "acceptance criteria" && !end && /[^[:space:]]/ { last = NR }
-      section == "provenance" && $0 == ENVIRON["SCOPE"] { scope = 1 }
+      section == "provenance" && tolower($0) == tolower(ENVIRON["SCOPE"]) { scope = 1 }
       END { printf "%d %d %d %d\n", start, last, end ? end : NR + 1, scope }
     ' "$1.structure"
 }
@@ -220,15 +224,37 @@ section_items() {
         awk -F: -v start="$start" -v end="$end" '$1 > start && $1 < end { sub(/^[0-9]+:/, ""); print }'
 }
 read_collector() {
-    gh issue view "$collector" --repo "$repo" --json state,title,labels,body >"$tmp/view.json" ||
-        die "could not read collector $repo#$collector"
+    local mode="${1:-ready}" attempt
+    for attempt in 1 2 3 4 5; do
+        gh issue view "$collector" --repo "$repo" --json state,title,labels,body >"$tmp/view.json" ||
+            die "could not read collector $repo#$collector"
+        jq -e --arg area "$area" '.state == "OPEN" and (.title | startswith("(P3): ")) and
+            ([.labels[].name | ascii_downcase] | index("umbrella") != null and
+             index($area) != null and index("human") == null)' "$tmp/view.json" >/dev/null ||
+            die "$repo#$collector is not an open agent $area P3 collector"
+        if jq -e 'any(.labels[]; (.name | ascii_downcase) == "needs-triage")' "$tmp/view.json" >/dev/null; then
+            [ "$mode" != pending ] || break
+            # Only a concurrent creator can be waiting on the earlier writer.
+            [ "$mode" = wait ] && [ "$attempt" -lt 5 ] ||
+                die "collector $repo#$collector still carries needs-triage; finish its classification first"
+            sleep "$attempt"
+        else
+            [ "$mode" != pending ] || die "collector $repo#$collector lost needs-triage before verification"
+            break
+        fi
+    done
+    if [ "$owner_type" = personal ]; then
+        jq -e --rawfile types "$tmp/work-types" '
+            ($types | ascii_downcase | split("\n")) as $known |
+            [.labels[].name | ascii_downcase | select(. as $l | $known | index($l))] == ["task"]
+        ' "$tmp/view.json" >/dev/null || die "collector $repo#$collector must have the task work type"
+    else
+        "$triage" native-type --repo "$repo" --issue "$collector" |
+            jq -e '.state == "set" and .name == "Task"' >/dev/null ||
+            die "collector $repo#$collector must have native Type Task"
+    fi
     jq -r '.body // ""' "$tmp/view.json" | tr -d '\r' >"$tmp/collector.md" ||
         die "could not read collector $repo#$collector"
-    jq -e --arg area "$area" '.state == "OPEN" and (.title | startswith("(P3): ")) and
-        ([.labels[].name] | index("umbrella") != null and index($area) != null)' \
-        "$tmp/view.json" >/dev/null || die "$repo#$collector is no longer an open $area P3 collector"
-    ! jq -e '[.labels[].name] | index("needs-triage") != null' "$tmp/view.json" >/dev/null ||
-        die "collector $repo#$collector still carries needs-triage; finish its classification first"
     collector_title="$(jq -r .title "$tmp/view.json")"
     analyze "$tmp/collector.md" >"$tmp/bounds"
     read -r start last end scope_found <"$tmp/bounds"
@@ -238,7 +264,7 @@ read_collector() {
     section_items --criteria >"$tmp/open" || die "could not read collector $repo#$collector criteria"
 }
 count_key() {
-    KEY="$key" awk 'sub(/^- \[[ xX]\] /, "") { sub(/ — fixed in #[0-9]+$/, ""); if ($0 == ENVIRON["KEY"]) n++ }
+    KEY="$key" awk 'sub(/^ *([-*+]|[0-9]+[.)]) \[[ xX]\] /, "") { sub(/ — fixed in #[0-9]+$/, ""); if ($0 == ENVIRON["KEY"]) n++ }
         END { print n + 0 }' "$tmp/tasks"
 }
 report_polish() {
@@ -249,56 +275,86 @@ report_polish() {
         printf 'file-review-finding: polish line: %s\n' "$open_line" >&2
     done <"$tmp/open"
 }
+# Use the paginated open connection alone. Label search can still return
+# a just-closed duplicate and make a single collector look ambiguous.
+discover() {
+    local candidates candidate
+    gh api graphql --paginate --slurp -f owner="${repo%%/*}" -f repo="${repo#*/}" \
+        -f query='query($owner:String!, $repo:String!, $endCursor:String) {
+          repository(owner:$owner, name:$repo) {
+            issues(first:100, after:$endCursor, states:OPEN, labels:["umbrella"]) {
+              pageInfo { hasNextPage endCursor }
+              nodes { number title body labels(first:100) { nodes { name } pageInfo { hasNextPage } } }
+            }
+          }
+        }' >"$tmp/pages.json" || die "could not query $area collectors"
+    jq -e 'map(.data.repository.issues) |
+        if length > 0 and all(.[]; (.nodes | type == "array") and
+            all(.nodes[]; (.number | type == "number") and (.title | type == "string") and (.body | type == "string")))
+            and .[-1].pageInfo.hasNextPage == false
+        then [.[].nodes[] | select(.title | startswith("(P3): ")) |
+            if .labels.pageInfo.hasNextPage == false then .labels = .labels.nodes
+            else error("incomplete collector labels") end] | unique_by(.number)
+        else error("incomplete issue connection") end' "$tmp/pages.json" >"$tmp/direct.json" ||
+        die "could not read $area collectors"
+    matches=""
+    candidates="$(jq -r --arg area "$area" '.[] | select(any(.labels[]; (.name | ascii_downcase) == $area)) |
+        .number' "$tmp/direct.json")" || die "could not read $area collectors"
+    while IFS= read -r candidate; do
+        [ -n "$candidate" ] || continue
+        jq -r --argjson n "$candidate" '.[] | select(.number == $n) | .body // ""' "$tmp/direct.json" |
+            tr -d '\r' >"$tmp/candidate.md"
+        analyze "$tmp/candidate.md" >"$tmp/bounds"
+        read -r _ _ _ scope_found <"$tmp/bounds"
+        [ "$scope_found" = 0 ] || matches="${matches:+$matches }$candidate"
+    done <<<"$candidates"
+}
+append_finding() {
+    local appended tries edit
+    read_collector "${1:-ready}"
+    appended=0 tries=0
+    # Append after the section's last rendered line. An issue-body edit is
+    # last-write-wins: re-reading right before the edit narrows the race
+    # (it cannot close it), and the edit is re-read and must hold it once.
+    while [ "$(count_key)" = 0 ]; do
+        LINE="$line" awk -v at="$([ "$last" -gt 0 ] && echo "$last" || echo "$start")" \
+            '{ print } NR == at { print ENVIRON["LINE"] }' "$tmp/collector.md" >"$tmp/next.md"
+        preflight "$collector_title" "$tmp/next.md"
+        edit=(gh issue edit "$collector" --repo "$repo" --body-file "$tmp/next.md")
+        "$asset_dir/verify-issue-receipt.sh" --repo-root . -- "${edit[@]}" >&2
+        cp "$tmp/collector.md" "$tmp/first.md"
+        read_collector
+        if cmp -s "$tmp/first.md" "$tmp/collector.md"; then
+            "${edit[@]}" >&2 </dev/null ||
+                die "collector $repo#$collector append failed; re-read it before retrying"
+            read_collector
+            [ "$(count_key)" = 1 ] ||
+                die "collector $repo#$collector append unverified; re-read it before retrying"
+            appended=1
+            break
+        fi
+        tries=$((tries + 1))
+        [ "$tries" -lt 3 ] ||
+            die "collector $repo#$collector changed before each of $tries edits; re-run later"
+    done
+    [ "$appended" = 1 ] || echo "file-review-finding: already collected in $repo#$collector" >&2
+}
 if [ "$collect" = 1 ]; then
     bind_repo
     line="- [ ] [CI] \`$file\` — $title (from $source_pr)"
     key="${line#- \[ \] }"
     scope="Collector scope: $area"
     labels+=(umbrella)
-    gh issue list --repo "$repo" --state open --label umbrella --label "$area" \
-        --limit 1000 --json number,title,labels,body >"$tmp/found.json" || die "could not list $area collectors"
-    matches=""
-    candidates="$(jq -r '[.[] | select(.title | startswith("(P3): ")) | .number] | sort | .[]' \
-        "$tmp/found.json")" || die "could not read $area collectors"
-    while IFS= read -r candidate; do
-        [ -n "$candidate" ] || continue
-        jq -r --argjson n "$candidate" '.[] | select(.number == $n) | .body // ""' "$tmp/found.json" |
-            tr -d '\r' >"$tmp/candidate.md"
-        analyze "$tmp/candidate.md" >"$tmp/bounds"
-        read -r _ _ _ scope_found <"$tmp/bounds"
-        [ "$scope_found" = 0 ] || matches="${matches:+$matches }$candidate"
-    done <<<"$candidates"
+    if [ "$owner_type" = personal ]; then
+        "$triage" work-types --repo "$repo" >"$tmp/work-types" || die "could not read work types"
+    fi
+    discover
     case "$matches" in
     *' '*) die "several open $area collectors ($matches); merge them before collecting" ;;
     ?*)
         collector="$matches"
-        read_collector
-        appended=0 tries=0
-        # Append after the section's last rendered line. An issue-body edit is
-        # last-write-wins: re-reading right before the edit narrows the race
-        # (it cannot close it), and the edit is re-read and must hold it once.
-        while [ "$(count_key)" = 0 ]; do
-            LINE="$line" awk -v at="$([ "$last" -gt 0 ] && echo "$last" || echo "$start")" \
-                '{ print } NR == at { print ENVIRON["LINE"] }' "$tmp/collector.md" >"$tmp/next.md"
-            preflight "$collector_title" "$tmp/next.md"
-            edit=(gh issue edit "$collector" --repo "$repo" --body-file "$tmp/next.md")
-            "$asset_dir/verify-issue-receipt.sh" --repo-root . -- "${edit[@]}" >&2
-            cp "$tmp/collector.md" "$tmp/first.md"
-            read_collector
-            if cmp -s "$tmp/first.md" "$tmp/collector.md"; then
-                "${edit[@]}" >&2 </dev/null ||
-                    die "collector $repo#$collector append failed; re-read it before retrying"
-                read_collector
-                [ "$(count_key)" = 1 ] ||
-                    die "collector $repo#$collector append unverified; re-read it before retrying"
-                appended=1
-                break
-            fi
-            tries=$((tries + 1))
-            [ "$tries" -lt 3 ] ||
-                die "collector $repo#$collector changed before each of $tries edits; re-run later"
-        done
-        [ "$appended" = 1 ] || echo "file-review-finding: already collected in $repo#$collector" >&2
+        append_finding
+        printf 'file-review-finding: verified P3 finding on %s#%s\n' "$repo" "$collector" >&2
         printf '%s\n' "$collector"
         report_polish
         exit 0
@@ -355,14 +411,23 @@ preflight "$title" "$tmp/body.md"
 
 create=(gh issue create --repo "$repo" --title "$title" --body-file "$tmp/body.md")
 for label in "${labels[@]+"${labels[@]}"}"; do create+=(--label "$label"); done
-[ "${#inapplicable[@]}" -eq 0 ] || create+=(--label needs-triage)
+if [ "$collect" = 1 ] || [ "${#inapplicable[@]}" -gt 0 ]; then create+=(--label needs-triage); fi
 [ -z "$issue_type" ] || create+=(--type "$issue_type")
 [ -z "$milestone" ] || create+=(--milestone "$milestone")
 "$asset_dir/verify-issue-receipt.sh" --repo-root . -- "${create[@]}" >&2
 issue_url="$("${create[@]}" </dev/null)" || exit $?
 issue="${issue_url##*/}"
 [[ "$issue" =~ ^[1-9][0-9]*$ ]] || die "create returned no issue number; inspect GitHub before retrying: $issue_url"
-printf '%s\n' "$issue"
+# On any failure after creation retain its number. A successful concurrent
+# creator may instead need to return the earlier collector it appended to.
+if [ "$collect" = 1 ]; then
+    trap 'printf "%s\n" "$issue"; rm -rf "$tmp"' EXIT
+    [ "$(printf '%s' "$issue_url" | tr '[:upper:]' '[:lower:]')" = \
+        "$(printf 'https://github.com/%s/issues/%s' "$repo" "$issue" | tr '[:upper:]' '[:lower:]')" ] ||
+        die "unexpected collector URL; inspect GitHub before retrying: $issue_url"
+else
+    printf '%s\n' "$issue"
+fi
 
 incomplete() {
     gh issue edit "$issue" --repo "$repo" --add-label needs-triage >&2 ||
@@ -370,13 +435,25 @@ incomplete() {
     echo "file-review-finding: incomplete filing $repo#$issue: $*; do not recreate" >&2
     exit 1
 }
-"$triage" label --repo "$repo" --issue "$issue" --impact "$impact" \
+triage_options=()
+if [ "$collect" = 1 ]; then
+    collector="$issue"
+    read_collector pending
+    [ "$(count_key)" = 1 ] || die "collector $repo#$issue missing its initial finding"
+    triage_options+=(--defer-triage-removal)
+fi
+"$triage" label --repo "$repo" --issue "$issue" "${triage_options[@]+"${triage_options[@]}"}" --impact "$impact" \
     --risk "$risk" --complexity "$complexity" --priority-ai "$priority_ai" --execute >&2 ||
     incomplete "classification/Priority (AI) application failed"
 
 # Independently read back the stored classification; a successful writer exit
 # alone is not evidence that the new issue is complete.
 stored="$(gh issue view "$issue" --repo "$repo" --json labels)" || incomplete "label read failed"
+if [ "$collect" = 1 ]; then
+    stored="$(jq '.labels[].name |= ascii_downcase' <<<"$stored")" || incomplete "invalid labels"
+    jq -e 'any(.labels[]; .name == "needs-triage")' <<<"$stored" >/dev/null ||
+        incomplete "needs-triage removed before verification"
+fi
 for label in "${labels[@]+"${labels[@]}"}" "priority-ai:$priority_ai"; do
     if [ "$owner_type" = organization ] && [ "$label" = "priority-ai:$priority_ai" ]; then continue; fi
     jq -e --arg label "$label" 'any(.labels[]; .name == $label)' <<<"$stored" >/dev/null ||
@@ -397,7 +474,7 @@ else
     jq -e 'any(.labels[]; .name | test("^tier:[^:]+$") and . != "tier:pinned")' \
         <<<"$stored" >/dev/null || incomplete "derived Tier unavailable"
 fi
-if [ "${#inapplicable[@]}" -eq 0 ]; then
+if [ "$collect" = 0 ] && [ "${#inapplicable[@]}" -eq 0 ]; then
     jq -e 'all(.labels[]; .name != "needs-triage")' <<<"$stored" >/dev/null || incomplete "needs-triage remains"
 fi
 if [ "$owner_type" = organization ]; then
@@ -423,4 +500,42 @@ if [ "$owner_type" = organization ]; then
     ' <<<"$fields" >/dev/null || incomplete "stored classification/Priority (AI) mismatch"
 fi
 [ "${#inapplicable[@]}" -eq 0 ] || incomplete "inapplicable axes still need classification"
-printf 'file-review-finding: verified %s#%s with Priority (AI) %s\n' "$repo" "$issue" "$priority_ai" >&2
+if [ "$collect" = 1 ]; then
+    # Keep the new issue unavailable until the independent checks above pass.
+    # If both writers saw an empty area, only the later one migrates its line.
+    discover
+    jq -e --argjson n "$issue" 'any(.[]; .number == $n)' "$tmp/direct.json" >/dev/null &&
+        [[ " $matches " == *" $issue "* ]] || die "collector $repo#$issue not visible after creation"
+    winner="${matches%% *}"
+    if [ "$winner" = "$issue" ]; then
+        read_collector pending
+        [ "$(count_key)" = 1 ] || die "collector $repo#$issue lost its initial finding"
+        "$triage" label --repo "$repo" --issue "$issue" --reconcile --execute >&2 ||
+            incomplete "could not reconcile verified collector"
+        read_collector
+        [ "$(count_key)" = 1 ] || die "collector $repo#$issue lost its initial finding"
+    else
+        collector="$winner"
+        append_finding wait
+        [ "$(count_key)" = 1 ] || die "could not verify finding on $repo#$winner"
+        collector="$issue"
+        read_collector pending
+        jq -e --rawfile original "$tmp/body.md" --arg title "$title" '
+            .title == $title and (.body | gsub("\r"; "") | rtrimstr("\n")) == ($original | rtrimstr("\n"))
+        ' "$tmp/view.json" >/dev/null || die "duplicate $repo#$issue changed; refusing to close it"
+        gh issue close "$issue" --repo "$repo" --reason duplicate --comment "Duplicate of $repo#$winner" >&2 </dev/null ||
+            die "could not close duplicate $repo#$issue"
+        gh issue view "$issue" --repo "$repo" --json state | jq -e '.state == "CLOSED"' >/dev/null ||
+            die "could not verify closure of duplicate $repo#$issue"
+        # A third creator may have overwritten the transfer while we closed.
+        collector="$winner"
+        read_collector
+        if [ "$(count_key)" = 0 ]; then append_finding; fi
+        [ "$(count_key)" = 1 ] || die "could not verify finding on $repo#$winner after duplicate closure"
+        report_polish
+        issue="$winner"
+    fi
+    printf 'file-review-finding: verified P3 finding on %s#%s\n' "$repo" "$issue" >&2
+else
+    printf 'file-review-finding: verified %s#%s with Priority (AI) %s\n' "$repo" "$issue" "$priority_ai" >&2
+fi

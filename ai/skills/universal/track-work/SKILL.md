@@ -1257,7 +1257,7 @@ filing. The helper independently re-reads classification, Tier, and Priority
 (AI); a failed apply or verification adds `needs-triage` and exits non-zero.
 Retain the existing number and report the blocker; never recreate it. A missing
 Tier matrix is incomplete filing, even when rating writes succeeded.
-For every new adjudication's `file` + `issue_number` reference, record
+For a standalone filing's `file` + `issue_number` adjudication reference, record
 `{type: issue_number, value: <number-or-owner/repo#number>, priority_ai: p2}`
 with the actual value written. For a split, retain that value on its issue
 reference too. The run settlement reference remains `{type, value}`; its schema
@@ -1286,14 +1286,36 @@ work, so `--label human` is refused and the work type must be `task`
 classification arguments classify the collector when one is filed. Unlike a
 `(HUMAN):` collector, only an open collector is used. When none is open, the
 helper files `(P3): Polish open findings in <area>` through the same preflight,
-receipt, classification and read-back pipeline as any other filing. Two open
-collectors for one area are refused until they are merged, and a collector still
-labelled `needs-triage` is a blocker until its classification is finished.
+receipt, classification and read-back pipeline as any other filing. The
+metadata checker derives `needs-triage` on the create receipt. Triage keeps it
+with `--defer-triage-removal` until the helper verifies the first line and
+stored classification, then `--reconcile` removes it from the winning collector.
+This reservation is best-effort. For a non-bot filing login omitted from
+`CLASSIFICATION_AGENT_LOGINS`, the classification event workflow can run
+`classification-reconcile.mjs` and clear the marker before read-back once the
+required classification is present. Include the login in that repository or
+organization variable's JSON array to exclude its events from reconciliation.
+
+For a collector filing, record only `{type: issue_number, value: <verified
+collector number>}` in the adjudication reference and omit `priority_ai`.
+The helper writes and verifies the collector's Priority (AI) only on creation.
+
+Discovery reads the paginated GraphQL `repository.issues` connection for open
+umbrellas. Label search can still return closed duplicates. Match labels and
+the scope case-insensitively. On adoption, verify the stored personal `task` label or
+organization `Task` type and refuse `human` or `needs-triage`. Two collectors
+already present before filing require manual reconciliation. If first creates
+race, the lowest number wins. The later creator waits briefly for the winner's
+classification, verifies its own line there, then closes only its own unchanged
+duplicate with a pointer to the winner. After closure it re-reads the winner,
+restores a missing line and requires the finding exactly once. A failed check
+leaves the filing unconfirmed. Inspect the printed issue before retrying.
 
 Before its first read, the helper requires a `--repo-root` remote matching
 `--repo`, on github.com: a `GH_HOST` naming another host is refused. A line
 already on the collector with the same file, finding and source, ticked or not,
-is not appended again. Otherwise the helper re-reads the body and inserts the
+is not appended again, regardless of the rendered bullet or ordered list marker.
+Otherwise the helper re-reads the body and inserts the
 line after the last rendered line of `## Acceptance
 criteria`. It runs the full metadata preflight on the next body and verifies the
 receipt for the exact `gh issue edit` argv. Immediately before the edit it
@@ -1320,8 +1342,8 @@ stderr reports `polish issue due for <owner/repo>#<n>` and names every open
 line. Folding those lines into one polish issue is a separate filing; the
 helper only reports that it is due.
 
-Integrate's grouped follow-up filing must split P3s out to this path rather than
-filing them in the group; that wiring is a follow-up filed at integration.
+Integration sends each P3 through this path before grouping P0–P2 findings.
+An all-P3 group needs no separate issue.
 
 #### Listing, ticking and pruning collector lines
 

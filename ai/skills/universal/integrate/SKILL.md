@@ -2213,15 +2213,27 @@ the document without it.
 
 - **`converged`** (two consecutive clean cycles) is the fixing ceiling: make
   no further remediation push for P2s. Settle every remaining finding without
-  a push — declined with evidence, or filed together in one follow-up issue through
-  `track-work/assets/file-review-finding.sh`. For grouped filing, select the
+  a push — declined with evidence, or filed through
+  `track-work/assets/file-review-finding.sh`. Before **every grouped filing**,
+  split out each adjudicated P3. For a P3 without a repository path,
+  never invent a `--file` or collect it — either decline an informational
+  finding with evidence or file an action through its ordinary route (a
+  `(HUMAN)` item for a repository setting or account action) and record the
+  reference in the adjudication. Send each P3 with a path to its area's P3 collector with
+  `--adjudicated-priority P3`, its own `--file`, one-line finding as `--title`,
+  reviewer, raw badge, source, one area label and complete task classification.
+  Omit `--body-file`. For a collector filing, record only
+  `{type: issue_number, value: <verified collector number>}` and omit `priority_ai`.
+  If all findings are P3 and each cites a path, skip the grouped issue.
+  Group only the remaining P0–P2 findings. From that group select the
   finding with the most severe adjudicated priority (ties: the first in the
   adjudication table). Pass that finding's `--reviewer`, `--reviewer-priority`
   and `--source-pr`, and use that same adjudicated priority for
   `--adjudicated-priority`.
   In the draft body's `## Provenance` section, list every grouped finding's own
   reviewer, badge and source as lines; the helper appends its canonical lines
-  after those entries. Then reply in each affected thread, `settle` the non-inline ones, tick the
+  after those entries. Keep each filing's own verified reference. A failed
+  filing remains unsettled. Then reply in each affected thread, `settle` the non-inline ones, tick the
   deferred entries, and go to the readiness gate. The engine enforces it as
   an invariant: while converged no P0/P1 is outstanding, so every recorded fix
   push after a cycle that closed two consecutive clean cycles is refused
