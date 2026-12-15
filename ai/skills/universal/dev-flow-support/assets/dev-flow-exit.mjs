@@ -2567,6 +2567,8 @@ async function main() {
   let runDir;
   try {
     runDir = loadRunDir(args.run);
+    // Stage selection (including stage-not-active) assumes a valid history.
+    receiptTransitions(runDir.runRecord.receipts ?? []);
   } catch (err) {
     if (err instanceof ExitIndeterminate) {
       return indeterminate(args, err.message);

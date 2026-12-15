@@ -8,6 +8,10 @@
     },
     {
       "kind": "transition",
+      "stage": "implement"
+    },
+    {
+      "kind": "transition",
       "stage": "verify"
     },
     {

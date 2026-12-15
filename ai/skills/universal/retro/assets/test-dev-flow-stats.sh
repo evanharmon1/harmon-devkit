@@ -976,6 +976,12 @@ function writeScenario(name, db) {
     schema: 2, run_id: runId, initiated_by: "human", started_at: "2026-09-01T00:00:00Z",
     stage_transitions: chain([
       { stage: "kickoff", entered_at: "2026-09-01T00:00:00Z", exit: "claimed" },
+      { stage: "claim", entered_at: "2026-09-01T00:00:10Z" },
+      { stage: "implement", entered_at: "2026-09-01T00:00:20Z" },
+      { stage: "verify", entered_at: "2026-09-01T00:00:30Z" },
+      { stage: "challenge", entered_at: "2026-09-01T00:00:40Z" },
+      { stage: "review", entered_at: "2026-09-01T00:03:00Z" },
+      { stage: "security", entered_at: "2026-09-01T00:05:00Z" },
       { stage: "integration", entered_at: "2026-09-01T00:10:00Z" },
     ]),
     interventions: chain([]), settlements: chain([]),
@@ -5422,6 +5428,63 @@ echo "$out" | jq -e '.initiated_by == "foreman"' >/dev/null || fail "foreman: ex
 # reading initiated_by out of the payload.
 out="$(node ai/skills/universal/retro/assets/dev-flow-stats.mjs --repo o/r --trusted-actor-id 9001 --json)"
 echo "$out" | jq -e '.cohort_size == 0' >/dev/null || fail "foreman: a payload claiming initiated_by=foreman must not self-authenticate under an unrelated trusted set"
+
+echo "== replay retains stages without round comments through the real exit engine =="
+node --input-type=module - "$tmp" <<'NODE'
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { buildRunDirectory, DEFAULT_EXIT_SCRIPT } from "./ai/skills/universal/retro/assets/dev-flow-stats.mjs";
+
+const fixture = "ai/schemas/fixtures/exit/earlier-stage-adjudication-with-its-pass-accepted";
+const read = (file) => JSON.parse(readFileSync(file, "utf8"));
+const { run_id, initiated_by } = read(`${fixture}/run/run.json`);
+const head = read(`${fixture}/invoke.json`)["current-head"];
+function evidence(stage, round, id) {
+  const payload = {};
+  if (stage === "integration") {
+    const pass = read("ai/schemas/fixtures/result.integrator.schema/valid/verdict-findings.json");
+    pass.run = { run_id, initiated_by };
+    payload.passes = [pass];
+  } else {
+    const pass = read(`${fixture}/run/passes/${stage}-r1-codex-cli.json`);
+    pass.payload.round = round;
+    payload.passes = [pass];
+    payload.adjudication = { ...read(`${fixture}/run/adjudications/${stage}-r1.json`), round };
+  }
+  return { dest: "issue", stage, round, payload, commentIds: [id], postedAt: id * 1000 };
+}
+
+for (const [name, trail] of [
+  ["integration", ["challenge", "review", "review:1", "security", "integration", "integration:1"]],
+  ["reentry", ["challenge", "challenge:1", "review", "review:1", "implement", "verify", "challenge", "challenge:2"]],
+  ["same-stage", ["challenge", "challenge:1", "implement", "verify", "challenge", "challenge:2", "review", "review:1", "security"]],
+]) {
+  const stages = ["kickoff", "claim", "implement", "verify", ...trail];
+  const stage_transitions = [];
+  const rounds = [];
+  stages.forEach((entry, index) => {
+    const [stage, round] = entry.split(":");
+    if (round) rounds.push(evidence(stage, Number(round), index));
+    else stage_transitions.push({ stage, entered_at: new Date(index * 1000).toISOString() });
+  });
+  const dir = buildRunDirectory({ run_id, initiated_by, stage_transitions }, rounds.reverse(), `${process.argv[2]}/${name}`);
+  const { receipts } = read(`${dir}/run.json`);
+  assert.deepEqual(receipts.map((r) => {
+    if (r.kind === "transition") return r.stage;
+    const pass = read(`${dir}/passes/${r.file}.json`);
+    return pass.role === "integrator" ? "integration:1" : `${pass.payload.stage}:${pass.payload.round}`;
+  }), stages);
+  const result = spawnSync(process.execPath, [DEFAULT_EXIT_SCRIPT, "--run", dir, "--stage", "review",
+    "--policy", `${fixture}/policy.toml`, "--current-head", head, "--verification-only", "--json"], { encoding: "utf8" });
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  const verdict = JSON.parse(result.stdout);
+  assert.equal(verdict.outcome, "converged", verdict.reason);
+  assert.deepEqual(verdict.rounds.map((r) => r.round), [1]);
+}
+assert.throws(() => buildRunDirectory({ run_id, initiated_by, stage_transitions: [{ stage: "challenge" }] },
+  [evidence("review", 1, 1)], `${process.argv[2]}/unmatched`), /no matching stage transition for review round 1/);
+NODE
 
 echo "== --replay: fake exit-script, policy unchanged -> no diff =="
 cat >"$tmp/fake-exit-script.mjs" <<'FAKE'
