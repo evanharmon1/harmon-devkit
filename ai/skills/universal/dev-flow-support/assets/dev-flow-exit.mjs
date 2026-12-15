@@ -352,6 +352,47 @@ function validateAdjudicationSchema(validatorPath, adjFile, passFiles) {
 // Receipt validation: run binding, chronology, finding-id uniqueness
 // ---------------------------------------------------------------------------
 
+// Run-span edges shared with checkStageTransitionsOrder in the schema
+// validator. Escalation is an outcome. Full-run history and policy-dependent
+// skips are checked separately by the readers that have that context.
+const ALLOWED_EDGES = {
+  kickoff: new Set(["claim"]),
+  claim: new Set(["explore", "plan", "implement"]),
+  explore: new Set(["plan"]),
+  plan: new Set(["implement"]),
+  implement: new Set(["verify", "integration"]),
+  verify: new Set(["challenge", "review", "security"]),
+  challenge: new Set(["implement", "review", "security"]),
+  review: new Set(["implement", "security"]),
+  security: new Set(["integration", "implement"]),
+  integration: new Set(["implement"]),
+};
+
+function isRunStage(stage) {
+  return typeof stage === "string" && Object.hasOwn(ALLOWED_EDGES, stage);
+}
+
+function isAllowedStageEdge(from, to) {
+  return isRunStage(from) && ALLOWED_EDGES[from].has(to);
+}
+
+// Receipts may start mid-run. Check only adjacent recorded transitions,
+// preserving their original indices even when passes separate them.
+function receiptTransitions(receipts) {
+  const transitions = [];
+  for (const [seq, receipt] of receipts.entries()) {
+    if (receipt?.kind !== "transition") continue;
+    const previous = transitions.at(-1);
+    if (previous && !isAllowedStageEdge(previous.stage, receipt.stage)) {
+      throw new ExitIndeterminate(
+        `run.json receipts contain illegal transition ${JSON.stringify(previous.stage)} -> ${JSON.stringify(receipt.stage)} (seq ${previous.seq}, ${seq})`,
+      );
+    }
+    transitions.push({ ...receipt, seq });
+  }
+  return transitions;
+}
+
 function validateReceipts(runRecord, passes, { validatorPath, tmpDir }) {
   // A run record with no trusted identity of its own cannot bind anything
   // to it — every pass's run/initiated_by check below would otherwise
@@ -365,6 +406,7 @@ function validateReceipts(runRecord, passes, { validatorPath, tmpDir }) {
   }
   const diagnostics = [];
   const receipts = Array.isArray(runRecord.receipts) ? runRecord.receipts : [];
+  const transitionsInOrder = receiptTransitions(receipts);
   const passSeqByName = new Map();
   receipts.forEach((r, idx) => {
     if (r.kind !== "pass") return;
@@ -395,34 +437,6 @@ function validateReceipts(runRecord, passes, { validatorPath, tmpDir }) {
   for (const [name, seq] of passSeqByName) {
     if (!passNamesOnDisk.has(name)) {
       throw new ExitIndeterminate(`run.json receipts name pass "${name}" (seq ${seq}) but no matching file exists under passes/ — receipt without evidence`);
-    }
-  }
-  // All transitions in receipt order, regardless of stage — used below to
-  // find whichever stage was ACTIVE immediately before a given pass arrived
-  // (not merely "some transition into this pass's stage happened earlier",
-  // which a stale pass arriving after the run moved on to a later stage
-  // would also satisfy).
-  const transitionsInOrder = receipts
-    .map((r, idx) => ({ ...r, seq: idx }))
-    .filter((r) => r.kind === "transition");
-
-  // Full lifecycle-edge legality (which stage-to-stage transitions are ever
-  // structurally legal — matching run.schema.json's own ALLOWED_EDGES) is
-  // deliberately NOT implemented here: this repo's own stage-regression
-  // valve (AGENTS.md) makes review -> challenge a LEGITIMATE re-entry, so a
-  // naive "no backward transition" rule would reject real trajectories, and
-  // getting the full graph right needs docs/product/domain.md's exact
-  // edges — out of scope for this pass; deferred as a P2 (see the PR's
-  // deferred findings). What IS caught here, cheaply and unambiguously
-  // regardless of which edges are legal: two transitions into the exact
-  // same stage with nothing between them is never meaningful (there is
-  // nothing a repeated "we are now in stage X" transition could legitimately
-  // record that the first one did not already).
-  for (let i = 1; i < transitionsInOrder.length; i++) {
-    if (transitionsInOrder[i].stage === transitionsInOrder[i - 1].stage) {
-      throw new ExitIndeterminate(
-        `run.json receipts contain two consecutive transitions into stage "${transitionsInOrder[i].stage}" (seq ${transitionsInOrder[i - 1].seq}, ${transitionsInOrder[i].seq}) with no transition between them`,
-      );
     }
   }
 
@@ -1732,6 +1746,7 @@ function isGatingEntry(entry) {
 // own pass. Returns the rounds in ascending order.
 async function loadIntegrationRounds(runDir, validatorPath) {
   const { runRecord } = runDir;
+  receiptTransitions(runRecord.receipts ?? []);
   if (typeof runRecord.run_id !== "string" || !runRecord.run_id) {
     throw integrationIndeterminate("run.json has no run_id — cannot bind any integrator pass to an active run identity", "run-unbound");
   }
@@ -3329,6 +3344,8 @@ if (isMain) {
 }
 
 export {
+  isRunStage,
+  isAllowedStageEdge,
   ExitIndeterminate,
   computeSplitCandidate,
   loadRunDir,

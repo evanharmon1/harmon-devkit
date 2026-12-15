@@ -151,6 +151,7 @@
 // violation (one per line) otherwise. A usage error (bad kind, missing
 // file, a paired flag given alone, or a --receipt-required flag missing)
 // exits 2.
+import { isRunStage, isAllowedStageEdge } from './dev-flow-exit.mjs'
 import { pathMatches } from './lib/fence-match.mjs'
 import { planGraph, issueKey, itemRepository, repository } from './run-record.mjs'
 import { validateCapAuthorizations } from './lib/cap-authorizations.mjs'
@@ -2130,32 +2131,6 @@ function checkSettlementReferenceType(document, errors) {
   }
 }
 
-// ALLOWED_EDGES — the run-span subset of docs/product/domain.md's "Dev
-// flow" lifecycle (§ Lifecycles, the `stateDiagram-v2` under "Dev flow —
-// the lifecycle of one change"): stages 1-10 (kickoff..integration, the
-// run's own defined span — see run.schema.json's stage enum $comment),
-// with every `--> escalate` edge from that diagram deliberately excluded,
-// since `escalate` is not itself a stage_transitions value — an escalated
-// run instead ends its last real transition's `exit` and sets
-// `outcome: "escalated"` (already enforced below, unrelated to this
-// table). This is an exact transcription, not a derived "any forward
-// index" approximation: challenge, for instance, can reach review or loop
-// back to implement, but — unlike a plain monotonic-index rule would
-// allow — can never jump straight to security or integration, because the
-// diagram draws no such edge.
-const ALLOWED_EDGES = {
-  kickoff: new Set(['claim']),
-  claim: new Set(['explore', 'plan', 'implement']),
-  explore: new Set(['plan']),
-  plan: new Set(['implement']),
-  implement: new Set(['verify', 'integration']),
-  verify: new Set(['challenge', 'review', 'security']),
-  challenge: new Set(['implement', 'review', 'security']),
-  review: new Set(['implement', 'security']),
-  security: new Set(['integration', 'implement']),
-  integration: new Set(['implement'])
-}
-
 // checkStageTransitionsOrder — array-wide coherence the schema's minItems/
 // per-entry required/enum keywords cannot express (no positional "first
 // item" or "permitted-edge-between-siblings" keyword in this subset
@@ -2182,13 +2157,13 @@ function checkStageTransitionsOrder(document, errors) {
       `$run.stage_transitions[0].stage: must be "kickoff" (the run's first transition), found ${JSON.stringify(transitions[0].stage)}`
     )
   }
-  let previousStage = Object.hasOwn(ALLOWED_EDGES, transitions[0].stage) ? transitions[0].stage : null
+  let previousStage = isRunStage(transitions[0].stage) ? transitions[0].stage : null
   let everVisitedIntegration = previousStage === 'integration'
   for (let index = 1; index < transitions.length; index += 1) {
     const transition = transitions[index]
-    if (!Object.hasOwn(ALLOWED_EDGES, transition.stage)) continue
+    if (!isRunStage(transition.stage)) continue
     if (previousStage !== null) {
-      const edgeListed = ALLOWED_EDGES[previousStage].has(transition.stage)
+      const edgeListed = isAllowedStageEdge(previousStage, transition.stage)
       // implement -> integration is the diagram's REMEDIATION RETURN edge
       // ("remediation fix verified and pushed") — it presupposes a prior
       // trip to integration to remediate FROM. On the run's first pass
