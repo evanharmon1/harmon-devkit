@@ -123,6 +123,7 @@ case "$1 $2" in
         umbrella task
     ;;
 'issue list')
+    [[ "$*" == *'--json number,title,body,labels'* ]] || exit 9
     case "$FR_SCENARIO" in
     list-garbage) echo 'not json' ;;
     stale-search | race-*) echo '[]' ;;
@@ -140,6 +141,11 @@ case "$1 $2" in
     ;;
 'issue close')
     [ "$3" = 42 ] || exit 9
+    if [ "$FR_SCENARIO" = race-overwrite ]; then
+        # A third creator saved a stale copy just after our verified append.
+        sed 's|docs/second.md|docs/third.md|' "$FR_COLLECTOR_BODY" >"$FR_COLLECTOR_BODY.race"
+        mv "$FR_COLLECTOR_BODY.race" "$FR_COLLECTOR_BODY"
+    fi
     touch "$FR_ROOT/closed"
     ;;
 'issue edit')
@@ -213,9 +219,11 @@ case "$1 $2" in
 'api graphql')
     if [[ "$*" == *'issues(first:'* ]]; then
         [[ "$*" == *'--paginate --slurp'* && "$*" == *'states:OPEN, labels:["umbrella"]'* ]] || exit 9
+        [[ "$*" == *'labels(first:100) { nodes { name } pageInfo { hasNextPage } }'* ]] || exit 9
         if [ "$FR_SCENARIO" = graph-fail ]; then echo '[{"data":{"repository":null}}]'; exit 0; fi
         jq -ns --arg scenario "$FR_SCENARIO" --slurpfile old "$FR_COLLECTORS" --slurpfile new "$FR_ROOT/new.json" '
-            def page($more; $nodes): {data:{repository:{issues:{pageInfo:{hasNextPage:$more},nodes:$nodes}}}};
+            def page($more; $nodes): {data:{repository:{issues:{pageInfo:{hasNextPage:$more},
+                nodes:($nodes | map(.labels = {nodes:.labels,pageInfo:{hasNextPage:false}}))}}}};
             (if ($scenario|startswith("race-")) and ($new|length)==0 then [] else $old[0] end) as $existing |
             [page(true; []),page(false; $existing + ($new[0] // []))]'
         exit 0
@@ -456,7 +464,7 @@ for owner in personal organization; do
     scenario=normal
     # A second writer is invisible until our create. Only our own new issue
     # may close, after its line is confirmed on the earlier collector.
-    for scenario in race-pending race-changed race-edit-lost race-winner; do
+    for scenario in race-pending race-overwrite race-changed race-edit-lost race-winner; do
         cp "$tmp/seed.md" "$tmp/collector.md"
         open_collectors
         if [ "$scenario" = race-winner ]; then
@@ -466,12 +474,20 @@ for owner in personal organization; do
         p3_file=docs/second.md
         result="$(run_helper)"
         case "$scenario" in
-        race-pending)
+        race-pending | race-overwrite)
             [ "$result" = 0 ] && [ "$(cat "$tmp/out")" = 7 ] || fail "race recovery: $(cat "$tmp/err")"
             grep -Fq 'gh issue close 42 --repo owner/repo --reason duplicate --comment Duplicate of owner/repo#7' "$tmp/calls" ||
                 fail 'duplicate close missing pointer to winner'
-            [ "$(open_lines)" = 2 ] && grep -Fxq -- "$(p3_line ' ' docs/second.md)" "$tmp/collector.md" ||
-                fail 'two creators lost a line'
+            [ "$(grep -Fxc -- "$(p3_line ' ' docs/second.md)" "$tmp/collector.md")" = 1 ] ||
+                fail "$scenario lost or duplicated the transferred line"
+            if [ "$scenario" = race-overwrite ]; then
+                [ "$(open_lines)" = 3 ] && grep -Fxq -- "$(p3_line ' ' docs/third.md)" "$tmp/collector.md" ||
+                    fail 'repair lost the third creator’s line'
+            else
+                [ "$(open_lines)" = 2 ] || fail 'two creators lost a line'
+            fi
+            grep -Fxq 'file-review-finding: verified P3 finding on owner/repo#7' "$tmp/err" ||
+                fail 'did not report the verified finding on the winner'
             ;;
         race-winner)
             [ "$result" = 0 ] && [ "$(cat "$tmp/out")" = 42 ] || fail 'lowest collector did not win'
@@ -502,6 +518,12 @@ for owner in personal organization; do
         [ "$(run_helper)" = 0 ] && [ "$(cat "$tmp/out")" = 42 ] || fail "decoy collector adopted: $decoy"
     done
     cp "$tmp/seed.md" "$tmp/collector.md"
+    open_collectors
+    # The strict parser must never see an unrelated area's broken Markdown.
+    jq '. + [.[0] | .number = 9 | .labels[1].name = "area:docs" | .body = "> ## Problem\n"]' \
+        "$tmp/collectors.json" >"$tmp/other-area"
+    mv "$tmp/other-area" "$tmp/collectors.json"
+    [ "$(run_helper)" = 0 ] && [ "$(cat "$tmp/out")" = 7 ] || fail "unrelated area: $(cat "$tmp/err")"
     open_collectors
     for scenario in graph-fail wrong-type human; do
         [ "$scenario" != human ] || open_collectors '' HuMaN

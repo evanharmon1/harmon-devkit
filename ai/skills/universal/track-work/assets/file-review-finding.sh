@@ -283,7 +283,8 @@ discover() {
         -f query='query($owner:String!, $repo:String!, $endCursor:String) {
           repository(owner:$owner, name:$repo) {
             issues(first:100, after:$endCursor, states:OPEN, labels:["umbrella"]) {
-              pageInfo { hasNextPage endCursor } nodes { number title body }
+              pageInfo { hasNextPage endCursor }
+              nodes { number title body labels(first:100) { nodes { name } pageInfo { hasNextPage } } }
             }
           }
         }' >"$tmp/pages.json" || die "could not query $area collectors"
@@ -291,16 +292,20 @@ discover() {
         if length > 0 and all(.[]; (.nodes | type == "array") and
             all(.nodes[]; (.number | type == "number") and (.title | type == "string") and (.body | type == "string")))
             and .[-1].pageInfo.hasNextPage == false
-        then [.[].nodes[]] else error("incomplete issue connection") end' "$tmp/pages.json" >"$tmp/direct.json" ||
+        then [.[].nodes[] | select(.title | startswith("(P3): ")) |
+            if .labels.pageInfo.hasNextPage == false then .labels = .labels.nodes
+            else error("incomplete collector labels") end]
+        else error("incomplete issue connection") end' "$tmp/pages.json" >"$tmp/direct.json" ||
         die "could not read $area collectors"
     # Search can add a candidate but can never prove our create is visible.
     gh issue list --repo "$repo" --state open --label umbrella --label "$area" \
-        --limit 1000 --json number,title,body >"$tmp/search.json" || die "could not list $area collectors"
+        --limit 1000 --json number,title,body,labels >"$tmp/search.json" || die "could not list $area collectors"
     jq -es 'if length == 2 and all(.[]; type == "array") then add | unique_by(.number)
         else error("invalid issue listing") end' "$tmp/direct.json" "$tmp/search.json" >"$tmp/found.json" ||
         die "could not read $area collectors"
     matches=""
-    candidates="$(jq -r '[.[] | select(.title | startswith("(P3): ")) | .number] | sort | .[]' \
+    candidates="$(jq -r --arg area "$area" '[.[] | select(.title | startswith("(P3): ")) |
+        select(any(.labels[]; (.name | ascii_downcase) == $area)) | .number] | sort | .[]' \
         "$tmp/found.json")" || die "could not read $area collectors"
     while IFS= read -r candidate; do
         [ -n "$candidate" ] || continue
@@ -356,6 +361,7 @@ if [ "$collect" = 1 ]; then
     ?*)
         collector="$matches"
         append_finding
+        printf 'file-review-finding: verified P3 finding on %s#%s\n' "$repo" "$collector" >&2
         printf '%s\n' "$collector"
         report_polish
         exit 0
@@ -519,7 +525,6 @@ if [ "$collect" = 1 ]; then
         collector="$winner"
         append_finding wait
         [ "$(count_key)" = 1 ] || die "could not verify finding on $repo#$winner"
-        report_polish
         collector="$issue"
         read_collector pending
         jq -e --rawfile original "$tmp/body.md" --arg title "$title" '
@@ -529,7 +534,15 @@ if [ "$collect" = 1 ]; then
             die "could not close duplicate $repo#$issue"
         gh issue view "$issue" --repo "$repo" --json state | jq -e '.state == "CLOSED"' >/dev/null ||
             die "could not verify closure of duplicate $repo#$issue"
+        # A third creator may have overwritten the transfer while we closed.
+        collector="$winner"
+        read_collector
+        if [ "$(count_key)" = 0 ]; then append_finding; fi
+        [ "$(count_key)" = 1 ] || die "could not verify finding on $repo#$winner after duplicate closure"
+        report_polish
         issue="$winner"
     fi
+    printf 'file-review-finding: verified P3 finding on %s#%s\n' "$repo" "$issue" >&2
+else
+    printf 'file-review-finding: verified %s#%s with Priority (AI) %s\n' "$repo" "$issue" "$priority_ai" >&2
 fi
-printf 'file-review-finding: verified %s#%s with Priority (AI) %s\n' "$repo" "$issue" "$priority_ai" >&2

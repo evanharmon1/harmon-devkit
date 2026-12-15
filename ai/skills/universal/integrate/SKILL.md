@@ -2218,8 +2218,10 @@ the document without it.
   split out each adjudicated P3. Send each to its area's P3 collector with
   `--adjudicated-priority P3`, its own `--file`, one-line finding as `--title`,
   reviewer, raw badge, source, one area label and complete task classification.
-  Omit `--body-file`. Record the verified collector number and `p3` on that
-  finding's adjudication. If all findings are P3, skip the grouped issue.
+  Omit `--body-file`. Record the verified collector number and set
+  `reference.priority_ai` to `p3` for the finding's adjudicated priority.
+  Adoption neither writes nor verifies the collector's Priority (AI).
+  If all findings are P3, skip the grouped issue.
   Group only the remaining P0–P2 findings. From that group select the
   finding with the most severe adjudicated priority (ties: the first in the
   adjudication table). Pass that finding's `--reviewer`, `--reviewer-priority`

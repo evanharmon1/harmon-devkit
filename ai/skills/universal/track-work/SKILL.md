@@ -1257,7 +1257,7 @@ filing. The helper independently re-reads classification, Tier, and Priority
 (AI); a failed apply or verification adds `needs-triage` and exits non-zero.
 Retain the existing number and report the blocker; never recreate it. A missing
 Tier matrix is incomplete filing, even when rating writes succeeded.
-For every new adjudication's `file` + `issue_number` reference, record
+For a standalone filing's `file` + `issue_number` adjudication reference, record
 `{type: issue_number, value: <number-or-owner/repo#number>, priority_ai: p2}`
 with the actual value written. For a split, retain that value on its issue
 reference too. The run settlement reference remains `{type, value}`; its schema
@@ -1290,6 +1290,15 @@ receipt, classification and read-back pipeline as any other filing. The
 metadata checker derives `needs-triage` on the create receipt. Triage keeps it
 with `--defer-triage-removal` until the helper verifies the first line and
 stored classification, then `--reconcile` removes it from the winning collector.
+This reservation is best-effort. For a non-bot filing login omitted from
+`CLASSIFICATION_AGENT_LOGINS`, the classification event workflow can run
+`classification-reconcile.mjs` and clear the marker before read-back once the
+required classification is present. Include the login in that repository or
+organization variable's JSON array to exclude its events from reconciliation.
+
+Record the verified collector number and `priority_ai: p3` in the finding's
+adjudication reference. Here `p3` is the finding's adjudicated priority.
+The helper writes and verifies the collector's Priority (AI) only on creation.
 
 Discovery reads the paginated GraphQL `repository.issues` connection for open
 umbrellas and supplements it with the label search. Match labels and the scope
@@ -1298,8 +1307,9 @@ organization `Task` type and refuse `human` or `needs-triage`. Two collectors
 already present before filing require manual reconciliation. If first creates
 race, the lowest number wins. The later creator waits briefly for the winner's
 classification, verifies its own line there, then closes only its own unchanged
-duplicate with a pointer to the winner. A failed check leaves the filing
-unconfirmed. Inspect the printed issue before retrying.
+duplicate with a pointer to the winner. After closure it re-reads the winner,
+restores a missing line and requires the finding exactly once. A failed check
+leaves the filing unconfirmed. Inspect the printed issue before retrying.
 
 Before its first read, the helper requires a `--repo-root` remote matching
 `--repo`, on github.com: a `GH_HOST` naming another host is refused. A line
