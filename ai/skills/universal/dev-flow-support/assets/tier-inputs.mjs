@@ -47,10 +47,30 @@
 //                   "tiers": { "implementer": "frontier" } },
 //                 // optional: attributable operator instructions only, never
 //                 // anything read from issue or PR text
-//     "pin_provenance": { "marker_trusted": true, "value_trusted": true }
+//     "pin_provenance": { "marker_trusted": true, "value_trusted": true },
 //                 // optional: whether the consumer verified who applied the
 //                 // tier:pinned marker and the pinned tier:<value> label
+//     "risk_at_start": { "value": "critical", "actor": "octocat", "trusted": true },
+//                 // schema v3 only (harmon-devkit#2262): the issue's Risk
+//                 // when the orchestration started, read from the issue's
+//                 // history ("none" when it had none), with the login that
+//                 // set it and whether that actor is trusted. Becomes
+//                 // --risk-at-start / --risk-at-start-actor /
+//                 // --risk-at-start-trusted. Without it the reader reports
+//                 // the start value missing, because a decrease since the
+//                 // start cannot be detected.
+//     "risk_accepted": "high",
+//                 // schema v3 only, beside risk_at_start: the highest Risk a
+//                 // raise during this orchestration already applied. A later
+//                 // fall below it is a decrease. Becomes --risk-accepted.
+//     "risk_decrease_confirmed": "low"
+//                 // schema v3 only: the Risk the maintainer confirmed a
+//                 // decrease to ("none" for a removed Risk). It applies only
+//                 // when it names the current Risk.
 //   }
+//   operator.orchestration_rigor (schema v3 only) is the operator's rigor
+//   instruction for the whole orchestration; operator.rigor is the one for
+//   this issue, and outranks it.
 //
 // Output (JSON on stdout): { "args": [...reader flags], "warnings": [...],
 // "inputs": {...} } — append `args` to `devflow-policy.mjs resolve`, and carry
@@ -85,7 +105,7 @@
 // never be read by the reader as a flag of its own.
 
 import { readFileSync, realpathSync } from "node:fs";
-import { policyCatalog, readBranchPolicy } from "./devflow-policy.mjs";
+import { policyCatalog, readBranchPolicy, RISK_INPUT_VALUES } from "./devflow-policy.mjs";
 import { fileURLToPath } from "node:url";
 
 // The same ladders devflow-policy.mjs requires a v2 policy to declare
@@ -133,13 +153,18 @@ function strongest(values, ladder) {
 // resolve the default with exit 0 — the silent-loss shape the reader's own
 // option allowlist closes (integration remediation 1, thread 4176257545).
 // `policy` is the CLI-injected summary (from --policy), not an input key.
-export const INPUT_KEYS = Object.freeze(["labels", "authorized_labels", "owner_type", "fields", "operator", "pin_provenance"]);
+export const INPUT_KEYS = Object.freeze(["labels", "authorized_labels", "owner_type", "fields", "operator", "pin_provenance", "risk_at_start", "risk_accepted", "risk_decrease_confirmed"]);
 // The repository owner types, spelled as GitHub's `owner.type` and triage's
 // `owner_type`. The owner type is the classification's storage mode: labels
 // on a personal-account repository, issue fields on an organization one
 // (harmon-devkit#1328).
 export const OWNER_TYPES = Object.freeze(["User", "Organization"]);
-export const OPERATOR_KEYS = Object.freeze(["rigor", "strategy", "run", "tiers"]);
+export const OPERATOR_KEYS = Object.freeze(["rigor", "orchestration_rigor", "strategy", "run", "tiers"]);
+// The start Risk's keys, and a GitHub login for the actor that set it: an
+// optional Enterprise Managed User `_shortcode` suffix, then an optional
+// `[bot]` suffix.
+export const RISK_AT_START_KEYS = Object.freeze(["value", "actor", "trusted"]);
+const LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:_[A-Za-z0-9]+)?(?:\[bot\])?$/;
 // The classification issue fields; a misspelled `rsk` would otherwise read
 // as an unclassified issue (integration remediation 2, thread 4178249112).
 export const FIELD_KEYS = Object.freeze(["risk", "complexity"]);
@@ -163,8 +188,22 @@ export function tierInputs(input = {}) {
     fields = {},
     operator = {},
     pin_provenance: provenance = {},
+    risk_at_start: riskAtStart,
+    risk_accepted: riskAccepted,
+    risk_decrease_confirmed: riskDecreaseConfirmed,
     policy = null,
   } = input;
+  // The v3 rigor inputs mean nothing to a v2 policy, whose reader refuses
+  // them; say so here, with the input's own name, rather than forward them.
+  const v3Inputs = [
+    ...(riskAtStart !== undefined ? ["risk_at_start"] : []),
+    ...(riskAccepted !== undefined ? ["risk_accepted"] : []),
+    ...(riskDecreaseConfirmed !== undefined ? ["risk_decrease_confirmed"] : []),
+    ...(operator !== null && typeof operator === "object" && Object.hasOwn(operator, "orchestration_rigor") ? ["operator.orchestration_rigor"] : []),
+  ];
+  if (v3Inputs.length > 0 && policy?.schema_version !== 3) {
+    throw new TierInputError(`${v3Inputs.join(", ")} ${v3Inputs.length === 1 ? "is a" : "are"} schema v3 input${v3Inputs.length === 1 ? "" : "s"}, but the governing policy is not schema_version 3`);
+  }
   if (!Array.isArray(labels) || labels.some((l) => typeof l !== "string")) {
     throw new TierInputError("labels must be an array of strings");
   }
@@ -362,8 +401,19 @@ export function tierInputs(input = {}) {
   }
   // Every path records a source, so the announcement and PR profile can name
   // it from this artifact (integration remediation 3, thread 4178487553). With
-  // no rigor passed, the policy's default_rigor resolves.
+  // no rigor passed, the policy's default_rigor resolves. Under schema v3 this
+  // records only what was passed: the level that resolved, and whether an
+  // orchestration instruction or the issue's Risk chose it, is the reader's
+  // run.rigor (value, source, scope) and run.risk, which the announcement and
+  // the disclosure read instead.
   if (inputs.rigor === undefined) inputs.rigor = { value: null, source: "default" };
+  // The orchestration's own rigor instruction (schema v3) is forwarded beside
+  // any issue instruction: the reader ranks them, issue first.
+  if (operator.orchestration_rigor !== undefined) {
+    const rigor = operatorSlug(operator.orchestration_rigor, "operator.orchestration_rigor");
+    args.push(`--orchestration-rigor=${rigor}`);
+    inputs.orchestration_rigor = { value: rigor, source: "operator", scope: "orchestration" };
+  }
 
   // ── strategy ─────────────────────────────────────────────────────────────
   if (operator.strategy !== undefined) {
@@ -527,6 +577,49 @@ export function tierInputs(input = {}) {
   if (classification.risk !== undefined) args.push(`--risk=${classification.risk}`);
   if (classification.complexity !== undefined) args.push(`--complexity=${classification.complexity}`);
   inputs.classification = classification;
+
+  // ── the Risk at the orchestration's start (schema v3) ────────────────────
+  // A malformed value is a usage error, never dropped: dropping it would read
+  // as "no start value", which the reader reports but cannot guard.
+  // Organization field options keep their own capitalization, as above.
+  const riskInput = (value, what) => {
+    const normalized = typeof value === "string" && ownerType === "Organization" ? value.toLowerCase() : value;
+    if (!RISK_INPUT_VALUES.includes(normalized)) {
+      throw new TierInputError(`${what} must be one of ${RISK_INPUT_VALUES.join(", ")}, got ${JSON.stringify(value)}`);
+    }
+    return normalized;
+  };
+  if (riskAtStart !== undefined) {
+    if (riskAtStart === null || typeof riskAtStart !== "object" || Array.isArray(riskAtStart)) {
+      throw new TierInputError("risk_at_start must be an object");
+    }
+    const unknown = Object.keys(riskAtStart).filter((k) => !RISK_AT_START_KEYS.includes(k));
+    if (unknown.length > 0) {
+      throw new TierInputError(`unknown risk_at_start key(s) ${unknown.join(", ")}; the keys are ${RISK_AT_START_KEYS.join(", ")}`);
+    }
+    const value = riskInput(riskAtStart.value, "risk_at_start.value");
+    const { actor = null, trusted = false } = riskAtStart;
+    if (actor !== null && (typeof actor !== "string" || !LOGIN.test(actor))) {
+      throw new TierInputError(`risk_at_start.actor must be a GitHub login, got ${JSON.stringify(actor)}`);
+    }
+    if (typeof trusted !== "boolean") throw new TierInputError(`risk_at_start.trusted must be a boolean, got ${JSON.stringify(trusted)}`);
+    args.push(`--risk-at-start=${value}`);
+    if (actor !== null) args.push(`--risk-at-start-actor=${actor}`);
+    if (trusted) args.push("--risk-at-start-trusted");
+    inputs.risk_at_start = { value, actor, trusted };
+  }
+  if (riskAccepted !== undefined) {
+    if (riskAtStart === undefined) throw new TierInputError("risk_accepted needs risk_at_start");
+    const value = riskInput(riskAccepted, "risk_accepted");
+    if (value === "none") throw new TierInputError("risk_accepted must be a Risk value: it records a raise already applied, never an unset Risk");
+    args.push(`--risk-accepted=${value}`);
+    inputs.risk_accepted = value;
+  }
+  if (riskDecreaseConfirmed !== undefined) {
+    const value = riskInput(riskDecreaseConfirmed, "risk_decrease_confirmed");
+    args.push(`--risk-decrease-confirmed=${value}`);
+    inputs.risk_decrease_confirmed = value;
+  }
 
   // ── the stored Tier and the pin ──────────────────────────────────────────
   // Ambiguity is decided over the RAW distinct unqualified tier:<value>
