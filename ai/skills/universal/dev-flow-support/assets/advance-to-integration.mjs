@@ -162,12 +162,12 @@ async function main(o, bind) {
   // Bind the advance to the exact run.json the verdict is computed from
   // (harmon-devkit#958): any record write after this read, such as an upward
   // override, refuses the transition instead of being overwritten. An override
-  // already in those bytes and not yet adjudicated is owed its pass first
+  // already in those bytes and neither revoked nor adjudicated is owed its pass first
   // (harmon-devkit#2437).
   const bound = readFileSync(join(directory, 'run.json'))
   const recordDigest = `sha256:${createHash('sha256').update(bound).digest('hex')}`
   const [override] = active === stage ? outstandingOverrides(JSON.parse(bound), directory, stage) : []
-  if (override) stop(EXIT.judgment, `an upward override of ${stage} round ${override.round} (${override.actor}) is outstanding until that round is adjudicated: dispatch its extra pass, adjudicate a pass already receipted for it, or escalate when dev-flow-exit leaves no finder to run it`)
+  if (override) stop(EXIT.judgment, `an upward override of ${stage} round ${override.round} (${override.actor}) is outstanding: dispatch its extra pass, adjudicate a pass already receipted for it, or escalate when dev-flow-exit leaves no finder to run it. An operator may withdraw a mistaken request with revoke-upward-override before receipt.`)
   const verdict = compute()
   const verification = compute('--verification-only')
   // The stage was chosen from the retained policy.json rounds; the verdict ran

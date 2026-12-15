@@ -716,8 +716,14 @@ operator may override it upward to exactly one additional pass while the
 resolved stage cap still has headroom. Before dispatch, record it with
 `run-record.mjs upward-override --stage <stage> --round <next round> --actor
 <operator> --instruction "<reason>"`, bound to the stage and its next
-unadjudicated round (§ Stage advance write), never as a free-text
-`run.json.interventions` entry, which nothing binds or spends. Above the
+unadjudicated round (§ Stage advance write). The writer verifies convergence
+from the receipted passes and adjudications for the current head under the
+recorded policy. A free-text intervention cannot authorize another pass.
+Before any pass for that round is receipted, an operator can withdraw a
+mistaken request with `run-record.mjs revoke-upward-override --stage <stage>
+--round <round> --actor <operator> --instruction "<reason>"` and the usual
+run and owner arguments. The writer keeps the grant and adds a dated,
+attributed `revocation`. Re-read the record and recompute the exit. Above the
 cap, require the explicit cap authorization below instead of treating an
 override as authority. Never override an exit downward or reinterpret
 the script's outcome.
@@ -858,7 +864,7 @@ candidate if one fails:
 Any write since that read moves the digest, so a concurrent advance or an
 upward override recorded after the verdict is never overwritten. That includes
 this orchestrator's own evidence registration. After a refusal, re-read the
-record first. If its `upward_overrides` holds an entry for this stage whose
+record first. If its `upward_overrides` holds an entry without a `revocation` for this stage whose
 round has no `adjudications/<stage>-r<round>.json` yet, the override is
 outstanding: honor it as the rule at the top of this section requires and
 dispatch that round's pass, or, when dev-flow-exit already reports action

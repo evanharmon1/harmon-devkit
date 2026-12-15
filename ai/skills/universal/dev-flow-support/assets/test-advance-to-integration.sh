@@ -168,6 +168,8 @@ f.recordRound('review')
 writeFileSync(join(f.repo, 'later.txt'), 'later\n')
 f.sh('git', ['add', '.']); f.sh('git', ['commit', '-qm', 'fix: later'])
 unchanged('head moved', () => expect(f.advance(), 4, 'judgment-needed', 'head moved past the converged round'))
+const grant = ['--stage', 'review', '--round', '2', '--actor', 'maintainer']
+unchanged('stale override', () => assert.throws(() => f.write('upward-override', ...grant, '--instruction', 'old head'), /current head/))
 f.sh('git', ['reset', '-q', '--hard', f.head])
 // The shipped engine never advances past a moved head, but a supplied
 // (merge-base) engine is not this one: an advance whose last round reviewed
@@ -363,9 +365,26 @@ assert.match(owed.stderr, /upward override of review round 2 \(maintainer\) is o
 assert.equal(readFileSync(join(o.dir, 'run.json'), 'utf8'), overridden, 'an owed override leaves run.json unchanged')
 assert.equal(calls(), '', 'no gate or GitHub call while an override is owed')
 o.recordRound('review', { round: 2 })
+assert.throws(() => o.write('revoke-upward-override', '--stage', 'review', '--round', '2', '--actor', 'maintainer', '--instruction', 'too late'), /no outstanding/)
 expect(o.advance(), 0, 'progress', 'spent upward override')
 assert.equal(o.stages().at(-1), 'integration')
 console.log('PASS: an outstanding upward override stops the chain; adjudicating its round spends it')
+
+const revoked = fixture({ converge: ['challenge', 'review'] })
+revoked.write('upward-override', ...grant, '--instruction', 'one more pass')
+revoked.write('revoke-upward-override', ...grant, '--instruction', 'requested in error')
+resetStubs()
+expect(revoked.advance(), 0, 'progress', 'revoked upward override')
+assert.equal(revoked.stages().at(-1), 'integration')
+console.log('PASS: revocation allows the chain to advance without the extra round')
+
+const pending = fixture({ converge: ['challenge'] })
+pending.write('transition', '--stage', 'review', '--exit', 'fixture', ...pending.bound('challenge'))
+pending.recordRound('review', { p2: true, status: 0 })
+put(join(pending.dir, 'verdict.json'), { stage: 'review', outcome: 'converged', action: 'advance', rounds_counted: 1 })
+assert.throws(() => pending.write('upward-override', ...grant, '--instruction', 'premature'), /continue\/below_threshold/)
+assert.equal(read(join(pending.dir, 'run.json')).upward_overrides, undefined)
+console.log('PASS: a nonconverged adjudication cannot be overridden using a stale verdict')
 
 const usage = spawnSync('bash', [command], { encoding: 'utf8' })
 assert.equal(usage.status, 2); assert.equal(usage.stdout, ''); assert.match(usage.stderr, /usage: /)

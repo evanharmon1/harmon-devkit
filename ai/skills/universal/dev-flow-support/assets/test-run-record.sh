@@ -5086,13 +5086,19 @@ ROWS
 # that round is adjudicated; no transition leaves the stage while one is.
 (
     ov=run-override
+    # Use the isolated tools repository's committed policy and real branch.
+    repo="$tool_root"
+    state="$repo/.git/dev-flow-v2"
+    git -C "$repo" branch "fixture-$ov" HEAD
     new_run "$ov"
     write_plan s-override 902437:run-override
     acquire s-override alice
     ov_dir="$state/runs/$ov"
     ov_run="$ov_dir/run.json"
     printf '{"branch":"fixture-%s"}\n' "$ov" >"$ov_dir/branch.json"
-    printf '{"rounds":{"challenge":2,"review":1}}\n' >"$ov_dir/policy.json"
+    node "$asset_dir/devflow-policy.mjs" resolve --policy "$repo/.devflow.toml" --registry "$repo/agent-registry.json" \
+        --taskfile-dir "$source_root" --rigor standard --json >"$tmp/ov-policy.json"
+    cp "$tmp/ov-policy.json" "$ov_dir/policy.json"
     ow() { (cd "$repo" && RUN_RECORD_OWNER_TOKEN="$(token_for s-override)" node "$writer" "$@" --slate s-override --session alice --run-id "$ov") </dev/null; }
     minute=1
     for stage in claim implement verify challenge; do
@@ -5112,13 +5118,25 @@ ROWS
         eval "$mutate"
         read -r -a extra <<<"$args"
         expect_refused "$label" "$pattern" ow "${override[@]}" "${extra[@]}"
-        printf '{"rounds":{"challenge":2,"review":1}}\n' >"$ov_dir/policy.json"
+        cp "$tmp/ov-policy.json" "$ov_dir/policy.json"
         cmp -s "$ov_run" "$tmp/override-open.json" || fail "$label: refusal changed the record"
     done <<'ROWS'
 stage not open|is not the run's open stage|:|--stage review --round 2
 not the next round|next unadjudicated challenge round, 2|:|--stage challenge --round 3
 above the cap|record a cap authorization (authorize-cap) instead|printf '{"rounds":{"challenge":1,"review":1}}\n' >"$ov_dir/policy.json"|--stage challenge --round 2
 ROWS
+    expect_refused 'adjudication filename without a converged verdict' 'converged' ow "${override[@]}" --stage challenge --round 2
+    rm "$ov_dir/adjudications/challenge-r1.json"
+    head="$(git -C "$repo" rev-parse HEAD)"
+    jq --arg id "$ov" --arg head "$head" '
+        .run.run_id = $id | .head = $head | .payload.reviewed_head = $head | .producer.tier = "apex"
+        | .produced_at = "2026-01-01T00:05:00Z"
+    ' "$repo/ai/schemas/fixtures/result.challenger.schema/valid/empty-findings.json" >"$tmp/ov-pass.json"
+    jq -n --arg id "$ov" --arg head "$head" \
+        '{schema:2,run_id:$id,stage:"challenge",round:1,reviewed_head:$head,adjudications:[]}' >"$tmp/ov-adj.json"
+    ow receipt --pass "$tmp/ov-pass.json" >/dev/null
+    ow adjudicate --file "$tmp/ov-adj.json" >/dev/null
+    ow ledger --stage challenge >/dev/null
     ow "${override[@]}" --stage challenge --round 2 >/dev/null || fail 'the upward override was not recorded'
     jq -e '.upward_overrides == [{stage: "challenge", round: 2, actor: "maintainer", instruction: "one more challenge pass", at: "2026-01-01T00:06:00Z"}]' "$ov_run" >/dev/null ||
         fail 'the upward override was not recorded bound to its stage and round'
@@ -5139,6 +5157,17 @@ ROWS
     cmp -s "$ov_run" "$tmp/override-recorded.json" || fail 'a refused transition rewrote the overridden record'
     no_candidates 'transition over an outstanding override'
     pass 'no transition, bound advance or unbound fix dispatch, leaves a stage while its upward override is outstanding'
+    revoke=(revoke-upward-override --stage challenge --round 2 --actor supervisor --instruction 'withdraw mistaken extra pass')
+    expect_refused 'backdated revocation' 'before the override' ow "${revoke[@]}" --at 2026-01-01T00:05:00Z
+    ow "${revoke[@]}" --at 2026-01-01T00:07:00Z >/dev/null
+    jq -e '.upward_overrides[0] | .actor == "maintainer" and .revocation ==
+        {actor:"supervisor", instruction:"withdraw mistaken extra pass", at:"2026-01-01T00:07:00Z"}' "$ov_run" >/dev/null ||
+        fail 'revocation lost the grant or its attribution'
+    expect_refused 'duplicate revocation' 'no outstanding' ow "${revoke[@]}" --at 2026-01-01T00:08:00Z
+    expect_refused 'old binding after revocation' 'changed since the advance was computed' \
+        ow transition --stage review --exit converged --at 2026-01-01T00:08:00Z "${binding[@]}"
+    advance_bound "$ov" challenge ow transition --stage review --exit converged --at 2026-01-01T00:08:00Z >/dev/null
+    pass 'an attributed revocation preserves the grant and permits a newly bound advance'
 )
 
 # The advance holds the monitor's pointer lock from its generation check
@@ -5165,6 +5194,54 @@ writeFileSync(held, `${process.pid}\n`)
 while (!existsSync(release)) await new Promise((resolve) => setTimeout(resolve, 50))
 unlock()
 JS
+# Observe real owner probes. Fail only the specified owner's lookup, never
+# the contender's own stamp. The 22nd observation is past the stale window.
+mkdir "$tmp/probe-bin"
+cat >"$tmp/probe-bin/ps" <<'SH'
+#!/usr/bin/env bash
+if [ "${!#}" = "$OBSERVE_PID" ]; then
+    echo x >>"$PROBES"
+    if [ "$(wc -l <"$PROBES")" -ge "$OBSERVATIONS" ]; then touch "$PROBES.ready"; fi
+    if [ "$OBSERVATIONS" -gt 1 ]; then exit 1; fi
+fi
+exec "$REAL_PS" "$@"
+SH
+chmod +x "$tmp/probe-bin/ps"
+export REAL_PS
+REAL_PS="$(command -v ps)"
+(
+    for language in node monitor; do
+        xl="run-probe-$language"
+        new_record "$xl"
+        printf 'fixture\n' >"$state/runs/$xl/owner-slate"
+        pointer="$(pointer_for_run "$xl")"
+        touch "$tmp/$xl.release"
+        if [ "$language" = node ]; then
+            contender=(node "$tmp/hold-pointer-lock.mjs" "$writer" "$pointer" "$tmp/$xl.held" "$tmp/$xl.release")
+        else
+            contender=("$monitor" activate --active-state "$pointer" --run-id "$xl" --branch "fixture-$xl"
+                --expected-predecessor absent --expected-generation 0 --registry-revision "$(git -C "$repo" rev-parse HEAD)"
+                --writer feature-owner --repo-root "$repo")
+        fi
+        ln -s "$tmp/missing" "$pointer.lock"
+        rc=0
+        timeout 10 "${contender[@]}" >"$tmp/$xl.out" 2>&1 || rc=$?
+        { [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ] && [ -L "$pointer.lock" ] && grep -qF 'lock is not a file' "$tmp/$xl.out"; } ||
+            fail "$language did not refuse a dangling lock promptly (exit $rc): $(cat "$tmp/$xl.out")"
+        rm "$pointer.lock"
+        stamp="$(monitor_stamp "$$" "$(process_start "$$")")"
+        printf '%s\n' "$stamp" >"$pointer.lock"
+        PATH="$tmp/probe-bin:$PATH" OBSERVE_PID="$$" PROBES="$tmp/$xl.probes" OBSERVATIONS=22 \
+            "${contender[@]}" >"$tmp/$xl.out" 2>&1 &
+        child=$!
+        track_background "$child"
+        wait_for_file "$tmp/$xl.probes.ready" "$language failed to preserve a live owner through 22 failed probes"
+        [ "$(cat "$pointer.lock")" = "$stamp" ] || fail "$language broke a live owner's lock on failed probes"
+        rm "$pointer.lock"
+        wait "$child" || fail "$language failed after release: $(cat "$tmp/$xl.out")"
+        pass "$language refuses dangling locks and preserves the owner when ps fails"
+    done
+)
 (
     lk=run-locks
     new_run "$lk"
@@ -5173,7 +5250,9 @@ JS
     lk_dir="$state/runs/$lk"
     lk_run="$lk_dir/run.json"
     lk_pointer="$(pointer_for_run "$lk")"
-    printf '{"branch":"fixture-%s"}\n' "$lk" >"$lk_dir/branch.json"
+    # Keep activate's full branch binding and match the writer's owner slate.
+    jq '.dispatch_admission.slate = "s-locks"' "$lk_run" >"$tmp/locks-run.json"
+    mv "$tmp/locks-run.json" "$lk_run"
     lw() { (cd "$repo" && RUN_RECORD_OWNER_TOKEN="$(token_for s-locks)" node "$writer" "$@" --slate s-locks --session alice --run-id "$lk") </dev/null; }
     minute=1
     for stage in claim implement verify challenge; do
@@ -5213,6 +5292,49 @@ JS
     [ ! -e "$lk_pointer.lock" ] || fail 'the advance left the pointer lock behind'
     jq -e '.stage_transitions[-1].stage == "review"' "$lk_run" >/dev/null || fail 'the advance did not publish'
     pass "the advance breaks a dead monitor owner's pointer lock and releases its own"
+
+    # Pause the real writer at the last possible point before publication.
+    # A monitor that actually probes its PID has lost the lock acquisition.
+    cp "$tmp/locks-open.json" "$lk_run"
+    cat >"$tmp/pause-rename.mjs" <<'JS'
+import fs from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
+const rename = fs.renameSync
+fs.renameSync = (from, to) => {
+  if (to === process.env.PAUSE_RUN) {
+    fs.writeFileSync(to + '.paused', String(process.pid))
+    const deadline = Date.now() + 30000
+    while (!fs.existsSync(to + '.resume')) {
+      if (Date.now() > deadline) throw Error('timed out waiting for the monitor')
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25)
+    }
+  }
+  return rename(from, to)
+}
+syncBuiltinESMExports()
+JS
+    PAUSE_RUN="$lk_run" NODE_OPTIONS="--import=\"$tmp/pause-rename.mjs\"" \
+        lw transition --stage review --exit converged --at 2026-01-01T00:11:00Z "${binding[@]}" >"$tmp/paused.out" 2>&1 &
+    racer=$!
+    track_background "$racer"
+    wait_for_file "$lk_run.paused" 'writer did not pause before rename'
+    paused_pid="$(cat "$lk_run.paused")"
+    [ "$(cut -d'|' -f1 "$lk_pointer.lock")" = "$paused_pid" ] || fail 'writer released the pointer lock before rename'
+    PATH="$tmp/probe-bin:$PATH" OBSERVE_PID="$paused_pid" PROBES="$tmp/bump" OBSERVATIONS=1 \
+        "$monitor" activate --active-state "$lk_pointer" --run-id "$lk" --branch "fixture-$lk" \
+        --expected-predecessor "$lk" --expected-generation 2 --registry-revision "$(git -C "$repo" rev-parse HEAD)" \
+        --writer feature-owner --repo-root "$repo" >"$tmp/bump.out" 2>&1 &
+    activator=$!
+    track_background "$activator"
+    wait_for_file "$tmp/bump.ready" 'monitor did not contend for the paused writer lock'
+    cmp -s "$lk_run" "$tmp/locks-open.json" || fail 'advance published before resume'
+    [ "$(jq .generation "$lk_pointer")" = 2 ] || fail 'monitor bumped generation during publication'
+    touch "$lk_run.resume"
+    wait "$racer" || fail "paused writer failed: $(cat "$tmp/paused.out")"
+    wait "$activator" || fail "monitor failed after publication: $(cat "$tmp/bump.out")"
+    [ "$(jq .generation "$lk_pointer")" = 3 ] && jq -e '.stage_transitions[-1].stage == "review"' "$lk_run" >/dev/null ||
+        fail 'writer and monitor did not both publish after resume'
+    pass 'a real activation cannot bump generation between the advance check and rename'
 )
 (
     # The monitor's activate waits on a live Node owner past its two-second

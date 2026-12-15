@@ -638,12 +638,14 @@ on with the inline procedure.
    `run.json`, re-run step 4.4's exit command on those bytes, and bind the
    advance to that digest and verdict; a digest refusal is then never the
    routine first result (`/review` § Stage advance write). Before advancing,
-   read `run.json`'s `upward_overrides`: an entry for this stage whose round
-   has no `adjudications/<stage>-r<round>.json` yet is outstanding, so
+   read `run.json`'s `upward_overrides`. An entry for this stage is outstanding
+   while it has no `revocation` and its round has no
+   `adjudications/<stage>-r<round>.json`. For an outstanding override,
    dispatch that round's pass, or, when dev-flow-exit already reports action
    adjudicate for a pass receipted for that round, adjudicate that pass
-   instead, rather than advancing (the writer refuses the advance until it is
-   adjudicated). A retry of a landed advance repeats its
+   instead. An operator may withdraw a mistaken request before receipt with
+   `run-record.mjs revoke-upward-override` (§ Stage advance write in `/review`).
+   Recompute the verdict and digest after a withdrawal. A retry of a landed advance repeats its
    explicit `--at`; without one it is refused.
    Publish the PR-body projection (`policy-disclosure` and
    `deferred-findings`) with `render-dev-flow.sh`'s `publish` subcommand as
