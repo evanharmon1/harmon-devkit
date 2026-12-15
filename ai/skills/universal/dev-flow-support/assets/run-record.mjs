@@ -16,6 +16,8 @@
 //                                --pre-cycle-verification-updated-at TS --pre-cycle-verification-digest sha256:HEX
 //                                [--pre-cycle-batch FILE]]
 //                               [--finder-state SLUG=CANONICAL_PATH]...
+//   run-record.mjs recover-remediation --slate ID --session ID --run-id ID --transition-index N
+//                                     --remediation-head SHA --remediation-findings ID,ID,... [--at TS]
 //   run-record.mjs authorize-cap --slate ID --session ID --run-id ID --stage challenge|review|integration --round N --actor ID --instruction TEXT [--at TS]
 //   run-record.mjs upward-override --slate ID --session ID --run-id ID --stage challenge|review --round N --actor ID --instruction TEXT [--at TS]
 //   run-record.mjs intervention --slate ID --session ID --run-id ID --kind asked|other|prompt --note TEXT [--ruling FILE] [--at TS]
@@ -139,6 +141,7 @@ import { hostname, tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { validateResolvedPolicy } from './devflow-policy.mjs'
+import { RECOVERY_PREFIX, loadRunDir, recoveredRemediations, validatedIntegrationPasses } from './dev-flow-exit.mjs'
 import { classifyIntegrationFinders } from './lib/integration-finder-requirements.mjs'
 import { authenticateCheckerCycle, authenticateIntegratorReceipt, authenticatePreCycleRemediation, integratorReceiptObservationErrors } from './lib/integrator-receipt-auth.mjs'
 import { AUTHORITY_NOTE_PREFIX, assertRemediationReviewSettled, unreceiptedReviewReservations, releasedReviewReservation, authorityIdentity, authorityNote, consumedRequestTimes, retainedAuthorities, retainedCarryPredecessor, retainedCarryReplay, retainedCycleOrigin, retainedCycleOriginEntry, retainedRetryReservation, retainedReservation, sameAuthoritySnapshot, validateAuthority } from './lib/integrator-review-authority.mjs'
@@ -1278,6 +1281,18 @@ const MUTATORS = {
     if (checkAdvanceBinding(record, args, context)) return null
     guardTimestamp(record, args.at)
     const remediation = remediationRecord(record, stage, args)
+    if (!remediation && stage === 'integration' && record.stage_transitions.some((t) => t.stage === 'integration')) {
+      const runDir = join(context.root, 'runs', record.run_id)
+      const reviewed = terminalReviewHistory(record, runDir).flatMap((entry) => entry.cycles)
+        .filter((cycle) => cycle.carried || [0, 10].includes(cycle.exit_code)).at(-1)
+      // With review history the exit reader counts *every* bare return as
+      // unrecorded. An unchanged head cannot stand in for a new fix push.
+      if (reviewed) {
+        const { head } = branchHead(runDir)
+        const reason = head === reviewed.head ? 'head is unchanged since review' : `last reviewed head was ${reviewed.head}`
+        throw new Refusal(`integration re-entry at ${head} (${reason}): record the pushed head with --remediation-head and --remediation-findings`)
+      }
+    }
     const preCycle = preCycleRemediationRecord(record, stage, args, remediation, context)
     let afterValidate = null
     if (preCycle) {
@@ -1356,6 +1371,23 @@ const MUTATORS = {
     record.interventions.push({ kind: 'other', at: args.at, note: `upward override: ${stage} round ${round} (${args.actor}): ${args.instruction}` })
     return `upward override (${stage} round ${round})`
   },
+  'recover-remediation'(record, args, context) {
+    if (record.outcome !== null) throw new Refusal('cannot recover a remediation on a closed run')
+    guardTimestamp(record, args.at)
+    if (!/^(0|[1-9][0-9]*)$/.test(args['transition-index'])) throw new UsageError('--transition-index must be a zero-based index')
+    const index = Number(args['transition-index'])
+    const remediation = remediationRecord(record, 'integration', args)
+    if (!remediation) throw new UsageError('--remediation-head and --remediation-findings are required')
+    const note = RECOVERY_PREFIX + JSON.stringify({ index, ...remediation })
+    record.interventions.push({ kind: 'other', at: args.at, note })
+    try {
+      const run = loadRunDir(join(context.root, 'runs', record.run_id))
+      recoveredRemediations(record, validatedIntegrationPasses(run))
+    } catch (error) {
+      throw new Refusal(error.message)
+    }
+    return `remediation recovery for stage_transitions[${index}]`
+  },
   intervention(record, args, context) {
     if (!['asked', 'other', 'prompt'].includes(args.kind)) throw new UsageError('--kind must be asked, other or prompt')
     const prompt = {}
@@ -1370,6 +1402,7 @@ const MUTATORS = {
       throw new UsageError('prompt fields require --kind prompt')
     }
     if (typeof args.note !== 'string' || args.note.trim() === '') throw new UsageError('--note is required')
+    if (args.note.trimStart().startsWith(RECOVERY_PREFIX)) throw new Refusal('use recover-remediation to record a remediation recovery')
     if (args.note.trimStart().startsWith(AUTHORITY_NOTE_PREFIX)) {
       throw new Refusal('integration review authority is recorded only by integration-review-capture')
     }
@@ -3507,7 +3540,7 @@ const VALUE_FLAGS = new Set([
   'slate', 'session', 'owner-token', 'run-id', 'stage', 'exit', 'at', 'kind', 'note', 'ruling', 'number', 'url',
   'decision', 'command', 'answered-by',
   'head', 'fingerprint', 'gate', 'outcome', 'milestone', 'issues', 'reason',
-  'remediation-head', 'remediation-findings', 'finder-state', 'from-stage', 'record-digest', 'generation',
+  'remediation-head', 'remediation-findings', 'transition-index', 'finder-state', 'from-stage', 'record-digest', 'generation',
   'pre-cycle-finding-id', 'pre-cycle-original-priority', 'pre-cycle-adjudicated-priority',
   'pre-cycle-source-head', 'pre-cycle-source-comment-id', 'pre-cycle-source-actor-id',
   'pre-cycle-source-created-at', 'pre-cycle-source-updated-at', 'pre-cycle-source-digest', 'pre-cycle-verification-head',
@@ -3632,7 +3665,7 @@ function main(argv) {
   }
   if (Object.hasOwn(SIDE_EFFECTS, command ?? '')) return sideEffectWrite(command, parseFlags(rest))
   if (!Object.hasOwn(MUTATORS, command ?? '')) {
-    throw new UsageError('run-record.mjs transition|authorize-cap|upward-override|intervention|bind-pr|promote|close|prune [--dry-run] [--repo-root DIR]|solo-init|lane-init|receipt|adjudicate|ledger|lock … (see the header)')
+    throw new UsageError('run-record.mjs transition|recover-remediation|authorize-cap|upward-override|intervention|bind-pr|promote|close|prune [--dry-run] [--repo-root DIR]|solo-init|lane-init|receipt|adjudicate|ledger|lock … (see the header)')
   }
   return recordMutation(command, parseScopeFlags(parseFlags(rest, VALUE_FLAGS, BOOLEAN_FLAGS, new Set(['finder-state']))))
 }

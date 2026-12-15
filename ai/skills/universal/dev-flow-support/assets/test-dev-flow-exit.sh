@@ -1457,6 +1457,24 @@ await assert.rejects(()=>computeIntegrationExit([round(1,10,[entry]),round(3)],5
 console.log('settlement gap, cap and remediation fixtures OK');
 JS
 
+echo "== a recovered remediation is revalidated on every exit read =="
+recovered="$exit_fixtures/integration-recovered-reentry-accepted"
+cp -R "$recovered/run" "$scratch/recovered"
+for change in \
+    '.interventions = []' \
+    '.interventions += .interventions' \
+    '.interventions[0].note |= sub("020202"; "030303")' \
+    '.interventions[0].note |= sub("integration-r1"; "integration-r2")' \
+    '.receipts[-1].file = "integration-r1-integrator"' \
+    '.stage_transitions[-1].remediation = {head:("02" * 20), findings:[]}'; do
+    jq "$change" "$recovered/run/run.json" >"$scratch/recovered/run.json"
+    rc=0
+    node ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs --stage integration --json \
+        --run "$scratch/recovered" --policy "$recovered/policy.toml" >"$scratch/recovery.json" || rc=$?
+    [ "$rc" -eq 2 ] && grep -Eq 'without a remediation record|invalid remediation recovery' "$scratch/recovery.json" ||
+        fail "exit reader did not reject recovery mutation $change (exit $rc)"
+done
+
 echo "== conformance fixture corpus (ai/schemas/fixtures/exit/) =="
 [ -d ai/schemas/fixtures/exit ] || fail "missing ai/schemas/fixtures/exit/"
 node ai/skills/universal/dev-flow-support/assets/lib/run-exit-fixtures.mjs
