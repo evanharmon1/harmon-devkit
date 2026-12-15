@@ -2313,12 +2313,11 @@ reviewed immediately after it and the complete set of integration finding
 IDs adjudicated `fix` during the preceding integration visit.
 
 ```sh
-node "$support_dir/run-record.mjs" recover-remediation --slate <slate> --session <session> --run-id <run> \
+node "$support_dir/run-record.mjs" recover-remediation --slate <slate> --session <session> --owner-token <token> --run-id <run> \
   --transition-index <index> --remediation-head <pushed SHA> --remediation-findings <id>,<id>
 ```
 
-Supply the owner token through the usual `RUN_RECORD_OWNER_TOKEN` caller
-contract. The command appends an intervention and preserves the original
+The command appends an intervention and preserves the original
 transitions and receipts. Re-run the integration exit check. It verifies
 the same evidence and counts the push at its original re-entry time.
 If the reviews cannot establish the head and fixes, stop and escalate.
