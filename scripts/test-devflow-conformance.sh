@@ -1562,10 +1562,6 @@ const refused = [
   ["a rounds table without fix_pushes", (d) => { delete d.rounds.standard.fix_pushes; }, {}, /missing numeric "fix_pushes"/],
   ["forensic below two rounds", (d) => { d.rounds.forensic.min_rounds = 1; }, { rigor: "forensic" }, /forensic rigor requires min_rounds >= 2/],
   ["a missing breadth table", (d) => { d.rigor.standard.breadth = "missing"; }, {}, /\[breadth\.missing\] is missing/],
-  ["parallel orchestrate exceeds the cursory lane budget", null, { strategy: "orchestrate", rigor: "cursory" },
-    /strategy "orchestrate" .* is incompatible with \[breadth\.cursory\] \(max_parallel_agents=1, max_agent_runs=2\): needs max_parallel_agents >= 2/],
-  ["an explicit breadth override limits agent runs", (d) => { d.breadth.light.max_agent_runs = 1; },
-    { strategy: "orchestrate", breadth: "light" }, /incompatible with \[breadth\.light\].*needs max_agent_runs >= 2/],
   ["a gates pointer at a settings table", (d) => { d.rigor.standard.gates = "cost"; }, {}, /\[gates\.cost\] is missing/],
   ["v3 options against a v2 policy", "v2", { profile: "fleet" }, /--profile select schema v3 orchestration settings/],
   // harmon-devkit#2262: [rigor.by_risk] is checked on every resolution, and

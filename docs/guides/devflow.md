@@ -96,17 +96,43 @@ profile. A profile replaces a label value with a `profile-override` warning.
 `--profile`, `--lanes` and `--max-in-flight` are refused against a policy that
 is not v3.
 
-The reader reports breadth, gates and the checker tier keys exactly as the file
-has them and derives nothing from them. Tier offsets
-([#2263](https://github.com/evanharmon1/harmon-devkit/issues/2263)), breadth
-([#2264](https://github.com/evanharmon1/harmon-devkit/issues/2264)) and gates
-([#2265](https://github.com/evanharmon1/harmon-devkit/issues/2265)) give them
-meaning. Until those land and v3 registry cross-validation exists, a v3
-resolution always exits 3 (resolved, indeterminate) and never 0. `--risk` is
-applied to the rigor (below). The other tier inputs (`--complexity`,
-`--stored-tier`, `--pinned-tier`, `--tier-overrides`, `--tier-labels`) are
-reported as not applied. Per-run finder selection and overrides are refused for
-a v3 file.
+The reader resolves `challenge_finders` and `review_finders` as counts per
+round. Supply `--finder-evidence <file.json>` to identify the implementer's
+family and map each available finder ID to its family. For example, this
+snapshot reports two available finders for a GPT implementer.
+
+```json
+{
+  "implementer_family": "gpt",
+  "available": { "codex-adversarial": "gpt", "gemini-reviewer": "gemini" }
+}
+```
+
+Omitting the file leaves availability unknown. An empty `"available": {}`
+means no finder is usable. For each enabled stage, the reader selects from
+its configured list, preferring distinct families and families other than the
+implementer's. List order breaks ties. A `finder-list-short` warning identifies
+each breadth level that requests more finders than the stage lists, even if
+the run selected another level.
+
+When at least one finder is usable but fewer than requested,
+`[breadth].on_shortfall = "disclose"` (the default) selects the available
+finders and records a `finder-shortfall` exception. With `"refuse"`, resolution
+fails with exit 1, even without evidence if the configured list is already
+too short. An enabled stage with no usable finder fails under either setting.
+
+`max_parallel_agents` limits concurrent sub-agents and `max_agent_runs` limits
+their total runs for the lane's own work. Neither counts the lane lead or
+review passes dispatched by the flow. V3 leaves compatibility between the
+strategy and this budget unchecked.
+
+A successful v3 resolution always exits 3 (resolved, indeterminate). Registry
+cross-validation, tier offsets
+([#2263](https://github.com/evanharmon1/harmon-devkit/issues/2263)) and gate
+semantics ([#2265](https://github.com/evanharmon1/harmon-devkit/issues/2265))
+are still pending. The reader applies `--risk` to rigor (below) and reports
+`--complexity`, `--stored-tier`, `--pinned-tier`, `--tier-overrides` and
+`--tier-labels` as unapplied. V3 refuses per-run finder selection and overrides.
 
 The merge-base rule below applies to v3 unchanged. The merge base governs with
 every operator selection, whichever shape each document is. A branch policy of
