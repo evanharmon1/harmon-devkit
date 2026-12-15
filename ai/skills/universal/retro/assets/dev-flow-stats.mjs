@@ -1291,8 +1291,7 @@ function assembleListedEvidence(runRecord, allComments, withinCutoff, runRecordA
       throw new EvidenceError(`${key}: reassembled payload is valid JSON but not an object (got ${JSON.stringify(payload)}) — malformed round payload`);
     }
     const { stage, destination: dest, round } = entries[0].marker;
-    const postedAt = Math.min(...entries.map((e) => Date.parse(e.comment.created_at)));
-    rounds.push({ stage, dest, round, payload, commentIds: entries.map((e) => e.comment.id), postedAt });
+    rounds.push({ stage, dest, round, payload, commentIds: entries.map((e) => e.comment.id) });
   }
   return rounds;
 }
@@ -1708,9 +1707,9 @@ function findOrphanEvidence(comments, { runId, runRecordAuthorId, listedIds, eff
 // implementation detail of this harvester: dev-flow-exit.mjs already
 // expects it (evanharmon1/harmon-devkit#727 tracks giving it a canonical
 // durable schema of its own; this reconstruction does not wait on that).
-// The stage chain supplies visits, including those without comments.
-// Ascending GitHub comment ids supply round order. slot_failures[] is NOT
-// derived — always [] below — shepherd round 1, Codex-confirmed (P1): a finder_unavailable or
+// Chronology comes directly from ascending comment id order, which IS
+// creation order on GitHub. slot_failures[] is NOT derived — always []
+// below — shepherd round 1, Codex-confirmed (P1): a finder_unavailable or
 // breadth_exhausted slot has no pass and is indistinguishable from a
 // still-pending one without it, so a capped/finder-unavailable round can
 // replay to the wrong exit. Left unimplemented here rather than guessed at:
@@ -1737,27 +1736,12 @@ function buildRunDirectory(runRecord, roundEvidence, destDir) {
   issueRounds.sort((a, b) => Math.min(...a.commentIds) - Math.min(...b.commentIds));
 
   const receipts = [];
-  // Walk the verified chain in order. A change of round stage can span several
-  // visits (review -> security -> integration), and a later round can
-  // return to a stage already visited. Never infer an edge from comments.
-  const transitions = runRecord.stage_transitions ?? [];
-  let visit = -1;
+  let currentStage = null;
   let passIndex = 0;
   for (const round of issueRounds) {
-    // Consecutive comments can belong to separate visits to the same
-    // stage. Use the GitHub post time to distinguish those visits, never
-    // a pass's self-reported produced_at or a delayed registration time.
-    let target = visit;
-    if (transitions[visit]?.stage === round.stage) {
-      for (let i = visit + 1; i < transitions.length && Date.parse(transitions[i].entered_at) <= round.postedAt; i++) {
-        if (transitions[i].stage === round.stage) target = i;
-      }
-    }
-    while (visit < target || transitions[visit]?.stage !== round.stage) {
-      if (++visit === transitions.length) {
-        throw new EvidenceError(`no matching stage transition for ${round.stage} round ${round.round} in comment order`);
-      }
-      receipts.push({ kind: "transition", stage: transitions[visit].stage });
+    if (round.stage !== currentStage) {
+      receipts.push({ kind: "transition", stage: round.stage });
+      currentStage = round.stage;
     }
     const passes = Array.isArray(round.payload.passes) ? round.payload.passes : [];
     for (const envelope of passes) {
@@ -1773,13 +1757,11 @@ function buildRunDirectory(runRecord, roundEvidence, destDir) {
     }
   }
 
-  for (const { stage } of transitions.slice(visit + 1)) {
-    receipts.push({ kind: "transition", stage });
-  }
-
   const runJson = {
     run_id: runRecord.run_id,
     initiated_by: runRecord.initiated_by,
+    // Issue comments omit intervening stages that had no rounds.
+    receipts_partial: true,
     receipts,
     slot_failures: [],
   };
@@ -3790,7 +3772,7 @@ function runReplayDir(base, runId) {
 
 function replayOneRun(run, { policyPath, exitScriptPath, tmpRoot, repoRoot }) {
   const runDir = runReplayDir(tmpRoot, run.runId);
-  buildRunDirectory(run.state, run.rounds, runDir);
+  buildRunDirectory(run.record.body, run.rounds, runDir);
   const diffs = [];
   // A stage that could not be recomputed at all (exec failure, or
   // dev-flow-exit.mjs's own outcome:"indeterminate") makes the WHOLE run's
@@ -3805,7 +3787,8 @@ function replayOneRun(run, { policyPath, exitScriptPath, tmpRoot, repoRoot }) {
   // fixed together here rather than patching only the newer one.
   let indeterminateReason = null;
   for (const stage of ["challenge", "review"]) {
-    // Replay each recorded stage even without round evidence. Shepherd round 5, Codex-confirmed
+    // A stage is in scope for replay if it has round evidence OR a
+    // recorded stage_transitions entry — shepherd round 5, Codex-confirmed
     // (P1): requiring round evidence ALONE skipped a stage resolved to cap
     // 0 (disabled), which has a valid "capped: disabled" stage_transitions
     // entry and legitimately zero round comments — even when the
@@ -3813,8 +3796,13 @@ function replayOneRun(run, { policyPath, exitScriptPath, tmpRoot, repoRoot }) {
     // should recompute "continue" for that zero-round trajectory.
     // Skipping instead of comparing reported a false policy-equivalence:
     // no diff, when the candidate policy genuinely disagrees with what
-    // was recorded. buildRunDirectory has bound every round to a visit.
-    const wasVisited = run.state.stage_transitions.some((t) => t.stage === stage);
+    // was recorded. Round evidence alone (no stage_transitions entry) must
+    // still qualify too — a stage_transitions entry is not guaranteed to
+    // exist for every stage a real record's own tests exercise via round
+    // evidence directly. recordedExitFor (below) already reads
+    // stage_transitions directly and needs no round evidence either.
+    const hasRounds = run.rounds.some((r) => r.stage === stage && r.dest === "issue" && r.round !== null);
+    const wasVisited = hasRounds || run.state.stage_transitions.some((t) => t.stage === stage);
     if (!wasVisited) continue;
     const currentHead = currentHeadForStage(run, stage);
     const { verdict, error } = invokeExitScript(exitScriptPath, { runDir, stage, policyPath, currentHead, repoRoot });

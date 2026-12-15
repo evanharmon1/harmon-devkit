@@ -376,14 +376,18 @@ function isAllowedStageEdge(from, to) {
   return isRunStage(from) && ALLOWED_EDGES[from].has(to);
 }
 
-// Receipts may start mid-run. Check only adjacent recorded transitions,
-// preserving their original indices even when passes separate them.
-function receiptTransitions(receipts) {
+// Retro's comment projection can omit stages between different round
+// stages. A mid-run start alone does not imply gaps between receipts.
+function receiptTransitions(runRecord) {
+  const receipts = Array.isArray(runRecord.receipts) ? runRecord.receipts : [];
+  const partial = runRecord.receipts_partial === true;
   const transitions = [];
   for (const [seq, receipt] of receipts.entries()) {
     if (receipt?.kind !== "transition") continue;
     const previous = transitions.at(-1);
-    if (previous && !isAllowedStageEdge(previous.stage, receipt.stage)) {
+    const gap = partial && previous && previous.stage !== receipt.stage &&
+      isRunStage(previous.stage) && isRunStage(receipt.stage);
+    if (previous && !gap && !isAllowedStageEdge(previous.stage, receipt.stage)) {
       throw new ExitIndeterminate(
         `run.json receipts contain illegal transition ${JSON.stringify(previous.stage)} -> ${JSON.stringify(receipt.stage)} (seq ${previous.seq}, ${seq})`,
       );
@@ -406,7 +410,7 @@ function validateReceipts(runRecord, passes, { validatorPath, tmpDir }) {
   }
   const diagnostics = [];
   const receipts = Array.isArray(runRecord.receipts) ? runRecord.receipts : [];
-  const transitionsInOrder = receiptTransitions(receipts);
+  const transitionsInOrder = receiptTransitions(runRecord);
   const passSeqByName = new Map();
   receipts.forEach((r, idx) => {
     if (r.kind !== "pass") return;
@@ -1746,7 +1750,7 @@ function isGatingEntry(entry) {
 // own pass. Returns the rounds in ascending order.
 async function loadIntegrationRounds(runDir, validatorPath) {
   const { runRecord } = runDir;
-  receiptTransitions(runRecord.receipts ?? []);
+  receiptTransitions(runRecord);
   if (typeof runRecord.run_id !== "string" || !runRecord.run_id) {
     throw integrationIndeterminate("run.json has no run_id — cannot bind any integrator pass to an active run identity", "run-unbound");
   }
@@ -2568,7 +2572,7 @@ async function main() {
   try {
     runDir = loadRunDir(args.run);
     // Stage selection (including stage-not-active) assumes a valid history.
-    receiptTransitions(runDir.runRecord.receipts ?? []);
+    receiptTransitions(runDir.runRecord);
   } catch (err) {
     if (err instanceof ExitIndeterminate) {
       return indeterminate(args, err.message);
