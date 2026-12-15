@@ -3455,7 +3455,11 @@ function writeScenario(name, db) {
     writeFileSync(path.join(runDir, "passes", "integration-r1.json"), JSON.stringify(envelope, null, 2));
     writeFileSync(path.join(runDir, "adjudications", "integration-r1.json"), JSON.stringify({ schema: 2, run_id: runId, stage: "integration", round: 1, reviewed_head: envelope.head, adjudications: [] }, null, 2));
     const run2 = JSON.parse(readFileSync(path.join(runDir, "run.json"), "utf8"));
-    run2.receipts = [...(run2.receipts || []), { kind: "transition", stage: "integration" }, { kind: "pass", file: "integration-r1" }];
+    run2.receipts.push(
+      { kind: "transition", stage: "security" },
+      { kind: "transition", stage: "integration" },
+      { kind: "pass", file: "integration-r1" },
+    );
     writeFileSync(path.join(runDir, "run.json"), JSON.stringify(run2, null, 2));
     writeScenario("review-and-integration-complete", { issues: [{ number: 218, pull_request: null }], comments: { "218": [ev] }, commits: {}, meta: { runId, trustedActorIds: [TRUSTED_ORCHESTRATOR] } });
   }
@@ -3661,15 +3665,8 @@ function writeScenario(name, db) {
     const runId = "run-226-review-then-challenge-reentry";
     const at = "2026-09-01T00:00:00Z";
     const ev = evidenceSummaryComment(TRUSTED_ORCHESTRATOR, "orchestrator", runId, "review", "issue", 1, 1, at);
-    // lifecycleTo has no "review -> challenge re-entry" destination — built
-    // inline here rather than extending a helper 200+ other fixtures share,
-    // same reasoning as run-221-challenge-still-active above. Unlike the
-    // engine's own receipts (no edge-legality check at all — see
-    // ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs's own comment on that), stage_transitions IS
-    // checked against ai/skills/universal/dev-flow-support/assets/validate-result-schemas.mjs's ALLOWED_EDGES, which
-    // has no direct review->challenge edge — only review->implement, then
-    // implement->verify, then verify->challenge (the exact "review ->
-    // implement -> verify -> challenge" shape Codex's own finding named).
+    // Both the full history and the recorded receipts re-enter challenge
+    // through implement and verify.
     const reentryStages = ["kickoff", "claim", "implement", "verify", "review", "implement", "verify", "challenge"];
     const runBody = {
       schema: 2, run_id: runId, initiated_by: "human", started_at: at,
@@ -3686,11 +3683,10 @@ function writeScenario(name, db) {
     writeFileSync(path.join(runDir, "run.json"), JSON.stringify({ ...runBody, ...deriveDefaultChains(runBody) }, null, 2));
     writeZeroFindingAdjudication(runDir, runId, "review", 1);
     writeCompletedZeroFindingPass(runDir, runId, "review", 1);
-    // The re-entry itself: a bare transition receipt into "challenge", no
-    // pass of its own — the minimal shape that exercises the engine's fix,
-    // mirroring exactly how ai/skills/universal/dev-flow-support/assets/test-dev-flow-exit.sh proves it there.
     const run2 = JSON.parse(readFileSync(path.join(runDir, "run.json"), "utf8"));
-    run2.receipts = [...(run2.receipts || []), { kind: "transition", stage: "challenge" }];
+    for (const stage of reentryStages.slice(reentryStages.indexOf("review") + 1)) {
+      run2.receipts.push({ kind: "transition", stage });
+    }
     writeFileSync(path.join(runDir, "run.json"), JSON.stringify(run2, null, 2));
     writeScenario("review-then-challenge-reentry", { issues: [{ number: 226, pull_request: null }], comments: { "226": [ev] }, commits: {}, meta: { runId, trustedActorIds: [TRUSTED_ORCHESTRATOR] } });
   }
