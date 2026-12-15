@@ -275,8 +275,8 @@ report_polish() {
         printf 'file-review-finding: polish line: %s\n' "$open_line" >&2
     done <"$tmp/open"
 }
-# gh issue list --label uses the search index. Always read the repository
-# connection too, including after create, before deciding which number wins.
+# Use the paginated open connection alone. Label search can still return
+# a just-closed duplicate and make a single collector look ambiguous.
 discover() {
     local candidates candidate
     gh api graphql --paginate --slurp -f owner="${repo%%/*}" -f repo="${repo#*/}" \
@@ -294,22 +294,15 @@ discover() {
             and .[-1].pageInfo.hasNextPage == false
         then [.[].nodes[] | select(.title | startswith("(P3): ")) |
             if .labels.pageInfo.hasNextPage == false then .labels = .labels.nodes
-            else error("incomplete collector labels") end]
+            else error("incomplete collector labels") end] | unique_by(.number)
         else error("incomplete issue connection") end' "$tmp/pages.json" >"$tmp/direct.json" ||
         die "could not read $area collectors"
-    # Search can add a candidate but can never prove our create is visible.
-    gh issue list --repo "$repo" --state open --label umbrella --label "$area" \
-        --limit 1000 --json number,title,body,labels >"$tmp/search.json" || die "could not list $area collectors"
-    jq -es 'if length == 2 and all(.[]; type == "array") then add | unique_by(.number)
-        else error("invalid issue listing") end' "$tmp/direct.json" "$tmp/search.json" >"$tmp/found.json" ||
-        die "could not read $area collectors"
     matches=""
-    candidates="$(jq -r --arg area "$area" '[.[] | select(.title | startswith("(P3): ")) |
-        select(any(.labels[]; (.name | ascii_downcase) == $area)) | .number] | sort | .[]' \
-        "$tmp/found.json")" || die "could not read $area collectors"
+    candidates="$(jq -r --arg area "$area" '.[] | select(any(.labels[]; (.name | ascii_downcase) == $area)) |
+        .number' "$tmp/direct.json")" || die "could not read $area collectors"
     while IFS= read -r candidate; do
         [ -n "$candidate" ] || continue
-        jq -r --argjson n "$candidate" '.[] | select(.number == $n) | .body // ""' "$tmp/found.json" |
+        jq -r --argjson n "$candidate" '.[] | select(.number == $n) | .body // ""' "$tmp/direct.json" |
             tr -d '\r' >"$tmp/candidate.md"
         analyze "$tmp/candidate.md" >"$tmp/bounds"
         read -r _ _ _ scope_found <"$tmp/bounds"

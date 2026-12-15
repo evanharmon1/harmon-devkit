@@ -2215,13 +2215,16 @@ the document without it.
   no further remediation push for P2s. Settle every remaining finding without
   a push — declined with evidence, or filed through
   `track-work/assets/file-review-finding.sh`. Before **every grouped filing**,
-  split out each adjudicated P3. Send each to its area's P3 collector with
+  split out each adjudicated P3. For a P3 without a repository path,
+  never invent a `--file` or collect it — either decline an informational
+  finding with evidence or file an action through its ordinary route (a
+  `(HUMAN)` item for a repository setting or account action) and record the
+  reference in the adjudication. Send each P3 with a path to its area's P3 collector with
   `--adjudicated-priority P3`, its own `--file`, one-line finding as `--title`,
   reviewer, raw badge, source, one area label and complete task classification.
-  Omit `--body-file`. Record the verified collector number and set
-  `reference.priority_ai` to `p3` for the finding's adjudicated priority.
-  Adoption neither writes nor verifies the collector's Priority (AI).
-  If all findings are P3, skip the grouped issue.
+  Omit `--body-file`. For a collector filing, record only
+  `{type: issue_number, value: <verified collector number>}` and omit `priority_ai`.
+  If all findings are P3 and each cites a path, skip the grouped issue.
   Group only the remaining P0–P2 findings. From that group select the
   finding with the most severe adjudicated priority (ties: the first in the
   adjudication table). Pass that finding's `--reviewer`, `--reviewer-priority`

@@ -1296,13 +1296,13 @@ This reservation is best-effort. For a non-bot filing login omitted from
 required classification is present. Include the login in that repository or
 organization variable's JSON array to exclude its events from reconciliation.
 
-Record the verified collector number and `priority_ai: p3` in the finding's
-adjudication reference. Here `p3` is the finding's adjudicated priority.
+For a collector filing, record only `{type: issue_number, value: <verified
+collector number>}` in the adjudication reference and omit `priority_ai`.
 The helper writes and verifies the collector's Priority (AI) only on creation.
 
 Discovery reads the paginated GraphQL `repository.issues` connection for open
-umbrellas and supplements it with the label search. Match labels and the scope
-case-insensitively. On adoption, verify the stored personal `task` label or
+umbrellas. Label search can still return closed duplicates. Match labels and
+the scope case-insensitively. On adoption, verify the stored personal `task` label or
 organization `Task` type and refuse `human` or `needs-triage`. Two collectors
 already present before filing require manual reconciliation. If first creates
 race, the lowest number wins. The later creator waits briefly for the winner's

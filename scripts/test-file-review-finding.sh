@@ -123,12 +123,12 @@ case "$1 $2" in
         umbrella task
     ;;
 'issue list')
-    [[ "$*" == *'--json number,title,body,labels'* ]] || exit 9
-    case "$FR_SCENARIO" in
-    list-garbage) echo 'not json' ;;
-    stale-search | race-*) echo '[]' ;;
-    *) cat "$FR_COLLECTORS" ;;
-    esac
+    # Search still lists a closed duplicate missing from the open connection.
+    if [ "$FR_SCENARIO" = closed-search-hit ]; then
+        jq '. + [.[0] | .number = 8 | .state = "CLOSED"]' "$FR_COLLECTORS"
+    else
+        echo '[]'
+    fi
     ;;
 'issue create')
     [ "${FR_SCENARIO:-}" != create-fail ] || exit 7
@@ -220,6 +220,7 @@ case "$1 $2" in
     if [[ "$*" == *'issues(first:'* ]]; then
         [[ "$*" == *'--paginate --slurp'* && "$*" == *'states:OPEN, labels:["umbrella"]'* ]] || exit 9
         [[ "$*" == *'labels(first:100) { nodes { name } pageInfo { hasNextPage } }'* ]] || exit 9
+        if [ "$FR_SCENARIO" = list-garbage ]; then echo 'not json'; exit 0; fi
         if [ "$FR_SCENARIO" = graph-fail ]; then echo '[{"data":{"repository":null}}]'; exit 0; fi
         jq -ns --arg scenario "$FR_SCENARIO" --slurpfile old "$FR_COLLECTORS" --slurpfile new "$FR_ROOT/new.json" '
             def page($more; $nodes): {data:{repository:{issues:{pageInfo:{hasNextPage:$more},
@@ -525,14 +526,16 @@ for owner in personal organization; do
     mv "$tmp/other-area" "$tmp/collectors.json"
     [ "$(run_helper)" = 0 ] && [ "$(cat "$tmp/out")" = 7 ] || fail "unrelated area: $(cat "$tmp/err")"
     open_collectors
+    scenario=closed-search-hit
+    [ "$(run_helper)" = 0 ] && [ "$(cat "$tmp/out")" = 7 ] || fail "closed search hit: $(cat "$tmp/err")"
+    ! grep -q '^gh issue list ' "$tmp/calls" || fail 'collector discovery used the stale search index'
     for scenario in graph-fail wrong-type human; do
         [ "$scenario" != human ] || open_collectors '' HuMaN
         [ "$(run_helper)" != 0 ] || fail "$owner adopted $scenario collector"
         ! grep -Eq '^gh issue (create|edit|close) ' "$tmp/calls" || fail "$scenario mutated issue"
     done
-    # A direct, second-page result survives search lag. Vary both label case
-    # and rendered list syntax, with the tick suffix on the same key.
-    scenario=stale-search area_label=AREA:Skills
+    # Vary label case and rendered list syntax on a second-page result.
+    scenario=normal area_label=AREA:Skills
     for marker in '-' '*' '+' '1.' '1)'; do
         awk -v marker="$marker" '/^- \[ \] / {sub(/^- \[ \]/, marker " [X]"); $0 = $0 " — fixed in #11"}
             /^Collector scope:/ {sub(/area:skills/, "area:Skills")} {print}' "$tmp/seed.md" >"$tmp/collector.md"
@@ -713,7 +716,9 @@ done
 echo 'PASS: P3 findings collect once per area collector and report a due polish issue'
 grouping="$(sed -n '/^- \*\*`converged`\*\*/,/^- \*\*`diverging`\*\*/p' ai/skills/universal/integrate/SKILL.md | tr '\n' ' ')"
 for rule in 'split out each adjudicated P3' '--adjudicated-priority P3' 'its own `--file`' \
-    'If all findings are P3, skip the grouped issue' 'Group only the remaining P0–P2 findings'; do
+    'never invent a `--file`' 'omit `priority_ai`' \
+    'If all findings are P3 and each cites a path, skip the grouped issue' \
+    'Group only the remaining P0–P2 findings'; do
     grep -Fq -- "$rule" <<<"$grouping" || fail "grouped filing lost: $rule"
 done
 echo 'PASS: mixed and all-P3 integration filing instructions'
