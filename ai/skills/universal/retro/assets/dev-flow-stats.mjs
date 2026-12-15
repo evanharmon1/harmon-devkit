@@ -3656,7 +3656,7 @@ function invokeExitScript(exitScriptPath, { runDir, stage, policyPath, currentHe
   // silent wrong answer.
   const result = spawnSync(
     process.execPath,
-    [exitScriptPath, "--run", runDir, "--stage", stage, "--policy", policyPath, "--current-head", currentHead, "--repo-root", repoRoot, "--json"],
+    [exitScriptPath, "--run", runDir, "--stage", stage, "--policy", policyPath, "--current-head", currentHead, "--repo-root", repoRoot, "--receipts-partial", "--json"],
     { encoding: "utf8", maxBuffer: MAX_SYNC_BUFFER_BYTES },
   );
   if (result.error) {

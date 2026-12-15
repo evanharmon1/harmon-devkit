@@ -524,6 +524,42 @@ node -e '
 }
 rm -f "${scratch}/dfe-rounds-$$.out" "${scratch}/dfe-rounds-$$.err"
 
+echo "== #825: a pass cannot hide an illegal edge from any exit reader =="
+node --input-type=module - "${scratch}" <<'NODE'
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { cpSync, readFileSync, writeFileSync } from "node:fs";
+
+const dir = process.argv[2] + "/interleaved";
+cpSync("ai/schemas/fixtures/exit/single-round-clean-converge", dir, { recursive: true });
+const file = dir + "/run/run.json";
+const run = JSON.parse(readFileSync(file, "utf8"));
+run.receipts.push({ kind: "transition", stage: "verify" });
+writeFileSync(file, JSON.stringify(run));
+for (const stage of ["challenge", "review", "integration"]) {
+  const result = spawnSync(process.execPath, [
+    "ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs",
+    "--run", dir + "/run", "--stage", stage, "--policy", dir + "/policy.toml", "--json",
+  ], { encoding: "utf8" });
+  assert.equal(result.status, 2, stage + ": " + result.stderr);
+  const verdict = JSON.parse(result.stdout);
+  assert.equal(verdict.outcome, "indeterminate");
+  assert.match(verdict.reason, /illegal transition "review" -> "verify" \(seq 0, 2\)/);
+}
+NODE
+
+record_challenge_reentry() {
+    node -e '
+      const fs = require("node:fs");
+      const file = process.argv[1];
+      const run = JSON.parse(fs.readFileSync(file, "utf8"));
+      for (const stage of ["implement", "verify", "challenge"]) {
+        run.receipts.push({ kind: "transition", stage });
+      }
+      fs.writeFileSync(file, JSON.stringify(run, null, 2) + "\n");
+    ' "$1"
+}
+
 echo "== harmon-devkit#1001 review round 1: indeterminate results carry an additive machine-readable code =="
 # --stage review requested while the trusted receipt sequence's active stage
 # is still "challenge" (a nonzero-cap stage, not disabled) is the one call
@@ -532,13 +568,7 @@ echo "== harmon-devkit#1001 review round 1: indeterminate results carry an addit
 # string-matching the free-text reason.
 code_dir="$(mktemp -d)"
 cp -r "ai/schemas/fixtures/exit/single-round-clean-converge/." "${code_dir}/"
-node -e '
-  const fs = require("node:fs");
-  const file = process.argv[1];
-  const run = JSON.parse(fs.readFileSync(file, "utf8"));
-  run.receipts.push({ kind: "transition", stage: "challenge" });
-  fs.writeFileSync(file, JSON.stringify(run, null, 2) + "\n");
-' "${code_dir}/run/run.json"
+record_challenge_reentry "${code_dir}/run/run.json"
 node ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs --run "${code_dir}/run" --stage review \
     --policy "${code_dir}/policy.toml" --current-head 0101010101010101010101010101010101010101 --json \
     >"${scratch}/dfe-code-$$.out" 2>/dev/null || true
@@ -567,13 +597,7 @@ echo "== harmon-devkit#1001 integration cycle 2: --verification-only reads revie
 # the identical receipts.
 reentry_dir="$(mktemp -d)"
 cp -r "ai/schemas/fixtures/exit/single-round-clean-converge/." "${reentry_dir}/"
-node -e '
-  const fs = require("node:fs");
-  const file = process.argv[1];
-  const run = JSON.parse(fs.readFileSync(file, "utf8"));
-  run.receipts.push({ kind: "transition", stage: "challenge" });
-  fs.writeFileSync(file, JSON.stringify(run, null, 2) + "\n");
-' "${reentry_dir}/run/run.json"
+record_challenge_reentry "${reentry_dir}/run/run.json"
 node ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs --run "${reentry_dir}/run" --stage review \
     --policy "${reentry_dir}/policy.toml" --current-head 0101010101010101010101010101010101010101 \
     --verification-only --json \
@@ -663,13 +687,7 @@ echo "== harmon-devkit#1001 integration cycle 4 (P1): a retrospective review rea
 retro_dir="$(mktemp -d)"
 cp -r "ai/schemas/fixtures/exit/single-round-clean-converge/." "${retro_dir}/"
 rm -f "${retro_dir}/run/adjudications/review-r1.json"
-node -e '
-  const fs = require("node:fs");
-  const file = process.argv[1];
-  const run = JSON.parse(fs.readFileSync(file, "utf8"));
-  run.receipts.push({ kind: "transition", stage: "challenge" });
-  fs.writeFileSync(file, JSON.stringify(run, null, 2) + "\n");
-' "${retro_dir}/run/run.json"
+record_challenge_reentry "${retro_dir}/run/run.json"
 node ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs --run "${retro_dir}/run" --stage review \
     --policy "${retro_dir}/policy.toml" --current-head 0101010101010101010101010101010101010101 \
     --verification-only --json \
