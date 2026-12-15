@@ -1444,8 +1444,10 @@ UNKNOWN | "")
     ;;
 esac
 
-# 6. Deferred findings — projected from the record, never parsed from the
-# PR body. The rendered "## Deferred findings" section is a VIEW of
+# 6. Deferred findings — projected from the record; the rendered section is
+# never parsed from the PR body (6b below reads only the separate
+# "## Unrecorded deferred findings" list, which has no record). The rendered
+# "## Deferred findings" section is a VIEW of
 # run.json's settlements[], not a second copy: render-dev-flow.mjs's
 # readiness-input projection is the one place that reads the record and
 # reports which defer-dispositioned findings still lack a settlement. A
@@ -1483,10 +1485,15 @@ fi
 # directly, independent of where the note came from. The section runs from
 # that level-2 heading to the next level-1 or level-2 heading; an unchecked
 # item anywhere in it is unsettled until it is ticked with its disposition.
+# Lines inside a ``` or ~~~ code fence are neither headings nor items.
 unrecorded="$(jq -r '
   reduce (.body | split("\n") | .[] | sub("\r$"; "")) as $line
-    ({section: false, count: 0, first: null};
-     if ($line | test("^ {0,3}#{1,2}([[:blank:]]|$)")) then
+    ({section: false, fence: false, count: 0, first: null};
+     if ($line | test("^ {0,3}(```|~~~)")) then
+       .fence = (.fence | not)
+     elif .fence then
+       .
+     elif ($line | test("^ {0,3}#{1,2}([[:blank:]]|$)")) then
        .section = ($line | test("^ {0,3}##[[:blank:]]+unrecorded deferred findings[[:blank:]#]*$"; "i"))
      elif .section and ($line | test("^[[:blank:]]*([-*+]|[0-9]+[.)])[[:blank:]]+\\[ \\]")) then
        .count += 1 | .first //= $line

@@ -90,6 +90,13 @@ try {
     validate('adjudication', adjudicationPath, ...[...roundPasses, envelopePath].flatMap((p) => ['--pass', p]), ...context, '--known-adjudicated', adjudicatedFile);
     const target = join(adjudicationsDir, `${stage}-r${round}.json`);
     if (existsSync(target) && !readFileSync(target).equals(readFileSync(adjudicationPath))) fail('immutable adjudication already exists with different bytes');
+    // The writer's P2-filing rule, refused here before any receipt is written;
+    // a byte-identical replay of a published round is retained, not new.
+    if (!existsSync(target)) {
+      const { unreferencedP2Filing } = await import(pathToFileURL(join(support, 'run-record.mjs')).href);
+      const unreferenced = unreferencedP2Filing(a);
+      if (unreferenced !== null) fail(unreferenced);
+    }
   }
   // Preflight policy/engine inputs with that engine's own sibling reader,
   // before any receipt. A supplied governing closure governs this read too.

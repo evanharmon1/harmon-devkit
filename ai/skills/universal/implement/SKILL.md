@@ -477,8 +477,8 @@ gate. Follow the repo's own adjudication contract; the shape it is usually in:
   land with no round left to review it. Defer the rest too, and integration
   settles each before the PR merges: fixed, declined with evidence, or filed
   as a follow-up issue.
-- Findings the loop does not gate on (in a P0/P1-gating repo, the P2s) are
-  **deferred, not dropped**. Record each one the moment you defer it, in the
+- Findings the loop does not gate on (in a P0/P1-gating repo, the P2s) and
+  that remain unresolved are **deferred, not dropped**. Record each one the moment you defer it, in the
   location the repo's `AGENTS.md` specifies — harmon-init uses a branch-keyed
   file under the git directory, because these loops run before there is a PR
   body to write to and their output is otherwise ephemeral. Where the repo

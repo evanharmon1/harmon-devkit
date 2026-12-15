@@ -792,6 +792,14 @@ p2_file_case "P2 file naming its issue" '{"type":"issue_number","value":"12"}' "
 jq 'del(.adjudications[0].reference)' "$tmp/p2-file-adjudication.json" >"$tmp/p2-file-retained.json"
 node "$asset_dir/validate-result-schemas.mjs" adjudication "$tmp/p2-file-retained.json" >/dev/null ||
     fail "a retained P2 file record without a reference no longer validates"
+# A retained (already published) unreferenced record replays through
+# adjudicate as the byte-identical no-op it always was.
+cp "$tmp/p2-file-retained.json" "$state/runs/run-c/adjudications/integration-r1.json"
+rr alice adjudicate --run-id run-c --file "$tmp/p2-file-retained.json" >/dev/null ||
+    fail "a byte-identical replay of a retained unreferenced P2 file was refused"
+cmp -s "$tmp/p2-file-retained.json" "$state/runs/run-c/adjudications/integration-r1.json" ||
+    fail "replaying a retained adjudication changed it"
+rm "$state/runs/run-c/adjudications/integration-r1.json"
 pass "a new P2 file adjudication must name its follow-up issue; a retained record without one still validates"
 cp "$run" "$tmp/before-promotion.json"
 expect_refused "promotion before PR binding" "before PR binding #42" \
@@ -2395,6 +2403,16 @@ for spent_case in 1:clean 2:clean 1:findings; do
           reason:"fixture finding adjudicated independently",evidence:"exact owner-captured finding retained",override:null}]' \
             "$tmp/spent-replacement-adjudication.json" >"$tmp/spent-findings-adjudication.json"
         mv "$tmp/spent-findings-adjudication.json" "$tmp/spent-replacement-adjudication.json"
+        # harmon-devkit#2432: against this receipted findings round, a P2
+        # `file` that names its follow-up issue publishes. adjudicate writes
+        # no run.json state, so the file is withdrawn before the case goes on.
+        jq '.adjudications[0] += {disposition:"file",reference:{type:"issue_number",value:"12",priority_ai:"p2"}}' \
+            "$tmp/spent-replacement-adjudication.json" >"$tmp/spent-filed-adjudication.json"
+        rem_write adjudicate --file "$tmp/spent-filed-adjudication.json" >/dev/null ||
+            fail "a referenced P2 file adjudication did not publish"
+        cmp -s "$tmp/spent-filed-adjudication.json" "$rem_dir/adjudications/integration-r1.json" ||
+            fail "the referenced P2 file adjudication was not published byte-identically"
+        rm "$rem_dir/adjudications/integration-r1.json"
     fi
     rem_write adjudicate --file "$tmp/spent-replacement-adjudication.json" >/dev/null
     node --input-type=module -e '

@@ -1836,6 +1836,10 @@ unrecorded_case "an unchecked entry under a level-3 subheading fails" 1 fail def
     '## Unrecorded deferred findings\n\n### From review\n\n- [ ] scripts/x.sh:3 — a note the record lacks'
 unrecorded_case "a ticked entry passes" 0 pass ready \
     '## Unrecorded deferred findings\n\n- [x] scripts/x.sh:3 — a note the record lacks — declined: not reachable'
+unrecorded_case "a fenced example heading opens no section" 0 pass ready \
+    '```markdown\n## Unrecorded deferred findings\n```\n\n- [ ] an unrelated task'
+unrecorded_case "a fenced heading-like line does not end the section" 1 fail deferred-unsettled \
+    '## Unrecorded deferred findings\n\n~~~sh\n# a comment\n## not a heading\n~~~\n\n- [ ] scripts/x.sh:3 — after the fence'
 unrecorded_case "an unchecked item in a later section passes" 0 pass ready \
     '## Unrecorded deferred findings\n\n- [x] scripts/x.sh:3 — settled — filed as #12\n\n## Follow-ups\n\n- [ ] an unrelated task'
 grep -Fq 'unrecorded deferred finding(s) in the PR body not yet settled, e.g.: - [ ]' <<<"$(
