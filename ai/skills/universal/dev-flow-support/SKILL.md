@@ -341,15 +341,34 @@ stored Tier, a cache of the derived Tier, or the pinned Tier when
    `tier-input.json` is `{"labels": [...], "authorized_labels": [...],
    "owner_type": "User" | "Organization",
    "fields": {"risk": …, "complexity": …}, "operator": {"rigor": …,
-   "strategy": …, "tiers": {…}}, "pin_provenance": {"marker_trusted": …,
-   "value_trusted": …}}`. Every key is optional, and an omitted
+   "orchestration_rigor": …, "strategy": …, "run": …, "tiers": {…}},
+   "pin_provenance": {"marker_trusted": …, "value_trusted": …},
+   "risk_at_start": {"value": …, "actor": …, "trusted": …},
+   "risk_decrease_confirmed": …}`. Every key is optional, and an omitted
    `authorized_labels` honors no execution-policy label. The document must be
    a JSON object. An unknown top-level key, an `operator` key other than
-   `rigor`, `strategy` and `tiers`, or a `fields` key other than `risk` and
-   `complexity`, is a usage error (exit 2), never silently ignored. So is a
+   `rigor`, `orchestration_rigor`, `strategy`, `run` and `tiers`, or a
+   `fields` key other than `risk` and `complexity`, is a usage error (exit 2),
+   never silently ignored. So is a
    missing `owner_type` on an issue carrying a `risk:*`/`complexity:*` label
    or a set field (its storage is then unknown), an `owner_type` other than
    `User` or `Organization`, and any `fields` key with `owner_type` `User`.
+
+   `risk_at_start`, `risk_decrease_confirmed` and
+   `operator.orchestration_rigor` are schema v3 inputs (harmon-devkit#2262).
+   Against any other policy they are a usage error.
+   - `risk_at_start` is the issue's Risk when the orchestration started, read
+     from the issue's history: a Risk value, or `none` when it had none. It
+     carries the login that set it and whether that actor is trusted.
+   - `risk_decrease_confirmed` is the Risk the maintainer confirmed a decrease
+     to, or `none` for a removed Risk. It applies only when it names the
+     current Risk.
+   - `operator.orchestration_rigor` is the operator's rigor for the whole
+     orchestration. `operator.rigor`, the rigor for this issue, outranks it.
+
+   Without `risk_at_start` the reader reports the start value missing,
+   because it cannot then detect a decrease since the start.
+
    **Label conflicts are settled here, before the reader runs.**
    - `tier:pinned` with more than one unqualified `tier:<value>` is an
      ambiguous pin. No pinned Tier is passed, a `pin-ambiguous` warning names
