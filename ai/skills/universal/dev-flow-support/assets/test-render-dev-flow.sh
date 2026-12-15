@@ -1228,7 +1228,7 @@ echo "==> a closing keyword in free text cannot close an issue from the PR body 
 word_joiner="$(printf '\342\201\240')"
 closing_claim='(^|[^A-Za-z0-9_-])(close[sd]?|fix(es|ed)?|resolve[sd]?)[[:blank:]]*:?[[:blank:]]*(https?://|[A-Za-z0-9._-]+/[A-Za-z0-9._-]+#[0-9]|#[0-9]|GH-[0-9])'
 for phrase in 'Fixes #12' 'closes: owner/repo#5' 'Resolved https://github.com/owner/repo/issues/3' \
-    'fixes:#7' 'CLOSE GH-9'; do
+    'fixes#7' 'Fixes#12' 'CLOSE GH-9'; do
     closing_record="${test_tmp}/closing-keyword"
     rm -rf "$closing_record"
     mkdir -p "$closing_record"
@@ -1250,18 +1250,27 @@ fs.writeFileSync(p, JSON.stringify(doc, null, 2));
         assert_contains "$out" "${phrase:0:1}${word_joiner}${phrase:1}"
     done
 done
-# A slug that merely contains a keyword is not a claim and stays byte-identical.
-PHRASE='see owner/build-fixes#12' node -e "
+# closing_evidence TEXT EXPECTED — render TEXT as the finding's evidence and
+# require EXPECTED in the deferred-findings line (TEXT itself when it is no
+# claim: a slug that merely contains a keyword stays byte-identical).
+closing_evidence() {
+    PHRASE="$1" node -e "
 const fs = require('fs');
 const p = '${closing_record}/adjudications/review-r2.json';
 const doc = JSON.parse(fs.readFileSync(p, 'utf8'));
 doc.adjudications.find((a) => a.finding_id === 'review-r2-codex-cli-3').evidence = process.env.PHRASE;
 fs.writeFileSync(p, JSON.stringify(doc, null, 2));
 "
-run deferred-findings --record "$closing_record"
-assert_rc 0
-assert_contains "$out" ' — see owner/build-fixes#12'
-[[ "$out" != *"$word_joiner"* ]] || fail "a slug containing a keyword was rewritten: $out"
+    run deferred-findings --record "$closing_record"
+    assert_rc 0
+    assert_contains "$out" " — $2"
+    ! grep -qiE "$closing_claim" <<<"$out" || fail "deferred-findings kept a working closing keyword for '$1': $out"
+}
+closing_evidence 'tracked in fixes#12' "tracked in f${word_joiner}ixes#12"
+for phrase in 'owner/build-fixes#12' 'https://github.com/acme/build-fixes #12' 'my_fixes #12'; do
+    closing_evidence "$phrase" "$phrase"
+    [[ "$out" != *"$word_joiner"* ]] || fail "a slug containing a keyword was rewritten: $out"
+done
 # A disclosure's kind and detail are neutralized as the one string they render as.
 closing_disclosure="${test_tmp}/closing-disclosure.json"
 jq '.disclosures = [{kind: "Fixes", detail: "#12 by policy"}]' "$record_dir/policy.json" >"$closing_disclosure"

@@ -224,6 +224,18 @@ write('transition','--stage','review','--exit','empty_round',...bound('challenge
 const finder = policy.stages.review.finders[0];
 const finding = {id:`review-r1-${finder}-1`,path:'change.txt',line:1,class:'hardening',provenance:'original',fingerprint:'new',priority:'P2',recommended_disposition:'defer',evidence:'fixture finding'};
 put(passFile,envelope('review',[finding])); put(adjFile,adjudication('review',[finding]));
+// harmon-devkit#2432: a new P2 `file` without its follow-up issue is refused
+// in the preflight, before the fresh pass is receipted.
+const unreferencedFiling = adjudication('review',[finding]);
+unreferencedFiling.adjudications[0].disposition = 'file';
+put(adjFile,unreferencedFiling);
+let filing;
+refused('unreferenced P2 file',()=>(filing = invoke()));
+assert.match(filing.stderr,/must name its follow-up issue/);
+assert.equal(existsSync(join(dir,'passes')) && readdirSync(join(dir,'passes')).some(n => n.startsWith('review-r1-')),false);
+assert.equal(existsSync(join(dir,'adjudications/review-r1.json')),false);
+put(adjFile,adjudication('review',[finding]));
+console.log('PASS: an unreferenced P2 file adjudication is refused before any receipt');
 // Verification dispatch/escalate must never consume the supplied adjudication.
 const engine = join(support,'exit-fixture.mjs');
 const engineCount = join(tmp,'exit-count');

@@ -1400,7 +1400,10 @@ timing (§2's first bullet), then begin the checks watch. Leave Project fields u
   exception, because it has no record entry to settle. An entry under
   `## Unrecorded deferred findings` is settled by ticking it in place with
   its outcome: `fixed in <sha>`, `declined: <reason>`, or
-  `filed as <owner/repo>#<n>`. Leave the renderer-owned
+  `filed as <owner/repo>#<n>`. Write the reason without a closing verb
+  next to an issue reference — cite a follow-up as
+  `filed as <owner/repo>#<n>` — because closing keywords belong only on the
+  PR's delivery line. Leave the renderer-owned
   `## Deferred findings` section alone. The readiness gate fails
   `deferred-unsettled` while that heading holds an unchecked entry; the
   heading and that check retire together when the deferred-findings sidecar

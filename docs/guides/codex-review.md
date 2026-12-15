@@ -1123,6 +1123,11 @@ gone. Write each one into the **PR description** under a
 - [ ] scripts/foo.sh:42 — P2: retry loop has no upper bound
 ```
 
+On a run with a run record, the renderer owns `## Deferred findings`, and a
+deferred P2 the record does not hold goes under
+`## Unrecorded deferred findings` instead; the heading above is for runs
+without a record.
+
 Both tasks run before `gh pr create`, so write each finding down the moment
 you defer it, in the git directory rather than the worktree:
 

@@ -1485,7 +1485,10 @@ fi
 # directly, independent of where the note came from. The section runs from
 # that level-2 heading to the next level-1 or level-2 heading; an unchecked
 # item anywhere in it is unsettled until it is ticked with its disposition.
-# Lines inside a ``` or ~~~ code fence are neither headings nor items.
+# Lines inside a ``` or ~~~ code fence are neither headings nor items. The
+# parser is deliberately simple: any line starting with ``` or ~~~ toggles
+# the fence (no CommonMark fence-length matching, HTML comments or indented
+# code blocks), and it retires with the sidecar (harmon-devkit#2381).
 unrecorded="$(jq -r '
   reduce (.body | split("\n") | .[] | sub("\r$"; "")) as $line
     ({section: false, fence: false, count: 0, first: null};

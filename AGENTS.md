@@ -1167,6 +1167,9 @@ open.
 **Deferring P2s.** The durable record is the **PR description**: list every deferred
 P2 under a `## Deferred findings` heading as an unchecked task-list item —
 `- [ ] <file:line> — <finding>` — with enough detail to adjudicate it later.
+On a run with a run record, the renderer owns `## Deferred findings`, and a
+deferred P2 the record does not hold goes under `## Unrecorded deferred findings`
+instead; the heading above stays for runs without a record.
 This is not bookkeeping: `task challenge` and `task review` run locally and
 their output is ephemeral, and the cloud reviewer reposts only high-priority
 findings, so a P2 that is not written into the PR body is simply lost.

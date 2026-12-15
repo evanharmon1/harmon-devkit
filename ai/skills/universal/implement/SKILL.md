@@ -738,6 +738,10 @@ publishing.
   Where no run record exists, move the deferred findings from step 6 into the
   body under a `## Deferred findings` heading, one unchecked task-list item each
   (`- [ ] <file:line> — <finding>`), with enough detail to adjudicate later.
+  Either way, write each entry and its settlement reason without a closing
+  verb next to an issue reference — cite a follow-up as
+  `filed as <owner/repo>#<n>` — because closing keywords belong only on the
+  PR's delivery line.
 - **Push to a remote you can write to, named explicitly.** `$repo` from step 1
   is where the *issue* and the PR live; it is not necessarily where you may
   push. In a fork workflow the two differ — `$repo` is upstream, your writable
