@@ -1391,8 +1391,81 @@ console.log("  ✓ a profile replacing a label rigor warns");
 assert.ok(!JSON.stringify(resolve()).includes("remediation"), "a v3 resolution reports no remediation key");
 console.log("  ✓ the fix_pushes cap is reported under one name");
 const tiers = resolve(undefined, { issueTier: { risk: "low", complexity: "s" } });
-assert.match(tiers.indeterminate.at(-1), /tier inputs \(--risk\/--complexity\/--stored-tier\) are not applied/);
-console.log("  ✓ tier inputs are reported as not applied");
+assert.match(tiers.indeterminate.at(-1), /tier inputs \(--complexity\/--stored-tier\) are not applied to a schema v3 policy until harmon-devkit#2263$/);
+assert.equal(resolve(undefined, { issueTier: { risk: "low" } }).indeterminate.some((e) => /tier inputs/.test(e)), false,
+  "--risk alone is applied to the rigor, not reported as an unapplied tier input");
+console.log("  ✓ the implementer's tier inputs are reported as not applied; --risk is applied");
+
+// harmon-devkit#2262: rigor follows the issue's Risk as of the orchestration's
+// start. One row per case: the inputs, then the resolved rigor [value, source,
+// operator scope], the effective Risk [value, source] that landing alone and
+// the ultrareview recommendation read, and the exception codes the
+// announcement and the exceptions report list.
+const byRisk = v3.rigor.by_risk;
+const at0 = (value) => ({ value, actor: "octocat", trusted: true });
+const riskRows = [
+  ...Object.entries(byRisk).map(([risk, level]) => [`no instruction: Risk ${risk} derives ${level}`,
+    { issueTier: { risk }, startRisk: at0(risk) }, [level, "derived"], [risk, "start"], risk === "trivial" ? ["rigor-below-default"] : []]),
+  ["no Risk and no instruction: default_rigor", { startRisk: at0("none") }, ["standard", "default"], [null, "start"], []],
+  ["a lowered Risk does not lower the level", { issueTier: { risk: "low" }, startRisk: at0("critical") },
+    ["forensic", "derived"], ["critical", "start"], ["risk-decrease-ignored"]],
+  ["a removed Risk is a decrease", { startRisk: at0("high") }, ["deep", "derived"], ["high", "start"], ["risk-decrease-ignored"]],
+  ["a first Risk below default_rigor is a decrease", { issueTier: { risk: "trivial" }, startRisk: at0("none") },
+    ["standard", "default"], [null, "start"], ["risk-decrease-ignored"]],
+  ["a confirmation of another value confirms nothing", { issueTier: { risk: "low" }, startRisk: at0("critical"), riskDecreaseConfirmed: "medium" },
+    ["forensic", "derived"], ["critical", "start"], ["risk-decrease-ignored"]],
+  ["a confirmed decrease applies", { issueTier: { risk: "low" }, startRisk: at0("critical"), riskDecreaseConfirmed: "low" },
+    ["standard", "derived"], ["low", "confirmed"], []],
+  ["a raised Risk applies at once", { issueTier: { risk: "high" }, startRisk: at0("low") }, ["deep", "derived"], ["high", "current"], []],
+  ["a first Risk at or above default_rigor applies", { issueTier: { risk: "medium" }, startRisk: at0("none") },
+    ["thorough", "derived"], ["medium", "current"], []],
+  ["no start value: the current Risk governs, reported", { issueTier: { risk: "high" } }, ["deep", "derived"], ["high", "current"], ["risk-start-missing"]],
+  ["an off-scale current Risk keeps the start value", { issueTier: { risk: "conflict" }, startRisk: at0("high") }, ["deep", "derived"], ["high", "start"], []],
+  ["an issue instruction below the derived level", { rigor: "light", issueTier: { risk: "critical" }, startRisk: at0("critical") },
+    ["light", "operator", "issue"], ["critical", "start"], ["rigor-off-default", "rigor-below-default"]],
+  ["an issue instruction above the derived level", { rigor: "forensic", issueTier: { risk: "low" }, startRisk: at0("low") },
+    ["forensic", "operator", "issue"], ["low", "start"], ["rigor-off-default"]],
+  ["an instruction at the derived level is not off-default", { rigor: "standard", issueTier: { risk: "low" }, startRisk: at0("low") },
+    ["standard", "operator", "issue"], ["low", "start"], []],
+  ["an orchestration instruction below the derived level", { orchestrationRigor: "deep", issueTier: { risk: "critical" }, startRisk: at0("critical") },
+    ["deep", "operator", "orchestration"], ["critical", "start"], ["rigor-off-default"]],
+  ["the issue instruction outranks the orchestration's", { rigor: "thorough", orchestrationRigor: "deep", startRisk: at0("none") },
+    ["thorough", "operator", "issue"], [null, "start"], ["rigor-off-default"]],
+  ["the orchestration instruction outranks the profile", { profile: "fleet", orchestrationRigor: "light", startRisk: at0("none") },
+    ["light", "operator", "orchestration"], [null, "start"], ["rigor-off-default", "rigor-below-default"]],
+  ["a trusted label applies below the instructions", { rigor: "thorough", rigorSource: "label", issueTier: { risk: "low" }, startRisk: at0("low") },
+    ["thorough", "label"], ["low", "start"], ["rigor-off-default"]],
+];
+for (const [name, opts, [level, source, scope], [riskValue, riskSource], codes] of riskRows) {
+  const r = checkEntries(resolve(undefined, opts));
+  assert.deepEqual([r.run.rigor.value, r.run.rigor.source, r.run.rigor.scope], [level, source, scope], `${name}: rigor`);
+  assert.deepEqual([r.run.risk.effective.value, r.run.risk.effective.source], [riskValue, riskSource], `${name}: effective Risk`);
+  assert.deepEqual(r.exceptions.map((e) => e.code).sort(), [...codes].sort(), `${name}: exceptions`);
+  assert.deepEqual(r.run.risk.governs, ["rigor", "alone_at_risk", "recommend_ultrareview_at_risk"], `${name}: the effective Risk governs all three safeguards`);
+  console.log(`  ✓ ${name}`);
+}
+// The details each exception carries for its reader.
+const lowered = resolve(undefined, { issueTier: { risk: "low" }, startRisk: at0("critical") });
+assert.deepEqual(lowered.run.risk.ignored_decrease, { from: "critical", to: "low" });
+assert.match(lowered.exceptions[0].message, /critical when the orchestration started \(set by octocat\) and is now low; the decrease is ignored/);
+assert.deepEqual(lowered.run.risk.start, { value: "critical", actor: "octocat", trusted: true });
+console.log("  ✓ an ignored decrease names both values and the actor that set the start Risk");
+const below = resolve(undefined, { rigor: "light", issueTier: { risk: "critical" }, startRisk: at0("critical") });
+assert.deepEqual(below.exceptions.find((e) => e.code === "rigor-off-default"),
+  { code: "rigor-off-default", source: "operator", scope: "issue", level: "light", derived_level: "forensic", direction: "below",
+    message: "rigor light, from an operator instruction for the issue, is below the derived level forensic ([rigor.by_risk].critical)" });
+assert.equal(below.exceptions.find((e) => e.code === "rigor-below-default").default_rigor, "standard");
+console.log("  ✓ an off-default instruction names its direction, scope and derived level");
+const missing = resolve(undefined, { issueTier: { risk: "high" } });
+assert.ok(missing.indeterminate.some((e) => /Risk at the orchestration's start was not supplied/.test(e)), "a missing start value is indeterminate");
+const offScale = resolve(undefined, { issueTier: { risk: "conflict" }, startRisk: at0("high") });
+assert.ok(offScale.indeterminate.some((e) => /current Risk "conflict" is not one of/.test(e)), "an off-scale current Risk is indeterminate");
+console.log("  ✓ a missing start value and an off-scale current Risk are reported indeterminate");
+const confirmedRow = resolve(undefined, { issueTier: { risk: "low" }, startRisk: at0("critical"), riskDecreaseConfirmed: "low" });
+assert.deepEqual([confirmedRow.run.risk.confirmed_decrease, confirmedRow.warnings.map((w) => w.code)], [{ from: "critical", to: "low" }, ["risk-decrease-confirmed"]]);
+const unused = resolve(undefined, { issueTier: { risk: "high" }, startRisk: at0("high"), riskDecreaseConfirmed: "low" });
+assert.deepEqual(unused.warnings.map((w) => w.code), ["risk-confirmation-unused"]);
+console.log("  ✓ a confirmed decrease is disclosed, and an unused confirmation is warned about");
 assert.equal(detectShape(v3).shape, "v3", "detectShape reports a v3 file as v3 (#2268)");
 // A scalar [rigor] entry is malformed, never a shape marker: detection does not
 // throw, and resolution refuses it with a policy error, never a TypeError.
@@ -1434,6 +1507,21 @@ const refused = [
   ["a missing breadth table", (d) => { d.rigor.standard.breadth = "missing"; }, {}, /\[breadth\.missing\] is missing/],
   ["a gates pointer at a settings table", (d) => { d.rigor.standard.gates = "cost"; }, {}, /\[gates\.cost\] is missing/],
   ["v3 options against a v2 policy", "v2", { profile: "fleet" }, /--profile select schema v3 orchestration settings/],
+  // harmon-devkit#2262: [rigor.by_risk] is checked on every resolution, and
+  // the rigor inputs are v3-only and validated.
+  ["no [rigor.by_risk]", (d) => { delete d.rigor.by_risk; }, {}, /schema v3 policy has no \[rigor\.by_risk\] table/],
+  ["a [rigor.by_risk] without every Risk", (d) => { delete d.rigor.by_risk.critical; }, {}, /\[rigor\.by_risk\] must have exactly \[trivial, low, medium, high, critical\]; missing: critical/],
+  ["a [rigor.by_risk] value off rigor_order", (d) => { d.rigor.by_risk.low = "severe"; }, {}, /\[rigor\.by_risk\]\.low must name a level on rigor_order/],
+  ["a [rigor.by_risk] level without its table", (d) => { delete d.rigor.cursory; d.rigor.by_risk.trivial = "cursory"; }, {},
+    /\[rigor\.by_risk\]\.trivial names "cursory", which has no \[rigor\.cursory\] table/],
+  ["an orchestration rigor that names no level", null, { orchestrationRigor: "heavy" }, /rigor level "heavy" is not in rigor_order/],
+  ["an empty orchestration rigor", null, { orchestrationRigor: "" }, /orchestration rigor selection must be a non-empty name/],
+  ["a start Risk off the scale", null, { startRisk: { value: "severe" } }, /the Risk at the orchestration's start must be one of \[trivial, low, medium, high, critical, none\]/],
+  ["a start Risk with an unknown key", null, { startRisk: { value: "low", by: "x" } }, /startRisk has unknown key\(s\) by/],
+  ["a start Risk trust that is not a boolean", null, { startRisk: { value: "low", trusted: "yes" } }, /must be a boolean/],
+  ["a confirmed decrease off the scale", null, { riskDecreaseConfirmed: "lower" }, /the confirmed Risk decrease must be one of/],
+  ["v3 rigor inputs against a v2 policy", "v2", { orchestrationRigor: "deep", startRisk: { value: "low" }, riskDecreaseConfirmed: "low" },
+    /--orchestration-rigor, --risk-at-start, --risk-decrease-confirmed select schema v3 orchestration settings/],
   ["an explicitly empty rigor", null, { rigor: "" }, /rigor selection must be a non-empty name, got ""/],
   ["an explicitly empty strategy", null, { strategy: "" }, /strategy selection must be a non-empty name, got ""/],
   ["a lane count past the safe integers", null, { lanes: 2 ** 53 }, /operator\.lanes must be "auto" or an integer >= 1/],
@@ -1532,6 +1620,29 @@ v3_cli "a supplied --merge-base-registry that cannot be read exits 2" 2 'could n
     --policy "$v3_base" --merge-base-policy "$v3_base" --merge-base-registry "$scratch/no-such-registry.json"
 v3_cli "per-run finder selection is refused for v3" 2 'not supported for a schema v3 policy yet' err \
     --policy "$v3_base" --add-finder review:codex-verification
+# harmon-devkit#2262: the rigor inputs on the CLI.
+v3_cli "the text report lists an ignored Risk decrease" 3 'exception: [risk-decrease-ignored] Risk was critical when the orchestration started (set by octocat)' out \
+    --policy "$v3_base" --risk low --risk-at-start critical --risk-at-start-actor octocat --risk-at-start-trusted
+v3_cli "the text report names the effective Risk and its start" 3 'risk: effective="critical" (start) current="low" start="critical" by octocat (trusted)' out \
+    --policy "$v3_base" --risk low --risk-at-start critical --risk-at-start-actor octocat --risk-at-start-trusted
+v3_cli "the text report names a run below default_rigor" 3 'exception: [rigor-below-default] rigor light (derived) is below default_rigor standard' out \
+    --policy "$v3_base" --risk trivial --risk-at-start trivial
+v3_cli "an orchestration rigor is reported with its scope" 3 'rigor="deep" (operator for the orchestration; overrides "forensic" from derived)' out \
+    --policy "$v3_base" --risk critical --risk-at-start=critical --orchestration-rigor=deep
+v3_cli "a missing start value is reported" 3 'exception: [risk-start-missing]' out --policy "$v3_base" --risk high
+v3_cli "the JSON output carries the effective Risk" 3 '"source": "confirmed"' out \
+    --policy "$v3_base" --risk low --risk-at-start critical --risk-decrease-confirmed low --json
+v3_cli "--risk-at-start must be a Risk or none" 2 '--risk-at-start must be one of [trivial, low, medium, high, critical, none]' err \
+    --policy "$v3_base" --risk-at-start severe
+v3_cli "--risk-decrease-confirmed must be a Risk or none" 2 '--risk-decrease-confirmed must be one of' err \
+    --policy "$v3_base" --risk-decrease-confirmed lower
+v3_cli "--risk-at-start-actor requires --risk-at-start" 2 'require --risk-at-start' err --policy "$v3_base" --risk-at-start-actor octocat
+v3_cli "--risk-at-start-trusted takes no value" 2 'boolean option --risk-at-start-trusted does not take a value' err \
+    --policy "$v3_base" --risk-at-start low --risk-at-start-trusted yes
+v3_cli "--risk-at-start is once-only" 2 'option --risk-at-start may be supplied only once' err \
+    --policy "$v3_base" --risk-at-start low --risk-at-start high
+v3_cli "--orchestration-rigor against a v2 file is refused" 1 '--orchestration-rigor select schema v3 orchestration settings' err \
+    --policy "$fixtures/policy.toml" --registry "$fixtures/agent-registry.json" --orchestration-rigor deep
 v3_cli "a v3 merge base governs" 3 '"source": "merge-base"' out \
     --policy "$fixtures/policy.toml" --merge-base-policy "$v3_base" --json
 v3_cli "a v3 branch over a v2 merge base resolves the merge base's v2 values" 0 '"source": "merge-base"' out \
@@ -1554,6 +1665,17 @@ printf '%s\n' '// devflow-schema-v3-scopes-v1' 'process.stdout.write(`V3-CLOSURE
     >"$scratch/v3closure/devflow-policy.mjs"
 v3_cli "--closure passes the v3 options to a capable reader" 0 '--profile fleet --lanes 4' out \
     --closure "$scratch/v3closure" --policy "$v3_base" --profile fleet --lanes 4 --json
+# The rigor inputs cross only into a reader carrying their own marker: one
+# that predates them would resolve a lowered Risk as the governing one.
+v3_cli "--closure refuses --risk-at-start for a reader that predates it" 1 'predates --orchestration-rigor/--risk-at-start/--risk-decrease-confirmed' err \
+    --closure "$scratch/v3closure" --policy "$v3_base" --risk-at-start=critical --json
+v3_cli "--closure refuses --orchestration-rigor for a reader that predates it" 1 'predates --orchestration-rigor/--risk-at-start/--risk-decrease-confirmed' err \
+    --closure "$scratch/v3closure" --policy "$v3_base" --orchestration-rigor deep --json
+mkdir -p "$scratch/riskclosure"
+printf '%s\n' '// devflow-rigor-by-risk-v1' 'process.stdout.write(`RISK-CLOSURE-RAN ${process.argv.slice(2).join(" ")}\n`);' \
+    >"$scratch/riskclosure/devflow-policy.mjs"
+v3_cli "--closure passes the rigor inputs to a capable reader" 0 '--risk-at-start=critical --risk-decrease-confirmed low' out \
+    --closure "$scratch/riskclosure" --policy "$v3_base" --risk-at-start=critical --risk-decrease-confirmed low --json
 # harmon-devkit#2268: a stage entry point accepts a v3 policy and stops it as
 # indeterminate (dev-flow-exit exit 2), refuses a mixed file with the reader's
 # message (exit 1), and still resolves v2; never a TypeError.

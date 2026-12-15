@@ -147,6 +147,23 @@ decides instead, it applies with exit 0; do not stop that run. This includes
 harmon-devkit until its template update to the release carrying
 harmon-init#1475. Disclose it; never guess a Tier.
 
+**Under a schema v3 policy, rigor follows the issue's Risk as of the
+orchestration's start** (harmon-devkit#2262). When the orchestration starts,
+record each issue's Risk from its history, with the login that set it and
+whether that actor is trusted, and pass it to `tier-inputs.mjs` as
+`risk_at_start` on every resolution. A Risk raised since then applies at once.
+A Risk lowered since then is ignored until the maintainer confirms that exact
+value. Ask the maintainer, pass the value they confirm as
+`risk_decrease_confirmed`, and never confirm a decrease yourself. Until they
+answer, the earlier Risk governs the rigor, landing alone and the ultrareview
+recommendation. An operator rigor instruction for one issue goes in
+`operator.rigor`, and one for the whole orchestration goes in
+`operator.orchestration_rigor`. Each applies exactly as given, above or below
+the derived level. List every entry in the reader's `exceptions` output in the
+opening announcement and in the exceptions report: a rigor other than the
+derived level, a run below `default_rigor`, an ignored decrease, and a missing
+start value.
+
 ## Planning
 
 Multi-repository slates record the conductor origin as `plan.repo`. Each issue,
