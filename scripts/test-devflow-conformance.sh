@@ -1562,6 +1562,10 @@ const refused = [
   ["a rounds table without fix_pushes", (d) => { delete d.rounds.standard.fix_pushes; }, {}, /missing numeric "fix_pushes"/],
   ["forensic below two rounds", (d) => { d.rounds.forensic.min_rounds = 1; }, { rigor: "forensic" }, /forensic rigor requires min_rounds >= 2/],
   ["a missing breadth table", (d) => { d.rigor.standard.breadth = "missing"; }, {}, /\[breadth\.missing\] is missing/],
+  ["parallel orchestrate exceeds the cursory lane budget", null, { strategy: "orchestrate", rigor: "cursory" },
+    /strategy "orchestrate" .* is incompatible with \[breadth\.cursory\] \(max_parallel_agents=1, max_agent_runs=2\): needs max_parallel_agents >= 2/],
+  ["an explicit breadth override limits agent runs", (d) => { d.breadth.light.max_agent_runs = 1; },
+    { strategy: "orchestrate", breadth: "light" }, /incompatible with \[breadth\.light\].*needs max_agent_runs >= 2/],
   ["a gates pointer at a settings table", (d) => { d.rigor.standard.gates = "cost"; }, {}, /\[gates\.cost\] is missing/],
   ["v3 options against a v2 policy", "v2", { profile: "fleet" }, /--profile select schema v3 orchestration settings/],
   // harmon-devkit#2262: [rigor.by_risk] is checked on every resolution, and
@@ -1691,6 +1695,10 @@ v3_cli "an old closure cannot ignore finder evidence" 1 'predates --finder-evide
     --closure "$scratch/anyclosure" --policy "$v3_base" --finder-evidence="$evidence"
 v3_cli "unreadable finder evidence is a usage error" 2 'could not read/parse --finder-evidence' err \
     --policy "$v3_base" --finder-evidence "$scratch/missing-evidence"
+sed -e 's/^on_shortfall = "disclose"/on_shortfall = "refuse"/' -e 's/^review_finders  *= 3$/review_finders = 4/' \
+    "$v3_base" >"$scratch/refuse-short.toml"
+v3_cli "a configured shortfall under refuse fails even without finder evidence" 1 '[stage.review] finder shortfall: 3 configured of 4 requested' err \
+    --policy "$scratch/refuse-short.toml" --breadth forensic
 # harmon-devkit#2262: the rigor inputs on the CLI.
 v3_cli "the text report lists an ignored Risk decrease" 3 'exception: [risk-decrease-ignored] Risk was critical when the orchestration started (set by octocat)' out \
     --policy "$v3_base" --risk low --risk-at-start critical --risk-at-start-actor octocat --risk-at-start-trusted

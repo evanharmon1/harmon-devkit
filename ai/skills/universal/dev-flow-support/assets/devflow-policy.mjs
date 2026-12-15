@@ -1471,6 +1471,63 @@ export function registryShapeErrors(registryDoc) {
   return errors;
 }
 
+function strategyBudgetErrors(strategy, breadth) {
+  const errors = [];
+  // specs/dev-flow-v2.md § strategy (verbatim): "Orchestrate requires
+  // max_agent_runs >= min_agents and, only under parallel coordination,
+  // max_parallel_agents >= min_agents; sequential dispatch needs only the
+  // run coverage... A council requiring N distinct families likewise
+  // requires... max_agent_runs >= N, plus max_parallel_agents >= N only
+  // under parallel coordination. A council with synthesis = true requires
+  // max_agent_runs >= N + 1 for the fresh synthesis dispatch."
+  // This check needs only the selected strategy and lane budget, independent
+  // of the registry. Shepherd-stage cloud finding
+  // (round 2, about round 1's own anchor-rule check), confirmed: the
+  // original formula — carrying a maintainer-relayed simplification, not
+  // this spec's own precise text — required max_parallel_agents >=
+  // min_agents and (for council) the +1 run UNCONDITIONALLY, rejecting a
+  // valid sequential orchestrate or a non-synthesizing council that the
+  // spec's own topology/synthesis-conditional rule permits. Other
+  // strategies (solo, plan, plan-approved, human-led) declare no
+  // min_agents and are unaffected.
+  if (strategy && (strategy.name === "orchestrate" || strategy.name === "council")) {
+    const { name, min_agents: minAgents, synthesis, coordination } = strategy;
+    // `coordination`/`synthesis` decide which anchor-rule constraints apply
+    // — a malformed value must be REJECTED, never silently read as the
+    // absent/default case. Shepherd-stage cloud finding (round 3),
+    // confirmed: resolveStrategy spreads a [strategy.*] table with zero
+    // validation, so a typo'd `coordination = "parallel-when-indpendent"`
+    // or a string `synthesis = "true"` compared with strict `===` silently
+    // fell through to "sequential"/"no extra run needed" — the SAFER-
+    // LOOKING branch, not the one the author's malformed value actually
+    // asked for — letting a required breadth check be bypassed by a typo.
+    if (coordination !== undefined && coordination !== "parallel-when-independent") {
+      errors.push(`[strategy.${name}].coordination must be "parallel-when-independent" or absent, got ${JSON.stringify(coordination)}`);
+    }
+    if (name === "council" && synthesis !== undefined && typeof synthesis !== "boolean") {
+      errors.push(`[strategy.council].synthesis must be a boolean, got ${JSON.stringify(synthesis)}`);
+    }
+    if (!Number.isInteger(minAgents) || minAgents < 1) {
+      errors.push(`[strategy.${name}].min_agents must be a positive integer, got ${JSON.stringify(minAgents)}`);
+    } else {
+      const isParallel = coordination === "parallel-when-independent";
+      const requiredRuns = name === "council" && synthesis === true ? minAgents + 1 : minAgents;
+      const { max_parallel_agents: maxParallel, max_agent_runs: maxRuns, policy: breadthPolicy } = breadth;
+      const unmet = [];
+      if (maxRuns < requiredRuns) unmet.push(`max_agent_runs >= ${requiredRuns}`);
+      if (isParallel && maxParallel < minAgents) unmet.push(`max_parallel_agents >= ${minAgents}`);
+      if (unmet.length > 0) {
+        errors.push(
+          `strategy "${name}" (min_agents=${minAgents}, coordination=${coordination ?? "sequential"}` +
+            `${name === "council" ? `, synthesis=${synthesis === true}` : ""}) is incompatible with ` +
+            `[breadth.${breadthPolicy}] (max_parallel_agents=${maxParallel}, max_agent_runs=${maxRuns}): needs ${unmet.join(" and ")}`,
+        );
+      }
+    }
+  }
+  return errors;
+}
+
 export function crossValidate(
   resolved,
   registryDoc,
@@ -1539,58 +1596,7 @@ export function crossValidate(
     errors.push(`[stage.integration] has no finders configured but [rounds.${resolved.rounds.policy}].integration is ${integrationCap} (> 0)`);
   }
 
-  // specs/dev-flow-v2.md § strategy (verbatim): "Orchestrate requires
-  // max_agent_runs >= min_agents and, only under parallel coordination,
-  // max_parallel_agents >= min_agents; sequential dispatch needs only the
-  // run coverage... A council requiring N distinct families likewise
-  // requires... max_agent_runs >= N, plus max_parallel_agents >= N only
-  // under parallel coordination. A council with synthesis = true requires
-  // max_agent_runs >= N + 1 for the fresh synthesis dispatch." Registry-
-  // independent (only resolved.strategy/resolved.breadth), so — like the
-  // checks above — this runs unconditionally. Shepherd-stage cloud finding
-  // (round 2, about round 1's own anchor-rule check), confirmed: the
-  // original formula — carrying a maintainer-relayed simplification, not
-  // this spec's own precise text — required max_parallel_agents >=
-  // min_agents and (for council) the +1 run UNCONDITIONALLY, rejecting a
-  // valid sequential orchestrate or a non-synthesizing council that the
-  // spec's own topology/synthesis-conditional rule permits. Other
-  // strategies (solo, plan, plan-approved, human-led) declare no
-  // min_agents and are unaffected.
-  if (resolved.strategy && (resolved.strategy.name === "orchestrate" || resolved.strategy.name === "council")) {
-    const { name, min_agents: minAgents, synthesis, coordination } = resolved.strategy;
-    // `coordination`/`synthesis` decide which anchor-rule constraints apply
-    // — a malformed value must be REJECTED, never silently read as the
-    // absent/default case. Shepherd-stage cloud finding (round 3),
-    // confirmed: resolveStrategy spreads a [strategy.*] table with zero
-    // validation, so a typo'd `coordination = "parallel-when-indpendent"`
-    // or a string `synthesis = "true"` compared with strict `===` silently
-    // fell through to "sequential"/"no extra run needed" — the SAFER-
-    // LOOKING branch, not the one the author's malformed value actually
-    // asked for — letting a required breadth check be bypassed by a typo.
-    if (coordination !== undefined && coordination !== "parallel-when-independent") {
-      errors.push(`[strategy.${name}].coordination must be "parallel-when-independent" or absent, got ${JSON.stringify(coordination)}`);
-    }
-    if (name === "council" && synthesis !== undefined && typeof synthesis !== "boolean") {
-      errors.push(`[strategy.council].synthesis must be a boolean, got ${JSON.stringify(synthesis)}`);
-    }
-    if (!Number.isInteger(minAgents) || minAgents < 1) {
-      errors.push(`[strategy.${name}].min_agents must be a positive integer, got ${JSON.stringify(minAgents)}`);
-    } else {
-      const isParallel = coordination === "parallel-when-independent";
-      const requiredRuns = name === "council" && synthesis === true ? minAgents + 1 : minAgents;
-      const { max_parallel_agents: maxParallel, max_agent_runs: maxRuns, policy: breadthPolicy } = resolved.breadth;
-      const unmet = [];
-      if (maxRuns < requiredRuns) unmet.push(`max_agent_runs >= ${requiredRuns}`);
-      if (isParallel && maxParallel < minAgents) unmet.push(`max_parallel_agents >= ${minAgents}`);
-      if (unmet.length > 0) {
-        errors.push(
-          `strategy "${name}" (min_agents=${minAgents}, coordination=${coordination ?? "sequential"}` +
-            `${name === "council" ? `, synthesis=${synthesis === true}` : ""}) is incompatible with ` +
-            `[breadth.${breadthPolicy}] (max_parallel_agents=${maxParallel}, max_agent_runs=${maxRuns}): needs ${unmet.join(" and ")}`,
-        );
-      }
-    }
-  }
+  errors.push(...strategyBudgetErrors(resolved.strategy, resolved.breadth));
 
   // Supplied-ness is tracked apart from the parsed value: a --registry file
   // holding null, false, 0 or "" was supplied, and is refused as not an
@@ -2029,8 +2035,13 @@ function resolveV3Breadth(doc, pick, table, rounds, evidence, { warnings, except
   for (const stage of CONFIDENCE_STAGES) {
     if (rounds[stage] === 0) continue;
     const requested = table[`${stage}_finders`];
-    if (evidence === undefined && lists[stage].length > 0) {
-      indeterminate.push(`indeterminate: [stage.${stage}] finder availability unknown without finder evidence`);
+    const configured = lists[stage].length;
+    if (evidence === undefined && configured > 0) {
+      if (mode === "refuse" && configured < requested) {
+        errors.push(`[stage.${stage}] finder shortfall: ${configured} configured of ${requested} requested`);
+      } else {
+        indeterminate.push(`indeterminate: [stage.${stage}] finder availability unknown without finder evidence`);
+      }
       continue;
     }
     const selected = evidence === undefined ? [] : selectV3Finders(lists[stage], requested, evidence);
@@ -2410,7 +2421,7 @@ export function resolveV3(doc, opts = {}) {
   }
   checkV3Keys(rigorTable, V3_RIGOR_KEYS, "rigor", `[rigor.${level}]`);
   const strategy = select("strategy", { value: doc.default_strategy, source: "default" });
-  resolveStrategy(doc, strategy.value);
+  const strategyTable = resolveStrategy(doc, strategy.value);
 
   const roundsName = rigorTable.rounds;
   if (typeof roundsName !== "string") throw new PolicyError(`[rigor.${level}] has no "rounds" pointer`);
@@ -2446,6 +2457,8 @@ export function resolveV3(doc, opts = {}) {
 
   const indeterminate = [V3_INDETERMINATE, ...effectiveRisk.indeterminate];
   const breadth = resolveV3Breadth(doc, breadthPick, breadthTable, roundsTable, opts.finderEvidence, { warnings, exceptions, indeterminate });
+  const budgetErrors = strategyBudgetErrors(strategyTable, { ...breadthTable, policy: breadthPick.value });
+  if (budgetErrors.length) throw new PolicyError(budgetErrors.join("; "));
   // --risk is applied above, to the rigor; the inputs that choose the
   // implementer's tier are not, until the v3 tier resolution exists.
   const tierInputs = [
