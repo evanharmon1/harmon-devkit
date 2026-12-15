@@ -230,7 +230,11 @@ is proposed as `not planned` with every line named in its comment, and the
 collector is re-read live before the maintainer approves it. A plan never holds
 both a close and a p3-prune row for the same collector: `groom-apply.sh` refuses
 it before any row is written. A line the scan does
-not flag may still be stale. Propose it the same way only with recheck evidence
+not flag may still be stale. Never propose pruning a line whose cited path is at
+or under a symlink or submodule — leave it for the maintainer to recheck because
+`p3-propose` reports it as "not evaluated" on stderr and `apply-plan` refuses
+the row and aborts the entire plan.
+Propose it the same way only with recheck evidence
 gathered that way at HEAD in its reason, and with that HEAD's full commit as the
 row's `revision`; a changed file alone is not evidence.
 
