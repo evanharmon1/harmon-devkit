@@ -84,7 +84,8 @@ Every value is reported as `{ "value": …, "source": … }`. The source is one 
 - `operator`: an explicit instruction;
 - `profile`: the selected `[profile.*]`;
 - `label`: `--rigor-source label` or `--strategy-source label`;
-- `derived`: selected by the rigor level;
+- `derived`: selected by the rigor level, or for the rigor itself,
+  `[rigor.by_risk]` of the effective Risk;
 - `default`: the repository's own `[orchestration]` or `default_*` value.
 
 An operator value records what it replaced under `overrides`. That covers
@@ -96,15 +97,16 @@ profile. A profile replaces a label value with a `profile-override` warning.
 is not v3.
 
 The reader reports breadth, gates and the checker tier keys exactly as the file
-has them and derives nothing from them. Risk-derived rigor
-([#2262](https://github.com/evanharmon1/harmon-devkit/issues/2262)), tier offsets
+has them and derives nothing from them. Tier offsets
 ([#2263](https://github.com/evanharmon1/harmon-devkit/issues/2263)), breadth
 ([#2264](https://github.com/evanharmon1/harmon-devkit/issues/2264)) and gates
 ([#2265](https://github.com/evanharmon1/harmon-devkit/issues/2265)) give them
 meaning. Until those land and v3 registry cross-validation exists, a v3
-resolution always exits 3 (resolved, indeterminate) and never 0. Tier inputs
-passed with a v3 file are reported as not applied. Per-run finder selection and
-overrides are refused for a v3 file.
+resolution always exits 3 (resolved, indeterminate) and never 0. `--risk` is
+applied to the rigor (below). The other tier inputs (`--complexity`,
+`--stored-tier`, `--pinned-tier`, `--tier-overrides`, `--tier-labels`) are
+reported as not applied. Per-run finder selection and overrides are refused for
+a v3 file.
 
 The merge-base rule below applies to v3 unchanged. The merge base governs with
 every operator selection, whichever shape each document is. A branch policy of
@@ -134,6 +136,59 @@ caller of `resolvePolicy` receives it only with `acceptSchemaV3: true`. Every
 other caller, including the stage entry points that import the reader, goes
 through resolveStagePolicy: they accept a v3 file and stop on its resolution
 as indeterminate (see above).
+
+### Rigor from Risk (v3)
+
+A v3 rigor follows the issue's Risk
+([#2262](https://github.com/evanharmon1/harmon-devkit/issues/2262)). The first
+match wins:
+
+1. `--rigor <level>` (an operator instruction for this issue);
+2. `--orchestration-rigor <level>` (one for the whole orchestration);
+3. the selected profile's `rigor`;
+4. `--rigor <level> --rigor-source label` (a trusted `rigor:*` label);
+5. `[rigor.by_risk]` of the effective Risk;
+6. `default_rigor`, when there is no Risk.
+
+An operator entry carries `scope` (`issue` or `orchestration`). Every
+`[rigor.by_risk]` value must name a level on `rigor_order` that has its own
+`[rigor.<level>]` table. The reader checks this on every resolution.
+
+The **effective Risk** is what the derived rigor, landing alone and the
+ultrareview recommendation read. It starts from the Risk when the orchestration
+started:
+
+- `--risk-at-start <risk|none>` sets that start Risk, with
+  `--risk-at-start-actor <login>` and `--risk-at-start-trusted` recording who
+  set it.
+- `--risk-accepted <risk>` is the highest raise this orchestration already
+  applied.
+- `--risk` is the current Risk.
+
+A raise, by Risk rank alone, applies at once. A fall below the higher of the
+start Risk and the accepted Risk is a decrease. It is ignored until
+`--risk-decrease-confirmed <risk|none>` names the current value. An issue with
+no Risk at the start ran at `default_rigor`. A first Risk that derives a lower
+level therefore holds the rigor at `default_rigor` until the maintainer
+confirms that Risk, while the effective Risk itself still rises.
+
+The output carries `run.risk`: `current`, `start`, `accepted`,
+`effective { value, source }`, `ignored_decrease`, `confirmed_decrease`,
+`held_at_default` and `governs`. A top-level `exceptions` list carries what the
+opening announcement and the exceptions report must show:
+
+- `rigor-off-default`: a rigor other than the derived level, with its
+  direction, source and scope;
+- `rigor-below-default`: a run below `default_rigor`;
+- `rigor-held-at-default`: a first Risk held at `default_rigor`;
+- `risk-decrease-ignored`: a decrease that has not been confirmed;
+- `risk-start-missing`: no start Risk was supplied, so a decrease cannot be
+  detected. This one is also reported as indeterminate.
+
+The rigor flags are refused against a policy that is not v3. `--closure` passes
+them only to a reader carrying the `devflow-rigor-by-risk-v1` marker.
+`tier-inputs.mjs` translates `risk_at_start`, `risk_accepted`,
+`risk_decrease_confirmed` and `operator.orchestration_rigor` into these flags.
 
 ## Resolution
 
