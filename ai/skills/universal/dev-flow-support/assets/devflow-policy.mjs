@@ -2056,7 +2056,9 @@ function resolveEffectiveRisk(doc, byRisk, opts) {
   if (!currentKnown) {
     indeterminate.push(
       `indeterminate: the current Risk ${JSON.stringify(rawCurrent)} is not one of [${RISK_SCALE.join(", ")}]; ` +
-        (start === null ? "no Risk can be derived, so default_rigor applies" : "the Risk at the orchestration's start governs, and an increase since then cannot be applied"),
+        (start === null ? "no Risk can be derived, so default_rigor applies"
+          : `${baseSource === "accepted" ? `the accepted Risk ${named(base)}, raised during the orchestration,` : `the Risk at the orchestration's start, ${named(base)},`} ` +
+            "governs, and an increase since then cannot be applied"),
     );
   }
   if (start === null) {
@@ -2307,6 +2309,12 @@ export function resolveV3(doc, opts = {}) {
     ...v3RigorExceptions(doc, rigor, effectiveRisk.derived, effectiveRisk.risk),
     ...effectiveRisk.exceptions,
   ];
+  // The default_rigor hold describes the rigor only when the Risk chose it:
+  // when an operator, profile or label level wins, nothing is held.
+  if (rigor.source !== "derived" && rigor.source !== "default" && effectiveRisk.risk.held_at_default !== null) {
+    exceptions.splice(exceptions.findIndex((e) => e.code === "rigor-held-at-default"), 1);
+    effectiveRisk.risk.held_at_default = null;
+  }
   checkV3Keys(rigorTable, V3_RIGOR_KEYS, "rigor", `[rigor.${level}]`);
   const strategy = select("strategy", { value: doc.default_strategy, source: "default" });
   resolveStrategy(doc, strategy.value);

@@ -1418,6 +1418,9 @@ const riskRows = [
     ["forensic", "default"], ["high", "current"], ["rigor-held-at-default"], (d) => { d.default_rigor = "forensic"; }],
   ["a confirmed first Risk releases the hold", { issueTier: { risk: "trivial" }, startRisk: at0("none"), riskDecreaseConfirmed: "trivial" },
     ["light", "derived"], ["trivial", "current"], ["rigor-below-default"]],
+  // Nothing is held when an operator level wins (challenge round 2, finding 5).
+  ["an operator level over a first Risk holds nothing", { rigor: "deep", issueTier: { risk: "trivial" }, startRisk: at0("none") },
+    ["deep", "operator", "issue"], ["trivial", "current"], ["rigor-off-default"]],
   // The accepted Risk: the high-water of raises already applied (finding 1).
   ["a fall below an applied raise is a decrease", { issueTier: { risk: "high" }, startRisk: at0("low"), riskAccepted: "critical" },
     ["forensic", "derived"], ["critical", "accepted"], ["risk-decrease-ignored"]],
@@ -1487,6 +1490,13 @@ const held = resolve(undefined, { issueTier: { risk: "trivial" }, startRisk: at0
 assert.deepEqual(held.run.risk.held_at_default, { risk: "trivial", level: "light", default_rigor: "standard" });
 const released = resolve(undefined, { issueTier: { risk: "trivial" }, startRisk: at0("none"), riskDecreaseConfirmed: "trivial" });
 assert.deepEqual([released.run.risk.held_at_default, released.warnings.map((w) => w.code)], [null, ["rigor-hold-released"]]);
+assert.equal(resolve(undefined, { rigor: "deep", issueTier: { risk: "trivial" }, startRisk: at0("none") }).run.risk.held_at_default, null,
+  "an operator level leaves nothing held");
+// The off-scale diagnostic names the base it actually kept (challenge round 2, finding 7).
+const offScaleAccepted = resolve(undefined, { issueTier: { risk: "conflict" }, startRisk: at0("low"), riskAccepted: "critical" });
+assert.ok(offScaleAccepted.indeterminate.some((e) => /the accepted Risk critical, raised during the orchestration, governs/.test(e)), "names the accepted base");
+assert.equal(offScaleAccepted.run.risk.effective.value, "critical");
+assert.ok(offScale.indeterminate.some((e) => /the Risk at the orchestration's start, high, governs/.test(e)), "names the start base");
 console.log("  ✓ the accepted Risk and the default_rigor hold are reported with their values");
 assert.equal(detectShape(v3).shape, "v3", "detectShape reports a v3 file as v3 (#2268)");
 // A scalar [rigor] entry is malformed, never a shape marker: detection does not

@@ -394,7 +394,7 @@ stored Tier, a cache of the derived Tier, or the pinned Tier when
      value), the derived Tier is indeterminate, never guessed.
    - Ambiguity is counted over the **raw** labels: a malformed value still
      makes its family ambiguous, and is never forwarded.
-4. **Disclose.** `node "$support_dir/tier-inputs.mjs" disclose --inputs
+4. **Disclose** (a schema v2 policy). `node "$support_dir/tier-inputs.mjs" disclose --inputs
    "$tier_tmp/tier-translation.json" --resolved "$tier_tmp/resolved.json"`
    prints one PR-body line per
    item. The first is the selections line: rigor and strategy as the reader
@@ -411,6 +411,11 @@ stored Tier, a cache of the derived Tier, or the pinned Tier when
    or off-ladder value), named once, as rejected, with the reader's reason;
    and every other warning. Carry those lines into
    the PR body's policy disclosure verbatim.
+
+   `disclose` reads a schema v2 resolution only; on a schema v3 result,
+   which has no `roles`, it exits 2. Against a v3 policy, read the rigor
+   and its source and scope from `run.rigor`, and the Risk from `run.risk`.
+   Take the disclosures from `exceptions` and `warnings`.
 
 **A policy without `[tier.matrix]`** has no derived-Tier rung, and a
 classified issue's `issue_tier.status` is `indeterminate`. Whether that stops

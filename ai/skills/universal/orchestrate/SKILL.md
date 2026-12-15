@@ -132,7 +132,8 @@ label you honor goes into the helper's `authorized_labels`. An unlisted one
 is dropped with a warning (fail-closed). The pin's marker and value are
 verified separately. Risk, Complexity and the stored Tier are ungated (ADR
 2026-09-30 D3). Record the resolved implementer tier
-and its source in the run and in the lane brief's `{{role-tiers}}`. Put the
+and its source in the run and in the lane brief's `{{role-tiers}}`. Under a
+schema v2 policy, put the
 `tier-inputs.mjs disclose` lines into the PR-body disclosure. They name:
 - the tier source (pinned, rigor, derived, default);
 - any pin-caused invariant break;
@@ -158,7 +159,9 @@ or the accepted Risk is ignored until the maintainer confirms that exact
 value. Ask the maintainer, pass the value they confirm as
 `risk_decrease_confirmed`, and never confirm a decrease yourself. Until they
 answer, the earlier Risk governs the rigor, landing alone and the ultrareview
-recommendation. An operator rigor instruction for one issue goes in
+recommendation. Once the reader reports `risk-decrease-confirmed`, drop
+`risk_decrease_confirmed` from later resolutions. An operator rigor
+instruction for one issue goes in
 `operator.rigor`, and one for the whole orchestration goes in
 `operator.orchestration_rigor`. Each applies exactly as given, above or below
 the derived level. Take the lane's rigor for the announcement and the
