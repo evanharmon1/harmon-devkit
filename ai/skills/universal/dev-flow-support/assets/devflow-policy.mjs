@@ -46,8 +46,9 @@
 //     1  refused: an operating shape that is neither v2 nor v3, an
 //        undecodable merge base, an invalid v2 or v3 policy, an option the
 //        governing shape does not take (--run against v3; --profile, --lanes,
-//        --max-in-flight, --orchestration-rigor, --risk-at-start or
-//        --risk-decrease-confirmed against anything but v3), or a hard
+//        --max-in-flight, --orchestration-rigor, --risk-at-start,
+//        --risk-accepted or --risk-decrease-confirmed against anything but
+//        v3), or a hard
 //        cross-validation error
 //     2  usage error (including a malformed tier input), or a file could not
 //        be read or parsed. A --policy path with no entry in an existing
@@ -1897,7 +1898,7 @@ const V3_MOVED_KEYS = {
 const V3_ONLY_OPTIONS = [
   ["profile", "--profile"], ["lanes", "--lanes"], ["maxInFlight", "--max-in-flight"],
   ["orchestrationRigor", "--orchestration-rigor"], ["startRisk", "--risk-at-start"],
-  ["riskDecreaseConfirmed", "--risk-decrease-confirmed"],
+  ["riskDecreaseConfirmed", "--risk-decrease-confirmed"], ["riskAccepted", "--risk-accepted"],
 ];
 // How an unset Risk is spelled where a Risk is an input value: the start
 // value and the confirmed value. Off RISK_SCALE, so it never names a level.
@@ -1988,11 +1989,18 @@ function validateByRisk(doc) {
 
 // The effective Risk (spec § "Rigor resolution"): the Risk as of the
 // orchestration's start, raised at once by a later increase and lowered only
-// by a decrease the maintainer confirmed to exactly the current value. A
-// change lowers a safeguard when the Risk falls on RISK_SCALE, when the Risk
-// is removed (no threshold is reached any more), or when a first Risk derives
-// a level below default_rigor. Without a start value the current Risk is used
-// and the gap is reported, because a decrease cannot be detected.
+// by a decrease the maintainer confirmed to exactly the current value. Raise
+// and decrease are decided by RISK_SCALE rank alone, an unset Risk ranking
+// below every value. A decrease is measured from the higher of the start Risk
+// and the accepted Risk (the high-water of raises this orchestration already
+// applied), so falling back from an applied raise is a decrease too. Without
+// a start value the current Risk is used and the gap is reported, because a
+// decrease cannot be detected.
+//
+// One rigor-only hold sits beside it: an issue with no Risk at the start ran
+// at default_rigor, so a first Risk that derives a lower level holds the rigor
+// at default_rigor until the maintainer confirms that Risk. The effective Risk
+// itself still rises, for landing alone and the ultrareview recommendation.
 function resolveEffectiveRisk(doc, byRisk, opts) {
   const exceptions = [];
   const warnings = [];
@@ -2020,17 +2028,31 @@ function resolveEffectiveRisk(doc, byRisk, opts) {
     start = { value: input.value, actor: input.actor ?? null, trusted: input.trusted === true };
   }
   const confirmed = opts.riskDecreaseConfirmed === undefined ? null : checkRiskInput(opts.riskDecreaseConfirmed, "the confirmed Risk decrease");
-  const rank = (level) => doc.rigor_order.indexOf(level);
-  const levelOf = (risk) => (risk === RISK_UNSET ? doc.default_rigor : byRisk[risk]);
-  const lowers = (from, to) => from !== to && (to === RISK_UNSET ||
-    (from === RISK_UNSET ? rank(levelOf(to)) < rank(doc.default_rigor) : RISK_SCALE.indexOf(to) < RISK_SCALE.indexOf(from)));
+  // The accepted Risk: the highest Risk a raise during this orchestration
+  // already applied. It is always a Risk value, and only meaningful beside a
+  // start value.
+  let accepted = null;
+  if (opts.riskAccepted !== undefined) {
+    if (!RISK_SCALE.includes(opts.riskAccepted)) {
+      throw new PolicyError(`the accepted Risk must be one of [${RISK_SCALE.join(", ")}], got ${JSON.stringify(opts.riskAccepted)}`);
+    }
+    if (start === null) throw new PolicyError("the accepted Risk needs the Risk at the orchestration's start");
+    accepted = opts.riskAccepted;
+  }
+  const rank = (risk) => (risk === RISK_UNSET ? -1 : RISK_SCALE.indexOf(risk));
+  const levelRank = (level) => doc.rigor_order.indexOf(level);
   const shown = (risk) => (risk === RISK_UNSET ? null : risk);
   const named = (risk) => (risk === RISK_UNSET ? "unset" : risk);
+  // The Risk a decrease is measured from, and where it came from.
+  const [base, baseSource] = start === null ? [null, null]
+    : accepted !== null && rank(accepted) > rank(start.value) ? [accepted, "accepted"] : [start.value, "start"];
 
   let effective;
   let source;
   let ignored = null;
   let confirmedDecrease = null;
+  let heldAtDefault = null;
+  let confirmationUsed = false;
   if (!currentKnown) {
     indeterminate.push(
       `indeterminate: the current Risk ${JSON.stringify(rawCurrent)} is not one of [${RISK_SCALE.join(", ")}]; ` +
@@ -2045,28 +2067,53 @@ function resolveEffectiveRisk(doc, byRisk, opts) {
     indeterminate.push("indeterminate: the Risk at the orchestration's start was not supplied (--risk-at-start), so a decrease since the start cannot be detected");
     [effective, source] = currentKnown ? [current, "current"] : [RISK_UNSET, "indeterminate"];
   } else if (!currentKnown) {
-    [effective, source] = [start.value, "start"];
-  } else if (!lowers(start.value, current)) {
-    [effective, source] = [current, current === start.value ? "start" : "current"];
+    [effective, source] = [base, baseSource];
+  } else if (rank(current) >= rank(base)) {
+    [effective, source] = [current, current === base ? baseSource : "current"];
   } else if (confirmed === current) {
     [effective, source] = [current, "confirmed"];
-    confirmedDecrease = { from: shown(start.value), to: shown(current) };
+    confirmationUsed = true;
+    confirmedDecrease = { from: shown(base), to: shown(current) };
     warnings.push({
       code: "risk-decrease-confirmed",
-      message: `the maintainer confirmed the Risk decrease from ${named(start.value)} to ${named(current)} since the orchestration's start; ${named(current)} governs`,
+      message: `the maintainer confirmed the Risk decrease from ${named(base)} to ${named(current)} since the orchestration's start; ${named(current)} governs`,
     });
   } else {
-    [effective, source] = [start.value, "start"];
-    ignored = { from: shown(start.value), to: shown(current) };
+    [effective, source] = [base, baseSource];
+    ignored = { from: shown(base), to: shown(current) };
+    const from = baseSource === "accepted"
+      ? `Risk was raised to ${named(base)} during the orchestration`
+      : `Risk was ${named(base)} when the orchestration started${start.actor ? ` (set by ${start.actor})` : ""}`;
     exceptions.push({
       code: "risk-decrease-ignored",
       from: ignored.from,
       to: ignored.to,
-      message: `Risk was ${named(start.value)} when the orchestration started${start.actor ? ` (set by ${start.actor})` : ""} and is now ${named(current)}; ` +
-        `the decrease is ignored until the maintainer confirms it, so ${named(start.value)} still governs the rigor, landing alone and the ultrareview recommendation`,
+      message: `${from} and is now ${named(current)}; ` +
+        `the decrease is ignored until the maintainer confirms it, so ${named(base)} still governs the rigor, landing alone and the ultrareview recommendation`,
     });
   }
-  if (confirmed !== null && confirmedDecrease === null) {
+  // The default_rigor hold: the issue ran at default_rigor at the start.
+  if (start !== null && start.value === RISK_UNSET && effective !== RISK_UNSET &&
+      levelRank(byRisk[effective]) < levelRank(doc.default_rigor)) {
+    if (confirmed === effective) {
+      confirmationUsed = true;
+      warnings.push({
+        code: "rigor-hold-released",
+        message: `the maintainer confirmed the first Risk ${effective}, so its level ${byRisk[effective]} applies below default_rigor ${doc.default_rigor}`,
+      });
+    } else {
+      heldAtDefault = { risk: effective, level: byRisk[effective], default_rigor: doc.default_rigor };
+      exceptions.push({
+        code: "rigor-held-at-default",
+        risk: effective,
+        level: byRisk[effective],
+        default_rigor: doc.default_rigor,
+        message: `the issue had no Risk when the orchestration started, so it ran at default_rigor ${doc.default_rigor}; its Risk ${effective} derives ${byRisk[effective]}, ` +
+          `below that, so the rigor holds at ${doc.default_rigor} until the maintainer confirms ${effective}`,
+      });
+    }
+  }
+  if (confirmed !== null && !confirmationUsed) {
     warnings.push({
       code: "risk-confirmation-unused",
       message: `the confirmed Risk decrease to ${named(confirmed)} does not match a decrease since the orchestration's start, so it changes nothing`,
@@ -2075,12 +2122,16 @@ function resolveEffectiveRisk(doc, byRisk, opts) {
   const risk = {
     current: currentKnown ? shown(current) : rawCurrent,
     start: start === null ? null : { value: shown(start.value), actor: start.actor, trusted: start.trusted },
+    accepted,
     effective: { value: shown(effective), source },
     ignored_decrease: ignored,
     confirmed_decrease: confirmedDecrease,
+    held_at_default: heldAtDefault,
     governs: [...RISK_SAFEGUARDS],
   };
-  const derived = effective === RISK_UNSET ? v3Entry(doc.default_rigor, "default") : v3Entry(byRisk[effective], "derived");
+  const derived = effective === RISK_UNSET || heldAtDefault !== null
+    ? v3Entry(doc.default_rigor, "default")
+    : v3Entry(byRisk[effective], "derived");
   return { risk, derived, exceptions, warnings, indeterminate };
 }
 
@@ -2123,10 +2174,12 @@ function selectV3Rigor(doc, opts, profile, warnings, derived) {
 // What the opening announcement and the exceptions report list about a
 // lane's rigor: a level other than the derived one, in either direction, and
 // a level below default_rigor, whatever chose it.
-function v3RigorExceptions(doc, rigor, derived, effectiveRisk) {
+function v3RigorExceptions(doc, rigor, derived, risk) {
   const exceptions = [];
   const rank = (level) => doc.rigor_order.indexOf(level);
-  const basis = derived.source === "derived" ? `[rigor.by_risk].${effectiveRisk}` : "default_rigor, the issue having no Risk";
+  const basis = derived.source === "derived" ? `[rigor.by_risk].${risk.effective.value}`
+    : risk.held_at_default !== null ? `default_rigor, held until the maintainer confirms Risk ${risk.held_at_default.risk}`
+      : "default_rigor, the issue having no Risk";
   if (rigor.source !== "derived" && rigor.source !== "default" && rigor.value !== derived.value) {
     const direction = rank(rigor.value) > rank(derived.value) ? "above" : "below";
     const chosenBy = rigor.source === "operator" ? `an operator instruction for the ${rigor.scope}` : rigor.source === "profile" ? "the selected profile" : "a rigor:* label";
@@ -2160,8 +2213,9 @@ function v3RigorExceptions(doc, rigor, derived, effectiveRisk) {
  * instruction for this issue. orchestrationRigor is the operator instruction
  * for the orchestration. The Risk inputs: issueTier.risk (the current Risk),
  * startRisk ({ value, actor, trusted }: the Risk when the orchestration
- * started, `value` a Risk or RISK_UNSET) and riskDecreaseConfirmed (the value
- * the maintainer confirmed a decrease to). `run` (a v2 [run.*] profile) is
+ * started, `value` a Risk or RISK_UNSET), riskAccepted (the highest Risk a
+ * raise during this orchestration already applied) and riskDecreaseConfirmed
+ * (the value the maintainer confirmed a decrease to). `run` (a v2 [run.*] profile) is
  * refused. The other tier inputs are not applied and are reported as such.
  */
 export function resolveV3(doc, opts = {}) {
@@ -2250,7 +2304,7 @@ export function resolveV3(doc, opts = {}) {
   const rigor = selectV3Rigor(doc, opts, profile, warnings, effectiveRisk.derived);
   const { level, profile: rigorTable } = resolveRigorLevel(doc, rigor.value);
   const exceptions = [
-    ...v3RigorExceptions(doc, rigor, effectiveRisk.derived, effectiveRisk.risk.effective.value),
+    ...v3RigorExceptions(doc, rigor, effectiveRisk.derived, effectiveRisk.risk),
     ...effectiveRisk.exceptions,
   ];
   checkV3Keys(rigorTable, V3_RIGOR_KEYS, "rigor", `[rigor.${level}]`);
@@ -3441,7 +3495,7 @@ const V3_OPTIONS = ["profile", "lanes", "max-in-flight"];
 // The schema v3 rigor inputs (harmon-devkit#2262): the orchestration-scope
 // operator instruction, the Risk at the orchestration's start with its setter
 // and trust, and a maintainer-confirmed decrease. Strict and once-only.
-const V3_RIGOR_OPTIONS = ["orchestration-rigor", "risk-at-start", "risk-at-start-actor", "risk-at-start-trusted", "risk-decrease-confirmed"];
+const V3_RIGOR_OPTIONS = ["orchestration-rigor", "risk-at-start", "risk-at-start-actor", "risk-at-start-trusted", "risk-accepted", "risk-decrease-confirmed"];
 const COMMAND_OPTIONS = {
   detect: new Set(["policy", "json"]),
   resolve: new Set([...LEGACY_OPTIONS, "breadth", "run", "run-id", "finder-overrides", "json", "merge-base-policy-absent", ...TIER_VALUE_OPTIONS, ...TIER_BOOLEAN_OPTIONS, ...V3_OPTIONS, ...V3_RIGOR_OPTIONS]),
@@ -3590,8 +3644,14 @@ function v3RigorInputsFromArgs(args) {
       actor: args["risk-at-start-actor"] ?? null,
       trusted: args["risk-at-start-trusted"] === true,
     };
-  } else if (args["risk-at-start-actor"] !== undefined || args["risk-at-start-trusted"]) {
-    throw new PolicyError("--risk-at-start-actor/--risk-at-start-trusted require --risk-at-start");
+  } else if (args["risk-at-start-actor"] !== undefined || args["risk-at-start-trusted"] || args["risk-accepted"] !== undefined) {
+    throw new PolicyError("--risk-at-start-actor/--risk-at-start-trusted/--risk-accepted require --risk-at-start");
+  }
+  if (args["risk-accepted"] !== undefined) {
+    if (!RISK_SCALE.includes(args["risk-accepted"])) {
+      throw new PolicyError(`--risk-accepted must be one of [${RISK_SCALE.join(", ")}], got ${JSON.stringify(args["risk-accepted"])}`);
+    }
+    inputs.riskAccepted = args["risk-accepted"];
   }
   if (args["risk-decrease-confirmed"] !== undefined) inputs.riskDecreaseConfirmed = riskValue("risk-decrease-confirmed");
   return inputs;
@@ -3855,7 +3915,8 @@ function cliReportV3(resolved, args, { usesMergeBase, doc }) {
     for (const block of ["rounds", "breadth", "gates", "roles"]) line(`run.${block}`, resolved.run[block]);
     const risk = resolved.run.risk;
     const start = risk.start === null ? "not supplied" : `${JSON.stringify(risk.start.value)}${risk.start.actor ? ` by ${risk.start.actor}` : ""}${risk.start.trusted ? " (trusted)" : ""}`;
-    console.log(`risk: effective=${JSON.stringify(risk.effective.value)} (${risk.effective.source}) current=${JSON.stringify(risk.current)} start=${start}`);
+    console.log(`risk: effective=${JSON.stringify(risk.effective.value)} (${risk.effective.source}) current=${JSON.stringify(risk.current)} start=${start}` +
+      `${risk.accepted !== null ? ` accepted=${JSON.stringify(risk.accepted)}` : ""}`);
     for (const e of resolved.exceptions) console.log(`exception: [${e.code}] ${e.message}`);
     for (const w of resolved.warnings) console.log(`warning: [${w.code}] ${w.message}`);
     for (const e of indeterminate) console.log(`cross-validation ${e}`);
@@ -4396,7 +4457,7 @@ function main() {
     "       [--risk <risk>] [--complexity <complexity>] [--stored-tier <tier>]\n" +
     "       [--pinned-tier <tier> [--pin-marker-trusted] [--pin-value-trusted]]\n" +
     "       [--profile <name>] [--lanes <auto|n>] [--max-in-flight <n>] [--orchestration-rigor <level>]\n" +
-    "       [--risk-at-start <risk|none> [--risk-at-start-actor <login>] [--risk-at-start-trusted]]\n" +
+    "       [--risk-at-start <risk|none> [--risk-at-start-actor <login>] [--risk-at-start-trusted] [--risk-accepted <risk>]]\n" +
     "       [--risk-decrease-confirmed <risk|none>]  (schema v3 only) [--json]";
   if (!Object.hasOwn(COMMAND_OPTIONS, cmd ?? "")) {
     console.error(usage);

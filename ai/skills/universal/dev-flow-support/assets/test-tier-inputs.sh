@@ -941,6 +941,7 @@ echo "==> tier-inputs.mjs: the schema v3 rigor inputs (harmon-devkit#2262)"
 # (the base policy here is v2, or the built-in fallback in a vendored copy).
 expect_usage_error_input "the start Risk against a v2 policy" '{"risk_at_start":{"value":"high"}}'
 expect_usage_error_input "a confirmed decrease against a v2 policy" '{"risk_decrease_confirmed":"low"}'
+expect_usage_error_input "an accepted Risk against a v2 policy" '{"risk_at_start":{"value":"low"},"risk_accepted":"high"}'
 expect_usage_error_input "an orchestration rigor against a v2 policy" '{"operator":{"orchestration_rigor":"deep"}}'
 v3_policy="$fixture_dir/v3/base.toml"
 # expect_v3_usage_error NAME INPUT — the helper exits 2 on INPUT under the v3 policy.
@@ -949,7 +950,17 @@ expect_v3_usage_error() {
     printf '%s' "$input" | node "$helper" --policy "$v3_policy" >/dev/null 2>&1 || rc=$?
     if [ "$rc" -eq 2 ]; then ok; else fail "$name: expected exit 2, got $rc"; fi
 }
-if need_fixtures 11; then
+if need_fixtures 18; then
+    TRANSLATE_POLICY="$v3_policy" expect_args "the accepted Risk rides beside the start Risk" \
+        '{"risk_at_start":{"value":"low"},"risk_accepted":"critical"}' '["--risk-at-start=low","--risk-accepted=critical"]'
+    TRANSLATE_POLICY="$v3_policy" expect_args "an Enterprise Managed User login is a start actor" \
+        '{"risk_at_start":{"value":"low","actor":"someowner-bot_acme"}}' '["--risk-at-start=low","--risk-at-start-actor=someowner-bot_acme"]'
+    TRANSLATE_POLICY="$v3_policy" expect_args "an EMU bot login is a start actor" \
+        '{"risk_at_start":{"value":"low","actor":"ci_acme[bot]"}}' '["--risk-at-start=low","--risk-at-start-actor=ci_acme[bot]"]'
+    expect_v3_usage_error "a malformed EMU shortcode is not a login" '{"risk_at_start":{"value":"low","actor":"owner__acme"}}'
+    expect_v3_usage_error "a login cannot start with the shortcode" '{"risk_at_start":{"value":"low","actor":"_acme"}}'
+    expect_v3_usage_error "an accepted Risk needs a start Risk" '{"risk_accepted":"high"}'
+    expect_v3_usage_error "an accepted Risk is never unset" '{"risk_at_start":{"value":"low"},"risk_accepted":"none"}'
     TRANSLATE_POLICY="$v3_policy" expect_args "the start Risk with its setter and trust" \
         '{"owner_type":"User","labels":["risk:low"],"risk_at_start":{"value":"critical","actor":"octocat","trusted":true}}' \
         '["--risk=low","--risk-at-start=critical","--risk-at-start-actor=octocat","--risk-at-start-trusted"]'

@@ -152,17 +152,24 @@ orchestration's start** (harmon-devkit#2262). When the orchestration starts,
 record each issue's Risk from its history, with the login that set it and
 whether that actor is trusted, and pass it to `tier-inputs.mjs` as
 `risk_at_start` on every resolution. A Risk raised since then applies at once.
-A Risk lowered since then is ignored until the maintainer confirms that exact
+Record each raise you apply as the accepted Risk, and pass the highest one as
+`risk_accepted` in every later resolution. A Risk lowered below the start Risk
+or the accepted Risk is ignored until the maintainer confirms that exact
 value. Ask the maintainer, pass the value they confirm as
 `risk_decrease_confirmed`, and never confirm a decrease yourself. Until they
 answer, the earlier Risk governs the rigor, landing alone and the ultrareview
 recommendation. An operator rigor instruction for one issue goes in
 `operator.rigor`, and one for the whole orchestration goes in
 `operator.orchestration_rigor`. Each applies exactly as given, above or below
-the derived level. List every entry in the reader's `exceptions` output in the
-opening announcement and in the exceptions report: a rigor other than the
-derived level, a run below `default_rigor`, an ignored decrease, and a missing
-start value.
+the derived level. Take the lane's rigor for the announcement and the
+disclosure from the reader's `run.rigor` (level, source and scope) and
+`run.risk`. The translation's `inputs.rigor.source` records only what was
+passed, so it says `default` for an orchestration instruction or a
+Risk-derived level. List every entry in the reader's `exceptions` output in
+the opening announcement and in the exceptions report. That covers a rigor
+other than the derived level, a run below `default_rigor`, a rigor held at
+`default_rigor` for a first Risk, an ignored decrease, and a missing start
+value.
 
 ## Planning
 

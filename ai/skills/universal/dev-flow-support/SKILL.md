@@ -344,7 +344,7 @@ stored Tier, a cache of the derived Tier, or the pinned Tier when
    "orchestration_rigor": …, "strategy": …, "run": …, "tiers": {…}},
    "pin_provenance": {"marker_trusted": …, "value_trusted": …},
    "risk_at_start": {"value": …, "actor": …, "trusted": …},
-   "risk_decrease_confirmed": …}`. Every key is optional, and an omitted
+   "risk_accepted": …, "risk_decrease_confirmed": …}`. Every key is optional, and an omitted
    `authorized_labels` honors no execution-policy label. The document must be
    a JSON object. An unknown top-level key, an `operator` key other than
    `rigor`, `orchestration_rigor`, `strategy`, `run` and `tiers`, or a
@@ -354,12 +354,14 @@ stored Tier, a cache of the derived Tier, or the pinned Tier when
    or a set field (its storage is then unknown), an `owner_type` other than
    `User` or `Organization`, and any `fields` key with `owner_type` `User`.
 
-   `risk_at_start`, `risk_decrease_confirmed` and
+   `risk_at_start`, `risk_accepted`, `risk_decrease_confirmed` and
    `operator.orchestration_rigor` are schema v3 inputs (harmon-devkit#2262).
    Against any other policy they are a usage error.
    - `risk_at_start` is the issue's Risk when the orchestration started, read
      from the issue's history: a Risk value, or `none` when it had none. It
      carries the login that set it and whether that actor is trusted.
+   - `risk_accepted` is the highest raise this orchestration already applied,
+     beside `risk_at_start`. A later fall below it is a decrease.
    - `risk_decrease_confirmed` is the Risk the maintainer confirmed a decrease
      to, or `none` for a removed Risk. It applies only when it names the
      current Risk.

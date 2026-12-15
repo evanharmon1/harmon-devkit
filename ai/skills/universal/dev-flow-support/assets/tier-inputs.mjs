@@ -59,6 +59,10 @@
 //                 // --risk-at-start-trusted. Without it the reader reports
 //                 // the start value missing, because a decrease since the
 //                 // start cannot be detected.
+//     "risk_accepted": "high",
+//                 // schema v3 only, beside risk_at_start: the highest Risk a
+//                 // raise during this orchestration already applied. A later
+//                 // fall below it is a decrease. Becomes --risk-accepted.
 //     "risk_decrease_confirmed": "low"
 //                 // schema v3 only: the Risk the maintainer confirmed a
 //                 // decrease to ("none" for a removed Risk). It applies only
@@ -149,16 +153,18 @@ function strongest(values, ladder) {
 // resolve the default with exit 0 — the silent-loss shape the reader's own
 // option allowlist closes (integration remediation 1, thread 4176257545).
 // `policy` is the CLI-injected summary (from --policy), not an input key.
-export const INPUT_KEYS = Object.freeze(["labels", "authorized_labels", "owner_type", "fields", "operator", "pin_provenance", "risk_at_start", "risk_decrease_confirmed"]);
+export const INPUT_KEYS = Object.freeze(["labels", "authorized_labels", "owner_type", "fields", "operator", "pin_provenance", "risk_at_start", "risk_accepted", "risk_decrease_confirmed"]);
 // The repository owner types, spelled as GitHub's `owner.type` and triage's
 // `owner_type`. The owner type is the classification's storage mode: labels
 // on a personal-account repository, issue fields on an organization one
 // (harmon-devkit#1328).
 export const OWNER_TYPES = Object.freeze(["User", "Organization"]);
 export const OPERATOR_KEYS = Object.freeze(["rigor", "orchestration_rigor", "strategy", "run", "tiers"]);
-// The start Risk's keys, and a GitHub login for the actor that set it.
+// The start Risk's keys, and a GitHub login for the actor that set it: an
+// optional Enterprise Managed User `_shortcode` suffix, then an optional
+// `[bot]` suffix.
 export const RISK_AT_START_KEYS = Object.freeze(["value", "actor", "trusted"]);
-const LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\[bot\])?$/;
+const LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:_[A-Za-z0-9]+)?(?:\[bot\])?$/;
 // The classification issue fields; a misspelled `rsk` would otherwise read
 // as an unclassified issue (integration remediation 2, thread 4178249112).
 export const FIELD_KEYS = Object.freeze(["risk", "complexity"]);
@@ -183,6 +189,7 @@ export function tierInputs(input = {}) {
     operator = {},
     pin_provenance: provenance = {},
     risk_at_start: riskAtStart,
+    risk_accepted: riskAccepted,
     risk_decrease_confirmed: riskDecreaseConfirmed,
     policy = null,
   } = input;
@@ -190,6 +197,7 @@ export function tierInputs(input = {}) {
   // them; say so here, with the input's own name, rather than forward them.
   const v3Inputs = [
     ...(riskAtStart !== undefined ? ["risk_at_start"] : []),
+    ...(riskAccepted !== undefined ? ["risk_accepted"] : []),
     ...(riskDecreaseConfirmed !== undefined ? ["risk_decrease_confirmed"] : []),
     ...(operator !== null && typeof operator === "object" && Object.hasOwn(operator, "orchestration_rigor") ? ["operator.orchestration_rigor"] : []),
   ];
@@ -393,7 +401,11 @@ export function tierInputs(input = {}) {
   }
   // Every path records a source, so the announcement and PR profile can name
   // it from this artifact (integration remediation 3, thread 4178487553). With
-  // no rigor passed, the policy's default_rigor resolves.
+  // no rigor passed, the policy's default_rigor resolves. Under schema v3 this
+  // records only what was passed: the level that resolved, and whether an
+  // orchestration instruction or the issue's Risk chose it, is the reader's
+  // run.rigor (value, source, scope) and run.risk, which the announcement and
+  // the disclosure read instead.
   if (inputs.rigor === undefined) inputs.rigor = { value: null, source: "default" };
   // The orchestration's own rigor instruction (schema v3) is forwarded beside
   // any issue instruction: the reader ranks them, issue first.
@@ -595,6 +607,13 @@ export function tierInputs(input = {}) {
     if (actor !== null) args.push(`--risk-at-start-actor=${actor}`);
     if (trusted) args.push("--risk-at-start-trusted");
     inputs.risk_at_start = { value, actor, trusted };
+  }
+  if (riskAccepted !== undefined) {
+    if (riskAtStart === undefined) throw new TierInputError("risk_accepted needs risk_at_start");
+    const value = riskInput(riskAccepted, "risk_accepted");
+    if (value === "none") throw new TierInputError("risk_accepted must be a Risk value: it records a raise already applied, never an unset Risk");
+    args.push(`--risk-accepted=${value}`);
+    inputs.risk_accepted = value;
   }
   if (riskDecreaseConfirmed !== undefined) {
     const value = riskInput(riskDecreaseConfirmed, "risk_decrease_confirmed");

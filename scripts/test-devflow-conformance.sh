@@ -1410,8 +1410,21 @@ const riskRows = [
   ["a lowered Risk does not lower the level", { issueTier: { risk: "low" }, startRisk: at0("critical") },
     ["forensic", "derived"], ["critical", "start"], ["risk-decrease-ignored"]],
   ["a removed Risk is a decrease", { startRisk: at0("high") }, ["deep", "derived"], ["high", "start"], ["risk-decrease-ignored"]],
-  ["a first Risk below default_rigor is a decrease", { issueTier: { risk: "trivial" }, startRisk: at0("none") },
-    ["standard", "default"], [null, "start"], ["risk-decrease-ignored"]],
+  // A first Risk is a raise by rank; only the rigor holds at default_rigor
+  // when the Risk derives less (challenge round 1, finding 4).
+  ["a first Risk below default_rigor holds the rigor there", { issueTier: { risk: "trivial" }, startRisk: at0("none") },
+    ["standard", "default"], ["trivial", "current"], ["rigor-held-at-default"]],
+  ["a first Risk under a forensic default_rigor is a raise, with the rigor held", { issueTier: { risk: "high" }, startRisk: at0("none") },
+    ["forensic", "default"], ["high", "current"], ["rigor-held-at-default"], (d) => { d.default_rigor = "forensic"; }],
+  ["a confirmed first Risk releases the hold", { issueTier: { risk: "trivial" }, startRisk: at0("none"), riskDecreaseConfirmed: "trivial" },
+    ["light", "derived"], ["trivial", "current"], ["rigor-below-default"]],
+  // The accepted Risk: the high-water of raises already applied (finding 1).
+  ["a fall below an applied raise is a decrease", { issueTier: { risk: "high" }, startRisk: at0("low"), riskAccepted: "critical" },
+    ["forensic", "derived"], ["critical", "accepted"], ["risk-decrease-ignored"]],
+  ["the current Risk at the accepted Risk keeps it", { issueTier: { risk: "critical" }, startRisk: at0("low"), riskAccepted: "critical" },
+    ["forensic", "derived"], ["critical", "accepted"], []],
+  ["an accepted Risk below the start changes nothing", { issueTier: { risk: "high" }, startRisk: at0("high"), riskAccepted: "low" },
+    ["deep", "derived"], ["high", "start"], []],
   ["a confirmation of another value confirms nothing", { issueTier: { risk: "low" }, startRisk: at0("critical"), riskDecreaseConfirmed: "medium" },
     ["forensic", "derived"], ["critical", "start"], ["risk-decrease-ignored"]],
   ["a confirmed decrease applies", { issueTier: { risk: "low" }, startRisk: at0("critical"), riskDecreaseConfirmed: "low" },
@@ -1436,8 +1449,8 @@ const riskRows = [
   ["a trusted label applies below the instructions", { rigor: "thorough", rigorSource: "label", issueTier: { risk: "low" }, startRisk: at0("low") },
     ["thorough", "label"], ["low", "start"], ["rigor-off-default"]],
 ];
-for (const [name, opts, [level, source, scope], [riskValue, riskSource], codes] of riskRows) {
-  const r = checkEntries(resolve(undefined, opts));
+for (const [name, opts, [level, source, scope], [riskValue, riskSource], codes, edit] of riskRows) {
+  const r = checkEntries(resolve(edit, opts));
   assert.deepEqual([r.run.rigor.value, r.run.rigor.source, r.run.rigor.scope], [level, source, scope], `${name}: rigor`);
   assert.deepEqual([r.run.risk.effective.value, r.run.risk.effective.source], [riskValue, riskSource], `${name}: effective Risk`);
   assert.deepEqual(r.exceptions.map((e) => e.code).sort(), [...codes].sort(), `${name}: exceptions`);
@@ -1466,6 +1479,15 @@ assert.deepEqual([confirmedRow.run.risk.confirmed_decrease, confirmedRow.warning
 const unused = resolve(undefined, { issueTier: { risk: "high" }, startRisk: at0("high"), riskDecreaseConfirmed: "low" });
 assert.deepEqual(unused.warnings.map((w) => w.code), ["risk-confirmation-unused"]);
 console.log("  ✓ a confirmed decrease is disclosed, and an unused confirmation is warned about");
+const afterRaise = resolve(undefined, { issueTier: { risk: "high" }, startRisk: at0("low"), riskAccepted: "critical" });
+assert.deepEqual([afterRaise.run.risk.accepted, afterRaise.run.risk.ignored_decrease], ["critical", { from: "critical", to: "high" }]);
+assert.match(afterRaise.exceptions[0].message, /^Risk was raised to critical during the orchestration and is now high; the decrease is ignored/);
+assert.equal(resolve(undefined, { issueTier: { risk: "high" }, startRisk: at0("low") }).run.risk.accepted, null, "no accepted Risk behaves as before");
+const held = resolve(undefined, { issueTier: { risk: "trivial" }, startRisk: at0("none") });
+assert.deepEqual(held.run.risk.held_at_default, { risk: "trivial", level: "light", default_rigor: "standard" });
+const released = resolve(undefined, { issueTier: { risk: "trivial" }, startRisk: at0("none"), riskDecreaseConfirmed: "trivial" });
+assert.deepEqual([released.run.risk.held_at_default, released.warnings.map((w) => w.code)], [null, ["rigor-hold-released"]]);
+console.log("  ✓ the accepted Risk and the default_rigor hold are reported with their values");
 assert.equal(detectShape(v3).shape, "v3", "detectShape reports a v3 file as v3 (#2268)");
 // A scalar [rigor] entry is malformed, never a shape marker: detection does not
 // throw, and resolution refuses it with a policy error, never a TypeError.
@@ -1520,6 +1542,8 @@ const refused = [
   ["a start Risk with an unknown key", null, { startRisk: { value: "low", by: "x" } }, /startRisk has unknown key\(s\) by/],
   ["a start Risk trust that is not a boolean", null, { startRisk: { value: "low", trusted: "yes" } }, /must be a boolean/],
   ["a confirmed decrease off the scale", null, { riskDecreaseConfirmed: "lower" }, /the confirmed Risk decrease must be one of/],
+  ["an accepted Risk off the scale", null, { startRisk: { value: "low" }, riskAccepted: "none" }, /the accepted Risk must be one of \[trivial, low, medium, high, critical\]/],
+  ["an accepted Risk without a start Risk", null, { riskAccepted: "high" }, /the accepted Risk needs the Risk at the orchestration's start/],
   ["v3 rigor inputs against a v2 policy", "v2", { orchestrationRigor: "deep", startRisk: { value: "low" }, riskDecreaseConfirmed: "low" },
     /--orchestration-rigor, --risk-at-start, --risk-decrease-confirmed select schema v3 orchestration settings/],
   ["an explicitly empty rigor", null, { rigor: "" }, /rigor selection must be a non-empty name, got ""/],
@@ -1637,6 +1661,11 @@ v3_cli "--risk-at-start must be a Risk or none" 2 '--risk-at-start must be one o
 v3_cli "--risk-decrease-confirmed must be a Risk or none" 2 '--risk-decrease-confirmed must be one of' err \
     --policy "$v3_base" --risk-decrease-confirmed lower
 v3_cli "--risk-at-start-actor requires --risk-at-start" 2 'require --risk-at-start' err --policy "$v3_base" --risk-at-start-actor octocat
+v3_cli "--risk-accepted requires --risk-at-start" 2 'require --risk-at-start' err --policy "$v3_base" --risk-accepted high
+v3_cli "--risk-accepted must be a Risk" 2 '--risk-accepted must be one of [trivial, low, medium, high, critical]' err \
+    --policy "$v3_base" --risk-at-start low --risk-accepted none
+v3_cli "the text report names the accepted Risk" 3 'risk: effective="critical" (accepted) current="high" start="low" accepted="critical"' out \
+    --policy "$v3_base" --risk high --risk-at-start low --risk-accepted critical
 v3_cli "--risk-at-start-trusted takes no value" 2 'boolean option --risk-at-start-trusted does not take a value' err \
     --policy "$v3_base" --risk-at-start low --risk-at-start-trusted yes
 v3_cli "--risk-at-start is once-only" 2 'option --risk-at-start may be supplied only once' err \
