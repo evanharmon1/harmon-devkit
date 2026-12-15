@@ -1760,8 +1760,6 @@ function buildRunDirectory(runRecord, roundEvidence, destDir) {
   const runJson = {
     run_id: runRecord.run_id,
     initiated_by: runRecord.initiated_by,
-    // Issue comments omit intervening stages that had no rounds.
-    receipts_partial: true,
     receipts,
     slot_failures: [],
   };
@@ -2206,7 +2204,7 @@ function adjudicationNamesOtherStage(filePath, stage) {
 function invokeExitScriptVerificationOnly(exitScriptPath, { runDir, stage, policyPath, rigor, currentHead, repoRoot, ledgerDir }) {
   const argv = [
     exitScriptPath, "--run", runDir, "--stage", stage, "--policy", policyPath,
-    "--current-head", currentHead, "--repo-root", repoRoot, "--verification-only", "--json",
+    "--current-head", currentHead, "--repo-root", repoRoot, "--verification-only", "--receipts-partial", "--json",
   ];
   for (const [flag, file] of [["--history", `history.${stage}.json`], ["--heads", "heads.json"]]) {
     const source = path.join(ledgerDir, file);
@@ -3658,7 +3656,7 @@ function invokeExitScript(exitScriptPath, { runDir, stage, policyPath, currentHe
   // silent wrong answer.
   const result = spawnSync(
     process.execPath,
-    [exitScriptPath, "--run", runDir, "--stage", stage, "--policy", policyPath, "--current-head", currentHead, "--repo-root", repoRoot, "--json"],
+    [exitScriptPath, "--run", runDir, "--stage", stage, "--policy", policyPath, "--current-head", currentHead, "--repo-root", repoRoot, "--receipts-partial", "--json"],
     { encoding: "utf8", maxBuffer: MAX_SYNC_BUFFER_BYTES },
   );
   if (result.error) {

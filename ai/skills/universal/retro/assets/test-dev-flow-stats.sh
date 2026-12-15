@@ -5423,7 +5423,7 @@ echo "$out" | jq -e '.initiated_by == "foreman"' >/dev/null || fail "foreman: ex
 out="$(node ai/skills/universal/retro/assets/dev-flow-stats.mjs --repo o/r --trusted-actor-id 9001 --json)"
 echo "$out" | jq -e '.cohort_size == 0' >/dev/null || fail "foreman: a payload claiming initiated_by=foreman must not self-authenticate under an unrelated trusted set"
 
-echo "== replay marks comment-derived receipts partial for the real exit engine =="
+echo "== replay passes --receipts-partial to the real exit engine =="
 node --input-type=module - "$tmp" <<'NODE'
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -5455,28 +5455,28 @@ for (const [stage, rounds] of [
 ]) {
   const dir = buildRunDirectory({ run_id, initiated_by }, rounds.map(evidence).reverse(), `${process.argv[2]}/replay-${stage}`);
   const run = read(`${dir}/run.json`);
-  assert.equal(run.receipts_partial, true);
+  assert.equal(Object.hasOwn(run, "receipts_partial"), false);
   assert.deepEqual(run.receipts.filter((r) => r.kind === "transition").map((r) => r.stage), rounds.map(([s]) => s));
-  const exit = () => spawnSync(process.execPath, [DEFAULT_EXIT_SCRIPT, "--run", dir, "--stage", stage,
-    "--policy", `${fixture}/policy.toml`, "--current-head", head, "--json"], { encoding: "utf8" });
-  const replay = exit();
+  const exit = (...flags) => spawnSync(process.execPath, [DEFAULT_EXIT_SCRIPT, "--run", dir, "--stage", stage,
+    "--policy", `${fixture}/policy.toml`, "--current-head", head, ...flags, "--json"], { encoding: "utf8" });
+  const replay = exit("--receipts-partial");
   assert.equal(replay.status, 20, replay.stderr || replay.stdout); // converged
   assert.equal(JSON.parse(replay.stdout).rounds_counted, rounds.filter(([s]) => s === stage).length);
 
-  const rejected = (record, edge) => {
+  const rejected = (record, reason, ...flags) => {
     writeFileSync(`${dir}/run.json`, JSON.stringify(record));
-    const result = exit();
+    const result = exit(...flags);
     assert.equal(result.status, 2, result.stderr || result.stdout);
-    assert.ok(JSON.parse(result.stdout).reason.includes(`illegal transition ${edge}`), result.stdout);
+    assert.ok(JSON.parse(result.stdout).reason.includes(reason), result.stdout);
   };
-  for (const flag of [undefined, false, "true"]) {
-    rejected({ ...run, receipts_partial: flag }, `"review" -> "${rounds.at(-1)[0]}"`);
-  }
-  // Partial receipts still reject duplicate transitions and unknown endpoints.
+  rejected(run, `illegal transition "review" -> "${rounds.at(-1)[0]}"`);
+  rejected({ ...run, receipts_partial: true }, "receipts_partial");
+  rejected({ ...run, receipts_partial: false }, "receipts_partial", "--receipts-partial");
   const first = run.receipts[0];
-  for (const next of [stage, "unknown"]) {
-    rejected({ ...run, receipts: [first, { kind: "transition", stage: next }] }, `"${stage}" -> "${next}"`);
-  }
+  rejected({ ...run, receipts: [first, first] }, `illegal transition "${stage}" -> "${stage}"`, "--receipts-partial");
+  const unknown = { ...run, receipts: [{ kind: "transition", stage: "unknown" }] };
+  rejected(unknown, "unknown stage");
+  rejected(unknown, "unknown stage", "--receipts-partial");
 }
 NODE
 
@@ -5503,6 +5503,7 @@ function parseArgs(argv) {
   return a;
 }
 const args = parseArgs(process.argv.slice(2));
+if (args["receipts-partial"] !== true) throw new Error("replay omitted --receipts-partial");
 // Records every --current-head this fake was invoked with, keyed by
 // stage, so the bash test can assert on it afterward — proving
 // ai/skills/universal/retro/assets/dev-flow-stats.mjs derives a real head for a non-promoted (capped) run
@@ -6219,6 +6220,7 @@ cp "$run_file" "$run_file.saved"
 jq '.cap_authorizations += [{stage:"challenge",round:4,actor:"maintainer",instruction:"run challenge round 4",at:"2026-09-01T00:00:00Z"}]' \
     "$run_file.saved" >"$run_file"
 cat >"$tmp/fake-exit-script-authorized-ceiling.mjs" <<'FAKE'
+if (!process.argv.includes("--receipts-partial")) throw new Error("verification omitted --receipts-partial");
 console.log(JSON.stringify({
   outcome: "continue",
   rounds: [{ round: 1, status: "complete", findings: [], passes: [], blocked_passes: [], adjudication: null }],
