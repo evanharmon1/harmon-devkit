@@ -4849,6 +4849,18 @@ out="$(node ai/skills/universal/retro/assets/dev-flow-stats.mjs --repo o/r --run
 echo "$out" | jq -e '(.rounds | length) == 1 and .rounds[0].stage == "review" and .rounds[0].round == 1 and .rounds[0].pass_count == 1 and .rounds[0].finding_count == 0 and .rounds[0].has_adjudication == true' >/dev/null ||
     fail "review+integration complete: expected the review round to compute cleanly alongside the completed integration adjudication: $out"
 
+echo "== retained local receipts reject review -> security -> review during verification =="
+run_file="$tmp/local-records/$run_id/run.json"
+cp "$run_file" "$run_file.saved"
+jq '.receipts = [{kind:"transition",stage:"review"},{kind:"transition",stage:"security"}] + .receipts' "$run_file.saved" >"$run_file"
+set +e
+out="$(node ai/skills/universal/retro/assets/dev-flow-stats.mjs --repo o/r --run "$run_id" --record-dir "$tmp/local-records" --trusted-actor-id 9001 --json 2>&1)"
+rc=$?
+set -e
+mv "$run_file.saved" "$run_file"
+[ "$rc" -eq 3 ] && grep -Fq 'exit script could not verify this trajectory: run.json receipts contain illegal transition "security" -> "review"' <<<"$out" ||
+    fail "retained illegal edge: expected verification to be indeterminate, got rc=$rc: $out"
+
 echo "== a live-directory corruption after the freeze does not affect the harvested output (harmon-devkit#1001 challenge round 5/7, finding #2, fixed round 6/7) =="
 # Races a corruption of the live review-r1-blocked.json against the frozen
 # snapshot: localPassFileByName must resolve to the SNAPSHOT's copy, not
@@ -6220,7 +6232,6 @@ cp "$run_file" "$run_file.saved"
 jq '.cap_authorizations += [{stage:"challenge",round:4,actor:"maintainer",instruction:"run challenge round 4",at:"2026-09-01T00:00:00Z"}]' \
     "$run_file.saved" >"$run_file"
 cat >"$tmp/fake-exit-script-authorized-ceiling.mjs" <<'FAKE'
-if (!process.argv.includes("--receipts-partial")) throw new Error("verification omitted --receipts-partial");
 console.log(JSON.stringify({
   outcome: "continue",
   rounds: [{ round: 1, status: "complete", findings: [], passes: [], blocked_passes: [], adjudication: null }],

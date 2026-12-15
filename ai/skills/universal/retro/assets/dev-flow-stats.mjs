@@ -2204,7 +2204,7 @@ function adjudicationNamesOtherStage(filePath, stage) {
 function invokeExitScriptVerificationOnly(exitScriptPath, { runDir, stage, policyPath, rigor, currentHead, repoRoot, ledgerDir }) {
   const argv = [
     exitScriptPath, "--run", runDir, "--stage", stage, "--policy", policyPath,
-    "--current-head", currentHead, "--repo-root", repoRoot, "--verification-only", "--receipts-partial", "--json",
+    "--current-head", currentHead, "--repo-root", repoRoot, "--verification-only", "--json",
   ];
   for (const [flag, file] of [["--history", `history.${stage}.json`], ["--heads", "heads.json"]]) {
     const source = path.join(ledgerDir, file);
