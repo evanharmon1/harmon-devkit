@@ -467,8 +467,18 @@ gate. Follow the repo's own adjudication contract; the shape it is usually in:
 - These runs are **long** (5–15 minutes is ordinary, past most agent tool-call
   timeouts). Background them and poll; growing output means running, not hung,
   and relaunching a live run only doubles the cost.
-- Findings the loop does not gate on (in a P0/P1-gating repo, the P2s) are
-  **deferred, not dropped**. Record each one the moment you defer it, in the
+- **A confirmed P2 is fixed before the change lands**, the rule
+  `review/SKILL.md` states (specs/dev-flow-v3.md § Findings,
+  harmon-devkit#2303). P0 and P1 still gate the loop and the exit rules above
+  are unchanged: a P2 never holds a stage open. Fix a small confirmed P2 in
+  the round that finds it — but only in a round that leaves the stage open. A
+  P2 found in a round that ends the stage (it converges, or it is the capped
+  final round) is deferred, never fixed in place, because a fix there would
+  land with no round left to review it. Defer the rest too, and integration
+  settles each before the PR merges: fixed, declined with evidence, or filed
+  as a follow-up issue.
+- Findings the loop does not gate on (in a P0/P1-gating repo, the P2s) and
+  that remain unresolved are **deferred, not dropped**. Record each one the moment you defer it, in the
   location the repo's `AGENTS.md` specifies — harmon-init uses a branch-keyed
   file under the git directory, because these loops run before there is a PR
   body to write to and their output is otherwise ephemeral. Where the repo
@@ -728,6 +738,10 @@ publishing.
   Where no run record exists, move the deferred findings from step 6 into the
   body under a `## Deferred findings` heading, one unchecked task-list item each
   (`- [ ] <file:line> — <finding>`), with enough detail to adjudicate later.
+  Either way, write each entry and its settlement reason without a closing
+  verb next to an issue reference — cite a follow-up as
+  `filed as <owner/repo>#<n>` — because closing keywords belong only on the
+  PR's delivery line.
 - **Push to a remote you can write to, named explicitly.** `$repo` from step 1
   is where the *issue* and the PR live; it is not necessarily where you may
   push. In a fork workflow the two differ — `$repo` is upstream, your writable

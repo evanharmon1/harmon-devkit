@@ -606,7 +606,9 @@ function validateDisclosureEntry(disclosure, file) {
 
 function renderPolicyDisclosureEntry(disclosure) {
   if (typeof disclosure.kind === 'string') {
-    return `${neutralizeMarkers(disclosure.kind)}: ${neutralizeMarkers(disclosure.detail)}`
+    // Neutralized as one string: the joining ": " can complete a closing
+    // keyword split across the two fields (kind "Fixes", detail "#12").
+    return neutralizeMarkers(`${disclosure.kind}: ${disclosure.detail}`)
   }
   if (disclosure.code === 'off-profile-tier') {
     return `${neutralizeMarkers(disclosure.role)} tier ${neutralizeMarkers(disclosure.tier)} is off-profile ` +
@@ -1133,8 +1135,22 @@ function provenance(row) {
 //    Folding every newline to `<br>` keeps the visual line break GFM
 //    renders while keeping the raw source on one physical line, so there is
 //    no line boundary left for a second `- [ ]`/`- [x]` to start on.
+// 3. A closing keyword followed by an issue reference ("Fixes #12", "closes:
+//    owner/repo#5", "Resolved https://…/issues/3") in a PR body closes that
+//    issue at merge — a finding naming its own follow-up would close it
+//    (harmon-devkit#2432). A U+2060 WORD JOINER after the keyword's first
+//    letter leaves the text reading the same while no keyword remains to
+//    match, whatever reference form follows. The match uses the gate's own
+//    grammar (readiness-gate.sh, check-closing-keywords.sh): a keyword not
+//    preceded by a letter, digit, "_" or "-", so a slug that merely contains
+//    one ("owner/build-fixes#12", "my_fixes #12") stays byte-identical. The
+//    renderer's own grammar ("fixed in <sha>", "filed as #n") never pairs a
+//    keyword with a reference, so it is untouched.
+const CLOSING_KEYWORD =
+  /(?<![A-Za-z0-9_-])(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)(?=\s*:?\s*(?:#\d|GH-\d|https?:\/\/|[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+#\d))/gi
 function neutralizeMarkers(text) {
   return String(text)
+    .replace(CLOSING_KEYWORD, (keyword) => `${keyword[0]}\u2060${keyword.slice(1)}`)
     .replaceAll('<!--', '&lt;!--')
     .replaceAll('-->', '--&gt;')
     .replaceAll('\r\n', '<br>')

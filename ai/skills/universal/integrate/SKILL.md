@@ -1396,6 +1396,18 @@ timing (§2's first bullet), then begin the checks watch. Leave Project fields u
   copy to drift from, no whole-body read-modify-write to race, and no way for
   a bare, outcome-less tick to look settled, since the schema requires the
   outcome fields the old checkbox grammar could omit.
+- **An unrecorded deferred finding is settled in the PR body** — the one
+  exception, because it has no record entry to settle. An entry under
+  `## Unrecorded deferred findings` is settled by ticking it in place with
+  its outcome: `fixed in <sha>`, `declined: <reason>`, or
+  `filed as <owner/repo>#<n>`. Write the reason without a closing verb
+  next to an issue reference — cite a follow-up as
+  `filed as <owner/repo>#<n>` — because closing keywords belong only on the
+  PR's delivery line. Leave the renderer-owned
+  `## Deferred findings` section alone. The readiness gate fails
+  `deferred-unsettled` while that heading holds an unchecked entry; the
+  heading and that check retire together when the deferred-findings sidecar
+  does (harmon-devkit#2381).
 - **Publish the rendered sections once the record changes**:
   `render-dev-flow.sh publish --record <dir> --repo "$repo" --pr <n> --head
   <headRefOid> --sections deferred-findings[,policy-disclosure,adjudication-record

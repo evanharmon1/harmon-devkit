@@ -139,7 +139,7 @@
           "enum": ["confirmed", "plausible", "false-positive"]
         },
         "reference": {
-          "description": "Evidence decided at adjudication time. Optional for fix/decline/file, required for split. New file dispositions with an issue_number reference record priority_ai: the p0-p3 value actually written by track-work/assets/file-review-finding.sh. It is optional in the schema so retained schema-2 records remain valid. priority_ai is permitted only on issue_number references. Integration reviewer_priority stays null; the raw badge comes from the finding text. Deferred outcomes remain in run.schema.json settlements, whose reference shape is unchanged.",
+          "description": "Evidence decided at adjudication time. Optional for fix/decline/file in the schema, required for split. A new P2 file names the follow-up issue it was filed as: run-record.mjs adjudicate refuses one without an issue_number reference (harmon-devkit#2432), while retained records without one stay valid. New file dispositions with an issue_number reference record priority_ai: the p0-p3 value actually written by track-work/assets/file-review-finding.sh. It is optional in the schema so retained schema-2 records remain valid. priority_ai is permitted only on issue_number references. Integration reviewer_priority stays null; the raw badge comes from the finding text. Deferred outcomes remain in run.schema.json settlements, whose reference shape is unchanged.",
           "type": "object",
           "additionalProperties": false,
           "required": ["type", "value"],
