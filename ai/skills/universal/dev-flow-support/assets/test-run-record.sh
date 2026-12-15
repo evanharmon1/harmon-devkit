@@ -1219,6 +1219,61 @@ rf --stage integration --exit fixed --at 2026-01-01T00:08:00Z \
 (cd "$repo" && node "$writer" lock release --slate s13 --session alice --owner-token "$(token_for s13)") >/dev/null
 pass "a remediation push is recorded on the integration re-entry, and refused anywhere else"
 
+# Start just before the omitted transition, then replay its historical result.
+recovery_id=run-integration-recovered-reentry-accepted
+recovery_fixture="$tool_root/ai/schemas/fixtures/exit/integration-recovered-reentry-accepted/run"
+recovery_dir="$state/runs/$recovery_id"
+new_run "$recovery_id"
+write_plan s-recovery "2458:$recovery_id"
+acquire s-recovery alice
+recovery_write() {
+    (cd "$repo" && RUN_RECORD_OWNER_TOKEN="${recovery_token:-$(token_for s-recovery)}" node "$writer" "$@" \
+        --slate s-recovery --session alice --run-id "$recovery_id")
+}
+printf '{"branch":"main"}\n' >"$recovery_dir/branch.json"
+recovery_head="$(git -C "$repo" rev-parse main)"
+mkdir -p "$recovery_dir/passes"
+jq '.interventions = [] | .stage_transitions |= .[:-1] | del(.stage_transitions[-1].exit) | .receipts |= .[:-2]' \
+    "$recovery_fixture/run.json" >"$tmp/before-return.json"
+cp "$tmp/before-return.json" "$recovery_dir/run.json"
+for reviewed_head in 0101010101010101010101010101010101010101 "$recovery_head"; do
+    jq --arg head "$reviewed_head" '(.head, .payload.codex_cycle.head, .payload.codex_cycle.accepted.reviewed_commit) = $head' \
+        "$recovery_fixture/passes/integration-r1-integrator.json" >"$recovery_dir/passes/integration-r1-integrator.json"
+    expect_refused "bare re-entry after review" "$recovery_head" recovery_write transition --stage integration --exit fixed
+    expect_refused "missing flags" "--remediation-head and --remediation-findings" recovery_write transition --stage integration --exit fixed
+    cmp "$tmp/before-return.json" "$recovery_dir/run.json" || fail "bare return modified history"
+done
+pass "a reviewed loop refuses a bare re-entry on both changed and unchanged heads"
+
+cp -R "$recovery_fixture/." "$recovery_dir/"
+jq '.interventions = []' "$recovery_fixture/run.json" >"$tmp/missing.json"
+cp "$tmp/missing.json" "$recovery_dir/run.json"
+recovery_fix=0202020202020202020202020202020202020202
+recovery_finding=integration-r1-codex-cloud-1
+recover_loop() {
+    recovery_write recover-remediation --transition-index "$1" --remediation-head "$2" \
+        --remediation-findings "$3" --at 2026-10-08T00:11:00Z
+}
+recovery_token=wrong expect_refused "non-owner repair" "owner token does not match" recover_loop 7 "$recovery_fix" "$recovery_finding"
+expect_refused "ordinary note cannot bypass recovery" "use recover-remediation" recovery_write intervention --kind other \
+    --note "$(jq -r '.interventions[0].note' "$recovery_fixture/run.json")"
+for bad_repair in \
+    "5|$recovery_fix|$recovery_finding|re-entry index" \
+    "7|$recovery_head|$recovery_finding|head must match" \
+    "7|$recovery_fix|integration-r2-codex-cloud-1|finding ids" \
+    "7|$recovery_fix|$recovery_finding,$recovery_finding|finding ids" \
+    "7|$recovery_fix||finding ids"; do
+    IFS='|' read -r index head ids reason <<<"$bad_repair"
+    expect_refused "bad repair $bad_repair" "$reason" recover_loop "$index" "$head" "$ids"
+done
+cmp "$tmp/missing.json" "$recovery_dir/run.json" || fail "refused recovery changed history"
+recover_loop 7 "$recovery_fix" "$recovery_finding" >/dev/null
+expect_refused "duplicate repair" "re-entry index" recover_loop 7 "$recovery_fix" "$recovery_finding"
+jq -e --slurpfile expected "$recovery_fixture/run.json" '. == $expected[0]' "$recovery_dir/run.json" >/dev/null ||
+    fail "recovery must append only the intervention pinned by the exit fixture"
+(cd "$repo" && RUN_RECORD_OWNER_TOKEN="$(token_for s-recovery)" node "$writer" lock release --slate s-recovery --session alice) >/dev/null
+pass "owner recovery proves position, reviewed head and fix IDs without changing the original loop"
+
 # Integration results use the same immutable writer as confidence passes, but
 # their coordinates are payload.integration_round plus the stable integrator
 # producer name.  This covers a recovery where a producer and an empty
