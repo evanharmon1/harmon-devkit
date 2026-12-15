@@ -159,8 +159,11 @@ or the accepted Risk is ignored until the maintainer confirms that exact
 value. Ask the maintainer, pass the value they confirm as
 `risk_decrease_confirmed`, and never confirm a decrease yourself. Until they
 answer, the earlier Risk governs the rigor, landing alone and the ultrareview
-recommendation. Once the reader reports `risk-decrease-confirmed`, drop
-`risk_decrease_confirmed` from later resolutions. An operator rigor
+recommendation. The reader keeps no confirmed baseline. Keep passing
+`risk_decrease_confirmed` while the current Risk still equals the confirmed
+value. Drop it only when the Risk changes, so it cannot approve a later,
+different transition. Binding a confirmation to its exact transition is
+tracked in harmon-devkit#2457. An operator rigor
 instruction for one issue goes in
 `operator.rigor`, and one for the whole orchestration goes in
 `operator.orchestration_rigor`. Each applies exactly as given, above or below
