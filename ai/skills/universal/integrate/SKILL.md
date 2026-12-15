@@ -2213,15 +2213,22 @@ the document without it.
 
 - **`converged`** (two consecutive clean cycles) is the fixing ceiling: make
   no further remediation push for P2s. Settle every remaining finding without
-  a push — declined with evidence, or filed together in one follow-up issue through
-  `track-work/assets/file-review-finding.sh`. For grouped filing, select the
+  a push — declined with evidence, or filed through
+  `track-work/assets/file-review-finding.sh`. Before **every grouped filing**,
+  split out each adjudicated P3. Send each to its area's P3 collector with
+  `--adjudicated-priority P3`, its own `--file`, one-line finding as `--title`,
+  reviewer, raw badge, source, one area label and complete task classification.
+  Omit `--body-file`. Record the verified collector number and `p3` on that
+  finding's adjudication. If all findings are P3, skip the grouped issue.
+  Group only the remaining P0–P2 findings. From that group select the
   finding with the most severe adjudicated priority (ties: the first in the
   adjudication table). Pass that finding's `--reviewer`, `--reviewer-priority`
   and `--source-pr`, and use that same adjudicated priority for
   `--adjudicated-priority`.
   In the draft body's `## Provenance` section, list every grouped finding's own
   reviewer, badge and source as lines; the helper appends its canonical lines
-  after those entries. Then reply in each affected thread, `settle` the non-inline ones, tick the
+  after those entries. Keep each filing's own verified reference. A failed
+  filing remains unsettled. Then reply in each affected thread, `settle` the non-inline ones, tick the
   deferred entries, and go to the readiness gate. The engine enforces it as
   an invariant: while converged no P0/P1 is outstanding, so every recorded fix
   push after a cycle that closed two consecutive clean cycles is refused
