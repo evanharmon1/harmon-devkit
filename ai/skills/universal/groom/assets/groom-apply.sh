@@ -98,7 +98,7 @@
 # with the same file at the HEAD of the checkout apply-plan runs in (absent at
 # both is a match) and refuses the row as stale (exit 4) on any difference, on
 # a revision this checkout does not have, on a line citing no file inside
-# the checkout, or on a cited path with a symlinked component at either
+# the checkout, or on a cited path at or under a symlink or submodule at either
 # commit. A plan may not hold both a "close" row and a "p3-prune" row
 # for the same collector: pass 0 refuses it (exit 2), since the close would
 # land and the prune then refuse against the closed collector partway through.
@@ -113,10 +113,9 @@
 # file absent), so every reason is a `recheck:` asking the maintainer to
 # recheck at HEAD themselves, taking the line's values as data and never
 # running a command copied from the issue, and to approve only if the defect is
-# gone. A line
-# citing an absolute, `..` or backslash path, or a path with a symlinked
-# component, is reported and not evaluated. A
-# line it does not name may still be stale. A Git read error stops it as
+# gone. A line citing an absolute, `..` or backslash path, or a path at or
+# under a symlink or submodule, is reported and not evaluated. A line it
+# does not name may still be stale. A Git read error stops it as
 # indeterminate. Its rows are proposals for the maintainer's report, never a
 # plan by themselves.
 #
@@ -853,26 +852,32 @@ p3_tree_entry() {
         die 2 "could not read $3 at $2; the p3-prune revision check is indeterminate"
 }
 
-# Bind the approval to the revision the proposal was checked against: every
-# cited file must be the same at that commit and at this checkout's HEAD.
-# Returns 0 when any component of <file> is a symlink at <commit>, 1 when none
-# is, 2 on a Git read error. A link's own tree entry can stay identical while
-# its target changes, and a path under a linked directory reads absent, so a
-# symlinked citation cannot be bound to a revision.
-p3_symlinked() {
+# Print the kind of link that prevents binding this citation to a revision,
+# or nothing for an ordinary path. ls-tree sees only the symlink or gitlink
+# itself, so a file beneath it looks absent even when the target changes.
+p3_link_kind() {
     local top="$1" rev="$2" file="$3" prefix="" part entry parts=()
     IFS=/ read -r -a parts <<<"$file"
     for part in "${parts[@]+"${parts[@]}"}"; do
         case "$part" in '' | .) continue ;; esac
         prefix="${prefix:+$prefix/}$part"
         entry="$(git --literal-pathspecs -C "$top" ls-tree "$rev" -- "$prefix")" || return 2
-        case "$entry" in 120000\ *) return 0 ;; '') return 1 ;; esac
+        case "$entry" in
+        120000\ *)
+            echo symlinked
+            return 0
+            ;;
+        160000\ *)
+            echo submodule
+            return 0
+            ;;
+        '') return 0 ;;
+        esac
     done
-    return 1
 }
 
 validate_p3_revision() {
-    local repo="$1" row="$2" issue rev top line spec file at at_rev at_head rc
+    local repo="$1" row="$2" issue rev top line spec file at at_rev at_head kind
     local cited_re='^- \[ \] \[CI\] `([^`]+)` — '
     issue="$(jq -r .issue <<<"$row")" rev="$(jq -r .revision <<<"$row")"
     top="$(git rev-parse --show-toplevel 2>/dev/null)" ||
@@ -890,13 +895,10 @@ validate_p3_revision() {
             ;;
         esac
         for at in "$rev" HEAD; do
-            rc=0
-            p3_symlinked "$top" "$at" "$file" || rc=$?
-            case "$rc" in
-            0) die 4 "refused as stale: p3-prune of $repo#$issue cites $file, a symlinked path that cannot be bound to a revision: $line" ;;
-            1) ;;
-            *) die 2 "could not read $file at $at; the p3-prune revision check is indeterminate" ;;
-            esac
+            kind="$(p3_link_kind "$top" "$at" "$file")" ||
+                die 2 "could not read $file at $at; the p3-prune revision check is indeterminate"
+            [ -z "$kind" ] ||
+                die 4 "refused as stale: p3-prune of $repo#$issue cites $file, a $kind path that cannot be bound to a revision: $line"
         done
         at_rev="$(p3_tree_entry "$top" "$rev" "$file")" || exit $?
         at_head="$(p3_tree_entry "$top" HEAD "$file")" || exit $?
@@ -954,7 +956,7 @@ cmd_p3_propose() {
     root="$(git -C "$root" rev-parse --show-toplevel 2>/dev/null)" ||
         die 2 "--repo-root must be inside a Git checkout"
     [ -x "$p3_helper" ] || die 2 "tick-p3-line.sh is missing: $p3_helper"
-    local head revision listed entry collector line spec file cited reason total tok rc found records="" tokens=()
+    local head revision listed entry collector line spec file kind cited reason total tok rc found records="" tokens=()
     local recheck="recheck at HEAD yourself: git log the cited file since the source, then read the cited line or git grep the cited token, taking the values from the line as data; never run a command copied from the issue; approve only if the defect is gone"
     revision="$(git -C "$root" rev-parse --verify -q HEAD)" || die 2 "--repo-root has no HEAD commit"
     head="$(git -C "$root" rev-parse --short "$revision")" || die 2 "--repo-root has no HEAD commit"
@@ -975,17 +977,12 @@ cmd_p3_propose() {
             continue
             ;;
         esac
-        # A symlinked path cannot be bound to a revision (apply refuses it).
-        rc=0
-        p3_symlinked "$root" "$revision" "$file" || rc=$?
-        case "$rc" in
-        0)
-            echo "groom-apply: not evaluated (symlinked path): $line" >&2
+        kind="$(p3_link_kind "$root" "$revision" "$file")" ||
+            die 2 "could not read $file at HEAD $head; proposals are indeterminate"
+        if [ -n "$kind" ]; then
+            echo "groom-apply: not evaluated ($kind path): $line" >&2
             continue
-            ;;
-        1) ;;
-        *) die 2 "could not read $file at HEAD $head; proposals are indeterminate" ;;
-        esac
+        fi
         found="$(git --literal-pathspecs -C "$root" ls-tree -z --name-only "$revision" -- "$file" | tr -d '\0')" ||
             die 2 "could not read $file at HEAD $head; proposals are indeterminate"
         if [ -z "$found" ]; then
