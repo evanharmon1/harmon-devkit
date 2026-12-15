@@ -2,6 +2,7 @@
 // devflow-run-profiles-v1
 // devflow-schema-v3-scopes-v1
 // devflow-rigor-by-risk-v1
+// devflow-finder-evidence-v1
 // dev-flow-capability: merge-base-absent-v1
 // (The marker trusted callers select a governing copy by — dev-flow-support
 // SKILL.md, step 0, "First adoption". Keep the line exact.)
@@ -47,7 +48,7 @@
 //        undecodable merge base, an invalid v2 or v3 policy, an option the
 //        governing shape does not take (--run against v3; --profile, --lanes,
 //        --max-in-flight, --orchestration-rigor, --risk-at-start,
-//        --risk-accepted or --risk-decrease-confirmed against anything but
+//        --risk-accepted, --risk-decrease-confirmed or --finder-evidence against anything but
 //        v3), or a hard
 //        cross-validation error
 //     2  usage error (including a malformed tier input), or a file could not
@@ -59,7 +60,7 @@
 //        A governing schema v3 policy always exits 3 (harmon-devkit#2261):
 //        its output is the `orchestration` and `run` scopes, every value a
 //        { value, source } pair, and v3 registry cross-validation, tier
-//        offsets, breadth and gates are not resolved yet (see resolveV3).
+//        offsets and gates are not resolved yet (see resolveV3).
 //        Its rigor follows the issue's Risk as of the orchestration's start
 //        (harmon-devkit#2262), reported under `run.risk` and `exceptions`.
 //        A stage entry point (resolveStagePolicy) stops on that as
@@ -1842,9 +1843,8 @@ export function resolveV2(doc, opts = {}) {
 // default_* value). An operator value records what it replaced under
 // `overrides`, so an operator instruction is always visible as one.
 //
-// Deliberately partial. Breadth, gates and the checker tier keys are reported
-// exactly as the file has them: tier offsets (#2263), breadth (#2264) and
-// gates (#2265) give them meaning. So a v3 resolution always carries an
+// Deliberately partial. Gates and the checker tier keys are reported exactly
+// as the file has them until #2263 and #2265. A v3 resolution always carries an
 // `indeterminate` entry, and the CLI exits 3 for it, never 0.
 //
 // Rigor follows the issue's Risk (harmon-devkit#2262, spec § "Rigor
@@ -1899,6 +1899,7 @@ const V3_ONLY_OPTIONS = [
   ["profile", "--profile"], ["lanes", "--lanes"], ["maxInFlight", "--max-in-flight"],
   ["orchestrationRigor", "--orchestration-rigor"], ["startRisk", "--risk-at-start"],
   ["riskDecreaseConfirmed", "--risk-decrease-confirmed"], ["riskAccepted", "--risk-accepted"],
+  ["finderEvidence", "--finder-evidence"],
 ];
 // How an unset Risk is spelled where a Risk is an input value: the start
 // value and the confirmed value. Off RISK_SCALE, so it never names a level.
@@ -1908,7 +1909,7 @@ export const RISK_UNSET = "none";
 const RISK_SAFEGUARDS = Object.freeze(["rigor", "alone_at_risk", "recommend_ultrareview_at_risk"]);
 const V3_INDETERMINATE =
   "indeterminate: schema v3 is resolved for its orchestration and run scopes only — registry cross-validation, " +
-  "tier offsets, breadth and gate semantics are not resolved yet (harmon-devkit#2263, #2264, #2265)";
+  "tier offsets and gate semantics are not resolved yet (harmon-devkit#2263, #2265)";
 
 export function isV3Policy(doc) {
   return doc !== null && typeof doc === "object" && doc.schema_version === V3_POLICY_SCHEMA_VERSION;
@@ -1957,6 +1958,95 @@ function v3Entry(value, source, replaced = null) {
 
 function v3TableEntries(table, source) {
   return Object.fromEntries(Object.entries(table).map(([key, value]) => [key, v3Entry(value, source)]));
+}
+
+// The caller supplies a snapshot of usable finders, keyed by slug with their
+// actual family as the value. A configured name alone proves neither fact.
+// Keep the first finder of each other family, then fill from the remaining
+// families in preference order, using the implementer's family last on ties.
+function selectV3Finders(list, count, { implementer_family: implementer, available }) {
+  const seen = new Set();
+  const distinct = [], repeated = [], own = [];
+  for (const id of list) {
+    if (!Object.hasOwn(available, id)) continue;
+    const family = available[id];
+    if (family === implementer) own.push(id);
+    else if (seen.has(family)) repeated.push(id);
+    else {
+      distinct.push(id);
+      seen.add(family);
+    }
+  }
+  // The first own-family finder still adds a distinct family.
+  return [...distinct, ...own.slice(0, 1), ...repeated, ...own.slice(1)].slice(0, count);
+}
+
+function resolveV3Breadth(doc, pick, table, rounds, evidence, { warnings, exceptions, indeterminate }) {
+  const keys = ["challenge_finders", "review_finders", "max_parallel_agents", "max_agent_runs"];
+  const mode = Object.hasOwn(doc.breadth, "on_shortfall") ? doc.breadth.on_shortfall : "disclose";
+  if (!["disclose", "refuse"].includes(mode)) throw new PolicyError('[breadth].on_shortfall must be "disclose" or "refuse"');
+  const lists = {};
+  for (const stage of CONFIDENCE_STAGES) {
+    const path = `[stage.${stage}].finders`;
+    const list = resolveStageArray(doc.stage?.[stage]?.finders, path, []);
+    if (new Set(list).size !== list.length || list.some((id) => typeof id !== "string" || !id.trim())) {
+      throw new PolicyError(`${path} must contain distinct nonempty finder names`);
+    }
+    lists[stage] = list;
+  }
+  // Configuration warnings cover every level, independent of this machine
+  // and of the level selected for this run.
+  for (const [name, level] of Object.entries(doc.breadth)) {
+    if (name === "on_shortfall") continue;
+    const path = `[breadth.${name}]`;
+    requireExactTable(level, keys, path);
+    for (const key of keys) {
+      if (!Number.isSafeInteger(level[key]) || level[key] < 1) throw new PolicyError(`${path}.${key} must be a positive integer`);
+    }
+    for (const stage of CONFIDENCE_STAGES) {
+      const requested = level[`${stage}_finders`];
+      const configured = lists[stage].length;
+      if (configured < requested) warnings.push({
+        code: "finder-list-short", stage, breadth: name, configured, requested,
+        message: `[stage.${stage}] lists ${configured} finders but ${path} requests ${requested}`,
+      });
+    }
+  }
+  if (evidence !== undefined) {
+    requireExactTable(evidence, ["implementer_family", "available"], "finderEvidence");
+    if (!isPlainTable(evidence.available) || [evidence.implementer_family, ...Object.values(evidence.available)]
+      .some((family) => typeof family !== "string" || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(family))) {
+      throw new PolicyError("finderEvidence requires an implementer_family slug and an available map of finder IDs to family slugs");
+    }
+  }
+  const breadth = {
+    table: pick, ...v3TableEntries(table, pick.source),
+    on_shortfall: v3Entry(mode, "default"),
+    budget_scope: v3Entry("Only sub-agents started for the lane's own work, excluding flow-dispatched passes", "derived"),
+  };
+  // Report both stages even when the first one already refuses a shortfall.
+  const errors = [];
+  for (const stage of CONFIDENCE_STAGES) {
+    if (rounds[stage] === 0) continue;
+    const requested = table[`${stage}_finders`];
+    if (evidence === undefined && lists[stage].length > 0) {
+      indeterminate.push(`indeterminate: [stage.${stage}] finder availability unknown without finder evidence`);
+      continue;
+    }
+    const selected = evidence === undefined ? [] : selectV3Finders(lists[stage], requested, evidence);
+    if (!selected.length) {
+      errors.push(`[stage.${stage}] finder unavailable: no usable finder for a positive cap`);
+      continue;
+    }
+    breadth[`${stage}_selected`] = v3Entry(selected, "derived");
+    if (selected.length < requested) {
+      const message = `[stage.${stage}] finder shortfall: ${selected.length} usable of ${requested} requested`;
+      if (mode === "refuse") errors.push(message);
+      else exceptions.push({ code: "finder-shortfall", stage, requested, selected, message });
+    }
+  }
+  if (errors.length) throw new PolicyError(errors.join("; "));
+  return breadth;
 }
 
 // The values a Risk input (the start value, a confirmed decrease) may take.
@@ -2219,6 +2309,9 @@ function v3RigorExceptions(doc, rigor, derived, risk) {
  * raise during this orchestration already applied) and riskDecreaseConfirmed
  * (the value the maintainer confirmed a decrease to). `run` (a v2 [run.*] profile) is
  * refused. The other tier inputs are not applied and are reported as such.
+ * finderEvidence (--finder-evidence JSON file) is a machine snapshot, e.g.
+ * { implementer_family: "gpt", available: { "review-a": "gemini" } }.
+ * Omission leaves availability indeterminate. An empty map means none usable.
  */
 export function resolveV3(doc, opts = {}) {
   if (!isV3Policy(doc)) throw new PolicyError(`the policy is not schema_version ${V3_POLICY_SCHEMA_VERSION}`);
@@ -2339,7 +2432,7 @@ export function resolveV3(doc, opts = {}) {
       throw new PolicyError(`[rigor.${level}] has no "${key}" pointer`);
     }
     const table = doc[key]?.[entry.value];
-    if (!isPlainTable(table) || (key === "gates" && V3_GATE_SETTING_TABLES.has(entry.value))) {
+    if (!isPlainTable(table) || !Object.hasOwn(doc[key], entry.value) || (key === "gates" && V3_GATE_SETTING_TABLES.has(entry.value))) {
       throw new PolicyError(`[${key}.${entry.value}] is missing (selected by ${entry.source === "derived" ? `[rigor.${level}]` : entry.source})`);
     }
     return table;
@@ -2352,6 +2445,7 @@ export function resolveV3(doc, opts = {}) {
   const gatesTable = pointer("gates", gatesPick);
 
   const indeterminate = [V3_INDETERMINATE, ...effectiveRisk.indeterminate];
+  const breadth = resolveV3Breadth(doc, breadthPick, breadthTable, roundsTable, opts.finderEvidence, { warnings, exceptions, indeterminate });
   // --risk is applied above, to the rigor; the inputs that choose the
   // implementer's tier are not, until the v3 tier resolution exists.
   const tierInputs = [
@@ -2372,7 +2466,7 @@ export function resolveV3(doc, opts = {}) {
       rigor,
       strategy,
       rounds: { table: v3Entry(roundsName, "derived"), ...v3TableEntries(Object.fromEntries(V3_ROUND_KEYS.map((key) => [key, roundsTable[key]])), "derived") },
-      breadth: { table: breadthPick, ...v3TableEntries(breadthTable, breadthPick.source) },
+      breadth,
       gates: { table: gatesPick, ...v3TableEntries(gatesTable, gatesPick.source) },
       roles: Object.fromEntries(V3_RIGOR_REPORTED_KEYS.filter((key) => Object.hasOwn(rigorTable, key)).map(rigorDerived)),
       risk: effectiveRisk.risk,
@@ -3375,8 +3469,11 @@ const SELECTION_OPTIONS = [
   ...V3_ONLY_OPTIONS.map(([key]) => key),
 ];
 function candidateOptions(doc, governingDoc, opts) {
-  if (isV3Policy(doc) === isV3Policy(governingDoc)) return opts;
   const unselected = { ...opts };
+  // Machine availability applies only to the governing stage lists. A
+  // proposed replacement finder need not be installed to review that change.
+  delete unselected.finderEvidence;
+  if (isV3Policy(doc) === isV3Policy(governingDoc)) return unselected;
   for (const key of SELECTION_OPTIONS) delete unselected[key];
   return unselected;
 }
@@ -3506,7 +3603,7 @@ const V3_OPTIONS = ["profile", "lanes", "max-in-flight"];
 const V3_RIGOR_OPTIONS = ["orchestration-rigor", "risk-at-start", "risk-at-start-actor", "risk-at-start-trusted", "risk-accepted", "risk-decrease-confirmed"];
 const COMMAND_OPTIONS = {
   detect: new Set(["policy", "json"]),
-  resolve: new Set([...LEGACY_OPTIONS, "breadth", "run", "run-id", "finder-overrides", "json", "merge-base-policy-absent", ...TIER_VALUE_OPTIONS, ...TIER_BOOLEAN_OPTIONS, ...V3_OPTIONS, ...V3_RIGOR_OPTIONS]),
+  resolve: new Set([...LEGACY_OPTIONS, "breadth", "run", "run-id", "finder-overrides", "finder-evidence", "json", "merge-base-policy-absent", ...TIER_VALUE_OPTIONS, ...TIER_BOOLEAN_OPTIONS, ...V3_OPTIONS, ...V3_RIGOR_OPTIONS]),
 };
 
 function parseArgs(argv, allowed) {
@@ -3886,7 +3983,7 @@ export function readBranchPolicy(policyPath) {
 }
 
 // Report a v3 resolution (resolveV3). It always carries an indeterminate
-// entry, so it exits 3: resolved, never fully validated, until #2263-#2265.
+// entry, so it exits 3 until registry validation, tier offsets and gates land.
 function cliReportV3(resolved, args, { usesMergeBase, doc }) {
   // The registry files a v2 resolution would read are read here too, so a
   // supplied file that cannot be read exits 2 exactly as it does for v2,
@@ -3971,6 +4068,15 @@ function cliResolve(args) {
       return 2;
     }
   }
+  let finderEvidence;
+  if (args["finder-evidence"] !== undefined) {
+    try {
+      finderEvidence = JSON.parse(readFileSync(args["finder-evidence"], "utf8"));
+    } catch (err) {
+      console.error(`devflow-policy: could not read/parse --finder-evidence: ${err.message}`);
+      return 2;
+    }
+  }
   let resolved;
   let resolutionOptions;
   try {
@@ -3985,6 +4091,7 @@ function cliResolve(args) {
       lanes: args.lanes === undefined || args.lanes === "auto" ? args.lanes : Number(args.lanes),
       maxInFlight: args["max-in-flight"] === undefined ? undefined : Number(args["max-in-flight"]),
       acceptSchemaV3: true,
+      finderEvidence,
       mergeBaseDoc,
       mergeBasePolicyAbsent,
       ...tierInputsFromArgs(args),
@@ -4392,6 +4499,17 @@ function tryDelegateToClosure(argv) {
       return 1;
     }
   }
+  if (passthrough.some((a) => a === "--finder-evidence" || a.startsWith("--finder-evidence="))) {
+    try {
+      if (!readFileSync(trustedScript, "utf8").includes("devflow-finder-evidence-v1")) {
+        console.error(`devflow-policy: the --closure reader (${trustedScript}) predates --finder-evidence — refusing`);
+        return 1;
+      }
+    } catch (err) {
+      console.error(`devflow-policy: could not inspect --closure finder evidence support: ${err.message}`);
+      return 1;
+    }
+  }
   // The same hazard for the explicit absent merge-base policy: a reader
   // written before it (one that accepts any flag) would ignore
   // --merge-base-policy-absent and let the branch's own policy govern, the
@@ -4466,7 +4584,7 @@ function main() {
     "       [--pinned-tier <tier> [--pin-marker-trusted] [--pin-value-trusted]]\n" +
     "       [--profile <name>] [--lanes <auto|n>] [--max-in-flight <n>] [--orchestration-rigor <level>]\n" +
     "       [--risk-at-start <risk|none> [--risk-at-start-actor <login>] [--risk-at-start-trusted] [--risk-accepted <risk>]]\n" +
-    "       [--risk-decrease-confirmed <risk|none>]  (schema v3 only) [--json]";
+    "       [--risk-decrease-confirmed <risk|none>] [--finder-evidence <file.json>]  (schema v3 only) [--json]";
   if (!Object.hasOwn(COMMAND_OPTIONS, cmd ?? "")) {
     console.error(usage);
     return 2;
