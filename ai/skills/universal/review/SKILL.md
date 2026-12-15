@@ -718,7 +718,8 @@ resolved stage cap still has headroom. Before dispatch, record it with
 <operator> --instruction "<reason>"`, bound to the stage and its next
 unadjudicated round (§ Stage advance write). The writer verifies convergence
 from the receipted passes and adjudications for the current head under the
-recorded policy. A free-text intervention cannot authorize another pass.
+recorded policy. A note in `run.json.interventions` alone cannot authorize
+another pass.
 Before any pass for that round is receipted, an operator can withdraw a
 mistaken request with `run-record.mjs revoke-upward-override --stage <stage>
 --round <round> --actor <operator> --instruction "<reason>"` and the usual
