@@ -2302,15 +2302,16 @@ re-entry records its own push: once any cycle or carry exists, a re-entry
 without this field is indeterminate (`remediation-unrecorded`), whatever the
 other pushes say.
 
-After a review, the writer refuses a bare return from `implement` even
-if the branch head is unchanged. Check the push before retrying. Never
-invent a push to advance the stage.
+After a review, the writer refuses a bare return to integration, including
+through security or with an unchanged head. Check the push before retrying.
+Never invent a push to advance the stage.
 
 If an older writer already recorded a bare return, the slate owner can
-repair an open run once the first review of the pushed head has settled.
-Use the zero-based index of that return in `stage_transitions`, the SHA
-reviewed immediately after it and the complete set of integration finding
-IDs adjudicated `fix` during the preceding integration visit.
+repair an open run once the first review after re-entry has settled.
+For recovery, `--remediation-head` is the first head reviewed after that
+re-entry. Use the zero-based index of the return in `stage_transitions`
+and every integration finding ID adjudicated `fix`, `restructure` or
+`delete` during the preceding integration visit.
 
 ```sh
 node "$support_dir/run-record.mjs" recover-remediation --slate <slate> --session <session> --owner-token <token> --run-id <run> \

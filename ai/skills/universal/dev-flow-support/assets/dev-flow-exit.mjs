@@ -1871,27 +1871,31 @@ function recoveredRemediations(record, rounds) {
     try { repair = JSON.parse(entry.note.slice(RECOVERY_PREFIX.length)); }
     catch { refuse("malformed record"); }
     const { index, head, findings } = repair ?? {};
-    const stages = record.stage_transitions;
-    const target = stages?.[index];
-    if (entry.kind !== "other" || !Number.isSafeInteger(index) || index < 2 ||
-        target?.stage !== "integration" || target.remediation !== undefined || recovered.has(index) ||
-        stages[index - 1].stage !== "implement" || stages[index - 2].stage !== "integration") {
+    const stages = record.stage_transitions ?? [];
+    const target = stages[index];
+    const integrations = stages.flatMap((t, i) => t?.stage === "integration" ? [i] : []);
+    const visit = integrations.indexOf(index);
+    if (entry.kind !== "other" || visit < 1 || target.remediation !== undefined || recovered.has(index)) {
       refuse("expected one missing remediation at the specified re-entry index");
     }
 
     const receipts = record.receipts ?? [];
     const visits = receipts.flatMap((r, i) => r.kind === "transition" && r.stage === "integration" ? [i] : []);
-    const visit = stages.slice(0, index).filter((t) => t.stage === "integration").length;
     const start = visits[visit];
     const previous = visits[visit - 1];
+    const prior = integrations[visit - 1];
     const between = receipts.slice(previous + 1, start);
+    // A return can go through verify and security. Match the entire path,
+    // but collect findings only until the preceding integration visit ends.
+    const path = between.filter((r) => r.kind === "transition");
     if (receipts[start]?.entered_at !== target.entered_at ||
-        receipts[previous]?.entered_at !== stages[index - 2].entered_at ||
-        between.at(-1)?.stage !== "implement" || between.at(-1).entered_at !== stages[index - 1].entered_at ||
-        between.slice(0, -1).some((r) => r.kind !== "pass")) refuse("transition receipts do not match the loop");
+        receipts[previous]?.entered_at !== stages[prior].entered_at ||
+        path[0]?.stage !== "implement" || path.length !== index - prior - 1 ||
+        path.some((r, i) => r.stage !== stages[prior + 1 + i].stage ||
+          r.entered_at !== stages[prior + 1 + i].entered_at)) refuse("transition receipts do not match the loop");
 
     const passes = new Map(rounds.filter((r) => r.pass).map((r) => [r.pass.name, r]));
-    const before = between.slice(0, -1).map((r) => passes.get(r.file));
+    const before = between.slice(0, between.indexOf(path[0])).map((r) => r.kind === "pass" && passes.get(r.file));
     const after = passes.get(receipts[start + 1]?.file);
     const completed = (r) => r?.pass?.envelope.status === "completed" &&
       !integrationCycle(r)?.carried && [0, 10].includes(integrationCycle(r)?.exit_code) &&
@@ -1903,12 +1907,12 @@ function recoveredRemediations(record, rounds) {
     }
     if (!before.length || before.some((r) => !completed(r) || r.round >= after.round ||
         integrationCycle(r).cycle >= integrationCycle(after).cycle || roundHead(r) === head ||
-        settledAt(r) < realInstant(stages[index - 2].entered_at) || settledAt(r) > realInstant(stages[index - 1].entered_at) ||
+        settledAt(r) < realInstant(stages[prior].entered_at) || settledAt(r) > realInstant(stages[prior + 1].entered_at) ||
         (!r.adjudication && r.pass.envelope.payload.findings.length))) {
       refuse("missing or inconsistent preceding review evidence");
     }
     const fixed = before.flatMap((r) => (r.adjudication?.doc.adjudications ?? [])
-      .filter((e) => e.disposition === "fix").map((e) => e.finding_id));
+      .filter((e) => ["fix", "restructure", "delete"].includes(e.disposition)).map((e) => e.finding_id));
     if (!Array.isArray(findings) || !fixed.length || findings.length !== fixed.length ||
         new Set(findings).size !== findings.length || fixed.some((id) => !findings.includes(id))) {
       refuse("finding ids must match the preceding integration fixes");

@@ -1271,6 +1271,34 @@ recover_loop 7 "$recovery_fix" "$recovery_finding" >/dev/null
 expect_refused "duplicate repair" "re-entry index" recover_loop 7 "$recovery_fix" "$recovery_finding"
 jq -e --slurpfile expected "$recovery_fixture/run.json" '. == $expected[0]' "$recovery_dir/run.json" >/dev/null ||
     fail "recovery must append only the intervention pinned by the exit fixture"
+
+# A full verification loop returns from security instead of directly from implement.
+jq '[
+    {stage:"verify",entered_at:"2026-10-08T00:07:00Z"},
+    {stage:"security",entered_at:"2026-10-08T00:07:30Z"}
+] as $path |
+    .stage_transitions |= (.[:-1] + ($path | map(. + {exit:"done"})) + .[-1:]) |
+    .receipts |= (.[:-2] + ($path | map(. + {kind:"transition"})) + .[-2:])' \
+    "$tmp/missing.json" >"$tmp/security-return.json"
+jq '.stage_transitions |= .[:-1] | del(.stage_transitions[-1].exit) | .receipts |= .[:-2]' \
+    "$tmp/security-return.json" >"$recovery_dir/run.json"
+expect_refused "bare return through security" "$recovery_head" recovery_write transition --stage integration --exit fixed
+cp "$tmp/security-return.json" "$recovery_dir/run.json"
+# A fix-only subset must not hide other code changes in the same round.
+jq '.payload.findings += [
+    {id:"integration-r1-codex-cloud-2",body:"restructure",source_id:"9011"},
+    {id:"integration-r1-codex-cloud-3",body:"delete",source_id:"9012"}
+]' "$recovery_fixture/passes/integration-r1-integrator.json" >"$recovery_dir/passes/integration-r1-integrator.json"
+jq '.adjudications += [
+    (.adjudications[0] + {finding_id:"integration-r1-codex-cloud-2",disposition:"restructure"}),
+    (.adjudications[0] + {finding_id:"integration-r1-codex-cloud-3",disposition:"delete"})
+]' "$recovery_fixture/adjudications/integration-r1.json" >"$recovery_dir/adjudications/integration-r1.json"
+expect_refused "incomplete mixed round" "finding ids" recover_loop 9 "$recovery_fix" "$recovery_finding"
+recover_loop 9 "$recovery_fix" "$recovery_finding,integration-r1-codex-cloud-2,integration-r1-codex-cloud-3" >/dev/null
+jq -e --slurpfile original "$tmp/security-return.json" '(.interventions = []) == $original[0] and
+    (.interventions[0].note | split(" v1 ")[1] | fromjson | .index == 9)' "$recovery_dir/run.json" >/dev/null ||
+    fail "recovery through security must bind the original integration return"
+pass "a return through security requires a record and recovers all fix, restructure and delete IDs"
 (cd "$repo" && RUN_RECORD_OWNER_TOKEN="$(token_for s-recovery)" node "$writer" lock release --slate s-recovery --session alice) >/dev/null
 pass "owner recovery proves position, reviewed head and fix IDs without changing the original loop"
 

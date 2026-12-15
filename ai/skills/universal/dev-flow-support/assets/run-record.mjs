@@ -1281,8 +1281,7 @@ const MUTATORS = {
     if (checkAdvanceBinding(record, args, context)) return null
     guardTimestamp(record, args.at)
     const remediation = remediationRecord(record, stage, args)
-    if (!remediation && stage === 'integration' && record.stage_transitions.at(-1).stage === 'implement' &&
-        record.stage_transitions.some((t) => t.stage === 'integration')) {
+    if (!remediation && stage === 'integration' && record.stage_transitions.some((t) => t.stage === 'integration')) {
       const runDir = join(context.root, 'runs', record.run_id)
       const reviewed = terminalReviewHistory(record, runDir).flatMap((entry) => entry.cycles)
         .filter((cycle) => cycle.carried || [0, 10].includes(cycle.exit_code)).at(-1)
