@@ -24,49 +24,19 @@ const agent = {
   slug: 'agent-a', kind: 'agent', display_name: 'Agent A', stages: ['challenge'], role: 'challenger',
   result_schema: 'ai/schemas/result.challenger.schema.json', harness: 'codex-cli', family: 'gpt', prompt_file: 'prompts/a.md',
 };
-// The local registry validator and breakdown's independent remote reader must
-// both enforce the active branch and audit schemas in inactive branches.
+// The flat schema must stay readable by Breakdown's original subset validator.
 const engine = createSchemaValidator(schema);
 engine.assertSupportedSchema(schema);
 for (const validate of [(value) => engine.validate(value, schema, '$registry'), (value) => validateJsonSchema(value, schema)]) {
   assert.deepEqual(validate(catalog), []);
-  for (const [finder, fields] of [
-    [bySlug.get('codex-adversarial'), ['invocation', 'invocation.target', 'normalizer']],
-    [agent, ['role', 'harness', 'family', 'prompt_file']],
-    [bySlug.get('codex-cloud'), ['collection', 'collection.trigger', 'collection.terminal_signals']],
-  ]) {
-    const check = (entry) => validate({...catalog, finders: [entry]});
-    assert.deepEqual(check(finder), []);
-    for (const field of ['kind', ...fields]) {
-      const invalid = structuredClone(finder);
-      const parts = field.split('.');
-      const key = parts.pop();
-      const parent = parts.reduce((obj, part) => obj[part], invalid);
-      parent[key] = null;
-      assert.ok(check(invalid).length, `${finder.kind} null ${field}`);
-      delete parent[key];
-      assert.ok(check(invalid).length, `${finder.kind} missing ${field}`);
-    }
-    assert.ok(check({...finder, kind: 'other'}).length);
+  assert.deepEqual(validate({...catalog, finders: [...catalog.finders, agent]}), []);
+  for (const kind of [undefined, null, 'other']) {
+    const invalid = {...agent, kind};
+    if (kind === undefined) delete invalid.kind;
+    assert.ok(validate({...catalog, finders: [invalid]}).length, `invalid kind: ${kind}`);
   }
 }
-const unsafeSchema = structuredClone(schema);
-unsafeSchema.$defs.agentFinder.unsupported = true;
-assert.throws(() => validateJsonSchema(catalog, unsafeSchema), /unsupported schema keyword/);
-assert.throws(() => validateJsonSchema({}, {if: {type: 'object'}, then: {}}), /only constant property tests/);
-// Each matching branch repeats the sibling property check on the same child.
-const repeatedSchema = {$defs: {node0: {type: 'object'}}, properties: {root: {$ref: '#/$defs/node24'}}};
-let nested = {};
-for (let depth = 1; depth <= 24; depth++) {
-  const properties = {child: {$ref: `#/$defs/node${depth - 1}`}};
-  repeatedSchema.$defs[`node${depth}`] = {properties, if: {properties: {active: {const: true}}}, then: {properties}};
-  nested = {active: true, child: nested};
-}
-assert.throws(() => validateJsonSchema({root: nested}, repeatedSchema), /registry validation exceeded .* steps/);
-const manyRequired = Array.from({length: 1001}, (_, i) => `missing${i}`);
-assert.equal(validateJsonSchema({}, {required: manyRequired.slice(0, 1000)}).length, 1000);
-assert.throws(() => validateJsonSchema({}, {required: manyRequired}), /registry validation exceeded 1000 errors/);
-console.log('devflow-finders: both registry readers enforce the three finder shapes');
+console.log('devflow-finders: both registry readers accept the flat schema and require a known kind');
 const doc = readBranchPolicy(`${fixture}/policy.toml`);
 const override = JSON.parse(readFileSync(`${fixture}/operator.json`, 'utf8'));
 const repo = resolvePolicy(doc);
@@ -291,6 +261,43 @@ console.log('devflow-finders: v3 family preference, availability, shortfalls and
 // Exercise the actual CLI, including the trust boundary to an older closure.
 const scratch = mkdtempSync(`${tmpdir()}/devflow-finders.`);
 try {
+  // Exercise the authoring validator with the complete registry so that each
+  // mutation reaches the same per-kind checks as a real registration.
+  const validateFinder = (finder, status) => {
+    const file = `${scratch}/finder-registry.json`;
+    const others = catalog.finders.filter((entry) => entry.slug !== finder.slug);
+    writeFileSync(file, JSON.stringify({...catalog, finders: [...others, finder]}));
+    const result = spawnSync(process.execPath, [`${root}/scripts/validate-agent-registry.mjs`, file,
+      `${root}/agent-registry.schema.json`], {encoding: 'utf8'});
+    assert.equal(result.status, status, result.stderr || JSON.stringify(finder));
+    return result.stderr;
+  };
+  const cliFinder = bySlug.get('codex-adversarial');
+  const cloud = bySlug.get('codex-cloud');
+  for (const [finder, fields] of [
+    [agent, ['harness', 'family', 'prompt_file']],
+    [cliFinder, ['normalizer', 'invocation', 'raw_shape', 'severity_map']],
+    [cloud, ['collection', 'trusted_actor_id', 'trusted_actor_login', 'raw_shape', 'severity_map']],
+  ]) {
+    validateFinder(finder, 0);
+    for (const field of fields) {
+      const invalid = {...finder};
+      delete invalid[field];
+      const message = `finder ${finder.slug} (kind ${finder.kind}): missing ${field}`;
+      assert.ok(validateFinder(invalid, 1).includes(message), message);
+      validateFinder({...finder, [field]: null}, 1);
+    }
+  }
+  assert.ok(validateFinder({...agent, role: null}, 1).includes('finder agent-a (kind agent): missing role'));
+  validateFinder({...cliFinder, invocation: {type: 'other', target: 'check'}}, 1);
+  validateFinder({...cliFinder, invocation: {type: 'taskfile-target'}}, 1);
+  for (const field of ['trigger', 'terminal_signals']) {
+    const collection = {...cloud.collection};
+    delete collection[field];
+    validateFinder({...cloud, collection}, 1);
+  }
+  assert.ok(validateFinder({...cloud, surface: 'local-cli'}, 1).includes('finder codex-cloud (kind pr):'));
+  console.log('devflow-finders: registry validation enforces the fields required by each kind');
   const runCli = (status, policyPath, ...extra) => {
     const result = spawnSync(process.execPath, [process.argv[2], 'resolve', '--policy', policyPath,
       '--task-targets', `${fixture}/../devflow-conformance/task-targets.json`,
