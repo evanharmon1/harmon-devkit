@@ -1307,7 +1307,7 @@ if node --input-type=module - "$support/devflow-policy.mjs" "$v3_base" "$fixture
     >"$scratch/v3-library.log" 2>&1 <<'JS'
 import assert from "node:assert/strict";
 import { pathToFileURL } from "node:url";
-const { readBranchPolicy, resolvePolicy, detectShape, V3_SOURCES } = await import(pathToFileURL(process.argv[2]));
+const { readBranchPolicy, resolvePolicy, crossValidate, detectShape, V3_SOURCES } = await import(pathToFileURL(process.argv[2]));
 const v3 = readBranchPolicy(process.argv[3]);
 const v2 = readBranchPolicy(process.argv[4]);
 const copy = (doc, edit = () => {}) => { const d = structuredClone(doc); edit(d); return d; };
@@ -1382,6 +1382,30 @@ for (const [name, edit, opts, want] of answers) {
   }
   console.log(`  ✓ ${name}`);
 }
+// #2467: the same topology has the same cost under any table name.
+// Cursory allows two runs and one concurrent agent in both fixtures.
+for (const [name, topology, min_agents, parallel, synthesis, v2Needs, v3Needs] of [
+  ["orchestrate", "lead-and-workers", 2, true, false, "max_parallel_agents >= 2", null],
+  ["team", "lead-and-workers", 2, true, false, "max_parallel_agents >= 2", null],
+  ["team", "lead-and-workers", 3, true, false, "max_agent_runs >= 3 and max_parallel_agents >= 3", "max_parallel_agents >= 2"],
+  ["team", "lead-and-workers", 3, false, false, "max_agent_runs >= 3", null],
+  ["team", "lead-and-workers", 4, false, false, "max_agent_runs >= 4", "max_agent_runs >= 3"],
+  ["panel", "independent-proposals", 2, false, false, null, null],
+  ["panel", "independent-proposals", 2, true, false, "max_parallel_agents >= 2", "max_parallel_agents >= 2"],
+  ["panel", "independent-proposals", 2, false, true, "max_agent_runs >= 3", "max_agent_runs >= 3"],
+]) {
+  const edit = (d) => {
+    d.strategy[name] = { topology, min_agents, ...(parallel && { coordination: "parallel-when-independent" }),
+      ...(topology === "independent-proposals" && { synthesis }) };
+  };
+  const options = { strategy: name, breadth: "cursory" };
+  const result = resolvePolicy(copy(v2, edit), options);
+  const errors = crossValidate(result, null, null).filter((e) => e.startsWith(`strategy "${name}"`));
+  assert.deepEqual(errors.map((e) => e.split(": needs ")[1]), v2Needs ? [v2Needs] : []);
+  if (v3Needs) assert.throws(() => resolve(edit, options), (e) => e.message.endsWith(`: needs ${v3Needs}`));
+  else assert.equal(resolve(edit, options).run.strategy.value, name);
+}
+console.log("  ✓ renamed strategies retain their topology costs and only v3 excludes the lead");
 // #2264: static warnings include unselected levels. A usable shortfall is
 // separate and depends on the caller's evidence for the governing list.
 const finderEvidence = { implementer_family: "gpt", available: {
@@ -1401,6 +1425,8 @@ assert.deepEqual(wide.exceptions.filter((e) => e.code === "finder-shortfall").ma
 assert.equal(wide.warnings.length, 0);
 const governed = resolve((d) => { d.stage.challenge.finders = ["replacement"]; }, { mergeBaseDoc: v3, finderEvidence });
 assert.deepEqual(governed.run.breadth, narrow.run.breadth);
+assert.deepEqual(governed.warnings, []);
+assert.deepEqual(governed.branch_cross_validation.warnings.map((w) => w.breadth).sort(), ["deep", "forensic", "thorough"]);
 for (const [key, value] of [["challenge_finders", 0], ["review_finders", 1.5], ["max_parallel_agents", -1], ["max_agent_runs", "6"]]) {
   assert.throws(() => resolve((d) => { d.breadth.standard[key] = value; }), /must be a positive integer/);
 }
