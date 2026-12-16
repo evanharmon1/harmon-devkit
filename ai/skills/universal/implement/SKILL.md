@@ -644,11 +644,12 @@ on with the inline procedure.
    dispatch that round's pass, or, when dev-flow-exit already reports action
    adjudicate for a pass receipted for that round, adjudicate that pass
    instead. An operator may withdraw a mistaken request before receipt with
-   `run-record.mjs revoke-upward-override` (§ Stage advance write in `/review`).
-   A withdrawn round rejects late passes until a new `upward-override`
-   grants it again. Pass the same policy and governing engine inputs as
-   `record-pass.sh` when granting it. Recompute the verdict and digest
-   after a withdrawal. A retry of a landed advance repeats its
+   `run-record.mjs revoke-upward-override --grant-at <grant.at>` (§ Stage
+   advance write in `/review`). Use the exact `at` from the grant. Withdrawal
+   releases only that grant's hold on advancement. Recompute the verdict and
+   digest and adjudicate any late pass the exit engine identifies. Use the
+   same policy and governing engine inputs as `record-pass.sh` when granting
+   an override. A retry of a landed advance repeats its
    explicit `--at`; without one it is refused.
    Publish the PR-body projection (`policy-disclosure` and
    `deferred-findings`) with `render-dev-flow.sh`'s `publish` subcommand as

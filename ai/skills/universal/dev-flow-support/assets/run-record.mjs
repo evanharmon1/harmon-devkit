@@ -21,7 +21,7 @@
 //   run-record.mjs authorize-cap --slate ID --session ID --run-id ID --stage challenge|review|integration --round N --actor ID --instruction TEXT [--at TS]
 //   run-record.mjs upward-override --slate ID --session ID --run-id ID --stage challenge|review --round N --actor ID --instruction TEXT [--at TS]
 //                                 --policy FILE [--repo-root DIR] [--rigor LEVEL] [--exit-engine FILE] [--merge-base-policy FILE|--merge-base-policy-absent]
-//   run-record.mjs revoke-upward-override --slate ID --session ID --run-id ID --stage challenge|review --round N --actor ID --instruction TEXT [--at TS]
+//   run-record.mjs revoke-upward-override --slate ID --session ID --run-id ID --stage challenge|review --round N --grant-at TS --actor ID --instruction TEXT [--at TS]
 //   run-record.mjs intervention --slate ID --session ID --run-id ID --kind asked|other|prompt --note TEXT [--ruling FILE] [--at TS]
 //                               [--decision approved|denied --command TEXT [--answered-by orchestrator|human]]
 //   run-record.mjs integration-review-capture --slate ID --session ID --run-id ID --state FILE
@@ -102,7 +102,8 @@
 // `authorize-cap` is the authority), never before the stage's first
 // adjudicated round. It also appends a `kind: other` intervention. The
 // override is outstanding until adjudicated or explicitly withdrawn with
-// `revoke-upward-override`. Both instructions retain their attribution.
+// `revoke-upward-override --grant-at <grant.at>`. Withdrawal releases only
+// that hold on advancement. Any pass that arrives still owes adjudication.
 //
 // `--remediation-head`/`--remediation-findings` record an integration
 // remediation push on the transition that re-enters integration after it
@@ -1243,9 +1244,12 @@ function requireConvergedRound(record, runDir, args, round, policy) {
     if (rejected) throw new Refusal(rejected.reason)
     const last = verdict.rounds?.at(-1)
     if (last && (last.round !== round || last.reviewed_head !== head)) throw new Refusal(`expected round ${round} at the current head`)
-    if (verdict.stage !== stage || verdict.outcome !== 'converged' || verdict.action !== 'advance' || !last?.has_adjudication) {
+    if (verdict.stage !== stage || verdict.outcome !== 'converged' || verdict.action !== 'advance') {
       throw new Refusal(`${verdict.outcome}/${verdict.reason}`)
     }
+    const drift = ['challenge', 'review', 'integration', 'remediation', 'min_rounds'].filter((key) => verdict.resolved_rounds?.[key] !== policy.rounds[key])
+    if (drift.length) throw new Refusal(`retained policy rounds differ from the exit engine's resolved rounds (${drift.join(', ')})`)
+    if (!last || !verdict.rounds.every((r) => r.has_adjudication)) throw new Refusal('missing adjudication in the round history')
     if (branchHead(runDir).head !== head) throw new Refusal('branch moved during verification')
   } catch (error) {
     throw new Refusal(`an upward override requires a converged ${stage} round ${round}: ${error.message}`)
@@ -1390,20 +1394,27 @@ const MUTATORS = {
   'revoke-upward-override'(record, args, context) {
     return MUTATORS['upward-override'](record, args, context, true)
   },
-  'upward-override'(record, args, { root }, revoke = false) {
+  'upward-override'(record, args, { root, atExplicit }, revoke = false) {
     const stage = args.stage
     if (!CONFIDENCE_STAGES.has(stage)) throw new UsageError('--stage must be challenge or review')
     if (!/^[1-9][0-9]*$/.test(args.round ?? '')) throw new UsageError('--round must be a positive integer')
     for (const name of ['actor', 'instruction']) {
       if (typeof args[name] !== 'string' || !/\S/.test(args[name])) throw new UsageError(`--${name} is required`)
     }
+    const round = Number(args.round)
+    const grants = (record.upward_overrides ?? []).filter((entry) => entry.stage === stage && entry.round === round)
+    if (revoke) {
+      if (!TIMESTAMP.test(args['grant-at'] ?? '')) throw new UsageError('--grant-at requires the original grant timestamp in UTC')
+      if (grants.some((entry) => entry.at === args['grant-at'] && entry.revocation)) return null
+    }
+    // A replacement can be granted within the same second as its predecessor.
+    if (!atExplicit) args.at = new Date().toISOString()
     guardTimestamp(record, args.at)
     const last = record.stage_transitions.at(-1)
     if (last.stage !== stage || last.exit !== undefined) throw new Refusal(`stage ${stage} is not the run's open stage (${last.stage})`)
     const runDir = join(root, 'runs', record.run_id)
-    const round = Number(args.round)
     if (revoke) {
-      const grant = outstandingOverrides(record, runDir, stage).find((entry) => entry.round === round)
+      const grant = outstandingOverrides(record, runDir, stage).find((entry) => entry.round === round && entry.at === args['grant-at'])
       if (!grant) throw new Refusal(`no outstanding upward override for ${stage} round ${round}`)
       if (isBefore(args.at, grant.at)) throw new Refusal('revocation cannot be before the override')
       if (receiptedPassNames(record).some((name) => name.startsWith(`${stage}-r${round}-`))) {
@@ -1422,9 +1433,10 @@ const MUTATORS = {
     const cap = policy?.rounds?.[stage]
     if (!Number.isInteger(cap)) throw new Refusal(`policy.json records no ${stage} cap`)
     if (round > cap) throw new Refusal(`${stage} round ${round} is above the cap of ${cap}; record a cap authorization (authorize-cap) instead`)
-    if ((record.upward_overrides ?? []).some((entry) => entry.stage === stage && entry.round === round && !entry.revocation)) {
+    if (grants.some((entry) => !entry.revocation)) {
       throw new Refusal(`${stage} round ${round} already has an upward override`)
     }
+    if (grants.some((entry) => entry.at === args.at)) throw new Refusal('a replacement grant needs a distinct --at timestamp')
     requireConvergedRound(record, runDir, args, round - 1, policy)
     record.upward_overrides = [...(record.upward_overrides ?? []), { stage, round, actor: args.actor, instruction: args.instruction, at: args.at }]
     // The override is also a human touchpoint: the retro and dev-flow stats
@@ -2768,8 +2780,6 @@ function admitPass(record, envelope, runDir) {
   if (!slots.has(slot)) refuse(`slot ${slot} is not a configured ${stage} finder (${[...slots].join(', ') || 'none'})`)
   const next = Math.max(0, ...adjudicatedRounds(runDir, stage)) + 1
   if (round !== next) refuse(`the next unadjudicated ${stage} round is ${next}`)
-  const grant = record.upward_overrides?.findLast((entry) => entry.stage === stage && entry.round === round)
-  if (grant?.revocation) refuse('the upward override was revoked')
   // A round's head is fixed from its first receipt to its adjudication; a
   // round whose head moved is invalidated and re-run, never mixed
   // (harmon-devkit#1445 owns that invalidation).
@@ -3720,6 +3730,9 @@ function main(argv) {
     return withMutex(planFile, () => laneInit(args))
   }
   if (command === 'integration-review-capture') return captureIntegrationReviewAuthority(parseFlags(rest))
+  if (command === 'revoke-upward-override') {
+    return recordMutation(command, parseScopeFlags(parseFlags(rest, new Set([...VALUE_FLAGS, 'grant-at']))))
+  }
   if (command === 'upward-override') {
     const args = parseScopeFlags(parseFlags(rest, new Set([...VALUE_FLAGS, 'repo-root', 'exit-engine', 'rigor', 'merge-base-policy']),
       new Set(['merge-base-policy-absent'])))

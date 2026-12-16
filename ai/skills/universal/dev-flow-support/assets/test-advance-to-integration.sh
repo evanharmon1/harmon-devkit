@@ -73,7 +73,7 @@ const prFor = (number, headRefOid, { isDraft = true, owner = 'example' } = {}) =
 // `edit` changes the policy on main and the branch alike; `branchEdit` only on
 // the branch, so the merge base keeps the original.
 let counter = 0
-function fixture({ edit = (toml) => toml, branchEdit, converge = [] }) {
+function fixture({ edit = (toml) => toml, branchEdit, converge = [], rigor = 'thorough' }) {
   const n = ++counter, repo = join(tmp, `repo${n}`), remote = join(tmp, `remote${n}.git`), branch = `${n}-advance`
   mkdirSync(repo)
   const sh = (cmd, argv) => execFileSync(cmd, argv, { cwd: repo, env: baseEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
@@ -103,7 +103,7 @@ function fixture({ edit = (toml) => toml, branchEdit, converge = [] }) {
   // resolves it for a branch that edits its own policy.
   const mainToml = join(tmp, `main${n}.toml`)
   writeFileSync(mainToml, toml)
-  const resolved = spawnSync(process.execPath, [join(support, 'devflow-policy.mjs'), 'resolve', '--policy', mainToml, '--registry', 'agent-registry.json', '--json', '--rigor', 'thorough'], { cwd: repo, env: baseEnv, encoding: 'utf8' })
+  const resolved = spawnSync(process.execPath, [join(support, 'devflow-policy.mjs'), 'resolve', '--policy', mainToml, '--registry', 'agent-registry.json', '--json', '--rigor', rigor], { cwd: repo, env: baseEnv, encoding: 'utf8' })
   assert.ok([0, 3].includes(resolved.status) && resolved.stdout.trim(), resolved.stderr)
   const policyFile = join(tmp, `policy${n}.json`)
   writeFileSync(policyFile, resolved.stdout)
@@ -118,7 +118,7 @@ function fixture({ edit = (toml) => toml, branchEdit, converge = [] }) {
   write('transition', '--stage', 'claim')
   for (const stage of ['implement', 'verify']) write('transition', '--stage', stage, '--exit', 'fixture done')
   const passFile = join(tmp, `pass${n}.json`), adjFile = join(tmp, `adj${n}.json`)
-  const recordRound = (stage, { p2 = false, status = 20, round = 1, manual = false, beforeReceipt, refusal } = {}) => {
+  const recordRound = (stage, { p2 = false, status = 20, round = 1, manual = false, beforeReceipt, adjudicate = true } = {}) => {
     const finder = policy.stages[stage].finders[0]
     const findings = p2 ? [{ id: `${stage}-r${round}-${finder}-1`, path: 'change.txt', line: 1, class: 'hardening', provenance: 'original', fingerprint: 'new', priority: 'P2', recommended_disposition: 'defer', evidence: 'fixture finding' }] : []
     put(passFile, { schema: 2, role: stage === 'challenge' ? 'challenger' : 'reviewer', status: 'completed', head,
@@ -132,9 +132,8 @@ function fixture({ edit = (toml) => toml, branchEdit, converge = [] }) {
       return
     }
     beforeReceipt?.()
-    const r = spawnSync('bash', [recorder, '--repo-root', repo, '--slate', slate, '--session', 'fixture', '--run-id', runId, '--pass', passFile, '--head', head, '--policy', join(repo, '.devflow.toml'), '--adjudication', adjFile], { cwd: repo, env: { ...baseEnv, RUN_RECORD_OWNER_TOKEN: token }, encoding: 'utf8' })
+    const r = spawnSync('bash', [recorder, '--repo-root', repo, '--slate', slate, '--session', 'fixture', '--run-id', runId, '--pass', passFile, '--head', head, '--policy', join(repo, '.devflow.toml'), ...(adjudicate ? ['--adjudication', adjFile] : [])], { cwd: repo, env: { ...baseEnv, RUN_RECORD_OWNER_TOKEN: token }, encoding: 'utf8' })
     assert.equal(r.status, status, `fixture ${stage} round ${round} exit: ${r.stdout}${r.stderr}`)
-    if (refusal) assert.match(r.stderr, refusal)
   }
   for (const [i, stage] of converge.entries()) { write('transition', '--stage', stage, '--exit', 'fixture done', ...(i ? bound(converge[i - 1]) : [])); recordRound(stage) }
   const body = join(tmp, `body${n}.md`)
@@ -373,7 +372,8 @@ assert.match(owed.stderr, /upward override of review round 2 \(maintainer\) is o
 assert.equal(readFileSync(join(o.dir, 'run.json'), 'utf8'), overridden, 'an owed override leaves run.json unchanged')
 assert.equal(calls(), '', 'no gate or GitHub call while an override is owed')
 o.recordRound('review', { round: 2 })
-assert.throws(() => o.write('revoke-upward-override', '--stage', 'review', '--round', '2', '--actor', 'maintainer', '--instruction', 'too late'), /no outstanding/)
+const withdraw = (run) => run.write('revoke-upward-override', ...grant, '--grant-at', run.record().upward_overrides[0].at, '--instruction', 'withdraw request')
+assert.throws(() => withdraw(o), /no outstanding/)
 expect(o.advance(), 0, 'progress', 'spent upward override')
 assert.equal(o.stages().at(-1), 'integration')
 console.log('PASS: an outstanding upward override stops the chain; adjudicating its round spends it')
@@ -385,25 +385,29 @@ assert.throws(() => skipped.write(...request, 'premature'), /stage-skipping is l
 assert.equal(skipped.record().upward_overrides, undefined)
 console.log('PASS: a manually adjudicated review cannot override a skipped mandatory challenge')
 
-for (const late of [false, true]) {
-  const revoked = fixture({ converge: ['challenge', 'review'] })
-  revoked.write(...request, 'one more pass')
-  const withdraw = () => revoked.write('revoke-upward-override', ...grant, '--instruction', 'requested in error')
-  if (!late) withdraw()
-  revoked.recordRound('review', { round: 2, beforeReceipt: late ? withdraw : undefined, status: 2, refusal: /override was revoked/ })
-  assert.ok(!revoked.record().receipts.some((r) => r.file?.startsWith('review-r2-')))
-  if (late) {
-    revoked.write(...request, 'corrected request')
-    const grants = revoked.record().upward_overrides
-    assert.equal(grants.length, 2)
-    assert.ok(grants[0].revocation && !grants[1].revocation)
-    revoked.recordRound('review', { round: 2 })
-  }
-  resetStubs()
-  expect(revoked.advance(), 0, 'progress', late ? 'regranted override' : 'revoked override')
-  assert.equal(revoked.stages().at(-1), 'integration')
-  console.log(`PASS: withdrawal ${late ? 'after' : 'before'} dispatch blocks receipt${late ? ' until a new grant' : ' and allows advance'}`)
-}
+const revoked = fixture({ converge: ['challenge', 'review'] })
+revoked.write(...request, 'one more pass')
+withdraw(revoked)
+resetStubs()
+expect(revoked.advance(), 0, 'progress', 'revoked override')
+assert.equal(revoked.stages().at(-1), 'integration')
+console.log('PASS: revocation releases the hold on advancement')
+
+const late = fixture({ converge: ['challenge', 'review'] })
+late.write(...request, 'one more pass')
+late.recordRound('review', { round: 2, beforeReceipt: () => withdraw(late), adjudicate: false, status: 23 })
+assert.ok(late.record().receipts.some((r) => r.kind === 'pass' && r.file.startsWith('review-r2-')))
+assert.equal(read(join(late.dir, 'verdict.json')).action, 'adjudicate')
+assert.ok(!existsSync(join(late.dir, 'adjudications/review-r2.json')))
+console.log('PASS: a late pass after withdrawal is admitted and still needs adjudication')
+
+const forensic = fixture({ rigor: 'forensic' })
+forensic.write('transition', '--stage', 'challenge', '--exit', 'fixture')
+forensic.recordRound('challenge', { status: 0 })
+assert.throws(() => forensic.write('upward-override', '--stage', 'challenge', '--round', '2', '--actor', 'maintainer',
+  '--instruction', 'extra pass', '--policy', '.devflow.toml', '--rigor', 'thorough'), /retained policy rounds differ.*min_rounds/)
+assert.equal(forensic.record().upward_overrides, undefined)
+console.log('PASS: a forensic run cannot use thorough to make its mandatory second round optional')
 
 const pending = fixture({ converge: ['challenge'] })
 pending.write('transition', '--stage', 'review', '--exit', 'fixture', ...pending.bound('challenge'))
@@ -412,6 +416,12 @@ put(join(pending.dir, 'verdict.json'), { stage: 'review', outcome: 'converged', 
 assert.throws(() => pending.write(...request, 'premature'), /continue\/below_threshold/)
 assert.equal(read(join(pending.dir, 'run.json')).upward_overrides, undefined)
 console.log('PASS: a nonconverged adjudication cannot be overridden using a stale verdict')
+pending.recordRound('review', { round: 2 })
+rmSync(join(pending.dir, 'adjudications/review-r1.json'))
+assert.throws(() => pending.write('upward-override', '--stage', 'review', '--round', '3', '--actor', 'maintainer',
+  '--instruction', 'extra pass', '--policy', '.devflow.toml'), /missing adjudication/)
+assert.equal(pending.record().upward_overrides, undefined)
+console.log('PASS: a lost earlier adjudication prevents a grant even after a clean last round')
 
 const usage = spawnSync('bash', [command], { encoding: 'utf8' })
 assert.equal(usage.status, 2); assert.equal(usage.stdout, ''); assert.match(usage.stderr, /usage: /)

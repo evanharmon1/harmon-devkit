@@ -5177,16 +5177,28 @@ JS
     cmp -s "$ov_run" "$tmp/override-recorded.json" || fail 'a refused transition rewrote the overridden record'
     no_candidates 'transition over an outstanding override'
     pass 'no transition, bound advance or unbound fix dispatch, leaves a stage while its upward override is outstanding'
-    revoke=(revoke-upward-override --stage challenge --round 2 --actor supervisor --instruction 'withdraw mistaken extra pass')
+    withdraw=(revoke-upward-override --stage challenge --round 2 --actor supervisor --instruction 'withdraw mistaken extra pass')
+    revoke=("${withdraw[@]}" --grant-at 2026-01-01T00:06:00Z)
+    expect_usage 'unnamed revocation' '--grant-at' ow "${withdraw[@]}"
+    expect_refused 'wrong grant' 'no outstanding' ow "${withdraw[@]}" --grant-at 2026-01-01T00:05:00Z
     expect_refused 'backdated revocation' 'before the override' ow "${revoke[@]}" --at 2026-01-01T00:05:00Z
     ow "${revoke[@]}" --at 2026-01-01T00:07:00Z >/dev/null
     jq -e '.upward_overrides[0] | .actor == "maintainer" and .revocation ==
         {actor:"supervisor", instruction:"withdraw mistaken extra pass", at:"2026-01-01T00:07:00Z"}' "$ov_run" >/dev/null ||
         fail 'revocation lost the grant or its attribution'
-    expect_refused 'duplicate revocation' 'no outstanding' ow "${revoke[@]}" --at 2026-01-01T00:08:00Z
+    expect_refused 'ambiguous grant timestamp' 'distinct --at' ow "${override[@]}" --stage challenge --round 2
+    ow upward-override --policy .devflow.toml --stage challenge --round 2 --actor maintainer \
+        --instruction 'corrected request' --at 2026-01-01T00:08:00Z >/dev/null
+    cp "$ov_run" "$tmp/regranted.json"
+    ow "${revoke[@]}" >/dev/null
+    cmp -s "$ov_run" "$tmp/regranted.json" || fail 'replaying withdrawal of A changed grant B'
+    jq -e '.upward_overrides | length == 2 and .[0].revocation != null and .[1].revocation == null' "$ov_run" >/dev/null ||
+        fail 'grant B is not active after replay'
+    ow "${withdraw[@]}" --grant-at 2026-01-01T00:08:00Z --at 2026-01-01T00:09:00Z >/dev/null
+    pass 'a replay naming the withdrawn grant leaves its replacement intact'
     expect_refused 'old binding after revocation' 'changed since the advance was computed' \
-        ow transition --stage review --exit converged --at 2026-01-01T00:08:00Z "${binding[@]}"
-    advance_bound "$ov" challenge ow transition --stage review --exit converged --at 2026-01-01T00:08:00Z >/dev/null
+        ow transition --stage review --exit converged --at 2026-01-01T00:10:00Z "${binding[@]}"
+    advance_bound "$ov" challenge ow transition --stage review --exit converged --at 2026-01-01T00:10:00Z >/dev/null
     pass 'an attributed revocation preserves the grant and permits a newly bound advance'
 )
 
