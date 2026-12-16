@@ -56,8 +56,8 @@ reports a v3 file as shape `v3` and exits 0, or as `mixed` when it also
 carries an older-shape key, and every vendored skill's `policy-contract.json`
 lists versions 2 and 3. A stage that resolves the policy (the exit engine,
 `record-pass.sh`, the handoff driver) stops on a v3 resolution as
-**indeterminate**, naming the semantics that are not resolved yet (finders,
-breadth, gates and tier offsets:
+**indeterminate**, naming the semantics that are not resolved yet (breadth,
+gates and tier offsets:
 [#2263](https://github.com/evanharmon1/harmon-devkit/issues/2263) to
 [#2265](https://github.com/evanharmon1/harmon-devkit/issues/2265)). It is not
 refused as an older shape. A mixed file is refused, with a repair that names
@@ -126,8 +126,12 @@ their total runs for the lane's own work. Neither counts the lane lead or
 review passes dispatched by the flow. V3 leaves compatibility between the
 strategy and this budget unchecked.
 
-A successful v3 resolution always exits 3 (resolved, indeterminate). Registry
-cross-validation, tier offsets
+A successful v3 resolution always exits 3 (resolved, indeterminate). Finder
+cross-validation runs when a registry is supplied: a listed finder that is
+unknown, or whose kind, role or stage affinity cannot run at its stage, is an
+error and exits 1, and the `prompt_file` of an agent finder in the governing
+registry is reported in `governing_inputs`. The remaining registry checks,
+tier offsets
 ([#2263](https://github.com/evanharmon1/harmon-devkit/issues/2263)) and gate
 semantics ([#2265](https://github.com/evanharmon1/harmon-devkit/issues/2265))
 are still pending. The reader applies `--risk` to rigor (below) and reports

@@ -351,6 +351,15 @@ try {
     assert.match(invalid.cross_validation.errors.join(), /repository-relative prompt_file/);
     assert.equal(invalid.governing_inputs, undefined);
   }
+  const branchPath = `${scratch}/branch.toml`;
+  writeFileSync(branchPath, readFileSync(v2Path, 'utf8').replace('["codex-adversarial"]', '["agent-a"]'));
+  const badField = {toString: 'x'};
+  for (const [field, value] of [['kind', badField], ['role', badField], ['stages', [badField]]]) {
+    writeCatalog('candidate', {...agent, [field]: value});
+    const result = run(0, branchPath, ...baseArgs(v2Path));
+    assert.deepEqual(result.cross_validation.errors, []);
+    assert.ok(result.branch_cross_validation.errors.some((error) => error.includes(JSON.stringify(badField))), field);
+  }
   console.log('devflow-finders: positive availability cannot override kind, and governing prompts come from the trusted registry');
   const registry = JSON.parse(readFileSync(`${fixture}/../devflow-conformance/agent-registry.json`, 'utf8'));
   for (const id of ['claude', 'greptile', 'coderabbit-cloud', 'gemini']) registry.finders.push({slug: id, surface: 'pr-cloud', stages: ['integration']});

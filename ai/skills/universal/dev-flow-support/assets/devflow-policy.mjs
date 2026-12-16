@@ -1471,6 +1471,11 @@ export function registryShapeErrors(registryDoc) {
   return errors;
 }
 
+// Malformed registry objects can shadow toString and break implicit conversion.
+function formatFinderField(value) {
+  return typeof value === "string" ? value : JSON.stringify(value);
+}
+
 // Kind constrains the stage even when a registry's stages list is too broad.
 // Keep the surface check for older, kind-less registry snapshots. Availability
 // evidence chooses among candidates and cannot grant a new stage capability.
@@ -1489,10 +1494,10 @@ function checkFinder(stage, slug, finder, errors, governingInputs, added = false
   if (finder.kind !== undefined) {
     const compatible = finder.kind === "pr" ? slot === "integration"
       : ["cli", "agent"].includes(finder.kind) && CONFIDENCE_STAGES.includes(slot) && finder.role === STAGE_ROLES[slot];
-    if (!compatible) errors.push(`${label}, whose kind "${finder.kind}" and role "${finder.role}" cannot run here`);
+    if (!compatible) errors.push(`${label}, whose kind "${formatFinderField(finder.kind)}" and role "${formatFinderField(finder.role)}" cannot run here`);
   }
   if (Array.isArray(finder.stages) && !finder.stages.includes(slot)) {
-    errors.push(`${label}, whose registry entry permits only stage(s) ${finder.stages.join(", ")}`);
+    errors.push(`${label}, whose registry entry permits only stage(s) ${finder.stages.map(formatFinderField).join(", ")}`);
   }
   if (finder.kind === "agent") {
     const prompt = finder.prompt_file;
