@@ -20,6 +20,8 @@
 //                                     --remediation-head SHA --remediation-findings ID,ID,... [--at TS]
 //   run-record.mjs authorize-cap --slate ID --session ID --run-id ID --stage challenge|review|integration --round N --actor ID --instruction TEXT [--at TS]
 //   run-record.mjs upward-override --slate ID --session ID --run-id ID --stage challenge|review --round N --actor ID --instruction TEXT [--at TS]
+//                                 --policy FILE (--merge-base-policy FILE|--merge-base-policy-absent) [--repo-root DIR] [--exit-engine FILE]
+//   run-record.mjs revoke-upward-override --slate ID --session ID --run-id ID --stage challenge|review --round N --grant-at TS --actor ID --instruction TEXT [--at TS]
 //   run-record.mjs intervention --slate ID --session ID --run-id ID --kind asked|other|prompt --note TEXT [--ruling FILE] [--at TS]
 //                               [--decision approved|denied --command TEXT [--answered-by orchestrator|human]]
 //   run-record.mjs integration-review-capture --slate ID --session ID --run-id ID --state FILE
@@ -99,8 +101,9 @@
 // to its next unadjudicated round within the recorded cap (above the cap,
 // `authorize-cap` is the authority), never before the stage's first
 // adjudicated round. It also appends a `kind: other` intervention. The
-// override is spent once that round's adjudication exists, and outstanding
-// until then; no transition, bound or not, leaves its stage while it is.
+// override is outstanding until adjudicated or explicitly withdrawn with
+// `revoke-upward-override --grant-at <grant.at>`. Withdrawal releases only
+// that hold on advancement. Any pass that arrives still owes adjudication.
 //
 // `--remediation-head`/`--remediation-findings` record an integration
 // remediation push on the transition that re-enters integration after it
@@ -116,11 +119,11 @@
 //
 // Exit codes: 0 written (or an idempotent no-op), 1 refused, 2 usage.
 // The state root is resolved from the current directory's
-// `git rev-parse --git-common-dir`, except `prune --repo-root DIR` uses DIR's
-// common directory.
+// `git rev-parse --git-common-dir`. For prune and upward-override,
+// `--repo-root DIR` selects DIR's common directory.
 
 import { createHash, randomBytes } from 'node:crypto'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { validateCapAuthorizations } from './lib/cap-authorizations.mjs'
 import {
   existsSync,
@@ -132,7 +135,7 @@ import {
   renameSync,
   rmdirSync,
   rmSync,
-  statSync,
+  lstatSync,
   unlinkSync,
   writeFileSync,
   linkSync,
@@ -317,8 +320,8 @@ export function withMutex(target, fn, { timeoutMs = 15000 } = {}) {
 // other's: `<pointer>.lock` is linked from a claim file and stamped
 // `pid|host|uid|nonce|lstart`, where lstart is `LC_ALL=C TZ=UTC ps -o lstart=`
 // of the owner. An owner on another host or uid, or with a malformed stamp,
-// counts as live; one on this host whose start time is gone or differs is
-// dead, and is broken after 20 consecutive dead observations under a
+// counts as live. Only PID reuse or ESRCH proves death. A failed ps alone
+// is inconclusive. Break after 20 consecutive dead observations under a
 // `<lock>.break` directory guard. test-run-record.sh pins both directions
 // against the monitor itself, so the two copies cannot drift silently.
 function processStart(pid) {
@@ -343,7 +346,13 @@ function pointerLockOwnerAlive(owner) {
   const [pid, host, uid, , ...start] = owner.split('|')
   if (host !== hostname() || uid !== String(process.getuid()) || !/^[0-9]+$/.test(pid ?? '') || start.join('|') === '') return true
   const current = processStart(pid)
-  return current !== '' && current === start.join('|')
+  if (current !== '') return current === start.join('|')
+  try {
+    process.kill(Number(pid), 0)
+    return true
+  } catch (error) {
+    return error.code !== 'ESRCH'
+  }
 }
 
 function breakStalePointerLock(lock, expected) {
@@ -388,16 +397,19 @@ export function acquirePointerLock(pointer) {
       } catch (error) {
         if (error.code !== 'EEXIST') throw error
       }
-      let kind = 'absent'
+      if (++attempts >= 600) throw new Refusal(`pointer state remains locked; inspect ${lock} before retrying`)
+      let regular
       try {
-        kind = statSync(lock).isFile() ? 'file' : 'other'
-      } catch {
-        // released between the link and this probe: retry at once
+        regular = lstatSync(lock).isFile()
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw error
+        // Released between link and lookup. Count even this retry.
+        nonfile = 0
       }
-      if (kind !== 'file') {
-        if (kind === 'other' && ++nonfile >= 3) throw new Refusal(`pointer lock is not a file: ${lock}`)
-        if (kind === 'other') sleepMs(100)
-        else nonfile = 0
+      if (!regular) {
+        deadObservations = 0
+        if (regular === false && ++nonfile >= 3) throw new Refusal(`pointer lock is not a file: ${lock}`)
+        sleepMs(100)
         continue
       }
       nonfile = 0
@@ -415,7 +427,6 @@ export function acquirePointerLock(pointer) {
         deadOwner = ''
         deadObservations = 0
       }
-      if (++attempts >= 600) throw new Refusal(`pointer state remains locked; inspect ${lock} before retrying`)
       sleepMs(100)
     }
   } finally {
@@ -1200,11 +1211,47 @@ function serializedDigest(document) {
 }
 
 // An upward override (harmon-devkit#2437) authorizes one extra pass of a
-// confidence stage's round. It is spent once that round is adjudicated, and
-// outstanding until then: no advance leaves the stage while one is.
+// confidence stage's round. Adjudication spends it, revocation withdraws it.
 export function outstandingOverrides(record, runDir, stage) {
   const adjudicated = new Set(adjudicatedRounds(runDir, stage))
-  return (record.upward_overrides ?? []).filter((entry) => entry.stage === stage && !adjudicated.has(entry.round))
+  return (record.upward_overrides ?? []).filter((entry) => entry.stage === stage && !entry.revocation && !adjudicated.has(entry.round))
+}
+
+// Only the governing engine's verification projection includes both the
+// adjudicated verdict and the round that earned it. Refresh its inputs under
+// the run mutex, without recursively taking the writer lock.
+function requireConvergedRound(record, runDir, args, round, policy) {
+  const { stage } = args
+  try {
+    const { head, repoRoot } = branchHead(runDir)
+    refuseGrafts(repoRoot)
+    SIDE_EFFECTS.ledger(record, args, { runDir })
+    const engine = args['exit-engine'] ? realpathSync(args['exit-engine']) : join(ASSET_DIR, 'dev-flow-exit.mjs')
+    const flags = ['--run', runDir, '--stage', stage, '--policy', resolve(args.policy), '--rigor', policy.rigor.level,
+      '--current-head', head, '--repo-root', repoRoot, '--history', join(runDir, `history.${stage}.json`),
+      '--heads', join(runDir, 'heads.json'), '--json', '--verification-only']
+    if (args['merge-base-policy']) flags.push('--merge-base-policy', resolve(args['merge-base-policy']))
+    else flags.push('--merge-base-policy-absent')
+    const result = spawnSync(process.execPath, [engine, ...flags], {
+      encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, env: { ...process.env, GIT_NO_REPLACE_OBJECTS: '1' },
+    })
+    if (result.error) throw result.error
+    if (![0, 20].includes(result.status)) throw new Refusal(result.stderr.trim() || `exit engine failed (exit ${result.status})`)
+    const verdict = JSON.parse(result.stdout)
+    const rejected = verdict.diagnostics?.find((item) => item.level === 'reject')
+    if (rejected) throw new Refusal(rejected.reason)
+    const last = verdict.rounds?.at(-1)
+    if (last && (last.round !== round || last.reviewed_head !== head)) throw new Refusal(`expected round ${round} at the current head`)
+    if (verdict.stage !== stage || verdict.outcome !== 'converged' || verdict.action !== 'advance') {
+      throw new Refusal(`${verdict.outcome}/${verdict.reason}`)
+    }
+    const drift = ['challenge', 'review', 'integration', 'remediation', 'min_rounds'].filter((key) => verdict.resolved_rounds?.[key] !== policy.rounds[key])
+    if (drift.length) throw new Refusal(`retained policy rounds differ from the exit engine's resolved rounds (${drift.join(', ')})`)
+    if (!last || !verdict.rounds.every((r) => r.has_adjudication)) throw new Refusal('missing adjudication in the round history')
+    if (branchHead(runDir).head !== head) throw new Refusal('branch moved during verification')
+  } catch (error) {
+    throw new Refusal(`an upward override requires a converged ${stage} round ${round}: ${error.message}`)
+  }
 }
 
 function checkAdvanceBinding(record, args, { root, recordDigest, atExplicit, holdPointerLock }) {
@@ -1215,7 +1262,7 @@ function checkAdvanceBinding(record, args, { root, recordDigest, atExplicit, hol
   // otherwise let the run walk on past the owed pass (harmon-devkit#2437).
   const [override] = outstandingOverrides(record, join(root, 'runs', record.run_id), last.stage)
   if (override) {
-    throw new Refusal(`an upward override of ${last.stage} round ${override.round} (${override.actor}) is outstanding; no transition leaves ${last.stage} until that round is adjudicated`)
+    throw new Refusal(`an upward override of ${last.stage} round ${override.round} (${override.actor}) is outstanding; adjudicate the round or revoke the override before leaving ${last.stage}`)
   }
   const supplied = ADVANCE_FLAGS.filter((name) => args[name] !== undefined)
   const required = ADVANCE_FROM.has(last.stage) && args.stage !== 'implement'
@@ -1342,29 +1389,53 @@ const MUTATORS = {
     }
     return `cap authorization (${entry.stage} round ${entry.round})`
   },
-  'upward-override'(record, args, { root }) {
+  'revoke-upward-override'(record, args, context) {
+    return MUTATORS['upward-override'](record, args, context, true)
+  },
+  'upward-override'(record, args, { root, atExplicit }, revoke = false) {
     const stage = args.stage
     if (!CONFIDENCE_STAGES.has(stage)) throw new UsageError('--stage must be challenge or review')
     if (!/^[1-9][0-9]*$/.test(args.round ?? '')) throw new UsageError('--round must be a positive integer')
     for (const name of ['actor', 'instruction']) {
       if (typeof args[name] !== 'string' || !/\S/.test(args[name])) throw new UsageError(`--${name} is required`)
     }
+    const round = Number(args.round)
+    const grants = (record.upward_overrides ?? []).filter((entry) => entry.stage === stage && entry.round === round)
+    if (revoke) {
+      if (!TIMESTAMP.test(args['grant-at'] ?? '')) throw new UsageError('--grant-at requires the original grant timestamp in UTC')
+      if (grants.some((entry) => entry.at === args['grant-at'] && entry.revocation)) return null
+    }
+    // A replacement can be granted within the same second as its predecessor.
+    if (!atExplicit) args.at = new Date().toISOString()
     guardTimestamp(record, args.at)
     const last = record.stage_transitions.at(-1)
     if (last.stage !== stage || last.exit !== undefined) throw new Refusal(`stage ${stage} is not the run's open stage (${last.stage})`)
     const runDir = join(root, 'runs', record.run_id)
-    const round = Number(args.round)
+    if (revoke) {
+      const grant = outstandingOverrides(record, runDir, stage).find((entry) => entry.round === round && entry.at === args['grant-at'])
+      if (!grant) throw new Refusal(`no outstanding upward override for ${stage} round ${round}`)
+      if (isBefore(args.at, grant.at)) throw new Refusal('revocation cannot be before the override')
+      if (receiptedPassNames(record).some((name) => name.startsWith(`${stage}-r${round}-`))) {
+        throw new Refusal('the extra pass is already receipted; adjudicate it before advancing')
+      }
+      grant.revocation = { actor: args.actor, instruction: args.instruction, at: args.at }
+      record.interventions.push({ kind: 'other', at: args.at, note: `revoked upward override: ${stage} round ${round} (${args.actor}): ${args.instruction}` })
+      return `revoked upward override (${stage} round ${round})`
+    }
     const next = Math.max(0, ...adjudicatedRounds(runDir, stage)) + 1
     // Only a stage that has converged on an adjudicated round can be
     // overridden upward, so round 1 is never an extra pass.
     if (next === 1) throw new Refusal(`${stage} has no adjudicated round; an upward override follows a converged round`)
     if (round !== next) throw new Refusal(`an upward override authorizes the next unadjudicated ${stage} round, ${next}`)
-    const cap = readJson(join(runDir, 'policy.json'), 'run policy projection')?.rounds?.[stage]
+    const policy = readJson(join(runDir, 'policy.json'), 'run policy projection')
+    const cap = policy?.rounds?.[stage]
     if (!Number.isInteger(cap)) throw new Refusal(`policy.json records no ${stage} cap`)
     if (round > cap) throw new Refusal(`${stage} round ${round} is above the cap of ${cap}; record a cap authorization (authorize-cap) instead`)
-    if ((record.upward_overrides ?? []).some((entry) => entry.stage === stage && entry.round === round)) {
+    if (grants.some((entry) => !entry.revocation)) {
       throw new Refusal(`${stage} round ${round} already has an upward override`)
     }
+    if (grants.some((entry) => entry.at === args.at)) throw new Refusal('a replacement grant needs a distinct --at timestamp')
+    requireConvergedRound(record, runDir, args, round - 1, policy)
     record.upward_overrides = [...(record.upward_overrides ?? []), { stage, round, actor: args.actor, instruction: args.instruction, at: args.at }]
     // The override is also a human touchpoint: the retro and dev-flow stats
     // count it from interventions, in the same candidate.
@@ -3071,8 +3142,9 @@ const SIDE_EFFECTS = {
       try {
         git(['merge-base', '--is-ancestor', a, b], repoRoot)
         return true
-      } catch {
-        return false
+      } catch (error) {
+        if (error.status === 1) return false
+        throw new Refusal(`could not establish ancestry of ${a} and ${b}`)
       }
     }
     const history = []
@@ -3656,6 +3728,21 @@ function main(argv) {
     return withMutex(planFile, () => laneInit(args))
   }
   if (command === 'integration-review-capture') return captureIntegrationReviewAuthority(parseFlags(rest))
+  if (command === 'revoke-upward-override') {
+    return recordMutation(command, parseScopeFlags(parseFlags(rest, new Set([...VALUE_FLAGS, 'grant-at']))))
+  }
+  if (command === 'upward-override') {
+    // Accept --rigor for existing callers. Only the run's retained rigor governs.
+    const args = parseScopeFlags(parseFlags(rest, new Set([...VALUE_FLAGS, 'repo-root', 'exit-engine', 'rigor', 'merge-base-policy']),
+      new Set(['merge-base-policy-absent'])))
+    if (!args.policy) throw new UsageError('--policy is required')
+    if ((args['merge-base-policy'] !== undefined) === Boolean(args['merge-base-policy-absent'])) {
+      throw new UsageError('supply exactly one of --merge-base-policy or --merge-base-policy-absent')
+    }
+    if (args['merge-base-policy'] === '') throw new UsageError('--merge-base-policy requires a non-empty file path')
+    if (args['repo-root']) process.chdir(args['repo-root'])
+    return recordMutation(command, args)
+  }
   if (command === 'takeover' || command === 'takeover-promote') {
     return takeoverMutation(command, parseFlags(rest, VALUE_FLAGS, new Set(['check'])))
   }
@@ -3665,7 +3752,7 @@ function main(argv) {
   }
   if (Object.hasOwn(SIDE_EFFECTS, command ?? '')) return sideEffectWrite(command, parseFlags(rest))
   if (!Object.hasOwn(MUTATORS, command ?? '')) {
-    throw new UsageError('run-record.mjs transition|recover-remediation|authorize-cap|upward-override|intervention|bind-pr|promote|close|prune [--dry-run] [--repo-root DIR]|solo-init|lane-init|receipt|adjudicate|ledger|lock … (see the header)')
+    throw new UsageError('run-record.mjs transition|recover-remediation|authorize-cap|upward-override|revoke-upward-override|intervention|bind-pr|promote|close|prune [--dry-run] [--repo-root DIR]|solo-init|lane-init|receipt|adjudicate|ledger|lock … (see the header)')
   }
   return recordMutation(command, parseScopeFlags(parseFlags(rest, VALUE_FLAGS, BOOLEAN_FLAGS, new Set(['finder-state']))))
 }

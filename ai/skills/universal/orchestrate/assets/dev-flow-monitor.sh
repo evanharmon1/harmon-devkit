@@ -128,10 +128,17 @@ EOF
     [ "$owner_uid" = "$lock_uid" ] || return 0
     case "$owner_pid" in "" | *[!0-9]*) return 0 ;; esac
     [ -n "$owner_start" ] || return 0
-    current_start="$(LC_ALL=C TZ=UTC ps -o lstart= -p "$owner_pid" 2>/dev/null |
-        sed 's/^ *//;s/ *$//')"
-    [ -n "$current_start" ] || return 1
-    [ "$current_start" = "$owner_start" ]
+    if current_start="$(LC_ALL=C TZ=UTC ps -o lstart= -p "$owner_pid" 2>/dev/null |
+        sed 's/^ *//;s/ *$//')" && [ -n "$current_start" ]; then
+        [ "$current_start" = "$owner_start" ]
+        return
+    fi
+    # ps can fail even for a live owner. Only ESRCH proves absence, and
+    # shell kill -0 cannot distinguish it from a permission error.
+    if node -e 'try { process.kill(Number(process.argv[1]), 0) } catch (e) { if (e.code === "ESRCH") process.exit(0) } process.exit(1)' "$owner_pid"; then
+        return 1
+    fi
+    return 0
 }
 
 try_break_stale_lock() {
@@ -169,7 +176,18 @@ acquire_lock() {
     nonfile_observations=0
     dead_owner=""
     dead_observations=0
-    while ! ln "$lock_claim_file" "$candidate_lock_file" 2>/dev/null; do
+    while [ -d "$candidate_lock_file" ] || ! ln "$lock_claim_file" "$candidate_lock_file" 2>/dev/null; do
+        # Charge every unsuccessful attempt, even a release race or a
+        # failed stale-lock break. Prune deliberately requests one try.
+        lock_attempts=$((lock_attempts + 1))
+        if [ "$lock_attempts" -ge "$lock_wait_limit" ]; then
+            rm -f "$lock_claim_file"
+            lock_claim_file=""
+            if [ "$lock_wait_limit" -lt 600 ]; then
+                return 1
+            fi
+            die "monitor state remains locked; inspect $candidate_lock_file before retrying"
+        fi
         # The holder can release the lock between any two tests here, so a
         # successful `-e` says nothing about the next syscall. Ask the question
         # that decides the action first — is it a regular file? — and only then
@@ -178,7 +196,8 @@ acquire_lock() {
         # dying on the following `-f` inverts that: it makes a benign release
         # fatal, which is what flaked `monitor serializes concurrent
         # reservations` under a loaded machine (#689).
-        if [ ! -f "$candidate_lock_file" ]; then
+        if [ -L "$candidate_lock_file" ] || [ ! -f "$candidate_lock_file" ]; then
+            dead_observations=0
             # Two probes cannot be atomic, so BOTH orders have a race. Testing
             # `-e` first and dying on `-f` makes a benign release fatal (the
             # original #689 flake). Testing `-f` first and dying on `-e` makes a
@@ -190,15 +209,15 @@ acquire_lock() {
             # wrong across consecutive observations. A contender's lock appearing
             # mid-probe reads as a retry; only a path that is persistently
             # present and persistently not a regular file is a misconfiguration.
-            if [ -e "$candidate_lock_file" ] && [ ! -f "$candidate_lock_file" ]; then
+            if [ -L "$candidate_lock_file" ] || { [ -e "$candidate_lock_file" ] && [ ! -f "$candidate_lock_file" ]; }; then
                 nonfile_observations=$((nonfile_observations + 1))
                 if [ "$nonfile_observations" -ge 3 ]; then
                     die "monitor lock is not a file: $candidate_lock_file"
                 fi
-                sleep 0.1
             else
                 nonfile_observations=0
             fi
+            sleep 0.1
             continue
         fi
         nonfile_observations=0
@@ -221,15 +240,6 @@ acquire_lock() {
         else
             dead_owner=""
             dead_observations=0
-        fi
-        lock_attempts=$((lock_attempts + 1))
-        if [ "$lock_attempts" -ge "$lock_wait_limit" ]; then
-            rm -f "$lock_claim_file"
-            lock_claim_file=""
-            if [ "$lock_wait_limit" -lt 600 ]; then
-                return 1
-            fi
-            die "monitor state remains locked; inspect $candidate_lock_file before retrying"
         fi
         sleep 0.1
     done

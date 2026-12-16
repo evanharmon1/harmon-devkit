@@ -217,7 +217,7 @@
       }
     },
     "upward_overrides": {
-      "description": "Optional record of attributable operators' upward overrides of a converged challenge or review stage (harmon-devkit#2437): each authorizes exactly one extra pass, bound to its stage and to that stage's next unadjudicated round, within the resolved cap (above the cap, cap_authorizations is the authority). Written only by run-record.mjs upward-override, at most one per (stage, round). Spent is derived, never written: an entry is spent once adjudications/<stage>-r<round>.json exists in the run directory, and outstanding until then. run-record.mjs transition refuses an advance out of a stage with an outstanding override, and advance-to-integration.mjs stops on one.",
+      "description": "An attributable operator may request one extra pass after a converged challenge or review round, within the resolved cap. The writer records at most one active grant per stage and round. The grant blocks transitions and integration until its round is adjudicated or the operator withdraws it before a pass is receipted. Revocation preserves the original grant.",
       "type": "array",
       "items": {
         "type": "object",
@@ -241,6 +241,16 @@
             "type": "string",
             "minLength": 1,
             "pattern": "\\S"
+          },
+          "revocation": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["actor", "instruction", "at"],
+            "properties": {
+              "actor": { "type": "string", "minLength": 1, "pattern": "\\S" },
+              "instruction": { "type": "string", "minLength": 1, "pattern": "\\S" },
+              "at": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$" }
+            }
           },
           "at": {
             "type": "string",
