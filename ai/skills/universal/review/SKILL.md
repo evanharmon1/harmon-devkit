@@ -716,9 +716,11 @@ operator may override it upward to exactly one additional pass while the
 resolved stage cap still has headroom. Before dispatch, record it with
 `run-record.mjs upward-override --stage <stage> --round <next round> --actor
 <operator> --instruction "<reason>" --policy <file>` and the usual run and
-owner arguments. Use the same `--repo-root`, `--rigor`, `--exit-engine` and
-`--merge-base-policy <file>` or `--merge-base-policy-absent` inputs as
-`record-pass.sh` when applicable. The writer refreshes the ledger and head
+owner arguments. Supply exactly one of `--merge-base-policy <file>` with
+the trusted merge-base copy or `--merge-base-policy-absent` when the merge
+base has no policy. Use the same `--repo-root` and trusted `--exit-engine`
+as `record-pass.sh` when applicable. The writer takes rigor from the run's
+`policy.json` and ignores a caller's `--rigor`. It refreshes the ledger and head
 map, then requires the governing engine to confirm convergence of the prior
 round at the current head (§ Stage advance write). A note in
 `run.json.interventions` alone cannot authorize another pass.

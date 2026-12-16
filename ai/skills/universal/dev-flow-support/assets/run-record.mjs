@@ -20,7 +20,7 @@
 //                                     --remediation-head SHA --remediation-findings ID,ID,... [--at TS]
 //   run-record.mjs authorize-cap --slate ID --session ID --run-id ID --stage challenge|review|integration --round N --actor ID --instruction TEXT [--at TS]
 //   run-record.mjs upward-override --slate ID --session ID --run-id ID --stage challenge|review --round N --actor ID --instruction TEXT [--at TS]
-//                                 --policy FILE [--repo-root DIR] [--rigor LEVEL] [--exit-engine FILE] [--merge-base-policy FILE|--merge-base-policy-absent]
+//                                 --policy FILE (--merge-base-policy FILE|--merge-base-policy-absent) [--repo-root DIR] [--exit-engine FILE]
 //   run-record.mjs revoke-upward-override --slate ID --session ID --run-id ID --stage challenge|review --round N --grant-at TS --actor ID --instruction TEXT [--at TS]
 //   run-record.mjs intervention --slate ID --session ID --run-id ID --kind asked|other|prompt --note TEXT [--ruling FILE] [--at TS]
 //                               [--decision approved|denied --command TEXT [--answered-by orchestrator|human]]
@@ -1222,18 +1222,16 @@ export function outstandingOverrides(record, runDir, stage) {
 // the run mutex, without recursively taking the writer lock.
 function requireConvergedRound(record, runDir, args, round, policy) {
   const { stage } = args
-  if (!args.policy) throw new UsageError('--policy is required')
-  if (args['merge-base-policy'] && args['merge-base-policy-absent']) throw new UsageError('conflicting merge-base policy arguments')
   try {
     const { head, repoRoot } = branchHead(runDir)
     refuseGrafts(repoRoot)
     SIDE_EFFECTS.ledger(record, args, { runDir })
     const engine = args['exit-engine'] ? realpathSync(args['exit-engine']) : join(ASSET_DIR, 'dev-flow-exit.mjs')
-    const flags = ['--run', runDir, '--stage', stage, '--policy', resolve(args.policy), '--rigor', args.rigor ?? policy.rigor.level,
+    const flags = ['--run', runDir, '--stage', stage, '--policy', resolve(args.policy), '--rigor', policy.rigor.level,
       '--current-head', head, '--repo-root', repoRoot, '--history', join(runDir, `history.${stage}.json`),
       '--heads', join(runDir, 'heads.json'), '--json', '--verification-only']
     if (args['merge-base-policy']) flags.push('--merge-base-policy', resolve(args['merge-base-policy']))
-    if (args['merge-base-policy-absent']) flags.push('--merge-base-policy-absent')
+    else flags.push('--merge-base-policy-absent')
     const result = spawnSync(process.execPath, [engine, ...flags], {
       encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, env: { ...process.env, GIT_NO_REPLACE_OBJECTS: '1' },
     })
@@ -3734,8 +3732,14 @@ function main(argv) {
     return recordMutation(command, parseScopeFlags(parseFlags(rest, new Set([...VALUE_FLAGS, 'grant-at']))))
   }
   if (command === 'upward-override') {
+    // Accept --rigor for existing callers. Only the run's retained rigor governs.
     const args = parseScopeFlags(parseFlags(rest, new Set([...VALUE_FLAGS, 'repo-root', 'exit-engine', 'rigor', 'merge-base-policy']),
       new Set(['merge-base-policy-absent'])))
+    if (!args.policy) throw new UsageError('--policy is required')
+    if ((args['merge-base-policy'] !== undefined) === Boolean(args['merge-base-policy-absent'])) {
+      throw new UsageError('supply exactly one of --merge-base-policy or --merge-base-policy-absent')
+    }
+    if (args['merge-base-policy'] === '') throw new UsageError('--merge-base-policy requires a non-empty file path')
     if (args['repo-root']) process.chdir(args['repo-root'])
     return recordMutation(command, args)
   }

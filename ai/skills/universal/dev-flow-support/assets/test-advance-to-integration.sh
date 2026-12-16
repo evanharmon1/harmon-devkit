@@ -175,7 +175,8 @@ writeFileSync(join(f.repo, 'later.txt'), 'later\n')
 f.sh('git', ['add', '.']); f.sh('git', ['commit', '-qm', 'fix: later'])
 unchanged('head moved', () => expect(f.advance(), 4, 'judgment-needed', 'head moved past the converged round'))
 const grant = ['--stage', 'review', '--round', '2', '--actor', 'maintainer']
-const request = ['upward-override', '--policy', '.devflow.toml', ...grant, '--instruction']
+const overridePolicy = ['--policy', '.devflow.toml', '--merge-base-policy', '.devflow.toml']
+const request = ['upward-override', ...overridePolicy, ...grant, '--instruction']
 unchanged('stale override', () => assert.throws(() => f.write(...request, 'old head'), /current head/))
 f.sh('git', ['reset', '-q', '--hard', f.head])
 // The shipped engine never advances past a moved head, but a supplied
@@ -328,6 +329,8 @@ retained.rounds.review = 0
 put(join(d.dir, 'policy.json'), retained)
 const driftBefore = readFileSync(join(d.dir, 'run.json'), 'utf8')
 resetStubs()
+assert.throws(() => d.write('upward-override', ...overridePolicy, '--stage', 'challenge', '--round', '2',
+  '--actor', 'maintainer', '--instruction', 'extra pass'), /retained policy rounds differ.*review/)
 expect(d.advance(), 2, 'terminal-blocker', 'retained rounds drift from the resolved policy')
 assert.equal(readFileSync(join(d.dir, 'run.json'), 'utf8'), driftBefore, 'drift writes no record')
 assert.equal(calls(), '', 'drift runs no gate and publishes nothing')
@@ -405,7 +408,7 @@ const forensic = fixture({ rigor: 'forensic' })
 forensic.write('transition', '--stage', 'challenge', '--exit', 'fixture')
 forensic.recordRound('challenge', { status: 0 })
 assert.throws(() => forensic.write('upward-override', '--stage', 'challenge', '--round', '2', '--actor', 'maintainer',
-  '--instruction', 'extra pass', '--policy', '.devflow.toml', '--rigor', 'thorough'), /retained policy rounds differ.*min_rounds/)
+  '--instruction', 'extra pass', ...overridePolicy, '--rigor', 'thorough'), /continue\/below_threshold/)
 assert.equal(forensic.record().upward_overrides, undefined)
 console.log('PASS: a forensic run cannot use thorough to make its mandatory second round optional')
 
@@ -419,7 +422,7 @@ console.log('PASS: a nonconverged adjudication cannot be overridden using a stal
 pending.recordRound('review', { round: 2 })
 rmSync(join(pending.dir, 'adjudications/review-r1.json'))
 assert.throws(() => pending.write('upward-override', '--stage', 'review', '--round', '3', '--actor', 'maintainer',
-  '--instruction', 'extra pass', '--policy', '.devflow.toml'), /missing adjudication/)
+  '--instruction', 'extra pass', ...overridePolicy), /missing adjudication/)
 assert.equal(pending.record().upward_overrides, undefined)
 console.log('PASS: a lost earlier adjudication prevents a grant even after a clean last round')
 

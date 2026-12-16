@@ -5106,7 +5106,8 @@ ROWS
         minute=$((minute + 1))
     done
     cp "$ov_run" "$tmp/override-open.json"
-    override=(upward-override --policy .devflow.toml --actor maintainer --instruction 'one more challenge pass' --at 2026-01-01T00:06:00Z)
+    request=(upward-override --actor maintainer --instruction 'one more challenge pass' --at 2026-01-01T00:06:00Z)
+    override=("${request[@]}" --policy .devflow.toml --merge-base-policy .devflow.toml)
     expect_usage 'override of a non-confidence stage' '--stage must be challenge or review' ow "${override[@]}" --stage verify --round 2
     expect_usage 'override without a round' '--round must be a positive integer' ow "${override[@]}" --stage challenge --round 0
     # Only a converged stage is overridden upward: never before its first
@@ -5136,6 +5137,15 @@ ROWS
         '{schema:2,run_id:$id,stage:"challenge",round:1,reviewed_head:$head,adjudications:[]}' >"$tmp/ov-adj.json"
     ow receipt --pass "$tmp/ov-pass.json" >/dev/null
     ow adjudicate --file "$tmp/ov-adj.json" >/dev/null
+    # Weaken only divergence detection. The retained round caps still match.
+    sed '/^\[convergence\]$/,/^\[/s/count_rising", increases = 2/count_rising", increases = 9/' \
+        "$repo/.devflow.toml" >"$tmp/weaker.toml"
+    cmp -s "$repo/.devflow.toml" "$tmp/weaker.toml" && fail 'fixture did not weaken convergence'
+    expect_usage 'unbound candidate policy' 'exactly one of --merge-base-policy' \
+        ow "${request[@]}" --stage challenge --round 2 --policy "$tmp/weaker.toml"
+    expect_usage 'conflicting merge-base inputs' 'exactly one of --merge-base-policy' \
+        ow "${override[@]}" --stage challenge --round 2 --merge-base-policy-absent
+    pass 'override requires an explicit merge-base choice even when round caps match'
     touch "$repo/.git/info/grafts"
     expect_refused 'override with grafts' 'grafted history' ow "${override[@]}" --stage challenge --round 2
     rm "$repo/.git/info/grafts"
@@ -5148,7 +5158,7 @@ const args = process.argv.slice(2)
 const value = (key) => args[args.indexOf(key) + 1]
 writeFileSync(import.meta.filename + '.called', '', { flag: 'wx' })
 assert.ok(args.includes('--verification-only'))
-assert.equal(value('--rigor'), 'deep')
+assert.equal(value('--rigor'), 'standard')
 assert.equal(value('--merge-base-policy'), value('--policy'))
 assert.equal(value('--repo-root'), process.cwd())
 for (const key of ['--history', '--heads']) assert.ok(existsSync(value(key)))
@@ -5156,7 +5166,7 @@ console.log(JSON.stringify({ stage: 'challenge', outcome: 'continue', action: 'd
 JS
     expect_refused 'override under a different governing engine' 'continue/governing_engine' \
         ow "${override[@]}" --stage challenge --round 2 --exit-engine "$tmp/override-engine.mjs" \
-        --repo-root "$repo" --rigor deep --merge-base-policy .devflow.toml
+        --repo-root "$repo" --rigor deep
     ow "${override[@]}" --stage challenge --round 2 >/dev/null || fail 'the upward override was not recorded'
     jq -e '.upward_overrides == [{stage: "challenge", round: 2, actor: "maintainer", instruction: "one more challenge pass", at: "2026-01-01T00:06:00Z"}]' "$ov_run" >/dev/null ||
         fail 'the upward override was not recorded bound to its stage and round'
@@ -5187,7 +5197,7 @@ JS
         {actor:"supervisor", instruction:"withdraw mistaken extra pass", at:"2026-01-01T00:07:00Z"}' "$ov_run" >/dev/null ||
         fail 'revocation lost the grant or its attribution'
     expect_refused 'ambiguous grant timestamp' 'distinct --at' ow "${override[@]}" --stage challenge --round 2
-    ow upward-override --policy .devflow.toml --stage challenge --round 2 --actor maintainer \
+    ow upward-override --policy .devflow.toml --merge-base-policy .devflow.toml --stage challenge --round 2 --actor maintainer \
         --instruction 'corrected request' --at 2026-01-01T00:08:00Z >/dev/null
     cp "$ov_run" "$tmp/regranted.json"
     ow "${revoke[@]}" >/dev/null
