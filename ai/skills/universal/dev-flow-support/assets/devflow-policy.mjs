@@ -1549,32 +1549,44 @@ export function crossValidateV3Finders(doc, registryDoc, governingInputs, reject
   return errors;
 }
 
-// The topology defines the work even when a policy renames the strategy.
+// The optional fields of $defs.strategy_profile, checked against the schema
+// by the conformance suite. A strategy's table name never determines its shape.
+const TOPOLOGY_SPECIFIC_FIELDS = Object.freeze(["coordination", "selection", "synthesis", "min_agents", "distinct_families"]);
+export const TOPOLOGY_FIELDS = Object.freeze({
+  "single-agent": Object.freeze([]),
+  "lead-and-workers": Object.freeze(["coordination", "min_agents"]),
+  "independent-proposals": TOPOLOGY_SPECIFIC_FIELDS,
+  "human-directed": Object.freeze([]),
+});
+
 // V2 budgets include the lead. V3 budgets cover only the lane's sub-agents.
 function strategyBudgetErrors(strategy, breadth, breadthName, { countLead }) {
   const { name, topology, min_agents: minAgents, synthesis, coordination } = strategy ?? {};
-  if (topology === "single-agent" || topology === "human-directed") {
-    return ["coordination", "selection", "synthesis", "min_agents", "distinct_families"]
-      .filter((field) => strategy[field] !== undefined)
-      .map((field) => `[strategy.${name}].${field} is not allowed with topology ${topology}`);
+  const topologies = Object.keys(TOPOLOGY_FIELDS);
+  if (!topologies.includes(topology)) {
+    const choices = `${topologies.slice(0, -1).join(", ")} or ${topologies.at(-1)}`;
+    return [`[strategy.${name}].topology must be ${choices}, got ${JSON.stringify(topology) ?? "missing"}`];
   }
-  const council = topology === "independent-proposals";
-  if (!council && topology !== "lead-and-workers") {
-    return [`[strategy.${name}].topology must be single-agent, lead-and-workers, independent-proposals or human-directed, got ${JSON.stringify(topology) ?? "missing"}`];
-  }
+  const allowed = TOPOLOGY_FIELDS[topology];
   const errors = [];
+  for (const field of TOPOLOGY_SPECIFIC_FIELDS) {
+    if (strategy[field] !== undefined && !allowed.includes(field)) {
+      errors.push(`[strategy.${name}].${field} is not allowed with topology ${topology}`);
+    }
+  }
+  if (errors.length || !allowed.includes("min_agents")) return errors;
   if (coordination !== undefined && coordination !== "parallel-when-independent") {
     errors.push(`[strategy.${name}].coordination must be "parallel-when-independent" or absent, got ${JSON.stringify(coordination)}`);
   }
-  if (council && synthesis !== undefined && typeof synthesis !== "boolean") {
+  if (synthesis !== undefined && typeof synthesis !== "boolean") {
     errors.push(`[strategy.${name}].synthesis must be a boolean, got ${JSON.stringify(synthesis)}`);
   }
   if (!Number.isInteger(minAgents) || minAgents < 1) {
     errors.push(`[strategy.${name}].min_agents must be a positive integer, got ${JSON.stringify(minAgents)}`);
     return errors;
   }
-  const agents = council || countLead ? minAgents : minAgents - 1;
-  const requiredRuns = council && synthesis === true ? agents + 1 : agents;
+  const agents = topology === "lead-and-workers" && !countLead ? minAgents - 1 : minAgents;
+  const requiredRuns = synthesis === true ? agents + 1 : agents;
   const { max_parallel_agents: maxParallel, max_agent_runs: maxRuns } = breadth;
   const unmet = [];
   if (maxRuns < requiredRuns) unmet.push(`max_agent_runs >= ${requiredRuns}`);
@@ -1582,7 +1594,7 @@ function strategyBudgetErrors(strategy, breadth, breadthName, { countLead }) {
   if (unmet.length) {
     errors.push(
       `strategy "${name}" (min_agents=${minAgents}, coordination=${coordination ?? "sequential"}` +
-        `${council ? `, synthesis=${synthesis === true}` : ""}) is incompatible with ` +
+        `${allowed.includes("synthesis") ? `, synthesis=${synthesis === true}` : ""}) is incompatible with ` +
         `[breadth.${breadthName}] (max_parallel_agents=${maxParallel}, max_agent_runs=${maxRuns}): needs ${unmet.join(" and ")}`,
     );
   }
@@ -2365,7 +2377,7 @@ function v3RigorExceptions(doc, rigor, derived, risk) {
 }
 
 /**
- * Resolve a schema v3 policy into its orchestration and run scopes.
+ * Resolve exactly the supplied schema v3 document into its orchestration and run scopes.
  * opts: profile (a [profile.*] name), lanes ("auto" or an integer),
  * maxInFlight (an integer), rigor/strategy/breadth with rigorSource/
  * strategySource ("operator" | "label"), as for v2: an operator rigor is the
@@ -2380,7 +2392,7 @@ function v3RigorExceptions(doc, rigor, derived, risk) {
  * { implementer_family: "gpt", available: { "review-a": "gemini" } }.
  * Omission leaves availability indeterminate. An empty map means none usable.
  * registryDoc constrains selection to finders eligible for the stage.
- * Under merge-base resolution only mergeBaseRegistryDoc governs selection.
+ * resolveMergeBase supplies the governing document and registry for merge-base resolution.
  */
 export function resolveV3(doc, opts = {}) {
   if (!isV3Policy(doc)) throw new PolicyError(`the policy is not schema_version ${V3_POLICY_SCHEMA_VERSION}`);
@@ -3510,12 +3522,14 @@ export function stageRounds(resolution) {
     .map((key) => [key, rounds[key]]));
 }
 
-// A resolution a stage may operate under, or PolicyIndeterminate. A v3
+// Hard registry errors take precedence over stage indeterminacy. A v3
 // resolution is accepted here but never operated: its finders, breadth, gates
 // and tiers are not resolved yet (V3_INDETERMINATE), and a stage reading the
 // v2 fields of a v3 object would fail open — no `stages.integration.finders`
 // reads as "no Codex review required".
 export function requireStageResolution(resolution) {
+  const errors = resolution?.cross_validation?.errors;
+  if (errors?.length) throw new PolicyError(errors.join("; "));
   if (resolution?.policy_schema_version !== V3_POLICY_SCHEMA_VERSION) return resolution;
   const entries = Array.isArray(resolution.indeterminate) && resolution.indeterminate.length > 0
     ? resolution.indeterminate
@@ -3523,12 +3537,8 @@ export function requireStageResolution(resolution) {
   throw new PolicyIndeterminate(`schema v3 policy accepted, but the stage cannot operate under it yet — ${entries.join("; ")}`);
 }
 
-// At stage entry, hard registry errors take precedence over v3 indeterminacy.
 export function resolveStagePolicy(doc, opts = {}) {
-  const resolution = resolvePolicy(doc, { ...opts, acceptSchemaV3: true });
-  const errors = resolution.cross_validation?.errors;
-  if (errors?.length) throw new PolicyError(errors.join("; "));
-  return requireStageResolution(resolution);
+  return requireStageResolution(resolvePolicy(doc, { ...opts, acceptSchemaV3: true }));
 }
 
 // The names a label or operator selection may name in a policy, for a caller

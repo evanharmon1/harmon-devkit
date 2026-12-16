@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { createHash } from 'node:crypto';
-const { readBranchPolicy, resolvePolicy, resolveStagePolicy, PolicyError, validateResolvedPolicy, crossValidate, crossValidateV3Finders } =
+const { readBranchPolicy, resolvePolicy, resolveStagePolicy, requireStageResolution, PolicyError, validateResolvedPolicy, crossValidate, crossValidateV3Finders } =
   await import(pathToFileURL(process.argv[2]));
 const fixture = process.argv[3];
 const root = process.argv[4];
@@ -291,8 +291,9 @@ for (const [mutation, diagnostic] of [
   assert.match(result.cross_validation.errors.join(), diagnostic);
   assert.deepEqual(result.run.breadth.challenge_selected.value, ['codex-adversarial']);
   assert.deepEqual(result.exceptions.find((e) => e.code === 'finder-shortfall').selected, ['codex-adversarial']);
-  assert.throws(() => resolveStagePolicy(mixed, {registryDoc}),
-    (e) => e.constructor === PolicyError && e.message === result.cross_validation.errors.join('; '));
+  const hardError = (e) => e.constructor === PolicyError && e.message === result.cross_validation.errors.join('; ');
+  assert.throws(() => resolveStagePolicy(mixed, {registryDoc}), hardError);
+  assert.throws(() => requireStageResolution(result), hardError);
 }
 const malformed = resolvePolicy(mixed, {acceptSchemaV3: true, finderEvidence, registryDoc: {finders: {}}});
 assert.equal(malformed.run.breadth.challenge_selected, undefined);

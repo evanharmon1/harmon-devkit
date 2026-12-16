@@ -1313,11 +1313,12 @@ fi
 # and --closure delegation ahead of any v3 code.
 echo "==> schema v3 resolves into the orchestration and run scopes (harmon-devkit#2261)"
 v3_base="$fixtures/v3/base.toml"
-if node --input-type=module - "$support/devflow-policy.mjs" "$v3_base" "$fixtures/policy.toml" \
+if node --input-type=module - "$support/devflow-policy.mjs" "$v3_base" "$fixtures/policy.toml" "$repo_root/.devflow.schema.json" \
     >"$scratch/v3-library.log" 2>&1 <<'JS'
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
-const { readBranchPolicy, resolvePolicy, crossValidate, detectShape, V3_SOURCES } = await import(pathToFileURL(process.argv[2]));
+const { readBranchPolicy, resolvePolicy, crossValidate, detectShape, V3_SOURCES, TOPOLOGY_FIELDS } = await import(pathToFileURL(process.argv[2]));
 const v3 = readBranchPolicy(process.argv[3]);
 const v2 = readBranchPolicy(process.argv[4]);
 const copy = (doc, edit = () => {}) => { const d = structuredClone(doc); edit(d); return d; };
@@ -1428,6 +1429,8 @@ for (const [name, topology, overrides, fields] of [
   ["council", "single-agent", {}, ["selection", "synthesis", "min_agents", "distinct_families"]],
   ["orchestrate", "single-agent", { min_agents: 20 }, ["coordination", "min_agents"]],
   ["human-led", "human-directed", { synthesis: false }, ["synthesis"]],
+  ["council", "lead-and-workers", {}, ["selection", "synthesis", "distinct_families"]],
+  ["orchestrate", "lead-and-workers", { synthesis: true }, ["synthesis"]],
 ]) {
   const edit = (d) => { d.strategy[name] = { ...v2.strategy[name], topology, ...overrides }; };
   const options = { strategy: name, breadth: "cursory" };
@@ -1436,12 +1439,29 @@ for (const [name, topology, overrides, fields] of [
   assert.deepEqual(errors.filter((e) => e.startsWith(`[strategy.${name}]`)), expected);
   assert.throws(() => resolve(edit, options), (e) => e.message === expected.join("; "));
 }
-for (const strategy of ["oneshot", "plan", "plan-approved", "human-led"]) {
+for (const strategy of ["oneshot", "plan", "plan-approved", "human-led", "council", "orchestrate"]) {
   const errors = crossValidate(resolvePolicy(v2, { strategy }), null, null);
-  assert.ok(!errors.some((e) => e.startsWith(`[strategy.${strategy}]`)));
+  assert.ok(!errors.some((e) => e.startsWith(`[strategy.${strategy}]`) || e.startsWith(`strategy "${strategy}"`)));
   assert.equal(resolve((d) => { d.strategy[strategy] = v2.strategy[strategy]; }, { strategy }).run.strategy.value, strategy);
 }
-console.log("  ✓ v2 and v3 reject delegating fields on single-agent and human-directed strategies");
+console.log("  ✓ v2 and v3 reject contradictory fields and accept all six shipped strategies");
+// Derive each topology's optional fields independently from the schema.
+const profile = JSON.parse(readFileSync(process.argv[5], "utf8")).$defs.strategy_profile;
+const optional = Object.keys(profile.properties).filter((field) => !profile.required.includes(field));
+const schemaFields = Object.fromEntries(profile.properties.topology.enum.map((topology) => {
+  const forbidden = new Set();
+  for (const rule of profile.allOf) {
+    const match = rule.if.properties.topology;
+    if (!(match.enum ?? [match.const]).includes(topology)) continue;
+    for (const { required } of rule.then.not?.anyOf ?? []) {
+      assert.equal(required.length, 1);
+      forbidden.add(required[0]);
+    }
+  }
+  return [topology, optional.filter((field) => !forbidden.has(field))];
+}));
+assert.deepEqual(TOPOLOGY_FIELDS, schemaFields);
+console.log("  ✓ reader topology fields match the strategy_profile schema");
 // #2264: static warnings include unselected levels. A usable shortfall is
 // separate and depends on the caller's evidence for the governing list.
 const finderEvidence = { implementer_family: "gpt", available: {
