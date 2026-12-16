@@ -22,6 +22,7 @@ const catalog = JSON.parse(readFileSync(`${root}/agent-registry.json`));
 const bySlug = new Map(catalog.finders.map((f) => [f.slug, f]));
 const agent = {
   slug: 'agent-a', kind: 'agent', display_name: 'Agent A', stages: ['challenge'], role: 'challenger',
+  trusted_actor_id: null, trusted_actor_login: null,
   result_schema: 'ai/schemas/result.challenger.schema.json', harness: 'codex-cli', family: 'gpt', prompt_file: 'prompts/a.md',
 };
 // The flat schema must stay readable by Breakdown's original subset validator.
@@ -48,6 +49,8 @@ for (const tool of ['codex', 'coderabbit', 'copilot']) {
   for (const [suffix, stage] of [['adversarial', 'challenge'], ['verification', 'review']]) {
     const finder = bySlug.get(`${tool}-${suffix}`);
     assert.equal(finder.kind, 'cli');
+    assert.equal(finder.trusted_actor_id, null);
+    assert.equal(finder.trusted_actor_login, null);
     assert.equal(finder.invocation.target, `${stage}:${tool}`);
     assert.equal(finder.normalizer, 'role-agent');
     assert.equal(finder.raw_shape, 'labelled-text');
@@ -270,6 +273,19 @@ try {
     const result = spawnSync(process.execPath, [`${root}/scripts/validate-agent-registry.mjs`, file,
       `${root}/agent-registry.schema.json`], {encoding: 'utf8'});
     assert.equal(result.status, status, result.stderr || JSON.stringify(finder));
+    if (status === 0) {
+      // Apply lane-watch.sh's registry gate to the exact file the validator accepted.
+      const gate = spawnSync('jq', ['-e', `
+        (.finders | type) == "array"
+        and all(.finders[];
+          type == "object"
+          and has("trusted_actor_id")
+          and (.trusted_actor_id == null
+            or ((.trusted_actor_id | type) == "string"
+              and (.trusted_actor_id | test("^[0-9]+$")))))
+      `, file], {encoding: 'utf8'});
+      assert.equal(gate.status, 0, gate.stderr || `lane-watch rejected ${finder.slug}`);
+    }
     return result.stderr;
   };
   const cliFinder = bySlug.get('codex-adversarial');
@@ -277,9 +293,15 @@ try {
   for (const [finder, fields] of [
     [agent, ['harness', 'family', 'prompt_file']],
     [cliFinder, ['normalizer', 'invocation', 'raw_shape', 'severity_map']],
-    [cloud, ['collection', 'trusted_actor_id', 'trusted_actor_login', 'raw_shape', 'severity_map']],
+    [cloud, ['collection', 'raw_shape', 'severity_map']],
   ]) {
     validateFinder(finder, 0);
+    for (const field of ['trusted_actor_id', 'trusted_actor_login']) {
+      const invalid = {...finder};
+      delete invalid[field];
+      assert.ok(validateFinder(invalid, 1).includes(`missing required property ${field}`), field);
+      if (finder.kind === 'pr') validateFinder({...finder, [field]: null}, 1);
+    }
     for (const field of fields) {
       const invalid = {...finder};
       delete invalid[field];
@@ -289,6 +311,10 @@ try {
     }
   }
   assert.ok(validateFinder({...agent, role: null}, 1).includes('finder agent-a (kind agent): missing role'));
+  const integrationCli = {...cliFinder, role: 'integrator', stages: ['integration'],
+    result_schema: 'ai/schemas/result.integrator.schema.json'};
+  assert.ok(validateFinder(integrationCli, 1).includes('role must be challenger or reviewer'));
+  validateFinder({...integrationCli, role: null, result_schema: null}, 1);
   validateFinder({...cliFinder, invocation: {type: 'other', target: 'check'}}, 1);
   validateFinder({...cliFinder, invocation: {type: 'taskfile-target'}}, 1);
   for (const field of ['trigger', 'terminal_signals']) {

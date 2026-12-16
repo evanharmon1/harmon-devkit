@@ -284,7 +284,16 @@
       "description": "A CLI tool, role agent or PR reviewer. scripts/validate-agent-registry.mjs enforces the fields required by each kind.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["kind", "slug", "display_name", "role", "stages", "result_schema"],
+      "required": [
+        "kind",
+        "slug",
+        "display_name",
+        "role",
+        "stages",
+        "result_schema",
+        "trusted_actor_id",
+        "trusted_actor_login"
+      ],
       "properties": {
         "kind": { "enum": ["cli", "agent", "pr"] },
         "slug": { "$ref": "#/$defs/slug" },

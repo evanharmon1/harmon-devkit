@@ -344,7 +344,7 @@ if (errors.length === 0) {
   // fields must be present and non-null.
   const REQUIRED_FINDER_FIELDS = {
     agent: ['harness', 'family', 'prompt_file', 'role'],
-    cli: ['normalizer', 'invocation', 'raw_shape', 'severity_map'],
+    cli: ['normalizer', 'invocation', 'raw_shape', 'severity_map', 'role'],
     pr: ['collection', 'trusted_actor_id', 'trusted_actor_login', 'raw_shape', 'severity_map']
   }
 
@@ -356,7 +356,7 @@ if (errors.length === 0) {
     for (const field of REQUIRED_FINDER_FIELDS[finder.kind]) {
       if (finder[field] == null) semanticError(`${label}: missing ${field}`)
     }
-    if (finder.kind === 'agent' && finder.role === 'integrator') {
+    if ((finder.kind === 'agent' || finder.kind === 'cli') && finder.role === 'integrator') {
       semanticError(`${label}: role must be challenger or reviewer`)
     }
     if (finder.kind === 'cli' && finder.surface !== 'local-cli') {
