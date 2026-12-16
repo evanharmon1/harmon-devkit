@@ -291,6 +291,8 @@ for (const [mutation, diagnostic] of [
   assert.match(result.cross_validation.errors.join(), diagnostic);
   assert.deepEqual(result.run.breadth.challenge_selected.value, ['codex-adversarial']);
   assert.deepEqual(result.exceptions.find((e) => e.code === 'finder-shortfall').selected, ['codex-adversarial']);
+  assert.throws(() => resolveStagePolicy(mixed, {registryDoc}),
+    (e) => e.constructor === PolicyError && e.message === result.cross_validation.errors.join('; '));
 }
 const malformed = resolvePolicy(mixed, {acceptSchemaV3: true, finderEvidence, registryDoc: {finders: {}}});
 assert.equal(malformed.run.breadth.challenge_selected, undefined);

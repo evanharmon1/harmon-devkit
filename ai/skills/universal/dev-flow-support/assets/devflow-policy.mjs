@@ -1553,7 +1553,11 @@ export function crossValidateV3Finders(doc, registryDoc, governingInputs, reject
 // V2 budgets include the lead. V3 budgets cover only the lane's sub-agents.
 function strategyBudgetErrors(strategy, breadth, breadthName, { countLead }) {
   const { name, topology, min_agents: minAgents, synthesis, coordination } = strategy ?? {};
-  if (topology === "single-agent" || topology === "human-directed") return [];
+  if (topology === "single-agent" || topology === "human-directed") {
+    return ["coordination", "selection", "synthesis", "min_agents", "distinct_families"]
+      .filter((field) => strategy[field] !== undefined)
+      .map((field) => `[strategy.${name}].${field} is not allowed with topology ${topology}`);
+  }
   const council = topology === "independent-proposals";
   if (!council && topology !== "lead-and-workers") {
     return [`[strategy.${name}].topology must be single-agent, lead-and-workers, independent-proposals or human-directed, got ${JSON.stringify(topology) ?? "missing"}`];
@@ -1812,7 +1816,7 @@ export function crossValidate(
     // be statically proven distinct from another broker's choice, so
     // counting it here would risk silently accepting an unsatisfiable
     // pool, the opposite of what this check exists to catch.
-    if (resolved.strategy?.name === "council" && resolved.strategy.distinct_families === true && Number.isInteger(resolved.strategy.min_agents)) {
+    if (resolved.strategy?.topology === "independent-proposals" && resolved.strategy.distinct_families === true && Number.isInteger(resolved.strategy.min_agents)) {
       const requiredFamilies = resolved.strategy.min_agents;
       const configuredPool = resolved.stages.implement.pool;
       const eligibleSlugs = Array.isArray(configuredPool)
@@ -1825,7 +1829,7 @@ export function crossValidate(
       }
       if (eligibleFamilies.size < requiredFamilies) {
         errors.push(
-          `[strategy.council].distinct_families requires ${requiredFamilies} distinct eligible families in the implement-stage pool, ` +
+          `[strategy.${resolved.strategy.name}].distinct_families requires ${requiredFamilies} distinct eligible families in the implement-stage pool, ` +
             `but only ${eligibleFamilies.size} (${[...eligibleFamilies].join(", ") || "none"}) are available from fixed-family harnesses`,
         );
       }
@@ -3519,11 +3523,12 @@ export function requireStageResolution(resolution) {
   throw new PolicyIndeterminate(`schema v3 policy accepted, but the stage cannot operate under it yet — ${entries.join("; ")}`);
 }
 
-// The stage entry point: resolvePolicy that accepts v3 and stops it as
-// indeterminate. An older or mixed shape is refused with the reader's own
-// message, exactly as resolvePolicy refuses it.
+// At stage entry, hard registry errors take precedence over v3 indeterminacy.
 export function resolveStagePolicy(doc, opts = {}) {
-  return requireStageResolution(resolvePolicy(doc, { ...opts, acceptSchemaV3: true }));
+  const resolution = resolvePolicy(doc, { ...opts, acceptSchemaV3: true });
+  const errors = resolution.cross_validation?.errors;
+  if (errors?.length) throw new PolicyError(errors.join("; "));
+  return requireStageResolution(resolution);
 }
 
 // The names a label or operator selection may name in a policy, for a caller

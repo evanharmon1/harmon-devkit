@@ -1108,6 +1108,16 @@ delete rolesless.harnesses.find((h) => h.slug === "codex-cli").roles;
 assert.deepEqual(poolErrors(["codex-cli"], rolesless), []);
 console.log("  ✓ gap 6 control: a fit harness, or one with no roles field, is accepted");
 
+for (const strategy of ["council", "panel"]) {
+    const doc = structuredClone(base);
+    doc.strategy[strategy] = doc.strategy.council;
+    doc.stage.implement.pool = ["codex-cli"];
+    const errors = crossValidate(resolvePolicy(doc, { strategy }), registry, null);
+    assert.ok(errors.includes(`[strategy.${strategy}].distinct_families requires 2 distinct eligible families in the implement-stage pool, ` +
+        "but only 1 (gpt) are available from fixed-family harnesses"));
+}
+console.log("  ✓ independent proposals require distinct families under either table name");
+
 // Controls: the refusals are no wider than the gaps.
 // #733: an absent spend pointer still means no spend policy, and a pointer
 // naming a present [spend.*] table still resolves.
@@ -1414,6 +1424,24 @@ for (const [name, topology] of [["orchestrate", "lead-and-worker"], ["council", 
   assert.throws(() => resolve(edit, options), (e) => e.message.includes(diagnostic));
 }
 console.log("  ✓ v2 and v3 refuse missing and unknown strategy topologies under any name");
+for (const [name, topology, overrides, fields] of [
+  ["council", "single-agent", {}, ["selection", "synthesis", "min_agents", "distinct_families"]],
+  ["orchestrate", "single-agent", { min_agents: 20 }, ["coordination", "min_agents"]],
+  ["human-led", "human-directed", { synthesis: false }, ["synthesis"]],
+]) {
+  const edit = (d) => { d.strategy[name] = { ...v2.strategy[name], topology, ...overrides }; };
+  const options = { strategy: name, breadth: "cursory" };
+  const expected = fields.map((field) => `[strategy.${name}].${field} is not allowed with topology ${topology}`);
+  const errors = crossValidate(resolvePolicy(copy(v2, edit), options), null, null);
+  assert.deepEqual(errors.filter((e) => e.startsWith(`[strategy.${name}]`)), expected);
+  assert.throws(() => resolve(edit, options), (e) => e.message === expected.join("; "));
+}
+for (const strategy of ["oneshot", "plan", "plan-approved", "human-led"]) {
+  const errors = crossValidate(resolvePolicy(v2, { strategy }), null, null);
+  assert.ok(!errors.some((e) => e.startsWith(`[strategy.${strategy}]`)));
+  assert.equal(resolve((d) => { d.strategy[strategy] = v2.strategy[strategy]; }, { strategy }).run.strategy.value, strategy);
+}
+console.log("  ✓ v2 and v3 reject delegating fields on single-agent and human-directed strategies");
 // #2264: static warnings include unselected levels. A usable shortfall is
 // separate and depends on the caller's evidence for the governing list.
 const finderEvidence = { implementer_family: "gpt", available: {
