@@ -12,6 +12,9 @@ const keywords = new Set([
   'type',
   'const',
   'enum',
+  'if',
+  'then',
+  'else',
   'minLength',
   'maxLength',
   'pattern',
@@ -164,6 +167,16 @@ export function validateJsonSchema(instance, schema) {
       }
     }
     if (Object.hasOwn(rule, 'items')) audit(rule.items, `${where}.items`)
+    for (const key of ['if', 'then', 'else']) {
+      if (Object.hasOwn(rule, key)) audit(rule[key], `${where}.${key}`)
+    }
+    // Fetched registries only need property discriminators. Keep predicates
+    // bounded: a chain of references in both if and then can double the
+    // validation work at every level even when the schema is acyclic.
+    if (rule.if && (
+      Object.keys(rule.if).length !== 1 || !rule.if.properties ||
+      Object.values(rule.if.properties).some((test) => Object.keys(test).length !== 1 || !Object.hasOwn(test, 'const'))
+    )) throw new Error(`${where}.if: only constant property tests are supported`)
     if (
       Object.hasOwn(rule, 'additionalProperties') &&
       typeof rule.additionalProperties !== 'boolean'
@@ -178,6 +191,13 @@ export function validateJsonSchema(instance, schema) {
   const errors = []
   function validate(value, rule, where) {
     if (rule.$ref) return validate(value, resolve(rule.$ref), where)
+    if (rule.if) {
+      const before = errors.length
+      validate(value, rule.if, where)
+      const branch = errors.length === before ? rule.then : rule.else
+      errors.length = before
+      if (branch) validate(value, branch, where)
+    }
     if (Object.hasOwn(rule, 'const') && !equal(value, rule.const)) {
       errors.push(`${where}: must equal ${JSON.stringify(rule.const)}`)
     }

@@ -4,18 +4,109 @@ set -euo pipefail
 asset_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 repo="$(git -C "$asset_dir" rev-parse --show-toplevel)"
 reader="${1:-$asset_dir/devflow-policy.mjs}"
-node --input-type=module - "$reader" "$repo/ai/schemas/fixtures/devflow-finders" <<'JS'
+node --input-type=module - "$reader" "$repo/ai/schemas/fixtures/devflow-finders" "$repo" <<'JS'
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { createHash } from 'node:crypto';
-const { readBranchPolicy, resolvePolicy, validateResolvedPolicy } = await import(pathToFileURL(process.argv[2]));
+const { readBranchPolicy, resolvePolicy, validateResolvedPolicy, crossValidate, crossValidateV3Finders } =
+  await import(pathToFileURL(process.argv[2]));
 const fixture = process.argv[3];
+const root = process.argv[4];
+const { createSchemaValidator } = await import(pathToFileURL(`${root}/ai/skills/universal/dev-flow-support/assets/lib/json-schema-subset.mjs`));
+const { validateJsonSchema } = await import(pathToFileURL(`${root}/ai/skills/universal/breakdown/assets/validate-json-schema.mjs`));
+const schema = JSON.parse(readFileSync(`${root}/agent-registry.schema.json`));
+const catalog = JSON.parse(readFileSync(`${root}/agent-registry.json`));
+const bySlug = new Map(catalog.finders.map((f) => [f.slug, f]));
+const agent = {
+  slug: 'agent-a', kind: 'agent', display_name: 'Agent A', stages: ['challenge'], role: 'challenger',
+  result_schema: 'ai/schemas/result.challenger.schema.json', harness: 'codex-cli', family: 'gpt', prompt_file: 'prompts/a.md',
+};
+// The local registry validator and breakdown's independent remote reader must
+// both enforce the active branch and audit schemas in inactive branches.
+const engine = createSchemaValidator(schema);
+engine.assertSupportedSchema(schema);
+for (const validate of [(value) => engine.validate(value, schema, '$registry'), (value) => validateJsonSchema(value, schema)]) {
+  assert.deepEqual(validate(catalog), []);
+  for (const [finder, fields] of [
+    [bySlug.get('codex-adversarial'), ['invocation', 'invocation.target', 'normalizer']],
+    [agent, ['role', 'harness', 'family', 'prompt_file']],
+    [bySlug.get('codex-cloud'), ['collection', 'collection.trigger', 'collection.terminal_signals']],
+  ]) {
+    const check = (entry) => validate({...catalog, finders: [entry]});
+    assert.deepEqual(check(finder), []);
+    for (const field of ['kind', ...fields]) {
+      const invalid = structuredClone(finder);
+      const parts = field.split('.');
+      const key = parts.pop();
+      const parent = parts.reduce((obj, part) => obj[part], invalid);
+      parent[key] = null;
+      assert.ok(check(invalid).length, `${finder.kind} null ${field}`);
+      delete parent[key];
+      assert.ok(check(invalid).length, `${finder.kind} missing ${field}`);
+    }
+    assert.ok(check({...finder, kind: 'other'}).length);
+  }
+}
+const unsafeSchema = structuredClone(schema);
+unsafeSchema.$defs.agentFinder.unsupported = true;
+assert.throws(() => validateJsonSchema(catalog, unsafeSchema), /unsupported schema keyword/);
+assert.throws(() => validateJsonSchema({}, {if: {type: 'object'}, then: {}}), /only constant property tests/);
+console.log('devflow-finders: both registry readers enforce the three finder shapes');
 const doc = readBranchPolicy(`${fixture}/policy.toml`);
 const override = JSON.parse(readFileSync(`${fixture}/operator.json`, 'utf8'));
 const repo = resolvePolicy(doc);
+const targets = new Set(Object.values(repo.gates));
+assert.deepEqual(crossValidate(repo, catalog, targets), []);
+// Exercise each migrated command and collection profile in both list positions.
+const migrated = [];
+for (const tool of ['codex', 'coderabbit', 'copilot']) {
+  for (const [suffix, stage] of [['adversarial', 'challenge'], ['verification', 'review']]) {
+    const finder = bySlug.get(`${tool}-${suffix}`);
+    assert.equal(finder.kind, 'cli');
+    assert.equal(finder.invocation.target, `${stage}:${tool}`);
+    assert.equal(finder.normalizer, 'role-agent');
+    assert.equal(finder.raw_shape, 'labelled-text');
+    migrated.push([finder, stage]);
+  }
+}
+const reviewRequest = (login) => `@${login} review`;
+for (const [slug, actor, trigger, verdict] of [
+  ['codex-cloud', '199175422', reviewRequest('codex'), 'clean-sentence'],
+  ['claude', '295644852', reviewRequest('claude'), 'clean-sentence'],
+  ['greptile', '165735046', '@greptileai', 'inline-comment-count'],
+  ['coderabbit-cloud', '136622811', '@coderabbitai full review', 'actionable-count'],
+  ['copilot-cloud', '175728472', 'copilot-pull-request-reviewer[bot]', 'inline-comment-count'],
+  ['gemini', '176961590', '/gemini review', 'inline-comment-count'],
+]) {
+  const finder = bySlug.get(slug);
+  assert.equal(finder.kind, 'pr');
+  assert.equal(finder.trusted_actor_id, actor);
+  assert.equal(finder.collection.trigger.body ?? finder.collection.trigger.reviewer_login, trigger);
+  assert.equal(finder.collection.terminal_signals.verdict_mode, verdict);
+  migrated.push([finder, 'integration']);
+}
+for (const [finder, stage] of [...migrated, [agent, 'challenge']]) {
+  for (const key of ['finders', 'finder_fallbacks']) {
+    const input = structuredClone(repo);
+    const registry = {...catalog, finders: [...catalog.finders, agent]};
+    input.stages[stage][key] = [finder.slug];
+    const prompts = new Set();
+    assert.deepEqual(crossValidate(input, registry, targets, {governingInputs: prompts}), []);
+    assert.deepEqual([...prompts], finder === agent ? [agent.prompt_file] : []);
+    const wrong = stage === 'integration' ? 'challenge' : 'integration';
+    // Make the old stages restriction permissive to isolate the kind check.
+    const bad = {...finder, slug: 'bad', stages: [wrong]};
+    registry.finders.push(bad);
+    input.stages[wrong][key] = [bad.slug];
+    assert.match(crossValidate(input, registry, targets).join(), /whose kind .*cannot run here/);
+    const v3Stage = wrong === 'integration' ? 'lane_pr' : wrong;
+    assert.match(crossValidateV3Finders({stage: {[v3Stage]: {[key]: [bad.slug]}}}, registry).join(), /whose kind .*cannot run here/);
+  }
+}
+console.log('devflow-finders: all 12 legacy profiles and agent primary/fallback kind restrictions passed');
 const entries = repo.stages.integration.finder;
 assert.deepEqual(repo.stages.integration.finders, ['codex-cloud', 'claude', 'greptile', 'coderabbit-cloud', 'gemini']);
 assert.equal(entries[0].gates, true);
@@ -188,6 +279,53 @@ console.log('devflow-finders: v3 family preference, availability, shortfalls and
 // Exercise the actual CLI, including the trust boundary to an older closure.
 const scratch = mkdtempSync(`${tmpdir()}/devflow-finders.`);
 try {
+  const run = (status, policyPath, ...extra) => {
+    const result = spawnSync(process.execPath, [process.argv[2], 'resolve', '--policy', policyPath,
+      '--registry', `${scratch}/candidate.json`, '--task-targets', `${fixture}/../devflow-conformance/task-targets.json`,
+      '--json', ...extra], {encoding: 'utf8'});
+    assert.equal(result.status, status, result.stderr || result.stdout);
+    return JSON.parse(result.stdout);
+  };
+  const writeCatalog = (file, finder) => writeFileSync(`${scratch}/${file}.json`,
+    JSON.stringify({...catalog, finders: [...catalog.finders, finder]}));
+  writeCatalog('base', agent);
+  writeCatalog('candidate', {...agent, prompt_file: 'branch.md'});
+  const v2Path = `${fixture}/policy.toml`;
+  const baseArgs = (file) => ['--merge-base-policy', file, '--merge-base-registry', `${scratch}/base.json`];
+  const addedAgent = run(0, v2Path, ...baseArgs(v2Path), '--add-finder', 'challenge:agent-a');
+  assert.deepEqual(addedAgent.governing_inputs, [agent.prompt_file]);
+  for (const spec of ['review:agent-a', 'integration:agent-a', 'challenge:codex-cloud', 'integration:codex-verification']) {
+    assert.match(run(1, v2Path, '--add-finder', spec).cross_validation.errors.join(), /whose kind .*cannot run here/);
+  }
+  const v3Path = `${scratch}/v3.toml`;
+  const v3Text = readFileSync(`${fixture}/../devflow-conformance/v3/base.toml`, 'utf8')
+    .replace(/finders = \["codex-adversarial".*/, 'finders = ["agent-a"]')
+    .replace(/finders = \["codex-verification".*/, 'finders = ["codex-verification"]');
+  const evidencePath = `${scratch}/available.json`;
+  writeFileSync(evidencePath, JSON.stringify({implementer_family: 'gpt',
+    available: {'agent-a': 'gpt', 'codex-verification': 'gpt', 'codex-cloud': 'gpt'}}));
+  const v3Args = ['--finder-evidence', evidencePath];
+  writeFileSync(v3Path, v3Text);
+  const trusted = run(3, v3Path, ...v3Args, ...baseArgs(v3Path));
+  assert.deepEqual(trusted.governing_inputs, [agent.prompt_file]);
+  assert.deepEqual(trusted.run.breadth.challenge_selected.value, ['agent-a']);
+  assert.equal(run(3, v3Path, ...v3Args, '--merge-base-policy', v3Path).governing_inputs, undefined);
+  for (const text of [
+    v3Text.replace('["agent-a"]', '["codex-cloud"]'),
+    v3Text.replace('["agent-a"]', '["agent-a"]\nfinder_fallbacks = ["codex-cloud"]'),
+    v3Text.replace('[stage.lane_pr]', '[stage.lane_pr]\nfinder = [{ id = "agent-a" }]'),
+  ]) {
+    writeFileSync(v3Path, text);
+    assert.match(run(1, v3Path, ...v3Args).cross_validation.errors.join(), /whose kind .*cannot run here/);
+  }
+  writeFileSync(v3Path, v3Text);
+  for (const prompt_file of [undefined, '', '../prompt.md', '/tmp/a.md', 'C:\\prompt.md']) {
+    writeCatalog('candidate', {...agent, prompt_file});
+    const invalid = run(1, v3Path, ...v3Args);
+    assert.match(invalid.cross_validation.errors.join(), /repository-relative prompt_file/);
+    assert.equal(invalid.governing_inputs, undefined);
+  }
+  console.log('devflow-finders: positive availability cannot override kind, and governing prompts come from the trusted registry');
   const registry = JSON.parse(readFileSync(`${fixture}/../devflow-conformance/agent-registry.json`, 'utf8'));
   for (const id of ['claude', 'greptile', 'coderabbit-cloud', 'gemini']) registry.finders.push({slug: id, surface: 'pr-cloud', stages: ['integration']});
   writeFileSync(`${scratch}/registry.json`, JSON.stringify(registry));

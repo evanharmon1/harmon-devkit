@@ -57,9 +57,9 @@
 //        parent that is missing, dangling or not a directory, exits 2.
 //     3  resolved, but cross-validation was indeterminate, or the issue's
 //        derived Tier could not be computed where it decides the implementer.
-//        A governing schema v3 policy always exits 3 (harmon-devkit#2261):
+//        A valid schema v3 policy still exits 3 (harmon-devkit#2261):
 //        its output is the `orchestration` and `run` scopes, every value a
-//        { value, source } pair, and v3 registry cross-validation, tier
+//        { value, source } pair, and full registry cross-validation, tier
 //        offsets and gates are not resolved yet (see resolveV3).
 //        Its rigor follows the issue's Risk as of the orchestration's start
 //        (harmon-devkit#2262), reported under `run.risk` and `exceptions`.
@@ -1471,11 +1471,66 @@ export function registryShapeErrors(registryDoc) {
   return errors;
 }
 
+// Kind constrains the stage even when a registry's stages list is too broad.
+// Keep the surface check for older, kind-less registry snapshots. Availability
+// evidence chooses among candidates and cannot grant a new stage capability.
+function checkFinder(stage, slug, finder, errors, governingInputs, added = false) {
+  const action = added ? "per-run selection adds" : "finders/finder_fallbacks includes";
+  const label = `[stage.${stage}] ${action} "${slug}"`;
+  if (!finder) {
+    errors.push(`[stage.${stage}] ${added ? action : "references"} unknown finder "${slug}"`);
+    return;
+  }
+  if (PRE_PR_STAGES.has(stage) && finder.surface === "pr-cloud") {
+    errors.push(`${label}, whose surface is pr-cloud, on a pre-PR stage`);
+  }
+  // lane_pr is the v3 name for the registry's integration stage.
+  const slot = stage === "lane_pr" ? "integration" : stage;
+  if (finder.kind !== undefined) {
+    const compatible = finder.kind === "pr" ? slot === "integration"
+      : ["cli", "agent"].includes(finder.kind) && CONFIDENCE_STAGES.includes(slot) && finder.role === STAGE_ROLES[slot];
+    if (!compatible) errors.push(`${label}, whose kind "${finder.kind}" and role "${finder.role}" cannot run here`);
+  }
+  if (Array.isArray(finder.stages) && !finder.stages.includes(slot)) {
+    errors.push(`${label}, whose registry entry permits only stage(s) ${finder.stages.join(", ")}`);
+  }
+  if (finder.kind === "agent") {
+    const prompt = finder.prompt_file;
+    if (typeof prompt !== "string" || !prompt.trim() || /[\\:\x00-\x1f]/.test(prompt) ||
+        prompt.split("/").some((part) => !part || part === "." || part === "..")) {
+      errors.push(`${label} without a repository-relative prompt_file`);
+    } else {
+      governingInputs?.add(prompt);
+    }
+  }
+}
+
+// v3 keeps the authored lists separate from its selected breadth. Check every
+// primary and fallback, including lane PR entries, without changing selection.
+export function crossValidateV3Finders(doc, registryDoc, governingInputs) {
+  const errors = registryShapeErrors(registryDoc);
+  if (errors.length) return errors;
+  const bySlug = new Map((registryDoc.finders ?? []).map((f) => [f.slug, f]));
+  for (const [stage, table] of Object.entries(doc.stage ?? {})) {
+    const slugs = new Set();
+    for (const key of ["finders", "finder_fallbacks", "finder"]) {
+      if (table?.[key] === undefined) continue;
+      if (!Array.isArray(table[key])) {
+        errors.push(`[stage.${stage}].${key} must be an array`);
+        continue;
+      }
+      for (const entry of table[key]) slugs.add(key === "finder" ? entry?.id : entry);
+    }
+    for (const slug of slugs) checkFinder(stage, slug, bySlug.get(slug), errors, governingInputs);
+  }
+  return errors;
+}
+
 export function crossValidate(
   resolved,
   registryDoc,
   taskTargets,
-  { registryRequired = true, registrySupplied = registryDoc !== null && registryDoc !== undefined } = {},
+  { registryRequired = true, registrySupplied = registryDoc !== null && registryDoc !== undefined, governingInputs } = {},
 ) {
   const errors = [];
 
@@ -1711,28 +1766,8 @@ export function crossValidate(
     }
 
     for (const [stage, s] of Object.entries(resolved.stages)) {
-      const allFinders = [...s.finders, ...s.finder_fallbacks];
-      for (const slug of allFinders) {
-        const finder = finderBySlug.get(slug);
-        if (!finder) {
-          errors.push(`[stage.${stage}] references unknown finder "${slug}"`);
-          continue;
-        }
-        if (PRE_PR_STAGES.has(stage) && finder.surface === "pr-cloud") {
-          errors.push(
-            `[stage.${stage}] finders/finder_fallbacks includes "${slug}", whose surface is pr-cloud, on a pre-PR stage`,
-          );
-        }
-        // A finder's own registry entry may restrict which stages it may
-        // serve (agent-registry.json #635/PR #713's finder.stages) — review
-        // round 2, confirmed: existence and the pr-cloud check alone let a
-        // finder configured for a DIFFERENT stage (e.g. challenge-only) be
-        // dispatched here anyway. Absent (registries predating this field)
-        // means unrestricted, matching every other additive field in this
-        // family.
-        if (Array.isArray(finder.stages) && !finder.stages.includes(stage)) {
-          errors.push(`[stage.${stage}] finders/finder_fallbacks includes "${slug}", whose registry entry permits only stage(s) ${finder.stages.join(", ")}`);
-        }
+      for (const slug of [...s.finders, ...s.finder_fallbacks]) {
+        checkFinder(stage, slug, finderBySlug.get(slug), errors, governingInputs);
       }
       if (s.pool) {
         // An empty pool is reported above, independent of the registry.
@@ -1908,7 +1943,7 @@ export const RISK_UNSET = "none";
 // (#2266) and the batch PR resolve the two thresholds it is compared with.
 const RISK_SAFEGUARDS = Object.freeze(["rigor", "alone_at_risk", "recommend_ultrareview_at_risk"]);
 const V3_INDETERMINATE =
-  "indeterminate: schema v3 is resolved for its orchestration and run scopes only — registry cross-validation, " +
+  "indeterminate: schema v3 is resolved for its orchestration and run scopes only — full registry cross-validation, " +
   "tier offsets and gate semantics are not resolved yet (harmon-devkit#2263, #2265)";
 
 export function isV3Policy(doc) {
@@ -3850,15 +3885,12 @@ export function applyFinderSelection(resolved, addRequests, selectRequests) {
   return { disclosures };
 }
 
-// Registry checks for finders a per-run selection ADDED. Mirrors the same
-// three rules crossValidate uses for a configured finder: it must exist, it
-// must not be pr-cloud on a pre-PR stage, and its own registry entry must
-// permit the stage it was added to.
+// The same registry checks apply to per-run additions.
 export function validateSelectedFinders(
   resolved,
   registryDoc,
   disclosures,
-  { registrySupplied = registryDoc !== null && registryDoc !== undefined } = {},
+  { registrySupplied = registryDoc !== null && registryDoc !== undefined, governingInputs } = {},
 ) {
   const errors = [];
   if (!registrySupplied || registryShapeErrors(registryDoc).length > 0) {
@@ -3873,21 +3905,7 @@ export function validateSelectedFinders(
   for (const disclosure of disclosures) {
     const added = disclosure.effective.filter((slug) => !disclosure.configured.includes(slug));
     for (const slug of added) {
-      const finder = finderBySlug.get(slug);
-      if (!finder) {
-        errors.push(`[stage.${disclosure.stage}] per-run selection adds unknown finder "${slug}"`);
-        continue;
-      }
-      if (PRE_PR_STAGES.has(disclosure.stage) && finder.surface === "pr-cloud") {
-        errors.push(
-          `[stage.${disclosure.stage}] per-run selection adds "${slug}", whose surface is pr-cloud, on a pre-PR stage`,
-        );
-      }
-      if (Array.isArray(finder.stages) && !finder.stages.includes(disclosure.stage)) {
-        errors.push(
-          `[stage.${disclosure.stage}] per-run selection adds "${slug}", whose registry entry permits only stage(s) ${finder.stages.join(", ")}`,
-        );
-      }
+      checkFinder(disclosure.stage, slug, finderBySlug.get(slug), errors, governingInputs, true);
     }
   }
   return errors;
@@ -3993,14 +4011,12 @@ export function readBranchPolicy(policyPath) {
 
 // Report a v3 resolution (resolveV3). It always carries an indeterminate
 // entry, so it exits 3 until registry validation, tier offsets and gates land.
-function cliReportV3(resolved, args, { usesMergeBase, doc }) {
-  // The registry files a v2 resolution would read are read here too, so a
-  // supplied file that cannot be read exits 2 exactly as it does for v2,
-  // although v3 registry cross-validation does not exist yet.
-  const registryPaths = usesMergeBase ? [args["merge-base-registry"], doc !== null ? args.registry : undefined] : [args.registry];
-  for (const registryPath of registryPaths.filter(Boolean)) {
+function cliReportV3(resolved, args, { doc, mergeBaseDoc, registryDoc, registrySupplied }) {
+  // A supplied candidate file must still parse. Only the governing registry
+  // may contribute prompt paths or affect this run's exit.
+  if (mergeBaseDoc && doc && args.registry) {
     try {
-      JSON.parse(readFileSync(registryPath, "utf8"));
+      JSON.parse(readFileSync(args.registry, "utf8"));
     } catch (err) {
       console.error(`devflow-policy: could not read/parse --registry: ${err.message}`);
       return 2;
@@ -4016,7 +4032,12 @@ function cliReportV3(resolved, args, { usesMergeBase, doc }) {
     return 2;
   }
   const { indeterminate, ...reported } = resolved;
-  const output = { ...reported, cross_validation: { errors: [], indeterminate }, branch_cross_validation: null };
+  const governingInputs = new Set();
+  const issues = registrySupplied ? crossValidateV3Finders(mergeBaseDoc ?? doc, registryDoc, governingInputs) : [];
+  const errors = issues.filter((e) => !e.startsWith("indeterminate:"));
+  const pending = [...indeterminate, ...issues.filter((e) => e.startsWith("indeterminate:"))];
+  const output = { ...reported, cross_validation: { errors, indeterminate: pending }, branch_cross_validation: null };
+  if (governingInputs.size) output.governing_inputs = [...governingInputs];
   if (args.json) {
     console.log(JSON.stringify(output, null, 2));
   } else {
@@ -4033,9 +4054,10 @@ function cliReportV3(resolved, args, { usesMergeBase, doc }) {
       `${risk.accepted !== null ? ` accepted=${JSON.stringify(risk.accepted)}` : ""}`);
     for (const e of resolved.exceptions) console.log(`exception: [${e.code}] ${e.message}`);
     for (const w of resolved.warnings) console.log(`warning: [${w.code}] ${w.message}`);
-    for (const e of indeterminate) console.log(`cross-validation ${e}`);
+    for (const prompt of governingInputs) console.log(`governing input: ${prompt}`);
+    for (const e of [...errors, ...pending]) console.log(`cross-validation ${e}`);
   }
-  return 3;
+  return errors.length ? 1 : 3;
 }
 
 function cliResolve(args) {
@@ -4114,10 +4136,6 @@ function cliResolve(args) {
     }
     throw err;
   }
-  if (resolved.policy_schema_version === V3_POLICY_SCHEMA_VERSION) {
-    return cliReportV3(resolved, args, { usesMergeBase: mergeBaseDoc !== null || mergeBasePolicyAbsent, doc });
-  }
-
   // Runs even against a historical-decode result: its roles/stages are the
   // built-in defaults (empty families, empty finders), so cross-validation
   // honestly reports them as unresolvable rather than skipping the check.
@@ -4156,6 +4174,9 @@ function cliResolve(args) {
       return 2;
     }
   }
+  if (resolved.policy_schema_version === V3_POLICY_SCHEMA_VERSION) {
+    return cliReportV3(resolved, args, { doc, mergeBaseDoc, registryDoc, registrySupplied });
+  }
   const taskTargets = readTaskTargets(args["task-targets"], args["taskfile-dir"]);
   // Cross-validate the CONFIGURED policy first, then apply the per-run
   // selection. Confidence finders never consume [breadth].max_agent_runs
@@ -4170,7 +4191,8 @@ function cliResolve(args) {
     usesMergeBase ||
     args.registry !== undefined ||
     args["merge-base-registry"] !== undefined;
-  const crossErrors = crossValidate(resolved, registryDoc, taskTargets, { registryRequired, registrySupplied });
+  const governingInputs = new Set();
+  const crossErrors = crossValidate(resolved, registryDoc, taskTargets, { registryRequired, registrySupplied, governingInputs });
   const selectionResult = applyFinderSelection(resolved, args.addFinders ?? [], args.selectFinders ?? []);
   if (selectionResult.error) {
     console.error(`devflow-policy: ${selectionResult.error}`);
@@ -4186,7 +4208,7 @@ function cliResolve(args) {
   // Added finders are checked against the registry — existence, surface,
   // and stage affinity — because an added slug the registry does not know
   // is exactly as unrunnable as a configured one.
-  crossErrors.push(...validateSelectedFinders(resolved, registryDoc, selectionResult.disclosures ?? [], { registrySupplied }));
+  crossErrors.push(...validateSelectedFinders(resolved, registryDoc, selectionResult.disclosures ?? [], { registrySupplied, governingInputs }));
 
   // A derived Tier the governing policy cannot compute is indeterminate, not
   // an error and never a guess (applyTierInputs): it folds into exit 3.
@@ -4223,11 +4245,12 @@ function cliResolve(args) {
       return 2;
     }
     if (isV3Policy(doc)) {
-      // Advisory, like every branch entry: a v3 branch was validated by
-      // resolveV3 above, but v3 registry cross-validation does not exist yet.
+      // These are advisory only. Never collect candidate prompt paths.
+      const issues = crossValidateV3Finders(doc, branchRegistryDoc);
       branchCrossValidation = {
-        errors: [],
-        indeterminate: ["indeterminate: the branch policy is schema v3, whose registry cross-validation is not implemented yet"],
+        errors: issues.filter((e) => !e.startsWith("indeterminate:")),
+        indeterminate: ["indeterminate: the branch policy is schema v3, whose registry checks cover only finders",
+          ...issues.filter((e) => e.startsWith("indeterminate:"))],
       };
     } else {
       try {
@@ -4248,9 +4271,11 @@ function cliResolve(args) {
   const { tier_indeterminate: _tierIndeterminate, ...reported } = resolved;
   const output = { ...reported, warnings, cross_validation: { errors: hardErrors, indeterminate }, branch_cross_validation: branchCrossValidation };
 
+  if (governingInputs.size) output.governing_inputs = [...governingInputs];
   if (args.json) {
     console.log(JSON.stringify(output, null, 2));
   } else {
+    for (const prompt of governingInputs) console.log(`governing input: ${prompt}`);
     if (resolved.run) console.log(`run: ${resolved.run.name} (source: ${resolved.run.source})`);
     console.log(`rigor: ${resolved.rigor.level} (source: ${resolved.source})`);
     console.log(
