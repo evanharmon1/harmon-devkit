@@ -1382,6 +1382,31 @@ for (const [name, edit, opts, want] of answers) {
   }
   console.log(`  ✓ ${name}`);
 }
+// #2264: static warnings include unselected levels. A usable shortfall is
+// separate and depends on the caller's evidence for the governing list.
+const finderEvidence = { implementer_family: "gpt", available: {
+  "codex-adversarial": "gpt", "gemini-challenger": "gemini", "codex-verification": "gpt",
+} };
+const narrow = resolve((d) => { d.stage.challenge.finders.pop(); }, { finderEvidence });
+assert.deepEqual(narrow.warnings.map((w) => [w.code, w.stage, w.breadth, w.configured, w.requested]),
+  [["finder-list-short", "challenge", "forensic", 2, 3]]);
+assert.deepEqual(narrow.run.breadth.challenge_selected.value, ["gemini-challenger"]);
+assert.ok(!narrow.indeterminate.some((e) => e.includes("breadth") || e.includes("finder availability")));
+assert.match(narrow.indeterminate[0], /registry cross-validation, tier offsets and gate semantics/);
+const wide = checkEntries(resolve(undefined, { breadth: "forensic", finderEvidence }));
+assert.deepEqual(wide.run.breadth.max_parallel_agents, { value: 6, source: "operator" });
+assert.deepEqual(wide.run.breadth.max_agent_runs, { value: 30, source: "operator" });
+assert.match(wide.run.breadth.budget_scope.value, /sub-agents.*lane's own work.*excluding flow-dispatched passes/);
+assert.deepEqual(wide.exceptions.filter((e) => e.code === "finder-shortfall").map((e) => e.stage), ["challenge", "review"]);
+assert.equal(wide.warnings.length, 0);
+const governed = resolve((d) => { d.stage.challenge.finders = ["replacement"]; }, { mergeBaseDoc: v3, finderEvidence });
+assert.deepEqual(governed.run.breadth, narrow.run.breadth);
+for (const [key, value] of [["challenge_finders", 0], ["review_finders", 1.5], ["max_parallel_agents", -1], ["max_agent_runs", "6"]]) {
+  assert.throws(() => resolve((d) => { d.breadth.standard[key] = value; }), /must be a positive integer/);
+}
+assert.throws(() => resolve((d) => { d.breadth.on_shortfall = "skip"; }), /on_shortfall/);
+assert.throws(() => resolve((d) => { d.stage.challenge.finders = []; }), /stage.challenge.*finder unavailable/);
+console.log("  ✓ v3 warns across levels, selects from the governing policy and explains lane-only sub-agent limits");
 // A label the profile replaces is warned about, never silently dropped.
 const labelled = resolve(undefined, { profile: "fleet", rigor: "deep", rigorSource: "label" });
 assert.deepEqual([labelled.run.rigor.value, labelled.run.rigor.source], ["standard", "profile"]);
@@ -1654,6 +1679,22 @@ v3_cli "a supplied --merge-base-registry that cannot be read exits 2" 2 'could n
     --policy "$v3_base" --merge-base-policy "$v3_base" --merge-base-registry "$scratch/no-such-registry.json"
 v3_cli "per-run finder selection is refused for v3" 2 'not supported for a schema v3 policy yet' err \
     --policy "$v3_base" --add-finder review:codex-verification
+evidence="$scratch/finder-evidence.json"
+printf '%s\n' '{"implementer_family":"gpt","available":{"codex-adversarial":"gpt","gemini-challenger":"gemini","codex-verification":"gpt"}}' >"$evidence"
+v3_cli "family preference in the text report" 3 'challenge_selected=["gemini-challenger"]' out \
+    --policy "$v3_base" --finder-evidence "$evidence"
+v3_cli "a shortfall reaches the JSON exceptions report" 3 '"code": "finder-shortfall"' out \
+    --policy "$v3_base" --breadth deep --finder-evidence="$evidence" --json
+v3_cli "v2 refuses v3 finder evidence" 1 '--finder-evidence select schema v3' err \
+    --policy "$fixtures/policy.toml" --finder-evidence "$evidence"
+v3_cli "an old closure cannot ignore finder evidence" 1 'predates --finder-evidence' err \
+    --closure "$scratch/anyclosure" --policy "$v3_base" --finder-evidence="$evidence"
+v3_cli "unreadable finder evidence is a usage error" 2 'could not read/parse --finder-evidence' err \
+    --policy "$v3_base" --finder-evidence "$scratch/missing-evidence"
+sed -e 's/^on_shortfall = "disclose"/on_shortfall = "refuse"/' -e 's/^review_finders  *= 3$/review_finders = 4/' \
+    "$v3_base" >"$scratch/refuse-short.toml"
+v3_cli "a configured shortfall under refuse fails even without finder evidence" 1 '[stage.review] finder shortfall: 3 configured of 4 requested' err \
+    --policy "$scratch/refuse-short.toml" --breadth forensic
 # harmon-devkit#2262: the rigor inputs on the CLI.
 v3_cli "the text report lists an ignored Risk decrease" 3 'exception: [risk-decrease-ignored] Risk was critical when the orchestration started (set by octocat)' out \
     --policy "$v3_base" --risk low --risk-at-start critical --risk-at-start-actor octocat --risk-at-start-trusted

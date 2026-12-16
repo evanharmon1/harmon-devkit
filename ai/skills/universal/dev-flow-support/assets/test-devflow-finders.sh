@@ -131,6 +131,60 @@ for (const invalid of [
   {...override, finders: [{id: 'unknown', budget: 1}]},
   {...override, finders: [{id: 'claude', budget: -1}]},
 ]) assert.throws(() => resolvePolicy(doc, {runId: 'fixture-run', finderOverrides: invalid}));
+// Schema v3 breadth (#2264). Slugs deliberately give no clue to family.
+const v3 = readBranchPolicy(`${fixture}/../devflow-conformance/v3/base.toml`);
+const available = {outside: 'extra', a: 'gpt', b: 'gemini', c: 'gemini', d: 'claude', e: 'gpt', r: 'claude'};
+const evidence = {implementer_family: 'gpt', available};
+const policy = structuredClone(v3);
+policy.stage.challenge.finders = ['missing', 'a', 'b', 'c', 'd', 'e'];
+policy.stage.review.finders = ['r'];
+const resolve = (input, finderEvidence) => resolvePolicy(input, {acceptSchemaV3: true, finderEvidence});
+for (const [count, expected] of [
+  [1, ['b']], [2, ['b', 'd']], [3, ['b', 'd', 'a']], [5, ['b', 'd', 'a', 'c', 'e']],
+]) {
+  const input = structuredClone(policy);
+  input.breadth.standard.challenge_finders = count;
+  const result = resolve(input, evidence);
+  assert.deepEqual(result.run.breadth.challenge_selected, {value: expected, source: 'derived'});
+  assert.deepEqual(result.run.breadth.review_selected.value, ['r']);
+  assert.ok(!result.exceptions.some((e) => e.code === 'finder-shortfall'));
+}
+for (const mode of [undefined, 'disclose', 'refuse']) {
+  const input = structuredClone(policy);
+  if (mode === undefined) delete input.breadth.on_shortfall;
+  else input.breadth.on_shortfall = mode;
+  input.breadth.standard.review_finders = 2;
+  if (mode === 'refuse') {
+    assert.throws(() => resolve(input, evidence), /stage.review.*finder shortfall/);
+  } else {
+    const result = resolve(input, evidence);
+    assert.equal(result.run.breadth.on_shortfall.value, 'disclose');
+    assert.deepEqual(result.run.breadth.review_selected.value, ['r']);
+    const short = result.exceptions.filter((e) => e.code === 'finder-shortfall');
+    assert.equal(short.length, 1);
+    assert.deepEqual([short[0].stage, short[0].requested, short[0].selected], ['review', 2, ['r']]);
+  }
+  const noReview = {...evidence, available: {a: 'gpt'}};
+  assert.throws(() => resolve(input, noReview), /stage.review.*finder unavailable/);
+  const partial = structuredClone(input);
+  partial.breadth.standard.challenge_finders = 2;
+  assert.throws(() => resolve(partial, noReview), /stage.review.*finder unavailable/);
+  assert.throws(() => resolve(input, {...evidence, available: {}}), /stage.challenge.*finder unavailable/);
+  input.rounds.standard.review = 0;
+  const disabledStage = resolve(input, noReview);
+  assert.equal(disabledStage.run.breadth.review_selected, undefined);
+  assert.deepEqual(disabledStage.run.breadth.challenge_selected.value, ['a']);
+}
+const unknown = resolve(policy);
+assert.equal(unknown.run.breadth.challenge_selected, undefined);
+assert.equal(unknown.indeterminate.filter((e) => e.includes('finder availability unknown')).length, 2);
+for (const bad of [null, {}, {...evidence, available: []}, {...evidence, available: {b: true}}, {...evidence, implementer_family: ''}]) {
+  assert.throws(() => resolve(policy, bad), /finderEvidence/);
+}
+const repeated = structuredClone(policy);
+repeated.stage.review.finders = ['r', 'r'];
+assert.throws(() => resolve(repeated, evidence), /distinct nonempty finder names/);
+console.log('devflow-finders: v3 family preference, availability, shortfalls and disabled stages passed');
 // Exercise the actual CLI, including the trust boundary to an older closure.
 const scratch = mkdtempSync(`${tmpdir()}/devflow-finders.`);
 try {
