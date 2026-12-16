@@ -684,6 +684,8 @@
     {
       "slug": "codex-adversarial",
       "display_name": "Codex Adversarial Review",
+      "kind": "cli",
+      "normalizer": "role-agent",
       "surface": "local-cli",
       "role": "challenger",
       "stages": ["challenge"],
@@ -706,6 +708,8 @@
     {
       "slug": "codex-verification",
       "display_name": "Codex Verification Review",
+      "kind": "cli",
+      "normalizer": "role-agent",
       "surface": "local-cli",
       "role": "reviewer",
       "stages": ["review"],
@@ -728,6 +732,7 @@
     {
       "slug": "codex-cloud",
       "display_name": "Codex Cloud Review",
+      "kind": "pr",
       "surface": "pr-cloud",
       "role": null,
       "stages": ["integration"],
@@ -772,6 +777,7 @@
     {
       "slug": "claude",
       "display_name": "Claude Review",
+      "kind": "pr",
       "surface": "pr-cloud",
       "role": null,
       "stages": ["integration"],
@@ -816,6 +822,7 @@
     {
       "slug": "greptile",
       "display_name": "Greptile Review",
+      "kind": "pr",
       "surface": "pr-cloud",
       "role": null,
       "stages": ["integration"],
@@ -855,6 +862,8 @@
     {
       "slug": "coderabbit-adversarial",
       "display_name": "CodeRabbit Adversarial Review",
+      "kind": "cli",
+      "normalizer": "role-agent",
       "surface": "local-cli",
       "role": "challenger",
       "stages": ["challenge"],
@@ -876,6 +885,8 @@
     {
       "slug": "coderabbit-verification",
       "display_name": "CodeRabbit Verification Review",
+      "kind": "cli",
+      "normalizer": "role-agent",
       "surface": "local-cli",
       "role": "reviewer",
       "stages": ["review"],
@@ -897,6 +908,7 @@
     {
       "slug": "coderabbit-cloud",
       "display_name": "CodeRabbit Cloud Review",
+      "kind": "pr",
       "surface": "pr-cloud",
       "role": null,
       "stages": ["integration"],
@@ -940,6 +952,8 @@
     {
       "slug": "copilot-adversarial",
       "display_name": "Copilot Adversarial Review",
+      "kind": "cli",
+      "normalizer": "role-agent",
       "surface": "local-cli",
       "role": "challenger",
       "stages": ["challenge"],
@@ -962,6 +976,8 @@
     {
       "slug": "copilot-verification",
       "display_name": "Copilot Verification Review",
+      "kind": "cli",
+      "normalizer": "role-agent",
       "surface": "local-cli",
       "role": "reviewer",
       "stages": ["review"],
@@ -984,6 +1000,7 @@
     {
       "slug": "copilot-cloud",
       "display_name": "Copilot Code Review",
+      "kind": "pr",
       "surface": "pr-cloud",
       "role": null,
       "stages": ["integration"],
@@ -1023,6 +1040,7 @@
     {
       "slug": "gemini",
       "display_name": "Gemini Code Assist Review",
+      "kind": "pr",
       "surface": "pr-cloud",
       "role": null,
       "stages": ["integration"],

@@ -339,38 +339,50 @@ if (errors.length === 0) {
   // ── finders[] (docs/glossary.md 'finder', #635) ──────────────────────────
   const PRE_PR_STAGES = new Set(['challenge', 'review'])
   const ROLE_STAGE_AFFINITY = { challenger: 'challenge', reviewer: 'review', integrator: 'integration' }
+  // Keep the schema readable by pinned Breakdown validators. It checks the
+  // shape of each field (including taskfile-target), while kind selects which
+  // fields must be present and non-null.
+  const REQUIRED_FINDER_FIELDS = {
+    agent: ['harness', 'family', 'prompt_file', 'role'],
+    cli: ['normalizer', 'invocation', 'raw_shape', 'severity_map', 'role'],
+    pr: ['collection', 'trusted_actor_id', 'trusted_actor_login', 'raw_shape', 'severity_map']
+  }
 
   for (const slug of duplicateSlugs(registry.finders)) {
     semanticError(`duplicate finder slug: ${slug}`)
   }
   for (const finder of registry.finders) {
+    const label = `finder ${finder.slug} (kind ${finder.kind})`
+    for (const field of REQUIRED_FINDER_FIELDS[finder.kind]) {
+      if (finder[field] == null) semanticError(`${label}: missing ${field}`)
+    }
+    if ((finder.kind === 'agent' || finder.kind === 'cli') && finder.role === 'integrator') {
+      semanticError(`${label}: role must be challenger or reviewer`)
+    }
+    if (finder.kind === 'cli' && finder.surface !== 'local-cli') {
+      semanticError(`${label}: surface must be local-cli`)
+    }
+    if (finder.kind === 'pr' && finder.surface !== 'pr-cloud') {
+      semanticError(`${label}: surface must be pr-cloud`)
+    }
     if (finder.surface === 'pr-cloud') {
       if (finder.stages.some((stage) => PRE_PR_STAGES.has(stage))) {
         semanticError(
           `finder ${finder.slug} has surface pr-cloud but is configured for a pre-PR stage (${finder.stages.filter((s) => PRE_PR_STAGES.has(s)).join(', ')}) — a PR-only finder cannot serve a stage that runs before a PR exists`
         )
       }
-      if (finder.invocation !== null) {
+      if (finder.invocation != null) {
         semanticError(`finder ${finder.slug} has surface pr-cloud but declares an invocation — pr-cloud finders are collected, never invoked`)
       }
-      if (finder.collection === null) {
-        semanticError(`finder ${finder.slug} has surface pr-cloud but no collection protocol`)
-      }
-      if (finder.trusted_actor_id === null) {
-        semanticError(`finder ${finder.slug} has surface pr-cloud but no trusted_actor_id — a collected finder needs an immutable actor identity`)
-      }
     } else if (finder.surface === 'local-cli') {
-      if (finder.collection !== null) {
+      if (finder.collection != null) {
         semanticError(`finder ${finder.slug} has surface local-cli but declares a collection protocol — local-cli finders are invoked, never collected`)
       }
-      if (finder.invocation === null) {
-        semanticError(`finder ${finder.slug} has surface local-cli but no invocation`)
-      }
-      if (finder.trusted_actor_id !== null) {
+      if (finder.trusted_actor_id != null) {
         semanticError(`finder ${finder.slug} has surface local-cli but declares trusted_actor_id — a local-cli finder's output is the direct return of a locally-run harness, not a scraped remote identity`)
       }
     }
-    if ((finder.trusted_actor_id === null) !== (finder.trusted_actor_login === null)) {
+    if ((finder.trusted_actor_id == null) !== (finder.trusted_actor_login == null)) {
       semanticError(`finder ${finder.slug} must set trusted_actor_id and trusted_actor_login together (both null or both present)`)
     }
     // A pre-PR confidence stage (challenge/review) has no "collected,
