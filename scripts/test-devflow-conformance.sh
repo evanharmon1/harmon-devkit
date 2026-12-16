@@ -1406,6 +1406,14 @@ for (const [name, topology, min_agents, parallel, synthesis, v2Needs, v3Needs] o
   else assert.equal(resolve(edit, options).run.strategy.value, name);
 }
 console.log("  ✓ renamed strategies retain their topology costs and only v3 excludes the lead");
+for (const [name, topology] of [["orchestrate", "lead-and-worker"], ["council", undefined], ["team", "workers"]]) {
+  const edit = (d) => { d.strategy[name] = { min_agents: 20, ...(topology !== undefined && { topology }) }; };
+  const options = { strategy: name, breadth: "cursory" };
+  const diagnostic = `[strategy.${name}].topology`;
+  assert.ok(crossValidate(resolvePolicy(copy(v2, edit), options), null, null).some((e) => e.includes(diagnostic)));
+  assert.throws(() => resolve(edit, options), (e) => e.message.includes(diagnostic));
+}
+console.log("  ✓ v2 and v3 refuse missing and unknown strategy topologies under any name");
 // #2264: static warnings include unselected levels. A usable shortfall is
 // separate and depends on the caller's evidence for the governing list.
 const finderEvidence = { implementer_family: "gpt", available: {
@@ -1427,6 +1435,7 @@ const governed = resolve((d) => { d.stage.challenge.finders = ["replacement"]; }
 assert.deepEqual(governed.run.breadth, narrow.run.breadth);
 assert.deepEqual(governed.warnings, []);
 assert.deepEqual(governed.branch_cross_validation.warnings.map((w) => w.breadth).sort(), ["deep", "forensic", "thorough"]);
+assert.ok(governed.branch_cross_validation.indeterminate.some((e) => e.includes("candidate finder references were not checked")));
 for (const [key, value] of [["challenge_finders", 0], ["review_finders", 1.5], ["max_parallel_agents", -1], ["max_agent_runs", "6"]]) {
   assert.throws(() => resolve((d) => { d.breadth.standard[key] = value; }), /must be a positive integer/);
 }

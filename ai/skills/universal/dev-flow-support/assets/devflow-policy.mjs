@@ -1552,9 +1552,12 @@ export function crossValidateV3Finders(doc, registryDoc, governingInputs, reject
 // The topology defines the work even when a policy renames the strategy.
 // V2 budgets include the lead. V3 budgets cover only the lane's sub-agents.
 function strategyBudgetErrors(strategy, breadth, breadthName, { countLead }) {
-  const council = strategy?.topology === "independent-proposals";
-  if (!council && strategy?.topology !== "lead-and-workers") return [];
-  const { name, min_agents: minAgents, synthesis, coordination } = strategy;
+  const { name, topology, min_agents: minAgents, synthesis, coordination } = strategy ?? {};
+  if (topology === "single-agent" || topology === "human-directed") return [];
+  const council = topology === "independent-proposals";
+  if (!council && topology !== "lead-and-workers") {
+    return [`[strategy.${name}].topology must be single-agent, lead-and-workers, independent-proposals or human-directed, got ${JSON.stringify(topology) ?? "missing"}`];
+  }
   const errors = [];
   if (coordination !== undefined && coordination !== "parallel-when-independent") {
     errors.push(`[strategy.${name}].coordination must be "parallel-when-independent" or absent, got ${JSON.stringify(coordination)}`);
@@ -2021,7 +2024,11 @@ function selectV3Finders(list, count, { implementer_family: implementer, availab
   return [...distinct, ...own.slice(0, 1), ...repeated, ...own.slice(1)].slice(0, count);
 }
 
-function resolveV3Breadth(doc, pick, table, rounds, evidence, { warnings, exceptions, indeterminate, rejected, validation }) {
+// Only these internal reporting paths collect errors that ordinary library
+// callers must receive as PolicyError. Candidate diagnostics never govern.
+const V3_REPORT = Symbol("v3-report");
+
+function resolveV3Breadth(doc, pick, table, rounds, evidence, { warnings, exceptions, indeterminate, rejected, validation, report }) {
   const keys = ["challenge_finders", "review_finders", "max_parallel_agents", "max_agent_runs"];
   const mode = Object.hasOwn(doc.breadth, "on_shortfall") ? doc.breadth.on_shortfall : "disclose";
   if (!["disclose", "refuse"].includes(mode)) throw new PolicyError('[breadth].on_shortfall must be "disclose" or "refuse"');
@@ -2070,12 +2077,11 @@ function resolveV3Breadth(doc, pick, table, rounds, evidence, { warnings, except
     if (rounds[stage] === 0) continue;
     const requested = table[`${stage}_finders`];
     const configured = lists[stage].length;
-    if ((evidence === undefined || validation.indeterminate.length) && configured > 0) {
+    if (evidence === undefined && configured > 0) {
       if (mode === "refuse" && configured < requested) {
         errors.push(`[stage.${stage}] finder shortfall: ${configured} configured of ${requested} requested`);
       } else {
-        const reason = evidence === undefined ? "without finder evidence" : "with a malformed registry";
-        indeterminate.push(`indeterminate: [stage.${stage}] finder availability unknown ${reason}`);
+        indeterminate.push(`indeterminate: [stage.${stage}] finder availability unknown without finder evidence`);
       }
       continue;
     }
@@ -2086,16 +2092,22 @@ function resolveV3Breadth(doc, pick, table, rounds, evidence, { warnings, except
       errors.push(`[stage.${stage}] finder unavailable: no usable finder for a positive cap`);
       continue;
     }
-    breadth[`${stage}_selected`] = v3Entry(selected, "derived");
-    if (selected.length < requested) {
-      const message = `[stage.${stage}] finder shortfall: ${selected.length} usable of ${requested} requested`;
-      if (mode === "refuse") errors.push(message);
-      else exceptions.push({ code: "finder-shortfall", stage, requested, selected, message });
+    // With a malformed registry no IDs have been rejected yet. The evidence
+    // is an upper bound: it can prove a shortage but cannot prove eligibility.
+    const shortfall = selected.length < requested
+      ? `[stage.${stage}] finder shortfall: ${selected.length} usable of ${requested} requested` : null;
+    if (!validation.indeterminate.length) breadth[`${stage}_selected`] = v3Entry(selected, "derived");
+    if (shortfall && mode === "refuse") {
+      errors.push(shortfall);
+    } else if (validation.indeterminate.length) {
+      indeterminate.push(`indeterminate: [stage.${stage}] finder availability unknown with a malformed registry`);
+    } else if (shortfall) {
+      exceptions.push({ code: "finder-shortfall", stage, requested, selected, message: shortfall });
     }
   }
   // Preserve structured registry diagnostics on invalid configurations,
   // even when excluding a rejected primary leaves no usable finder.
-  if (errors.length && (evidence === undefined || !validation.errors.length)) throw new PolicyError(errors.join("; "));
+  if (errors.length && (report !== "cli" || evidence === undefined || !validation.errors.length)) throw new PolicyError(errors.join("; "));
   validation.errors.push(...errors);
   return breadth;
 }
@@ -2509,9 +2521,10 @@ export function resolveV3(doc, opts = {}) {
     indeterminate: issues.filter((e) => e.startsWith("indeterminate:")),
   };
   const breadth = resolveV3Breadth(doc, breadthPick, breadthTable, roundsTable, opts.finderEvidence,
-    { warnings, exceptions, indeterminate, rejected, validation });
+    { warnings, exceptions, indeterminate, rejected, validation, report: opts[V3_REPORT] });
   const budgetErrors = strategyBudgetErrors(strategyTable, breadthTable, breadthPick.value, { countLead: false });
-  if (budgetErrors.length) throw new PolicyError(budgetErrors.join("; "));
+  if (opts[V3_REPORT] === "candidate") validation.errors.push(...budgetErrors);
+  else if (budgetErrors.length) throw new PolicyError(budgetErrors.join("; "));
   // --risk is applied above, to the rigor; the inputs that choose the
   // implementer's tier are not, until the v3 tier resolution exists.
   const tierInputs = [
@@ -3386,7 +3399,7 @@ function resolveGoverningPolicy(doc, opts) {
     // The built-in fallback governs, and it is v2-shaped.
     const candidate = validateBranchPolicy(doc, candidateOptions(doc, null, opts));
     refuseV3Options(opts);
-    return withCandidateFinders(resolveAbsentPolicy(opts), candidate);
+    return withCandidateFinders(resolveAbsentPolicy(opts), candidate, opts.registryDoc);
   }
   if (doc === null || doc === undefined) {
     if (!opts.mergeBaseDoc) {
@@ -3417,19 +3430,23 @@ function resolveGoverningPolicy(doc, opts) {
   // rule under its own shape (harmon-devkit#2261): validated by resolveV3,
   // governed by whatever the merge base is.
   const candidate = validateBranchPolicy(doc, candidateOptions(doc, opts.mergeBaseDoc, opts));
-  return withCandidateFinders(resolveMergeBase(opts), candidate);
+  return withCandidateFinders(resolveMergeBase(opts), candidate, opts.registryDoc);
 }
 
 // Candidate diagnostics are advisory. Never carry its prompt paths, machine
 // selection or other values into the governing result.
-function withCandidateFinders(governing, candidate) {
+function withCandidateFinders(governing, candidate, registryDoc) {
   if (candidate.policy_schema_version !== V3_POLICY_SCHEMA_VERSION) return governing;
   const { errors, indeterminate } = candidate.cross_validation;
   return {
     ...governing,
     branch_cross_validation: {
       errors,
-      indeterminate: ["indeterminate: the branch policy is schema v3, whose registry checks cover only finders", ...indeterminate],
+      indeterminate: [
+        "indeterminate: the branch policy is schema v3, whose registry checks cover only finders",
+        ...(registryDoc === undefined ? ["indeterminate: no candidate registry supplied — candidate finder references were not checked"] : []),
+        ...indeterminate,
+      ],
       warnings: candidate.warnings.filter((w) => w.code === "finder-list-short"),
     },
   };
@@ -3550,7 +3567,7 @@ const SELECTION_OPTIONS = [
   ...V3_ONLY_OPTIONS.map(([key]) => key),
 ];
 function candidateOptions(doc, governingDoc, opts) {
-  const unselected = { ...opts };
+  const unselected = { ...opts, [V3_REPORT]: "candidate" };
   // Machine availability applies only to the governing stage lists. A
   // proposed replacement finder need not be installed to review that change.
   delete unselected.finderEvidence;
@@ -4166,6 +4183,7 @@ function cliResolve(args) {
   let resolutionOptions;
   try {
     resolutionOptions = {
+      [V3_REPORT]: "cli",
       rigor: args.rigor,
       rigorSource: args["rigor-source"],
       strategy: args.strategy,

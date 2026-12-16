@@ -390,12 +390,11 @@ parameter keys are closed by the schema and reader.
 ## Breadth and spend
 
 The selected `[breadth.*]` envelope bounds total agent runs and parallelism.
-For a v2 policy, a strategy whose `min_agents` cannot fit is incompatible;
-consumers report the incompatibility rather than substitute another topology
-or widen the envelope. Council's distinct-family requirement is checked against
-the configured implementation pool, the implementer role's eligible families
-and tier, and the registry, all for a v2 policy; a v3 resolution checks
-neither yet (see the v3 section above).
+Both v2 and v3 check whether the strategy fits the numeric limits. V2 counts
+the lane lead, while v3 excludes the lead from both limits. V2 also checks
+council's distinct-family requirement against the configured implementation
+pool, the implementer role's eligible families and tier, and the registry.
+V3 does not yet check that requirement.
 Confidence passes spend the rounds envelope rather
 than decrementing implementation breadth, but fail-closed validation still
 requires the numeric allowance to cover each configured primary finder's one

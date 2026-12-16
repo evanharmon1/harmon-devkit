@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { createHash } from 'node:crypto';
-const { readBranchPolicy, resolvePolicy, validateResolvedPolicy, crossValidate, crossValidateV3Finders } =
+const { readBranchPolicy, resolvePolicy, resolveStagePolicy, PolicyError, validateResolvedPolicy, crossValidate, crossValidateV3Finders } =
   await import(pathToFileURL(process.argv[2]));
 const fixture = process.argv[3];
 const root = process.argv[4];
@@ -296,6 +296,23 @@ const malformed = resolvePolicy(mixed, {acceptSchemaV3: true, finderEvidence, re
 assert.equal(malformed.run.breadth.challenge_selected, undefined);
 assert.match(malformed.cross_validation.indeterminate.join(), /finders is not an array/);
 assert.throws(() => resolvePolicy(mixed, {acceptSchemaV3: true, finderEvidence: {}, registryDoc: null}), /finderEvidence/);
+// A malformed registry leaves eligibility unknown, but cannot increase the
+// number of available primaries. An unrelated invalid fallback cannot turn a
+// hard shortage into PolicyIndeterminate at stage entry either.
+const shortage = structuredClone(mixed);
+shortage.breadth.on_shortfall = 'refuse';
+shortage.stage.challenge.finder_fallbacks = ['unknown-fallback'];
+for (const registryDoc of [{finders: {}}, {...catalog, finders: [...catalog.finders, agent]}]) {
+  for (const [available, message] of [
+    [{}, /stage.challenge.*finder unavailable/],
+    [{'codex-adversarial': 'gpt', 'codex-verification': 'gpt'}, /stage.challenge.*finder shortfall: 1 usable of 2 requested/],
+  ]) {
+    const opts = {acceptSchemaV3: true, registryDoc, finderEvidence: {...finderEvidence, available}};
+    for (const read of [resolvePolicy, resolveStagePolicy]) {
+      assert.throws(() => read(shortage, opts), (e) => e.constructor === PolicyError && message.test(e.message));
+    }
+  }
+}
 console.log('devflow-finders: v3 family preference, availability, shortfalls and disabled stages passed');
 // Exercise the actual CLI, including the trust boundary to an older closure.
 const scratch = mkdtempSync(`${tmpdir()}/devflow-finders.`);
@@ -395,12 +412,20 @@ try {
   assert.deepEqual(trusted.run.breadth.challenge_selected.value, ['agent-a']);
   assert.equal(run(3, v3Path, ...v3Args, '--merge-base-policy', v3Path).governing_inputs, undefined);
   const candidatePath = `${scratch}/candidate.toml`;
+  writeFileSync(candidatePath, v3Text.replace(/min_agents\s*= 2/, 'min_agents = 99'));
+  const strategyArgs = [...v3Args, '--strategy', 'orchestrate', ...baseArgs(v3Path)];
+  const overBudget = run(3, candidatePath, ...strategyArgs);
+  assert.deepEqual(overBudget.run, run(3, v3Path, ...strategyArgs).run);
+  assert.equal(overBudget.source, 'merge-base');
+  assert.deepEqual(overBudget.cross_validation.errors, []);
+  assert.match(overBudget.branch_cross_validation.errors.join(), /min_agents=99.*max_agent_runs >= 98/);
   writeFileSync(candidatePath, v3Text.replace('["agent-a"]', '["codex-cloud"]'));
   const candidate = run(3, candidatePath, ...v3Args, ...baseArgs(v3Path));
   assert.deepEqual(candidate.run.breadth, trusted.run.breadth);
   assert.deepEqual(candidate.cross_validation.errors, []);
   assert.deepEqual(candidate.governing_inputs, [agent.prompt_file]);
   assert.match(candidate.branch_cross_validation.errors.join(), /whose kind .*cannot run here/);
+  assert.ok(!candidate.branch_cross_validation.indeterminate.some((e) => e.includes('candidate finder references were not checked')));
   assert.ok(candidate.branch_cross_validation.warnings.some((w) => w.code === 'finder-list-short' && w.stage === 'challenge'));
   const textReport = spawnSync(process.execPath, [process.argv[2], 'resolve', '--policy', candidatePath,
     '--registry', `${scratch}/candidate.json`, ...v3Args, ...baseArgs(v3Path)], {encoding: 'utf8'});
