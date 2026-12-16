@@ -5106,7 +5106,7 @@ ROWS
         minute=$((minute + 1))
     done
     cp "$ov_run" "$tmp/override-open.json"
-    override=(upward-override --actor maintainer --instruction 'one more challenge pass' --at 2026-01-01T00:06:00Z)
+    override=(upward-override --policy .devflow.toml --actor maintainer --instruction 'one more challenge pass' --at 2026-01-01T00:06:00Z)
     expect_usage 'override of a non-confidence stage' '--stage must be challenge or review' ow "${override[@]}" --stage verify --round 2
     expect_usage 'override without a round' '--round must be a positive integer' ow "${override[@]}" --stage challenge --round 0
     # Only a converged stage is overridden upward: never before its first
@@ -5136,7 +5136,27 @@ ROWS
         '{schema:2,run_id:$id,stage:"challenge",round:1,reviewed_head:$head,adjudications:[]}' >"$tmp/ov-adj.json"
     ow receipt --pass "$tmp/ov-pass.json" >/dev/null
     ow adjudicate --file "$tmp/ov-adj.json" >/dev/null
-    ow ledger --stage challenge >/dev/null
+    touch "$repo/.git/info/grafts"
+    expect_refused 'override with grafts' 'grafted history' ow "${override[@]}" --stage challenge --round 2
+    rm "$repo/.git/info/grafts"
+    # One governing invocation must see the writer's refreshed ledger and
+    # the same policy inputs as record-pass, even on an otherwise clean round.
+    cat >"$tmp/override-engine.mjs" <<'JS'
+import { existsSync, writeFileSync } from 'node:fs'
+import assert from 'node:assert/strict'
+const args = process.argv.slice(2)
+const value = (key) => args[args.indexOf(key) + 1]
+writeFileSync(import.meta.filename + '.called', '', { flag: 'wx' })
+assert.ok(args.includes('--verification-only'))
+assert.equal(value('--rigor'), 'deep')
+assert.equal(value('--merge-base-policy'), value('--policy'))
+assert.equal(value('--repo-root'), process.cwd())
+for (const key of ['--history', '--heads']) assert.ok(existsSync(value(key)))
+console.log(JSON.stringify({ stage: 'challenge', outcome: 'continue', action: 'dispatch', reason: 'governing_engine' }))
+JS
+    expect_refused 'override under a different governing engine' 'continue/governing_engine' \
+        ow "${override[@]}" --stage challenge --round 2 --exit-engine "$tmp/override-engine.mjs" \
+        --repo-root "$repo" --rigor deep --merge-base-policy .devflow.toml
     ow "${override[@]}" --stage challenge --round 2 >/dev/null || fail 'the upward override was not recorded'
     jq -e '.upward_overrides == [{stage: "challenge", round: 2, actor: "maintainer", instruction: "one more challenge pass", at: "2026-01-01T00:06:00Z"}]' "$ov_run" >/dev/null ||
         fail 'the upward override was not recorded bound to its stage and round'

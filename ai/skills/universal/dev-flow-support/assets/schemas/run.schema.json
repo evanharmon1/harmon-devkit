@@ -217,7 +217,7 @@
       }
     },
     "upward_overrides": {
-      "description": "An attributable operator may request one extra pass after a converged challenge or review round, within the resolved cap. The writer records at most one grant per stage and round. The grant blocks transitions and integration until its round is adjudicated or the operator withdraws it before a pass is receipted. Revocation preserves the original grant.",
+      "description": "An attributable operator may request one extra pass after a converged challenge or review round, within the resolved cap. The writer records at most one active grant per stage and round. The grant blocks transitions and integration until its round is adjudicated or the operator withdraws it before a pass is receipted. Revocation preserves the original grant.",
       "type": "array",
       "items": {
         "type": "object",

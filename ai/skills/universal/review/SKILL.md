@@ -715,16 +715,20 @@ that issue exists to do. A `converged` result advances by default, but an attrib
 operator may override it upward to exactly one additional pass while the
 resolved stage cap still has headroom. Before dispatch, record it with
 `run-record.mjs upward-override --stage <stage> --round <next round> --actor
-<operator> --instruction "<reason>"`, bound to the stage and its next
-unadjudicated round (§ Stage advance write). The writer verifies convergence
-from the receipted passes and adjudications for the current head under the
-recorded policy. A note in `run.json.interventions` alone cannot authorize
-another pass.
+<operator> --instruction "<reason>" --policy <file>` and the usual run and
+owner arguments. Use the same `--repo-root`, `--rigor`, `--exit-engine` and
+`--merge-base-policy <file>` or `--merge-base-policy-absent` inputs as
+`record-pass.sh` when applicable. The writer refreshes the ledger and head
+map, then requires the governing engine to confirm convergence of the prior
+round at the current head (§ Stage advance write). A note in
+`run.json.interventions` alone cannot authorize another pass.
 Before any pass for that round is receipted, an operator can withdraw a
 mistaken request with `run-record.mjs revoke-upward-override --stage <stage>
 --round <round> --actor <operator> --instruction "<reason>"` and the usual
 run and owner arguments. The writer keeps the grant and adds a dated,
-attributed `revocation`. Re-read the record and recompute the exit. Above the
+attributed `revocation`. Withdrawal blocks even a late result from a finder
+already dispatched. A new grant for the same round restores admission.
+Re-read the record and recompute the exit. Above the
 cap, require the explicit cap authorization below instead of treating an
 override as authority. Never override an exit downward or reinterpret
 the script's outcome.

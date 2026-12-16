@@ -118,7 +118,7 @@ function fixture({ edit = (toml) => toml, branchEdit, converge = [] }) {
   write('transition', '--stage', 'claim')
   for (const stage of ['implement', 'verify']) write('transition', '--stage', stage, '--exit', 'fixture done')
   const passFile = join(tmp, `pass${n}.json`), adjFile = join(tmp, `adj${n}.json`)
-  const recordRound = (stage, { p2 = false, status = 20, round = 1 } = {}) => {
+  const recordRound = (stage, { p2 = false, status = 20, round = 1, manual = false, beforeReceipt, refusal } = {}) => {
     const finder = policy.stages[stage].finders[0]
     const findings = p2 ? [{ id: `${stage}-r${round}-${finder}-1`, path: 'change.txt', line: 1, class: 'hardening', provenance: 'original', fingerprint: 'new', priority: 'P2', recommended_disposition: 'defer', evidence: 'fixture finding' }] : []
     put(passFile, { schema: 2, role: stage === 'challenge' ? 'challenger' : 'reviewer', status: 'completed', head,
@@ -126,8 +126,15 @@ function fixture({ edit = (toml) => toml, branchEdit, converge = [] }) {
       payload: { stage, round, reviewed_head: head, finder, slot: finder, findings, counts: { P0: 0, P1: 0, P2: findings.length, P3: 0 },
         ...(stage === 'challenge' ? { attack_scenarios: [{ id: 'attack-1', description: 'tried to break fixture', outcome: 'held', finding_id: null }] } : {}) } })
     put(adjFile, { schema: 2, run_id: runId, stage, round, reviewed_head: head, adjudications: findings.map((f) => ({ finding_id: f.id, reviewer_priority: 'P2', adjudicated_priority: 'P2', disposition: 'defer', reason: 'follow-up hardening', evidence: 'fixture proof', override: null })) })
+    if (manual) {
+      write('receipt', '--pass', passFile)
+      write('adjudicate', '--file', adjFile)
+      return
+    }
+    beforeReceipt?.()
     const r = spawnSync('bash', [recorder, '--repo-root', repo, '--slate', slate, '--session', 'fixture', '--run-id', runId, '--pass', passFile, '--head', head, '--policy', join(repo, '.devflow.toml'), '--adjudication', adjFile], { cwd: repo, env: { ...baseEnv, RUN_RECORD_OWNER_TOKEN: token }, encoding: 'utf8' })
     assert.equal(r.status, status, `fixture ${stage} round ${round} exit: ${r.stdout}${r.stderr}`)
+    if (refusal) assert.match(r.stderr, refusal)
   }
   for (const [i, stage] of converge.entries()) { write('transition', '--stage', stage, '--exit', 'fixture done', ...(i ? bound(converge[i - 1]) : [])); recordRound(stage) }
   const body = join(tmp, `body${n}.md`)
@@ -169,7 +176,8 @@ writeFileSync(join(f.repo, 'later.txt'), 'later\n')
 f.sh('git', ['add', '.']); f.sh('git', ['commit', '-qm', 'fix: later'])
 unchanged('head moved', () => expect(f.advance(), 4, 'judgment-needed', 'head moved past the converged round'))
 const grant = ['--stage', 'review', '--round', '2', '--actor', 'maintainer']
-unchanged('stale override', () => assert.throws(() => f.write('upward-override', ...grant, '--instruction', 'old head'), /current head/))
+const request = ['upward-override', '--policy', '.devflow.toml', ...grant, '--instruction']
+unchanged('stale override', () => assert.throws(() => f.write(...request, 'old head'), /current head/))
 f.sh('git', ['reset', '-q', '--hard', f.head])
 // The shipped engine never advances past a moved head, but a supplied
 // (merge-base) engine is not this one: an advance whose last round reviewed
@@ -356,7 +364,7 @@ console.log('PASS: Codex not required owes no cycle under a positive integration
 // pass: the chain stops while that round is unadjudicated, and the override is
 // spent once the round is adjudicated.
 const o = fixture({ converge: ['challenge', 'review'] })
-o.write('upward-override', '--stage', 'review', '--round', '2', '--actor', 'maintainer', '--instruction', 'one more review pass')
+o.write(...request, 'one more review pass')
 resetStubs()
 const overridden = readFileSync(join(o.dir, 'run.json'), 'utf8')
 const owed = o.advance()
@@ -370,19 +378,38 @@ expect(o.advance(), 0, 'progress', 'spent upward override')
 assert.equal(o.stages().at(-1), 'integration')
 console.log('PASS: an outstanding upward override stops the chain; adjudicating its round spends it')
 
-const revoked = fixture({ converge: ['challenge', 'review'] })
-revoked.write('upward-override', ...grant, '--instruction', 'one more pass')
-revoked.write('revoke-upward-override', ...grant, '--instruction', 'requested in error')
-resetStubs()
-expect(revoked.advance(), 0, 'progress', 'revoked upward override')
-assert.equal(revoked.stages().at(-1), 'integration')
-console.log('PASS: revocation allows the chain to advance without the extra round')
+const skipped = fixture({})
+skipped.write('transition', '--stage', 'review', '--exit', 'skipped challenge')
+skipped.recordRound('review', { manual: true })
+assert.throws(() => skipped.write(...request, 'premature'), /stage-skipping is legal only under a cap-0 policy/)
+assert.equal(skipped.record().upward_overrides, undefined)
+console.log('PASS: a manually adjudicated review cannot override a skipped mandatory challenge')
+
+for (const late of [false, true]) {
+  const revoked = fixture({ converge: ['challenge', 'review'] })
+  revoked.write(...request, 'one more pass')
+  const withdraw = () => revoked.write('revoke-upward-override', ...grant, '--instruction', 'requested in error')
+  if (!late) withdraw()
+  revoked.recordRound('review', { round: 2, beforeReceipt: late ? withdraw : undefined, status: 2, refusal: /override was revoked/ })
+  assert.ok(!revoked.record().receipts.some((r) => r.file?.startsWith('review-r2-')))
+  if (late) {
+    revoked.write(...request, 'corrected request')
+    const grants = revoked.record().upward_overrides
+    assert.equal(grants.length, 2)
+    assert.ok(grants[0].revocation && !grants[1].revocation)
+    revoked.recordRound('review', { round: 2 })
+  }
+  resetStubs()
+  expect(revoked.advance(), 0, 'progress', late ? 'regranted override' : 'revoked override')
+  assert.equal(revoked.stages().at(-1), 'integration')
+  console.log(`PASS: withdrawal ${late ? 'after' : 'before'} dispatch blocks receipt${late ? ' until a new grant' : ' and allows advance'}`)
+}
 
 const pending = fixture({ converge: ['challenge'] })
 pending.write('transition', '--stage', 'review', '--exit', 'fixture', ...pending.bound('challenge'))
 pending.recordRound('review', { p2: true, status: 0 })
 put(join(pending.dir, 'verdict.json'), { stage: 'review', outcome: 'converged', action: 'advance', rounds_counted: 1 })
-assert.throws(() => pending.write('upward-override', ...grant, '--instruction', 'premature'), /continue\/below_threshold/)
+assert.throws(() => pending.write(...request, 'premature'), /continue\/below_threshold/)
 assert.equal(read(join(pending.dir, 'run.json')).upward_overrides, undefined)
 console.log('PASS: a nonconverged adjudication cannot be overridden using a stale verdict')
 

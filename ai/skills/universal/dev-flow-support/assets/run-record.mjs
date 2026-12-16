@@ -20,6 +20,7 @@
 //                                     --remediation-head SHA --remediation-findings ID,ID,... [--at TS]
 //   run-record.mjs authorize-cap --slate ID --session ID --run-id ID --stage challenge|review|integration --round N --actor ID --instruction TEXT [--at TS]
 //   run-record.mjs upward-override --slate ID --session ID --run-id ID --stage challenge|review --round N --actor ID --instruction TEXT [--at TS]
+//                                 --policy FILE [--repo-root DIR] [--rigor LEVEL] [--exit-engine FILE] [--merge-base-policy FILE|--merge-base-policy-absent]
 //   run-record.mjs revoke-upward-override --slate ID --session ID --run-id ID --stage challenge|review --round N --actor ID --instruction TEXT [--at TS]
 //   run-record.mjs intervention --slate ID --session ID --run-id ID --kind asked|other|prompt --note TEXT [--ruling FILE] [--at TS]
 //                               [--decision approved|denied --command TEXT [--answered-by orchestrator|human]]
@@ -117,11 +118,11 @@
 //
 // Exit codes: 0 written (or an idempotent no-op), 1 refused, 2 usage.
 // The state root is resolved from the current directory's
-// `git rev-parse --git-common-dir`, except `prune --repo-root DIR` uses DIR's
-// common directory.
+// `git rev-parse --git-common-dir`. For prune and upward-override,
+// `--repo-root DIR` selects DIR's common directory.
 
 import { createHash, randomBytes } from 'node:crypto'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { validateCapAuthorizations } from './lib/cap-authorizations.mjs'
 import {
   existsSync,
@@ -142,10 +143,7 @@ import { hostname, tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { validateResolvedPolicy } from './devflow-policy.mjs'
-import {
-  RECOVERY_PREFIX, applyVerification, assembleLogicalRounds, computeVerdict, isAncestorOrEqual,
-  loadRunDir, recoveredRemediations, validateAdjudicationSchema, validateReceipts, validatedIntegrationPasses,
-} from './dev-flow-exit.mjs'
+import { RECOVERY_PREFIX, loadRunDir, recoveredRemediations, validatedIntegrationPasses } from './dev-flow-exit.mjs'
 import { classifyIntegrationFinders } from './lib/integration-finder-requirements.mjs'
 import { authenticateCheckerCycle, authenticateIntegratorReceipt, authenticatePreCycleRemediation, integratorReceiptObservationErrors } from './lib/integrator-receipt-auth.mjs'
 import { AUTHORITY_NOTE_PREFIX, assertRemediationReviewSettled, unreceiptedReviewReservations, releasedReviewReservation, authorityIdentity, authorityNote, consumedRequestTimes, retainedAuthorities, retainedCarryPredecessor, retainedCarryReplay, retainedCycleOrigin, retainedCycleOriginEntry, retainedRetryReservation, retainedReservation, sameAuthoritySnapshot, validateAuthority } from './lib/integrator-review-authority.mjs'
@@ -1218,42 +1216,39 @@ export function outstandingOverrides(record, runDir, stage) {
   return (record.upward_overrides ?? []).filter((entry) => entry.stage === stage && !entry.revocation && !adjudicated.has(entry.round))
 }
 
-// verdict.json is a replaceable projection, not bound to a round or head.
-// Recompute under the run mutex with the recorded policy and the engine's
-// own receipt, adjudication, provenance and convergence checks.
-function requireConvergedRound(runDir, stage, round, policy) {
-  const scratch = mkdtempSync(join(tmpdir(), 'override-'))
+// Only the governing engine's verification projection includes both the
+// adjudicated verdict and the round that earned it. Refresh its inputs under
+// the run mutex, without recursively taking the writer lock.
+function requireConvergedRound(record, runDir, args, round, policy) {
+  const { stage } = args
+  if (!args.policy) throw new UsageError('--policy is required')
+  if (args['merge-base-policy'] && args['merge-base-policy-absent']) throw new UsageError('conflicting merge-base policy arguments')
   try {
-    validateResolvedPolicy(policy)
     const { head, repoRoot } = branchHead(runDir)
-    const { runRecord, passes, adjudications } = loadRunDir(runDir)
-    const { validPasses, diagnostics } = validateReceipts(runRecord, passes, { validatorPath: VALIDATOR, tmpDir: scratch })
-    const rejected = diagnostics.find((item) => item.level === 'reject')
+    refuseGrafts(repoRoot)
+    SIDE_EFFECTS.ledger(record, args, { runDir })
+    const engine = args['exit-engine'] ? realpathSync(args['exit-engine']) : join(ASSET_DIR, 'dev-flow-exit.mjs')
+    const flags = ['--run', runDir, '--stage', stage, '--policy', resolve(args.policy), '--rigor', args.rigor ?? policy.rigor.level,
+      '--current-head', head, '--repo-root', repoRoot, '--history', join(runDir, `history.${stage}.json`),
+      '--heads', join(runDir, 'heads.json'), '--json', '--verification-only']
+    if (args['merge-base-policy']) flags.push('--merge-base-policy', resolve(args['merge-base-policy']))
+    if (args['merge-base-policy-absent']) flags.push('--merge-base-policy-absent')
+    const result = spawnSync(process.execPath, [engine, ...flags], {
+      encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, env: { ...process.env, GIT_NO_REPLACE_OBJECTS: '1' },
+    })
+    if (result.error) throw result.error
+    if (![0, 20].includes(result.status)) throw new Refusal(result.stderr.trim() || `exit engine failed (exit ${result.status})`)
+    const verdict = JSON.parse(result.stdout)
+    const rejected = verdict.diagnostics?.find((item) => item.level === 'reject')
     if (rejected) throw new Refusal(rejected.reason)
-    for (const { doc, file } of adjudications.filter((a) => a.doc.stage === stage)) {
-      const sources = validPasses.filter((p) => p.payload.stage === stage && p.payload.round === doc.round)
-      const result = validateAdjudicationSchema(VALIDATOR, file, sources.map((p) => p.file))
-      if (!sources.length || !result.ok) throw new Refusal(result.message || 'missing source pass')
+    const last = verdict.rounds?.at(-1)
+    if (last && (last.round !== round || last.reviewed_head !== head)) throw new Refusal(`expected round ${round} at the current head`)
+    if (verdict.stage !== stage || verdict.outcome !== 'converged' || verdict.action !== 'advance' || !last?.has_adjudication) {
+      throw new Refusal(`${verdict.outcome}/${verdict.reason}`)
     }
-    const rounds = assembleLogicalRounds(stage, validPasses, adjudications, policy.stages[stage], runRecord, { allPasses: passes })
-    const last = rounds.at(-1)
-    const visit = runRecord.receipts.findLastIndex((r) => r.kind === 'transition')
-    if (last?.round !== round || last.reviewedHead !== head ||
-        !validPasses.some((p) => p.payload.stage === stage && p.payload.round === round && p.receiptSeq > visit) ||
-        rounds.some((r, index) => r.round !== index + 1 || !r.hasAdjudication || r.status !== 'complete' ||
-          isAncestorOrEqual(r.reviewedHead, head, { repoRoot }) !== true)) {
-      throw new Refusal('expected complete adjudications ending at the current head in this stage visit')
-    }
-    const ledger = readJson(join(runDir, `history.${stage}.json`), 'stage ledger')
-    applyVerification(rounds, ledger)
-    const verdict = computeVerdict({ stage, rounds, convergence: policy.convergence, cap: policy.rounds[stage],
-      minRounds: policy.rounds.min_rounds, currentHead: head, ancestryOpts: { repoRoot }, ledger })
-    if (verdict.outcome !== 'converged' || verdict.action !== 'advance') throw new Refusal(`${verdict.outcome}/${verdict.reason}`)
     if (branchHead(runDir).head !== head) throw new Refusal('branch moved during verification')
   } catch (error) {
     throw new Refusal(`an upward override requires a converged ${stage} round ${round}: ${error.message}`)
-  } finally {
-    rmSync(scratch, { recursive: true, force: true })
   }
 }
 
@@ -1427,10 +1422,10 @@ const MUTATORS = {
     const cap = policy?.rounds?.[stage]
     if (!Number.isInteger(cap)) throw new Refusal(`policy.json records no ${stage} cap`)
     if (round > cap) throw new Refusal(`${stage} round ${round} is above the cap of ${cap}; record a cap authorization (authorize-cap) instead`)
-    if ((record.upward_overrides ?? []).some((entry) => entry.stage === stage && entry.round === round)) {
+    if ((record.upward_overrides ?? []).some((entry) => entry.stage === stage && entry.round === round && !entry.revocation)) {
       throw new Refusal(`${stage} round ${round} already has an upward override`)
     }
-    requireConvergedRound(runDir, stage, round - 1, policy)
+    requireConvergedRound(record, runDir, args, round - 1, policy)
     record.upward_overrides = [...(record.upward_overrides ?? []), { stage, round, actor: args.actor, instruction: args.instruction, at: args.at }]
     // The override is also a human touchpoint: the retro and dev-flow stats
     // count it from interventions, in the same candidate.
@@ -2773,6 +2768,8 @@ function admitPass(record, envelope, runDir) {
   if (!slots.has(slot)) refuse(`slot ${slot} is not a configured ${stage} finder (${[...slots].join(', ') || 'none'})`)
   const next = Math.max(0, ...adjudicatedRounds(runDir, stage)) + 1
   if (round !== next) refuse(`the next unadjudicated ${stage} round is ${next}`)
+  const grant = record.upward_overrides?.findLast((entry) => entry.stage === stage && entry.round === round)
+  if (grant?.revocation) refuse('the upward override was revoked')
   // A round's head is fixed from its first receipt to its adjudication; a
   // round whose head moved is invalidated and re-run, never mixed
   // (harmon-devkit#1445 owns that invalidation).
@@ -3137,8 +3134,9 @@ const SIDE_EFFECTS = {
       try {
         git(['merge-base', '--is-ancestor', a, b], repoRoot)
         return true
-      } catch {
-        return false
+      } catch (error) {
+        if (error.status === 1) return false
+        throw new Refusal(`could not establish ancestry of ${a} and ${b}`)
       }
     }
     const history = []
@@ -3722,6 +3720,12 @@ function main(argv) {
     return withMutex(planFile, () => laneInit(args))
   }
   if (command === 'integration-review-capture') return captureIntegrationReviewAuthority(parseFlags(rest))
+  if (command === 'upward-override') {
+    const args = parseScopeFlags(parseFlags(rest, new Set([...VALUE_FLAGS, 'repo-root', 'exit-engine', 'rigor', 'merge-base-policy']),
+      new Set(['merge-base-policy-absent'])))
+    if (args['repo-root']) process.chdir(args['repo-root'])
+    return recordMutation(command, args)
+  }
   if (command === 'takeover' || command === 'takeover-promote') {
     return takeoverMutation(command, parseFlags(rest, VALUE_FLAGS, new Set(['check'])))
   }
