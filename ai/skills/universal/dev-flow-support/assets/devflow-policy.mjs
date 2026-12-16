@@ -1508,9 +1508,11 @@ function checkFinder(stage, slug, finder, errors, governingInputs, added = false
 // v3 keeps the authored lists separate from its selected breadth. Check every
 // primary and fallback, including lane PR entries, without changing selection.
 export function crossValidateV3Finders(doc, registryDoc, governingInputs) {
-  const errors = registryShapeErrors(registryDoc);
-  if (errors.length) return errors;
-  const bySlug = new Map((registryDoc.finders ?? []).map((f) => [f.slug, f]));
+  // List syntax belongs to the policy. Only lookup needs a usable registry.
+  const errors = registryDoc === undefined ? [] : registryShapeErrors(registryDoc);
+  const bySlug = registryDoc !== undefined && !errors.length
+    ? new Map((registryDoc.finders ?? []).map((f) => [f.slug, f]))
+    : null;
   for (const [stage, table] of Object.entries(doc.stage ?? {})) {
     const slugs = new Set();
     for (const key of ["finders", "finder_fallbacks", "finder"]) {
@@ -1528,7 +1530,9 @@ export function crossValidateV3Finders(doc, registryDoc, governingInputs) {
         slugs.add(slug);
       }
     }
-    for (const slug of slugs) checkFinder(stage, slug, bySlug.get(slug), errors, governingInputs);
+    if (bySlug) {
+      for (const slug of slugs) checkFinder(stage, slug, bySlug.get(slug), errors, governingInputs);
+    }
   }
   return errors;
 }
@@ -4040,7 +4044,7 @@ function cliReportV3(resolved, args, { doc, mergeBaseDoc, registryDoc, registryS
   }
   const { indeterminate, ...reported } = resolved;
   const governingInputs = new Set();
-  const issues = registrySupplied ? crossValidateV3Finders(mergeBaseDoc ?? doc, registryDoc, governingInputs) : [];
+  const issues = crossValidateV3Finders(mergeBaseDoc ?? doc, registrySupplied ? registryDoc : undefined, governingInputs);
   const errors = issues.filter((e) => !e.startsWith("indeterminate:"));
   const pending = [...indeterminate, ...issues.filter((e) => e.startsWith("indeterminate:"))];
   const output = { ...reported, cross_validation: { errors, indeterminate: pending }, branch_cross_validation: null };

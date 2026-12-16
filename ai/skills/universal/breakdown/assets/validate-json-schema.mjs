@@ -187,6 +187,13 @@ export function validateJsonSchema(instance, schema) {
   audit(schema, '$schema')
 
   const errors = []
+  // A single rule can report many missing or unexpected properties.
+  const maxErrors = 1000
+  function addError(message) {
+    if (errors.length >= maxErrors) throw new Error(`registry validation exceeded ${maxErrors} errors`)
+    errors.push(message)
+  }
+
   // A branch and its sibling properties can visit the same child twice at
   // every level. Share one budget across all branches, predicates and refs.
   const maxSteps = 100_000
@@ -202,48 +209,48 @@ export function validateJsonSchema(instance, schema) {
       if (branch) validate(value, branch, where)
     }
     if (Object.hasOwn(rule, 'const') && !equal(value, rule.const)) {
-      errors.push(`${where}: must equal ${JSON.stringify(rule.const)}`)
+      addError(`${where}: must equal ${JSON.stringify(rule.const)}`)
     }
     if (rule.enum && !rule.enum.some((candidate) => equal(value, candidate))) {
-      errors.push(`${where}: must be one of ${rule.enum.map(JSON.stringify).join(', ')}`)
+      addError(`${where}: must be one of ${rule.enum.map(JSON.stringify).join(', ')}`)
     }
     if (rule.type) {
       const allowed = Array.isArray(rule.type) ? rule.type : [rule.type]
       const actual = typeOf(value)
       if (!allowed.includes(actual) && !(actual === 'integer' && allowed.includes('number'))) {
-        errors.push(`${where}: expected ${allowed.join(' or ')}, found ${actual}`)
+        addError(`${where}: expected ${allowed.join(' or ')}, found ${actual}`)
         return
       }
     }
     if (typeof value === 'string') {
       const length = [...value].length
       if (rule.minLength !== undefined && length < rule.minLength) {
-        errors.push(`${where}: must contain at least ${rule.minLength} character(s)`)
+        addError(`${where}: must contain at least ${rule.minLength} character(s)`)
       }
       if (rule.maxLength !== undefined && length > rule.maxLength) {
-        errors.push(`${where}: must contain at most ${rule.maxLength} character(s)`)
+        addError(`${where}: must contain at most ${rule.maxLength} character(s)`)
       }
       if (rule.pattern && !safePatterns.get(rule.pattern)(value)) {
-        errors.push(`${where}: does not match ${rule.pattern}`)
+        addError(`${where}: does not match ${rule.pattern}`)
       }
     }
     if (Array.isArray(value)) {
       if (rule.minItems !== undefined && value.length < rule.minItems) {
-        errors.push(`${where}: must contain at least ${rule.minItems} item(s)`)
+        addError(`${where}: must contain at least ${rule.minItems} item(s)`)
       }
       if (rule.uniqueItems && new Set(value.map(canonical)).size !== value.length) {
-        errors.push(`${where}: items must be unique`)
+        addError(`${where}: items must be unique`)
       }
       if (rule.items) value.forEach((item, index) => validate(item, rule.items, `${where}[${index}]`))
     }
     if (object(value)) {
       for (const key of rule.required ?? []) {
-        if (!Object.hasOwn(value, key)) errors.push(`${where}: missing required property ${key}`)
+        if (!Object.hasOwn(value, key)) addError(`${where}: missing required property ${key}`)
       }
       if (rule.additionalProperties === false) {
         for (const key of Object.keys(value)) {
           if (!Object.hasOwn(rule.properties ?? {}, key)) {
-            errors.push(`${where}: unexpected property ${key}`)
+            addError(`${where}: unexpected property ${key}`)
           }
         }
       }

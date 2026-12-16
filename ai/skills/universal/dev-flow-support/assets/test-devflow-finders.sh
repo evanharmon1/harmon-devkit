@@ -63,6 +63,9 @@ for (let depth = 1; depth <= 24; depth++) {
   nested = {active: true, child: nested};
 }
 assert.throws(() => validateJsonSchema({root: nested}, repeatedSchema), /registry validation exceeded .* steps/);
+const manyRequired = Array.from({length: 1001}, (_, i) => `missing${i}`);
+assert.equal(validateJsonSchema({}, {required: manyRequired.slice(0, 1000)}).length, 1000);
+assert.throws(() => validateJsonSchema({}, {required: manyRequired}), /registry validation exceeded 1000 errors/);
 console.log('devflow-finders: both registry readers enforce the three finder shapes');
 const doc = readBranchPolicy(`${fixture}/policy.toml`);
 const override = JSON.parse(readFileSync(`${fixture}/operator.json`, 'utf8'));
@@ -288,13 +291,15 @@ console.log('devflow-finders: v3 family preference, availability, shortfalls and
 // Exercise the actual CLI, including the trust boundary to an older closure.
 const scratch = mkdtempSync(`${tmpdir()}/devflow-finders.`);
 try {
-  const run = (status, policyPath, ...extra) => {
+  const runCli = (status, policyPath, ...extra) => {
     const result = spawnSync(process.execPath, [process.argv[2], 'resolve', '--policy', policyPath,
-      '--registry', `${scratch}/candidate.json`, '--task-targets', `${fixture}/../devflow-conformance/task-targets.json`,
+      '--task-targets', `${fixture}/../devflow-conformance/task-targets.json`,
       '--json', ...extra], {encoding: 'utf8'});
     assert.equal(result.status, status, result.stderr || result.stdout);
     return JSON.parse(result.stdout);
   };
+  const run = (status, policyPath, ...extra) =>
+    runCli(status, policyPath, '--registry', `${scratch}/candidate.json`, ...extra);
   const writeCatalog = (file, finder) => writeFileSync(`${scratch}/${file}.json`,
     JSON.stringify({...catalog, finders: [...catalog.finders, finder]}));
   writeCatalog('base', agent);
@@ -315,6 +320,7 @@ try {
     available: {'agent-a': 'gpt', 'codex-verification': 'gpt', 'codex-cloud': 'gpt'}}));
   const v3Args = ['--finder-evidence', evidencePath];
   writeFileSync(v3Path, v3Text);
+  assert.deepEqual(runCli(3, v3Path, ...v3Args).cross_validation.errors, []);
   const trusted = run(3, v3Path, ...v3Args, ...baseArgs(v3Path));
   assert.deepEqual(trusted.governing_inputs, [agent.prompt_file]);
   assert.deepEqual(trusted.run.breadth.challenge_selected.value, ['agent-a']);
@@ -333,8 +339,10 @@ try {
     ['finder', '[{ id = 1 }]', 'finder[0].id'],
   ]) {
     writeFileSync(v3Path, v3Text.replace('[stage.lane_pr]', `[stage.lane_pr]\n${key} = ${entries}`));
-    const errors = run(1, v3Path, ...v3Args).cross_validation.errors;
-    assert.ok(errors.includes(`[stage.lane_pr].${field} must be a non-empty string`), errors.join());
+    for (const resolve of [run, runCli]) {
+      const errors = resolve(1, v3Path, ...v3Args).cross_validation.errors;
+      assert.ok(errors.includes(`[stage.lane_pr].${field} must be a non-empty string`), errors.join());
+    }
   }
   writeFileSync(v3Path, v3Text);
   for (const prompt_file of [undefined, '', '../prompt.md', '/tmp/a.md', 'C:\\prompt.md']) {
