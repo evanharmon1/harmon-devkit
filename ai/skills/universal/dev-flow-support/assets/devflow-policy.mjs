@@ -1519,7 +1519,14 @@ export function crossValidateV3Finders(doc, registryDoc, governingInputs) {
         errors.push(`[stage.${stage}].${key} must be an array`);
         continue;
       }
-      for (const entry of table[key]) slugs.add(key === "finder" ? entry?.id : entry);
+      for (const [index, entry] of table[key].entries()) {
+        const slug = key === "finder" ? entry?.id : entry;
+        if (typeof slug !== "string" || !slug.trim()) {
+          errors.push(`[stage.${stage}].${key}[${index}]${key === "finder" ? ".id" : ""} must be a non-empty string`);
+          continue;
+        }
+        slugs.add(slug);
+      }
     }
     for (const slug of slugs) checkFinder(stage, slug, bySlug.get(slug), errors, governingInputs);
   }

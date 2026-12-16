@@ -170,9 +170,7 @@ export function validateJsonSchema(instance, schema) {
     for (const key of ['if', 'then', 'else']) {
       if (Object.hasOwn(rule, key)) audit(rule[key], `${where}.${key}`)
     }
-    // Fetched registries only need property discriminators. Keep predicates
-    // bounded: a chain of references in both if and then can double the
-    // validation work at every level even when the schema is acyclic.
+    // Registry predicates only need constant property discriminators.
     if (rule.if && (
       Object.keys(rule.if).length !== 1 || !rule.if.properties ||
       Object.values(rule.if.properties).some((test) => Object.keys(test).length !== 1 || !Object.hasOwn(test, 'const'))
@@ -189,7 +187,12 @@ export function validateJsonSchema(instance, schema) {
   audit(schema, '$schema')
 
   const errors = []
+  // A branch and its sibling properties can visit the same child twice at
+  // every level. Share one budget across all branches, predicates and refs.
+  const maxSteps = 100_000
+  let steps = 0
   function validate(value, rule, where) {
+    if (++steps > maxSteps) throw new Error(`registry validation exceeded ${maxSteps} steps`)
     if (rule.$ref) return validate(value, resolve(rule.$ref), where)
     if (rule.if) {
       const before = errors.length

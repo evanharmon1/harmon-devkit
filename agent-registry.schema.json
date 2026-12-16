@@ -281,6 +281,7 @@
       }
     },
     "finder": {
+      "$comment": "Per-kind finder rules require a validator with if/then/else support. Update the Breakdown validator before distributing the registry and schema template copies.",
       "type": "object",
       "required": ["kind"],
       "properties": { "kind": { "enum": ["cli", "agent", "pr"] } },

@@ -54,6 +54,15 @@ const unsafeSchema = structuredClone(schema);
 unsafeSchema.$defs.agentFinder.unsupported = true;
 assert.throws(() => validateJsonSchema(catalog, unsafeSchema), /unsupported schema keyword/);
 assert.throws(() => validateJsonSchema({}, {if: {type: 'object'}, then: {}}), /only constant property tests/);
+// Each matching branch repeats the sibling property check on the same child.
+const repeatedSchema = {$defs: {node0: {type: 'object'}}, properties: {root: {$ref: '#/$defs/node24'}}};
+let nested = {};
+for (let depth = 1; depth <= 24; depth++) {
+  const properties = {child: {$ref: `#/$defs/node${depth - 1}`}};
+  repeatedSchema.$defs[`node${depth}`] = {properties, if: {properties: {active: {const: true}}}, then: {properties}};
+  nested = {active: true, child: nested};
+}
+assert.throws(() => validateJsonSchema({root: nested}, repeatedSchema), /registry validation exceeded .* steps/);
 console.log('devflow-finders: both registry readers enforce the three finder shapes');
 const doc = readBranchPolicy(`${fixture}/policy.toml`);
 const override = JSON.parse(readFileSync(`${fixture}/operator.json`, 'utf8'));
@@ -317,6 +326,15 @@ try {
   ]) {
     writeFileSync(v3Path, text);
     assert.match(run(1, v3Path, ...v3Args).cross_validation.errors.join(), /whose kind .*cannot run here/);
+  }
+  for (const [key, entries, field] of [
+    ['finders', '[{ id = "codex-cloud" }]', 'finders[0]'],
+    ['finder_fallbacks', '["codex-cloud", "   "]', 'finder_fallbacks[1]'],
+    ['finder', '[{ id = 1 }]', 'finder[0].id'],
+  ]) {
+    writeFileSync(v3Path, v3Text.replace('[stage.lane_pr]', `[stage.lane_pr]\n${key} = ${entries}`));
+    const errors = run(1, v3Path, ...v3Args).cross_validation.errors;
+    assert.ok(errors.includes(`[stage.lane_pr].${field} must be a non-empty string`), errors.join());
   }
   writeFileSync(v3Path, v3Text);
   for (const prompt_file of [undefined, '', '../prompt.md', '/tmp/a.md', 'C:\\prompt.md']) {
