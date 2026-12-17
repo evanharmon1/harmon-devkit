@@ -231,7 +231,9 @@ read_collector() {
         ([.labels[].name | ascii_downcase] | index("umbrella") != null and
          index($area) != null and index("human") == null)' "$tmp/view.json" >/dev/null ||
         die "$repo#$collector is not an open agent $area P3 collector"
+    collector_pending=0
     if jq -e 'any(.labels[]; (.name | ascii_downcase) == "needs-triage")' "$tmp/view.json" >/dev/null; then
+        collector_pending=1
         [ "$mode" != ready ] || die "collector $repo#$collector still carries needs-triage; finish its classification first"
     else
         [ "$mode" != pending ] || die "collector $repo#$collector lost needs-triage before verification"
@@ -309,7 +311,7 @@ report_extras() {
     for collector in $matches; do
         [ "$collector" != "$winner" ] || continue
         echo "file-review-finding: human merge needed for $repo#$collector into $repo#$winner" >&2
-        read_collector extra
+        read_collector either
         present="$(gh api --paginate --slurp "repos/$repo/issues/$collector/comments" |
             jq -r --arg pointer "$pointer" 'any(.[][]; .body == $pointer)')" ||
             die "could not read comments on $repo#$collector"
@@ -323,17 +325,20 @@ report_extras() {
 }
 append_finding() {
     local appended tries edit winner="${matches%% *}"
-    # A retained extra can hold the only copy, including a ticked one.
-    for collector in $matches; do
-        [ "$collector" != "$winner" ] || continue
-        read_collector extra
+    # Search retained extras first so a miss leaves the winner loaded for append.
+    local search="${matches#"$winner"} $winner"
+    for collector in $search; do
+        read_collector either
         if [ "$(count_key)" -gt 0 ]; then
+            if [ "$collector_pending" = 1 ]; then
+                printf '%s\n' "$collector"
+                die "already collected in #$collector but it still carries needs-triage; finish its classification first"
+            fi
             echo "file-review-finding: already collected in $repo#$collector" >&2
             return 0
         fi
     done
-    collector="$winner"
-    read_collector
+    [ "$collector_pending" = 0 ] || die "collector $repo#$collector still carries needs-triage; finish its classification first"
     appended=0 tries=0
     # Append after the section's last rendered line. An issue-body edit is
     # last-write-wins: re-reading right before the edit narrows the race

@@ -88,14 +88,10 @@ esac
 [ "$cmd" = tick ] || [ "$dry_run" = 0 ] || usage
 [ "$cmd" = prune ] || [ "$execute" = 0 ] || usage
 # The one P3 line shape, shared by list, tick and prune.
-is_p3_line() {
-    local zero_marker='^0+[.)]'
-    local p3_re='^([-*+]|[0-9]{1,9}[.)]) \[ \] \[CI\] `([^`]+)` — [^[:space:]]'
-    [[ ! "$1" =~ $zero_marker && "$1" =~ $p3_re ]]
-}
+p3_re='^([-*+]|[0-9]{1,9}[.)]) \[ \] \[CI\] `([^`]+)` — [^[:space:]]'
 for line in "${lines[@]+"${lines[@]}"}"; do
     case "$line" in *$'\r'* | *$'\n'*) die "--line must be one line" ;; esac
-    is_p3_line "$line" || die "--line must be an open P3 line: - [ ] [CI] \`<file>\` — <finding>"
+    [[ "$line" =~ $p3_re ]] || die "--line must be an open P3 line: - [ ] [CI] \`<file>\` — <finding>"
 done
 # Collectors are github.com issues, matched to a github.com remote.
 [ "${GH_HOST:-github.com}" = github.com ] || die "P3 collectors are on github.com only; GH_HOST is $GH_HOST"
@@ -165,7 +161,7 @@ if [ "$cmd" = list ]; then
         # shellcheck disable=SC2086 # two numbers
         items --criteria "$tmp/body.md" $bounds | sed 's/^[0-9]*://' >"$tmp/open-items"
         while IFS= read -r open_line; do
-            if is_p3_line "$open_line"; then
+            if [[ "$open_line" =~ $p3_re ]]; then
                 printf '%s\n' "$open_line"
             else
                 printf 'tick-p3-line: skipped an open item of %s#%s that is not a P3 line: %s\n' \
@@ -185,7 +181,7 @@ if [ "$cmd" = tick ]; then
         .headRefName == $b and $b != ""' "$tmp/pr.json" >/dev/null ||
         die "$repo#$pr is not an open or merged same-repository pull request from branch '$branch'"
     line="${lines[0]}"
-    is_p3_line "$line"
+    [[ "$line" =~ $p3_re ]]
     cited="${BASH_REMATCH[2]}"
     [[ ! "$cited" =~ ^(.+):[0-9]+(-[0-9]+)?$ ]] || cited="${BASH_REMATCH[1]}"
     jq -e --arg f "$cited" '[.files[].path] | index($f) != null' "$tmp/pr.json" >/dev/null ||

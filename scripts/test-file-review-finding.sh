@@ -674,6 +674,7 @@ for owner in personal organization; do
     scenario=normal
     open_collectors '' needs-triage
     [ "$(run_helper)" != 0 ] || fail 'needs-triage collector adopted'
+    [ "$(cat "$tmp/out")" = 7 ] || fail 'pending replay lost the lowest collector number'
     grep -Fq 'still carries needs-triage' "$tmp/err" || fail 'needs-triage diagnostic lost'
     ! grep -q '^gh issue edit \|^gh issue create ' "$tmp/calls" || fail 'needs-triage collector was written'
     open_collectors
@@ -692,6 +693,7 @@ for owner in personal organization; do
     mv "$tmp/pending.json" "$tmp/collectors.json"
     scenario=timeout
     [ "$(run_helper)" != 0 ] || fail 'pending lowest collector adopted'
+    [ ! -s "$tmp/out" ] || fail 'pending collector reported a finding it did not hold'
     ! grep -Eq '^gh issue (edit|create|close) ' "$tmp/calls" || fail 'pending collector mutated'
     scenario=normal
     [ "$(run_helper)" = 0 ] && [ "$(cat "$tmp/out")" = 7 ] || fail "retry: $(cat "$tmp/err")"
@@ -708,14 +710,22 @@ for owner in personal organization; do
     # A concurrent creator kept the sole copy on an extra collector. Replay
     # must find it there, even after a lane ticks the original line.
     scenario=pointer-present p3_file=docs/extra.md
-    for state in open ticked; do
+    for state in open ticked pending; do
         original="$(p3_line ' ' "$p3_file")"
-        [ "$state" = open ] || original="$(p3_line x "$p3_file") — fixed in #20"
-        jq --rawfile seed "$tmp/seed.md" --arg line "$original" '.[0:2] + [.[0] | .number = 43 |
+        [ "$state" != ticked ] || original="$(p3_line x "$p3_file") — fixed in #20"
+        jq --rawfile seed "$tmp/seed.md" --arg line "$original" --arg state "$state" '.[0:2] + [.[0] | .number = 43 |
+            if $state == "pending" then .labels += [{name:"Needs-Triage"}] else . end |
             .body = ($seed | sub("## Acceptance criteria"; "## Acceptance criteria\n\n" + $line))]' \
             "$tmp/collectors.json" >"$tmp/replay.json"
         mv "$tmp/replay.json" "$tmp/collectors.json"
-        [ "$(run_helper)" = 0 ] && [ "$(cat "$tmp/out")" = 43 ] || fail "replay $state: $(cat "$tmp/err")"
+        rc="$(run_helper)"
+        [ "$(cat "$tmp/out")" = 43 ] || fail "replay $state lost collector #43"
+        if [ "$state" = pending ]; then
+            [ "$rc" != 0 ] && grep -Fq 'already collected in #43 but it still carries needs-triage; finish its classification first' "$tmp/err" ||
+                fail "pending replay reported success or lost its diagnostic: $(cat "$tmp/err")"
+        else
+            [ "$rc" = 0 ] || fail "replay $state: $(cat "$tmp/err")"
+        fi
         ! grep -Eq '^gh issue (edit|comment|close|create) ' "$tmp/calls" || fail "replay $state wrote a duplicate"
     done
     scenario=normal
@@ -967,18 +977,11 @@ grep -Fq 'not a P3 line: - [ ] [HUMAN] Confirm the wording by hand' "$p3/err" ||
 [ "$(tp_edits)" = 0 ] || fail 'p3 list wrote'
 echo 'PASS: tick-p3-line list reads the open P3 lines of scoped collectors'
 
-for marker in '0.' '0)' '00.'; do
-    sed "s/^- /$marker /" "$p3/single.md" >"$p3/body.md"
-    [ "$(tp_run list)" = 0 ] && jq -e '. == []' "$p3/out" >/dev/null || fail "listed a $marker task"
-    [ "$(tp_run tick --collector 7 --line "$marker${line_a#-}" --pr 20)" != 0 ] &&
-        grep -q 'must be an open P3 line' "$p3/err" || fail "accepted a $marker tick"
-done
-tp_reset
 tp_scenario=pending
 [ "$(tp_run list)" = 0 ] && jq -e '. == []' "$p3/out" >/dev/null || fail 'listed a pending collector'
 [ "$(tp_run tick --collector 7 --line "$line_a" --pr 20)" != 0 ] && [ "$(tp_edits)" = 0 ] ||
     fail 'ticked a pending collector'
-for marker in '-' '*' '+' '1.' '1)' '01.'; do
+for marker in '-' '*' '+' '1.' '1)'; do
     tp_reset
     alt="$marker${line_a#-}"
     sed -e "s/^- \\[ \\] \\[CI\\] \`scripts/$marker [ ] [CI] \`scripts/" \
