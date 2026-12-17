@@ -994,6 +994,9 @@ function ledgerEntriesForOrigin(originPath, beforeRound, ledger) {
 const FULL_SHA_RE = /^[0-9a-f]{40}$/;
 const GIT_OVERRIDE_ENV_RE =
   /^GIT_(DIR|WORK_TREE|INDEX_FILE|COMMON_DIR|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|PREFIX)$/;
+const MAX_ALIGN_LINES = 100_000;
+const MAX_ALIGN_DP_CELLS = 2_000_000;
+const ALIGN_NEG_INF = -1_000_000_000;
 
 function splitFileLines(buf) {
   if (buf.length === 0) return [];
@@ -1063,6 +1066,7 @@ function createGitProvenanceContext(repoRoot, rounds) {
     blobContents: new Map(),
     stepNameStatus: new Map(),
     diffHunks: new Map(),
+    alignPrep: new Map(),
   };
 }
 
@@ -1264,124 +1268,361 @@ function sameLineNumberList(actual, expected) {
   return true;
 }
 
-function mapLineThroughHunks(curLine, hunks, fromLines, toLines) {
-  for (const h of hunks) {
-    if (h.oldCount + h.newCount <= 0) return { kind: "ambiguous", reason: "empty diff hunk" };
-    if (h.oldCount > 0 && (h.oldStart < 1 || h.oldStart + h.oldCount - 1 > fromLines.length)) {
-      return { kind: "ambiguous", reason: "diff hunk old-side bounds exceed file length" };
-    }
-    if (h.newCount > 0 && (h.newStart < 1 || h.newStart + h.newCount - 1 > toLines.length)) {
-      return { kind: "ambiguous", reason: "diff hunk new-side bounds exceed file length" };
-    }
-    if (h.oldCount === 0 && h.oldStart > fromLines.length) {
-      return { kind: "ambiguous", reason: "pure-insertion hunk old-side anchor exceeds file length" };
-    }
-    if (h.newCount === 0 && h.newStart > toLines.length) {
-      return { kind: "ambiguous", reason: "pure-deletion hunk new-side anchor exceeds file length" };
-    }
-
-    // Pure insertion: check whether sliding the insertion across identical
-    // adjacent lines can move curLine across the hunk boundary.
-    if (h.oldCount === 0 && h.newCount > 0) {
-      const len = h.newCount;
-      let minStart = h.newStart;
-      while (minStart > 1 && toLines[minStart - 2].equals(toLines[minStart - 2 + len])) {
-        minStart--;
-      }
-      let maxStart = h.newStart;
-      while (maxStart + len <= toLines.length && toLines[maxStart - 1].equals(toLines[maxStart - 1 + len])) {
-        maxStart++;
-      }
-      const unionStart = minStart;
-      const unionEnd = maxStart + len - 1;
-      if (curLine >= unionStart && curLine <= unionEnd) {
-        const coreStart = maxStart;
-        const coreEnd = minStart + len - 1;
-        if (curLine < coreStart || curLine > coreEnd) {
-          return {
-            kind: "ambiguous",
-            reason: `line ${curLine} sits on a slidable insertion boundary; mechanical attribution is undecidable`,
-          };
-        }
-      }
-    }
-
-    // Pure deletion: check whether sliding the deletion across identical
-    // adjacent lines in the prior file makes curLine's source line ambiguous.
-    if (h.newCount === 0 && h.oldCount > 0) {
-      const len = h.oldCount;
-      let minOldStart = h.oldStart;
-      while (minOldStart > 1 && fromLines[minOldStart - 2].equals(fromLines[minOldStart - 2 + len])) {
-        minOldStart--;
-      }
-      let maxOldStart = h.oldStart;
-      while (maxOldStart + len <= fromLines.length && fromLines[maxOldStart - 1].equals(fromLines[maxOldStart - 1 + len])) {
-        maxOldStart++;
-      }
-      const upShift = h.oldStart - minOldStart;
-      const downShift = maxOldStart - h.oldStart;
-      if (upShift + downShift > 0 && curLine >= h.newStart - upShift + 1 && curLine <= h.newStart + downShift) {
-        return {
-          kind: "ambiguous",
-          reason: `line ${curLine} sits on a slidable deletion boundary; mechanical attribution is undecidable`,
-        };
-      }
-    }
-  }
-
-  for (const h of hunks) {
-    if (h.newCount > 0 && curLine >= h.newStart && curLine < h.newStart + h.newCount) {
-      return { kind: "added", prevLine: null };
-    }
-  }
-
-  // curLine is outside every hunk. Check whether any immediately adjacent hunk
-  // deleted or added an identical line (which admits an equal-cost alternative
-  // alignment onto this line or its contiguous identical-line run).
-  const targetLine = toLines[curLine - 1];
-  let runStart = curLine;
-  while (runStart > 1 && toLines[runStart - 2].equals(targetLine)) runStart--;
-  let runEnd = curLine;
-  while (runEnd < toLines.length && toLines[runEnd].equals(targetLine)) runEnd++;
-
-  for (const h of hunks) {
-    const adjacentAbove = h.newCount > 0 ? h.newStart + h.newCount === runStart : h.newStart === runStart - 1;
-    const adjacentBelow = h.newCount > 0 ? h.newStart === runEnd + 1 : h.newStart === runEnd;
-    if (!adjacentAbove && !adjacentBelow) continue;
-    for (let i = 0; i < h.oldCount; i++) {
-      if (fromLines[h.oldStart - 1 + i].equals(targetLine)) {
-        return {
-          kind: "ambiguous",
-          reason: `adjacent edit deleted a line identical to line ${curLine}; mechanical attribution is undecidable`,
-        };
-      }
-    }
-    for (let i = 0; i < h.newCount; i++) {
-      if (toLines[h.newStart - 1 + i].equals(targetLine)) {
-        return {
-          kind: "ambiguous",
-          reason: `adjacent edit added a line identical to line ${curLine}; mechanical attribution is undecidable`,
-        };
-      }
-    }
-  }
-
+function mapLineFromHunks(curLine, hunks, fromLines, toLines) {
+  const m = fromLines.length;
+  const n = toLines.length;
+  let prevOld = 0;
+  let prevNew = 0;
   let delta = 0;
   for (const h of hunks) {
+    if (h.oldCount + h.newCount <= 0) return { kind: "ambiguous", reason: "empty diff hunk" };
+    if (h.oldCount > 0 && (h.oldStart < 1 || h.oldStart + h.oldCount - 1 > m)) {
+      return { kind: "ambiguous", reason: "diff hunk old-side bounds exceed file length" };
+    }
+    if (h.newCount > 0 && (h.newStart < 1 || h.newStart + h.newCount - 1 > n)) {
+      return { kind: "ambiguous", reason: "diff hunk new-side bounds exceed file length" };
+    }
+    if (h.oldCount === 0 && (h.oldStart < 0 || h.oldStart > m)) {
+      return { kind: "ambiguous", reason: "pure-insertion hunk old-side anchor exceeds file length" };
+    }
+    if (h.newCount === 0 && (h.newStart < 0 || h.newStart > n)) {
+      return { kind: "ambiguous", reason: "pure-deletion hunk new-side anchor exceeds file length" };
+    }
+    const oldBefore = h.oldCount > 0 ? h.oldStart - 1 : h.oldStart;
+    const newBefore = h.newCount > 0 ? h.newStart - 1 : h.newStart;
+    if (oldBefore < prevOld || newBefore < prevNew) {
+      return { kind: "ambiguous", reason: "diff hunks overlap or are out of order" };
+    }
+    if (oldBefore - prevOld !== newBefore - prevNew) {
+      return { kind: "ambiguous", reason: "diff hunk offsets are inconsistent with file lengths" };
+    }
+    prevOld = oldBefore + h.oldCount;
+    prevNew = newBefore + h.newCount;
+  }
+  if (m - prevOld !== n - prevNew) {
+    return { kind: "ambiguous", reason: "diff hunk totals are inconsistent with file lengths" };
+  }
+
+  for (const h of hunks) {
     if (h.newCount > 0) {
+      if (curLine >= h.newStart && curLine < h.newStart + h.newCount) {
+        return { kind: "added", prevLine: null };
+      }
       if (h.newStart + h.newCount <= curLine) delta += h.newCount - h.oldCount;
     } else if (h.newStart < curLine) {
       delta -= h.oldCount;
     }
   }
   const prevLine = curLine - delta;
-  if (prevLine < 1 || prevLine > fromLines.length) {
+  if (prevLine < 1 || prevLine > m) {
     return { kind: "ambiguous", reason: `mapped prior line ${prevLine} is outside the prior file bounds` };
   }
-  if (!fromLines[prevLine - 1].equals(targetLine)) {
+  if (!fromLines[prevLine - 1].equals(toLines[curLine - 1])) {
     return { kind: "ambiguous", reason: `line ${curLine} content does not match mapped prior line ${prevLine}` };
   }
   return { kind: "unchanged", prevLine };
+}
+
+function prepareOptimalAlignment(ctx, fromOid, toOid, fromLines, toLines, primaryHunks) {
+  const key = `${fromOid}\0${toOid}`;
+  if (ctx.alignPrep.has(key)) return ctx.alignPrep.get(key);
+
+  const m = fromLines.length;
+  const n = toLines.length;
+  if (m > MAX_ALIGN_LINES || n > MAX_ALIGN_LINES) {
+    const failed = { ok: false, reason: "file size exceeds mechanical alignment budget; attribution is undecidable" };
+    ctx.alignPrep.set(key, failed);
+    return failed;
+  }
+
+  // Intern line bytes into compact integer IDs so DP and gap checks run on Int32Arrays.
+  const lineToId = new Map();
+  let nextId = 0;
+  const fromIds = new Int32Array(m);
+  const toIds = new Int32Array(n);
+  for (let i = 0; i < m; i++) {
+    const k = fromLines[i].toString("latin1");
+    let id = lineToId.get(k);
+    if (id === undefined) {
+      id = nextId++;
+      lineToId.set(k, id);
+    }
+    fromIds[i] = id;
+  }
+  for (let j = 0; j < n; j++) {
+    const k = toLines[j].toString("latin1");
+    let id = lineToId.get(k);
+    if (id === undefined) {
+      id = nextId++;
+      lineToId.set(k, id);
+    }
+    toIds[j] = id;
+  }
+
+  // Verify primaryHunks forms a valid alignment whose unchanged gaps match byte-for-byte.
+  // That proves maxDel and maxIns upper-bound every optimal (maximum-LCS) alignment's
+  // deletion and insertion counts, so every optimal path stays inside diagonal band [-maxIns, maxDel].
+  let prevOld = 0;
+  let prevNew = 0;
+  let maxDel = 0;
+  let maxIns = 0;
+  for (const h of primaryHunks) {
+    if (h.oldCount + h.newCount <= 0) {
+      const failed = { ok: false, reason: "empty diff hunk" };
+      ctx.alignPrep.set(key, failed);
+      return failed;
+    }
+    if (h.oldCount > 0 && (h.oldStart < 1 || h.oldStart + h.oldCount - 1 > m)) {
+      const failed = { ok: false, reason: "diff hunk old-side bounds exceed file length" };
+      ctx.alignPrep.set(key, failed);
+      return failed;
+    }
+    if (h.newCount > 0 && (h.newStart < 1 || h.newStart + h.newCount - 1 > n)) {
+      const failed = { ok: false, reason: "diff hunk new-side bounds exceed file length" };
+      ctx.alignPrep.set(key, failed);
+      return failed;
+    }
+    if (h.oldCount === 0 && (h.oldStart < 0 || h.oldStart > m)) {
+      const failed = { ok: false, reason: "pure-insertion hunk old-side anchor exceeds file length" };
+      ctx.alignPrep.set(key, failed);
+      return failed;
+    }
+    if (h.newCount === 0 && (h.newStart < 0 || h.newStart > n)) {
+      const failed = { ok: false, reason: "pure-deletion hunk new-side anchor exceeds file length" };
+      ctx.alignPrep.set(key, failed);
+      return failed;
+    }
+    const oldBefore = h.oldCount > 0 ? h.oldStart - 1 : h.oldStart;
+    const newBefore = h.newCount > 0 ? h.newStart - 1 : h.newStart;
+    if (oldBefore < prevOld || newBefore < prevNew) {
+      const failed = { ok: false, reason: "diff hunks overlap or are out of order" };
+      ctx.alignPrep.set(key, failed);
+      return failed;
+    }
+    const gap = oldBefore - prevOld;
+    if (gap !== newBefore - prevNew) {
+      const failed = { ok: false, reason: "diff hunk offsets are inconsistent with file lengths" };
+      ctx.alignPrep.set(key, failed);
+      return failed;
+    }
+    for (let k = 0; k < gap; k++) {
+      if (fromIds[prevOld + k] !== toIds[prevNew + k]) {
+        const failed = { ok: false, reason: "unchanged lines outside diff hunks do not match" };
+        ctx.alignPrep.set(key, failed);
+        return failed;
+      }
+    }
+    prevOld = oldBefore + h.oldCount;
+    prevNew = newBefore + h.newCount;
+    maxDel += h.oldCount;
+    maxIns += h.newCount;
+  }
+  const tailGap = m - prevOld;
+  if (tailGap !== n - prevNew) {
+    const failed = { ok: false, reason: "diff hunk totals are inconsistent with file lengths" };
+    ctx.alignPrep.set(key, failed);
+    return failed;
+  }
+  for (let k = 0; k < tailGap; k++) {
+    if (fromIds[prevOld + k] !== toIds[prevNew + k]) {
+      const failed = { ok: false, reason: "unchanged trailing lines outside diff hunks do not match" };
+      ctx.alignPrep.set(key, failed);
+      return failed;
+    }
+  }
+
+  // Peel only provably forced common prefix/suffix lines: a leading/trailing
+  // equal line whose remaining occurrence count is 1 in BOTH files cannot match
+  // any other line, so omitting it from a common subsequence is strictly suboptimal.
+  const fromCounts = new Int32Array(nextId);
+  const toCounts = new Int32Array(nextId);
+  for (let i = 0; i < m; i++) fromCounts[fromIds[i]]++;
+  for (let j = 0; j < n; j++) toCounts[toIds[j]]++;
+
+  let prefix = 0;
+  while (
+    prefix < m &&
+    prefix < n &&
+    fromIds[prefix] === toIds[prefix] &&
+    fromCounts[fromIds[prefix]] === 1 &&
+    toCounts[toIds[prefix]] === 1
+  ) {
+    const id = fromIds[prefix];
+    fromCounts[id]--;
+    toCounts[id]--;
+    prefix++;
+  }
+  let suffix = 0;
+  while (
+    prefix + suffix < m &&
+    prefix + suffix < n &&
+    fromIds[m - 1 - suffix] === toIds[n - 1 - suffix] &&
+    fromCounts[fromIds[m - 1 - suffix]] === 1 &&
+    toCounts[toIds[n - 1 - suffix]] === 1
+  ) {
+    const id = fromIds[m - 1 - suffix];
+    fromCounts[id]--;
+    toCounts[id]--;
+    suffix++;
+  }
+
+  const prep = {
+    ok: true,
+    m,
+    n,
+    maxDel,
+    maxIns,
+    prefix,
+    suffix,
+    subFrom: fromIds.subarray(prefix, m - suffix),
+    subTo: toIds.subarray(prefix, n - suffix),
+  };
+  ctx.alignPrep.set(key, prep);
+  return prep;
+}
+
+function verifyUniqueOptimalLineOrigin(prep, curLine) {
+  if (!prep.ok) return { kind: "ambiguous", reason: prep.reason };
+  if (curLine <= prep.prefix) {
+    return { kind: "unchanged", prevLine: curLine };
+  }
+  if (curLine > prep.n - prep.suffix) {
+    return { kind: "unchanged", prevLine: prep.m - (prep.n - curLine) };
+  }
+
+  const subFrom = prep.subFrom;
+  const subTo = prep.subTo;
+  const subM = subFrom.length;
+  const subN = subTo.length;
+  const target = curLine - prep.prefix;
+  if (subM === 0) {
+    return { kind: "added", prevLine: null };
+  }
+
+  const maxDel = prep.maxDel;
+  const maxIns = prep.maxIns;
+  const bandWidth = maxDel + maxIns + 1;
+  if ((subN + 1) * bandWidth > MAX_ALIGN_DP_CELLS) {
+    return {
+      kind: "ambiguous",
+      reason: `line ${curLine} alignment exceeds mechanical complexity budget; attribution is undecidable`,
+    };
+  }
+
+  // Forward banded LCS DP on diagonals x - y in [-maxIns, maxDel] up to row y = target - 1.
+  let prev = new Int32Array(bandWidth);
+  let curr = new Int32Array(bandWidth);
+  prev.fill(ALIGN_NEG_INF);
+  const y0Max = Math.min(subM, maxDel);
+  for (let x = 0; x <= y0Max; x++) {
+    prev[x + maxIns] = 0;
+  }
+  for (let y = 1; y <= target - 1; y++) {
+    const toId = subTo[y - 1];
+    const xMin = Math.max(0, y - maxIns);
+    const xMax = Math.min(subM, y + maxDel);
+    curr.fill(ALIGN_NEG_INF);
+    for (let x = xMin; x <= xMax; x++) {
+      const slot = x - y + maxIns;
+      let best = ALIGN_NEG_INF;
+      if (slot + 1 < bandWidth && prev[slot + 1] > best) best = prev[slot + 1];
+      if (x > xMin && curr[slot - 1] > best) best = curr[slot - 1];
+      if (x > 0 && subFrom[x - 1] === toId && prev[slot] >= 0) {
+        const matchVal = prev[slot] + 1;
+        if (matchVal > best) best = matchVal;
+      }
+      curr[slot] = best;
+    }
+    const tmp = prev;
+    prev = curr;
+    curr = tmp;
+  }
+  const forwardRow = prev;
+
+  // Backward banded LCS DP on diagonals x - y in [-maxIns, maxDel] down to row y = target.
+  let next = new Int32Array(bandWidth);
+  curr.fill(ALIGN_NEG_INF);
+  next.fill(ALIGN_NEG_INF);
+  const ynMin = Math.max(0, subN - maxIns);
+  const ynMax = Math.min(subM, subN + maxDel);
+  for (let x = ynMin; x <= ynMax; x++) {
+    next[x - subN + maxIns] = 0;
+  }
+  for (let y = subN - 1; y >= target; y--) {
+    const toId = subTo[y];
+    const xMin = Math.max(0, y - maxIns);
+    const xMax = Math.min(subM, y + maxDel);
+    curr.fill(ALIGN_NEG_INF);
+    for (let x = xMax; x >= xMin; x--) {
+      const slot = x - y + maxIns;
+      let best = ALIGN_NEG_INF;
+      if (slot > 0 && next[slot - 1] > best) best = next[slot - 1];
+      if (x < xMax && curr[slot + 1] > best) best = curr[slot + 1];
+      if (x < subM && subFrom[x] === toId && next[slot] >= 0) {
+        const matchVal = next[slot] + 1;
+        if (matchVal > best) best = matchVal;
+      }
+      curr[slot] = best;
+    }
+    const tmp = next;
+    next = curr;
+    curr = tmp;
+  }
+  const backwardRow = next;
+
+  // Evaluate whether target line `target` can be unmatched (`added`) and/or matched
+  // to one or more distinct prior lines `i` in maximum-LCS (minimum-edit) alignments.
+  let bestWithout = -1;
+  const kMin = Math.max(0, target - maxIns);
+  const kMax = Math.min(subM, target - 1 + maxDel);
+  for (let k = kMin; k <= kMax; k++) {
+    const fVal = forwardRow[k - (target - 1) + maxIns];
+    const gVal = backwardRow[k - target + maxIns];
+    if (fVal >= 0 && gVal >= 0 && fVal + gVal > bestWithout) {
+      bestWithout = fVal + gVal;
+    }
+  }
+
+  let bestWith = -1;
+  let bestMatchLine = -1;
+  let bestMatchCount = 0;
+  const targetId = subTo[target - 1];
+  const iMin = Math.max(1, target - maxIns);
+  const iMax = Math.min(subM, target + maxDel);
+  for (let i = iMin; i <= iMax; i++) {
+    if (subFrom[i - 1] !== targetId) continue;
+    const slot = i - target + maxIns;
+    const fVal = forwardRow[slot];
+    const gVal = backwardRow[slot];
+    if (fVal >= 0 && gVal >= 0) {
+      const score = fVal + 1 + gVal;
+      if (score > bestWith) {
+        bestWith = score;
+        bestMatchLine = i;
+        bestMatchCount = 1;
+      } else if (score === bestWith) {
+        bestMatchCount++;
+      }
+    }
+  }
+
+  const optimalLcs = Math.max(bestWithout, bestWith);
+  if (optimalLcs < subM - maxDel) {
+    return {
+      kind: "ambiguous",
+      reason: `optimal alignment consistency check failed for line ${curLine}; mechanical attribution is undecidable`,
+    };
+  }
+  if (bestWith < bestWithout) {
+    return { kind: "added", prevLine: null };
+  }
+  if (bestWith > bestWithout && bestMatchCount === 1) {
+    return { kind: "unchanged", prevLine: bestMatchLine + prep.prefix };
+  }
+  return {
+    kind: "ambiguous",
+    reason: `line ${curLine} admits multiple equal-cost alignments with different origins; mechanical attribution is undecidable`,
+  };
 }
 
 function traceLineOriginInGit(finding, ledger, ctx) {
@@ -1511,28 +1752,39 @@ function traceLineOriginInGit(finding, ledger, ctx) {
         curBlob = fromBlob;
         continue;
       }
-      const primaryMap = mapLineThroughHunks(curLine, primaryHunks, fromBlob.lines, curBlob.lines);
+      const primaryMap = mapLineFromHunks(curLine, primaryHunks, fromBlob.lines, curBlob.lines);
       if (primaryMap.kind === "ambiguous") {
         return { ok: false, reason: primaryMap.reason };
+      }
+      const alignPrep = prepareOptimalAlignment(ctx, fromBlob.oid, curBlob.oid, fromBlob.lines, curBlob.lines, primaryHunks);
+      const optimalMap = verifyUniqueOptimalLineOrigin(alignPrep, curLine);
+      if (optimalMap.kind === "ambiguous") {
+        return { ok: false, reason: optimalMap.reason };
+      }
+      if (primaryMap.kind !== optimalMap.kind || primaryMap.prevLine !== optimalMap.prevLine) {
+        return {
+          ok: false,
+          reason: `Git diff disagrees with unique optimal alignment on line ${curLine} at "${curPath}" in round ${r}; mechanical attribution is undecidable`,
+        };
       }
       for (const alg of ["myers", "patience", "histogram"]) {
         const algHunks = readBlobDiffHunks(ctx, fromBlob.oid, curBlob.oid, alg);
         if (algHunks === null) {
           return { ok: false, reason: `could not compute ${alg} diff for round ${r} at "${curPath}"` };
         }
-        const algMap = mapLineThroughHunks(curLine, algHunks, fromBlob.lines, curBlob.lines);
-        if (algMap.kind !== primaryMap.kind || algMap.prevLine !== primaryMap.prevLine) {
+        const algMap = mapLineFromHunks(curLine, algHunks, fromBlob.lines, curBlob.lines);
+        if (algMap.kind !== optimalMap.kind || algMap.prevLine !== optimalMap.prevLine) {
           return {
             ok: false,
             reason: `diff algorithms disagree on line ${curLine} at "${curPath}" in round ${r}; mechanical attribution is undecidable`,
           };
         }
       }
-      if (primaryMap.kind === "added") {
+      if (optimalMap.kind === "added") {
         return { ok: true, introducedAtRound: r, introducedPath: curPath, introducedLine: curLine };
       }
       curPath = prevPath;
-      curLine = primaryMap.prevLine;
+      curLine = optimalMap.prevLine;
       curBlob = fromBlob;
       continue;
     }

@@ -1874,6 +1874,224 @@ function createRepo(name) {
   assert.equal(fLookupErr.provenanceStatus, "unverified", "git lookup failure on unreadable --repo-root must fail closed");
 }
 
+// 4. Ambiguous alternative optimal alignments (challenge-r1-codex-adversarial-1):
+//    both copies of an ambiguously aligned line — whether inside or outside a
+//    diff hunk, across insertion, deletion, replacement, and swaps — must stay
+//    unverified, while distinct controls, anchored duplicates, prior fix
+//    attributions, and bounded-budget large files continue to verify.
+{
+  const { dir, commit, ledgerBetween } = createRepo("alternative-alignment-ambiguity");
+
+  // 4a. Confirmed finding exact three-commit fixture:
+  //     H/dup/T -> H/before/dup/between/dup/after/T -> prefix/H/before/dup/between/dup/after/T
+  const h1 = commit(
+    {
+      "src/confirmed.js": ["H", "dup", "T"].join("\n") + "\n",
+      "src/asym-ins.js": ["H", "dup", "T"].join("\n") + "\n",
+      "src/lead-dup.js": ["dup", "T"].join("\n") + "\n",
+      "src/trail-dup.js": ["H", "dup"].join("\n") + "\n",
+      "src/del-dup.js": ["H", "dup", "mid_del", "dup", "T"].join("\n") + "\n",
+      "src/rep-add.js": ["H", "old1", "dup", "old2", "T"].join("\n") + "\n",
+      "src/rep-del.js": ["H", "old1", "dup", "old2", "dup", "old3", "T"].join("\n") + "\n",
+      "src/swap.js": ["H", "A", "B", "T"].join("\n") + "\n",
+      "src/anchored-dup.js": ["H", "dup", "anchor", "T"].join("\n") + "\n",
+      "src/multi-fix.js": ["H", "T"].join("\n") + "\n",
+    },
+    "feat: initial alignment ambiguity fixtures",
+  );
+  const h2 = commit(
+    {
+      "src/confirmed.js": ["H", "before", "dup", "between", "dup", "after", "T"].join("\n") + "\n",
+      "src/asym-ins.js": ["H", "dup", "between", "dup", "after", "T"].join("\n") + "\n",
+      "src/lead-dup.js": ["dup", "between", "dup", "T"].join("\n") + "\n",
+      "src/trail-dup.js": ["H", "dup", "between", "dup"].join("\n") + "\n",
+      "src/del-dup.js": ["H", "dup", "T"].join("\n") + "\n",
+      "src/rep-add.js": ["H", "new1", "dup", "new2", "dup", "new3", "T"].join("\n") + "\n",
+      "src/rep-del.js": ["H", "new1", "dup", "new2", "T"].join("\n") + "\n",
+      "src/swap.js": ["H", "B", "A", "T"].join("\n") + "\n",
+      "src/anchored-dup.js": ["H", "dup", "anchor", "dup", "T"].join("\n") + "\n",
+      "src/multi-fix.js": ["H", "fix_dup", "anchor", "T"].join("\n") + "\n",
+    },
+    "fix: round 1 edits across insertion, deletion, replacement, and swap",
+  );
+  const h3 = commit(
+    {
+      "src/confirmed.js": ["prefix", "H", "before", "dup", "between", "dup", "after", "T"].join("\n") + "\n",
+      "src/multi-fix.js": ["prefix", "H", "before", "fix_dup", "between", "fix_dup", "after", "anchor", "T"].join("\n") + "\n",
+    },
+    "fix: round 2 unique prefix and duplicated prior fix",
+  );
+  const ledger = [...ledgerBetween(1, h1, h2), ...ledgerBetween(2, h2, h3)];
+
+  // Round 3 confirmed fixture: both dup copies (lines 4 and 6) unverified under either claim.
+  const fConfR3Dup1Orig = { id: "c-r3-cf-1", round: 3, reviewedHead: h3, path: "src/confirmed.js", line: 4, provenance: "original", fingerprint: "new" };
+  const fConfR3Dup1R1 = { id: "c-r3-cf-2", round: 3, reviewedHead: h3, path: "src/confirmed.js", line: 4, provenance: "round:1", fingerprint: "new" };
+  const fConfR3Dup2Orig = { id: "c-r3-cf-3", round: 3, reviewedHead: h3, path: "src/confirmed.js", line: 6, provenance: "original", fingerprint: "new" };
+  const fConfR3Dup2R1 = { id: "c-r3-cf-4", round: 3, reviewedHead: h3, path: "src/confirmed.js", line: 6, provenance: "round:1", fingerprint: "new" };
+  const fConfR3Between = { id: "c-r3-cf-5", round: 3, reviewedHead: h3, path: "src/confirmed.js", line: 5, provenance: "original", fingerprint: "new" };
+  const fConfR3Tail = { id: "c-r3-cf-6", round: 3, reviewedHead: h3, path: "src/confirmed.js", line: 8, provenance: "round:1", fingerprint: "new" };
+
+  // Round 2 checks across all ambiguity shapes and controls.
+  const fConfR2Dup1 = { id: "c-r2-cf-1", round: 2, reviewedHead: h2, path: "src/confirmed.js", line: 3, provenance: "original", fingerprint: "new" };
+  const fConfR2Dup2 = { id: "c-r2-cf-2", round: 2, reviewedHead: h2, path: "src/confirmed.js", line: 5, provenance: "round:1", fingerprint: "new" };
+  const fAsymDup1 = { id: "c-r2-as-1", round: 2, reviewedHead: h2, path: "src/asym-ins.js", line: 2, provenance: "original", fingerprint: "new" };
+  const fAsymDup2 = { id: "c-r2-as-2", round: 2, reviewedHead: h2, path: "src/asym-ins.js", line: 4, provenance: "round:1", fingerprint: "new" };
+  const fAsymBetween = { id: "c-r2-as-3", round: 2, reviewedHead: h2, path: "src/asym-ins.js", line: 3, provenance: "round:1", fingerprint: "new" };
+  const fAsymTail = { id: "c-r2-as-4", round: 2, reviewedHead: h2, path: "src/asym-ins.js", line: 6, provenance: "original", fingerprint: "new" };
+  const fLeadDup1 = { id: "c-r2-ld-1", round: 2, reviewedHead: h2, path: "src/lead-dup.js", line: 1, provenance: "original", fingerprint: "new" };
+  const fLeadDup2 = { id: "c-r2-ld-2", round: 2, reviewedHead: h2, path: "src/lead-dup.js", line: 3, provenance: "round:1", fingerprint: "new" };
+  const fLeadTail = { id: "c-r2-ld-3", round: 2, reviewedHead: h2, path: "src/lead-dup.js", line: 4, provenance: "original", fingerprint: "new" };
+  const fTrailDup1 = { id: "c-r2-tr-1", round: 2, reviewedHead: h2, path: "src/trail-dup.js", line: 2, provenance: "original", fingerprint: "new" };
+  const fTrailDup2 = { id: "c-r2-tr-2", round: 2, reviewedHead: h2, path: "src/trail-dup.js", line: 4, provenance: "round:1", fingerprint: "new" };
+  const fTrailHead = { id: "c-r2-tr-3", round: 2, reviewedHead: h2, path: "src/trail-dup.js", line: 1, provenance: "original", fingerprint: "new" };
+  const fDelDup = { id: "c-r2-dd-1", round: 2, reviewedHead: h2, path: "src/del-dup.js", line: 2, provenance: "original", fingerprint: "new" };
+  const fDelTail = { id: "c-r2-dd-2", round: 2, reviewedHead: h2, path: "src/del-dup.js", line: 3, provenance: "original", fingerprint: "new" };
+  const fRepAddDup1 = { id: "c-r2-ra-1", round: 2, reviewedHead: h2, path: "src/rep-add.js", line: 3, provenance: "original", fingerprint: "new" };
+  const fRepAddDup2 = { id: "c-r2-ra-2", round: 2, reviewedHead: h2, path: "src/rep-add.js", line: 5, provenance: "round:1", fingerprint: "new" };
+  const fRepAddNew2 = { id: "c-r2-ra-3", round: 2, reviewedHead: h2, path: "src/rep-add.js", line: 4, provenance: "round:1", fingerprint: "new" };
+  const fRepAddTail = { id: "c-r2-ra-4", round: 2, reviewedHead: h2, path: "src/rep-add.js", line: 7, provenance: "original", fingerprint: "new" };
+  const fRepDelDup = { id: "c-r2-rd-1", round: 2, reviewedHead: h2, path: "src/rep-del.js", line: 3, provenance: "original", fingerprint: "new" };
+  const fRepDelNew2 = { id: "c-r2-rd-2", round: 2, reviewedHead: h2, path: "src/rep-del.js", line: 4, provenance: "round:1", fingerprint: "new" };
+  const fRepDelTail = { id: "c-r2-rd-3", round: 2, reviewedHead: h2, path: "src/rep-del.js", line: 5, provenance: "original", fingerprint: "new" };
+  const fSwapB = { id: "c-r2-sw-1", round: 2, reviewedHead: h2, path: "src/swap.js", line: 2, provenance: "original", fingerprint: "new" };
+  const fSwapA = { id: "c-r2-sw-2", round: 2, reviewedHead: h2, path: "src/swap.js", line: 3, provenance: "round:1", fingerprint: "new" };
+  const fSwapTail = { id: "c-r2-sw-3", round: 2, reviewedHead: h2, path: "src/swap.js", line: 4, provenance: "original", fingerprint: "new" };
+  const fAncOrigDup = { id: "c-r2-an-1", round: 2, reviewedHead: h2, path: "src/anchored-dup.js", line: 2, provenance: "original", fingerprint: "new" };
+  const fAncNewDup = { id: "c-r2-an-2", round: 2, reviewedHead: h2, path: "src/anchored-dup.js", line: 4, provenance: "round:1", fingerprint: "new" };
+
+  // Multi-round: prior fix duplicated ambiguously in round 2 alongside preserved round-1 fix.
+  const fMultiDup1 = { id: "c-r3-mf-1", round: 3, reviewedHead: h3, path: "src/multi-fix.js", line: 4, provenance: "round:1", fingerprint: "new" };
+  const fMultiDup2 = { id: "c-r3-mf-2", round: 3, reviewedHead: h3, path: "src/multi-fix.js", line: 6, provenance: "round:2", fingerprint: "new" };
+  const fMultiBetween = { id: "c-r3-mf-3", round: 3, reviewedHead: h3, path: "src/multi-fix.js", line: 5, provenance: "round:2", fingerprint: "new" };
+  const fMultiAnchor = { id: "c-r3-mf-4", round: 3, reviewedHead: h3, path: "src/multi-fix.js", line: 8, provenance: "round:1", fingerprint: "new" };
+  const fMultiTail = { id: "c-r3-mf-5", round: 3, reviewedHead: h3, path: "src/multi-fix.js", line: 9, provenance: "original", fingerprint: "new" };
+
+  applyVerification(
+    [
+      { round: 1, status: "complete", reviewedHead: h1, findings: [] },
+      {
+        round: 2,
+        status: "complete",
+        reviewedHead: h2,
+        findings: [
+          fConfR2Dup1, fConfR2Dup2,
+          fAsymDup1, fAsymDup2, fAsymBetween, fAsymTail,
+          fLeadDup1, fLeadDup2, fLeadTail,
+          fTrailDup1, fTrailDup2, fTrailHead,
+          fDelDup, fDelTail,
+          fRepAddDup1, fRepAddDup2, fRepAddNew2, fRepAddTail,
+          fRepDelDup, fRepDelNew2, fRepDelTail,
+          fSwapB, fSwapA, fSwapTail,
+          fAncOrigDup, fAncNewDup,
+        ],
+      },
+      {
+        round: 3,
+        status: "complete",
+        reviewedHead: h3,
+        findings: [
+          fConfR3Dup1Orig, fConfR3Dup1R1, fConfR3Dup2Orig, fConfR3Dup2R1, fConfR3Between, fConfR3Tail,
+          fMultiDup1, fMultiDup2, fMultiBetween, fMultiAnchor, fMultiTail,
+        ],
+      },
+    ],
+    ledger,
+    { repoRoot: dir },
+  );
+
+  // Confirmed example: both copies must remain unverified; distinct controls verify/correct.
+  assert.equal(fConfR3Dup1Orig.provenanceStatus, "unverified", "confirmed fixture line 4 (original claim) must stay unverified");
+  assert.equal(fConfR3Dup1R1.provenanceStatus, "unverified", "confirmed fixture line 4 (round:1 claim) must stay unverified");
+  assert.equal(fConfR3Dup2Orig.provenanceStatus, "unverified", "confirmed fixture line 6 (original claim) must stay unverified");
+  assert.equal(fConfR3Dup2R1.provenanceStatus, "unverified", "confirmed fixture line 6 (round:1 claim) must stay unverified");
+  assert.equal(fConfR3Between.provenanceStatus, "corrected", "confirmed fixture distinct new line 5 must correct to round:1");
+  assert.equal(fConfR3Between.verifiedProvenance, "round:1");
+  assert.equal(fConfR3Tail.provenanceStatus, "corrected", "confirmed fixture distinct original line 8 must correct to original");
+  assert.equal(fConfR3Tail.verifiedProvenance, "original");
+  assert.equal(fConfR2Dup1.provenanceStatus, "unverified", "confirmed fixture round 2 line 3 must stay unverified");
+  assert.equal(fConfR2Dup2.provenanceStatus, "unverified", "confirmed fixture round 2 line 5 must stay unverified");
+
+  // Asymmetric insertion, leading/trailing duplicates.
+  assert.equal(fAsymDup1.provenanceStatus, "unverified", "asymmetric insertion outside-hunk copy must stay unverified");
+  assert.equal(fAsymDup2.provenanceStatus, "unverified", "asymmetric insertion inside-hunk copy must stay unverified");
+  assert.equal(fAsymBetween.provenanceStatus, "verified");
+  assert.equal(fAsymBetween.verifiedProvenance, "round:1");
+  assert.equal(fAsymTail.provenanceStatus, "verified");
+  assert.equal(fAsymTail.verifiedProvenance, "original");
+  assert.equal(fLeadDup1.provenanceStatus, "unverified", "leading duplicate copy 1 must not be stripped as unique prefix");
+  assert.equal(fLeadDup2.provenanceStatus, "unverified", "leading duplicate copy 2 must stay unverified");
+  assert.equal(fLeadTail.provenanceStatus, "verified");
+  assert.equal(fTrailDup1.provenanceStatus, "unverified", "trailing duplicate copy 1 must stay unverified");
+  assert.equal(fTrailDup2.provenanceStatus, "unverified", "trailing duplicate copy 2 must not be stripped as unique suffix");
+  assert.equal(fTrailHead.provenanceStatus, "verified");
+
+  // Deletion and replacement ambiguity inside and outside hunks.
+  assert.equal(fDelDup.provenanceStatus, "unverified", "surviving copy after deleting duplicate separated by mid_del must stay unverified");
+  assert.equal(fDelTail.provenanceStatus, "verified");
+  assert.equal(fRepAddDup1.provenanceStatus, "unverified", "replacement copy 1 must stay unverified");
+  assert.equal(fRepAddDup2.provenanceStatus, "unverified", "replacement copy 2 inside hunk must stay unverified");
+  assert.equal(fRepAddNew2.provenanceStatus, "verified");
+  assert.equal(fRepAddTail.provenanceStatus, "verified");
+  assert.equal(fRepDelDup.provenanceStatus, "unverified", "replacement surviving one of two prior duplicates must stay unverified");
+  assert.equal(fRepDelNew2.provenanceStatus, "verified");
+  assert.equal(fRepDelTail.provenanceStatus, "verified");
+
+  // Swap ambiguity.
+  assert.equal(fSwapB.provenanceStatus, "unverified", "swapped line B has equal-cost alternative origin and must stay unverified");
+  assert.equal(fSwapA.provenanceStatus, "unverified", "swapped line A has equal-cost alternative origin and must stay unverified");
+  assert.equal(fSwapTail.provenanceStatus, "verified");
+
+  // Unambiguous duplicate separated by unchanged anchor.
+  assert.equal(fAncOrigDup.provenanceStatus, "verified", "anchored original duplicate must still verify");
+  assert.equal(fAncOrigDup.verifiedProvenance, "original");
+  assert.equal(fAncNewDup.provenanceStatus, "verified", "anchored newly added duplicate must still verify");
+  assert.equal(fAncNewDup.verifiedProvenance, "round:1");
+
+  // Multi-round prior fix preserved while duplicated prior fix stays unverified.
+  assert.equal(fMultiDup1.provenanceStatus, "unverified", "ambiguous duplicate 1 of round-1 fix must stay unverified");
+  assert.equal(fMultiDup2.provenanceStatus, "unverified", "ambiguous duplicate 2 of round-1 fix must stay unverified");
+  assert.equal(fMultiBetween.provenanceStatus, "verified");
+  assert.equal(fMultiBetween.verifiedProvenance, "round:2");
+  assert.equal(fMultiAnchor.provenanceStatus, "verified", "unambiguous shifted round-1 fix must preserve round:1 attribution");
+  assert.equal(fMultiAnchor.verifiedProvenance, "round:1");
+  assert.equal(fMultiTail.provenanceStatus, "verified");
+  assert.equal(fMultiTail.verifiedProvenance, "original");
+
+  // 4b. Bounded runtime/memory: large file with small localized edit verifies;
+  //     wide chaotic diff exceeding alignment DP cell budget fails closed cleanly.
+  const largeBase = Array.from({ length: 4000 }, (_, i) => `row_${i + 1}();`);
+  const wideA = Array.from({ length: 2200 }, (_, i) => (i % 2 === 0 ? "dup" : `old_${i}();`));
+  const wideB = Array.from({ length: 2200 }, (_, i) => (i % 2 === 0 ? "dup" : `new_${i}();`));
+  const hLarge1 = commit(
+    {
+      "src/large-local.js": `${largeBase.join("\n")}\n`,
+      "src/wide-budget.js": `${wideA.join("\n")}\n`,
+    },
+    "feat: large bounded-budget fixtures",
+  );
+  const hLarge2 = commit(
+    {
+      "src/large-local.js": ["hdr_1();", "hdr_2();", ...largeBase].join("\n") + "\n",
+      "src/wide-budget.js": `${wideB.join("\n")}\n`,
+    },
+    "fix: localized shift and wide chaotic rewrite",
+  );
+  const largeLedger = ledgerBetween(1, hLarge1, hLarge2);
+  const fLargeShift = { id: "c-r2-lg-1", round: 2, reviewedHead: hLarge2, path: "src/large-local.js", line: 3502, provenance: "original", fingerprint: "new" };
+  const fWideBudget = { id: "c-r2-lg-2", round: 2, reviewedHead: hLarge2, path: "src/wide-budget.js", line: 1100, provenance: "round:1", fingerprint: "new" };
+  applyVerification(
+    [
+      { round: 1, status: "complete", reviewedHead: hLarge1, findings: [] },
+      { round: 2, status: "complete", reviewedHead: hLarge2, findings: [fLargeShift, fWideBudget] },
+    ],
+    largeLedger,
+    { repoRoot: dir },
+  );
+  assert.equal(fLargeShift.provenanceStatus, "verified", "large file with small localized shift must verify within budget");
+  assert.equal(fLargeShift.verifiedProvenance, "original");
+  assert.equal(fWideBudget.provenanceStatus, "unverified", "wide diff exceeding alignment DP budget must fail closed as unverified");
+}
+
 console.log("shifted-line provenance checks OK");
 JS
 
