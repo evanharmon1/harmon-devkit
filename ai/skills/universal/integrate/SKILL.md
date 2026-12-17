@@ -1557,7 +1557,10 @@ timing (§2's first bullet), then begin the checks watch. Leave Project fields u
 
   For the owner half that follows a returned integrator result,
   `assets/drive-handoff.sh` composes the receipt, a supplied adjudication, the
-  round's evidence publication and the PR-body render in one resumable command;
+  round's evidence publication (binding canonical `run-<issue>-<name>` runs and
+  owned noncanonical current/retained planned lanes through
+  `dev-flow-support/assets/run-record.mjs`'s shared `resolveEvidenceDestination`
+  before any write) and the PR-body render in one resumable command;
   with `--promote`, it also runs `readiness-gate.sh`, server-side catch-up via
   `update-branch.sh` (with fresh CI and checker `carry` when eligible), and
   promotion through `promote.sh` (exiting `20` for `handoff-complete` only on

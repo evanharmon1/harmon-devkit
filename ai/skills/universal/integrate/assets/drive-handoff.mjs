@@ -268,7 +268,7 @@ async function main(o, bind, note) {
   }
   const read = (p) => JSON.parse(readFileSync(p, 'utf8'))
   const sha = (bytes) => createHash('sha256').update(bytes).digest('hex')
-  const { branchHead, assertRunOwner, checkSlateLock, stateRoot } = await import(pathToFileURL(join(support, 'run-record.mjs')).href)
+  const { branchHead, assertRunOwner, checkSlateLock, stateRoot, resolveEvidenceDestination } = await import(pathToFileURL(join(support, 'run-record.mjs')).href)
   const { codexRequired, classifyIntegrationFinders } = await import(pathToFileURL(join(support, 'lib/integration-finder-requirements.mjs')).href)
   const { retainedAuthorities } = await import(pathToFileURL(join(support, 'lib/integrator-review-authority.mjs')).href)
   const validator = join(support, 'validate-result-schemas.mjs')
@@ -301,7 +301,16 @@ async function main(o, bind, note) {
   if (entry.stage_transitions.at(-1).stage !== 'integration') stop(EXIT.blocked, `the run's active stage is ${entry.stage_transitions.at(-1).stage}, not integration`)
   if (entry.pr?.number !== Number(o.pr)) stop(EXIT.blocked, `the run is bound to PR ${entry.pr ? `#${entry.pr.number}` : 'nothing'}, not #${o.pr}`)
   const writer = (command, ...a) => must(`run-record ${command}`, run(process.execPath, [join(support, 'run-record.mjs'), command, '--slate', o.slate, '--session', o.session, '--run-id', o['run-id'], ...a], { env: { ...process.env, RUN_RECORD_OWNER_TOKEN: o.token } }), writerLocks)
-  const issue = /^run-([1-9][0-9]*)-/.exec(o['run-id'])?.[1]
+  const destination = resolveEvidenceDestination({
+    runDir: directory,
+    conductorRoot: root,
+    runId: o['run-id'],
+    branch: lane.branch,
+    repo: o.repo,
+    slate: o.slate,
+    execute,
+  })
+  const issue = String(destination.issue)
   const statePath = join(directory, 'drive-handoff.json')
   const readState = () => (existsSync(statePath) ? read(statePath) : null)
   const writeState = (nextState) => {
@@ -545,7 +554,6 @@ async function main(o, bind, note) {
   if (recorded().evidence !== undefined && evidenced() !== recorded().evidence) lost('an evidence comment')
   if (adjudicated() !== undefined && recorded().evidence === undefined && evidenced() !== undefined) confirm({ evidence: evidenced() })
   if (adjudicated() !== undefined && recorded().evidence === undefined) {
-    if (!issue) stop(EXIT.blocked, `run id ${o['run-id']} does not name its issue`)
     scratch = mkdtempSync(join(tmpdir(), 'drive-handoff-'))
     const table = must('render round-table', run('bash', [render, 'round-table', '--record', directory, '--stage', 'integration', '--round', String(round)])).stdout.trimEnd()
     const projection = { run_id: o['run-id'], stage: 'integration', round, reviewed_head: result.head, passes: [read(passPath)], adjudication: read(adjudicationPath).adjudications }
@@ -558,7 +566,7 @@ async function main(o, bind, note) {
     const redact = (value) => JSON.parse(must('gitleaks detect', run('gitleaks', ['detect', '--pipe', '--no-banner', '--exit-code', '0', '--report-format', 'json', '--report-path', '-',
       ...(existsSync(rules) ? ['--config', rules] : [])], { input: value })).stdout).reduce((clean, found) => clean.split(found.Secret).join(`[REDACTED:${found.RuleID}]`), value)
     writeFileSync(join(scratch, 'round.md'), redact(`**Dev flow v2 — integration round ${round}** · run \`${o['run-id']}\`\n\n${table}\n\n\`\`\`json\n${JSON.stringify(projection, null, 2)}\n\`\`\`\n`))
-    must('post-evidence', run('bash', [join(here, '../../review/assets/post-evidence.sh'), '--repo', o.repo, '--repo-root', root, '--run', runPath, '--branch', lane.branch,
+    must('post-evidence', run('bash', [join(here, '../../review/assets/post-evidence.sh'), '--repo', destination.repo, '--repo-root', root, '--run', runPath, '--branch', destination.branch,
       '--generation', String(pointer.generation), '--active-state', pointerPath, '--head', result.head, '--actor-id', o['actor-id'], '--role', 'integrator', '--finder', 'integrator',
       '--issue', issue, '--marker-file', join(scratch, 'marker.json'), '--body-file', join(scratch, 'round.md'), '--scratch-dir', scratch]), recordLocks)
     if (evidenced() === undefined) stop(EXIT.blocked, `post-evidence returned without registering the integration round ${round} marker`)

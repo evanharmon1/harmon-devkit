@@ -44,8 +44,10 @@
 # In order, each step skipped when this command's record and the live state
 # show it already done:
 #   1. capture the run's branch head and active generation, prove the slate
-#      owns the run and the token owns the slate lock, and require integration
-#      to be the active stage with this PR bound;
+#      owns the run and the token owns the slate lock, require integration
+#      to be the active stage with this PR bound, and resolve the authoritative
+#      evidence destination (canonical run-<issue>-<name> or latest validated
+#      owner plan's single matching current/retained lane) before any write;
 #   2. validate the result; require its head, the branch head and the live PR
 #      head to be one commit on an open draft, so a result on a moved head is
 #      answered by the head-moved stop whatever else it says; then take its
