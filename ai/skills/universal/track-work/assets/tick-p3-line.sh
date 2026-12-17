@@ -4,7 +4,7 @@
 # a line stays file-review-finding.sh's job; this helper owns the other edits.
 #
 # A P3 line is `- [ ] [CI] `<file>` — <finding> (from <source>)`, as the
-# filing helper writes it; every subcommand accepts only that shape.
+# filing helper writes it. Preserve any rendered top-level task marker.
 #
 #   list  --repo OWNER/REPO --repo-root DIR
 #         Read-only. Prints a JSON array of {"collector":N,"line":"- [ ] ..."}
@@ -88,7 +88,7 @@ esac
 [ "$cmd" = tick ] || [ "$dry_run" = 0 ] || usage
 [ "$cmd" = prune ] || [ "$execute" = 0 ] || usage
 # The one P3 line shape, shared by list, tick and prune.
-p3_re='^- \[ \] \[CI\] `([^`]+)` — [^[:space:]]'
+p3_re='^([-*+]|[0-9]{1,9}[.)]) \[ \] \[CI\] `([^`]+)` — [^[:space:]]'
 for line in "${lines[@]+"${lines[@]}"}"; do
     case "$line" in *$'\r'* | *$'\n'*) die "--line must be one line" ;; esac
     [[ "$line" =~ $p3_re ]] || die "--line must be an open P3 line: - [ ] [CI] \`<file>\` — <finding>"
@@ -122,7 +122,9 @@ analyze() {
         else if (start && !end) end = NR
         next
       }
-      section == "provenance" && !scope && sub(/^Collector scope: /, "") { scope = $0 }
+      section == "provenance" && !scope && tolower($0) ~ /^collector scope: area:/ {
+          scope = tolower(substr($0, length("Collector scope: ") + 1))
+      }
       END { printf "%d %d %s\n", start, end ? end : NR + 1, scope }
     ' "$1.structure"
 }
@@ -135,12 +137,12 @@ items() {
 # prints "<start> <end>" or fails.
 collector_bounds() {
     local start end scope
-    jq -e '.state == "OPEN" and (.title | startswith("(P3): ")) and
-        ([.labels[].name] | index("umbrella") != null)' "$1" >/dev/null || return 1
     analyze "$2" >"$tmp/bounds" || return 1
     read -r start end scope <"$tmp/bounds"
     [ "$start" -gt 0 ] && [[ "$scope" == area:* ]] || return 1
-    jq -e --arg area "$scope" '[.labels[].name] | index($area) != null' "$1" >/dev/null || return 1
+    jq -e --arg area "$scope" '.state == "OPEN" and (.title | startswith("(P3): ")) and
+        ([.labels[].name | ascii_downcase] | index("umbrella") != null and index($area) != null and
+         index("needs-triage") == null and index("human") == null)' "$1" >/dev/null || return 1
     printf '%s %s\n' "$start" "$end"
 }
 
@@ -153,7 +155,7 @@ if [ "$cmd" = list ]; then
         jq --argjson n "$n" '.[] | select(.number == $n)' "$tmp/found.json" >"$tmp/view.json"
         body_of "$tmp/view.json" >"$tmp/body.md"
         bounds="$(collector_bounds "$tmp/view.json" "$tmp/body.md")" || {
-            echo "tick-p3-line: skipped $repo#$n: no scope line, Acceptance criteria or readable body" >&2
+            echo "tick-p3-line: skipped $repo#$n: expected a classified, scoped agent collector with Acceptance criteria" >&2
             continue
         }
         # shellcheck disable=SC2086 # two numbers
@@ -180,11 +182,11 @@ if [ "$cmd" = tick ]; then
         die "$repo#$pr is not an open or merged same-repository pull request from branch '$branch'"
     line="${lines[0]}"
     [[ "$line" =~ $p3_re ]]
-    cited="${BASH_REMATCH[1]}"
+    cited="${BASH_REMATCH[2]}"
     [[ ! "$cited" =~ ^(.+):[0-9]+(-[0-9]+)?$ ]] || cited="${BASH_REMATCH[1]}"
     jq -e --arg f "$cited" '[.files[].path] | index($f) != null' "$tmp/pr.json" >/dev/null ||
         die "$repo#$pr does not change $cited, the file the line cites, or the PR lists 100 files or more"
-    done_line="- [x]${line#- \[ \]} — fixed in #$pr"
+    done_line="${line/\[ \]/[x]} — fixed in #$pr"
 fi
 
 # Reads the collector into $tmp/collector.md and its open and all items into
@@ -234,7 +236,7 @@ while :; do
     # criteria but top-level task lines and blank lines; anything else (a
     # nested item, a continuation line) is a hand edit, left to the operator.
     awk -v start="${bounds% *}" -v end="${bounds#* }" 'NR > start && NR < end && /[^[:space:]]/ &&
-        !/^- \[[ xX]\] / { bad = 1 } END { exit bad }' "$tmp/collector.md" ||
+        !/^([-*+]|[0-9]+[.)]) \[[ xX]\] / { bad = 1 } END { exit bad }' "$tmp/collector.md" ||
         die "refusing to $cmd: $repo#$collector Acceptance criteria holds an indented or non-task line; edit it by hand"
     [ "$cmd" = tick ] || [ "$(wc -l <"$tmp/tasks")" -gt "$(wc -l <"$tmp/targets")" ] ||
         die "pruning would leave $repo#$collector with no Acceptance criteria item; close the collector with groom's close op instead"

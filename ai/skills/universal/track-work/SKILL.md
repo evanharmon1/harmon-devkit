@@ -1239,7 +1239,8 @@ agent-writable `none` exists. An inapplicable axis leaves the filing incomplete.
 Read the reviewer's badge from the finding's **own text**, passing P0–P3 or
 `unbadged`; integration records still have `reviewer_priority: null`. Pass the
 orchestrator's adjudicated badge separately. Adjudicated P0→p0, P1→p1, P2→p2,
-P3→p3: `priority_ai` is always the lowercase adjudicated priority. The helper
+P3→p3 supply the lowercase priority when creating an issue. For P3 collector
+filings, omit `priority_ai` from the adjudication reference. The helper
 refuses unbadged + P3 because an unbadged finding is adjudicated at least P2.
 Nothing maps to p4. The issue body records the source PR (or branch before publication),
 reviewer (Codex cloud review, Gemini Code Assist, Claude Review, or the local
@@ -1276,7 +1277,7 @@ area. The helper adds one line to that area's **P3 collector**:
 - [ ] [CI] `<file>` — <finding> (from <source PR or branch>)
 ```
 
-The collector is the one open issue labelled `umbrella` plus the area label,
+Use the lowest-numbered open issue labelled `umbrella` plus the area label
 whose title starts `(P3):` and whose `## Provenance` holds the line
 `Collector scope: <area label>`. The helper reads the scope line, the headings
 and the criteria through the shared structure pass, so text inside a fence is
@@ -1289,27 +1290,29 @@ helper files `(P3): Polish open findings in <area>` through the same preflight,
 receipt, classification and read-back pipeline as any other filing. The
 metadata checker derives `needs-triage` on the create receipt. Triage keeps it
 with `--defer-triage-removal` until the helper verifies the first line and
-stored classification, then `--reconcile` removes it from the winning collector.
+stored classification, then `--reconcile` removes it from the new collector.
 This reservation is best-effort. For a non-bot filing login omitted from
 `CLASSIFICATION_AGENT_LOGINS`, the classification event workflow can run
 `classification-reconcile.mjs` and clear the marker before read-back once the
 required classification is present. Include the login in that repository or
 organization variable's JSON array to exclude its events from reconciliation.
 
-For a collector filing, record only `{type: issue_number, value: <verified
-collector number>}` in the adjudication reference and omit `priority_ai`.
+For a collector filing, record only `{type: issue_number, value: <collector
+reference>}` in the adjudication and omit `priority_ai`. Use the verified
+number as a string in the PR repository and `owner/repo#<n>` for a collector
+in another repository.
 The helper writes and verifies the collector's Priority (AI) only on creation.
 
 Discovery reads the paginated GraphQL `repository.issues` connection for open
 umbrellas. Label search can still return closed duplicates. Match labels and
 the scope case-insensitively. On adoption, verify the stored personal `task` label or
-organization `Task` type and refuse `human` or `needs-triage`. Two collectors
-already present before filing require manual reconciliation. If first creates
-race, the lowest number wins. The later creator waits briefly for the winner's
-classification, verifies its own line there, then closes only its own unchanged
-duplicate with a pointer to the winner. After closure it re-reads the winner,
-restores a missing line and requires the finding exactly once. A failed check
-leaves the filing unconfirmed. Inspect the printed issue before retrying.
+organization `Task` type and refuse `human` or `needs-triage`. When first
+creations race, each writer verifies and returns its own open collector.
+Leave every original line in place. Comment on each extra collector pointing
+to the lowest number and report it for a human merge. Subsequent filings
+append to the lowest number once it is classified, even if an earlier wait
+expired and an extra still carries `needs-triage`. Inspect the printed issue
+before retrying a failed filing.
 
 Before its first read, the helper requires a `--repo-root` remote matching
 `--repo`, on github.com: a `GH_HOST` naming another host is refused. A line
@@ -1351,7 +1354,9 @@ An all-P3 group needs no separate issue.
 collector. It accepts only lines of the shape above, changes only the lines it
 names, proves every other line unchanged, and uses the append's re-read, byte
 compare and read-back. It reads collectors through the same structure pass, so
-fenced text is never a line.
+fenced text is never a line. It matches labels and scope case-insensitively,
+skips `human` and `needs-triage` collectors and preserves the rendered task
+marker (`-`, `*`, `+`, `1.` or `1)`) when ticking.
 
 - **`list`** (read-only) prints every open P3 line of every open, scoped
   `(P3):` collector as `[{"collector":N,"line":"- [ ] …"}]`, and reports any
