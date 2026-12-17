@@ -421,6 +421,20 @@ for phase in hold release mixed-case; do
     fi
 done
 echo 'PASS: triage holds the marker until separate reconciliation'
+sed 's/"value": "needs-triage"/"value": "Needs-Triage"/' label-registry.json >"$tmp/mixed-marker.json"
+for action in add remove; do
+    rc=0
+    env PATH="$tmp/bin:$PATH" FR_OWNER=personal FR_CALLS="$tmp/calls" FR_MARKER=Needs-Triage \
+        ai/skills/universal/triage/assets/triage-apply.sh label --repo owner/repo --issue 42 \
+        --manifest "$tmp/mixed-marker.json" "--$action" Needs-Triage >"$tmp/plan" 2>&1 || rc=$?
+    if [ "$action" = add ]; then
+        [ "$rc" = 6 ] && grep -q 'needs-triage is derived' "$tmp/plan" ||
+            fail "explicit marker add on a complete issue (exit $rc): $(cat "$tmp/plan")"
+    else
+        [ "$rc" = 0 ] && grep -q "would remove 'Needs-Triage'" "$tmp/plan" ||
+            fail "explicit marker removal (exit $rc): $(cat "$tmp/plan")"
+    fi
+done
 for owner in personal organization; do
     echo '[]' >"$tmp/collectors.json"
     real_preflight=1 use_real_receipt=1
@@ -687,8 +701,23 @@ for owner in personal organization; do
     scenario=pointer-present
     [ "$(run_helper)" = 0 ] || fail 'existing pointer refused'
     ! grep -Eq '^gh issue (edit|comment|close|create) ' "$tmp/calls" || fail 'retry duplicated a pointer or finding'
-    scenario=pointer-fail
+    scenario=pointer-fail p3_file=docs/pointer.md
     [ "$(run_helper)" != 0 ] || fail 'failed pointer reported success'
+    [ "$(cat "$tmp/out")" = 7 ] && grep -Fxq -- "$(p3_line ' ' "$p3_file")" "$tmp/collector.md" ||
+        fail 'failed pointer lost the successful append or its collector number'
+    # A concurrent creator kept the sole copy on an extra collector. Replay
+    # must find it there, even after a lane ticks the original line.
+    scenario=pointer-present p3_file=docs/extra.md
+    for state in open ticked; do
+        original="$(p3_line ' ' "$p3_file")"
+        [ "$state" = open ] || original="$(p3_line x "$p3_file") — fixed in #20"
+        jq --rawfile seed "$tmp/seed.md" --arg line "$original" '.[0:2] + [.[0] | .number = 43 |
+            .body = ($seed | sub("## Acceptance criteria"; "## Acceptance criteria\n\n" + $line))]' \
+            "$tmp/collectors.json" >"$tmp/replay.json"
+        mv "$tmp/replay.json" "$tmp/collectors.json"
+        [ "$(run_helper)" = 0 ] && [ "$(cat "$tmp/out")" = 43 ] || fail "replay $state: $(cat "$tmp/err")"
+        ! grep -Eq '^gh issue (edit|comment|close|create) ' "$tmp/calls" || fail "replay $state wrote a duplicate"
+    done
     scenario=normal
     unset p3_file
     # Refused before any dependency runs.
@@ -825,7 +854,8 @@ tick="$tmp/skills/track-work/assets/tick-p3-line.sh"
 git init -q "$p3/repo"
 git -C "$p3/repo" remote add origin https://github.com/owner/repo.git
 git -C "$p3/repo" checkout -q -b feat/p3
-git -C "$p3/repo" -c user.name=Fixture -c user.email=fixture@example.com commit -qm 'test: empty fixture' --allow-empty
+git -C "$p3/repo" -c user.name=Fixture -c user.email=fixture@example.com \
+    -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm 'test: empty fixture' --allow-empty
 cat >"$p3/bin/gh" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -937,11 +967,18 @@ grep -Fq 'not a P3 line: - [ ] [HUMAN] Confirm the wording by hand' "$p3/err" ||
 [ "$(tp_edits)" = 0 ] || fail 'p3 list wrote'
 echo 'PASS: tick-p3-line list reads the open P3 lines of scoped collectors'
 
+for marker in '0.' '0)' '00.'; do
+    sed "s/^- /$marker /" "$p3/single.md" >"$p3/body.md"
+    [ "$(tp_run list)" = 0 ] && jq -e '. == []' "$p3/out" >/dev/null || fail "listed a $marker task"
+    [ "$(tp_run tick --collector 7 --line "$marker${line_a#-}" --pr 20)" != 0 ] &&
+        grep -q 'must be an open P3 line' "$p3/err" || fail "accepted a $marker tick"
+done
+tp_reset
 tp_scenario=pending
 [ "$(tp_run list)" = 0 ] && jq -e '. == []' "$p3/out" >/dev/null || fail 'listed a pending collector'
 [ "$(tp_run tick --collector 7 --line "$line_a" --pr 20)" != 0 ] && [ "$(tp_edits)" = 0 ] ||
     fail 'ticked a pending collector'
-for marker in '-' '*' '+' '1.' '1)'; do
+for marker in '-' '*' '+' '1.' '1)' '01.'; do
     tp_reset
     alt="$marker${line_a#-}"
     sed -e "s/^- \\[ \\] \\[CI\\] \`scripts/$marker [ ] [CI] \`scripts/" \

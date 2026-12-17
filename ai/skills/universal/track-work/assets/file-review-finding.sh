@@ -322,7 +322,17 @@ report_extras() {
     done
 }
 append_finding() {
-    local appended tries edit
+    local appended tries edit winner="${matches%% *}"
+    # A retained extra can hold the only copy, including a ticked one.
+    for collector in $matches; do
+        [ "$collector" != "$winner" ] || continue
+        read_collector extra
+        if [ "$(count_key)" -gt 0 ]; then
+            echo "file-review-finding: already collected in $repo#$collector" >&2
+            return 0
+        fi
+    done
+    collector="$winner"
     read_collector
     appended=0 tries=0
     # Append after the section's last rendered line. An issue-body edit is
@@ -362,12 +372,11 @@ if [ "$collect" = 1 ]; then
     fi
     discover
     if [ -n "$matches" ]; then
-        collector="${matches%% *}"
         append_finding
+        printf '%s\n' "$collector"
         report_polish
         report_extras
         printf 'file-review-finding: verified P3 finding on %s#%s\n' "$repo" "$collector" >&2
-        printf '%s\n' "$collector"
         exit 0
     fi
     # No open collector: file one through the ordinary pipeline below.

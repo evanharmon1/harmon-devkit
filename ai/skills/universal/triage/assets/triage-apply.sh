@@ -503,6 +503,19 @@ in_list() {
     grep -qxF -- "$1" <<<"$2"
 }
 
+# Only this derived marker has case-insensitive request semantics.
+is_triage_marker() {
+    [[ "$1" == [Nn][Ee][Ee][Dd][Ss]-[Tt][Rr][Ii][Aa][Gg][Ee] ]]
+}
+
+request_allowed() {
+    if is_triage_marker "$1"; then
+        grep -iqxF needs-triage <<<"$2"
+    else
+        in_list "$1" "$2"
+    fi
+}
+
 # Print an unambiguous internal state: "unset" or "set:<name>". A prefix is
 # required because organization-defined Type names may themselves be "none"
 # or "null"; those names must never collide with the empty-slot sentinel.
@@ -1006,8 +1019,7 @@ cmd_label() {
         case "$l" in
         *,*) die 4 "refused: '$l' contains a comma — gh would split its removal" ;;
         human) human_remove=1 ;;
-        needs-triage) ;;
-        *) die 2 "--remove accepts only needs-triage or human (got '$l')" ;;
+        *) is_triage_marker "$l" || die 2 "--remove accepts only needs-triage or human (got '$l')" ;;
         esac
     done
     if [ "$human_remove" -eq 1 ]; then
@@ -1048,12 +1060,12 @@ cmd_label() {
     local allowlist
     allowlist="$(allowlist_compute "$repo" "$manifest")"
     for l in "${adds[@]+"${adds[@]}"}"; do
-        in_list "$l" "$allowlist" ||
+        request_allowed "$l" "$allowlist" ||
             die 4 "refused: '$l' is not on the triage write-allowlist"
     done
     # Removal is a write too: effective writers must grant each requested label.
     for l in "${removes[@]+"${removes[@]}"}"; do
-        in_list "$l" "$allowlist" ||
+        request_allowed "$l" "$allowlist" ||
             die 4 "refused: this repo's manifest or live fallback does not grant" \
                 "agents '$l', so triage may not remove it either"
     done
@@ -1063,7 +1075,7 @@ cmd_label() {
     local nt_explicit_add=0 nt_explicit_remove=0
     label_adds=()
     for l in "${adds[@]+"${adds[@]}"}"; do
-        if [ "$l" = "needs-triage" ]; then
+        if is_triage_marker "$l"; then
             nt_explicit_add=1
         else
             label_adds+=("$l")
@@ -1071,7 +1083,7 @@ cmd_label() {
     done
     adds=("${label_adds[@]+"${label_adds[@]}"}")
     for l in "${removes[@]+"${removes[@]}"}"; do
-        [ "$l" != "needs-triage" ] || nt_explicit_remove=1
+        is_triage_marker "$l" && nt_explicit_remove=1
     done
     [ "$nt_explicit_add" -eq 0 ] || [ "$nt_explicit_remove" -eq 0 ] ||
         die 2 "needs-triage cannot be both added and removed"
