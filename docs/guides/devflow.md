@@ -390,8 +390,10 @@ parameter keys are closed by the schema and reader.
 ## Breadth and spend
 
 The selected `[breadth.*]` envelope bounds total agent runs and parallelism.
-Both v2 and v3 check whether the strategy fits the numeric limits. V2 counts
-the lane lead, while v3 excludes the lead from both limits. V2 also checks
+Both v2 and v3 check whether the strategy fits the numeric limits. For
+lead-and-workers, v2 counts the lane lead while v3 excludes it from both
+limits; for independent-proposals both versions count every proposer and add
+one run only for synthesis. V2 also checks
 council's distinct-family requirement against the configured implementation
 pool, the implementer role's eligible families and tier, and the registry.
 V3 does not yet check that requirement.
