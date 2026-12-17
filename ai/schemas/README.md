@@ -459,9 +459,11 @@ sequence checks below run; those later checks remain script responsibilities.
   values live in the one `run.schema.json` document), so it always runs, not
   only when extra CLI context is supplied.
 - **Filed review issue priority** — an adjudication `reference` with type
-  `issue_number` may carry `priority_ai` (`p0`–`p3`). New `file` adjudications
-  must record the value the helper reports, as the integrate/review procedures
-  require. The schema keeps it optional so retained schema-2 records without
+  `issue_number` may carry `priority_ai` (`p0`–`p3`). New standalone `file`
+  adjudications record the value the helper reports. For P3 collector filings,
+  omit `priority_ai`. Use the verified number as a string within the PR
+  repository and `owner/repo#<n>` for a collector in another repository.
+  The schema keeps the priority optional so retained schema-2 records without
   this field remain valid. It records the value actually written by
   `track-work/assets/file-review-finding.sh` through triage-apply, from the
   adjudicated badge in lowercase (unbadged + P3 is refused before creation).

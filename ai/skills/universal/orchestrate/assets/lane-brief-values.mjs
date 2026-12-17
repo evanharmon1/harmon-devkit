@@ -8,7 +8,7 @@ import { pathMatches, effectiveFence, mayOverlap } from '../../dev-flow-support/
 
 // An open P3 collector line, as track-work's file-review-finding.sh appends it
 // and tick-p3-line.sh list reports it. The cited file may carry `:line`.
-const P3_LINE = /^- \[ \] \[CI\] `([^`]+)` — \S.*$/
+const P3_LINE = /^(?:[-*+]|[0-9]{1,9}[.)]) \[ \] \[CI\] `([^`]+)` — \S.*$/
 const p3File = (line) => P3_LINE.exec(line)[1].replace(/:\d+(?:-\d+)?$/, '')
 // The fence matcher does not resolve `.`/`..` or treat `\\` as a separator, so
 // a cited path that is not a plain relative path is never listed.

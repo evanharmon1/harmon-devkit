@@ -24,16 +24,16 @@ Stdout: created issue number, including on a post-create failure. Non-zero means
 unfinished filing: retain that number and resolve the blocker, never recreate.
 
 An adjudicated P3 is not filed on its own. Its line "- [ ] [CI] `PATH` — TITLE
-(from SOURCE)" goes to the one open collector for its single area:* label: the
+(from SOURCE)" goes to the lowest-numbered open collector for its area:* label: the
 issue labelled umbrella and that area whose title starts "(P3): " and whose
 rendered Provenance holds "Collector scope: <area label>"; fenced text never
 counts. P3 requires the task work type and refuses --label human. A line
 already there, ticked or not, is not appended again; the append is preflighted
 and its exact edit receipt verified. A collector still labelled needs-triage is
 a blocker. New collectors carry umbrella and needs-triage through verification.
-If first creates race, the later writer verifies its finding on the earliest
-collector and closes its own unchanged duplicate. Stdout is the winning number
-on success or the newly created number on a post-create failure.
+Concurrent creators keep their original lines on open collectors. Extras get
+a pointer to the earliest collector and are reported for a human merge.
+Stdout names the collector holding this finding, including after creation.
 When its open lines number more than N (default 10), stderr reports that a
 polish issue is due and names every open line.
 HELP
@@ -224,25 +224,18 @@ section_items() {
         awk -F: -v start="$start" -v end="$end" '$1 > start && $1 < end { sub(/^[0-9]+:/, ""); print }'
 }
 read_collector() {
-    local mode="${1:-ready}" attempt
-    for attempt in 1 2 3 4 5; do
-        gh issue view "$collector" --repo "$repo" --json state,title,labels,body >"$tmp/view.json" ||
-            die "could not read collector $repo#$collector"
-        jq -e --arg area "$area" '.state == "OPEN" and (.title | startswith("(P3): ")) and
-            ([.labels[].name | ascii_downcase] | index("umbrella") != null and
-             index($area) != null and index("human") == null)' "$tmp/view.json" >/dev/null ||
-            die "$repo#$collector is not an open agent $area P3 collector"
-        if jq -e 'any(.labels[]; (.name | ascii_downcase) == "needs-triage")' "$tmp/view.json" >/dev/null; then
-            [ "$mode" != pending ] || break
-            # Only a concurrent creator can be waiting on the earlier writer.
-            [ "$mode" = wait ] && [ "$attempt" -lt 5 ] ||
-                die "collector $repo#$collector still carries needs-triage; finish its classification first"
-            sleep "$attempt"
-        else
-            [ "$mode" != pending ] || die "collector $repo#$collector lost needs-triage before verification"
-            break
-        fi
-    done
+    local mode="${1:-ready}"
+    gh issue view "$collector" --repo "$repo" --json state,title,labels,body >"$tmp/view.json" ||
+        die "could not read collector $repo#$collector"
+    jq -e --arg area "$area" '.state == "OPEN" and (.title | startswith("(P3): ")) and
+        ([.labels[].name | ascii_downcase] | index("umbrella") != null and
+         index($area) != null and index("human") == null)' "$tmp/view.json" >/dev/null ||
+        die "$repo#$collector is not an open agent $area P3 collector"
+    if jq -e 'any(.labels[]; (.name | ascii_downcase) == "needs-triage")' "$tmp/view.json" >/dev/null; then
+        [ "$mode" != ready ] || die "collector $repo#$collector still carries needs-triage; finish its classification first"
+    else
+        [ "$mode" != pending ] || die "collector $repo#$collector lost needs-triage before verification"
+    fi
     if [ "$owner_type" = personal ]; then
         jq -e --rawfile types "$tmp/work-types" '
             ($types | ascii_downcase | split("\n")) as $known |
@@ -275,8 +268,7 @@ report_polish() {
         printf 'file-review-finding: polish line: %s\n' "$open_line" >&2
     done <"$tmp/open"
 }
-# Use the paginated open connection alone. Label search can still return
-# a just-closed duplicate and make a single collector look ambiguous.
+# Use the paginated open connection alone. Label search can return closed issues.
 discover() {
     local candidates candidate
     gh api graphql --paginate --slurp -f owner="${repo%%/*}" -f repo="${repo#*/}" \
@@ -290,7 +282,7 @@ discover() {
         }' >"$tmp/pages.json" || die "could not query $area collectors"
     jq -e 'map(.data.repository.issues) |
         if length > 0 and all(.[]; (.nodes | type == "array") and
-            all(.nodes[]; (.number | type == "number") and (.title | type == "string") and (.body | type == "string")))
+            all(.nodes[]; (.number | type == "number" and . > 0 and . == floor) and (.title | type == "string") and (.body | type == "string")))
             and .[-1].pageInfo.hasNextPage == false
         then [.[].nodes[] | select(.title | startswith("(P3): ")) |
             if .labels.pageInfo.hasNextPage == false then .labels = .labels.nodes
@@ -309,9 +301,29 @@ discover() {
         [ "$scope_found" = 0 ] || matches="${matches:+$matches }$candidate"
     done <<<"$candidates"
 }
+# unique_by(.number) orders matches numerically. Keep every creator's original
+# line in place, even if the earliest collector is still being classified.
+report_extras() {
+    local winner="${matches%% *}" collector pointer present
+    pointer="Please merge the findings here into $repo#$winner manually. New findings go there."
+    for collector in $matches; do
+        [ "$collector" != "$winner" ] || continue
+        echo "file-review-finding: human merge needed for $repo#$collector into $repo#$winner" >&2
+        read_collector extra
+        present="$(gh api --paginate --slurp "repos/$repo/issues/$collector/comments" |
+            jq -r --arg pointer "$pointer" 'any(.[][]; .body == $pointer)')" ||
+            die "could not read comments on $repo#$collector"
+        if [ "$present" = false ]; then
+            gh issue comment "$collector" --repo "$repo" --body "$pointer" >&2 </dev/null ||
+                die "could not point $repo#$collector to $repo#$winner"
+        elif [ "$present" != true ]; then
+            die "could not verify comments on $repo#$collector"
+        fi
+    done
+}
 append_finding() {
     local appended tries edit
-    read_collector "${1:-ready}"
+    read_collector
     appended=0 tries=0
     # Append after the section's last rendered line. An issue-body edit is
     # last-write-wins: re-reading right before the edit narrows the race
@@ -349,17 +361,15 @@ if [ "$collect" = 1 ]; then
         "$triage" work-types --repo "$repo" >"$tmp/work-types" || die "could not read work types"
     fi
     discover
-    case "$matches" in
-    *' '*) die "several open $area collectors ($matches); merge them before collecting" ;;
-    ?*)
-        collector="$matches"
+    if [ -n "$matches" ]; then
+        collector="${matches%% *}"
         append_finding
+        report_polish
+        report_extras
         printf 'file-review-finding: verified P3 finding on %s#%s\n' "$repo" "$collector" >&2
         printf '%s\n' "$collector"
-        report_polish
         exit 0
-        ;;
-    esac
+    fi
     # No open collector: file one through the ordinary pipeline below.
     title="(P3): Polish open findings in ${area#area:}"
     {
@@ -418,15 +428,11 @@ if [ "$collect" = 1 ] || [ "${#inapplicable[@]}" -gt 0 ]; then create+=(--label 
 issue_url="$("${create[@]}" </dev/null)" || exit $?
 issue="${issue_url##*/}"
 [[ "$issue" =~ ^[1-9][0-9]*$ ]] || die "create returned no issue number; inspect GitHub before retrying: $issue_url"
-# On any failure after creation retain its number. A successful concurrent
-# creator may instead need to return the earlier collector it appended to.
+printf '%s\n' "$issue"
 if [ "$collect" = 1 ]; then
-    trap 'printf "%s\n" "$issue"; rm -rf "$tmp"' EXIT
     [ "$(printf '%s' "$issue_url" | tr '[:upper:]' '[:lower:]')" = \
         "$(printf 'https://github.com/%s/issues/%s' "$repo" "$issue" | tr '[:upper:]' '[:lower:]')" ] ||
         die "unexpected collector URL; inspect GitHub before retrying: $issue_url"
-else
-    printf '%s\n' "$issue"
 fi
 
 incomplete() {
@@ -502,39 +508,16 @@ fi
 [ "${#inapplicable[@]}" -eq 0 ] || incomplete "inapplicable axes still need classification"
 if [ "$collect" = 1 ]; then
     # Keep the new issue unavailable until the independent checks above pass.
-    # If both writers saw an empty area, only the later one migrates its line.
     discover
     jq -e --argjson n "$issue" 'any(.[]; .number == $n)' "$tmp/direct.json" >/dev/null &&
         [[ " $matches " == *" $issue "* ]] || die "collector $repo#$issue not visible after creation"
-    winner="${matches%% *}"
-    if [ "$winner" = "$issue" ]; then
-        read_collector pending
-        [ "$(count_key)" = 1 ] || die "collector $repo#$issue lost its initial finding"
-        "$triage" label --repo "$repo" --issue "$issue" --reconcile --execute >&2 ||
-            incomplete "could not reconcile verified collector"
-        read_collector
-        [ "$(count_key)" = 1 ] || die "collector $repo#$issue lost its initial finding"
-    else
-        collector="$winner"
-        append_finding wait
-        [ "$(count_key)" = 1 ] || die "could not verify finding on $repo#$winner"
-        collector="$issue"
-        read_collector pending
-        jq -e --rawfile original "$tmp/body.md" --arg title "$title" '
-            .title == $title and (.body | gsub("\r"; "") | rtrimstr("\n")) == ($original | rtrimstr("\n"))
-        ' "$tmp/view.json" >/dev/null || die "duplicate $repo#$issue changed; refusing to close it"
-        gh issue close "$issue" --repo "$repo" --reason duplicate --comment "Duplicate of $repo#$winner" >&2 </dev/null ||
-            die "could not close duplicate $repo#$issue"
-        gh issue view "$issue" --repo "$repo" --json state | jq -e '.state == "CLOSED"' >/dev/null ||
-            die "could not verify closure of duplicate $repo#$issue"
-        # A third creator may have overwritten the transfer while we closed.
-        collector="$winner"
-        read_collector
-        if [ "$(count_key)" = 0 ]; then append_finding; fi
-        [ "$(count_key)" = 1 ] || die "could not verify finding on $repo#$winner after duplicate closure"
-        report_polish
-        issue="$winner"
-    fi
+    read_collector pending
+    [ "$(count_key)" = 1 ] || die "collector $repo#$issue lost its initial finding"
+    "$triage" label --repo "$repo" --issue "$issue" --reconcile --execute >&2 ||
+        incomplete "could not reconcile verified collector"
+    read_collector
+    [ "$(count_key)" = 1 ] || die "collector $repo#$issue lost its initial finding"
+    report_extras
     printf 'file-review-finding: verified P3 finding on %s#%s\n' "$repo" "$issue" >&2
 else
     printf 'file-review-finding: verified %s#%s with Priority (AI) %s\n' "$repo" "$issue" "$priority_ai" >&2

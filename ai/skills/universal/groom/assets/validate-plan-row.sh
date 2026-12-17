@@ -244,7 +244,7 @@ validate_p3_prune() {
     jq -e '.revision | type == "string" and test("^([0-9a-f]{40}|[0-9a-f]{64})$")' <<<"$row" >/dev/null 2>&1 ||
         die 2 "refused: #$issue p3-prune needs the full commit id its proposal was checked against as 'revision' (re-run p3-propose)"
     jq -e '(.lines | type == "array" and length > 0 and length == (unique | length) and
-            all(type == "string" and startswith("- [ ] ") and (test("[\r\n]") | not))) and
+            all(type == "string" and test("^([-*+]|[0-9]{1,9}[.)]) \\[ \\] ") and (test("[\r\n]") | not))) and
            (.reasons == null or ((.reasons | type == "array") and (.reasons | length) == (.lines | length) and
             (.reasons | all(type == "string"))))' <<<"$row" >/dev/null 2>&1 ||
         die 2 "refused: #$issue p3-prune needs a nonempty list of distinct one-line open lines ('- [ ] …'), and one reason per line when reasons are given"

@@ -139,15 +139,15 @@ case "$1 $2" in
     fi
     printf '%s\n' 'https://github.com/owner/repo/issues/42'
     ;;
-'issue close')
-    [ "$3" = 42 ] || exit 9
-    if [ "$FR_SCENARIO" = race-overwrite ]; then
-        # A third creator saved a stale copy just after our verified append.
-        sed 's|docs/second.md|docs/third.md|' "$FR_COLLECTOR_BODY" >"$FR_COLLECTOR_BODY.race"
-        mv "$FR_COLLECTOR_BODY.race" "$FR_COLLECTOR_BODY"
+'api --paginate')
+    [[ "$*" == *'/comments' ]] || exit 9
+    if [ "$FR_SCENARIO" = pointer-present ]; then
+        echo '[[{"body":"Please merge the findings here into owner/repo#7 manually. New findings go there."}]]'
+    else
+        echo '[[]]'
     fi
-    touch "$FR_ROOT/closed"
     ;;
+'issue comment') [ "$FR_SCENARIO" != pointer-fail ] || exit 9 ;;
 'issue edit')
     case "$*" in
     *--add-label\ needs-triage) ;;
@@ -162,16 +162,16 @@ case "$1 $2" in
 'issue view')
     if [[ "$*" == *'-q .labels[].name'* ]]; then
         printf '%s\n' task umbrella area:skills layer:logic domain:agent-workflow impact:medium \
-            risk:low complexity:s needs-triage tier:standard priority-ai:p3
+            risk:low complexity:s "${FR_MARKER:-needs-triage}" tier:standard priority-ai:p3
         exit 0
     fi
     if [ "$3" = 42 ] && [[ "$*" == *'--json state'* ]]; then
-        jq --argjson done "$([ -f "$FR_ROOT/reconciled" ] && echo true || echo false)" \
-            --argjson closed "$([ -f "$FR_ROOT/closed" ] && echo true || echo false)" \
-            --arg scenario "$FR_SCENARIO" '.[0] |
-            if $done then .labels |= map(select(.name != "needs-triage")) else . end |
-            if $closed then .state = "CLOSED" else . end |
-            if $scenario == "race-changed" then .body += "another edit" else . end' "$FR_ROOT/new.json"
+        jq --argjson done "$([ -f "$FR_ROOT/reconciled" ] && echo true || echo false)" '.[0] |
+            if $done then .labels |= map(select(.name != "needs-triage")) else . end' "$FR_ROOT/new.json"
+        exit 0
+    fi
+    if [ "$3" != 7 ] && [[ "$*" == *'--json state,title,labels,body'* ]]; then
+        jq --argjson n "$3" '.[] | select(.number == $n) | .state = "OPEN"' "$FR_COLLECTORS"
         exit 0
     fi
     if [[ "$*" == *'--json state,title,labels,body'* ]]; then
@@ -192,7 +192,7 @@ case "$1 $2" in
         jq --rawfile b "$FR_COLLECTOR_BODY.crlf" --arg scenario "$FR_SCENARIO" --argjson views "$views" '
             .[0] | {state: "OPEN", title, labels, body: $b} |
             if $scenario == "wrong-type" then .labels |= map(select(.name != "task"))
-            elif $scenario == "race-pending" and $views == 2 then .labels += [{name:"needs-triage"}]
+            elif $scenario == "timeout" then .labels += [{name:"Needs-Triage"}]
             else . end' "$FR_COLLECTORS"
         exit 0
     fi
@@ -269,7 +269,7 @@ run_helper() {
     : >"$tmp/calls"
     : >"$tmp/priority"
     : >"$tmp/new.json"
-    rm -f "$tmp/reconciled" "$tmp/closed"
+    rm -f "$tmp/reconciled"
     local work=bug
     # A P3 collector takes the task work type; p3_type=bug builds its refusal.
     [ "$adjudicated" != P3 ] || work="${p3_type:-task}"
@@ -406,16 +406,18 @@ git init -q "$mismatch"
 git -C "$mismatch" remote add origin https://github.com/someone/else.git
 badge=P2 adjudicated=P3 scenario=normal
 # Run the real triage planner on the same complete, marked issue in both phases.
-for phase in hold release; do
+for phase in hold release mixed-case; do
     args=(--priority-ai p3 --defer-triage-removal)
     [ "$phase" = hold ] || args=(--reconcile)
-    env PATH="$tmp/bin:$PATH" FR_OWNER=personal FR_CALLS="$tmp/calls" \
+    marker=needs-triage
+    [ "$phase" != mixed-case ] || marker=Needs-Triage
+    env PATH="$tmp/bin:$PATH" FR_OWNER=personal FR_CALLS="$tmp/calls" FR_MARKER="$marker" \
         ai/skills/universal/triage/assets/triage-apply.sh label --repo owner/repo --issue 42 \
         "${args[@]}" >"$tmp/plan" 2>&1 || fail "triage $phase: $(cat "$tmp/plan")"
     if [ "$phase" = hold ]; then
         ! grep -q "would remove 'needs-triage'" "$tmp/plan" || fail 'triage released an unverified collector'
     else
-        grep -q "would remove 'needs-triage'" "$tmp/plan" || fail "triage did not release: $(cat "$tmp/plan")"
+        grep -q "would remove '$marker'" "$tmp/plan" || fail "triage did not release: $(cat "$tmp/plan")"
     fi
 done
 echo 'PASS: triage holds the marker until separate reconciliation'
@@ -463,46 +465,34 @@ for owner in personal organization; do
             fail 'failed read-back still released collector'
     done
     scenario=normal
-    # A second writer is invisible until our create. Only our own new issue
-    # may close, after its line is confirmed on the earlier collector.
-    for scenario in race-pending race-overwrite race-changed race-edit-lost race-winner; do
+    # Each of three creators saw no collector before creating. When #42
+    # discovers the other two, prove no creator's line needs a body transfer.
+    for first in 7 42; do
         cp "$tmp/seed.md" "$tmp/collector.md"
         open_collectors
-        if [ "$scenario" = race-winner ]; then
-            sed 's/"number": 7/"number": 53/' "$tmp/collectors.json" >"$tmp/later"
-            mv "$tmp/later" "$tmp/collectors.json"
-        fi
-        p3_file=docs/second.md
-        result="$(run_helper)"
-        case "$scenario" in
-        race-pending | race-overwrite)
-            [ "$result" = 0 ] && [ "$(cat "$tmp/out")" = 7 ] || fail "race recovery: $(cat "$tmp/err")"
-            grep -Fq 'gh issue close 42 --repo owner/repo --reason duplicate --comment Duplicate of owner/repo#7' "$tmp/calls" ||
-                fail 'duplicate close missing pointer to winner'
-            [ "$(grep -Fxc -- "$(p3_line ' ' docs/second.md)" "$tmp/collector.md")" = 1 ] ||
-                fail "$scenario lost or duplicated the transferred line"
-            if [ "$scenario" = race-overwrite ]; then
-                [ "$(open_lines)" = 3 ] && grep -Fxq -- "$(p3_line ' ' docs/third.md)" "$tmp/collector.md" ||
-                    fail 'repair lost the third creator’s line'
-            else
-                [ "$(open_lines)" = 2 ] || fail 'two creators lost a line'
-            fi
-            grep -Fxq 'file-review-finding: verified P3 finding on owner/repo#7' "$tmp/err" ||
-                fail 'did not report the verified finding on the winner'
-            ;;
-        race-winner)
-            [ "$result" = 0 ] && [ "$(cat "$tmp/out")" = 42 ] || fail 'lowest collector did not win'
-            ! grep -q '^gh issue close ' "$tmp/calls" || fail 'winner closed another writer’s collector'
-            ;;
-        *)
-            [ "$result" != 0 ] && [ "$(cat "$tmp/out")" = 42 ] || fail "$scenario reported success or lost number"
-            ! grep -q '^gh issue close ' "$tmp/calls" || fail "$scenario closed unverified duplicate"
-            ;;
-        esac
+        jq --argjson first "$first" '.[0].number = (if $first == 7 then 7 else 53 end) |
+            [.[0], (.[0] | .number = 61 | .body |= sub("scripts/x.sh:3"; "docs/third.md"))]' \
+            "$tmp/collectors.json" >"$tmp/three.json"
+        mv "$tmp/three.json" "$tmp/collectors.json"
+        scenario=race-three p3_file=docs/second.md
+        [ "$(run_helper)" = 0 ] && [ "$(cat "$tmp/out")" = 42 ] || fail "three creators: $(cat "$tmp/err")"
+        [ -f "$tmp/reconciled" ] || fail 'new collector left unclassified'
+        ! grep -Eq '^gh issue (edit|close) ' "$tmp/calls" || fail 'a creator transferred or closed a finding'
+        jq -es 'add | length == 3 and all(.state != "CLOSED") and
+            (map(.body) | join("\n") | contains("scripts/x.sh:3") and contains("docs/second.md") and contains("docs/third.md"))' \
+            "$tmp/collectors.json" "$tmp/new.json" >/dev/null || fail 'a creator lost its original line'
+        extras=(42 61)
+        [ "$first" = 7 ] || extras=(53 61)
+        for extra in "${extras[@]}"; do
+            grep -q "^gh issue comment $extra .*owner/repo#$first " "$tmp/calls" || fail "missing pointer on $extra"
+            grep -Fq "human merge needed for owner/repo#$extra into owner/repo#$first" "$tmp/err" ||
+                fail "unreported extra $extra"
+        done
+        [ "$(grep -c '^gh issue comment ' "$tmp/calls")" = 2 ] || fail 'unexpected pointer count'
     done
     unset p3_file
     scenario=normal
-    echo "PASS: $owner concurrent creation, read-back and safe duplicate closure"
+    echo "PASS: $owner concurrent creators retain all lines and point to the lowest open collector"
     # Not this area's P3 collector: a (HUMAN) title, another scope, or a scope
     # line that only appears inside a fence.
     for decoy in human-title other-scope fenced-scope; do
@@ -682,9 +672,24 @@ for owner in personal organization; do
     scenario=normal
     jq '. + [.[0] | .number = 8]' "$tmp/collectors.json" >"$tmp/two.json"
     mv "$tmp/two.json" "$tmp/collectors.json"
-    [ "$(run_helper)" != 0 ] || fail 'two open collectors accepted'
-    grep -Fq 'several open area:skills collectors (7 8)' "$tmp/err" || fail 'duplicate collector diagnostic lost'
-    ! grep -q '^gh issue edit \|^gh issue create ' "$tmp/calls" || fail 'duplicate collectors were written'
+    # A previous creator timed out waiting for #7 and left #8 pending.
+    # Once #7 is ready, the extra must not prevent filing or get closed.
+    jq '.[1].labels += [{name:"needs-triage"}]' "$tmp/collectors.json" >"$tmp/pending.json"
+    mv "$tmp/pending.json" "$tmp/collectors.json"
+    scenario=timeout
+    [ "$(run_helper)" != 0 ] || fail 'pending lowest collector adopted'
+    ! grep -Eq '^gh issue (edit|create|close) ' "$tmp/calls" || fail 'pending collector mutated'
+    scenario=normal
+    [ "$(run_helper)" = 0 ] && [ "$(cat "$tmp/out")" = 7 ] || fail "retry: $(cat "$tmp/err")"
+    grep -Fxq -- "$(p3_line ' ' docs/w.md)" "$tmp/collector.md" || fail 'retry did not append to #7'
+    grep -q '^gh issue comment 8 .*owner/repo#7 ' "$tmp/calls" || fail 'missing pointer on retry'
+    ! grep -Eq '^gh issue (edit 8|close|create) ' "$tmp/calls" || fail 'retry changed the extra'
+    scenario=pointer-present
+    [ "$(run_helper)" = 0 ] || fail 'existing pointer refused'
+    ! grep -Eq '^gh issue (edit|comment|close|create) ' "$tmp/calls" || fail 'retry duplicated a pointer or finding'
+    scenario=pointer-fail
+    [ "$(run_helper)" != 0 ] || fail 'failed pointer reported success'
+    scenario=normal
     unset p3_file
     # Refused before any dependency runs.
     for refusal in no-file backtick body threshold two-areas no-area human bug-type; do
@@ -722,6 +727,14 @@ for rule in 'split out each adjudicated P3' '--adjudicated-priority P3' 'its own
     grep -Fq -- "$rule" <<<"$grouping" || fail "grouped filing lost: $rule"
 done
 echo 'PASS: mixed and all-P3 integration filing instructions'
+for guide in ai/skills/universal/{integrate,review,track-work}/SKILL.md ai/schemas/README.md; do
+    rules="$(tr -d '`' <"$guide" | tr -s '[:space:]' ' ')"
+    grep -Fq 'For P3 collector filings, omit priority_ai' <<<"$rules" || fail "$guide lost the collector exception"
+    grep -Fq 'owner/repo#<n>' <<<"$rules" || fail "$guide lost cross-repository collector references"
+done
+cmp ai/schemas/adjudication.schema.json ai/skills/universal/dev-flow-support/assets/schemas/adjudication.schema.json
+grep -Fq 'For P3 collector filings, omit priority_ai' ai/schemas/adjudication.schema.json ||
+    fail 'adjudication description lost the collector exception'
 badge=P2 adjudicated=P2
 # Exercise the helper's exact preflight argv and generated body against the
 # real checker. Only GitHub/network and the post-preflight writer are stubbed;
@@ -812,6 +825,7 @@ tick="$tmp/skills/track-work/assets/tick-p3-line.sh"
 git init -q "$p3/repo"
 git -C "$p3/repo" remote add origin https://github.com/owner/repo.git
 git -C "$p3/repo" checkout -q -b feat/p3
+git -C "$p3/repo" -c user.name=Fixture -c user.email=fixture@example.com commit -qm 'test: empty fixture' --allow-empty
 cat >"$p3/bin/gh" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -820,7 +834,9 @@ crlf() { while IFS= read -r l || [ -n "$l" ]; do printf '%s\r\n' "$l"; done <"$1
 view() {
     crlf "$TP_BODY" >"$TP_BODY.crlf"
     jq -n --rawfile b "$TP_BODY.crlf" --arg t "$TP_TITLE" \
-        '{number: 7, state: "OPEN", title: $t, labels: [{name: "umbrella"}, {name: "area:skills"}], body: $b}'
+        --arg scenario "$TP_SCENARIO" '{number: 7, state: "OPEN", title: $t,
+          labels: [{name: "Umbrella"}, {name: "AREA:Skills"}], body: $b} |
+          if $scenario == "pending" then .labels += [{name:"Needs-Triage"}] else . end'
 }
 case "$1 $2" in
 'issue list')
@@ -920,6 +936,33 @@ grep -Fq 'skipped owner/repo#8' "$p3/err" || fail 'a collector without a scope l
 grep -Fq 'not a P3 line: - [ ] [HUMAN] Confirm the wording by hand' "$p3/err" || fail 'a non-P3 open item was not reported'
 [ "$(tp_edits)" = 0 ] || fail 'p3 list wrote'
 echo 'PASS: tick-p3-line list reads the open P3 lines of scoped collectors'
+
+tp_scenario=pending
+[ "$(tp_run list)" = 0 ] && jq -e '. == []' "$p3/out" >/dev/null || fail 'listed a pending collector'
+[ "$(tp_run tick --collector 7 --line "$line_a" --pr 20)" != 0 ] && [ "$(tp_edits)" = 0 ] ||
+    fail 'ticked a pending collector'
+for marker in '-' '*' '+' '1.' '1)'; do
+    tp_reset
+    alt="$marker${line_a#-}"
+    sed -e "s/^- \\[ \\] \\[CI\\] \`scripts/$marker [ ] [CI] \`scripts/" \
+        -e 's/Collector scope: area:skills/COLLECTOR SCOPE: Area:SKILLS/' "$p3/seed.md" >"$p3/body.md"
+    [ "$(tp_run list)" = 0 ] && jq -e --arg l "$alt" '.[0].line == $l' "$p3/out" >/dev/null ||
+        fail "$marker list: $(cat "$p3/err")"
+    # Exercise proposal, row validation and revision binding with the real helpers.
+    if [ "$marker" = '1)' ]; then
+        groom="$PWD/ai/skills/universal/groom/assets/groom-apply.sh"
+        env PATH="$p3/bin:$PATH" TP_CALLS="$p3/calls" TP_BODY="$p3/body.md" TP_OTHER="$p3/other.md" \
+            TP_TITLE="$tp_title" TP_SCENARIO="" "$groom" p3-propose --repo owner/repo --repo-root "$p3/repo" \
+            >"$p3/prune.jsonl" || fail 'groom proposal failed'
+        jq -e --arg l "$alt" '.issue == 7 and (.lines | index($l) != null)' "$p3/prune.jsonl" >/dev/null ||
+            fail 'groom dropped an ordered task'
+        (cd "$p3/repo" && "$groom" apply-plan --repo owner/repo --plan-file "$p3/prune.jsonl" --log "$p3/groom.log") ||
+            fail 'groom rejected its own proposal'
+    fi
+    [ "$(tp_run prune --collector 7 --line "$alt")" = 0 ] || fail "$marker prune: $(cat "$p3/err")"
+    [ "$(tp_run tick --collector 7 --line "$alt" --pr 20)" = 0 ] || fail "$marker tick: $(cat "$p3/err")"
+    grep -Fxq -- "$marker${ticked_a#-}" "$p3/body.md" || fail "$marker changed during tick"
+done
 
 tp_reset
 [ "$(tp_run tick --collector 7 --line-file "$p3/line-a.txt" --pr 20 --dry-run)" = 0 ] ||

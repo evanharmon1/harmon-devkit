@@ -368,7 +368,7 @@ allowlist_compute() {
                 $2 !~ /^(impact|risk|complexity|priority-ai):/ &&
                 (($5 == "classification" && $7 == "true") ||
                  $5 == "work-type" ||
-                 ($5 == "workflow" && $2 == "needs-triage") ||
+                 ($5 == "workflow" && tolower($2) == "needs-triage") ||
                  ($3 == "human-work" && $2 == "human")) {
                     print $2
                 }' |
@@ -380,7 +380,8 @@ allowlist_compute() {
         live="$(live_labels "$repo")" ||
             die 2 "could not list the live labels of $repo"
         axis_values_recognized "$repo" "$manifest"
-        for wt in $FALLBACK_WORK_TYPES needs-triage human; do
+        grep -iqxF needs-triage <<<"$live" && printf '%s\n' needs-triage
+        for wt in $FALLBACK_WORK_TYPES human; do
             grep -qx "$wt" <<<"$live" && printf '%s\n' "$wt"
         done
         return 0
@@ -1177,7 +1178,7 @@ cmd_label() {
     }
     # plan_call's results (it assigns these; they outlive each call).
     local effective_adds=() effective_native_type="" notes=() field_writes=()
-    local pai_replace=0 tier_add="" tier_removes=() nt_add=0 nt_remove=0
+    local pai_replace=0 tier_add="" tier_removes=() nt_add=0 nt_remove=0 nt_label=""
     local label_change_adds=() label_change_removes=() org_field_writes=()
     local marker_first=0
     plan_call() {
@@ -1495,8 +1496,10 @@ cmd_label() {
 
         local nt_present=0 nt_granted=0
         nt_add=0 nt_remove=0
-        in_list needs-triage "$current" && nt_present=1
-        in_list needs-triage "$allowlist" && nt_granted=1
+        # Keep the stored spelling for the CLI's removal lookup.
+        nt_label="$(grep -ixF needs-triage <<<"$current" || true)"
+        [ -z "$nt_label" ] || nt_present=1
+        grep -iqxF needs-triage <<<"$allowlist" && nt_granted=1
         local missing_text
         missing_text="$(printf '%s; ' "${missing[@]+"${missing[@]}"}")"
         missing_text="${missing_text%; }"
@@ -1725,7 +1728,7 @@ cmd_label() {
             echo "DRY-RUN would remove '$l' from $repo#$issue"
         done
         [ "$nt_remove" -eq 0 ] ||
-            echo "DRY-RUN would remove 'needs-triage' from $repo#$issue"
+            echo "DRY-RUN would remove '$nt_label' from $repo#$issue"
         return 0
     fi
 
@@ -2084,10 +2087,10 @@ cmd_label() {
     fi
     if [ "$nt_remove" -eq 1 ]; then
         before_mutation
-        gh issue edit "$issue" --repo "$repo" --remove-label needs-triage \
+        gh issue edit "$issue" --repo "$repo" --remove-label "$nt_label" \
             >/dev/null </dev/null ||
             die 1 "write failed: gh issue edit $repo#$issue"
-        echo "APPLIED remove 'needs-triage' from $repo#$issue"
+        echo "APPLIED remove '$nt_label' from $repo#$issue"
     fi
 }
 
