@@ -396,7 +396,9 @@ A breadth table describes how wide one lane's work is.
 - **Finders per round.** `challenge_finders` and `review_finders` are counts.
   Each stage lists its finders in preference order, and a round runs the
   first N, preferring families that differ from each other and from the
-  implementer's.
+  implementer's. Only eligible primary finders count at resolution.
+  `finder_fallbacks` can replace a primary after its runtime retry fails.
+  A substitute fills that one slot and cannot create another.
 - **Enough finders by default.** The shipped stage lists hold three finders
   each, so every shipped level can be met. The second and third are `agent`
   finders this spec adds, and their names above are placeholders. One is
@@ -414,8 +416,13 @@ A breadth table describes how wide one lane's work is.
   key changes this, and a later PR review does not stand in for the stage.
 - **Sub-agent budget.** `max_parallel_agents` and `max_agent_runs` bound the
   agents a lane starts for its own purposes, such as exploration or a parallel
-  sub-task. The passes the flow itself dispatches are already bounded by
-  rounds and finders and do not spend this budget.
+  sub-task. The lane lead is the session itself and spends neither limit.
+  A `lead-and-workers` strategy therefore needs `min_agents - 1` workers.
+  For `independent-proposals` (council), all `min_agents` proposals count.
+  Check that count against `max_agent_runs` and, for parallel coordination,
+  `max_parallel_agents`. A separate council synthesis adds one run.
+  The passes the flow itself dispatches are bounded by rounds and finders
+  and do not spend this budget.
 
 ### Fixed invariants
 

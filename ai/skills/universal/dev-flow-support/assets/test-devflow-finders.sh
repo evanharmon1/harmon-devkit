@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { createHash } from 'node:crypto';
-const { readBranchPolicy, resolvePolicy, validateResolvedPolicy, crossValidate, crossValidateV3Finders } =
+const { readBranchPolicy, resolvePolicy, resolveStagePolicy, requireStageResolution, PolicyError, validateResolvedPolicy, crossValidate, crossValidateV3Finders } =
   await import(pathToFileURL(process.argv[2]));
 const fixture = process.argv[3];
 const root = process.argv[4];
@@ -260,6 +260,62 @@ for (const bad of [null, {}, {...evidence, available: []}, {...evidence, availab
 const repeated = structuredClone(policy);
 repeated.stage.review.finders = ['r', 'r'];
 assert.throws(() => resolve(repeated, evidence), /distinct nonempty finder names/);
+// Fallbacks can replace a failed slot at runtime, never increase the number
+// of available primaries or displace one on family preference.
+const fallback = structuredClone(policy);
+fallback.stage.review.finder_fallbacks = ['outside'];
+fallback.breadth.standard.review_finders = 2;
+const short = resolve(fallback, evidence);
+assert.deepEqual(short.run.breadth.review_selected.value, ['r']);
+assert.ok(short.exceptions.some((e) => e.code === 'finder-shortfall' && e.stage === 'review'));
+for (const mode of ['disclose', 'refuse']) {
+  fallback.breadth.on_shortfall = mode;
+  assert.throws(() => resolve(fallback, {...evidence, available: {a: 'gpt', outside: 'extra'}}), /stage.review.*finder unavailable/);
+}
+assert.throws(() => resolve(fallback, evidence), /stage.review.*1 usable of 2 requested/);
+// Positive evidence cannot rescue an ineligible finder, even if its family
+// would otherwise put it first. Check the selected IDs as well as errors.
+const mixed = structuredClone(v3);
+mixed.stage.challenge.finders = ['agent-a', 'codex-adversarial'];
+mixed.stage.review.finders = ['codex-verification'];
+mixed.breadth.standard.challenge_finders = 2;
+const finderEvidence = {implementer_family: 'gpt', available: {
+  'agent-a': 'claude', 'codex-adversarial': 'gpt', 'codex-verification': 'gpt',
+}};
+for (const [mutation, diagnostic] of [
+  [{kind: 'pr'}, /whose kind/], [{role: 'reviewer'}, /cannot run here/],
+  [{stages: ['review']}, /permits only/], [{surface: 'pr-cloud'}, /surface is pr-cloud/],
+]) {
+  const registryDoc = {...catalog, finders: [...catalog.finders, {...agent, ...mutation}]};
+  const result = resolvePolicy(mixed, {acceptSchemaV3: true, finderEvidence, registryDoc});
+  assert.match(result.cross_validation.errors.join(), diagnostic);
+  assert.deepEqual(result.run.breadth.challenge_selected.value, ['codex-adversarial']);
+  assert.deepEqual(result.exceptions.find((e) => e.code === 'finder-shortfall').selected, ['codex-adversarial']);
+  const hardError = (e) => e.constructor === PolicyError && e.message === result.cross_validation.errors.join('; ');
+  assert.throws(() => resolveStagePolicy(mixed, {registryDoc}), hardError);
+  assert.throws(() => requireStageResolution(result), hardError);
+}
+const malformed = resolvePolicy(mixed, {acceptSchemaV3: true, finderEvidence, registryDoc: {finders: {}}});
+assert.equal(malformed.run.breadth.challenge_selected, undefined);
+assert.match(malformed.cross_validation.indeterminate.join(), /finders is not an array/);
+assert.throws(() => resolvePolicy(mixed, {acceptSchemaV3: true, finderEvidence: {}, registryDoc: null}), /finderEvidence/);
+// A malformed registry leaves eligibility unknown, but cannot increase the
+// number of available primaries. An unrelated invalid fallback cannot turn a
+// hard shortage into PolicyIndeterminate at stage entry either.
+const shortage = structuredClone(mixed);
+shortage.breadth.on_shortfall = 'refuse';
+shortage.stage.challenge.finder_fallbacks = ['unknown-fallback'];
+for (const registryDoc of [{finders: {}}, {...catalog, finders: [...catalog.finders, agent]}]) {
+  for (const [available, message] of [
+    [{}, /stage.challenge.*finder unavailable/],
+    [{'codex-adversarial': 'gpt', 'codex-verification': 'gpt'}, /stage.challenge.*finder shortfall: 1 usable of 2 requested/],
+  ]) {
+    const opts = {acceptSchemaV3: true, registryDoc, finderEvidence: {...finderEvidence, available}};
+    for (const read of [resolvePolicy, resolveStagePolicy]) {
+      assert.throws(() => read(shortage, opts), (e) => e.constructor === PolicyError && message.test(e.message));
+    }
+  }
+}
 console.log('devflow-finders: v3 family preference, availability, shortfalls and disabled stages passed');
 // Exercise the actual CLI, including the trust boundary to an older closure.
 const scratch = mkdtempSync(`${tmpdir()}/devflow-finders.`);
@@ -358,6 +414,38 @@ try {
   assert.deepEqual(trusted.governing_inputs, [agent.prompt_file]);
   assert.deepEqual(trusted.run.breadth.challenge_selected.value, ['agent-a']);
   assert.equal(run(3, v3Path, ...v3Args, '--merge-base-policy', v3Path).governing_inputs, undefined);
+  const candidatePath = `${scratch}/candidate.toml`;
+  writeFileSync(candidatePath, v3Text.replace(/min_agents\s*= 2/, 'min_agents = 99'));
+  const strategyArgs = [...v3Args, '--strategy', 'orchestrate', ...baseArgs(v3Path)];
+  const overBudget = run(3, candidatePath, ...strategyArgs);
+  assert.deepEqual(overBudget.run, run(3, v3Path, ...strategyArgs).run);
+  assert.equal(overBudget.source, 'merge-base');
+  assert.deepEqual(overBudget.cross_validation.errors, []);
+  assert.match(overBudget.branch_cross_validation.errors.join(), /min_agents=99.*max_agent_runs >= 98/);
+  writeFileSync(candidatePath, v3Text.replace('["agent-a"]', '["codex-cloud"]'));
+  const candidate = run(3, candidatePath, ...v3Args, ...baseArgs(v3Path));
+  assert.deepEqual(candidate.run.breadth, trusted.run.breadth);
+  assert.deepEqual(candidate.cross_validation.errors, []);
+  assert.deepEqual(candidate.governing_inputs, [agent.prompt_file]);
+  assert.match(candidate.branch_cross_validation.errors.join(), /whose kind .*cannot run here/);
+  assert.ok(!candidate.branch_cross_validation.indeterminate.some((e) => e.includes('candidate finder references were not checked')));
+  assert.ok(candidate.branch_cross_validation.warnings.some((w) => w.code === 'finder-list-short' && w.stage === 'challenge'));
+  const textReport = spawnSync(process.execPath, [process.argv[2], 'resolve', '--policy', candidatePath,
+    '--registry', `${scratch}/candidate.json`, ...v3Args, ...baseArgs(v3Path)], {encoding: 'utf8'});
+  assert.equal(textReport.status, 3, textReport.stderr);
+  assert.match(textReport.stdout, /branch warning: \[finder-list-short\]/);
+  assert.match(textReport.stdout, /branch cross-validation errors/);
+  const v2Base = run(0, candidatePath, ...baseArgs(v2Path));
+  assert.deepEqual(v2Base.branch_cross_validation, candidate.branch_cross_validation);
+  const rejected = run(1, candidatePath, ...v3Args);
+  assert.equal(rejected.run.breadth.challenge_selected, undefined);
+  assert.match(rejected.cross_validation.errors.join(), /finder unavailable/);
+  // The same policy under two registries must only select from the base.
+  writeCatalog('candidate', {...agent, stages: ['review']});
+  const conflicting = run(3, v3Path, ...v3Args, ...baseArgs(v3Path));
+  assert.deepEqual(conflicting.run.breadth.challenge_selected.value, ['agent-a']);
+  assert.match(conflicting.branch_cross_validation.errors.join(), /permits only/);
+  writeCatalog('candidate', agent);
   for (const text of [
     v3Text.replace('["agent-a"]', '["codex-cloud"]'),
     v3Text.replace('["agent-a"]', '["agent-a"]\nfinder_fallbacks = ["codex-cloud"]'),

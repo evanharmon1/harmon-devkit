@@ -1108,6 +1108,16 @@ delete rolesless.harnesses.find((h) => h.slug === "codex-cli").roles;
 assert.deepEqual(poolErrors(["codex-cli"], rolesless), []);
 console.log("  ✓ gap 6 control: a fit harness, or one with no roles field, is accepted");
 
+for (const strategy of ["council", "panel"]) {
+    const doc = structuredClone(base);
+    doc.strategy[strategy] = doc.strategy.council;
+    doc.stage.implement.pool = ["codex-cli"];
+    const errors = crossValidate(resolvePolicy(doc, { strategy }), registry, null);
+    assert.ok(errors.includes(`[strategy.${strategy}].distinct_families requires 2 distinct eligible families in the implement-stage pool, ` +
+        "but only 1 (gpt) are available from fixed-family harnesses"));
+}
+console.log("  ✓ independent proposals require distinct families under either table name");
+
 // Controls: the refusals are no wider than the gaps.
 // #733: an absent spend pointer still means no spend policy, and a pointer
 // naming a present [spend.*] table still resolves.
@@ -1303,11 +1313,12 @@ fi
 # and --closure delegation ahead of any v3 code.
 echo "==> schema v3 resolves into the orchestration and run scopes (harmon-devkit#2261)"
 v3_base="$fixtures/v3/base.toml"
-if node --input-type=module - "$support/devflow-policy.mjs" "$v3_base" "$fixtures/policy.toml" \
+if node --input-type=module - "$support/devflow-policy.mjs" "$v3_base" "$fixtures/policy.toml" "$repo_root/.devflow.schema.json" \
     >"$scratch/v3-library.log" 2>&1 <<'JS'
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
-const { readBranchPolicy, resolvePolicy, detectShape, V3_SOURCES } = await import(pathToFileURL(process.argv[2]));
+const { readBranchPolicy, resolvePolicy, crossValidate, detectShape, V3_SOURCES, TOPOLOGY_FIELDS } = await import(pathToFileURL(process.argv[2]));
 const v3 = readBranchPolicy(process.argv[3]);
 const v2 = readBranchPolicy(process.argv[4]);
 const copy = (doc, edit = () => {}) => { const d = structuredClone(doc); edit(d); return d; };
@@ -1382,6 +1393,75 @@ for (const [name, edit, opts, want] of answers) {
   }
   console.log(`  ✓ ${name}`);
 }
+// #2467: the same topology has the same cost under any table name.
+// Cursory allows two runs and one concurrent agent in both fixtures.
+for (const [name, topology, min_agents, parallel, synthesis, v2Needs, v3Needs] of [
+  ["orchestrate", "lead-and-workers", 2, true, false, "max_parallel_agents >= 2", null],
+  ["team", "lead-and-workers", 2, true, false, "max_parallel_agents >= 2", null],
+  ["team", "lead-and-workers", 3, true, false, "max_agent_runs >= 3 and max_parallel_agents >= 3", "max_parallel_agents >= 2"],
+  ["team", "lead-and-workers", 3, false, false, "max_agent_runs >= 3", null],
+  ["team", "lead-and-workers", 4, false, false, "max_agent_runs >= 4", "max_agent_runs >= 3"],
+  ["panel", "independent-proposals", 2, false, false, null, null],
+  ["panel", "independent-proposals", 2, true, false, "max_parallel_agents >= 2", "max_parallel_agents >= 2"],
+  ["panel", "independent-proposals", 2, false, true, "max_agent_runs >= 3", "max_agent_runs >= 3"],
+]) {
+  const edit = (d) => {
+    d.strategy[name] = { topology, min_agents, ...(parallel && { coordination: "parallel-when-independent" }),
+      ...(topology === "independent-proposals" && { synthesis }) };
+  };
+  const options = { strategy: name, breadth: "cursory" };
+  const result = resolvePolicy(copy(v2, edit), options);
+  const errors = crossValidate(result, null, null).filter((e) => e.startsWith(`strategy "${name}"`));
+  assert.deepEqual(errors.map((e) => e.split(": needs ")[1]), v2Needs ? [v2Needs] : []);
+  if (v3Needs) assert.throws(() => resolve(edit, options), (e) => e.message.endsWith(`: needs ${v3Needs}`));
+  else assert.equal(resolve(edit, options).run.strategy.value, name);
+}
+console.log("  ✓ renamed strategies retain their topology costs and only v3 excludes the lead");
+for (const [name, topology] of [["orchestrate", "lead-and-worker"], ["council", undefined], ["team", "workers"]]) {
+  const edit = (d) => { d.strategy[name] = { min_agents: 20, ...(topology !== undefined && { topology }) }; };
+  const options = { strategy: name, breadth: "cursory" };
+  const diagnostic = `[strategy.${name}].topology`;
+  assert.ok(crossValidate(resolvePolicy(copy(v2, edit), options), null, null).some((e) => e.includes(diagnostic)));
+  assert.throws(() => resolve(edit, options), (e) => e.message.includes(diagnostic));
+}
+console.log("  ✓ v2 and v3 refuse missing and unknown strategy topologies under any name");
+for (const [name, topology, overrides, fields] of [
+  ["council", "single-agent", {}, ["selection", "synthesis", "min_agents", "distinct_families"]],
+  ["orchestrate", "single-agent", { min_agents: 20 }, ["coordination", "min_agents"]],
+  ["human-led", "human-directed", { synthesis: false }, ["synthesis"]],
+  ["council", "lead-and-workers", {}, ["selection", "synthesis", "distinct_families"]],
+  ["orchestrate", "lead-and-workers", { synthesis: true }, ["synthesis"]],
+]) {
+  const edit = (d) => { d.strategy[name] = { ...v2.strategy[name], topology, ...overrides }; };
+  const options = { strategy: name, breadth: "cursory" };
+  const expected = fields.map((field) => `[strategy.${name}].${field} is not allowed with topology ${topology}`);
+  const errors = crossValidate(resolvePolicy(copy(v2, edit), options), null, null);
+  assert.deepEqual(errors.filter((e) => e.startsWith(`[strategy.${name}]`)), expected);
+  assert.throws(() => resolve(edit, options), (e) => e.message === expected.join("; "));
+}
+for (const strategy of ["oneshot", "plan", "plan-approved", "human-led", "council", "orchestrate"]) {
+  const errors = crossValidate(resolvePolicy(v2, { strategy }), null, null);
+  assert.ok(!errors.some((e) => e.startsWith(`[strategy.${strategy}]`) || e.startsWith(`strategy "${strategy}"`)));
+  assert.equal(resolve((d) => { d.strategy[strategy] = v2.strategy[strategy]; }, { strategy }).run.strategy.value, strategy);
+}
+console.log("  ✓ v2 and v3 reject contradictory fields and accept all six shipped strategies");
+// Derive each topology's optional fields independently from the schema.
+const profile = JSON.parse(readFileSync(process.argv[5], "utf8")).$defs.strategy_profile;
+const optional = Object.keys(profile.properties).filter((field) => !profile.required.includes(field));
+const schemaFields = Object.fromEntries(profile.properties.topology.enum.map((topology) => {
+  const forbidden = new Set();
+  for (const rule of profile.allOf) {
+    const match = rule.if.properties.topology;
+    if (!(match.enum ?? [match.const]).includes(topology)) continue;
+    for (const { required } of rule.then.not?.anyOf ?? []) {
+      assert.equal(required.length, 1);
+      forbidden.add(required[0]);
+    }
+  }
+  return [topology, optional.filter((field) => !forbidden.has(field))];
+}));
+assert.deepEqual(TOPOLOGY_FIELDS, schemaFields);
+console.log("  ✓ reader topology fields match the strategy_profile schema");
 // #2264: static warnings include unselected levels. A usable shortfall is
 // separate and depends on the caller's evidence for the governing list.
 const finderEvidence = { implementer_family: "gpt", available: {
@@ -1401,6 +1481,9 @@ assert.deepEqual(wide.exceptions.filter((e) => e.code === "finder-shortfall").ma
 assert.equal(wide.warnings.length, 0);
 const governed = resolve((d) => { d.stage.challenge.finders = ["replacement"]; }, { mergeBaseDoc: v3, finderEvidence });
 assert.deepEqual(governed.run.breadth, narrow.run.breadth);
+assert.deepEqual(governed.warnings, []);
+assert.deepEqual(governed.branch_cross_validation.warnings.map((w) => w.breadth).sort(), ["deep", "forensic", "thorough"]);
+assert.ok(governed.branch_cross_validation.indeterminate.some((e) => e.includes("candidate finder references were not checked")));
 for (const [key, value] of [["challenge_finders", 0], ["review_finders", 1.5], ["max_parallel_agents", -1], ["max_agent_runs", "6"]]) {
   assert.throws(() => resolve((d) => { d.breadth.standard[key] = value; }), /must be a positive integer/);
 }

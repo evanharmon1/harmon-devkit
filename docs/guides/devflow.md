@@ -113,7 +113,11 @@ means no finder is usable. For each enabled stage, the reader selects from
 its configured list, preferring distinct families and families other than the
 implementer's. List order breaks ties. A `finder-list-short` warning identifies
 each breadth level that requests more finders than the stage lists, even if
-the run selected another level.
+the run selected another level. When a registry is supplied, eligibility at
+that stage is checked before family preference. Only primaries count toward
+availability. A `finder_fallbacks` entry can substitute for one primary after
+its runtime retry fails, so a usable fallback alone still leaves the stage
+unavailable at resolution.
 
 When at least one finder is usable but fewer than requested,
 `[breadth].on_shortfall = "disclose"` (the default) selects the available
@@ -123,8 +127,10 @@ too short. An enabled stage with no usable finder fails under either setting.
 
 `max_parallel_agents` limits concurrent sub-agents and `max_agent_runs` limits
 their total runs for the lane's own work. Neither counts the lane lead or
-review passes dispatched by the flow. V3 leaves compatibility between the
-strategy and this budget unchecked.
+review passes dispatched by the flow. The reader checks the strategy's
+topology against the run limit and, for parallel coordination, the concurrent
+limit. A lead with workers needs `min_agents - 1` sub-agents. A council needs
+all `min_agents` proposers, plus one run if it dispatches synthesis.
 
 A successful v3 resolution always exits 3 (resolved, indeterminate). Finder
 cross-validation runs when a registry is supplied: a listed finder that is
@@ -143,7 +149,10 @@ every operator selection, whichever shape each document is. A branch policy of
 the same shape is validated under those selections; one of the other shape is
 validated with none of them, because they name the governing document's tables.
 A branch that moves the policy to v3 therefore resolves the merge base's v2
-values, and `--run` or `--breadth` reaches that v2 base.
+values, and `--run` or `--breadth` reaches that v2 base. A v3 candidate's
+`finder-list-short` warnings and finder validation errors appear under
+`branch_cross_validation`. They are advisory. Only the governing registry
+can constrain the run's selection or supply its prompt paths.
 
 That holds only when the merge base already contains this reader. A v3
 migration branch whose merge base predates it is governed by an older reader,
@@ -381,12 +390,13 @@ parameter keys are closed by the schema and reader.
 ## Breadth and spend
 
 The selected `[breadth.*]` envelope bounds total agent runs and parallelism.
-For a v2 policy, a strategy whose `min_agents` cannot fit is incompatible;
-consumers report the incompatibility rather than substitute another topology
-or widen the envelope. Council's distinct-family requirement is checked against
-the configured implementation pool, the implementer role's eligible families
-and tier, and the registry, all for a v2 policy; a v3 resolution checks
-neither yet (see the v3 section above).
+Both v2 and v3 check whether the strategy fits the numeric limits. For
+lead-and-workers, v2 counts the lane lead while v3 excludes it from both
+limits; for independent-proposals both versions count every proposer and add
+one run only for synthesis. V2 also checks
+council's distinct-family requirement against the configured implementation
+pool, the implementer role's eligible families and tier, and the registry.
+V3 does not yet check that requirement.
 Confidence passes spend the rounds envelope rather
 than decrementing implementation breadth, but fail-closed validation still
 requires the numeric allowance to cover each configured primary finder's one
