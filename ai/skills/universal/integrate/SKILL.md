@@ -1438,9 +1438,10 @@ timing (§2's first bullet), then begin the checks watch. Leave Project fields u
   Priority. Require
   exit 0 and verified storage before recording a completed filing; on failure
   retain its printed issue number and report the blocker rather than recreating.
-  For every new adjudication `file` + `issue_number` reference, record
-  `reference.priority_ai` with the actual value the helper reports. The schema
-  keeps it optional only for retained records. Run settlement references remain
+  For a new standalone `file` + `issue_number` reference, record
+  `reference.priority_ai` with the actual value the helper reports. For P3
+  collector filings, omit `priority_ai` and use `owner/repo#<n>` as the value
+  when the collector is outside the PR repository. Run settlement references remain
   `{type, value}`; do not add a key their schema does not accept.
   Before filing one, **search
   the repo the follow-up is going into** — `track-work` §3 owns this step and
@@ -2223,7 +2224,9 @@ the document without it.
   `--adjudicated-priority P3`, its own `--file`, one-line finding as `--title`,
   reviewer, raw badge, source, one area label and complete task classification.
   Omit `--body-file`. For a collector filing, record only
-  `{type: issue_number, value: <verified collector number>}` and omit `priority_ai`.
+  `{type: issue_number, value: <collector reference>}` and omit `priority_ai`.
+  Use the verified number as a string within the PR repository and
+  `owner/repo#<n>` for a collector in another repository.
   If all findings are P3 and each cites a path, skip the grouped issue.
   Group only the remaining P0–P2 findings. From that group select the
   finding with the most severe adjudicated priority (ties: the first in the

@@ -878,7 +878,7 @@ p3_link_kind() {
 
 validate_p3_revision() {
     local repo="$1" row="$2" issue rev top line spec file at at_rev at_head kind
-    local cited_re='^- \[ \] \[CI\] `([^`]+)` — '
+    local cited_re='^([-*+]|[0-9]{1,9}[.)]) \[ \] \[CI\] `([^`]+)` — [^[:space:]]'
     issue="$(jq -r .issue <<<"$row")" rev="$(jq -r .revision <<<"$row")"
     top="$(git rev-parse --show-toplevel 2>/dev/null)" ||
         die 2 "p3-prune of $repo#$issue must be applied from inside a Git checkout of $repo"
@@ -887,7 +887,7 @@ validate_p3_revision() {
     while IFS= read -r line; do
         [[ "$line" =~ $cited_re ]] ||
             die 4 "refused as stale: p3-prune of $repo#$issue names a line citing no file, so its revision cannot be checked: $line"
-        spec="${BASH_REMATCH[1]}" file="${BASH_REMATCH[1]}"
+        spec="${BASH_REMATCH[2]}" file="${BASH_REMATCH[2]}"
         if [[ "$spec" =~ ^(.+):([0-9]+)(-[0-9]+)?$ ]]; then file="${BASH_REMATCH[1]}"; fi
         case "/$file/" in
         //* | */../* | *\\*)
@@ -1011,7 +1011,7 @@ cmd_p3_propose() {
         fi
         [ -z "$reason" ] || records+="$(jq -nc --argjson n "$collector" --arg l "$line" --arg r "$reason" \
             '{issue: $n, line: $l, reason: $r}')"$'\n'
-    done < <(jq -c '.[] | . as $e | ($e.line | capture("^- \\[ \\] \\[CI\\] `(?<spec>[^`]+)` — (?<rest>.*)$")) |
+    done < <(jq -c '.[] | . as $e | ($e.line | capture("^(?:[-*+]|[0-9]{1,9}[.)]) \\[ \\] \\[CI\\] `(?<spec>[^`]+)` — (?<rest>.*)$")) |
         {collector: $e.collector, line: $e.line, spec,
          tokens: [.rest | sub(" \\(from [^()]*\\)$"; "") | scan("`([^`]+)`") | .[0]]}' <<<"$listed")
     printf '%s' "$records" | jq -sc --arg rev "$revision" 'group_by(.issue)[] |

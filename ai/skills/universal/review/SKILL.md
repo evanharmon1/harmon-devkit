@@ -139,10 +139,10 @@ field). `priority_ai` is the lowercase adjudicated priority; unbadged + P3 is
 refused because an unbadged finding is adjudicated at least P2. No p4 mapping
 exists. Require exit 0;
 a partially created issue number is a blocker to resolve, never a reason to
-create again. Preserve the helper's issue number and actual Priority (AI) on
-its adjudication reference as `priority_ai`. Every new `file` + `issue_number`
-adjudication must carry the actual value the helper reports; the schema keeps
-it optional for retained records. This helper also handles every
+create again. For a new standalone `file` + `issue_number` adjudication, record
+the actual Priority (AI) as `priority_ai`. For P3 collector filings, omit `priority_ai`.
+Use the verified number as a string in the PR repository and `owner/repo#<n>`
+for a collector in another repository. This helper also handles every
 ordinary review finding filed as follow-up work; it does not change stage
 exit rules or the gating severity of an escalated P0/P1.
 
