@@ -1475,6 +1475,408 @@ for change in \
         fail "exit reader did not reject recovery mutation $change (exit $rc)"
 done
 
+echo "== shifted-line provenance verification across trusted local Git history =="
+SHIFT_TMP="${scratch}" node --input-type=module <<'JS'
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, writeFileSync, rmSync, unlinkSync } from "node:fs";
+import path from "node:path";
+import { applyVerification } from "./ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs";
+
+const baseTmp = path.join(process.env.SHIFT_TMP, "shifted-provenance");
+mkdirSync(baseTmp, { recursive: true });
+const gitEnv = {
+  ...process.env,
+  GIT_CONFIG_GLOBAL: path.join(baseTmp, "gitconfig"),
+  GIT_CONFIG_NOSYSTEM: "1",
+  GIT_NO_REPLACE_OBJECTS: "1",
+};
+for (const key of Object.keys(gitEnv)) {
+  if (/^GIT_(DIR|WORK_TREE|INDEX_FILE|COMMON_DIR|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|PREFIX|GRAFT_FILE)$/.test(key)) {
+    delete gitEnv[key];
+  }
+}
+
+function createRepo(name) {
+  const dir = path.join(baseTmp, name);
+  mkdirSync(dir, { recursive: true });
+  const git = (...args) =>
+    execFileSync("git", args, { cwd: dir, env: gitEnv, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  git("init", "-q", "--object-format=sha1", "-b", "main");
+  git("config", "user.name", "Test");
+  git("config", "user.email", "test@example.invalid");
+  git("config", "commit.gpgsign", "false");
+  const commit = (files, msg) => {
+    for (const [rel, content] of Object.entries(files)) {
+      const full = path.join(dir, rel);
+      if (content === null) {
+        rmSync(full, { force: true });
+      } else {
+        mkdirSync(path.dirname(full), { recursive: true });
+        writeFileSync(full, content);
+      }
+    }
+    git("add", "-A");
+    git("commit", "-qm", msg);
+    return git("rev-parse", "HEAD");
+  };
+  const ledgerBetween = (round, from, to) => {
+    const diffArgs = ["-c", "core.quotePath=false", "diff", "--no-ext-diff", "--no-color", "--no-textconv", "-M"];
+    const raw = execFileSync("git", [...diffArgs, "--name-status", "-z", from, to], {
+      cwd: dir,
+      env: gitEnv,
+      encoding: "utf8",
+    });
+    const fields = raw.split("\0").filter((f) => f !== "");
+    const entries = [];
+    for (let i = 0; i < fields.length; ) {
+      const status = fields[i];
+      const renamed = /^[RC]/.test(status);
+      const source = fields[i + 1];
+      const dest = renamed ? fields[i + 2] : source;
+      i += renamed ? 3 : 2;
+      if (status === "D") continue;
+      const entry = { round, path: dest, added_lines: [], deleted_lines: [], renamed_from: status.startsWith("R") ? source : null };
+      const pathspec = (p) => `:(literal)${p}`;
+      const hunks = execFileSync(
+        "git",
+        [...diffArgs, "--unified=0", "--src-prefix=a/", "--dst-prefix=b/", from, to, "--", ...(renamed ? [pathspec(source)] : []), pathspec(dest)],
+        { cwd: dir, env: gitEnv, encoding: "utf8" },
+      );
+      for (const line of hunks.split("\n").filter((t) => t.startsWith("@@ "))) {
+        const m = /^@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@/.exec(line);
+        const [oldStart, oldCount, newStart, newCount] = [m[1], m[2] ?? "1", m[3], m[4] ?? "1"].map(Number);
+        for (let k = 0; k < oldCount; k++) entry.deleted_lines.push(oldStart + k);
+        for (let k = 0; k < newCount; k++) entry.added_lines.push(newStart + k);
+      }
+      entries.push(entry);
+    }
+    return entries;
+  };
+  return { dir, git, commit, ledgerBetween };
+}
+
+// 1. Original lines shifted downward by insertions, upward by deletions, and
+//    unchanged line numbers after offsetting edits above them; plus a round-1
+//    fix line shifted in round 2 and incorrect producer claims corrected.
+{
+  const { dir, commit, ledgerBetween } = createRepo("shifts-and-fixes");
+  const baseLines = Array.from({ length: 12 }, (_, i) => `orig_${i + 1}();`);
+  const h1 = commit(
+    {
+      "src/insert.js": `${baseLines.join("\n")}\n`,
+      "src/delete.js": `${baseLines.join("\n")}\n`,
+      "src/offset.js": `${baseLines.join("\n")}\n`,
+      "src/rename.js": `${baseLines.join("\n")}\n`,
+    },
+    "feat: initial implementation",
+  );
+
+  // Round 1 fix:
+  // - insert.js: insert 3 lines at top (orig_10 shifts 10 -> 13; fix line at 2)
+  // - delete.js: delete lines 2..3 (orig_10 shifts 10 -> 8)
+  // - offset.js: insert 2 lines after line 1 and delete orig_5..orig_6 (orig_10 stays at line 10!)
+  // - rename.js -> renamed.js: rename + insert 2 lines at top (orig_10 shifts 10 -> 12)
+  const h2 = commit(
+    {
+      "src/insert.js": ["r1_a();", "r1_fix_bug();", "r1_c();", ...baseLines].join("\n") + "\n",
+      "src/delete.js": [baseLines[0], ...baseLines.slice(3)].join("\n") + "\n",
+      "src/offset.js": [baseLines[0], "r1_ins_1();", "r1_ins_2();", baseLines[1], baseLines[2], baseLines[3], ...baseLines.slice(6)].join("\n") + "\n",
+      "src/rename.js": null,
+      "src/renamed.js": ["r1_hdr_1();", "r1_hdr_2();", ...baseLines].join("\n") + "\n",
+    },
+    "fix: round 1 edits",
+  );
+
+  // Round 2 fix: insert 4 lines at top of insert.js (r1_fix_bug shifts 2 -> 6; orig_10 shifts 13 -> 17)
+  const h3 = commit(
+    {
+      "src/insert.js": ["r2_1();", "r2_2();", "r2_3();", "r2_4();", "r1_a();", "r1_fix_bug();", "r1_c();", ...baseLines].join("\n") + "\n",
+    },
+    "fix: round 2 edits above r1 fix",
+  );
+
+  const ledger = [...ledgerBetween(1, h1, h2), ...ledgerBetween(2, h2, h3)];
+
+  const fInsertOrig = { id: "c-r2-f-1", round: 2, reviewedHead: h2, path: "src/insert.js", line: 13, provenance: "original", fingerprint: "new" };
+  const fDeleteOrig = { id: "c-r2-f-2", round: 2, reviewedHead: h2, path: "src/delete.js", line: 8, provenance: "original", fingerprint: "new" };
+  const fOffsetOrig = { id: "c-r2-f-3", round: 2, reviewedHead: h2, path: "src/offset.js", line: 10, provenance: "original", fingerprint: "new" };
+  const fRenameOrig = { id: "c-r2-f-4", round: 2, reviewedHead: h2, path: "src/renamed.js", line: 12, provenance: "original", fingerprint: "new" };
+  const fWrongRoundClaim = { id: "c-r2-f-5", round: 2, reviewedHead: h2, path: "src/offset.js", line: 10, provenance: "round:1", fingerprint: "new" };
+
+  const fR3FixVerified = { id: "c-r3-f-1", round: 3, reviewedHead: h3, path: "src/insert.js", line: 6, provenance: "round:1", fingerprint: "new" };
+  const fR3FixCorrected = { id: "c-r3-f-2", round: 3, reviewedHead: h3, path: "src/insert.js", line: 6, provenance: "original", fingerprint: "new" };
+  const fR3OrigMultiShift = { id: "c-r3-f-3", round: 3, reviewedHead: h3, path: "src/insert.js", line: 17, provenance: "original", fingerprint: "new" };
+
+  const rounds = [
+    { round: 1, status: "complete", reviewedHead: h1, findings: [] },
+    { round: 2, status: "complete", reviewedHead: h2, findings: [fInsertOrig, fDeleteOrig, fOffsetOrig, fRenameOrig, fWrongRoundClaim] },
+    { round: 3, status: "complete", reviewedHead: h3, findings: [fR3FixVerified, fR3FixCorrected, fR3OrigMultiShift] },
+  ];
+
+  const corrections = applyVerification(rounds, ledger, { repoRoot: dir });
+
+  assert.equal(fInsertOrig.provenanceStatus, "verified", "original line shifted by insertions must verify");
+  assert.equal(fInsertOrig.verifiedProvenance, "original");
+  assert.equal(fDeleteOrig.provenanceStatus, "verified", "original line shifted by deletions must verify");
+  assert.equal(fDeleteOrig.verifiedProvenance, "original");
+  assert.equal(fOffsetOrig.provenanceStatus, "verified", "original line at unchanged line number after offsetting edits must verify");
+  assert.equal(fOffsetOrig.verifiedProvenance, "original");
+  assert.equal(fRenameOrig.provenanceStatus, "verified", "original line shifted across rename must verify");
+  assert.equal(fRenameOrig.verifiedProvenance, "original");
+
+  assert.equal(fWrongRoundClaim.provenanceStatus, "corrected", "incorrect round:1 claim on unchanged offsetting-edited original line must be corrected");
+  assert.equal(fWrongRoundClaim.verifiedProvenance, "original");
+
+  assert.equal(fR3FixVerified.provenanceStatus, "verified", "round-1 fix line shifted by round-2 edit must verify as round:1");
+  assert.equal(fR3FixVerified.verifiedProvenance, "round:1");
+  assert.equal(fR3FixCorrected.provenanceStatus, "corrected", "incorrect original claim on shifted round-1 fix line must be corrected to round:1");
+  assert.equal(fR3FixCorrected.verifiedProvenance, "round:1");
+  assert.equal(fR3OrigMultiShift.provenanceStatus, "verified", "original line shifted across two rounds must verify");
+  assert.equal(fR3OrigMultiShift.verifiedProvenance, "original");
+  assert.equal(corrections.length, 2);
+
+  // Control: without --repo-root (ledger-only), shifted lines stay fail-closed unverified.
+  const fNoRepo = { id: "c-r2-norepo", round: 2, reviewedHead: h2, path: "src/insert.js", line: 13, provenance: "original", fingerprint: "new" };
+  applyVerification(
+    [
+      { round: 1, status: "complete", reviewedHead: h1, findings: [] },
+      { round: 2, status: "complete", reviewedHead: h2, findings: [fNoRepo] },
+    ],
+    ledger,
+  );
+  assert.equal(fNoRepo.provenanceStatus, "unverified", "without repoRoot, ledger-only shift stays unverified");
+
+  // Control: unavailable ledger (null) stays fail-closed even with repoRoot.
+  const fNoLedger = { id: "c-r2-noledger", round: 2, reviewedHead: h2, path: "src/insert.js", line: 13, provenance: "original", fingerprint: "new" };
+  applyVerification(
+    [
+      { round: 1, status: "complete", reviewedHead: h1, findings: [] },
+      { round: 2, status: "complete", reviewedHead: h2, findings: [fNoLedger] },
+    ],
+    null,
+    { repoRoot: dir },
+  );
+  assert.equal(fNoLedger.provenanceStatus, "unverified", "unavailable ledger must stay unverified even with repoRoot");
+
+  // Control: conflicting ledger (empty [] when Git actually edited the file) stays fail-closed.
+  const fConflict = { id: "c-r2-conflict", round: 2, reviewedHead: h2, path: "src/insert.js", line: 13, provenance: "original", fingerprint: "new" };
+  applyVerification(
+    [
+      { round: 1, status: "complete", reviewedHead: h1, findings: [] },
+      { round: 2, status: "complete", reviewedHead: h2, findings: [fConflict] },
+    ],
+    [],
+    { repoRoot: dir },
+  );
+  assert.equal(fConflict.provenanceStatus, "unverified", "conflicting ledger vs Git history must fail closed as unverified");
+
+  // Control: out-of-range line stays fail-closed.
+  const fOob = { id: "c-r2-oob", round: 2, reviewedHead: h2, path: "src/insert.js", line: 999, provenance: "original", fingerprint: "new" };
+  applyVerification(
+    [
+      { round: 1, status: "complete", reviewedHead: h1, findings: [] },
+      { round: 2, status: "complete", reviewedHead: h2, findings: [fOob] },
+    ],
+    ledger,
+    { repoRoot: dir },
+  );
+  assert.equal(fOob.provenanceStatus, "unverified", "out-of-bounds line anchor must stay unverified");
+
+  // Control: grafted history stays fail-closed.
+  const graftFile = path.join(dir, ".git", "info", "grafts");
+  writeFileSync(graftFile, "");
+  try {
+    const fGraft = { id: "c-r2-graft", round: 2, reviewedHead: h2, path: "src/insert.js", line: 13, provenance: "original", fingerprint: "new" };
+    applyVerification(
+      [
+        { round: 1, status: "complete", reviewedHead: h1, findings: [] },
+        { round: 2, status: "complete", reviewedHead: h2, findings: [fGraft] },
+      ],
+      ledger,
+      { repoRoot: dir },
+    );
+    assert.equal(fGraft.provenanceStatus, "unverified", "grafted repository must fail closed as unverified");
+  } finally {
+    unlinkSync(graftFile);
+  }
+}
+
+// 2. Genuinely ambiguous duplicate-line edits stay fail-closed (unverified),
+//    while unambiguous lines outside the slide/duplicate zone still verify.
+{
+  const { dir, commit, ledgerBetween } = createRepo("ambiguous-mappings");
+  const h1 = commit(
+    {
+      "src/slide.js": ["if (a) {", "  doA();", "}", "done();"].join("\n") + "\n",
+      "src/dup-del.js": ["head();", "dup();", "dup();", "tail();"].join("\n") + "\n",
+      "src/dup-replace.js": ["a();", "old1();", "}", "old2();", "}", "b();"].join("\n") + "\n",
+    },
+    "feat: initial ambiguous controls",
+  );
+  const h2 = commit(
+    {
+      "src/slide.js": ["if (a) {", "  doA();", "}", "if (b) {", "  doB();", "}", "done();"].join("\n") + "\n",
+      "src/dup-del.js": ["head();", "dup();", "tail();"].join("\n") + "\n",
+      "src/dup-replace.js": ["a();", "new1();", "}", "new2();", "b();"].join("\n") + "\n",
+    },
+    "fix: edits with ambiguous duplicate boundaries",
+  );
+  const ledger = ledgerBetween(1, h1, h2);
+
+  const fSlideBrace1 = { id: "c-r2-a-1", round: 2, reviewedHead: h2, path: "src/slide.js", line: 3, provenance: "original", fingerprint: "new" };
+  const fSlideBrace2 = { id: "c-r2-a-2", round: 2, reviewedHead: h2, path: "src/slide.js", line: 6, provenance: "round:1", fingerprint: "new" };
+  const fSlideCore = { id: "c-r2-a-3", round: 2, reviewedHead: h2, path: "src/slide.js", line: 5, provenance: "round:1", fingerprint: "new" };
+  const fSlideBelow = { id: "c-r2-a-4", round: 2, reviewedHead: h2, path: "src/slide.js", line: 7, provenance: "original", fingerprint: "new" };
+  const fDupDel = { id: "c-r2-a-5", round: 2, reviewedHead: h2, path: "src/dup-del.js", line: 2, provenance: "original", fingerprint: "new" };
+  const fDupDelBelow = { id: "c-r2-a-6", round: 2, reviewedHead: h2, path: "src/dup-del.js", line: 3, provenance: "original", fingerprint: "new" };
+  const fDupReplace = { id: "c-r2-a-7", round: 2, reviewedHead: h2, path: "src/dup-replace.js", line: 3, provenance: "original", fingerprint: "new" };
+  const fDupReplaceBelow = { id: "c-r2-a-8", round: 2, reviewedHead: h2, path: "src/dup-replace.js", line: 5, provenance: "original", fingerprint: "new" };
+
+  applyVerification(
+    [
+      { round: 1, status: "complete", reviewedHead: h1, findings: [] },
+      {
+        round: 2,
+        status: "complete",
+        reviewedHead: h2,
+        findings: [fSlideBrace1, fSlideBrace2, fSlideCore, fSlideBelow, fDupDel, fDupDelBelow, fDupReplace, fDupReplaceBelow],
+      },
+    ],
+    ledger,
+    { repoRoot: dir },
+  );
+
+  assert.equal(fSlideBrace1.provenanceStatus, "unverified", "slidable boundary brace must remain unverified");
+  assert.equal(fSlideBrace2.provenanceStatus, "unverified", "slidable boundary brace in hunk must remain unverified");
+  assert.equal(fSlideCore.provenanceStatus, "verified", "invariant interior line of inserted block verifies as round:1");
+  assert.equal(fSlideCore.verifiedProvenance, "round:1");
+  assert.equal(fSlideBelow.provenanceStatus, "verified", "unchanged line below slidable block verifies as original");
+  assert.equal(fDupDel.provenanceStatus, "unverified", "surviving duplicate line after deleting one identical copy must remain unverified");
+  assert.equal(fDupDelBelow.provenanceStatus, "verified", "distinct line below duplicate deletion verifies as original");
+  assert.equal(fDupReplace.provenanceStatus, "unverified", "line adjacent to replacement deleting an identical line must remain unverified");
+  assert.equal(fDupReplaceBelow.provenanceStatus, "verified", "distinct line below ambiguous replacement verifies as original");
+}
+
+// 3. Archived replay with --repo-root pointing to a repo that lacks the archived
+//    commits (e.g. dev-flow-stats --verification-only): direct unshifted ledger
+//    attribution still verifies, while shifted lines, missing ledgers, partial
+//    commit presence, and real-repo ledger conflicts stay fail-closed.
+{
+  const { dir, commit } = createRepo("archived-replay-fallback");
+  const realH1 = commit({ "src/file.js": Array.from({ length: 12 }, (_, i) => `line_${i + 1}();`).join("\n") + "\n" }, "feat: initial");
+  const realH2 = commit({ "src/other.js": "other();\n" }, "fix: unrelated file");
+  const archivedH1 = "1".repeat(40);
+  const archivedH2 = "2".repeat(40);
+
+  const directLedger = [{ round: 1, path: "src/file.js", added_lines: [10], deleted_lines: [10], renamed_from: null }];
+  const fArchivedDirect = { id: "c-r2-arch-1", round: 2, reviewedHead: archivedH2, path: "src/file.js", line: 10, provenance: "round:1", fingerprint: "new" };
+  const fArchivedUntouched = { id: "c-r2-arch-2", round: 2, reviewedHead: archivedH2, path: "src/other.js", line: 5, provenance: "original", fingerprint: "new" };
+  applyVerification(
+    [
+      { round: 1, status: "complete", reviewedHead: archivedH1, findings: [] },
+      { round: 2, status: "complete", reviewedHead: archivedH2, findings: [fArchivedDirect, fArchivedUntouched] },
+    ],
+    directLedger,
+    { repoRoot: dir },
+  );
+  assert.equal(fArchivedDirect.provenanceStatus, "verified", "archived replay without commits preserves direct ledger-backed round:1 attribution");
+  assert.equal(fArchivedDirect.verifiedProvenance, "round:1");
+  assert.equal(fArchivedUntouched.provenanceStatus, "verified", "archived replay without commits preserves direct untouched-file original attribution");
+  assert.equal(fArchivedUntouched.verifiedProvenance, "original");
+
+  // Stage isolation: absent ledger (null) stays unverified even with --repo-root.
+  const fArchivedNoLedger = { id: "c-r2-arch-3", round: 2, reviewedHead: archivedH2, path: "src/file.js", line: 10, provenance: "round:1", fingerprint: "new" };
+  applyVerification(
+    [
+      { round: 1, status: "complete", reviewedHead: archivedH1, findings: [] },
+      { round: 2, status: "complete", reviewedHead: archivedH2, findings: [fArchivedNoLedger] },
+    ],
+    null,
+    { repoRoot: dir },
+  );
+  assert.equal(fArchivedNoLedger.provenanceStatus, "unverified", "stage without its own ledger must stay unverified");
+
+  // Shifted line in archived replay without commits cannot be proven -> stays unverified.
+  const shiftedLedger = [{ round: 1, path: "src/file.js", added_lines: [1, 2], deleted_lines: [], renamed_from: null }];
+  const fArchivedShifted = { id: "c-r2-arch-4", round: 2, reviewedHead: archivedH2, path: "src/file.js", line: 10, provenance: "original", fingerprint: "new" };
+  applyVerification(
+    [
+      { round: 1, status: "complete", reviewedHead: archivedH1, findings: [] },
+      { round: 2, status: "complete", reviewedHead: archivedH2, findings: [fArchivedShifted] },
+    ],
+    shiftedLedger,
+    { repoRoot: dir },
+  );
+  assert.equal(fArchivedShifted.provenanceStatus, "unverified", "shifted line in archived replay without commits must stay unverified");
+
+  // Partial commit presence (h1 exists in repoRoot, h2 absent) fails closed even on direct line match.
+  const fPartialCommits = { id: "c-r2-arch-5", round: 2, reviewedHead: archivedH2, path: "src/file.js", line: 10, provenance: "round:1", fingerprint: "new" };
+  applyVerification(
+    [
+      { round: 1, status: "complete", reviewedHead: realH1, findings: [] },
+      { round: 2, status: "complete", reviewedHead: archivedH2, findings: [fPartialCommits] },
+    ],
+    directLedger,
+    { repoRoot: dir },
+  );
+  assert.equal(fPartialCommits.provenanceStatus, "unverified", "partial commit presence must fail closed instead of falling back to ledger");
+
+  // Real commits present in repoRoot, but ledger conflicts (claims src/file.js line 10 changed when Git only touched src/other.js).
+  const fDirectConflict = { id: "c-r2-arch-6", round: 2, reviewedHead: realH2, path: "src/file.js", line: 10, provenance: "round:1", fingerprint: "new" };
+  applyVerification(
+    [
+      { round: 1, status: "complete", reviewedHead: realH1, findings: [] },
+      { round: 2, status: "complete", reviewedHead: realH2, findings: [fDirectConflict] },
+    ],
+    directLedger,
+    { repoRoot: dir },
+  );
+  assert.equal(fDirectConflict.provenanceStatus, "unverified", "real commits contradicting direct ledger entry must fail closed");
+
+  // Missing round 1 row (leaving only round 2) must fail closed, never fall back to ledger.
+  const fMissingRow = { id: "c-r2-arch-7", round: 2, reviewedHead: archivedH2, path: "src/file.js", line: 10, provenance: "round:1", fingerprint: "new" };
+  applyVerification(
+    [{ round: 2, status: "complete", reviewedHead: archivedH2, findings: [fMissingRow] }],
+    directLedger,
+    { repoRoot: dir },
+  );
+  assert.equal(fMissingRow.provenanceStatus, "unverified", "missing round 1 row must fail closed instead of falling back to ledger");
+
+  // Non-commit object SHAs (real blob or tree in repoRoot) must fail closed, never read as absent.
+  const realBlob = execFileSync("git", ["rev-parse", `${realH1}:src/file.js`], { cwd: dir, env: gitEnv, encoding: "utf8" }).trim();
+  const realTree = execFileSync("git", ["rev-parse", `${realH1}^{tree}`], { cwd: dir, env: gitEnv, encoding: "utf8" }).trim();
+  for (const [label, nonCommitSha] of [["blob", realBlob], ["tree", realTree]]) {
+    const fNonCommit = { id: `c-r2-noncommit-${label}`, round: 2, reviewedHead: archivedH2, path: "src/file.js", line: 10, provenance: "round:1", fingerprint: "new" };
+    applyVerification(
+      [
+        { round: 1, status: "complete", reviewedHead: nonCommitSha, findings: [] },
+        { round: 2, status: "complete", reviewedHead: archivedH2, findings: [fNonCommit] },
+      ],
+      directLedger,
+      { repoRoot: dir },
+    );
+    assert.equal(fNonCommit.provenanceStatus, "unverified", `real ${label} SHA must fail closed instead of falling back to ledger`);
+  }
+
+  // Lookup error (non-git / unreadable --repo-root) must fail closed, never read as absent.
+  const nonGitDir = path.join(baseTmp, "not-a-git-repo");
+  mkdirSync(nonGitDir, { recursive: true });
+  const fLookupErr = { id: "c-r2-arch-8", round: 2, reviewedHead: archivedH2, path: "src/file.js", line: 10, provenance: "round:1", fingerprint: "new" };
+  applyVerification(
+    [
+      { round: 1, status: "complete", reviewedHead: archivedH1, findings: [] },
+      { round: 2, status: "complete", reviewedHead: archivedH2, findings: [fLookupErr] },
+    ],
+    directLedger,
+    { repoRoot: nonGitDir },
+  );
+  assert.equal(fLookupErr.provenanceStatus, "unverified", "git lookup failure on unreadable --repo-root must fail closed");
+}
+
+console.log("shifted-line provenance checks OK");
+JS
+
 echo "== conformance fixture corpus (ai/schemas/fixtures/exit/) =="
 [ -d ai/schemas/fixtures/exit ] || fail "missing ai/schemas/fixtures/exit/"
 node ai/skills/universal/dev-flow-support/assets/lib/run-exit-fixtures.mjs

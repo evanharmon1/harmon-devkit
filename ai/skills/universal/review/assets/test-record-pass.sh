@@ -429,4 +429,186 @@ assert.equal(r.status,2); assert.match(r.stderr,/usage:/); noCheckout();
 rg('rm','scripts/codex-review.sh'); rg('commit','-qm','remove finder');
 r = check(); assert.notEqual(r.status,0); assert.match(r.stderr,/ships no scripts\/codex-review.sh/); noCheckout();
 console.log('PASS: detached exact-head trusted finder execution, default and pinned trust sources, missing head/finder, candidate finder and library isolation, disabled hooks, physical bytes, finder status, and cleanup');
+
+// Retained-receipt verification & publication inputs across shifted lines (#2477):
+// round 1 inserts lines above an unchanged original line (and applies offsetting
+// edits above another original line), round 2 reports those unchanged lines,
+// round 2 inserts lines above a round-1 fix line, and round 3 reports the shifted
+// fix line. Re-evaluation reuses retained receipts without rewriting them,
+// repeating the finder, or resetting counters; insufficient evidence stays unverified.
+{
+  const shiftRepo = join(tmp, 'shifted-repo');
+  mkdirSync(shiftRepo);
+  const sg = (...a) => sh('git', a, shiftRepo);
+  const srun = (cmd, argv, extra = {}) => spawnSync(cmd, argv, { cwd: shiftRepo, env: { ...env, ...extra }, encoding: 'utf8' });
+  sg('init', '-q', '--object-format=sha1', '-b', 'main');
+  sg('config', 'user.name', 'Test');
+  sg('config', 'user.email', 'test@example.invalid');
+  sg('config', 'commit.gpgsign', 'false');
+  put(join(shiftRepo, 'agent-registry.json'), registry);
+  writeFileSync(join(shiftRepo, '.devflow.toml'), sourcePolicy);
+  sg('add', '.');
+  sg('commit', '-qm', 'initial');
+  const shiftBase = sg('rev-parse', 'HEAD');
+  sg('remote', 'add', 'origin', 'https://github.com/example/repo');
+  sg('update-ref', 'refs/remotes/origin/main', shiftBase);
+  sg('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
+  sg('switch', '-qc', '2477-shift');
+
+  const origLines = Array.from({ length: 12 }, (_, i) => `orig_line_${i + 1}();`);
+  writeFileSync(join(shiftRepo, 'target.js'), `${origLines.join('\n')}\n`);
+  writeFileSync(join(shiftRepo, 'offset.js'), `${origLines.join('\n')}\n`);
+  sg('add', '.');
+  sg('commit', '-qm', 'feat: original implementation');
+  const h1 = sg('rev-parse', 'HEAD');
+
+  const shiftResolved = srun(process.execPath, [
+    join(support, 'devflow-policy.mjs'), 'resolve', '--policy', '.devflow.toml', '--registry', 'agent-registry.json',
+    '--json', '--rigor', 'thorough', '--tier-overrides', 'implementer=frontier',
+  ]);
+  assert.ok([0, 3].includes(shiftResolved.status) && shiftResolved.stdout.trim(), shiftResolved.stderr);
+  const shiftPolicyFile = join(tmp, 'shift-policy.json');
+  writeFileSync(shiftPolicyFile, shiftResolved.stdout);
+  const shiftPolicy = read(shiftPolicyFile);
+  const shiftFinder = shiftPolicy.stages.challenge.finders[0];
+
+  const shiftRunId = 'run-2477-shift';
+  const shiftSlate = `solo-${shiftRunId}`;
+  const shiftToken = sh(process.execPath, [writer, 'lock', 'acquire', '--slate', shiftSlate, '--session', 'shift-fixture', '--issues', '2477'], shiftRepo);
+  const shiftId = JSON.parse(sh(process.execPath, [
+    writer, 'solo-init', '--owner-token', shiftToken, '--session', 'shift-fixture', '--run-id', shiftRunId,
+    '--issue', '2477', '--title', 'shift fixture', '--url', 'https://github.com/example/repo/issues/2477',
+    '--branch', '2477-shift', '--base', shiftBase, '--policy', shiftPolicyFile, '--actor-id', '12345',
+    '--strategy-source', 'default_strategy',
+  ], shiftRepo));
+  const shiftDir = shiftId.record_directory;
+  const swrite = (cmd, ...a) => sh(process.execPath, [writer, cmd, '--owner-token', shiftToken, '--slate', shiftSlate, '--session', 'shift-fixture', '--run-id', shiftRunId, ...a], shiftRepo);
+  swrite('transition', '--stage', 'claim');
+  for (const stage of ['implement', 'verify', 'challenge']) swrite('transition', '--stage', stage, '--exit', 'fixture');
+
+  const makePass = (round, headSha, findings) => ({
+    schema: 2,
+    role: 'challenger',
+    status: 'completed',
+    head: headSha,
+    produced_at: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
+    producer: { harness: 'codex-cli', model: 'fixture-model', tier: 'apex' },
+    run: { run_id: shiftRunId, initiated_by: 'human' },
+    payload: {
+      stage: 'challenge',
+      round,
+      reviewed_head: headSha,
+      finder: shiftFinder,
+      slot: shiftFinder,
+      findings,
+      counts: {
+        P0: findings.filter((f) => f.priority === 'P0').length,
+        P1: findings.filter((f) => f.priority === 'P1').length,
+        P2: findings.filter((f) => f.priority === 'P2').length,
+        P3: findings.filter((f) => f.priority === 'P3').length,
+      },
+      attack_scenarios: [{ id: `attack-${round}`, description: 'shift fixture attack', outcome: findings.length ? 'surfaced-finding' : 'held', finding_id: findings[0]?.id ?? null }],
+    },
+  });
+  const makeAdj = (round, headSha, entries) => ({
+    schema: 2,
+    run_id: shiftRunId,
+    stage: 'challenge',
+    round,
+    reviewed_head: headSha,
+    adjudications: entries,
+  });
+  const sPass = join(tmp, 'shift-pass.json');
+  const sAdj = join(tmp, 'shift-adj.json');
+  const sRecord = (headSha, withAdj = true) => srun('bash', [
+    recorder, '--repo-root', shiftRepo, '--slate', shiftSlate, '--session', 'shift-fixture',
+    '--run-id', shiftRunId, '--pass', sPass, '--head', headSha, '--policy', join(shiftRepo, '.devflow.toml'),
+    ...(withAdj ? ['--adjudication', sAdj] : []),
+  ], { RUN_RECORD_OWNER_TOKEN: shiftToken });
+
+  // Round 1: P1 finding at target.js:2, fixed by inserting 3 lines above orig_line_10
+  // (orig_line_10 moves from line 10 -> line 13) and offsetting edits above offset.js:10.
+  const r1Finding = { id: `challenge-r1-${shiftFinder}-1`, path: 'target.js', line: 2, class: 'correctness', provenance: 'original', fingerprint: 'new', priority: 'P1', recommended_disposition: 'fix', evidence: 'r1 defect' };
+  put(sPass, makePass(1, h1, [r1Finding]));
+  put(sAdj, makeAdj(1, h1, [{ finding_id: r1Finding.id, reviewer_priority: 'P1', adjudicated_priority: 'P1', disposition: 'fix', reason: 'confirmed', evidence: 'r1 proof', override: null }]));
+  let sr = sRecord(h1, true);
+  assert.equal(sr.status, 0, sr.stdout + sr.stderr);
+
+  writeFileSync(join(shiftRepo, 'target.js'), `${['r1_guard();', 'r1_fix_introduced();', 'r1_note();', ...origLines].join('\n')}\n`);
+  writeFileSync(join(shiftRepo, 'offset.js'), `${[origLines[0], 'offset_add_1();', 'offset_add_2();', origLines[1], origLines[2], origLines[3], ...origLines.slice(6)].join('\n')}\n`);
+  sg('add', '.');
+  sg('commit', '-qm', 'fix: round 1 edits shifting lines');
+  const h2 = sg('rev-parse', 'HEAD');
+
+  // Round 2: reports the unchanged original line now at target.js:13 AND the unchanged
+  // original line still at offset.js:10 after offsetting edits above it.
+  const r2Shifted = { id: `challenge-r2-${shiftFinder}-1`, path: 'target.js', line: 13, class: 'correctness', provenance: 'original', fingerprint: 'new', priority: 'P1', recommended_disposition: 'fix', evidence: 'unchanged original line shifted from 10 to 13' };
+  const r2Offset = { id: `challenge-r2-${shiftFinder}-2`, path: 'offset.js', line: 10, class: 'hardening', provenance: 'original', fingerprint: 'new', priority: 'P2', recommended_disposition: 'defer', evidence: 'unchanged original line still at 10 after offsetting edits' };
+  put(sPass, makePass(2, h2, [r2Shifted, r2Offset]));
+  sr = sRecord(h2, false);
+  assert.equal(sr.status, 23, sr.stdout + sr.stderr);
+  const r2Verification = read(join(shiftDir, 'verification.challenge.json'));
+  assert.equal(r2Verification.action, 'adjudicate');
+  const byId2 = new Map(r2Verification.verified_findings.map((f) => [f.id, f]));
+  assert.deepEqual(byId2.get(r2Shifted.id), { id: r2Shifted.id, provenance_status: 'verified', verified_provenance: 'original', fingerprint_status: 'verified', verified_fingerprint: 'new' });
+  assert.deepEqual(byId2.get(r2Offset.id), { id: r2Offset.id, provenance_status: 'verified', verified_provenance: 'original', fingerprint_status: 'verified', verified_fingerprint: 'new' });
+
+  // Retain exact receipt bytes before adjudication and replay.
+  const r1PassPath = join(shiftDir, 'passes', `challenge-r1-${shiftFinder}.json`);
+  const r2PassPath = join(shiftDir, 'passes', `challenge-r2-${shiftFinder}.json`);
+  const r1PassBytes = readFileSync(r1PassPath);
+  const r2PassBytes = readFileSync(r2PassPath);
+  const passReceiptsBefore = read(join(shiftDir, 'run.json')).receipts.filter((x) => x.kind === 'pass').length;
+
+  put(sAdj, makeAdj(2, h2, [
+    { finding_id: r2Shifted.id, reviewer_priority: 'P1', adjudicated_priority: 'P1', disposition: 'fix', reason: 'confirmed', evidence: 'verified original shifted line', override: null },
+    { finding_id: r2Offset.id, reviewer_priority: 'P2', adjudicated_priority: 'P2', disposition: 'defer', reason: 'non-gating', evidence: 'verified original offset line', override: null },
+  ]));
+  sr = sRecord(h2, true);
+  assert.equal(sr.status, 0, sr.stdout + sr.stderr);
+  const r2Verdict = JSON.parse(sr.stdout);
+  assert.equal(r2Verdict.rounds_counted, 2);
+  assert.deepEqual(readFileSync(r1PassPath), r1PassBytes, 'round 1 receipt must stay byte-identical');
+  assert.deepEqual(readFileSync(r2PassPath), r2PassBytes, 'round 2 receipt must stay byte-identical');
+  assert.equal(read(join(shiftDir, 'run.json')).receipts.filter((x) => x.kind === 'pass').length, passReceiptsBefore, 'pass receipt count must not reset or duplicate');
+
+  // Re-evaluate directly against retained receipts without rewriting receipts or repeating finder.
+  const reeval = srun(process.execPath, [
+    join(support, 'dev-flow-exit.mjs'), '--run', shiftDir, '--stage', 'challenge',
+    '--policy', join(shiftRepo, '.devflow.toml'), '--rigor', 'thorough', '--current-head', h2,
+    '--repo-root', shiftRepo, '--history', join(shiftDir, 'history.challenge.json'),
+    '--heads', join(shiftDir, 'heads.json'), '--verification-only', '--json',
+  ]);
+  assert.equal(reeval.status, 0, reeval.stdout + reeval.stderr);
+  const reevalJson = JSON.parse(reeval.stdout);
+  assert.equal(reevalJson.rounds_counted, 2);
+  assert.equal(reevalJson.verified_findings.find((f) => f.id === r2Shifted.id).provenance_status, 'verified');
+  assert.equal(reevalJson.verified_findings.find((f) => f.id === r2Offset.id).provenance_status, 'verified');
+
+  // Control: insufficient evidence (omitting --repo-root) on the same retained receipts stays unverified.
+  const noRepoControl = srun(process.execPath, [
+    join(support, 'dev-flow-exit.mjs'), '--run', shiftDir, '--stage', 'challenge',
+    '--policy', join(shiftRepo, '.devflow.toml'), '--rigor', 'thorough', '--current-head', h2,
+    '--history', join(shiftDir, 'history.challenge.json'), '--heads', join(shiftDir, 'heads.json'),
+    '--verification-only', '--json',
+  ]);
+  assert.equal(noRepoControl.status, 0, noRepoControl.stdout + noRepoControl.stderr);
+  const noRepoJson = JSON.parse(noRepoControl.stdout);
+  assert.equal(noRepoJson.verified_findings.find((f) => f.id === r2Shifted.id).provenance_status, 'unverified');
+
+  // Round 2 fix inserts lines above r1_fix_introduced() (shifts 2 -> 4).
+  // Round 3 reports target.js:4 wrongly claiming "original" -> corrected to "round:1".
+  writeFileSync(join(shiftRepo, 'target.js'), `${['r2_prefix_1();', 'r2_prefix_2();', 'r1_guard();', 'r1_fix_introduced();', 'r1_note();', ...origLines].join('\n')}\n`);
+  sg('add', '.');
+  sg('commit', '-qm', 'fix: round 2 edits above round 1 fix');
+  const h3 = sg('rev-parse', 'HEAD');
+  const r3FixShifted = { id: `challenge-r3-${shiftFinder}-1`, path: 'target.js', line: 4, class: 'hardening', provenance: 'original', fingerprint: 'new', priority: 'P2', recommended_disposition: 'defer', evidence: 'line introduced in round 1 then shifted in round 2' };
+  put(sPass, makePass(3, h3, [r3FixShifted]));
+  sr = sRecord(h3, false);
+  assert.equal(sr.status, 23, sr.stdout + sr.stderr);
+  const r3Verification = read(join(shiftDir, 'verification.challenge.json'));
+  const r3Verified = r3Verification.verified_findings.find((f) => f.id === r3FixShifted.id);
+  assert.deepEqual(r3Verified, { id: r3FixShifted.id, provenance_status: 'corrected', verified_provenance: 'round:1', fingerprint_status: 'verified', verified_fingerprint: 'new' });
+  console.log('PASS: shifted-line provenance verification, retained-receipt re-evaluation, and insufficient-evidence control');
+}
 JS
