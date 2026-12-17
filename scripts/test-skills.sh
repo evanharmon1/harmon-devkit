@@ -4562,6 +4562,41 @@ assert "sed -n 's/^RUN" not in agent
 assert 'applies to the primary rollup path' in agent
 PYTEST
 
+expect_ok "integrator maps full rollup with live required IDs and retains advisory failures" \
+    python3 - "$INTEGRATOR_AGENT" "$INTEGRATE_SKILL" <<'PYTEST'
+import json
+import os
+import pathlib
+import subprocess
+import sys
+agent, skill = [pathlib.Path(p).read_text() for p in sys.argv[1:]]
+for doc in (agent, skill):
+    assert 'readiness-gate.sh checks --repo "$repo" --pr <n> --head <head>' in doc
+assert 'including advisory `fail` and' in agent
+# Exercise the actual producer recipe, including two same-name runs from different apps.
+recipe = agent.split('checks_json="$(jq ', 1)[1].split('\n```', 1)[0]
+script = 'set -eu\nchecks_json="$(jq ' + recipe + '\nprintf "%s" "$checks_json"'
+rows = [{"name":"guard","bucket":"pass","link":"url1"},
+        {"name":"guard","bucket":"cancel","link":"url2"},
+        {"name":"report","bucket":"fail","link":"url3"}]
+def collect(contexts, ids):
+    env = dict(PATH=os.environ["PATH"], checks=json.dumps(rows), statuses_pages='[[]]',
+               classification=json.dumps(dict(status="pass", required_contexts=contexts, required_ids=ids)),
+               check_runs_pages=json.dumps([{"check_runs":[{"id":i,"details_url":f"url{i}"}
+                                                           for i in (1,2,3)]}]))
+    return json.loads(subprocess.check_output(["bash", "-c", script], env=env))
+result = collect(["guard"], ["1"])
+assert [(r["run_id"], r["bucket"], r["required"]) for r in result] == [
+    ("1", "pass", True), ("2", "cancel", False), ("3", "fail", False)]
+assert [r["required"] for r in collect([], ["1","2","3"])] == [False]*3
+for contexts, ids in [(["guard","missing"], ["1"]), (["guard"], ["1","4"])]:
+    try:
+        collect(contexts, ids)
+    except subprocess.CalledProcessError:
+        continue
+    raise AssertionError("incomplete required rollup accepted")
+PYTEST
+
 expect_ok "the integrator agent starts Codex attempts only after checks settle" \
     grep -qF 'Do not reserve or post the trigger until every required check has settled.' \
     "$INTEGRATOR_AGENT"

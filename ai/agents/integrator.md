@@ -231,8 +231,7 @@ attempt-2 retry §4 already describes.
 - **Read path.** Before §4 reserves or triggers anything, under every
   `review_trigger` value including `with-push`, probe the primary rollup with
   `gh pr checks <n> --repo "$repo" --json bucket,name,workflow,event,link`;
-  capture stdout, exit status AND stderr separately, including for
-  `--required`, never discard stderr. A checks read is a recognised permission denial when its stderr contains
+  capture stdout, exit status AND stderr separately. A checks read is a recognised permission denial when its stderr contains
   `Resource not accessible by` (any token kind) or it reports HTTP 403.
   Only that permission denial selects
   `"$DEV_FLOW_SUPPORT/settle-wait.sh" checks --repo "$repo" --pr <n>
@@ -243,8 +242,19 @@ attempt-2 retry §4 already describes.
   including malformed output, stays indeterminate and returns a schema-valid
   pending result without entering §4. Parseable rollup arrays accompanied by
   ordinary pending/failing CLI statuses are check outcomes, not read failures.
-  Keep successfully read primary arrays as `$checks` and `$required_checks`
-  for the identity mapping below.
+  Keep the entire primary rollup as `$checks`.
+- **Required checks.** On primary success run
+  `"$skill_dir"/assets/readiness-gate.sh checks --repo "$repo" --pr <n> --head <head>`
+  and capture its JSON as `$classification` and its exit status separately.
+  Only exit 0 with `status: pass` on the captured head can establish settled
+  green. Preserve every row in `checks[]`, including advisory `fail` and
+  `cancel`. Report those to the owner with their run IDs. They never enter
+  `failed_required` or block review. Use the complete required IDs below,
+  never the bounded `reportable_checks` summary, to classify individual rows.
+  A `checks-failing` result signals required failure. Empty, missing or pending
+  checks need another bounded poll. A malformed response, failed read, head
+  change or mismatch between the classifier and the rollup leaves this pass
+  indeterminate. Never promote a partial read to settled green.
 - **Outcome.** On the primary path, settled green sets `checks_ready=true`;
   settled failing signals `failed_required=true`. On the permission fallback,
   exit 0 is settled green Actions evidence only; fallback exit 1 carries the
@@ -269,8 +279,7 @@ read primary rollup; the Actions fallback already supplies `checks[]` and
 bypasses this mapping. An unavailable identity read follows the pending-result
 invariant above; no partial array may stand in for missing evidence.
 
-On the normal rollup path, `$checks` decides pass/fail here, and **stays the source of `checks[]`'s own
-`bucket` in your result too** — `gh pr checks` reads the same server-side
+On the normal rollup path, `$checks` **supplies each row’s `bucket`** — `gh pr checks` reads the same server-side
 rollup GitHub's Checks tab shows, already collapsed across reruns. The raw
 check-runs REST endpoint's `filter=latest` collapses only WITHIN one check
 suite, so a rerun (a required workflow re-triggered on the same head) leaves
@@ -281,16 +290,15 @@ hard-won lines to collapse correctly (harmon-devkit#714), and building
 simpler way reintroduces the bug those rounds closed: a stale rerun failure
 would sit in your result and could stall an otherwise-clean pass. `checks[]`
 is schema-shaped `{name, bucket, run_id, required}` — no
-`workflow`/`event`/`link` — but only `run_id` is missing from `$checks`
-outright (`gh pr checks` has no such field at all); everything else comes
-from data you already trust:
+`workflow`/`event`/`link` — with IDs from REST and requiredness from the same
+classifier the handoff gate uses.
 
 ```sh
 check_runs_pages="$("$skill_dir"/assets/gh-ro.sh --paginate --slurp \
     "repos/$repo/commits/<head>/check-runs?per_page=100&filter=latest")"
 statuses_pages="$("$skill_dir"/assets/gh-ro.sh --paginate --slurp \
     "repos/$repo/commits/<head>/statuses?per_page=100")"
-checks_json="$(jq -c --argjson required "$required_checks" \
+checks_json="$(jq -ce --slurpfile gate <(printf '%s' "$classification") \
     --slurpfile runs_sf <(printf '%s' "$check_runs_pages") \
     --slurpfile statuses_sf <(printf '%s' "$statuses_pages") '
     ($runs_sf[0] | [.[] | .check_runs[]? | . as $r
@@ -302,12 +310,24 @@ checks_json="$(jq -c --argjson required "$required_checks" \
     ($statuses_sf[0] | add // []
         | group_by(.context) | map({key: .[0].context, value: (max_by(.id) | .id | tostring)})
         | from_entries) as $status_ids |
-    [.[] | . as $c | {
+    $gate[0].required_contexts as $contexts |
+    $gate[0].required_ids as $ids |
+    if ($contexts | type) != "array" or ($ids | type) != "array"
+    then error("missing check classification") else . end |
+    [.[] | . as $c |
+      ($run_ids[$c.link // ""] // $status_ids[$c.name] // "0") as $id | {
         name: $c.name,
         bucket: $c.bucket,
-        run_id: ($run_ids[$c.link // ""] // $status_ids[$c.name] // "0"),
-        required: (($required | map(select(.name == $c.name and .link == $c.link)) | length) > 0)
-    }]' <<<"$checks")"
+        run_id: $id,
+        required: (($contexts | index($c.name)) != null and
+                   ($id == "0" or ($ids | index($id)) != null))
+    }] |
+    # A rerun can replace a required row between the two reads. Never
+    # interpret the replacement as optional and submit a clean snapshot.
+    if $gate[0].status == "pass" and ($contexts | length) > 0 and
+       ((($contexts - [.[] | select(.required) | .name]) | length) > 0 or
+        (($ids - [.[] | select(.required) | .run_id]) | length) > 0)
+    then error("required checks changed during collection") else . end' <<<"$checks")"
 ```
 
 `run_id` is keyed by the row's own `link` — the check run's `details_url` /
@@ -320,13 +340,14 @@ harmon-devkit#758). That matters downstream: a `$failed_required` entry's
 `source_id` is its `run_id`, and `previously_seen_source_ids` (§5)
 suppresses by that id, so two failing `guard`s sharing one id would let one
 disposition silently suppress the other, and a failing guard could be
-reported under the *other* workflow's newer successful run. `required` is
-matched on the same `{name, link}` pair for the same reason. Where two runs
-genuinely share a URL, `max_by` deterministically prefers the newer, and the
-`"0"` fallback (unreachable if `$checks` and the two raw sources agree, which
-they should for every check GitHub actually ran) never gates anything — it
-only means the id could not be traced back, not that the check's own bucket
-is in doubt. `--slurp` wraps every paginated page into one array first, so `.[]`
+reported under the *other* workflow's newer successful run. The gate matches required checks by context and app.
+Use its exact IDs to distinguish same-named checks. Empty `required_contexts`
+means requiredness is unknown. Mark all rows `required:false` in that case,
+count all failures and cancellations in `failed_required`, and require every
+row to pass or skip. For a missing ID (`"0"`), conservatively match by
+context. An ambiguous join, or an expected required ID or context absent
+from the rollup, prevents a clean verdict.
+`--slurp` wraps every paginated page into one array first, so `.[]`
 walks pages and `.check_runs[]?`/`add` walks each page's own array — the
 same two-step shape `readiness-gate.sh`'s own `evaluate_checks` reads, not a
 bare flatten assuming a single unpaginated page.
@@ -339,7 +360,8 @@ from an empty or failed read. This step feeds `checks[]` in your result (§7)
 either way — capture the full array, not just the pass/fail verdict.
 
 For §5, retain the `failed_required` list of `{name, run_id}` entries from
-failed/cancelled required rollup checks, or from failed/cancelled counted
+failed/cancelled required rollup checks (all failures when requiredness is
+unknown), or from failed/cancelled counted
 Actions runs when the fallback cannot establish requiredness; this list is
 the evidence behind the failure condition above.
 
@@ -1515,7 +1537,8 @@ from the Actions helper's status. This no-cycle result validates even with a
 positive integration cap, but cannot pass readiness. The following verdict
 derivation applies to the primary rollup path. Derive `$verdict`
 mechanically, never by feel: `clean` only when every
-required check is `pass` (or non-required and `skipping`), the Codex cycle
+required check is `pass`, the classifier passed, no check remains pending,
+and all review conditions hold. The Codex cycle
 (when the cap is not 0) is terminal-clean or was skipped by a 0 cap, **every
 finder cycle** is terminal-clean (exit_code 0 with accepted present), and
 `unanswered_thread_roots` and `findings` are both empty; `findings` when
