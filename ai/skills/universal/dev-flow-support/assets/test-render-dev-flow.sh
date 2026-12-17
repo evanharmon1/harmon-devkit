@@ -978,11 +978,56 @@ run policy-disclosure --record "$record_dir" --policy "$partial_rounds"
 assert_rc 1
 assert_contains "$err" "rounds.min_rounds must be a positive integer"
 
-zero_min_rounds="${test_tmp}/zero-min-rounds-policy.json"
-echo '{"rigor": {"level": "standard", "source": "default_rigor"}, "rounds": {"challenge": 3, "review": 3, "integration": 4, "remediation": 4, "min_rounds": 0}}' >"$zero_min_rounds"
-run policy-disclosure --record "$record_dir" --policy "$zero_min_rounds"
-assert_rc 1
-assert_contains "$err" "rounds.min_rounds must be a positive integer"
+# harmon-devkit#2139: min_rounds is a floor on the CONFIDENCE stages only. 0 is
+# valid exactly when both challenge and review are 0 (what the template writes
+# with Codex review off) and invalid while either is enabled — integration plays
+# no part in that decision. Every case below uses a bare record (no adjudicated
+# challenge/review rounds), because a record that adjudicated a round of a
+# stage whose cap is 0 is rejected by a different, correct check.
+bare_zero_record="${test_tmp}/bare-zero-record"
+mkdir -p "$bare_zero_record/adjudications" "$bare_zero_record/passes"
+# Only the stages that survive when challenge, review and integration are all
+# off: no cycles, no findings, no settlements, no evidence markers.
+jq '.stage_transitions |= map(select(.stage != "challenge" and .stage != "review")) |
+    .evidence_comments = [] | .settlements = [] | del(.receipts)' \
+    "$record_dir/run.json" >"$bare_zero_record/run.json"
+
+min_rounds_policy() {
+    # $1 challenge, $2 review, $3 integration, $4 min_rounds (a JSON literal)
+    jq -n --argjson c "$1" --argjson r "$2" --argjson i "$3" --argjson m "$4" \
+        '{rigor: {level: "standard", source: "default_rigor"},
+          rounds: {challenge: $c, review: $r, integration: $i, remediation: 4, min_rounds: $m}}' \
+        >"${test_tmp}/min-rounds-policy.json"
+    printf '%s' "${test_tmp}/min-rounds-policy.json"
+}
+
+echo "==> min_rounds 0 stays invalid while any confidence stage is enabled"
+for stages in '3 3 4' '0 3 4' '3 0 4' '0 3 0' '3 0 0'; do
+    read -r c r i <<<"$stages"
+    run policy-disclosure --record "$bare_zero_record" --policy "$(min_rounds_policy "$c" "$r" "$i" 0)"
+    assert_rc 1
+    assert_contains "$err" "rounds.min_rounds must be a positive integer"
+done
+
+echo "==> min_rounds 0 is accepted when challenge and review are both 0, whatever integration is"
+for stages in '0 0 0' '0 0 4'; do
+    read -r c r i <<<"$stages"
+    run policy-disclosure --record "$bare_zero_record" --policy "$(min_rounds_policy "$c" "$r" "$i" 0)"
+    assert_rc 0
+    assert_contains "$out" "min_rounds 0"
+done
+
+echo "==> a positive min_rounds is still accepted when both confidence stages are off"
+run policy-disclosure --record "$bare_zero_record" --policy "$(min_rounds_policy 0 0 0 1)"
+assert_rc 0
+assert_contains "$out" "min_rounds 1"
+
+echo "==> a missing, negative, or fractional min_rounds is invalid even when both confidence stages are off"
+for bad in -1 0.5 '"0"' null; do
+    run policy-disclosure --record "$bare_zero_record" --policy "$(min_rounds_policy 0 0 0 "$bad")"
+    assert_rc 1
+    assert_contains "$err" "rounds.min_rounds must be a non-negative integer"
+done
 
 echo "==> malformed policy-reader disclosures are rejected instead of partially rendered"
 bad_structured_disclosure="${test_tmp}/bad-structured-disclosure.json"
@@ -1840,5 +1885,54 @@ for bad_case in \
     run check-pr-body --file "$bad_file"
     assert_rc 1
 done
+
+# harmon-devkit#2139: the end-to-end shape of the failure. A repository generated
+# with use_codex_review off resolves challenge = review = integration = 0 and
+# min_rounds = 0 through the REAL policy reader; its run's policy.json is that
+# resolution (plus the rigor.source the kickoff writer adds). The renderer must
+# accept that file at every point the loop projects it: the PR-open publish, the
+# PR-body check that follows it, and the readiness-input the gate reads.
+echo "==> #2139: a use_codex_review=false policy resolved by the real reader publishes, checks and projects readiness input"
+zero_toml="${test_tmp}/codex-review-off.devflow.toml"
+# Zero exactly the template's disabled shape in the standard rounds table. The
+# jq assertion below fails loudly if this edit ever stops producing it.
+awk '
+    /^\[/ { in_standard = ($0 == "[rounds.standard]") }
+    in_standard && /^(challenge|review|integration|min_rounds)[ ]*=/ { sub(/=.*/, "= 0") }
+    { print }
+' "${repo_root}/.devflow.toml" >"$zero_toml"
+zero_reader_policy="${test_tmp}/codex-review-off-reader.json"
+(
+    cd "$repo_root"
+    node "${asset_dir}/devflow-policy.mjs" resolve --policy "$zero_toml" --registry agent-registry.json \
+        --taskfile-dir . --json
+) >"$zero_reader_policy" || fail "the policy reader refused the Codex-review-off profile it is meant to accept"
+jq -e '.rounds | .challenge == 0 and .review == 0 and .integration == 0 and .min_rounds == 0' \
+    "$zero_reader_policy" >/dev/null || fail "reader did not resolve the all-zero Codex-review-off rounds profile"
+
+reader_zero_record="$(fresh_record zero-reader)"
+rm -rf "${reader_zero_record:?}/adjudications" "${reader_zero_record:?}/passes"
+mkdir -p "$reader_zero_record/adjudications" "$reader_zero_record/passes"
+cp "$bare_zero_record/run.json" "$reader_zero_record/run.json"
+jq '.rigor.source = "default_rigor"' "$zero_reader_policy" >"$reader_zero_record/policy.json"
+
+reset_gh_fixtures
+seed_view 'What/why prose.
+'
+run publish --record "$reader_zero_record" --repo owner/repo --pr 123 --head "$head_sha" \
+    --sections policy-disclosure,deferred-findings
+assert_rc 0
+assert_contains "$out" '"status": "published"'
+published_zero_body="$(current_view_body)"
+assert_contains "$published_zero_body" '<!-- dev-flow:begin:policy-disclosure -->'
+assert_contains "$published_zero_body" 'challenge ≤0, review ≤0, integration 0'
+assert_contains "$published_zero_body" 'min_rounds 0'
+zero_body_file="${test_tmp}/zero-pr-body.md"
+printf '%s\n' "$published_zero_body" >"$zero_body_file"
+run check-pr-body --file "$zero_body_file"
+assert_rc 0
+run readiness-input --record "$reader_zero_record" --head "$head_sha"
+assert_rc 0
+assert_contains "$out" '"schema": "dev-flow-render.readiness-input.v1"'
 
 echo "ai/skills/universal/dev-flow-support/assets/render-dev-flow.mjs publish (fake gh, no network): PASS"
