@@ -1581,6 +1581,28 @@ write_defaults
 run_gate
 assert_gate 0 pass ready
 
+echo "==> #2139: a Codex-review-off policy (challenge, review, integration, min_rounds all 0) reaches the ordinary conditions"
+# harmon-init writes exactly this rounds table when use_codex_review is off, and
+# the policy reader resolves it. The gate's readiness-input projection reads
+# policy.json through render-dev-flow, which used to refuse the zero floor and
+# so returned malformed-data after all the work was done.
+write_defaults
+jq '.rounds = {challenge:0,review:0,integration:0,integration_exempt:0,remediation:4,min_rounds:0}' \
+    "${record_dir}/policy.json" >"${record_dir}/policy.json.tmp"
+mv "${record_dir}/policy.json.tmp" "${record_dir}/policy.json"
+run_gate
+assert_gate 0 pass ready
+
+echo "==> #2139: a zero min_rounds with an enabled confidence stage is still malformed-data at the gate"
+write_defaults
+jq '.rounds = {challenge:3,review:0,integration:0,integration_exempt:0,remediation:4,min_rounds:0}' \
+    "${record_dir}/policy.json" >"${record_dir}/policy.json.tmp"
+mv "${record_dir}/policy.json.tmp" "${record_dir}/policy.json"
+run_gate
+assert_gate 2 indeterminate malformed-data
+assert_contains_gate_detail() { [[ "$gate_out" == *"$1"* ]] || fail "expected gate output to contain '$1': $gate_out"; }
+assert_contains_gate_detail "rounds.min_rounds must be a positive integer"
+
 echo "==> a GraphQL empty body and REST null body are the same no-claim description"
 write_defaults
 jq '.body = "" | .closingIssuesReferences = []' \
