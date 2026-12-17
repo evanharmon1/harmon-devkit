@@ -1116,6 +1116,67 @@ REAL_CHECKER
     exit 0
 fi
 
+run_checks() {
+    gate_rc=0
+    gate_out="$("$watchdog_bin" -k 5 "$watchdog_sec" "$gate" checks \
+        --repo example/repo --pr 493 --head "$head_sha" 2>&1)" || gate_rc=$?
+    check_watchdog "$gate_rc" run_checks "$gate_out"
+}
+
+echo "==> Review scheduling uses the handoff classifier without requiring review evidence"
+write_defaults
+touch "$fixtures/fail-closing-references"
+printf '%s\n' '[[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"build","integration_id":42}]}}]]' >"$fixtures/rules.pages.json"
+review_checks() {
+    jq -cn --arg required "$1" --arg advisory "$2" '[{check_runs:[
+        {name:"build",id:11,app:{id:42},status:"completed",conclusion:$required},
+        {name:"build",id:12,app:{id:7},status:"completed",conclusion:"failure"},
+        {name:"macOS",id:13,status:(if $advisory == "queued" then "queued" else "completed" end),conclusion:$advisory}
+    ]}]' >"$fixtures/check-runs.pages.json"
+    run_checks
+}
+review_checks success cancelled
+assert_gate 0 pass checks-passed
+tail -1 <<<"$gate_out" | jq -e '.required_contexts == ["build"] and .required_ids == ["11"] and
+    .reportable_checks == {failing:["build","macOS"],total:2} and (has("fingerprint")|not)' >/dev/null ||
+    fail "checks lost app identity or advisory evidence: $gate_out"
+review_checks failure success
+assert_gate 1 fail checks-failing
+review_checks success queued
+assert_gate 2 indeterminate checks-pending
+printf '%s\n' '[{"check_runs":[]}]' >"$fixtures/check-runs.pages.json"
+run_checks
+assert_gate 2 indeterminate checks-missing
+printf '%s\n' '[[]]' >"$fixtures/statuses.pages.json"
+run_checks
+assert_gate 2 indeterminate checks-empty
+write_defaults
+jq '.baseRefName = "other"' "$fixtures/pr-view.json" >"$fixtures/pr-view-second.json"
+run_checks
+assert_gate 2 indeterminate head-moved
+write_defaults
+review_checks success cancelled
+assert_gate 1 fail checks-failing
+printf '%s\n' 'rules/branches/' >"$fixtures/fail-endpoint"
+run_checks
+assert_gate 2 indeterminate checks-indeterminate
+
+write_defaults
+previous=2222222222222222222222222222222222222222
+jq --arg sha "$previous" '.headRefOid = $sha' "$fixtures/pr-view.json" >"$fixtures/pr-view-second.json"
+mv "$fixtures/pr-view-second.json" "$fixtures/pr-view.json"
+run_checks
+assert_gate 2 indeterminate head-lag
+grep -Fq "compare/$previous...$head_sha" "$log" || fail "head ancestry comparison reversed"
+for relation in behind diverged; do
+    jq -cn --arg status "$relation" '{status:$status}' >"$fixtures/compare.json"
+    run_checks
+    assert_gate 1 fail head-mismatch
+done
+printf '%s\n' 'compare/' >"$fixtures/fail-endpoint"
+run_checks
+assert_gate 2 indeterminate fetch-failed
+
 echo "==> R4/I1: real attached payload without cycle passes a clean quiet PR"
 write_checker_defaults
 jq -e 'has("cycle") | not' "$recheck_state" >/dev/null ||

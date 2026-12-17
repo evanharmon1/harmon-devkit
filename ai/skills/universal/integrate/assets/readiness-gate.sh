@@ -20,6 +20,7 @@
 #   readiness-gate.sh promoted --repo OWNER/REPO --pr N --head SHA
 #       --record DIR --integration-cap N
 #       [--integrator-result FILE] [--codex-recheck STATE_FILE] [--allow-edited-root ID]...
+#   readiness-gate.sh checks --repo OWNER/REPO --pr N --head SHA
 #   readiness-gate.sh fingerprint --repo OWNER/REPO --pr N
 #   readiness-gate.sh behind --repo OWNER/REPO --pr N
 #
@@ -179,8 +180,14 @@ Usage:
       --remediation-cap N [--integration-exempt-cap N]
       [--integrator-result FILE] [--codex-recheck STATE_FILE] [--codex-repo-dir DIR]
       [--allow-edited-root ID]...
+  readiness-gate.sh checks --repo OWNER/REPO --pr N --head SHA
   readiness-gate.sh fingerprint --repo OWNER/REPO --pr N
   readiness-gate.sh behind --repo OWNER/REPO --pr N
+
+The checks command never authorizes promotion. It classifies
+one draft head for review scheduling and evidence collection. Empty
+required_contexts means every check gates. Pending jobs need another poll
+before a settled receipt, including advisory jobs.
 
 check evaluates every step-6 readiness condition for the adjudicated head;
 promoted is the same evaluation with the draft requirement inverted (the PR
@@ -429,12 +436,16 @@ check | promoted)
     # skipped remediation check promotes an over-cap run.
     [ -n "$remediation_cap" ] || usage
     ;;
+checks)
+    valid_sha "$head" || die "--head must be a full 40-hex commit"
+    ;;
 fingerprint | behind) ;;
 *) usage ;;
 esac
 
 emit() {
     jq -cn \
+        --arg mode "$command_name" \
         --arg status "$1" \
         --arg condition "$2" \
         --arg detail "$3" \
@@ -442,7 +453,11 @@ emit() {
         --slurpfile checks_sf <(printf '%s' "${checks_summary:-null}") \
         '{status:$status,condition:$condition,detail:$detail,head:$head,
           reportable_checks:{failing:($checks_sf[0].optional_failing // [] | .[0:20]),
-                             total:($checks_sf[0].optional_failing // [] | length)}}'
+                             total:($checks_sf[0].optional_failing // [] | length)}}
+          + (if $mode == "checks" then
+               {required_contexts:($checks_sf[0].required_contexts // []),
+                required_ids:($checks_sf[0].required_ids // [])}
+             else {} end)'
 }
 
 fail_condition() {
@@ -990,11 +1005,19 @@ fi
 
 # 1. PR scalars. `gh pr view` is a single-object read (pagination does not
 # apply); the list surfaces below all go through --paginate --slurp.
-scalars="$(run_gh pr view "$pr" --repo "$repo" \
-    --json state,isDraft,headRefOid,reviewDecision,mergeStateStatus,headRefName,baseRefName,body,closingIssuesReferences,labels)" ||
-    indeterminate fetch-failed "cannot fetch the PR state"
-scalars="$(normalize_body_field <<<"$scalars")" ||
-    indeterminate malformed-data "PR payload carries an invalid body"
+if [ "$command_name" = checks ]; then
+    # The review may be what supplies the still-missing handoff evidence.
+    scalars="$(run_gh pr view "$pr" --repo "$repo" --json state,isDraft,headRefOid,headRefName,baseRefName)" ||
+        indeterminate fetch-failed "cannot fetch the PR identity"
+    jq -e '.baseRefName | type == "string" and length > 0' <<<"$scalars" >/dev/null ||
+        indeterminate malformed-data "PR payload carries no base branch"
+else
+    scalars="$(run_gh pr view "$pr" --repo "$repo" \
+        --json state,isDraft,headRefOid,reviewDecision,mergeStateStatus,headRefName,baseRefName,body,closingIssuesReferences,labels)" ||
+        indeterminate fetch-failed "cannot fetch the PR state"
+    scalars="$(normalize_body_field <<<"$scalars")" ||
+        indeterminate malformed-data "PR payload carries an invalid body"
+fi
 
 # This PR's own branch name — an extra signal `evaluate_checks` uses below to
 # narrow the case actions/runs' own `pull_requests[]` cannot: two open PRs
@@ -1025,26 +1048,37 @@ fi
 
 live_head="$(jq -er '.headRefOid | select(type == "string")' <<<"$scalars")" ||
     indeterminate malformed-data "PR payload carries no head commit"
+# Shortly after a push, GitHub may still present the previous commit.
+# Wait only for a proven predecessor and never inspect its CI as this head's.
+if [ "$command_name" = checks ] && [ "$live_head" != "$head" ] && [[ "$live_head" =~ ^[0-9a-f]{40}$ ]]; then
+    ancestry="$(run_gh api "repos/$repo/compare/${live_head}...${head}")" ||
+        indeterminate fetch-failed "cannot verify ancestry of the reported PR head"
+    if jq -e '.status == "ahead"' <<<"$ancestry" >/dev/null; then
+        indeterminate head-lag "GitHub still reports predecessor $live_head"
+    fi
+fi
 [ "$live_head" = "$head" ] ||
     fail_condition head-mismatch "PR head is $live_head, not the adjudicated $head — re-adjudicate against the new head"
 
-# 2. The PR object (REST) — the fingerprint's first surface, and a second
-# head-moved check independent of the scalar fetch above.
-fp_pr="$(run_gh api repos/"$repo"/pulls/"$pr")" ||
-    indeterminate fetch-failed "cannot fetch the PR object"
-fp_pr="$(normalize_body_field <<<"$fp_pr")" ||
-    indeterminate malformed-data "PR object carries an invalid body"
-rest_head="$(jq -er '.head.sha | select(type == "string")' <<<"$fp_pr")" ||
-    indeterminate malformed-data "PR object carries no head commit"
-[ "$rest_head" = "$head" ] ||
-    fail_condition head-moved "PR head changed while the gate was reading it"
-scalar_body="$(jq -r '.body' <<<"$scalars")" ||
-    indeterminate malformed-data "PR payload carries no body"
-rest_body="$(jq -r '.body' <<<"$fp_pr")" ||
-    indeterminate malformed-data "PR object carries no body"
-[ "$scalar_body" = "$rest_body" ] ||
-    fail_condition content-moved "PR body changed between the linkage and fingerprint reads — re-adjudicate against the current body"
-assert_closing_linkage "$scalars" "initial snapshot"
+if [ "$command_name" != checks ]; then
+    # 2. The PR object (REST) — the fingerprint's first surface, and a second
+    # head-moved check independent of the scalar fetch above.
+    fp_pr="$(run_gh api repos/"$repo"/pulls/"$pr")" ||
+        indeterminate fetch-failed "cannot fetch the PR object"
+    fp_pr="$(normalize_body_field <<<"$fp_pr")" ||
+        indeterminate malformed-data "PR object carries an invalid body"
+    rest_head="$(jq -er '.head.sha | select(type == "string")' <<<"$fp_pr")" ||
+        indeterminate malformed-data "PR object carries no head commit"
+    [ "$rest_head" = "$head" ] ||
+        fail_condition head-moved "PR head changed while the gate was reading it"
+    scalar_body="$(jq -r '.body' <<<"$scalars")" ||
+        indeterminate malformed-data "PR payload carries no body"
+    rest_body="$(jq -r '.body' <<<"$fp_pr")" ||
+        indeterminate malformed-data "PR object carries no body"
+    [ "$scalar_body" = "$rest_body" ] ||
+        fail_condition content-moved "PR body changed between the linkage and fingerprint reads — re-adjudicate against the current body"
+    assert_closing_linkage "$scalars" "initial snapshot"
+fi
 
 # 3. Checks, page-safe from the commit itself: check runs plus legacy commit
 # statuses are what the PR's checks tab aggregates. `gh pr view`'s
@@ -1353,9 +1387,9 @@ evaluate_checks() {
             elif .state == "pending" then "pending"
             else "failing" end;
           (($runs_sf[0] | map({name:(.name // "unnamed check"),
-                              app:(.app.id // null), state:run_state})) +
+                              id, app:(.app.id // null), state:run_state})) +
           ($statuses_sf[0] | map({name:(.context // "unnamed status"),
-                                  app:null, state:status_state}))) as $all |
+                                  id, app:null, state:status_state}))) as $all |
           def matches($req): .name == $req.context and
             ($req.app == null or $req.app == -1 or .app == $req.app);
           # Index by context so large histories do not multiply every rule
@@ -1367,12 +1401,18 @@ evaluate_checks() {
             if ($found | length) == 0 then {name:$req.context,state:"missing"}
             else $found[] end] + (if $explicit_required_rule then [] else $all end)) as $gating |
           {total:($all | length),
+           required_contexts:(if $explicit_required_rule then [$required[].context] | unique else [] end),
+           required_ids:([$gating[].id | select(. != null) | tostring] | unique),
+           unsettled:any($all[]; .state == "pending"),
            failing:[$gating[] | select(.state == "failing") | .name] | unique,
            pending:[$gating[] | select(.state == "pending") | .name] | unique,
            missing:[$gating[] | select(.state == "missing") | .name] | unique,
            optional_failing:[$all[] | select($explicit_required_rule and .state == "failing") |
               . as $row | select(any(($required_by_name[$row.name] // [])[]; . as $req | $row | matches($req)) | not) | .name] | unique}
         ')" || indeterminate malformed-data "check states could not be classified"
+    if [ "$command_name" = checks ] && jq -e '.total == 0' <<<"$checks_summary" >/dev/null; then
+        indeterminate checks-empty "GitHub has not reported any checks yet"
+    fi
     [ "$(jq -r '.total' <<<"$checks_summary")" -gt 0 ] ||
         indeterminate checks-indeterminate "GitHub reports no checks for this head — populated asynchronously, so re-poll; if the repo truly has no CI, that is a human call, not a pass"
     # Bound the name lists the detail carries: with thousands of failing
@@ -1397,6 +1437,22 @@ evaluate_checks() {
         indeterminate checks-missing "required checks have no result on this head: $missing_checks"
 }
 evaluate_checks
+
+if [ "$command_name" = checks ]; then
+    # The integrator needs a settled snapshot of *all* rows, even those
+    # whose terminal failures are reportable only.
+    if jq -e '.unsettled' <<<"$checks_summary" >/dev/null; then
+        indeterminate checks-pending "waiting for advisory checks to settle"
+    fi
+    after="$(run_gh pr view "$pr" --repo "$repo" --json state,isDraft,headRefOid,headRefName,baseRefName)" ||
+        indeterminate fetch-failed "cannot confirm PR identity after checks"
+    jq -e --slurpfile before <(printf '%s' "$scalars") '
+        def identity: {state,isDraft,headRefOid,headRefName,baseRefName};
+        identity == ($before[0] | identity)' <<<"$after" >/dev/null ||
+        indeterminate head-moved "PR identity changed during check classification"
+    emit pass checks-passed "required checks passed"
+    exit 0
+fi
 
 # 4. Review decision. REVIEW_REQUIRED (and empty) are expected pre-promotion
 # states — the review they wait on is what `gh pr ready` requests. Only

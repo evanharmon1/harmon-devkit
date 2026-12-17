@@ -2147,6 +2147,30 @@ accept_context_case \
     --receipt --run-id "run-4003-codex-cycle-null" --initiated-by human --known-ids "$empty_ids_file" \
     --integrator-record "$null_cycle_record"
 
+# Keep the full rollup in the receipt (harmon-init#2243). The Actions
+# fallback also marks rows required=false when requiredness is unknown.
+advisory_receipt="$test_tmp/advisory-receipt.json"
+receipt_args=(--receipt --run-id run-4003-codex-cycle-null --initiated-by human --known-ids "$empty_ids_file" --integrator-record "$null_cycle_record")
+jq '.payload.checks += [
+  {name:"macos-bash-compat",bucket:"cancel",run_id:"1005",required:false},
+  {name:"advisory",bucket:"fail",run_id:"1006",required:false}
+]' "$null_cycle_receipt" >"$advisory_receipt"
+accept_context_case \
+    "terminal advisory failures coexist with passing required checks" \
+    integrator "$advisory_receipt" "${receipt_args[@]}"
+jq '.payload.checks[].required = false' "$advisory_receipt" >"$test_tmp/unknown-required.json"
+run_context_case \
+    "an unclassified rollup cannot excuse terminal failures" \
+    integrator "$test_tmp/unknown-required.json" "incompatible with verdict clean" "${receipt_args[@]}"
+jq '.payload.checks[1].required = true' "$advisory_receipt" >"$test_tmp/required-cancel.json"
+run_context_case \
+    "a canceled required job still blocks despite a passing sibling" \
+    integrator "$test_tmp/required-cancel.json" 'is required but has bucket "cancel"' "${receipt_args[@]}"
+jq '.payload.checks[1].bucket = "pending"' "$advisory_receipt" >"$test_tmp/advisory-pending.json"
+run_context_case \
+    "a pending advisory job is not a terminal observation" \
+    integrator "$test_tmp/advisory-pending.json" "incompatible with verdict clean" "${receipt_args[@]}"
+
 selected_other_record="$receipt_context_dir/selected-other-run.json"
 printf '%s\n' '{"run_id":"run-4003-codex-cycle-null","finder_selection":[{"stage":"integration","effective":["other-finder"]}]}' >"$selected_other_record"
 accept_context_case \
