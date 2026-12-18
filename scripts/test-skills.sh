@@ -4496,16 +4496,16 @@ import sys
 text = pathlib.Path(sys.argv[1]).read_text()
 checks = text.split('- Checks (under a `with-push` order', 1)[1].split('- **Findings deferred', 1)[0]
 for required in (
-    '"$support_dir/settle-wait.sh" checks --repo "$repo" --pr <n>',
-    '--head <headRefOid> --timeout-seconds 1800',
+    'readiness-gate.sh review-checks --repo "$repo" --pr <n> --head <head>',
+    'settle-wait.sh checks',
     '--format checks-json',
     'fully paginated Actions helper',
     'skipped runs never count as pending',
     'permission failure on the checks read is',
     'indeterminate and never a pass',
     '`review_trigger` ordering',
-    'reserve nothing and trigger\n  nothing',
-    '`codex_cycle:null` and\n  `finder_cycles:[]`',
+    'status: review-only', 'condition: actions-settled',
+    'authorizes review requests only',
     'readiness gate\'s complete evidence',
 ):
     assert required in checks, required
@@ -4522,9 +4522,9 @@ for required in ('exit status AND stderr', 'HTTP 403', '`Resource not accessible
                  'fallback exit 1', 'Exits 3/4', 'exit 5',
                  'Before §4 reserves or triggers anything',
                  '`review_trigger` value including `with-push`',
-                 'reserve nothing and trigger nothing',
-                 'do not enter §4 or resume an old cycle',
-                 '`pending` with\n  `status=blocked`',
+                 'status: review-only', 'condition: actions-settled',
+                 'authorizes review requests only', 'checks_ready=false',
+                 '`pending` with `status=blocked`',
                  '`codex_cycle:null` and `finder_cycles:[]`'):
     assert required in settle, required
 for forbidden in ('independent of which read path', 'trigger first, then settle CI',
@@ -4545,7 +4545,7 @@ for diagnostic, denied in (
     ('HTTP 502: Bad Gateway', False),
 ):
     assert ('Resource not accessible by' in diagnostic or 'HTTP 403' in diagnostic) == denied
-assert 'every other read failure' in checks
+assert 'every other read failure' in checks.lower()
 assert 'Every other read failure' in settle
 branches = text.split('Branch on the validated result:', 1)[1]
 blocked = branches.index('**`status: "blocked"` is terminal for the stage**')

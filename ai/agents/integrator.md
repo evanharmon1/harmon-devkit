@@ -281,12 +281,16 @@ attempt-2 retry §4 already describes.
   `gh pr checks <n> --repo "$repo" --json bucket,name,workflow,event,link`;
   capture stdout, exit status AND stderr separately. A checks read is a recognised permission denial when its stderr contains
   `Resource not accessible by` (any token kind) or it reports HTTP 403.
-  Only that permission denial selects
-  `"$DEV_FLOW_SUPPORT/settle-wait.sh" checks --repo "$repo" --pr <n>
-  --head <head> --timeout-seconds 1800 --interval-seconds 30 --format checks-json`.
-  Preserve the helper's exit status and use its JSON stdout as `checks[]`;
-  mapping and counted-run selection belong to that tested helper, never a
-  second listing or an agent-written jq program. Every other read failure,
+  Only that permission denial permits scheduling reviews from Actions.
+  Set `actions_only=true` on denial. Under `with-push`, enter §4 before waiting.
+  Use `readiness-gate.sh review-checks --repo "$repo" --pr <n> --head <head>`.
+  The gate uses the exact-head, paginated `settle-wait.sh checks` helper
+  with `--format checks-json` when the check-runs read is denied.
+  Keep its counted rows as `checks[]` and preserve failing run IDs.
+  Read `actions-unsettled` diagnostics for the underlying helper exit below.
+  If the REST classifier passes but the primary rollup remains unreadable,
+  allow review and keep `checks[]=[]` until a complete read succeeds.
+  Every other read failure,
   including malformed output, stays indeterminate and returns a schema-valid
   pending result without entering §4. Parseable rollup arrays accompanied by
   ordinary pending/failing CLI statuses are check outcomes, not read failures.
@@ -310,17 +314,19 @@ attempt-2 retry §4 already describes.
   or expired: preserve the diagnostic and use `checks[]=[]` when the helper
   supplied no JSON, never fabricate settled evidence. A merged/closed PR
   (exit 5) stops the whole stage.
-- **Timing.** Only a successful primary rollup probe permits the existing
-  `review_trigger` ordering: `with-push` reserves and triggers without waiting
-  for CI, `after-ci` waits for settled green, and `after-ci-first` resolves
-  through the existing timing helper. On a recognised permission error,
-  reserve nothing and trigger nothing; do not enter §4 or resume an old cycle.
-- **Evidence gap.** Every permission fallback result reports `pending` with
-  `status=blocked`, `codex_cycle:null` and `finder_cycles:[]`: no review ran
-  this pass, so never attach an earlier pass's cycle. Helper `checks[]` entries
-  have `required:false` because requiredness is unknown; preserve any failing
-  run findings even with this pending verdict. Report §9's prescribed blocker;
-  the readiness gate still needs its own complete check-run/status evidence.
+- **Timing.** Preserve the resolved timing on either path. Under `with-push`,
+  enter §4 immediately and settle CI alongside the review. Resolve
+  `after-ci-first` with the existing timing helper. Under `after-ci`,
+  a normal checks pass or exit 0 with `status: review-only` and
+  `condition: actions-settled` on the captured head permits §4. This second
+  result requires a passing run and job coverage for every known required
+  context. It authorizes review requests only. Set `review_authorized=true`
+  for either success and false otherwise. Keep `checks_ready=false` on fallback
+  for handoff until the full check-run and status evidence is available.
+- **Evidence gap.** If the fallback cannot authorize a new request, preserve
+  any already requested cycle and finish collecting it. If none ran, report
+  `pending` with `status=blocked`, `codex_cycle:null` and `finder_cycles:[]`.
+  Never manufacture a review exit from the helper status. Report §9's blocker.
 
 The following check-run/status identity mapping applies only to a successfully
 read primary rollup; the Actions fallback already supplies `checks[]` and
@@ -465,7 +471,7 @@ an undo and persists the per-PR ledger entry. **Never run `gh pr ready --undo`.*
 ## 4. Drive cloud review cycles (skip entirely when the cap is 0)
 
 If your brief states the resolved `[rounds].integration` cap is 0, **or §3's
-order is `after-ci` and its `checks_ready` is not `true`**, skip this whole
+order is `after-ci` and its `review_authorized` is not `true`**, skip this whole
 section. Report `codex_cycle: null` and move to §5 — under `after-ci`,
 triggering before CI settles would spend the reviewer's promised post-CI
 response window on an incomplete head, exactly what §3 already refuses to
@@ -477,7 +483,7 @@ When the completed `after-ci` read instead reports a terminal failed or
 cancelled **required** check, report a `status: "blocked"` diagnostic carrying
 that failure. Do not invent a review request that timing never permitted, and
 do not submit the null-cycle result for receipt or adjudication. Pending checks
-and the permission fallback remain pending/blocked results.
+and an inconclusive permission fallback remain pending/blocked results.
 
 **A CI failure never abandons a review already requested.** Under
 `with-push`, when CI fails while this cycle's review is pending, keep polling
@@ -1531,6 +1537,7 @@ resetting it. A blocker reported under §9 also sets `status=blocked`.
 now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 jq -n \
     --arg status "$status" \
+    --argjson actions_only "${actions_only:-false}" \
     --arg head "<head>" \
     --arg produced_at "$now" \
     --arg harness "<producer.harness from your brief>" \
@@ -1557,6 +1564,7 @@ jq -n \
                  integration_round: $integration_round, findings: $findings,
                  unanswered_thread_roots: $unanswered_thread_roots,
                  settled_at: $settled_at, verdict: $verdict}
+        + (if $actions_only then {checks_evidence: "actions-only"} else {} end)
         + (if $verdict == "clean" then {applied_dispositions: $applied_dispositions} else {} end)
         + (if $blocker != null then {blocker: $blocker} else {} end))}' \
     >"$out_file"
@@ -1577,13 +1585,20 @@ a CARRIED cycle (harmon-init#752), where `accepted.reviewed_commit` names
 `carried.origin_head` instead; every other field on that list still equals
 this head, including `codex_cycle.head` itself.
 
-For §3's permission fallback, set `status=blocked`, `verdict=pending`,
+On every §3 permission fallback, set `actions_only=true`, `status=blocked`
+and keep each Actions row's `required:false`. Emit `checks_evidence: "actions-only"`
+even if the review was already requested under `with-push`. Without a review, set `status=blocked`, `verdict=pending`,
 `codex_cycle_json_or_null=null` and `finder_cycles_json='[]'` before assembly;
 keep `blocker_json=null` unless a separate draft-flip blocker was captured.
 The schema requires `codex_cycle` even when no cycle ran, so emit JSON null,
 not an omitted key; do not reuse any earlier cycle or invent a Codex exit code
 from the Actions helper's status. This no-cycle result validates even with a
-positive integration cap, but cannot pass readiness. The following verdict
+positive integration cap, but cannot pass readiness. When the fallback did
+authorize a review, retain its actual cycles and findings. Apply the normal
+cycle precedence below, including escalation. Exit 10 requires `findings`
+unless superseded by escalation. For exit 0 with no other findings or
+stronger demand, emit `pending` while checks remain unreadable. Never report a clean handoff from Actions alone.
+The following verdict
 derivation applies to the primary rollup path. Derive `$verdict`
 mechanically, never by feel: `clean` only when every
 required check is `pass`, the classifier passed, no check remains pending,
@@ -1671,12 +1686,10 @@ your transcript. Cover:
   a field `unknown` rather than a real value. Draft-flip evidence lives in the
   validated envelope's `payload.blocker`; prose supplements missing reads and
   never substitutes for the captured event object. For the permission fallback,
-  report: "the token cannot read the checks rollup; CI settled from Actions
-  runs (exit N); no Codex review was requested; the readiness gate needs a
-  token with checks read (see #1502)" — substitute the actual helper exit for
-  N, and identify exits 3/4 as indeterminate/expired rather than settled.
-  No Codex cycle was requested on this path; the §7 result carries null/empty
-  cycle fields, not an exit code for a review that never ran.
+  report the actual Actions outcome, any review requests and their results.
+  If no Codex review was requested, say so. Explain that readiness needs a
+  token with checks read (see #1502). Distinguish expired and indeterminate
+  reads from settled runs.
 
 The delegation contract that governs every dispatched agent here — exit plan
 mode before spawning, keep the core work in your own context, the shared

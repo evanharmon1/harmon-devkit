@@ -268,6 +268,9 @@ repos/*/issues/[0-9]*)
     ;;
 repos/*/commits/*/check-runs*) file=check-runs.pages.json ;;
 repos/*/commits/*/statuses*) file=statuses.pages.json ;;
+repos/*/actions/runs/71/jobs*) file=review-jobs.json ;;
+repos/*/actions/runs/71) file=review-run.json ;;
+repos/*/actions/runs*head_sha=*'&page='*) file=review-list.json ;;
 repos/*/actions/runs*) file=workflow-runs.pages.json ;;
 repos/*/git/ref/heads/*) file=live-base.json ;;
 repos/*/compare/*) file=compare.json ;;
@@ -1118,10 +1121,44 @@ fi
 
 run_checks() {
     gate_rc=0
-    gate_out="$("$watchdog_bin" -k 5 "$watchdog_sec" "$gate" checks \
+    gate_out="$("$watchdog_bin" -k 5 "$watchdog_sec" "$gate" "${1:-checks}" \
         --repo example/repo --pr 493 --head "$head_sha" 2>&1)" || gate_rc=$?
     check_watchdog "$gate_rc" run_checks "$gate_out"
 }
+
+echo "==> Only review scheduling may use Actions after a Checks permission denial"
+write_defaults
+printf 'check-runs' >"$fixtures/fail-endpoint"
+printf 'Resource not accessible by personal access token\n' >"$fixtures/fail-diagnostic"
+printf '%s\n' '[[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"build"}]}}]]' >"$fixtures/rules.pages.json"
+jq '.state="open"' "$fixtures/pr.json" >"$fixtures/review-pr.json"
+mv "$fixtures/review-pr.json" "$fixtures/pr.json"
+jq -cn --arg head "$head_sha" '{total_count:1,workflow_runs:[{id:71,head_sha:$head,workflow_id:1,
+  event:"pull_request",run_number:1,pull_requests:[{number:493}]}]}' >"$fixtures/review-list.json"
+jq -cn --arg head "$head_sha" '{id:71,head_sha:$head,name:"CI",status:"completed",conclusion:"success"}' >"$fixtures/review-run.json"
+jq -cn --arg head "$head_sha" '[{jobs:[]},{jobs:[{name:"build",head_sha:$head,run_id:71,status:"completed",conclusion:"success"}]}]' >"$fixtures/review-jobs.json"
+run_checks
+assert_gate 2 indeterminate fetch-failed
+run_checks review-checks
+assert_gate 0 review-only actions-settled
+tail -1 <<<"$gate_out" | jq -e '.checks == [{name:"CI",bucket:"pass",run_id:"71",required:false}] and (has("fingerprint")|not)' >/dev/null ||
+    fail "review evidence must retain the counted Actions rows: $gate_out"
+printf 'HTTP 403' >"$fixtures/fail-diagnostic"
+printf '%s\n' '[[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"build","integration_id":999}]}}]]' >"$fixtures/rules.pages.json"
+run_checks review-checks
+assert_gate 2 indeterminate checks-indeterminate
+printf '%s\n' '[[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"build","integration_id":15368}]}}]]' >"$fixtures/rules.pages.json"
+printf '[{"jobs":[]}]' >"$fixtures/review-jobs.json"
+run_checks review-checks
+assert_gate 2 indeterminate checks-missing
+printf 'HTTP 502' >"$fixtures/fail-diagnostic"
+run_checks review-checks
+assert_gate 2 indeterminate fetch-failed
+printf 'HTTP 403' >"$fixtures/fail-diagnostic"
+sed 's/"success"/"failure"/' "$fixtures/review-run.json" >"$fixtures/review-failure"
+mv "$fixtures/review-failure" "$fixtures/review-run.json"
+run_checks review-checks
+assert_gate 2 indeterminate actions-unsettled
 
 echo "==> Review scheduling uses the handoff classifier without requiring review evidence"
 write_defaults
@@ -2493,7 +2530,29 @@ jq -cn --arg head "$moved_sha" \
 run_gate
 assert_gate 1 fail head-mismatch
 
-# #1195 / integration-r3-codex-cloud-1: permission fallback runs no review.
+echo "==> Actions-only terminal reviews validate but never authorize handoff (#1502)"
+for cycle_exit in 0 10; do
+    write_defaults
+    base="$(write_integrator_result "review-base-$cycle_exit" "$(codex_cycle_json "$cycle_exit")")"
+    result="$fixtures/actions-only-$cycle_exit.json"
+    jq '.status="blocked" | .payload.checks_evidence="actions-only" |
+        .payload.checks=[{name:"build",bucket:"pass",run_id:"71",required:false}] |
+        del(.payload.applied_dispositions) |
+        if .payload.codex_cycle.exit_code == 0 then .payload.verdict="pending" else . end' "$base" >"$result"
+    node "$validator" envelope "$result" >/dev/null || fail "invalid Actions-only exit $cycle_exit"
+    for mutation in '.status="completed"' '.payload.checks[0].required=true' '.payload.verdict="clean"'; do
+        jq "$mutation" "$result" >"$fixtures/invalid-gap.json"
+        if node "$validator" envelope "$fixtures/invalid-gap.json" >/dev/null 2>&1; then
+            fail "accepted Actions-only exit $cycle_exit with $mutation"
+        fi
+    done
+    if [ "$cycle_exit" = 0 ]; then
+        run_gate_recheck_clean --integrator-result "$result" --integration-cap 1
+        assert_gate 1 fail integrator-not-clean
+    fi
+done
+
+# A permission fallback can also stop before a review runs.
 # Prove the documented no-cycle blocked/pending envelope validates for green,
 # failing and unavailable Actions evidence; never attach a prior clean cycle.
 echo "==> permission fallback returns schema-valid blocked pending without a cycle"
