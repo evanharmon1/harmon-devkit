@@ -136,6 +136,7 @@ const args=process.argv.slice(2);
 if(args[0]!=='stdin'||!args.includes('--no-banner')||!args.includes('--redact')) process.exit(9);
 fs.appendFileSync(p+'.scans',JSON.stringify({args,body})+'\\n');
 if(d.scanDetection) { console.error('SYNTHETIC_DETECTED_VALUE'); process.exit(1); }
+if(d.rejectMarker && body.includes(d.rejectMarker)) { console.error('INERT_MARKER_DETECTED'); process.exit(1); }
 if(d.scanFailure) process.exit(2);
 `);
 chmodSync(join(bin,'gitleaks'),0o755);
@@ -1033,8 +1034,18 @@ console.log('PASS: wrong destinations, unbound/stale/malformed plans, and canoni
   writeFileSync(join(shiftRepo,'shifted.mjs'),[...pre2,...block,'const adj = "v2-changed";\n',...tail1].join(''));
   sg('add','shifted.mjs'); sg('commit','-qm','fix: +6 above and adjacent line edit');
   const sh2=sg('rev-parse','HEAD');
-  const sr2f={id:`review-r2-${shiftFinder}-1`,path:'shifted.mjs',line:22,class:'hardening',provenance:'original',fingerprint:'new',priority:'P2',recommended_disposition:'defer',evidence:'shifted original'};
-  rec(2,sh2,[sr2f],'defer');
+  const inertMarker='INERT_PUBLIC_REDACTION_MARKER_2487';
+  const sr2f={id:`review-r2-${shiftFinder}-1`,path:'shifted.mjs',line:22,class:'hardening',provenance:'original',fingerprint:'new',priority:'P1',recommended_disposition:'fix',evidence:`shifted original ${inertMarker}`};
+  {
+    const pf=join(tmp,'sp-r2-red.pass.json'), af=join(tmp,'sp-r2-red.adj.json');
+    put(pf,{schema:2,role:'reviewer',status:'completed',head:sh2,produced_at:new Date().toISOString().replace(/\.\d{3}Z$/,'Z'),
+      producer:{harness:'codex-cli',model:'fixture-model',tier:'apex'},run:{run_id:shiftRunId,initiated_by:'human'},
+      payload:{stage:'review',round:2,reviewed_head:sh2,finder:shiftFinder,slot:shiftFinder,findings:[sr2f],counts:{P0:0,P1:1,P2:0,P3:0}}});
+    put(af,{schema:2,run_id:shiftRunId,stage:'review',round:2,reviewed_head:sh2,
+      adjudications:[{finding_id:sr2f.id,reviewer_priority:'P1',adjudicated_priority:'P2',disposition:'defer',reason:`reason ${inertMarker}`,evidence:`evidence ${inertMarker}`,override:{reason:`override ${inertMarker}`}}]});
+    const r=spawnSync(evidenceShell,[shiftRecorder,'--repo-root',shiftRepo,'--slate',shiftSlate,'--session','shift-session','--run-id',shiftRunId,'--pass',pf,'--head',sh2,'--policy',join(shiftRepo,'.devflow.toml'),'--exit-engine',shiftExit,'--adjudication',af],{cwd:shiftRepo,env:{...env,RUN_RECORD_OWNER_TOKEN:shiftToken},encoding:'utf8'});
+    assert.ok([0,20].includes(r.status),r.stdout+r.stderr);
+  }
   rec(2,sh2,[sr2f],null); // replay intact
   assert.equal(read(join(shiftDir,'verdict.json')).verified_findings.find((f)=>f.id===sr2f.id).provenance_status,'unverified');
 
@@ -1097,7 +1108,76 @@ console.log('PASS: wrong destinations, unbound/stale/malformed plans, and canoni
   assert.equal(read(data).posts,0); assert.equal(read(shiftState).actions.length,0);
   writeFileSync(join(shiftDir,'verification.review.json'),origShiftVer);
 
-  // Verified publication through flattened consumer post-evidence.sh, harvester check, and re-arm.
+  // Mandatory public sanitization: Gitleaks rejects raw inert marker, arbitrary edits refuse,
+  // and only the exact deterministic --redact-narrative projection publishes cleanly while
+  // keeping retained bytes untouched and Gitleaks scanning active.
+  const redProofRes=spawnSync('node',[shiftProver,'--repo-root',shiftRepo,'--run',shiftRunFile,'--stage','review','--round','2','--head',sh2,'--finding',sr2f.id,'--redact-narrative'],{cwd:shiftRepo,env,encoding:'utf8'});
+  assert.equal(redProofRes.status,0,redProofRes.stderr);
+  const redShiftProof=JSON.parse(redProofRes.stdout);
+  assert.equal(redShiftProof.projection.narrative_redaction,'narrative-placeholders');
+  assert.ok(!redProofRes.stdout.includes(inertMarker),'redacted projection must not contain inert marker');
+
+  // Raw projection with inert marker is blocked by Gitleaks before reserve or POST.
+  resetShift({rejectMarker:inertMarker}); writeProj(shiftProof.projection);
+  invoke(2,'gitleaks secret scan refused',shiftPoster,pubArgs());
+  assert.equal(read(data).posts,0); assert.equal(read(shiftState).actions.length,0);
+
+  // Refused redaction tampering controls before reserve or POST:
+  for(const [mutator,needle] of [
+    [(p)=>{p.passes[0].payload.findings[0].evidence='[REDACTED]';},'verification-bound passes'], // placeholder without explicit mode
+    [(p)=>{p.passes[0].payload.findings[0].evidence='arbitrary edit';},'verification-bound passes'],
+    [(p)=>{p.narrative_redaction='custom';},'unsupported narrative_redaction mode'],
+  ]) {
+    resetShift({rejectMarker:inertMarker}); const bad=JSON.parse(JSON.stringify(shiftProof.projection)); mutator(bad); writeProj(bad);
+    invoke(2,needle,shiftPoster,pubArgs());
+    assert.equal(read(data).posts,0); assert.equal(read(shiftState).actions.length,0);
+  }
+  for(const [mutator,needle] of [
+    [(p)=>{p.passes[0].payload.findings[0].evidence='custom sanitized text';},'deterministic narrative-redacted passes'],
+    [(p)=>{p.adjudication.adjudications[0].reason='custom reason';},'deterministic narrative-redacted round adjudication'],
+    [(p)=>{p.adjudication.adjudications[0].override.reason='custom override';},'deterministic narrative-redacted round adjudication'],
+    [(p)=>{p.adjudication.adjudications[0].override=null;},'deterministic narrative-redacted round adjudication'],
+    [(p)=>{p.passes[0].payload.findings[0].line=21;},'deterministic narrative-redacted passes'],
+    [(p)=>{p.adjudication.adjudications[0].disposition='decline';},'deterministic narrative-redacted round adjudication'],
+    [(p)=>{p.exit.outcome='converged';},'must preserve the governing raw verdict.json intact'],
+    [(p)=>{p.legacy_origin_proofs[0].block_sha256='sha256:'+'0'.repeat(64);},'does not match freshly recomputed Git proof'],
+  ]) {
+    resetShift({rejectMarker:inertMarker}); const bad=JSON.parse(JSON.stringify(redShiftProof.projection)); mutator(bad); writeProj(bad);
+    invoke(2,needle,shiftPoster,pubArgs());
+    assert.equal(read(data).posts,0); assert.equal(read(shiftState).actions.length,0);
+  }
+
+  // Exact deterministic redacted projection (both full adjudication object and bare array)
+  // passes provenance validation and Gitleaks, authenticates with harvester, and preserves retained bytes.
+  resetShift({rejectMarker:inertMarker});
+  writeProj({...redShiftProof.projection,adjudication:redShiftProof.projection.adjudication.adjudications});
+  invoke(0,'',shiftPoster,pubArgs());
+  assert.equal(read(data).posts,1);
+  assert.ok(!read(data).comments[0].body.includes(inertMarker));
+  const redScan=JSON.parse(readFileSync(data+'.scans','utf8').trim());
+  assert.equal(redScan.body,read(data).comments[0].body);
+
+  resetShift({rejectMarker:inertMarker}); writeProj(redShiftProof.projection);
+  invoke(0,'',shiftPoster,pubArgs());
+  assert.equal(read(data).posts,1);
+  assert.ok(!read(data).comments[0].body.includes(inertMarker));
+  assert.equal(read(shiftRunFile).evidence_registrations.length,1);
+  assert.deepEqual(readFileSync(join(shiftDir,'passes',`review-r2-${shiftFinder}.json`)),retainedBefore.pass2);
+  assert.deepEqual(readFileSync(join(shiftDir,'adjudications/review-r2.json')),retainedBefore.adj2);
+  assert.deepEqual(readFileSync(join(shiftDir,'verdict.json')),retainedBefore.verdict);
+  assert.deepEqual(readFileSync(join(shiftDir,'verification.review.json')),retainedBefore.verification);
+  assert.equal(JSON.stringify(read(shiftRunFile).receipts),retainedBefore.receipts);
+  const redHarvest=spawnSync('node',[join(assets,'../../retro/assets/dev-flow-stats.mjs'),'--repo','example/repo',
+    '--run',shiftRunId,'--record-dir',dirname(shiftDir),'--repo-root',shiftRepo,'--trusted-actor-id','12345','--json'],{env,encoding:'utf8'});
+  assert.equal(redHarvest.status,0,redHarvest.stderr);
+  assert.deepEqual(JSON.parse(redHarvest.stdout).tampered_comments,[]);
+
+  // Non-legacy round refuses narrative_redaction.
+  reset(); writeFileSync(bodyFile,`\`\`\`json\n${JSON.stringify({...projection,narrative_redaction:'narrative-placeholders'})}\n\`\`\`\n`);
+  invoke(2,'narrative_redaction is only permitted with legacy_origin_proofs');
+  assert.equal(read(data).posts,0); assert.equal(read(state).actions.length,0);
+
+  // Verified raw publication (when no secret marker blocks Gitleaks) through flattened consumer post-evidence.sh, harvester check, and re-arm.
   resetShift(); writeProj(shiftProof.projection);
   invoke(0,'',shiftPoster,pubArgs());
   assert.equal(read(data).posts,1);

@@ -7,7 +7,7 @@ test_tmp="$(mktemp -d)"
 trap 'rm -rf "$test_tmp"' EXIT
 node --input-type=module - "$asset_dir" "$test_tmp" <<'JS'
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync, mkdirSync, cpSync, existsSync, readdirSync, renameSync, chmodSync, rmSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, cpSync, existsSync, readdirSync, renameSync, chmodSync, rmSync, realpathSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -553,7 +553,7 @@ console.log('PASS: detached exact-head trusted finder execution, default and pin
     writeFileSync(join(sRepo, targetPath), [...pre3, ...blockH3, adjH3, ...tail1].join(''));
     sg('add', '.'); sg('commit', '-qm', 'fix: r2 (+86 and line 1272 edit)');
     const h3 = sg('rev-parse', 'HEAD');
-    return { sRepo, sDir, sRunId, sFinder, h1, h2, h3, targetPath, rec, sg };
+    return { sRepo, sDir, sRunId, sFinder, sToken, h1, h2, h3, targetPath, rec, sg };
   };
   const runProver = (s, fid, headArg = s.h3, extraArgs = []) => spawnSync(process.execPath, [
     prover, '--repo-root', s.sRepo, '--run', join(s.sDir, 'run.json'), '--stage', 'review', '--round', '3', '--head', headArg, '--finding', fid, ...extraArgs,
@@ -638,5 +638,216 @@ console.log('PASS: detached exact-head trusted finder execution, default and pin
   assert.equal(mix.rec(3, mix.h3, [fg, fb], 'defer').status, 0);
   const mp = runProver(mix, fg.id); assert.equal(mp.status, 2); assert.match(mp.stderr, /unverified fingerprint/);
   console.log('PASS: legacy origin prover refuses disallowed flags, duplicates, changed anchor/neighbor, renames, round-introduced lines, non-original assertions, unverified fingerprints, stale/conflicting history/heads/verification, grafts, and unproven siblings');
+
+  // 4. Owner Git trust inheritance (approved exact safe.directory in global config,
+  //    never adding trust or disabling hooks via core.hooksPath) + deterministic
+  //    narrative-only redaction mode (--redact-narrative).
+  {
+    const red = setup('redact');
+    const markerPass = 'INERT_TEST_MARKER_PASS_EVIDENCE';
+    const markerReason = 'INERT_TEST_MARKER_ADJ_REASON';
+    const markerAdjEv = 'INERT_TEST_MARKER_ADJ_EVIDENCE';
+    const markerOverride = 'INERT_TEST_MARKER_OVERRIDE_REASON';
+    const rf = { id: `review-r3-${red.sFinder}-1`, path: 'target.mjs', line: 1268, class: 'hardening', provenance: 'original', fingerprint: 'new', priority: 'P1', recommended_disposition: 'fix', evidence: `contains ${markerPass}` };
+    const pf = join(tmp, 'red-r3.pass.json'), af = join(tmp, 'red-r3.adj.json');
+    put(pf, { schema: 2, role: 'reviewer', status: 'completed', head: red.h3, produced_at: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
+      producer: { harness: 'codex-cli', model: 'fixture-model', tier: 'apex' }, run: { run_id: red.sRunId, initiated_by: 'human' },
+      payload: { stage: 'review', round: 3, reviewed_head: red.h3, finder: red.sFinder, slot: red.sFinder, findings: [rf], counts: { P0: 0, P1: 1, P2: 0, P3: 0 } } });
+    put(af, { schema: 2, run_id: red.sRunId, stage: 'review', round: 3, reviewed_head: red.h3,
+      adjudications: [{ finding_id: rf.id, reviewer_priority: 'P1', adjudicated_priority: 'P2', disposition: 'defer', reason: `why ${markerReason}`, evidence: `proof ${markerAdjEv}`, override: { reason: `downgraded ${markerOverride}` } }] });
+    const recRes = spawnSync('bash', [recorder, '--repo-root', red.sRepo, '--slate', `solo-${red.sRunId}`, '--session', 'fixture', '--run-id', red.sRunId, '--pass', pf, '--head', red.h3, '--policy', join(red.sRepo, '.devflow.toml'), '--exit-engine', legacyEnginePath, '--adjudication', af], { cwd: red.sRepo, env: { ...env, RUN_RECORD_OWNER_TOKEN: red.sToken }, encoding: 'utf8' });
+    assert.equal(recRes.status, 0, recRes.stdout + recRes.stderr);
+
+    // 4a. Owner Git trust inheritance without adding trust or setting core.hooksPath.
+    const trustReal = realpathSync(red.sRepo);
+    const trustBin = join(tmp, 'trust-git-bin');
+    mkdirSync(trustBin);
+    const trustLog = join(tmp, 'trust-git.log');
+    writeFileSync(join(trustBin, 'git'), `#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\\n' "$*" >> '${trustLog}'
+for arg in "$@"; do
+  case "$arg" in
+    *core.hooksPath*|*safe.directory*)
+      echo "forbidden git config override: $arg" >&2
+      exit 97
+      ;;
+  esac
+done
+if ! '${realGit}' config --get-all safe.directory 2>/dev/null | grep -Fx '${trustReal}' >/dev/null; then
+  echo "fatal: detected dubious ownership in repository at '${trustReal}'" >&2
+  exit 128
+fi
+exec '${realGit}' "$@"
+`);
+    chmodSync(join(trustBin, 'git'), 0o755);
+    const trustConfig = join(tmp, 'trust-gitconfig');
+    writeFileSync(trustConfig, '');
+    const runWithTrust = () => spawnSync(process.execPath, [
+      prover, '--repo-root', red.sRepo, '--run', join(red.sDir, 'run.json'), '--stage', 'review', '--round', '3', '--head', red.h3, '--finding', rf.id,
+    ], { cwd: red.sRepo, env: { ...env, PATH: `${trustBin}:${env.PATH}`, GIT_CONFIG_GLOBAL: trustConfig }, encoding: 'utf8' });
+    // Without approved safe.directory, prover fails closed (never adds trust).
+    const denied = runWithTrust();
+    assert.equal(denied.status, 2, denied.stderr);
+    assert.match(denied.stderr, /dubious ownership|could not resolve the Git common directory/);
+    // Also verify prove-retained-origin's own gitRaw fails directly with dubious ownership when branch.json is absent.
+    const branchFile = join(red.sDir, 'branch.json'), savedBranch = readFileSync(branchFile);
+    rmSync(branchFile);
+    const directDenied = runWithTrust();
+    writeFileSync(branchFile, savedBranch);
+    assert.equal(directDenied.status, 2, directDenied.stderr);
+    assert.match(directDenied.stderr, /dubious ownership/);
+    // With approved exact safe.directory in owner global config, prover succeeds without core.hooksPath override.
+    rmSync(trustLog, { force: true });
+    writeFileSync(trustConfig, `[safe]\n\tdirectory = ${trustReal}\n`);
+    const allowed = runWithTrust();
+    assert.equal(allowed.status, 0, allowed.stderr);
+    const logged = readFileSync(trustLog, 'utf8');
+    assert.match(logged, /rev-parse --is-shallow-repository/);
+    assert.match(logged, /--inter-hunk-context=0/);
+    assert.doesNotMatch(logged, /core\.hooksPath|safe\.directory/);
+    console.log('PASS: prover inherits approved global safe.directory without adding trust or setting core.hooksPath');
+
+    // 4b. Deterministic narrative-only redaction mode (--redact-narrative).
+    const beforeDir = hash(red.sDir);
+    const rawOut = runProver(red, rf.id);
+    assert.equal(rawOut.status, 0, rawOut.stderr);
+    const redOut = runProver(red, rf.id, red.h3, ['--redact-narrative']);
+    assert.equal(redOut.status, 0, redOut.stderr);
+    assert.equal(runProver(red, rf.id, red.h3, ['--redact-narrative', '--redact-narrative']).status, 2);
+    const rawDoc = JSON.parse(rawOut.stdout), redDoc = JSON.parse(redOut.stdout);
+    assert.equal(rawDoc.projection.narrative_redaction, undefined);
+    assert.equal(redDoc.projection.narrative_redaction, 'narrative-placeholders');
+    assert.equal(redDoc.projection.passes[0].payload.findings[0].evidence, '[REDACTED]');
+    assert.equal(redDoc.projection.adjudication.adjudications[0].reason, '[REDACTED]');
+    assert.equal(redDoc.projection.adjudication.adjudications[0].evidence, '[REDACTED]');
+    assert.equal(redDoc.projection.adjudication.adjudications[0].override.reason, '[REDACTED]');
+    for (const marker of [markerPass, markerReason, markerAdjEv, markerOverride]) {
+      assert.ok(!redOut.stdout.includes(marker), `redacted output leaked ${marker}`);
+    }
+    assert.deepEqual(redDoc.projection.exit, rawDoc.projection.exit);
+    assert.deepEqual(redDoc.projection.findingAttributions, rawDoc.projection.findingAttributions);
+    assert.deepEqual(redDoc.projection.legacy_origin_proofs, rawDoc.projection.legacy_origin_proofs);
+    assert.equal(redDoc.projection.passes[0].payload.findings[0].id, rf.id);
+    assert.equal(redDoc.projection.passes[0].payload.findings[0].line, 1268);
+    assert.equal(redDoc.projection.adjudication.adjudications[0].disposition, 'defer');
+    assert.equal(redDoc.projection.adjudication.adjudications[0].adjudicated_priority, 'P2');
+    assert.equal(hash(red.sDir), beforeDir, 'redaction mode must never touch retained bytes');
+    // Unit-check challenger attack_scenarios[].description redaction and null override preservation.
+    const { redactPassesNarrative, redactAdjudicationEntries } = await import(prover);
+    const chalRed = redactPassesNarrative([{ role: 'challenger', payload: { findings: [{ id: 'challenge-r2-codex-1', evidence: 'INERT_CHAL_EV' }], attack_scenarios: [{ id: 'as-1', description: 'INERT_ATTACK_DESC', outcome: 'held', finding_id: null }] } }]);
+    assert.equal(chalRed[0].payload.findings[0].evidence, '[REDACTED]');
+    assert.equal(chalRed[0].payload.attack_scenarios[0].description, '[REDACTED]');
+    assert.equal(chalRed[0].payload.attack_scenarios[0].id, 'as-1');
+    assert.equal(chalRed[0].payload.attack_scenarios[0].outcome, 'held');
+    assert.equal(chalRed[0].payload.attack_scenarios[0].finding_id, null);
+    const nullOv = redactAdjudicationEntries([{ finding_id: 'challenge-r2-codex-1', reason: 'INERT_R', evidence: 'INERT_E', override: null }]);
+    assert.equal(nullOv[0].override, null);
+    assert.equal(nullOv[0].reason, '[REDACTED]');
+    assert.equal(nullOv[0].evidence, '[REDACTED]');
+    console.log('PASS: --redact-narrative emits exact deterministic narrative-only placeholders without touching retained bytes');
+  }
+
+  // 5. Ambient global diff.interHunkContext=2 joins edits on lines 1 and 3 in
+  //    run-record.mjs ledgerEntries; prover ledger recomputation matches it while
+  //    preserving --no-ext-diff and --no-textconv and isolating anchor tracing
+  //    separately with explicit --inter-hunk-context=0.
+  {
+    const ihConfig = join(tmp, 'interhunk-gitconfig');
+    writeFileSync(ihConfig, [
+      '[diff]',
+      '\tinterHunkContext = 2',
+      '\texternal = /nonexistent-ext-diff-driver',
+      '[diff "broken"]',
+      '\ttextconv = /nonexistent-textconv-driver',
+      '',
+    ].join('\n'));
+    const ihEnv = { ...env, GIT_CONFIG_GLOBAL: ihConfig };
+    const ihRepo = join(tmp, 'shift-interhunk');
+    mkdirSync(ihRepo);
+    const ihg = (...a) => execFileSync('git', a, { cwd: ihRepo, env: ihEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+    ihg('init', '-q', '-b', 'main');
+    ihg('config', 'user.name', 'Test'); ihg('config', 'user.email', 'test@example.invalid'); ihg('config', 'commit.gpgsign', 'false');
+    put(join(ihRepo, 'agent-registry.json'), registry);
+    writeFileSync(join(ihRepo, '.devflow.toml'), reviewOnlyPolicy);
+    writeFileSync(join(ihRepo, '.gitattributes'), '*.mjs diff=broken\n');
+    const vDest = join(ihRepo, 'ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs');
+    mkdirSync(dirname(vDest), { recursive: true });
+    writeFileSync(vDest, legacyEngineBytes);
+    ihg('add', '.'); ihg('commit', '-qm', 'base');
+    const ihBase = ihg('rev-parse', 'HEAD');
+    ihg('remote', 'add', 'origin', 'https://github.com/example/repo');
+    ihg('update-ref', 'refs/remotes/origin/main', ihBase);
+    ihg('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
+    ihg('switch', '-qc', 'fix-interhunk');
+
+    const pre1 = mkLines('pre', 20);
+    const tail1 = mkLines('tail', 10);
+    // H1: block at 21..29 (anchor 26), adjacent line at 30.
+    writeFileSync(join(ihRepo, 'target.mjs'), [...pre1, ...uniqueBlock, 'const adj = "v1";\n', ...tail1].join(''));
+    ihg('add', 'target.mjs'); ihg('commit', '-qm', 'feat: H1');
+    const h1 = ihg('rev-parse', 'HEAD');
+
+    const ihPol = spawnSync(process.execPath, [join(support, 'devflow-policy.mjs'), 'resolve', '--policy', join(ihRepo, '.devflow.toml'), '--registry', join(ihRepo, 'agent-registry.json'), '--json', '--rigor', 'thorough'], { cwd: ihRepo, env: ihEnv, encoding: 'utf8' });
+    assert.ok([0, 3].includes(ihPol.status), ihPol.stderr);
+    const ihPolFile = join(tmp, 'pol-interhunk.json'); writeFileSync(ihPolFile, ihPol.stdout);
+    const ihFinder = JSON.parse(ihPol.stdout).stages.review.finders[0];
+    const ihRunId = 'run-2487-interhunk', ihSlate = `solo-${ihRunId}`;
+    const ihToken = execFileSync(process.execPath, [writer, 'lock', 'acquire', '--slate', ihSlate, '--session', 'fixture', '--issues', '2487'], { cwd: ihRepo, env: ihEnv, encoding: 'utf8' }).trim();
+    const ihIdent = JSON.parse(execFileSync(process.execPath, [writer, 'solo-init', '--owner-token', ihToken, '--session', 'fixture', '--run-id', ihRunId, '--issue', '2487', '--title', 'ih', '--url', 'https://github.com/example/repo/issues/2487', '--branch', 'fix-interhunk', '--base', ihBase, '--policy', ihPolFile, '--actor-id', '12345', '--strategy-source', 'default_strategy'], { cwd: ihRepo, env: ihEnv, encoding: 'utf8' }).trim());
+    const ihDir = ihIdent.record_directory;
+    const ihw = (cmd, ...a) => execFileSync(process.execPath, [writer, cmd, '--owner-token', ihToken, '--slate', ihSlate, '--session', 'fixture', '--run-id', ihRunId, ...a], { cwd: ihRepo, env: ihEnv, encoding: 'utf8' }).trim();
+    ihw('transition', '--stage', 'claim');
+    for (const st of ['implement', 'verify', 'review']) ihw('transition', '--stage', st, '--exit', 'done');
+    const ihRec = (rNum, rHead, findings, disp) => {
+      const pf = join(tmp, `ih-r${rNum}.pass.json`), af = join(tmp, `ih-r${rNum}.adj.json`);
+      put(pf, { schema: 2, role: 'reviewer', status: 'completed', head: rHead, produced_at: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
+        producer: { harness: 'codex-cli', model: 'fixture-model', tier: 'apex' }, run: { run_id: ihRunId, initiated_by: 'human' },
+        payload: { stage: 'review', round: rNum, reviewed_head: rHead, finder: ihFinder, slot: ihFinder, findings,
+          counts: { P0: 0, P1: findings.filter((f) => f.priority === 'P1').length, P2: findings.filter((f) => f.priority === 'P2').length, P3: 0 } } });
+      put(af, { schema: 2, run_id: ihRunId, stage: 'review', round: rNum, reviewed_head: rHead,
+        adjudications: findings.map((f) => ({ finding_id: f.id, reviewer_priority: f.priority, adjudicated_priority: f.priority, disposition: disp, reason: 'fixture', evidence: 'fixture', override: null })) });
+      return spawnSync('bash', [recorder, '--repo-root', ihRepo, '--slate', ihSlate, '--session', 'fixture', '--run-id', ihRunId, '--pass', pf, '--head', rHead, '--policy', join(ihRepo, '.devflow.toml'), '--exit-engine', legacyEnginePath, '--adjudication', af], { cwd: ihRepo, env: { ...ihEnv, RUN_RECORD_OWNER_TOKEN: ihToken }, encoding: 'utf8' });
+    };
+
+    assert.equal(ihRec(1, h1, [{ id: `review-r1-${ihFinder}-1`, path: 'target.mjs', line: 1, class: 'correctness', provenance: 'original', fingerprint: 'new', priority: 'P1', recommended_disposition: 'fix', evidence: 'r1' }], 'fix').status, 0);
+    // Intermediate commit modifies lines 1 & 3 (joined by interHunkContext=2), inserts 3 lines above,
+    // AND modifies both the line right before the block and the line right after the block.
+    const preMid = [...pre1];
+    preMid[0] = 'const pre_1 = 101;\n';
+    preMid[2] = 'const pre_3 = 103;\n';
+    preMid[19] = 'const pre_20 = 200;\n';
+    const pre2 = [...preMid.slice(0, 6), ...mkLines('r1', 3), ...preMid.slice(6)];
+    writeFileSync(join(ihRepo, 'target.mjs'), [...pre2, ...uniqueBlock, 'const adj = "v2-mid";\n', ...tail1].join(''));
+    ihg('add', 'target.mjs'); ihg('commit', '-qm', 'fix: mid edits lines 1 & 3 and brackets block');
+    // Final round-2 commit reverts the post-block edit so H1..H2 ledger does not bridge across anchor even at interHunkContext=10,
+    // while H1..H_mid STILL brackets the 9-line block on both sides to prove traceAnchorStep enforces --inter-hunk-context=0.
+    writeFileSync(join(ihRepo, 'target.mjs'), [...pre2, ...uniqueBlock, 'const adj = "v1";\n', ...tail1].join(''));
+    ihg('add', 'target.mjs'); ihg('commit', '-qm', 'fix: r1 final');
+    const h2 = ihg('rev-parse', 'HEAD');
+
+    const ihf2 = { id: `review-r2-${ihFinder}-1`, path: 'target.mjs', line: 29, class: 'hardening', provenance: 'original', fingerprint: 'new', priority: 'P2', recommended_disposition: 'defer', evidence: 'shifted under interHunkContext' };
+    assert.equal(ihRec(2, h2, [ihf2], 'defer').status, 0);
+    const ihHist = read(join(ihDir, 'history.review.json'));
+    const ihEntry = ihHist.find((e) => e.round === 1 && e.path === 'target.mjs');
+    assert.ok(ihEntry && [1, 2, 3].every((l) => ihEntry.added_lines.includes(l) && ihEntry.deleted_lines.includes(l)), `expected diff.interHunkContext=2 to join lines 1 and 3 in ledger, got ${JSON.stringify(ihEntry)}`);
+    const ihRes = spawnSync(process.execPath, [prover, '--repo-root', ihRepo, '--run', join(ihDir, 'run.json'), '--stage', 'review', '--round', '2', '--head', h2, '--finding', ihf2.id], { cwd: ihRepo, env: ihEnv, encoding: 'utf8' });
+    assert.equal(ihRes.status, 0, ihRes.stderr);
+    // Raise interHunkContext to 10 (wider than the 9-line block) and re-run ledger + prover:
+    // H1..H_mid brackets the block on lines immediately before and after it; without --inter-hunk-context=0
+    // tracing would merge them across anchor line 29 and fail.
+    writeFileSync(ihConfig, [
+      '[diff]',
+      '\tinterHunkContext = 10',
+      '\texternal = /nonexistent-ext-diff-driver',
+      '[diff "broken"]',
+      '\ttextconv = /nonexistent-textconv-driver',
+      '',
+    ].join('\n'));
+    ihw('ledger', '--stage', 'review');
+    const ihRes10 = spawnSync(process.execPath, [prover, '--repo-root', ihRepo, '--run', join(ihDir, 'run.json'), '--stage', 'review', '--round', '2', '--head', h2, '--finding', ihf2.id], { cwd: ihRepo, env: ihEnv, encoding: 'utf8' });
+    assert.equal(ihRes10.status, 0, ihRes10.stderr);
+    console.log('PASS: prover matches ambient run-record ledger diff.interHunkContext=2 (lines 1 and 3 joined), preserves --no-ext-diff/--no-textconv, and isolates tracing with --inter-hunk-context=0');
+  }
 }
 JS

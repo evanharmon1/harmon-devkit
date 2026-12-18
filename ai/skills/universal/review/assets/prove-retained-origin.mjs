@@ -23,6 +23,8 @@ export const MAX_COMMITS = 128
 export const MAX_ROUNDS = 64
 export const MAX_FILE_BYTES = 2 * 1024 * 1024
 export const MAX_FILE_LINES = 50000
+export const NARRATIVE_REDACTION_MODE = 'narrative-placeholders'
+export const REDACTED_NARRATIVE_PLACEHOLDER = '[REDACTED]'
 
 const MAX_GIT_BUFFER = 16 * 1024 * 1024
 const CONFIDENCE_STAGES = new Set(['challenge', 'review'])
@@ -43,34 +45,53 @@ const KNOWN_LEGACY_VERIFIER_SHA256 = new Set([
   'sha256:4c5b4ed318afe5bdf89155eac7e01601093bd22b1f9487d29864e28edcdf257f',
 ])
 
-const GIT_ENV = (() => {
-  const env = { ...process.env, GIT_NO_REPLACE_OBJECTS: '1', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' }
+const TRACE_DIFF_CONFIG = [
+  '-c', 'core.quotePath=false',
+  '-c', 'diff.renames=false',
+  '-c', 'diff.external=',
+  '-c', 'diff.mnemonicPrefix=false',
+  '-c', 'diff.noprefix=false',
+  '-c', 'diff.interHunkContext=0',
+]
+
+// Inherit owner Git configuration (including approved safe.directory entries)
+// without adding trust or disabling hooks; strip only repo-targeting overrides
+// (and diff env flags during isolated anchor tracing).
+function gitEnv({ isolateDiff = false } = {}) {
+  const env = { ...process.env, GIT_NO_REPLACE_OBJECTS: '1' }
   for (const k of Object.keys(env)) {
-    if (/^GIT_(DIR|WORK_TREE|INDEX_FILE|COMMON_DIR|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|PREFIX|CONFIG_PARAMETERS|CONFIG_COUNT|CONFIG_KEY_|CONFIG_VALUE_|EXTERNAL_DIFF|DIFF_OPTS)/.test(k)) {
+    if (/^GIT_(DIR|WORK_TREE|INDEX_FILE|COMMON_DIR|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|PREFIX)$/.test(k)) {
+      delete env[k]
+    }
+    if (isolateDiff && /^GIT_(EXTERNAL_DIFF|DIFF_OPTS)$/.test(k)) {
       delete env[k]
     }
   }
   return env
-})()
+}
 
 const fail = (message) => { throw new Error(message) }
 const sha256 = (data) => `sha256:${createHash('sha256').update(data).digest('hex')}`
 
-function gitRaw(repoRoot, args, { encoding = 'utf8', allow = [0] } = {}) {
+function gitRaw(repoRoot, args, { encoding = 'utf8', allow = [0], isolateDiff = false } = {}) {
   const res = spawnSync('git', [
+    '--no-replace-objects',
     '-C', repoRoot,
-    '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.quotePath=false',
-    '-c', 'diff.renames=false', '-c', 'diff.external=', '-c', 'diff.mnemonicPrefix=false', '-c', 'diff.noprefix=false',
     ...args,
-  ], { cwd: repoRoot, env: GIT_ENV, encoding: encoding === 'buffer' ? 'buffer' : 'utf8', maxBuffer: MAX_GIT_BUFFER })
+  ], { cwd: repoRoot, env: gitEnv({ isolateDiff }), encoding: encoding === 'buffer' ? 'buffer' : 'utf8', maxBuffer: MAX_GIT_BUFFER })
   if (res.error || !allow.includes(res.status)) {
+    let cmd = args[0] ?? ''
+    for (let i = 0; i < args.length; i += 1) {
+      if (args[i] === '-c') { i += 1; continue }
+      if (!args[i].startsWith('-')) { cmd = args[i]; break }
+    }
     const err = (res.stderr ? res.stderr.toString('utf8') : '').trim()
-    fail(`git ${args[0]} failed (exit ${res.status ?? 'unknown'})${err ? `: ${err}` : ''}`)
+    fail(`git ${cmd} failed (exit ${res.status ?? 'unknown'})${err ? `: ${err}` : ''}`)
   }
   return res
 }
 
-const gitText = (repoRoot, args) => gitRaw(repoRoot, args).stdout
+const gitText = (repoRoot, args, opts) => gitRaw(repoRoot, args, opts).stdout
 
 function assertCleanGit(repoRoot) {
   const graftsRaw = gitText(repoRoot, ['rev-parse', '--git-path', 'info/grafts']).trim()
@@ -90,7 +111,7 @@ function assertCommit(repoRoot, sha, label) {
 function readBlobLines(repoRoot, commit, filePath, cache) {
   const key = `${commit}:${filePath}`
   if (cache.has(key)) return cache.get(key)
-  const entries = gitText(repoRoot, ['ls-tree', '--full-tree', '-z', commit, '--', `:(literal)${filePath}`]).split('\0').filter(Boolean)
+  const entries = gitText(repoRoot, ['-c', 'core.quotePath=false', 'ls-tree', '--full-tree', '-z', commit, '--', `:(literal)${filePath}`]).split('\0').filter(Boolean)
   if (entries.length !== 1) fail(`path ${JSON.stringify(filePath)} is absent at commit ${commit}`)
   const tab = entries[0].indexOf('\t')
   const [mode, type, oid] = entries[0].slice(0, tab).split(' ')
@@ -134,8 +155,10 @@ function parseHunks(diffText, label) {
   return hunks
 }
 
+// Matches run-record.mjs ledgerEntries ambient Git config (including settings
+// like diff.interHunkContext) while preserving --no-ext-diff and --no-textconv.
 function computeGitLedger(repoRoot, roundNum, fromSha, toSha) {
-  const base = ['diff', '--no-ext-diff', '--no-color', '--no-textconv', '-M']
+  const base = ['-c', 'core.quotePath=false', 'diff', '--no-ext-diff', '--no-color', '--no-textconv', '-M']
   const entries = []
   for (const item of parseNameStatusZ(gitText(repoRoot, [...base, '--name-status', '-z', fromSha, toSha]))) {
     if (item.status === 'D') continue
@@ -157,12 +180,13 @@ function computeGitLedger(repoRoot, roundNum, fromSha, toSha) {
 const sortLedger = (entries) => [...entries].sort((a, b) => a.round - b.round || a.path.localeCompare(b.path) || String(a.renamed_from ?? '').localeCompare(String(b.renamed_from ?? '')))
 
 // Traces one anchor line backward across `prevSha -> nextSha` under both Myers
-// and Histogram diffs, failing if the path was renamed/deleted/added or if any
-// hunk touches `curAnchor`, and returning both `prevAnchor` and the maximal
+// and Histogram diffs with isolated diff options and explicit
+// --inter-hunk-context=0, failing if the path was renamed/deleted/added or if
+// any hunk touches `curAnchor`, and returning both `prevAnchor` and the maximal
 // untouched relative span `(safeBefore, safeAfter)` around `curAnchor`.
 function traceAnchorStep(repoRoot, prevSha, nextSha, filePath, curAnchor, nextLineCount, prevLineCount, label) {
   for (const flag of ['--no-renames', '-M']) {
-    for (const item of parseNameStatusZ(gitText(repoRoot, ['diff', '--no-ext-diff', '--no-color', '--no-textconv', flag, '--name-status', '-z', prevSha, nextSha]))) {
+    for (const item of parseNameStatusZ(gitText(repoRoot, [...TRACE_DIFF_CONFIG, 'diff', '--no-ext-diff', '--no-color', '--no-textconv', flag, '--name-status', '-z', prevSha, nextSha], { isolateDiff: true }))) {
       if ((item.path === filePath || item.source === filePath) && item.status !== 'M') {
         fail(`path ${JSON.stringify(filePath)} has non-modification status ${item.status} between ${prevSha} and ${nextSha}`)
       }
@@ -173,7 +197,7 @@ function traceAnchorStep(repoRoot, prevSha, nextSha, filePath, curAnchor, nextLi
   let safeAfter = nextLineCount - curAnchor
   for (const algo of ['myers', 'histogram']) {
     const hunks = parseHunks(
-      gitText(repoRoot, ['diff', '--no-ext-diff', '--no-color', '--no-textconv', '--no-renames', `--diff-algorithm=${algo}`, '--unified=0', '--src-prefix=a/', '--dst-prefix=b/', prevSha, nextSha, '--', `:(literal)${filePath}`]),
+      gitText(repoRoot, [...TRACE_DIFF_CONFIG, 'diff', '--no-ext-diff', '--no-color', '--no-textconv', '--no-renames', `--diff-algorithm=${algo}`, '--unified=0', '--inter-hunk-context=0', '--src-prefix=a/', '--dst-prefix=b/', prevSha, nextSha, '--', `:(literal)${filePath}`], { isolateDiff: true }),
       `${label} (${algo})`,
     )
     let deltaAbove = 0
@@ -244,7 +268,7 @@ function assertKnownLegacyMergeBaseVerifier(repoRoot, recordedBase, targetHead) 
   }
   const found = []
   for (const relPath of VERIFIER_PATHS) {
-    const entries = gitText(repoRoot, ['ls-tree', '--full-tree', '-z', actualBase, '--', `:(literal)${relPath}`]).split('\0').filter(Boolean)
+    const entries = gitText(repoRoot, ['-c', 'core.quotePath=false', 'ls-tree', '--full-tree', '-z', actualBase, '--', `:(literal)${relPath}`]).split('\0').filter(Boolean)
     if (entries.length !== 1) continue
     const tab = entries[0].indexOf('\t')
     const [mode, type, oid] = entries[0].slice(0, tab).split(' ')
@@ -310,11 +334,43 @@ function validateHeadsChain(repoRoot, headsMap, roundHeads, targetHead, branchTi
   return { commitChainAsc: asc, recordedBase: desc.at(-1) }
 }
 
-export function proveRetainedOrigin({ repoRoot: repoRootArg, runPath: runPathArg, stage, round, head, findingId }) {
+export function redactPassesNarrative(passes) {
+  return passes.map((envelope) => {
+    const clone = JSON.parse(JSON.stringify(envelope))
+    if (Array.isArray(clone?.payload?.findings)) {
+      clone.payload.findings = clone.payload.findings.map((f) => ({ ...f, evidence: REDACTED_NARRATIVE_PLACEHOLDER }))
+    }
+    if (Array.isArray(clone?.payload?.attack_scenarios)) {
+      clone.payload.attack_scenarios = clone.payload.attack_scenarios.map((s) => ({ ...s, description: REDACTED_NARRATIVE_PLACEHOLDER }))
+    }
+    return clone
+  })
+}
+
+export function redactAdjudicationEntries(entries) {
+  return entries.map((entry) => ({
+    ...entry,
+    reason: REDACTED_NARRATIVE_PLACEHOLDER,
+    evidence: REDACTED_NARRATIVE_PLACEHOLDER,
+    override: entry.override && typeof entry.override === 'object' && !Array.isArray(entry.override)
+      ? { ...entry.override, reason: REDACTED_NARRATIVE_PLACEHOLDER }
+      : entry.override,
+  }))
+}
+
+export function redactAdjudicationNarrative(adjudication) {
+  return {
+    ...JSON.parse(JSON.stringify(adjudication)),
+    adjudications: redactAdjudicationEntries(adjudication.adjudications ?? []),
+  }
+}
+
+export function proveRetainedOrigin({ repoRoot: repoRootArg, runPath: runPathArg, stage, round, head, findingId, redactNarrative = false }) {
   if (!CONFIDENCE_STAGES.has(stage)) fail(`stage must be challenge or review, got ${JSON.stringify(stage)}`)
   if (!Number.isSafeInteger(round) || round < 2 || round > MAX_ROUNDS) fail(`round must be an integer in 2..${MAX_ROUNDS}`)
   if (typeof head !== 'string' || !SHA40.test(head)) fail('head must be a 40-char commit SHA')
   if (typeof findingId !== 'string' || !findingId) fail('findingId is required')
+  if (typeof redactNarrative !== 'boolean') fail('redactNarrative must be a boolean')
 
   const runPath = realpathSync(runPathArg)
   const runDir = dirname(runPath)
@@ -577,11 +633,12 @@ export function proveRetainedOrigin({ repoRoot: repoRootArg, runPath: runPathArg
       stage,
       round,
       reviewed_head: head,
-      passes: projectedPasses,
-      adjudication,
+      passes: redactNarrative ? redactPassesNarrative(projectedPasses) : projectedPasses,
+      adjudication: redactNarrative ? redactAdjudicationNarrative(adjudication) : adjudication,
       exit: verdict,
       findingAttributions,
       legacy_origin_proofs: [proofEntry],
+      ...(redactNarrative ? { narrative_redaction: NARRATIVE_REDACTION_MODE } : {}),
     },
   }
 }
@@ -589,6 +646,7 @@ export function proveRetainedOrigin({ repoRoot: repoRootArg, runPath: runPathArg
 export function validatePublicationProvenance({ runDir, runPath, laneRoot, stage, round, head, receiptedPasses, adjudication, projection }) {
   if (!CONFIDENCE_STAGES.has(stage)) {
     if (projection.legacy_origin_proofs !== undefined) fail('legacy_origin_proofs is only permitted for challenge or review')
+    if (projection.narrative_redaction !== undefined) fail('narrative_redaction is only permitted with legacy_origin_proofs')
     return
   }
   if (projection.findingAttributions !== undefined && projection.findingAttributions !== null) {
@@ -600,6 +658,7 @@ export function validatePublicationProvenance({ runDir, runPath, laneRoot, stage
   const retainedFindings = receiptedPasses.flatMap((name) => readJson(join(runDir, 'passes', name), `pass ${name}`).payload?.findings ?? [])
   if (retainedFindings.length === 0) {
     if (projection.legacy_origin_proofs !== undefined) fail('legacy_origin_proofs is not permitted for a round with no findings')
+    if (projection.narrative_redaction !== undefined) fail('narrative_redaction is only permitted with legacy_origin_proofs')
     return
   }
 
@@ -609,6 +668,7 @@ export function validatePublicationProvenance({ runDir, runPath, laneRoot, stage
   const hasVerification = existsSync(verificationPath) && readJson(verificationPath, `verification.${stage}.json`).stage === stage
   if (!hasVerdict && !hasVerification) {
     if (projection.legacy_origin_proofs !== undefined) fail('legacy_origin_proofs requires governing verdict.json and verification.<stage>.json')
+    if (projection.narrative_redaction !== undefined) fail('narrative_redaction is only permitted with legacy_origin_proofs')
     if (Array.isArray(projection.exit?.verified_findings)) {
       const byId = indexVerified(projection.exit.verified_findings, 'projection.exit')
       for (const f of retainedFindings) {
@@ -631,6 +691,7 @@ export function validatePublicationProvenance({ runDir, runPath, laneRoot, stage
 
   if (unverifiedIds.length === 0) {
     if (projection.legacy_origin_proofs !== undefined) fail('legacy_origin_proofs supplied when governing verification has no unverified provenance')
+    if (projection.narrative_redaction !== undefined) fail('narrative_redaction is only permitted with legacy_origin_proofs')
     const published = new Map(projection.passes.flatMap((p) => p.payload.findings).map((f) => [f.id, f]))
     for (const f of retainedFindings) {
       const v = byId.get(f.id)
@@ -646,7 +707,11 @@ export function validatePublicationProvenance({ runDir, runPath, laneRoot, stage
   if (!Array.isArray(projection.legacy_origin_proofs) || projection.legacy_origin_proofs.length !== 1) {
     fail(`unverified provenance for ${unverifiedIds[0]}; prove retained origin before publication`)
   }
-  const recomputed = proveRetainedOrigin({ repoRoot: laneRoot, runPath, stage, round, head, findingId: unverifiedIds[0] })
+  const redactNarrative = projection.narrative_redaction !== undefined
+  if (redactNarrative && projection.narrative_redaction !== NARRATIVE_REDACTION_MODE) {
+    fail(`unsupported narrative_redaction mode ${JSON.stringify(projection.narrative_redaction)}`)
+  }
+  const recomputed = proveRetainedOrigin({ repoRoot: laneRoot, runPath, stage, round, head, findingId: unverifiedIds[0], redactNarrative })
   if (canonicalJson(projection.legacy_origin_proofs) !== canonicalJson(recomputed.proven_findings)) {
     fail('projection legacy_origin_proofs does not match freshly recomputed Git proof')
   }
@@ -657,10 +722,15 @@ export function validatePublicationProvenance({ runDir, runPath, laneRoot, stage
     fail('projection exit must preserve the governing raw verdict.json intact')
   }
   if (canonicalJson(projection.passes) !== canonicalJson(recomputed.projection.passes)) {
-    fail('projection passes do not match freshly recomputed verification-bound passes')
+    fail(redactNarrative
+      ? 'projection passes do not match freshly recomputed deterministic narrative-redacted passes'
+      : 'projection passes do not match freshly recomputed verification-bound passes')
   }
-  if (canonicalJson(projection.adjudication) !== canonicalJson(adjudication) && canonicalJson(projection.adjudication) !== canonicalJson(adjudication.adjudications)) {
-    fail('projection adjudication does not match the retained round adjudication')
+  const expectedAdjudication = recomputed.projection.adjudication
+  if (canonicalJson(projection.adjudication) !== canonicalJson(expectedAdjudication) && canonicalJson(projection.adjudication) !== canonicalJson(expectedAdjudication.adjudications)) {
+    fail(redactNarrative
+      ? 'projection adjudication does not match deterministic narrative-redacted round adjudication'
+      : 'projection adjudication does not match the retained round adjudication')
   }
 }
 
@@ -670,14 +740,20 @@ const isMain = process.argv[1] && (() => {
 })()
 
 if (isMain) {
-  const usage = 'usage: prove-retained-origin.mjs --repo-root DIR --run FILE --stage challenge|review --round N --head SHA --finding ID'
+  const usage = 'usage: prove-retained-origin.mjs --repo-root DIR --run FILE --stage challenge|review --round N --head SHA --finding ID [--redact-narrative]'
   try {
     const opts = {}
+    let redactNarrative = false
     const argv = process.argv.slice(2)
-    for (let i = 0; i < argv.length; i += 2) {
+    for (let i = 0; i < argv.length; i += 1) {
+      if (argv[i] === '--redact-narrative') {
+        if (redactNarrative) fail(usage)
+        redactNarrative = true
+        continue
+      }
       const name = argv[i]?.startsWith('--') ? argv[i].slice(2) : ''
       if (!['repo-root', 'run', 'stage', 'round', 'head', 'finding'].includes(name) || !argv[i + 1] || opts[name]) fail(usage)
-      opts[name] = argv[i + 1]
+      opts[name] = argv[++i]
     }
     if (['repo-root', 'run', 'stage', 'round', 'head', 'finding'].some((k) => !opts[k]) || !/^[1-9][0-9]*$/.test(opts.round)) fail(usage)
     const proof = proveRetainedOrigin({
@@ -687,6 +763,7 @@ if (isMain) {
       round: Number(opts.round),
       head: opts.head,
       findingId: opts.finding,
+      redactNarrative,
     })
     process.stdout.write(`${JSON.stringify(proof, null, 2)}\n`)
   } catch (error) {
