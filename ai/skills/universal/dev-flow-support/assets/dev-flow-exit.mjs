@@ -2097,16 +2097,18 @@ function assembleIntegrationCycles(rounds, accounting, settlements) {
     const entries = r.adjudication ? r.adjudication.doc.adjudications : [];
     const roundGating = entries.some(isGatingEntry);
     const cc = integrationCycle(r);
-    let spentGap = false;
     // Over EVERY pass carrying a cycle, completed or not: ordinals run 1, 2,
     // 3, …; a carry or a retry repeats the current one, a new one is exactly
     // the next, so no cycle is ever missing from the record.
     if (cc !== null) {
-      spentGap = settlements.hasGap(ordinal, cc.cycle,
+      const spentGap = settlements.hasGap(ordinal, cc.cycle,
         new Date(settledAt(r)).toISOString());
       if (cc.cycle !== ordinal && cc.cycle !== ordinal + 1 && !spentGap) {
         throw integrationIndeterminate(`integration round ${r.round} reports cycle ${cc.cycle} after cycle ${ordinal} — cycle ordinals run 1, 2, 3, … with a carry or retry repeating the current one`, "cycle-sequence");
       }
+      // Even a timeout advances the ordinal. A later completion of this
+      // same cycle will no longer see the settlement gap.
+      if (spentGap) streak = 0;
       ordinal = cc.cycle;
     }
     const completed = cc !== null && !cc.carried && (cc.exit_code === 0 || cc.exit_code === 10);
@@ -2152,9 +2154,7 @@ function assembleIntegrationCycles(rounds, accounting, settlements) {
       clean: !roundGating,
     };
     cycles.push(cycle);
-    // A settled spent cycle never counts toward a clean streak and breaks
-    // consecutiveness between receipted clean cycles on either side of it.
-    streak = cycle.clean ? (spentGap ? 1 : streak + 1) : 0;
+    streak = cycle.clean ? streak + 1 : 0;
   }
   return { cycles, reviewed, streak, awaiting };
 }

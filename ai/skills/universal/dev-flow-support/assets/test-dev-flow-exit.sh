@@ -1502,6 +1502,17 @@ assert.equal(rtrMiddleBreak.rounds_counted, 2);
 assert.equal(rtrMiddleBreak.clean_streak, 1);
 assert.equal(rtrMiddleBreak.outcome, 'continue');
 assert.equal(rtrMiddleBreak.action, 'settle');
+// Cycle 3 first times out, then completes on the same ordinal. The spent
+// second cycle still separates the two clean reviews.
+const rtrTimeout = { ...round(3, 30), round: 2 };
+rtrTimeout.pass.envelope.payload.codex_cycle.exit_code = 13;
+const rtrAfterTimeout = await computeIntegrationExit(
+  [round(1, 10), rtrTimeout, round(3, 40)], 5, retainedTerminalFixture(2));
+assert.equal(rtrAfterTimeout.rounds_counted, 2);
+assert.equal(rtrAfterTimeout.clean_streak, 1);
+assert.equal(rtrAfterTimeout.outcome, 'continue');
+assert.equal(rtrAfterTimeout.reason, 'last_cycle_clean');
+assert.equal(rtrAfterTimeout.action, 'settle');
 const rtrTrailingCap = await computeIntegrationExit([round(1, 10)], 2, retainedTerminalFixture(2));
 assert.equal(rtrTrailingCap.outcome, 'capped');
 assert.equal(rtrTrailingCap.action, 'escalate');
