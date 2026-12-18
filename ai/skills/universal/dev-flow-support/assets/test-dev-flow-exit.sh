@@ -2092,6 +2092,237 @@ function createRepo(name) {
   assert.equal(fWideBudget.provenanceStatus, "unverified", "wide diff exceeding alignment DP budget must fail closed as unverified");
 }
 
+// 5. Ambiguous rename sources (P1 at line 1732): competing deleted or renamed
+//    sources make Git -M's choice non-unique and must fail closed as unverified
+//    in both orientations, while unambiguous renames alongside unrelated
+//    deletions or unrelated renames continue to verify.
+{
+  const sharedBody = Array.from({ length: 12 }, (_, i) => `shared_${i + 1}();`);
+
+  // 5a. Identical a.js and b.js consolidated into c.js with unique prefix
+  //     insertion: both orientations (a original / b r1 vs b original / a r1)
+  //     must stay unverified regardless of the asserted provenance.
+  for (const [label, origPath, r1Path] of [
+    ["a-orig-b-r1", "src/a.js", "src/b.js"],
+    ["b-orig-a-r1", "src/b.js", "src/a.js"],
+  ]) {
+    const { dir, commit, ledgerBetween } = createRepo(`rename-consolidate-${label}`);
+    const h1 = commit({ [origPath]: `${sharedBody.join("\n")}\n` }, "feat: original file");
+    const h2 = commit({ [r1Path]: `${sharedBody.join("\n")}\n` }, "fix: round 1 adds identical twin");
+    const h3 = commit(
+      {
+        "src/a.js": null,
+        "src/b.js": null,
+        "src/c.js": ["r2_unique_prefix();", ...sharedBody].join("\n") + "\n",
+      },
+      "fix: round 2 consolidates twins into c.js",
+    );
+    const ledger = [...ledgerBetween(1, h1, h2), ...ledgerBetween(2, h2, h3)];
+    const fOrig = { id: `c-r3-rc-${label}-1`, round: 3, reviewedHead: h3, path: "src/c.js", line: 11, provenance: "original", fingerprint: "new" };
+    const fR1 = { id: `c-r3-rc-${label}-2`, round: 3, reviewedHead: h3, path: "src/c.js", line: 11, provenance: "round:1", fingerprint: "new" };
+    applyVerification(
+      [
+        { round: 1, status: "complete", reviewedHead: h1, findings: [] },
+        { round: 2, status: "complete", reviewedHead: h2, findings: [] },
+        { round: 3, status: "complete", reviewedHead: h3, findings: [fOrig, fR1] },
+      ],
+      ledger,
+      { repoRoot: dir },
+    );
+    assert.equal(fOrig.provenanceStatus, "unverified", `${label}: consolidated rename claiming original must fail closed`);
+    assert.equal(fR1.provenanceStatus, "unverified", `${label}: consolidated rename claiming round:1 must fail closed`);
+  }
+
+  // 5b. Competing RENAMED identical sources (a.js -> c.js, b.js -> d.js):
+  //     neither source is D, yet both destinations have indistinguishable sources.
+  {
+    const { dir, commit, ledgerBetween } = createRepo("rename-competing-renamed");
+    const h1 = commit({ "src/a.js": `${sharedBody.join("\n")}\n` }, "feat: original a.js");
+    const h2 = commit({ "src/b.js": `${sharedBody.join("\n")}\n` }, "fix: round 1 adds identical b.js");
+    const h3 = commit(
+      {
+        "src/a.js": null,
+        "src/b.js": null,
+        "src/c.js": ["r2_prefix_c();", ...sharedBody].join("\n") + "\n",
+        "src/d.js": ["r2_prefix_d();", ...sharedBody].join("\n") + "\n",
+      },
+      "fix: round 2 renames both twins with distinct prefixes",
+    );
+    const ledger = [...ledgerBetween(1, h1, h2), ...ledgerBetween(2, h2, h3)];
+    const fC = { id: "c-r3-rr-1", round: 3, reviewedHead: h3, path: "src/c.js", line: 11, provenance: "original", fingerprint: "new" };
+    const fD = { id: "c-r3-rr-2", round: 3, reviewedHead: h3, path: "src/d.js", line: 11, provenance: "round:1", fingerprint: "new" };
+    applyVerification(
+      [
+        { round: 1, status: "complete", reviewedHead: h1, findings: [] },
+        { round: 2, status: "complete", reviewedHead: h2, findings: [] },
+        { round: 3, status: "complete", reviewedHead: h3, findings: [fC, fD] },
+      ],
+      ledger,
+      { repoRoot: dir },
+    );
+    assert.equal(fC.provenanceStatus, "unverified", "rename with competing renamed twin c.js must fail closed");
+    assert.equal(fD.provenanceStatus, "unverified", "rename with competing renamed twin d.js must fail closed");
+  }
+
+  // 5c. Competing near-identical deleted source (different OID, high similarity).
+  {
+    const { dir, commit, ledgerBetween } = createRepo("rename-near-identical");
+    const h1 = commit({ "src/a.js": [...sharedBody.slice(0, 11), "tag_a();"].join("\n") + "\n" }, "feat: original a.js");
+    const h2 = commit({ "src/b.js": [...sharedBody.slice(0, 11), "tag_b();"].join("\n") + "\n" }, "fix: round 1 adds near-twin b.js");
+    const h3 = commit(
+      {
+        "src/a.js": null,
+        "src/b.js": null,
+        "src/c.js": ["r2_prefix();", ...sharedBody.slice(0, 11), "tag_c();"].join("\n") + "\n",
+      },
+      "fix: round 2 consolidates near-twins into c.js",
+    );
+    const ledger = [...ledgerBetween(1, h1, h2), ...ledgerBetween(2, h2, h3)];
+    const fNear = { id: "c-r3-rn-1", round: 3, reviewedHead: h3, path: "src/c.js", line: 11, provenance: "original", fingerprint: "new" };
+    applyVerification(
+      [
+        { round: 1, status: "complete", reviewedHead: h1, findings: [] },
+        { round: 2, status: "complete", reviewedHead: h2, findings: [] },
+        { round: 3, status: "complete", reviewedHead: h3, findings: [fNear] },
+      ],
+      ledger,
+      { repoRoot: dir },
+    );
+    assert.equal(fNear.provenanceStatus, "unverified", "rename with near-identical competing deleted source must fail closed");
+  }
+
+  // 5d. Positive controls: unambiguous rename alongside an unrelated deletion,
+  //     and two unrelated renames in the same commit, continue to verify.
+  {
+    const { dir, commit, ledgerBetween } = createRepo("rename-positive-controls");
+    const keepLines = Array.from({ length: 12 }, (_, i) => `keep_module_${i + 1}();`);
+    const unrelatedLines = Array.from({ length: 12 }, (_, i) => `unrelated_dead_${i + 1}();`);
+    const otherLines = Array.from({ length: 12 }, (_, i) => `other_module_${i + 1}();`);
+    const h1 = commit(
+      {
+        "src/keep.js": `${keepLines.join("\n")}\n`,
+        "src/unrelated.js": `${unrelatedLines.join("\n")}\n`,
+        "src/other.js": `${otherLines.join("\n")}\n`,
+      },
+      "feat: distinct modules",
+    );
+    const h2 = commit(
+      {
+        "src/keep.js": null,
+        "src/kept.js": ["r1_keep_hdr_1();", "r1_keep_hdr_2();", ...keepLines].join("\n") + "\n",
+        "src/unrelated.js": null,
+        "src/other.js": null,
+        "src/other-v2.js": ["r1_other_hdr();", ...otherLines].join("\n") + "\n",
+      },
+      "fix: unambiguous renames plus unrelated deletion",
+    );
+    const ledger = ledgerBetween(1, h1, h2);
+    const fKeptOrig = { id: "c-r2-rp-1", round: 2, reviewedHead: h2, path: "src/kept.js", line: 12, provenance: "original", fingerprint: "new" };
+    const fKeptWrong = { id: "c-r2-rp-2", round: 2, reviewedHead: h2, path: "src/kept.js", line: 12, provenance: "round:1", fingerprint: "new" };
+    const fOtherOrig = { id: "c-r2-rp-3", round: 2, reviewedHead: h2, path: "src/other-v2.js", line: 11, provenance: "original", fingerprint: "new" };
+    applyVerification(
+      [
+        { round: 1, status: "complete", reviewedHead: h1, findings: [] },
+        { round: 2, status: "complete", reviewedHead: h2, findings: [fKeptOrig, fKeptWrong, fOtherOrig] },
+      ],
+      ledger,
+      { repoRoot: dir },
+    );
+    assert.equal(fKeptOrig.provenanceStatus, "verified", "unambiguous rename alongside unrelated deletion must verify");
+    assert.equal(fKeptOrig.verifiedProvenance, "original");
+    assert.equal(fKeptWrong.provenanceStatus, "corrected", "wrong round:1 claim on unambiguous rename alongside unrelated deletion must correct");
+    assert.equal(fKeptWrong.verifiedProvenance, "original");
+    assert.equal(fOtherOrig.provenanceStatus, "verified", "unrelated concurrent rename must verify");
+    assert.equal(fOtherOrig.verifiedProvenance, "original");
+  }
+
+  // 5e. Excess competing candidate count (> MAX_RENAME_CANDIDATES) fails closed.
+  {
+    const { dir, commit, ledgerBetween } = createRepo("rename-excess-candidates");
+    const keepLines = Array.from({ length: 12 }, (_, i) => `keep_excess_${i + 1}();`);
+    const initFiles = { "src/keep.js": `${keepLines.join("\n")}\n` };
+    const nextFiles = {
+      "src/keep.js": null,
+      "src/kept.js": ["r1_hdr();", ...keepLines].join("\n") + "\n",
+    };
+    for (let i = 1; i <= 65; i++) {
+      const p = `src/dead-${String(i).padStart(2, "0")}.js`;
+      initFiles[p] = `dead_file_${i}();\n`;
+      nextFiles[p] = null;
+    }
+    const h1 = commit(initFiles, "feat: keep file plus 65 unrelated files");
+    const h2 = commit(nextFiles, "fix: rename keep and delete 65 files");
+    const ledger = ledgerBetween(1, h1, h2);
+    const fExcess = { id: "c-r2-rx-1", round: 2, reviewedHead: h2, path: "src/kept.js", line: 11, provenance: "original", fingerprint: "new" };
+    applyVerification(
+      [
+        { round: 1, status: "complete", reviewedHead: h1, findings: [] },
+        { round: 2, status: "complete", reviewedHead: h2, findings: [fExcess] },
+      ],
+      ledger,
+      { repoRoot: dir },
+    );
+    assert.equal(fExcess.provenanceStatus, "unverified", "rename with excess candidate count must fail closed as unverified");
+  }
+}
+
+// 6. Line budget enforcement before line-view allocation (P2 at line 1005):
+//    MAX_ALIGN_LINES (100,000) includes any unterminated final line; files at
+//    exact budget verify, while files over budget (current or prior, including
+//    by a single unterminated final line) stay fail-closed unverified.
+{
+  const { dir, commit, ledgerBetween } = createRepo("line-budget-boundary");
+  const exactBase = Array.from({ length: 99_997 }, (_, i) => `e${i + 1}`);
+  const overBase = Array.from({ length: 99_998 }, (_, i) => `o${i + 1}`);
+  const priorOverBase = Array.from({ length: 100_000 }, (_, i) => `p${i + 1}`);
+
+  const h1 = commit(
+    {
+      "src/exact-budget.js": `${exactBase.join("\n")}\ntail_exact`,
+      "src/over-unterm.js": `${overBase.join("\n")}\ntail_over`,
+      "src/over-prior.js": `${priorOverBase.join("\n")}\ntail_prior`,
+      "src/over-huge.js": "\n".repeat(300_000),
+    },
+    "feat: line-budget boundary fixtures",
+  );
+  const h2 = commit(
+    {
+      // 2 inserted + 99,997 terminated + 1 unterminated = 100,000 lines (at budget).
+      "src/exact-budget.js": `hdr_1\nhdr_2\n${exactBase.join("\n")}\ntail_exact`,
+      // 2 inserted + 99,998 terminated + 1 unterminated = 100,001 lines (over via unterminated final line).
+      "src/over-unterm.js": `hdr_1\nhdr_2\n${overBase.join("\n")}\ntail_over`,
+      // Shrunk from 100,001 to 99,999 lines (prior commit is over budget).
+      "src/over-prior.js": `${priorOverBase.slice(2).join("\n")}\ntail_prior`,
+      // 300,001 lines (far over budget).
+      "src/over-huge.js": `hdr_1\n${"\n".repeat(300_000)}`,
+    },
+    "fix: shift across line-budget boundary",
+  );
+  const ledger = ledgerBetween(1, h1, h2);
+
+  const fExactTail = { id: "c-r2-lb-1", round: 2, reviewedHead: h2, path: "src/exact-budget.js", line: 100_000, provenance: "original", fingerprint: "new" };
+  const fOverUntermTail = { id: "c-r2-lb-2", round: 2, reviewedHead: h2, path: "src/over-unterm.js", line: 100_001, provenance: "original", fingerprint: "new" };
+  const fOverUntermHdr = { id: "c-r2-lb-3", round: 2, reviewedHead: h2, path: "src/over-unterm.js", line: 1, provenance: "round:1", fingerprint: "new" };
+  const fOverPrior = { id: "c-r2-lb-4", round: 2, reviewedHead: h2, path: "src/over-prior.js", line: 99_999, provenance: "original", fingerprint: "new" };
+  const fOverHuge = { id: "c-r2-lb-5", round: 2, reviewedHead: h2, path: "src/over-huge.js", line: 1, provenance: "round:1", fingerprint: "new" };
+
+  applyVerification(
+    [
+      { round: 1, status: "complete", reviewedHead: h1, findings: [] },
+      { round: 2, status: "complete", reviewedHead: h2, findings: [fExactTail, fOverUntermTail, fOverUntermHdr, fOverPrior, fOverHuge] },
+    ],
+    ledger,
+    { repoRoot: dir },
+  );
+
+  assert.equal(fExactTail.provenanceStatus, "verified", "file at exact MAX_ALIGN_LINES with unterminated final line must verify");
+  assert.equal(fExactTail.verifiedProvenance, "original");
+  assert.equal(fOverUntermTail.provenanceStatus, "unverified", "file exceeding MAX_ALIGN_LINES via unterminated final line must stay unverified");
+  assert.equal(fOverUntermHdr.provenanceStatus, "unverified", "over-budget file must stay unverified even on a direct round-1 added line");
+  assert.equal(fOverPrior.provenanceStatus, "unverified", "prior blob exceeding MAX_ALIGN_LINES via unterminated final line must stay unverified");
+  assert.equal(fOverHuge.provenanceStatus, "unverified", "huge over-budget file must fail closed as unverified");
+}
+
 console.log("shifted-line provenance checks OK");
 JS
 

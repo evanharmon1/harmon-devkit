@@ -997,18 +997,31 @@ const GIT_OVERRIDE_ENV_RE =
 const MAX_ALIGN_LINES = 100_000;
 const MAX_ALIGN_DP_CELLS = 2_000_000;
 const ALIGN_NEG_INF = -1_000_000_000;
+const MAX_RENAME_CANDIDATES = 64;
 
-function splitFileLines(buf) {
+function splitFileLines(buf, maxLines = MAX_ALIGN_LINES) {
   if (buf.length === 0) return [];
-  const lines = [];
-  let start = 0;
-  for (let i = 0; i < buf.length; i++) {
-    if (buf[i] === 0x0a) {
-      lines.push(buf.subarray(start, i + 1));
-      start = i + 1;
-    }
+  let lineCount = 0;
+  let pos = 0;
+  while (pos < buf.length) {
+    const nl = buf.indexOf(0x0a, pos);
+    lineCount++;
+    if (lineCount > maxLines) return null;
+    if (nl === -1) break;
+    pos = nl + 1;
   }
-  if (start < buf.length) lines.push(buf.subarray(start));
+  const lines = new Array(lineCount);
+  let idx = 0;
+  pos = 0;
+  while (pos < buf.length) {
+    const nl = buf.indexOf(0x0a, pos);
+    if (nl === -1) {
+      lines[idx++] = buf.subarray(pos);
+      break;
+    }
+    lines[idx++] = buf.subarray(pos, nl + 1);
+    pos = nl + 1;
+  }
   return lines;
 }
 
@@ -1146,31 +1159,104 @@ function readCommitBlob(ctx, commitSha, filePath) {
     ctx.blobs.set(key, null);
     return null;
   }
-  let lines = ctx.blobContents.get(oid);
-  if (lines === undefined) {
+  let blobData = ctx.blobContents.get(oid);
+  if (blobData === undefined) {
     const catRes = gitPlumbing(ctx.repoRoot, ["cat-file", "blob", oid], { binary: true });
     if (!catRes.ok || !Buffer.isBuffer(catRes.stdout) || catRes.stdout.includes(0)) {
-      ctx.blobContents.set(oid, null);
+      blobData = { status: "unreadable" };
+      ctx.blobContents.set(oid, blobData);
       ctx.blobs.set(key, null);
       return null;
     }
-    lines = splitFileLines(catRes.stdout);
-    ctx.blobContents.set(oid, lines);
+    const lines = splitFileLines(catRes.stdout, MAX_ALIGN_LINES);
+    blobData = lines === null ? { status: "over-budget" } : { status: "ok", lines };
+    ctx.blobContents.set(oid, blobData);
   }
-  if (lines === null) {
+  if (blobData.status === "unreadable") {
     ctx.blobs.set(key, null);
     return null;
   }
-  const value = { oid, lines };
+  if (blobData.status === "over-budget") {
+    const value = { oid, overBudget: true, lines: null };
+    ctx.blobs.set(key, value);
+    return value;
+  }
+  const value = { oid, overBudget: false, lines: blobData.lines };
   ctx.blobs.set(key, value);
   return value;
+}
+
+function parseNameStatusZ(stdout) {
+  const fields = stdout.split("\0");
+  if (fields.length > 0 && fields[fields.length - 1] === "") fields.pop();
+  const records = [];
+  for (let i = 0; i < fields.length; ) {
+    const status = fields[i];
+    if (!status) return null;
+    const renamedOrCopied = /^[RC]/.test(status);
+    if (renamedOrCopied ? i + 2 >= fields.length : i + 1 >= fields.length) return null;
+    const source = fields[i + 1];
+    const dest = renamedOrCopied ? fields[i + 2] : source;
+    i += renamedOrCopied ? 3 : 2;
+    records.push({ status, source, dest });
+  }
+  return records;
+}
+
+function checkRenameSourceUnambiguous(ctx, fromSha, toSha, prevPath, curPath, removedSources) {
+  const competing = [];
+  for (const altSource of removedSources) {
+    if (altSource === prevPath) continue;
+    competing.push(altSource);
+  }
+  if (competing.length === 0) return { ok: true };
+  if (competing.length > MAX_RENAME_CANDIDATES) {
+    return {
+      ok: false,
+      reason: `rename "${prevPath}" -> "${curPath}" has ${competing.length} competing removed/renamed sources (exceeds ${MAX_RENAME_CANDIDATES}); mechanical attribution is undecidable`,
+    };
+  }
+  for (const altSource of competing) {
+    if (!isSafeRepoPath(altSource)) {
+      return {
+        ok: false,
+        reason: `competing rename source path "${altSource}" is unsafe to inspect; mechanical attribution is undecidable`,
+      };
+    }
+    const res = gitPlumbing(ctx.repoRoot, [
+      "-c", "core.quotePath=false",
+      "diff", "--no-ext-diff", "--no-color", "--no-textconv", "-M", "--name-status", "-z",
+      fromSha, toSha, "--", `:(literal)${altSource}`, `:(literal)${curPath}`,
+    ]);
+    if (!res.ok) {
+      return {
+        ok: false,
+        reason: `could not check competing rename source "${altSource}" for "${curPath}"; mechanical attribution is undecidable`,
+      };
+    }
+    const records = parseNameStatusZ(res.stdout);
+    if (!records) {
+      return {
+        ok: false,
+        reason: `could not parse Git rename check for competing source "${altSource}" -> "${curPath}"; mechanical attribution is undecidable`,
+      };
+    }
+    const destRecords = records.filter((rec) => rec.dest === curPath);
+    if (destRecords.length !== 1 || destRecords[0].status !== "A") {
+      return {
+        ok: false,
+        reason: `rename "${prevPath}" -> "${curPath}" is ambiguous with competing source "${altSource}"; mechanical attribution is undecidable`,
+      };
+    }
+  }
+  return { ok: true };
 }
 
 function readStepNameStatus(ctx, fromSha, toSha) {
   const key = `${fromSha}\0${toSha}`;
   if (ctx.stepNameStatus.has(key)) return ctx.stepNameStatus.get(key);
   if (fromSha === toSha) {
-    const empty = new Map();
+    const empty = { byDest: new Map(), removedSources: [] };
     ctx.stepNameStatus.set(key, empty);
     return empty;
   }
@@ -1183,23 +1269,19 @@ function readStepNameStatus(ctx, fromSha, toSha) {
     ctx.stepNameStatus.set(key, null);
     return null;
   }
-  const fields = res.stdout.split("\0");
-  if (fields.length > 0 && fields[fields.length - 1] === "") fields.pop();
+  const records = parseNameStatusZ(res.stdout);
+  if (!records) {
+    ctx.stepNameStatus.set(key, null);
+    return null;
+  }
   const byDest = new Map();
-  for (let i = 0; i < fields.length; ) {
-    const status = fields[i];
-    if (!status) {
-      ctx.stepNameStatus.set(key, null);
-      return null;
+  const removedSources = [];
+  const seenSources = new Set();
+  for (const { status, source, dest } of records) {
+    if ((status === "D" || status.startsWith("R") || status === "T") && !seenSources.has(source)) {
+      seenSources.add(source);
+      removedSources.push(source);
     }
-    const renamedOrCopied = /^[RC]/.test(status);
-    if (renamedOrCopied ? i + 2 >= fields.length : i + 1 >= fields.length) {
-      ctx.stepNameStatus.set(key, null);
-      return null;
-    }
-    const source = fields[i + 1];
-    const dest = renamedOrCopied ? fields[i + 2] : source;
-    i += renamedOrCopied ? 3 : 2;
     if (status === "D") continue;
     if (byDest.has(dest)) {
       byDest.get(dest).ambiguous = true;
@@ -1207,8 +1289,9 @@ function readStepNameStatus(ctx, fromSha, toSha) {
       byDest.set(dest, { status, source, dest, ambiguous: false });
     }
   }
-  ctx.stepNameStatus.set(key, byDest);
-  return byDest;
+  const value = { byDest, removedSources };
+  ctx.stepNameStatus.set(key, value);
+  return value;
 }
 
 function parseDiffHunks(diffText) {
@@ -1681,6 +1764,12 @@ function traceLineOriginInGit(finding, ledger, ctx) {
   if (!curBlob) {
     return { ok: false, reason: `anchor path "${curPath}" is missing, binary, or not a regular file at round ${finding.round}'s head` };
   }
+  if (curBlob.overBudget) {
+    return {
+      ok: false,
+      reason: `anchor path "${curPath}" exceeds mechanical alignment budget (${MAX_ALIGN_LINES} lines) at round ${finding.round}'s head; attribution is undecidable`,
+    };
+  }
   if (curLine < 1 || curLine > curBlob.lines.length) {
     return { ok: false, reason: `anchor line ${curLine} is outside "${curPath}" (${curBlob.lines.length} lines) at round ${finding.round}'s head` };
   }
@@ -1693,10 +1782,11 @@ function traceLineOriginInGit(finding, ledger, ctx) {
       return { ok: false, reason: `change ledger has conflicting entries for round ${r} at "${curPath}"` };
     }
     const ledgerEntry = matchingLedger[0] || null;
-    const byDest = readStepNameStatus(ctx, fromSha, toSha);
-    if (!byDest) {
+    const stepDiff = readStepNameStatus(ctx, fromSha, toSha);
+    if (!stepDiff) {
       return { ok: false, reason: `could not read Git diff between round ${r} and round ${r + 1}` };
     }
+    const { byDest, removedSources } = stepDiff;
     const diffRec = byDest.get(curPath) || null;
 
     if (!diffRec) {
@@ -1704,7 +1794,7 @@ function traceLineOriginInGit(finding, ledger, ctx) {
         return { ok: false, reason: `change ledger conflicts with Git history for round ${r} at "${curPath}"` };
       }
       const fromBlob = readCommitBlob(ctx, fromSha, curPath);
-      if (!fromBlob || fromBlob.oid !== curBlob.oid) {
+      if (!fromBlob || fromBlob.overBudget || fromBlob.oid !== curBlob.oid) {
         return { ok: false, reason: `could not corroborate untouched blob for "${curPath}" at round ${r}'s head` };
       }
       curBlob = fromBlob;
@@ -1738,6 +1828,18 @@ function traceLineOriginInGit(finding, ledger, ctx) {
       const fromBlob = readCommitBlob(ctx, fromSha, prevPath);
       if (!fromBlob) {
         return { ok: false, reason: `prior blob "${prevPath}" is missing, binary, or not a regular file at round ${r}'s head` };
+      }
+      if (fromBlob.overBudget) {
+        return {
+          ok: false,
+          reason: `prior blob "${prevPath}" exceeds mechanical alignment budget (${MAX_ALIGN_LINES} lines) at round ${r}'s head; attribution is undecidable`,
+        };
+      }
+      if (renamed) {
+        const renameCheck = checkRenameSourceUnambiguous(ctx, fromSha, toSha, prevPath, curPath, removedSources);
+        if (!renameCheck.ok) {
+          return { ok: false, reason: renameCheck.reason };
+        }
       }
       const primaryHunks = readBlobDiffHunks(ctx, fromBlob.oid, curBlob.oid, null);
       if (primaryHunks === null) {
