@@ -1001,10 +1001,11 @@ function isCliEntry() {
 if (isCliEntry()) {
   try {
     const [command, recordDir, stateFile, catchUpHead, ...extra] = process.argv.slice(2)
-    const validCommand = ((command === 'require-receipt' || command === 'require-carry-eligible') && catchUpHead === undefined) ||
+    const settlementProbe = command === 'require-reserve-eligible' || command === 'require-carry-eligible'
+    const validCommand = ((command === 'require-receipt' || settlementProbe) && catchUpHead === undefined) ||
       (command === 'require-catch-up-receipt' && SHA40.test(catchUpHead ?? ''))
     if (!validCommand || !recordDir || !stateFile || extra.length > 0) {
-      throw new Error('usage: integrator-review-authority.mjs require-receipt RECORD_DIR STATE_FILE | require-carry-eligible RECORD_DIR STATE_FILE | require-catch-up-receipt RECORD_DIR STATE_FILE HEAD')
+      throw new Error('usage: integrator-review-authority.mjs require-receipt RECORD_DIR STATE_FILE | require-reserve-eligible RECORD_DIR STATE_FILE | require-carry-eligible RECORD_DIR STATE_FILE | require-catch-up-receipt RECORD_DIR STATE_FILE HEAD')
     }
     const current = readJson(join(recordDir, 'run.json'))
     const state = readJson(stateFile)
@@ -1013,7 +1014,13 @@ if (isCliEntry()) {
       const binding = record.pr_bindings?.at(-1)
       return binding?.number === state.pr && new URL(binding.url).pathname === `/${state.repo}/pull/${state.pr}`
     }
-    if (!matchesBinding(current)) throw new Error('checker state does not match the run PR binding')
+    // A legacy owner can capture requests and retry before bind-pr. Only
+    // reserve may probe such history. Carry and receipts still need a binding.
+    const unboundProbe = command === 'require-reserve-eligible' && current.pr == null &&
+      (current.pr_bindings === undefined || (Array.isArray(current.pr_bindings) && current.pr_bindings.length === 0))
+    if (!unboundProbe && (!matchesBinding(current) || (settlementProbe && !matchesPrBinding(current, state)))) {
+      throw new Error('checker state does not match the run PR binding')
+    }
     let ownerDir = recordDir
     let record = current
     if (state.run_id !== current.run_id) {
@@ -1042,8 +1049,26 @@ if (isCliEntry()) {
         throw new Error('previous run checker state has no terminal review to receipt')
       }
     }
-    if (command === 'require-carry-eligible') {
+    if (settlementProbe) {
+      if (record.interventions !== undefined && !Array.isArray(record.interventions)) {
+        throw new Error('malformed retained authority intervention collection')
+      }
       const entries = retainedAuthorities(record, { common: resolve(ownerDir, '../../..'), runId: record.run_id })
+      // retainedAuthorities authenticates the entire chain, including the PR
+      // binding of every settlement. Pre-binding captures must belong to the
+      // same run and PR even when several finders share a cycle coordinate.
+      for (const { kind, authority: { snapshot } } of entries) {
+        if (snapshot.run_id !== record.run_id) throw new Error('retained authority belongs to a different run')
+        if (unboundProbe && kind !== 'reserve' && kind !== 'attach') {
+          throw new Error('retained authority requires a PR binding')
+        }
+        if (snapshot.repo !== state.repo || snapshot.pr !== state.pr) {
+          // A rebound run can retain captures for a previous bound PR.
+          if (unboundProbe || !record.pr_bindings.some((binding) => matchesPrBinding({ pr_bindings: [binding] }, snapshot))) {
+            throw new Error('retained authority belongs to a different PR')
+          }
+        }
+      }
       const cycleOrdinal = Number(state.charged_cycles) + Number(state.exempt_cycles)
       if (settledTerminalReview(state, entries) ||
           entries.some((entry) => entry.kind === 'settle' &&

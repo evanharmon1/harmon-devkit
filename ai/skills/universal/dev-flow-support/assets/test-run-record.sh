@@ -2759,6 +2759,17 @@ rtr_carry_rc=0
 rtr_carry_out="$(spent_checker carry --state "$rem_state" --head "$spent_new_head" --run-id run-remediation --repo-dir "$repo" 2>&1)" || rtr_carry_rc=$?
 [ "$rtr_carry_rc" -eq 17 ] || fail "carry after settled review (auto-discovered) expected exit 17, got $rtr_carry_rc: $rtr_carry_out"
 grep -qF 'settled as spent history' <<<"$rtr_carry_out" || fail "carry (auto-discovered) exited 17 for unexpected reason: $rtr_carry_out"
+# A stale pre-verdict checker copy cannot retry a settled cycle even if the
+# provider reports the original head again and --record is omitted.
+jq 'del(.last_reviewed_head, .last_reviewed_verdict)' "$rem_state" >"$tmp/rtr-stale-retry.json"
+if rtr_retry_out="$(integration_head="$spent_old_head" CAPTURE_NOW=2026-10-01T00:24:30Z \
+    spent_checker reserve --state "$tmp/rtr-stale-retry.json" --repo example/repo --pr 493 \
+    --head "$spent_old_head" --attempt 2 --run-id run-remediation --timeout-min 10 \
+    --finder codex-cloud --repo-dir "$repo" 2>&1)"; then
+    fail "retry reused an auto-discovered settled review"
+fi
+grep -qF 'this review cycle was settled as spent history' <<<"$rtr_retry_out" ||
+    fail "auto-discovered retry refused for unexpected reason: $rtr_retry_out"
 # Cap enforcement remains intact: cycle 1 is spent, so --integration-cap 1 refuses cycle 2.
 if CAPTURE_NOW=2026-10-01T00:24:30Z spent_checker reserve --state "$rem_state" --repo example/repo --pr 493 \
     --head "$spent_new_head" --attempt 1 --run-id run-remediation --timeout-min 10 --finder codex-cloud \

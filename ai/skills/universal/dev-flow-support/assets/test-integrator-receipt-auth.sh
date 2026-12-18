@@ -1280,5 +1280,38 @@ assert.equal(cliReceipt.stdout.trim(), 'settled')
 const cliCarry = spawnSync(process.execPath, [process.env.AUTHORITY, 'require-carry-eligible', rtrRunDir, rtrStatePath], { encoding: 'utf8' })
 assert.equal(cliCarry.status, 1)
 assert.match(cliCarry.stderr, /integration-settled-review-no-carry:/)
+// Before bind-pr the owner can retry a captured request, but cannot carry
+// it, receipt it or claim that it has been settled.
+const probeRecord = (record, command = 'require-reserve-eligible', candidate = rtrAttachState) => {
+  writeFileSync(join(rtrRunDir, 'run.json'), JSON.stringify(record))
+  writeFileSync(rtrStatePath, JSON.stringify(candidate))
+  return spawnSync(process.execPath, [process.env.AUTHORITY, command, rtrRunDir, rtrStatePath], { encoding: 'utf8' })
+}
+const capOnly = { run_id: rtrRunId, cap_authorizations: [] }
+const preBinding = { ...capOnly, pr: null, pr_bindings: [], interventions: rtrDiskRec.interventions.slice(0, 2) }
+assert.equal(probeRecord(capOnly).status, 0)
+for (const count of [1, 2]) {
+  const probe = probeRecord({ ...preBinding, interventions: preBinding.interventions.slice(0, count) })
+  assert.equal(probe.status, 0, probe.stderr)
+}
+for (const [record, command, reason, candidate] of [
+  [capOnly, 'require-receipt', /PR binding/],
+  [preBinding, 'require-receipt', /PR binding/],
+  [preBinding, 'require-carry-eligible', /PR binding/],
+  [preBinding, undefined, /different PR/, { ...rtrAttachState, pr: 494 }],
+  [{ ...preBinding, interventions: rtrDiskRec.interventions }, undefined, /settlement does not bind/],
+  [rtrDiskRec, undefined, /integration-settled-review-no-carry:/],
+  [{ ...capOnly, run_id: 'foreign' }, undefined, /cannot bind checker state/],
+  [{ ...capOnly, pr_bindings: [{ number: 494, url: 'https://github.com/example/repo/pull/494' }] }, undefined, /PR binding/],
+  [{ ...rtrDiskRec, pr: { ...rtrDiskRec.pr, number: 494 } }, undefined, /PR binding/],
+  [{ ...preBinding, interventions: preBinding.interventions.slice(1) }, undefined, /not linked/],
+  [{ ...capOnly, interventions: [{ kind: 'other', note: 'integration-review-authority v1 settle malformed' }] }, undefined, /malformed/],
+]) {
+  const refused = probeRecord(record, command, candidate)
+  assert.equal(refused.status, 1)
+  assert.match(refused.stderr, reason)
+}
+writeFileSync(join(rtrRunDir, 'run.json'), `${JSON.stringify(rtrDiskRec, null, 2)}\n`)
+writeFileSync(rtrStatePath, `${JSON.stringify(rtrAttachState, null, 2)}\n`)
 console.log('retained-terminal-review settlement validation and CLI guards OK')
 NODE

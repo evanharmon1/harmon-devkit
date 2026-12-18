@@ -2467,6 +2467,23 @@ effective_order() {
     esac
 }
 
+# Retry, carry and exemption classification must see the same spent history.
+# Discovery is only for settlement checks, never for granting cap extensions.
+settlement_record_dir() {
+    local lookup_run_id common
+    if [ -n "$record_dir" ]; then
+        printf '%s' "$record_dir"
+        return 0
+    fi
+    lookup_run_id=${run_id:-$(jq -r '.run_id // empty' "$state_file")}
+    if [[ "$lookup_run_id" =~ ^[A-Za-z0-9._-]+$ ]] && [ "$lookup_run_id" != "." ] && [ "$lookup_run_id" != ".." ]; then
+        common=$(git -C "${repo_dir:-.}" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || common=
+        if [ -n "$common" ] && [ -f "$common/dev-flow-v2/runs/$lookup_run_id/run.json" ]; then
+            printf '%s' "$common/dev-flow-v2/runs/$lookup_run_id"
+        fi
+    fi
+}
+
 case "$command_name" in
 trigger-timing)
     # harmon-devkit#1376: a pure answer, so the ordering each value implies is
@@ -2648,14 +2665,17 @@ reserve)
                 require-receipt "$record_dir" "$state_file") ||
                 die "prior terminal review must be receipted before reserving another cycle"
         fi
-        if [ "$foreign_run_state" = "0" ] && [ -n "$record_dir" ] && [ "$old_head" = "$head" ] && [ "$attempt" = 2 ]; then
-            reserve_elig_err=
-            if ! reserve_elig_err=$(node "$SCRIPT_DIR/../../dev-flow-support/assets/lib/integrator-review-authority.mjs" \
-                require-carry-eligible "$record_dir" "$state_file" 2>&1); then
-                if [[ "$reserve_elig_err" == *integration-settled-review-no-carry:* ]]; then
-                    die "this review cycle was settled as spent history; reserve attempt 1 on the moved head"
+        if [ "$foreign_run_state" = "0" ] && [ "$old_head" = "$head" ] && [ "$attempt" = 2 ]; then
+            retry_record_dir=$(settlement_record_dir)
+            if [ -n "$retry_record_dir" ]; then
+                reserve_elig_err=
+                if ! reserve_elig_err=$(node "$SCRIPT_DIR/../../dev-flow-support/assets/lib/integrator-review-authority.mjs" \
+                    require-reserve-eligible "$retry_record_dir" "$state_file" 2>&1); then
+                    if [[ "$reserve_elig_err" == *integration-settled-review-no-carry:* ]]; then
+                        die "this review cycle was settled as spent history; reserve attempt 1 on the moved head"
+                    fi
+                    die "cannot verify settled review state against $retry_record_dir: $reserve_elig_err"
                 fi
-                die "cannot verify settled review state against $record_dir: $reserve_elig_err"
             fi
         fi
         if [ "$old_phase" = "reserved" ]; then
@@ -2884,19 +2904,16 @@ reserve)
             classify_prev_head=
             charge_reason="prior terminal review was settled as spent history; charging"
         elif [ -n "$classify_prev_head" ] && [ -z "$record_dir" ]; then
-            reserve_lookup_run_id=${run_id:-$(jq -r '.run_id // empty' "$state_file" 2>/dev/null)}
-            if [[ "$reserve_lookup_run_id" =~ ^[A-Za-z0-9._-]+$ ]] && [ "$reserve_lookup_run_id" != "." ] && [ "$reserve_lookup_run_id" != ".." ]; then
-                reserve_common=$(git -C "${repo_dir:-.}" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || reserve_common=
-                if [ -n "$reserve_common" ] && [ -f "$reserve_common/dev-flow-v2/runs/$reserve_lookup_run_id/run.json" ]; then
-                    reserve_elig_err=
-                    if ! reserve_elig_err=$(node "$SCRIPT_DIR/../../dev-flow-support/assets/lib/integrator-review-authority.mjs" \
-                        require-carry-eligible "$reserve_common/dev-flow-v2/runs/$reserve_lookup_run_id" "$state_file" 2>&1); then
-                        if [[ "$reserve_elig_err" == *integration-settled-review-no-carry:* ]]; then
-                            classify_prev_head=
-                            charge_reason="prior terminal review was settled as spent history; charging"
-                        else
-                            die "cannot verify settled review state against $reserve_common/dev-flow-v2/runs/$reserve_lookup_run_id: $reserve_elig_err"
-                        fi
+            reserve_record_dir=$(settlement_record_dir)
+            if [ -n "$reserve_record_dir" ]; then
+                reserve_elig_err=
+                if ! reserve_elig_err=$(node "$SCRIPT_DIR/../../dev-flow-support/assets/lib/integrator-review-authority.mjs" \
+                    require-reserve-eligible "$reserve_record_dir" "$state_file" 2>&1); then
+                    if [[ "$reserve_elig_err" == *integration-settled-review-no-carry:* ]]; then
+                        classify_prev_head=
+                        charge_reason="prior terminal review was settled as spent history; charging"
+                    else
+                        die "cannot verify settled review state against $reserve_record_dir: $reserve_elig_err"
                     fi
                 fi
             fi
@@ -3837,16 +3854,7 @@ carry)
     # A retained terminal review settled as spent history never authorizes a
     # carry, even when the diff on the moved head is byte-identical. Require a
     # fresh cycle on the moved head instead.
-    carry_record_dir=$record_dir
-    if [ -z "$carry_record_dir" ]; then
-        carry_lookup_run_id=${run_id:-$(jq -r '.run_id // empty' "$state_file")}
-        if [[ "$carry_lookup_run_id" =~ ^[A-Za-z0-9._-]+$ ]] && [ "$carry_lookup_run_id" != "." ] && [ "$carry_lookup_run_id" != ".." ]; then
-            carry_common=$(git -C "${repo_dir:-.}" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || carry_common=
-            if [ -n "$carry_common" ] && [ -f "$carry_common/dev-flow-v2/runs/$carry_lookup_run_id/run.json" ]; then
-                carry_record_dir="$carry_common/dev-flow-v2/runs/$carry_lookup_run_id"
-            fi
-        fi
-    fi
+    carry_record_dir=$(settlement_record_dir)
     if [ -n "$carry_record_dir" ]; then
         carry_elig_err=
         if ! carry_elig_err=$(node "$SCRIPT_DIR/../../dev-flow-support/assets/lib/integrator-review-authority.mjs" \
