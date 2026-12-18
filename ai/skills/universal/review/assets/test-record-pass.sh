@@ -495,10 +495,15 @@ console.log('PASS: detached exact-head trusted finder execution, default and pin
     sg('switch', '-qc', `fix-${label}`);
 
     // H1: 1172 preceding lines -> block at 1173..1181, anchor at 1178, adjacent line at 1182.
+    const baseBlock = opts.block ?? uniqueBlock;
+    const writeTarget = (relPath, parts) => {
+      const body = Buffer.from(parts.join(''), 'utf8');
+      writeFileSync(join(sRepo, relPath), Buffer.concat([opts.rawPrefix ?? Buffer.alloc(0), body, opts.rawSuffix ?? Buffer.alloc(0)]));
+    };
     const pre1 = mkLines('pre', 1172);
     const adjH1 = 'const adjacentAfterBlock = "v1";\n';
-    const tail1 = opts.dup ? [...mkLines('mid', 5), ...uniqueBlock, ...mkLines('tail', 5)] : mkLines('tail', 15);
-    writeFileSync(join(sRepo, 'target.mjs'), [...pre1, ...(opts.introR1 ? mkLines('old', 9) : uniqueBlock), adjH1, ...tail1].join(''));
+    const tail1 = opts.dup ? [...mkLines('mid', 5), ...baseBlock, ...mkLines('tail', 5)] : mkLines('tail', 15);
+    writeTarget('target.mjs', [...pre1, ...(opts.introR1 ? mkLines('old', 9) : baseBlock), adjH1, ...tail1]);
     sg('add', '.'); sg('commit', '-qm', 'feat: H1');
     const h1 = sg('rev-parse', 'HEAD');
 
@@ -538,9 +543,9 @@ console.log('PASS: detached exact-head trusted finder execution, default and pin
     const pre2 = [...pre1.slice(0, 10), ...mkLines('r1', 4), ...pre1.slice(10)];
     const targetPath = opts.rename ? 'renamed.mjs' : 'target.mjs';
     if (opts.rename) sg('mv', 'target.mjs', 'renamed.mjs');
-    const blockH2 = [...uniqueBlock];
+    const blockH2 = [...baseBlock];
     if (opts.modAnchor) blockH2[5] = '  const anchor = state.map.get(key) ?? checksum + 1;\n';
-    writeFileSync(join(sRepo, targetPath), [...pre2, ...blockH2, adjH1, ...tail1].join(''));
+    writeTarget(targetPath, [...pre2, ...blockH2, adjH1, ...tail1]);
     sg('add', '.'); sg('commit', '-qm', 'fix: r1 (+4)');
     const h2 = sg('rev-parse', 'HEAD');
 
@@ -550,7 +555,7 @@ console.log('PASS: detached exact-head trusted finder execution, default and pin
     const blockH3 = [...blockH2];
     if (opts.modNeighbor) blockH3[6] = '  if (anchor <= 0) return { ok: false };\n';
     const adjH3 = 'const adjacentAfterBlock = "v2-line-1272-changed";\n';
-    writeFileSync(join(sRepo, targetPath), [...pre3, ...blockH3, adjH3, ...tail1].join(''));
+    writeTarget(targetPath, [...pre3, ...blockH3, adjH3, ...tail1]);
     sg('add', '.'); sg('commit', '-qm', 'fix: r2 (+86 and line 1272 edit)');
     const h3 = sg('rev-parse', 'HEAD');
     return { sRepo, sDir, sRunId, sFinder, sToken, h1, h2, h3, targetPath, rec, sg };
@@ -624,6 +629,7 @@ console.log('PASS: detached exact-head trusted finder execution, default and pin
     ['bad-fp', {}, { fingerprint: 'repeat-of:review-r1-missing-9' }, /unverified fingerprint/],
     ['changed-verifier', { changedVerifier: true }, {}, /not a known legacy verifier/],
     ['missing-verifier', { missingVerifier: true }, {}, /lacks a governing dev-flow-exit\.mjs/],
+    ['bad-utf8', { rawSuffix: Buffer.from([0x2f, 0x2f, 0x20, 0x80, 0xc3, 0x28, 0xff, 0x0a]) }, {}, /not valid UTF-8/],
   ]) {
     const c = setup(label, opts);
     const cf = { id: `review-r3-${c.sFinder}-1`, path: c.targetPath, line: 1268, class: 'hardening', provenance: 'original', fingerprint: 'new', priority: 'P2', recommended_disposition: 'defer', evidence: label, ...ov };
@@ -638,6 +644,23 @@ console.log('PASS: detached exact-head trusted finder execution, default and pin
   assert.equal(mix.rec(3, mix.h3, [fg, fb], 'defer').status, 0);
   const mp = runProver(mix, fg.id); assert.equal(mp.status, 2); assert.match(mp.stderr, /unverified fingerprint/);
   console.log('PASS: legacy origin prover refuses disallowed flags, duplicates, changed anchor/neighbor, renames, round-introduced lines, non-original assertions, unverified fingerprints, stale/conflicting history/heads/verification, grafts, and unproven siblings');
+
+  // 3b. Valid UTF-8 with BOM, multi-byte non-ASCII, and literal U+FFFD preserves exact bytes in proof.
+  {
+    const utf8Block = uniqueBlock.map((line, i) => (
+      i === 5 ? '  const anchor = state.map.get(key) ?? `${checksum}-café-日本語-🚀-\uFFFD`;\n' : line
+    ));
+    const utf8Case = setup('utf8', { rawPrefix: Buffer.from([0xef, 0xbb, 0xbf]), block: utf8Block });
+    const uf = { id: `review-r3-${utf8Case.sFinder}-1`, path: 'target.mjs', line: 1268, class: 'hardening', provenance: 'original', fingerprint: 'new', priority: 'P2', recommended_disposition: 'defer', evidence: 'utf8' };
+    assert.equal(utf8Case.rec(3, utf8Case.h3, [uf], 'defer').status, 0);
+    const before = hash(utf8Case.sDir);
+    const up = runProver(utf8Case, uf.id);
+    assert.equal(up.status, 0, up.stderr);
+    const uDoc = JSON.parse(up.stdout);
+    assert.equal(uDoc.proven_findings[0].block_sha256, `sha256:${createHash('sha256').update(Buffer.from(utf8Block.join(''), 'utf8')).digest('hex')}`);
+    assert.equal(hash(utf8Case.sDir), before);
+    console.log('PASS: prover preserves BOM, valid U+FFFD, and exact valid non-ASCII UTF-8 bytes while rejecting NUL-free malformed UTF-8');
+  }
 
   // 4. Owner Git trust inheritance (approved exact safe.directory in global config,
   //    never adding trust or disabling hooks via core.hooksPath) + deterministic

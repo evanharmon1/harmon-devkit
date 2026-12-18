@@ -123,6 +123,7 @@ function readBlobLines(repoRoot, commit, filePath, cache) {
   const buf = gitRaw(repoRoot, ['cat-file', 'blob', oid], { encoding: 'buffer' }).stdout
   if (buf.includes(0)) fail(`path ${JSON.stringify(filePath)} at ${commit} is binary`)
   const text = buf.toString('utf8')
+  if (!Buffer.from(text, 'utf8').equals(buf)) fail(`path ${JSON.stringify(filePath)} at ${commit} is not valid UTF-8`)
   const lines = text.length ? text.match(/[^\n]*\n|[^\n]+$/g) || [] : []
   if (lines.length > MAX_FILE_LINES) fail(`path ${JSON.stringify(filePath)} exceeds ${MAX_FILE_LINES}-line bound`)
   cache.set(key, lines)
