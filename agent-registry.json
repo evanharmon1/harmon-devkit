@@ -462,7 +462,7 @@
         "details": "The runner or CLI invocation selects the GPT model."
       },
       "provider_rewired": false,
-      "roles": ["implementer", "challenger", "reviewer"],
+      "roles": ["implementer", "challenger", "reviewer", "integrator"],
       "can_restrict_writes": true,
       "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"]
     },

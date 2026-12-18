@@ -1,0 +1,88 @@
+{
+  "schema": 2,
+  "role": "integrator",
+  "status": "completed",
+  "head": "916dffcd5dc9abf53dc2082ecd8e4dcbe71359ae",
+  "produced_at": "2026-12-17T18:00:00Z",
+  "producer": {
+    "harness": "codex-cli",
+    "model": "gpt-6-luna",
+    "tier": "economy"
+  },
+  "run": {
+    "run_id": "run-2482-codex-cli-readonly-snapshot",
+    "initiated_by": "human"
+  },
+  "payload": {
+    "checks": [
+      {
+        "name": "ci/build",
+        "bucket": "pass",
+        "run_id": "2001",
+        "required": true
+      },
+      {
+        "name": "ci/test",
+        "bucket": "pass",
+        "run_id": "2002",
+        "required": true
+      },
+      {
+        "name": "ci/advisory-lint",
+        "bucket": "skipping",
+        "run_id": "2003",
+        "required": false
+      }
+    ],
+    "codex_cycle": {
+      "head": "916dffcd5dc9abf53dc2082ecd8e4dcbe71359ae",
+      "cycle": 1,
+      "charged": 1,
+      "exempt": 0,
+      "attempt": 1,
+      "trigger_comment_id": "555000333",
+      "exit_code": 0,
+      "accepted": {
+        "surface": "review",
+        "id": "777999",
+        "reviewed_commit": "916dffcd5dc9abf53dc2082ecd8e4dcbe71359ae"
+      }
+    },
+    "finder_cycles": [
+      {
+        "finder": "codex-cloud",
+        "head": "916dffcd5dc9abf53dc2082ecd8e4dcbe71359ae",
+        "cycle": 1,
+        "charged": 1,
+        "exempt": 0,
+        "attempt": 1,
+        "trigger_comment_id": "555000333",
+        "exit_code": 0,
+        "accepted": {
+          "surface": "review",
+          "id": "777999",
+          "reviewed_commit": "916dffcd5dc9abf53dc2082ecd8e4dcbe71359ae"
+        }
+      }
+    ],
+    "integration_round": 1,
+    "findings": [],
+    "unanswered_thread_roots": [],
+    "settled_at": "2026-12-17T18:00:00Z",
+    "verdict": "clean",
+    "applied_dispositions": [],
+    "collection": {
+      "trigger": "stage-entry",
+      "complete": true,
+      "incomplete": [],
+      "snapshot": {
+        "head": "916dffcd5dc9abf53dc2082ecd8e4dcbe71359ae",
+        "activity": "5d41402abc4b2a76b9719d911017c5925d41402abc4b2a76b9719d911017c592"
+      },
+      "next_action": {
+        "kind": "continue",
+        "stage": "integration"
+      }
+    }
+  }
+}
