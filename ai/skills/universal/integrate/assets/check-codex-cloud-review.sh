@@ -101,7 +101,7 @@ Usage:
   check-codex-cloud-review.sh trigger-timing --review-trigger after-ci|with-push|after-ci-first --remediation N
   check-codex-cloud-review.sh attach --state FILE --trigger-id N [--reservation-id ID]
   check-codex-cloud-review.sh attach --state FILE --requested-at ISO8601
-  check-codex-cloud-review.sh carry --state FILE --head SHA [--run-id ID] [--repo-dir DIR]
+  check-codex-cloud-review.sh carry --state FILE --head SHA [--run-id ID] [--record DIR] [--repo-dir DIR]
   check-codex-cloud-review.sh check --state FILE [--actor-id N] [--actor-login LOGIN] [--timeout-min N] [--now ISO8601]
                                    [--run-id ID] [--repo-dir DIR] [--read-only]
   check-codex-cloud-review.sh ci-split --state FILE --run-id ID
@@ -2467,6 +2467,23 @@ effective_order() {
     esac
 }
 
+# Retry, carry and exemption classification must see the same spent history.
+# Discovery is only for settlement checks, never for granting cap extensions.
+settlement_record_dir() {
+    local lookup_run_id common
+    if [ -n "$record_dir" ]; then
+        printf '%s' "$record_dir"
+        return 0
+    fi
+    lookup_run_id=${run_id:-$(jq -r '.run_id // empty' "$state_file")}
+    if [[ "$lookup_run_id" =~ ^[A-Za-z0-9._-]+$ ]] && [ "$lookup_run_id" != "." ] && [ "$lookup_run_id" != ".." ]; then
+        common=$(git -C "${repo_dir:-.}" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || common=
+        if [ -n "$common" ] && [ -f "$common/dev-flow-v2/runs/$lookup_run_id/run.json" ]; then
+            printf '%s' "$common/dev-flow-v2/runs/$lookup_run_id"
+        fi
+    fi
+}
+
 case "$command_name" in
 trigger-timing)
     # harmon-devkit#1376: a pure answer, so the ordering each value implies is
@@ -2641,11 +2658,25 @@ reserve)
         # therefore not extend to it: an unresolved reservation stays blocked
         # whoever owns it, which is what the reserve-before-write contract
         # requires.
+        prior_receipt_mode=
         if [ "$foreign_run_state" = "0" ] && [ -n "$record_dir" ] && [ "$attempt" = 1 ] &&
             jq -e '.last_reviewed_head == .head and (.last_reviewed_verdict == "clean" or .last_reviewed_verdict == "findings")' "$state_file" >/dev/null; then
-            node "$SCRIPT_DIR/../../dev-flow-support/assets/lib/integrator-review-authority.mjs" \
-                require-receipt "$record_dir" "$state_file" ||
+            prior_receipt_mode=$(node "$SCRIPT_DIR/../../dev-flow-support/assets/lib/integrator-review-authority.mjs" \
+                require-receipt "$record_dir" "$state_file") ||
                 die "prior terminal review must be receipted before reserving another cycle"
+        fi
+        if [ "$foreign_run_state" = "0" ] && [ "$old_head" = "$head" ] && [ "$attempt" = 2 ]; then
+            retry_record_dir=$(settlement_record_dir)
+            if [ -n "$retry_record_dir" ]; then
+                reserve_elig_err=
+                if ! reserve_elig_err=$(node "$SCRIPT_DIR/../../dev-flow-support/assets/lib/integrator-review-authority.mjs" \
+                    require-reserve-eligible "$retry_record_dir" "$state_file" 2>&1); then
+                    if [[ "$reserve_elig_err" == *integration-settled-review-no-carry:* ]]; then
+                        die "this review cycle was settled as spent history; reserve attempt 1 on the moved head"
+                    fi
+                    die "cannot verify settled review state against $retry_record_dir: $reserve_elig_err"
+                fi
+            fi
         fi
         if [ "$old_phase" = "reserved" ]; then
             die "an unresolved reservation must be reconciled before replacing its head"
@@ -2868,6 +2899,24 @@ reserve)
         if [ -n "$run_id" ] && [ "$(jq -r '.run_id // empty' "$state_file" 2>/dev/null)" != "$run_id" ]; then
             classify_prev_head=
             charge_reason="the persisted state belongs to a different run; charging"
+        fi
+        if [ "${prior_receipt_mode:-}" = "settled" ]; then
+            classify_prev_head=
+            charge_reason="prior terminal review was settled as spent history; charging"
+        elif [ -n "$classify_prev_head" ] && [ -z "$record_dir" ]; then
+            reserve_record_dir=$(settlement_record_dir)
+            if [ -n "$reserve_record_dir" ]; then
+                reserve_elig_err=
+                if ! reserve_elig_err=$(node "$SCRIPT_DIR/../../dev-flow-support/assets/lib/integrator-review-authority.mjs" \
+                    require-reserve-eligible "$reserve_record_dir" "$state_file" 2>&1); then
+                    if [[ "$reserve_elig_err" == *integration-settled-review-no-carry:* ]]; then
+                        classify_prev_head=
+                        charge_reason="prior terminal review was settled as spent history; charging"
+                    else
+                        die "cannot verify settled review state against $reserve_record_dir: $reserve_elig_err"
+                    fi
+                fi
+            fi
         fi
         if [ -n "$classify_prev_head" ]; then
             classify_cycle_charge "$classify_prev_head" "$head" "$repo" "$pr"
@@ -3800,6 +3849,22 @@ carry)
     if [ "$carry_cycle_head" = "$head" ]; then
         emit not-carried "this head IS the head the clean verdict named; no carry is needed or possible"
         exit 17
+    fi
+
+    # A retained terminal review settled as spent history never authorizes a
+    # carry, even when the diff on the moved head is byte-identical. Require a
+    # fresh cycle on the moved head instead.
+    carry_record_dir=$(settlement_record_dir)
+    if [ -n "$carry_record_dir" ]; then
+        carry_elig_err=
+        if ! carry_elig_err=$(node "$SCRIPT_DIR/../../dev-flow-support/assets/lib/integrator-review-authority.mjs" \
+            require-carry-eligible "$carry_record_dir" "$state_file" 2>&1); then
+            if [[ "$carry_elig_err" == *integration-settled-review-no-carry:* ]]; then
+                emit not-carried "the cycle for $carry_cycle_head was settled as spent history and cannot be carried to another head; reserve a fresh cycle"
+                exit 17
+            fi
+            die "cannot verify carry eligibility against $carry_record_dir: $carry_elig_err"
+        fi
     fi
 
     carry_previous_attests=$(jq -r '.carry.attests_head // empty' "$state_file")

@@ -3680,6 +3680,57 @@ to be accounted for by review or settlement evidence. Spent ordinals retain
 their budget cost and create no completed review or clean-streak cycle; this
 does not backfill missing review history (#1630).
 
+**Sanctioned retained-terminal-review recovery (#1928).** When a live,
+unhanded-off integration run already retained both the immutable `reserve` and
+a **single-attempt (attempt 1) clean, terminal** Codex `attach` ruling
+(`integration-review-capture`) on the old head, and the PR head moved (for
+example via a GitHub signed base merge) before an integrator receipt was
+admitted, first synchronize the local bound branch to the live PR head
+(`git fetch` + `git merge --ff-only`), then run under the active slate lock:
+
+```bash
+node "$support_dir/run-record.mjs" settle-retained-review \
+  --slate "<slate>" --session "<session>" --owner-token "<token>" \
+  --run-id "<run-id>" --reason "<why the head moved before receipt>" \
+  [--parent-authority-digest "<64-hex-attach-digest>"]
+```
+
+This records one immutable `integration-review-authority v1 settle` ruling
+(`settlement_kind: "retained-terminal-review"`) accounting for that exact
+captured cycle as **spent history only** — no receipt backfill, no fabricated
+role envelope, no counter reset or renumbering, and no edit to prior records.
+After settlement:
+- `check-codex-cloud-review.sh carry` refuses (`not-carried`, exit 17) even when
+  the diff on the moved head is byte-identical, requiring a fresh cycle on the
+  new head.
+- `check-codex-cloud-review.sh reserve --record` unblocks attempt 1 on the moved
+  head, always classifies it as **charged** (never base-merge exempt), and still
+  enforces the resolved integration cap against the spent cycle.
+- The settled cycle never counts toward `clean_streak` (and breaks
+  consecutiveness between clean cycles on either side), never satisfies
+  current-head readiness, and disables the checker-only readiness fast path; a
+  fresh cycle must be reserved, captured, receipted by an integrator, and
+  adjudicated on the new head before handoff.
+
+Fail-closed limits — `settle-retained-review` refuses without mutating the run
+when any of the following hold:
+- Missing or blank `--reason`, missing/invalid slate lock or `--owner-token`,
+  or a non-live, closed, promoted, handed-off, or non-integration run.
+- Missing current validated slate plan, a run that is not a current live
+  working lane on the bound branch in the latest plan revision (historical-only
+  or stale-branch lanes are rejected), or a missing, stale, or invalid active
+  branch pointer.
+- Missing PR binding, or a live GitHub PR that is not an `OPEN` draft on the
+  bound branch, has not moved off the retained head, or disagrees with the
+  local branch head.
+- Current Codex frontier is missing, non-Codex, an unattached `reserve` (use
+  `settle-reservation` + `integration-review-capture --authority-kind settle`),
+  a `carry`, or already `settle`d; or `--parent-authority-digest` disagrees.
+- Multi-attempt / retry cycles (`attempt != 1`), or a retained `attach` that is
+  nonterminal, recorded `findings`, carried, quota-exhausted, already receipted
+  (`passes/` or `checker_cycle_receipts`, with a distinct duplicate-receipt
+  refusal), or lacks a unique matching immutable `reserve`.
+
 **Before-cycle recovery is narrower.** When a reviewer finding is authenticated
 and fixed after integration opened but before any Codex cycle was reserved, use
 the run-record transition's `--pre-cycle-*` evidence fields. The current
