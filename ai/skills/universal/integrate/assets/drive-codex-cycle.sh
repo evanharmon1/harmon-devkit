@@ -31,7 +31,8 @@ Usage: drive-codex-cycle.sh --repo OWNER/REPO --pr N --head SHA
 Run in the target clone (or name it with --repo-dir). Control paths derive from
 its common Git directory: dev-flow-v2/runs/RUN and integrate-codex/OWNER/REPO/N.json.
 The run's resolved policy supplies trigger timing, carry and integration limits.
-Carry is attempted first unless its policy is fresh. Otherwise wait for CI when
+Carry is attempted first unless its policy is fresh. Otherwise wait for the
+handoff gate's required checks (reporting advisory failures) when
 required, reserve and capture, broker-trigger, check to a bounded observation,
 then capture attach.
 No automatic retry trigger: exit 12 returns control to the owner, who may invoke
@@ -177,6 +178,41 @@ assert_head() {
         <<<"$live" >/dev/null || refuse 'PR is not an open draft on the captured head'
 }
 
+# A workflow failure alone cannot establish whether a required context failed.
+# Use the handoff gate's live policy and exact-head evidence before reserving.
+wait_for_checks() {
+    local result rc remaining delay
+    deadline=$(($(date -u +%s) + wait_seconds))
+    while :; do
+        remaining=$((deadline - $(date -u +%s)))
+        [ "$remaining" -gt 0 ] || {
+            printf 'drive-codex-cycle: timed out waiting for checks on %s\n' "$head" >&2
+            exit 4
+        }
+        rc=0
+        result="$("$timeout_bin" -k 1 "$remaining" "$script_dir/readiness-gate.sh" checks \
+            --repo "$repo" --pr "$pr" --head "$head")" || rc=$?
+        printf '%s\n' "$result" >&2
+        if [ "$rc" -eq 0 ]; then
+            jq -se --arg head "$head" 'length == 1 and (.[0] |
+              .head == $head and .status == "pass" and .condition == "checks-passed")' \
+                <<<"$result" >/dev/null || refuse 'invalid checks verdict'
+            return 0
+        fi
+        # Only transient absence on this head warrants another poll. Never
+        # treat failed policy reads or a stale head as an empty check list.
+        [ "$rc" -eq 2 ] && jq -se --arg head "$head" 'length == 1 and (.[0] |
+          .head == $head and .status == "indeterminate" and
+          (.condition == "head-lag" or .condition == "checks-empty" or
+           .condition == "checks-pending" or .condition == "checks-missing"))' \
+            <<<"$result" >/dev/null || exit "$rc"
+        remaining=$((deadline - $(date -u +%s)))
+        delay=$interval_seconds
+        [ "$delay" -le "$remaining" ] || delay=$remaining
+        if [ "$delay" -gt 0 ]; then sleep "$delay"; fi
+    done
+}
+
 # Classify the PR once before carry: non-OPEN exits 14, non-draft refuses 2,
 # and a head that is not a proven predecessor refuses 2. Proven predecessor lag
 # proceeds on the ordinary path: carry runs as before, new phases delegate to
@@ -243,8 +279,7 @@ fi
 if [ "$phase" = new ]; then
     case "$order" in
     after-ci)
-        "$support_dir/settle-wait.sh" checks --repo "$repo" --pr "$pr" --head "$head" \
-            --timeout-seconds "$wait_seconds" --interval-seconds "$interval_seconds"
+        wait_for_checks
         # CI owns its wait budget. Begin a fresh bounded setup phase rather
         # than charging that elapsed time to the upcoming review.
         deadline=$(($(date -u +%s) + wait_seconds))

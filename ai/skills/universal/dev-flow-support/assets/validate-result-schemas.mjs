@@ -1407,7 +1407,7 @@ function checkAppliedDispositionsIntegrationRound(payload, errors) {
 // checkIntegratorCleanVerdict — a `clean` verdict is a claim about the
 // WHOLE payload, not just its own field: at least one check must actually
 // have run (AGENTS.md's readiness gate: an empty check list is
-// indeterminate, not a pass) and every one of them green-or-skipped, no
+// indeterminate, not a pass) and every required check must pass, no
 // thread may be left unanswered, the Codex cycle (if any) must itself be
 // clean, and every finding raised must be accounted for by an applied
 // disposition of `decline` or `file` specifically — `fix`/`restructure`/
@@ -1421,14 +1421,20 @@ function checkIntegratorCleanVerdict(payload, errors) {
   if (!Array.isArray(payload.checks) || payload.checks.length === 0) {
     errors.push('$result.payload.checks: must be non-empty when verdict is clean — an empty check list is indeterminate, not a pass')
   }
-  for (const check of payload.checks ?? []) {
+  // The Actions-only fallback marks every row required=false when the
+  // required set is unknown. Only a classified rollup can excuse failures.
+  const checks = payload.checks ?? []
+  const advisoryBuckets = checks.some((check) => check.required)
+    ? ['pass', 'skipping', 'fail', 'cancel']
+    : ['pass', 'skipping']
+  for (const check of checks) {
     if (check.required === true) {
       if (check.bucket !== 'pass') {
         errors.push(
           `$result.payload.checks: ${check.name} is required but has bucket ${JSON.stringify(check.bucket)}, incompatible with verdict clean`
         )
       }
-    } else if (check.bucket !== 'pass' && check.bucket !== 'skipping') {
+    } else if (!advisoryBuckets.includes(check.bucket)) {
       errors.push(
         `$result.payload.checks: ${check.name} has bucket ${JSON.stringify(check.bucket)}, incompatible with verdict clean`
       )

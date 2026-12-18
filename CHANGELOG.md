@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Releases are cut manually with `task release:patch|minor|major` (never
 automatically on merge).
 
+## [0.81.1](https://github.com/evanharmon1/harmon-devkit/compare/v0.81.0...v0.81.1) (2026-12-17)
+
+
+### Bug Fixes
+
+* **integrate:** classify advisory checks consistently before review and handoff ([#2478](https://github.com/evanharmon1/harmon-devkit/issues/2478)) ([5e44bff](https://github.com/evanharmon1/harmon-devkit/commit/5e44bff1e69250b73a1c361c108b85c9f2690dbe))
+
 ## [0.81.0](https://github.com/evanharmon1/harmon-devkit/compare/v0.80.1...v0.81.0) (2026-12-17)
 
 

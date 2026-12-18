@@ -512,14 +512,13 @@ instance being validated:
   bookkeeping and content disagree.
 - **A `clean` integrator verdict is a claim about the whole payload** —
   `checkIntegratorCleanVerdict` reads `verdict` and, when it is `clean`,
-  requires every sibling field to actually be clean too: `checks` is
-  **non-empty** (AGENTS.md's readiness gate: an empty check list is
-  indeterminate, not a pass); every entry with `required: true` has
-  `bucket: pass` specifically (`skipping`/`pending`/`fail`/`cancel` all
-  reject a required check — an advisory check skipping is fine, a required
-  one skipping is exactly what AGENTS.md's readiness gate calls
-  indeterminate, never a pass), while a non-required entry may additionally
-  be `skipping`; `unanswered_thread_roots` is empty; `codex_cycle` is
+  requires a non-empty `checks` array with every required check in
+  `pass`. Keep advisory `fail` and `cancel` rows in the array. They are
+  reportable when at least one required check is present. Otherwise
+  only `pass` and `skipping` are accepted because an unclassified
+  Actions fallback marks every row `required: false`. A pending check
+  always blocks a clean receipt. `unanswered_thread_roots` is empty.
+  `codex_cycle` is
   `null` or has `exit_code: 0` with `accepted` present (never `10`/findings
   — a clean verdict cannot rest on an unresolved Codex cycle); every
   `finder_cycles[]` entry has `exit_code: 0` with `accepted` present; and every
@@ -1126,13 +1125,9 @@ decisions):
   (ADR 2026-09-30 D8) and was only ever a resolution *input*, never a fact
   about a run that already executed.
 - **`checks[].required` is a required boolean, not an inferred one.**
-  `gh pr checks --required` already distinguishes required from advisory
-  checks, and a clean verdict treats them differently (see
-  `checkIntegratorCleanVerdict` above): every required check must actually
-  be `pass`, while a non-required (advisory) check may additionally be
-  `skipping` without blocking a clean read. Recording the distinction as an
-  explicit field rather than inferring it from `name` keeps the schema
-  agnostic to any particular CI's naming convention.
+  The producer records the classification of every check in the rollup.
+  The live gate independently verifies that all expected required contexts
+  are present. A receipt alone cannot establish which contexts are missing.
 - **`verdict: findings` requires a non-empty `findings` array.** The verdict
   is a claim that something was actually surfaced; an empty array
   contradicts it (there is nothing to adjudicate). Expressed as a SECOND,
