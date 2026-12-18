@@ -590,8 +590,7 @@ has no authenticated match and returns `retry`; `block` is terminal.
 For a round that fits one comment (sequence 1, within the 60,000-byte budget), start its first line with the JSON marker `<!-- dev-flow-v2-evidence: {"run_id":"<run_id>","stage":"<stage>","round":<n>,"sequence":1,"destination":"issue"} -->`; publish it through `assets/post-evidence.sh`.
 For a round exceeding the 60,000-byte single-comment budget, follow the split
 procedure above by hand; the helper posts single comments only.
-The helper requires a canonical `run-<issue>-<name>` identity and refuses
-`--issue` unless it matches that run's issue number.
+The helper resolves and cross-checks `--repo`, `--issue`, `--branch`, and `--run` through `dev-flow-support/assets/run-record.mjs`'s shared `resolveEvidenceDestination` helper before reservation or POST: canonical `run-<issue>-<name>` IDs preserve solo compatibility when no plan exists (while still refusing any conflict with an owning validated plan), and noncanonical planned run IDs (such as `lane-42-r1`) require a real `owner-slate` and latest validated plan with exactly one matching current or retained lane (never scanning stale plan revisions).
 The marker has exactly five fields: the run ID, a run-stage enum value, a
 positive round, sequence 1, and destination `issue`. The helper handles one
 round comment within a 60,000-byte budget; oversized or split projections are
@@ -627,8 +626,7 @@ bounded candidate set (at most ten 100-comment pages; a full final page
 blocks), and posts only on monitor `retry`. It adopts the monitor's lowest
 authenticated match and revalidates the readback on every re-arm. A failed
 or ambiguous post is resumed with the same destination and scope, never by a
-direct comment write. The helper binds the destination repository to origin
-and the issue to the run identity.
+direct comment write. The helper binds the destination repository to the verified lane origin (and owning plan when present) and the issue to the canonical run identity or the latest validated plan's single matching current or retained lane, refusing missing, malformed, ambiguous, stale, or conflicting bindings before reservation or POST.
 After a successful reservation, the exact comment bytes persist atomically
 beside it as `<event>.body.md`. That copy is authoritative only while the
 event reservation exists; an orphan copy is replaced. On re-arm omit `--body-file` to reuse that copy, or supply the identical body. A changed

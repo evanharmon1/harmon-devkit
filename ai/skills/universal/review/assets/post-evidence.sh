@@ -48,7 +48,7 @@ try {
       ? ['pipe', 'pipe', 'pipe', 'ignore', 'ignore', 'ignore', 'ignore', 'ignore', 'ignore', 9]
       : ['pipe', 'pipe', 'pipe'] }).trim();
   const monitor = join(assetDir, '../../orchestrate/assets/dev-flow-monitor.sh');
-  const { withMutex, validateFile, writeValidated, runRepository } = await import(pathToFileURL(join(assetDir, '../../dev-flow-support/assets/run-record.mjs')).href);
+  const { withMutex, validateFile, writeValidated, resolveEvidenceDestination } = await import(pathToFileURL(join(assetDir, '../../dev-flow-support/assets/run-record.mjs')).href);
   const marker = read(o['marker-file']);
   const stages = ['kickoff', 'claim', 'explore', 'plan', 'implement', 'verify', 'challenge', 'review', 'security', 'integration'];
   if (!marker || typeof marker !== 'object' || Array.isArray(marker)
@@ -62,14 +62,20 @@ try {
   const markerLine = `<!-- dev-flow-v2-evidence: ${JSON.stringify({ run_id: marker.run_id, stage: marker.stage, round: marker.round, sequence: marker.sequence, destination: marker.destination })} -->`;
   if (!/^[^/\s]+\/[^/\s]+$/.test(o.repo) || !/^[0-9a-f]{40}$/.test(o.head)
       || !/^[1-9][0-9]*$/.test(o['actor-id']) || !Number.isSafeInteger(Number(o['actor-id']))
-      || !/^[1-9][0-9]*$/.test(o.issue)) fail('invalid repository, head, actor or issue');
-  const issueMatch = /^run-([1-9][0-9]*)-/.exec(marker.run_id);
-  if (!issueMatch || !Number.isSafeInteger(Number(issueMatch[1])) || issueMatch[1] !== o.issue) fail('issue does not match canonical run identity');
+      || !/^[1-9][0-9]*$/.test(o.issue) || !Number.isSafeInteger(Number(o.issue))) fail('invalid repository, head, actor or issue');
   const runPath = realpathSync(o.run);
   const state = sh('bash', [monitor, 'state-path', '--repo-root', o['repo-root'], '--run-id', marker.run_id]);
   if (runPath !== join(dirname(state), 'run.json')) fail('run path is not canonical for the monitor');
   validateFile('run', runPath, 'existing run record');
   let run = read(runPath);
+  const destination = resolveEvidenceDestination({
+    runDir: dirname(runPath),
+    conductorRoot: o['repo-root'],
+    runId: marker.run_id,
+    branch: o.branch,
+    repo: o.repo,
+    issue: o.issue,
+  });
   const roundName = `${marker.stage}-r${marker.round}`;
   const adjudicationPath = join(dirname(runPath), 'adjudications', `${roundName}.json`);
   if (!existsSync(adjudicationPath)) fail(`round ${roundName} has no retained adjudication`);
@@ -130,13 +136,13 @@ try {
     if (error.code === 'ENOENT') fail('gitleaks is required on PATH to scan evidence before reservation');
     fail(`gitleaks secret scan refused comment (detection or scanner failure, exit ${error.status ?? 'unknown'}); no reservation or POST`);
   }
-  const laneRoot = runRepository(dirname(runPath), o['repo-root']);
+  const laneRoot = destination.laneRoot;
   const origin = sh('git', ['-C', laneRoot, 'remote', 'get-url', 'origin']);
   const repoURL = sh('gh', ['repo', 'view', origin, '--json', 'url', '-q', '.url']);
-  if (repoURL.toLowerCase() !== `https://github.com/${o.repo}`.toLowerCase()) fail('repository does not match origin');
+  if (repoURL.toLowerCase() !== `https://github.com/${destination.repo}`.toLowerCase()) fail('repository does not match origin');
   const actor = JSON.parse(sh('gh', ['api', 'user']));
   if (actor.id !== Number(o['actor-id'])) fail('authenticated actor does not match requested actor');
-  const common = ['--active-state', o['active-state'], '--run-id', marker.run_id, '--branch', o.branch, '--generation', o.generation, '--repo-root', o['repo-root']];
+  const common = ['--active-state', o['active-state'], '--run-id', marker.run_id, '--branch', destination.branch, '--generation', o.generation, '--repo-root', o['repo-root']];
   const digest = sha(body);
   sh('bash', [monitor, 'reserve', '--state', state, '--event', event, '--action', 'comment', '--expected-head', o.head, '--writer', 'feature-owner', ...common, '--trusted-actor-id', o['actor-id'], '--evidence-role', o.role, '--evidence-finder', o.finder, '--marker', markerLine, '--payload-digest', digest,
     '--comment-lock-fd', '9']);
@@ -154,7 +160,7 @@ try {
     const bodyFile = join(scratch, 'body.md');
     const observed = join(scratch, 'observed.json');
     writeFileSync(bodyFile, body);
-    const endpoint = `repos/${o.repo}/issues/${o.issue}/comments`;
+    const endpoint = `repos/${destination.repo}/issues/${destination.issue}/comments`;
     const fetchCandidates = () => {
       // Bound the complete destination read to 1000 comments. A full tenth
       // page is indeterminate, never permission to post from a partial set.

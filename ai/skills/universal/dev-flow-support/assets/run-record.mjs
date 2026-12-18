@@ -2697,6 +2697,55 @@ function adjudicatedRounds(runDir, stage) {
     .map((match) => Number(match[1]))
 }
 
+function resolveBoundClone(binding, target, conductorRoot, execute) {
+  if (target === undefined) {
+    if (binding.repo !== undefined || binding.repo_root !== undefined) throw new Refusal('foreign clone binding has no matching planned repository')
+    return realpathSync(conductorRoot)
+  }
+  if (binding.repo !== target || typeof binding.repo_root !== 'string') throw new Refusal('foreign lane needs its provisioned repository binding')
+  if (!existsSync(binding.repo_root)) throw new Refusal(`foreign lane clone does not exist: ${binding.repo_root}`)
+  const repoRoot = realpathSync(binding.repo_root)
+  if (git(['rev-parse', '--show-toplevel'], repoRoot, execute) !== repoRoot || originRepository(repoRoot, execute) !== target) {
+    throw new Refusal('run clone origin does not match the planned lane repository')
+  }
+  refuseGrafts(repoRoot, execute)
+  return repoRoot
+}
+
+function readRegularJson(file, label) {
+  try {
+    if (!lstatSync(file).isFile()) throw new Refusal(`${label} is not a regular file: ${file}`)
+  } catch (error) {
+    if (error instanceof Refusal) throw error
+    if (error.code === 'ENOENT') throw new Refusal(`${label} not found: ${file}`)
+    throw new Refusal(`cannot inspect ${label}: ${file}`)
+  }
+  return readJson(file, label)
+}
+
+function readRegularRunOwner(root, runId) {
+  const ownerFile = join(root, 'runs', runId, 'owner-slate')
+  try {
+    if (!lstatSync(ownerFile).isFile()) {
+      throw new Refusal(`owner record ${ownerFile} is not a regular file; inspect it before writing this run`)
+    }
+  } catch (error) {
+    if (error instanceof Refusal) throw error
+    if (error.code === 'ENOENT') return null
+    throw new Refusal(`cannot inspect owner record ${ownerFile}`)
+  }
+  return readRunOwner(root, runId)
+}
+
+function parseIssueUrl(url) {
+  if (typeof url !== 'string') return null
+  const match = /^https?:\/\/[^/\s]+\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/issues\/([1-9][0-9]*)\/?$/i.exec(url)
+  if (!match) return null
+  const issue = Number(match[2])
+  if (!Number.isSafeInteger(issue)) return null
+  return { repo: repository(match[1]), issue }
+}
+
 // Run state stays in the conductor. Provisioning records the independently
 // verified clone for a foreign lane; never discover a branch by caller cwd.
 export function runRepository(runDir, conductorRoot = process.cwd(), execute) {
@@ -2723,17 +2772,165 @@ export function runRepository(runDir, conductorRoot = process.cwd(), execute) {
       }
     }
   }
-  if (target === undefined) {
-    if (binding.repo !== undefined || binding.repo_root !== undefined) throw new Refusal('foreign clone binding has no matching planned repository')
-    return realpathSync(conductorRoot)
+  return resolveBoundClone(binding, target, conductorRoot, execute)
+}
+
+// resolveEvidenceDestination — authoritative destination binding for issue
+// evidence publication and handoff (harmon-devkit#1405). Canonical
+// `run-<issue>-<name>` IDs preserve solo compatibility when no plan exists,
+// but never silently fall back when an owning validated plan conflicts.
+// Noncanonical run IDs require a real owner-slate and latest validated plan
+// with exactly one matching current or retained lane, cross-checking
+// repository, issue, branch, and run without scanning stale revisions.
+export function resolveEvidenceDestination({
+  runDir,
+  conductorRoot = process.cwd(),
+  runId,
+  branch,
+  repo,
+  issue,
+  slate,
+  execute,
+} = {}) {
+  const id = requireId('run-id', runId)
+  if (typeof runDir !== 'string' || runDir.length === 0) {
+    throw new Refusal('run directory is required to resolve evidence destination')
   }
-  if (binding.repo !== target || typeof binding.repo_root !== 'string') throw new Refusal('foreign lane needs its provisioned repository binding')
-  const repoRoot = realpathSync(binding.repo_root)
-  if (git(['rev-parse', '--show-toplevel'], repoRoot, execute) !== repoRoot || originRepository(repoRoot, execute) !== target) {
-    throw new Refusal('run clone origin does not match the planned lane repository')
+  if (typeof branch !== 'string' || branch.length === 0) {
+    throw new Refusal('branch is required to resolve evidence destination')
   }
-  refuseGrafts(repoRoot, execute)
-  return repoRoot
+  const requestedRepo = repository(repo)
+  let requestedIssue
+  if (issue !== undefined) {
+    const rawIssue = typeof issue === 'number' ? String(issue) : issue
+    if (typeof rawIssue !== 'string' || !/^[1-9][0-9]*$/.test(rawIssue) || !Number.isSafeInteger(Number(rawIssue))) {
+      throw new Refusal(`invalid destination issue ${JSON.stringify(issue)}`)
+    }
+    requestedIssue = Number(rawIssue)
+  }
+  if (slate !== undefined) requireId('slate', slate)
+
+  const { root } = stateRoot(conductorRoot, execute)
+  const expectedRunDir = join(root, 'runs', id)
+  if (!existsSync(runDir) || !existsSync(expectedRunDir) || realpathSync(runDir) !== realpathSync(expectedRunDir)) {
+    throw new Refusal(`run directory is not canonical for run ${id}: ${runDir}`)
+  }
+
+  const runPath = join(runDir, 'run.json')
+  const record = readRegularJson(runPath, 'run record')
+  if (record.run_id !== id) {
+    throw new Refusal(`run record ${runPath} records run_id ${JSON.stringify(record.run_id)}, not ${id}`)
+  }
+
+  const bindingFile = join(runDir, 'branch.json')
+  const binding = readRegularJson(bindingFile, 'run branch binding')
+  if (binding?.version !== 1 || binding.run_id !== id || typeof binding.branch !== 'string' || binding.branch.length === 0) {
+    throw new Refusal(`run branch binding is malformed for ${id}: ${bindingFile}`)
+  }
+  if (binding.branch !== branch) {
+    throw new Refusal(`branch ${branch} does not match run branch binding ${binding.branch}`)
+  }
+
+  const canonicalMatch = /^run-([1-9][0-9]*)-/.exec(id)
+  if (canonicalMatch && !Number.isSafeInteger(Number(canonicalMatch[1]))) {
+    throw new Refusal(`canonical run identity ${id} carries an out-of-range issue number`)
+  }
+  const canonicalIssue = canonicalMatch ? Number(canonicalMatch[1]) : null
+  if (canonicalIssue !== null && requestedIssue !== undefined && requestedIssue !== canonicalIssue) {
+    throw new Refusal(`issue does not match canonical run identity (${id} expects issue ${canonicalIssue}, got ${requestedIssue})`)
+  }
+
+  const owner = readRegularRunOwner(root, id)
+  if (slate !== undefined && owner !== null && owner !== slate) {
+    throw new Refusal(`run ${id} is owned by slate ${owner}, not ${slate}`)
+  }
+
+  const plan = owner === null ? null : currentPlan(root, owner, execute)
+  let matchedLane = null
+  if (plan !== null) {
+    const allLanes = [
+      ...plan.lanes,
+      ...(plan.retained_lanes ?? []).map((entry) => entry?.lane),
+    ]
+    const matches = allLanes.filter((entry) => entry?.run_id === id)
+    if (matches.length > 1) {
+      throw new Refusal(`run ${id} matches multiple lanes in latest validated plan for slate ${owner}`)
+    }
+    if (matches.length === 1) matchedLane = matches[0]
+  }
+
+  if (canonicalIssue === null) {
+    if (owner === null) {
+      throw new Refusal(`noncanonical run ${id} has no owner-slate record; cannot resolve evidence destination`)
+    }
+    if (plan === null) {
+      throw new Refusal(`noncanonical run ${id} has no validated plan for owning slate ${owner}`)
+    }
+    if (matchedLane === null) {
+      throw new Refusal(`noncanonical run ${id} has no matching current or retained lane in latest validated plan for slate ${owner}`)
+    }
+  }
+
+  if (matchedLane !== null) {
+    if (!Number.isSafeInteger(matchedLane.issue) || matchedLane.issue < 1) {
+      throw new Refusal(`planned lane for run ${id} has invalid issue ${JSON.stringify(matchedLane.issue)}`)
+    }
+    if (typeof matchedLane.branch !== 'string' || matchedLane.branch !== binding.branch) {
+      throw new Refusal(`planned lane branch ${JSON.stringify(matchedLane.branch)} conflicts with run branch binding ${JSON.stringify(binding.branch)}`)
+    }
+    if (canonicalIssue !== null && matchedLane.issue !== canonicalIssue) {
+      throw new Refusal(`canonical run identity ${id} (issue ${canonicalIssue}) conflicts with planned lane issue ${matchedLane.issue}`)
+    }
+    if (requestedIssue !== undefined && matchedLane.issue !== requestedIssue) {
+      throw new Refusal(`issue does not match planned lane binding (${id} expects issue ${matchedLane.issue}, got ${requestedIssue})`)
+    }
+
+    const plannedRepo = itemRepository(plan, matchedLane)
+    const conductorPlanRepo = plan.repo === undefined ? undefined : repository(plan.repo)
+    const foreignTarget = plannedRepo !== undefined && plannedRepo !== conductorPlanRepo ? plannedRepo : undefined
+    const laneRoot = resolveBoundClone(binding, foreignTarget, conductorRoot, execute)
+    const originRepo = originRepository(laneRoot, execute)
+    if (plannedRepo !== undefined && plannedRepo !== originRepo) {
+      throw new Refusal(`repository does not match planned lane repository (${plannedRepo} vs origin ${originRepo})`)
+    }
+    const boundRepo = plannedRepo ?? originRepo
+    if (requestedRepo !== boundRepo) {
+      throw new Refusal(`repository does not match bound run repository (${boundRepo}, got ${requestedRepo})`)
+    }
+
+    const issueMatches = plan.issues.filter((entry) => entry.number === matchedLane.issue && itemRepository(plan, entry) === plannedRepo)
+    if (issueMatches.length !== 1) {
+      throw new Refusal(`planned lane for run ${id} has no unique matching issue entry in latest validated plan`)
+    }
+    const parsedUrl = parseIssueUrl(issueMatches[0].url)
+    if (parsedUrl !== null && (parsedUrl.repo !== boundRepo || parsedUrl.issue !== matchedLane.issue)) {
+      throw new Refusal(`planned issue URL ${issueMatches[0].url} conflicts with bound destination ${boundRepo}#${matchedLane.issue}`)
+    }
+
+    return {
+      repo: boundRepo,
+      issue: matchedLane.issue,
+      branch: binding.branch,
+      laneRoot,
+      owner,
+      source: canonicalIssue !== null ? 'canonical+plan' : 'plan',
+    }
+  }
+
+  // Canonical run without a current/retained lane in a validated plan (solo or legacy fixture).
+  const laneRoot = runRepository(runDir, conductorRoot, execute)
+  const boundRepo = originRepository(laneRoot, execute)
+  if (requestedRepo !== boundRepo) {
+    throw new Refusal(`repository does not match bound run repository (${boundRepo}, got ${requestedRepo})`)
+  }
+  return {
+    repo: boundRepo,
+    issue: canonicalIssue,
+    branch: binding.branch,
+    laneRoot,
+    owner,
+    source: 'canonical',
+  }
 }
 
 // Shared refs resolve the lane head even when the lane worktree is elsewhere.
