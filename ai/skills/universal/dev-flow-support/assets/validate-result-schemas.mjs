@@ -1046,6 +1046,9 @@ function checkIntegratorSettledAtAgreement(envelope, errors) {
 // status vs payload verdict), so this is the envelope-level receipt check,
 // like checkImplementerStatus.
 function checkIntegratorBlockedStatus(envelope, errors) {
+  if (envelope.payload.checks_evidence === 'actions-only' && envelope.status !== 'blocked') {
+    errors.push('$result.payload.checks_evidence: Actions-only evidence requires envelope status blocked')
+  }
   if (Object.hasOwn(envelope.payload, 'blocker') && envelope.status !== 'blocked') {
     errors.push('$result.payload.blocker: requires envelope status blocked')
   }
@@ -1271,7 +1274,9 @@ function checkCodexCycleExitCodeVerdict(payload, errors) {
     // wait for. A clean cycle whose final snapshot did not bind (the review
     // activity moved, or a snapshot read failed) must not be reported clean,
     // and exit 0 would otherwise leave it no verdict at all.
-    if (cycle.exitCode === 0 && payload.verdict === 'pending' && payload.collection?.complete === false) continue
+    // #1502: the review can finish while external checks remain unreadable.
+    if (cycle.exitCode === 0 && payload.verdict === 'pending' &&
+        (payload.collection?.complete === false || payload.checks_evidence === 'actions-only')) continue
     errors.push(
       `$result.payload.verdict: must not be ${JSON.stringify(payload.verdict)} when ${cycle.label}.exit_code is ${cycle.exitCode}`
     )

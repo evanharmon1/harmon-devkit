@@ -21,6 +21,7 @@
 #       --record DIR --integration-cap N
 #       [--integrator-result FILE] [--codex-recheck STATE_FILE] [--allow-edited-root ID]...
 #   readiness-gate.sh checks --repo OWNER/REPO --pr N --head SHA
+#   readiness-gate.sh review-checks --repo OWNER/REPO --pr N --head SHA
 #   readiness-gate.sh fingerprint --repo OWNER/REPO --pr N
 #   readiness-gate.sh behind --repo OWNER/REPO --pr N
 #
@@ -181,13 +182,16 @@ Usage:
       [--integrator-result FILE] [--codex-recheck STATE_FILE] [--codex-repo-dir DIR]
       [--allow-edited-root ID]...
   readiness-gate.sh checks --repo OWNER/REPO --pr N --head SHA
+  readiness-gate.sh review-checks --repo OWNER/REPO --pr N --head SHA
   readiness-gate.sh fingerprint --repo OWNER/REPO --pr N
   readiness-gate.sh behind --repo OWNER/REPO --pr N
 
 The checks command never authorizes promotion. It classifies
 one draft head for review scheduling and evidence collection. Empty
 required_contexts means every check gates. Pending jobs need another poll
-before a settled receipt, including advisory jobs.
+before a settled receipt, including advisory jobs. review-checks also
+allows a review-only result on Checks permission denial after Actions settle.
+That result has no readiness fingerprint and cannot authorize promotion.
 
 check evaluates every step-6 readiness condition for the adjudicated head;
 promoted is the same evaluation with the draft requirement inverted (the PR
@@ -319,6 +323,11 @@ fi
 . "$script_dir/asset-freshness.sh"
 
 command_name="${1:-}"
+review_only=false
+if [ "$command_name" = review-checks ]; then
+    review_only=true
+    command_name=checks
+fi
 [ -n "$command_name" ] || usage
 shift
 
@@ -1102,6 +1111,41 @@ known_no_check_rules='["deletion","non_fast_forward","creation","update",
     "commit_message_pattern","commit_author_email_pattern",
     "committer_email_pattern","branch_name_pattern","tag_name_pattern"]'
 checks_summary='{"optional_failing":[]}'
+# Only the review scheduler calls this path. Workflow names cannot establish
+# job coverage: an edited PR can pass a metadata guard before the build starts.
+review_runs=
+review_actions() {
+    local required=$1 rc=0 id jobs names seen='[]'
+    review_runs="$("$support_dir/settle-wait.sh" checks --repo "$repo" --pr "$pr" --head "$head" \
+        --timeout-seconds 1800 --interval-seconds 30 --format checks-json)" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        printf '%s\n' "$review_runs" >&2
+        indeterminate actions-unsettled "Actions settlement exited $rc"
+    fi
+    jq -se 'length == 1 and (.[0] | type == "array" and any(.bucket == "pass") and
+      all(.[]; (.bucket == "pass" or .bucket == "skipping") and
+        (.run_id | type == "string" and test("^[1-9][0-9]*$"))))' <<<"$review_runs" >/dev/null ||
+        indeterminate actions-unsettled "no passing Actions evidence"
+    if [ "$required" != '[]' ]; then
+        # A matching Actions job cannot satisfy a same-named external app check.
+        jq -e 'all(.[]; .app == null or .app == -1 or .app == 15368)' <<<"$required" >/dev/null ||
+            indeterminate checks-indeterminate "a required check is pinned to another app"
+        while IFS= read -r id; do
+            jobs="$(run_gh api --paginate --slurp "repos/$repo/actions/runs/$id/jobs?filter=latest&per_page=100")" ||
+                indeterminate fetch-failed "cannot read Actions jobs for $id"
+            names="$(jq -ce --arg id "$id" --arg head "$head" '
+              [ .[] | .jobs | if type == "array" then .[] else error("invalid jobs") end
+                | if (.run_id|tostring) != $id or .head_sha != $head then error("wrong job") else . end
+                | select(.status == "completed" and (.conclusion | IN("success","skipped","neutral"))) | .name ]' \
+                <<<"$jobs")" || indeterminate malformed-data "invalid Actions jobs for $id"
+            seen="$(jq -cs 'add | unique' <<<"$seen
+$names")"
+        done < <(jq -r '.[].run_id' <<<"$review_runs")
+        jq -e --argjson required "$required" '([$required[].context] - .) == []' <<<"$seen" >/dev/null ||
+            indeterminate checks-missing "Actions jobs do not cover every known required context"
+    fi
+}
+
 evaluate_checks() {
     local rules_pages required_checks explicit_required_rule classic_checks classic_payload
     local encoded_rule_base rules_known
@@ -1153,12 +1197,24 @@ evaluate_checks() {
     if [ "$classic_checks" != null ] && [ "$required_checks" != '[]' ] && [ "$rules_known" = true ]; then
         explicit_required_rule=true
     fi
-    check_runs_pages="$(run_checks_gh api --paginate --slurp \
-        "repos/$repo/commits/$head/check-runs?per_page=100&filter=latest")" ||
-        {
-            [ "$?" -ne 125 ] || [ -z "${READINESS_APP_TOKEN_HELPER:-}" ] || indeterminate fetch-failed "$check_runs_pages"
-            indeterminate fetch-failed "cannot fetch check runs for the head"
-        }
+    local error_file diagnostic= read_rc=0 endpoint="repos/$repo/commits/$head/check-runs?per_page=100&filter=latest"
+    if [ "$review_only" = true ]; then
+        error_file="$(mktemp "${TMPDIR:-/tmp}/check-runs.XXXXXX")" ||
+            indeterminate fetch-failed "cannot capture check-run diagnostics"
+        check_runs_pages="$(run_checks_gh api --paginate --slurp "$endpoint" 2>"$error_file")" || read_rc=$?
+        diagnostic="$(cat "$error_file")"
+        rm -f "$error_file"
+    else
+        check_runs_pages="$(run_checks_gh api --paginate --slurp "$endpoint")" || read_rc=$?
+    fi
+    if [ "$read_rc" -ne 0 ]; then
+        [ "$read_rc" -ne 125 ] || [ -z "${READINESS_APP_TOKEN_HELPER:-}" ] || indeterminate fetch-failed "$check_runs_pages"
+        if [ "$review_only" = true ] && [[ "$diagnostic" = *"Resource not accessible by"* || "$diagnostic" = *"HTTP 403"* ]]; then
+            review_actions "$required_checks"
+            return
+        fi
+        indeterminate fetch-failed "cannot fetch check runs for the head"
+    fi
     check_runs="$(jq -ce \
         '[.[] | if (.check_runs | type) == "array" then .check_runs[]
                 else error("page carries no check_runs") end]' \
@@ -1450,6 +1506,10 @@ if [ "$command_name" = checks ]; then
         def identity: {state,isDraft,headRefOid,headRefName,baseRefName};
         identity == ($before[0] | identity)' <<<"$after" >/dev/null ||
         indeterminate head-moved "PR identity changed during check classification"
+    if [ "$review_only" = true ] && [ -n "$review_runs" ]; then
+        jq -c --arg head "$head" '{status:"review-only",condition:"actions-settled",head:$head,checks:.}' <<<"$review_runs"
+        exit 0
+    fi
     emit pass checks-passed "required checks passed"
     exit 0
 fi
