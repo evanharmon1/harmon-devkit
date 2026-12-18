@@ -342,7 +342,7 @@ cat >"${wrapper_bin}/gh" <<'STUB'
 #!/usr/bin/env bash
 printf '%s\n' "$@" >"$GH_API_READ_LOG"
 STUB
-chmod +x "${wrapper_bin}/gh"
+chmod 0755 "${wrapper_bin}/gh"
 wrapper_log="${work_dir}/wrapper.args"
 run_wrapper() {
     local wrapper="$1"
@@ -469,6 +469,12 @@ echo "==> 4. harness coverage, and refusal outside and under the agent marker"
 
 AGENT_AUTONOMY_CONFIG_DIR="${repo_root}/${agent_config_dir}" bash "$agent_autonomy" coverage >/dev/null || fail "agent-autonomy.sh coverage failed (run it for the details)"
 
+# file_mode <path> — permission bits as 4-digit octal (e.g. 0755, 0644),
+# portable across GNU and BSD stat.
+file_mode() {
+    python3 -S -c 'import os, sys; print("%04o" % (os.stat(sys.argv[1]).st_mode & 0o777))' "$1"
+}
+
 # The dispatcher needs only these tools; a curated PATH keeps the real
 # harness binaries this environment may have installed out of the fixture.
 # curated_bin <dir> <tool>... — link each tool this machine has into <dir>.
@@ -490,7 +496,7 @@ fake_bin="${work_dir}/fake-bin"
 mkdir -p "$fake_bin"
 for exe in claude codex opencode agy; do
     printf '#!/bin/sh\nexit 0\n' >"${fake_bin}/${exe}"
-    chmod +x "${fake_bin}/${exe}"
+    chmod 0755 "${fake_bin}/${exe}"
 done
 fake_etc="${work_dir}/etc"
 mkdir -p "${fake_etc}/claude-code" "${fake_etc}/codex"
@@ -520,16 +526,20 @@ fi
 FOREMAN_DEVCONTAINER=agent run_autonomy apply >/dev/null || fail "agent-autonomy.sh apply failed under the agent marker"
 cmp -s "$agent_settings" "${fake_etc}/claude-code/managed-settings.json" || fail "apply did not install the agent Claude settings"
 cmp -s "$agent_codex" "${fake_etc}/codex/managed_config.toml" || fail "apply did not install the agent Codex config"
-cmp -s "$shipped_wrapper" "${fake_etc}/gh-api-read" && [ -x "${fake_etc}/gh-api-read" ] || fail "apply did not install the executable GET wrapper"
-[ ! -x "${fake_bin}/opencode" ] || fail "apply did not refuse opencode (no agent-capable configuration)"
-[ ! -x "${fake_bin}/agy" ] || fail "apply did not refuse agy (no agent-capable configuration)"
+cmp -s "$shipped_wrapper" "${fake_etc}/gh-api-read" && [ -x "${fake_etc}/gh-api-read" ] && [ "$(file_mode "${fake_etc}/gh-api-read")" = 0755 ] || fail "apply did not install the executable GET wrapper"
+[ ! -x "${fake_bin}/opencode" ] && [ "$(file_mode "${fake_bin}/opencode")" = 0644 ] || fail "apply did not refuse opencode (no agent-capable configuration)"
+[ ! -x "${fake_bin}/agy" ] && [ "$(file_mode "${fake_bin}/agy")" = 0644 ] || fail "apply did not refuse agy (no agent-capable configuration)"
 [ -x "${fake_bin}/claude" ] && [ -x "${fake_bin}/codex" ] || fail "apply refused an agent-capable harness"
 FOREMAN_DEVCONTAINER=agent run_autonomy verify >/dev/null || fail "verify failed right after apply"
-chmod -x "${fake_etc}/gh-api-read"
+chmod 0644 "${fake_etc}/gh-api-read"
+[ "$(file_mode "${fake_etc}/gh-api-read")" = 0644 ] || fail "fixture did not set GET wrapper mode to 0644 (got $(file_mode "${fake_etc}/gh-api-read"))"
 if FOREMAN_DEVCONTAINER=agent run_autonomy verify >/dev/null 2>&1; then
     fail "verify passed with a non-executable GET wrapper"
 fi
 FOREMAN_DEVCONTAINER=agent run_autonomy apply >/dev/null || fail "apply did not repair GET wrapper mode"
+[ -x "${fake_etc}/gh-api-read" ] && [ "$(file_mode "${fake_etc}/gh-api-read")" = 0755 ] ||
+    fail "apply did not restore GET wrapper mode to 0755 (got $(file_mode "${fake_etc}/gh-api-read"))"
+FOREMAN_DEVCONTAINER=agent run_autonomy verify >/dev/null || fail "verify failed after apply repaired GET wrapper mode"
 printf "# drift\n" >>"${fake_etc}/gh-api-read"
 if FOREMAN_DEVCONTAINER=agent run_autonomy verify >/dev/null 2>&1; then
     fail "verify passed with a drifted GET wrapper"
@@ -541,27 +551,30 @@ FOREMAN_DEVCONTAINER=agent run_autonomy apply >/dev/null || fail "apply did not 
 # seam briefly was — must change nothing, because a devcontainer.json
 # containerEnv entry could set it for the agent devcontainer's own lifecycle.
 # No devcontainer lifecycle entry may pass the flag.
-chmod +x "${fake_bin}/opencode"
+chmod 0755 "${fake_bin}/opencode"
+[ "$(file_mode "${fake_bin}/opencode")" = 0755 ] || fail "fixture did not set opencode mode to 0755 (got $(file_mode "${fake_bin}/opencode"))"
 AGENT_AUTONOMY_SKIP_HARNESS_REFUSAL=1 FOREMAN_DEVCONTAINER=agent run_autonomy apply >/dev/null ||
     fail "apply failed with AGENT_AUTONOMY_SKIP_HARNESS_REFUSAL=1 in the environment"
-[ ! -x "${fake_bin}/opencode" ] ||
+[ ! -x "${fake_bin}/opencode" ] && [ "$(file_mode "${fake_bin}/opencode")" = 0644 ] ||
     fail "apply skipped harness refusal because of an environment variable — only --platform-vm may skip it"
-chmod +x "${fake_bin}/opencode"
+chmod 0755 "${fake_bin}/opencode"
 if AGENT_AUTONOMY_SKIP_HARNESS_REFUSAL=1 FOREMAN_DEVCONTAINER=agent run_autonomy verify >/dev/null 2>&1; then
     fail "verify skipped the refused-harness check because of an environment variable — only --platform-vm may skip it"
 fi
-chmod -x "${fake_bin}/opencode"
+chmod 0644 "${fake_bin}/opencode"
+[ "$(file_mode "${fake_bin}/opencode")" = 0644 ] || fail "fixture did not set opencode mode to 0644 (got $(file_mode "${fake_bin}/opencode"))"
 
 # The positive half belongs in the shipped test too: a broken argument parser
 # must fail here, not only in harmon-init's root-only bootstrap suite.
 chmod 0755 "${fake_bin}/opencode"
 FOREMAN_DEVCONTAINER=agent run_autonomy apply --platform-vm >/dev/null ||
     fail "apply --platform-vm failed"
-[ "$(python3 -c 'import os, sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' "${fake_bin}/opencode")" = 0o755 ] ||
+[ "$(file_mode "${fake_bin}/opencode")" = 0755 ] ||
     fail "apply --platform-vm changed the refused harness mode"
 FOREMAN_DEVCONTAINER=agent run_autonomy verify --platform-vm >/dev/null ||
     fail "verify --platform-vm rejected an executable refused harness"
-chmod -x "${fake_bin}/opencode"
+chmod 0644 "${fake_bin}/opencode"
+[ "$(file_mode "${fake_bin}/opencode")" = 0644 ] || fail "fixture did not set opencode mode to 0644 after --platform-vm check (got $(file_mode "${fake_bin}/opencode"))"
 
 # Include devcontainer.json and future lifecycle files, not just today's two
 # scripts. The installer itself defines the flag; callers must never pass it.
@@ -585,11 +598,13 @@ done < <(find .devcontainer/agent -type f -print0)
 [ "$lifecycle_post_start_seen" = true ] || fail "lifecycle-file check did not include .devcontainer/agent/post-start.sh"
 printf 'agent lifecycle files checked: %s\n' "$lifecycle_count"
 
-chmod +x "${fake_bin}/opencode"
+chmod 0755 "${fake_bin}/opencode"
+[ "$(file_mode "${fake_bin}/opencode")" = 0755 ] || fail "fixture did not set opencode mode to 0755 (got $(file_mode "${fake_bin}/opencode"))"
 if FOREMAN_DEVCONTAINER=agent run_autonomy verify >/dev/null 2>&1; then
     fail "verify passed with a refused harness (opencode) executable again"
 fi
-chmod -x "${fake_bin}/opencode"
+chmod 0644 "${fake_bin}/opencode"
+[ "$(file_mode "${fake_bin}/opencode")" = 0644 ] || fail "fixture did not set opencode mode to 0644 (got $(file_mode "${fake_bin}/opencode"))"
 echo '{"permissions":{"defaultMode":"bypassPermissions"}}' >"${fake_etc}/claude-code/managed-settings.json"
 if FOREMAN_DEVCONTAINER=agent run_autonomy verify >/dev/null 2>&1; then
     fail "verify passed with drifted Claude managed settings"
@@ -605,16 +620,18 @@ shasum_bin="${work_dir}/shasum-bin"
 curated_bin "$shasum_bin" $autonomy_tools shasum
 if [ ! -e "${shasum_bin}/shasum" ]; then
     printf '#!/bin/sh\n[ "$1" = -a ] && [ "$2" = 256 ] || exit 2\nshift 2\nexec %s "$@"\n' "$(command -v sha256sum)" >"${shasum_bin}/shasum"
-    chmod +x "${shasum_bin}/shasum"
+    chmod 0755 "${shasum_bin}/shasum"
 fi
 nodigest_bin="${work_dir}/nodigest-bin"
 # shellcheck disable=SC2086 # the tool list is split on purpose
 curated_bin "$nodigest_bin" $autonomy_tools
-chmod +x "${fake_bin}/opencode" "${fake_bin}/agy"
+chmod 0755 "${fake_bin}/opencode" "${fake_bin}/agy"
 rm -f "${fake_etc}/codex/managed_config.toml"
 echo '{}' >"${fake_etc}/claude-code/managed-settings.json"
 autonomy_path="${fake_bin}:${shasum_bin}"
 FOREMAN_DEVCONTAINER=agent run_autonomy apply >/dev/null || fail "apply failed with shasum but no sha256sum on PATH"
+[ "$(file_mode "${fake_bin}/opencode")" = 0644 ] && [ "$(file_mode "${fake_bin}/agy")" = 0644 ] ||
+    fail "apply with shasum did not set refused harnesses to 0644"
 cmp -s "$agent_settings" "${fake_etc}/claude-code/managed-settings.json" ||
     fail "apply with shasum but no sha256sum did not install the agent Claude settings over a drifted file"
 cmp -s "$agent_codex" "${fake_etc}/codex/managed_config.toml" ||
@@ -639,11 +656,11 @@ autonomy_path="${fake_bin}:${safe_bin}"
 link_bin="${work_dir}/link-bin"
 mkdir -p "$link_bin" "${work_dir}/opt/copilot"
 printf '#!/bin/sh\nexit 0\n' >"${work_dir}/opt/copilot/copilot-real"
-chmod +x "${work_dir}/opt/copilot/copilot-real"
+chmod 0755 "${work_dir}/opt/copilot/copilot-real"
 ln -s ../opt/copilot/copilot-real "${link_bin}/copilot"
 autonomy_path="${link_bin}:${fake_bin}:${safe_bin}"
 FOREMAN_DEVCONTAINER=agent run_autonomy apply >/dev/null || fail "apply failed over a symlinked refused harness"
-[ ! -x "${work_dir}/opt/copilot/copilot-real" ] || fail "apply did not refuse the target of a symlinked refused harness (copilot)"
+[ ! -x "${work_dir}/opt/copilot/copilot-real" ] && [ "$(file_mode "${work_dir}/opt/copilot/copilot-real")" = 0644 ] || fail "apply did not refuse the target of a symlinked refused harness (copilot)"
 FOREMAN_DEVCONTAINER=agent run_autonomy verify >/dev/null || fail "verify failed after refusing a symlinked harness"
 autonomy_path="${fake_bin}:${safe_bin}"
 
@@ -818,7 +835,7 @@ done
 
 stub_resolver="${work_dir}/resolve"
 printf '#!/bin/sh\ncase "$1" in\n good.example) echo 192.0.2.10; echo 192.0.2.11 ;;\n *) exit 0 ;;\nesac\n' >"$stub_resolver"
-chmod +x "$stub_resolver"
+chmod 0755 "$stub_resolver"
 printf '{"git":["140.82.112.0/20","2a0a:a440::/29"],"web":["140.82.112.0/20"],"api":[],"packages":["185.199.108.0/22"]}\n' >"${work_dir}/meta.json"
 printf '@github-meta\ngood.example # trailing comment\ndead.example\n198.51.100.0/24\n' >"${work_dir}/list.txt"
 plan="$(EGRESS_ALLOWLIST_SHARED="${work_dir}/list.txt" EGRESS_ALLOWLIST_LOCAL=/nonexistent \
@@ -926,8 +943,8 @@ case "\$*" in
 esac
 exit 0
 EOF
-cp "${ipt_bin}/iptables" "${ipt_bin}/ip6tables"
-chmod +x "${ipt_bin}/id" "${ipt_bin}/iptables" "${ipt_bin}/ip6tables"
+cp -p "${ipt_bin}/iptables" "${ipt_bin}/ip6tables"
+chmod 0755 "${ipt_bin}/id" "${ipt_bin}/iptables" "${ipt_bin}/ip6tables"
 printf 'nameserver 192.0.2.53\n' >"${work_dir}/resolv.conf"
 # run_apply <list> [meta-file] — apply against the stubs; the exit status is
 # apply's, the recorded calls land in $ipt_log, stderr in $apply_err.
@@ -1006,11 +1023,11 @@ mkdir -p "$noipt_bin" "$noipt_sbin"
 for tool in dirname basename; do
     ln -s "$(command -v "$tool")" "${noipt_bin}/${tool}"
 done
-cp "${ipt_bin}/id" "${noipt_bin}/id"
+cp -p "${ipt_bin}/id" "${noipt_bin}/id"
 printf '#!/bin/sh
 exit 100
 ' >"${noipt_bin}/apt-get"
-chmod +x "${noipt_bin}/apt-get"
+chmod 0755 "${noipt_bin}/apt-get"
 : >"$ipt_log"
 if PATH="${noipt_bin}:${noipt_sbin}" EGRESS_ALLOWLIST_SHARED="${work_dir}/list.txt" EGRESS_ALLOWLIST_LOCAL=/nonexistent \
     "$BASH" "$egress" apply >/dev/null 2>"$apply_err"; then
@@ -1023,7 +1040,7 @@ grep -Fq 'CRITICAL: could not close egress' "$apply_err" ||
 cat >"${noipt_bin}/apt-get" <<EOF
 #!/bin/sh
 # Installs iptables, then fails (a later package step, a signal).
-cp "${ipt_bin}/iptables" "${ipt_bin}/ip6tables" "${noipt_sbin}/"
+cp -p "${ipt_bin}/iptables" "${ipt_bin}/ip6tables" "${noipt_sbin}/"
 exit 100
 EOF
 ln -s "$(command -v cp)" "${noipt_bin}/cp"
@@ -1085,9 +1102,9 @@ case "\$op" in
 esac
 exit 0
 EOF
-cp "${state_bin}/iptables" "${state_bin}/ip6tables"
-cp "${ipt_bin}/id" "${state_bin}/id"
-chmod +x "${state_bin}/iptables" "${state_bin}/ip6tables" "${state_bin}/id"
+cp -p "${state_bin}/iptables" "${state_bin}/ip6tables"
+cp -p "${ipt_bin}/id" "${state_bin}/id"
+chmod 0755 "${state_bin}/iptables" "${state_bin}/ip6tables" "${state_bin}/id"
 v6_global="${work_dir}/if_inet6.global"
 v6_none="${work_dir}/if_inet6.none"
 printf '20010db8000000000000000000000001 02 40 00 00 eth0\n' >"$v6_global"
@@ -1247,7 +1264,7 @@ printf '#!/bin/sh
 [ "$1" = -n ] && shift
 exec "$@"
 ' >"${start_bin}/sudo"
-chmod +x "${start_bin}/sudo"
+chmod 0755 "${start_bin}/sudo"
 sed -e "s|/usr/local/share/harmon-egress|${work_dir}/no-snapshot|g" \
     -e "s|/tmp/devcontainer-post-start.log|${work_dir}/post-start.log|g" \
     .devcontainer/agent/post-start.sh >"${work_dir}/post-start.sh"
