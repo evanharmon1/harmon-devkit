@@ -1888,6 +1888,7 @@ guarded_update_discover() {
     # integrate/assets/trusted-registry.sh — registry validation
     # integrate/assets/update-branch.sh — branch catch-up
     # orchestrate/assets/consumer-pin-audit.sh — consumer pin audit
+    # orchestrate/assets/dispatch-preflight.mjs — dispatch preflight prerequisite (not part of the classifier/marker source identity probe)
     # orchestrate/assets/settle-wait.sh — orchestrator settlement polling
     # track-work/assets/file-review-finding.sh — finding tracking
     # track-work/assets/lifecycle-labels.sh — lifecycle label transitions
