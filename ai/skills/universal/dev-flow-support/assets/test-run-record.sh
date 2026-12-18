@@ -1486,6 +1486,8 @@ case "$*" in
     fi ;;
   *'pr view 493 --repo example/repo --json baseRefOid --jq .baseRefOid'*)
     printf '%s\n' "${CAPTURE_BASE:?}" ;;
+  *'pr view 493 --repo example/repo --json state,isDraft,headRefOid,headRefName'*)
+    printf '{"state":"%s","isDraft":%s,"headRefOid":"%s","headRefName":"%s"}\n' "${CAPTURE_PR_STATE:-OPEN}" "${CAPTURE_DRAFT:-true}" "${CAPTURE_HEAD:?}" "${CAPTURE_BRANCH:-fixture-run-integrator}" ;;
   *'pr view 493 --repo example/repo --json state,isDraft,headRefOid'*)
     printf '{"state":"%s","isDraft":%s,"headRefOid":"%s"}\n' "${CAPTURE_PR_STATE:-OPEN}" "${CAPTURE_DRAFT:-true}" "${CAPTURE_HEAD:?}" ;;
   *'pr view 493 --repo example/repo --json headRefOid,state'*)
@@ -2518,6 +2520,318 @@ for spent_case in 1:clean 2:clean 1:findings; do
     rm -f "$rem_dir/passes/integration-r1-integrator.json" "$rem_dir/adjudications/integration-r1.json"
     pass "settled attempt $spent_case retains spend and reaches replacement receipt and normal exit"
 done
+# harmon-devkit#1928: sanctioned owner recovery (`settle-retained-review`) for a
+# live, unhanded-off integration run whose single-attempt clean, terminal Codex
+# review was retained (reserve + terminal attach) before the PR head moved
+# without an admitted receipt. Accounts for that exact cycle as spent history
+# only; never backfills a pass/receipt, never resets spend, never grants carry
+# or exemption, and requires a current live plan lane + valid active pointer.
+rtr_plan_file="$state/slates/s-remediation/plan.json"
+cp "$rtr_plan_file" "$tmp/rtr-orig-plan.json"
+rtr_pointer="$("$monitor" active-path --branch "$integration_branch" --repo-root "$repo")"
+rtr_pointer_existed=0
+if [ -f "$rtr_pointer" ]; then
+    rtr_pointer_existed=1
+    cp "$rtr_pointer" "$tmp/rtr-orig-pointer.json"
+fi
+rtr_write_plan() {
+    local mode="$1"
+    PLAN_FILE="$rtr_plan_file" PLAN_WRITER="$writer" PLAN_BRANCH="$integration_branch" PLAN_MODE="$mode" \
+        node --input-type=module -e '
+          import { writeFileSync } from "node:fs"
+          const { chainDigest } = await import(process.env.PLAN_WRITER)
+          const policy = {
+            rigor: "deep", rigor_source: "default",
+            caps: { challenge: 1, review: 1, integration: 5, remediation: 5, min_rounds: 1, wall_clock_min: 60 },
+            breadth: { max_agent_runs: 20, max_parallel_agents: 1 },
+            strategy: "plan", strategy_source: "default",
+            role_tiers: { orchestrator: "apex", implementer: "frontier", challenger: "apex", reviewer: "frontier", integrator: "economy" },
+            operator_pins: [],
+          }
+          const mkPlan = (runId, branch) => ({
+            base_sha: "a".repeat(40), policy,
+            dispatcher: { kind: "interactive", parallel_cap: 1, foreman_max_parallel: null },
+            issues: [{ number: 181043, title: "Issue 181043", url: "https://example.test/issues/181043",
+              verdict: "valid", candidate_files: ["f/181043.txt"], blocked_by: [] }],
+            overlaps: [],
+            waves: [{ number: 1, issues: [181043] }],
+            lanes: [{ lane: "l181043", issue: 181043, wave: 1, branch, run_id: runId,
+              fence: [{ path: "f/181043.txt" }], expansions: [] }],
+          })
+          const r0 = { seq: 0, at: "2026-01-01T00:00:00Z", reason: "fixture current plan",
+            plan: mkPlan("run-remediation", process.env.PLAN_BRANCH) }
+          const rev0 = { ...r0, prev_digest: "genesis", digest: chainDigest(r0, "genesis") }
+          const revisions = [rev0]
+          if (process.env.PLAN_MODE === "historical-lane") {
+            const r1 = { seq: 1, at: "2026-01-01T00:01:00Z", reason: "superseded lane",
+              plan: mkPlan("run-remediation-v2", process.env.PLAN_BRANCH) }
+            revisions.push({ ...r1, prev_digest: rev0.digest, digest: chainDigest(r1, rev0.digest) })
+          }
+          writeFileSync(process.env.PLAN_FILE, `${JSON.stringify({ schema: 1, slate_id: "s-remediation", revisions }, null, 2)}\n`)
+        '
+}
+rtr_write_plan current
+mkdir -p "$(dirname "$rtr_pointer")"
+jq -n --arg run run-remediation --arg branch "$integration_branch" --arg reg "$(git -C "$repo" rev-parse HEAD)" \
+    '{version: 1, run_id: $run, branch: $branch, generation: 1, registry_revision: $reg}' >"$rtr_pointer"
+cp "$rtr_pointer" "$tmp/rtr-valid-pointer.json"
+cp "$tmp/rem-reserved.json" "$rem_dir/run.json"
+cp "$tmp/rem-reserve-state.json" "$rem_state"
+rm -f "${rem_state%.json}.spend.json"
+git -C "$repo" update-ref "refs/heads/$integration_branch" "$spent_new_head" "$spent_old_head"
+integration_head="$spent_new_head"
+expect_refused "settle-retained-review refuses reserve-only frontier" "unattached reservation" \
+    rem_write settle-retained-review --reason 'reserve only' --at 2026-10-01T00:24:00Z
+git -C "$repo" update-ref "refs/heads/$integration_branch" "$spent_old_head" "$spent_new_head"
+integration_head="$spent_old_head"
+# Nonterminal attach frontier must be refused.
+jq '.phase="attached" | .trigger_comment_id="200"' "$rem_state" >"$rem_state.next"
+mv "$rem_state.next" "$rem_state"
+rem_write integration-review-capture --state "$rem_state" --authority-kind attach --at 2026-10-01T00:08:00Z >/dev/null
+git -C "$repo" update-ref "refs/heads/$integration_branch" "$spent_new_head" "$spent_old_head"
+integration_head="$spent_new_head"
+expect_refused "settle-retained-review refuses nonterminal attach" "not a clean, terminal single-attempt Codex" \
+    rem_write settle-retained-review --reason 'nonterminal attach' --at 2026-10-01T00:24:00Z
+git -C "$repo" update-ref "refs/heads/$integration_branch" "$spent_old_head" "$spent_new_head"
+integration_head="$spent_old_head"
+# Multi-attempt (attempt 2) clean terminal Codex attach must be refused.
+rtr_a1_digest="$(jq -r '.interventions[-1].note' "$rem_dir/run.json" | sed -E 's/.*sha256=([0-9a-f]{64}).*/\1/')"
+jq '.snapshot' "$rem_dir/rulings/$rtr_a1_digest" >"$rem_state"
+CAPTURE_NOW=2026-10-01T00:19:00Z spent_checker reserve --state "$rem_state" --repo example/repo --pr 493 \
+    --head "$spent_old_head" --attempt 2 --run-id run-remediation --timeout-min 10 --finder codex-cloud --record "$rem_dir" >/dev/null
+rem_write integration-review-capture --state "$rem_state" --authority-kind reserve --at 2026-10-01T00:19:30Z >/dev/null
+jq '.phase="attached" | .trigger_comment_id="201"' "$rem_state" >"$rem_state.next"
+mv "$rem_state.next" "$rem_state"
+CAPTURE_CLEAN=1 CAPTURE_REACTION_AT=2026-10-01T00:22:00Z \
+    rem_write integration-review-capture --state "$rem_state" --authority-kind attach --at 2026-10-01T00:22:30Z >/dev/null
+git -C "$repo" update-ref "refs/heads/$integration_branch" "$spent_new_head" "$spent_old_head"
+integration_head="$spent_new_head"
+expect_refused "settle-retained-review refuses multi-attempt (attempt 2) attach" "single-attempt (attempt 1)" \
+    rem_write settle-retained-review --reason 'attempt 2 unsupported' --at 2026-10-01T00:24:00Z
+git -C "$repo" update-ref "refs/heads/$integration_branch" "$spent_old_head" "$spent_new_head"
+integration_head="$spent_old_head"
+# Findings attach frontier must be refused.
+cp "$tmp/rem-reserved.json" "$rem_dir/run.json"
+cp "$tmp/rem-reserve-state.json" "$rem_state"
+jq '.phase="attached" | .trigger_comment_id="200"' "$rem_state" >"$rem_state.next"
+mv "$rem_state.next" "$rem_state"
+CAPTURE_CLEAN=1 CAPTURE_CUSTOM=1 CAPTURE_CODEX_SETTLEMENT=1 CAPTURE_CUSTOM_ACTOR=199175422 \
+    CAPTURE_CUSTOM_AT=2026-10-01T00:08:00Z CAPTURE_REACTION_AT=2026-10-01T00:08:00Z \
+    rem_write integration-review-capture --state "$rem_state" --authority-kind attach --at 2026-10-01T00:08:30Z >/dev/null
+git -C "$repo" update-ref "refs/heads/$integration_branch" "$spent_new_head" "$spent_old_head"
+integration_head="$spent_new_head"
+expect_refused "settle-retained-review refuses findings attach" "recorded findings" \
+    rem_write settle-retained-review --reason 'findings attach' --at 2026-10-01T00:24:00Z
+git -C "$repo" update-ref "refs/heads/$integration_branch" "$spent_old_head" "$spent_new_head"
+integration_head="$spent_old_head"
+# Capture a real single-attempt clean terminal Codex attach on spent_old_head (no receipt).
+cp "$tmp/rem-reserved.json" "$rem_dir/run.json"
+cp "$tmp/rem-reserve-state.json" "$rem_state"
+jq '.phase="attached" | .trigger_comment_id="200"' "$rem_state" >"$rem_state.next"
+mv "$rem_state.next" "$rem_state"
+CAPTURE_CLEAN=1 CAPTURE_REACTION_AT=2026-10-01T00:08:00Z \
+    rem_write integration-review-capture --state "$rem_state" --authority-kind attach --at 2026-10-01T00:08:30Z >/dev/null
+rtr_clean_digest="$(jq -r '.interventions[-1].note' "$rem_dir/run.json" | sed -E 's/.*sha256=([0-9a-f]{64}).*/\1/')"
+jq '.snapshot' "$rem_dir/rulings/$rtr_clean_digest" >"$rem_state"
+cp "$rem_dir/run.json" "$tmp/rtr-clean-attached.json"
+cp "$rem_state" "$tmp/rtr-clean-state.json"
+# Refusals on absent or stale active pointer / current plan bindings.
+git -C "$repo" update-ref "refs/heads/$integration_branch" "$spent_new_head" "$spent_old_head"
+integration_head="$spent_new_head"
+rm -f "$rtr_pointer"
+expect_refused "settle-retained-review refuses absent active pointer" "no active run pointer" \
+    rem_write settle-retained-review --reason 'missing pointer' --at 2026-10-01T00:24:00Z
+jq '.run_id="other-run"' "$tmp/rtr-valid-pointer.json" >"$rtr_pointer"
+expect_refused "settle-retained-review refuses stale active pointer run_id" "active pointer is invalid or stale" \
+    rem_write settle-retained-review --reason 'stale pointer run' --at 2026-10-01T00:24:00Z
+jq '.branch="other-branch"' "$tmp/rtr-valid-pointer.json" >"$rtr_pointer"
+expect_refused "settle-retained-review refuses stale active pointer branch" "active pointer is invalid or stale" \
+    rem_write settle-retained-review --reason 'stale pointer branch' --at 2026-10-01T00:24:00Z
+jq '.generation=0' "$tmp/rtr-valid-pointer.json" >"$rtr_pointer"
+expect_refused "settle-retained-review refuses invalid active pointer generation" "active pointer is invalid or stale" \
+    rem_write settle-retained-review --reason 'invalid pointer generation' --at 2026-10-01T00:24:00Z
+cp "$tmp/rtr-valid-pointer.json" "$rtr_pointer"
+mv "$rtr_plan_file" "$tmp/rtr-current-plan.json"
+expect_refused "settle-retained-review refuses absent slate plan" "current validated plan" \
+    rem_write settle-retained-review --reason 'missing plan' --at 2026-10-01T00:24:00Z
+cp "$tmp/rtr-orig-plan.json" "$rtr_plan_file"
+expect_refused "settle-retained-review refuses stale plan lane branch" "binds branch" \
+    rem_write settle-retained-review --reason 'stale plan branch' --at 2026-10-01T00:24:00Z
+rtr_write_plan historical-lane
+expect_refused "settle-retained-review refuses historical-only lane not in latest plan" "current live lane" \
+    rem_write settle-retained-review --reason 'historical lane only' --at 2026-10-01T00:24:00Z
+cp "$tmp/rtr-current-plan.json" "$rtr_plan_file"
+# Refusals on the retained clean attach before/after head move.
+git -C "$repo" update-ref "refs/heads/$integration_branch" "$spent_old_head" "$spent_new_head"
+integration_head="$spent_old_head"
+expect_refused "settle-retained-review refuses when branch has not moved" "still at retained reviewed head" \
+    rem_write settle-retained-review --reason 'branch unmoved' --at 2026-10-01T00:24:00Z
+git -C "$repo" update-ref "refs/heads/$integration_branch" "$spent_new_head" "$spent_old_head"
+integration_head="$spent_new_head"
+expect_usage "settle-retained-review requires --reason" "--reason is required" \
+    rem_write settle-retained-review --at 2026-10-01T00:24:00Z
+expect_usage "settle-retained-review refuses blank --reason" "--reason is required" \
+    rem_write settle-retained-review --reason '   ' --at 2026-10-01T00:24:00Z
+expect_refused "settle-retained-review requires valid slate owner token" "owner token does not match" \
+    rem_write settle-retained-review --owner-token wrong-token --reason 'bad token' --at 2026-10-01T00:24:00Z
+expect_refused "settle-retained-review refuses wrong parent digest" "does not match the current Codex retained frontier" \
+    rem_write settle-retained-review --reason 'wrong parent' --parent-authority-digest "0000000000000000000000000000000000000000000000000000000000000000" --at 2026-10-01T00:24:00Z
+CAPTURE_DRAFT=false expect_refused "settle-retained-review refuses non-draft PR" "must be an open draft" \
+    rem_write settle-retained-review --reason 'promoted pr' --at 2026-10-01T00:24:00Z
+for rtr_pr_state in CLOSED MERGED; do
+    CAPTURE_PR_STATE="$rtr_pr_state" expect_refused "settle-retained-review refuses $rtr_pr_state PR" "must be an open draft" \
+        rem_write settle-retained-review --reason 'closed pr' --at 2026-10-01T00:24:00Z
+done
+CAPTURE_BRANCH=other-branch expect_refused "settle-retained-review refuses wrong PR headRefName" "does not match bound branch" \
+    rem_write settle-retained-review --reason 'wrong branch' --at 2026-10-01T00:24:00Z
+integration_head="$spent_old_head"
+expect_refused "settle-retained-review refuses live PR still on retained head" "still on retained reviewed head" \
+    rem_write settle-retained-review --reason 'live pr unmoved' --at 2026-10-01T00:24:00Z
+integration_head="$spent_new_head"
+rtr_other_head="$(printf 'unsynced local head\n' | git -C "$repo" commit-tree "$spent_new_head^{tree}" -p "$spent_new_head")"
+git -C "$repo" update-ref "refs/heads/$integration_branch" "$rtr_other_head" "$spent_new_head"
+expect_refused "settle-retained-review refuses unsynced local branch" "does not match live PR" \
+    rem_write settle-retained-review --reason 'local unsynced' --at 2026-10-01T00:24:00Z
+git -C "$repo" update-ref "refs/heads/$integration_branch" "$spent_new_head" "$rtr_other_head"
+# Closed run must be refused (restore valid pointer after close retires it).
+rem_write close --outcome escalated --exit stuck --at 2026-10-01T00:23:00Z >/dev/null
+cp "$tmp/rtr-valid-pointer.json" "$rtr_pointer"
+expect_refused "settle-retained-review refuses closed run" "live, unpromoted run" \
+    rem_write settle-retained-review --reason 'closed run' --at 2026-10-01T00:24:00Z
+cp "$tmp/rtr-clean-attached.json" "$rem_dir/run.json"
+# Already-receipted cycle must be refused.
+git -C "$repo" update-ref "refs/heads/$integration_branch" "$spent_old_head" "$spent_new_head"
+integration_head="$spent_old_head"
+jq --arg head "$spent_old_head" '.run.run_id="run-remediation" | .head=$head | .produced_at="2026-10-01T00:09:00Z" |
+  .payload.settled_at=.produced_at | .payload.integration_round=1 |
+  .payload.codex_cycle={head:$head,cycle:1,charged:1,exempt:0,attempt:1,trigger_comment_id:"200",exit_code:0,
+    accepted:{surface:"reaction",id:"901",reviewed_commit:$head}}' "$integration_pass" >"$tmp/rtr-already-receipted-pass.json"
+CAPTURE_CLEAN=1 CAPTURE_REACTION_AT=2026-10-01T00:08:00Z \
+    rem_write receipt --pass "$tmp/rtr-already-receipted-pass.json" --codex-state "$rem_state" --codex-repo-dir "$repo" >/dev/null
+git -C "$repo" update-ref "refs/heads/$integration_branch" "$spent_new_head" "$spent_old_head"
+integration_head="$spent_new_head"
+expect_refused "settle-retained-review refuses already-receipted cycle" "already has an admitted receipt" \
+    rem_write settle-retained-review --reason 'already receipted' --at 2026-10-01T00:24:00Z
+rm -f "$rem_dir/passes/integration-r1-integrator.json"
+pass "settle-retained-review fails closed on multi-attempt, absent/stale bindings, nonterminal, findings, unmoved, non-draft, closed, and receipted evidence"
+# End-to-end single-attempt (attempt 1) recovery path: settle -> block carry ->
+# preserve spend -> force fresh charged cycle 2 -> receipt -> handoff readiness.
+rm -f "${rem_state%.json}.spend.json" "$rem_dir/passes/integration-r1-integrator.json" "$rem_dir/adjudications/integration-r1.json"
+cp "$tmp/rtr-clean-attached.json" "$rem_dir/run.json"
+cp "$tmp/rtr-clean-state.json" "$rem_state"
+rtr_frontier_digest="$(jq -r '.interventions[-1].note' "$rem_dir/run.json" | sed -E 's/.*sha256=([0-9a-f]{64}).*/\1/')"
+rtr_receipts_before="$(jq '.receipts | length' "$rem_dir/run.json")"
+# Before recovery, reserve --record and remediation both block on the unreceipted terminal review.
+expect_refused "unrecovered attempt 1 blocks remediation" "integration-receipt-required" rem_transition
+if CAPTURE_NOW=2026-10-01T00:23:30Z spent_checker reserve --state "$rem_state" --repo example/repo --pr 493 \
+    --head "$spent_new_head" --attempt 1 --run-id run-remediation --timeout-min 10 --finder codex-cloud \
+    --record "$rem_dir" --integration-cap 5 >"$tmp/rtr-pre-reserve.out" 2>&1; then
+    fail "reserve succeeded before settle-retained-review"
+fi
+grep -qF 'prior terminal review must be receipted' "$tmp/rtr-pre-reserve.out" ||
+    fail "pre-recovery reserve refusal did not name receipt requirement: $(cat "$tmp/rtr-pre-reserve.out")"
+# Run sanctioned owner recovery.
+rem_write settle-retained-review --reason "signed base merge advanced PR head before receipt" \
+    --parent-authority-digest "$rtr_frontier_digest" --at 2026-10-01T00:24:00Z >/dev/null
+[ "$(jq '.receipts | length' "$rem_dir/run.json")" -eq "$rtr_receipts_before" ] ||
+    fail "settle-retained-review fabricated a receipt"
+rtr_settle_digest="$(jq -r '.interventions[-1].note' "$rem_dir/run.json" | sed -E 's/.*sha256=([0-9a-f]{64}).*/\1/')"
+jq -e --arg head "$spent_new_head" --arg old "$spent_old_head" \
+    '.kind == "settle" and .snapshot.settlement_kind == "retained-terminal-review" and
+     .snapshot.phase == "spent" and .snapshot.head == $old and .snapshot.settlement_head == $head and
+     .snapshot.attempt == 1 and .snapshot.charged_cycles == 1 and .snapshot.exempt_cycles == 0' \
+    "$rem_dir/rulings/$rtr_settle_digest" >/dev/null ||
+    fail "retained settlement ruling did not record exact spent history"
+# Replay of settle-retained-review refuses (already settled).
+expect_refused "replaying settle-retained-review refuses" "already settled" \
+    rem_write settle-retained-review --reason 'duplicate settlement' --at 2026-10-01T00:24:05Z
+# Remediation transition is now unblocked without fabricating a pass.
+cp "$rem_dir/run.json" "$tmp/rtr-post-settle.json"
+rem_transition >/dev/null
+cp "$tmp/rtr-post-settle.json" "$rem_dir/run.json"
+# Even though spent_new_head has an identical tree to spent_old_head, carry MUST refuse (exit 17)
+# both with --record and when auto-discovering the run record via --repo-dir.
+rtr_carry_rc=0
+rtr_carry_out="$(spent_checker carry --state "$rem_state" --head "$spent_new_head" --run-id run-remediation --record "$rem_dir" --repo-dir "$repo" 2>&1)" || rtr_carry_rc=$?
+[ "$rtr_carry_rc" -eq 17 ] || fail "carry after settled review (--record) expected exit 17, got $rtr_carry_rc: $rtr_carry_out"
+grep -qF 'settled as spent history' <<<"$rtr_carry_out" || fail "carry (--record) exited 17 for unexpected reason: $rtr_carry_out"
+rtr_carry_rc=0
+rtr_carry_out="$(spent_checker carry --state "$rem_state" --head "$spent_new_head" --run-id run-remediation --repo-dir "$repo" 2>&1)" || rtr_carry_rc=$?
+[ "$rtr_carry_rc" -eq 17 ] || fail "carry after settled review (auto-discovered) expected exit 17, got $rtr_carry_rc: $rtr_carry_out"
+grep -qF 'settled as spent history' <<<"$rtr_carry_out" || fail "carry (auto-discovered) exited 17 for unexpected reason: $rtr_carry_out"
+# A stale pre-verdict checker copy cannot retry a settled cycle even if the
+# provider reports the original head again and --record is omitted.
+jq 'del(.last_reviewed_head, .last_reviewed_verdict)' "$rem_state" >"$tmp/rtr-stale-retry.json"
+if rtr_retry_out="$(integration_head="$spent_old_head" CAPTURE_NOW=2026-10-01T00:24:30Z \
+    spent_checker reserve --state "$tmp/rtr-stale-retry.json" --repo example/repo --pr 493 \
+    --head "$spent_old_head" --attempt 2 --run-id run-remediation --timeout-min 10 \
+    --finder codex-cloud --repo-dir "$repo" 2>&1)"; then
+    fail "retry reused an auto-discovered settled review"
+fi
+grep -qF 'this review cycle was settled as spent history' <<<"$rtr_retry_out" ||
+    fail "auto-discovered retry refused for unexpected reason: $rtr_retry_out"
+# Cap enforcement remains intact: cycle 1 is spent, so --integration-cap 1 refuses cycle 2.
+if CAPTURE_NOW=2026-10-01T00:24:30Z spent_checker reserve --state "$rem_state" --repo example/repo --pr 493 \
+    --head "$spent_new_head" --attempt 1 --run-id run-remediation --timeout-min 10 --finder codex-cloud \
+    --record "$rem_dir" --integration-cap 1 --integration-exempt-cap 1 >"$tmp/rtr-cap1-reserve.out" 2>&1; then
+    fail "reserve allowed cycle 2 under cap 1 after retained settlement"
+fi
+# Reserve fresh cycle 2 under cap 5 (even with exempt cap 5): MUST be charged, NEVER exempt.
+CAPTURE_NOW=2026-10-01T00:24:30Z spent_checker reserve --state "$rem_state" --repo example/repo --pr 493 \
+    --head "$spent_new_head" --attempt 1 --run-id run-remediation --timeout-min 10 --finder codex-cloud \
+    --record "$rem_dir" --integration-cap 5 --integration-exempt-cap 5 >/dev/null
+jq -e --arg head "$spent_new_head" \
+    '.head == $head and .phase == "reserved" and .charged_cycles == 2 and .exempt_cycles == 0 and .attempt == 1' \
+    "$rem_state" >/dev/null ||
+    fail "cycle 2 after retained settlement did not charge properly: $(cat "$rem_state")"
+rem_write integration-review-capture --state "$rem_state" --authority-kind reserve --at 2026-10-01T00:24:35Z >/dev/null
+jq '.phase="attached" | .trigger_comment_id="202"' "$rem_state" >"$rem_state.next"
+mv "$rem_state.next" "$rem_state"
+CAPTURE_CLEAN=1 CAPTURE_TRIGGER_AT=2026-10-01T00:24:45Z CAPTURE_REACTION_AT=2026-10-01T00:25:00Z \
+    rem_write integration-review-capture --state "$rem_state" --authority-kind attach --at 2026-10-01T00:25:30Z >/dev/null
+rtr_c2_digest="$(jq -r '.interventions[-1].note' "$rem_dir/run.json" | sed -E 's/.*sha256=([0-9a-f]{64}).*/\1/')"
+jq '.snapshot' "$rem_dir/rulings/$rtr_c2_digest" >"$rem_state"
+jq --arg head "$spent_new_head" '.run.run_id="run-remediation" | .head=$head | .produced_at="2026-10-01T00:35:00Z" |
+  .payload.settled_at=.produced_at | .payload.integration_round=1 |
+  .payload.codex_cycle={head:$head,cycle:2,charged:2,exempt:0,attempt:1,trigger_comment_id:"202",exit_code:0,
+    accepted:{surface:"reaction",id:"901",reviewed_commit:$head}}' "$integration_pass" >"$tmp/rtr-c2-pass.json"
+CAPTURE_CLEAN=1 CAPTURE_TRIGGER_AT=2026-10-01T00:24:45Z CAPTURE_REACTION_AT=2026-10-01T00:25:00Z \
+    rem_write receipt --pass "$tmp/rtr-c2-pass.json" --codex-state "$rem_state" --codex-repo-dir "$repo" >/dev/null
+jq -n --arg head "$spent_new_head" '{schema:2,run_id:"run-remediation",stage:"integration",round:1,reviewed_head:$head,adjudications:[]}' \
+    >"$tmp/rtr-c2-adj.json"
+rem_write adjudicate --file "$tmp/rtr-c2-adj.json" >/dev/null
+node --input-type=module -e '
+  const { integrationExitForRunDir } = await import(process.argv[2]);
+  const result = await integrationExitForRunDir(process.argv[1], { integrationCap: 5 });
+  if (result.rounds_counted !== 1 || result.clean_streak !== 1 || result.cycles[0].cycle !== 2 || result.action !== "settle")
+    throw new Error(JSON.stringify(result));
+' "$rem_dir" "$asset_dir/dev-flow-exit.mjs" || fail "retained settlement counted toward clean streak"
+MIXED_REAL_CHECKER="$recovery_checker" MIXED_CHECKER_PATH="$capture_bin:$PATH" \
+    CAPTURE_HEAD="$spent_new_head" CAPTURE_BASE="$capture_base" CAPTURE_CLEAN=1 \
+    CAPTURE_TRIGGER_AT=2026-10-01T00:24:45Z CAPTURE_REACTION_AT=2026-10-01T00:25:00Z \
+    bash "$source_root/scripts/test-integrate-readiness.sh" --checker-history-record "$rem_dir" "$rem_state" "$repo" \
+    >"$tmp/rtr-readiness.log" 2>&1 || fail "retained settlement handoff: $(cat "$tmp/rtr-readiness.log")"
+# Tampering with the retained settlement ruling fails replay validation.
+cp "$rem_dir/rulings/$rtr_settle_digest" "$tmp/rtr-settle-backup.json"
+jq '.snapshot.charged_cycles = 0' "$tmp/rtr-settle-backup.json" >"$rem_dir/rulings/$rtr_settle_digest"
+if node --input-type=module -e '
+  const { integrationExitForRunDir } = await import(process.argv[2]);
+  await integrationExitForRunDir(process.argv[1], { integrationCap: 5 });
+' "$rem_dir" "$asset_dir/dev-flow-exit.mjs" >/dev/null 2>&1; then
+    mv "$tmp/rtr-settle-backup.json" "$rem_dir/rulings/$rtr_settle_digest"
+    fail "tampered retained settlement ruling passed replay validation"
+fi
+mv "$tmp/rtr-settle-backup.json" "$rem_dir/rulings/$rtr_settle_digest"
+git -C "$repo" update-ref "refs/heads/$integration_branch" "$spent_old_head" "$spent_new_head"
+integration_head="$spent_old_head"
+rm -f "$rem_dir/passes/integration-r1-integrator.json" "$rem_dir/adjudications/integration-r1.json"
+cp "$tmp/rtr-orig-plan.json" "$rtr_plan_file"
+if [ "$rtr_pointer_existed" -eq 1 ]; then
+    cp "$tmp/rtr-orig-pointer.json" "$rtr_pointer"
+else
+    rm -f "$rtr_pointer"
+fi
+pass "settle-retained-review settles single-attempt spent history, forces fresh charged cycle 2, and reaches handoff"
 cp "$tmp/rem-reserved.json" "$rem_dir/run.json"
 cp "$tmp/rem-reserve-state.json" "$rem_state"
 cp "$tmp/spent-policy-before.json" "$rem_dir/policy.json"
