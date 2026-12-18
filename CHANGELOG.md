@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Releases are cut manually with `task release:patch|minor|major` (never
 automatically on merge).
 
+## [0.82.0](https://github.com/evanharmon1/harmon-devkit/compare/v0.81.1...v0.82.0) (2026-12-18)
+
+
+### Features
+
+* **integrate:** support read-only Codex CLI integrators ([#2483](https://github.com/evanharmon1/harmon-devkit/issues/2483)) ([c89c336](https://github.com/evanharmon1/harmon-devkit/commit/c89c3364f0cecdd246b272d94003ab6e646679ef)), closes [#2482](https://github.com/evanharmon1/harmon-devkit/issues/2482)
+
+
+### Bug Fixes
+
+* **dev-flow:** recover retained clean reviews after a PR head moves ([#2486](https://github.com/evanharmon1/harmon-devkit/issues/2486)) ([18210df](https://github.com/evanharmon1/harmon-devkit/commit/18210dfd9f9b22e9e3b76ef4dd61fd7b141a1b79)), closes [#1928](https://github.com/evanharmon1/harmon-devkit/issues/1928)
+* **devcontainer:** make agent profile fixture modes independent of umask ([#2485](https://github.com/evanharmon1/harmon-devkit/issues/2485)) ([b4aa23e](https://github.com/evanharmon1/harmon-devkit/commit/b4aa23e3f31b7cc7a59dd5308bc5cd547d0726bc))
+* **review:** bind evidence to the recorded lane issue ([#2480](https://github.com/evanharmon1/harmon-devkit/issues/2480)) ([81c94bb](https://github.com/evanharmon1/harmon-devkit/commit/81c94bb91af0c3171a850703f40b04e022814f77)), closes [#1405](https://github.com/evanharmon1/harmon-devkit/issues/1405)
+
 ## [0.81.1](https://github.com/evanharmon1/harmon-devkit/compare/v0.81.0...v0.81.1) (2026-12-17)
 
 
