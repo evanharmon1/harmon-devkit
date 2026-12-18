@@ -26,6 +26,8 @@
 //                               [--decision approved|denied --command TEXT [--answered-by orchestrator|human]]
 //   run-record.mjs integration-review-capture --slate ID --session ID --run-id ID --state FILE
 //                               --authority-kind reserve|attach|carry|settle [--parent-authority-digest SHA256] [--repo-dir DIR] [--at TS]
+//   run-record.mjs settle-retained-review --slate ID --session ID --run-id ID --reason TEXT
+//                               [--parent-authority-digest SHA256] [--at TS]
 //   run-record.mjs bind-pr      --slate ID --session ID --run-id ID --number N --url URL [--at TS]
 //   run-record.mjs promote [--check] --slate ID --session ID --run-id ID --head SHA --fingerprint TEXT --gate FILE [--exit TEXT] [--at TS]
 //   run-record.mjs takeover --slate ID --session ID --owner-token TOKEN --run-id ID --actor TEXT --reason TEXT --number N --url URL [--at TS]
@@ -147,7 +149,28 @@ import { validateResolvedPolicy } from './devflow-policy.mjs'
 import { RECOVERY_PREFIX, loadRunDir, recoveredRemediations, validatedIntegrationPasses } from './dev-flow-exit.mjs'
 import { classifyIntegrationFinders } from './lib/integration-finder-requirements.mjs'
 import { authenticateCheckerCycle, authenticateIntegratorReceipt, authenticatePreCycleRemediation, integratorReceiptObservationErrors } from './lib/integrator-receipt-auth.mjs'
-import { AUTHORITY_NOTE_PREFIX, assertRemediationReviewSettled, unreceiptedReviewReservations, releasedReviewReservation, authorityIdentity, authorityNote, consumedRequestTimes, retainedAuthorities, retainedCarryPredecessor, retainedCarryReplay, retainedCycleOrigin, retainedCycleOriginEntry, retainedRetryReservation, retainedReservation, sameAuthoritySnapshot, validateAuthority } from './lib/integrator-review-authority.mjs'
+import {
+  AUTHORITY_NOTE_PREFIX,
+  RETAINED_TERMINAL_SETTLEMENT,
+  assertRemediationReviewSettled,
+  authorityIdentity,
+  authorityNote,
+  consumedRequestTimes,
+  hasAdmittedReceiptForCycle,
+  isCleanTerminalCodexAttach,
+  matchingReservesForAttach,
+  releasedReviewReservation,
+  retainedAuthorities,
+  retainedCarryPredecessor,
+  retainedCarryReplay,
+  retainedCycleOrigin,
+  retainedCycleOriginEntry,
+  retainedReservation,
+  retainedRetryReservation,
+  sameAuthoritySnapshot,
+  unreceiptedReviewReservations,
+  validateAuthority,
+} from './lib/integrator-review-authority.mjs'
 
 import { projectRecordBestEffort } from './stage-labels.mjs'
 
@@ -1475,7 +1498,7 @@ const MUTATORS = {
     if (typeof args.note !== 'string' || args.note.trim() === '') throw new UsageError('--note is required')
     if (args.note.trimStart().startsWith(RECOVERY_PREFIX)) throw new Refusal('use recover-remediation to record a remediation recovery')
     if (args.note.trimStart().startsWith(AUTHORITY_NOTE_PREFIX)) {
-      throw new Refusal('integration review authority is recorded only by integration-review-capture')
+      throw new Refusal('integration review authority is recorded only by integration-review-capture or settle-retained-review')
     }
     guardTimestamp(record, args.at)
     const note = args.ruling === undefined ? args.note : `${args.note}${rulingSuffix(context.common, record.run_id, args.ruling)}`
@@ -3801,6 +3824,224 @@ function captureIntegrationReviewAuthority(args) {
   }
 }
 
+function assertLiveUnhandedOffIntegrationRun(record, root, slate, runId, branch, at) {
+  if (record.run_id !== runId) throw new Refusal(`run record records run_id ${JSON.stringify(record.run_id)}, not ${runId}`)
+  if (record.outcome !== null || record.promotion !== null) {
+    throw new Refusal(`retained terminal review recovery requires a live, unpromoted run (outcome=${JSON.stringify(record.outcome)})`)
+  }
+  guardTimestamp(record, at)
+  const lastStage = Array.isArray(record.stage_transitions) ? record.stage_transitions.at(-1) : null
+  if (lastStage?.stage !== 'integration' || (typeof lastStage.exit === 'string' && lastStage.exit.trim() !== '')) {
+    throw new Refusal('retained terminal review recovery requires an active integration stage')
+  }
+  const latestPlan = currentPlan(root, slate)
+  if (latestPlan === null) {
+    throw new Refusal(`retained terminal review recovery requires a current validated plan for slate ${slate}`)
+  }
+  const liveLane = (latestPlan.lanes ?? []).find((entry) => entry?.run_id === runId)
+  const retainedLane = (latestPlan.retained_lanes ?? []).find((entry) => entry.lane?.run_id === runId)
+  if (retainedLane && retainedLane.state !== 'working') {
+    throw new Refusal(`retained terminal review recovery requires a live working lane (lane is ${retainedLane.state})`)
+  }
+  const currentLane = liveLane ?? retainedLane?.lane ?? null
+  if (!currentLane) {
+    throw new Refusal(`retained terminal review recovery requires run ${runId} to be a current live lane in slate ${slate}'s latest plan`)
+  }
+  if (currentLane.branch !== branch) {
+    throw new Refusal(`current plan lane ${currentLane.lane} binds branch ${JSON.stringify(currentLane.branch)}, not ${branch}`)
+  }
+  const laneIssueKey = itemKey(latestPlan, currentLane, 'issue')
+  const issue = (latestPlan.issues ?? []).find((entry) => itemKey(latestPlan, entry, 'number') === laneIssueKey)
+  if (!issue) {
+    throw new Refusal(`current plan has no issue entry for lane ${currentLane.lane}`)
+  }
+  if (issue.verdict === 'handed-off' || issue.verdict === 'done') {
+    throw new Refusal(`retained terminal review recovery requires an unhanded-off lane (issue verdict is ${issue.verdict})`)
+  }
+  if ((latestPlan.merge_queue ?? []).some((entry) => itemKey(latestPlan, entry, 'issue') === laneIssueKey)) {
+    throw new Refusal('retained terminal review recovery requires an unhanded-off lane (issue is already in merge_queue)')
+  }
+  const pointerPath = activePointerPath(root, branch)
+  if (!existsSync(pointerPath)) {
+    throw new Refusal(`branch ${branch} has no active run pointer; retained terminal review recovery requires a live active pointer`)
+  }
+  const pointer = readJson(pointerPath, 'active run pointer')
+  if (pointer?.version !== 1 || pointer?.run_id !== runId || pointer?.branch !== branch ||
+      !Number.isSafeInteger(pointer?.generation) || pointer.generation < 1) {
+    throw new Refusal(`branch ${branch} active pointer is invalid or stale for run ${runId}`)
+  }
+}
+
+function assertRetainedPrBinding(record, snapshot) {
+  const binding = record?.pr_bindings?.at(-1)
+  if (!record?.pr || !binding) {
+    throw new Refusal('retained terminal review recovery requires an active PR binding on the run record')
+  }
+  let boundPath = ''
+  try {
+    boundPath = new URL(binding.url).pathname.replace(/^\/+|\/+$/g, '').toLowerCase()
+  } catch {
+    throw new Refusal('run record PR binding URL is invalid')
+  }
+  if (Number(record.pr.number) !== Number(binding.number) || record.pr.url !== binding.url ||
+      Number(binding.number) !== Number(snapshot.pr) ||
+      boundPath !== `${snapshot.repo}/pull/${snapshot.pr}`.toLowerCase()) {
+    throw new Refusal(`retained terminal attachment (${snapshot.repo}#${snapshot.pr}) does not match the run's PR binding`)
+  }
+}
+
+// Sanctioned owner recovery for a live, unhanded-off integration run whose
+// clean, terminal Codex review was retained (reserve + terminal attach) before
+// the PR head moved without an admitted integrator receipt. Accounts for that
+// exact cycle as spent history only — no receipt backfill, no counter reset,
+// no carry eligibility, and no current-head readiness credit.
+function settleRetainedReview(args) {
+  const { common, root } = stateRoot()
+  const slate = requireId('slate', args.slate)
+  const session = requireId('session', args.session)
+  const runId = requireId('run-id', args['run-id'])
+  const reason = typeof args.reason === 'string' ? args.reason.trim() : ''
+  if (reason === '') throw new UsageError('--reason is required')
+  const parentDigest = args['parent-authority-digest']
+  if (parentDigest !== undefined && !/^[0-9a-f]{64}$/.test(parentDigest)) {
+    throw new UsageError('--parent-authority-digest must be a 64-hex retained ruling digest')
+  }
+  const at = resolveAt(args.at)
+  refuseGrafts()
+  assertRunOwner(root, slate, runId)
+  acquireSlateLock({ root, slate, session, ownerToken: args['owner-token'] })
+  bindRunToSlate(root, slate, runId)
+  const runDir = join(root, 'runs', runId)
+  const canonical = join(runDir, 'run.json')
+  const priorRecord = readJson(canonical, 'run record')
+  validateFile('run', canonical, `existing ${canonical}`)
+  const { branch, head: localHead } = branchHead(runDir)
+  assertLiveUnhandedOffIntegrationRun(priorRecord, root, slate, runId, branch, at)
+  const priorAuthorities = retainedAuthorities(priorRecord, { common, runId })
+  const codexAuthorities = priorAuthorities.filter((entry) => (entry.authority.snapshot?.finder?.slug ?? 'codex-cloud') === 'codex-cloud')
+  if (codexAuthorities.length === 0) {
+    throw new Refusal('no retained Codex review authority exists for this run')
+  }
+  const frontier = codexAuthorities.at(-1)
+  if (parentDigest !== undefined && frontier.digest !== parentDigest) {
+    throw new Refusal(`--parent-authority-digest ${parentDigest} does not match the current Codex retained frontier ${frontier.digest}`)
+  }
+  if (frontier.kind === 'settle') {
+    throw new Refusal('retained Codex review frontier is already settled')
+  }
+  if (frontier.kind === 'reserve') {
+    throw new Refusal('retained Codex frontier is an unattached reservation; use settle-reservation and integration-review-capture --authority-kind settle instead')
+  }
+  if (frontier.kind === 'carry') {
+    throw new Refusal('retained Codex frontier is a carry authority; only an unreceipted clean terminal attach can be settled')
+  }
+  if (frontier.kind !== 'attach') {
+    throw new Refusal(`retained Codex frontier kind ${JSON.stringify(frontier.kind)} cannot be settled`)
+  }
+  const retained = frontier.authority.snapshot
+  if (retained.last_reviewed_verdict === 'findings') {
+    throw new Refusal('retained terminal review recorded findings; only clean terminal Codex cycles can be settled')
+  }
+  if (Number(retained.attempt) !== 1) {
+    throw new Refusal(`retained terminal review recovery applies only to single-attempt (attempt 1) clean Codex cycles (observed attempt ${retained.attempt})`)
+  }
+  if (!isCleanTerminalCodexAttach(retained)) {
+    throw new Refusal('retained frontier is not a clean, terminal single-attempt Codex review-comment attachment')
+  }
+  if (retained.run_id !== runId) {
+    throw new Refusal(`retained attachment run_id ${JSON.stringify(retained.run_id)} does not match ${runId}`)
+  }
+  assertRetainedPrBinding(priorRecord, retained)
+  const reserves = matchingReservesForAttach(priorAuthorities, retained)
+  if (reserves.length === 0) {
+    throw new Refusal('retained terminal attachment has no matching immutable reserve authority')
+  }
+  if (reserves.length > 1) {
+    throw new Refusal('retained terminal attachment matches multiple reserve authorities (ambiguous)')
+  }
+  if (hasAdmittedReceiptForCycle(priorRecord, retained, { common, runId })) {
+    throw new Refusal('retained terminal review cycle already has an admitted receipt')
+  }
+  const cycleOrdinal = Number(retained.charged_cycles) + Number(retained.exempt_cycles)
+  if (codexAuthorities.some((entry) => entry.kind === 'settle' &&
+      Number(entry.authority.snapshot.charged_cycles) + Number(entry.authority.snapshot.exempt_cycles) === cycleOrdinal)) {
+    throw new Refusal(`Codex cycle ${cycleOrdinal} is already settled`)
+  }
+  if (localHead === retained.head) {
+    throw new Refusal(`local branch ${branch} is still at retained reviewed head ${retained.head}; receipt the cycle instead of settling it`)
+  }
+  const pr = ghJson(['pr', 'view', String(retained.pr), '--repo', retained.repo, '--json', 'state,isDraft,headRefOid,headRefName'])
+  if (pr?.state !== 'OPEN' || pr?.isDraft !== true) {
+    throw new Refusal(`PR #${retained.pr} in ${retained.repo} must be an open draft (observed state=${JSON.stringify(pr?.state)}, isDraft=${JSON.stringify(pr?.isDraft)})`)
+  }
+  if (pr?.headRefName !== branch) {
+    throw new Refusal(`PR #${retained.pr} head branch ${JSON.stringify(pr?.headRefName)} does not match bound branch ${branch}`)
+  }
+  if (!/^[0-9a-f]{40}$/.test(pr?.headRefOid ?? '')) {
+    throw new Refusal(`live PR #${retained.pr} returned no valid 40-hex headRefOid`)
+  }
+  if (pr.headRefOid === retained.head) {
+    throw new Refusal(`PR #${retained.pr} is still on retained reviewed head ${retained.head}; receipt the cycle instead of settling it`)
+  }
+  if (localHead !== pr.headRefOid) {
+    throw new Refusal(`local branch ${branch} (${localHead}) does not match live PR #${retained.pr} head (${pr.headRefOid}); fetch and fast-forward before settling`)
+  }
+  const spentEntry = {
+    head: retained.head,
+    attempt: retained.attempt,
+    reserved_at: retained.reserved_at,
+    trigger_comment_id: retained.trigger_comment_id,
+    ...(retained.reservation_id != null ? { reservation_id: retained.reservation_id } : {}),
+    run_id: retained.run_id,
+    settled_at: at,
+    reason,
+  }
+  const snapshot = {
+    ...structuredClone(retained),
+    phase: 'spent',
+    settlement_kind: RETAINED_TERMINAL_SETTLEMENT,
+    settlement_head: pr.headRefOid,
+    spent_reservations: [spentEntry],
+  }
+  const authority = {
+    schema: 1,
+    kind: 'settle',
+    captured_at: at,
+    previous_authority_digest: priorAuthorities.at(-1)?.digest ?? null,
+    parent_authority_digest: frontier.digest,
+    snapshot,
+  }
+  return withMutex(canonical, () => releasingAfter([acquirePointerLock(activePointerPath(root, branch))], () => {
+    const record = readJson(canonical, 'run record')
+    validateFile('run', canonical, `existing ${canonical}`)
+    const currentBranch = branchHead(runDir)
+    if (currentBranch.branch !== branch || currentBranch.head !== pr.headRefOid) {
+      throw new Refusal(`local branch ${branch} moved during recovery (${currentBranch.head}); retry once synchronized`)
+    }
+    assertLiveUnhandedOffIntegrationRun(record, root, slate, runId, branch, at)
+    assertRetainedPrBinding(record, retained)
+    const currentPrior = retainedAuthorities(record, { common, runId })
+    if ((currentPrior.at(-1)?.digest ?? null) !== authority.previous_authority_digest) {
+      throw new Refusal('retained review authority changed while live PR binding was being verified; inspect the run and retry')
+    }
+    try {
+      validateAuthority(authority, currentPrior, record, { common, runId })
+    } catch (error) {
+      throw new Refusal(`retained terminal review settlement is invalid: ${error.message}`)
+    }
+    const content = Buffer.from(`${JSON.stringify(authority, null, 2)}\n`, 'utf8')
+    const digest = createHash('sha256').update(content).digest('hex')
+    const snapshotPath = join(common, 'dev-flow-v2', 'runs', runId, 'rulings', digest)
+    const note = `${authorityNote('settle', digest)} [ruling ${relative(common, snapshotPath)} sha256=${digest}]`
+    record.interventions.push({ kind: 'other', at, note })
+    validateCandidate('run', canonical, record)
+    publishExclusive(snapshotPath, content, 'ruling')
+    writeValidated('run', canonical, record)
+    retainedAuthorities(readJson(canonical, 'run record'), { common, runId })
+    return `recorded retained terminal review settlement (cycle ${cycleOrdinal} at ${retained.head} -> ${pr.headRefOid})`
+  }))
+}
+
 // ---------------------------------------------------------------------------
 // CLI
 // ---------------------------------------------------------------------------
@@ -3925,6 +4166,9 @@ function main(argv) {
     return withMutex(planFile, () => laneInit(args))
   }
   if (command === 'integration-review-capture') return captureIntegrationReviewAuthority(parseFlags(rest))
+  if (command === 'settle-retained-review') {
+    return settleRetainedReview(parseFlags(rest, new Set(['slate', 'session', 'owner-token', 'run-id', 'reason', 'parent-authority-digest', 'at']), new Set()))
+  }
   if (command === 'revoke-upward-override') {
     return recordMutation(command, parseScopeFlags(parseFlags(rest, new Set([...VALUE_FLAGS, 'grant-at']))))
   }
@@ -3949,7 +4193,7 @@ function main(argv) {
   }
   if (Object.hasOwn(SIDE_EFFECTS, command ?? '')) return sideEffectWrite(command, parseFlags(rest))
   if (!Object.hasOwn(MUTATORS, command ?? '')) {
-    throw new UsageError('run-record.mjs transition|recover-remediation|authorize-cap|upward-override|revoke-upward-override|intervention|bind-pr|promote|close|prune [--dry-run] [--repo-root DIR]|solo-init|lane-init|receipt|adjudicate|ledger|lock … (see the header)')
+    throw new UsageError('run-record.mjs transition|recover-remediation|authorize-cap|upward-override|revoke-upward-override|intervention|integration-review-capture|settle-retained-review|bind-pr|promote|close|prune [--dry-run] [--repo-root DIR]|solo-init|lane-init|receipt|adjudicate|ledger|lock … (see the header)')
   }
   return recordMutation(command, parseScopeFlags(parseFlags(rest, VALUE_FLAGS, BOOLEAN_FLAGS, new Set(['finder-state']))))
 }

@@ -262,10 +262,13 @@ assert.ok(supportedRoles.length > 0 && JSON.stringify([...new Set(supportedRoles
 for (const role of supportedRoles) {
   assert.equal(preflightCapability(registry, { harness: 'claude-code', role, effort: 'high' }, schemas), null)
 }
+assert.equal(preflightCapability(registry, { harness: 'codex-cli', role: 'integrator', effort: 'high' }, schemas), null)
 for (const [tuple, expected] of [
   [{ harness: 'missing', role: 'implementer', effort: 'high' }, 'unsupported-harness'],
   [{ harness: 'codex-cli', role: 'missing', effort: 'high' }, 'unsupported-role'],
+  [{ harness: 'copilot-cli', role: 'integrator', effort: 'high' }, 'unsupported-role'],
   [{ harness: 'codex-cli', role: 'implementer', effort: 'missing' }, 'unsupported-effort'],
+  [{ harness: 'codex-cli', role: 'integrator', effort: 'minimal' }, 'unsupported-effort'],
   [{ harness: 'claude-code-glm', role: 'implementer', effort: 'high' }, 'unsupported-effort'],
 ]) assert.equal(preflightCapability(registry, tuple, schemas), expected)
 assert.equal(preflightCapability(registry, { harness: 'codex-cli', role: 'implementer', effort: 'high' }, temporary), 'missing-result-schema')
@@ -372,6 +375,30 @@ assert.equal(preflightCapability(registry, { harness: 'claude-code-glm', role: '
   const firstAttempt = runPreflight(['--rigor', 'standard', '--run-id', retryRunId, '--stage', 'integration', '--model', 'haiku', diverged, ref, 'claude-code', 'integrator', 'low'])
   assert.equal(firstAttempt.status, 0, firstAttempt.stderr)
   assert.equal(firstAttempt.stdout.trim(), 'ok')
+
+  // #2482: explicit Codex CLI integrator selection passes trusted base preflight,
+  // rejects invalid role/effort or untrusted refs, and keeps the Claude default intact.
+  const defaultResolved = resolvePolicy(parseToml(policySource))
+  assert.deepEqual(defaultResolved.roles.integrator.harnesses, ['claude-code'], 'default integrator harness must remain claude-code')
+  assert.deepEqual(defaultResolved.roles.integrator.families, ['claude', 'gpt'], 'default integrator families must keep claude first')
+  for (const [label, args] of [
+    ['codex-cli integrator high (plain)', [diverged, ref, 'codex-cli', 'integrator', 'high']],
+    ['codex-cli integrator high (with retry context)', ['--rigor', 'standard', '--run-id', retryRunId, '--stage', 'integration', '--model', 'gpt-6-luna', diverged, ref, 'codex-cli', 'integrator', 'high']],
+  ]) {
+    const ok = runPreflight(args)
+    assert.equal(ok.status, 0, `${label}: ${ok.stderr}`)
+    assert.equal(ok.stdout.trim(), 'ok', label)
+  }
+  for (const [label, args, expected] of [
+    ['codex-cli invalid role', [diverged, ref, 'codex-cli', 'bogus-role', 'high'], 'dispatch-preflight: unsupported-role'],
+    ['codex-cli integrator invalid effort', [diverged, ref, 'codex-cli', 'integrator', 'minimal'], 'dispatch-preflight: unsupported-effort'],
+    ['codex-cli integrator untrusted ref', [diverged, 'refs/heads/main', 'codex-cli', 'integrator', 'high'], 'dispatch-preflight: registry-snapshot-unavailable'],
+  ]) {
+    const denied = runPreflight(args)
+    assert.equal(denied.status, 1, `${label}: expected refusal, got ${denied.status}: ${denied.stdout} ${denied.stderr}`)
+    assert.equal(denied.stdout, '', label)
+    assert.equal(denied.stderr.trimEnd().split('\n')[0], expected, label)
+  }
 
   // Table: malformed/empty/null/wrong-version state, dangling symlink, and unknown run id must fail closed.
   const badStateRunId = 'run-1915-bad-state'

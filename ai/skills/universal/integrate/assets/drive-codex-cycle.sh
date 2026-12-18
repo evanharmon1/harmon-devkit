@@ -254,7 +254,7 @@ fi
 # An initial cycle has no state to carry. For existing state the checker owns
 # proof and error classification: only 17 permits the ordinary path.
 if [ "$carry_policy" != fresh ] && { [ -e "$state" ] || [ -L "$state" ]; }; then
-    if "$checker" carry --state "$state" --head "$head" --run-id "$run_id" --repo-dir "$repo_dir"; then
+    if "$checker" carry --state "$state" --head "$head" --run-id "$run_id" --record "$record" --repo-dir "$repo_dir"; then
         capture carry
         "$checker" check --state "$state" --run-id "$run_id" --repo-dir "$repo_dir" --actor-id 199175422
         exit 0

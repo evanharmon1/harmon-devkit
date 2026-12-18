@@ -15,8 +15,10 @@ import { fileURLToPath } from 'node:url'
 import { terminalReviewHistory } from './checker-cycle-history.mjs'
 
 export const AUTHORITY_NOTE_PREFIX = 'integration-review-authority v1'
+export const RETAINED_TERMINAL_SETTLEMENT = 'retained-terminal-review'
 const SHA = /^[0-9a-f]{64}$/
 const SHA40 = /^[0-9a-f]{40}$/
+const RES_ID = /^[0-9a-f]{32}$/
 const POSITIVE = /^[1-9][0-9]*$/
 
 export function digestBytes(bytes) {
@@ -43,6 +45,74 @@ function validState(state) {
     Number.isSafeInteger(state.charged_cycles) && state.charged_cycles >= 0 &&
     Number.isSafeInteger(state.exempt_cycles) && state.exempt_cycles >= 0 &&
     Number.isSafeInteger(state.attempt) && state.attempt >= 1
+}
+
+function isCodexReviewCommentState(state) {
+  return (state?.finder?.slug ?? 'codex-cloud') === 'codex-cloud' &&
+    (state?.finder?.trigger_mechanism ?? 'review-comment') === 'review-comment' &&
+    (state?.finder?.trigger_body ?? '@codex review') === '@codex review'
+}
+
+export function isCleanTerminalCodexAttach(state) {
+  return validState(state) && isCodexReviewCommentState(state) &&
+    state.phase === 'attached' && POSITIVE.test(String(state.trigger_comment_id ?? '')) &&
+    state.carry == null && state.quota_exhausted_at == null &&
+    state.last_reviewed_head === state.head && state.last_reviewed_verdict === 'clean' &&
+    state.charged_cycles + state.exempt_cycles >= 1 &&
+    state.attempt === 1
+}
+
+function matchesPrBinding(record, state) {
+  const binding = record?.pr_bindings?.at(-1)
+  try {
+    const url = new URL(binding?.url)
+    const prMatches = record?.pr === undefined ||
+      (Number(record.pr?.number) === Number(binding?.number) && record.pr?.url === binding?.url)
+    return prMatches && Number(binding?.number) === Number(state?.pr) &&
+      url.pathname.replace(/^\/+|\/+$/g, '').toLowerCase() === `${state?.repo}/pull/${state?.pr}`.toLowerCase()
+  } catch {
+    return false
+  }
+}
+
+function sameReservationId(left, right) {
+  if (left?.reservation_id == null) return right?.reservation_id == null
+  return RES_ID.test(left.reservation_id) && right?.reservation_id === left.reservation_id
+}
+
+export function matchingReservesForAttach(prior, attachSnapshot) {
+  return prior.filter((entry) => entry.kind === 'reserve' &&
+    entry.authority.snapshot.run_id === attachSnapshot.run_id &&
+    sameReservationId(entry.authority.snapshot, attachSnapshot) &&
+    stable(reservationControls(entry.authority.snapshot)) === stable(reservationControls(attachSnapshot)))
+}
+
+// Non-recursive receipt check safe inside validateAuthority (which runs during
+// retainedAuthorities -> checkerCycleHistory -> terminalReviewHistory).
+export function hasAdmittedReceiptForCycle(record, snapshot, options) {
+  if (!record || !options?.common || !options?.runId) return false
+  const finder = snapshot?.finder?.slug ?? 'codex-cloud'
+  const cycleOrdinal = Number(snapshot?.charged_cycles) + Number(snapshot?.exempt_cycles)
+  if (!Number.isSafeInteger(cycleOrdinal) || cycleOrdinal < 1) return false
+  if (finder === 'codex-cloud' && cycleOrdinal === 1 &&
+      Array.isArray(record.checker_cycle_receipts) && record.checker_cycle_receipts.length > 0) {
+    return true
+  }
+  const recordDir = join(options.common, 'dev-flow-v2', 'runs', options.runId)
+  for (const entry of record.receipts ?? []) {
+    if (entry?.kind !== 'pass' || !/^integration-r[1-9][0-9]*-integrator$/.test(entry.file ?? '')) continue
+    const passFile = join(recordDir, 'passes', `${entry.file}.json`)
+    if (!existsSync(passFile)) continue
+    const pass = parseJson(readFileSync(passFile))
+    if (pass?.run?.run_id !== record.run_id || pass.role !== 'integrator' || pass.status !== 'completed') continue
+    const cycles = []
+    if (pass.payload?.codex_cycle) cycles.push({ finder: 'codex-cloud', ...pass.payload.codex_cycle })
+    for (const item of pass.payload?.finder_cycles ?? []) {
+      if (item && typeof item === 'object') cycles.push(item)
+    }
+    if (cycles.some((cycle) => cycle.finder === finder && Number(cycle.cycle) === cycleOrdinal)) return true
+  }
+  return false
 }
 
 function authorityPath(common, runId, path, digest) {
@@ -131,7 +201,12 @@ export function authorityIdentity(authority) {
   // A released, untriggered reservation refunds its cycle and attempt. Its
   // replacement is a distinct reservation even at those same coordinates.
   if (kind === 'reserve') return `${kind}:${authorityCoordinate(snapshot)}:${snapshot.reserved_at ?? ''}`
-  if (kind === 'settle') return `${kind}:${authorityCoordinate(snapshot)}:${snapshot.reservation_id ?? ''}`
+  if (kind === 'settle') {
+    if (snapshot.settlement_kind === RETAINED_TERMINAL_SETTLEMENT) {
+      return `${kind}:${RETAINED_TERMINAL_SETTLEMENT}:${authorityCoordinate(snapshot)}:${snapshot.trigger_comment_id ?? ''}:${snapshot.reserved_at ?? ''}`
+    }
+    return `${kind}:${authorityCoordinate(snapshot)}:${snapshot.reservation_id ?? ''}`
+  }
   if (kind !== 'carry') return `${kind}:${authorityCoordinate(snapshot)}:${snapshot.trigger_comment_id ?? ''}`
   const carry = snapshot.carry ?? {}
   return `${kind}:${authorityCoordinate(snapshot)}:${carry.from_head ?? ''}:${carry.attests_head ?? ''}:${carry.generation ?? ''}:${parent}`
@@ -525,16 +600,59 @@ export function validateAuthority(authority, prior = [], record = null, options 
   const parentDigest = authority.parent_authority_digest
   if (parentDigest !== undefined && !SHA.test(parentDigest)) throw new Error('authority parent selector is not an immutable authority digest')
   if (kind === 'settle') {
-    const reserve = currentAuthorityFrontier(prior, snapshot)
-    const retained = reserve?.authority.snapshot
-    const binding = record?.pr_bindings?.at(-1)
+    const frontier = currentAuthorityFrontier(prior, snapshot)
+    const retained = frontier?.authority.snapshot
     const spent = snapshot.spent_reservations
-    if (reserve?.kind !== 'reserve' || parentDigest !== reserve.digest ||
-        !/^[0-9a-f]{32}$/.test(snapshot.reservation_id ?? '') ||
+    if (snapshot.settlement_kind === RETAINED_TERMINAL_SETTLEMENT) {
+      const reserves = retained ? matchingReservesForAttach(prior, retained) : []
+      const cycleOrdinal = snapshot.charged_cycles + snapshot.exempt_cycles
+      const duplicateCycle = prior.some((entry) => entry.kind === 'settle' &&
+        chronologyIdentity(entry.authority.snapshot) === chronologyIdentity(snapshot) &&
+        entry.authority.snapshot.charged_cycles + entry.authority.snapshot.exempt_cycles === cycleOrdinal)
+      const requestedOk = typeof snapshot.requested_at !== 'string' || !Number.isFinite(Date.parse(snapshot.requested_at)) ||
+        Date.parse(spent?.[0]?.settled_at) >= Date.parse(snapshot.requested_at)
+      if (retained && hasAdmittedReceiptForCycle(record, retained, options)) {
+        throw new Error('retained terminal review settlement refused: cycle already has an admitted receipt')
+      }
+      if (Number(retained?.attempt) !== 1 || Number(snapshot.attempt) !== 1) {
+        throw new Error('retained terminal review settlement applies only to single-attempt (attempt 1) clean Codex cycles')
+      }
+      if (frontier?.kind !== 'attach' || parentDigest !== frontier.digest ||
+          !isCleanTerminalCodexAttach(retained) || reserves.length !== 1 ||
+          duplicateCycle ||
+          snapshot.run_id !== record?.run_id || snapshot.run_id !== retained.run_id ||
+          !matchesPrBinding(record, snapshot) ||
+          !sameReservationId(retained, snapshot) ||
+          stable(reservationControls(snapshot)) !== stable(reservationControls(retained)) ||
+          stable(requestControls(snapshot)) !== stable(requestControls(retained)) ||
+          snapshot.charged_cycles !== retained.charged_cycles || snapshot.exempt_cycles !== retained.exempt_cycles ||
+          snapshot.phase !== 'spent' || snapshot.carry != null || snapshot.quota_exhausted_at != null ||
+          snapshot.last_reviewed_head !== retained.head || snapshot.last_reviewed_verdict !== 'clean' ||
+          !SHA40.test(snapshot.settlement_head ?? '') || snapshot.settlement_head === snapshot.head ||
+          !isCodexReviewCommentState(snapshot) ||
+          !Array.isArray(spent) || spent.length !== 1 ||
+          spent[0].head !== snapshot.head || spent[0].attempt !== snapshot.attempt ||
+          spent[0].reserved_at !== snapshot.reserved_at ||
+          String(spent[0].trigger_comment_id ?? '') !== String(snapshot.trigger_comment_id) ||
+          !sameReservationId(snapshot, spent[0]) ||
+          spent[0].run_id !== snapshot.run_id ||
+          typeof spent[0].reason !== 'string' || spent[0].reason.trim() === '' ||
+          !(Date.parse(spent[0].settled_at) >= Date.parse(snapshot.reserved_at)) ||
+          !(Date.parse(spent[0].settled_at) >= Date.parse(frontier.authority.captured_at)) ||
+          !requestedOk ||
+          !(Date.parse(authority.captured_at) >= Date.parse(spent[0].settled_at))) {
+        throw new Error('retained terminal review settlement does not bind the exact unreceipted clean Codex review and unchanged spend')
+      }
+      return
+    }
+    if (snapshot.settlement_kind !== undefined) {
+      throw new Error('settlement has an unknown settlement_kind')
+    }
+    if (frontier?.kind !== 'reserve' || parentDigest !== frontier.digest ||
+        !RES_ID.test(snapshot.reservation_id ?? '') ||
         snapshot.reservation_id !== retained.reservation_id ||
         snapshot.run_id !== record?.run_id || snapshot.run_id !== retained.run_id ||
-        binding?.number !== snapshot.pr ||
-        new URL(binding.url).pathname !== `/${snapshot.repo}/pull/${snapshot.pr}` ||
+        !matchesPrBinding(record, snapshot) ||
         stable(reservationControls(snapshot)) !== stable(reservationControls(retained)) ||
         snapshot.charged_cycles !== retained.charged_cycles || snapshot.exempt_cycles !== retained.exempt_cycles ||
         snapshot.phase !== 'spent' || snapshot.post_intent !== true || snapshot.trigger_comment_id != null ||
@@ -718,8 +836,36 @@ export function assertTerminalReviewReceipted(record, state, { recordDir, catchU
         ? cycle.trigger_comment_id == null : String(cycle.trigger_comment_id) === String(state.trigger_comment_id)))
       .map((cycle) => item.verdict === 'clean' && cycle.exit_code === 0))
   const label = `${finder} cycle ${state.charged_cycles + state.exempt_cycles} at ${head}`
-  if (receipts.length === 0) throw new Error(`integration-receipt-required: ${label} is terminal but unreceipted; run integration-review-capture (reserve then terminal attach), dispatch the integrator and run receipt before catch-up or remediation. If reserve authority was never captured, stop for owner recovery; never invent a historical pass or reset counters.`)
+  if (receipts.length === 0) {
+    if (!requireClean && recordDir) {
+      const entries = retainedAuthorities(record, { common: resolve(recordDir, '../../..'), runId: record.run_id })
+      if (settledTerminalReview(state, entries)) return 'settled'
+    }
+    throw new Error(`integration-receipt-required: ${label} is terminal but unreceipted; run integration-review-capture (reserve then terminal attach), dispatch the integrator and run receipt before catch-up or remediation. If reserve authority was never captured, stop for owner recovery; never invent a historical pass or reset counters.`)
+  }
   if (requireClean && !receipts.includes(true)) throw new Error(`integration-clean-receipt-required: ${label} has no admitted clean receipt; admit a clean replay receipt while this head is still current`)
+  return 'receipted'
+}
+
+// Exact match against an owner-retained clean terminal Codex review settlement.
+// Spent history settles cycle debt for reserve/remediation only; it is never
+// a completed review receipt and never authorizes a carry.
+export function settledTerminalReview(state, entries) {
+  if (!isCleanTerminalCodexAttach(state)) return false
+  return entries.some((entry) => {
+    if (entry.kind !== 'settle' || entry.authority.snapshot.settlement_kind !== RETAINED_TERMINAL_SETTLEMENT) return false
+    const attach = entries.find((item) => item.digest === entry.authority.parent_authority_digest)
+    if (attach?.kind !== 'attach') return false
+    const retained = attach.authority.snapshot
+    return retained.run_id === state.run_id &&
+      sameReservationId(retained, state) &&
+      retained.charged_cycles === state.charged_cycles &&
+      retained.exempt_cycles === state.exempt_cycles &&
+      retained.last_reviewed_head === state.last_reviewed_head &&
+      retained.last_reviewed_verdict === state.last_reviewed_verdict &&
+      stable(reservationControls(retained)) === stable(reservationControls(state)) &&
+      stable(requestControls(retained)) === stable(requestControls(state))
+  })
 }
 
 // An omitted or empty set means every finder is gating.
@@ -749,21 +895,31 @@ export function unreceiptedReviewReservations(record, entries, { recordDir, advi
     !remediationCycleReceipted(record, entry.authority.snapshot, recordDir, advisoryFinders))
 }
 
-// A settlement pays only its own immutable reserve or the first attempt that
-// its retained retry explicitly extends. It is spend accounting, never review.
+// A settlement pays only its own immutable reserve, its retained clean terminal
+// attach's reserve, or the first attempt that a retained retry explicitly
+// extends. It is spend accounting, never review.
 export function settledReviewReservation(reserve, entries) {
   return entries.some((entry) => {
     if (entry.kind !== 'settle') return false
     const paid = entries.find((item) => item.digest === entry.authority.parent_authority_digest)
-    if (paid?.kind !== 'reserve') return false
-    if (paid.digest === reserve.digest) return true
-    if (paid.authority.snapshot.attempt !== 2 || reserve.authority.snapshot.attempt !== 1) return false
-    const origin = entries.find((item) => item.digest === paid.authority.parent_authority_digest)
-    return origin?.kind === 'attach' &&
-      !['clean', 'findings'].includes(origin.authority.snapshot.last_reviewed_verdict) &&
-      origin.authority.snapshot.run_id === reserve.authority.snapshot.run_id &&
-      origin.authority.snapshot.reservation_id === reserve.authority.snapshot.reservation_id &&
-      stable(reservationControls(origin.authority.snapshot)) === stable(reservationControls(reserve.authority.snapshot))
+    if (paid?.kind === 'reserve') {
+      if (paid.digest === reserve.digest) return true
+      if (paid.authority.snapshot.attempt !== 2 || reserve.authority.snapshot.attempt !== 1) return false
+      const origin = entries.find((item) => item.digest === paid.authority.parent_authority_digest)
+      return origin?.kind === 'attach' &&
+        !['clean', 'findings'].includes(origin.authority.snapshot.last_reviewed_verdict) &&
+        origin.authority.snapshot.run_id === reserve.authority.snapshot.run_id &&
+        origin.authority.snapshot.reservation_id === reserve.authority.snapshot.reservation_id &&
+        stable(reservationControls(origin.authority.snapshot)) === stable(reservationControls(reserve.authority.snapshot))
+    }
+    if (paid?.kind === 'attach' && entry.authority.snapshot.settlement_kind === RETAINED_TERMINAL_SETTLEMENT) {
+      const attach = paid.authority.snapshot
+      return attach.attempt === 1 && reserve.authority.snapshot.attempt === 1 &&
+        reserve.authority.snapshot.run_id === attach.run_id &&
+        sameReservationId(reserve.authority.snapshot, attach) &&
+        stable(reservationControls(reserve.authority.snapshot)) === stable(reservationControls(attach))
+    }
+    return false
   })
 }
 
@@ -822,6 +978,7 @@ export function assertRemediationReviewSettled(record, state, entries, { recordD
     entry.authority.snapshot.reservation_id === state.reservation_id &&
     stable(reservationControls(entry.authority.snapshot)) === stable(reservationControls(state)) &&
     settledReviewReservation(entry, entries))) return
+  if (settledTerminalReview(state, entries)) return
   if (reserves.some((entry) => releasedUnusedReviewReservation(entry, state, entries))) return
   if (!reserves.some((entry) => stable(reservationControls(entry.authority.snapshot)) === stable(reservationControls(state)))) {
     throw new Error('uncaptured reservation: live reservation has no retained reserve authority')
@@ -844,10 +1001,11 @@ function isCliEntry() {
 if (isCliEntry()) {
   try {
     const [command, recordDir, stateFile, catchUpHead, ...extra] = process.argv.slice(2)
-    const validCommand = (command === 'require-receipt' && catchUpHead === undefined) ||
+    const settlementProbe = command === 'require-reserve-eligible' || command === 'require-carry-eligible'
+    const validCommand = ((command === 'require-receipt' || settlementProbe) && catchUpHead === undefined) ||
       (command === 'require-catch-up-receipt' && SHA40.test(catchUpHead ?? ''))
     if (!validCommand || !recordDir || !stateFile || extra.length > 0) {
-      throw new Error('usage: integrator-review-authority.mjs require-receipt RECORD_DIR STATE_FILE | require-catch-up-receipt RECORD_DIR STATE_FILE HEAD')
+      throw new Error('usage: integrator-review-authority.mjs require-receipt RECORD_DIR STATE_FILE | require-reserve-eligible RECORD_DIR STATE_FILE | require-carry-eligible RECORD_DIR STATE_FILE | require-catch-up-receipt RECORD_DIR STATE_FILE HEAD')
     }
     const current = readJson(join(recordDir, 'run.json'))
     const state = readJson(stateFile)
@@ -856,7 +1014,13 @@ if (isCliEntry()) {
       const binding = record.pr_bindings?.at(-1)
       return binding?.number === state.pr && new URL(binding.url).pathname === `/${state.repo}/pull/${state.pr}`
     }
-    if (!matchesBinding(current)) throw new Error('checker state does not match the run PR binding')
+    // A legacy owner can capture requests and retry before bind-pr. Only
+    // reserve may probe such history. Carry and receipts still need a binding.
+    const unboundProbe = command === 'require-reserve-eligible' && current.pr == null &&
+      (current.pr_bindings === undefined || (Array.isArray(current.pr_bindings) && current.pr_bindings.length === 0))
+    if (!unboundProbe && (!matchesBinding(current) || (settlementProbe && !matchesPrBinding(current, state)))) {
+      throw new Error('checker state does not match the run PR binding')
+    }
     let ownerDir = recordDir
     let record = current
     if (state.run_id !== current.run_id) {
@@ -885,8 +1049,38 @@ if (isCliEntry()) {
         throw new Error('previous run checker state has no terminal review to receipt')
       }
     }
-    retainedAuthorities(record, { common: resolve(ownerDir, '../../..'), runId: record.run_id })
-    assertTerminalReviewReceipted(record, state, { recordDir: ownerDir, catchUpHead })
+    if (settlementProbe) {
+      if (record.interventions !== undefined && !Array.isArray(record.interventions)) {
+        throw new Error('malformed retained authority intervention collection')
+      }
+      const entries = retainedAuthorities(record, { common: resolve(ownerDir, '../../..'), runId: record.run_id })
+      // retainedAuthorities authenticates the entire chain, including the PR
+      // binding of every settlement. Pre-binding captures must belong to the
+      // same run and PR even when several finders share a cycle coordinate.
+      for (const { kind, authority: { snapshot } } of entries) {
+        if (snapshot.run_id !== record.run_id) throw new Error('retained authority belongs to a different run')
+        if (unboundProbe && kind !== 'reserve' && kind !== 'attach') {
+          throw new Error('retained authority requires a PR binding')
+        }
+        if (snapshot.repo !== state.repo || snapshot.pr !== state.pr) {
+          // A rebound run can retain captures for a previous bound PR.
+          if (unboundProbe || !record.pr_bindings.some((binding) => matchesPrBinding({ pr_bindings: [binding] }, snapshot))) {
+            throw new Error('retained authority belongs to a different PR')
+          }
+        }
+      }
+      const cycleOrdinal = Number(state.charged_cycles) + Number(state.exempt_cycles)
+      if (settledTerminalReview(state, entries) ||
+          entries.some((entry) => entry.kind === 'settle' &&
+            chronologyIdentity(entry.authority.snapshot) === chronologyIdentity(state) &&
+            (entry.authority.snapshot.head === state.head ||
+             entry.authority.snapshot.charged_cycles + entry.authority.snapshot.exempt_cycles === cycleOrdinal))) {
+        throw new Error('integration-settled-review-no-carry: this review cycle was settled as spent history and cannot be carried; reserve a fresh cycle')
+      }
+    } else {
+      const mode = assertTerminalReviewReceipted(record, state, { recordDir: ownerDir, catchUpHead })
+      if (command === 'require-receipt' && mode === 'settled') process.stdout.write('settled\n')
+    }
   } catch (error) {
     process.stderr.write(`${error.message}\n`)
     process.exitCode = 1

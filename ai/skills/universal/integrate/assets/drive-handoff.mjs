@@ -340,9 +340,10 @@ async function main(o, bind, note) {
   if (!alreadyPromoted && !resultFile) {
     const integrationCap = policyCaps.integration
     const needCodex = codexRequired(entry, policy, integrationCap)
-    const checkerOnlyFastPath = !hasIntegratorPass && needCodex && Number.isInteger(integrationCap) && integrationCap > 0 && Boolean(codexStatePath && codexRepoDir)
+    const hasSettledAuthority = (entry.interventions ?? []).some((item) => item?.kind === 'other' && typeof item?.note === 'string' && item.note.startsWith('integration-review-authority v1 settle '))
+    const checkerOnlyFastPath = !hasIntegratorPass && !hasSettledAuthority && needCodex && Number.isInteger(integrationCap) && integrationCap > 0 && Boolean(codexStatePath && codexRepoDir)
     if (!checkerOnlyFastPath) {
-      stop(EXIT.blocked, 'omitting --result requires a genuine checker-only run (no integrator passes in passes/, codex-cloud required, positive integration cap, and --codex-state/--codex-repo-dir)')
+      stop(EXIT.blocked, 'omitting --result requires a genuine checker-only run (no integrator passes in passes/, no settled review history, codex-cloud required, positive integration cap, and --codex-state/--codex-repo-dir)')
     }
   }
 
@@ -772,7 +773,7 @@ async function main(o, bind, note) {
       const carryRes = run('bash', [
         join(here, 'check-codex-cloud-review.sh'), 'carry',
         '--state', codexStatePath, '--head', targetHead,
-        '--run-id', o['run-id'], '--repo-dir', codexRepoDir,
+        '--run-id', o['run-id'], '--record', directory, '--repo-dir', codexRepoDir,
       ])
       checkTimeout('check-codex-cloud-review carry', carryRes)
       if (carryRes.stderr) process.stderr.write(carryRes.stderr)

@@ -1050,4 +1050,268 @@ assert.throws(()=>assertFinderOrdinals(retained,replacementPass,runRoot),/integr
 replacementPass.payload.settled_at='2026-10-01T00:04:00Z'
 assert.doesNotThrow(()=>assertFinderOrdinals(retained,replacementPass,runRoot))
 console.log('settlement exact identity, counter and uncaptured-frontier guards OK')
+
+// Retained clean terminal Codex review settlement (harmon-devkit#1928):
+// validates immutable reserve + clean terminal attach lineage, rejects every
+// non-clean / nonterminal / ambiguous / already-receipted / mutated shape,
+// settles debt without granting carry or catch-up clean-receipt eligibility.
+const {
+  RETAINED_TERMINAL_SETTLEMENT,
+  settledTerminalReview,
+  assertTerminalReviewReceipted,
+} = await import(pathToFileURL(process.env.AUTHORITY).href)
+const { spawnSync } = await import('node:child_process')
+
+const rtrCommon = join(process.env.AUTH_UNIT_DIR, 'retained-terminal-settlement')
+const rtrRunId = 'run-rtr-unit'
+const rtrRunDir = join(rtrCommon, 'dev-flow-v2', 'runs', rtrRunId)
+mkdirSync(join(rtrRunDir, 'rulings'), { recursive: true })
+mkdirSync(join(rtrRunDir, 'passes'), { recursive: true })
+const rtrBase = {
+  repo: 'example/repo',
+  pr: 493,
+  run_id: rtrRunId,
+  head: 'a'.repeat(40),
+  reservation_id: '5'.repeat(32),
+  reserved_at: '2026-10-01T00:00:00Z',
+  attempt: 1,
+  charged_cycles: 1,
+  exempt_cycles: 0,
+  phase: 'reserved',
+  trigger_comment_id: null,
+  timeout_min: 15,
+  finder: { slug: 'codex-cloud', trigger_mechanism: 'review-comment', trigger_body: '@codex review' },
+}
+const rtrAttachState = {
+  ...rtrBase,
+  phase: 'attached',
+  trigger_comment_id: '200',
+  first_trigger_comment_id: '200',
+  requested_at: '2026-10-01T00:01:00Z',
+  last_reviewed_head: rtrBase.head,
+  last_reviewed_verdict: 'clean',
+  last_reviewed_base_sha: '9'.repeat(40),
+}
+const rtrRecord = {
+  run_id: rtrRunId,
+  pr: { number: 493, url: 'https://github.com/example/repo/pull/493' },
+  pr_bindings: [{ number: 493, url: 'https://github.com/example/repo/pull/493' }],
+  receipts: [],
+  checker_cycle_receipts: [],
+  interventions: [],
+}
+const rtrResEntry = { kind: 'reserve', digest: 'a'.repeat(64), authority: { schema: 1, kind: 'reserve', captured_at: '2026-10-01T00:00:10Z', snapshot: rtrBase } }
+const rtrAttEntry = { kind: 'attach', digest: 'b'.repeat(64), authority: { schema: 1, kind: 'attach', captured_at: '2026-10-01T00:05:00Z', previous_authority_digest: rtrResEntry.digest, snapshot: rtrAttachState } }
+const rtrSpent = {
+  head: rtrAttachState.head,
+  attempt: 1,
+  reserved_at: rtrAttachState.reserved_at,
+  trigger_comment_id: rtrAttachState.trigger_comment_id,
+  reservation_id: rtrAttachState.reservation_id,
+  run_id: rtrRunId,
+  settled_at: '2026-10-01T00:06:00Z',
+  reason: 'PR head advanced via signed base merge before receipt',
+}
+const rtrSettle = {
+  schema: 1,
+  kind: 'settle',
+  captured_at: '2026-10-01T00:06:00Z',
+  previous_authority_digest: rtrAttEntry.digest,
+  parent_authority_digest: rtrAttEntry.digest,
+  snapshot: {
+    ...rtrAttachState,
+    phase: 'spent',
+    settlement_kind: RETAINED_TERMINAL_SETTLEMENT,
+    settlement_head: 'b'.repeat(40),
+    spent_reservations: [rtrSpent],
+  },
+}
+const rtrOpts = { common: rtrCommon, runId: rtrRunId }
+assert.doesNotThrow(() => validateAuthority(rtrSettle, [rtrResEntry, rtrAttEntry], rtrRecord, rtrOpts))
+assert.throws(() => validateAuthority({ ...rtrSettle, snapshot: { ...rtrSettle.snapshot, settlement_kind: 'bogus' } }, [rtrResEntry, rtrAttEntry], rtrRecord, rtrOpts), /unknown settlement_kind/)
+
+// Rejection mutations on retained-terminal-review settlement.
+const rtrMutations = [
+  ['wrong parent digest', (a) => { a.parent_authority_digest = 'f'.repeat(64) }],
+  ['findings verdict', (a, p) => { p[1].authority.snapshot.last_reviewed_verdict = 'findings'; a.snapshot.last_reviewed_verdict = 'findings' }],
+  ['nonterminal attach', (a, p) => { delete p[1].authority.snapshot.last_reviewed_verdict; delete a.snapshot.last_reviewed_verdict }],
+  ['missing reserve', (a, p) => { p.splice(0, 1) }],
+  ['ambiguous duplicate reserve', (a, p) => { p.unshift({ ...rtrResEntry, digest: 'c'.repeat(64) }) }],
+  ['non-Codex finder', (a, p) => { p[0].authority.snapshot.finder.slug = 'other'; p[1].authority.snapshot.finder.slug = 'other'; a.snapshot.finder.slug = 'other' }],
+  ['requested-reviewer finder', (a, p) => { p[0].authority.snapshot.finder.trigger_mechanism = 'requested-reviewer'; p[1].authority.snapshot.finder.trigger_mechanism = 'requested-reviewer'; a.snapshot.finder.trigger_mechanism = 'requested-reviewer' }],
+  ['changed spend', (a) => { a.snapshot.charged_cycles = 0; a.snapshot.exempt_cycles = 1 }],
+  ['unchanged settlement head', (a) => { a.snapshot.settlement_head = a.snapshot.head }],
+  ['wrong phase', (a) => { a.snapshot.phase = 'attached' }],
+  ['carry present', (a) => { a.snapshot.carry = { from_head: 'a'.repeat(40), attests_head: 'b'.repeat(40) } }],
+  ['quota exhausted', (a, p) => { p[1].authority.snapshot.quota_exhausted_at = '2026-10-01T00:04:00Z'; a.snapshot.quota_exhausted_at = '2026-10-01T00:04:00Z' }],
+  ['empty reason', (a) => { a.snapshot.spent_reservations[0].reason = '   ' }],
+  ['settled before attach capture', (a) => { a.snapshot.spent_reservations[0].settled_at = '2026-10-01T00:04:59Z' }],
+  ['settled after capture', (a) => { a.snapshot.spent_reservations[0].settled_at = '2026-10-01T00:07:00Z' }],
+  ['wrong trigger id in spent', (a) => { a.snapshot.spent_reservations[0].trigger_comment_id = '999' }],
+  ['wrong reservation id in spent', (a) => { a.snapshot.spent_reservations[0].reservation_id = '9'.repeat(32) }],
+  ['duplicate spent entries', (a) => { a.snapshot.spent_reservations.push({ ...rtrSpent }) }],
+  ['mismatched PR binding', (a, p, r) => { r.pr.number = 494; r.pr_bindings[0].number = 494 }],
+]
+for (const [label, mutate] of rtrMutations) {
+  const cand = structuredClone(rtrSettle)
+  const prior = structuredClone([rtrResEntry, rtrAttEntry])
+  const rec = structuredClone(rtrRecord)
+  mutate(cand, prior, rec)
+  assert.throws(() => validateAuthority(cand, prior, rec, rtrOpts), /retained terminal|settlement/, label)
+}
+// Already receipted (either via checker_cycle_receipts or via a completed
+// integrator pass) must emit a distinct duplicate-receipt refusal.
+assert.throws(
+  () => validateAuthority(rtrSettle, [rtrResEntry, rtrAttEntry], { ...rtrRecord, checker_cycle_receipts: [{ seq: 0 }] }, rtrOpts),
+  /already has an admitted receipt/,
+  'already receipted checker_cycle_receipts',
+)
+writeFileSync(join(rtrRunDir, 'passes', 'integration-r1-integrator.json'), JSON.stringify({
+  run: { run_id: rtrRunId }, role: 'integrator', status: 'completed',
+  payload: { codex_cycle: { cycle: 1, head: rtrBase.head, exit_code: 0 } },
+}))
+assert.throws(
+  () => validateAuthority(rtrSettle, [rtrResEntry, rtrAttEntry], { ...rtrRecord, receipts: [{ kind: 'pass', file: 'integration-r1-integrator' }] }, rtrOpts),
+  /already has an admitted receipt/,
+  'already receipted integrator pass',
+)
+
+// Multi-attempt (attempt 2) clean terminal Codex review settlement is rejected:
+// recovery is intentionally restricted to single-attempt (attempt 1) cycles.
+const rtrA1Attach = {
+  kind: 'attach',
+  digest: 'd'.repeat(64),
+  authority: {
+    schema: 1, kind: 'attach', captured_at: '2026-10-01T00:02:00Z',
+    snapshot: { ...rtrBase, phase: 'attached', trigger_comment_id: '200', first_trigger_comment_id: '200', requested_at: '2026-10-01T00:01:00Z' },
+  },
+}
+const rtrA2Base = {
+  ...rtrBase,
+  attempt: 2,
+  reservation_id: '6'.repeat(32),
+  reserved_at: '2026-10-01T00:18:00Z',
+  first_trigger_comment_id: '200',
+}
+const rtrA2Reserve = {
+  kind: 'reserve',
+  digest: 'e'.repeat(64),
+  authority: { schema: 1, kind: 'reserve', captured_at: '2026-10-01T00:18:10Z', parent_authority_digest: rtrA1Attach.digest, snapshot: rtrA2Base },
+}
+const rtrA2AttachState = {
+  ...rtrA2Base,
+  phase: 'attached',
+  trigger_comment_id: '201',
+  requested_at: '2026-10-01T00:19:00Z',
+  last_reviewed_head: rtrA2Base.head,
+  last_reviewed_verdict: 'clean',
+  last_reviewed_base_sha: '9'.repeat(40),
+}
+const rtrA2Attach = {
+  kind: 'attach',
+  digest: 'f'.repeat(64),
+  authority: { schema: 1, kind: 'attach', captured_at: '2026-10-01T00:22:00Z', snapshot: rtrA2AttachState },
+}
+const rtrA2Settle = {
+  schema: 1,
+  kind: 'settle',
+  captured_at: '2026-10-01T00:25:00Z',
+  previous_authority_digest: rtrA2Attach.digest,
+  parent_authority_digest: rtrA2Attach.digest,
+  snapshot: {
+    ...rtrA2AttachState,
+    phase: 'spent',
+    settlement_kind: RETAINED_TERMINAL_SETTLEMENT,
+    settlement_head: 'b'.repeat(40),
+    spent_reservations: [{
+      head: rtrA2AttachState.head,
+      attempt: 2,
+      reserved_at: rtrA2AttachState.reserved_at,
+      trigger_comment_id: '201',
+      reservation_id: rtrA2AttachState.reservation_id,
+      run_id: rtrRunId,
+      settled_at: '2026-10-01T00:25:00Z',
+      reason: 'retry cycle clean before signed head move',
+    }],
+  },
+}
+const rtrA2Prior = [rtrResEntry, rtrA1Attach, rtrA2Reserve, rtrA2Attach]
+assert.throws(() => validateAuthority(rtrA2Settle, rtrA2Prior, rtrRecord, rtrOpts), /single-attempt \(attempt 1\)/)
+const rtrA2Entries = [...rtrA2Prior, { kind: 'settle', digest: '0'.repeat(64), authority: rtrA2Settle }]
+assert.equal(settledTerminalReview(rtrA2AttachState, rtrA2Entries), false)
+assert.equal(settledReviewReservation(rtrA2Reserve, rtrA2Entries), false)
+assert.equal(settledReviewReservation(rtrResEntry, rtrA2Entries), false)
+
+// Attempt-1 retained-terminal-review settlement discharges attempt-1 reserve debt.
+const rtrA1Entries = [rtrResEntry, rtrAttEntry, { kind: 'settle', digest: '0'.repeat(64), authority: rtrSettle }]
+assert.equal(settledTerminalReview(rtrAttachState, rtrA1Entries), true)
+assert.equal(settledReviewReservation(rtrResEntry, rtrA1Entries), true)
+assert.deepEqual(unreceiptedReviewReservations(rtrRecord, rtrA1Entries), [])
+assert.doesNotThrow(() => assertRemediationReviewSettled(rtrRecord, rtrAttachState, rtrA1Entries))
+
+// Persist a real attempt-1 retained-terminal-review chain on disk to exercise
+// assertTerminalReviewReceipted + CLI require-receipt / require-catch-up-receipt / require-carry-eligible.
+let rtrPrev = null
+const rtrDiskRec = structuredClone(rtrRecord)
+const rtrRetain = (kind, snapshot, capturedAt, parent) => {
+  const auth = { schema: 1, kind, captured_at: capturedAt, previous_authority_digest: rtrPrev, ...(parent ? { parent_authority_digest: parent } : {}), snapshot }
+  const bytes = Buffer.from(`${JSON.stringify(auth, null, 2)}\n`)
+  const dig = digestBytes(bytes)
+  writeFileSync(join(rtrRunDir, 'rulings', dig), bytes)
+  rtrDiskRec.interventions.push({ kind: 'other', at: capturedAt, note: `${authorityNote(kind, dig)} [ruling dev-flow-v2/runs/${rtrRunId}/rulings/${dig} sha256=${dig}]` })
+  rtrPrev = dig
+  return dig
+}
+rtrRetain('reserve', rtrBase, '2026-10-01T00:00:10Z')
+const rtrAttDig = rtrRetain('attach', rtrAttachState, '2026-10-01T00:05:00Z')
+rtrRetain('settle', rtrSettle.snapshot, '2026-10-01T00:06:00Z', rtrAttDig)
+writeFileSync(join(rtrRunDir, 'run.json'), `${JSON.stringify(rtrDiskRec, null, 2)}\n`)
+const rtrStatePath = join(rtrCommon, 'state.json')
+writeFileSync(rtrStatePath, `${JSON.stringify(rtrAttachState, null, 2)}\n`)
+assert.equal(assertTerminalReviewReceipted(rtrDiskRec, rtrAttachState, { recordDir: rtrRunDir }), 'settled')
+assert.throws(
+  () => assertTerminalReviewReceipted(rtrDiskRec, rtrAttachState, { recordDir: rtrRunDir, catchUpHead: rtrAttachState.head }),
+  /integration-receipt-required/,
+  'settled terminal review must never satisfy catch-up clean receipt requirement',
+)
+const cliReceipt = spawnSync(process.execPath, [process.env.AUTHORITY, 'require-receipt', rtrRunDir, rtrStatePath], { encoding: 'utf8' })
+assert.equal(cliReceipt.status, 0, cliReceipt.stderr)
+assert.equal(cliReceipt.stdout.trim(), 'settled')
+const cliCarry = spawnSync(process.execPath, [process.env.AUTHORITY, 'require-carry-eligible', rtrRunDir, rtrStatePath], { encoding: 'utf8' })
+assert.equal(cliCarry.status, 1)
+assert.match(cliCarry.stderr, /integration-settled-review-no-carry:/)
+// Before bind-pr the owner can retry a captured request, but cannot carry
+// it, receipt it or claim that it has been settled.
+const probeRecord = (record, command = 'require-reserve-eligible', candidate = rtrAttachState) => {
+  writeFileSync(join(rtrRunDir, 'run.json'), JSON.stringify(record))
+  writeFileSync(rtrStatePath, JSON.stringify(candidate))
+  return spawnSync(process.execPath, [process.env.AUTHORITY, command, rtrRunDir, rtrStatePath], { encoding: 'utf8' })
+}
+const capOnly = { run_id: rtrRunId, cap_authorizations: [] }
+const preBinding = { ...capOnly, pr: null, pr_bindings: [], interventions: rtrDiskRec.interventions.slice(0, 2) }
+assert.equal(probeRecord(capOnly).status, 0)
+for (const count of [1, 2]) {
+  const probe = probeRecord({ ...preBinding, interventions: preBinding.interventions.slice(0, count) })
+  assert.equal(probe.status, 0, probe.stderr)
+}
+for (const [record, command, reason, candidate] of [
+  [capOnly, 'require-receipt', /PR binding/],
+  [preBinding, 'require-receipt', /PR binding/],
+  [preBinding, 'require-carry-eligible', /PR binding/],
+  [preBinding, undefined, /different PR/, { ...rtrAttachState, pr: 494 }],
+  [{ ...preBinding, interventions: rtrDiskRec.interventions }, undefined, /settlement does not bind/],
+  [rtrDiskRec, undefined, /integration-settled-review-no-carry:/],
+  [{ ...capOnly, run_id: 'foreign' }, undefined, /cannot bind checker state/],
+  [{ ...capOnly, pr_bindings: [{ number: 494, url: 'https://github.com/example/repo/pull/494' }] }, undefined, /PR binding/],
+  [{ ...rtrDiskRec, pr: { ...rtrDiskRec.pr, number: 494 } }, undefined, /PR binding/],
+  [{ ...preBinding, interventions: preBinding.interventions.slice(1) }, undefined, /not linked/],
+  [{ ...capOnly, interventions: [{ kind: 'other', note: 'integration-review-authority v1 settle malformed' }] }, undefined, /malformed/],
+]) {
+  const refused = probeRecord(record, command, candidate)
+  assert.equal(refused.status, 1)
+  assert.match(refused.stderr, reason)
+}
+writeFileSync(join(rtrRunDir, 'run.json'), `${JSON.stringify(rtrDiskRec, null, 2)}\n`)
+writeFileSync(rtrStatePath, `${JSON.stringify(rtrAttachState, null, 2)}\n`)
+console.log('retained-terminal-review settlement validation and CLI guards OK')
 NODE
