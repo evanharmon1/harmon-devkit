@@ -3160,4 +3160,61 @@ for (const [label, base, mutate, expected] of rows) {
   }
 }
 console.log(`PASS: the finite-collection record holds its ${rows.length} rule rows (harmon-devkit#1897)`)
+
+// #2482: Codex CLI read-only integrator evidence validates cleanly (producer,
+// required checks, review threads, captured verdict) and fails closed on
+// failing required checks or unanswered review threads.
+const codexSnapshotPath = `${valid}/codex-cli-readonly-snapshot.json`
+const codexSnapshot = JSON.parse(readFileSync(codexSnapshotPath, 'utf8'))
+assert.deepEqual(codexSnapshot.producer, { harness: 'codex-cli', model: 'gpt-6-luna', tier: 'economy' })
+const emptyKnownIds = `${process.env.TEST_TMP}/codex-known-ids.json`
+writeFileSync(emptyKnownIds, '[]\n')
+for (const kind of ['envelope', 'integrator']) {
+  const ok = spawnSync(
+    process.execPath,
+    [validator, kind, codexSnapshotPath, '--run-id', codexSnapshot.run.run_id, '--initiated-by', codexSnapshot.run.initiated_by, '--known-ids', emptyKnownIds],
+    { encoding: 'utf8' }
+  )
+  assert.equal(ok.status, 0, `codex-cli ${kind} clean snapshot rejected: ${ok.stdout}${ok.stderr}`)
+}
+const codexCases = [
+  ['findings with unanswered review thread roots', (doc) => {
+    doc.payload.codex_cycle.exit_code = 10
+    doc.payload.finder_cycles[0].exit_code = 10
+    doc.payload.verdict = 'findings'
+    delete doc.payload.applied_dispositions
+    doc.payload.unanswered_thread_roots = ['88001']
+    doc.payload.findings = [{ id: 'integration-r1-codex-cloud-1', body: 'P1 check failure on edge input', source_id: '88001' }]
+    doc.payload.collection = {
+      ...doc.payload.collection,
+      complete: false,
+      incomplete: ['replies-owed'],
+      next_action: { kind: 'request-judgment', question: 'Integration findings need adjudication', responsible: 'orchestrator' },
+    }
+  }, null],
+  ['clean verdict rejects failing required check', (doc) => {
+    doc.payload.checks[0].bucket = 'fail'
+  }, 'is required but has bucket "fail", incompatible with verdict clean'],
+  ['clean verdict rejects unanswered review thread', (doc) => {
+    doc.payload.unanswered_thread_roots = ['88001']
+  }, 'unanswered_thread_roots: must be empty when verdict is clean'],
+]
+for (const [label, mutate, expected] of codexCases) {
+  const doc = structuredClone(codexSnapshot)
+  mutate(doc)
+  const file = `${process.env.TEST_TMP}/codex-cli-integrator-case.json`
+  writeFileSync(file, JSON.stringify(doc))
+  const result = spawnSync(
+    process.execPath,
+    [validator, 'envelope', file, '--run-id', doc.run.run_id, '--initiated-by', doc.run.initiated_by, '--known-ids', emptyKnownIds],
+    { encoding: 'utf8' }
+  )
+  const output = `${result.stdout}${result.stderr}`
+  if (expected === null) assert.equal(result.status, 0, `${label}: ${output}`)
+  else {
+    assert.notEqual(result.status, 0, `${label}: expected rejection`)
+    assert.ok(output.includes(expected), `${label}: wrong rejection: ${output}`)
+  }
+}
+console.log('PASS: Codex CLI read-only integrator evidence validates and fails closed (harmon-devkit#2482)')
 NODE
