@@ -49,6 +49,7 @@ try {
       : ['pipe', 'pipe', 'pipe'] }).trim();
   const monitor = join(assetDir, '../../orchestrate/assets/dev-flow-monitor.sh');
   const { withMutex, validateFile, writeValidated, resolveEvidenceDestination } = await import(pathToFileURL(join(assetDir, '../../dev-flow-support/assets/run-record.mjs')).href);
+  const { validatePublicationProvenance } = await import(pathToFileURL(join(assetDir, 'prove-retained-origin.mjs')).href);
   const marker = read(o['marker-file']);
   const stages = ['kickoff', 'claim', 'explore', 'plan', 'implement', 'verify', 'challenge', 'review', 'security', 'integration'];
   if (!marker || typeof marker !== 'object' || Array.isArray(marker)
@@ -125,6 +126,17 @@ try {
   // Caller contract; the harvester authenticates the whole body and reads
   // retained local evidence rather than parsing this current-grammar fence.
   if (!Array.isArray(projection.passes) || !projection.passes.every((pass) => Array.isArray(pass?.payload?.findings))) fail('projection requires passes with payload.findings arrays');
+  validatePublicationProvenance({
+    runDir: dirname(runPath),
+    runPath,
+    laneRoot: destination.laneRoot,
+    stage: marker.stage,
+    round: marker.round,
+    head: o.head,
+    receiptedPasses,
+    adjudication,
+    projection,
+  });
   if (Buffer.byteLength(body, 'utf8') > 60000) fail('comment exceeds the 60,000-byte single-comment budget; split it by hand per review/SKILL.md (the helper posts single comments only)');
   // Scan the exact bytes that will be reserved and posted, marker included.
   const scanArgs = ['stdin', '--no-banner', '--redact'];

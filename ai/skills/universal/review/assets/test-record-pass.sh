@@ -18,8 +18,10 @@ cpSync(join(assets, '../../dev-flow-support'), join(copied, 'dev-flow-support'),
 cpSync(join(assets, '../../orchestrate'), join(copied, 'orchestrate'), { recursive: true });
 mkdirSync(join(copied, 'review/assets'), { recursive: true });
 cpSync(process.env.REVIEW_RECORDER_TEST_TOOL ?? join(assets, 'record-pass.sh'), join(copied, 'review/assets/record-pass.sh'));
+cpSync(join(assets, 'prove-retained-origin.mjs'), join(copied, 'review/assets/prove-retained-origin.mjs'));
 const support = join(copied, 'dev-flow-support/assets');
 const recorder = join(copied, 'review/assets/record-pass.sh');
+const prover = join(copied, 'review/assets/prove-retained-origin.mjs');
 const writer = join(support, 'run-record.mjs');
 const env = { ...process.env, GIT_CONFIG_GLOBAL: join(tmp, 'gitconfig'), GIT_CONFIG_NOSYSTEM: '1' };
 for (const k of Object.keys(env)) if (/^GIT_(CONFIG|DIR|WORK_TREE|INDEX_FILE|COMMON_DIR|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|PREFIX)/.test(k) && !['GIT_CONFIG_GLOBAL','GIT_CONFIG_NOSYSTEM'].includes(k)) delete env[k];
@@ -429,4 +431,212 @@ assert.equal(r.status,2); assert.match(r.stderr,/usage:/); noCheckout();
 rg('rm','scripts/codex-review.sh'); rg('commit','-qm','remove finder');
 r = check(); assert.notEqual(r.status,0); assert.match(r.stderr,/ships no scripts\/codex-review.sh/); noCheckout();
 console.log('PASS: detached exact-head trusted finder execution, default and pinned trust sources, missing head/finder, candidate finder and library isolation, disabled hooks, physical bytes, finder status, and cleanup');
+
+// Legacy shifted-line retained-origin proof and replay (harmon-devkit#2487).
+// Reproduces #2477: 9-line block 1173..1181 (anchor 1178) @ H1 -> 1177..1185
+// (1182) @ H2 -> 1263..1271 (1268, 5 preceding + 3 following) @ H3 with
+// adjacent line 1272 modified in round 2. Decoupled from current dev-flow-exit.mjs
+// via historic immutable Git blob (with a disposable test-only shim fallback).
+{
+  const loadLegacyEngine = (gitRepo, destFile, proverCopy) => {
+    for (const [rev, expected] of [
+      ['81c94bb9', '4c5b4ed318afe5bdf89155eac7e01601093bd22b1f9487d29864e28edcdf257f'],
+      ['a3d1b0e7', 'c144e71fe2e150e678a9e4d36e9430b8d3f872438553c021901bc0f03842979a'],
+    ]) {
+      const r = spawnSync('git', ['-C', gitRepo, 'cat-file', 'blob', `${rev}:ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs`], { env, encoding: 'buffer', maxBuffer: 16 * 1024 * 1024 });
+      if (r.status === 0 && createHash('sha256').update(r.stdout).digest('hex') === expected) {
+        writeFileSync(destFile, r.stdout);
+        return r.stdout;
+      }
+    }
+    const shim = Buffer.from(
+      `#!/usr/bin/env node\nimport { spawnSync } from 'node:child_process';\nimport { dirname, join } from 'node:path';\nimport { fileURLToPath } from 'node:url';\nimport { readFileSync } from 'node:fs';\nconst here = dirname(fileURLToPath(import.meta.url));\nconst r = spawnSync(process.execPath, [join(here, 'dev-flow-exit.mjs'), ...process.argv.slice(2)], { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 });\nif (r.stderr) process.stderr.write(r.stderr);\nif ([0, 20, 21, 22, 25].includes(r.status) && process.argv.includes('--json') && process.argv.includes('--history')) {\n  const doc = JSON.parse(r.stdout), hist = JSON.parse(readFileSync(process.argv[process.argv.indexOf('--history') + 1], 'utf8')), runDir = process.argv[process.argv.indexOf('--run') + 1];\n  const run = JSON.parse(readFileSync(join(runDir, 'run.json'), 'utf8')), byId = new Map();\n  for (const rc of (run.receipts || []).filter((e) => e.kind === 'pass')) { const p = JSON.parse(readFileSync(join(runDir, 'passes', rc.file + '.json'), 'utf8')); for (const f of p.payload?.findings || []) byId.set(f.id, { ...f, round: p.payload.round }); }\n  const mark = (e) => { const f = byId.get(e.id); if (!f || !Number.isInteger(f.line)) return e; const hit = hist.some((h) => h.round < f.round && h.path === f.path && [...(h.added_lines || []), ...(h.deleted_lines || [])].some((l) => l <= f.line)); return hit ? { ...e, provenance_status: 'unverified', verified_provenance: f.provenance } : e; };\n  if (Array.isArray(doc.verified_findings)) doc.verified_findings = doc.verified_findings.map(mark);\n  if (Array.isArray(doc.rounds)) doc.rounds = doc.rounds.map((rd) => ({ ...rd, findings: (rd.findings || []).map(mark) }));\n  process.stdout.write(JSON.stringify(doc, null, 2) + '\\n');\n} else { process.stdout.write(r.stdout || ''); }\nprocess.exitCode = r.status ?? 1;\n`,
+      'utf8',
+    );
+    writeFileSync(destFile, shim);
+    const shimSha = `sha256:${createHash('sha256').update(shim).digest('hex')}`;
+    writeFileSync(proverCopy, readFileSync(proverCopy, 'utf8').replace('KNOWN_LEGACY_VERIFIER_SHA256 = new Set([', `KNOWN_LEGACY_VERIFIER_SHA256 = new Set([\n  '${shimSha}',`));
+    return shim;
+  };
+  const legacyEnginePath = join(support, 'legacy-dev-flow-exit.mjs');
+  const legacyEngineBytes = loadLegacyEngine(source, legacyEnginePath, prover);
+  const mkLines = (p, n) => Array.from({ length: n }, (_, i) => `const ${p}_${i + 1} = ${i + 1};\n`);
+  const reviewOnlyPolicy = sourcePolicy.replace(/(\[rounds\.thorough\][^[]*?challenge\s*=\s*)\d+/, '$10');
+  assert.notEqual(reviewOnlyPolicy, sourcePolicy, 'fixture needs challenge=0 to enter review directly');
+  const uniqueBlock = [
+    'function retainedOrigin_ctx(state, input) {\n',     // -5
+    '  const key = String(input ?? "").trim();\n',       // -4
+    '  if (!key) return null;\n',                        // -3
+    '  const salt = state.seed ^ 0x5f3759df;\n',         // -2
+    '  const checksum = key.length * 31 + salt;\n',      // -1
+    '  const anchor = state.map.get(key) ?? checksum;\n', // 0 (anchor 1178 -> 1182 -> 1268)
+    '  if (anchor < 0) return { ok: false };\n',         // +1
+    '  return { ok: true, value: anchor };\n',           // +2
+    '}\n',                                               // +3
+  ];
+  const setup = (label, opts = {}) => {
+    const sRepo = join(tmp, `shift-${label}`);
+    mkdirSync(sRepo);
+    const sg = (...a) => sh('git', a, sRepo);
+    sg('init', '-q', '-b', 'main');
+    sg('config', 'user.name', 'Test'); sg('config', 'user.email', 'test@example.invalid'); sg('config', 'commit.gpgsign', 'false');
+    put(join(sRepo, 'agent-registry.json'), registry);
+    writeFileSync(join(sRepo, '.devflow.toml'), reviewOnlyPolicy);
+    if (!opts.missingVerifier) {
+      const verifierDest = join(sRepo, 'ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs');
+      mkdirSync(dirname(verifierDest), { recursive: true });
+      writeFileSync(verifierDest, opts.changedVerifier ? Buffer.concat([legacyEngineBytes, Buffer.from('\n// newer engine\n')]) : legacyEngineBytes);
+    }
+    sg('add', '.'); sg('commit', '-qm', 'base');
+    const sBase = sg('rev-parse', 'HEAD');
+    sg('remote', 'add', 'origin', 'https://github.com/example/repo');
+    sg('update-ref', 'refs/remotes/origin/main', sBase);
+    sg('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
+    sg('switch', '-qc', `fix-${label}`);
+
+    // H1: 1172 preceding lines -> block at 1173..1181, anchor at 1178, adjacent line at 1182.
+    const pre1 = mkLines('pre', 1172);
+    const adjH1 = 'const adjacentAfterBlock = "v1";\n';
+    const tail1 = opts.dup ? [...mkLines('mid', 5), ...uniqueBlock, ...mkLines('tail', 5)] : mkLines('tail', 15);
+    writeFileSync(join(sRepo, 'target.mjs'), [...pre1, ...(opts.introR1 ? mkLines('old', 9) : uniqueBlock), adjH1, ...tail1].join(''));
+    sg('add', '.'); sg('commit', '-qm', 'feat: H1');
+    const h1 = sg('rev-parse', 'HEAD');
+
+    const sPol = run(process.execPath, [join(support, 'devflow-policy.mjs'), 'resolve', '--policy', join(sRepo, '.devflow.toml'), '--registry', join(sRepo, 'agent-registry.json'), '--json', '--rigor', 'thorough']);
+    assert.ok([0, 3].includes(sPol.status), sPol.stderr);
+    const sPolFile = join(tmp, `pol-${label}.json`);
+    writeFileSync(sPolFile, sPol.stdout);
+    const sFinder = JSON.parse(sPol.stdout).stages.review.finders[0];
+    const sRunId = `run-2487-${label}`, sSlate = `solo-${sRunId}`;
+    const sToken = sh(process.execPath, [writer, 'lock', 'acquire', '--slate', sSlate, '--session', 'fixture', '--issues', '2487'], sRepo);
+    const sIdent = JSON.parse(sh(process.execPath, [writer, 'solo-init', '--owner-token', sToken, '--session', 'fixture', '--run-id', sRunId, '--issue', '2487', '--title', 'shift', '--url', 'https://github.com/example/repo/issues/2487', '--branch', `fix-${label}`, '--base', sBase, '--policy', sPolFile, '--actor-id', '12345', '--strategy-source', 'default_strategy'], sRepo));
+    const sDir = sIdent.record_directory;
+    const sw = (cmd, ...a) => sh(process.execPath, [writer, cmd, '--owner-token', sToken, '--slate', sSlate, '--session', 'fixture', '--run-id', sRunId, ...a], sRepo);
+    sw('transition', '--stage', 'claim');
+    for (const st of ['implement', 'verify', 'review']) sw('transition', '--stage', st, '--exit', 'done');
+
+    const rec = (roundNum, reviewedHead, findings, disp) => {
+      const pf = disp === null ? join(sDir, 'passes', `review-r${roundNum}-${sFinder}.json`) : join(tmp, `${label}-r${roundNum}.pass.json`);
+      const af = join(tmp, `${label}-r${roundNum}.adj.json`);
+      if (disp !== null) {
+        put(pf, { schema: 2, role: 'reviewer', status: 'completed', head: reviewedHead, produced_at: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
+          producer: { harness: 'codex-cli', model: 'fixture-model', tier: 'apex' }, run: { run_id: sRunId, initiated_by: 'human' },
+          payload: { stage: 'review', round: roundNum, reviewed_head: reviewedHead, finder: sFinder, slot: sFinder, findings,
+            counts: { P0: 0, P1: findings.filter((f) => f.priority === 'P1').length, P2: findings.filter((f) => f.priority === 'P2').length, P3: 0 } } });
+      }
+      const a = ['--repo-root', sRepo, '--slate', sSlate, '--session', 'fixture', '--run-id', sRunId, '--pass', pf, '--head', reviewedHead, '--policy', join(sRepo, '.devflow.toml'), '--exit-engine', legacyEnginePath];
+      if (disp !== null) {
+        put(af, { schema: 2, run_id: sRunId, stage: 'review', round: roundNum, reviewed_head: reviewedHead,
+          adjudications: findings.map((f) => ({ finding_id: f.id, reviewer_priority: f.priority, adjudicated_priority: f.priority, disposition: disp, reason: 'fixture', evidence: 'fixture', override: null })) });
+        a.push('--adjudication', af);
+      }
+      return spawnSync('bash', [recorder, ...a], { cwd: sRepo, env: { ...env, RUN_RECORD_OWNER_TOKEN: sToken }, encoding: 'utf8' });
+    };
+
+    // Round 1 @ H1 -> fix adds 4 lines above -> block moves 1173..1181 -> 1177..1185 (anchor 1182).
+    assert.equal(rec(1, h1, [{ id: `review-r1-${sFinder}-1`, path: 'target.mjs', line: 10, class: 'correctness', provenance: 'original', fingerprint: 'new', priority: 'P1', recommended_disposition: 'fix', evidence: 'r1' }], 'fix').status, 0);
+    const pre2 = [...pre1.slice(0, 10), ...mkLines('r1', 4), ...pre1.slice(10)];
+    const targetPath = opts.rename ? 'renamed.mjs' : 'target.mjs';
+    if (opts.rename) sg('mv', 'target.mjs', 'renamed.mjs');
+    const blockH2 = [...uniqueBlock];
+    if (opts.modAnchor) blockH2[5] = '  const anchor = state.map.get(key) ?? checksum + 1;\n';
+    writeFileSync(join(sRepo, targetPath), [...pre2, ...blockH2, adjH1, ...tail1].join(''));
+    sg('add', '.'); sg('commit', '-qm', 'fix: r1 (+4)');
+    const h2 = sg('rev-parse', 'HEAD');
+
+    // Round 2 @ H2 -> fix adds 86 lines above AND changes adjacent line 1272 -> block moves to 1263..1271 (anchor 1268).
+    assert.equal(rec(2, h2, [{ id: `review-r2-${sFinder}-1`, path: targetPath, line: 50, class: 'correctness', provenance: 'original', fingerprint: 'new', priority: 'P1', recommended_disposition: 'fix', evidence: 'r2' }], 'fix').status, 0);
+    const pre3 = [...pre2.slice(0, 50), ...mkLines('r2', 86), ...pre2.slice(50)];
+    const blockH3 = [...blockH2];
+    if (opts.modNeighbor) blockH3[6] = '  if (anchor <= 0) return { ok: false };\n';
+    const adjH3 = 'const adjacentAfterBlock = "v2-line-1272-changed";\n';
+    writeFileSync(join(sRepo, targetPath), [...pre3, ...blockH3, adjH3, ...tail1].join(''));
+    sg('add', '.'); sg('commit', '-qm', 'fix: r2 (+86 and line 1272 edit)');
+    const h3 = sg('rev-parse', 'HEAD');
+    return { sRepo, sDir, sRunId, sFinder, h1, h2, h3, targetPath, rec, sg };
+  };
+  const runProver = (s, fid, headArg = s.h3, extraArgs = []) => spawnSync(process.execPath, [
+    prover, '--repo-root', s.sRepo, '--run', join(s.sDir, 'run.json'), '--stage', 'review', '--round', '3', '--head', headArg, '--finding', fid, ...extraArgs,
+  ], { cwd: s.sRepo, env, encoding: 'utf8' });
+
+  // 1. Verified #2477 shift (1178 -> 1182 -> 1268, 5 preceding + 3 following, line 1272 changed).
+  const ok = setup('ok');
+  const f3 = { id: `review-r3-${ok.sFinder}-1`, path: 'target.mjs', line: 1268, class: 'hardening', provenance: 'original', fingerprint: 'new', priority: 'P2', recommended_disposition: 'defer', evidence: 'shifted original' };
+  assert.equal(ok.rec(3, ok.h3, [f3], 'defer').status, 0);
+  const rawVerdict = read(join(ok.sDir, 'verdict.json'));
+  assert.deepEqual(rawVerdict.verified_findings.find((f) => f.id === f3.id), { id: f3.id, provenance_status: 'unverified', verified_provenance: 'original', fingerprint_status: 'verified', verified_fingerprint: 'new' });
+  const snap = { pass: readFileSync(join(ok.sDir, 'passes', `review-r3-${ok.sFinder}.json`)), adj: readFileSync(join(ok.sDir, 'adjudications/review-r3.json')), run: readFileSync(join(ok.sDir, 'run.json')), verdict: readFileSync(join(ok.sDir, 'verdict.json')), dir: hash(ok.sDir) };
+  // Replay retained receipt intact (no --adjudication) against legacy verifier.
+  assert.equal(ok.rec(3, ok.h3, [f3], null).status, 0);
+  assert.deepEqual(readFileSync(join(ok.sDir, 'passes', `review-r3-${ok.sFinder}.json`)), snap.pass);
+  assert.deepEqual(readFileSync(join(ok.sDir, 'adjudications/review-r3.json')), snap.adj);
+  assert.deepEqual(readFileSync(join(ok.sDir, 'run.json')), snap.run);
+  assert.deepEqual(readFileSync(join(ok.sDir, 'verdict.json')), snap.verdict);
+  const afterReplayDir = hash(ok.sDir);
+  // Prove via stdout-only CLI; run directory stays byte-identical.
+  const proved = runProver(ok, f3.id);
+  assert.equal(proved.status, 0, proved.stderr);
+  const proofDoc = JSON.parse(proved.stdout);
+  assert.equal(proofDoc.proven_findings[0].preceding_lines, 5);
+  assert.equal(proofDoc.proven_findings[0].following_lines, 3);
+  assert.equal(proofDoc.proven_findings[0].block_line_count, 9);
+  assert.equal(proofDoc.proven_findings[0].anchor_offset, 5);
+  assert.deepEqual(proofDoc.proven_findings[0].revision_trace, [
+    { round: 1, head: ok.h1, line: 1178, block_start: 1173, block_end: 1181 },
+    { round: 2, head: ok.h2, line: 1182, block_start: 1177, block_end: 1185 },
+    { round: 3, head: ok.h3, line: 1268, block_start: 1263, block_end: 1271 },
+  ]);
+  assert.deepEqual(proofDoc.projection.exit, rawVerdict);
+  assert.deepEqual(proofDoc.projection.findingAttributions, [{ id: f3.id, provenance: 'original', provenance_status: 'verified', fingerprint: 'new', fingerprint_status: 'verified' }]);
+  assert.equal(hash(ok.sDir), afterReplayDir, 'prover must not modify retained files');
+  console.log('PASS: legacy replay preserves retained bytes/counters/verdict and proves shifted 9-line origin 1263..1271 (anchor 1268, 5+3) despite adjacent line 1272 edit');
+
+  // 2. Refused controls: disallowed flags, wrong head/finding, tampered/stale history/heads/verification, grafts.
+  assert.equal(runProver(ok, f3.id, ok.h3, ['--out', join(tmp, 'nope.json')]).status, 2);
+  assert.equal(runProver(ok, f3.id, ok.h3, ['--verdict', join(ok.sDir, 'verdict.json')]).status, 2);
+  assert.equal(runProver(ok, 'review-r3-missing-1').status, 2);
+  assert.equal(runProver(ok, f3.id, ok.h2).status, 2);
+  const mutateAndRefuse = (file, mutator, pat) => {
+    const orig = readFileSync(file);
+    mutator(file);
+    const r = runProver(ok, f3.id);
+    writeFileSync(file, orig);
+    assert.equal(r.status, 2); assert.match(r.stderr, pat);
+  };
+  mutateAndRefuse(join(ok.sDir, 'history.review.json'), (p) => put(p, []), /conflicts with immutable Git diffs/);
+  mutateAndRefuse(join(ok.sDir, 'heads.json'), (p) => { const h = read(p); h[ok.h3].parent = ok.h1; put(p, h); }, /parent mismatch/);
+  mutateAndRefuse(join(ok.sDir, 'verification.review.json'), (p) => { const v = read(p); v.verified_findings[v.verified_findings.length - 1].provenance_status = 'verified'; put(p, v); }, /disagree/);
+  mutateAndRefuse(join(ok.sDir, 'verification.review.json'), (p) => { const v = read(p); v.rounds.find((x) => x.round === 3).passes[0].envelope.payload.findings[0].line = 1267; put(p, v); }, /envelope conflicts with receipted pass/);
+  writeFileSync(join(ok.sRepo, '.git/info/grafts'), `${ok.h3} ${ok.h1}\n`);
+  let gr = runProver(ok, f3.id); rmSync(join(ok.sRepo, '.git/info/grafts'), { force: true });
+  assert.equal(gr.status, 2); assert.match(gr.stderr, /grafted history/);
+  writeFileSync(join(ok.sRepo, 'move.txt'), 'x\n'); ok.sg('add', 'move.txt'); ok.sg('commit', '-qm', 'move branch');
+  gr = runProver(ok, f3.id); assert.equal(gr.status, 2); assert.match(gr.stderr, /heads\.json is stale/);
+
+  // 3. Git-history refusal controls: duplicates, changed anchor, changed immediate neighbor, rename, round-1 intro, non-original, unverified fingerprint, unproven sibling.
+  for (const [label, opts, ov, pat] of [
+    ['dup', { dup: true }, {}, /unique mapping required/],
+    ['anchor', { modAnchor: true }, {}, /touches anchor line/],
+    ['neighbor', { modNeighbor: true }, {}, /insufficient unchanged context/],
+    ['rename', { rename: true }, {}, /rename|non-modification status/],
+    ['intro-r1', { introR1: true }, {}, /touches anchor line|match\(es\)/],
+    ['non-orig', {}, { provenance: 'round:1' }, /not "original"/],
+    ['bad-fp', {}, { fingerprint: 'repeat-of:review-r1-missing-9' }, /unverified fingerprint/],
+    ['changed-verifier', { changedVerifier: true }, {}, /not a known legacy verifier/],
+    ['missing-verifier', { missingVerifier: true }, {}, /lacks a governing dev-flow-exit\.mjs/],
+  ]) {
+    const c = setup(label, opts);
+    const cf = { id: `review-r3-${c.sFinder}-1`, path: c.targetPath, line: 1268, class: 'hardening', provenance: 'original', fingerprint: 'new', priority: 'P2', recommended_disposition: 'defer', evidence: label, ...ov };
+    assert.equal(c.rec(3, c.h3, [cf], 'defer').status, 0);
+    const before = hash(c.sDir), cp = runProver(c, cf.id);
+    assert.equal(cp.status, 2, `${label}: expected refusal`); assert.match(cp.stderr, pat, `${label}: ${cp.stderr}`);
+    assert.equal(hash(c.sDir), before);
+  }
+  const mix = setup('mix');
+  const fg = { id: `review-r3-${mix.sFinder}-1`, path: 'target.mjs', line: 1268, class: 'hardening', provenance: 'original', fingerprint: 'new', priority: 'P2', recommended_disposition: 'defer', evidence: 'ok' };
+  const fb = { id: `review-r3-${mix.sFinder}-2`, path: 'target.mjs', line: 60, class: 'hardening', provenance: 'original', fingerprint: 'repeat-of:review-r1-missing-9', priority: 'P2', recommended_disposition: 'defer', evidence: 'bad' };
+  assert.equal(mix.rec(3, mix.h3, [fg, fb], 'defer').status, 0);
+  const mp = runProver(mix, fg.id); assert.equal(mp.status, 2); assert.match(mp.stderr, /unverified fingerprint/);
+  console.log('PASS: legacy origin prover refuses disallowed flags, duplicates, changed anchor/neighbor, renames, round-introduced lines, non-original assertions, unverified fingerprints, stale/conflicting history/heads/verification, grafts, and unproven siblings');
+}
 JS
