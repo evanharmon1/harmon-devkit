@@ -1801,6 +1801,9 @@ if [ -z "$integrator_result" ]; then
         [ "$checker_stage" != integration ] ||
             indeterminate checker-fast-path-unavailable "the record holds an integration adjudication; dispatch an integrator and supply --integrator-result"
     done
+    jq -e '([.interventions[]? | select(.kind == "other" and ((.note // "") | startswith("integration-review-authority v1 settle ")))] | length) == 0' \
+        "$run_json" >/dev/null 2>&1 ||
+        indeterminate checker-fast-path-unavailable "the record holds settled review history; dispatch an integrator and supply --integrator-result"
     [ "$integration_cap" -gt 0 ] ||
         indeterminate codex-cap-mismatch "checker-only evidence cannot waive a cap-0 cycle; supply an integrator result"
     jq -e 'map(.id) == ["codex-cloud"]' \

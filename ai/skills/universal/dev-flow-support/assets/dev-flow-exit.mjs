@@ -2097,11 +2097,12 @@ function assembleIntegrationCycles(rounds, accounting, settlements) {
     const entries = r.adjudication ? r.adjudication.doc.adjudications : [];
     const roundGating = entries.some(isGatingEntry);
     const cc = integrationCycle(r);
+    let spentGap = false;
     // Over EVERY pass carrying a cycle, completed or not: ordinals run 1, 2,
     // 3, …; a carry or a retry repeats the current one, a new one is exactly
     // the next, so no cycle is ever missing from the record.
     if (cc !== null) {
-      const spentGap = settlements.hasGap(ordinal, cc.cycle,
+      spentGap = settlements.hasGap(ordinal, cc.cycle,
         new Date(settledAt(r)).toISOString());
       if (cc.cycle !== ordinal && cc.cycle !== ordinal + 1 && !spentGap) {
         throw integrationIndeterminate(`integration round ${r.round} reports cycle ${cc.cycle} after cycle ${ordinal} — cycle ordinals run 1, 2, 3, … with a carry or retry repeating the current one`, "cycle-sequence");
@@ -2151,7 +2152,9 @@ function assembleIntegrationCycles(rounds, accounting, settlements) {
       clean: !roundGating,
     };
     cycles.push(cycle);
-    streak = cycle.clean ? streak + 1 : 0;
+    // A settled spent cycle never counts toward a clean streak and breaks
+    // consecutiveness between receipted clean cycles on either side of it.
+    streak = cycle.clean ? (spentGap ? 1 : streak + 1) : 0;
   }
   return { cycles, reviewed, streak, awaiting };
 }
@@ -2284,8 +2287,11 @@ async function computeIntegrationExit(rounds, integrationCap, { pushes = [], pre
     }
   }
 
+  const latest = cycles.at(-1);
+  const trailingSettled = Boolean(latest) && settlements.cycles.some((cycle) => cycle.cycle > latest.cycle);
+  const effectiveStreak = trailingSettled ? 0 : streak;
   const summary = cycles.map((c) => ({ cycle: c.cycle, rounds: c.rounds, head: c.head, clean: c.clean, tell: isTell(c) }));
-  const base = { stage: "integration", rounds_counted: cycles.length, next_round: null, clean_streak: streak, cycles: summary };
+  const base = { stage: "integration", rounds_counted: cycles.length, next_round: null, clean_streak: effectiveStreak, cycles: summary };
   if (ceiling > integrationCap) base.authorized_ceiling = ceiling;
   if (awaiting !== null) base.incomplete_round = awaiting;
   if (integrationCap === 0) {
@@ -2294,11 +2300,17 @@ async function computeIntegrationExit(rounds, integrationCap, { pushes = [], pre
     }
     return { ...base, outcome: "capped", reason: "disabled", action: "advance" };
   }
-  const latest = cycles.at(-1);
   if (awaiting !== null) return { ...base, outcome: "continue", reason: "awaiting_adjudication", action: "adjudicate" };
   if (!latest) {
     if (settledSpend >= ceiling) return { ...base, outcome: "capped", reason: "cap_reached_without_completed_cycle", action: "escalate" };
     const ordinal = settlements.cycles.reduce((last, cycle) => Math.max(last, cycle.cycle), 0);
+    return { ...base, outcome: "continue", reason: "no_completed_cycle", action: "dispatch", next_round: ordinal + 1 };
+  }
+  if (trailingSettled) {
+    if (Math.max(latest.charged, settledSpend) >= ceiling) {
+      return { ...base, outcome: "capped", reason: "cap_reached_without_completed_cycle", action: "escalate" };
+    }
+    const ordinal = settlements.cycles.reduce((last, cycle) => Math.max(last, cycle.cycle), latest.cycle);
     return { ...base, outcome: "continue", reason: "no_completed_cycle", action: "dispatch", next_round: ordinal + 1 };
   }
   if (isTell(latest)) {

@@ -5890,6 +5890,13 @@ mv "${recheck_state}.next" "$recheck_state"
 run_checker_gate
 assert_gate 0 pass ready
 
+echo "==> #1928: settled review history disables checker-only fast path even on a clean carried state"
+jq '.interventions += [{kind:"other",at:"2026-09-22T12:00:00Z",note:"integration-review-authority v1 settle sha256=1111111111111111111111111111111111111111111111111111111111111111 [ruling dev-flow-v2/runs/run-1/rulings/1111111111111111111111111111111111111111111111111111111111111111 sha256=1111111111111111111111111111111111111111111111111111111111111111]"}]' \
+    "${record_dir}/run.json" >"${record_dir}/run.json.next"
+mv "${record_dir}/run.json.next" "${record_dir}/run.json"
+run_checker_gate
+assert_gate 2 indeterminate checker-fast-path-unavailable
+
 echo "==> a carried verdict the checker state corroborates passes"
 write_defaults
 jq --arg o "$carried_origin" \
