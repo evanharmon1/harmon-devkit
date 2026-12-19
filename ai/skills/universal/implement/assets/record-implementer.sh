@@ -130,13 +130,16 @@ fi
 # Look up the tuple once. Missing descendants are gaps in this family/line
 # even when a different model happens to share their slug.
 validate_tuple() {
-    local facts error lifecycle
+    local facts error lifecycle name
     [[ "$family" =~ ^[a-z0-9]+(-[a-z0-9]+)*$ && "$model" =~ ^[a-z0-9]+(-[a-z0-9]+)*$ &&
         "$version" =~ ^[a-z0-9]+([.-][a-z0-9]+)*$ ]] || refuse "invalid model family, line or version slug"
     case "$tier" in
     "" | local | economy | standard | frontier | apex) ;;
     *) refuse "invalid operator tier" ;;
     esac
+    while IFS= read -r name; do
+        [ "${#name}" -le 50 ] || refuse "label '$name' exceeds GitHub's 50-character limit"
+    done < <(label_names)
     facts="$(jq -c --arg h "$harness" --arg f "$family" --arg m "$model" \
         --arg v "$version" --arg e "$effort" --arg tier "$tier" \
         --arg command "$command" --argjson strict "$require_registered" '
@@ -153,6 +156,7 @@ validate_tuple() {
           ],
           tier: (if $line != null then $line.tier elif $tier != "" then $tier else null end),
           tier_verified: ($line != null and $line.tier != null),
+          effort_mismatch: ($e != "" and $version.efforts != null and ($version.efforts | index($e)) == null),
           error: (
             if $h != "" and $harness == null then
               "harness \($h | @json) is not in the agent registry"
@@ -167,16 +171,20 @@ validate_tuple() {
               "effort \($e | @json) is not on the registry effort_ladder"
             elif $e != "" and $h != "" and ($harness.efforts | index($e)) == null then
               "effort \($e | @json) is not one harness \($h | @json) declares (\($harness.efforts | join(", ")))"
-            elif $e != "" and $version.efforts != null and ($version.efforts | index($e)) == null then
-              "effort \($e | @json) is not supported by \($f)/\($m)/\($v)"
             else null end)
         }' "$registry")" || die "could not evaluate the agent registry"
     error="$(jq -r '.error // empty' <<<"$facts")"
     [ -z "$error" ] || refuse "$error"
     unregistered="$(jq -c '.unregistered' <<<"$facts")"
     if [ "$unregistered" != '[]' ]; then
-        jq -c 'del(.error, .status) + {warning: "unregistered-model"}' <<<"$facts" >&2
+        jq -c '{warning:"unregistered-model", unregistered, tier, tier_verified}' <<<"$facts" >&2
     else
+        # The current version constraints may postdate the recorded run.
+        if jq -e '.effort_mismatch' <<<"$facts" >/dev/null; then
+            [ "$command" = check ] || refuse "effort \"$effort\" is not supported by $family/$model/$version"
+            jq -cn --arg family "$family" --arg model "$model" --arg version "$version" --arg effort "$effort" \
+                '{warning:"version-effort-mismatch", family:$family, model:$model, version:$version, effort:$effort}' >&2
+        fi
         lifecycle="$(jq -r '.status' <<<"$facts")"
         case "$lifecycle" in
         current) ;;
@@ -286,17 +294,23 @@ verify_labels() {
     return "$ok"
 }
 
-# A 404 is the only evidence of a missing label. Queue additions until every
-# other prerequisite (including organization field options) has passed.
+# Only a 404 proves absence. Reuse the same exact-name check after a race.
+label_exists() {
+    local name="$1" enc result
+    enc="$(jq -rn --arg s "$name" '$s | @uri')" || die "could not encode label '$name'"
+    if result="$(gh api "repos/$repo/labels/$enc" --jq '.name' 2>&1)"; then
+        [ "$result" = "$name" ] || die "could not confirm exact label '$name' in $repo"
+        return 0
+    fi
+    grep -qF '(HTTP 404)' <<<"$result" || die "could not read label '$name' in $repo: $result"
+    return 1
+}
+
+# Queue additions until every other prerequisite has passed.
 preflight_labels() {
-    local name enc err
+    local name
     while IFS= read -r name; do
-        [ "${#name}" -le 50 ] || refuse "label '$name' exceeds GitHub's 50-character limit"
-        enc="$(jq -rn --arg s "$name" '$s | @uri')"
-        if err="$(gh api "repos/$repo/labels/$enc" --jq '.name' 2>&1 >/dev/null)"; then
-            continue
-        fi
-        grep -qF '(HTTP 404)' <<<"$err" || die "could not read label '$name' in $repo: $err"
+        label_exists "$name" && continue
         jq -e --arg label "$name" 'index($label) != null' <<<"$unregistered" >/dev/null ||
             refuse "label '$name' is not provisioned in $repo; run task setup:github-labels"
         missing_labels+=("$name")
@@ -304,7 +318,7 @@ preflight_labels() {
 }
 
 create_missing_labels() {
-    local name kind description
+    local name kind description err
     for name in "${missing_labels[@]+"${missing_labels[@]}"}"; do
         case "$name" in
         model-family:*) kind=family ;;
@@ -315,9 +329,11 @@ create_missing_labels() {
         # Same convention as agent-registry-labels.mjs, with the slug as
         # display name until registration. Bound the description to 100 chars.
         description="Implementing model $kind: ${name#*:} — a record of fact, never a routing input"
-        gh api --method POST "repos/$repo/labels" -f name="$name" -f color=C2E0C6 \
-            -f description="${description:0:100}" >/dev/null ||
-            refuse "could not create label '$name' in $repo"
+        if ! err="$(gh api --method POST "repos/$repo/labels" -f name="$name" -f color=C2E0C6 \
+            -f description="${description:0:100}" 2>&1 >/dev/null)"; then
+            label_exists "$name" && continue
+            refuse "could not create label '$name' in $repo: $err"
+        fi
         jq -cn --arg name "$name" '{warning:"created-model-label", label:$name}' >&2
     done
 }

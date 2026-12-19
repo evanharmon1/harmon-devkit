@@ -175,6 +175,8 @@ repos/*/*/labels)
     [ "$(field description)" = "Implementing model $kind: ${name#*:} — a record of fact, never a routing input" ] || exit 1
     if grep -qxF -- "$name" "$state/provisioned" || [ -e "$state/fail-create" ]; then exit 1; fi
     echo "$name" >>"$state/provisioned"
+    # A concurrent writer won the race after our GET returned 404.
+    if [ -e "$state/concurrent-create" ]; then exit 1; fi
     ;;
 repos/*/*/labels/*)
     name="$(printf '%s' "${path#repos/*/*/labels/}" | sed 's/%3A/:/g')"
@@ -460,10 +462,44 @@ expect_refused "unsupported effort" 'effort "max"' "${apply[@]}" --harness openc
 expect_refused "tier required" 'requires an operator-declared --tier' "${apply[@]}" --harness opencode --model new --effort low
 expect_refused "bad tier" 'invalid operator tier' "${apply[@]}" --harness opencode --model new --tier other --effort low
 expect_refused "label injection" 'invalid model' "${apply[@]}" --harness opencode --model $'new\nbug' --tier local --effort low
+printf -v boundary '%036d' 1
+args=(--registry "$registry" --family gpt --model sol --harness codex-cli --effort low)
+run validate "${args[@]}" --version "$boundary" >/dev/null 2>&1 || fail "50-character label refused"
+for mode in validate apply; do
+    action=("$mode")
+    if [ "$mode" = apply ]; then action+=(--repo me/proj --pr 14); fi
+    expect_refused "$mode oversized label" '50-character limit' "${action[@]}" "${args[@]}" --version "${boundary}1"
+done
 [ ! -s "$GH_STATE/calls" ] || fail "a refused tuple reached GitHub"
 : >"$GH_STATE/fail-create"
 expect_refused "label creation" 'could not create label' "${apply[@]}" --harness opencode --model sol --effort low
 [ ! -s "$GH_STATE/labels-14" ] && [ ! -s "$GH_STATE/labels-7" ] || fail "failed creation wrote a record"
+
+new_state concurrent User
+: >"$GH_STATE/concurrent-create"
+run "${apply[@]}" --harness opencode --model sol --effort low >/dev/null 2>"$tmp/warnings" ||
+    fail "concurrently created label refused: $(cat "$tmp/warnings")"
+[ "$(grep -cF 'repos/me/proj/labels/model-version%3A9.9' "$GH_STATE/calls")" -eq 2 ] ||
+    fail "failed create did not re-read the exact label"
+! grep -qF 'created-model-label' "$tmp/warnings" || fail "claimed another writer's label creation"
+grep -qxF 'model-version:9.9' "$GH_STATE/labels-14" || fail "concurrent label was not applied"
+ok
+
+# A new registry entry can narrow the allowed efforts after the draft opens.
+jq '.families[1].models[0].versions += [{slug:"9.9", status:"current", efforts:["high"]}]' \
+    "$registry" >"$tmp/updated.json"
+: >"$GH_STATE/calls"
+args=(--registry "$tmp/updated.json" --family gpt --model sol --version 9.9 --harness opencode --effort low)
+expect_refused "validate version effort" 'not supported by gpt/sol/9.9' validate "${args[@]}"
+expect_refused "apply version effort" 'not supported by gpt/sol/9.9' apply --repo me/proj --pr 15 "${args[@]}"
+[ ! -s "$GH_STATE/calls" ] || fail "unsupported version effort reached GitHub"
+run check --repo me/proj --pr 14 --registry "$tmp/updated.json" --harness opencode >/dev/null 2>"$tmp/warnings" ||
+    fail "registry update invalidated an existing record: $(cat "$tmp/warnings")"
+jq -e '.warning=="version-effort-mismatch" and .family=="gpt" and .model=="sol"
+    and .version=="9.9" and .effort=="low"' "$tmp/warnings" >/dev/null ||
+    fail "missing historical effort disclosure: $(cat "$tmp/warnings")"
+! grep -q -- '--method' "$GH_STATE/calls" || fail "historical check wrote to GitHub"
+ok
 
 new_state org-gap Organization
 expect_refused "owner must add option" 'organization owner' apply --repo org/proj --pr 14 --issue 7 \
@@ -487,13 +523,6 @@ for lifecycle in current superseded retired; do
         ok
     done
 done
-: >"$GH_STATE/calls"
-expect_refused "version effort" 'not supported by gpt/sol/6.1' apply --repo me/proj --pr 50 \
-    --registry "$tmp/status.json" --family gpt --model sol --version 6.1 --harness codex-cli --effort low
-[ ! -s "$GH_STATE/calls" ] || fail "unsupported version effort reached GitHub"
-sed 's/model-effort:high/model-effort:low/' "$GH_STATE/labels-50" >"$GH_STATE/labels-51"
-expect_refused "check version effort" 'not supported by gpt/sol/6.1' check --repo me/proj --pr 51 \
-    --registry "$tmp/status.json" --harness codex-cli
 new_state personal-failures User
 # A failed read of the personal-account issue's labels stops before any write:
 # the pull request is left unchanged.
