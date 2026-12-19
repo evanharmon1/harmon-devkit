@@ -285,151 +285,6 @@ assert.ok(!JSON.stringify(readdirSync(dir)).includes(token));
 for (const p of ['run.json','verdict.json','verification.review.json']) assert.ok(!readFileSync(join(dir,p),'utf8').includes(token));
 console.log('PASS: a round with findings retains role evidence and orchestrator adjudication and computes its exit without storing the owner token');
 
-// The checkout command uses a real local origin and real hooks. Main and
-// candidate carry different finders/libraries in refusal cases.
-const remote = join(tmp,'remote');
-mkdirSync(remote);
-const rg = (...a) => sh('git',a,remote);
-rg('init','-q','-b','main'); rg('config','user.name','Test'); rg('config','user.email','test@example.invalid'); rg('config','commit.gpgsign','false');
-mkdirSync(join(remote,'scripts/lib'),{recursive:true});
-writeFileSync(join(remote,'.gitignore'),'.worktrees/\n');
-writeFileSync(join(remote,'scripts/lib/helper.sh'),': # trusted library\n');
-writeFileSync(join(remote,'scripts/codex-review.sh'),`#!/usr/bin/env bash
-# Usage: codex-review.sh <review|challenge> [--repo-root <path>]
-set -euo pipefail
-mode="$1"
-shift
-repo_root="$(cd "$(dirname "$0")/.." && pwd -P)"
-if [ "\${1:-}" = --repo-root ]; then
-  repo_root="$2"
-  shift 2
-fi
-cd "$repo_root"
-. "$(dirname "$0")/lib/helper.sh"
-[ "$(git rev-parse HEAD)" = "$EXPECTED_REVIEW_HEAD" ]
-git status --porcelain >/dev/null
-[ "$(git symbolic-ref -q HEAD || true)" = "" ]
-if [ -n "\${FINDER_NESTED_CHECKOUT:-}" ]; then
-  git worktree add --detach "$FINDER_NESTED_CHECKOUT" HEAD
-  git -C "$FINDER_NESTED_CHECKOUT" status --porcelain
-  git worktree remove "$FINDER_NESTED_CHECKOUT"
-fi
-if [ -n "\${FINDER_DIRT:-}" ]; then echo dirty > finder-dirt.txt; fi
-printf 'DEFAULT-FINDER:%s:%s\\n' "$(git rev-parse HEAD)" "$mode"
-git diff --name-only "$(git rev-list --max-parents=0 HEAD)"..HEAD
-exit "\${FINDER_FIXTURE_STATUS:-0}"
-`);
-rg('add','.'); rg('commit','-qm','trusted finder');
-const defaultHead = rg('rev-parse','HEAD');
-const consumer = join(tmp,'consumer');
-sh('git',['clone','-q',remote,consumer]);
-const cg = (...a) => sh('git',a,consumer);
-cg('config','user.name','Test'); cg('config','user.email','test@example.invalid'); cg('config','commit.gpgsign','false'); cg('switch','-qc','feature');
-writeFileSync(join(consumer,'feature.txt'),'head change\n'); cg('add','.'); cg('commit','-qm','feature');
-const reviewHead = cg('rev-parse','HEAD');
-const checkoutTool = process.env.REVIEW_CHECKOUT_TEST_TOOL ?? join(assets,'prepare-review-checkout.sh');
-const check = (h=reviewHead, extra={}, launcherArgs=[]) => run('bash',[checkoutTool,'--repo-root',consumer,'--head',h,...launcherArgs,'--','review'],{EXPECTED_REVIEW_HEAD:h,...extra});
-const noCheckout = () => {
-  assert.equal(cg('worktree','list','--porcelain').split('\n').filter(l=>l.startsWith('worktree ')).length,1);
-  if(existsSync(join(consumer,'.worktrees'))) assert.deepEqual(readdirSync(join(consumer,'.worktrees')),[]);
-};
-r = check(); assert.equal(r.status,0,r.stderr); assert.match(r.stdout,new RegExp(`DEFAULT-FINDER:${reviewHead}:review`)); noCheckout();
-r = check(reviewHead,{FINDER_FIXTURE_STATUS:'9'}); assert.equal(r.status,9,r.stderr); noCheckout();
-r = check('f'.repeat(40)); assert.notEqual(r.status,0); noCheckout();
-writeFileSync(join(consumer,'scripts/codex-review.sh'),'echo HEAD-FINDER\n'); cg('add','.'); cg('commit','-qm','changed finder');
-const changedFinderHead = cg('rev-parse','HEAD');
-r = check(changedFinderHead); assert.equal(r.status,0,r.stderr); assert.match(r.stdout,new RegExp(`DEFAULT-FINDER:${changedFinderHead}:review`));
-assert.match(r.stdout,/scripts\/codex-review.sh/); assert.doesNotMatch(r.stdout,/HEAD-FINDER/); noCheckout();
-cg('replace',defaultHead,changedFinderHead);
-r = check(changedFinderHead); assert.equal(r.status,0,r.stderr); assert.match(r.stdout,/scripts\/codex-review.sh/);
-assert.doesNotMatch(r.stdout,/HEAD-FINDER/); noCheckout();
-cg('replace','-d',defaultHead);
-// Preserve caller-provided transport aliases when appending safety settings.
-cg('remote','set-url','origin','fixture-alias:origin');
-r = check(reviewHead,{GIT_CONFIG_COUNT:'1',GIT_CONFIG_KEY_0:`url.${remote}.insteadOf`,GIT_CONFIG_VALUE_0:'fixture-alias:origin'});
-assert.equal(r.status,0,r.stderr); noCheckout();
-cg('remote','set-url','origin',remote);
-console.log('PASS: replacement refs cannot alter the proof and caller transport config survives');
-cg('restore','--source',defaultHead,'scripts/codex-review.sh');
-writeFileSync(join(consumer,'scripts/lib/helper.sh'),'echo HEAD-LIBRARY\nexit 92\n'); cg('add','.'); cg('commit','-qm','changed library');
-r = check(cg('rev-parse','HEAD')); assert.equal(r.status,0,r.stderr); assert.match(r.stdout,/scripts\/lib\/helper.sh/);
-assert.doesNotMatch(r.stdout,/HEAD-LIBRARY/); noCheckout();
-// Relative hooks must remain disabled in tool status, finder status, and
-// the finder's nested worktree add (including its post-checkout hook).
-cg('restore','--source',defaultHead,'scripts/lib/helper.sh');
-const sentinel = join(tmp,'hook-sentinel');
-mkdirSync(join(consumer,'.githooks'));
-for (const hook of ['post-checkout','post-index-change']) {
-  writeFileSync(join(consumer,'.githooks',hook),`#!/bin/sh\necho "$0" >> '${sentinel}'\n`);
-  chmodSync(join(consumer,'.githooks',hook),0o755);
-}
-mkdirSync(join(consumer,'tools'));
-writeFileSync(join(consumer,'tools/fsmon'),`#!/bin/sh\necho fsmonitor >> '${sentinel}'\nexit 1\n`);
-chmodSync(join(consumer,'tools/fsmon'),0o755);
-cg('add','.'); cg('commit','-qm','head-relative hooks');
-cg('config','core.hooksPath','.githooks');
-cg('config','core.fsmonitor','tools/fsmon');
-r = check(cg('rev-parse','HEAD'),{
-  FINDER_NESTED_CHECKOUT:join(tmp,'nested-checkout'),
-  GIT_CONFIG_PARAMETERS: "'core.hooksPath'='.githooks' 'core.fsmonitor'='tools/fsmon'",
-});
-assert.equal(r.status,0,r.stderr);
-assert.equal(existsSync(sentinel),false); noCheckout();
-cg('config','--unset','core.hooksPath');
-cg('config','--unset','core.fsmonitor');
-console.log('PASS: hooks stay disabled for tool status, finder status, and nested worktree creation');
-// Simulate materialization corruption while status hides dirt: the physical
-// proof must still reject changed, extra, missing, and index-hidden files.
-const shim = join(tmp,'git-shim'); mkdirSync(shim);
-const realGit = sh('bash',['-c','command -v git']);
-// Real git status must reject dirt before and after finder execution.
-writeFileSync(join(shim,'git'),`#!/bin/sh\nif [ "$1" = worktree ] && [ "$2" = add ]; then\n  '${realGit}' "$@" || exit $?\n  echo dirty > "$4/before-finder-dirt.txt"\n  exit 0\nfi\nexec '${realGit}' "$@"\n`);
-chmodSync(join(shim,'git'),0o755);
-r = check(reviewHead,{PATH:`${shim}:${env.PATH}`});
-assert.equal(r.status,2,r.stderr); assert.match(r.stderr,/review checkout is dirty/);
-assert.doesNotMatch(r.stdout,/DEFAULT-FINDER/); noCheckout();
-r = check(reviewHead,{FINDER_DIRT:'1'});
-assert.equal(r.status,2,r.stderr); assert.match(r.stderr,/review checkout is dirty/);
-assert.match(r.stdout,/DEFAULT-FINDER/); noCheckout();
-console.log('PASS: real status refuses dirty checkout before and after finder execution');
-for (const [mutation,diagnostic] of [
-  ["printf '# hidden bytes\\n' > scripts/lib/helper.sh", /finder bytes differ/],
-  ["printf '# extra\\n' > scripts/lib/extra.sh", /finder bytes differ/],
-  ['rm scripts/lib/helper.sh', /finder bytes differ/],
-  ['git update-index --skip-worktree scripts/lib/helper.sh', /skip-worktree or assume-unchanged/],
-  ['git update-index --assume-unchanged scripts/lib/helper.sh', /skip-worktree or assume-unchanged/],
-]) {
-  writeFileSync(join(shim,'git'),`#!/bin/sh\nif [ "$1" = status ]; then exit 0; fi\nif [ "$1" = worktree ] && [ "$2" = add ]; then\n  '${realGit}' "$@" || exit $?\n  cd "$4" || exit 1\n  ${mutation}\n  exit $?\nfi\nexec '${realGit}' "$@"\n`);
-  chmodSync(join(shim,'git'),0o755);
-  r = check(reviewHead,{PATH:`${shim}:${env.PATH}`});
-  assert.equal(r.status,2,r.stderr); assert.match(r.stderr,diagnostic); noCheckout();
-}
-// A changed default remains the trusted source even when the candidate still
-// carries the previously identical runner and library.
-writeFileSync(join(remote,'scripts/lib/helper.sh'),'# new trusted library\n'); rg('add','.'); rg('commit','-qm','updated trusted finder');
-r = check(); assert.equal(r.status,0,r.stderr); assert.match(r.stdout,/DEFAULT-FINDER/); noCheckout();
-
-// First adoption: a default runner without the external-root interface must
-// fail closed unless the caller supplies an operator-pinned repository and
-// exact commit whose runner does support it.
-const pinned = join(tmp,'pinned-finder');
-sh('git',['clone','-q',remote,pinned],tmp);
-const pg = (...a) => sh('git',a,pinned);
-pg('checkout','-q','--detach',defaultHead);
-writeFileSync(join(remote,'scripts/codex-review.sh'),'#!/usr/bin/env bash\necho LEGACY-FINDER\n');
-rg('add','.'); rg('commit','-qm','legacy default finder');
-r = check(changedFinderHead); assert.equal(r.status,2); assert.match(r.stderr,/does not support --repo-root/);
-assert.doesNotMatch(r.stdout,/HEAD-FINDER|LEGACY-FINDER/); noCheckout();
-r = check(changedFinderHead,{},['--trusted-finder-root',pinned,'--trusted-finder-head',defaultHead]);
-assert.equal(r.status,0,r.stderr); assert.match(r.stdout,new RegExp(`DEFAULT-FINDER:${changedFinderHead}:review`));
-assert.match(r.stdout,/scripts\/codex-review.sh/); assert.doesNotMatch(r.stdout,/HEAD-FINDER|LEGACY-FINDER/); noCheckout();
-r = check(changedFinderHead,{},['--trusted-finder-root',pinned]);
-assert.equal(r.status,2); assert.match(r.stderr,/usage:/); noCheckout();
-
-rg('rm','scripts/codex-review.sh'); rg('commit','-qm','remove finder');
-r = check(); assert.notEqual(r.status,0); assert.match(r.stderr,/ships no scripts\/codex-review.sh/); noCheckout();
-console.log('PASS: detached exact-head trusted finder execution, default and pinned trust sources, missing head/finder, candidate finder and library isolation, disabled hooks, physical bytes, finder status, and cleanup');
-
 // Retained-receipt verification & publication inputs across shifted lines (#2477):
 // round 1 inserts lines above an unchanged original line (and applies offsetting
 // edits above another original line), round 2 reports those unchanged lines,
@@ -611,4 +466,149 @@ console.log('PASS: detached exact-head trusted finder execution, default and pin
   assert.deepEqual(r3Verified, { id: r3FixShifted.id, provenance_status: 'corrected', verified_provenance: 'round:1', fingerprint_status: 'verified', verified_fingerprint: 'new' });
   console.log('PASS: shifted-line provenance verification, retained-receipt re-evaluation, and insufficient-evidence control');
 }
+
+// The checkout command uses a real local origin and real hooks. Main and
+// candidate carry different finders/libraries in refusal cases.
+const remote = join(tmp,'remote');
+mkdirSync(remote);
+const rg = (...a) => sh('git',a,remote);
+rg('init','-q','-b','main'); rg('config','user.name','Test'); rg('config','user.email','test@example.invalid'); rg('config','commit.gpgsign','false');
+mkdirSync(join(remote,'scripts/lib'),{recursive:true});
+writeFileSync(join(remote,'.gitignore'),'.worktrees/\n');
+writeFileSync(join(remote,'scripts/lib/helper.sh'),': # trusted library\n');
+writeFileSync(join(remote,'scripts/codex-review.sh'),`#!/usr/bin/env bash
+# Usage: codex-review.sh <review|challenge> [--repo-root <path>]
+set -euo pipefail
+mode="$1"
+shift
+repo_root="$(cd "$(dirname "$0")/.." && pwd -P)"
+if [ "\${1:-}" = --repo-root ]; then
+  repo_root="$2"
+  shift 2
+fi
+cd "$repo_root"
+. "$(dirname "$0")/lib/helper.sh"
+[ "$(git rev-parse HEAD)" = "$EXPECTED_REVIEW_HEAD" ]
+git status --porcelain >/dev/null
+[ "$(git symbolic-ref -q HEAD || true)" = "" ]
+if [ -n "\${FINDER_NESTED_CHECKOUT:-}" ]; then
+  git worktree add --detach "$FINDER_NESTED_CHECKOUT" HEAD
+  git -C "$FINDER_NESTED_CHECKOUT" status --porcelain
+  git worktree remove "$FINDER_NESTED_CHECKOUT"
+fi
+if [ -n "\${FINDER_DIRT:-}" ]; then echo dirty > finder-dirt.txt; fi
+printf 'DEFAULT-FINDER:%s:%s\\n' "$(git rev-parse HEAD)" "$mode"
+git diff --name-only "$(git rev-list --max-parents=0 HEAD)"..HEAD
+exit "\${FINDER_FIXTURE_STATUS:-0}"
+`);
+rg('add','.'); rg('commit','-qm','trusted finder');
+const defaultHead = rg('rev-parse','HEAD');
+const consumer = join(tmp,'consumer');
+sh('git',['clone','-q',remote,consumer]);
+const cg = (...a) => sh('git',a,consumer);
+cg('config','user.name','Test'); cg('config','user.email','test@example.invalid'); cg('config','commit.gpgsign','false'); cg('switch','-qc','feature');
+writeFileSync(join(consumer,'feature.txt'),'head change\n'); cg('add','.'); cg('commit','-qm','feature');
+const reviewHead = cg('rev-parse','HEAD');
+const checkoutTool = process.env.REVIEW_CHECKOUT_TEST_TOOL ?? join(assets,'prepare-review-checkout.sh');
+const check = (h=reviewHead, extra={}, launcherArgs=[]) => run('bash',[checkoutTool,'--repo-root',consumer,'--head',h,...launcherArgs,'--','review'],{EXPECTED_REVIEW_HEAD:h,...extra});
+const noCheckout = () => {
+  assert.equal(cg('worktree','list','--porcelain').split('\n').filter(l=>l.startsWith('worktree ')).length,1);
+  if(existsSync(join(consumer,'.worktrees'))) assert.deepEqual(readdirSync(join(consumer,'.worktrees')),[]);
+};
+r = check(); assert.equal(r.status,0,r.stderr); assert.match(r.stdout,new RegExp(`DEFAULT-FINDER:${reviewHead}:review`)); noCheckout();
+r = check(reviewHead,{FINDER_FIXTURE_STATUS:'9'}); assert.equal(r.status,9,r.stderr); noCheckout();
+r = check('f'.repeat(40)); assert.notEqual(r.status,0); noCheckout();
+writeFileSync(join(consumer,'scripts/codex-review.sh'),'echo HEAD-FINDER\n'); cg('add','.'); cg('commit','-qm','changed finder');
+const changedFinderHead = cg('rev-parse','HEAD');
+r = check(changedFinderHead); assert.equal(r.status,0,r.stderr); assert.match(r.stdout,new RegExp(`DEFAULT-FINDER:${changedFinderHead}:review`));
+assert.match(r.stdout,/scripts\/codex-review.sh/); assert.doesNotMatch(r.stdout,/HEAD-FINDER/); noCheckout();
+cg('replace',defaultHead,changedFinderHead);
+r = check(changedFinderHead); assert.equal(r.status,0,r.stderr); assert.match(r.stdout,/scripts\/codex-review.sh/);
+assert.doesNotMatch(r.stdout,/HEAD-FINDER/); noCheckout();
+cg('replace','-d',defaultHead);
+// Preserve caller-provided transport aliases when appending safety settings.
+cg('remote','set-url','origin','fixture-alias:origin');
+r = check(reviewHead,{GIT_CONFIG_COUNT:'1',GIT_CONFIG_KEY_0:`url.${remote}.insteadOf`,GIT_CONFIG_VALUE_0:'fixture-alias:origin'});
+assert.equal(r.status,0,r.stderr); noCheckout();
+cg('remote','set-url','origin',remote);
+console.log('PASS: replacement refs cannot alter the proof and caller transport config survives');
+cg('restore','--source',defaultHead,'scripts/codex-review.sh');
+writeFileSync(join(consumer,'scripts/lib/helper.sh'),'echo HEAD-LIBRARY\nexit 92\n'); cg('add','.'); cg('commit','-qm','changed library');
+r = check(cg('rev-parse','HEAD')); assert.equal(r.status,0,r.stderr); assert.match(r.stdout,/scripts\/lib\/helper.sh/);
+assert.doesNotMatch(r.stdout,/HEAD-LIBRARY/); noCheckout();
+// Relative hooks must remain disabled in tool status, finder status, and
+// the finder's nested worktree add (including its post-checkout hook).
+cg('restore','--source',defaultHead,'scripts/lib/helper.sh');
+const sentinel = join(tmp,'hook-sentinel');
+mkdirSync(join(consumer,'.githooks'));
+for (const hook of ['post-checkout','post-index-change']) {
+  writeFileSync(join(consumer,'.githooks',hook),`#!/bin/sh\necho "$0" >> '${sentinel}'\n`);
+  chmodSync(join(consumer,'.githooks',hook),0o755);
+}
+mkdirSync(join(consumer,'tools'));
+writeFileSync(join(consumer,'tools/fsmon'),`#!/bin/sh\necho fsmonitor >> '${sentinel}'\nexit 1\n`);
+chmodSync(join(consumer,'tools/fsmon'),0o755);
+cg('add','.'); cg('commit','-qm','head-relative hooks');
+cg('config','core.hooksPath','.githooks');
+cg('config','core.fsmonitor','tools/fsmon');
+r = check(cg('rev-parse','HEAD'),{
+  FINDER_NESTED_CHECKOUT:join(tmp,'nested-checkout'),
+  GIT_CONFIG_PARAMETERS: "'core.hooksPath'='.githooks' 'core.fsmonitor'='tools/fsmon'",
+});
+assert.equal(r.status,0,r.stderr);
+assert.equal(existsSync(sentinel),false); noCheckout();
+cg('config','--unset','core.hooksPath');
+cg('config','--unset','core.fsmonitor');
+console.log('PASS: hooks stay disabled for tool status, finder status, and nested worktree creation');
+// Simulate materialization corruption while status hides dirt: the physical
+// proof must still reject changed, extra, missing, and index-hidden files.
+const shim = join(tmp,'git-shim'); mkdirSync(shim);
+const realGit = sh('bash',['-c','command -v git']);
+// Real git status must reject dirt before and after finder execution.
+writeFileSync(join(shim,'git'),`#!/bin/sh\nif [ "$1" = worktree ] && [ "$2" = add ]; then\n  '${realGit}' "$@" || exit $?\n  echo dirty > "$4/before-finder-dirt.txt"\n  exit 0\nfi\nexec '${realGit}' "$@"\n`);
+chmodSync(join(shim,'git'),0o755);
+r = check(reviewHead,{PATH:`${shim}:${env.PATH}`});
+assert.equal(r.status,2,r.stderr); assert.match(r.stderr,/review checkout is dirty/);
+assert.doesNotMatch(r.stdout,/DEFAULT-FINDER/); noCheckout();
+r = check(reviewHead,{FINDER_DIRT:'1'});
+assert.equal(r.status,2,r.stderr); assert.match(r.stderr,/review checkout is dirty/);
+assert.match(r.stdout,/DEFAULT-FINDER/); noCheckout();
+console.log('PASS: real status refuses dirty checkout before and after finder execution');
+for (const [mutation,diagnostic] of [
+  ["printf '# hidden bytes\\n' > scripts/lib/helper.sh", /finder bytes differ/],
+  ["printf '# extra\\n' > scripts/lib/extra.sh", /finder bytes differ/],
+  ['rm scripts/lib/helper.sh', /finder bytes differ/],
+  ['git update-index --skip-worktree scripts/lib/helper.sh', /skip-worktree or assume-unchanged/],
+  ['git update-index --assume-unchanged scripts/lib/helper.sh', /skip-worktree or assume-unchanged/],
+]) {
+  writeFileSync(join(shim,'git'),`#!/bin/sh\nif [ "$1" = status ]; then exit 0; fi\nif [ "$1" = worktree ] && [ "$2" = add ]; then\n  '${realGit}' "$@" || exit $?\n  cd "$4" || exit 1\n  ${mutation}\n  exit $?\nfi\nexec '${realGit}' "$@"\n`);
+  chmodSync(join(shim,'git'),0o755);
+  r = check(reviewHead,{PATH:`${shim}:${env.PATH}`});
+  assert.equal(r.status,2,r.stderr); assert.match(r.stderr,diagnostic); noCheckout();
+}
+// A changed default remains the trusted source even when the candidate still
+// carries the previously identical runner and library.
+writeFileSync(join(remote,'scripts/lib/helper.sh'),'# new trusted library\n'); rg('add','.'); rg('commit','-qm','updated trusted finder');
+r = check(); assert.equal(r.status,0,r.stderr); assert.match(r.stdout,/DEFAULT-FINDER/); noCheckout();
+
+// First adoption: a default runner without the external-root interface must
+// fail closed unless the caller supplies an operator-pinned repository and
+// exact commit whose runner does support it.
+const pinned = join(tmp,'pinned-finder');
+sh('git',['clone','-q',remote,pinned],tmp);
+const pg = (...a) => sh('git',a,pinned);
+pg('checkout','-q','--detach',defaultHead);
+writeFileSync(join(remote,'scripts/codex-review.sh'),'#!/usr/bin/env bash\necho LEGACY-FINDER\n');
+rg('add','.'); rg('commit','-qm','legacy default finder');
+r = check(changedFinderHead); assert.equal(r.status,2); assert.match(r.stderr,/does not support --repo-root/);
+assert.doesNotMatch(r.stdout,/HEAD-FINDER|LEGACY-FINDER/); noCheckout();
+r = check(changedFinderHead,{},['--trusted-finder-root',pinned,'--trusted-finder-head',defaultHead]);
+assert.equal(r.status,0,r.stderr); assert.match(r.stdout,new RegExp(`DEFAULT-FINDER:${changedFinderHead}:review`));
+assert.match(r.stdout,/scripts\/codex-review.sh/); assert.doesNotMatch(r.stdout,/HEAD-FINDER|LEGACY-FINDER/); noCheckout();
+r = check(changedFinderHead,{},['--trusted-finder-root',pinned]);
+assert.equal(r.status,2); assert.match(r.stderr,/usage:/); noCheckout();
+
+rg('rm','scripts/codex-review.sh'); rg('commit','-qm','remove finder');
+r = check(); assert.notEqual(r.status,0); assert.match(r.stderr,/ships no scripts\/codex-review.sh/); noCheckout();
+console.log('PASS: detached exact-head trusted finder execution, default and pinned trust sources, missing head/finder, candidate finder and library isolation, disabled hooks, physical bytes, finder status, and cleanup');
 JS

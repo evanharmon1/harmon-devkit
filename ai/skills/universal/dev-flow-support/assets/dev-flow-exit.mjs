@@ -1228,7 +1228,7 @@ function checkRenameSourceUnambiguous(ctx, fromSha, toSha, prevPath, curPath, re
       "diff", "--no-ext-diff", "--no-color", "--no-textconv", "-M", "--name-status", "-z",
       fromSha, toSha, "--", `:(literal)${altSource}`, `:(literal)${curPath}`,
     ]);
-    if (!res.ok) {
+    if (!res.ok || res.stderr !== "") {
       return {
         ok: false,
         reason: `could not check competing rename source "${altSource}" for "${curPath}"; mechanical attribution is undecidable`,
@@ -1256,7 +1256,7 @@ function readStepNameStatus(ctx, fromSha, toSha) {
   const key = `${fromSha}\0${toSha}`;
   if (ctx.stepNameStatus.has(key)) return ctx.stepNameStatus.get(key);
   if (fromSha === toSha) {
-    const empty = { byDest: new Map(), removedSources: [] };
+    const empty = { ok: true, byDest: new Map(), removedSources: [] };
     ctx.stepNameStatus.set(key, empty);
     return empty;
   }
@@ -1266,13 +1266,23 @@ function readStepNameStatus(ctx, fromSha, toSha) {
     fromSha, toSha,
   ]);
   if (!res.ok) {
-    ctx.stepNameStatus.set(key, null);
-    return null;
+    const failed = { ok: false, reason: "could not read Git diff" };
+    ctx.stepNameStatus.set(key, failed);
+    return failed;
+  }
+  if (res.stderr !== "") {
+    const failed = {
+      ok: false,
+      reason: "Git diff reported warnings (rename analysis may be incomplete); mechanical attribution is undecidable",
+    };
+    ctx.stepNameStatus.set(key, failed);
+    return failed;
   }
   const records = parseNameStatusZ(res.stdout);
   if (!records) {
-    ctx.stepNameStatus.set(key, null);
-    return null;
+    const failed = { ok: false, reason: "could not parse Git diff name-status output" };
+    ctx.stepNameStatus.set(key, failed);
+    return failed;
   }
   const byDest = new Map();
   const removedSources = [];
@@ -1289,7 +1299,7 @@ function readStepNameStatus(ctx, fromSha, toSha) {
       byDest.set(dest, { status, source, dest, ambiguous: false });
     }
   }
-  const value = { byDest, removedSources };
+  const value = { ok: true, byDest, removedSources };
   ctx.stepNameStatus.set(key, value);
   return value;
 }
@@ -1783,8 +1793,8 @@ function traceLineOriginInGit(finding, ledger, ctx) {
     }
     const ledgerEntry = matchingLedger[0] || null;
     const stepDiff = readStepNameStatus(ctx, fromSha, toSha);
-    if (!stepDiff) {
-      return { ok: false, reason: `could not read Git diff between round ${r} and round ${r + 1}` };
+    if (!stepDiff.ok) {
+      return { ok: false, reason: `${stepDiff.reason} (round ${r} -> round ${r + 1})` };
     }
     const { byDest, removedSources } = stepDiff;
     const diffRec = byDest.get(curPath) || null;

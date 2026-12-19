@@ -1478,7 +1478,7 @@ done
 echo "== shifted-line provenance verification across trusted local Git history =="
 SHIFT_TMP="${scratch}" node --input-type=module <<'JS'
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, writeFileSync, rmSync, unlinkSync } from "node:fs";
 import path from "node:path";
 import { applyVerification } from "./ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs";
@@ -1526,6 +1526,7 @@ function createRepo(name) {
       cwd: dir,
       env: gitEnv,
       encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
     });
     const fields = raw.split("\0").filter((f) => f !== "");
     const entries = [];
@@ -2321,6 +2322,107 @@ function createRepo(name) {
   assert.equal(fOverUntermHdr.provenanceStatus, "unverified", "over-budget file must stay unverified even on a direct round-1 added line");
   assert.equal(fOverPrior.provenanceStatus, "unverified", "prior blob exceeding MAX_ALIGN_LINES via unterminated final line must stay unverified");
   assert.equal(fOverHuge.provenanceStatus, "unverified", "huge over-budget file must fail closed as unverified");
+}
+
+// 7. Incomplete rename analysis (P2 at dev-flow-exit.mjs:1268):
+//    When diff.renameLimit causes `git diff -M` to skip exhaustive/inexact
+//    rename detection, Git exits 0 with D/A records and warns on stderr.
+//    Mechanical attribution must fail closed as unverified instead of treating
+//    a surviving original line (even after a later prefix edit) as round:1.
+//    Positive control: the identical four edited renames and later prefix edit
+//    verify/correct accurately when rename detection completes within a
+//    bounded renameLimit.
+{
+  const buildFourEditedRenames = (name, renameLimit) => {
+    const { dir, git, commit, ledgerBetween } = createRepo(name);
+    git("config", "diff.renameLimit", String(renameLimit));
+    const initFiles = {};
+    const renamedFiles = {};
+    for (let i = 1; i <= 4; i++) {
+      const body = Array.from({ length: 12 }, (_, k) => `mod${i}_orig_${k + 1}();`);
+      initFiles[`src/old-${i}.js`] = `${body.join("\n")}\n`;
+      renamedFiles[`src/old-${i}.js`] = null;
+      renamedFiles[`src/new-${i}.js`] = [`mod${i}_r1_edit();`, ...body].join("\n") + "\n";
+    }
+    const h1 = commit(initFiles, "feat: four distinct original modules");
+    const h2 = commit(renamedFiles, "fix: round 1 renames and edits all four modules");
+    // Round 2: prefix edit on src/new-1.js shifts surviving mod1_orig_10()
+    // from line 11 (in h2) to line 12 (in h3), and mod1_r1_edit() from 1 -> 2.
+    const mod1Body = Array.from({ length: 12 }, (_, k) => `mod1_orig_${k + 1}();`);
+    const h3 = commit(
+      { "src/new-1.js": ["mod1_r2_prefix();", "mod1_r1_edit();", ...mod1Body].join("\n") + "\n" },
+      "fix: round 2 prefix edit on first renamed module",
+    );
+    const ledger = [...ledgerBetween(1, h1, h2), ...ledgerBetween(2, h2, h3)];
+    return { dir, h1, h2, h3, ledger };
+  };
+
+  // 7a. Regression: diff.renameLimit=1 with four edited renames triggers Git's
+  //     skipped-rename warning while exiting 0 with D/A; surviving original
+  //     lines must stay unverified rather than being attributed to round:1.
+  {
+    const { dir, h1, h2, h3, ledger } = buildFourEditedRenames("rename-limit-incomplete", 1);
+    const probe = spawnSync(
+      "git",
+      ["-c", "core.quotePath=false", "diff", "--no-ext-diff", "--no-color", "--no-textconv", "-M", "--name-status", "-z", h1, h2],
+      { cwd: dir, env: { ...gitEnv, LC_ALL: "C" }, encoding: "utf8" },
+    );
+    assert.equal(probe.status, 0, "fixture precondition: git diff must exit 0 even when rename detection is skipped");
+    assert.match(probe.stderr, /rename detection was skipped/i, "fixture precondition: git diff must warn that rename detection was skipped");
+    assert.ok(
+      !probe.stdout.split("\0").some((tok, idx) => idx % 2 === 0 && /^R/.test(tok)),
+      "fixture precondition: git diff must report D/A rather than R",
+    );
+
+    const fR3OrigClaimR1 = { id: "c-r3-rl-1", round: 3, reviewedHead: h3, path: "src/new-1.js", line: 12, provenance: "round:1", fingerprint: "new" };
+    const fR3OrigClaimOrig = { id: "c-r3-rl-2", round: 3, reviewedHead: h3, path: "src/new-1.js", line: 12, provenance: "original", fingerprint: "new" };
+    const fR2OrigClaimR1 = { id: "c-r2-rl-1", round: 2, reviewedHead: h2, path: "src/new-1.js", line: 11, provenance: "round:1", fingerprint: "new" };
+    applyVerification(
+      [
+        { round: 1, status: "complete", reviewedHead: h1, findings: [] },
+        { round: 2, status: "complete", reviewedHead: h2, findings: [fR2OrigClaimR1] },
+        { round: 3, status: "complete", reviewedHead: h3, findings: [fR3OrigClaimR1, fR3OrigClaimOrig] },
+      ],
+      ledger,
+      { repoRoot: dir },
+    );
+    assert.equal(fR3OrigClaimR1.provenanceStatus, "unverified", "surviving original line after incomplete rename + prefix edit must not verify as round:1");
+    assert.equal(fR3OrigClaimOrig.provenanceStatus, "unverified", "surviving original line after incomplete rename + prefix edit must not be corrected to round:1");
+    assert.equal(fR2OrigClaimR1.provenanceStatus, "unverified", "round-2 finding across incomplete rename step must fail closed as unverified");
+  }
+
+  // 7b. Positive control: same four edited renames and later prefix edit with
+  //     bounded diff.renameLimit=4 completes rename detection cleanly and
+  //     attributes both surviving original lines and genuine round-1 edits.
+  {
+    const { dir, h1, h2, h3, ledger } = buildFourEditedRenames("rename-limit-complete", 4);
+    const probe = spawnSync(
+      "git",
+      ["-c", "core.quotePath=false", "diff", "--no-ext-diff", "--no-color", "--no-textconv", "-M", "--name-status", "-z", h1, h2],
+      { cwd: dir, env: { ...gitEnv, LC_ALL: "C" }, encoding: "utf8" },
+    );
+    assert.equal(probe.status, 0);
+    assert.equal(probe.stderr, "", "bounded diff.renameLimit=4 must complete rename detection without warnings");
+
+    const fR3OrigVerified = { id: "c-r3-rlp-1", round: 3, reviewedHead: h3, path: "src/new-1.js", line: 12, provenance: "original", fingerprint: "new" };
+    const fR3OrigCorrected = { id: "c-r3-rlp-2", round: 3, reviewedHead: h3, path: "src/new-1.js", line: 12, provenance: "round:1", fingerprint: "new" };
+    const fR3R1EditVerified = { id: "c-r3-rlp-3", round: 3, reviewedHead: h3, path: "src/new-1.js", line: 2, provenance: "round:1", fingerprint: "new" };
+    applyVerification(
+      [
+        { round: 1, status: "complete", reviewedHead: h1, findings: [] },
+        { round: 2, status: "complete", reviewedHead: h2, findings: [] },
+        { round: 3, status: "complete", reviewedHead: h3, findings: [fR3OrigVerified, fR3OrigCorrected, fR3R1EditVerified] },
+      ],
+      ledger,
+      { repoRoot: dir },
+    );
+    assert.equal(fR3OrigVerified.provenanceStatus, "verified", "positive control: surviving original line must verify as original");
+    assert.equal(fR3OrigVerified.verifiedProvenance, "original");
+    assert.equal(fR3OrigCorrected.provenanceStatus, "corrected", "positive control: wrong round:1 claim on surviving original line must correct to original");
+    assert.equal(fR3OrigCorrected.verifiedProvenance, "original");
+    assert.equal(fR3R1EditVerified.provenanceStatus, "verified", "positive control: shifted round-1 edit line must verify as round:1");
+    assert.equal(fR3R1EditVerified.verifiedProvenance, "round:1");
+  }
 }
 
 console.log("shifted-line provenance checks OK");
