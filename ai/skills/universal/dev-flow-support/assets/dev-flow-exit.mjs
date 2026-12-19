@@ -998,6 +998,8 @@ const MAX_ALIGN_LINES = 100_000;
 const MAX_ALIGN_DP_CELLS = 2_000_000;
 const ALIGN_NEG_INF = -1_000_000_000;
 const MAX_RENAME_CANDIDATES = 64;
+const MAX_RENAME_SCAN_LINES = MAX_ALIGN_LINES * 2;
+const MAX_RENAME_SCAN_BYTES = 32 * 1024 * 1024;
 
 function splitFileLines(buf, maxLines = MAX_ALIGN_LINES) {
   if (buf.length === 0) return [];
@@ -1140,7 +1142,7 @@ function readCommitBlob(ctx, commitSha, filePath) {
   const key = `${commitSha}\0${filePath}`;
   if (ctx.blobs.has(key)) return ctx.blobs.get(key);
   const treeRes = gitPlumbing(ctx.repoRoot, ["-c", "core.quotePath=false", "ls-tree", "-z", commitSha, "--", `:(literal)${filePath}`]);
-  if (!treeRes.ok) {
+  if (!treeRes.ok || treeRes.stderr !== "") {
     ctx.blobs.set(key, null);
     return null;
   }
@@ -1163,14 +1165,19 @@ function readCommitBlob(ctx, commitSha, filePath) {
   let blobData = ctx.blobContents.get(oid);
   if (blobData === undefined) {
     const catRes = gitPlumbing(ctx.repoRoot, ["cat-file", "blob", oid], { binary: true });
-    if (!catRes.ok || !Buffer.isBuffer(catRes.stdout) || catRes.stdout.includes(0)) {
+    if (
+      !catRes.ok ||
+      (Buffer.isBuffer(catRes.stderr) && catRes.stderr.length > 0) ||
+      !Buffer.isBuffer(catRes.stdout) ||
+      catRes.stdout.includes(0)
+    ) {
       blobData = { status: "unreadable" };
       ctx.blobContents.set(oid, blobData);
       ctx.blobs.set(key, null);
       return null;
     }
     const lines = splitFileLines(catRes.stdout, MAX_ALIGN_LINES);
-    blobData = lines === null ? { status: "over-budget" } : { status: "ok", lines };
+    blobData = lines === null ? { status: "over-budget" } : { status: "ok", lines, byteLength: catRes.stdout.length };
     ctx.blobContents.set(oid, blobData);
   }
   if (blobData.status === "unreadable") {
@@ -1178,11 +1185,11 @@ function readCommitBlob(ctx, commitSha, filePath) {
     return null;
   }
   if (blobData.status === "over-budget") {
-    const value = { oid, overBudget: true, lines: null };
+    const value = { oid, overBudget: true, lines: null, byteLength: null };
     ctx.blobs.set(key, value);
     return value;
   }
-  const value = { oid, overBudget: false, lines: blobData.lines };
+  const value = { oid, overBudget: false, lines: blobData.lines, byteLength: blobData.byteLength };
   ctx.blobs.set(key, value);
   return value;
 }
@@ -1204,9 +1211,18 @@ function parseNameStatusZ(stdout) {
   return records;
 }
 
-function checkPairNotRename(ctx, fromSha, toSha, sourcePath, destPath) {
-  if (!isSafeRepoPath(sourcePath)) return { status: "unsafe", unsafePath: sourcePath };
-  if (!isSafeRepoPath(destPath)) return { status: "unsafe", unsafePath: destPath };
+// Ignore line terminators so a changed final newline cannot hide a surviving
+// line. Latin-1 maps every remaining byte to a distinct code point.
+function lineKeyForDisjointness(buf) {
+  let end = buf.length;
+  if (end > 0 && buf[end - 1] === 0x0a) {
+    end--;
+    if (end > 0 && buf[end - 1] === 0x0d) end--;
+  }
+  return buf.toString("latin1", 0, end);
+}
+
+function checkPairNotRename(ctx, fromSha, toSha, sourcePath, destPath, sharesLine) {
   if (sourcePath === destPath) return { status: "ambiguous" };
   const key = `${fromSha}\0${toSha}\0${sourcePath}\0${destPath}`;
   if (ctx.renamePairChecks.has(key)) return ctx.renamePairChecks.get(key);
@@ -1228,18 +1244,26 @@ function checkPairNotRename(ctx, fromSha, toSha, sourcePath, destPath) {
   }
   const sourceRecords = records.filter((rec) => rec.source === sourcePath);
   const destRecords = records.filter((rec) => rec.dest === destPath);
-  const unrelated =
+  const gitUnrelated =
     records.length === 2 &&
     sourceRecords.length === 1 &&
     (sourceRecords[0].status === "D" || sourceRecords[0].status === "T") &&
     destRecords.length === 1 &&
     (destRecords[0].status === "A" || destRecords[0].status === "T");
-  const result = unrelated ? { status: "unrelated" } : { status: "ambiguous" };
+  // Git silently reports D/A below its rename similarity threshold. Require
+  // disjoint line content as well before treating these paths as unrelated.
+  const result = { status: gitUnrelated && !sharesLine() ? "unrelated" : "ambiguous" };
   ctx.renamePairChecks.set(key, result);
   return result;
 }
 
-function checkRenameCandidatesUnrelated(ctx, fromSha, toSha, candidates, { subject, candidateRole, pairFor }) {
+function checkRenameCandidatesUnrelated(
+  ctx,
+  fromSha,
+  toSha,
+  candidates,
+  { subject, candidateRole, fixedPath, fixedSource = false },
+) {
   if (candidates.length === 0) return { ok: true };
   if (candidates.length > MAX_RENAME_CANDIDATES) {
     return {
@@ -1247,16 +1271,35 @@ function checkRenameCandidatesUnrelated(ctx, fromSha, toSha, candidates, { subje
       reason: `${subject} has ${candidates.length} ${candidateRole}s (exceeds ${MAX_RENAME_CANDIDATES}); mechanical attribution is undecidable`,
     };
   }
+  const fixed = readCommitBlob(ctx, fixedSource ? fromSha : toSha, fixedPath);
+  if (!fixed || fixed.overBudget) {
+    return { ok: false, reason: `cannot compare lines for ${subject}; mechanical attribution is undecidable` };
+  }
+  let scannedLines = fixed.lines.length;
+  let scannedBytes = fixed.byteLength;
+  let fixedKeys;
   for (const candidate of candidates) {
-    const [sourcePath, destPath] = pairFor(candidate);
-    const pair = checkPairNotRename(ctx, fromSha, toSha, sourcePath, destPath);
-    if (pair.status === "unrelated") continue;
-    if (pair.status === "unsafe") {
-      return {
-        ok: false,
-        reason: `${candidateRole} path "${pair.unsafePath}" is unsafe to inspect; mechanical attribution is undecidable`,
-      };
+    if (!isSafeRepoPath(candidate)) {
+      return { ok: false, reason: `${candidateRole} path "${candidate}" is unsafe to inspect; mechanical attribution is undecidable` };
     }
+    const other = readCommitBlob(ctx, fixedSource ? toSha : fromSha, candidate);
+    if (!other || other.overBudget) {
+      return { ok: false, reason: `cannot compare ${candidateRole} "${candidate}" for ${subject}; mechanical attribution is undecidable` };
+    }
+    // Charge cached pairs too, so the result is independent of finding order.
+    scannedLines += other.lines.length;
+    scannedBytes += other.byteLength;
+    if (scannedLines > MAX_RENAME_SCAN_LINES || scannedBytes > MAX_RENAME_SCAN_BYTES) {
+      return { ok: false, reason: `${subject} exceeds mechanical line-comparison budget; attribution is undecidable` };
+    }
+    const sourcePath = fixedSource ? fixedPath : candidate;
+    const destPath = fixedSource ? candidate : fixedPath;
+    const pair = checkPairNotRename(ctx, fromSha, toSha, sourcePath, destPath, () => {
+      if (fixed.oid === other.oid) return true;
+      fixedKeys ??= new Set(fixed.lines.map(lineKeyForDisjointness));
+      return other.lines.some((line) => fixedKeys.has(lineKeyForDisjointness(line)));
+    });
+    if (pair.status === "unrelated") continue;
     if (pair.status === "error") {
       return {
         ok: false,
@@ -1283,7 +1326,7 @@ function checkRenameUnambiguous(ctx, fromSha, toSha, prevPath, curPath, removedS
   const srcCheck = checkRenameCandidatesUnrelated(ctx, fromSha, toSha, competingSources, {
     subject,
     candidateRole: "competing rename source",
-    pairFor: (altSource) => [altSource, curPath],
+    fixedPath: curPath,
   });
   if (!srcCheck.ok) return srcCheck;
 
@@ -1291,7 +1334,8 @@ function checkRenameUnambiguous(ctx, fromSha, toSha, prevPath, curPath, removedS
   return checkRenameCandidatesUnrelated(ctx, fromSha, toSha, competingDests, {
     subject,
     candidateRole: "competing rename destination",
-    pairFor: (altDest) => [prevPath, altDest],
+    fixedSource: true,
+    fixedPath: prevPath,
   });
 }
 
@@ -1299,7 +1343,7 @@ function checkAdditionUnambiguous(ctx, fromSha, toSha, curPath, removedSources) 
   return checkRenameCandidatesUnrelated(ctx, fromSha, toSha, removedSources, {
     subject: `addition "${curPath}"`,
     candidateRole: "potential rename source",
-    pairFor: (altSource) => [altSource, curPath],
+    fixedPath: curPath,
   });
 }
 

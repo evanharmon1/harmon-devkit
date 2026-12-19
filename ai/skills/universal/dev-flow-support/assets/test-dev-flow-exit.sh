@@ -2746,6 +2746,45 @@ function createRepo(name) {
   }
 }
 
+// A rename can retain every original line but fall below Git's similarity
+// threshold. A later insertion forces traversal across the apparent addition.
+for (const split of [false, true]) {
+  const { dir, commit, ledgerBetween } = createRepo(`rename-below-threshold-${split}`);
+  const original = Array.from({ length: 24 }, (_, i) => `line_${i}();\n`).join("");
+  const grown = original + Array.from({ length: 64 }, (_, i) => `appended_${i}();\n`).join("");
+  const h1 = commit({ "a.js": original }, "feat: original lines");
+  // With an exact competing destination, Git labels that one R100. Neither
+  // destination uniquely owns the surviving lines, even after the next shift.
+  const files = split ? { "b.js": grown, "c.js": original } : { "b.js": grown };
+  const h2 = commit({ "a.js": null, ...files }, "fix: rename and expand module");
+  const shifted = Object.fromEntries(Object.entries(files).map(([name, body]) => [name, `prepend();\n${body}`]));
+  const h3 = commit(shifted, "fix: shift surviving lines");
+  const probe = spawnSync("git", ["diff", "-M", "--name-status", "-z", h1, h2], {
+    cwd: dir, env: gitEnv, encoding: "utf8",
+  });
+  assert.equal(probe.status, 0);
+  assert.equal(probe.stderr, "");
+  assert.ok(probe.stdout.includes("A\0b.js\0"), "Git must report the grown file as an addition");
+  assert.ok(probe.stdout.includes(split ? "R100\0a.js\0c.js\0" : "D\0a.js\0"));
+
+  const findings = Object.keys(files).flatMap((path, index) => ["original", "round:1"].map((provenance, i) => ({
+    id: `c-r3-grown-${2 * index + i + 1}`, round: 3, reviewedHead: h3, path, line: 8,
+    provenance, fingerprint: "new",
+  })));
+  applyVerification(
+    [
+      { round: 1, status: "complete", reviewedHead: h1, findings: [] },
+      { round: 2, status: "complete", reviewedHead: h2, findings: [] },
+      { round: 3, status: "complete", reviewedHead: h3, findings },
+    ],
+    [...ledgerBetween(1, h1, h2), ...ledgerBetween(2, h2, h3)],
+    { repoRoot: dir },
+  );
+  for (const finding of findings) {
+    assert.equal(finding.provenanceStatus, "unverified", `cannot prove or correct ${finding.provenance} for ${finding.path}`);
+  }
+}
+
 console.log("shifted-line provenance checks OK");
 JS
 
