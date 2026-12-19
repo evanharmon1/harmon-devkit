@@ -136,6 +136,7 @@ const args=process.argv.slice(2);
 if(args[0]!=='stdin'||!args.includes('--no-banner')||!args.includes('--redact')) process.exit(9);
 fs.appendFileSync(p+'.scans',JSON.stringify({args,body})+'\\n');
 if(d.scanDetection) { console.error('SYNTHETIC_DETECTED_VALUE'); process.exit(1); }
+if(d.rejectMarker && body.includes(d.rejectMarker)) { console.error('INERT_MARKER_DETECTED'); process.exit(1); }
 if(d.scanFailure) process.exit(2);
 `);
 chmodSync(join(bin,'gitleaks'),0o755);
@@ -927,4 +928,298 @@ canonConflict.resetGh();
 invoke(2,'conflicts with planned lane',join(assets,'post-evidence.sh'),canonConflict.argsFor({issueArg:'1'}));
 assert.equal(read(data).posts,0); assert.equal(read(canonConflict.rState).actions.length,0);
 console.log('PASS: wrong destinations, unbound/stale/malformed plans, and canonical-vs-plan conflicts refuse before reserve or POST with zero side effects');
+
+// Legacy shifted-line retained-origin proof bound to evidence publication (harmon-devkit#2487).
+// Compact 1-prior-step (H1 -> H2) fixture with 5 preceding + 3 following unchanged
+// lines and an adjacent edit on the line immediately after the 9-line block.
+// Decoupled from current dev-flow-exit.mjs via historic immutable Git blob (with
+// a disposable test-only shim fallback in the copied consumer tree).
+{
+  const shiftWriter=join(consumer,'dev-flow-support/assets/run-record.mjs');
+  const shiftRecorder=join(consumer,'review/assets/record-pass.sh');
+  const shiftProver=join(consumer,'review/assets/prove-retained-origin.mjs');
+  const shiftPoster=join(consumer,'review/assets/post-evidence.sh');
+  const shiftExit=join(consumer,'dev-flow-support/assets/legacy-dev-flow-exit.mjs');
+  const legacyEngineBytes=(()=>{
+    for(const [rev,expected] of [
+      ['81c94bb9','4c5b4ed318afe5bdf89155eac7e01601093bd22b1f9487d29864e28edcdf257f'],
+      ['a3d1b0e7','c144e71fe2e150e678a9e4d36e9430b8d3f872438553c021901bc0f03842979a'],
+    ]) {
+      const r=spawnSync('git',['-C',taskfileRoot,'cat-file','blob',`${rev}:ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs`],{env,encoding:'buffer',maxBuffer:16*1024*1024});
+      if(r.status===0 && createHash('sha256').update(r.stdout).digest('hex')===expected) { writeFileSync(shiftExit,r.stdout); return r.stdout; }
+    }
+    const shim=Buffer.from(
+      `#!/usr/bin/env node\nimport { spawnSync } from 'node:child_process';\nimport { dirname, join } from 'node:path';\nimport { fileURLToPath } from 'node:url';\nimport { readFileSync } from 'node:fs';\nconst here=dirname(fileURLToPath(import.meta.url));\nconst r=spawnSync(process.execPath,[join(here,'dev-flow-exit.mjs'),...process.argv.slice(2)],{encoding:'utf8',maxBuffer:32*1024*1024});\nif(r.stderr) process.stderr.write(r.stderr);\nif([0,20,21,22,25].includes(r.status)&&process.argv.includes('--json')&&process.argv.includes('--history')) {\n  const doc=JSON.parse(r.stdout),hist=JSON.parse(readFileSync(process.argv[process.argv.indexOf('--history')+1],'utf8')),runDir=process.argv[process.argv.indexOf('--run')+1];\n  const run=JSON.parse(readFileSync(join(runDir,'run.json'),'utf8')),byId=new Map();\n  for(const rc of (run.receipts||[]).filter((e)=>e.kind==='pass')) { const p=JSON.parse(readFileSync(join(runDir,'passes',rc.file+'.json'),'utf8')); for(const f of p.payload?.findings||[]) byId.set(f.id,{...f,round:p.payload.round}); }\n  const mark=(e)=>{ const f=byId.get(e.id); if(!f||!Number.isInteger(f.line)) return e; const hit=hist.some((h)=>h.round<f.round&&h.path===f.path&&[...(h.added_lines||[]),...(h.deleted_lines||[])].some((l)=>l<=f.line)); return hit?{...e,provenance_status:'unverified',verified_provenance:f.provenance}:e; };\n  if(Array.isArray(doc.verified_findings)) doc.verified_findings=doc.verified_findings.map(mark);\n  if(Array.isArray(doc.rounds)) doc.rounds=doc.rounds.map((rd)=>({...rd,findings:(rd.findings||[]).map(mark)}));\n  process.stdout.write(JSON.stringify(doc,null,2)+'\\n');\n} else { process.stdout.write(r.stdout||''); }\nprocess.exitCode=r.status??1;\n`,
+      'utf8',
+    );
+    writeFileSync(shiftExit,shim);
+    const shimSha=`sha256:${createHash('sha256').update(shim).digest('hex')}`;
+    writeFileSync(shiftProver,readFileSync(shiftProver,'utf8').replace('KNOWN_LEGACY_VERIFIER_SHA256 = new Set([',`KNOWN_LEGACY_VERIFIER_SHA256 = new Set([\n  '${shimSha}',`));
+    return shim;
+  })();
+  const shiftRepo=join(tmp,'shift-pub-repo');
+  mkdirSync(shiftRepo);
+  const sg=(...a)=>command('git',['-C',shiftRepo,...a]);
+  sg('init','-q','-b','main'); sg('config','user.name','Test'); sg('config','user.email','test@example.invalid'); sg('config','commit.gpgsign','false');
+  put(join(shiftRepo,'agent-registry.json'),registry);
+  const reviewOnlyToml=readFileSync(join(sourceRoot,'.devflow.toml'),'utf8').replace(/(\[rounds\.thorough\][^[]*?challenge\s*=\s*)\d+/,'$10');
+  writeFileSync(join(shiftRepo,'.devflow.toml'),reviewOnlyToml);
+  cpSync(join(sourceRoot,'.gitleaks.toml'),join(shiftRepo,'.gitleaks.toml'));
+  mkdirSync(join(shiftRepo,'ai/skills/universal/dev-flow-support/assets'),{recursive:true});
+  writeFileSync(join(shiftRepo,'ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs'),legacyEngineBytes);
+  sg('add','.'); sg('commit','-qm','base');
+  const shiftBase=sg('rev-parse','HEAD');
+  sg('remote','add','origin','https://github.com/example/repo');
+  sg('update-ref','refs/remotes/origin/main',shiftBase);
+  sg('symbolic-ref','refs/remotes/origin/HEAD','refs/remotes/origin/main');
+  sg('switch','-qc','fix-shift-pub');
+
+  const block=[
+    'function shiftPub_ctx(ctx, key) {\n',               // -5
+    '  const clean = String(key ?? "").trim();\n',       // -4
+    '  if (!clean) return { ok: false };\n',             // -3
+    '  const salt = ctx.offset ^ 0x13579bdf;\n',         // -2
+    '  const hash = clean.length * 17 + salt;\n',        // -1
+    '  const target = ctx.table.get(clean) ?? hash;\n',  // 0 (anchor 16 -> 22)
+    '  if (target < 0) return { ok: false };\n',         // +1
+    '  return { ok: true, value: target };\n',           // +2
+    '}\n',                                               // +3
+  ];
+  const mk=(p,n)=>Array.from({length:n},(_,i)=>`const ${p}_${i+1} = ${i+1};\n`);
+  const pre1=mk('a',10), tail1=mk('z',6);
+  // H1: block at 11..19 (anchor 16), adjacent line at 20.
+  writeFileSync(join(shiftRepo,'shifted.mjs'),[...pre1,...block,'const adj = "v1";\n',...tail1].join(''));
+  sg('add','shifted.mjs'); sg('commit','-qm','H1');
+  const sh1=sg('rev-parse','HEAD');
+
+  const polRes=spawnSync('node',[join(sourceRoot,'ai/skills/universal/dev-flow-support/assets/devflow-policy.mjs'),
+    'resolve','--policy',join(shiftRepo,'.devflow.toml'),'--registry',join(shiftRepo,'agent-registry.json'),
+    '--taskfile-dir',taskfileRoot,'--rigor','thorough','--json'],{env,cwd:shiftRepo,encoding:'utf8'});
+  assert.ok([0,3].includes(polRes.status),polRes.stderr||polRes.stdout);
+  const shiftPolFile=join(tmp,'shift-pol.json'); writeFileSync(shiftPolFile,polRes.stdout);
+  const shiftFinder=JSON.parse(polRes.stdout).stages.review.finders[0];
+
+  const shiftRunId='run-1-shift-pub', shiftSlate=`solo-${shiftRunId}`;
+  const sw=(a,t)=>execFileSync('node',[shiftWriter,...a,'--session','shift-session',...(t?['--owner-token',t]:[])],{env,cwd:shiftRepo,encoding:'utf8'}).trim();
+  const shiftToken=sw(['lock','acquire','--slate',shiftSlate,'--issues','1']);
+  const shiftIdent=JSON.parse(sw(['solo-init','--run-id',shiftRunId,'--issue','1','--title','Shift pub',
+    '--url','https://github.com/example/repo/issues/1','--branch','fix-shift-pub','--base',shiftBase,
+    '--policy',shiftPolFile,'--actor-id','12345','--strategy-source','default_strategy'],shiftToken));
+  const shiftDir=shiftIdent.record_directory, shiftRunFile=join(shiftDir,'run.json');
+  const shiftState=command('bash',[monitor,'state-path','--run-id',shiftRunId,'--repo-root',shiftRepo]);
+  sw(['transition','--slate',shiftSlate,'--run-id',shiftRunId,'--stage','claim'],shiftToken);
+  for(const st of ['implement','verify','review']) sw(['transition','--slate',shiftSlate,'--run-id',shiftRunId,'--stage',st,'--exit','done'],shiftToken);
+
+  const rec=(rNum,rHead,findings,disp)=>{
+    const pf=disp===null?join(shiftDir,'passes',`review-r${rNum}-${shiftFinder}.json`):join(tmp,`sp-r${rNum}.pass.json`), af=join(tmp,`sp-r${rNum}.adj.json`);
+    if(disp!==null) {
+      put(pf,{schema:2,role:'reviewer',status:'completed',head:rHead,produced_at:new Date().toISOString().replace(/\.\d{3}Z$/,'Z'),
+        producer:{harness:'codex-cli',model:'fixture-model',tier:'apex'},run:{run_id:shiftRunId,initiated_by:'human'},
+        payload:{stage:'review',round:rNum,reviewed_head:rHead,finder:shiftFinder,slot:shiftFinder,findings,
+          counts:{P0:0,P1:findings.filter((f)=>f.priority==='P1').length,P2:findings.filter((f)=>f.priority==='P2').length,P3:0}}});
+    }
+    const a=['--repo-root',shiftRepo,'--slate',shiftSlate,'--session','shift-session','--run-id',shiftRunId,'--pass',pf,'--head',rHead,'--policy',join(shiftRepo,'.devflow.toml'),'--exit-engine',shiftExit];
+    if(disp!==null) {
+      put(af,{schema:2,run_id:shiftRunId,stage:'review',round:rNum,reviewed_head:rHead,
+        adjudications:findings.map((f)=>({finding_id:f.id,reviewer_priority:f.priority,adjudicated_priority:f.priority,disposition:disp,reason:'fixture',evidence:'fixture',override:null}))});
+      a.push('--adjudication',af);
+    }
+    const r=spawnSync(evidenceShell,[shiftRecorder,...a],{cwd:shiftRepo,env:{...env,RUN_RECORD_OWNER_TOKEN:shiftToken},encoding:'utf8'});
+    assert.ok([0,20].includes(r.status),r.stdout+r.stderr);
+  };
+
+  // Round 1 @ H1 -> fix adds 6 lines above AND modifies adjacent line right after block -> block 17..25 (anchor 22).
+  rec(1,sh1,[{id:`review-r1-${shiftFinder}-1`,path:'shifted.mjs',line:2,class:'correctness',provenance:'original',fingerprint:'new',priority:'P1',recommended_disposition:'fix',evidence:'r1'}],'fix');
+  const pre2=[...pre1.slice(0,2),...mk('r1fix',6),...pre1.slice(2)];
+  writeFileSync(join(shiftRepo,'shifted.mjs'),[...pre2,...block,'const adj = "v2-changed";\n',...tail1].join(''));
+  sg('add','shifted.mjs'); sg('commit','-qm','fix: +6 above and adjacent line edit');
+  const sh2=sg('rev-parse','HEAD');
+  const inertMarker='INERT_PUBLIC_REDACTION_MARKER_2487';
+  const sr2f={id:`review-r2-${shiftFinder}-1`,path:'shifted.mjs',line:22,class:'hardening',provenance:'original',fingerprint:'new',priority:'P1',recommended_disposition:'fix',evidence:`shifted original ${inertMarker}`};
+  {
+    const pf=join(tmp,'sp-r2-red.pass.json'), af=join(tmp,'sp-r2-red.adj.json');
+    put(pf,{schema:2,role:'reviewer',status:'completed',head:sh2,produced_at:new Date().toISOString().replace(/\.\d{3}Z$/,'Z'),
+      producer:{harness:'codex-cli',model:'fixture-model',tier:'apex'},run:{run_id:shiftRunId,initiated_by:'human'},
+      payload:{stage:'review',round:2,reviewed_head:sh2,finder:shiftFinder,slot:shiftFinder,findings:[sr2f],counts:{P0:0,P1:1,P2:0,P3:0}}});
+    put(af,{schema:2,run_id:shiftRunId,stage:'review',round:2,reviewed_head:sh2,
+      adjudications:[{finding_id:sr2f.id,reviewer_priority:'P1',adjudicated_priority:'P2',disposition:'defer',reason:`reason ${inertMarker}`,evidence:`evidence ${inertMarker}`,override:{reason:`override ${inertMarker}`}}]});
+    const r=spawnSync(evidenceShell,[shiftRecorder,'--repo-root',shiftRepo,'--slate',shiftSlate,'--session','shift-session','--run-id',shiftRunId,'--pass',pf,'--head',sh2,'--policy',join(shiftRepo,'.devflow.toml'),'--exit-engine',shiftExit,'--adjudication',af],{cwd:shiftRepo,env:{...env,RUN_RECORD_OWNER_TOKEN:shiftToken},encoding:'utf8'});
+    assert.ok([0,20].includes(r.status),r.stdout+r.stderr);
+  }
+  rec(2,sh2,[sr2f],null); // replay intact
+  assert.equal(read(join(shiftDir,'verdict.json')).verified_findings.find((f)=>f.id===sr2f.id).provenance_status,'unverified');
+
+  const retainedBefore={
+    pass2:readFileSync(join(shiftDir,'passes',`review-r2-${shiftFinder}.json`)),
+    adj2:readFileSync(join(shiftDir,'adjudications/review-r2.json')),
+    verdict:readFileSync(join(shiftDir,'verdict.json')),
+    verification:readFileSync(join(shiftDir,'verification.review.json')),
+    receipts:JSON.stringify(read(shiftRunFile).receipts),
+  };
+
+  const proofRes=spawnSync('node',[shiftProver,'--repo-root',shiftRepo,'--run',shiftRunFile,'--stage','review','--round','2','--head',sh2,'--finding',sr2f.id],{cwd:shiftRepo,env,encoding:'utf8'});
+  assert.equal(proofRes.status,0,proofRes.stderr);
+  const shiftProof=JSON.parse(proofRes.stdout);
+  assert.deepEqual(shiftProof.proven_findings[0].revision_trace,[
+    {round:1,head:sh1,line:16,block_start:11,block_end:19},
+    {round:2,head:sh2,line:22,block_start:17,block_end:25},
+  ]);
+
+  const sMarker={run_id:shiftRunId,stage:'review',round:2,sequence:1,destination:'issue'};
+  const sMarkerFile=join(tmp,'shift-marker.json'), sBodyFile=join(tmp,'shift-body.md');
+  put(sMarkerFile,sMarker);
+  const writeProj=(p)=>writeFileSync(sBodyFile,`Review round 2 evidence\n\n\`\`\`json\n${JSON.stringify(p,null,2)}\n\`\`\`\n`);
+  const shiftBaseRun=read(shiftRunFile);
+  const resetShift=(extra={})=>{
+    rmSync(data+'.posts',{force:true}); rmSync(data+'.scans',{force:true});
+    rmSync(join(shiftDir,'evidence-issue-review-r2-s1.body.md'),{force:true});
+    put(shiftRunFile,shiftBaseRun); put(shiftState,{version:1,cursor:null,actions:[]});
+    put(data,{monitor:shiftState,head:sh2,posts:0,comments:[],endpoints:[],login:'writer',...extra});
+  };
+  const pubArgs=(withBody=true)=>[
+    '--repo','example/repo','--repo-root',shiftRepo,'--run',shiftRunFile,'--branch','fix-shift-pub',
+    '--generation',String(shiftIdent.generation),'--active-state',shiftIdent.active_state_path,'--head',sh2,
+    '--actor-id','12345','--role','reviewer','--finder',shiftFinder,'--issue','1',
+    '--marker-file',sMarkerFile,...(withBody?['--body-file',sBodyFile]:[]),'--scratch-dir',tmp];
+
+  // Refused controls before reserve or POST: missing proof, tampered proof, altered raw exit, stale history.
+  for(const [mutator,needle] of [
+    [(p)=>{delete p.legacy_origin_proofs;},'prove retained origin before publication'],
+    [(p)=>{p.legacy_origin_proofs[0].block_sha256='sha256:'+'0'.repeat(64);},'does not match freshly recomputed Git proof'],
+    [(p)=>{p.exit.outcome='converged';},'must preserve the governing raw verdict.json intact'],
+  ]) {
+    resetShift(); const bad=JSON.parse(JSON.stringify(shiftProof.projection)); mutator(bad); writeProj(bad);
+    invoke(2,needle,shiftPoster,pubArgs());
+    assert.equal(read(data).posts,0); assert.equal(read(shiftState).actions.length,0);
+  }
+  resetShift(); writeProj(shiftProof.projection);
+  const origShiftHist=readFileSync(join(shiftDir,'history.review.json'));
+  put(join(shiftDir,'history.review.json'),[]);
+  invoke(2,'conflicts with immutable Git diffs',shiftPoster,pubArgs());
+  assert.equal(read(data).posts,0); assert.equal(read(shiftState).actions.length,0);
+  writeFileSync(join(shiftDir,'history.review.json'),origShiftHist);
+  // Stale line with same finding ID in verification.review.json refuses before reserve/POST.
+  resetShift(); writeProj(shiftProof.projection);
+  const origShiftVer=readFileSync(join(shiftDir,'verification.review.json'));
+  const staleVer=read(join(shiftDir,'verification.review.json'));
+  staleVer.rounds.find((x)=>x.round===2).passes[0].envelope.payload.findings[0].line=21;
+  put(join(shiftDir,'verification.review.json'),staleVer);
+  invoke(2,'envelope conflicts with receipted pass',shiftPoster,pubArgs());
+  assert.equal(read(data).posts,0); assert.equal(read(shiftState).actions.length,0);
+  writeFileSync(join(shiftDir,'verification.review.json'),origShiftVer);
+
+  // Mandatory public sanitization: Gitleaks rejects raw inert marker, arbitrary edits refuse,
+  // and only the exact deterministic --redact-narrative projection publishes cleanly while
+  // keeping retained bytes untouched and Gitleaks scanning active.
+  const redProofRes=spawnSync('node',[shiftProver,'--repo-root',shiftRepo,'--run',shiftRunFile,'--stage','review','--round','2','--head',sh2,'--finding',sr2f.id,'--redact-narrative'],{cwd:shiftRepo,env,encoding:'utf8'});
+  assert.equal(redProofRes.status,0,redProofRes.stderr);
+  const redShiftProof=JSON.parse(redProofRes.stdout);
+  assert.equal(redShiftProof.projection.narrative_redaction,'narrative-placeholders');
+  assert.ok(!redProofRes.stdout.includes(inertMarker),'redacted projection must not contain inert marker');
+
+  // Raw projection with inert marker is blocked by Gitleaks before reserve or POST.
+  resetShift({rejectMarker:inertMarker}); writeProj(shiftProof.projection);
+  invoke(2,'gitleaks secret scan refused',shiftPoster,pubArgs());
+  assert.equal(read(data).posts,0); assert.equal(read(shiftState).actions.length,0);
+
+  // Refused redaction tampering controls before reserve or POST:
+  for(const [mutator,needle] of [
+    [(p)=>{p.passes[0].payload.findings[0].evidence='[REDACTED]';},'verification-bound passes'], // placeholder without explicit mode
+    [(p)=>{p.passes[0].payload.findings[0].evidence='arbitrary edit';},'verification-bound passes'],
+    [(p)=>{p.narrative_redaction='custom';},'unsupported narrative_redaction mode'],
+  ]) {
+    resetShift({rejectMarker:inertMarker}); const bad=JSON.parse(JSON.stringify(shiftProof.projection)); mutator(bad); writeProj(bad);
+    invoke(2,needle,shiftPoster,pubArgs());
+    assert.equal(read(data).posts,0); assert.equal(read(shiftState).actions.length,0);
+  }
+  for(const [mutator,needle] of [
+    [(p)=>{p.passes[0].payload.findings[0].evidence='custom sanitized text';},'deterministic narrative-redacted passes'],
+    [(p)=>{p.adjudication.adjudications[0].reason='custom reason';},'deterministic narrative-redacted round adjudication'],
+    [(p)=>{p.adjudication.adjudications[0].override.reason='custom override';},'deterministic narrative-redacted round adjudication'],
+    [(p)=>{p.adjudication.adjudications[0].override=null;},'deterministic narrative-redacted round adjudication'],
+    [(p)=>{p.passes[0].payload.findings[0].line=21;},'deterministic narrative-redacted passes'],
+    [(p)=>{p.adjudication.adjudications[0].disposition='decline';},'deterministic narrative-redacted round adjudication'],
+    [(p)=>{p.exit.outcome='converged';},'must preserve the governing raw verdict.json intact'],
+    [(p)=>{p.legacy_origin_proofs[0].block_sha256='sha256:'+'0'.repeat(64);},'does not match freshly recomputed Git proof'],
+  ]) {
+    resetShift({rejectMarker:inertMarker}); const bad=JSON.parse(JSON.stringify(redShiftProof.projection)); mutator(bad); writeProj(bad);
+    invoke(2,needle,shiftPoster,pubArgs());
+    assert.equal(read(data).posts,0); assert.equal(read(shiftState).actions.length,0);
+  }
+
+  // Exact deterministic redacted projection (both full adjudication object and bare array)
+  // passes provenance validation and Gitleaks, authenticates with harvester, and preserves retained bytes.
+  resetShift({rejectMarker:inertMarker});
+  writeProj({...redShiftProof.projection,adjudication:redShiftProof.projection.adjudication.adjudications});
+  invoke(0,'',shiftPoster,pubArgs());
+  assert.equal(read(data).posts,1);
+  assert.ok(!read(data).comments[0].body.includes(inertMarker));
+  const redScan=JSON.parse(readFileSync(data+'.scans','utf8').trim());
+  assert.equal(redScan.body,read(data).comments[0].body);
+
+  resetShift({rejectMarker:inertMarker}); writeProj(redShiftProof.projection);
+  invoke(0,'',shiftPoster,pubArgs());
+  assert.equal(read(data).posts,1);
+  assert.ok(!read(data).comments[0].body.includes(inertMarker));
+  assert.equal(read(shiftRunFile).evidence_registrations.length,1);
+  assert.deepEqual(readFileSync(join(shiftDir,'passes',`review-r2-${shiftFinder}.json`)),retainedBefore.pass2);
+  assert.deepEqual(readFileSync(join(shiftDir,'adjudications/review-r2.json')),retainedBefore.adj2);
+  assert.deepEqual(readFileSync(join(shiftDir,'verdict.json')),retainedBefore.verdict);
+  assert.deepEqual(readFileSync(join(shiftDir,'verification.review.json')),retainedBefore.verification);
+  assert.equal(JSON.stringify(read(shiftRunFile).receipts),retainedBefore.receipts);
+  const redHarvest=spawnSync('node',[join(assets,'../../retro/assets/dev-flow-stats.mjs'),'--repo','example/repo',
+    '--run',shiftRunId,'--record-dir',dirname(shiftDir),'--repo-root',shiftRepo,'--trusted-actor-id','12345','--json'],{env,encoding:'utf8'});
+  assert.equal(redHarvest.status,0,redHarvest.stderr);
+  assert.deepEqual(JSON.parse(redHarvest.stdout).tampered_comments,[]);
+
+  // Non-legacy round refuses narrative_redaction.
+  reset(); writeFileSync(bodyFile,`\`\`\`json\n${JSON.stringify({...projection,narrative_redaction:'narrative-placeholders'})}\n\`\`\`\n`);
+  invoke(2,'narrative_redaction is only permitted with legacy_origin_proofs');
+  assert.equal(read(data).posts,0); assert.equal(read(state).actions.length,0);
+
+  // Verified raw publication (when no secret marker blocks Gitleaks) through flattened consumer post-evidence.sh, harvester check, and re-arm.
+  resetShift(); writeProj(shiftProof.projection);
+  invoke(0,'',shiftPoster,pubArgs());
+  assert.equal(read(data).posts,1);
+  assert.equal(read(shiftRunFile).evidence_registrations.length,1);
+  assert.deepEqual(readFileSync(join(shiftDir,'passes',`review-r2-${shiftFinder}.json`)),retainedBefore.pass2);
+  assert.deepEqual(readFileSync(join(shiftDir,'adjudications/review-r2.json')),retainedBefore.adj2);
+  assert.deepEqual(readFileSync(join(shiftDir,'verdict.json')),retainedBefore.verdict);
+  assert.deepEqual(readFileSync(join(shiftDir,'verification.review.json')),retainedBefore.verification);
+  assert.equal(JSON.stringify(read(shiftRunFile).receipts),retainedBefore.receipts);
+  const shiftHarvest=spawnSync('node',[join(assets,'../../retro/assets/dev-flow-stats.mjs'),'--repo','example/repo',
+    '--run',shiftRunId,'--record-dir',dirname(shiftDir),'--repo-root',shiftRepo,'--trusted-actor-id','12345','--json'],{env,encoding:'utf8'});
+  assert.equal(shiftHarvest.status,0,shiftHarvest.stderr);
+  assert.deepEqual(JSON.parse(shiftHarvest.stdout).tampered_comments,[]);
+
+  // Unproven finding control: shifting +1 above and modifying immediate neighbor (anchor+1)
+  // leaves legacy verifier reporting `unverified`, and post-evidence.sh independently recomputes
+  // from immutable Git and blocks publication even with forged proof bytes.
+  const badBlock=[...block]; badBlock[6]='  if (target <= 0) return { ok: false };\n';
+  writeFileSync(join(shiftRepo,'shifted.mjs'),['const topShift = 0;\n',...pre2,...badBlock,'const adj = "v2-changed";\n',...tail1].join(''));
+  sg('add','shifted.mjs'); sg('commit','-qm','H3 shifts +1 and modifies anchor+1');
+  const sh3=sg('rev-parse','HEAD');
+  const sr3f={id:`review-r3-${shiftFinder}-1`,path:'shifted.mjs',line:23,class:'hardening',provenance:'original',fingerprint:'new',priority:'P2',recommended_disposition:'defer',evidence:'changed neighbor'};
+  rec(3,sh3,[sr3f],'defer');
+  assert.equal(read(join(shiftDir,'verdict.json')).verified_findings.find((f)=>f.id===sr3f.id).provenance_status,'unverified');
+  const m3={run_id:shiftRunId,stage:'review',round:3,sequence:1,destination:'issue'};
+  put(sMarkerFile,m3);
+  writeProj({
+    run_id:shiftRunId,stage:'review',round:3,reviewed_head:sh3,
+    passes:[read(join(shiftDir,'passes',`review-r3-${shiftFinder}.json`))],
+    adjudication:read(join(shiftDir,'adjudications/review-r3.json')),
+    exit:read(join(shiftDir,'verdict.json')),
+    findingAttributions:[{id:sr3f.id,provenance:'original',provenance_status:'verified',fingerprint:'new',fingerprint_status:'verified'}],
+    legacy_origin_proofs:[{...shiftProof.proven_findings[0],finding_id:sr3f.id,line:23}],
+  });
+  put(shiftState,{version:1,cursor:null,actions:[]});
+  put(data,{monitor:shiftState,head:sh3,posts:0,comments:[],endpoints:[],login:'writer'});
+  invoke(2,'insufficient unchanged context',shiftPoster,[
+    '--repo','example/repo','--repo-root',shiftRepo,'--run',shiftRunFile,'--branch','fix-shift-pub',
+    '--generation',String(shiftIdent.generation),'--active-state',shiftIdent.active_state_path,'--head',sh3,
+    '--actor-id','12345','--role','reviewer','--finder',shiftFinder,'--issue','1',
+    '--marker-file',sMarkerFile,'--body-file',sBodyFile,'--scratch-dir',tmp]);
+  assert.equal(read(data).posts,0); assert.equal(read(shiftState).actions.length,0);
+  console.log('PASS: post-evidence.sh binds and independently recomputes legacy shifted-line origin proof (5+3 around adjacent edit), preserves retained bytes/exit/receipts, authenticates with harvester, and blocks unproven or tampered projections before reserve or POST');
+}
 JS
