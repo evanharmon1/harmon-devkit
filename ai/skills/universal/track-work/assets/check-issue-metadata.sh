@@ -55,11 +55,12 @@ optional, because an implementer whose harness declares no verified efforts
 records none. Each holds one value (the last implementer wins, so two
 implementers' values never sit side by side), and they are validated against
 the target checkout's agent-registry.json through the sibling
-implement/assets/record-implementer.sh: the family, its line and the line's
-version exist (including a retired version when that is what actually ran),
-and the effort is on the registry's effort_ladder. A retired version remains
-an after-the-fact record rather than an eligible routing choice. An unknown
-value is refused, never guessed. Agent drafts require all
+implement/assets/record-implementer.sh validate --require-registered. A
+proposal lacks a runtime attestation, so it requires a registered family,
+line and version (including historical versions), an effort on the registry
+ladder when supplied, and compliance with any version effort list. Use the
+implement skill's apply command to record an actual unlisted model with
+disclosure. Agent drafts require all
 three, a work type, and each active exclusive classification prefix from the
 manifest (area/layer/domain without a manifest; explicit none is a value).
 Human drafts are exempt from completeness. Agent --inapplicable is accepted only
@@ -1266,7 +1267,7 @@ if [ "$implementer_proposed" -eq 1 ]; then
     implementer_rc=0
     implementer_effort_args=()
     [ -z "$model_effort" ] || implementer_effort_args=(--effort "$model_effort")
-    implementer_err="$("$implementer_writer" validate --registry "$implementer_registry" \
+    implementer_err="$("$implementer_writer" validate --require-registered --registry "$implementer_registry" \
         --family "$model_family" --model "$model_line" --version "$model_version" \
         "${implementer_effort_args[@]+"${implementer_effort_args[@]}"}" 2>&1 >/dev/null)" || implementer_rc=$?
     case "$implementer_rc" in

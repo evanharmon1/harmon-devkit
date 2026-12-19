@@ -2,7 +2,7 @@
 # record-implementer.sh — record which model implemented a change, as the four
 # implementer values the maintainer adopted on harmon-devkit#1262 (2026-10-04):
 #
-#   model-family:<family>   Model family    a family slug in agent-registry.json
+#   model-family:<family>   Model family    the attested family slug
 #   model:<line>            Model           a model line slug of that family
 #   model-version:<version> Model version   a version slug of that line
 #   model-effort:<effort>   Model effort    an effort the harness declares
@@ -16,25 +16,22 @@
 # input: nothing reads them to choose a model, and claim release never removes
 # them. This script never reads or writes a `claim:*` label.
 #
-# Every value is validated against the agent registry before any write, and an
-# unknown value is refused, never guessed: the harness exists; a `fixed`
-# harness's family is the one recorded (a `broker` harness admits any family);
-# the family, its model line and the line's version exist; and the effort is one
-# the harness's `efforts` lists. A retired version remains recordable because
-# this metadata says what actually ran rather than what may be routed. The
-# writer warns on that historical fact without treating it as eligibility. A
-# harness whose `efforts` is empty has no effort the registry has verified, so
-# the other three values are recorded and `model-effort` is left unset
-# (maintainer ruling on harmon-devkit#1269, 2026-10-11) — on the issue an
-# earlier implementer's effort is cleared, so a stale effort never sits beside
-# a new model.
+# Validate the attested harness, fixed family and effort before any write.
+# An unlisted version inherits its line's tier. For an unlisted line or family,
+# apply and validate require --tier from the operator. The caller records that
+# unverified tier in the PR body from the JSON warning on stderr. No routing
+# or claim label is inferred from a factual record.
+#
+# apply creates missing unregistered model labels only after all preflight
+# reads succeed. Organization issue fields must already have matching options.
+# A harness without verified efforts records none and clears stale effort.
 #
 # Usage:
 #   record-implementer.sh validate --registry FILE [--harness SLUG] \
-#       --family SLUG --model SLUG --version SLUG [--effort LEVEL]
+#       --family SLUG --model SLUG --version SLUG [--effort LEVEL] [--tier TIER] [--require-registered]
 #   record-implementer.sh apply --repo OWNER/REPO --pr N [--issue N] \
 #       --registry FILE --harness SLUG --family SLUG --model SLUG \
-#       --version SLUG [--effort LEVEL]
+#       --version SLUG [--effort LEVEL] [--tier TIER]
 #   record-implementer.sh check --repo OWNER/REPO --pr N --registry FILE \
 #       [--harness SLUG]
 #
@@ -43,12 +40,9 @@
 # checker's use, which knows no harness). apply validates, then writes the issue
 # record and then the pull request labels (PR last), re-reading each.
 #
-# check is read-only and existence-only (maintainer ruling, 2026-10-11): the
-# pull request must carry exactly one family, line and version label and at
-# most one effort label, and each value must still exist in the registry. A
-# version retired since the record was written does not block; a value that no
-# longer exists does. A missing effort blocks only when --harness names a
-# harness that declares efforts.
+# check is read-only. It verifies label cardinality and reports registry gaps
+# without inferring an operator tier from labels. --require-registered is for
+# issue proposals without runtime attestation (validate only).
 #
 # Pass the registry from a trusted snapshot (the fetched default branch), never
 # from the branch under review, and the values from the host's attestation of
@@ -86,13 +80,12 @@ validate | apply | check) ;;
 esac
 
 repo="" pr="" issue="" registry="" harness="" family="" model="" version="" effort=""
-# rule: `write` checks the harness and its effort contract; `exists` (the
-# promotion re-check) asks only that every recorded value still exists.
-rule="write"
+tier="" require_registered=false
+unregistered='[]' missing_labels=()
 record_effort=1
 while [ "$#" -gt 0 ]; do
     case "$1" in
-    --repo | --pr | --issue | --registry | --harness | --family | --model | --version | --effort)
+    --repo | --pr | --issue | --registry | --harness | --family | --model | --version | --effort | --tier)
         [ "$#" -ge 2 ] && [ -n "$2" ] || die "$1 requires a non-empty value"
         case "$1" in
         --repo) repo="$2" ;;
@@ -104,8 +97,14 @@ while [ "$#" -gt 0 ]; do
         --model) model="$2" ;;
         --version) version="$2" ;;
         --effort) effort="$2" ;;
+        --tier) tier="$2" ;;
         esac
         shift 2
+        ;;
+    --require-registered)
+        [ "$command" = validate ] || usage
+        require_registered=true
+        shift
         ;;
     *) usage ;;
     esac
@@ -128,71 +127,69 @@ if [ -n "$repo" ]; then
         die "--repo must be OWNER/REPO (got '$repo')"
 fi
 
-# registry_errors — print one line per reason the tuple is not valid; nothing
-# when it is. An empty --harness checks the effort against the effort_ladder;
-# an empty effort is checked by the caller, which knows whether one is owed.
-registry_errors() {
-    jq -r --arg h "$harness" --arg f "$family" --arg m "$model" \
-        --arg v "$version" --arg e "$effort" --arg rule "$rule" '
+# Look up the tuple once. Missing descendants are gaps in this family/line
+# even when a different model happens to share their slug.
+validate_tuple() {
+    local facts error lifecycle
+    [[ "$family" =~ ^[a-z0-9]+(-[a-z0-9]+)*$ && "$model" =~ ^[a-z0-9]+(-[a-z0-9]+)*$ &&
+        "$version" =~ ^[a-z0-9]+([.-][a-z0-9]+)*$ ]] || refuse "invalid model family, line or version slug"
+    case "$tier" in
+    "" | local | economy | standard | frontier | apex) ;;
+    *) refuse "invalid operator tier" ;;
+    esac
+    facts="$(jq -c --arg h "$harness" --arg f "$family" --arg m "$model" \
+        --arg v "$version" --arg e "$effort" --arg tier "$tier" \
+        --arg command "$command" --argjson strict "$require_registered" '
       ([.harnesses[] | select(.slug == $h)] | first) as $harness
       | ([.families[] | select(.slug == $f)] | first) as $family
       | ([($family.models // [])[] | select(.slug == $m)] | first) as $line
       | ([($line.versions // [])[] | select(.slug == $v)] | first) as $version
-      | [
-          (if $h != "" and $harness == null then
-             "harness \($h | @json) is not in the agent registry" else empty end),
-          (if $rule == "write" and $harness != null
-                and $harness.family_constraint.kind == "fixed"
-                and $harness.family_constraint.family != $f then
-             "harness \($h | @json) runs only family \($harness.family_constraint.family | @json), not \($f | @json)"
-           else empty end),
-          (if $family == null then
-             "model family \($f | @json) is not in the agent registry"
-           elif $line == null then
-             "model line \($m | @json) is not a line of family \($f | @json)"
-           elif $version == null then
-             "model version \($v | @json) is not a version of \($f)/\($m)"
-           else empty end),
-          (if $e == "" then empty
-           elif $rule == "exists" or $h == "" then
-             (if (.effort_ladder | index($e)) == null then
-                "effort \($e | @json) is not on the registry effort_ladder" else empty end)
-           elif $harness == null then empty
-           elif (($harness.efforts // []) | length) == 0 then empty
-           elif ($harness.efforts | index($e)) == null then
-             "effort \($e | @json) is not one harness \($h | @json) declares (\($harness.efforts | join(", ")))"
-           else empty end)
-        ] | .[]' "$registry"
-}
-
-validate_tuple() {
-    local errors
-    errors="$(registry_errors)" || die "could not evaluate the agent registry"
-    if [ -n "$errors" ]; then
-        printf '%s\n' "$errors" | sed 's/^/record-implementer: refused: /' >&2
-        exit 1
+      | {
+          status: ($version.status // (if $version.retired then "retired" else "current" end)),
+          unregistered: [
+            if $family == null then "model-family:\($f)" else empty end,
+            if $line == null then "model:\($m)" else empty end,
+            if $version == null then "model-version:\($v)" else empty end
+          ],
+          tier: (if $line != null then $line.tier elif $tier != "" then $tier else null end),
+          tier_verified: ($line != null and $line.tier != null),
+          error: (
+            if $h != "" and $harness == null then
+              "harness \($h | @json) is not in the agent registry"
+            elif $harness.family_constraint.kind == "fixed" and $harness.family_constraint.family != $f then
+              "harness \($h | @json) runs only family \($harness.family_constraint.family | @json), not \($f | @json)"
+            elif $strict and $family == null then "model family \($f | @json) is not in the agent registry"
+            elif $strict and $line == null then "model line \($m | @json) is not a line of family \($f | @json)"
+            elif $strict and $version == null then "model version \($v | @json) is not a version of \($f)/\($m)"
+            elif $line == null and $command != "check" and $tier == "" then
+              "unregistered model \($f)/\($m) requires an operator-declared --tier"
+            elif $e != "" and ($h == "" or $command == "check") and (.effort_ladder | index($e)) == null then
+              "effort \($e | @json) is not on the registry effort_ladder"
+            elif $e != "" and $h != "" and ($harness.efforts | index($e)) == null then
+              "effort \($e | @json) is not one harness \($h | @json) declares (\($harness.efforts | join(", ")))"
+            elif $e != "" and $version.efforts != null and ($version.efforts | index($e)) == null then
+              "effort \($e | @json) is not supported by \($f)/\($m)/\($v)"
+            else null end)
+        }' "$registry")" || die "could not evaluate the agent registry"
+    error="$(jq -r '.error // empty' <<<"$facts")"
+    [ -z "$error" ] || refuse "$error"
+    unregistered="$(jq -c '.unregistered' <<<"$facts")"
+    if [ "$unregistered" != '[]' ]; then
+        jq -c 'del(.error, .status) + {warning: "unregistered-model"}' <<<"$facts" >&2
+    else
+        lifecycle="$(jq -r '.status' <<<"$facts")"
+        case "$lifecycle" in
+        current) ;;
+        retired | superseded)
+            echo "record-implementer: warning: recording $lifecycle model version \"$version\" of $family/$model" \
+                "as an after-the-fact implementation record; this does not make it eligible for routing or execution" >&2
+            ;;
+        *) die "invalid registry lifecycle status for $family/$model/$version" ;;
+        esac
     fi
 }
 
-# A retired release is valid after-the-fact metadata, but naming it must stay
-# visibly distinct from selecting an eligible runtime. Validation has already
-# proved the tuple exists before this function runs.
-warn_retired_version() {
-    local retired
-    retired="$(jq -r --arg f "$family" --arg m "$model" --arg v "$version" '
-      ([.families[] | select(.slug == $f)] | first) as $family
-      | ([($family.models // [])[] | select(.slug == $m)] | first) as $line
-      | ([($line.versions // [])[] | select(.slug == $v)] | first)
-      | (.retired // false)' "$registry")" ||
-        die "could not inspect the model version in the agent registry"
-    if [ "$retired" = true ]; then
-        echo "record-implementer: warning: recording retired model version \"$version\" of $family/$model" \
-            "as an after-the-fact implementation record; this does not make it eligible for routing or execution" >&2
-    fi
-}
-
-# harness_effort_count — how many efforts --harness declares; empty when the
-# harness is not in the registry (registry_errors reports that).
+# harness_effort_count — empty when the harness is absent from the registry.
 harness_effort_count() {
     jq -r --arg h "$harness" '[.harnesses[] | select(.slug == $h)] | first
         | if . == null then "" else ((.efforts // []) | length) end' "$registry"
@@ -289,23 +286,40 @@ verify_labels() {
     return "$ok"
 }
 
-# Refuse before any write when a wanted label is not provisioned: adding an
-# absent label through the REST API would silently create it. Only a 404 proves
-# a label absent (exit 1); any other failed read — auth, transport, 5xx, rate
-# limit — is indeterminate (exit 2), never "not provisioned".
-require_provisioned() {
-    local name enc status err
+# A 404 is the only evidence of a missing label. Queue additions until every
+# other prerequisite (including organization field options) has passed.
+preflight_labels() {
+    local name enc err
     while IFS= read -r name; do
+        [ "${#name}" -le 50 ] || refuse "label '$name' exceeds GitHub's 50-character limit"
         enc="$(jq -rn --arg s "$name" '$s | @uri')"
-        status=0
-        err="$(gh api "repos/$repo/labels/$enc" --jq '.name' 2>&1 >/dev/null)" || status=$?
-        [ "$status" -ne 0 ] || continue
-        if grep -qF '(HTTP 404)' <<<"$err"; then
-            refuse "label '$name' is not provisioned in $repo; run task setup:github-labels"
+        if err="$(gh api "repos/$repo/labels/$enc" --jq '.name' 2>&1 >/dev/null)"; then
+            continue
         fi
-        die "could not read label '$name' in $repo: $err"
+        grep -qF '(HTTP 404)' <<<"$err" || die "could not read label '$name' in $repo: $err"
+        jq -e --arg label "$name" 'index($label) != null' <<<"$unregistered" >/dev/null ||
+            refuse "label '$name' is not provisioned in $repo; run task setup:github-labels"
+        missing_labels+=("$name")
     done < <(label_names)
-    return 0
+}
+
+create_missing_labels() {
+    local name kind description
+    for name in "${missing_labels[@]+"${missing_labels[@]}"}"; do
+        case "$name" in
+        model-family:*) kind=family ;;
+        model:*) kind=line ;;
+        model-version:*) kind=version ;;
+        *) die "unexpected model label '$name'" ;;
+        esac
+        # Same convention as agent-registry-labels.mjs, with the slug as
+        # display name until registration. Bound the description to 100 chars.
+        description="Implementing model $kind: ${name#*:} — a record of fact, never a routing input"
+        gh api --method POST "repos/$repo/labels" -f name="$name" -f color=C2E0C6 \
+            -f description="${description:0:100}" >/dev/null ||
+            refuse "could not create label '$name' in $repo"
+        jq -cn --arg name "$name" '{warning:"created-model-label", label:$name}' >&2
+    done
 }
 
 org_field_value_pairs() {
@@ -350,7 +364,7 @@ org_preflight() {
             <<<"$org_fields_input" >&2
         jq -r '.[] | select(.fieldId != null and .singleSelectOptionId == null) | "record-implementer: issue field \(.field | @json) has no option \(.value | @json)"' \
             <<<"$org_fields_input" >&2
-        refuse "run task setup:github-issue-fields for the organization, then retry"
+        refuse "ask an organization owner to provision the missing issue fields and options, then retry"
     fi
     org_clear_input='[]'
     if [ "$record_effort" -eq 0 ]; then
@@ -433,8 +447,6 @@ validate)
     [ -z "$repo$pr$issue" ] || die "validate takes no --repo, --pr or --issue"
     validate_tuple
     resolve_effort
-    validate_tuple
-    warn_retired_version
     label_names
     ;;
 apply)
@@ -442,13 +454,11 @@ apply)
         [ -n "$model" ] && [ -n "$version" ] || usage
     validate_tuple
     resolve_effort
-    validate_tuple
-    warn_retired_version
     kind="$(owner_type)"
     # Preflight: every precondition of every target is established before the
     # first write, so a refusal or a failed read leaves the pull request and
     # the issue as they were rather than half-recorded.
-    require_provisioned
+    preflight_labels
     pr_labels="$(read_labels "$pr")" || die "could not read the labels of $repo#$pr"
     issue_labels=""
     if [ -n "$issue" ]; then
@@ -458,6 +468,7 @@ apply)
             issue_labels="$(read_labels "$issue")" || die "could not read the labels of $repo#$issue"
         fi
     fi
+    create_missing_labels
     # The issue is written first and the pull request last. The PR is the exact
     # per-change record the promotion re-check reads, so a PR that carries the
     # record proves the issue write already succeeded; a failed issue write
@@ -475,7 +486,7 @@ check)
     [ -n "$repo" ] && [ -n "$pr" ] || usage
     [ -z "$issue$family$model$version$effort" ] ||
         die "check reads the values from the pull request; pass only --repo, --pr, --registry and --harness"
-    rule="exists"
+    [ -z "$tier" ] || usage
     if [ -n "$harness" ] && [ -z "$(harness_effort_count)" ]; then
         refuse "harness \"$harness\" is not in the agent registry"
     fi

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # test-record-implementer.sh — offline tests for record-implementer.sh against a
-# stubbed `gh`: registry validation refuses unknown values, the four values land
+# stubbed `gh`: registry gaps are disclosed, and the four values land
 # as labels on the pull request on every owner type and as labels or issue
 # fields on the issue by owner type, a second implementer replaces the first on
 # the issue while each pull request keeps its own record, `claim:*` is never
@@ -33,7 +33,7 @@ cat >"$registry" <<'EOF'
       {"slug": "opus", "versions": [{"slug": "5.5", "retired": false}]},
       {"slug": "sonnet", "versions": [{"slug": "5.5", "retired": false}]}]},
     {"slug": "gpt", "models": [
-      {"slug": "sol", "versions": [{"slug": "6.1", "retired": false},
+      {"slug": "sol", "tier": "standard", "versions": [{"slug": "6.1", "retired": false},
                                      {"slug": "5.6", "retired": true}]},
       {"slug": "luna", "versions": [{"slug": "6", "retired": false}]}]},
     {"slug": "glm", "models": [
@@ -162,6 +162,20 @@ repos/*/*/issues/*/labels/*)
     grep -vxF -- "$name" "$f" >"$f.new" || true
     mv "$f.new" "$f"
     ;;
+repos/*/*/labels)
+    [ "$method" = POST ] || exit 1
+    name="$(field name)"
+    [ "$(field color)" = C2E0C6 ] || exit 1
+    case "$name" in
+    model-family:*) kind=family ;;
+    model:*) kind=line ;;
+    model-version:*) kind=version ;;
+    *) exit 1 ;;
+    esac
+    [ "$(field description)" = "Implementing model $kind: ${name#*:} — a record of fact, never a routing input" ] || exit 1
+    if grep -qxF -- "$name" "$state/provisioned" || [ -e "$state/fail-create" ]; then exit 1; fi
+    echo "$name" >>"$state/provisioned"
+    ;;
 repos/*/*/labels/*)
     name="$(printf '%s' "${path#repos/*/*/labels/}" | sed 's/%3A/:/g')"
     if [ -e "$state/fail-label-read" ]; then
@@ -242,12 +256,12 @@ run validate --registry "$registry" --harness opencode --family gpt --model sol 
 ok
 
 v=(validate --registry "$registry")
-expect_refused "unknown family" 'model family "mistral"' "${v[@]}" --harness opencode \
+expect_refused "unknown family without tier" 'requires an operator-declared --tier' "${v[@]}" --harness opencode \
     --family mistral --model opus --version 5.5 --effort low
-expect_refused "line of another family" 'model line "sol" is not a line of family "claude"' \
+expect_refused "unlisted line without tier" 'requires an operator-declared --tier' \
     "${v[@]}" --harness claude-code --family claude --model sol --version 6.1 --effort low
-expect_refused "unknown version" 'model version "9.9"' "${v[@]}" --harness claude-code \
-    --family claude --model opus --version 9.9 --effort low
+expect_refused "unattested proposal" 'model version "9.9"' "${v[@]}" --require-registered \
+    --family gpt --model sol --version 9.9 --effort low
 err="$(run validate --registry "$registry" "${gpt_sol_legacy[@]}" 2>&1 >"$tmp/validate.out")" ||
     fail "a retired version must remain recordable as fact: $err"
 [ "$(cat "$tmp/validate.out")" = "$(printf 'model-family:gpt\nmodel:sol\nmodel-version:5.6\nmodel-effort:xhigh')" ] ||
@@ -388,14 +402,99 @@ grep -qF 'recording retired model version "5.6" of gpt/sol as an after-the-fact 
     fail "retired-version issue labels: $(labels_of 7)"
 ok
 
-# An unknown tuple still refuses before any write.
-before="$(wc -l <"$GH_STATE/calls")"
-expect_refused "apply refuses before writing" 'model version "9.9" is not a version of gemini/flash' apply --repo me/proj \
-    --pr 14 --issue 7 --registry "$registry" --harness antigravity --family gemini \
-    --model flash --version 9.9 --effort low
-[ "$(wc -l <"$GH_STATE/calls")" -eq "$before" ] || fail "a refused tuple reached GitHub"
-ok
+# The registered line supplies its tier. Otherwise only the operator can
+# declare it. The PR body holds that declaration, never a routing label.
+for scenario in version line family; do
+    new_state "$scenario" User
+    args=(--harness opencode --version 9.9 --effort low)
+    case "$scenario" in
+    version)
+        args+=(--family gpt --model sol)
+        gaps='["model-version:9.9"]'
+        tier=standard verified=true
+        ;;
+    line)
+        args+=(--family gpt --model new-line --tier frontier)
+        gaps='["model:new-line","model-version:9.9"]'
+        tier=frontier verified=false
+        ;;
+    family)
+        args+=(--family new-family --model new-line --tier economy)
+        gaps='["model-family:new-family","model:new-line","model-version:9.9"]'
+        tier=economy verified=false
+        ;;
+    esac
+    for mode in validate apply repeat check; do
+        case "$mode" in
+        validate) action=(validate "${args[@]}") ;;
+        apply | repeat) action=(apply --repo me/proj --pr 40 --issue 7 "${args[@]}") ;;
+        check) action=(check --repo me/proj --pr 40 --harness opencode) ;;
+        esac
+        : >"$GH_STATE/calls"
+        run "${action[@]}" --registry "$registry" >"$tmp/out" 2>"$tmp/warnings" ||
+            fail "$scenario $mode: $(cat "$tmp/warnings")"
+        jq -se --argjson gaps "$gaps" --arg tier "$tier" --argjson verified "$verified" --arg mode "$mode" '
+            (map(select(.warning=="unregistered-model")) == [{
+                warning:"unregistered-model", unregistered:$gaps, tier_verified:$verified,
+                tier:(if $mode=="check" and ($verified|not) then null else $tier end)}])
+            and (map(select(.warning=="created-model-label").label) ==
+                (if $mode=="apply" then $gaps else [] end))' "$tmp/warnings" >/dev/null ||
+            fail "$scenario $mode: wrong disclosure: $(cat "$tmp/warnings")"
+        case "$mode" in
+        validate) [ ! -s "$GH_STATE/calls" ] || fail "validate reached GitHub" ;;
+        check) ! grep -q -- '--method' "$GH_STATE/calls" || fail "check wrote to GitHub" ;;
+        *)
+            [ "$(labels_of 40)" = "$(labels_of 7)" ] || fail "$scenario: issue and PR differ"
+            jq -Re --argjson gaps "$gaps" -s 'split("\n") | contains($gaps)' "$GH_STATE/labels-40" >/dev/null ||
+                fail "$scenario: unlisted labels missing"
+            ;;
+        esac
+        ok
+    done
+done
 
+new_state refusal User
+apply=(apply --repo me/proj --pr 14 --issue 7 --registry "$registry" --family gpt --version 9.9)
+expect_refused "unknown harness" 'harness "nope"' "${apply[@]}" --harness nope --model sol --effort low
+expect_refused "unsupported effort" 'effort "max"' "${apply[@]}" --harness opencode --model sol --effort max
+expect_refused "tier required" 'requires an operator-declared --tier' "${apply[@]}" --harness opencode --model new --effort low
+expect_refused "bad tier" 'invalid operator tier' "${apply[@]}" --harness opencode --model new --tier other --effort low
+expect_refused "label injection" 'invalid model' "${apply[@]}" --harness opencode --model $'new\nbug' --tier local --effort low
+[ ! -s "$GH_STATE/calls" ] || fail "a refused tuple reached GitHub"
+: >"$GH_STATE/fail-create"
+expect_refused "label creation" 'could not create label' "${apply[@]}" --harness opencode --model sol --effort low
+[ ! -s "$GH_STATE/labels-14" ] && [ ! -s "$GH_STATE/labels-7" ] || fail "failed creation wrote a record"
+
+new_state org-gap Organization
+expect_refused "owner must add option" 'organization owner' apply --repo org/proj --pr 14 --issue 7 \
+    --registry "$registry" --harness codex-cli --family gpt --model sol --version 9.9 --effort high
+! grep -Eq -- '--method|--input' "$GH_STATE/calls" || fail "organization option refusal still wrote"
+
+# The new registry uses status and may narrow a harness's efforts.
+new_state lifecycle User
+for lifecycle in current superseded retired; do
+    jq --arg status "$lifecycle" '.families[1].models[0].versions[0] =
+        {slug:"6.1", status:$status, efforts:["high"]}' "$registry" >"$tmp/status.json"
+    for mode in apply check; do
+        if [ "$mode" = apply ]; then action=("${gpt_sol[@]}"); else action=(--harness codex-cli); fi
+        run "$mode" --repo me/proj --pr 50 --registry "$tmp/status.json" "${action[@]}" \
+            >/dev/null 2>"$tmp/warnings" || fail "$mode $lifecycle: $(cat "$tmp/warnings")"
+        if [ "$lifecycle" = current ]; then
+            [ ! -s "$tmp/warnings" ] || fail "current version warned"
+        else
+            grep -qF "recording $lifecycle model version" "$tmp/warnings" || fail "$mode missed $lifecycle"
+        fi
+        ok
+    done
+done
+: >"$GH_STATE/calls"
+expect_refused "version effort" 'not supported by gpt/sol/6.1' apply --repo me/proj --pr 50 \
+    --registry "$tmp/status.json" --family gpt --model sol --version 6.1 --harness codex-cli --effort low
+[ ! -s "$GH_STATE/calls" ] || fail "unsupported version effort reached GitHub"
+sed 's/model-effort:high/model-effort:low/' "$GH_STATE/labels-50" >"$GH_STATE/labels-51"
+expect_refused "check version effort" 'not supported by gpt/sol/6.1' check --repo me/proj --pr 51 \
+    --registry "$tmp/status.json" --harness codex-cli
+new_state personal-failures User
 # A failed read of the personal-account issue's labels stops before any write:
 # the pull request is left unchanged.
 : >"$GH_STATE/fail-read-7"
@@ -553,17 +652,11 @@ expect_refused "check: two efforts" 'carries 2 model-effort labels' check --repo
 printf 'model-family:claude\nmodel-family:gpt\nmodel:opus\nmodel-version:5.5\nmodel-effort:low\n' >"$GH_STATE/labels-31"
 expect_refused "check: two families" 'carries 2 model-family labels' check --repo org/proj \
     --pr 31 --registry "$registry"
-# Promotion is existence-only: a version retired since the draft passes, a
-# value that no longer exists blocks.
+# Promotion still accepts historical releases.
 printf 'model-family:gemini\nmodel:flash\nmodel-version:3.7\nmodel-effort:low\n' >"$GH_STATE/labels-32"
 run check --repo org/proj --pr 32 --registry "$registry" --harness opencode >/dev/null ||
     fail "check must pass a version retired since the draft"
 ok
-printf 'model-family:gemini\nmodel:flash\nmodel-version:3.5\nmodel-effort:low\n' >"$GH_STATE/labels-34"
-expect_refused "check: missing version" 'model version "3.5" is not a version of gemini/flash' check \
-    --repo org/proj --pr 34 --registry "$registry"
-printf 'model-family:gemini\nmodel:pro\nmodel-version:3.8\nmodel-effort:low\n' >"$GH_STATE/labels-35"
-expect_refused "check: missing line" 'model line "pro"' check --repo org/proj --pr 35 --registry "$registry"
 # No effort label: passes for an efforts-free harness, blocks for one that
 # declares efforts (including antigravity).
 run check --repo org/proj --pr 23 --registry "$registry" --harness claude-code-glm >/dev/null ||
