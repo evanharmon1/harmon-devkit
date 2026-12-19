@@ -3219,7 +3219,9 @@ that loops indefinitely:
    line or family. The latter is recorded in the body, so `check` reports
    a null tier for it. Confirm the disclosure names any role tier or
    reviewer-independence rule that could not be checked. A superseded or
-   retired version remains a valid historical record. For recorded efforts,
+   retired version remains a valid historical record. Disclose a
+   `harness-family-mismatch` warning with the recorded and current families
+   in the PR body. A later family change does not block promotion. For recorded efforts,
    `check` requires membership in the registry effort ladder. Disclose any
    `harness-effort-mismatch` or `version-effort-mismatch` warning in the PR
    body with the harness, model and recorded effort. Current restrictions

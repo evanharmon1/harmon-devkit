@@ -156,19 +156,21 @@ validate_tuple() {
           ],
           tier: (if $line != null then $line.tier elif $tier != "" then $tier else null end),
           tier_verified: ($line != null and $line.tier != null),
-          effort_mismatches: [
+          write_mismatches: [
+            if $harness.family_constraint.kind == "fixed" and $harness.family_constraint.family != $f then
+              {warning:"harness-family-mismatch", expected_family:$harness.family_constraint.family,
+               reason:"harness \($h | @json) runs only family \($harness.family_constraint.family | @json), not \($f | @json)"}
+            else empty end,
             if $e != "" and $harness != null and ($harness.efforts | index($e)) == null then
-              {source:"harness", reason:"effort \($e | @json) is not one harness \($h | @json) declares (\($harness.efforts | join(", ")))"}
+              {warning:"harness-effort-mismatch", reason:"effort \($e | @json) is not one harness \($h | @json) declares (\($harness.efforts | join(", ")))"}
             else empty end,
             if $e != "" and $version.efforts != null and ($version.efforts | index($e)) == null then
-              {source:"version", reason:"effort \($e | @json) is not supported by \($f)/\($m)/\($v)"}
+              {warning:"version-effort-mismatch", reason:"effort \($e | @json) is not supported by \($f)/\($m)/\($v)"}
             else empty end
           ],
           error: (
             if $h != "" and $harness == null then
               "harness \($h | @json) is not in the agent registry"
-            elif $harness.family_constraint.kind == "fixed" and $harness.family_constraint.family != $f then
-              "harness \($h | @json) runs only family \($harness.family_constraint.family | @json), not \($f | @json)"
             elif $strict and $family == null then "model family \($f | @json) is not in the agent registry"
             elif $strict and $line == null then "model line \($m | @json) is not a line of family \($f | @json)"
             elif $strict and $version == null then "model version \($v | @json) is not a version of \($f)/\($m)"
@@ -180,14 +182,14 @@ validate_tuple() {
         }' "$registry")" || die "could not evaluate the agent registry"
     error="$(jq -r '.error // empty' <<<"$facts")"
     [ -z "$error" ] || refuse "$error"
-    # Only the ladder governs historical effort values. Report all differences
-    # from today's write constraints, even for an unregistered model.
+    # Today's harness family and effort restrictions may postdate the run.
+    # Report all differences on check, even for an unregistered model.
     if [ "$command" = check ]; then
         jq -c --arg harness "$harness" --arg family "$family" --arg model "$model" \
             --arg version "$version" --arg effort "$effort" '
-            .effort_mismatches[] | $ARGS.named + {warning:(.source + "-effort-mismatch")}' <<<"$facts" >&2
+            .write_mismatches[] | $ARGS.named + del(.reason)' <<<"$facts" >&2
     else
-        error="$(jq -r '.effort_mismatches[0].reason // empty' <<<"$facts")"
+        error="$(jq -r '.write_mismatches[0].reason // empty' <<<"$facts")"
         [ -z "$error" ] || refuse "$error"
     fi
     if jq -e '.unregistered | length > 0' <<<"$facts" >/dev/null; then

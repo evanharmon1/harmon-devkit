@@ -486,30 +486,38 @@ grep -qxF 'model-version:9.9' "$GH_STATE/labels-14" || fail "concurrent label wa
 ok
 
 # The draft above recorded low while 9.9 was unlisted. Current restrictions
-# govern new writes, but a historical effort on the ladder stays valid.
-for limits in harness version both; do
+# govern new writes, but the historical tuple stays valid.
+for limits in harness version both family; do
     jq --arg limits "$limits" '
-        if $limits != "version" then (.harnesses[] | select(.slug=="opencode").efforts) = ["high"] else . end
-        | if $limits != "harness" then .families[1].models[0].versions +=
+        if $limits == "family" then (.harnesses[] | select(.slug=="opencode").family_constraint) =
+            {kind:"fixed", family:"claude"}
+        elif $limits != "version" then (.harnesses[] | select(.slug=="opencode").efforts) = ["high"] else . end
+        | if $limits == "version" or $limits == "both" then .families[1].models[0].versions +=
             [{slug:"9.9", status:"current", efforts:["high"]}] else . end
     ' "$registry" >"$tmp/updated.json"
+    reason='effort "low"'
     case "$limits" in
     harness) expected='["harness-effort-mismatch","unregistered-model"]' ;;
     version) expected='["version-effort-mismatch"]' ;;
     both) expected='["harness-effort-mismatch","version-effort-mismatch"]' ;;
+    family)
+        expected='["harness-family-mismatch","unregistered-model"]'
+        reason='runs only family "claude", not "gpt"'
+        ;;
     esac
     : >"$GH_STATE/calls"
     args=(--registry "$tmp/updated.json" --family gpt --model sol --version 9.9 --harness opencode --effort low)
-    expect_refused "validate $limits effort" 'effort "low"' validate "${args[@]}"
-    expect_refused "apply $limits effort" 'effort "low"' apply --repo me/proj --pr 15 "${args[@]}"
-    [ ! -s "$GH_STATE/calls" ] || fail "$limits: unsupported effort reached GitHub"
+    expect_refused "validate $limits" "$reason" validate "${args[@]}"
+    expect_refused "apply $limits" "$reason" apply --repo me/proj --pr 15 "${args[@]}"
+    [ ! -s "$GH_STATE/calls" ] || fail "$limits: refused tuple reached GitHub"
     run check --repo me/proj --pr 14 --registry "$tmp/updated.json" --harness opencode >/dev/null 2>"$tmp/warnings" ||
         fail "$limits: registry update invalidated an existing record: $(cat "$tmp/warnings")"
     jq -se --argjson expected "$expected" '
         (map(.warning) | sort) == $expected and
+        all(.[] | select(.warning == "harness-family-mismatch"); .expected_family=="claude") and
         all(.[] | select(.warning != "unregistered-model");
             .harness=="opencode" and .family=="gpt" and .model=="sol" and .version=="9.9" and .effort=="low")
-    ' "$tmp/warnings" >/dev/null || fail "$limits: wrong effort disclosure: $(cat "$tmp/warnings")"
+    ' "$tmp/warnings" >/dev/null || fail "$limits: wrong disclosure: $(cat "$tmp/warnings")"
     ! grep -q -- '--method' "$GH_STATE/calls" || fail "$limits: historical check wrote to GitHub"
     ok
 done

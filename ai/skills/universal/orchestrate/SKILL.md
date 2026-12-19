@@ -1218,8 +1218,9 @@ declaration from labels. Compare it with the operator's input. Report any
 `created-model-label` warnings to the lane. A missing organization field
 option requires the organization owner to add it before retrying.
 
-An unknown harness or a fixed-family mismatch still blocks. Harness and
-version effort limits apply to new records. For a historical effort on the
+An unknown harness still blocks. Fixed-family and effort restrictions apply
+to new records. Disclose a `harness-family-mismatch` warning with both the
+recorded family and the harness's current family. For a historical effort on the
 registry ladder, disclose any `harness-effort-mismatch` or
 `version-effort-mismatch` warning from `check` in the PR body with the
 harness, model and recorded effort. A harness whose
