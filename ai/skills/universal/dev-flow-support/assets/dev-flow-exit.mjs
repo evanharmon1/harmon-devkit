@@ -1078,6 +1078,7 @@ function createGitProvenanceContext(repoRoot, rounds) {
     blobs: new Map(),
     blobContents: new Map(),
     stepNameStatus: new Map(),
+    renamePairChecks: new Map(),
     diffHunks: new Map(),
     alignPrep: new Map(),
   };
@@ -1203,60 +1204,110 @@ function parseNameStatusZ(stdout) {
   return records;
 }
 
-function checkRenameSourceUnambiguous(ctx, fromSha, toSha, prevPath, curPath, removedSources) {
-  const competing = [];
-  for (const altSource of removedSources) {
-    if (altSource === prevPath) continue;
-    competing.push(altSource);
+function checkPairNotRename(ctx, fromSha, toSha, sourcePath, destPath) {
+  if (!isSafeRepoPath(sourcePath)) return { status: "unsafe", unsafePath: sourcePath };
+  if (!isSafeRepoPath(destPath)) return { status: "unsafe", unsafePath: destPath };
+  if (sourcePath === destPath) return { status: "ambiguous" };
+  const key = `${fromSha}\0${toSha}\0${sourcePath}\0${destPath}`;
+  if (ctx.renamePairChecks.has(key)) return ctx.renamePairChecks.get(key);
+  const res = gitPlumbing(ctx.repoRoot, [
+    "-c", "core.quotePath=false",
+    "diff", "--no-ext-diff", "--no-color", "--no-textconv", "-M", "--name-status", "-z",
+    fromSha, toSha, "--", `:(literal)${sourcePath}`, `:(literal)${destPath}`,
+  ]);
+  if (!res.ok || res.stderr !== "") {
+    const failed = { status: "error" };
+    ctx.renamePairChecks.set(key, failed);
+    return failed;
   }
-  if (competing.length === 0) return { ok: true };
-  if (competing.length > MAX_RENAME_CANDIDATES) {
+  const records = parseNameStatusZ(res.stdout);
+  if (!records) {
+    const failed = { status: "parse-error" };
+    ctx.renamePairChecks.set(key, failed);
+    return failed;
+  }
+  const sourceRecords = records.filter((rec) => rec.source === sourcePath);
+  const destRecords = records.filter((rec) => rec.dest === destPath);
+  const unrelated =
+    records.length === 2 &&
+    sourceRecords.length === 1 &&
+    (sourceRecords[0].status === "D" || sourceRecords[0].status === "T") &&
+    destRecords.length === 1 &&
+    (destRecords[0].status === "A" || destRecords[0].status === "T");
+  const result = unrelated ? { status: "unrelated" } : { status: "ambiguous" };
+  ctx.renamePairChecks.set(key, result);
+  return result;
+}
+
+function checkRenameCandidatesUnrelated(ctx, fromSha, toSha, candidates, { subject, candidateRole, pairFor }) {
+  if (candidates.length === 0) return { ok: true };
+  if (candidates.length > MAX_RENAME_CANDIDATES) {
     return {
       ok: false,
-      reason: `rename "${prevPath}" -> "${curPath}" has ${competing.length} competing removed/renamed sources (exceeds ${MAX_RENAME_CANDIDATES}); mechanical attribution is undecidable`,
+      reason: `${subject} has ${candidates.length} ${candidateRole}s (exceeds ${MAX_RENAME_CANDIDATES}); mechanical attribution is undecidable`,
     };
   }
-  for (const altSource of competing) {
-    if (!isSafeRepoPath(altSource)) {
+  for (const candidate of candidates) {
+    const [sourcePath, destPath] = pairFor(candidate);
+    const pair = checkPairNotRename(ctx, fromSha, toSha, sourcePath, destPath);
+    if (pair.status === "unrelated") continue;
+    if (pair.status === "unsafe") {
       return {
         ok: false,
-        reason: `competing rename source path "${altSource}" is unsafe to inspect; mechanical attribution is undecidable`,
+        reason: `${candidateRole} path "${pair.unsafePath}" is unsafe to inspect; mechanical attribution is undecidable`,
       };
     }
-    const res = gitPlumbing(ctx.repoRoot, [
-      "-c", "core.quotePath=false",
-      "diff", "--no-ext-diff", "--no-color", "--no-textconv", "-M", "--name-status", "-z",
-      fromSha, toSha, "--", `:(literal)${altSource}`, `:(literal)${curPath}`,
-    ]);
-    if (!res.ok || res.stderr !== "") {
+    if (pair.status === "error") {
       return {
         ok: false,
-        reason: `could not check competing rename source "${altSource}" for "${curPath}"; mechanical attribution is undecidable`,
+        reason: `could not check ${candidateRole} "${candidate}" for ${subject}; mechanical attribution is undecidable`,
       };
     }
-    const records = parseNameStatusZ(res.stdout);
-    if (!records) {
+    if (pair.status === "parse-error") {
       return {
         ok: false,
-        reason: `could not parse Git rename check for competing source "${altSource}" -> "${curPath}"; mechanical attribution is undecidable`,
+        reason: `could not parse Git rename check for ${candidateRole} "${candidate}" against ${subject}; mechanical attribution is undecidable`,
       };
     }
-    const destRecords = records.filter((rec) => rec.dest === curPath);
-    if (destRecords.length !== 1 || destRecords[0].status !== "A") {
-      return {
-        ok: false,
-        reason: `rename "${prevPath}" -> "${curPath}" is ambiguous with competing source "${altSource}"; mechanical attribution is undecidable`,
-      };
-    }
+    return {
+      ok: false,
+      reason: `${subject} is ambiguous with ${candidateRole} "${candidate}"; mechanical attribution is undecidable`,
+    };
   }
   return { ok: true };
+}
+
+function checkRenameUnambiguous(ctx, fromSha, toSha, prevPath, curPath, removedSources, addedDests) {
+  const subject = `rename "${prevPath}" -> "${curPath}"`;
+  const competingSources = removedSources.filter((altSource) => altSource !== prevPath);
+  const srcCheck = checkRenameCandidatesUnrelated(ctx, fromSha, toSha, competingSources, {
+    subject,
+    candidateRole: "competing rename source",
+    pairFor: (altSource) => [altSource, curPath],
+  });
+  if (!srcCheck.ok) return srcCheck;
+
+  const competingDests = addedDests.filter((altDest) => altDest !== curPath);
+  return checkRenameCandidatesUnrelated(ctx, fromSha, toSha, competingDests, {
+    subject,
+    candidateRole: "competing rename destination",
+    pairFor: (altDest) => [prevPath, altDest],
+  });
+}
+
+function checkAdditionUnambiguous(ctx, fromSha, toSha, curPath, removedSources) {
+  return checkRenameCandidatesUnrelated(ctx, fromSha, toSha, removedSources, {
+    subject: `addition "${curPath}"`,
+    candidateRole: "potential rename source",
+    pairFor: (altSource) => [altSource, curPath],
+  });
 }
 
 function readStepNameStatus(ctx, fromSha, toSha) {
   const key = `${fromSha}\0${toSha}`;
   if (ctx.stepNameStatus.has(key)) return ctx.stepNameStatus.get(key);
   if (fromSha === toSha) {
-    const empty = { ok: true, byDest: new Map(), removedSources: [] };
+    const empty = { ok: true, byDest: new Map(), removedSources: [], addedDests: [] };
     ctx.stepNameStatus.set(key, empty);
     return empty;
   }
@@ -1287,10 +1338,16 @@ function readStepNameStatus(ctx, fromSha, toSha) {
   const byDest = new Map();
   const removedSources = [];
   const seenSources = new Set();
+  const addedDests = [];
+  const seenDests = new Set();
   for (const { status, source, dest } of records) {
     if ((status === "D" || status.startsWith("R") || status === "T") && !seenSources.has(source)) {
       seenSources.add(source);
       removedSources.push(source);
+    }
+    if ((status === "A" || status.startsWith("R") || status.startsWith("C") || status === "T") && !seenDests.has(dest)) {
+      seenDests.add(dest);
+      addedDests.push(dest);
     }
     if (status === "D") continue;
     if (byDest.has(dest)) {
@@ -1299,7 +1356,7 @@ function readStepNameStatus(ctx, fromSha, toSha) {
       byDest.set(dest, { status, source, dest, ambiguous: false });
     }
   }
-  const value = { ok: true, byDest, removedSources };
+  const value = { ok: true, byDest, removedSources, addedDests };
   ctx.stepNameStatus.set(key, value);
   return value;
 }
@@ -1796,7 +1853,7 @@ function traceLineOriginInGit(finding, ledger, ctx) {
     if (!stepDiff.ok) {
       return { ok: false, reason: `${stepDiff.reason} (round ${r} -> round ${r + 1})` };
     }
-    const { byDest, removedSources } = stepDiff;
+    const { byDest, removedSources, addedDests } = stepDiff;
     const diffRec = byDest.get(curPath) || null;
 
     if (!diffRec) {
@@ -1825,6 +1882,10 @@ function traceLineOriginInGit(finding, ledger, ctx) {
       ) {
         return { ok: false, reason: `change ledger conflicts with Git file addition for round ${r} at "${curPath}"` };
       }
+      const addCheck = checkAdditionUnambiguous(ctx, fromSha, toSha, curPath, removedSources);
+      if (!addCheck.ok) {
+        return { ok: false, reason: addCheck.reason };
+      }
       return { ok: true, introducedAtRound: r, introducedPath: curPath, introducedLine: curLine };
     }
 
@@ -1846,7 +1907,7 @@ function traceLineOriginInGit(finding, ledger, ctx) {
         };
       }
       if (renamed) {
-        const renameCheck = checkRenameSourceUnambiguous(ctx, fromSha, toSha, prevPath, curPath, removedSources);
+        const renameCheck = checkRenameUnambiguous(ctx, fromSha, toSha, prevPath, curPath, removedSources, addedDests);
         if (!renameCheck.ok) {
           return { ok: false, reason: renameCheck.reason };
         }
