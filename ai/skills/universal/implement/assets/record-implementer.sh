@@ -81,7 +81,7 @@ esac
 
 repo="" pr="" issue="" registry="" harness="" family="" model="" version="" effort=""
 tier="" require_registered=false
-unregistered='[]' missing_labels=()
+missing_labels=()
 record_effort=1
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -156,7 +156,14 @@ validate_tuple() {
           ],
           tier: (if $line != null then $line.tier elif $tier != "" then $tier else null end),
           tier_verified: ($line != null and $line.tier != null),
-          effort_mismatch: ($e != "" and $version.efforts != null and ($version.efforts | index($e)) == null),
+          effort_mismatches: [
+            if $e != "" and $harness != null and ($harness.efforts | index($e)) == null then
+              {source:"harness", reason:"effort \($e | @json) is not one harness \($h | @json) declares (\($harness.efforts | join(", ")))"}
+            else empty end,
+            if $e != "" and $version.efforts != null and ($version.efforts | index($e)) == null then
+              {source:"version", reason:"effort \($e | @json) is not supported by \($f)/\($m)/\($v)"}
+            else empty end
+          ],
           error: (
             if $h != "" and $harness == null then
               "harness \($h | @json) is not in the agent registry"
@@ -169,22 +176,23 @@ validate_tuple() {
               "unregistered model \($f)/\($m) requires an operator-declared --tier"
             elif $e != "" and ($h == "" or $command == "check") and (.effort_ladder | index($e)) == null then
               "effort \($e | @json) is not on the registry effort_ladder"
-            elif $e != "" and $h != "" and ($harness.efforts | index($e)) == null then
-              "effort \($e | @json) is not one harness \($h | @json) declares (\($harness.efforts | join(", ")))"
             else null end)
         }' "$registry")" || die "could not evaluate the agent registry"
     error="$(jq -r '.error // empty' <<<"$facts")"
     [ -z "$error" ] || refuse "$error"
-    unregistered="$(jq -c '.unregistered' <<<"$facts")"
-    if [ "$unregistered" != '[]' ]; then
+    # Only the ladder governs historical effort values. Report all differences
+    # from today's write constraints, even for an unregistered model.
+    if [ "$command" = check ]; then
+        jq -c --arg harness "$harness" --arg family "$family" --arg model "$model" \
+            --arg version "$version" --arg effort "$effort" '
+            .effort_mismatches[] | $ARGS.named + {warning:(.source + "-effort-mismatch")}' <<<"$facts" >&2
+    else
+        error="$(jq -r '.effort_mismatches[0].reason // empty' <<<"$facts")"
+        [ -z "$error" ] || refuse "$error"
+    fi
+    if jq -e '.unregistered | length > 0' <<<"$facts" >/dev/null; then
         jq -c '{warning:"unregistered-model", unregistered, tier, tier_verified}' <<<"$facts" >&2
     else
-        # The current version constraints may postdate the recorded run.
-        if jq -e '.effort_mismatch' <<<"$facts" >/dev/null; then
-            [ "$command" = check ] || refuse "effort \"$effort\" is not supported by $family/$model/$version"
-            jq -cn --arg family "$family" --arg model "$model" --arg version "$version" --arg effort "$effort" \
-                '{warning:"version-effort-mismatch", family:$family, model:$model, version:$version, effort:$effort}' >&2
-        fi
         lifecycle="$(jq -r '.status' <<<"$facts")"
         case "$lifecycle" in
         current) ;;
@@ -311,7 +319,13 @@ preflight_labels() {
     local name
     while IFS= read -r name; do
         label_exists "$name" && continue
-        jq -e --arg label "$name" 'index($label) != null' <<<"$unregistered" >/dev/null ||
+        # Setup owns a slug anywhere in its label family, even when it is
+        # unregistered for the particular tuple disclosed above.
+        jq -e --arg label "$name" '
+            if ($label | startswith("model-family:")) then all(.families[]; "model-family:" + .slug != $label)
+            elif ($label | startswith("model:")) then all(.families[].models[]; "model:" + .slug != $label)
+            elif ($label | startswith("model-version:")) then all(.families[].models[].versions[]; "model-version:" + .slug != $label)
+            else false end' "$registry" >/dev/null ||
             refuse "label '$name' is not provisioned in $repo; run task setup:github-labels"
         missing_labels+=("$name")
     done < <(label_names)

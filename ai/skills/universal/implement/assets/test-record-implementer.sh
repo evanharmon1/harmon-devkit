@@ -485,22 +485,51 @@ run "${apply[@]}" --harness opencode --model sol --effort low >/dev/null 2>"$tmp
 grep -qxF 'model-version:9.9' "$GH_STATE/labels-14" || fail "concurrent label was not applied"
 ok
 
-# A new registry entry can narrow the allowed efforts after the draft opens.
-jq '.families[1].models[0].versions += [{slug:"9.9", status:"current", efforts:["high"]}]' \
-    "$registry" >"$tmp/updated.json"
-: >"$GH_STATE/calls"
-args=(--registry "$tmp/updated.json" --family gpt --model sol --version 9.9 --harness opencode --effort low)
-expect_refused "validate version effort" 'not supported by gpt/sol/9.9' validate "${args[@]}"
-expect_refused "apply version effort" 'not supported by gpt/sol/9.9' apply --repo me/proj --pr 15 "${args[@]}"
-[ ! -s "$GH_STATE/calls" ] || fail "unsupported version effort reached GitHub"
-run check --repo me/proj --pr 14 --registry "$tmp/updated.json" --harness opencode >/dev/null 2>"$tmp/warnings" ||
-    fail "registry update invalidated an existing record: $(cat "$tmp/warnings")"
-jq -e '.warning=="version-effort-mismatch" and .family=="gpt" and .model=="sol"
-    and .version=="9.9" and .effort=="low"' "$tmp/warnings" >/dev/null ||
-    fail "missing historical effort disclosure: $(cat "$tmp/warnings")"
-! grep -q -- '--method' "$GH_STATE/calls" || fail "historical check wrote to GitHub"
-ok
+# The draft above recorded low while 9.9 was unlisted. Current restrictions
+# govern new writes, but a historical effort on the ladder stays valid.
+for limits in harness version both; do
+    jq --arg limits "$limits" '
+        if $limits != "version" then (.harnesses[] | select(.slug=="opencode").efforts) = ["high"] else . end
+        | if $limits != "harness" then .families[1].models[0].versions +=
+            [{slug:"9.9", status:"current", efforts:["high"]}] else . end
+    ' "$registry" >"$tmp/updated.json"
+    case "$limits" in
+    harness) expected='["harness-effort-mismatch","unregistered-model"]' ;;
+    version) expected='["version-effort-mismatch"]' ;;
+    both) expected='["harness-effort-mismatch","version-effort-mismatch"]' ;;
+    esac
+    : >"$GH_STATE/calls"
+    args=(--registry "$tmp/updated.json" --family gpt --model sol --version 9.9 --harness opencode --effort low)
+    expect_refused "validate $limits effort" 'effort "low"' validate "${args[@]}"
+    expect_refused "apply $limits effort" 'effort "low"' apply --repo me/proj --pr 15 "${args[@]}"
+    [ ! -s "$GH_STATE/calls" ] || fail "$limits: unsupported effort reached GitHub"
+    run check --repo me/proj --pr 14 --registry "$tmp/updated.json" --harness opencode >/dev/null 2>"$tmp/warnings" ||
+        fail "$limits: registry update invalidated an existing record: $(cat "$tmp/warnings")"
+    jq -se --argjson expected "$expected" '
+        (map(.warning) | sort) == $expected and
+        all(.[] | select(.warning != "unregistered-model");
+            .harness=="opencode" and .family=="gpt" and .model=="sol" and .version=="9.9" and .effort=="low")
+    ' "$tmp/warnings" >/dev/null || fail "$limits: wrong effort disclosure: $(cat "$tmp/warnings")"
+    ! grep -q -- '--method' "$GH_STATE/calls" || fail "$limits: historical check wrote to GitHub"
+    ok
+done
 
+# The tuple is unlisted, but shared label slugs belong to normal setup.
+for label in model-version:5.6 model:sol; do
+    new_state shared User
+    case "$label" in
+    model-version:*) args=(--model opus --version 5.6) ;;
+    model:*) args=(--model sol --version 9.9 --tier standard) ;;
+    esac
+    args+=(--registry "$registry" --harness claude-code --family claude --effort low)
+    run validate "${args[@]}" >/dev/null 2>"$tmp/warnings" || fail "$label: validation failed"
+    jq -e --arg label "$label" '.unregistered | index($label) != null' "$tmp/warnings" >/dev/null ||
+        fail "$label: missing tuple disclosure"
+    grep -vxF "$label" "$GH_STATE/provisioned" >"$tmp/labels" && mv "$tmp/labels" "$GH_STATE/provisioned"
+    expect_refused "$label belongs to setup" "label '$label' is not provisioned in me/proj; run task setup:github-labels" \
+        apply --repo me/proj --pr 16 "${args[@]}"
+    ! grep -q -- '--method' "$GH_STATE/calls" || fail "$label: missing registered label still wrote"
+done
 new_state org-gap Organization
 expect_refused "owner must add option" 'organization owner' apply --repo org/proj --pr 14 --issue 7 \
     --registry "$registry" --harness codex-cli --family gpt --model sol --version 9.9 --effort high

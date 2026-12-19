@@ -808,7 +808,8 @@ publishing.
   `unregistered` and the reported `tier` in the PR body. When `tier_verified`
   is false, mark the operator's tier **unverified**. Explicitly name any role
   tier or reviewer-independence rule that could not be checked and why.
-  `apply` creates only missing unregistered model labels and reports each
+  `apply` creates a missing model label only if its slug is absent across
+  the entire registry for that label family. It reports each
   creation as a `created-model-label` warning with its `label`. Keep those
   warnings in the handoff. Registered labels still require the normal setup
   task. An organization owner must provision missing issue-field options

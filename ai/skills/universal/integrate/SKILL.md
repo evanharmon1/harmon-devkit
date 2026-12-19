@@ -3219,10 +3219,11 @@ that loops indefinitely:
    line or family. The latter is recorded in the body, so `check` reports
    a null tier for it. Confirm the disclosure names any role tier or
    reviewer-independence rule that could not be checked. A superseded or
-   retired version remains a valid historical record. Disclose a
-   `version-effort-mismatch` warning in the PR body with the model and
-   recorded effort. The registry may have added version restrictions after
-   the run, so this warning does not block promotion. A missing effort
+   retired version remains a valid historical record. For recorded efforts,
+   `check` requires membership in the registry effort ladder. Disclose any
+   `harness-effort-mismatch` or `version-effort-mismatch` warning in the PR
+   body with the harness, model and recorded effort. Current restrictions
+   may postdate the run, so these warnings do not block promotion. A missing effort
    blocks only when `--harness` names a harness that declares
    efforts; an implementer whose harness declares none records no effort. Run the implement skill's asset —
    resolved from `.agents/skills/implement`, then `.claude/skills/implement`,
