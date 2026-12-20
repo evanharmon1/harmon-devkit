@@ -483,6 +483,60 @@ configured pool must be capable of supplying the requested number of distinct
 families. The policy reader validates strategy shape and its compatibility
 with the resolved breadth envelope.
 
+## Session defaults
+
+The optional `[session_defaults]` table records repository-level defaults for
+the start-of-session `/orchestrate` intake answers (both schema v2 and schema
+v3). Every key is optional; a policy file that omits the table or omits
+individual keys — as well as the absent-policy fallback and historical
+merge-base decode — resolves to the documented defaults below, matching how
+`/orchestrate` behaves today.
+
+**An operator's per-slate answer overrides `[session_defaults]`.** During
+intake the resolved policy values supply the recommended defaults; when the
+operator chooses a different value for a slate, that per-slate answer governs
+the session and is disclosed as an off-default resolution in the pull request
+body.
+
+| Key | Allowed values / bounds | Default |
+| --- | --- | --- |
+| `dispatch_order` | `orchestrator-choice`, `highest-impact`, `largest`, `smallest`, `priority-labels`, `as-listed` | `orchestrator-choice` |
+| `refill_freed_slot` | boolean | `true` |
+| `mid_session_additions` | `none`, `same-milestone`, `any-ready`, `ask` | `same-milestone` |
+| `end_condition` | `slate-done`, `wall-clock`, `merge-ready-count`, `usage-limit` | `slate-done` |
+| `on_usage_limit` | `pause-until-reset`, `switch-family`, `wrap-up` | `pause-until-reset` |
+| `follow_up_filing` | `required-only`, `anything-useful`, `none`, `ask-each-time` | `required-only` |
+| `always_ask` | array of unique strings from `scope-changes`, `cap-overrides`, `fence-expansions`, `family-fallback`, `follow-up-issues`, `off-default-rigor`; must include `scope-changes` and `cap-overrides` | `["scope-changes", "cap-overrides"]` |
+| `lane_permission_prompts` | `single-approval-only`, `ask-operator` | `single-approval-only` |
+| `escalation_channel` | `chat-only`, `push-notification` | `push-notification` |
+| `teardown_after_merge` | table of optional booleans `branches`, `worktrees`, `tabs` | `{ branches = true, worktrees = true, tabs = true }` |
+| `run_retro` | boolean | `true` |
+| `heartbeat_minutes` | integer in `1..1440` | `30` |
+| `status_board_style` | `combined`, `table-only`, `cards-only` | `combined` |
+
+**Session behavior only, never gates.** No key or value in `[session_defaults]`
+can disable a deterministic gate, a handoff-check condition, or a mandatory
+human approval. The reader refuses unknown keys (in `[session_defaults]` or in
+`teardown_after_merge`), wrong types, out-of-range numbers, duplicate
+`always_ask` entries, and any value that attempts to weaken gates or approvals
+— including an `end_condition` that promotes or merges, removing
+`scope-changes` or `cap-overrides` from `always_ask`, widening
+`lane_permission_prompts` beyond `single-approval-only`, or silencing
+`escalation_channel`.
+
+**Merge-base rule.** `[session_defaults]` falls under the same merge-base rule
+as every other `.devflow.toml` table: a branch that edits `[session_defaults]`
+is validated independently (so malformed or gate-bypassing branch edits still
+fail with exit 1), while the governing resolution reads from the merge-base
+copy (or the documented defaults when the merge base omits the table or
+predates v2).
+
+The reader exposes the resolved table under `session_defaults` in its JSON
+output (as plain values in v2, and as `{ value, source: "default" }` entries
+in v3) and on its `session_defaults:` text line. The policy file, its JSON
+Schema, and `AGENTS.md` receive the table upstream from `harmon-init`
+(`evanharmon1/harmon-init#2290`).
+
 ## Result contracts
 
 Agent results are wrapped in `ai/schemas/result.envelope.schema.json` and use

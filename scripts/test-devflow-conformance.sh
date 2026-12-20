@@ -1912,6 +1912,236 @@ else
     sed 's/^/    /' "$scratch/schema-fixtures.log" >&2
 fi
 
+# harmon-devkit#2511: devkit's own session-defaults fixture corpus and
+# merge-base governance checks against devflow-policy.mjs. No blob-pinned
+# harmon-init file is touched.
+echo "==> [session_defaults] policy reader fixtures and merge-base rule"
+session_fixtures="$repo_root/ai/schemas/fixtures/devflow-session-defaults/cases.json"
+if node --input-type=module - "$support/devflow-policy.mjs" "$fixtures/policy.toml" "$v3_base" "$session_fixtures" "$scratch" \
+    >"$scratch/session-defaults.log" 2>&1 <<'JS'
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { readFileSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+const [readerPath, v2BasePath, v3BasePath, casesPath, scratchDir] = process.argv.slice(2);
+const reader = await import(pathToFileURL(readerPath));
+const {
+  DEFAULT_SESSION_DEFAULTS,
+  PolicyError,
+  SESSION_DEFAULT_BOUNDS,
+  SESSION_DEFAULT_ENUMS,
+  SESSION_DEFAULT_MANDATORY_ALWAYS_ASK,
+  SESSION_DEFAULT_TEARDOWN_KEYS,
+  decodeHistoricalPolicy,
+  detectShape,
+  resolveAbsentPolicy,
+  resolvePolicy,
+  resolveSessionDefaults,
+  validateResolvedPolicy,
+} = reader;
+const { parseToml } = await import(pathToFileURL(path.join(path.dirname(readerPath), "lib/toml-lite.mjs")));
+
+const v2BaseText = readFileSync(v2BasePath, "utf8");
+const v3BaseText = readFileSync(v3BasePath, "utf8");
+const corpus = JSON.parse(readFileSync(casesPath, "utf8"));
+
+assert.ok(corpus.valid.length >= 6, "expected at least 6 valid session_defaults fixture cases");
+assert.ok(corpus.invalid.length >= 30, "expected comprehensive invalid and gate-bypass fixture cases");
+
+const baseTextFor = (schema) => (schema === "v3" ? v3BaseText : v2BaseText);
+const composeToml = (schema, snippet, position = "bottom") => (
+  position === "top" ? `${snippet}\n${baseTextFor(schema)}\n` : `${baseTextFor(schema)}\n${snippet}\n`
+);
+const parseWithSnippet = (schema, snippet, position = "bottom") => parseToml(composeToml(schema, snippet, position));
+
+// 1. Valid cases (v2, v3, absent table, empty table, partial overrides, full table, subtable syntax).
+for (const tc of corpus.valid) {
+  const doc = parseWithSnippet(tc.schema, tc.toml, tc.position);
+  const resolved = resolvePolicy(doc, tc.schema === "v3" ? { acceptSchemaV3: true } : {});
+  if (tc.schema === "v3") {
+    for (const [key, expectedVal] of Object.entries(tc.expect)) {
+      assert.deepEqual(
+        resolved.session_defaults[key],
+        { value: expectedVal, source: "default" },
+        `${tc.name}: v3 session_defaults.${key}`,
+      );
+    }
+    assert.deepEqual(
+      Object.keys(resolved.session_defaults).sort(),
+      Object.keys(tc.expect).sort(),
+      `${tc.name}: v3 keys exact`,
+    );
+  } else {
+    assert.deepEqual(resolved.session_defaults, tc.expect, `${tc.name}: v2 session_defaults`);
+    validateResolvedPolicy(resolved);
+  }
+}
+console.log(`  ✓ ${corpus.valid.length} valid [session_defaults] fixture cases resolved as expected`);
+
+// 2. Absent policy fallback and historical decode always resolve to documented defaults.
+const absentResolved = resolveAbsentPolicy();
+assert.deepEqual(absentResolved.session_defaults, DEFAULT_SESSION_DEFAULTS, "absent policy resolves documented defaults");
+const legacyDoc = parseToml(`
+default_rigor = "standard"
+default_method = "plan"
+[rigor.standard]
+challenge = 2
+review = 2
+shepherd = 2
+min_rounds = 1
+[method.plan]
+description = "legacy"
+[session_defaults]
+heartbeat_minutes = 5
+`);
+const legacyDetection = detectShape(legacyDoc);
+assert.equal(legacyDetection.shape, "legacy");
+const historicalResolved = decodeHistoricalPolicy(legacyDoc, legacyDetection);
+assert.deepEqual(
+  historicalResolved.session_defaults,
+  DEFAULT_SESSION_DEFAULTS,
+  "historical decode ignores any branch/legacy session_defaults and uses built-in defaults",
+);
+// Direct resolveSessionDefaults mutability isolation check.
+const directDefaults = resolveSessionDefaults(null);
+directDefaults.always_ask.push("family-fallback");
+directDefaults.teardown_after_merge.tabs = false;
+assert.deepEqual(resolveSessionDefaults(null), DEFAULT_SESSION_DEFAULTS, "defaults are not mutated across calls");
+console.log("  ✓ absent-policy fallback, historical decode, and default isolation verified");
+
+// 3. Invalid cases: unknown keys, out-of-range values, wrong types, and gate/handoff/approval bypass attempts.
+const categoryCounts = new Map();
+for (const tc of corpus.invalid) {
+  categoryCounts.set(tc.category, (categoryCounts.get(tc.category) ?? 0) + 1);
+  const doc = parseWithSnippet(tc.schema, tc.toml, tc.position);
+  assert.throws(
+    () => resolvePolicy(doc, tc.schema === "v3" ? { acceptSchemaV3: true } : {}),
+    (err) => err instanceof PolicyError && err.message.includes(tc.error_match),
+    `${tc.name}: expected PolicyError matching ${JSON.stringify(tc.error_match)}`,
+  );
+  // Also verify CLI exits 1 on refusal.
+  const tmpFile = path.join(scratchDir, `sd-invalid-${tc.name}.toml`);
+  writeFileSync(tmpFile, composeToml(tc.schema, tc.toml, tc.position));
+  const cli = spawnSync(process.execPath, [readerPath, "resolve", "--policy", tmpFile, "--json"], { encoding: "utf8" });
+  assert.equal(cli.status, 1, `${tc.name}: CLI must exit 1, got ${cli.status} (${cli.stderr})`);
+  assert.ok(cli.stderr.includes(tc.error_match), `${tc.name}: CLI stderr missing ${JSON.stringify(tc.error_match)}: ${cli.stderr}`);
+}
+assert.ok((categoryCounts.get("unknown-key") ?? 0) >= 3, "must test unknown keys");
+assert.ok((categoryCounts.get("out-of-range") ?? 0) >= 8, "must test out-of-range values");
+assert.ok((categoryCounts.get("gate-or-approval-bypass") ?? 0) >= 15, "must test gate/handoff/approval bypass refusals");
+console.log(
+  `  ✓ ${corpus.invalid.length} invalid [session_defaults] cases refused ` +
+    `(unknown-key=${categoryCounts.get("unknown-key")}, out-of-range=${categoryCounts.get("out-of-range")}, ` +
+    `wrong-type=${categoryCounts.get("wrong-type")}, gate-or-approval-bypass=${categoryCounts.get("gate-or-approval-bypass")})`,
+);
+
+// 4. Merge-base rule: branch editing [session_defaults] resolves from the merge-base copy (library + CLI).
+const mbDefaultFile = path.join(scratchDir, "sd-mb-default.toml");
+const mbCustomFile = path.join(scratchDir, "sd-mb-custom.toml");
+const branchEditedFile = path.join(scratchDir, "sd-branch-edited.toml");
+const branchBadFile = path.join(scratchDir, "sd-branch-bad.toml");
+writeFileSync(mbDefaultFile, v2BaseText);
+writeFileSync(
+  mbCustomFile,
+  `${v2BaseText}\n[session_defaults]\ndispatch_order = "largest"\nheartbeat_minutes = 45\nstatus_board_style = "cards-only"\n`,
+);
+writeFileSync(
+  branchEditedFile,
+  `${v2BaseText}\n[session_defaults]\ndispatch_order = "smallest"\nheartbeat_minutes = 5\nstatus_board_style = "table-only"\nrun_retro = false\n`,
+);
+writeFileSync(
+  branchBadFile,
+  `${v2BaseText}\n[session_defaults]\nend_condition = "promote"\n`,
+);
+
+// 4a. Merge base omits [session_defaults], branch adds valid edits -> merge-base defaults govern.
+const mbAbsentTable = resolvePolicy(parseToml(readFileSync(branchEditedFile, "utf8")), {
+  mergeBaseDoc: parseToml(readFileSync(mbDefaultFile, "utf8")),
+});
+assert.equal(mbAbsentTable.source, "merge-base");
+assert.deepEqual(mbAbsentTable.session_defaults, DEFAULT_SESSION_DEFAULTS, "merge base without table governs with defaults");
+
+// 4b. Merge base has custom [session_defaults], branch edits them -> merge-base custom values govern.
+const mbCustom = resolvePolicy(parseToml(readFileSync(branchEditedFile, "utf8")), {
+  mergeBaseDoc: parseToml(readFileSync(mbCustomFile, "utf8")),
+});
+assert.equal(mbCustom.source, "merge-base");
+assert.equal(mbCustom.session_defaults.dispatch_order, "largest");
+assert.equal(mbCustom.session_defaults.heartbeat_minutes, 45);
+assert.equal(mbCustom.session_defaults.status_board_style, "cards-only");
+assert.equal(mbCustom.session_defaults.run_retro, true);
+
+// 4c. CLI merge-base governance check.
+const cliMb = spawnSync(
+  process.execPath,
+  [readerPath, "resolve", "--policy", branchEditedFile, "--merge-base-policy", mbCustomFile, "--json"],
+  { encoding: "utf8" },
+);
+assert.ok([0, 3].includes(cliMb.status), `CLI merge-base resolve unexpected exit ${cliMb.status}: ${cliMb.stderr}`);
+const cliMbJson = JSON.parse(cliMb.stdout);
+assert.equal(cliMbJson.source, "merge-base");
+assert.equal(cliMbJson.session_defaults.dispatch_order, "largest");
+assert.equal(cliMbJson.session_defaults.heartbeat_minutes, 45);
+assert.equal(cliMbJson.session_defaults.status_board_style, "cards-only");
+
+// 4d. Invalid branch edit under a valid merge base is still refused (candidate validation).
+assert.throws(
+  () => resolvePolicy(parseToml(readFileSync(branchBadFile, "utf8")), {
+    mergeBaseDoc: parseToml(readFileSync(mbCustomFile, "utf8")),
+  }),
+  (err) => err instanceof PolicyError && err.message.includes("end_condition"),
+);
+
+// 4e. --merge-base-policy-absent governs with built-in defaults while validating the branch copy.
+const mbPolicyAbsent = resolvePolicy(parseToml(readFileSync(branchEditedFile, "utf8")), {
+  mergeBasePolicyAbsent: true,
+});
+assert.deepEqual(mbPolicyAbsent.session_defaults, DEFAULT_SESSION_DEFAULTS, "absent merge-base policy uses built-in defaults");
+
+// 4f. Schema v3 merge-base governance covers [session_defaults] as well.
+const v3Mb = parseToml(`${v3BaseText}\n[session_defaults]\nheartbeat_minutes = 60\n`);
+const v3Branch = parseToml(`${v3BaseText}\n[session_defaults]\nheartbeat_minutes = 10\n`);
+const v3MbResolved = resolvePolicy(v3Branch, { acceptSchemaV3: true, mergeBaseDoc: v3Mb });
+assert.equal(v3MbResolved.source, "merge-base");
+assert.deepEqual(v3MbResolved.session_defaults.heartbeat_minutes, { value: 60, source: "default" });
+console.log("  ✓ merge-base rule governs [session_defaults] across v2, v3, absent-base, and CLI paths");
+
+// 5. validateResolvedPolicy backward compatibility and tamper refusal.
+const olderProjection = structuredClone(resolvePolicy(parseToml(v2BaseText)));
+delete olderProjection.session_defaults;
+validateResolvedPolicy(olderProjection);
+
+const tamperedMissingKey = structuredClone(resolvePolicy(parseToml(v2BaseText)));
+delete tamperedMissingKey.session_defaults.heartbeat_minutes;
+assert.throws(
+  () => validateResolvedPolicy(tamperedMissingKey),
+  (err) => err instanceof PolicyError && err.message.includes("session_defaults is incomplete or noncanonical"),
+);
+
+const tamperedMissingTeardown = structuredClone(resolvePolicy(parseToml(v2BaseText)));
+delete tamperedMissingTeardown.session_defaults.teardown_after_merge.tabs;
+assert.throws(
+  () => validateResolvedPolicy(tamperedMissingTeardown),
+  (err) => err instanceof PolicyError && err.message.includes("session_defaults is incomplete or noncanonical"),
+);
+
+// Verify exported metadata matches DEFAULT_SESSION_DEFAULTS.
+assert.equal(SESSION_DEFAULT_BOUNDS.heartbeat_minutes.min, 1);
+assert.equal(SESSION_DEFAULT_BOUNDS.heartbeat_minutes.max, 1440);
+assert.deepEqual(SESSION_DEFAULT_MANDATORY_ALWAYS_ASK, ["scope-changes", "cap-overrides"]);
+assert.deepEqual(SESSION_DEFAULT_TEARDOWN_KEYS, ["branches", "worktrees", "tabs"]);
+assert.ok(SESSION_DEFAULT_ENUMS.status_board_style.includes("combined"));
+console.log("  ✓ validateResolvedPolicy compatibility, tamper checks, and exported metadata passed");
+JS
+then
+    cat "$scratch/session-defaults.log"
+else
+    err "session_defaults conformance failed:"
+    sed 's/^/    /' "$scratch/session-defaults.log" >&2
+fi
+
 if [ "$fail" -ne 0 ]; then
     exit 1
 fi
