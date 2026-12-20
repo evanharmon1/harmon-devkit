@@ -1,0 +1,660 @@
+{
+  "$comment": "Devkit-owned conformance fixtures for the optional [session_defaults] policy table (harmon-devkit#2511). Exercised by scripts/test-devflow-conformance.sh.",
+  "valid": [
+    {
+      "name": "v2-absent-table-uses-documented-defaults",
+      "schema": "v2",
+      "toml": "",
+      "expect": {
+        "dispatch_order": "orchestrator-choice",
+        "refill_freed_slot": true,
+        "mid_session_additions": "same-milestone",
+        "end_condition": "slate-done",
+        "end_merge_ready_count": null,
+        "end_wall_clock_minutes": null,
+        "on_usage_limit": "pause-until-reset",
+        "follow_up_filing": "required-only",
+        "always_ask": ["scope-changes", "cap-overrides"],
+        "lane_permission_prompts": "single-approval-only",
+        "escalation_channel": "push-notification",
+        "teardown_after_merge": {
+          "branches": true,
+          "worktrees": true,
+          "tabs": true
+        },
+        "run_retro": true,
+        "status_board_cadence_minutes": 30,
+        "status_board_style": "combined"
+      }
+    },
+    {
+      "name": "v2-empty-table-uses-documented-defaults",
+      "schema": "v2",
+      "toml": "[session_defaults]\n",
+      "expect": {
+        "dispatch_order": "orchestrator-choice",
+        "refill_freed_slot": true,
+        "mid_session_additions": "same-milestone",
+        "end_condition": "slate-done",
+        "end_merge_ready_count": null,
+        "end_wall_clock_minutes": null,
+        "on_usage_limit": "pause-until-reset",
+        "follow_up_filing": "required-only",
+        "always_ask": ["scope-changes", "cap-overrides"],
+        "lane_permission_prompts": "single-approval-only",
+        "escalation_channel": "push-notification",
+        "teardown_after_merge": {
+          "branches": true,
+          "worktrees": true,
+          "tabs": true
+        },
+        "run_retro": true,
+        "status_board_cadence_minutes": 30,
+        "status_board_style": "combined"
+      }
+    },
+    {
+      "name": "v2-partial-overrides-keep-omitted-defaults",
+      "schema": "v2",
+      "toml": "[session_defaults]\ndispatch_order = \"highest-impact\"\nstatus_board_cadence_minutes = 15\nstatus_board_style = \"table-only\"\nteardown_after_merge = { tabs = false }\n",
+      "expect": {
+        "dispatch_order": "highest-impact",
+        "refill_freed_slot": true,
+        "mid_session_additions": "same-milestone",
+        "end_condition": "slate-done",
+        "end_merge_ready_count": null,
+        "end_wall_clock_minutes": null,
+        "on_usage_limit": "pause-until-reset",
+        "follow_up_filing": "required-only",
+        "always_ask": ["scope-changes", "cap-overrides"],
+        "lane_permission_prompts": "single-approval-only",
+        "escalation_channel": "push-notification",
+        "teardown_after_merge": {
+          "branches": true,
+          "worktrees": true,
+          "tabs": false
+        },
+        "run_retro": true,
+        "status_board_cadence_minutes": 15,
+        "status_board_style": "table-only"
+      }
+    },
+    {
+      "name": "v2-full-table-all-keys-explicit",
+      "schema": "v2",
+      "toml": "[session_defaults]\ndispatch_order = \"priority-labels\"\nrefill_freed_slot = false\nmid_session_additions = \"ask\"\nend_condition = \"usage-limit\"\non_usage_limit = \"wrap-up\"\nfollow_up_filing = \"ask-each-time\"\nalways_ask = [\"scope-changes\", \"cap-overrides\", \"fence-expansions\", \"family-fallback\", \"follow-up-issues\", \"off-default-rigor\"]\nlane_permission_prompts = \"ask-operator\"\nescalation_channel = \"chat-only\"\nteardown_after_merge = { branches = false, worktrees = true, tabs = false }\nrun_retro = false\nstatus_board_cadence_minutes = 1\nstatus_board_style = \"cards-only\"\n",
+      "expect": {
+        "dispatch_order": "priority-labels",
+        "refill_freed_slot": false,
+        "mid_session_additions": "ask",
+        "end_condition": "usage-limit",
+        "end_merge_ready_count": null,
+        "end_wall_clock_minutes": null,
+        "on_usage_limit": "wrap-up",
+        "follow_up_filing": "ask-each-time",
+        "always_ask": [
+          "scope-changes",
+          "cap-overrides",
+          "fence-expansions",
+          "family-fallback",
+          "follow-up-issues",
+          "off-default-rigor"
+        ],
+        "lane_permission_prompts": "ask-operator",
+        "escalation_channel": "chat-only",
+        "teardown_after_merge": {
+          "branches": false,
+          "worktrees": true,
+          "tabs": false
+        },
+        "run_retro": false,
+        "status_board_cadence_minutes": 1,
+        "status_board_style": "cards-only"
+      }
+    },
+    {
+      "name": "v2-merge-ready-count-and-cadence-upper-bound-subtable-teardown",
+      "schema": "v2",
+      "toml": "[session_defaults]\ndispatch_order = \"as-listed\"\nmid_session_additions = \"none\"\nend_condition = \"merge-ready-count\"\nend_merge_ready_count = 3\non_usage_limit = \"wrap-up\"\nfollow_up_filing = \"anything-useful\"\nstatus_board_cadence_minutes = 1440\n\n[session_defaults.teardown_after_merge]\nbranches = false\nworktrees = false\n",
+      "expect": {
+        "dispatch_order": "as-listed",
+        "refill_freed_slot": true,
+        "mid_session_additions": "none",
+        "end_condition": "merge-ready-count",
+        "end_merge_ready_count": 3,
+        "end_wall_clock_minutes": null,
+        "on_usage_limit": "wrap-up",
+        "follow_up_filing": "anything-useful",
+        "always_ask": ["scope-changes", "cap-overrides"],
+        "lane_permission_prompts": "single-approval-only",
+        "escalation_channel": "push-notification",
+        "teardown_after_merge": {
+          "branches": false,
+          "worktrees": false,
+          "tabs": true
+        },
+        "run_retro": true,
+        "status_board_cadence_minutes": 1440,
+        "status_board_style": "combined"
+      }
+    },
+    {
+      "name": "v2-wall-clock-end-condition-with-limit",
+      "schema": "v2",
+      "toml": "[session_defaults]\nend_condition = \"wall-clock\"\nend_wall_clock_minutes = 240\non_usage_limit = \"switch-family\"\n",
+      "expect": {
+        "dispatch_order": "orchestrator-choice",
+        "refill_freed_slot": true,
+        "mid_session_additions": "same-milestone",
+        "end_condition": "wall-clock",
+        "end_merge_ready_count": null,
+        "end_wall_clock_minutes": 240,
+        "on_usage_limit": "switch-family",
+        "follow_up_filing": "required-only",
+        "always_ask": ["scope-changes", "cap-overrides"],
+        "lane_permission_prompts": "single-approval-only",
+        "escalation_channel": "push-notification",
+        "teardown_after_merge": {
+          "branches": true,
+          "worktrees": true,
+          "tabs": true
+        },
+        "run_retro": true,
+        "status_board_cadence_minutes": 30,
+        "status_board_style": "combined"
+      }
+    },
+    {
+      "name": "v2-usage-limit-with-wrap-up",
+      "schema": "v2",
+      "toml": "[session_defaults]\nend_condition = \"usage-limit\"\non_usage_limit = \"wrap-up\"\n",
+      "expect": {
+        "dispatch_order": "orchestrator-choice",
+        "refill_freed_slot": true,
+        "mid_session_additions": "same-milestone",
+        "end_condition": "usage-limit",
+        "end_merge_ready_count": null,
+        "end_wall_clock_minutes": null,
+        "on_usage_limit": "wrap-up",
+        "follow_up_filing": "required-only",
+        "always_ask": ["scope-changes", "cap-overrides"],
+        "lane_permission_prompts": "single-approval-only",
+        "escalation_channel": "push-notification",
+        "teardown_after_merge": {
+          "branches": true,
+          "worktrees": true,
+          "tabs": true
+        },
+        "run_retro": true,
+        "status_board_cadence_minutes": 30,
+        "status_board_style": "combined"
+      }
+    },
+    {
+      "name": "v2-integral-float-read-as-integer",
+      "schema": "v2",
+      "toml": "[session_defaults]\nend_condition = \"merge-ready-count\"\nend_merge_ready_count = 2.0\nstatus_board_cadence_minutes = 1.0\n",
+      "expect": {
+        "dispatch_order": "orchestrator-choice",
+        "refill_freed_slot": true,
+        "mid_session_additions": "same-milestone",
+        "end_condition": "merge-ready-count",
+        "end_merge_ready_count": 2,
+        "end_wall_clock_minutes": null,
+        "on_usage_limit": "pause-until-reset",
+        "follow_up_filing": "required-only",
+        "always_ask": ["scope-changes", "cap-overrides"],
+        "lane_permission_prompts": "single-approval-only",
+        "escalation_channel": "push-notification",
+        "teardown_after_merge": {
+          "branches": true,
+          "worktrees": true,
+          "tabs": true
+        },
+        "run_retro": true,
+        "status_board_cadence_minutes": 1,
+        "status_board_style": "combined"
+      }
+    },
+    {
+      "name": "v2-end-condition-upper-bounds",
+      "schema": "v2",
+      "toml": "[session_defaults]\nend_condition = \"merge-ready-count\"\nend_merge_ready_count = 100\n",
+      "expect": {
+        "dispatch_order": "orchestrator-choice",
+        "refill_freed_slot": true,
+        "mid_session_additions": "same-milestone",
+        "end_condition": "merge-ready-count",
+        "end_merge_ready_count": 100,
+        "end_wall_clock_minutes": null,
+        "on_usage_limit": "pause-until-reset",
+        "follow_up_filing": "required-only",
+        "always_ask": ["scope-changes", "cap-overrides"],
+        "lane_permission_prompts": "single-approval-only",
+        "escalation_channel": "push-notification",
+        "teardown_after_merge": {
+          "branches": true,
+          "worktrees": true,
+          "tabs": true
+        },
+        "run_retro": true,
+        "status_board_cadence_minutes": 30,
+        "status_board_style": "combined"
+      }
+    },
+    {
+      "name": "v3-full-table-resolves-with-default-sources",
+      "schema": "v3",
+      "toml": "[session_defaults]\ndispatch_order = \"smallest\"\nrefill_freed_slot = false\nmid_session_additions = \"any-ready\"\nend_condition = \"wall-clock\"\nend_wall_clock_minutes = 10080\non_usage_limit = \"pause-until-reset\"\nfollow_up_filing = \"ask-each-time\"\nalways_ask = [\"scope-changes\", \"cap-overrides\", \"family-fallback\"]\nlane_permission_prompts = \"single-approval-only\"\nescalation_channel = \"chat-only\"\nteardown_after_merge = { branches = false, worktrees = false, tabs = true }\nrun_retro = true\nstatus_board_cadence_minutes = 45\nstatus_board_style = \"table-only\"\n",
+      "expect": {
+        "dispatch_order": "smallest",
+        "refill_freed_slot": false,
+        "mid_session_additions": "any-ready",
+        "end_condition": "wall-clock",
+        "end_merge_ready_count": null,
+        "end_wall_clock_minutes": 10080,
+        "on_usage_limit": "pause-until-reset",
+        "follow_up_filing": "ask-each-time",
+        "always_ask": ["scope-changes", "cap-overrides", "family-fallback"],
+        "lane_permission_prompts": "single-approval-only",
+        "escalation_channel": "chat-only",
+        "teardown_after_merge": {
+          "branches": false,
+          "worktrees": false,
+          "tabs": true
+        },
+        "run_retro": true,
+        "status_board_cadence_minutes": 45,
+        "status_board_style": "table-only"
+      }
+    }
+  ],
+  "invalid": [
+    {
+      "name": "unknown-key-old-heartbeat-name",
+      "category": "unknown-key",
+      "schema": "v2",
+      "toml": "[session_defaults]\nheartbeat_minutes = 30\n",
+      "error_match": "unknown key(s): heartbeat_minutes"
+    },
+    {
+      "name": "unknown-key-typo",
+      "category": "unknown-key",
+      "schema": "v2",
+      "toml": "[session_defaults]\nstatus_board_cadence = 15\n",
+      "error_match": "unknown key(s): status_board_cadence"
+    },
+    {
+      "name": "unknown-key-in-v3",
+      "category": "unknown-key",
+      "schema": "v3",
+      "toml": "[session_defaults]\nunknown_option = true\n",
+      "error_match": "unknown key(s): unknown_option"
+    },
+    {
+      "name": "unknown-teardown-key",
+      "category": "unknown-key",
+      "schema": "v2",
+      "toml": "[session_defaults]\nteardown_after_merge = { unmerged_branches = true }\n",
+      "error_match": "teardown_after_merge contains unknown key(s): unmerged_branches"
+    },
+    {
+      "name": "session-defaults-not-a-table",
+      "category": "wrong-type",
+      "schema": "v2",
+      "position": "top",
+      "toml": "session_defaults = \"combined\"\n",
+      "error_match": "[session_defaults] must be a table"
+    },
+    {
+      "name": "teardown-not-a-table",
+      "category": "wrong-type",
+      "schema": "v2",
+      "toml": "[session_defaults]\nteardown_after_merge = [\"branches\"]\n",
+      "error_match": "[session_defaults].teardown_after_merge must be a table"
+    },
+    {
+      "name": "teardown-branches-true-worktrees-false-explicit",
+      "category": "cross-field",
+      "schema": "v2",
+      "toml": "[session_defaults]\nteardown_after_merge = { branches = true, worktrees = false, tabs = true }\n",
+      "error_match": "teardown_after_merge cannot set branches = true when worktrees = false"
+    },
+    {
+      "name": "teardown-branches-default-true-worktrees-false",
+      "category": "cross-field",
+      "schema": "v2",
+      "toml": "[session_defaults]\nteardown_after_merge = { worktrees = false }\n",
+      "error_match": "teardown_after_merge cannot set branches = true when worktrees = false"
+    },
+    {
+      "name": "end-condition-merge-ready-count-missing-count",
+      "category": "cross-field",
+      "schema": "v2",
+      "toml": "[session_defaults]\nend_condition = \"merge-ready-count\"\n",
+      "error_match": "end_condition \"merge-ready-count\" requires end_merge_ready_count"
+    },
+    {
+      "name": "end-condition-wall-clock-missing-limit",
+      "category": "cross-field",
+      "schema": "v2",
+      "toml": "[session_defaults]\nend_condition = \"wall-clock\"\n",
+      "error_match": "end_condition \"wall-clock\" requires end_wall_clock_minutes"
+    },
+    {
+      "name": "end-merge-ready-count-set-under-default-slate-done",
+      "category": "cross-field",
+      "schema": "v2",
+      "toml": "[session_defaults]\nend_merge_ready_count = 3\n",
+      "error_match": "end_merge_ready_count is only allowed when end_condition is \"merge-ready-count\""
+    },
+    {
+      "name": "end-merge-ready-count-set-under-wall-clock",
+      "category": "cross-field",
+      "schema": "v2",
+      "toml": "[session_defaults]\nend_condition = \"wall-clock\"\nend_wall_clock_minutes = 120\nend_merge_ready_count = 2\n",
+      "error_match": "end_merge_ready_count is only allowed when end_condition is \"merge-ready-count\""
+    },
+    {
+      "name": "end-wall-clock-minutes-set-under-default-slate-done",
+      "category": "cross-field",
+      "schema": "v2",
+      "toml": "[session_defaults]\nend_wall_clock_minutes = 120\n",
+      "error_match": "end_wall_clock_minutes is only allowed when end_condition is \"wall-clock\""
+    },
+    {
+      "name": "end-wall-clock-minutes-set-under-merge-ready-count",
+      "category": "cross-field",
+      "schema": "v2",
+      "toml": "[session_defaults]\nend_condition = \"merge-ready-count\"\nend_merge_ready_count = 2\nend_wall_clock_minutes = 120\n",
+      "error_match": "end_wall_clock_minutes is only allowed when end_condition is \"wall-clock\""
+    },
+    {
+      "name": "end-merge-ready-count-zero",
+      "category": "out-of-range",
+      "schema": "v2",
+      "toml": "[session_defaults]\nend_condition = \"merge-ready-count\"\nend_merge_ready_count = 0\n",
+      "error_match": "end_merge_ready_count must be an integer between 1 and 100"
+    },
+    {
+      "name": "end-merge-ready-count-above-max",
+      "category": "out-of-range",
+      "schema": "v2",
+      "toml": "[session_defaults]\nend_condition = \"merge-ready-count\"\nend_merge_ready_count = 101\n",
+      "error_match": "end_merge_ready_count must be an integer between 1 and 100"
+    },
+    {
+      "name": "end-merge-ready-count-float",
+      "category": "out-of-range",
+      "schema": "v2",
+      "toml": "[session_defaults]\nend_condition = \"merge-ready-count\"\nend_merge_ready_count = 2.5\n",
+      "error_match": "end_merge_ready_count must be an integer between 1 and 100"
+    },
+    {
+      "name": "end-wall-clock-minutes-zero",
+      "category": "out-of-range",
+      "schema": "v2",
+      "toml": "[session_defaults]\nend_condition = \"wall-clock\"\nend_wall_clock_minutes = 0\n",
+      "error_match": "end_wall_clock_minutes must be an integer between 1 and 10080"
+    },
+    {
+      "name": "end-wall-clock-minutes-above-max",
+      "category": "out-of-range",
+      "schema": "v2",
+      "toml": "[session_defaults]\nend_condition = \"wall-clock\"\nend_wall_clock_minutes = 10081\n",
+      "error_match": "end_wall_clock_minutes must be an integer between 1 and 10080"
+    },
+    {
+      "name": "end-wall-clock-minutes-string",
+      "category": "wrong-type",
+      "schema": "v2",
+      "toml": "[session_defaults]\nend_condition = \"wall-clock\"\nend_wall_clock_minutes = \"240\"\n",
+      "error_match": "end_wall_clock_minutes must be an integer between 1 and 10080"
+    },
+    {
+      "name": "cadence-zero",
+      "category": "out-of-range",
+      "schema": "v2",
+      "toml": "[session_defaults]\nstatus_board_cadence_minutes = 0\n",
+      "error_match": "status_board_cadence_minutes must be an integer between 1 and 1440"
+    },
+    {
+      "name": "cadence-negative",
+      "category": "out-of-range",
+      "schema": "v2",
+      "toml": "[session_defaults]\nstatus_board_cadence_minutes = -5\n",
+      "error_match": "status_board_cadence_minutes must be an integer between 1 and 1440"
+    },
+    {
+      "name": "cadence-above-max",
+      "category": "out-of-range",
+      "schema": "v2",
+      "toml": "[session_defaults]\nstatus_board_cadence_minutes = 1441\n",
+      "error_match": "status_board_cadence_minutes must be an integer between 1 and 1440"
+    },
+    {
+      "name": "cadence-float",
+      "category": "out-of-range",
+      "schema": "v2",
+      "toml": "[session_defaults]\nstatus_board_cadence_minutes = 15.5\n",
+      "error_match": "status_board_cadence_minutes must be an integer between 1 and 1440"
+    },
+    {
+      "name": "cadence-string",
+      "category": "wrong-type",
+      "schema": "v2",
+      "toml": "[session_defaults]\nstatus_board_cadence_minutes = \"30\"\n",
+      "error_match": "status_board_cadence_minutes must be an integer between 1 and 1440"
+    },
+    {
+      "name": "bad-dispatch-order",
+      "category": "out-of-range",
+      "schema": "v2",
+      "toml": "[session_defaults]\ndispatch_order = \"random\"\n",
+      "error_match": "[session_defaults].dispatch_order must be one of"
+    },
+    {
+      "name": "bad-refill-type",
+      "category": "wrong-type",
+      "schema": "v2",
+      "toml": "[session_defaults]\nrefill_freed_slot = \"yes\"\n",
+      "error_match": "[session_defaults].refill_freed_slot must be a boolean"
+    },
+    {
+      "name": "bad-mid-session-additions",
+      "category": "out-of-range",
+      "schema": "v2",
+      "toml": "[session_defaults]\nmid_session_additions = \"any-repo\"\n",
+      "error_match": "[session_defaults].mid_session_additions must be one of"
+    },
+    {
+      "name": "bad-on-usage-limit",
+      "category": "out-of-range",
+      "schema": "v2",
+      "toml": "[session_defaults]\non_usage_limit = \"ignore\"\n",
+      "error_match": "[session_defaults].on_usage_limit must be one of"
+    },
+    {
+      "name": "bad-follow-up-filing",
+      "category": "out-of-range",
+      "schema": "v2",
+      "toml": "[session_defaults]\nfollow_up_filing = \"auto-close\"\n",
+      "error_match": "[session_defaults].follow_up_filing must be one of"
+    },
+    {
+      "name": "bad-run-retro-type",
+      "category": "wrong-type",
+      "schema": "v2",
+      "toml": "[session_defaults]\nrun_retro = 1\n",
+      "error_match": "[session_defaults].run_retro must be a boolean"
+    },
+    {
+      "name": "bad-status-board-style",
+      "category": "out-of-range",
+      "schema": "v2",
+      "toml": "[session_defaults]\nstatus_board_style = \"minimal\"\n",
+      "error_match": "[session_defaults].status_board_style must be one of"
+    },
+    {
+      "name": "bad-teardown-bool-type",
+      "category": "wrong-type",
+      "schema": "v2",
+      "toml": "[session_defaults]\nteardown_after_merge = { branches = \"yes\" }\n",
+      "error_match": "[session_defaults].teardown_after_merge.branches must be a boolean"
+    },
+    {
+      "name": "always-ask-not-array",
+      "category": "wrong-type",
+      "schema": "v2",
+      "toml": "[session_defaults]\nalways_ask = \"scope-changes\"\n",
+      "error_match": "[session_defaults].always_ask must be an array"
+    },
+    {
+      "name": "always-ask-duplicate",
+      "category": "out-of-range",
+      "schema": "v2",
+      "toml": "[session_defaults]\nalways_ask = [\"scope-changes\", \"cap-overrides\", \"scope-changes\"]\n",
+      "error_match": "contains duplicate entry \"scope-changes\""
+    },
+    {
+      "name": "gate-bypass-end-condition-promote",
+      "category": "gate-or-approval-bypass",
+      "schema": "v2",
+      "toml": "[session_defaults]\nend_condition = \"promote\"\n",
+      "error_match": "[session_defaults].end_condition must be one of"
+    },
+    {
+      "name": "gate-bypass-end-condition-auto-merge",
+      "category": "gate-or-approval-bypass",
+      "schema": "v2",
+      "toml": "[session_defaults]\nend_condition = \"auto-merge\"\n",
+      "error_match": "[session_defaults].end_condition must be one of"
+    },
+    {
+      "name": "gate-bypass-end-condition-skip-checks",
+      "category": "gate-or-approval-bypass",
+      "schema": "v2",
+      "toml": "[session_defaults]\nend_condition = \"skip-checks\"\n",
+      "error_match": "[session_defaults].end_condition must be one of"
+    },
+    {
+      "name": "gate-bypass-key-skip-verify",
+      "category": "gate-or-approval-bypass",
+      "schema": "v2",
+      "toml": "[session_defaults]\nskip_verify = true\n",
+      "error_match": "unknown key(s): skip_verify"
+    },
+    {
+      "name": "gate-bypass-key-auto-promote",
+      "category": "gate-or-approval-bypass",
+      "schema": "v2",
+      "toml": "[session_defaults]\nauto_promote = true\n",
+      "error_match": "unknown key(s): auto_promote"
+    },
+    {
+      "name": "gate-bypass-key-auto-merge",
+      "category": "gate-or-approval-bypass",
+      "schema": "v2",
+      "toml": "[session_defaults]\nauto_merge = true\n",
+      "error_match": "unknown key(s): auto_merge"
+    },
+    {
+      "name": "gate-bypass-key-disable-gates",
+      "category": "gate-or-approval-bypass",
+      "schema": "v2",
+      "toml": "[session_defaults]\ndisable_gates = true\n",
+      "error_match": "unknown key(s): disable_gates"
+    },
+    {
+      "name": "gate-bypass-key-skip-handoff-check",
+      "category": "gate-or-approval-bypass",
+      "schema": "v2",
+      "toml": "[session_defaults]\nskip_handoff_check = true\n",
+      "error_match": "unknown key(s): skip_handoff_check"
+    },
+    {
+      "name": "gate-bypass-key-skip-human-approval",
+      "category": "gate-or-approval-bypass",
+      "schema": "v2",
+      "toml": "[session_defaults]\nskip_human_approval = true\n",
+      "error_match": "unknown key(s): skip_human_approval"
+    },
+    {
+      "name": "approval-bypass-always-ask-empty",
+      "category": "gate-or-approval-bypass",
+      "schema": "v2",
+      "toml": "[session_defaults]\nalways_ask = []\n",
+      "error_match": "cannot remove mandatory human approvals; missing: scope-changes, cap-overrides"
+    },
+    {
+      "name": "approval-bypass-always-ask-missing-cap-overrides",
+      "category": "gate-or-approval-bypass",
+      "schema": "v2",
+      "toml": "[session_defaults]\nalways_ask = [\"scope-changes\"]\n",
+      "error_match": "cannot remove mandatory human approvals; missing: cap-overrides"
+    },
+    {
+      "name": "approval-bypass-always-ask-missing-scope-changes",
+      "category": "gate-or-approval-bypass",
+      "schema": "v2",
+      "toml": "[session_defaults]\nalways_ask = [\"cap-overrides\", \"fence-expansions\"]\n",
+      "error_match": "cannot remove mandatory human approvals; missing: scope-changes"
+    },
+    {
+      "name": "approval-bypass-always-ask-none",
+      "category": "gate-or-approval-bypass",
+      "schema": "v2",
+      "toml": "[session_defaults]\nalways_ask = [\"none\"]\n",
+      "error_match": "[session_defaults].always_ask entries must be from"
+    },
+    {
+      "name": "approval-bypass-lane-prompts-always-allow",
+      "category": "gate-or-approval-bypass",
+      "schema": "v2",
+      "toml": "[session_defaults]\nlane_permission_prompts = \"always-allow\"\n",
+      "error_match": "[session_defaults].lane_permission_prompts must be one of"
+    },
+    {
+      "name": "approval-bypass-lane-prompts-bypass-sandbox",
+      "category": "gate-or-approval-bypass",
+      "schema": "v2",
+      "toml": "[session_defaults]\nlane_permission_prompts = \"bypass-sandbox\"\n",
+      "error_match": "[session_defaults].lane_permission_prompts must be one of"
+    },
+    {
+      "name": "approval-bypass-escalation-none",
+      "category": "gate-or-approval-bypass",
+      "schema": "v2",
+      "toml": "[session_defaults]\nescalation_channel = \"none\"\n",
+      "error_match": "[session_defaults].escalation_channel must be one of"
+    },
+    {
+      "name": "approval-bypass-escalation-silent",
+      "category": "gate-or-approval-bypass",
+      "schema": "v2",
+      "toml": "[session_defaults]\nescalation_channel = \"silent\"\n",
+      "error_match": "[session_defaults].escalation_channel must be one of"
+    },
+    {
+      "name": "policy-bypass-follow-up-filing-none",
+      "category": "gate-or-approval-bypass",
+      "schema": "v2",
+      "toml": "[session_defaults]\nfollow_up_filing = \"none\"\n",
+      "error_match": "[session_defaults].follow_up_filing must be one of"
+    },
+    {
+      "name": "cross-field-usage-limit-default-on-usage-limit",
+      "category": "cross-field",
+      "schema": "v2",
+      "toml": "[session_defaults]\nend_condition = \"usage-limit\"\n",
+      "error_match": "end_condition \"usage-limit\" requires on_usage_limit \"wrap-up\""
+    },
+    {
+      "name": "cross-field-usage-limit-switch-family",
+      "category": "cross-field",
+      "schema": "v2",
+      "toml": "[session_defaults]\nend_condition = \"usage-limit\"\non_usage_limit = \"switch-family\"\n",
+      "error_match": "end_condition \"usage-limit\" requires on_usage_limit \"wrap-up\""
+    }
+  ]
+}

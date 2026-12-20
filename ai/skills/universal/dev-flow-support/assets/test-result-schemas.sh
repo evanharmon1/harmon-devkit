@@ -469,6 +469,9 @@ for dir in "$fixtures_dir"/*/; do
     # Reviewer policy inputs are exercised by test-devflow-finders.sh,
     # not result-envelope documents.
     [ "$base" = "devflow-finders" ] && continue
+    # Session-defaults policy fixtures are exercised by scripts/test-devflow-conformance.sh,
+    # not result-envelope documents (harmon-devkit#2511).
+    [ "$base" = "devflow-session-defaults" ] && continue
     # brief.envelope is the rendered-Markdown corpus exercised above.
     [ "$base" = "brief.envelope" ] && continue
     kind="$(kind_for_dir "$base")"
