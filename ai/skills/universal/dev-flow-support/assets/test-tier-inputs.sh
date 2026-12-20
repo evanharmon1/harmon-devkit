@@ -1067,6 +1067,13 @@ for (const [name, order] of [
       err.message.includes("[micro, economy, standard, frontier, apex]"));
   });
 }
+check("a schema v3 [orchestration].tier in the other spelling resolves as the declared rung", () => {
+  const v3 = parseToml(readFileSync(basePath.replace(/policy\.toml$/, "v3/base.toml"), "utf8"));
+  v3.orchestration.tier = v3.tier_order[0] === "micro" ? "local" : "micro";
+  const r = reader.resolveV3(v3);
+  assert.equal(r.orchestration.tier.value, v3.tier_order[0]);
+  assert.ok(r.warnings.some((w) => w.code === "tier-alias" && w.subject === "[orchestration].tier"));
+});
 for (const [label, doc] of [["micro", micro], ["local", legacy]]) {
   const bottom = doc.tier_order[0];
   const alias = other(doc);
