@@ -1161,9 +1161,9 @@ exec '${realGit}' "$@"
     assert.equal(rpDoc.proven_findings[0].verified_fingerprint, `repeat-of:${rOk.rf1.id}`);
     assert.deepEqual(rpDoc.projection.exit, rRaw);
     assert.equal(hash(rOk.rDir), afterReplayDir, 'repeat prover must not modify retained files');
-    validateRep({ runDir: rOk.rDir, runPath: join(rOk.rDir, 'run.json'), laneRoot: rOk.rr, stage: 'review', round: 2, head: rOk.rh2, receiptedPasses: [`review-r2-${rOk.rFinder}.json`], adjudication: read(join(rOk.rDir, 'adjudications/review-r2.json')), projection: rpDoc.projection });
-    assert.throws(() => validateRep({ runDir: rOk.rDir, runPath: join(rOk.rDir, 'run.json'), laneRoot: rOk.rr, stage: 'review', round: 2, head: rOk.rh2, receiptedPasses: [`review-r2-${rOk.rFinder}.json`], adjudication: read(join(rOk.rDir, 'adjudications/review-r2.json')), projection: { ...rpDoc.projection, legacy_origin_proofs: [{ ...rpDoc.proven_findings[0], target_line: 1 }] } }), /does not match freshly recomputed/);
-    assert.throws(() => validatePublicationProvenance({ runDir: rOk.rDir, runPath: join(rOk.rDir, 'run.json'), laneRoot: rOk.rr, stage: 'review', round: 2, head: rOk.rh2, receiptedPasses: [`review-r2-${rOk.rFinder}.json`], adjudication: read(join(rOk.rDir, 'adjudications/review-r2.json')), projection: { ...rpDoc.projection, legacy_origin_proofs: undefined } }), /unverified fingerprint/);
+    await validateRep({ runDir: rOk.rDir, runPath: join(rOk.rDir, 'run.json'), laneRoot: rOk.rr, stage: 'review', round: 2, head: rOk.rh2, receiptedPasses: [`review-r2-${rOk.rFinder}.json`], adjudication: read(join(rOk.rDir, 'adjudications/review-r2.json')), projection: rpDoc.projection });
+    await assert.rejects(() => validateRep({ runDir: rOk.rDir, runPath: join(rOk.rDir, 'run.json'), laneRoot: rOk.rr, stage: 'review', round: 2, head: rOk.rh2, receiptedPasses: [`review-r2-${rOk.rFinder}.json`], adjudication: read(join(rOk.rDir, 'adjudications/review-r2.json')), projection: { ...rpDoc.projection, legacy_origin_proofs: [{ ...rpDoc.proven_findings[0], target_line: 1 }] } }), /does not match freshly recomputed/);
+    await assert.rejects(() => validatePublicationProvenance({ runDir: rOk.rDir, runPath: join(rOk.rDir, 'run.json'), laneRoot: rOk.rr, stage: 'review', round: 2, head: rOk.rh2, receiptedPasses: [`review-r2-${rOk.rFinder}.json`], adjudication: read(join(rOk.rDir, 'adjudications/review-r2.json')), projection: { ...rpDoc.projection, legacy_origin_proofs: undefined } }), /unverified fingerprint/);
 
     // Case 4b: modified anchor on deferred target -> corrected to "new" with reason recorded.
     const rCorr = setupRepeat('corr', { editAnchor: true });
@@ -1173,7 +1173,7 @@ exec '${realGit}' "$@"
     assert.equal(rcDoc.proven_findings[0].fingerprint_status, 'corrected');
     assert.equal(rcDoc.proven_findings[0].verified_fingerprint, 'new');
     assert.ok(rcDoc.proven_findings[0].correction_reason.length > 0);
-    validateRep({ runDir: rCorr.rDir, runPath: join(rCorr.rDir, 'run.json'), laneRoot: rCorr.rr, stage: 'review', round: 2, head: rCorr.rh2, receiptedPasses: [`review-r2-${rCorr.rFinder}.json`], adjudication: read(join(rCorr.rDir, 'adjudications/review-r2.json')), projection: rcDoc.projection });
+    await validateRep({ runDir: rCorr.rDir, runPath: join(rCorr.rDir, 'run.json'), laneRoot: rCorr.rr, stage: 'review', round: 2, head: rCorr.rh2, receiptedPasses: [`review-r2-${rCorr.rFinder}.json`], adjudication: read(join(rCorr.rDir, 'adjudications/review-r2.json')), projection: rcDoc.projection });
 
     // Case 4c: fixed target and missing target stay refused with /unverified fingerprint/.
     for (const [label, opts] of [['fixed', { disp: 'fix' }], ['missing', { targetIdOverride: 'review-r1-missing-9' }]]) {
@@ -1336,7 +1336,7 @@ exec '${realGit}' "$@"
     assert.equal(comboDoc.proven_findings.filter((p) => p.kind === undefined).length, 4);
     assert.ok(comboDoc.projection.findingAttributions.every((a) => a.provenance_status === 'verified' && a.fingerprint_status === 'verified'));
     assert.equal(hash(comboOk.cDir), comboBefore, 'multi-finding prover must not modify retained files');
-    validateCombo({ runDir: comboOk.cDir, runPath: join(comboOk.cDir, 'run.json'), laneRoot: comboOk.cr, stage: 'challenge', round: 2, head: comboOk.ch2, receiptedPasses: [`challenge-r2-${comboOk.cFinder}.json`], adjudication: read(join(comboOk.cDir, 'adjudications/challenge-r2.json')), projection: comboDoc.projection });
+    await validateCombo({ runDir: comboOk.cDir, runPath: join(comboOk.cDir, 'run.json'), laneRoot: comboOk.cr, stage: 'challenge', round: 2, head: comboOk.ch2, receiptedPasses: [`challenge-r2-${comboOk.cFinder}.json`], adjudication: read(join(comboOk.cDir, 'adjudications/challenge-r2.json')), projection: comboDoc.projection });
 
     // Partial failure names the specific unprovable finding (narrow context-window invariant unchanged).
     const comboBad = setupCombo('partial-fail', { modFourthNeighbor: true });
@@ -1348,7 +1348,8 @@ exec '${realGit}' "$@"
     // Case 4g: --trusted-engine delegates to the trusted default-branch/conductor
     // dev-flow-exit.mjs copy, so comboBad publishes even though the narrow
     // context-window proof refuses finding 4 (before=0), while forged proofs and
-    // self-execution from the lane checkout are refused.
+    // self-execution from a lane worktree (even without --trusted-engine) are
+    // refused BEFORE importing dev-flow-exit.mjs.
     const comboBadSnap = hash(comboBad.cDir);
     const trustedRes = spawnSync(process.execPath, [prover, '--repo-root', comboBad.cr, '--run', join(comboBad.cDir, 'run.json'), '--stage', 'challenge', '--round', '2', '--head', comboBad.ch2, '--trusted-engine'], { cwd: comboBad.cr, env, encoding: 'utf8' });
     assert.equal(trustedRes.status, 0, trustedRes.stderr);
@@ -1358,19 +1359,28 @@ exec '${realGit}' "$@"
     assert.ok(trustedDoc.proven_findings.every((p) => p.kind === 'legacy-trusted-exit-engine-proof' && /^sha256:[0-9a-f]{64}$/.test(p.trusted_engine_sha256)));
     assert.ok(trustedDoc.projection.findingAttributions.every((a) => a.provenance_status === 'verified' && a.fingerprint_status === 'verified'));
     assert.equal(hash(comboBad.cDir), comboBadSnap, 'trusted-engine recovery must remain strictly read-only');
-    validateCombo({ runDir: comboBad.cDir, runPath: join(comboBad.cDir, 'run.json'), laneRoot: comboBad.cr, stage: 'challenge', round: 2, head: comboBad.ch2, receiptedPasses: [`challenge-r2-${comboBad.cFinder}.json`], adjudication: read(join(comboBad.cDir, 'adjudications/challenge-r2.json')), projection: trustedDoc.projection });
-    assert.throws(() => validateCombo({ runDir: comboBad.cDir, runPath: join(comboBad.cDir, 'run.json'), laneRoot: comboBad.cr, stage: 'challenge', round: 2, head: comboBad.ch2, receiptedPasses: [`challenge-r2-${comboBad.cFinder}.json`], adjudication: read(join(comboBad.cDir, 'adjudications/challenge-r2.json')), projection: { ...trustedDoc.projection, legacy_origin_proofs: [{ ...trustedDoc.proven_findings[0], trusted_engine_sha256: `sha256:${'0'.repeat(64)}` }, ...trustedDoc.proven_findings.slice(1)] } }), /does not match freshly recomputed/);
-    // Self-execution guard: running --trusted-engine from the lane checkout itself is refused.
-    const selfSkills = join(comboBad.cr, 'ai/skills/universal');
-    cpSync(join(copied, 'review'), join(selfSkills, 'review'), { recursive: true });
-    cpSync(join(copied, 'dev-flow-support'), join(selfSkills, 'dev-flow-support'), { recursive: true });
-    const selfProver = join(selfSkills, 'review/assets/prove-retained-origin.mjs');
-    const selfRes = spawnSync(process.execPath, [selfProver, '--repo-root', comboBad.cr, '--run', join(comboBad.cDir, 'run.json'), '--stage', 'challenge', '--round', '2', '--head', comboBad.ch2, '--trusted-engine'], { cwd: comboBad.cr, env, encoding: 'utf8' });
-    assert.equal(selfRes.status, 2);
-    assert.match(selfRes.stderr, /must not be executed from the lane checkout/);
+    await validateCombo({ runDir: comboBad.cDir, runPath: join(comboBad.cDir, 'run.json'), laneRoot: comboBad.cr, stage: 'challenge', round: 2, head: comboBad.ch2, receiptedPasses: [`challenge-r2-${comboBad.cFinder}.json`], adjudication: read(join(comboBad.cDir, 'adjudications/challenge-r2.json')), projection: trustedDoc.projection });
+    await assert.rejects(() => validateCombo({ runDir: comboBad.cDir, runPath: join(comboBad.cDir, 'run.json'), laneRoot: comboBad.cr, stage: 'challenge', round: 2, head: comboBad.ch2, receiptedPasses: [`challenge-r2-${comboBad.cFinder}.json`], adjudication: read(join(comboBad.cDir, 'adjudications/challenge-r2.json')), projection: { ...trustedDoc.projection, legacy_origin_proofs: [{ ...trustedDoc.proven_findings[0], trusted_engine_sha256: `sha256:${'0'.repeat(64)}` }, ...trustedDoc.proven_findings.slice(1)] } }), /does not match freshly recomputed/);
+    // Self-execution guard (before lazy engine import): launch from both the lane checkout
+    // and a linked worktree with a top-level import sentinel in dev-flow-exit.mjs.
+    const selfWt = join(tmp, 'combo-self-wt');
+    sh('git', ['worktree', 'add', '-q', '-b', 'wt-sentinel', selfWt, 'HEAD'], comboBad.cr);
+    const sentinel = join(tmp, 'engine-imported.sentinel');
+    for (const targetRoot of [comboBad.cr, selfWt]) {
+      const selfSkills = join(targetRoot, 'ai/skills/universal');
+      cpSync(join(copied, 'review'), join(selfSkills, 'review'), { recursive: true });
+      cpSync(join(copied, 'dev-flow-support'), join(selfSkills, 'dev-flow-support'), { recursive: true });
+      writeFileSync(join(selfSkills, 'dev-flow-support/assets/dev-flow-exit.mjs'), `import { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(sentinel)}, 'imported');\nexport const verifyFingerprint = () => {};\nexport const createGitProvenanceContext = () => {};\n`);
+      const selfProver = join(selfSkills, 'review/assets/prove-retained-origin.mjs');
+      const selfRes = spawnSync(process.execPath, [selfProver, '--repo-root', comboBad.cr, '--run', join(comboBad.cDir, 'run.json'), '--stage', 'challenge', '--round', '2', '--head', comboBad.ch2], { cwd: targetRoot, env, encoding: 'utf8' });
+      assert.equal(selfRes.status, 2, selfRes.stderr);
+      assert.match(selfRes.stderr, /must not be executed from (the lane checkout|a linked lane worktree)/);
+      assert.equal(existsSync(sentinel), false, 'dev-flow-exit.mjs must NOT be imported when launched from a lane checkout/worktree');
+    }
 
-    // Case 4e: advanced-lane recovery — lane moved through challenge r3 and review r2,
+    // Case 4e: advanced-lane recovery — lane moved through challenge r3 and review r1,
     // verdict.json belongs to review, branch tip moved past challenge r2 and heads.json.
+    // Recovery projection must omit `exit` and refuse any projection carrying `exit`.
     const comboAdv = setupCombo('advanced', { advanceLane: true });
     assert.equal(read(join(comboAdv.cDir, 'verdict.json')).stage, 'review');
     const advSnap = hash(comboAdv.cDir);
@@ -1381,11 +1391,11 @@ exec '${realGit}' "$@"
     assert.equal(advDoc.kind, 'legacy-retained-round-proof');
     assert.equal(advDoc.governing_verdict_sha256, null);
     assert.equal(advDoc.proven_findings.length, 5);
-    assert.equal(advDoc.projection.exit.recovered_from, 'verification.challenge.json');
-    assert.equal(advDoc.projection.exit.governing_verdict_stage, 'review');
+    assert.equal(Object.hasOwn(advDoc.projection, 'exit'), false, 'recovery projection must omit exit');
     assert.deepEqual(readFileSync(join(comboAdv.cDir, 'verdict.json')), advVerdictBytes);
     assert.equal(hash(comboAdv.cDir), advSnap, 'advanced-lane recovery must remain strictly read-only');
-    validateCombo({ runDir: comboAdv.cDir, runPath: join(comboAdv.cDir, 'run.json'), laneRoot: comboAdv.cr, stage: 'challenge', round: 2, head: comboAdv.ch2, receiptedPasses: [`challenge-r2-${comboAdv.cFinder}.json`], adjudication: read(join(comboAdv.cDir, 'adjudications/challenge-r2.json')), projection: advDoc.projection });
+    await validateCombo({ runDir: comboAdv.cDir, runPath: join(comboAdv.cDir, 'run.json'), laneRoot: comboAdv.cr, stage: 'challenge', round: 2, head: comboAdv.ch2, receiptedPasses: [`challenge-r2-${comboAdv.cFinder}.json`], adjudication: read(join(comboAdv.cDir, 'adjudications/challenge-r2.json')), projection: advDoc.projection });
+    await assert.rejects(() => validateCombo({ runDir: comboAdv.cDir, runPath: join(comboAdv.cDir, 'run.json'), laneRoot: comboAdv.cr, stage: 'challenge', round: 2, head: comboAdv.ch2, receiptedPasses: [`challenge-r2-${comboAdv.cFinder}.json`], adjudication: read(join(comboAdv.cDir, 'adjudications/challenge-r2.json')), projection: { ...advDoc.projection, exit: { stage: 'challenge', outcome: 'continue' } } }), /must not carry an exit decision/);
 
     // Case 4f: stale prior-round adjudication copy (matching run/stage/round/head)
     // and mismatched verification.<stage>.json disposition are refused.

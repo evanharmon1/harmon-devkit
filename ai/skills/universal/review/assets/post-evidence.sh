@@ -126,7 +126,7 @@ try {
   // Caller contract; the harvester authenticates the whole body and reads
   // retained local evidence rather than parsing this current-grammar fence.
   if (!Array.isArray(projection.passes) || !projection.passes.every((pass) => Array.isArray(pass?.payload?.findings))) fail('projection requires passes with payload.findings arrays');
-  validatePublicationProvenance({
+  await validatePublicationProvenance({
     runDir: dirname(runPath),
     runPath,
     laneRoot: destination.laneRoot,

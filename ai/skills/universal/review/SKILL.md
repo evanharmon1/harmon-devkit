@@ -625,19 +625,23 @@ manual attestation:
    missing merge-base verifiers fail closed). The prover supports these proof
    variants — alone or mixed in the same round:
 
+   The prover enforces a single location invariant before importing any exit
+   engine module: it refuses to run at all unless its own location is the
+   trusted default-branch tool tree (never inside a lane worktree, linked
+   worktree, or the run branch checkout).
+
    - **Trusted exit-engine re-derivation (`--trusted-engine`,
      `legacy-trusted-exit-engine-proof`):** re-derives round verification in
      `--verification-only` mode using the **trusted default-branch / conductor
      copy** of `dev-flow-exit.mjs` sibling to this script — never the lane
      branch's copy and never a path named by the run record (because a branch
-     must not judge its own evidence; executing from the lane's own checkout
-     fails closed). It reads `.devflow.toml` from the immutable merge base and
-     runs over the retained receipts, bound adjudications, and immutable Git
-     history. Every finding this trusted engine verifies or corrects is
-     publishable with the exact attribution it returns (recording
-     `trusted_engine_sha256` and any `correction_reason`). Any finding the
-     trusted engine leaves `unverified` falls back to the narrow context-window
-     or repeat-of proof below, with its invariants unchanged.
+     must not judge its own evidence). It reads `.devflow.toml` from the
+     immutable merge base and runs over the retained receipts, bound
+     adjudications, and immutable Git history. Every finding this trusted engine
+     verifies or corrects is publishable with the exact attribution it returns
+     (recording `trusted_engine_sha256` and any `correction_reason`). Any
+     finding the trusted engine leaves `unverified` falls back to the narrow
+     context-window or repeat-of proof below, with its invariants unchanged.
    - **Shifted-line origin proof (`legacy-retained-origin-proof`):** fallback
      for a retained, originally asserted same-path `original` finding reported
      as `provenance_status: "unverified"` solely due to earlier-round line
@@ -683,30 +687,33 @@ manual attestation:
    round, and forged or missing proofs.
 3. **Bind the proven projection for publication.** Place stdout's `projection`
    object as the ONE fenced JSON block in `<scratch>/round.md`
-   (preserving `exit` intact — the raw governing `verdict.json` on the active
-   stage, or the compact `verification.<stage>.json` recovery projection when
-   the lane has advanced — the retained adjudication, the verified `passes`,
-   `findingAttributions`, and `legacy_origin_proofs`), publishing every emitted
-   `fingerprint` and `fingerprint_status` unchanged (whether `verified` as
-   `repeat-of:<id>` or `corrected` to `new`, never restoring superseded producer
-   assertions). Append the `round-table`, and publish through
-   `assets/post-evidence.sh`. When mandatory public sanitization requires
-   redacting sensitive narrative text before publication, pass
-   `--redact-narrative` to emit the deterministic redacted projection
+   (the retained adjudication, the verified `passes`, `findingAttributions`, and
+   `legacy_origin_proofs`, publishing every emitted `fingerprint` and
+   `fingerprint_status` unchanged — whether `verified` as `repeat-of:<id>` or
+   `corrected` to `new`, never restoring superseded producer assertions). For
+   the active non-advanced round, `exit` preserves the raw governing
+   `verdict.json` intact; for a **recovered** round (after later rounds or
+   stages advance, or when `verdict.json` does not govern this stage),
+   `projection` omits `exit` altogether and makes no claim about a historical
+   exit decision — `assets/post-evidence.sh` accepts a recovery projection
+   without `exit` and refuses one that carries it. Append the `round-table`,
+   and publish through `assets/post-evidence.sh`. When mandatory public
+   sanitization requires redacting sensitive narrative text before publication,
+   pass `--redact-narrative` to emit the deterministic redacted projection
    (`narrative_redaction: "narrative-placeholders"`), which replaces only
    narrative text (`findings[].evidence`, `attack_scenarios[].description`, and
    adjudication `reason`, `evidence`, and non-null `override.reason`) with
-   `[REDACTED]` while keeping every machine binding, ID, verdict, proof, and
-   unredacted field exact and leaving retained files untouched. Before any
-   reservation or POST, `assets/post-evidence.sh` independently recomputes the
-   mechanical Git proof and requires exact canonical agreement with
-   `legacy_origin_proofs`, `findingAttributions`, `passes`, `adjudication`, and
+   `[REDACTED]` while keeping every machine binding, ID, proof, and unredacted
+   field exact and leaving retained files untouched. Before any reservation or
+   POST, `assets/post-evidence.sh` independently recomputes the mechanical Git
+   proof and requires exact canonical agreement with `legacy_origin_proofs`,
+   `findingAttributions`, `passes`, `adjudication`, and (on active rounds only)
    `exit` (matching either the raw retained projection or the exact
    deterministic narrative-redacted projection when
    `narrative_redaction: "narrative-placeholders"` is declared), then runs
    Gitleaks on the complete comment body; caller-supplied proofs, forged
-   attributions, altered exit decisions, arbitrary edits, and unproven findings
-   are refused with zero side effects.
+   attributions, altered or recovery-attached exit decisions, arbitrary edits,
+   and unproven findings are refused with zero side effects.
 
 Scan and redact the complete verification-bound projection first. If the comment
 would exceed the 60,000-byte single-comment budget, split the sanitized projection

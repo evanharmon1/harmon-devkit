@@ -16,12 +16,8 @@ const ASSET_DIR = dirname(realpathSync(fileURLToPath(import.meta.url)))
 const SUPPORT_DIR = realpathSync(join(ASSET_DIR, '../../dev-flow-support/assets'))
 const TRUSTED_EXIT_ENGINE_PATH = join(SUPPORT_DIR, 'dev-flow-exit.mjs')
 const VALIDATOR_PATH = join(SUPPORT_DIR, 'validate-result-schemas.mjs')
-const { validateFile, canonicalJson, readJson, branchHead } = await import(
-  pathToFileURL(join(SUPPORT_DIR, 'run-record.mjs')).href
-)
-const { verifyFingerprint, createGitProvenanceContext } = await import(
-  pathToFileURL(TRUSTED_EXIT_ENGINE_PATH).href
-)
+let runRecordHelpers = null
+let engineHelpers = null
 
 export const TARGET_BLOCK_LINES = 9
 export const MIN_BLOCK_LINES = 5
@@ -389,7 +385,55 @@ export function redactAdjudicationNarrative(adjudication) {
   }
 }
 
-function loadVerifiedRepeatContext({ repoRoot, runDir, run, stage, round, roundHeads, byRound, verification }) {
+function assertTrustedToolLocation(repoRoot, runPath = null) {
+  if (typeof repoRoot !== 'string' || !repoRoot || !existsSync(repoRoot)) {
+    fail('repoRoot must be an existing directory')
+  }
+  const laneTop = realpathSync(gitText(repoRoot, ['rev-parse', '--show-toplevel']).trim())
+  const toolTopRes = gitRaw(SUPPORT_DIR, ['rev-parse', '--show-toplevel'], { allow: [0, 128] })
+  const toolTop = toolTopRes.status === 0 ? realpathSync(toolTopRes.stdout.trim()) : null
+  const engineReal = existsSync(TRUSTED_EXIT_ENGINE_PATH) ? realpathSync(TRUSTED_EXIT_ENGINE_PATH) : TRUSTED_EXIT_ENGINE_PATH
+  if ((toolTop !== null && toolTop === laneTop) || (toolTop === null && engineReal.startsWith(`${laneTop}/`))) {
+    fail('prover must not be executed from the lane checkout (a branch must not judge its own evidence)')
+  }
+  if (toolTop !== null) {
+    const gitDir = realpathSync(gitText(toolTop, ['rev-parse', '--path-format=absolute', '--git-dir']).trim())
+    const gitCommonDir = realpathSync(gitText(toolTop, ['rev-parse', '--path-format=absolute', '--git-common-dir']).trim())
+    if (gitDir !== gitCommonDir) {
+      fail('prover must not be executed from a linked lane worktree (use the trusted default-branch tool tree)')
+    }
+    if (runPath && existsSync(runPath)) {
+      const branchMetaPath = join(dirname(realpathSync(runPath)), 'branch.json')
+      if (existsSync(branchMetaPath)) {
+        const branchMeta = JSON.parse(readFileSync(branchMetaPath, 'utf8'))
+        const toolBranchRes = gitRaw(toolTop, ['symbolic-ref', '--short', 'HEAD'], { allow: [0, 128] })
+        const toolBranch = toolBranchRes.status === 0 ? toolBranchRes.stdout.trim() : null
+        if (toolBranch && typeof branchMeta?.branch === 'string' && toolBranch === branchMeta.branch) {
+          fail(`prover must not be executed from the run branch checkout ${JSON.stringify(toolBranch)}`)
+        }
+      }
+    }
+  }
+  return toolTop
+}
+
+async function loadRunRecordHelpers(repoRoot, runPath) {
+  assertTrustedToolLocation(repoRoot, runPath)
+  if (!runRecordHelpers) {
+    runRecordHelpers = await import(pathToFileURL(join(SUPPORT_DIR, 'run-record.mjs')).href)
+  }
+  return runRecordHelpers
+}
+
+async function loadEngineHelpers(repoRoot, runPath) {
+  assertTrustedToolLocation(repoRoot, runPath)
+  if (!engineHelpers) {
+    engineHelpers = await import(pathToFileURL(TRUSTED_EXIT_ENGINE_PATH).href)
+  }
+  return engineHelpers
+}
+
+function loadVerifiedRepeatContext({ repoRoot, runDir, run, stage, round, roundHeads, byRound, verification, createGitProvenanceContext, canonicalJson }) {
   const allByStageId = new Map()
   const adjMetaByRound = new Map()
   const roundsForContext = []
@@ -459,7 +503,7 @@ function loadVerifiedRepeatContext({ repoRoot, runDir, run, stage, round, roundH
   return { allByStageId, adjMetaByRound, gitCtx }
 }
 
-function proveRepeatClaim({ round, head, finding, vEntry, repeatCtx, actualPrior, legacyVerifier }) {
+function proveRepeatClaim({ round, head, finding, vEntry, repeatCtx, actualPrior, legacyVerifier, verifyFingerprint }) {
   const repeatMatch = /^repeat-of:(.+)$/.exec(finding.fingerprint)
   if (!repeatMatch || vEntry.verified_fingerprint !== finding.fingerprint) {
     fail(`finding ${finding.id} has unverified fingerprint; only retained repeat-of claims can be recovered`)
@@ -603,14 +647,7 @@ function proveShiftedOrigin({ repoRoot, stage, round, head, finding, vEntry, res
   }
 }
 
-function runTrustedExitVerification({ repoRoot, runDir, stage, head, recordedBase, historyPath, headsPath }) {
-  const laneTop = realpathSync(gitText(repoRoot, ['rev-parse', '--show-toplevel']).trim())
-  const toolTopRes = gitRaw(SUPPORT_DIR, ['rev-parse', '--show-toplevel'], { allow: [0, 128] })
-  const toolTop = toolTopRes.status === 0 ? realpathSync(toolTopRes.stdout.trim()) : null
-  const engineReal = realpathSync(TRUSTED_EXIT_ENGINE_PATH)
-  if ((toolTop !== null && toolTop === laneTop) || (toolTop === null && engineReal.startsWith(`${laneTop}/`))) {
-    fail('trusted exit engine must not be executed from the lane checkout (a branch must not judge its own evidence)')
-  }
+function runTrustedExitVerification({ repoRoot, runDir, stage, head, recordedBase, historyPath, headsPath, toolTop, readJson }) {
   const runPolicy = readJson(join(runDir, 'policy.json'), 'policy.json')
   const rigor = runPolicy?.rigor?.level
   if (typeof rigor !== 'string' || !rigor) {
@@ -671,7 +708,7 @@ function runTrustedExitVerification({ repoRoot, runDir, stage, head, recordedBas
   }
 }
 
-export function proveRetainedOrigin({ repoRoot: repoRootArg, runPath: runPathArg, stage, round, head, findingId = null, redactNarrative = false, useTrustedEngine = false }) {
+export async function proveRetainedOrigin({ repoRoot: repoRootArg, runPath: runPathArg, stage, round, head, findingId = null, redactNarrative = false, useTrustedEngine = false }) {
   if (!CONFIDENCE_STAGES.has(stage)) fail(`stage must be challenge or review, got ${JSON.stringify(stage)}`)
   if (!Number.isSafeInteger(round) || round < 2 || round > MAX_ROUNDS) fail(`round must be an integer in 2..${MAX_ROUNDS}`)
   if (typeof head !== 'string' || !SHA40.test(head)) fail('head must be a 40-char commit SHA')
@@ -679,6 +716,8 @@ export function proveRetainedOrigin({ repoRoot: repoRootArg, runPath: runPathArg
   if (typeof redactNarrative !== 'boolean') fail('redactNarrative must be a boolean')
   if (typeof useTrustedEngine !== 'boolean') fail('useTrustedEngine must be a boolean')
 
+  const toolTop = assertTrustedToolLocation(repoRootArg, runPathArg)
+  const { validateFile, canonicalJson, readJson, branchHead } = await loadRunRecordHelpers(repoRootArg, runPathArg)
   const runPath = realpathSync(runPathArg)
   const runDir = dirname(runPath)
   validateFile('run', runPath, 'run record')
@@ -838,11 +877,12 @@ export function proveRetainedOrigin({ repoRoot: repoRootArg, runPath: runPathArg
     fail(`no unverified findings in ${stage}-r${round}`)
   }
 
+  const helpers = needsRepeatContext ? await loadEngineHelpers(repoRoot, runPath) : null
   const repeatCtx = needsRepeatContext
-    ? loadVerifiedRepeatContext({ repoRoot, runDir, run, stage, round, roundHeads, byRound, verification })
+    ? loadVerifiedRepeatContext({ repoRoot, runDir, run, stage, round, roundHeads, byRound, verification, createGitProvenanceContext: helpers.createGitProvenanceContext, canonicalJson })
     : null
   const trustedResult = useTrustedEngine
-    ? runTrustedExitVerification({ repoRoot, runDir, stage, head, recordedBase, historyPath, headsPath })
+    ? runTrustedExitVerification({ repoRoot, runDir, stage, head, recordedBase, historyPath, headsPath, toolTop, readJson })
     : null
   const blobCache = new Map()
   const provenFindings = []
@@ -871,7 +911,7 @@ export function proveRetainedOrigin({ repoRoot: repoRootArg, runPath: runPathArg
           fpCorrectionReason = trustedResult.corrByKey.get(`${f.id}:fingerprint`) ?? null
         }
       } else {
-        const res = proveRepeatClaim({ round, head, finding: f, vEntry: ve, repeatCtx, actualPrior, legacyVerifier })
+        const res = proveRepeatClaim({ round, head, finding: f, vEntry: ve, repeatCtx, actualPrior, legacyVerifier, verifyFingerprint: helpers.verifyFingerprint })
         repeatProof = res.proofEntry
         resolvedFp = res.fingerprint
         resolvedFpStatus = res.fingerprint_status
@@ -977,20 +1017,11 @@ export function proveRetainedOrigin({ repoRoot: repoRootArg, runPath: runPathArg
     return clone
   })
 
-  const exitProjection = useVerdict
-    ? rawVerdict
-    : {
-        stage: verification.stage,
-        rounds_counted: round,
-        outcome: verification.outcome,
-        reason: verification.reason,
-        action: verification.action,
-        corrections: verification.corrections ?? [],
-        diagnostics: verification.diagnostics ?? [],
-        verified_findings: roundFindings.map((f) => verificationById.get(f.id)),
-        recovered_from: `verification.${stage}.json`,
-        governing_verdict_stage: rawVerdict?.stage ?? null,
-      }
+  // A recovered round (advanced past this round or stage, or without a clean
+  // final verdict.json for this stage) publishes ONLY round-bound proven facts:
+  // receipts, adjudication, and verified/corrected finding attributions — never
+  // a later round's exit decision or a pre-adjudication action.
+  const includeExit = useVerdict && !isAdvancedLane
 
   return {
     schema: 1,
@@ -1004,7 +1035,7 @@ export function proveRetainedOrigin({ repoRoot: repoRootArg, runPath: runPathArg
     merge_base: legacyVerifier.mergeBase,
     merge_base_verifier_path: legacyVerifier.verifierPath,
     merge_base_verifier_sha256: legacyVerifier.verifierSha256,
-    governing_verdict_sha256: useVerdict ? sha256(readFileSync(verdictPath)) : null,
+    governing_verdict_sha256: includeExit ? sha256(readFileSync(verdictPath)) : null,
     governing_verification_sha256: sha256(readFileSync(verificationPath)),
     history_sha256: sha256(readFileSync(historyPath)),
     heads_sha256: sha256(readFileSync(headsPath)),
@@ -1016,7 +1047,7 @@ export function proveRetainedOrigin({ repoRoot: repoRootArg, runPath: runPathArg
       reviewed_head: head,
       passes: redactNarrative ? redactPassesNarrative(projectedPasses) : projectedPasses,
       adjudication: redactNarrative ? redactAdjudicationNarrative(adjudication) : adjudication,
-      exit: exitProjection,
+      ...(includeExit ? { exit: rawVerdict } : {}),
       findingAttributions,
       legacy_origin_proofs: provenFindings,
       ...(redactNarrative ? { narrative_redaction: NARRATIVE_REDACTION_MODE } : {}),
@@ -1024,7 +1055,7 @@ export function proveRetainedOrigin({ repoRoot: repoRootArg, runPath: runPathArg
   }
 }
 
-export function validatePublicationProvenance({ runDir, runPath, laneRoot, stage, round, head, receiptedPasses, adjudication, projection }) {
+export async function validatePublicationProvenance({ runDir, runPath, laneRoot, stage, round, head, receiptedPasses, adjudication, projection }) {
   if (!CONFIDENCE_STAGES.has(stage)) {
     if (projection.legacy_origin_proofs !== undefined) fail('legacy_origin_proofs is only permitted for challenge or review')
     if (projection.narrative_redaction !== undefined) fail('narrative_redaction is only permitted with legacy_origin_proofs')
@@ -1036,6 +1067,7 @@ export function validatePublicationProvenance({ runDir, runPath, laneRoot, stage
       fail('projection carries unverified attribution; unproven claims remain blocked')
     }
   }
+  const { canonicalJson, readJson } = await loadRunRecordHelpers(laneRoot, runPath)
   const retainedFindings = receiptedPasses.flatMap((name) => readJson(join(runDir, 'passes', name), `pass ${name}`).payload?.findings ?? [])
   if (retainedFindings.length === 0) {
     if (projection.legacy_origin_proofs !== undefined) fail('legacy_origin_proofs is not permitted for a round with no findings')
@@ -1097,17 +1129,19 @@ export function validatePublicationProvenance({ runDir, runPath, laneRoot, stage
     fail(`unsupported narrative_redaction mode ${JSON.stringify(projection.narrative_redaction)}`)
   }
   const useTrustedEngine = projection.legacy_origin_proofs.some((p) => p?.kind === 'legacy-trusted-exit-engine-proof')
-  const recomputed = proveRetainedOrigin({ repoRoot: laneRoot, runPath, stage, round, head, redactNarrative, useTrustedEngine })
+  const recomputed = await proveRetainedOrigin({ repoRoot: laneRoot, runPath, stage, round, head, redactNarrative, useTrustedEngine })
   if (canonicalJson(projection.legacy_origin_proofs) !== canonicalJson(recomputed.proven_findings)) {
     fail('projection legacy_origin_proofs does not match freshly recomputed Git proof')
   }
   if (canonicalJson(projection.findingAttributions) !== canonicalJson(recomputed.projection.findingAttributions)) {
     fail('projection findingAttributions does not match freshly recomputed proven attributions')
   }
-  if (!projection.exit || canonicalJson(projection.exit) !== canonicalJson(recomputed.projection.exit)) {
-    fail(hasVerdict
-      ? 'projection exit must preserve the governing raw verdict.json intact'
-      : `projection exit must match the recovered verification.${stage}.json projection intact`)
+  if (recomputed.projection.exit === undefined) {
+    if (projection.exit !== undefined) {
+      fail('recovery projection must not carry an exit decision')
+    }
+  } else if (!projection.exit || canonicalJson(projection.exit) !== canonicalJson(recomputed.projection.exit)) {
+    fail('projection exit must preserve the governing raw verdict.json intact')
   }
   if (canonicalJson(projection.passes) !== canonicalJson(recomputed.projection.passes)) {
     fail(redactNarrative
@@ -1150,7 +1184,7 @@ if (isMain) {
       opts[name] = argv[++i]
     }
     if (['repo-root', 'run', 'stage', 'round', 'head'].some((k) => !opts[k]) || !/^[1-9][0-9]*$/.test(opts.round)) fail(usage)
-    const proof = proveRetainedOrigin({
+    const proof = await proveRetainedOrigin({
       repoRoot: opts['repo-root'],
       runPath: opts.run,
       stage: opts.stage,
