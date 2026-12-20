@@ -354,7 +354,12 @@ const RETIRED_RESOLVED_SESSION_DEFAULT_KEYS = new Set([
 
 function formatUnknownKeys(keys) {
   return keys
-    .map((key) => JSON.stringify(key).replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029"))
+    .map((key) =>
+      JSON.stringify(key).replace(
+        /[^\x20-\x7E]/g,
+        (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`,
+      ),
+    )
     .join(", ");
 }
 

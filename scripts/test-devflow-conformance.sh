@@ -2064,23 +2064,31 @@ for (const tc of corpus.invalid) {
     assert.equal(cli.stderr.trimEnd().includes("\n"), false, `${tc.name}: CLI stderr diagnostic must stay single-line`);
   }
 }
-// Verify U+2028 (line separator) and U+2029 (paragraph separator) in unknown keys
-// are escaped so diagnostics stay single-line on both [session_defaults] and teardown_after_merge.
-for (const [codePoint, hex] of [[0x2028, "2028"], [0x2029, "2029"]]) {
-  const sepChar = String.fromCharCode(codePoint);
-  const sepEsc = `\\u${hex}`;
+// Verify every code point outside printable ASCII (0x20 to 0x7E) in an unknown key
+// (including 0x85, 0x2028, 0x2029, and astral 0x1F600) yields a single-line printable-ASCII
+// diagnostic on both [session_defaults] and teardown_after_merge.
+const PRINTABLE_ASCII_LINE = /^[\x20-\x7E]+$/;
+for (const codePoint of [0x85, 0x2028, 0x2029, 0x1f600]) {
+  const ch = String.fromCodePoint(codePoint);
+  const hexLabel = codePoint.toString(16);
+  const tomlEsc =
+    codePoint > 0xffff
+      ? `${String.fromCharCode(0x5c)}U${hexLabel.padStart(8, "0")}`
+      : `${String.fromCharCode(0x5c)}u${hexLabel.padStart(4, "0")}`;
   const cases = [
     {
-      label: `session_defaults-u${hex}`,
-      toml: `[session_defaults]\n"bad${sepEsc}key" = true\n`,
-      directDoc: { session_defaults: { [`bad${sepChar}key`]: true } },
-      expectedToken: `"bad${sepEsc}key"`,
+      label: `session_defaults-0x${hexLabel}`,
+      key: `bad${ch}key`,
+      toml: `[session_defaults]\n"bad${tomlEsc}key" = true\n`,
+      directDoc: { session_defaults: { [`bad${ch}key`]: true } },
+      prefix: "unknown key(s): ",
     },
     {
-      label: `teardown-u${hex}`,
-      toml: `[session_defaults]\nteardown_after_merge = { "bad${sepEsc}sub" = true }\n`,
-      directDoc: { session_defaults: { teardown_after_merge: { [`bad${sepChar}sub`]: true } } },
-      expectedToken: `"bad${sepEsc}sub"`,
+      label: `teardown-0x${hexLabel}`,
+      key: `bad${ch}sub`,
+      toml: `[session_defaults]\nteardown_after_merge = { "bad${tomlEsc}sub" = true }\n`,
+      directDoc: { session_defaults: { teardown_after_merge: { [`bad${ch}sub`]: true } } },
+      prefix: "teardown_after_merge contains unknown key(s): ",
     },
   ];
   for (const uc of cases) {
@@ -2089,22 +2097,22 @@ for (const [codePoint, hex] of [[0x2028, "2028"], [0x2029, "2029"]]) {
       () => resolveSessionDefaults(uc.directDoc),
       (err) => {
         thrown = err;
-        return err instanceof PolicyError && err.message.includes(uc.expectedToken);
+        return err instanceof PolicyError && err.message.includes(uc.prefix);
       },
-      `${uc.label}: expected escaped ${uc.expectedToken}`,
+      `${uc.label}: expected PolicyError with ${uc.prefix}`,
     );
-    for (const forbidden of ["\n", "\r", sepChar]) {
-      assert.equal(thrown.message.includes(forbidden), false, `${uc.label}: PolicyError message must stay single-line`);
-    }
+    assert.match(thrown.message, PRINTABLE_ASCII_LINE, `${uc.label}: PolicyError must be one printable-ASCII line`);
+    const escapedStart = thrown.message.indexOf(uc.prefix) + uc.prefix.length;
+    const escapedToken = thrown.message.slice(escapedStart, thrown.message.indexOf("; allowed keys", escapedStart));
+    assert.equal(JSON.parse(escapedToken), uc.key, `${uc.label}: escaped unknown key must round-trip via JSON.parse`);
+
     const tmpFile = path.join(scratchDir, `sd-invalid-${uc.label}.toml`);
     writeFileSync(tmpFile, composeToml("v2", uc.toml));
     const cli = spawnSync(process.execPath, [readerPath, "resolve", "--policy", tmpFile, "--json"], { encoding: "utf8" });
     assert.equal(cli.status, 1, `${uc.label}: CLI must exit 1, got ${cli.status} (${cli.stderr})`);
-    assert.ok(cli.stderr.includes(uc.expectedToken), `${uc.label}: CLI stderr missing ${uc.expectedToken}: ${cli.stderr}`);
     const stderrBody = cli.stderr.trimEnd();
-    for (const forbidden of ["\n", "\r", sepChar]) {
-      assert.equal(stderrBody.includes(forbidden), false, `${uc.label}: CLI stderr diagnostic must stay single-line`);
-    }
+    assert.match(stderrBody, PRINTABLE_ASCII_LINE, `${uc.label}: CLI stderr must be one printable-ASCII line`);
+    assert.ok(stderrBody.includes(escapedToken), `${uc.label}: CLI stderr missing ${escapedToken}: ${cli.stderr}`);
   }
 }
 for (const requiredName of [
