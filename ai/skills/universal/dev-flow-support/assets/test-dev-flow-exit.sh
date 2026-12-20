@@ -88,21 +88,199 @@ console.log("TOML parser smoke checks OK");
 echo "== repeat fingerprint evidence =="
 node --input-type=module <<'NODE'
 import assert from "node:assert/strict";
-import { applyVerification } from "./ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { applyVerification, evalPredicate } from "./ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs";
 const target = { id: "challenge-r1-test-1", round: 1, path: "src/a.js", line: 12, provenance: "original", fingerprint: "new" };
 const repeat = { id: "challenge-r3-test-1", round: 3, path: "src/a.js", line: 12, provenance: "original", fingerprint: `repeat-of:${target.id}` };
 function check(disposition, ledger) {
   const a = { ...target, disposition }, b = { ...repeat };
-  applyVerification([{ findings: [a] }, { findings: [] }, { findings: [b] }], ledger);
-  return b.fingerprintStatus;
+  const corrections = applyVerification([{ findings: [a] }, { findings: [] }, { findings: [b] }], ledger);
+  return { status: b.fingerprintStatus, value: b.verifiedFingerprint, corrections };
 }
 for (const disposition of ["defer", "decline", "file"]) {
-  assert.equal(check(disposition, []), "verified");
-  assert.equal(check(disposition, [{ round: 2, path: "src/a.js", added_lines: [12], deleted_lines: [12] }]), "unverified");
-  assert.equal(check(disposition, null), "unverified");
+  assert.deepEqual(check(disposition, []).status, "verified");
+  const changed = check(disposition, [{ round: 2, path: "src/a.js", added_lines: [12], deleted_lines: [12] }]);
+  assert.equal(changed.status, "corrected");
+  assert.equal(changed.value, "new");
+  assert.equal(changed.corrections.filter((c) => c.finding_id === repeat.id && c.field === "fingerprint" && c.corrected === "new").length, 1);
+  assert.equal(check(disposition, null).status, "unverified");
 }
-assert.equal(check("fix", [{ round: 1, path: "src/a.js", added_lines: [12], deleted_lines: [] }]), "verified");
-assert.equal(check("fix", []), "unverified");
+assert.equal(check("fix", [{ round: 1, path: "src/a.js", added_lines: [12], deleted_lines: [] }]).status, "verified");
+assert.equal(check("fix", []).status, "unverified");
+
+// Follow verified repeat chain when a later repeat took a code-changing disposition (#2508, challenge-r4-codex-adversarial-1).
+for (const disp of ["fix", "restructure", "delete", "split"]) {
+  const f1 = { id: "challenge-r1-chain-1", round: 1, path: "src/a.js", line: 12, provenance: "original", fingerprint: "new", disposition: "defer", adjudicated_priority: "P2" };
+  const f2 = { id: "challenge-r2-chain-1", round: 2, path: "src/a.js", line: 12, provenance: "original", fingerprint: "repeat-of:challenge-r1-chain-1", disposition: disp, adjudicated_priority: "P1" };
+  const f3 = { id: "challenge-r3-chain-1", round: 3, path: "src/a.js", line: 12, provenance: "original", fingerprint: "repeat-of:challenge-r1-chain-1", disposition: "defer", adjudicated_priority: "P1" };
+  applyVerification(
+    [{ round: 1, findings: [f1] }, { round: 2, findings: [f2] }, { round: 3, findings: [f3] }],
+    [{ round: 2, path: "src/a.js", added_lines: [12], deleted_lines: [12] }],
+  );
+  assert.equal(f2.fingerprintStatus, "verified", `chain-${disp}: r2 verified`);
+  assert.equal(f3.fingerprintStatus, "verified", `chain-${disp}: r3 verified`);
+  assert.equal(f3.fingerprintTargetDisposition, disp, `chain-${disp}: r3 inherits ${disp}`);
+  assert.equal(evalPredicate("repeat_after_fix", {}, { currentRound: { findings: [f3] } }), true, `chain-${disp}: repeat_after_fix fires`);
+}
+{
+  // Negative control: later repeat was fixed, but ledger does not show the fix touching the anchor.
+  const f1 = { id: "challenge-r1-chain-neg-1", round: 1, path: "src/a.js", line: 12, provenance: "original", fingerprint: "new", disposition: "defer", adjudicated_priority: "P2" };
+  const f2 = { id: "challenge-r2-chain-neg-1", round: 2, path: "src/a.js", line: 12, provenance: "original", fingerprint: "repeat-of:challenge-r1-chain-neg-1", disposition: "fix", adjudicated_priority: "P1" };
+  const f3 = { id: "challenge-r3-chain-neg-1", round: 3, path: "src/a.js", line: 12, provenance: "original", fingerprint: "repeat-of:challenge-r1-chain-neg-1", disposition: "defer", adjudicated_priority: "P1" };
+  applyVerification(
+    [{ round: 1, findings: [f1] }, { round: 2, findings: [f2] }, { round: 3, findings: [f3] }],
+    [{ round: 2, path: "src/a.js", added_lines: [99], deleted_lines: [99] }],
+  );
+  assert.equal(f3.fingerprintStatus, "unverified");
+  assert.equal(evalPredicate("repeat_after_fix", {}, { currentRound: { findings: [f3] } }), false);
+}
+{
+  // 4-round chain: defer -> verified repeat defer -> verified repeat restructure -> cite r1 id.
+  const f1 = { id: "challenge-r1-c4-1", round: 1, path: "src/a.js", line: 12, provenance: "original", fingerprint: "new", disposition: "defer", adjudicated_priority: "P2" };
+  const f2 = { id: "challenge-r2-c4-1", round: 2, path: "src/a.js", line: 12, provenance: "original", fingerprint: "repeat-of:challenge-r1-c4-1", disposition: "defer", adjudicated_priority: "P2" };
+  const f3 = { id: "challenge-r3-c4-1", round: 3, path: "src/a.js", line: 12, provenance: "original", fingerprint: "repeat-of:challenge-r2-c4-1", disposition: "restructure", adjudicated_priority: "P1" };
+  const f4 = { id: "challenge-r4-c4-1", round: 4, path: "src/a.js", line: 12, provenance: "original", fingerprint: "repeat-of:challenge-r1-c4-1", disposition: "defer", adjudicated_priority: "P1" };
+  applyVerification(
+    [{ round: 1, findings: [f1] }, { round: 2, findings: [f2] }, { round: 3, findings: [f3] }, { round: 4, findings: [f4] }],
+    [{ round: 3, path: "src/a.js", added_lines: [12], deleted_lines: [12] }],
+  );
+  assert.equal(f4.fingerprintStatus, "verified");
+  assert.equal(f4.fingerprintTargetDisposition, "restructure");
+  assert.equal(evalPredicate("repeat_after_fix", {}, { currentRound: { findings: [f4] } }), true);
+}
+
+// Trusted Git history verification for repeat-of against deferred/declined/filed findings (#2508).
+const root = mkdtempSync(path.join(tmpdir(), "dfe-repeat-git-"));
+try {
+  const gitEnv = { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
+  for (const k of Object.keys(gitEnv)) if (/^GIT_(DIR|WORK_TREE|INDEX_FILE|COMMON_DIR|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|PREFIX)$/.test(k)) delete gitEnv[k];
+  const makeRepo = (name) => {
+    const dir = path.join(root, name);
+    mkdirSync(dir, { recursive: true });
+    const g = (...a) => execFileSync("git", a, { cwd: dir, env: gitEnv, encoding: "utf8" }).trim();
+    g("init", "-q", "-b", "main");
+    g("config", "user.name", "Test");
+    g("config", "user.email", "test@example.invalid");
+    g("config", "commit.gpgsign", "false");
+    const commit = (files, msg) => {
+      for (const [rel, body] of Object.entries(files)) {
+        const full = path.join(dir, rel);
+        mkdirSync(path.dirname(full), { recursive: true });
+        writeFileSync(full, body);
+      }
+      g("add", ".");
+      g("commit", "-qm", msg);
+      return g("rev-parse", "HEAD");
+    };
+    const ledgerBetween = (round, from, to) => {
+      const out = g("-c", "core.quotePath=false", "diff", "--no-ext-diff", "--no-color", "--no-textconv", "-M", "--name-status", "-z", from, to);
+      const fields = out.split("\0").filter(Boolean);
+      const entries = [];
+      for (let i = 0; i < fields.length; ) {
+        const st = fields[i];
+        const pair = /^[RC]/.test(st);
+        const src = fields[i + 1];
+        const dst = pair ? fields[i + 2] : src;
+        i += pair ? 3 : 2;
+        if (st === "D") continue;
+        const diff = g("-c", "core.quotePath=false", "diff", "--no-ext-diff", "--no-color", "--no-textconv", "-M", "--unified=0", from, to, "--", ...(pair ? [`:(literal)${src}`] : []), `:(literal)${dst}`);
+        const added_lines = [], deleted_lines = [];
+        for (const line of diff.split("\n")) {
+          const m = /^@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@/.exec(line);
+          if (!m) continue;
+          const oc = Number(m[2] ?? "1"), nc = Number(m[4] ?? "1");
+          for (let j = 0; j < oc; j++) deleted_lines.push(Number(m[1]) + j);
+          for (let j = 0; j < nc; j++) added_lines.push(Number(m[3]) + j);
+        }
+        entries.push({ round, path: dst, added_lines, deleted_lines, renamed_from: st.startsWith("R") ? src : null });
+      }
+      return entries;
+    };
+    return { dir, commit, ledgerBetween };
+  };
+
+  const skillPath = "ai/skills/universal/integrate/SKILL.md";
+  const baseLines = Array.from({ length: 3230 }, (_, i) => `line_${i + 1}: unique content for row ${i + 1}\n`);
+  const belowEdited = [...baseLines.slice(0, 3218), "added_1\n", "added_2\n", "added_3\n", "added_4\n", ...baseLines.slice(3218)];
+  const aboveEdited = ["prep_1\n", "prep_2\n", "prep_3\n", "prep_4\n", ...baseLines];
+  const anchorEdited = [...baseLines];
+  anchorEdited[3215] = "line_3216: edited anchor content\n";
+  const dupLines = [...baseLines];
+  dupLines[10] = "duplicated line\n";
+  const dupEdited = [...dupLines.slice(0, 10), "duplicated line\n", ...dupLines.slice(10)];
+  const loneBase = ["function first() {\n", "  const x = 1;\n", "  return x;\n", "}\n"];
+  const loneEdited = ["function second() {\n", "  const y = compute();\n", "  return x;\n", "  // trailing\n"];
+  const oneLine = ["export const flag = true;\n"];
+
+  const cases = [
+    { name: "run-2024-below-anchor-defer", disp: "defer", p1: skillPath, l1: 3216, b1: baseLines, p2: skillPath, l2: 3216, b2: belowEdited, status: "verified", fp: "repeat-of:challenge-r1-test-1" },
+    { name: "below-anchor-decline", disp: "decline", p1: skillPath, l1: 3216, b1: baseLines, p2: skillPath, l2: 3216, b2: belowEdited, status: "verified", fp: "repeat-of:challenge-r1-test-1" },
+    { name: "below-anchor-file", disp: "file", p1: skillPath, l1: 3216, b1: baseLines, p2: skillPath, l2: 3216, b2: belowEdited, status: "verified", fp: "repeat-of:challenge-r1-test-1" },
+    { name: "shifted-above-anchor", disp: "defer", p1: skillPath, l1: 3216, b1: baseLines, p2: skillPath, l2: 3220, b2: aboveEdited, status: "verified", fp: "repeat-of:challenge-r1-test-1" },
+    { name: "one-line-unchanged-blob-verified", disp: "defer", p1: "src/one.js", l1: 1, b1: oneLine, p2: "src/one.js", l2: 1, b2: oneLine, status: "verified", fp: "repeat-of:challenge-r1-test-1", r2Extra: { "other.txt": "unrelated\n" } },
+    { name: "modified-anchor-corrected", disp: "defer", p1: skillPath, l1: 3216, b1: baseLines, p2: skillPath, l2: 3216, b2: anchorEdited, status: "corrected", fp: "new" },
+    { name: "lone-anchor-no-unchanged-neighbor-corrected", disp: "defer", p1: "src/lone.js", l1: 3, b1: loneBase, p2: "src/lone.js", l2: 3, b2: loneEdited, status: "corrected", fp: "new" },
+    { name: "different-unchanged-line-corrected", disp: "defer", p1: skillPath, l1: 3216, b1: baseLines, p2: skillPath, l2: 3217, b2: belowEdited, status: "corrected", fp: "new" },
+    { name: "ambiguous-duplicate-corrected", disp: "defer", p1: skillPath, l1: 11, b1: dupLines, p2: skillPath, l2: 12, b2: dupEdited, status: "corrected", fp: "new" },
+    { name: "missing-line-anchor-corrected", disp: "defer", p1: skillPath, l1: 3216, b1: baseLines, p2: skillPath, l2: null, b2: belowEdited, status: "corrected", fp: "new" },
+    { name: "no-rename-evidence-corrected", disp: "defer", p1: skillPath, l1: 3216, b1: baseLines, p2: "other.md", l2: 3216, b2: belowEdited, status: "corrected", fp: "new", extraFile: true },
+    { name: "fixed-target-stays-unverified", disp: "fix", p1: skillPath, l1: 3216, b1: baseLines, p2: skillPath, l2: 3216, b2: belowEdited, status: "unverified", fp: "repeat-of:challenge-r1-test-1" },
+  ];
+
+  for (const tc of cases) {
+    const r = makeRepo(tc.name);
+    const f1Files = { [tc.p1]: tc.b1.join("") };
+    if (tc.extraFile) f1Files[tc.p2] = tc.b2.join("");
+    const h1 = r.commit(f1Files, "r1");
+    const h2 = r.commit({ [tc.p1]: tc.b2.join(""), ...(tc.r2Extra || {}) }, "r1 fix");
+    const f1 = { id: "challenge-r1-test-1", round: 1, reviewedHead: h1, path: tc.p1, line: tc.l1, provenance: "original", fingerprint: "new", disposition: tc.disp, adjudicated_priority: "P2" };
+    const f2 = { id: "challenge-r2-test-1", round: 2, reviewedHead: h2, path: tc.p2, line: tc.l2, provenance: "original", fingerprint: tc.fp === "new" ? "repeat-of:challenge-r1-test-1" : tc.fp, disposition: "defer", adjudicated_priority: "P1" };
+    const ledger = r.ledgerBetween(1, h1, h2);
+    const corr = applyVerification(
+      [
+        { round: 1, status: "complete", reviewedHead: h1, findings: [f1] },
+        { round: 2, status: "complete", reviewedHead: h2, findings: [f2] },
+      ],
+      ledger,
+      { repoRoot: r.dir },
+    );
+    assert.equal(f2.fingerprintStatus, tc.status, `${tc.name}: status`);
+    assert.equal(f2.verifiedFingerprint, tc.fp, `${tc.name}: value`);
+    if (tc.status === "corrected") {
+      const c = corr.find((e) => e.finding_id === f2.id && e.field === "fingerprint");
+      assert.ok(c && c.corrected === "new" && c.evidence.length > 0, `${tc.name}: expected correction record`);
+      assert.equal(evalPredicate("repeat_after_fix", {}, { currentRound: { findings: [f2] } }), false, `${tc.name}: corrected claim must not trigger repeat_after_fix`);
+    }
+  }
+
+  // Archived-repo fallback (commits absent from --repo-root) uses ledger-only check.
+  const emptyDir = path.join(root, "archived-empty");
+  mkdirSync(emptyDir, { recursive: true });
+  execFileSync("git", ["init", "-q", "-b", "main"], { cwd: emptyDir, env: gitEnv });
+  const dead1 = "1".repeat(40), dead2 = "2".repeat(40);
+  for (const [ledger, wantStatus, wantFp] of [
+    [[], "verified", "repeat-of:challenge-r1-test-1"],
+    [[{ round: 1, path: skillPath, added_lines: [3220], deleted_lines: [] }], "corrected", "new"],
+  ]) {
+    const af1 = { id: "challenge-r1-test-1", round: 1, reviewedHead: dead1, path: skillPath, line: 3216, provenance: "original", fingerprint: "new", disposition: "defer" };
+    const af2 = { id: "challenge-r2-test-1", round: 2, reviewedHead: dead2, path: skillPath, line: 3216, provenance: "original", fingerprint: "repeat-of:challenge-r1-test-1", disposition: "defer" };
+    applyVerification(
+      [
+        { round: 1, status: "complete", reviewedHead: dead1, findings: [af1] },
+        { round: 2, status: "complete", reviewedHead: dead2, findings: [af2] },
+      ],
+      ledger,
+      { repoRoot: emptyDir },
+    );
+    assert.equal(af2.fingerprintStatus, wantStatus);
+    assert.equal(af2.verifiedFingerprint, wantFp);
+  }
+} finally {
+  rmSync(root, { recursive: true, force: true });
+}
 NODE
 
 echo "== ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs: an unavailable ledger fails safe, distinct from a real-but-empty one =="
