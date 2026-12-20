@@ -563,9 +563,15 @@ never the producer's superseded assertions. A missing, unverified, duplicate,
 or mismatched projection is a blocker, not permission to fall back to raw
 envelopes. Combine the verified projection, the round's adjudication JSON and
 its exit projection in ONE fenced JSON object, never separate JSON fences.
-An earlier deferred, declined, or filed finding can verify as a `repeat-of`
-when its cited anchor matches and the ledger proves its source unchanged since
-that round. A repeat of a fixed finding still requires evidence of that fix.
+An earlier deferred, declined, or filed finding verifies as a `repeat-of` when
+trusted Git history maps the current anchor line back unchanged to the earlier
+finding's anchor line, even if other lines in the file changed in between (with
+no Git history available, the ledger-only fallback requires the same line and an
+untouched file). If that `repeat-of` claim cannot be proven, verification
+corrects it to `new` with the reason recorded rather than blocking publication,
+and a corrected claim never counts as a repeat after a fix. A repeat of a fixed
+finding still requires ledger evidence of that fix and keeps its `unverified`
+outcome when unproven.
 As a caller contract, its `passes` array contains envelopes with
 verified/corrected `payload.findings`. Then append the human table from
 `dev-flow-support/assets/render-dev-flow.sh round-table --record <record> --stage <stage>
@@ -576,7 +582,10 @@ verified/corrected `payload.findings`. Then append the human table from
 When a retained confidence round stalls before publication because its governing
 merge-base `dev-flow-exit.mjs` predates shifted-line support and reports
 `provenance_status: "unverified"` solely because earlier rounds' edits shifted an
-unchanged same-path `original` finding, recover publication only through trusted
+unchanged same-path `original` finding — or predates unresolved `repeat-of:`
+verification/correction and reports `fingerprint_status: "unverified"` on a
+`repeat-of:` targeting a retained deferred, declined, or filed earlier-round
+finding — recover publication only through trusted
 default-branch review tooling — never by updating the feature branch to judge
 itself, editing receipts or `verdict.json`, rerunning a finder, or writing a
 manual attestation:

@@ -1054,5 +1054,135 @@ exec '${realGit}' "$@"
     assert.equal(ihRes10.status, 0, ihRes10.stderr);
     console.log('PASS: prover matches ambient run-record ledger diff.interHunkContext=2 (lines 1 and 3 joined), preserves --no-ext-diff/--no-textconv, and isolates tracing with --inter-hunk-context=0');
   }
+
+  // 4. Retained legacy repeat-of recovery (#2508): run-2024-record-unlisted-models
+  //    challenge r2 cites ai/skills/universal/integrate/SKILL.md:3216 repeating r1 defer;
+  //    r1 fix adds 4 lines BELOW 3216.
+  {
+    const { pathToFileURL } = await import('node:url');
+    const { validatePublicationProvenance } = await import(pathToFileURL(prover).href);
+    const repShimPath = join(support, 'legacy-repeat-dev-flow-exit.mjs');
+    const repShim = Buffer.from(
+      `#!/usr/bin/env node\nimport { spawnSync } from 'node:child_process';\nimport { dirname, join } from 'node:path';\nimport { fileURLToPath } from 'node:url';\nimport { readFileSync } from 'node:fs';\nconst here = dirname(fileURLToPath(import.meta.url));\nconst r = spawnSync(process.execPath, [join(here, 'dev-flow-exit.mjs'), ...process.argv.slice(2)], { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 });\nif (r.stderr) process.stderr.write(r.stderr);\nif ([0, 20, 21, 22, 25].includes(r.status) && process.argv.includes('--json') && process.argv.includes('--history')) {\n  const doc = JSON.parse(r.stdout), runDir = process.argv[process.argv.indexOf('--run') + 1];\n  const run = JSON.parse(readFileSync(join(runDir, 'run.json'), 'utf8')), byId = new Map();\n  for (const rc of (run.receipts || []).filter((e) => e.kind === 'pass')) { const p = JSON.parse(readFileSync(join(runDir, 'passes', rc.file + '.json'), 'utf8')); for (const f of p.payload?.findings || []) byId.set(f.id, f); }\n  const mark = (e) => { const f = byId.get(e.id); if (!f || !String(f.fingerprint || '').startsWith('repeat-of:')) return e; return { ...e, fingerprint_status: 'unverified', verified_fingerprint: f.fingerprint }; };\n  if (Array.isArray(doc.verified_findings)) doc.verified_findings = doc.verified_findings.map(mark);\n  if (Array.isArray(doc.rounds)) doc.rounds = doc.rounds.map((rd) => ({ ...rd, findings: (rd.findings || []).map(mark) }));\n  process.stdout.write(JSON.stringify(doc, null, 2) + '\\n');\n} else { process.stdout.write(r.stdout || ''); }\nprocess.exitCode = r.status ?? 1;\n`,
+      'utf8',
+    );
+    writeFileSync(repShimPath, repShim);
+    const repShimSha = `sha256:${createHash('sha256').update(repShim).digest('hex')}`;
+    writeFileSync(prover, readFileSync(prover, 'utf8').replace('KNOWN_LEGACY_VERIFIER_SHA256 = new Set([', `KNOWN_LEGACY_VERIFIER_SHA256 = new Set([\n  '${repShimSha}',`));
+    const { validatePublicationProvenance: validateRep } = await import(`${pathToFileURL(prover).href}?rep=${Date.now()}`);
+
+    const skillRel = 'ai/skills/universal/integrate/SKILL.md';
+    const baseSkill = Array.from({ length: 3230 }, (_, i) => `skill_line_${i + 1}\n`);
+    const setupRepeat = (label, { disp = 'defer', editAnchor = false, targetIdOverride = null } = {}) => {
+      const rr = join(tmp, `rep-${label}`);
+      mkdirSync(rr);
+      const rg = (...a) => sh('git', a, rr);
+      rg('init', '-q', '-b', 'main');
+      rg('config', 'user.name', 'Test'); rg('config', 'user.email', 'test@example.invalid'); rg('config', 'commit.gpgsign', 'false');
+      put(join(rr, 'agent-registry.json'), registry);
+      writeFileSync(join(rr, '.devflow.toml'), reviewOnlyPolicy);
+      const vd = join(rr, 'ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs');
+      mkdirSync(dirname(vd), { recursive: true });
+      writeFileSync(vd, repShim);
+      rg('add', '.'); rg('commit', '-qm', 'base');
+      const rb = rg('rev-parse', 'HEAD');
+      rg('remote', 'add', 'origin', 'https://github.com/example/repo');
+      rg('update-ref', 'refs/remotes/origin/main', rb);
+      rg('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
+      rg('switch', '-qc', `fix-rep-${label}`);
+
+      const sf = join(rr, skillRel);
+      mkdirSync(dirname(sf), { recursive: true });
+      writeFileSync(sf, baseSkill.join(''));
+      rg('add', skillRel); rg('commit', '-qm', 'feat: H1');
+      const rh1 = rg('rev-parse', 'HEAD');
+
+      const rPol = run(process.execPath, [join(support, 'devflow-policy.mjs'), 'resolve', '--policy', join(rr, '.devflow.toml'), '--registry', join(rr, 'agent-registry.json'), '--json', '--rigor', 'thorough']);
+      assert.ok([0, 3].includes(rPol.status), rPol.stderr);
+      const rPolFile = join(tmp, `pol-rep-${label}.json`); writeFileSync(rPolFile, rPol.stdout);
+      const rFinder = JSON.parse(rPol.stdout).stages.review.finders[0];
+      const rRunId = `run-2508-${label}`, rSlate = `solo-${rRunId}`;
+      const rToken = sh(process.execPath, [writer, 'lock', 'acquire', '--slate', rSlate, '--session', 'fixture', '--issues', '2508'], rr);
+      const rIdent = JSON.parse(sh(process.execPath, [writer, 'solo-init', '--owner-token', rToken, '--session', 'fixture', '--run-id', rRunId, '--issue', '2508', '--title', 'rep', '--url', 'https://github.com/example/repo/issues/2508', '--branch', `fix-rep-${label}`, '--base', rb, '--policy', rPolFile, '--actor-id', '12345', '--strategy-source', 'default_strategy'], rr));
+      const rDir = rIdent.record_directory;
+      const rw = (cmd, ...a) => sh(process.execPath, [writer, cmd, '--owner-token', rToken, '--slate', rSlate, '--session', 'fixture', '--run-id', rRunId, ...a], rr);
+      rw('transition', '--stage', 'claim');
+      for (const st of ['implement', 'verify', 'review']) rw('transition', '--stage', st, '--exit', 'done');
+      const rRec = (rNum, rHead, findings, fDisp) => {
+        const pf = fDisp === null ? join(rDir, 'passes', `review-r${rNum}-${rFinder}.json`) : join(tmp, `rep-${label}-r${rNum}.pass.json`);
+        const af = join(tmp, `rep-${label}-r${rNum}.adj.json`);
+        if (fDisp !== null) {
+          put(pf, { schema: 2, role: 'reviewer', status: 'completed', head: rHead, produced_at: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
+            producer: { harness: 'codex-cli', model: 'fixture-model', tier: 'apex' }, run: { run_id: rRunId, initiated_by: 'human' },
+            payload: { stage: 'review', round: rNum, reviewed_head: rHead, finder: rFinder, slot: rFinder, findings,
+              counts: { P0: 0, P1: findings.filter((f) => f.priority === 'P1').length, P2: findings.filter((f) => f.priority === 'P2').length, P3: 0 } } });
+        }
+        const args = ['--repo-root', rr, '--slate', rSlate, '--session', 'fixture', '--run-id', rRunId, '--pass', pf, '--head', rHead, '--policy', join(rr, '.devflow.toml'), '--exit-engine', repShimPath];
+        if (fDisp !== null) {
+          put(af, { schema: 2, run_id: rRunId, stage: 'review', round: rNum, reviewed_head: rHead,
+            adjudications: findings.map((f) => ({ finding_id: f.id, reviewer_priority: f.priority, adjudicated_priority: f.priority, disposition: fDisp, reason: 'fixture', evidence: 'fixture', override: null })) });
+          args.push('--adjudication', af);
+        }
+        return spawnSync('bash', [recorder, ...args], { cwd: rr, env: { ...env, RUN_RECORD_OWNER_TOKEN: rToken }, encoding: 'utf8' });
+      };
+
+      const rf1 = { id: `review-r1-${rFinder}-1`, path: skillRel, line: 3216, class: 'hardening', provenance: 'original', fingerprint: 'new', priority: 'P2', recommended_disposition: disp, evidence: 'r1 defer' };
+      const r1Res = rRec(1, rh1, [rf1], disp);
+      assert.equal(r1Res.status, 0, `${label} r1: ${r1Res.stdout}${r1Res.stderr}`);
+      const nextSkill = [...baseSkill];
+      if (editAnchor) nextSkill[3215] = 'skill_line_3216_edited\n';
+      else nextSkill.splice(3218, 0, 'added_1\n', 'added_2\n', 'added_3\n', 'added_4\n');
+      writeFileSync(sf, nextSkill.join(''));
+      rg('add', skillRel); rg('commit', '-qm', 'fix: r1');
+      const rh2 = rg('rev-parse', 'HEAD');
+      const rf2 = { id: `review-r2-${rFinder}-1`, path: skillRel, line: 3216, class: 'hardening', provenance: 'original', fingerprint: `repeat-of:${targetIdOverride ?? rf1.id}`, priority: 'P2', recommended_disposition: 'defer', evidence: 'r2 repeat' };
+      const r2Res = rRec(2, rh2, [rf2], 'defer');
+      assert.equal(r2Res.status, 20, `${label} r2: ${r2Res.stdout}${r2Res.stderr}`);
+      return { rr, rDir, rRunId, rFinder, rh2, rf1, rf2, rRec };
+    };
+
+    // Case 4a: exact run-2024 shape -> verifies unchanged anchor despite 4 lines added below.
+    const rOk = setupRepeat('ok');
+    const rRaw = read(join(rOk.rDir, 'verdict.json'));
+    assert.equal(rRaw.verified_findings.find((f) => f.id === rOk.rf2.id).fingerprint_status, 'unverified');
+    const rSnap = { pass: readFileSync(join(rOk.rDir, 'passes', `review-r2-${rOk.rFinder}.json`)), adj: readFileSync(join(rOk.rDir, 'adjudications/review-r2.json')), run: readFileSync(join(rOk.rDir, 'run.json')), verdict: readFileSync(join(rOk.rDir, 'verdict.json')), dir: hash(rOk.rDir) };
+    const rReplay = rOk.rRec(2, rOk.rh2, [rOk.rf2], null);
+    assert.equal(rReplay.status, 20, `${rReplay.stdout}${rReplay.stderr}`);
+    assert.deepEqual(readFileSync(join(rOk.rDir, 'passes', `review-r2-${rOk.rFinder}.json`)), rSnap.pass);
+    assert.deepEqual(readFileSync(join(rOk.rDir, 'adjudications/review-r2.json')), rSnap.adj);
+    assert.deepEqual(readFileSync(join(rOk.rDir, 'run.json')), rSnap.run);
+    assert.deepEqual(readFileSync(join(rOk.rDir, 'verdict.json')), rSnap.verdict);
+    const afterReplayDir = hash(rOk.rDir);
+    const rpRes = spawnSync(process.execPath, [prover, '--repo-root', rOk.rr, '--run', join(rOk.rDir, 'run.json'), '--stage', 'review', '--round', '2', '--head', rOk.rh2, '--finding', rOk.rf2.id], { cwd: rOk.rr, env, encoding: 'utf8' });
+    assert.equal(rpRes.status, 0, rpRes.stderr);
+    const rpDoc = JSON.parse(rpRes.stdout);
+    assert.equal(rpDoc.kind, 'legacy-retained-repeat-proof');
+    assert.equal(rpDoc.proven_findings[0].fingerprint_status, 'verified');
+    assert.equal(rpDoc.proven_findings[0].verified_fingerprint, `repeat-of:${rOk.rf1.id}`);
+    assert.deepEqual(rpDoc.projection.exit, rRaw);
+    assert.equal(hash(rOk.rDir), afterReplayDir, 'repeat prover must not modify retained files');
+    validateRep({ runDir: rOk.rDir, runPath: join(rOk.rDir, 'run.json'), laneRoot: rOk.rr, stage: 'review', round: 2, head: rOk.rh2, receiptedPasses: [`review-r2-${rOk.rFinder}.json`], adjudication: read(join(rOk.rDir, 'adjudications/review-r2.json')), projection: rpDoc.projection });
+    assert.throws(() => validateRep({ runDir: rOk.rDir, runPath: join(rOk.rDir, 'run.json'), laneRoot: rOk.rr, stage: 'review', round: 2, head: rOk.rh2, receiptedPasses: [`review-r2-${rOk.rFinder}.json`], adjudication: read(join(rOk.rDir, 'adjudications/review-r2.json')), projection: { ...rpDoc.projection, legacy_origin_proofs: [{ ...rpDoc.proven_findings[0], target_line: 1 }] } }), /does not match freshly recomputed/);
+    assert.throws(() => validatePublicationProvenance({ runDir: rOk.rDir, runPath: join(rOk.rDir, 'run.json'), laneRoot: rOk.rr, stage: 'review', round: 2, head: rOk.rh2, receiptedPasses: [`review-r2-${rOk.rFinder}.json`], adjudication: read(join(rOk.rDir, 'adjudications/review-r2.json')), projection: { ...rpDoc.projection, legacy_origin_proofs: undefined } }), /unverified fingerprint/);
+
+    // Case 4b: modified anchor on deferred target -> corrected to "new" with reason recorded.
+    const rCorr = setupRepeat('corr', { editAnchor: true });
+    const rcRes = spawnSync(process.execPath, [prover, '--repo-root', rCorr.rr, '--run', join(rCorr.rDir, 'run.json'), '--stage', 'review', '--round', '2', '--head', rCorr.rh2, '--finding', rCorr.rf2.id], { cwd: rCorr.rr, env, encoding: 'utf8' });
+    assert.equal(rcRes.status, 0, rcRes.stderr);
+    const rcDoc = JSON.parse(rcRes.stdout);
+    assert.equal(rcDoc.proven_findings[0].fingerprint_status, 'corrected');
+    assert.equal(rcDoc.proven_findings[0].verified_fingerprint, 'new');
+    assert.ok(rcDoc.proven_findings[0].correction_reason.length > 0);
+    validateRep({ runDir: rCorr.rDir, runPath: join(rCorr.rDir, 'run.json'), laneRoot: rCorr.rr, stage: 'review', round: 2, head: rCorr.rh2, receiptedPasses: [`review-r2-${rCorr.rFinder}.json`], adjudication: read(join(rCorr.rDir, 'adjudications/review-r2.json')), projection: rcDoc.projection });
+
+    // Case 4c: fixed target and missing target stay refused with /unverified fingerprint/.
+    for (const [label, opts] of [['fixed', { disp: 'fix' }], ['missing', { targetIdOverride: 'review-r1-missing-9' }]]) {
+      const rBad = setupRepeat(label, opts);
+      const rbRes = spawnSync(process.execPath, [prover, '--repo-root', rBad.rr, '--run', join(rBad.rDir, 'run.json'), '--stage', 'review', '--round', '2', '--head', rBad.rh2, '--finding', rBad.rf2.id], { cwd: rBad.rr, env, encoding: 'utf8' });
+      assert.equal(rbRes.status, 2, `${label}: expected refusal`);
+      assert.match(rbRes.stderr, /unverified fingerprint/);
+    }
+    console.log('PASS: legacy repeat-of recovery verifies unchanged below-anchor edit (integrate/SKILL.md:3216), corrects modified anchor to new, validates publication projection, and refuses fixed/missing targets');
+  }
 }
 JS

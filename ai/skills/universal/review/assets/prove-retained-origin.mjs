@@ -16,6 +16,9 @@ const VALIDATOR_PATH = join(SUPPORT_DIR, 'validate-result-schemas.mjs')
 const { validateFile, canonicalJson, readJson, branchHead } = await import(
   pathToFileURL(join(SUPPORT_DIR, 'run-record.mjs')).href
 )
+const { verifyFingerprint, createGitProvenanceContext } = await import(
+  pathToFileURL(join(SUPPORT_DIR, 'dev-flow-exit.mjs')).href
+)
 
 export const TARGET_BLOCK_LINES = 9
 export const MIN_BLOCK_LINES = 5
@@ -37,12 +40,15 @@ const VERIFIER_PATHS = [
   '.claude/skills/dev-flow-support/assets/dev-flow-exit.mjs',
   '.agents/skills/dev-flow-support/assets/dev-flow-exit.mjs',
 ]
+const UNRESOLVED_DISPOSITIONS = new Set(['defer', 'decline', 'file'])
 // Pinned whole-file SHA-256 digests of known legacy `dev-flow-exit.mjs`
-// engines that predate shifted-line support. Unknown, newer, or missing
-// merge-base engines fail closed with no branch execution or override path.
+// engines that predate shifted-line or unresolved repeat-of support. Unknown,
+// newer, or missing merge-base engines fail closed with no branch execution or
+// override path.
 const KNOWN_LEGACY_VERIFIER_SHA256 = new Set([
   'sha256:c144e71fe2e150e678a9e4d36e9430b8d3f872438553c021901bc0f03842979a',
   'sha256:4c5b4ed318afe5bdf89155eac7e01601093bd22b1f9487d29864e28edcdf257f',
+  'sha256:348917ec02e482e9431d84bdf077cc46cb1c303fabe326c565d9498976cfee26',
 ])
 
 const TRACE_DIFF_CONFIG = [
@@ -475,7 +481,8 @@ export function proveRetainedOrigin({ repoRoot: repoRootArg, runPath: runPathArg
     fail(`history.${stage}.json conflicts with immutable Git diffs across ${stage} rounds 1..${round}`)
   }
 
-  // Validate every finding in this round; only the single requested finding may be legacy-unverified.
+  // Validate every finding in this round; only the single requested finding may
+  // be legacy-unverified (either shifted original provenance or unresolved repeat-of).
   const roundFindings = targetPasses.flatMap((p) => p.envelope.payload.findings)
   const adjudicatedIds = new Set((adjudication.adjudications ?? []).map((a) => a.finding_id))
   let targetFinding = null
@@ -487,12 +494,135 @@ export function proveRetainedOrigin({ repoRoot: repoRootArg, runPath: runPathArg
     if (!ve || !vire || !vrf || canonicalJson(ve) !== canonicalJson(vire) || vrf.provenance_status !== ve.provenance_status || vrf.verified_provenance !== ve.verified_provenance || vrf.fingerprint_status !== ve.fingerprint_status || vrf.verified_fingerprint !== ve.verified_fingerprint) {
       fail(`verdict.json and verification.${stage}.json disagree on finding ${f.id}`)
     }
-    if (ve.fingerprint_status === 'unverified') fail(`finding ${f.id} has unverified fingerprint; unproven claims remain blocked`)
-    if (f.id === findingId) targetFinding = { finding: f, vEntry: ve }
-    else if (ve.provenance_status === 'unverified') fail(`unproven sibling finding ${f.id} remains unverified in ${stage}-r${round}`)
+    if (f.id === findingId) {
+      targetFinding = { finding: f, vEntry: ve }
+    } else {
+      if (ve.fingerprint_status === 'unverified') fail(`finding ${f.id} has unverified fingerprint; unproven claims remain blocked`)
+      if (ve.provenance_status === 'unverified') fail(`unproven sibling finding ${f.id} remains unverified in ${stage}-r${round}`)
+    }
   }
   if (!targetFinding) fail(`finding ${findingId} is not in ${stage}-r${round}`)
   const { finding, vEntry } = targetFinding
+  if (vEntry.fingerprint_status === 'unverified') {
+    if (vEntry.provenance_status === 'unverified') {
+      fail(`finding ${findingId} has unverified fingerprint and unverified provenance; single-defect recovery refused`)
+    }
+    const repeatMatch = /^repeat-of:(.+)$/.exec(finding.fingerprint)
+    if (!repeatMatch || vEntry.verified_fingerprint !== finding.fingerprint) {
+      fail(`finding ${findingId} has unverified fingerprint; only retained repeat-of claims can be recovered`)
+    }
+    if (typeof finding.path !== 'string' || !finding.path || finding.path.includes('\0') || finding.path.includes('\\') || finding.path.startsWith('/') || finding.path.endsWith('/') || finding.path.split('/').some((s) => !s || s === '.' || s === '..')) {
+      fail(`unsafe finding path ${JSON.stringify(finding.path)}`)
+    }
+    const allByStageId = new Map()
+    const adjMetaByRound = new Map()
+    const roundsForContext = []
+    for (const rh of roundHeads) {
+      roundsForContext.push({ round: rh.round, status: 'complete', reviewedHead: rh.head })
+      if (rh.round >= round) continue
+      const priorAdjPath = join(runDir, 'adjudications', `${stage}-r${rh.round}.json`)
+      if (!existsSync(priorAdjPath)) fail(`missing retained adjudication for ${stage} round ${rh.round}`)
+      const priorAdjBytes = readFileSync(priorAdjPath)
+      const priorAdj = JSON.parse(priorAdjBytes.toString('utf8'))
+      if (priorAdj.run_id !== run.run_id || priorAdj.stage !== stage || priorAdj.round !== rh.round || priorAdj.reviewed_head !== rh.head) {
+        fail(`adjudication ${stage}-r${rh.round} scope mismatch`)
+      }
+      adjMetaByRound.set(rh.round, { sha256: sha256(priorAdjBytes), head: rh.head })
+      const dispById = new Map((priorAdj.adjudications ?? []).map((a) => [a.finding_id, a.disposition]))
+      for (const rp of byRound.get(rh.round)) {
+        for (const pf of rp.envelope.payload.findings) {
+          allByStageId.set(pf.id, {
+            ...pf,
+            round: rh.round,
+            reviewedHead: rp.envelope.head,
+            disposition: dispById.get(pf.id) ?? null,
+          })
+        }
+      }
+    }
+    const repeatTarget = allByStageId.get(repeatMatch[1])
+    if (!repeatTarget || repeatTarget.round >= round || !UNRESOLVED_DISPOSITIONS.has(repeatTarget.disposition)) {
+      fail(`finding ${findingId} has unverified fingerprint; target ${JSON.stringify(repeatMatch[1])} is not a deferred, declined, or filed earlier-round finding`)
+    }
+    const gitCtx = createGitProvenanceContext(repoRoot, roundsForContext)
+    const fv = verifyFingerprint({ ...finding, round, reviewedHead: head }, allByStageId, actualPrior, gitCtx)
+    if (fv.status !== 'verified' && fv.status !== 'corrected') {
+      fail(`finding ${findingId} has unverified fingerprint: ${fv.reason ?? 'undecidable'}`)
+    }
+    const proofEntry = {
+      kind: 'legacy-retained-repeat-proof',
+      finding_id: finding.id,
+      path: finding.path,
+      line: finding.line,
+      asserted_fingerprint: finding.fingerprint,
+      verified_fingerprint: fv.value,
+      fingerprint_status: fv.status,
+      legacy_fingerprint_status: 'unverified',
+      ...(fv.status === 'corrected' ? { correction_reason: fv.reason } : {}),
+      target_id: repeatTarget.id,
+      target_round: repeatTarget.round,
+      target_head: repeatTarget.reviewedHead,
+      target_path: repeatTarget.path,
+      target_line: repeatTarget.line,
+      target_disposition: repeatTarget.disposition,
+      target_adjudication_sha256: adjMetaByRound.get(repeatTarget.round).sha256,
+      merge_base: legacyVerifier.mergeBase,
+      merge_base_verifier_sha256: legacyVerifier.verifierSha256,
+    }
+    const findingAttributions = roundFindings.map((f) => {
+      const ve = verdictById.get(f.id)
+      const proved = f.id === findingId
+      return {
+        id: f.id,
+        provenance: ve.verified_provenance,
+        provenance_status: ve.provenance_status,
+        fingerprint: proved ? fv.value : ve.verified_fingerprint,
+        fingerprint_status: proved ? fv.status : ve.fingerprint_status,
+      }
+    })
+    const projectedPasses = targetPasses.map(({ envelope }) => {
+      const clone = JSON.parse(JSON.stringify(envelope))
+      clone.payload.findings = clone.payload.findings.map((f) => {
+        const ve = verdictById.get(f.id)
+        return {
+          ...f,
+          provenance: ve.verified_provenance,
+          fingerprint: f.id === findingId ? fv.value : ve.verified_fingerprint,
+        }
+      })
+      return clone
+    })
+    return {
+      schema: 1,
+      kind: 'legacy-retained-repeat-proof',
+      run_id: run.run_id,
+      stage,
+      round,
+      reviewed_head: head,
+      origin_round: repeatTarget.round,
+      origin_head: repeatTarget.reviewedHead,
+      merge_base: legacyVerifier.mergeBase,
+      merge_base_verifier_path: legacyVerifier.verifierPath,
+      merge_base_verifier_sha256: legacyVerifier.verifierSha256,
+      governing_verdict_sha256: sha256(readFileSync(verdictPath)),
+      governing_verification_sha256: sha256(readFileSync(verificationPath)),
+      history_sha256: sha256(readFileSync(historyPath)),
+      heads_sha256: sha256(readFileSync(headsPath)),
+      proven_findings: [proofEntry],
+      projection: {
+        run_id: run.run_id,
+        stage,
+        round,
+        reviewed_head: head,
+        passes: redactNarrative ? redactPassesNarrative(projectedPasses) : projectedPasses,
+        adjudication: redactNarrative ? redactAdjudicationNarrative(adjudication) : adjudication,
+        exit: verdict,
+        findingAttributions,
+        legacy_origin_proofs: [proofEntry],
+        ...(redactNarrative ? { narrative_redaction: NARRATIVE_REDACTION_MODE } : {}),
+      },
+    }
+  }
   if (vEntry.provenance_status !== 'unverified') fail(`finding ${findingId} is not legacy-unverified (status=${vEntry.provenance_status})`)
   if (finding.provenance !== 'original' || vEntry.verified_provenance !== 'original') fail(`finding ${findingId} originally asserted ${JSON.stringify(finding.provenance)}, not "original"`)
   if (vEntry.fingerprint_status !== 'verified' || vEntry.verified_fingerprint !== finding.fingerprint) fail(`finding ${findingId} requires a verified original fingerprint`)
@@ -682,13 +812,15 @@ export function validatePublicationProvenance({ runDir, runPath, laneRoot, stage
 
   const primary = hasVerdict ? readJson(verdictPath, 'verdict.json') : readJson(verificationPath, `verification.${stage}.json`)
   const byId = indexVerified(primary.verified_findings, hasVerdict ? 'verdict.json' : `verification.${stage}.json`)
-  const unverifiedIds = []
+  const unverifiedProvIds = []
+  const unverifiedFpIds = []
   for (const f of retainedFindings) {
     const v = byId.get(f.id)
     if (!v) fail(`governing verification omits finding ${f.id}`)
-    if (v.fingerprint_status === 'unverified') fail(`unverified fingerprint for ${f.id}; unproven claims cannot be published`)
-    if (v.provenance_status === 'unverified') unverifiedIds.push(f.id)
+    if (v.fingerprint_status === 'unverified') unverifiedFpIds.push(f.id)
+    if (v.provenance_status === 'unverified') unverifiedProvIds.push(f.id)
   }
+  const unverifiedIds = [...new Set([...unverifiedProvIds, ...unverifiedFpIds])]
 
   if (unverifiedIds.length === 0) {
     if (projection.legacy_origin_proofs !== undefined) fail('legacy_origin_proofs supplied when governing verification has no unverified provenance')
@@ -706,6 +838,9 @@ export function validatePublicationProvenance({ runDir, runPath, laneRoot, stage
 
   if (unverifiedIds.length !== 1) fail(`narrow legacy origin recovery supports one unverified finding per round, found ${unverifiedIds.length}`)
   if (!Array.isArray(projection.legacy_origin_proofs) || projection.legacy_origin_proofs.length !== 1) {
+    if (unverifiedFpIds.includes(unverifiedIds[0])) {
+      fail(`unverified fingerprint for ${unverifiedIds[0]}; unproven claims cannot be published`)
+    }
     fail(`unverified provenance for ${unverifiedIds[0]}; prove retained origin before publication`)
   }
   const redactNarrative = projection.narrative_redaction !== undefined

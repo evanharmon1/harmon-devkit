@@ -1819,9 +1819,12 @@ function verifyUniqueOptimalLineOrigin(prep, curLine) {
   };
 }
 
-function traceLineOriginInGit(finding, ledger, ctx) {
+function traceLineOriginInGit(finding, ledger, ctx, { stopAtRound = 1 } = {}) {
   if (!Array.isArray(ledger)) {
     return { ok: false, reason: "change ledger is not an array; mechanical attribution is undecidable" };
+  }
+  if (!Number.isInteger(stopAtRound) || stopAtRound < 1 || stopAtRound >= finding.round) {
+    return { ok: false, reason: `invalid stopAtRound ${stopAtRound} for round ${finding.round}` };
   }
   if (ctx.conflict) {
     return { ok: false, reason: "conflicting retained round heads; mechanical attribution is undecidable" };
@@ -1884,8 +1887,9 @@ function traceLineOriginInGit(finding, ledger, ctx) {
   if (curLine < 1 || curLine > curBlob.lines.length) {
     return { ok: false, reason: `anchor line ${curLine} is outside "${curPath}" (${curBlob.lines.length} lines) at round ${finding.round}'s head` };
   }
+  const findingLineContent = curBlob.lines[curLine - 1];
 
-  for (let r = finding.round - 1; r >= 1; r--) {
+  for (let r = finding.round - 1; r >= stopAtRound; r--) {
     const fromSha = heads[r - 1];
     const toSha = heads[r];
     const matchingLedger = ledger.filter((e) => e && e.round === r && e.path === curPath);
@@ -2009,7 +2013,15 @@ function traceLineOriginInGit(finding, ledger, ctx) {
     return { ok: false, reason: `unsupported Git diff status "${diffRec.status}" for "${curPath}" in round ${r}` };
   }
 
-  return { ok: true, introducedAtRound: null, originPath: curPath, originLine: curLine };
+  return {
+    ok: true,
+    introducedAtRound: null,
+    originPath: curPath,
+    originLine: curLine,
+    originLineContent: curBlob.lines[curLine - 1],
+    findingLineContent,
+    stoppedAtRound: stopAtRound,
+  };
 }
 
 function verifyProvenance(finding, ledger, gitContext = null) {
@@ -2130,7 +2142,7 @@ function verifyProvenance(finding, ledger, gitContext = null) {
   };
 }
 
-function verifyFingerprint(finding, allByStageId, ledger) {
+function verifyFingerprint(finding, allByStageId, ledger, gitContext = null) {
   const m = /^(repeat-of|supersedes):(.+)$/.exec(finding.fingerprint);
   if (!m) {
     if (finding.fingerprint !== "new") return { status: "unverified", value: finding.fingerprint, reason: "malformed fingerprint" };
@@ -2142,10 +2154,15 @@ function verifyFingerprint(finding, allByStageId, ledger) {
   if (target.round >= finding.round) {
     return { status: "unverified", value: finding.fingerprint, reason: `referenced id "${targetId}" is not from an earlier round` };
   }
+  const isUnresolvedRepeat = m[1] === "repeat-of" && ["defer", "decline", "file"].includes(target.disposition);
   const originA = resolveOriginPath(finding.path, finding.round, ledger);
   const originB = resolveOriginPath(target.path, target.round, ledger);
   if (originA !== originB && finding.path !== target.path) {
-    return { status: "unverified", value: finding.fingerprint, reason: `no rename evidence connects "${finding.path}" back to "${target.path}"` };
+    const reason = `no rename evidence connects "${finding.path}" back to "${target.path}"`;
+    if (isUnresolvedRepeat) {
+      return { status: "corrected", value: "new", reason: `cannot prove "${finding.fingerprint}": ${reason}; corrected to "new"` };
+    }
+    return { status: "unverified", value: finding.fingerprint, reason };
   }
   // Path (or rename-tracked path) evidence alone connects two DIFFERENT
   // lines in the same file, which two genuinely unrelated findings in that
@@ -2160,17 +2177,79 @@ function verifyFingerprint(finding, allByStageId, ledger) {
   if (!ledger) {
     return { status: "unverified", value: finding.fingerprint, reason: "no change ledger is available to verify against" };
   }
-  // An unresolved finding can recur without a fix. Prove the same anchor
-  // and require the entire cited file to be untouched since its review;
-  // a path match alone cannot identify a finding within a file.
-  if (m[1] === "repeat-of" && ["defer", "decline", "file"].includes(target.disposition)) {
-    const sameAnchor = Number.isInteger(finding.line) && finding.line > 0 && finding.line === target.line;
+  // An unresolved finding can recur without a fix. Prefer trusted Git
+  // history to map the current anchor line back to the earlier finding's
+  // anchor line with unchanged bytes even when other lines changed in
+  // between; fall back to the ledger-only check when no repo is available
+  // or archived commits are absent. Any unprovable repeat-of against a
+  // deferred, declined, or filed finding is corrected to "new" with the
+  // reason recorded so it never blocks publication or triggers repeat_after_fix.
+  if (isUnresolvedRepeat) {
+    const anchored =
+      Number.isInteger(finding.line) &&
+      finding.line > 0 &&
+      Number.isInteger(target.line) &&
+      target.line > 0;
+    if (!anchored) {
+      return {
+        status: "corrected",
+        value: "new",
+        reason: `cannot prove "${finding.fingerprint}" against ${target.path}:${target.line} (round ${target.round}): finding or target is not line-anchored; corrected to "new"`,
+      };
+    }
+    if (gitContext && gitContext.repoRoot) {
+      if (typeof target.reviewedHead === "string" && gitContext.roundHeads.get(target.round) !== target.reviewedHead) {
+        return {
+          status: "corrected",
+          value: "new",
+          reason: `cannot prove "${finding.fingerprint}" against ${target.path}:${target.line} (round ${target.round}): target reviewed head does not match trusted round ${target.round} head; corrected to "new"`,
+        };
+      }
+      const traced = traceLineOriginInGit(finding, ledger, gitContext, { stopAtRound: target.round });
+      if (traced.ok) {
+        const contentUnchanged =
+          Buffer.isBuffer(traced.originLineContent) &&
+          Buffer.isBuffer(traced.findingLineContent) &&
+          traced.originLineContent.equals(traced.findingLineContent);
+        if (
+          traced.introducedAtRound === null &&
+          traced.originPath === target.path &&
+          traced.originLine === target.line &&
+          contentUnchanged
+        ) {
+          return { status: "verified", value: finding.fingerprint, targetDisposition: target.disposition };
+        }
+        const detail =
+          traced.introducedAtRound !== null
+            ? `line ${finding.line} at "${finding.path}" was introduced in round ${traced.introducedAtRound} after round ${target.round}`
+            : !contentUnchanged
+              ? `line ${finding.line} at "${finding.path}" changed content since round ${target.round}`
+              : `line ${finding.line} at "${finding.path}" maps to ${traced.originPath}:${traced.originLine} in round ${target.round}, not ${target.path}:${target.line}`;
+        return {
+          status: "corrected",
+          value: "new",
+          reason: `cannot prove "${finding.fingerprint}": ${detail}; corrected to "new"`,
+        };
+      }
+      if (!traced.fallbackToLedger) {
+        return {
+          status: "corrected",
+          value: "new",
+          reason: `cannot prove "${finding.fingerprint}" against ${target.path}:${target.line} (round ${target.round}): ${traced.reason}; corrected to "new"`,
+        };
+      }
+    }
+    const sameAnchor = finding.line === target.line;
     const changed = ledgerEntriesForOrigin(originA, finding.round, ledger)
       .some((e) => e.round >= target.round);
     if (sameAnchor && !changed) {
       return { status: "verified", value: finding.fingerprint, targetDisposition: target.disposition };
     }
-    return { status: "unverified", value: finding.fingerprint, reason: "the cited anchor differs or its source changed since the earlier finding" };
+    return {
+      status: "corrected",
+      value: "new",
+      reason: `cannot prove "${finding.fingerprint}" against ${target.path}:${target.line} (round ${target.round}): anchor differs or source changed without trusted Git line proof; corrected to "new"`,
+    };
   }
   const targetsFixEntries = ledgerEntriesForOrigin(originA, finding.round, ledger).filter((e) => e.round === target.round);
   const lineTracesToTargetsFix = targetsFixEntries.some((e) => (e.added_lines || []).includes(finding.line));
@@ -2199,7 +2278,7 @@ function applyVerification(rounds, ledger, { repoRoot = null } = {}) {
         corrections.push({ finding_id: f.id, field: "provenance", asserted: f.provenance, corrected: pv.value, evidence: pv.reason });
       }
 
-      const fv = verifyFingerprint(f, allByStageId, ledger);
+      const fv = verifyFingerprint(f, allByStageId, ledger, gitContext);
       f.verifiedFingerprint = fv.value;
       f.fingerprintStatus = fv.status;
       f.fingerprintTargetDisposition = fv.targetDisposition || null;
@@ -4500,6 +4579,7 @@ export {
   validateAdjudicationSchema,
   assembleLogicalRounds,
   loadLedger,
+  createGitProvenanceContext,
   verifyProvenance,
   verifyFingerprint,
   applyVerification,
