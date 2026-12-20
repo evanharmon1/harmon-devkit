@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Releases are cut manually with `task release:patch|minor|major` (never
 automatically on merge).
 
+## [0.83.0](https://github.com/evanharmon1/harmon-devkit/compare/v0.82.1...v0.83.0) (2026-12-20)
+
+
+### Features
+
+* **dev-flow-support:** rename the bottom model tier to micro, keeping local as an alias ([#2529](https://github.com/evanharmon1/harmon-devkit/issues/2529)) ([4187176](https://github.com/evanharmon1/harmon-devkit/commit/41871761d8966573b5ec5409e33e885cab7c8153))
+* **devflow-policy:** resolve a session-defaults table in the policy reader ([#2523](https://github.com/evanharmon1/harmon-devkit/issues/2523)) ([0834c35](https://github.com/evanharmon1/harmon-devkit/commit/0834c35e2bc6d3b98c54ee25b9c7d65969e3ed86))
+* **orchestrate:** render the status board from slate state in one fixed layout with links ([#2530](https://github.com/evanharmon1/harmon-devkit/issues/2530)) ([6d9a03a](https://github.com/evanharmon1/harmon-devkit/commit/6d9a03a6abe5145791980b9666700d9e3d1d6a6c)), closes [#2515](https://github.com/evanharmon1/harmon-devkit/issues/2515)
+
+
+### Bug Fixes
+
+* **review:** verify provable repeat-of claims and correct unprovable ones ([#2519](https://github.com/evanharmon1/harmon-devkit/issues/2519)) ([9d8dd40](https://github.com/evanharmon1/harmon-devkit/commit/9d8dd409b98a7db9b7983e52ef798afa4b986d93))
+
 ## [0.82.1](https://github.com/evanharmon1/harmon-devkit/compare/v0.82.0...v0.82.1) (2026-12-20)
 
 
