@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Releases are cut manually with `task release:patch|minor|major` (never
 automatically on merge).
 
+## [0.82.1](https://github.com/evanharmon1/harmon-devkit/compare/v0.82.0...v0.82.1) (2026-12-20)
+
+
+### Bug Fixes
+
+* **implement:** record an implementer whose model the registry does not list ([#2503](https://github.com/evanharmon1/harmon-devkit/issues/2503)) ([2b825db](https://github.com/evanharmon1/harmon-devkit/commit/2b825db655b313820ebfb796d482899d8be44bb2))
+* **review:** verify retained original lines against trusted Git history ([#2493](https://github.com/evanharmon1/harmon-devkit/issues/2493)) ([076a3ac](https://github.com/evanharmon1/harmon-devkit/commit/076a3ac08a9534837554e747e6ff9b3f51a214dc))
+* **review:** verify unchanged lines shifted by earlier edits ([#2504](https://github.com/evanharmon1/harmon-devkit/issues/2504)) ([31ba2a5](https://github.com/evanharmon1/harmon-devkit/commit/31ba2a58f6f5ab7eab452ef3217a4707aa6ddb2f))
+
 ## [0.82.0](https://github.com/evanharmon1/harmon-devkit/compare/v0.81.1...v0.82.0) (2026-12-18)
 
 
