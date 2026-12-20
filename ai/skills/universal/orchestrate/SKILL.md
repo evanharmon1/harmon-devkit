@@ -1839,9 +1839,52 @@ and an external merge releases dependents, recomputes the queue, and advances
 only its next eligible head under [Merge queue procedure](#merge-queue-procedure),
 then rechecks stacked live lanes (branches built on another lane's branch or
 with a branch-update dependency), while parked PRs are not caught up.
-Keep a visible per-lane ledger of assignment, fresh state, last progress, and
-next action. Hand off the run record before primary-session
+Render the operator-facing status board through `assets/status-board.mjs`
+(see [Status board](#status-board) below) rather than composing a status table
+by hand. Hand off the run record before primary-session
 context exhaustion so a fresh driver can re-arm the same monitor.
+
+### Status board
+
+Render the slate-wide operator status board from the read-only slate projection
+(`dev-flow-monitor.sh resume`) using `assets/status-board.mjs` and post its
+output **unchanged** (verbatim — never hand-compose, reorder, abbreviate, or
+add a "since the last board" section):
+
+```sh
+node <orchestrate-skill-dir>/assets/status-board.mjs \
+  --slate <slate-id> --repo-root <repo-root>
+```
+
+- **Cadence and triggers.** Post the rendered board at least once per resolved
+  cadence interval and at every lane state change.
+- **Session defaults.** Read the cadence interval from the resolved session
+  defaults in policy when present (`status_board_cadence_minutes`); fall back
+  to `30` minutes when the session-defaults table is absent.
+- **Projection-only source.** `assets/status-board.mjs` reads lane state
+  exclusively from `dev-flow-monitor.sh resume` and never re-reads `run.json`,
+  pass files, adjudication files, lane status files, or watcher state files
+  itself. Where the projection reports a fact as missing, stale, or in
+  conflict, or requires a live check, the board prints `unknown` or names the
+  live check rather than a default.
+- **Fixed layout.** The renderer always emits four parts in this fixed order:
+  1. Slate bar (code-fenced plain characters, no emoji): slate id,
+     `done`-of-total bar (never `merged`), working lanes and in-flight issues
+     against the plan caps, and elapsed time.
+  2. Lane table (five fixed columns: `Lane`, `Stage`, `Track`, `PR`, `Next`).
+     `Stage` carries the round against its cap where the projection states it;
+     `Track` draws stage progress from the lane's actual stage list using `●`,
+     `◉`, and `○` (never a percentage); `Next` comes from the projection's next
+     action.
+  3. Links — the full URL of every pull request and issue the board prints,
+     including any reference inside a title or summary.
+  4. Needs you — always last, always present (`Needs you: none` when nothing is
+     waiting). Never tells the operator to merge: a promoted pull request is
+     listed as promoted, with its URL, for a live check.
+- **Glyph placement.** Emoji appear only in Markdown table cells; any aligned
+  fixed-width block is wrapped in a code fence and uses plain characters only.
+  The renderer holds the glyph legend as data from `AGENTS.md` § "Stage
+  Ledger".
 
 Resolve the shared run directory with `git rev-parse --git-common-dir`, never by
 appending to a worktree's `.git` path (which is a file in linked worktrees).
