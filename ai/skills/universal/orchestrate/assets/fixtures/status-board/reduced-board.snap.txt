@@ -1,14 +1,14 @@
 ```text
-slate-reduced-demo ▰▰▱▱▱▱▱▱▱▱▱▱ 1/6 done · lanes 2/4 · in-flight 3/4 · 1h30m
+slate-reduced-demo ▰▰▱▱▱▱▱▱▱▱▱▱ 1/6 done · lanes 2/4 recorded · in-flight 3/4 recorded · 1h30m
 ```
 
 | Lane | Stage | Track | PR | Next |
 | --- | --- | --- | --- | --- |
-| #101 Add board follow-up to #42 | ⚔️ challenge 2/5 | ●●◉○○○ | none | answer DR-101-push (live check) |
+| #101 Add board follow-up to #42 | ⚔️ challenge · 2/5 adjudicated | ●●◉○○○ | none | answer DR-101-push (live check) |
 | #102 Verify integration state | 🚢 integration unknown | ●●●●●◉ | #302 | await lane (live check) |
 | #104 Capped challenge run | ⛔ ended (capped) | ●●◉○○○ | none | check ended run (capped) |
 | #103 Ship promoted PR | 🏁 promoted | ●●●●●● | #303 | live check promoted PR |
-| #105 Queued next task | ⏳ queued | ○○○○○○ | none | dispatch (live check) |
+| #105 Queued next task | ⏳ queued | ○○○○○○ | none | check the ready set |
 
 Links:
 - Issue #42: https://github.com/acme/demo/issues/42

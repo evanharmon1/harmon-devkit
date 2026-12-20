@@ -305,10 +305,14 @@ function main() {
       title: issueEntry?.title ?? null,
       url: issueEntry?.url ?? null,
     }
-    const lanePolicy = plan.lane_profiles?.find(entry => entry.lane === lane.lane)?.policy
-      ?? retainedEntries.get(runId)?.policy
-      ?? plan.policy
-    const laneCaps = lanePolicy?.caps ?? null
+    const planPr = Number.isSafeInteger(issueEntry?.pr) && issueEntry.pr > 0
+      ? {
+          number: issueEntry.pr,
+          url: typeof issueEntry.url === 'string' && /\/issues\/[1-9][0-9]*\/?$/.test(issueEntry.url)
+            ? issueEntry.url.replace(/\/issues\/[1-9][0-9]*\/?$/, `/pull/${issueEntry.pr}`)
+            : (issueMeta.repo ? `https://github.com/${issueMeta.repo}/pull/${issueEntry.pr}` : null),
+        }
+      : null
     const retainedState = retainedEntries.get(runId)?.state ?? null
     try {
       const activeFile = join(root, 'active', `${digest(lane.branch)}.json`)
@@ -317,7 +321,7 @@ function main() {
         if (retained.has(runId) || evidence === 'indeterminate') {
           throw new Error('missing run record with surviving dispatch evidence')
         }
-        result.undispatched.push({ lane: lane.lane, run_id: runId, issue: issueMeta, caps: laneCaps })
+        result.undispatched.push({ lane: lane.lane, run_id: runId, issue: issueMeta })
         continue
       }
       validateFile('run', runFile, runFile)
@@ -338,7 +342,7 @@ function main() {
         started_at: run.started_at,
         issue: issueMeta,
         harness: null,
-        generation, branch: lane.branch, pr: run.pr, outcome: run.outcome,
+        generation, branch: lane.branch, pr: run.pr, plan_pr: planPr, outcome: run.outcome,
         promotion: run.promotion ? { head: run.promotion.head, promoted_at: run.promotion.promoted_at } : null,
         retained_state: retainedState,
         unreconciled_reservations: monitor?.actions.filter(action => action.state === 'reserved') ?? [],
