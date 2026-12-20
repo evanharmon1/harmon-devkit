@@ -1948,7 +1948,14 @@ const v3BaseText = readFileSync(v3BasePath, "utf8");
 const corpus = JSON.parse(readFileSync(casesPath, "utf8"));
 
 assert.ok(corpus.valid.length >= 8, "expected at least 8 valid session_defaults fixture cases");
-assert.ok(corpus.invalid.length >= 50, "expected comprehensive invalid, cross-field, and gate-bypass fixture cases");
+assert.ok(corpus.invalid.length >= 40, "expected comprehensive invalid, cross-field, and gate-bypass fixture cases");
+
+const REMOVED_END_KEYS = ["end_condition", "end_merge_ready_count", "end_wall_clock_minutes"];
+const assertNoRemovedKeys = (obj, label) => {
+  for (const removed of REMOVED_END_KEYS) {
+    assert.equal(Object.hasOwn(obj, removed), false, `${label} must not contain removed key ${removed}`);
+  }
+};
 
 const baseTextFor = (schema) => (schema === "v3" ? v3BaseText : v2BaseText);
 const composeToml = (schema, snippet, position = "bottom") => (
@@ -1956,10 +1963,12 @@ const composeToml = (schema, snippet, position = "bottom") => (
 );
 const parseWithSnippet = (schema, snippet, position = "bottom") => parseToml(composeToml(schema, snippet, position));
 
-// 1. Valid cases (v2, v3, absent table, empty table, partial overrides, end-condition thresholds, full table, subtable syntax).
+// 1. Valid cases (v2, v3, absent table, empty table, partial overrides, all on_usage_limit values, full table, subtable syntax).
+const seenUsageLimitValues = new Set();
 for (const tc of corpus.valid) {
   const doc = parseWithSnippet(tc.schema, tc.toml, tc.position);
   const resolved = resolvePolicy(doc, tc.schema === "v3" ? { acceptSchemaV3: true } : {});
+  assertNoRemovedKeys(resolved.session_defaults, tc.name);
   if (tc.schema === "v3") {
     for (const [key, expectedVal] of Object.entries(tc.expect)) {
       assert.deepEqual(
@@ -1973,16 +1982,32 @@ for (const tc of corpus.valid) {
       Object.keys(tc.expect).sort(),
       `${tc.name}: v3 keys exact`,
     );
+    seenUsageLimitValues.add(resolved.session_defaults.on_usage_limit.value);
   } else {
     assert.deepEqual(resolved.session_defaults, tc.expect, `${tc.name}: v2 session_defaults`);
     validateResolvedPolicy(resolved);
+    seenUsageLimitValues.add(resolved.session_defaults.on_usage_limit);
   }
 }
+assert.deepEqual(
+  [...seenUsageLimitValues].sort(),
+  ["pause-until-reset", "switch-family", "wrap-up"],
+  "valid fixtures must cover all three on_usage_limit values",
+);
+const cliText = spawnSync(process.execPath, [readerPath, "resolve", "--policy", v2BasePath], { encoding: "utf8" });
+assert.ok([0, 3].includes(cliText.status), `CLI text resolve unexpected exit ${cliText.status}: ${cliText.stderr}`);
+const sdTextLine = cliText.stdout.split("\n").find((line) => line.startsWith("session_defaults:"));
+assert.ok(sdTextLine, "CLI text output must include session_defaults line");
+for (const removed of REMOVED_END_KEYS) {
+  assert.equal(sdTextLine.includes(removed), false, `CLI text line must omit removed key ${removed}`);
+}
+assert.ok(sdTextLine.includes("on_usage_limit=pause-until-reset"), "CLI text line must include on_usage_limit default");
 console.log(`  ✓ ${corpus.valid.length} valid [session_defaults] fixture cases resolved as expected`);
 
 // 2. Absent policy fallback and historical decode always resolve to documented defaults.
 const absentResolved = resolveAbsentPolicy();
 assert.deepEqual(absentResolved.session_defaults, DEFAULT_SESSION_DEFAULTS, "absent policy resolves documented defaults");
+assertNoRemovedKeys(absentResolved.session_defaults, "absentResolved.session_defaults");
 const legacyDoc = parseToml(`
 default_rigor = "standard"
 default_method = "plan"
@@ -2004,6 +2029,7 @@ assert.deepEqual(
   DEFAULT_SESSION_DEFAULTS,
   "historical decode ignores any branch/legacy session_defaults and uses built-in defaults",
 );
+assertNoRemovedKeys(historicalResolved.session_defaults, "historicalResolved.session_defaults");
 // Direct resolveSessionDefaults mutability isolation check.
 const directDefaults = resolveSessionDefaults(null);
 directDefaults.always_ask.push("family-fallback");
@@ -2011,14 +2037,20 @@ directDefaults.teardown_after_merge.tabs = false;
 assert.deepEqual(resolveSessionDefaults(null), DEFAULT_SESSION_DEFAULTS, "defaults are not mutated across calls");
 console.log("  ✓ absent-policy fallback, historical decode, and default isolation verified");
 
-// 3. Invalid cases: unknown keys, out-of-range values, wrong types, cross-field rules, and gate/approval bypass attempts.
+// 3. Invalid cases: unknown keys (including removed end-condition keys and escaped newlines), out-of-range values, wrong types, cross-field rules, and gate/approval bypass attempts.
 const categoryCounts = new Map();
+const seenInvalidNames = new Set();
 for (const tc of corpus.invalid) {
   categoryCounts.set(tc.category, (categoryCounts.get(tc.category) ?? 0) + 1);
+  seenInvalidNames.add(tc.name);
   const doc = parseWithSnippet(tc.schema, tc.toml, tc.position);
+  let thrown = null;
   assert.throws(
     () => resolvePolicy(doc, tc.schema === "v3" ? { acceptSchemaV3: true } : {}),
-    (err) => err instanceof PolicyError && err.message.includes(tc.error_match),
+    (err) => {
+      thrown = err;
+      return err instanceof PolicyError && err.message.includes(tc.error_match);
+    },
     `${tc.name}: expected PolicyError matching ${JSON.stringify(tc.error_match)}`,
   );
   // Also verify CLI exits 1 on refusal.
@@ -2027,10 +2059,74 @@ for (const tc of corpus.invalid) {
   const cli = spawnSync(process.execPath, [readerPath, "resolve", "--policy", tmpFile, "--json"], { encoding: "utf8" });
   assert.equal(cli.status, 1, `${tc.name}: CLI must exit 1, got ${cli.status} (${cli.stderr})`);
   assert.ok(cli.stderr.includes(tc.error_match), `${tc.name}: CLI stderr missing ${JSON.stringify(tc.error_match)}: ${cli.stderr}`);
+  if (tc.name.includes("escaped-newline")) {
+    assert.equal(thrown.message.includes("\n"), false, `${tc.name}: PolicyError message must stay single-line`);
+    assert.equal(cli.stderr.trimEnd().includes("\n"), false, `${tc.name}: CLI stderr diagnostic must stay single-line`);
+  }
 }
-assert.ok((categoryCounts.get("unknown-key") ?? 0) >= 4, "must test unknown keys including retired heartbeat_minutes");
-assert.ok((categoryCounts.get("out-of-range") ?? 0) >= 12, "must test out-of-range values");
-assert.ok((categoryCounts.get("cross-field") ?? 0) >= 8, "must test cross-field rules");
+// Verify every code point outside printable ASCII (0x20 to 0x7E) in an unknown key
+// (including 0x85, 0x2028, 0x2029, and astral 0x1F600) yields a single-line printable-ASCII
+// diagnostic on both [session_defaults] and teardown_after_merge.
+const PRINTABLE_ASCII_LINE = /^[\x20-\x7E]+$/;
+for (const codePoint of [0x85, 0x2028, 0x2029, 0x1f600]) {
+  const ch = String.fromCodePoint(codePoint);
+  const hexLabel = codePoint.toString(16);
+  const tomlEsc =
+    codePoint > 0xffff
+      ? `${String.fromCharCode(0x5c)}U${hexLabel.padStart(8, "0")}`
+      : `${String.fromCharCode(0x5c)}u${hexLabel.padStart(4, "0")}`;
+  const cases = [
+    {
+      label: `session_defaults-0x${hexLabel}`,
+      key: `bad${ch}key`,
+      toml: `[session_defaults]\n"bad${tomlEsc}key" = true\n`,
+      directDoc: { session_defaults: { [`bad${ch}key`]: true } },
+      prefix: "unknown key(s): ",
+    },
+    {
+      label: `teardown-0x${hexLabel}`,
+      key: `bad${ch}sub`,
+      toml: `[session_defaults]\nteardown_after_merge = { "bad${tomlEsc}sub" = true }\n`,
+      directDoc: { session_defaults: { teardown_after_merge: { [`bad${ch}sub`]: true } } },
+      prefix: "teardown_after_merge contains unknown key(s): ",
+    },
+  ];
+  for (const uc of cases) {
+    let thrown = null;
+    assert.throws(
+      () => resolveSessionDefaults(uc.directDoc),
+      (err) => {
+        thrown = err;
+        return err instanceof PolicyError && err.message.includes(uc.prefix);
+      },
+      `${uc.label}: expected PolicyError with ${uc.prefix}`,
+    );
+    assert.match(thrown.message, PRINTABLE_ASCII_LINE, `${uc.label}: PolicyError must be one printable-ASCII line`);
+    const escapedStart = thrown.message.indexOf(uc.prefix) + uc.prefix.length;
+    const escapedToken = thrown.message.slice(escapedStart, thrown.message.indexOf("; allowed keys", escapedStart));
+    assert.equal(JSON.parse(escapedToken), uc.key, `${uc.label}: escaped unknown key must round-trip via JSON.parse`);
+
+    const tmpFile = path.join(scratchDir, `sd-invalid-${uc.label}.toml`);
+    writeFileSync(tmpFile, composeToml("v2", uc.toml));
+    const cli = spawnSync(process.execPath, [readerPath, "resolve", "--policy", tmpFile, "--json"], { encoding: "utf8" });
+    assert.equal(cli.status, 1, `${uc.label}: CLI must exit 1, got ${cli.status} (${cli.stderr})`);
+    const stderrBody = cli.stderr.trimEnd();
+    assert.match(stderrBody, PRINTABLE_ASCII_LINE, `${uc.label}: CLI stderr must be one printable-ASCII line`);
+    assert.ok(stderrBody.includes(escapedToken), `${uc.label}: CLI stderr missing ${escapedToken}: ${cli.stderr}`);
+  }
+}
+for (const requiredName of [
+  "unknown-key-removed-end-condition",
+  "unknown-key-removed-end-merge-ready-count",
+  "unknown-key-removed-end-wall-clock-minutes",
+  "unknown-key-escaped-newline",
+  "unknown-teardown-key-escaped-newline",
+]) {
+  assert.ok(seenInvalidNames.has(requiredName), `missing required invalid fixture ${requiredName}`);
+}
+assert.ok((categoryCounts.get("unknown-key") ?? 0) >= 9, "must test unknown keys including removed end-condition keys and escaped newlines");
+assert.ok((categoryCounts.get("out-of-range") ?? 0) >= 10, "must test out-of-range values");
+assert.ok((categoryCounts.get("cross-field") ?? 0) >= 2, "must test teardown cross-field rules");
 assert.ok((categoryCounts.get("gate-or-approval-bypass") ?? 0) >= 15, "must test gate/handoff/approval bypass refusals");
 console.log(
   `  ✓ ${corpus.invalid.length} invalid [session_defaults] cases refused ` +
@@ -2055,7 +2151,7 @@ writeFileSync(
 );
 writeFileSync(
   branchBadFile,
-  `${v2BaseText}\n[session_defaults]\nend_condition = "promote"\n`,
+  `${v2BaseText}\n[session_defaults]\nlane_permission_prompts = "always-allow"\n`,
 );
 
 // 4a. New reader on both sides: merge base omits [session_defaults], branch adds valid edits -> defaults govern.
@@ -2093,7 +2189,7 @@ assert.throws(
   () => resolvePolicy(parseToml(readFileSync(branchBadFile, "utf8")), {
     mergeBaseDoc: parseToml(readFileSync(mbCustomFile, "utf8")),
   }),
-  (err) => err instanceof PolicyError && err.message.includes("end_condition"),
+  (err) => err instanceof PolicyError && err.message.includes("lane_permission_prompts"),
 );
 
 // 4e. New reader on both sides: --merge-base-policy-absent governs with built-in defaults while validating the branch copy.
@@ -2110,47 +2206,51 @@ assert.equal(v3MbResolved.source, "merge-base");
 assert.deepEqual(v3MbResolved.session_defaults.status_board_cadence_minutes, { value: 60, source: "default" });
 console.log("  ✓ new-reader-on-both-sides checks passed across v2, v3, absent-base, and CLI paths");
 
-// 5. validateResolvedPolicy backward compatibility, nullable end thresholds, and tamper refusal.
+// 5. validateResolvedPolicy backward compatibility (including 0834c35e retired keys) and tamper refusal.
 const olderProjection = structuredClone(resolvePolicy(parseToml(v2BaseText)));
 delete olderProjection.session_defaults;
 validateResolvedPolicy(olderProjection);
 
-const countModeResolved = resolvePolicy(
-  parseToml(`${v2BaseText}\n[session_defaults]\nend_condition = "merge-ready-count"\nend_merge_ready_count = 3\n`),
-);
-validateResolvedPolicy(countModeResolved);
+// Resolved policy shaped like the 0834c35e reader's output (carrying the three retired
+// end-condition keys) must be accepted with those three keys ignored and absent from the return value.
+const prevReaderDefault = structuredClone(resolvePolicy(parseToml(v2BaseText)));
+prevReaderDefault.session_defaults.end_condition = "slate-done";
+prevReaderDefault.session_defaults.end_merge_ready_count = null;
+prevReaderDefault.session_defaults.end_wall_clock_minutes = null;
+const validatedPrevDefault = validateResolvedPolicy(prevReaderDefault);
+assertNoRemovedKeys(validatedPrevDefault.session_defaults, "validatedPrevDefault.session_defaults");
+assert.deepEqual(validatedPrevDefault.session_defaults, DEFAULT_SESSION_DEFAULTS);
+assert.equal(prevReaderDefault.session_defaults.end_condition, "slate-done", "validator must not mutate caller input");
 
-const wallClockModeResolved = resolvePolicy(
-  parseToml(`${v2BaseText}\n[session_defaults]\nend_condition = "wall-clock"\nend_wall_clock_minutes = 240\n`),
+const prevReaderNonDefault = structuredClone(
+  resolvePolicy(parseToml(`${v2BaseText}\n[session_defaults]\non_usage_limit = "switch-family"\n`)),
 );
-validateResolvedPolicy(wallClockModeResolved);
+prevReaderNonDefault.session_defaults.end_condition = "wall-clock";
+prevReaderNonDefault.session_defaults.end_merge_ready_count = null;
+prevReaderNonDefault.session_defaults.end_wall_clock_minutes = 240;
+const validatedPrevNonDefault = validateResolvedPolicy(prevReaderNonDefault);
+assertNoRemovedKeys(validatedPrevNonDefault.session_defaults, "validatedPrevNonDefault.session_defaults");
+assert.equal(validatedPrevNonDefault.session_defaults.on_usage_limit, "switch-family");
+
+const tamperedUnknownKey = structuredClone(prevReaderDefault);
+tamperedUnknownKey.session_defaults.unknown_extra = true;
+assert.throws(
+  () => validateResolvedPolicy(tamperedUnknownKey),
+  (err) => err instanceof PolicyError && err.message.includes('unknown key(s): "unknown_extra"'),
+);
+
+const tamperedPrevMissingCurrent = structuredClone(prevReaderDefault);
+delete tamperedPrevMissingCurrent.session_defaults.status_board_cadence_minutes;
+assert.throws(
+  () => validateResolvedPolicy(tamperedPrevMissingCurrent),
+  (err) => err instanceof PolicyError && err.message.includes("session_defaults is incomplete or noncanonical"),
+);
 
 const tamperedMissingKey = structuredClone(resolvePolicy(parseToml(v2BaseText)));
 delete tamperedMissingKey.session_defaults.status_board_cadence_minutes;
 assert.throws(
   () => validateResolvedPolicy(tamperedMissingKey),
   (err) => err instanceof PolicyError && err.message.includes("session_defaults is incomplete or noncanonical"),
-);
-
-const tamperedMissingNullable = structuredClone(resolvePolicy(parseToml(v2BaseText)));
-delete tamperedMissingNullable.session_defaults.end_merge_ready_count;
-assert.throws(
-  () => validateResolvedPolicy(tamperedMissingNullable),
-  (err) => err instanceof PolicyError && err.message.includes("session_defaults is incomplete or noncanonical"),
-);
-
-const tamperedMismatchCount = structuredClone(resolvePolicy(parseToml(v2BaseText)));
-tamperedMismatchCount.session_defaults.end_merge_ready_count = 3;
-assert.throws(
-  () => validateResolvedPolicy(tamperedMismatchCount),
-  (err) => err instanceof PolicyError && err.message.includes("end_merge_ready_count is only allowed"),
-);
-
-const tamperedNullForCountMode = structuredClone(countModeResolved);
-tamperedNullForCountMode.session_defaults.end_merge_ready_count = null;
-assert.throws(
-  () => validateResolvedPolicy(tamperedNullForCountMode),
-  (err) => err instanceof PolicyError && err.message.includes('end_condition "merge-ready-count" requires end_merge_ready_count'),
 );
 
 const tamperedTeardownBranchWithoutWorktree = structuredClone(resolvePolicy(parseToml(v2BaseText)));
@@ -2160,13 +2260,6 @@ assert.throws(
   (err) => err instanceof PolicyError && err.message.includes("branches = true when worktrees = false"),
 );
 
-const tamperedUsageLimitContradiction = structuredClone(resolvePolicy(parseToml(v2BaseText)));
-tamperedUsageLimitContradiction.session_defaults.end_condition = "usage-limit";
-assert.throws(
-  () => validateResolvedPolicy(tamperedUsageLimitContradiction),
-  (err) => err instanceof PolicyError && err.message.includes('end_condition "usage-limit" requires on_usage_limit "wrap-up"'),
-);
-
 const tamperedMissingTeardown = structuredClone(resolvePolicy(parseToml(v2BaseText)));
 delete tamperedMissingTeardown.session_defaults.teardown_after_merge.tabs;
 assert.throws(
@@ -2174,11 +2267,12 @@ assert.throws(
   (err) => err instanceof PolicyError && err.message.includes("session_defaults is incomplete or noncanonical"),
 );
 
-// Verify exported metadata matches DEFAULT_SESSION_DEFAULTS.
-assert.equal(SESSION_DEFAULT_BOUNDS.end_merge_ready_count.min, 1);
-assert.equal(SESSION_DEFAULT_BOUNDS.end_merge_ready_count.max, 100);
-assert.equal(SESSION_DEFAULT_BOUNDS.end_wall_clock_minutes.min, 1);
-assert.equal(SESSION_DEFAULT_BOUNDS.end_wall_clock_minutes.max, 10080);
+// Verify exported metadata matches DEFAULT_SESSION_DEFAULTS and omits removed keys.
+assertNoRemovedKeys(DEFAULT_SESSION_DEFAULTS, "DEFAULT_SESSION_DEFAULTS");
+assertNoRemovedKeys(SESSION_DEFAULT_ENUMS, "SESSION_DEFAULT_ENUMS");
+assertNoRemovedKeys(SESSION_DEFAULT_BOUNDS, "SESSION_DEFAULT_BOUNDS");
+assert.equal(DEFAULT_SESSION_DEFAULTS.on_usage_limit, "pause-until-reset");
+assert.deepEqual(SESSION_DEFAULT_ENUMS.on_usage_limit, ["pause-until-reset", "switch-family", "wrap-up"]);
 assert.equal(SESSION_DEFAULT_BOUNDS.status_board_cadence_minutes.min, 1);
 assert.equal(SESSION_DEFAULT_BOUNDS.status_board_cadence_minutes.max, 1440);
 assert.deepEqual(SESSION_DEFAULT_MANDATORY_ALWAYS_ASK, ["scope-changes", "cap-overrides"]);
@@ -2193,17 +2287,21 @@ else
     sed 's/^/    /' "$scratch/session-defaults.log" >&2
 fi
 
-# Trusted merge-base path checks for [session_defaults] (harmon-devkit#2511):
-# materialize the merge-base reader and its lib/ via `git show`, run THAT
-# reader by path against branch policies that edit [session_defaults], and
-# assert what each merge-base reader actually does.
-echo "==> [session_defaults] trusted merge-base reader path (pre-table and post-rollout)"
+# Merge-base reader behavior checks for [session_defaults] (harmon-devkit#2511,
+# harmon-devkit#2524).
+# Scope limit: this test selects and invokes the materialized merge-base reader
+# itself via `git show`. It proves what the older (Part A) and table-aware
+# (Part B) merge-base readers actually do with `[session_defaults]` when
+# invoked against branch edits; it does NOT prove that the shipped skill
+# recipes select the merge-base reader rather than the branch copy.
+echo "==> [session_defaults] merge-base reader behavior (pre-table and post-rollout)"
 
 # Part A: Real pre-table merge-base reader (commit 00533ffe, v0.82.1) from
-# repository history. Proves the rollout limitation documented in
-# docs/guides/devflow.md: a merge-base reader that predates [session_defaults]
-# ignores the table (even on a misspelled key), while the new reader run
-# directly on that branch policy refuses the typo with exit 1.
+# repository history. Proves what the older reader does with [session_defaults]
+# (as documented in docs/guides/devflow.md: v2 ignores it even on a misspelled
+# key, v3 refuses it as unknown), while the new reader run directly on that
+# branch policy refuses the typo with exit 1. Does not prove shipped recipes
+# select the merge-base reader.
 pretable_commit="00533ffee41305e454a3c318fb790958892b52ce"
 pretable_asset_dir="ai/skills/universal/dev-flow-support/assets"
 if git -C "$repo_root" cat-file -e "${pretable_commit}^{commit}" 2>/dev/null; then
@@ -2285,7 +2383,7 @@ process.exit(r.source === "merge-base" && !("session_defaults" in r) ? 0 : 1);
         err "materialized pre-table merge-base reader on v3 [session_defaults] (exit $pre_v3_st): $(head -2 "$scratch/sd-pre-v3.err")"
     fi
 
-    if [ "$new_typo_st" -eq 1 ] && grep -Fq 'unknown key(s): status_board_cadence' "$scratch/sd-new-typo.err"; then
+    if [ "$new_typo_st" -eq 1 ] && grep -Fq 'unknown key(s): "status_board_cadence"' "$scratch/sd-new-typo.err"; then
         echo "  ✓ new branch reader run directly refuses that same misspelled [session_defaults] key (exit 1)"
     else
         err "new branch reader on misspelled [session_defaults] key (exit $new_typo_st): $(head -2 "$scratch/sd-new-typo.err")"
@@ -2296,12 +2394,13 @@ else
     err "expected pre-table commit ${pretable_commit:0:8} to exist in non-shallow repository"
 fi
 
-# Part B: Post-rollout trusted merge-base path in a scratch git repo. The merge
-# base commits the table-aware reader + lib/; every branch commit replaces its
-# branch copy of devflow-policy.mjs with a sabotage stub so any accidental
-# execution of the branch reader would fail loudly. The caller materializes the
-# merge-base reader and its lib/ with `git show <merge-base>:<path>`, resolves
-# the merge-base policy via lib/merge-base-policy.sh, and runs THAT reader.
+# Part B: Post-rollout table-aware merge-base reader in a scratch git repo.
+# Proves what the table-aware merge-base reader does when invoked directly
+# against branch [session_defaults] edits (governing from the merge-base table,
+# refusing invalid branch edits, and never executing the branch's sabotaged
+# reader copy). Because run_sd_trusted_mb selects and invokes the merge-base
+# reader itself, this proves reader + merge-base-policy.sh behavior only — it
+# does NOT prove that the shipped skill recipes select the merge-base reader.
 sd_mbrepo="$scratch/sd-mbrepo"
 rm -rf "$sd_mbrepo"
 make_repo "$sd_mbrepo" "$support/devflow-policy.mjs"
@@ -2342,10 +2441,10 @@ cp "$support"/lib/* "$sd_mbrepo/scripts/lib/"
     printf '%s\n' 'throw new Error("branch reader must not execute on trusted merge-base path");' >scripts/devflow-policy.mjs
     {
         cat "$fixtures/policy.toml"
-        printf '\n[session_defaults]\nend_condition = "promote"\n'
+        printf '\n[session_defaults]\nlane_permission_prompts = "always-allow"\n'
     } >.devflow.toml
     git add scripts/devflow-policy.mjs .devflow.toml
-    git commit -q -m "branch attempts gate-bypassing end_condition"
+    git commit -q -m "branch attempts approval-bypassing lane_permission_prompts"
 
     git checkout -q -b base-notable base-custom
     cp "$fixtures/policy.toml" .devflow.toml
@@ -2371,34 +2470,43 @@ cp "$support"/lib/* "$sd_mbrepo/scripts/lib/"
     git commit -q -m "branch adds misspelled session_defaults over table-less base"
 )
 
+# Materialize the shared merge-base reader and supporting files once from
+# base-custom (identical across base-custom and base-notable), then invoke that
+# reader directly against each branch's merge-base policy. This proves what the
+# merge-base reader does with [session_defaults]; it does not prove that the
+# shipped skill recipes select the merge-base reader.
+sd_mb_reader_dir="$scratch/sd-mb-trusted-reader"
+rm -rf "$sd_mb_reader_dir"
+mkdir -p "$sd_mb_reader_dir/scripts/lib"
+(
+    cd "$sd_mbrepo"
+    git show "base-custom:scripts/devflow-policy.mjs" >"$sd_mb_reader_dir/scripts/devflow-policy.mjs"
+    git show "base-custom:agent-registry.json" >"$sd_mb_reader_dir/agent-registry.json"
+    git show "base-custom:Taskfile.yml" >"$sd_mb_reader_dir/Taskfile.yml"
+    while IFS= read -r lib_rel; do
+        [ -n "$lib_rel" ] || continue
+        git show "base-custom:${lib_rel}" >"$sd_mb_reader_dir/scripts/lib/${lib_rel##*/}"
+    done < <(git ls-tree -r --name-only base-custom -- scripts/lib)
+)
+
 run_sd_trusted_mb() {
     local base_ref="$1" head_ref="$2" out_file="$3" err_file="$4"
-    local mb trusted_dir mb_state lib_rel lib_base
-    trusted_dir="$scratch/sd-mb-trusted-${head_ref}"
-    rm -rf "$trusted_dir"
-    mkdir -p "$trusted_dir/scripts/lib"
+    local mb mb_policy mb_state
+    mb_policy="$scratch/sd-mb-policy-${head_ref}.toml"
     (
         cd "$sd_mbrepo"
         git checkout -q "$head_ref"
         mb="$(git merge-base "$base_ref" HEAD)"
-        git show "${mb}:scripts/devflow-policy.mjs" >"$trusted_dir/scripts/devflow-policy.mjs"
-        git show "${mb}:agent-registry.json" >"$trusted_dir/agent-registry.json"
-        git show "${mb}:Taskfile.yml" >"$trusted_dir/Taskfile.yml"
-        while IFS= read -r lib_rel; do
-            [ -n "$lib_rel" ] || continue
-            lib_base="${lib_rel##*/}"
-            git show "${mb}:${lib_rel}" >"$trusted_dir/scripts/lib/$lib_base"
-        done < <(git ls-tree -r --name-only "$mb" -- scripts/lib)
-        mb_state="$(bash "$trusted_dir/scripts/lib/merge-base-policy.sh" "$mb" \
-            "$trusted_dir/scripts/devflow-policy.mjs" "$trusted_dir/devflow.toml" .devflow.toml)"
+        mb_state="$(bash "$sd_mb_reader_dir/scripts/lib/merge-base-policy.sh" "$mb" \
+            "$sd_mb_reader_dir/scripts/devflow-policy.mjs" "$mb_policy" .devflow.toml)"
         [ "$mb_state" = "present" ] || {
             echo "unexpected merge-base-policy state: $mb_state" >&2
             exit 2
         }
-        node "$trusted_dir/scripts/devflow-policy.mjs" resolve \
-            --policy .devflow.toml --merge-base-policy "$trusted_dir/devflow.toml" \
-            --merge-base-registry "$trusted_dir/agent-registry.json" --registry agent-registry.json \
-            --taskfile-dir "$trusted_dir" --json
+        node "$sd_mb_reader_dir/scripts/devflow-policy.mjs" resolve \
+            --policy .devflow.toml --merge-base-policy "$mb_policy" \
+            --merge-base-registry "$sd_mb_reader_dir/agent-registry.json" --registry agent-registry.json \
+            --taskfile-dir "$sd_mb_reader_dir" --json
     ) >"$out_file" 2>"$err_file"
 }
 
@@ -2431,14 +2539,14 @@ else
     err "materialized table-aware merge-base reader on branch-valid (exit $sd_mb_valid_st): $(head -2 "$scratch/sd-mb-valid.err")"
 fi
 
-if [ "$sd_mb_typo_st" -eq 1 ] && grep -Fq 'unknown key(s): status_board_cadence' "$scratch/sd-mb-typo.err"; then
+if [ "$sd_mb_typo_st" -eq 1 ] && grep -Fq 'unknown key(s): "status_board_cadence"' "$scratch/sd-mb-typo.err"; then
     echo "  ✓ materialized table-aware merge-base reader refuses misspelled branch [session_defaults] key (exit 1)"
 else
     err "materialized table-aware merge-base reader on branch-misspelled (exit $sd_mb_typo_st): $(head -2 "$scratch/sd-mb-typo.err")"
 fi
 
-if [ "$sd_mb_bypass_st" -eq 1 ] && grep -Fq 'end_condition' "$scratch/sd-mb-bypass.err"; then
-    echo "  ✓ materialized table-aware merge-base reader refuses gate-bypassing branch [session_defaults] edit (exit 1)"
+if [ "$sd_mb_bypass_st" -eq 1 ] && grep -Fq 'lane_permission_prompts' "$scratch/sd-mb-bypass.err"; then
+    echo "  ✓ materialized table-aware merge-base reader refuses approval-bypassing branch [session_defaults] edit (exit 1)"
 else
     err "materialized table-aware merge-base reader on branch-bypass (exit $sd_mb_bypass_st): $(head -2 "$scratch/sd-mb-bypass.err")"
 fi
@@ -2458,7 +2566,7 @@ else
     err "materialized table-aware merge-base reader on branch-add-valid (exit $sd_mb_add_valid_st): $(head -2 "$scratch/sd-mb-add-valid.err")"
 fi
 
-if [ "$sd_mb_add_typo_st" -eq 1 ] && grep -Fq 'unknown key(s): status_board_cadence' "$scratch/sd-mb-add-typo.err"; then
+if [ "$sd_mb_add_typo_st" -eq 1 ] && grep -Fq 'unknown key(s): "status_board_cadence"' "$scratch/sd-mb-add-typo.err"; then
     echo "  ✓ materialized table-aware merge-base reader over table-less merge base refuses misspelled branch [session_defaults] key (exit 1)"
 else
     err "materialized table-aware merge-base reader on branch-add-typo (exit $sd_mb_add_typo_st): $(head -2 "$scratch/sd-mb-add-typo.err")"

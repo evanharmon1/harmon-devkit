@@ -331,17 +331,15 @@ const BUILTIN_STRATEGY_DEFAULT = Object.freeze({
 // ── Session defaults — orchestrate start-of-session intake defaults (#2511) ──
 // Optional [session_defaults] table governing how an orchestration session
 // behaves around the execution policy (dispatch order, slot refill, mid-session
-// additions, end condition and its count/wall-clock threshold, usage-limit
-// behavior, follow-up filing, additive always-ask triggers, lane permission
-// prompts, escalation channel, post-merge teardown, retro, status board
-// posting cadence, and status board style).
+// additions, usage-limit behavior, follow-up filing, additive always-ask
+// triggers, lane permission prompts, escalation channel, post-merge teardown,
+// retro, status board posting cadence, and status board style).
 //
 // Session behavior only — never gates: no key or value here may skip a
 // deterministic gate, a handoff-check condition, or a mandatory human approval.
 // Enumerations are closed so gate-bypassing or approval-skipping settings
-// (such as an end condition that promotes, a permission prompt mode that
-// widens to always-allow, or removing mandatory human approvals from
-// always_ask) are unrepresentable and refused.
+// (such as a permission prompt mode that widens to always-allow, or removing
+// mandatory human approvals from always_ask) are unrepresentable and refused.
 //
 // An operator's per-slate intake answer overrides these defaults (and any
 // off-default selection is disclosed in the PR body). Under the merge-base
@@ -357,7 +355,6 @@ export const SESSION_DEFAULT_ENUMS = Object.freeze({
     "as-listed",
   ]),
   mid_session_additions: Object.freeze(["none", "same-milestone", "any-ready", "ask"]),
-  end_condition: Object.freeze(["slate-done", "wall-clock", "merge-ready-count", "usage-limit"]),
   on_usage_limit: Object.freeze(["pause-until-reset", "switch-family", "wrap-up"]),
   follow_up_filing: Object.freeze(["required-only", "anything-useful", "ask-each-time"]),
   always_ask: Object.freeze([
@@ -377,8 +374,6 @@ export const SESSION_DEFAULT_ENUMS = Object.freeze({
 export const SESSION_DEFAULT_MANDATORY_ALWAYS_ASK = Object.freeze(["scope-changes", "cap-overrides"]);
 
 export const SESSION_DEFAULT_BOUNDS = Object.freeze({
-  end_merge_ready_count: Object.freeze({ min: 1, max: 100 }),
-  end_wall_clock_minutes: Object.freeze({ min: 1, max: 10080 }),
   status_board_cadence_minutes: Object.freeze({ min: 1, max: 1440 }),
 });
 
@@ -388,9 +383,6 @@ export const DEFAULT_SESSION_DEFAULTS = Object.freeze({
   dispatch_order: "orchestrator-choice",
   refill_freed_slot: true,
   mid_session_additions: "same-milestone",
-  end_condition: "slate-done",
-  end_merge_ready_count: null,
-  end_wall_clock_minutes: null,
   on_usage_limit: "pause-until-reset",
   follow_up_filing: "required-only",
   always_ask: Object.freeze(["scope-changes", "cap-overrides"]),
@@ -412,7 +404,6 @@ const SESSION_DEFAULT_TEARDOWN_KEY_SET = new Set(SESSION_DEFAULT_TEARDOWN_KEYS);
 const SESSION_DEFAULT_SCALAR_ENUM_KEYS = Object.freeze([
   "dispatch_order",
   "mid_session_additions",
-  "end_condition",
   "on_usage_limit",
   "follow_up_filing",
   "lane_permission_prompts",
@@ -420,12 +411,23 @@ const SESSION_DEFAULT_SCALAR_ENUM_KEYS = Object.freeze([
   "status_board_style",
 ]);
 const SESSION_DEFAULT_BOOL_KEYS = Object.freeze(["refill_freed_slot", "run_retro"]);
-const SESSION_DEFAULT_BOUNDED_INT_KEYS = Object.freeze([
+const SESSION_DEFAULT_BOUNDED_INT_KEYS = Object.freeze(["status_board_cadence_minutes"]);
+const RETIRED_RESOLVED_SESSION_DEFAULT_KEYS = new Set([
+  "end_condition",
   "end_merge_ready_count",
   "end_wall_clock_minutes",
-  "status_board_cadence_minutes",
 ]);
-const SESSION_DEFAULT_NULLABLE_END_KEYS = Object.freeze(["end_merge_ready_count", "end_wall_clock_minutes"]);
+
+function formatUnknownKeys(keys) {
+  return keys
+    .map((key) =>
+      JSON.stringify(key).replace(
+        /[^\x20-\x7E]/g,
+        (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`,
+      ),
+    )
+    .join(", ");
+}
 
 function defaultSessionDefaults() {
   return {
@@ -454,7 +456,7 @@ export function resolveSessionDefaults(doc) {
   const unknownKeys = Object.keys(table).filter((key) => !SESSION_DEFAULT_KEY_SET.has(key));
   if (unknownKeys.length > 0) {
     throw new PolicyError(
-      `[session_defaults] contains unknown key(s): ${unknownKeys.join(", ")}; allowed keys are [${SESSION_DEFAULT_KEYS.join(", ")}]`,
+      `[session_defaults] contains unknown key(s): ${formatUnknownKeys(unknownKeys)}; allowed keys are [${SESSION_DEFAULT_KEYS.join(", ")}]`,
     );
   }
   for (const key of SESSION_DEFAULT_SCALAR_ENUM_KEYS) {
@@ -486,29 +488,6 @@ export function resolveSessionDefaults(doc) {
       );
     }
     resolved[key] = value;
-  }
-  const hasMergeReadyCount = Object.hasOwn(table, "end_merge_ready_count");
-  const hasWallClockMinutes = Object.hasOwn(table, "end_wall_clock_minutes");
-  if (resolved.end_condition === "merge-ready-count" && !hasMergeReadyCount) {
-    throw new PolicyError('[session_defaults]: end_condition "merge-ready-count" requires end_merge_ready_count');
-  }
-  if (resolved.end_condition !== "merge-ready-count" && hasMergeReadyCount) {
-    throw new PolicyError(
-      `[session_defaults].end_merge_ready_count is only allowed when end_condition is "merge-ready-count", got end_condition ${JSON.stringify(resolved.end_condition)}`,
-    );
-  }
-  if (resolved.end_condition === "wall-clock" && !hasWallClockMinutes) {
-    throw new PolicyError('[session_defaults]: end_condition "wall-clock" requires end_wall_clock_minutes');
-  }
-  if (resolved.end_condition !== "wall-clock" && hasWallClockMinutes) {
-    throw new PolicyError(
-      `[session_defaults].end_wall_clock_minutes is only allowed when end_condition is "wall-clock", got end_condition ${JSON.stringify(resolved.end_condition)}`,
-    );
-  }
-  if (resolved.end_condition === "usage-limit" && resolved.on_usage_limit !== "wrap-up") {
-    throw new PolicyError(
-      `[session_defaults]: end_condition "usage-limit" requires on_usage_limit "wrap-up", got ${JSON.stringify(resolved.on_usage_limit)}`,
-    );
   }
   if (Object.hasOwn(table, "always_ask")) {
     const value = table.always_ask;
@@ -544,7 +523,7 @@ export function resolveSessionDefaults(doc) {
     const unknownSubKeys = Object.keys(sub).filter((key) => !SESSION_DEFAULT_TEARDOWN_KEY_SET.has(key));
     if (unknownSubKeys.length > 0) {
       throw new PolicyError(
-        `[session_defaults].teardown_after_merge contains unknown key(s): ${unknownSubKeys.join(", ")}; ` +
+        `[session_defaults].teardown_after_merge contains unknown key(s): ${formatUnknownKeys(unknownSubKeys)}; ` +
           `allowed keys are [${SESSION_DEFAULT_TEARDOWN_KEYS.join(", ")}]`,
       );
     }
@@ -3673,6 +3652,18 @@ export function validateResolvedPolicy(policy) {
   }
   const profile = { rounds: rounds.policy, breadth: breadth.policy, tier_escalation: rigor.tier_escalation };
   if (spend.policy !== null) profile.spend = spend.policy;
+  const hasSessionDefaults = Object.hasOwn(policy, "session_defaults");
+  const hasRetiredSessionDefaults =
+    hasSessionDefaults &&
+    isPlainTable(policy.session_defaults) &&
+    Object.keys(policy.session_defaults).some((key) => RETIRED_RESOLVED_SESSION_DEFAULT_KEYS.has(key));
+  const normalizedSessionDefaults = hasRetiredSessionDefaults
+    ? Object.fromEntries(
+        Object.entries(policy.session_defaults).filter(
+          ([key]) => !RETIRED_RESOLVED_SESSION_DEFAULT_KEYS.has(key),
+        ),
+      )
+    : policy.session_defaults;
   const doc = {
     rigor_order: CANONICAL_RIGOR_ORDER,
     default_rigor: rigor.level,
@@ -3692,17 +3683,7 @@ export function validateResolvedPolicy(policy) {
       [name, { [convergence[name]?.kind]: convergence[name]?.list }])),
     default_strategy: strategy.name,
     strategy: { [strategy.name]: strategy },
-    ...(Object.hasOwn(policy, "session_defaults")
-      ? {
-          session_defaults: isPlainTable(policy.session_defaults)
-            ? Object.fromEntries(
-                Object.entries(policy.session_defaults).filter(
-                  ([key, value]) => !(SESSION_DEFAULT_NULLABLE_END_KEYS.includes(key) && value === null),
-                ),
-              )
-            : policy.session_defaults,
-        }
-      : {}),
+    ...(hasSessionDefaults ? { session_defaults: normalizedSessionDefaults } : {}),
     ...(policy.tier_matrix == null ? {} : { tier: { matrix: policy.tier_matrix } }),
     ...(policy.run ? {
       run: {
@@ -3768,10 +3749,10 @@ export function validateResolvedPolicy(policy) {
       throw new PolicyError(`resolved policy roles.${role}.${key} is incomplete or noncanonical`);
     }
   }
-  if (Object.hasOwn(policy, "session_defaults") && !isDeepStrictEqual(policy.session_defaults, checked.session_defaults)) {
+  if (hasSessionDefaults && !isDeepStrictEqual(normalizedSessionDefaults, checked.session_defaults)) {
     throw new PolicyError("resolved policy session_defaults is incomplete or noncanonical");
   }
-  return policy;
+  return hasRetiredSessionDefaults ? { ...policy, session_defaults: normalizedSessionDefaults } : policy;
 }
 
 function resolveGoverningPolicy(doc, opts) {
@@ -4722,15 +4703,9 @@ function cliResolve(args) {
     console.log(`stage[integration]: finders=[${integration.finders.join(", ")}] review_trigger=${integration.review_trigger}`);
     if (resolved.session_defaults) {
       const sd = resolved.session_defaults;
-      const endExtra =
-        sd.end_merge_ready_count !== null
-          ? ` end_merge_ready_count=${sd.end_merge_ready_count}`
-          : sd.end_wall_clock_minutes !== null
-            ? ` end_wall_clock_minutes=${sd.end_wall_clock_minutes}`
-            : "";
       console.log(
         `session_defaults: dispatch_order=${sd.dispatch_order} refill_freed_slot=${sd.refill_freed_slot} ` +
-          `mid_session_additions=${sd.mid_session_additions} end_condition=${sd.end_condition}${endExtra} ` +
+          `mid_session_additions=${sd.mid_session_additions} ` +
           `on_usage_limit=${sd.on_usage_limit} follow_up_filing=${sd.follow_up_filing} ` +
           `always_ask=[${sd.always_ask.join(", ")}] lane_permission_prompts=${sd.lane_permission_prompts} ` +
           `escalation_channel=${sd.escalation_channel} ` +
