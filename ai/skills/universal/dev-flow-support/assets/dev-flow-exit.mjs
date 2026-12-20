@@ -1888,6 +1888,7 @@ function traceLineOriginInGit(finding, ledger, ctx, { stopAtRound = 1 } = {}) {
     return { ok: false, reason: `anchor line ${curLine} is outside "${curPath}" (${curBlob.lines.length} lines) at round ${finding.round}'s head` };
   }
   const findingLineContent = curBlob.lines[curLine - 1];
+  let blobChanged = false;
   let prevNeighborUnchanged = curLine > 1;
   let nextNeighborUnchanged = curLine < curBlob.lines.length;
 
@@ -1975,6 +1976,7 @@ function traceLineOriginInGit(finding, ledger, ctx, { stopAtRound = 1 } = {}) {
         curBlob = fromBlob;
         continue;
       }
+      blobChanged = true;
       const primaryMap = mapLineFromHunks(curLine, primaryHunks, fromBlob.lines, curBlob.lines);
       if (primaryMap.kind === "ambiguous") {
         return { ok: false, reason: primaryMap.reason };
@@ -2030,6 +2032,7 @@ function traceLineOriginInGit(finding, ledger, ctx, { stopAtRound = 1 } = {}) {
     originLine: curLine,
     originLineContent: curBlob.lines[curLine - 1],
     findingLineContent,
+    blobChanged,
     hasUnchangedNeighbor: prevNeighborUnchanged || nextNeighborUnchanged,
     stoppedAtRound: stopAtRound,
   };
@@ -2247,12 +2250,13 @@ function verifyFingerprint(finding, allByStageId, ledger, gitContext = null) {
           Buffer.isBuffer(traced.originLineContent) &&
           Buffer.isBuffer(traced.findingLineContent) &&
           traced.originLineContent.equals(traced.findingLineContent);
+        const neighborOk = !traced.blobChanged || traced.hasUnchangedNeighbor;
         if (
           traced.introducedAtRound === null &&
           traced.originPath === effectiveTarget.path &&
           traced.originLine === effectiveTarget.line &&
           contentUnchanged &&
-          traced.hasUnchangedNeighbor
+          neighborOk
         ) {
           return { status: "verified", value: finding.fingerprint, targetDisposition: effectiveTarget.disposition };
         }

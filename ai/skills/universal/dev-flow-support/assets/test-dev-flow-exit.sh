@@ -213,12 +213,14 @@ try {
   const dupEdited = [...dupLines.slice(0, 10), "duplicated line\n", ...dupLines.slice(10)];
   const loneBase = ["function first() {\n", "  const x = 1;\n", "  return x;\n", "}\n"];
   const loneEdited = ["function second() {\n", "  const y = compute();\n", "  return x;\n", "  // trailing\n"];
+  const oneLine = ["export const flag = true;\n"];
 
   const cases = [
     { name: "run-2024-below-anchor-defer", disp: "defer", p1: skillPath, l1: 3216, b1: baseLines, p2: skillPath, l2: 3216, b2: belowEdited, status: "verified", fp: "repeat-of:challenge-r1-test-1" },
     { name: "below-anchor-decline", disp: "decline", p1: skillPath, l1: 3216, b1: baseLines, p2: skillPath, l2: 3216, b2: belowEdited, status: "verified", fp: "repeat-of:challenge-r1-test-1" },
     { name: "below-anchor-file", disp: "file", p1: skillPath, l1: 3216, b1: baseLines, p2: skillPath, l2: 3216, b2: belowEdited, status: "verified", fp: "repeat-of:challenge-r1-test-1" },
     { name: "shifted-above-anchor", disp: "defer", p1: skillPath, l1: 3216, b1: baseLines, p2: skillPath, l2: 3220, b2: aboveEdited, status: "verified", fp: "repeat-of:challenge-r1-test-1" },
+    { name: "one-line-unchanged-blob-verified", disp: "defer", p1: "src/one.js", l1: 1, b1: oneLine, p2: "src/one.js", l2: 1, b2: oneLine, status: "verified", fp: "repeat-of:challenge-r1-test-1", r2Extra: { "other.txt": "unrelated\n" } },
     { name: "modified-anchor-corrected", disp: "defer", p1: skillPath, l1: 3216, b1: baseLines, p2: skillPath, l2: 3216, b2: anchorEdited, status: "corrected", fp: "new" },
     { name: "lone-anchor-no-unchanged-neighbor-corrected", disp: "defer", p1: "src/lone.js", l1: 3, b1: loneBase, p2: "src/lone.js", l2: 3, b2: loneEdited, status: "corrected", fp: "new" },
     { name: "different-unchanged-line-corrected", disp: "defer", p1: skillPath, l1: 3216, b1: baseLines, p2: skillPath, l2: 3217, b2: belowEdited, status: "corrected", fp: "new" },
@@ -233,7 +235,7 @@ try {
     const f1Files = { [tc.p1]: tc.b1.join("") };
     if (tc.extraFile) f1Files[tc.p2] = tc.b2.join("");
     const h1 = r.commit(f1Files, "r1");
-    const h2 = r.commit({ [tc.p1]: tc.b2.join("") }, "r1 fix");
+    const h2 = r.commit({ [tc.p1]: tc.b2.join(""), ...(tc.r2Extra || {}) }, "r1 fix");
     const f1 = { id: "challenge-r1-test-1", round: 1, reviewedHead: h1, path: tc.p1, line: tc.l1, provenance: "original", fingerprint: "new", disposition: tc.disp, adjudicated_priority: "P2" };
     const f2 = { id: "challenge-r2-test-1", round: 2, reviewedHead: h2, path: tc.p2, line: tc.l2, provenance: "original", fingerprint: tc.fp === "new" ? "repeat-of:challenge-r1-test-1" : tc.fp, disposition: "defer", adjudicated_priority: "P1" };
     const ledger = r.ledgerBetween(1, h1, h2);
