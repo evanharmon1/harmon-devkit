@@ -614,7 +614,7 @@ manual attestation:
    node assets/prove-retained-origin.mjs \
      --repo-root <trusted-repo> --run <record>/run.json \
      --stage <challenge|review> --round <N> --head <reviewed-head> \
-     [--finding <finding-id>] [--redact-narrative]
+     [--finding <finding-id>] [--trusted-engine] [--redact-narrative]
    ```
 
    Pass `--finding` to assert that a specific finding ID belongs to the round,
@@ -622,14 +622,27 @@ manual attestation:
    later is proved from immutable Git history under a known legacy
    `dev-flow-exit.mjs` read from the actual Git merge base (verified by pinned
    whole-file SHA-256 digest without executing branch code; unknown, changed, or
-   missing merge-base verifiers fail closed). The prover supports both proof
+   missing merge-base verifiers fail closed). The prover supports these proof
    variants — alone or mixed in the same round:
 
-   - **Shifted-line origin proof (`legacy-retained-origin-proof`):** applies to
-     a retained, originally asserted same-path `original` finding reported as
-     `provenance_status: "unverified"` solely due to earlier-round line shifts
-     whose fingerprint is verified or repeat-proof corrected. It inherits owner
-     Git configuration (including approved `safe.directory` entries, never
+   - **Trusted exit-engine re-derivation (`--trusted-engine`,
+     `legacy-trusted-exit-engine-proof`):** re-derives round verification in
+     `--verification-only` mode using the **trusted default-branch / conductor
+     copy** of `dev-flow-exit.mjs` sibling to this script — never the lane
+     branch's copy and never a path named by the run record (because a branch
+     must not judge its own evidence; executing from the lane's own checkout
+     fails closed). It reads `.devflow.toml` from the immutable merge base and
+     runs over the retained receipts, bound adjudications, and immutable Git
+     history. Every finding this trusted engine verifies or corrects is
+     publishable with the exact attribution it returns (recording
+     `trusted_engine_sha256` and any `correction_reason`). Any finding the
+     trusted engine leaves `unverified` falls back to the narrow context-window
+     or repeat-of proof below, with its invariants unchanged.
+   - **Shifted-line origin proof (`legacy-retained-origin-proof`):** fallback
+     for a retained, originally asserted same-path `original` finding reported
+     as `provenance_status: "unverified"` solely due to earlier-round line
+     shifts whose fingerprint is verified or repeat-proof corrected. It inherits
+     owner Git configuration (including approved `safe.directory` entries, never
      disabling hooks or adding trust), matches `run-record.mjs`'s ambient Git
      ledger recomputation for `history.<stage>.json` (preserving `--no-ext-diff`
      and `--no-textconv`), and isolates anchor tracing separately with
@@ -651,7 +664,7 @@ manual attestation:
      (`fingerprint_status: "verified"`) or corrects an unprovable claim to
      `new` with `correction_reason` recorded (`fingerprint_status: "corrected"`).
 
-   When both variants appear in the same round, every unverified finding is
+   When multiple variants appear in the same round, every unverified finding is
    proved and emitted together under top-level kind `legacy-retained-round-proof`
    with each entry carrying its own proof fields in `proven_findings` /
    `legacy_origin_proofs`. While the lane is still on that stage and round,

@@ -7,18 +7,20 @@
 
 import { createHash } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
-import { existsSync, readFileSync, realpathSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const ASSET_DIR = dirname(realpathSync(fileURLToPath(import.meta.url)))
 const SUPPORT_DIR = realpathSync(join(ASSET_DIR, '../../dev-flow-support/assets'))
+const TRUSTED_EXIT_ENGINE_PATH = join(SUPPORT_DIR, 'dev-flow-exit.mjs')
 const VALIDATOR_PATH = join(SUPPORT_DIR, 'validate-result-schemas.mjs')
 const { validateFile, canonicalJson, readJson, branchHead } = await import(
   pathToFileURL(join(SUPPORT_DIR, 'run-record.mjs')).href
 )
 const { verifyFingerprint, createGitProvenanceContext } = await import(
-  pathToFileURL(join(SUPPORT_DIR, 'dev-flow-exit.mjs')).href
+  pathToFileURL(TRUSTED_EXIT_ENGINE_PATH).href
 )
 
 export const TARGET_BLOCK_LINES = 9
@@ -601,12 +603,81 @@ function proveShiftedOrigin({ repoRoot, stage, round, head, finding, vEntry, res
   }
 }
 
-export function proveRetainedOrigin({ repoRoot: repoRootArg, runPath: runPathArg, stage, round, head, findingId = null, redactNarrative = false }) {
+function runTrustedExitVerification({ repoRoot, runDir, stage, head, recordedBase, historyPath, headsPath }) {
+  const laneTop = realpathSync(gitText(repoRoot, ['rev-parse', '--show-toplevel']).trim())
+  const toolTopRes = gitRaw(SUPPORT_DIR, ['rev-parse', '--show-toplevel'], { allow: [0, 128] })
+  const toolTop = toolTopRes.status === 0 ? realpathSync(toolTopRes.stdout.trim()) : null
+  const engineReal = realpathSync(TRUSTED_EXIT_ENGINE_PATH)
+  if ((toolTop !== null && toolTop === laneTop) || (toolTop === null && engineReal.startsWith(`${laneTop}/`))) {
+    fail('trusted exit engine must not be executed from the lane checkout (a branch must not judge its own evidence)')
+  }
+  const runPolicy = readJson(join(runDir, 'policy.json'), 'policy.json')
+  const rigor = runPolicy?.rigor?.level
+  if (typeof rigor !== 'string' || !rigor) {
+    fail('policy.json is missing rigor.level for trusted exit re-derivation')
+  }
+  const tmpDir = mkdtempSync(join(tmpdir(), 'trusted-exit-'))
+  try {
+    const baseEntries = gitText(repoRoot, ['-c', 'core.quotePath=false', 'ls-tree', '--full-tree', '-z', recordedBase, '--', ':(literal).devflow.toml']).split('\0').filter(Boolean)
+    const tmpPolicy = join(tmpDir, '.devflow.toml')
+    const policyArgs = ['--policy', tmpPolicy]
+    if (baseEntries.length === 1) {
+      const tab = baseEntries[0].indexOf('\t')
+      const [mode, type, oid] = baseEntries[0].slice(0, tab).split(' ')
+      if (baseEntries[0].slice(tab + 1) !== '.devflow.toml' || type !== 'blob' || (mode !== '100644' && mode !== '100755') || !SHA40.test(oid)) {
+        fail(`merge-base .devflow.toml at ${recordedBase} is not a regular file blob`)
+      }
+      writeFileSync(tmpPolicy, gitRaw(repoRoot, ['cat-file', 'blob', oid], { encoding: 'buffer' }).stdout)
+      policyArgs.push('--merge-base-policy', tmpPolicy)
+    } else {
+      const trustedPolicy = toolTop ? join(toolTop, '.devflow.toml') : null
+      if (!trustedPolicy || !existsSync(trustedPolicy)) fail(`merge base ${recordedBase} lacks .devflow.toml and trusted tool root lacks .devflow.toml`)
+      writeFileSync(tmpPolicy, readFileSync(trustedPolicy))
+      policyArgs.push('--merge-base-policy-absent')
+    }
+    const args = [
+      TRUSTED_EXIT_ENGINE_PATH,
+      '--run', runDir,
+      '--stage', stage,
+      ...policyArgs,
+      '--rigor', rigor,
+      '--current-head', head,
+      '--repo-root', repoRoot,
+      '--history', historyPath,
+      '--heads', headsPath,
+      '--verification-only',
+      '--json',
+    ]
+    const res = spawnSync(process.execPath, args, { cwd: toolTop ?? SUPPORT_DIR, env: gitEnv(), encoding: 'utf8', maxBuffer: MAX_GIT_BUFFER })
+    if (res.error || res.status !== 0) {
+      const detail = (res.stderr || res.stdout || res.error?.message || '').trim()
+      fail(`trusted exit engine verification failed (exit ${res.status ?? 'unknown'})${detail ? `: ${detail}` : ''}`)
+    }
+    let doc
+    try {
+      doc = JSON.parse(res.stdout)
+    } catch {
+      fail('trusted exit engine returned invalid JSON')
+    }
+    if (doc?.stage !== stage || !Array.isArray(doc?.verified_findings) || (doc.diagnostics ?? []).some((d) => d?.level === 'reject')) {
+      fail(`trusted exit engine returned an invalid verification projection for stage ${stage}`)
+    }
+    const engineSha256 = sha256(readFileSync(TRUSTED_EXIT_ENGINE_PATH))
+    const byId = indexVerified(doc.verified_findings, 'trusted dev-flow-exit.mjs')
+    const corrByKey = new Map((doc.corrections ?? []).map((c) => [`${c.finding_id}:${c.field}`, c.evidence]))
+    return { engineSha256, byId, corrByKey }
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true })
+  }
+}
+
+export function proveRetainedOrigin({ repoRoot: repoRootArg, runPath: runPathArg, stage, round, head, findingId = null, redactNarrative = false, useTrustedEngine = false }) {
   if (!CONFIDENCE_STAGES.has(stage)) fail(`stage must be challenge or review, got ${JSON.stringify(stage)}`)
   if (!Number.isSafeInteger(round) || round < 2 || round > MAX_ROUNDS) fail(`round must be an integer in 2..${MAX_ROUNDS}`)
   if (typeof head !== 'string' || !SHA40.test(head)) fail('head must be a 40-char commit SHA')
   if (findingId !== null && (typeof findingId !== 'string' || !findingId)) fail('findingId must be a non-empty string when supplied')
   if (typeof redactNarrative !== 'boolean') fail('redactNarrative must be a boolean')
+  if (typeof useTrustedEngine !== 'boolean') fail('useTrustedEngine must be a boolean')
 
   const runPath = realpathSync(runPathArg)
   const runDir = dirname(runPath)
@@ -770,47 +841,90 @@ export function proveRetainedOrigin({ repoRoot: repoRootArg, runPath: runPathArg
   const repeatCtx = needsRepeatContext
     ? loadVerifiedRepeatContext({ repoRoot, runDir, run, stage, round, roundHeads, byRound, verification })
     : null
+  const trustedResult = useTrustedEngine
+    ? runTrustedExitVerification({ repoRoot, runDir, stage, head, recordedBase, historyPath, headsPath })
+    : null
   const blobCache = new Map()
   const provenFindings = []
   const resolvedById = new Map()
 
   for (const f of roundFindings) {
     const ve = governingById.get(f.id)
+    const te = trustedResult?.byId.get(f.id) ?? null
     let resolvedProv = ve.verified_provenance
     let resolvedProvStatus = ve.provenance_status
     let resolvedFp = ve.verified_fingerprint
     let resolvedFpStatus = ve.fingerprint_status
     let repeatProof = null
     let originProof = null
+    let trustedFpResolved = false
+    let trustedProvResolved = false
+    let fpCorrectionReason = null
+    let provCorrectionReason = null
 
     if (ve.fingerprint_status === 'unverified') {
-      const res = proveRepeatClaim({ round, head, finding: f, vEntry: ve, repeatCtx, actualPrior, legacyVerifier })
-      repeatProof = res.proofEntry
-      resolvedFp = res.fingerprint
-      resolvedFpStatus = res.fingerprint_status
+      if (te && (te.fingerprint_status === 'verified' || te.fingerprint_status === 'corrected')) {
+        resolvedFp = te.verified_fingerprint
+        resolvedFpStatus = te.fingerprint_status
+        trustedFpResolved = true
+        if (te.fingerprint_status === 'corrected') {
+          fpCorrectionReason = trustedResult.corrByKey.get(`${f.id}:fingerprint`) ?? null
+        }
+      } else {
+        const res = proveRepeatClaim({ round, head, finding: f, vEntry: ve, repeatCtx, actualPrior, legacyVerifier })
+        repeatProof = res.proofEntry
+        resolvedFp = res.fingerprint
+        resolvedFpStatus = res.fingerprint_status
+      }
     }
     if (ve.provenance_status === 'unverified') {
-      originProof = proveShiftedOrigin({
-        repoRoot,
-        stage,
-        round,
-        head,
-        finding: f,
-        vEntry: ve,
-        resolvedFp,
-        resolvedFpStatus,
-        commitChainAsc,
-        roundHeads,
-        actualPrior,
-        legacyVerifier,
-        blobCache,
+      if (te && (te.provenance_status === 'verified' || te.provenance_status === 'corrected')) {
+        resolvedProv = te.verified_provenance
+        resolvedProvStatus = te.provenance_status
+        trustedProvResolved = true
+        if (te.provenance_status === 'corrected') {
+          provCorrectionReason = trustedResult.corrByKey.get(`${f.id}:provenance`) ?? null
+        }
+      } else {
+        originProof = proveShiftedOrigin({
+          repoRoot,
+          stage,
+          round,
+          head,
+          finding: f,
+          vEntry: ve,
+          resolvedFp,
+          resolvedFpStatus,
+          commitChainAsc,
+          roundHeads,
+          actualPrior,
+          legacyVerifier,
+          blobCache,
+        })
+        resolvedProv = 'original'
+        resolvedProvStatus = 'verified'
+      }
+    }
+    if (trustedProvResolved || trustedFpResolved) {
+      provenFindings.push({
+        kind: 'legacy-trusted-exit-engine-proof',
+        finding_id: f.id,
+        provenance_status: resolvedProvStatus,
+        verified_provenance: resolvedProv,
+        legacy_provenance_status: ve.provenance_status,
+        fingerprint_status: resolvedFpStatus,
+        verified_fingerprint: resolvedFp,
+        legacy_fingerprint_status: ve.fingerprint_status,
+        ...(provCorrectionReason ? { provenance_correction_reason: provCorrectionReason } : {}),
+        ...(fpCorrectionReason ? { fingerprint_correction_reason: fpCorrectionReason } : {}),
+        trusted_engine_sha256: trustedResult.engineSha256,
+        merge_base: legacyVerifier.mergeBase,
+        merge_base_verifier_sha256: legacyVerifier.verifierSha256,
       })
-      resolvedProv = 'original'
-      resolvedProvStatus = 'verified'
     }
     if (originProof) provenFindings.push(originProof)
     if (repeatProof) provenFindings.push(repeatProof)
-    if (originProof || repeatProof) {
+    if (trustedProvResolved || trustedFpResolved || originProof || repeatProof) {
       resolvedById.set(f.id, {
         provenance: resolvedProv,
         provenance_status: resolvedProvStatus,
@@ -820,13 +934,17 @@ export function proveRetainedOrigin({ repoRoot: repoRootArg, runPath: runPathArg
     }
   }
 
+  const hasTrustedProof = provenFindings.some((p) => p.kind === 'legacy-trusted-exit-engine-proof')
   const hasOriginProof = provenFindings.some((p) => p.kind === undefined)
   const hasRepeatProof = provenFindings.some((p) => p.kind === 'legacy-retained-repeat-proof')
-  const topKind = hasOriginProof && hasRepeatProof
+  const proofKindsCount = (hasTrustedProof ? 1 : 0) + (hasOriginProof ? 1 : 0) + (hasRepeatProof ? 1 : 0)
+  const topKind = proofKindsCount > 1
     ? 'legacy-retained-round-proof'
-    : hasRepeatProof
-      ? 'legacy-retained-repeat-proof'
-      : 'legacy-retained-origin-proof'
+    : hasTrustedProof
+      ? 'legacy-trusted-exit-engine-proof'
+      : hasRepeatProof
+        ? 'legacy-retained-repeat-proof'
+        : 'legacy-retained-origin-proof'
   const earliestOrigin = provenFindings.map((p) => (
     p.kind === 'legacy-retained-repeat-proof'
       ? { round: p.target_round, head: p.target_head }
@@ -978,7 +1096,8 @@ export function validatePublicationProvenance({ runDir, runPath, laneRoot, stage
   if (redactNarrative && projection.narrative_redaction !== NARRATIVE_REDACTION_MODE) {
     fail(`unsupported narrative_redaction mode ${JSON.stringify(projection.narrative_redaction)}`)
   }
-  const recomputed = proveRetainedOrigin({ repoRoot: laneRoot, runPath, stage, round, head, redactNarrative })
+  const useTrustedEngine = projection.legacy_origin_proofs.some((p) => p?.kind === 'legacy-trusted-exit-engine-proof')
+  const recomputed = proveRetainedOrigin({ repoRoot: laneRoot, runPath, stage, round, head, redactNarrative, useTrustedEngine })
   if (canonicalJson(projection.legacy_origin_proofs) !== canonicalJson(recomputed.proven_findings)) {
     fail('projection legacy_origin_proofs does not match freshly recomputed Git proof')
   }
@@ -1009,15 +1128,21 @@ const isMain = process.argv[1] && (() => {
 })()
 
 if (isMain) {
-  const usage = 'usage: prove-retained-origin.mjs --repo-root DIR --run FILE --stage challenge|review --round N --head SHA [--finding ID] [--redact-narrative]'
+  const usage = 'usage: prove-retained-origin.mjs --repo-root DIR --run FILE --stage challenge|review --round N --head SHA [--finding ID] [--trusted-engine] [--redact-narrative]'
   try {
     const opts = {}
     let redactNarrative = false
+    let useTrustedEngine = false
     const argv = process.argv.slice(2)
     for (let i = 0; i < argv.length; i += 1) {
       if (argv[i] === '--redact-narrative') {
         if (redactNarrative) fail(usage)
         redactNarrative = true
+        continue
+      }
+      if (argv[i] === '--trusted-engine') {
+        if (useTrustedEngine) fail(usage)
+        useTrustedEngine = true
         continue
       }
       const name = argv[i]?.startsWith('--') ? argv[i].slice(2) : ''
@@ -1033,6 +1158,7 @@ if (isMain) {
       head: opts.head,
       findingId: opts.finding ?? null,
       redactNarrative,
+      useTrustedEngine,
     })
     process.stdout.write(`${JSON.stringify(proof, null, 2)}\n`)
   } catch (error) {

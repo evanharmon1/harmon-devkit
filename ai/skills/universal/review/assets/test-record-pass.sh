@@ -1338,12 +1338,36 @@ exec '${realGit}' "$@"
     assert.equal(hash(comboOk.cDir), comboBefore, 'multi-finding prover must not modify retained files');
     validateCombo({ runDir: comboOk.cDir, runPath: join(comboOk.cDir, 'run.json'), laneRoot: comboOk.cr, stage: 'challenge', round: 2, head: comboOk.ch2, receiptedPasses: [`challenge-r2-${comboOk.cFinder}.json`], adjudication: read(join(comboOk.cDir, 'adjudications/challenge-r2.json')), projection: comboDoc.projection });
 
-    // Partial failure names the specific unprovable finding.
+    // Partial failure names the specific unprovable finding (narrow context-window invariant unchanged).
     const comboBad = setupCombo('partial-fail', { modFourthNeighbor: true });
     const comboBadRes = spawnSync(process.execPath, [prover, '--repo-root', comboBad.cr, '--run', join(comboBad.cDir, 'run.json'), '--stage', 'challenge', '--round', '2', '--head', comboBad.ch2], { cwd: comboBad.cr, env, encoding: 'utf8' });
     assert.equal(comboBadRes.status, 2);
     assert.match(comboBadRes.stderr, new RegExp(comboBad.cf2List[3].id));
     assert.match(comboBadRes.stderr, /insufficient unchanged context/);
+
+    // Case 4g: --trusted-engine delegates to the trusted default-branch/conductor
+    // dev-flow-exit.mjs copy, so comboBad publishes even though the narrow
+    // context-window proof refuses finding 4 (before=0), while forged proofs and
+    // self-execution from the lane checkout are refused.
+    const comboBadSnap = hash(comboBad.cDir);
+    const trustedRes = spawnSync(process.execPath, [prover, '--repo-root', comboBad.cr, '--run', join(comboBad.cDir, 'run.json'), '--stage', 'challenge', '--round', '2', '--head', comboBad.ch2, '--trusted-engine'], { cwd: comboBad.cr, env, encoding: 'utf8' });
+    assert.equal(trustedRes.status, 0, trustedRes.stderr);
+    const trustedDoc = JSON.parse(trustedRes.stdout);
+    assert.equal(trustedDoc.kind, 'legacy-trusted-exit-engine-proof');
+    assert.equal(trustedDoc.proven_findings.length, 5);
+    assert.ok(trustedDoc.proven_findings.every((p) => p.kind === 'legacy-trusted-exit-engine-proof' && /^sha256:[0-9a-f]{64}$/.test(p.trusted_engine_sha256)));
+    assert.ok(trustedDoc.projection.findingAttributions.every((a) => a.provenance_status === 'verified' && a.fingerprint_status === 'verified'));
+    assert.equal(hash(comboBad.cDir), comboBadSnap, 'trusted-engine recovery must remain strictly read-only');
+    validateCombo({ runDir: comboBad.cDir, runPath: join(comboBad.cDir, 'run.json'), laneRoot: comboBad.cr, stage: 'challenge', round: 2, head: comboBad.ch2, receiptedPasses: [`challenge-r2-${comboBad.cFinder}.json`], adjudication: read(join(comboBad.cDir, 'adjudications/challenge-r2.json')), projection: trustedDoc.projection });
+    assert.throws(() => validateCombo({ runDir: comboBad.cDir, runPath: join(comboBad.cDir, 'run.json'), laneRoot: comboBad.cr, stage: 'challenge', round: 2, head: comboBad.ch2, receiptedPasses: [`challenge-r2-${comboBad.cFinder}.json`], adjudication: read(join(comboBad.cDir, 'adjudications/challenge-r2.json')), projection: { ...trustedDoc.projection, legacy_origin_proofs: [{ ...trustedDoc.proven_findings[0], trusted_engine_sha256: `sha256:${'0'.repeat(64)}` }, ...trustedDoc.proven_findings.slice(1)] } }), /does not match freshly recomputed/);
+    // Self-execution guard: running --trusted-engine from the lane checkout itself is refused.
+    const selfSkills = join(comboBad.cr, 'ai/skills/universal');
+    cpSync(join(copied, 'review'), join(selfSkills, 'review'), { recursive: true });
+    cpSync(join(copied, 'dev-flow-support'), join(selfSkills, 'dev-flow-support'), { recursive: true });
+    const selfProver = join(selfSkills, 'review/assets/prove-retained-origin.mjs');
+    const selfRes = spawnSync(process.execPath, [selfProver, '--repo-root', comboBad.cr, '--run', join(comboBad.cDir, 'run.json'), '--stage', 'challenge', '--round', '2', '--head', comboBad.ch2, '--trusted-engine'], { cwd: comboBad.cr, env, encoding: 'utf8' });
+    assert.equal(selfRes.status, 2);
+    assert.match(selfRes.stderr, /must not be executed from the lane checkout/);
 
     // Case 4e: advanced-lane recovery — lane moved through challenge r3 and review r2,
     // verdict.json belongs to review, branch tip moved past challenge r2 and heads.json.
