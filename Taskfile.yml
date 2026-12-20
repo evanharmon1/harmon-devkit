@@ -467,6 +467,7 @@ tasks:
       - test:inline-record
       - test:plan-revise
       - test:slate-input
+      - test:status-board
       - test:devflow-conformance
       - test:devflow-finders
       - test:dev-flow-monitor
@@ -543,6 +544,11 @@ tasks:
     desc: Read-only slate discovery for single issues, lists, milestones and native sub-issues
     cmds:
       - ./ai/skills/universal/orchestrate/assets/test-slate-input.sh
+
+  test:status-board:
+    desc: Snapshot and invariant tests for the read-only orchestrator status board renderer
+    cmds:
+      - ./ai/skills/universal/orchestrate/assets/test-status-board.sh
 
   test:advance-to-integration:
     desc: Behavioral test for chaining a converged confidence stage into integration entry, on fixture repositories with stub gh and task
