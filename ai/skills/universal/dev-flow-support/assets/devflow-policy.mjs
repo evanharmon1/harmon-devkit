@@ -293,7 +293,7 @@ export const SESSION_DEFAULT_ENUMS = Object.freeze({
   mid_session_additions: Object.freeze(["none", "same-milestone", "any-ready", "ask"]),
   end_condition: Object.freeze(["slate-done", "wall-clock", "merge-ready-count", "usage-limit"]),
   on_usage_limit: Object.freeze(["pause-until-reset", "switch-family", "wrap-up"]),
-  follow_up_filing: Object.freeze(["required-only", "anything-useful", "none", "ask-each-time"]),
+  follow_up_filing: Object.freeze(["required-only", "anything-useful", "ask-each-time"]),
   always_ask: Object.freeze([
     "scope-changes",
     "cap-overrides",
@@ -437,6 +437,11 @@ export function resolveSessionDefaults(doc) {
   if (resolved.end_condition !== "wall-clock" && hasWallClockMinutes) {
     throw new PolicyError(
       `[session_defaults].end_wall_clock_minutes is only allowed when end_condition is "wall-clock", got end_condition ${JSON.stringify(resolved.end_condition)}`,
+    );
+  }
+  if (resolved.end_condition === "usage-limit" && resolved.on_usage_limit !== "wrap-up") {
+    throw new PolicyError(
+      `[session_defaults]: end_condition "usage-limit" requires on_usage_limit "wrap-up", got ${JSON.stringify(resolved.on_usage_limit)}`,
     );
   }
   if (Object.hasOwn(table, "always_ask")) {

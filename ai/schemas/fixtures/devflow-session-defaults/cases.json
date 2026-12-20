@@ -82,7 +82,7 @@
     {
       "name": "v2-full-table-all-keys-explicit",
       "schema": "v2",
-      "toml": "[session_defaults]\ndispatch_order = \"priority-labels\"\nrefill_freed_slot = false\nmid_session_additions = \"ask\"\nend_condition = \"usage-limit\"\non_usage_limit = \"switch-family\"\nfollow_up_filing = \"ask-each-time\"\nalways_ask = [\"scope-changes\", \"cap-overrides\", \"fence-expansions\", \"family-fallback\", \"follow-up-issues\", \"off-default-rigor\"]\nlane_permission_prompts = \"ask-operator\"\nescalation_channel = \"chat-only\"\nteardown_after_merge = { branches = false, worktrees = true, tabs = false }\nrun_retro = false\nstatus_board_cadence_minutes = 1\nstatus_board_style = \"cards-only\"\n",
+      "toml": "[session_defaults]\ndispatch_order = \"priority-labels\"\nrefill_freed_slot = false\nmid_session_additions = \"ask\"\nend_condition = \"usage-limit\"\non_usage_limit = \"wrap-up\"\nfollow_up_filing = \"ask-each-time\"\nalways_ask = [\"scope-changes\", \"cap-overrides\", \"fence-expansions\", \"family-fallback\", \"follow-up-issues\", \"off-default-rigor\"]\nlane_permission_prompts = \"ask-operator\"\nescalation_channel = \"chat-only\"\nteardown_after_merge = { branches = false, worktrees = true, tabs = false }\nrun_retro = false\nstatus_board_cadence_minutes = 1\nstatus_board_style = \"cards-only\"\n",
       "expect": {
         "dispatch_order": "priority-labels",
         "refill_freed_slot": false,
@@ -90,7 +90,7 @@
         "end_condition": "usage-limit",
         "end_merge_ready_count": null,
         "end_wall_clock_minutes": null,
-        "on_usage_limit": "switch-family",
+        "on_usage_limit": "wrap-up",
         "follow_up_filing": "ask-each-time",
         "always_ask": [
           "scope-changes",
@@ -141,7 +141,7 @@
     {
       "name": "v2-wall-clock-end-condition-with-limit",
       "schema": "v2",
-      "toml": "[session_defaults]\nend_condition = \"wall-clock\"\nend_wall_clock_minutes = 240\n",
+      "toml": "[session_defaults]\nend_condition = \"wall-clock\"\nend_wall_clock_minutes = 240\non_usage_limit = \"switch-family\"\n",
       "expect": {
         "dispatch_order": "orchestrator-choice",
         "refill_freed_slot": true,
@@ -149,7 +149,7 @@
         "end_condition": "wall-clock",
         "end_merge_ready_count": null,
         "end_wall_clock_minutes": 240,
-        "on_usage_limit": "pause-until-reset",
+        "on_usage_limit": "switch-family",
         "follow_up_filing": "required-only",
         "always_ask": ["scope-changes", "cap-overrides"],
         "lane_permission_prompts": "single-approval-only",
@@ -161,6 +161,58 @@
         },
         "run_retro": true,
         "status_board_cadence_minutes": 30,
+        "status_board_style": "combined"
+      }
+    },
+    {
+      "name": "v2-usage-limit-with-wrap-up",
+      "schema": "v2",
+      "toml": "[session_defaults]\nend_condition = \"usage-limit\"\non_usage_limit = \"wrap-up\"\n",
+      "expect": {
+        "dispatch_order": "orchestrator-choice",
+        "refill_freed_slot": true,
+        "mid_session_additions": "same-milestone",
+        "end_condition": "usage-limit",
+        "end_merge_ready_count": null,
+        "end_wall_clock_minutes": null,
+        "on_usage_limit": "wrap-up",
+        "follow_up_filing": "required-only",
+        "always_ask": ["scope-changes", "cap-overrides"],
+        "lane_permission_prompts": "single-approval-only",
+        "escalation_channel": "push-notification",
+        "teardown_after_merge": {
+          "branches": true,
+          "worktrees": true,
+          "tabs": true
+        },
+        "run_retro": true,
+        "status_board_cadence_minutes": 30,
+        "status_board_style": "combined"
+      }
+    },
+    {
+      "name": "v2-integral-float-read-as-integer",
+      "schema": "v2",
+      "toml": "[session_defaults]\nend_condition = \"merge-ready-count\"\nend_merge_ready_count = 2.0\nstatus_board_cadence_minutes = 1.0\n",
+      "expect": {
+        "dispatch_order": "orchestrator-choice",
+        "refill_freed_slot": true,
+        "mid_session_additions": "same-milestone",
+        "end_condition": "merge-ready-count",
+        "end_merge_ready_count": 2,
+        "end_wall_clock_minutes": null,
+        "on_usage_limit": "pause-until-reset",
+        "follow_up_filing": "required-only",
+        "always_ask": ["scope-changes", "cap-overrides"],
+        "lane_permission_prompts": "single-approval-only",
+        "escalation_channel": "push-notification",
+        "teardown_after_merge": {
+          "branches": true,
+          "worktrees": true,
+          "tabs": true
+        },
+        "run_retro": true,
+        "status_board_cadence_minutes": 1,
         "status_board_style": "combined"
       }
     },
@@ -193,7 +245,7 @@
     {
       "name": "v3-full-table-resolves-with-default-sources",
       "schema": "v3",
-      "toml": "[session_defaults]\ndispatch_order = \"smallest\"\nrefill_freed_slot = false\nmid_session_additions = \"any-ready\"\nend_condition = \"wall-clock\"\nend_wall_clock_minutes = 10080\non_usage_limit = \"pause-until-reset\"\nfollow_up_filing = \"none\"\nalways_ask = [\"scope-changes\", \"cap-overrides\", \"family-fallback\"]\nlane_permission_prompts = \"single-approval-only\"\nescalation_channel = \"chat-only\"\nteardown_after_merge = { branches = false, worktrees = false, tabs = true }\nrun_retro = true\nstatus_board_cadence_minutes = 45\nstatus_board_style = \"table-only\"\n",
+      "toml": "[session_defaults]\ndispatch_order = \"smallest\"\nrefill_freed_slot = false\nmid_session_additions = \"any-ready\"\nend_condition = \"wall-clock\"\nend_wall_clock_minutes = 10080\non_usage_limit = \"pause-until-reset\"\nfollow_up_filing = \"ask-each-time\"\nalways_ask = [\"scope-changes\", \"cap-overrides\", \"family-fallback\"]\nlane_permission_prompts = \"single-approval-only\"\nescalation_channel = \"chat-only\"\nteardown_after_merge = { branches = false, worktrees = false, tabs = true }\nrun_retro = true\nstatus_board_cadence_minutes = 45\nstatus_board_style = \"table-only\"\n",
       "expect": {
         "dispatch_order": "smallest",
         "refill_freed_slot": false,
@@ -202,7 +254,7 @@
         "end_merge_ready_count": null,
         "end_wall_clock_minutes": 10080,
         "on_usage_limit": "pause-until-reset",
-        "follow_up_filing": "none",
+        "follow_up_filing": "ask-each-time",
         "always_ask": ["scope-changes", "cap-overrides", "family-fallback"],
         "lane_permission_prompts": "single-approval-only",
         "escalation_channel": "chat-only",
@@ -582,6 +634,27 @@
       "schema": "v2",
       "toml": "[session_defaults]\nescalation_channel = \"silent\"\n",
       "error_match": "[session_defaults].escalation_channel must be one of"
+    },
+    {
+      "name": "policy-bypass-follow-up-filing-none",
+      "category": "gate-or-approval-bypass",
+      "schema": "v2",
+      "toml": "[session_defaults]\nfollow_up_filing = \"none\"\n",
+      "error_match": "[session_defaults].follow_up_filing must be one of"
+    },
+    {
+      "name": "cross-field-usage-limit-default-on-usage-limit",
+      "category": "cross-field",
+      "schema": "v2",
+      "toml": "[session_defaults]\nend_condition = \"usage-limit\"\n",
+      "error_match": "end_condition \"usage-limit\" requires on_usage_limit \"wrap-up\""
+    },
+    {
+      "name": "cross-field-usage-limit-switch-family",
+      "category": "cross-field",
+      "schema": "v2",
+      "toml": "[session_defaults]\nend_condition = \"usage-limit\"\non_usage_limit = \"switch-family\"\n",
+      "error_match": "end_condition \"usage-limit\" requires on_usage_limit \"wrap-up\""
     }
   ]
 }

@@ -511,7 +511,7 @@ disclosed as an off-default resolution in the pull request body).
 | `end_merge_ready_count` | integer in `1..100`; required when `end_condition = "merge-ready-count"`, refused under any other mode | `null` |
 | `end_wall_clock_minutes` | integer in `1..10080`; required when `end_condition = "wall-clock"`, refused under any other mode | `null` |
 | `on_usage_limit` | `pause-until-reset`, `switch-family`, `wrap-up` | `pause-until-reset` |
-| `follow_up_filing` | `required-only`, `anything-useful`, `none`, `ask-each-time` | `required-only` |
+| `follow_up_filing` | `required-only`, `anything-useful`, `ask-each-time` (discretionary follow-up filings only; no value suppresses a policy-required filing such as a flake's second sighting or a deferred finding settled by filing) | `required-only` |
 | `always_ask` | array of unique strings from `scope-changes`, `cap-overrides`, `fence-expansions`, `family-fallback`, `follow-up-issues`, `off-default-rigor`; must include `scope-changes` and `cap-overrides` | `["scope-changes", "cap-overrides"]` |
 | `lane_permission_prompts` | `single-approval-only`, `ask-operator` | `single-approval-only` |
 | `escalation_channel` | `chat-only`, `push-notification` | `push-notification` |
@@ -520,42 +520,38 @@ disclosed as an off-default resolution in the pull request body).
 | `status_board_cadence_minutes` | integer in `1..1440`; status board posting cadence only (distinct from `lane-watch.sh --heartbeat-minutes`, and changes nothing about the watcher) | `30` |
 | `status_board_style` | `combined`, `table-only`, `cards-only` | `combined` |
 
+For the three bounded integer keys, the TOML parser reads an integral float
+(such as `1.0`) as its integer value and refuses fractional numbers (such as
+`1.5`).
+
 **Cross-field rules.** `end_condition = "merge-ready-count"` requires
 `end_merge_ready_count`, `end_condition = "wall-clock"` requires
 `end_wall_clock_minutes`, and setting either threshold under a different
-`end_condition` mode is refused. In `teardown_after_merge`, setting
-`worktrees = false` while `branches` is `true` (explicitly or by default) is
-refused because a branch still checked out in a retained worktree cannot be
-deleted.
+`end_condition` mode is refused. `end_condition = "usage-limit"` requires
+`on_usage_limit = "wrap-up"` (after defaults apply). In `teardown_after_merge`,
+setting `worktrees = false` while `branches` is `true` (explicitly or by
+default) is refused because a branch checked out in a retained worktree cannot
+be deleted.
 
 **Session behavior only, never gates.** No key or value in `[session_defaults]`
-can disable a deterministic gate, a handoff-check condition, or a mandatory
-human approval. The reader refuses unknown keys (in `[session_defaults]` or in
-`teardown_after_merge`), wrong types, out-of-range numbers, duplicate
-`always_ask` entries, and any value that attempts to weaken gates or approvals
-— including an `end_condition` that promotes or merges, removing
-`scope-changes` or `cap-overrides` from `always_ask`, widening
-`lane_permission_prompts` beyond `single-approval-only`, or silencing
-`escalation_channel`.
+can disable a deterministic gate, a handoff-check condition, a policy-required
+follow-up filing, or a mandatory human approval. The reader refuses unknown
+keys, wrong types, out-of-range values, duplicate `always_ask` entries, and
+gate- or approval-weakening values (such as a promoting `end_condition`,
+removing `scope-changes` or `cap-overrides` from `always_ask`, widening
+`lane_permission_prompts`, or silencing `escalation_channel`).
 
-**Merge-base rule and rollout limitation.** `[session_defaults]` falls under
-the same merge-base rule as every other `.devflow.toml` table: the trusted
-caller materializes and runs the **merge-base** reader, so a branch that adds
-or edits `[session_defaults]` is validated for `[session_defaults]` only once a
-reader that knows `[session_defaults]` is the merge-base reader. While the
-merge-base reader predates `[session_defaults]`, it ignores the table (even on
-a misspelled key) and resolves without `session_defaults`; until a
-table-aware reader lands on the merge base, running the branch's own reader
-directly is the only check for `[session_defaults]`. Once the merge-base reader
-knows the table, it validates the branch copy (refusing malformed or
-gate-bypassing edits with exit 1) while governing from the merge-base copy (or
-the documented defaults when the merge base omits the table or predates v2).
+**Merge-base rule and rollout order.** A reader that does not know
+`[session_defaults]` never validates it (a v2 reader ignores it; a v3 reader
+refuses it as an unknown key), and `.devflow.schema.json` is closed. Land the
+reader first; add `[session_defaults]` to a policy file only once a
+table-aware reader is the merge-base reader and `.devflow.schema.json` carries
+the table (`evanharmon1/harmon-init#2290`). Until then, running the branch's
+own reader directly is the only check.
 
-The reader exposes the resolved table under `session_defaults` in its JSON
-output (as plain values in v2, and as `{ value, source: "default" }` entries
-in v3) and on its `session_defaults:` text line. The policy file, its JSON
-Schema, and `AGENTS.md` receive the table upstream from `harmon-init`
-(`evanharmon1/harmon-init#2290`).
+The reader exposes the resolved table under `session_defaults` in JSON (plain
+values in v2; `{ value, source: "default" }` entries in v3) and on its
+`session_defaults:` text line.
 
 ## Result contracts
 

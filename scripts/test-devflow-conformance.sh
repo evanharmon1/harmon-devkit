@@ -2160,6 +2160,13 @@ assert.throws(
   (err) => err instanceof PolicyError && err.message.includes("branches = true when worktrees = false"),
 );
 
+const tamperedUsageLimitContradiction = structuredClone(resolvePolicy(parseToml(v2BaseText)));
+tamperedUsageLimitContradiction.session_defaults.end_condition = "usage-limit";
+assert.throws(
+  () => validateResolvedPolicy(tamperedUsageLimitContradiction),
+  (err) => err instanceof PolicyError && err.message.includes('end_condition "usage-limit" requires on_usage_limit "wrap-up"'),
+);
+
 const tamperedMissingTeardown = structuredClone(resolvePolicy(parseToml(v2BaseText)));
 delete tamperedMissingTeardown.session_defaults.teardown_after_merge.tabs;
 assert.throws(
@@ -2214,6 +2221,7 @@ if git -C "$repo_root" cat-file -e "${pretable_commit}^{commit}" 2>/dev/null; th
     sd_pre_base="$scratch/sd-pretable-base.toml"
     sd_pre_valid="$scratch/sd-pretable-branch-valid.toml"
     sd_pre_typo="$scratch/sd-pretable-branch-typo.toml"
+    sd_pre_v3_table="$scratch/sd-pretable-v3-table.toml"
     cp "$fixtures/policy.toml" "$sd_pre_base"
     cp "$scratch/run-profile/Taskfile.yml" "$pretable_dir/Taskfile.yml"
     {
@@ -2224,6 +2232,10 @@ if git -C "$repo_root" cat-file -e "${pretable_commit}^{commit}" 2>/dev/null; th
         cat "$fixtures/policy.toml"
         printf '\n[session_defaults]\nstatus_board_cadence = 15\n'
     } >"$sd_pre_typo"
+    {
+        cat "$v3_base"
+        printf '\n[session_defaults]\nstatus_board_cadence_minutes = 15\n'
+    } >"$sd_pre_v3_table"
 
     set +e
     node "$pretable_dir/devflow-policy.mjs" resolve \
@@ -2238,6 +2250,10 @@ if git -C "$repo_root" cat-file -e "${pretable_commit}^{commit}" 2>/dev/null; th
         --taskfile-dir "$pretable_dir" --json \
         >"$scratch/sd-pre-typo.out" 2>"$scratch/sd-pre-typo.err"
     pre_typo_st=$?
+    node "$pretable_dir/devflow-policy.mjs" resolve \
+        --policy "$sd_pre_v3_table" --merge-base-policy "$v3_base" --json \
+        >"$scratch/sd-pre-v3.out" 2>"$scratch/sd-pre-v3.err"
+    pre_v3_st=$?
     node "$support/devflow-policy.mjs" resolve \
         --policy "$sd_pre_typo" --registry "$fixtures/agent-registry.json" \
         --taskfile-dir "$pretable_dir" --json \
@@ -2249,18 +2265,24 @@ if git -C "$repo_root" cat-file -e "${pretable_commit}^{commit}" 2>/dev/null; th
 const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
 process.exit(r.source === "merge-base" && !("session_defaults" in r) ? 0 : 1);
 ' "$scratch/sd-pre-valid.out"; then
-        echo "  ✓ materialized pre-table merge-base reader (${pretable_commit:0:8}) ignores valid branch [session_defaults] (exit 0, no session_defaults field)"
+        echo "  ✓ materialized pre-table merge-base reader (${pretable_commit:0:8}) ignores valid v2 branch [session_defaults] (exit 0, no session_defaults field)"
     else
-        err "materialized pre-table merge-base reader on valid branch [session_defaults] (exit $pre_valid_st): $(head -2 "$scratch/sd-pre-valid.err")"
+        err "materialized pre-table merge-base reader on valid v2 branch [session_defaults] (exit $pre_valid_st): $(head -2 "$scratch/sd-pre-valid.err")"
     fi
 
     if [ "$pre_typo_st" -eq 0 ] && node -e '
 const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
 process.exit(r.source === "merge-base" && !("session_defaults" in r) ? 0 : 1);
 ' "$scratch/sd-pre-typo.out"; then
-        echo "  ✓ materialized pre-table merge-base reader (${pretable_commit:0:8}) ignores misspelled branch [session_defaults] key (exit 0, documenting rollout limit)"
+        echo "  ✓ materialized pre-table merge-base reader (${pretable_commit:0:8}) ignores misspelled v2 branch [session_defaults] key (exit 0)"
     else
-        err "materialized pre-table merge-base reader on misspelled [session_defaults] key (exit $pre_typo_st): $(head -2 "$scratch/sd-pre-typo.err")"
+        err "materialized pre-table merge-base reader on misspelled v2 [session_defaults] key (exit $pre_typo_st): $(head -2 "$scratch/sd-pre-typo.err")"
+    fi
+
+    if [ "$pre_v3_st" -eq 1 ] && grep -Fq 'schema v3 policy has unknown key "session_defaults"' "$scratch/sd-pre-v3.err"; then
+        echo "  ✓ materialized pre-table merge-base reader (${pretable_commit:0:8}) refuses v3 policy with [session_defaults] as unknown key (exit 1)"
+    else
+        err "materialized pre-table merge-base reader on v3 [session_defaults] (exit $pre_v3_st): $(head -2 "$scratch/sd-pre-v3.err")"
     fi
 
     if [ "$new_typo_st" -eq 1 ] && grep -Fq 'unknown key(s): status_board_cadence' "$scratch/sd-new-typo.err"; then
