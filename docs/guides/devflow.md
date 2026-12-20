@@ -500,16 +500,14 @@ orchestrator behavior, including post-merge teardown.
 **Per-slate override contract.** When those consumers read `[session_defaults]`,
 the resolved values supply the recommended intake defaults, and an operator's
 per-slate answer overrides the policy default (recorded in the slate plan and
-disclosed as an off-default resolution in the pull request body).
+disclosed as an off-default resolution in the pull request body). The session
+end condition is a per-slate answer with slate done as the default.
 
 | Key | Allowed values / bounds | Default |
 | --- | --- | --- |
 | `dispatch_order` | `orchestrator-choice`, `highest-impact`, `largest`, `smallest`, `priority-labels`, `as-listed` | `orchestrator-choice` |
 | `refill_freed_slot` | boolean | `true` |
 | `mid_session_additions` | `none`, `same-milestone`, `any-ready`, `ask` | `same-milestone` |
-| `end_condition` | `slate-done`, `wall-clock`, `merge-ready-count`, `usage-limit` | `slate-done` |
-| `end_merge_ready_count` | integer in `1..100`; required when `end_condition = "merge-ready-count"`, refused under any other mode | `null` |
-| `end_wall_clock_minutes` | integer in `1..10080`; required when `end_condition = "wall-clock"`, refused under any other mode | `null` |
 | `on_usage_limit` | `pause-until-reset`, `switch-family`, `wrap-up` | `pause-until-reset` |
 | `follow_up_filing` | `required-only`, `anything-useful`, `ask-each-time` (discretionary follow-up filings only; no value suppresses a policy-required filing such as a flake's second sighting or a deferred finding settled by filing) | `required-only` |
 | `always_ask` | array of unique strings from `scope-changes`, `cap-overrides`, `fence-expansions`, `family-fallback`, `follow-up-issues`, `off-default-rigor`; must include `scope-changes` and `cap-overrides` | `["scope-changes", "cap-overrides"]` |
@@ -520,26 +518,21 @@ disclosed as an off-default resolution in the pull request body).
 | `status_board_cadence_minutes` | integer in `1..1440`; status board posting cadence only (distinct from `lane-watch.sh --heartbeat-minutes`, and changes nothing about the watcher) | `30` |
 | `status_board_style` | `combined`, `table-only`, `cards-only` | `combined` |
 
-For the three bounded integer keys, the TOML parser reads an integral float
+For `status_board_cadence_minutes`, the TOML parser reads an integral float
 (such as `1.0`) as its integer value and refuses fractional numbers (such as
 `1.5`).
 
-**Cross-field rules.** `end_condition = "merge-ready-count"` requires
-`end_merge_ready_count`, `end_condition = "wall-clock"` requires
-`end_wall_clock_minutes`, and setting either threshold under a different
-`end_condition` mode is refused. `end_condition = "usage-limit"` requires
-`on_usage_limit = "wrap-up"` (after defaults apply). In `teardown_after_merge`,
-setting `worktrees = false` while `branches` is `true` (explicitly or by
-default) is refused because a branch checked out in a retained worktree cannot
-be deleted.
+**Cross-field rule.** In `teardown_after_merge`, setting `worktrees = false`
+while `branches` is `true` (explicitly or by default) is refused because a
+branch checked out in a retained worktree cannot be deleted.
 
 **Session behavior only, never gates.** No key or value in `[session_defaults]`
 can disable a deterministic gate, a handoff-check condition, a policy-required
 follow-up filing, or a mandatory human approval. The reader refuses unknown
 keys, wrong types, out-of-range values, duplicate `always_ask` entries, and
-gate- or approval-weakening values (such as a promoting `end_condition`,
-removing `scope-changes` or `cap-overrides` from `always_ask`, widening
-`lane_permission_prompts`, or silencing `escalation_channel`).
+gate- or approval-weakening values (such as removing `scope-changes` or
+`cap-overrides` from `always_ask`, widening `lane_permission_prompts`, or
+silencing `escalation_channel`).
 
 **Merge-base rule and rollout order.** A reader that does not know
 `[session_defaults]` never validates it (a v2 reader ignores it; a v3 reader
