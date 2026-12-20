@@ -265,9 +265,10 @@ const BUILTIN_STRATEGY_DEFAULT = Object.freeze({
 // ── Session defaults — orchestrate start-of-session intake defaults (#2511) ──
 // Optional [session_defaults] table governing how an orchestration session
 // behaves around the execution policy (dispatch order, slot refill, mid-session
-// additions, end condition, usage-limit behavior, follow-up filing, additive
-// always-ask triggers, lane permission prompts, escalation channel, post-merge
-// teardown, retro, heartbeat cadence, and status board style).
+// additions, end condition and its count/wall-clock threshold, usage-limit
+// behavior, follow-up filing, additive always-ask triggers, lane permission
+// prompts, escalation channel, post-merge teardown, retro, status board
+// posting cadence, and status board style).
 //
 // Session behavior only — never gates: no key or value here may skip a
 // deterministic gate, a handoff-check condition, or a mandatory human approval.
@@ -279,7 +280,7 @@ const BUILTIN_STRATEGY_DEFAULT = Object.freeze({
 // An operator's per-slate intake answer overrides these defaults (and any
 // off-default selection is disclosed in the PR body). Under the merge-base
 // rule, a branch editing [session_defaults] is governed by the merge-base
-// copy while its branch copy is still validated independently.
+// copy once a reader that knows [session_defaults] is the merge-base reader.
 export const SESSION_DEFAULT_ENUMS = Object.freeze({
   dispatch_order: Object.freeze([
     "orchestrator-choice",
@@ -310,7 +311,9 @@ export const SESSION_DEFAULT_ENUMS = Object.freeze({
 export const SESSION_DEFAULT_MANDATORY_ALWAYS_ASK = Object.freeze(["scope-changes", "cap-overrides"]);
 
 export const SESSION_DEFAULT_BOUNDS = Object.freeze({
-  heartbeat_minutes: Object.freeze({ min: 1, max: 1440 }),
+  end_merge_ready_count: Object.freeze({ min: 1, max: 100 }),
+  end_wall_clock_minutes: Object.freeze({ min: 1, max: 10080 }),
+  status_board_cadence_minutes: Object.freeze({ min: 1, max: 1440 }),
 });
 
 export const SESSION_DEFAULT_TEARDOWN_KEYS = Object.freeze(["branches", "worktrees", "tabs"]);
@@ -320,6 +323,8 @@ export const DEFAULT_SESSION_DEFAULTS = Object.freeze({
   refill_freed_slot: true,
   mid_session_additions: "same-milestone",
   end_condition: "slate-done",
+  end_merge_ready_count: null,
+  end_wall_clock_minutes: null,
   on_usage_limit: "pause-until-reset",
   follow_up_filing: "required-only",
   always_ask: Object.freeze(["scope-changes", "cap-overrides"]),
@@ -331,7 +336,7 @@ export const DEFAULT_SESSION_DEFAULTS = Object.freeze({
     tabs: true,
   }),
   run_retro: true,
-  heartbeat_minutes: 30,
+  status_board_cadence_minutes: 30,
   status_board_style: "combined",
 });
 
@@ -349,6 +354,12 @@ const SESSION_DEFAULT_SCALAR_ENUM_KEYS = Object.freeze([
   "status_board_style",
 ]);
 const SESSION_DEFAULT_BOOL_KEYS = Object.freeze(["refill_freed_slot", "run_retro"]);
+const SESSION_DEFAULT_BOUNDED_INT_KEYS = Object.freeze([
+  "end_merge_ready_count",
+  "end_wall_clock_minutes",
+  "status_board_cadence_minutes",
+]);
+const SESSION_DEFAULT_NULLABLE_END_KEYS = Object.freeze(["end_merge_ready_count", "end_wall_clock_minutes"]);
 
 function defaultSessionDefaults() {
   return {
@@ -361,8 +372,9 @@ function defaultSessionDefaults() {
 /**
  * Validate and resolve the optional `[session_defaults]` table.
  * Absent table or absent keys resolve to DEFAULT_SESSION_DEFAULTS.
- * Unknown keys, wrong types, out-of-range values, duplicate list entries, or
- * attempts to remove mandatory human approvals throw PolicyError.
+ * Unknown keys, wrong types, out-of-range values, invalid cross-key pairings,
+ * duplicate list entries, or attempts to remove mandatory human approvals throw
+ * PolicyError.
  */
 export function resolveSessionDefaults(doc) {
   const resolved = defaultSessionDefaults();
@@ -398,15 +410,34 @@ export function resolveSessionDefaults(doc) {
     }
     resolved[key] = value;
   }
-  if (Object.hasOwn(table, "heartbeat_minutes")) {
-    const value = table.heartbeat_minutes;
-    const { min, max } = SESSION_DEFAULT_BOUNDS.heartbeat_minutes;
+  for (const key of SESSION_DEFAULT_BOUNDED_INT_KEYS) {
+    if (!Object.hasOwn(table, key)) continue;
+    const value = table[key];
+    const { min, max } = SESSION_DEFAULT_BOUNDS[key];
     if (typeof value !== "number" || !Number.isInteger(value) || value < min || value > max) {
       throw new PolicyError(
-        `[session_defaults].heartbeat_minutes must be an integer between ${min} and ${max}, got ${JSON.stringify(value)}`,
+        `[session_defaults].${key} must be an integer between ${min} and ${max}, got ${JSON.stringify(value)}`,
       );
     }
-    resolved.heartbeat_minutes = value;
+    resolved[key] = value;
+  }
+  const hasMergeReadyCount = Object.hasOwn(table, "end_merge_ready_count");
+  const hasWallClockMinutes = Object.hasOwn(table, "end_wall_clock_minutes");
+  if (resolved.end_condition === "merge-ready-count" && !hasMergeReadyCount) {
+    throw new PolicyError('[session_defaults]: end_condition "merge-ready-count" requires end_merge_ready_count');
+  }
+  if (resolved.end_condition !== "merge-ready-count" && hasMergeReadyCount) {
+    throw new PolicyError(
+      `[session_defaults].end_merge_ready_count is only allowed when end_condition is "merge-ready-count", got end_condition ${JSON.stringify(resolved.end_condition)}`,
+    );
+  }
+  if (resolved.end_condition === "wall-clock" && !hasWallClockMinutes) {
+    throw new PolicyError('[session_defaults]: end_condition "wall-clock" requires end_wall_clock_minutes');
+  }
+  if (resolved.end_condition !== "wall-clock" && hasWallClockMinutes) {
+    throw new PolicyError(
+      `[session_defaults].end_wall_clock_minutes is only allowed when end_condition is "wall-clock", got end_condition ${JSON.stringify(resolved.end_condition)}`,
+    );
   }
   if (Object.hasOwn(table, "always_ask")) {
     const value = table.always_ask;
@@ -454,6 +485,11 @@ export function resolveSessionDefaults(doc) {
         );
       }
       resolved.teardown_after_merge[key] = sub[key];
+    }
+    if (resolved.teardown_after_merge.branches && !resolved.teardown_after_merge.worktrees) {
+      throw new PolicyError(
+        "[session_defaults].teardown_after_merge cannot set branches = true when worktrees = false (a branch checked out in a retained worktree cannot be deleted)",
+      );
     }
   }
   return resolved;
@@ -3530,7 +3566,17 @@ export function validateResolvedPolicy(policy) {
       [name, { [convergence[name]?.kind]: convergence[name]?.list }])),
     default_strategy: strategy.name,
     strategy: { [strategy.name]: strategy },
-    ...(Object.hasOwn(policy, "session_defaults") ? { session_defaults: policy.session_defaults } : {}),
+    ...(Object.hasOwn(policy, "session_defaults")
+      ? {
+          session_defaults: isPlainTable(policy.session_defaults)
+            ? Object.fromEntries(
+                Object.entries(policy.session_defaults).filter(
+                  ([key, value]) => !(SESSION_DEFAULT_NULLABLE_END_KEYS.includes(key) && value === null),
+                ),
+              )
+            : policy.session_defaults,
+        }
+      : {}),
     ...(policy.tier_matrix == null ? {} : { tier: { matrix: policy.tier_matrix } }),
     ...(policy.run ? {
       run: {
@@ -4540,14 +4586,20 @@ function cliResolve(args) {
     console.log(`stage[integration]: finders=[${integration.finders.join(", ")}] review_trigger=${integration.review_trigger}`);
     if (resolved.session_defaults) {
       const sd = resolved.session_defaults;
+      const endExtra =
+        sd.end_merge_ready_count !== null
+          ? ` end_merge_ready_count=${sd.end_merge_ready_count}`
+          : sd.end_wall_clock_minutes !== null
+            ? ` end_wall_clock_minutes=${sd.end_wall_clock_minutes}`
+            : "";
       console.log(
         `session_defaults: dispatch_order=${sd.dispatch_order} refill_freed_slot=${sd.refill_freed_slot} ` +
-          `mid_session_additions=${sd.mid_session_additions} end_condition=${sd.end_condition} ` +
+          `mid_session_additions=${sd.mid_session_additions} end_condition=${sd.end_condition}${endExtra} ` +
           `on_usage_limit=${sd.on_usage_limit} follow_up_filing=${sd.follow_up_filing} ` +
           `always_ask=[${sd.always_ask.join(", ")}] lane_permission_prompts=${sd.lane_permission_prompts} ` +
           `escalation_channel=${sd.escalation_channel} ` +
           `teardown_after_merge={branches=${sd.teardown_after_merge.branches},worktrees=${sd.teardown_after_merge.worktrees},tabs=${sd.teardown_after_merge.tabs}} ` +
-          `run_retro=${sd.run_retro} heartbeat_minutes=${sd.heartbeat_minutes} status_board_style=${sd.status_board_style}`,
+          `run_retro=${sd.run_retro} status_board_cadence_minutes=${sd.status_board_cadence_minutes} status_board_style=${sd.status_board_style}`,
       );
     }
     const implementer = resolved.roles.implementer;

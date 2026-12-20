@@ -1947,8 +1947,8 @@ const v2BaseText = readFileSync(v2BasePath, "utf8");
 const v3BaseText = readFileSync(v3BasePath, "utf8");
 const corpus = JSON.parse(readFileSync(casesPath, "utf8"));
 
-assert.ok(corpus.valid.length >= 6, "expected at least 6 valid session_defaults fixture cases");
-assert.ok(corpus.invalid.length >= 30, "expected comprehensive invalid and gate-bypass fixture cases");
+assert.ok(corpus.valid.length >= 8, "expected at least 8 valid session_defaults fixture cases");
+assert.ok(corpus.invalid.length >= 50, "expected comprehensive invalid, cross-field, and gate-bypass fixture cases");
 
 const baseTextFor = (schema) => (schema === "v3" ? v3BaseText : v2BaseText);
 const composeToml = (schema, snippet, position = "bottom") => (
@@ -1956,7 +1956,7 @@ const composeToml = (schema, snippet, position = "bottom") => (
 );
 const parseWithSnippet = (schema, snippet, position = "bottom") => parseToml(composeToml(schema, snippet, position));
 
-// 1. Valid cases (v2, v3, absent table, empty table, partial overrides, full table, subtable syntax).
+// 1. Valid cases (v2, v3, absent table, empty table, partial overrides, end-condition thresholds, full table, subtable syntax).
 for (const tc of corpus.valid) {
   const doc = parseWithSnippet(tc.schema, tc.toml, tc.position);
   const resolved = resolvePolicy(doc, tc.schema === "v3" ? { acceptSchemaV3: true } : {});
@@ -1994,7 +1994,7 @@ min_rounds = 1
 [method.plan]
 description = "legacy"
 [session_defaults]
-heartbeat_minutes = 5
+status_board_cadence_minutes = 5
 `);
 const legacyDetection = detectShape(legacyDoc);
 assert.equal(legacyDetection.shape, "legacy");
@@ -2011,7 +2011,7 @@ directDefaults.teardown_after_merge.tabs = false;
 assert.deepEqual(resolveSessionDefaults(null), DEFAULT_SESSION_DEFAULTS, "defaults are not mutated across calls");
 console.log("  ✓ absent-policy fallback, historical decode, and default isolation verified");
 
-// 3. Invalid cases: unknown keys, out-of-range values, wrong types, and gate/handoff/approval bypass attempts.
+// 3. Invalid cases: unknown keys, out-of-range values, wrong types, cross-field rules, and gate/approval bypass attempts.
 const categoryCounts = new Map();
 for (const tc of corpus.invalid) {
   categoryCounts.set(tc.category, (categoryCounts.get(tc.category) ?? 0) + 1);
@@ -2028,16 +2028,18 @@ for (const tc of corpus.invalid) {
   assert.equal(cli.status, 1, `${tc.name}: CLI must exit 1, got ${cli.status} (${cli.stderr})`);
   assert.ok(cli.stderr.includes(tc.error_match), `${tc.name}: CLI stderr missing ${JSON.stringify(tc.error_match)}: ${cli.stderr}`);
 }
-assert.ok((categoryCounts.get("unknown-key") ?? 0) >= 3, "must test unknown keys");
-assert.ok((categoryCounts.get("out-of-range") ?? 0) >= 8, "must test out-of-range values");
+assert.ok((categoryCounts.get("unknown-key") ?? 0) >= 4, "must test unknown keys including retired heartbeat_minutes");
+assert.ok((categoryCounts.get("out-of-range") ?? 0) >= 12, "must test out-of-range values");
+assert.ok((categoryCounts.get("cross-field") ?? 0) >= 8, "must test cross-field rules");
 assert.ok((categoryCounts.get("gate-or-approval-bypass") ?? 0) >= 15, "must test gate/handoff/approval bypass refusals");
 console.log(
   `  ✓ ${corpus.invalid.length} invalid [session_defaults] cases refused ` +
     `(unknown-key=${categoryCounts.get("unknown-key")}, out-of-range=${categoryCounts.get("out-of-range")}, ` +
-    `wrong-type=${categoryCounts.get("wrong-type")}, gate-or-approval-bypass=${categoryCounts.get("gate-or-approval-bypass")})`,
+    `wrong-type=${categoryCounts.get("wrong-type")}, cross-field=${categoryCounts.get("cross-field")}, ` +
+    `gate-or-approval-bypass=${categoryCounts.get("gate-or-approval-bypass")})`,
 );
 
-// 4. Merge-base rule: branch editing [session_defaults] resolves from the merge-base copy (library + CLI).
+// 4. New reader on both sides (library API + CLI): v2, v3, and absent merge-base policy.
 const mbDefaultFile = path.join(scratchDir, "sd-mb-default.toml");
 const mbCustomFile = path.join(scratchDir, "sd-mb-custom.toml");
 const branchEditedFile = path.join(scratchDir, "sd-branch-edited.toml");
@@ -2045,35 +2047,35 @@ const branchBadFile = path.join(scratchDir, "sd-branch-bad.toml");
 writeFileSync(mbDefaultFile, v2BaseText);
 writeFileSync(
   mbCustomFile,
-  `${v2BaseText}\n[session_defaults]\ndispatch_order = "largest"\nheartbeat_minutes = 45\nstatus_board_style = "cards-only"\n`,
+  `${v2BaseText}\n[session_defaults]\ndispatch_order = "largest"\nstatus_board_cadence_minutes = 45\nstatus_board_style = "cards-only"\n`,
 );
 writeFileSync(
   branchEditedFile,
-  `${v2BaseText}\n[session_defaults]\ndispatch_order = "smallest"\nheartbeat_minutes = 5\nstatus_board_style = "table-only"\nrun_retro = false\n`,
+  `${v2BaseText}\n[session_defaults]\ndispatch_order = "smallest"\nstatus_board_cadence_minutes = 5\nstatus_board_style = "table-only"\nrun_retro = false\n`,
 );
 writeFileSync(
   branchBadFile,
   `${v2BaseText}\n[session_defaults]\nend_condition = "promote"\n`,
 );
 
-// 4a. Merge base omits [session_defaults], branch adds valid edits -> merge-base defaults govern.
+// 4a. New reader on both sides: merge base omits [session_defaults], branch adds valid edits -> defaults govern.
 const mbAbsentTable = resolvePolicy(parseToml(readFileSync(branchEditedFile, "utf8")), {
   mergeBaseDoc: parseToml(readFileSync(mbDefaultFile, "utf8")),
 });
 assert.equal(mbAbsentTable.source, "merge-base");
 assert.deepEqual(mbAbsentTable.session_defaults, DEFAULT_SESSION_DEFAULTS, "merge base without table governs with defaults");
 
-// 4b. Merge base has custom [session_defaults], branch edits them -> merge-base custom values govern.
+// 4b. New reader on both sides: merge base has custom [session_defaults], branch edits them -> merge-base custom values govern.
 const mbCustom = resolvePolicy(parseToml(readFileSync(branchEditedFile, "utf8")), {
   mergeBaseDoc: parseToml(readFileSync(mbCustomFile, "utf8")),
 });
 assert.equal(mbCustom.source, "merge-base");
 assert.equal(mbCustom.session_defaults.dispatch_order, "largest");
-assert.equal(mbCustom.session_defaults.heartbeat_minutes, 45);
+assert.equal(mbCustom.session_defaults.status_board_cadence_minutes, 45);
 assert.equal(mbCustom.session_defaults.status_board_style, "cards-only");
 assert.equal(mbCustom.session_defaults.run_retro, true);
 
-// 4c. CLI merge-base governance check.
+// 4c. New reader on both sides: CLI merge-base governance check.
 const cliMb = spawnSync(
   process.execPath,
   [readerPath, "resolve", "--policy", branchEditedFile, "--merge-base-policy", mbCustomFile, "--json"],
@@ -2083,10 +2085,10 @@ assert.ok([0, 3].includes(cliMb.status), `CLI merge-base resolve unexpected exit
 const cliMbJson = JSON.parse(cliMb.stdout);
 assert.equal(cliMbJson.source, "merge-base");
 assert.equal(cliMbJson.session_defaults.dispatch_order, "largest");
-assert.equal(cliMbJson.session_defaults.heartbeat_minutes, 45);
+assert.equal(cliMbJson.session_defaults.status_board_cadence_minutes, 45);
 assert.equal(cliMbJson.session_defaults.status_board_style, "cards-only");
 
-// 4d. Invalid branch edit under a valid merge base is still refused (candidate validation).
+// 4d. New reader on both sides: invalid branch edit under a valid merge base is refused.
 assert.throws(
   () => resolvePolicy(parseToml(readFileSync(branchBadFile, "utf8")), {
     mergeBaseDoc: parseToml(readFileSync(mbCustomFile, "utf8")),
@@ -2094,30 +2096,68 @@ assert.throws(
   (err) => err instanceof PolicyError && err.message.includes("end_condition"),
 );
 
-// 4e. --merge-base-policy-absent governs with built-in defaults while validating the branch copy.
+// 4e. New reader on both sides: --merge-base-policy-absent governs with built-in defaults while validating the branch copy.
 const mbPolicyAbsent = resolvePolicy(parseToml(readFileSync(branchEditedFile, "utf8")), {
   mergeBasePolicyAbsent: true,
 });
 assert.deepEqual(mbPolicyAbsent.session_defaults, DEFAULT_SESSION_DEFAULTS, "absent merge-base policy uses built-in defaults");
 
-// 4f. Schema v3 merge-base governance covers [session_defaults] as well.
-const v3Mb = parseToml(`${v3BaseText}\n[session_defaults]\nheartbeat_minutes = 60\n`);
-const v3Branch = parseToml(`${v3BaseText}\n[session_defaults]\nheartbeat_minutes = 10\n`);
+// 4f. New reader on both sides: schema v3 merge-base governance covers [session_defaults] as well.
+const v3Mb = parseToml(`${v3BaseText}\n[session_defaults]\nstatus_board_cadence_minutes = 60\n`);
+const v3Branch = parseToml(`${v3BaseText}\n[session_defaults]\nstatus_board_cadence_minutes = 10\n`);
 const v3MbResolved = resolvePolicy(v3Branch, { acceptSchemaV3: true, mergeBaseDoc: v3Mb });
 assert.equal(v3MbResolved.source, "merge-base");
-assert.deepEqual(v3MbResolved.session_defaults.heartbeat_minutes, { value: 60, source: "default" });
-console.log("  ✓ merge-base rule governs [session_defaults] across v2, v3, absent-base, and CLI paths");
+assert.deepEqual(v3MbResolved.session_defaults.status_board_cadence_minutes, { value: 60, source: "default" });
+console.log("  ✓ new-reader-on-both-sides checks passed across v2, v3, absent-base, and CLI paths");
 
-// 5. validateResolvedPolicy backward compatibility and tamper refusal.
+// 5. validateResolvedPolicy backward compatibility, nullable end thresholds, and tamper refusal.
 const olderProjection = structuredClone(resolvePolicy(parseToml(v2BaseText)));
 delete olderProjection.session_defaults;
 validateResolvedPolicy(olderProjection);
 
+const countModeResolved = resolvePolicy(
+  parseToml(`${v2BaseText}\n[session_defaults]\nend_condition = "merge-ready-count"\nend_merge_ready_count = 3\n`),
+);
+validateResolvedPolicy(countModeResolved);
+
+const wallClockModeResolved = resolvePolicy(
+  parseToml(`${v2BaseText}\n[session_defaults]\nend_condition = "wall-clock"\nend_wall_clock_minutes = 240\n`),
+);
+validateResolvedPolicy(wallClockModeResolved);
+
 const tamperedMissingKey = structuredClone(resolvePolicy(parseToml(v2BaseText)));
-delete tamperedMissingKey.session_defaults.heartbeat_minutes;
+delete tamperedMissingKey.session_defaults.status_board_cadence_minutes;
 assert.throws(
   () => validateResolvedPolicy(tamperedMissingKey),
   (err) => err instanceof PolicyError && err.message.includes("session_defaults is incomplete or noncanonical"),
+);
+
+const tamperedMissingNullable = structuredClone(resolvePolicy(parseToml(v2BaseText)));
+delete tamperedMissingNullable.session_defaults.end_merge_ready_count;
+assert.throws(
+  () => validateResolvedPolicy(tamperedMissingNullable),
+  (err) => err instanceof PolicyError && err.message.includes("session_defaults is incomplete or noncanonical"),
+);
+
+const tamperedMismatchCount = structuredClone(resolvePolicy(parseToml(v2BaseText)));
+tamperedMismatchCount.session_defaults.end_merge_ready_count = 3;
+assert.throws(
+  () => validateResolvedPolicy(tamperedMismatchCount),
+  (err) => err instanceof PolicyError && err.message.includes("end_merge_ready_count is only allowed"),
+);
+
+const tamperedNullForCountMode = structuredClone(countModeResolved);
+tamperedNullForCountMode.session_defaults.end_merge_ready_count = null;
+assert.throws(
+  () => validateResolvedPolicy(tamperedNullForCountMode),
+  (err) => err instanceof PolicyError && err.message.includes('end_condition "merge-ready-count" requires end_merge_ready_count'),
+);
+
+const tamperedTeardownBranchWithoutWorktree = structuredClone(resolvePolicy(parseToml(v2BaseText)));
+tamperedTeardownBranchWithoutWorktree.session_defaults.teardown_after_merge.worktrees = false;
+assert.throws(
+  () => validateResolvedPolicy(tamperedTeardownBranchWithoutWorktree),
+  (err) => err instanceof PolicyError && err.message.includes("branches = true when worktrees = false"),
 );
 
 const tamperedMissingTeardown = structuredClone(resolvePolicy(parseToml(v2BaseText)));
@@ -2128,8 +2168,12 @@ assert.throws(
 );
 
 // Verify exported metadata matches DEFAULT_SESSION_DEFAULTS.
-assert.equal(SESSION_DEFAULT_BOUNDS.heartbeat_minutes.min, 1);
-assert.equal(SESSION_DEFAULT_BOUNDS.heartbeat_minutes.max, 1440);
+assert.equal(SESSION_DEFAULT_BOUNDS.end_merge_ready_count.min, 1);
+assert.equal(SESSION_DEFAULT_BOUNDS.end_merge_ready_count.max, 100);
+assert.equal(SESSION_DEFAULT_BOUNDS.end_wall_clock_minutes.min, 1);
+assert.equal(SESSION_DEFAULT_BOUNDS.end_wall_clock_minutes.max, 10080);
+assert.equal(SESSION_DEFAULT_BOUNDS.status_board_cadence_minutes.min, 1);
+assert.equal(SESSION_DEFAULT_BOUNDS.status_board_cadence_minutes.max, 1440);
 assert.deepEqual(SESSION_DEFAULT_MANDATORY_ALWAYS_ASK, ["scope-changes", "cap-overrides"]);
 assert.deepEqual(SESSION_DEFAULT_TEARDOWN_KEYS, ["branches", "worktrees", "tabs"]);
 assert.ok(SESSION_DEFAULT_ENUMS.status_board_style.includes("combined"));
@@ -2140,6 +2184,262 @@ then
 else
     err "session_defaults conformance failed:"
     sed 's/^/    /' "$scratch/session-defaults.log" >&2
+fi
+
+# Trusted merge-base path checks for [session_defaults] (harmon-devkit#2511):
+# materialize the merge-base reader and its lib/ via `git show`, run THAT
+# reader by path against branch policies that edit [session_defaults], and
+# assert what each merge-base reader actually does.
+echo "==> [session_defaults] trusted merge-base reader path (pre-table and post-rollout)"
+
+# Part A: Real pre-table merge-base reader (commit 00533ffe, v0.82.1) from
+# repository history. Proves the rollout limitation documented in
+# docs/guides/devflow.md: a merge-base reader that predates [session_defaults]
+# ignores the table (even on a misspelled key), while the new reader run
+# directly on that branch policy refuses the typo with exit 1.
+pretable_commit="00533ffee41305e454a3c318fb790958892b52ce"
+pretable_asset_dir="ai/skills/universal/dev-flow-support/assets"
+if git -C "$repo_root" cat-file -e "${pretable_commit}^{commit}" 2>/dev/null; then
+    pretable_dir="$scratch/sd-mb-pretable"
+    rm -rf "$pretable_dir"
+    mkdir -p "$pretable_dir/lib"
+    git -C "$repo_root" show "${pretable_commit}:${pretable_asset_dir}/devflow-policy.mjs" \
+        >"$pretable_dir/devflow-policy.mjs"
+    while IFS= read -r lib_rel; do
+        [ -n "$lib_rel" ] || continue
+        lib_base="${lib_rel##*/}"
+        git -C "$repo_root" show "${pretable_commit}:${lib_rel}" >"$pretable_dir/lib/$lib_base"
+    done < <(git -C "$repo_root" ls-tree -r --name-only "$pretable_commit" -- "${pretable_asset_dir}/lib")
+
+    sd_pre_base="$scratch/sd-pretable-base.toml"
+    sd_pre_valid="$scratch/sd-pretable-branch-valid.toml"
+    sd_pre_typo="$scratch/sd-pretable-branch-typo.toml"
+    cp "$fixtures/policy.toml" "$sd_pre_base"
+    cp "$scratch/run-profile/Taskfile.yml" "$pretable_dir/Taskfile.yml"
+    {
+        cat "$fixtures/policy.toml"
+        printf '\n[session_defaults]\nstatus_board_cadence_minutes = 15\n'
+    } >"$sd_pre_valid"
+    {
+        cat "$fixtures/policy.toml"
+        printf '\n[session_defaults]\nstatus_board_cadence = 15\n'
+    } >"$sd_pre_typo"
+
+    set +e
+    node "$pretable_dir/devflow-policy.mjs" resolve \
+        --policy "$sd_pre_valid" --merge-base-policy "$sd_pre_base" \
+        --merge-base-registry "$fixtures/agent-registry.json" --registry "$fixtures/agent-registry.json" \
+        --taskfile-dir "$pretable_dir" --json \
+        >"$scratch/sd-pre-valid.out" 2>"$scratch/sd-pre-valid.err"
+    pre_valid_st=$?
+    node "$pretable_dir/devflow-policy.mjs" resolve \
+        --policy "$sd_pre_typo" --merge-base-policy "$sd_pre_base" \
+        --merge-base-registry "$fixtures/agent-registry.json" --registry "$fixtures/agent-registry.json" \
+        --taskfile-dir "$pretable_dir" --json \
+        >"$scratch/sd-pre-typo.out" 2>"$scratch/sd-pre-typo.err"
+    pre_typo_st=$?
+    node "$support/devflow-policy.mjs" resolve \
+        --policy "$sd_pre_typo" --registry "$fixtures/agent-registry.json" \
+        --taskfile-dir "$pretable_dir" --json \
+        >"$scratch/sd-new-typo.out" 2>"$scratch/sd-new-typo.err"
+    new_typo_st=$?
+    set -e
+
+    if [ "$pre_valid_st" -eq 0 ] && node -e '
+const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+process.exit(r.source === "merge-base" && !("session_defaults" in r) ? 0 : 1);
+' "$scratch/sd-pre-valid.out"; then
+        echo "  ✓ materialized pre-table merge-base reader (${pretable_commit:0:8}) ignores valid branch [session_defaults] (exit 0, no session_defaults field)"
+    else
+        err "materialized pre-table merge-base reader on valid branch [session_defaults] (exit $pre_valid_st): $(head -2 "$scratch/sd-pre-valid.err")"
+    fi
+
+    if [ "$pre_typo_st" -eq 0 ] && node -e '
+const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+process.exit(r.source === "merge-base" && !("session_defaults" in r) ? 0 : 1);
+' "$scratch/sd-pre-typo.out"; then
+        echo "  ✓ materialized pre-table merge-base reader (${pretable_commit:0:8}) ignores misspelled branch [session_defaults] key (exit 0, documenting rollout limit)"
+    else
+        err "materialized pre-table merge-base reader on misspelled [session_defaults] key (exit $pre_typo_st): $(head -2 "$scratch/sd-pre-typo.err")"
+    fi
+
+    if [ "$new_typo_st" -eq 1 ] && grep -Fq 'unknown key(s): status_board_cadence' "$scratch/sd-new-typo.err"; then
+        echo "  ✓ new branch reader run directly refuses that same misspelled [session_defaults] key (exit 1)"
+    else
+        err "new branch reader on misspelled [session_defaults] key (exit $new_typo_st): $(head -2 "$scratch/sd-new-typo.err")"
+    fi
+elif [ "$(git -C "$repo_root" rev-parse --is-shallow-repository 2>/dev/null || echo true)" = "true" ]; then
+    echo "  - skipped pre-table commit ${pretable_commit:0:8} check (shallow clone)"
+else
+    err "expected pre-table commit ${pretable_commit:0:8} to exist in non-shallow repository"
+fi
+
+# Part B: Post-rollout trusted merge-base path in a scratch git repo. The merge
+# base commits the table-aware reader + lib/; every branch commit replaces its
+# branch copy of devflow-policy.mjs with a sabotage stub so any accidental
+# execution of the branch reader would fail loudly. The caller materializes the
+# merge-base reader and its lib/ with `git show <merge-base>:<path>`, resolves
+# the merge-base policy via lib/merge-base-policy.sh, and runs THAT reader.
+sd_mbrepo="$scratch/sd-mbrepo"
+rm -rf "$sd_mbrepo"
+make_repo "$sd_mbrepo" "$support/devflow-policy.mjs"
+cp "$support"/lib/* "$sd_mbrepo/scripts/lib/"
+(
+    export GIT_CONFIG_GLOBAL="$scratch/gitconfig" GIT_CONFIG_NOSYSTEM=1
+    cd "$sd_mbrepo"
+    git init -q
+    git config user.email "test@example.com"
+    git config user.name "Test"
+    {
+        cat "$fixtures/policy.toml"
+        printf '\n[session_defaults]\ndispatch_order = "largest"\nstatus_board_cadence_minutes = 45\nstatus_board_style = "cards-only"\n'
+    } >.devflow.toml
+    git add scripts agent-registry.json Taskfile.yml .devflow.toml
+    git commit -q -m "base with custom session_defaults"
+    git branch -M base-custom
+
+    git checkout -q -b branch-valid base-custom
+    printf '%s\n' 'throw new Error("branch reader must not execute on trusted merge-base path");' >scripts/devflow-policy.mjs
+    {
+        cat "$fixtures/policy.toml"
+        printf '\n[session_defaults]\ndispatch_order = "smallest"\nstatus_board_cadence_minutes = 5\nstatus_board_style = "table-only"\nrun_retro = false\n'
+    } >.devflow.toml
+    git add scripts/devflow-policy.mjs .devflow.toml
+    git commit -q -m "branch edits session_defaults validly"
+
+    git checkout -q -b branch-misspelled base-custom
+    printf '%s\n' 'throw new Error("branch reader must not execute on trusted merge-base path");' >scripts/devflow-policy.mjs
+    {
+        cat "$fixtures/policy.toml"
+        printf '\n[session_defaults]\nstatus_board_cadence = 15\n'
+    } >.devflow.toml
+    git add scripts/devflow-policy.mjs .devflow.toml
+    git commit -q -m "branch adds misspelled session_defaults key"
+
+    git checkout -q -b branch-bypass base-custom
+    printf '%s\n' 'throw new Error("branch reader must not execute on trusted merge-base path");' >scripts/devflow-policy.mjs
+    {
+        cat "$fixtures/policy.toml"
+        printf '\n[session_defaults]\nend_condition = "promote"\n'
+    } >.devflow.toml
+    git add scripts/devflow-policy.mjs .devflow.toml
+    git commit -q -m "branch attempts gate-bypassing end_condition"
+
+    git checkout -q -b base-notable base-custom
+    cp "$fixtures/policy.toml" .devflow.toml
+    git add .devflow.toml
+    git commit -q -m "base with table-aware reader and no session_defaults table"
+
+    git checkout -q -b branch-add-valid base-notable
+    printf '%s\n' 'throw new Error("branch reader must not execute on trusted merge-base path");' >scripts/devflow-policy.mjs
+    {
+        cat "$fixtures/policy.toml"
+        printf '\n[session_defaults]\ndispatch_order = "smallest"\nstatus_board_cadence_minutes = 5\n'
+    } >.devflow.toml
+    git add scripts/devflow-policy.mjs .devflow.toml
+    git commit -q -m "branch adds valid session_defaults over table-less base"
+
+    git checkout -q -b branch-add-typo base-notable
+    printf '%s\n' 'throw new Error("branch reader must not execute on trusted merge-base path");' >scripts/devflow-policy.mjs
+    {
+        cat "$fixtures/policy.toml"
+        printf '\n[session_defaults]\nstatus_board_cadence = 15\n'
+    } >.devflow.toml
+    git add scripts/devflow-policy.mjs .devflow.toml
+    git commit -q -m "branch adds misspelled session_defaults over table-less base"
+)
+
+run_sd_trusted_mb() {
+    local base_ref="$1" head_ref="$2" out_file="$3" err_file="$4"
+    local mb trusted_dir mb_state lib_rel lib_base
+    trusted_dir="$scratch/sd-mb-trusted-${head_ref}"
+    rm -rf "$trusted_dir"
+    mkdir -p "$trusted_dir/scripts/lib"
+    (
+        cd "$sd_mbrepo"
+        git checkout -q "$head_ref"
+        mb="$(git merge-base "$base_ref" HEAD)"
+        git show "${mb}:scripts/devflow-policy.mjs" >"$trusted_dir/scripts/devflow-policy.mjs"
+        git show "${mb}:agent-registry.json" >"$trusted_dir/agent-registry.json"
+        git show "${mb}:Taskfile.yml" >"$trusted_dir/Taskfile.yml"
+        while IFS= read -r lib_rel; do
+            [ -n "$lib_rel" ] || continue
+            lib_base="${lib_rel##*/}"
+            git show "${mb}:${lib_rel}" >"$trusted_dir/scripts/lib/$lib_base"
+        done < <(git ls-tree -r --name-only "$mb" -- scripts/lib)
+        mb_state="$(bash "$trusted_dir/scripts/lib/merge-base-policy.sh" "$mb" \
+            "$trusted_dir/scripts/devflow-policy.mjs" "$trusted_dir/devflow.toml" .devflow.toml)"
+        [ "$mb_state" = "present" ] || {
+            echo "unexpected merge-base-policy state: $mb_state" >&2
+            exit 2
+        }
+        node "$trusted_dir/scripts/devflow-policy.mjs" resolve \
+            --policy .devflow.toml --merge-base-policy "$trusted_dir/devflow.toml" \
+            --merge-base-registry "$trusted_dir/agent-registry.json" --registry agent-registry.json \
+            --taskfile-dir "$trusted_dir" --json
+    ) >"$out_file" 2>"$err_file"
+}
+
+set +e
+run_sd_trusted_mb base-custom branch-valid "$scratch/sd-mb-valid.out" "$scratch/sd-mb-valid.err"
+sd_mb_valid_st=$?
+run_sd_trusted_mb base-custom branch-misspelled "$scratch/sd-mb-typo.out" "$scratch/sd-mb-typo.err"
+sd_mb_typo_st=$?
+run_sd_trusted_mb base-custom branch-bypass "$scratch/sd-mb-bypass.out" "$scratch/sd-mb-bypass.err"
+sd_mb_bypass_st=$?
+run_sd_trusted_mb base-notable branch-add-valid "$scratch/sd-mb-add-valid.out" "$scratch/sd-mb-add-valid.err"
+sd_mb_add_valid_st=$?
+run_sd_trusted_mb base-notable branch-add-typo "$scratch/sd-mb-add-typo.out" "$scratch/sd-mb-add-typo.err"
+sd_mb_add_typo_st=$?
+set -e
+
+if [ "$sd_mb_valid_st" -eq 0 ] && node -e '
+const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+const s = r.session_defaults;
+process.exit(
+  r.source === "merge-base" &&
+  s.dispatch_order === "largest" &&
+  s.status_board_cadence_minutes === 45 &&
+  s.status_board_style === "cards-only" &&
+  s.run_retro === true ? 0 : 1
+);
+' "$scratch/sd-mb-valid.out"; then
+    echo "  ✓ materialized table-aware merge-base reader governs from merge-base [session_defaults] (branch edit ignored, branch reader untouched)"
+else
+    err "materialized table-aware merge-base reader on branch-valid (exit $sd_mb_valid_st): $(head -2 "$scratch/sd-mb-valid.err")"
+fi
+
+if [ "$sd_mb_typo_st" -eq 1 ] && grep -Fq 'unknown key(s): status_board_cadence' "$scratch/sd-mb-typo.err"; then
+    echo "  ✓ materialized table-aware merge-base reader refuses misspelled branch [session_defaults] key (exit 1)"
+else
+    err "materialized table-aware merge-base reader on branch-misspelled (exit $sd_mb_typo_st): $(head -2 "$scratch/sd-mb-typo.err")"
+fi
+
+if [ "$sd_mb_bypass_st" -eq 1 ] && grep -Fq 'end_condition' "$scratch/sd-mb-bypass.err"; then
+    echo "  ✓ materialized table-aware merge-base reader refuses gate-bypassing branch [session_defaults] edit (exit 1)"
+else
+    err "materialized table-aware merge-base reader on branch-bypass (exit $sd_mb_bypass_st): $(head -2 "$scratch/sd-mb-bypass.err")"
+fi
+
+if [ "$sd_mb_add_valid_st" -eq 0 ] && node -e '
+const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+const s = r.session_defaults;
+process.exit(
+  r.source === "merge-base" &&
+  s.dispatch_order === "orchestrator-choice" &&
+  s.status_board_cadence_minutes === 30 &&
+  s.status_board_style === "combined" ? 0 : 1
+);
+' "$scratch/sd-mb-add-valid.out"; then
+    echo "  ✓ materialized table-aware merge-base reader over table-less merge base governs with defaults (exit 0)"
+else
+    err "materialized table-aware merge-base reader on branch-add-valid (exit $sd_mb_add_valid_st): $(head -2 "$scratch/sd-mb-add-valid.err")"
+fi
+
+if [ "$sd_mb_add_typo_st" -eq 1 ] && grep -Fq 'unknown key(s): status_board_cadence' "$scratch/sd-mb-add-typo.err"; then
+    echo "  ✓ materialized table-aware merge-base reader over table-less merge base refuses misspelled branch [session_defaults] key (exit 1)"
+else
+    err "materialized table-aware merge-base reader on branch-add-typo (exit $sd_mb_add_typo_st): $(head -2 "$scratch/sd-mb-add-typo.err")"
 fi
 
 if [ "$fail" -ne 0 ]; then
