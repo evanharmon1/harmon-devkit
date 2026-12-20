@@ -262,6 +262,23 @@ fi
 STUB
 chmod +x "$test_tmp/bin/gh" "$test_tmp/bin/gitleaks"
 
+# Stub only `originRepository()`'s exact lookup so `remote.origin.url` reports
+# the canonical GitHub HTTPS identity while `url.file://….insteadOf` still
+# keeps all offline Git transport routed to each fixture's bare local mirror.
+real_git="$(command -v git)"
+{
+    echo '#!/usr/bin/env bash'
+    echo 'set -euo pipefail'
+    printf 'real_git=%q\n' "$real_git"
+    cat <<'GITSHIM'
+if [ "$#" -eq 4 ] && [ "$1" = "--no-replace-objects" ] && [ "$2" = "remote" ] && [ "$3" = "get-url" ] && [ "$4" = "origin" ]; then
+    exec "$real_git" config --get remote.origin.url
+fi
+exec "$real_git" "$@"
+GITSHIM
+} >"$test_tmp/bin/git"
+chmod +x "$test_tmp/bin/git"
+
 # The writer's command line, wrapped so a test can fail one command before or
 # after its write (STUB_WRITER_FAIL=before:receipt, after:adjudicate, ...).
 cat >"$test_tmp/run-record-shim.mjs" <<'SHIM'
@@ -328,10 +345,13 @@ const command = join(integrate, 'drive-handoff.sh')
 const writer = join(support, 'run-record.mjs')
 const validator = join(support, 'validate-result-schemas.mjs')
 const valid = join(source, 'ai/schemas/fixtures/result.integrator.schema/valid')
+const monitorSh = join(tool, 'ai/skills/universal/orchestrate/assets/dev-flow-monitor.sh')
+const { chainDigest, planPolicy } = await import(pathToFileURL(join(support, 'run-record.mjs')).href)
 
 let counter = 0
-function fixture({ policy = toml } = {}) {
-  const n = ++counter, repo = join(tmp, `repo${n}`), remote = join(tmp, `remote${n}.git`), branch = `${n}-handoff`, PR = 700 + n, db = join(tmp, `github${n}.json`)
+function fixture({ policy = toml, noncanonical = null } = {}) {
+  const n = ++counter, issueNum = noncanonical ? noncanonical.issueNum : n
+  const repo = join(tmp, `repo${n}`), remote = join(tmp, `remote${n}.git`), branch = noncanonical ? `noncanon-${issueNum}-${n}` : `${n}-handoff`, PR = (noncanonical ? 800 : 700) + n, db = join(tmp, `github${n}.json`)
   mkdirSync(repo)
   const env = { ...baseEnv, HANDOFF_GH_DB: db }
   const sh = (cmd, argv, extra = {}) => execFileSync(cmd, argv, { cwd: repo, env: { ...env, ...extra }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
@@ -355,16 +375,90 @@ function fixture({ policy = toml } = {}) {
   const resolved = spawnSync(process.execPath, [join(support, 'devflow-policy.mjs'), 'resolve', '--policy', '.devflow.toml', '--registry', 'agent-registry.json', '--json', '--rigor', 'thorough'], { cwd: repo, env, encoding: 'utf8' })
   assert.ok([0, 3].includes(resolved.status) && resolved.stdout.trim(), resolved.stderr)
   writeFileSync(policyFile, resolved.stdout)
-  const runId = `run-${n}-handoff`, slate = `solo-${runId}`
-  const token = sh(process.execPath, [writer, 'lock', 'acquire', '--slate', slate, '--session', 'fixture', '--issues', String(n)])
-  const identity = JSON.parse(sh(process.execPath, [writer, 'solo-init', '--owner-token', token, '--session', 'fixture', '--run-id', runId, '--issue', String(n), '--title', 'fixture', '--url', `https://github.com/example/repo/issues/${n}`, '--branch', branch, '--base', base, '--policy', policyFile, '--actor-id', String(ACTOR), '--strategy-source', 'default_strategy']))
-  const dir = identity.record_directory
+  const runId = noncanonical ? noncanonical.runId : `run-${n}-handoff`
+  const slate = noncanonical ? noncanonical.slateId : `solo-${runId}`
+  const otherIssue = issueNum + 1
+  const lockIssues = noncanonical?.staleOnly ? `${issueNum},${otherIssue}` : String(issueNum)
+  const token = sh(process.execPath, [writer, 'lock', 'acquire', '--slate', slate, '--session', 'fixture', '--issues', lockIssues])
+  let dir, planFile, plannedPolicy, makePlanDoc, rev0
+  if (!noncanonical) {
+    const identity = JSON.parse(sh(process.execPath, [writer, 'solo-init', '--owner-token', token, '--session', 'fixture', '--run-id', runId, '--issue', String(n), '--title', 'fixture', '--url', `https://github.com/example/repo/issues/${n}`, '--branch', branch, '--base', base, '--policy', policyFile, '--actor-id', String(ACTOR), '--strategy-source', 'default_strategy']))
+    dir = identity.record_directory
+  } else {
+    const resolvedPolicy = JSON.parse(resolved.stdout)
+    plannedPolicy = planPolicy(resolvedPolicy, { strategySource: 'default_strategy', operatorPins: [] })
+    const devflowRoot = join(git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir'), 'dev-flow-v2')
+    makePlanDoc = (revs) => {
+      let prev = 'genesis'
+      return {
+        schema: 1, slate_id: slate,
+        revisions: revs.map((plan, seq) => {
+          const content = { seq, at: `2026-01-01T00:0${seq}:00Z`, reason: `fixture rev ${seq}`, plan }
+          const digest = chainDigest(content, prev)
+          const rev = { ...content, prev_digest: prev, digest }
+          prev = digest
+          return rev
+        }),
+      }
+    }
+    const baseLane = { lane: `lane-${issueNum}`, issue: issueNum, branch, run_id: runId, fence: ['a.txt'], expansions: [] }
+    rev0 = noncanonical.retained
+      ? {
+          repo: 'example/repo', base_sha: base, policy: plannedPolicy,
+          dispatcher: { kind: 'interactive', parallel_cap: plannedPolicy.breadth.max_parallel_agents, foreman_max_parallel: null },
+          issues: [{ number: issueNum, title: `Synthetic ${issueNum}`, url: `https://github.com/example/repo/issues/${issueNum}`, verdict: 'handed-off', pr: PR, candidate_files: ['a.txt'], blocked_by: [] }],
+          merge_queue: [{ issue: issueNum, pr: PR }],
+          overlaps: [], lanes: [],
+          retained_lanes: [{ lane: baseLane, policy: plannedPolicy, state: 'working' }],
+        }
+      : {
+          repo: 'example/repo', base_sha: base, policy: plannedPolicy,
+          dispatcher: { kind: 'interactive', parallel_cap: plannedPolicy.breadth.max_parallel_agents, foreman_max_parallel: null },
+          issues: [
+            { number: issueNum, title: `Synthetic ${issueNum}`, url: `https://github.com/example/repo/issues/${issueNum}`, verdict: 'valid', candidate_files: ['a.txt'], blocked_by: [] },
+            ...(noncanonical.staleOnly ? [{ number: otherIssue, title: `Synthetic ${otherIssue}`, url: `https://github.com/example/repo/issues/${otherIssue}`, verdict: 'valid', candidate_files: ['b.txt'], blocked_by: [] }] : []),
+          ],
+          overlaps: [], lanes: [baseLane],
+        }
+    planFile = join(devflowRoot, 'slates', slate, 'plan.json')
+    mkdirSync(join(planFile, '..'), { recursive: true })
+    put(planFile, makePlanDoc([rev0]))
+    dir = join(devflowRoot, 'runs', runId)
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'owner-slate'), `${slate}\n`)
+    put(join(dir, 'policy.json'), { ...resolvedPolicy, rigor: { ...resolvedPolicy.rigor, source: resolvedPolicy.rigor.source ?? plannedPolicy.rigor_source } })
+    const at = '2026-01-01T00:00:00Z'
+    put(join(dir, 'run.json'), {
+      schema: 2, run_id: runId, initiated_by: 'human', started_at: at,
+      dispatch_admission: { slate, working: 1, in_flight: 1, at },
+      stage_transitions: [{ stage: 'kickoff', entered_at: at, exit: 'fixture kickoff' }],
+      receipts: [], interventions: [], outcome: null, pr: null,
+      evidence_comments: [], evidence_registrations: [], pr_bindings: [],
+      outcome_transitions: [], settlements: [], promotion: null,
+    })
+    const active = sh('bash', [monitorSh, 'active-path', '--branch', branch, '--repo-root', repo])
+    sh('bash', [monitorSh, 'activate', '--active-state', active, '--run-id', runId, '--branch', branch,
+      '--expected-predecessor', 'absent', '--expected-generation', '0', '--registry-revision', base,
+      '--writer', 'feature-owner', '--repo-root', repo])
+  }
   const write = (cmd, ...a) => sh(process.execPath, [writer, cmd, '--owner-token', token, '--slate', slate, '--session', 'fixture', '--run-id', runId, ...a])
   write('transition', '--stage', 'claim')
   for (const stage of ['implement', 'verify', 'security', 'integration']) write('transition', '--stage', stage, '--exit', 'fixture done')
   write('bind-pr', '--number', String(PR), '--url', `https://github.com/example/repo/pull/${PR}`)
+  if (noncanonical?.staleOnly) {
+    put(planFile, makePlanDoc([rev0, {
+      repo: 'example/repo', base_sha: base, policy: plannedPolicy,
+      dispatcher: { kind: 'interactive', parallel_cap: plannedPolicy.breadth.max_parallel_agents, foreman_max_parallel: null },
+      issues: [
+        { number: issueNum, title: `Synthetic ${issueNum}`, url: `https://github.com/example/repo/issues/${issueNum}`, verdict: 'done', candidate_files: [], blocked_by: [] },
+        { number: otherIssue, title: `Synthetic ${otherIssue}`, url: `https://github.com/example/repo/issues/${otherIssue}`, verdict: 'valid', candidate_files: ['b.txt'], blocked_by: [] },
+      ],
+      overlaps: [],
+      lanes: [{ lane: `lane-${otherIssue}`, issue: otherIssue, branch: `other-${otherIssue}`, run_id: `fx-${otherIssue}-r1`, fence: ['b.txt'], expansions: [] }],
+    }]))
+  }
   put(db, { actor: ACTOR, login: 'solo-writer', next_id: 100, now: '2026-01-01T00:00:00Z', comments: {}, asset_base: toolHead, registry: Buffer.from(JSON.stringify(registry)).toString('base64'),
-    pr: { number: PR, url: `https://github.com/example/repo/pull/${PR}`, title: 'feat: fixture', state: 'OPEN', isDraft: true, isCrossRepository: false, headRefOid: head, body: `Refs #${n}\n`,
+    pr: { number: PR, url: `https://github.com/example/repo/pull/${PR}`, title: 'feat: fixture', state: 'OPEN', isDraft: true, isCrossRepository: false, headRefOid: head, body: `Refs #${issueNum}\n`,
       reviewDecision: 'REVIEW_REQUIRED', mergeStateStatus: 'BLOCKED', headRefName: branch, baseRefName: 'main', baseRefOid: base, closingIssuesReferences: [] } })
   const github = () => read(db)
   const edit = (fn) => { const d = github(); fn(d); writeFileSync(db, JSON.stringify(d)) }
@@ -390,8 +484,8 @@ function fixture({ policy = toml } = {}) {
     put(file, { schema: 2, run_id: runId, stage: 'integration', round, reviewed_head: head, adjudications: findingIds.map((finding_id) => ({ finding_id, reviewer_priority: null, adjudicated_priority: 'P2', disposition: 'decline', reason: 'fixture decline', evidence: 'change.txt:1 is a fixture', override: null })) })
     return file
   }
-  const driverArgs = (resultFile, extra = [], stubs = {}, { as = slate, ownerToken = token, timeout } = {}) => [
-    'bash', [command, '--repo', 'example/repo', '--pr', String(PR), '--slate', as, '--session', 'fixture', '--run-id', runId, ...(resultFile ? ['--result', resultFile, '--actor-id', String(ACTOR)] : []), ...extra],
+  const driverArgs = (resultFile, extra = [], stubs = {}, { as = slate, ownerToken = token, repoArg = 'example/repo', timeout } = {}) => [
+    'bash', [command, '--repo', repoArg, '--pr', String(PR), '--slate', as, '--session', 'fixture', '--run-id', runId, ...(resultFile ? ['--result', resultFile, '--actor-id', String(ACTOR)] : []), ...extra],
     { cwd: repo, env: { ...env, RUN_RECORD_OWNER_TOKEN: ownerToken, ...stubs }, encoding: 'utf8', timeout, killSignal: 'SIGKILL' },
   ]
   const drive = (resultFile, extra, stubs, options) => {
@@ -414,11 +508,11 @@ function fixture({ policy = toml } = {}) {
   const effects = () => ({
     receipts: record().receipts.filter((receipt) => receipt.kind === 'pass').length,
     adjudications: existsSync(join(dir, 'adjudications')) ? readdirSync(join(dir, 'adjudications')).length : 0,
-    comments: (github().comments[n] ?? []).length,
+    comments: (github().comments[issueNum] ?? []).length,
     markers: record().evidence_comments.length,
     edits: writeCount('edit'),
   })
-  return { n, repo, remote, branch, dir, head, base, PR, runId, slate, token, env, sh, write, github, edit, calls, activity, result, adjudication, driverArgs, drive, record, effects, writeCount }
+  return { n, issueNum, repo, remote, branch, dir, head, base, PR, runId, slate, token, env, sh, write, github, edit, calls, activity, result, adjudication, driverArgs, drive, record, effects, writeCount }
 }
 const expect = (r, code, outcome, label) => {
   assert.equal(r.status, code, `${label}: ${r.stdout}${r.stderr}`)
@@ -1728,7 +1822,9 @@ console.log('PASS: Finding 2 base retarget between gate and catch-up stops stale
     d.workflow_runs_by_head[catchupSha][0].status = 'in_progress'
     d.workflow_runs_by_head[catchupSha][0].conclusion = null
   })
-  const waitRes = expect(rw.drive(null, ['--promote', '--codex-state', stateFile, '--codex-repo-dir', rw.repo, '--wait-seconds', '1', '--interval-seconds', '1']), 11, 'waiting', 'pending CI on catch-up head returns waiting (11)')
+  // Share the 10s wait budget used by sibling mock update-branch cases: --wait-seconds
+  // also bounds update-branch.sh's post-PUT head read, so a 1s budget races on loaded hosts.
+  const waitRes = expect(rw.drive(null, ['--promote', '--codex-state', stateFile, '--codex-repo-dir', rw.repo, '--wait-seconds', '10', '--interval-seconds', '1']), 11, 'waiting', 'pending CI on catch-up head returns waiting (11)')
   assert.equal(waitRes.outcome.next_action.event, `CI checks on ${catchupSha}`)
   assert.equal(rw.writeCount('update-branch'), 1)
 
@@ -1772,7 +1868,9 @@ console.log('PASS: Finding 2 base retarget between gate and catch-up stops stale
     d.workflow_runs_by_head[rrCatchup][0].status = 'in_progress'
     d.workflow_runs_by_head[rrCatchup][0].conclusion = null
   })
-  expect(rr.drive(rrClean, ['--adjudication', rrAdj, '--promote', '--codex-state', rrState, '--codex-repo-dir', rr.repo, '--wait-seconds', '1', '--interval-seconds', '1']), 11, 'waiting', '--result path waits cleanly on catch-up CI')
+  // Same 10s wait budget as 11a and the resumed run below so update-branch.sh's mock
+  // head read does not expire before settle-wait.sh observes pending CI on loaded hosts.
+  expect(rr.drive(rrClean, ['--adjudication', rrAdj, '--promote', '--codex-state', rrState, '--codex-repo-dir', rr.repo, '--wait-seconds', '10', '--interval-seconds', '1']), 11, 'waiting', '--result path waits cleanly on catch-up CI')
   rr.edit((d) => {
     d.workflow_runs_by_head[rrCatchup][0].status = 'completed'
     d.workflow_runs_by_head[rrCatchup][0].conclusion = 'success'
@@ -2095,4 +2193,62 @@ console.log('PASS: R3 Finding 3 never records or resumes result_head === request
   assert.equal(rw6.writeCount('ready'), 0)
 }
 console.log('PASS: R3 Finding 6 preserves unresolved catch-up across writeless --retry-catchup refusal')
+
+// ---------------------------------------------------------------------------
+// #1405: Noncanonical planned run IDs through drive-handoff publication,
+// replay, wrong destination, and unbound/stale-plan failure with no side effects.
+// ---------------------------------------------------------------------------
+{
+  const completeFindings = (fx) => fx.result('collection-late-finding', { patch: (r) => {
+    r.payload.unanswered_thread_roots = []
+    Object.assign(r.payload.collection, { complete: true, incomplete: [] })
+    return r
+  } })
+
+  // 26a. Synthetic noncanonical owned run (current lane) through judgment, publication interruption/adoption, and replay.
+  const nc = fixture({ noncanonical: { runId: 'fx-158-r1', issueNum: 158, slateId: 'slate-fx-158' } })
+  const ncFindings = completeFindings(nc)
+  const ncAdj = ['--adjudication', nc.adjudication(1, read(ncFindings).payload.findings.map((finding) => finding.id))]
+  expect(nc.drive(ncFindings), 10, 'judgment-needed', 'noncanonical run requests judgment')
+  assert.deepEqual(nc.effects(), { ...NONE, receipts: 1 })
+  expect(nc.drive(ncFindings, ncAdj, { STUB_GH_FAIL: 'before:comment' }), 2, 'terminal-blocker', 'noncanonical run interrupted before comment')
+  assert.deepEqual(nc.effects(), { receipts: 1, adjudications: 1, comments: 0, markers: 0, edits: 0 })
+  expect(nc.drive(ncFindings, ncAdj, { STUB_GH_FAIL: 'after:comment' }), 2, 'terminal-blocker', 'noncanonical run interrupted after comment')
+  assert.deepEqual(nc.effects(), { receipts: 1, adjudications: 1, comments: 1, markers: 0, edits: 0 })
+  expect(nc.drive(ncFindings, ncAdj), 0, 'progress', 'noncanonical run adopts comment on issue 158 and completes')
+  assert.deepEqual(nc.effects(), { receipts: 1, adjudications: 1, comments: 1, markers: 1, edits: 1 })
+  assert.equal(nc.github().comments[158].length, 1, 'evidence posted to bound issue 158')
+  assert.ok(nc.github().comments[158][0].body.startsWith('<!-- dev-flow-v2-evidence: {"run_id":"fx-158-r1","stage":"integration","round":1,'))
+  expect(nc.drive(ncFindings), 0, 'progress', 'noncanonical run replay without adjudication')
+  expect(nc.drive(ncFindings, ncAdj), 0, 'progress', 'noncanonical run replay with adjudication')
+  assert.deepEqual(nc.effects(), { receipts: 1, adjudications: 1, comments: 1, markers: 1, edits: 1 })
+
+  // 26b. Synthetic noncanonical retained lane publishes and replays cleanly.
+  const ncRet = fixture({ noncanonical: { runId: 'fx-158-r2', issueNum: 158, slateId: 'slate-fx-ret', retained: true } })
+  const ncRetFindings = completeFindings(ncRet)
+  const ncRetAdj = ['--adjudication', ncRet.adjudication(1, read(ncRetFindings).payload.findings.map((finding) => finding.id))]
+  expect(ncRet.drive(ncRetFindings, ncRetAdj), 0, 'progress', 'noncanonical retained lane publishes and completes')
+  assert.deepEqual(ncRet.effects(), { receipts: 1, adjudications: 1, comments: 1, markers: 1, edits: 1 })
+  expect(ncRet.drive(ncRetFindings), 0, 'progress', 'noncanonical retained lane replays idempotently')
+  assert.deepEqual(ncRet.effects(), { receipts: 1, adjudications: 1, comments: 1, markers: 1, edits: 1 })
+
+  // 26c. Wrong destination (--repo) on noncanonical run refuses with ZERO side effects.
+  const ncWrong = fixture({ noncanonical: { runId: 'fx-159-r1', issueNum: 159, slateId: 'slate-fx-wrong' } })
+  const ncWrongFindings = completeFindings(ncWrong)
+  const ncWrongAdj = ['--adjudication', ncWrong.adjudication(1, read(ncWrongFindings).payload.findings.map((finding) => finding.id))]
+  const wrongDest = expect(ncWrong.drive(ncWrongFindings, ncWrongAdj, {}, { repoArg: 'example/other' }), 2, 'terminal-blocker', 'wrong destination repository refuses')
+  assert.match(wrongDest.outcome.next_action.reason, /repository does not match/)
+  assert.deepEqual(ncWrong.effects(), NONE, 'wrong destination must leave zero side effects')
+  assert.equal(existsSync(join(ncWrong.dir, 'drive-handoff.json')), false, 'wrong destination writes no handoff state')
+
+  // 26d. Unbound / stale-plan-only noncanonical run refuses with ZERO side effects.
+  const ncStale = fixture({ noncanonical: { runId: 'fx-160-r1', issueNum: 160, slateId: 'slate-fx-stale', staleOnly: true } })
+  const ncStaleFindings = completeFindings(ncStale)
+  const ncStaleAdj = ['--adjudication', ncStale.adjudication(1, read(ncStaleFindings).payload.findings.map((finding) => finding.id))]
+  const staleRes = expect(ncStale.drive(ncStaleFindings, ncStaleAdj), 2, 'terminal-blocker', 'stale-plan-only noncanonical run refuses')
+  assert.match(staleRes.outcome.next_action.reason, /latest validated plan/)
+  assert.deepEqual(ncStale.effects(), NONE, 'unbound/stale noncanonical run must leave zero side effects')
+  assert.equal(existsSync(join(ncStale.dir, 'drive-handoff.json')), false, 'unbound/stale run writes no handoff state')
+}
+console.log('PASS: #1405 noncanonical owned current and retained lanes publish and replay through drive-handoff; wrong destination and stale/unbound runs fail with zero side effects')
 JS

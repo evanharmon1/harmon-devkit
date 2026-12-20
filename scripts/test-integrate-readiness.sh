@@ -1116,6 +1116,67 @@ REAL_CHECKER
     exit 0
 fi
 
+run_checks() {
+    gate_rc=0
+    gate_out="$("$watchdog_bin" -k 5 "$watchdog_sec" "$gate" checks \
+        --repo example/repo --pr 493 --head "$head_sha" 2>&1)" || gate_rc=$?
+    check_watchdog "$gate_rc" run_checks "$gate_out"
+}
+
+echo "==> Review scheduling uses the handoff classifier without requiring review evidence"
+write_defaults
+touch "$fixtures/fail-closing-references"
+printf '%s\n' '[[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"build","integration_id":42}]}}]]' >"$fixtures/rules.pages.json"
+review_checks() {
+    jq -cn --arg required "$1" --arg advisory "$2" '[{check_runs:[
+        {name:"build",id:11,app:{id:42},status:"completed",conclusion:$required},
+        {name:"build",id:12,app:{id:7},status:"completed",conclusion:"failure"},
+        {name:"macOS",id:13,status:(if $advisory == "queued" then "queued" else "completed" end),conclusion:$advisory}
+    ]}]' >"$fixtures/check-runs.pages.json"
+    run_checks
+}
+review_checks success cancelled
+assert_gate 0 pass checks-passed
+tail -1 <<<"$gate_out" | jq -e '.required_contexts == ["build"] and .required_ids == ["11"] and
+    .reportable_checks == {failing:["build","macOS"],total:2} and (has("fingerprint")|not)' >/dev/null ||
+    fail "checks lost app identity or advisory evidence: $gate_out"
+review_checks failure success
+assert_gate 1 fail checks-failing
+review_checks success queued
+assert_gate 2 indeterminate checks-pending
+printf '%s\n' '[{"check_runs":[]}]' >"$fixtures/check-runs.pages.json"
+run_checks
+assert_gate 2 indeterminate checks-missing
+printf '%s\n' '[[]]' >"$fixtures/statuses.pages.json"
+run_checks
+assert_gate 2 indeterminate checks-empty
+write_defaults
+jq '.baseRefName = "other"' "$fixtures/pr-view.json" >"$fixtures/pr-view-second.json"
+run_checks
+assert_gate 2 indeterminate head-moved
+write_defaults
+review_checks success cancelled
+assert_gate 1 fail checks-failing
+printf '%s\n' 'rules/branches/' >"$fixtures/fail-endpoint"
+run_checks
+assert_gate 2 indeterminate checks-indeterminate
+
+write_defaults
+previous=2222222222222222222222222222222222222222
+jq --arg sha "$previous" '.headRefOid = $sha' "$fixtures/pr-view.json" >"$fixtures/pr-view-second.json"
+mv "$fixtures/pr-view-second.json" "$fixtures/pr-view.json"
+run_checks
+assert_gate 2 indeterminate head-lag
+grep -Fq "compare/$previous...$head_sha" "$log" || fail "head ancestry comparison reversed"
+for relation in behind diverged; do
+    jq -cn --arg status "$relation" '{status:$status}' >"$fixtures/compare.json"
+    run_checks
+    assert_gate 1 fail head-mismatch
+done
+printf '%s\n' 'compare/' >"$fixtures/fail-endpoint"
+run_checks
+assert_gate 2 indeterminate fetch-failed
+
 echo "==> R4/I1: real attached payload without cycle passes a clean quiet PR"
 write_checker_defaults
 jq -e 'has("cycle") | not' "$recheck_state" >/dev/null ||
@@ -1580,6 +1641,28 @@ echo "==> BLOCKED mergeStateStatus and REVIEW_REQUIRED are promotable (never req
 write_defaults
 run_gate
 assert_gate 0 pass ready
+
+echo "==> #2139: a Codex-review-off policy (challenge, review, integration, min_rounds all 0) reaches the ordinary conditions"
+# harmon-init writes exactly this rounds table when use_codex_review is off, and
+# the policy reader resolves it. The gate's readiness-input projection reads
+# policy.json through render-dev-flow, which used to refuse the zero floor and
+# so returned malformed-data after all the work was done.
+write_defaults
+jq '.rounds = {challenge:0,review:0,integration:0,integration_exempt:0,remediation:4,min_rounds:0}' \
+    "${record_dir}/policy.json" >"${record_dir}/policy.json.tmp"
+mv "${record_dir}/policy.json.tmp" "${record_dir}/policy.json"
+run_gate
+assert_gate 0 pass ready
+
+echo "==> #2139: a zero min_rounds with an enabled confidence stage is still malformed-data at the gate"
+write_defaults
+jq '.rounds = {challenge:3,review:0,integration:0,integration_exempt:0,remediation:4,min_rounds:0}' \
+    "${record_dir}/policy.json" >"${record_dir}/policy.json.tmp"
+mv "${record_dir}/policy.json.tmp" "${record_dir}/policy.json"
+run_gate
+assert_gate 2 indeterminate malformed-data
+assert_contains_gate_detail() { [[ "$gate_out" == *"$1"* ]] || fail "expected gate output to contain '$1': $gate_out"; }
+assert_contains_gate_detail "rounds.min_rounds must be a positive integer"
 
 echo "==> a GraphQL empty body and REST null body are the same no-claim description"
 write_defaults
@@ -5806,6 +5889,13 @@ jq --arg o "$carried_origin" \
 mv "${recheck_state}.next" "$recheck_state"
 run_checker_gate
 assert_gate 0 pass ready
+
+echo "==> #1928: settled review history disables checker-only fast path even on a clean carried state"
+jq '.interventions += [{kind:"other",at:"2026-09-22T12:00:00Z",note:"integration-review-authority v1 settle sha256=1111111111111111111111111111111111111111111111111111111111111111 [ruling dev-flow-v2/runs/run-1/rulings/1111111111111111111111111111111111111111111111111111111111111111 sha256=1111111111111111111111111111111111111111111111111111111111111111]"}]' \
+    "${record_dir}/run.json" >"${record_dir}/run.json.next"
+mv "${record_dir}/run.json.next" "${record_dir}/run.json"
+run_checker_gate
+assert_gate 2 indeterminate checker-fast-path-unavailable
 
 echo "==> a carried verdict the checker state corroborates passes"
 write_defaults

@@ -153,12 +153,28 @@ check)
 *) exit 99 ;;
 esac
 STUB
-    cat >"$driver_tmp/assets/dev-flow-support/assets/settle-wait.sh" <<'STUB'
+    cat >"$driver_tmp/assets/integrate/assets/readiness-gate.sh" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
 printf '%s\n' ci >>"$DRIVER_LOG"
-[ "$DRIVER_CASE" != failed-ci ] || exit 7
-if [ "$DRIVER_CASE" = slow-ci ]; then sleep 3; fi
+[ "$*" = "checks --repo another/project --pr 37 --head $DRIVER_HEAD" ] || exit 95
+case "$DRIVER_CASE" in
+failed-ci) exit 7 ;;
+slow-ci) sleep 3 ;;
+required-failed)
+    echo '{"status":"fail","condition":"checks-failing"}'
+    exit 1 ;;
+checks-indeterminate | checks-missing | checks-empty | checks-pending | head-lag)
+    if { [ "$DRIVER_CASE" != checks-pending ] && [ "$DRIVER_CASE" != head-lag ]; } || [ "$(cat "$DRIVER_CLOCK")" = 1700000000 ]; then
+        printf '{"status":"indeterminate","condition":"%s","head":"%s"}\n' "$DRIVER_CASE" "$DRIVER_HEAD"
+        exit 2
+    fi ;;
+malformed-ci) echo '{}'; exit 0 ;;
+advisory-ci)
+    printf '{"status":"pass","condition":"checks-passed","head":"%s","reportable_checks":{"failing":["macos-bash-compat"],"total":1}}\n' "$DRIVER_HEAD"
+    exit 0 ;;
+esac
+printf '{"status":"pass","condition":"checks-passed","head":"%s","reportable_checks":{"failing":[],"total":0}}\n' "$DRIVER_HEAD"
 STUB
     cat >"$driver_tmp/assets/integrate/assets/gh-write-broker.sh" <<'STUB'
 #!/usr/bin/env bash
@@ -452,6 +468,23 @@ STUB
     assert_driver 8 $'trigger-timing\nci\nreserve'
     run_driver_case failed-ci
     assert_driver 7 $'trigger-timing\nci'
+    run_driver_case advisory-ci
+    assert_driver 0 "$clean_steps"
+    grep -Fq 'macos-bash-compat' "$driver_tmp/output" || exit 1
+    run_driver_case required-failed
+    assert_driver 1 $'trigger-timing\nci'
+    for refusal in checks-indeterminate malformed-ci; do
+        run_driver_case "$refusal"
+        assert_driver 2 $'trigger-timing\nci'
+    done
+    for absence in checks-empty checks-missing; do
+        run_driver_case "$absence"
+        assert_driver 4 $'trigger-timing\nci\nci\nci\nci'
+    done
+    for transient in checks-pending head-lag; do
+        run_driver_case "$transient"
+        assert_driver 0 $'trigger-timing\nci\nci\nreserve\ncapture-reserve\ntrigger\ncheck\ncapture-attach'
+    done
     run_driver_case moved-reserve
     assert_driver 2 $'trigger-timing\nci\nreserve'
     run_driver_case indeterminate

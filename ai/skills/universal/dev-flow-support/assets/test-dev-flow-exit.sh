@@ -1454,6 +1454,75 @@ for (const changed of [{head:head(8)}, {at:Date.parse(at(21))}]) {
 }
 await assert.rejects(()=>computeIntegrationExit([round(1,10,[entry]),round(3)],5,
   {...fixture(2),pushes:[pushes[0],{...pushes[1],at:Date.parse(at(19))}]}),(e)=>e.code==='remediation-head-unreviewed');
+// Retained clean terminal Codex review settlement (harmon-devkit#1928): counts
+// as spent history only — never counts toward clean_streak or breaks cap enforcement.
+function retainedTerminalFixture(cycle = 1) {
+  const runId = `rtr-${++serial}`;
+  const recordDir = join(process.env.SETTLEMENT_TMP, runId, 'dev-flow-v2', 'runs', runId);
+  mkdirSync(join(recordDir, 'rulings'), { recursive: true });
+  const run = { run_id: runId, pr: { number: 7, url: 'https://github.com/example/repo/pull/7' },
+    pr_bindings: [{ number: 7, url: 'https://github.com/example/repo/pull/7' }], receipts: [], interventions: [] };
+  let previous = null;
+  const retain = (authority) => {
+    authority.previous_authority_digest = previous;
+    const bytes = Buffer.from(JSON.stringify(authority));
+    const digest = createHash('sha256').update(bytes).digest('hex');
+    writeFileSync(join(recordDir, 'rulings', digest), bytes);
+    run.interventions.push({ kind: 'other', at: authority.captured_at,
+      note: `integration-review-authority v1 ${authority.kind} sha256=${digest} [ruling dev-flow-v2/runs/${runId}/rulings/${digest} sha256=${digest}]` });
+    previous = digest;
+    return digest;
+  };
+  const h = head(cycle);
+  const resState = { repo: 'example/repo', pr: 7, run_id: runId, head: h, reservation_id: 'b'.repeat(32), reserved_at: at(16),
+    attempt: 1, charged_cycles: cycle, exempt_cycles: 0, phase: 'reserved', trigger_comment_id: null, timeout_min: 15,
+    finder: { slug: 'codex-cloud', trigger_mechanism: 'review-comment', trigger_body: '@codex review' } };
+  retain({ schema: 1, kind: 'reserve', captured_at: at(16), snapshot: resState });
+  const attState = { ...resState, phase: 'attached', trigger_comment_id: '200', first_trigger_comment_id: '200',
+    requested_at: at(17), last_reviewed_head: h, last_reviewed_verdict: 'clean', last_reviewed_base_sha: head(8) };
+  const attDigest = retain({ schema: 1, kind: 'attach', captured_at: at(18), snapshot: attState });
+  retain({ schema: 1, kind: 'settle', captured_at: at(20), parent_authority_digest: attDigest,
+    snapshot: { ...attState, phase: 'spent', settlement_kind: 'retained-terminal-review', settlement_head: head(9),
+      spent_reservations: [{ head: h, attempt: 1, reserved_at: at(16), trigger_comment_id: '200',
+        reservation_id: 'b'.repeat(32), run_id: runId, settled_at: at(19), reason: 'head moved via signed merge before receipt' }] } });
+  return { run, recordDir };
+}
+const rtrCapped1 = await computeIntegrationExit([], 1, retainedTerminalFixture(1));
+assert.equal(rtrCapped1.outcome, 'capped');
+assert.equal(rtrCapped1.action, 'escalate');
+assert.equal(rtrCapped1.rounds_counted, 0);
+assert.equal(rtrCapped1.clean_streak, 0);
+const rtrAfter1 = await computeIntegrationExit([round(2)], 4, retainedTerminalFixture(1));
+assert.equal(rtrAfter1.rounds_counted, 1);
+assert.equal(rtrAfter1.clean_streak, 1);
+assert.equal(rtrAfter1.cycles[0].cycle, 2);
+assert.equal(rtrAfter1.action, 'settle');
+const rtrMiddleBreak = await computeIntegrationExit([round(1, 10), round(3, 40)], 5, retainedTerminalFixture(2));
+assert.equal(rtrMiddleBreak.rounds_counted, 2);
+assert.equal(rtrMiddleBreak.clean_streak, 1);
+assert.equal(rtrMiddleBreak.outcome, 'continue');
+assert.equal(rtrMiddleBreak.action, 'settle');
+// Cycle 3 first times out, then completes on the same ordinal. The spent
+// second cycle still separates the two clean reviews.
+const rtrTimeout = { ...round(3, 30), round: 2 };
+rtrTimeout.pass.envelope.payload.codex_cycle.exit_code = 13;
+const rtrAfterTimeout = await computeIntegrationExit(
+  [round(1, 10), rtrTimeout, round(3, 40)], 5, retainedTerminalFixture(2));
+assert.equal(rtrAfterTimeout.rounds_counted, 2);
+assert.equal(rtrAfterTimeout.clean_streak, 1);
+assert.equal(rtrAfterTimeout.outcome, 'continue');
+assert.equal(rtrAfterTimeout.reason, 'last_cycle_clean');
+assert.equal(rtrAfterTimeout.action, 'settle');
+const rtrTrailingCap = await computeIntegrationExit([round(1, 10)], 2, retainedTerminalFixture(2));
+assert.equal(rtrTrailingCap.outcome, 'capped');
+assert.equal(rtrTrailingCap.action, 'escalate');
+assert.equal(rtrTrailingCap.clean_streak, 0);
+const rtrTrailingContinue = await computeIntegrationExit([round(1, 10)], 4, retainedTerminalFixture(2));
+assert.equal(rtrTrailingContinue.outcome, 'continue');
+assert.equal(rtrTrailingContinue.reason, 'no_completed_cycle');
+assert.equal(rtrTrailingContinue.action, 'dispatch');
+assert.equal(rtrTrailingContinue.clean_streak, 0);
+assert.equal(rtrTrailingContinue.next_round, 3);
 console.log('settlement gap, cap and remediation fixtures OK');
 JS
 

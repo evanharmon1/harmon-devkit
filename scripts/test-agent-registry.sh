@@ -173,6 +173,18 @@ const actualCliIds = Object.fromEntries(
 )
 deepStrictEqual(actualCliIds, expectedCliIds, 'harness-facing model IDs must match the 2026-09 refresh')
 
+const codexCli = registry.harnesses.find((entry) => entry.slug === 'codex-cli')
+deepStrictEqual(
+    codexCli?.roles,
+    ['implementer', 'challenger', 'reviewer', 'integrator'],
+    'codex-cli must advertise read-only integrator capability alongside implementer/challenger/reviewer (#2482)'
+)
+deepStrictEqual(
+    codexCli?.can_restrict_writes,
+    true,
+    'codex-cli must retain can_restrict_writes: true'
+)
+
 console.log('PASS: shipped model inventory includes the 2026-09 refresh')
 NODE
 

@@ -7,6 +7,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Releases are cut manually with `task release:patch|minor|major` (never
 automatically on merge).
 
+## [0.82.0](https://github.com/evanharmon1/harmon-devkit/compare/v0.81.1...v0.82.0) (2026-12-18)
+
+
+### Features
+
+* **integrate:** support read-only Codex CLI integrators ([#2483](https://github.com/evanharmon1/harmon-devkit/issues/2483)) ([c89c336](https://github.com/evanharmon1/harmon-devkit/commit/c89c3364f0cecdd246b272d94003ab6e646679ef)), closes [#2482](https://github.com/evanharmon1/harmon-devkit/issues/2482)
+
+
+### Bug Fixes
+
+* **dev-flow:** recover retained clean reviews after a PR head moves ([#2486](https://github.com/evanharmon1/harmon-devkit/issues/2486)) ([18210df](https://github.com/evanharmon1/harmon-devkit/commit/18210dfd9f9b22e9e3b76ef4dd61fd7b141a1b79)), closes [#1928](https://github.com/evanharmon1/harmon-devkit/issues/1928)
+* **devcontainer:** make agent profile fixture modes independent of umask ([#2485](https://github.com/evanharmon1/harmon-devkit/issues/2485)) ([b4aa23e](https://github.com/evanharmon1/harmon-devkit/commit/b4aa23e3f31b7cc7a59dd5308bc5cd547d0726bc))
+* **review:** bind evidence to the recorded lane issue ([#2480](https://github.com/evanharmon1/harmon-devkit/issues/2480)) ([81c94bb](https://github.com/evanharmon1/harmon-devkit/commit/81c94bb91af0c3171a850703f40b04e022814f77)), closes [#1405](https://github.com/evanharmon1/harmon-devkit/issues/1405)
+
+## [0.81.1](https://github.com/evanharmon1/harmon-devkit/compare/v0.81.0...v0.81.1) (2026-12-17)
+
+
+### Bug Fixes
+
+* **integrate:** classify advisory checks consistently before review and handoff ([#2478](https://github.com/evanharmon1/harmon-devkit/issues/2478)) ([5e44bff](https://github.com/evanharmon1/harmon-devkit/commit/5e44bff1e69250b73a1c361c108b85c9f2690dbe))
+
+## [0.81.0](https://github.com/evanharmon1/harmon-devkit/compare/v0.80.1...v0.81.0) (2026-12-17)
+
+
+### Features
+
+* **agent-registry:** register finders by kind (cli, agent and pr) ([#2470](https://github.com/evanharmon1/harmon-devkit/issues/2470)) ([88e1886](https://github.com/evanharmon1/harmon-devkit/commit/88e1886fa993b10423ae6cec9f93ff28a1e539dd))
+* **devflow-policy:** derive rigor from Risk as of the orchestration's start ([#2456](https://github.com/evanharmon1/harmon-devkit/issues/2456)) ([a59e880](https://github.com/evanharmon1/harmon-devkit/commit/a59e8808520be6d9da05804526528ced9547ac2a))
+* **devflow-policy:** resolve breadth as finders per round and a lane agent budget ([#2466](https://github.com/evanharmon1/harmon-devkit/issues/2466)) ([f261e89](https://github.com/evanharmon1/harmon-devkit/commit/f261e89ae6595b63fa6f9bf3f8ca4027b2e4f340))
+* **devflow-policy:** settle v3 strategy budgets, finder eligibility, fallbacks and merge-base warnings ([#2472](https://github.com/evanharmon1/harmon-devkit/issues/2472)) ([374f73d](https://github.com/evanharmon1/harmon-devkit/commit/374f73d126e98a6ef8788fd673bf14aa6c32bd4d)), closes [#2467](https://github.com/evanharmon1/harmon-devkit/issues/2467)
+* **orchestrate:** list open P3s for a lane's files and prune stale lines in groom ([#2450](https://github.com/evanharmon1/harmon-devkit/issues/2450)) ([75a7b82](https://github.com/evanharmon1/harmon-devkit/commit/75a7b823046156d1ebd8bee16f3f9795e2a4fca5))
+
+
+### Bug Fixes
+
+* **dev-flow:** gate unrecorded deferrals, require filing references, and neutralize rendered closing keywords ([#2455](https://github.com/evanharmon1/harmon-devkit/issues/2455)) ([73c7b9b](https://github.com/evanharmon1/harmon-devkit/commit/73c7b9b83ae4cd039934ccc326a7fc9c45179607))
+* **dev-flow:** validate the whole recorded transition graph in the exit reader ([#2462](https://github.com/evanharmon1/harmon-devkit/issues/2462)) ([d1ba7d9](https://github.com/evanharmon1/harmon-devkit/commit/d1ba7d9f121f862a8e109cb3a9dc8e945896fc8c))
+* **devflow:** accept min_rounds 0 when challenge and review are both off ([#2476](https://github.com/evanharmon1/harmon-devkit/issues/2476)) ([28f2244](https://github.com/evanharmon1/harmon-devkit/commit/28f22441b990d3dfd1e0a263348efe0663a17584)), closes [#2139](https://github.com/evanharmon1/harmon-devkit/issues/2139)
+* **groom:** refuse close-and-prune plans and bind prune approval to the checked revision ([#2453](https://github.com/evanharmon1/harmon-devkit/issues/2453)) ([c24b723](https://github.com/evanharmon1/harmon-devkit/commit/c24b723cb82164b7cbef6b36d1b5cd402eb39109))
+* **groom:** refuse prune citations inside submodules ([#2461](https://github.com/evanharmon1/harmon-devkit/issues/2461)) ([6511613](https://github.com/evanharmon1/harmon-devkit/commit/65116133a21fada12e7b991ef75110487e515e7c))
+* **run-record:** harden the pointer-lock edge cases and bind upward overrides to a verdict ([#2468](https://github.com/evanharmon1/harmon-devkit/issues/2468)) ([08a11b5](https://github.com/evanharmon1/harmon-devkit/commit/08a11b5af58e99d685dab7b6570faf3cb3de0531))
+* **run-record:** refuse an unrecorded remediation re-entry and add an append-only recovery ([#2464](https://github.com/evanharmon1/harmon-devkit/issues/2464)) ([bbf971c](https://github.com/evanharmon1/harmon-devkit/commit/bbf971cfdc7dd5480a8b8d34af3a112c1d1dca4b))
+* **track-work:** harden P3 collector creation, discovery and integration routing ([#2459](https://github.com/evanharmon1/harmon-devkit/issues/2459)) ([614374e](https://github.com/evanharmon1/harmon-devkit/commit/614374e324764413420d66fb4cefdd2f02604abb))
+* **track-work:** stop merging duplicate P3 collectors and align the collector line grammar ([#2474](https://github.com/evanharmon1/harmon-devkit/issues/2474)) ([a3d1b0e](https://github.com/evanharmon1/harmon-devkit/commit/a3d1b0e77b379c6c1de63d459ad2ab04b844e237))
+
 ## [0.80.1](https://github.com/evanharmon1/harmon-devkit/compare/v0.80.0...v0.80.1) (2026-12-14)
 
 
