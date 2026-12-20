@@ -1174,14 +1174,12 @@ for (const [label, doc] of [["micro", micro], ["local", legacy]]) {
 }
 console.log(results.join("\n"));
 JS
-    while IFS= read -r line; do
-        case "$line" in
-        "ok "*) ok ;;
-        "FAIL "*) fail "${line#FAIL }" ;;
-        esac
-    done <"$scratch/alias.log"
-    if [ "$alias_rc" -ne 0 ] || ! grep -q '^ok ' "$scratch/alias.log"; then
-        fail "the alias cases did not run (exit $alias_rc): $(head -5 "$scratch/alias.log")"
+    # One counted case, so a vendored copy's single skip above keeps the
+    # source-tree and vendored totals equal (scripts/test-skills.sh).
+    if [ "$alias_rc" -eq 0 ] && grep -q '^ok ' "$scratch/alias.log" && ! grep -q '^FAIL ' "$scratch/alias.log"; then
+        ok
+    else
+        fail "the bottom-rung alias cases failed (exit $alias_rc): $(grep -v '^ok ' "$scratch/alias.log" | head -10)"
     fi
 fi
 
