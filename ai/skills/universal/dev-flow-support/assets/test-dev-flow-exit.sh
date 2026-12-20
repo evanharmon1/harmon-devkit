@@ -111,6 +111,47 @@ for (const disposition of ["defer", "decline", "file"]) {
 assert.equal(check("fix", [{ round: 1, path: "src/a.js", added_lines: [12], deleted_lines: [] }]).status, "verified");
 assert.equal(check("fix", []).status, "unverified");
 
+// Follow verified repeat chain when a later repeat took a code-changing disposition (#2508, challenge-r4-codex-adversarial-1).
+for (const disp of ["fix", "restructure", "delete", "split"]) {
+  const f1 = { id: "challenge-r1-chain-1", round: 1, path: "src/a.js", line: 12, provenance: "original", fingerprint: "new", disposition: "defer", adjudicated_priority: "P2" };
+  const f2 = { id: "challenge-r2-chain-1", round: 2, path: "src/a.js", line: 12, provenance: "original", fingerprint: "repeat-of:challenge-r1-chain-1", disposition: disp, adjudicated_priority: "P1" };
+  const f3 = { id: "challenge-r3-chain-1", round: 3, path: "src/a.js", line: 12, provenance: "original", fingerprint: "repeat-of:challenge-r1-chain-1", disposition: "defer", adjudicated_priority: "P1" };
+  applyVerification(
+    [{ round: 1, findings: [f1] }, { round: 2, findings: [f2] }, { round: 3, findings: [f3] }],
+    [{ round: 2, path: "src/a.js", added_lines: [12], deleted_lines: [12] }],
+  );
+  assert.equal(f2.fingerprintStatus, "verified", `chain-${disp}: r2 verified`);
+  assert.equal(f3.fingerprintStatus, "verified", `chain-${disp}: r3 verified`);
+  assert.equal(f3.fingerprintTargetDisposition, disp, `chain-${disp}: r3 inherits ${disp}`);
+  assert.equal(evalPredicate("repeat_after_fix", {}, { currentRound: { findings: [f3] } }), true, `chain-${disp}: repeat_after_fix fires`);
+}
+{
+  // Negative control: later repeat was fixed, but ledger does not show the fix touching the anchor.
+  const f1 = { id: "challenge-r1-chain-neg-1", round: 1, path: "src/a.js", line: 12, provenance: "original", fingerprint: "new", disposition: "defer", adjudicated_priority: "P2" };
+  const f2 = { id: "challenge-r2-chain-neg-1", round: 2, path: "src/a.js", line: 12, provenance: "original", fingerprint: "repeat-of:challenge-r1-chain-neg-1", disposition: "fix", adjudicated_priority: "P1" };
+  const f3 = { id: "challenge-r3-chain-neg-1", round: 3, path: "src/a.js", line: 12, provenance: "original", fingerprint: "repeat-of:challenge-r1-chain-neg-1", disposition: "defer", adjudicated_priority: "P1" };
+  applyVerification(
+    [{ round: 1, findings: [f1] }, { round: 2, findings: [f2] }, { round: 3, findings: [f3] }],
+    [{ round: 2, path: "src/a.js", added_lines: [99], deleted_lines: [99] }],
+  );
+  assert.equal(f3.fingerprintStatus, "unverified");
+  assert.equal(evalPredicate("repeat_after_fix", {}, { currentRound: { findings: [f3] } }), false);
+}
+{
+  // 4-round chain: defer -> verified repeat defer -> verified repeat restructure -> cite r1 id.
+  const f1 = { id: "challenge-r1-c4-1", round: 1, path: "src/a.js", line: 12, provenance: "original", fingerprint: "new", disposition: "defer", adjudicated_priority: "P2" };
+  const f2 = { id: "challenge-r2-c4-1", round: 2, path: "src/a.js", line: 12, provenance: "original", fingerprint: "repeat-of:challenge-r1-c4-1", disposition: "defer", adjudicated_priority: "P2" };
+  const f3 = { id: "challenge-r3-c4-1", round: 3, path: "src/a.js", line: 12, provenance: "original", fingerprint: "repeat-of:challenge-r2-c4-1", disposition: "restructure", adjudicated_priority: "P1" };
+  const f4 = { id: "challenge-r4-c4-1", round: 4, path: "src/a.js", line: 12, provenance: "original", fingerprint: "repeat-of:challenge-r1-c4-1", disposition: "defer", adjudicated_priority: "P1" };
+  applyVerification(
+    [{ round: 1, findings: [f1] }, { round: 2, findings: [f2] }, { round: 3, findings: [f3] }, { round: 4, findings: [f4] }],
+    [{ round: 3, path: "src/a.js", added_lines: [12], deleted_lines: [12] }],
+  );
+  assert.equal(f4.fingerprintStatus, "verified");
+  assert.equal(f4.fingerprintTargetDisposition, "restructure");
+  assert.equal(evalPredicate("repeat_after_fix", {}, { currentRound: { findings: [f4] } }), true);
+}
+
 // Trusted Git history verification for repeat-of against deferred/declined/filed findings (#2508).
 const root = mkdtempSync(path.join(tmpdir(), "dfe-repeat-git-"));
 try {
@@ -170,6 +211,8 @@ try {
   const dupLines = [...baseLines];
   dupLines[10] = "duplicated line\n";
   const dupEdited = [...dupLines.slice(0, 10), "duplicated line\n", ...dupLines.slice(10)];
+  const loneBase = ["function first() {\n", "  const x = 1;\n", "  return x;\n", "}\n"];
+  const loneEdited = ["function second() {\n", "  const y = compute();\n", "  return x;\n", "  // trailing\n"];
 
   const cases = [
     { name: "run-2024-below-anchor-defer", disp: "defer", p1: skillPath, l1: 3216, b1: baseLines, p2: skillPath, l2: 3216, b2: belowEdited, status: "verified", fp: "repeat-of:challenge-r1-test-1" },
@@ -177,6 +220,7 @@ try {
     { name: "below-anchor-file", disp: "file", p1: skillPath, l1: 3216, b1: baseLines, p2: skillPath, l2: 3216, b2: belowEdited, status: "verified", fp: "repeat-of:challenge-r1-test-1" },
     { name: "shifted-above-anchor", disp: "defer", p1: skillPath, l1: 3216, b1: baseLines, p2: skillPath, l2: 3220, b2: aboveEdited, status: "verified", fp: "repeat-of:challenge-r1-test-1" },
     { name: "modified-anchor-corrected", disp: "defer", p1: skillPath, l1: 3216, b1: baseLines, p2: skillPath, l2: 3216, b2: anchorEdited, status: "corrected", fp: "new" },
+    { name: "lone-anchor-no-unchanged-neighbor-corrected", disp: "defer", p1: "src/lone.js", l1: 3, b1: loneBase, p2: "src/lone.js", l2: 3, b2: loneEdited, status: "corrected", fp: "new" },
     { name: "different-unchanged-line-corrected", disp: "defer", p1: skillPath, l1: 3216, b1: baseLines, p2: skillPath, l2: 3217, b2: belowEdited, status: "corrected", fp: "new" },
     { name: "ambiguous-duplicate-corrected", disp: "defer", p1: skillPath, l1: 11, b1: dupLines, p2: skillPath, l2: 12, b2: dupEdited, status: "corrected", fp: "new" },
     { name: "missing-line-anchor-corrected", disp: "defer", p1: skillPath, l1: 3216, b1: baseLines, p2: skillPath, l2: null, b2: belowEdited, status: "corrected", fp: "new" },
