@@ -1,8 +1,9 @@
 #!/usr/bin/env node
-// prove-retained-origin.mjs — narrow mechanical proof of original provenance
-// for one retained, verified-fingerprint, originally asserted same-path
-// `original` finding shifted by earlier rounds under a legacy merge-base
-// verifier. Read-only (stdout JSON only; never writes or mutates run files).
+// prove-retained-origin.mjs — narrow mechanical proof for retained confidence
+// rounds blocked under a legacy merge-base verifier: shifted-line same-path
+// `original` provenance and/or unresolved `repeat-of:` claims targeting a
+// retained deferred, declined, or filed earlier-round finding. Read-only
+// (stdout JSON only; never writes or mutates run files).
 
 import { createHash } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
@@ -295,7 +296,19 @@ function assertKnownLegacyMergeBaseVerifier(repoRoot, recordedBase, targetHead) 
   return { mergeBase: actualBase, verifierPath: found[0].path, verifierSha256 }
 }
 
-function validateHeadsChain(repoRoot, headsMap, roundHeads, targetHead, branchTip) {
+function isSafeRepoPath(filePath) {
+  return (
+    typeof filePath === 'string'
+    && filePath.length > 0
+    && !filePath.includes('\0')
+    && !filePath.includes('\\')
+    && !filePath.startsWith('/')
+    && !filePath.endsWith('/')
+    && !filePath.split('/').some((s) => !s || s === '.' || s === '..')
+  )
+}
+
+function validateHeadsChain(repoRoot, headsMap, roundHeads, targetHead, branchTip, { requireBranchTipInHeads = true } = {}) {
   if (!headsMap || typeof headsMap !== 'object' || Array.isArray(headsMap) || !Object.hasOwn(headsMap, targetHead)) {
     fail(`heads.json is missing target head ${targetHead}`)
   }
@@ -303,7 +316,9 @@ function validateHeadsChain(repoRoot, headsMap, roundHeads, targetHead, branchTi
     if (gitRaw(repoRoot, ['merge-base', '--is-ancestor', targetHead, branchTip], { allow: [0, 1] }).status !== 0) {
       fail(`target head ${targetHead} is not on run branch tip ${branchTip}`)
     }
-    if (!Object.hasOwn(headsMap, branchTip)) fail(`heads.json is stale: missing current branch tip ${branchTip}`)
+    if (requireBranchTipInHeads && !Object.hasOwn(headsMap, branchTip)) {
+      fail(`heads.json is stale: missing current branch tip ${branchTip}`)
+    }
   }
   const walk = (start) => {
     const chain = []
@@ -325,7 +340,7 @@ function validateHeadsChain(repoRoot, headsMap, roundHeads, targetHead, branchTi
     }
     return chain
   }
-  if (branchTip !== null && branchTip !== targetHead && !walk(branchTip).includes(targetHead)) {
+  if (branchTip !== null && branchTip !== targetHead && Object.hasOwn(headsMap, branchTip) && !walk(branchTip).includes(targetHead)) {
     fail(`target head ${targetHead} is not on heads.json first-parent chain of ${branchTip}`)
   }
   const desc = walk(targetHead)
@@ -372,11 +387,225 @@ export function redactAdjudicationNarrative(adjudication) {
   }
 }
 
-export function proveRetainedOrigin({ repoRoot: repoRootArg, runPath: runPathArg, stage, round, head, findingId, redactNarrative = false }) {
+function loadVerifiedRepeatContext({ repoRoot, runDir, run, stage, round, roundHeads, byRound, verification }) {
+  const allByStageId = new Map()
+  const adjMetaByRound = new Map()
+  const roundsForContext = []
+  for (const rh of roundHeads) {
+    roundsForContext.push({ round: rh.round, status: 'complete', reviewedHead: rh.head })
+    if (rh.round >= round) continue
+    const priorAdjPath = join(runDir, 'adjudications', `${stage}-r${rh.round}.json`)
+    if (!existsSync(priorAdjPath)) fail(`missing retained adjudication for ${stage} round ${rh.round}`)
+    const priorAdjBytes = readFileSync(priorAdjPath)
+    let priorAdj
+    try {
+      priorAdj = JSON.parse(priorAdjBytes.toString('utf8'))
+    } catch {
+      fail(`adjudication ${stage}-r${rh.round} is not valid JSON`)
+    }
+    if (priorAdj.run_id !== run.run_id || priorAdj.stage !== stage || priorAdj.round !== rh.round || priorAdj.reviewed_head !== rh.head) {
+      fail(`adjudication ${stage}-r${rh.round} scope mismatch`)
+    }
+    const priorPasses = byRound.get(rh.round)
+    const priorPassPaths = priorPasses.map((rp) => join(runDir, 'passes', `${rp.name}.json`))
+    const av = spawnSync(
+      process.execPath,
+      [VALIDATOR_PATH, 'adjudication', priorAdjPath, ...priorPassPaths.flatMap((p) => ['--pass', p]), '--run-id', run.run_id, '--initiated-by', run.initiated_by],
+      { encoding: 'utf8', maxBuffer: MAX_GIT_BUFFER },
+    )
+    if (av.error || av.status !== 0) fail(`adjudication ${stage}-r${rh.round} failed schema/pass binding validation`)
+    const vr = verification.rounds.find((x) => x.round === rh.round)
+    if (!vr || vr.has_adjudication !== true || !vr.adjudication || typeof vr.adjudication !== 'object' || Array.isArray(vr.adjudication)) {
+      fail(`verification.${stage}.json is missing the bound adjudication for ${stage} round ${rh.round}`)
+    }
+    const priorAdjCanonSha = sha256(canonicalJson(priorAdj))
+    const vrAdjCanonSha = sha256(canonicalJson(vr.adjudication))
+    if (priorAdjCanonSha !== vrAdjCanonSha) {
+      fail(`adjudication ${stage}-r${rh.round} conflicts with governing verification.${stage}.json adjudication (digest mismatch)`)
+    }
+    if (!Array.isArray(vr.findings)) {
+      fail(`verification.${stage}.json round ${rh.round} is missing findings`)
+    }
+    const vrDispById = new Map(vr.findings.map((vf) => [vf.id, vf.disposition]))
+    const receiptedPriorIds = new Set(priorPasses.flatMap((rp) => rp.envelope.payload.findings.map((pf) => pf.id)))
+    const dispById = new Map()
+    for (const entry of priorAdj.adjudications ?? []) {
+      if (!receiptedPriorIds.has(entry.finding_id)) {
+        fail(`adjudication ${stage}-r${rh.round} references non-receipted finding ${entry.finding_id}`)
+      }
+      if (!vrDispById.has(entry.finding_id) || vrDispById.get(entry.finding_id) !== entry.disposition) {
+        fail(`adjudication ${stage}-r${rh.round} disposition for ${entry.finding_id} conflicts with verification.${stage}.json`)
+      }
+      dispById.set(entry.finding_id, entry.disposition)
+    }
+    adjMetaByRound.set(rh.round, { sha256: sha256(priorAdjBytes), head: rh.head })
+    for (const rp of priorPasses) {
+      for (const pf of rp.envelope.payload.findings) {
+        if (!dispById.has(pf.id)) {
+          fail(`receipted finding ${pf.id} is missing from bound adjudication ${stage}-r${rh.round}`)
+        }
+        allByStageId.set(pf.id, {
+          ...pf,
+          round: rh.round,
+          reviewedHead: rp.envelope.head,
+          disposition: dispById.get(pf.id),
+        })
+      }
+    }
+  }
+  const gitCtx = createGitProvenanceContext(repoRoot, roundsForContext)
+  return { allByStageId, adjMetaByRound, gitCtx }
+}
+
+function proveRepeatClaim({ round, head, finding, vEntry, repeatCtx, actualPrior, legacyVerifier }) {
+  const repeatMatch = /^repeat-of:(.+)$/.exec(finding.fingerprint)
+  if (!repeatMatch || vEntry.verified_fingerprint !== finding.fingerprint) {
+    fail(`finding ${finding.id} has unverified fingerprint; only retained repeat-of claims can be recovered`)
+  }
+  if (!isSafeRepoPath(finding.path)) {
+    fail(`unsafe finding path ${JSON.stringify(finding.path)}`)
+  }
+  const repeatTarget = repeatCtx.allByStageId.get(repeatMatch[1])
+  if (!repeatTarget || repeatTarget.round >= round || !UNRESOLVED_DISPOSITIONS.has(repeatTarget.disposition)) {
+    fail(`finding ${finding.id} has unverified fingerprint; target ${JSON.stringify(repeatMatch[1])} is not a deferred, declined, or filed earlier-round finding`)
+  }
+  const fv = verifyFingerprint({ ...finding, round, reviewedHead: head }, repeatCtx.allByStageId, actualPrior, repeatCtx.gitCtx)
+  if (fv.status !== 'verified' && fv.status !== 'corrected') {
+    fail(`finding ${finding.id} has unverified fingerprint: ${fv.reason ?? 'undecidable'}`)
+  }
+  return {
+    proofEntry: {
+      kind: 'legacy-retained-repeat-proof',
+      finding_id: finding.id,
+      path: finding.path,
+      line: finding.line,
+      asserted_fingerprint: finding.fingerprint,
+      verified_fingerprint: fv.value,
+      fingerprint_status: fv.status,
+      legacy_fingerprint_status: 'unverified',
+      ...(fv.status === 'corrected' ? { correction_reason: fv.reason } : {}),
+      target_id: repeatTarget.id,
+      target_round: repeatTarget.round,
+      target_head: repeatTarget.reviewedHead,
+      target_path: repeatTarget.path,
+      target_line: repeatTarget.line,
+      target_disposition: repeatTarget.disposition,
+      target_adjudication_sha256: repeatCtx.adjMetaByRound.get(repeatTarget.round).sha256,
+      merge_base: legacyVerifier.mergeBase,
+      merge_base_verifier_sha256: legacyVerifier.verifierSha256,
+    },
+    fingerprint: fv.value,
+    fingerprint_status: fv.status,
+  }
+}
+
+function proveShiftedOrigin({ repoRoot, stage, round, head, finding, vEntry, resolvedFp, resolvedFpStatus, commitChainAsc, roundHeads, actualPrior, legacyVerifier, blobCache }) {
+  if (finding.provenance !== 'original' || vEntry.verified_provenance !== 'original') {
+    fail(`finding ${finding.id} originally asserted ${JSON.stringify(finding.provenance)}, not "original"`)
+  }
+  if (resolvedFpStatus !== 'verified' && resolvedFpStatus !== 'corrected') {
+    fail(`finding ${finding.id} requires a verified or corrected fingerprint`)
+  }
+  if (!isSafeRepoPath(finding.path)) {
+    fail(`unsafe finding path ${JSON.stringify(finding.path)}`)
+  }
+  if (!Number.isSafeInteger(finding.line) || finding.line < 1) fail(`finding ${finding.id} is not line-anchored`)
+  if (actualPrior.some((e) => e.renamed_from !== null && (e.path === finding.path || e.renamed_from === finding.path))) {
+    fail(`path ${JSON.stringify(finding.path)} involves a rename in history.${stage}.json`)
+  }
+  if (!legacyAmbiguousTouch(finding, round, actualPrior)) {
+    fail(`finding ${finding.id} unverified status is not explained by earlier-round shifts`)
+  }
+
+  // Pass 1: trace the anchor line backward across every commit in the first-parent
+  // chain and intersect the maximal untouched span (before, after) around it.
+  const targetLines = readBlobLines(repoRoot, head, finding.path, blobCache)
+  if (finding.line > targetLines.length) fail(`${finding.id}: anchor line ${finding.line} exceeds file length ${targetLines.length}`)
+  const anchorByCommit = new Map([[head, finding.line]])
+  let curAnchor = finding.line
+  let maxBefore = finding.line - 1
+  let maxAfter = targetLines.length - finding.line
+
+  for (let i = commitChainAsc.length - 1; i > 0; i -= 1) {
+    const prevCommit = commitChainAsc[i - 1]
+    const nextCommit = commitChainAsc[i]
+    const nextLines = readBlobLines(repoRoot, nextCommit, finding.path, blobCache)
+    const prevLines = readBlobLines(repoRoot, prevCommit, finding.path, blobCache)
+    const step = traceAnchorStep(repoRoot, prevCommit, nextCommit, finding.path, curAnchor, nextLines.length, prevLines.length, `${finding.id} ${prevCommit.slice(0, 7)}..${nextCommit.slice(0, 7)}`)
+    if (prevLines[step.prevAnchor - 1] !== targetLines[finding.line - 1]) fail(`${finding.id}: anchor line bytes changed at ${prevCommit}`)
+    maxBefore = Math.min(maxBefore, step.safeBefore)
+    maxAfter = Math.min(maxAfter, step.safeAfter)
+    curAnchor = step.prevAnchor
+    anchorByCommit.set(prevCommit, curAnchor)
+  }
+
+  // Corroborate every round-to-round boundary directly against the commit trace.
+  for (let i = roundHeads.length - 1; i > 0; i -= 1) {
+    const prevRh = roundHeads[i - 1]
+    const nextRh = roundHeads[i]
+    if (prevRh.head === nextRh.head) continue
+    const nextLines = readBlobLines(repoRoot, nextRh.head, finding.path, blobCache)
+    const prevLines = readBlobLines(repoRoot, prevRh.head, finding.path, blobCache)
+    const step = traceAnchorStep(repoRoot, prevRh.head, nextRh.head, finding.path, anchorByCommit.get(nextRh.head), nextLines.length, prevLines.length, `${finding.id} r${prevRh.round}->r${nextRh.round}`)
+    if (step.prevAnchor !== anchorByCommit.get(prevRh.head)) fail(`${finding.id}: round ${prevRh.round}->${nextRh.round} direct diff conflicts with commit trace`)
+    maxBefore = Math.min(maxBefore, step.safeBefore)
+    maxAfter = Math.min(maxAfter, step.safeAfter)
+  }
+
+  // Select the canonical untouched multi-line context window (prefer symmetric
+  // 4+1+4, shifting into the opposite untouched side when an adjacent edit or
+  // file boundary caps one side — e.g. 5+1+3 for lines 1263..1271 when 1272 changed).
+  let after = Math.min(4, maxAfter)
+  let before = Math.min(4, maxBefore)
+  if (before + 1 + after < TARGET_BLOCK_LINES) before = Math.min(maxBefore, TARGET_BLOCK_LINES - 1 - after)
+  if (before + 1 + after < TARGET_BLOCK_LINES) after = Math.min(maxAfter, TARGET_BLOCK_LINES - 1 - before)
+  const blockLen = before + 1 + after
+  if (before < 1 || after < 1 || blockLen < MIN_BLOCK_LINES) {
+    fail(`${finding.id}: insufficient unchanged context around anchor line ${finding.line} (before=${before}, after=${after}; need >=1 each and >=${MIN_BLOCK_LINES} total)`)
+  }
+  const blockLines = targetLines.slice(finding.line - 1 - before, finding.line + after)
+  if (!blockLines.some((line) => line.trim().length > 0)) fail(`${finding.id}: context block contains only whitespace`)
+
+  // Pass 2: verify global uniqueness of `blockLines` at the exact mapped start
+  // line in every commit across the chain, ruling out any alternative mapping.
+  for (const commit of commitChainAsc) {
+    const lines = readBlobLines(repoRoot, commit, finding.path, blobCache)
+    const expectedStart = anchorByCommit.get(commit) - before
+    const matches = findBlockOccurrences(lines, blockLines)
+    if (matches.length !== 1) fail(`${finding.id}: context block has ${matches.length} match(es) at ${commit} (unique mapping required)`)
+    if (matches[0] !== expectedStart) fail(`${finding.id}: unique block at ${commit} starts at line ${matches[0]}, conflicting with mapped line ${expectedStart}`)
+  }
+
+  return {
+    finding_id: finding.id,
+    path: finding.path,
+    line: finding.line,
+    asserted_provenance: 'original',
+    verified_provenance: 'original',
+    provenance_status: 'verified',
+    legacy_provenance_status: 'unverified',
+    fingerprint: resolvedFp,
+    fingerprint_status: resolvedFpStatus,
+    preceding_lines: before,
+    following_lines: after,
+    block_line_count: blockLen,
+    anchor_offset: before,
+    block_sha256: sha256(Buffer.from(blockLines.join(''), 'utf8')),
+    merge_base: legacyVerifier.mergeBase,
+    merge_base_verifier_sha256: legacyVerifier.verifierSha256,
+    revision_trace: roundHeads.map((rh) => {
+      const line = anchorByCommit.get(rh.head)
+      return { round: rh.round, head: rh.head, line, block_start: line - before, block_end: line + after }
+    }),
+    commit_count: commitChainAsc.length,
+  }
+}
+
+export function proveRetainedOrigin({ repoRoot: repoRootArg, runPath: runPathArg, stage, round, head, findingId = null, redactNarrative = false }) {
   if (!CONFIDENCE_STAGES.has(stage)) fail(`stage must be challenge or review, got ${JSON.stringify(stage)}`)
   if (!Number.isSafeInteger(round) || round < 2 || round > MAX_ROUNDS) fail(`round must be an integer in 2..${MAX_ROUNDS}`)
   if (typeof head !== 'string' || !SHA40.test(head)) fail('head must be a 40-char commit SHA')
-  if (typeof findingId !== 'string' || !findingId) fail('findingId is required')
+  if (findingId !== null && (typeof findingId !== 'string' || !findingId)) fail('findingId must be a non-empty string when supplied')
   if (typeof redactNarrative !== 'boolean') fail('redactNarrative must be a boolean')
 
   const runPath = realpathSync(runPathArg)
@@ -386,6 +615,12 @@ export function proveRetainedOrigin({ repoRoot: repoRootArg, runPath: runPathArg
   if (typeof run.run_id !== 'string' || !SAFE_ID.test(run.run_id) || !run.stage_transitions?.some((t) => t.stage === stage)) {
     fail(`run.json does not record stage ${stage}`)
   }
+  const transitions = run.stage_transitions
+  let lastStageIdx = -1
+  for (let i = transitions.length - 1; i >= 0; i -= 1) {
+    if (transitions[i].stage === stage) { lastStageIdx = i; break }
+  }
+  const hasLaterStage = lastStageIdx >= 0 && lastStageIdx < transitions.length - 1
 
   const lane = existsSync(join(runDir, 'branch.json'))
     ? branchHead(runDir, realpathSync(repoRootArg))
@@ -398,6 +633,7 @@ export function proveRetainedOrigin({ repoRoot: repoRootArg, runPath: runPathArg
   const byRound = new Map()
   const seenPass = new Set()
   const seenFindings = new Set()
+  let hasLaterStageRound = false
   for (const r of (run.receipts ?? []).filter((e) => e.kind === 'pass')) {
     if (seenPass.has(r.file)) fail(`duplicate pass receipt ${r.file}`)
     seenPass.add(r.file)
@@ -411,12 +647,16 @@ export function proveRetainedOrigin({ repoRoot: repoRootArg, runPath: runPathArg
     if (env.status !== 'completed' || env.role !== expectedRole || env.run?.run_id !== run.run_id || env.run?.initiated_by !== run.initiated_by || env.head !== env.payload?.reviewed_head || !SHA40.test(env.head)) {
       fail(`receipted pass ${r.file} fails scope binding`)
     }
-    if (env.payload.round > round) continue
+    if (env.payload.round > round) {
+      hasLaterStageRound = true
+      continue
+    }
     const v = spawnSync(process.execPath, [VALIDATOR_PATH, 'envelope', passPath, '--run-id', run.run_id, '--initiated-by', run.initiated_by], { encoding: 'utf8', maxBuffer: MAX_GIT_BUFFER })
     if (v.error || v.status !== 0) fail(`receipted pass ${r.file} failed envelope validation`)
     if (!byRound.has(env.payload.round)) byRound.set(env.payload.round, [])
     byRound.get(env.payload.round).push({ name: r.file, envelope: env })
   }
+  const isAdvancedLane = hasLaterStageRound || hasLaterStage
 
   const roundHeads = []
   for (let r = 1; r <= round; r += 1) {
@@ -433,19 +673,29 @@ export function proveRetainedOrigin({ repoRoot: repoRootArg, runPath: runPathArg
     fail(`adjudication ${stage}-r${round} scope mismatch`)
   }
 
-  // Canonical governing verdict.json and verification.<stage>.json from runDir only.
+  // Canonical governing verdict.json (when belonging to this stage and final)
+  // and verification.<stage>.json from runDir only. When a lane has already
+  // advanced past this round or stage, recover from verification.<stage>.json
+  // without requiring verdict.json, the active stage, or branch tip to match.
   const verdictPath = join(runDir, 'verdict.json')
   const verificationPath = join(runDir, `verification.${stage}.json`)
-  const verdict = readJson(verdictPath, 'verdict.json')
-  const verification = readJson(verificationPath, `verification.${stage}.json`)
-  if (verdict.stage !== stage || !FINAL_OUTCOMES.has(verdict.outcome) || (verdict.diagnostics ?? []).some((d) => d?.level === 'reject')) {
+  const hasVerdictFile = existsSync(verdictPath)
+  const rawVerdict = hasVerdictFile ? readJson(verdictPath, 'verdict.json') : null
+  const useVerdict = Boolean(rawVerdict && rawVerdict.stage === stage && FINAL_OUTCOMES.has(rawVerdict.outcome))
+  if (useVerdict && (rawVerdict.diagnostics ?? []).some((d) => d?.level === 'reject')) {
     fail(`verdict.json is not a clean final governing verdict for stage ${stage}`)
   }
+  if (!useVerdict && !isAdvancedLane) {
+    fail(`verdict.json is not a clean final governing verdict for stage ${stage}`)
+  }
+  const verification = readJson(verificationPath, `verification.${stage}.json`)
   if (verification.stage !== stage || !Array.isArray(verification.rounds) || (verification.diagnostics ?? []).some((d) => d?.level === 'reject')) {
     fail(`verification.${stage}.json is invalid for stage ${stage}`)
   }
   for (const rh of roundHeads) {
-    if (Array.isArray(verdict.retained_rounds) && !verdict.retained_rounds.includes(rh.round)) fail(`verdict.json excludes ${stage} round ${rh.round}`)
+    if (useVerdict && Array.isArray(rawVerdict.retained_rounds) && !rawVerdict.retained_rounds.includes(rh.round)) {
+      fail(`verdict.json excludes ${stage} round ${rh.round}`)
+    }
     const vr = verification.rounds.find((x) => x.round === rh.round)
     if (!vr || vr.status !== 'complete' || vr.reviewed_head !== rh.head) fail(`verification.${stage}.json conflicts with receipted round ${rh.round}`)
     const roundPasses = byRound.get(rh.round)
@@ -459,10 +709,17 @@ export function proveRetainedOrigin({ repoRoot: repoRootArg, runPath: runPathArg
       }
     }
   }
+  const curVr = verification.rounds.find((x) => x.round === round)
+  if (curVr?.has_adjudication === true) {
+    if (!curVr.adjudication || typeof curVr.adjudication !== 'object' || sha256(canonicalJson(adjudication)) !== sha256(canonicalJson(curVr.adjudication))) {
+      fail(`adjudication ${stage}-r${round} conflicts with governing verification.${stage}.json adjudication (digest mismatch)`)
+    }
+  }
 
-  const verdictById = indexVerified(verdict.verified_findings, 'verdict.json')
   const verificationById = indexVerified(verification.verified_findings, `verification.${stage}.json`)
-  const vRoundFindings = new Map((verification.rounds.find((x) => x.round === round)?.findings ?? []).map((f) => [f.id, f]))
+  const verdictById = useVerdict ? indexVerified(rawVerdict.verified_findings, 'verdict.json') : null
+  const governingById = useVerdict ? verdictById : verificationById
+  const vRoundFindings = new Map((curVr?.findings ?? []).map((f) => [f.id, f]))
 
   // Cross-check owner Git-derived heads.json, merge-base legacy verifier, and history.<stage>.json against immutable Git.
   const headsPath = join(runDir, 'heads.json')
@@ -470,7 +727,7 @@ export function proveRetainedOrigin({ repoRoot: repoRootArg, runPath: runPathArg
   const headsMap = readJson(headsPath, 'heads.json')
   const history = readJson(historyPath, `history.${stage}.json`)
   if (!Array.isArray(history)) fail(`history.${stage}.json must be an array`)
-  const { commitChainAsc, recordedBase } = validateHeadsChain(repoRoot, headsMap, roundHeads, head, lane.head)
+  const { commitChainAsc, recordedBase } = validateHeadsChain(repoRoot, headsMap, roundHeads, head, lane.head, { requireBranchTipInHeads: !isAdvancedLane })
   const legacyVerifier = assertKnownLegacyMergeBaseVerifier(repoRoot, recordedBase, head)
   const expectedPrior = []
   for (let i = 0; i < roundHeads.length - 1; i += 1) {
@@ -481,284 +738,159 @@ export function proveRetainedOrigin({ repoRoot: repoRootArg, runPath: runPathArg
     fail(`history.${stage}.json conflicts with immutable Git diffs across ${stage} rounds 1..${round}`)
   }
 
-  // Validate every finding in this round; only the single requested finding may
-  // be legacy-unverified (either shifted original provenance or unresolved repeat-of).
+  // Validate every finding in this round and prove every unverified provenance
+  // and/or repeat-of fingerprint; refuse only when a specific finding cannot be
+  // proven, naming it.
   const roundFindings = targetPasses.flatMap((p) => p.envelope.payload.findings)
   const adjudicatedIds = new Set((adjudication.adjudications ?? []).map((a) => a.finding_id))
-  let targetFinding = null
+  if (findingId !== null && !roundFindings.some((f) => f.id === findingId)) {
+    fail(`finding ${findingId} is not in ${stage}-r${round}`)
+  }
+  let hasUnverified = false
+  let needsRepeatContext = false
   for (const f of roundFindings) {
     if (!adjudicatedIds.has(f.id)) fail(`finding ${f.id} is missing from adjudication`)
-    const ve = verdictById.get(f.id)
+    const ge = governingById.get(f.id)
     const vire = verificationById.get(f.id)
     const vrf = vRoundFindings.get(f.id)
-    if (!ve || !vire || !vrf || canonicalJson(ve) !== canonicalJson(vire) || vrf.provenance_status !== ve.provenance_status || vrf.verified_provenance !== ve.verified_provenance || vrf.fingerprint_status !== ve.fingerprint_status || vrf.verified_fingerprint !== ve.verified_fingerprint) {
+    if (!ge || !vire || !vrf || canonicalJson(ge) !== canonicalJson(vire) || vrf.provenance_status !== ge.provenance_status || vrf.verified_provenance !== ge.verified_provenance || vrf.fingerprint_status !== ge.fingerprint_status || vrf.verified_fingerprint !== ge.verified_fingerprint) {
       fail(`verdict.json and verification.${stage}.json disagree on finding ${f.id}`)
     }
-    if (f.id === findingId) {
-      targetFinding = { finding: f, vEntry: ve }
-    } else {
-      if (ve.fingerprint_status === 'unverified') fail(`finding ${f.id} has unverified fingerprint; unproven claims remain blocked`)
-      if (ve.provenance_status === 'unverified') fail(`unproven sibling finding ${f.id} remains unverified in ${stage}-r${round}`)
-    }
+    if (ge.provenance_status === 'unverified' || ge.fingerprint_status === 'unverified') hasUnverified = true
+    if (ge.fingerprint_status === 'unverified') needsRepeatContext = true
   }
-  if (!targetFinding) fail(`finding ${findingId} is not in ${stage}-r${round}`)
-  const { finding, vEntry } = targetFinding
-  if (vEntry.fingerprint_status === 'unverified') {
-    if (vEntry.provenance_status === 'unverified') {
-      fail(`finding ${findingId} has unverified fingerprint and unverified provenance; single-defect recovery refused`)
+  if (!hasUnverified) {
+    if (findingId !== null) {
+      const ve = governingById.get(findingId)
+      fail(`finding ${findingId} is not legacy-unverified (status=${ve.provenance_status})`)
     }
-    const repeatMatch = /^repeat-of:(.+)$/.exec(finding.fingerprint)
-    if (!repeatMatch || vEntry.verified_fingerprint !== finding.fingerprint) {
-      fail(`finding ${findingId} has unverified fingerprint; only retained repeat-of claims can be recovered`)
+    fail(`no unverified findings in ${stage}-r${round}`)
+  }
+
+  const repeatCtx = needsRepeatContext
+    ? loadVerifiedRepeatContext({ repoRoot, runDir, run, stage, round, roundHeads, byRound, verification })
+    : null
+  const blobCache = new Map()
+  const provenFindings = []
+  const resolvedById = new Map()
+
+  for (const f of roundFindings) {
+    const ve = governingById.get(f.id)
+    let resolvedProv = ve.verified_provenance
+    let resolvedProvStatus = ve.provenance_status
+    let resolvedFp = ve.verified_fingerprint
+    let resolvedFpStatus = ve.fingerprint_status
+    let repeatProof = null
+    let originProof = null
+
+    if (ve.fingerprint_status === 'unverified') {
+      const res = proveRepeatClaim({ round, head, finding: f, vEntry: ve, repeatCtx, actualPrior, legacyVerifier })
+      repeatProof = res.proofEntry
+      resolvedFp = res.fingerprint
+      resolvedFpStatus = res.fingerprint_status
     }
-    if (typeof finding.path !== 'string' || !finding.path || finding.path.includes('\0') || finding.path.includes('\\') || finding.path.startsWith('/') || finding.path.endsWith('/') || finding.path.split('/').some((s) => !s || s === '.' || s === '..')) {
-      fail(`unsafe finding path ${JSON.stringify(finding.path)}`)
-    }
-    const allByStageId = new Map()
-    const adjMetaByRound = new Map()
-    const roundsForContext = []
-    for (const rh of roundHeads) {
-      roundsForContext.push({ round: rh.round, status: 'complete', reviewedHead: rh.head })
-      if (rh.round >= round) continue
-      const priorAdjPath = join(runDir, 'adjudications', `${stage}-r${rh.round}.json`)
-      if (!existsSync(priorAdjPath)) fail(`missing retained adjudication for ${stage} round ${rh.round}`)
-      const priorAdjBytes = readFileSync(priorAdjPath)
-      const priorAdj = JSON.parse(priorAdjBytes.toString('utf8'))
-      if (priorAdj.run_id !== run.run_id || priorAdj.stage !== stage || priorAdj.round !== rh.round || priorAdj.reviewed_head !== rh.head) {
-        fail(`adjudication ${stage}-r${rh.round} scope mismatch`)
-      }
-      adjMetaByRound.set(rh.round, { sha256: sha256(priorAdjBytes), head: rh.head })
-      const dispById = new Map((priorAdj.adjudications ?? []).map((a) => [a.finding_id, a.disposition]))
-      for (const rp of byRound.get(rh.round)) {
-        for (const pf of rp.envelope.payload.findings) {
-          allByStageId.set(pf.id, {
-            ...pf,
-            round: rh.round,
-            reviewedHead: rp.envelope.head,
-            disposition: dispById.get(pf.id) ?? null,
-          })
-        }
-      }
-    }
-    const repeatTarget = allByStageId.get(repeatMatch[1])
-    if (!repeatTarget || repeatTarget.round >= round || !UNRESOLVED_DISPOSITIONS.has(repeatTarget.disposition)) {
-      fail(`finding ${findingId} has unverified fingerprint; target ${JSON.stringify(repeatMatch[1])} is not a deferred, declined, or filed earlier-round finding`)
-    }
-    const gitCtx = createGitProvenanceContext(repoRoot, roundsForContext)
-    const fv = verifyFingerprint({ ...finding, round, reviewedHead: head }, allByStageId, actualPrior, gitCtx)
-    if (fv.status !== 'verified' && fv.status !== 'corrected') {
-      fail(`finding ${findingId} has unverified fingerprint: ${fv.reason ?? 'undecidable'}`)
-    }
-    const proofEntry = {
-      kind: 'legacy-retained-repeat-proof',
-      finding_id: finding.id,
-      path: finding.path,
-      line: finding.line,
-      asserted_fingerprint: finding.fingerprint,
-      verified_fingerprint: fv.value,
-      fingerprint_status: fv.status,
-      legacy_fingerprint_status: 'unverified',
-      ...(fv.status === 'corrected' ? { correction_reason: fv.reason } : {}),
-      target_id: repeatTarget.id,
-      target_round: repeatTarget.round,
-      target_head: repeatTarget.reviewedHead,
-      target_path: repeatTarget.path,
-      target_line: repeatTarget.line,
-      target_disposition: repeatTarget.disposition,
-      target_adjudication_sha256: adjMetaByRound.get(repeatTarget.round).sha256,
-      merge_base: legacyVerifier.mergeBase,
-      merge_base_verifier_sha256: legacyVerifier.verifierSha256,
-    }
-    const findingAttributions = roundFindings.map((f) => {
-      const ve = verdictById.get(f.id)
-      const proved = f.id === findingId
-      return {
-        id: f.id,
-        provenance: ve.verified_provenance,
-        provenance_status: ve.provenance_status,
-        fingerprint: proved ? fv.value : ve.verified_fingerprint,
-        fingerprint_status: proved ? fv.status : ve.fingerprint_status,
-      }
-    })
-    const projectedPasses = targetPasses.map(({ envelope }) => {
-      const clone = JSON.parse(JSON.stringify(envelope))
-      clone.payload.findings = clone.payload.findings.map((f) => {
-        const ve = verdictById.get(f.id)
-        return {
-          ...f,
-          provenance: ve.verified_provenance,
-          fingerprint: f.id === findingId ? fv.value : ve.verified_fingerprint,
-        }
-      })
-      return clone
-    })
-    return {
-      schema: 1,
-      kind: 'legacy-retained-repeat-proof',
-      run_id: run.run_id,
-      stage,
-      round,
-      reviewed_head: head,
-      origin_round: repeatTarget.round,
-      origin_head: repeatTarget.reviewedHead,
-      merge_base: legacyVerifier.mergeBase,
-      merge_base_verifier_path: legacyVerifier.verifierPath,
-      merge_base_verifier_sha256: legacyVerifier.verifierSha256,
-      governing_verdict_sha256: sha256(readFileSync(verdictPath)),
-      governing_verification_sha256: sha256(readFileSync(verificationPath)),
-      history_sha256: sha256(readFileSync(historyPath)),
-      heads_sha256: sha256(readFileSync(headsPath)),
-      proven_findings: [proofEntry],
-      projection: {
-        run_id: run.run_id,
+    if (ve.provenance_status === 'unverified') {
+      originProof = proveShiftedOrigin({
+        repoRoot,
         stage,
         round,
-        reviewed_head: head,
-        passes: redactNarrative ? redactPassesNarrative(projectedPasses) : projectedPasses,
-        adjudication: redactNarrative ? redactAdjudicationNarrative(adjudication) : adjudication,
-        exit: verdict,
-        findingAttributions,
-        legacy_origin_proofs: [proofEntry],
-        ...(redactNarrative ? { narrative_redaction: NARRATIVE_REDACTION_MODE } : {}),
-      },
+        head,
+        finding: f,
+        vEntry: ve,
+        resolvedFp,
+        resolvedFpStatus,
+        commitChainAsc,
+        roundHeads,
+        actualPrior,
+        legacyVerifier,
+        blobCache,
+      })
+      resolvedProv = 'original'
+      resolvedProvStatus = 'verified'
+    }
+    if (originProof) provenFindings.push(originProof)
+    if (repeatProof) provenFindings.push(repeatProof)
+    if (originProof || repeatProof) {
+      resolvedById.set(f.id, {
+        provenance: resolvedProv,
+        provenance_status: resolvedProvStatus,
+        fingerprint: resolvedFp,
+        fingerprint_status: resolvedFpStatus,
+      })
     }
   }
-  if (vEntry.provenance_status !== 'unverified') fail(`finding ${findingId} is not legacy-unverified (status=${vEntry.provenance_status})`)
-  if (finding.provenance !== 'original' || vEntry.verified_provenance !== 'original') fail(`finding ${findingId} originally asserted ${JSON.stringify(finding.provenance)}, not "original"`)
-  if (vEntry.fingerprint_status !== 'verified' || vEntry.verified_fingerprint !== finding.fingerprint) fail(`finding ${findingId} requires a verified original fingerprint`)
-  if (typeof finding.path !== 'string' || !finding.path || finding.path.includes('\0') || finding.path.includes('\\') || finding.path.startsWith('/') || finding.path.endsWith('/') || finding.path.split('/').some((s) => !s || s === '.' || s === '..')) {
-    fail(`unsafe finding path ${JSON.stringify(finding.path)}`)
-  }
-  if (!Number.isSafeInteger(finding.line) || finding.line < 1) fail(`finding ${findingId} is not line-anchored`)
-  if (actualPrior.some((e) => e.renamed_from !== null && (e.path === finding.path || e.renamed_from === finding.path))) {
-    fail(`path ${JSON.stringify(finding.path)} involves a rename in history.${stage}.json`)
-  }
-  if (!legacyAmbiguousTouch(finding, round, actualPrior)) {
-    fail(`finding ${findingId} unverified status is not explained by earlier-round shifts`)
-  }
 
-  // Pass 1: trace the anchor line backward across every commit in the first-parent
-  // chain and intersect the maximal untouched span (before, after) around it.
-  const blobCache = new Map()
-  const targetLines = readBlobLines(repoRoot, head, finding.path, blobCache)
-  if (finding.line > targetLines.length) fail(`anchor line ${finding.line} exceeds file length ${targetLines.length}`)
-  const anchorByCommit = new Map([[head, finding.line]])
-  let curAnchor = finding.line
-  let maxBefore = finding.line - 1
-  let maxAfter = targetLines.length - finding.line
-
-  for (let i = commitChainAsc.length - 1; i > 0; i -= 1) {
-    const prevCommit = commitChainAsc[i - 1]
-    const nextCommit = commitChainAsc[i]
-    const nextLines = readBlobLines(repoRoot, nextCommit, finding.path, blobCache)
-    const prevLines = readBlobLines(repoRoot, prevCommit, finding.path, blobCache)
-    const step = traceAnchorStep(repoRoot, prevCommit, nextCommit, finding.path, curAnchor, nextLines.length, prevLines.length, `${findingId} ${prevCommit.slice(0, 7)}..${nextCommit.slice(0, 7)}`)
-    if (prevLines[step.prevAnchor - 1] !== targetLines[finding.line - 1]) fail(`anchor line bytes changed at ${prevCommit}`)
-    maxBefore = Math.min(maxBefore, step.safeBefore)
-    maxAfter = Math.min(maxAfter, step.safeAfter)
-    curAnchor = step.prevAnchor
-    anchorByCommit.set(prevCommit, curAnchor)
-  }
-
-  // Corroborate every round-to-round boundary directly against the commit trace.
-  for (let i = roundHeads.length - 1; i > 0; i -= 1) {
-    const prevRh = roundHeads[i - 1]
-    const nextRh = roundHeads[i]
-    if (prevRh.head === nextRh.head) continue
-    const nextLines = readBlobLines(repoRoot, nextRh.head, finding.path, blobCache)
-    const prevLines = readBlobLines(repoRoot, prevRh.head, finding.path, blobCache)
-    const step = traceAnchorStep(repoRoot, prevRh.head, nextRh.head, finding.path, anchorByCommit.get(nextRh.head), nextLines.length, prevLines.length, `${findingId} r${prevRh.round}->r${nextRh.round}`)
-    if (step.prevAnchor !== anchorByCommit.get(prevRh.head)) fail(`round ${prevRh.round}->${nextRh.round} direct diff conflicts with commit trace`)
-    maxBefore = Math.min(maxBefore, step.safeBefore)
-    maxAfter = Math.min(maxAfter, step.safeAfter)
-  }
-
-  // Select the canonical untouched multi-line context window (prefer symmetric
-  // 4+1+4, shifting into the opposite untouched side when an adjacent edit or
-  // file boundary caps one side — e.g. 5+1+3 for lines 1263..1271 when 1272 changed).
-  let after = Math.min(4, maxAfter)
-  let before = Math.min(4, maxBefore)
-  if (before + 1 + after < TARGET_BLOCK_LINES) before = Math.min(maxBefore, TARGET_BLOCK_LINES - 1 - after)
-  if (before + 1 + after < TARGET_BLOCK_LINES) after = Math.min(maxAfter, TARGET_BLOCK_LINES - 1 - before)
-  const blockLen = before + 1 + after
-  if (before < 1 || after < 1 || blockLen < MIN_BLOCK_LINES) {
-    fail(`insufficient unchanged context around anchor line ${finding.line} (before=${before}, after=${after}; need >=1 each and >=${MIN_BLOCK_LINES} total)`)
-  }
-  const blockLines = targetLines.slice(finding.line - 1 - before, finding.line + after)
-  if (!blockLines.some((line) => line.trim().length > 0)) fail('context block contains only whitespace')
-
-  // Pass 2: verify global uniqueness of `blockLines` at the exact mapped start
-  // line in every commit across the chain, ruling out any alternative mapping.
-  for (const commit of commitChainAsc) {
-    const lines = readBlobLines(repoRoot, commit, finding.path, blobCache)
-    const expectedStart = anchorByCommit.get(commit) - before
-    const matches = findBlockOccurrences(lines, blockLines)
-    if (matches.length !== 1) fail(`context block has ${matches.length} match(es) at ${commit} (unique mapping required)`)
-    if (matches[0] !== expectedStart) fail(`unique block at ${commit} starts at line ${matches[0]}, conflicting with mapped line ${expectedStart}`)
-  }
-
-  const proofEntry = {
-    finding_id: finding.id,
-    path: finding.path,
-    line: finding.line,
-    asserted_provenance: 'original',
-    verified_provenance: 'original',
-    provenance_status: 'verified',
-    legacy_provenance_status: 'unverified',
-    fingerprint: vEntry.verified_fingerprint,
-    fingerprint_status: 'verified',
-    preceding_lines: before,
-    following_lines: after,
-    block_line_count: blockLen,
-    anchor_offset: before,
-    block_sha256: sha256(Buffer.from(blockLines.join(''), 'utf8')),
-    merge_base: legacyVerifier.mergeBase,
-    merge_base_verifier_sha256: legacyVerifier.verifierSha256,
-    revision_trace: roundHeads.map((rh) => {
-      const line = anchorByCommit.get(rh.head)
-      return { round: rh.round, head: rh.head, line, block_start: line - before, block_end: line + after }
-    }),
-    commit_count: commitChainAsc.length,
-  }
+  const hasOriginProof = provenFindings.some((p) => p.kind === undefined)
+  const hasRepeatProof = provenFindings.some((p) => p.kind === 'legacy-retained-repeat-proof')
+  const topKind = hasOriginProof && hasRepeatProof
+    ? 'legacy-retained-round-proof'
+    : hasRepeatProof
+      ? 'legacy-retained-repeat-proof'
+      : 'legacy-retained-origin-proof'
+  const earliestOrigin = provenFindings.map((p) => (
+    p.kind === 'legacy-retained-repeat-proof'
+      ? { round: p.target_round, head: p.target_head }
+      : { round: roundHeads[0].round, head: roundHeads[0].head }
+  )).sort((a, b) => a.round - b.round)[0]
 
   const findingAttributions = roundFindings.map((f) => {
-    const ve = verdictById.get(f.id)
-    const proven = f.id === findingId
+    const ve = governingById.get(f.id)
+    const r = resolvedById.get(f.id)
     return {
       id: f.id,
-      provenance: proven ? 'original' : ve.verified_provenance,
-      provenance_status: proven ? 'verified' : ve.provenance_status,
-      fingerprint: ve.verified_fingerprint,
-      fingerprint_status: ve.fingerprint_status,
+      provenance: r ? r.provenance : ve.verified_provenance,
+      provenance_status: r ? r.provenance_status : ve.provenance_status,
+      fingerprint: r ? r.fingerprint : ve.verified_fingerprint,
+      fingerprint_status: r ? r.fingerprint_status : ve.fingerprint_status,
     }
   })
 
   const projectedPasses = targetPasses.map(({ envelope }) => {
     const clone = JSON.parse(JSON.stringify(envelope))
     clone.payload.findings = clone.payload.findings.map((f) => {
-      const ve = verdictById.get(f.id)
-      return { ...f, provenance: f.id === findingId ? 'original' : ve.verified_provenance, fingerprint: ve.verified_fingerprint }
+      const ve = governingById.get(f.id)
+      const r = resolvedById.get(f.id)
+      return {
+        ...f,
+        provenance: r ? r.provenance : ve.verified_provenance,
+        fingerprint: r ? r.fingerprint : ve.verified_fingerprint,
+      }
     })
     return clone
   })
 
+  const exitProjection = useVerdict
+    ? rawVerdict
+    : {
+        stage: verification.stage,
+        rounds_counted: round,
+        outcome: verification.outcome,
+        reason: verification.reason,
+        action: verification.action,
+        corrections: verification.corrections ?? [],
+        diagnostics: verification.diagnostics ?? [],
+        verified_findings: roundFindings.map((f) => verificationById.get(f.id)),
+        recovered_from: `verification.${stage}.json`,
+        governing_verdict_stage: rawVerdict?.stage ?? null,
+      }
+
   return {
     schema: 1,
-    kind: 'legacy-retained-origin-proof',
+    kind: topKind,
     run_id: run.run_id,
     stage,
     round,
     reviewed_head: head,
-    origin_round: roundHeads[0].round,
-    origin_head: roundHeads[0].head,
+    origin_round: earliestOrigin.round,
+    origin_head: earliestOrigin.head,
     merge_base: legacyVerifier.mergeBase,
     merge_base_verifier_path: legacyVerifier.verifierPath,
     merge_base_verifier_sha256: legacyVerifier.verifierSha256,
-    governing_verdict_sha256: sha256(readFileSync(verdictPath)),
+    governing_verdict_sha256: useVerdict ? sha256(readFileSync(verdictPath)) : null,
     governing_verification_sha256: sha256(readFileSync(verificationPath)),
     history_sha256: sha256(readFileSync(historyPath)),
     heads_sha256: sha256(readFileSync(headsPath)),
-    proven_findings: [proofEntry],
+    proven_findings: provenFindings,
     projection: {
       run_id: run.run_id,
       stage,
@@ -766,9 +898,9 @@ export function proveRetainedOrigin({ repoRoot: repoRootArg, runPath: runPathArg
       reviewed_head: head,
       passes: redactNarrative ? redactPassesNarrative(projectedPasses) : projectedPasses,
       adjudication: redactNarrative ? redactAdjudicationNarrative(adjudication) : adjudication,
-      exit: verdict,
+      exit: exitProjection,
       findingAttributions,
-      legacy_origin_proofs: [proofEntry],
+      legacy_origin_proofs: provenFindings,
       ...(redactNarrative ? { narrative_redaction: NARRATIVE_REDACTION_MODE } : {}),
     },
   }
@@ -836,18 +968,17 @@ export function validatePublicationProvenance({ runDir, runPath, laneRoot, stage
     return
   }
 
-  if (unverifiedIds.length !== 1) fail(`narrow legacy origin recovery supports one unverified finding per round, found ${unverifiedIds.length}`)
-  if (!Array.isArray(projection.legacy_origin_proofs) || projection.legacy_origin_proofs.length !== 1) {
-    if (unverifiedFpIds.includes(unverifiedIds[0])) {
-      fail(`unverified fingerprint for ${unverifiedIds[0]}; unproven claims cannot be published`)
+  if (!Array.isArray(projection.legacy_origin_proofs) || projection.legacy_origin_proofs.length === 0) {
+    if (unverifiedFpIds.length > 0) {
+      fail(`unverified fingerprint for ${unverifiedFpIds[0]}; unproven claims cannot be published`)
     }
-    fail(`unverified provenance for ${unverifiedIds[0]}; prove retained origin before publication`)
+    fail(`unverified provenance for ${unverifiedProvIds[0]}; prove retained origin before publication`)
   }
   const redactNarrative = projection.narrative_redaction !== undefined
   if (redactNarrative && projection.narrative_redaction !== NARRATIVE_REDACTION_MODE) {
     fail(`unsupported narrative_redaction mode ${JSON.stringify(projection.narrative_redaction)}`)
   }
-  const recomputed = proveRetainedOrigin({ repoRoot: laneRoot, runPath, stage, round, head, findingId: unverifiedIds[0], redactNarrative })
+  const recomputed = proveRetainedOrigin({ repoRoot: laneRoot, runPath, stage, round, head, redactNarrative })
   if (canonicalJson(projection.legacy_origin_proofs) !== canonicalJson(recomputed.proven_findings)) {
     fail('projection legacy_origin_proofs does not match freshly recomputed Git proof')
   }
@@ -855,7 +986,9 @@ export function validatePublicationProvenance({ runDir, runPath, laneRoot, stage
     fail('projection findingAttributions does not match freshly recomputed proven attributions')
   }
   if (!projection.exit || canonicalJson(projection.exit) !== canonicalJson(recomputed.projection.exit)) {
-    fail('projection exit must preserve the governing raw verdict.json intact')
+    fail(hasVerdict
+      ? 'projection exit must preserve the governing raw verdict.json intact'
+      : `projection exit must match the recovered verification.${stage}.json projection intact`)
   }
   if (canonicalJson(projection.passes) !== canonicalJson(recomputed.projection.passes)) {
     fail(redactNarrative
@@ -876,7 +1009,7 @@ const isMain = process.argv[1] && (() => {
 })()
 
 if (isMain) {
-  const usage = 'usage: prove-retained-origin.mjs --repo-root DIR --run FILE --stage challenge|review --round N --head SHA --finding ID [--redact-narrative]'
+  const usage = 'usage: prove-retained-origin.mjs --repo-root DIR --run FILE --stage challenge|review --round N --head SHA [--finding ID] [--redact-narrative]'
   try {
     const opts = {}
     let redactNarrative = false
@@ -891,14 +1024,14 @@ if (isMain) {
       if (!['repo-root', 'run', 'stage', 'round', 'head', 'finding'].includes(name) || !argv[i + 1] || opts[name]) fail(usage)
       opts[name] = argv[++i]
     }
-    if (['repo-root', 'run', 'stage', 'round', 'head', 'finding'].some((k) => !opts[k]) || !/^[1-9][0-9]*$/.test(opts.round)) fail(usage)
+    if (['repo-root', 'run', 'stage', 'round', 'head'].some((k) => !opts[k]) || !/^[1-9][0-9]*$/.test(opts.round)) fail(usage)
     const proof = proveRetainedOrigin({
       repoRoot: opts['repo-root'],
       runPath: opts.run,
       stage: opts.stage,
       round: Number(opts.round),
       head: opts.head,
-      findingId: opts.finding,
+      findingId: opts.finding ?? null,
       redactNarrative,
     })
     process.stdout.write(`${JSON.stringify(proof, null, 2)}\n`)

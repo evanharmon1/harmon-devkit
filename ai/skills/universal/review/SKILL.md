@@ -590,55 +590,93 @@ default-branch review tooling — never by updating the feature branch to judge
 itself, editing receipts or `verdict.json`, rerunning a finder, or writing a
 manual attestation:
 
-1. **Replay the retained receipt intact** through `assets/record-pass.sh` against
-   the governing merge-base `--exit-engine` (passing the retained pass file,
-   captured `--head`, and governing policy; omit `--adjudication` or pass the
-   exact retained adjudication bytes). Confirm that retained pass bytes,
-   adjudication bytes, `run.json` receipts, counters, and the governing raw
-   `verdict.json` / `verification.<stage>.json` exit decision remain intact, while
-   `history.<stage>.json` and `heads.json` are freshly materialized from owner
-   Git state.
-2. **Prove original provenance mechanically** with `assets/prove-retained-origin.mjs`
-   from the trusted default-branch skill tree (read-only, stdout JSON only; never
-   writes files or takes alternate verdict paths):
+1. **Replay or recover the retained round intact.** When the lane is still on
+   that stage and reviewed head, replay the retained receipt intact through
+   `assets/record-pass.sh` against the governing merge-base `--exit-engine`
+   (passing the retained pass file, captured `--head`, and governing policy;
+   omit `--adjudication` or pass the exact retained adjudication bytes). Confirm
+   that retained pass bytes, adjudication bytes, `run.json` receipts, counters,
+   and the governing raw `verdict.json` / `verification.<stage>.json` exit
+   decision remain intact, while `history.<stage>.json` and `heads.json` are
+   freshly materialized from owner Git state. When the lane has already advanced
+   through later rounds or into another stage (so `record-pass.sh` rejects the
+   historical head/stage or `verdict.json` belongs to a later stage), skip
+   `record-pass.sh` and run step 2 directly against the retained receipts,
+   retained adjudications, `verification.<stage>.json`, and immutable Git
+   history at the round's own reviewed head — read-only, without rewriting
+   receipts, counters, or `verdict.json`.
+2. **Prove every unverified finding mechanically** with
+   `assets/prove-retained-origin.mjs` from the trusted default-branch skill tree
+   (read-only, stdout JSON only; never writes files or takes alternate verdict
+   paths):
 
    ```sh
    node assets/prove-retained-origin.mjs \
      --repo-root <trusted-repo> --run <record>/run.json \
      --stage <challenge|review> --round <N> --head <reviewed-head> \
-     --finding <finding-id> [--redact-narrative]
+     [--finding <finding-id>] [--redact-narrative]
    ```
 
-   This narrow proof applies only to one retained, schema-validated,
-   verified-fingerprint, originally asserted same-path `original` finding in
-   round 2 or later whose canonical `<record>/verdict.json` and
-   `<record>/verification.<stage>.json` (including every receipted pass
-   envelope under `verification.rounds[].passes[].envelope`) agree on
-   `provenance_status: "unverified"` solely due to earlier-round line shifts
-   under a known legacy `dev-flow-exit.mjs` read from the actual Git merge base
-   (verified by pinned whole-file SHA-256 digest without executing branch code;
-   unknown, changed, or missing merge-base verifiers fail closed). It inherits
-   owner Git configuration (including approved `safe.directory` entries, never
-   disabling hooks or adding trust), matches `run-record.mjs`'s ambient Git
-   ledger recomputation for `history.<stage>.json` (preserving `--no-ext-diff`
-   and `--no-textconv`), and isolates anchor tracing separately with
-   `--unified=0 --inter-hunk-context=0` across both Myers and Histogram diffs on
-   immutable Git objects (`GIT_NO_REPLACE_OBJECTS=1`, refusing grafts and
-   shallow clones), requiring a globally unique, byte-identical untouched
-   multi-line context block (targeting 9 lines, minimum 5 lines with at least 1
-   unchanged line on each side, shifting into the opposite untouched side when
-   an adjacent edit caps one side) across every first-parent commit and every
-   round boundary from round 1 to round `N`.
-   Ambiguous duplicates, renames, copies, deletions, symlinks, binary files,
-   changed anchors or immediate neighbors, non-original assertions, unverified
-   fingerprints, stale or conflicting history/heads, and rounds with any
-   remaining unproven finding are refused.
+   Pass `--finding` to assert that a specific finding ID belongs to the round,
+   or omit it to recover the whole round. Every unverified finding in round 2 or
+   later is proved from immutable Git history under a known legacy
+   `dev-flow-exit.mjs` read from the actual Git merge base (verified by pinned
+   whole-file SHA-256 digest without executing branch code; unknown, changed, or
+   missing merge-base verifiers fail closed). The prover supports both proof
+   variants — alone or mixed in the same round:
+
+   - **Shifted-line origin proof (`legacy-retained-origin-proof`):** applies to
+     a retained, originally asserted same-path `original` finding reported as
+     `provenance_status: "unverified"` solely due to earlier-round line shifts
+     whose fingerprint is verified or repeat-proof corrected. It inherits owner
+     Git configuration (including approved `safe.directory` entries, never
+     disabling hooks or adding trust), matches `run-record.mjs`'s ambient Git
+     ledger recomputation for `history.<stage>.json` (preserving `--no-ext-diff`
+     and `--no-textconv`), and isolates anchor tracing separately with
+     `--unified=0 --inter-hunk-context=0` across both Myers and Histogram diffs
+     on immutable Git objects (`GIT_NO_REPLACE_OBJECTS=1`, refusing grafts and
+     shallow clones), requiring a globally unique, byte-identical untouched
+     multi-line context block (targeting 9 lines, minimum 5 lines with at least
+     1 unchanged line on each side, shifting into the opposite untouched side
+     when an adjacent edit caps one side) across every first-parent commit and
+     every round boundary from round 1 to round `N`.
+   - **Retained repeat-of proof (`legacy-retained-repeat-proof`):** applies to a
+     retained `repeat-of:<id>` claim reported as `fingerprint_status: "unverified"`
+     when `<id>` is a receipted earlier-round finding of the same stage whose
+     disposition in the bound earlier-round adjudication (validated against the
+     round's receipted passes and matching `verification.<stage>.json`'s
+     `rounds[].adjudication` digest and `rounds[].findings[].disposition`) is
+     `defer`, `decline`, or `file`. Using immutable Git history from the target
+     round to round `N`, the prover either verifies the `repeat-of:<id>` claim
+     (`fingerprint_status: "verified"`) or corrects an unprovable claim to
+     `new` with `correction_reason` recorded (`fingerprint_status: "corrected"`).
+
+   When both variants appear in the same round, every unverified finding is
+   proved and emitted together under top-level kind `legacy-retained-round-proof`
+   with each entry carrying its own proof fields in `proven_findings` /
+   `legacy_origin_proofs`. While the lane is still on that stage and round,
+   canonical `<record>/verdict.json` and `<record>/verification.<stage>.json`
+   (including every receipted pass envelope under
+   `verification.rounds[].passes[].envelope`) must agree; once the lane has
+   advanced past the round or stage, the prover verifies the target head is an
+   ancestor of the branch tip, recovers from `verification.<stage>.json`
+   without requiring `verdict.json` or the active stage to match, and leaves
+   `heads.json` / `verdict.json` untouched. Refusal happens when any specific
+   unverified finding cannot be proven (naming it): ambiguous duplicates,
+   renames, copies, deletions, symlinks, binary files, changed anchors or
+   immediate neighbors for origin proofs, non-original assertions, repeats of
+   fixed/missing/non-earlier targets, stale or mismatched prior adjudications,
+   malformed fingerprints, stale/conflicting history or heads on the active
+   round, and forged or missing proofs.
 3. **Bind the proven projection for publication.** Place stdout's `projection`
    object as the ONE fenced JSON block in `<scratch>/round.md`
-   (preserving the raw governing `verdict.json` intact in `exit`, the retained
-   adjudication, the verified `passes`, `findingAttributions` with
-   `provenance_status: "verified"` and original verified fingerprints, and
-   `legacy_origin_proofs`), append the `round-table`, and publish through
+   (preserving `exit` intact — the raw governing `verdict.json` on the active
+   stage, or the compact `verification.<stage>.json` recovery projection when
+   the lane has advanced — the retained adjudication, the verified `passes`,
+   `findingAttributions`, and `legacy_origin_proofs`), publishing every emitted
+   `fingerprint` and `fingerprint_status` unchanged (whether `verified` as
+   `repeat-of:<id>` or `corrected` to `new`, never restoring superseded producer
+   assertions). Append the `round-table`, and publish through
    `assets/post-evidence.sh`. When mandatory public sanitization requires
    redacting sensitive narrative text before publication, pass
    `--redact-narrative` to emit the deterministic redacted projection
@@ -650,8 +688,8 @@ manual attestation:
    reservation or POST, `assets/post-evidence.sh` independently recomputes the
    mechanical Git proof and requires exact canonical agreement with
    `legacy_origin_proofs`, `findingAttributions`, `passes`, `adjudication`, and
-   the raw governing `verdict.json` (matching either the raw retained projection
-   or the exact deterministic narrative-redacted projection when
+   `exit` (matching either the raw retained projection or the exact
+   deterministic narrative-redacted projection when
    `narrative_redaction: "narrative-placeholders"` is declared), then runs
    Gitleaks on the complete comment body; caller-supplied proofs, forged
    attributions, altered exit decisions, arbitrary edits, and unproven findings
