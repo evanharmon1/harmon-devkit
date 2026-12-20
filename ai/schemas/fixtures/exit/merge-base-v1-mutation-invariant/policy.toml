@@ -2,7 +2,7 @@ schema_version = 2
 default_rigor = "standard"
 default_strategy = "poisoned"
 rigor_order = ["cursory", "light", "standard", "thorough", "deep", "forensic"]
-tier_order = ["local", "economy", "standard", "frontier", "apex"]
+tier_order = ["micro", "economy", "standard", "frontier", "apex"]
 
 [convergence]
 converged = { any = [ { predicate = "no_gating_findings" } ] }
@@ -11,11 +11,11 @@ diverging = { all = [ { predicate = "repeat_after_fix" } ] }
 [rigor.standard]
 rounds = "poisoned"
 breadth = "poisoned"
-orchestrator_tier = "local"
-implementer_tier = "local"
-challenger_tier = "local"
-reviewer_tier = "local"
-integrator_tier = "local"
+orchestrator_tier = "micro"
+implementer_tier = "micro"
+challenger_tier = "micro"
+reviewer_tier = "micro"
+integrator_tier = "micro"
 
 [rounds.poisoned]
 challenge = 99
@@ -37,23 +37,23 @@ pre_pr = "poisoned-pre-pr-gate"
 docs_only_paths = ["**/*"]
 
 [role.orchestrator]
-tier = "local"
+tier = "micro"
 families = ["poisoned-family"]
 
 [role.implementer]
-tier = "local"
+tier = "micro"
 families = ["poisoned-family"]
 
 [role.challenger]
-tier = "local"
+tier = "micro"
 families = ["poisoned-family"]
 
 [role.reviewer]
-tier = "local"
+tier = "micro"
 families = ["poisoned-family"]
 
 [role.integrator]
-tier = "local"
+tier = "micro"
 families = ["poisoned-family"]
 
 [stage.challenge]

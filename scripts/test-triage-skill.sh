@@ -2627,6 +2627,58 @@ rm -f "$stub_dir"/.label-reads-*
 # shellcheck disable=SC2086 # restore #60 (the knob edited its fixture)
 issue_fixture 60 $classified needs-triage
 
+echo "==> label: the bottom rung is written in the policy's spelling, or the provisioned one (harmon-devkit#2518)"
+# The conformance base policy declares `local`; the same policy spelled
+# `micro` derives the same rung under its new name. Only tier:local is
+# provisioned in the fixture vocabulary above.
+micro_policy="$tmp/micro-policy.toml"
+sed 's/"local"/"micro"/g' "$policy" >"$micro_policy"
+cp "$stub_dir/labels.json" "$tmp/labels-local-only.json"
+jq '. + [{name: "tier:micro", description: ""}]' "$tmp/labels-local-only.json" >"$tmp/labels-both.json"
+bottom_write() { # ISSUE POLICY — one trivial × xs classification write
+    rm -f "$stub_dir"/.label-reads-*
+    : >"$GH_STUB_LOG"
+    run env TRIAGE_EXECUTE=1 "$apply" label --repo "$repo" --issue "$1" \
+        --impact low --risk trivial --complexity xs --execute \
+        --manifest "$manifest" --policy "$2"
+}
+# shellcheck disable=SC2086
+issue_fixture 60 $classified needs-triage
+[ "$(bottom_write 60 "$micro_policy")" = 0 ] ||
+    fail "a micro policy over a tier:local-only repo must write: $(cat "$tmp/out")"
+grep -q -- "--add-label impact:low,risk:trivial,complexity:xs,tier:local" "$GH_STUB_LOG" ||
+    fail "a derived micro must fall back to the provisioned tier:local: $(cat "$GH_STUB_LOG")"
+grep -q "written as tier:local" "$tmp/out" ||
+    fail "the fallback spelling must be reported: $(cat "$tmp/out")"
+grep -q "tier:micro" "$GH_STUB_LOG" &&
+    fail "an unprovisioned tier:micro must never be written: $(cat "$GH_STUB_LOG")"
+# shellcheck disable=SC2086
+issue_fixture 60 $classified needs-triage impact:low risk:trivial complexity:xs tier:local
+[ "$(bottom_write 60 "$micro_policy")" = 0 ] ||
+    fail "re-deriving micro over a present tier:local must succeed: $(cat "$tmp/out")"
+grep -q -- "tier:local" "$GH_STUB_LOG" &&
+    fail "tier:local is the only bottom-rung label and must be neither removed nor re-added: $(cat "$GH_STUB_LOG")"
+cp "$tmp/labels-both.json" "$stub_dir/labels.json"
+[ "$(bottom_write 60 "$micro_policy")" = 0 ] ||
+    fail "a micro policy over a repo provisioning both must write: $(cat "$tmp/out")"
+grep -q -- "--add-label tier:micro --remove-label tier:local" "$GH_STUB_LOG" ||
+    fail "with tier:micro provisioned, the declared spelling replaces the alias: $(cat "$GH_STUB_LOG")"
+# shellcheck disable=SC2086
+issue_fixture 60 $classified needs-triage impact:low risk:trivial complexity:xs tier:micro
+[ "$(bottom_write 60 "$policy")" = 0 ] ||
+    fail "a local policy over a repo provisioning both must write: $(cat "$tmp/out")"
+grep -q -- "--add-label tier:local --remove-label tier:micro" "$GH_STUB_LOG" ||
+    fail "a local policy writes tier:local and replaces tier:micro: $(cat "$GH_STUB_LOG")"
+cp "$tmp/labels-local-only.json" "$stub_dir/labels.json"
+[ "$(run "$apply" classification-axes --repo "$repo" --policy "$micro_policy" --tier-derivation)" = 0 ] ||
+    fail "classification-axes under a micro policy failed: $(cat "$tmp/out")"
+jq -e '.tier_derivation.cases[] | select(.risk == "trivial" and .complexity == "xs") | .derivable' \
+    "$tmp/out" >/dev/null ||
+    fail "a derived micro is derivable where only tier:local is provisioned: $(cat "$tmp/out")"
+rm -f "$stub_dir"/.label-reads-*
+# shellcheck disable=SC2086
+issue_fixture 60 $classified needs-triage
+
 echo "==> label: a pin added during the label edit has its Tier restored (exit 4)"
 # Read 1 is the first read, read 2 the snapshot, and the label edit is the
 # first mutation, so read 3 is the post-edit check: the pin lands between the

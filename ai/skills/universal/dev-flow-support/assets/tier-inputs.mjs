@@ -105,13 +105,25 @@
 // never be read by the reader as a flag of its own.
 
 import { readFileSync, realpathSync } from "node:fs";
-import { policyCatalog, readBranchPolicy, RISK_INPUT_VALUES } from "./devflow-policy.mjs";
+import {
+  BOTTOM_TIER_SPELLINGS,
+  BUILTIN_TIER_ORDER,
+  canonicalTier,
+  isAcceptedTierOrder,
+  policyCatalog,
+  readBranchPolicy,
+  RISK_INPUT_VALUES,
+} from "./devflow-policy.mjs";
 import { fileURLToPath } from "node:url";
 
 // The same ladders devflow-policy.mjs requires a v2 policy to declare
-// exactly (its CANONICAL_RIGOR_ORDER and BUILTIN_TIER_ORDER).
+// exactly (its CANONICAL_RIGOR_ORDER and BUILTIN_TIER_ORDER). The tier ladder
+// and its bottom-rung alias are the reader's own definitions, imported, so
+// the two cannot disagree (harmon-devkit#2518): a policy's declared
+// tier_order names the bottom rung, and the other spelling is an alias for it.
 export const RIGOR_ORDER = Object.freeze(["cursory", "light", "standard", "thorough", "deep", "forensic"]);
-export const TIER_ORDER = Object.freeze(["local", "economy", "standard", "frontier", "apex"]);
+export const TIER_ORDER = BUILTIN_TIER_ORDER;
+export const TIER_SPELLINGS = BOTTOM_TIER_SPELLINGS;
 export const ROLES = Object.freeze(["orchestrator", "implementer", "challenger", "reviewer", "integrator"]);
 // A label value is a slug. Anything else is reported and dropped rather than
 // handed to a CLI.
@@ -289,6 +301,17 @@ export function tierInputs(input = {}) {
   const rigorNamed = (v) => RIGOR_ORDER.includes(v) && (policy === null || policy.rigors.includes(v));
   const strategyNamed = (v) => policy === null || policy.strategies.includes(v);
   const rigorOrder = policy?.rigor_order ?? RIGOR_ORDER;
+  // The governing ladder: the policy's own declared tier_order (either
+  // accepted spelling of the bottom rung), else the canonical one. Every tier
+  // label value is read in its spelling, so `tier:local` and `tier:micro` are
+  // one rung, never two conflicting ones.
+  const tierLadder = isAcceptedTierOrder(policy?.tier_order) ? policy.tier_order : TIER_ORDER;
+  const aliasesSeen = new Set();
+  const inLadderSpelling = (value) => {
+    const spelled = canonicalTier(value, tierLadder);
+    if (spelled !== value) aliasesSeen.add(value);
+    return spelled;
+  };
 
   const rigorLabels = [];
   const strategyLabels = [];
@@ -474,15 +497,16 @@ export function tierInputs(input = {}) {
     // gates what may be forwarded (the R2-1 property). Selection stays
     // strongest-on-tier_order among valid ladder values, the reader's own
     // rule for role labels.
-    const raw = uniq(roleLabels.get(role) ?? []);
+    const rawLabels = uniq(roleLabels.get(role) ?? []);
+    const raw = uniq(rawLabels.map(inLadderSpelling));
     const values = raw.map((v) => slugOrWarn(v, `tier:${role}`)).filter((v) => v !== null);
     if (raw.length > 1) {
-      const onLadderRaw = values.filter((v) => TIER_ORDER.includes(v));
-      const pick = onLadderRaw.length > 0 ? strongest(onLadderRaw, TIER_ORDER) : null;
+      const onLadderRaw = values.filter((v) => tierLadder.includes(v));
+      const pick = onLadderRaw.length > 0 ? strongest(onLadderRaw, tierLadder) : null;
       warnings.push(
         warning(
           "tier-role-label-conflict",
-          `tier labels ${raw.map((v) => `tier:${role}:${v}`).join(", ")} conflict; ${pick === null ? "none is on tier_order, so the reader rejects the one passed by name" : `${pick} is the one passed (strongest on tier_order; a stronger rung can still override it)`}`,
+          `tier labels ${rawLabels.map((v) => `tier:${role}:${v}`).join(", ")} conflict; ${pick === null ? "none is on tier_order, so the reader rejects the one passed by name" : `${pick} is the one passed (strongest on tier_order; a stronger rung can still override it)`}`,
         ),
       );
     }
@@ -490,8 +514,8 @@ export function tierInputs(input = {}) {
     // Off-ladder values (a leftover `adaptive`, a typo) are passed through
     // only when nothing on the ladder competes, so the READER names them in
     // its own warning; a conflict resolves among ladder values alone.
-    const onLadder = values.filter((v) => TIER_ORDER.includes(v));
-    const chosen = onLadder.length > 0 ? strongest(onLadder, TIER_ORDER) : values[0];
+    const onLadder = values.filter((v) => tierLadder.includes(v));
+    const chosen = onLadder.length > 0 ? strongest(onLadder, tierLadder) : values[0];
     roleEntries.push(`${role}=${chosen}`);
   }
   if (roleEntries.length > 0) {
@@ -628,8 +652,10 @@ export function tierInputs(input = {}) {
   // Filtering first let a malformed second label (`tier:APEX` beside
   // `tier:apex`) vanish and an ambiguous pin be honored (review round 2,
   // R2-1). A malformed value is never forwarded.
-  const rawStored = uniq(storedTierLabels);
-  const named = rawStored.map((v) => `tier:${v}`).join(", ");
+  // The two spellings of the bottom rung are one stored Tier (TIER_ORDER).
+  const rawStoredLabels = uniq(storedTierLabels);
+  const rawStored = uniq(rawStoredLabels.map(inLadderSpelling));
+  const named = rawStoredLabels.map((v) => `tier:${v}`).join(", ");
   if (pinned) {
     if (rawStored.length === 1) {
       const value = slugOrWarn(rawStored[0], "tier");
@@ -667,6 +693,16 @@ export function tierInputs(input = {}) {
       warning(
         "stored-tier-ambiguous",
         `the issue carries more than one Tier label (${named}); none is passed as the stored Tier (only a cache; where Risk and Complexity exist, the Tier is derived from them)`,
+      ),
+    );
+  }
+
+  if (aliasesSeen.size > 0) {
+    const bottom = tierLadder[0];
+    warnings.push(
+      warning(
+        "tier-alias",
+        `${[...aliasesSeen].map((v) => `"${v}"`).join(", ")} in a tier label is read as "${bottom}", the bottom rung's spelling in the governing tier_order (the bottom rung was renamed from "${TIER_SPELLINGS[1]}" to "${TIER_SPELLINGS[0]}", and "${TIER_SPELLINGS[1]}" is a deprecated alias); both spellings are one rung`,
       ),
     );
   }
@@ -752,7 +788,7 @@ export function disclosureLines(translation, resolved) {
   for (const [role, value] of Object.entries(translation.inputs?.tier_labels ?? {})) {
     const entry = resolved.roles[role];
     if (!entry) continue;
-    if (!TIER_ORDER.includes(value)) {
+    if (!TIER_ORDER.includes(value) && !TIER_SPELLINGS.includes(value)) {
       const reason = (resolved.warnings ?? []).find((w) => w.subject === `tier:${role}` && (w.code === "tier-retired" || w.code === "tier-unknown"));
       if (reason) consumed.add(reason);
       lines.push(

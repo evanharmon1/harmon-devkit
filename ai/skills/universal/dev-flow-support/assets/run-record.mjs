@@ -145,7 +145,7 @@ import {
 import { hostname, tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { validateResolvedPolicy } from './devflow-policy.mjs'
+import { canonicalTier, validateResolvedPolicy } from './devflow-policy.mjs'
 import { RECOVERY_PREFIX, loadRunDir, recoveredRemediations, validatedIntegrationPasses } from './dev-flow-exit.mjs'
 import { classifyIntegrationFinders } from './lib/integration-finder-requirements.mjs'
 import { authenticateCheckerCycle, authenticateIntegratorReceipt, authenticatePreCycleRemediation, integratorReceiptObservationErrors } from './lib/integrator-receipt-auth.mjs'
@@ -2986,10 +2986,12 @@ function admitPass(record, envelope, runDir) {
   const role = stage === 'challenge' ? 'challenger' : 'reviewer'
   if (envelope.role !== role) refuse(`stage ${stage} is filled only by a ${role} envelope, not ${envelope.role}`)
   const resolution = readJson(join(runDir, 'policy.json'), 'run policy projection')
+  // A producer may report the bottom rung in either spelling (`micro`, or its
+  // deprecated alias `local`); rank it in the spelling the run's ladder declares.
   const order = Array.isArray(resolution?.tier_order) ? resolution.tier_order : null
   const resolvedTier = resolution?.roles?.[role]?.tier
   if (order !== null && typeof resolvedTier === 'string' && order.includes(resolvedTier) &&
-      !(order.indexOf(envelope.producer?.tier) >= order.indexOf(resolvedTier))) {
+      !(order.indexOf(canonicalTier(envelope.producer?.tier, order)) >= order.indexOf(resolvedTier))) {
     refuse(`its producer tier ${JSON.stringify(envelope.producer?.tier)} is below the run's resolved ${role} tier ${resolvedTier}`)
   }
   const active = record.stage_transitions.at(-1)
@@ -3075,7 +3077,7 @@ function admitIntegratorPass(record, envelope, runDir, args, { adoptOrphan = fal
   }
   const order = Array.isArray(resolution?.tier_order) ? resolution.tier_order : null
   const resolvedTier = resolution?.roles?.integrator?.tier
-  if (!(order.indexOf(envelope.producer?.tier) >= order.indexOf(resolvedTier))) {
+  if (!(order.indexOf(canonicalTier(envelope.producer?.tier, order)) >= order.indexOf(resolvedTier))) {
     refuse(`its producer tier ${JSON.stringify(envelope.producer?.tier)} is below the run's resolved integrator tier ${resolvedTier}`)
   }
   const active = record.stage_transitions.at(-1)

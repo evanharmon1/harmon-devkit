@@ -3,7 +3,7 @@ schema_version = 2
 default_rigor    = "standard"
 default_strategy = "plan"
 rigor_order = ["cursory", "light", "standard", "thorough", "deep", "forensic"]
-tier_order = ["local", "economy", "standard", "frontier", "apex"]
+tier_order = ["micro", "economy", "standard", "frontier", "apex"]
 [rigor.cursory]
 rounds            = "cursory"
 breadth           = "cursory"
@@ -212,8 +212,8 @@ delegation  = "optional"
 human_gates = ["after-discovery", "after-plan", "before-publication"]
 description = "Strategy: human owns central decisions; AI does bounded pieces"
 [tier.matrix]
-xs = { trivial = "local",    low = "local",    medium = "economy",  high = "standard", critical = "frontier" }
-s  = { trivial = "local",    low = "economy",  medium = "standard", high = "standard", critical = "frontier" }
+xs = { trivial = "micro",    low = "micro",    medium = "economy",  high = "standard", critical = "frontier" }
+s  = { trivial = "micro",    low = "economy",  medium = "standard", high = "standard", critical = "frontier" }
 m  = { trivial = "economy",  low = "standard", medium = "standard", high = "frontier", critical = "apex" }
 l  = { trivial = "standard", low = "standard", medium = "frontier", high = "frontier", critical = "apex" }
 xl = { trivial = "frontier", low = "frontier", medium = "frontier", high = "apex",     critical = "apex" }

@@ -275,6 +275,31 @@ Confirm the migration is done — no live label still matches `method:*`:
 assets/migrate-label-family.sh verify method --repo <owner>/<repo>
 ```
 
+**The bottom model tier renamed `local` → `micro`.** At the harmon-init
+release that introduces `micro` (its label registry provisions `tier:micro`
+and the `tier:<role>:micro` labels), rename the six live labels in place
+**before** the provisioning below runs, or it creates each `micro` label fresh
+and a later rename collides: `tier:local` and the five role-scoped
+`tier:orchestrator:local`, `tier:implementer:local`, `tier:challenger:local`,
+`tier:reviewer:local` and `tier:integrator:local`. A GitHub label rename keeps
+every issue and PR association, so it is one call per label that exists live:
+
+```bash
+gh label edit tier:local --name tier:micro --repo <owner>/<repo>
+gh label edit tier:<role>:local --name tier:<role>:micro --repo <owner>/<repo>  # once per role above
+```
+
+Use `gh label edit` here, not `migrate-label-family.sh rename`: that script's
+exclusivity check reads every `tier:*` label as a value of one family, so it
+refuses any issue that also carries `tier:pinned` or a `tier:<role>:*`
+override, and these renames move one value onto its own new name and create
+no conflict. If a `micro` label was already provisioned before the rename,
+`gh label edit` refuses the collision; stop and reconcile the two labels by
+hand rather than deleting either.
+
+Until then nothing breaks: `local` is a deprecated alias of `micro` that the
+policy reader, the tier-input helper and triage all read as the same rung.
+
 Historically, the same release (harmon-init#1047) expanded `rigor:*` from three levels
 (`light`/`standard`/`deep`) to six (`trivial`/`minimal`/`light`/`standard`/
 `thorough`/`deep`) — a new value set on the *same* prefix, not a rename, so

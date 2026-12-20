@@ -995,6 +995,194 @@ process.exit(r.run.rigor.value==="forensic"&&r.run.risk.effective.value==="criti
     fi
 fi
 
+echo "==> the bottom rung's two spellings, micro and its deprecated alias local (harmon-devkit#2518)"
+# One definition: tier-inputs.mjs must take the ladder and the alias from the
+# reader. A literal ladder or bottom-rung spelling in its source is the
+# second definition that could drift, so it fails here.
+if grep -nE '"(micro|local)"' "$helper" >"$scratch/ladder-literals.txt"; then
+    fail "tier-inputs.mjs spells a tier itself instead of importing the reader's ladder: $(head -3 "$scratch/ladder-literals.txt")"
+else
+    ok
+fi
+if need_fixtures 1; then
+    alias_rc=0
+    ALIAS_SCRATCH="$scratch" node --input-type=module - "$reader" "$helper" "$base_policy" "$fixture_dir/agent-registry.json" \
+        "$fixture_dir/task-targets.json" >"$scratch/alias.log" 2>&1 <<'JS' || alias_rc=$?
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { pathToFileURL } from "node:url";
+const [readerPath, helperPath, basePath, registryPath, targetsPath] = process.argv.slice(2);
+const reader = await import(pathToFileURL(readerPath));
+const helper = await import(pathToFileURL(helperPath));
+const { parseToml } = await import(pathToFileURL(readerPath.replace(/devflow-policy\.mjs$/, "lib/toml-lite.mjs")));
+const registry = JSON.parse(readFileSync(registryPath, "utf8"));
+const results = [];
+const check = (name, fn) => {
+  try { fn(); results.push(`ok ${name}`); } catch (err) { results.push(`FAIL ${name}: ${err.message.split("\n")[0]}`); }
+};
+const LADDER = ["micro", "economy", "standard", "frontier", "apex"];
+const LEGACY = ["local", "economy", "standard", "frontier", "apex"];
+const baseText = readFileSync(basePath, "utf8");
+const legacy = parseToml(baseText);
+// The same policy declaring the canonical ladder: every tier value spelled micro.
+const micro = parseToml(baseText.replace(/"local"/g, '"micro"'));
+const other = (doc) => (doc.tier_order[0] === "micro" ? "local" : "micro");
+const aliasWarnings = (r) => (r.warnings ?? []).filter((w) => w.code === "tier-alias");
+
+check("the reader and tier-inputs share one ladder and alias", () => {
+  assert.deepEqual([...reader.BUILTIN_TIER_ORDER], LADDER);
+  assert.deepEqual([...reader.LEGACY_TIER_ORDER], LEGACY);
+  assert.deepEqual([...helper.TIER_ORDER], [...reader.BUILTIN_TIER_ORDER]);
+  assert.deepEqual([...helper.TIER_SPELLINGS], [...reader.BOTTOM_TIER_SPELLINGS]);
+  assert.deepEqual([...reader.BOTTOM_TIER_SPELLINGS].sort(), ["local", "micro"]);
+});
+check("a micro policy resolves with no tier-name warning", () => {
+  const r = reader.resolvePolicy(structuredClone(micro));
+  assert.deepEqual(r.tier_order, LADDER);
+  assert.equal(r.tier_matrix.xs.trivial, "micro");
+  assert.deepEqual(aliasWarnings(r), []);
+  const spelled = structuredClone(registry);
+  for (const f of spelled.families) for (const m of f.models ?? []) if (m.tier === "local") m.tier = "micro";
+  assert.deepEqual(reader.registryTierAliasWarnings(r, spelled), []);
+});
+check("a local policy resolves on its own ladder with no tier-name warning", () => {
+  const r = reader.resolvePolicy(structuredClone(legacy));
+  assert.deepEqual(r.tier_order, LEGACY);
+  assert.equal(r.tier_matrix.xs.trivial, "local");
+  assert.deepEqual(aliasWarnings(r), []);
+  assert.deepEqual(reader.registryTierAliasWarnings(r, registry), []);
+});
+for (const [name, order] of [
+  ["both spellings", ["micro", "local", "economy", "standard", "frontier", "apex"]],
+  ["both spellings in five rungs", ["micro", "local", "standard", "frontier", "apex"]],
+  ["local above the bottom", ["economy", "local", "standard", "frontier", "apex"]],
+  ["micro above the bottom", ["economy", "standard", "micro", "frontier", "apex"]],
+  ["micro on top", ["local", "economy", "standard", "frontier", "micro"]],
+]) {
+  check(`a tier_order with ${name} is refused naming the canonical ladder`, () => {
+    const doc = structuredClone(micro);
+    doc.tier_order = order;
+    assert.throws(() => reader.resolvePolicy(doc), (err) => err instanceof reader.PolicyError &&
+      err.message.includes("[micro, economy, standard, frontier, apex]"));
+  });
+}
+check("a schema v3 [orchestration].tier in the other spelling resolves as the declared rung", () => {
+  const v3 = parseToml(readFileSync(basePath.replace(/policy\.toml$/, "v3/base.toml"), "utf8"));
+  v3.orchestration.tier = v3.tier_order[0] === "micro" ? "local" : "micro";
+  const r = reader.resolveV3(v3);
+  assert.equal(r.orchestration.tier.value, v3.tier_order[0]);
+  assert.ok(r.warnings.some((w) => w.code === "tier-alias" && w.subject === "[orchestration].tier"));
+});
+for (const [label, doc] of [["micro", micro], ["local", legacy]]) {
+  const bottom = doc.tier_order[0];
+  const alias = other(doc);
+  const named = (warnings, where) => assert.ok(
+    warnings.some((w) => w.code === "tier-alias" && w.message.includes(`"${alias}"`) && w.message.includes(`"${bottom}"`) &&
+      w.message.includes("renamed from \"local\" to \"micro\"")),
+    `no tier-alias warning naming the rename for ${where}: ${JSON.stringify(warnings)}`);
+  check(`${label} policy: a configured role tier spelled ${alias} resolves as ${bottom}`, () => {
+    const d = structuredClone(doc);
+    d.rigor.standard.integrator_tier = alias;
+    const r = reader.resolvePolicy(d);
+    assert.equal(r.roles.integrator.tier, bottom);
+    named(r.warnings, "the role tier");
+  });
+  check(`${label} policy: a [tier.matrix] cell spelled ${alias} resolves as ${bottom}`, () => {
+    const d = structuredClone(doc);
+    d.tier.matrix.m.trivial = alias;
+    const r = reader.resolvePolicy(d, { issueTier: { risk: "trivial", complexity: "m" } });
+    assert.equal(r.tier_matrix.m.trivial, bottom);
+    assert.equal(r.roles.implementer.tier, bottom);
+    named(r.warnings, "the matrix cell");
+  });
+  check(`${label} policy: a registry model tier spelled ${alias} serves ${bottom} and is named`, () => {
+    const reg = structuredClone(registry);
+    for (const f of reg.families) for (const m of f.models ?? []) if (m.tier === "local" || m.tier === "micro") m.tier = alias;
+    const r = reader.resolvePolicy(structuredClone(doc));
+    named(reader.registryTierAliasWarnings(r, reg), "the registry model");
+    const same = structuredClone(registry);
+    for (const f of same.families) for (const m of f.models ?? []) if (m.tier === "local" || m.tier === "micro") m.tier = bottom;
+    assert.deepEqual(reader.crossValidate(r, reg, null), reader.crossValidate(r, same, null));
+    assert.deepEqual(reader.registryTierAliasWarnings(r, same), []);
+  });
+  check(`${label} policy: a stored tier:${alias} label is the ${bottom} stored Tier`, () => {
+    const r = reader.resolvePolicy(structuredClone(doc), { issueTier: { risk: "trivial", complexity: "xs", tier: alias } });
+    assert.equal(r.issue_tier.stored_tier, bottom);
+    assert.equal(r.issue_tier.cache, "match");
+    named(r.warnings, "the stored Tier");
+  });
+  check(`${label} policy: a tier:integrator:${alias} label resolves as ${bottom}`, () => {
+    const r = reader.resolvePolicy(structuredClone(doc), { tierLabels: { integrator: alias } });
+    assert.equal(r.roles.integrator.tier, bottom);
+    assert.equal(r.roles.integrator.source, "label");
+    assert.ok(!r.warnings.some((w) => w.code === "tier-unknown"));
+    named(r.warnings, "the role label");
+  });
+  check(`${label} policy: an operator tier instruction spelled ${alias} resolves as ${bottom}`, () => {
+    const r = reader.resolvePolicy(structuredClone(doc), { tierOverrides: { implementer: alias } });
+    assert.equal(r.roles.implementer.tier, bottom);
+    assert.equal(r.roles.implementer.source, "operator");
+    named(r.warnings, "the operator instruction");
+  });
+  check(`${label} policy: a pinned tier:${alias} pins ${bottom}`, () => {
+    const r = reader.resolvePolicy(structuredClone(doc), { pinnedTier: { tier: alias, markerTrusted: true, valueTrusted: true } });
+    assert.equal(r.roles.implementer.tier, bottom);
+    assert.equal(r.roles.implementer.source, "pinned");
+    named(r.warnings, "the pin");
+  });
+  check(`${label} policy: the CLI accepts an operator instruction spelled ${alias}`, () => {
+    const policyFile = `${process.env.ALIAS_SCRATCH}/${label}-policy.toml`;
+    const text = label === "micro" ? baseText.replace(/"local"/g, '"micro"') : baseText;
+    execFileSync("sh", ["-c", 'printf "%s" "$1" >"$2"', "sh", text, policyFile]);
+    const out = JSON.parse(execFileSync("node", [readerPath, "resolve", "--policy", policyFile, "--registry", registryPath,
+      "--task-targets", targetsPath, "--json", `--tier-overrides=implementer=${alias}`], { encoding: "utf8" }));
+    assert.equal(out.roles.implementer.tier, bottom);
+    named(out.warnings, "the CLI operator instruction");
+  });
+  const summary = { rigors: ["standard"], strategies: ["plan"], tier_order: [...doc.tier_order] };
+  check(`${label} policy: tier:local and tier:micro are one stored Tier`, () => {
+    const t = helper.tierInputs({ labels: ["tier:local", "tier:micro"], policy: summary });
+    assert.deepEqual(t.args, [`--stored-tier=${bottom}`]);
+    assert.ok(!t.warnings.some((w) => w.code === "stored-tier-ambiguous"));
+    assert.ok(t.warnings.some((w) => w.code === "tier-alias"));
+  });
+  check(`${label} policy: a pin over tier:local and tier:micro is not ambiguous`, () => {
+    const t = helper.tierInputs({ labels: ["tier:pinned", "tier:local", "tier:micro"], pin_provenance: { marker_trusted: true, value_trusted: true }, policy: summary });
+    assert.ok(t.args.includes(`--pinned-tier=${bottom}`));
+    assert.ok(!t.warnings.some((w) => w.code === "pin-ambiguous"));
+  });
+  check(`${label} policy: tier:<role>:local and tier:<role>:micro do not conflict`, () => {
+    const labels = ["tier:integrator:local", "tier:integrator:micro"];
+    const t = helper.tierInputs({ labels, authorized_labels: labels, policy: summary });
+    assert.ok(t.args.includes(`--tier-labels=integrator=${bottom}`));
+    assert.ok(!t.warnings.some((w) => w.code === "tier-role-label-conflict"));
+  });
+  check(`${label} policy: a lone tier:${alias} is read in the policy's spelling`, () => {
+    const t = helper.tierInputs({ labels: [`tier:${alias}`], policy: summary });
+    assert.deepEqual(t.args, [`--stored-tier=${bottom}`]);
+    assert.ok(t.warnings.some((w) => w.code === "tier-alias"));
+  });
+  check(`${label} policy: a lone tier:${bottom} raises no alias warning`, () => {
+    const t = helper.tierInputs({ labels: [`tier:${bottom}`], policy: summary });
+    assert.deepEqual(t.args, [`--stored-tier=${bottom}`]);
+    assert.deepEqual(t.warnings, []);
+  });
+  check(`${label} policy: policySummary reports the declared ladder`, () => {
+    assert.deepEqual(reader.policyCatalog(doc).tier_order, [...doc.tier_order]);
+  });
+}
+console.log(results.join("\n"));
+JS
+    # One counted case, so a vendored copy's single skip above keeps the
+    # source-tree and vendored totals equal (scripts/test-skills.sh).
+    if [ "$alias_rc" -eq 0 ] && grep -q '^ok ' "$scratch/alias.log" && ! grep -q '^FAIL ' "$scratch/alias.log"; then
+        ok
+    else
+        fail "the bottom-rung alias cases failed (exit $alias_rc): $(grep -v '^ok ' "$scratch/alias.log" | head -10)"
+    fi
+fi
+
 if [ "$skipped" -gt 0 ]; then
     echo "skipped: $skipped case(s) need source-tree fixtures (ai/schemas/fixtures/devflow-conformance), absent in this copy"
 fi

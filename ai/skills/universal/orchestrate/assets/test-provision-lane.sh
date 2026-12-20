@@ -278,7 +278,30 @@ for (const effort of [null, undefined, 0]) assert.equal(preflightCapability(regi
 assert.equal(preflightCapability(registry, { harness: 'claude-code-glm', role: 'implementer', effort: '' }, schemas), null)
 // A refusal reports the trusted policy's one-rung escalation option, with its source, and never applies it (#1994).
 {
-  const { escalationOption } = await import(join(assets, 'lib/preflight-capability.mjs'))
+  const { escalationOption, authorizedEscalationOption } = await import(join(assets, 'lib/preflight-capability.mjs'))
+  // The bottom rung has two spellings, `micro` and its deprecated alias `local`
+  // (harmon-devkit#2518): a registry spelling it the other way from the policy
+  // ladder still names the failed model's rung, and a prior failure's rung.
+  for (const [bottom, other] of [['micro', 'local'], ['local', 'micro']]) {
+    const aliasPolicy = {
+      tier_order: [bottom, 'economy', 'standard', 'frontier', 'apex'],
+      rigor: { level: 'standard', tier_escalation: true },
+      roles: { integrator: { tier: bottom, families: ['fam'], harnesses: ['h'] } },
+    }
+    const aliasRegistry = (tier) => ({
+      harnesses: [{ slug: 'h' }],
+      families: [{ slug: 'fam', models: [{ slug: 'small', tier }, { slug: 'mid', tier: 'economy' }] }],
+    })
+    const tuple = { harness: 'h', model: 'small', effort: 'low', role: 'integrator', stage: 'integration' }
+    const expected = { role: 'integrator', rigor: 'standard', tier_escalation: true, from: bottom, to: 'economy' }
+    for (const spelled of [bottom, other]) {
+      assert.deepEqual(authorizedEscalationOption(aliasPolicy, aliasRegistry(spelled), { ...tuple, monitor: null }), expected,
+        `${bottom} ladder: a registry model spelled ${spelled} sits on the bottom rung`)
+      const priorAtBottom = { agent_run_budget: { reservations: [{ outcome: 'no-required-artifact', tuple }] } }
+      assert.deepEqual(authorizedEscalationOption(aliasPolicy, aliasRegistry(spelled), { ...tuple, monitor: priorAtBottom }), expected,
+        `${bottom} ladder: a prior bottom-rung failure spelled ${spelled} is below the offered rung, not unknown`)
+    }
+  }
   const { escalationReport } = await import(join(assets, 'dispatch-preflight.mjs'))
   const toolRoot = resolve(assets, '../../../../..')
   const ref = 'refs/remotes/origin/main'

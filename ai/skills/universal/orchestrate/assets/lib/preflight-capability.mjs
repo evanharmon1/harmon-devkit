@@ -1,5 +1,6 @@
 import { existsSync } from 'node:fs'
 import { basename, join } from 'node:path'
+import { canonicalTier } from '../../../dev-flow-support/assets/devflow-policy.mjs'
 
 export const RUN_STAGES = new Set([
   'kickoff', 'claim', 'explore', 'plan', 'implement', 'verify', 'challenge', 'review', 'security', 'integration',
@@ -160,7 +161,9 @@ export function authorizedEscalationOption(policy, registry, { harness, model, e
   const roleConfig = policy.roles[role]
   if (Array.isArray(roleConfig.harnesses) && roleConfig.harnesses.length > 0 && !roleConfig.harnesses.includes(harness)) return null
   const resolved = resolveModelForEscalation(registry, harness, model, effort)
-  if (!resolved || resolved.tier !== option.from) return null
+  // The registry may spell the bottom rung either way (`micro`, or its
+  // deprecated alias `local`); compare in the policy ladder's spelling.
+  if (!resolved || canonicalTier(resolved.tier, policy.tier_order) !== option.from) return null
   if (!Array.isArray(roleConfig.families) || !roleConfig.families.includes(resolved.familySlug)) return null
   if (!familySupportsTier(resolved.familyEntry, option.to)) return null
   const ladder = policy.tier_order
@@ -175,7 +178,7 @@ export function authorizedEscalationOption(policy, registry, { harness, model, e
     ) {
       const prior = resolveModelForEscalation(registry, harness, entry.tuple.model, entry.tuple.effort)
       if (!prior) return null
-      const priorIndex = ladder.indexOf(prior.tier)
+      const priorIndex = ladder.indexOf(canonicalTier(prior.tier, ladder))
       if (priorIndex < 0 || priorIndex >= toIndex) return null
     }
   }

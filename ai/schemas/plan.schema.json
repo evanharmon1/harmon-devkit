@@ -331,15 +331,16 @@
         "strategy": { "type": "string", "minLength": 1 },
         "strategy_source": { "type": "string", "minLength": 1 },
         "role_tiers": {
+          "description": "One tier_order rung per role. 'local' is the deprecated alias of 'micro' (harmon-devkit#2518), accepted so a record written at an older pin still validates.",
           "type": "object",
           "additionalProperties": false,
           "required": ["orchestrator", "implementer", "challenger", "reviewer", "integrator"],
           "properties": {
-            "orchestrator": { "enum": ["local", "economy", "standard", "frontier", "apex"] },
-            "implementer": { "enum": ["local", "economy", "standard", "frontier", "apex"] },
-            "challenger": { "enum": ["local", "economy", "standard", "frontier", "apex"] },
-            "reviewer": { "enum": ["local", "economy", "standard", "frontier", "apex"] },
-            "integrator": { "enum": ["local", "economy", "standard", "frontier", "apex"] }
+            "orchestrator": { "enum": ["micro", "economy", "standard", "frontier", "apex", "local"] },
+            "implementer": { "enum": ["micro", "economy", "standard", "frontier", "apex", "local"] },
+            "challenger": { "enum": ["micro", "economy", "standard", "frontier", "apex", "local"] },
+            "reviewer": { "enum": ["micro", "economy", "standard", "frontier", "apex", "local"] },
+            "integrator": { "enum": ["micro", "economy", "standard", "frontier", "apex", "local"] }
           }
         },
         "operator_pins": { "type": "array", "items": { "type": "string", "minLength": 1 } }

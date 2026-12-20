@@ -939,10 +939,12 @@ review_envelope_prepare() {
         echo "--slot must be a finder slug" >&2
         exit 2
     }
+    # `local` is the deprecated alias of `micro` (harmon-devkit#2518); the
+    # result schemas accept both during the transition.
     case "$envelope_tier" in
-    local | economy | standard | frontier | apex) ;;
+    micro | local | economy | standard | frontier | apex) ;;
     *)
-        echo "--tier must be one of local, economy, standard, frontier, apex (got: $envelope_tier)" >&2
+        echo "--tier must be one of micro, economy, standard, frontier, apex (or local, the deprecated alias of micro) (got: $envelope_tier)" >&2
         exit 2
         ;;
     esac
