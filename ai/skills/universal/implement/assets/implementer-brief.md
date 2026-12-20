@@ -378,6 +378,14 @@ Three rules ride along with the numbers:
   verbatim; an absent exit line is not a pass.
 - **Never report a gate green from anything but its own exit status.** Not from
   a clean-looking tail, not from a prior run, not from a different tree.
+- **Respect any resolved full-gate budget and concurrency ceiling.** When the
+  policy or dispatch brief caps full gate runs per issue (`full_gate_runs`),
+  run the full gate within that budget and use the named post-budget lighter
+  gate (`round_docs` + targeted tests for touched files + `secret_scan`) for
+  later fix rounds once the full gate has passed (pull-request CI remains
+  authoritative). A spent budget with a red full gate is always BLOCKED —
+  escalate, never report passing. Only full gate runs wait on a slate
+  concurrency ceiling; lighter gates run directly.
 
 ## Proposal-only units
 

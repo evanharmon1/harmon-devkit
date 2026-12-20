@@ -145,7 +145,14 @@ import {
 import { hostname, tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { canonicalTier, validateResolvedPolicy } from './devflow-policy.mjs'
+import {
+  FULL_GATE_RUNS_MAX,
+  FULL_GATE_RUNS_MIN,
+  MAX_CONCURRENT_FULL_GATES_MAX,
+  MAX_CONCURRENT_FULL_GATES_MIN,
+  canonicalTier,
+  validateResolvedPolicy,
+} from './devflow-policy.mjs'
 import { RECOVERY_PREFIX, loadRunDir, recoveredRemediations, validatedIntegrationPasses } from './dev-flow-exit.mjs'
 import { classifyIntegrationFinders } from './lib/integration-finder-requirements.mjs'
 import { authenticateCheckerCycle, authenticateIntegratorReceipt, authenticatePreCycleRemediation, integratorReceiptObservationErrors } from './lib/integrator-receipt-auth.mjs'
@@ -2201,6 +2208,17 @@ export function lanePolicyProjection(plan, lane, policyFile) {
   projected.rigor_source = profile.rigor_source
   const expected = { ...profile, breadth: { ...profile.breadth,
     max_in_flight: profile.breadth.max_in_flight ?? profile.breadth.max_parallel_agents } }
+  if (Object.hasOwn(expected.caps, 'full_gate_runs') && !Object.hasOwn(projected.caps, 'full_gate_runs')) {
+    projected.caps = { ...projected.caps, full_gate_runs: policy.rounds.full_gate_runs ?? null }
+  }
+  if (expected.gates !== undefined && projected.gates === undefined && policy.gates) {
+    projected.gates = {
+      round_code: policy.gates.round_code,
+      round_docs: policy.gates.round_docs,
+      secret_scan: policy.gates.secret_scan,
+      max_concurrent_full_gates: policy.gates.max_concurrent_full_gates ?? null,
+    }
+  }
   if (canonicalJson(projected) !== canonicalJson(expected)) {
     throw new Refusal('--policy does not match the lane profile in the last validated plan revision')
   }
@@ -2382,18 +2400,38 @@ export function planPolicy(policy, { strategySource = policy?.strategy?.chosen_b
     if (typeof tier !== 'string') fail(`no roles.${role}.tier`)
     role_tiers[role] = tier
   }
+  const caps = Object.fromEntries(['challenge', 'review', 'integration', 'remediation', 'min_rounds', 'wall_clock_min'].map((k) => [k, rounds[k]]))
+  if (rounds.full_gate_runs !== undefined && rounds.full_gate_runs !== null) {
+    caps.full_gate_runs = rounds.full_gate_runs
+  }
+  const hasGateCeiling =
+    (rounds.full_gate_runs !== undefined && rounds.full_gate_runs !== null) ||
+    (policy?.gates?.max_concurrent_full_gates !== undefined && policy?.gates?.max_concurrent_full_gates !== null)
+  const gates = hasGateCeiling && policy?.gates
+    ? {
+        round_code: policy.gates.round_code,
+        round_docs: policy.gates.round_docs,
+        secret_scan: policy.gates.secret_scan,
+        max_concurrent_full_gates: policy.gates.max_concurrent_full_gates ?? null,
+      }
+    : undefined
+  const gateOverridePins = (Array.isArray(policy?.disclosures) ? policy.disclosures : [])
+    .filter((entry) => entry?.code === 'gate-budget-override')
+    .map((entry) => `gate ${entry.setting}=${entry.value} (baseline ${entry.baseline}; source ${entry.source})`)
+  const mergedPins = [...new Set([...operatorPins, ...gateOverridePins])]
   return {
     rigor: policy.rigor.level,
     // The projection names its own source for an operator or label choice;
     // `chosen_by: null` is the reader's statement that the default applied.
     rigor_source: policy.rigor.source ?? policy.rigor.chosen_by ?? 'default_rigor',
-    caps: Object.fromEntries(['challenge', 'review', 'integration', 'remediation', 'min_rounds', 'wall_clock_min'].map((k) => [k, rounds[k]])),
+    caps,
+    ...(gates !== undefined ? { gates } : {}),
     breadth: { max_agent_runs: breadth.max_agent_runs, max_parallel_agents: breadth.max_parallel_agents,
       max_in_flight: breadth.max_in_flight ?? breadth.max_parallel_agents },
     strategy: policy.strategy.name,
     strategy_source: strategySource,
     role_tiers,
-    operator_pins: operatorPins,
+    operator_pins: mergedPins,
   }
 }
 
@@ -4103,6 +4141,417 @@ export function parseScopeFlags(args) {
   return args
 }
 
+const DEFAULT_GATE_HOLD_BOUND_MIN = 60
+
+function gateSlotsPath(root, slate) {
+  return join(root, 'slates', requireId('slate', slate), 'gate-slots.json')
+}
+
+function emptyGateSlots(slate) {
+  return {
+    schema: 1,
+    slate_id: slate,
+    active_full_gates: [],
+    holds: [],
+    hold_history: [],
+    runs: {},
+    ledger: [],
+  }
+}
+
+function readGateSlots(file, slate) {
+  if (!existsSync(file)) return emptyGateSlots(slate)
+  const parsed = readJson(file, 'gate-slots.json')
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || parsed.schema !== 1 || parsed.slate_id !== slate) {
+    throw new Refusal(`gate-slots.json for slate ${slate} is malformed`)
+  }
+  return {
+    schema: 1,
+    slate_id: slate,
+    active_full_gates: Array.isArray(parsed.active_full_gates) ? parsed.active_full_gates : [],
+    holds: Array.isArray(parsed.holds) ? parsed.holds : [],
+    hold_history: Array.isArray(parsed.hold_history) ? parsed.hold_history : [],
+    runs: parsed.runs && typeof parsed.runs === 'object' && !Array.isArray(parsed.runs) ? parsed.runs : {},
+    ledger: Array.isArray(parsed.ledger) ? parsed.ledger : [],
+  }
+}
+
+function writeGateSlots(file, state) {
+  mkdirSync(dirname(file), { recursive: true })
+  const candidate = `${file}.candidate.${process.pid}.${randomBytes(4).toString('hex')}`
+  writeFileSync(candidate, `${JSON.stringify(state, null, 2)}\n`, { flag: 'wx' })
+  renameSync(candidate, file)
+}
+
+function resolveLaneGateProfile(plan, runId) {
+  const retained = (plan.retained_lanes ?? []).find((entry) => entry.lane.run_id === runId)
+  if (retained) return { lane: retained.lane, policy: retained.policy ?? plan.policy }
+  const lane = (plan.lanes ?? []).find((entry) => entry.run_id === runId)
+  if (!lane) throw new Refusal(`run ${runId} is not a planned lane in slate plan`)
+  const profile = (plan.lane_profiles ?? []).find((entry) => entry.lane === lane.lane)?.policy ?? plan.policy
+  return { lane, policy: profile }
+}
+
+function gateLedgerRow(runId, status, head, note) {
+  return `| verify | ${status} | ${runId} | \`${head}\` | ${note} |`
+}
+
+function gateCommand(sub, args) {
+  const { root } = stateRoot()
+  const slate = requireId('slate', args.slate)
+  const file = gateSlotsPath(root, slate)
+  if (sub === 'status') {
+    const state = readGateSlots(file, slate)
+    if (args['run-id'] !== undefined) {
+      const runId = requireId('run-id', args['run-id'])
+      return JSON.stringify({
+        slate_id: slate,
+        run_id: runId,
+        active_full_gates: state.active_full_gates,
+        hold: state.holds.find((entry) => entry.run_id === runId) ?? null,
+        run: state.runs[runId] ?? { full_gate_runs_used: 0, last_full_gate_status: null, blocked: false, runs: [] },
+        ledger: state.ledger.filter((entry) => entry.run_id === runId),
+      }, null, 2)
+    }
+    return JSON.stringify(state, null, 2)
+  }
+  if (sub !== 'request' && sub !== 'finish') {
+    throw new UsageError(`unknown gate subcommand ${JSON.stringify(sub)} (expected request, finish, or status)`)
+  }
+  const session = requireId('session', args.session)
+  const runId = requireId('run-id', args['run-id'])
+  const at = resolveAt(args.at)
+  const atMs = Date.parse(at)
+
+  return withMutex(file, () => {
+    acquireSlateLock({ root, slate, session, ownerToken: args['owner-token'] })
+    const plan = currentPlan(root, slate)
+    if (!plan) throw new Refusal(`slate ${slate} has no validated plan.json`)
+    const { policy } = resolveLaneGateProfile(plan, runId)
+    const fullGateLimit = plan.gate_overrides?.full_gate_runs ?? policy.caps?.full_gate_runs ?? plan.policy?.caps?.full_gate_runs ?? null
+    const maxConcurrent = plan.gate_overrides?.max_concurrent_full_gates ?? policy.gates?.max_concurrent_full_gates ?? plan.policy?.gates?.max_concurrent_full_gates ?? null
+    const roundCode = policy.gates?.round_code ?? 'verify'
+    const roundDocs = policy.gates?.round_docs ?? 'check'
+    const secretScan = policy.gates?.secret_scan ?? 'security:secrets'
+    const state = readGateSlots(file, slate)
+    const laneState = state.runs[runId] ?? {
+      full_gate_runs_used: 0,
+      last_full_gate_status: null,
+      blocked: false,
+      runs: [],
+    }
+    state.runs[runId] = laneState
+
+    if (sub === 'request') {
+      const gateKind = args['gate-kind'] ?? 'full'
+      if (gateKind !== 'full' && gateKind !== 'light') {
+        throw new UsageError('--gate-kind must be full or light')
+      }
+      const head = args.head
+      if (typeof head !== 'string' || !/^[0-9a-f]{40}$/.test(head)) {
+        throw new UsageError('--head must be a 40-hex commit SHA')
+      }
+      let boundMinutes = Math.min(DEFAULT_GATE_HOLD_BOUND_MIN, policy.caps?.wall_clock_min ?? DEFAULT_GATE_HOLD_BOUND_MIN)
+      if (args['max-hold-min'] !== undefined) {
+        const parsed = Number(args['max-hold-min'])
+        if (!Number.isInteger(parsed) || parsed < 1 || parsed > 1440) {
+          throw new UsageError('--max-hold-min must be an integer between 1 and 1440')
+        }
+        boundMinutes = parsed
+      }
+
+      if (gateKind === 'light') {
+        const budgetSpentRed =
+          fullGateLimit !== null &&
+          laneState.full_gate_runs_used >= fullGateLimit &&
+          laneState.last_full_gate_status !== null &&
+          laneState.last_full_gate_status !== 'green'
+        const note = `light gate (${roundDocs} + targeted tests + ${secretScan}) admitted directly without concurrency hold`
+        const stageLedgerEntry = gateLedgerRow(runId, 'admitted-light', head, note)
+        state.ledger.push({ at, run_id: runId, event: 'admitted-light', head, gate_kind: 'light', note, stage_ledger_entry: stageLedgerEntry })
+        writeGateSlots(file, state)
+        return JSON.stringify({
+          status: 'admitted',
+          verdict: 'admitted',
+          gate_kind: 'light',
+          gate_target: roundDocs,
+          secret_scan: secretScan,
+          held: false,
+          blocked: false,
+          full_gate_blocked: budgetSpentRed,
+          full_gate_status: laneState.last_full_gate_status,
+          run_id: runId,
+          head,
+          stage_ledger_entry: stageLedgerEntry,
+        }, null, 2)
+      }
+
+      if (state.active_full_gates.some((entry) => entry.run_id === runId)) {
+        throw new Refusal(`run ${runId} already holds an active full-gate slot`)
+      }
+
+      if (fullGateLimit !== null && laneState.full_gate_runs_used >= fullGateLimit) {
+        if (laneState.last_full_gate_status !== 'green') {
+          const gateStatus = laneState.last_full_gate_status ?? 'red'
+          laneState.blocked = true
+          const note = `blocked: full gate budget spent (${laneState.full_gate_runs_used}/${fullGateLimit}) with gate ${gateStatus}; escalates, never passes`
+          const stageLedgerEntry = gateLedgerRow(runId, 'blocked', head, note)
+          state.ledger.push({ at, run_id: runId, event: 'budget-exhausted-blocked', head, gate_status: gateStatus, note, stage_ledger_entry: stageLedgerEntry })
+          writeGateSlots(file, state)
+          process.exitCode = 1
+          return JSON.stringify({
+            status: 'blocked',
+            verdict: 'blocked',
+            blocked: true,
+            escalate: true,
+            gate_status: gateStatus,
+            reason: gateStatus === 'red' ? 'full-gate-budget-exhausted-red' : 'full-gate-budget-exhausted-indeterminate',
+            run_id: runId,
+            head,
+            full_gate_runs_used: laneState.full_gate_runs_used,
+            full_gate_runs_limit: fullGateLimit,
+            stage_ledger_entry: stageLedgerEntry,
+          }, null, 2)
+        }
+        const note = `full gate budget spent (${laneState.full_gate_runs_used}/${fullGateLimit}) after green full gate; use ${roundDocs} + targeted tests + ${secretScan} (PR CI authoritative)`
+        const stageLedgerEntry = gateLedgerRow(runId, 'budget-spent', head, note)
+        state.ledger.push({ at, run_id: runId, event: 'budget-spent-use-light', head, note, stage_ledger_entry: stageLedgerEntry })
+        writeGateSlots(file, state)
+        process.exitCode = 3
+        return JSON.stringify({
+          status: 'budget-spent',
+          verdict: 'use-light-gate',
+          blocked: false,
+          run_id: runId,
+          head,
+          full_gate_runs_used: laneState.full_gate_runs_used,
+          full_gate_runs_limit: fullGateLimit,
+          next_gate: roundDocs,
+          secret_scan: secretScan,
+          ci_authoritative: true,
+          stage_ledger_entry: stageLedgerEntry,
+        }, null, 2)
+      }
+
+      if (maxConcurrent !== null && state.active_full_gates.length >= maxConcurrent) {
+        const existingHold = state.holds.find((entry) => entry.run_id === runId && entry.head === head)
+        const startedAt = existingHold ? existingHold.started_at : at
+        const elapsedMinutes = Math.max(0, Math.round(((atMs - Date.parse(startedAt)) / 60000) * 100) / 100)
+        const activeHolders = state.active_full_gates.map((entry) => entry.run_id)
+        if (elapsedMinutes >= boundMinutes) {
+          state.holds = state.holds.filter((entry) => entry.run_id !== runId)
+          state.hold_history.push({
+            run_id: runId,
+            head,
+            started_at: startedAt,
+            ended_at: at,
+            elapsed_minutes: elapsedMinutes,
+            bound_minutes: boundMinutes,
+            timed_out: true,
+            admitted: false,
+            active_holders: activeHolders,
+          })
+          const note = `blocked: full gate concurrency hold exceeded bound (${elapsedMinutes}m >= ${boundMinutes}m; ${state.active_full_gates.length}/${maxConcurrent} active: ${activeHolders.join(', ')})`
+          const stageLedgerEntry = gateLedgerRow(runId, 'blocked', head, note)
+          state.ledger.push({ at, run_id: runId, event: 'hold-timeout', head, elapsed_minutes: elapsedMinutes, bound_minutes: boundMinutes, active_holders: activeHolders, note, stage_ledger_entry: stageLedgerEntry })
+          writeGateSlots(file, state)
+          process.exitCode = 1
+          return JSON.stringify({
+            status: 'blocked',
+            verdict: 'blocked',
+            blocked: true,
+            escalate: true,
+            bounded: true,
+            timed_out: true,
+            reason: 'gate-concurrency-hold-bound-exceeded',
+            run_id: runId,
+            head,
+            started_at: startedAt,
+            at,
+            elapsed_minutes: elapsedMinutes,
+            bound_minutes: boundMinutes,
+            ceiling: maxConcurrent,
+            active_holders: activeHolders,
+            stage_ledger_entry: stageLedgerEntry,
+          }, null, 2)
+        }
+        const remainingMinutes = Math.max(0, Math.round((boundMinutes - elapsedMinutes) * 100) / 100)
+        const holdRecord = {
+          run_id: runId,
+          head,
+          started_at: startedAt,
+          last_checked_at: at,
+          elapsed_minutes: elapsedMinutes,
+          bound_minutes: boundMinutes,
+          remaining_minutes: remainingMinutes,
+          ceiling: maxConcurrent,
+          active_holders: activeHolders,
+        }
+        state.holds = [...state.holds.filter((entry) => entry.run_id !== runId), holdRecord]
+        const note = `held: ${state.active_full_gates.length}/${maxConcurrent} concurrent full gates active (${activeHolders.join(', ')}); wait ${elapsedMinutes}m / bound ${boundMinutes}m`
+        const stageLedgerEntry = gateLedgerRow(runId, 'held', head, note)
+        state.ledger.push({ at, run_id: runId, event: 'held', head, elapsed_minutes: elapsedMinutes, bound_minutes: boundMinutes, active_holders: activeHolders, note, stage_ledger_entry: stageLedgerEntry })
+        writeGateSlots(file, state)
+        process.exitCode = 3
+        return JSON.stringify({
+          status: 'held',
+          verdict: 'held',
+          blocked: false,
+          bounded: true,
+          timed_out: false,
+          run_id: runId,
+          head,
+          started_at: startedAt,
+          at,
+          elapsed_minutes: elapsedMinutes,
+          bound_minutes: boundMinutes,
+          remaining_minutes: remainingMinutes,
+          ceiling: maxConcurrent,
+          active_holders: activeHolders,
+          stage_ledger_entry: stageLedgerEntry,
+        }, null, 2)
+      }
+
+      const priorHold = state.holds.find((entry) => entry.run_id === runId)
+      let waitedMinutes = 0
+      if (priorHold) {
+        waitedMinutes = Math.max(0, Math.round(((atMs - Date.parse(priorHold.started_at)) / 60000) * 100) / 100)
+        state.holds = state.holds.filter((entry) => entry.run_id !== runId)
+        state.hold_history.push({
+          run_id: runId,
+          head,
+          started_at: priorHold.started_at,
+          ended_at: at,
+          elapsed_minutes: waitedMinutes,
+          bound_minutes: priorHold.bound_minutes,
+          timed_out: false,
+          admitted: true,
+          active_holders: priorHold.active_holders,
+        })
+      }
+      state.active_full_gates.push({ run_id: runId, head, started_at: at, waited_minutes: waitedMinutes })
+      laneState.full_gate_runs_used += 1
+      laneState.blocked = false
+      laneState.runs.push({
+        attempt: laneState.full_gate_runs_used,
+        gate_target: roundCode,
+        head,
+        started_at: at,
+        ended_at: null,
+        waited_minutes: waitedMinutes,
+        duration_minutes: null,
+        status: 'running',
+        exit_code: null,
+      })
+      const budgetLabel = fullGateLimit === null ? `${laneState.full_gate_runs_used}/unbounded` : `${laneState.full_gate_runs_used}/${fullGateLimit}`
+      const concLabel = maxConcurrent === null ? `${state.active_full_gates.length}/unbounded` : `${state.active_full_gates.length}/${maxConcurrent}`
+      const note = `admitted full gate (${roundCode}) attempt ${budgetLabel}; active ${concLabel}${waitedMinutes > 0 ? `; waited ${waitedMinutes}m` : ''}`
+      const stageLedgerEntry = gateLedgerRow(runId, 'admitted', head, note)
+      state.ledger.push({ at, run_id: runId, event: 'admitted', head, waited_minutes: waitedMinutes, note, stage_ledger_entry: stageLedgerEntry })
+      writeGateSlots(file, state)
+      return JSON.stringify({
+        status: 'admitted',
+        verdict: 'admitted',
+        gate_kind: 'full',
+        gate_target: roundCode,
+        blocked: false,
+        run_id: runId,
+        head,
+        full_gate_runs_used: laneState.full_gate_runs_used,
+        full_gate_runs_limit: fullGateLimit,
+        active_full_gates_count: state.active_full_gates.length,
+        max_concurrent_full_gates: maxConcurrent,
+        started_at: at,
+        waited_minutes: waitedMinutes,
+        stage_ledger_entry: stageLedgerEntry,
+      }, null, 2)
+    }
+
+    // sub === 'finish'
+    const status = args.status
+    if (!['green', 'red', 'indeterminate'].includes(status)) {
+      throw new UsageError('--status must be green, red, or indeterminate')
+    }
+    const exitCode = Number(args['exit-code'])
+    if (!Number.isInteger(exitCode) || exitCode < 0) {
+      throw new UsageError('--exit-code must be a non-negative integer')
+    }
+    if (status === 'green' && exitCode !== 0) {
+      throw new Refusal('a green full gate finish requires --exit-code 0')
+    }
+    if (status === 'red' && exitCode === 0) {
+      throw new Refusal('a red full gate finish cannot have --exit-code 0')
+    }
+    const activeIndex = state.active_full_gates.findIndex((entry) => entry.run_id === runId)
+    if (activeIndex === -1) {
+      throw new Refusal(`run ${runId} has no active full-gate slot to finish`)
+    }
+    const activeEntry = state.active_full_gates[activeIndex]
+    state.active_full_gates.splice(activeIndex, 1)
+    const durationMinutes = Math.max(0, Math.round(((atMs - Date.parse(activeEntry.started_at)) / 60000) * 100) / 100)
+    const runEntry = laneState.runs.at(-1)
+    if (runEntry && runEntry.status === 'running') {
+      runEntry.ended_at = at
+      runEntry.duration_minutes = durationMinutes
+      runEntry.status = status
+      runEntry.exit_code = exitCode
+      if (args.note) runEntry.note = args.note
+    }
+    laneState.last_full_gate_status = status
+    const budgetExhausted = fullGateLimit !== null && laneState.full_gate_runs_used >= fullGateLimit
+    const budgetRemaining = fullGateLimit === null ? null : Math.max(0, fullGateLimit - laneState.full_gate_runs_used)
+    let verdict
+    let blocked = false
+    let escalate = false
+    let reason = null
+    if (status === 'green') {
+      verdict = 'pass'
+    } else if (budgetExhausted) {
+      verdict = 'blocked'
+      blocked = true
+      escalate = true
+      reason = status === 'red' ? 'full-gate-budget-exhausted-red' : 'full-gate-budget-exhausted-indeterminate'
+    } else {
+      verdict = status === 'red' ? 'failed' : 'indeterminate'
+    }
+    laneState.blocked = blocked
+    const budgetLabel = fullGateLimit === null ? `${laneState.full_gate_runs_used}/unbounded` : `${laneState.full_gate_runs_used}/${fullGateLimit}`
+    const note = blocked
+      ? `blocked: full gate ${status} (exit ${exitCode}) and budget spent (${budgetLabel}); escalates, never passes${args.note ? ` — ${args.note}` : ''}`
+      : `full gate ${status} (exit ${exitCode}, ${durationMinutes}m; budget ${budgetLabel})${args.note ? ` — ${args.note}` : ''}`
+    const stageLedgerEntry = gateLedgerRow(runId, blocked ? 'blocked' : status, activeEntry.head, note)
+    state.ledger.push({
+      at,
+      run_id: runId,
+      event: blocked ? 'finish-blocked' : `finish-${status}`,
+      head: activeEntry.head,
+      status,
+      exit_code: exitCode,
+      duration_minutes: durationMinutes,
+      note,
+      stage_ledger_entry: stageLedgerEntry,
+    })
+    writeGateSlots(file, state)
+    return JSON.stringify({
+      status,
+      verdict,
+      blocked,
+      escalate,
+      ...(reason ? { reason } : {}),
+      run_id: runId,
+      head: activeEntry.head,
+      exit_code: exitCode,
+      full_gate_runs_used: laneState.full_gate_runs_used,
+      full_gate_runs_limit: fullGateLimit,
+      budget_remaining: budgetRemaining,
+      started_at: activeEntry.started_at,
+      ended_at: at,
+      duration_minutes: durationMinutes,
+      stage_ledger_entry: stageLedgerEntry,
+    }, null, 2)
+  })
+}
+
 function lockCommand(sub, args) {
   const { root } = stateRoot()
   const slate = requireId('slate', args.slate)
@@ -4157,6 +4606,12 @@ function main(argv) {
   if (command === 'lock') {
     const [sub, ...flags] = rest
     return lockCommand(sub, parseScopeFlags(parseFlags(flags)))
+  }
+  if (command === 'gate') {
+    const [sub, ...flags] = rest
+    return gateCommand(sub, parseFlags(flags, new Set([
+      'slate', 'session', 'owner-token', 'run-id', 'gate-kind', 'head', 'max-hold-min', 'at', 'status', 'exit-code', 'note',
+    ]), new Set()))
   }
   if (command === 'solo-init') return soloInit(parseFlags(rest, VALUE_FLAGS, BOOLEAN_FLAGS, new Set(['operator-pin'])))
   if (command === 'lane-init') {

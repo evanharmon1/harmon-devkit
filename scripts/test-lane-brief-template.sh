@@ -36,6 +36,7 @@ required_placeholders=(
     '{{deadline}}'
     '{{default-branch}}'
     '{{file-scope-fence}}'
+    '{{full-gate-budget}}'
     '{{gate-bounds-override}}'
     '{{gate-commands}}'
     '{{generation}}'
@@ -52,10 +53,12 @@ required_placeholders=(
     '{{live-lane-overlaps}}'
     '{{max-in-flight}}'
     '{{max-agent-runs}}'
+    '{{max-concurrent-full-gates}}'
     '{{max-parallel-agents}}'
     '{{min-rounds}}'
     '{{operator-pins}}'
     '{{policy-projection}}'
+    '{{post-budget-fix-gate}}'
     '{{pr-title}}'
     '{{ready-sentinel}}'
     '{{record-directory}}'
@@ -1613,3 +1616,18 @@ if grep -Fq -- 'Copy the Resolved policy disclosure block above verbatim into th
     fail "lane-brief still instructs copying Resolved policy disclosure verbatim by hand"
 fi
 echo 'PASS: lane-brief requires rendered policy-disclosure publication and check'
+
+# harmon-devkit#2502: lane-brief.md carries the per-issue full-gate budget,
+# post-budget fix-round gate, concurrency ceiling, and spent-budget-red rule.
+for required in \
+    'Full-gate budget:' \
+    'post-budget fix-round gate:' \
+    'concurrent full gates:' \
+    'A spent full-gate budget is a ceiling on work and never a verdict' \
+    'while pull-request CI stays authoritative' \
+    'never report a red gate as passing' \
+    'Only full gate runs wait on the slate'\''s concurrency ceiling; lighter gates run directly.'; do
+    grep -Fq -- "$required" <(tr '\n' ' ' <"$rendered_file" | tr -s '[:space:]' ' ') ||
+        fail "lane-brief omits full-gate budget contract: $required"
+done
+echo 'PASS: lane-brief carries full-gate budget, post-budget fix gate, and spent-budget-red rule'

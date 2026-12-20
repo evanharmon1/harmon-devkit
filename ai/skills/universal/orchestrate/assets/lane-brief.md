@@ -131,9 +131,19 @@ Do not infer, repair, or fabricate a missing value.
   **{{deadline}}**.
 - Breadth: max_agent_runs {{max-agent-runs}}, max_parallel_agents
   {{max-parallel-agents}}, max_in_flight {{max-in-flight}} (orchestrator-held).
+- Full-gate budget: **{{full-gate-budget}}**; post-budget fix-round gate:
+  **{{post-budget-fix-gate}}**; concurrent full gates:
+  **{{max-concurrent-full-gates}}**.
 - Strategy: **{{strategy}}** (source: {{strategy-source}}).
 - Role tiers: {{role-tiers}}.
 - Operator pins: {{operator-pins}}
+
+A spent full-gate budget is a ceiling on work and never a verdict: once the
+per-issue budget is spent after a green full gate, subsequent fix rounds use
+{{post-budget-fix-gate}} while pull-request CI stays authoritative; if the full
+gate last ran red when the budget is spent, stop and report BLOCKED so the
+orchestrator escalates — never report a red gate as passing. Only full gate runs
+wait on the slate's concurrency ceiling; lighter gates run directly.
 
 Active `run.json.started_at` plus `wall_clock_min` is the only deadline source;
 do not restart the clock at dispatch or resume.

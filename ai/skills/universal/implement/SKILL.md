@@ -374,8 +374,24 @@ Two further obligations that are easy to defer and expensive to defer:
 ## 5. Definition-of-done gate
 
 When the change feels complete, run the repo's definition-of-done gate —
-`task verify` where it exists — and loop edit → verify until it is green.
-Actually run it and read the exit code; "should pass" is not a result.
+`task verify` (`[gates].round_code`) where it exists — and loop edit → verify
+until it is green, within any resolved `[rounds.*].full_gate_runs` ceiling
+(default unbounded). Actually run it and read the exit code; "should pass" is
+not a result.
+
+When `[rounds.*].full_gate_runs` is configured (or overridden for the slate):
+
+- In an orchestrated slate with `[gates].max_concurrent_full_gates`, request
+  admission from the orchestrator before starting a full gate run; lighter
+  gates (`[gates].round_docs`, targeted tests, `[gates].secret_scan`) run
+  directly without waiting on the concurrency ceiling.
+- Once the per-issue full-gate budget is spent **after a green full gate**,
+  subsequent fix rounds use the lighter post-budget gate (`[gates].round_docs`
+  — e.g. `task check` — plus targeted tests for the touched files plus
+  `[gates].secret_scan`), while CI on the pull request remains authoritative.
+- A spent budget is a ceiling on work and never a verdict: if the full gate
+  last ran red (or indeterminate) and no full-gate budget remains, stop and
+  report blocked / escalate — never treat a red gate as passing.
 
 Never `--no-verify`, never weaken or disable a gate, hook, linter, or test to
 get a change through. If a gate is wrong, fix the gate as part of the work and
@@ -709,7 +725,13 @@ publishing.
   after step 5's verify but before step 7 is not re-verified by step 7 alone.
   Where anything changed since `task verify` last ran, re-run it with a
   **clean tree**, so it cannot pass on the strength of uncommitted or
-  untracked files the push would then omit. Where the fix followed a step 7
+  untracked files the push would then omit — unless `[rounds.*].full_gate_runs`
+  is configured and already spent after a green full gate, in which case run
+  the post-budget lighter gate (`[gates].round_docs` + targeted tests for
+  touched files + `[gates].secret_scan`) and record both the green full gate
+  and the targeted evidence in the PR body (CI on the pull request remains
+  authoritative; if the last full gate was red, stop and escalate rather than
+  treating it as passing). Where the fix followed a step 7
   **security** finding, also re-run `task security` against that same
   commit — a security-only marker never authorizes code changed after the
   last green definition-of-done gate, and `task verify` does not itself

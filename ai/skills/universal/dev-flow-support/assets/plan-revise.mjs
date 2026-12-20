@@ -98,7 +98,13 @@
 
 import { projectRecordBestEffort } from './stage-labels.mjs'
 import { execFileSync } from 'node:child_process'
-import { validateResolvedPolicy } from './devflow-policy.mjs'
+import {
+  FULL_GATE_RUNS_MAX,
+  FULL_GATE_RUNS_MIN,
+  MAX_CONCURRENT_FULL_GATES_MAX,
+  MAX_CONCURRENT_FULL_GATES_MIN,
+  validateResolvedPolicy,
+} from './devflow-policy.mjs'
 import { pathMatches } from './lib/fence-match.mjs'
 export { pathMatches } from './lib/fence-match.mjs'
 import { createHash, randomBytes } from 'node:crypto'
@@ -1559,6 +1565,34 @@ function decisionWrite(command, args) {
       releaseClaimForHandoff(targetIssue, lane, pr, args.reason)
       retireIssue(plan, number, 'handed-off')
       targetIssue.pr = pr
+    } else if (command === 'gate-override') {
+      fields(input, [], 'gate-override input')
+      if (args['full-gate-runs'] === undefined && args['max-concurrent-full-gates'] === undefined) {
+        throw new UsageError('gate-override requires --full-gate-runs and/or --max-concurrent-full-gates')
+      }
+      const parseBound = (raw, flag, min, max) => {
+        const value = Number(raw)
+        if (!/^[1-9][0-9]*$/.test(String(raw)) || !Number.isInteger(value) || value < min || value > max) {
+          throw new UsageError(`${flag} must be an integer between ${min} and ${max}`)
+        }
+        return value
+      }
+      const fullGateRuns = args['full-gate-runs'] === undefined
+        ? undefined
+        : parseBound(args['full-gate-runs'], '--full-gate-runs', FULL_GATE_RUNS_MIN, FULL_GATE_RUNS_MAX)
+      const maxConcurrent = args['max-concurrent-full-gates'] === undefined
+        ? undefined
+        : parseBound(args['max-concurrent-full-gates'], '--max-concurrent-full-gates', MAX_CONCURRENT_FULL_GATES_MIN, MAX_CONCURRENT_FULL_GATES_MAX)
+      const priorOverrides = plan.gate_overrides ?? {}
+      const nextOverrides = {
+        ...priorOverrides,
+        reason: args.reason,
+        recorded_at: at,
+        recorded_by: session,
+      }
+      if (fullGateRuns !== undefined) nextOverrides.full_gate_runs = fullGateRuns
+      if (maxConcurrent !== undefined) nextOverrides.max_concurrent_full_gates = maxConcurrent
+      plan.gate_overrides = nextOverrides
     } else if (command === 'wave-release') {
       fields(input, [], 'wave-release input')
       const number = Number(args.wave)
@@ -1656,8 +1690,8 @@ function decisionWrite(command, args) {
 function main(argv) {
   const [command, ...rest] = argv
   if (command === 'overlap' && rest.length === 1 && rest[0] === '--help') return 'plan-revise.mjs overlap --slate ID --session ID --owner-token TOKEN --lane-a ID --lane-b ID --path PATH... --resolution serialize|split --before N --after N --reason TEXT [--repo OWNER/REPO]'
-  const usage = 'plan-revise.mjs ready|genesis|overlap|add-issue|expand|release|done|bind-pr|handoff|fix-request|reactivate|wave-release|queue-order|replace-unprovisioned|base-move|membership … (see the header)'
-  if (!['ready', 'genesis', 'add-issue', 'overlap', 'expand', 'release', 'done', 'bind-pr', 'handoff', 'fix-request', 'reactivate', 'wave-release', 'queue-order', 'replace-unprovisioned', 'base-move', 'membership'].includes(command)) throw new UsageError(usage)
+  const usage = 'plan-revise.mjs ready|genesis|overlap|add-issue|expand|release|done|bind-pr|handoff|fix-request|reactivate|gate-override|wave-release|queue-order|replace-unprovisioned|base-move|membership … (see the header)'
+  if (!['ready', 'genesis', 'add-issue', 'overlap', 'expand', 'release', 'done', 'bind-pr', 'handoff', 'fix-request', 'reactivate', 'gate-override', 'wave-release', 'queue-order', 'replace-unprovisioned', 'base-move', 'membership'].includes(command)) throw new UsageError(usage)
   if (command === 'ready') return readyCommand(parseFlags(rest, new Set(['slate'])))
   if (command === 'membership') return membershipCommand(parseFlags(rest, new Set(['slate', 'session', 'owner-token']), new Set(['close', 'abandoned', 'dry-run'])))
   const allowed = command === 'base-move'
@@ -1666,6 +1700,7 @@ function main(argv) {
       ...({ genesis: ['input'], 'add-issue': ['input', 'policy'], 'replace-unprovisioned': ['lane', 'run-id', 'policy'], overlap: ['lane-a', 'lane-b', 'path', 'resolution', 'before', 'after'], expand: ['lane', 'path'],
         release: ['issue', 'lane', 'path', 'input'], done: ['issue', 'input', 'policy'], 'bind-pr': ['issue', 'pr'], handoff: ['issue', 'pr', 'expected-revision', 'check-result', 'gate', 'head'], 'fix-request': ['issue'],
         reactivate: ['issue', 'run-id', 'claim-record-file', 'claim-label', 'model-label', 'family', 'runtime-environment', 'registry-snapshot', 'allow-label-less', 'approve-review-pullback'],
+        'gate-override': ['full-gate-runs', 'max-concurrent-full-gates'],
         'wave-release': ['wave'], 'queue-order': ['input'] }[command])]
   const args = parseScopeFlags(parseFlags(rest, new Set(allowed), new Set(['allow-label-less', 'approve-review-pullback']), new Set(['done', 'path', 'reverified'])))
   return command === 'base-move' ? baseMove(args) : decisionWrite(command, args)

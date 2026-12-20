@@ -1935,4 +1935,46 @@ run readiness-input --record "$reader_zero_record" --head "$head_sha"
 assert_rc 0
 assert_contains "$out" '"schema": "dev-flow-render.readiness-input.v1"'
 
+echo "==> #2502: per-slate gate budget and concurrency overrides render in PR body policy-disclosure and pass check-pr-body"
+gate_override_policy="${test_tmp}/gate-override-reader.json"
+(
+    cd "$repo_root"
+    node "${asset_dir}/devflow-policy.mjs" resolve --policy .devflow.toml --registry agent-registry.json \
+        --taskfile-dir . --full-gate-runs 1 --max-concurrent-full-gates 1 --json
+) >"$gate_override_policy" || fail "policy reader failed on per-slate gate overrides"
+jq -e '
+  .rounds.full_gate_runs == 1 and
+  .gates.max_concurrent_full_gates == 1 and
+  (.disclosures | map(select(.code == "gate-budget-override")) | length == 2)
+' "$gate_override_policy" >/dev/null || fail "policy reader did not emit both gate-budget-override disclosures"
+
+gate_override_record="$(fresh_record gate-override)"
+rm -rf "${gate_override_record:?}/adjudications" "${gate_override_record:?}/passes"
+mkdir -p "$gate_override_record/adjudications" "$gate_override_record/passes"
+cp "$bare_zero_record/run.json" "$gate_override_record/run.json"
+jq '.rigor.source = "default_rigor"' "$gate_override_policy" >"$gate_override_record/policy.json"
+
+reset_gh_fixtures
+seed_view 'Gate budget override PR body.
+'
+run publish --record "$gate_override_record" --repo owner/repo --pr 123 --head "$head_sha" \
+    --sections policy-disclosure
+assert_rc 0
+assert_contains "$out" '"status": "published"'
+published_gate_body="$(current_view_body)"
+assert_contains "$published_gate_body" '- gate full_gate_runs overridden to 1 (baseline unbounded; source operator)'
+assert_contains "$published_gate_body" '- gate max_concurrent_full_gates overridden to 1 (baseline unbounded; source operator)'
+gate_body_file="${test_tmp}/gate-override-pr-body.md"
+printf '%s\n' "$published_gate_body" >"$gate_body_file"
+run check-pr-body --file "$gate_body_file"
+assert_rc 0
+
+# Refusal: invalid gate-budget-override setting is rejected.
+bad_gate_record="$(fresh_record bad-gate-override)"
+jq '.disclosures = [{"code":"gate-budget-override","setting":"bogus","value":"1","baseline":"unbounded","source":"operator"}]' \
+    "$gate_override_record/policy.json" >"$bad_gate_record/policy.json"
+run policy-disclosure --record "$bad_gate_record"
+assert_rc 1
+assert_contains "$err" 'setting must be full_gate_runs or max_concurrent_full_gates'
+
 echo "ai/skills/universal/dev-flow-support/assets/render-dev-flow.mjs publish (fake gh, no network): PASS"

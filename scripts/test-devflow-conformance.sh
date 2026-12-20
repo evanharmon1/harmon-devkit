@@ -2572,6 +2572,144 @@ else
     err "materialized table-aware merge-base reader on branch-add-typo (exit $sd_mb_add_typo_st): $(head -2 "$scratch/sd-mb-add-typo.err")"
 fi
 
+echo "==> full-gate run budget and gate concurrency policy keys (#2502)"
+node --input-type=module - "$support/devflow-policy.mjs" "$support/lib/toml-lite.mjs" "$fixtures/policy.toml" "$fixtures/agent-registry.json" "$v3_base" "$scratch" <<'NODE'
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import { readFileSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+const [policyModulePath, tomlModulePath, v2PolicyPath, registryPath, v3PolicyPath, scratchDir] = process.argv.slice(2);
+const {
+  resolvePolicy,
+  validateResolvedPolicy,
+  PolicyError,
+  FULL_GATE_RUNS_MIN,
+  FULL_GATE_RUNS_MAX,
+  MAX_CONCURRENT_FULL_GATES_MIN,
+  MAX_CONCURRENT_FULL_GATES_MAX,
+} = await import(pathToFileURL(policyModulePath));
+const { parseToml } = await import(pathToFileURL(tomlModulePath));
+
+const v2Base = parseToml(readFileSync(v2PolicyPath, "utf8"));
+const v3Base = parseToml(readFileSync(v3PolicyPath, "utf8"));
+
+// 1. Defaults when keys are omitted match today's unbounded behavior (v2, v3, absent).
+const v2Default = resolvePolicy(structuredClone(v2Base));
+assert.equal(v2Default.rounds.full_gate_runs, null);
+assert.equal(v2Default.gates.max_concurrent_full_gates, null);
+assert.doesNotThrow(() => validateResolvedPolicy(v2Default));
+
+const absentDefault = resolvePolicy(null);
+assert.equal(absentDefault.rounds.full_gate_runs, null);
+assert.equal(absentDefault.gates.max_concurrent_full_gates, null);
+
+const v3Default = resolvePolicy(structuredClone(v3Base), { acceptSchemaV3: true });
+assert.deepEqual(v3Default.run.rounds.full_gate_runs, { value: null, source: "default" });
+assert.deepEqual(v3Default.orchestration.max_concurrent_full_gates, { value: null, source: "default" });
+
+// 2. Valid configured values in v2 and v3 (including min/max bounds).
+for (const val of [FULL_GATE_RUNS_MIN, 3, FULL_GATE_RUNS_MAX]) {
+  const doc = structuredClone(v2Base);
+  doc.rounds.standard.full_gate_runs = val;
+  doc.gates.max_concurrent_full_gates = val;
+  const resolved = resolvePolicy(doc);
+  assert.equal(resolved.rounds.full_gate_runs, val);
+  assert.equal(resolved.gates.max_concurrent_full_gates, val);
+  assert.doesNotThrow(() => validateResolvedPolicy(resolved));
+}
+{
+  const doc = structuredClone(v3Base);
+  doc.rounds.standard.full_gate_runs = 2;
+  doc.gates.max_concurrent_full_gates = 1;
+  const resolved = resolvePolicy(doc, { acceptSchemaV3: true });
+  assert.deepEqual(resolved.run.rounds.full_gate_runs, { value: 2, source: "derived" });
+  assert.deepEqual(resolved.orchestration.max_concurrent_full_gates, { value: 1, source: "default" });
+}
+
+// 3. Out-of-range and wrong-type values are refused in v2 and v3.
+const invalidValues = [0, -1, FULL_GATE_RUNS_MAX + 1, 1.5, "1", true, null];
+for (const bad of invalidValues) {
+  const badRounds = structuredClone(v2Base);
+  badRounds.rounds.standard.full_gate_runs = bad;
+  assert.throws(() => resolvePolicy(badRounds), PolicyError, `v2 full_gate_runs=${JSON.stringify(bad)} must fail`);
+
+  const badGates = structuredClone(v2Base);
+  badGates.gates.max_concurrent_full_gates = bad;
+  assert.throws(() => resolvePolicy(badGates), PolicyError, `v2 max_concurrent_full_gates=${JSON.stringify(bad)} must fail`);
+
+  const badV3Rounds = structuredClone(v3Base);
+  badV3Rounds.rounds.standard.full_gate_runs = bad;
+  assert.throws(() => resolvePolicy(badV3Rounds, { acceptSchemaV3: true }), PolicyError, `v3 full_gate_runs=${JSON.stringify(bad)} must fail`);
+
+  const badV3Gates = structuredClone(v3Base);
+  badV3Gates.gates.max_concurrent_full_gates = bad;
+  assert.throws(() => resolvePolicy(badV3Gates, { acceptSchemaV3: true }), PolicyError, `v3 max_concurrent_full_gates=${JSON.stringify(bad)} must fail`);
+}
+
+// 4. Operator per-slate overrides record off-default disclosures and validate.
+{
+  const overridden = resolvePolicy(structuredClone(v2Base), { fullGateRuns: 1, maxConcurrentFullGates: 1 });
+  assert.equal(overridden.rounds.full_gate_runs, 1);
+  assert.equal(overridden.gates.max_concurrent_full_gates, 1);
+  assert.deepEqual(overridden.disclosures.filter((d) => d.code === "gate-budget-override"), [
+    { code: "gate-budget-override", setting: "full_gate_runs", value: "1", baseline: "unbounded", source: "operator" },
+    { code: "gate-budget-override", setting: "max_concurrent_full_gates", value: "1", baseline: "unbounded", source: "operator" },
+  ]);
+  assert.doesNotThrow(() => validateResolvedPolicy(overridden));
+
+  // Tampering a gate-budget-override disclosure value is refused.
+  const tampered = structuredClone(overridden);
+  tampered.disclosures[0].value = "9";
+  assert.throws(() => validateResolvedPolicy(tampered), PolicyError);
+
+  // Older retained projections omitting both fields remain valid.
+  const legacyProjection = structuredClone(v2Default);
+  delete legacyProjection.rounds.full_gate_runs;
+  delete legacyProjection.gates.max_concurrent_full_gates;
+  assert.doesNotThrow(() => validateResolvedPolicy(legacyProjection));
+}
+{
+  const doc = structuredClone(v3Base);
+  doc.rounds.standard.full_gate_runs = 3;
+  doc.gates.max_concurrent_full_gates = 2;
+  const overridden = resolvePolicy(doc, { acceptSchemaV3: true, fullGateRuns: 1, maxConcurrentFullGates: 1 });
+  assert.deepEqual(overridden.run.rounds.full_gate_runs, { value: 1, source: "operator", overrides: { value: 3, source: "derived" } });
+  assert.deepEqual(overridden.orchestration.max_concurrent_full_gates, { value: 1, source: "operator", overrides: { value: 2, source: "default" } });
+}
+
+// 5. CLI flags: valid overrides, out-of-range refusal (exit 2), text output, and --closure check.
+{
+  const targetsFile = path.join(scratchDir, "gate-budget-targets.json");
+  writeFileSync(targetsFile, JSON.stringify(["verify", "check", "security:secrets", "security", "challenge", "review"]));
+  const cliJson = JSON.parse(execFileSync(process.execPath, [
+    policyModulePath, "resolve", "--policy", v2PolicyPath, "--registry", registryPath,
+    "--task-targets", targetsFile, "--full-gate-runs", "1", "--max-concurrent-full-gates", "1", "--json",
+  ], { encoding: "utf8" }));
+  assert.equal(cliJson.rounds.full_gate_runs, 1);
+  assert.equal(cliJson.gates.max_concurrent_full_gates, 1);
+  assert.equal(cliJson.disclosures.filter((d) => d.code === "gate-budget-override").length, 2);
+
+  const cliText = execFileSync(process.execPath, [
+    policyModulePath, "resolve", "--policy", v2PolicyPath, "--registry", registryPath,
+    "--task-targets", targetsFile, "--full-gate-runs", "1", "--max-concurrent-full-gates", "1",
+  ], { encoding: "utf8" });
+  assert.match(cliText, /full_gate_runs=1/);
+  assert.match(cliText, /max_concurrent_full_gates=1/);
+  assert.match(cliText, /gate full_gate_runs 1 overrides policy baseline unbounded/);
+
+  for (const badFlag of [["--full-gate-runs", "0"], ["--full-gate-runs", String(FULL_GATE_RUNS_MAX + 1)], ["--max-concurrent-full-gates", "0"], ["--max-concurrent-full-gates", String(MAX_CONCURRENT_FULL_GATES_MAX + 1)]]) {
+    const res = spawnSync(process.execPath, [
+      policyModulePath, "resolve", "--policy", v2PolicyPath, "--registry", registryPath,
+      "--task-targets", targetsFile, ...badFlag,
+    ], { encoding: "utf8" });
+    assert.equal(res.status, 2, `CLI ${badFlag.join(" ")} must exit 2, got ${res.status}`);
+  }
+}
+console.log("  ✓ full-gate run budget and gate concurrency reader, bounds, defaults, overrides, and CLI checks passed");
+NODE
+
 if [ "$fail" -ne 0 ]; then
     exit 1
 fi
