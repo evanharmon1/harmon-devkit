@@ -1089,9 +1089,13 @@ with their `none` values. On organizations the fields are authoritative.
 Only Impact, Risk
 and Complexity fall back to same-axis labels when their fields are unset;
 Priority, Priority (AI) and Effort labels are inert on organizations.
-The Tier is a `tier:*` label on every owner type: local, economy, standard,
+The Tier is a `tier:*` label on every owner type: micro, economy, standard,
 frontier, apex, derived from Risk × Complexity and human-pinnable with
-`tier:pinned`; there is no Tier issue field. Priority is human-only; Priority
+`tier:pinned`; there is no Tier issue field. `micro` is a capability rung, the
+smallest qualified model whether hosted or self-hosted; where a model runs is a
+harness fact. It was named `local`, which stays a deprecated alias of `micro`
+for a transition window: a policy's declared `tier_order` names the spelling,
+and the other one, wherever it appears, is read as the same rung. Priority is human-only; Priority
 (AI) is an agent or human suggestion; Effort is human-only and only for human
 tasks. Impact, Risk and Complexity may be set by an agent or human.
 

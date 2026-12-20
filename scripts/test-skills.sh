@@ -2723,7 +2723,7 @@ expect_ok "standardize catalog pins Priority AI options" \
 expect_ok "standardize catalog pins Effort ladder" \
     grep -qF '| Effort | 1, 2, 3, 5, 8, 13, 20 | issue field | `effort:*` label |' "$STANDARDIZE_REFS/standards-catalog.md"
 expect_ok "standardize catalog pins Tier on every owner type" \
-    sh -c 'grep -qF "The Tier is a \`tier:*\` label on every owner type: local, economy, standard," "$1" &&
+    sh -c 'grep -qF "The Tier is a \`tier:*\` label on every owner type: micro, economy, standard," "$1" &&
         grep -qF "frontier, apex, derived from Risk × Complexity and human-pinnable with" "$1" &&
         grep -qF "\`tier:pinned\`; there is no Tier issue field." "$1"' sh \
     "$STANDARDIZE_REFS/standards-catalog.md"

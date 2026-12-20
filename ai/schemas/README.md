@@ -2653,11 +2653,15 @@ challenge`/`task review` round — see AGENTS.md's shepherd section):
   itself cannot signal v1 this way, since v2 requires it too — only the
   genuinely v1-exclusive markers (`[review.*]` tables, the `.review`
   pointer) or any legacy marker count.
-- **`tier_order` must equal the canonical `[local, economy, standard,
+- **`tier_order` must equal the canonical `[micro, economy, standard,
   frontier, apex]` ladder exactly**, the same exact-match requirement
   `rigor_order` already has — previously only non-empty was checked, so a
   reversed or truncated list resolved with no error and could silently
-  select a weaker tier or drop a required escalation rung.
+  select a weaker tier or drop a required escalation rung. The one accepted
+  variation is the bottom rung's previous name: `[local, economy, ...]`
+  still resolves, because `local` is a deprecated alias of `micro`
+  (harmon-devkit#2518). The role-tier enums in the brief, plan and result
+  schemas accept both spellings for the same reason.
 - **A rigor-level convergence override may add/remove a flat leaf beside
   an untouched nested `any`/`all` node** — narrowing the earlier
   all-or-nothing refusal (any list containing a nested entry anywhere, in

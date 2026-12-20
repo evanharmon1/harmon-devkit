@@ -14,7 +14,7 @@ This file defines what the values mean. Which skill writes them, and when, is th
 | Impact | How much does finishing this matter? | minimal, low, medium, high, massive | AI or human | issue field on an organization repo; `impact:<value>` label on a personal-account repo |
 | Risk | How bad is it if the change is done wrong? | trivial, low, medium, high, critical | AI or human | issue field on an organization repo; `risk:<value>` label on a personal-account repo |
 | Complexity | How hard is it to do and verify correctly? | xs, s, m, l, xl | AI or human | issue field on an organization repo; `complexity:<value>` label on a personal-account repo |
-| Tier | Which model stratum should work it? | local, economy, standard, frontier, apex | derived from Risk × Complexity; a human may pin it | `tier:<value>` label on every owner type |
+| Tier | Which model stratum should work it? | micro, economy, standard, frontier, apex | derived from Risk × Complexity; a human may pin it | `tier:<value>` label on every owner type |
 
 Under the classification decision, Impact, Risk, and Complexity are each required for an issue to count as triaged;
 which skill enforces that, and when, is that skill's own contract. The Tier is not required: it is a cache that a reader
@@ -151,12 +151,13 @@ Each rule is stated here once. The Impact and Risk sections above and the Tier s
 4. **For a bug fix, the harm prevented is Impact and the danger of the fix is Risk.** Score them separately, because
    they often differ: a one-word fix for a bug that stops backups is high Impact and low Risk; a rewrite to fix a
    cosmetic glitch is low Impact and high Risk.
-5. **`local` is small-model-feasible work that may take a while.** It is a statement about what a small self-hosted
-   model can do, possibly slowly. It does not mean quick, trivial, or unimportant. The Tier section expands on it.
+5. **`micro` is small-model-feasible work that may take a while.** It is a statement about what the smallest qualified
+   model can do, possibly slowly, whether that model is hosted or self-hosted. It does not mean quick, trivial, or
+   unimportant. The Tier section expands on it.
 
 ## Tier
 
-The Tier is the model stratum an issue suggests its implementer run at: `local`, `economy`, `standard`, `frontier`, or
+The Tier is the model stratum an issue suggests its implementer run at: `micro`, `economy`, `standard`, `frontier`, or
 `apex`. It is not a judgement about the issue; it is **derived**. The unpinned Tier is a pure function of Risk × Complexity
 through the policy matrix, so it carries nothing beyond those two values, and in particular Impact does not enter it; a
 human pin (below) is the one exception. It is stored as a **label**, `tier:<value>`, on every owner type, organization and personal-account repositories alike,
@@ -164,6 +165,12 @@ and is never an organization issue field. A writer sets at most one tier value o
 five rungs: the derived Tier is never `adaptive`, and how an existing `adaptive` label is retired or migrated is the
 registry and policy work's concern, not this rubric's. Which models sit in each tier is the model catalog's decision
 (`agent-registry.json`), not this rubric's.
+
+The bottom rung was renamed from `local` to `micro`, because a tier names how capable a model is, never where it runs:
+where a model runs is a fact about its harness. `local` is a **deprecated alias** of `micro` for a transition window. A
+repository's policy (`tier_order` in `.devflow.toml`) names which spelling that repository uses, and the other spelling,
+wherever it appears, is read as the same rung, so `tier:local` and `tier:micro` on one issue are one Tier, never two.
+Triage writes the spelling the policy declares, or the other one where that is the only one provisioned as a label.
 
 ### How the Tier is derived
 
@@ -174,8 +181,8 @@ table is then for reading only. Look up the row for Complexity and the column fo
 
 | Complexity \ Risk | trivial | low | medium | high | critical |
 | --- | --- | --- | --- | --- | --- |
-| xs | local | local | economy | standard | frontier |
-| s | local | economy | standard | standard | frontier |
+| xs | micro | micro | economy | standard | frontier |
+| s | micro | economy | standard | standard | frontier |
 | m | economy | standard | standard | frontier | apex |
 | l | standard | standard | frontier | frontier | apex |
 | xl | frontier | frontier | frontier | apex | apex |
@@ -204,22 +211,23 @@ at only `standard`.
 
 | Value | Short form | Anchor (cells of the matrix) | Example |
 | --- | --- | --- | --- |
-| local | Work a small self-hosted model can do, possibly slowly | The smallest, safest work: `xs` or `s` at trivial risk, or `xs` at low risk | Fix a typo in a comment; add a test for existing behavior; a scripted rename |
+| micro | Work the smallest qualified model can do, hosted or self-hosted, possibly slowly | The smallest, safest work: `xs` or `s` at trivial risk, or `xs` at low risk | Fix a typo in a comment; add a test for existing behavior; a scripted rename |
 | economy | Cheapest qualified hosted model first; escalation allowed | Small work with a little risk: `xs` at medium, `s` at low, `m` at trivial | Add validation to an existing script, with a test |
 | standard | Reliable general-purpose coding model first | Ordinary feature and bug work: `xs` at high, `s` at medium or high, `m` at low or medium, `l` at trivial or low | A new subcommand with tests and docs; refactor a shared module |
 | frontier | The heaviest hosted models; no warm-up on weaker ones | Risky or large work: `xs` or `s` at critical, `m` at high, `l` at medium or high, `xl` at trivial to medium | Rewrite payment retry logic; drop a legacy table |
 | apex | The leading edge, above frontier | The biggest and riskiest: `m` or `l` at critical, `xl` at high or critical | Migrate production data to a new schema in place |
 
-`local` is a statement about model capability, not time. A scripted change across many files can be `local` because a
-small model can do it, only slowly; an issue that needs design judgement a small model cannot be trusted with is not
-`local` however long the model is given (edge-case rule 5).
+`micro` is a statement about model capability, not time or location. A scripted change across many files can be
+`micro` because a small model can do it, only slowly; an issue that needs design judgement a small model cannot be
+trusted with is not `micro` however long the model is given (edge-case rule 5). A capable model served from local
+hardware does not belong on this rung, and a small hosted model can.
 
 ### Tier worked examples
 
 | Issue | Risk | Complexity | Derived Tier |
 | --- | --- | --- | --- |
-| Fix a typo in a code comment | trivial | xs | local |
-| A typo in one variable name makes the nightly backup job write to an empty path | low | xs | local |
+| Fix a typo in a code comment | trivial | xs | micro |
+| A typo in one variable name makes the nightly backup job write to an empty path | low | xs | micro |
 | Add `--format json` to the status script, with a test | low | s | economy |
 | Move the shared date-formatting helper into its own module | medium | m | standard |
 | Rewrite the payment retry logic to stop double charges | high | m | frontier |
@@ -241,7 +249,7 @@ re-derives `economy`.
   **frontier** (m × high).
 - **Bug: "A typo in one variable name makes the nightly backup job write to an empty path, so no backups are being
   taken."** Impact **high**: severe harm prevented. Risk **low**: the fix is a one-word rename and the next run shows
-  whether it worked. Complexity **xs**. Tier **local** (xs × low). A high-impact issue can run at the lowest tier,
+  whether it worked. Complexity **xs**. Tier **micro** (xs × low). A high-impact issue can run at the lowest tier,
   because Impact does not enter the Tier.
 - **Task: "Drop the legacy `orders_v1` table."** Impact **low**: nothing a user sees gets better. Risk **critical**:
   the data cannot be recovered unless a restore has been tested. Complexity **xs**. Tier **frontier** (xs ×

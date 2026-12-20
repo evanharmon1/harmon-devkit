@@ -685,8 +685,18 @@ The v2 shape is:
   which still buys a 1/1/1 challenge/review/integration glance. `forensic` is
   the new top level and sets `min_rounds = 2`. A custom all-zero policy remains
   schema-valid, but no shipped level uses one. `tier_order` is
-  `local → economy → standard → frontier → apex` and is the only definition
-  of one-rung escalation or strongest-wins tier conflicts.
+  `micro → economy → standard → frontier → apex` and is the only definition
+  of one-rung escalation or strongest-wins tier conflicts. `micro` is a
+  capability rung, the smallest qualified model, hosted or self-hosted; where
+  a model runs is a harness fact (the `-local` harnesses below). The rung was
+  named `local`, which stays a deprecated alias of `micro` for a transition
+  window (harmon-devkit#2518): a policy whose `tier_order` still declares
+  `local` at the bottom resolves exactly as before, and a policy's declared
+  spelling names the bottom rung, so the other spelling, wherever it appears
+  (a role tier, a `[tier.matrix]` cell, a registry model tier, a stored or
+  role-scoped tier label, a pin, an operator instruction), resolves as that
+  rung with a warning naming the rename. A `tier_order` naming both, or
+  either above the bottom, is refused.
 
   Resolution precedence for the implementer Tier is normative (harmon-init
   ADR 2026-09-30 D5): an explicit operator tier instruction from an
