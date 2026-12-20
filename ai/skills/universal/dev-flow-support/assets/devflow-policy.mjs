@@ -3291,7 +3291,7 @@ function applyTierInputs(resolved, opts = {}) {
  * Report an input-driven role tier that none of the role's declared families
  * has a model for. Advisory, not a cross-validation error: the AUTHORED
  * profile is still validated hard by crossValidate; an issue whose derived
- * tier (say `local`) this repository cannot serve is a dispatch-time fact,
+ * tier (say `micro`) this repository cannot serve is a dispatch-time fact,
  * escalated on failure where tier_escalation allows or stopped with a report.
  */
 // A registry model whose `tier` is the other bottom-rung spelling serves the
