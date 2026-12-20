@@ -461,6 +461,14 @@ expect_refused "unknown harness" 'harness "nope"' "${apply[@]}" --harness nope -
 expect_refused "unsupported effort" 'effort "max"' "${apply[@]}" --harness opencode --model sol --effort max
 expect_refused "tier required" 'requires an operator-declared --tier' "${apply[@]}" --harness opencode --model new --effort low
 expect_refused "bad tier" 'invalid operator tier' "${apply[@]}" --harness opencode --model new --tier other --effort low
+# Both spellings of the bottom rung are operator tiers: `micro`, and `local`,
+# its deprecated alias (harmon-devkit#2518).
+for bottom in micro local; do
+    run validate --registry "$registry" --harness opencode --family gpt --model new-line \
+        --version 9.9 --effort low --tier "$bottom" >/dev/null 2>&1 ||
+        fail "operator tier $bottom refused"
+    ok
+done
 expect_refused "label injection" 'invalid model' "${apply[@]}" --harness opencode --model $'new\nbug' --tier local --effort low
 printf -v boundary '%036d' 1
 args=(--registry "$registry" --family gpt --model sol --harness codex-cli --effort low)

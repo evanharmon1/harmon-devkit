@@ -167,7 +167,7 @@ const BUILTIN_BREADTH_DEFAULT = Object.freeze({ policy: "builtin-default", max_a
 // tier_order names the bottom rung, and the other spelling, wherever it
 // appears, is an alias for that rung. A policy still declaring the previous
 // ladder therefore resolves exactly as it always did. The alias is removed by
-// harmon-devkit#ALIAS_REMOVAL_ISSUE. tier-inputs.mjs imports these, so the
+// harmon-devkit#2521. tier-inputs.mjs imports these, so the
 // consumer and the reader cannot disagree about the ladder or the alias.
 const BOTTOM_TIER = "micro";
 const BOTTOM_TIER_ALIAS = "local";

@@ -163,7 +163,7 @@ RISK_SCALE='trivial low medium high critical'
 COMPLEXITY_SCALE='xs s m l xl'
 PRIORITY_AI_SCALE='p0 p1 p2 p3 p4'
 # The bottom rung has two spellings (harmon-devkit#2518): `micro`, and
-# `local`, its deprecated alias until harmon-devkit#ALIAS_REMOVAL_ISSUE. The
+# `local`, its deprecated alias until harmon-devkit#2521. The
 # reader derives the spelling the target repository's policy declares;
 # tier_label_value writes that spelling, or the other one where only it is
 # provisioned as a label.
