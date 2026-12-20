@@ -379,13 +379,15 @@ Three rules ride along with the numbers:
 - **Never report a gate green from anything but its own exit status.** Not from
   a clean-looking tail, not from a prior run, not from a different tree.
 - **Respect any resolved full-gate budget and concurrency ceiling.** When the
-  policy or dispatch brief caps full gate runs per issue (`full_gate_runs`),
-  run the full gate within that budget and use the named post-budget lighter
-  gate (`round_docs` + targeted tests for touched files + `secret_scan`) for
-  later fix rounds once the full gate has passed (pull-request CI remains
-  authoritative). A spent budget with a red full gate is always BLOCKED —
-  escalate, never report passing. Only full gate runs wait on a slate
-  concurrency ceiling; lighter gates run directly.
+  policy or dispatch brief names a per-issue full-gate budget
+  (`full_gate_runs`) or slate concurrency ceiling
+  (`max_concurrent_full_gates`), treat them as policy the orchestrator follows
+  (push-time hooks still run the repository's configured code gate). Once the
+  per-issue budget is spent after a green full gate, the post-budget fix-round
+  policy names the lighter gate (`round_docs` + targeted tests for touched
+  files + `secret_scan`) while pull-request CI remains authoritative. A spent
+  budget with a red full gate is always BLOCKED — escalate, never report
+  passing.
 
 ## Proposal-only units
 

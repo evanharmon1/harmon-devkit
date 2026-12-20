@@ -138,12 +138,14 @@ Do not infer, repair, or fabricate a missing value.
 - Role tiers: {{role-tiers}}.
 - Operator pins: {{operator-pins}}
 
+The full-gate budget and concurrency ceiling above are policy values the
+orchestrator follows (no separate admission command or push-gate enforcement is
+assumed here; push-time hooks still run the repository's configured code gate).
 A spent full-gate budget is a ceiling on work and never a verdict: once the
-per-issue budget is spent after a green full gate, subsequent fix rounds use
-{{post-budget-fix-gate}} while pull-request CI stays authoritative; if the full
-gate last ran red when the budget is spent, stop and report BLOCKED so the
-orchestrator escalates — never report a red gate as passing. Only full gate runs
-wait on the slate's concurrency ceiling; lighter gates run directly.
+per-issue budget is spent after a green full gate, the post-budget fix-round
+policy names {{post-budget-fix-gate}} while pull-request CI stays authoritative;
+if the full gate last ran red when the budget is spent, stop and report BLOCKED
+so the orchestrator escalates — never report a red gate as passing.
 
 Active `run.json.started_at` plus `wall_clock_min` is the only deadline source;
 do not restart the clock at dispatch or resume.

@@ -1618,16 +1618,26 @@ fi
 echo 'PASS: lane-brief requires rendered policy-disclosure publication and check'
 
 # harmon-devkit#2502: lane-brief.md carries the per-issue full-gate budget,
-# post-budget fix-round gate, concurrency ceiling, and spent-budget-red rule.
+# post-budget fix-round gate, concurrency ceiling, and spent-budget-red rule
+# as orchestrator-followed policy without naming unshipped commands.
 for required in \
     'Full-gate budget:' \
     'post-budget fix-round gate:' \
     'concurrent full gates:' \
+    'policy values the orchestrator follows' \
     'A spent full-gate budget is a ceiling on work and never a verdict' \
     'while pull-request CI stays authoritative' \
-    'never report a red gate as passing' \
-    'Only full gate runs wait on the slate'\''s concurrency ceiling; lighter gates run directly.'; do
+    'never report a red gate as passing'; do
     grep -Fq -- "$required" <(tr '\n' ' ' <"$rendered_file" | tr -s '[:space:]' ' ') ||
         fail "lane-brief omits full-gate budget contract: $required"
 done
-echo 'PASS: lane-brief carries full-gate budget, post-budget fix gate, and spent-budget-red rule'
+for forbidden in \
+    'Only full gate runs wait on the slate'\''s concurrency ceiling' \
+    'gate-slots.json' \
+    'run-record.mjs gate' \
+    'plan-revise.mjs gate-override'; do
+    if grep -Fq -- "$forbidden" <(tr '\n' ' ' <"$rendered_file" | tr -s '[:space:]' ' '); then
+        fail "lane-brief must not reference deleted admission/override contract: $forbidden"
+    fi
+done
+echo 'PASS: lane-brief carries full-gate budget policy without unshipped enforcement claims'

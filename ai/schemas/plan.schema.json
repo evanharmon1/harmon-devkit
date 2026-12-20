@@ -49,18 +49,6 @@
         },
         "input": { "$ref": "#/$defs/slateInput" },
         "policy": { "$ref": "#/$defs/resolvedPolicy" },
-        "gate_overrides": {
-          "type": "object",
-          "additionalProperties": false,
-          "description": "Attributed per-slate operator overrides of full-gate run budget and/or concurrent full-gate ceiling recorded after genesis without mutating revision 0's immutable policy.",
-          "properties": {
-            "full_gate_runs": { "type": ["integer", "null"], "minimum": 1, "maximum": 100 },
-            "max_concurrent_full_gates": { "type": ["integer", "null"], "minimum": 1, "maximum": 100 },
-            "reason": { "type": "string", "minLength": 1 },
-            "recorded_at": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$" },
-            "recorded_by": { "type": "string", "minLength": 1 }
-          }
-        },
         "lane_profiles": {
           "type": "array",
           "$comment": "Optional complete resolved profiles keyed by lane name. When present, semantic validation requires exactly the planned lanes; older plans omit it.",

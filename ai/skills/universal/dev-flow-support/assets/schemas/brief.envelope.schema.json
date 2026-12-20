@@ -51,7 +51,8 @@
         "integration": { "type": "integer", "minimum": 0 },
         "remediation": { "type": "integer", "minimum": 0 },
         "min_rounds": { "type": "integer", "minimum": 0 },
-        "wall_clock_min": { "type": "integer", "minimum": 1 }
+        "wall_clock_min": { "type": "integer", "minimum": 1 },
+        "full_gate_runs": { "type": ["integer", "null"], "minimum": 1, "maximum": 100 }
       }
     },
     "deadline": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$" },

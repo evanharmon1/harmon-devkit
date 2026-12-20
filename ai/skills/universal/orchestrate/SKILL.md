@@ -1085,9 +1085,9 @@ table before their intended sections.
 | `{{min-rounds}}` | Selected rounds policy |
 | `{{wall-clock-min}}` | Selected rounds policy |
 | `{{deadline}}` | Active `run.json.started_at` plus `wall_clock_min` |
-| `{{full-gate-budget}}` | Resolved `[rounds.*].full_gate_runs` per-issue full-gate ceiling (or `unbounded`), including any per-slate operator override |
-| `{{post-budget-fix-gate}}` | Lighter fix-round gate once the per-issue full-gate budget is spent (`[gates].round_docs` + targeted tests + `[gates].secret_scan`, with PR CI authoritative) |
-| `{{max-concurrent-full-gates}}` | Resolved `[gates].max_concurrent_full_gates` per-slate concurrency ceiling (or `unbounded`), including any per-slate operator override |
+| `{{full-gate-budget}}` | Resolved `[rounds.*].full_gate_runs` per-issue full-gate ceiling (or `unbounded`) |
+| `{{post-budget-fix-gate}}` | Policy-named lighter fix-round gate once the per-issue full-gate budget is spent (`[gates].round_docs` + targeted tests + `[gates].secret_scan`, with PR CI authoritative) |
+| `{{max-concurrent-full-gates}}` | Resolved `[gates].max_concurrent_full_gates` per-slate concurrency ceiling (or `unbounded`) |
 | `{{max-agent-runs}}` | Selected breadth envelope |
 | `{{max-parallel-agents}}` | Selected breadth envelope |
 | `{{max-in-flight}}` | Selected breadth max_in_flight, defaulting to max_parallel_agents for older profiles |
@@ -2010,22 +2010,14 @@ Bound parallel implementers by `[breadth]` and strategy and heavy local full-gat
 runs by `[gates].max_concurrent_full_gates` (per-slate concurrency ceiling; default
 unbounded beyond `max_parallel_agents`) and `[rounds.*].full_gate_runs` (per-issue
 full-gate budget; default unbounded so repositories that set neither key keep
-today's behavior). Coordinate full-gate admission through
-`dev-flow-support/assets/run-record.mjs gate request|finish|status` (backed by
-`slates/<slate>/gate-slots.json`): hold only full gate runs (`--gate-kind full`)
-while active full gates are at the concurrency ceiling, let lighter gates
-(`--gate-kind light`: `round_docs`, targeted tests, `secret_scan`) run directly,
-bound every hold (`--max-hold-min` / wall-clock ceiling), and report every hold
-and wait duration in the stage ledger. A spent budget is a ceiling on work and
-never a verdict: once a lane spends its budget after a green full gate, subsequent
-fix rounds run `round_docs` + targeted tests + `secret_scan` with pull-request CI
-authoritative; if the budget is spent with the full gate red or indeterminate,
-report the lane as `blocked` and escalate — never as passing. Record any
-per-slate operator override of either value in the slate plan via
-`plan-revise.mjs gate-override` (and/or `devflow-policy.mjs resolve
---full-gate-runs/--max-concurrent-full-gates`), and disclose it in the pull
-request body's `policy-disclosure` block. Product, scope, consent, and safety
-decisions stop for a human; re-scoping requires two traces.
+today's behavior). Both values are resolved policy the orchestrator follows (no
+separate admission command or push-gate enforcement is assumed here). A spent
+budget is a ceiling on work and never a verdict: if the full gate last ran red or
+indeterminate when the budget is spent, report the lane as blocked and escalate —
+never as passing. An operator value supplied when resolving the lane's policy is
+recorded in the slate plan and disclosed in the pull request body's
+`policy-disclosure` block. Product, scope, consent, and safety decisions stop for a
+human; re-scoping requires two traces.
 A human *task* is not such a decision: when a lane reports a step only a human
 can do, queue it for its collector (`track-work` §5): an action for the
 `(HUMAN):` collector of that issue's milestone, else epic, else repository;

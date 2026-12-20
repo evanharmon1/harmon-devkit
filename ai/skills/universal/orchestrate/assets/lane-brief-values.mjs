@@ -135,7 +135,7 @@ export function buildBriefValues({ plan, lane, facts, nonce, at, generation, act
   const postBudgetFixGateText = `task ${roundDocs} + targeted tests for touched files + task ${secretScan} (PR CI remains authoritative)`
   const maxConcurrentFullGatesText = maxConcurrentFullGates === null
     ? 'unbounded (bounded only by max_parallel_agents)'
-    : `${maxConcurrentFullGates} concurrent full gate run(s) per slate (orchestrator-held)`
+    : `${maxConcurrentFullGates} concurrent full gate run(s) per slate`
   const deadline = new Date(Date.parse(at) + profile.caps.wall_clock_min * 60000).toISOString().replace(/\.000Z$/, 'Z')
   const projection = `rigor ${profile.rigor} (${profile.rigor_source}); caps ${JSON.stringify(profile.caps)}; breadth ${JSON.stringify(profile.breadth)}; tiers ${JSON.stringify(profile.role_tiers)}; strategy ${profile.strategy} (${profile.strategy_source}); projection file ${runDir}/policy.json`
   const sentinelPrefixes = { ready: 'MERGE-READY', handoff: 'DRAFT-PUBLISHED', blocked: 'BLOCKED' }
