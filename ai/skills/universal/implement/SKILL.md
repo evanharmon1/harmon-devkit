@@ -797,13 +797,28 @@ publishing.
     --version <version> --effort <effort>   # omit --effort only for a harness that declares no efforts
   ```
 
-  It validates before writing anything — the harness exists, a fixed
-  harness's family matches, the family, line and version exist, the version
-  exists (including a retired version when that is what actually ran), and the
-  effort is one the harness declares — and refuses an unknown value rather
-  than guessing one. Recording a retired version emits a warning and never
-  makes it eligible for routing or execution: these four values are an
-  after-the-fact record, not a model selector. A harness whose registry entry
+  Before drafting the body, run `validate` with the same registry and model
+  arguments (omit `--repo`, `--pr` and `--issue`). For an unlisted line or
+  family, pass the operator's explicit `--tier <tier>` to both `validate`
+  and `apply`. Never infer that declaration from a routing label. An unlisted
+  version of a registered line inherits the line's tier.
+
+  An unlisted model does not block publication. Read the JSON lines on stderr
+  with `warning` equal to `unregistered-model` and record every label in
+  `unregistered` and the reported `tier` in the PR body. When `tier_verified`
+  is false, mark the operator's tier **unverified**. Explicitly name any role
+  tier or reviewer-independence rule that could not be checked and why.
+  `apply` creates a missing model label only if its slug is absent across
+  the entire registry for that label family. It reports each
+  creation as a `created-model-label` warning with its `label`. Keep those
+  warnings in the handoff. Registered labels still require the normal setup
+  task. An organization owner must provision missing issue-field options
+  before any write.
+
+  An unknown harness, a fixed-family mismatch or an effort outside the
+  harness or listed version's supported efforts is refused before writing.
+  Superseded and retired versions remain recordable with a warning. Recording
+  a model never grants routing eligibility. A harness whose registry entry
   declares **no** verified `efforts` (`claude-code-glm`, for one) records the other
   three values and leaves `model-effort` unset, printing `model-effort not
   recorded: harness <slug> declares no verified efforts`; a harness that does

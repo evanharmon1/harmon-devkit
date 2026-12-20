@@ -3213,11 +3213,20 @@ that loops indefinitely:
    **Re-check the implementer record before the gate** (harmon-devkit#1262).
    The PR must carry exactly one `model-family:*`, `model:*` and
    `model-version:*` label and at most one `model-effort:*`, and the
-   re-check is **existence-only**: each value must still exist in the agent
-   registry. A version retired since the draft opened does not block — the
-   record states what ran, and retired versions stay provisioned so history
-   keeps its values — but a value that no longer exists at all does. A
-   missing effort blocks only when `--harness` names a harness that declares
+   re-check is read-only. An unlisted model does not block. Match every
+   `unregistered-model` warning to the PR disclosure, including the inherited
+   line tier for a new version or the **unverified** operator tier for a new
+   line or family. The latter is recorded in the body, so `check` reports
+   a null tier for it. Confirm the disclosure names any role tier or
+   reviewer-independence rule that could not be checked. A superseded or
+   retired version remains a valid historical record. Disclose a
+   `harness-family-mismatch` warning with the recorded and current families
+   in the PR body. A later family change does not block promotion. For recorded efforts,
+   `check` requires membership in the registry effort ladder. Disclose any
+   `harness-effort-mismatch` or `version-effort-mismatch` warning in the PR
+   body with the harness, model and recorded effort. Current restrictions
+   may postdate the run, so these warnings do not block promotion. A missing effort
+   blocks only when `--harness` names a harness that declares
    efforts; an implementer whose harness declares none records no effort. Run the implement skill's asset —
    resolved from `.agents/skills/implement`, then `.claude/skills/implement`,
    then `ai/skills/universal/implement` — with the registry read from the
@@ -3230,7 +3239,7 @@ that loops indefinitely:
    ```
 
    This is the second precondition in the order stated above. Exit 0 is the only pass. Exit 1 (missing, duplicated, or
-   nonexistent values) and exit 2 (an unreadable registry or label read) both
+   invalid values) and exit 2 (an unreadable registry or label read) both
    leave the PR draft with a blocker naming the record; never write or
    "fix" a value here from anything but the implementer's attested values,
    which `/implement` step 8 (or the orchestrator, for a harness that cannot

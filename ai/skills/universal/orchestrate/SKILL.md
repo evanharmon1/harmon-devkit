@@ -1207,9 +1207,24 @@ writes on behalf of a lane whose harness cannot write labels** — an Antigravit
 lane, or any lane briefed not to touch GitHub — by running the same asset's
 `apply` with the lane's PR, its issue, and the dispatch-attested values; the
 same applies whenever the orchestrator itself opened the lane's draft PR.
-`apply` validates the values against the registry first and refuses
-an unknown value rather than guessing one; a refusal is a blocker to report,
-not a value to fill in. A harness whose registry entry declares no `efforts`
+At PR-open confirmation, compare the record with the dispatch attestation.
+An unlisted version, line or family does not block. Confirm the PR body
+discloses every `unregistered-model` warning's `unregistered` values. An
+unlisted version inherits its registered line's tier. For an unlisted line
+or family, supply the operator's `--tier` to `validate` and `apply`, record it
+as **unverified** in the PR body and name any role tier or reviewer-independence
+rule that could not be checked. A read-only `check` cannot recover that
+declaration from labels. Compare it with the operator's input. Report any
+`created-model-label` warnings to the lane. A missing organization field
+option requires the organization owner to add it before retrying.
+
+An unknown harness still blocks. Fixed-family and effort restrictions apply
+to new records. Disclose a `harness-family-mismatch` warning with both the
+recorded family and the harness's current family. For a historical effort on the
+registry ladder, disclose any `harness-effort-mismatch` or
+`version-effort-mismatch` warning from `check` in the PR body with the
+harness, model and recorded effort. A harness whose
+registry entry declares no `efforts`
 (a `claude-code-glm` lane, for example) records family, model and version only and leaves
 `model-effort` unset — pass no `--effort` and never invent one — while a
 harness that declares efforts still owes one from its list. On an
