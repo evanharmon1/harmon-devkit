@@ -2064,6 +2064,49 @@ for (const tc of corpus.invalid) {
     assert.equal(cli.stderr.trimEnd().includes("\n"), false, `${tc.name}: CLI stderr diagnostic must stay single-line`);
   }
 }
+// Verify U+2028 (line separator) and U+2029 (paragraph separator) in unknown keys
+// are escaped so diagnostics stay single-line on both [session_defaults] and teardown_after_merge.
+for (const [codePoint, hex] of [[0x2028, "2028"], [0x2029, "2029"]]) {
+  const sepChar = String.fromCharCode(codePoint);
+  const sepEsc = `\\u${hex}`;
+  const cases = [
+    {
+      label: `session_defaults-u${hex}`,
+      toml: `[session_defaults]\n"bad${sepEsc}key" = true\n`,
+      directDoc: { session_defaults: { [`bad${sepChar}key`]: true } },
+      expectedToken: `"bad${sepEsc}key"`,
+    },
+    {
+      label: `teardown-u${hex}`,
+      toml: `[session_defaults]\nteardown_after_merge = { "bad${sepEsc}sub" = true }\n`,
+      directDoc: { session_defaults: { teardown_after_merge: { [`bad${sepChar}sub`]: true } } },
+      expectedToken: `"bad${sepEsc}sub"`,
+    },
+  ];
+  for (const uc of cases) {
+    let thrown = null;
+    assert.throws(
+      () => resolveSessionDefaults(uc.directDoc),
+      (err) => {
+        thrown = err;
+        return err instanceof PolicyError && err.message.includes(uc.expectedToken);
+      },
+      `${uc.label}: expected escaped ${uc.expectedToken}`,
+    );
+    for (const forbidden of ["\n", "\r", sepChar]) {
+      assert.equal(thrown.message.includes(forbidden), false, `${uc.label}: PolicyError message must stay single-line`);
+    }
+    const tmpFile = path.join(scratchDir, `sd-invalid-${uc.label}.toml`);
+    writeFileSync(tmpFile, composeToml("v2", uc.toml));
+    const cli = spawnSync(process.execPath, [readerPath, "resolve", "--policy", tmpFile, "--json"], { encoding: "utf8" });
+    assert.equal(cli.status, 1, `${uc.label}: CLI must exit 1, got ${cli.status} (${cli.stderr})`);
+    assert.ok(cli.stderr.includes(uc.expectedToken), `${uc.label}: CLI stderr missing ${uc.expectedToken}: ${cli.stderr}`);
+    const stderrBody = cli.stderr.trimEnd();
+    for (const forbidden of ["\n", "\r", sepChar]) {
+      assert.equal(stderrBody.includes(forbidden), false, `${uc.label}: CLI stderr diagnostic must stay single-line`);
+    }
+  }
+}
 for (const requiredName of [
   "unknown-key-removed-end-condition",
   "unknown-key-removed-end-merge-ready-count",
@@ -2155,23 +2198,51 @@ assert.equal(v3MbResolved.source, "merge-base");
 assert.deepEqual(v3MbResolved.session_defaults.status_board_cadence_minutes, { value: 60, source: "default" });
 console.log("  ✓ new-reader-on-both-sides checks passed across v2, v3, absent-base, and CLI paths");
 
-// 5. validateResolvedPolicy backward compatibility and tamper refusal.
+// 5. validateResolvedPolicy backward compatibility (including 0834c35e retired keys) and tamper refusal.
 const olderProjection = structuredClone(resolvePolicy(parseToml(v2BaseText)));
 delete olderProjection.session_defaults;
 validateResolvedPolicy(olderProjection);
+
+// Resolved policy shaped like the 0834c35e reader's output (carrying the three retired
+// end-condition keys) must be accepted with those three keys ignored and absent from the return value.
+const prevReaderDefault = structuredClone(resolvePolicy(parseToml(v2BaseText)));
+prevReaderDefault.session_defaults.end_condition = "slate-done";
+prevReaderDefault.session_defaults.end_merge_ready_count = null;
+prevReaderDefault.session_defaults.end_wall_clock_minutes = null;
+const validatedPrevDefault = validateResolvedPolicy(prevReaderDefault);
+assertNoRemovedKeys(validatedPrevDefault.session_defaults, "validatedPrevDefault.session_defaults");
+assert.deepEqual(validatedPrevDefault.session_defaults, DEFAULT_SESSION_DEFAULTS);
+assert.equal(prevReaderDefault.session_defaults.end_condition, "slate-done", "validator must not mutate caller input");
+
+const prevReaderNonDefault = structuredClone(
+  resolvePolicy(parseToml(`${v2BaseText}\n[session_defaults]\non_usage_limit = "switch-family"\n`)),
+);
+prevReaderNonDefault.session_defaults.end_condition = "wall-clock";
+prevReaderNonDefault.session_defaults.end_merge_ready_count = null;
+prevReaderNonDefault.session_defaults.end_wall_clock_minutes = 240;
+const validatedPrevNonDefault = validateResolvedPolicy(prevReaderNonDefault);
+assertNoRemovedKeys(validatedPrevNonDefault.session_defaults, "validatedPrevNonDefault.session_defaults");
+assert.equal(validatedPrevNonDefault.session_defaults.on_usage_limit, "switch-family");
+
+const tamperedUnknownKey = structuredClone(prevReaderDefault);
+tamperedUnknownKey.session_defaults.unknown_extra = true;
+assert.throws(
+  () => validateResolvedPolicy(tamperedUnknownKey),
+  (err) => err instanceof PolicyError && err.message.includes('unknown key(s): "unknown_extra"'),
+);
+
+const tamperedPrevMissingCurrent = structuredClone(prevReaderDefault);
+delete tamperedPrevMissingCurrent.session_defaults.status_board_cadence_minutes;
+assert.throws(
+  () => validateResolvedPolicy(tamperedPrevMissingCurrent),
+  (err) => err instanceof PolicyError && err.message.includes("session_defaults is incomplete or noncanonical"),
+);
 
 const tamperedMissingKey = structuredClone(resolvePolicy(parseToml(v2BaseText)));
 delete tamperedMissingKey.session_defaults.status_board_cadence_minutes;
 assert.throws(
   () => validateResolvedPolicy(tamperedMissingKey),
   (err) => err instanceof PolicyError && err.message.includes("session_defaults is incomplete or noncanonical"),
-);
-
-const tamperedRemovedKey = structuredClone(resolvePolicy(parseToml(v2BaseText)));
-tamperedRemovedKey.session_defaults.end_condition = "slate-done";
-assert.throws(
-  () => validateResolvedPolicy(tamperedRemovedKey),
-  (err) => err instanceof PolicyError && err.message.includes('unknown key(s): "end_condition"'),
 );
 
 const tamperedTeardownBranchWithoutWorktree = structuredClone(resolvePolicy(parseToml(v2BaseText)));

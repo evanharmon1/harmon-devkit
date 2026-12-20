@@ -346,6 +346,17 @@ const SESSION_DEFAULT_SCALAR_ENUM_KEYS = Object.freeze([
 ]);
 const SESSION_DEFAULT_BOOL_KEYS = Object.freeze(["refill_freed_slot", "run_retro"]);
 const SESSION_DEFAULT_BOUNDED_INT_KEYS = Object.freeze(["status_board_cadence_minutes"]);
+const RETIRED_RESOLVED_SESSION_DEFAULT_KEYS = new Set([
+  "end_condition",
+  "end_merge_ready_count",
+  "end_wall_clock_minutes",
+]);
+
+function formatUnknownKeys(keys) {
+  return keys
+    .map((key) => JSON.stringify(key).replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029"))
+    .join(", ");
+}
 
 function defaultSessionDefaults() {
   return {
@@ -374,7 +385,7 @@ export function resolveSessionDefaults(doc) {
   const unknownKeys = Object.keys(table).filter((key) => !SESSION_DEFAULT_KEY_SET.has(key));
   if (unknownKeys.length > 0) {
     throw new PolicyError(
-      `[session_defaults] contains unknown key(s): ${unknownKeys.map((key) => JSON.stringify(key)).join(", ")}; allowed keys are [${SESSION_DEFAULT_KEYS.join(", ")}]`,
+      `[session_defaults] contains unknown key(s): ${formatUnknownKeys(unknownKeys)}; allowed keys are [${SESSION_DEFAULT_KEYS.join(", ")}]`,
     );
   }
   for (const key of SESSION_DEFAULT_SCALAR_ENUM_KEYS) {
@@ -441,7 +452,7 @@ export function resolveSessionDefaults(doc) {
     const unknownSubKeys = Object.keys(sub).filter((key) => !SESSION_DEFAULT_TEARDOWN_KEY_SET.has(key));
     if (unknownSubKeys.length > 0) {
       throw new PolicyError(
-        `[session_defaults].teardown_after_merge contains unknown key(s): ${unknownSubKeys.map((key) => JSON.stringify(key)).join(", ")}; ` +
+        `[session_defaults].teardown_after_merge contains unknown key(s): ${formatUnknownKeys(unknownSubKeys)}; ` +
           `allowed keys are [${SESSION_DEFAULT_TEARDOWN_KEYS.join(", ")}]`,
       );
     }
@@ -3515,6 +3526,18 @@ export function validateResolvedPolicy(policy) {
   }
   const profile = { rounds: rounds.policy, breadth: breadth.policy, tier_escalation: rigor.tier_escalation };
   if (spend.policy !== null) profile.spend = spend.policy;
+  const hasSessionDefaults = Object.hasOwn(policy, "session_defaults");
+  const hasRetiredSessionDefaults =
+    hasSessionDefaults &&
+    isPlainTable(policy.session_defaults) &&
+    Object.keys(policy.session_defaults).some((key) => RETIRED_RESOLVED_SESSION_DEFAULT_KEYS.has(key));
+  const normalizedSessionDefaults = hasRetiredSessionDefaults
+    ? Object.fromEntries(
+        Object.entries(policy.session_defaults).filter(
+          ([key]) => !RETIRED_RESOLVED_SESSION_DEFAULT_KEYS.has(key),
+        ),
+      )
+    : policy.session_defaults;
   const doc = {
     rigor_order: CANONICAL_RIGOR_ORDER,
     default_rigor: rigor.level,
@@ -3534,7 +3557,7 @@ export function validateResolvedPolicy(policy) {
       [name, { [convergence[name]?.kind]: convergence[name]?.list }])),
     default_strategy: strategy.name,
     strategy: { [strategy.name]: strategy },
-    ...(Object.hasOwn(policy, "session_defaults") ? { session_defaults: policy.session_defaults } : {}),
+    ...(hasSessionDefaults ? { session_defaults: normalizedSessionDefaults } : {}),
     ...(policy.tier_matrix == null ? {} : { tier: { matrix: policy.tier_matrix } }),
     ...(policy.run ? {
       run: {
@@ -3600,10 +3623,10 @@ export function validateResolvedPolicy(policy) {
       throw new PolicyError(`resolved policy roles.${role}.${key} is incomplete or noncanonical`);
     }
   }
-  if (Object.hasOwn(policy, "session_defaults") && !isDeepStrictEqual(policy.session_defaults, checked.session_defaults)) {
+  if (hasSessionDefaults && !isDeepStrictEqual(normalizedSessionDefaults, checked.session_defaults)) {
     throw new PolicyError("resolved policy session_defaults is incomplete or noncanonical");
   }
-  return policy;
+  return hasRetiredSessionDefaults ? { ...policy, session_defaults: normalizedSessionDefaults } : policy;
 }
 
 function resolveGoverningPolicy(doc, opts) {
