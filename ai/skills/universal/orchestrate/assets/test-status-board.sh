@@ -1,819 +1,589 @@
 #!/usr/bin/env bash
-# Offline snapshot and invariant tests for the read-only status board renderer.
+# ai/skills/universal/orchestrate/assets/test-status-board.sh — regression tests
+# for the reduced, projection-backed status board renderer (status-board.mjs)
+# and the durable fields added to resume-slate.mjs.
 set -euo pipefail
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_PREFIX
 
-asset_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
-repo_root="$(cd "$asset_dir/../../../../.." && pwd -P)"
-update_snapshots="${UPDATE_STATUS_BOARD_SNAPSHOTS:-0}"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SOURCE_ROOT="$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel)"
+FIXTURES_DIR="$SCRIPT_DIR/fixtures/status-board"
 
-node --input-type=module - "$asset_dir" "$repo_root" "$update_snapshots" <<'NODE'
+command -v node >/dev/null 2>&1 || {
+    echo "TEST FAIL: node is required" >&2
+    exit 1
+}
+command -v git >/dev/null 2>&1 || {
+    echo "TEST FAIL: git is required" >&2
+    exit 1
+}
+
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+
+# Copy tools into an isolated git root, mirroring test-dev-flow-monitor.sh.
+tool_root="${tmp}/tool-root"
+mkdir -p "$tool_root"
+cp -R "${SOURCE_ROOT}/ai" "$tool_root/ai"
+cp "${SOURCE_ROOT}/.devflow.toml" "${SOURCE_ROOT}/agent-registry.json" "$tool_root/"
+git init -q -b main "$tool_root"
+git -C "$tool_root" add ai .devflow.toml agent-registry.json
+git -C "$tool_root" -c user.name=test -c user.email=test@example.test commit -qm 'isolated status-board tools'
+git -C "$tool_root" update-ref refs/remotes/origin/main HEAD
+git -C "$tool_root" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
+
+echo "=== ai/skills/universal/orchestrate/assets/status-board.mjs tests ==="
+
+node --input-type=module - "$tool_root" "$FIXTURES_DIR" "$tmp" "$SOURCE_ROOT" <<'NODE'
 import assert from 'node:assert/strict'
-import { createHash } from 'node:crypto'
 import { execFileSync, spawnSync } from 'node:child_process'
-import {
-  mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync,
-} from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join, relative } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 
-const [assetDir, repoRoot, updateFlag] = process.argv.slice(2)
-const updateSnapshots = updateFlag === '1'
-const boardScript = join(assetDir, 'status-board.mjs')
-const resumeScript = join(assetDir, 'resume-slate.mjs')
-const fixturesDir = join(assetDir, 'fixtures', 'status-board')
-const supportDir = join(assetDir, '..', '..', 'dev-flow-support', 'assets')
+const [tools, fixturesDir, temporary, sourceRoot] = process.argv.slice(2)
+process.argv[1] = tools
+const assets = join(tools, 'ai/skills/universal/orchestrate/assets')
+const statusBoardPath = join(assets, 'status-board.mjs')
+const schemaFixtures = join(tools, 'ai/schemas/fixtures')
 
+const { chainDigest } = await import(join(assets, '../../dev-flow-support/assets/run-record.mjs'))
+const { buildBriefValues } = await import(join(assets, 'lane-brief-values.mjs'))
 const {
-  ATTENTION_RULES,
   GLYPHS,
   LANE_TABLE_COLUMNS,
   PART_ORDER,
   SESSION_DEFAULTS,
-  STYLES,
-  projectStatusBoard,
+  loadSlateProjection,
+  renderBoardFromProjection,
   renderStatusBoard,
-  resolveSessionDefaults,
-} = await import(pathToFileURL(boardScript))
-const { chainDigest } = await import(pathToFileURL(join(supportDir, 'run-record.mjs')))
+} = await import(statusBoardPath)
 
+const save = (file, data) => {
+  mkdirSync(join(file, '..'), { recursive: true })
+  writeFileSync(file, typeof data === 'string' ? data : JSON.stringify(data, null, 2))
+}
+const readJson = file => JSON.parse(readFileSync(file, 'utf8'))
+const snapshotTree = dir => readdirSync(dir, { withFileTypes: true })
+  .sort((a, b) => a.name.localeCompare(b.name))
+  .flatMap(entry => entry.isDirectory()
+    ? snapshotTree(join(dir, entry.name))
+    : [[join(dir, entry.name), readFileSync(join(dir, entry.name), 'base64')]])
+
+const pass = name => console.log(`  PASS: ${name}`)
 const EMOJI_RE = /\p{Extended_Pictographic}|\uFE0F|\u200D/u
-const SHA_A = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
-const SHA_B = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
-const SHA_C = 'cccccccccccccccccccccccccccccccccccccccc'
 
-function git(cwd, ...args) {
-  return execFileSync('git', ['-C', cwd, ...args], {
-    encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'pipe'],
-  }).trim()
+const runTemplate = readJson(join(schemaFixtures, 'run.schema/valid/fresh-kickoff.json'))
+const briefTemplate = readFileSync(join(schemaFixtures, 'brief.envelope/valid/minimal.md'), 'utf8')
+const baseBriefFacts = JSON.parse(briefTemplate.match(/```json\n([\s\S]*?)\n```/)[1])
+const interactivePlanTemplate = readJson(join(schemaFixtures, 'plan/valid/interactive.json'))
+
+const ALL_STAGES = ['kickoff', 'claim', 'implement', 'verify', 'challenge', 'review', 'security', 'integration']
+
+function createRepo(name, branches = ['main']) {
+  const repo = join(temporary, name)
+  mkdirSync(repo, { recursive: true })
+  const git = (...args) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8' }).trim()
+  const commit = msg => git('-c', 'user.name=test', '-c', 'user.email=test@example.test', 'commit', '--allow-empty', '-qm', msg)
+  git('init', '-q', '-b', branches[0])
+  writeFileSync(join(repo, 'agent-registry.json'), JSON.stringify({ finders: [{ trusted_actor_id: '424242' }] }))
+  git('add', 'agent-registry.json')
+  commit('initial registry')
+  const baseHead = git('rev-parse', 'HEAD')
+  for (const branch of branches.slice(1)) {
+    git('branch', branch, baseHead)
+  }
+  return { repo, root: join(repo, '.git/dev-flow-v2'), git, commit, baseHead }
 }
 
-function makeTempRepo() {
-  const dir = mkdtempSync(join(tmpdir(), 'status-board-test-'))
-  git(dir, 'init', '-b', 'main')
-  git(dir, 'config', 'user.email', 'test@example.com')
-  git(dir, 'config', 'user.name', 'Test User')
-  writeFileSync(join(dir, 'README.md'), 'fixture\n')
-  git(dir, 'add', 'README.md')
-  git(dir, 'commit', '-m', 'chore: init')
-  const baseSha = git(dir, 'rev-parse', 'HEAD')
-  const stateDir = join(dir, '.git', 'dev-flow-v2')
-  mkdirSync(stateDir, { recursive: true })
-  return { dir, baseSha, stateDir }
-}
-
-function writeJson(file, value) {
-  mkdirSync(join(file, '..'), { recursive: true })
-  writeFileSync(file, `${JSON.stringify(value, null, 2)}\n`)
-}
-
-function writePlan(stateDir, slateId, createdAt, plan) {
-  const normalizedPlan = {
+function makePlanDoc({ slateId, at, baseSha, repo, issues, lanes, retainedLanes = [], mergeQueue = [], caps, parallelCap = 4, maxInFlight = 4 }) {
+  const basePolicy = structuredClone(interactivePlanTemplate.revisions[0].plan.policy)
+  if (caps) basePolicy.caps = { ...basePolicy.caps, ...caps }
+  basePolicy.breadth = {
+    ...basePolicy.breadth,
+    max_parallel_agents: parallelCap,
+    max_in_flight: maxInFlight,
+  }
+  const plan = {
+    ...(repo !== undefined ? { repo } : {}),
+    base_sha: baseSha,
+    policy: basePolicy,
+    dispatcher: { kind: 'interactive', parallel_cap: parallelCap, foreman_max_parallel: null },
+    issues,
     overlaps: [],
-    ...plan,
-    dispatcher: {
-      kind: 'interactive',
-      foreman_max_parallel: null,
-      parallel_cap: plan.dispatcher?.parallel_cap ?? 3,
-      ...plan.dispatcher,
-    },
-    issues: plan.issues.map(entry => ({
-      ...entry,
-      candidate_files: entry.verdict === 'done'
-        ? (entry.candidate_files ?? [])
-        : (entry.candidate_files?.length ? entry.candidate_files : [`docs/issue-${entry.number}.md`]),
-    })),
-    lanes: plan.lanes.map(lane => ({
-      expansions: [],
-      ...lane,
-      fence: [`docs/issue-${lane.issue}.md`],
-    })),
+    lanes,
+    ...(mergeQueue.length > 0 ? { merge_queue: mergeQueue } : {}),
+    ...(retainedLanes.length > 0 ? { retained_lanes: retainedLanes } : {}),
   }
-  const planFile = join(stateDir, 'slates', slateId, 'plan.json')
-  const revision = {
-    seq: 0,
-    prev_digest: 'genesis',
-    at: createdAt,
-    reason: 'initial slate',
-    plan: normalizedPlan,
-  }
-  revision.digest = chainDigest(revision, 'genesis')
-  writeJson(planFile, {
-    schema: 1,
-    slate_id: slateId,
-    revisions: [revision],
-  })
+  const rev = { seq: 0, prev_digest: 'genesis', at, reason: 'fixture slate', plan }
+  rev.digest = chainDigest({ seq: rev.seq, at: rev.at, reason: rev.reason, plan: rev.plan }, 'genesis')
+  return { schema: 1, slate_id: slateId, revisions: [rev] }
 }
 
-function makeTransitions(startedAt, targetStage, targetEnteredAt, targetExit = null, skipChallenge = false) {
-  const fullOrder = skipChallenge
-    ? ['kickoff', 'claim', 'implement', 'verify', 'review', 'security', 'integration']
-    : ['kickoff', 'claim', 'implement', 'verify', 'challenge', 'review', 'security', 'integration']
-  const idx = fullOrder.indexOf(targetStage)
-  assert.ok(idx >= 0, `unknown targetStage: ${targetStage}`)
-  const startMs = Date.parse(startedAt)
-  const list = []
-  for (let i = 0; i <= idx; i += 1) {
-    const stage = fullOrder[i]
-    const entered = i === idx ? targetEnteredAt : new Date(startMs + i * 60000).toISOString().replace('.000Z', 'Z')
-    const entry = { stage, entered_at: entered }
-    if (i < idx) entry.exit = 'completed'
-    else if (targetExit) entry.exit = targetExit
-    list.push(entry)
-  }
-  return list
-}
-
-function writeRun(stateDir, slateId, runId, branch, opts = {}) {
-  const runDir = join(stateDir, 'runs', runId)
-  mkdirSync(runDir, { recursive: true })
-  writeFileSync(join(runDir, 'owner-slate'), `${slateId}\n`)
-  writeJson(join(runDir, 'branch.json'), { version: 1, run_id: runId, branch })
-  const startedAt = opts.started_at ?? '2026-12-20T04:00:00Z'
-  const stageTransitions = opts.stage_transitions ?? makeTransitions(
-    startedAt,
-    opts.stage ?? 'implement',
-    opts.stage_entered_at ?? startedAt,
-    opts.stage_exit ?? null,
-    Boolean(opts.skip_challenge),
-  )
-  const receipts = stageTransitions
-    .filter(t => ['challenge', 'review', 'integration'].includes(t.stage))
-    .map(t => ({ kind: 'transition', stage: t.stage, entered_at: t.entered_at }))
-  const pr = opts.pr ?? null
-  const prBindings = []
+function seedRun({
+  repoCtx,
+  slateId,
+  plan,
+  lane,
+  stage,
+  nonce = 'a1',
+  startedAt = '2026-12-20T09:00:00Z',
+  pr = null,
+  outcome = null,
+  promotion = null,
+  status = null,
+  statusHead = null,
+  adjudicated = {},
+  stageSequence = null,
+  skipBrief = false,
+  fenceNotes = undefined,
+}) {
+  const { repo, root, baseHead } = repoCtx
+  const runDir = join(root, 'runs', lane.run_id)
+  const pointer = join(root, 'active', `${createHash('sha256').update(lane.branch).digest('hex')}.json`)
+  const run = structuredClone(runTemplate)
+  run.run_id = lane.run_id
+  run.started_at = startedAt
+  const seq = stageSequence ?? ALL_STAGES.slice(0, ALL_STAGES.indexOf(stage) + 1)
+  run.stage_transitions = seq.map((st, idx) => ({
+    stage: st,
+    entered_at: `2026-12-20T09:0${idx}:00Z`,
+    ...(idx < seq.length - 1 || outcome !== null ? { exit: idx < seq.length - 1 ? 'fixture stage passed' : `ended: ${outcome}` } : {}),
+  }))
+  run.receipts = run.stage_transitions.slice(1).map(({ stage: st, entered_at }) => ({ kind: 'transition', stage: st, entered_at }))
   if (pr) {
-    const boundAt = opts.pr_bound_at ?? stageTransitions.at(-1).entered_at
-    const fields = { number: pr.number, url: pr.url, bound_at: boundAt }
-    prBindings.push({ seq: 0, ...fields, prev_digest: 'genesis', digest: chainDigest(fields, 'genesis') })
+    run.pr = pr
+    const binding = { number: pr.number, url: pr.url, bound_at: '2026-12-20T09:10:00Z' }
+    run.pr_bindings = [{ seq: 0, ...binding, prev_digest: 'genesis', digest: chainDigest(binding, 'genesis') }]
   }
-  const outcome = opts.outcome ?? null
-  const outcomeTransitions = []
-  if (outcome) {
-    const at = opts.outcome_at ?? stageTransitions.at(-1).entered_at
-    const fields = { outcome, at }
-    outcomeTransitions.push({ seq: 0, ...fields, prev_digest: 'genesis', digest: chainDigest(fields, 'genesis') })
+  if (outcome !== null) {
+    run.outcome = outcome
+    const ot = { outcome, at: '2026-12-20T09:40:00Z' }
+    run.outcome_transitions = [{ seq: 0, ...ot, prev_digest: 'genesis', digest: chainDigest(ot, 'genesis') }]
   }
-  const doc = {
-    schema: 2,
-    run_id: runId,
-    initiated_by: 'human',
-    started_at: startedAt,
-    stage_transitions: stageTransitions,
-    receipts,
-    interventions: [],
-    outcome,
-    pr,
-    evidence_comments: [],
-    evidence_registrations: [],
-    pr_bindings: prBindings,
-    outcome_transitions: outcomeTransitions,
-    settlements: opts.settlements ?? [],
-    promotion: opts.promotion ?? null,
+  if (promotion) {
+    run.promotion = promotion
   }
-  if (opts.checker_cycle_receipts) doc.checker_cycle_receipts = opts.checker_cycle_receipts
-  writeJson(join(runDir, 'run.json'), doc)
-  return runDir
-}
-
-function writeBrief(stateDir, slateId, runId, nonce, facts) {
-  const file = join(stateDir, 'slates', slateId, 'orchestrator', runId, nonce, 'lane-brief.md')
-  mkdirSync(join(file, '..'), { recursive: true })
-  const content = [
-    `# Lane brief — ${runId}`,
-    '',
-    '<!-- BEGIN SCHEMA-BOUND ENVELOPE FACTS -->',
-    '',
-    '```json',
-    JSON.stringify(facts),
-    '```',
-    '',
-    '<!-- END SCHEMA-BOUND ENVELOPE FACTS -->',
-    '',
-  ].join('\n')
-  writeFileSync(file, content)
-}
-
-function writeLaneStatus(runDir, nonce, doc) {
-  writeJson(join(runDir, `lane-status-${nonce}.json`), {
-    state: 'working',
-    seq: 1,
-    request_id: null,
-    stage: 'implement',
-    round: 0,
-    head: SHA_A,
-    updated_at: '2026-12-20T07:00:00Z',
-    summary: 'in progress',
-    ...doc,
-  })
-}
-
-function writeAdjudication(runDir, runId, stage, round, entries) {
-  writeJson(join(runDir, 'adjudications', `${stage}-r${round}.json`), {
-    schema: 2,
-    run_id: runId,
-    stage,
-    round,
-    reviewed_head: SHA_A,
-    adjudications: entries,
-  })
-}
-
-function writePass(runDir, filename, doc) {
-  writeJson(join(runDir, 'passes', filename), doc)
-}
-
-function makePolicy(overrides = {}) {
-  return {
-    rigor: 'standard',
-    rigor_source: 'default',
-    caps: {
-      challenge: 3,
-      review: 3,
-      integration: 3,
-      remediation: 3,
-      min_rounds: 1,
-      wall_clock_min: 360,
-    },
-    breadth: {
-      max_agent_runs: 12,
-      max_parallel_agents: 3,
-      max_in_flight: 9,
-    },
-    strategy: 'plan',
-    strategy_source: 'default_strategy',
-    role_tiers: {
-      orchestrator: 'apex',
-      implementer: 'standard',
-      challenger: 'standard',
-      reviewer: 'standard',
-      integrator: 'economy',
-    },
-    operator_pins: [],
-    ...overrides,
-  }
-}
-
-function snapshotTree(rootDir) {
-  const out = new Map()
-  function walk(dir) {
-    for (const name of readdirSync(dir).sort()) {
-      const full = join(dir, name)
-      const st = statSync(full)
-      if (st.isDirectory()) {
-        walk(full)
-      } else {
-        const hash = createHash('sha256').update(readFileSync(full)).digest('hex')
-        out.set(relative(rootDir, full), `${st.size}:${hash}`)
+  let regPrev = 'genesis'
+  let regSeq = 0
+  for (const [adjStage, count] of Object.entries(adjudicated)) {
+    for (let r = 1; r <= count; r += 1) {
+      save(join(runDir, 'adjudications', `${adjStage}-r${r}.json`), {
+        schema: 2, run_id: lane.run_id, stage: adjStage, round: r, reviewed_head: baseHead, adjudications: [],
+      })
+      if (outcome !== null) {
+        const commentId = String(2000000000 + regSeq + 1)
+        const digestHex = `sha256:${createHash('sha256').update(`${lane.run_id}:${adjStage}:${r}`).digest('hex')}`
+        const marker = { run_id: lane.run_id, stage: adjStage, destination: 'issue', round: r, sequence: 1 }
+        run.evidence_comments.push({ id: commentId, author_actor_id: 424242, login: 'fixture-bot', digest: digestHex, marker })
+        const regContent = {
+          id: commentId,
+          author_actor_id: 424242,
+          login: 'fixture-bot',
+          payload_digest: digestHex,
+          marker,
+          registered_at: `2026-12-20T09:2${r}:00Z`,
+        }
+        const regDigest = chainDigest(regContent, regPrev)
+        run.evidence_registrations.push({ seq: regSeq, digest: regDigest, prev_digest: regPrev, ...regContent })
+        regPrev = regDigest
+        regSeq += 1
       }
     }
   }
-  walk(rootDir)
-  return out
-}
+  save(join(runDir, 'run.json'), run)
+  save(join(runDir, 'owner-slate'), slateId)
+  save(join(runDir, 'branch.json'), { version: 1, run_id: lane.run_id, branch: lane.branch })
+  save(pointer, { version: 1, run_id: lane.run_id, branch: lane.branch, generation: 1, registry_revision: baseHead })
 
-function parseBoardParts(output) {
-  const blocks = output.trimEnd().split('\n\n')
-  const located = []
-  let idx = 0
-  for (const block of blocks) {
-    if (idx === 0 && !block.startsWith('| ') && !block.startsWith('╭─') && !block.startsWith('Links') && !block.startsWith('Needs you')) {
-      located.push({ kind: 'slate-bar', block })
-    } else if (block.startsWith('| ')) {
-      located.push({ kind: 'lane-table', block })
-    } else if (block.startsWith('╭─ ')) {
-      const firstLine = block.split('\n')[0]
-      const isAttention = ATTENTION_RULES.some(rule => firstLine.startsWith(`╭─ ${rule}: `))
-      located.push({ kind: isAttention ? 'attention-cards' : 'lane-cards', block })
-    } else if (block.startsWith('Links\n') || block === 'Links') {
-      located.push({ kind: 'links', block })
-    } else if (block.startsWith('Needs you:')) {
-      located.push({ kind: 'needs-you', block })
-    } else {
-      throw new Error(`unrecognized board block:\n${block}`)
+  if (outcome === null && !skipBrief) {
+    const builderFacts = {
+      harness: 'other',
+      repo_tier: 'standard',
+      unit_kind: 'implementation',
+      worktree_path: repo,
+      ...Object.fromEntries([
+        'harness_text', 'effort', 'codex_model_id', 'codex_launch_flags', 'scratch_dir',
+        'gate_bounds_override', 'gate_commands', 'git_sandbox_note', 'known_environmental_failure',
+        'pr_title', 'verified_facts_and_rulings',
+      ].map(key => [key, 'fixture'])),
+      claim_handoff: { ...baseBriefFacts.claim_handoff, branch: lane.branch },
+      ...(fenceNotes ? { fence_notes: fenceNotes } : {}),
     }
-    idx += 1
-  }
-  return located
-}
-
-function assertPartOrder(output, style) {
-  const parts = parseBoardParts(output)
-  assert.ok(parts.length >= 3, 'board must have at least slate-bar, links, needs-you')
-  assert.equal(parts[0].kind, 'slate-bar', 'slate-bar must be first')
-  assert.equal(parts.at(-1).kind, 'needs-you', 'needs-you must be last')
-  const orderMap = {
-    'slate-bar': 0,
-    'lane-table': 1,
-    'lane-cards': 1,
-    'attention-cards': 2,
-    'links': 3,
-    'needs-you': 4,
-  }
-  let prevRank = -1
-  let sawTable = false
-  let sawLaneCards = false
-  let sawAttention = false
-  let sawLinks = false
-  for (const part of parts) {
-    const rank = orderMap[part.kind]
-    assert.ok(rank >= prevRank, `part ${part.kind} appeared out of fixed order`)
-    if (part.kind === 'slate-bar' || part.kind === 'lane-table' || part.kind === 'links' || part.kind === 'needs-you') {
-      assert.ok(rank > prevRank, `duplicate singleton part ${part.kind}`)
-    }
-    prevRank = rank
-    if (part.kind === 'lane-table') sawTable = true
-    if (part.kind === 'lane-cards') sawLaneCards = true
-    if (part.kind === 'attention-cards') sawAttention = true
-    if (part.kind === 'links') sawLinks = true
-  }
-  assert.ok(sawLinks, 'links part must be present')
-  if (style === 'table-only') {
-    assert.ok(sawTable, 'table-only must include lane-table')
-    assert.ok(!sawLaneCards, 'table-only must not include lane-cards')
-    assert.ok(!sawAttention, 'table-only must not include attention-cards')
-  } else if (style === 'cards-only') {
-    assert.ok(!sawTable, 'cards-only must not include lane-table')
-    assert.ok(sawLaneCards, 'cards-only must include lane-cards')
-  } else {
-    assert.ok(sawTable, 'combined must include lane-table')
-    assert.ok(!sawLaneCards, 'combined must not include lane-cards')
-  }
-  assert.doesNotMatch(output, /since the last board/i, 'must not contain a "since the last board" section')
-  return parts
-}
-
-function assertBoardInvariants(output, style, expectedLaneCount) {
-  const parts = assertPartOrder(output, style)
-  // No emoji in any aligned fixed-width block (slate bar, lane cards, attention cards).
-  for (const part of parts) {
-    if (part.kind === 'slate-bar' || part.kind === 'lane-cards' || part.kind === 'attention-cards') {
-      assert.ok(!EMOJI_RE.test(part.block), `emoji found inside fixed-width ${part.kind}:\n${part.block}`)
-    }
-    if (part.kind === 'lane-cards' || part.kind === 'attention-cards') {
-      const lines = part.block.split('\n')
-      const widths = new Set(lines.map(l => [...l].length))
-      assert.equal(widths.size, 1, `misaligned box widths in ${part.kind}:\n${part.block}`)
+    const { envelope } = buildBriefValues({
+      plan, lane, facts: builderFacts, nonce, at: startedAt, generation: 1,
+      active: pointer, runDir, defaultBranch: 'main',
+    })
+    save(
+      join(runDir, `lane-brief-${nonce}.md`),
+      briefTemplate.replace(/```json\n[\s\S]*?\n```/, '```json\n' + JSON.stringify(envelope) + '\n```'),
+    )
+    if (status) {
+      save(join(runDir, `lane-status-${nonce}.json`), {
+        seq: 1,
+        stage: stage === 'kickoff' ? 'implement' : stage,
+        round: 1,
+        head: statusHead ?? baseHead,
+        updated_at: '2026-12-20T10:00:00Z',
+        summary: `fixture ${status.state}`,
+        ...status,
+      })
     }
   }
-  // Exact 11 columns in lane table whenever table is rendered.
-  const tablePart = parts.find(p => p.kind === 'lane-table')
-  if (tablePart) {
-    const rows = tablePart.block.split('\n')
-    assert.equal(rows.length, expectedLaneCount + 2, 'table must have header, divider, and one row per lane')
-    const splitCells = row => row.slice(2, -2).split(' | ')
-    assert.deepEqual(splitCells(rows[0]), [...LANE_TABLE_COLUMNS], 'lane table columns must match fixed 11-column order')
-    for (const row of rows.slice(2)) {
-      const cells = splitCells(row)
-      assert.equal(cells.length, 11, `expected 11 cells, got ${cells.length}: ${row}`)
-      // Track column (index 3) uses only ●, ◉, ○ and never shows %.
-      assert.match(cells[3], /^[●◉○]+$/, `invalid track cell: ${cells[3]}`)
-      assert.ok(!cells[3].includes('%'), `track must never show percentage: ${cells[3]}`)
-    }
-  }
-  // Every #N named anywhere before Links must have a matching full URL in Links.
-  const linksPart = parts.find(p => p.kind === 'links')
-  const linksMap = new Map()
-  for (const line of linksPart.block.split('\n').slice(1)) {
-    const m = line.match(/^  (#\d+) (https:\/\/\S+)$/)
-    if (m) linksMap.set(m[1], m[2])
-  }
-  const beforeLinks = parts.filter(p => p.kind !== 'links' && p.kind !== 'needs-you').map(p => p.block).join('\n')
-  for (const match of beforeLinks.matchAll(/(?:^|[^A-Za-z0-9/])(#\d+)\b/g)) {
-    assert.ok(linksMap.has(match[1]), `reference ${match[1]} missing full URL in Links:\n${linksPart.block}`)
-  }
-  // Every non-empty Needs you entry carries a full URL on the same line.
-  const needsPart = parts.find(p => p.kind === 'needs-you')
-  if (needsPart.block !== 'Needs you: none') {
-    const needLines = needsPart.block.startsWith('Needs you:\n')
-      ? needsPart.block.split('\n').slice(1)
-      : [needsPart.block]
-    for (const line of needLines) {
-      assert.match(line, /https:\/\/\S+/, `needs-you line missing full URL: ${line}`)
-    }
-  }
-}
-
-function assertSnapshot(name, actual) {
-  const file = join(fixturesDir, `${name}.snap.txt`)
-  if (updateSnapshots) {
-    mkdirSync(fixturesDir, { recursive: true })
-    writeFileSync(file, actual)
-    return
-  }
-  const expected = readFileSync(file, 'utf8')
-  assert.equal(actual, expected, `snapshot mismatch for ${name} (${file})`)
+  return { runDir, pointer }
 }
 
 // ---------------------------------------------------------------------------
-// Fixture 1: Standard 3-lane slate (ready PR, integration w/ 2 P2, stalled)
+// 1. Structural contracts: constants, projection-only source, rejected flags
 // ---------------------------------------------------------------------------
-function buildStandardSlate(repo) {
-  const { baseSha, stateDir } = repo
-  const slateId = 'm7m2-v3'
-  const ownerRepo = 'example/devkit'
-  const policy = makePolicy()
-  writePlan(stateDir, slateId, '2026-12-20T04:00:00Z', {
-    repo: ownerRepo,
-    base_sha: baseSha,
-    policy,
-    dispatcher: { parallel_cap: 3 },
-    issues: [
-      { number: 2230, title: '(ci): Pin action SHAs', url: `https://github.com/${ownerRepo}/issues/2230`, verdict: 'done', candidate_files: [], blocked_by: [] },
-      { number: 2238, title: '(foreman): Fleet pin alignment', url: `https://github.com/${ownerRepo}/issues/2238`, verdict: 'valid', candidate_files: [], blocked_by: [] },
-      { number: 2272, title: '(run-record): Lock recovery hardening', url: `https://github.com/${ownerRepo}/issues/2272`, verdict: 'valid', candidate_files: [], blocked_by: [] },
-      { number: 872, title: '(docs): Doc map refresh', url: `https://github.com/${ownerRepo}/issues/872`, verdict: 'valid', candidate_files: [], blocked_by: [] },
-    ],
-    lanes: [
-      { lane: 'lane-2238', issue: 2238, branch: 'feat/2238-fleet-pin', run_id: 'run-2238', fence: ['README.md'] },
-      { lane: 'lane-2272', issue: 2272, branch: 'fix/2272-lock-recovery', run_id: 'run-2272', fence: ['README.md'] },
-      { lane: 'lane-872', issue: 872, branch: 'docs/872-doc-map', run_id: 'run-872', fence: ['README.md'] },
-    ],
-  })
+assert.deepEqual(PART_ORDER, ['slate-bar', 'lane-table', 'links', 'needs-you'])
+assert.deepEqual(LANE_TABLE_COLUMNS, ['Lane', 'Stage', 'Track', 'PR', 'Next'])
+assert.equal(SESSION_DEFAULTS.cadence_min, 30)
+assert.equal(GLYPHS.stages.challenge, '⚔️')
+assert.equal(GLYPHS.track.done, '●')
+assert.equal(GLYPHS.track.current, '◉')
+assert.equal(GLYPHS.track.pending, '○')
 
-  // Lane 1: ready PR #2496 (0 behind main), Sol model
-  const run1 = writeRun(stateDir, slateId, 'run-2238', 'feat/2238-fleet-pin', {
-    started_at: '2026-12-20T04:05:00Z',
-    stage: 'integration',
-    stage_entered_at: '2026-12-20T05:10:00Z',
-    stage_exit: 'ready-for-review',
-    outcome: 'ready-for-review',
-    pr: { number: 2496, url: `https://github.com/${ownerRepo}/pull/2496` },
-    promotion: { head: SHA_A, promoted_at: '2026-12-20T05:10:00Z', gate_fingerprint: 'fp-1' },
-    checker_cycle_receipts: [{ digest: '0'.repeat(64), at: '2026-12-20T05:00:00Z' }],
-  })
-  writeBrief(stateDir, slateId, 'run-2238', 'a1', {
-    run_id: 'run-2238', branch: 'feat/2238-fleet-pin', generation: 1, harness: 'claude-code',
-    model: 'claude-sol-4', sentinels: { attempt_nonce: 'a1' },
-  })
-  writePass(run1, 'challenge-r1-codex.json', { role: 'challenger', stage: 'challenge', round: 1, slot: 'codex', producer: { harness: 'codex-cli', model: 'gpt-5.4' } })
-  writePass(run1, 'review-r1-codex.json', { role: 'reviewer', stage: 'review', round: 1, slot: 'codex', producer: { harness: 'codex-cli', model: 'gpt-5.4' } })
-
-  // Lane 2: integration 1/3, PR #2501, 2 P2 deferred, Opus model
-  const run2 = writeRun(stateDir, slateId, 'run-2272', 'fix/2272-lock-recovery', {
-    started_at: '2026-12-20T05:30:00Z',
-    stage: 'integration',
-    stage_entered_at: '2026-12-20T06:58:00Z',
-    pr: { number: 2501, url: `https://github.com/${ownerRepo}/pull/2501` },
-    checker_cycle_receipts: [{ digest: '1'.repeat(64), at: '2026-12-20T07:01:00Z' }],
-  })
-  writeBrief(stateDir, slateId, 'run-2272', 'a1', {
-    run_id: 'run-2272', branch: 'fix/2272-lock-recovery', generation: 1, harness: 'claude-code',
-    model: 'claude-opus-4-6', sentinels: { attempt_nonce: 'a1' },
-  })
-  writeLaneStatus(run2, 'a1', {
-    state: 'working', stage: 'integration', round: 1, updated_at: '2026-12-20T07:09:00Z', summary: 'awaiting codex',
-  })
-  writeAdjudication(run2, 'run-2272', 'review', 1, [
-    {
-      finding_id: 'review-r1-codex-1', reviewer_priority: 'P2', adjudicated_priority: 'P2',
-      disposition: 'defer', reason: 'non-blocking polish', evidence: 'verified', override: null,
-    },
-    {
-      finding_id: 'review-r1-codex-2', reviewer_priority: 'P2', adjudicated_priority: 'P2',
-      disposition: 'defer', reason: 'edge hardening', evidence: 'verified', override: null,
-    },
-  ])
-  writePass(run2, 'review-r1-codex.json', { role: 'reviewer', stage: 'review', round: 1, slot: 'codex', producer: { harness: 'codex-cli', model: 'gpt-5.4' } })
-
-  // Lane 3: implement, quiet 31m (>30m stall threshold), Opus model
-  const run3 = writeRun(stateDir, slateId, 'run-872', 'docs/872-doc-map', {
-    started_at: '2026-12-20T06:35:00Z',
-    stage: 'implement',
-    stage_entered_at: '2026-12-20T06:39:00Z',
-  })
-  writeBrief(stateDir, slateId, 'run-872', 'a1', {
-    run_id: 'run-872', branch: 'docs/872-doc-map', generation: 1, harness: 'claude-code',
-    model: 'claude-opus-4-6', sentinels: { attempt_nonce: 'a1' },
-  })
-  writeLaneStatus(run3, 'a1', {
-    state: 'working', stage: 'implement', round: 0, updated_at: '2026-12-20T06:39:00Z', summary: 'editing doc map',
-  })
-
-  // Watcher state for standard slate
-  const nowSec = Math.floor(Date.parse('2026-12-20T07:10:00Z') / 1000)
-  const watchLines = [
-    `HEARTBEAT\trun\t${nowSec - 60}\t\t`,
-    `CI\t${ownerRepo}#2496\t${SHA_A}:[{"name":"verify","conclusion":"SUCCESS"}]\t`,
-    `BEHIND\t${ownerRepo}#2496\t${SHA_B}:${SHA_A}:0\t`,
-    `CI\t${ownerRepo}#2501\t${SHA_B}:[{"name":"verify","conclusion":"SUCCESS"}]\t`,
-    `PROGRESS\tlane-2272:a1\tfp1\t${nowSec - 60}\t0`,
-    `PROGRESS\tlane-872:a1\tfp2\t${nowSec - 31 * 60}\t1`,
-  ]
-  writeFileSync(join(stateDir, 'slates', slateId, 'lane-watch.state'), `${watchLines.join('\n')}\n`)
-  return { slateId, now: '2026-12-20T07:10:00Z' }
+const boardSource = readFileSync(statusBoardPath, 'utf8')
+for (const forbidden of ['readFileSync', 'readdirSync', 'readJson', 'validateFile', 'stateRoot', 'lane-watch.state']) {
+  assert.ok(!boardSource.includes(forbidden), `status-board.mjs must not read raw state directly (found ${forbidden})`)
 }
+const styleFlagReject = spawnSync('node', [statusBoardPath, '--slate', 'any', '--style', 'combined'], { encoding: 'utf8' })
+assert.notEqual(styleFlagReject.status, 0, '--style flag must be rejected on reduced board')
+pass('constants, projection-only source, and --style rejection hold')
 
 // ---------------------------------------------------------------------------
-// Fixture 2: 6-lane slate with long titles, emoji in titles, all 5 attention rules
+// 2. Main reduced-board fixture: part order, 5 columns, promoted (no merge),
+//    ended run, missing/stale/conflicting facts, title ref, read-only, snapshot
 // ---------------------------------------------------------------------------
-function buildSixLaneSlate(repo) {
-  const { baseSha, stateDir } = repo
-  const slateId = 'orch-ux-six-lanes'
-  const ownerRepo = 'example/devkit'
-  const policy = makePolicy({
-    rigor: 'deep',
-    rigor_source: 'operator',
-    caps: { challenge: 2, review: 2, integration: 3, remediation: 3, min_rounds: 1, wall_clock_min: 120 },
-    breadth: { max_agent_runs: 20, max_parallel_agents: 6, max_in_flight: 6 },
-  })
-  writePlan(stateDir, slateId, '2026-12-20T04:00:00Z', {
-    repo: ownerRepo,
-    base_sha: baseSha,
-    policy,
-    dispatcher: { parallel_cap: 6 },
-    issues: [
-      {
-        number: 2511,
-        title: '(devflow-policy): Add a comprehensive session-defaults configuration table for orchestrate intake answers 🚀',
-        url: `https://github.com/${ownerRepo}/issues/2511`,
-        verdict: 'valid', candidate_files: [], blocked_by: [],
-      },
-      {
-        number: 2512,
-        title: '(kickoff): Share one unified session preflight with orchestrate and report all blockers before asking',
-        url: `https://github.com/${ownerRepo}/issues/2512`,
-        verdict: 'valid', candidate_files: [], blocked_by: [],
-      },
-      {
-        number: 2513,
-        title: '(orchestrate): Show a complete file-overlap matrix preview | before the operator picks a parallel lane count',
-        url: `https://github.com/${ownerRepo}/issues/2513`,
-        verdict: 'valid', candidate_files: [], blocked_by: [],
-      },
-      {
-        number: 2514,
-        title: '(orchestrate): Ask the operator for session settings interactively when the slash command starts',
-        url: `https://github.com/${ownerRepo}/issues/2514`,
-        verdict: 'valid', candidate_files: [], blocked_by: [],
-      },
-      {
-        number: 2515,
-        title: '(orchestrate): Render the operator status board from durable slate state in one fixed layout with URLs',
-        url: `https://github.com/${ownerRepo}/issues/2515`,
-        verdict: 'valid', candidate_files: [], blocked_by: [],
-      },
-      {
-        number: 2516,
-        title: '(dev-loop): Extend the status glyph legend and add diff-colored event banners for operator milestones',
-        url: `https://github.com/${ownerRepo}/issues/2516`,
-        verdict: 'valid', candidate_files: [], blocked_by: [],
-      },
-    ],
-    lanes: [
-      { lane: 'lane-2511', issue: 2511, branch: 'feat/2511-session-defaults', run_id: 'run-2511', fence: ['README.md'] },
-      { lane: 'lane-2512', issue: 2512, branch: 'feat/2512-preflight', run_id: 'run-2512', fence: ['README.md'] },
-      { lane: 'lane-2513', issue: 2513, branch: 'feat/2513-overlap-preview', run_id: 'run-2513', fence: ['README.md'] },
-      { lane: 'lane-2514', issue: 2514, branch: 'feat/2514-intake-questions', run_id: 'run-2514', fence: ['README.md'] },
-      { lane: 'lane-2515', issue: 2515, branch: 'feat/2515-status-board', run_id: 'run-2515', fence: ['README.md'] },
-      { lane: 'lane-2516', issue: 2516, branch: 'feat/2516-glyphs-banners', run_id: 'run-2516', fence: ['README.md'] },
-    ],
-  })
+const mainRepo = createRepo('main-slate', [
+  'main', 'feat/101-challenge', 'feat/102-integ', 'feat/103-promoted', 'feat/104-capped', 'feat/105-queued',
+])
+const mainNow = '2026-12-20T10:30:00Z'
+const mainSlateId = 'slate-reduced-demo'
+const mainIssues = [
+  { number: 100, title: 'Completed baseline', url: 'https://github.com/acme/demo/issues/100', verdict: 'done', candidate_files: ['a.js'], blocked_by: [] },
+  { number: 101, title: 'Add board follow-up to #42', url: 'https://github.com/acme/demo/issues/101', verdict: 'valid', candidate_files: ['b.js'], blocked_by: [] },
+  { number: 102, title: 'Verify integration state', url: 'https://github.com/acme/demo/issues/102', verdict: 'valid', candidate_files: ['c.js'], blocked_by: [] },
+  { number: 103, title: 'Ship promoted PR', url: 'https://github.com/acme/demo/issues/103', verdict: 'handed-off', pr: 303, candidate_files: ['d.js'], blocked_by: [] },
+  { number: 104, title: 'Capped challenge run', url: 'https://github.com/acme/demo/issues/104', verdict: 'valid', candidate_files: ['e.js'], blocked_by: [] },
+  { number: 105, title: 'Queued next task', url: 'https://github.com/acme/demo/issues/105', verdict: 'valid', candidate_files: ['f.js'], blocked_by: [] },
+]
+const mainLanes = [
+  { lane: 'lane-101', issue: 101, branch: 'feat/101-challenge', run_id: 'run-101', fence: ['b.js'], expansions: [] },
+  { lane: 'lane-102', issue: 102, branch: 'feat/102-integ', run_id: 'run-102', fence: ['c.js'], expansions: [] },
+  { lane: 'lane-104', issue: 104, branch: 'feat/104-capped', run_id: 'run-104', fence: ['e.js'], expansions: [] },
+  { lane: 'lane-105', issue: 105, branch: 'feat/105-queued', run_id: 'run-105', fence: ['f.js'], expansions: [] },
+]
+const mainPlanDoc = makePlanDoc({
+  slateId: mainSlateId,
+  at: '2026-12-20T09:00:00Z',
+  baseSha: mainRepo.baseHead,
+  repo: 'acme/demo',
+  issues: mainIssues,
+  lanes: mainLanes,
+  mergeQueue: [{ issue: 103, pr: 303 }],
+  retainedLanes: [{
+    lane: { lane: 'lane-103', issue: 103, branch: 'feat/103-promoted', run_id: 'run-103', fence: ['d.js'], expansions: [] },
+    policy: interactivePlanTemplate.revisions[0].plan.policy,
+    state: 'idle',
+  }],
+})
+const mainPlan = mainPlanDoc.revisions[0].plan
+save(join(mainRepo.root, 'slates', mainSlateId, 'plan.json'), mainPlanDoc)
 
-  // 1. Ready-to-merge PR #2601 (emoji in title stripped from fixed-width blocks!)
-  writeRun(stateDir, slateId, 'run-2511', 'feat/2511-session-defaults', {
-    started_at: '2026-12-20T04:05:00Z',
-    stage: 'integration',
-    stage_entered_at: '2026-12-20T06:00:00Z',
-    stage_exit: 'ready-for-review',
-    outcome: 'ready-for-review',
-    pr: { number: 2601, url: `https://github.com/${ownerRepo}/pull/2601` },
-    promotion: { head: SHA_A, promoted_at: '2026-12-20T06:00:00Z', gate_fingerprint: 'fp-2511' },
-  })
-  writeBrief(stateDir, slateId, 'run-2511', 'a1', {
-    run_id: 'run-2511', branch: 'feat/2511-session-defaults', generation: 1, harness: 'antigravity',
-    model: 'gemini-4-neon-high', sentinels: { attempt_nonce: 'a1' },
-  })
+// Lane 101: challenge with 2 adjudicated rounds of 5, decision request pending, title references #42
+seedRun({
+  repoCtx: mainRepo, slateId: mainSlateId, plan: mainPlan, lane: mainLanes[0],
+  stage: 'challenge', adjudicated: { challenge: 2 },
+  status: { state: 'decision-request', request_id: 'DR-101-push', stage: 'challenge', round: 2 },
+})
+// Lane 102: integration stage (projection reports integration budget as missing -> prints unknown)
+seedRun({
+  repoCtx: mainRepo, slateId: mainSlateId, plan: mainPlan, lane: mainLanes[1],
+  stage: 'integration',
+  pr: { number: 302, url: 'https://github.com/acme/demo/pull/302' },
+  status: { state: 'working', stage: 'integration', round: 1 },
+})
+// Lane 103 (retained): promoted PR (ready-for-review) -> MUST say promoted + live check, NEVER merge
+seedRun({
+  repoCtx: mainRepo, slateId: mainSlateId, plan: mainPlan, lane: mainPlan.retained_lanes[0].lane,
+  stage: 'integration',
+  pr: { number: 303, url: 'https://github.com/acme/demo/pull/303' },
+  outcome: 'ready-for-review',
+  promotion: { head: mainRepo.baseHead, promoted_at: '2026-12-20T09:35:00Z', gate_fingerprint: 'fp-303' },
+})
+// Lane 104: ended (capped)
+seedRun({
+  repoCtx: mainRepo, slateId: mainSlateId, plan: mainPlan, lane: mainLanes[2],
+  stage: 'challenge', adjudicated: { challenge: 5 },
+  outcome: 'capped',
+})
+// Lane 105: undispatched (no run dir, no dispatch evidence -> queued)
 
-  // 2. Stalled lane (quiet 45m > 30m)
-  const r2 = writeRun(stateDir, slateId, 'run-2512', 'feat/2512-preflight', {
-    started_at: '2026-12-20T05:30:00Z',
-    stage: 'implement',
-    stage_entered_at: '2026-12-20T05:35:00Z',
-  })
-  writeBrief(stateDir, slateId, 'run-2512', 'a1', {
-    run_id: 'run-2512', branch: 'feat/2512-preflight', generation: 1, harness: 'claude-code',
-    model: 'claude-opus-4-6', sentinels: { attempt_nonce: 'a1' },
-  })
-  writeLaneStatus(r2, 'a1', { state: 'working', stage: 'implement', round: 0, updated_at: '2026-12-20T06:25:00Z', summary: 'working' })
+const beforeSnapshot = snapshotTree(mainRepo.root)
+const mainProj = loadSlateProjection({ slateId: mainSlateId, repoRoot: mainRepo.repo, now: mainNow })
+assert.deepEqual(mainProj.blockers, [], `main fixture should have zero blockers: ${JSON.stringify(mainProj.blockers)}`)
+const mainBoard = renderStatusBoard({ slateId: mainSlateId, repoRoot: mainRepo.repo, now: mainNow })
+assert.deepEqual(snapshotTree(mainRepo.root), beforeSnapshot, 'status-board.mjs must be strictly read-only')
 
-  // 3. Blocked lane (also has pipe `|` in issue title!)
-  const r3 = writeRun(stateDir, slateId, 'run-2513', 'feat/2513-overlap-preview', {
-    started_at: '2026-12-20T06:00:00Z',
-    stage: 'verify',
-    stage_entered_at: '2026-12-20T06:40:00Z',
-  })
-  writeBrief(stateDir, slateId, 'run-2513', 'a1', {
-    run_id: 'run-2513', branch: 'feat/2513-overlap-preview', generation: 1, harness: 'codex-cli',
-    model: 'gpt-5.4', sentinels: { attempt_nonce: 'a1' },
-  })
-  writeLaneStatus(r3, 'a1', { state: 'blocked', stage: 'verify', round: 0, updated_at: '2026-12-20T07:05:00Z', summary: 'fence expansion required for validator 🔥' })
+// Verify 4-part order strictly
+const blocks = mainBoard.split('\n\n')
+assert.equal(blocks.length, 4, `expected exactly 4 parts, got ${blocks.length}:\n${mainBoard}`)
+assert.match(blocks[0], /^```text\n[\s\S]+\n```$/, 'part 1 must be the code-fenced slate bar')
+assert.match(blocks[1], /^\| Lane \| Stage \| Track \| PR \| Next \|/, 'part 2 must be the 5-column lane table')
+assert.match(blocks[2], /^Links:\n/, 'part 3 must be Links')
+assert.match(blocks[3], /^Needs you:\n/, 'part 4 must be Needs you')
 
-  // 4. Past-deadline lane (started 04:00, wall_clock_min 120 -> deadline 06:00, now 07:10 = 1h10m overdue)
-  const r4 = writeRun(stateDir, slateId, 'run-2514', 'feat/2514-intake-questions', {
-    started_at: '2026-12-20T04:00:00Z',
-    stage: 'review',
-    stage_entered_at: '2026-12-20T06:50:00Z',
-  })
-  writeBrief(stateDir, slateId, 'run-2514', 'a1', {
-    run_id: 'run-2514', branch: 'feat/2514-intake-questions', generation: 1, harness: 'claude-code',
-    model: 'claude-sonnet-4-6', sentinels: { attempt_nonce: 'a1' },
-  })
-  writeLaneStatus(r4, 'a1', { state: 'working', stage: 'review', round: 1, updated_at: '2026-12-20T07:08:00Z', summary: 'fixing review feedback' })
+// Slate bar assertions: done (not merged), zero emoji in fenced block, no Codex/watcher
+assert.ok(!EMOJI_RE.test(blocks[0]), `slate bar fenced block must contain zero emoji: ${blocks[0]}`)
+assert.match(blocks[0], /1\/6 done/)
+assert.doesNotMatch(blocks[0], /merged/i)
+assert.doesNotMatch(blocks[0], /codex|watcher/i)
+assert.match(blocks[0], /lanes 2\/4 · in-flight 3\/4 · 1h30m/)
 
-  // 5. Cap reached with P1 still open (challenge cap=2, round=2, 1 P1 open)
-  const r5 = writeRun(stateDir, slateId, 'run-2515', 'feat/2515-status-board', {
-    started_at: '2026-12-20T06:10:00Z',
-    stage: 'challenge',
-    stage_entered_at: '2026-12-20T06:40:00Z',
-  })
-  writeBrief(stateDir, slateId, 'run-2515', 'a1', {
-    run_id: 'run-2515', branch: 'feat/2515-status-board', generation: 1, harness: 'antigravity',
-    model: 'gemini-4-neon-high', sentinels: { attempt_nonce: 'a1' },
-  })
-  writeLaneStatus(r5, 'a1', {
-    state: 'working', stage: 'challenge', round: 2, updated_at: '2026-12-20T07:05:00Z', summary: 'challenge cap reached',
-  })
-  writeAdjudication(r5, 'run-2515', 'challenge', 1, [
-    {
-      finding_id: 'challenge-r1-codex-1', reviewer_priority: 'P1', adjudicated_priority: 'P1',
-      disposition: 'fix', reason: 'initial defect', evidence: 'status-board.mjs:10', override: null,
-    },
-  ])
-  writeAdjudication(r5, 'run-2515', 'challenge', 2, [
-    {
-      finding_id: 'challenge-r2-codex-1', reviewer_priority: 'P1', adjudicated_priority: 'P1',
-      disposition: 'fix', reason: 'missing null check', evidence: 'status-board.mjs:42', override: null,
-    },
-  ])
-  writePass(r5, 'challenge-r1-codex.json', { role: 'challenger', stage: 'challenge', round: 1, slot: 'codex', producer: { harness: 'codex-cli', model: 'gpt-5.4' } })
-  writePass(r5, 'challenge-r2-codex.json', { role: 'challenger', stage: 'challenge', round: 2, slot: 'codex', producer: { harness: 'codex-cli', model: 'gpt-5.4' } })
+// Lane table assertions
+assert.doesNotMatch(blocks[1], /%/)
+assert.match(blocks[1], /\| #101 Add board follow-up to #42 \| ⚔️ challenge 2\/5 \| ●●◉○○○ \| none \| answer DR-101-push \(live check\) \|/)
+assert.match(blocks[1], /\| #102 Verify integration state \| 🚢 integration unknown \| ●●●●●◉ \| #302 \| await lane \(live check\) \|/)
+assert.match(blocks[1], /\| #103 Ship promoted PR \| 🏁 promoted \| ●●●●●● \| #303 \| live check promoted PR \|/)
+assert.match(blocks[1], /\| #104 Capped challenge run \| ⛔ ended \(capped\) \| ●●◉○○○ \| none \| check ended run \(capped\) \|/)
+assert.match(blocks[1], /\| #105 Queued next task \| ⏳ queued \| ○○○○○○ \| none \| dispatch \(live check\) \|/)
 
-  // 6. Question waiting on operator (decision-request)
-  const r6 = writeRun(stateDir, slateId, 'run-2516', 'feat/2516-glyphs-banners', {
-    started_at: '2026-12-20T06:30:00Z',
-    stage: 'implement',
-    stage_entered_at: '2026-12-20T06:35:00Z',
-  })
-  writeBrief(stateDir, slateId, 'run-2516', 'a1', {
-    run_id: 'run-2516', branch: 'feat/2516-glyphs-banners', generation: 1, harness: 'claude-code',
-    model: 'claude-fable-5-2', sentinels: { attempt_nonce: 'a1' },
-  })
-  writeLaneStatus(r6, 'a1', {
-    state: 'decision-request', request_id: 'DR-2516-1', stage: 'implement', round: 0,
-    updated_at: '2026-12-20T07:06:00Z', summary: 'confirm banner width limit before coding',
-  })
+// Links: includes every lane issue, PR, AND #42 from #101's title
+assert.match(blocks[2], /Issue #42: https:\/\/github\.com\/acme\/demo\/issues\/42/)
+assert.match(blocks[2], /Issue #101: https:\/\/github\.com\/acme\/demo\/issues\/101/)
+assert.match(blocks[2], /Issue #105: https:\/\/github\.com\/acme\/demo\/issues\/105/)
+assert.match(blocks[2], /PR #302: https:\/\/github\.com\/acme\/demo\/pull\/302/)
+assert.match(blocks[2], /PR #303: https:\/\/github\.com\/acme\/demo\/pull\/303/)
 
-  const nowSec = Math.floor(Date.parse('2026-12-20T07:10:00Z') / 1000)
-  const watchLines = [
-    `HEARTBEAT\trun\t${nowSec - 30}\t\t`,
-    `CI\t${ownerRepo}#2601\t${SHA_A}:[{"name":"verify","conclusion":"SUCCESS"}]\t`,
-    `BEHIND\t${ownerRepo}#2601\t${SHA_C}:${SHA_A}:1\t`,
-    `CI\t${ownerRepo}#2605\t${SHA_B}:[{"name":"verify","conclusion":"FAILURE"}]\t`,
-    `PROGRESS\tlane-2512:a1\tfp12\t${nowSec - 45 * 60}\t1`,
-    `PROGRESS\tlane-2513:a1\tfp13\t${nowSec - 5 * 60}\t0`,
-    `PROGRESS\tlane-2514:a1\tfp14\t${nowSec - 2 * 60}\t0`,
-    `PROGRESS\tlane-2516:a1\tfp16\t${nowSec - 4 * 60}\t0`,
-  ]
-  writeFileSync(join(stateDir, 'slates', slateId, 'lane-watch.state'), `${watchLines.join('\n')}\n`)
-  return { slateId, now: '2026-12-20T07:10:00Z' }
+// Needs you: promoted (never merge!), ended (capped), question — each with full URL
+assert.doesNotMatch(blocks[3], /\bmerge\b/i, `Needs you must never tell operator to merge:\n${blocks[3]}`)
+assert.match(blocks[3], /promoted PR #303 \(#103\): live check required — https:\/\/github\.com\/acme\/demo\/pull\/303/)
+assert.match(blocks[3], /ended \(capped\) \(#104\): check outcome — https:\/\/github\.com\/acme\/demo\/issues\/104/)
+assert.match(blocks[3], /question \(#101\): DR-101-push .* https:\/\/github\.com\/acme\/demo\/issues\/101/)
+
+// Golden snapshot assertion (or update when UPDATE_SNAPSHOTS=1)
+const snapFile = join(fixturesDir, 'reduced-board.snap.txt')
+if (process.env.UPDATE_SNAPSHOTS === '1') {
+  save(snapFile, `${mainBoard}\n`)
 }
+assert.ok(existsSync(snapFile), `missing golden snapshot ${snapFile}`)
+assert.equal(`${mainBoard}\n`, readFileSync(snapFile, 'utf8'), 'board output drifted from reduced-board.snap.txt')
+pass('4-part order, 5 columns, done-not-merged, promoted no-merge, missing budget, ended run, title ref, read-only, and golden snapshot')
 
-// ===========================================================================
-// Run tests
-// ===========================================================================
-const repo1 = makeTempRepo()
-const repo2 = makeTempRepo()
-const repoQuiet = makeTempRepo()
-try {
-  // 1. Standard slate snapshots & read-only CLI proof (AC1, AC2, AC3, AC4, AC6, AC8, AC9)
-  const std = buildStandardSlate(repo1)
-  const beforeTree = snapshotTree(repo1.dir)
-  for (const style of STYLES) {
-    const child = spawnSync(process.execPath, [
-      boardScript, '--slate', std.slateId, '--repo-root', repo1.dir, '--now', std.now, '--style', style,
-    ], { encoding: 'utf8' })
-    assert.equal(child.status, 0, `CLI failed for standard ${style}: ${child.stderr}`)
-    assertBoardInvariants(child.stdout, style, 3)
-    assertSnapshot(`standard-${style}`, child.stdout)
-  }
-  const afterTree = snapshotTree(repo1.dir)
-  assert.deepEqual(afterTree, beforeTree, 'renderer must be strictly read-only and write nothing')
+// ---------------------------------------------------------------------------
+// 3. Symlinked skill directory invocation (Finding 2)
+// ---------------------------------------------------------------------------
+const symlinkSkillDir = join(temporary, 'installed-skills', 'orchestrate')
+mkdirSync(join(temporary, 'installed-skills'), { recursive: true })
+symlinkSync(join(tools, 'ai/skills/universal/orchestrate'), symlinkSkillDir)
+const symlinkRun = spawnSync(
+  'node',
+  [join(symlinkSkillDir, 'assets/status-board.mjs'), '--slate', mainSlateId, '--repo-root', mainRepo.repo, '--now', mainNow],
+  { encoding: 'utf8' },
+)
+assert.equal(symlinkRun.status, 0, symlinkRun.stderr)
+assert.equal(symlinkRun.stdout, `${mainBoard}\n`, 'symlinked invocation must print identical board output')
+pass('invocation through a symlinked skill directory prints the board')
 
-  // 2. Six-lane slate with long titles & all 5 attention rules (AC5, AC6, AC8, AC9)
-  const six = buildSixLaneSlate(repo2)
-  const sixProj = projectStatusBoard({ slate: six.slateId, repoRoot: repo2.dir, now: six.now })
-  const seenRules = new Set(sixProj.attention_cards.map(c => c.rule))
-  assert.deepEqual([...seenRules].sort(), [...ATTENTION_RULES].sort(), `all five attention rules must be covered; got cards: ${JSON.stringify(sixProj.attention_cards)}`)
-  for (const style of STYLES) {
-    const child = spawnSync(process.execPath, [
-      boardScript, '--slate', six.slateId, '--repo-root', repo2.dir, '--now', six.now, '--style', style,
-    ], { encoding: 'utf8' })
-    assert.equal(child.status, 0, `CLI failed for six-lanes ${style}: ${child.stderr}`)
-    assertBoardInvariants(child.stdout, style, 6)
-    assertSnapshot(`six-lanes-${style}`, child.stdout)
-  }
+// ---------------------------------------------------------------------------
+// 4. Stale head & conflicting stage -> unknown + live check (Finding 5)
+// ---------------------------------------------------------------------------
+const driftRepo = createRepo('drift-slate', ['main', 'feat/201-stale', 'feat/202-conflict'])
+driftRepo.git('checkout', '-q', 'feat/201-stale')
+driftRepo.commit('advance branch past saved lane-status')
+const advancedHead = driftRepo.git('rev-parse', 'HEAD')
+driftRepo.git('checkout', '-q', 'main')
+const driftSlateId = 'slate-drift'
+const driftLanes = [
+  { lane: 'lane-201', issue: 201, branch: 'feat/201-stale', run_id: 'run-201', fence: ['a.js'], expansions: [] },
+  { lane: 'lane-202', issue: 202, branch: 'feat/202-conflict', run_id: 'run-202', fence: ['b.js'], expansions: [] },
+]
+const driftPlanDoc = makePlanDoc({
+  slateId: driftSlateId,
+  at: '2026-12-20T09:00:00Z',
+  baseSha: driftRepo.baseHead,
+  repo: 'acme/drift',
+  issues: [
+    { number: 201, title: 'Stale head lane', url: 'https://github.com/acme/drift/issues/201', verdict: 'valid', candidate_files: ['a.js'], blocked_by: [] },
+    { number: 202, title: 'Conflicting stage lane', url: 'https://github.com/acme/drift/issues/202', verdict: 'valid', candidate_files: ['b.js'], blocked_by: [] },
+  ],
+  lanes: driftLanes,
+})
+const driftPlan = driftPlanDoc.revisions[0].plan
+save(join(driftRepo.root, 'slates', driftSlateId, 'plan.json'), driftPlanDoc)
+// Stale head: status records baseHead while branch moved to advancedHead
+seedRun({
+  repoCtx: driftRepo, slateId: driftSlateId, plan: driftPlan, lane: driftLanes[0],
+  stage: 'challenge', statusHead: driftRepo.baseHead,
+  status: { state: 'working', stage: 'challenge', round: 1 },
+})
+assert.notEqual(advancedHead, driftRepo.baseHead)
+// Conflicting stage: run.json is in challenge, newer status claims review
+seedRun({
+  repoCtx: driftRepo, slateId: driftSlateId, plan: driftPlan, lane: driftLanes[1],
+  stage: 'challenge', statusHead: driftRepo.baseHead,
+  status: { state: 'working', stage: 'review', round: 1, updated_at: '2026-12-20T10:15:00Z' },
+})
+const driftBoard = renderStatusBoard({ slateId: driftSlateId, repoRoot: driftRepo.repo, now: '2026-12-20T10:30:00Z' })
+assert.match(driftBoard, /\| #201 Stale head lane \| unknown \| unknown \| none \| verify live state \|/)
+assert.match(driftBoard, /\| #202 Conflicting stage lane \| unknown \| unknown \| none \| verify live state \|/)
+assert.match(driftBoard, /live check required \(#201\): stale-head/)
+assert.match(driftBoard, /live check required \(#202\): status-stage-mismatch/)
+pass('stale head and stage conflict render as unknown with verify live state')
 
-  // 3. Part-order test MUST fail when any part moves (AC2)
-  const baseline = renderStatusBoard(sixProj, 'combined')
-  const blocks = baseline.trimEnd().split('\n\n')
-  const swapped = [...blocks.slice(0, -2), blocks.at(-1), blocks.at(-2)].join('\n\n') + '\n'
-  assert.throws(() => assertPartOrder(swapped, 'combined'), /needs-you must be last|out of fixed order/)
+// ---------------------------------------------------------------------------
+// 5. Plan with no repo field (Finding 3) & empty Needs you
+// ---------------------------------------------------------------------------
+const noRepoCtx = createRepo('no-repo-slate', ['main', '935-plan', '936-fences'])
+const noRepoPlanDoc = structuredClone(interactivePlanTemplate)
+assert.equal(noRepoPlanDoc.revisions[0].plan.repo, undefined, 'interactive.json fixture should omit repo')
+noRepoPlanDoc.revisions[0].plan.base_sha = noRepoCtx.baseHead
+const noRepoRev = noRepoPlanDoc.revisions[0]
+noRepoRev.digest = chainDigest({ seq: noRepoRev.seq, at: noRepoRev.at, reason: noRepoRev.reason, plan: noRepoRev.plan }, 'genesis')
+save(join(noRepoCtx.root, 'slates', noRepoPlanDoc.slate_id, 'plan.json'), noRepoPlanDoc)
+seedRun({
+  repoCtx: noRepoCtx, slateId: noRepoPlanDoc.slate_id, plan: noRepoRev.plan, lane: noRepoRev.plan.lanes[0],
+  stage: 'implement', startedAt: '2026-08-29T09:00:00Z',
+  status: { state: 'working', stage: 'implement', round: 0, updated_at: '2026-08-29T09:30:00Z' },
+  fenceNotes: { 'orchestrate/SKILL.md': { planning: 'dispatch note', fences: 'other dispatch note' } },
+})
+const noRepoBoard = renderStatusBoard({
+  slateId: noRepoPlanDoc.slate_id, repoRoot: noRepoCtx.repo, now: '2026-08-29T10:00:00Z',
+})
+assert.match(noRepoBoard, /\| #935 /)
+assert.match(noRepoBoard, /\| #936 /)
+assert.match(noRepoBoard, /Needs you: none$/)
+pass('plan with no repo field renders cleanly and emits Needs you: none when quiet')
 
-  // 4. Healthy slate: ZERO attention cards and explicit "Needs you: none" (AC5 negative, AC7)
-  const cleanSlate = 'clean-slate'
-  const cleanRepo = 'example/clean'
-  writePlan(repoQuiet.stateDir, cleanSlate, '2026-12-20T06:50:00Z', {
-    repo: cleanRepo,
-    base_sha: repoQuiet.baseSha,
-    policy: makePolicy({ caps: { challenge: 0, review: 2, integration: 2, remediation: 2, min_rounds: 1, wall_clock_min: 180 } }),
-    dispatcher: { parallel_cap: 3 },
-    issues: [
-      { number: 10, title: '(core): Clean running lane', url: `https://github.com/${cleanRepo}/issues/10`, verdict: 'valid', candidate_files: [], blocked_by: [] },
-      { number: 11, title: '(core): Queued lane', url: `https://github.com/${cleanRepo}/issues/11`, verdict: 'valid', candidate_files: [], blocked_by: [] },
-    ],
-    lanes: [
-      { lane: 'lane-10', issue: 10, branch: 'feat/10-clean', run_id: 'run-10', fence: ['README.md'] },
-      { lane: 'lane-11', issue: 11, branch: 'feat/11-queued', run_id: 'run-11', fence: ['README.md'] },
-    ],
-  })
-  const cleanRun = writeRun(repoQuiet.stateDir, cleanSlate, 'run-10', 'feat/10-clean', {
-    started_at: '2026-12-20T06:55:00Z',
-    stage: 'review',
-    stage_entered_at: '2026-12-20T07:05:00Z',
-    skip_challenge: true,
-  })
-  writeBrief(repoQuiet.stateDir, cleanSlate, 'run-10', 'a1', {
-    run_id: 'run-10', branch: 'feat/10-clean', generation: 1, harness: 'antigravity', sentinels: { attempt_nonce: 'a1' },
-  })
-  writeLaneStatus(cleanRun, 'a1', { state: 'working', stage: 'review', round: 1, updated_at: '2026-12-20T07:09:00Z', summary: 'reviewing' })
-  // Only a P2 deferred at review cap (not P0/P1) must NOT trip cap-open-p0-p1!
-  writeAdjudication(cleanRun, 'run-10', 'review', 2, [
-    {
-      finding_id: 'review-r2-codex-1', reviewer_priority: 'P2', adjudicated_priority: 'P2',
-      disposition: 'defer', reason: 'minor', evidence: 'ok', override: null,
-    },
-  ])
-  const cleanProj = projectStatusBoard({ slate: cleanSlate, repoRoot: repoQuiet.dir, now: '2026-12-20T07:10:00Z' })
-  assert.deepEqual(cleanProj.attention_cards, [], 'healthy slate with only P2 at cap must emit zero attention cards')
-  // Dynamic track length: challenge=0 omits challenge -> 7 stages (implement, verify, review, security, ci, integration, ready).
-  assert.equal(cleanProj.lanes[0].track, '●●◉○○○○', 'track must reflect enabled stages out of total without %')
-  assert.equal(cleanProj.lanes[1].track, '○○○○○○○', 'queued lane track must be all pending circles')
-  const cleanRendered = renderStatusBoard(cleanProj, 'combined')
-  assertBoardInvariants(cleanRendered, 'combined', 2)
-  assert.ok(cleanRendered.trimEnd().endsWith('Needs you: none'), 'empty needs-you must state nothing is needed')
-  assert.ok(!cleanRendered.includes('╭─ '), 'healthy combined board must emit zero cards')
+// ---------------------------------------------------------------------------
+// 6. Unreadable per-lane file & missing run record with dispatch evidence
+//    never lose the other lanes (Findings 7 & 24)
+// ---------------------------------------------------------------------------
+const brokenRepo = createRepo('broken-slate', ['main', 'feat/301-ok', 'feat/302-corrupt', 'feat/303-orphan', 'feat/304-badstatus'])
+const brokenSlateId = 'slate-broken'
+const brokenLanes = [
+  { lane: 'lane-301', issue: 301, branch: 'feat/301-ok', run_id: 'run-301', fence: ['a.js'], expansions: [] },
+  { lane: 'lane-302', issue: 302, branch: 'feat/302-corrupt', run_id: 'run-302', fence: ['b.js'], expansions: [] },
+  { lane: 'lane-303', issue: 303, branch: 'feat/303-orphan', run_id: 'run-303', fence: ['c.js'], expansions: [] },
+  { lane: 'lane-304', issue: 304, branch: 'feat/304-badstatus', run_id: 'run-304', fence: ['d.js'], expansions: [] },
+]
+const brokenPlanDoc = makePlanDoc({
+  slateId: brokenSlateId,
+  at: '2026-12-20T09:00:00Z',
+  baseSha: brokenRepo.baseHead,
+  repo: 'acme/broken',
+  issues: [
+    { number: 301, title: 'Healthy lane', url: 'https://github.com/acme/broken/issues/301', verdict: 'valid', candidate_files: ['a.js'], blocked_by: [] },
+    { number: 302, title: 'Corrupt run lane', url: 'https://github.com/acme/broken/issues/302', verdict: 'valid', candidate_files: ['b.js'], blocked_by: [] },
+    { number: 303, title: 'Orphan evidence lane', url: 'https://github.com/acme/broken/issues/303', verdict: 'valid', candidate_files: ['c.js'], blocked_by: [] },
+    { number: 304, title: 'Corrupt status lane', url: 'https://github.com/acme/broken/issues/304', verdict: 'valid', candidate_files: ['d.js'], blocked_by: [] },
+  ],
+  lanes: brokenLanes,
+})
+const brokenPlan = brokenPlanDoc.revisions[0].plan
+save(join(brokenRepo.root, 'slates', brokenSlateId, 'plan.json'), brokenPlanDoc)
+seedRun({
+  repoCtx: brokenRepo, slateId: brokenSlateId, plan: brokenPlan, lane: brokenLanes[0],
+  stage: 'verify', status: { state: 'working', stage: 'verify', round: 0 },
+})
+// Lane 302: corrupt truncated run.json (blocker-only)
+save(join(brokenRepo.root, 'runs', 'run-302', 'run.json'), '{not-valid-json')
+// Lane 303: missing run.json, but surviving dispatch evidence (branch.json)
+save(join(brokenRepo.root, 'runs', 'run-303', 'branch.json'), { version: 1, run_id: 'run-303', branch: 'feat/303-orphan' })
+// Lane 304: valid run.json + brief, but corrupt truncated lane-status-a1.json (in-lanes blocker)
+seedRun({
+  repoCtx: brokenRepo, slateId: brokenSlateId, plan: brokenPlan, lane: brokenLanes[3],
+  stage: 'implement',
+})
+save(join(brokenRepo.root, 'runs', 'run-304', 'lane-status-a1.json'), '{truncated')
 
-  // 5. Session defaults resolution & fallback (AC10 + #2511 compatibility)
-  const fallbackDefaults = resolveSessionDefaults([])
-  assert.equal(fallbackDefaults.style, SESSION_DEFAULTS.style)
-  assert.equal(fallbackDefaults.cadence_min, 30)
-  const legacyIgnored = resolveSessionDefaults([{ source: 'legacy', policy: { session_defaults: { heartbeat_minutes: 10 } } }])
-  assert.equal(legacyIgnored.style, 'combined')
-  assert.equal(legacyIgnored.cadence_min, 30)
-  const policyFile = join(repoQuiet.dir, 'policy-defaults.json')
-  writeJson(policyFile, { session_defaults: { status_board_style: 'cards-only', status_board_cadence_minutes: 15 } })
-  const fromPolicy = projectStatusBoard({
-    slate: cleanSlate, repoRoot: repoQuiet.dir, now: '2026-12-20T07:10:00Z', policyPath: policyFile,
-  })
-  assert.equal(fromPolicy.defaults.style, 'cards-only')
-  assert.equal(fromPolicy.defaults.cadence_min, 15)
-  const cliOverride = projectStatusBoard({
-    slate: cleanSlate, repoRoot: repoQuiet.dir, now: '2026-12-20T07:10:00Z', policyPath: policyFile, style: 'table-only',
-  })
-  assert.equal(cliOverride.defaults.style, 'table-only')
+const brokenBoard = renderStatusBoard({ slateId: brokenSlateId, repoRoot: brokenRepo.repo, now: '2026-12-20T10:00:00Z' })
+assert.match(brokenBoard, /lanes unknown\/4 · in-flight unknown\/4/, 'unloaded blocker lane must mark working/in-flight unknown')
+assert.match(brokenBoard, /\| #301 Healthy lane \| 🧪 verify \| ●◉○○○○ \| none \| await lane \(live check\) \|/)
+assert.match(brokenBoard, /\| #302 Corrupt run lane \| ⛔ blocked \| unknown \| unknown \| resolve blocker \(live check\) \|/)
+assert.match(brokenBoard, /\| #303 Orphan evidence lane \| ⛔ blocked \| unknown \| unknown \| resolve blocker \(live check\) \|/)
+assert.match(brokenBoard, /\| #304 Corrupt status lane \| ⛔ blocked \| unknown \| none \| resolve blocker \(live check\) \|/)
+assert.doesNotMatch(brokenBoard, /#303 Orphan evidence lane \| ⏳ queued/, 'surviving dispatch evidence must never render as queued')
+assert.match(brokenBoard, /blocked \(#303\): missing run record with surviving dispatch evidence — https:\/\/github\.com\/acme\/broken\/issues\/303/)
+assert.match(brokenBoard, /blocked \(#304\):.*https:\/\/github\.com\/acme\/broken\/issues\/304/)
+pass('unreadable per-lane files (run.json and lane-status) and missing run record with dispatch evidence isolate into blockers without losing healthy lanes')
 
-  // 6. Invalid style fails closed
-  const badStyle = spawnSync(process.execPath, [
-    boardScript, '--slate', cleanSlate, '--repo-root', repoQuiet.dir, '--style', 'bogus',
-  ], { encoding: 'utf8' })
-  assert.notEqual(badStyle.status, 0, 'invalid --style must exit non-zero')
+// ---------------------------------------------------------------------------
+// 7. Cap of 0 on Track (Finding 13): omitted when unvisited, highlighted when entered
+// ---------------------------------------------------------------------------
+const capZeroRepo = createRepo('cap-zero-slate', ['main', 'feat/401-skip', 'feat/402-entered'])
+const capZeroSlateId = 'slate-cap-zero'
+const capZeroLanes = [
+  { lane: 'lane-401', issue: 401, branch: 'feat/401-skip', run_id: 'run-401', fence: ['a.js'], expansions: [] },
+  { lane: 'lane-402', issue: 402, branch: 'feat/402-entered', run_id: 'run-402', fence: ['b.js'], expansions: [] },
+]
+const capZeroPlanDoc = makePlanDoc({
+  slateId: capZeroSlateId,
+  at: '2026-12-20T09:00:00Z',
+  baseSha: capZeroRepo.baseHead,
+  repo: 'acme/capzero',
+  caps: { challenge: 0, review: 2, integration: 0 },
+  issues: [
+    { number: 401, title: 'Zero cap omitted stages', url: 'https://github.com/acme/capzero/issues/401', verdict: 'valid', candidate_files: ['a.js'], blocked_by: [] },
+    { number: 402, title: 'Zero cap entered integration', url: 'https://github.com/acme/capzero/issues/402', verdict: 'valid', candidate_files: ['b.js'], blocked_by: [] },
+  ],
+  lanes: capZeroLanes,
+})
+const capZeroPlan = capZeroPlanDoc.revisions[0].plan
+save(join(capZeroRepo.root, 'slates', capZeroSlateId, 'plan.json'), capZeroPlanDoc)
+// Lane 401 in verify: challenge:0 & integration:0 unvisited -> 4 stages [implement, verify, review, security] -> ●◉○○
+seedRun({
+  repoCtx: capZeroRepo, slateId: capZeroSlateId, plan: capZeroPlan, lane: capZeroLanes[0],
+  stage: 'verify', status: { state: 'working', stage: 'verify', round: 0 },
+})
+// Lane 402 actually entered integration despite integration:0 -> 5 stages [implement, verify, review, security, integration] -> ●●●●◉
+seedRun({
+  repoCtx: capZeroRepo, slateId: capZeroSlateId, plan: capZeroPlan, lane: capZeroLanes[1],
+  stage: 'integration',
+  stageSequence: ['kickoff', 'claim', 'implement', 'verify', 'review', 'security', 'integration'],
+  status: { state: 'working', stage: 'integration', round: 0 },
+})
+const capZeroBoard = renderStatusBoard({ slateId: capZeroSlateId, repoRoot: capZeroRepo.repo, now: '2026-12-20T10:00:00Z' })
+assert.match(capZeroBoard, /\| #401 Zero cap omitted stages \| 🧪 verify \| ●◉○○ \| none \|/)
+assert.match(capZeroBoard, /\| #402 Zero cap entered integration \| 🚢 integration unknown \| ●●●●◉ \| none \|/)
+pass('Track reflects actual stage list for cap 0 (omitted when unvisited, highlighted accurately when entered)')
 
-  // 7. Glyph legend exported as data matching AGENTS.md § "Stage Ledger"
-  assert.deepEqual(Object.keys(GLYPHS.stages), ['implement', 'verify', 'challenge', 'review', 'security', 'ci', 'integration'])
-  assert.deepEqual(PART_ORDER, ['slate-bar', 'lane-table', 'attention-cards', 'links', 'needs-you'])
+// ---------------------------------------------------------------------------
+// 8. Projection helper direct check & SKILL.md reduced-board contract
+// ---------------------------------------------------------------------------
+const proj = loadSlateProjection({ slateId: mainSlateId, repoRoot: mainRepo.repo, now: mainNow })
+assert.equal(renderBoardFromProjection(proj), mainBoard)
+const promotedLane = proj.lanes.find(entry => entry.lane === 'lane-103')
+assert.equal(promotedLane?.promotion?.head, mainRepo.baseHead)
+assert.ok(Array.isArray(proj.lanes[0].stages_visited) && proj.lanes[0].stages_visited.length > 0)
+assert.equal(proj.undispatched[0].issue.number, 105)
 
-  // 8. Additive resume-slate.mjs fields stay intact
-  const resumeOut = spawnSync(process.execPath, [
-    resumeScript, '--slate', cleanSlate, '--repo-root', repoQuiet.dir, '--now', '2026-12-20T07:10:00Z',
-  ], { encoding: 'utf8' })
-  const resumeJson = JSON.parse(resumeOut.stdout)
-  assert.equal(resumeJson.checkpoint.started_at, '2026-12-20T06:50:00Z')
-  assert.deepEqual(resumeJson.checkpoint.issues, { total: 2, done: 0 })
+// Summary/blocker references (including cross-repo and PR refs) also appear in Links
+const summaryProj = structuredClone(proj)
+summaryProj.blockers.push({
+  lane: 'lane-999',
+  run_id: 'run-999',
+  issue: { number: 999, repo: 'acme/demo', title: 'Summary link test', url: 'https://github.com/acme/demo/issues/999' },
+  reason: 'waiting on other/repo#77 and PR #88',
+})
+const summaryBoard = renderBoardFromProjection(summaryProj)
+assert.match(summaryBoard, /Issue other\/repo#77: https:\/\/github\.com\/other\/repo\/issues\/77/)
+assert.match(summaryBoard, /PR acme\/demo#88: https:\/\/github\.com\/acme\/demo\/pull\/88/)
 
-  // 9. Orchestrate SKILL.md contract check (AC10)
-  const skillText = readFileSync(join(repoRoot, 'ai', 'skills', 'universal', 'orchestrate', 'SKILL.md'), 'utf8')
-  assert.match(skillText, /status-board\.mjs/, 'SKILL.md must reference status-board.mjs')
-  assert.match(skillText, /unchanged/i, 'SKILL.md must require posting renderer output unchanged')
-  assert.match(skillText, /cadence interval/i, 'SKILL.md must specify cadence interval')
-  assert.match(skillText, /every lane state change/i, 'SKILL.md must trigger at every lane state change')
-  assert.match(skillText, /resolved session defaults/i, 'SKILL.md must direct reading interval and style from resolved session defaults')
+const skillText = readFileSync(join(sourceRoot, 'ai/skills/universal/orchestrate/SKILL.md'), 'utf8')
+const statusBoardSection = skillText.split('### Status board')[1]?.split('\n\nResolve the shared run directory')[0] ?? ''
+assert.match(statusBoardSection, /assets\/status-board\.mjs/)
+assert.match(statusBoardSection, /dev-flow-monitor\.sh resume/)
+assert.match(statusBoardSection, /unchanged/)
+assert.match(statusBoardSection, /cadence interval/)
+assert.match(statusBoardSection, /every lane state change/)
+assert.match(statusBoardSection, /status_board_cadence_minutes/)
+assert.match(statusBoardSection, /`30` minutes/)
+assert.match(statusBoardSection, /Needs you: none/)
+assert.doesNotMatch(statusBoardSection, /--style|cards-only|table-only|attention cards/i)
+pass('projection helpers and orchestrate SKILL.md reduced-board contract verified')
 
-  console.log('ok: status-board snapshots and invariants passed')
-} finally {
-  rmSync(repo1.dir, { recursive: true, force: true })
-  rmSync(repo2.dir, { recursive: true, force: true })
-  rmSync(repoQuiet.dir, { recursive: true, force: true })
-}
+console.log('=== All status-board tests passed ===')
 NODE

@@ -297,6 +297,19 @@ function main() {
     const runId = requireId('run-id', lane.run_id)
     const runDir = join(root, 'runs', runId)
     const runFile = join(runDir, 'run.json')
+    const laneRepo = itemRepository(plan, lane)
+    const issueEntry = issuesByKey.get(issueKey(plan, lane.issue, laneRepo)) ?? null
+    const issueMeta = {
+      number: lane.issue,
+      repo: laneRepo ?? plan.repo ?? null,
+      title: issueEntry?.title ?? null,
+      url: issueEntry?.url ?? null,
+    }
+    const lanePolicy = plan.lane_profiles?.find(entry => entry.lane === lane.lane)?.policy
+      ?? retainedEntries.get(runId)?.policy
+      ?? plan.policy
+    const laneCaps = lanePolicy?.caps ?? null
+    const retainedState = retainedEntries.get(runId)?.state ?? null
     try {
       const activeFile = join(root, 'active', `${digest(lane.branch)}.json`)
       const evidence = dispatchEvidence(root, slate, runId)
@@ -304,7 +317,7 @@ function main() {
         if (retained.has(runId) || evidence === 'indeterminate') {
           throw new Error('missing run record with surviving dispatch evidence')
         }
-        result.undispatched.push({ lane: lane.lane, run_id: runId })
+        result.undispatched.push({ lane: lane.lane, run_id: runId, issue: issueMeta, caps: laneCaps })
         continue
       }
       validateFile('run', runFile, runFile)
@@ -320,13 +333,14 @@ function main() {
       const monitor = optionalJson(join(runDir, 'monitor.json'))
       if (monitor && (monitor.version !== 1 || !Array.isArray(monitor.actions) ||
           monitor.actions.some(action => !['reserved', 'adopted', 'cancelled'].includes(action.state)))) throw new Error('invalid monitor state')
-      const laneRepo = itemRepository(plan, lane)
-      const issueEntry = issuesByKey.get(issueKey(plan, lane.issue, laneRepo)) ?? null
       const summary = { lane: lane.lane, run_id: runId, stage: run.stage_transitions.at(-1)?.stage,
+        stages_visited: run.stage_transitions.map(entry => ({ stage: entry.stage, exited: typeof entry.exit === 'string' })),
         started_at: run.started_at,
-        issue: { number: lane.issue, repo: laneRepo ?? plan.repo ?? null, title: issueEntry?.title ?? null, url: issueEntry?.url ?? null },
+        issue: issueMeta,
         harness: null,
         generation, branch: lane.branch, pr: run.pr, outcome: run.outcome,
+        promotion: run.promotion ? { head: run.promotion.head, promoted_at: run.promotion.promoted_at } : null,
+        retained_state: retainedState,
         unreconciled_reservations: monitor?.actions.filter(action => action.state === 'reserved') ?? [],
         lane_status: null, lane_status_freshness: null, local_branch_head: null, brief: null }
       result.lanes.push(summary)
@@ -398,7 +412,7 @@ function main() {
       if (run.pr) statusArgs.push('--pr', `${lane.lane}=${run.pr.number}`)
       deadlines.push(facts.deadline)
     } catch (error) {
-      result.blockers.push({ lane: lane.lane, run_id: runId, reason: error.message })
+      result.blockers.push({ lane: lane.lane, run_id: runId, issue: issueMeta, reason: error.message })
     }
   }
   for (const ctx of contexts) {
@@ -406,7 +420,7 @@ function main() {
       ctx.summary.checkpoint = buildCheckpoint(ctx, plan, planDoc, planFile, result.blockers)
     } catch (error) {
       // One lane's failure is that lane's blocker; the rest of the slate still reports.
-      result.blockers.push({ lane: ctx.lane.lane, run_id: ctx.summary.run_id, reason: `checkpoint failed: ${error.message}` })
+      result.blockers.push({ lane: ctx.lane.lane, run_id: ctx.summary.run_id, issue: ctx.summary.issue, reason: `checkpoint failed: ${error.message}` })
       ctx.summary.checkpoint = missing('operational checkpoint', `checkpoint failed: ${error.message}`)
     }
   }
@@ -418,9 +432,11 @@ function main() {
     started_at: planDoc.revisions[0]?.at ?? null,
     issues: { total: plan.issues.length, done: plan.issues.filter(entry => entry.verdict === 'done').length },
     plan: { seq: planDoc.revisions.at(-1).seq, digest: planDoc.revisions.at(-1).digest, revisions: planDoc.revisions.length, source: planFile,
+      repo: plan.repo ?? null,
       base_sha: plan.base_sha, input: plan.input ?? null, rigor: plan.policy?.rigor, caps: plan.policy?.caps, breadth: normalizeBreadth(plan.policy?.breadth),
       parallel_cap: plan.dispatcher?.parallel_cap,
       operator_pins: { count: (plan.policy?.operator_pins ?? []).length, digest: pinsDigest(plan.policy?.operator_pins ?? []), values: plan.policy?.operator_pins ?? [] },
+      issue_index: plan.issues.map(entry => ({ number: entry.number, repo: itemRepository(plan, entry) ?? plan.repo ?? null, url: entry.url, verdict: entry.verdict, pr: entry.pr ?? null })),
       merge_queue: plan.merge_queue ?? missing('plan.json merge_queue', 'no merge queue recorded') },
     lanes: lanes.length,
     undispatched: result.undispatched.map(entry => entry.lane),
