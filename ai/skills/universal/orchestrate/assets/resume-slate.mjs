@@ -6,7 +6,7 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createHash } from 'node:crypto'
 import {
-  itemRepository, parseFlags, readJson, requireId, stateRoot, validateFile,
+  issueKey, itemKey, itemRepository, parseFlags, readJson, requireId, stateRoot, validateFile,
 } from '../../dev-flow-support/assets/run-record.mjs'
 import { authorizedCeiling } from '../../dev-flow-support/assets/lib/cap-authorizations.mjs'
 import { dispatchEvidence, effectiveFence } from '../../dev-flow-support/assets/plan-revise.mjs'
@@ -292,6 +292,7 @@ function main() {
   const retained = new Set((plan.retained_lanes ?? []).map(entry => entry.lane.run_id))
   const planned = [...plan.lanes, ...(plan.retained_lanes ?? []).map(entry => entry.lane)]
   const retainedEntries = new Map((plan.retained_lanes ?? []).map(entry => [entry.lane.run_id, entry]))
+  const issuesByKey = new Map(plan.issues.map(entry => [itemKey(plan, entry), entry]))
   for (const lane of planned) {
     const runId = requireId('run-id', lane.run_id)
     const runDir = join(root, 'runs', runId)
@@ -319,7 +320,12 @@ function main() {
       const monitor = optionalJson(join(runDir, 'monitor.json'))
       if (monitor && (monitor.version !== 1 || !Array.isArray(monitor.actions) ||
           monitor.actions.some(action => !['reserved', 'adopted', 'cancelled'].includes(action.state)))) throw new Error('invalid monitor state')
+      const laneRepo = itemRepository(plan, lane)
+      const issueEntry = issuesByKey.get(issueKey(plan, lane.issue, laneRepo)) ?? null
       const summary = { lane: lane.lane, run_id: runId, stage: run.stage_transitions.at(-1)?.stage,
+        started_at: run.started_at,
+        issue: { number: lane.issue, repo: laneRepo ?? plan.repo ?? null, title: issueEntry?.title ?? null, url: issueEntry?.url ?? null },
+        harness: null,
         generation, branch: lane.branch, pr: run.pr, outcome: run.outcome,
         unreconciled_reservations: monitor?.actions.filter(action => action.state === 'reserved') ?? [],
         lane_status: null, lane_status_freshness: null, local_branch_head: null, brief: null }
@@ -365,6 +371,7 @@ function main() {
       if (attempts.size !== 1) throw new Error(`expected one current-generation attempt, found ${attempts.size}; choose an attempt explicitly before re-arming`)
       const { file, facts } = [...attempts.values()][0]
       summary.brief = file
+      summary.harness = facts.harness ?? null
       ctx.facts = facts
       const nonce = facts.sentinels.attempt_nonce
       const statusFile = join(runDir, `lane-status-${nonce}.json`)
@@ -408,6 +415,8 @@ function main() {
   result.checkpoint = {
     authority: AUTHORITY,
     evaluated_at: new Date(nowMs).toISOString().replace('.000Z', 'Z'),
+    started_at: planDoc.revisions[0]?.at ?? null,
+    issues: { total: plan.issues.length, done: plan.issues.filter(entry => entry.verdict === 'done').length },
     plan: { seq: planDoc.revisions.at(-1).seq, digest: planDoc.revisions.at(-1).digest, revisions: planDoc.revisions.length, source: planFile,
       base_sha: plan.base_sha, input: plan.input ?? null, rigor: plan.policy?.rigor, caps: plan.policy?.caps, breadth: normalizeBreadth(plan.policy?.breadth),
       parallel_cap: plan.dispatcher?.parallel_cap,

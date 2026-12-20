@@ -1,0 +1,26 @@
+orch-ux-six-lanes ▱▱▱▱▱▱▱▱▱▱▱▱ 0/6 merged · lanes 5/6 · in-flight 6/6 · 3h10m · Codex 2 · watcher ok
+
+| Lane | Model | Stage | Track | PR | CI | Review | Findings | In stage | Quiet | Next |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| #2511 Add a comprehensive sessi… | Neon | 🏁 ready | ●●●●●●●● | #2601 | ✅ | ✅ | none | 1h10m | none | merge |
+| #2512 Share one unified session… | Opus | 🔨 implement | ◉○○○○○○○ | none | - | - | none | 1h35m | 45m | nudge or relaunch |
+| #2513 Show a complete file-over… | GPT-5.4 | ⛔ blocked | ●◉○○○○○○ | none | - | - | none | 30m | 5m | resolve blocker |
+| #2514 Ask the operator for sess… | Sonnet | 🔍 review 1/2 | ●●●◉○○○○ | none | - | - | none | 20m | 2m | escalate deadline |
+| #2515 Render the operator statu… | Neon | ⚔️ challenge 2/2 | ●●◉○○○○○ | none | - | - | 🔴 1 P1 | 30m | 5m | escalate cap |
+| #2516 Extend the status glyph l… | Fable | 🔨 implement | ◉○○○○○○○ | none | - | - | none | 35m | 4m | answer question |
+
+Links
+  #2511 https://github.com/example/devkit/issues/2511
+  #2601 https://github.com/example/devkit/pull/2601
+  #2512 https://github.com/example/devkit/issues/2512
+  #2513 https://github.com/example/devkit/issues/2513
+  #2514 https://github.com/example/devkit/issues/2514
+  #2515 https://github.com/example/devkit/issues/2515
+  #2516 https://github.com/example/devkit/issues/2516
+
+Needs you:
+  - merge #2601 https://github.com/example/devkit/pull/2601 (1 behind main)
+  - blocked #2513 https://github.com/example/devkit/issues/2513 (fence expansion required for validator)
+  - past-deadline #2514 https://github.com/example/devkit/issues/2514 (deadline 2026-12-20T06:00:00Z passed (1h10m overdue))
+  - cap-open-p0-p1 #2515 https://github.com/example/devkit/issues/2515 (challenge cap reached (2/2) with 1 P0/P1 still open)
+  - question #2516 https://github.com/example/devkit/issues/2516 (DR-2516-1: confirm banner width limit before coding)

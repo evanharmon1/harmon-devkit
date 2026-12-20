@@ -1,0 +1,78 @@
+orch-ux-six-lanes ▱▱▱▱▱▱▱▱▱▱▱▱ 0/6 merged · lanes 5/6 · in-flight 6/6 · 3h10m · Codex 2 · watcher ok
+
+╭─ #2511 Add a comprehensive sessi… ─────── Neon · deep ─╮
+│ stage: ready · track: ●●●●●●●● · pr: #2601             │
+│ ci: ok · review: ok · findings: none                   │
+│ in stage: 1h10m · quiet: none · next: merge            │
+╰────────────────────────────────────────────────────────╯
+
+╭─ #2512 Share one unified session… ─────── Opus · deep ─╮
+│ stage: implement · track: ◉○○○○○○○ · pr: none          │
+│ ci: - · review: - · findings: none                     │
+│ in stage: 1h35m · quiet: 45m · next: nudge or relaunch │
+╰────────────────────────────────────────────────────────╯
+
+╭─ #2513 Show a complete file-over… ──── GPT-5.4 · deep ─╮
+│ stage: blocked · track: ●◉○○○○○○ · pr: none            │
+│ ci: - · review: - · findings: none                     │
+│ in stage: 30m · quiet: 5m · next: resolve blocker      │
+╰────────────────────────────────────────────────────────╯
+
+╭─ #2514 Ask the operator for sess… ───── Sonnet · deep ─╮
+│ stage: review 1/2 · track: ●●●◉○○○○ · pr: none         │
+│ ci: - · review: - · findings: none                     │
+│ in stage: 20m · quiet: 2m · next: escalate deadline    │
+╰────────────────────────────────────────────────────────╯
+
+╭─ #2515 Render the operator statu… ─────── Neon · deep ─╮
+│ stage: challenge 2/2 · track: ●●◉○○○○○ · pr: none      │
+│ ci: - · review: - · findings: 1 P1                     │
+│ in stage: 30m · quiet: 5m · next: escalate cap         │
+╰────────────────────────────────────────────────────────╯
+
+╭─ #2516 Extend the status glyph l… ────── Fable · deep ─╮
+│ stage: implement · track: ◉○○○○○○○ · pr: none          │
+│ ci: - · review: - · findings: none                     │
+│ in stage: 35m · quiet: 4m · next: answer question      │
+╰────────────────────────────────────────────────────────╯
+
+╭─ stalled: #2512 Share one unified session… ─ Opus · deep ─╮
+│ no write for 45m (threshold 30m); pane shows no prompt    │
+│ next: one nudge, then relaunch from the brief             │
+╰───────────────────────────────────────────────────────────╯
+
+╭─ blocked: #2513 Show a complete file-over… ─ GPT-5.4 · deep ─╮
+│ fence expansion required for validator                       │
+│ next: inspect blocker evidence and unblock or re-brief       │
+╰──────────────────────────────────────────────────────────────╯
+
+╭─ past-deadline: #2514 Ask the operator for sess… ─ Sonnet · deep ─╮
+│ deadline 2026-12-20T06:00:00Z passed (1h10m overdue)              │
+│ next: record terminal deadline blocker and stop lane              │
+╰───────────────────────────────────────────────────────────────────╯
+
+╭─ cap-open-p0-p1: #2515 Render the operator statu… ─ Neon · deep ─╮
+│ challenge cap reached (2/2) with 1 P0/P1 still open              │
+│ next: escalate to operator for cap or scope decision             │
+╰──────────────────────────────────────────────────────────────────╯
+
+╭─ question: #2516 Extend the status glyph l… ─ Fable · deep ─╮
+│ DR-2516-1: confirm banner width limit before coding         │
+│ next: answer operator question to resume lane               │
+╰─────────────────────────────────────────────────────────────╯
+
+Links
+  #2511 https://github.com/example/devkit/issues/2511
+  #2601 https://github.com/example/devkit/pull/2601
+  #2512 https://github.com/example/devkit/issues/2512
+  #2513 https://github.com/example/devkit/issues/2513
+  #2514 https://github.com/example/devkit/issues/2514
+  #2515 https://github.com/example/devkit/issues/2515
+  #2516 https://github.com/example/devkit/issues/2516
+
+Needs you:
+  - merge #2601 https://github.com/example/devkit/pull/2601 (1 behind main)
+  - blocked #2513 https://github.com/example/devkit/issues/2513 (fence expansion required for validator)
+  - past-deadline #2514 https://github.com/example/devkit/issues/2514 (deadline 2026-12-20T06:00:00Z passed (1h10m overdue))
+  - cap-open-p0-p1 #2515 https://github.com/example/devkit/issues/2515 (challenge cap reached (2/2) with 1 P0/P1 still open)
+  - question #2516 https://github.com/example/devkit/issues/2516 (DR-2516-1: confirm banner width limit before coding)

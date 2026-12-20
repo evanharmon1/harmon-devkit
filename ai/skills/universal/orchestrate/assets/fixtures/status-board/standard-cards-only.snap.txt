@@ -1,0 +1,33 @@
+m7m2-v3 ▰▰▰▱▱▱▱▱▱▱▱▱ 1/4 merged · lanes 2/3 · in-flight 3/9 · 3h10m · Codex 5 · watcher ok
+
+╭─ #2238 Fleet pin alignment ─────────── Sol · standard ─╮
+│ stage: ready · track: ●●●●●●●● · pr: #2496             │
+│ ci: ok · review: ok · findings: none                   │
+│ in stage: 2h · quiet: none · next: merge               │
+╰────────────────────────────────────────────────────────╯
+
+╭─ #2272 Lock recovery hardening ────── Opus · standard ─╮
+│ stage: integ 1/3 · track: ●●●●●●◉○ · pr: #2501         │
+│ ci: ok · review: waiting · findings: 2 P2              │
+│ in stage: 12m · quiet: 1m · next: Codex verdict        │
+╰────────────────────────────────────────────────────────╯
+
+╭─ #872 Doc map refresh ─────────────── Opus · standard ─╮
+│ stage: implement · track: ◉○○○○○○○ · pr: none          │
+│ ci: - · review: - · findings: none                     │
+│ in stage: 31m · quiet: 31m · next: nudge or relaunch   │
+╰────────────────────────────────────────────────────────╯
+
+╭─ stalled: #872 Doc map refresh ────── Opus · standard ─╮
+│ no write for 31m (threshold 30m); pane shows no prompt │
+│ next: one nudge, then relaunch from the brief          │
+╰────────────────────────────────────────────────────────╯
+
+Links
+  #2238 https://github.com/example/devkit/issues/2238
+  #2496 https://github.com/example/devkit/pull/2496
+  #2272 https://github.com/example/devkit/issues/2272
+  #2501 https://github.com/example/devkit/pull/2501
+  #872 https://github.com/example/devkit/issues/872
+
+Needs you: merge #2496 https://github.com/example/devkit/pull/2496 (0 behind main)
