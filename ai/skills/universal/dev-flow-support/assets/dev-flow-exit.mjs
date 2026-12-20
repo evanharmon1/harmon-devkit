@@ -4579,7 +4579,6 @@ export {
   validateAdjudicationSchema,
   assembleLogicalRounds,
   loadLedger,
-  createGitProvenanceContext,
   verifyProvenance,
   verifyFingerprint,
   applyVerification,
