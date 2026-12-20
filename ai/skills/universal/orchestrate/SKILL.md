@@ -2010,9 +2010,10 @@ by host capacity. When resolved, `[gates].max_concurrent_full_gates` sets a
 per-slate concurrency ceiling on full gate runs (default unbounded beyond
 `max_parallel_agents`) and `[rounds.*].full_gate_runs` sets a per-issue
 full-gate budget (default unbounded so repositories that set neither key keep
-today's behavior). Both values are resolved policy the orchestrator follows (no
-separate admission command or push-gate enforcement is assumed here). A spent
-budget is a ceiling on work and never a verdict: if the full gate last ran red or
+today's behavior). Where lane profiles in one slate record different values for
+`[gates].max_concurrent_full_gates`, the orchestrator follows the lowest. Both
+values are resolved policy the orchestrator follows (no separate admission
+command or push-gate enforcement is assumed here). A spent budget is a ceiling on work and never a verdict: if the full gate last ran red or
 indeterminate when the budget is spent, report the lane as blocked and escalate —
 never as passing. An operator value supplied when resolving the lane's policy is
 recorded in the slate plan and disclosed in the pull request body's

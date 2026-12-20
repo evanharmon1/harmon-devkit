@@ -380,18 +380,15 @@ until it is green, within any resolved `[rounds.*].full_gate_runs` ceiling
 not a result.
 
 When `[rounds.*].full_gate_runs` or `[gates].max_concurrent_full_gates` is
-resolved in policy, those values are policy the orchestrator follows (no
-separate admission command or push-gate enforcement is assumed here; the
+resolved in policy, those values are policy the orchestrator and agent follow
+(no separate admission command or push-gate enforcement is assumed here; the
 pre-push hook runs only the secret scan, and the round-push broker
-`review/assets/round-push.sh` runs `[gates].round_code` on a code push):
-
-- Once the per-issue full-gate budget is spent **after a green full gate**,
-  the post-budget fix-round policy names the lighter gate (`[gates].round_docs`
-  plus targeted tests for the touched files plus `[gates].secret_scan`), while
-  CI on the pull request remains authoritative.
-- A spent budget is a ceiling on work and never a verdict: if the full gate
-  last ran red (or indeterminate) and no full-gate budget remains, stop and
-  report blocked / escalate — never treat a red gate as passing.
+`review/assets/round-push.sh` runs `[gates].round_code` on a code push). Once
+the per-issue full-gate budget is spent after a green full gate, the
+post-budget fix-round policy names the lighter gate (`[gates].round_docs` plus
+targeted tests for the touched files plus `[gates].secret_scan`), with
+pull-request CI as the full gate; follow step 8's **Gate the exact commit that
+will travel** rule for what to run, disclose, or block on.
 
 Never `--no-verify`, never weaken or disable a gate, hook, linter, or test to
 get a change through. If a gate is wrong, fix the gate as part of the work and
@@ -725,11 +722,24 @@ publishing.
   after step 5's verify but before step 7 is not re-verified by step 7 alone.
   Where anything changed since `task verify` last ran, re-run it with a
   **clean tree**, so it cannot pass on the strength of uncommitted or
-  untracked files the push would then omit. Where the fix followed a step 7
-  **security** finding, also re-run `task security` against that same
-  commit — a security-only marker never authorizes code changed after the
-  last green definition-of-done gate, and `task verify` does not itself
-  exercise the security checks.
+  untracked files the push would then omit — **except under a spent resolved
+  full-gate budget (`[rounds.*].full_gate_runs`)**, as policy the agent
+  follows (nothing here enforces it):
+  - When the resolved full-gate budget is spent and the last full gate was
+    green, do not re-run `task verify`; gate the changed commit on the lighter
+    gate named in section 5 (`[gates].round_docs` plus targeted tests for the
+    touched files plus `[gates].secret_scan`) with a **clean tree**, record in
+    the pull request body which commit the last full gate ran on and what
+    changed since, and treat the required CI checks on the pushed head as the
+    full gate.
+  - When the last full gate was red or indeterminate and no full-gate budget
+    remains, stop and report blocked; a lighter gate never turns a red full
+    gate into a pass.
+
+  Where the fix followed a step 7 **security** finding, still re-run
+  `task security` against that same commit — a security-only marker never
+  authorizes code changed after the last green definition-of-done gate, and
+  `task verify` does not itself exercise the security checks.
 - Conventional-commit message and PR title, per the repo's commitlint config.
   Watch for repo-specific title rules that gate a release — harmon-init
   requires a `fix:`/`feat:` title on any PR touching `template/`, and its
