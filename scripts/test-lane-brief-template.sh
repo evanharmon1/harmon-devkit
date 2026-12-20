@@ -53,7 +53,6 @@ required_placeholders=(
     '{{live-lane-overlaps}}'
     '{{max-in-flight}}'
     '{{max-agent-runs}}'
-    '{{max-concurrent-full-gates}}'
     '{{max-parallel-agents}}'
     '{{min-rounds}}'
     '{{operator-pins}}'
@@ -1618,13 +1617,13 @@ fi
 echo 'PASS: lane-brief requires rendered policy-disclosure publication and check'
 
 # harmon-devkit#2502: lane-brief.md carries the per-issue full-gate budget,
-# post-budget fix-round gate, concurrency ceiling, and spent-budget-red rule
-# as orchestrator-followed policy without naming unshipped commands.
+# post-budget fix-round gate, and spent-budget-red rule as orchestrator-followed
+# policy without naming unshipped commands or a per-slate concurrency line.
 for required in \
     'Full-gate budget:' \
     'post-budget fix-round gate:' \
-    'concurrent full gates:' \
-    'policy values the orchestrator follows' \
+    'policy value the orchestrator follows' \
+    'the pre-push hook runs only the secret scan, and the round-push broker' \
     'A spent full-gate budget is a ceiling on work and never a verdict' \
     'while pull-request CI stays authoritative' \
     'never report a red gate as passing'; do
@@ -1632,12 +1631,15 @@ for required in \
         fail "lane-brief omits full-gate budget contract: $required"
 done
 for forbidden in \
+    'concurrent full gates:' \
+    '{{max-concurrent-full-gates}}' \
+    'push-time hooks still run' \
     'Only full gate runs wait on the slate'\''s concurrency ceiling' \
     'gate-slots.json' \
     'run-record.mjs gate' \
     'plan-revise.mjs gate-override'; do
     if grep -Fq -- "$forbidden" <(tr '\n' ' ' <"$rendered_file" | tr -s '[:space:]' ' '); then
-        fail "lane-brief must not reference deleted admission/override contract: $forbidden"
+        fail "lane-brief must not reference deleted admission/override/concurrency contract: $forbidden"
     fi
 done
 echo 'PASS: lane-brief carries full-gate budget policy without unshipped enforcement claims'

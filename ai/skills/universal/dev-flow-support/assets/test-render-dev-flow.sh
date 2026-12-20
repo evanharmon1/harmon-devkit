@@ -1936,10 +1936,101 @@ assert_rc 0
 assert_contains "$out" '"schema": "dev-flow-render.readiness-input.v1"'
 
 echo "==> #2502: operator gate budget and concurrency values at policy resolution are recorded in the slate plan AND rendered in PR body disclosures"
+gate_override_toml="${test_tmp}/gate-override-policy.toml"
+cat >"$gate_override_toml" <<'TOML'
+schema_version = 2
+default_rigor = "standard"
+default_strategy = "plan"
+rigor_order = ["cursory", "light", "standard", "thorough", "deep", "forensic"]
+tier_order = ["micro", "economy", "standard", "frontier", "apex"]
+
+[rigor.standard]
+rounds = "standard"
+breadth = "standard"
+orchestrator_tier = "frontier"
+implementer_tier = "standard"
+challenger_tier = "frontier"
+reviewer_tier = "standard"
+integrator_tier = "economy"
+tier_escalation = true
+
+[rounds.standard]
+challenge = 3
+review = 3
+integration = 4
+remediation = 4
+min_rounds = 1
+wall_clock_min = 720
+
+[breadth.standard]
+max_agent_runs = 6
+max_parallel_agents = 3
+challenge_finders = 1
+review_finders = 1
+
+[gates]
+round_code = "verify"
+round_docs = "check"
+secret_scan = "security:secrets"
+pre_pr = "security"
+docs_only_paths = ["docs/**", "specs/**", "*.md"]
+
+[convergence]
+converged = { all = [ { predicate = "no_gating_findings" } ] }
+diverging = { any = [ { predicate = "count_rising", increases = 2 } ] }
+
+[role.orchestrator]
+tier = "frontier"
+families = ["claude", "gpt"]
+
+[role.implementer]
+tier = "standard"
+families = ["claude", "gpt", "gemini"]
+harnesses = ["claude-code", "codex-cli", "antigravity"]
+
+[role.challenger]
+tier = "frontier"
+families = ["gpt", "claude", "gemini"]
+harnesses = ["codex-cli", "claude-code"]
+
+[role.reviewer]
+tier = "standard"
+families = ["gpt", "claude", "gemini"]
+harnesses = ["codex-cli", "claude-code"]
+
+[role.integrator]
+tier = "economy"
+families = ["claude", "gpt"]
+harnesses = ["claude-code"]
+
+[stage.challenge]
+finders = ["codex-adversarial"]
+
+[stage.review]
+finders = ["codex-verification"]
+
+[stage.integration]
+finder = [
+  { id = "codex-cloud", trigger = "@codex review", completion = { kind = "comment", actor_id = 199175422, body = "Reviewed commit:" }, gates = true, carry = "identity" },
+]
+review_trigger = "after-ci"
+
+[strategy.plan]
+topology = "single-agent"
+planning = "explicit"
+delegation = "optional"
+human_gates = []
+description = "Plan first"
+
+[review_guidelines]
+file = "docs/review-guidelines.md"
+challenge_focus = ""
+review_focus = ""
+TOML
 gate_override_policy="${test_tmp}/gate-override-reader.json"
 (
     cd "$repo_root"
-    node "${asset_dir}/devflow-policy.mjs" resolve --policy .devflow.toml --registry agent-registry.json \
+    node "${asset_dir}/devflow-policy.mjs" resolve --policy "$gate_override_toml" --registry agent-registry.json \
         --taskfile-dir . --full-gate-runs 2 --max-concurrent-full-gates 1 --json
 ) >"$gate_override_policy" || fail "policy reader failed on operator gate overrides"
 jq -e '
@@ -2004,6 +2095,16 @@ jq -e '
   (.operator_pins | any(. == "gate full_gate_runs=2 (baseline unbounded; source operator)")) and
   (.operator_pins | any(. == "gate max_concurrent_full_gates=1 (baseline unbounded; source operator)"))
 ' "$gate_plan_file" >/dev/null || fail "slate plan did not record the operator full_gate_runs=2 and max_concurrent_full_gates=1 values"
+
+# Finding 6: a partial gates object in plan.json (missing any required gate target) is rejected.
+partial_gates_plan="${test_tmp}/partial-gates-plan.json"
+jq '.revisions[0].plan.policy.gates = {"max_concurrent_full_gates": 1}' "$gate_plan_file" >"$partial_gates_plan"
+if partial_gates_out="$(node "${asset_dir}/validate-result-schemas.mjs" plan "$partial_gates_plan" 2>&1)"; then
+    fail "partial gates object in plan.json was unexpectedly accepted"
+fi
+assert_contains "$partial_gates_out" 'missing required property round_code'
+assert_contains "$partial_gates_out" 'missing required property round_docs'
+assert_contains "$partial_gates_out" 'missing required property secret_scan'
 
 # 2) Same resolved policy rendered in the PR body's policy-disclosure and verified by check-pr-body.
 gate_override_record="$(fresh_record gate-override)"

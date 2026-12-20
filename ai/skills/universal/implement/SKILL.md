@@ -381,8 +381,9 @@ not a result.
 
 When `[rounds.*].full_gate_runs` or `[gates].max_concurrent_full_gates` is
 resolved in policy, those values are policy the orchestrator follows (no
-separate admission command or push-gate enforcement is assumed here; push-time
-hooks still run `[gates].round_code` on code pushes):
+separate admission command or push-gate enforcement is assumed here; the
+pre-push hook runs only the secret scan, and the round-push broker
+`review/assets/round-push.sh` runs `[gates].round_code` on a code push):
 
 - Once the per-issue full-gate budget is spent **after a green full gate**,
   the post-budget fix-round policy names the lighter gate (`[gates].round_docs`

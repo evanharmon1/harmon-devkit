@@ -323,6 +323,7 @@
           "description": "Optional full-gate concurrency ceiling and gate target names resolved for this plan.",
           "type": "object",
           "additionalProperties": false,
+          "required": ["round_code", "round_docs", "secret_scan"],
           "properties": {
             "round_code": { "type": "string", "minLength": 1 },
             "round_docs": { "type": "string", "minLength": 1 },

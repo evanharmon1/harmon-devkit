@@ -132,15 +132,15 @@ Do not infer, repair, or fabricate a missing value.
 - Breadth: max_agent_runs {{max-agent-runs}}, max_parallel_agents
   {{max-parallel-agents}}, max_in_flight {{max-in-flight}} (orchestrator-held).
 - Full-gate budget: **{{full-gate-budget}}**; post-budget fix-round gate:
-  **{{post-budget-fix-gate}}**; concurrent full gates:
-  **{{max-concurrent-full-gates}}**.
+  **{{post-budget-fix-gate}}**.
 - Strategy: **{{strategy}}** (source: {{strategy-source}}).
 - Role tiers: {{role-tiers}}.
 - Operator pins: {{operator-pins}}
 
-The full-gate budget and concurrency ceiling above are policy values the
-orchestrator follows (no separate admission command or push-gate enforcement is
-assumed here; push-time hooks still run the repository's configured code gate).
+The full-gate budget above is a policy value the orchestrator follows (no
+separate admission command or push-gate enforcement is assumed here; the
+pre-push hook runs only the secret scan, and the round-push broker
+`review/assets/round-push.sh` runs `[gates].round_code` on a code push).
 A spent full-gate budget is a ceiling on work and never a verdict: once the
 per-issue budget is spent after a green full gate, the post-budget fix-round
 policy names {{post-budget-fix-gate}} while pull-request CI stays authoritative;

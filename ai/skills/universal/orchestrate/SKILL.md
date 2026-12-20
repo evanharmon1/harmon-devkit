@@ -1087,7 +1087,6 @@ table before their intended sections.
 | `{{deadline}}` | Active `run.json.started_at` plus `wall_clock_min` |
 | `{{full-gate-budget}}` | Resolved `[rounds.*].full_gate_runs` per-issue full-gate ceiling (or `unbounded`) |
 | `{{post-budget-fix-gate}}` | Policy-named lighter fix-round gate once the per-issue full-gate budget is spent (`[gates].round_docs` + targeted tests + `[gates].secret_scan`, with PR CI authoritative) |
-| `{{max-concurrent-full-gates}}` | Resolved `[gates].max_concurrent_full_gates` per-slate concurrency ceiling (or `unbounded`) |
 | `{{max-agent-runs}}` | Selected breadth envelope |
 | `{{max-parallel-agents}}` | Selected breadth envelope |
 | `{{max-in-flight}}` | Selected breadth max_in_flight, defaulting to max_parallel_agents for older profiles |
@@ -2006,10 +2005,11 @@ The record names the PR, head, run and job IDs and the failing test.
 A resumed session reads that record before re-running so it cannot spend the
 allowance again.
 
-Bound parallel implementers by `[breadth]` and strategy and heavy local full-gate
-runs by `[gates].max_concurrent_full_gates` (per-slate concurrency ceiling; default
-unbounded beyond `max_parallel_agents`) and `[rounds.*].full_gate_runs` (per-issue
-full-gate budget; default unbounded so repositories that set neither key keep
+Bound parallel implementers by `[breadth]` and strategy and heavy local stages
+by host capacity. When resolved, `[gates].max_concurrent_full_gates` sets a
+per-slate concurrency ceiling on full gate runs (default unbounded beyond
+`max_parallel_agents`) and `[rounds.*].full_gate_runs` sets a per-issue
+full-gate budget (default unbounded so repositories that set neither key keep
 today's behavior). Both values are resolved policy the orchestrator follows (no
 separate admission command or push-gate enforcement is assumed here). A spent
 budget is a ceiling on work and never a verdict: if the full gate last ran red or
