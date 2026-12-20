@@ -40,8 +40,8 @@
         },
         "model": { "type": "string", "minLength": 1 },
         "tier": {
-          "description": "The tier the harness actually ran at: one tier_order rung. 'adaptive' is not one — it is a retired tier value (ADR 2026-09-30 D8), never an executed fact.",
-          "enum": ["local", "economy", "standard", "frontier", "apex"]
+          "description": "The tier the harness actually ran at: one tier_order rung. 'local' is the deprecated alias of 'micro' (harmon-devkit#2518), accepted so a record written at an older pin still validates. 'adaptive' is not one — it is a retired tier value (ADR 2026-09-30 D8), never an executed fact.",
+          "enum": ["micro", "economy", "standard", "frontier", "apex", "local"]
         }
       }
     },
