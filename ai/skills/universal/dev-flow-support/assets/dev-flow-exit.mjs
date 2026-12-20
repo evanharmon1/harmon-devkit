@@ -991,12 +991,1056 @@ function ledgerEntriesForOrigin(originPath, beforeRound, ledger) {
     .sort((a, b) => a.round - b.round);
 }
 
-function verifyProvenance(finding, ledger) {
+const FULL_SHA_RE = /^[0-9a-f]{40}$/;
+const GIT_OVERRIDE_ENV_RE =
+  /^GIT_(DIR|WORK_TREE|INDEX_FILE|COMMON_DIR|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|PREFIX)$/;
+const MAX_ALIGN_LINES = 100_000;
+const MAX_ALIGN_DP_CELLS = 2_000_000;
+const ALIGN_NEG_INF = -1_000_000_000;
+const MAX_RENAME_CANDIDATES = 64;
+const MAX_RENAME_SCAN_LINES = MAX_ALIGN_LINES * 2;
+const MAX_RENAME_SCAN_BYTES = 32 * 1024 * 1024;
+
+function splitFileLines(buf, maxLines = MAX_ALIGN_LINES) {
+  if (buf.length === 0) return [];
+  let lineCount = 0;
+  let pos = 0;
+  while (pos < buf.length) {
+    const nl = buf.indexOf(0x0a, pos);
+    lineCount++;
+    if (lineCount > maxLines) return null;
+    if (nl === -1) break;
+    pos = nl + 1;
+  }
+  const lines = new Array(lineCount);
+  let idx = 0;
+  pos = 0;
+  while (pos < buf.length) {
+    const nl = buf.indexOf(0x0a, pos);
+    if (nl === -1) {
+      lines[idx++] = buf.subarray(pos);
+      break;
+    }
+    lines[idx++] = buf.subarray(pos, nl + 1);
+    pos = nl + 1;
+  }
+  return lines;
+}
+
+function isSafeRepoPath(filePath) {
+  if (typeof filePath !== "string" || filePath.length === 0) return false;
+  if (/[\0\r\n]/.test(filePath) || filePath.startsWith("/")) return false;
+  return filePath.split("/").every((seg) => seg !== "" && seg !== "." && seg !== "..");
+}
+
+function gitPlumbing(repoRoot, argv, { binary = false, input = undefined } = {}) {
+  const env = { ...process.env, GIT_NO_REPLACE_OBJECTS: "1" };
+  for (const key of Object.keys(env)) {
+    if (GIT_OVERRIDE_ENV_RE.test(key)) delete env[key];
+  }
+  const result = spawnSync("git", ["--no-replace-objects", "-C", repoRoot, ...argv], {
+    env,
+    input,
+    encoding: binary ? null : "utf8",
+    maxBuffer: 32 * 1024 * 1024,
+  });
+  return {
+    ok: !result.error && result.status === 0,
+    status: result.status,
+    stdout: result.stdout,
+    stderr: result.stderr,
+  };
+}
+
+function createGitProvenanceContext(repoRoot, rounds) {
+  if (typeof repoRoot !== "string" || repoRoot.length === 0) return null;
+  const roundHeads = new Map();
+  let conflict = false;
+  for (const r of rounds || []) {
+    if (!r || (r.status !== undefined && r.status !== "complete")) continue;
+    if (!Number.isInteger(r.round) || r.round < 1) {
+      conflict = true;
+      continue;
+    }
+    if (typeof r.reviewedHead === "string" && FULL_SHA_RE.test(r.reviewedHead)) {
+      if (roundHeads.has(r.round) && roundHeads.get(r.round) !== r.reviewedHead) {
+        conflict = true;
+      } else {
+        roundHeads.set(r.round, r.reviewedHead);
+      }
+    }
+  }
+  return {
+    repoRoot,
+    roundHeads,
+    conflict,
+    graftsChecked: null,
+    validCommits: new Map(),
+    ancestry: new Map(),
+    blobs: new Map(),
+    blobContents: new Map(),
+    stepNameStatus: new Map(),
+    renamePairChecks: new Map(),
+    diffHunks: new Map(),
+    alignPrep: new Map(),
+  };
+}
+
+function repoHasGrafts(ctx) {
+  if (ctx.graftsChecked !== null) return ctx.graftsChecked;
+  if (typeof process.env.GIT_GRAFT_FILE === "string" && process.env.GIT_GRAFT_FILE.length > 0) {
+    ctx.graftsChecked = true;
+    return true;
+  }
+  const gitDirRes = gitPlumbing(ctx.repoRoot, ["rev-parse", "--path-format=absolute", "--git-dir"]);
+  const commonDirRes = gitPlumbing(ctx.repoRoot, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+  if (!gitDirRes.ok || !commonDirRes.ok) {
+    ctx.graftsChecked = true;
+    return true;
+  }
+  const gitDir = gitDirRes.stdout.trim();
+  const commonDir = commonDirRes.stdout.trim();
+  const grafted =
+    !gitDir ||
+    !commonDir ||
+    existsSync(path.join(gitDir, "info", "grafts")) ||
+    existsSync(path.join(commonDir, "info", "grafts"));
+  ctx.graftsChecked = grafted;
+  return grafted;
+}
+
+function classifyObjectInRepo(ctx, sha) {
+  if (typeof sha !== "string" || !FULL_SHA_RE.test(sha)) return "error";
+  if (ctx.validCommits.has(sha)) return ctx.validCommits.get(sha);
+  const res = gitPlumbing(ctx.repoRoot, ["cat-file", "--batch-check=%(objectname) %(objecttype)"], {
+    input: `${sha}\n`,
+  });
+  let state = "error";
+  if (res.ok && res.stderr === "") {
+    if (res.stdout === `${sha} commit\n`) state = "commit";
+    else if (res.stdout === `${sha} missing\n`) state = "missing";
+    else if (res.stdout === `${sha} blob\n` || res.stdout === `${sha} tree\n` || res.stdout === `${sha} tag\n`) {
+      state = "non-commit";
+    }
+  }
+  ctx.validCommits.set(sha, state);
+  return state;
+}
+
+function isCommitAncestorOrEqual(ctx, fromSha, toSha) {
+  if (fromSha === toSha) return classifyObjectInRepo(ctx, fromSha) === "commit";
+  const key = `${fromSha}\0${toSha}`;
+  if (ctx.ancestry.has(key)) return ctx.ancestry.get(key);
+  const res = gitPlumbing(ctx.repoRoot, ["merge-base", "--is-ancestor", fromSha, toSha]);
+  const ok = res.ok;
+  ctx.ancestry.set(key, ok);
+  return ok;
+}
+
+function readCommitBlob(ctx, commitSha, filePath) {
+  if (!isSafeRepoPath(filePath)) return null;
+  const key = `${commitSha}\0${filePath}`;
+  if (ctx.blobs.has(key)) return ctx.blobs.get(key);
+  const treeRes = gitPlumbing(ctx.repoRoot, ["-c", "core.quotePath=false", "ls-tree", "-z", commitSha, "--", `:(literal)${filePath}`]);
+  if (!treeRes.ok || treeRes.stderr !== "") {
+    ctx.blobs.set(key, null);
+    return null;
+  }
+  const entries = treeRes.stdout.split("\0");
+  if (entries.length > 0 && entries[entries.length - 1] === "") entries.pop();
+  if (entries.length !== 1) {
+    ctx.blobs.set(key, null);
+    return null;
+  }
+  const m = /^([0-9]+) (blob|tree|commit) ([0-9a-f]{40,64})\t([\s\S]+)$/.exec(entries[0]);
+  if (!m) {
+    ctx.blobs.set(key, null);
+    return null;
+  }
+  const [, mode, type, oid, entryPath] = m;
+  if (type !== "blob" || (mode !== "100644" && mode !== "100755") || entryPath !== filePath) {
+    ctx.blobs.set(key, null);
+    return null;
+  }
+  let blobData = ctx.blobContents.get(oid);
+  if (blobData === undefined) {
+    const catRes = gitPlumbing(ctx.repoRoot, ["cat-file", "blob", oid], { binary: true });
+    if (
+      !catRes.ok ||
+      (Buffer.isBuffer(catRes.stderr) && catRes.stderr.length > 0) ||
+      !Buffer.isBuffer(catRes.stdout) ||
+      catRes.stdout.includes(0)
+    ) {
+      blobData = { status: "unreadable" };
+      ctx.blobContents.set(oid, blobData);
+      ctx.blobs.set(key, null);
+      return null;
+    }
+    const lines = splitFileLines(catRes.stdout, MAX_ALIGN_LINES);
+    blobData = lines === null ? { status: "over-budget" } : { status: "ok", lines, byteLength: catRes.stdout.length };
+    ctx.blobContents.set(oid, blobData);
+  }
+  if (blobData.status === "unreadable") {
+    ctx.blobs.set(key, null);
+    return null;
+  }
+  if (blobData.status === "over-budget") {
+    const value = { oid, overBudget: true, lines: null, byteLength: null };
+    ctx.blobs.set(key, value);
+    return value;
+  }
+  const value = { oid, overBudget: false, lines: blobData.lines, byteLength: blobData.byteLength };
+  ctx.blobs.set(key, value);
+  return value;
+}
+
+function parseNameStatusZ(stdout) {
+  const fields = stdout.split("\0");
+  if (fields.length > 0 && fields[fields.length - 1] === "") fields.pop();
+  const records = [];
+  for (let i = 0; i < fields.length; ) {
+    const status = fields[i];
+    if (!status) return null;
+    const renamedOrCopied = /^[RC]/.test(status);
+    if (renamedOrCopied ? i + 2 >= fields.length : i + 1 >= fields.length) return null;
+    const source = fields[i + 1];
+    const dest = renamedOrCopied ? fields[i + 2] : source;
+    i += renamedOrCopied ? 3 : 2;
+    records.push({ status, source, dest });
+  }
+  return records;
+}
+
+// Ignore line terminators so a changed final newline cannot hide a surviving
+// line. Latin-1 maps every remaining byte to a distinct code point.
+function lineKeyForDisjointness(buf) {
+  let end = buf.length;
+  if (end > 0 && buf[end - 1] === 0x0a) {
+    end--;
+    if (end > 0 && buf[end - 1] === 0x0d) end--;
+  }
+  return buf.toString("latin1", 0, end);
+}
+
+function checkPairNotRename(ctx, fromSha, toSha, sourcePath, destPath, sharesLine) {
+  if (sourcePath === destPath) return { status: "ambiguous" };
+  const key = `${fromSha}\0${toSha}\0${sourcePath}\0${destPath}`;
+  if (ctx.renamePairChecks.has(key)) return ctx.renamePairChecks.get(key);
+  const res = gitPlumbing(ctx.repoRoot, [
+    "-c", "core.quotePath=false",
+    "diff", "--no-ext-diff", "--no-color", "--no-textconv", "-M", "--name-status", "-z",
+    fromSha, toSha, "--", `:(literal)${sourcePath}`, `:(literal)${destPath}`,
+  ]);
+  if (!res.ok || res.stderr !== "") {
+    const failed = { status: "error" };
+    ctx.renamePairChecks.set(key, failed);
+    return failed;
+  }
+  const records = parseNameStatusZ(res.stdout);
+  if (!records) {
+    const failed = { status: "parse-error" };
+    ctx.renamePairChecks.set(key, failed);
+    return failed;
+  }
+  const sourceRecords = records.filter((rec) => rec.source === sourcePath);
+  const destRecords = records.filter((rec) => rec.dest === destPath);
+  const gitUnrelated =
+    records.length === 2 &&
+    sourceRecords.length === 1 &&
+    (sourceRecords[0].status === "D" || sourceRecords[0].status === "T") &&
+    destRecords.length === 1 &&
+    (destRecords[0].status === "A" || destRecords[0].status === "T");
+  // Git silently reports D/A below its rename similarity threshold. Require
+  // disjoint line content as well before treating these paths as unrelated.
+  const result = { status: gitUnrelated && !sharesLine() ? "unrelated" : "ambiguous" };
+  ctx.renamePairChecks.set(key, result);
+  return result;
+}
+
+function checkRenameCandidatesUnrelated(
+  ctx,
+  fromSha,
+  toSha,
+  candidates,
+  { subject, candidateRole, fixedPath, fixedSource = false },
+) {
+  if (candidates.length === 0) return { ok: true };
+  if (candidates.length > MAX_RENAME_CANDIDATES) {
+    return {
+      ok: false,
+      reason: `${subject} has ${candidates.length} ${candidateRole}s (exceeds ${MAX_RENAME_CANDIDATES}); mechanical attribution is undecidable`,
+    };
+  }
+  const fixed = readCommitBlob(ctx, fixedSource ? fromSha : toSha, fixedPath);
+  if (!fixed || fixed.overBudget) {
+    return { ok: false, reason: `cannot compare lines for ${subject}; mechanical attribution is undecidable` };
+  }
+  let scannedLines = fixed.lines.length;
+  let scannedBytes = fixed.byteLength;
+  let fixedKeys;
+  for (const candidate of candidates) {
+    if (!isSafeRepoPath(candidate)) {
+      return { ok: false, reason: `${candidateRole} path "${candidate}" is unsafe to inspect; mechanical attribution is undecidable` };
+    }
+    const other = readCommitBlob(ctx, fixedSource ? toSha : fromSha, candidate);
+    if (!other || other.overBudget) {
+      return { ok: false, reason: `cannot compare ${candidateRole} "${candidate}" for ${subject}; mechanical attribution is undecidable` };
+    }
+    // Charge cached pairs too, so the result is independent of finding order.
+    scannedLines += other.lines.length;
+    scannedBytes += other.byteLength;
+    if (scannedLines > MAX_RENAME_SCAN_LINES || scannedBytes > MAX_RENAME_SCAN_BYTES) {
+      return { ok: false, reason: `${subject} exceeds mechanical line-comparison budget; attribution is undecidable` };
+    }
+    const sourcePath = fixedSource ? fixedPath : candidate;
+    const destPath = fixedSource ? candidate : fixedPath;
+    const pair = checkPairNotRename(ctx, fromSha, toSha, sourcePath, destPath, () => {
+      if (fixed.oid === other.oid) return true;
+      fixedKeys ??= new Set(fixed.lines.map(lineKeyForDisjointness));
+      return other.lines.some((line) => fixedKeys.has(lineKeyForDisjointness(line)));
+    });
+    if (pair.status === "unrelated") continue;
+    if (pair.status === "error") {
+      return {
+        ok: false,
+        reason: `could not check ${candidateRole} "${candidate}" for ${subject}; mechanical attribution is undecidable`,
+      };
+    }
+    if (pair.status === "parse-error") {
+      return {
+        ok: false,
+        reason: `could not parse Git rename check for ${candidateRole} "${candidate}" against ${subject}; mechanical attribution is undecidable`,
+      };
+    }
+    return {
+      ok: false,
+      reason: `${subject} is ambiguous with ${candidateRole} "${candidate}"; mechanical attribution is undecidable`,
+    };
+  }
+  return { ok: true };
+}
+
+function checkRenameUnambiguous(ctx, fromSha, toSha, prevPath, curPath, removedSources, addedDests) {
+  const subject = `rename "${prevPath}" -> "${curPath}"`;
+  const competingSources = removedSources.filter((altSource) => altSource !== prevPath);
+  const srcCheck = checkRenameCandidatesUnrelated(ctx, fromSha, toSha, competingSources, {
+    subject,
+    candidateRole: "competing rename source",
+    fixedPath: curPath,
+  });
+  if (!srcCheck.ok) return srcCheck;
+
+  const competingDests = addedDests.filter((altDest) => altDest !== curPath);
+  return checkRenameCandidatesUnrelated(ctx, fromSha, toSha, competingDests, {
+    subject,
+    candidateRole: "competing rename destination",
+    fixedSource: true,
+    fixedPath: prevPath,
+  });
+}
+
+function checkAdditionUnambiguous(ctx, fromSha, toSha, curPath, removedSources) {
+  return checkRenameCandidatesUnrelated(ctx, fromSha, toSha, removedSources, {
+    subject: `addition "${curPath}"`,
+    candidateRole: "potential rename source",
+    fixedPath: curPath,
+  });
+}
+
+function readStepNameStatus(ctx, fromSha, toSha) {
+  const key = `${fromSha}\0${toSha}`;
+  if (ctx.stepNameStatus.has(key)) return ctx.stepNameStatus.get(key);
+  if (fromSha === toSha) {
+    const empty = { ok: true, byDest: new Map(), removedSources: [], addedDests: [] };
+    ctx.stepNameStatus.set(key, empty);
+    return empty;
+  }
+  const res = gitPlumbing(ctx.repoRoot, [
+    "-c", "core.quotePath=false",
+    "diff", "--no-ext-diff", "--no-color", "--no-textconv", "-M", "--name-status", "-z",
+    fromSha, toSha,
+  ]);
+  if (!res.ok) {
+    const failed = { ok: false, reason: "could not read Git diff" };
+    ctx.stepNameStatus.set(key, failed);
+    return failed;
+  }
+  if (res.stderr !== "") {
+    const failed = {
+      ok: false,
+      reason: "Git diff reported warnings (rename analysis may be incomplete); mechanical attribution is undecidable",
+    };
+    ctx.stepNameStatus.set(key, failed);
+    return failed;
+  }
+  const records = parseNameStatusZ(res.stdout);
+  if (!records) {
+    const failed = { ok: false, reason: "could not parse Git diff name-status output" };
+    ctx.stepNameStatus.set(key, failed);
+    return failed;
+  }
+  const byDest = new Map();
+  const removedSources = [];
+  const seenSources = new Set();
+  const addedDests = [];
+  const seenDests = new Set();
+  for (const { status, source, dest } of records) {
+    if ((status === "D" || status.startsWith("R") || status === "T") && !seenSources.has(source)) {
+      seenSources.add(source);
+      removedSources.push(source);
+    }
+    if ((status === "A" || status.startsWith("R") || status.startsWith("C") || status === "T") && !seenDests.has(dest)) {
+      seenDests.add(dest);
+      addedDests.push(dest);
+    }
+    if (status === "D") continue;
+    if (byDest.has(dest)) {
+      byDest.get(dest).ambiguous = true;
+    } else {
+      byDest.set(dest, { status, source, dest, ambiguous: false });
+    }
+  }
+  const value = { ok: true, byDest, removedSources, addedDests };
+  ctx.stepNameStatus.set(key, value);
+  return value;
+}
+
+function parseDiffHunks(diffText) {
+  const hunks = [];
+  for (const line of diffText.split("\n")) {
+    if (line.startsWith("Binary files ") || line === "GIT binary patch") return null;
+    if (!line.startsWith("@@ ")) continue;
+    const m = /^@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@/.exec(line);
+    if (!m) return null;
+    hunks.push({
+      oldStart: Number(m[1]),
+      oldCount: m[2] === undefined ? 1 : Number(m[2]),
+      newStart: Number(m[3]),
+      newCount: m[4] === undefined ? 1 : Number(m[4]),
+    });
+  }
+  return hunks;
+}
+
+function readBlobDiffHunks(ctx, fromOid, toOid, algorithm = null) {
+  if (fromOid === toOid) return [];
+  const key = `${fromOid}\0${toOid}\0${algorithm ?? "default"}`;
+  if (ctx.diffHunks.has(key)) return ctx.diffHunks.get(key);
+  const argv = [
+    "-c", "core.quotePath=false",
+    "diff", "--no-ext-diff", "--no-color", "--no-textconv", "--unified=0",
+    "--src-prefix=a/", "--dst-prefix=b/",
+  ];
+  if (algorithm) argv.push(`--diff-algorithm=${algorithm}`);
+  argv.push(fromOid, toOid);
+  const res = gitPlumbing(ctx.repoRoot, argv);
+  const hunks = res.ok ? parseDiffHunks(res.stdout) : null;
+  ctx.diffHunks.set(key, hunks);
+  return hunks;
+}
+
+function hunksToLineLists(hunks) {
+  const added = [];
+  const deleted = [];
+  for (const h of hunks) {
+    for (let i = 0; i < h.oldCount; i++) deleted.push(h.oldStart + i);
+    for (let i = 0; i < h.newCount; i++) added.push(h.newStart + i);
+  }
+  return { added, deleted };
+}
+
+function sameLineNumberList(actual, expected) {
+  if (!Array.isArray(actual) || !Array.isArray(expected)) return false;
+  if (actual.length !== expected.length) return false;
+  const sortedActual = [...actual].sort((a, b) => a - b);
+  const sortedExpected = [...expected].sort((a, b) => a - b);
+  for (let i = 0; i < sortedActual.length; i++) {
+    if (!Number.isInteger(sortedActual[i]) || sortedActual[i] < 1) return false;
+    if (sortedActual[i] !== sortedExpected[i]) return false;
+    if (i > 0 && sortedActual[i] === sortedActual[i - 1]) return false;
+  }
+  return true;
+}
+
+function mapLineFromHunks(curLine, hunks, fromLines, toLines) {
+  const m = fromLines.length;
+  const n = toLines.length;
+  let prevOld = 0;
+  let prevNew = 0;
+  let delta = 0;
+  for (const h of hunks) {
+    if (h.oldCount + h.newCount <= 0) return { kind: "ambiguous", reason: "empty diff hunk" };
+    if (h.oldCount > 0 && (h.oldStart < 1 || h.oldStart + h.oldCount - 1 > m)) {
+      return { kind: "ambiguous", reason: "diff hunk old-side bounds exceed file length" };
+    }
+    if (h.newCount > 0 && (h.newStart < 1 || h.newStart + h.newCount - 1 > n)) {
+      return { kind: "ambiguous", reason: "diff hunk new-side bounds exceed file length" };
+    }
+    if (h.oldCount === 0 && (h.oldStart < 0 || h.oldStart > m)) {
+      return { kind: "ambiguous", reason: "pure-insertion hunk old-side anchor exceeds file length" };
+    }
+    if (h.newCount === 0 && (h.newStart < 0 || h.newStart > n)) {
+      return { kind: "ambiguous", reason: "pure-deletion hunk new-side anchor exceeds file length" };
+    }
+    const oldBefore = h.oldCount > 0 ? h.oldStart - 1 : h.oldStart;
+    const newBefore = h.newCount > 0 ? h.newStart - 1 : h.newStart;
+    if (oldBefore < prevOld || newBefore < prevNew) {
+      return { kind: "ambiguous", reason: "diff hunks overlap or are out of order" };
+    }
+    if (oldBefore - prevOld !== newBefore - prevNew) {
+      return { kind: "ambiguous", reason: "diff hunk offsets are inconsistent with file lengths" };
+    }
+    prevOld = oldBefore + h.oldCount;
+    prevNew = newBefore + h.newCount;
+  }
+  if (m - prevOld !== n - prevNew) {
+    return { kind: "ambiguous", reason: "diff hunk totals are inconsistent with file lengths" };
+  }
+
+  for (const h of hunks) {
+    if (h.newCount > 0) {
+      if (curLine >= h.newStart && curLine < h.newStart + h.newCount) {
+        return { kind: "added", prevLine: null };
+      }
+      if (h.newStart + h.newCount <= curLine) delta += h.newCount - h.oldCount;
+    } else if (h.newStart < curLine) {
+      delta -= h.oldCount;
+    }
+  }
+  const prevLine = curLine - delta;
+  if (prevLine < 1 || prevLine > m) {
+    return { kind: "ambiguous", reason: `mapped prior line ${prevLine} is outside the prior file bounds` };
+  }
+  if (!fromLines[prevLine - 1].equals(toLines[curLine - 1])) {
+    return { kind: "ambiguous", reason: `line ${curLine} content does not match mapped prior line ${prevLine}` };
+  }
+  return { kind: "unchanged", prevLine };
+}
+
+function prepareOptimalAlignment(ctx, fromOid, toOid, fromLines, toLines, primaryHunks) {
+  const key = `${fromOid}\0${toOid}`;
+  if (ctx.alignPrep.has(key)) return ctx.alignPrep.get(key);
+
+  const m = fromLines.length;
+  const n = toLines.length;
+  if (m > MAX_ALIGN_LINES || n > MAX_ALIGN_LINES) {
+    const failed = { ok: false, reason: "file size exceeds mechanical alignment budget; attribution is undecidable" };
+    ctx.alignPrep.set(key, failed);
+    return failed;
+  }
+
+  // Intern line bytes into compact integer IDs so DP and gap checks run on Int32Arrays.
+  const lineToId = new Map();
+  let nextId = 0;
+  const fromIds = new Int32Array(m);
+  const toIds = new Int32Array(n);
+  for (let i = 0; i < m; i++) {
+    const k = fromLines[i].toString("latin1");
+    let id = lineToId.get(k);
+    if (id === undefined) {
+      id = nextId++;
+      lineToId.set(k, id);
+    }
+    fromIds[i] = id;
+  }
+  for (let j = 0; j < n; j++) {
+    const k = toLines[j].toString("latin1");
+    let id = lineToId.get(k);
+    if (id === undefined) {
+      id = nextId++;
+      lineToId.set(k, id);
+    }
+    toIds[j] = id;
+  }
+
+  // Verify primaryHunks forms a valid alignment whose unchanged gaps match byte-for-byte.
+  // That proves maxDel and maxIns upper-bound every optimal (maximum-LCS) alignment's
+  // deletion and insertion counts, so every optimal path stays inside diagonal band [-maxIns, maxDel].
+  let prevOld = 0;
+  let prevNew = 0;
+  let maxDel = 0;
+  let maxIns = 0;
+  for (const h of primaryHunks) {
+    if (h.oldCount + h.newCount <= 0) {
+      const failed = { ok: false, reason: "empty diff hunk" };
+      ctx.alignPrep.set(key, failed);
+      return failed;
+    }
+    if (h.oldCount > 0 && (h.oldStart < 1 || h.oldStart + h.oldCount - 1 > m)) {
+      const failed = { ok: false, reason: "diff hunk old-side bounds exceed file length" };
+      ctx.alignPrep.set(key, failed);
+      return failed;
+    }
+    if (h.newCount > 0 && (h.newStart < 1 || h.newStart + h.newCount - 1 > n)) {
+      const failed = { ok: false, reason: "diff hunk new-side bounds exceed file length" };
+      ctx.alignPrep.set(key, failed);
+      return failed;
+    }
+    if (h.oldCount === 0 && (h.oldStart < 0 || h.oldStart > m)) {
+      const failed = { ok: false, reason: "pure-insertion hunk old-side anchor exceeds file length" };
+      ctx.alignPrep.set(key, failed);
+      return failed;
+    }
+    if (h.newCount === 0 && (h.newStart < 0 || h.newStart > n)) {
+      const failed = { ok: false, reason: "pure-deletion hunk new-side anchor exceeds file length" };
+      ctx.alignPrep.set(key, failed);
+      return failed;
+    }
+    const oldBefore = h.oldCount > 0 ? h.oldStart - 1 : h.oldStart;
+    const newBefore = h.newCount > 0 ? h.newStart - 1 : h.newStart;
+    if (oldBefore < prevOld || newBefore < prevNew) {
+      const failed = { ok: false, reason: "diff hunks overlap or are out of order" };
+      ctx.alignPrep.set(key, failed);
+      return failed;
+    }
+    const gap = oldBefore - prevOld;
+    if (gap !== newBefore - prevNew) {
+      const failed = { ok: false, reason: "diff hunk offsets are inconsistent with file lengths" };
+      ctx.alignPrep.set(key, failed);
+      return failed;
+    }
+    for (let k = 0; k < gap; k++) {
+      if (fromIds[prevOld + k] !== toIds[prevNew + k]) {
+        const failed = { ok: false, reason: "unchanged lines outside diff hunks do not match" };
+        ctx.alignPrep.set(key, failed);
+        return failed;
+      }
+    }
+    prevOld = oldBefore + h.oldCount;
+    prevNew = newBefore + h.newCount;
+    maxDel += h.oldCount;
+    maxIns += h.newCount;
+  }
+  const tailGap = m - prevOld;
+  if (tailGap !== n - prevNew) {
+    const failed = { ok: false, reason: "diff hunk totals are inconsistent with file lengths" };
+    ctx.alignPrep.set(key, failed);
+    return failed;
+  }
+  for (let k = 0; k < tailGap; k++) {
+    if (fromIds[prevOld + k] !== toIds[prevNew + k]) {
+      const failed = { ok: false, reason: "unchanged trailing lines outside diff hunks do not match" };
+      ctx.alignPrep.set(key, failed);
+      return failed;
+    }
+  }
+
+  // Peel only provably forced common prefix/suffix lines: a leading/trailing
+  // equal line whose remaining occurrence count is 1 in BOTH files cannot match
+  // any other line, so omitting it from a common subsequence is strictly suboptimal.
+  const fromCounts = new Int32Array(nextId);
+  const toCounts = new Int32Array(nextId);
+  for (let i = 0; i < m; i++) fromCounts[fromIds[i]]++;
+  for (let j = 0; j < n; j++) toCounts[toIds[j]]++;
+
+  let prefix = 0;
+  while (
+    prefix < m &&
+    prefix < n &&
+    fromIds[prefix] === toIds[prefix] &&
+    fromCounts[fromIds[prefix]] === 1 &&
+    toCounts[toIds[prefix]] === 1
+  ) {
+    const id = fromIds[prefix];
+    fromCounts[id]--;
+    toCounts[id]--;
+    prefix++;
+  }
+  let suffix = 0;
+  while (
+    prefix + suffix < m &&
+    prefix + suffix < n &&
+    fromIds[m - 1 - suffix] === toIds[n - 1 - suffix] &&
+    fromCounts[fromIds[m - 1 - suffix]] === 1 &&
+    toCounts[toIds[n - 1 - suffix]] === 1
+  ) {
+    const id = fromIds[m - 1 - suffix];
+    fromCounts[id]--;
+    toCounts[id]--;
+    suffix++;
+  }
+
+  const prep = {
+    ok: true,
+    m,
+    n,
+    maxDel,
+    maxIns,
+    prefix,
+    suffix,
+    subFrom: fromIds.subarray(prefix, m - suffix),
+    subTo: toIds.subarray(prefix, n - suffix),
+  };
+  ctx.alignPrep.set(key, prep);
+  return prep;
+}
+
+function verifyUniqueOptimalLineOrigin(prep, curLine) {
+  if (!prep.ok) return { kind: "ambiguous", reason: prep.reason };
+  if (curLine <= prep.prefix) {
+    return { kind: "unchanged", prevLine: curLine };
+  }
+  if (curLine > prep.n - prep.suffix) {
+    return { kind: "unchanged", prevLine: prep.m - (prep.n - curLine) };
+  }
+
+  const subFrom = prep.subFrom;
+  const subTo = prep.subTo;
+  const subM = subFrom.length;
+  const subN = subTo.length;
+  const target = curLine - prep.prefix;
+  if (subM === 0) {
+    return { kind: "added", prevLine: null };
+  }
+
+  const maxDel = prep.maxDel;
+  const maxIns = prep.maxIns;
+  const bandWidth = maxDel + maxIns + 1;
+  if ((subN + 1) * bandWidth > MAX_ALIGN_DP_CELLS) {
+    return {
+      kind: "ambiguous",
+      reason: `line ${curLine} alignment exceeds mechanical complexity budget; attribution is undecidable`,
+    };
+  }
+
+  // Forward banded LCS DP on diagonals x - y in [-maxIns, maxDel] up to row y = target - 1.
+  let prev = new Int32Array(bandWidth);
+  let curr = new Int32Array(bandWidth);
+  prev.fill(ALIGN_NEG_INF);
+  const y0Max = Math.min(subM, maxDel);
+  for (let x = 0; x <= y0Max; x++) {
+    prev[x + maxIns] = 0;
+  }
+  for (let y = 1; y <= target - 1; y++) {
+    const toId = subTo[y - 1];
+    const xMin = Math.max(0, y - maxIns);
+    const xMax = Math.min(subM, y + maxDel);
+    curr.fill(ALIGN_NEG_INF);
+    for (let x = xMin; x <= xMax; x++) {
+      const slot = x - y + maxIns;
+      let best = ALIGN_NEG_INF;
+      if (slot + 1 < bandWidth && prev[slot + 1] > best) best = prev[slot + 1];
+      if (x > xMin && curr[slot - 1] > best) best = curr[slot - 1];
+      if (x > 0 && subFrom[x - 1] === toId && prev[slot] >= 0) {
+        const matchVal = prev[slot] + 1;
+        if (matchVal > best) best = matchVal;
+      }
+      curr[slot] = best;
+    }
+    const tmp = prev;
+    prev = curr;
+    curr = tmp;
+  }
+  const forwardRow = prev;
+
+  // Backward banded LCS DP on diagonals x - y in [-maxIns, maxDel] down to row y = target.
+  let next = new Int32Array(bandWidth);
+  curr.fill(ALIGN_NEG_INF);
+  next.fill(ALIGN_NEG_INF);
+  const ynMin = Math.max(0, subN - maxIns);
+  const ynMax = Math.min(subM, subN + maxDel);
+  for (let x = ynMin; x <= ynMax; x++) {
+    next[x - subN + maxIns] = 0;
+  }
+  for (let y = subN - 1; y >= target; y--) {
+    const toId = subTo[y];
+    const xMin = Math.max(0, y - maxIns);
+    const xMax = Math.min(subM, y + maxDel);
+    curr.fill(ALIGN_NEG_INF);
+    for (let x = xMax; x >= xMin; x--) {
+      const slot = x - y + maxIns;
+      let best = ALIGN_NEG_INF;
+      if (slot > 0 && next[slot - 1] > best) best = next[slot - 1];
+      if (x < xMax && curr[slot + 1] > best) best = curr[slot + 1];
+      if (x < subM && subFrom[x] === toId && next[slot] >= 0) {
+        const matchVal = next[slot] + 1;
+        if (matchVal > best) best = matchVal;
+      }
+      curr[slot] = best;
+    }
+    const tmp = next;
+    next = curr;
+    curr = tmp;
+  }
+  const backwardRow = next;
+
+  // Evaluate whether target line `target` can be unmatched (`added`) and/or matched
+  // to one or more distinct prior lines `i` in maximum-LCS (minimum-edit) alignments.
+  let bestWithout = -1;
+  const kMin = Math.max(0, target - maxIns);
+  const kMax = Math.min(subM, target - 1 + maxDel);
+  for (let k = kMin; k <= kMax; k++) {
+    const fVal = forwardRow[k - (target - 1) + maxIns];
+    const gVal = backwardRow[k - target + maxIns];
+    if (fVal >= 0 && gVal >= 0 && fVal + gVal > bestWithout) {
+      bestWithout = fVal + gVal;
+    }
+  }
+
+  let bestWith = -1;
+  let bestMatchLine = -1;
+  let bestMatchCount = 0;
+  const targetId = subTo[target - 1];
+  const iMin = Math.max(1, target - maxIns);
+  const iMax = Math.min(subM, target + maxDel);
+  for (let i = iMin; i <= iMax; i++) {
+    if (subFrom[i - 1] !== targetId) continue;
+    const slot = i - target + maxIns;
+    const fVal = forwardRow[slot];
+    const gVal = backwardRow[slot];
+    if (fVal >= 0 && gVal >= 0) {
+      const score = fVal + 1 + gVal;
+      if (score > bestWith) {
+        bestWith = score;
+        bestMatchLine = i;
+        bestMatchCount = 1;
+      } else if (score === bestWith) {
+        bestMatchCount++;
+      }
+    }
+  }
+
+  const optimalLcs = Math.max(bestWithout, bestWith);
+  if (optimalLcs < subM - maxDel) {
+    return {
+      kind: "ambiguous",
+      reason: `optimal alignment consistency check failed for line ${curLine}; mechanical attribution is undecidable`,
+    };
+  }
+  if (bestWith < bestWithout) {
+    return { kind: "added", prevLine: null };
+  }
+  if (bestWith > bestWithout && bestMatchCount === 1) {
+    return { kind: "unchanged", prevLine: bestMatchLine + prep.prefix };
+  }
+  return {
+    kind: "ambiguous",
+    reason: `line ${curLine} admits multiple equal-cost alignments with different origins; mechanical attribution is undecidable`,
+  };
+}
+
+function traceLineOriginInGit(finding, ledger, ctx) {
+  if (!Array.isArray(ledger)) {
+    return { ok: false, reason: "change ledger is not an array; mechanical attribution is undecidable" };
+  }
+  if (ctx.conflict) {
+    return { ok: false, reason: "conflicting retained round heads; mechanical attribution is undecidable" };
+  }
+  if (repoHasGrafts(ctx)) {
+    return { ok: false, reason: "repository history is grafted or unreadable; mechanical attribution is undecidable" };
+  }
+  if (typeof finding.reviewedHead !== "string" || !FULL_SHA_RE.test(finding.reviewedHead)) {
+    return { ok: false, reason: "finding lacks a valid reviewed commit SHA; mechanical attribution is undecidable" };
+  }
+  if (ctx.roundHeads.get(finding.round) !== finding.reviewedHead) {
+    return { ok: false, reason: `finding reviewed head does not match trusted round ${finding.round} head` };
+  }
+
+  const heads = [];
+  for (let r = 1; r <= finding.round; r++) {
+    const sha = ctx.roundHeads.get(r);
+    if (typeof sha !== "string" || !FULL_SHA_RE.test(sha)) {
+      return { ok: false, fallbackToLedger: false, reason: `trusted local Git history is missing round ${r}'s reviewed head` };
+    }
+    heads.push(sha);
+  }
+  const headStates = heads.map((sha) => classifyObjectInRepo(ctx, sha));
+  if (headStates.every((state) => state === "missing")) {
+    // Archived local-record replay (e.g. dev-flow-stats --verification-only):
+    // every expected round 1..finding.round has a valid recorded head and every
+    // one is explicitly confirmed absent from --repo-root's object database.
+    // Fall back to the retained stage ledger's direct attribution — unshifted
+    // direct matches verify, while shifted, ambiguous, or ledger-absent cases
+    // stay fail-closed unverified.
+    return { ok: false, fallbackToLedger: true, reason: "archived round commits are not present in --repo-root" };
+  }
+  for (let i = 0; i < heads.length; i++) {
+    if (headStates[i] !== "commit") {
+      return {
+        ok: false,
+        fallbackToLedger: false,
+        reason: `round ${i + 1}'s reviewed head could not be verified as a commit in --repo-root (${headStates[i]})`,
+      };
+    }
+  }
+  for (let r = 1; r < finding.round; r++) {
+    if (!isCommitAncestorOrEqual(ctx, heads[r - 1], heads[r])) {
+      return { ok: false, reason: `round ${r}'s reviewed commit is not an ancestor of round ${r + 1}'s commit` };
+    }
+  }
+
+  let curPath = finding.path;
+  let curLine = finding.line;
+  let curBlob = readCommitBlob(ctx, heads[finding.round - 1], curPath);
+  if (!curBlob) {
+    return { ok: false, reason: `anchor path "${curPath}" is missing, binary, or not a regular file at round ${finding.round}'s head` };
+  }
+  if (curBlob.overBudget) {
+    return {
+      ok: false,
+      reason: `anchor path "${curPath}" exceeds mechanical alignment budget (${MAX_ALIGN_LINES} lines) at round ${finding.round}'s head; attribution is undecidable`,
+    };
+  }
+  if (curLine < 1 || curLine > curBlob.lines.length) {
+    return { ok: false, reason: `anchor line ${curLine} is outside "${curPath}" (${curBlob.lines.length} lines) at round ${finding.round}'s head` };
+  }
+
+  for (let r = finding.round - 1; r >= 1; r--) {
+    const fromSha = heads[r - 1];
+    const toSha = heads[r];
+    const matchingLedger = ledger.filter((e) => e && e.round === r && e.path === curPath);
+    if (matchingLedger.length > 1) {
+      return { ok: false, reason: `change ledger has conflicting entries for round ${r} at "${curPath}"` };
+    }
+    const ledgerEntry = matchingLedger[0] || null;
+    const stepDiff = readStepNameStatus(ctx, fromSha, toSha);
+    if (!stepDiff.ok) {
+      return { ok: false, reason: `${stepDiff.reason} (round ${r} -> round ${r + 1})` };
+    }
+    const { byDest, removedSources, addedDests } = stepDiff;
+    const diffRec = byDest.get(curPath) || null;
+
+    if (!diffRec) {
+      if (ledgerEntry !== null) {
+        return { ok: false, reason: `change ledger conflicts with Git history for round ${r} at "${curPath}"` };
+      }
+      const fromBlob = readCommitBlob(ctx, fromSha, curPath);
+      if (!fromBlob || fromBlob.overBudget || fromBlob.oid !== curBlob.oid) {
+        return { ok: false, reason: `could not corroborate untouched blob for "${curPath}" at round ${r}'s head` };
+      }
+      curBlob = fromBlob;
+      continue;
+    }
+
+    if (diffRec.ambiguous || diffRec.status === "T" || diffRec.status.startsWith("C")) {
+      return { ok: false, reason: `non-linear or ambiguous file status "${diffRec.status}" for "${curPath}" in round ${r}` };
+    }
+
+    if (diffRec.status === "A") {
+      const expectedAdded = Array.from({ length: curBlob.lines.length }, (_, idx) => idx + 1);
+      if (
+        !ledgerEntry ||
+        (ledgerEntry.renamed_from ?? null) !== null ||
+        !sameLineNumberList(ledgerEntry.deleted_lines, []) ||
+        !sameLineNumberList(ledgerEntry.added_lines, expectedAdded)
+      ) {
+        return { ok: false, reason: `change ledger conflicts with Git file addition for round ${r} at "${curPath}"` };
+      }
+      const addCheck = checkAdditionUnambiguous(ctx, fromSha, toSha, curPath, removedSources);
+      if (!addCheck.ok) {
+        return { ok: false, reason: addCheck.reason };
+      }
+      return { ok: true, introducedAtRound: r, introducedPath: curPath, introducedLine: curLine };
+    }
+
+    if (diffRec.status === "M" || diffRec.status.startsWith("R")) {
+      const renamed = diffRec.status.startsWith("R");
+      const prevPath = renamed ? diffRec.source : curPath;
+      const expectedRenamedFrom = renamed ? prevPath : null;
+      if (!ledgerEntry || (ledgerEntry.renamed_from ?? null) !== expectedRenamedFrom) {
+        return { ok: false, reason: `change ledger conflicts with Git history for round ${r} at "${curPath}"` };
+      }
+      const fromBlob = readCommitBlob(ctx, fromSha, prevPath);
+      if (!fromBlob) {
+        return { ok: false, reason: `prior blob "${prevPath}" is missing, binary, or not a regular file at round ${r}'s head` };
+      }
+      if (fromBlob.overBudget) {
+        return {
+          ok: false,
+          reason: `prior blob "${prevPath}" exceeds mechanical alignment budget (${MAX_ALIGN_LINES} lines) at round ${r}'s head; attribution is undecidable`,
+        };
+      }
+      if (renamed) {
+        const renameCheck = checkRenameUnambiguous(ctx, fromSha, toSha, prevPath, curPath, removedSources, addedDests);
+        if (!renameCheck.ok) {
+          return { ok: false, reason: renameCheck.reason };
+        }
+      }
+      const primaryHunks = readBlobDiffHunks(ctx, fromBlob.oid, curBlob.oid, null);
+      if (primaryHunks === null) {
+        return { ok: false, reason: `could not parse Git diff hunks for round ${r} at "${curPath}"` };
+      }
+      const { added, deleted } = hunksToLineLists(primaryHunks);
+      if (!sameLineNumberList(ledgerEntry.added_lines, added) || !sameLineNumberList(ledgerEntry.deleted_lines, deleted)) {
+        return { ok: false, reason: `change ledger line numbers conflict with Git diff for round ${r} at "${curPath}"` };
+      }
+      if (fromBlob.oid === curBlob.oid) {
+        curPath = prevPath;
+        curBlob = fromBlob;
+        continue;
+      }
+      const primaryMap = mapLineFromHunks(curLine, primaryHunks, fromBlob.lines, curBlob.lines);
+      if (primaryMap.kind === "ambiguous") {
+        return { ok: false, reason: primaryMap.reason };
+      }
+      const alignPrep = prepareOptimalAlignment(ctx, fromBlob.oid, curBlob.oid, fromBlob.lines, curBlob.lines, primaryHunks);
+      const optimalMap = verifyUniqueOptimalLineOrigin(alignPrep, curLine);
+      if (optimalMap.kind === "ambiguous") {
+        return { ok: false, reason: optimalMap.reason };
+      }
+      if (primaryMap.kind !== optimalMap.kind || primaryMap.prevLine !== optimalMap.prevLine) {
+        return {
+          ok: false,
+          reason: `Git diff disagrees with unique optimal alignment on line ${curLine} at "${curPath}" in round ${r}; mechanical attribution is undecidable`,
+        };
+      }
+      for (const alg of ["myers", "patience", "histogram"]) {
+        const algHunks = readBlobDiffHunks(ctx, fromBlob.oid, curBlob.oid, alg);
+        if (algHunks === null) {
+          return { ok: false, reason: `could not compute ${alg} diff for round ${r} at "${curPath}"` };
+        }
+        const algMap = mapLineFromHunks(curLine, algHunks, fromBlob.lines, curBlob.lines);
+        if (algMap.kind !== optimalMap.kind || algMap.prevLine !== optimalMap.prevLine) {
+          return {
+            ok: false,
+            reason: `diff algorithms disagree on line ${curLine} at "${curPath}" in round ${r}; mechanical attribution is undecidable`,
+          };
+        }
+      }
+      if (optimalMap.kind === "added") {
+        return { ok: true, introducedAtRound: r, introducedPath: curPath, introducedLine: curLine };
+      }
+      curPath = prevPath;
+      curLine = optimalMap.prevLine;
+      curBlob = fromBlob;
+      continue;
+    }
+
+    return { ok: false, reason: `unsupported Git diff status "${diffRec.status}" for "${curPath}" in round ${r}` };
+  }
+
+  return { ok: true, introducedAtRound: null, originPath: curPath, originLine: curLine };
+}
+
+function verifyProvenance(finding, ledger, gitContext = null) {
   if (ledger === null) {
     return { status: "unverified", value: finding.provenance, reason: "no change ledger is available to verify against" };
   }
-  if (finding.line === null || finding.line === undefined) {
+  if (finding.line === null || finding.line === undefined || !Number.isInteger(finding.line) || finding.line < 1) {
     return { status: "unverified", value: finding.provenance, reason: "not line-anchored" };
+  }
+  if (gitContext && gitContext.repoRoot && Number.isInteger(finding.round) && finding.round >= 2) {
+    const traced = traceLineOriginInGit(finding, ledger, gitContext);
+    if (traced.ok) {
+      if (traced.introducedAtRound !== null) {
+        const computed = `round:${traced.introducedAtRound}`;
+        if (finding.provenance === computed) return { status: "verified", value: computed };
+        return {
+          status: "corrected",
+          value: computed,
+          reason: `asserted "${finding.provenance}" but line ${finding.line} at ${finding.path} traces to line ${traced.introducedLine} at ${traced.introducedPath}, introduced by round ${traced.introducedAtRound}'s fix`,
+        };
+      }
+      if (finding.provenance === "original") return { status: "verified", value: "original" };
+      return {
+        status: "corrected",
+        value: "original",
+        reason: `asserted "${finding.provenance}" but line ${finding.line} at ${finding.path} traces to unchanged original line ${traced.originLine} at ${traced.originPath}`,
+      };
+    }
+    if (!traced.fallbackToLedger) {
+      return { status: "unverified", value: finding.provenance, reason: traced.reason };
+    }
   }
   const originPath = resolveOriginPath(finding.path, finding.round, ledger);
   const relevant = ledgerEntriesForOrigin(originPath, finding.round, ledger);
@@ -1140,14 +2184,15 @@ function verifyFingerprint(finding, allByStageId, ledger) {
   return { status: "verified", value: finding.fingerprint, targetDisposition: target.disposition };
 }
 
-function applyVerification(rounds, ledger) {
+function applyVerification(rounds, ledger, { repoRoot = null } = {}) {
   const corrections = [];
   const allByStageId = new Map();
   for (const r of rounds) for (const f of r.findings) allByStageId.set(f.id, f);
+  const gitContext = createGitProvenanceContext(repoRoot, rounds);
 
   for (const r of rounds) {
     for (const f of r.findings) {
-      const pv = verifyProvenance(f, ledger);
+      const pv = verifyProvenance(f, ledger, gitContext);
       f.verifiedProvenance = pv.value;
       f.provenanceStatus = pv.status;
       if (pv.status === "corrected") {
@@ -3180,7 +4225,9 @@ async function main() {
   // not part of the trajectory being certified, so a claim referencing one
   // has no legitimate target to verify against, retained or not.
   const { retained: ancestryRetainedForVerification } = ancestryRetainedRounds(rounds, currentHead, ancestryOpts);
-  const corrections = applyVerification(ancestryRetainedForVerification, ledger);
+  const corrections = applyVerification(ancestryRetainedForVerification, ledger, {
+    repoRoot: args["repo-root"] || null,
+  });
 
   // The full (pre-ancestry-filter) trajectory, for a caller that reports
   // history rather than gates on it (harmon-devkit#1001) — deliberately
