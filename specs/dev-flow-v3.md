@@ -251,6 +251,13 @@ the batch PR's exceptions report repeats the list.
 The bump applies only to the derived Tier. An operator instruction, a pin and
 a scoped label are exact choices.
 
+`tier_order` is `micro → economy → standard → frontier → apex`, as in v2.
+`micro` is a capability rung, the smallest qualified model, hosted or
+self-hosted, and never a statement about where a model runs. `local`, its
+previous name, is a deprecated alias with v2's rule: the declared `tier_order`
+names the bottom rung, and the other spelling resolves as that rung with a
+warning.
+
 **Checkers.** `challenger_tier` and `reviewer_tier` each take either a tier
 name or an offset from the resolved implementer tier: `"implementer"`,
 `"implementer+1"`, `"implementer+2"`. The result is limited to the range from
@@ -968,7 +975,7 @@ ruleset template belong to harmon-init.
 
 ### Scenario: a checker is never weaker than its floor
 
-- **Given** an issue whose derived Tier is `local` and a resolved level whose
+- **Given** an issue whose derived Tier is `micro` and a resolved level whose
   reviewer tier is `implementer`
 - **When** the policy resolves
 - **Then** the reviewer runs at `checker_min`

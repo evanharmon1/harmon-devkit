@@ -303,6 +303,30 @@ assert.equal(existsSync(join(record, 'escape.json')), false)
 assert.deepEqual(read(runJson).receipts.filter((x) => x.kind === 'pass'), [])
 pass('receipt refuses a pass for another stage or role, below the resolved role tier, a blocked one, an unconfigured or unsafe slot, a skipped round, a foreign head, a future or stale one, or another run, publishing nothing')
 
+// The bottom rung has two spellings, `micro` and its deprecated alias `local`
+// (harmon-devkit#2518). A producer reporting the spelling the run's ladder
+// does not declare is on the bottom rung, never below it: with the role
+// resolved to that rung, the only refusal left is the skipped round.
+{
+  const policyJson = join(record, 'policy.json')
+  const original = readFileSync(policyJson, 'utf8')
+  const lowered = JSON.parse(original)
+  const bottom = lowered.tier_order[0]
+  const otherSpelling = bottom === 'micro' ? 'local' : 'micro'
+  lowered.roles.challenger.tier = bottom
+  put(policyJson, lowered)
+  try {
+    for (const tier of [bottom, otherSpelling]) {
+      refused(slateArgs, ['receipt', '--pass', passFile(`bottom-${tier}`, envelope('challenger', 'challenge', 2, challengeFinder, [], { producer: { harness: 'claude-code', model: 'claude-opus-5-5', tier } }))],
+        /is not admissible: the next unadjudicated challenge round is 1/)
+    }
+  } finally {
+    writeFileSync(policyJson, original)
+  }
+  assert.equal(existsSync(join(record, 'passes')), false)
+  pass('receipt ranks a producer on the bottom rung in either spelling, micro or its deprecated alias local')
+}
+
 assert.match(write('receipt', '--pass', challengePass), /recorded pass receipt challenge-r1-/)
 assert.equal(readFileSync(join(record, 'passes', `challenge-r1-${challengeFinder}.json`), 'utf8'), readFileSync(challengePass, 'utf8'))
 assert.match(write('receipt', '--pass', challengePass), /no change/)

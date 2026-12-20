@@ -162,7 +162,12 @@ IMPACT_SCALE='minimal low medium high massive'
 RISK_SCALE='trivial low medium high critical'
 COMPLEXITY_SCALE='xs s m l xl'
 PRIORITY_AI_SCALE='p0 p1 p2 p3 p4'
-TIER_RUNGS='local economy standard frontier apex'
+# The bottom rung has two spellings (harmon-devkit#2518): `micro`, and
+# `local`, its deprecated alias until harmon-devkit#2521. The
+# reader derives the spelling the target repository's policy declares;
+# tier_label_value writes that spelling, or the other one where only it is
+# provisioned as a label.
+TIER_RUNGS='micro local economy standard frontier apex'
 # The three REQUIRED classification axes stored as an issue field on an
 # organization and as a label family on a personal account. Priority (AI)
 # shares their storage but is never required.
@@ -866,6 +871,27 @@ derive_tier() {
     esac
 }
 
+# tier_label_value DERIVED CATALOGUE — the <value> of the tier:<value> label
+# to write for a derived rung: the derived spelling where that label is
+# provisioned, else — for the bottom rung only — its other spelling, so a
+# repository that has provisioned only one of `tier:micro` and `tier:local`
+# still gets a Tier label. Returns 1 when neither is provisioned.
+tier_label_value() {
+    local derived="$1" catalogue="$2" other="" value
+    case "$derived" in
+    micro) other=local ;;
+    local) other=micro ;;
+    esac
+    for value in "$derived" ${other:+"$other"}; do
+        if jq -e --arg t "$value" '.tier_values | index($t) != null' \
+            <<<"$catalogue" >/dev/null; then
+            printf '%s\n' "$value"
+            return 0
+        fi
+    done
+    return 1
+}
+
 # Evaluate provisioned input pairs with the same helper and policy the writer
 # uses. Partial Tier-label provisioning must not hide pairs it can write.
 tier_derivation_json() {
@@ -876,8 +902,7 @@ tier_derivation_json() {
             reason=""
             if [[ "$derived" == '!'* ]]; then
                 reason="${derived#!}"
-            elif ! jq -e --arg t "$derived" '.tier_values | index($t) != null' \
-                <<<"$catalogue" >/dev/null; then
+            elif ! tier_label_value "$derived" "$catalogue" >/dev/null; then
                 reason="no 'tier:$derived' label is provisioned"
             fi
             rows="$(jq -c --arg risk "$risk" --arg complexity "$complexity" \
@@ -1411,26 +1436,32 @@ cmd_label() {
         elif [ -z "$post_risk" ] || [ -z "$post_complexity" ]; then
             tier_note "tier: not derived — Risk and Complexity are both needed"
         else
-            local derived
+            local derived tier_value
             derived="$(derive_tier "$post_risk" "$post_complexity" "$policy")"
             if [ "${derived#!}" != "$derived" ]; then
                 tier_note "tier: not written — ${derived#!}"
-            elif ! jq -e --arg t "$derived" '.tier_values | index($t) != null' \
-                <<<"$class_json" >/dev/null; then
+            elif ! tier_value="$(tier_label_value "$derived" "$class_json")"; then
                 tier_note "tier: not written — $repo has no 'tier:$derived' label"
             else
-                in_list "tier:$derived" "$current" || tier_add="tier:$derived"
+                in_list "tier:$tier_value" "$current" || tier_add="tier:$tier_value"
                 # Every other unqualified Tier label goes: the other rungs, the
-                # retired tier:adaptive, any off-ladder value. Never tier:pinned (held
-                # above) and never a scoped tier:<role>:* override.
+                # retired tier:adaptive, any off-ladder value — and the bottom
+                # rung's other spelling, but only once the written spelling
+                # replaces it, so the issue is never left without a Tier label.
+                # Never tier:pinned (held above) and never a scoped
+                # tier:<role>:* override.
                 while IFS= read -r value; do
                     [ -n "$value" ] || continue
-                    [ "$value" != "tier:pinned" ] && [ "$value" != "tier:$derived" ] ||
+                    [ "$value" != "tier:pinned" ] && [ "$value" != "tier:$tier_value" ] ||
                         continue
                     tier_removes+=("$value")
                 done < <(printf '%s\n' "$current" | grep -E '^tier:[^:]+$' || true)
                 if [ -n "$tier_add" ] || [ "${#tier_removes[@]}" -gt 0 ]; then
-                    notes+=("tier: derived '$derived' from Risk $post_risk × Complexity $post_complexity")
+                    if [ "$tier_value" = "$derived" ]; then
+                        notes+=("tier: derived '$derived' from Risk $post_risk × Complexity $post_complexity")
+                    else
+                        notes+=("tier: derived '$derived' from Risk $post_risk × Complexity $post_complexity, written as tier:$tier_value — $repo has no 'tier:$derived' label, and '$tier_value' is the same rung (the bottom rung was renamed from local to micro)")
+                    fi
                 fi
             fi
         fi

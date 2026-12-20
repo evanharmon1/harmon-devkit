@@ -133,8 +133,9 @@ validate_tuple() {
     local facts error lifecycle name
     [[ "$family" =~ ^[a-z0-9]+(-[a-z0-9]+)*$ && "$model" =~ ^[a-z0-9]+(-[a-z0-9]+)*$ &&
         "$version" =~ ^[a-z0-9]+([.-][a-z0-9]+)*$ ]] || refuse "invalid model family, line or version slug"
+    # `local` is the deprecated alias of `micro` (harmon-devkit#2518).
     case "$tier" in
-    "" | local | economy | standard | frontier | apex) ;;
+    "" | micro | local | economy | standard | frontier | apex) ;;
     *) refuse "invalid operator tier" ;;
     esac
     while IFS= read -r name; do
