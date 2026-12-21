@@ -387,6 +387,50 @@ export function epochBoundary(run, stage) {
   return latest && latest.number > 1 ? Math.max(0, latest.invocations - (latest.round - 1)) : 0
 }
 
+// A stage's round evidence from the run record: the slots each round
+// received a pass for, and the slots each round recorded as failed.
+function roundEvidence(run, stage) {
+  const pattern = new RegExp(`^${stage}-r([1-9][0-9]*)-(.+)$`)
+  const add = (map, round, slot) => map.set(round, new Set([...(map.get(round) ?? []), slot]))
+  const received = new Map()
+  for (const receipt of run?.receipts ?? []) {
+    const match = receipt?.kind === 'pass' ? pattern.exec(receipt.file ?? '') : null
+    if (match) add(received, Number(match[1]), match[2])
+  }
+  const failed = new Map()
+  for (const failure of run?.slot_failures ?? []) if (failure?.stage === stage) add(failed, failure.round, failure.slot)
+  return { received, failed }
+}
+
+// THE exhaustion predicate: a round never adjudicated whose configured slots
+// (there must be some) are each covered exactly once — a received pass or a
+// recorded failure, never both — with at least one configured slot failed.
+// A failure for an unconfigured slot proves nothing, and a slot that both
+// passed and failed is a contradiction, not an exhaustion. Such a round can
+// never be adjudicated, and it is never pending.
+function isExhaustedRound({ received, failed }, adjudicated, slots, round) {
+  if (adjudicated.has(round) || slots.length === 0) return false
+  const passed = received.get(round) ?? new Set()
+  const failedSlots = failed.get(round) ?? new Set()
+  return slots.some((slot) => failedSlots.has(slot)) &&
+    slots.every((slot) => passed.has(slot) !== failedSlots.has(slot))
+}
+
+// roundExhausted — the predicate above for one round of `stage`, for the
+// writer's carry (a never-adjudicatable round's findings are carried).
+export function roundExhausted(run, stage, adjudicatedRounds, slots, round) {
+  return isExhaustedRound(roundEvidence(run, stage), new Set(adjudicatedRounds), slots, round)
+}
+
+// exhaustedRounds — every round of `stage` the record proves exhausted (the
+// predicate above), for a reader that must account for an unadjudicatable
+// round as present (the renderer's over-cap continuity).
+export function exhaustedRounds(run, stage, adjudicatedRounds, slots) {
+  const evidence = roundEvidence(run, stage)
+  const adjudicated = new Set(adjudicatedRounds)
+  return [...evidence.failed.keys()].filter((round) => isExhaustedRound(evidence, adjudicated, slots, round)).sort((a, b) => a - b)
+}
+
 // nextConfidenceRound — THE round-boundary invariant every admitting consumer
 // shares (harmon-devkit#1008 challenge round 4). Over a stage's evidenced
 // rounds (adjudicated, receipted, or recorded as a slot failure), with its
@@ -405,23 +449,15 @@ export function epochBoundary(run, stage) {
 // No epoch boundary may be placed above a pending round: the engine would
 // exclude it while this rule still admitted it (the writer's directive check).
 export function nextConfidenceRound(run, stage, adjudicatedRounds, slots) {
-  const pattern = new RegExp(`^${stage}-r([1-9][0-9]*)-(.+)$`)
-  const add = (map, round, slot) => map.set(round, new Set([...(map.get(round) ?? []), slot]))
-  const received = new Map()
-  for (const receipt of run?.receipts ?? []) {
-    const match = receipt?.kind === 'pass' ? pattern.exec(receipt.file ?? '') : null
-    if (match) add(received, Number(match[1]), match[2])
-  }
-  const failed = new Map()
-  for (const failure of run?.slot_failures ?? []) if (failure?.stage === stage) add(failed, failure.round, failure.slot)
+  const evidence = roundEvidence(run, stage)
+  const { received, failed } = evidence
   const adjudicated = new Set(adjudicatedRounds)
   // Rounds are contiguous: start at the round still collecting, or the one
   // after the highest adjudicated one. A slot failure closes only that round
   // (and, in an earlier epoch, each next one in turn); a failure recorded for
   // a round further ahead is no evidence and never skips work.
   const base = Math.max(0, ...received.keys(), ...adjudicated)
-  const isExhausted = (round) => !adjudicated.has(round) && failed.has(round) &&
-    slots.every((slot) => received.get(round)?.has(slot) || failed.get(round).has(slot))
+  const isExhausted = (round) => isExhaustedRound(evidence, adjudicated, slots, round)
   const boundary = epochBoundary(run, stage)
   let round = base > 0 && !adjudicated.has(base) ? base : base + 1
   while (isExhausted(round)) {

@@ -162,6 +162,7 @@ import {
   directiveSummary,
   nextConfidenceRound,
   nextEpoch,
+  roundExhausted,
   openFindingsForStage,
   stageClosedBy,
   transitionRefusal,
@@ -1148,18 +1149,17 @@ function carriedFor(record, runDir, ended, extra = []) {
     const pendingRounds = [...new Set(receipted.map((name) => Number(pattern.exec(name)[1])))].filter((round) => !adjudicated.has(round))
     for (const entry of openFindingsForStage(adjudications, stage)) carried.set(entry.finding_id, entry)
     for (const round of pendingRounds) {
-      // A round one configured finder could not fill — every missing slot has
-      // a recorded slot failure — can never be adjudicated (adjudicate refuses
-      // an incomplete round). Its received findings are carried with the
+      // A round the record proves exhausted (lib/directives.mjs roundExhausted:
+      // every configured slot covered once by a pass or a recorded failure, at
+      // least one failed) can never be adjudicated (adjudicate refuses an
+      // incomplete round). Its received findings are carried with the
       // priority their finder reported; nothing is adjudicated on their
       // behalf. Any other unadjudicated round is adjudicated first.
       const received = receipted.filter((name) => name.startsWith(`${stage}-r${round}-`))
       // Without the run's policy projection the configured slots are unknown,
       // so exhaustion cannot be proven and the ordinary refusal stands.
       const slots = existsSync(join(runDir, 'policy.json')) ? [...resolvedSlots(record, runDir, stage)] : []
-      const missing = slots.filter((slot) => !received.includes(`${stage}-r${round}-${slot}`))
-      const exhausted = missing.length > 0 && missing.every((slot) => (record.slot_failures ?? [])
-        .some((failure) => failure.stage === stage && failure.round === round && failure.slot === slot))
+      const exhausted = roundExhausted(record, stage, [...adjudicated], slots, round)
       if (!exhausted) {
         throw new Refusal(`${stage} round ${round} is receipted but not adjudicated; adjudicate it before a directive ends ${stage}, so its findings are carried rather than lost`)
       }

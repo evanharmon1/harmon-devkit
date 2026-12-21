@@ -140,7 +140,7 @@ import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { createSchemaValidator } from './lib/json-schema-subset.mjs'
 import { authorizedCeiling, isAuthorizedOverCap, integrationCycleAccounting, validateCapAuthorizations, contiguousRounds } from './lib/cap-authorizations.mjs'
-import { carriedFindings, carriedPriorityLabel, directiveLabel, replayDirectives } from './lib/directives.mjs'
+import { carriedFindings, carriedPriorityLabel, directiveLabel, exhaustedRounds, replayDirectives } from './lib/directives.mjs'
 
 // The package's OWN schema copy, resolved from this file's location — never a
 // repository-root `ai/schemas`. A vendored consumer has no `ai/` tree, and the
@@ -877,6 +877,16 @@ const REFERENCE_VALUE_PATTERN = {
   issue_number: /^(?:[1-9][0-9]*|[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#[1-9][0-9]*)$/
 }
 
+// The configured finder slots of a confidence stage, as the run's policy
+// projection names them plus any per-run finder selection; null when the
+// projection names none (a legacy or adjudication-only record).
+function configuredSlots(record, stage) {
+  const finders = record.policy?.stages?.[stage]?.finders
+  if (!Array.isArray(finders) || finders.length === 0) return null
+  const selected = (record.run?.finder_selection ?? []).filter((entry) => entry.stage === stage).flatMap((entry) => entry.effective ?? [])
+  return [...new Set([...finders, ...selected])]
+}
+
 // validateCrossDocumentConsistency — the local (single-record-directory)
 // checks renderer/spec.md requires before publication, and that every
 // projection benefits from: a settlement naming a finding this record set
@@ -933,7 +943,17 @@ function validateCrossDocumentConsistency(record, options = {}) {
       const authorizable = stage === 'challenge' || stage === 'review'
       const ceiling = authorizable ? authorizedCeiling(record.run, stage, cap) : cap
       if (authorizable && isAuthorizedOverCap(record.run, stage, maxRound, cap)) {
-        const present = record.adjudications.filter(({ doc }) => doc.stage === stage).map(({ doc }) => doc.round)
+        const adjudicated = record.adjudications.filter(({ doc }) => doc.stage === stage).map(({ doc }) => doc.round)
+        // A round that can never be adjudicated is present too, but only on
+        // the record's proof that it exhausted every configured slot
+        // (lib/directives.mjs, the predicate nextConfidenceRound and
+        // dev-flow-exit.mjs agree on). Without a policy slot projection there
+        // is no such proof, and continuity stays adjudication-only.
+        const slots = configuredSlots(record, stage)
+        // A future round is never credited: only rounds up to the highest
+        // adjudicated (or current incomplete) one count.
+        const proved = slots && record.run ? exhaustedRounds(record.run, stage, adjudicated, slots).filter((round) => round <= maxRound) : []
+        const present = [...adjudicated, ...proved]
         if (incompleteRound !== undefined) present.push(incompleteRound)
         if (!contiguousRounds(present)) fail(`${stage} rounds are not contiguous from 1 (present: ${present.join(', ')})`)
       }

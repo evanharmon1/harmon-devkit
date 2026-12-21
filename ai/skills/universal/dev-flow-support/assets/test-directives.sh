@@ -850,6 +850,59 @@ expect_refused "renewal over new pending evidence" "review round 2 is receipted 
 cmp -s "$j_run" "$tmp/j-reopened.json" || fail "a replay or a refused renewal changed run.json"
 pass "an exact replay is recognized from the recorded instruction after a reopen with new evidence; a renewal is judged against the current record"
 
+# -- an exhausted round counts toward authorized over-cap continuity ---------
+# Review cap 1: round 1 exhausted (codex-cli's pass, gemini-cli's recorded
+# failure, never adjudicatable, its P1 carried by directive #0); the reopened
+# review's round 2 is authorized above the cap and adjudicated clean. The
+# handoff must see rounds 1-2 as contiguous — round 1 on the record's proof of
+# exhaustion — and must not when that proof is missing or a cap authorization
+# is all there is.
+jcap="$tmp/j-cap-record"
+mkdir -p "$jcap/passes" "$jcap/adjudications"
+jq '.cap_authorizations = [{stage: "review", round: 2, actor: "maintainer", instruction: "Authorize review round 2 above the cap.", at: "2026-01-01T00:00:08Z"}]' \
+    "$tmp/j-reopened.json" >"$jcap/run.json"
+jq '.receipts += [{kind: "pass", file: "review-r2-gemini-cli"}]' "$jcap/run.json" >"$tmp/jcap.json" && mv "$tmp/jcap.json" "$jcap/run.json"
+cp "$state/runs/run-j/passes/review-r1-codex-cli.json" "$jcap/passes/"
+# The clean round 2 has a pass from each configured slot.
+jq '.payload.findings = [] | .payload.counts = {P0: 0, P1: 0, P2: 0, P3: 0}' "$state/runs/run-j/passes/review-r2-codex-cli.json" >"$jcap/passes/review-r2-codex-cli.json"
+jq '.payload.finder = "gemini-cli" | .payload.slot = "gemini-cli"' "$jcap/passes/review-r2-codex-cli.json" >"$jcap/passes/review-r2-gemini-cli.json"
+jq -n --arg head "$(jq -r .payload.reviewed_head "$jcap/passes/review-r2-codex-cli.json")" \
+    '{schema: 2, run_id: "run-j", stage: "review", round: 2, reviewed_head: $head, adjudications: []}' >"$jcap/adjudications/review-r2.json"
+cap_policy='{"rigor":{"level":"standard","source":"default_rigor"},"rounds":{"challenge":3,"review":1,"integration":1,"remediation":1,"min_rounds":1},"stages":{"review":{"finders":["codex-cli","gemini-cli"]}}}'
+printf '%s\n' "$cap_policy" >"$jcap/policy.json"
+cap_readiness() { node "$renderer" readiness-input --record "$jcap" --head "$(head_of run-j)" 2>&1; }
+out="$(cap_readiness)" || fail "an authorized round after an exhausted round broke continuity: $out"
+jq -e '.deferred_findings.unsettled == [{finding_id: "review-r1-codex-cli-1", reported_priority: "P1", stage: "review", round: 1, carried_by: 0}]' <<<"$out" >/dev/null ||
+    fail "the readiness input lost the exhausted round's carried P1: $out"
+cp "$jcap/run.json" "$tmp/j-cap-run.json"
+expect_gap() {
+    local label="$1" pattern="$2" output
+    output="$(cap_readiness)" && fail "$label: the handoff accepted it: $output"
+    grep -qF -- "$pattern" <<<"$output" || fail "$label: wrong rejection: $output"
+    cp "$tmp/j-cap-run.json" "$jcap/run.json"
+    printf '%s\n' "$cap_policy" >"$jcap/policy.json"
+}
+jq 'del(.slot_failures)' "$tmp/j-cap-run.json" >"$jcap/run.json"
+expect_gap "no exhaustion evidence" "review rounds are not contiguous from 1 (present: 2)"
+jq '.slot_failures = [{stage: "review", round: 3, slot: "gemini-cli", reason: "finder_unavailable", head: .slot_failures[0].head}]' "$tmp/j-cap-run.json" >"$jcap/run.json"
+expect_gap "a stray failure for another round" "review rounds are not contiguous from 1 (present: 2)"
+# codex-cli both passed and failed in round 1: a contradiction, not an exhaustion.
+jq '.slot_failures += [{stage: "review", round: 1, slot: "codex-cli", reason: "finder_unavailable", head: .slot_failures[0].head}]' "$tmp/j-cap-run.json" >"$jcap/run.json"
+expect_gap "a configured slot that both passed and failed" "review rounds are not contiguous from 1 (present: 2)"
+# Every configured slot passed round 1; only an unconfigured slot failed.
+jq '.receipts += [{kind: "pass", file: "review-r1-gemini-cli"}] | .slot_failures = [{stage: "review", round: 1, slot: "copilot-cli", reason: "finder_unavailable", head: .slot_failures[0].head}]' \
+    "$tmp/j-cap-run.json" >"$jcap/run.json"
+expect_gap "a failure for an unconfigured slot" "review rounds are not contiguous from 1 (present: 2)"
+# A fully exhausted round 3 lies beyond the supplied rounds: no credit for round 1's gap.
+jq '.slot_failures = [{stage: "review", round: 3, slot: "codex-cli", reason: "finder_unavailable", head: .slot_failures[0].head},
+    {stage: "review", round: 3, slot: "gemini-cli", reason: "finder_unavailable", head: .slot_failures[0].head}]' "$tmp/j-cap-run.json" >"$jcap/run.json"
+expect_gap "an exhausted future round" "review rounds are not contiguous from 1 (present: 2)"
+jq 'del(.stages)' <<<"$cap_policy" >"$jcap/policy.json"
+expect_gap "no slot projection (adjudication-only)" "review rounds are not contiguous from 1 (present: 2)"
+jq 'del(.cap_authorizations)' "$tmp/j-cap-run.json" >"$jcap/run.json"
+expect_gap "no cap authorization" "rounds.review cap is 1, but round 2 was supplied"
+pass "an authorized over-cap round after an exhausted round is contiguous on the record's exhaustion proof; a gap, a stray or unconfigured failure, a passed-and-failed slot, a future round, no slot projection or no authorization is not"
+
 # -- promotion never leaves a destination unvisited ---------------------------
 # run-l reaches integration; the operator redirects it back to review. Until
 # review is reached, promotion — and promote --check, the rehearsal promote.sh
