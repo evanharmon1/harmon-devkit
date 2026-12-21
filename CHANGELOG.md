@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Releases are cut manually with `task release:patch|minor|major` (never
 automatically on merge).
 
+## [0.83.1](https://github.com/evanharmon1/harmon-devkit/compare/v0.83.0...v0.83.1) (2026-12-20)
+
+
+### Bug Fixes
+
+* **devflow-policy:** remove the end-condition settings from the session-defaults table ([#2533](https://github.com/evanharmon1/harmon-devkit/issues/2533)) ([a0518ec](https://github.com/evanharmon1/harmon-devkit/commit/a0518ecbfb88c94a770cd9027ce540ca3b50651a)), closes [#2524](https://github.com/evanharmon1/harmon-devkit/issues/2524)
+
 ## [0.83.0](https://github.com/evanharmon1/harmon-devkit/compare/v0.82.1...v0.83.0) (2026-12-20)
 
 
