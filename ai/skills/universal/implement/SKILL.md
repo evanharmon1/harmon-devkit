@@ -665,7 +665,10 @@ on with the inline procedure.
 6. **End the run either way.** A run that stops short of promotion — a
    `capped` or `diverging` stage, an escalation, an abandoned change — is
    ended with `close --outcome capped|escalated|abandoned --exit "<why>"`
-   (every adjudicated round's evidence marker must already be posted). After
+   (every adjudicated round's evidence marker must already be posted, except
+   `--outcome abandoned` with `--ruling <file>` for a run whose round cannot
+   be published and that the maintainer rules is to end — see `review/SKILL.md`,
+   "Abandoning a run that cannot be published"). After
    `promote` or `close`, release the slate lock: `run-record.mjs lock release
    --slate <slate_id> --session <session> --owner-token <token>`. The writer
    retires the matching active pointer after the validated terminal write and
