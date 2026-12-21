@@ -118,6 +118,9 @@ export function gitRaw(repoRoot, args, { encoding = 'utf8', allow = [0], isolate
       if (args[i] === '-c') { i += 1; continue }
       if (!args[i].startsWith('-')) { cmd = args[i]; break }
     }
+    if (res.error?.code === 'ETIMEDOUT') {
+      fail(`git ${cmd} timed out after ${timeout}ms`)
+    }
     const err = (res.stderr ? res.stderr.toString('utf8') : '').trim() || res.error?.message || ''
     fail(`git ${cmd} failed (exit ${res.status ?? 'unknown'})${err ? `: ${err}` : ''}`)
   }

@@ -1003,7 +1003,7 @@ console.log('PASS: detached exact-head trusted finder execution, default and pin
     mkdirSync(delayGitBin);
     writeFileSync(
       join(sleepGitBin, 'git'),
-      `#!/usr/bin/env bash\nexec ${JSON.stringify(process.execPath)} -e 'Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5000);'\n`,
+      `#!/usr/bin/env bash\nexec ${JSON.stringify(process.execPath)} -e 'process.stderr.write("STUB_GIT_STDERR_PROGRESS_TOKEN\\n"); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5000);'\n`,
       { mode: 0o755 },
     );
     writeFileSync(
@@ -1024,9 +1024,16 @@ console.log('PASS: detached exact-head trusted finder execution, default and pin
       import assert from 'node:assert/strict';
       const [mode, modPath, repoDir, sha] = process.argv.slice(1);
       const { GIT_NETWORK_TIMEOUT_MS, gitRaw, assertCommit } = await import(modPath);
+      const assertTimedOut = (fn, expectedMs, label) => {
+        assert.throws(fn, (err) => {
+          assert.equal(err.message, 'git cat-file timed out after ' + expectedMs + 'ms', label);
+          assert.doesNotMatch(err.message, /STUB_GIT_STDERR_PROGRESS_TOKEN/, label);
+          return true;
+        }, label);
+      };
       if (mode === 'real-override') {
         assert.equal(GIT_NETWORK_TIMEOUT_MS, 30_000);
-        assert.throws(() => gitRaw(repoDir, ['cat-file', '-t', sha], { timeout: 150 }), /git cat-file failed.*ETIMEDOUT/);
+        assertTimedOut(() => gitRaw(repoDir, ['cat-file', '-t', sha], { timeout: 150 }), 150, 'real-override');
       } else if (mode === 'default-bound') {
         assert.equal(GIT_NETWORK_TIMEOUT_MS, 200);
         for (const [label, fn] of [
@@ -1034,10 +1041,10 @@ console.log('PASS: detached exact-head trusted finder execution, default and pin
           ['undefined timeout', () => gitRaw(repoDir, ['cat-file', '-t', sha], { timeout: undefined })],
           ['assertCommit caller', () => assertCommit(repoDir, sha, 'stub commit')],
         ]) {
-          assert.throws(fn, /git cat-file failed.*ETIMEDOUT/, label);
+          assertTimedOut(fn, 200, label);
         }
       } else if (mode === 'longer-override') {
-        assert.throws(() => gitRaw(repoDir, ['cat-file', '-t', sha]), /git cat-file failed.*ETIMEDOUT/);
+        assertTimedOut(() => gitRaw(repoDir, ['cat-file', '-t', sha]), 200, 'default before longer override');
         const res = gitRaw(repoDir, ['cat-file', '-t', sha], { timeout: 2500 });
         assert.equal(res.stdout.trim(), 'commit');
       }
