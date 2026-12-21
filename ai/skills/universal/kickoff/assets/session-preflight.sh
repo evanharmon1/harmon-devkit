@@ -378,9 +378,9 @@ check_token_scopes() {
     fi
 
     local out="" rc=0
-    out="$(run_bounded "${CHECK_TIMEOUT}" gh auth status --active --hostname "${target_host}" 2>&1)" || rc=$?
+    out="$(run_bounded "${CHECK_TIMEOUT}" gh auth status --active --no-refresh --hostname "${target_host}" 2>&1)" || rc=$?
     if [ "${rc}" -ne 0 ] && [ "${rc}" -ne 124 ] && [ "${rc}" -ne 137 ] && grep -i 'unknown flag' <<<"${out}" >/dev/null; then
-        emit_unknown "token-scopes" "gh auth status does not support --active; cannot isolate active account token scopes"
+        emit_unknown "token-scopes" "gh auth status does not support --active or --no-refresh; cannot safely verify active account token scopes"
         return 0
     fi
 
@@ -447,6 +447,13 @@ check_token_scopes() {
 
 # ── Check 3: Slate lock (blocker only when --slate held by another session) ─
 
+locks_area_inaccessible() {
+    local devflow_dir="$1/dev-flow-v2"
+    local locks_dir="${devflow_dir}/locks"
+    { [ -e "${devflow_dir}" ] && { [ ! -r "${devflow_dir}" ] || [ ! -x "${devflow_dir}" ]; }; } ||
+        { [ -e "${locks_dir}" ] && { [ ! -r "${locks_dir}" ] || [ ! -x "${locks_dir}" ]; }; }
+}
+
 check_slate_locks() {
     local common_dir=""
     if ! common_dir="$(resolve_common_git_dir)"; then
@@ -458,10 +465,8 @@ check_slate_locks() {
         return 0
     fi
 
-    local devflow_dir="${common_dir}/dev-flow-v2"
-    local locks_dir="${devflow_dir}/locks"
-    if { [ -e "${devflow_dir}" ] && { [ ! -r "${devflow_dir}" ] || [ ! -x "${devflow_dir}" ]; }; } ||
-        { [ -e "${locks_dir}" ] && { [ ! -r "${locks_dir}" ] || [ ! -x "${locks_dir}" ]; }; }; then
+    local locks_dir="${common_dir}/dev-flow-v2/locks"
+    if locks_area_inaccessible "${common_dir}"; then
         emit_unknown "slate-lock" "locks directory cannot be read or searched"
         emit_info "slate-lock" "contention over issues or a milestone is decided when the lock is acquired, not by this preflight"
         return 0
@@ -670,6 +675,10 @@ check_leftover_watcher() {
         return 0
         ;;
     esac
+    if locks_area_inaccessible "${common_dir}"; then
+        emit_unknown "leftover-watcher" "locks directory cannot be read or searched; cannot verify watcher slate locks"
+        return 0
+    fi
     if ! command -v ps >/dev/null 2>&1; then
         emit_unknown "leftover-watcher" "ps is not installed"
         return 0

@@ -131,6 +131,7 @@ emit_json() {
 }
 case "\$1 \$2" in
 "auth status")
+    printf '%s\n' "\$*" >>"${dir}/gh-auth-status-args.log"
     cat <<'OUT'
 github.com
   ✓ Logged in to github.com account tester (keyring)
@@ -216,6 +217,10 @@ assert_eq "${rc}" "0" "clean run exits 0"
 assert_eq "${after_snap}" "${before_snap}" "preflight writes nothing to repo or .git (checksum match)"
 assert_contains "${out}" "[ok] devcontainer-image:" "clean devcontainer image reported ok"
 assert_contains "${out}" "[ok] token-scopes:" "clean token scopes reported ok"
+auth_calls_total="$(wc -l <"${fix}/gh-auth-status-args.log" | tr -d ' ')"
+auth_calls_no_refresh="$(grep -c -- '--no-refresh' "${fix}/gh-auth-status-args.log" || true)"
+assert_eq "${auth_calls_total}" "1" "clean run records one gh auth status call"
+assert_eq "${auth_calls_no_refresh}" "${auth_calls_total}" "every gh auth status call carries --no-refresh"
 assert_contains "${out}" "[ok] slate-lock: no active slate locks" "clean slate locks reported ok"
 assert_contains "${out}" "contention over issues or a milestone is decided when the lock is acquired" "lock contention disclaimer printed"
 assert_contains "${out}" "[ok] prs-behind-base: no open pull requests behind base (1 open compared)" "clean PR compare reported ok"
@@ -338,8 +343,30 @@ chmod +x "${fix}/bin/gh"
 rc=0
 out="$(run_preflight "${fix}/repo" "${fix}/bin" "${PREFLIGHT}" --timeout 3 2>&1)" || rc=$?
 assert_eq "${rc}" "0" "gh without --active does not block (exits 0)"
-assert_contains "${out}" "[could not check] token-scopes: gh auth status does not support --active" "gh without --active reported as could not check"
+assert_contains "${out}" "[could not check] token-scopes: gh auth status does not support --active or --no-refresh" "gh without --active reported as could not check"
 assert_not_contains "${out}" "[ok] token-scopes:" "gh without --active never reports ok"
+
+# Older gh without --no-refresh -> could not check
+cat >"${fix}/bin/gh" <<'EOF'
+#!/usr/bin/env bash
+case "$1 $2" in
+"auth status")
+    echo "unknown flag: --no-refresh" >&2
+    exit 1
+    ;;
+"pr list")
+    echo "TOTAL	0"
+    exit 0
+    ;;
+esac
+exit 1
+EOF
+chmod +x "${fix}/bin/gh"
+rc=0
+out="$(run_preflight "${fix}/repo" "${fix}/bin" "${PREFLIGHT}" --timeout 3 2>&1)" || rc=$?
+assert_eq "${rc}" "0" "gh without --no-refresh does not block (exits 0)"
+assert_contains "${out}" "[could not check] token-scopes: gh auth status does not support --active or --no-refresh" "gh without --no-refresh reported as could not check"
+assert_not_contains "${out}" "[ok] token-scopes:" "gh without --no-refresh never reports ok"
 
 # ── 4. Slate lock: revised severity ruling ──────────────────────────────────
 echo "==> slate lock (foreign with --slate blocks, without --slate info, same-name could not check)"
@@ -622,6 +649,18 @@ assert_contains "${out}" "[warning] leftover-watcher: pid 7003 watching unlocked
 assert_not_contains "${out}" "7001" "watcher for locked slate is not reported"
 assert_not_contains "${out}" "7002" "watcher for another repository is not reported"
 assert_not_contains "${out}" "HIDDEN" "watcher warning never prints command line"
+
+# Unsearchable locks directory with matching watcher -> could not check, not leftover warning (skip as root)
+if [ "$(id -u)" -ne 0 ]; then
+    chmod 000 "${fix}/repo/.git/dev-flow-v2/locks"
+    rc=0
+    out="$(run_preflight "${fix}/repo" "${fix}/bin" "${PREFLIGHT}" --no-network --timeout 3 2>&1)" || rc=$?
+    chmod 755 "${fix}/repo/.git/dev-flow-v2/locks"
+    assert_eq "${rc}" "0" "watcher check with unreadable locks dir exits 0"
+    assert_contains "${out}" "[could not check] leftover-watcher: locks directory cannot be read or searched" "watcher check with unreadable locks dir reported as could not check"
+    assert_not_contains "${out}" "[warning] leftover-watcher:" "watcher check with unreadable locks dir emits no leftover warning"
+    assert_not_contains "${out}" "[ok] leftover-watcher:" "watcher check with unreadable locks dir prints no all-clear"
+fi
 
 # Whitespace in repository common Git directory -> could not check (never falsely ok)
 ws_dir="${TEST_TMP}/repo with space"
