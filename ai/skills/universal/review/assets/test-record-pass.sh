@@ -680,7 +680,24 @@ console.log('PASS: detached exact-head trusted finder execution, default and pin
   const toolFailingVerifierCommit = tg('rev-parse', 'HEAD');
   tg('tag', '-a', 'v0.85.0-fail', '-m', 'release v0.85.0-fail');
 
+  // Commit 1b (v0.85.1-timeout): worker uses a short EXIT_ENGINE_TIMEOUT_MS and dev-flow-exit.mjs sleeps past it.
+  const timedOutWorkerSource = realWorkerBytes.toString('utf8').replace(
+    /^export const EXIT_ENGINE_TIMEOUT_MS = 4 \* GIT_NETWORK_TIMEOUT_MS$/m,
+    'export const EXIT_ENGINE_TIMEOUT_MS = 300',
+  );
+  assert.notEqual(timedOutWorkerSource, realWorkerBytes.toString('utf8'), 'expected EXIT_ENGINE_TIMEOUT_MS constant');
+  writeFileSync(toolWorkerPath, timedOutWorkerSource, { mode: 0o755 });
+  const slowExitSource = realExitBytes.toString('utf8').replace(
+    /^#!\/usr\/bin\/env node\n/,
+    '#!/usr/bin/env node\nif (process.argv[1] && process.argv[1].endsWith("dev-flow-exit.mjs")) { process.stdout.write("UNIQUE_TIMEOUT_STDOUT_LEAK_TOKEN\\n"); process.stderr.write("UNIQUE_TIMEOUT_STDERR_LEAK_TOKEN\\n"); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10_000); process.exit(0); }\n',
+  );
+  assert.notEqual(slowExitSource, realExitBytes.toString('utf8'));
+  writeFileSync(toolExitPath, slowExitSource, { mode: 0o755 });
+  tg('add', '-A'); tg('commit', '-qm', 'v0.85.1 timed-out verifier closure');
+  tg('tag', '-a', 'v0.85.1-timeout', '-m', 'release v0.85.1-timeout');
+
   // Commit 2 (v0.90.0): valid closure v1 (intentionally omits .devflow.toml from toolRepo).
+  writeFileSync(toolWorkerPath, realWorkerBytes, { mode: 0o755 });
   writeFileSync(toolExitPath, realExitBytes, { mode: 0o755 });
   tg('add', '-A'); tg('commit', '-qm', 'v1 trusted verifier closure');
   const toolV1Commit = tg('rev-parse', 'HEAD');
@@ -692,7 +709,7 @@ console.log('PASS: detached exact-head trusted finder execution, default and pin
   tg('add', '-A'); tg('commit', '-qm', 'v2 trusted verifier closure');
   const toolV2Commit = tg('rev-parse', 'HEAD');
   tg('remote', 'add', 'origin', toolBare);
-  tg('push', '-q', 'origin', 'main', 'refs/tags/v0.80.0', 'refs/tags/v0.85.0-fail', 'refs/tags/v0.90.0');
+  tg('push', '-q', 'origin', 'main', 'refs/tags/v0.80.0', 'refs/tags/v0.85.0-fail', 'refs/tags/v0.85.1-timeout', 'refs/tags/v0.90.0');
 
   // Non-ancestor lane branch + tag on origin.
   tg('switch', '-qc', 'lane-branch-untrusted');
@@ -953,6 +970,85 @@ console.log('PASS: detached exact-head trusted finder execution, default and pin
   assert.match(failVerRes.stderr, /trusted verifier failed for review round 3 \(exit 2\)/);
   assert.doesNotMatch(failVerRes.stderr, /UNIQUE_VERIFIER_STDERR_LEAK_TOKEN|UNIQUE_VERIFIER_STDOUT_LEAK_TOKEN/);
   assert.doesNotMatch(failVerRes.stdout, /UNIQUE_VERIFIER_STDERR_LEAK_TOKEN|UNIQUE_VERIFIER_STDOUT_LEAK_TOKEN/);
+
+  // Recovery timeouts (harmon-devkit#2556):
+  // 1. Exit-engine timeout fails naming stage and round without echoing child stdout/stderr.
+  {
+    const { EXIT_ENGINE_TIMEOUT_MS } = await import(workerOutsideRepo);
+    assert.equal(EXIT_ENGINE_TIMEOUT_MS, 120_000, 'EXIT_ENGINE_TIMEOUT_MS must equal 4 * GIT_NETWORK_TIMEOUT_MS');
+    const timeoutStart = Date.now();
+    const timeoutVerRes = runProver(ok, null, ok.h3, ['--verifier-ref', 'v0.85.1-timeout']);
+    const timeoutElapsed = Date.now() - timeoutStart;
+    assert.equal(timeoutVerRes.status, 2, timeoutVerRes.stderr);
+    assert.ok(timeoutElapsed < 5_000, `expected exit-engine timeout well under 5s, took ${timeoutElapsed}ms`);
+    assert.match(timeoutVerRes.stderr, /trusted verifier timed out for review round 3 after 300ms/);
+    assert.doesNotMatch(timeoutVerRes.stderr, /UNIQUE_TIMEOUT_STDERR_LEAK_TOKEN|UNIQUE_TIMEOUT_STDOUT_LEAK_TOKEN/);
+    assert.doesNotMatch(timeoutVerRes.stdout, /UNIQUE_TIMEOUT_STDERR_LEAK_TOKEN|UNIQUE_TIMEOUT_STDOUT_LEAK_TOKEN/);
+  }
+  // 2. Shared gitRaw helper bounds calls with no explicit timeout and honors explicit caller overrides.
+  {
+    const sleepGitBin = join(tmp, 'sleep-git-bin');
+    const delayGitBin = join(tmp, 'delay-git-bin');
+    mkdirSync(sleepGitBin);
+    mkdirSync(delayGitBin);
+    writeFileSync(
+      join(sleepGitBin, 'git'),
+      `#!/usr/bin/env bash\nexec ${JSON.stringify(process.execPath)} -e 'Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5000);'\n`,
+      { mode: 0o755 },
+    );
+    writeFileSync(
+      join(delayGitBin, 'git'),
+      `#!/usr/bin/env bash\nexec ${JSON.stringify(process.execPath)} -e 'Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 350); process.stdout.write("commit\\n");'\n`,
+      { mode: 0o755 },
+    );
+    const proverSrc = readFileSync(prover, 'utf8');
+    const shortProver = join(tmp, 'short-timeout-prover.mjs');
+    const shortSrc = proverSrc.replace(
+      /^export const GIT_NETWORK_TIMEOUT_MS = 30_000$/m,
+      'export const GIT_NETWORK_TIMEOUT_MS = 200',
+    );
+    assert.notEqual(shortSrc, proverSrc, 'expected GIT_NETWORK_TIMEOUT_MS = 30_000 in prove-retained-origin.mjs');
+    writeFileSync(shortProver, shortSrc, { mode: 0o755 });
+
+    const timeoutProbeScript = `
+      import assert from 'node:assert/strict';
+      const [mode, modPath, repoDir, sha] = process.argv.slice(1);
+      const { GIT_NETWORK_TIMEOUT_MS, gitRaw, assertCommit } = await import(modPath);
+      if (mode === 'real-override') {
+        assert.equal(GIT_NETWORK_TIMEOUT_MS, 30_000);
+        const t0 = Date.now();
+        assert.throws(() => gitRaw(repoDir, ['cat-file', '-t', sha], { timeout: 150 }), /git cat-file failed.*ETIMEDOUT/);
+        assert.ok(Date.now() - t0 < 2000, 'explicit shorter timeout did not bound stub git');
+      } else if (mode === 'default-bound') {
+        assert.equal(GIT_NETWORK_TIMEOUT_MS, 200);
+        for (const [label, fn] of [
+          ['omitted opts', () => gitRaw(repoDir, ['cat-file', '-t', sha])],
+          ['undefined timeout', () => gitRaw(repoDir, ['cat-file', '-t', sha], { timeout: undefined })],
+          ['assertCommit caller', () => assertCommit(repoDir, sha, 'stub commit')],
+        ]) {
+          const t0 = Date.now();
+          assert.throws(fn, /git cat-file failed.*ETIMEDOUT/, label);
+          assert.ok(Date.now() - t0 < 2000, label + ' exceeded default timeout bound');
+        }
+      } else if (mode === 'longer-override') {
+        assert.throws(() => gitRaw(repoDir, ['cat-file', '-t', sha]), /git cat-file failed.*ETIMEDOUT/);
+        const res = gitRaw(repoDir, ['cat-file', '-t', sha], { timeout: 2500 });
+        assert.equal(res.stdout.trim(), 'commit');
+      }
+    `;
+    const runProbe = (mode, modPath, binDir) => spawnSync(
+      process.execPath,
+      ['--input-type=module', '-e', timeoutProbeScript, mode, modPath, ok.sRepo, ok.h3],
+      { cwd: ok.sRepo, env: { ...env, PATH: `${binDir}:${env.PATH}` }, encoding: 'utf8' },
+    );
+    const p1 = runProbe('real-override', prover, sleepGitBin);
+    assert.equal(p1.status, 0, p1.stderr);
+    const p2 = runProbe('default-bound', shortProver, sleepGitBin);
+    assert.equal(p2.status, 0, p2.stderr);
+    const p3 = runProbe('longer-override', shortProver, delayGitBin);
+    assert.equal(p3.status, 0, p3.stderr);
+  }
+  console.log('PASS: recovery gitRaw default/override timeouts and exit-engine timeout with silent output');
   {
     const runFilePath = join(ok.sDir, 'run.json');
     const origRunBytes = readFileSync(runFilePath);

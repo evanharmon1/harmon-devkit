@@ -103,14 +103,14 @@ export function childEnv({ isolateDiff = false } = {}) {
   return env
 }
 
-export function gitRaw(repoRoot, args, { encoding = 'utf8', allow = [0], isolateDiff = false, timeout } = {}) {
+export function gitRaw(repoRoot, args, { encoding = 'utf8', allow = [0], isolateDiff = false, timeout = GIT_NETWORK_TIMEOUT_MS } = {}) {
   const absRoot = canonicalDir(repoRoot, 'repoRoot')
   const res = spawnSync('git', ['--no-replace-objects', '-C', absRoot, ...args], {
     cwd: absRoot,
     env: childEnv({ isolateDiff }),
     encoding: encoding === 'buffer' ? 'buffer' : 'utf8',
     maxBuffer: MAX_GIT_BUFFER,
-    ...(timeout !== undefined ? { timeout } : {}),
+    timeout,
   })
   if (res.error || !allow.includes(res.status)) {
     let cmd = args[0] ?? ''
