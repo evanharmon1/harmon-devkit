@@ -465,10 +465,12 @@ tasks:
       - test:integrator-receipt-auth
       - test:dev-flow-exit
       - test:run-record
+      - test:directives
       - test:inline-record
       - test:plan-revise
       - test:slate-input
       - test:status-board
+      - test:session-preflight
       - test:devflow-conformance
       - test:devflow-finders
       - test:devflow-finder-models
@@ -537,6 +539,11 @@ tasks:
     cmds:
       - ./ai/skills/universal/dev-flow-support/assets/test-run-record.sh
 
+  test:directives:
+    desc: Behavioral test for persisted human workflow directives (writer, validator, exit engine, renderer), on fixture repositories only
+    cmds:
+      - ./ai/skills/universal/dev-flow-support/assets/test-directives.sh
+
   test:inline-record:
     desc: End-to-end test of the inline confidence-stage path's solo run record (solo-init, receipt, adjudicate, evidence, readiness input, retro discovery), offline
     cmds:
@@ -551,6 +558,11 @@ tasks:
     desc: Snapshot and invariant tests for the read-only orchestrator status board renderer
     cmds:
       - ./ai/skills/universal/orchestrate/assets/test-status-board.sh
+
+  test:session-preflight:
+    desc: Unit-test the shared kickoff/orchestrate session preflight script (offline, stubbed tools)
+    cmds:
+      - ./ai/skills/universal/kickoff/assets/test-session-preflight.sh
 
   test:advance-to-integration:
     desc: Behavioral test for chaining a converged confidence stage into integration entry, on fixture repositories with stub gh and task

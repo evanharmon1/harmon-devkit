@@ -65,7 +65,10 @@ workflow_calls_test() {
 
 # This repo runs the three project groups on independent runners. The shared
 # group already runs in repo-guards. Require every local group in exactly one
-# gated CI job and reject overlapping group members.
+# gated CI job and reject overlapping group members. The skills job pipes its
+# one invocation through the group-timing filter (#2358) and nothing else.
+skills_timing=' --verbose 2>&1 | python3 -u scripts/ci-skill-timings.py'
+
 group_members() {
     block "$1" "$2" | awk '/^      - / { sub(/^      - (task: )?/, ""); print $1 }'
 }
@@ -81,6 +84,7 @@ workflow_calls_project_groups() {
     for group in contracts helpers skills; do
         job=test-$group
         target=test:project:$group
+        [ "$group" != skills ] || target+=$skills_timing
         steps=$(block "$workflow" "$job" | awk '/^      (- )?run: task / { sub(/^      (- )?run: task /, ""); print }')
         [ "$steps" = "$target" ] || return 1
         grep -Eq "(\[|,) *$job *(,|\])" <<<"$needs" || return 1
@@ -245,6 +249,13 @@ if project_test_tier_active "$taskfile" "$workflow"; then
       - test:result-schemas/' "$taskfile" >"${scratch}/overlap.Taskfile"
         ! workflow_calls_project_groups "${scratch}/overlap.Taskfile" "$workflow" ||
             fail "planted case: repo-guards and the helpers job both ran result-schemas"
+        sed 's/run: task test:project:skills .*/run: task test:project:skills/' "$workflow" >"${scratch}/untimed.yml"
+        ! workflow_calls_project_groups "$taskfile" "${scratch}/untimed.yml" ||
+            fail "planted case: the skills job lost its group timings"
+        sed 's/run: task test:project:skills .*/run: task test:project:skills --verbose | python3 -u scripts\/ci-skill-timings.py; task test:project:contracts/' \
+            "$workflow" >"${scratch}/extra-skills-step.yml"
+        ! workflow_calls_project_groups "$taskfile" "${scratch}/extra-skills-step.yml" ||
+            fail "planted case: the skills step ran more than its group"
     fi
     grep -Ev 'run:[[:space:]]+task test([[:space:]]|$)' "$workflow" >"${scratch}/test-removed-live.yml"
     ! workflow_calls_test "${scratch}/test-removed-live.yml" ||
@@ -333,5 +344,10 @@ printf '%s\n' 'tasks:' '  ci:repo-guards:' '    cmds:' '      - task: test:suite
 repo_guards_runs_suite "${scratch}/guards.Taskfile" || fail "planted case: CI aggregate suite call rejected"
 grep -v 'task: test:suite' "${scratch}/guards.Taskfile" >"${scratch}/guards-removed.Taskfile"
 ! repo_guards_runs_suite "${scratch}/guards-removed.Taskfile" || fail "planted case: CI aggregate without suite call passed"
+
+# The timing filter and its workflow wiring (pipefail, a real concurrent
+# fixture with a failing task, the excluded aggregate).
+python3 "${repo}/scripts/test-ci-skill-timings.py" ||
+    fail "scripts/test-ci-skill-timings.py failed"
 
 echo "test-verify-ci-parity: PASS"

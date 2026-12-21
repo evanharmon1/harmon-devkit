@@ -44,7 +44,24 @@
 //   readiness-input       JSON: settled/unsettled deferred findings by id,
 //                         for the readiness gate to consume instead of
 //                         parsing Markdown. Requires --head, same reasoning
-//                         as blocker-comment.
+//                         as blocker-comment. A finding a directive carried
+//                         counts as deferred (carried_by names it).
+//   directives            Markdown: every run.json directives[] entry (the
+//                         persisted human workflow instruction,
+//                         harmon-devkit#1008) plus each confidence stage's
+//                         epochs and cumulative invocations — the PR-body
+//                         handoff section.
+//   stage-ledger          Markdown: the AGENTS.md stage-ledger table's Stage,
+//                         Directive and Next rows for the run's open stage.
+//                         Its Directive rows are the SAME directiveLine()
+//                         strings the directives section renders, so the
+//                         ledger and the handoff never keep independent
+//                         summaries of one instruction.
+//
+// Carried findings: deferred-findings, readiness-input and blocker-comment
+// treat a finding in any directive's carried_findings[] as deferred work —
+// unchecked until a run.json settlement terminalizes it, with the directive
+// named as its carry reason — whatever remedy its round chose.
 //
 // A record directory (--record <dir>) holds:
 //   run.json              One run.schema.json document. Required except when
@@ -123,6 +140,7 @@ import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { createSchemaValidator } from './lib/json-schema-subset.mjs'
 import { authorizedCeiling, isAuthorizedOverCap, integrationCycleAccounting, validateCapAuthorizations, contiguousRounds } from './lib/cap-authorizations.mjs'
+import { carriedFindings, carriedPriorityLabel, directiveLabel, exhaustedRounds, replayDirectives } from './lib/directives.mjs'
 
 // The package's OWN schema copy, resolved from this file's location — never a
 // repository-root `ai/schemas`. A vendored consumer has no `ai/` tree, and the
@@ -140,9 +158,13 @@ const PROJECTIONS = [
   'policy-disclosure',
   'blocker-comment',
   'thread-reply-plan',
-  'readiness-input'
+  'readiness-input',
+  'directives',
+  'stage-ledger'
 ]
-const PUBLISHABLE_SECTIONS = ['policy-disclosure', 'deferred-findings', 'adjudication-record']
+// `directives` (harmon-devkit#1008) is appended last so a body that already
+// carries the original three sections keeps their order byte for byte.
+const PUBLISHABLE_SECTIONS = ['policy-disclosure', 'deferred-findings', 'adjudication-record', 'directives']
 const FINDING_ID = /^(challenge|review|integration)-r([1-9][0-9]*)-([a-z0-9-]+)-([1-9][0-9]*)$/
 const STAGE_ORDER = { challenge: 0, review: 1, integration: 2 }
 // Which pass role(s) may legitimately back a finding at each stage. Challenge
@@ -851,6 +873,17 @@ function buildFindingIndex(record, options = {}) {
         if (options.unadjudicatedFindings) options.unadjudicatedFindings.push({ id: findingId, ...pass })
         continue
       }
+      // A finding a persisted directive carried out of a round another
+      // finder's exhaustion left unadjudicatable (harmon-devkit#1008) is
+      // authenticated by that carry instead; partialCarriedRows renders it.
+      const carry = carriedPartialIndex(record).get(findingId)
+      if (carry) {
+        if (pass.runId !== record.run.run_id) fail(`${pass.file}: carried finding ${findingId} names run_id ${pass.runId}, but run.json names ${record.run.run_id}`)
+        if (pass.finding.priority !== carry.reported_priority) {
+          fail(`run.json: ${directiveLabel(carry.directive)} carries ${findingId} as ${carry.reported_priority}, but its finder reported ${pass.finding.priority} — a directive never rescales a finding`)
+        }
+        continue
+      }
       fail(`${pass.file}: finding ${findingId} was never adjudicated by any supplied adjudication document`)
     }
   }
@@ -888,6 +921,16 @@ const EXPECTED_REFERENCE_TYPE = { fix: 'sha', decline: 'comment_id', file: 'issu
 const REFERENCE_VALUE_PATTERN = {
   sha: /^[0-9a-f]{40}$/,
   issue_number: /^(?:[1-9][0-9]*|[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#[1-9][0-9]*)$/
+}
+
+// The configured finder slots of a confidence stage, as the run's policy
+// projection names them plus any per-run finder selection; null when the
+// projection names none (a legacy or adjudication-only record).
+function configuredSlots(record, stage) {
+  const finders = record.policy?.stages?.[stage]?.finders
+  if (!Array.isArray(finders) || finders.length === 0) return null
+  const selected = (record.run?.finder_selection ?? []).filter((entry) => entry.stage === stage).flatMap((entry) => entry.effective ?? [])
+  return [...new Set([...finders, ...selected])]
 }
 
 // validateCrossDocumentConsistency — the local (single-record-directory)
@@ -946,7 +989,17 @@ function validateCrossDocumentConsistency(record, options = {}) {
       const authorizable = stage === 'challenge' || stage === 'review'
       const ceiling = authorizable ? authorizedCeiling(record.run, stage, cap) : cap
       if (authorizable && isAuthorizedOverCap(record.run, stage, maxRound, cap)) {
-        const present = record.adjudications.filter(({ doc }) => doc.stage === stage).map(({ doc }) => doc.round)
+        const adjudicated = record.adjudications.filter(({ doc }) => doc.stage === stage).map(({ doc }) => doc.round)
+        // A round that can never be adjudicated is present too, but only on
+        // the record's proof that it exhausted every configured slot
+        // (lib/directives.mjs, the predicate nextConfidenceRound and
+        // dev-flow-exit.mjs agree on). Without a policy slot projection there
+        // is no such proof, and continuity stays adjudication-only.
+        const slots = configuredSlots(record, stage)
+        // A future round is never credited: only rounds up to the highest
+        // adjudicated (or current incomplete) one count.
+        const proved = slots && record.run ? exhaustedRounds(record.run, stage, adjudicated, slots).filter((round) => round <= maxRound) : []
+        const present = [...adjudicated, ...proved]
         if (incompleteRound !== undefined) present.push(incompleteRound)
         if (!contiguousRounds(present)) fail(`${stage} rounds are not contiguous from 1 (present: ${present.join(', ')})`)
       }
@@ -1092,14 +1145,34 @@ function validateCrossDocumentConsistency(record, options = {}) {
   }
 
   if (!record.run) return
+  // Directives (harmon-devkit#1008): the record's own replay must hold, and a
+  // carried finding is the adjudicated finding at its adjudicated priority —
+  // checked whenever the adjudications are supplied.
+  const { errors: directiveErrors } = replayDirectives(record.run)
+  if (directiveErrors.length > 0) fail(`run.json: ${directiveErrors[0]}`)
+  const carried = new Map(carriedFindings(record.run).map((entry) => [entry.finding_id, entry]))
+  if (record.adjudications.length > 0) {
+    for (const entry of carried.values()) {
+      const row = byId.get(entry.finding_id)
+      if (entry.reported_priority !== undefined) {
+        if (row) fail(`run.json: ${directiveLabel(entry.directive)} carries ${entry.finding_id} as an unadjudicated partial-round finding, but it is adjudicated`)
+        continue
+      }
+      if (!row) fail(`run.json: ${directiveLabel(entry.directive)} carries ${entry.finding_id}, which no supplied adjudication document adjudicates`)
+      if (row.entry.adjudicated_priority !== entry.adjudicated_priority) {
+        fail(`run.json: ${directiveLabel(entry.directive)} carries ${entry.finding_id} as ${entry.adjudicated_priority}, but it was adjudicated ${row.entry.adjudicated_priority} — a directive never rescales a finding`)
+      }
+    }
+  }
   for (const settlement of record.run.settlements) {
     const row = byId.get(settlement.finding_id)
+    if (!row && carried.get(settlement.finding_id)?.reported_priority !== undefined) continue
     if (!row) {
       fail(
         `run.json: settlement for ${settlement.finding_id} names a finding absent from every supplied adjudication document (orphan settlement)`
       )
     }
-    if (row.entry.disposition !== 'defer') {
+    if (row.entry.disposition !== 'defer' && !carried.has(settlement.finding_id)) {
       fail(
         `run.json: settlement for ${settlement.finding_id} names a finding whose adjudicated disposition is '${row.entry.disposition}', not 'defer' — only a deferred finding is ever settled`
       )
@@ -1408,10 +1481,68 @@ function tableRow(row) {
 // summary. This is the PR-body task list a human or the integration stage
 // acts on directly, so a missing pass here is an indeterminate error, the
 // same treatment thread-reply-plan already gives a missing integrator pass.
+// Deferred work: every `defer` disposition, plus every finding a directive
+// carried out of a stage it ended (harmon-devkit#1008) — whatever remedy its
+// round chose, no further round of that stage verifies it.
+// Partial-round carries: findings a directive carried with their reported
+// priority, from passes no adjudication covers. Rendered from the pass itself.
+function carriedPartialIndex(record) {
+  return new Map(record.run ? carriedFindings(record.run).filter((entry) => entry.reported_priority !== undefined).map((entry) => [entry.finding_id, entry]) : [])
+}
+
+function partialCarriedRows(record) {
+  const rows = []
+  for (const [id, carry] of carriedPartialIndex(record)) {
+    const source = record.passes.find(({ envelope }) => (envelope.payload.findings ?? []).some((finding) => finding.id === id))
+    if (!source) fail(`${id}: carried by ${directiveLabel(carry.directive)} but no supplied pass holds it — a carried finding needs its source pass`)
+    const finding = source.envelope.payload.findings.find((candidate) => candidate.id === id)
+    const match = FINDING_ID.exec(id)
+    rows.push({
+      partial: true, carry, stage: match[1], round: Number(match[2]), finder: match[3], n: Number(match[4]),
+      entry: { finding_id: id, adjudicated_priority: null, disposition: null, evidence: finding.evidence },
+      pass: { finding, role: source.envelope.role },
+    })
+  }
+  return rows
+}
+
+function carriedIndex(record) {
+  return new Map(record.run ? carriedFindings(record.run).map((entry) => [entry.finding_id, entry]) : [])
+}
+
+// A finding carried at its adjudicated priority is rendered from the
+// adjudication it was carried out of: without that row it would silently drop
+// out of every actionable projection, so a missing source is an error, as a
+// partial carry's missing pass already is. Reported-only carries are checked
+// by partialCarriedRows.
+function requireCarriedSources(rows, carried) {
+  const present = new Set(rows.map((row) => row.entry.finding_id))
+  for (const [id, carry] of carried) {
+    if (carry.reported_priority !== undefined || present.has(id)) continue
+    fail(`${id}: carried by ${directiveLabel(carry.directive)} at ${carry.adjudicated_priority} but no supplied adjudication holds it — a carried finding needs its source adjudication`)
+  }
+}
+
+function deferredRows(record, carried = carriedIndex(record)) {
+  const index = buildFindingIndex(record)
+  requireCarriedSources(index, carried)
+  return [
+    ...index.filter((row) => row.entry.disposition === 'defer' || carried.has(row.entry.finding_id)),
+    ...partialCarriedRows(record),
+  ]
+}
+
+function priorityText(row) {
+  return row.partial ? ` (${carriedPriorityLabel(row.carry)})` : ''
+}
+
+function carrySuffix(entry) {
+  return entry ? ` — carried: ${escapeCell(directiveLabel(entry.directive))}` : ''
+}
+
 function renderDeferredFindings(record) {
-  const rows = buildFindingIndex(record)
-    .filter((row) => row.entry.disposition === 'defer')
-    .sort(compareRows)
+  const carried = carriedIndex(record)
+  const rows = deferredRows(record, carried).sort(compareRows)
   for (const row of rows) {
     if (!row.pass) {
       fail(
@@ -1436,11 +1567,12 @@ function renderDeferredFindings(record) {
       // contain a marker or newline, so it needs no neutralization.
       const id = row.entry.finding_id
       const loc = location(row)
-      const text = neutralizeMarkers(summary(row))
+      const text = `${neutralizeMarkers(summary(row))}${priorityText(row)}`
+      const carry = carrySuffix(carried.get(id))
       if (settlement) {
-        lines.push(`- [x] \`${id}\` ${loc} — ${text} — ${settlementSuffix(settlement)}`)
+        lines.push(`- [x] \`${id}\` ${loc} — ${text}${carry} — ${settlementSuffix(settlement)}`)
       } else {
-        lines.push(`- [ ] \`${id}\` ${loc} — ${text}`)
+        lines.push(`- [ ] \`${id}\` ${loc} — ${text}${carry}`)
       }
     }
   }
@@ -1595,6 +1727,106 @@ function renderPolicyDisclosure(record) {
   return lines.join('\n')
 }
 
+// ── directives (harmon-devkit#1008) ─────────────────────────────────────
+//
+// directiveLine is the ONE rendering of a persisted directive. The PR-body
+// `directives` section and the `stage-ledger` table both print exactly this
+// string (pipes already escaped, markers neutralized), so the ledger and the
+// handoff cannot drift into two summaries of one instruction.
+function directiveLine(directive) {
+  const route = directive.to_stage ? `${directive.from_stage} → ${directive.to_stage}` : `at ${directive.from_stage}`
+  const parts = [`#${directive.seq} \`${directive.kind}\` ${route}`]
+  if (directive.ended_stages.length > 0) parts.push(`ends ${directive.ended_stages.join(', ')}`)
+  if (directive.cap) parts.push(`authorizes ${directive.cap.stage} round ${directive.cap.round}`)
+  if (directive.carried_findings.length > 0) {
+    parts.push(`carries ${directive.carried_findings.map((entry) => `\`${entry.finding_id}\` (${carriedPriorityLabel(entry)})`).join(', ')}`)
+  }
+  parts.push(`by ${escapeCell(directive.actor)} via ${escapeCell(directive.source)} at \`${shortSha(directive.head)}\`, ${directive.at}`)
+  return `${parts.join('; ')} — “${escapeCell(directive.instruction)}”`
+}
+
+const CONFIDENCE = ['challenge', 'review']
+
+// Run-wide invocations so far: the highest round a receipted pass names.
+function stageInvocations(run, stage) {
+  const pattern = new RegExp(`^${stage}-r([1-9][0-9]*)-`)
+  const rounds = (run.receipts ?? []).filter((r) => r?.kind === 'pass').map((r) => pattern.exec(r.file ?? '')).filter(Boolean).map((m) => Number(m[1]))
+  for (const failure of run.slot_failures ?? []) if (failure.stage === stage) rounds.push(failure.round)
+  return Math.max(0, ...rounds)
+}
+
+// Epoch boundaries from the recorded stage_transitions[].epoch fields: each
+// epoch's first run-wide round and, past epoch 1, the directive that opened it.
+function stageEpochs(run, stage) {
+  const epochs = []
+  for (const [index, transition] of run.stage_transitions.entries()) {
+    if (transition.stage !== stage || !transition.epoch || epochs.some((e) => e.number === transition.epoch.number)) continue
+    const opener = transition.epoch.number > 1
+      ? [...(run.directives ?? [])].reverse().find((d) => d.to_stage === stage && d.transition_index < index) ?? null
+      : null
+    epochs.push({ number: transition.epoch.number, first: transition.epoch.invocations - transition.epoch.round + 2, opener })
+  }
+  return epochs
+}
+
+function epochText(run, stage) {
+  const epochs = stageEpochs(run, stage)
+  if (epochs.length === 0) return null
+  const total = stageInvocations(run, stage)
+  const spans = epochs.map((epoch, index) => {
+    const last = index + 1 < epochs.length ? epochs[index + 1].first - 1 : total
+    const span = last >= epoch.first ? (last === epoch.first ? `round ${epoch.first}` : `rounds ${epoch.first}–${last}`) : `from round ${epoch.first}`
+    return `epoch ${epoch.number} (${span}${epoch.opener ? `, opened by directive #${epoch.opener.seq}` : ''})`
+  })
+  return `${stage}: ${spans.join(' · ')} · ${total} invocation${total === 1 ? '' : 's'} total`
+}
+
+function renderDirectives(record) {
+  if (!record.run) fail('directives requires run.json in the record directory')
+  const directives = record.run.directives ?? []
+  const lines = ['## Human directives', '']
+  if (directives.length === 0) lines.push('None.')
+  else for (const directive of directives) lines.push(`- ${directiveLine(directive)}`)
+  const epochs = CONFIDENCE.map((stage) => epochText(record.run, stage)).filter(Boolean)
+  if (epochs.length > 0) {
+    lines.push('', '**Epochs:**', '')
+    for (const text of epochs) lines.push(`- ${text}`)
+  }
+  return lines.join('\n')
+}
+
+const STAGE_GLYPH = { implement: '🔨', verify: '🧪', challenge: '⚔️', review: '🔍', security: '🛡️', integration: '🚢' }
+
+function renderStageLedger(record) {
+  if (!record.run) fail('stage-ledger requires run.json in the record directory')
+  const run = record.run
+  const { state, errors } = replayDirectives(run)
+  if (errors.length > 0) fail(`run.json: ${errors[0]}`)
+  const open = run.stage_transitions.at(-1)
+  const stageParts = [`${STAGE_GLYPH[open.stage] ? `${STAGE_GLYPH[open.stage]} ` : ''}${open.stage}`]
+  if (CONFIDENCE.includes(open.stage) && open.epoch) {
+    const total = stageInvocations(run, open.stage)
+    const start = open.epoch.invocations - open.epoch.round + 1
+    const cap = record.policy?.rounds?.[open.stage]
+    const ceiling = Number.isInteger(cap) ? authorizedCeiling(run, open.stage, cap) : undefined
+    const denominator = ceiling === undefined ? '' : `/${cap}${ceiling > cap ? ` (authorized to ${ceiling})` : ''}`
+    stageParts.push(`**epoch ${open.epoch.number} · round ${Math.max(total - start, 0)}** · invocation ${total}${denominator}`)
+  }
+  const ended = state.ended.get(open.stage)
+  if (ended) stageParts.push(`ended by directive #${ended.seq}`)
+  const lines = ['| 📍 Ledger | |', '|---|---|', `| **Stage** | ${stageParts.join(' · ')} |`]
+  for (const directive of run.directives ?? []) lines.push(`| **Directive** | ${directiveLine(directive)} |`)
+  let next
+  if (run.outcome !== null) next = `run ended (${run.outcome})`
+  else if (state.cancelled) next = `close --outcome abandoned (directive #${state.cancelled.seq} cancelled the workflow)`
+  else if (state.pending) next = `${state.pending.to_stage} (directive #${state.pending.seq} destination)`
+  else next = 'default flow — no pending directive'
+  const endedStages = [...state.ended.keys()]
+  if (endedStages.length > 0 && !state.cancelled) next += `; never re-enter ${endedStages.join(', ')} without a newer directive`
+  lines.push(`| **Next** | ${next} |`)
+  return lines.join('\n')
+}
+
 function renderBlockerComment(record, options = {}) {
   if (!record.run) fail('blocker-comment requires run.json in the record directory')
   // --head must be the caller's actual current HEAD, never inferred from
@@ -1651,8 +1883,10 @@ function renderBlockerComment(record, options = {}) {
   const blockedStageRows = rows.filter((row) => row.stage === lastTransition.stage)
   const finalBlockedRound =
     blockedStageRows.length > 0 ? Math.max(...blockedStageRows.map((row) => row.round)) : null
+  const carried = carriedIndex(record)
+  requireCarriedSources(rows, carried)
   const unresolved = rows.filter((row) => {
-    const deferredAndUnsettled = row.entry.disposition === 'defer' && !settlements.has(row.entry.finding_id)
+    const deferredAndUnsettled = (row.entry.disposition === 'defer' || carried.has(row.entry.finding_id)) && !settlements.has(row.entry.finding_id)
     const finalRoundGating =
       confidenceFindingsRemain &&
       row.stage === lastTransition.stage &&
@@ -1660,6 +1894,8 @@ function renderBlockerComment(record, options = {}) {
       (row.entry.adjudicated_priority === 'P0' || row.entry.adjudicated_priority === 'P1')
     return deferredAndUnsettled || finalRoundGating
   })
+  // Carried partial-round findings stay unresolved until settled, too.
+  unresolved.push(...partialCarriedRows(record).filter((row) => !settlements.has(row.entry.finding_id)))
   const lines = [`## Blocker: ${lastTransition.stage} ${outcome} (${reason})`, '']
   lines.push(`- Head: \`${options.head}\``)
   lines.push(`- Stage: ${lastTransition.stage}`)
@@ -1678,7 +1914,7 @@ function renderBlockerComment(record, options = {}) {
   } else {
     for (const row of unresolved.sort(compareRows)) {
       lines.push(
-        `  - ${row.entry.finding_id} — ${location(row)} — ${neutralizeMarkers(summary(row))} (${row.entry.adjudicated_priority}, ${row.entry.disposition})`
+        `  - ${row.entry.finding_id} — ${location(row)} — ${neutralizeMarkers(summary(row))}${row.partial ? priorityText(row) : ` (${row.entry.adjudicated_priority}, ${row.entry.disposition})`}`
       )
     }
     for (const partial of unadjudicatedFindings.sort((a, b) => a.id.localeCompare(b.id))) {
@@ -1798,24 +2034,31 @@ function renderReadinessInput(record, options = {}) {
   // adjudication document this record set has ever seen.
   if (!options.head) fail('readiness-input requires --head <sha> (the caller\'s current HEAD, never inferred)')
   const settlements = buildSettlementIndex(record.run)
-  const rows = buildFindingIndex(record).filter((row) => row.entry.disposition === 'defer')
+  const carried = carriedIndex(record)
+  const rows = deferredRows(record, carried)
   const settled = []
   const unsettled = []
   for (const row of rows.sort(compareRows)) {
     const settlement = settlements.get(row.entry.finding_id)
+    // Additive: the directive that carried this finding, when one did.
+    const carriedBy = carried.has(row.entry.finding_id) ? { carried_by: carried.get(row.entry.finding_id).directive.seq } : {}
     if (settlement) {
       settled.push({
         finding_id: row.entry.finding_id,
         disposition: settlement.disposition,
         reference: settlement.reference,
-        settled_at: settlement.settled_at
+        settled_at: settlement.settled_at,
+        ...carriedBy
       })
     } else {
       unsettled.push({
         finding_id: row.entry.finding_id,
-        adjudicated_priority: row.entry.adjudicated_priority,
+        // A partial-round carry was never adjudicated: its finder's priority,
+        // named as such, never an adjudicated one (harmon-devkit#1008).
+        ...(row.partial ? { reported_priority: row.carry.reported_priority } : { adjudicated_priority: row.entry.adjudicated_priority }),
         stage: row.stage,
-        round: row.round
+        round: row.round,
+        ...carriedBy
       })
     }
   }
@@ -1883,6 +2126,10 @@ function render(command, record, options) {
       return renderThreadReplyPlan(record)
     case 'readiness-input':
       return renderReadinessInput(record, options)
+    case 'directives':
+      return renderDirectives(record)
+    case 'stage-ledger':
+      return renderStageLedger(record)
     default:
       throw new Error(`unhandled projection: ${command}`)
   }
@@ -1891,7 +2138,8 @@ function render(command, record, options) {
 const SECTION_RENDERERS = {
   'policy-disclosure': renderPolicyDisclosure,
   'deferred-findings': renderDeferredFindings,
-  'adjudication-record': renderAdjudicationRecord
+  'adjudication-record': renderAdjudicationRecord,
+  directives: renderDirectives
 }
 
 // ── publish ─────────────────────────────────────────────────────────────

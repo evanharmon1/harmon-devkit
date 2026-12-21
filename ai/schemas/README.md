@@ -3016,23 +3016,31 @@ once it is promoted.** The in-flight window the relaxation exists for is
 exactly `outcome: null`; a `capped`, `escalated`, or `abandoned` run is as
 finished as a promoted one, and a capped run that never opened a PR is the
 sharpest case — its issue comments are the only harvestable record it will
-ever have (Codex cloud-review cycle 1 on PR #800, confirmed).
+ever have (Codex cloud-review cycle 1 on PR #800, confirmed). The single
+exception is `outcome: abandoned` with a recorded abandonment ruling: for that
+case only, the missing issue-marker half of row 7 is waived for every
+adjudicated round of the run, while a round with only a pull-request marker is
+still refused, every other terminal outcome is unchanged, and an abandoned run
+can never be promoted.
 
 **Row 7 is checked in two places because it holds at two different times.**
-The document check's missing-marker half is relaxed only while `outcome` is
+The document check's missing-marker half is relaxed while `outcome` is
 **null**, since a run adjudicates a round and *then* publishes its evidence —
 an unconditional rule would fault the normal in-flight sequence rather than
-an attack. Every terminal outcome is covered, `capped`/`escalated`/
-`abandoned` as much as `ready-for-review`, exactly as the paragraph above
-says and as `checkAdjudicationEvidenceMarkers` implements. That relaxation
-still leaves the invariant unenforced at the moment it matters most, though:
-promotion is what turns the record into the durable artifact a harvester
-reads back, and validating *after* `outcome` flips is too late to stop the
-promotion (challenge round 3, confirmed). So the readiness gate applies the
-same rule as a promotion condition, from the record it already holds. The
-`pr`-without-`issue` half needs no such gate in either place: the schema has
-the rollup link *back* to the per-round comments, so it is posted after them
-and their absence is an inconsistency at any point in a run.
+an attack. Every terminal outcome is covered — `capped`, `escalated`,
+`abandoned` (without a recorded abandonment ruling), and `ready-for-review` —
+with the single exception above for `outcome: abandoned` carrying a recorded
+abandonment ruling, exactly as `checkAdjudicationEvidenceMarkers` implements
+(a round with only a pull-request marker is still refused, every other terminal
+outcome is unchanged, and an abandoned run can never be promoted). That
+relaxation still leaves the invariant unenforced at the moment it matters most,
+though: promotion is what turns the record into the durable artifact a
+harvester reads back, and validating *after* `outcome` flips is too late to
+stop the promotion (challenge round 3, confirmed). So the readiness gate
+applies the same rule as a promotion condition, from the record it already
+holds. The `pr`-without-`issue` half needs no such gate in either place: the
+schema has the rollup link *back* to the per-round comments, so it is posted
+after them and their absence is an inconsistency at any point in a run.
 
 Three further things the gate's own conditions learned from that same cycle.
 A marker satisfies row 7 only when its `run_id` is the **active run's** — the
@@ -3272,6 +3280,41 @@ suspect for all of them alike.
 `verdict.json`/`policy.json`. A finding's `class` and `provenance` columns
 read `n/a` when no matching pass supplies them (always true for integration-
 stage findings, which carry neither field at all).
+
+**Human workflow directives are a persisted, append-only record**
+([#1008](https://github.com/evanharmon1/harmon-devkit/issues/1008)).
+`run.json`'s optional `directives[]` holds each attributable human instruction
+that stops, skips or redirects a stage, extends a cap, or cancels the
+workflow. Each entry records the kind, the actor, the instruction verbatim,
+its source, `at`, the live `head`, `transition_index` (the `stage_transitions`
+entry open when it was recorded), `from_stage`/`to_stage`, `ended_stages`
+(challenge or review only), `cap` (extend-cap only) and `carried_findings`.
+Each carried entry is `{finding_id, adjudicated_priority}`, or
+`{finding_id, reported_priority}` for a finding received in a round that
+another finder's recorded exhaustion left unadjudicatable. A
+`reported_priority` carry is never also adjudicated, and it is settled like
+any other carry. An optional `carry_requested` lists the IDs the
+instruction itself asked to carry (`--carry`), kept apart from the derived
+carry so a replay is recognized from the record alone. It is hash-chained like
+`pr_bindings[]` (`seq`/`prev_digest`/`digest`, content fields as
+`lib/directives.mjs` `DIRECTIVE_CONTENT_FIELDS`), so an edited or removed entry
+is rejected. `run-record.mjs directive` is its only writer, and
+`lib/directives.mjs` is the one replay every reader shares. `validate-result-schemas.mjs run`
+replays the record and rejects a transition into a stage an earlier directive
+ended (unless a newer directive names it as `to_stage`), a transition that
+bypasses a pending destination, anything entered after `cancel-workflow`, a
+cancelled run ending other than `abandoned`, an extend-cap with no identical
+`cap_authorizations[]` entry, and an epoch the replay disagrees with. With
+`--adjudication`, it also rejects a carried finding no round adjudicated or one
+carried at another priority, accepts a settlement of a carried finding whatever
+its disposition, and requires that settlement before `ready-for-review`.
+Confidence-stage `stage_transitions[]` entries carry an optional
+`epoch: {number, round, invocations}`. A new epoch opens only on a directive's
+redirect into an already-entered stage. Rounds keep their run-wide numbers, so
+cap semantics are unchanged. The renderer's `directives` section and
+`stage-ledger` projection print one shared line per directive, and
+`deferred-findings`/`readiness-input` keep every carried finding open until
+settled.
 
 **A challenge or review round, or charged integration cycle, above the
 resolved cap needs an attributable authorization**

@@ -1,0 +1,106 @@
+{
+  "schema": 2,
+  "run_id": "run-1008-directives",
+  "initiated_by": "human",
+  "started_at": "2026-09-19T12:00:00Z",
+  "stage_transitions": [
+    {
+      "stage": "kickoff",
+      "entered_at": "2026-09-19T12:00:00Z",
+      "exit": "claimed"
+    },
+    {
+      "stage": "claim",
+      "entered_at": "2026-09-19T12:01:00Z",
+      "exit": "planned"
+    },
+    {
+      "stage": "plan",
+      "entered_at": "2026-09-19T12:02:00Z",
+      "exit": "briefed"
+    },
+    {
+      "stage": "implement",
+      "entered_at": "2026-09-19T12:03:00Z",
+      "exit": "verified"
+    },
+    {
+      "stage": "verify",
+      "entered_at": "2026-09-19T12:04:00Z",
+      "exit": "green"
+    },
+    {
+      "stage": "challenge",
+      "entered_at": "2026-09-19T12:05:00Z",
+      "epoch": {
+        "number": 1,
+        "round": 1,
+        "invocations": 0
+      }
+    }
+  ],
+  "interventions": [],
+  "outcome": null,
+  "pr": null,
+  "evidence_comments": [],
+  "evidence_registrations": [],
+  "pr_bindings": [],
+  "outcome_transitions": [],
+  "settlements": [],
+  "promotion": null,
+  "cap_authorizations": [
+    {
+      "stage": "challenge",
+      "round": 2,
+      "actor": "evanharmon1",
+      "instruction": "one more challenge round",
+      "at": "2026-09-19T12:30:00Z"
+    }
+  ],
+  "directives": [
+    {
+      "seq": 0,
+      "kind": "extend-cap",
+      "actor": "evanharmon1",
+      "instruction": "one more challenge round",
+      "source": "operator session",
+      "at": "2026-09-19T12:30:00Z",
+      "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "transition_index": 5,
+      "from_stage": "challenge",
+      "to_stage": null,
+      "ended_stages": [],
+      "cap": {
+        "stage": "challenge",
+        "round": 2
+      },
+      "carried_findings": [],
+      "prev_digest": "genesis",
+      "digest": "4e11944f45b555e5e4b771bc9fa2ca6e5b054752a2b0855c96e66880ab769d51"
+    },
+    {
+      "seq": 1,
+      "kind": "stop-stage",
+      "actor": "evanharmon1",
+      "instruction": "fix the round-two findings and move straight to review",
+      "source": "operator session",
+      "at": "2026-09-19T13:00:00Z",
+      "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "transition_index": 5,
+      "from_stage": "challenge",
+      "to_stage": "review",
+      "ended_stages": [
+        "challenge"
+      ],
+      "cap": null,
+      "carried_findings": [
+        {
+          "finding_id": "challenge-r2-codex-adversarial-1",
+          "adjudicated_priority": "P4"
+        }
+      ],
+      "prev_digest": "4e11944f45b555e5e4b771bc9fa2ca6e5b054752a2b0855c96e66880ab769d51",
+      "digest": "34fe7181d9a2f0c3292a8de1949aece101867f5e8fa84d2ffc40feab1e798afa"
+    }
+  ]
+}
