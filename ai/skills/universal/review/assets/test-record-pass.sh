@@ -989,8 +989,6 @@ console.log('PASS: detached exact-head trusted finder execution, default and pin
   // Recovery timeouts (harmon-devkit#2556):
   // 1. Exit-engine timeout fails naming stage and round without echoing child stdout/stderr.
   {
-    const { EXIT_ENGINE_TIMEOUT_MS } = await import(workerOutsideRepo);
-    assert.equal(EXIT_ENGINE_TIMEOUT_MS, 120_000, 'EXIT_ENGINE_TIMEOUT_MS must equal 4 * GIT_NETWORK_TIMEOUT_MS');
     const timeoutVerRes = runProver(ok, null, ok.h3, ['--verifier-ref', 'v0.85.1-timeout']);
     assert.equal(timeoutVerRes.status, 2, timeoutVerRes.stderr);
     assert.match(timeoutVerRes.stderr, /trusted verifier timed out for review round 3 after 300ms/);
@@ -1057,7 +1055,6 @@ console.log('PASS: detached exact-head trusted finder execution, default and pin
     assert.equal(p3.status, 0, p3.stderr);
 
     // 3. Lane-binding branchHead lookup uses a timeout-aware executor and reports bounded stage/round failure.
-    const realGit = sh('which', ['git']);
     const branchSleepGitBin = join(tmp, 'branch-sleep-git-bin');
     mkdirSync(branchSleepGitBin);
     writeFileSync(

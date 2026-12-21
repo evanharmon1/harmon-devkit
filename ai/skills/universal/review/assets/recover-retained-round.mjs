@@ -396,7 +396,7 @@ async function runRecoveryWithClosure({
   if (existsSync(join(runDir, 'branch.json'))) {
     try {
       lane = branchHead(runDir, normalizedConductorRoot, (file, args, options) => (
-        execFileSync(file, args, { ...options, timeout: GIT_NETWORK_TIMEOUT_MS })
+        execFileSync(file, args, file === 'git' ? { ...options, timeout: GIT_NETWORK_TIMEOUT_MS } : options)
       ))
     } catch {
       fail(`lane binding for retained run could not be established for ${stage} round ${round}`)
