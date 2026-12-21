@@ -2640,22 +2640,47 @@ function ancestryRetainedRounds(rounds, currentHead, ancestryOpts) {
   return { withAncestry, retained };
 }
 
+const EMPTY_HISTORY = Object.freeze({ reopened: false, maxRound: 0, completeRounds: 0 });
+
+// currentEpochView — the ONE current-epoch view every confidence-stage
+// decision reads (harmon-devkit#1008). A directive that redirected the run back
+// into a stage it had already entered opened a new epoch; the latest recorded
+// epoch of the stage fixes its boundary (`start`, the run-wide round count
+// before it). Rounds at or below the boundary are history: they keep the
+// trajectory, the cap, the round numbering and the min_rounds floor
+// cumulative, but they are never the round an exit decides on, adjudicates,
+// confirms with, or stops on as an incomplete round. Epoch 1 — and every
+// record written before epochs existed — has no boundary, so the view is
+// every round and the history is empty.
+function currentEpochView(runRecord, stage, rounds, retainedRounds) {
+  const latest = [...(runRecord.stage_transitions ?? [])].reverse().find((t) => t?.stage === stage && t.epoch)?.epoch ?? null;
+  const start = latest && latest.number > 1 ? Math.max(0, latest.invocations - (latest.round - 1)) : 0;
+  const inEpoch = (round) => round.round > start;
+  return {
+    epoch: start > 0 ? { number: latest.number, first_round: start + 1 } : null,
+    rounds: rounds.filter(inEpoch),
+    retained: retainedRounds.filter(inEpoch),
+    history: start > 0
+      ? {
+          reopened: true,
+          maxRound: rounds.reduce((max, round) => Math.max(max, round.round), 0),
+          completeRounds: retainedRounds.filter((round) => !inEpoch(round) && round.status === "complete").length,
+        }
+      : EMPTY_HISTORY,
+  };
+}
+
 // `cap` is the stage's effective ceiling: the resolved cap, or the higher
 // ceiling lib/cap-authorizations.mjs derives from authorized over-cap rounds.
 //
-// `epochStart` (harmon-devkit#1008) is the stage's run-wide round count
-// before its current epoch opened: a directive that redirected the run back
-// into a stage the operator had moved past. Rounds at or below it are the
-// earlier epoch's evidence. They still count toward the cap, the min_rounds
-// floor (rounds_counted) and the round numbering, which stay cumulative, but
-// they can neither be the round an exit decides on nor confirm one: a
-// reopened stage advances only on fresh evidence from its own epoch.
-function computeVerdict({ stage, rounds, convergence, cap, minRounds, currentHead, ancestryOpts, ledger = null, epochStart = 0 }) {
-  const { withAncestry, retained: allRetained } = ancestryRetainedRounds(rounds, currentHead, ancestryOpts);
-  // Earlier-epoch rounds leave every decision below; they stay in the
-  // cumulative rounds_counted (the floor) and maxRoundNumber (cap, numbering).
-  const retained = allRetained.filter((r) => r.round > epochStart);
-  const epochCompleteBefore = allRetained.filter((r) => r.round <= epochStart && r.status === "complete").length;
+// `rounds` is the stage's CURRENT-EPOCH view (currentEpochView, below) —
+// every decision here is made on it alone. `history` carries the cumulative
+// facts an earlier epoch still contributes: its highest round (cap,
+// numbering) and its retained complete rounds (the min_rounds floor,
+// rounds_counted). Without a reopened epoch the view is every round and the
+// history is empty, so the verdict is exactly what it always was.
+function computeVerdict({ stage, rounds, convergence, cap, minRounds, currentHead, ancestryOpts, ledger = null, history = EMPTY_HISTORY }) {
+  const { withAncestry, retained } = ancestryRetainedRounds(rounds, currentHead, ancestryOpts);
 
   // An incomplete round (capped/finder_unavailable or
   // capped/breadth_exhausted) with NO recorded reviewedHead at all — a
@@ -2674,7 +2699,7 @@ function computeVerdict({ stage, rounds, convergence, cap, minRounds, currentHea
   // (retained/withAncestry now come from the shared ancestryRetainedRounds
   // helper above, which already applies exactly this rule.)
 
-  const maxRoundNumber = withAncestry.reduce((m, r) => Math.max(m, r.round), 0);
+  const maxRoundNumber = withAncestry.reduce((m, r) => Math.max(m, r.round), history.maxRound);
   const capReached = maxRoundNumber >= cap;
   const latest = retained.length > 0 ? retained[retained.length - 1] : null;
   const isCurrentHeadRound = !!latest && latest.reviewedHead === currentHead;
@@ -2730,7 +2755,7 @@ function computeVerdict({ stage, rounds, convergence, cap, minRounds, currentHea
 
   const base = {
     stage,
-    rounds_counted: epochCompleteBefore + retained.filter((r) => r.status === "complete").length,
+    rounds_counted: history.completeRounds + retained.filter((r) => r.status === "complete").length,
     next_round: null,
     substitutions: retained.flatMap((r) => r.substitutions || []),
     ...(splitCandidate ? { split_candidate: splitCandidate } : {}),
@@ -2768,7 +2793,7 @@ function computeVerdict({ stage, rounds, convergence, cap, minRounds, currentHea
     // A reopened epoch with no fresh round at the cap: the earlier epoch's
     // clean rounds cannot advance it, and no further round is admitted
     // without an authorization (a directive's extend-cap) lifting the ceiling.
-    if (!latest && epochStart > 0) return { ...base, outcome: "capped", reason: "epoch_unreviewed", action: "escalate" };
+    if (!latest && history.reopened) return { ...base, outcome: "capped", reason: "epoch_unreviewed", action: "escalate" };
     // The spec requires the FINAL PERMITTED ROUND ITSELF to review the
     // current head — not merely "some retained round does." If the round
     // actually at/beyond the cap (maxRoundNumber) got excluded from
@@ -2862,7 +2887,7 @@ function computeVerdict({ stage, rounds, convergence, cap, minRounds, currentHea
     }
   }
 
-  if (!latest && epochStart > 0) return { ...base, outcome: "continue", reason: "no_rounds_in_epoch", action: "dispatch", next_round: maxRoundNumber + 1 };
+  if (!latest && history.reopened) return { ...base, outcome: "continue", reason: "no_rounds_in_epoch", action: "dispatch", next_round: maxRoundNumber + 1 };
   if (!latest) return { ...base, outcome: "continue", reason: "no_rounds_yet", action: "dispatch", next_round: maxRoundNumber + 1 };
   if (!isCurrentHeadRound) return { ...base, outcome: "continue", reason: "invalidated", action: "dispatch", next_round: maxRoundNumber + 1 };
   return { ...base, outcome: "continue", reason: "below_threshold", action: "dispatch", next_round: maxRoundNumber + 1 };
@@ -4240,12 +4265,6 @@ async function main() {
   // the ceiling is reported beside it and is what the capped-final-round exit
   // applies at.
   const ceiling = authorizedCeiling(runDir.runRecord, args.stage, cap);
-  // The current epoch's boundary (harmon-devkit#1008), from the latest
-  // recorded epoch of this stage: rounds up to it belong to an earlier epoch,
-  // which a directive's redirect closed. Epoch 1 (or a record with no epochs)
-  // has no boundary.
-  const latestEpoch = [...(runDir.runRecord.stage_transitions ?? [])].reverse().find((t) => t?.stage === args.stage && t.epoch)?.epoch ?? null;
-  const epochStart = latestEpoch && latestEpoch.number > 1 ? Math.max(0, latestEpoch.invocations - (latestEpoch.round - 1)) : 0;
 
   // Cap integrity applies before BOTH output modes. --verification-only is a
   // pre-adjudication projection, not permission to create/adjudicate a round
@@ -4399,6 +4418,9 @@ async function main() {
   // not part of the trajectory being certified, so a claim referencing one
   // has no legitimate target to verify against, retained or not.
   const { retained: ancestryRetainedForVerification } = ancestryRetainedRounds(rounds, currentHead, ancestryOpts);
+  // The one current-epoch view every decision below reads; the trajectory,
+  // verified findings, corrections and counts stay cumulative.
+  const epochView = currentEpochView(runDir.runRecord, args.stage, rounds, ancestryRetainedForVerification);
   const corrections = applyVerification(ancestryRetainedForVerification, ledger, {
     repoRoot: args["repo-root"] || null,
   });
@@ -4455,7 +4477,7 @@ async function main() {
   // an exit; ordinary computation above still rejects a complete round that
   // lacks an adjudication document.
   if (args["verification-only"]) {
-    const incompleteRound = ancestryRetainedForVerification.find((r) => r.status !== "complete");
+    const incompleteRound = epochView.retained.find((r) => r.status !== "complete");
     // Adjudication authority belongs to the newest logical round itself,
     // never to any older retained round that happens to match current HEAD.
     // An older round can still equal HEAD while a newer, unadjudicated pass
@@ -4463,7 +4485,7 @@ async function main() {
     // authority to adjudicate the newer stale evidence. The newest round must
     // be complete, still unadjudicated, ancestry-retained, and an exact-head
     // review before this projection may return `action: adjudicate`.
-    const latestRound = rounds.length > 0 ? rounds[rounds.length - 1] : null;
+    const latestRound = epochView.rounds.length > 0 ? epochView.rounds[epochView.rounds.length - 1] : null;
     const adjudicationTarget =
       latestRound && latestRound.status === "complete" && !latestRound.hasAdjudication ? latestRound : null;
     const currentHeadRound = adjudicationTarget
@@ -4489,14 +4511,14 @@ async function main() {
         ? {
             ...computeVerdict({
               stage: args.stage,
-              rounds,
+              rounds: epochView.rounds,
               convergence: resolved.convergence,
               cap: ceiling,
               minRounds,
               currentHead,
               ancestryOpts,
               ledger,
-              epochStart,
+              history: epochView.history,
             }),
             corrections,
             diagnostics,
@@ -4557,6 +4579,7 @@ async function main() {
     const refusedVerification = refuseClosedDispatch(verification);
     if (refusedVerification !== null) return refusedVerification;
     if (closedBy) verification.ended_by_directive = closedBy.seq;
+    if (epochView.epoch) verification.epoch = epochView.epoch;
     if (args.json) console.log(JSON.stringify(verification, null, 2));
     else console.log(`${args.stage}: ${verification.outcome} (${verification.reason})`);
     return incompleteRound ? EXIT_CODES.capped : 0;
@@ -4568,7 +4591,7 @@ async function main() {
   } else {
     verdict = computeVerdict({
       stage: args.stage,
-      rounds,
+      rounds: epochView.rounds,
       convergence: resolved.convergence,
       // The capped-final-round exit applies at the highest authorized round.
       cap: ceiling,
@@ -4576,7 +4599,7 @@ async function main() {
       currentHead,
       ancestryOpts,
       ledger,
-      epochStart,
+      history: epochView.history,
     });
   }
 
@@ -4605,7 +4628,7 @@ async function main() {
   // Additive: the directive that ended this stage, for a retrospective read.
   if (closedBy) verdict.ended_by_directive = closedBy.seq;
   // Additive: the epoch whose evidence decided this verdict (harmon-devkit#1008).
-  if (epochStart > 0) verdict.epoch = { number: latestEpoch.number, first_round: epochStart + 1 };
+  if (epochView.epoch) verdict.epoch = epochView.epoch;
   verdict.corrections = corrections;
   verdict.diagnostics = diagnostics;
   // applyVerification() already computed these per finding; corrections[]
@@ -4633,7 +4656,7 @@ async function main() {
   // harvester only ever invokes this script with --verification-only.
   // Integration cycle 2, confirmed.
   if (verdict.outcome === "capped" && (verdict.reason === "finder_unavailable" || verdict.reason === "breadth_exhausted")) {
-    const incompleteRound = ancestryRetainedForVerification.find((round) => round.status !== "complete");
+    const incompleteRound = epochView.retained.find((round) => round.status !== "complete");
     verdict.partial_findings = incompleteRound ? incompleteRound.findings.map((finding) => finding.id) : [];
   }
   if (retentionChanged) verdict.retained_rounds = retainedRoundNumbers;

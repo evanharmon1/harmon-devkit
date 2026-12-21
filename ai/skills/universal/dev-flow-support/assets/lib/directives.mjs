@@ -27,6 +27,13 @@
 //   - A destination is binding until reached: while `to_stage` is pending,
 //     the run may enter only the destination itself or a not-ended stage
 //     that lies before it on the lifecycle (the fix path to it).
+//   - Only an order the run can carry out is persisted: the destination must
+//     be reachable from the open stage over the actual lifecycle edges
+//     (dev-flow-exit.mjs isAllowedStageEdge, with the implement ->
+//     integration first-entry restriction), entering only stages the rule
+//     above admits. verify -> implement, for one, has no such route — no
+//     review or security is manufactured to make one — so it is refused
+//     before persistence with the destinations that are reachable.
 //   - cancel-workflow is final: nothing is entered after it, and the run may
 //     end only as abandoned.
 //   - Latest wins between conflicting directives, but ending is sticky: a
@@ -39,7 +46,10 @@
 //     (lib/cap-authorizations.mjs stays the only cap authority); the epoch
 //     only records where a human-authorized reopen began.
 //
-// Pure functions over plain values; no I/O.
+// Pure functions over plain values; no I/O. The lifecycle edges are
+// imported, never restated.
+
+import { isAllowedStageEdge } from '../dev-flow-exit.mjs'
 
 export const DIRECTIVE_KINDS = Object.freeze(['stop-stage', 'skip-stage', 'move-to-stage', 'extend-cap', 'cancel-workflow'])
 export const ENDABLE_STAGES = Object.freeze(['challenge', 'review'])
@@ -89,7 +99,7 @@ export function directiveShapeErrors(directive, location = 'directive') {
   if (kind === 'skip-stage' && (endedList.length === 0 || endedList.includes(from))) {
     errors.push(`${location}.ended_stages: skip-stage ends one or more stages other than the open stage (use stop-stage for the open stage)`)
   }
-  if (kind === 'move-to-stage' && to === from) errors.push(`${location}.to_stage: move-to-stage names a stage other than the open stage`)
+  if (to !== null && to === from) errors.push(`${location}.to_stage: names the open stage ${from} as its destination — a destination is a stage to move to`)
   if (['extend-cap', 'cancel-workflow'].includes(kind) && endedList.length > 0) errors.push(`${location}.ended_stages: must be empty for ${kind}`)
   if (kind === 'extend-cap') {
     if (cap === null || typeof cap !== 'object' || !['challenge', 'review', 'integration'].includes(cap.stage) ||
@@ -116,6 +126,46 @@ export function directiveShapeErrors(directive, location = 'directive') {
     }
   }
   return errors
+}
+
+// The pending-destination entry rule: the destination itself, or a not-ended
+// stage before it on the lifecycle.
+function admitsToward(target, ended, stage) {
+  return stage === target || (ORDER[stage] < ORDER[target] && !ended.has(stage))
+}
+
+// routeExists — whether `target` can be reached from `from` over the actual
+// lifecycle edges, entering only stages admitsToward allows and honoring the
+// implement -> integration first-entry restriction. A plain reachability
+// check over the existing predicates, not a new routing policy.
+function routeExists(from, target, ended, visitedIntegration) {
+  const seen = new Set()
+  const queue = [[from, visitedIntegration]]
+  while (queue.length > 0) {
+    const [stage, visited] = queue.shift()
+    for (const next of RUN_STAGES) {
+      if (!isAllowedStageEdge(stage, next) || !admitsToward(target, ended, next)) continue
+      if (stage === 'implement' && next === 'integration' && !visited) continue
+      if (next === target) return true
+      const key = `${next}:${visited}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      queue.push([next, visited])
+    }
+  }
+  return false
+}
+
+// destinationRefusal — why the run in `state` cannot carry out an order to
+// `target` (after the directive's own ending/reopening is applied), with the
+// destinations it can reach; null when a legal route exists.
+function destinationRefusal(state, from, target) {
+  const visited = state.entered.has('integration')
+  if (routeExists(from, target, state.ended, visited)) return null
+  const reachable = DESTINATION_STAGES.filter((stage) => stage !== from && !state.ended.has(stage) && routeExists(from, stage, state.ended, visited))
+  return `no legal route from ${from} to ${target}: ${from} can enter only ${RUN_STAGES.filter((next) => isAllowedStageEdge(from, next)).join(', ')}, ` +
+    `and the run may not detour through a stage past ${target} to reach it. Record this directive from a stage that can reach ${target}, ` +
+    `or name a destination reachable from ${from}: ${reachable.join(', ') || 'none'}`
 }
 
 function initialState() {
@@ -229,6 +279,10 @@ export function replayDirectives(run, { invocationsAt = (index) => recordedInvoc
         errors.push(`${location}.at: follows stage_transitions[${index + 1}].entered_at — a directive is persisted before the transition it authorizes`)
       }
       apply(state, directive)
+      if (state.pending === directive) {
+        const refusal = destinationRefusal(state, transition.stage, directive.to_stage)
+        if (refusal) errors.push(`${location}.to_stage: ${refusal}`)
+      }
       next += 1
     }
   }
@@ -271,6 +325,15 @@ export function directiveSummary(run) {
     epochs: Object.fromEntries(Object.entries(state.epochs).map(([stage, { number }]) => [stage, number])),
     carried_findings: carriedFindings(run).map(({ finding_id, adjudicated_priority, directive }) => ({ finding_id, adjudicated_priority, directive: directive.seq })),
   }
+}
+
+// The refusal for recording `directive` (content without seq/digest) on `run`
+// as its next entry, or null: its destination must be reachable.
+export function directiveRouteRefusal(run, directive) {
+  if (directive.to_stage === null || directive.to_stage === undefined) return null
+  const state = directiveState(run)
+  apply(state, directive)
+  return destinationRefusal(state, directive.from_stage, directive.to_stage)
 }
 
 // The refusal for appending a transition into `stage`, or null.

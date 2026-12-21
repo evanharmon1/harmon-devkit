@@ -154,6 +154,7 @@ import {
   DIRECTIVE_CONTENT_FIELDS,
   DIRECTIVE_KINDS,
   directiveLabel,
+  directiveRouteRefusal,
   directiveShapeErrors,
   directiveState,
   directiveSummary,
@@ -1590,6 +1591,10 @@ const MUTATORS = {
     }
     const shape = directiveShapeErrors(content, 'directive').filter((error) => !error.includes('carried_findings'))
     if (shape.length > 0) throw new UsageError(shape.join('; '))
+    // An order the lifecycle cannot carry out is refused before anything is
+    // persisted, naming the destinations that are reachable (harmon-devkit#1008).
+    const unroutable = replayed(() => directiveRouteRefusal(record, content))
+    if (unroutable) throw new Refusal(`${content.kind} ${unroutable}`)
     content.carried_findings = carriedFor(record, runDir, ended, listFlag(args, 'carry') ?? [])
     const carryErrors = directiveShapeErrors(content, 'directive')
     if (carryErrors.length > 0) throw new Refusal(carryErrors.join('; '))

@@ -120,6 +120,15 @@ run-record.mjs directive --slate ID --session ID --run-id ID \
   remains for records that predate directives.
 - `--head` must be the live branch head: an instruction given against
   another head is refused and re-confirmed with the operator.
+- The destination must be reachable from the open stage over the actual
+  lifecycle edges. The run may enter only the destination or not-ended
+  stages before it, and implement → integration needs a prior integration
+  visit. An order with no such route, or naming the open stage itself, is
+  refused before persistence and names the reachable destinations.
+  Example: verify → implement has no edge, and no extra review or security
+  is manufactured to make one. Record it from a stage that can enter
+  implement. Fix paths such as challenge → implement → verify → review stay
+  legal.
 - The writer computes the carried findings itself: every open P0/P1 of the
   latest adjudicated round of each stage the directive ends, plus any
   `--carry`, each at the priority its round adjudicated. It refuses while a
@@ -164,9 +173,11 @@ run has already entered opens a new epoch. A default-flow re-entry (the
 implement → verify fix loop) continues the current one. Rounds keep their
 run-wide numbers and cap semantics; the epoch shows where a human-authorized
 reopen began and how many invocations the stage has had in total. A reopened
-stage advances only on fresh evidence. The exit engine decides on, and
-confirms with, rounds of the current epoch alone, while the cap, the
-`min_rounds` floor (`rounds_counted`) and `next_round` stay cumulative. A
+stage advances only on fresh evidence. The exit engine builds one
+current-epoch view (`currentEpochView`), and every decision path reads it:
+the normal verdict, `--verification-only`, the incomplete-round stop, the
+adjudication target and the confirming round. The cap, the `min_rounds`
+floor (`rounds_counted`), `next_round` and the trajectory stay cumulative. A
 reopen with no fresh round continues (`no_rounds_in_epoch`), or escalates as
 `epoch_unreviewed` at the cap. In epoch 1 the round is always
 `invocations + 1`, including the first stamped entry after a legacy,

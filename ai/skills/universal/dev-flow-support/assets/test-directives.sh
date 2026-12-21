@@ -349,6 +349,63 @@ node "$validator" run "$f_run" --receipts "$f_run" --adjudication "$state/runs/r
     fail "the reconciled record does not validate"
 pass "a stop-stage withdraws an unfulfilled upward override of the stage it ends in the same write, so the run is not deadlocked"
 
+# -- an order the lifecycle cannot carry out is refused before persistence ---
+# verify -> implement is no lifecycle edge, and fix-first never manufactures a
+# route through another review or security, so "go back and fix" given at
+# verify is refused with the reachable destinations and run.json unchanged.
+# The legal fix path challenge -> implement -> verify -> review is covered by
+# the restart and conflicting-directive cases above.
+rr transition --run-id run-f --stage implement --exit "review findings to fix" --at 2026-01-01T00:08:00Z >/dev/null
+rr transition --run-id run-f --stage verify --exit green --at 2026-01-01T00:09:00Z >/dev/null
+cp "$f_run" "$tmp/f-before.json"
+expect_refused "verify to implement" "move-to-stage no legal route from verify to implement" \
+    rr directive --run-id run-f --kind move-to-stage --to-stage implement --actor maintainer --source 'operator session dec21' \
+    --instruction 'Go back and fix the flaky test first.' --head "$(head_of run-f)" --at 2026-01-01T00:10:00Z
+out="$(rr directive --run-id run-f --kind move-to-stage --to-stage implement --actor maintainer --source s --instruction i \
+    --head "$(head_of run-f)" --at 2026-01-01T00:10:00Z 2>&1)" || true
+grep -qF "name a destination reachable from verify: review, security, integration" <<<"$out" ||
+    fail "the refusal does not name the reachable destinations: $out"
+expect_usage() {
+    local label="$1" pattern="$2" output rc=0
+    shift 2
+    output="$("$@" 2>&1)" || rc=$?
+    [ "$rc" -eq 2 ] || fail "$label: expected usage refusal (exit 2), got $rc: $output"
+    grep -qF -- "$pattern" <<<"$output" || fail "$label: refusal did not mention '$pattern': $output"
+}
+expect_usage "destination is the open stage" "names the open stage verify as its destination" \
+    rr directive --run-id run-f --kind skip-stage --end review --to-stage verify --actor maintainer --source s \
+    --instruction 'skip review' --head "$(head_of run-f)" --at 2026-01-01T00:10:00Z
+cmp -s "$f_run" "$tmp/f-before.json" || fail "a refused order changed run.json"
+[ "$(dstate run-f | jq -c '[.directives, .pending_destination]')" = '[1,null]' ] || fail "a refused order is in force"
+# The same impossible order written by hand, correctly chained, is rejected too.
+WRITER="$writer" node --input-type=module - "$tmp/f-before.json" "$tmp/f-forged.json" "$(head_of run-f)" <<'NODE'
+import { readFileSync, writeFileSync } from 'node:fs'
+const { chainDigest } = await import(process.env.WRITER)
+const { DIRECTIVE_CONTENT_FIELDS } = await import(new URL('lib/directives.mjs', `file://${process.env.WRITER}`).href)
+const [source, target, head] = process.argv.slice(2)
+const run = JSON.parse(readFileSync(source, 'utf8'))
+const content = { kind: 'move-to-stage', actor: 'maintainer', instruction: 'Go back and fix.', source: 'operator session',
+  at: '2026-01-01T00:10:00Z', head, transition_index: run.stage_transitions.length - 1, from_stage: 'verify',
+  to_stage: 'implement', ended_stages: [], cap: null, carried_findings: [] }
+const prev = run.directives.at(-1).digest
+run.directives.push({ seq: run.directives.length, ...content, prev_digest: prev,
+  digest: chainDigest(Object.fromEntries(DIRECTIVE_CONTENT_FIELDS.map((field) => [field, content[field]])), prev) })
+writeFileSync(target, JSON.stringify(run))
+NODE
+forged="$(node "$validator" run "$tmp/f-forged.json" 2>&1)" && fail "the validator accepted a hand-written impossible order"
+grep -qF "to_stage: no legal route from verify to implement" <<<"$forged" || fail "wrong rejection for the forged order: $forged"
+# The legal subsequent instruction: once the run is in a stage that can
+# enter implement, the same order is recorded and carried out.
+rr transition --run-id run-f --stage review --exit green --at 2026-01-01T00:11:00Z >/dev/null
+rr directive --run-id run-f --kind move-to-stage --to-stage implement --actor maintainer --source 'operator session dec21' \
+    --instruction 'Go back and fix the flaky test first.' --head "$(head_of run-f)" --at 2026-01-01T00:12:00Z >/dev/null
+rr transition --run-id run-f --stage implement --exit "directive #1 destination" --at 2026-01-01T00:13:00Z >/dev/null
+[ "$(dstate run-f | jq -c '[.open_stage, .directives, .pending_destination]')" = '["implement",2,null]' ] ||
+    fail "the legal subsequent order was not carried out"
+node "$validator" run "$f_run" --receipts "$f_run" --adjudication "$state/runs/run-f/adjudications/challenge-r1.json" >/dev/null ||
+    fail "the record does not validate after the legal order"
+pass "an impossible order (verify to implement, or the open stage) is refused before persistence; the same order from review is recorded and carried out"
+
 # -- the exit engine and skip-stage -------------------------------------------
 for step in "claim:kicked:00:01" "implement:claimed:00:02" "verify:implemented:00:03"; do
     IFS=: read -r stage exit mm ss <<<"$step"
@@ -506,5 +563,68 @@ assert.match(epochErrors(skewed)[0], /epoch 1 starts at invocation 0/)
 NODE
 node "$validator" run "$legacy" >/dev/null || fail "a legacy record's first stamped epoch is rejected"
 pass "after a legacy (epochless) fix round the writer stamps epoch 1 round 2 and the validator accepts exactly that"
+
+# -- a reopened epoch after finder exhaustion: one current-epoch view ---------
+# Review epoch 1 ended on an exhausted slot (round 2). A directive redirected
+# the run back into review, opening epoch 2 with no fresh round. Every decision
+# path — the normal verdict and --verification-only alike — must judge the
+# current epoch, never the earlier epoch's stale incomplete round, while the
+# cap, rounds_counted and next_round stay cumulative.
+exhausted="$source_root/ai/schemas/fixtures/exit/capped-breadth-exhausted"
+reopened="$tmp/reopened-exhausted"
+mkdir -p "$reopened"
+cp -R "$exhausted/run" "$reopened/run"
+WRITER="$writer" node --input-type=module - "$reopened/run/run.json" <<'NODE'
+import { readFileSync, writeFileSync } from 'node:fs'
+const { chainDigest } = await import(process.env.WRITER)
+const { DIRECTIVE_CONTENT_FIELDS } = await import(new URL('lib/directives.mjs', `file://${process.env.WRITER}`).href)
+const file = process.argv[2]
+const run = JSON.parse(readFileSync(file, 'utf8'))
+const at = (m) => `2026-09-19T12:${String(m).padStart(2, '0')}:00Z`
+run.stage_transitions = [
+  { stage: 'kickoff', entered_at: at(0), exit: 'claimed' },
+  { stage: 'claim', entered_at: at(1), exit: 'implementing' },
+  { stage: 'implement', entered_at: at(2), exit: 'verified' },
+  { stage: 'verify', entered_at: at(3), exit: 'green' },
+  { stage: 'challenge', entered_at: at(4), epoch: { number: 1, round: 1, invocations: 0 }, exit: 'converged' },
+  { stage: 'review', entered_at: at(5), epoch: { number: 1, round: 1, invocations: 0 }, exit: 'capped: breadth_exhausted' },
+  { stage: 'security', entered_at: at(20), exit: 'redirected to review by directive #0' },
+  { stage: 'implement', entered_at: at(22), exit: 'fixed' },
+  { stage: 'verify', entered_at: at(23), exit: 'green' },
+  { stage: 'review', entered_at: at(24), epoch: { number: 2, round: 1, invocations: 2 } },
+]
+const content = {
+  kind: 'move-to-stage', actor: 'maintainer', instruction: 'Retry review now that the finder is back.', source: 'operator session',
+  at: at(21), head: '02'.repeat(20), transition_index: 6, from_stage: 'security', to_stage: 'review',
+  ended_stages: [], cap: null, carried_findings: [],
+}
+run.directives = [{ seq: 0, ...content, prev_digest: 'genesis',
+  digest: chainDigest(Object.fromEntries(DIRECTIVE_CONTENT_FIELDS.map((field) => [field, content[field]])), 'genesis') }]
+run.receipts = [{ kind: 'transition', stage: 'challenge' }, { kind: 'transition', stage: 'review' }, { kind: 'pass', file: 'review-r1-codex-cli' },
+  ...['security', 'implement', 'verify', 'review'].map((stage) => ({ kind: 'transition', stage }))]
+writeFileSync(file, JSON.stringify(run, null, 2))
+NODE
+reopened_verdict() {
+    rc=0
+    out="$(node "$engine" --run "$reopened/run" --stage review --policy "$exhausted/policy.toml" --heads "$exhausted/heads.json" \
+        --current-head "$(printf '02%.0s' {1..20})" --json "$@" 2>/dev/null)" || rc=$?
+}
+for mode in normal verification-only; do
+    flag=()
+    [ "$mode" = normal ] || flag=(--verification-only)
+    reopened_verdict "${flag[@]}"
+    [ "$(jq -c '[.outcome, .reason, .action, .rounds_counted]' <<<"$out")" = '["capped","epoch_unreviewed","escalate",1]' ] ||
+        fail "$mode: a reopened epoch at the cap judged the earlier epoch's evidence (exit $rc): $out"
+done
+jq '.cap_authorizations = [{stage: "review", round: 3, actor: "maintainer", instruction: "authorize review round 3", at: "2026-09-19T12:21:00Z"}]' \
+    "$reopened/run/run.json" >"$tmp/reopened.json" && mv "$tmp/reopened.json" "$reopened/run/run.json"
+for mode in normal verification-only; do
+    flag=()
+    [ "$mode" = normal ] || flag=(--verification-only)
+    reopened_verdict "${flag[@]}"
+    [ "$rc" = 0 ] && [ "$(jq -c '[.outcome, .reason, .action, .next_round, .rounds_counted]' <<<"$out")" = '["continue","no_rounds_in_epoch","dispatch",3,1]' ] ||
+        fail "$mode: an authorized reopened epoch did not dispatch its fresh round 3 (exit $rc): $out"
+done
+pass "after finder exhaustion a reopened epoch is judged on its own evidence in both the normal and the verification-only verdict"
 
 echo "test-directives: all checks passed"
