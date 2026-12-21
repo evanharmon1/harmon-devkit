@@ -1071,6 +1071,103 @@ function isAutomaticCapture(entry, record) {
   return isAuthorityCapture(entry) || isAdmissionCapture(entry, record)
 }
 
+// Adjudication overrides per finding: the harvester exposes each
+// round's per-finding adjudication entries as `rounds[].adjudications`. An
+// override here is an ADJUDICATION — the orchestrator changing a reviewer's
+// priority — never a policy disclosure (cap, waiver, tier, strategy), which the
+// PR-body section reports separately. Three outcomes per round are kept apart
+// because the retro reader needs them apart: entries exist (render each one);
+// the round recorded no findings (nothing could be overridden — a measured
+// "no override"); or findings exist without entries (unavailable — never
+// counted as zero). Historical entries may lack fields; each missing one is
+// named rather than guessed. An entry with no priority to compare and no
+// recorded override covers its finding but cannot show whether the adjudicator
+// changed the priority (the harvester maps a missing reviewer_priority and
+// override to null), so that comparison is unknown, never "no override". A
+// recorded override still counts without a reviewer priority.
+const PRIORITY_RANK = { P0: 0, P1: 1, P2: 2, P3: 3 }
+
+function priorityChange(reviewer, adjudicated) {
+  if (reviewer === null || adjudicated === null) return 'unknown'
+  if (!Object.hasOwn(PRIORITY_RANK, reviewer) || !Object.hasOwn(PRIORITY_RANK, adjudicated)) {
+    return reviewer === adjudicated ? 'unchanged' : 'unranked'
+  }
+  const delta = PRIORITY_RANK[adjudicated] - PRIORITY_RANK[reviewer]
+  return delta === 0 ? 'unchanged' : delta < 0 ? 'raised' : 'lowered'
+}
+
+function isAdjudicationOverride(entry) {
+  return entry.override !== null || ['raised', 'lowered', 'unranked'].includes(entry.change)
+}
+
+function isUnknownComparison(entry) {
+  return entry.override === null && entry.change === 'unknown'
+}
+
+function adjudicationEntry(raw, seen) {
+  const text = (value) => (typeof value === 'string' ? value : null)
+  const findingId = text(raw?.finding_id)
+  const reviewer = text(raw?.reviewer_priority)
+  const adjudicated = text(raw?.adjudicated_priority)
+  const override = raw?.override === undefined || raw?.override === null
+    ? null
+    : { reason: text(raw.override?.reason) }
+  const occurrences = findingId === null ? 1 : (seen.get(findingId) ?? 0) + 1
+  if (findingId !== null) seen.set(findingId, occurrences)
+  return {
+    finding_id: findingId,
+    reviewer_priority: reviewer,
+    adjudicated_priority: adjudicated,
+    change: priorityChange(reviewer, adjudicated),
+    disposition: text(raw?.disposition),
+    override,
+    repeat: occurrences > 1
+  }
+}
+
+function roundAdjudications(round, provenanceUnavailable, seen) {
+  const findings = Number.isInteger(round.finding_count) ? round.finding_count : 0
+  const recorded = (round.adjudication_count ?? (round.has_adjudication ? 1 : 0)) > 0
+  const entries = (Array.isArray(round.adjudications) ? round.adjudications : []).map((raw) => adjudicationEntry(raw, seen))
+  const base = { round: round.round, findings, recorded }
+  if (entries.length > 0) {
+    const covered = new Set(entries.map((entry) => entry.finding_id).filter((id) => id !== null)).size
+    return {
+      ...base,
+      status: 'entries',
+      overrides: entries.filter(isAdjudicationOverride).length,
+      unknown_comparisons: entries.filter(isUnknownComparison).length,
+      unadjudicated_findings: Math.max(0, findings - covered),
+      entries
+    }
+  }
+  if (findings === 0 && !provenanceUnavailable) {
+    return { ...base, status: 'no-findings', overrides: 0, unknown_comparisons: 0, unadjudicated_findings: 0, entries: [] }
+  }
+  return {
+    ...base,
+    status: 'unavailable',
+    reason: findings === 0 ? 'provenance-unavailable' : recorded ? 'no-entries' : 'no-record',
+    overrides: null,
+    unknown_comparisons: 0,
+    unadjudicated_findings: findings,
+    entries: []
+  }
+}
+
+function stageAdjudications(own, provenanceUnavailableRounds) {
+  const seen = new Map()
+  const rounds = own.map((round) => roundAdjudications(round, provenanceUnavailableRounds.includes(round.round), seen))
+  return {
+    overrides: rounds.reduce((total, round) => total + (round.overrides ?? 0), 0),
+    unavailable_rounds: rounds
+      .filter((round) => round.status === 'unavailable' || round.unadjudicated_findings > 0)
+      .map((round) => round.round),
+    unknown_comparison_rounds: rounds.filter((round) => round.unknown_comparisons > 0).map((round) => round.round),
+    rounds
+  }
+}
+
 function measure(trajectory, policy) {
   const transitions = Array.isArray(trajectory.stage_transitions) ? trajectory.stage_transitions : []
   const rounds = Array.isArray(trajectory.rounds) ? trajectory.rounds : []
@@ -1139,9 +1236,19 @@ function measure(trajectory, policy) {
           ? trajectory.remediation_pushes.length
           : transitions.filter((entry) => entry.stage === 'integration' && entry.remediation).length,
         remediation_cap: policy.present ? policy.rounds.remediation : null,
+        // An integrator finding carries no reviewer-asserted priority
+        // (adjudication.schema.json), and local evidence never authenticates
+        // an integration adjudication round, so no override is projected.
+        adjudication_overrides: {
+          measurement: 'not-measured',
+          reason: 'integration findings carry no reviewer-asserted priority to override, and local evidence does not authenticate integration adjudication rounds'
+        },
         interventions: stageInterventions
       }
     }
+    const stageProvenanceUnavailable = provenanceUnavailableRounds
+      .filter((entry) => entry && entry.stage === stage)
+      .map((entry) => entry.round)
     return {
       stage,
       entries,
@@ -1166,9 +1273,8 @@ function measure(trajectory, policy) {
         .map((round) => round.round),
       slot_failures: slotFailures.filter((failure) => failure && failure.stage === stage),
       slot_failures_unavailable: slotFailuresUnavailable,
-      provenance_unavailable_rounds: provenanceUnavailableRounds
-        .filter((entry) => entry && entry.stage === stage)
-        .map((entry) => entry.round),
+      provenance_unavailable_rounds: stageProvenanceUnavailable,
+      adjudication_overrides: stageAdjudications(own, stageProvenanceUnavailable),
       future_adjudication_files: futureAdjudicationFiles.filter((file) =>
         typeof file === 'string' && file.startsWith(`${stage}-r`)
       ),
@@ -1240,15 +1346,32 @@ function measure(trajectory, policy) {
   }
 }
 
-// Measurements the retro is asked for that today's evidence surface cannot
-// supply. Named here, with the issue that would close each, rather than
-// silently omitted — an absent section reads as "nothing to report".
-function unavailableMeasurements() {
-  return [{
-    measurement: 'adjudicated-priority overrides per finding',
-    reason: 'the retro does not yet render the adjudication priorities and override reasons exposed by the trajectory',
-    issue: 'harmon-devkit#1382'
-  }]
+// Measurements the retro is asked for that this run's evidence cannot supply.
+// Named here rather than silently omitted — an absent section reads as
+// "nothing to report". A gap measured from the run's own rounds names no
+// issue (`issue: null`); a standing tooling gap would name the open issue
+// that closes it.
+function unavailableMeasurements(measurements) {
+  const gaps = []
+  for (const stage of measurements.stages) {
+    const rounds = stage.adjudication_overrides?.unavailable_rounds
+    if (!Array.isArray(rounds) || rounds.length === 0) continue
+    gaps.push({
+      measurement: `adjudicated-priority overrides, stage \`${stage.stage}\` round(s) ${rounds.join(', ')}`,
+      reason: 'some or all of these rounds\' findings have no per-finding adjudication entry (no adjudication record, a legacy record without entries, or an older harvester), so they are counted neither as overridden nor as not overridden',
+      issue: null
+    })
+  }
+  for (const stage of measurements.stages) {
+    const rounds = stage.adjudication_overrides?.unknown_comparison_rounds
+    if (!Array.isArray(rounds) || rounds.length === 0) continue
+    gaps.push({
+      measurement: `adjudicated-priority comparison, stage \`${stage.stage}\` round(s) ${rounds.join(', ')}`,
+      reason: 'these rounds have adjudication entries with no priority to compare and no recorded override, so whether the adjudicator changed the priority is unknown; they are counted neither as overridden nor as not overridden',
+      issue: null
+    })
+  }
+  return gaps
 }
 
 // ---------------------------------------------------------------------------
@@ -1266,6 +1389,59 @@ function safe(value) {
 
 function cell(value) {
   return safe(value).replace(/\|/g, '\\|')
+}
+
+// Free text (an override reason) rendered inline in a list item: escape every
+// character that could open emphasis, code, a link, raw HTML or a table cell.
+function inline(value) {
+  return safe(value).replace(/[\\`*_[\]<>|~]/g, '\\$&')
+}
+
+const plural = (count, one, many) => `${count} ${count === 1 ? one : many}`
+
+function adjudicationRoundLine(round) {
+  if (round.status === 'no-findings') {
+    return `Round ${round.round}: no override — ${round.recorded ? 'the round is adjudicated and recorded no findings' : 'the round recorded no findings'}`
+  }
+  if (round.status === 'unavailable') {
+    const why = round.reason === 'no-entries'
+      ? `the adjudication record exposes no per-finding entries for its ${round.findings} finding(s) (a legacy record or an older harvester)`
+      : round.reason === 'no-record'
+        ? `no adjudication record for its ${round.findings} finding(s)`
+        : 'verified provenance is unavailable and no per-finding entry was exposed'
+    return `Round ${round.round}: unavailable — ${why}; not counted as no override`
+  }
+  const overrides = round.overrides > 0
+    ? plural(round.overrides, 'override', 'overrides')
+    : round.unknown_comparisons > 0 ? 'no known override' : 'no override'
+  const ids = new Map()
+  for (const entry of round.entries) {
+    if (entry.finding_id !== null) ids.set(entry.finding_id, (ids.get(entry.finding_id) ?? 0) + 1)
+  }
+  const repeated = [...ids.values()].filter((count) => count > 1).length
+  return `Round ${round.round}: ${overrides} in ${plural(round.entries.length, 'adjudication entry', 'adjudication entries')}` +
+    (repeated > 0 ? ` (repeat entries for ${plural(repeated, 'finding id', 'finding ids')})` : '') +
+    (round.unknown_comparisons > 0
+      ? `; override unknown for ${plural(round.unknown_comparisons, 'entry', 'entries')} with no priority comparison`
+      : '') +
+    (round.unadjudicated_findings > 0
+      ? `; unavailable for ${round.unadjudicated_findings} of ${round.findings} finding(s) with no adjudication entry`
+      : '')
+}
+
+function adjudicationEntryLine(entry, occurrence) {
+  const id = entry.finding_id === null ? 'finding id not recorded' : inline(entry.finding_id)
+  const repeat = occurrence > 1 ? ` (repeat entry ${occurrence} for this finding id)` : ''
+  const reviewer = entry.reviewer_priority === null ? 'reviewer priority not recorded' : `reviewer ${inline(entry.reviewer_priority)}`
+  const adjudicated = entry.adjudicated_priority === null ? 'adjudicated priority not recorded' : `adjudicated ${inline(entry.adjudicated_priority)}`
+  const change = ['raised', 'lowered', 'unchanged', 'unranked'].includes(entry.change) ? ` (${entry.change})` : ''
+  const disposition = entry.disposition === null ? 'disposition not recorded' : `disposition ${inline(entry.disposition)}`
+  const override = entry.override !== null
+    ? entry.override.reason === null ? 'override recorded without a reason' : `override reason: ${inline(entry.override.reason)}`
+    : isAdjudicationOverride(entry)
+      ? 'override reason not recorded'
+      : isUnknownComparison(entry) ? 'override unknown (no priority comparison)' : 'no override'
+  return `${id}${repeat} — ${reviewer} → ${adjudicated}${change}; ${disposition}; ${override}`
 }
 
 function renderMarkdown(report) {
@@ -1444,9 +1620,21 @@ function renderMarkdown(report) {
           '- Findings by class and provenance: not derivable per stage — unavailable from this harvester, which aggregates them across every stage that found something. See the run-wide table below.'
         )
       }
-      l.push(
-        '- Adjudication overrides: not derivable — the retro does not yet render the trajectory\'s adjudication priorities and override reasons (harmon-devkit#1382).'
-      )
+    }
+    const adjudications = stage.adjudication_overrides
+    if (adjudications?.measurement === 'not-measured') {
+      l.push(`- Adjudication overrides: not measured — ${safe(adjudications.reason)}.`)
+    } else if (adjudications?.rounds?.length > 0) {
+      l.push('- Adjudication overrides by round (an adjudicator changing a reviewer\'s priority; policy disclosures are listed separately):')
+      const occurrences = new Map()
+      for (const round of adjudications.rounds) {
+        l.push(`  - ${adjudicationRoundLine(round)}`)
+        for (const entry of round.entries) {
+          const occurrence = entry.finding_id === null ? 1 : (occurrences.get(entry.finding_id) ?? 0) + 1
+          if (entry.finding_id !== null) occurrences.set(entry.finding_id, occurrence)
+          l.push(`    - ${adjudicationEntryLine(entry, occurrence)}`)
+        }
+      }
     }
     l.push('')
   }
@@ -1480,8 +1668,8 @@ function renderMarkdown(report) {
   // Titled for what it actually covers. "Overrides" alone implied it also
   // covered reviewer-to-orchestrator PRIORITY overrides, so an empty section
   // read as "the orchestrator overrode nothing" when nothing had looked
-  // (review round 1, confirmed P1). The gap is stated here, where a reader
-  // looking for overrides will be, not only in the gap list at the end.
+  // (review round 1, confirmed P1). Where adjudication overrides are rendered
+  // instead is stated here, where a reader looking for overrides will be.
   l.push('### Policy overrides the PR discloses (unverified)')
   l.push('')
   const disclosures = report.policy.present ? report.policy.disclosures : []
@@ -1498,7 +1686,7 @@ function renderMarkdown(report) {
   }
   l.push('')
   l.push(
-    '**Adjudication overrides are not covered here.** A finding whose adjudicated priority differs from the reviewer\'s is recorded in that round\'s adjudication document, and its priorities and override reason are exposed by the trajectory but not yet rendered here (harmon-devkit#1382). An empty section above therefore means "no policy disclosure was published", never "the orchestrator overrode nothing".'
+    '**Adjudication overrides are not covered here.** A finding whose adjudicated priority differs from the reviewer\'s is an adjudication, not a policy disclosure: those are listed per stage and round in the stage sections above, from the trajectory\'s adjudication entries, and a round whose entries are unavailable is named there rather than counted. An empty section above therefore means "no policy disclosure was published", never "the orchestrator overrode nothing".'
   )
   l.push('')
 
@@ -1585,8 +1773,9 @@ function renderMarkdown(report) {
 
   l.push('### Not measurable from this run\'s evidence')
   l.push('')
+  if (report.unavailable.length === 0) l.push('None beyond the gaps each section above states for itself.')
   for (const gap of report.unavailable) {
-    l.push(`- **${safe(gap.measurement)}** — ${safe(gap.reason)} (${safe(gap.issue)}).`)
+    l.push(`- **${safe(gap.measurement)}** — ${safe(gap.reason)}${gap.issue ? ` (${safe(gap.issue)})` : ''}.`)
   }
   return l.join('\n')
 }
@@ -2087,7 +2276,7 @@ function run(argv) {
     trajectory: harvested.trajectory,
     policy,
     measurements,
-    unavailable: unavailableMeasurements()
+    unavailable: unavailableMeasurements(measurements)
   }
   console.log(args.json ? JSON.stringify(report, null, 2) : renderMarkdown(report))
   return 0

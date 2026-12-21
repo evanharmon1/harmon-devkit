@@ -155,6 +155,7 @@ import { isRunStage, isAllowedStageEdge } from './dev-flow-exit.mjs'
 import { pathMatches } from './lib/fence-match.mjs'
 import { planGraph, issueKey, itemRepository, repository } from './run-record.mjs'
 import { validateCapAuthorizations } from './lib/cap-authorizations.mjs'
+import { DIRECTIVE_CONTENT_FIELDS, carriedFindings, directiveLabel, epochErrors, replayDirectives } from './lib/directives.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
 import process from 'node:process'
@@ -2578,6 +2579,7 @@ const CHAIN_CONTENT_FIELDS = {
   pr_bindings: ['number', 'url', 'bound_at'],
   outcome_transitions: ['outcome', 'at'],
   takeover_history: ['kind', 'slate', 'session', 'actor', 'reason', 'pr', 'terminal_digest', 'at', 'head', 'gate_fingerprint'],
+  directives: [...DIRECTIVE_CONTENT_FIELDS],
 }
 
 function canonicalJsonForDigest(value) {
@@ -3774,6 +3776,78 @@ function checkCapAuthorizationKeys(document, errors) {
   }
 }
 
+// checkDirectives — the semantic half of run.directives[] (harmon-devkit#1008),
+// always run: kind-dependent fields, the replay of every stage_transitions
+// entry against the directives in force when it was entered (an ended stage
+// is never re-entered without a newer directive naming it, a pending
+// destination is never bypassed, nothing follows cancel-workflow), the epoch
+// projection, and the two cross-field projections a directive owns: an
+// extend-cap directive's cap_authorizations[] entry, and a cancelled run's
+// only terminal outcome. lib/directives.mjs is the shared replay, so the
+// writer refuses exactly what this check rejects.
+function checkDirectives(document, errors) {
+  const { errors: replayErrors, state } = replayDirectives(document)
+  for (const error of replayErrors) errors.push(`$run.${error}`)
+  if (replayErrors.length > 0) return
+  // A destination binds until reached: ready-for-review — and so promote and
+  // its --check rehearsal, which validate this candidate — never leaves one
+  // unvisited.
+  if (document.outcome === 'ready-for-review' && state.pending) {
+    errors.push(`$run.outcome: promotion leaves ${directiveLabel(state.pending)} destination ${state.pending.to_stage} unvisited`)
+  }
+  // Epochs are recorded on every challenge/review entry the #1008 writer
+  // appends, with or without a directive, so they are checked on every record.
+  for (const error of epochErrors(document)) errors.push(`$run.${error}`)
+  if (document.directives === undefined) return
+  const authorizations = document.cap_authorizations ?? []
+  const endedAt = document.outcome_transitions?.[0]?.at
+  for (const [index, directive] of document.directives.entries()) {
+    if (typeof endedAt === 'string' && isChronologicallyBefore(endedAt, directive.at)) {
+      errors.push(`$run.directives[${index}].at: ${directive.at} follows the run's terminal outcome at ${endedAt}`)
+    }
+    if (directive.kind === 'cancel-workflow' && document.outcome !== null && document.outcome !== 'abandoned') {
+      errors.push(`$run.outcome: ${document.outcome} — a run cancelled by directives[${index}] ends only as abandoned`)
+    }
+    if (directive.kind !== 'extend-cap') continue
+    const projected = authorizations.find((entry) => entry.stage === directive.cap.stage && entry.round === directive.cap.round)
+    if (!projected || projected.actor !== directive.actor || projected.instruction !== directive.instruction || projected.at !== directive.at) {
+      errors.push(
+        `$run.directives[${index}]: extend-cap ${directive.cap.stage} round ${directive.cap.round} has no identical cap_authorizations[] entry (same actor, instruction and at) — the cap predicate reads only that projection`
+      )
+    }
+  }
+}
+
+// checkCarriedFindingsAgainstAdjudications — a carried finding is the same
+// finding its round adjudicated, at the same priority: the directive carries
+// it, it never re-scores it. Runs with --adjudication/--no-adjudications.
+function checkCarriedFindingsAgainstAdjudications(document, adjudications, errors) {
+  const byFindingId = new Map()
+  for (const { data } of adjudications) {
+    for (const entry of data.adjudications ?? []) {
+      if (typeof entry.finding_id === 'string') byFindingId.set(entry.finding_id, entry)
+    }
+  }
+  for (const carried of carriedFindings(document)) {
+    const entry = byFindingId.get(carried.finding_id)
+    // A finding carried with its reported priority came from a round that
+    // could not be adjudicated; an adjudication of it contradicts the carry.
+    if (carried.reported_priority !== undefined) {
+      if (entry) {
+        errors.push(`$run.directives[${carried.directive.seq}]: ${carried.finding_id} is carried as an unadjudicated partial-round finding, but a supplied --adjudication document adjudicates it`)
+      }
+      continue
+    }
+    if (!entry) {
+      errors.push(`$run.directives[${carried.directive.seq}]: carried finding ${carried.finding_id} is not adjudicated in any supplied --adjudication document`)
+    } else if (entry.adjudicated_priority !== carried.adjudicated_priority) {
+      errors.push(
+        `$run.directives[${carried.directive.seq}]: carried finding ${carried.finding_id} was adjudicated ${entry.adjudicated_priority}, not ${carried.adjudicated_priority} — a directive never rescales a finding`
+      )
+    }
+  }
+}
+
 // checkReceiptsRecord — an independent --receipts file is a run-directory
 // subset, not necessarily a complete persisted run record. Validate the two
 // fields strict mode trusts with the canonical run schema definitions before
@@ -3845,8 +3919,15 @@ function checkSettlementsAgainstAdjudications(document, adjudications, errors) {
       byFindingId.get(entry.finding_id).push({ disposition: entry.disposition, file })
     }
   }
+  // A finding a directive carried out of an ended stage is deferred work too
+  // (harmon-devkit#1008): its settlement terminalizes the carry, whatever
+  // remedy its round chose, because no further round of that stage verifies it.
+  const carried = new Set(carriedFindings(document).map((entry) => entry.finding_id))
+  const carriedPartial = new Set(carriedFindings(document).filter((entry) => entry.reported_priority !== undefined).map((entry) => entry.finding_id))
   for (const [index, settlement] of (document.settlements ?? []).entries()) {
     const matches = byFindingId.get(settlement.finding_id) ?? []
+    // A carried partial-round finding is settled though nothing adjudicated it.
+    if (matches.length === 0 && carriedPartial.has(settlement.finding_id)) continue
     if (matches.length === 0) {
       errors.push(
         `$run.settlements[${index}]: finding ${settlement.finding_id} is not adjudicated in any supplied --adjudication document`
@@ -3861,7 +3942,7 @@ function checkSettlementsAgainstAdjudications(document, adjudications, errors) {
       )
       continue
     }
-    if (matches[0].disposition !== 'defer') {
+    if (matches[0].disposition !== 'defer' && !carried.has(settlement.finding_id)) {
       errors.push(
         `$run.settlements[${index}]: finding ${settlement.finding_id} was adjudicated ${matches[0].disposition}, not defer, in ${matches[0].file}`
       )
@@ -4134,7 +4215,9 @@ function checkAdjudicationEvidenceMarkers(document, adjudications, errors) {
 // — a run still short of ready-for-review may legitimately have
 // unsettled deferrals in flight.
 function checkDeferredFindingsSettledBeforePromotion(document, adjudications, errors) {
-  if (adjudications.length === 0 || document.outcome !== 'ready-for-review') return
+  // Carried findings are checked below even with no adjudication documents
+  // (--no-adjudications): a partial-round carry is never adjudicated at all.
+  if (document.outcome !== 'ready-for-review') return
   const settledIds = new Set(
     (document.settlements ?? [])
       .map((entry) => entry.finding_id)
@@ -4147,6 +4230,15 @@ function checkDeferredFindingsSettledBeforePromotion(document, adjudications, er
           `$run.settlements: deferred finding ${entry.finding_id} has no settlement, required when outcome is ready-for-review`
         )
       }
+    }
+  }
+  // Carried by a directive (harmon-devkit#1008): the same obligation, named
+  // with the directive that carried it, whatever remedy its round chose.
+  for (const carried of carriedFindings(document)) {
+    if (!settledIds.has(carried.finding_id)) {
+      errors.push(
+        `$run.settlements: finding ${carried.finding_id} carried by directives[${carried.directive.seq}] (${carried.directive.kind}) has no settlement, required when outcome is ready-for-review`
+      )
     }
   }
 }
@@ -4276,6 +4368,7 @@ function main() {
       checkRemediationPushes(instance, errors)
       checkPreCycleRemediations(instance, errors)
       checkRunChronology(instance, errors)
+      checkDirectives(instance, errors)
       // --no-adjudications asserts "confirmed zero", which runs the SAME
       // checks as one-or-more --adjudication documents, just against the
       // empty set: checkSettlementsAgainstAdjudications then rejects every
@@ -4289,6 +4382,7 @@ function main() {
         checkAdjudicationsUnionUnique(options.adjudications, errors)
         checkAdjudicationStagesVisited(instance, options.adjudications, errors)
         checkSettlementsAgainstAdjudications(instance, options.adjudications, errors)
+        checkCarriedFindingsAgainstAdjudications(instance, options.adjudications, errors)
         checkSplitsAgainstAdjudications(instance, options.adjudications, errors)
         checkSplitAdjudicationsRecordedBeforePromotion(instance, options.adjudications, errors)
         checkDeferredFindingsSettledBeforePromotion(instance, options.adjudications, errors)

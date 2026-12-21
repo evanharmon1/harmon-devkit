@@ -1,0 +1,1 @@
+$run.directives[1].to_stage: a directive cannot end its own destination review

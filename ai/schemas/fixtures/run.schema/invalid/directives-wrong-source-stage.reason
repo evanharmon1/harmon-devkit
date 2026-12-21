@@ -1,0 +1,1 @@
+$run.directives[0].from_stage: verify is not stage_transitions[5].stage (challenge), the stage open when it was recorded

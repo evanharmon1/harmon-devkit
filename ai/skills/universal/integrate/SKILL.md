@@ -338,6 +338,21 @@ already exists, write the entries directly into its `## Deferred findings`
 section under that stage's guarded body-update procedure and do not append a
 duplicate sidecar entry. A one-step task that touches a single stage owes no ledger.
 
+**Where the run has a record, the override is a persisted directive**
+(harmon-devkit#1008; dev-flow-support § Human workflow directives). Record it
+with `run-record.mjs directive` (kind, verbatim instruction, actor, source,
+live `--head`) before the transition it authorizes — the writer computes the
+carried findings, and `render-dev-flow.mjs` renders them unchecked under
+`## Deferred findings` and the directive itself in the `directives` section and
+`stage-ledger` Directive rows, from that one record. Before every transition,
+every integrator dispatch or re-dispatch, every remediation push and every
+promotion — and always after a resume or context compaction — read
+`run-record.mjs directive-state --run-id <id>` rather than the conversation:
+after `cancelled` nothing is dispatched or pushed and the run closes
+`--outcome abandoned`; a `pending_destination` other than `integration`
+means integration is not the next stage; and no stage under `ended_stages` is
+re-entered without a newer directive naming it.
+
 **The repository's own policy outranks this file.** Where its `AGENTS.md`
 states a different integration or remediation cap or exit condition, follow
 `AGENTS.md` — it is the policy, this skill is the procedure. Read the caps
@@ -1076,6 +1091,10 @@ timing (§2's first bullet), then begin the checks watch. Leave Project fields u
   never claim paired success from only one object. `stage:integration` never coexists with `merge-ready`
   or `parked`. Fix rounds and pull-backs retain the projected stage and restore the claim. Handoff clears the stage; an issue with an open delivery PR remains outside the Agent queue.
 
+  - Before acting on either order below, on a run with a record, read
+    `run-record.mjs directive-state --run-id <id>`: a `cancelled` run, or a
+    `pending_destination` other than `integration`, gets no dispatch and no
+    trigger (harmon-devkit#1008).
   - `order == after-ci` — today's sequence, unchanged: run the checks watch
     to settled-green first, then dispatch the integrator (or drive the cycle
     yourself on the clean-run fast path). This is `after-ci` on every head,

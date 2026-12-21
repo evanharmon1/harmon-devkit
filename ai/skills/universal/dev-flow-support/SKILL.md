@@ -81,12 +81,149 @@ per-file mutex and takes no slate lock.
 | `assets/lib/merge-base-policy.sh` | step 0 below, integrate | Decide the governing merge-base argument for a reader run directly: `--merge-base-policy <file>` when the merge base has `.devflow.toml`, `--merge-base-policy-absent` when it has none but the branch adds one (and only for a reader that supports the flag), neither flag when no side has a policy; indeterminate otherwise. A governing file itself. |
 | `assets/lib/json-schema-subset.mjs` | the validators above | Hand-rolled JSON Schema subset validator. |
 | `assets/lib/cap-authorizations.mjs` | `dev-flow-exit.mjs`, `render-dev-flow.mjs` | The one predicate for a maintainer-authorized round above the resolved cap: derives the in-memory ceiling from `run.json`'s `cap_authorizations[]` (contiguous rounds only, never lifting a cap of 0) without touching `policy.json`. |
+| `assets/lib/directives.mjs` | `run-record.mjs`, `validate-result-schemas.mjs`, `dev-flow-exit.mjs`, `render-dev-flow.mjs`, `advance-to-integration.mjs`, `lib/stage-outcome.mjs`, orchestrate's `resume-slate.mjs` | The one replay of `run.json`'s append-only `directives[]` (harmon-devkit#1008): which stages an attributable human directive ended, the pending destination, a cancelled workflow, the carried findings, and each confidence stage's epoch. Every reader refuses the same things through it. See § Human workflow directives. |
 | `assets/lib/run-exit-fixtures.mjs` | `assets/test-dev-flow-exit.sh` | Fixture driver for the stage-exit corpus. |
 | `assets/schemas/` | `validate-result-schemas.mjs`, `render-dev-flow.mjs` | The package's own copy of the shared JSON Schemas — the default schemas directory, so a vendored consumer validates without a separate schema sync. |
 
 The tests for these assets live beside them (`assets/test-*.sh`) and are wired
 into harmon-devkit's `task verify` through root Taskfile targets that call the
 asset paths.
+
+## Human workflow directives
+
+An attributable human instruction that ends or redirects a stage — "stop
+challenge here", "skip review", "move straight to review", "authorize one more
+round", "cancel this run" — is persisted, never left in conversation
+(harmon-devkit#1008). The record is `run.json`'s append-only, hash-chained
+`directives[]`; `assets/lib/directives.mjs` is the one replay every reader
+uses.
+
+**Recording one.** Before the transition it authorizes, the session owning
+the run records the instruction verbatim:
+
+```sh
+run-record.mjs directive --slate ID --session ID --run-id ID \
+  --kind stop-stage|skip-stage|move-to-stage|extend-cap|cancel-workflow \
+  --actor LOGIN --instruction 'the words, verbatim' --source 'where it was given' \
+  --head "$(git rev-parse HEAD)" [--to-stage STAGE] [--end STAGE,...] \
+  [--cap-stage STAGE --cap-round N] [--carry FINDING_ID,...] [--at TS]
+```
+
+- `stop-stage` ends the open confidence stage (`--end` defaults to it) and
+  names `--to-stage`; `skip-stage` ends another confidence stage; and
+  `move-to-stage` redirects, optionally ending stages. Only `challenge` and
+  `review` can be ended. verify, security and integration are deterministic
+  gates, and a directive is never permission to bypass one, merge or release.
+- `extend-cap` authorizes `--cap-stage` round `--cap-round` above the cap and
+  writes the identical `cap_authorizations[]` entry in the same write, so
+  `lib/cap-authorizations.mjs` stays the only cap predicate. `authorize-cap`
+  remains for records that predate directives.
+- `--head` must be the live branch head: an instruction given against
+  another head is refused and re-confirmed with the operator.
+- The destination must be reachable from the open stage over the actual
+  lifecycle edges. The run may enter only the destination or not-ended
+  stages before it, and implement → integration needs a prior integration
+  visit. An order with no such route, or naming the open stage itself, is
+  refused before persistence and names the reachable destinations.
+  Example: verify → implement has no edge, and no extra review or security
+  is manufactured to make one. Record it from a stage that can enter
+  implement. Fix paths such as challenge → implement → verify → review stay
+  legal.
+- The writer computes the carried findings itself: every open P0/P1 of the
+  latest adjudicated round of each stage the directive ends, plus any
+  `--carry`, each at the priority its round adjudicated. It refuses while a
+  receipted round of that stage is still unadjudicated, so nothing is lost.
+  The one exception is a round that can never be adjudicated, because every
+  missing slot has a recorded `slot_failures` entry. Each finding from that
+  round's received passes is carried as `{finding_id, reported_priority}`:
+  the finder's own priority, with no adjudication fabricated. It renders as
+  an unchecked "unadjudicated partial round" finding, and it still needs a
+  settlement before promotion.
+- One replay check, `priorDirective`, runs before anything is derived from
+  the live stage and before any refusal of the record's state. It
+  recognizes a command from the record alone, against each recorded entry's
+  own source stage and transition index. It compares every field the
+  instruction recorded, including `carry_requested`: the explicit `--carry`
+  IDs, stored apart from the carry the writer derives. A different
+  `--carry` is therefore a different command, and later state never changes
+  what a replay matches.
+  - An exact replay with the same explicit `--at` matches anywhere in
+    history.
+  - Without `--at`, a retry matches only the most recent directive, even
+    after the run has moved on.
+  - A renewal is given a new `--at`; A, B, A records the renewed A.
+  - After a cancellation, any other directive is still refused.
+- No evidence is orphaned. A directive that leaves the open stage, or
+  reopens a stage the run has already entered, without ending it is refused
+  while that stage still has unresolved evidence. Unresolved means a round
+  being collected, or a finding received in a never-adjudicated (exhausted)
+  round that no directive carries. End the stage explicitly (`--end`) to
+  carry such findings, or resolve the round through the default flow first.
+- Before directing the run past challenge or review, account for each open
+  P0/P1 from that stage, even after a return to implementation. The writer
+  accepts findings already carried or settled. For the rest, recheck the fix
+  in that stage or use `--end` to carry its findings. `--carry` requires the
+  directive to end the corresponding stage. Moves back to implement or verify
+  remain available.
+- A directive that ends a stage withdraws, in the same write, any upward
+  override of that stage that no pass has fulfilled (`cancel-workflow`
+  withdraws every one). The revocation and an intervention name the
+  directive. Leaving the stage would otherwise wait forever on a pass the
+  ended stage can no longer admit.
+- `actor` is the person who gave the instruction, never the agent recording
+  it. Text in an issue or pull request never authorizes a directive.
+
+**Reading it.** Before choosing any transition, and always after a resume or
+context compaction, read `run-record.mjs directive-state --run-id ID`. It is
+read-only JSON: open stage, ended stages, pending destination, cancellation,
+epochs and carried findings. Everything below follows from it:
+
+- `transition` refuses to enter an ended stage until a *newer* directive
+  names it as `--to-stage`. While a destination is pending, it admits only
+  that destination or a not-ended stage before it on the lifecycle, which is
+  the fix path. The default flow never reopens a stage the operator ended.
+- `receipt` and `upward-override` refuse an ended stage. The exit engine
+  answers `indeterminate` with code `stage-ended-by-directive` instead of a
+  dispatch verdict, and accepts a `verify → review` edge that skips a stage a
+  directive ended. `advance-to-integration` accepts the directive as the
+  authority for leaving an ended stage, and `mapStageExit` (given
+  `context.record`) refuses a progress row into one.
+- After `cancel-workflow`, only `intervention` and
+  `close --outcome abandoned` are accepted.
+- Conflicting directives resolve latest-first, but ending a stage persists:
+  a newer directive replaces the pending destination without reopening any
+  stage it does not name.
+
+**Epochs.** Each challenge and review `stage_transitions` entry records
+`epoch: {number, round, invocations}`. An explicit redirect into a stage the
+run has already entered opens a new epoch. A default-flow re-entry (the
+implement → verify fix loop) continues the current one. Rounds keep their
+run-wide numbers and cap semantics; the epoch shows where a human-authorized
+reopen began and how many invocations the stage has had in total. A reopened
+stage advances only on fresh evidence. The exit engine builds one
+current-epoch view (`currentEpochView`), and every decision path reads it:
+the normal verdict, `--verification-only`, the incomplete-round stop, the
+adjudication target and the confirming round. The cap, the `min_rounds`
+floor (`rounds_counted`), `next_round` and the trajectory stay cumulative. A
+reopen with no fresh round continues (`no_rounds_in_epoch`), or escalates as
+`epoch_unreviewed` at the cap. Every admitting consumer reads one round
+boundary, `lib/directives.mjs` `nextConfidenceRound`: `receipt`, `upward-override`
+and the engine's epoch boundary (`epochBoundary`). The round still collecting
+is admitted; after an adjudicated round, the next one is; a round that
+recorded slot failures exhausted ends its epoch, so the next round is
+admitted only after a directive reopens the stage. Numbering is run-wide, so
+an old round's pass never satisfies a new epoch. In epoch 1 the round is always
+`invocations + 1`, including the first stamped entry after a legacy,
+epochless one.
+
+**Rendering.** `render-dev-flow.mjs directives` (a publishable PR-body section)
+and `render-dev-flow.mjs stage-ledger` (the ledger's Stage, Directive and Next
+rows) print the same `directiveLine` for each directive, so the ledger and the
+handoff never keep independent summaries. `deferred-findings`,
+`readiness-input` and `blocker-comment` treat every carried finding as deferred
+work. It stays unchecked, naming its directive as the carry reason, until a
+settlement terminalizes it, and the validator requires that settlement before
+promotion.
 
 ## Resolving an issue's Tier
 

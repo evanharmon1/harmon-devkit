@@ -1,3 +1,5 @@
+import { directiveLabel, offRouteDirective, offRouteReason, stageClosedBy, transitionRefusal } from './directives.mjs'
+
 const STAGES = new Set(['implement', 'verify', 'challenge', 'review', 'security', 'integration'])
 
 const own = (value, key) => Object.hasOwn(value, key) ? value[key] : undefined
@@ -176,6 +178,25 @@ export function mapStageExit(tool, code, context) {
   const primitive = own(table, name)
   const rowSpec = Number.isInteger(code) && primitive ? own(primitive, code) : undefined
   const mapped = rowSpec ? shape(name, code, context, rowSpec) : blocker(name, code, context)
+  // Optional context.record (the run.json the primitive acted on): a progress
+  // row never continues into a stage a persisted human directive closed, or
+  // past its pending destination (harmon-devkit#1008). An unreadable
+  // directives[] array is itself a blocker, never a silent pass.
+  if (mapped.outcome === 'progress' && context.record !== undefined) {
+    let refusal
+    try {
+      const next = mapped.next_action.stage
+      if (next === context.record?.stage_transitions?.at(-1)?.stage) {
+        const closed = stageClosedBy(context.record, next)
+        const offRoute = closed ? null : offRouteDirective(context.record, next)
+        refusal = closed ? `${next} was ended by ${directiveLabel(closed)}; no further ${next} work continues`
+          : offRoute ? offRouteReason(offRoute, next) : null
+      } else refusal = transitionRefusal(context.record, next)
+    } catch (error) {
+      refusal = error.message
+    }
+    if (refusal) return blocker(name, code, context, refusal)
+  }
   return rowSpec?.detail ? { ...mapped, detail: rowSpec.detail } : mapped
 }
 

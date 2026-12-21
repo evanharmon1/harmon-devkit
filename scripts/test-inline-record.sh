@@ -424,6 +424,74 @@ assert.equal(readFileSync(join(authIdentity.record_directory, 'policy.json'), 'u
 pass('solo over-cap evidence is refused until authorize-cap records a maintainer instruction, including after the round; the resolved cap is unchanged')
 sh('git', ['switch', '-q', BRANCH])
 
+// harmon-devkit#1008 challenge round 4: one round boundary for every
+// consumer. Adjudicated challenge r1, then r2 exhausted its only finder (no
+// pass, a recorded slot failure). An authorized stop, then an explicit reopen
+// with cap to spare: the engine dispatches round 3, and the writer must admit
+// exactly round 3 through a real receipt and adjudication. A stale round-2
+// pass can never satisfy the new epoch, and nothing is skipped.
+{
+  sh('git', ['switch', '-q', '-c', '13-reopen', base])
+  writeFileSync(join(repo, 'reopen.txt'), 'reopen test\n')
+  const rHead = commitAll('feat: reopen fixture')
+  acquire('run-13-reopen', 13)
+  const rInit = run('node', [runRecord, ...soloArgs({ runId: 'run-13-reopen', issue: 13, branch: '13-reopen' })])
+  assert.equal(rInit.status, 0, rInit.stderr)
+  const rId = JSON.parse(rInit.stdout)
+  const rDir = rId.record_directory
+  const rRun = join(rDir, 'run.json')
+  const rSlate = ['--slate', rId.slate_id, '--session', SESSION, ...ownerArgs(rId.slate_id), '--run-id', 'run-13-reopen']
+  const rWrite = writer(rSlate)
+  const rOpts = { runId: 'run-13-reopen', reviewed: rHead }
+  const rFinding = { id: `challenge-r1-${challengeFinder}-1`, path: 'reopen.txt', line: 1, class: 'hardening', provenance: 'original',
+    fingerprint: 'new', priority: 'P2', recommended_disposition: 'defer', evidence: 'reopen.txt has no test' }
+  rWrite('transition', '--stage', 'claim')
+  rWrite('transition', '--stage', 'implement', '--exit', 'claimed')
+  rWrite('transition', '--stage', 'verify', '--exit', `committed ${rHead}`)
+  rWrite('transition', '--stage', 'challenge', '--exit', 'verified')
+  rWrite('receipt', '--pass', passFile('reopen-r1', envelope('challenger', 'challenge', 1, challengeFinder, [rFinding], rOpts)))
+  let rv = adjudicateRound(rSlate, rDir, 'challenge', 1, rHead, adjudication('challenge', 1, [{
+    finding_id: rFinding.id, reviewer_priority: 'P2', adjudicated_priority: 'P2', disposition: 'defer',
+    reason: 'worth a test, not merge-blocking', evidence: 'reopen.txt:1 is a fixture', override: null }], rOpts))
+  assert.equal(rv.json.next_round, 2, JSON.stringify(rv.json))
+  // Round 2 exhausted its finder: no pass, one recorded slot failure.
+  put(rRun, { ...read(rRun), slot_failures: [{ stage: 'challenge', round: 2, slot: challengeFinder, reason: 'finder_unavailable', head: rHead }] })
+  const exhaustedVerdict = exitFor(rSlate, rDir, 'challenge', rHead, false)
+  assert.deepEqual([exhaustedVerdict.json.outcome, exhaustedVerdict.json.reason], ['capped', 'finder_unavailable'])
+  // Within the epoch the exhausted round is terminal: no round 2 retry, no round 3.
+  for (const round of [2, 3]) {
+    refused(rSlate, ['receipt', '--pass', passFile(`reopen-early-r${round}`, envelope('challenger', 'challenge', round, challengeFinder, [], rOpts))],
+      /challenge round 2 exhausted a finder; no later challenge round is admitted until a directive reopens challenge/)
+  }
+  rWrite('directive', '--kind', 'stop-stage', '--to-stage', 'review', '--actor', 'maintainer', '--source', 'operator session',
+    '--instruction', 'The finder is down; stop challenge and go to review.', '--head', rHead)
+  rWrite('transition', '--stage', 'review', '--exit', 'ended by directive #0', ...bound(rRun, 'challenge', rId.generation))
+  rWrite('directive', '--kind', 'move-to-stage', '--to-stage', 'challenge', '--actor', 'maintainer', '--source', 'operator session',
+    '--instruction', 'The finder is back; run challenge again first.', '--head', rHead)
+  rWrite('transition', '--stage', 'implement', '--exit', 'redirected by directive #1')
+  rWrite('transition', '--stage', 'verify', '--exit', `committed ${rHead}`)
+  rWrite('transition', '--stage', 'challenge', '--exit', 'green')
+  assert.deepEqual(read(rRun).stage_transitions.at(-1).epoch, { number: 2, round: 1, invocations: 2 })
+  const dispatch = exitFor(rSlate, rDir, 'challenge', rHead, false)
+  assert.deepEqual([dispatch.json.outcome, dispatch.json.action, dispatch.json.next_round], ['continue', 'dispatch', 3], JSON.stringify(dispatch.json))
+  // A stale round-2 pass never satisfies the new epoch; the dispatched round 3 is admitted.
+  refused(rSlate, ['receipt', '--pass', passFile('reopen-stale-r2', envelope('challenger', 'challenge', 2, challengeFinder, [], rOpts))],
+    /the next unadjudicated challenge round is 3/)
+  rWrite('receipt', '--pass', passFile('reopen-r3', envelope('challenger', 'challenge', 3, challengeFinder, [], rOpts)))
+  rv = adjudicateRound(rSlate, rDir, 'challenge', 3, rHead, adjudication('challenge', 3, [], rOpts))
+  assert.equal(rv.verification.action, 'adjudicate')
+  // Round 3 is the run-wide cap (standard rigor): the clean capped final round
+  // advances, and rounds_counted stays cumulative across both epochs.
+  assert.deepEqual([rv.status, rv.json.outcome, rv.json.reason, rv.json.action, rv.json.rounds_counted], [25, 'capped', 'clean', 'advance', 2], JSON.stringify(rv.json))
+  assert.deepEqual(rv.json.epoch, { number: 2, first_round: 3 })
+  // The fresh epoch's verdict is the advance authority.
+  rWrite('transition', '--stage', 'review', '--exit', 'capped: clean, round 3', ...bound(rRun, 'challenge', rId.generation))
+  sh('node', [join(support, 'validate-result-schemas.mjs'), 'run', rRun, '--receipts', rRun,
+    ...['challenge-r1', 'challenge-r3'].flatMap((name) => ['--adjudication', join(rDir, 'adjudications', `${name}.json`)])])
+  pass('after an exhausted round, an authorized stop and an explicit reopen, the writer admits exactly the dispatched round 3 through receipt and adjudication; a stale round-2 pass is refused and the fresh epoch advances')
+  sh('git', ['switch', '-q', BRANCH])
+}
+
 // ---------------------------------------------------------------------------
 // 3. Evidence: each adjudicated round is published through review's own
 //    post-evidence.sh against a fake GitHub, and registered in run.json.

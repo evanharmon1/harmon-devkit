@@ -1,0 +1,123 @@
+{
+  "run_id": "run-converged-nonempty",
+  "initiated_by": "human",
+  "stage_transitions": [
+    {
+      "stage": "kickoff",
+      "entered_at": "2026-09-19T12:00:00Z",
+      "exit": "claimed"
+    },
+    {
+      "stage": "claim",
+      "entered_at": "2026-09-19T12:01:00Z",
+      "exit": "implementing"
+    },
+    {
+      "stage": "implement",
+      "entered_at": "2026-09-19T12:02:00Z",
+      "exit": "verified"
+    },
+    {
+      "stage": "verify",
+      "entered_at": "2026-09-19T12:03:00Z",
+      "exit": "green"
+    },
+    {
+      "stage": "challenge",
+      "entered_at": "2026-09-19T12:03:00Z",
+      "epoch": {
+        "number": 1,
+        "round": 1,
+        "invocations": 0
+      },
+      "exit": "converged"
+    },
+    {
+      "stage": "review",
+      "entered_at": "2026-09-19T12:04:00Z",
+      "epoch": {
+        "number": 1,
+        "round": 1,
+        "invocations": 0
+      },
+      "exit": "converged"
+    },
+    {
+      "stage": "security",
+      "entered_at": "2026-09-19T12:20:00Z",
+      "exit": "redirected to review by directive #0"
+    },
+    {
+      "stage": "implement",
+      "entered_at": "2026-09-19T12:22:00Z",
+      "exit": "fixed"
+    },
+    {
+      "stage": "verify",
+      "entered_at": "2026-09-19T12:23:00Z",
+      "exit": "green"
+    },
+    {
+      "stage": "review",
+      "entered_at": "2026-09-19T12:24:00Z",
+      "epoch": {
+        "number": 2,
+        "round": 1,
+        "invocations": 1
+      }
+    }
+  ],
+  "directives": [
+    {
+      "seq": 0,
+      "kind": "move-to-stage",
+      "actor": "evanharmon1",
+      "instruction": "Run review again on this change before integration.",
+      "source": "operator session",
+      "at": "2026-09-19T12:21:00Z",
+      "head": "0202020202020202020202020202020202020202",
+      "transition_index": 6,
+      "from_stage": "security",
+      "to_stage": "review",
+      "ended_stages": [],
+      "cap": null,
+      "carried_findings": [],
+      "prev_digest": "genesis",
+      "digest": "2bd1f04e2ebc096b0a5016f950a900ca939a60e843637ba4c26826939d60d70b"
+    }
+  ],
+  "receipts": [
+    {
+      "kind": "transition",
+      "stage": "challenge"
+    },
+    {
+      "kind": "transition",
+      "stage": "review"
+    },
+    {
+      "kind": "pass",
+      "file": "review-r1-codex-cli"
+    },
+    {
+      "kind": "transition",
+      "stage": "security"
+    },
+    {
+      "kind": "transition",
+      "stage": "implement"
+    },
+    {
+      "kind": "transition",
+      "stage": "verify"
+    },
+    {
+      "kind": "transition",
+      "stage": "review"
+    },
+    {
+      "kind": "pass",
+      "file": "review-r2-codex-cli"
+    }
+  ]
+}

@@ -861,6 +861,26 @@ cap, require the explicit cap authorization below instead of treating an
 override as authority. Never override an exit downward or reinterpret
 the script's outcome.
 
+### Human workflow directives
+
+An attributable instruction that stops, skips or redirects this stage, or
+cancels the workflow, is a persisted `run.json` directive (harmon-devkit#1008;
+dev-flow-support § Human workflow directives), never a ledger note. Before
+choosing a transition, dispatching a pass or recording an override, read
+`run-record.mjs directive-state --run-id <id>`. A stage it lists under
+`ended_stages` gets no further pass, override or round, and the exit engine
+answers `indeterminate` / `stage-ended-by-directive` instead of a dispatch.
+Adjudicate any receipted round before the orchestrator records a directive
+that ends this stage, so its open P0/P1 findings are carried, not lost.
+Carried findings keep their adjudicated priority and disposition. They render
+unchecked under Deferred findings with the directive named as the carry reason
+— a directive never settles or rescales them. Leave an ended stage by the
+directive's destination (`pending_destination`), with the advance binding
+below when leaving challenge or review for a stage other than implement, and
+never re-enter it unless a newer directive names it as destination. That
+re-entry opens a new epoch, shown in the stage ledger as
+`epoch E · round r` beside the stage's cumulative invocation count.
+
 ### Maintainer-authorized rounds above the cap
 
 The supervising orchestrator (or the session owning a solo run) records an
@@ -874,6 +894,10 @@ node "$support_dir/run-record.mjs" authorize-cap \
   --instruction '<verbatim session instruction>' --at <instruction-UTC-time>
 ```
 
+`run-record.mjs directive --kind extend-cap --cap-stage <stage> --cap-round <n>`
+records the same authorization as a directive and writes this
+`cap_authorizations[]` entry in the same validated write. Prefer it for new
+instructions; `authorize-cap` remains valid.
 One call admits one named stage and round; repeat only for rounds the maintainer
 actually authorized. The command records the instruction, not proof of its
 speaker: the caller must have that attributable session instruction. An agent
