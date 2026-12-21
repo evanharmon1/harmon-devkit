@@ -469,6 +469,7 @@ tasks:
       - test:plan-revise
       - test:slate-input
       - test:status-board
+      - test:session-preflight
       - test:devflow-conformance
       - test:devflow-finders
       - test:dev-flow-monitor
@@ -555,6 +556,11 @@ tasks:
     desc: Snapshot and invariant tests for the read-only orchestrator status board renderer
     cmds:
       - ./ai/skills/universal/orchestrate/assets/test-status-board.sh
+
+  test:session-preflight:
+    desc: Unit-test the shared kickoff/orchestrate session preflight script (offline, stubbed tools)
+    cmds:
+      - ./ai/skills/universal/kickoff/assets/test-session-preflight.sh
 
   test:advance-to-integration:
     desc: Behavioral test for chaining a converged confidence stage into integration entry, on fixture repositories with stub gh and task
