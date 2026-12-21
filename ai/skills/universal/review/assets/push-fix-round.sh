@@ -86,10 +86,37 @@ find_asset() {
 }
 broker="$(find_asset review/assets/round-push.sh)"
 reader="$(find_asset dev-flow-support/assets/devflow-policy.mjs)"
+# Every file the broker authorizes from must exist in the merge base before
+# anything is reserved or gated. The broker still verifies each one's bytes,
+# both before its gate and immediately before use.
+for member in .devflow.toml agent-registry.json scripts/gitleaks-scan.sh \
+    scripts/summarize-gitleaks.mjs .gitleaks.toml; do
+    [ -f "$closure/$member" ] && [ ! -L "$closure/$member" ] ||
+        fail "merge base lacks $member; no branch-code fallback"
+done
+[ -f "$(dirname "$reader")/lib/toml-lite.mjs" ] && [ ! -L "$(dirname "$reader")/lib/toml-lite.mjs" ] ||
+    fail 'merge base lacks the policy reader lib/toml-lite.mjs; no branch-code fallback'
+# Gate targets are authorization inputs, so they come from the merge base,
+# never the feature tree; the gate itself still runs the feature payload.
+# Name the Taskfile explicitly: go-task searches enclosing directories when
+# the directory it is given has none.
+taskfile=
+for candidate in Taskfile.yml taskfile.yml Taskfile.yaml taskfile.yaml \
+    Taskfile.dist.yml taskfile.dist.yml Taskfile.dist.yaml taskfile.dist.yaml; do
+    if [ -f "$closure/$candidate" ] && [ ! -L "$closure/$candidate" ]; then
+        taskfile="$closure/$candidate"
+        break
+    fi
+done
+[ -n "$taskfile" ] || fail 'merge base lacks a Taskfile; no branch-code fallback'
 # --list excludes targets without descriptions; gate aliases need not have one.
-task --dir "$root" --list-all --json >"$work/tasks.json"
-jq -e '[.tasks[].name] | if all(.[]; type == "string") then . else error("invalid task list") end' \
-    "$work/tasks.json" >"$work/task-targets.json"
+task --taskfile "$taskfile" --list-all --json >"$work/tasks.json" ||
+    fail 'merge base Taskfile could not list its targets'
+jq -e --arg taskfile "$taskfile" '
+    if .location == $taskfile and (.tasks | type == "array") and all(.tasks[]; .name | type == "string")
+    then [.tasks[].name] else error("invalid task list") end' \
+    "$work/tasks.json" >"$work/task-targets.json" ||
+    fail 'merge base Taskfile produced an invalid target list'
 "$monitor" check-assets --repo-root "$root"
 state="$("$monitor" state-path --run-id "$run_id" --repo-root "$root")"
 mkdir "${state}.push-fix-lock" || fail 'another push command owns this run; inspect stale locks before retrying'

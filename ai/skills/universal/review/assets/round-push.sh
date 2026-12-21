@@ -184,10 +184,12 @@ push additionally requires:
   - --gitleaks-script, --gitleaks-config, and gitleaks-scan.sh's own
     transitive dependency scripts/summarize-gitleaks.mjs (resolved
     relative to --gitleaks-script's own directory) to each match
-    --closure-base the same way, checked immediately before the scan
-    below reads them — after the required target above has already run,
-    since that is branch-controlled code with a real chance to tamper
-    with closure-resident files living outside the worktree, where
+    --closure-base the same way, checked twice: before the required
+    target runs, so an incomplete closure is refused before the gate is
+    spent, and again immediately before the scan below reads them —
+    after the required target above has already run, since that is
+    branch-controlled code with a real chance to tamper with
+    closure-resident files living outside the worktree, where
     `git status` cannot see it; the closure's .gitleaksignore (beside
     --gitleaks-config, since there is no --gitleaksignore flag of its
     own) is checked the same way, in both directions — a merge base with
@@ -683,17 +685,14 @@ required_target_for() {
 # use them anyway. `git show` reads the closure_base's own git object
 # directly, needing no materialized closure directory of its own.
 #
-# Residual, documented limitation: this verifies only the files this
-# script is directly handed a path for. lib/toml-lite.mjs (an
-# ES-module-relative import of devflow-policy.mjs) and scripts/
-# summarize-gitleaks.mjs (a script-relative import of gitleaks-scan.sh) are
-# not independently checked — tampering with those specifically is not
-# closed by this script alone. .gitleaksignore (read by gitleaks itself
-# from beside --gitleaks-config) is NOT in this list: see
-# verify_closure_gitleaksignore below, added once it also became a
-# declared closure member — Codex cloud review, confirmed the earlier
-# omission left the declared closure's most recently added member as the
-# one file this function never checked.
+# This checks one file per call. The push path calls it for every file it is
+# handed a path for, and also for the two relative imports those files load:
+# lib/toml-lite.mjs (imported by devflow-policy.mjs) and
+# scripts/summarize-gitleaks.mjs (used by gitleaks-scan.sh).
+# .gitleaksignore, which gitleaks reads from beside --gitleaks-config, is
+# checked by verify_closure_gitleaksignore below. It became a closure member
+# later, and a Codex cloud review confirmed it was the one member this
+# function never checked.
 verify_closure_member() {
     local caller_path=$1 canonical_path=$2
 
@@ -772,6 +771,18 @@ verify_closure_gitleaksignore() {
         [ ! -e "$gitleaks_ignore_path" ] ||
             refuse "the closure provides a .gitleaksignore that --closure-base (${closure_base}) does not have"
     fi
+}
+
+# Verifies every scanner closure member: the scanner, its config, its
+# script-relative summarize-gitleaks.mjs dependency (resolved the way
+# gitleaks-scan.sh resolves it) and the optional .gitleaksignore. push runs
+# this twice: before the gate, so an incomplete closure is refused before
+# the gate runs, and immediately before the scan reads the files.
+verify_scanner_closure() {
+    verify_closure_member "$gitleaks_script" "scripts/gitleaks-scan.sh"
+    verify_closure_member "$gitleaks_config" ".gitleaks.toml"
+    verify_closure_member "$(dirname "$gitleaks_script")/summarize-gitleaks.mjs" "scripts/summarize-gitleaks.mjs"
+    verify_closure_gitleaksignore
 }
 
 # ---------------------------------------------------------------------------
@@ -1124,11 +1135,15 @@ esac
 # (Codex cloud review, confirmed).
 #
 # The scanner's own closure members (--gitleaks-script/--gitleaks-config/
-# .gitleaksignore/summarize-gitleaks.mjs) are verified separately, much
-# further below, immediately before the scan reads them rather than here —
-# see the comment there for why.
+# .gitleaksignore/summarize-gitleaks.mjs) are verified here too, so the
+# ENTIRE closure dependency set is proved before the gate runs: a missing
+# or substituted scanner member is refused in seconds instead of after a
+# full round gate (harmon-devkit#791). That early check does not replace
+# the immediately-before-use check further below — see the comment there
+# for why the scanner members are verified a second time.
 closure_verify_tmp="$(mktemp)"
 trap 'rm -f "$closure_verify_tmp"' EXIT
+verify_scanner_closure
 verify_closure_member "$policy" ".devflow.toml"
 devflow_policy_canonical="$(resolve_closure_canonical \
     "ai/skills/universal/dev-flow-support/assets/devflow-policy.mjs" \
@@ -1207,27 +1222,21 @@ if ! env -u GIT_NO_REPLACE_OBJECTS task "$required_target"; then
     refuse "required target '${required_target}' failed"
 fi
 
-# The scanner's own closure members are verified here, immediately before
-# the scan reads them, rather than earlier alongside --policy/--registry
-# above (Codex cloud review, confirmed): unlike those (read during
-# resolve_policy, before the gate ever runs), gitleaks-script/
-# gitleaks-config/.gitleaksignore/summarize-gitleaks.mjs are not read
-# until the scan below, so verifying them earlier would leave exactly the
-# gate-execution window described above — a malicious gate could
-# overwrite them (they live outside the worktree, so `git status` never
-# sees it) between an early check and their actual use. Checking
-# immediately before use, against --closure-base's own immutable git
-# object, closes that regardless of when the tampering happened.
-# summarize-gitleaks.mjs (gitleaks-scan.sh's own transitive dependency,
-# resolved the same way gitleaks-scan.sh itself resolves it — relative to
-# its own directory) is now verified for the same reason toml-lite.mjs is
-# above: disclosing it as unverified was not the same as closing it.
+# The scanner's own closure members are verified AGAIN here, immediately
+# before the scan reads them (Codex cloud review, confirmed): unlike
+# --policy/--registry (read during resolve_policy, before the gate ever
+# runs), gitleaks-script/gitleaks-config/.gitleaksignore/
+# summarize-gitleaks.mjs are not read until the scan below, so the early
+# check above alone would leave exactly the gate-execution window described
+# above — a malicious gate could overwrite them (they live outside the
+# worktree, so `git status` never sees it) between that check and their
+# actual use. Checking immediately before use, against --closure-base's own
+# immutable git object, closes that regardless of when the tampering
+# happened. The early check exists only so an incomplete closure is refused
+# before the gate is spent on it.
 closure_verify_tmp="$(mktemp)"
 trap 'rm -f "$closure_verify_tmp"' EXIT
-verify_closure_member "$gitleaks_script" "scripts/gitleaks-scan.sh"
-verify_closure_member "$gitleaks_config" ".gitleaks.toml"
-verify_closure_member "$(dirname "$gitleaks_script")/summarize-gitleaks.mjs" "scripts/summarize-gitleaks.mjs"
-verify_closure_gitleaksignore
+verify_scanner_closure
 rm -f "$closure_verify_tmp"
 
 # Secret scan runs unconditionally, every push, via the closure's own
