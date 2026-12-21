@@ -3016,23 +3016,31 @@ once it is promoted.** The in-flight window the relaxation exists for is
 exactly `outcome: null`; a `capped`, `escalated`, or `abandoned` run is as
 finished as a promoted one, and a capped run that never opened a PR is the
 sharpest case — its issue comments are the only harvestable record it will
-ever have (Codex cloud-review cycle 1 on PR #800, confirmed).
+ever have (Codex cloud-review cycle 1 on PR #800, confirmed). The single
+exception is `outcome: abandoned` with a recorded abandonment ruling: for that
+case only, the missing issue-marker half of row 7 is waived for every
+adjudicated round of the run, while a round with only a pull-request marker is
+still refused, every other terminal outcome is unchanged, and an abandoned run
+can never be promoted.
 
 **Row 7 is checked in two places because it holds at two different times.**
-The document check's missing-marker half is relaxed only while `outcome` is
+The document check's missing-marker half is relaxed while `outcome` is
 **null**, since a run adjudicates a round and *then* publishes its evidence —
 an unconditional rule would fault the normal in-flight sequence rather than
-an attack. Every terminal outcome is covered, `capped`/`escalated`/
-`abandoned` as much as `ready-for-review`, exactly as the paragraph above
-says and as `checkAdjudicationEvidenceMarkers` implements. That relaxation
-still leaves the invariant unenforced at the moment it matters most, though:
-promotion is what turns the record into the durable artifact a harvester
-reads back, and validating *after* `outcome` flips is too late to stop the
-promotion (challenge round 3, confirmed). So the readiness gate applies the
-same rule as a promotion condition, from the record it already holds. The
-`pr`-without-`issue` half needs no such gate in either place: the schema has
-the rollup link *back* to the per-round comments, so it is posted after them
-and their absence is an inconsistency at any point in a run.
+an attack. Every terminal outcome is covered — `capped`, `escalated`,
+`abandoned` (without a recorded abandonment ruling), and `ready-for-review` —
+with the single exception above for `outcome: abandoned` carrying a recorded
+abandonment ruling, exactly as `checkAdjudicationEvidenceMarkers` implements
+(a round with only a pull-request marker is still refused, every other terminal
+outcome is unchanged, and an abandoned run can never be promoted). That
+relaxation still leaves the invariant unenforced at the moment it matters most,
+though: promotion is what turns the record into the durable artifact a
+harvester reads back, and validating *after* `outcome` flips is too late to
+stop the promotion (challenge round 3, confirmed). So the readiness gate
+applies the same rule as a promotion condition, from the record it already
+holds. The `pr`-without-`issue` half needs no such gate in either place: the
+schema has the rollup link *back* to the per-round comments, so it is posted
+after them and their absence is an inconsistency at any point in a run.
 
 Three further things the gate's own conditions learned from that same cycle.
 A marker satisfies row 7 only when its `run_id` is the **active run's** — the
