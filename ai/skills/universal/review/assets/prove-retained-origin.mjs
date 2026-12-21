@@ -413,6 +413,14 @@ export async function proveRetainedOrigin({
   const normalizedToolRepo = toolRepoArg ? canonicalDir(toolRepoArg, 'toolRepo') : normalizedConductorRoot
   const normalizedRunPath = canonicalFile(runPathArg, 'runPath')
 
+  const runDir = dirname(normalizedRunPath)
+  if (existsSync(join(runDir, 'branch.json'))) {
+    const commonDir = gitText(normalizedConductorRoot, ['rev-parse', '--path-format=absolute', '--git-common-dir']).trim()
+    if (!commonDir || join(realpathSync(commonDir), 'dev-flow-v2') !== realpathSync(resolve(runDir, '../..'))) {
+      fail('run record is not in the conductor repository; pass --conductor-root explicitly')
+    }
+  }
+
   const closure = extractTrustedClosure(normalizedToolRepo, verifierRef)
   try {
     const workerPath = join(closure.closureDir, WORKER_REL_PATH)

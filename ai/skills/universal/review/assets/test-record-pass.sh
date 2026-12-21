@@ -960,6 +960,19 @@ console.log('PASS: detached exact-head trusted finder execution, default and pin
     assert.doesNotMatch(failRunValRes.stderr, /UNIQUE_RUN_VALIDATOR_LEAK_TOKEN|secret-run-field|additionalProperties/);
     assert.doesNotMatch(failRunValRes.stdout, /UNIQUE_RUN_VALIDATOR_LEAK_TOKEN|secret-run-field|additionalProperties/);
   }
+  {
+    const planFilePath = join(ok.sRepo, '.git/dev-flow-v2/slates', ok.sSlate, 'plan.json');
+    const origPlanBytes = readFileSync(planFilePath);
+    const badPlanDoc = read(planFilePath);
+    badPlanDoc.UNIQUE_PLAN_VALIDATOR_LEAK_TOKEN = 'secret-plan-field';
+    put(planFilePath, badPlanDoc);
+    const failPlanValRes = runProver(ok);
+    writeFileSync(planFilePath, origPlanBytes);
+    assert.equal(failPlanValRes.status, 2);
+    assert.match(failPlanValRes.stderr, /lane binding for retained run could not be established for review round 3/);
+    assert.doesNotMatch(failPlanValRes.stderr, /UNIQUE_PLAN_VALIDATOR_LEAK_TOKEN|secret-plan-field|additionalProperties/);
+    assert.doesNotMatch(failPlanValRes.stdout, /UNIQUE_PLAN_VALIDATOR_LEAK_TOKEN|secret-plan-field|additionalProperties/);
+  }
 
   // Invariant 12: review/SKILL.md requires running recovery and publication from a default-branch checkout
   // and keeps PR #2552's abandonment step intact.
@@ -1304,7 +1317,18 @@ exec '${realGit}' "$@"
       assert.equal(noRootRes.status, 2);
       assert.match(noRootRes.stderr, /cannot establish historical base for review round 3/);
     }
-    console.log('PASS (edge case 1 / Invariant 7): catch-up before and after round, merged lane, truncated-merge refusal, and rootless-linear refusal naming round');
+    // Map with a second, intermediate null-parent entry refuses naming the round (exactly one explicit root).
+    {
+      const savedOkHeads = readFileSync(join(ok.sDir, 'heads.json'));
+      const twoRootHeads = read(join(ok.sDir, 'heads.json'));
+      twoRootHeads[ok.h1] = { parent: null };
+      put(join(ok.sDir, 'heads.json'), twoRootHeads);
+      const twoRootRes = runProver(ok);
+      writeFileSync(join(ok.sDir, 'heads.json'), savedOkHeads);
+      assert.equal(twoRootRes.status, 2);
+      assert.match(twoRootRes.stderr, /cannot establish historical base for review round 3/);
+    }
+    console.log('PASS (edge case 1 / Invariant 7): catch-up before and after round, merged lane, truncated-merge, rootless-linear, and multi-root refusals naming round');
   }
 
   // 3d. Edge Case 3: Later round that is incomplete (pending slot) or capped (slot_failures).
@@ -1420,13 +1444,35 @@ exec '${realGit}' "$@"
     const condPlanPath = join(condRepo, '.git/dev-flow-v2/slates', foreign.sSlate, 'plan.json');
     mkdirSync(dirname(condPlanPath), { recursive: true });
     put(condPlanPath, { schema: 1, slate_id: foreign.sSlate, revisions: [{ ...revContent, prev_digest: 'genesis', digest: revDigest }] });
+    // Omitting --conductor-root for a foreign-clone lane refuses in the launcher BEFORE any ls-remote or fetch.
+    {
+      const noFetchBin = join(tmp, 'no-fetch-git-bin');
+      mkdirSync(noFetchBin);
+      writeFileSync(join(noFetchBin, 'git'), `#!/usr/bin/env bash
+set -euo pipefail
+case " $* " in
+  *" ls-remote "*|*" fetch "*)
+    echo "unexpected remote git call before conductor-root check: $*" >&2
+    exit 95
+    ;;
+esac
+exec '${realGit}' "$@"
+`, { mode: 0o755 });
+      const omitCondRes = spawnSync(process.execPath, [
+        prover, '--repo-root', foreign.sRepo, '--run', join(condRunDir, 'run.json'),
+        '--stage', 'review', '--round', '3', '--head', foreign.h3,
+      ], { cwd: foreign.sRepo, env: { ...env, PATH: `${noFetchBin}:${env.PATH}` }, encoding: 'utf8' });
+      assert.equal(omitCondRes.status, 2);
+      assert.match(omitCondRes.stderr, /--conductor-root/);
+      assert.doesNotMatch(omitCondRes.stderr, /unexpected remote git call/);
+    }
     const fRes = spawnSync(process.execPath, [
       prover, '--repo-root', foreign.sRepo, '--conductor-root', condRepo, '--tool-repo', toolRepo,
       '--run', join(condRunDir, 'run.json'), '--stage', 'review', '--round', '3', '--head', foreign.h3,
     ], { cwd: condRepo, env, encoding: 'utf8' });
     assert.equal(fRes.status, 0, fRes.stderr);
     assert.equal(JSON.parse(fRes.stdout).recovered_findings[0].provenance_status, 'verified');
-    console.log('PASS (edge case 6): recovers retained round for a foreign-clone lane via --conductor-root');
+    console.log('PASS (edge case 6): foreign-clone lane refuses missing --conductor-root before any fetch and recovers when --conductor-root is supplied');
   }
 
   // 4. Owner Git safe.directory inheritance + deterministic narrative-only redaction (--redact-narrative)

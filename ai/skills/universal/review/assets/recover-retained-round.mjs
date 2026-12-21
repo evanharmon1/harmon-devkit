@@ -288,6 +288,9 @@ function resolveHistoricalHeadsChain(laneRoot, retainedHeads, head, stage, round
   if (!retainedHeads || typeof retainedHeads !== 'object' || Array.isArray(retainedHeads) || !Object.hasOwn(retainedHeads, head)) {
     fail(`heads.json is missing target head ${head}`)
   }
+  const roots = Object.keys(retainedHeads).filter(
+    (k) => retainedHeads[k] && typeof retainedHeads[k] === 'object' && !Array.isArray(retainedHeads[k]) && retainedHeads[k].parent === null,
+  )
   const roundHeadsMap = {}
   const chainOrder = []
   const seenHeads = new Set()
@@ -302,15 +305,13 @@ function resolveHistoricalHeadsChain(laneRoot, retainedHeads, head, stage, round
     chainOrder.push(cur)
     if (!Object.hasOwn(retainedHeads, cur)) {
       roundHeadsMap[cur] = { parent: null }
-      const roots = Object.keys(retainedHeads).filter(
-        (k) => SHA40.test(k) && retainedHeads[k] && typeof retainedHeads[k] === 'object' && !Array.isArray(retainedHeads[k]) && retainedHeads[k].parent === null,
-      )
-      if (roots.length === 1 && gitRaw(laneRoot, ['merge-base', '--is-ancestor', roots[0], head], { allow: [0, 1] }).status === 0) {
+      if (roots.length === 1 && SHA40.test(roots[0]) && gitRaw(laneRoot, ['merge-base', '--is-ancestor', roots[0], head], { allow: [0, 1] }).status === 0) {
         assertCommit(laneRoot, roots[0], 'heads.json root')
         historicalMergeBase = roots[0]
       } else if (
         !sawMerge
         && roots.length === 1
+        && SHA40.test(roots[0])
         && gitRaw(laneRoot, ['merge-base', '--is-ancestor', cur, roots[0]], { allow: [0, 1] }).status === 0
       ) {
         assertCommit(laneRoot, roots[0], 'heads.json root')
@@ -334,6 +335,9 @@ function resolveHistoricalHeadsChain(laneRoot, retainedHeads, head, stage, round
       roundHeadsMap[cur] = { parent: entry.parent }
       cur = entry.parent
     } else {
+      if (roots.length !== 1 || roots[0] !== cur) {
+        fail(`cannot establish historical base for ${stage} round ${round} from retained heads.json chain`)
+      }
       roundHeadsMap[cur] = { parent: null }
       historicalMergeBase = cur
       cur = null
@@ -381,9 +385,14 @@ async function runRecoveryWithClosure({
     fail(`run.json does not record stage ${stage}`)
   }
 
-  const lane = existsSync(join(runDir, 'branch.json'))
-    ? branchHead(runDir, normalizedConductorRoot)
-    : { repoRoot: normalizedRepoRoot, head: null }
+  let lane = { repoRoot: normalizedRepoRoot, head: null }
+  if (existsSync(join(runDir, 'branch.json'))) {
+    try {
+      lane = branchHead(runDir, normalizedConductorRoot)
+    } catch {
+      fail(`lane binding for retained run could not be established for ${stage} round ${round}`)
+    }
+  }
   const laneRoot = canonicalDir(lane.repoRoot, 'laneRoot')
   assertCleanGit(laneRoot)
 
