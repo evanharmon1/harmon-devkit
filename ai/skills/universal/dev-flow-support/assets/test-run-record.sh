@@ -5854,3 +5854,106 @@ JS
     (cd "$repo" && node "$writer" lock release --slate "$ab_slate" --session alice --owner-token "$(token_for "$ab_slate")") >/dev/null
     pass "close --outcome abandoned --ruling accepts a maintainer ruling in place of missing round evidence and can never satisfy a promotion gate"
 )
+
+# harmon-devkit#2551: repeating an identical `close --outcome abandoned --ruling`
+# succeeds after the first close archived the orchestrator attempt directory,
+# while differing bytes and missing paths outside that directory are still refused.
+(
+    repo="$tmp/abandoned-ruling-archived-retry-repo"
+    git init -q -b main "$repo"
+    cp "$asset_dir/../../../../../agent-registry.json" "$repo/agent-registry.json"
+    git -C "$repo" add agent-registry.json
+    git -C "$repo" -c user.name=test -c user.email=test@example.test commit -qm 'init'
+    git -C "$repo" remote add origin https://github.com/example/repo
+    git -C "$repo" update-ref refs/remotes/origin/main HEAD
+    git -C "$repo" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
+    state="$repo/.git/dev-flow-v2"
+    ab_run="run-abandoned-archived-2551"
+    ab_slate="s-abandoned-2551"
+    new_run "$ab_run"
+    write_plan "$ab_slate" "2551:$ab_run"
+    acquire "$ab_slate" alice
+    ab_rr() {
+        (cd "$repo" && RUN_RECORD_OWNER_TOKEN="$(token_for "$ab_slate")" \
+            node "$writer" "$@" --slate "$ab_slate" --session alice --run-id "$ab_run")
+    }
+    ab_dir="$state/runs/$ab_run"
+    resolve_fixture_policy "$ab_dir/policy.json" 0
+    ab_head="$(git -C "$repo" rev-parse HEAD)"
+    git -C "$repo" branch "fixture-$ab_run" "$ab_head"
+    ab_rr transition --stage claim --exit "claimed" --at 2026-01-01T00:00:10Z >/dev/null
+    ab_rr transition --stage implement --exit "impl" --at 2026-01-01T00:00:20Z >/dev/null
+    ab_rr transition --stage verify --exit "verified" --at 2026-01-01T00:00:30Z >/dev/null
+    ab_rr transition --stage challenge --exit "enter challenge" --at 2026-01-01T00:00:40Z >/dev/null
+    ab_pass="$tmp/ab-2551-challenge-r1.json"
+    jq -n --arg run "$ab_run" --arg head "$ab_head" '{
+        schema: 2, role: "challenger", status: "completed", head: $head,
+        produced_at: "2026-01-01T00:00:45Z",
+        producer: { harness: "codex-cli", model: "fixture-model", tier: "apex" },
+        run: { run_id: $run, initiated_by: "human" },
+        payload: {
+            stage: "challenge", round: 1, reviewed_head: $head,
+            finder: "codex-adversarial", slot: "codex-adversarial",
+            findings: [], counts: { P0: 0, P1: 0, P2: 0, P3: 0 },
+            attack_scenarios: [{ id: "as-1", description: "fixture", outcome: "held", finding_id: null }]
+        }
+    }' >"$ab_pass"
+    ab_rr receipt --pass "$ab_pass" >/dev/null
+    ab_adj="$tmp/ab-2551-challenge-r1-adj.json"
+    jq -n --arg run "$ab_run" --arg head "$ab_head" '{
+        schema: 2, run_id: $run, stage: "challenge", round: 1, reviewed_head: $head, adjudications: []
+    }' >"$ab_adj"
+    ab_rr adjudicate --file "$ab_adj" >/dev/null
+    advance_bound "$ab_run" challenge ab_rr transition --stage security --exit "done challenge" --at 2026-01-01T00:00:50Z >/dev/null
+
+    attempt_dir="$state/slates/$ab_slate/orchestrator/$ab_run/a1"
+    mkdir -p "$attempt_dir"
+    ruling_file="$attempt_dir/abandon-ruling.md"
+    other_archived_ruling="$attempt_dir/other-ruling.md"
+    printf 'Maintainer ruling: abandon run 2551 after unrecoverable evidence loss.\n' >"$ruling_file"
+    printf 'Maintainer ruling: a different archived file in the same attempt dir.\n' >"$other_archived_ruling"
+    outside_ruling="$tmp/ab-2551-outside-different.md"
+    printf 'Maintainer ruling: different bytes outside orchestrator dir.\n' >"$outside_ruling"
+
+    # First close records the ruling snapshot and archives the attempt directory.
+    ruling_digest="$(sha256sum "$ruling_file" | awk '{print $1}')"
+    ab_rr close --outcome abandoned --exit "maintainer abandoned" --ruling "$ruling_file" --at 2026-01-01T00:02:00Z >/dev/null
+    [ ! -e "$ruling_file" ] || fail "first close did not archive ruling file out of slate orchestrator dir"
+    [ -f "$ab_dir/orchestrator/a1/abandon-ruling.md" ] || fail "archived ruling file missing under runs/<run-id>/orchestrator"
+    cmp -s "$ab_dir/orchestrator/a1/abandon-ruling.md" "$ab_dir/rulings/$ruling_digest" || fail "archived ruling differs from ruling snapshot"
+
+    # Criterion 1: identical retry with the original (now archived) path succeeds without mutating run.json.
+    before_close_sha="$(sha256sum "$ab_dir/run.json" | awk '{print $1}')"
+    ab_rr close --outcome abandoned --exit "maintainer abandoned" --ruling "$ruling_file" --at 2026-01-01T00:02:00Z >/dev/null
+    after_close_sha="$(sha256sum "$ab_dir/run.json" | awk '{print $1}')"
+    [ "$before_close_sha" = "$after_close_sha" ] || fail "idempotent abandoned close retry mutated run.json"
+
+    # Criterion 2: retry with differing bytes is refused (both archived sibling and outside file).
+    expect_refused "abandoned close retry with different archived sibling ruling refused" \
+        'without this ruling; history is never rewritten' \
+        ab_rr close --outcome abandoned --exit "maintainer abandoned" --ruling "$other_archived_ruling" --at 2026-01-01T00:02:00Z
+    expect_refused "abandoned close retry with different existing outside ruling refused" \
+        'without this ruling; history is never rewritten' \
+        ab_rr close --outcome abandoned --exit "maintainer abandoned" --ruling "$outside_ruling" --at 2026-01-01T00:02:00Z
+
+    # Missing paths outside the run's orchestrator directory (and nonexistent paths inside it) still fail.
+    expect_refused "abandoned close retry with missing path outside attempt dir refused" \
+        'ruling file not found' \
+        ab_rr close --outcome abandoned --exit "maintainer abandoned" --ruling "$tmp/missing-outside-ruling.md" --at 2026-01-01T00:02:00Z
+    expect_refused "abandoned close retry with missing path under sibling run dir refused" \
+        'ruling file not found' \
+        ab_rr close --outcome abandoned --exit "maintainer abandoned" --ruling "$state/slates/$ab_slate/orchestrator/${ab_run}-other/a1/abandon-ruling.md" --at 2026-01-01T00:02:00Z
+    expect_refused "abandoned close retry with nonexistent path inside attempt dir refused" \
+        'ruling file not found' \
+        ab_rr close --outcome abandoned --exit "maintainer abandoned" --ruling "$attempt_dir/never-existed.md" --at 2026-01-01T00:02:00Z
+
+    # If a file exists at the original path with differing bytes, it is read from where it is and refused.
+    mkdir -p "$attempt_dir"
+    printf 'Maintainer ruling: recreated with different bytes at original path.\n' >"$ruling_file"
+    expect_refused "abandoned close retry reads existing file at original path and refuses differing bytes" \
+        'without this ruling; history is never rewritten' \
+        ab_rr close --outcome abandoned --exit "maintainer abandoned" --ruling "$ruling_file" --at 2026-01-01T00:02:00Z
+
+    (cd "$repo" && node "$writer" lock release --slate "$ab_slate" --session alice --owner-token "$(token_for "$ab_slate")") >/dev/null
+    pass "abandoned close retry succeeds for an archived orchestrator ruling while refusing differing bytes and missing external paths"
+)

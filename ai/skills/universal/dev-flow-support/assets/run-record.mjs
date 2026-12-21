@@ -143,7 +143,7 @@ import {
   linkSync,
 } from 'node:fs'
 import { hostname, tmpdir } from 'node:os'
-import { dirname, join, relative, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { canonicalTier, validateResolvedPolicy } from './devflow-policy.mjs'
 import { RECOVERY_PREFIX, loadRunDir, recoveredRemediations, validatedIntegrationPasses } from './dev-flow-exit.mjs'
@@ -1609,7 +1609,8 @@ const MUTATORS = {
         if (record.outcome !== 'abandoned') {
           throw new Refusal(`run already ended with outcome ${record.outcome}; --ruling is accepted only for abandoned`)
         }
-        const ruling = prepareAbandonedRuling(context.common, record.run_id, args.ruling)
+        const rulingPath = resolveArchivedAbandonedRuling(context.root, context.slate, record.run_id, args.ruling)
+        const ruling = prepareAbandonedRuling(context.common, record.run_id, rulingPath)
         if (!(record.interventions ?? []).some((entry) => entry.kind === 'other' && entry.note === ruling.note)) {
           throw new Refusal('run already closed as abandoned without this ruling; history is never rewritten')
         }
@@ -1640,13 +1641,57 @@ const MUTATORS = {
   },
 }
 
+function orchestratorArchivePaths(root, slate, runId) {
+  return {
+    source: join(root, 'slates', slate, 'orchestrator', runId),
+    target: join(root, 'runs', runId, 'orchestrator'),
+  }
+}
+
+function canonicalizeMissingPath(target) {
+  let current = resolve(target)
+  const suffix = []
+  for (;;) {
+    try {
+      return join(realpathSync(current), ...suffix)
+    } catch (error) {
+      if (error.code !== 'ENOENT') return null
+      const parent = dirname(current)
+      if (parent === current) return join(current, ...suffix)
+      suffix.unshift(basename(current))
+      current = parent
+    }
+  }
+}
+
+// On a retry of `close --outcome abandoned --ruling`, a missing ruling path
+// that belonged to this run's archived orchestrator directory resolves to its
+// archived copy under `runs/<run-id>/orchestrator/`. Existing files and paths
+// outside that archive source keep their original path unchanged.
+function resolveArchivedAbandonedRuling(root, slate, runId, file) {
+  const resolved = resolve(file)
+  try {
+    lstatSync(resolved)
+    return file
+  } catch (error) {
+    if (error.code !== 'ENOENT') return file
+  }
+  const { source, target } = orchestratorArchivePaths(root, slate, runId)
+  const canonicalSource = canonicalizeMissingPath(source)
+  const canonicalFile = canonicalizeMissingPath(resolved)
+  if (canonicalSource === null || canonicalFile === null) return file
+  const rel = relative(canonicalSource, canonicalFile)
+  if (rel === '' || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return file
+  const archived = join(target, rel)
+  return existsSync(archived) ? archived : file
+}
+
 // archiveOrchestratorFiles — move `slates/<slate>/orchestrator/<run-id>/`
 // into `runs/<run-id>/orchestrator/`, one attempt directory at a time, and
 // refuse rather than overwrite an attempt already archived.
 export function archiveOrchestratorFiles(root, slate, runId) {
-  const source = join(root, 'slates', slate, 'orchestrator', runId)
+  const { source, target } = orchestratorArchivePaths(root, slate, runId)
   if (!existsSync(source)) return []
-  const target = join(root, 'runs', runId, 'orchestrator')
   mkdirSync(target, { recursive: true })
   const entries = readdirSync(source)
   const clashes = entries.filter((name) => existsSync(join(target, name)))
@@ -1702,7 +1747,7 @@ function recordMutation(command, args, { check = false } = {}) {
       if (retained && retained.state !== 'working') throw new Refusal('retained lane must pass reactivation admission before a fix round')
     }
     const candidate = check ? structuredClone(record) : record
-    const mutation = MUTATORS[command](candidate, args, { common, root, recordDigest, atExplicit, holdPointerLock })
+    const mutation = MUTATORS[command](candidate, args, { common, root, slate, recordDigest, atExplicit, holdPointerLock })
     if (mutation === null) return null
     const { summary: result, afterValidate = null } = typeof mutation === 'string'
       ? { summary: mutation }
