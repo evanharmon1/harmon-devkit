@@ -1082,17 +1082,35 @@ function listFlag(args, flag) {
   return items
 }
 
+// pendingRound — the round of a confidence stage the run has entered that is
+// still being collected (nextConfidenceRound's `pending`: started by a
+// receipted pass or a recorded slot failure, neither adjudicated nor
+// exhausted), with whether any pass of it is receipted; null when there is
+// none, and for a stage never entered (it has no evidence to look up).
+function pendingRound(record, runDir, stage, adjudicated) {
+  if (!record.stage_transitions.some((transition) => transition.stage === stage)) return null
+  const slots = existsSync(join(runDir, 'policy.json')) ? [...resolvedSlots(record, runDir, stage)] : []
+  const { pending } = nextConfidenceRound(record, stage, adjudicated, slots)
+  if (pending === undefined) return null
+  return { round: pending, receipted: receiptedPassNames(record).some((name) => name.startsWith(`${stage}-r${pending}-`)) }
+}
+
+function pendingRoundText({ round, receipted }) {
+  return receipted
+    ? `round ${round} is receipted but neither adjudicated nor exhausted`
+    : `round ${round} has a recorded slot failure but other slots are still outstanding, so it is neither adjudicated nor exhausted`
+}
+
 // unresolvedEvidence — what a directive leaving or reopening `stage` without
-// ending it would orphan, or null: a round still being collected (receipted,
-// neither adjudicated nor exhausted — nextConfidenceRound's `pending`), or a
-// finding received in a never-adjudicated round (one a finder's exhaustion
+// ending it would orphan, or null: a round still being collected
+// (pendingRound — receipted, or started only by a recorded slot failure), or
+// a finding received in a never-adjudicated round (one a finder's exhaustion
 // closed) that no directive has carried. Adjudicated rounds, carried
 // findings and exhausted rounds that received none are resolved.
 function unresolvedEvidence(record, runDir, stage) {
   const adjudicated = adjudicatedRounds(runDir, stage)
-  const slots = existsSync(join(runDir, 'policy.json')) ? [...resolvedSlots(record, runDir, stage)] : []
-  const { pending } = nextConfidenceRound(record, stage, adjudicated, slots)
-  if (pending !== undefined) return `round ${pending} is receipted but neither adjudicated nor exhausted`
+  const pending = pendingRound(record, runDir, stage, adjudicated)
+  if (pending !== null) return pendingRoundText(pending)
   const carried = new Set(carriedFindings(record).map((entry) => entry.finding_id))
   const pattern = new RegExp(`^${stage}-r([1-9][0-9]*)-`)
   for (const name of receiptedPassNames(record)) {
@@ -1115,6 +1133,14 @@ function carriedFor(record, runDir, ended, extra = []) {
   const adjudications = runAdjudications(runDir)
   const carried = new Map()
   for (const stage of ended) {
+    // A round started only by a slot failure, its other slots outstanding,
+    // has nothing to carry yet but can still be completed: ending the stage
+    // now would strand it. A pending round with receipts keeps the refusal
+    // below.
+    const started = pendingRound(record, runDir, stage, adjudicatedRounds(runDir, stage))
+    if (started !== null && !started.receipted) {
+      throw new Refusal(`${stage} ${pendingRoundText(started)}; complete or exhaust it before a directive ends ${stage}`)
+    }
     const adjudicated = new Set(adjudicatedRounds(runDir, stage))
     const pattern = new RegExp(`^${stage}-r([1-9][0-9]*)-`)
     const receipted = receiptedPassNames(record).filter((name) => pattern.test(name))

@@ -134,10 +134,10 @@ write_plan() {
     ' >"$state/slates/$slate/plan.json"
 }
 
-(cd "$repo" && node "$writer" lock acquire --slate s1 --session alice --issues 21,22,23,24,25,26,27,28,29) >"$tmp/token"
+(cd "$repo" && node "$writer" lock acquire --slate s1 --session alice --issues 21,22,23,24,25,26,27,28,29,30) >"$tmp/token"
 token="$(cat "$tmp/token")"
 [[ "$token" =~ ^[0-9a-f]{64}$ ]] || fail "lock acquire printed no token"
-write_plan s1 21:run-d 22:run-e 23:run-f 24:run-g 25:run-h 26:run-i 27:run-j 28:run-k 29:run-l
+write_plan s1 21:run-d 22:run-e 23:run-f 24:run-g 25:run-h 26:run-i 27:run-j 28:run-k 29:run-l 30:run-m
 new_run run-d
 new_run run-e
 new_run run-f
@@ -147,6 +147,7 @@ new_run run-i
 new_run run-j
 new_run run-k
 new_run run-l
+new_run run-m
 
 # The fixture issue has no GitHub identity, so the best-effort stage-label
 # projection reports a skip on stderr after each committed write; drop only that.
@@ -945,5 +946,44 @@ grep -qF -- 'carries `review-r1-codex-cli-1` (P1, unadjudicated partial round)' 
 deferred="$(node "$renderer" deferred-findings --record "$grecord" 2>&1)" || fail "deferred-findings failed: $deferred"
 grep -qF -- '(P1, unadjudicated partial round) — carried: directive #0' <<<"$deferred" || fail "the deferred finding's priority text differs: $deferred"
 pass "a reported carry renders its priority as unadjudicated in the directive line, the ledger and the deferred findings alike"
+
+# -- a round started only by a slot failure is still being collected ---------
+# run-m: review round 1 has gemini-cli's recorded failure and no receipt yet;
+# codex-cli is still outstanding. No directive may place an epoch boundary
+# above it — not a redirect away, not an explicit end, not a reopen — while
+# the round can still be completed; once it is exhausted, redirecting is legal.
+m_run="$state/runs/run-m/run.json"
+for step in "claim:kicked:00:01" "implement:claimed:00:02" "verify:implemented:00:03" "challenge:verified:00:04"; do
+    IFS=: read -r stage exit mm ss <<<"$step"
+    rr transition --run-id run-m --stage "$stage" --exit "$exit" --at "2026-01-01T00:${mm}:${ss}Z" >/dev/null
+done
+advance run-m challenge --stage review --exit converged --at 2026-01-01T00:00:05Z >/dev/null
+printf '%s\n' '{"stages":{"review":{"finders":["codex-cli","gemini-cli"]}}}' >"$state/runs/run-m/policy.json"
+jq --slurpfile fixture "$partial/run/run.json" '.slot_failures = $fixture[0].slot_failures' "$m_run" >"$tmp/m.json" && mv "$tmp/m.json" "$m_run"
+started="review round 1 has a recorded slot failure but other slots are still outstanding, so it is neither adjudicated nor exhausted"
+cp "$m_run" "$tmp/m-before.json"
+expect_refused "redirect away from a failure-only round" "$started" \
+    rr directive --run-id run-m --kind move-to-stage --to-stage implement --actor maintainer --source s \
+    --instruction 'Go fix first.' --head "$(head_of run-m)" --at 2026-01-01T00:00:06Z
+expect_refused "explicit end over a failure-only round" "$started" \
+    rr directive --run-id run-m --kind stop-stage --to-stage security --actor maintainer --source s \
+    --instruction 'Stop review.' --head "$(head_of run-m)" --at 2026-01-01T00:00:06Z
+cmp -s "$m_run" "$tmp/m-before.json" || fail "a refused directive over a failure-only round changed run.json"
+# Leaving by the default flow stays open; reopening by directive does not, after a restart too.
+rr transition --run-id run-m --stage implement --exit fixing --at 2026-01-01T00:00:07Z >/dev/null
+[ "$(dstate run-m | jq -c '[.open_stage, .pending_destination]')" = '["implement",null]' ] || fail "a fresh reader misread run-m"
+expect_refused "reopen above a failure-only round" "$started" \
+    rr directive --run-id run-m --kind move-to-stage --to-stage review --actor maintainer --source s \
+    --instruction 'Back to review.' --head "$(head_of run-m)" --at 2026-01-01T00:00:08Z
+rr transition --run-id run-m --stage verify --exit green --at 2026-01-01T00:00:08Z >/dev/null
+rr transition --run-id run-m --stage review --exit green --at 2026-01-01T00:00:09Z >/dev/null
+[ "$(jq -c '.stage_transitions[-1].epoch.number' "$m_run")" = 1 ] || fail "the default re-entry left epoch 1"
+# The remaining slot exhausts too: the round is closed, nothing was received, and leaving is legal.
+jq '.slot_failures += [{stage: "review", round: 1, slot: "codex-cli", reason: "finder_unavailable", head: .slot_failures[0].head}]' \
+    "$m_run" >"$tmp/m.json" && mv "$tmp/m.json" "$m_run"
+rr directive --run-id run-m --kind move-to-stage --to-stage implement --actor maintainer --source s \
+    --instruction 'Both finders are down; go fix first.' --head "$(head_of run-m)" --at 2026-01-01T00:00:10Z >/dev/null ||
+    fail "leaving a fully exhausted round with no findings was refused"
+pass "a round started only by a slot failure blocks a redirect away, an explicit end and a reopen, before and after a restart, until it is exhausted"
 
 echo "test-directives: all checks passed"
