@@ -103,20 +103,23 @@ export function childEnv({ isolateDiff = false } = {}) {
   return env
 }
 
-export function gitRaw(repoRoot, args, { encoding = 'utf8', allow = [0], isolateDiff = false, timeout } = {}) {
+export function gitRaw(repoRoot, args, { encoding = 'utf8', allow = [0], isolateDiff = false, timeout = GIT_NETWORK_TIMEOUT_MS } = {}) {
   const absRoot = canonicalDir(repoRoot, 'repoRoot')
   const res = spawnSync('git', ['--no-replace-objects', '-C', absRoot, ...args], {
     cwd: absRoot,
     env: childEnv({ isolateDiff }),
     encoding: encoding === 'buffer' ? 'buffer' : 'utf8',
     maxBuffer: MAX_GIT_BUFFER,
-    ...(timeout !== undefined ? { timeout } : {}),
+    timeout,
   })
   if (res.error || !allow.includes(res.status)) {
     let cmd = args[0] ?? ''
     for (let i = 0; i < args.length; i += 1) {
       if (args[i] === '-c') { i += 1; continue }
       if (!args[i].startsWith('-')) { cmd = args[i]; break }
+    }
+    if (res.error?.code === 'ETIMEDOUT') {
+      fail(`git ${cmd} timed out after ${timeout}ms`)
     }
     const err = (res.stderr ? res.stderr.toString('utf8') : '').trim() || res.error?.message || ''
     fail(`git ${cmd} failed (exit ${res.status ?? 'unknown'})${err ? `: ${err}` : ''}`)
