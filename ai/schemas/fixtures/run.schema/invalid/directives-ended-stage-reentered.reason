@@ -1,0 +1,1 @@
+$run.stage_transitions[8].stage: stage challenge was ended by directive #1 (stop-stage by evanharmon1); re-entering it needs a newer directive that names challenge as its destination

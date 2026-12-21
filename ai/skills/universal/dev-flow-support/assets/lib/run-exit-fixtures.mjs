@@ -480,6 +480,8 @@ function buildTrustedClosure() {
   // caller materializes the whole asset directory, so it is always there.
   copyFileSync(path.join(SCRIPTS_DIR, "lib", "cap-authorizations.mjs"), path.join(tmp, "scripts", "lib", "cap-authorizations.mjs"));
   copyFileSync(path.join(SCRIPTS_DIR, "lib", "integration-finder-requirements.mjs"), path.join(tmp, "scripts", "lib", "integration-finder-requirements.mjs"));
+  // The directive replay (harmon-devkit#1008), another deferred import.
+  copyFileSync(path.join(SCRIPTS_DIR, "lib", "directives.mjs"), path.join(tmp, "scripts", "lib", "directives.mjs"));
   return tmp;
 }
 

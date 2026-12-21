@@ -3758,6 +3758,9 @@ async function main() {
   // the same reason as the two modules above.
   const { authorizedCeiling, contiguousRounds } = await import("./lib/cap-authorizations.mjs");
   const { codexRequired } = await import("./lib/integration-finder-requirements.mjs");
+  // Human workflow directives (harmon-devkit#1008), deferred like the modules
+  // above. A stage a directive ended never yields a dispatch verdict.
+  const { directiveState, directiveLabel } = await import("./lib/directives.mjs");
 
   // --add-finder / --select-finder are repeatable and must be lifted out
   // before parseArgs, which is last-wins. See devflow-policy.mjs's own
@@ -3836,6 +3839,27 @@ async function main() {
     console.error(`dev-flow-exit: could not read --run: ${err.message}`);
     return 1;
   }
+  // The directive view every verdict below answers to. An inconsistent
+  // directives[] array is indeterminate: no verdict may be computed over a
+  // record whose human instructions cannot be read.
+  let directives;
+  try {
+    directives = directiveState(runDir.runRecord);
+  } catch (err) {
+    return indeterminate(args, err.message, "directives-inconsistent");
+  }
+  const closedBy = directives.cancelled ?? directives.ended.get(args.stage) ?? null;
+  // `continue` (and the verification projection's `dispatch`) would authorize
+  // more work in a stage the operator ended; retrospective verdicts and an
+  // adjudication of an already-receipted round stay readable.
+  const refuseClosedDispatch = (verdict) =>
+    closedBy && (verdict.outcome === "continue" || verdict.action === "dispatch")
+      ? indeterminate(
+          args,
+          `${args.stage} was ended by ${directiveLabel(closedBy)} — no further ${args.stage} work is dispatched without a newer directive that reopens it`,
+          "stage-ended-by-directive",
+        )
+      : null;
 
   // The integration stage has its own self-contained computation (see
   // computeIntegrationExit). It branches off here, before any of the
@@ -3860,6 +3884,8 @@ async function main() {
       if (err instanceof ExitIndeterminate) return indeterminate(args, err.message, err.code ?? null);
       throw err;
     }
+    const refusedIntegration = refuseClosedDispatch(verdict);
+    if (refusedIntegration !== null) return refusedIntegration;
     if (args.json) console.log(JSON.stringify(verdict, null, 2));
     else console.log(`integration: ${verdict.outcome} (${verdict.reason}) rounds_counted=${verdict.rounds_counted} next_round=${verdict.next_round ?? "-"}`);
     return exitCodeForVerdict(verdict);
@@ -4086,6 +4112,9 @@ async function main() {
       // security -> implement -> verify -> security back into security.
       if (resolved.rounds[skipped] === 0) continue;
       if (transitionStages.slice(0, i).some((t) => t.stage === skipped)) continue;
+      // A stage an attributable directive ended (skip-stage, harmon-devkit#1008)
+      // was skipped on a human instruction, not by the default flow.
+      if (directives.everEnded.has(skipped)) continue;
       return indeterminate(
         args,
         `the trusted receipt sequence records a "verify" -> "${transitionStages[i].stage}" transition with no earlier transition into "${skipped}", but the resolved ${skipped} cap is ${resolved.rounds[skipped]} (not disabled) — stage-skipping is legal only under a cap-0 policy for every stage the edge bypasses`,
@@ -4501,6 +4530,9 @@ async function main() {
       verification.action = "report-only";
       verification.retrospective = true;
     }
+    const refusedVerification = refuseClosedDispatch(verification);
+    if (refusedVerification !== null) return refusedVerification;
+    if (closedBy) verification.ended_by_directive = closedBy.seq;
     if (args.json) console.log(JSON.stringify(verification, null, 2));
     else console.log(`${args.stage}: ${verification.outcome} (${verification.reason})`);
     return incompleteRound ? EXIT_CODES.capped : 0;
@@ -4534,6 +4566,10 @@ async function main() {
   // superseded stage is a legitimate retrospective read, not an
   // authorization to dispatch — see stale-pass-after-stage-moved-on.
   // Shepherd-stage cloud finding, confirmed.
+  // A directive-ended stage is reported as such first: it names the
+  // instruction a resumed session must not override (harmon-devkit#1008).
+  const refusedVerdict = refuseClosedDispatch(verdict);
+  if (refusedVerdict !== null) return refusedVerdict;
   if (activeStage !== null && args.stage !== activeStage && activeStage !== "challenge" && verdict.outcome === "continue") {
     return indeterminate(
       args,
@@ -4541,6 +4577,8 @@ async function main() {
     );
   }
 
+  // Additive: the directive that ended this stage, for a retrospective read.
+  if (closedBy) verdict.ended_by_directive = closedBy.seq;
   verdict.corrections = corrections;
   verdict.diagnostics = diagnostics;
   // applyVerification() already computed these per finding; corrections[]

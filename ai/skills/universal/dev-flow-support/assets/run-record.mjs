@@ -18,6 +18,12 @@
 //                               [--finder-state SLUG=CANONICAL_PATH]...
 //   run-record.mjs recover-remediation --slate ID --session ID --run-id ID --transition-index N
 //                                     --remediation-head SHA --remediation-findings ID,ID,... [--at TS]
+//   run-record.mjs directive    --slate ID --session ID --run-id ID
+//                               --kind stop-stage|skip-stage|move-to-stage|extend-cap|cancel-workflow
+//                               --actor ID --instruction TEXT --source TEXT --head SHA
+//                               [--to-stage STAGE] [--end STAGE,...] [--cap-stage STAGE --cap-round N]
+//                               [--carry FINDING_ID,...] [--at TS]
+//   run-record.mjs directive-state --run-id ID        (read-only JSON; no lock)
 //   run-record.mjs authorize-cap --slate ID --session ID --run-id ID --stage challenge|review|integration --round N --actor ID --instruction TEXT [--at TS]
 //   run-record.mjs upward-override --slate ID --session ID --run-id ID --stage challenge|review --round N --actor ID --instruction TEXT [--at TS]
 //                                 --policy FILE (--merge-base-policy FILE|--merge-base-policy-absent) [--repo-root DIR] [--exit-engine FILE]
@@ -107,6 +113,23 @@
 // `revoke-upward-override --grant-at <grant.at>`. Withdrawal releases only
 // that hold on advancement. Any pass that arrives still owes adjudication.
 //
+// `directive` persists an attributable human workflow instruction
+// (harmon-devkit#1008) into the append-only, hash-chained `directives[]`
+// BEFORE the transition it authorizes; lib/directives.mjs is the replay
+// every reader shares. It requires `--head` to be the live branch head, binds
+// the entry to the open stage_transitions index, ends only confidence stages
+// (`--end`; stop-stage defaults to the open stage), and computes the findings
+// it carries — every open P0/P1 of an ended stage's latest adjudicated round,
+// plus any `--carry` — refusing while a receipted round of that stage is
+// unadjudicated. extend-cap also appends the matching cap_authorizations[]
+// entry in the same write. Replaying an identical instruction on the same open
+// stage is a no-op. Afterwards `transition` refuses an ended stage (until a
+// newer directive names it as `--to-stage`) and any stage that bypasses a
+// pending destination, records each challenge/review entry's `epoch`,
+// `receipt` and `upward-override` refuse an ended stage, and after
+// cancel-workflow every write but `intervention` and `close --outcome
+// abandoned` refuses.
+//
 // `--remediation-head`/`--remediation-findings` record an integration
 // remediation push on the transition that re-enters integration after it
 // (harmon-devkit#1386): the head the push put on the branch and the
@@ -127,6 +150,18 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { validateCapAuthorizations } from './lib/cap-authorizations.mjs'
+import {
+  DIRECTIVE_CONTENT_FIELDS,
+  DIRECTIVE_KINDS,
+  directiveLabel,
+  directiveShapeErrors,
+  directiveState,
+  directiveSummary,
+  nextEpoch,
+  openFindingsForStage,
+  stageClosedBy,
+  transitionRefusal,
+} from './lib/directives.mjs'
 import {
   existsSync,
   mkdirSync,
@@ -991,6 +1026,78 @@ function closeLastExit(record, exit, { required }) {
   last.exit = exit
 }
 
+// ---------------------------------------------------------------------------
+// Human workflow directives (harmon-devkit#1008). lib/directives.mjs is the
+// one replay; every helper here turns its answer into a Refusal.
+// ---------------------------------------------------------------------------
+
+function replayed(read) {
+  try {
+    return read()
+  } catch (error) {
+    if (error instanceof Refusal || error instanceof UsageError) throw error
+    throw new Refusal(error.message)
+  }
+}
+
+// A cancelled workflow accepts only the abandoning close and plain notes.
+function refuseAfterCancel(record, command) {
+  if (['close', 'intervention'].includes(command)) return
+  const { cancelled } = replayed(() => directiveState(record))
+  if (cancelled) throw new Refusal(`the workflow was cancelled by ${directiveLabel(cancelled)}; only \`close --outcome abandoned\` remains`)
+}
+
+// The run-wide round count of a confidence stage so far: the highest round
+// any receipted pass or recorded slot failure names.
+function stageInvocations(record, stage) {
+  const pattern = new RegExp(`^${stage}-r([1-9][0-9]*)-`)
+  const rounds = receiptedPassNames(record).map((name) => pattern.exec(name)).filter(Boolean).map((match) => Number(match[1]))
+  for (const failure of record.slot_failures ?? []) if (failure.stage === stage) rounds.push(failure.round)
+  return Math.max(0, ...rounds)
+}
+
+function runAdjudications(runDir) {
+  const directory = join(runDir, 'adjudications')
+  if (!existsSync(directory)) return []
+  return readdirSync(directory)
+    .filter((name) => name.endsWith('.json'))
+    .sort()
+    .map((name) => readJson(join(directory, name), 'adjudication'))
+}
+
+function listFlag(args, flag) {
+  if (args[flag] === undefined) return undefined
+  const items = args[flag].split(',').map((item) => item.trim()).filter(Boolean)
+  if (items.length === 0) throw new UsageError(`--${flag} needs one or more comma-separated values`)
+  return items
+}
+
+// The findings a directive carries: every open finding of every stage it
+// ends (computed, never chosen), plus any --carry the caller adds. Each keeps
+// the priority its round adjudicated. A receipted round of an ended stage
+// that has no adjudication yet would lose its findings, so it refuses.
+function carriedFor(record, runDir, ended, extra = []) {
+  const adjudications = runAdjudications(runDir)
+  const carried = new Map()
+  for (const stage of ended) {
+    const adjudicated = new Set(adjudicatedRounds(runDir, stage))
+    const pattern = new RegExp(`^${stage}-r([1-9][0-9]*)-`)
+    const pending = receiptedPassNames(record).map((name) => pattern.exec(name)).filter(Boolean).map((match) => Number(match[1]))
+      .find((round) => !adjudicated.has(round))
+    if (pending !== undefined) {
+      throw new Refusal(`${stage} round ${pending} is receipted but not adjudicated; adjudicate it before a directive ends ${stage}, so its findings are carried rather than lost`)
+    }
+    for (const entry of openFindingsForStage(adjudications, stage)) carried.set(entry.finding_id, entry)
+  }
+  const index = new Map(adjudications.flatMap((doc) => (doc.adjudications ?? []).map((entry) => [entry.finding_id, entry])))
+  for (const id of extra) {
+    const entry = index.get(id)
+    if (!entry) throw new Refusal(`--carry ${id} is not an adjudicated finding of this run`)
+    if (!carried.has(id)) carried.set(id, { finding_id: id, adjudicated_priority: entry.adjudicated_priority })
+  }
+  return [...carried.values()]
+}
+
 function rulingSuffix(common, runId, file) {
   let absolute
   try {
@@ -1356,7 +1463,7 @@ function checkAdvanceBinding(record, args, { root, recordDigest, atExplicit, hol
   if (recordDigest !== expected && last.stage === args.stage && last.exit === undefined &&
       previous?.stage === args['from-stage'] && previous.exit === args.exit && args.exit !== undefined &&
       receipt?.kind === 'transition' && receipt.stage === args.stage && receipt.entered_at === last.entered_at &&
-      Object.keys(last).length === 2 && Object.keys(receipt).length === 3) {
+      Object.keys(last).every((key) => ['stage', 'entered_at', 'epoch'].includes(key)) && Object.keys(receipt).length === 3) {
     const before = structuredClone(record)
     before.stage_transitions.pop()
     delete before.stage_transitions.at(-1).exit
@@ -1384,6 +1491,11 @@ const MUTATORS = {
     if (typeof stage !== 'string' || stage === '') throw new UsageError('--stage is required')
     if (checkAdvanceBinding(record, args, context)) return null
     guardTimestamp(record, args.at)
+    // A persisted human directive outranks the default flow (harmon-devkit#1008):
+    // an ended stage is not re-entered and a pending destination is not bypassed.
+    const directed = replayed(() => transitionRefusal(record, stage))
+    if (directed) throw new Refusal(directed)
+    const epoch = replayed(() => nextEpoch(record, stage, stageInvocations(record, stage)))
     const remediation = remediationRecord(record, stage, args)
     if (!remediation && stage === 'integration' && record.stage_transitions.some((t) => t.stage === 'integration')) {
       const runDir = join(context.root, 'runs', record.run_id)
@@ -1429,7 +1541,7 @@ const MUTATORS = {
       record.interventions.push({ kind: 'other', at: args.at, note: admission.note })
       remediation.pre_cycle = { admission_digest: admission.digest, findings: preCycle }
     }
-    record.stage_transitions.push(remediation ? { stage, entered_at: args.at, remediation } : { stage, entered_at: args.at })
+    record.stage_transitions.push({ stage, entered_at: args.at, ...(epoch ? { epoch } : {}), ...(remediation ? { remediation } : {}) })
     // dev-flow-exit reads the active stage from the receipts sequence, so the
     // transition and its receipt land in the same candidate.
     record.receipts = [...(record.receipts ?? []), { kind: 'transition', stage, entered_at: args.at }]
@@ -1445,6 +1557,65 @@ const MUTATORS = {
       throw new Refusal(error.message)
     }
     return `cap authorization (${entry.stage} round ${entry.round})`
+  },
+  // directive — persist an attributable human workflow instruction BEFORE the
+  // transition it authorizes (harmon-devkit#1008). Idempotent: replaying the
+  // same instruction against the same open stage is a no-op, so a session
+  // interrupted after this write can re-run it safely.
+  directive(record, args, context) {
+    if (record.outcome !== null) throw new Refusal(`run already ended with outcome ${record.outcome}`)
+    if (!DIRECTIVE_KINDS.includes(args.kind)) throw new UsageError(`--kind must be one of ${DIRECTIVE_KINDS.join(', ')}`)
+    for (const name of ['actor', 'instruction', 'source']) {
+      if (typeof args[name] !== 'string' || !/\S/.test(args[name])) throw new UsageError(`--${name} is required`)
+    }
+    if (typeof args.head !== 'string' || !/^[0-9a-f]{40}$/.test(args.head)) throw new UsageError('--head must be the 40-hex branch head the instruction was given against')
+    const capFlags = ['cap-stage', 'cap-round'].filter((name) => args[name] !== undefined)
+    if (args.kind === 'extend-cap' ? capFlags.length !== 2 : capFlags.length !== 0) {
+      throw new UsageError('--cap-stage and --cap-round are given together, for extend-cap only')
+    }
+    if (args.kind === 'extend-cap' && !/^[1-9][0-9]*$/.test(args['cap-round'])) throw new UsageError('--cap-round must be a positive integer')
+    guardTimestamp(record, args.at)
+    const index = record.stage_transitions.length - 1
+    const open = record.stage_transitions[index]
+    if (isBefore(args.at, open.entered_at)) throw new Refusal(`${args.at} is before the open stage ${open.stage} began (${open.entered_at})`)
+    const state = replayed(() => directiveState(record))
+    if (state.cancelled) throw new Refusal(`the workflow was cancelled by ${directiveLabel(state.cancelled)}; no directive follows it`)
+    const runDir = join(context.root, 'runs', record.run_id)
+    const ended = listFlag(args, 'end') ?? (args.kind === 'stop-stage' ? [open.stage] : [])
+    const content = {
+      kind: args.kind, actor: args.actor, instruction: args.instruction, source: args.source, at: args.at, head: args.head,
+      transition_index: index, from_stage: open.stage, to_stage: args['to-stage'] ?? null, ended_stages: ended,
+      cap: args.kind === 'extend-cap' ? { stage: args['cap-stage'], round: Number(args['cap-round']) } : null,
+      carried_findings: [],
+    }
+    const shape = directiveShapeErrors(content, 'directive').filter((error) => !error.includes('carried_findings'))
+    if (shape.length > 0) throw new UsageError(shape.join('; '))
+    content.carried_findings = carriedFor(record, runDir, ended, listFlag(args, 'carry') ?? [])
+    const carryErrors = directiveShapeErrors(content, 'directive')
+    if (carryErrors.length > 0) throw new Refusal(carryErrors.join('; '))
+    // A replay after a crash is the same instruction on the same open stage.
+    // Compared before the head check: the fix push that follows a directive
+    // moves the head, and must not turn a retry into a refusal.
+    const comparable = (entry) => canonicalJson(Object.fromEntries(DIRECTIVE_CONTENT_FIELDS.filter((field) => field !== 'at').map((field) => [field, entry[field]])))
+    if ((record.directives ?? []).some((entry) => comparable(entry) === comparable(content))) return null
+    const { head } = branchHead(runDir)
+    if (head !== args.head) {
+      throw new Refusal(`--head ${args.head} is not the branch head ${head}; the instruction was given against another head — confirm it with the operator at ${head}`)
+    }
+    record.directives = appendChain(record.directives ?? [], DIRECTIVE_CONTENT_FIELDS, content)
+    if (content.kind === 'extend-cap') {
+      // The cap predicate reads cap_authorizations[] only; the projection
+      // lands in the same validated write.
+      record.cap_authorizations = [...(record.cap_authorizations ?? []),
+        { stage: content.cap.stage, round: content.cap.round, actor: content.actor, instruction: content.instruction, at: content.at }]
+      try {
+        validateCapAuthorizations(record)
+      } catch (error) {
+        throw new Refusal(error.message)
+      }
+    }
+    replayed(() => directiveState(record))
+    return `${directiveLabel(record.directives.at(-1))}`
   },
   'revoke-upward-override'(record, args, context) {
     return MUTATORS['upward-override'](record, args, context, true)
@@ -1468,6 +1639,10 @@ const MUTATORS = {
     const last = record.stage_transitions.at(-1)
     if (last.stage !== stage || last.exit !== undefined) throw new Refusal(`stage ${stage} is not the run's open stage (${last.stage})`)
     const runDir = join(root, 'runs', record.run_id)
+    // An extra pass is more work in the stage: a stage a directive ended
+    // takes none (harmon-devkit#1008). Withdrawing a grant is always allowed.
+    const closedBy = revoke ? null : replayed(() => stageClosedBy(record, stage))
+    if (closedBy) throw new Refusal(`${stage} was ended by ${directiveLabel(closedBy)}; an upward override needs a newer directive that reopens it`)
     if (revoke) {
       const grant = outstandingOverrides(record, runDir, stage).find((entry) => entry.round === round && entry.at === args['grant-at'])
       if (!grant) throw new Refusal(`no outstanding upward override for ${stage} round ${round}`)
@@ -1622,6 +1797,10 @@ const MUTATORS = {
     if (args.ruling !== undefined && args.outcome !== 'abandoned') {
       throw new UsageError('--ruling is accepted only with --outcome abandoned')
     }
+    const { cancelled } = replayed(() => directiveState(record))
+    if (cancelled && args.outcome !== 'abandoned') {
+      throw new Refusal(`the workflow was cancelled by ${directiveLabel(cancelled)}; it ends only as abandoned, not ${args.outcome}`)
+    }
     guardTimestamp(record, args.at)
     const enteredAt = record.stage_transitions.at(-1).entered_at
     if (isBefore(args.at, enteredAt)) {
@@ -1697,6 +1876,7 @@ function recordMutation(command, args, { check = false } = {}) {
       throw new Refusal(`${canonical} has no stage_transitions`)
     }
     validateFile('run', canonical, `existing ${canonical}`)
+    refuseAfterCancel(record, command)
     if (command === 'transition' && args.stage === 'implement') {
       const retained = currentPlan(root, slate)?.retained_lanes?.find((entry) => entry.lane.run_id === runId)
       if (retained && retained.state !== 'working') throw new Refusal('retained lane must pass reactivation admission before a fix round')
@@ -3323,6 +3503,11 @@ const SIDE_EFFECTS = {
     const canonical = join(runDir, 'passes', `${name}.json`)
     const receipted = receiptedPassNames(record).includes(name)
     if (receipted && existsSync(canonical) && readFileSync(canonical).equals(bytes)) return null
+    // No new evidence enters a stage a directive ended, or a cancelled run
+    // (harmon-devkit#1008): the directive was recorded only after every
+    // receipted round of that stage was adjudicated, so nothing is lost.
+    const closedBy = replayed(() => stageClosedBy(record, stage))
+    if (closedBy) throw new Refusal(`pass ${name} is not admissible: ${stage} was ended by ${directiveLabel(closedBy)}`)
     // Only an integrator result that records its collection can be a duplicate
     // wakeup; every other changed replay keeps the immutable-pass refusal.
     const collected = integrator && Boolean(envelope.payload?.collection)
@@ -4141,7 +4326,20 @@ const VALUE_FLAGS = new Set([
   'pre-cycle-verification-created-at', 'pre-cycle-verification-updated-at', 'pre-cycle-verification-digest', 'pre-cycle-batch',
   'issue', 'title', 'branch', 'base', 'policy', 'registry-revision', 'pass', 'file',
   'actor-id', 'strategy-source', 'operator-pin', 'round', 'actor', 'instruction', 'lane', 'codex-state', 'codex-repo-dir', 'state', 'authority-kind', 'authority', 'parent-authority-digest', 'repo-dir',
+  'source', 'to-stage', 'end', 'carry', 'cap-stage', 'cap-round',
 ])
+
+// directive-state — read-only: the replayed directive view of one run, the
+// JSON every later turn reads before choosing a transition (harmon-devkit#1008).
+// Takes no lock and writes nothing; an inconsistent record refuses.
+function directiveStateCommand(args) {
+  const { root } = stateRoot()
+  const runId = requireId('run-id', args['run-id'])
+  const record = readJson(join(root, 'runs', runId, 'run.json'), 'run record')
+  if (record.run_id !== runId) throw new Refusal(`run.json records run_id ${JSON.stringify(record.run_id)}, not ${runId}`)
+  const open = record.stage_transitions?.at(-1)
+  return JSON.stringify({ run_id: runId, open_stage: open?.stage ?? null, outcome: record.outcome, ...replayed(() => directiveSummary(record)) }, null, 2)
+}
 const BOOLEAN_FLAGS = new Set(['force'])
 
 export function parseFlags(argv, valueFlags = VALUE_FLAGS, booleanFlags = BOOLEAN_FLAGS, repeatable = new Set()) {
@@ -4248,6 +4446,7 @@ function main(argv) {
     if (!existsSync(planFile)) throw new Refusal(`dispatch admission: missing owner plan for slate ${slate}`)
     return withMutex(planFile, () => laneInit(args))
   }
+  if (command === 'directive-state') return directiveStateCommand(parseFlags(rest, new Set(['run-id']), new Set()))
   if (command === 'integration-review-capture') return captureIntegrationReviewAuthority(parseFlags(rest))
   if (command === 'settle-retained-review') {
     return settleRetainedReview(parseFlags(rest, new Set(['slate', 'session', 'owner-token', 'run-id', 'reason', 'parent-authority-digest', 'at']), new Set()))
@@ -4276,7 +4475,7 @@ function main(argv) {
   }
   if (Object.hasOwn(SIDE_EFFECTS, command ?? '')) return sideEffectWrite(command, parseFlags(rest))
   if (!Object.hasOwn(MUTATORS, command ?? '')) {
-    throw new UsageError('run-record.mjs transition|recover-remediation|authorize-cap|upward-override|revoke-upward-override|intervention|integration-review-capture|settle-retained-review|bind-pr|promote|close|prune [--dry-run] [--repo-root DIR]|solo-init|lane-init|receipt|adjudicate|ledger|lock … (see the header)')
+    throw new UsageError('run-record.mjs transition|directive|directive-state|recover-remediation|authorize-cap|upward-override|revoke-upward-override|intervention|integration-review-capture|settle-retained-review|bind-pr|promote|close|prune [--dry-run] [--repo-root DIR]|solo-init|lane-init|receipt|adjudicate|ledger|lock … (see the header)')
   }
   return recordMutation(command, parseScopeFlags(parseFlags(rest, VALUE_FLAGS, BOOLEAN_FLAGS, new Set(['finder-state']))))
 }

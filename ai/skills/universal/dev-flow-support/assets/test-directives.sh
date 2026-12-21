@@ -1,0 +1,434 @@
+#!/usr/bin/env bash
+# test-directives.sh — regression tests for persisted human workflow
+# directives (harmon-devkit#1008): run-record.mjs `directive`/`directive-state`,
+# the transition/receipt/override/close guards, stage epochs, the semantic
+# validator, the exit engine's dispatch refusal, the renderer's directive,
+# stage-ledger and carried-findings projections, and the stage-outcome guard.
+#
+# The acceptance cases it covers, by name: interruption immediately before
+# and after persistence, conflicting directives, a changed head, context
+# compaction (every assertion after a directive is read back by a fresh
+# process from run.json alone), and attempted default-path re-entry.
+#
+# Every writer case runs in a temporary fixture repository with a scrubbed Git
+# environment, exactly as test-run-record.sh does. Run by task test:directives.
+set -euo pipefail
+
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_PREFIX
+
+source_assets="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+source_root="$(git -C "$source_assets" rev-parse --show-toplevel)"
+
+fail() {
+    # shell-robustness: ok — always exits, so its status is never read
+    echo "TEST FAIL: $*" >&2
+    exit 1
+}
+pass() {
+    echo "  PASS: $1"
+    return 0
+}
+
+command -v jq >/dev/null 2>&1 || fail "jq is required"
+
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/directives.XXXXXX")"
+tmp="$(cd "$tmp" && pwd -P)"
+trap '[ -n "${KEEP_TMP:-}" ] || rm -rf "$tmp"' EXIT
+
+# Execute tools from a current, isolated Git root, independent of the outer branch.
+tool_root="$tmp/tool-root"
+mkdir -p "$tool_root"
+cp -R "$source_root/ai" "$tool_root/ai"
+cp "$source_root/.devflow.toml" "$source_root/agent-registry.json" "$tool_root/"
+git init -q -b main "$tool_root"
+git -C "$tool_root" add ai .devflow.toml agent-registry.json
+git -C "$tool_root" -c user.name=test -c user.email=test@example.test commit -qm 'controlled executing tools'
+git -C "$tool_root" update-ref refs/remotes/origin/main HEAD
+git -C "$tool_root" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
+assets="$tool_root/ai/skills/universal/dev-flow-support/assets"
+writer="$assets/run-record.mjs"
+validator="$assets/validate-result-schemas.mjs"
+engine="$assets/dev-flow-exit.mjs"
+renderer="$assets/render-dev-flow.mjs"
+monitor="$assets/../../orchestrate/assets/dev-flow-monitor.sh"
+
+# Lifecycle fixtures stay offline: stage-label projection reads an open issue
+# with no labels, and nothing else is reached.
+mkdir -p "$tmp/bin"
+cat >"$tmp/bin/gh" <<'GH'
+#!/usr/bin/env bash
+if [ "$1" = "label" ] && [ "$2" = "list" ]; then printf '[]\n'; else printf '%s\n' '{"state":"OPEN","labels":[]}'; fi
+GH
+chmod +x "$tmp/bin/gh"
+export PATH="$tmp/bin:$PATH"
+
+repo="$tmp/repo"
+git init -q -b main "$repo"
+git -C "$repo" config user.name t
+git -C "$repo" config user.email t@t
+git -C "$repo" commit -q --allow-empty -m init
+printf '{"trusted_orchestrator_actor_ids": [12345]}\n' >"$repo/agent-registry.json"
+git -C "$repo" add agent-registry.json
+git -C "$repo" commit -q -m registry
+git -C "$repo" update-ref refs/remotes/origin/main HEAD
+git -C "$repo" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
+state="$repo/.git/dev-flow-v2"
+
+sha256_file() {
+    if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | awk '{print $1}'; else shasum -a 256 "$1" | awk '{print $1}'; fi
+}
+
+# new_run RUN — a kicked-off record, activated on branch fixture-RUN, whose
+# branch exists in the fixture so the writer can read its live head.
+new_run() {
+    local run_id="$1" branch="fixture-$1" active_state
+    mkdir -p "$state/runs/$run_id"
+    jq -n --arg id "$run_id" '{
+      schema: 2, run_id: $id, initiated_by: "human",
+      dispatch_admission: {slate: "fixture", working: 1, in_flight: 1, at: "2026-01-01T00:00:00Z"},
+      started_at: "2026-01-01T00:00:00Z",
+      stage_transitions: [{stage: "kickoff", entered_at: "2026-01-01T00:00:00Z"}],
+      interventions: [], outcome: null, pr: null,
+      evidence_comments: [], evidence_registrations: [], pr_bindings: [],
+      outcome_transitions: [], settlements: [], promotion: null, receipts: []
+    }' >"$state/runs/$run_id/run.json"
+    printf 'fixture\n' >"$state/runs/$run_id/owner-slate"
+    active_state="$("$monitor" active-path --branch "$branch" --repo-root "$repo")"
+    "$monitor" activate --active-state "$active_state" --run-id "$run_id" --branch "$branch" \
+        --expected-predecessor absent --expected-generation 0 --registry-revision "$(git -C "$repo" rev-parse HEAD)" \
+        --writer feature-owner --repo-root "$repo" >/dev/null
+    rm "$state/runs/$run_id/owner-slate"
+    git -C "$repo" branch -f "$branch" HEAD
+    printf '{"version":1,"run_id":"%s","branch":"%s"}\n' "$run_id" "$branch" >"$state/runs/$run_id/branch.json"
+}
+
+write_plan() {
+    local slate="$1"
+    shift
+    mkdir -p "$state/slates/$slate"
+    PLAN_SLATE="$slate" PLAN_LANES="$*" PLAN_WRITER="$writer" node --input-type=module -e '
+      const { chainDigest } = await import(process.env.PLAN_WRITER)
+      const entries = process.env.PLAN_LANES.split(" ").map((pair) => pair.split(":"))
+      const policy = {
+        rigor: "deep", rigor_source: "default",
+        caps: { challenge: 1, review: 1, integration: 1, remediation: 1, min_rounds: 1, wall_clock_min: 60 },
+        breadth: { max_agent_runs: 20, max_parallel_agents: 1 },
+        strategy: "plan", strategy_source: "default",
+        role_tiers: { orchestrator: "apex", implementer: "frontier", challenger: "apex", reviewer: "frontier", integrator: "economy" },
+        operator_pins: [],
+      }
+      const plan = {
+        base_sha: "a".repeat(40), policy,
+        dispatcher: { kind: "interactive", parallel_cap: 1, foreman_max_parallel: null },
+        issues: entries.map(([n]) => ({ number: Number(n), title: `Issue ${n}`, url: `https://example.test/issues/${n}`,
+          verdict: "valid", candidate_files: [`f/${n}.txt`], blocked_by: [] })),
+        overlaps: [],
+        waves: entries.map(([n], i) => ({ number: i + 1, issues: [Number(n)] })),
+        lanes: entries.map(([n, run], i) => ({ lane: `l${n}`, issue: Number(n), wave: i + 1, branch: `${n}-l`,
+          run_id: run, fence: [{ path: `f/${n}.txt` }], expansions: [] })),
+      }
+      const at = "2026-01-01T00:00:00Z", reason = "fixture plan"
+      const digest = chainDigest({ seq: 0, plan, at, reason }, "genesis")
+      process.stdout.write(JSON.stringify({ schema: 1, slate_id: process.env.PLAN_SLATE,
+        revisions: [{ seq: 0, prev_digest: "genesis", digest, at, reason, plan }] }, null, 2) + "\n")
+    ' >"$state/slates/$slate/plan.json"
+}
+
+(cd "$repo" && node "$writer" lock acquire --slate s1 --session alice --issues 21,22) >"$tmp/token"
+token="$(cat "$tmp/token")"
+[[ "$token" =~ ^[0-9a-f]{64}$ ]] || fail "lock acquire printed no token"
+write_plan s1 21:run-d 22:run-e
+new_run run-d
+new_run run-e
+
+# The fixture issue has no GitHub identity, so the best-effort stage-label
+# projection reports a skip on stderr after each committed write; drop only that.
+rr() { (cd "$repo" && RUN_RECORD_OWNER_TOKEN="$token" node "$writer" "$@" --slate s1 --session alice) 2> >(grep -v '^stage-labels: ' >&2); }
+dstate() { (cd "$repo" && node "$writer" directive-state --run-id "$1"); }
+head_of() { git -C "$repo" rev-parse "refs/heads/fixture-$1"; }
+expect_refused() {
+    local label="$1" pattern="$2" output rc=0
+    shift 2
+    output="$("$@" 2>&1)" || rc=$?
+    [ "$rc" -eq 1 ] || fail "$label: expected refusal (exit 1), got $rc: $output"
+    grep -qF -- "$pattern" <<<"$output" || fail "$label: refusal did not mention '$pattern': $output"
+}
+no_candidates() {
+    [ -z "$(find "$state" -name '*.candidate.*')" ] || fail "$1: a candidate file was left behind"
+}
+bind() {
+    local dir="$state/runs/$1" pointer
+    pointer="$("$monitor" active-path --branch "fixture-$1" --repo-root "$repo")"
+    printf '%s\n' --from-stage "$2" --record-digest "sha256:$(sha256_file "$dir/run.json")" --generation "$(jq -r .generation "$pointer")"
+}
+advance() {
+    local run_id="$1" from="$2" binding=() line
+    shift 2
+    while IFS= read -r line; do binding+=("$line"); done < <(bind "$run_id" "$from")
+    rr transition --run-id "$run_id" "$@" "${binding[@]}"
+}
+
+d_run="$state/runs/run-d/run.json"
+e_run="$state/runs/run-e/run.json"
+
+# -- walk run-d into challenge: the first challenge entry opens epoch 1 -------
+for step in "claim:kicked:00:01" "implement:claimed:00:02" "verify:implemented:00:03" "challenge:verified:00:04"; do
+    IFS=: read -r stage exit mm ss <<<"$step"
+    rr transition --run-id run-d --stage "$stage" --exit "$exit" --at "2026-01-01T00:${mm}:${ss}Z" >/dev/null
+done
+[ "$(jq -c '.stage_transitions[-1].epoch' "$d_run")" = '{"number":1,"round":1,"invocations":0}' ] ||
+    fail "the first challenge entry did not record epoch 1, round 1, 0 invocations: $(jq -c '.stage_transitions[-1]' "$d_run")"
+[ "$(jq -c '.stage_transitions[3] | has("epoch")' "$d_run")" = false ] || fail "a verify entry recorded an epoch"
+pass "a challenge transition records its epoch, round-within-epoch and run-wide invocations"
+
+# Round 1 is receipted (a pass the orchestrator collected) but not adjudicated.
+jq '.receipts += [{kind: "pass", file: "challenge-r1-codex-adversarial"}]' "$d_run" >"$tmp/r.json" && mv "$tmp/r.json" "$d_run"
+head_d="$(head_of run-d)"
+stop=(directive --run-id run-d --kind stop-stage --to-stage review --actor maintainer --source 'operator session dec21'
+    --instruction 'Fix the round-one findings and move straight to review; no more challenge rounds.' --head "$head_d")
+
+# -- interruption immediately BEFORE persistence -----------------------------
+cp "$d_run" "$tmp/d-before.json"
+expect_refused "unadjudicated round" "challenge round 1 is receipted but not adjudicated" \
+    rr "${stop[@]}" --at 2026-01-01T00:05:00Z
+cmp -s "$d_run" "$tmp/d-before.json" || fail "a refused directive changed run.json"
+mkdir -p "$state/runs/run-d/adjudications"
+jq -n '{schema: 2, run_id: "run-d", stage: "challenge", round: 1, reviewed_head: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  adjudications: [
+    {finding_id: "challenge-r1-codex-adversarial-1", reviewer_priority: "P1", adjudicated_priority: "P1", disposition: "fix", reason: "r", evidence: "e", override: null},
+    {finding_id: "challenge-r1-codex-adversarial-2", reviewer_priority: "P2", adjudicated_priority: "P2", disposition: "decline", reason: "r", evidence: "e", override: null}
+  ]}' >"$state/runs/run-d/adjudications/challenge-r1.json"
+expect_refused "changed head" "is not the branch head" \
+    rr directive --run-id run-d --kind stop-stage --to-stage review --actor maintainer --source s --instruction i \
+    --head "$(printf 'c%.0s' {1..40})" --at 2026-01-01T00:05:00Z
+expect_refused "unknown carry" "--carry challenge-r9-x-1 is not an adjudicated finding" \
+    rr "${stop[@]}" --carry challenge-r9-x-1 --at 2026-01-01T00:05:00Z
+cmp -s "$d_run" "$tmp/d-before.json" || fail "a refused directive changed run.json"
+no_candidates "refused directives"
+[ "$(dstate run-d | jq -c '[.directives, .ended_stages, .pending_destination]')" = '[0,{},null]' ] ||
+    fail "a resumed reader saw a directive that was never persisted"
+pass "interruption before persistence: refusals (unadjudicated round, changed head, unknown carry) leave run.json byte-identical and no directive in force"
+
+# -- persistence --------------------------------------------------------------
+out="$(rr "${stop[@]}" --at 2026-01-01T00:05:00Z)"
+[[ "$out" == *"directive #0 (stop-stage by maintainer)"* ]] || fail "directive write reported: $out"
+jq -e --arg head "$head_d" '.directives == [{
+    seq: 0, kind: "stop-stage", actor: "maintainer",
+    instruction: "Fix the round-one findings and move straight to review; no more challenge rounds.",
+    source: "operator session dec21", at: "2026-01-01T00:05:00Z", head: $head, transition_index: 4,
+    from_stage: "challenge", to_stage: "review", ended_stages: ["challenge"], cap: null,
+    carried_findings: [{finding_id: "challenge-r1-codex-adversarial-1", adjudicated_priority: "P1"}],
+    prev_digest: "genesis", digest: .directives[0].digest}]' "$d_run" >/dev/null ||
+    fail "the directive did not persist every field: $(jq -c '.directives' "$d_run")"
+[ "$(jq '.stage_transitions | length' "$d_run")" = 5 ] || fail "persisting a directive also moved the run"
+[ "$(jq -r '.stage_transitions[-1] | has("exit")' "$d_run")" = false ] || fail "the directive closed the open stage itself"
+pass "a stop-stage directive persists actor, timestamp, source, head, source/destination stage and the computed carry before any transition"
+
+# -- interruption immediately AFTER persistence, then a head move ---------------
+cp "$d_run" "$tmp/d-after.json"
+[ "$(rr "${stop[@]}" --at 2026-01-01T00:05:00Z)" = "no change (already recorded)" ] || fail "an exact replay was not a no-op"
+git -C "$repo" commit -q --allow-empty -m "round-one fix"
+git -C "$repo" branch -f fixture-run-d HEAD
+[ "$(rr "${stop[@]}")" = "no change (already recorded)" ] || fail "a replay after the fix push moved the head was not a no-op"
+cmp -s "$d_run" "$tmp/d-after.json" || fail "a replay changed run.json"
+summary="$(dstate run-d)"
+[ "$(jq -c '[.open_stage, .ended_stages.challenge.seq, .pending_destination.stage, .carried_findings[0].finding_id]' <<<"$summary")" = \
+    '["challenge",0,"review","challenge-r1-codex-adversarial-1"]' ] || fail "a fresh reader did not reconstruct the directive: $summary"
+pass "interruption after persistence: a replay (same --at, or after the head moved) is a no-op, and a fresh process reconstructs the ended stage and destination from run.json alone"
+
+# -- the ended stage takes no more work --------------------------------------
+printf '%s\n' '{"role":"challenger","payload":{"stage":"challenge","round":2,"finder":"codex-adversarial"}}' >"$tmp/pass.json"
+expect_refused "receipt into an ended stage" "challenge was ended by directive #0" rr receipt --run-id run-d --pass "$tmp/pass.json"
+expect_refused "upward override of an ended stage" "challenge was ended by directive #0" \
+    rr upward-override --run-id run-d --stage challenge --round 2 --actor maintainer --instruction 'one more' \
+    --policy "$tool_root/.devflow.toml" --merge-base-policy-absent
+cmp -s "$d_run" "$tmp/d-after.json" || fail "a refused write changed run.json"
+pass "an ended stage admits no new pass and no upward override"
+
+# -- attempted default-path re-entry ------------------------------------------
+rr transition --run-id run-d --stage implement --exit "ended by directive #0" --at 2026-01-01T00:06:00Z >/dev/null
+rr transition --run-id run-d --stage verify --exit fixed --at 2026-01-01T00:07:00Z >/dev/null
+cp "$d_run" "$tmp/d-verify.json"
+expect_refused "default re-entry" "stage challenge was ended by directive #0 (stop-stage by maintainer); re-entering it needs a newer directive" \
+    rr transition --run-id run-d --stage challenge --exit green --at 2026-01-01T00:08:00Z
+expect_refused "bypassed destination" "directs the run to review; security is not on the way there" \
+    rr transition --run-id run-d --stage security --exit green --at 2026-01-01T00:08:00Z
+cmp -s "$d_run" "$tmp/d-verify.json" || fail "a refused re-entry changed run.json"
+rr transition --run-id run-d --stage review --exit green --at 2026-01-01T00:08:00Z >/dev/null
+[ "$(jq -c '.stage_transitions[-1] | [.stage, .epoch]' "$d_run")" = '["review",{"number":1,"round":1,"invocations":0}]' ] ||
+    fail "review did not open its own epoch 1"
+[ "$(dstate run-d | jq -c '.pending_destination')" = null ] || fail "reaching the destination left it pending"
+pass "after a restart the default flow cannot re-enter the ended challenge or bypass the destination; the destination opens normally"
+
+# -- conflicting directives: a newer instruction reopens, a newer one ends ----
+head_d="$(head_of run-d)"
+rr directive --run-id run-d --kind move-to-stage --to-stage challenge --actor maintainer --source 'operator session dec21' \
+    --instruction 'Actually run one more challenge pass first.' --head "$head_d" --at 2026-01-01T00:09:00Z >/dev/null
+rr transition --run-id run-d --stage implement --exit "redirected by directive #1" --at 2026-01-01T00:10:00Z >/dev/null
+rr transition --run-id run-d --stage verify --exit green --at 2026-01-01T00:11:00Z >/dev/null
+rr transition --run-id run-d --stage challenge --exit green --at 2026-01-01T00:12:00Z >/dev/null
+[ "$(jq -c '.stage_transitions[-1].epoch' "$d_run")" = '{"number":2,"round":1,"invocations":1}' ] ||
+    fail "the directive-authorized reopen did not open epoch 2 at invocation 1: $(jq -c '.stage_transitions[-1]' "$d_run")"
+rr directive --run-id run-d --kind stop-stage --to-stage review --actor maintainer --source 'operator session dec21' \
+    --instruction 'Stop challenge again; go to review.' --head "$head_d" --at 2026-01-01T00:13:00Z >/dev/null
+advance run-d challenge --stage review --exit "ended by directive #2" --at 2026-01-01T00:14:00Z >/dev/null
+# An explicit redirect into review, which already ran, is a human reopen: epoch 2.
+[ "$(jq -c '.stage_transitions[-1].epoch' "$d_run")" = '{"number":2,"round":1,"invocations":0}' ] ||
+    fail "the directive-authorized return to review did not open review epoch 2: $(jq -c '.stage_transitions[-1]' "$d_run")"
+rr transition --run-id run-d --stage implement --exit fixing --at 2026-01-01T00:15:00Z >/dev/null
+rr transition --run-id run-d --stage verify --exit green --at 2026-01-01T00:16:00Z >/dev/null
+expect_refused "re-entry after the newest directive ended it again" "stage challenge was ended by directive #2" \
+    rr transition --run-id run-d --stage challenge --exit green --at 2026-01-01T00:17:00Z
+pass "conflicting directives resolve latest-first: a newer redirect reopens challenge in epoch 2, a newer stop ends it again"
+
+# -- extend-cap projects into cap_authorizations in the same write -----------
+rr transition --run-id run-d --stage review --exit green --at 2026-01-01T00:17:00Z >/dev/null
+rr directive --run-id run-d --kind extend-cap --cap-stage review --cap-round 2 --actor maintainer --source 'operator session dec21' \
+    --instruction 'Authorize review round 2 above the cap.' --head "$head_d" --at 2026-01-01T00:18:00Z >/dev/null
+jq -e '.cap_authorizations == [{stage: "review", round: 2, actor: "maintainer", instruction: "Authorize review round 2 above the cap.", at: "2026-01-01T00:18:00Z"}]
+    and .directives[-1].cap == {stage: "review", round: 2} and .directives[-1].to_stage == null' "$d_run" >/dev/null ||
+    fail "extend-cap did not project its cap authorization"
+expect_refused "duplicate cap authorization" "duplicates cap_authorizations" \
+    rr directive --run-id run-d --kind extend-cap --cap-stage review --cap-round 2 --actor other --source s --instruction again --head "$head_d"
+pass "extend-cap records the directive and its identical cap_authorizations[] entry; the cap predicate is unchanged"
+cp "$d_run" "$tmp/d-final.json"
+
+# -- the exit engine and skip-stage -------------------------------------------
+for step in "claim:kicked:00:01" "implement:claimed:00:02" "verify:implemented:00:03"; do
+    IFS=: read -r stage exit mm ss <<<"$step"
+    rr transition --run-id run-e --stage "$stage" --exit "$exit" --at "2026-01-01T00:${mm}:${ss}Z" >/dev/null
+done
+rr directive --run-id run-e --kind skip-stage --end challenge --to-stage review --actor maintainer --source 'operator session dec21' \
+    --instruction 'Skip challenge for this docs-only change.' --head "$(head_of run-e)" --at 2026-01-01T00:04:00Z >/dev/null
+exit_engine() {
+    rc=0
+    out="$(node "$engine" --run "$state/runs/run-e" --policy "$tool_root/.devflow.toml" --current-head "$(head_of run-e)" --json "$@" 2>/dev/null)" || rc=$?
+}
+exit_engine --stage challenge
+[ "$rc" = 2 ] || fail "the exit engine computed a challenge verdict for a skipped stage (exit $rc): $out"
+[ "$(jq -r .code <<<"$out")" = stage-ended-by-directive ] || fail "the refusal carried no stage-ended-by-directive code: $out"
+exit_engine --stage challenge --verification-only
+[ "$rc" = 2 ] || fail "verification-only dispatched an ended stage (exit $rc): $out"
+rr transition --run-id run-e --stage review --exit "skipped challenge by directive #0" --at 2026-01-01T00:05:00Z >/dev/null
+exit_engine --stage review
+[ "$rc" = 0 ] && [ "$(jq -r .outcome <<<"$out")" = continue ] ||
+    fail "a directive-authorized verify -> review skip was read as illegal stage-skipping (exit $rc): $out"
+pass "the exit engine refuses to dispatch a directive-ended stage and accepts the directive-authorized skip"
+
+# -- cancel-workflow is final ---------------------------------------------------
+rr directive --run-id run-e --kind cancel-workflow --actor maintainer --source 'operator session dec21' \
+    --instruction 'Cancel this run.' --head "$(head_of run-e)" --at 2026-01-01T00:06:00Z >/dev/null
+expect_refused "transition after cancel" "cancelled by directive #1" \
+    rr transition --run-id run-e --stage implement --exit x --at 2026-01-01T00:07:00Z
+expect_refused "cap authorization after cancel" "cancelled by directive #1" \
+    rr authorize-cap --run-id run-e --stage review --round 2 --actor m --instruction i --at 2026-01-01T00:07:00Z
+expect_refused "escalated close after cancel" "it ends only as abandoned" \
+    rr close --run-id run-e --outcome escalated --exit cancelled --at 2026-01-01T00:07:00Z
+rr close --run-id run-e --outcome abandoned --exit "cancelled by directive #1" --at 2026-01-01T00:07:00Z >/dev/null
+[ "$(jq -r .outcome "$e_run")" = abandoned ] || fail "the cancelled run did not close abandoned"
+pass "after cancel-workflow nothing is entered or authorized, and the run ends only as abandoned"
+
+# -- the validator: tampering, removal, replay and epoch rules ----------------
+validate() { node "$validator" run "$1" --receipts "$1" --adjudication "$state/runs/run-d/adjudications/challenge-r1.json" 2>&1; }
+expect_invalid() {
+    local label="$1" pattern="$2" file="$3" output rc=0
+    output="$(validate "$file")" || rc=$?
+    [ "$rc" -ne 0 ] || fail "$label: the validator accepted it"
+    grep -qF -- "$pattern" <<<"$output" || fail "$label: rejection did not mention '$pattern': $output"
+}
+validate "$tmp/d-final.json" >/dev/null || fail "the writer's own record does not validate: $(validate "$tmp/d-final.json")"
+jq '.directives[0].ended_stages = []' "$tmp/d-final.json" >"$tmp/v.json"
+expect_invalid "edited directive" "directives[0].digest: does not match its own content" "$tmp/v.json"
+jq 'del(.directives[0])' "$tmp/d-final.json" >"$tmp/v.json"
+expect_invalid "removed directive" "directives" "$tmp/v.json"
+# The default-flow return to review continues epoch 2; claiming a third is a lie.
+[ "$(jq -c '.stage_transitions[-1].epoch' "$tmp/d-final.json")" = '{"number":2,"round":1,"invocations":0}' ] ||
+    fail "a default-flow re-entry did not continue the current epoch"
+jq '.stage_transitions[-1].epoch.number = 3' "$tmp/d-final.json" >"$tmp/v.json"
+expect_invalid "re-numbered epoch" "epoch.number: 3 disagrees with the directive replay (2)" "$tmp/v.json"
+jq '.stage_transitions[-1].epoch.round = 2' "$tmp/d-final.json" >"$tmp/v.json"
+expect_invalid "epoch round out of step" "within epoch 2 the round advances with invocations" "$tmp/v.json"
+jq '.stage_transitions += [{stage: "challenge", entered_at: "2026-01-01T00:19:00Z"}] | .stage_transitions[-2].exit = "x"' "$tmp/d-verify.json" >"$tmp/v.json"
+expect_invalid "hand-written re-entry" "stage challenge was ended by directive #0" "$tmp/v.json"
+jq '.cap_authorizations = []' "$tmp/d-final.json" >"$tmp/v.json"
+expect_invalid "extend-cap without its projection" "has no identical cap_authorizations[] entry" "$tmp/v.json"
+# A rescaled carry re-signed with a valid chain is still the wrong priority.
+WRITER="$writer" node --input-type=module - "$tmp/d-final.json" "$tmp/v.json" <<'NODE'
+import { readFileSync, writeFileSync } from 'node:fs'
+const { chainDigest } = await import(process.env.WRITER)
+const { DIRECTIVE_CONTENT_FIELDS } = await import(new URL('lib/directives.mjs', `file://${process.env.WRITER}`).href)
+const [source, target] = process.argv.slice(2)
+const record = JSON.parse(readFileSync(source, 'utf8'))
+record.directives[0].carried_findings[0].adjudicated_priority = 'P2'
+let prev = 'genesis'
+for (const entry of record.directives) {
+  entry.prev_digest = prev
+  entry.digest = chainDigest(Object.fromEntries(DIRECTIVE_CONTENT_FIELDS.map((field) => [field, entry[field]])), prev)
+  prev = entry.digest
+}
+writeFileSync(target, JSON.stringify(record))
+NODE
+expect_invalid "rescaled carry" "a directive never rescales a finding" "$tmp/v.json"
+pass "the validator rejects an edited or removed directive, a re-numbered epoch, a hand-written re-entry, an unprojected extend-cap and a rescaled carry"
+
+# -- the renderer: one directive line in the ledger and the handoff ----------
+record="$tmp/record"
+cp -R "$source_root/ai/schemas/fixtures/render/record" "$record"
+WRITER="$writer" node --input-type=module - "$record/run.json" <<'NODE'
+import { readFileSync, writeFileSync } from 'node:fs'
+const { chainDigest } = await import(process.env.WRITER)
+const { DIRECTIVE_CONTENT_FIELDS } = await import(new URL('lib/directives.mjs', `file://${process.env.WRITER}`).href)
+const [file] = process.argv.slice(2)
+const run = JSON.parse(readFileSync(file, 'utf8'))
+const content = {
+  kind: 'stop-stage', actor: 'maintainer', instruction: 'Fix it | then go to review', source: 'operator session',
+  at: '2026-08-30T11:30:00Z', head: '1'.repeat(40), transition_index: 4, from_stage: 'challenge', to_stage: 'review',
+  ended_stages: ['challenge'], cap: null,
+  carried_findings: [{ finding_id: 'challenge-r1-codex-cli-1', adjudicated_priority: 'P1' }],
+}
+const digest = chainDigest(Object.fromEntries(DIRECTIVE_CONTENT_FIELDS.map((field) => [field, content[field]])), 'genesis')
+run.directives = [{ seq: 0, ...content, prev_digest: 'genesis', digest }]
+writeFileSync(file, JSON.stringify(run, null, 2))
+NODE
+render() { node "$renderer" "$@" --record "$record" 2>&1; }
+deferred="$(render deferred-findings)" || fail "deferred-findings failed: $deferred"
+grep -qF -- '- [ ] `challenge-r1-codex-cli-1`' <<<"$deferred" || fail "the carried P1 is not an unchecked deferred finding: $deferred"
+grep -qF -- 'carried: directive #0 (stop-stage by maintainer)' <<<"$deferred" || fail "the carry reason is not rendered: $deferred"
+readiness="$(render readiness-input --head "$(printf '2%.0s' {1..40})")" || fail "readiness-input failed: $readiness"
+jq -e '.deferred_findings.unsettled | any(.finding_id == "challenge-r1-codex-cli-1" and .carried_by == 0 and .adjudicated_priority == "P1")' <<<"$readiness" >/dev/null ||
+    fail "readiness-input does not hold the carried finding open: $readiness"
+section="$(render directives)" || fail "directives failed: $section"
+ledger="$(render stage-ledger)" || fail "stage-ledger failed: $ledger"
+line="$(grep -F -- '- #0 ' <<<"$section" | sed 's/^- //')"
+[ -n "$line" ] || fail "the directives section rendered no directive: $section"
+grep -qF -- "| **Directive** | $line |" <<<"$ledger" || fail "the ledger's directive row is not the handoff's line
+section: $line
+ledger: $ledger"
+grep -qF -- 'Fix it \| then go to review' <<<"$line" || fail "an instruction pipe was not escaped: $line"
+grep -qF -- '| **Next** | default flow — no pending directive; never re-enter challenge without a newer directive |' <<<"$ledger" ||
+    fail "the ledger's Next row does not carry the ended stage: $ledger"
+jq '.settlements += [{finding_id: "challenge-r1-codex-cli-1", disposition: "fix", settled_at: "2026-08-30T13:08:00Z", reference: {type: "sha", value: "c0ffeec0ffeec0ffeec0ffeec0ffeec0ffeec0ff"}}]' \
+    "$record/run.json" >"$tmp/run.json" && mv "$tmp/run.json" "$record/run.json"
+deferred="$(render deferred-findings)" || fail "a carried finding's settlement was refused: $deferred"
+grep -qF -- '- [x] `challenge-r1-codex-cli-1`' <<<"$deferred" || fail "a settled carry is not checked: $deferred"
+jq '.directives[0].carried_findings[0].adjudicated_priority = "P2"' "$record/run.json" >"$tmp/run.json" && mv "$tmp/run.json" "$record/run.json"
+out="$(render deferred-findings)" && fail "the renderer accepted a tampered carry: $out"
+pass "the ledger and the PR handoff render the same persisted directive; carried findings stay unchecked until settled"
+
+# -- the stage-outcome guard --------------------------------------------------
+STAGE_OUTCOME="$assets/lib/stage-outcome.mjs" node --input-type=module - "$tmp/d-verify.json" <<'NODE'
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+const { mapStageExit } = await import(process.env.STAGE_OUTCOME)
+const record = JSON.parse(readFileSync(process.argv[2], 'utf8'))
+const context = { run: { run_id: 'run-d', generation: 1 }, head: 'a'.repeat(40), record }
+const blocked = mapStageExit('push-fix-round.sh', 0, { ...context, nextStage: 'challenge' })
+assert.equal(blocked.outcome, 'terminal-blocker')
+assert.match(blocked.next_action.reason, /ended by directive #0/)
+assert.equal(mapStageExit('push-fix-round.sh', 0, { ...context, nextStage: 'review' }).next_action.stage, 'review')
+const { record: _omitted, ...legacy } = context
+assert.equal(mapStageExit('push-fix-round.sh', 0, { ...legacy, nextStage: 'challenge' }).outcome, 'progress')
+NODE
+pass "a stage-outcome progress row never continues into a directive-ended stage when the record is supplied"
+
+echo "test-directives: all checks passed"

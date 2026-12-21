@@ -10279,7 +10279,7 @@ expect_ok "dev-flow-support: lists the run-record writer (#1296)" \
     grep -qF '| `assets/run-record.mjs` |' "$DFS_MD"
 expect_ok "dev-flow-support: lists the plan-revision writer (#1296)" \
     grep -qF '| `assets/plan-revise.mjs` |' "$DFS_MD"
-for writer_test in test-run-record.sh test-plan-revise.sh; do
+for writer_test in test-run-record.sh test-plan-revise.sh test-directives.sh; do
     expect_ok "dev-flow-support: $writer_test is wired into the Taskfile (#1296)" \
         grep -qF "./ai/skills/universal/dev-flow-support/assets/$writer_test" "$repo/Taskfile.yml"
 done

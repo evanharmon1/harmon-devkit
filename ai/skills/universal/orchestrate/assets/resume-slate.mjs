@@ -9,6 +9,7 @@ import {
   issueKey, itemKey, itemRepository, parseFlags, readJson, requireId, stateRoot, validateFile,
 } from '../../dev-flow-support/assets/run-record.mjs'
 import { authorizedCeiling } from '../../dev-flow-support/assets/lib/cap-authorizations.mjs'
+import { directiveSummary } from '../../dev-flow-support/assets/lib/directives.mjs'
 import { dispatchEvidence, effectiveFence } from '../../dev-flow-support/assets/plan-revise.mjs'
 
 const assets = dirname(fileURLToPath(import.meta.url))
@@ -71,6 +72,23 @@ function stageBudget(run, runDir, stage, cap) {
   return { cap, authorized_ceiling: ceiling, adjudicated_rounds: used, remaining, exhausted: remaining === 0, source }
 }
 
+// Human workflow directives (harmon-devkit#1008), replayed by the shared
+// reader. A resumed session reads this before choosing a transition: an
+// ended stage stays ended and a pending destination stays binding however the
+// conversation that recorded them was compacted. Compact by design: sequence
+// numbers and counts, never the instructions themselves.
+const DIRECTIVES_SOURCE = 'run.json directives[] (run-record.mjs directive-state)'
+function directivesView(run) {
+  let summary
+  try { summary = directiveSummary(run) } catch (error) { return missing(DIRECTIVES_SOURCE, error.message) }
+  return {
+    count: summary.directives, latest: summary.latest?.seq ?? null, cancelled: summary.cancelled?.seq ?? null,
+    pending_destination: summary.pending_destination ? { stage: summary.pending_destination.stage, directive: summary.pending_destination.directive.seq } : null,
+    ended_stages: Object.fromEntries(Object.entries(summary.ended_stages).map(([stage, directive]) => [stage, directive.seq])),
+    epochs: summary.epochs, carried_findings: summary.carried_findings.length, source: DIRECTIVES_SOURCE,
+  }
+}
+
 const AGENT_RUNS_SOURCE = 'runs/<run>/monitor.json agent_run_budget'
 function agentRunBudget(budget) {
   if (budget === undefined || budget === null) return missing(AGENT_RUNS_SOURCE, 'no agent-run reservation recorded')
@@ -128,6 +146,13 @@ function buildCheckpoint(ctx, plan, planDoc, planFile, blockers) {
     }
   }
   if (budgets.agent_runs.remaining === 0) condition('budget-exhausted', { stage: 'agent-runs', source: budgets.agent_runs.source })
+  const directives = directivesView(run)
+  if (directives.status === 'missing') condition('directives-inconsistent', { reason: directives.reason })
+  else {
+    if (directives.cancelled !== null) condition('workflow-cancelled', { directive: directives.cancelled })
+    if (directives.pending_destination) condition('directive-destination', directives.pending_destination)
+    if (Object.hasOwn(directives.ended_stages, summary.stage)) condition('stage-ended-by-directive', { stage: summary.stage, directive: directives.ended_stages[summary.stage] })
+  }
   const startedMs = Date.parse(run.started_at)
   const wallMinutes = caps.wall_clock_min
   const deadlineMs = Number.isFinite(startedMs) && Number.isFinite(wallMinutes) ? startedMs + wallMinutes * 60000 : null
@@ -187,7 +212,9 @@ function buildCheckpoint(ctx, plan, planDoc, planFile, blockers) {
   if (summary.outcome !== null) {
     next = summary.pr ? { action: 'observe-pr', detail: `run ended (${summary.outcome}); the bound PR keeps a retained watcher spec` }
       : { action: 'none', detail: `run ended (${summary.outcome})` }
-  } else if (wallClock.expired) next = { action: 'report-deadline-blocker', detail: 'wall-clock ceiling passed' }
+  } else if (directives.status === 'missing') next = { action: 'resolve-blocker', detail: `run.json directives[] cannot be replayed: ${directives.reason}` }
+  else if (directives.cancelled !== null) next = { action: 'close-abandoned', detail: `workflow cancelled by directive #${directives.cancelled}` }
+  else if (wallClock.expired) next = { action: 'report-deadline-blocker', detail: 'wall-clock ceiling passed' }
   else if (reservations.length > 0) next = { action: 'reconcile-reservation', detail: reservations.map(entry => entry.event).join(',') }
   else if (statusUnreliable) next = { action: 'verify-live-state', detail: 'saved lane status is stale, unverifiable or disagrees with run.json; re-read the live lane before acting' }
   else if (status?.state === 'decision-request') next = { action: 'answer-decision-request', detail: status.request_id }
@@ -208,6 +235,7 @@ function buildCheckpoint(ctx, plan, planDoc, planFile, blockers) {
     position: { stage: summary.stage, generation: summary.generation, branch: summary.branch, pr: summary.pr, retained_state: retainedState ?? null,
       heads, freshness: summary.lane_status_freshness, lane_status: status ? { state: status.state, seq: status.seq, stage: status.stage, round: status.round, updated_at: status.updated_at } : null },
     budgets,
+    directives,
     wall_clock: wallClock,
     last_completed: lastExited ? { stage: lastExited.stage, exit: lastExited.exit, entered_at: lastExited.entered_at, source: 'run.json stage_transitions' }
       : missing('run.json stage_transitions', 'no stage has exited yet'),
