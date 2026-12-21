@@ -5947,6 +5947,20 @@ JS
         'ruling file not found' \
         ab_rr close --outcome abandoned --exit "maintainer abandoned" --ruling "$attempt_dir/never-existed.md" --at 2026-01-01T00:02:00Z
 
+    # challenge-r1-codex-adversarial-1: if a symlink exists at the archived orchestrator source path,
+    # the retry refuses with not-found and does not archive anything from the symlink target.
+    decoy_dir="$tmp/ab-2551-symlink-target"
+    mkdir -p "$decoy_dir"
+    decoy_file="$decoy_dir/abandon-ruling.md"
+    printf 'Maintainer ruling: decoy file in symlink target.\n' >"$decoy_file"
+    ln -s "$decoy_dir" "$state/slates/$ab_slate/orchestrator/$ab_run"
+    expect_refused "abandoned close retry refuses when a symlink replaces the archived orchestrator dir" \
+        'ruling file not found' \
+        ab_rr close --outcome abandoned --exit "maintainer abandoned" --ruling "$ruling_file" --at 2026-01-01T00:02:00Z
+    [ -f "$decoy_file" ] || fail "retry moved a file out of the symlink target directory"
+    [ ! -e "$ab_dir/orchestrator/abandon-ruling.md" ] || fail "retry archived a decoy file from the symlink target"
+    rm "$state/slates/$ab_slate/orchestrator/$ab_run"
+
     # If a file exists at the original path with differing bytes, it is read from where it is and refused.
     mkdir -p "$attempt_dir"
     printf 'Maintainer ruling: recreated with different bytes at original path.\n' >"$ruling_file"

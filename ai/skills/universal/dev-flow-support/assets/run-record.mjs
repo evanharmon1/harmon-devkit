@@ -1666,8 +1666,9 @@ function canonicalizeMissingPath(target) {
 
 // On a retry of `close --outcome abandoned --ruling`, a missing ruling path
 // that belonged to this run's archived orchestrator directory resolves to its
-// archived copy under `runs/<run-id>/orchestrator/`. Existing files and paths
-// outside that archive source keep their original path unchanged.
+// archived copy under `runs/<run-id>/orchestrator/` only once that archive
+// source directory is gone. Existing files and paths outside that archive
+// source keep their original path unchanged.
 function resolveArchivedAbandonedRuling(root, slate, runId, file) {
   const resolved = resolve(file)
   try {
@@ -1677,6 +1678,12 @@ function resolveArchivedAbandonedRuling(root, slate, runId, file) {
     if (error.code !== 'ENOENT') return file
   }
   const { source, target } = orchestratorArchivePaths(root, slate, runId)
+  try {
+    lstatSync(source)
+    return file
+  } catch (error) {
+    if (error.code !== 'ENOENT') return file
+  }
   const canonicalSource = canonicalizeMissingPath(source)
   const canonicalFile = canonicalizeMissingPath(resolved)
   if (canonicalSource === null || canonicalFile === null) return file
