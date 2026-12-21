@@ -56,6 +56,18 @@ tree and in a consumer's flattened `.claude/skills/` one:
 A missing sibling package is a blocker, not a fallback: vendor the `universal`
 category as a unit rather than resolving a runtime path some other way.
 
+**Session preflight.** Before asking the operator any question and before
+provisioning any lane, run `kickoff/assets/session-preflight.sh` (resolved
+physically as above, passing `--slate` and `--session` when known and
+`--harness` for each harness the slate will use) without running the rest of
+`/kickoff`'s orientation or rename ritual. Run the preflight from the conductor
+checkout after the asset-freshness check passes; otherwise report it as
+`could not check`. Before the first lane is provisioned on a harness the initial
+preflight did not name, run the preflight again with `--harness` for it. Report
+every `blocker`, `warning`, `info`, and `could not check` finding immediately;
+warnings, `info`, and `could not check` results never block, and dispatch does
+not proceed while any `blocker` stands.
+
 Resolve and announce policy with `dev-flow-support/assets/devflow-policy.mjs`; record resolved
 rigor, rounds, breadth, roles, strategy, and disclosures in the run. That
 reader operates under `schema_version = 2`. A `schema_version = 3` policy is
