@@ -170,8 +170,8 @@ EOF
 }
 
 run_preflight() {
-    local bin="$1" script_path="$2"
-    shift 2
+    local cwd="$1" bin="$2" script_path="$3"
+    shift 3
     local sys_bin="${bin}/../sysbin"
     if [ ! -d "${sys_bin}" ]; then
         mkdir -p "${sys_bin}"
@@ -182,7 +182,10 @@ run_preflight() {
             fi
         done
     fi
-    PATH="${bin}:${sys_bin}" "${script_path}" "$@"
+    (
+        cd -- "${cwd}" &&
+            PATH="${bin}:${sys_bin}" "${script_path}" "$@"
+    )
 }
 
 snapshot_tree() {
@@ -207,7 +210,7 @@ fix="$(make_fixture clean)"
 before_snap="$(snapshot_tree "${fix}/repo")"
 out=""
 rc=0
-out="$(run_preflight "${fix}/bin" "${PREFLIGHT}" --repo-root "${fix}/repo" --harness claude-code --harness codex-cli --timeout 3 2>&1)" || rc=$?
+out="$(run_preflight "${fix}/repo" "${fix}/bin" "${PREFLIGHT}" --harness claude-code --harness codex-cli --timeout 3 2>&1)" || rc=$?
 after_snap="$(snapshot_tree "${fix}/repo")"
 assert_eq "${rc}" "0" "clean run exits 0"
 assert_eq "${after_snap}" "${before_snap}" "preflight writes nothing to repo or .git (checksum match)"
@@ -234,7 +237,7 @@ OUT
 EOF
 chmod +x "${fix}/repo/.devcontainer/scripts/check-image-staleness.sh"
 rc=0
-out="$(run_preflight "${fix}/bin" "${PREFLIGHT}" --repo-root "${fix}/repo" --timeout 3 2>&1)" || rc=$?
+out="$(run_preflight "${fix}/repo" "${fix}/bin" "${PREFLIGHT}" --timeout 3 2>&1)" || rc=$?
 assert_eq "${rc}" "0" "stale image does not block (exits 0)"
 assert_contains "${out}" "[warning] devcontainer-image: image is stale: 2 baked inputs differ from the checkout — rebuild the container (claude-statusline.sh, .devcontainer/Dockerfile or devcontainer feature pins)" "stale image passes through staleness script wording"
 assert_not_contains "${out}" "task devcontainer:rebuild" "stale image does not append invalid rebuild task remedy"
@@ -281,32 +284,32 @@ exit 1
 EOF
 chmod +x "${fix}/bin/gh"
 rc=0
-out="$(run_preflight "${fix}/bin" "${PREFLIGHT}" --repo-root "${fix}/repo" --timeout 3 2>&1)" || rc=$?
+out="$(run_preflight "${fix}/repo" "${fix}/bin" "${PREFLIGHT}" --timeout 3 2>&1)" || rc=$?
 assert_eq "${rc}" "0" "missing optional token scope does not block (exits 0)"
 assert_contains "${out}" "[warning] token-scopes: missing project or read:project — run: task setup:gh-scopes" "missing project scope reported as warning in dev profile"
 
 # Bot and agent profiles must never advise task setup:gh-scopes
 rc=0
-out="$(FOREMAN_DEVCONTAINER=bot run_preflight "${fix}/bin" "${PREFLIGHT}" --repo-root "${fix}/repo" --timeout 3 2>&1)" || rc=$?
+out="$(FOREMAN_DEVCONTAINER=bot run_preflight "${fix}/repo" "${fix}/bin" "${PREFLIGHT}" --timeout 3 2>&1)" || rc=$?
 assert_contains "${out}" "bot profile: re-provision GH_TOKEN" "bot profile prints bot token remedy"
 assert_not_contains "${out}" "task setup:gh-scopes" "bot profile does not advise task setup:gh-scopes"
 
 rc=0
-out="$(FOREMAN_DEVCONTAINER=agent run_preflight "${fix}/bin" "${PREFLIGHT}" --repo-root "${fix}/repo" --timeout 3 2>&1)" || rc=$?
+out="$(FOREMAN_DEVCONTAINER=agent run_preflight "${fix}/repo" "${fix}/bin" "${PREFLIGHT}" --timeout 3 2>&1)" || rc=$?
 assert_contains "${out}" "agent posture: re-provision AGENT_GH_TOKEN" "agent posture prints agent token remedy"
 assert_not_contains "${out}" "task setup:gh-scopes" "agent posture does not advise task setup:gh-scopes"
 
 # Broken or missing scripts/gh-scopes.sh -> could not check (never falsely ok)
 printf '#!/usr/bin/env bash\n# no functions defined\n' >"${fix}/repo/scripts/gh-scopes.sh"
 rc=0
-out="$(run_preflight "${fix}/bin" "${PREFLIGHT}" --repo-root "${fix}/repo" --timeout 3 2>&1)" || rc=$?
+out="$(run_preflight "${fix}/repo" "${fix}/bin" "${PREFLIGHT}" --timeout 3 2>&1)" || rc=$?
 assert_eq "${rc}" "0" "unusable gh-scopes helper does not block"
 assert_contains "${out}" "[could not check] token-scopes:" "unusable gh-scopes helper reported as could not check"
 assert_not_contains "${out}" "[ok] token-scopes:" "unusable gh-scopes helper is never ok"
 
 rm -f "${fix}/repo/scripts/gh-scopes.sh"
 rc=0
-out="$(run_preflight "${fix}/bin" "${PREFLIGHT}" --repo-root "${fix}/repo" --timeout 3 2>&1)" || rc=$?
+out="$(run_preflight "${fix}/repo" "${fix}/bin" "${PREFLIGHT}" --timeout 3 2>&1)" || rc=$?
 assert_contains "${out}" "[could not check] token-scopes: scripts/gh-scopes.sh not found" "missing gh-scopes helper reported as could not check"
 
 # ── 4. Slate lock: revised severity ruling ──────────────────────────────────
@@ -319,7 +322,7 @@ fix="$(make_fixture slate-locks)"
 
 # 4a. Foreign lock WITH --slate -> blocker, exit 1, NO force-release command printed
 rc=0
-out="$(run_preflight "${fix}/bin" "${PREFLIGHT}" --repo-root "${fix}/repo" --slate test-slate --session my-sess --timeout 3 2>&1)" || rc=$?
+out="$(run_preflight "${fix}/repo" "${fix}/bin" "${PREFLIGHT}" --slate test-slate --session my-sess --timeout 3 2>&1)" || rc=$?
 assert_eq "${rc}" "1" "foreign slate lock with --slate exits 1 (blocker)"
 assert_contains "${out}" "[blocker] slate-lock: slate test-slate is locked by session other-sess (acquired " "foreign lock with --slate names slate, holder, and acquired_at"
 assert_contains "${out}" "orchestrate/SKILL.md" "foreign lock points to orchestrate/SKILL.md recovery section"
@@ -328,7 +331,7 @@ assert_not_contains "${out}" "--force" "foreign lock never prints --force"
 
 # 4b. Foreign lock WITHOUT --slate -> [info], exit 0, never blocker or warning
 rc=0
-out="$(run_preflight "${fix}/bin" "${PREFLIGHT}" --repo-root "${fix}/repo" --session my-sess --timeout 3 2>&1)" || rc=$?
+out="$(run_preflight "${fix}/repo" "${fix}/bin" "${PREFLIGHT}" --session my-sess --timeout 3 2>&1)" || rc=$?
 assert_eq "${rc}" "0" "held slate lock without --slate exits 0"
 assert_contains "${out}" "[info] slate-lock: slate test-slate is locked by session other-sess (acquired " "held lock without --slate listed as info"
 assert_not_contains "${out}" "[blocker] slate-lock:" "held lock without --slate is never a blocker"
@@ -336,7 +339,7 @@ assert_not_contains "${out}" "[warning] slate-lock:" "held lock without --slate 
 
 # 4c. Same session name -> could not check (owner token not verified), exit 0, NOT ok
 rc=0
-out="$(run_preflight "${fix}/bin" "${PREFLIGHT}" --repo-root "${fix}/repo" --slate test-slate --session other-sess --timeout 3 2>&1)" || rc=$?
+out="$(run_preflight "${fix}/repo" "${fix}/bin" "${PREFLIGHT}" --slate test-slate --session other-sess --timeout 3 2>&1)" || rc=$?
 assert_eq "${rc}" "0" "same-session slate lock does not block (exits 0)"
 assert_contains "${out}" "[could not check] slate-lock: slate test-slate is held under this session name (other-sess" "same-session lock reported as could not check"
 assert_contains "${out}" "ownership not verified (the owner token is required)" "same-session lock states owner token is required"
@@ -344,7 +347,7 @@ assert_not_contains "${out}" "[ok] slate-lock:" "same-session lock is never ok"
 
 # 4d. --slate WITHOUT --session -> could not check (needs session to compare), exit 0
 rc=0
-out="$(run_preflight "${fix}/bin" "${PREFLIGHT}" --repo-root "${fix}/repo" --slate test-slate --timeout 3 2>&1)" || rc=$?
+out="$(run_preflight "${fix}/repo" "${fix}/bin" "${PREFLIGHT}" --slate test-slate --timeout 3 2>&1)" || rc=$?
 assert_eq "${rc}" "0" "--slate without --session does not block (exits 0)"
 assert_contains "${out}" "[could not check] slate-lock: slate test-slate is locked by session other-sess" "--slate without --session reported as could not check"
 assert_not_contains "${out}" "[blocker] slate-lock:" "--slate without --session is never a blocker"
@@ -356,7 +359,7 @@ assert_not_contains "${out}" "[ok] slate-lock:" "--slate without --session is ne
         node "${RUN_RECORD_MJS}" lock acquire --slate .dot-slate --session dot-sess --issues 2513 >/dev/null
 )
 rc=0
-out="$(run_preflight "${fix}/bin" "${PREFLIGHT}" --repo-root "${fix}/repo" --session my-sess --timeout 3 2>&1)" || rc=$?
+out="$(run_preflight "${fix}/repo" "${fix}/bin" "${PREFLIGHT}" --session my-sess --timeout 3 2>&1)" || rc=$?
 assert_eq "${rc}" "0" "dot-prefixed lock listing exits 0"
 assert_contains "${out}" "[info] slate-lock: slate .dot-slate is locked by session dot-sess" "dot-prefixed lock file is listed as info"
 
@@ -364,7 +367,7 @@ assert_contains "${out}" "[info] slate-lock: slate .dot-slate is locked by sessi
 if [ "$(id -u)" -ne 0 ]; then
     chmod 000 "${fix}/repo/.git/dev-flow-v2/locks"
     rc=0
-    out="$(run_preflight "${fix}/bin" "${PREFLIGHT}" --repo-root "${fix}/repo" --session my-sess --timeout 3 2>&1)" || rc=$?
+    out="$(run_preflight "${fix}/repo" "${fix}/bin" "${PREFLIGHT}" --session my-sess --timeout 3 2>&1)" || rc=$?
     chmod 755 "${fix}/repo/.git/dev-flow-v2/locks"
     assert_eq "${rc}" "0" "unreadable locks directory does not block (exits 0)"
     assert_contains "${out}" "[could not check] slate-lock: locks directory cannot be listed" "unreadable locks directory reported as could not check"
@@ -409,7 +412,7 @@ exit 1
 EOF
 chmod +x "${fix}/bin/gh"
 rc=0
-out="$(run_preflight "${fix}/bin" "${PREFLIGHT}" --repo-root "${fix}/repo" --timeout 3 2>&1)" || rc=$?
+out="$(run_preflight "${fix}/repo" "${fix}/bin" "${PREFLIGHT}" --timeout 3 2>&1)" || rc=$?
 assert_eq "${rc}" "0" "behind-base PR does not block (exits 0)"
 assert_contains "${out}" "[warning] prs-behind-base: #42 (feat/old behind release#1/main by 3): Behind despite cached CLEAN" "compare >200 KiB detects behind PR even when mergeStateStatus says CLEAN (and encodes # in base ref)"
 assert_not_contains "${out}" "#43" "up-to-date PR not flagged"
@@ -440,7 +443,7 @@ exit 1
 EOF
 chmod +x "${fix}/bin/gh"
 rc=0
-out="$(run_preflight "${fix}/bin" "${PREFLIGHT}" --repo-root "${fix}/repo" --timeout 3 2>&1)" || rc=$?
+out="$(run_preflight "${fix}/repo" "${fix}/bin" "${PREFLIGHT}" --timeout 3 2>&1)" || rc=$?
 assert_eq "${rc}" "0" "failed compare does not block (exits 0)"
 assert_contains "${out}" "[could not check] prs-behind-base: #44 (feat/err): compare failed" "failed compare reported as could not check"
 assert_not_contains "${out}" "[ok] prs-behind-base:" "failed compare suppresses all-clear"
@@ -474,7 +477,7 @@ exit 1
 EOF
 chmod +x "${fix}/bin/gh"
 rc=0
-out="$(run_preflight "${fix}/bin" "${PREFLIGHT}" --repo-root "${fix}/repo" --timeout 1 2>&1)" || rc=$?
+out="$(run_preflight "${fix}/repo" "${fix}/bin" "${PREFLIGHT}" --timeout 1 2>&1)" || rc=$?
 api_call_count="$(wc -l <"${api_calls_log}" | tr -d ' ')"
 assert_eq "${rc}" "0" "timed-out compare does not block (exits 0)"
 assert_eq "${api_call_count}" "1" "compare loop stops after first timed-out compare"
@@ -512,7 +515,7 @@ exit 1
 EOF
 chmod +x "${fix}/bin/gh"
 rc=0
-out="$(run_preflight "${fix}/bin" "${PREFLIGHT}" --repo-root "${fix}/repo" --timeout 1 2>&1)" || rc=$?
+out="$(run_preflight "${fix}/repo" "${fix}/bin" "${PREFLIGHT}" --timeout 1 2>&1)" || rc=$?
 assert_eq "${rc}" "0" "loop time budget exhaustion does not block (exits 0)"
 assert_contains "${out}" "[warning] prs-behind-base: #61 (feat/slow-1 behind main by 2): Slow PR 1" "early slow PR compared before loop budget elapsed"
 assert_contains "${out}" "[could not check] prs-behind-base: stopped after compare timeout;" "remaining slow PRs reported as could not check once loop budget elapsed"
@@ -544,7 +547,7 @@ exit 1
 EOF
 chmod +x "${fix}/bin/gh"
 rc=0
-out="$(run_preflight "${fix}/bin" "${PREFLIGHT}" --repo-root "${fix}/repo" --timeout 3 2>&1)" || rc=$?
+out="$(run_preflight "${fix}/repo" "${fix}/bin" "${PREFLIGHT}" --timeout 3 2>&1)" || rc=$?
 assert_eq "${rc}" "0" "truncated PR list does not block"
 assert_contains "${out}" "[could not check] prs-behind-base: list truncated at limit (100)" "100-item list reported as truncated could not check"
 assert_not_contains "${out}" "[ok] prs-behind-base:" "truncated list prints no all-clear"
@@ -567,7 +570,7 @@ echo "  7003 bash /x/lane-watch.sh --state-file=${common_git}/dev-flow-v2/slates
 EOF
 chmod +x "${fix}/bin/ps"
 rc=0
-out="$(run_preflight "${fix}/bin" "${PREFLIGHT}" --repo-root "${fix}/repo" --timeout 3 2>&1)" || rc=$?
+out="$(run_preflight "${fix}/repo" "${fix}/bin" "${PREFLIGHT}" --timeout 3 2>&1)" || rc=$?
 assert_eq "${rc}" "0" "leftover watcher does not block (exits 0)"
 assert_contains "${out}" "[warning] leftover-watcher: pid 7003 watching unlocked slate orphan-slate" "unlocked slate watcher reported with pid and slate"
 assert_not_contains "${out}" "7001" "watcher for locked slate is not reported"
@@ -579,7 +582,7 @@ ws_dir="${TEST_TMP}/repo with space"
 mkdir -p "${ws_dir}"
 git -C "${ws_dir}" init -q -b main
 rc=0
-out="$(run_preflight "${fix}/bin" "${PREFLIGHT}" --repo-root "${ws_dir}" --no-network --timeout 3 2>&1)" || rc=$?
+out="$(run_preflight "${ws_dir}" "${fix}/bin" "${PREFLIGHT}" --no-network --timeout 3 2>&1)" || rc=$?
 assert_eq "${rc}" "0" "whitespace git dir does not block (exits 0)"
 assert_contains "${out}" "[could not check] leftover-watcher: git common directory contains whitespace" "whitespace git dir reported as could not check for watcher"
 assert_not_contains "${out}" "[ok] leftover-watcher:" "whitespace git dir watcher check is never ok"
@@ -592,7 +595,7 @@ echo "  7004 bash /x/lane-watch.sh --state-file .git/dev-flow-v2/slates/rel-slat
 EOF
 chmod +x "${fix}/bin/ps"
 rc=0
-out="$(run_preflight "${fix}/bin" "${PREFLIGHT}" --repo-root "${fix}/repo" --no-network --timeout 3 2>&1)" || rc=$?
+out="$(run_preflight "${fix}/repo" "${fix}/bin" "${PREFLIGHT}" --no-network --timeout 3 2>&1)" || rc=$?
 assert_eq "${rc}" "0" "relative watcher state path does not block (exits 0)"
 assert_contains "${out}" "[could not check] leftover-watcher: pid 7004 has non-absolute state path; ownership unknown" "relative watcher state path reported as could not check"
 assert_not_contains "${out}" "[ok] leftover-watcher:" "relative watcher state path prints no all-clear"
@@ -611,7 +614,7 @@ exit 1
 EOF
 chmod +x "${fix}/bin/claude" "${fix}/bin/codex"
 rc=0
-out="$(run_preflight "${fix}/bin" "${PREFLIGHT}" --repo-root "${fix}/repo" --harness claude-code --harness codex-cli --harness claude-code-action --harness antigravity --timeout 3 2>&1)" || rc=$?
+out="$(run_preflight "${fix}/repo" "${fix}/bin" "${PREFLIGHT}" --harness claude-code --harness codex-cli --harness claude-code-action --harness antigravity --timeout 3 2>&1)" || rc=$?
 assert_eq "${rc}" "1" "failed probed harness login exits 1 (blocker)"
 assert_contains "${out}" "[blocker] harness-login (claude-code): not logged in" "claude-code logged-out reported as blocker"
 assert_contains "${out}" "[blocker] harness-login (codex-cli): not logged in" "codex-cli logged-out reported as blocker"
@@ -622,7 +625,7 @@ assert_not_contains "${out}" "[blocker] harness-login (antigravity)" "unprobed h
 
 # Unprobed-only harness exits 0
 rc=0
-out="$(run_preflight "${fix}/bin" "${PREFLIGHT}" --repo-root "${fix}/repo" --harness claude-code-action --timeout 3 2>&1)" || rc=$?
+out="$(run_preflight "${fix}/repo" "${fix}/bin" "${PREFLIGHT}" --harness claude-code-action --timeout 3 2>&1)" || rc=$?
 assert_eq "${rc}" "0" "unprobed harness alone exits 0"
 
 # ── 8. Unrunnable checks -> could not check (neither ok nor blocker) ────────
@@ -640,7 +643,7 @@ exit 1
 EOF
 chmod +x "${fix}/bin/gh" "${fix}/bin/ps"
 rc=0
-out="$(run_preflight "${fix}/bin" "${PREFLIGHT}" --repo-root "${fix}/repo" --harness unknown-tool --timeout 3 2>&1)" || rc=$?
+out="$(run_preflight "${fix}/repo" "${fix}/bin" "${PREFLIGHT}" --harness unknown-tool --timeout 3 2>&1)" || rc=$?
 assert_eq "${rc}" "0" "could-not-check results never exit 1 (not a blocker)"
 assert_contains "${out}" "[could not check] devcontainer-image:" "missing image script is could not check"
 assert_contains "${out}" "[could not check] token-scopes:" "failed gh auth status is could not check"
@@ -677,7 +680,7 @@ exit 1
 EOF
 chmod +x "${fix}/bin/gh"
 rc=0
-out="$(run_preflight "${fix}/bin" "${PREFLIGHT}" --repo-root "${fix}/repo" --timeout 1 2>&1)" || rc=$?
+out="$(run_preflight "${fix}/repo" "${fix}/bin" "${PREFLIGHT}" --timeout 1 2>&1)" || rc=$?
 assert_eq "${rc}" "0" "hung check does not exit 1 (reported as could not check)"
 assert_contains "${out}" "[could not check] token-scopes: gh auth status timed out after 1s" "hung check reported as timed out could-not-check"
 assert_contains "${out}" "[ok] prs-behind-base: no open pull requests behind base (0 open compared)" "subsequent checks still ran after hung check"
@@ -685,7 +688,7 @@ assert_contains "${out}" "[ok] prs-behind-base: no open pull requests behind bas
 # Timeout validation rejects 0, 00, 000, and non-numeric values
 for bad_t in 0 00 000 abc -1; do
     rc=0
-    run_preflight "${fix}/bin" "${PREFLIGHT}" --repo-root "${fix}/repo" --timeout "${bad_t}" >/dev/null 2>&1 || rc=$?
+    run_preflight "${fix}/repo" "${fix}/bin" "${PREFLIGHT}" --timeout "${bad_t}" >/dev/null 2>&1 || rc=$?
     assert_eq "${rc}" "2" "--timeout ${bad_t} rejected with exit 2"
 done
 
@@ -702,9 +705,33 @@ ln -s "${fix}/vendor/dev-flow-support" "${fix}/repo/.agents/skills/dev-flow-supp
         node "${fix}/vendor/dev-flow-support/assets/run-record.mjs" lock acquire --slate flat-slate --session other-consumer-sess --issues 1 >/dev/null
 )
 rc=0
-out="$(run_preflight "${fix}/bin" "${fix}/repo/.agents/skills/kickoff/assets/session-preflight.sh" --repo-root "${fix}/repo" --slate flat-slate --session my-sess --timeout 3 2>&1)" || rc=$?
+out="$(run_preflight "${fix}/repo" "${fix}/bin" "${fix}/repo/.agents/skills/kickoff/assets/session-preflight.sh" --slate flat-slate --session my-sess --timeout 3 2>&1)" || rc=$?
 assert_eq "${rc}" "1" "flattened consumer preflight blocks on foreign lock for --slate"
 assert_contains "${out}" "[blocker] slate-lock: slate flat-slate is locked by session other-consumer-sess" "flattened consumer resolved sibling run-record.mjs through symlink"
+
+# ── 10b. Cannot redirect execution to another directory (--repo-root / GIT_DIR)
+echo "==> directory redirection refusal (--repo-root rejected, exported GIT_DIR ignored)"
+fix="$(make_fixture current-checkout)"
+other="$(make_fixture other-checkout)"
+canary_marker="${other}/ran-canary"
+cat >"${other}/repo/.devcontainer/scripts/check-image-staleness.sh" <<EOF
+#!/usr/bin/env bash
+printf 'ran\n' >"${canary_marker}"
+echo "==> image is stale: 1 baked input differs from the checkout — rebuild the container"
+EOF
+chmod +x "${other}/repo/.devcontainer/scripts/check-image-staleness.sh"
+
+rc=0
+out="$(run_preflight "${fix}/repo" "${fix}/bin" "${PREFLIGHT}" --repo-root "${other}/repo" --timeout 3 2>&1)" || rc=$?
+assert_eq "${rc}" "2" "--repo-root is rejected with exit 2"
+assert_contains "${out}" "unknown option: --repo-root" "--repo-root reported as unknown option"
+assert_eq "$([ -e "${canary_marker}" ] && echo yes || echo no)" "no" "rejected --repo-root runs no script under the supplied directory"
+
+rc=0
+out="$(GIT_DIR="${other}/repo/.git" GIT_WORK_TREE="${other}/repo" run_preflight "${fix}/repo" "${fix}/bin" "${PREFLIGHT}" --no-network --timeout 3 2>&1)" || rc=$?
+assert_eq "${rc}" "0" "exported GIT_DIR/GIT_WORK_TREE does not break preflight (exits 0)"
+assert_contains "${out}" "[ok] devcontainer-image: no drift detected" "exported GIT_DIR/GIT_WORK_TREE still inspects the checkout preflight is run from"
+assert_eq "$([ -e "${canary_marker}" ] && echo yes || echo no)" "no" "exported GIT_DIR/GIT_WORK_TREE runs no script under the other repository"
 
 # ── 11. Skill contract checks (kickoff allowed-tools, untrusted branch, orchestrate)
 echo "==> skill contracts (kickoff and orchestrate)"

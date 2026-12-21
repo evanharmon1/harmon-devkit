@@ -21,7 +21,6 @@ Usage: session-preflight.sh [OPTIONS]
 Shared read-only session preflight for /kickoff and /orchestrate.
 
 Options:
-  --repo-root DIR           Repository root (defaults to git toplevel, else PWD)
   --slate ID                Slate ID to inspect for locks (default: list held locks as info)
   --session ID              Current session ID (compared against slate lock holder)
   --harness NAME            Harness login to verify (repeatable or comma-separated)
@@ -49,7 +48,6 @@ if [ -n "${SUPPORT_DIR}" ] && [ -f "${SUPPORT_DIR}/run-record.mjs" ]; then
     RUN_RECORD_MJS="${SUPPORT_DIR}/run-record.mjs"
 fi
 
-REPO_ROOT=""
 SLATE_ID=""
 SESSION_ID=""
 CHECK_TIMEOUT="${SESSION_PREFLIGHT_TIMEOUT:-5}"
@@ -68,14 +66,6 @@ add_harness_arg() {
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
-    --repo-root)
-        [ "$#" -ge 2 ] || {
-            echo "session-preflight: --repo-root requires a value" >&2
-            exit 2
-        }
-        REPO_ROOT="$2"
-        shift 2
-        ;;
     --slate)
         [ "$#" -ge 2 ] || {
             echo "session-preflight: --slate requires a value" >&2
@@ -136,18 +126,11 @@ if [ "$((10#${CHECK_TIMEOUT}))" -le 0 ]; then
 fi
 CHECK_TIMEOUT="$((10#${CHECK_TIMEOUT}))"
 
-if [ -z "${REPO_ROOT}" ]; then
-    if REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null)"; then
-        REPO_ROOT="$(cd -- "${REPO_ROOT}" && pwd -P)"
-    else
-        REPO_ROOT="$(pwd -P)"
-    fi
-else
-    if [ ! -d "${REPO_ROOT}" ]; then
-        echo "session-preflight: --repo-root does not exist: ${REPO_ROOT}" >&2
-        exit 2
-    fi
+unset GIT_DIR GIT_WORK_TREE
+if REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null)"; then
     REPO_ROOT="$(cd -- "${REPO_ROOT}" && pwd -P)"
+else
+    REPO_ROOT="$(pwd -P)"
 fi
 
 # ── Reporting counters and helpers ──────────────────────────────────────────
@@ -202,9 +185,7 @@ resolve_common_git_dir() {
 # ── Bounded command runner ──────────────────────────────────────────────────
 
 TIMEOUT_BIN=""
-if [ -n "${SESSION_PREFLIGHT_TIMEOUT_BIN:-}" ]; then
-    TIMEOUT_BIN="${SESSION_PREFLIGHT_TIMEOUT_BIN}"
-elif command -v timeout >/dev/null 2>&1; then
+if command -v timeout >/dev/null 2>&1; then
     TIMEOUT_BIN="timeout"
 elif command -v gtimeout >/dev/null 2>&1; then
     TIMEOUT_BIN="gtimeout"
