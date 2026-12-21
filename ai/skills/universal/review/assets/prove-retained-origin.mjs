@@ -37,7 +37,6 @@ const CLOSURE_CAPABILITY_MARKER = '// dev-flow-recovery-closure: v1'
 const MAX_GIT_BUFFER = 16 * 1024 * 1024
 const GIT_NETWORK_TIMEOUT_MS = 30_000
 const CONFIDENCE_STAGES = new Set(['challenge', 'review'])
-const FINAL_OUTCOMES = new Set(['continue', 'converged', 'diverging', 'capped'])
 const VALID_STATUSES = new Set(['verified', 'corrected', 'unverified'])
 const SHA40 = /^[0-9a-f]{40}$/
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
@@ -290,7 +289,7 @@ export function selectGoverningVerification(runDir, stage, { recoveryRound = nul
     verdictSameStage = verdict.stage === stage
     verdictUsable = Boolean(
       verdictSameStage
-      && FINAL_OUTCOMES.has(verdict.outcome)
+      && verdict.outcome !== 'indeterminate'
       && Array.isArray(verdict.verified_findings)
       && !(verdict.diagnostics ?? []).some((d) => d?.level === 'reject'),
     )
@@ -882,16 +881,11 @@ async function runRecoveryWithClosure({
     fail(`finding ${findingId} is not unverified (provenance=${ge.provenance_status}, fingerprint=${ge.fingerprint_status})`)
   }
 
-  // Walk immutable Git first-parent history from `head` through the retained
-  // heads.json chain; its terminal parent is the historical base as reviewed
-  // (works across post-catch-up rebuilds and lanes merged into default branch).
-  if (lane.head !== null) {
-    if (gitRaw(laneRoot, ['merge-base', '--is-ancestor', head, lane.head], { allow: [0, 1] }).status !== 0) {
-      fail(`target head ${head} is not an ancestor of run branch tip ${lane.head}`)
-    }
+  // Walk immutable Git first-parent history from `head` through retained heads.json.
+  if (lane.head !== null && gitRaw(laneRoot, ['merge-base', '--is-ancestor', head, lane.head], { allow: [0, 1] }).status !== 0) {
+    fail(`target head ${head} is not an ancestor of run branch tip ${lane.head}`)
   }
-  const headsPath = join(runDir, 'heads.json')
-  const retainedHeads = readJson(headsPath, 'heads.json')
+  const retainedHeads = readJson(join(runDir, 'heads.json'), 'heads.json')
   if (!retainedHeads || typeof retainedHeads !== 'object' || Array.isArray(retainedHeads) || !Object.hasOwn(retainedHeads, head)) {
     fail(`heads.json is missing target head ${head}`)
   }
@@ -899,33 +893,33 @@ async function runRecoveryWithClosure({
   const chainOrder = []
   const seenHeads = new Set()
   let cur = head
+  let sawMerge = false
   let historicalMergeBase = null
   while (cur !== null) {
-    if (seenHeads.has(cur) || chainOrder.length > MAX_COMMITS) {
-      fail(`heads.json chain invalid or exceeds ${MAX_COMMITS} commits`)
-    }
+    if (seenHeads.has(cur) || chainOrder.length > MAX_COMMITS) fail(`heads.json chain invalid or exceeds ${MAX_COMMITS} commits`)
     seenHeads.add(cur)
     assertCommit(laneRoot, cur, 'heads.json commit')
     chainOrder.push(cur)
     if (!Object.hasOwn(retainedHeads, cur)) {
-      // A post-catch-up heads.json drops the pre-catch-up base as a key, leaving
-      // it only as the terminal parent pointer; close it as the explicit root.
       roundHeadsMap[cur] = { parent: null }
-      historicalMergeBase = cur
+      const roots = Object.keys(retainedHeads).filter((k) => retainedHeads[k]?.parent === null && SHA40.test(k))
+      if (roots.length === 1 && gitRaw(laneRoot, ['merge-base', '--is-ancestor', roots[0], head], { allow: [0, 1] }).status === 0) {
+        assertCommit(laneRoot, roots[0], 'heads.json root')
+        historicalMergeBase = roots[0]
+      } else if (!sawMerge) {
+        historicalMergeBase = cur
+      } else {
+        fail(`cannot establish historical base for ${stage} round ${round} from retained heads.json chain`)
+      }
       break
     }
     const entry = retainedHeads[cur]
-    if (!entry || typeof entry !== 'object' || Array.isArray(entry) || !Object.hasOwn(entry, 'parent')) {
-      fail(`heads.json entry for ${cur} is malformed`)
-    }
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry) || !Object.hasOwn(entry, 'parent')) fail(`heads.json entry for ${cur} is malformed`)
     if (entry.parent !== null) {
-      if (typeof entry.parent !== 'string' || !SHA40.test(entry.parent)) {
-        fail(`heads.json parent for ${cur} is malformed`)
-      }
+      if (typeof entry.parent !== 'string' || !SHA40.test(entry.parent)) fail(`heads.json parent for ${cur} is malformed`)
       const parts = gitText(laneRoot, ['rev-list', '--parents', '-n', '1', cur]).trim().split(/\s+/)
-      if ((parts[1] ?? null) !== entry.parent) {
-        fail(`heads.json parent mismatch at ${cur}: recorded ${entry.parent}, Git first-parent is ${parts[1] ?? null}`)
-      }
+      if ((parts[1] ?? null) !== entry.parent) fail(`heads.json parent mismatch at ${cur}: recorded ${entry.parent}, Git first-parent is ${parts[1] ?? null}`)
+      if (parts.length > 2) sawMerge = true
       roundHeadsMap[cur] = { parent: entry.parent }
       cur = entry.parent
     } else {
@@ -1089,7 +1083,7 @@ async function runRecoveryWithClosure({
       maxBuffer: MAX_GIT_BUFFER,
     })
     if (res.error || res.status !== 0) {
-      const detail = (res.stderr || res.stdout || res.error?.message || '').trim()
+      const detail = (res.stderr || res.error?.message || '').trim()
       fail(`trusted verifier failed (exit ${res.status ?? 'unknown'})${detail ? `: ${detail}` : ''}`)
     }
     let doc
@@ -1259,7 +1253,7 @@ export async function proveRetainedOrigin({
       maxBuffer: MAX_GIT_BUFFER,
     })
     if (res.error || res.status !== 0) {
-      const detail = (res.stderr || res.stdout || res.error?.message || '').trim()
+      const detail = (res.stderr || res.error?.message || '').trim()
       fail(detail.replace(/^prove-retained-origin:\s*/, '') || `extracted closure worker failed (exit ${res.status ?? 'unknown'})`)
     }
     return JSON.parse(res.stdout)

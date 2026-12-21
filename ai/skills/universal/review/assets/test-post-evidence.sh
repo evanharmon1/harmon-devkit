@@ -1113,11 +1113,33 @@ console.log('PASS: wrong destinations, unbound/stale/malformed plans, and canoni
     }
 
     // 2) Clean-round fixture (zero findings) from the same single checkout.
+    //    Challenge r3 Finding 7: first record round 2's pass WITHOUT adjudication (verdict outcome `verification`),
+    //    and confirm publishing already-adjudicated round 1 through post-evidence.sh still succeeds in that window.
     const sp2=join(tmp,'solo-r2.pass.json'), sa2=join(tmp,'solo-r2.adj.json');
     put(sp2,{schema:2,role:'reviewer',status:'completed',head:soloHead,produced_at:new Date().toISOString().replace(/\.\d{3}Z$/,'Z'),
       producer:{harness:'codex-cli',model:'fixture-model',tier:'apex'},run:{run_id:soloRunId,initiated_by:'human'},
       payload:{stage:'review',round:2,reviewed_head:soloHead,finder:soloFinder,slot:soloFinder,findings:[],counts:{P0:0,P1:0,P2:0,P3:0}}});
     put(sa2,{schema:2,run_id:soloRunId,stage:'review',round:2,reviewed_head:soloHead,adjudications:[]});
+    const sr2Pre=spawnSync(evidenceShell,[soloRecorder,'--repo-root',soloRepo,'--slate',soloSlate,'--session','solo-session','--run-id',soloRunId,'--pass',sp2,'--head',soloHead,'--policy',join(soloRepo,'.devflow.toml')],{cwd:soloRepo,env:{...env,RUN_RECORD_OWNER_TOKEN:soloToken},encoding:'utf8'});
+    assert.equal(sr2Pre.status,23,sr2Pre.stdout+sr2Pre.stderr);
+    assert.equal(read(join(soloDir,'verdict.json')).outcome,'verification');
+    {
+      const savedRunPre=readFileSync(soloRunFile);
+      const savedStatePre=readFileSync(soloState);
+      rmSync(join(soloDir,'evidence-issue-review-r1-s1.body.md'),{force:true});
+      const rPre=read(soloRunFile); rPre.evidence_comments=[]; rPre.evidence_registrations=[]; put(soloRunFile,rPre);
+      put(soloState,{version:1,cursor:null,actions:[]});
+      put(data,{monitor:soloState,head:soloHead,posts:0,comments:[],nextId:206,endpoints:[],login:'writer'});
+      invoke(0,'',soloPoster,[
+        '--repo','example/repo','--repo-root',soloRepo,'--run',soloRunFile,'--branch','feat-solo-single',
+        '--generation',String(soloIdent.generation),'--active-state',soloIdent.active_state_path,'--head',soloHead,
+        '--actor-id','12345','--role','reviewer','--finder',soloFinder,'--issue','1',
+        '--marker-file',sm1,'--body-file',sb1,'--scratch-dir',tmp]);
+      assert.equal(read(data).posts,1);
+      writeFileSync(soloRunFile,savedRunPre);
+      writeFileSync(soloState,savedStatePre);
+      rmSync(join(soloDir,'evidence-issue-review-r1-s1.body.md'),{force:true});
+    }
     const sr2=spawnSync(evidenceShell,[soloRecorder,'--repo-root',soloRepo,'--slate',soloSlate,'--session','solo-session','--run-id',soloRunId,'--pass',sp2,'--head',soloHead,'--policy',join(soloRepo,'.devflow.toml'),'--adjudication',sa2],{cwd:soloRepo,env:{...env,RUN_RECORD_OWNER_TOKEN:soloToken},encoding:'utf8'});
     assert.equal(sr2.status,20,sr2.stdout+sr2.stderr);
     const sm2=join(tmp,'solo-m2.json'), sb2=join(tmp,'solo-b2.md');
@@ -1365,9 +1387,34 @@ console.log('PASS: wrong destinations, unbound/stale/malformed plans, and canoni
   invoke(2,'narrative_redaction is only permitted with recovery');
   assert.equal(read(data).posts,0);
 
-  // Unproven finding control: unprovable repeat of a fixed finding refuses publication even with forged recovery bytes.
+  // Challenge r3 Finding 7 (recovery path): record round 3's pass WITHOUT adjudication (verdict outcome `verification`),
+  // and confirm recovering AND publishing already-adjudicated round 2 both succeed in that window.
   const sr3f={id:`review-r3-${shiftFinder}-1`,path:'shifted.mjs',line:22,class:'hardening',provenance:'original',fingerprint:`repeat-of:review-r1-${shiftFinder}-1`,priority:'P2',recommended_disposition:'defer',evidence:'unproven repeat of fixed finding'};
-  rec(3,sh2,[sr3f],'defer');
+  {
+    const pf3Pre=join(tmp,'sp-r3-pre.pass.json');
+    put(pf3Pre,{schema:2,role:'reviewer',status:'completed',head:sh2,produced_at:new Date().toISOString().replace(/\.\d{3}Z$/,'Z'),
+      producer:{harness:'codex-cli',model:'fixture-model',tier:'apex'},run:{run_id:shiftRunId,initiated_by:'human'},
+      payload:{stage:'review',round:3,reviewed_head:sh2,finder:shiftFinder,slot:shiftFinder,findings:[sr3f],counts:{P0:0,P1:0,P2:1,P3:0}}});
+    const r3Pre=spawnSync(evidenceShell,[shiftRecorder,'--repo-root',shiftRepo,'--slate',shiftSlate,'--session','shift-session','--run-id',shiftRunId,'--pass',pf3Pre,'--head',sh2,'--policy',join(shiftRepo,'.devflow.toml'),'--exit-engine',shiftExit],{cwd:shiftRepo,env:{...env,RUN_RECORD_OWNER_TOKEN:shiftToken},encoding:'utf8'});
+    assert.equal(r3Pre.status,23,r3Pre.stdout+r3Pre.stderr);
+    assert.equal(read(join(shiftDir,'verdict.json')).outcome,'verification');
+    const verWindowProof=spawnSync('node',[shiftProver,'--repo-root',shiftRepo,'--tool-repo',pubToolRepo,'--run',shiftRunFile,'--stage','review','--round','2','--head',sh2],{cwd:shiftRepo,env,encoding:'utf8'});
+    assert.equal(verWindowProof.status,0,verWindowProof.stderr);
+    rmSync(join(shiftDir,'evidence-issue-review-r2-s1.body.md'),{force:true});
+    const rShiftPre=read(shiftRunFile); rShiftPre.evidence_comments=[]; rShiftPre.evidence_registrations=[]; put(shiftRunFile,rShiftPre);
+    put(shiftState,{version:1,cursor:null,actions:[]});
+    put(data,{monitor:shiftState,head:sh2,posts:0,comments:[],nextId:212,endpoints:[],login:'writer'});
+    writeProj(JSON.parse(verWindowProof.stdout).projection);
+    invoke(0,'',shiftPoster,pubArgs());
+    assert.equal(read(data).posts,1);
+    // Finalize round 3 adjudication reusing the exact immutable pass bytes from pf3Pre.
+    const af3=join(tmp,'sp-r3-pre.adj.json');
+    put(af3,{schema:2,run_id:shiftRunId,stage:'review',round:3,reviewed_head:sh2,
+      adjudications:[{finding_id:sr3f.id,reviewer_priority:sr3f.priority,adjudicated_priority:sr3f.priority,disposition:'defer',reason:'fixture',evidence:'fixture',override:null}]});
+    const r3Fin=spawnSync(evidenceShell,[shiftRecorder,'--repo-root',shiftRepo,'--slate',shiftSlate,'--session','shift-session','--run-id',shiftRunId,'--pass',pf3Pre,'--head',sh2,'--policy',join(shiftRepo,'.devflow.toml'),'--exit-engine',shiftExit,'--adjudication',af3],{cwd:shiftRepo,env:{...env,RUN_RECORD_OWNER_TOKEN:shiftToken},encoding:'utf8'});
+    assert.ok([0,20].includes(r3Fin.status),r3Fin.stdout+r3Fin.stderr);
+  }
+  // Unproven finding control: unprovable repeat of a fixed finding refuses publication even with forged recovery bytes.
   assert.equal(read(join(shiftDir,'verdict.json')).verified_findings.find((f)=>f.id===sr3f.id).fingerprint_status,'unverified');
   const m3={run_id:shiftRunId,stage:'review',round:3,sequence:1,destination:'issue'};
   put(sMarkerFile,m3);

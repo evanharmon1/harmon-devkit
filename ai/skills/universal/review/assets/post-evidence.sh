@@ -134,7 +134,7 @@ try {
     conductorRoot: o['repo-root'],
     toolRepo: o['tool-repo'] ?? o['repo-root'],
     verifierRef: o['verifier-ref'] ?? null,
-    reservedReplay: persistedBody !== undefined,
+    reservedReplay: reserved,
     stage: marker.stage,
     round: marker.round,
     head: o.head,

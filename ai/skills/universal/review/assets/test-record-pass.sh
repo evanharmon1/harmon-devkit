@@ -1044,6 +1044,89 @@ console.log('PASS: detached exact-head trusted finder execution, default and pin
     assert.equal(JSON.parse(mlRes.stdout).recovered_findings[0].provenance_status, 'verified');
     assert.equal(hash(ml.sDir), beforeMerged);
     console.log('PASS (Finding 9): recovers earlier rounds from retained heads.json chain after lane is merged into default branch by merge commit');
+
+    // Challenge r3 Finding 2: (a) round reviewed AFTER a merge-mode catch-up recovers with the NEW base (M1),
+    // and (b) a truncated heads.json with a merge commit on the first-parent path refuses naming the round.
+    {
+      const acRepo = join(tmp, 'shift-after-catchup');
+      mkdirSync(acRepo);
+      const acg = (...a) => sh('git', a, acRepo);
+      acg('init', '-q', '-b', 'main');
+      acg('config', 'user.name', 'Test'); acg('config', 'user.email', 'test@example.invalid'); acg('config', 'commit.gpgsign', 'false');
+      put(join(acRepo, 'agent-registry.json'), registry);
+      // M0 caps review at 2 rounds; M1 raises it to 4, so recovering round 3 after catch-up ONLY succeeds with M1 as base.
+      const cap2Policy = reviewOnlyPolicy.replace(/(\[rounds\.thorough\][^[]*?review\s*=\s*)\d+/, '$12');
+      const cap4Policy = reviewOnlyPolicy.replace(/(\[rounds\.thorough\][^[]*?review\s*=\s*)\d+/, '$14');
+      assert.notEqual(cap2Policy, cap4Policy);
+      writeFileSync(join(acRepo, '.devflow.toml'), cap2Policy);
+      acg('add', '.'); acg('commit', '-qm', 'base M0 (review cap 2)');
+      const acM0 = acg('rev-parse', 'HEAD');
+      acg('remote', 'add', 'origin', 'https://github.com/example/repo');
+      acg('update-ref', 'refs/remotes/origin/main', acM0);
+      acg('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
+      acg('switch', '-qc', 'fix-after-catchup');
+
+      const acPre1 = mkLines('pre', 20), acTail = mkLines('tail', 10);
+      writeFileSync(join(acRepo, 'target.mjs'), [...acPre1, ...uniqueBlock, 'const adj = "v1";\n', ...acTail].join(''));
+      acg('add', 'target.mjs'); acg('commit', '-qm', 'feat: H1');
+      const acH1 = acg('rev-parse', 'HEAD');
+
+      const acPolRes = run(process.execPath, [join(support, 'devflow-policy.mjs'), 'resolve', '--policy', join(acRepo, '.devflow.toml'), '--registry', join(acRepo, 'agent-registry.json'), '--json', '--rigor', 'thorough']);
+      assert.ok([0, 3].includes(acPolRes.status), acPolRes.stderr);
+      const acPolFile = join(tmp, 'pol-after-catchup.json'); writeFileSync(acPolFile, acPolRes.stdout);
+      const acFinder = JSON.parse(acPolRes.stdout).stages.review.finders[0];
+      const acRunId = 'run-2487-after-catchup', acSlate = `solo-${acRunId}`;
+      const acTok = sh(process.execPath, [writer, 'lock', 'acquire', '--slate', acSlate, '--session', 'fixture', '--issues', '2487'], acRepo);
+      const acIdent = JSON.parse(sh(process.execPath, [writer, 'solo-init', '--owner-token', acTok, '--session', 'fixture', '--run-id', acRunId, '--issue', '2487', '--title', 'after-cu', '--url', 'https://github.com/example/repo/issues/2487', '--branch', 'fix-after-catchup', '--base', acM0, '--policy', acPolFile, '--actor-id', '12345', '--strategy-source', 'default_strategy'], acRepo));
+      const acDir = acIdent.record_directory;
+      const acw = (cmd, ...a) => sh(process.execPath, [writer, cmd, '--owner-token', acTok, '--slate', acSlate, '--session', 'fixture', '--run-id', acRunId, ...a], acRepo);
+      acw('transition', '--stage', 'claim');
+      for (const st of ['implement', 'verify', 'review']) acw('transition', '--stage', st, '--exit', 'done');
+      const acRec = (rNum, rHead, findings, disp) => {
+        const pf = join(tmp, `ac-r${rNum}.pass.json`), af = join(tmp, `ac-r${rNum}.adj.json`);
+        put(pf, { schema: 2, role: 'reviewer', status: 'completed', head: rHead, produced_at: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
+          producer: { harness: 'codex-cli', model: 'fixture-model', tier: 'apex' }, run: { run_id: acRunId, initiated_by: 'human' },
+          payload: { stage: 'review', round: rNum, reviewed_head: rHead, finder: acFinder, slot: acFinder, findings, counts: { P0: 0, P1: findings.filter((f) => f.priority === 'P1').length, P2: findings.filter((f) => f.priority === 'P2').length, P3: 0 } } });
+        put(af, { schema: 2, run_id: acRunId, stage: 'review', round: rNum, reviewed_head: rHead,
+          adjudications: findings.map((f) => ({ finding_id: f.id, reviewer_priority: f.priority, adjudicated_priority: f.priority, disposition: disp, reason: 'fixture', evidence: 'fixture', override: null })) });
+        return spawnSync('bash', [recorder, '--repo-root', acRepo, '--slate', acSlate, '--session', 'fixture', '--run-id', acRunId, '--pass', pf, '--head', rHead, '--policy', join(acRepo, '.devflow.toml'), '--exit-engine', legacyEnginePath, '--adjudication', af], { cwd: acRepo, env: { ...env, RUN_RECORD_OWNER_TOKEN: acTok }, encoding: 'utf8' });
+      };
+      assert.equal(acRec(1, acH1, [{ id: `review-r1-${acFinder}-1`, path: 'target.mjs', line: 2, class: 'correctness', provenance: 'original', fingerprint: 'new', priority: 'P1', recommended_disposition: 'fix', evidence: 'r1' }], 'fix').status, 0);
+      const acPre2 = [...acPre1.slice(0, 2), ...mkLines('r1', 4), ...acPre1.slice(2)];
+      writeFileSync(join(acRepo, 'target.mjs'), [...acPre2, ...uniqueBlock, 'const adj = "v1";\n', ...acTail].join(''));
+      acg('add', 'target.mjs'); acg('commit', '-qm', 'fix: H2');
+      const acH2 = acg('rev-parse', 'HEAD');
+      assert.ok([0, 22, 25].includes(acRec(2, acH2, [{ id: `review-r2-${acFinder}-1`, path: 'target.mjs', line: 5, class: 'correctness', provenance: 'original', fingerprint: 'new', priority: 'P1', recommended_disposition: 'fix', evidence: 'r2' }], 'fix').status));
+      // Advance main M0 -> M1 with review cap 4, catch-up merge M1 into lane, commit H3 with shifted original finding, record round 3.
+      acg('switch', '-q', 'main');
+      writeFileSync(join(acRepo, '.devflow.toml'), cap4Policy);
+      acg('add', '.devflow.toml'); acg('commit', '-qm', 'chore: M1 raises review cap to 4');
+      const acM1 = acg('rev-parse', 'HEAD');
+      acg('update-ref', 'refs/remotes/origin/main', acM1);
+      acg('switch', '-q', 'fix-after-catchup');
+      acg('merge', '--no-ff', '--no-edit', 'main');
+      const acPre3 = [...acPre2.slice(0, 5), ...mkLines('r2', 6), ...acPre2.slice(5)];
+      writeFileSync(join(acRepo, 'target.mjs'), [...acPre3, ...uniqueBlock, 'const adj = "v2";\n', ...acTail].join(''));
+      acg('add', 'target.mjs'); acg('commit', '-qm', 'fix: H3 after catch-up');
+      const acH3 = acg('rev-parse', 'HEAD');
+      const acF3 = { id: `review-r3-${acFinder}-1`, path: 'target.mjs', line: 36, class: 'hardening', provenance: 'original', fingerprint: 'new', priority: 'P2', recommended_disposition: 'defer', evidence: 'post-catchup shifted' };
+      assert.equal(acRec(3, acH3, [acF3], 'defer').status, 0);
+      assert.equal(Object.hasOwn(read(join(acDir, 'heads.json')), acM0), false, 'heads.json must omit old fork point M0');
+      assert.equal(read(join(acDir, 'heads.json'))[acM1]?.parent, null, 'heads.json explicit root must be new base M1');
+      const acRes = spawnSync(process.execPath, [prover, '--repo-root', acRepo, '--tool-repo', toolRepo, '--run', join(acDir, 'run.json'), '--stage', 'review', '--round', '3', '--head', acH3], { cwd: acRepo, env, encoding: 'utf8' });
+      assert.equal(acRes.status, 0, acRes.stderr);
+      assert.equal(JSON.parse(acRes.stdout).recovered_findings[0].provenance_status, 'verified');
+      // Truncated heads.json (explicit root M1 removed) with a merge commit on the first-parent path must refuse naming the round.
+      const savedAcHeads = readFileSync(join(acDir, 'heads.json'));
+      const truncHeads = read(join(acDir, 'heads.json'));
+      delete truncHeads[acM1];
+      put(join(acDir, 'heads.json'), truncHeads);
+      const truncRes = spawnSync(process.execPath, [prover, '--repo-root', acRepo, '--tool-repo', toolRepo, '--run', join(acDir, 'run.json'), '--stage', 'review', '--round', '3', '--head', acH3], { cwd: acRepo, env, encoding: 'utf8' });
+      writeFileSync(join(acDir, 'heads.json'), savedAcHeads);
+      assert.equal(truncRes.status, 2);
+      assert.match(truncRes.stderr, /cannot establish historical base for review round 3/);
+      console.log('PASS (Finding 2): round reviewed after catch-up recovers with new base M1; truncated heads.json with merge commit refuses naming round');
+    }
   }
 
   // 3d. Edge Case 3: Later round that is incomplete (pending slot) or capped (slot_failures).
