@@ -131,6 +131,33 @@ emit_json() {
 }
 case "\$1 \$2" in
 "auth status")
+    auth_help="\$(cat <<'HELP'
+Display active account and authentication state on each known GitHub host.
+
+Any expired or near-expiry token that supports refreshing is refreshed automatically, unless \`--no-refresh\` is given.
+
+FLAGS
+  -a, --active            Display the active account only
+  -h, --hostname string   Check only a specific hostname's auth status
+      --no-refresh        Do not automatically refresh expired tokens
+HELP
+)"
+    for arg in "\${@:3}"; do
+        if [ "\${arg}" = "--help" ]; then
+            printf '%s\n' "\${auth_help}"
+            exit 0
+        fi
+    done
+    for arg in "\${@:3}"; do
+        case "\${arg}" in
+        --*)
+            if ! grep -Fq -- "\${arg}" <<<"\${auth_help}"; then
+                echo "unknown flag: \${arg}" >&2
+                exit 1
+            fi
+            ;;
+        esac
+    done
     printf '%s\n' "\$*" >>"${dir}/gh-auth-status-args.log"
     cat <<'OUT'
 github.com
@@ -256,6 +283,33 @@ cat >"${fix}/bin/gh" <<'EOF'
 #!/usr/bin/env bash
 case "$1 $2" in
 "auth status")
+    auth_help="$(cat <<'HELP'
+Display active account and authentication state on each known GitHub host.
+
+Any expired or near-expiry token that supports refreshing is refreshed automatically, unless `--no-refresh` is given.
+
+FLAGS
+  -a, --active            Display the active account only
+  -h, --hostname string   Check only a specific hostname's auth status
+      --no-refresh        Do not automatically refresh expired tokens
+HELP
+)"
+    for arg in "${@:3}"; do
+        if [ "${arg}" = "--help" ]; then
+            printf '%s\n' "${auth_help}"
+            exit 0
+        fi
+    done
+    for arg in "${@:3}"; do
+        case "${arg}" in
+        --*)
+            if ! grep -Fq -- "${arg}" <<<"${auth_help}"; then
+                echo "unknown flag: ${arg}" >&2
+                exit 1
+            fi
+            ;;
+        esac
+    done
     # Verify gh_target_host normalized ssh.github.com -> github.com
     for arg in "$@"; do
         if [ "$arg" = "ssh.github.com" ]; then
@@ -323,11 +377,28 @@ cat >"${fix}/bin/gh" <<'EOF'
 #!/usr/bin/env bash
 case "$1 $2" in
 "auth status")
-    for arg in "$@"; do
-        if [ "$arg" = "--active" ]; then
-            echo "unknown flag: --active" >&2
-            exit 1
+    auth_help="$(cat <<'HELP'
+Display authentication state on each known GitHub host.
+
+FLAGS
+  -h, --hostname string   Check only a specific hostname's auth status
+HELP
+)"
+    for arg in "${@:3}"; do
+        if [ "${arg}" = "--help" ]; then
+            printf '%s\n' "${auth_help}"
+            exit 0
         fi
+    done
+    for arg in "${@:3}"; do
+        case "${arg}" in
+        --*)
+            if ! grep -Fq -- "${arg}" <<<"${auth_help}"; then
+                echo "unknown flag: ${arg}" >&2
+                exit 1
+            fi
+            ;;
+        esac
     done
     echo "  - Token scopes: 'project', 'repo', 'workflow'"
     exit 0
@@ -346,12 +417,113 @@ assert_eq "${rc}" "0" "gh without --active does not block (exits 0)"
 assert_contains "${out}" "[could not check] token-scopes: gh auth status does not support --active or --no-refresh" "gh without --active reported as could not check"
 assert_not_contains "${out}" "[ok] token-scopes:" "gh without --active never reports ok"
 
-# Older gh without --no-refresh -> could not check
+# Case 2: gh help omits --no-refresh AND has no mention of refreshing (e.g. gh 2.96.0)
+# -> preflight omits --no-refresh, stub rejects unlisted flags, missing scope is reported
+gh_no_refresh_log="${fix}/gh-auth-no-refresh.log"
+: >"${gh_no_refresh_log}"
+cat >"${fix}/bin/gh" <<EOF
+#!/usr/bin/env bash
+case "\$1 \$2" in
+"auth status")
+    auth_help="\$(cat <<'HELP'
+Display active account and authentication state on each known GitHub host.
+
+FLAGS
+  -a, --active            Display the active account only
+  -h, --hostname string   Check only a specific hostname's auth status
+HELP
+)"
+    for arg in "\${@:3}"; do
+        if [ "\${arg}" = "--help" ]; then
+            printf '%s\n' "\${auth_help}"
+            exit 0
+        fi
+    done
+    for arg in "\${@:3}"; do
+        case "\${arg}" in
+        --*)
+            if ! grep -Fq -- "\${arg}" <<<"\${auth_help}"; then
+                echo "unknown flag: \${arg}" >&2
+                exit 1
+            fi
+            ;;
+        esac
+    done
+    printf '%s\n' "\$*" >>"${gh_no_refresh_log}"
+    cat <<'OUT'
+github.com
+  ✓ Logged in to github.com account tester (keyring)
+  - Active account: true
+  - Token scopes: 'repo', 'workflow'
+OUT
+    exit 0
+    ;;
+"pr list")
+    echo "TOTAL	0"
+    exit 0
+    ;;
+esac
+exit 1
+EOF
+chmod +x "${fix}/bin/gh"
+rc=0
+out="$(run_preflight "${fix}/repo" "${fix}/bin" "${PREFLIGHT}" --timeout 3 2>&1)" || rc=$?
+no_refresh_calls="$(wc -l <"${gh_no_refresh_log}" | tr -d ' ')"
+no_refresh_flag_seen="$(grep -c -- '--no-refresh' "${gh_no_refresh_log}" || true)"
+assert_eq "${rc}" "0" "gh without --no-refresh or refresh mention exits 0"
+assert_eq "${no_refresh_calls}" "1" "gh without refresh mention runs one auth status probe"
+assert_eq "${no_refresh_flag_seen}" "0" "gh without refresh mention omits --no-refresh"
+assert_contains "${out}" "[warning] token-scopes: missing project or read:project — run: task setup:gh-scopes" "gh without refresh mention still reports missing scopes"
+
+# Case 3: gh help mentions refreshing WITHOUT listing --no-refresh -> could not check, probe skipped
+gh_refresh_only_log="${fix}/gh-auth-refresh-only.log"
+: >"${gh_refresh_only_log}"
+cat >"${fix}/bin/gh" <<EOF
+#!/usr/bin/env bash
+case "\$1 \$2" in
+"auth status")
+    auth_help="\$(cat <<'HELP'
+Display active account and authentication state on each known GitHub host.
+
+Expired tokens are refreshed automatically during status checks.
+
+FLAGS
+  -a, --active            Display the active account only
+  -h, --hostname string   Check only a specific hostname's auth status
+HELP
+)"
+    for arg in "\${@:3}"; do
+        if [ "\${arg}" = "--help" ]; then
+            printf '%s\n' "\${auth_help}"
+            exit 0
+        fi
+    done
+    printf '%s\n' "\$*" >>"${gh_refresh_only_log}"
+    echo "  - Token scopes: 'project', 'repo', 'workflow'"
+    exit 0
+    ;;
+"pr list")
+    echo "TOTAL	0"
+    exit 0
+    ;;
+esac
+exit 1
+EOF
+chmod +x "${fix}/bin/gh"
+rc=0
+out="$(run_preflight "${fix}/repo" "${fix}/bin" "${PREFLIGHT}" --timeout 3 2>&1)" || rc=$?
+refresh_only_calls="$(wc -l <"${gh_refresh_only_log}" | tr -d ' ')"
+assert_eq "${rc}" "0" "gh mentioning refresh without --no-refresh does not block (exits 0)"
+assert_eq "${refresh_only_calls}" "0" "gh mentioning refresh without --no-refresh skips auth status probe"
+assert_contains "${out}" "[could not check] token-scopes: gh auth status help mentions refreshing but does not list --no-refresh" "gh mentioning refresh without --no-refresh reported as could not check"
+assert_not_contains "${out}" "[ok] token-scopes:" "gh mentioning refresh without --no-refresh never reports ok"
+
+# gh auth status --help failure -> could not check
 cat >"${fix}/bin/gh" <<'EOF'
 #!/usr/bin/env bash
 case "$1 $2" in
 "auth status")
-    echo "unknown flag: --no-refresh" >&2
+    echo "help unavailable" >&2
     exit 1
     ;;
 "pr list")
@@ -364,9 +536,9 @@ EOF
 chmod +x "${fix}/bin/gh"
 rc=0
 out="$(run_preflight "${fix}/repo" "${fix}/bin" "${PREFLIGHT}" --timeout 3 2>&1)" || rc=$?
-assert_eq "${rc}" "0" "gh without --no-refresh does not block (exits 0)"
-assert_contains "${out}" "[could not check] token-scopes: gh auth status does not support --active or --no-refresh" "gh without --no-refresh reported as could not check"
-assert_not_contains "${out}" "[ok] token-scopes:" "gh without --no-refresh never reports ok"
+assert_eq "${rc}" "0" "gh auth status --help failure does not block (exits 0)"
+assert_contains "${out}" "[could not check] token-scopes: gh auth status --help failed" "gh auth status --help failure reported as could not check"
+assert_not_contains "${out}" "[ok] token-scopes:" "gh auth status --help failure never reports ok"
 
 # ── 4. Slate lock: revised severity ruling ──────────────────────────────────
 echo "==> slate lock (foreign with --slate blocks, without --slate info, same-name could not check)"
@@ -745,6 +917,12 @@ fix="$(make_fixture hung-check)"
 cat >"${fix}/bin/gh" <<'EOF'
 #!/usr/bin/env bash
 if [ "$1" = "auth" ]; then
+    for arg in "$@"; do
+        if [ "${arg}" = "--help" ]; then
+            echo "FLAGS: --active --hostname"
+            exit 0
+        fi
+    done
     sleep 30 &
     sleep 30
 fi

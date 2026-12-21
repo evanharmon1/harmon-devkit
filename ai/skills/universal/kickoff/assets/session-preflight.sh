@@ -377,8 +377,31 @@ check_token_scopes() {
         return 0
     fi
 
+    local help_out="" help_rc=0
+    help_out="$(run_bounded "${CHECK_TIMEOUT}" gh auth status --help 2>&1)" || help_rc=$?
+    case "${help_rc}" in
+    124 | 137)
+        emit_unknown "token-scopes" "gh auth status --help timed out after ${CHECK_TIMEOUT}s"
+        return 0
+        ;;
+    0) ;;
+    *)
+        emit_unknown "token-scopes" "gh auth status --help failed (exit ${help_rc}) — could not verify token scopes"
+        return 0
+        ;;
+    esac
+
+    local -a auth_args=(auth status --active)
+    if grep -Eq '(^|[^[:alnum:]_-])--no-refresh([^[:alnum:]_-]|$)' <<<"${help_out}"; then
+        auth_args+=(--no-refresh)
+    elif grep -iq 'refresh' <<<"${help_out}"; then
+        emit_unknown "token-scopes" "gh auth status help mentions refreshing but does not list --no-refresh; skipping read-only scope probe"
+        return 0
+    fi
+    auth_args+=(--hostname "${target_host}")
+
     local out="" rc=0
-    out="$(run_bounded "${CHECK_TIMEOUT}" gh auth status --active --no-refresh --hostname "${target_host}" 2>&1)" || rc=$?
+    out="$(run_bounded "${CHECK_TIMEOUT}" gh "${auth_args[@]}" 2>&1)" || rc=$?
     if [ "${rc}" -ne 0 ] && [ "${rc}" -ne 124 ] && [ "${rc}" -ne 137 ] && grep -i 'unknown flag' <<<"${out}" >/dev/null; then
         emit_unknown "token-scopes" "gh auth status does not support --active or --no-refresh; cannot safely verify active account token scopes"
         return 0
