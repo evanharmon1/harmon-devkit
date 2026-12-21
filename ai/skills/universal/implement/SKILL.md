@@ -635,7 +635,25 @@ on with the inline procedure.
       specifies — `render-dev-flow.sh round-table`, one fenced JSON
       projection, `review/assets/post-evidence.sh` with the identity's
       `--generation` and `--active-state` and the same `--actor-id`.
-5. **Advance and hand off.** Leave a stage with `transition --stage <next>
+   **Directives first.** Before dispatching any pass — the first round, the
+   next round, or a round after a fix — read `run-record.mjs directive-state
+   --run-id <run_id>` (read-only, no lock; dev-flow-support § Human workflow
+   directives). If the stage is listed under `ended_stages`, or `cancelled`
+   is set, dispatch nothing: the writer refuses its receipt and the exit
+   engine answers `stage-ended-by-directive`. When the operator stops, skips
+   or redirects a stage, or cancels, record it with `run-record.mjs directive`
+   (verbatim instruction, actor, source, `--head "$(git rev-parse HEAD)"`)
+   **before** the transition it authorizes, after adjudicating any receipted
+   round of the stage it ends.
+5. **Advance and hand off.** First re-read `run-record.mjs directive-state
+   --run-id <run_id>` — on every transition, and always after a resume or
+   context compaction. A `pending_destination` is where the run goes next, by
+   the fix path at most; a stage under `ended_stages` is never entered again
+   without a newer directive naming it; a `cancelled` run only closes
+   `--outcome abandoned` (step 6). An ended stage is left on the directive's
+   authority (`--exit "ended by directive #<seq>"`) rather than on an advance
+   verdict, and its carried findings stay unchecked deferred work.
+   Leave a stage with `transition --stage <next>
    --exit "<rule>: <detail>"` (the next enabled stage — `review` after
    `challenge` only when review's cap is above 0 — otherwise `security`;
    `integration` once the draft PR exists), and `bind-pr` the draft.

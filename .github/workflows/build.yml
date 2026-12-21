@@ -177,7 +177,11 @@ jobs:
     if: >-
       github.event_name != 'pull_request' ||
       github.event.pull_request.head.repo.full_name == github.repository
-    timeout-minutes: 30
+    # 60 minutes, as for check (#2358): on main this job's runs varied from
+    # 17m27s to 28m50s, with cancellations at the old 30m limit; on #2554 run
+    # 50793120491 passed in 23m42s while both attempts of 50802508462 hit 30m.
+    # The step's log ends with each group's elapsed time, slowest first.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -196,7 +200,10 @@ jobs:
           # renovate: datasource=pypi depName=copier
           COPIER_VERSION=9.19.1
           python -m pip install "copier==${COPIER_VERSION}"
-      - run: task test:project:skills
+      # Group timings from Task's live started/finished lines; bash's pipefail
+      # keeps the task's exit status as the step's.
+      - run: task test:project:skills --verbose 2>&1 | python3 -u scripts/ci-skill-timings.py
+        shell: bash
         env:
           TASK_CONCURRENCY: "4"
 

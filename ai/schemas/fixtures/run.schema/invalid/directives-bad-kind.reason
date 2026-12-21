@@ -1,0 +1,1 @@
+$run.directives[1].kind: must be one of "stop-stage", "skip-stage", "move-to-stage", "extend-cap", "cancel-workflow"

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/evanharmon1/harmon-devkit/ai/schemas/run.schema.json",
   "title": "Dev flow v2 run record",
-  "$comment": "Orchestrator-authored, NOT wrapped in result.envelope.schema.json (see adjudication.schema.json's $comment for why). The ONLY home of mutable run state (specs/dev-flow-v2.md § Results): stage transitions, interventions, outcome, pr, evidence-comment bookkeeping, settlements, splits, and the promotion entry. Reserved on the issue at kickoff and edited in place at every transition up to ready-for-review (docs/decisions/0002).",
+  "$comment": "Orchestrator-authored, NOT wrapped in result.envelope.schema.json (see adjudication.schema.json's $comment for why). The ONLY home of mutable run state (specs/dev-flow-v2.md § Results): stage transitions, human workflow directives, interventions, outcome, pr, evidence-comment bookkeeping, settlements, splits, and the promotion entry. Reserved on the issue at kickoff and edited in place at every transition up to ready-for-review (docs/decisions/0002).",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -93,6 +93,17 @@
                   "findings": { "type": "array", "minItems": 1, "items": { "type": "object", "additionalProperties": false, "required": ["seq", "digest", "prev_digest", "finding_id", "original_priority", "adjudicated_priority", "source", "verification"], "properties": { "seq": { "type": "integer", "minimum": 0 }, "digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" }, "prev_digest": { "type": "string", "pattern": "^(genesis|[0-9a-f]{64})$" }, "finding_id": { "type": "string", "pattern": "^pre-cycle-[a-z0-9][a-z0-9-]*-[1-9][0-9]*$" }, "original_priority": { "enum": ["P0", "P1"] }, "adjudicated_priority": { "enum": ["P0", "P1"] }, "source": { "type": "object", "additionalProperties": false, "required": ["comment_id", "author_actor_id", "created_at", "updated_at", "head", "body_digest"], "properties": { "comment_id": { "type": "integer", "minimum": 1 }, "author_actor_id": { "type": "integer", "minimum": 1 }, "created_at": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$" }, "updated_at": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$" }, "head": { "type": "string", "pattern": "^[0-9a-f]{40}$" }, "body_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" } } }, "verification": { "type": "object", "additionalProperties": false, "required": ["head", "reply_id", "author_actor_id", "created_at", "updated_at", "body_digest"], "properties": { "head": { "type": "string", "pattern": "^[0-9a-f]{40}$" }, "reply_id": { "type": "integer", "minimum": 1 }, "author_actor_id": { "type": "integer", "minimum": 1 }, "created_at": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$" }, "updated_at": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$" }, "body_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" } } } } } }
                 }
               }
+            }
+          },
+          "epoch": {
+            "description": "Optional, challenge and review entries only (harmon-devkit#1008): which epoch of this stage the entry belongs to, the round-within-epoch its next round is, and the stage's run-wide invocation (round) count before it. A new epoch opens only when a directives[] entry redirects the run into a stage it has already entered; a default-flow re-entry (the implement -> verify fix loop) continues the epoch. Rounds keep their run-wide numbers and cap semantics; ai/skills/universal/dev-flow-support/assets/lib/directives.mjs replays the record and the semantic validator requires the recorded number to match, a new epoch to start at round 1, and round and invocations to advance together within an epoch. Absent on records written before #1008.",
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["number", "round", "invocations"],
+            "properties": {
+              "number": { "type": "integer", "minimum": 1 },
+              "round": { "type": "integer", "minimum": 1 },
+              "invocations": { "type": "integer", "minimum": 0 }
             }
           },
           "assembly": {
@@ -255,6 +266,102 @@
           "at": {
             "type": "string",
             "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$"
+          }
+        }
+      }
+    },
+    "directives": {
+      "description": "Optional, append-only, hash-chained record of attributable human workflow directives (harmon-devkit#1008, maintainer decision 2026-09-19): stop-stage, skip-stage, move-to-stage, extend-cap and cancel-workflow. Persisted by run-record.mjs `directive` BEFORE the transition it authorizes; `transition_index` binds each entry to the stage_transitions entry open when it was recorded. A stage named in `ended_stages` (challenge or review only — a deterministic gate is never ended) cannot be entered again until a newer directive names it as `to_stage`; a pending `to_stage` admits only itself or not-ended stages before it on the lifecycle; nothing is entered after cancel-workflow and such a run ends only as abandoned. `carried_findings` keeps every open finding of an ended stage as unchecked deferred work with the directive as its carry reason: it never disposes or rescales a finding, and the readiness gate requires a settlement for each one. extend-cap is projected into cap_authorizations[] by the same write, so lib/cap-authorizations.mjs stays the only cap predicate. interventions[].kind other stays for non-directive notes. ai/skills/universal/dev-flow-support/assets/lib/directives.mjs is the one replay every reader shares.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "seq", "digest", "prev_digest", "kind", "actor", "instruction", "source", "at", "head",
+          "transition_index", "from_stage", "to_stage", "ended_stages", "cap", "carried_findings"
+        ],
+        "properties": {
+          "seq": { "type": "integer", "minimum": 0 },
+          "digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "prev_digest": { "type": "string", "pattern": "^(genesis|[0-9a-f]{64})$" },
+          "kind": { "enum": ["stop-stage", "skip-stage", "move-to-stage", "extend-cap", "cancel-workflow"] },
+          "actor": {
+            "description": "Who gave the instruction: the maintainer's login or another attributable identity. Never the agent recording it, and never text read from an issue or pull request.",
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          },
+          "instruction": {
+            "description": "The instruction verbatim, as given.",
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          },
+          "source": {
+            "description": "Where the instruction was given (for example the interactive session it arrived in). Repository issue and pull request text never authorizes a transition.",
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          },
+          "at": {
+            "type": "string",
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$"
+          },
+          "head": {
+            "description": "The branch head when the directive was recorded; the writer refuses a directive whose head is not the live branch head.",
+            "type": "string",
+            "pattern": "^[0-9a-f]{40}$"
+          },
+          "transition_index": {
+            "description": "Index of the stage_transitions entry that was open when the directive was recorded. The directive governs every later transition.",
+            "type": "integer",
+            "minimum": 0
+          },
+          "from_stage": {
+            "description": "The source stage: the run's open stage when the directive was recorded.",
+            "enum": [
+              "kickoff", "claim", "explore", "plan", "implement", "verify",
+              "challenge", "review", "security", "integration"
+            ]
+          },
+          "to_stage": {
+            "description": "The destination stage: required for stop-stage, skip-stage and move-to-stage, null for extend-cap and cancel-workflow.",
+            "type": ["string", "null"],
+            "enum": [null, "implement", "verify", "challenge", "review", "security", "integration"]
+          },
+          "ended_stages": {
+            "description": "Confidence stages this directive terminally ends. stop-stage ends the open stage; skip-stage ends other stages; extend-cap and cancel-workflow end none.",
+            "type": "array",
+            "items": { "enum": ["challenge", "review"] }
+          },
+          "cap": {
+            "description": "extend-cap only: the round it authorizes above the resolved cap, also written to cap_authorizations[] in the same record write.",
+            "type": ["object", "null"],
+            "additionalProperties": false,
+            "required": ["stage", "round"],
+            "properties": {
+              "stage": { "enum": ["challenge", "review", "integration"] },
+              "round": { "type": "integer", "minimum": 1 }
+            }
+          },
+          "carry_requested": {
+            "description": "Optional: the finding ids the instruction itself asked to carry (--carry), kept apart from the carry the writer computes, so a replay of the instruction is recognized from the record alone and a different request is a different instruction. Absent when none was requested. Each id is unique and also appears in carried_findings (a semantic check).",
+            "type": "array",
+            "items": { "type": "string", "pattern": "^(challenge|review)-r[1-9][0-9]*-[a-z0-9-]+-[1-9][0-9]*$" }
+          },
+          "carried_findings": {
+            "description": "Open findings of an ended stage carried across. They render as unchecked deferred findings with this directive as the carry reason and need a settlement before promotion. Each carries exactly one priority (a semantic check): adjudicated_priority, the priority its round adjudicated; or reported_priority, the finder's own priority for a finding received in a round that could never be adjudicated because another configured finder exhausted its retries (a recorded slot_failures entry). A reported carry is never also adjudicated.",
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["finding_id"],
+              "properties": {
+                "finding_id": { "type": "string", "pattern": "^(challenge|review)-r[1-9][0-9]*-[a-z0-9-]+-[1-9][0-9]*$" },
+                "adjudicated_priority": { "enum": ["P0", "P1", "P2", "P3"] },
+                "reported_priority": { "enum": ["P0", "P1", "P2", "P3"] }
+              }
+            }
           }
         }
       }
