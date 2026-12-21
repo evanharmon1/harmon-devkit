@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Releases are cut manually with `task release:patch|minor|major` (never
 automatically on merge).
 
+## [0.84.0](https://github.com/evanharmon1/harmon-devkit/compare/v0.83.1...v0.84.0) (2026-12-21)
+
+
+### Features
+
+* **devflow-policy:** make the full-gate run budget per issue and gate concurrency configurable ([#2546](https://github.com/evanharmon1/harmon-devkit/issues/2546)) ([54d8c02](https://github.com/evanharmon1/harmon-devkit/commit/54d8c026d53caf850b75bc05286889e9b3265be3))
+
 ## [0.83.1](https://github.com/evanharmon1/harmon-devkit/compare/v0.83.0...v0.83.1) (2026-12-20)
 
 
