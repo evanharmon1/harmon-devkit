@@ -2652,9 +2652,10 @@ const EMPTY_HISTORY = Object.freeze({ reopened: false, maxRound: 0, completeRoun
 // confirms with, or stops on as an incomplete round. Epoch 1 — and every
 // record written before epochs existed — has no boundary, so the view is
 // every round and the history is empty.
-function currentEpochView(runRecord, stage, rounds, retainedRounds) {
+function currentEpochView(epochBoundary, runRecord, stage, rounds, retainedRounds) {
+  // The same boundary run-record.mjs admits rounds against (lib/directives.mjs).
+  const start = epochBoundary(runRecord, stage);
   const latest = [...(runRecord.stage_transitions ?? [])].reverse().find((t) => t?.stage === stage && t.epoch)?.epoch ?? null;
-  const start = latest && latest.number > 1 ? Math.max(0, latest.invocations - (latest.round - 1)) : 0;
   const inEpoch = (round) => round.round > start;
   return {
     epoch: start > 0 ? { number: latest.number, first_round: start + 1 } : null,
@@ -3802,7 +3803,7 @@ async function main() {
   const { codexRequired } = await import("./lib/integration-finder-requirements.mjs");
   // Human workflow directives (harmon-devkit#1008), deferred like the modules
   // above. A stage a directive ended never yields a dispatch verdict.
-  const { directiveState, directiveLabel } = await import("./lib/directives.mjs");
+  const { directiveState, directiveLabel, epochBoundary } = await import("./lib/directives.mjs");
 
   // --add-finder / --select-finder are repeatable and must be lifted out
   // before parseArgs, which is last-wins. See devflow-policy.mjs's own
@@ -4420,7 +4421,7 @@ async function main() {
   const { retained: ancestryRetainedForVerification } = ancestryRetainedRounds(rounds, currentHead, ancestryOpts);
   // The one current-epoch view every decision below reads; the trajectory,
   // verified findings, corrections and counts stay cumulative.
-  const epochView = currentEpochView(runDir.runRecord, args.stage, rounds, ancestryRetainedForVerification);
+  const epochView = currentEpochView(epochBoundary, runDir.runRecord, args.stage, rounds, ancestryRetainedForVerification);
   const corrections = applyVerification(ancestryRetainedForVerification, ledger, {
     repoRoot: args["repo-root"] || null,
   });

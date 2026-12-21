@@ -362,6 +362,55 @@ export function stageClosedBy(run, stage) {
   return state.cancelled ?? state.ended.get(stage) ?? null
 }
 
+// epochBoundary — the stage's run-wide round count before its current epoch
+// opened (the recorded epoch's `invocations - (round - 1)`); 0 for epoch 1 or
+// a record without epochs. The exit engine's current-epoch view and the
+// writer's admission both read this one boundary.
+export function epochBoundary(run, stage) {
+  const latest = [...(run?.stage_transitions ?? [])].reverse().find((t) => t?.stage === stage && t.epoch)?.epoch ?? null
+  return latest && latest.number > 1 ? Math.max(0, latest.invocations - (latest.round - 1)) : 0
+}
+
+// nextConfidenceRound — THE round-boundary invariant every admitting consumer
+// shares (harmon-devkit#1008 challenge round 4). Over a stage's evidenced
+// rounds (adjudicated, receipted, or recorded as a slot failure), with its
+// configured `slots`:
+//   - the highest round still collecting (neither adjudicated nor exhausted)
+//     is the round admitted — no work is skipped;
+//   - after an adjudicated round, the next round is admitted;
+//   - a round exhausted by recorded slot failures (every slot receipted or
+//     failed, never adjudicatable) ends its epoch: no later round is admitted
+//     until a directive reopens the stage, after which the next round is;
+//   - every round is numbered run-wide, so a ceiling stays run-wide and an
+//     old round's receipt can never satisfy a new epoch.
+// Returns { next } (a round number) or { next: null, exhausted } (the round).
+export function nextConfidenceRound(run, stage, adjudicatedRounds, slots) {
+  const pattern = new RegExp(`^${stage}-r([1-9][0-9]*)-(.+)$`)
+  const add = (map, round, slot) => map.set(round, new Set([...(map.get(round) ?? []), slot]))
+  const received = new Map()
+  for (const receipt of run?.receipts ?? []) {
+    const match = receipt?.kind === 'pass' ? pattern.exec(receipt.file ?? '') : null
+    if (match) add(received, Number(match[1]), match[2])
+  }
+  const failed = new Map()
+  for (const failure of run?.slot_failures ?? []) if (failure?.stage === stage) add(failed, failure.round, failure.slot)
+  const adjudicated = new Set(adjudicatedRounds)
+  // Rounds are contiguous: start at the round still collecting, or the one
+  // after the highest adjudicated one. A slot failure closes only that round
+  // (and, in an earlier epoch, each next one in turn); a failure recorded for
+  // a round further ahead is no evidence and never skips work.
+  const base = Math.max(0, ...received.keys(), ...adjudicated)
+  const isExhausted = (round) => !adjudicated.has(round) && failed.has(round) &&
+    slots.every((slot) => received.get(round)?.has(slot) || failed.get(round).has(slot))
+  const boundary = epochBoundary(run, stage)
+  let round = base > 0 && !adjudicated.has(base) ? base : base + 1
+  while (isExhausted(round)) {
+    if (round > boundary) return { next: null, exhausted: round }
+    round += 1
+  }
+  return { next: round }
+}
+
 // Every finding carried by a directive, in directive order, first carry wins.
 export function carriedFindings(run) {
   const seen = new Map()

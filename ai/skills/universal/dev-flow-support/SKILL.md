@@ -185,7 +185,13 @@ the normal verdict, `--verification-only`, the incomplete-round stop, the
 adjudication target and the confirming round. The cap, the `min_rounds`
 floor (`rounds_counted`), `next_round` and the trajectory stay cumulative. A
 reopen with no fresh round continues (`no_rounds_in_epoch`), or escalates as
-`epoch_unreviewed` at the cap. In epoch 1 the round is always
+`epoch_unreviewed` at the cap. Every admitting consumer reads one round
+boundary, `lib/directives.mjs` `nextConfidenceRound`: `receipt`, `upward-override`
+and the engine's epoch boundary (`epochBoundary`). The round still collecting
+is admitted; after an adjudicated round, the next one is; a round that
+recorded slot failures exhausted ends its epoch, so the next round is
+admitted only after a directive reopens the stage. Numbering is run-wide, so
+an old round's pass never satisfies a new epoch. In epoch 1 the round is always
 `invocations + 1`, including the first stamped entry after a legacy,
 epochless one.
 

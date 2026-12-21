@@ -158,6 +158,7 @@ import {
   directiveShapeErrors,
   directiveState,
   directiveSummary,
+  nextConfidenceRound,
   nextEpoch,
   openFindingsForStage,
   stageClosedBy,
@@ -1032,6 +1033,11 @@ function closeLastExit(record, exit, { required }) {
 // one replay; every helper here turns its answer into a Refusal.
 // ---------------------------------------------------------------------------
 
+// The refusal when a round in the current epoch exhausted its finders.
+function exhaustedRefusal(stage, round) {
+  return `${stage} round ${round} exhausted a finder; no later ${stage} round is admitted until a directive reopens ${stage}`
+}
+
 function replayed(read) {
   try {
     return read()
@@ -1704,10 +1710,11 @@ const MUTATORS = {
       record.interventions.push({ kind: 'other', at: args.at, note: `revoked upward override: ${stage} round ${round} (${args.actor}): ${args.instruction}` })
       return `revoked upward override (${stage} round ${round})`
     }
-    const next = Math.max(0, ...adjudicatedRounds(runDir, stage)) + 1
     // Only a stage that has converged on an adjudicated round can be
     // overridden upward, so round 1 is never an extra pass.
-    if (next === 1) throw new Refusal(`${stage} has no adjudicated round; an upward override follows a converged round`)
+    if (adjudicatedRounds(runDir, stage).length === 0) throw new Refusal(`${stage} has no adjudicated round; an upward override follows a converged round`)
+    const { next, exhausted } = nextConfidenceRound(record, stage, adjudicatedRounds(runDir, stage), [...resolvedSlots(record, runDir, stage)])
+    if (next === null) throw new Refusal(exhaustedRefusal(stage, exhausted))
     if (round !== next) throw new Refusal(`an upward override authorizes the next unadjudicated ${stage} round, ${next}`)
     const policy = readJson(join(runDir, 'policy.json'), 'run policy projection')
     const cap = policy?.rounds?.[stage]
@@ -3309,7 +3316,8 @@ function admitPass(record, envelope, runDir) {
   if (active.stage !== stage) refuse(`the run's active stage is ${active.stage}`)
   const slots = resolvedSlots(record, runDir, stage)
   if (!slots.has(slot)) refuse(`slot ${slot} is not a configured ${stage} finder (${[...slots].join(', ') || 'none'})`)
-  const next = Math.max(0, ...adjudicatedRounds(runDir, stage)) + 1
+  const { next, exhausted } = nextConfidenceRound(record, stage, adjudicatedRounds(runDir, stage), [...slots])
+  if (next === null) refuse(exhaustedRefusal(stage, exhausted))
   if (round !== next) refuse(`the next unadjudicated ${stage} round is ${next}`)
   // A round's head is fixed from its first receipt to its adjudication; a
   // round whose head moved is invalidated and re-run, never mixed
