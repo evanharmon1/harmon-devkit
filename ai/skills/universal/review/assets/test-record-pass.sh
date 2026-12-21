@@ -824,7 +824,8 @@ console.log('PASS: detached exact-head trusted finder execution, default and pin
   assert.deepEqual(readFileSync(join(ok.sDir, 'verdict.json')), snap.verdict);
   const afterReplayDir = hash(ok.sDir);
 
-  // Default recovery (multi-finding, without --finding): extracts v2Commit from bare origin, ignores tampered working tree.
+  // Default recovery (multi-finding, without --finding): extracts v2Commit from bare origin, ignores tampered working tree, writes no refs.
+  tg('update-ref', 'refs/remotes/origin/main', toolV1Commit);
   const proved = runProver(ok);
   assert.equal(proved.status, 0, proved.stderr);
   const proofDoc = JSON.parse(proved.stdout);
@@ -841,6 +842,7 @@ console.log('PASS: detached exact-head trusted finder execution, default and pin
   ]);
   assert.equal(hash(ok.sDir), afterReplayDir, 'prover must not modify retained files');
   assert.notEqual(spawnSync('git', ['-C', toolRepo, 'symbolic-ref', 'refs/remotes/origin/HEAD'], { env, encoding: 'utf8' }).status, 0, 'recovery must not write refs/remotes/origin/HEAD');
+  assert.equal(tg('rev-parse', 'refs/remotes/origin/main'), toolV1Commit, 'recovery fetch must not update refs/remotes/origin/main');
 
   // Operator ancestor commit pin and release tag pin (v0.90.0 -> toolV1Commit).
   const pinCommitRes = runProver(ok, null, ok.h3, ['--verifier-ref', toolV1Commit]);
@@ -879,7 +881,7 @@ console.log('PASS: detached exact-head trusted finder execution, default and pin
   const directWorker = spawnSync(process.execPath, [
     join(toolRepo, 'ai/skills/universal/review/assets/prove-retained-origin.mjs'),
     '--run-extracted-closure', '--tool-repo', toolRepo, '--verifier-commit', toolV2Commit,
-    '--verifier-default-commit', toolV2Commit, '--verifier-closure-sha256', proofDoc.verifier_closure_sha256,
+    '--verifier-closure-sha256', proofDoc.verifier_closure_sha256,
     '--repo-root', ok.sRepo, '--run', join(ok.sDir, 'run.json'), '--stage', 'review', '--round', '3', '--head', ok.h3,
   ], { cwd: toolRepo, env, encoding: 'utf8' });
   assert.equal(directWorker.status, 2);
@@ -906,6 +908,9 @@ console.log('PASS: detached exact-head trusted finder execution, default and pin
   mutateAndRefuse(join(ok.sDir, 'verification.review.json'), (p) => { const v = read(p); v.verified_findings[v.verified_findings.length - 1].provenance_status = 'verified'; put(p, v); }, /disagree/);
   mutateAndRefuse(join(ok.sDir, 'verification.review.json'), (p) => { const v = read(p); v.rounds.find((x) => x.round === 3).passes[0].envelope.payload.findings[0].line = 1267; put(p, v); }, /envelope conflicts with receipted pass/);
   mutateAndRefuse(join(ok.sDir, 'verification.review.json'), (p) => { const v = read(p); v.rounds.find((x) => x.round === 1).adjudication.adjudications[0].disposition = 'defer'; put(p, v); }, /adjudication review-r1 conflicts/);
+  // Challenge r2 Finding 6: earlier round with has_adjudication false or missing must refuse.
+  mutateAndRefuse(join(ok.sDir, 'verification.review.json'), (p) => { const v = read(p); const vr1 = v.rounds.find((x) => x.round === 1); vr1.has_adjudication = false; delete vr1.adjudication; put(p, v); }, /adjudication review-r1 conflicts/);
+  mutateAndRefuse(join(ok.sDir, 'verification.review.json'), (p) => { const v = read(p); const vr1 = v.rounds.find((x) => x.round === 1); delete vr1.has_adjudication; delete vr1.adjudication; put(p, v); }, /adjudication review-r1 conflicts/);
   // Finding 7: recovery refuses when verification.<stage>.json is missing even if verdict.json is final.
   {
     const verFile = join(ok.sDir, 'verification.review.json');
@@ -977,21 +982,29 @@ console.log('PASS: detached exact-head trusted finder execution, default and pin
   }
 
   // 3b. Edge Case 2: Later same-stage pass whose exit verification failed (indeterminate verdict.json).
+  //     Challenge r2 Finding 3: indeterminate verdict for the TARGET round refuses even with an intact verification file;
+  //     indeterminate verdict for a LATER round is tolerated in recovery.
   {
     const indet = setup('indet');
     const fi = { id: `review-r3-${indet.sFinder}-1`, path: 'target.mjs', line: 1268, class: 'hardening', provenance: 'original', fingerprint: 'new', priority: 'P2', recommended_disposition: 'defer', evidence: 'shifted' };
     assert.equal(indet.rec(3, indet.h3, [fi], 'defer').status, 0);
-    // Simulate record-pass.sh:153 overwriting verdict.json with indeterminate after a failed round 4 verification.
+    // Indeterminate verdict for the TARGET round (round 3) with intact verification.review.json must refuse.
+    put(join(indet.sDir, 'verdict.json'), { stage: 'review', round: 3, reviewed_head: indet.h3, outcome: 'indeterminate', action: 'escalate', reason: 'target round verification failed' });
+    const targetIndet = runProver(indet);
+    assert.equal(targetIndet.status, 2);
+    assert.match(targetIndet.stderr, /unusable/);
+    // Simulate record-pass.sh:153 overwriting verdict.json with indeterminate after a failed LATER round 4 verification.
     put(join(indet.sDir, 'verdict.json'), { stage: 'review', round: 4, reviewed_head: indet.h3, outcome: 'indeterminate', action: 'escalate', reason: 'simulated verification failure' });
     const before = hash(indet.sDir);
     const ir = runProver(indet);
     assert.equal(ir.status, 0, ir.stderr);
     assert.equal(JSON.parse(ir.stdout).projection.exit, undefined);
     assert.equal(hash(indet.sDir), before);
-    console.log('PASS (edge case 2): recovers retained round when verdict.json is indeterminate from a later failed same-stage pass');
+    console.log('PASS (edge case 2): refuses target-round indeterminate verdict and recovers when verdict.json is indeterminate from a later failed same-stage pass');
   }
 
-  // 3c. Edge Case 1: Head history after a merge-mode catch-up followed by another recorded round.
+  // 3c. Edge Case 1: Head history after a merge-mode catch-up followed by another recorded round,
+  //     plus Challenge r2 Finding 9: lane merged into default branch by a merge commit.
   {
     const cu = setup('catchup');
     const fc = { id: `review-r3-${cu.sFinder}-1`, path: 'target.mjs', line: 1268, class: 'hardening', provenance: 'original', fingerprint: 'new', priority: 'P2', recommended_disposition: 'defer', evidence: 'pre-catchup shifted' };
@@ -1015,6 +1028,22 @@ console.log('PASS: detached exact-head trusted finder execution, default and pin
     assert.equal(JSON.parse(cur.stdout).recovered_findings[0].provenance_status, 'verified');
     assert.equal(hash(cu.sDir), before);
     console.log('PASS (edge case 1): recovers historical round after merge-mode catch-up followed by another recorded round');
+
+    // Challenge r2 Finding 9: lane merged into default branch by a merge commit (merge-base(origin/main, h3) === h3).
+    const ml = setup('merged-lane');
+    const fml = { id: `review-r3-${ml.sFinder}-1`, path: 'target.mjs', line: 1268, class: 'hardening', provenance: 'original', fingerprint: 'new', priority: 'P2', recommended_disposition: 'defer', evidence: 'merged lane shifted' };
+    assert.equal(ml.rec(3, ml.h3, [fml], 'defer').status, 0);
+    ml.sg('switch', '-q', 'main');
+    ml.sg('merge', '--no-ff', '--no-edit', 'fix-merged-lane');
+    const mergedMain = ml.sg('rev-parse', 'HEAD');
+    ml.sg('update-ref', 'refs/remotes/origin/main', mergedMain);
+    assert.equal(ml.sg('merge-base', 'refs/remotes/origin/HEAD', ml.h3), ml.h3, 'merged lane head must now be an ancestor of origin/HEAD');
+    const beforeMerged = hash(ml.sDir);
+    const mlRes = runProver(ml, null, ml.h3, [], '3', 'review');
+    assert.equal(mlRes.status, 0, mlRes.stderr);
+    assert.equal(JSON.parse(mlRes.stdout).recovered_findings[0].provenance_status, 'verified');
+    assert.equal(hash(ml.sDir), beforeMerged);
+    console.log('PASS (Finding 9): recovers earlier rounds from retained heads.json chain after lane is merged into default branch by merge commit');
   }
 
   // 3d. Edge Case 3: Later round that is incomplete (pending slot) or capped (slot_failures).

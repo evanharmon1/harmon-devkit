@@ -588,7 +588,9 @@ extracted from Git — never by letting the lane's branch judge its own evidence
 trusting a checkout by location, editing receipts, counters, or `verdict.json`,
 rerunning a finder, or writing a manual attestation. This trust boundary applies
 to **recovery only**; ordinary evidence publication from a single checkout
-(including a solo run and a clean round with no findings) stays unchanged.
+(including a solo run and a clean round with no findings) stays unchanged. Run
+recovery and its publication from a default-branch checkout, never from the
+lane's own checkout.
 
 1. **Re-derive the round from a Git-extracted trusted closure** with
    `assets/prove-retained-origin.mjs` (fetches default-branch objects into the
@@ -638,9 +640,9 @@ to **recovery only**; ordinary evidence publication from a single checkout
    as the ONE fenced JSON block in `<scratch>/round.md` — carrying the verified
    or corrected `passes`, the retained `adjudication`, `findingAttributions`,
    and the `recovery` record (`verifier_commit`, `verifier_closure_sha256`, and
-   `recovered_findings`), with **no `exit` field** — append the `round-table`,
-   and publish through `assets/post-evidence.sh` (passing the same `--tool-repo`
-   and, when pinned, `--verifier-ref`). When mandatory public sanitization
+   `recovered_findings`), with **no `exit` field** — and publish through
+   `assets/post-evidence.sh` (passing the same `--tool-repo` and, when pinned,
+   `--verifier-ref`). When mandatory public sanitization
    requires redacting sensitive narrative text before publication, pass
    `--redact-narrative` to emit the deterministic redacted projection
    (`narrative_redaction: "narrative-placeholders"`), which replaces only

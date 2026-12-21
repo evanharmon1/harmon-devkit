@@ -1075,6 +1075,19 @@ console.log('PASS: wrong destinations, unbound/stale/malformed plans, and canoni
         '--marker-file',sm1,'--body-file',sb1,'--scratch-dir',tmp]);
       assert.equal(read(data).posts,0);
       assert.equal(read(soloState).actions.length,0);
+      // Indeterminate same-stage verdict.json with intact verification.review.json must refuse on the ordinary path
+      // for BOTH the target round (round 1) AND a later round (round 2).
+      for(const indetRound of [1, 2]) {
+        resetSoloCheck();
+        put(join(soloDir,'verdict.json'),{stage:'review',round:indetRound,reviewed_head:soloHead,outcome:'indeterminate',action:'escalate',reason:`failed round ${indetRound}`});
+        invoke(2,'unusable',soloPoster,[
+          '--repo','example/repo','--repo-root',soloRepo,'--run',soloRunFile,'--branch','feat-solo-single',
+          '--generation',String(soloIdent.generation),'--active-state',soloIdent.active_state_path,'--head',soloHead,
+          '--actor-id','12345','--role','reviewer','--finder',soloFinder,'--issue','1',
+          '--marker-file',sm1,'--body-file',sb1,'--scratch-dir',tmp]);
+        assert.equal(read(data).posts,0);
+        assert.equal(read(soloState).actions.length,0);
+      }
       // Indeterminate same-stage verdict.json with NO verification.review.json must refuse.
       resetSoloCheck();
       rmSync(join(soloDir,'verification.review.json'));
@@ -1275,9 +1288,14 @@ console.log('PASS: wrong destinations, unbound/stale/malformed plans, and canoni
   assert.equal(read(data).posts,1);
   assert.ok(read(data).comments[0].body.includes(pubToolV1));
 
-  // Indeterminate verdict.json from a later failed pass still lets post-evidence.sh publish the recovered round!
-  resetShift(); writeProj(shiftProof.projection);
+  // Challenge r2 Finding 3: indeterminate verdict.json for the TARGET round (round 2) refuses even with
+  // intact verification.review.json; indeterminate verdict.json from a LATER round (round 3) is tolerated in recovery.
   const savedVerdict=readFileSync(join(shiftDir,'verdict.json'));
+  resetShift(); writeProj(shiftProof.projection);
+  put(join(shiftDir,'verdict.json'),{stage:'review',round:2,reviewed_head:sh2,outcome:'indeterminate',action:'escalate',reason:'target round failed'});
+  invoke(2,'unusable',shiftPoster,pubArgs());
+  assert.equal(read(data).posts,0); assert.equal(read(shiftState).actions.length,0);
+  resetShift(); writeProj(shiftProof.projection);
   put(join(shiftDir,'verdict.json'),{stage:'review',round:3,reviewed_head:sh2,outcome:'indeterminate',action:'escalate',reason:'later failed pass'});
   invoke(0,'',shiftPoster,pubArgs());
   assert.equal(read(data).posts,1);

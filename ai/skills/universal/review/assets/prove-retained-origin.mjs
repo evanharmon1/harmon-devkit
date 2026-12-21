@@ -268,11 +268,14 @@ function indexVerified(list, label) {
   return map
 }
 
-// Shared governing-artifact selection used identically by both recovery and
-// publication verification: refuses when a same-stage verdict or stage
-// verification exists but neither is usable, and refuses when both are usable
-// and disagree on any finding.
-export function selectGoverningVerification(runDir, stage) {
+// Shared governing-artifact selection. On the ordinary publication path
+// (`recoveryRound === null`), preserves the base invariant: any same-stage
+// unusable/indeterminate verdict.json refuses regardless of round or whether
+// verification.<stage>.json exists. Only recovery tolerates a same-stage
+// indeterminate verdict.json, and only when its round is strictly greater than
+// `recoveryRound` and a usable verification.<stage>.json exists. When both
+// artifacts are usable, every finding must agree.
+export function selectGoverningVerification(runDir, stage, { recoveryRound = null } = {}) {
   const verdictPath = join(runDir, 'verdict.json')
   const verificationPath = join(runDir, `verification.${stage}.json`)
 
@@ -309,8 +312,18 @@ export function selectGoverningVerification(runDir, stage) {
     )
   }
 
-  if ((verdictSameStage || verificationExists) && !verificationUsable && !verdictUsable) {
-    fail(`governing verification for stage ${stage} exists but is unusable (indeterminate or rejected)`)
+  const laterIndeterminate = Boolean(
+    recoveryRound !== null
+    && verdictSameStage
+    && verdict.outcome === 'indeterminate'
+    && Number.isSafeInteger(verdict.round)
+    && verdict.round > recoveryRound,
+  )
+  if (verdictSameStage && !verdictUsable && !(laterIndeterminate && verificationUsable)) {
+    fail(`governing verdict.json for stage ${stage} is unusable (${verdict.outcome ?? 'invalid'})`)
+  }
+  if (verificationExists && !verificationUsable && !verdictUsable) {
+    fail(`governing verification.${stage}.json is unusable`)
   }
 
   const verificationById = verificationUsable
@@ -430,7 +443,7 @@ function resolveDefaultBranchCommit(toolRoot) {
   if (!refMatch || !oidMatch) fail('origin has no resolvable default branch')
   const defaultBranchRef = refMatch[1]
   const defaultCommit = oidMatch[1]
-  gitRaw(toolRoot, ['fetch', '--no-tags', '--no-write-fetch-head', 'origin', defaultBranchRef], { timeout: GIT_NETWORK_TIMEOUT_MS })
+  gitRaw(toolRoot, ['fetch', '--no-tags', '--no-write-fetch-head', '--refmap=', 'origin', defaultBranchRef], { timeout: GIT_NETWORK_TIMEOUT_MS })
   assertCommit(toolRoot, defaultCommit, `default branch ${defaultBranchRef}`)
   return { defaultBranchRef, defaultCommit }
 }
@@ -531,7 +544,6 @@ function extractTrustedClosure(toolRepoArg, verifierRef = null) {
     return {
       toolRoot,
       closureDir,
-      defaultCommit,
       verifierCommit,
       closureSha256: `sha256:${manifestHash.digest('hex')}`,
     }
@@ -541,7 +553,7 @@ function extractTrustedClosure(toolRepoArg, verifierRef = null) {
   }
 }
 
-function verifySelfExtractedClosure({ toolRepo, verifierCommit, defaultCommit, expectedClosureSha256 }) {
+function verifySelfExtractedClosure({ toolRepo, verifierCommit, expectedClosureSha256 }) {
   const selfFile = realpathSync(fileURLToPath(import.meta.url))
   const selfClosureDir = realpathSync(join(dirname(selfFile), '../..'))
 
@@ -558,11 +570,7 @@ function verifySelfExtractedClosure({ toolRepo, verifierCommit, defaultCommit, e
 
   const toolRoot = canonicalDir(toolRepo, 'toolRepo')
   assertCleanGit(toolRoot)
-  assertCommit(toolRoot, defaultCommit, 'verifier default commit')
   assertCommit(toolRoot, verifierCommit, 'verifier commit')
-  if (gitRaw(toolRoot, ['merge-base', '--is-ancestor', verifierCommit, defaultCommit], { allow: [0, 1] }).status !== 0) {
-    fail(`verifier commit ${verifierCommit} is not an ancestor of default branch ${defaultCommit}`)
-  }
 
   const { entries } = listClosureEntriesFromCommit(toolRoot, verifierCommit)
 
@@ -605,7 +613,6 @@ function verifySelfExtractedClosure({ toolRepo, verifierCommit, defaultCommit, e
     closureDir: selfClosureDir,
     toolRoot,
     verifierCommit,
-    defaultCommit,
     closureSha256: recomputedDigest,
   }
 }
@@ -803,8 +810,9 @@ async function runRecoveryWithClosure({
   const adjudication = adjudicationsByRound.get(round).doc
 
   // Recovery requires a usable verification.<stage>.json; selectGoverningVerification
-  // already cross-checked any usable same-stage verdict.json.
-  const gov = selectGoverningVerification(runDir, stage)
+  // already cross-checked any usable same-stage verdict.json and refused target/older
+  // indeterminate verdicts.
+  const gov = selectGoverningVerification(runDir, stage, { recoveryRound: round })
   if (!gov.verificationUsable) {
     fail(`recovery requires a usable verification.${stage}.json for stage ${stage}`)
   }
@@ -826,9 +834,9 @@ async function runRecoveryWithClosure({
       }
     }
     // Bind earlier round dispositions to the adjudication captured by verification.<stage>.json.
-    if (vr.has_adjudication === true) {
+    if (rh.round < round || vr.has_adjudication === true) {
       const retainedAdj = adjudicationsByRound.get(rh.round).doc
-      if (!vr.adjudication || typeof vr.adjudication !== 'object' || canonicalJson(vr.adjudication) !== canonicalJson(retainedAdj)) {
+      if (vr.has_adjudication !== true || !vr.adjudication || typeof vr.adjudication !== 'object' || canonicalJson(vr.adjudication) !== canonicalJson(retainedAdj)) {
         fail(`adjudication ${stage}-r${rh.round} conflicts with governing verification.${stage}.json adjudication`)
       }
     }
@@ -874,70 +882,59 @@ async function runRecoveryWithClosure({
     fail(`finding ${findingId} is not unverified (provenance=${ge.provenance_status}, fingerprint=${ge.fingerprint_status})`)
   }
 
-  // Reconstruct immutable Git first-parent history at `head` (handles post-catch-up
-  // heads.json rebuilds while still refusing tampered parent pointers).
+  // Walk immutable Git first-parent history from `head` through the retained
+  // heads.json chain; its terminal parent is the historical base as reviewed
+  // (works across post-catch-up rebuilds and lanes merged into default branch).
   if (lane.head !== null) {
     if (gitRaw(laneRoot, ['merge-base', '--is-ancestor', head, lane.head], { allow: [0, 1] }).status !== 0) {
       fail(`target head ${head} is not an ancestor of run branch tip ${lane.head}`)
     }
   }
-  let laneDefaultRef
-  try {
-    laneDefaultRef = gitText(laneRoot, ['symbolic-ref', 'refs/remotes/origin/HEAD']).trim()
-  } catch {
-    fail('cannot resolve historical merge base: refs/remotes/origin/HEAD is unset in lane repository')
-  }
-  const historicalMergeBase = gitText(laneRoot, ['merge-base', laneDefaultRef, head]).trim()
-  if (!SHA40.test(historicalMergeBase)) {
-    fail(`could not resolve merge base between ${laneDefaultRef} and ${head}`)
-  }
-  const roundHeadsMap = { [historicalMergeBase]: { parent: null } }
-  const walkLines = gitText(laneRoot, ['rev-list', '--first-parent', '--parents', `${historicalMergeBase}..${head}`]).trim().split('\n').filter(Boolean)
-  if (walkLines.length > MAX_COMMITS) fail(`commit chain exceeds ${MAX_COMMITS}-commit bound`)
-  const chainOrder = [head]
-  for (const line of walkLines) {
-    const [commit, parent] = line.split(/\s+/)
-    roundHeadsMap[commit] = { parent: parent ?? null }
-    if (commit !== head) chainOrder.push(commit)
-  }
-  // If a merge-mode catch-up landed before `head`, the first-parent walk can
-  // descend to an earlier base commit that is an ancestor of `historicalMergeBase`
-  // and therefore omitted from `${historicalMergeBase}..${head}`. Close every
-  // dangling terminal parent as an explicit root so `dev-flow-exit.mjs` can walk
-  // the complete first-parent chain cleanly.
-  for (const entry of Object.values(roundHeadsMap)) {
-    if (entry.parent !== null && !Object.hasOwn(roundHeadsMap, entry.parent)) {
-      roundHeadsMap[entry.parent] = { parent: null }
-      chainOrder.push(entry.parent)
-    }
-  }
-  chainOrder.push(historicalMergeBase)
-  const chainIndex = new Map(chainOrder.map((sha, i) => [sha, i]))
-
-  // Cross-check any retained heads.json entries overlapping this chain for parent tampering.
   const headsPath = join(runDir, 'heads.json')
-  if (existsSync(headsPath)) {
-    const retainedHeads = readJson(headsPath, 'heads.json')
-    if (!retainedHeads || typeof retainedHeads !== 'object' || Array.isArray(retainedHeads)) {
-      fail('heads.json must be a JSON object')
+  const retainedHeads = readJson(headsPath, 'heads.json')
+  if (!retainedHeads || typeof retainedHeads !== 'object' || Array.isArray(retainedHeads) || !Object.hasOwn(retainedHeads, head)) {
+    fail(`heads.json is missing target head ${head}`)
+  }
+  const roundHeadsMap = {}
+  const chainOrder = []
+  const seenHeads = new Set()
+  let cur = head
+  let historicalMergeBase = null
+  while (cur !== null) {
+    if (seenHeads.has(cur) || chainOrder.length > MAX_COMMITS) {
+      fail(`heads.json chain invalid or exceeds ${MAX_COMMITS} commits`)
     }
-    for (const commit of Object.keys(roundHeadsMap)) {
-      if (!Object.hasOwn(retainedHeads, commit)) continue
-      const entry = retainedHeads[commit]
-      if (!entry || typeof entry !== 'object' || Array.isArray(entry) || !Object.hasOwn(entry, 'parent')) {
-        fail(`heads.json entry for ${commit} is malformed`)
+    seenHeads.add(cur)
+    assertCommit(laneRoot, cur, 'heads.json commit')
+    chainOrder.push(cur)
+    if (!Object.hasOwn(retainedHeads, cur)) {
+      // A post-catch-up heads.json drops the pre-catch-up base as a key, leaving
+      // it only as the terminal parent pointer; close it as the explicit root.
+      roundHeadsMap[cur] = { parent: null }
+      historicalMergeBase = cur
+      break
+    }
+    const entry = retainedHeads[cur]
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry) || !Object.hasOwn(entry, 'parent')) {
+      fail(`heads.json entry for ${cur} is malformed`)
+    }
+    if (entry.parent !== null) {
+      if (typeof entry.parent !== 'string' || !SHA40.test(entry.parent)) {
+        fail(`heads.json parent for ${cur} is malformed`)
       }
-      if (entry.parent !== null) {
-        if (typeof entry.parent !== 'string' || !SHA40.test(entry.parent)) {
-          fail(`heads.json parent for ${commit} is malformed`)
-        }
-        const parts = gitText(laneRoot, ['rev-list', '--parents', '-n', '1', commit]).trim().split(/\s+/)
-        if ((parts[1] ?? null) !== entry.parent) {
-          fail(`heads.json parent mismatch at ${commit}: recorded ${entry.parent}, Git first-parent is ${parts[1] ?? null}`)
-        }
+      const parts = gitText(laneRoot, ['rev-list', '--parents', '-n', '1', cur]).trim().split(/\s+/)
+      if ((parts[1] ?? null) !== entry.parent) {
+        fail(`heads.json parent mismatch at ${cur}: recorded ${entry.parent}, Git first-parent is ${parts[1] ?? null}`)
       }
+      roundHeadsMap[cur] = { parent: entry.parent }
+      cur = entry.parent
+    } else {
+      roundHeadsMap[cur] = { parent: null }
+      historicalMergeBase = cur
+      cur = null
     }
   }
+  const chainIndex = new Map(chainOrder.map((sha, i) => [sha, i]))
 
   // Classify earlier rounds against `head`'s first-parent ancestry without crashing
   // when ancestry filtering drops an earlier round.
@@ -1245,7 +1242,6 @@ export async function proveRetainedOrigin({
       '--run-extracted-closure',
       '--tool-repo', closure.toolRoot,
       '--verifier-commit', closure.verifierCommit,
-      '--verifier-default-commit', closure.defaultCommit,
       '--verifier-closure-sha256', closure.closureSha256,
       '--repo-root', normalizedRepoRoot,
       '--conductor-root', normalizedConductorRoot,
@@ -1311,7 +1307,9 @@ export async function validatePublicationProvenance({
     return
   }
 
-  const gov = selectGoverningVerification(runDir, stage)
+  const gov = selectGoverningVerification(runDir, stage, {
+    recoveryRound: projection.recovery !== undefined ? round : null,
+  })
   if (!gov.primary) {
     if (hasRecoveryPayload) fail(`recovery requires a usable verification.${stage}.json`)
     if (projection.narrative_redaction !== undefined) fail('narrative_redaction is only permitted with recovery')
@@ -1435,8 +1433,7 @@ if (isMain) {
     const allowedValueFlags = workerMode
       ? new Set([
         'repo-root', 'conductor-root', 'tool-repo', 'verifier-commit',
-        'verifier-default-commit', 'verifier-closure-sha256', 'run',
-        'stage', 'round', 'head', 'finding',
+        'verifier-closure-sha256', 'run', 'stage', 'round', 'head', 'finding',
       ])
       : new Set([
         'repo-root', 'conductor-root', 'tool-repo', 'verifier-ref',
@@ -1460,14 +1457,13 @@ if (isMain) {
 
     if (workerMode) {
       const required = [
-        'tool-repo', 'verifier-commit', 'verifier-default-commit',
-        'verifier-closure-sha256', 'repo-root', 'run', 'stage', 'round', 'head',
+        'tool-repo', 'verifier-commit', 'verifier-closure-sha256',
+        'repo-root', 'run', 'stage', 'round', 'head',
       ]
       if (required.some((k) => !opts[k]) || !/^[1-9][0-9]*$/.test(opts.round)) fail(usage)
       const closure = verifySelfExtractedClosure({
         toolRepo: opts['tool-repo'],
         verifierCommit: opts['verifier-commit'],
-        defaultCommit: opts['verifier-default-commit'],
         expectedClosureSha256: opts['verifier-closure-sha256'],
       })
       const proof = await runRecoveryWithClosure({
