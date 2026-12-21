@@ -134,12 +134,13 @@ write_plan() {
     ' >"$state/slates/$slate/plan.json"
 }
 
-(cd "$repo" && node "$writer" lock acquire --slate s1 --session alice --issues 21,22) >"$tmp/token"
+(cd "$repo" && node "$writer" lock acquire --slate s1 --session alice --issues 21,22,23) >"$tmp/token"
 token="$(cat "$tmp/token")"
 [[ "$token" =~ ^[0-9a-f]{64}$ ]] || fail "lock acquire printed no token"
-write_plan s1 21:run-d 22:run-e
+write_plan s1 21:run-d 22:run-e 23:run-f
 new_run run-d
 new_run run-e
+new_run run-f
 
 # The fixture issue has no GitHub identity, so the best-effort stage-label
 # projection reports a skip on stderr after each committed write; drop only that.
@@ -170,6 +171,7 @@ advance() {
 
 d_run="$state/runs/run-d/run.json"
 e_run="$state/runs/run-e/run.json"
+f_run="$state/runs/run-f/run.json"
 
 # -- walk run-d into challenge: the first challenge entry opens epoch 1 -------
 for step in "claim:kicked:00:01" "implement:claimed:00:02" "verify:implemented:00:03" "challenge:verified:00:04"; do
@@ -292,6 +294,60 @@ expect_refused "duplicate cap authorization" "duplicates cap_authorizations" \
     rr directive --run-id run-d --kind extend-cap --cap-stage review --cap-round 2 --actor other --source s --instruction again --head "$head_d"
 pass "extend-cap records the directive and its identical cap_authorizations[] entry; the cap predicate is unchanged"
 cp "$d_run" "$tmp/d-final.json"
+
+# -- A, B, A: a renewed instruction is recorded; an exact replay is not -----
+count() { jq '.directives | length' "$d_run"; }
+before="$(count)"
+renew=(--run-id run-d --kind move-to-stage --actor maintainer --source 'operator session dec21' --head "$head_d")
+rr directive "${renew[@]}" --to-stage security --instruction 'After this review, go to security.' --at 2026-01-01T00:19:00Z >/dev/null
+rr directive "${renew[@]}" --to-stage implement --instruction 'No: fix the review findings first.' --at 2026-01-01T00:20:00Z >/dev/null
+rr directive "${renew[@]}" --to-stage security --instruction 'After this review, go to security.' --at 2026-01-01T00:21:00Z >/dev/null
+[ "$(count)" = "$((before + 3))" ] || fail "A, B, A recorded $(($(count) - before)) directives, not 3 — the renewed A was lost"
+[ "$(dstate run-d | jq -r '.pending_destination.stage')" = security ] || fail "the renewed instruction is not the one in force"
+cp "$d_run" "$tmp/d-aba.json"
+[ "$(rr directive "${renew[@]}" --to-stage implement --instruction 'No: fix the review findings first.' --at 2026-01-01T00:20:00Z)" = "no change (already recorded)" ] ||
+    fail "an exact replay of an earlier directive was appended again"
+[ "$(rr directive "${renew[@]}" --to-stage security --instruction 'After this review, go to security.')" = "no change (already recorded)" ] ||
+    fail "a retry of the most recent directive without --at was appended again"
+cmp -s "$d_run" "$tmp/d-aba.json" || fail "a replay changed run.json"
+pass "A, B, A on an unchanged stage and head records the renewed instruction; exact replays and a retry of the latest stay no-ops"
+
+# -- an unfulfilled upward override is withdrawn by the stop that ends its stage
+for step in "claim:kicked:00:01" "implement:claimed:00:02" "verify:implemented:00:03" "challenge:verified:00:04"; do
+    IFS=: read -r stage exit mm ss <<<"$step"
+    rr transition --run-id run-f --stage "$stage" --exit "$exit" --at "2026-01-01T00:${mm}:${ss}Z" >/dev/null
+done
+mkdir -p "$state/runs/run-f/adjudications"
+jq -n '{schema: 2, run_id: "run-f", stage: "challenge", round: 1, reviewed_head: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  adjudications: [{finding_id: "challenge-r1-codex-adversarial-1", reviewer_priority: "P2", adjudicated_priority: "P2", disposition: "decline", reason: "r", evidence: "e", override: null}]}' \
+    >"$state/runs/run-f/adjudications/challenge-r1.json"
+# The converged round 1, then an operator's extra pass (the shape upward-override writes).
+jq '.receipts += [{kind: "pass", file: "challenge-r1-codex-adversarial"}]
+    | .upward_overrides = [{stage: "challenge", round: 2, actor: "maintainer", instruction: "one more challenge pass", at: "2026-01-01T00:05:00Z"}]
+    | .interventions += [{kind: "other", at: "2026-01-01T00:05:00Z", note: "upward override: challenge round 2 (maintainer): one more challenge pass"}]' \
+    "$f_run" >"$tmp/f.json" && mv "$tmp/f.json" "$f_run"
+expect_refused "leaving with an override owed" "an upward override of challenge round 2 (maintainer) is outstanding" \
+    rr transition --run-id run-f --stage implement --exit stopping --at 2026-01-01T00:06:00Z
+rr directive --run-id run-f --kind stop-stage --to-stage review --actor maintainer --source 'operator session dec21' \
+    --instruction 'Skip the extra pass; go to review.' --head "$(head_of run-f)" --at 2026-01-01T00:06:00Z >/dev/null
+jq -e '.upward_overrides[0].revocation == {actor: "maintainer", instruction: "superseded by directive #0 (stop-stage by maintainer): Skip the extra pass; go to review.", at: "2026-01-01T00:06:00Z"}
+    and (.interventions[-1].note == "revoked upward override: challenge round 2 (maintainer): superseded by directive #0 (stop-stage by maintainer)")
+    and (.directives | length) == 1' "$f_run" >/dev/null ||
+    fail "the stop did not withdraw the unfulfilled override in the same write: $(jq -c '[.upward_overrides, .interventions[-1], (.directives|length)]' "$f_run")"
+WRITER="$writer" node --input-type=module - "$f_run" <<'NODE'
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { dirname } from 'node:path'
+const { outstandingOverrides } = await import(process.env.WRITER)
+const file = process.argv[2]
+assert.deepEqual(outstandingOverrides(JSON.parse(readFileSync(file, 'utf8')), dirname(file), 'challenge'), [],
+  'advance-to-integration and checkAdvanceBinding still see an outstanding override')
+NODE
+advance run-f challenge --stage review --exit "ended by directive #0" --at 2026-01-01T00:07:00Z >/dev/null
+[ "$(jq -r '.stage_transitions[-1].stage' "$f_run")" = review ] || fail "the stopped stage could not be left"
+node "$validator" run "$f_run" --receipts "$f_run" --adjudication "$state/runs/run-f/adjudications/challenge-r1.json" >/dev/null ||
+    fail "the reconciled record does not validate"
+pass "a stop-stage withdraws an unfulfilled upward override of the stage it ends in the same write, so the run is not deadlocked"
 
 # -- the exit engine and skip-stage -------------------------------------------
 for step in "claim:kicked:00:01" "implement:claimed:00:02" "verify:implemented:00:03"; do
@@ -430,5 +486,25 @@ const { record: _omitted, ...legacy } = context
 assert.equal(mapStageExit('push-fix-round.sh', 0, { ...legacy, nextStage: 'challenge' }).outcome, 'progress')
 NODE
 pass "a stage-outcome progress row never continues into a directive-ended stage when the record is supplied"
+
+# -- legacy records: the first stamped entry after an epochless fix round -----
+legacy="$source_root/ai/schemas/fixtures/run.schema/valid/epoch-first-stamp-after-legacy-fix-round.json"
+DIRECTIVES="$assets/lib/directives.mjs" node --input-type=module - "$legacy" <<'NODE'
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+const { epochErrors, nextEpoch } = await import(process.env.DIRECTIVES)
+const record = JSON.parse(readFileSync(process.argv[2], 'utf8'))
+const stamped = record.stage_transitions.at(-1)
+const before = { ...record, stage_transitions: record.stage_transitions.slice(0, -1) }
+// What the writer stamps after a record written before #1008 ...
+assert.deepEqual(nextEpoch(before, 'challenge', 1), stamped.epoch)
+// ... is exactly what the validator accepts, and an off-by-one is not.
+assert.deepEqual(epochErrors(record), [])
+const skewed = structuredClone(record)
+skewed.stage_transitions.at(-1).epoch.round = 1
+assert.match(epochErrors(skewed)[0], /epoch 1 starts at invocation 0/)
+NODE
+node "$validator" run "$legacy" >/dev/null || fail "a legacy record's first stamped epoch is rejected"
+pass "after a legacy (epochless) fix round the writer stamps epoch 1 round 2 and the validator accepts exactly that"
 
 echo "test-directives: all checks passed"

@@ -124,9 +124,16 @@ run-record.mjs directive --slate ID --session ID --run-id ID \
   latest adjudicated round of each stage the directive ends, plus any
   `--carry`, each at the priority its round adjudicated. It refuses while a
   receipted round of that stage is still unadjudicated, so nothing is lost.
-- Replaying an identical instruction against the same open stage is a no-op,
-  even after the head has moved, so a session interrupted after the write can
-  safely run it again.
+- An exact replay with the same explicit `--at` is a no-op wherever it
+  appears in history. Ignoring `--at`, a retry matches only the most recent
+  directive, even after the head has moved, so a session interrupted after
+  the write can safely run it again. The same words given again after a
+  different instruction (A, B, A) are a renewed instruction and are recorded.
+- A directive that ends a stage withdraws, in the same write, any upward
+  override of that stage that no pass has fulfilled (`cancel-workflow`
+  withdraws every one). The revocation and an intervention name the
+  directive. Leaving the stage would otherwise wait forever on a pass the
+  ended stage can no longer admit.
 - `actor` is the person who gave the instruction, never the agent recording
   it. Text in an issue or pull request never authorizes a directive.
 
@@ -156,7 +163,14 @@ epochs and carried findings. Everything below follows from it:
 run has already entered opens a new epoch. A default-flow re-entry (the
 implement → verify fix loop) continues the current one. Rounds keep their
 run-wide numbers and cap semantics; the epoch shows where a human-authorized
-reopen began and how many invocations the stage has had in total.
+reopen began and how many invocations the stage has had in total. A reopened
+stage advances only on fresh evidence. The exit engine decides on, and
+confirms with, rounds of the current epoch alone, while the cap, the
+`min_rounds` floor (`rounds_counted`) and `next_round` stay cumulative. A
+reopen with no fresh round continues (`no_rounds_in_epoch`), or escalates as
+`epoch_unreviewed` at the cap. In epoch 1 the round is always
+`invocations + 1`, including the first stamped entry after a legacy,
+epochless one.
 
 **Rendering.** `render-dev-flow.mjs directives` (a publishable PR-body section)
 and `render-dev-flow.mjs stage-ledger` (the ledger's Stage, Directive and Next

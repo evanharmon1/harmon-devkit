@@ -1595,14 +1595,38 @@ const MUTATORS = {
     if (carryErrors.length > 0) throw new Refusal(carryErrors.join('; '))
     // A replay after a crash is the same instruction on the same open stage.
     // Compared before the head check: the fix push that follows a directive
-    // moves the head, and must not turn a retry into a refusal.
-    const comparable = (entry) => canonicalJson(Object.fromEntries(DIRECTIVE_CONTENT_FIELDS.filter((field) => field !== 'at').map((field) => [field, entry[field]])))
-    if ((record.directives ?? []).some((entry) => comparable(entry) === comparable(content))) return null
+    // moves the head, and must not turn a retry into a refusal. An exact
+    // replay (the same explicit --at) is a no-op wherever it sits in history;
+    // ignoring `at`, only the most recent directive can be the one being
+    // retried — the same words given again after a different instruction
+    // (A, B, A) are a renewed instruction and are recorded.
+    const comparable = (entry, withAt) => canonicalJson(Object.fromEntries(DIRECTIVE_CONTENT_FIELDS
+      .filter((field) => withAt || field !== 'at').map((field) => [field, entry[field]])))
+    const history = record.directives ?? []
+    if (context.atExplicit && history.some((entry) => comparable(entry, true) === comparable(content, true))) return null
+    if (history.length > 0 && comparable(history.at(-1), false) === comparable(content, false)) return null
     const { head } = branchHead(runDir)
     if (head !== args.head) {
       throw new Refusal(`--head ${args.head} is not the branch head ${head}; the instruction was given against another head — confirm it with the operator at ${head}`)
     }
     record.directives = appendChain(record.directives ?? [], DIRECTIVE_CONTENT_FIELDS, content)
+    const label = directiveLabel(record.directives.at(-1))
+    // An unfulfilled upward override of a stage this directive ends (every
+    // stage, for cancel-workflow) would hold the run in that stage forever:
+    // leaving it waits on the extra pass, and an ended stage admits no pass.
+    // The newer human instruction supersedes the grant, so it is withdrawn
+    // in this same write, attributed to the directive. A pass already
+    // receipted for it was adjudicated above (carriedFor), which spent it.
+    const superseded = content.kind === 'cancel-workflow'
+      ? [...new Set((record.upward_overrides ?? []).map((entry) => entry.stage))]
+      : ended
+    for (const stage of superseded) {
+      for (const grant of outstandingOverrides(record, runDir, stage)) {
+        if (isBefore(content.at, grant.at)) throw new Refusal(`${label} at ${content.at} predates the upward override of ${stage} round ${grant.round} it would withdraw (${grant.at})`)
+        grant.revocation = { actor: content.actor, instruction: `superseded by ${label}: ${content.instruction}`, at: content.at }
+        record.interventions.push({ kind: 'other', at: content.at, note: `revoked upward override: ${stage} round ${grant.round} (${content.actor}): superseded by ${label}` })
+      }
+    }
     if (content.kind === 'extend-cap') {
       // The cap predicate reads cap_authorizations[] only; the projection
       // lands in the same validated write.

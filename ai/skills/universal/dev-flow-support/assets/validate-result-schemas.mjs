@@ -3786,11 +3786,13 @@ function checkCapAuthorizationKeys(document, errors) {
 // only terminal outcome. lib/directives.mjs is the shared replay, so the
 // writer refuses exactly what this check rejects.
 function checkDirectives(document, errors) {
-  if (document.directives === undefined) return
   const { errors: replayErrors } = replayDirectives(document)
   for (const error of replayErrors) errors.push(`$run.${error}`)
   if (replayErrors.length > 0) return
+  // Epochs are recorded on every challenge/review entry the #1008 writer
+  // appends, with or without a directive, so they are checked on every record.
   for (const error of epochErrors(document)) errors.push(`$run.${error}`)
+  if (document.directives === undefined) return
   const authorizations = document.cap_authorizations ?? []
   const endedAt = document.outcome_transitions?.[0]?.at
   for (const [index, directive] of document.directives.entries()) {

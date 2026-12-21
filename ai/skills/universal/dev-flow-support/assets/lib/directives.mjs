@@ -327,7 +327,16 @@ export function epochErrors(run) {
     }
     const prior = lastByStage[transition.stage]
     if (prior && recorded.invocations < prior.invocations) errors.push(`${location}.invocations: decreases from ${prior.invocations}`)
-    if (!prior || prior.number !== recorded.number) {
+    if (recorded.number === 1) {
+      // Nothing precedes epoch 1, so its round is always invocations + 1 —
+      // including the first stamped entry after legacy (epochless) entries
+      // of the same stage that a record written before #1008 carries.
+      if (recorded.round !== recorded.invocations + 1) {
+        errors.push(`${location}.round: epoch 1 starts at invocation 0, so round ${recorded.round} must be invocations + 1 (${recorded.invocations + 1})`)
+      }
+    } else if (!prior || prior.number !== recorded.number) {
+      // A later epoch opens on a directive, which only the #1008 writer
+      // records, so its first entry is always stamped and starts at round 1.
       if (recorded.round !== 1) errors.push(`${location}.round: an epoch's first entry starts at round 1`)
     } else if (recorded.round - recorded.invocations !== prior.round - prior.invocations) {
       errors.push(`${location}.round: within epoch ${recorded.number} the round advances with invocations`)
