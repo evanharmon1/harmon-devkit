@@ -1086,7 +1086,7 @@ table before their intended sections.
 | `{{wall-clock-min}}` | Selected rounds policy |
 | `{{deadline}}` | Active `run.json.started_at` plus `wall_clock_min` |
 | `{{full-gate-budget}}` | Resolved `[rounds.*].full_gate_runs` per-issue full-gate ceiling (or `unbounded`) |
-| `{{post-budget-fix-gate}}` | Policy-named lighter fix-round gate once the per-issue full-gate budget is spent (`[gates].round_docs` + targeted tests + `[gates].secret_scan`, with PR CI authoritative) |
+| `{{post-budget-fix-gate}}` | Lighter fix-round gate used where the repository or operator permits it once the per-issue full-gate budget is spent (`[gates].round_docs` + targeted tests + `[gates].secret_scan`, with PR CI authoritative) |
 | `{{max-agent-runs}}` | Selected breadth envelope |
 | `{{max-parallel-agents}}` | Selected breadth envelope |
 | `{{max-in-flight}}` | Selected breadth max_in_flight, defaulting to max_parallel_agents for older profiles |

@@ -1621,11 +1621,11 @@ echo 'PASS: lane-brief requires rendered policy-disclosure publication and check
 # policy without naming unshipped commands or a per-slate concurrency line.
 for required in \
     'Full-gate budget:' \
-    'post-budget fix-round gate:' \
+    'post-budget fix-round gate (the gate a fix round uses where the repository or the operator permits it once the budget is spent):' \
     'policy value the orchestrator follows' \
     'the pre-push hook runs only the secret scan, and the round-push broker' \
-    'A spent full-gate budget is a ceiling on work and never a verdict' \
-    'while pull-request CI stays authoritative' \
+    'A full-gate budget changes no repository push-gate requirement and a spent budget is never a verdict' \
+    'stop and escalate unless the repository'\''s agent instructions or an attributable operator instruction for this run permit substituting' \
     'never report a red gate as passing'; do
     grep -Fq -- "$required" <(tr '\n' ' ' <"$rendered_file" | tr -s '[:space:]' ' ') ||
         fail "lane-brief omits full-gate budget contract: $required"

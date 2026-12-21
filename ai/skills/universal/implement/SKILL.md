@@ -379,16 +379,10 @@ until it is green, within any resolved `[rounds.*].full_gate_runs` ceiling
 (default unbounded). Actually run it and read the exit code; "should pass" is
 not a result.
 
-When `[rounds.*].full_gate_runs` or `[gates].max_concurrent_full_gates` is
-resolved in policy, those values are policy the orchestrator and agent follow
-(no separate admission command or push-gate enforcement is assumed here; the
-pre-push hook runs only the secret scan, and the round-push broker
-`review/assets/round-push.sh` runs `[gates].round_code` on a code push). Once
-the per-issue full-gate budget is spent after a green full gate, the
-post-budget fix-round policy names the lighter gate (`[gates].round_docs` plus
-targeted tests for the touched files plus `[gates].secret_scan`), with
-pull-request CI as the full gate; follow step 8's **Gate the exact commit that
-will travel** rule for what to run, disclose, or block on.
+Any resolved `[rounds.*].full_gate_runs` or `[gates].max_concurrent_full_gates`
+value is policy the orchestrator and agent follow, never enforced by a separate
+command; see step 8's **Gate the exact commit that will travel** rule for what
+a spent budget permits and when to escalate.
 
 Never `--no-verify`, never weaken or disable a gate, hook, linter, or test to
 get a change through. If a gate is wrong, fix the gate as part of the work and
@@ -722,21 +716,20 @@ publishing.
   after step 5's verify but before step 7 is not re-verified by step 7 alone.
   Where anything changed since `task verify` last ran, re-run it with a
   **clean tree**, so it cannot pass on the strength of uncommitted or
-  untracked files the push would then omit — **except under a spent resolved
-  full-gate budget (`[rounds.*].full_gate_runs`)**, as policy the agent
-  follows (nothing here enforces it):
-  - When the resolved full-gate budget is spent and the last full gate was
-    green, do not re-run `task verify`; gate the changed commit on the lighter
-    gate named in section 5 (`[gates].round_docs` plus targeted tests for the
-    touched files plus `[gates].secret_scan`) with a **clean tree**, record in
-    the pull request body which commit the last full gate ran on and what
-    changed since, and treat the required CI checks on the pushed head as the
-    full gate.
-  - When the last full gate was red or indeterminate and no full-gate budget
-    remains, stop and report blocked; a lighter gate never turns a red full
-    gate into a pass.
-
-  Where the fix followed a step 7 **security** finding, still re-run
+  untracked files the push would then omit. A resolved full-gate budget
+  (`[rounds.*].full_gate_runs`) is a ceiling on how many times the full gate
+  is run for an issue and changes no gate requirement: when a push still
+  requires the full gate under the repository's policy and the budget is
+  spent, stop and escalate (do not push and do not substitute a lighter gate
+  on your own). A lighter gate (`[gates].round_docs` plus targeted tests for
+  touched files plus `[gates].secret_scan`) covers that push only where the
+  repository's agent instructions, or an attributable operator instruction for
+  this run, say a spent budget permits it — then gate the changed commit on
+  that lighter gate with a **clean tree** and record in the pull request body
+  which commit the last full gate ran on, what changed since, and whose
+  instruction permits it. If the last full gate was red or indeterminate, a
+  spent budget means blocked (a lighter gate never turns a red full gate into
+  a pass). Where the fix followed a step 7 **security** finding, still re-run
   `task security` against that same commit — a security-only marker never
   authorizes code changed after the last green definition-of-done gate, and
   `task verify` does not itself exercise the security checks.
