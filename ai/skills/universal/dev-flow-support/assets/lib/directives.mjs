@@ -114,8 +114,12 @@ export function directiveShapeErrors(directive, location = 'directive') {
     for (const [index, entry] of directive.carried_findings.entries()) {
       const id = entry?.finding_id
       const match = typeof id === 'string' ? FINDING.exec(id) : null
-      if (!match || !PRIORITIES.has(entry?.adjudicated_priority)) {
-        errors.push(`${location}.carried_findings[${index}]: needs a challenge/review finding_id and its adjudicated_priority`)
+      // Exactly one priority: the one its round adjudicated, or — for a
+      // finding received in a round another finder's exhaustion left
+      // unadjudicatable — the one its finder reported. Never both.
+      const priorities = ['adjudicated_priority', 'reported_priority'].filter((field) => entry?.[field] !== undefined)
+      if (!match || priorities.length !== 1 || !PRIORITIES.has(entry[priorities[0]])) {
+        errors.push(`${location}.carried_findings[${index}]: needs a challenge/review finding_id and exactly one of adjudicated_priority or reported_priority`)
         continue
       }
       if (seen.has(id)) errors.push(`${location}.carried_findings[${index}]: ${id} is carried twice`)
@@ -323,7 +327,8 @@ export function directiveSummary(run) {
     ended_stages: Object.fromEntries([...state.ended].map(([stage, directive]) => [stage, ref(directive)])),
     reopened_stages: Object.fromEntries([...state.reopen].map(([stage, directive]) => [stage, ref(directive)])),
     epochs: Object.fromEntries(Object.entries(state.epochs).map(([stage, { number }]) => [stage, number])),
-    carried_findings: carriedFindings(run).map(({ finding_id, adjudicated_priority, directive }) => ({ finding_id, adjudicated_priority, directive: directive.seq })),
+    carried_findings: carriedFindings(run).map(({ finding_id, adjudicated_priority, reported_priority, directive }) =>
+      ({ finding_id, adjudicated_priority, reported_priority, directive: directive.seq })),
   }
 }
 

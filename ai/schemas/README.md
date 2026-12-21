@@ -3288,8 +3288,12 @@ that stops, skips or redirects a stage, extends a cap, or cancels the
 workflow. Each entry records the kind, the actor, the instruction verbatim,
 its source, `at`, the live `head`, `transition_index` (the `stage_transitions`
 entry open when it was recorded), `from_stage`/`to_stage`, `ended_stages`
-(challenge or review only), `cap` (extend-cap only) and `carried_findings`
-(`{finding_id, adjudicated_priority}`). It is hash-chained like
+(challenge or review only), `cap` (extend-cap only) and `carried_findings`.
+Each carried entry is `{finding_id, adjudicated_priority}`, or
+`{finding_id, reported_priority}` for a finding received in a round that
+another finder's recorded exhaustion left unadjudicatable. A
+`reported_priority` carry is never also adjudicated, and it is settled like
+any other carry. It is hash-chained like
 `pr_bindings[]` (`seq`/`prev_digest`/`digest`, content fields as
 `lib/directives.mjs` `DIRECTIVE_CONTENT_FIELDS`), so an edited or removed entry
 is rejected. `run-record.mjs directive` is its only writer, and

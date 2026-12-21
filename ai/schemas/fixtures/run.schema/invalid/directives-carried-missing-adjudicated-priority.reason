@@ -1,1 +1,1 @@
-$run.directives[1].carried_findings[0]: missing required property adjudicated_priority
+$run.directives[1].carried_findings[0]: needs a challenge/review finding_id and exactly one of adjudicated_priority or reported_priority

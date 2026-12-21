@@ -3824,6 +3824,14 @@ function checkCarriedFindingsAgainstAdjudications(document, adjudications, error
   }
   for (const carried of carriedFindings(document)) {
     const entry = byFindingId.get(carried.finding_id)
+    // A finding carried with its reported priority came from a round that
+    // could not be adjudicated; an adjudication of it contradicts the carry.
+    if (carried.reported_priority !== undefined) {
+      if (entry) {
+        errors.push(`$run.directives[${carried.directive.seq}]: ${carried.finding_id} is carried as an unadjudicated partial-round finding, but a supplied --adjudication document adjudicates it`)
+      }
+      continue
+    }
     if (!entry) {
       errors.push(`$run.directives[${carried.directive.seq}]: carried finding ${carried.finding_id} is not adjudicated in any supplied --adjudication document`)
     } else if (entry.adjudicated_priority !== carried.adjudicated_priority) {
@@ -3909,8 +3917,11 @@ function checkSettlementsAgainstAdjudications(document, adjudications, errors) {
   // (harmon-devkit#1008): its settlement terminalizes the carry, whatever
   // remedy its round chose, because no further round of that stage verifies it.
   const carried = new Set(carriedFindings(document).map((entry) => entry.finding_id))
+  const carriedPartial = new Set(carriedFindings(document).filter((entry) => entry.reported_priority !== undefined).map((entry) => entry.finding_id))
   for (const [index, settlement] of (document.settlements ?? []).entries()) {
     const matches = byFindingId.get(settlement.finding_id) ?? []
+    // A carried partial-round finding is settled though nothing adjudicated it.
+    if (matches.length === 0 && carriedPartial.has(settlement.finding_id)) continue
     if (matches.length === 0) {
       errors.push(
         `$run.settlements[${index}]: finding ${settlement.finding_id} is not adjudicated in any supplied --adjudication document`

@@ -827,6 +827,17 @@ function buildFindingIndex(record, options = {}) {
         if (options.unadjudicatedFindings) options.unadjudicatedFindings.push({ id: findingId, ...pass })
         continue
       }
+      // A finding a persisted directive carried out of a round another
+      // finder's exhaustion left unadjudicatable (harmon-devkit#1008) is
+      // authenticated by that carry instead; partialCarriedRows renders it.
+      const carry = carriedPartialIndex(record).get(findingId)
+      if (carry) {
+        if (pass.runId !== record.run.run_id) fail(`${pass.file}: carried finding ${findingId} names run_id ${pass.runId}, but run.json names ${record.run.run_id}`)
+        if (pass.finding.priority !== carry.reported_priority) {
+          fail(`run.json: ${directiveLabel(carry.directive)} carries ${findingId} as ${carry.reported_priority}, but its finder reported ${pass.finding.priority} — a directive never rescales a finding`)
+        }
+        continue
+      }
       fail(`${pass.file}: finding ${findingId} was never adjudicated by any supplied adjudication document`)
     }
   }
@@ -1077,6 +1088,10 @@ function validateCrossDocumentConsistency(record, options = {}) {
   if (record.adjudications.length > 0) {
     for (const entry of carried.values()) {
       const row = byId.get(entry.finding_id)
+      if (entry.reported_priority !== undefined) {
+        if (row) fail(`run.json: ${directiveLabel(entry.directive)} carries ${entry.finding_id} as an unadjudicated partial-round finding, but it is adjudicated`)
+        continue
+      }
       if (!row) fail(`run.json: ${directiveLabel(entry.directive)} carries ${entry.finding_id}, which no supplied adjudication document adjudicates`)
       if (row.entry.adjudicated_priority !== entry.adjudicated_priority) {
         fail(`run.json: ${directiveLabel(entry.directive)} carries ${entry.finding_id} as ${entry.adjudicated_priority}, but it was adjudicated ${row.entry.adjudicated_priority} — a directive never rescales a finding`)
@@ -1085,6 +1100,7 @@ function validateCrossDocumentConsistency(record, options = {}) {
   }
   for (const settlement of record.run.settlements) {
     const row = byId.get(settlement.finding_id)
+    if (!row && carried.get(settlement.finding_id)?.reported_priority !== undefined) continue
     if (!row) {
       fail(
         `run.json: settlement for ${settlement.finding_id} names a finding absent from every supplied adjudication document (orphan settlement)`
@@ -1402,12 +1418,41 @@ function tableRow(row) {
 // Deferred work: every `defer` disposition, plus every finding a directive
 // carried out of a stage it ended (harmon-devkit#1008) — whatever remedy its
 // round chose, no further round of that stage verifies it.
+// Partial-round carries: findings a directive carried with their reported
+// priority, from passes no adjudication covers. Rendered from the pass itself.
+function carriedPartialIndex(record) {
+  return new Map(record.run ? carriedFindings(record.run).filter((entry) => entry.reported_priority !== undefined).map((entry) => [entry.finding_id, entry]) : [])
+}
+
+function partialCarriedRows(record) {
+  const rows = []
+  for (const [id, carry] of carriedPartialIndex(record)) {
+    const source = record.passes.find(({ envelope }) => (envelope.payload.findings ?? []).some((finding) => finding.id === id))
+    if (!source) fail(`${id}: carried by ${directiveLabel(carry.directive)} but no supplied pass holds it — a carried finding needs its source pass`)
+    const finding = source.envelope.payload.findings.find((candidate) => candidate.id === id)
+    const match = FINDING_ID.exec(id)
+    rows.push({
+      partial: true, carry, stage: match[1], round: Number(match[2]), finder: match[3], n: Number(match[4]),
+      entry: { finding_id: id, adjudicated_priority: null, disposition: null, evidence: finding.evidence },
+      pass: { finding, role: source.envelope.role },
+    })
+  }
+  return rows
+}
+
 function carriedIndex(record) {
   return new Map(record.run ? carriedFindings(record.run).map((entry) => [entry.finding_id, entry]) : [])
 }
 
 function deferredRows(record, carried = carriedIndex(record)) {
-  return buildFindingIndex(record).filter((row) => row.entry.disposition === 'defer' || carried.has(row.entry.finding_id))
+  return [
+    ...buildFindingIndex(record).filter((row) => row.entry.disposition === 'defer' || carried.has(row.entry.finding_id)),
+    ...partialCarriedRows(record),
+  ]
+}
+
+function priorityText(row) {
+  return row.partial ? ` (${row.carry.reported_priority}, unadjudicated partial round)` : ''
 }
 
 function carrySuffix(entry) {
@@ -1441,7 +1486,7 @@ function renderDeferredFindings(record) {
       // contain a marker or newline, so it needs no neutralization.
       const id = row.entry.finding_id
       const loc = location(row)
-      const text = neutralizeMarkers(summary(row))
+      const text = `${neutralizeMarkers(summary(row))}${priorityText(row)}`
       const carry = carrySuffix(carried.get(id))
       if (settlement) {
         lines.push(`- [x] \`${id}\` ${loc} — ${text}${carry} — ${settlementSuffix(settlement)}`)
@@ -1764,6 +1809,8 @@ function renderBlockerComment(record, options = {}) {
       (row.entry.adjudicated_priority === 'P0' || row.entry.adjudicated_priority === 'P1')
     return deferredAndUnsettled || finalRoundGating
   })
+  // Carried partial-round findings stay unresolved until settled, too.
+  unresolved.push(...partialCarriedRows(record).filter((row) => !settlements.has(row.entry.finding_id)))
   const lines = [`## Blocker: ${lastTransition.stage} ${outcome} (${reason})`, '']
   lines.push(`- Head: \`${options.head}\``)
   lines.push(`- Stage: ${lastTransition.stage}`)
@@ -1782,7 +1829,7 @@ function renderBlockerComment(record, options = {}) {
   } else {
     for (const row of unresolved.sort(compareRows)) {
       lines.push(
-        `  - ${row.entry.finding_id} — ${location(row)} — ${neutralizeMarkers(summary(row))} (${row.entry.adjudicated_priority}, ${row.entry.disposition})`
+        `  - ${row.entry.finding_id} — ${location(row)} — ${neutralizeMarkers(summary(row))}${row.partial ? priorityText(row) : ` (${row.entry.adjudicated_priority}, ${row.entry.disposition})`}`
       )
     }
     for (const partial of unadjudicatedFindings.sort((a, b) => a.id.localeCompare(b.id))) {
@@ -1921,7 +1968,9 @@ function renderReadinessInput(record, options = {}) {
     } else {
       unsettled.push({
         finding_id: row.entry.finding_id,
-        adjudicated_priority: row.entry.adjudicated_priority,
+        // A partial-round carry was never adjudicated: its finder's priority,
+        // named as such, never an adjudicated one (harmon-devkit#1008).
+        ...(row.partial ? { reported_priority: row.carry.reported_priority } : { adjudicated_priority: row.entry.adjudicated_priority }),
         stage: row.stage,
         round: row.round,
         ...carriedBy

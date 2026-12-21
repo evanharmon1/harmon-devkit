@@ -1075,20 +1075,41 @@ function listFlag(args, flag) {
 
 // The findings a directive carries: every open finding of every stage it
 // ends (computed, never chosen), plus any --carry the caller adds. Each keeps
-// the priority its round adjudicated. A receipted round of an ended stage
-// that has no adjudication yet would lose its findings, so it refuses.
+// the priority its round adjudicated — or, in a round another finder's
+// recorded exhaustion left unadjudicatable, the priority its finder reported.
+// Any other receipted round of an ended stage that has no adjudication yet
+// would lose its findings, so it refuses.
 function carriedFor(record, runDir, ended, extra = []) {
   const adjudications = runAdjudications(runDir)
   const carried = new Map()
   for (const stage of ended) {
     const adjudicated = new Set(adjudicatedRounds(runDir, stage))
     const pattern = new RegExp(`^${stage}-r([1-9][0-9]*)-`)
-    const pending = receiptedPassNames(record).map((name) => pattern.exec(name)).filter(Boolean).map((match) => Number(match[1]))
-      .find((round) => !adjudicated.has(round))
-    if (pending !== undefined) {
-      throw new Refusal(`${stage} round ${pending} is receipted but not adjudicated; adjudicate it before a directive ends ${stage}, so its findings are carried rather than lost`)
-    }
+    const receipted = receiptedPassNames(record).filter((name) => pattern.test(name))
+    const pendingRounds = [...new Set(receipted.map((name) => Number(pattern.exec(name)[1])))].filter((round) => !adjudicated.has(round))
     for (const entry of openFindingsForStage(adjudications, stage)) carried.set(entry.finding_id, entry)
+    for (const round of pendingRounds) {
+      // A round one configured finder could not fill — every missing slot has
+      // a recorded slot failure — can never be adjudicated (adjudicate refuses
+      // an incomplete round). Its received findings are carried with the
+      // priority their finder reported; nothing is adjudicated on their
+      // behalf. Any other unadjudicated round is adjudicated first.
+      const received = receipted.filter((name) => name.startsWith(`${stage}-r${round}-`))
+      // Without the run's policy projection the configured slots are unknown,
+      // so exhaustion cannot be proven and the ordinary refusal stands.
+      const slots = existsSync(join(runDir, 'policy.json')) ? [...resolvedSlots(record, runDir, stage)] : []
+      const missing = slots.filter((slot) => !received.includes(`${stage}-r${round}-${slot}`))
+      const exhausted = missing.length > 0 && missing.every((slot) => (record.slot_failures ?? [])
+        .some((failure) => failure.stage === stage && failure.round === round && failure.slot === slot))
+      if (!exhausted) {
+        throw new Refusal(`${stage} round ${round} is receipted but not adjudicated; adjudicate it before a directive ends ${stage}, so its findings are carried rather than lost`)
+      }
+      for (const name of received) {
+        for (const finding of readJson(join(runDir, 'passes', `${name}.json`), 'receipted pass').payload?.findings ?? []) {
+          carried.set(finding.id, { finding_id: finding.id, reported_priority: finding.priority })
+        }
+      }
+    }
   }
   const index = new Map(adjudications.flatMap((doc) => (doc.adjudications ?? []).map((entry) => [entry.finding_id, entry])))
   for (const id of extra) {

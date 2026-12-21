@@ -133,6 +133,12 @@ run-record.mjs directive --slate ID --session ID --run-id ID \
   latest adjudicated round of each stage the directive ends, plus any
   `--carry`, each at the priority its round adjudicated. It refuses while a
   receipted round of that stage is still unadjudicated, so nothing is lost.
+  The one exception is a round that can never be adjudicated, because every
+  missing slot has a recorded `slot_failures` entry. Each finding from that
+  round's received passes is carried as `{finding_id, reported_priority}`:
+  the finder's own priority, with no adjudication fabricated. It renders as
+  an unchecked "unadjudicated partial round" finding, and it still needs a
+  settlement before promotion.
 - An exact replay with the same explicit `--at` is a no-op wherever it
   appears in history. Ignoring `--at`, a retry matches only the most recent
   directive, even after the head has moved, so a session interrupted after

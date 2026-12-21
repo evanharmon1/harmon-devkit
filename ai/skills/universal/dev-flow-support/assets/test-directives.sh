@@ -134,13 +134,15 @@ write_plan() {
     ' >"$state/slates/$slate/plan.json"
 }
 
-(cd "$repo" && node "$writer" lock acquire --slate s1 --session alice --issues 21,22,23) >"$tmp/token"
+(cd "$repo" && node "$writer" lock acquire --slate s1 --session alice --issues 21,22,23,24,25) >"$tmp/token"
 token="$(cat "$tmp/token")"
 [[ "$token" =~ ^[0-9a-f]{64}$ ]] || fail "lock acquire printed no token"
-write_plan s1 21:run-d 22:run-e 23:run-f
+write_plan s1 21:run-d 22:run-e 23:run-f 24:run-g 25:run-h
 new_run run-d
 new_run run-e
 new_run run-f
+new_run run-g
+new_run run-h
 
 # The fixture issue has no GitHub identity, so the best-effort stage-label
 # projection reports a skip on stderr after each committed write; drop only that.
@@ -626,5 +628,89 @@ for mode in normal verification-only; do
         fail "$mode: an authorized reopened epoch did not dispatch its fresh round 3 (exit $rc): $out"
 done
 pass "after finder exhaustion a reopened epoch is judged on its own evidence in both the normal and the verification-only verdict"
+
+# -- a stop over a round one finder could not complete ------------------------
+# The finder-unavailable-one-of-two-slots fixture: review round 1 has codex-cli's
+# receipted pass (a P1) and a recorded finder_unavailable failure for
+# gemini-cli. The round can never be adjudicated (adjudicate refuses an
+# incomplete round), so an explicit stop carries every received finding with
+# its reported priority — no adjudication fabricated, no evidence hidden.
+partial="$source_root/ai/schemas/fixtures/exit/finder-unavailable-one-of-two-slots"
+partial_run() {
+    local run_id="$1" findings="$2" dir="$state/runs/$1" step stage exit mm ss
+    for step in "claim:kicked:00:01" "implement:claimed:00:02" "verify:implemented:00:03" "challenge:verified:00:04"; do
+        IFS=: read -r stage exit mm ss <<<"$step"
+        rr transition --run-id "$run_id" --stage "$stage" --exit "$exit" --at "2026-01-01T00:${mm}:${ss}Z" >/dev/null
+    done
+    advance "$run_id" challenge --stage review --exit converged --at 2026-01-01T00:00:05Z >/dev/null
+    printf '%s\n' '{"stages":{"review":{"finders":["codex-cli","gemini-cli"]}}}' >"$dir/policy.json"
+    mkdir -p "$dir/passes"
+    jq --arg id "$run_id" --argjson keep "$findings" '.run.run_id = $id | if $keep then . else .payload.findings = [] end' \
+        "$partial/run/passes/review-r1-codex-cli.json" >"$dir/passes/review-r1-codex-cli.json"
+    jq '.receipts += [{kind: "pass", file: "review-r1-codex-cli"}]' "$dir/run.json" >"$tmp/p.json" && mv "$tmp/p.json" "$dir/run.json"
+}
+g_run="$state/runs/run-g/run.json"
+partial_run run-g true
+stop_g=(directive --run-id run-g --kind stop-stage --to-stage security --actor maintainer --source 'operator session dec21'
+    --instruction 'gemini is down; stop review here and go to security.' --head "$(head_of run-g)" --at 2026-01-01T00:00:06Z)
+# Without the recorded slot failure the round is merely in progress: refused.
+expect_refused "unexhausted partial round" "review round 1 is receipted but not adjudicated" rr "${stop_g[@]}"
+# A complete but unadjudicated round (only codex-cli configured) is still refused.
+cp "$state/runs/run-g/policy.json" "$tmp/g-policy.json"
+printf '%s\n' '{"stages":{"review":{"finders":["codex-cli"]}}}' >"$state/runs/run-g/policy.json"
+expect_refused "complete unadjudicated round" "review round 1 is receipted but not adjudicated" rr "${stop_g[@]}"
+mv "$tmp/g-policy.json" "$state/runs/run-g/policy.json"
+jq --slurpfile fixture "$partial/run/run.json" '.slot_failures = $fixture[0].slot_failures' "$g_run" >"$tmp/g.json" && mv "$tmp/g.json" "$g_run"
+cp "$g_run" "$tmp/g-before.json"
+rr "${stop_g[@]}" >/dev/null || fail "the stop over an exhausted partial round was refused"
+jq -e '.directives[0].carried_findings == [{finding_id: "review-r1-codex-cli-1", reported_priority: "P1"}]' "$g_run" >/dev/null ||
+    fail "the received P1 was not carried with its reported priority: $(jq -c '.directives[0].carried_findings' "$g_run")"
+[ ! -e "$state/runs/run-g/adjudications/review-r1.json" ] || fail "an adjudication was fabricated for the incomplete round"
+[ "$(dstate run-g | jq -c '.carried_findings')" = '[{"finding_id":"review-r1-codex-cli-1","reported_priority":"P1","directive":0}]' ] ||
+    fail "a fresh reader did not reconstruct the partial carry"
+node "$validator" run "$g_run" --receipts "$g_run" --no-adjudications >/dev/null || fail "the partial carry does not validate"
+# The same round with no findings from its received pass: the stop persists, carrying nothing.
+partial_run run-h false
+jq --slurpfile fixture "$partial/run/run.json" '.slot_failures = $fixture[0].slot_failures' "$state/runs/run-h/run.json" >"$tmp/h.json" &&
+    mv "$tmp/h.json" "$state/runs/run-h/run.json"
+rr directive --run-id run-h --kind stop-stage --to-stage security --actor maintainer --source 'operator session dec21' \
+    --instruction 'gemini is down; stop review here.' --head "$(head_of run-h)" --at 2026-01-01T00:00:06Z >/dev/null ||
+    fail "the stop over an exhausted partial round with no findings was refused"
+[ "$(jq -c '.directives[0].carried_findings' "$state/runs/run-h/run.json")" = '[]' ] || fail "a finding was invented for an empty pass"
+# The exit engine reports the ended stage's incomplete round, never a dispatch;
+# the stop is the authority for leaving, and the record validates throughout.
+rc=0
+out="$(node "$engine" --run "$state/runs/run-g" --stage review --policy "$partial/policy.toml" --current-head "$(printf '01%.0s' {1..20})" --json 2>/dev/null)" || rc=$?
+[ "$(jq -c '[.outcome, .reason, .action]' <<<"$out")" = '["capped","finder_unavailable","escalate"]' ] ||
+    fail "the ended partial stage was not reported as its exhausted round (exit $rc): $out"
+advance run-g review --stage security --exit "ended by directive #0" --at 2026-01-01T00:00:07Z >/dev/null
+# Settling the carry is allowed, though nothing ever adjudicated it.
+jq '.settlements = [{finding_id: "review-r1-codex-cli-1", disposition: "file", settled_at: "2026-01-01T00:00:08Z", reference: {type: "issue_number", value: "901"}}]' \
+    "$g_run" >"$tmp/g-settled.json"
+node "$validator" run "$tmp/g-settled.json" --receipts "$tmp/g-settled.json" --no-adjudications >/dev/null ||
+    fail "a settlement of a partial carry was rejected"
+# Fabricating its adjudication afterwards is rejected: the carry says it was never adjudicated.
+jq -n '{schema: 2, run_id: "run-g", stage: "review", round: 1, reviewed_head: "0101010101010101010101010101010101010101",
+  adjudications: [{finding_id: "review-r1-codex-cli-1", reviewer_priority: "P1", adjudicated_priority: "P1", disposition: "fix", reason: "r", evidence: "e", override: null}]}' \
+    >"$tmp/g-forged-adjudication.json"
+forged="$(node "$validator" run "$g_run" --receipts "$g_run" --adjudication "$tmp/g-forged-adjudication.json" 2>&1)" &&
+    fail "the validator accepted an adjudication of a finding carried as unadjudicated"
+grep -qF "carried as an unadjudicated partial-round finding" <<<"$forged" || fail "wrong rejection for the forged adjudication: $forged"
+# The handoff renders it unchecked, as unadjudicated partial-round evidence.
+grecord="$tmp/g-record"
+mkdir -p "$grecord"
+cp "$g_run" "$grecord/run.json"
+cp -R "$state/runs/run-g/passes" "$grecord/passes"
+deferred="$(node "$renderer" deferred-findings --record "$grecord" 2>&1)" || fail "deferred-findings failed on a partial carry: $deferred"
+grep -qF -- '- [ ] `review-r1-codex-cli-1`' <<<"$deferred" || fail "the partial carry is not an unchecked deferred finding: $deferred"
+grep -qF -- '(P1, unadjudicated partial round) — carried: directive #0 (stop-stage by maintainer)' <<<"$deferred" ||
+    fail "the partial carry does not say it is unadjudicated: $deferred"
+readiness="$(node "$renderer" readiness-input --record "$grecord" --head "$(head_of run-g)" 2>&1)" || fail "readiness-input failed: $readiness"
+jq -e '.deferred_findings.unsettled == [{finding_id: "review-r1-codex-cli-1", reported_priority: "P1", stage: "review", round: 1, carried_by: 0}]' <<<"$readiness" >/dev/null ||
+    fail "readiness-input does not hold the partial carry open: $readiness"
+jq '.directives[0].carried_findings[0].reported_priority = "P2"' "$g_run" >"$grecord/run.json"
+out="$(node "$renderer" deferred-findings --record "$grecord" 2>&1)" && fail "the renderer accepted a rescaled partial carry: $out"
+grep -qF "never rescales" <<<"$out" || fail "wrong rejection for a rescaled partial carry: $out"
+pass "a stop over a finder-exhausted round carries its received findings unadjudicated (with or without findings), refuses ordinary unadjudicated rounds, and replays, validates, renders and advances"
 
 echo "test-directives: all checks passed"
