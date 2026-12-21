@@ -199,10 +199,13 @@ blocks promotion rather than passing it.
    `printenv OPENAI_API_KEY | codex login --with-api-key` (billed API usage).
    Confirm with `codex login status`.
 3. **Trust the repo in Codex** when prompted on first run. The committed
-   `.codex/config.toml` raises the project-instruction budget to 64 KiB. Review
-   tasks default to `gpt-6.1-sol` requesting high reasoning for ordinary manual
-   invocation. Orchestrated calls pass their resolved values as leading
-   `--model <model>` and `--reasoning <level>` arguments.
+   `.codex/config.toml` raises the project-instruction budget to 64 KiB.
+   `task challenge` / `task review` run Codex at the model and effort the
+   policy resolves for its finder (see "Which finders run, and at which model
+   and effort" below); `scripts/codex-review.sh` on its own takes them from
+   `--policy <projection.json>`, and falls back to `gpt-6.1-sol` at high
+   reasoning only where neither a flag nor a projection names one. Explicit
+   `--model <model>` and `--reasoning <level>` arguments always win.
    The requested effort is checked against Codex's startup banner after every
    run. Administrator-managed config can override `--config`; the request
    alone does not prove what ran. The runner emits a stderr record naming
@@ -284,8 +287,88 @@ runs Codex locally. The rule and its reasons are in AGENTS.md
 
 | Command | What it does |
 |---|---|
-| `task challenge` (= `challenge:codex`) | Adversarial review — tries to break the change: architecture, authz bypasses, data-loss paths, unsafe rollback, races, hidden coupling, operational failure modes, needless complexity |
-| `task review` (= `review:codex`) | Verification checkpoint — double-checks implementation, consistency with repo conventions, error handling, and test coverage |
+| `task challenge` | Adversarial review by the challenge stage's finders — tries to break the change: architecture, authz bypasses, data-loss paths, unsafe rollback, races, hidden coupling, operational failure modes, needless complexity |
+| `task review` | Verification checkpoint by the review stage's finders — double-checks implementation, consistency with repo conventions, error handling, and test coverage |
+| `task challenge:codex` / `task review:codex` | The Codex finder alone (`scripts/codex-review.sh`), with no policy resolution unless given `--policy` |
+
+### Which finders run, and at which model and effort
+
+`task challenge` and `task review` run `scripts/stage-review.sh`, which runs
+**the stage's resolved finder list** — `[stage.challenge].finders` /
+`[stage.review].finders` in `.devflow.toml` (`codex-adversarial` /
+`codex-verification` by default) — one after the other, each through the
+runner its `agent-registry.json` invocation names (`<stage>:codex` is
+`scripts/codex-review.sh`; any other `<stage>:<tool>` is
+`scripts/finder-review.sh`). Each finder runs at **the model and reasoning
+effort the policy resolves for it** (harmon-devkit#942), first match wins:
+
+1. an explicit `--model` / `--reasoning` on the command line;
+2. a `[finder.<slug>]` block in `.devflow.toml` (`model`, a registry model
+   slug of the finder's own family, and/or `effort`);
+3. the registry finder's own `model` / `tier` / `effort` (agent finders);
+4. the role's tier through the rigor level (`[rigor.*].challenger_tier` /
+   `reviewer_tier` → the finder family's registry model at that tier, and its
+   `cli_ids` entry for the harness) and the level's `effort`;
+5. the runner's script default (`gpt-6.1-sol`, `high` for Codex; the vendor
+   default for Copilot) — reached only where nothing above names a value.
+
+```bash
+task challenge                                       # the stage's finders, at the policy's model and effort
+task challenge -- --rigor deep                       # resolved at deep rigor (Codex: gpt-6-astra, high)
+task challenge -- --finder copilot-adversarial       # one registered finder, listed or not
+task review -- --focus "the migration path" --base main
+task challenge -- --policy run-dir/policy.json       # a projection the caller already resolved
+task challenge -- --finder codex-adversarial --model gpt-6-astra --reasoning xhigh
+```
+
+**The policy is read at the review's base revision**, never from the working
+tree: the merge base with the default branch (or with `--base`; the parent
+for `--commit`) supplies `.devflow.toml`, `agent-registry.json` **and** the
+policy reader, so a change cannot choose the finders, models or effort that
+review it. Where that revision has no policy, no registry, or a reader that
+predates per-finder resolution, the runners keep their script defaults and
+the dispatcher says so. A `--policy <projection.json>` is the caller's own
+resolution (`devflow-policy.mjs resolve --registry … --json`) and is used as
+given — including for its finder list, so a `--finder` it does not list is
+refused rather than added.
+
+`--finder <slug>` (repeatable) runs only the named finders. One the policy
+does not list is added for this run the way the reader's `--add-finder` adds
+one, so the same registry checks refuse an unknown slug, a PR-side finder, or
+a finder of the other stage. `--focus <text>` and any trailing text reach
+every runner as its focus. Every other flag passes through to the runner;
+`--model` and `--envelope` bind one finder and are refused when more than one
+runs. An `agent` finder has no local runner yet — the `/review` stage skill
+dispatches it as the challenger/reviewer role agent — so it is refused before
+anything runs; so is a `pr` finder. The task exits with the first failing
+finder's status, after every selected finder has run.
+
+**Every runner says what ran.** Before the CLI starts, each prints its
+finder, the model and the effort it is using, and where each came from:
+
+```text
+==> codex-adversarial: model gpt-6-astra [policy: role-tier → astra (apex)]; reasoning effort high [policy: rigor]
+==> codex-adversarial: model gpt-6.1-sol [default (gpt-6.1-sol) — no --policy given]; reasoning effort high [default — no --policy given]
+==> codex-adversarial: model gpt-6-luna [explicit --model; overrides policy-resolved gpt-6-astra (role-tier)]; reasoning effort high [policy: rigor]
+```
+
+The effort Codex actually ran at is still checked against its banner after
+the run (`Codex reasoning effort: requested=… effective=…`, below), because
+the request alone does not prove what ran. In envelope mode the pass records
+the model as `producer.model`, and the `finder-effort/` sidecar adds `model`,
+`model_source` and `requested_source` beside the requested and effective
+effort. `scripts/finder-review.sh` passes no effort to its CLI, so a requested
+one is shown as `NOT APPLIED` rather than claimed.
+
+What the reader resolved is also in the projection the runners read —
+`finder_models.<stage>[]`, one `(finder → model, effort, source)` entry per
+primary and fallback finder — and in the PR body's policy block, where
+`render-dev-flow.sh policy-disclosure` renders each entry under the rigor
+line. A model whose tier differs from the role's resolved tier is an
+**off-profile** choice (`off-profile-finder-model` in `disclosures[]`), and an
+effort the finder's harness has no level for is ignored with a
+`finder-effort-ignored` disclosure. A model outside the finder's family fails
+resolution.
 
 The same two stages for the opt-in local finder, once its CLI is installed and
 authenticated (nothing here installs one; a missing binary refuses non-zero):

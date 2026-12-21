@@ -1,0 +1,244 @@
+#!/usr/bin/env bash
+# test-stage-review.sh — offline guards for scripts/stage-review.sh, the
+# dispatcher behind `task challenge` / `task review` (harmon-devkit#942).
+#
+# The runners are stubbed (they record their argv and copy the --policy
+# projection they were handed), and the REAL policy reader, registry and
+# .devflow.toml are committed into fixture repositories, so what is asserted is
+# the dispatcher's side of the contract: the stage's resolved finder list
+# runs, each runner receives a projection that resolves its model and effort,
+# that projection is read at the review's BASE revision (a branch cannot
+# choose its own reviewers' model), --finder and --focus reach the runners,
+# and every refusal happens before anything runs.
+# Run via `task test:stage-review`.
+set -euo pipefail
+
+repo="$(git rev-parse --show-toplevel)"
+fail() {
+    # shell-robustness: ok — always exits, so its status is never read
+    echo "TEST FAIL: $*" >&2
+    exit 1
+}
+command -v jq >/dev/null 2>&1 || fail "jq is required"
+command -v node >/dev/null 2>&1 || fail "node is required"
+
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+assets=ai/skills/universal/dev-flow-support/assets
+
+git_t() { git -c user.email=fixture@example.invalid -c user.name=Fixture "$@"; }
+
+# make_fixture DIR [with-policy] — a repository on `main` holding the
+# dispatcher, stub runners, and (optionally) the real policy, registry and reader.
+make_fixture() {
+    local dir="$1" with_policy="${2:-yes}"
+    git init -q -b main "$dir"
+    mkdir -p "$dir/scripts/lib" "$dir/$assets/lib"
+    cp "$repo/scripts/stage-review.sh" "$dir/scripts/"
+    cp "$repo/scripts/lib/review-scope.sh" "$dir/scripts/lib/"
+    for runner in codex-review.sh finder-review.sh; do
+        cat >"$dir/scripts/$runner" <<'STUB'
+#!/usr/bin/env bash
+{
+    printf '%s' "$(basename "$0")"
+    printf ' [%s]' "$@"
+    printf '\n'
+} >>"${STUB_LOG:?}"
+prev=
+for arg in "$@"; do
+    [ "$prev" != --policy ] || cp "$arg" "${STUB_POLICY_COPY:?}"
+    prev="$arg"
+done
+exit "${STUB_STATUS:-0}"
+STUB
+        chmod +x "$dir/scripts/$runner"
+    done
+    cp "$repo/agent-registry.json" "$dir/"
+    if [ "$with_policy" = yes ]; then
+        cp "$repo/.devflow.toml" "$dir/"
+        cp "$repo/$assets/devflow-policy.mjs" "$dir/$assets/"
+        cp "$repo/$assets/lib/toml-lite.mjs" "$dir/$assets/lib/"
+    fi
+    git -C "$dir" add -A
+    git_t -C "$dir" commit -qm 'test: fixture base'
+    git -C "$dir" checkout -qb feature
+    printf 'change\n' >"$dir/change.txt"
+    git -C "$dir" add -A
+    git_t -C "$dir" commit -qm 'test: the change under review'
+}
+
+log="$tmp/stub.log"
+copy="$tmp/policy-copy.json"
+# dispatch DIR ARGS... — run the dispatcher, recording stub calls; sets $out
+# (stderr+stdout) and $rc, and never fails the test by itself.
+dispatch() {
+    local dir="$1"
+    shift
+    : >"$log"
+    rm -f "$copy"
+    rc=0
+    out="$(cd "$dir" && STUB_LOG="$log" STUB_POLICY_COPY="$copy" ./scripts/stage-review.sh "$@" 2>&1)" || rc=$?
+}
+finder_model() { # STAGE SLUG FIELD
+    jq -r --arg s "$1" --arg f "$2" --arg k "$3" '.finder_models[$s][] | select(.finder == $f) | .[$k]' "$copy"
+}
+
+work="$tmp/repo"
+make_fixture "$work"
+
+echo "==> task challenge: the stage's resolved finder list runs with the policy projection"
+dispatch "$work" challenge
+[ "$rc" -eq 0 ] || fail "default challenge exited $rc: $out"
+[ "$(wc -l <"$log")" -eq 1 ] && grep -q '^codex-review.sh \[challenge\] \[--policy\] ' "$log" ||
+    fail "the configured codex-adversarial finder did not run with --policy: $(cat "$log")"
+[ "$(finder_model challenge codex-adversarial cli_model)" = gpt-6.1-sol ] &&
+    [ "$(finder_model challenge codex-adversarial effort)" = high ] ||
+    fail "standard rigor did not resolve sol/high: $(cat "$copy")"
+grep -Fq 'policy read at' <<<"$out" || fail "the dispatcher does not say where the policy was read: $out"
+dispatch "$work" review
+[ "$rc" -eq 0 ] && grep -q '^codex-review.sh \[review\] \[--policy\] ' "$log" || fail "review did not run its finder: $out"
+[ "$(finder_model review codex-verification cli_model)" = gpt-5.6-terra ] ||
+    fail "standard rigor did not resolve the reviewer's standard-tier model: $(cat "$copy")"
+
+echo "==> --rigor selects the level the projection is resolved at"
+dispatch "$work" challenge --rigor deep
+[ "$rc" -eq 0 ] || fail "--rigor deep exited $rc: $out"
+[ "$(finder_model challenge codex-adversarial cli_model)" = gpt-6-astra ] &&
+    [ "$(finder_model challenge codex-adversarial model_source)" = role-tier ] ||
+    fail "deep rigor did not resolve the apex challenger: $(cat "$copy")"
+dispatch "$work" challenge --rigor forensic
+[ "$(finder_model challenge codex-adversarial effort)" = xhigh ] || fail "forensic rigor did not resolve xhigh effort"
+dispatch "$work" challenge --rigor nonesuch
+[ "$rc" -eq 2 ] && [ ! -s "$log" ] || fail "an unknown rigor ran a finder (rc $rc): $out"
+
+echo "==> --focus and positional focus text, and runner flags, reach every runner"
+dispatch "$work" challenge --focus 'the migration path' --base main --uncommitted extra
+[ "$rc" -eq 0 ] || fail "focus run exited $rc: $out"
+grep -Fq '[--base] [main] [--uncommitted] [the migration path] [extra]' "$log" ||
+    fail "flags or focus did not reach the runner in order: $(cat "$log")"
+
+echo "==> the projection is read at the base revision: a branch cannot pick its reviewers' model"
+git -C "$work" checkout -qb self-tune main
+printf '\n[finder.codex-adversarial]\nmodel = "luna"\neffort = "low"\n' >>"$work/.devflow.toml"
+git -C "$work" add -A
+git_t -C "$work" commit -qm 'test: lower my own challenger'
+dispatch "$work" challenge
+[ "$rc" -eq 0 ] || fail "self-tuning branch run exited $rc: $out"
+[ "$(finder_model challenge codex-adversarial cli_model)" = gpt-6.1-sol ] &&
+    [ "$(finder_model challenge codex-adversarial effort)" = high ] ||
+    fail "a branch-side [finder.*] override governed its own review: $(cat "$copy")"
+# Nor does --uncommitted let HEAD (which carries that override) govern, and an
+# uncommitted edit is no more trusted than a committed one.
+printf '\n[finder.codex-verification]\nmodel = "luna"\n' >>"$work/.devflow.toml"
+dispatch "$work" challenge --uncommitted
+[ "$(finder_model challenge codex-adversarial cli_model)" = gpt-6.1-sol ] ||
+    fail "HEAD's override governed an --uncommitted review: $(cat "$copy")"
+dispatch "$work" review --uncommitted
+[ "$(finder_model review codex-verification cli_model)" = gpt-5.6-terra ] ||
+    fail "a working-tree override governed an --uncommitted review: $(cat "$copy")"
+git -C "$work" checkout -q -- .devflow.toml
+git -C "$work" checkout -q feature
+
+echo "==> a [finder.*] override at the base governs, and an off-tier model is disclosed off-profile"
+over="$tmp/over"
+make_fixture "$over"
+git -C "$over" checkout -q main
+printf '\n[finder.codex-adversarial]\nmodel = "terra"\neffort = "xhigh"\n' >>"$over/.devflow.toml"
+git -C "$over" add -A
+git_t -C "$over" commit -qm 'test: pin the challenger'
+git -C "$over" checkout -q feature
+git_t -C "$over" rebase -q main
+dispatch "$over" challenge
+[ "$rc" -eq 0 ] || fail "override run exited $rc: $out"
+[ "$(finder_model challenge codex-adversarial cli_model)" = gpt-5.6-terra ] &&
+    [ "$(finder_model challenge codex-adversarial model_source)" = finder-override ] &&
+    [ "$(finder_model challenge codex-adversarial effort_source)" = finder-override ] ||
+    fail "the base override did not govern: $(cat "$copy")"
+jq -e '.disclosures[] | select(.code == "off-profile-finder-model" and .finder == "codex-adversarial" and .tier == "standard" and .role_tier == "frontier")' \
+    "$copy" >/dev/null || fail "the off-tier override is not disclosed: $(jq -c .disclosures "$copy")"
+
+echo "==> --finder runs a registered finder the policy does not list, checked by the reader"
+dispatch "$work" challenge --finder copilot-adversarial
+[ "$rc" -eq 0 ] || fail "--finder copilot-adversarial exited $rc: $out"
+[ "$(wc -l <"$log")" -eq 1 ] && grep -q '^finder-review.sh \[challenge\] \[copilot\] \[--policy\] ' "$log" ||
+    fail "the named finder did not run alone through its runner: $(cat "$log")"
+[ "$(finder_model challenge copilot-adversarial model_source)" = harness-default ] ||
+    fail "the added finder is not in the projection: $(cat "$copy")"
+for refused in codex-cloud codex-verification nonesuch; do
+    dispatch "$work" challenge --finder "$refused"
+    [ "$rc" -eq 2 ] && [ ! -s "$log" ] || fail "--finder $refused ran (rc $rc): $out"
+done
+
+echo "==> one-finder flags are refused when more than one finder runs"
+for flag in --model --envelope; do
+    args=(--finder codex-adversarial --finder copilot-adversarial "$flag")
+    [ "$flag" = --envelope ] || args+=(gpt-6-astra)
+    dispatch "$work" challenge "${args[@]}"
+    [ "$rc" -eq 2 ] && [ ! -s "$log" ] && grep -Fq 'finders run' <<<"$out" || fail "$flag with two finders was not refused (rc $rc): $out"
+done
+
+echo "==> a caller's --policy projection is used as given"
+cp "$repo/agent-registry.json" "$tmp/registry.json"
+node "$repo/$assets/devflow-policy.mjs" resolve --policy "$repo/.devflow.toml" --registry "$tmp/registry.json" \
+    --rigor thorough --json >"$tmp/caller.json" || [ "$?" -eq 3 ] || fail "could not resolve the caller projection"
+dispatch "$work" challenge --policy "$tmp/caller.json"
+[ "$rc" -eq 0 ] && cmp -s "$copy" "$tmp/caller.json" || fail "the caller's projection was not handed through: $out"
+dispatch "$work" challenge --policy "$tmp/caller.json" --rigor deep
+[ "$rc" -eq 2 ] && [ ! -s "$log" ] || fail "--policy with --rigor was not refused: $out"
+dispatch "$work" challenge --policy "$tmp/caller.json" --finder copilot-adversarial
+[ "$rc" -eq 2 ] && grep -Fq 'add-finder challenge:copilot-adversarial' <<<"$out" || fail "a caller projection was widened: $out"
+printf '{"policy_schema_version":3}\n' >"$tmp/v3.json"
+dispatch "$work" challenge --policy "$tmp/v3.json"
+[ "$rc" -eq 2 ] && [ ! -s "$log" ] || fail "a v3 projection was not refused: $out"
+
+echo "==> an agent finder has no local runner, and nothing runs"
+jq '.stages.challenge.finders = ["agent-a"] | .finder_models.challenge = []' "$tmp/caller.json" >"$tmp/agent.json"
+jq '.finders += [{slug: "agent-a", kind: "agent", display_name: "Agent A", stages: ["challenge"], role: "challenger",
+  trusted_actor_id: null, trusted_actor_login: null, result_schema: "ai/schemas/result.challenger.schema.json",
+  harness: "codex-cli", family: "gpt", prompt_file: "prompts/a.md"}]' "$work/agent-registry.json" >"$tmp/reg.json"
+cp "$tmp/reg.json" "$work/agent-registry.json"
+dispatch "$work" challenge --policy "$tmp/agent.json"
+git -C "$work" checkout -q -- agent-registry.json
+[ "$rc" -eq 2 ] && [ ! -s "$log" ] && grep -Fq 'challenger role agent' <<<"$out" || fail "an agent finder was not refused: $out"
+
+echo "==> a failing finder fails the task, and every selected finder still runs"
+: >"$log"
+rc=0
+out="$(cd "$work" && STUB_LOG="$log" STUB_POLICY_COPY="$copy" STUB_STATUS=7 ./scripts/stage-review.sh challenge \
+    --finder codex-adversarial --finder copilot-adversarial 2>&1)" || rc=$?
+[ "$rc" -eq 7 ] && [ "$(wc -l <"$log")" -eq 2 ] || fail "runner failure not propagated after running both (rc $rc): $(cat "$log")"
+
+echo "==> no policy at the base: the built-in finder runs with its script defaults, and says so"
+bare="$tmp/bare"
+make_fixture "$bare" no
+dispatch "$bare" challenge
+[ "$rc" -eq 0 ] && grep -q '^codex-review.sh \[challenge\]$' "$log" || fail "no-policy run wrong (rc $rc): $(cat "$log") $out"
+grep -Fq 'no .devflow.toml at' <<<"$out" || fail "the no-policy fallback is silent: $out"
+dispatch "$bare" challenge --rigor deep
+[ "$rc" -eq 2 ] && [ ! -s "$log" ] || fail "--rigor without a policy was not refused: $out"
+
+echo "==> a base reader that predates per-finder resolution: its finder list, script defaults"
+old="$tmp/old"
+make_fixture "$old"
+git -C "$old" checkout -q main
+cat >"$old/$assets/devflow-policy.mjs" <<'OLDREADER'
+console.log(JSON.stringify({ stages: { challenge: { finders: ["codex-adversarial"] }, review: { finders: ["codex-verification"] } } }))
+OLDREADER
+git -C "$old" add -A
+git_t -C "$old" commit -qm 'test: an older reader'
+git -C "$old" checkout -q feature
+git_t -C "$old" rebase -q main
+dispatch "$old" challenge
+[ "$rc" -eq 0 ] && grep -q '^codex-review.sh \[challenge\]$' "$log" || fail "old-reader run wrong (rc $rc): $(cat "$log") $out"
+grep -Fq 'predates per-finder model and effort' <<<"$out" || fail "the old-reader fallback is silent: $out"
+
+echo "==> usage errors run nothing"
+for args in "--finder" "--finder Bad_Slug" "--focus" "--bogus" "--policy $tmp/absent.json"; do
+    # shellcheck disable=SC2086 # deliberate word-splitting of each case
+    dispatch "$work" challenge $args
+    [ "$rc" -eq 2 ] && [ ! -s "$log" ] || fail "'challenge $args' did not refuse (rc $rc): $out"
+done
+dispatch "$work" nonesuch
+[ "$rc" -eq 2 ] || fail "an unknown stage was accepted"
+
+echo "stage-review dispatch OK"

@@ -4,6 +4,7 @@
 // devflow-rigor-by-risk-v1
 // devflow-finder-evidence-v1
 // devflow-session-defaults-v1
+// devflow-finder-models-v1
 // dev-flow-capability: merge-base-absent-v1
 // (The marker trusted callers select a governing copy by — dev-flow-support
 // SKILL.md, step 0, "First adoption". Keep the line exact.)
@@ -110,6 +111,14 @@ const DEFAULT_REVIEW_TRIGGER = REVIEW_TRIGGERS[0];
 // alone: no other stage requests a review on a PR, so the key anywhere else is
 // a misplaced setting, not a no-op.
 const STAGE_KEYS = ["finders", "finder_fallbacks", "pool"];
+// Per-finder model and effort (harmon-devkit#942). The effort vocabulary is
+// the one scripts/codex-review.sh --reasoning shares with every harness that
+// has an effort axis; `max`/`ultra` stay CLI-only escapes, never policy.
+const FINDER_EFFORTS = Object.freeze(["low", "medium", "high", "xhigh"]);
+const FINDER_SETTING_KEYS = ["model", "effort"];
+const FINDER_SLUG_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+// A registry model LINE slug (`astra`, `coder-plus`), never a harness CLI id.
+const MODEL_SLUG_RE = /^[a-z0-9][a-z0-9.-]*$/;
 const PREDICATES = new Set(["no_gating_findings", "provenance_share", "count_rising", "repeat_after_fix"]);
 // specs/config/spec.md "Rigor uses the revised six-level ladder": rigor_order
 // SHALL be exactly this list, weakest to strongest — not merely a nonempty
@@ -1631,6 +1640,40 @@ function resolveStages(doc) {
   return result;
 }
 
+// The finder settings a v2 policy can author (harmon-devkit#942): the selected
+// rigor level's optional `effort`, and a `[finder.<slug>]` block per finder
+// that overrides its model and/or effort. The stage arrays stay plain slugs —
+// every consumer (the exit engine, run records, Foreman, harmon-init's
+// conformance corpus) reads `finders` as strings — so the override lives
+// beside them, keyed by the registry slug, and applies wherever that finder
+// is listed (primary or fallback). Registry facts (does the finder exist, is
+// the model in its family) are checked by resolveFinderModels, which needs
+// the registry; this is the shape check every resolution performs.
+function resolveFinderPolicy(doc, profile, levelName) {
+  const rigorEffort = profile.effort;
+  if (rigorEffort !== undefined && !FINDER_EFFORTS.includes(rigorEffort)) {
+    throw new PolicyError(`[rigor.${levelName}].effort must be one of [${FINDER_EFFORTS.join(", ")}], got ${JSON.stringify(rigorEffort)}`);
+  }
+  const overrides = {};
+  if (doc.finder !== undefined) {
+    if (!isPlainTable(doc.finder)) throw new PolicyError("[finder] must be a table of [finder.<slug>] tables");
+    for (const [slug, table] of Object.entries(doc.finder)) {
+      const label = `[finder.${slug}]`;
+      if (!FINDER_SLUG_RE.test(slug)) throw new PolicyError(`${label} must be keyed by a registry finder slug`);
+      requireClosedStageTable(table, FINDER_SETTING_KEYS, label);
+      if (Object.keys(table).length === 0) throw new PolicyError(`${label} must set model, effort, or both`);
+      if (table.model !== undefined && (typeof table.model !== "string" || !MODEL_SLUG_RE.test(table.model))) {
+        throw new PolicyError(`${label}.model must be a registry model slug of the finder's family, got ${JSON.stringify(table.model)}`);
+      }
+      if (table.effort !== undefined && !FINDER_EFFORTS.includes(table.effort)) {
+        throw new PolicyError(`${label}.effort must be one of [${FINDER_EFFORTS.join(", ")}], got ${JSON.stringify(table.effort)}`);
+      }
+      overrides[slug] = { ...table };
+    }
+  }
+  return { rigor_effort: rigorEffort ?? null, overrides };
+}
+
 // The diagnostic shape is harmon-init's requireClosedTable, which the shared
 // conformance runner classifies as `unsupported_key`.
 function requireClosedStageTable(table, allowedKeys, errorPath) {
@@ -3049,6 +3092,7 @@ function resolveV2Core(doc, opts = {}) {
   if (requestedBreadth !== undefined) resolveBreadth(doc, profile, level);
   const tierMatrix = resolveTierMatrix(doc, tierOrder, runWarnings);
   const sessionDefaults = resolveSessionDefaults(doc);
+  const finderPolicy = resolveFinderPolicy(doc, profile, level);
   return {
     source: "operating",
     rigor: { level, order, tier_escalation: profile.tier_escalation === true, chosen_by: chosenBy("rigor") },
@@ -3063,6 +3107,7 @@ function resolveV2Core(doc, opts = {}) {
     stages,
     strategy: strategy === null ? null : { ...strategy, chosen_by: chosenBy("strategy") },
     session_defaults: sessionDefaults,
+    finder_policy: finderPolicy,
     ...(runWarnings.length > 0 ? { warnings: runWarnings } : {}),
     ...(selectedRun ? {
       run: {
@@ -3775,6 +3820,16 @@ export function validateResolvedPolicy(policy) {
   }
   const profile = { rounds: rounds.policy, breadth: breadth.policy, tier_escalation: rigor.tier_escalation };
   if (spend.policy !== null) profile.spend = spend.policy;
+  // Projections from readers before harmon-devkit#942 carry no finder_policy;
+  // a present one is replayed like every other retained execution field.
+  const hasFinderPolicy = Object.hasOwn(policy, "finder_policy");
+  if (hasFinderPolicy) {
+    const fp = policy.finder_policy;
+    if (!isPlainTable(fp) || !isPlainTable(fp.overrides) || !Object.hasOwn(fp, "rigor_effort")) {
+      throw new PolicyError("resolved policy finder_policy must carry rigor_effort and overrides");
+    }
+    if (fp.rigor_effort !== null) profile.effort = fp.rigor_effort;
+  }
   const hasSessionDefaults = Object.hasOwn(policy, "session_defaults");
   const hasRetiredSessionDefaults =
     hasSessionDefaults &&
@@ -3811,6 +3866,8 @@ export function validateResolvedPolicy(policy) {
     default_strategy: strategy.name,
     strategy: { [strategy.name]: strategy },
     ...(hasSessionDefaults ? { session_defaults: normalizedSessionDefaults } : {}),
+    ...(hasFinderPolicy && Object.keys(policy.finder_policy.overrides).length > 0
+      ? { finder: policy.finder_policy.overrides } : {}),
     ...(policy.tier_matrix == null ? {} : { tier: { matrix: policy.tier_matrix } }),
     ...(policy.run ? {
       run: {
@@ -3896,6 +3953,9 @@ export function validateResolvedPolicy(policy) {
   }
   if (hasSessionDefaults && !isDeepStrictEqual(normalizedSessionDefaults, checked.session_defaults)) {
     throw new PolicyError("resolved policy session_defaults is incomplete or noncanonical");
+  }
+  if (hasFinderPolicy && !isDeepStrictEqual(policy.finder_policy, checked.finder_policy)) {
+    throw new PolicyError("resolved policy finder_policy is incomplete or noncanonical");
   }
   return hasRetiredSessionDefaults ? { ...policy, session_defaults: normalizedSessionDefaults } : policy;
 }
@@ -4496,6 +4556,151 @@ export function validateSelectedFinders(
   return errors;
 }
 
+// The one model of a family at a tier: the only one there, or the one marked
+// `default: true` where the family has two at that rung. null when none or
+// when two compete with no default (the registry validator refuses that).
+function familyModelAtTier(family, tier) {
+  const at = (family.models ?? []).filter((model) => sameTier(model.tier, tier));
+  if (at.length === 1) return at[0];
+  const defaults = at.filter((model) => model.default === true);
+  return defaults.length === 1 ? defaults[0] : null;
+}
+
+// Per-finder model and effort for the confidence stages (harmon-devkit#942).
+// For every primary and fallback finder of challenge and review it resolves,
+// from the governing policy's finder_policy and the governing registry:
+//
+//   model   [finder.<slug>].model > the registry finder's own `model` >
+//           the family's model at the registry finder's `tier`, else at the
+//           role's resolved tier > none (the harness/script default)
+//   effort  [finder.<slug>].effort > the registry finder's own `effort` >
+//           [rigor.<level>].effort > none (the script default)
+//
+// An explicit CLI flag outranks all of it, and is applied (and disclosed) by
+// the runner, never here. Returns { finder_models, errors, warnings,
+// disclosures }: a model outside the finder's family is an error; a model
+// whose tier differs from the role's resolved tier is an off-profile choice,
+// disclosed exactly like an operator tier pin; an effort the finder's harness
+// cannot take is ignored with a disclosure, never an error.
+export function resolveFinderModels(resolved, registryDoc) {
+  const errors = [], warnings = [], disclosures = [];
+  const policy = resolved.finder_policy ?? { rigor_effort: null, overrides: {} };
+  const overrides = policy.overrides ?? {};
+  const finderBySlug = new Map((registryDoc.finders ?? []).map((f) => [f.slug, f]));
+  const familyBySlug = new Map((registryDoc.families ?? []).map((f) => [f.slug, f]));
+  const harnessBySlug = new Map((registryDoc.harnesses ?? []).map((h) => [h.slug, h]));
+  const listed = new Set();
+  for (const [slug] of Object.entries(overrides)) {
+    const finder = finderBySlug.get(slug);
+    if (!finder) errors.push(`[finder.${slug}] names no registered finder`);
+    else if (finder.kind === "pr" || finder.surface === "pr-cloud") {
+      errors.push(`[finder.${slug}] configures a PR-side finder; model and effort apply only to challenge and review finders`);
+    }
+  }
+  const finderModels = {};
+  for (const stage of CONFIDENCE_STAGES) {
+    const role = STAGE_ROLES[stage];
+    const roleTier = resolved.roles?.[role]?.tier ?? null;
+    const slots = [];
+    for (const [key, slot] of [["finders", "primary"], ["finder_fallbacks", "fallback"]]) {
+      for (const slug of resolved.stages?.[stage]?.[key] ?? []) {
+        if (!slots.some((entry) => entry[0] === slug)) slots.push([slug, slot]);
+      }
+    }
+    finderModels[stage] = [];
+    for (const [slug, slot] of slots) {
+      const finder = finderBySlug.get(slug);
+      // Unknown or wrong-kind finders are crossValidate's errors already.
+      if (!finder || finder.kind === "pr" || finder.surface === "pr-cloud") continue;
+      listed.add(slug);
+      const override = overrides[slug] ?? {};
+      const harnessSlug = typeof finder.harness === "string" ? finder.harness : null;
+      const harness = harnessSlug === null ? null : harnessBySlug.get(harnessSlug) ?? null;
+      const familySlug = typeof finder.family === "string" ? finder.family
+        : harness?.family_constraint?.kind === "fixed" ? harness.family_constraint.family : null;
+      const family = familySlug === null ? null : familyBySlug.get(familySlug) ?? null;
+      const pinned = (value, source, where) => {
+        if (family === null) {
+          errors.push(`${where} names model "${value}" for finder "${slug}", which declares no registry family to check it against`);
+          return null;
+        }
+        const model = (family.models ?? []).find((m) => m.slug === value);
+        if (!model) {
+          errors.push(`${where} names model "${value}", which is not a model of finder "${slug}"'s family "${familySlug}" ` +
+            `(models: ${(family.models ?? []).map((m) => m.slug).join(", ") || "none"})`);
+          return null;
+        }
+        return { model, source };
+      };
+      let chosen = null;
+      if (override.model !== undefined) chosen = pinned(override.model, "finder-override", `[finder.${slug}].model`);
+      else if (typeof finder.model === "string") chosen = pinned(finder.model, "registry", `registry finder "${slug}" model`);
+      let modelSource = chosen?.source ?? null;
+      let model = chosen?.model ?? null;
+      if (modelSource === null && override.model === undefined && typeof finder.model !== "string") {
+        const tier = typeof finder.tier === "string" ? finder.tier : roleTier;
+        if (family !== null && tier !== null) {
+          model = familyModelAtTier(family, tier);
+          modelSource = model === null ? "unresolved" : typeof finder.tier === "string" ? "registry-tier" : "role-tier";
+          if (model === null) {
+            warnings.push({ code: "finder-model-unresolved", stage, finder: slug,
+              message: `finder "${slug}" (${stage}): family "${familySlug}" has no single model at tier ${tier}; its runner keeps its default model` });
+          }
+        } else {
+          modelSource = "harness-default";
+        }
+      }
+      if (modelSource === null) modelSource = "unresolved"; // a pinned model was refused above
+      const cliModel = model !== null && harnessSlug !== null ? model.cli_ids?.[harnessSlug] ?? null : null;
+      if (model !== null && harnessSlug !== null && cliModel === null) {
+        const message = `finder "${slug}" (${stage}): model "${model.slug}" has no ${harnessSlug} CLI id in the registry, so its runner cannot select it`;
+        if (modelSource === "finder-override" || modelSource === "registry") errors.push(message);
+        else warnings.push({ code: "finder-model-no-cli-id", stage, finder: slug, message: `${message}; it keeps its default model` });
+      }
+      if (model !== null && roleTier !== null && (modelSource === "finder-override" || modelSource === "registry" || modelSource === "registry-tier") &&
+          !sameTier(model.tier, roleTier)) {
+        disclosures.push({ code: "off-profile-finder-model", role, stage, finder: slug, model: model.slug,
+          tier: model.tier, role_tier: roleTier, source: modelSource });
+      }
+      let effort = null, effortSource = "unset";
+      if (override.effort !== undefined) [effort, effortSource] = [override.effort, "finder-override"];
+      else if (typeof finder.effort === "string") [effort, effortSource] = [finder.effort, "registry"];
+      else if (policy.rigor_effort !== null && policy.rigor_effort !== undefined) [effort, effortSource] = [policy.rigor_effort, "rigor"];
+      let effortIgnored = false;
+      if (effort !== null && !(Array.isArray(harness?.efforts) && harness.efforts.includes(effort))) {
+        effortIgnored = true;
+        disclosures.push({ code: "finder-effort-ignored", role, stage, finder: slug, effort, source: effortSource,
+          reason: harness === null ? "the finder names no harness with an effort axis" : `harness ${harnessSlug} has no ${effort} effort level` });
+      }
+      finderModels[stage].push({
+        finder: slug, slot, family: familySlug, harness: harnessSlug,
+        model: model?.slug ?? null, cli_model: cliModel, tier: model?.tier ?? null, role_tier: roleTier,
+        model_source: modelSource,
+        effort: effortIgnored ? null : effort, requested_effort: effort, effort_source: effortSource,
+      });
+    }
+  }
+  for (const slug of Object.keys(overrides)) {
+    if (!listed.has(slug) && finderBySlug.has(slug) && finderBySlug.get(slug).kind !== "pr") {
+      warnings.push({ code: "finder-override-unused", finder: slug,
+        message: `[finder.${slug}] configures a finder no confidence stage lists this run` });
+    }
+  }
+  return { finder_models: finderModels, errors, warnings, disclosures };
+}
+
+// One finder_models entry as the (finder → model, effort, source) line the
+// text report prints; render-dev-flow.mjs renders the same fields for the PR.
+function formatFinderModel(entry) {
+  const model = entry.model === null
+    ? `harness default (${entry.model_source})`
+    : `${entry.cli_model ?? entry.model} (${entry.model}, ${entry.tier}; ${entry.model_source})`;
+  const effort = entry.requested_effort === null ? `default (${entry.effort_source})`
+    : entry.effort === null ? `${entry.requested_effort} ignored (${entry.effort_source})`
+      : `${entry.effort} (${entry.effort_source})`;
+  return `${entry.finder} [${entry.slot}]: model ${model} · effort ${effort}`;
+}
+
 function loadTomlFile(filePath) {
   const text = readFileSync(filePath, "utf8");
   return parseToml(text);
@@ -4809,12 +5014,28 @@ function cliResolve(args) {
   // and stage affinity — because an added slug the registry does not know
   // is exactly as unrunnable as a configured one.
   crossErrors.push(...validateSelectedFinders(resolved, registryDoc, selectionResult.disclosures ?? [], { registrySupplied, governingInputs }));
+  // Per-finder model and effort (harmon-devkit#942), from the governing
+  // registry and the governing policy's finder_policy — after the per-run
+  // selection, so an added finder is resolved like a configured one. Without
+  // a usable registry there is nothing to resolve against: finder_models is
+  // omitted and the runners fall back to their script defaults, saying so.
+  const finderSettings = resolved.finder_policy?.overrides ?? {};
+  const finderWarnings = [];
+  if (registrySupplied && registryShapeErrors(registryDoc).length === 0) {
+    const finderModels = resolveFinderModels(resolved, registryDoc);
+    resolved.finder_models = finderModels.finder_models;
+    crossErrors.push(...finderModels.errors);
+    finderWarnings.push(...finderModels.warnings);
+    resolved.disclosures = [...(resolved.disclosures ?? []), ...finderModels.disclosures];
+  } else if (Object.keys(finderSettings).length > 0) {
+    crossErrors.push(`indeterminate: ${registrySupplied ? "the registry is malformed" : "no registry was supplied"} — [finder.*] model and effort settings could not be checked`);
+  }
 
   // A derived Tier the governing policy cannot compute is indeterminate, not
   // an error and never a guess (applyTierInputs): it folds into exit 3.
   const indeterminate = [...crossErrors.filter((e) => e.startsWith("indeterminate:")), ...resolved.tier_indeterminate];
   const hardErrors = crossErrors.filter((e) => !e.startsWith("indeterminate:"));
-  const warnings = [...resolved.warnings, ...registryTierAliasWarnings(resolved, registryDoc), ...tierAchievabilityWarnings(resolved, registryDoc)];
+  const warnings = [...resolved.warnings, ...registryTierAliasWarnings(resolved, registryDoc), ...tierAchievabilityWarnings(resolved, registryDoc), ...finderWarnings];
 
   const { tier_indeterminate: _tierIndeterminate, ...reported } = resolved;
   const output = { ...reported, warnings, cross_validation: { errors: hardErrors, indeterminate }, branch_cross_validation: branchCrossValidation };
@@ -4853,6 +5074,9 @@ function cliResolve(args) {
     );
     const integration = resolved.stages.integration;
     console.log(`stage[integration]: finders=[${integration.finders.join(", ")}] review_trigger=${integration.review_trigger}`);
+    for (const [stage, entries] of Object.entries(resolved.finder_models ?? {})) {
+      for (const entry of entries) console.log(`finder[${stage}] ${formatFinderModel(entry)}`);
+    }
     if (resolved.session_defaults) {
       const sd = resolved.session_defaults;
       console.log(
@@ -4880,7 +5104,11 @@ function cliResolve(args) {
             ? `  - gate ${d.setting} ${d.value} overrides policy baseline ${d.baseline} (source ${d.source})`
             : d.code === "role-tier-floor"
               ? `  - ${d.role} tier ${d.tier} is below the implementer's ${d.implementer_tier} (${d.implementer_source})`
-              : `  - ${d.role} tier ${d.tier} is off-profile (profile ${d.profile_tier}; source ${d.source})`,
+              : d.code === "off-profile-finder-model"
+                ? `  - ${d.stage} finder ${d.finder} model ${d.model} (${d.tier}) is off-profile (${d.role} tier ${d.role_tier}; source ${d.source})`
+                : d.code === "finder-effort-ignored"
+                  ? `  - ${d.stage} finder ${d.finder} effort ${d.effort} ignored: ${d.reason} (source ${d.source})`
+                  : `  - ${d.role} tier ${d.tier} is off-profile (profile ${d.profile_tier}; source ${d.source})`,
         );
       }
       for (const entry of finderOverrides) {

@@ -119,7 +119,7 @@ git init -q -b develop "${test_tmp}/upstream"
     # a runnable copy of the script.
     mkdir -p scripts/lib
     cp -R "${repo}/scripts/lib/review-instructions" scripts/lib/
-    cp "${repo}/scripts/lib/review-scope.sh" scripts/lib/
+    cp "${repo}/scripts/lib/review-scope.sh" "${repo}/scripts/lib/finder-policy.sh" scripts/lib/
     git add -A
     git_t commit -q -m base
 )
@@ -156,6 +156,72 @@ for mode in review challenge; do
     done
 done
 
+echo "==> --policy: the projection's model/effort run, an explicit flag wins, the header says which (#942)"
+policy_dir="${test_tmp}/policy"
+mkdir -p "$policy_dir"
+# A projection in the shape `devflow-policy.mjs resolve --registry --json`
+# prints: one finder_models entry per confidence-stage finder.
+write_projection() {
+    local file="$1" model="$2" cli="$3" tier="$4" msrc="$5" effort="$6" esrc="$7"
+    jq -n --arg model "$model" --arg cli "$cli" --arg tier "$tier" --arg msrc "$msrc" \
+        --arg effort "$effort" --arg esrc "$esrc" '
+      def n: if . == "" then null else . end;
+      def entry($f): {finder: $f, slot: "primary", family: "gpt", harness: "codex-cli",
+        model: ($model|n), cli_model: ($cli|n), tier: ($tier|n), role_tier: "apex", model_source: $msrc,
+        effort: ($effort|n), requested_effort: ($effort|n), effort_source: $esrc};
+      {rigor: {level: "deep"}, finder_models: {challenge: [entry("codex-adversarial")], review: [entry("codex-verification")]}}' >"$file"
+}
+write_projection "$policy_dir/deep.json" astra gpt-6-astra apex role-tier xhigh rigor
+for mode in review challenge; do
+    : >"$stub_argv"
+    out="$(run "$mode" --policy "$policy_dir/deep.json")" || fail "--policy run failed: $out"
+    [ "$(cat "$stub_argv")" = "STUB-ARGS: exec review --model gpt-6-astra --config model_reasoning_effort=xhigh -" ] ||
+        fail "the policy-resolved model/effort did not reach codex: $(cat "$stub_argv")"
+    grep -Fq 'model gpt-6-astra [policy: role-tier → astra (apex)]; reasoning effort xhigh [policy: rigor]' <<<"$out" ||
+        fail "the finder header does not record the policy-resolved model/effort: $out"
+done
+# Without --policy and without flags the script default applies, and says so.
+out="$(run challenge)" || fail "default run failed: $out"
+grep -Fq '==> codex-adversarial: model gpt-6.1-sol [default (gpt-6.1-sol) — no --policy given]; reasoning effort high [default — no --policy given]' <<<"$out" ||
+    fail "the default header does not say the script default applied: $out"
+# Explicit flags outrank the projection, and the header names what they overrode.
+: >"$stub_argv"
+out="$(run challenge --policy "$policy_dir/deep.json" --model gpt-6-luna --reasoning low)" || fail "explicit+policy failed: $out"
+[ "$(cat "$stub_argv")" = "STUB-ARGS: exec review --model gpt-6-luna --config model_reasoning_effort=low -" ] ||
+    fail "an explicit flag did not win over the policy: $(cat "$stub_argv")"
+grep -Fq 'explicit --model; overrides policy-resolved gpt-6-astra (role-tier)' <<<"$out" &&
+    grep -Fq 'explicit --reasoning; overrides policy-resolved xhigh (rigor)' <<<"$out" ||
+    fail "the header does not disclose the explicit override: $out"
+# One flag explicit, the other from the policy: resolved independently.
+: >"$stub_argv"
+out="$(run review --policy "$policy_dir/deep.json" --reasoning medium)" || fail "mixed run failed: $out"
+[ "$(cat "$stub_argv")" = "STUB-ARGS: exec review --model gpt-6-astra --config model_reasoning_effort=medium -" ] ||
+    fail "model from policy plus explicit effort did not combine: $(cat "$stub_argv")"
+# A projection resolving no CLI model (no family model at the tier) and no
+# effort keeps the script default, and says why.
+write_projection "$policy_dir/unresolved.json" '' '' '' unresolved '' unset
+: >"$stub_argv"
+out="$(run review --policy "$policy_dir/unresolved.json")" || fail "unresolved run failed: $out"
+[ "$(cat "$stub_argv")" = "STUB-ARGS: exec review --model gpt-6.1-sol --config model_reasoning_effort=high -" ] ||
+    fail "an unresolved projection did not fall back to the script default: $(cat "$stub_argv")"
+grep -Fq 'the policy resolves no CLI model for codex-verification (unresolved)' <<<"$out" ||
+    fail "the fallback is not disclosed: $out"
+# Refusals, all before codex: no projection, a v3 projection, no finder_models,
+# no entry for this finder, a malformed value.
+printf '{"policy_schema_version":3}\n' >"$policy_dir/v3.json"
+printf '{"rigor":{"level":"standard"}}\n' >"$policy_dir/old.json"
+jq '.finder_models.challenge = []' "$policy_dir/deep.json" >"$policy_dir/missing.json"
+jq '.finder_models.challenge[0].cli_model = "gpt 6; rm -rf"' "$policy_dir/deep.json" >"$policy_dir/bad.json"
+for bad in "$policy_dir/absent.json" "$policy_dir/v3.json" "$policy_dir/old.json" "$policy_dir/missing.json" "$policy_dir/bad.json"; do
+    status=0
+    : >"$stub_argv"
+    out="$(run challenge --policy "$bad")" || status=$?
+    [ "$status" -eq 2 ] || fail "--policy $bad exited $status, want 2: $out"
+    [ ! -s "$stub_argv" ] || fail "codex ran for a refused projection $bad"
+done
+grep -Fq 'schema v3 projection' <<<"$(run challenge --policy "$policy_dir/v3.json" || true)" || fail "v3 refusal unexplained"
+grep -Fq 'carries no finder_models' <<<"$(run challenge --policy "$policy_dir/old.json" || true)" || fail "old projection refusal unexplained"
+
 echo "==> invalid runtime options and unknown flags fail before codex"
 selection_cases=14
 assert_bad_selection() {
@@ -181,6 +247,9 @@ for level in minimal turbo HIGH; do
 done
 assert_bad_selection --reasoning invalid
 assert_bad_selection --reasoning low --reasoning high
+assert_bad_selection --policy
+assert_bad_selection --policy ''
+assert_bad_selection --policy "$policy_dir/deep.json" --policy "$policy_dir/deep.json"
 assert_bad_selection --modle gpt-6-astra
 assert_bad_selection focus --unknown
 assert_bad_selection -x
@@ -200,7 +269,7 @@ sibling_fixture() {
     assets="$fixture/.claude/skills/standardize-repo/assets"
     mkdir -p "$fixture/scripts/lib" "$assets" "$fixture/src"
     cp "${repo}/scripts/codex-review.sh" "$fixture/scripts/"
-    cp "${repo}/scripts/lib/review-scope.sh" "$fixture/scripts/lib/"
+    cp "${repo}/scripts/lib/review-scope.sh" "${repo}/scripts/lib/finder-policy.sh" "$fixture/scripts/lib/"
     cp -R "${repo}/scripts/lib/review-instructions" "$fixture/scripts/lib/"
     cat >"$assets/diff-template.sh" <<'SIBLINGHELPER'
 #!/usr/bin/env bash
@@ -240,7 +309,7 @@ std_bundle="${test_tmp}/standardize-bundle"
 mkdir -p "$std_repo/scripts/lib" "$std_repo/.claude/skills/standardize-repo/assets" \
     "$std_repo/src" "$std_bundle/previous/src" "$std_bundle/current/src"
 cp "${repo}/scripts/codex-review.sh" "$std_repo/scripts/"
-cp "${repo}/scripts/lib/review-scope.sh" "$std_repo/scripts/lib/"
+cp "${repo}/scripts/lib/review-scope.sh" "${repo}/scripts/lib/finder-policy.sh" "$std_repo/scripts/lib/"
 cp -R "${repo}/scripts/lib/review-instructions" "$std_repo/scripts/lib/"
 cp "${repo}/ai/skills/repo/standardize-repo/assets/"{diff-template,render-bundle}.sh \
     "$std_repo/.claude/skills/standardize-repo/assets/"
@@ -386,7 +455,7 @@ unsupported_repo="${test_tmp}/standardize-unsupported-helper-repo"
 mkdir -p "$unsupported_repo/scripts/lib" \
     "$unsupported_repo/.claude/skills/standardize-repo/assets" "$unsupported_repo/src"
 cp "${repo}/scripts/codex-review.sh" "$unsupported_repo/scripts/"
-cp "${repo}/scripts/lib/review-scope.sh" "$unsupported_repo/scripts/lib/"
+cp "${repo}/scripts/lib/review-scope.sh" "${repo}/scripts/lib/finder-policy.sh" "$unsupported_repo/scripts/lib/"
 cp -R "${repo}/scripts/lib/review-instructions" "$unsupported_repo/scripts/lib/"
 cat >"$unsupported_repo/.claude/skills/standardize-repo/assets/diff-template.sh" <<'LEGACYHELPER'
 #!/usr/bin/env bash
@@ -688,7 +757,7 @@ guidelines_fixture() {
     local fixture="$1"
     mkdir -p "$fixture/scripts/lib" "$fixture/docs"
     cp "${repo}/scripts/codex-review.sh" "$fixture/scripts/"
-    cp "${repo}/scripts/lib/review-scope.sh" "$fixture/scripts/lib/"
+    cp "${repo}/scripts/lib/review-scope.sh" "${repo}/scripts/lib/finder-policy.sh" "$fixture/scripts/lib/"
     cp -R "${repo}/scripts/lib/review-instructions" "$fixture/scripts/lib/"
     git init -q -b main "$fixture"
 }
@@ -1499,7 +1568,7 @@ mkdir -p "${norem}/scripts"
 cp "${repo}/scripts/codex-review.sh" "${norem}/scripts/"
 mkdir -p "${norem}/scripts/lib"
 cp -R "${repo}/scripts/lib/review-instructions" "${norem}/scripts/lib/"
-cp "${repo}/scripts/lib/review-scope.sh" "${norem}/scripts/lib/"
+cp "${repo}/scripts/lib/review-scope.sh" "${repo}/scripts/lib/finder-policy.sh" "${norem}/scripts/lib/"
 git init -q -b feature "$norem"
 (
     cd "$norem"
@@ -1761,7 +1830,7 @@ git init -q -b main "${env_root}/upstream"
     cd "${env_root}/upstream"
     mkdir -p scripts/lib ai/skills/universal
     cp "${repo}/scripts/codex-review.sh" scripts/
-    cp "${repo}/scripts/lib/review-scope.sh" "${repo}/scripts/lib/readonly-sandbox.sh" scripts/lib/
+    cp "${repo}/scripts/lib/review-scope.sh" "${repo}/scripts/lib/finder-policy.sh" "${repo}/scripts/lib/readonly-sandbox.sh" scripts/lib/
     cp -R "${repo}/scripts/lib/review-instructions" scripts/lib/
     cp -R "${repo}/ai/skills/universal/dev-flow-support" ai/skills/universal/
     cp "${repo}/agent-registry.json" .
@@ -1855,8 +1924,23 @@ grep -q 'challenge-r1-codex-adversarial-1' "${env_root}/prompt" || fail "binding
 
 echo "==> envelope effort: metadata lives outside passes and preserves envelope schema"
 effort_file="${record}/finder-effort/challenge-r1-codex-adversarial.json"
-jq -e '. == {requested: "high", effective: "high", source: "banner", matched: true}' "$effort_file" >/dev/null || fail "missing matched metadata"
+jq -e '. == {requested: "high", effective: "high", source: "banner", matched: true,
+  model: "gpt-5.6-sol", model_source: "explicit --model", requested_source: "default — no --policy given"}' "$effort_file" >/dev/null ||
+    fail "missing matched metadata: $(cat "$effort_file")"
 [ "$(find "${record}/finder-effort" -type f | wc -l)" -eq 1 ] || fail "metadata temporary remains"
+
+echo "==> envelope effort: a --policy effort and the model actually used are recorded with their sources (#942)"
+reset_record
+rm -f "${env_root}/stub-policy.log"
+STUB_EFFORT=xhigh STUB_LOG="${env_root}/stub-policy.log" STUB_PAYLOAD="${env_root}/p.json" envelope_run challenge --policy "$policy_dir/deep.json" \
+    >/dev/null 2>"${env_root}/err" || fail "policy envelope failed: $(cat "${env_root}/err")"
+jq -e '.requested == "xhigh" and .effective == "xhigh" and .matched == true and .model == "gpt-5.6-sol" and
+    .requested_source == "policy: rigor" and
+    (.model_source | startswith("explicit --model; overrides policy-resolved gpt-6-astra"))' "$effort_file" >/dev/null ||
+    fail "policy envelope metadata wrong: $(cat "$effort_file")"
+jq -e '.producer.model == "gpt-5.6-sol"' "$pass_file" >/dev/null || fail "the pass does not record the model that ran"
+grep -q -- '--model gpt-5.6-sol --config model_reasoning_effort=xhigh -$' "${env_root}/stub-policy.log" ||
+    fail "the policy effort did not reach the envelope invocation: $(cat "${env_root}/stub-policy.log")"
 
 for effort in medium ''; do
     reset_record

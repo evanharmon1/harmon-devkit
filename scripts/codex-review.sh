@@ -9,6 +9,7 @@
 #               coupling, operational failure modes, overdesign).
 #
 # Usage: codex-review.sh <review|challenge> [--repo-root <path>]
+#        [--policy <projection.json>]
 #        [--model <model>] [--reasoning <level>] [--require-effort]
 #        [--envelope --run-id <id> --head <sha> --stage <stage> --round <n>
 #         --slot <finder> --tier <tier>
@@ -20,6 +21,15 @@
 # libraries stay the trusted copy beside this script (docs/guides/codex-review.md
 # "Trusted runner for another checkout"). It must name a Git worktree root; it
 # is stripped from the arguments here and never reaches review-scope.sh.
+#
+# --policy <projection.json> takes the model and reasoning effort from a
+# resolved policy projection (`devflow-policy.mjs resolve --registry … --json`,
+# its `finder_models` entry for this run's finder — codex-adversarial or
+# codex-verification). An explicit --model / --reasoning still wins. Without
+# either, the defaults below apply, and the header printed before Codex runs
+# says which value came from where (scripts/lib/finder-policy.sh,
+# harmon-devkit#942). `task challenge` / `task review` resolve the projection
+# from the review's base revision and pass it here (scripts/stage-review.sh).
 #
 # --require-effort exits non-zero if the reported effort differs from the
 # request or is unknown. By default this is recorded and warned on stderr.
@@ -63,7 +73,7 @@ set -euo pipefail
 script_dir="$(cd "$(dirname "$0")" && pwd)"
 
 usage() {
-    echo "usage: $0 <review|challenge> [--repo-root <path>] [--model <model>] [--reasoning <low|medium|high|xhigh|max|ultra>] [--require-effort] [--envelope --run-id <id> --head <sha> --stage <stage> --round <n> --slot <finder> --tier <tier> --record-dir <dir> [--registry <file>]] [--profile standardize --release <release> --frozen-render <bundle>] [--base <ref>|--uncommitted|--commit <sha>] [focus text ...]" >&2
+    echo "usage: $0 <review|challenge> [--repo-root <path>] [--policy <projection.json>] [--model <model>] [--reasoning <low|medium|high|xhigh|max|ultra>] [--require-effort] [--envelope --run-id <id> --head <sha> --stage <stage> --round <n> --slot <finder> --tier <tier> --record-dir <dir> [--registry <file>]] [--profile standardize --release <release> --frozen-render <bundle>] [--base <ref>|--uncommitted|--commit <sha>] [focus text ...]" >&2
     echo "--require-effort: fail on mismatched or unknown effective effort (default: warn and preserve CLI status)" >&2
 }
 
@@ -90,8 +100,12 @@ esac
 # options; review-scope.sh receives the scope/profile options and focus text.
 repo_root="$script_dir/.."
 repo_root_seen=false
-review_model="gpt-6.1-sol"
-review_reasoning="high"
+# The defaults, used only where neither a flag nor --policy names a value.
+default_model="gpt-6.1-sol"
+default_reasoning="high"
+explicit_model=""
+explicit_reasoning=""
+policy_file=""
 model_set=false
 reasoning_set=false
 review_args=()
@@ -120,7 +134,7 @@ while [ "$#" -gt 0 ]; do
             echo "invalid model name: $2" >&2
             exit 2
         }
-        review_model="$2"
+        explicit_model="$2"
         model_set=true
         shift 2
         ;;
@@ -134,13 +148,22 @@ while [ "$#" -gt 0 ]; do
             exit 2
         }
         case "$2" in
-        low | medium | high | xhigh | max | ultra) review_reasoning="$2" ;;
+        low | medium | high | xhigh | max | ultra) explicit_reasoning="$2" ;;
         *)
             echo "unsupported reasoning level: $2" >&2
             exit 2
             ;;
         esac
         reasoning_set=true
+        shift 2
+        ;;
+    --policy)
+        if [ -n "$policy_file" ] || [ "$#" -lt 2 ] || [ -z "$2" ]; then
+            echo "--policy requires exactly one non-empty path" >&2
+            usage
+            exit 2
+        fi
+        policy_file="$2"
         shift 2
         ;;
     --base | --commit | --profile | --release | --frozen-render | --run-id | --head | --stage | --round | --slot | --tier | --record-dir | --registry)
@@ -173,6 +196,38 @@ if [ "${#review_args[@]}" -eq 0 ]; then
 else
     set -- "${review_args[@]}"
 fi
+
+# The projection path is the caller's, relative to where it was invoked:
+# resolve it before the cd below.
+if [ -n "$policy_file" ]; then
+    [ -f "$policy_file" ] || {
+        echo "--policy is not a file: $policy_file" >&2
+        exit 2
+    }
+    policy_file="$(cd "$(dirname "$policy_file")" && pwd -P)/$(basename "$policy_file")"
+fi
+
+# Which model and effort this run uses, and why — refused here, before any
+# Git work or model call, when the projection cannot answer for this finder.
+# shellcheck source=scripts/lib/finder-policy.sh
+. "$script_dir/lib/finder-policy.sh"
+case "$MODE" in
+challenge) fp_slug=codex-adversarial ;;
+review) fp_slug=codex-verification ;;
+esac
+fp_policy_file="$policy_file"
+fp_stage="$MODE"
+fp_explicit_model="$explicit_model"
+fp_explicit_effort="$explicit_reasoning"
+fp_default_model="$default_model"
+fp_default_effort="$default_reasoning"
+finder_policy_resolve
+review_model="$fp_model"
+review_reasoning="$fp_effort"
+print_finder_header() {
+    printf '==> %s: model %s [%s]; reasoning effort %s [%s]\n' \
+        "$fp_slug" "$review_model" "$fp_model_source" "$review_reasoning" "$fp_effort_source" >&2
+}
 
 if [ ! -d "$repo_root" ]; then
     echo "--repo-root is not a directory: $repo_root" >&2
@@ -601,6 +656,7 @@ check_review_effort() {
 # a pipeline, so the tail of the narration cannot be lost to the script exiting
 # first. Under pipefail the filter exits 0, leaving codex's own status as the
 # rightmost non-zero, so a failed review still fails the task.
+print_finder_header
 if [ "$envelope_mode" = false ]; then
     codex_status=0
     { printf '%s\n' "$instructions" | codex exec review \
@@ -665,7 +721,9 @@ effort_metadata="$(mktemp "$effort_dir/.effort.XXXXXX")"
 trap 'rm -f -- "$effort_capture" "$effort_metadata"; sandbox_cleanup; review_envelope_cleanup' EXIT
 jq -n --arg requested "$review_reasoning" --arg effective "$effective_effort" \
     --arg source "$effort_source" --argjson matched "$effort_matched" \
-    '{requested: $requested, effective: $effective, source: $source, matched: $matched}' >"$effort_metadata"
+    --arg model "$review_model" --arg model_source "$fp_model_source" --arg requested_source "$fp_effort_source" \
+    '{requested: $requested, effective: $effective, source: $source, matched: $matched,
+      model: $model, model_source: $model_source, requested_source: $requested_source}' >"$effort_metadata"
 # Keep stdout empty until pass publication succeeds. Failed publication exits
 # in the shared helper; its cleanup and ours remove every temporary. Metadata
 # is advisory: a failed link must not invalidate the immutable published pass.

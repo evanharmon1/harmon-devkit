@@ -6,11 +6,21 @@
 #
 # Usage:
 #   finder-review.sh <review|challenge> <tool>
+#                    [--policy <projection.json>] [--model <model>]
+#                    [--reasoning <level>]
 #                    [--envelope --model <model> --run-id <id> --head <sha>
 #                     --stage <stage> --round <n> --slot <finder>
 #                     --tier <tier> --record-dir <dir>
 #                     [--registry <file>]]
 #                    [--base <ref>|--uncommitted|--commit <sha>] [focus text ...]
+#
+# --policy <projection.json> takes the model from a resolved policy projection
+# (its `finder_models` entry for this finder; scripts/lib/finder-policy.sh,
+# harmon-devkit#942); an explicit --model wins, and without either the vendor
+# default runs (FINDER_REVIEW_<TOOL>_ARGS). No runner here passes a reasoning
+# effort to its CLI, so a requested one (--reasoning, or the projection's) is
+# disclosed in the header as not applied — never an error. The header printed
+# before the CLI runs names the model and where it came from.
 #
 # --envelope makes the pass the producer of one schema-bound result envelope
 # for a dev-flow v2 run: the finder is pinned to --model, asked for the
@@ -88,7 +98,7 @@ script_dir="$(cd "$(dirname "$0")" && pwd)"
 cd "$script_dir/.."
 
 usage() {
-    echo "usage: $0 <review|challenge> <tool> [--envelope --model <model> --run-id <id> --head <sha> --stage <stage> --round <n> --slot <finder> --tier <tier> --record-dir <dir> [--registry <file>]] [--profile standardize --release <release> --frozen-render <bundle>] [--base <ref>|--uncommitted|--commit <sha>] [focus text ...]" >&2
+    echo "usage: $0 <review|challenge> <tool> [--policy <projection.json>] [--model <model>] [--reasoning <level>] [--envelope --model <model> --run-id <id> --head <sha> --stage <stage> --round <n> --slot <finder> --tier <tier> --record-dir <dir> [--registry <file>]] [--profile standardize --release <release> --frozen-render <bundle>] [--base <ref>|--uncommitted|--commit <sha>] [focus text ...]" >&2
 }
 
 # shellcheck source=scripts/lib/review-scope.sh
@@ -116,8 +126,45 @@ case "$TOOL" in
 esac
 
 producer_model=
+explicit_reasoning=
+policy_file=
 while [ $# -gt 0 ]; do
     case "$1" in
+    --policy)
+        if [ -n "$policy_file" ] || [ "$#" -lt 2 ] || [ -z "$2" ]; then
+            echo "--policy requires exactly one non-empty path" >&2
+            exit 2
+        fi
+        # Relative to the caller's directory, which this script has already
+        # left for the repository root (cd above): resolve it against $OLDPWD.
+        case "$2" in
+        /*) policy_file="$2" ;;
+        *) policy_file="${OLDPWD:-.}/$2" ;;
+        esac
+        [ -f "$policy_file" ] || {
+            echo "--policy is not a file: $2" >&2
+            exit 2
+        }
+        shift 2
+        ;;
+    --reasoning)
+        [ $# -ge 2 ] || {
+            echo "--reasoning requires a value" >&2
+            exit 2
+        }
+        [ -z "$explicit_reasoning" ] || {
+            echo "--reasoning may be specified only once" >&2
+            exit 2
+        }
+        case "$2" in
+        low | medium | high | xhigh | max | ultra) explicit_reasoning="$2" ;;
+        *)
+            echo "unsupported reasoning level: $2" >&2
+            exit 2
+            ;;
+        esac
+        shift 2
+        ;;
     --model)
         [ $# -ge 2 ] || {
             echo "--model requires a value" >&2
@@ -140,21 +187,7 @@ while [ $# -gt 0 ]; do
         ;;
     esac
 done
-if [ "$envelope_mode" = true ]; then
-    # The receipt records the model, so the run has to be pinned to it: an
-    # envelope naming one model over a pass the vendor default answered would
-    # be producer metadata nobody can vouch for.
-    [ -n "$producer_model" ] || {
-        echo "--envelope requires --model" >&2
-        exit 2
-    }
-else
-    review_envelope_refuse_stray_flags
-    [ -z "$producer_model" ] || {
-        echo "--model is only accepted with --envelope; set FINDER_REVIEW_COPILOT_ARGS for a prose pass" >&2
-        exit 2
-    }
-fi
+[ "$envelope_mode" = true ] || review_envelope_refuse_stray_flags
 
 # The registry is the authority on which finders exist and what each one is
 # for; this script only knows how to DRIVE them. Resolving the slug here means
@@ -164,6 +197,39 @@ case "$MODE" in
 challenge) slug="${TOOL}-adversarial" ;;
 review) slug="${TOOL}-verification" ;;
 esac
+
+# Which model and effort this pass uses, and why (harmon-devkit#942): an
+# explicit --model, else the --policy projection's resolved CLI model, else the
+# vendor default (FINDER_REVIEW_<TOOL>_ARGS decides). Refused here, before any
+# model call, when the projection cannot answer for this finder.
+# shellcheck source=scripts/lib/finder-policy.sh
+. "$script_dir/lib/finder-policy.sh"
+fp_policy_file="$policy_file"
+fp_stage="$MODE"
+fp_slug="$slug"
+fp_explicit_model="$producer_model"
+fp_explicit_effort="$explicit_reasoning"
+fp_default_model=
+fp_default_effort=
+finder_policy_resolve
+producer_model="$fp_model"
+if [ "$envelope_mode" = true ]; then
+    # The receipt records the model, so the run has to be pinned to it: an
+    # envelope naming one model over a pass the vendor default answered would
+    # be producer metadata nobody can vouch for.
+    [ -n "$producer_model" ] || {
+        echo "--envelope requires --model (or a --policy that resolves one for $slug)" >&2
+        exit 2
+    }
+fi
+# No runner here passes a reasoning effort to its CLI, so a requested one is
+# disclosed as not applied rather than claimed (never an error).
+finder_effort_note="none requested [$fp_effort_source]"
+if [ -n "$fp_effort" ]; then
+    finder_effort_note="$fp_effort NOT APPLIED — this runner has no effort axis [$fp_effort_source]"
+elif [ -n "$fp_policy_requested_effort" ]; then
+    finder_effort_note="$fp_policy_requested_effort NOT APPLIED [$fp_effort_source]"
+fi
 registry="${envelope_registry:-agent-registry.json}"
 command -v jq >/dev/null 2>&1 || {
     echo "jq is required to resolve '$slug' against $registry." >&2
@@ -372,11 +438,13 @@ fi
 # shellcheck disable=SC2206 # deliberate word-splitting: the override is a flag
 # list, not one argument.
 args=(${FINDER_REVIEW_COPILOT_ARGS:-$default_args})
-if [ "$envelope_mode" = true ]; then
+if [ -n "$producer_model" ]; then
+    # A resolved model (explicit --model, or the --policy projection's) is the
+    # one the header reports, so the operator's flag list may not name another.
     for arg in "${args[@]}"; do
         case "$arg" in
         --model | --model=*)
-            echo "FINDER_REVIEW_COPILOT_ARGS must not select a model in envelope mode; --model pins it so the receipt and the invocation agree" >&2
+            echo "FINDER_REVIEW_COPILOT_ARGS must not select a model when --model or --policy pins one; the pin is what the header and any receipt record" >&2
             exit 2
             ;;
         esac
@@ -385,6 +453,8 @@ if [ "$envelope_mode" = true ]; then
     # flag (-p), which must be immediately followed by the prompt — appended,
     # `-p` consumed `--model` as its prompt and the CLI refused the command.
     args=(--model "$producer_model" ${args[@]+"${args[@]}"})
+fi
+if [ "$envelope_mode" = true ]; then
     # --silent: envelope mode reads ALL of stdout as the payload, and without
     # it the CLI interleaves tool-call and info events there, so a valid
     # answer would fail the one-JSON-object check
@@ -395,6 +465,9 @@ if [ "$envelope_mode" = true ]; then
     *) args=(--silent "${args[@]}") ;;
     esac
 fi
+# The model and effort this pass actually uses, and where each came from.
+printf '==> %s: model %s [%s]; reasoning effort %s\n' "$slug" "${producer_model:-the vendor default}" \
+    "$fp_model_source" "$finder_effort_note" >&2
 if [ "$dry_run" = 1 ]; then
     printf 'finder: %s\ncommand: %s %s\n' "$slug" "$bin" "${args[*]}"
     printf '%s\n' "$instructions"

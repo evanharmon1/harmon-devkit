@@ -605,6 +605,41 @@ function validatePolicyShape(policy, file) {
     if (!Array.isArray(policy.disclosures)) fail(`${file}: disclosures, if present, must be an array`)
     for (const d of policy.disclosures) validateDisclosureEntry(d, file)
   }
+  // harmon-devkit#942: the reader's per-finder (model, effort, source) triple.
+  // Optional — projections from older readers, or resolved without a
+  // registry, carry none — and rendered under the rigor line when present.
+  if (policy.finder_models !== undefined) {
+    const fm = policy.finder_models
+    if (typeof fm !== 'object' || fm === null || Array.isArray(fm)) fail(`${file}: finder_models, if present, must be an object`)
+    for (const [stage, entries] of Object.entries(fm)) {
+      if (!['challenge', 'review'].includes(stage) || !Array.isArray(entries)) {
+        fail(`${file}: finder_models may hold only challenge and review arrays`)
+      }
+      for (const entry of entries) {
+        const strings = ['finder', 'slot', 'model_source', 'effort_source']
+        const nullable = ['model', 'cli_model', 'tier', 'effort', 'requested_effort']
+        const ok = typeof entry === 'object' && entry !== null &&
+          strings.every((k) => typeof entry[k] === 'string' && entry[k].trim() !== '') &&
+          nullable.every((k) => entry[k] === null || (typeof entry[k] === 'string' && entry[k].trim() !== ''))
+        if (!ok) fail(`${file}: finder_models.${stage}[] entries need string ${strings.join('/')} and string-or-null ${nullable.join('/')}`)
+      }
+    }
+  }
+}
+
+// One finder_models entry as a PR-body bullet: the model and effort the
+// finder runs at, and where each came from.
+function renderFinderModel(stage, entry) {
+  const model = entry.model === null
+    ? `harness default (${neutralizeMarkers(entry.model_source)})`
+    : `${neutralizeMarkers(entry.cli_model ?? entry.model)} (${neutralizeMarkers(entry.model)}, ` +
+      `${neutralizeMarkers(entry.tier ?? 'unknown tier')}; ${neutralizeMarkers(entry.model_source)})`
+  const effort = entry.requested_effort === null
+    ? `default (${neutralizeMarkers(entry.effort_source)})`
+    : entry.effort === null
+      ? `${neutralizeMarkers(entry.requested_effort)} not applied (${neutralizeMarkers(entry.effort_source)})`
+      : `${neutralizeMarkers(entry.effort)} (${neutralizeMarkers(entry.effort_source)})`
+  return `${neutralizeMarkers(stage)} finder ${neutralizeMarkers(entry.finder)} [${neutralizeMarkers(entry.slot)}]: model ${model}, effort ${effort}`
 }
 
 function validateDisclosureEntry(disclosure, file) {
@@ -620,6 +655,8 @@ function validateDisclosureEntry(disclosure, file) {
     'off-profile-tier': ['code', 'role', 'tier', 'profile_tier', 'source'],
     'role-tier-floor': ['code', 'role', 'tier', 'implementer_tier', 'implementer_source'],
     'gate-budget-override': ['code', 'setting', 'value', 'baseline', 'source'],
+    'off-profile-finder-model': ['code', 'role', 'stage', 'finder', 'model', 'tier', 'role_tier', 'source'],
+    'finder-effort-ignored': ['code', 'role', 'stage', 'finder', 'effort', 'source', 'reason'],
   }
   if (typeof disclosure.code !== 'string' || !Object.hasOwn(fieldsByCode, disclosure.code)) {
     fail(`${file}: each disclosures[] entry must be {kind: string, detail: string} or use a recognized policy-reader code`)
@@ -652,6 +689,15 @@ function renderPolicyDisclosureEntry(disclosure) {
   if (disclosure.code === 'off-profile-tier') {
     return `${neutralizeMarkers(disclosure.role)} tier ${neutralizeMarkers(disclosure.tier)} is off-profile ` +
       `(profile ${neutralizeMarkers(disclosure.profile_tier)}; source ${neutralizeMarkers(disclosure.source)})`
+  }
+  if (disclosure.code === 'off-profile-finder-model') {
+    return `${neutralizeMarkers(disclosure.stage)} finder ${neutralizeMarkers(disclosure.finder)} model ` +
+      `${neutralizeMarkers(disclosure.model)} (${neutralizeMarkers(disclosure.tier)}) is off-profile ` +
+      `(${neutralizeMarkers(disclosure.role)} tier ${neutralizeMarkers(disclosure.role_tier)}; source ${neutralizeMarkers(disclosure.source)})`
+  }
+  if (disclosure.code === 'finder-effort-ignored') {
+    return `${neutralizeMarkers(disclosure.stage)} finder ${neutralizeMarkers(disclosure.finder)} effort ` +
+      `${neutralizeMarkers(disclosure.effort)} ignored: ${neutralizeMarkers(disclosure.reason)} (source ${neutralizeMarkers(disclosure.source)})`
   }
   return `${neutralizeMarkers(disclosure.role)} tier ${neutralizeMarkers(disclosure.tier)} is below the implementer's ` +
     `${neutralizeMarkers(disclosure.implementer_tier)} (${neutralizeMarkers(disclosure.implementer_source)})`
@@ -1512,9 +1558,12 @@ function renderPolicyDisclosure(record) {
   if (!record.policy) fail('policy-disclosure requires policy.json in the record directory')
   const lines = [policyLine(record.policy)]
   const disclosures = record.policy.disclosures || []
-  if (disclosures.length > 0) {
+  const finderModels = Object.entries(record.policy.finder_models || {})
+    .flatMap(([stage, entries]) => entries.map((entry) => renderFinderModel(stage, entry)))
+  if (disclosures.length > 0 || finderModels.length > 0) {
     lines.push('')
     for (const d of disclosures) lines.push(`- ${renderPolicyDisclosureEntry(d)}`)
+    for (const line of finderModels) lines.push(`- ${line}`)
   }
   const receipts = record.run?.receipts
   const passReceipts = new Set(
