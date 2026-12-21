@@ -577,82 +577,95 @@ verified/corrected `payload.findings`. Then append the human table from
 `dev-flow-support/assets/render-dev-flow.sh round-table --record <record> --stage <stage>
 --round <N>`.
 
-### Legacy shifted-line origin proof for retained replay
+### Retained-round recovery from a trusted verifier closure
 
-When a retained confidence round stalls before publication because its governing
-merge-base `dev-flow-exit.mjs` predates shifted-line support and reports
-`provenance_status: "unverified"` solely because earlier rounds' edits shifted an
-unchanged same-path `original` finding, recover publication only through trusted
-default-branch review tooling — never by updating the feature branch to judge
-itself, editing receipts or `verdict.json`, rerunning a finder, or writing a
-manual attestation:
+When a retained, already-receipted and adjudicated confidence round stalls
+before publication because its governing verification recorded one or more
+unverified findings (for example shifted-line `original` findings or a
+`repeat-of` claim against a deferred, declined, or filed finding), recover
+publication only through a positively authenticated verifier closure extracted
+from Git — never by letting the lane's branch judge its own evidence, trusting
+a checkout by location, editing receipts, counters, or `verdict.json`, rerunning
+a finder, or writing a manual attestation. This trust boundary applies to
+**recovery only**; ordinary evidence publication from a single checkout
+(including a solo run, a clean round with no findings, and publishing an earlier
+round while a later round awaits adjudication) stays unchanged. **Run recovery
+and its publication from a default-branch checkout, never from the lane's own
+checkout.**
 
-1. **Replay the retained receipt intact** through `assets/record-pass.sh` against
-   the governing merge-base `--exit-engine` (passing the retained pass file,
-   captured `--head`, and governing policy; omit `--adjudication` or pass the
-   exact retained adjudication bytes). Confirm that retained pass bytes,
-   adjudication bytes, `run.json` receipts, counters, and the governing raw
-   `verdict.json` / `verification.<stage>.json` exit decision remain intact, while
-   `history.<stage>.json` and `heads.json` are freshly materialized from owner
-   Git state.
-2. **Prove original provenance mechanically** with `assets/prove-retained-origin.mjs`
-   from the trusted default-branch skill tree (read-only, stdout JSON only; never
-   writes files or takes alternate verdict paths):
+1. **Re-derive the round from a Git-extracted trusted closure** with the thin
+   launcher `assets/prove-retained-origin.mjs` (fetches default-branch objects
+   into the tool repository with an empty refmap so no refs are written,
+   extracts the closure into a private temporary directory, hashes it, and
+   spawns the closure-only worker `assets/recover-retained-round.mjs`; stdout
+   JSON only, never mutates run files or working trees):
 
    ```sh
    node assets/prove-retained-origin.mjs \
-     --repo-root <trusted-repo> --run <record>/run.json \
-     --stage <challenge|review> --round <N> --head <reviewed-head> \
-     --finding <finding-id> [--redact-narrative]
+     --repo-root <lane-repo> [--conductor-root <conductor-repo>] \
+     [--tool-repo <tool-repo>] [--verifier-ref <ancestor-sha-or-release-tag>] \
+     --run <record>/run.json --stage <challenge|review> \
+     --round <N> --head <reviewed-head> [--finding <finding-id>] \
+     [--redact-narrative]
    ```
 
-   This narrow proof applies only to one retained, schema-validated,
-   verified-fingerprint, originally asserted same-path `original` finding in
-   round 2 or later whose canonical `<record>/verdict.json` and
-   `<record>/verification.<stage>.json` (including every receipted pass
-   envelope under `verification.rounds[].passes[].envelope`) agree on
-   `provenance_status: "unverified"` solely due to earlier-round line shifts
-   under a known legacy `dev-flow-exit.mjs` read from the actual Git merge base
-   (verified by pinned whole-file SHA-256 digest without executing branch code;
-   unknown, changed, or missing merge-base verifiers fail closed). It inherits
-   owner Git configuration (including approved `safe.directory` entries, never
-   disabling hooks or adding trust), matches `run-record.mjs`'s ambient Git
-   ledger recomputation for `history.<stage>.json` (preserving `--no-ext-diff`
-   and `--no-textconv`), and isolates anchor tracing separately with
-   `--unified=0 --inter-hunk-context=0` across both Myers and Histogram diffs on
-   immutable Git objects (`GIT_NO_REPLACE_OBJECTS=1`, refusing grafts and
-   shallow clones), requiring a globally unique, byte-identical untouched
-   multi-line context block (targeting 9 lines, minimum 5 lines with at least 1
-   unchanged line on each side, shifting into the opposite untouched side when
-   an adjacent edit caps one side) across every first-parent commit and every
-   round boundary from round 1 to round `N`.
-   Ambiguous duplicates, renames, copies, deletions, symlinks, binary files,
-   changed anchors or immediate neighbors, non-original assertions, unverified
-   fingerprints, stale or conflicting history/heads, and rounds with any
-   remaining unproven finding are refused.
-3. **Bind the proven projection for publication.** Place stdout's `projection`
-   object as the ONE fenced JSON block in `<scratch>/round.md`
-   (preserving the raw governing `verdict.json` intact in `exit`, the retained
-   adjudication, the verified `passes`, `findingAttributions` with
-   `provenance_status: "verified"` and original verified fingerprints, and
-   `legacy_origin_proofs`), append the `round-table`, and publish through
-   `assets/post-evidence.sh`. When mandatory public sanitization requires
-   redacting sensitive narrative text before publication, pass
-   `--redact-narrative` to emit the deterministic redacted projection
+   - **Default verifier.** Resolves `origin`'s advertised default branch OID in
+     `--tool-repo` (defaulting to `--conductor-root`, else `--repo-root`),
+     fetches with `--no-tags --no-write-fetch-head --refmap=`, extracts regular
+     blobs under `review/assets` and `dev-flow-support/assets` from that exact
+     commit into a private temporary directory, computes the closure SHA-256
+     digest, and spawns `assets/recover-retained-round.mjs` strictly from that
+     extracted directory. No recovery logic runs from a working tree, and
+     `assets/recover-retained-round.mjs` structurally refuses to load or run
+     inside any Git working tree or repository.
+   - **Operator override.** `--verifier-ref` accepts an exact 40-char commit SHA
+     or a release tag advertised by `origin` only when proven to be an ancestor
+     of the advertised default-branch commit. A pin older than the first release
+     containing `assets/recover-retained-round.mjs` is refused with no fallback.
+     Any lane-branch commit, branch ref, non-ancestor pin, or location-selected
+     verifier flag (`--exit-engine`, `--verifier-dir`, `--verifier-path`,
+     `--tool-dir`, `--closure`) is refused before any import or execution.
+   - **Round-scoped re-derivation.** Recovery works even after the lane has
+     advanced to later rounds, another stage, or a later head (and when
+     `verdict.json` belongs to another stage or is indeterminate for a later
+     round of the same stage, after a merge-mode catch-up, after a later
+     incomplete or capped round, or when `.devflow.toml` is absent at the
+     reviewed tree and merge base), requiring a usable
+     `verification.<stage>.json`. It validates retained passes and adjudications
+     for rounds `1..N`, compares earlier round adjudications regardless of the
+     verification file's flag, establishes the historical base from retained
+     `heads.json` without guessing today's default branch, and re-verifies every
+     finding of the round under the extracted exit engine. Any ambiguous record
+     or finding that still cannot be verified (including an unprovable
+     `repeat-of` naming an earlier finding with a code-changing disposition such
+     as `fix`) refuses cleanly naming the round or finding and the reason, with
+     no verifier output echoed in error messages.
+2. **Prepare the fence-alone recovery comment.** Place stdout's `projection`
+   object as the ONE fenced JSON block in `<scratch>/round.md` — carrying the
+   verified or corrected `passes`, the retained `adjudication`,
+   `findingAttributions`, and the minimal `recovery` record (`verifier_commit`,
+   `verifier_closure_sha256`, and `recovered_findings`), with **no `exit`
+   field**, **no extra prose**, and **no `round-table` rendered from the live
+   record**. When mandatory public sanitization requires redacting sensitive
+   narrative text before publication, pass `--redact-narrative` to emit the
+   deterministic redacted projection
    (`narrative_redaction: "narrative-placeholders"`), which replaces only
    narrative text (`findings[].evidence`, `attack_scenarios[].description`, and
    adjudication `reason`, `evidence`, and non-null `override.reason`) with
-   `[REDACTED]` while keeping every machine binding, ID, verdict, proof, and
-   unredacted field exact and leaving retained files untouched. Before any
-   reservation or POST, `assets/post-evidence.sh` independently recomputes the
-   mechanical Git proof and requires exact canonical agreement with
-   `legacy_origin_proofs`, `findingAttributions`, `passes`, `adjudication`, and
-   the raw governing `verdict.json` (matching either the raw retained projection
-   or the exact deterministic narrative-redacted projection when
-   `narrative_redaction: "narrative-placeholders"` is declared), then runs
-   Gitleaks on the complete comment body; caller-supplied proofs, forged
-   attributions, altered exit decisions, arbitrary edits, and unproven findings
-   are refused with zero side effects.
+   `[REDACTED]` while keeping every machine binding, ID, recovery record, and
+   unredacted field exact and leaving retained files untouched.
+3. **Publish from the default-branch checkout** through
+   `assets/post-evidence.sh` (passing the same `--tool-repo` and, when pinned,
+   `--verifier-ref`). Before any reservation or POST, `assets/post-evidence.sh`
+   requires the recovery body to be the JSON fence alone, independently extracts
+   the trusted closure (honoring only an explicit CLI `--verifier-ref` on a new
+   publication, and re-deriving at the recorded `verifier_commit` under the same
+   ancestor-of-default check on a reserved replay), re-derives the recovery,
+   requires exact canonical agreement with `recovery`, `findingAttributions`,
+   `passes`, `adjudication`, and the absence of `exit`, then runs Gitleaks on
+   the complete comment body; `legacy_origin_proofs`, extra prose/tables,
+   tampered records, historical exit decisions, and unproven findings are
+   refused with zero side effects.
 4. **Abandoning a run that cannot be published.** When a retained round cannot
    be published (broader retained-round recovery is tracked in `#2549`) and the
    maintainer rules that the run is to end instead of being published, record
