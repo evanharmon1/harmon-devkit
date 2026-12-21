@@ -6,7 +6,7 @@ description: >-
   copy-pasteable /rename command for the user. Use when a working session is
   starting and needs orientation before beginning work. Invoke as /kickoff
   [topic or issue #].
-allowed-tools: Read, Glob, Grep, Bash(git status:*), Bash(git branch --show-current), Bash(task --list-all:*), Bash(task status:*), Bash(gh pr list:*), Bash(gh issue list:*), Bash(gh label list:*)
+allowed-tools: Read, Glob, Grep, Bash(git status:*), Bash(git branch --show-current), Bash(task --list-all:*), Bash(task status:*), Bash(gh pr list:*), Bash(gh issue list:*), Bash(gh label list:*), Bash(./ai/skills/universal/kickoff/assets/session-preflight.sh:*), Bash(./.agents/skills/kickoff/assets/session-preflight.sh:*), Bash(./.claude/skills/kickoff/assets/session-preflight.sh:*)
 ---
 
 # Kickoff Session
@@ -19,6 +19,28 @@ Orient at the start of a working session and give it a descriptive name so it
 is easy to identify later in the session picker and the Claude mobile app.
 
 ## 1. Get oriented
+
+**Run the shared session preflight first** — before asking the user any
+question, run `assets/session-preflight.sh` (from `./.agents/skills/kickoff/assets/session-preflight.sh`,
+`./.claude/skills/kickoff/assets/session-preflight.sh`, or
+`./ai/skills/universal/kickoff/assets/session-preflight.sh`), passing
+`--harness <name>` for any harness the session expects to use. It is read-only
+and checks devcontainer image staleness, GitHub token scopes, slate locks,
+open pull requests behind their base, leftover watcher processes, and named
+harness logins, each bounded by its own timeout. Report every `[blocker]`,
+`[warning]`, and `[could not check]` line up front:
+
+- **`blocker`** — another live session holds the slate lock, or a named harness
+  is not logged in or installed (exits 1; surface prominently so no dispatch
+  starts while it stands).
+- **`warning`** — stale devcontainer image, missing optional token scopes,
+  open pull requests behind base, leftover watcher process, or a slate lock
+  left by a dead session with its recovery command (exits 0; never blocks).
+- **`could not check`** — a check could not run or timed out (neither clean nor
+  a blocker; exits 0).
+
+Do not fix what the preflight finds here — report it so the operator can act
+deliberately, then continue the orientation below.
 
 Prefer the repo's own status plumbing when it exists; fall back to raw
 commands otherwise:
