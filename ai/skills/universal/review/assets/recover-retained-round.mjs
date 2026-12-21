@@ -6,7 +6,7 @@
 // immutable Git history and retained receipts without mutating run files.
 
 import { createHash } from 'node:crypto'
-import { spawnSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import {
   chmodSync,
   existsSync,
@@ -56,6 +56,8 @@ const SELF_CLOSURE_DIR = realpathSync(join(dirname(SELF_FILE), '../..'))
     env: { ...process.env, LC_ALL: 'C', LANG: 'C', LANGUAGE: 'C' },
     encoding: 'utf8',
     maxBuffer: MAX_GIT_BUFFER,
+    // Matches GIT_NETWORK_TIMEOUT_MS; runs before prove-retained-origin.mjs is imported.
+    timeout: 30_000,
   })
   if (!probe.error && probe.status === 0) {
     fail('recover-retained-round must run only from an extracted temporary closure, never from a Git working tree or repository')
@@ -88,6 +90,10 @@ const {
   listClosureEntriesFromCommit,
   selectGoverningVerification,
 } = await import(pathToFileURL(join(SELF_CLOSURE_DIR, 'review/assets/prove-retained-origin.mjs')).href)
+
+// Bound the extracted exit engine (memoized local Git plumbing plus potential
+// lazy fetches of untouched/rename blobs in partial clones).
+export const EXIT_ENGINE_TIMEOUT_MS = 4 * GIT_NETWORK_TIMEOUT_MS
 
 function parseNameStatusZ(output) {
   const fields = output.split('\0').filter((f) => f !== '')
@@ -389,7 +395,9 @@ async function runRecoveryWithClosure({
   let lane = { repoRoot: normalizedRepoRoot, head: null }
   if (existsSync(join(runDir, 'branch.json'))) {
     try {
-      lane = branchHead(runDir, normalizedConductorRoot)
+      lane = branchHead(runDir, normalizedConductorRoot, (file, args, options) => (
+        execFileSync(file, args, file === 'git' ? { ...options, timeout: GIT_NETWORK_TIMEOUT_MS } : options)
+      ))
     } catch {
       fail(`lane binding for retained run could not be established for ${stage} round ${round}`)
     }
@@ -702,8 +710,12 @@ async function runRecoveryWithClosure({
       env: childEnv(),
       encoding: 'utf8',
       maxBuffer: MAX_GIT_BUFFER,
+      timeout: EXIT_ENGINE_TIMEOUT_MS,
     })
     // Invariant 11: never echo child verifier stdout or stderr into errors.
+    if (res.error?.code === 'ETIMEDOUT') {
+      fail(`trusted verifier timed out for ${stage} round ${round} after ${EXIT_ENGINE_TIMEOUT_MS}ms`)
+    }
     if (res.error || res.status !== 0) {
       fail(`trusted verifier failed for ${stage} round ${round} (exit ${res.status ?? 'unknown'})`)
     }
