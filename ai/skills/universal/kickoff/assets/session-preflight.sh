@@ -21,7 +21,6 @@ Usage: session-preflight.sh [OPTIONS]
 Shared read-only session preflight for /kickoff and /orchestrate.
 
 Options:
-  --repo [HOST/]OWNER/REPO  Target GitHub repository (defaults to gh repo resolution)
   --repo-root DIR           Repository root (defaults to git toplevel, else PWD)
   --slate ID                Slate ID to inspect for locks (default: list held locks as info)
   --session ID              Current session ID (compared against slate lock holder)
@@ -50,7 +49,6 @@ if [ -n "${SUPPORT_DIR}" ] && [ -f "${SUPPORT_DIR}/run-record.mjs" ]; then
     RUN_RECORD_MJS="${SUPPORT_DIR}/run-record.mjs"
 fi
 
-TARGET_REPO=""
 REPO_ROOT=""
 SLATE_ID=""
 SESSION_ID=""
@@ -70,14 +68,6 @@ add_harness_arg() {
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
-    --repo)
-        [ "$#" -ge 2 ] || {
-            echo "session-preflight: --repo requires a value" >&2
-            exit 2
-        }
-        TARGET_REPO="$2"
-        shift 2
-        ;;
     --repo-root)
         [ "$#" -ge 2 ] || {
             echo "session-preflight: --repo-root requires a value" >&2
@@ -494,21 +484,16 @@ check_slate_locks() {
         local locks_dir="${common_dir}/dev-flow-v2/locks"
         if [ -d "${locks_dir}" ]; then
             local f
-            for f in "${locks_dir}"/*.json; do
+            for f in "${locks_dir}"/*.json "${locks_dir}"/.*.json; do
                 [ -f "${f}" ] || continue
                 slates+=("$(basename "${f}" .json)")
             done
         fi
     fi
 
-    if [ "${#slates[@]}" -eq 0 ]; then
-        emit_ok "slate-lock" "no active slate locks"
-        emit_info "slate-lock" "contention over issues or a milestone is decided when the lock is acquired, not by this preflight"
-        return 0
-    fi
-
-    local slate out rc parsed lock_session acquired_at
-    for slate in "${slates[@]}"; do
+    local slate out rc parsed lock_session acquired_at seen=0
+    for slate in ${slates[@]+"${slates[@]}"}; do
+        seen=1
         out=""
         rc=0
         out="$(
@@ -550,7 +535,9 @@ check_slate_locks() {
         lock_session="${parsed%%$'\t'*}"
         acquired_at="${parsed#*$'\t'}"
 
-        if [ -n "${SESSION_ID}" ] && [ "${lock_session}" = "${SESSION_ID}" ]; then
+        if [ -n "${SLATE_ID}" ] && [ -z "${SESSION_ID}" ]; then
+            emit_unknown "slate-lock" "slate ${slate} is locked by session ${lock_session} (acquired ${acquired_at}); pass --session to compare ownership"
+        elif [ -n "${SESSION_ID}" ] && [ "${lock_session}" = "${SESSION_ID}" ]; then
             emit_unknown "slate-lock" "slate ${slate} is held under this session name (${lock_session}, acquired ${acquired_at}); ownership not verified (the owner token is required)"
         elif [ -n "${SLATE_ID}" ]; then
             emit_blocker "slate-lock" "slate ${slate} is locked by session ${lock_session} (acquired ${acquired_at}) — see orchestrate/SKILL.md (Durable orchestrator state) for recovery"
@@ -559,6 +546,9 @@ check_slate_locks() {
         fi
     done
 
+    if [ "${seen}" -eq 0 ]; then
+        emit_ok "slate-lock" "no active slate locks"
+    fi
     emit_info "slate-lock" "contention over issues or a milestone is decided when the lock is acquired, not by this preflight"
     return 0
 }
@@ -574,39 +564,13 @@ check_prs_behind_base() {
         emit_unknown "prs-behind-base" "gh CLI not installed"
         return 0
     fi
-    if ! command -v node >/dev/null 2>&1; then
-        emit_unknown "prs-behind-base" "node is required to parse pull request compare responses"
-        return 0
-    fi
 
-    local list_args=(pr list --state open --limit 100 --json "number,title,headRefName,baseRefName,headRefOid")
-    local api_repo_prefix="repos/{owner}/{repo}"
-    local api_host_args=()
-    if [ -n "${TARGET_REPO}" ]; then
-        list_args+=(--repo "${TARGET_REPO}")
-        case "${TARGET_REPO}" in
-        */*/*/* | /* | */ | *//*)
-            emit_unknown "prs-behind-base" "invalid --repo value: ${TARGET_REPO}"
-            return 0
-            ;;
-        */*/*)
-            api_host_args=(--hostname "${TARGET_REPO%%/*}")
-            api_repo_prefix="repos/${TARGET_REPO#*/}"
-            ;;
-        */*)
-            api_repo_prefix="repos/${TARGET_REPO}"
-            ;;
-        *)
-            emit_unknown "prs-behind-base" "invalid --repo value: ${TARGET_REPO}"
-            return 0
-            ;;
-        esac
-    fi
-
-    local out="" rc=0
-    out="$(
+    local list_jq='("TOTAL\t" + (length | tostring)), (.[] | ["PR", ((.number // "") | tostring | if . == "" then "-" else . end), ((.baseRefName // "") | gsub("[\t\r\n]+"; " ") | if . == "" then "-" else . end), ((.baseRefName // "") | @uri | gsub("%2F"; "/") | if . == "" then "-" else . end), ((.headRefName // "") | gsub("[\t\r\n]+"; " ") | if . == "" then "-" else . end), ((.headRefOid // "") | gsub("[\t\r\n]+"; " ") | if . == "" then "-" else . end), ((.title // "") | gsub("[\t\r\n]+"; " "))] | join("\t"))'
+    local parsed="" rc=0
+    parsed="$(
         cd -- "${REPO_ROOT}" &&
-            run_bounded "${CHECK_TIMEOUT}" gh "${list_args[@]}" 2>&1
+            run_bounded "${CHECK_TIMEOUT}" gh pr list --state open --limit 100 \
+                --json number,title,headRefName,baseRefName,headRefOid --jq "${list_jq}" 2>/dev/null
     )" || rc=$?
     case "${rc}" in
     124 | 137)
@@ -620,34 +584,18 @@ check_prs_behind_base() {
         ;;
     esac
 
-    local parsed=""
-    parsed="$(node -e '
-        try {
-            const prs = JSON.parse(process.argv[1]);
-            if (!Array.isArray(prs)) process.exit(1);
-            console.log("TOTAL\t" + prs.length);
-            for (const pr of prs) {
-                const num = pr && Number.isInteger(pr.number) ? String(pr.number) : "";
-                const base = typeof (pr && pr.baseRefName) === "string" ? pr.baseRefName : "";
-                const headRef = typeof (pr && pr.headRefName) === "string" ? pr.headRefName : "";
-                const headOid = typeof (pr && pr.headRefOid) === "string" ? pr.headRefOid : "";
-                const title = String((pr && pr.title) || "").replace(/[\t\r\n]+/g, " ");
-                const encBase = base ? encodeURIComponent(base).replace(/%2F/g, "/") : "";
-                console.log(["PR", num, base, encBase, headRef, headOid, title].join("\t"));
-            }
-        } catch {
-            process.exit(1);
-        }
-    ' "${out}" 2>/dev/null)" || {
-        emit_unknown "prs-behind-base" "could not parse gh pr list output"
-        return 0
-    }
-
-    local total=0 truncated=0 behind_count=0 failed_count=0
-    local kind num base enc_base head_ref head_oid title comp_out comp_rc behind_by
+    local saw_total=0 total=0 truncated=0 behind_count=0 failed_count=0 timed_out=0 remaining=0
+    local kind num base enc_base head_ref head_oid title comp_rc behind_by
     while IFS=$'\t' read -r kind num base enc_base head_ref head_oid title; do
         case "${kind}" in
         TOTAL)
+            case "${num}" in
+            '' | *[!0-9]*)
+                emit_unknown "prs-behind-base" "could not parse gh pr list output"
+                return 0
+                ;;
+            esac
+            saw_total=1
             total="${num}"
             if [ "${total}" -ge 100 ]; then
                 truncated=1
@@ -655,20 +603,26 @@ check_prs_behind_base() {
             fi
             ;;
         PR)
-            if [ -z "${num}" ] || [ -z "${enc_base}" ] || ! grep -Eq '^[0-9a-fA-F]{40,64}$' <<<"${head_oid}"; then
+            if [ "${timed_out}" -eq 1 ]; then
+                failed_count=$((failed_count + 1))
+                remaining=$((remaining + 1))
+                continue
+            fi
+            if [ "${num}" = "-" ] || [ "${enc_base}" = "-" ] || ! grep -Eq '^[0-9a-fA-F]{40,64}$' <<<"${head_oid}"; then
                 failed_count=$((failed_count + 1))
                 emit_unknown "prs-behind-base" "#${num:-?} (${head_ref:-?}): missing baseRefName or valid headRefOid"
                 continue
             fi
-            comp_out=""
+            behind_by=""
             comp_rc=0
-            comp_out="$(
+            behind_by="$(
                 cd -- "${REPO_ROOT}" &&
-                    run_bounded "${CHECK_TIMEOUT}" gh api "${api_host_args[@]}" "${api_repo_prefix}/compare/${enc_base}...${head_oid}" 2>&1
+                    run_bounded "${CHECK_TIMEOUT}" gh api "repos/{owner}/{repo}/compare/${enc_base}...${head_oid}" --jq '.behind_by' 2>/dev/null
             )" || comp_rc=$?
             case "${comp_rc}" in
             124 | 137)
                 failed_count=$((failed_count + 1))
+                timed_out=1
                 emit_unknown "prs-behind-base" "#${num} (${head_ref}): compare timed out after ${CHECK_TIMEOUT}s"
                 continue
                 ;;
@@ -680,22 +634,13 @@ check_prs_behind_base() {
                 ;;
             esac
 
-            behind_by=""
-            behind_by="$(node -e '
-                try {
-                    const c = JSON.parse(process.argv[1]);
-                    if (typeof c.behind_by !== "number" || !Number.isInteger(c.behind_by) || c.behind_by < 0) process.exit(1);
-                    const baseSha = c && c.base_commit && c.base_commit.sha;
-                    if (typeof baseSha !== "string" || !/^[0-9a-fA-F]{40,64}$/.test(baseSha)) process.exit(1);
-                    console.log(String(c.behind_by));
-                } catch {
-                    process.exit(1);
-                }
-            ' "${comp_out}" 2>/dev/null)" || {
+            case "${behind_by}" in
+            '' | *[!0-9]*)
                 failed_count=$((failed_count + 1))
-                emit_unknown "prs-behind-base" "#${num} (${head_ref}): compare payload missing valid behind_by or base_commit.sha"
+                emit_unknown "prs-behind-base" "#${num} (${head_ref}): compare returned non-integer behind_by"
                 continue
-            }
+                ;;
+            esac
 
             if [ "${behind_by}" -gt 0 ]; then
                 behind_count=$((behind_count + 1))
@@ -705,6 +650,13 @@ check_prs_behind_base() {
         esac
     done <<<"${parsed}"
 
+    if [ "${saw_total}" -eq 0 ]; then
+        emit_unknown "prs-behind-base" "could not parse gh pr list output"
+        return 0
+    fi
+    if [ "${remaining}" -gt 0 ]; then
+        emit_unknown "prs-behind-base" "stopped after compare timeout; ${remaining} remaining pull request(s) not checked"
+    fi
     if [ "${truncated}" -eq 0 ] && [ "${failed_count}" -eq 0 ] && [ "${behind_count}" -eq 0 ]; then
         emit_ok "prs-behind-base" "no open pull requests behind base (${total} open compared)"
     fi
@@ -719,6 +671,12 @@ check_leftover_watcher() {
         emit_unknown "leftover-watcher" "could not resolve git common directory"
         return 0
     fi
+    case "${common_dir}" in
+    *[[:space:]]*)
+        emit_unknown "leftover-watcher" "git common directory contains whitespace; cannot parse watcher paths reliably"
+        return 0
+        ;;
+    esac
     if ! command -v ps >/dev/null 2>&1; then
         emit_unknown "leftover-watcher" "ps is not installed"
         return 0
@@ -873,14 +831,14 @@ check_single_harness() {
 }
 
 check_harness_logins() {
-    if [ "${#HARNESSES[@]}" -eq 0 ]; then
-        emit_ok "harness-login" "no named harnesses requested"
-        return 0
-    fi
-    local h
-    for h in "${HARNESSES[@]}"; do
+    local h seen=0
+    for h in ${HARNESSES[@]+"${HARNESSES[@]}"}; do
+        seen=1
         check_single_harness "${h}"
     done
+    if [ "${seen}" -eq 0 ]; then
+        emit_ok "harness-login" "no named harnesses requested"
+    fi
     return 0
 }
 

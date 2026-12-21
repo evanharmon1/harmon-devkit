@@ -6,7 +6,20 @@
 # mutation of the live repository, no wall-clock assertions).
 set -euo pipefail
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_PREFIX
-unset GH_TOKEN GITHUB_TOKEN GH_HOST GH_REPO GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN FOREMAN_DEVCONTAINER
+export GIT_CONFIG_GLOBAL=/dev/null
+export GIT_CONFIG_SYSTEM=/dev/null
+export GIT_CONFIG_NOSYSTEM=1
+git_config_count="${GIT_CONFIG_COUNT:-0}"
+case "${git_config_count}" in
+'' | *[!0-9]*) git_config_count=0 ;;
+esac
+_gi=0
+while [ "${_gi}" -lt "${git_config_count}" ]; do
+    unset "GIT_CONFIG_KEY_${_gi}" "GIT_CONFIG_VALUE_${_gi}"
+    _gi=$((_gi + 1))
+done
+unset GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS
+unset GH_TOKEN GITHUB_TOKEN GH_HOST GH_REPO GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN FOREMAN_DEVCONTAINER GH_EXTRA_SCOPES GH_REQUIRED_SCOPES
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel)"
@@ -96,9 +109,26 @@ echo "==> image staleness: no drift detected"
 EOF
     chmod +x "${repo}/.devcontainer/scripts/check-image-staleness.sh"
 
-    # Default clean stub binaries
+    # Default clean stub binaries (honors --jq via jq -r)
     cat >"${bin}/gh" <<EOF
 #!/usr/bin/env bash
+jq_expr=""
+prev=""
+for arg in "\$@"; do
+    if [ "\${prev}" = "--jq" ]; then
+        jq_expr="\${arg}"
+        prev=""
+    elif [ "\${arg}" = "--jq" ]; then
+        prev="--jq"
+    fi
+done
+emit_json() {
+    if [ -n "\${jq_expr}" ]; then
+        printf '%s\n' "\$1" | jq -r "\${jq_expr}"
+    else
+        printf '%s\n' "\$1"
+    fi
+}
 case "\$1 \$2" in
 "auth status")
     cat <<'OUT'
@@ -110,11 +140,11 @@ OUT
     exit 0
     ;;
 "pr list")
-    echo '[{"number":10,"title":"Clean PR","headRefName":"feat/clean","baseRefName":"main","headRefOid":"${SHA_HEAD}"}]'
+    emit_json '[{"number":10,"title":"Clean PR","headRefName":"feat/clean","baseRefName":"main","headRefOid":"${SHA_HEAD}"}]'
     exit 0
     ;;
 "api repos/"*)
-    echo '{"behind_by":0,"base_commit":{"sha":"${SHA_BASE}"}}'
+    emit_json '{"behind_by":0,"base_commit":{"sha":"${SHA_BASE}"}}'
     exit 0
     ;;
 esac
@@ -234,7 +264,16 @@ OUT
     exit 0
     ;;
 "pr list")
-    echo '[]'
+    jq_expr=""
+    prev=""
+    for arg in "$@"; do
+        if [ "${prev}" = "--jq" ]; then jq_expr="${arg}"; prev=""; elif [ "${arg}" = "--jq" ]; then prev="--jq"; fi
+    done
+    if [ -n "${jq_expr}" ]; then
+        printf '[]\n' | jq -r "${jq_expr}"
+    else
+        printf '[]\n'
+    fi
     exit 0
     ;;
 esac
@@ -303,11 +342,34 @@ assert_contains "${out}" "[could not check] slate-lock: slate test-slate is held
 assert_contains "${out}" "ownership not verified (the owner token is required)" "same-session lock states owner token is required"
 assert_not_contains "${out}" "[ok] slate-lock:" "same-session lock is never ok"
 
-# ── 5. Open PRs behind base via compare endpoint (+ truncation + failed compare)
-echo "==> open PRs behind base (compare endpoint, failed compare, truncation, host-qualified --repo)"
+# 4d. --slate WITHOUT --session -> could not check (needs session to compare), exit 0
+rc=0
+out="$(run_preflight "${fix}/bin" "${PREFLIGHT}" --repo-root "${fix}/repo" --slate test-slate --timeout 3 2>&1)" || rc=$?
+assert_eq "${rc}" "0" "--slate without --session does not block (exits 0)"
+assert_contains "${out}" "[could not check] slate-lock: slate test-slate is locked by session other-sess" "--slate without --session reported as could not check"
+assert_not_contains "${out}" "[blocker] slate-lock:" "--slate without --session is never a blocker"
+assert_not_contains "${out}" "[ok] slate-lock:" "--slate without --session is never ok"
+
+# 4e. Dot-prefixed slate lock file is listed when no --slate is passed
+(
+    cd -- "${fix}/repo" &&
+        node "${RUN_RECORD_MJS}" lock acquire --slate .dot-slate --session dot-sess --issues 2513 >/dev/null
+)
+rc=0
+out="$(run_preflight "${fix}/bin" "${PREFLIGHT}" --repo-root "${fix}/repo" --session my-sess --timeout 3 2>&1)" || rc=$?
+assert_eq "${rc}" "0" "dot-prefixed lock listing exits 0"
+assert_contains "${out}" "[info] slate-lock: slate .dot-slate is locked by session dot-sess" "dot-prefixed lock file is listed as info"
+
+# ── 5. Open PRs behind base via gh --jq (+ >200 KiB compare + timeout stop + truncation)
+echo "==> open PRs behind base (gh --jq, >200 KiB compare, failed compare, timeout stop, truncation)"
 fix="$(make_fixture behind-prs)"
 cat >"${fix}/bin/gh" <<EOF
 #!/usr/bin/env bash
+jq_expr=""
+prev=""
+for arg in "\$@"; do
+    if [ "\${prev}" = "--jq" ]; then jq_expr="\${arg}"; prev=""; elif [ "\${arg}" = "--jq" ]; then prev="--jq"; fi
+done
 case "\$1 \$2" in
 "auth status")
     cat <<'OUT'
@@ -317,16 +379,17 @@ OUT
     exit 0
     ;;
 "pr list")
-    # PR #42 has mergeStateStatus CLEAN (stale cache), but compare says behind_by=3
-    echo '[{"number":42,"title":"Behind despite cached CLEAN","headRefName":"feat/old","baseRefName":"release#1/main","headRefOid":"${SHA_HEAD}","mergeStateStatus":"CLEAN"},{"number":43,"title":"Up to date","headRefName":"feat/new","baseRefName":"main","headRefOid":"${SHA_BASE}","mergeStateStatus":"CLEAN"}]'
+    # PR #42 has mergeStateStatus CLEAN (stale cache), but compare says behind_by=3 (>200 KiB payload)
+    printf '%s\n' '[{"number":42,"title":"Behind despite cached CLEAN","headRefName":"feat/old","baseRefName":"release#1/main","headRefOid":"${SHA_HEAD}","mergeStateStatus":"CLEAN"},{"number":43,"title":"Up to date","headRefName":"feat/new","baseRefName":"main","headRefOid":"${SHA_BASE}","mergeStateStatus":"CLEAN"}]' | jq -r "\${jq_expr}"
     exit 0
     ;;
 "api repos/{owner}/{repo}/compare/release%231/main...${SHA_HEAD}")
-    echo '{"behind_by":3,"base_commit":{"sha":"${SHA_BASE}"}}'
+    # Generate a >200 KiB compare JSON response and let jq -r honour --jq .behind_by
+    node -e 'console.log(JSON.stringify({behind_by: 3, base_commit: {sha: "${SHA_BASE}"}, pad: "x".repeat(220000)}))' | jq -r "\${jq_expr}"
     exit 0
     ;;
 "api repos/{owner}/{repo}/compare/main...${SHA_BASE}")
-    echo '{"behind_by":0,"base_commit":{"sha":"${SHA_BASE}"}}'
+    printf '%s\n' '{"behind_by":0,"base_commit":{"sha":"${SHA_BASE}"}}' | jq -r "\${jq_expr}"
     exit 0
     ;;
 esac
@@ -337,19 +400,24 @@ chmod +x "${fix}/bin/gh"
 rc=0
 out="$(run_preflight "${fix}/bin" "${PREFLIGHT}" --repo-root "${fix}/repo" --timeout 3 2>&1)" || rc=$?
 assert_eq "${rc}" "0" "behind-base PR does not block (exits 0)"
-assert_contains "${out}" "[warning] prs-behind-base: #42 (feat/old behind release#1/main by 3): Behind despite cached CLEAN" "compare detects behind PR even when mergeStateStatus says CLEAN (and encodes # in base ref)"
+assert_contains "${out}" "[warning] prs-behind-base: #42 (feat/old behind release#1/main by 3): Behind despite cached CLEAN" "compare >200 KiB detects behind PR even when mergeStateStatus says CLEAN (and encodes # in base ref)"
 assert_not_contains "${out}" "#43" "up-to-date PR not flagged"
 
 # Failed compare for one PR -> could not check, and NO all-clear
 cat >"${fix}/bin/gh" <<EOF
 #!/usr/bin/env bash
+jq_expr=""
+prev=""
+for arg in "\$@"; do
+    if [ "\${prev}" = "--jq" ]; then jq_expr="\${arg}"; prev=""; elif [ "\${arg}" = "--jq" ]; then prev="--jq"; fi
+done
 case "\$1 \$2" in
 "auth status")
     echo "  - Token scopes: 'project', 'repo', 'workflow'"
     exit 0
     ;;
 "pr list")
-    echo '[{"number":44,"title":"Compare fails","headRefName":"feat/err","baseRefName":"main","headRefOid":"${SHA_HEAD}"}]'
+    printf '%s\n' '[{"number":44,"title":"Compare fails","headRefName":"feat/err","baseRefName":"main","headRefOid":"${SHA_HEAD}"}]' | jq -r "\${jq_expr}"
     exit 0
     ;;
 "api "*)
@@ -366,20 +434,62 @@ assert_eq "${rc}" "0" "failed compare does not block (exits 0)"
 assert_contains "${out}" "[could not check] prs-behind-base: #44 (feat/err): compare failed" "failed compare reported as could not check"
 assert_not_contains "${out}" "[ok] prs-behind-base:" "failed compare suppresses all-clear"
 
-# Truncated list (100 PRs) -> could not check: list truncated, NO all-clear
+# Compare loop stops after the first timed-out compare and reports the rest as could not check
+api_calls_log="${fix}/api-calls.log"
+: >"${api_calls_log}"
 cat >"${fix}/bin/gh" <<EOF
 #!/usr/bin/env bash
+jq_expr=""
+prev=""
+for arg in "\$@"; do
+    if [ "\${prev}" = "--jq" ]; then jq_expr="\${arg}"; prev=""; elif [ "\${arg}" = "--jq" ]; then prev="--jq"; fi
+done
 case "\$1 \$2" in
 "auth status")
     echo "  - Token scopes: 'project', 'repo', 'workflow'"
     exit 0
     ;;
 "pr list")
-    node -e 'console.log(JSON.stringify(Array.from({length:100}, (_, i) => ({number:i+1,title:"PR "+i,headRefName:"b"+i,baseRefName:"main",headRefOid:"${SHA_HEAD}"}))))'
+    printf '%s\n' '[{"number":51,"title":"Stalls","headRefName":"feat/hang","baseRefName":"main","headRefOid":"${SHA_HEAD}"},{"number":52,"title":"Skipped second","headRefName":"feat/two","baseRefName":"main","headRefOid":"${SHA_BASE}"},{"number":53,"title":"Skipped third","headRefName":"feat/three","baseRefName":"main","headRefOid":"${SHA_BASE}"}]' | jq -r "\${jq_expr}"
     exit 0
     ;;
 "api "*)
-    echo '{"behind_by":0,"base_commit":{"sha":"${SHA_BASE}"}}'
+    printf '%s\n' "\$2" >>"${api_calls_log}"
+    sleep 30
+    exit 0
+    ;;
+esac
+exit 1
+EOF
+chmod +x "${fix}/bin/gh"
+rc=0
+out="$(run_preflight "${fix}/bin" "${PREFLIGHT}" --repo-root "${fix}/repo" --timeout 1 2>&1)" || rc=$?
+api_call_count="$(wc -l <"${api_calls_log}" | tr -d ' ')"
+assert_eq "${rc}" "0" "timed-out compare does not block (exits 0)"
+assert_eq "${api_call_count}" "1" "compare loop stops after first timed-out compare"
+assert_contains "${out}" "[could not check] prs-behind-base: #51 (feat/hang): compare timed out after 1s" "first timed-out PR reported as could not check"
+assert_contains "${out}" "[could not check] prs-behind-base: stopped after compare timeout; 2 remaining pull request(s) not checked" "remaining PRs reported as could not check after timeout"
+assert_not_contains "${out}" "[ok] prs-behind-base:" "timed-out compare suppresses all-clear"
+
+# Truncated list (100 PRs) -> could not check: list truncated, NO all-clear
+cat >"${fix}/bin/gh" <<EOF
+#!/usr/bin/env bash
+jq_expr=""
+prev=""
+for arg in "\$@"; do
+    if [ "\${prev}" = "--jq" ]; then jq_expr="\${arg}"; prev=""; elif [ "\${arg}" = "--jq" ]; then prev="--jq"; fi
+done
+case "\$1 \$2" in
+"auth status")
+    echo "  - Token scopes: 'project', 'repo', 'workflow'"
+    exit 0
+    ;;
+"pr list")
+    node -e 'console.log(JSON.stringify(Array.from({length:100}, (_, i) => ({number:i+1,title:"PR "+i,headRefName:"b"+i,baseRefName:"main",headRefOid:"${SHA_HEAD}"}))))' | jq -r "\${jq_expr}"
+    exit 0
+    ;;
+"api "*)
+    printf '%s\n' '{"behind_by":0,"base_commit":{"sha":"${SHA_BASE}"}}' | jq -r "\${jq_expr}"
     exit 0
     ;;
 esac
@@ -391,34 +501,6 @@ out="$(run_preflight "${fix}/bin" "${PREFLIGHT}" --repo-root "${fix}/repo" --tim
 assert_eq "${rc}" "0" "truncated PR list does not block"
 assert_contains "${out}" "[could not check] prs-behind-base: list truncated at limit (100)" "100-item list reported as truncated could not check"
 assert_not_contains "${out}" "[ok] prs-behind-base:" "truncated list prints no all-clear"
-
-# Host-qualified --repo preserves host for both pr list and api --hostname
-cat >"${fix}/bin/gh" <<EOF
-#!/usr/bin/env bash
-case "\$1 \$2" in
-"auth status")
-    echo "  - Token scopes: 'project', 'repo', 'workflow'"
-    exit 0
-    ;;
-"pr list")
-    grep -F "ghe.example.com/acme/app" <<<"\$*" >/dev/null || { echo "missing host-qualified repo: \$*" >&2; exit 1; }
-    echo '[{"number":7,"title":"Enterprise PR","headRefName":"feat/ent","baseRefName":"main","headRefOid":"${SHA_HEAD}"}]'
-    exit 0
-    ;;
-"api --hostname")
-    [ "\$3" = "ghe.example.com" ] && [ "\$4" = "repos/acme/app/compare/main...${SHA_HEAD}" ] || { echo "wrong api args: \$*" >&2; exit 1; }
-    echo '{"behind_by":0,"base_commit":{"sha":"${SHA_BASE}"}}'
-    exit 0
-    ;;
-esac
-echo "unexpected gh args: \$*" >&2
-exit 1
-EOF
-chmod +x "${fix}/bin/gh"
-rc=0
-out="$(run_preflight "${fix}/bin" "${PREFLIGHT}" --repo-root "${fix}/repo" --repo ghe.example.com/acme/app --timeout 3 2>&1)" || rc=$?
-assert_eq "${rc}" "0" "host-qualified --repo exits 0"
-assert_contains "${out}" "[ok] prs-behind-base: no open pull requests behind base (1 open compared)" "host-qualified --repo preserves host for pr list and compare"
 
 # ── 6. Leftover watcher process (decidable: unlocked slate in this repo only)
 echo "==> leftover watcher process (unlocked reported, locked & foreign ignored, no cmdline printed)"
@@ -444,6 +526,16 @@ assert_contains "${out}" "[warning] leftover-watcher: pid 7003 watching unlocked
 assert_not_contains "${out}" "7001" "watcher for locked slate is not reported"
 assert_not_contains "${out}" "7002" "watcher for another repository is not reported"
 assert_not_contains "${out}" "HIDDEN" "watcher warning never prints command line"
+
+# Whitespace in repository common Git directory -> could not check (never falsely ok)
+ws_dir="${TEST_TMP}/repo with space"
+mkdir -p "${ws_dir}"
+git -C "${ws_dir}" init -q -b main
+rc=0
+out="$(run_preflight "${fix}/bin" "${PREFLIGHT}" --repo-root "${ws_dir}" --no-network --timeout 3 2>&1)" || rc=$?
+assert_eq "${rc}" "0" "whitespace git dir does not block (exits 0)"
+assert_contains "${out}" "[could not check] leftover-watcher: git common directory contains whitespace" "whitespace git dir reported as could not check for watcher"
+assert_not_contains "${out}" "[ok] leftover-watcher:" "whitespace git dir watcher check is never ok"
 
 # ── 7. Harnesses: probed (claude-code, codex-cli) vs unprobed ───────────────
 echo "==> named harness logins (probed blockers vs unprobed could not check)"
@@ -509,7 +601,16 @@ if [ "$1" = "auth" ]; then
     sleep 30
 fi
 if [ "$1" = "pr" ]; then
-    echo '[]'
+    jq_expr=""
+    prev=""
+    for arg in "$@"; do
+        if [ "${prev}" = "--jq" ]; then jq_expr="${arg}"; prev=""; elif [ "${arg}" = "--jq" ]; then prev="--jq"; fi
+    done
+    if [ -n "${jq_expr}" ]; then
+        printf '[]\n' | jq -r "${jq_expr}"
+    else
+        printf '[]\n'
+    fi
     exit 0
 fi
 exit 1
@@ -561,8 +662,9 @@ kickoff_content="$(cat "${kickoff_md}")"
 assert_contains "${kickoff_content}" "untrusted branch" "kickoff documents untrusted-branch preflight skip"
 assert_contains "${kickoff_content}" "could not check (untrusted branch)" "kickoff reports untrusted branch preflight as could not check"
 
-orch_content="$(cat "${orchestrate_md}")"
+orch_content="$(tr '\n' ' ' <"${orchestrate_md}")"
 assert_contains "${orch_content}" "kickoff/assets/session-preflight.sh" "orchestrate references shared session-preflight.sh"
+assert_contains "${orch_content}" "conductor checkout after the asset-freshness check passes" "orchestrate restricts preflight to conductor checkout after asset-freshness check"
 assert_contains "${orch_content}" "blocker" "orchestrate documents blocker stop behavior"
 
 echo ""

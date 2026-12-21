@@ -60,9 +60,11 @@ category as a unit rather than resolving a runtime path some other way.
 provisioning any lane, run `kickoff/assets/session-preflight.sh` (resolved
 physically as above, passing `--slate` and `--session` when known and
 `--harness` for each harness the slate will use) without running the rest of
-`/kickoff`'s orientation or rename ritual. Report every `blocker`, `warning`,
-and `could not check` finding immediately; warnings and `could not check`
-results never block, and dispatch does not proceed while any `blocker` stands.
+`/kickoff`'s orientation or rename ritual. Run the preflight from the conductor
+checkout after the asset-freshness check passes; otherwise report it as
+`could not check`. Report every `blocker`, `warning`, and `could not check`
+finding immediately; warnings and `could not check` results never block, and
+dispatch does not proceed while any `blocker` stands.
 
 Resolve and announce policy with `dev-flow-support/assets/devflow-policy.mjs`; record resolved
 rigor, rounds, breadth, roles, strategy, and disclosures in the run. That
