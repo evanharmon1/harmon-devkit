@@ -1,0 +1,1 @@
+$run.directives[0]: extend-cap challenge round 2 has no identical cap_authorizations[] entry (same actor, instruction and at) — the cap predicate reads only that projection

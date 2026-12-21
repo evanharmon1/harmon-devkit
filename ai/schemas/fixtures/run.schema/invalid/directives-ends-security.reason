@@ -1,0 +1,1 @@
+$run.directives[1].ended_stages[0]: must be one of "challenge", "review"
