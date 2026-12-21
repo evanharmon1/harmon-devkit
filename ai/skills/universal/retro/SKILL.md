@@ -311,8 +311,7 @@ recorded prompts as unattended.
    remediation pushes counted from integration re-entry `remediation` records
    against the disclosed remediation cap, the interventions that landed while
    that stage was open, and — for a stage that
-   found something — its findings by class and provenance plus its
-   adjudication overrides. Findings are grouped by each pass's finder or slot
+   found something — its findings by class and provenance. Findings are grouped by each pass's finder or slot
    per stage, including findings that were never deferred. Counts from retained
    pass files cover rounds with authenticated evidence, but their pass contents
    are not verified by GitHub; posted-projection counts name that source. Integration's
@@ -322,11 +321,28 @@ recorded prompts as unattended.
    counts keyed by stage; unavailable rounds are named, and unverified findings
    are excluded from those counts. Older harvesters
    expose only the run-wide aggregate, attributed to a stage only when that
-   stage is the sole one with findings. The retro does not yet render
-   adjudication priorities and override reasons (harmon-devkit#1382). Each
-   affected stage section says which case it is in rather than leaving the line
-   out; treat a "not derivable" line as a real gap in the retro, not as
-   "nothing to report".
+   stage is the sole one with findings. Each affected stage section says which
+   case it is in rather than leaving the line out; treat a "not derivable" line
+   as a real gap in the retro, not as "nothing to report".
+   A challenge or review section with rounds also carries
+   **Adjudication overrides by round**, read from the trajectory's per-round
+   adjudication entries: each entry's finding id, reviewer priority → adjudicated priority
+   (raised, lowered, or unchanged), disposition, and override reason. A repeat
+   entry for one finding id is listed, not merged, and a historical entry's
+   missing field reads "not recorded", never a guess. Three round outcomes stay
+   distinct: entries (each override counted), "no override" for a round with
+   no findings, and "unavailable" for findings with no per-finding entry (no
+   adjudication record, a legacy record, or an older harvester) — an
+   unavailable round is never a zero, and it is also listed under "Not
+   measurable". An entry with no priority to compare and no recorded override
+   reads "override unknown": it covers its finding but is never "no override",
+   and its round is listed separately under "Not measurable" as an
+   adjudicated-priority comparison gap. A recorded override still counts
+   without a reviewer priority. A provenance-unavailable round stays named
+   beside its entries.
+   Integration says "not measured": integrator findings carry no
+   reviewer-asserted priority and local evidence does not authenticate
+   integration adjudication rounds.
    Finder lines "unavailable from this harvester" and "not measured on this path"
    are real gaps for the retro to report; only "- No findings recorded." means
    measured and empty.
@@ -335,10 +351,10 @@ recorded prompts as unattended.
 5. `### Policy overrides the PR discloses (unverified)` — the cap, waiver,
    tier, and strategy disclosures the PR published, under the same caveat as
    the policy line. **Adjudication overrides — a finding whose adjudicated
-   priority differs from the reviewer's — are not in it**: the retro has not yet
-   rendered the trajectory's adjudication details (harmon-devkit#1382), so an
-   empty section means "nothing was disclosed", never "nothing was
-   overridden". Say which you mean in the retro.
+   priority differs from the reviewer's — are not in it**: they are an
+   adjudication, not a policy disclosure, and are listed per stage and round
+   in the stage sections. An empty section here means "nothing was disclosed",
+   never "nothing was overridden". Say which you mean in the retro.
 6. `### Interventions` — human touchpoints plus answered prompts (kind `prompt`),
    with the stage each interrupted.
 7. `### Deferred findings settled` — each settled deferral with the finder slug
