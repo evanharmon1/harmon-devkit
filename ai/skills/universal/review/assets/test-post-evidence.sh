@@ -1599,7 +1599,34 @@ console.log('PASS: wrong destinations, unbound/stale/malformed plans, and canoni
       assert.equal(read(runFile2024).evidence_registrations.length,1);
       assert.equal(read(runFile2024).evidence_comments[0].id,'310');
       assert.ok(read(data).comments[0].body.includes(pubToolV2));
-      console.log('PASS (Invariant 9): reserved recovery comment replays and adopts cleanly after default branch advances');
+      // Reserved replay under a tag pin still adopts at the recorded commit even if the tag is deleted on origin and caller repeats --verifier-ref.
+      const pin2024ProofRes=spawnSync('node',[shiftProver,'--repo-root',r2024Repo,'--tool-repo',pubToolRepo,'--verifier-ref','v0.91.0','--run',runFile2024,'--stage','challenge','--round','2','--head',ch2],{cwd:r2024Repo,env,encoding:'utf8'});
+      assert.equal(pin2024ProofRes.status,0,pin2024ProofRes.stderr);
+      const b2024Pin=join(tmp,'b2024-r2-pin.md');
+      writeFileSync(b2024Pin,`\`\`\`json\n${JSON.stringify(JSON.parse(pin2024ProofRes.stdout).projection,null,2)}\n\`\`\`\n`);
+      rmSync(join(dir2024,'evidence-issue-challenge-r2-s1.body.md'),{force:true});
+      const r2024PinRun=read(runFile2024);
+      r2024PinRun.evidence_comments=[];
+      r2024PinRun.evidence_registrations=[];
+      put(runFile2024,r2024PinRun);
+      put(state2024,{version:1,cursor:null,actions:[]});
+      put(data,{monitor:state2024,head:ch2,posts:0,comments:[],nextId:311,endpoints:[],login:'writer',ambiguous:true});
+      const tagReplayArgs=(withBody)=>[
+        '--repo','example/repo','--repo-root',r2024Repo,'--tool-repo',pubToolRepo,'--verifier-ref','v0.91.0','--run',runFile2024,'--branch','fix-2024-model',
+        '--generation',String(id2024.generation),'--active-state',id2024.active_state_path,'--head',ch2,
+        '--actor-id','12345','--role','challenger','--finder',cFinder,'--issue','2024',
+        '--marker-file',m2024,...(withBody?['--body-file',b2024Pin]:[]),'--scratch-dir',tmp];
+      invoke(2,'Command failed',shiftPoster,tagReplayArgs(true));
+      assert.equal(read(data).posts,1);
+      assert.equal(read(runFile2024).evidence_registrations.length,0);
+      ptg('push','-q','origin',':refs/tags/v0.91.0');
+      const dTagReplay=read(data); dTagReplay.ambiguous=false; put(data,dTagReplay);
+      invoke(0,'',shiftPoster,tagReplayArgs(false));
+      assert.equal(read(data).posts,1,'reserved replay with deleted tag pin must adopt at recorded commit without reposting');
+      assert.equal(read(runFile2024).evidence_registrations.length,1);
+      assert.equal(read(runFile2024).evidence_comments[0].id,'311');
+      assert.ok(read(data).comments[0].body.includes(pubToolV1));
+      console.log('PASS (Invariant 9): reserved recovery comment replays and adopts cleanly after default branch advances or pinned tag is deleted');
     }
   }
 }

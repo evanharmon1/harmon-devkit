@@ -271,14 +271,14 @@ export function listClosureEntriesFromCommit(toolRoot, commit) {
     const topChecks = gitText(toolRoot, [
       '-c', 'core.quotePath=false', 'ls-tree', '-z', commit, '--',
       `${prefix}/dev-flow-support`, `${prefix}/review`,
-    ]).split('\0').filter(Boolean)
+    ], { timeout: GIT_NETWORK_TIMEOUT_MS }).split('\0').filter(Boolean)
     if (topChecks.length === 0) continue
     if (topChecks.some((e) => { const [m, t] = e.slice(0, e.indexOf('\t')).split(' '); return m !== '040000' || t !== 'tree' })) continue
 
     const raw = gitText(toolRoot, [
       '-c', 'core.quotePath=false', 'ls-tree', '-r', '-z', commit, '--',
       `${prefix}/dev-flow-support/assets`, `${prefix}/review/assets`,
-    ]).split('\0').filter(Boolean)
+    ], { timeout: GIT_NETWORK_TIMEOUT_MS }).split('\0').filter(Boolean)
     if (raw.length === 0) continue
 
     const entries = []
@@ -371,11 +371,11 @@ function extractTrustedClosure(toolRepoArg, verifierRef = null) {
   try {
     const manifestHash = createHash('sha256')
     for (const entry of entries) {
-      const size = Number(gitText(toolRoot, ['cat-file', '-s', entry.oid]).trim())
+      const size = Number(gitText(toolRoot, ['cat-file', '-s', entry.oid], { timeout: GIT_NETWORK_TIMEOUT_MS }).trim())
       if (!Number.isSafeInteger(size) || size < 0 || size > MAX_FILE_BYTES) {
         fail(`trusted verifier closure file ${JSON.stringify(entry.fullPath)} exceeds ${MAX_FILE_BYTES}-byte bound`)
       }
-      const bytes = gitRaw(toolRoot, ['cat-file', 'blob', entry.oid], { encoding: 'buffer' }).stdout
+      const bytes = gitRaw(toolRoot, ['cat-file', 'blob', entry.oid], { encoding: 'buffer', timeout: GIT_NETWORK_TIMEOUT_MS }).stdout
       const dest = join(closureDir, entry.relPath)
       mkdirSync(dirname(dest), { recursive: true, mode: 0o700 })
       writeFileSync(dest, bytes, { flag: 'wx', mode: entry.mode === '100755' ? 0o700 : 0o600 })
@@ -556,7 +556,7 @@ export async function validatePublicationProvenance({
   }
 
   let effectiveVerifierRef = verifierRef
-  if (reservedReplay && effectiveVerifierRef === null) {
+  if (reservedReplay) {
     const recordedCommit = projection.recovery.verifier_commit
     if (typeof recordedCommit !== 'string' || !SHA40.test(recordedCommit)) {
       fail('reserved recovery record is missing a valid 40-char verifier_commit')

@@ -913,6 +913,12 @@ console.log('PASS: detached exact-head trusted finder execution, default and pin
   ], { cwd: source, env, encoding: 'utf8' });
   assert.notEqual(importWtWorker.status, 0);
   assert.match(importWtWorker.stderr, /never from a Git working tree or repository/);
+  // Hermetic ceiling-directory control: GIT_CEILING_DIRECTORIES cannot hide the working tree from the guard.
+  const ceilingWtWorker = spawnSync(process.execPath, [
+    '--input-type=module', '-e', `await import(${JSON.stringify(sourceWorker)});`,
+  ], { cwd: source, env: { ...env, GIT_CEILING_DIRECTORIES: join(source, 'ai/skills') }, encoding: 'utf8' });
+  assert.notEqual(ceilingWtWorker.status, 0);
+  assert.match(ceilingWtWorker.stderr, /never from a Git working tree or repository/);
 
   // Invariant 1 (fail-closed guard): non-"not a git repository" probe failures (e.g. dubious ownership / bad config) refuse.
   const workerOutsideRepo = join(copied, 'review/assets/recover-retained-round.mjs');
