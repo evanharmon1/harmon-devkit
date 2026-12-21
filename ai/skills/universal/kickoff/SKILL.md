@@ -21,23 +21,34 @@ is easy to identify later in the session picker and the Claude mobile app.
 ## 1. Get oriented
 
 **Run the shared session preflight first** — before asking the user any
-question, run `assets/session-preflight.sh` (from `./.agents/skills/kickoff/assets/session-preflight.sh`,
+question, check whether the current branch is trusted. On an untrusted branch
+(for example, reviewing a stranger's pull request — the same caution as the
+`task` targets below), do **not** run `assets/session-preflight.sh` (it is
+checkout content and sources/runs scripts from the checkout); report the
+session preflight as `could not check (untrusted branch)` and move on to the
+raw fallback commands below.
+
+On a trusted branch, run `assets/session-preflight.sh` (from
+`./.agents/skills/kickoff/assets/session-preflight.sh`,
 `./.claude/skills/kickoff/assets/session-preflight.sh`, or
 `./ai/skills/universal/kickoff/assets/session-preflight.sh`), passing
 `--harness <name>` for any harness the session expects to use. It is read-only
 and checks devcontainer image staleness, GitHub token scopes, slate locks,
 open pull requests behind their base, leftover watcher processes, and named
 harness logins, each bounded by its own timeout. Report every `[blocker]`,
-`[warning]`, and `[could not check]` line up front:
+`[warning]`, `[info]`, and `[could not check]` line up front:
 
-- **`blocker`** — another live session holds the slate lock, or a named harness
-  is not logged in or installed (exits 1; surface prominently so no dispatch
-  starts while it stands).
-- **`warning`** — stale devcontainer image, missing optional token scopes,
-  open pull requests behind base, leftover watcher process, or a slate lock
-  left by a dead session with its recovery command (exits 0; never blocks).
-- **`could not check`** — a check could not run or timed out (neither clean nor
-  a blocker; exits 0).
+- **`blocker`** — `--slate` was given and that slate's lock is held under a
+  different session name, or a probed named harness (`claude-code`,
+  `codex-cli`) is not logged in or installed (exits 1; surface prominently so
+  no dispatch starts while it stands).
+- **`warning` / `info`** — stale devcontainer image, missing optional token
+  scopes, open pull requests behind base, leftover watcher process for an
+  unlocked slate in this repository, or held slate locks listed as information
+  when no `--slate` was given (exits 0; never blocks).
+- **`could not check`** — a check could not run or timed out, an unprobed
+  harness was named, or a slate lock is held under the current session name
+  without owner-token verification (neither clean nor a blocker; exits 0).
 
 Do not fix what the preflight finds here — report it so the operator can act
 deliberately, then continue the orientation below.
