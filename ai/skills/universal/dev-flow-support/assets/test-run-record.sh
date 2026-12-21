@@ -5731,3 +5731,126 @@ JS
     done
     pass "the monitor waits on a live Node pointer-lock owner and breaks a dead one's stamp"
 )
+
+# Criterion 5 (harmon-devkit#2517): close --outcome abandoned --ruling FILE
+# accepts a recorded maintainer ruling in place of missing per-round issue
+# evidence, refuses non-abandoned/forged/empty rulings without leaving stray
+# ruling snapshots, and an abandoned run can never satisfy a promotion gate.
+(
+    repo="$tmp/abandoned-ruling-repo"
+    git init -q -b main "$repo"
+    cp "$asset_dir/../../../../../agent-registry.json" "$repo/agent-registry.json"
+    git -C "$repo" add agent-registry.json
+    git -C "$repo" -c user.name=test -c user.email=test@example.test commit -qm 'init'
+    git -C "$repo" remote add origin https://github.com/example/repo
+    git -C "$repo" update-ref refs/remotes/origin/main HEAD
+    git -C "$repo" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
+    state="$repo/.git/dev-flow-v2"
+    ab_run="run-abandoned-ruling-2517"
+    ab_slate="s-abandoned-2517"
+    new_run "$ab_run"
+    write_plan "$ab_slate" "2517:$ab_run"
+    acquire "$ab_slate" alice
+    ab_rr() {
+        (cd "$repo" && RUN_RECORD_OWNER_TOKEN="$(token_for "$ab_slate")" \
+            node "$writer" "$@" --slate "$ab_slate" --session alice --run-id "$ab_run")
+    }
+    ab_dir="$state/runs/$ab_run"
+    resolve_fixture_policy "$ab_dir/policy.json" 0
+    ab_head="$(git -C "$repo" rev-parse HEAD)"
+    git -C "$repo" branch "fixture-$ab_run" "$ab_head"
+    ab_rr transition --stage claim --exit "claimed" --at 2026-01-01T00:00:10Z >/dev/null
+    ab_rr transition --stage implement --exit "impl" --at 2026-01-01T00:00:20Z >/dev/null
+    ab_rr transition --stage verify --exit "verified" --at 2026-01-01T00:00:30Z >/dev/null
+    ab_rr transition --stage challenge --exit "enter challenge" --at 2026-01-01T00:00:40Z >/dev/null
+    ab_pass="$tmp/ab-challenge-r1.json"
+    jq -n --arg run "$ab_run" --arg head "$ab_head" '{
+        schema: 2, role: "challenger", status: "completed", head: $head,
+        produced_at: "2026-01-01T00:00:45Z",
+        producer: { harness: "codex-cli", model: "fixture-model", tier: "apex" },
+        run: { run_id: $run, initiated_by: "human" },
+        payload: {
+            stage: "challenge", round: 1, reviewed_head: $head,
+            finder: "codex-adversarial", slot: "codex-adversarial",
+            findings: [], counts: { P0: 0, P1: 0, P2: 0, P3: 0 },
+            attack_scenarios: [{ id: "as-1", description: "fixture", outcome: "held", finding_id: null }]
+        }
+    }' >"$ab_pass"
+    ab_rr receipt --pass "$ab_pass" >/dev/null
+    ab_adj="$tmp/ab-challenge-r1-adj.json"
+    jq -n --arg run "$ab_run" --arg head "$ab_head" '{
+        schema: 2, run_id: $run, stage: "challenge", round: 1, reviewed_head: $head, adjudications: []
+    }' >"$ab_adj"
+    ab_rr adjudicate --file "$ab_adj" >/dev/null
+    advance_bound "$ab_run" challenge ab_rr transition --stage security --exit "done challenge" --at 2026-01-01T00:00:50Z >/dev/null
+    ab_rr transition --stage integration --exit "done security" --at 2026-01-01T00:01:00Z >/dev/null
+    ab_rr bind-pr --number 2599 --url "https://github.com/example/repo/pull/2599" --at 2026-01-01T00:01:15Z >/dev/null
+
+    ruling_file="$tmp/maintainer-abandon-ruling.md"
+    printf 'Maintainer ruling: abandon superseded run without missing challenge-r1 issue comment.\n' >"$ruling_file"
+    other_ruling="$tmp/maintainer-abandon-ruling-other.md"
+    printf 'Maintainer ruling: different text.\n' >"$other_ruling"
+    empty_ruling="$tmp/maintainer-abandon-ruling-empty.md"
+    printf '   \n' >"$empty_ruling"
+
+    # Without --ruling, close --outcome abandoned refuses because challenge-r1 has no issue evidence comment.
+    expect_refused "abandoned close without ruling refused when round evidence missing" \
+        'no evidence marker with destination "issue"' \
+        ab_rr close --outcome abandoned --exit "operator stopped" --at 2026-01-01T00:02:00Z
+    [ "$(jq -r '.outcome' "$ab_dir/run.json")" = "null" ] || fail "failed abandoned close mutated outcome"
+    [ ! -d "$ab_dir/rulings" ] || fail "failed close created rulings directory"
+
+    # Forging the prefix via intervention is refused.
+    expect_refused "forged abandonment prefix on intervention refused" \
+        'close --outcome abandoned --ruling' \
+        ab_rr intervention --kind other --note "abandoned-without-round-evidence v1 sha256=$(printf 'a%.0s' {1..64})" \
+        --at 2026-01-01T00:01:30Z
+
+    # --ruling on non-abandoned outcomes is refused with usage error and leaves no ruling snapshot.
+    expect_usage "capped close refuses --ruling" \
+        '--ruling is accepted only with --outcome abandoned' \
+        ab_rr close --outcome capped --exit "capped" --ruling "$ruling_file" --at 2026-01-01T00:02:00Z
+    expect_usage "escalated close refuses --ruling" \
+        '--ruling is accepted only with --outcome abandoned' \
+        ab_rr close --outcome escalated --exit "escalated" --ruling "$ruling_file" --at 2026-01-01T00:02:00Z
+    [ ! -d "$ab_dir/rulings" ] || fail "refused non-abandoned close left ruling snapshot"
+
+    # Empty or missing ruling files are refused without leaving snapshots.
+    expect_refused "empty ruling file refused" 'must not be empty' \
+        ab_rr close --outcome abandoned --exit "abandoned" --ruling "$empty_ruling" --at 2026-01-01T00:02:00Z
+    expect_refused "missing ruling file refused" 'ruling file not found' \
+        ab_rr close --outcome abandoned --exit "abandoned" --ruling "$tmp/does-not-exist.md" --at 2026-01-01T00:02:00Z
+    [ ! -d "$ab_dir/rulings" ] || fail "refused empty/missing ruling left ruling snapshot"
+
+    # Accepted: close --outcome abandoned --ruling records the snapshot, closes the run, and retires the active pointer.
+    ruling_digest="$(sha256sum "$ruling_file" | awk '{print $1}')"
+    ab_rr close --outcome abandoned --exit "maintainer abandoned" --ruling "$ruling_file" --at 2026-01-01T00:02:00Z >/dev/null
+    [ "$(jq -r '.outcome' "$ab_dir/run.json")" = "abandoned" ] || fail "abandoned outcome not written"
+    cmp -s "$ruling_file" "$ab_dir/rulings/$ruling_digest" || fail "ruling snapshot missing or differs"
+    [ ! -e "$(pointer_for_run "$ab_run")" ] || fail "abandoned close did not retire active pointer"
+    node "$(dirname "$writer")/validate-result-schemas.mjs" run "$ab_dir/run.json" --receipts "$ab_dir/run.json" --adjudication "$ab_dir/adjudications/challenge-r1.json" >/dev/null ||
+        fail "validator rejected abandoned run closed with maintainer ruling"
+
+    # Idempotent retry with the same ruling succeeds; retry with a different ruling refuses.
+    ab_rr close --outcome abandoned --ruling "$ruling_file" >/dev/null
+    expect_refused "conflicting ruling retry on abandoned run refused" \
+        'without this ruling; history is never rewritten' \
+        ab_rr close --outcome abandoned --ruling "$other_ruling"
+
+    # An abandoned run can NEVER satisfy a promotion gate (promote, promote --check, takeover, takeover-promote).
+    ab_gate="$tmp/ab-pass-gate.json"
+    jq -n --arg head "$ab_head" '{status: "pass", condition: "ready", head: $head, fingerprint: "ab-fp"}' >"$ab_gate"
+    expect_refused "promote refuses abandoned run" 'run already ended with outcome abandoned' \
+        ab_rr promote --head "$ab_head" --fingerprint "ab-fp" --gate "$ab_gate" --at 2026-01-01T00:03:00Z
+    expect_refused "promote --check refuses abandoned run" 'run already ended with outcome abandoned' \
+        ab_rr promote --check --head "$ab_head" --fingerprint "ab-fp" --gate "$ab_gate" --at 2026-01-01T00:03:00Z
+    expect_refused "takeover refuses abandoned run" 'existing run outcome to be escalated or capped' \
+        ab_rr takeover --actor "orchestrator" --reason "cannot take over abandoned" --number 2599 \
+        --url "https://github.com/example/repo/pull/2599" --at 2026-01-01T00:03:00Z
+    expect_refused "takeover-promote refuses abandoned run" 'existing run outcome to be escalated or capped' \
+        ab_rr takeover-promote --number 2599 --url "https://github.com/example/repo/pull/2599" \
+        --head "$ab_head" --fingerprint "ab-fp" --gate "$ab_gate" --at 2026-01-01T00:03:00Z
+
+    (cd "$repo" && node "$writer" lock release --slate "$ab_slate" --session alice --owner-token "$(token_for "$ab_slate")") >/dev/null
+    pass "close --outcome abandoned --ruling accepts a maintainer ruling in place of missing round evidence and can never satisfy a promotion gate"
+)

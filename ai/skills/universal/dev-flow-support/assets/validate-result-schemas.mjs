@@ -2509,6 +2509,12 @@ function checkRunPromotionOutcome(document, errors) {
   if (hasPr && !hasIntegrationEntry) {
     errors.push('$run.pr: must be null unless stage_transitions records having reached "integration"')
   }
+  const hasAbandonedRulingNote = (document.interventions ?? []).some(
+    (entry) => typeof entry?.note === 'string' && entry.note.trimStart().startsWith('abandoned-without-round-evidence '),
+  )
+  if (hasAbandonedRulingNote && document.outcome !== 'abandoned') {
+    errors.push(`$run.interventions: abandoned-without-round-evidence ruling is permitted only when outcome is "abandoned" (got ${JSON.stringify(document.outcome)})`)
+  }
 }
 
 // Recovery never changes the original terminal state or its success metric.
@@ -4069,6 +4075,23 @@ function checkSplitAdjudicationsRecordedBeforePromotion(document, adjudications,
 // marker carrying round: null is a per-stage rollup, not a per-round
 // comment at all, so it never satisfies (and is never faulted by) this
 // whatever its destination — only a marker naming the same round matters.
+// An abandoned run may substitute a recorded maintainer ruling for missing
+// per-round issue evidence (harmon-devkit#2517, criterion 5). This never
+// applies to ready-for-review, capped, or escalated runs, and an abandoned
+// run can never carry a promotion or takeover_history.
+function hasAbandonedEvidenceRuling(document) {
+  if (document.outcome !== 'abandoned') return false
+  const runId = typeof document.run_id === 'string' ? document.run_id : ''
+  if (!runId) return false
+  const escapedRunId = runId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const pattern = new RegExp(
+    `^abandoned-without-round-evidence v1 sha256=([0-9a-f]{64}) \\[ruling dev-flow-v2/runs/${escapedRunId}/rulings/\\1 sha256=\\1\\]$`,
+  )
+  return (document.interventions ?? []).some(
+    (entry) => entry && entry.kind === 'other' && typeof entry.note === 'string' && pattern.test(entry.note),
+  )
+}
+
 function checkAdjudicationEvidenceMarkers(document, adjudications, errors) {
   const issueMarkers = new Set()
   const prMarkers = new Set()
@@ -4080,6 +4103,7 @@ function checkAdjudicationEvidenceMarkers(document, adjudications, errors) {
     else if (marker.destination === 'pr') prMarkers.add(key)
   }
   const ended = document.outcome !== null && document.outcome !== undefined
+  const abandonedWithRuling = hasAbandonedEvidenceRuling(document)
   const seen = new Set()
   for (const { file, data } of adjudications) {
     if (typeof data.stage !== 'string' || typeof data.round !== 'number') continue
@@ -4092,7 +4116,7 @@ function checkAdjudicationEvidenceMarkers(document, adjudications, errors) {
       )
       continue
     }
-    if (!ended) continue
+    if (!ended || abandonedWithRuling) continue
     seen.add(key)
     errors.push(
       `$run.evidence_comments: --adjudication ${file} adjudicates ${data.stage} round ${data.round}, but no evidence marker with destination "issue" records it — required once the run has ended (outcome ${JSON.stringify(document.outcome)})`
