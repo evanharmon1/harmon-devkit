@@ -1081,6 +1081,46 @@ printf '%s' "$err" | grep -Fi "closure's .gitleaksignore does not match" >/dev/n
 [ "$(git -C "${root}/origin.git" show-ref --heads | wc -l)" -eq 0 ] ||
     fail "a closure with a mismatched .gitleaksignore must not push"
 
+echo "  -> every scanner closure member is verified before the gate runs, not only after it"
+# A missing or substituted scanner member is a governing-input defect the
+# broker can see before any branch-controlled code runs. Refusing only after
+# the gate wasted the full round gate (harmon-devkit#791). The gate marker
+# proves the refusal came first; the post-gate re-verification above still
+# covers tampering during the gate itself.
+for scanner_case in missing-summarizer substituted-summarizer missing-config; do
+    root="$(new_fixture "scanner-pregate-${scanner_case}")"
+    cd "${root}/work"
+    gate_marker="${root}/gate-ran"
+    cat >"${root}/work/Taskfile.yml" <<EOF
+version: '3'
+tasks:
+  fixture-verify:
+    cmds:
+      - touch "${gate_marker}"
+  fixture-check:
+    cmds:
+      - touch "${gate_marker}"
+EOF
+    git_q "${root}/work" add -A
+    git_q "${root}/work" commit -m "test: the gate leaves a marker when it runs"
+    mark_base "${root}/work"
+    merge_base=$mark_base_tag
+    merge_base_sha=$mark_base_sha
+    scanner_closure="$(dirname "${scan_args[3]}")"
+    case "$scanner_case" in
+    missing-summarizer) rm "${scanner_closure}/scripts/summarize-gitleaks.mjs" ;;
+    substituted-summarizer) printf '// substituted\n' >>"${scanner_closure}/scripts/summarize-gitleaks.mjs" ;;
+    missing-config) rm "${scanner_closure}/.gitleaks.toml" ;;
+    esac
+    code_sha="$(commit_on "${root}/work" "test: code" code.sh "code change")"
+    push_gated "$root" "$code_sha" absent "$merge_base" "$merge_base_sha"
+    assert_rc 3
+    [ ! -e "$gate_marker" ] ||
+        fail "${scanner_case}: the scanner closure must be verified before the gate runs: $err"
+    [ "$(git -C "${root}/origin.git" show-ref --heads | wc -l)" -eq 0 ] ||
+        fail "${scanner_case}: a push with an unverifiable scanner closure must not land"
+done
+
 echo "  -> the broker executes the required target itself; a failing gate refuses the push"
 root="$(new_fixture gate-execution)"
 cd "${root}/work"
@@ -1561,17 +1601,29 @@ fingerprint >"$OWNER_STATE_AUDIT"
 exit "$rc"
 EOF
 chmod +x "$owner_tools/orchestrate/assets/dev-flow-monitor.sh"
+# owner_fixture NAME [PREPARE] — PREPARE, when given, edits the merge-base
+# tree before it is committed, so a case can make the governing revision
+# itself missing or inconsistent. The round gates leave OWNER_GATE_MARKER
+# (outside the worktree) whenever they run.
 owner_fixture() {
     root="$(new_fixture "owner-$1")"
     cd "$root/work"
     mkdir -p ai/skills/universal/review/assets
     cp "$helper" ai/skills/universal/review/assets/round-push.sh
-    cat >>Taskfile.yml <<'EOF'
+    cat >Taskfile.yml <<'EOF'
+version: '3'
+tasks:
+  fixture-verify:
+    cmds: ['touch "$OWNER_GATE_MARKER"']
+  fixture-check:
+    cmds: ['touch "$OWNER_GATE_MARKER"']
   fixture-secrets:
     cmds: ["true"]
   fixture-pre-pr:
     cmds: ["true"]
 EOF
+    export OWNER_GATE_MARKER="$root/gate-ran"
+    [ -z "${2:-}" ] || "$2"
     git_q "$root/work" add -A
     git_q "$root/work" commit -m 'test: trusted broker base'
     owner_base="$(git rev-parse HEAD)"
@@ -1757,5 +1809,130 @@ owner_rc=0
 GH_STUB_RC=1 owner_push no-reservation >"$test_tmp/owner-preflight.log" 2>&1 || owner_rc=$?
 [ "$owner_rc" -ne 0 ] || fail 'owner ignored preflight failure'
 [ ! -e "$owner_state" ] || fail 'owner reserved after preflight failed'
+
+echo "  -> the owner command enumerates gate targets from the merge base, never the feature tree"
+# Governing-input refusals happen before any gate runs. The authorization
+# inputs come from the merge base; the gate itself still runs the feature
+# payload's own Taskfile recipe.
+owner_refused_before_gate() {
+    local label=$1 pattern=$2 owner_rc=0
+    owner_push "$label" >"$test_tmp/owner-$label.log" 2>&1 || owner_rc=$?
+    [ "$owner_rc" -ne 0 ] || fail "$label: owner pushed with a missing or inconsistent governing revision"
+    grep -qF -- "$pattern" "$test_tmp/owner-$label.log" ||
+        fail "$label: refusal did not name '$pattern': $(cat "$test_tmp/owner-$label.log")"
+    [ ! -e "$OWNER_GATE_MARKER" ] || fail "$label: the gate ran before the governing revision was refused"
+    [ -z "$(git --git-dir="$root/origin.git" for-each-ref refs/heads/topic)" ] || fail "$label: refused owner push landed"
+}
+# The monitor creates its state at the first reservation.
+owner_nothing_reserved() {
+    [ ! -e "$owner_state" ] || jq -e '(.actions // []) | length == 0' "$owner_state" >/dev/null
+}
+owner_all_targets_taskfile() {
+    cat >Taskfile.yml <<'EOF'
+version: '3'
+tasks:
+  fixture-verify:
+    cmds: ['touch "$OWNER_GATE_MARKER"']
+  fixture-check:
+    cmds: ['touch "$OWNER_GATE_MARKER"']
+  fixture-secrets:
+    cmds: ["true"]
+  fixture-pre-pr:
+    cmds: ["true"]
+EOF
+}
+
+# The feature tree drops gate targets the merge base still defines. Its own
+# Taskfile is not the authorization source, so the push proceeds and the gate
+# runs the feature's recipe.
+owner_fixture narrowed-feature-taskfile
+cat >Taskfile.yml <<'EOF'
+version: '3'
+tasks:
+  fixture-verify:
+    cmds: ['touch "$OWNER_GATE_MARKER"']
+EOF
+owner_head="$(commit_on "$root/work" 'test: feature narrows its Taskfile' Taskfile.yml "$(cat Taskfile.yml)")"
+owner_push narrowed >"$test_tmp/owner-narrowed.log" 2>&1 ||
+    fail "merge-base target enumeration: $(cat "$test_tmp/owner-narrowed.log")"
+[ -e "$OWNER_GATE_MARKER" ] || fail 'the owner push did not run the feature payload gate'
+[ "$(git --git-dir="$root/origin.git" rev-parse refs/heads/topic)" = "$owner_head" ] || fail 'narrowed-Taskfile owner push did not land'
+jq -e '.actions | length == 1 and .[0].state == "adopted"' "$owner_state" >/dev/null || fail 'narrowed-Taskfile owner push was not adopted'
+
+# The merge base's policy names a target its own Taskfile lacks. A feature
+# branch that adds the target cannot make the governing revision consistent.
+owner_base_lacks_pre_pr() {
+    cat >Taskfile.yml <<'EOF'
+version: '3'
+tasks:
+  fixture-verify:
+    cmds: ['touch "$OWNER_GATE_MARKER"']
+  fixture-check:
+    cmds: ['touch "$OWNER_GATE_MARKER"']
+  fixture-secrets:
+    cmds: ["true"]
+EOF
+}
+owner_fixture inconsistent-base-taskfile owner_base_lacks_pre_pr
+owner_all_targets_taskfile
+owner_head="$(commit_on "$root/work" 'test: feature supplies the missing target' Taskfile.yml "$(cat Taskfile.yml)")"
+# The reader reports its refusal as JSON, so the quotes arrive escaped.
+owner_refused_before_gate inconsistent 'pre_pr = \"fixture-pre-pr\" is not an existing Taskfile target'
+
+# A merge base without a Taskfile is indeterminate. Enumeration must not
+# fall back to the feature tree, nor climb into an enclosing directory.
+owner_base_lacks_taskfile() { rm Taskfile.yml; }
+owner_fixture missing-base-taskfile owner_base_lacks_taskfile
+owner_all_targets_taskfile
+# go-task searches enclosing directories for a Taskfile. Plant one above the
+# extracted closure so a directory-based lookup would silently succeed.
+mkdir -p "$test_tmp/owner-scratch"
+cp Taskfile.yml "$test_tmp/owner-scratch/Taskfile.yml"
+owner_head="$(commit_on "$root/work" 'test: feature restores the Taskfile' Taskfile.yml "$(cat Taskfile.yml)")"
+owner_refused_before_gate missing-taskfile 'merge base lacks a Taskfile'
+rm "$test_tmp/owner-scratch/Taskfile.yml"
+owner_nothing_reserved || fail 'a missing merge-base Taskfile reserved a push'
+
+# A scanner dependency the merge base lacks refuses before the reservation.
+# (agent-registry.json is checked too, but the monitor itself refuses to
+# activate a run whose kickoff revision lacks it, so no run reaches the push.)
+owner_base_drops_member() { rm "$owner_member"; }
+for owner_member in scripts/summarize-gitleaks.mjs .gitleaks.toml; do
+    owner_member_label="missing-$(basename "$owner_member" | tr -c 'A-Za-z0-9\n' '-')"
+    owner_fixture "$owner_member_label" owner_base_drops_member
+    owner_head="$(commit_on "$root/work" "test: code against a base without $owner_member" code.sh 'echo member')"
+    owner_refused_before_gate "$owner_member_label" "merge base lacks $owner_member"
+    owner_nothing_reserved || fail "$owner_member_label: a missing closure member reserved a push"
+done
+
+# The feature branch rewrites its own broker to skip the gate and breaks the
+# gate recipe. The owner executes only the merge-base broker, so the payload
+# is still gated and refused.
+owner_fixture branch-broker-bypass
+sed 's/^if ! env -u GIT_NO_REPLACE_OBJECTS task "\$required_target"; then$/if false; then/' \
+    "$helper" >ai/skills/universal/review/assets/round-push.sh
+if cmp -s "$helper" ai/skills/universal/review/assets/round-push.sh; then
+    fail 'branch broker bypass fixture did not change the broker'
+fi
+cat >Taskfile.yml <<'EOF'
+version: '3'
+tasks:
+  fixture-verify:
+    cmds: ['false']
+  fixture-check:
+    cmds: ["true"]
+  fixture-secrets:
+    cmds: ["true"]
+  fixture-pre-pr:
+    cmds: ["true"]
+EOF
+git_q "$root/work" add -A
+git_q "$root/work" commit -m 'test: branch broker skips its own gate'
+owner_rc=0
+owner_push bypass >"$test_tmp/owner-bypass.log" 2>&1 || owner_rc=$?
+[ "$owner_rc" -ne 0 ] || fail 'a branch-modified broker bypassed the gate'
+grep -q "required target 'fixture-verify' failed" "$test_tmp/owner-bypass.log" ||
+    fail "the merge-base broker did not gate the bypass attempt: $(cat "$test_tmp/owner-bypass.log")"
+[ -z "$(git --git-dir="$root/origin.git" for-each-ref refs/heads/topic)" ] || fail 'branch broker bypass landed'
 
 echo "round-push helper: PASS"
