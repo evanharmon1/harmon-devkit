@@ -153,6 +153,7 @@ import { validateCapAuthorizations } from './lib/cap-authorizations.mjs'
 import {
   DIRECTIVE_CONTENT_FIELDS,
   DIRECTIVE_KINDS,
+  carriedFindings,
   directiveLabel,
   directiveRouteRefusal,
   directiveShapeErrors,
@@ -1081,6 +1082,29 @@ function listFlag(args, flag) {
   return items
 }
 
+// unresolvedEvidence — what a directive leaving or reopening `stage` without
+// ending it would orphan, or null: a round still being collected (receipted,
+// neither adjudicated nor exhausted — nextConfidenceRound's `pending`), or a
+// finding received in a never-adjudicated round (one a finder's exhaustion
+// closed) that no directive has carried. Adjudicated rounds, carried
+// findings and exhausted rounds that received none are resolved.
+function unresolvedEvidence(record, runDir, stage) {
+  const adjudicated = adjudicatedRounds(runDir, stage)
+  const slots = existsSync(join(runDir, 'policy.json')) ? [...resolvedSlots(record, runDir, stage)] : []
+  const { pending } = nextConfidenceRound(record, stage, adjudicated, slots)
+  if (pending !== undefined) return `round ${pending} is receipted but neither adjudicated nor exhausted`
+  const carried = new Set(carriedFindings(record).map((entry) => entry.finding_id))
+  const pattern = new RegExp(`^${stage}-r([1-9][0-9]*)-`)
+  for (const name of receiptedPassNames(record)) {
+    const match = pattern.exec(name)
+    if (!match || adjudicated.includes(Number(match[1]))) continue
+    const orphaned = (readJson(join(runDir, 'passes', `${name}.json`), 'receipted pass').payload?.findings ?? [])
+      .map((finding) => finding.id).filter((id) => !carried.has(id))
+    if (orphaned.length > 0) return `round ${match[1]} holds received finding(s) ${orphaned.join(', ')} that were never adjudicated and that no directive carries`
+  }
+  return null
+}
+
 // The findings a directive carries: every open finding of every stage it
 // ends (computed, never chosen), plus any --carry the caller adds. Each keeps
 // the priority its round adjudicated — or, in a round another finder's
@@ -1126,6 +1150,42 @@ function carriedFor(record, runDir, ended, extra = []) {
     if (!carried.has(id)) carried.set(id, { finding_id: id, adjudicated_priority: entry.adjudicated_priority })
   }
   return [...carried.values()]
+}
+
+// The explicitly requested carries, as recorded: sorted, distinct, and
+// absent when none was requested (so older entries digest unchanged).
+function requestedCarry(args) {
+  const ids = [...new Set(listFlag(args, 'carry') ?? [])].sort()
+  return ids.length > 0 ? ids : undefined
+}
+
+// priorDirective — THE replay check (harmon-devkit#1008). A command is
+// recognized from the record alone: each candidate entry supplies its own
+// source stage and transition index (and stop-stage's default --end), never
+// the live stage the run has since moved to, and the instruction is compared
+// through what was recorded of it — every field but the carry the writer
+// derived, which later state could change; the explicitly requested carry is
+// recorded (carry_requested), so a different --carry is a different command.
+// An explicit --at matches only that exact moment, anywhere in history;
+// without --at, only the most recent directive can be the one retried — a
+// renewal is a new --at. Returns the matched entry.
+function priorDirective(record, args, atExplicit) {
+  const history = record.directives ?? []
+  const identity = (entry) => canonicalJson(Object.fromEntries(DIRECTIVE_CONTENT_FIELDS
+    .filter((field) => field !== 'carried_findings').map((field) => [field, entry[field]])))
+  const requestedEnd = listFlag(args, 'end')
+  for (const entry of atExplicit ? history : history.slice(-1)) {
+    const command = {
+      kind: args.kind, actor: args.actor, instruction: args.instruction, source: args.source,
+      at: atExplicit ? args.at : entry.at, head: args.head, transition_index: entry.transition_index,
+      from_stage: entry.from_stage, to_stage: args['to-stage'] ?? null,
+      ended_stages: requestedEnd ?? (args.kind === 'stop-stage' ? [entry.from_stage] : []),
+      cap: args.kind === 'extend-cap' ? { stage: args['cap-stage'], round: Number(args['cap-round']) } : null,
+      carry_requested: requestedCarry(args),
+    }
+    if (identity(entry) === identity(command)) return entry
+  }
+  return null
 }
 
 function rulingSuffix(common, runId, file) {
@@ -1603,6 +1663,11 @@ const MUTATORS = {
       throw new UsageError('--cap-stage and --cap-round are given together, for extend-cap only')
     }
     if (args.kind === 'extend-cap' && !/^[1-9][0-9]*$/.test(args['cap-round'])) throw new UsageError('--cap-round must be a positive integer')
+    const runDir = join(context.root, 'runs', record.run_id)
+    // Before anything is derived from the live stage or any state refusal
+    // (ended run, cancellation, route, orphaned evidence, head): a session
+    // interrupted after the write can always re-run its command.
+    if (priorDirective(record, args, context.atExplicit)) return null
     const index = record.stage_transitions.length - 1
     const open = record.stage_transitions[index]
     const ended = listFlag(args, 'end') ?? (args.kind === 'stop-stage' ? [open.stage] : [])
@@ -1611,26 +1676,11 @@ const MUTATORS = {
       transition_index: index, from_stage: open.stage, to_stage: args['to-stage'] ?? null, ended_stages: ended,
       cap: args.kind === 'extend-cap' ? { stage: args['cap-stage'], round: Number(args['cap-round']) } : null,
       carried_findings: [],
+      carry_requested: requestedCarry(args),
     }
-    const runDir = join(context.root, 'runs', record.run_id)
     const shape = directiveShapeErrors(content, 'directive').filter((error) => !error.includes('carried_findings'))
     if (shape.length > 0) throw new UsageError(shape.join('; '))
     content.carried_findings = carriedFor(record, runDir, ended, listFlag(args, 'carry') ?? [])
-    // The one replay check, before any refusal of the record's current state
-    // (ended run, cancellation, route, stranding, head), so a session
-    // interrupted after the write — a cancellation and the close after it
-    // included — can always re-run its command. Every field is compared,
-    // carried findings too: a different --carry is a different instruction.
-    // An exact replay (the same explicit --at) matches anywhere in history;
-    // ignoring `at`, only the most recent directive can be the one retried —
-    // the same words given again after a different instruction (A, B, A) are
-    // a renewed instruction. It also precedes the head check: the fix push
-    // that follows a directive moves the head.
-    const comparable = (entry, withAt) => canonicalJson(Object.fromEntries(DIRECTIVE_CONTENT_FIELDS
-      .filter((field) => withAt || field !== 'at').map((field) => [field, entry[field]])))
-    const history = record.directives ?? []
-    if (context.atExplicit && history.some((entry) => comparable(entry, true) === comparable(content, true))) return null
-    if (history.length > 0 && comparable(history.at(-1), false) === comparable(content, false)) return null
     if (record.outcome !== null) throw new Refusal(`run already ended with outcome ${record.outcome}`)
     guardTimestamp(record, args.at)
     if (isBefore(args.at, open.entered_at)) throw new Refusal(`${args.at} is before the open stage ${open.stage} began (${open.entered_at})`)
@@ -1640,20 +1690,19 @@ const MUTATORS = {
     // persisted, naming the destinations that are reachable (harmon-devkit#1008).
     const unroutable = replayed(() => directiveRouteRefusal(record, content))
     if (unroutable) throw new Refusal(`${content.kind} ${unroutable}`)
-    // No new epoch boundary over live evidence: a redirect away from the open
-    // stage, or a reopen of a stage the run has entered, is refused while that
-    // stage has a round receipted but neither adjudicated nor exhausted. The
-    // default progress path stays open to resolve it. Ended stages are carried
-    // (or refused) by carriedFor below.
+    // No evidence is orphaned: a stage this directive leaves (the open one)
+    // or reopens (an entered destination) without ending it must have no
+    // unresolved evidence. A stage it ends has its evidence carried, or the
+    // directive refused, by carriedFor. The default flow stays open.
     if (content.to_stage !== null) {
-      const guarded = [content.from_stage, content.to_stage].filter((stage) => CONFIDENCE_STAGES.has(stage) && !ended.includes(stage) &&
+      const touched = [content.from_stage, content.to_stage].filter((stage) => CONFIDENCE_STAGES.has(stage) && !ended.includes(stage) &&
         (stage === content.from_stage || record.stage_transitions.some((transition) => transition.stage === stage)))
-      for (const stage of guarded) {
-        const slots = existsSync(join(runDir, 'policy.json')) ? [...resolvedSlots(record, runDir, stage)] : []
-        const { pending } = nextConfidenceRound(record, stage, adjudicatedRounds(runDir, stage), slots)
-        if (pending !== undefined) {
-          throw new Refusal(`${stage} round ${pending} is receipted but neither adjudicated nor exhausted; a directive that ${stage === content.from_stage ? 'redirects the run away from' : 'reopens'} ${stage} would open a new epoch above it and strand it — adjudicate it, or record its exhausted slots, through the default flow first`)
-        }
+      for (const stage of touched) {
+        const unresolved = unresolvedEvidence(record, runDir, stage)
+        if (unresolved === null) continue
+        throw new Refusal(stage === content.from_stage
+          ? `${stage} ${unresolved}; a directive that redirects the run away from ${stage} would orphan it — end ${stage} explicitly (--end ${stage}) to carry its findings, or resolve the round through the default flow first`
+          : `${stage} ${unresolved}; a directive that reopens ${stage} would orphan it — carry its findings first with a directive that ends ${stage}, or resolve the round`)
       }
     }
     const carryErrors = directiveShapeErrors(content, 'directive')

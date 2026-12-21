@@ -134,16 +134,18 @@ write_plan() {
     ' >"$state/slates/$slate/plan.json"
 }
 
-(cd "$repo" && node "$writer" lock acquire --slate s1 --session alice --issues 21,22,23,24,25,26) >"$tmp/token"
+(cd "$repo" && node "$writer" lock acquire --slate s1 --session alice --issues 21,22,23,24,25,26,27,28) >"$tmp/token"
 token="$(cat "$tmp/token")"
 [[ "$token" =~ ^[0-9a-f]{64}$ ]] || fail "lock acquire printed no token"
-write_plan s1 21:run-d 22:run-e 23:run-f 24:run-g 25:run-h 26:run-i
+write_plan s1 21:run-d 22:run-e 23:run-f 24:run-g 25:run-h 26:run-i 27:run-j 28:run-k
 new_run run-d
 new_run run-e
 new_run run-f
 new_run run-g
 new_run run-h
 new_run run-i
+new_run run-j
+new_run run-k
 
 # The fixture issue has no GitHub identity, so the best-effort stage-label
 # projection reports a skip on stderr after each committed write; drop only that.
@@ -769,5 +771,78 @@ rr directive --run-id run-i --kind move-to-stage --to-stage implement --actor ma
     --instruction 'Go fix first.' --head "$(head_of run-i)" --at 2026-01-01T00:00:10Z >/dev/null ||
     fail "the redirect was refused after its round was adjudicated"
 pass "a redirect away from, or a reopen of, a stage with a round still being collected is refused before persistence; the progress path stays open and resolves it"
+
+# -- a retry is recognized against the record it was written to -------------
+# run-k: a two-slot review round whose received pass found nothing, the other
+# slot exhausted. Leaving without --end orphans nothing, so it is recorded;
+# then the run moves on, and the identical command (with or without its --at)
+# is still recognized as already recorded — never re-derived from the new stage.
+partial_run run-k false
+k_run="$state/runs/run-k/run.json"
+jq --slurpfile fixture "$partial/run/run.json" '.slot_failures = $fixture[0].slot_failures' "$k_run" >"$tmp/k.json" && mv "$tmp/k.json" "$k_run"
+leave_k=(directive --run-id run-k --kind move-to-stage --to-stage implement --actor maintainer --source 'operator session dec21'
+    --instruction 'The finder is down and nothing was found; go fix the flaky test.' --head "$(head_of run-k)" --at 2026-01-01T00:00:06Z)
+rr "${leave_k[@]}" >/dev/null || fail "leaving an exhausted round with no findings was refused"
+rr transition --run-id run-k --stage implement --exit "directive #0 destination" --at 2026-01-01T00:00:07Z >/dev/null
+rr transition --run-id run-k --stage verify --exit green --at 2026-01-01T00:00:08Z >/dev/null
+cp "$k_run" "$tmp/k-moved.json"
+[ "$(rr "${leave_k[@]}")" = "no change (already recorded)" ] || fail "the exact replay after the run moved on was not recognized"
+[ "$(rr "${leave_k[@]:0:${#leave_k[@]}-2}")" = "no change (already recorded)" ] || fail "the retry without --at after the run moved on was not recognized"
+changed="$(rr "${leave_k[@]:0:${#leave_k[@]}-2}" --carry review-r1-codex-cli-1 2>&1)" && fail "a retry with a changed carry was accepted: $changed"
+changed="$(rr directive --run-id run-k --kind move-to-stage --to-stage implement --actor maintainer --source 'operator session dec21' \
+    --instruction 'A different instruction.' --head "$(head_of run-k)" 2>&1)" && fail "a changed instruction was accepted as a retry: $changed"
+cmp -s "$k_run" "$tmp/k-moved.json" || fail "a retry or a changed payload changed run.json"
+pass "an identical directive, with or without its --at, is recognized after the run moved on; a changed instruction or carry is not"
+
+# -- a redirect never orphans received findings -------------------------------
+# run-j: the same two-slot round, but the received pass holds a P1. Leaving
+# without --end would orphan it (never adjudicatable, never carried): refused
+# before persistence. Ending review explicitly carries it; a later reopen is
+# then legitimate, and the handoff still renders it.
+partial_run run-j true
+j_run="$state/runs/run-j/run.json"
+jq --slurpfile fixture "$partial/run/run.json" '.slot_failures = $fixture[0].slot_failures' "$j_run" >"$tmp/j.json" && mv "$tmp/j.json" "$j_run"
+cp "$j_run" "$tmp/j-before.json"
+expect_refused "redirect orphaning findings" "would orphan it — end review explicitly (--end review) to carry its findings" \
+    rr directive --run-id run-j --kind move-to-stage --to-stage implement --actor maintainer --source s \
+    --instruction 'Go fix first.' --head "$(head_of run-j)" --at 2026-01-01T00:00:06Z
+cmp -s "$j_run" "$tmp/j-before.json" || fail "a refused redirect changed run.json"
+rr directive --run-id run-j --kind move-to-stage --to-stage implement --end review --actor maintainer --source 'operator session dec21' \
+    --instruction 'End review, carry its finding, go fix first.' --head "$(head_of run-j)" --at 2026-01-01T00:00:06Z >/dev/null ||
+    fail "ending review explicitly to carry the finding was refused"
+jq -e '.directives[0].carried_findings == [{finding_id: "review-r1-codex-cli-1", reported_priority: "P1"}]' "$j_run" >/dev/null ||
+    fail "the explicit end did not carry the received finding"
+rr transition --run-id run-j --stage implement --exit "directive #0 destination" --at 2026-01-01T00:00:07Z >/dev/null
+rr directive --run-id run-j --kind move-to-stage --to-stage review --actor maintainer --source 'operator session dec21' \
+    --instruction 'The finder is back; review again.' --head "$(head_of run-j)" --at 2026-01-01T00:00:08Z >/dev/null ||
+    fail "reopening review after its finding was carried was refused"
+rr transition --run-id run-j --stage verify --exit green --at 2026-01-01T00:00:09Z >/dev/null
+rr transition --run-id run-j --stage review --exit green --at 2026-01-01T00:00:10Z >/dev/null
+[ "$(jq -c '.stage_transitions[-1].epoch' "$j_run")" = '{"number":2,"round":1,"invocations":1}' ] || fail "the reopen did not open review epoch 2"
+[ "$(dstate run-j | jq -c '[.carried_findings[0].finding_id, .pending_destination]')" = '["review-r1-codex-cli-1",null]' ] ||
+    fail "a fresh reader lost the carry after the reopen"
+jrecord="$tmp/j-record"
+mkdir -p "$jrecord"
+cp "$j_run" "$jrecord/run.json"
+cp -R "$state/runs/run-j/passes" "$jrecord/passes"
+deferred="$(node "$renderer" deferred-findings --record "$jrecord" 2>&1)" || fail "the handoff refused the carried finding after the reopen: $deferred"
+grep -qF -- '- [ ] `review-r1-codex-cli-1`' <<<"$deferred" || fail "the carried finding is not open in the handoff: $deferred"
+pass "a redirect that would orphan received findings is refused before persistence; an explicit end carries them, and a later reopen and the handoff keep them"
+
+# The reopened review now receives new, unadjudicated evidence. The exact
+# replay of the original end-and-carry command is recognized from what was
+# recorded, never recomputed from this later state; without its --at it is a
+# renewal judged against today's record, which would strand round 2.
+jq --arg id run-j '.run.run_id = $id | .payload.round = 2 | .payload.findings[0].id = "review-r2-codex-cli-1"' \
+    "$partial/run/passes/review-r1-codex-cli.json" >"$state/runs/run-j/passes/review-r2-codex-cli.json"
+jq '.receipts += [{kind: "pass", file: "review-r2-codex-cli"}]' "$j_run" >"$tmp/j.json" && mv "$tmp/j.json" "$j_run"
+cp "$j_run" "$tmp/j-reopened.json"
+end_j=(directive --run-id run-j --kind move-to-stage --to-stage implement --end review --actor maintainer --source 'operator session dec21'
+    --instruction 'End review, carry its finding, go fix first.' --head "$(head_of run-j)")
+[ "$(rr "${end_j[@]}" --at 2026-01-01T00:00:06Z)" = "no change (already recorded)" ] ||
+    fail "the exact replay of the original stop was not recognized after a reopen with new evidence"
+expect_refused "renewal over new pending evidence" "review round 2 is receipted but not adjudicated" rr "${end_j[@]}"
+cmp -s "$j_run" "$tmp/j-reopened.json" || fail "a replay or a refused renewal changed run.json"
+pass "an exact replay is recognized from the recorded instruction after a reopen with new evidence; a renewal is judged against the current record"
 
 echo "test-directives: all checks passed"

@@ -3293,7 +3293,9 @@ Each carried entry is `{finding_id, adjudicated_priority}`, or
 `{finding_id, reported_priority}` for a finding received in a round that
 another finder's recorded exhaustion left unadjudicatable. A
 `reported_priority` carry is never also adjudicated, and it is settled like
-any other carry. It is hash-chained like
+any other carry. An optional `carry_requested` lists the IDs the
+instruction itself asked to carry (`--carry`), kept apart from the derived
+carry so a replay is recognized from the record alone. It is hash-chained like
 `pr_bindings[]` (`seq`/`prev_digest`/`digest`, content fields as
 `lib/directives.mjs` `DIRECTIVE_CONTENT_FIELDS`), so an edited or removed entry
 is rejected. `run-record.mjs directive` is its only writer, and

@@ -139,21 +139,26 @@ run-record.mjs directive --slate ID --session ID --run-id ID \
   the finder's own priority, with no adjudication fabricated. It renders as
   an unchecked "unadjudicated partial round" finding, and it still needs a
   settlement before promotion.
-- One replay check runs before any refusal of the record's state, so a
-  retry stays a no-op after a cancellation and after the close that follows
-  it. Every field is compared, carried findings included, so a different
-  `--carry` is a different instruction.
-  - An exact replay with the same explicit `--at` matches anywhere in history.
-  - Ignoring `--at`, a retry matches only the most recent directive, even
-    after the head has moved.
-  - The same words given again after a different instruction (A, B, A) are
-    a renewed instruction and are recorded.
+- One replay check, `priorDirective`, runs before anything is derived from
+  the live stage and before any refusal of the record's state. It
+  recognizes a command from the record alone, against each recorded entry's
+  own source stage and transition index. It compares every field the
+  instruction recorded, including `carry_requested`: the explicit `--carry`
+  IDs, stored apart from the carry the writer derives. A different
+  `--carry` is therefore a different command, and later state never changes
+  what a replay matches.
+  - An exact replay with the same explicit `--at` matches anywhere in
+    history.
+  - Without `--at`, a retry matches only the most recent directive, even
+    after the run has moved on.
+  - A renewal is given a new `--at`; A, B, A records the renewed A.
   - After a cancellation, any other directive is still refused.
-- No directive may strand evidence. A redirect away from the open stage, or a
-  reopen of a stage the run has already entered, is refused while that
-  stage has a round receipted but neither adjudicated nor exhausted. That
-  includes a partly filled multi-slot round. Resolve the round through the
-  default flow first.
+- No evidence is orphaned. A directive that leaves the open stage, or
+  reopens a stage the run has already entered, without ending it is refused
+  while that stage still has unresolved evidence. Unresolved means a round
+  being collected, or a finding received in a never-adjudicated (exhausted)
+  round that no directive carries. End the stage explicitly (`--end`) to
+  carry such findings, or resolve the round through the default flow first.
 - A directive that ends a stage withdraws, in the same write, any upward
   override of that stage that no pass has fulfilled (`cancel-workflow`
   withdraws every one). The revocation and an intervention name the

@@ -344,6 +344,11 @@
               "round": { "type": "integer", "minimum": 1 }
             }
           },
+          "carry_requested": {
+            "description": "Optional: the finding ids the instruction itself asked to carry (--carry), kept apart from the carry the writer computes, so a replay of the instruction is recognized from the record alone and a different request is a different instruction. Absent when none was requested. Each id is unique and also appears in carried_findings (a semantic check).",
+            "type": "array",
+            "items": { "type": "string", "pattern": "^(challenge|review)-r[1-9][0-9]*-[a-z0-9-]+-[1-9][0-9]*$" }
+          },
           "carried_findings": {
             "description": "Open findings of an ended stage carried across. They render as unchecked deferred findings with this directive as the carry reason and need a settlement before promotion. Each carries exactly one priority (a semantic check): adjudicated_priority, the priority its round adjudicated; or reported_priority, the finder's own priority for a finding received in a round that could never be adjudicated because another configured finder exhausted its retries (a recorded slot_failures entry). A reported carry is never also adjudicated.",
             "type": "array",

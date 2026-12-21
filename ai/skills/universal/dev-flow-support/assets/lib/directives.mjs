@@ -58,7 +58,7 @@ export const RUN_STAGES = Object.freeze(['kickoff', 'claim', 'explore', 'plan', 
 // The content a chain digest authenticates (everything but seq/prev_digest/digest).
 export const DIRECTIVE_CONTENT_FIELDS = Object.freeze([
   'kind', 'actor', 'instruction', 'source', 'at', 'head', 'transition_index',
-  'from_stage', 'to_stage', 'ended_stages', 'cap', 'carried_findings',
+  'from_stage', 'to_stage', 'ended_stages', 'cap', 'carried_findings', 'carry_requested',
 ])
 
 const ORDER = Object.fromEntries(RUN_STAGES.map((stage, index) => [stage, index]))
@@ -107,6 +107,14 @@ export function directiveShapeErrors(directive, location = 'directive') {
       errors.push(`${location}.cap: extend-cap requires {stage: challenge|review|integration, round >= 1}`)
     }
   } else if (cap !== null) errors.push(`${location}.cap: must be null for ${kind}`)
+  // The explicitly requested carries: unique, and each one actually carried.
+  if (directive.carry_requested !== undefined) {
+    const carriedIds = new Set(Array.isArray(directive.carried_findings) ? directive.carried_findings.map((entry) => entry?.finding_id) : [])
+    if (!Array.isArray(directive.carry_requested) || new Set(directive.carry_requested).size !== directive.carry_requested.length ||
+        directive.carry_requested.some((id) => !carriedIds.has(id))) {
+      errors.push(`${location}.carry_requested: must list distinct finding ids, each also in carried_findings`)
+    }
+  }
   if (!Array.isArray(directive.carried_findings)) {
     errors.push(`${location}.carried_findings: must be an array`)
   } else {
