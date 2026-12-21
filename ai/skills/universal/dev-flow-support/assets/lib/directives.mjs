@@ -383,7 +383,10 @@ export function epochBoundary(run, stage) {
 //     until a directive reopens the stage, after which the next round is;
 //   - every round is numbered run-wide, so a ceiling stays run-wide and an
 //     old round's receipt can never satisfy a new epoch.
-// Returns { next } (a round number) or { next: null, exhausted } (the round).
+// Returns { next } (a round number), with `pending` set when that round has
+// receipted evidence still awaiting adjudication; or { next: null, exhausted }.
+// No epoch boundary may be placed above a pending round: the engine would
+// exclude it while this rule still admitted it (the writer's directive check).
 export function nextConfidenceRound(run, stage, adjudicatedRounds, slots) {
   const pattern = new RegExp(`^${stage}-r([1-9][0-9]*)-(.+)$`)
   const add = (map, round, slot) => map.set(round, new Set([...(map.get(round) ?? []), slot]))
@@ -408,7 +411,7 @@ export function nextConfidenceRound(run, stage, adjudicatedRounds, slots) {
     if (round > boundary) return { next: null, exhausted: round }
     round += 1
   }
-  return { next: round }
+  return { next: round, ...(received.has(round) && !adjudicated.has(round) ? { pending: round } : {}) }
 }
 
 // Every finding carried by a directive, in directive order, first carry wins.

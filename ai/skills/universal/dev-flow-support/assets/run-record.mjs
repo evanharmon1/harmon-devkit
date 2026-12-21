@@ -1049,7 +1049,9 @@ function replayed(read) {
 
 // A cancelled workflow accepts only the abandoning close and plain notes.
 function refuseAfterCancel(record, command) {
-  if (['close', 'intervention'].includes(command)) return
+  // `directive` applies the cancellation rule itself, after recognizing an
+  // exact replay of an instruction already recorded (the cancellation's own).
+  if (['close', 'intervention', 'directive'].includes(command)) return
   const { cancelled } = replayed(() => directiveState(record))
   if (cancelled) throw new Refusal(`the workflow was cancelled by ${directiveLabel(cancelled)}; only \`close --outcome abandoned\` remains`)
 }
@@ -1591,7 +1593,6 @@ const MUTATORS = {
   // same instruction against the same open stage is a no-op, so a session
   // interrupted after this write can re-run it safely.
   directive(record, args, context) {
-    if (record.outcome !== null) throw new Refusal(`run already ended with outcome ${record.outcome}`)
     if (!DIRECTIVE_KINDS.includes(args.kind)) throw new UsageError(`--kind must be one of ${DIRECTIVE_KINDS.join(', ')}`)
     for (const name of ['actor', 'instruction', 'source']) {
       if (typeof args[name] !== 'string' || !/\S/.test(args[name])) throw new UsageError(`--${name} is required`)
@@ -1602,13 +1603,8 @@ const MUTATORS = {
       throw new UsageError('--cap-stage and --cap-round are given together, for extend-cap only')
     }
     if (args.kind === 'extend-cap' && !/^[1-9][0-9]*$/.test(args['cap-round'])) throw new UsageError('--cap-round must be a positive integer')
-    guardTimestamp(record, args.at)
     const index = record.stage_transitions.length - 1
     const open = record.stage_transitions[index]
-    if (isBefore(args.at, open.entered_at)) throw new Refusal(`${args.at} is before the open stage ${open.stage} began (${open.entered_at})`)
-    const state = replayed(() => directiveState(record))
-    if (state.cancelled) throw new Refusal(`the workflow was cancelled by ${directiveLabel(state.cancelled)}; no directive follows it`)
-    const runDir = join(context.root, 'runs', record.run_id)
     const ended = listFlag(args, 'end') ?? (args.kind === 'stop-stage' ? [open.stage] : [])
     const content = {
       kind: args.kind, actor: args.actor, instruction: args.instruction, source: args.source, at: args.at, head: args.head,
@@ -1616,27 +1612,52 @@ const MUTATORS = {
       cap: args.kind === 'extend-cap' ? { stage: args['cap-stage'], round: Number(args['cap-round']) } : null,
       carried_findings: [],
     }
+    const runDir = join(context.root, 'runs', record.run_id)
     const shape = directiveShapeErrors(content, 'directive').filter((error) => !error.includes('carried_findings'))
     if (shape.length > 0) throw new UsageError(shape.join('; '))
-    // An order the lifecycle cannot carry out is refused before anything is
-    // persisted, naming the destinations that are reachable (harmon-devkit#1008).
-    const unroutable = replayed(() => directiveRouteRefusal(record, content))
-    if (unroutable) throw new Refusal(`${content.kind} ${unroutable}`)
     content.carried_findings = carriedFor(record, runDir, ended, listFlag(args, 'carry') ?? [])
-    const carryErrors = directiveShapeErrors(content, 'directive')
-    if (carryErrors.length > 0) throw new Refusal(carryErrors.join('; '))
-    // A replay after a crash is the same instruction on the same open stage.
-    // Compared before the head check: the fix push that follows a directive
-    // moves the head, and must not turn a retry into a refusal. An exact
-    // replay (the same explicit --at) is a no-op wherever it sits in history;
-    // ignoring `at`, only the most recent directive can be the one being
-    // retried — the same words given again after a different instruction
-    // (A, B, A) are a renewed instruction and are recorded.
+    // The one replay check, before any refusal of the record's current state
+    // (ended run, cancellation, route, stranding, head), so a session
+    // interrupted after the write — a cancellation and the close after it
+    // included — can always re-run its command. Every field is compared,
+    // carried findings too: a different --carry is a different instruction.
+    // An exact replay (the same explicit --at) matches anywhere in history;
+    // ignoring `at`, only the most recent directive can be the one retried —
+    // the same words given again after a different instruction (A, B, A) are
+    // a renewed instruction. It also precedes the head check: the fix push
+    // that follows a directive moves the head.
     const comparable = (entry, withAt) => canonicalJson(Object.fromEntries(DIRECTIVE_CONTENT_FIELDS
       .filter((field) => withAt || field !== 'at').map((field) => [field, entry[field]])))
     const history = record.directives ?? []
     if (context.atExplicit && history.some((entry) => comparable(entry, true) === comparable(content, true))) return null
     if (history.length > 0 && comparable(history.at(-1), false) === comparable(content, false)) return null
+    if (record.outcome !== null) throw new Refusal(`run already ended with outcome ${record.outcome}`)
+    guardTimestamp(record, args.at)
+    if (isBefore(args.at, open.entered_at)) throw new Refusal(`${args.at} is before the open stage ${open.stage} began (${open.entered_at})`)
+    const state = replayed(() => directiveState(record))
+    if (state.cancelled) throw new Refusal(`the workflow was cancelled by ${directiveLabel(state.cancelled)}; no directive follows it`)
+    // An order the lifecycle cannot carry out is refused before anything is
+    // persisted, naming the destinations that are reachable (harmon-devkit#1008).
+    const unroutable = replayed(() => directiveRouteRefusal(record, content))
+    if (unroutable) throw new Refusal(`${content.kind} ${unroutable}`)
+    // No new epoch boundary over live evidence: a redirect away from the open
+    // stage, or a reopen of a stage the run has entered, is refused while that
+    // stage has a round receipted but neither adjudicated nor exhausted. The
+    // default progress path stays open to resolve it. Ended stages are carried
+    // (or refused) by carriedFor below.
+    if (content.to_stage !== null) {
+      const guarded = [content.from_stage, content.to_stage].filter((stage) => CONFIDENCE_STAGES.has(stage) && !ended.includes(stage) &&
+        (stage === content.from_stage || record.stage_transitions.some((transition) => transition.stage === stage)))
+      for (const stage of guarded) {
+        const slots = existsSync(join(runDir, 'policy.json')) ? [...resolvedSlots(record, runDir, stage)] : []
+        const { pending } = nextConfidenceRound(record, stage, adjudicatedRounds(runDir, stage), slots)
+        if (pending !== undefined) {
+          throw new Refusal(`${stage} round ${pending} is receipted but neither adjudicated nor exhausted; a directive that ${stage === content.from_stage ? 'redirects the run away from' : 'reopens'} ${stage} would open a new epoch above it and strand it — adjudicate it, or record its exhausted slots, through the default flow first`)
+        }
+      }
+    }
+    const carryErrors = directiveShapeErrors(content, 'directive')
+    if (carryErrors.length > 0) throw new Refusal(carryErrors.join('; '))
     const { head } = branchHead(runDir)
     if (head !== args.head) {
       throw new Refusal(`--head ${args.head} is not the branch head ${head}; the instruction was given against another head — confirm it with the operator at ${head}`)

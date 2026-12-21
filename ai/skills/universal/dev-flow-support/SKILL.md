@@ -139,11 +139,21 @@ run-record.mjs directive --slate ID --session ID --run-id ID \
   the finder's own priority, with no adjudication fabricated. It renders as
   an unchecked "unadjudicated partial round" finding, and it still needs a
   settlement before promotion.
-- An exact replay with the same explicit `--at` is a no-op wherever it
-  appears in history. Ignoring `--at`, a retry matches only the most recent
-  directive, even after the head has moved, so a session interrupted after
-  the write can safely run it again. The same words given again after a
-  different instruction (A, B, A) are a renewed instruction and are recorded.
+- One replay check runs before any refusal of the record's state, so a
+  retry stays a no-op after a cancellation and after the close that follows
+  it. Every field is compared, carried findings included, so a different
+  `--carry` is a different instruction.
+  - An exact replay with the same explicit `--at` matches anywhere in history.
+  - Ignoring `--at`, a retry matches only the most recent directive, even
+    after the head has moved.
+  - The same words given again after a different instruction (A, B, A) are
+    a renewed instruction and are recorded.
+  - After a cancellation, any other directive is still refused.
+- No directive may strand evidence. A redirect away from the open stage, or a
+  reopen of a stage the run has already entered, is refused while that
+  stage has a round receipted but neither adjudicated nor exhausted. That
+  includes a partly filled multi-slot round. Resolve the round through the
+  default flow first.
 - A directive that ends a stage withdraws, in the same write, any upward
   override of that stage that no pass has fulfilled (`cancel-workflow`
   withdraws every one). The revocation and an intervention name the

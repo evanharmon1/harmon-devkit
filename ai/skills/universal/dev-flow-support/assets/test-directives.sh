@@ -134,15 +134,16 @@ write_plan() {
     ' >"$state/slates/$slate/plan.json"
 }
 
-(cd "$repo" && node "$writer" lock acquire --slate s1 --session alice --issues 21,22,23,24,25) >"$tmp/token"
+(cd "$repo" && node "$writer" lock acquire --slate s1 --session alice --issues 21,22,23,24,25,26) >"$tmp/token"
 token="$(cat "$tmp/token")"
 [[ "$token" =~ ^[0-9a-f]{64}$ ]] || fail "lock acquire printed no token"
-write_plan s1 21:run-d 22:run-e 23:run-f 24:run-g 25:run-h
+write_plan s1 21:run-d 22:run-e 23:run-f 24:run-g 25:run-h 26:run-i
 new_run run-d
 new_run run-e
 new_run run-f
 new_run run-g
 new_run run-h
+new_run run-i
 
 # The fixture issue has no GitHub identity, so the best-effort stage-label
 # projection reports a skip on stderr after each committed write; drop only that.
@@ -433,6 +434,19 @@ pass "the exit engine refuses to dispatch a directive-ended stage and accepts th
 # -- cancel-workflow is final ---------------------------------------------------
 rr directive --run-id run-e --kind cancel-workflow --actor maintainer --source 'operator session dec21' \
     --instruction 'Cancel this run.' --head "$(head_of run-e)" --at 2026-01-01T00:06:00Z >/dev/null
+cancel=(directive --run-id run-e --kind cancel-workflow --actor maintainer --source 'operator session dec21'
+    --instruction 'Cancel this run.' --head "$(head_of run-e)" --at 2026-01-01T00:06:00Z)
+cp "$e_run" "$tmp/e-cancelled.json"
+[ "$(rr "${cancel[@]}")" = "no change (already recorded)" ] || fail "an exact replay of the cancellation was refused or appended"
+# The ordinary retry, without --at, matches the latest directive too.
+[ "$(rr "${cancel[@]:0:${#cancel[@]}-2}")" = "no change (already recorded)" ] || fail "a retry of the cancellation without --at was refused or appended"
+# A different --carry is a different instruction: refused after cancellation, never silently dropped.
+expect_refused "cancellation retried with a different carry" "refused:" \
+    rr "${cancel[@]}" --carry review-r1-codex-cli-1
+expect_refused "new directive after cancel" "cancelled by directive #1" \
+    rr directive --run-id run-e --kind move-to-stage --to-stage implement --actor maintainer --source s --instruction i \
+    --head "$(head_of run-e)" --at 2026-01-01T00:06:30Z
+cmp -s "$e_run" "$tmp/e-cancelled.json" || fail "a replay or refused directive after cancel changed run.json"
 expect_refused "transition after cancel" "cancelled by directive #1" \
     rr transition --run-id run-e --stage implement --exit x --at 2026-01-01T00:07:00Z
 expect_refused "cap authorization after cancel" "cancelled by directive #1" \
@@ -441,7 +455,10 @@ expect_refused "escalated close after cancel" "it ends only as abandoned" \
     rr close --run-id run-e --outcome escalated --exit cancelled --at 2026-01-01T00:07:00Z
 rr close --run-id run-e --outcome abandoned --exit "cancelled by directive #1" --at 2026-01-01T00:07:00Z >/dev/null
 [ "$(jq -r .outcome "$e_run")" = abandoned ] || fail "the cancelled run did not close abandoned"
-pass "after cancel-workflow nothing is entered or authorized, and the run ends only as abandoned"
+cp "$e_run" "$tmp/e-closed.json"
+[ "$(rr "${cancel[@]}")" = "no change (already recorded)" ] || fail "an exact replay of the cancellation after close was refused"
+cmp -s "$e_run" "$tmp/e-closed.json" || fail "a replay after close changed run.json"
+pass "after cancel-workflow nothing is entered or authorized, the run ends only as abandoned, and an exact replay of the cancellation stays a no-op"
 
 # -- the validator: tampering, removal, replay and epoch rules ----------------
 validate() { node "$validator" run "$1" --receipts "$1" --adjudication "$state/runs/run-d/adjudications/challenge-r1.json" 2>&1; }
@@ -712,5 +729,45 @@ jq '.directives[0].carried_findings[0].reported_priority = "P2"' "$g_run" >"$gre
 out="$(node "$renderer" deferred-findings --record "$grecord" 2>&1)" && fail "the renderer accepted a rescaled partial carry: $out"
 grep -qF "never rescales" <<<"$out" || fail "wrong rejection for a rescaled partial carry: $out"
 pass "a stop over a finder-exhausted round carries its received findings unadjudicated (with or without findings), refuses ordinary unadjudicated rounds, and replays, validates, renders and advances"
+
+# -- a redirect never strands a round still being collected ------------------
+# challenge r1 is receipted but neither adjudicated nor exhausted. Moving away
+# from challenge, or reopening it, would open a new epoch above that round:
+# the engine would exclude it while the writer still admitted it. Both are
+# refused before anything is persisted; the default progress path stays open
+# so the round can still be resolved.
+i_run="$state/runs/run-i/run.json"
+for step in "claim:kicked:00:01" "implement:claimed:00:02" "verify:implemented:00:03" "challenge:verified:00:04"; do
+    IFS=: read -r stage exit mm ss <<<"$step"
+    rr transition --run-id run-i --stage "$stage" --exit "$exit" --at "2026-01-01T00:${mm}:${ss}Z" >/dev/null
+done
+jq '.receipts += [{kind: "pass", file: "challenge-r1-codex-adversarial"}]' "$i_run" >"$tmp/i.json" && mv "$tmp/i.json" "$i_run"
+stranding="challenge round 1 is receipted but neither adjudicated nor exhausted"
+for finders in '["codex-adversarial"]' '["codex-adversarial","copilot-adversarial"]'; do
+    printf '{"stages":{"challenge":{"finders":%s}}}\n' "$finders" >"$state/runs/run-i/policy.json"
+    cp "$i_run" "$tmp/i-before.json"
+    expect_refused "redirect away from a pending round ($finders)" "$stranding" \
+        rr directive --run-id run-i --kind move-to-stage --to-stage implement --actor maintainer --source s \
+        --instruction 'Go fix first.' --head "$(head_of run-i)" --at 2026-01-01T00:00:05Z
+    cmp -s "$i_run" "$tmp/i-before.json" || fail "a refused redirect changed run.json"
+done
+# Leaving by the default flow is still open; reopening the pending stage by directive is not.
+rr transition --run-id run-i --stage implement --exit "fixing" --at 2026-01-01T00:00:06Z >/dev/null
+cp "$i_run" "$tmp/i-before.json"
+expect_refused "reopen above a pending round" "$stranding" \
+    rr directive --run-id run-i --kind move-to-stage --to-stage challenge --actor maintainer --source s \
+    --instruction 'Back to challenge.' --head "$(head_of run-i)" --at 2026-01-01T00:00:07Z
+cmp -s "$i_run" "$tmp/i-before.json" || fail "a refused reopen changed run.json"
+# The progress path resolves the round; afterwards the same redirect is recorded.
+rr transition --run-id run-i --stage verify --exit green --at 2026-01-01T00:00:08Z >/dev/null
+rr transition --run-id run-i --stage challenge --exit green --at 2026-01-01T00:00:09Z >/dev/null
+[ "$(jq -c '.stage_transitions[-1].epoch.number' "$i_run")" = 1 ] || fail "the default re-entry did not continue epoch 1"
+mkdir -p "$state/runs/run-i/adjudications"
+jq -n '{schema: 2, run_id: "run-i", stage: "challenge", round: 1, reviewed_head: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", adjudications: []}' \
+    >"$state/runs/run-i/adjudications/challenge-r1.json"
+rr directive --run-id run-i --kind move-to-stage --to-stage implement --actor maintainer --source s \
+    --instruction 'Go fix first.' --head "$(head_of run-i)" --at 2026-01-01T00:00:10Z >/dev/null ||
+    fail "the redirect was refused after its round was adjudicated"
+pass "a redirect away from, or a reopen of, a stage with a round still being collected is refused before persistence; the progress path stays open and resolves it"
 
 echo "test-directives: all checks passed"
