@@ -9,13 +9,17 @@ Run by scripts/test-verify-ci-parity.sh (task test:verify-ci-parity). Covers:
     streams through, a failing task fails the pipeline, durations are per
     group, the slowest group is named, and the invoked aggregate is excluded;
   - a synthetic variable reaches a child task under --verbose;
-  - colored marker lines, and names that are not plain identifiers ignored.
+  - a scripted transcript at controlled times: a group queued behind a worker
+    is timed from its first command, a second command never resets it,
+    failed and unfinished groups, a task with no command, colored lines,
+    replayed or nested output, non-identifier names, and the step summary.
 Standard library only.
 """
 
 from __future__ import annotations
 
 import importlib.util
+import io
 import os
 import re
 import shutil
@@ -24,6 +28,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 FILTER = ROOT / "scripts" / "ci-skill-timings.py"
@@ -125,20 +130,66 @@ class ConcurrentFixture(unittest.TestCase):
         self.assertIn("probe-value", timed.stdout)
 
 
-class Parsing(unittest.TestCase):
-    def test_colored_markers_identifiers_and_monotonic_ordering(self) -> None:
-        ticks = iter([0.0, 0.5, 1.0, 1.5, 9.0, 9.5, 12.0])
-        recorder = timings.Timings(clock=lambda: next(ticks))
-        recorder.observe('task: "test:project:skills" started')
-        recorder.observe('\x1b[32mtask: "a" started\x1b[0m')
-        recorder.observe('task: "b" started')
-        recorder.observe('\x1b[1;31mtask: "b" failed: exit status 1\x1b[0m')
-        recorder.observe('task: "a" finished')
-        recorder.observe('task: "x|`](evil)" started')
-        recorder.observe('task: [a] echo task: "c" started')
-        rows = recorder.rows()
-        self.assertEqual([(name, event) for name, _, event in rows], [("a", "finished"), ("b", "failed")])
-        self.assertEqual([seconds for _, seconds, _ in rows], [8.5, 7.5])
+class Transcript(unittest.TestCase):
+    """The filter end to end on a scripted verbose transcript at controlled times."""
+
+    # (time, line): b is announced at 0 but queued behind a worker until 6; a
+    # runs two commands; c fails before running any; e never ends; grouped or
+    # nested output after a group ends, an unannounced name, and a name that is
+    # not a plain identifier are all ignored.
+    LINES = [
+        (0, 'task: "test:project:skills" started'),
+        (0, '\x1b[32mtask: "a" started\x1b[0m'),
+        (0, 'task: "b" started'),
+        (0, 'task: "c" started'),
+        (0, 'task: "e" started'),
+        (1, '\x1b[32mtask: [a] echo one\x1b[0m'),
+        (4, 'task: [a] echo task: "b" finished'),
+        (6, 'task: "a" finished'),
+        (6, 'task: [b] ./run-b'),
+        (9, '\x1b[1;31mtask: "b" failed: exit status 1\x1b[0m'),
+        (9, 'task: "c" failed: precondition not met'),
+        (10, 'task: [b] echo replayed grouped output'),
+        (10, 'task: [d] echo never announced'),
+        (10, 'task: "x|`](evil)" started'),
+        (10, 'task: [x|`](evil)] echo injected'),
+        (11, 'task: [e] sleep forever'),
+        (12, 'task: "test:project:skills" failed: exit status 1'),
+    ]
+
+    def run_transcript(self) -> tuple[str, str]:
+        now = [0.0]
+        lines = iter(self.LINES)
+
+        class Feed:
+            def readline(self) -> bytes:
+                try:
+                    now[0], line = next(lines)
+                except StopIteration:
+                    return b""
+                return f"{line}\n".encode()
+
+        directory = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, directory, True)
+        summary = directory / "summary.md"
+        out = io.BytesIO()
+        with mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary)}):
+            self.assertEqual(timings.main(Feed(), out, clock=lambda: now[0]), 0)
+        return out.getvalue().decode(), summary.read_text(encoding="utf-8")
+
+    def test_groups_run_from_first_command_to_their_end(self) -> None:
+        log, summary = self.run_transcript()
+        self.assertTrue(log.startswith("".join(f"{line}\n" for _, line in self.LINES)), "input streams through unchanged")
+        report = log[log.index("== test-skills groups:"):].splitlines()
+        self.assertEqual(report, [
+            "== test-skills groups: 0m12s elapsed; slowest: a 0m05s, b 0m03s, e 0m01s ==",
+            "     0m05s  finished    a",
+            "     0m03s  failed      b",
+            "     0m01s  unfinished  e",
+        ])
+        self.assertEqual(summary.splitlines()[-3:], ["| `a` | 0m05s | finished |", "| `b` | 0m03s | failed |", "| `e` | 0m01s | unfinished |"])
+        self.assertNotIn("evil", summary)
+        self.assertNotIn("test:project:skills`", summary)
 
 
 if __name__ == "__main__":

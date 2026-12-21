@@ -1464,9 +1464,24 @@ function carriedIndex(record) {
   return new Map(record.run ? carriedFindings(record.run).map((entry) => [entry.finding_id, entry]) : [])
 }
 
+// A finding carried at its adjudicated priority is rendered from the
+// adjudication it was carried out of: without that row it would silently drop
+// out of every actionable projection, so a missing source is an error, as a
+// partial carry's missing pass already is. Reported-only carries are checked
+// by partialCarriedRows.
+function requireCarriedSources(rows, carried) {
+  const present = new Set(rows.map((row) => row.entry.finding_id))
+  for (const [id, carry] of carried) {
+    if (carry.reported_priority !== undefined || present.has(id)) continue
+    fail(`${id}: carried by ${directiveLabel(carry.directive)} at ${carry.adjudicated_priority} but no supplied adjudication holds it — a carried finding needs its source adjudication`)
+  }
+}
+
 function deferredRows(record, carried = carriedIndex(record)) {
+  const index = buildFindingIndex(record)
+  requireCarriedSources(index, carried)
   return [
-    ...buildFindingIndex(record).filter((row) => row.entry.disposition === 'defer' || carried.has(row.entry.finding_id)),
+    ...index.filter((row) => row.entry.disposition === 'defer' || carried.has(row.entry.finding_id)),
     ...partialCarriedRows(record),
   ]
 }
@@ -1820,6 +1835,7 @@ function renderBlockerComment(record, options = {}) {
   const finalBlockedRound =
     blockedStageRows.length > 0 ? Math.max(...blockedStageRows.map((row) => row.round)) : null
   const carried = carriedIndex(record)
+  requireCarriedSources(rows, carried)
   const unresolved = rows.filter((row) => {
     const deferredAndUnsettled = (row.entry.disposition === 'defer' || carried.has(row.entry.finding_id)) && !settlements.has(row.entry.finding_id)
     const finalRoundGating =

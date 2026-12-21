@@ -7,17 +7,23 @@ The Build workflow's test-skills job runs
 
 under `shell: bash` (GitHub runs it with `-eo pipefail`), so the job still fails
 exactly when the task fails: this filter never decides the exit status. Every
-input line is written to stdout as it arrives. Task's verbose mode prints
-`task: "NAME" started`, `task: "NAME" finished` and `task: "NAME" failed: ...`
-around each task's actual execution (concurrent tasks interleave; grouped
-command output only arrives at the end), so the time between a task's start
-and end lines on a monotonic clock is its run time.
+input line is written to stdout as it arrives.
 
-At end of input it prints the run's elapsed time and every group slowest
-first, excluding the invoked aggregate (the first task to start), which always
-spans the whole run; with GITHUB_STEP_SUMMARY set, a brief table goes there
-too. Only task names matching a plain identifier are recognized, so test
-output cannot inject Markdown. Standard library only.
+Task's verbose mode announces `task: "NAME" started` as soon as a dependency is
+scheduled, before it waits for a TASK_CONCURRENCY worker, so that line is not
+when the work began (on a live run a group announced at 15:53:00 ran its first
+command at 16:04:51). A group's time therefore runs from its first command line,
+`task: [NAME] ...`, which Task prints unbuffered as the command starts, to its
+`task: "NAME" finished` or `failed: ...` line; a later command never resets it.
+Only a name Task announced and has not yet ended can start a timer, so nested
+or grouped output replayed after a group finishes is not mistaken for a start,
+and a task that never ran a command is not timed.
+
+At end of input it prints the run's elapsed time and every timed group slowest
+first, excluding the invoked aggregate (the first task announced), which spans
+the whole run; with GITHUB_STEP_SUMMARY set, a brief table goes there too.
+Only task names matching a plain identifier are recognized, so test output
+cannot inject Markdown. Standard library only.
 """
 
 from __future__ import annotations
@@ -28,7 +34,9 @@ import sys
 import time
 
 ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
-MARKER = re.compile(r'^task: "(?P<name>[A-Za-z0-9:._-]+)" (?P<event>started|finished|failed)\b')
+NAME = r"[A-Za-z0-9:._-]+"
+MARKER = re.compile(rf'^task: "(?P<name>{NAME})" (?P<event>started|finished|failed)\b')
+COMMAND = re.compile(rf"^task: \[(?P<name>{NAME})\] ")
 
 
 def duration(seconds: float) -> str:
@@ -40,32 +48,44 @@ class Timings:
     def __init__(self, clock=time.monotonic) -> None:
         self.clock = clock
         self.began = clock()
-        self.started: dict[str, float] = {}
+        self.announced: list[str] = []
+        self.ran: dict[str, float] = {}
         self.ended: dict[str, tuple[float, str]] = {}
 
     def observe(self, line: str) -> None:
-        match = MARKER.match(ANSI.sub("", line).strip())
-        if not match:
+        text = ANSI.sub("", line).strip()
+        marker = MARKER.match(text)
+        if marker:
+            name, event = marker["name"], marker["event"]
+            if event == "started":
+                if name not in self.announced:
+                    self.announced.append(name)
+            elif name in self.ran and name not in self.ended:
+                self.ended[name] = (self.clock(), event)
             return
-        name, event, now = match["name"], match["event"], self.clock()
-        if event == "started":
-            self.started.setdefault(name, now)
-        elif name in self.started and name not in self.ended:
-            self.ended[name] = (now, event)
+        command = COMMAND.match(text)
+        if command:
+            name = command["name"]
+            if name in self.announced and name not in self.ran and name not in self.ended:
+                self.ran[name] = self.clock()
 
     def rows(self) -> list[tuple[str, float, str]]:
-        """Every group but the invoked aggregate, slowest first."""
+        """Every timed group but the invoked aggregate, slowest first."""
         end = self.clock()
-        rows = [
-            (name, self.ended.get(name, (end, ""))[0] - start, self.ended.get(name, (end, "unfinished"))[1])
-            for name, start in list(self.started.items())[1:]
-        ]
+        aggregate = self.announced[0] if self.announced else None
+        rows = []
+        for name, start in self.ran.items():
+            if name == aggregate:
+                continue
+            stop, event = self.ended.get(name, (end, "unfinished"))
+            rows.append((name, stop - start, event))
         return sorted(rows, key=lambda row: (-row[1], row[0]))
 
 
-def main() -> int:
-    timings = Timings()
-    stdin, stdout = sys.stdin.buffer, sys.stdout.buffer
+def main(stdin=None, stdout=None, clock=time.monotonic) -> int:
+    stdin = stdin or sys.stdin.buffer
+    stdout = stdout or sys.stdout.buffer
+    timings = Timings(clock)
     for raw in iter(stdin.readline, b""):
         stdout.write(raw)
         stdout.flush()

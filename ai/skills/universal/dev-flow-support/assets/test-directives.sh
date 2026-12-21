@@ -338,6 +338,26 @@ jq '.receipts += [{kind: "pass", file: "challenge-r1-codex-adversarial"}]
     "$f_run" >"$tmp/f.json" && mv "$tmp/f.json" "$f_run"
 expect_refused "leaving with an override owed" "an upward override of challenge round 2 (maintainer) is outstanding" \
     rr transition --run-id run-f --stage implement --exit stopping --at 2026-01-01T00:06:00Z
+# A redirect that leaves challenge open withdraws the grant by the same
+# admission rule as dispatch: routed to implement (off the route) it is
+# revoked in the same write and the run can leave; routed to review (on the
+# way) it stays. Both probes run on a snapshot, restored before the stop below.
+cp "$f_run" "$tmp/f-granted.json"
+rr directive --run-id run-f --kind move-to-stage --to-stage review --actor maintainer --source 'operator session dec21' \
+    --instruction 'Then go to review.' --head "$(head_of run-f)" --at 2026-01-01T00:05:30Z >/dev/null ||
+    fail "a redirect on the way past challenge was refused"
+jq -e '.upward_overrides[0].revocation == null' "$f_run" >/dev/null || fail "a grant on the route was withdrawn"
+cp "$tmp/f-granted.json" "$f_run"
+rr directive --run-id run-f --kind move-to-stage --to-stage implement --actor maintainer --source 'operator session dec21' \
+    --instruction 'Go fix it first.' --head "$(head_of run-f)" --at 2026-01-01T00:05:30Z >/dev/null ||
+    fail "a redirect off the route was refused"
+jq -e '.upward_overrides[0].revocation == {actor: "maintainer", instruction: "superseded by directive #0 (move-to-stage by maintainer): Go fix it first.", at: "2026-01-01T00:05:30Z"}
+    and (.interventions[-1].note == "revoked upward override: challenge round 2 (maintainer): superseded by directive #0 (move-to-stage by maintainer)")' \
+    "$f_run" >/dev/null || fail "an off-route redirect left the grant outstanding: $(jq -c '.upward_overrides' "$f_run")"
+rr transition --run-id run-f --stage implement --exit "directive #0 destination" --at 2026-01-01T00:05:40Z >/dev/null ||
+    fail "the run could not follow the redirect"
+cp "$tmp/f-granted.json" "$f_run"
+pass "a redirect withdraws an upward override it takes off the route in the same write, and keeps one on the way"
 rr directive --run-id run-f --kind stop-stage --to-stage review --actor maintainer --source 'operator session dec21' \
     --instruction 'Skip the extra pass; go to review.' --head "$(head_of run-f)" --at 2026-01-01T00:06:00Z >/dev/null
 jq -e '.upward_overrides[0].revocation == {actor: "maintainer", instruction: "superseded by directive #0 (stop-stage by maintainer): Skip the extra pass; go to review.", at: "2026-01-01T00:06:00Z"}
@@ -546,6 +566,33 @@ ledger: $ledger"
 grep -qF -- 'Fix it \| then go to review' <<<"$line" || fail "an instruction pipe was not escaped: $line"
 grep -qF -- '| **Next** | default flow — no pending directive; never re-enter challenge without a newer directive |' <<<"$ledger" ||
     fail "the ledger's Next row does not carry the ended stage: $ledger"
+# A carry at its adjudicated priority whose source adjudication is not supplied
+# is an error on every actionable projection, never an empty unsettled list:
+# for a run.json supplied with no adjudication at all (here with the verdict
+# and policy blocker-comment needs), and for partial data that omits the
+# carried round while supplying others.
+nosource="$tmp/record-nosource"
+cp -R "$record" "$nosource"
+rm "$nosource/adjudications/challenge-r1.json" "$nosource/passes/challenge-r1-codex-cli.json"
+alone="$tmp/record-alone"
+mkdir -p "$alone"
+cp "$source_root/ai/schemas/fixtures/run.schema/valid/directives-extend-cap-then-stop.json" "$alone/run.json"
+cp "$record/policy.json" "$record/verdict.json" "$alone/"
+for which in alone nosource; do
+    for command in deferred-findings readiness-input blocker-comment; do
+        dir="$alone"
+        [ "$which" = alone ] || dir="$nosource"
+        out="$(node "$renderer" "$command" --record "$dir" --head "$(printf '2%.0s' {1..40})" 2>&1)" &&
+            fail "$which $command rendered a carried finding without its source adjudication: $out"
+        if [ "$which" = alone ]; then
+            grep -qF 'needs its source adjudication' <<<"$out" || fail "$which $command failed for another reason: $out"
+        else
+            grep -qE 'needs its source adjudication|no supplied adjudication document adjudicates' <<<"$out" ||
+                fail "$which $command failed for another reason: $out"
+        fi
+    done
+done
+pass "a carried adjudicated finding without its source adjudication is refused by every actionable projection"
 jq '.settlements += [{finding_id: "challenge-r1-codex-cli-1", disposition: "fix", settled_at: "2026-08-30T13:08:00Z", reference: {type: "sha", value: "c0ffeec0ffeec0ffeec0ffeec0ffeec0ffeec0ff"}}]' \
     "$record/run.json" >"$tmp/run.json" && mv "$tmp/run.json" "$record/run.json"
 deferred="$(render deferred-findings)" || fail "a carried finding's settlement was refused: $deferred"

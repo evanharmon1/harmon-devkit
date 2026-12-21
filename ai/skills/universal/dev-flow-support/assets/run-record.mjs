@@ -1763,15 +1763,17 @@ const MUTATORS = {
     }
     record.directives = appendChain(record.directives ?? [], DIRECTIVE_CONTENT_FIELDS, content)
     const label = directiveLabel(record.directives.at(-1))
-    // An unfulfilled upward override of a stage this directive ends (every
-    // stage, for cancel-workflow) would hold the run in that stage forever:
-    // leaving it waits on the extra pass, and an ended stage admits no pass.
-    // The newer human instruction supersedes the grant, so it is withdrawn
-    // in this same write, attributed to the directive. A pass already
-    // receipted for it was adjudicated above (carriedFor), which spent it.
-    const superseded = content.kind === 'cancel-workflow'
-      ? [...new Set((record.upward_overrides ?? []).map((entry) => entry.stage))]
-      : ended
+    // An unfulfilled upward override of a stage this directive closes (ends,
+    // or every stage on cancel-workflow) or routes the run away from would
+    // hold the run in that stage forever: leaving it waits on the extra pass,
+    // and such a stage admits no pass. The newer human instruction supersedes
+    // the grant, so it is withdrawn in this same write, attributed to the
+    // directive — by the admission rule every dispatch surface uses
+    // (stageClosedBy, offRouteDirective), read on the record as it now
+    // stands. A grant on the way to the destination stays. A pass already
+    // receipted for it was adjudicated or carried above, which spent it.
+    const superseded = [...new Set((record.upward_overrides ?? []).map((entry) => entry.stage))]
+      .filter((stage) => replayed(() => stageClosedBy(record, stage) ?? offRouteDirective(record, stage)))
     for (const stage of superseded) {
       for (const grant of outstandingOverrides(record, runDir, stage)) {
         if (isBefore(content.at, grant.at)) throw new Refusal(`${label} at ${content.at} predates the upward override of ${stage} round ${grant.round} it would withdraw (${grant.at})`)

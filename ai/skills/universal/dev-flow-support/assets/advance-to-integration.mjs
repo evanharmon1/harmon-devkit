@@ -85,10 +85,17 @@ async function main(o, bind) {
   // A persisted human directive (harmon-devkit#1008) may have ended a
   // confidence stage: it is then neither owed nor verdict-gated, and the
   // directive is the recorded authority for leaving it.
-  const { directiveState, directiveLabel } = await import(pathToFileURL(join(support, 'lib/directives.mjs')).href)
+  const { directiveState, directiveLabel, offRouteDirective, offRouteReason } = await import(pathToFileURL(join(support, 'lib/directives.mjs')).href)
   let directed
   try { directed = directiveState(record) } catch (error) { stop(EXIT.blocked, error.message) }
   if (directed.cancelled) stop(EXIT.blocked, `the workflow was cancelled by ${directiveLabel(directed.cancelled)}`)
+  // A pending destination is honored before any gate, PR or record write, on
+  // entry and on resume alike: the stage this command enters next (security
+  // from a confidence stage, integration from security or on resume) must be
+  // on the way there, by the admission rule every dispatch surface uses.
+  const entering = ['security', 'integration'].includes(active) ? 'integration' : 'security'
+  const offRoute = offRouteDirective(record, entering)
+  if (offRoute) stop(EXIT.blocked, offRouteReason(offRoute, entering))
   const owed = (name) => caps[name] > 0 && !directed.ended.has(name)
 
   // An open draft at exactly this head, or the chain stops.
