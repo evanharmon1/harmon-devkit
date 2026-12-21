@@ -220,6 +220,52 @@ for bad in "$policy_dir/absent.json" "$policy_dir/v3.json" "$policy_dir/old.json
     [ ! -s "$stub_argv" ] || fail "codex ran for a refused projection $bad"
 done
 grep -Fq 'schema v3 projection' <<<"$(run challenge --policy "$policy_dir/v3.json" || true)" || fail "v3 refusal unexplained"
+# max and ultra are runner effort levels a registry finder may carry: the
+# projection's value runs, and never blocks an explicit flag (#942 r1-4).
+for level in max ultra; do
+    jq --arg e "$level" '.finder_models.challenge[0].effort = $e | .finder_models.challenge[0].requested_effort = $e |
+        .finder_models.challenge[0].effort_source = "registry"' "$policy_dir/deep.json" >"$policy_dir/$level.json"
+    : >"$stub_argv"
+    out="$(run challenge --policy "$policy_dir/$level.json")" || fail "a $level projection was refused: $out"
+    [ "$(cat "$stub_argv")" = "STUB-ARGS: exec review --model gpt-6-astra --config model_reasoning_effort=$level -" ] ||
+        fail "the $level effort did not reach codex: $(cat "$stub_argv")"
+    : >"$stub_argv"
+    out="$(run challenge --policy "$policy_dir/$level.json" --reasoning high)" || fail "an explicit flag over $level was refused: $out"
+    grep -Fq "explicit --reasoning; overrides policy-resolved $level (registry)" <<<"$out" ||
+        fail "the explicit effort did not win over $level: $out"
+done
+
+echo "==> --finder: the selected slug is filled, reported and looked up as itself, bound to this runner (#942)"
+# A registry alias of the Codex runner: another slug on the same target.
+jq '.finders += [(.finders[] | select(.slug == "codex-adversarial") | .slug = "codex-deep" | .display_name = "Codex Deep")]' \
+    "${repo}/agent-registry.json" >"$policy_dir/registry.json"
+jq '.finder_models.challenge[0].finder = "codex-deep" | .finder_models.challenge[0].cli_model = "gpt-6-luna" |
+    .finder_models.challenge[0].model = "luna" | .finder_models.challenge[0].tier = "economy"' \
+    "$policy_dir/deep.json" >"$policy_dir/alias.json"
+: >"$stub_argv"
+out="$(run challenge --finder codex-deep --finder-registry "$policy_dir/registry.json" --policy "$policy_dir/alias.json")" ||
+    fail "a registry alias of the Codex runner was refused: $out"
+grep -Fq '==> codex-deep: model gpt-6-luna [policy: role-tier → luna (economy)]' <<<"$out" ||
+    fail "the header does not name the selected slug and its own policy entry: $out"
+[ "$(cat "$stub_argv")" = "STUB-ARGS: exec review --model gpt-6-luna --config model_reasoning_effort=xhigh -" ] ||
+    fail "the alias's own policy entry did not run: $(cat "$stub_argv")"
+# The default slug's entry does not answer for the alias.
+status=0
+out="$(run challenge --finder codex-deep --finder-registry "$policy_dir/registry.json" --policy "$policy_dir/deep.json")" || status=$?
+[ "$status" -eq 2 ] && grep -Fq "resolves no challenge finder 'codex-deep'" <<<"$out" ||
+    fail "the alias borrowed the default finder's policy entry (rc $status): $out"
+# Bindings that are not this runner's, or not this stage's, refuse before codex.
+for bad in "challenge --finder codex-verification" "challenge --finder copilot-adversarial" \
+    "challenge --finder codex-cloud" "challenge --finder nonesuch" "review --finder codex-deep"; do
+    status=0
+    : >"$stub_argv"
+    # shellcheck disable=SC2086 # deliberate word-splitting of each case
+    out="$(run $bad --finder-registry "$policy_dir/registry.json")" || status=$?
+    [ "$status" -eq 2 ] && [ ! -s "$stub_argv" ] || fail "'$bad' was not refused before codex (rc $status): $out"
+done
+status=0
+out="$(run challenge --finder-registry "$policy_dir/registry.json")" || status=$?
+[ "$status" -eq 2 ] || fail "--finder-registry without --finder was accepted"
 grep -Fq 'carries no finder_models' <<<"$(run challenge --policy "$policy_dir/old.json" || true)" || fail "old projection refusal unexplained"
 
 echo "==> invalid runtime options and unknown flags fail before codex"

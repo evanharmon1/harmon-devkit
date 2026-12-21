@@ -7,6 +7,7 @@
 # Usage:
 #   finder-review.sh <review|challenge> <tool>
 #                    [--policy <projection.json>] [--model <model>]
+#                    [--finder <slug> [--finder-registry <file>]]
 #                    [--reasoning <level>]
 #                    [--envelope --model <model> --run-id <id> --head <sha>
 #                     --stage <stage> --round <n> --slot <finder>
@@ -98,7 +99,7 @@ script_dir="$(cd "$(dirname "$0")" && pwd)"
 cd "$script_dir/.."
 
 usage() {
-    echo "usage: $0 <review|challenge> <tool> [--policy <projection.json>] [--model <model>] [--reasoning <level>] [--envelope --model <model> --run-id <id> --head <sha> --stage <stage> --round <n> --slot <finder> --tier <tier> --record-dir <dir> [--registry <file>]] [--profile standardize --release <release> --frozen-render <bundle>] [--base <ref>|--uncommitted|--commit <sha>] [focus text ...]" >&2
+    echo "usage: $0 <review|challenge> <tool> [--policy <projection.json>] [--finder <slug> [--finder-registry <file>]] [--model <model>] [--reasoning <level>] [--envelope --model <model> --run-id <id> --head <sha> --stage <stage> --round <n> --slot <finder> --tier <tier> --record-dir <dir> [--registry <file>]] [--profile standardize --release <release> --frozen-render <bundle>] [--base <ref>|--uncommitted|--commit <sha>] [focus text ...]" >&2
 }
 
 # shellcheck source=scripts/lib/review-scope.sh
@@ -128,9 +129,39 @@ esac
 producer_model=
 explicit_reasoning=
 policy_file=
+finder_slug=
+finder_registry=
 scope_args=()
 while [ $# -gt 0 ]; do
     case "$1" in
+    --finder | --finder-registry)
+        if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+            echo "$1 requires exactly one non-empty value" >&2
+            exit 2
+        fi
+        if [ "$1" = --finder ]; then
+            [ -z "$finder_slug" ] || {
+                echo "--finder may be specified only once" >&2
+                exit 2
+            }
+            finder_slug="$2"
+        else
+            [ -z "$finder_registry" ] || {
+                echo "--finder-registry may be specified only once" >&2
+                exit 2
+            }
+            # Relative to the caller's directory, like --policy below.
+            case "$2" in
+            /*) finder_registry="$2" ;;
+            *) finder_registry="${OLDPWD:-.}/$2" ;;
+            esac
+            [ -f "$finder_registry" ] || {
+                echo "--finder-registry is not a file: $2" >&2
+                exit 2
+            }
+        fi
+        shift 2
+        ;;
     --policy)
         if [ -n "$policy_file" ] || [ "$#" -lt 2 ] || [ -z "$2" ]; then
             echo "--policy requires exactly one non-empty path" >&2
@@ -221,6 +252,16 @@ case "$MODE" in
 challenge) slug="${TOOL}-adversarial" ;;
 review) slug="${TOOL}-verification" ;;
 esac
+# --finder names the registry finder this pass fills when it is not the
+# tool's default slug (a registry alias bound to this runner's target): the
+# header, the policy lookup and an envelope pass all use it. Its registry is
+# --finder-registry — the one the dispatcher validated the selection against
+# — never a widened --registry, which stays an envelope flag.
+if [ -n "$finder_registry" ] && [ -z "$finder_slug" ]; then
+    echo "--finder-registry validates a --finder binding; give --finder too" >&2
+    exit 2
+fi
+[ -z "$finder_slug" ] || slug="$finder_slug"
 
 # Which model and effort this pass uses, and why (harmon-devkit#942): an
 # explicit --model, else the --policy projection's resolved CLI model, else the
@@ -254,7 +295,7 @@ if [ -n "$fp_effort" ]; then
 elif [ -n "$fp_policy_requested_effort" ]; then
     finder_effort_note="$fp_policy_requested_effort NOT APPLIED [$fp_effort_source]"
 fi
-registry="${envelope_registry:-agent-registry.json}"
+registry="${finder_registry:-${envelope_registry:-agent-registry.json}}"
 command -v jq >/dev/null 2>&1 || {
     echo "jq is required to resolve '$slug' against $registry." >&2
     exit 2
@@ -282,6 +323,9 @@ actual_target="$(printf '%s' "$finder_entry" | jq -r '.invocation.target')"
     echo "Reconcile $registry with the Taskfile rather than guessing which one is right." >&2
     exit 2
 }
+# A --finder slug is held to the same binding rule codex-review.sh applies
+# (scripts/lib/finder-policy.sh): kind, stage and target, not the target alone.
+[ -z "$finder_slug" ] || finder_binding_check "$registry" "$slug" "$MODE" "$TOOL"
 
 case "$TOOL" in
 copilot)

@@ -99,10 +99,32 @@ try {
   r = resolve('', {}, gap);
   assert.deepEqual([entry(r, 'challenge', 'codex-adversarial').model, entry(r, 'challenge', 'codex-adversarial').model_source], [null, 'unresolved']);
   assert.ok(r.warnings.some((w) => w.code === 'finder-model-unresolved'));
-  // A model the harness has no CLI id for cannot be selected by its runner.
+  // A model the harness has no CLI id for cannot be selected by its runner:
+  // an explicit pin stays fail-closed...
   const noId = structuredClone(registry);
   delete noId.families.find((f) => f.slug === 'gpt').models.find((m) => m.slug === 'luna').cli_ids;
   assert.match(resolve('[finder.codex-adversarial]\nmodel = "luna"', {}, noId).errors.join(), /no codex-cli CLI id/);
+  // ...while a derived (role-tier) one is projected as what actually runs —
+  // the runner's default — naming the model it could not select (#942 r1-2).
+  const noSolId = structuredClone(registry);
+  delete noSolId.families.find((f) => f.slug === 'gpt').models.find((m) => m.slug === 'sol').cli_ids;
+  r = resolve('', {}, noSolId);
+  assert.deepEqual(r.errors, []);
+  const fallback = entry(r, 'challenge', 'codex-adversarial');
+  assert.deepEqual([fallback.model, fallback.cli_model, fallback.tier, fallback.model_source, fallback.unselectable_model],
+    [null, null, null, 'no-cli-id', 'sol']);
+  assert.ok(r.warnings.some((w) => w.code === 'finder-model-no-cli-id' && w.finder === 'codex-adversarial'));
+  assert.ok(!r.disclosures.some((d) => d.code === 'off-profile-finder-model'));
+  // A non-array (or entry-less) family model list is no tier evidence, never
+  // a crash: derived models are unresolved and pins are refused (#942 r1-1).
+  for (const broken of ['broken', { sol: {} }, null, [null, 'x']]) {
+    const malformed = structuredClone(registry);
+    malformed.families.find((f) => f.slug === 'gpt').models = broken;
+    r = resolve('', {}, malformed);
+    assert.deepEqual([entry(r, 'challenge', 'codex-adversarial').model, entry(r, 'challenge', 'codex-adversarial').model_source],
+      [null, 'unresolved'], JSON.stringify(broken));
+    assert.match(resolve('[finder.codex-adversarial]\nmodel = "sol"', {}, malformed).errors.join(), /not a model of .*\(models: none\)/);
+  }
   // An unlisted override is a warning, not an error (a per-run --add-finder can list it).
   assert.ok(resolve('[finder.copilot-verification]\neffort = "low"').warnings.some((w) => w.code === 'finder-override-unused'));
   console.log('finder-models: the family cross-check refuses, effort without an axis is disclosed, gaps are warned');
@@ -192,6 +214,21 @@ try {
   assert.equal(json.finder_models.challenge[0].cli_model, 'gpt-6.1-sol');
   assert.deepEqual(json.finder_policy.overrides, {});
   assert.ok(!json.disclosures.some((d) => d.code === 'off-profile-finder-model'));
+  // A branch whose own [finder.*] block is invalid learns it from the branch
+  // diagnostics alone: the governing projection, its errors, disclosures,
+  // governing inputs and exit status are the base's (#942 r1-3).
+  const badBranch = write('bad-branch.toml', `${policyText}\n[finder.codex-adversarial]\nmodel = "opus"\n`);
+  const mergeBaseArgs = ['--merge-base-policy', base, '--registry', regFile, '--merge-base-registry', regFile, '--json'];
+  out = cli('--policy', badBranch, ...mergeBaseArgs);
+  assert.notEqual(out.status, 1, out.stdout);
+  json = JSON.parse(out.stdout);
+  const governing = JSON.parse(cli('--policy', base, ...mergeBaseArgs).stdout);
+  assert.deepEqual(json.cross_validation.errors, []);
+  assert.match(json.branch_cross_validation.errors.join(), /\[finder\.codex-adversarial\]\.model names model "opus".*family "gpt"/);
+  assert.deepEqual(json.finder_models, governing.finder_models);
+  assert.deepEqual(json.disclosures, governing.disclosures);
+  assert.deepEqual(json.governing_inputs, governing.governing_inputs);
+  assert.deepEqual(governing.branch_cross_validation.errors, []);
   console.log('finder-models: the CLI projection, its refusals and the merge-base rule hold');
 } finally {
   rmSync(scratch, { recursive: true, force: true });

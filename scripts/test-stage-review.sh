@@ -49,6 +49,12 @@ for arg in "$@"; do
     [ "$prev" != --policy ] || cp "$arg" "${STUB_POLICY_COPY:?}"
     prev="$arg"
 done
+# STUB_MUTATE=<file>: the first runner edits the working tree mid-run, the
+# concurrent move a multi-finder run must notice.
+if [ -n "${STUB_MUTATE:-}" ] && [ ! -e "${STUB_MUTATE}.done" ]; then
+    printf 'moved\n' >>"$STUB_MUTATE"
+    : >"${STUB_MUTATE}.done"
+fi
 exit "${STUB_STATUS:-0}"
 STUB
         chmod +x "$dir/scripts/$runner"
@@ -227,7 +233,7 @@ echo "==> no policy at the base: the built-in finder runs with its script defaul
 bare="$tmp/bare"
 make_fixture "$bare" no
 dispatch "$bare" challenge
-[ "$rc" -eq 0 ] && grep -q '^codex-review.sh \[challenge\]$' "$log" || fail "no-policy run wrong (rc $rc): $(cat "$log") $out"
+[ "$rc" -eq 0 ] && grep -Eq '^codex-review\.sh \[challenge\] \[--finder\] \[codex-adversarial\] \[--finder-registry\] \[[^]]*/agent-registry\.json\]$' "$log" || fail "no-policy run wrong (rc $rc): $(cat "$log") $out"
 grep -Fq 'no .devflow.toml at' <<<"$out" || fail "the no-policy fallback is silent: $out"
 dispatch "$bare" challenge --rigor deep
 [ "$rc" -eq 2 ] && [ ! -s "$log" ] || fail "--rigor without a policy was not refused: $out"
@@ -265,8 +271,111 @@ git_t -C "$old" commit -qm 'test: an older reader'
 git -C "$old" checkout -q feature
 git_t -C "$old" rebase -q main
 dispatch "$old" challenge
-[ "$rc" -eq 0 ] && grep -q '^codex-review.sh \[challenge\]$' "$log" || fail "old-reader run wrong (rc $rc): $(cat "$log") $out"
+[ "$rc" -eq 0 ] && grep -Eq '^codex-review\.sh \[challenge\] \[--finder\] \[codex-adversarial\] \[--finder-registry\] \[[^]]*/agent-registry\.json\]$' "$log" || fail "old-reader run wrong (rc $rc): $(cat "$log") $out"
 grep -Fq 'predates per-finder model and effort' <<<"$out" || fail "the old-reader fallback is silent: $out"
+
+echo "==> each runner is handed the selected slug and the BASE registry it was validated against (#942 r1-7, r1-8)"
+alias_repo="$tmp/alias"
+make_fixture "$alias_repo"
+git -C "$alias_repo" checkout -q main
+jq '.finders += [(.finders[] | select(.slug == "codex-adversarial") | .slug = "codex-deep" | .display_name = "Codex Deep")]' \
+    "$alias_repo/agent-registry.json" >"$tmp/alias-reg.json"
+cp "$tmp/alias-reg.json" "$alias_repo/agent-registry.json"
+perl -0pi -e 's/finders = \["codex-adversarial"\]/finders = ["codex-deep"]/' "$alias_repo/.devflow.toml"
+git -C "$alias_repo" add -A
+git_t -C "$alias_repo" commit -qm 'test: an alias of the Codex runner'
+git -C "$alias_repo" checkout -q feature
+git_t -C "$alias_repo" rebase -q main
+# The working tree's registry forgets the alias: dispatch must not consult it.
+jq 'del(.finders[] | select(.slug == "codex-deep"))' "$tmp/alias-reg.json" >"$alias_repo/agent-registry.json"
+dispatch "$alias_repo" challenge
+git -C "$alias_repo" checkout -q -- agent-registry.json
+[ "$rc" -eq 0 ] || fail "the alias run exited $rc: $out"
+grep -Eq '^codex-review\.sh \[challenge\] \[--policy\] \[[^]]*\] \[--finder\] \[codex-deep\] \[--finder-registry\] \[[^]]*\]$' "$log" ||
+    fail "the alias was not handed to the Codex runner as itself: $(cat "$log")"
+[ "$(finder_model challenge codex-deep cli_model)" = gpt-6.1-sol ] || fail "the alias has no policy entry of its own: $(cat "$copy")"
+
+echo "==> no registry at the base: the built-in finder runs on defaults; registry-dependent selections are refused (#942 r1-6)"
+noreg="$tmp/noreg"
+make_fixture "$noreg"
+git -C "$noreg" checkout -q main
+git -C "$noreg" rm -q agent-registry.json
+git_t -C "$noreg" commit -qm 'test: no registry at the base'
+git -C "$noreg" checkout -q feature
+git_t -C "$noreg" rebase -q main
+cp "$repo/agent-registry.json" "$noreg/agent-registry.json" # an untrusted working-tree copy
+dispatch "$noreg" challenge
+[ "$rc" -eq 0 ] && [ "$(cat "$log")" = "codex-review.sh [challenge]" ] ||
+    fail "the registry-less base did not fall back to the built-in finder (rc $rc): $(cat "$log") $out"
+grep -Fq 'no agent-registry.json at' <<<"$out" || fail "the missing-registry fallback is silent: $out"
+dispatch "$noreg" challenge --finder codex-adversarial
+[ "$rc" -eq 2 ] && [ ! -s "$log" ] && grep -Fq 'needs an agent-registry.json' <<<"$out" ||
+    fail "an explicit finder was validated against the working tree (rc $rc): $out"
+git -C "$noreg" checkout -q main
+perl -0pi -e 's/finders = \["codex-adversarial"\]/finders = ["copilot-adversarial"]/' "$noreg/.devflow.toml"
+git -C "$noreg" add .devflow.toml
+git_t -C "$noreg" commit -qm 'test: a non-built-in finder with no registry'
+git -C "$noreg" checkout -q feature
+git_t -C "$noreg" rebase -q main
+dispatch "$noreg" challenge
+[ "$rc" -eq 2 ] && [ ! -s "$log" ] && grep -Fq "'copilot-adversarial' needs an agent-registry.json" <<<"$out" ||
+    fail "a registry-dependent configured finder ran with no registry (rc $rc): $out"
+rm -f "$noreg/agent-registry.json"
+
+echo "==> no default branch: explicit --commit/--uncommitted run policy-free; a candidate policy is never trusted (#942 r1-5)"
+remoteless="$tmp/remoteless"
+git init -q -b develop "$remoteless"
+mkdir -p "$remoteless/scripts/lib"
+cp "$work/scripts/stage-review.sh" "$work/scripts/codex-review.sh" "$work/scripts/finder-review.sh" "$remoteless/scripts/"
+cp "$work/scripts/lib/review-scope.sh" "$remoteless/scripts/lib/"
+printf 'one\n' >"$remoteless/app.txt"
+git -C "$remoteless" add -A
+git_t -C "$remoteless" commit -qm 'test: develop only'
+printf 'two\n' >"$remoteless/app.txt"
+git_t -C "$remoteless" commit -qam 'test: reviewed commit'
+reviewed="$(git -C "$remoteless" rev-parse HEAD)"
+printf 'three\n' >"$remoteless/app.txt"
+dispatch "$remoteless" challenge --uncommitted
+[ "$rc" -eq 0 ] && [ "$(cat "$log")" = "codex-review.sh [challenge] [--uncommitted]" ] ||
+    fail "--uncommitted without a default branch did not run policy-free (rc $rc): $(cat "$log") $out"
+dispatch "$remoteless" challenge --commit HEAD
+[ "$rc" -eq 0 ] && [ "$(cat "$log")" = "codex-review.sh [challenge] [--commit] [$reviewed]" ] ||
+    fail "--commit without a default branch did not run policy-free on the pinned SHA (rc $rc): $(cat "$log") $out"
+dispatch "$remoteless" challenge
+[ "$rc" -eq 2 ] && [ ! -s "$log" ] || fail "the auto scope ran with no base to read a policy from (rc $rc): $out"
+cp "$repo/.devflow.toml" "$remoteless/.devflow.toml"
+for scope in --uncommitted "--commit HEAD"; do
+    # shellcheck disable=SC2086 # deliberate word-splitting of each case
+    dispatch "$remoteless" challenge $scope
+    [ "$rc" -eq 2 ] && [ ! -s "$log" ] && grep -Fq 'cannot govern its own review' <<<"$out" ||
+        fail "a candidate .devflow.toml was trusted with no base ($scope, rc $rc): $out"
+done
+git -C "$remoteless" add .devflow.toml
+git_t -C "$remoteless" commit -qm 'test: a committed candidate policy'
+dispatch "$remoteless" challenge --commit HEAD
+[ "$rc" -eq 2 ] && [ ! -s "$log" ] || fail "a committed candidate policy was trusted with no base (rc $rc): $out"
+
+echo "==> a preview is refused, never run and never counted as a review (#942 r1-9)"
+: >"$log"
+rc=0
+out="$(cd "$work" && STUB_LOG="$log" STUB_POLICY_COPY="$copy" FINDER_REVIEW_DRY_RUN=1 ./scripts/stage-review.sh challenge \
+    --finder copilot-adversarial 2>&1)" || rc=$?
+[ "$rc" -eq 2 ] && [ ! -s "$log" ] && grep -Fq 'a preview, which is not a review' <<<"$out" ||
+    fail "a preview ran or counted as a review (rc $rc): $(cat "$log") $out"
+
+echo "==> a multi-finder run stops when the review subject moves between finders (#942 r1-10)"
+: >"$log"
+rm -f "$work/moved.txt" "$work/moved.txt.done"
+rc=0
+out="$(cd "$work" && STUB_LOG="$log" STUB_POLICY_COPY="$copy" STUB_MUTATE="$work/moved.txt" ./scripts/stage-review.sh challenge \
+    --finder codex-adversarial --finder copilot-adversarial 2>&1)" || rc=$?
+rm -f "$work/moved.txt" "$work/moved.txt.done"
+[ "$rc" -eq 1 ] && [ "$(wc -l <"$log")" -eq 1 ] && grep -Fq 'the review subject changed while codex-adversarial ran' <<<"$out" ||
+    fail "a moved subject was not detected before the next finder (rc $rc): $(cat "$log") $out"
+# --commit is handed on as its SHA, the same subject for every finder.
+dispatch "$work" challenge --commit HEAD --finder codex-adversarial --finder copilot-adversarial
+[ "$rc" -eq 0 ] && [ "$(grep -c "\[--commit\] \[$(git -C "$work" rev-parse HEAD)\]" "$log")" -eq 2 ] ||
+    fail "--commit was not pinned to one SHA for every finder (rc $rc): $(cat "$log")"
 
 echo "==> usage errors run nothing"
 for args in "--finder" "--finder Bad_Slug" "--focus" "--bogus" "--policy $tmp/absent.json"; do

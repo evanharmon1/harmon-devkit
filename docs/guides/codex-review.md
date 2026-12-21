@@ -329,7 +329,13 @@ commit on the branch cannot govern a later one's review) supplies
 policy reader, so a change cannot choose the finders, models or effort that
 review it. Where that revision has no policy, no registry, or a reader that
 predates per-finder resolution, the runners keep their script defaults and
-the dispatcher says so. A `--policy <projection.json>` is the caller's own
+the dispatcher says so. With no registry there, only the stage's built-in
+Codex finder (`codex-adversarial` / `codex-verification`) can run; a
+`--finder`, or a configured finder other than that one, is refused rather than
+validated against the working tree. In a checkout with no default branch to
+take a merge base with, an explicit `--commit` or `--uncommitted` scope still
+runs on script defaults when nothing reviewed carries a `.devflow.toml`; one
+that does is refused, never trusted. A `--policy <projection.json>` is the caller's own
 resolution (`devflow-policy.mjs resolve --registry … --json`) and is used as
 given — including for its finder list, so a `--finder` it does not list is
 refused rather than added.
@@ -342,8 +348,15 @@ every runner as its focus. Every other flag passes through to the runner;
 `--model` and `--envelope` bind one finder and are refused when more than one
 runs. An `agent` finder has no local runner yet — the `/review` stage skill
 dispatches it as the challenger/reviewer role agent — so it is refused before
-anything runs; so is a `pr` finder. The task exits with the first failing
-finder's status, after every selected finder has run.
+anything runs; so is a `pr` finder. Each runner is handed the selected slug
+and the registry it was validated against (`--finder`, `--finder-registry`),
+so a registry alias of a runner is filled, reported and bound as itself. When
+more than one finder runs, the dispatcher fingerprints the review subject —
+`HEAD`, the base refs and the working tree — before the first and after each,
+and stops if it moved, so every finder of one run reviews the same change.
+The task exits with the first failing finder's status, after every selected
+finder has run. `FINDER_REVIEW_DRY_RUN=1` is refused: a preview is not a
+review, so preview one finder through its own task instead.
 
 **Every runner says what ran.** Before the CLI starts, each prints its
 finder, the model and the effort it is using, and where each came from:

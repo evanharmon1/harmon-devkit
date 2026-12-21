@@ -997,6 +997,34 @@ grep -Fq 'Additional focus from the invoker (weight it heavily): focus on rollba
     fail "a flag after --base leaked into the focus text: $(grep -E 'Additional focus' <<<"$out")"
 grep -Fq "relative to base branch 'main' (the merge-base diff main...HEAD)." <<<"$out" ||
     fail "the --base scope was lost: $(head -5 <<<"$out")"
+# --finder fills the selected slug, validated against --finder-registry (the
+# registry the dispatcher validated against), not the working tree's (#942).
+jq '.finders += [(.finders[] | select(.slug == "copilot-adversarial") | .slug = "copilot-alt" | .display_name = "Copilot Alt")]' \
+    "$repo/agent-registry.json" >"$tmp/alias-registry.json"
+! jq -e '.finders[] | select(.slug == "copilot-alt")' "$ework/agent-registry.json" >/dev/null ||
+    fail "fixture: the worktree registry must not know the alias"
+out="$(finder_dry --finder copilot-alt --finder-registry "$tmp/alias-registry.json" 2>"$tmp/herr")" ||
+    fail "a registry alias of the copilot runner was refused: $(cat "$tmp/herr")"
+grep -Fq 'finder: copilot-alt' <<<"$out" && grep -Fq '==> copilot-alt: model' "$tmp/herr" ||
+    fail "the alias was not filled and reported as itself: $out $(cat "$tmp/herr")"
+# Its policy entry is its own; the default slug's does not answer for it.
+jq '.finder_models.challenge[0].finder = "copilot-alt"' "$tmp/policy-model.json" >"$tmp/policy-alias.json"
+out="$(finder_dry --finder copilot-alt --finder-registry "$tmp/alias-registry.json" --policy "$tmp/policy-alias.json" 2>"$tmp/herr")" ||
+    fail "the alias's own policy entry was refused: $(cat "$tmp/herr")"
+grep -Fq 'command: copilot --model claude-sonnet-5-5 -p' <<<"$out" || fail "the alias's policy model did not run: $out"
+rc=0
+finder_dry --finder copilot-alt --finder-registry "$tmp/alias-registry.json" --policy "$tmp/policy-model.json" >/dev/null 2>&1 || rc=$?
+[ "$rc" -eq 2 ] || fail "the alias borrowed the default slug's policy entry (rc $rc)"
+# Without the validating registry the worktree's does not know it; bindings to
+# another runner or stage, and a registry without a slug, are refused.
+for bad in "--finder copilot-alt" "--finder codex-adversarial --finder-registry $tmp/alias-registry.json" \
+    "--finder copilot-verification --finder-registry $tmp/alias-registry.json" \
+    "--finder-registry $tmp/alias-registry.json"; do
+    rc=0
+    # shellcheck disable=SC2086 # deliberate word-splitting of each case
+    finder_dry $bad >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq 2 ] || fail "'$bad' was not refused (rc $rc)"
+done
 # A missing value for a scope flag is still a usage error.
 rc=0
 (cd "$ework" && PATH="$ebin:$PATH" FINDER_REVIEW_DRY_RUN=1 ./scripts/finder-review.sh challenge copilot --base) >/dev/null 2>&1 || rc=$?

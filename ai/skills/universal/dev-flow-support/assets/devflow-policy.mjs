@@ -4559,8 +4559,16 @@ export function validateSelectedFinders(
 // The one model of a family at a tier: the only one there, or the one marked
 // `default: true` where the family has two at that rung. null when none or
 // when two compete with no default (the registry validator refuses that).
+// A family's model list as an array of objects. registryShapeErrors leaves a
+// family's `models` optional and tolerates a non-array there (no tier
+// evidence), so every finder-model lookup reads it through this one guard
+// rather than calling array methods on whatever the registry holds.
+function familyModels(family) {
+  return Array.isArray(family?.models) ? family.models.filter((model) => model !== null && typeof model === "object") : [];
+}
+
 function familyModelAtTier(family, tier) {
-  const at = (family.models ?? []).filter((model) => sameTier(model.tier, tier));
+  const at = familyModels(family).filter((model) => sameTier(model.tier, tier));
   if (at.length === 1) return at[0];
   const defaults = at.filter((model) => model.default === true);
   return defaults.length === 1 ? defaults[0] : null;
@@ -4624,10 +4632,10 @@ export function resolveFinderModels(resolved, registryDoc) {
           errors.push(`${where} names model "${value}" for finder "${slug}", which declares no registry family to check it against`);
           return null;
         }
-        const model = (family.models ?? []).find((m) => m.slug === value);
+        const model = familyModels(family).find((m) => m.slug === value);
         if (!model) {
           errors.push(`${where} names model "${value}", which is not a model of finder "${slug}"'s family "${familySlug}" ` +
-            `(models: ${(family.models ?? []).map((m) => m.slug).join(", ") || "none"})`);
+            `(models: ${familyModels(family).map((m) => m.slug).join(", ") || "none"})`);
           return null;
         }
         return { model, source };
@@ -4651,11 +4659,23 @@ export function resolveFinderModels(resolved, registryDoc) {
         }
       }
       if (modelSource === null) modelSource = "unresolved"; // a pinned model was refused above
-      const cliModel = model !== null && harnessSlug !== null ? model.cli_ids?.[harnessSlug] ?? null : null;
+      const cliIds = model !== null && model.cli_ids !== null && typeof model.cli_ids === "object" ? model.cli_ids : {};
+      const cliModel = model !== null && harnessSlug !== null && typeof cliIds[harnessSlug] === "string" ? cliIds[harnessSlug] : null;
+      let unselectableModel = null;
       if (model !== null && harnessSlug !== null && cliModel === null) {
         const message = `finder "${slug}" (${stage}): model "${model.slug}" has no ${harnessSlug} CLI id in the registry, so its runner cannot select it`;
-        if (modelSource === "finder-override" || modelSource === "registry") errors.push(message);
-        else warnings.push({ code: "finder-model-no-cli-id", stage, finder: slug, message: `${message}; it keeps its default model` });
+        if (modelSource === "finder-override" || modelSource === "registry") {
+          // An explicit pin the runner cannot honour stays fail-closed.
+          errors.push(message);
+        } else {
+          // A derived model the runner cannot select is not what runs: the
+          // projection says what actually does (the runner's default), and
+          // names the model it could not select, so no claim outruns the run.
+          warnings.push({ code: "finder-model-no-cli-id", stage, finder: slug, message: `${message}; it keeps its default model` });
+          unselectableModel = model.slug;
+          model = null;
+          modelSource = "no-cli-id";
+        }
       }
       if (model !== null && roleTier !== null && (modelSource === "finder-override" || modelSource === "registry" || modelSource === "registry-tier") &&
           !sameTier(model.tier, roleTier)) {
@@ -4677,6 +4697,7 @@ export function resolveFinderModels(resolved, registryDoc) {
         model: model?.slug ?? null, cli_model: cliModel, tier: model?.tier ?? null, role_tier: roleTier,
         model_source: modelSource,
         effort: effortIgnored ? null : effort, requested_effort: effort, effort_source: effortSource,
+        ...(unselectableModel === null ? {} : { unselectable_model: unselectableModel }),
       });
     }
   }
@@ -4693,7 +4714,7 @@ export function resolveFinderModels(resolved, registryDoc) {
 // text report prints; render-dev-flow.mjs renders the same fields for the PR.
 function formatFinderModel(entry) {
   const model = entry.model === null
-    ? `harness default (${entry.model_source})`
+    ? `harness default (${entry.model_source}${entry.unselectable_model ? `: ${entry.unselectable_model} not selectable` : ""})`
     : `${entry.cli_model ?? entry.model} (${entry.model}, ${entry.tier}; ${entry.model_source})`;
   const effort = entry.requested_effort === null ? `default (${entry.effort_source})`
     : entry.effort === null ? `${entry.requested_effort} ignored (${entry.effort_source})`
@@ -4959,6 +4980,13 @@ function cliResolve(args) {
     try {
       const candidate = resolveV2WithSources(doc, candidateOptions(doc, mergeBaseDoc, resolutionOptions));
       const issues = crossValidate(candidate, branchRegistryDoc, taskTargets, { registrySupplied: true });
+      // The candidate's [finder.*] settings are checked against the candidate
+      // registry too, so a branch learns its override is invalid before it
+      // lands. Diagnostics only: nothing here reaches the governing
+      // finder_models, disclosures, governing inputs or exit status.
+      if (registryShapeErrors(branchRegistryDoc).length === 0) {
+        issues.push(...resolveFinderModels(candidate, branchRegistryDoc).errors);
+      }
       branchCrossValidation = {
         errors: issues.filter((e) => !e.startsWith("indeterminate:")),
         indeterminate: issues.filter((e) => e.startsWith("indeterminate:")),

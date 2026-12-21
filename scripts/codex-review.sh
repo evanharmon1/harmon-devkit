@@ -9,7 +9,7 @@
 #               coupling, operational failure modes, overdesign).
 #
 # Usage: codex-review.sh <review|challenge> [--repo-root <path>]
-#        [--policy <projection.json>]
+#        [--policy <projection.json>] [--finder <slug> [--finder-registry <file>]]
 #        [--model <model>] [--reasoning <level>] [--require-effort]
 #        [--envelope --run-id <id> --head <sha> --stage <stage> --round <n>
 #         --slot <finder> --tier <tier>
@@ -30,6 +30,11 @@
 # says which value came from where (scripts/lib/finder-policy.sh,
 # harmon-devkit#942). `task challenge` / `task review` resolve the projection
 # from the review's base revision and pass it here (scripts/stage-review.sh).
+# --finder <slug> names the registry finder this run fills (default: the
+# stage's codex-adversarial / codex-verification); it must be bound to this
+# runner's `<mode>:codex` target in --finder-registry (default: the reviewed
+# checkout's agent-registry.json), and it is the slug the header, the policy
+# lookup and an envelope pass use. --registry stays an envelope-only flag.
 #
 # --require-effort exits non-zero if the reported effort differs from the
 # request or is unknown. By default this is recorded and warned on stderr.
@@ -73,7 +78,7 @@ set -euo pipefail
 script_dir="$(cd "$(dirname "$0")" && pwd)"
 
 usage() {
-    echo "usage: $0 <review|challenge> [--repo-root <path>] [--policy <projection.json>] [--model <model>] [--reasoning <low|medium|high|xhigh|max|ultra>] [--require-effort] [--envelope --run-id <id> --head <sha> --stage <stage> --round <n> --slot <finder> --tier <tier> --record-dir <dir> [--registry <file>]] [--profile standardize --release <release> --frozen-render <bundle>] [--base <ref>|--uncommitted|--commit <sha>] [focus text ...]" >&2
+    echo "usage: $0 <review|challenge> [--repo-root <path>] [--policy <projection.json>] [--finder <slug> [--finder-registry <file>]] [--model <model>] [--reasoning <low|medium|high|xhigh|max|ultra>] [--require-effort] [--envelope --run-id <id> --head <sha> --stage <stage> --round <n> --slot <finder> --tier <tier> --record-dir <dir> [--registry <file>]] [--profile standardize --release <release> --frozen-render <bundle>] [--base <ref>|--uncommitted|--commit <sha>] [focus text ...]" >&2
     echo "--require-effort: fail on mismatched or unknown effective effort (default: warn and preserve CLI status)" >&2
 }
 
@@ -106,6 +111,8 @@ default_reasoning="high"
 explicit_model=""
 explicit_reasoning=""
 policy_file=""
+finder_slug=""
+finder_registry=""
 model_set=false
 reasoning_set=false
 review_args=()
@@ -166,6 +173,27 @@ while [ "$#" -gt 0 ]; do
         policy_file="$2"
         shift 2
         ;;
+    --finder | --finder-registry)
+        if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+            echo "$1 requires exactly one non-empty value" >&2
+            usage
+            exit 2
+        fi
+        if [ "$1" = --finder ]; then
+            [ -z "$finder_slug" ] || {
+                echo "--finder may be specified only once" >&2
+                exit 2
+            }
+            finder_slug="$2"
+        else
+            [ -z "$finder_registry" ] || {
+                echo "--finder-registry may be specified only once" >&2
+                exit 2
+            }
+            finder_registry="$2"
+        fi
+        shift 2
+        ;;
     --base | --commit | --profile | --release | --frozen-render | --run-id | --head | --stage | --round | --slot | --tier | --record-dir | --registry)
         [ $# -ge 2 ] || {
             echo "$1 requires a value" >&2
@@ -206,15 +234,34 @@ if [ -n "$policy_file" ]; then
     }
     policy_file="$(cd "$(dirname "$policy_file")" && pwd -P)/$(basename "$policy_file")"
 fi
+if [ -n "$finder_registry" ]; then
+    [ -n "$finder_slug" ] || {
+        echo "--finder-registry validates a --finder binding; give --finder too" >&2
+        exit 2
+    }
+    [ -f "$finder_registry" ] || {
+        echo "--finder-registry is not a file: $finder_registry" >&2
+        exit 2
+    }
+    finder_registry="$(cd "$(dirname "$finder_registry")" && pwd -P)/$(basename "$finder_registry")"
+fi
 
 # Which model and effort this run uses, and why — refused here, before any
 # Git work or model call, when the projection cannot answer for this finder.
 # shellcheck source=scripts/lib/finder-policy.sh
 . "$script_dir/lib/finder-policy.sh"
-case "$MODE" in
-challenge) fp_slug=codex-adversarial ;;
-review) fp_slug=codex-verification ;;
-esac
+# The finder this run fills: --finder (validated against --finder-registry,
+# else the reviewed checkout's registry, as bound to this runner's
+# `<mode>:codex` target), else the stage's default Codex finder.
+if [ -n "$finder_slug" ]; then
+    finder_binding_check "${finder_registry:-$repo_root/agent-registry.json}" "$finder_slug" "$MODE" codex
+    fp_slug="$finder_slug"
+else
+    case "$MODE" in
+    challenge) fp_slug=codex-adversarial ;;
+    review) fp_slug=codex-verification ;;
+    esac
+fi
 fp_policy_file="$policy_file"
 fp_stage="$MODE"
 fp_explicit_model="$explicit_model"
@@ -261,11 +308,9 @@ while [ $# -gt 0 ]; do
 done
 
 if [ "$envelope_mode" = true ]; then
-    case "$MODE" in
-    challenge) envelope_slug=codex-adversarial ;;
-    review) envelope_slug=codex-verification ;;
-    esac
-    review_envelope_prepare "$MODE" "$envelope_slug" codex-cli
+    # The pass is bound to the finder this run fills, the --finder one
+    # included, never a default name reconstructed from the mode.
+    review_envelope_prepare "$MODE" "$fp_slug" codex-cli
 else
     review_envelope_refuse_stray_flags
 fi

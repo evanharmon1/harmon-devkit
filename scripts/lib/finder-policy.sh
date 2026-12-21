@@ -69,10 +69,38 @@ finder_policy_lookup() {
     if [ -n "$fp_policy_cli_model" ] && ! [[ "$fp_policy_cli_model" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
         fp_fail "$file resolves an invalid model name for '$slug': $fp_policy_cli_model"
     fi
+    # The runners' own --reasoning vocabulary: the policy file names only
+    # low..xhigh, but a registry finder may carry max or ultra where its
+    # harness has those levels, and the reader passes that through.
     case "$fp_policy_effort" in
-    '' | low | medium | high | xhigh) ;;
+    '' | low | medium | high | xhigh | max | ultra) ;;
     *) fp_fail "$file resolves an invalid effort for '$slug': $fp_policy_effort" ;;
     esac
+}
+
+# finder_binding_check REGISTRY SLUG MODE TOOL — the one rule both runners
+# apply to the finder they are asked to fill (--finder): REGISTRY must
+# register SLUG as a local CLI finder of MODE whose invocation is this runner's
+# own `MODE:TOOL` target. A registry alias of a runner (another slug bound to
+# the same target) therefore passes and is filled, reported and bound as
+# itself; a slug bound to another runner, another stage, or an agent or PR
+# finder is refused before any model call. Exits 2 on refusal.
+finder_binding_check() {
+    local registry="$1" slug="$2" mode="$3" tool="$4" entry
+    [[ "$slug" =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]] || fp_binding_fail "--finder requires a registry finder slug, got '$slug'"
+    [ -f "$registry" ] && [ -r "$registry" ] || fp_binding_fail "$registry is not a readable registry to validate finder '$slug' against"
+    entry="$(jq -c --arg f "$slug" 'if (.finders | type) == "array" then [.finders[] | select(type == "object" and .slug == $f)] | .[0] // empty else empty end' "$registry" 2>/dev/null)" ||
+        fp_binding_fail "could not read $registry"
+    [ -n "$entry" ] || fp_binding_fail "'$slug' is not a registered finder in $registry"
+    jq -e --arg mode "$mode" --arg target "$mode:$tool" '
+      ((.kind // "cli") == "cli") and ((.surface // "local-cli") == "local-cli") and
+      (.invocation.target == $target) and
+      ((.stages | type) != "array" or (.stages | index($mode) != null))' <<<"$entry" >/dev/null ||
+        fp_binding_fail "finder '$slug' is not a local $mode finder bound to this runner's '$mode:$tool' target in $registry"
+}
+fp_binding_fail() {
+    echo "--finder: $*" >&2
+    exit 2
 }
 
 finder_policy_resolve() {
