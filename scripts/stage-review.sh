@@ -70,6 +70,7 @@ base_ref=""
 commit_ref=""
 explicit_model=false
 envelope=false
+builtin_fallback=false
 while [ "$#" -gt 0 ]; do
     case "$1" in
     --finder)
@@ -137,17 +138,20 @@ if [ -z "$policy_file" ]; then
     # ── Resolve the policy at the review's base revision ───────────────────
     # shellcheck source=scripts/lib/review-scope.sh
     . "$script_dir/lib/review-scope.sh"
-    # --commit reviews one commit, so its parent governs. Every other scope —
-    # --uncommitted included — reads the merge base with the default branch
-    # (or with --base): HEAD would let a branch commit a policy edit and then
-    # review only its uncommitted remainder under it.
+    # Every scope reads the merge base with the default branch (or with
+    # --base) — never the branch itself. HEAD would let a branch commit a
+    # policy edit and then review only its uncommitted remainder under it, and
+    # a --commit's parent would let an earlier commit on the same branch
+    # choose how a later one is reviewed. For --commit the merge base is taken
+    # from the reviewed commit; its diff scope stays that one commit.
+    anchor=HEAD
     if [ -n "$commit_ref" ]; then
-        rev="$(g rev-parse --verify --quiet "${commit_ref}^^{commit}" 2>/dev/null || true)"
-    else
-        default_base="${base_ref:-$(cd "$repo" && review_default_base)}"
-        [ -n "$default_base" ] || die "no base branch could be detected to read the policy from (no origin/HEAD, no local main or master); pass --base <ref>, or --policy"
-        rev="$(g merge-base "$default_base" HEAD 2>/dev/null || true)"
+        anchor="$(g rev-parse --verify --quiet "${commit_ref}^{commit}" 2>/dev/null || true)"
+        [ -n "$anchor" ] || die "--commit $commit_ref is not a commit; cannot find the base revision to read the policy from"
     fi
+    default_base="${base_ref:-$(cd "$repo" && review_default_base)}"
+    [ -n "$default_base" ] || die "no base branch could be detected to read the policy from (no origin/HEAD, no local main or master); pass --base <ref>, or --policy"
+    rev="$(g merge-base "$default_base" "$anchor" 2>/dev/null || true)"
     [ -n "$rev" ] || die "could not find the review's base revision to read the policy from; pass --base <ref>, or --policy"
     short="$(g rev-parse --short "$rev")"
     # A regular file at <rev>, or absent (return 1); anything else refuses.
@@ -252,11 +256,14 @@ elif [ "${#configured[@]}" -gt 0 ]; then
 elif [ -f "$list_source" ]; then
     die "the policy lists no $MODE finder ([stage.$MODE].finders is empty); name one with --finder <slug>"
 else
-    # No policy at all: the built-in default finder for the stage.
+    # No policy at all: the built-in default finder for the stage. It is this
+    # script's own fallback, not a registry lookup, so it runs the Codex
+    # runner directly — a --repo-root checkout need carry no registry.
     case "$MODE" in
     challenge) selected=(codex-adversarial) ;;
     review) selected=(codex-verification) ;;
     esac
+    builtin_fallback=true
 fi
 if [ "${#selected[@]}" -gt 1 ]; then
     [ "$explicit_model" = false ] || die "--model names one model, but ${#selected[@]} finders run (${selected[*]}); pick one with --finder"
@@ -264,10 +271,15 @@ if [ "${#selected[@]}" -gt 1 ]; then
 fi
 
 # ── How each runs — every one checked before any runs ───────────────────────
-[ -n "$registry_file" ] || registry_file="$repo/agent-registry.json"
-[ -f "$registry_file" ] || die "no agent-registry.json to look the $MODE finders up in"
 runners=()
-for slug in "${selected[@]}"; do
+if [ "$builtin_fallback" = true ]; then
+    runners=("${selected[0]}|codex")
+    selected=()
+else
+    [ -n "$registry_file" ] || registry_file="$repo/agent-registry.json"
+    [ -f "$registry_file" ] || die "no agent-registry.json to look the $MODE finders up in"
+fi
+for slug in ${selected[@]+"${selected[@]}"}; do
     entry="$(jq -c --arg f "$slug" '[.finders[]? | select(.slug == $f)] | .[0] // empty' "$registry_file")" ||
         die "could not read $registry_file"
     [ -n "$entry" ] || die "'$slug' is not a registered finder"

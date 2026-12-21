@@ -137,6 +137,21 @@ dispatch "$work" review --uncommitted
 [ "$(finder_model review codex-verification cli_model)" = gpt-5.6-terra ] ||
     fail "a working-tree override governed an --uncommitted review: $(cat "$copy")"
 git -C "$work" checkout -q -- .devflow.toml
+# --commit of a LATER commit on that branch: its parent already carries the
+# branch's override, so the parent must not govern — the merge base does,
+# while the runner still gets the single-commit scope.
+printf 'later\n' >"$work/later.txt"
+git -C "$work" add later.txt
+git_t -C "$work" commit -qm 'test: a later commit on the self-tuning branch'
+later="$(git -C "$work" rev-parse HEAD)"
+dispatch "$work" challenge --commit "$later"
+[ "$rc" -eq 0 ] || fail "--commit run exited $rc: $out"
+[ "$(finder_model challenge codex-adversarial cli_model)" = gpt-6.1-sol ] &&
+    [ "$(finder_model challenge codex-adversarial effort)" = high ] ||
+    fail "the reviewed commit's parent governed its --commit review: $(cat "$copy")"
+grep -Fq "[--commit] [$later]" "$log" || fail "the single-commit scope did not reach the runner: $(cat "$log")"
+grep -Fq "policy read at $(git -C "$work" rev-parse --short main)" <<<"$out" ||
+    fail "--commit did not read the policy at the merge base: $out"
 git -C "$work" checkout -q feature
 
 echo "==> a [finder.*] override at the base governs, and an off-tier model is disclosed off-profile"
@@ -216,6 +231,27 @@ dispatch "$bare" challenge
 grep -Fq 'no .devflow.toml at' <<<"$out" || fail "the no-policy fallback is silent: $out"
 dispatch "$bare" challenge --rigor deep
 [ "$rc" -eq 2 ] && [ ! -s "$log" ] || fail "--rigor without a policy was not refused: $out"
+
+echo "==> --repo-root at a checkout with no policy and no registry: the built-in Codex finder still runs"
+target="$tmp/target"
+git init -q -b main "$target"
+printf 'base\n' >"$target/app.txt"
+git -C "$target" add -A
+git_t -C "$target" commit -qm 'test: target base'
+git -C "$target" checkout -qb feature
+printf 'change\n' >"$target/app.txt"
+git_t -C "$target" commit -qam 'test: target change'
+[ ! -e "$target/agent-registry.json" ] && [ ! -e "$target/.devflow.toml" ] || fail "the target fixture is not bare"
+dispatch "$work" review --repo-root "$target"
+[ "$rc" -eq 0 ] || fail "--repo-root without a target registry exited $rc: $out"
+[ "$(cat "$log")" = "codex-review.sh [review] [--repo-root] [$target]" ] ||
+    fail "the built-in fallback did not run the Codex runner at the target: $(cat "$log")"
+grep -Fq 'no .devflow.toml at' <<<"$out" || fail "the target's no-policy fallback is silent: $out"
+# A finder named explicitly is still validated against a registry, and the
+# target has none to validate it against.
+dispatch "$work" review --repo-root "$target" --finder codex-verification
+[ "$rc" -eq 2 ] && [ ! -s "$log" ] && grep -Fq 'no agent-registry.json' <<<"$out" ||
+    fail "an explicit finder ran unvalidated against a registry-less target (rc $rc): $out"
 
 echo "==> a base reader that predates per-finder resolution: its finder list, script defaults"
 old="$tmp/old"

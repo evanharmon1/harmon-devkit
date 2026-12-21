@@ -128,6 +128,7 @@ esac
 producer_model=
 explicit_reasoning=
 policy_file=
+scope_args=()
 while [ $# -gt 0 ]; do
     case "$1" in
     --policy)
@@ -181,12 +182,35 @@ while [ $# -gt 0 ]; do
         producer_model="$2"
         shift 2
         ;;
+    # Scope flags and their values, and focus text, belong to the shared scope
+    # resolver. Kept in order and passed on — never a reason to stop parsing,
+    # so a --model, --reasoning, --policy or envelope flag written after
+    # `--base main` is still this runner's flag rather than focus text, as in
+    # scripts/codex-review.sh.
+    --base | --commit | --profile | --release | --frozen-render)
+        [ $# -ge 2 ] || {
+            echo "$1 requires a value" >&2
+            exit 2
+        }
+        scope_args+=("$1" "$2")
+        shift 2
+        ;;
     *)
-        review_envelope_flag "$@" || break
-        shift "$envelope_shift"
+        if review_envelope_flag "$@"; then
+            shift "$envelope_shift"
+        else
+            scope_args+=("$1")
+            shift
+        fi
         ;;
     esac
 done
+# Bash 3.2/4.3 treats an empty array as unset under `set -u`.
+if [ "${#scope_args[@]}" -eq 0 ]; then
+    set --
+else
+    set -- "${scope_args[@]}"
+fi
 [ "$envelope_mode" = true ] || review_envelope_refuse_stray_flags
 
 # The registry is the authority on which finders exist and what each one is

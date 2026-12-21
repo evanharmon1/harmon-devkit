@@ -322,8 +322,10 @@ task challenge -- --finder codex-adversarial --model gpt-6-astra --reasoning xhi
 ```
 
 **The policy is read at the review's base revision**, never from the working
-tree: the merge base with the default branch (or with `--base`; the parent
-for `--commit`) supplies `.devflow.toml`, `agent-registry.json` **and** the
+tree: the merge base with the default branch (or with `--base`; for
+`--commit`, the reviewed commit's merge base, never its parent, so an earlier
+commit on the branch cannot govern a later one's review) supplies
+`.devflow.toml`, `agent-registry.json` **and** the
 policy reader, so a change cannot choose the finders, models or effort that
 review it. Where that revision has no policy, no registry, or a reader that
 predates per-finder resolution, the runners keep their script defaults and

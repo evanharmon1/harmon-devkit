@@ -981,6 +981,26 @@ out="$(finder_dry --policy "$tmp/policy-model.json" --model claude-opus-5-5 2>"$
 grep -Fq 'command: copilot --model claude-opus-5-5 -p' <<<"$out" &&
     grep -Fq 'explicit --model; overrides policy-resolved claude-sonnet-5-5 (finder-override)' "$tmp/herr" ||
     fail "the explicit model did not win over the policy: $out $(cat "$tmp/herr")"
+# Explicit flags written AFTER a scope flag stay flags: they are neither
+# swallowed into focus text nor dropped (challenge 1, finder-review.sh:184).
+out="$( (cd "$ework" && PATH="$ebin:$PATH" FINDER_REVIEW_DRY_RUN=1 ./scripts/finder-review.sh challenge copilot \
+    --base main --model claude-opus-5-5 --reasoning xhigh --policy "$tmp/policy-model.json" focus on rollback) 2>"$tmp/herr")" ||
+    fail "flags after --base were refused: $(cat "$tmp/herr")"
+grep -Fq 'command: copilot --model claude-opus-5-5 -p' <<<"$out" ||
+    fail "--model after --base did not pin the model: $out"
+grep -Fq 'explicit --model; overrides policy-resolved claude-sonnet-5-5 (finder-override)' "$tmp/herr" &&
+    grep -Fq 'reasoning effort xhigh NOT APPLIED' "$tmp/herr" ||
+    fail "--model/--reasoning/--policy after --base did not reach the resolver: $(cat "$tmp/herr")"
+grep -Fq 'Additional focus from the invoker (weight it heavily): focus on rollback' <<<"$out" ||
+    fail "the focus text after the flags was lost: $out"
+! grep -Eq 'focus.*(--model|--reasoning|--policy|claude-opus-5-5)' <<<"$out" ||
+    fail "a flag after --base leaked into the focus text: $(grep -E 'Additional focus' <<<"$out")"
+grep -Fq "relative to base branch 'main' (the merge-base diff main...HEAD)." <<<"$out" ||
+    fail "the --base scope was lost: $(head -5 <<<"$out")"
+# A missing value for a scope flag is still a usage error.
+rc=0
+(cd "$ework" && PATH="$ebin:$PATH" FINDER_REVIEW_DRY_RUN=1 ./scripts/finder-review.sh challenge copilot --base) >/dev/null 2>&1 || rc=$?
+[ "$rc" -eq 2 ] || fail "--base without a value exited $rc, want 2"
 # A projection that does not resolve this finder is refused before any call.
 rc=0
 (cd "$ework" && PATH="$ebin:$PATH" ./scripts/finder-review.sh review copilot --policy "$policy_json" --base main) >/dev/null 2>"$tmp/herr" || rc=$?
