@@ -1080,11 +1080,15 @@ function isAutomaticCapture(entry, record) {
 // the round recorded no findings (nothing could be overridden — a measured
 // "no override"); or findings exist without entries (unavailable — never
 // counted as zero). Historical entries may lack fields; each missing one is
-// named rather than guessed.
+// named rather than guessed. An entry with no priority to compare and no
+// recorded override covers its finding but cannot show whether the adjudicator
+// changed the priority (the harvester maps a missing reviewer_priority and
+// override to null), so that comparison is unknown, never "no override". A
+// recorded override still counts without a reviewer priority.
 const PRIORITY_RANK = { P0: 0, P1: 1, P2: 2, P3: 3 }
 
 function priorityChange(reviewer, adjudicated) {
-  if (reviewer === null || adjudicated === null) return 'not-applicable'
+  if (reviewer === null || adjudicated === null) return 'unknown'
   if (!Object.hasOwn(PRIORITY_RANK, reviewer) || !Object.hasOwn(PRIORITY_RANK, adjudicated)) {
     return reviewer === adjudicated ? 'unchanged' : 'unranked'
   }
@@ -1094,6 +1098,10 @@ function priorityChange(reviewer, adjudicated) {
 
 function isAdjudicationOverride(entry) {
   return entry.override !== null || ['raised', 'lowered', 'unranked'].includes(entry.change)
+}
+
+function isUnknownComparison(entry) {
+  return entry.override === null && entry.change === 'unknown'
 }
 
 function adjudicationEntry(raw, seen) {
@@ -1128,18 +1136,20 @@ function roundAdjudications(round, provenanceUnavailable, seen) {
       ...base,
       status: 'entries',
       overrides: entries.filter(isAdjudicationOverride).length,
+      unknown_comparisons: entries.filter(isUnknownComparison).length,
       unadjudicated_findings: Math.max(0, findings - covered),
       entries
     }
   }
   if (findings === 0 && !provenanceUnavailable) {
-    return { ...base, status: 'no-findings', overrides: 0, unadjudicated_findings: 0, entries: [] }
+    return { ...base, status: 'no-findings', overrides: 0, unknown_comparisons: 0, unadjudicated_findings: 0, entries: [] }
   }
   return {
     ...base,
     status: 'unavailable',
     reason: findings === 0 ? 'provenance-unavailable' : recorded ? 'no-entries' : 'no-record',
     overrides: null,
+    unknown_comparisons: 0,
     unadjudicated_findings: findings,
     entries: []
   }
@@ -1153,6 +1163,7 @@ function stageAdjudications(own, provenanceUnavailableRounds) {
     unavailable_rounds: rounds
       .filter((round) => round.status === 'unavailable' || round.unadjudicated_findings > 0)
       .map((round) => round.round),
+    unknown_comparison_rounds: rounds.filter((round) => round.unknown_comparisons > 0).map((round) => round.round),
     rounds
   }
 }
@@ -1351,6 +1362,15 @@ function unavailableMeasurements(measurements) {
       issue: null
     })
   }
+  for (const stage of measurements.stages) {
+    const rounds = stage.adjudication_overrides?.unknown_comparison_rounds
+    if (!Array.isArray(rounds) || rounds.length === 0) continue
+    gaps.push({
+      measurement: `adjudicated-priority comparison, stage \`${stage.stage}\` round(s) ${rounds.join(', ')}`,
+      reason: 'these rounds have adjudication entries with no priority to compare and no recorded override, so whether the adjudicator changed the priority is unknown; they are counted neither as overridden nor as not overridden',
+      issue: null
+    })
+  }
   return gaps
 }
 
@@ -1391,7 +1411,9 @@ function adjudicationRoundLine(round) {
         : 'verified provenance is unavailable and no per-finding entry was exposed'
     return `Round ${round.round}: unavailable — ${why}; not counted as no override`
   }
-  const overrides = round.overrides === 0 ? 'no override' : plural(round.overrides, 'override', 'overrides')
+  const overrides = round.overrides > 0
+    ? plural(round.overrides, 'override', 'overrides')
+    : round.unknown_comparisons > 0 ? 'no known override' : 'no override'
   const ids = new Map()
   for (const entry of round.entries) {
     if (entry.finding_id !== null) ids.set(entry.finding_id, (ids.get(entry.finding_id) ?? 0) + 1)
@@ -1399,6 +1421,9 @@ function adjudicationRoundLine(round) {
   const repeated = [...ids.values()].filter((count) => count > 1).length
   return `Round ${round.round}: ${overrides} in ${plural(round.entries.length, 'adjudication entry', 'adjudication entries')}` +
     (repeated > 0 ? ` (repeat entries for ${plural(repeated, 'finding id', 'finding ids')})` : '') +
+    (round.unknown_comparisons > 0
+      ? `; override unknown for ${plural(round.unknown_comparisons, 'entry', 'entries')} with no priority comparison`
+      : '') +
     (round.unadjudicated_findings > 0
       ? `; unavailable for ${round.unadjudicated_findings} of ${round.findings} finding(s) with no adjudication entry`
       : '')
@@ -1415,7 +1440,7 @@ function adjudicationEntryLine(entry, occurrence) {
     ? entry.override.reason === null ? 'override recorded without a reason' : `override reason: ${inline(entry.override.reason)}`
     : isAdjudicationOverride(entry)
       ? 'override reason not recorded'
-      : entry.reviewer_priority === null ? 'no override recorded' : 'no override'
+      : isUnknownComparison(entry) ? 'override unknown (no priority comparison)' : 'no override'
   return `${id}${repeat} — ${reviewer} → ${adjudicated}${change}; ${disposition}; ${override}`
 }
 

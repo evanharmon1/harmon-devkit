@@ -334,7 +334,12 @@ recorded prompts as unattended.
    no findings, and "unavailable" for findings with no per-finding entry (no
    adjudication record, a legacy record, or an older harvester) — an
    unavailable round is never a zero, and it is also listed under "Not
-   measurable". A provenance-unavailable round stays named beside its entries.
+   measurable". An entry with no priority to compare and no recorded override
+   reads "override unknown": it covers its finding but is never "no override",
+   and its round is listed separately under "Not measurable" as an
+   adjudicated-priority comparison gap. A recorded override still counts
+   without a reviewer priority. A provenance-unavailable round stays named
+   beside its entries.
    Integration says "not measured": integrator findings carry no
    reviewer-asserted priority and local evidence does not authenticate
    integration adjudication rounds.

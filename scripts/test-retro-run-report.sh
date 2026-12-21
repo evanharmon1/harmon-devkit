@@ -1732,8 +1732,8 @@ assert.ok(review.includes('  - Round 1: unavailable — the adjudication record 
 assert.ok(review.includes('  - Round 2: unavailable — no adjudication record for its 1 finding(s); not counted as no override'), review)
 // Missing historical fields are named, and a priority change with no
 // recorded reason is still an override.
-assert.ok(review.includes('  - Round 3: 1 override in 2 adjudication entries; unavailable for 1 of 3 finding(s) with no adjudication entry'), review)
-assert.ok(review.includes('    - review-r3-codex-verification-1 — reviewer priority not recorded → adjudicated P3; disposition decline; no override recorded'), review)
+assert.ok(review.includes('  - Round 3: 1 override in 2 adjudication entries; override unknown for 1 entry with no priority comparison; unavailable for 1 of 3 finding(s) with no adjudication entry'), review)
+assert.ok(review.includes('    - review-r3-codex-verification-1 — reviewer priority not recorded → adjudicated P3; disposition decline; override unknown (no priority comparison)'), review)
 assert.ok(review.includes('    - review-r3-codex-verification-2 — reviewer P1 → adjudicated P2 (lowered); disposition file; override reason not recorded'), review)
 assert.ok(review.includes('- Verified provenance/fingerprint unavailable for round(s): 3'), 'provenance gap lost beside rendered entries')
 // Integration keeps its evidence limit: no per-round override is projected.
@@ -1742,6 +1742,7 @@ assert.ok(!integration.includes('Round 1:'), integration)
 // The gap list names the unavailable rounds and nothing pending.
 const gaps = text.split("### Not measurable from this run's evidence\n")[1] || ''
 assert.ok(gaps.includes('- **adjudicated-priority overrides, stage `review` round(s) 1, 2, 3**'), gaps)
+assert.ok(gaps.includes('- **adjudicated-priority comparison, stage `review` round(s) 3**'), gaps)
 assert.ok(!gaps.includes('stage `challenge`'), gaps)
 // The policy section still says what it does not cover, and where to look.
 assert.ok(text.includes('**Adjudication overrides are not covered here.**'))
@@ -1772,14 +1773,19 @@ assert.deepEqual(review.unavailable_rounds, [1, 2, 3])
 assert.deepEqual(review.rounds.map((r) => [r.round, r.status]), [[1, 'unavailable'], [2, 'unavailable'], [3, 'entries']])
 assert.equal(review.rounds[2].unadjudicated_findings, 1)
 assert.deepEqual(review.rounds[2].entries[0], {
-  finding_id: 'review-r3-codex-verification-1', reviewer_priority: null, adjudicated_priority: 'P3', change: 'not-applicable',
+  finding_id: 'review-r3-codex-verification-1', reviewer_priority: null, adjudicated_priority: 'P3', change: 'unknown',
   disposition: 'decline', override: null, repeat: false
 })
 assert.equal(review.rounds[2].entries[1].change, 'lowered')
 assert.equal(review.overrides, 1)
 assert.equal(stage('integration').adjudication_overrides.measurement, 'not-measured')
 assert.ok(!report.unavailable.some((g) => String(g.issue).includes('1382')))
-assert.deepEqual(report.unavailable.map((g) => g.measurement), ['adjudicated-priority overrides, stage `review` round(s) 1, 2, 3'])
+assert.deepEqual(review.unknown_comparison_rounds, [3])
+assert.equal(review.rounds[2].unknown_comparisons, 1)
+assert.deepEqual(report.unavailable.map((g) => g.measurement), [
+  'adjudicated-priority overrides, stage `review` round(s) 1, 2, 3',
+  'adjudicated-priority comparison, stage `review` round(s) 3'
+])
 NODE
 then
     ok "the JSON form carries the per-round adjudication projection"
@@ -1789,6 +1795,78 @@ else bad "JSON adjudication projection"; fi
     grep -qF 'Adjudication overrides by round' ai/skills/universal/retro/SKILL.md &&
     ok "helper and skill no longer describe the override projection as pending" ||
     bad "pending override-projection text remains in the helper or skill"
+
+echo "==> a legacy entry with no priority comparison is unknown, never no override (challenge-r1-codex-adversarial-1)"
+# dev-flow-stats.mjs maps a missing reviewer_priority and override to null. An
+# entry like that covers its finding, but it cannot show whether the
+# adjudicator changed the priority. challenge r1 isolates it. challenge r2
+# mixes a known override, a known non-override, an unknown comparison, and a
+# recorded override whose reviewer priority is missing (still positive
+# evidence), plus a finding with no entry at all.
+d="$TMPROOT/adjudication-unknown"
+mkdir -p "$d"
+make_gh "$d"
+ISSUE_NUMBER="$ISSUE" \
+    ROUNDS_JSON='[
+      {"stage":"challenge","round":1,"pass_count":1,"adjudication_count":1,"finding_count":1,"has_adjudication":true,
+       "adjudications":[
+         {"finding_id":"challenge-r1-codex-cli-1","reviewer_priority":null,"adjudicated_priority":"P2","disposition":"fix","override":null}
+       ]},
+      {"stage":"challenge","round":2,"pass_count":1,"adjudication_count":1,"finding_count":5,"has_adjudication":true,
+       "adjudications":[
+         {"finding_id":"challenge-r2-codex-cli-1","reviewer_priority":"P1","adjudicated_priority":"P2","disposition":"defer","override":{"reason":"rare"}},
+         {"finding_id":"challenge-r2-codex-cli-2","reviewer_priority":"P2","adjudicated_priority":"P2","disposition":"fix","override":null},
+         {"finding_id":"challenge-r2-codex-cli-3","reviewer_priority":null,"adjudicated_priority":"P3","disposition":"decline","override":null},
+         {"finding_id":"challenge-r2-codex-cli-4","reviewer_priority":null,"adjudicated_priority":"P1","disposition":"fix","override":{"reason":"raised on rollback"}}
+       ]}
+    ]' \
+    CLASSES_JSON='{"correctness/original":6}' \
+    make_trajectory "$FIXTURES/further-along.json" "$d/trajectory.json"
+make_stats "$d/stats.mjs" 0 "$d/trajectory.json"
+write_file "$d/body" "$POLICY_SECTION"
+marker_file "$d/c1" evidence run-6001-further-along challenge pr -
+make_pr_json "$d/pr.json" "$d/body"
+set_comments "$d/comments" "$PR" "$d/c1"
+GH_PR_JSON="$d/pr.json" GH_COMMENTS_DIR="$d/comments" GH_USER_ID="$ACTOR" \
+    run_report "$d" --repo o/r --pr "$PR" --stats-script "$d/stats.mjs"
+[ "$RC" -eq 0 ] && ok "exit 0" || bad "expected exit 0, got $RC: $ERR"
+if REPORT_TEXT="$OUT" node <<'NODE'
+const assert = require('node:assert/strict')
+const text = process.env.REPORT_TEXT
+const challenge = text.split('### Stage `challenge`\n')[1]?.split('\n### ')[0] || ''
+assert.ok(challenge.includes('  - Round 1: no known override in 1 adjudication entry; override unknown for 1 entry with no priority comparison'), challenge)
+assert.ok(!/Round 1: no override/.test(challenge), challenge)
+assert.ok(challenge.includes('    - challenge-r1-codex-cli-1 — reviewer priority not recorded → adjudicated P2; disposition fix; override unknown (no priority comparison)'), challenge)
+assert.ok(challenge.includes('  - Round 2: 2 overrides in 4 adjudication entries; override unknown for 1 entry with no priority comparison; unavailable for 1 of 5 finding(s) with no adjudication entry'), challenge)
+assert.ok(challenge.includes('    - challenge-r2-codex-cli-4 — reviewer priority not recorded → adjudicated P1; disposition fix; override reason: raised on rollback'), challenge)
+const gaps = text.split("### Not measurable from this run's evidence\n")[1] || ''
+assert.ok(gaps.includes('- **adjudicated-priority overrides, stage `challenge` round(s) 2**'), gaps)
+assert.ok(gaps.includes('- **adjudicated-priority comparison, stage `challenge` round(s) 1, 2**'), gaps)
+NODE
+then
+    ok "an entry with no priority comparison is unknown in Markdown, beside mixed known results"
+else bad "unknown priority comparison rendering"; fi
+GH_PR_JSON="$d/pr.json" GH_COMMENTS_DIR="$d/comments" GH_USER_ID="$ACTOR" \
+    run_report "$d" --repo o/r --pr "$PR" --stats-script "$d/stats.mjs" --json
+[ "$RC" -eq 0 ] || bad "JSON exit $RC: $ERR"
+if REPORT_JSON="$OUT" node <<'NODE'
+const assert = require('node:assert/strict')
+const report = JSON.parse(process.env.REPORT_JSON)
+const a = report.measurements.stages.find((s) => s.stage === 'challenge').adjudication_overrides
+assert.deepEqual([a.rounds[0].overrides, a.rounds[0].unknown_comparisons, a.rounds[0].unadjudicated_findings], [0, 1, 0])
+assert.equal(a.rounds[0].entries[0].change, 'unknown')
+assert.deepEqual([a.rounds[1].overrides, a.rounds[1].unknown_comparisons, a.rounds[1].unadjudicated_findings], [2, 1, 1])
+assert.deepEqual(a.unavailable_rounds, [2])
+assert.deepEqual(a.unknown_comparison_rounds, [1, 2])
+assert.equal(a.overrides, 2)
+assert.deepEqual(report.unavailable.map((g) => g.measurement), [
+  'adjudicated-priority overrides, stage `challenge` round(s) 2',
+  'adjudicated-priority comparison, stage `challenge` round(s) 1, 2'
+])
+NODE
+then
+    ok "the JSON form and gap list keep an unknown comparison apart from an absent entry"
+else bad "unknown priority comparison JSON"; fi
 
 echo "==> the skill's documented command is runnable as written"
 grep -qF 'the helper reads `trusted_orchestrator_actor_ids` from `agent-registry.json`' ai/skills/universal/retro/SKILL.md &&
