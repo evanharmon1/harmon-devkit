@@ -1,0 +1,6 @@
+{
+  "outcome": "continue",
+  "reason": "no_rounds_in_epoch",
+  "rounds_counted": 2,
+  "next_round": 3
+}

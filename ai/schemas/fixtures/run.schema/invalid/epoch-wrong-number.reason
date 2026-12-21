@@ -1,0 +1,1 @@
+$run.stage_transitions[5].epoch.number: 2 disagrees with the directive replay (1) — a new epoch opens only on a directive that redirects into the stage

@@ -82,6 +82,21 @@ async function main(o, bind) {
   const transitions = record.stage_transitions
   const active = transitions.at(-1).stage
   const caps = policy.rounds
+  // A persisted human directive (harmon-devkit#1008) may have ended a
+  // confidence stage: it is then neither owed nor verdict-gated, and the
+  // directive is the recorded authority for leaving it.
+  const { directiveState, directiveLabel, offRouteDirective, offRouteReason } = await import(pathToFileURL(join(support, 'lib/directives.mjs')).href)
+  let directed
+  try { directed = directiveState(record) } catch (error) { stop(EXIT.blocked, error.message) }
+  if (directed.cancelled) stop(EXIT.blocked, `the workflow was cancelled by ${directiveLabel(directed.cancelled)}`)
+  // A pending destination is honored before any gate, PR or record write, on
+  // entry and on resume alike: the stage this command enters next (security
+  // from a confidence stage, integration from security or on resume) must be
+  // on the way there, by the admission rule every dispatch surface uses.
+  const entering = ['security', 'integration'].includes(active) ? 'integration' : 'security'
+  const offRoute = offRouteDirective(record, entering)
+  if (offRoute) stop(EXIT.blocked, offRouteReason(offRoute, entering))
+  const owed = (name) => caps[name] > 0 && !directed.ended.has(name)
 
   // An open draft at exactly this head, or the chain stops.
   const verified = (ref) => {
@@ -120,11 +135,11 @@ async function main(o, bind) {
   let stage
   if (leaving === 'review') stage = 'review'
   else if (leaving === 'challenge') {
-    if (caps.review > 0) stop(EXIT.judgment, `challenge advanced but review's cap is ${caps.review}: review is owed before integration`)
+    if (owed('review')) stop(EXIT.judgment, `challenge advanced but review's cap is ${caps.review}: review is owed before integration`)
     stage = 'challenge'
   } else if (leaving === 'verify') {
-    if (caps.challenge > 0 || caps.review > 0) stop(EXIT.judgment, `verify is active but a confidence stage with a positive cap is owed (challenge ${caps.challenge}, review ${caps.review})`)
-    stage = 'review'
+    if (owed('challenge') || owed('review')) stop(EXIT.judgment, `verify is active but a confidence stage with a positive cap is owed (challenge ${caps.challenge}, review ${caps.review})`)
+    stage = directed.ended.has('review') ? 'review' : directed.ended.has('challenge') && caps.review === 0 ? 'challenge' : 'review'
   } else stop(EXIT.blocked, `active stage ${active} is not a confidence stage or its security handoff`)
   // A clean checkout of the head before the verdict: an uncommitted policy edit
   // must never decide a verdict, record a transition or reach the gate.
@@ -168,17 +183,26 @@ async function main(o, bind) {
   const recordDigest = `sha256:${createHash('sha256').update(bound).digest('hex')}`
   const [override] = active === stage ? outstandingOverrides(JSON.parse(bound), directory, stage) : []
   if (override) stop(EXIT.judgment, `an upward override of ${stage} round ${override.round} (${override.actor}) is outstanding: dispatch its extra pass, adjudicate a pass already receipted for it, or escalate when dev-flow-exit leaves no finder to run it. An operator may withdraw a mistaken request with revoke-upward-override before receipt.`)
-  const verdict = compute()
-  const verification = compute('--verification-only')
-  // The stage was chosen from the retained policy.json rounds; the verdict ran
-  // under the engine's own resolution. Any drift between the two blocks.
-  const drift = ['challenge', 'review', 'integration', 'remediation', 'min_rounds'].filter((key) => verification.resolved_rounds?.[key] !== caps[key])
-  if (drift.length) stop(EXIT.blocked, `retained policy rounds differ from the exit engine's resolved rounds (${drift.join(', ')})`)
-  if (verdict.action !== 'advance') stop(EXIT.judgment, `${stage} verdict is ${verdict.outcome}/${verdict.reason} (action ${verdict.action}), not advance`)
-  const last = (verification.rounds ?? []).at(-1)
-  if (last && last.reviewed_head !== head) stop(EXIT.judgment, `${stage} round ${last.round} reviewed ${last.reviewed_head}, but the branch head is ${head}`)
+  const endedBy = directed.ended.get(stage)
+  let exitText
+  if (endedBy) {
+    // The operator ended this stage: the directive, not a converged verdict,
+    // authorizes leaving it. Its open findings were carried by the directive.
+    exitText = `ended by ${directiveLabel(endedBy)} at ${head}`
+  } else {
+    const verdict = compute()
+    const verification = compute('--verification-only')
+    // The stage was chosen from the retained policy.json rounds; the verdict ran
+    // under the engine's own resolution. Any drift between the two blocks.
+    const drift = ['challenge', 'review', 'integration', 'remediation', 'min_rounds'].filter((key) => verification.resolved_rounds?.[key] !== caps[key])
+    if (drift.length) stop(EXIT.blocked, `retained policy rounds differ from the exit engine's resolved rounds (${drift.join(', ')})`)
+    if (verdict.action !== 'advance') stop(EXIT.judgment, `${stage} verdict is ${verdict.outcome}/${verdict.reason} (action ${verdict.action}), not advance`)
+    const last = (verification.rounds ?? []).at(-1)
+    if (last && last.reviewed_head !== head) stop(EXIT.judgment, `${stage} round ${last.round} reviewed ${last.reviewed_head}, but the branch head is ${head}`)
+    exitText = `${verdict.outcome}: ${verdict.reason}${last ? `, round ${last.round}` : ''} at ${head}`
+  }
   if (active !== 'security') {
-    writer('transition', '--stage', 'security', '--exit', `${verdict.outcome}: ${verdict.reason}${last ? `, round ${last.round}` : ''} at ${head}`,
+    writer('transition', '--stage', 'security', '--exit', exitText,
       '--from-stage', active, '--record-digest', recordDigest, '--generation', String(pointer.generation))
   }
 

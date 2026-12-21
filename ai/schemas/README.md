@@ -3281,6 +3281,41 @@ suspect for all of them alike.
 read `n/a` when no matching pass supplies them (always true for integration-
 stage findings, which carry neither field at all).
 
+**Human workflow directives are a persisted, append-only record**
+([#1008](https://github.com/evanharmon1/harmon-devkit/issues/1008)).
+`run.json`'s optional `directives[]` holds each attributable human instruction
+that stops, skips or redirects a stage, extends a cap, or cancels the
+workflow. Each entry records the kind, the actor, the instruction verbatim,
+its source, `at`, the live `head`, `transition_index` (the `stage_transitions`
+entry open when it was recorded), `from_stage`/`to_stage`, `ended_stages`
+(challenge or review only), `cap` (extend-cap only) and `carried_findings`.
+Each carried entry is `{finding_id, adjudicated_priority}`, or
+`{finding_id, reported_priority}` for a finding received in a round that
+another finder's recorded exhaustion left unadjudicatable. A
+`reported_priority` carry is never also adjudicated, and it is settled like
+any other carry. An optional `carry_requested` lists the IDs the
+instruction itself asked to carry (`--carry`), kept apart from the derived
+carry so a replay is recognized from the record alone. It is hash-chained like
+`pr_bindings[]` (`seq`/`prev_digest`/`digest`, content fields as
+`lib/directives.mjs` `DIRECTIVE_CONTENT_FIELDS`), so an edited or removed entry
+is rejected. `run-record.mjs directive` is its only writer, and
+`lib/directives.mjs` is the one replay every reader shares. `validate-result-schemas.mjs run`
+replays the record and rejects a transition into a stage an earlier directive
+ended (unless a newer directive names it as `to_stage`), a transition that
+bypasses a pending destination, anything entered after `cancel-workflow`, a
+cancelled run ending other than `abandoned`, an extend-cap with no identical
+`cap_authorizations[]` entry, and an epoch the replay disagrees with. With
+`--adjudication`, it also rejects a carried finding no round adjudicated or one
+carried at another priority, accepts a settlement of a carried finding whatever
+its disposition, and requires that settlement before `ready-for-review`.
+Confidence-stage `stage_transitions[]` entries carry an optional
+`epoch: {number, round, invocations}`. A new epoch opens only on a directive's
+redirect into an already-entered stage. Rounds keep their run-wide numbers, so
+cap semantics are unchanged. The renderer's `directives` section and
+`stage-ledger` projection print one shared line per directive, and
+`deferred-findings`/`readiness-input` keep every carried finding open until
+settled.
+
 **A challenge or review round, or charged integration cycle, above the
 resolved cap needs an attributable authorization**
 ([#1239](https://github.com/evanharmon1/harmon-devkit/issues/1239),
