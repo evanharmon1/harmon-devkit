@@ -30,7 +30,7 @@ export const REDACTED_NARRATIVE_PLACEHOLDER = '[REDACTED]'
 export const RECOVERY_KIND = 'trusted-closure-round-recovery'
 
 const MAX_GIT_BUFFER = 16 * 1024 * 1024
-const GIT_NETWORK_TIMEOUT_MS = 30_000
+export const GIT_NETWORK_TIMEOUT_MS = 30_000
 const CONFIDENCE_STAGES = new Set(['challenge', 'review'])
 const VALID_STATUSES = new Set(['verified', 'corrected', 'unverified'])
 const SHA40 = /^[0-9a-f]{40}$/

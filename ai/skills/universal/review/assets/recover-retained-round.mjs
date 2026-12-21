@@ -71,6 +71,7 @@ const SELF_CLOSURE_DIR = realpathSync(join(dirname(SELF_FILE), '../..'))
 
 // Import shared pure helpers from the extracted closure sibling only.
 const {
+  GIT_NETWORK_TIMEOUT_MS,
   MAX_FILE_BYTES,
   NARRATIVE_REDACTION_MODE,
   REDACTED_NARRATIVE_PLACEHOLDER,
@@ -124,7 +125,7 @@ function parseHunks(diffText, label) {
 function computeGitLedger(repoRoot, roundNum, fromSha, toSha) {
   const base = ['-c', 'core.quotePath=false', 'diff', '--no-ext-diff', '--no-color', '--no-textconv', '-M']
   const entries = []
-  for (const item of parseNameStatusZ(gitText(repoRoot, [...base, '--name-status', '-z', fromSha, toSha]))) {
+  for (const item of parseNameStatusZ(gitText(repoRoot, [...base, '--name-status', '-z', fromSha, toSha], { timeout: GIT_NETWORK_TIMEOUT_MS }))) {
     if (item.status === 'D') continue
     const renamed = /^[RC]/.test(item.status)
     const entry = {
@@ -138,7 +139,7 @@ function computeGitLedger(repoRoot, roundNum, fromSha, toSha) {
       gitText(repoRoot, [
         ...base, '--unified=0', '--src-prefix=a/', '--dst-prefix=b/', fromSha, toSha, '--',
         ...(renamed ? [`:(literal)${item.source}`] : []), `:(literal)${item.path}`,
-      ]),
+      ], { timeout: GIT_NETWORK_TIMEOUT_MS }),
       `ledger r${roundNum}`,
     )
     for (const h of hunks) {
@@ -217,7 +218,7 @@ function verifySelfExtractedClosure({ toolRepo, verifierCommit, expectedClosureS
       fail(`extracted closure path mismatch: expected ${entry.relPath}, found ${onDisk[i]}`)
     }
     const diskBytes = readFileSync(join(SELF_CLOSURE_DIR, entry.relPath))
-    const gitBytes = gitRaw(toolRoot, ['cat-file', 'blob', entry.oid], { encoding: 'buffer' }).stdout
+    const gitBytes = gitRaw(toolRoot, ['cat-file', 'blob', entry.oid], { encoding: 'buffer', timeout: GIT_NETWORK_TIMEOUT_MS }).stdout
     if (!diskBytes.equals(gitBytes)) {
       fail(`extracted closure bytes differ from commit ${verifierCommit} at ${entry.relPath}`)
     }
@@ -233,7 +234,7 @@ function verifySelfExtractedClosure({ toolRepo, verifierCommit, expectedClosureS
 function extractCommitBlobIfPresent(repoRoot, commit, relPath, destPath) {
   const entries = gitText(repoRoot, [
     '-c', 'core.quotePath=false', 'ls-tree', '--full-tree', '-z', commit, '--', `:(literal)${relPath}`,
-  ]).split('\0').filter(Boolean)
+  ], { timeout: GIT_NETWORK_TIMEOUT_MS }).split('\0').filter(Boolean)
   if (entries.length === 0) return false
   if (entries.length !== 1) fail(`unexpected ls-tree result for ${relPath} at ${commit}`)
   const tab = entries[0].indexOf('\t')
@@ -241,11 +242,11 @@ function extractCommitBlobIfPresent(repoRoot, commit, relPath, destPath) {
   if (entries[0].slice(tab + 1) !== relPath || type !== 'blob' || (mode !== '100644' && mode !== '100755') || !SHA40.test(oid)) {
     fail(`${relPath} at ${commit} is not a regular file blob`)
   }
-  const size = Number(gitText(repoRoot, ['cat-file', '-s', oid]).trim())
+  const size = Number(gitText(repoRoot, ['cat-file', '-s', oid], { timeout: GIT_NETWORK_TIMEOUT_MS }).trim())
   if (!Number.isSafeInteger(size) || size < 0 || size > MAX_FILE_BYTES) {
     fail(`${relPath} at ${commit} exceeds ${MAX_FILE_BYTES}-byte bound`)
   }
-  writeFileSync(destPath, gitRaw(repoRoot, ['cat-file', 'blob', oid], { encoding: 'buffer' }).stdout, { flag: 'wx', mode: 0o600 })
+  writeFileSync(destPath, gitRaw(repoRoot, ['cat-file', 'blob', oid], { encoding: 'buffer', timeout: GIT_NETWORK_TIMEOUT_MS }).stdout, { flag: 'wx', mode: 0o600 })
   return true
 }
 
@@ -286,7 +287,7 @@ function buildUnverifiedReason({ finding, te, droppedRounds, priorById }) {
 // terminal is an ancestor; otherwise refuse naming stage and round. Never guess default.
 function resolveHistoricalHeadsChain(laneRoot, retainedHeads, head, stage, round) {
   if (!retainedHeads || typeof retainedHeads !== 'object' || Array.isArray(retainedHeads) || !Object.hasOwn(retainedHeads, head)) {
-    fail(`heads.json is missing target head ${head}`)
+    fail(`cannot establish historical base for ${stage} round ${round} from retained heads.json chain: missing reviewed head ${head}`)
   }
   const roots = Object.keys(retainedHeads).filter(
     (k) => retainedHeads[k] && typeof retainedHeads[k] === 'object' && !Array.isArray(retainedHeads[k]) && retainedHeads[k].parent === null,

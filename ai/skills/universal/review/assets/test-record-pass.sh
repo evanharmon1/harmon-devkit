@@ -1334,7 +1334,18 @@ exec '${realGit}' "$@"
       assert.equal(twoRootRes.status, 2);
       assert.match(twoRootRes.stderr, /cannot establish historical base for review round 3/);
     }
-    console.log('PASS (edge case 1 / Invariant 7): catch-up before and after round, merged lane, truncated-merge, rootless-linear, and multi-root refusals naming round');
+    // Map missing the reviewed head itself refuses naming stage and round before any missing-entry walk.
+    {
+      const savedOkHeads = readFileSync(join(ok.sDir, 'heads.json'));
+      const missingHeadMap = read(join(ok.sDir, 'heads.json'));
+      delete missingHeadMap[ok.h3];
+      put(join(ok.sDir, 'heads.json'), missingHeadMap);
+      const missingHeadRes = runProver(ok);
+      writeFileSync(join(ok.sDir, 'heads.json'), savedOkHeads);
+      assert.equal(missingHeadRes.status, 2);
+      assert.match(missingHeadRes.stderr, /cannot establish historical base for review round 3 from retained heads\.json chain: missing reviewed head/);
+    }
+    console.log('PASS (edge case 1 / Invariant 7): catch-up before and after round, merged lane, truncated-merge, rootless-linear, multi-root, and missing-head refusals naming round');
   }
 
   // 3d. Edge Case 3: Later round that is incomplete (pending slot) or capped (slot_failures).
