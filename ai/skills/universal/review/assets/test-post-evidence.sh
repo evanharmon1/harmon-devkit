@@ -117,7 +117,7 @@ if (a.includes('-F')) {
   d.endpoints = [...(d.endpoints || []), endpoint];
   if (!fs.existsSync(d.monitor) || !JSON.parse(fs.readFileSync(d.monitor)).actions.length) process.exit(9);
   const body = fs.readFileSync(a[a.indexOf('-F')+1].slice(6),'utf8');
-  d.comments.push({id:d.nextId ?? 200,user:{id:12345,login:d.login},body,created_at:d.integration ? new Date().toISOString() : '2026-08-20T09:01:00Z',updated_at:d.integration ? new Date().toISOString() : '2026-08-20T09:01:00Z'});
+  d.comments.push({id:200,user:{id:12345,login:d.login},body,created_at:d.integration ? new Date().toISOString() : '2026-08-20T09:01:00Z',updated_at:d.integration ? new Date().toISOString() : '2026-08-20T09:01:00Z'});
   fs.writeFileSync(p,JSON.stringify(d));
   if (d.ambiguous) process.exit(1);
   console.log(JSON.stringify(d.comments.at(-1))); process.exit(0);
@@ -929,11 +929,11 @@ invoke(2,'conflicts with planned lane',join(assets,'post-evidence.sh'),canonConf
 assert.equal(read(data).posts,0); assert.equal(read(canonConflict.rState).actions.length,0);
 console.log('PASS: wrong destinations, unbound/stale/malformed plans, and canonical-vs-plan conflicts refuse before reserve or POST with zero side effects');
 
-// Trusted-closure retained-round recovery bound to evidence publication (harmon-devkit#2517):
-// - AC 3: ordinary publication from a single checkout unchanged (solo-run + clean-round fixtures)
-// - AC 1/2/4: trusted closure extraction, commit+digest recording, operator pin, redaction,
-//   tamper/exit/pin-downgrade refusals, indeterminate verdict.json, foreign-clone lane
-// - AC 6: fixture modelled on run-2024-record-unlisted-models challenge round 2 publishes cleanly
+// Legacy shifted-line retained-origin proof bound to evidence publication (harmon-devkit#2487).
+// Compact 1-prior-step (H1 -> H2) fixture with 5 preceding + 3 following unchanged
+// lines and an adjacent edit on the line immediately after the 9-line block.
+// Decoupled from current dev-flow-exit.mjs via historic immutable Git blob (with
+// a disposable test-only shim fallback in the copied consumer tree).
 {
   const shiftWriter=join(consumer,'dev-flow-support/assets/run-record.mjs');
   const shiftRecorder=join(consumer,'review/assets/record-pass.sh');
@@ -953,215 +953,10 @@ console.log('PASS: wrong destinations, unbound/stale/malformed plans, and canoni
       'utf8',
     );
     writeFileSync(shiftExit,shim);
+    const shimSha=`sha256:${createHash('sha256').update(shim).digest('hex')}`;
+    writeFileSync(shiftProver,readFileSync(shiftProver,'utf8').replace('KNOWN_LEGACY_VERIFIER_SHA256 = new Set([',`KNOWN_LEGACY_VERIFIER_SHA256 = new Set([\n  '${shimSha}',`));
     return shim;
   })();
-
-  // Build an offline trusted tool repository with a real bare `origin` remote.
-  const pubToolBare=join(tmp,'pub-tools-origin.git'), pubToolRepo=join(tmp,'pub-tools-repo');
-  mkdirSync(pubToolBare); command('git',['init','-q','--bare','-b','main',pubToolBare]);
-  mkdirSync(pubToolRepo);
-  const ptg=(...a)=>command('git',['-C',pubToolRepo,...a]);
-  ptg('init','-q','-b','main'); ptg('config','user.name','Test'); ptg('config','user.email','test@example.invalid'); ptg('config','commit.gpgsign','false');
-  cpSync(join(sourceRoot,'ai/skills/universal/dev-flow-support/assets'),join(pubToolRepo,'ai/skills/universal/dev-flow-support/assets'),{recursive:true});
-  cpSync(join(sourceRoot,'ai/skills/universal/review/assets'),join(pubToolRepo,'ai/skills/universal/review/assets'),{recursive:true});
-  ptg('add','.'); ptg('commit','-qm','v1 pub trusted closure');
-  const pubToolV1=ptg('rev-parse','HEAD');
-  ptg('tag','-a','v0.91.0','-m','release v0.91.0');
-  const ptPc=join(pubToolRepo,'ai/skills/universal/review/assets/policy-contract.json');
-  writeFileSync(ptPc,`${readFileSync(ptPc,'utf8')}\n`);
-  ptg('add','.'); ptg('commit','-qm','v2 pub trusted closure');
-  const pubToolV2=ptg('rev-parse','HEAD');
-  ptg('remote','add','origin',pubToolBare);
-  ptg('push','-q','origin','main','refs/tags/v0.91.0');
-
-  // AC 3: Ordinary publication from a SINGLE checkout (solo-run fixture with findings + clean-round fixture with 0 findings)
-  // runs post-evidence.sh directly from the checkout's own vendored tree with NO remote fetch and NO recovery trust check.
-  {
-    const soloRepo=join(tmp,'single-checkout-solo');
-    mkdirSync(soloRepo);
-    const slg=(...a)=>command('git',['-C',soloRepo,...a]);
-    slg('init','-q','-b','main'); slg('config','user.name','Test'); slg('config','user.email','test@example.invalid'); slg('config','commit.gpgsign','false');
-    put(join(soloRepo,'agent-registry.json'),registry);
-    const reviewOnlyToml=readFileSync(join(sourceRoot,'.devflow.toml'),'utf8').replace(/(\[rounds\.thorough\][^[]*?challenge\s*=\s*)\d+/,'$10');
-    writeFileSync(join(soloRepo,'.devflow.toml'),reviewOnlyToml);
-    cpSync(join(sourceRoot,'.gitleaks.toml'),join(soloRepo,'.gitleaks.toml'));
-    cpSync(join(sourceRoot,'ai/skills/universal/dev-flow-support'),join(soloRepo,'.agents/skills/dev-flow-support'),{recursive:true});
-    cpSync(join(sourceRoot,'ai/skills/universal/orchestrate'),join(soloRepo,'.agents/skills/orchestrate'),{recursive:true});
-    cpSync(join(sourceRoot,'ai/skills/universal/review'),join(soloRepo,'.agents/skills/review'),{recursive:true});
-    slg('add','.'); slg('commit','-qm','solo base');
-    const soloBase=slg('rev-parse','HEAD');
-    // Unreachable origin URL proves ordinary single-checkout publication never fetches origin.
-    slg('remote','add','origin','https://github.com/example/repo');
-    slg('update-ref','refs/remotes/origin/main',soloBase);
-    slg('symbolic-ref','refs/remotes/origin/HEAD','refs/remotes/origin/main');
-    slg('switch','-qc','feat-solo-single');
-    writeFileSync(join(soloRepo,'app.mjs'),'export const v = 1;\n');
-    slg('add','app.mjs'); slg('commit','-qm','feat: solo change');
-    const soloHead=slg('rev-parse','HEAD');
-
-    const soloSupport=join(soloRepo,'.agents/skills/dev-flow-support/assets');
-    const soloPoster=join(soloRepo,'.agents/skills/review/assets/post-evidence.sh');
-    const soloRecorder=join(soloRepo,'.agents/skills/review/assets/record-pass.sh');
-    const soloWriter=join(soloSupport,'run-record.mjs');
-    const soloMon=join(soloRepo,'.agents/skills/orchestrate/assets/dev-flow-monitor.sh');
-    const soloPolRes=spawnSync('node',[join(soloSupport,'devflow-policy.mjs'),'resolve','--policy',join(soloRepo,'.devflow.toml'),
-      '--registry',join(soloRepo,'agent-registry.json'),'--taskfile-dir',taskfileRoot,'--rigor','thorough','--json'],{env,cwd:soloRepo,encoding:'utf8'});
-    assert.ok([0,3].includes(soloPolRes.status),soloPolRes.stderr);
-    const soloPolFile=join(tmp,'solo-pol.json'); writeFileSync(soloPolFile,soloPolRes.stdout);
-    const soloFinder=JSON.parse(soloPolRes.stdout).stages.review.finders[0];
-
-    const soloRunId='run-1-solo-single', soloSlate=`solo-${soloRunId}`;
-    const slw=(a,t)=>execFileSync('node',[soloWriter,...a,'--session','solo-session',...(t?['--owner-token',t]:[])],{env,cwd:soloRepo,encoding:'utf8'}).trim();
-    const soloToken=slw(['lock','acquire','--slate',soloSlate,'--issues','1']);
-    const soloIdent=JSON.parse(slw(['solo-init','--run-id',soloRunId,'--issue','1','--title','Solo single',
-      '--url','https://github.com/example/repo/issues/1','--branch','feat-solo-single','--base',soloBase,
-      '--policy',soloPolFile,'--actor-id','12345','--strategy-source','default_strategy'],soloToken));
-    const soloDir=soloIdent.record_directory, soloRunFile=join(soloDir,'run.json');
-    const soloState=command('bash',[soloMon,'state-path','--run-id',soloRunId,'--repo-root',soloRepo]);
-    slw(['transition','--slate',soloSlate,'--run-id',soloRunId,'--stage','claim'],soloToken);
-    for(const st of ['implement','verify','review']) slw(['transition','--slate',soloSlate,'--run-id',soloRunId,'--stage',st,'--exit','done'],soloToken);
-
-    // 1) Solo-run fixture with a verified finding.
-    const sf1={id:`review-r1-${soloFinder}-1`,path:'app.mjs',line:1,class:'hardening',provenance:'original',fingerprint:'new',priority:'P2',recommended_disposition:'defer',evidence:'solo finding'};
-    const sp1=join(tmp,'solo-r1.pass.json'), sa1=join(tmp,'solo-r1.adj.json');
-    put(sp1,{schema:2,role:'reviewer',status:'completed',head:soloHead,produced_at:new Date().toISOString().replace(/\.\d{3}Z$/,'Z'),
-      producer:{harness:'codex-cli',model:'fixture-model',tier:'apex'},run:{run_id:soloRunId,initiated_by:'human'},
-      payload:{stage:'review',round:1,reviewed_head:soloHead,finder:soloFinder,slot:soloFinder,findings:[sf1],counts:{P0:0,P1:0,P2:1,P3:0}}});
-    put(sa1,{schema:2,run_id:soloRunId,stage:'review',round:1,reviewed_head:soloHead,
-      adjudications:[{finding_id:sf1.id,reviewer_priority:'P2',adjudicated_priority:'P2',disposition:'defer',reason:'ok',evidence:'ok',override:null}]});
-    const sr1=spawnSync(evidenceShell,[soloRecorder,'--repo-root',soloRepo,'--slate',soloSlate,'--session','solo-session','--run-id',soloRunId,'--pass',sp1,'--head',soloHead,'--policy',join(soloRepo,'.devflow.toml'),'--adjudication',sa1],{cwd:soloRepo,env:{...env,RUN_RECORD_OWNER_TOKEN:soloToken},encoding:'utf8'});
-    assert.equal(sr1.status,0,sr1.stdout+sr1.stderr);
-    const sm1=join(tmp,'solo-m1.json'), sb1=join(tmp,'solo-b1.md');
-    put(sm1,{run_id:soloRunId,stage:'review',round:1,sequence:1,destination:'issue'});
-    writeFileSync(sb1,`Solo round 1\n\n\`\`\`json\n${JSON.stringify({
-      run_id:soloRunId,stage:'review',round:1,reviewed_head:soloHead,
-      passes:[read(join(soloDir,'passes',`review-r1-${soloFinder}.json`))],
-      adjudication:read(join(soloDir,'adjudications/review-r1.json')),
-      exit:read(join(soloDir,'verdict.json')),
-      findingAttributions:[{id:sf1.id,provenance:'original',provenance_status:'verified',fingerprint:'new',fingerprint_status:'verified'}],
-    },null,2)}\n\`\`\`\n`);
-    put(soloState,{version:1,cursor:null,actions:[]});
-    put(data,{monitor:soloState,head:soloHead,posts:0,comments:[],nextId:200,endpoints:[],login:'writer'});
-    invoke(0,'',soloPoster,[
-      '--repo','example/repo','--repo-root',soloRepo,'--run',soloRunFile,'--branch','feat-solo-single',
-      '--generation',String(soloIdent.generation),'--active-state',soloIdent.active_state_path,'--head',soloHead,
-      '--actor-id','12345','--role','reviewer','--finder',soloFinder,'--issue','1',
-      '--marker-file',sm1,'--body-file',sb1,'--scratch-dir',tmp]);
-    assert.equal(read(data).posts,1);
-
-    // Finding 5 & 6 controls on ordinary publication through post-evidence.sh:
-    // (a) conflicting usable verdict.json vs verification.review.json must refuse;
-    // (b) indeterminate same-stage verdict.json with NO verification.review.json must refuse.
-    {
-      const savedSoloVerdict=readFileSync(join(soloDir,'verdict.json'));
-      const savedSoloVer=readFileSync(join(soloDir,'verification.review.json'));
-      const savedSoloRun=readFileSync(soloRunFile);
-      const savedSoloState=readFileSync(soloState);
-      const resetSoloCheck=()=>{
-        rmSync(join(soloDir,'evidence-issue-review-r1-s1.body.md'),{force:true});
-        writeFileSync(soloRunFile,savedSoloRun);
-        put(soloState,{version:1,cursor:null,actions:[]});
-        put(data,{monitor:soloState,head:soloHead,posts:0,comments:[],nextId:205,endpoints:[],login:'writer'});
-      };
-      // Disagreement between usable verdict.json and verification.review.json on ordinary publication.
-      resetSoloCheck();
-      const badSoloVerdict=read(join(soloDir,'verdict.json'));
-      badSoloVerdict.verified_findings[0].provenance_status='corrected';
-      put(join(soloDir,'verdict.json'),badSoloVerdict);
-      invoke(2,'disagree',soloPoster,[
-        '--repo','example/repo','--repo-root',soloRepo,'--run',soloRunFile,'--branch','feat-solo-single',
-        '--generation',String(soloIdent.generation),'--active-state',soloIdent.active_state_path,'--head',soloHead,
-        '--actor-id','12345','--role','reviewer','--finder',soloFinder,'--issue','1',
-        '--marker-file',sm1,'--body-file',sb1,'--scratch-dir',tmp]);
-      assert.equal(read(data).posts,0);
-      assert.equal(read(soloState).actions.length,0);
-      // Indeterminate same-stage verdict.json with intact verification.review.json must refuse on the ordinary path
-      // for BOTH the target round (round 1) AND a later round (round 2).
-      for(const indetRound of [1, 2]) {
-        resetSoloCheck();
-        put(join(soloDir,'verdict.json'),{stage:'review',round:indetRound,reviewed_head:soloHead,outcome:'indeterminate',action:'escalate',reason:`failed round ${indetRound}`});
-        invoke(2,'unusable',soloPoster,[
-          '--repo','example/repo','--repo-root',soloRepo,'--run',soloRunFile,'--branch','feat-solo-single',
-          '--generation',String(soloIdent.generation),'--active-state',soloIdent.active_state_path,'--head',soloHead,
-          '--actor-id','12345','--role','reviewer','--finder',soloFinder,'--issue','1',
-          '--marker-file',sm1,'--body-file',sb1,'--scratch-dir',tmp]);
-        assert.equal(read(data).posts,0);
-        assert.equal(read(soloState).actions.length,0);
-      }
-      // Indeterminate same-stage verdict.json with NO verification.review.json must refuse.
-      resetSoloCheck();
-      rmSync(join(soloDir,'verification.review.json'));
-      put(join(soloDir,'verdict.json'),{stage:'review',round:1,reviewed_head:soloHead,outcome:'indeterminate',action:'escalate',reason:'failed verification'});
-      const sb1NoExit=join(tmp,'solo-b1-no-exit.md');
-      writeFileSync(sb1NoExit,`Solo round 1\n\n\`\`\`json\n${JSON.stringify({
-        run_id:soloRunId,stage:'review',round:1,reviewed_head:soloHead,
-        passes:[read(join(soloDir,'passes',`review-r1-${soloFinder}.json`))],
-        adjudication:read(join(soloDir,'adjudications/review-r1.json')),
-      },null,2)}\n\`\`\`\n`);
-      invoke(2,'unusable',soloPoster,[
-        '--repo','example/repo','--repo-root',soloRepo,'--run',soloRunFile,'--branch','feat-solo-single',
-        '--generation',String(soloIdent.generation),'--active-state',soloIdent.active_state_path,'--head',soloHead,
-        '--actor-id','12345','--role','reviewer','--finder',soloFinder,'--issue','1',
-        '--marker-file',sm1,'--body-file',sb1NoExit,'--scratch-dir',tmp]);
-      assert.equal(read(data).posts,0);
-      assert.equal(read(soloState).actions.length,0);
-      // Restore intact solo state for the clean-round test.
-      writeFileSync(join(soloDir,'verdict.json'),savedSoloVerdict);
-      writeFileSync(join(soloDir,'verification.review.json'),savedSoloVer);
-      writeFileSync(soloRunFile,savedSoloRun);
-      writeFileSync(soloState,savedSoloState);
-    }
-
-    // 2) Clean-round fixture (zero findings) from the same single checkout.
-    //    Challenge r3 Finding 7: first record round 2's pass WITHOUT adjudication (verdict outcome `verification`),
-    //    and confirm publishing already-adjudicated round 1 through post-evidence.sh still succeeds in that window.
-    const sp2=join(tmp,'solo-r2.pass.json'), sa2=join(tmp,'solo-r2.adj.json');
-    put(sp2,{schema:2,role:'reviewer',status:'completed',head:soloHead,produced_at:new Date().toISOString().replace(/\.\d{3}Z$/,'Z'),
-      producer:{harness:'codex-cli',model:'fixture-model',tier:'apex'},run:{run_id:soloRunId,initiated_by:'human'},
-      payload:{stage:'review',round:2,reviewed_head:soloHead,finder:soloFinder,slot:soloFinder,findings:[],counts:{P0:0,P1:0,P2:0,P3:0}}});
-    put(sa2,{schema:2,run_id:soloRunId,stage:'review',round:2,reviewed_head:soloHead,adjudications:[]});
-    const sr2Pre=spawnSync(evidenceShell,[soloRecorder,'--repo-root',soloRepo,'--slate',soloSlate,'--session','solo-session','--run-id',soloRunId,'--pass',sp2,'--head',soloHead,'--policy',join(soloRepo,'.devflow.toml')],{cwd:soloRepo,env:{...env,RUN_RECORD_OWNER_TOKEN:soloToken},encoding:'utf8'});
-    assert.equal(sr2Pre.status,23,sr2Pre.stdout+sr2Pre.stderr);
-    assert.equal(read(join(soloDir,'verdict.json')).outcome,'verification');
-    {
-      const savedRunPre=readFileSync(soloRunFile);
-      const savedStatePre=readFileSync(soloState);
-      rmSync(join(soloDir,'evidence-issue-review-r1-s1.body.md'),{force:true});
-      const rPre=read(soloRunFile); rPre.evidence_comments=[]; rPre.evidence_registrations=[]; put(soloRunFile,rPre);
-      put(soloState,{version:1,cursor:null,actions:[]});
-      put(data,{monitor:soloState,head:soloHead,posts:0,comments:[],nextId:206,endpoints:[],login:'writer'});
-      invoke(0,'',soloPoster,[
-        '--repo','example/repo','--repo-root',soloRepo,'--run',soloRunFile,'--branch','feat-solo-single',
-        '--generation',String(soloIdent.generation),'--active-state',soloIdent.active_state_path,'--head',soloHead,
-        '--actor-id','12345','--role','reviewer','--finder',soloFinder,'--issue','1',
-        '--marker-file',sm1,'--body-file',sb1,'--scratch-dir',tmp]);
-      assert.equal(read(data).posts,1);
-      writeFileSync(soloRunFile,savedRunPre);
-      writeFileSync(soloState,savedStatePre);
-      rmSync(join(soloDir,'evidence-issue-review-r1-s1.body.md'),{force:true});
-    }
-    const sr2=spawnSync(evidenceShell,[soloRecorder,'--repo-root',soloRepo,'--slate',soloSlate,'--session','solo-session','--run-id',soloRunId,'--pass',sp2,'--head',soloHead,'--policy',join(soloRepo,'.devflow.toml'),'--adjudication',sa2],{cwd:soloRepo,env:{...env,RUN_RECORD_OWNER_TOKEN:soloToken},encoding:'utf8'});
-    assert.equal(sr2.status,20,sr2.stdout+sr2.stderr);
-    const sm2=join(tmp,'solo-m2.json'), sb2=join(tmp,'solo-b2.md');
-    put(sm2,{run_id:soloRunId,stage:'review',round:2,sequence:1,destination:'issue'});
-    writeFileSync(sb2,`Solo clean round 2\n\n\`\`\`json\n${JSON.stringify({
-      run_id:soloRunId,stage:'review',round:2,reviewed_head:soloHead,
-      passes:[read(join(soloDir,'passes',`review-r2-${soloFinder}.json`))],
-      adjudication:read(join(soloDir,'adjudications/review-r2.json')),
-      exit:read(join(soloDir,'verdict.json')),
-      findingAttributions:[],
-    },null,2)}\n\`\`\`\n`);
-    put(data,{monitor:soloState,head:soloHead,posts:0,comments:read(data).comments,nextId:201,endpoints:[],login:'writer'});
-    invoke(0,'',soloPoster,[
-      '--repo','example/repo','--repo-root',soloRepo,'--run',soloRunFile,'--branch','feat-solo-single',
-      '--generation',String(soloIdent.generation),'--active-state',soloIdent.active_state_path,'--head',soloHead,
-      '--actor-id','12345','--role','reviewer','--finder',soloFinder,'--issue','1',
-      '--marker-file',sm2,'--body-file',sb2,'--scratch-dir',tmp]);
-    assert.equal(read(data).posts,1);
-    console.log('PASS (AC 3): ordinary single-checkout publication is unchanged for solo-run and clean-round fixtures');
-  }
-
-  // Recovery publication bound to post-evidence.sh (tamper/exit/pin-downgrade/redaction/indeterminate/foreign-lane).
   const shiftRepo=join(tmp,'shift-pub-repo');
   mkdirSync(shiftRepo);
   const sg=(...a)=>command('git',['-C',shiftRepo,...a]);
@@ -1170,6 +965,8 @@ console.log('PASS: wrong destinations, unbound/stale/malformed plans, and canoni
   const reviewOnlyToml=readFileSync(join(sourceRoot,'.devflow.toml'),'utf8').replace(/(\[rounds\.thorough\][^[]*?challenge\s*=\s*)\d+/,'$10');
   writeFileSync(join(shiftRepo,'.devflow.toml'),reviewOnlyToml);
   cpSync(join(sourceRoot,'.gitleaks.toml'),join(shiftRepo,'.gitleaks.toml'));
+  mkdirSync(join(shiftRepo,'ai/skills/universal/dev-flow-support/assets'),{recursive:true});
+  writeFileSync(join(shiftRepo,'ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs'),legacyEngineBytes);
   sg('add','.'); sg('commit','-qm','base');
   const shiftBase=sg('rev-parse','HEAD');
   sg('remote','add','origin','https://github.com/example/repo');
@@ -1190,6 +987,7 @@ console.log('PASS: wrong destinations, unbound/stale/malformed plans, and canoni
   ];
   const mk=(p,n)=>Array.from({length:n},(_,i)=>`const ${p}_${i+1} = ${i+1};\n`);
   const pre1=mk('a',10), tail1=mk('z',6);
+  // H1: block at 11..19 (anchor 16), adjacent line at 20.
   writeFileSync(join(shiftRepo,'shifted.mjs'),[...pre1,...block,'const adj = "v1";\n',...tail1].join(''));
   sg('add','shifted.mjs'); sg('commit','-qm','H1');
   const sh1=sg('rev-parse','HEAD');
@@ -1230,6 +1028,7 @@ console.log('PASS: wrong destinations, unbound/stale/malformed plans, and canoni
     assert.ok([0,20].includes(r.status),r.stdout+r.stderr);
   };
 
+  // Round 1 @ H1 -> fix adds 6 lines above AND modifies adjacent line right after block -> block 17..25 (anchor 22).
   rec(1,sh1,[{id:`review-r1-${shiftFinder}-1`,path:'shifted.mjs',line:2,class:'correctness',provenance:'original',fingerprint:'new',priority:'P1',recommended_disposition:'fix',evidence:'r1'}],'fix');
   const pre2=[...pre1.slice(0,2),...mk('r1fix',6),...pre1.slice(2)];
   writeFileSync(join(shiftRepo,'shifted.mjs'),[...pre2,...block,'const adj = "v2-changed";\n',...tail1].join(''));
@@ -1247,7 +1046,7 @@ console.log('PASS: wrong destinations, unbound/stale/malformed plans, and canoni
     const r=spawnSync(evidenceShell,[shiftRecorder,'--repo-root',shiftRepo,'--slate',shiftSlate,'--session','shift-session','--run-id',shiftRunId,'--pass',pf,'--head',sh2,'--policy',join(shiftRepo,'.devflow.toml'),'--exit-engine',shiftExit,'--adjudication',af],{cwd:shiftRepo,env:{...env,RUN_RECORD_OWNER_TOKEN:shiftToken},encoding:'utf8'});
     assert.ok([0,20].includes(r.status),r.stdout+r.stderr);
   }
-  rec(2,sh2,[sr2f],null);
+  rec(2,sh2,[sr2f],null); // replay intact
   assert.equal(read(join(shiftDir,'verdict.json')).verified_findings.find((f)=>f.id===sr2f.id).provenance_status,'unverified');
 
   const retainedBefore={
@@ -1258,18 +1057,13 @@ console.log('PASS: wrong destinations, unbound/stale/malformed plans, and canoni
     receipts:JSON.stringify(read(shiftRunFile).receipts),
   };
 
-  const proofRes=spawnSync('node',[shiftProver,'--repo-root',shiftRepo,'--tool-repo',pubToolRepo,'--run',shiftRunFile,'--stage','review','--round','2','--head',sh2],{cwd:shiftRepo,env,encoding:'utf8'});
+  const proofRes=spawnSync('node',[shiftProver,'--repo-root',shiftRepo,'--run',shiftRunFile,'--stage','review','--round','2','--head',sh2,'--finding',sr2f.id],{cwd:shiftRepo,env,encoding:'utf8'});
   assert.equal(proofRes.status,0,proofRes.stderr);
   const shiftProof=JSON.parse(proofRes.stdout);
-  assert.equal(shiftProof.projection.exit,undefined);
-  assert.equal(shiftProof.projection.recovery.verifier_commit,pubToolV2);
-  assert.match(shiftProof.projection.recovery.verifier_closure_sha256,/^sha256:[0-9a-f]{64}$/);
-
-  const pinnedProofRes=spawnSync('node',[shiftProver,'--repo-root',shiftRepo,'--tool-repo',pubToolRepo,'--verifier-ref','v0.91.0','--run',shiftRunFile,'--stage','review','--round','2','--head',sh2],{cwd:shiftRepo,env,encoding:'utf8'});
-  assert.equal(pinnedProofRes.status,0,pinnedProofRes.stderr);
-  const pinnedProof=JSON.parse(pinnedProofRes.stdout);
-  assert.equal(pinnedProof.projection.recovery.verifier_commit,pubToolV1);
-  assert.notEqual(pinnedProof.projection.recovery.verifier_closure_sha256,shiftProof.projection.recovery.verifier_closure_sha256);
+  assert.deepEqual(shiftProof.proven_findings[0].revision_trace,[
+    {round:1,head:sh1,line:16,block_start:11,block_end:19},
+    {round:2,head:sh2,line:22,block_start:17,block_end:25},
+  ]);
 
   const sMarker={run_id:shiftRunId,stage:'review',round:2,sequence:1,destination:'issue'};
   const sMarkerFile=join(tmp,'shift-marker.json'), sBodyFile=join(tmp,'shift-body.md');
@@ -1282,53 +1076,29 @@ console.log('PASS: wrong destinations, unbound/stale/malformed plans, and canoni
     put(shiftRunFile,shiftBaseRun); put(shiftState,{version:1,cursor:null,actions:[]});
     put(data,{monitor:shiftState,head:sh2,posts:0,comments:[],endpoints:[],login:'writer',...extra});
   };
-  const pubArgs=(withBody=true,extra=[])=>[
-    '--repo','example/repo','--repo-root',shiftRepo,'--tool-repo',pubToolRepo,'--run',shiftRunFile,'--branch','fix-shift-pub',
+  const pubArgs=(withBody=true)=>[
+    '--repo','example/repo','--repo-root',shiftRepo,'--run',shiftRunFile,'--branch','fix-shift-pub',
     '--generation',String(shiftIdent.generation),'--active-state',shiftIdent.active_state_path,'--head',sh2,
     '--actor-id','12345','--role','reviewer','--finder',shiftFinder,'--issue','1',
-    '--marker-file',sMarkerFile,...(withBody?['--body-file',sBodyFile]:[]),'--scratch-dir',tmp,...extra];
+    '--marker-file',sMarkerFile,...(withBody?['--body-file',sBodyFile]:[]),'--scratch-dir',tmp];
 
-  // Refused controls before reserve or POST: missing recovery, tampered closure digest, forbidden historical exit,
-  // legacy_origin_proofs, untrusted body trying to pin v0.91.0 without CLI --verifier-ref, stale history/verification.
+  // Refused controls before reserve or POST: missing proof, tampered proof, altered raw exit, stale history.
   for(const [mutator,needle] of [
-    [(p)=>{delete p.recovery;},'recover retained round before publication'],
-    [(p)=>{p.recovery.verifier_closure_sha256='sha256:'+'0'.repeat(64);},'does not match freshly re-derived trusted-closure recovery'],
-    [(p)=>{p.exit=read(join(shiftDir,'verdict.json'));},'must not carry a historical exit decision'],
-    [(p)=>{p.legacy_origin_proofs=[{}];},'legacy_origin_proofs is superseded'],
+    [(p)=>{delete p.legacy_origin_proofs;},'prove retained origin before publication'],
+    [(p)=>{p.legacy_origin_proofs[0].block_sha256='sha256:'+'0'.repeat(64);},'does not match freshly recomputed Git proof'],
+    [(p)=>{p.exit.outcome='converged';},'must preserve the governing raw verdict.json intact'],
   ]) {
     resetShift(); const bad=JSON.parse(JSON.stringify(shiftProof.projection)); mutator(bad); writeProj(bad);
     invoke(2,needle,shiftPoster,pubArgs());
     assert.equal(read(data).posts,0); assert.equal(read(shiftState).actions.length,0);
   }
-  // Untrusted body with pinned v0.91.0 MUST be refused when post-evidence.sh is NOT given --verifier-ref v0.91.0.
-  resetShift(); writeProj(pinnedProof.projection);
-  invoke(2,'does not match freshly re-derived trusted-closure recovery',shiftPoster,pubArgs());
-  assert.equal(read(data).posts,0);
-  // With explicit operator --verifier-ref v0.91.0, pinned publication succeeds!
-  resetShift(); writeProj(pinnedProof.projection);
-  invoke(0,'',shiftPoster,pubArgs(true,['--verifier-ref','v0.91.0']));
-  assert.equal(read(data).posts,1);
-  assert.ok(read(data).comments[0].body.includes(pubToolV1));
-
-  // Challenge r2 Finding 3: indeterminate verdict.json for the TARGET round (round 2) refuses even with
-  // intact verification.review.json; indeterminate verdict.json from a LATER round (round 3) is tolerated in recovery.
-  const savedVerdict=readFileSync(join(shiftDir,'verdict.json'));
-  resetShift(); writeProj(shiftProof.projection);
-  put(join(shiftDir,'verdict.json'),{stage:'review',round:2,reviewed_head:sh2,outcome:'indeterminate',action:'escalate',reason:'target round failed'});
-  invoke(2,'unusable',shiftPoster,pubArgs());
-  assert.equal(read(data).posts,0); assert.equal(read(shiftState).actions.length,0);
-  resetShift(); writeProj(shiftProof.projection);
-  put(join(shiftDir,'verdict.json'),{stage:'review',round:3,reviewed_head:sh2,outcome:'indeterminate',action:'escalate',reason:'later failed pass'});
-  invoke(0,'',shiftPoster,pubArgs());
-  assert.equal(read(data).posts,1);
-  writeFileSync(join(shiftDir,'verdict.json'),savedVerdict);
-
   resetShift(); writeProj(shiftProof.projection);
   const origShiftHist=readFileSync(join(shiftDir,'history.review.json'));
   put(join(shiftDir,'history.review.json'),[]);
   invoke(2,'conflicts with immutable Git diffs',shiftPoster,pubArgs());
   assert.equal(read(data).posts,0); assert.equal(read(shiftState).actions.length,0);
   writeFileSync(join(shiftDir,'history.review.json'),origShiftHist);
+  // Stale line with same finding ID in verification.review.json refuses before reserve/POST.
   resetShift(); writeProj(shiftProof.projection);
   const origShiftVer=readFileSync(join(shiftDir,'verification.review.json'));
   const staleVer=read(join(shiftDir,'verification.review.json'));
@@ -1338,34 +1108,54 @@ console.log('PASS: wrong destinations, unbound/stale/malformed plans, and canoni
   assert.equal(read(data).posts,0); assert.equal(read(shiftState).actions.length,0);
   writeFileSync(join(shiftDir,'verification.review.json'),origShiftVer);
 
-  // Mandatory public sanitization: Gitleaks + deterministic --redact-narrative.
-  const redProofRes=spawnSync('node',[shiftProver,'--repo-root',shiftRepo,'--tool-repo',pubToolRepo,'--run',shiftRunFile,'--stage','review','--round','2','--head',sh2,'--redact-narrative'],{cwd:shiftRepo,env,encoding:'utf8'});
+  // Mandatory public sanitization: Gitleaks rejects raw inert marker, arbitrary edits refuse,
+  // and only the exact deterministic --redact-narrative projection publishes cleanly while
+  // keeping retained bytes untouched and Gitleaks scanning active.
+  const redProofRes=spawnSync('node',[shiftProver,'--repo-root',shiftRepo,'--run',shiftRunFile,'--stage','review','--round','2','--head',sh2,'--finding',sr2f.id,'--redact-narrative'],{cwd:shiftRepo,env,encoding:'utf8'});
   assert.equal(redProofRes.status,0,redProofRes.stderr);
   const redShiftProof=JSON.parse(redProofRes.stdout);
   assert.equal(redShiftProof.projection.narrative_redaction,'narrative-placeholders');
-  assert.ok(!redProofRes.stdout.includes(inertMarker));
+  assert.ok(!redProofRes.stdout.includes(inertMarker),'redacted projection must not contain inert marker');
 
+  // Raw projection with inert marker is blocked by Gitleaks before reserve or POST.
   resetShift({rejectMarker:inertMarker}); writeProj(shiftProof.projection);
   invoke(2,'gitleaks secret scan refused',shiftPoster,pubArgs());
-  assert.equal(read(data).posts,0);
+  assert.equal(read(data).posts,0); assert.equal(read(shiftState).actions.length,0);
 
+  // Refused redaction tampering controls before reserve or POST:
   for(const [mutator,needle] of [
-    [(p)=>{p.passes[0].payload.findings[0].evidence='[REDACTED]';},'verification-bound passes'],
+    [(p)=>{p.passes[0].payload.findings[0].evidence='[REDACTED]';},'verification-bound passes'], // placeholder without explicit mode
+    [(p)=>{p.passes[0].payload.findings[0].evidence='arbitrary edit';},'verification-bound passes'],
     [(p)=>{p.narrative_redaction='custom';},'unsupported narrative_redaction mode'],
   ]) {
     resetShift({rejectMarker:inertMarker}); const bad=JSON.parse(JSON.stringify(shiftProof.projection)); mutator(bad); writeProj(bad);
     invoke(2,needle,shiftPoster,pubArgs());
-    assert.equal(read(data).posts,0);
+    assert.equal(read(data).posts,0); assert.equal(read(shiftState).actions.length,0);
   }
   for(const [mutator,needle] of [
     [(p)=>{p.passes[0].payload.findings[0].evidence='custom sanitized text';},'deterministic narrative-redacted passes'],
     [(p)=>{p.adjudication.adjudications[0].reason='custom reason';},'deterministic narrative-redacted round adjudication'],
-    [(p)=>{p.recovery.verifier_closure_sha256='sha256:'+'0'.repeat(64);},'does not match freshly re-derived trusted-closure recovery'],
+    [(p)=>{p.adjudication.adjudications[0].override.reason='custom override';},'deterministic narrative-redacted round adjudication'],
+    [(p)=>{p.adjudication.adjudications[0].override=null;},'deterministic narrative-redacted round adjudication'],
+    [(p)=>{p.passes[0].payload.findings[0].line=21;},'deterministic narrative-redacted passes'],
+    [(p)=>{p.adjudication.adjudications[0].disposition='decline';},'deterministic narrative-redacted round adjudication'],
+    [(p)=>{p.exit.outcome='converged';},'must preserve the governing raw verdict.json intact'],
+    [(p)=>{p.legacy_origin_proofs[0].block_sha256='sha256:'+'0'.repeat(64);},'does not match freshly recomputed Git proof'],
   ]) {
     resetShift({rejectMarker:inertMarker}); const bad=JSON.parse(JSON.stringify(redShiftProof.projection)); mutator(bad); writeProj(bad);
     invoke(2,needle,shiftPoster,pubArgs());
-    assert.equal(read(data).posts,0);
+    assert.equal(read(data).posts,0); assert.equal(read(shiftState).actions.length,0);
   }
+
+  // Exact deterministic redacted projection (both full adjudication object and bare array)
+  // passes provenance validation and Gitleaks, authenticates with harvester, and preserves retained bytes.
+  resetShift({rejectMarker:inertMarker});
+  writeProj({...redShiftProof.projection,adjudication:redShiftProof.projection.adjudication.adjudications});
+  invoke(0,'',shiftPoster,pubArgs());
+  assert.equal(read(data).posts,1);
+  assert.ok(!read(data).comments[0].body.includes(inertMarker));
+  const redScan=JSON.parse(readFileSync(data+'.scans','utf8').trim());
+  assert.equal(redScan.body,read(data).comments[0].body);
 
   resetShift({rejectMarker:inertMarker}); writeProj(redShiftProof.projection);
   invoke(0,'',shiftPoster,pubArgs());
@@ -1382,235 +1172,54 @@ console.log('PASS: wrong destinations, unbound/stale/malformed plans, and canoni
   assert.equal(redHarvest.status,0,redHarvest.stderr);
   assert.deepEqual(JSON.parse(redHarvest.stdout).tampered_comments,[]);
 
-  // Non-recovery round refuses narrative_redaction and recovery payload.
+  // Non-legacy round refuses narrative_redaction.
   reset(); writeFileSync(bodyFile,`\`\`\`json\n${JSON.stringify({...projection,narrative_redaction:'narrative-placeholders'})}\n\`\`\`\n`);
-  invoke(2,'narrative_redaction is only permitted with recovery');
-  assert.equal(read(data).posts,0);
+  invoke(2,'narrative_redaction is only permitted with legacy_origin_proofs');
+  assert.equal(read(data).posts,0); assert.equal(read(state).actions.length,0);
 
-  // Challenge r3 Finding 7 (recovery path): record round 3's pass WITHOUT adjudication (verdict outcome `verification`),
-  // and confirm recovering AND publishing already-adjudicated round 2 both succeed in that window.
-  const sr3f={id:`review-r3-${shiftFinder}-1`,path:'shifted.mjs',line:22,class:'hardening',provenance:'original',fingerprint:`repeat-of:review-r1-${shiftFinder}-1`,priority:'P2',recommended_disposition:'defer',evidence:'unproven repeat of fixed finding'};
-  {
-    const pf3Pre=join(tmp,'sp-r3-pre.pass.json');
-    put(pf3Pre,{schema:2,role:'reviewer',status:'completed',head:sh2,produced_at:new Date().toISOString().replace(/\.\d{3}Z$/,'Z'),
-      producer:{harness:'codex-cli',model:'fixture-model',tier:'apex'},run:{run_id:shiftRunId,initiated_by:'human'},
-      payload:{stage:'review',round:3,reviewed_head:sh2,finder:shiftFinder,slot:shiftFinder,findings:[sr3f],counts:{P0:0,P1:0,P2:1,P3:0}}});
-    const r3Pre=spawnSync(evidenceShell,[shiftRecorder,'--repo-root',shiftRepo,'--slate',shiftSlate,'--session','shift-session','--run-id',shiftRunId,'--pass',pf3Pre,'--head',sh2,'--policy',join(shiftRepo,'.devflow.toml'),'--exit-engine',shiftExit],{cwd:shiftRepo,env:{...env,RUN_RECORD_OWNER_TOKEN:shiftToken},encoding:'utf8'});
-    assert.equal(r3Pre.status,23,r3Pre.stdout+r3Pre.stderr);
-    assert.equal(read(join(shiftDir,'verdict.json')).outcome,'verification');
-    const verWindowProof=spawnSync('node',[shiftProver,'--repo-root',shiftRepo,'--tool-repo',pubToolRepo,'--run',shiftRunFile,'--stage','review','--round','2','--head',sh2],{cwd:shiftRepo,env,encoding:'utf8'});
-    assert.equal(verWindowProof.status,0,verWindowProof.stderr);
-    rmSync(join(shiftDir,'evidence-issue-review-r2-s1.body.md'),{force:true});
-    const rShiftPre=read(shiftRunFile); rShiftPre.evidence_comments=[]; rShiftPre.evidence_registrations=[]; put(shiftRunFile,rShiftPre);
-    put(shiftState,{version:1,cursor:null,actions:[]});
-    put(data,{monitor:shiftState,head:sh2,posts:0,comments:[],nextId:212,endpoints:[],login:'writer'});
-    writeProj(JSON.parse(verWindowProof.stdout).projection);
-    invoke(0,'',shiftPoster,pubArgs());
-    assert.equal(read(data).posts,1);
-    // Finalize round 3 adjudication reusing the exact immutable pass bytes from pf3Pre.
-    const af3=join(tmp,'sp-r3-pre.adj.json');
-    put(af3,{schema:2,run_id:shiftRunId,stage:'review',round:3,reviewed_head:sh2,
-      adjudications:[{finding_id:sr3f.id,reviewer_priority:sr3f.priority,adjudicated_priority:sr3f.priority,disposition:'defer',reason:'fixture',evidence:'fixture',override:null}]});
-    const r3Fin=spawnSync(evidenceShell,[shiftRecorder,'--repo-root',shiftRepo,'--slate',shiftSlate,'--session','shift-session','--run-id',shiftRunId,'--pass',pf3Pre,'--head',sh2,'--policy',join(shiftRepo,'.devflow.toml'),'--exit-engine',shiftExit,'--adjudication',af3],{cwd:shiftRepo,env:{...env,RUN_RECORD_OWNER_TOKEN:shiftToken},encoding:'utf8'});
-    assert.ok([0,20].includes(r3Fin.status),r3Fin.stdout+r3Fin.stderr);
-  }
-  // Unproven finding control: unprovable repeat of a fixed finding refuses publication even with forged recovery bytes.
-  assert.equal(read(join(shiftDir,'verdict.json')).verified_findings.find((f)=>f.id===sr3f.id).fingerprint_status,'unverified');
+  // Verified raw publication (when no secret marker blocks Gitleaks) through flattened consumer post-evidence.sh, harvester check, and re-arm.
+  resetShift(); writeProj(shiftProof.projection);
+  invoke(0,'',shiftPoster,pubArgs());
+  assert.equal(read(data).posts,1);
+  assert.equal(read(shiftRunFile).evidence_registrations.length,1);
+  assert.deepEqual(readFileSync(join(shiftDir,'passes',`review-r2-${shiftFinder}.json`)),retainedBefore.pass2);
+  assert.deepEqual(readFileSync(join(shiftDir,'adjudications/review-r2.json')),retainedBefore.adj2);
+  assert.deepEqual(readFileSync(join(shiftDir,'verdict.json')),retainedBefore.verdict);
+  assert.deepEqual(readFileSync(join(shiftDir,'verification.review.json')),retainedBefore.verification);
+  assert.equal(JSON.stringify(read(shiftRunFile).receipts),retainedBefore.receipts);
+  const shiftHarvest=spawnSync('node',[join(assets,'../../retro/assets/dev-flow-stats.mjs'),'--repo','example/repo',
+    '--run',shiftRunId,'--record-dir',dirname(shiftDir),'--repo-root',shiftRepo,'--trusted-actor-id','12345','--json'],{env,encoding:'utf8'});
+  assert.equal(shiftHarvest.status,0,shiftHarvest.stderr);
+  assert.deepEqual(JSON.parse(shiftHarvest.stdout).tampered_comments,[]);
+
+  // Unproven finding control: shifting +1 above and modifying immediate neighbor (anchor+1)
+  // leaves legacy verifier reporting `unverified`, and post-evidence.sh independently recomputes
+  // from immutable Git and blocks publication even with forged proof bytes.
+  const badBlock=[...block]; badBlock[6]='  if (target <= 0) return { ok: false };\n';
+  writeFileSync(join(shiftRepo,'shifted.mjs'),['const topShift = 0;\n',...pre2,...badBlock,'const adj = "v2-changed";\n',...tail1].join(''));
+  sg('add','shifted.mjs'); sg('commit','-qm','H3 shifts +1 and modifies anchor+1');
+  const sh3=sg('rev-parse','HEAD');
+  const sr3f={id:`review-r3-${shiftFinder}-1`,path:'shifted.mjs',line:23,class:'hardening',provenance:'original',fingerprint:'new',priority:'P2',recommended_disposition:'defer',evidence:'changed neighbor'};
+  rec(3,sh3,[sr3f],'defer');
+  assert.equal(read(join(shiftDir,'verdict.json')).verified_findings.find((f)=>f.id===sr3f.id).provenance_status,'unverified');
   const m3={run_id:shiftRunId,stage:'review',round:3,sequence:1,destination:'issue'};
   put(sMarkerFile,m3);
   writeProj({
-    run_id:shiftRunId,stage:'review',round:3,reviewed_head:sh2,
+    run_id:shiftRunId,stage:'review',round:3,reviewed_head:sh3,
     passes:[read(join(shiftDir,'passes',`review-r3-${shiftFinder}.json`))],
     adjudication:read(join(shiftDir,'adjudications/review-r3.json')),
-    findingAttributions:[{id:sr3f.id,provenance:'original',provenance_status:'verified',fingerprint:'new',fingerprint_status:'corrected'}],
-    recovery:shiftProof.projection.recovery,
+    exit:read(join(shiftDir,'verdict.json')),
+    findingAttributions:[{id:sr3f.id,provenance:'original',provenance_status:'verified',fingerprint:'new',fingerprint_status:'verified'}],
+    legacy_origin_proofs:[{...shiftProof.proven_findings[0],finding_id:sr3f.id,line:23}],
   });
   put(shiftState,{version:1,cursor:null,actions:[]});
-  put(data,{monitor:shiftState,head:sh2,posts:0,comments:[],endpoints:[],login:'writer'});
-  invoke(2,sr3f.id,shiftPoster,[
-    '--repo','example/repo','--repo-root',shiftRepo,'--tool-repo',pubToolRepo,'--run',shiftRunFile,'--branch','fix-shift-pub',
-    '--generation',String(shiftIdent.generation),'--active-state',shiftIdent.active_state_path,'--head',sh2,
+  put(data,{monitor:shiftState,head:sh3,posts:0,comments:[],endpoints:[],login:'writer'});
+  invoke(2,'insufficient unchanged context',shiftPoster,[
+    '--repo','example/repo','--repo-root',shiftRepo,'--run',shiftRunFile,'--branch','fix-shift-pub',
+    '--generation',String(shiftIdent.generation),'--active-state',shiftIdent.active_state_path,'--head',sh3,
     '--actor-id','12345','--role','reviewer','--finder',shiftFinder,'--issue','1',
     '--marker-file',sMarkerFile,'--body-file',sBodyFile,'--scratch-dir',tmp]);
   assert.equal(read(data).posts,0); assert.equal(read(shiftState).actions.length,0);
-  console.log('PASS: post-evidence.sh binds trusted-closure recovery (default + pinned), preserves retained bytes, authenticates with harvester, and refuses tampered/forged/historical-exit projections');
-
-  // AC 6: Fixture modelled on run-2024-record-unlisted-models challenge round 2:
-  // - Challenge round 1: deferred finding on fileA + fix finding on fileB
-  // - Challenge round 2: 5 unverified findings under legacy verifier (1 unprovable repeat-of deferred r1-1 on fileA + 4 shifted original findings on fileB)
-  // - Advanced lane: proceeds through challenge round 3, transitions to review (verdict.json belongs to review!), then security and integration
-  // - Recovery re-derives challenge round 2 from trusted closure and publishes through post-evidence.sh without modifying receipts, counters, or verdict.json!
-  {
-    const r2024Repo=join(tmp,'run-2024-model-repo');
-    mkdirSync(r2024Repo);
-    const rg=(...a)=>command('git',['-C',r2024Repo,...a]);
-    rg('init','-q','-b','main'); rg('config','user.name','Test'); rg('config','user.email','test@example.invalid'); rg('config','commit.gpgsign','false');
-    put(join(r2024Repo,'agent-registry.json'),registry);
-    writeFileSync(join(r2024Repo,'.devflow.toml'),readFileSync(join(sourceRoot,'.devflow.toml'),'utf8'));
-    cpSync(join(sourceRoot,'.gitleaks.toml'),join(r2024Repo,'.gitleaks.toml'));
-    rg('add','.'); rg('commit','-qm','base 2024');
-    const r2024Base=rg('rev-parse','HEAD');
-    rg('remote','add','origin','https://github.com/example/repo');
-    rg('update-ref','refs/remotes/origin/main',r2024Base);
-    rg('symbolic-ref','refs/remotes/origin/HEAD','refs/remotes/origin/main');
-    rg('switch','-qc','fix-2024-model');
-
-    const fileA1=['line 1\n','line 2\n','deferred anchor original text\n','line 4\n','line 5\n'];
-    const fileB1=[...mk('bpre',10),'const b_orig_1 = 100;\n','const b_orig_2 = 200;\n','const b_orig_3 = 300;\n','const b_orig_4 = 400;\n',...mk('btail',6)];
-    writeFileSync(join(r2024Repo,'fileA.md'),fileA1.join(''));
-    writeFileSync(join(r2024Repo,'fileB.sh'),fileB1.join(''));
-    rg('add','.'); rg('commit','-qm','feat: 2024 H1');
-    const ch1=rg('rev-parse','HEAD');
-
-    const p2024=spawnSync('node',[join(sourceRoot,'ai/skills/universal/dev-flow-support/assets/devflow-policy.mjs'),
-      'resolve','--policy',join(r2024Repo,'.devflow.toml'),'--registry',join(r2024Repo,'agent-registry.json'),
-      '--taskfile-dir',taskfileRoot,'--rigor','thorough','--json'],{env,cwd:r2024Repo,encoding:'utf8'});
-    assert.ok([0,3].includes(p2024.status),p2024.stderr);
-    const p2024File=join(tmp,'pol-2024.json'); writeFileSync(p2024File,p2024.stdout);
-    const p2024Doc=JSON.parse(p2024.stdout);
-    const cFinder=p2024Doc.stages.challenge.finders[0];
-    const rFinder=p2024Doc.stages.review.finders[0];
-
-    const runId2024='run-2024-model', slate2024=`solo-${runId2024}`;
-    const w2024=(a,t)=>execFileSync('node',[shiftWriter,...a,'--session','s2024',...(t?['--owner-token',t]:[])],{env,cwd:r2024Repo,encoding:'utf8'}).trim();
-    const tok2024=w2024(['lock','acquire','--slate',slate2024,'--issues','2024']);
-    const id2024=JSON.parse(w2024(['solo-init','--run-id',runId2024,'--issue','2024','--title','Model 2024',
-      '--url','https://github.com/example/repo/issues/2024','--branch','fix-2024-model','--base',r2024Base,
-      '--policy',p2024File,'--actor-id','12345','--strategy-source','default_strategy'],tok2024));
-    const dir2024=id2024.record_directory, runFile2024=join(dir2024,'run.json');
-    const state2024=command('bash',[monitor,'state-path','--run-id',runId2024,'--repo-root',r2024Repo]);
-    w2024(['transition','--slate',slate2024,'--run-id',runId2024,'--stage','claim'],tok2024);
-    for(const st of ['implement','verify','challenge']) w2024(['transition','--slate',slate2024,'--run-id',runId2024,'--stage',st,'--exit','done'],tok2024);
-
-    const rec2024=(stageName,rNum,rHead,findings,dispFn,enginePath)=>{
-      const isChal=stageName==='challenge';
-      const finderName=isChal?cFinder:rFinder;
-      const pf=join(tmp,`m2024-${stageName}-r${rNum}.pass.json`), af=join(tmp,`m2024-${stageName}-r${rNum}.adj.json`);
-      put(pf,{schema:2,role:isChal?'challenger':'reviewer',status:'completed',head:rHead,produced_at:new Date().toISOString().replace(/\.\d{3}Z$/,'Z'),
-        producer:{harness:'codex-cli',model:'fixture-model',tier:'apex'},run:{run_id:runId2024,initiated_by:'human'},
-        payload:{stage:stageName,round:rNum,reviewed_head:rHead,finder:finderName,slot:finderName,findings,
-          counts:{P0:0,P1:findings.filter((f)=>f.priority==='P1').length,P2:findings.filter((f)=>f.priority==='P2').length,P3:0},
-          ...(isChal?{attack_scenarios:[{id:`as-${rNum}`,description:'model scenario',outcome:'held',finding_id:null}]}:{})}});
-      put(af,{schema:2,run_id:runId2024,stage:stageName,round:rNum,reviewed_head:rHead,
-        adjudications:findings.map((f)=>({finding_id:f.id,reviewer_priority:f.priority,adjudicated_priority:f.priority,disposition:dispFn(f),reason:'fixture',evidence:'fixture',override:null}))});
-      const r=spawnSync(evidenceShell,[shiftRecorder,'--repo-root',r2024Repo,'--slate',slate2024,'--session','s2024','--run-id',runId2024,'--pass',pf,'--head',rHead,'--policy',join(r2024Repo,'.devflow.toml'),'--exit-engine',enginePath,'--adjudication',af],{cwd:r2024Repo,env:{...env,RUN_RECORD_OWNER_TOKEN:tok2024},encoding:'utf8'});
-      assert.ok([0,20].includes(r.status),`${stageName} r${rNum}: ${r.stdout}${r.stderr}`);
-    };
-
-    // Challenge round 1 @ ch1: r1-1 deferred on fileA:3, r1-2 fixed on fileB:2.
-    const r1f1={id:`challenge-r1-${cFinder}-1`,path:'fileA.md',line:3,class:'hardening',provenance:'original',fingerprint:'new',priority:'P2',recommended_disposition:'defer',evidence:'r1 deferred'};
-    const r1f2={id:`challenge-r1-${cFinder}-2`,path:'fileB.sh',line:2,class:'correctness',provenance:'original',fingerprint:'new',priority:'P1',recommended_disposition:'fix',evidence:'r1 fix'};
-    rec2024('challenge',1,ch1,[r1f1,r1f2],(f)=>f.id===r1f1.id?'defer':'fix',shiftExit);
-
-    // Fix round 1 -> ch2: modify fileA line 3 (making repeat-of unprovable!) AND insert 5 lines at top of fileB (shifting b_orig_1..4 from 11..14 to 16..19).
-    writeFileSync(join(r2024Repo,'fileA.md'),['line 1\n','line 2\n','rewritten line 3 text\n','line 4\n','line 5\n'].join(''));
-    writeFileSync(join(r2024Repo,'fileB.sh'),[...mk('r1add',5),...fileB1].join(''));
-    rg('add','.'); rg('commit','-qm','fix: 2024 r1 -> H2');
-    const ch2=rg('rev-parse','HEAD');
-
-    // Challenge round 2 @ ch2: 5 unverified findings under legacy verifier (1 unprovable repeat-of deferred r1-1 + 4 shifted originals).
-    const r2Findings=[
-      {id:`challenge-r2-${cFinder}-1`,path:'fileA.md',line:3,class:'hardening',provenance:'original',fingerprint:`repeat-of:${r1f1.id}`,priority:'P2',recommended_disposition:'defer',evidence:'repeat of deferred r1-1'},
-      {id:`challenge-r2-${cFinder}-2`,path:'fileB.sh',line:16,class:'correctness',provenance:'original',fingerprint:'new',priority:'P1',recommended_disposition:'fix',evidence:'shifted 1'},
-      {id:`challenge-r2-${cFinder}-3`,path:'fileB.sh',line:17,class:'hardening',provenance:'original',fingerprint:'new',priority:'P2',recommended_disposition:'defer',evidence:'shifted 2'},
-      {id:`challenge-r2-${cFinder}-4`,path:'fileB.sh',line:18,class:'hardening',provenance:'original',fingerprint:'new',priority:'P2',recommended_disposition:'fix',evidence:'shifted 3'},
-      {id:`challenge-r2-${cFinder}-5`,path:'fileB.sh',line:19,class:'hardening',provenance:'original',fingerprint:'new',priority:'P2',recommended_disposition:'decline',evidence:'shifted 4'},
-    ];
-    const r2Disps={1:'defer',2:'fix',3:'defer',4:'fix',5:'decline'};
-    rec2024('challenge',2,ch2,r2Findings,(f)=>r2Disps[Number(f.id.split('-').at(-1))],shiftExit);
-    const vch2=read(join(dir2024,'verification.challenge.json'));
-    const r2Unv=vch2.verified_findings.filter((f)=>f.id.startsWith('challenge-r2-')&&(f.provenance_status==='unverified'||f.fingerprint_status==='unverified'));
-    assert.equal(r2Unv.length,5,`expected all 5 challenge-r2 findings unverified under legacy verifier, got ${r2Unv.length}`);
-
-    // Advance lane to challenge round 3 (ch3), then transition to review (verdict.json now belongs to review!), then security/integration.
-    writeFileSync(join(r2024Repo,'fileB.sh'),[...mk('r1add',5),...fileB1,'# r2 fix\n'].join(''));
-    rg('add','.'); rg('commit','-qm','fix: 2024 r2 -> H3');
-    const ch3=rg('rev-parse','HEAD');
-    rec2024('challenge',3,ch3,[],()=>'defer',shiftExit);
-    const digBeforeRev=`sha256:${createHash('sha256').update(readFileSync(runFile2024)).digest('hex')}`;
-    w2024(['transition','--slate',slate2024,'--run-id',runId2024,'--stage','review','--exit','converged','--from-stage','challenge','--record-digest',digBeforeRev,'--generation',String(id2024.generation)],tok2024);
-    rec2024('review',1,ch3,[],()=>'defer',join(consumer,'dev-flow-support/assets/dev-flow-exit.mjs'));
-    assert.equal(read(join(dir2024,'verdict.json')).stage,'review','verdict.json must now belong to review');
-
-    const snap2024={
-      pass2:readFileSync(join(dir2024,'passes',`challenge-r2-${cFinder}.json`)),
-      adj2:readFileSync(join(dir2024,'adjudications/challenge-r2.json')),
-      verdict:readFileSync(join(dir2024,'verdict.json')),
-      verChal:readFileSync(join(dir2024,'verification.challenge.json')),
-      receipts:JSON.stringify(read(runFile2024).receipts),
-    };
-
-    // Recover challenge round 2 from trusted closure and publish through post-evidence.sh!
-    const rec2024Proof=spawnSync('node',[shiftProver,'--repo-root',r2024Repo,'--tool-repo',pubToolRepo,'--run',runFile2024,'--stage','challenge','--round','2','--head',ch2],{cwd:r2024Repo,env,encoding:'utf8'});
-    assert.equal(rec2024Proof.status,0,rec2024Proof.stderr);
-    const doc2024=JSON.parse(rec2024Proof.stdout);
-    assert.equal(doc2024.recovered_findings.length,5);
-    assert.equal(doc2024.projection.exit,undefined);
-    const a1=doc2024.projection.findingAttributions.find((a)=>a.id===r2Findings[0].id);
-    assert.equal(a1.fingerprint,'new'); assert.equal(a1.fingerprint_status,'corrected');
-    for(const rf of r2Findings.slice(1)) {
-      const a=doc2024.projection.findingAttributions.find((x)=>x.id===rf.id);
-      assert.equal(a.provenance,'original'); assert.equal(a.provenance_status,'verified');
-    }
-
-    const m2024=join(tmp,'m2024-r2.json'), b2024=join(tmp,'b2024-r2.md');
-    put(m2024,{run_id:runId2024,stage:'challenge',round:2,sequence:1,destination:'issue'});
-    writeFileSync(b2024,`Challenge round 2 recovered evidence\n\n\`\`\`json\n${JSON.stringify(doc2024.projection,null,2)}\n\`\`\`\n`);
-    put(state2024,{version:1,cursor:null,actions:[]});
-    put(data,{monitor:state2024,head:ch2,posts:0,comments:[],endpoints:[],login:'writer'});
-    invoke(0,'',shiftPoster,[
-      '--repo','example/repo','--repo-root',r2024Repo,'--tool-repo',pubToolRepo,'--run',runFile2024,'--branch','fix-2024-model',
-      '--generation',String(id2024.generation),'--active-state',id2024.active_state_path,'--head',ch2,
-      '--actor-id','12345','--role','challenger','--finder',cFinder,'--issue','2024',
-      '--marker-file',m2024,'--body-file',b2024,'--scratch-dir',tmp]);
-    assert.equal(read(data).posts,1);
-    assert.ok(read(data).comments[0].body.includes(pubToolV2));
-    assert.ok(read(data).comments[0].body.includes(doc2024.verifier_closure_sha256));
-    assert.equal(read(runFile2024).evidence_registrations.length,1);
-    assert.deepEqual(readFileSync(join(dir2024,'passes',`challenge-r2-${cFinder}.json`)),snap2024.pass2);
-    assert.deepEqual(readFileSync(join(dir2024,'adjudications/challenge-r2.json')),snap2024.adj2);
-    assert.deepEqual(readFileSync(join(dir2024,'verdict.json')),snap2024.verdict);
-    assert.deepEqual(readFileSync(join(dir2024,'verification.challenge.json')),snap2024.verChal);
-    assert.equal(JSON.stringify(read(runFile2024).receipts),snap2024.receipts);
-    const harv2024=spawnSync('node',[join(assets,'../../retro/assets/dev-flow-stats.mjs'),'--repo','example/repo',
-      '--run',runId2024,'--record-dir',dirname(dir2024),'--repo-root',r2024Repo,'--trusted-actor-id','12345','--json'],{env,encoding:'utf8'});
-    assert.equal(harv2024.status,0,harv2024.stderr);
-    assert.deepEqual(JSON.parse(harv2024.stdout).tampered_comments,[]);
-    console.log('PASS (AC 6): fixture modelled on run-2024-record-unlisted-models challenge round 2 recovers all 5 unverified findings on an advanced lane, publishes, and authenticates cleanly');
-
-    // Finding 8: reserved recovery comment remains replayable after origin's default branch moves forward.
-    // Reserve at pubToolV2 with an ambiguous POST, advance origin/main to pubToolV3, replay without --body-file
-    // or --verifier-ref, and confirm the exact same comment is adopted with zero extra POSTs.
-    {
-      rmSync(join(dir2024,'evidence-issue-challenge-r2-s1.body.md'),{force:true});
-      const r2024BaseRun=read(runFile2024);
-      r2024BaseRun.evidence_comments=[];
-      r2024BaseRun.evidence_registrations=[];
-      put(runFile2024,r2024BaseRun);
-      put(state2024,{version:1,cursor:null,actions:[]});
-      put(data,{monitor:state2024,head:ch2,posts:0,comments:[],nextId:310,endpoints:[],login:'writer',ambiguous:true});
-      const replayArgs=(withBody)=>[
-        '--repo','example/repo','--repo-root',r2024Repo,'--tool-repo',pubToolRepo,'--run',runFile2024,'--branch','fix-2024-model',
-        '--generation',String(id2024.generation),'--active-state',id2024.active_state_path,'--head',ch2,
-        '--actor-id','12345','--role','challenger','--finder',cFinder,'--issue','2024',
-        '--marker-file',m2024,...(withBody?['--body-file',b2024]:[]),'--scratch-dir',tmp];
-      invoke(2,'Command failed',shiftPoster,replayArgs(true));
-      assert.equal(read(data).posts,1,'ambiguous POST should land once and leave reservation persisted');
-      assert.equal(read(runFile2024).evidence_registrations.length,0);
-      // Advance pubToolBare's default branch from pubToolV2 -> pubToolV3 (keeping pubToolV2 as ancestor).
-      writeFileSync(ptPc,`${readFileSync(ptPc,'utf8')}\n`);
-      ptg('add','.'); ptg('commit','-qm','v3 pub trusted closure');
-      const pubToolV3=ptg('rev-parse','HEAD');
-      assert.notEqual(pubToolV3,pubToolV2);
-      ptg('push','-q','origin','main');
-      const dReplay=read(data); dReplay.ambiguous=false; put(data,dReplay);
-      invoke(0,'',shiftPoster,replayArgs(false));
-      assert.equal(read(data).posts,1,'reserved replay after default-branch advance must adopt without reposting');
-      assert.equal(read(runFile2024).evidence_registrations.length,1);
-      assert.equal(read(runFile2024).evidence_comments[0].id,'310');
-      assert.ok(read(data).comments[0].body.includes(pubToolV2));
-      console.log('PASS (Finding 8): reserved recovery comment replays and adopts cleanly after default branch advances');
-    }
-  }
+  console.log('PASS: post-evidence.sh binds and independently recomputes legacy shifted-line origin proof (5+3 around adjacent edit), preserves retained bytes/exit/receipts, authenticates with harvester, and blocks unproven or tampered projections before reserve or POST');
 }
 JS

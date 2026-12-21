@@ -614,13 +614,13 @@ rg('rm','scripts/codex-review.sh'); rg('commit','-qm','remove finder');
 r = check(); assert.notEqual(r.status,0); assert.match(r.stderr,/ships no scripts\/codex-review.sh/); noCheckout();
 console.log('PASS: detached exact-head trusted finder execution, default and pinned trust sources, missing head/finder, candidate finder and library isolation, disabled hooks, physical bytes, finder status, and cleanup');
 
-// Retained-round recovery from a trusted Git-extracted verifier closure
-// (harmon-devkit#2517): default-branch fetch/extract, ancestor commit & tag
-// pins, lane-branch and location-override refusals, multi-finding + advanced
-// lanes, redaction, owner Git safe.directory + interHunkContext inheritance,
-// and all 7 edge cases.
+// Legacy shifted-line retained-origin proof and replay (harmon-devkit#2487).
+// Reproduces #2477: 9-line block 1173..1181 (anchor 1178) @ H1 -> 1177..1185
+// (1182) @ H2 -> 1263..1271 (1268, 5 preceding + 3 following) @ H3 with
+// adjacent line 1272 modified in round 2. Decoupled from current dev-flow-exit.mjs
+// via historic immutable Git blob (with a disposable test-only shim fallback).
 {
-  const loadLegacyEngine = (gitRepo, destFile) => {
+  const loadLegacyEngine = (gitRepo, destFile, proverCopy) => {
     for (const [rev, expected] of [
       ['81c94bb9', '4c5b4ed318afe5bdf89155eac7e01601093bd22b1f9487d29864e28edcdf257f'],
       ['a3d1b0e7', 'c144e71fe2e150e678a9e4d36e9430b8d3f872438553c021901bc0f03842979a'],
@@ -636,55 +636,12 @@ console.log('PASS: detached exact-head trusted finder execution, default and pin
       'utf8',
     );
     writeFileSync(destFile, shim);
+    const shimSha = `sha256:${createHash('sha256').update(shim).digest('hex')}`;
+    writeFileSync(proverCopy, readFileSync(proverCopy, 'utf8').replace('KNOWN_LEGACY_VERIFIER_SHA256 = new Set([', `KNOWN_LEGACY_VERIFIER_SHA256 = new Set([\n  '${shimSha}',`));
     return shim;
   };
   const legacyEnginePath = join(support, 'legacy-dev-flow-exit.mjs');
-  const legacyEngineBytes = loadLegacyEngine(source, legacyEnginePath);
-
-  // Build an isolated trusted tool repository with a real bare `origin` remote:
-  // preWorkerCommit (tag v0.80.0, lacks extracted worker) -> v1Commit (tag v0.90.0) -> v2Commit (origin/main tip)
-  // plus an untrusted lane branch commit + tag (NOT an ancestor of origin/main).
-  const toolBare = join(tmp, 'trusted-tools-origin.git');
-  const toolRepo = join(tmp, 'trusted-tools-repo');
-  mkdirSync(toolBare);
-  sh('git', ['init', '-q', '--bare', '-b', 'main'], toolBare);
-  mkdirSync(toolRepo);
-  const tg = (...a) => sh('git', a, toolRepo);
-  tg('init', '-q', '-b', 'main');
-  tg('config', 'user.name', 'Test'); tg('config', 'user.email', 'test@example.invalid'); tg('config', 'commit.gpgsign', 'false');
-  cpSync(join(copied, 'dev-flow-support/assets'), join(toolRepo, 'ai/skills/universal/dev-flow-support/assets'), { recursive: true });
-  cpSync(join(copied, 'review/assets'), join(toolRepo, 'ai/skills/universal/review/assets'), { recursive: true });
-  cpSync(join(assets, 'policy-contract.json'), join(toolRepo, 'ai/skills/universal/review/assets/policy-contract.json'));
-  // Ancestor commit predating the extracted recovery worker (must be refused, never fall back to working tree).
-  const toolProverPath = join(toolRepo, 'ai/skills/universal/review/assets/prove-retained-origin.mjs');
-  const currentProverBytes = readFileSync(toolProverPath);
-  writeFileSync(toolProverPath, '#!/usr/bin/env node\nconsole.log("pre-worker")\n');
-  tg('add', '.'); tg('commit', '-qm', 'v0 pre-worker closure');
-  const toolPreWorkerCommit = tg('rev-parse', 'HEAD');
-  tg('tag', '-a', 'v0.80.0', '-m', 'release v0.80.0');
-  // Intentionally omit .devflow.toml from toolRepo so Edge Case #5 proves no tool-repo policy is required.
-  writeFileSync(toolProverPath, currentProverBytes);
-  tg('add', '.'); tg('commit', '-qm', 'v1 trusted verifier closure');
-  const toolV1Commit = tg('rev-parse', 'HEAD');
-  tg('tag', '-a', 'v0.90.0', '-m', 'release v0.90.0');
-  // Advance main to v2Commit with a distinct closure digest.
-  const pcPath = join(toolRepo, 'ai/skills/universal/review/assets/policy-contract.json');
-  writeFileSync(pcPath, `${readFileSync(pcPath, 'utf8')}\n`);
-  tg('add', '.'); tg('commit', '-qm', 'v2 trusted verifier closure');
-  const toolV2Commit = tg('rev-parse', 'HEAD');
-  tg('remote', 'add', 'origin', toolBare);
-  tg('push', '-q', 'origin', 'main', 'refs/tags/v0.80.0', 'refs/tags/v0.90.0');
-  // Create a non-ancestor lane branch commit + tag on origin.
-  tg('switch', '-qc', 'lane-branch-untrusted');
-  writeFileSync(join(toolRepo, 'ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs'), '#!/usr/bin/env node\nthrow new Error("LANE-BRANCH-CODE-EXECUTED");\n');
-  tg('add', '.'); tg('commit', '-qm', 'untrusted lane branch verifier');
-  const toolLaneCommit = tg('rev-parse', 'HEAD');
-  tg('tag', '-a', 'v0.99.0-lane', '-m', 'untrusted lane tag');
-  tg('push', '-q', 'origin', 'lane-branch-untrusted', 'refs/tags/v0.99.0-lane');
-  tg('switch', '-q', 'main');
-  // Tamper the working-tree dev-flow-exit.mjs in toolRepo to prove recovery NEVER imports from a working tree.
-  writeFileSync(join(toolRepo, 'ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs'), '#!/usr/bin/env node\nthrow new Error("WORKING-TREE-CODE-EXECUTED");\n');
-
+  const legacyEngineBytes = loadLegacyEngine(source, legacyEnginePath, prover);
   const mkLines = (p, n) => Array.from({ length: n }, (_, i) => `const ${p}_${i + 1} = ${i + 1};\n`);
   const reviewOnlyPolicy = sourcePolicy.replace(/(\[rounds\.thorough\][^[]*?challenge\s*=\s*)\d+/, '$10');
   assert.notEqual(reviewOnlyPolicy, sourcePolicy, 'fixture needs challenge=0 to enter review directly');
@@ -706,7 +663,12 @@ console.log('PASS: detached exact-head trusted finder execution, default and pin
     sg('init', '-q', '-b', 'main');
     sg('config', 'user.name', 'Test'); sg('config', 'user.email', 'test@example.invalid'); sg('config', 'commit.gpgsign', 'false');
     put(join(sRepo, 'agent-registry.json'), registry);
-    if (!opts.noPolicy) writeFileSync(join(sRepo, '.devflow.toml'), reviewOnlyPolicy);
+    writeFileSync(join(sRepo, '.devflow.toml'), reviewOnlyPolicy);
+    if (!opts.missingVerifier) {
+      const verifierDest = join(sRepo, 'ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs');
+      mkdirSync(dirname(verifierDest), { recursive: true });
+      writeFileSync(verifierDest, opts.changedVerifier ? Buffer.concat([legacyEngineBytes, Buffer.from('\n// newer engine\n')]) : legacyEngineBytes);
+    }
     sg('add', '.'); sg('commit', '-qm', 'base');
     const sBase = sg('rev-parse', 'HEAD');
     sg('remote', 'add', 'origin', 'https://github.com/example/repo');
@@ -714,6 +676,7 @@ console.log('PASS: detached exact-head trusted finder execution, default and pin
     sg('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
     sg('switch', '-qc', `fix-${label}`);
 
+    // H1: 1172 preceding lines -> block at 1173..1181, anchor at 1178, adjacent line at 1182.
     const baseBlock = opts.block ?? uniqueBlock;
     const writeTarget = (relPath, parts) => {
       const body = Buffer.from(parts.join(''), 'utf8');
@@ -726,59 +689,39 @@ console.log('PASS: detached exact-head trusted finder execution, default and pin
     sg('add', '.'); sg('commit', '-qm', 'feat: H1');
     const h1 = sg('rev-parse', 'HEAD');
 
-    const stageName = opts.noPolicy ? 'challenge' : 'review';
-    const roleName = stageName === 'challenge' ? 'challenger' : 'reviewer';
-    const policyArg = opts.noPolicy ? join(tmp, `absent-pol-${label}.toml`) : join(sRepo, '.devflow.toml');
-    const sPol = run(process.execPath, [
-      join(support, 'devflow-policy.mjs'), 'resolve',
-      '--policy', policyArg,
-      '--registry', join(sRepo, 'agent-registry.json'), '--json',
-      '--rigor', opts.noPolicy ? 'standard' : 'thorough',
-      ...(opts.noPolicy ? ['--add-finder', 'challenge:codex-adversarial'] : []),
-    ]);
+    const sPol = run(process.execPath, [join(support, 'devflow-policy.mjs'), 'resolve', '--policy', join(sRepo, '.devflow.toml'), '--registry', join(sRepo, 'agent-registry.json'), '--json', '--rigor', 'thorough']);
     assert.ok([0, 3].includes(sPol.status), sPol.stderr);
     const sPolFile = join(tmp, `pol-${label}.json`);
     writeFileSync(sPolFile, sPol.stdout);
-    const sPolDoc = JSON.parse(sPol.stdout);
-    const sFinder = sPolDoc.stages[stageName].finders[0];
+    const sFinder = JSON.parse(sPol.stdout).stages.review.finders[0];
     const sRunId = `run-2487-${label}`, sSlate = `solo-${sRunId}`;
     const sToken = sh(process.execPath, [writer, 'lock', 'acquire', '--slate', sSlate, '--session', 'fixture', '--issues', '2487'], sRepo);
     const sIdent = JSON.parse(sh(process.execPath, [writer, 'solo-init', '--owner-token', sToken, '--session', 'fixture', '--run-id', sRunId, '--issue', '2487', '--title', 'shift', '--url', 'https://github.com/example/repo/issues/2487', '--branch', `fix-${label}`, '--base', sBase, '--policy', sPolFile, '--actor-id', '12345', '--strategy-source', 'default_strategy'], sRepo));
     const sDir = sIdent.record_directory;
-    if (opts.noPolicy && sPolDoc.finder_selection) {
-      const rj = read(join(sDir, 'run.json'));
-      rj.finder_selection = sPolDoc.finder_selection;
-      put(join(sDir, 'run.json'), rj);
-    }
     const sw = (cmd, ...a) => sh(process.execPath, [writer, cmd, '--owner-token', sToken, '--slate', sSlate, '--session', 'fixture', '--run-id', sRunId, ...a], sRepo);
     sw('transition', '--stage', 'claim');
-    for (const st of ['implement', 'verify', stageName]) sw('transition', '--stage', st, '--exit', 'done');
+    for (const st of ['implement', 'verify', 'review']) sw('transition', '--stage', st, '--exit', 'done');
 
-    const rec = (roundNum, reviewedHead, findings, disp, extraRec = []) => {
-      const pf = disp === null ? join(sDir, 'passes', `${stageName}-r${roundNum}-${sFinder}.json`) : join(tmp, `${label}-r${roundNum}.pass.json`);
+    const rec = (roundNum, reviewedHead, findings, disp) => {
+      const pf = disp === null ? join(sDir, 'passes', `review-r${roundNum}-${sFinder}.json`) : join(tmp, `${label}-r${roundNum}.pass.json`);
       const af = join(tmp, `${label}-r${roundNum}.adj.json`);
       if (disp !== null) {
-        put(pf, { schema: 2, role: roleName, status: 'completed', head: reviewedHead, produced_at: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
+        put(pf, { schema: 2, role: 'reviewer', status: 'completed', head: reviewedHead, produced_at: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
           producer: { harness: 'codex-cli', model: 'fixture-model', tier: 'apex' }, run: { run_id: sRunId, initiated_by: 'human' },
-          payload: { stage: stageName, round: roundNum, reviewed_head: reviewedHead, finder: sFinder, slot: sFinder, findings,
-            counts: { P0: 0, P1: findings.filter((f) => f.priority === 'P1').length, P2: findings.filter((f) => f.priority === 'P2').length, P3: 0 },
-            ...(stageName === 'challenge' ? { attack_scenarios: [{ id: `as-${roundNum}`, description: 'fixture', outcome: 'held', finding_id: null }] } : {}) } });
+          payload: { stage: 'review', round: roundNum, reviewed_head: reviewedHead, finder: sFinder, slot: sFinder, findings,
+            counts: { P0: 0, P1: findings.filter((f) => f.priority === 'P1').length, P2: findings.filter((f) => f.priority === 'P2').length, P3: 0 } } });
       }
-      const a = [
-        '--repo-root', sRepo, '--slate', sSlate, '--session', 'fixture', '--run-id', sRunId,
-        '--pass', pf, '--head', reviewedHead, '--policy', policyArg,
-        '--exit-engine', legacyEnginePath, ...extraRec,
-      ];
+      const a = ['--repo-root', sRepo, '--slate', sSlate, '--session', 'fixture', '--run-id', sRunId, '--pass', pf, '--head', reviewedHead, '--policy', join(sRepo, '.devflow.toml'), '--exit-engine', legacyEnginePath];
       if (disp !== null) {
-        put(af, { schema: 2, run_id: sRunId, stage: stageName, round: roundNum, reviewed_head: reviewedHead,
-          adjudications: findings.map((f) => ({ finding_id: f.id, reviewer_priority: f.priority, adjudicated_priority: f.priority, disposition: typeof disp === 'function' ? disp(f) : disp, reason: 'fixture', evidence: 'fixture', override: null })) });
+        put(af, { schema: 2, run_id: sRunId, stage: 'review', round: roundNum, reviewed_head: reviewedHead,
+          adjudications: findings.map((f) => ({ finding_id: f.id, reviewer_priority: f.priority, adjudicated_priority: f.priority, disposition: disp, reason: 'fixture', evidence: 'fixture', override: null })) });
         a.push('--adjudication', af);
       }
       return spawnSync('bash', [recorder, ...a], { cwd: sRepo, env: { ...env, RUN_RECORD_OWNER_TOKEN: sToken }, encoding: 'utf8' });
     };
 
-    const r1 = rec(1, h1, [{ id: `${stageName}-r1-${sFinder}-1`, path: 'target.mjs', line: 10, class: 'correctness', provenance: 'original', fingerprint: 'new', priority: 'P1', recommended_disposition: 'fix', evidence: 'r1' }], 'fix');
-    assert.equal(r1.status, 0, `${label} r1: ${r1.stdout}${r1.stderr}`);
+    // Round 1 @ H1 -> fix adds 4 lines above -> block moves 1173..1181 -> 1177..1185 (anchor 1182).
+    assert.equal(rec(1, h1, [{ id: `review-r1-${sFinder}-1`, path: 'target.mjs', line: 10, class: 'correctness', provenance: 'original', fingerprint: 'new', priority: 'P1', recommended_disposition: 'fix', evidence: 'r1' }], 'fix').status, 0);
     const pre2 = [...pre1.slice(0, 10), ...mkLines('r1', 4), ...pre1.slice(10)];
     const targetPath = opts.rename ? 'renamed.mjs' : 'target.mjs';
     if (opts.rename) sg('mv', 'target.mjs', 'renamed.mjs');
@@ -788,8 +731,8 @@ console.log('PASS: detached exact-head trusted finder execution, default and pin
     sg('add', '.'); sg('commit', '-qm', 'fix: r1 (+4)');
     const h2 = sg('rev-parse', 'HEAD');
 
-    const r2 = rec(2, h2, [{ id: `${stageName}-r2-${sFinder}-1`, path: targetPath, line: 50, class: 'correctness', provenance: 'original', fingerprint: 'new', priority: 'P1', recommended_disposition: 'fix', evidence: 'r2' }], 'fix');
-    assert.equal(r2.status, 0, `${label} r2: ${r2.stdout}${r2.stderr}`);
+    // Round 2 @ H2 -> fix adds 86 lines above AND changes adjacent line 1272 -> block moves to 1263..1271 (anchor 1268).
+    assert.equal(rec(2, h2, [{ id: `review-r2-${sFinder}-1`, path: targetPath, line: 50, class: 'correctness', provenance: 'original', fingerprint: 'new', priority: 'P1', recommended_disposition: 'fix', evidence: 'r2' }], 'fix').status, 0);
     const pre3 = [...pre2.slice(0, 50), ...mkLines('r2', 86), ...pre2.slice(50)];
     const blockH3 = [...blockH2];
     if (opts.modNeighbor) blockH3[6] = '  if (anchor <= 0) return { ok: false };\n';
@@ -797,469 +740,113 @@ console.log('PASS: detached exact-head trusted finder execution, default and pin
     writeTarget(targetPath, [...pre3, ...blockH3, adjH3, ...tail1]);
     sg('add', '.'); sg('commit', '-qm', 'fix: r2 (+86 and line 1272 edit)');
     const h3 = sg('rev-parse', 'HEAD');
-    return { sRepo, sDir, sRunId, sSlate, sFinder, sToken, sBase, h1, h2, h3, targetPath, rec, sg, sw, pre3, blockH3, adjH3, tail1, writeTarget };
+    return { sRepo, sDir, sRunId, sFinder, sToken, h1, h2, h3, targetPath, rec, sg };
   };
-  const runProver = (s, fid = null, headArg = s.h3, extraArgs = [], roundArg = '3', stageArg = 'review') => spawnSync(process.execPath, [
-    prover, '--repo-root', s.sRepo, '--tool-repo', toolRepo, '--run', join(s.sDir, 'run.json'),
-    '--stage', stageArg, '--round', String(roundArg), '--head', headArg,
-    ...(fid ? ['--finding', fid] : []), ...extraArgs,
+  const runProver = (s, fid, headArg = s.h3, extraArgs = []) => spawnSync(process.execPath, [
+    prover, '--repo-root', s.sRepo, '--run', join(s.sDir, 'run.json'), '--stage', 'review', '--round', '3', '--head', headArg, '--finding', fid, ...extraArgs,
   ], { cwd: s.sRepo, env, encoding: 'utf8' });
 
-  // 1. Trusted verifier trust model (AC 1): default branch extraction (ignoring tampered working tree),
-  //    operator ancestor commit pin, operator release tag pin, and refusals for lane-branch pins,
-  //    non-ancestor tags, mutable refs, location overrides, and direct working-tree worker invocation.
+  // 1. Verified #2477 shift (1178 -> 1182 -> 1268, 5 preceding + 3 following, line 1272 changed).
   const ok = setup('ok');
-  const f3a = { id: `review-r3-${ok.sFinder}-1`, path: 'target.mjs', line: 1268, class: 'hardening', provenance: 'original', fingerprint: 'new', priority: 'P2', recommended_disposition: 'defer', evidence: 'shifted original 1' };
-  const f3b = { id: `review-r3-${ok.sFinder}-2`, path: 'target.mjs', line: 1269, class: 'hardening', provenance: 'original', fingerprint: 'new', priority: 'P2', recommended_disposition: 'defer', evidence: 'shifted original 2' };
-  assert.equal(ok.rec(3, ok.h3, [f3a, f3b], 'defer').status, 0);
+  const f3 = { id: `review-r3-${ok.sFinder}-1`, path: 'target.mjs', line: 1268, class: 'hardening', provenance: 'original', fingerprint: 'new', priority: 'P2', recommended_disposition: 'defer', evidence: 'shifted original' };
+  assert.equal(ok.rec(3, ok.h3, [f3], 'defer').status, 0);
   const rawVerdict = read(join(ok.sDir, 'verdict.json'));
-  assert.equal(rawVerdict.verified_findings.find((f) => f.id === f3a.id).provenance_status, 'unverified');
-  assert.equal(rawVerdict.verified_findings.find((f) => f.id === f3b.id).provenance_status, 'unverified');
+  assert.deepEqual(rawVerdict.verified_findings.find((f) => f.id === f3.id), { id: f3.id, provenance_status: 'unverified', verified_provenance: 'original', fingerprint_status: 'verified', verified_fingerprint: 'new' });
   const snap = { pass: readFileSync(join(ok.sDir, 'passes', `review-r3-${ok.sFinder}.json`)), adj: readFileSync(join(ok.sDir, 'adjudications/review-r3.json')), run: readFileSync(join(ok.sDir, 'run.json')), verdict: readFileSync(join(ok.sDir, 'verdict.json')), dir: hash(ok.sDir) };
   // Replay retained receipt intact (no --adjudication) against legacy verifier.
-  assert.equal(ok.rec(3, ok.h3, [f3a, f3b], null).status, 0);
+  assert.equal(ok.rec(3, ok.h3, [f3], null).status, 0);
   assert.deepEqual(readFileSync(join(ok.sDir, 'passes', `review-r3-${ok.sFinder}.json`)), snap.pass);
   assert.deepEqual(readFileSync(join(ok.sDir, 'adjudications/review-r3.json')), snap.adj);
   assert.deepEqual(readFileSync(join(ok.sDir, 'run.json')), snap.run);
   assert.deepEqual(readFileSync(join(ok.sDir, 'verdict.json')), snap.verdict);
   const afterReplayDir = hash(ok.sDir);
-
-  // Default recovery (multi-finding, without --finding): extracts v2Commit from bare origin, ignores tampered working tree, writes no refs.
-  tg('update-ref', 'refs/remotes/origin/main', toolV1Commit);
-  const proved = runProver(ok);
+  // Prove via stdout-only CLI; run directory stays byte-identical.
+  const proved = runProver(ok, f3.id);
   assert.equal(proved.status, 0, proved.stderr);
   const proofDoc = JSON.parse(proved.stdout);
-  assert.equal(proofDoc.verifier_commit, toolV2Commit);
-  assert.match(proofDoc.verifier_closure_sha256, /^sha256:[0-9a-f]{64}$/);
-  assert.equal(proofDoc.projection.exit, undefined, 'recovery projection must not carry a historical exit decision');
-  assert.deepEqual(Object.keys(proofDoc.projection.recovery).sort(), ['kind', 'recovered_findings', 'schema', 'verifier_closure_sha256', 'verifier_commit']);
-  assert.equal(proofDoc.projection.recovery.verifier_commit, toolV2Commit);
-  assert.equal(proofDoc.projection.recovery.verifier_closure_sha256, proofDoc.verifier_closure_sha256);
-  assert.equal(proofDoc.recovered_findings.length, 2);
-  assert.deepEqual(proofDoc.projection.findingAttributions, [
-    { id: f3a.id, provenance: 'original', provenance_status: 'verified', fingerprint: 'new', fingerprint_status: 'verified' },
-    { id: f3b.id, provenance: 'original', provenance_status: 'verified', fingerprint: 'new', fingerprint_status: 'verified' },
+  assert.equal(proofDoc.proven_findings[0].preceding_lines, 5);
+  assert.equal(proofDoc.proven_findings[0].following_lines, 3);
+  assert.equal(proofDoc.proven_findings[0].block_line_count, 9);
+  assert.equal(proofDoc.proven_findings[0].anchor_offset, 5);
+  assert.deepEqual(proofDoc.proven_findings[0].revision_trace, [
+    { round: 1, head: ok.h1, line: 1178, block_start: 1173, block_end: 1181 },
+    { round: 2, head: ok.h2, line: 1182, block_start: 1177, block_end: 1185 },
+    { round: 3, head: ok.h3, line: 1268, block_start: 1263, block_end: 1271 },
   ]);
+  assert.deepEqual(proofDoc.projection.exit, rawVerdict);
+  assert.deepEqual(proofDoc.projection.findingAttributions, [{ id: f3.id, provenance: 'original', provenance_status: 'verified', fingerprint: 'new', fingerprint_status: 'verified' }]);
   assert.equal(hash(ok.sDir), afterReplayDir, 'prover must not modify retained files');
-  assert.notEqual(spawnSync('git', ['-C', toolRepo, 'symbolic-ref', 'refs/remotes/origin/HEAD'], { env, encoding: 'utf8' }).status, 0, 'recovery must not write refs/remotes/origin/HEAD');
-  assert.equal(tg('rev-parse', 'refs/remotes/origin/main'), toolV1Commit, 'recovery fetch must not update refs/remotes/origin/main');
+  console.log('PASS: legacy replay preserves retained bytes/counters/verdict and proves shifted 9-line origin 1263..1271 (anchor 1268, 5+3) despite adjacent line 1272 edit');
 
-  // Operator ancestor commit pin and release tag pin (v0.90.0 -> toolV1Commit).
-  const pinCommitRes = runProver(ok, null, ok.h3, ['--verifier-ref', toolV1Commit]);
-  assert.equal(pinCommitRes.status, 0, pinCommitRes.stderr);
-  const pinCommitDoc = JSON.parse(pinCommitRes.stdout);
-  assert.equal(pinCommitDoc.verifier_commit, toolV1Commit);
-  assert.notEqual(pinCommitDoc.verifier_closure_sha256, proofDoc.verifier_closure_sha256);
-
-  const pinTagRes = runProver(ok, null, ok.h3, ['--verifier-ref', 'v0.90.0']);
-  assert.equal(pinTagRes.status, 0, pinTagRes.stderr);
-  const pinTagDoc = JSON.parse(pinTagRes.stdout);
-  assert.equal(pinTagDoc.verifier_commit, toolV1Commit);
-  assert.equal(pinTagDoc.verifier_closure_sha256, pinCommitDoc.verifier_closure_sha256);
-
-  // Refusals: pre-worker closure commit/tag, lane-branch commit pin, non-ancestor tag pin, branch/HEAD ref, location overrides, direct working-tree worker.
-  for (const [label, extra, pat] of [
-    ['pre-worker commit', ['--verifier-ref', toolPreWorkerCommit], new RegExp(`${toolPreWorkerCommit}.*lacks the extracted recovery worker`)],
-    ['pre-worker tag', ['--verifier-ref', 'v0.80.0'], new RegExp(`${toolPreWorkerCommit}.*lacks the extracted recovery worker`)],
-    ['lane-branch commit', ['--verifier-ref', toolLaneCommit], /not an ancestor of default branch/],
-    ['non-ancestor tag', ['--verifier-ref', 'v0.99.0-lane'], /not an ancestor of default branch/],
-    ['branch ref', ['--verifier-ref', 'lane-branch-untrusted'], /does not exist on origin|refused/],
-    ['HEAD ref', ['--verifier-ref', 'HEAD'], /refused/],
-    ['refs/heads ref', ['--verifier-ref', 'refs/heads/main'], /refused/],
-    ['location --exit-engine', ['--exit-engine', join(support, 'dev-flow-exit.mjs')], /location-selected verifier/],
-    ['location --verifier-dir', ['--verifier-dir', support], /location-selected verifier/],
-    ['location --tool-dir', ['--tool-dir', support], /location-selected verifier/],
-    ['location --closure', ['--closure', copied], /location-selected verifier/],
-    ['disallowed --out', ['--out', join(tmp, 'nope.json')], /usage:/],
-    ['disallowed --verdict', ['--verdict', join(ok.sDir, 'verdict.json')], /usage:/],
-  ]) {
-    const r = runProver(ok, null, ok.h3, extra);
-    assert.equal(r.status, 2, `${label}: expected refusal`);
-    assert.match(r.stderr, pat, `${label}: ${r.stderr}`);
-    assert.doesNotMatch(r.stderr, /LANE-BRANCH-CODE-EXECUTED|WORKING-TREE-CODE-EXECUTED/);
-  }
-  const directWorker = spawnSync(process.execPath, [
-    join(toolRepo, 'ai/skills/universal/review/assets/prove-retained-origin.mjs'),
-    '--run-extracted-closure', '--tool-repo', toolRepo, '--verifier-commit', toolV2Commit,
-    '--verifier-closure-sha256', proofDoc.verifier_closure_sha256,
-    '--repo-root', ok.sRepo, '--run', join(ok.sDir, 'run.json'), '--stage', 'review', '--round', '3', '--head', ok.h3,
-  ], { cwd: toolRepo, env, encoding: 'utf8' });
-  assert.equal(directWorker.status, 2);
-  assert.match(directWorker.stderr, /never from a Git working tree/);
-  console.log('PASS: recovery extracts trusted default-branch or ancestor-pinned closure into tempdir, records commit and digest, refuses pre-worker closures and working-tree/lane-branch/location verifiers');
-
-  // 2. Tamper & provenance refusal controls: wrong head/finding, tampered history/heads/verification/adjudication,
-  //    missing verification.<stage>.json, unsafe ../ receipt name, RESULT_SCHEMAS_DIR override, grafts, unprovable repeat of fixed finding.
+  // 2. Refused controls: disallowed flags, wrong head/finding, tampered/stale history/heads/verification, grafts.
+  assert.equal(runProver(ok, f3.id, ok.h3, ['--out', join(tmp, 'nope.json')]).status, 2);
+  assert.equal(runProver(ok, f3.id, ok.h3, ['--verdict', join(ok.sDir, 'verdict.json')]).status, 2);
   assert.equal(runProver(ok, 'review-r3-missing-1').status, 2);
-  assert.equal(runProver(ok, f3a.id, ok.h2).status, 2);
-  const mutateAndRefuse = (file, mutator, pat, customEnv = env) => {
+  assert.equal(runProver(ok, f3.id, ok.h2).status, 2);
+  const mutateAndRefuse = (file, mutator, pat) => {
     const orig = readFileSync(file);
     mutator(file);
-    const r = spawnSync(process.execPath, [
-      prover, '--repo-root', ok.sRepo, '--tool-repo', toolRepo, '--run', join(ok.sDir, 'run.json'),
-      '--stage', 'review', '--round', '3', '--head', ok.h3,
-    ], { cwd: ok.sRepo, env: customEnv, encoding: 'utf8' });
+    const r = runProver(ok, f3.id);
     writeFileSync(file, orig);
-    assert.equal(r.status, 2, `${file}: expected exit 2, got ${r.status} (${r.stderr})`);
-    assert.match(r.stderr, pat, `${file}: ${r.stderr}`);
+    assert.equal(r.status, 2); assert.match(r.stderr, pat);
   };
   mutateAndRefuse(join(ok.sDir, 'history.review.json'), (p) => put(p, []), /conflicts with immutable Git diffs/);
   mutateAndRefuse(join(ok.sDir, 'heads.json'), (p) => { const h = read(p); h[ok.h3].parent = ok.h1; put(p, h); }, /parent mismatch/);
   mutateAndRefuse(join(ok.sDir, 'verification.review.json'), (p) => { const v = read(p); v.verified_findings[v.verified_findings.length - 1].provenance_status = 'verified'; put(p, v); }, /disagree/);
   mutateAndRefuse(join(ok.sDir, 'verification.review.json'), (p) => { const v = read(p); v.rounds.find((x) => x.round === 3).passes[0].envelope.payload.findings[0].line = 1267; put(p, v); }, /envelope conflicts with receipted pass/);
-  mutateAndRefuse(join(ok.sDir, 'verification.review.json'), (p) => { const v = read(p); v.rounds.find((x) => x.round === 1).adjudication.adjudications[0].disposition = 'defer'; put(p, v); }, /adjudication review-r1 conflicts/);
-  // Challenge r2 Finding 6: earlier round with has_adjudication false or missing must refuse.
-  mutateAndRefuse(join(ok.sDir, 'verification.review.json'), (p) => { const v = read(p); const vr1 = v.rounds.find((x) => x.round === 1); vr1.has_adjudication = false; delete vr1.adjudication; put(p, v); }, /adjudication review-r1 conflicts/);
-  mutateAndRefuse(join(ok.sDir, 'verification.review.json'), (p) => { const v = read(p); const vr1 = v.rounds.find((x) => x.round === 1); delete vr1.has_adjudication; delete vr1.adjudication; put(p, v); }, /adjudication review-r1 conflicts/);
-  // Finding 7: recovery refuses when verification.<stage>.json is missing even if verdict.json is final.
-  {
-    const verFile = join(ok.sDir, 'verification.review.json');
-    const savedVer = readFileSync(verFile);
-    rmSync(verFile);
-    const missingVer = runProver(ok);
-    writeFileSync(verFile, savedVer);
-    assert.equal(missingVer.status, 2);
-    assert.match(missingVer.stderr, /requires a usable verification\.review\.json/);
-  }
-  // Finding 4: unsafe ../ pass receipt name in run.json is refused before reading or snapshotting.
-  mutateAndRefuse(join(ok.sDir, 'run.json'), (p) => {
-    const r = read(p);
-    r.receipts.push({ kind: 'pass', file: '../escaped-receipt' });
-    put(p, r);
-  }, /unsafe pass receipt name/);
-  // Finding 9: exported RESULT_SCHEMAS_DIR pointing to permissive schemas cannot weaken recovery validation.
-  {
-    const permissiveSchemas = join(tmp, 'permissive-schemas');
-    mkdirSync(permissiveSchemas, { recursive: true });
-    for (const sf of ['result.envelope.schema.json', 'result.schema.json', 'result.reviewer.schema.json', 'result.challenger.schema.json', 'adjudication.schema.json', 'run.schema.json']) {
-      put(join(permissiveSchemas, sf), { type: 'object' });
-    }
-    const p3Path = join(ok.sDir, 'passes', `review-r3-${ok.sFinder}.json`);
-    const origP3 = readFileSync(p3Path);
-    const badP3 = read(p3Path);
-    badP3.unexpected_schema_bypass = true;
-    put(p3Path, badP3);
-    const permissiveCheck = spawnSync(process.execPath, [
-      join(support, 'validate-result-schemas.mjs'), 'envelope', p3Path, '--run-id', ok.sRunId, '--initiated-by', 'human',
-    ], { cwd: ok.sRepo, env: { ...env, RESULT_SCHEMAS_DIR: permissiveSchemas }, encoding: 'utf8' });
-    assert.equal(permissiveCheck.status, 0, 'permissive RESULT_SCHEMAS_DIR should accept mutated envelope when honored');
-    const recWithPermissive = spawnSync(process.execPath, [
-      prover, '--repo-root', ok.sRepo, '--tool-repo', toolRepo, '--run', join(ok.sDir, 'run.json'),
-      '--stage', 'review', '--round', '3', '--head', ok.h3,
-    ], { cwd: ok.sRepo, env: { ...env, RESULT_SCHEMAS_DIR: permissiveSchemas }, encoding: 'utf8' });
-    writeFileSync(p3Path, origP3);
-    assert.equal(recWithPermissive.status, 2, 'recovery must ignore exported RESULT_SCHEMAS_DIR and judge with closure schemas');
-    assert.match(recWithPermissive.stderr, /failed envelope validation/);
-  }
   writeFileSync(join(ok.sRepo, '.git/info/grafts'), `${ok.h3} ${ok.h1}\n`);
-  let gr = runProver(ok); rmSync(join(ok.sRepo, '.git/info/grafts'), { force: true });
+  let gr = runProver(ok, f3.id); rmSync(join(ok.sRepo, '.git/info/grafts'), { force: true });
   assert.equal(gr.status, 2); assert.match(gr.stderr, /grafted history/);
+  writeFileSync(join(ok.sRepo, 'move.txt'), 'x\n'); ok.sg('add', 'move.txt'); ok.sg('commit', '-qm', 'move branch');
+  gr = runProver(ok, f3.id); assert.equal(gr.status, 2); assert.match(gr.stderr, /heads\.json is stale/);
 
-  // Unprovable repeat of a fixed finding refuses naming the finding ID and disposition reason.
-  {
-    const mix = setup('mix');
-    const fg = { id: `review-r3-${mix.sFinder}-1`, path: 'target.mjs', line: 1268, class: 'hardening', provenance: 'original', fingerprint: 'new', priority: 'P2', recommended_disposition: 'defer', evidence: 'ok' };
-    const fb = { id: `review-r3-${mix.sFinder}-2`, path: 'target.mjs', line: 60, class: 'hardening', provenance: 'original', fingerprint: `repeat-of:review-r1-${mix.sFinder}-1`, priority: 'P2', recommended_disposition: 'defer', evidence: 'unprovable repeat of fix' };
-    assert.equal(mix.rec(3, mix.h3, [fg, fb], 'defer').status, 0);
-    const mp = runProver(mix);
-    assert.equal(mp.status, 2);
-    assert.match(mp.stderr, new RegExp(fb.id));
-    assert.match(mp.stderr, /disposition "fix"|lacks ledger fix proof/);
+  // 3. Git-history refusal controls: duplicates, changed anchor, changed immediate neighbor, rename, round-1 intro, non-original, unverified fingerprint, unproven sibling.
+  for (const [label, opts, ov, pat] of [
+    ['dup', { dup: true }, {}, /unique mapping required/],
+    ['anchor', { modAnchor: true }, {}, /touches anchor line/],
+    ['neighbor', { modNeighbor: true }, {}, /insufficient unchanged context/],
+    ['rename', { rename: true }, {}, /rename|non-modification status/],
+    ['intro-r1', { introR1: true }, {}, /touches anchor line|match\(es\)/],
+    ['non-orig', {}, { provenance: 'round:1' }, /not "original"/],
+    ['bad-fp', {}, { fingerprint: 'repeat-of:review-r1-missing-9' }, /unverified fingerprint/],
+    ['changed-verifier', { changedVerifier: true }, {}, /not a known legacy verifier/],
+    ['missing-verifier', { missingVerifier: true }, {}, /lacks a governing dev-flow-exit\.mjs/],
+    ['bad-utf8', { rawSuffix: Buffer.from([0x2f, 0x2f, 0x20, 0x80, 0xc3, 0x28, 0xff, 0x0a]) }, {}, /not valid UTF-8/],
+  ]) {
+    const c = setup(label, opts);
+    const cf = { id: `review-r3-${c.sFinder}-1`, path: c.targetPath, line: 1268, class: 'hardening', provenance: 'original', fingerprint: 'new', priority: 'P2', recommended_disposition: 'defer', evidence: label, ...ov };
+    assert.equal(c.rec(3, c.h3, [cf], 'defer').status, 0);
+    const before = hash(c.sDir), cp = runProver(c, cf.id);
+    assert.equal(cp.status, 2, `${label}: expected refusal`); assert.match(cp.stderr, pat, `${label}: ${cp.stderr}`);
+    assert.equal(hash(c.sDir), before);
   }
-  console.log('PASS: recovery refuses tampered history/heads/verification/bound-adjudication, grafts, and unproven repeat of fixed finding with finding ID and reason');
+  const mix = setup('mix');
+  const fg = { id: `review-r3-${mix.sFinder}-1`, path: 'target.mjs', line: 1268, class: 'hardening', provenance: 'original', fingerprint: 'new', priority: 'P2', recommended_disposition: 'defer', evidence: 'ok' };
+  const fb = { id: `review-r3-${mix.sFinder}-2`, path: 'target.mjs', line: 60, class: 'hardening', provenance: 'original', fingerprint: 'repeat-of:review-r1-missing-9', priority: 'P2', recommended_disposition: 'defer', evidence: 'bad' };
+  assert.equal(mix.rec(3, mix.h3, [fg, fb], 'defer').status, 0);
+  const mp = runProver(mix, fg.id); assert.equal(mp.status, 2); assert.match(mp.stderr, /unverified fingerprint/);
+  console.log('PASS: legacy origin prover refuses disallowed flags, duplicates, changed anchor/neighbor, renames, round-introduced lines, non-original assertions, unverified fingerprints, stale/conflicting history/heads/verification, grafts, and unproven siblings');
 
-  // 3. All 7 edge cases from issue #2517 (AC 4):
-  // 3a. Edge Case 7: Relative --repo-root, --run, and --tool-repo.
+  // 3b. Valid UTF-8 with BOM, multi-byte non-ASCII, and literal U+FFFD preserves exact bytes in proof.
   {
-    const relRes = spawnSync(process.execPath, [
-      prover, '--repo-root', './shift-ok', '--tool-repo', './trusted-tools-repo',
-      '--run', `./shift-ok/.git/dev-flow-v2/runs/${ok.sRunId}/run.json`,
-      '--stage', 'review', '--round', '3', '--head', ok.h3,
-    ], { cwd: tmp, env, encoding: 'utf8' });
-    assert.equal(relRes.status, 0, relRes.stderr);
-    assert.equal(JSON.parse(relRes.stdout).verifier_commit, toolV2Commit);
-    console.log('PASS (edge case 7): relative --repo-root, --tool-repo, and --run recover cleanly');
-  }
-
-  // 3b. Edge Case 2: Later same-stage pass whose exit verification failed (indeterminate verdict.json).
-  //     Challenge r2 Finding 3: indeterminate verdict for the TARGET round refuses even with an intact verification file;
-  //     indeterminate verdict for a LATER round is tolerated in recovery.
-  {
-    const indet = setup('indet');
-    const fi = { id: `review-r3-${indet.sFinder}-1`, path: 'target.mjs', line: 1268, class: 'hardening', provenance: 'original', fingerprint: 'new', priority: 'P2', recommended_disposition: 'defer', evidence: 'shifted' };
-    assert.equal(indet.rec(3, indet.h3, [fi], 'defer').status, 0);
-    // Indeterminate verdict for the TARGET round (round 3) with intact verification.review.json must refuse.
-    put(join(indet.sDir, 'verdict.json'), { stage: 'review', round: 3, reviewed_head: indet.h3, outcome: 'indeterminate', action: 'escalate', reason: 'target round verification failed' });
-    const targetIndet = runProver(indet);
-    assert.equal(targetIndet.status, 2);
-    assert.match(targetIndet.stderr, /unusable/);
-    // Simulate record-pass.sh:153 overwriting verdict.json with indeterminate after a failed LATER round 4 verification.
-    put(join(indet.sDir, 'verdict.json'), { stage: 'review', round: 4, reviewed_head: indet.h3, outcome: 'indeterminate', action: 'escalate', reason: 'simulated verification failure' });
-    const before = hash(indet.sDir);
-    const ir = runProver(indet);
-    assert.equal(ir.status, 0, ir.stderr);
-    assert.equal(JSON.parse(ir.stdout).projection.exit, undefined);
-    assert.equal(hash(indet.sDir), before);
-    console.log('PASS (edge case 2): refuses target-round indeterminate verdict and recovers when verdict.json is indeterminate from a later failed same-stage pass');
+    const utf8Block = uniqueBlock.map((line, i) => (
+      i === 5 ? '  const anchor = state.map.get(key) ?? `${checksum}-café-日本語-🚀-\uFFFD`;\n' : line
+    ));
+    const utf8Case = setup('utf8', { rawPrefix: Buffer.from([0xef, 0xbb, 0xbf]), block: utf8Block });
+    const uf = { id: `review-r3-${utf8Case.sFinder}-1`, path: 'target.mjs', line: 1268, class: 'hardening', provenance: 'original', fingerprint: 'new', priority: 'P2', recommended_disposition: 'defer', evidence: 'utf8' };
+    assert.equal(utf8Case.rec(3, utf8Case.h3, [uf], 'defer').status, 0);
+    const before = hash(utf8Case.sDir);
+    const up = runProver(utf8Case, uf.id);
+    assert.equal(up.status, 0, up.stderr);
+    const uDoc = JSON.parse(up.stdout);
+    assert.equal(uDoc.proven_findings[0].block_sha256, `sha256:${createHash('sha256').update(Buffer.from(utf8Block.join(''), 'utf8')).digest('hex')}`);
+    assert.equal(hash(utf8Case.sDir), before);
+    console.log('PASS: prover preserves BOM, valid U+FFFD, and exact valid non-ASCII UTF-8 bytes while rejecting NUL-free malformed UTF-8');
   }
 
-  // 3c. Edge Case 1: Head history after a merge-mode catch-up followed by another recorded round,
-  //     plus Challenge r2 Finding 9: lane merged into default branch by a merge commit.
-  {
-    const cu = setup('catchup');
-    const fc = { id: `review-r3-${cu.sFinder}-1`, path: 'target.mjs', line: 1268, class: 'hardening', provenance: 'original', fingerprint: 'new', priority: 'P2', recommended_disposition: 'defer', evidence: 'pre-catchup shifted' };
-    assert.equal(cu.rec(3, cu.h3, [fc], 'defer').status, 0);
-    // Advance main M0 -> M1, merge M1 into branch (catch-up), commit H4, record round 4 (rebuilds heads.json rooted at M1, dropping M0).
-    cu.sg('switch', '-q', 'main');
-    writeFileSync(join(cu.sRepo, 'upstream.txt'), 'upstream base move\n');
-    cu.sg('add', 'upstream.txt'); cu.sg('commit', '-qm', 'chore: upstream M1');
-    const m1 = cu.sg('rev-parse', 'HEAD');
-    cu.sg('update-ref', 'refs/remotes/origin/main', m1);
-    cu.sg('switch', '-q', 'fix-catchup');
-    cu.sg('merge', '--no-ff', '--no-edit', 'main');
-    writeFileSync(join(cu.sRepo, 'after-catchup.txt'), 'post catch-up\n');
-    cu.sg('add', 'after-catchup.txt'); cu.sg('commit', '-qm', 'fix: post catch-up H4');
-    const h4 = cu.sg('rev-parse', 'HEAD');
-    assert.ok([0, 20, 25].includes(cu.rec(4, h4, [], 'defer').status)); // rebuilds heads.json rooted at M1
-    assert.equal(Object.hasOwn(read(join(cu.sDir, 'heads.json')), cu.sBase), false, 'heads.json must drop old base M0 after catch-up');
-    const before = hash(cu.sDir);
-    const cur = runProver(cu, null, cu.h3, [], '3', 'review');
-    assert.equal(cur.status, 0, cur.stderr);
-    assert.equal(JSON.parse(cur.stdout).recovered_findings[0].provenance_status, 'verified');
-    assert.equal(hash(cu.sDir), before);
-    console.log('PASS (edge case 1): recovers historical round after merge-mode catch-up followed by another recorded round');
-
-    // Challenge r2 Finding 9: lane merged into default branch by a merge commit (merge-base(origin/main, h3) === h3).
-    const ml = setup('merged-lane');
-    const fml = { id: `review-r3-${ml.sFinder}-1`, path: 'target.mjs', line: 1268, class: 'hardening', provenance: 'original', fingerprint: 'new', priority: 'P2', recommended_disposition: 'defer', evidence: 'merged lane shifted' };
-    assert.equal(ml.rec(3, ml.h3, [fml], 'defer').status, 0);
-    ml.sg('switch', '-q', 'main');
-    ml.sg('merge', '--no-ff', '--no-edit', 'fix-merged-lane');
-    const mergedMain = ml.sg('rev-parse', 'HEAD');
-    ml.sg('update-ref', 'refs/remotes/origin/main', mergedMain);
-    assert.equal(ml.sg('merge-base', 'refs/remotes/origin/HEAD', ml.h3), ml.h3, 'merged lane head must now be an ancestor of origin/HEAD');
-    const beforeMerged = hash(ml.sDir);
-    const mlRes = runProver(ml, null, ml.h3, [], '3', 'review');
-    assert.equal(mlRes.status, 0, mlRes.stderr);
-    assert.equal(JSON.parse(mlRes.stdout).recovered_findings[0].provenance_status, 'verified');
-    assert.equal(hash(ml.sDir), beforeMerged);
-    console.log('PASS (Finding 9): recovers earlier rounds from retained heads.json chain after lane is merged into default branch by merge commit');
-
-    // Challenge r3 Finding 2: (a) round reviewed AFTER a merge-mode catch-up recovers with the NEW base (M1),
-    // and (b) a truncated heads.json with a merge commit on the first-parent path refuses naming the round.
-    {
-      const acRepo = join(tmp, 'shift-after-catchup');
-      mkdirSync(acRepo);
-      const acg = (...a) => sh('git', a, acRepo);
-      acg('init', '-q', '-b', 'main');
-      acg('config', 'user.name', 'Test'); acg('config', 'user.email', 'test@example.invalid'); acg('config', 'commit.gpgsign', 'false');
-      put(join(acRepo, 'agent-registry.json'), registry);
-      // M0 caps review at 2 rounds; M1 raises it to 4, so recovering round 3 after catch-up ONLY succeeds with M1 as base.
-      const cap2Policy = reviewOnlyPolicy.replace(/(\[rounds\.thorough\][^[]*?review\s*=\s*)\d+/, '$12');
-      const cap4Policy = reviewOnlyPolicy.replace(/(\[rounds\.thorough\][^[]*?review\s*=\s*)\d+/, '$14');
-      assert.notEqual(cap2Policy, cap4Policy);
-      writeFileSync(join(acRepo, '.devflow.toml'), cap2Policy);
-      acg('add', '.'); acg('commit', '-qm', 'base M0 (review cap 2)');
-      const acM0 = acg('rev-parse', 'HEAD');
-      acg('remote', 'add', 'origin', 'https://github.com/example/repo');
-      acg('update-ref', 'refs/remotes/origin/main', acM0);
-      acg('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
-      acg('switch', '-qc', 'fix-after-catchup');
-
-      const acPre1 = mkLines('pre', 20), acTail = mkLines('tail', 10);
-      writeFileSync(join(acRepo, 'target.mjs'), [...acPre1, ...uniqueBlock, 'const adj = "v1";\n', ...acTail].join(''));
-      acg('add', 'target.mjs'); acg('commit', '-qm', 'feat: H1');
-      const acH1 = acg('rev-parse', 'HEAD');
-
-      const acPolRes = run(process.execPath, [join(support, 'devflow-policy.mjs'), 'resolve', '--policy', join(acRepo, '.devflow.toml'), '--registry', join(acRepo, 'agent-registry.json'), '--json', '--rigor', 'thorough']);
-      assert.ok([0, 3].includes(acPolRes.status), acPolRes.stderr);
-      const acPolFile = join(tmp, 'pol-after-catchup.json'); writeFileSync(acPolFile, acPolRes.stdout);
-      const acFinder = JSON.parse(acPolRes.stdout).stages.review.finders[0];
-      const acRunId = 'run-2487-after-catchup', acSlate = `solo-${acRunId}`;
-      const acTok = sh(process.execPath, [writer, 'lock', 'acquire', '--slate', acSlate, '--session', 'fixture', '--issues', '2487'], acRepo);
-      const acIdent = JSON.parse(sh(process.execPath, [writer, 'solo-init', '--owner-token', acTok, '--session', 'fixture', '--run-id', acRunId, '--issue', '2487', '--title', 'after-cu', '--url', 'https://github.com/example/repo/issues/2487', '--branch', 'fix-after-catchup', '--base', acM0, '--policy', acPolFile, '--actor-id', '12345', '--strategy-source', 'default_strategy'], acRepo));
-      const acDir = acIdent.record_directory;
-      const acw = (cmd, ...a) => sh(process.execPath, [writer, cmd, '--owner-token', acTok, '--slate', acSlate, '--session', 'fixture', '--run-id', acRunId, ...a], acRepo);
-      acw('transition', '--stage', 'claim');
-      for (const st of ['implement', 'verify', 'review']) acw('transition', '--stage', st, '--exit', 'done');
-      const acRec = (rNum, rHead, findings, disp) => {
-        const pf = join(tmp, `ac-r${rNum}.pass.json`), af = join(tmp, `ac-r${rNum}.adj.json`);
-        put(pf, { schema: 2, role: 'reviewer', status: 'completed', head: rHead, produced_at: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
-          producer: { harness: 'codex-cli', model: 'fixture-model', tier: 'apex' }, run: { run_id: acRunId, initiated_by: 'human' },
-          payload: { stage: 'review', round: rNum, reviewed_head: rHead, finder: acFinder, slot: acFinder, findings, counts: { P0: 0, P1: findings.filter((f) => f.priority === 'P1').length, P2: findings.filter((f) => f.priority === 'P2').length, P3: 0 } } });
-        put(af, { schema: 2, run_id: acRunId, stage: 'review', round: rNum, reviewed_head: rHead,
-          adjudications: findings.map((f) => ({ finding_id: f.id, reviewer_priority: f.priority, adjudicated_priority: f.priority, disposition: disp, reason: 'fixture', evidence: 'fixture', override: null })) });
-        return spawnSync('bash', [recorder, '--repo-root', acRepo, '--slate', acSlate, '--session', 'fixture', '--run-id', acRunId, '--pass', pf, '--head', rHead, '--policy', join(acRepo, '.devflow.toml'), '--exit-engine', legacyEnginePath, '--adjudication', af], { cwd: acRepo, env: { ...env, RUN_RECORD_OWNER_TOKEN: acTok }, encoding: 'utf8' });
-      };
-      assert.equal(acRec(1, acH1, [{ id: `review-r1-${acFinder}-1`, path: 'target.mjs', line: 2, class: 'correctness', provenance: 'original', fingerprint: 'new', priority: 'P1', recommended_disposition: 'fix', evidence: 'r1' }], 'fix').status, 0);
-      const acPre2 = [...acPre1.slice(0, 2), ...mkLines('r1', 4), ...acPre1.slice(2)];
-      writeFileSync(join(acRepo, 'target.mjs'), [...acPre2, ...uniqueBlock, 'const adj = "v1";\n', ...acTail].join(''));
-      acg('add', 'target.mjs'); acg('commit', '-qm', 'fix: H2');
-      const acH2 = acg('rev-parse', 'HEAD');
-      assert.ok([0, 22, 25].includes(acRec(2, acH2, [{ id: `review-r2-${acFinder}-1`, path: 'target.mjs', line: 5, class: 'correctness', provenance: 'original', fingerprint: 'new', priority: 'P1', recommended_disposition: 'fix', evidence: 'r2' }], 'fix').status));
-      // Advance main M0 -> M1 with review cap 4, catch-up merge M1 into lane, commit H3 with shifted original finding, record round 3.
-      acg('switch', '-q', 'main');
-      writeFileSync(join(acRepo, '.devflow.toml'), cap4Policy);
-      acg('add', '.devflow.toml'); acg('commit', '-qm', 'chore: M1 raises review cap to 4');
-      const acM1 = acg('rev-parse', 'HEAD');
-      acg('update-ref', 'refs/remotes/origin/main', acM1);
-      acg('switch', '-q', 'fix-after-catchup');
-      acg('merge', '--no-ff', '--no-edit', 'main');
-      const acPre3 = [...acPre2.slice(0, 5), ...mkLines('r2', 6), ...acPre2.slice(5)];
-      writeFileSync(join(acRepo, 'target.mjs'), [...acPre3, ...uniqueBlock, 'const adj = "v2";\n', ...acTail].join(''));
-      acg('add', 'target.mjs'); acg('commit', '-qm', 'fix: H3 after catch-up');
-      const acH3 = acg('rev-parse', 'HEAD');
-      const acF3 = { id: `review-r3-${acFinder}-1`, path: 'target.mjs', line: 36, class: 'hardening', provenance: 'original', fingerprint: 'new', priority: 'P2', recommended_disposition: 'defer', evidence: 'post-catchup shifted' };
-      assert.equal(acRec(3, acH3, [acF3], 'defer').status, 0);
-      assert.equal(Object.hasOwn(read(join(acDir, 'heads.json')), acM0), false, 'heads.json must omit old fork point M0');
-      assert.equal(read(join(acDir, 'heads.json'))[acM1]?.parent, null, 'heads.json explicit root must be new base M1');
-      const acRes = spawnSync(process.execPath, [prover, '--repo-root', acRepo, '--tool-repo', toolRepo, '--run', join(acDir, 'run.json'), '--stage', 'review', '--round', '3', '--head', acH3], { cwd: acRepo, env, encoding: 'utf8' });
-      assert.equal(acRes.status, 0, acRes.stderr);
-      assert.equal(JSON.parse(acRes.stdout).recovered_findings[0].provenance_status, 'verified');
-      // Truncated heads.json (explicit root M1 removed) with a merge commit on the first-parent path must refuse naming the round.
-      const savedAcHeads = readFileSync(join(acDir, 'heads.json'));
-      const truncHeads = read(join(acDir, 'heads.json'));
-      delete truncHeads[acM1];
-      put(join(acDir, 'heads.json'), truncHeads);
-      const truncRes = spawnSync(process.execPath, [prover, '--repo-root', acRepo, '--tool-repo', toolRepo, '--run', join(acDir, 'run.json'), '--stage', 'review', '--round', '3', '--head', acH3], { cwd: acRepo, env, encoding: 'utf8' });
-      writeFileSync(join(acDir, 'heads.json'), savedAcHeads);
-      assert.equal(truncRes.status, 2);
-      assert.match(truncRes.stderr, /cannot establish historical base for review round 3/);
-      console.log('PASS (Finding 2): round reviewed after catch-up recovers with new base M1; truncated heads.json with merge commit refuses naming round');
-    }
-  }
-
-  // 3d. Edge Case 3: Later round that is incomplete (pending slot) or capped (slot_failures).
-  {
-    const inc = setup('later-inc');
-    const finc = { id: `review-r3-${inc.sFinder}-1`, path: 'target.mjs', line: 1268, class: 'hardening', provenance: 'original', fingerprint: 'new', priority: 'P2', recommended_disposition: 'defer', evidence: 'before incomplete r4' };
-    assert.equal(inc.rec(3, inc.h3, [finc], 'defer').status, 0);
-    // Add a later round 4 pass receipt that is incomplete / capped with a slot_failure.
-    writeFileSync(join(inc.sRepo, 'r4.txt'), 'r4\n');
-    inc.sg('add', 'r4.txt'); inc.sg('commit', '-qm', 'fix: r4');
-    const h4 = inc.sg('rev-parse', 'HEAD');
-    const r4Pass = join(tmp, 'inc-r4.pass.json');
-    put(r4Pass, { schema: 2, role: 'reviewer', status: 'completed', head: h4, produced_at: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
-      producer: { harness: 'codex-cli', model: 'fixture-model', tier: 'apex' }, run: { run_id: inc.sRunId, initiated_by: 'human' },
-      payload: { stage: 'review', round: 4, reviewed_head: h4, finder: inc.sFinder, slot: inc.sFinder, findings: [], counts: { P0: 0, P1: 0, P2: 0, P3: 0 } } });
-    // Expand policy.json to 2 review slots so round 4 is pending its second slot, AND also test capped slot_failures.
-    const pol = read(join(inc.sDir, 'policy.json'));
-    const origSlots = [...pol.stages.review.finders];
-    pol.stages.review.finders = [...origSlots, 'copilot-verification'];
-    put(join(inc.sDir, 'policy.json'), pol);
-    inc.sw('receipt', '--pass', r4Pass);
-    // Recover round 3 while round 4 has a pending slot (incomplete).
-    const beforeInc = hash(inc.sDir);
-    const incRes = runProver(inc, null, inc.h3, [], '3', 'review');
-    assert.equal(incRes.status, 0, incRes.stderr);
-    assert.equal(hash(inc.sDir), beforeInc);
-    // Now mark round 4's second slot exhausted (capped / slot_failures).
-    const rDoc = read(join(inc.sDir, 'run.json'));
-    rDoc.slot_failures = [{ stage: 'review', round: 4, slot: 'copilot-verification', reason: 'finder_unavailable', head: h4 }];
-    put(join(inc.sDir, 'run.json'), rDoc);
-    const capRes = runProver(inc, null, inc.h3, [], '3', 'review');
-    assert.equal(capRes.status, 0, capRes.stderr);
-    console.log('PASS (edge case 3): recovers retained round even when a later round is incomplete (pending slot) or capped (slot_failures)');
-  }
-
-  // 3e. Edge Case 4: Ancestry filtering that drops an earlier round -> decided refusal naming finding and reason.
-  {
-    const anc = setup('anc-drop');
-    const fanc = { id: `review-r3-${anc.sFinder}-1`, path: 'target.mjs', line: 1268, class: 'hardening', provenance: 'original', fingerprint: 'new', priority: 'P2', recommended_disposition: 'defer', evidence: 'after dropped r1' };
-    assert.equal(anc.rec(3, anc.h3, [fanc], 'defer').status, 0);
-    // Create an orphan commit off sBase that is NOT an ancestor of h3, and point round 1's pass + adjudication + verification at it.
-    anc.sg('switch', '-qc', 'orphan-r1', anc.sBase);
-    writeFileSync(join(anc.sRepo, 'orphan.txt'), 'orphan\n');
-    anc.sg('add', 'orphan.txt'); anc.sg('commit', '-qm', 'orphan r1');
-    const orphanH1 = anc.sg('rev-parse', 'HEAD');
-    anc.sg('switch', '-q', 'fix-anc-drop');
-    const p1Path = join(anc.sDir, 'passes', `review-r1-${anc.sFinder}.json`);
-    const p1 = read(p1Path); p1.head = orphanH1; p1.payload.reviewed_head = orphanH1; put(p1Path, p1);
-    const a1Path = join(anc.sDir, 'adjudications/review-r1.json');
-    const a1 = read(a1Path); a1.reviewed_head = orphanH1; put(a1Path, a1);
-    const vPath = join(anc.sDir, 'verification.review.json');
-    const v = read(vPath);
-    const vr1 = v.rounds.find((x) => x.round === 1);
-    vr1.reviewed_head = orphanH1; vr1.adjudication.reviewed_head = orphanH1; vr1.passes[0].envelope = p1;
-    put(vPath, v);
-    const ancRes = runProver(anc, null, anc.h3, [], '3', 'review');
-    assert.equal(ancRes.status, 2);
-    assert.match(ancRes.stderr, new RegExp(fanc.id));
-    assert.match(ancRes.stderr, /ancestry filtering dropped earlier round\(s\) 1/);
-    console.log('PASS (edge case 4): ancestry filtering dropping earlier round 1 refuses cleanly naming the finding ID and dropped round');
-  }
-
-  // 3f. Edge Case 5: Run with NO .devflow.toml at the reviewed tree or its merge base (nor in toolRepo).
-  {
-    const noPol = setup('no-policy', { noPolicy: true });
-    const fnp = { id: `challenge-r3-${noPol.sFinder}-1`, path: 'target.mjs', line: 1268, class: 'hardening', provenance: 'original', fingerprint: 'new', priority: 'P2', recommended_disposition: 'defer', evidence: 'no policy file' };
-    const nr3 = noPol.rec(3, noPol.h3, [fnp], 'defer');
-    assert.ok([0, 20, 22, 25].includes(nr3.status), nr3.stdout + nr3.stderr);
-    assert.equal(existsSync(join(noPol.sRepo, '.devflow.toml')), false);
-    assert.equal(existsSync(join(toolRepo, '.devflow.toml')), false);
-    const npRes = runProver(noPol, null, noPol.h3, [], '3', 'challenge');
-    assert.equal(npRes.status, 0, npRes.stderr);
-    assert.equal(JSON.parse(npRes.stdout).recovered_findings[0].provenance_status, 'verified');
-    console.log('PASS (edge case 5): recovers retained round when neither reviewed head, merge base, nor tool repo has .devflow.toml');
-  }
-
-  // 3g. Edge Case 6: Lane in another repository (conductor root versus foreign clone).
-  {
-    const condRepo = join(tmp, 'conductor-repo');
-    mkdirSync(condRepo);
-    const cg = (...a) => sh('git', a, condRepo);
-    cg('init', '-q', '-b', 'main');
-    cg('config', 'user.name', 'Test'); cg('config', 'user.email', 'test@example.invalid'); cg('config', 'commit.gpgsign', 'false');
-    put(join(condRepo, 'agent-registry.json'), registry);
-    cg('add', '.'); cg('commit', '-qm', 'conductor base');
-    cg('remote', 'add', 'origin', 'https://github.com/example/conductor');
-    const foreign = setup('foreign');
-    const ff = { id: `review-r3-${foreign.sFinder}-1`, path: 'target.mjs', line: 1268, class: 'hardening', provenance: 'original', fingerprint: 'new', priority: 'P2', recommended_disposition: 'defer', evidence: 'foreign lane' };
-    assert.equal(foreign.rec(3, foreign.h3, [ff], 'defer').status, 0);
-    // Move the run directory under conductor's .git/dev-flow-v2/runs/ with a validated owning plan binding the foreign repo.
-    const condBase = cg('rev-parse', 'HEAD');
-    const condRuns = join(condRepo, '.git/dev-flow-v2/runs');
-    mkdirSync(condRuns, { recursive: true });
-    const condRunDir = join(condRuns, foreign.sRunId);
-    cpSync(foreign.sDir, condRunDir, { recursive: true });
-    const bj = read(join(condRunDir, 'branch.json'));
-    bj.repo = 'example/repo';
-    bj.repo_root = foreign.sRepo;
-    put(join(condRunDir, 'branch.json'), bj);
-    const canonVal = (v) => v === null || typeof v !== 'object' ? JSON.stringify(v)
-      : Array.isArray(v) ? `[${v.map(canonVal).join(',')}]`
-        : `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${canonVal(v[k])}`).join(',')}}`;
-    const fPlan = {
-      repo: 'example/conductor', base_sha: condBase,
-      repository_bases: [{ repo: 'example/repo', base_sha: foreign.sBase }],
-      policy: {
-        rigor: 'thorough', rigor_source: 'default_rigor',
-        caps: { challenge: 0, review: 4, integration: 0, remediation: 4, min_rounds: 1, wall_clock_min: 1440 },
-        breadth: { max_agent_runs: 4, max_parallel_agents: 2 }, strategy: 'default', strategy_source: 'default_strategy',
-        role_tiers: { orchestrator: 'frontier', implementer: 'standard', challenger: 'standard', reviewer: 'standard', integrator: 'economy' },
-        operator_pins: [],
-      },
-      dispatcher: { kind: 'interactive', parallel_cap: 2, foreman_max_parallel: null },
-      issues: [{ repo: 'example/repo', number: 2487, title: 'Foreign shift', url: 'https://github.com/example/repo/issues/2487', verdict: 'valid', candidate_files: ['**'], blocked_by: [] }],
-      overlaps: [],
-      lanes: [{ lane: 'lane-2487', repo: 'example/repo', base_sha: foreign.sBase, issue: 2487, branch: 'fix-foreign', run_id: foreign.sRunId, fence: ['**'], expansions: [] }],
-    };
-    const revContent = { seq: 0, at: '2026-08-20T09:00:00Z', reason: 'foreign fixture', plan: fPlan };
-    const revDigest = createHash('sha256').update(canonVal({ ...revContent, prev_digest: 'genesis' })).digest('hex');
-    const condPlanPath = join(condRepo, '.git/dev-flow-v2/slates', foreign.sSlate, 'plan.json');
-    mkdirSync(dirname(condPlanPath), { recursive: true });
-    put(condPlanPath, { schema: 1, slate_id: foreign.sSlate, revisions: [{ ...revContent, prev_digest: 'genesis', digest: revDigest }] });
-    // With --conductor-root pointing at condRepo, recovery resolves foreign.sRepo cleanly.
-    const fRes = spawnSync(process.execPath, [
-      prover, '--repo-root', foreign.sRepo, '--conductor-root', condRepo, '--tool-repo', toolRepo,
-      '--run', join(condRunDir, 'run.json'), '--stage', 'review', '--round', '3', '--head', foreign.h3,
-    ], { cwd: condRepo, env, encoding: 'utf8' });
-    assert.equal(fRes.status, 0, fRes.stderr);
-    assert.equal(JSON.parse(fRes.stdout).recovered_findings[0].provenance_status, 'verified');
-    console.log('PASS (edge case 6): recovers retained round for a foreign-clone lane via --conductor-root');
-  }
-
-  // 4. Owner Git safe.directory inheritance + deterministic narrative-only redaction (--redact-narrative).
+  // 4. Owner Git trust inheritance (approved exact safe.directory in global config,
+  //    never adding trust or disabling hooks via core.hooksPath) + deterministic
+  //    narrative-only redaction mode (--redact-narrative).
   {
     const red = setup('redact');
     const markerPass = 'INERT_TEST_MARKER_PASS_EVIDENCE';
@@ -1276,10 +863,8 @@ console.log('PASS: detached exact-head trusted finder execution, default and pin
     const recRes = spawnSync('bash', [recorder, '--repo-root', red.sRepo, '--slate', `solo-${red.sRunId}`, '--session', 'fixture', '--run-id', red.sRunId, '--pass', pf, '--head', red.h3, '--policy', join(red.sRepo, '.devflow.toml'), '--exit-engine', legacyEnginePath, '--adjudication', af], { cwd: red.sRepo, env: { ...env, RUN_RECORD_OWNER_TOKEN: red.sToken }, encoding: 'utf8' });
     assert.equal(recRes.status, 0, recRes.stdout + recRes.stderr);
 
-    // 4a. Owner Git trust inheritance without adding safe.directory or setting core.hooksPath.
+    // 4a. Owner Git trust inheritance without adding trust or setting core.hooksPath.
     const trustReal = realpathSync(red.sRepo);
-    const toolReal = realpathSync(toolRepo);
-    const bareReal = realpathSync(toolBare);
     const trustBin = join(tmp, 'trust-git-bin');
     mkdirSync(trustBin);
     const trustLog = join(tmp, 'trust-git.log');
@@ -1304,27 +889,37 @@ exec '${realGit}' "$@"
     const trustConfig = join(tmp, 'trust-gitconfig');
     writeFileSync(trustConfig, '');
     const runWithTrust = () => spawnSync(process.execPath, [
-      prover, '--repo-root', red.sRepo, '--tool-repo', toolRepo, '--run', join(red.sDir, 'run.json'), '--stage', 'review', '--round', '3', '--head', red.h3,
+      prover, '--repo-root', red.sRepo, '--run', join(red.sDir, 'run.json'), '--stage', 'review', '--round', '3', '--head', red.h3, '--finding', rf.id,
     ], { cwd: red.sRepo, env: { ...env, PATH: `${trustBin}:${env.PATH}`, GIT_CONFIG_GLOBAL: trustConfig }, encoding: 'utf8' });
+    // Without approved safe.directory, prover fails closed (never adds trust).
     const denied = runWithTrust();
     assert.equal(denied.status, 2, denied.stderr);
-    assert.match(denied.stderr, /dubious ownership/);
+    assert.match(denied.stderr, /dubious ownership|could not resolve the Git common directory/);
+    // Also verify prove-retained-origin's own gitRaw fails directly with dubious ownership when branch.json is absent.
+    const branchFile = join(red.sDir, 'branch.json'), savedBranch = readFileSync(branchFile);
+    rmSync(branchFile);
+    const directDenied = runWithTrust();
+    writeFileSync(branchFile, savedBranch);
+    assert.equal(directDenied.status, 2, directDenied.stderr);
+    assert.match(directDenied.stderr, /dubious ownership/);
+    // With approved exact safe.directory in owner global config, prover succeeds without core.hooksPath override.
     rmSync(trustLog, { force: true });
-    writeFileSync(trustConfig, `[safe]\n\tdirectory = ${trustReal}\n\tdirectory = ${toolReal}\n\tdirectory = ${bareReal}\n`);
+    writeFileSync(trustConfig, `[safe]\n\tdirectory = ${trustReal}\n`);
     const allowed = runWithTrust();
     assert.equal(allowed.status, 0, allowed.stderr);
     const logged = readFileSync(trustLog, 'utf8');
     assert.match(logged, /rev-parse --is-shallow-repository/);
+    assert.match(logged, /--inter-hunk-context=0/);
     assert.doesNotMatch(logged, /core\.hooksPath|safe\.directory/);
     console.log('PASS: prover inherits approved global safe.directory without adding trust or setting core.hooksPath');
 
     // 4b. Deterministic narrative-only redaction mode (--redact-narrative).
     const beforeDir = hash(red.sDir);
-    const rawOut = runProver(red);
+    const rawOut = runProver(red, rf.id);
     assert.equal(rawOut.status, 0, rawOut.stderr);
-    const redOut = runProver(red, null, red.h3, ['--redact-narrative']);
+    const redOut = runProver(red, rf.id, red.h3, ['--redact-narrative']);
     assert.equal(redOut.status, 0, redOut.stderr);
-    assert.equal(runProver(red, null, red.h3, ['--redact-narrative', '--redact-narrative']).status, 2);
+    assert.equal(runProver(red, rf.id, red.h3, ['--redact-narrative', '--redact-narrative']).status, 2);
     const rawDoc = JSON.parse(rawOut.stdout), redDoc = JSON.parse(redOut.stdout);
     assert.equal(rawDoc.projection.narrative_redaction, undefined);
     assert.equal(redDoc.projection.narrative_redaction, 'narrative-placeholders');
@@ -1335,9 +930,13 @@ exec '${realGit}' "$@"
     for (const marker of [markerPass, markerReason, markerAdjEv, markerOverride]) {
       assert.ok(!redOut.stdout.includes(marker), `redacted output leaked ${marker}`);
     }
-    assert.equal(redDoc.projection.exit, undefined);
+    assert.deepEqual(redDoc.projection.exit, rawDoc.projection.exit);
     assert.deepEqual(redDoc.projection.findingAttributions, rawDoc.projection.findingAttributions);
-    assert.deepEqual(redDoc.projection.recovery, rawDoc.projection.recovery);
+    assert.deepEqual(redDoc.projection.legacy_origin_proofs, rawDoc.projection.legacy_origin_proofs);
+    assert.equal(redDoc.projection.passes[0].payload.findings[0].id, rf.id);
+    assert.equal(redDoc.projection.passes[0].payload.findings[0].line, 1268);
+    assert.equal(redDoc.projection.adjudication.adjudications[0].disposition, 'defer');
+    assert.equal(redDoc.projection.adjudication.adjudications[0].adjudicated_priority, 'P2');
     assert.equal(hash(red.sDir), beforeDir, 'redaction mode must never touch retained bytes');
     // Unit-check challenger attack_scenarios[].description redaction and null override preservation.
     const { redactPassesNarrative, redactAdjudicationEntries } = await import(prover);
@@ -1345,6 +944,8 @@ exec '${realGit}' "$@"
     assert.equal(chalRed[0].payload.findings[0].evidence, '[REDACTED]');
     assert.equal(chalRed[0].payload.attack_scenarios[0].description, '[REDACTED]');
     assert.equal(chalRed[0].payload.attack_scenarios[0].id, 'as-1');
+    assert.equal(chalRed[0].payload.attack_scenarios[0].outcome, 'held');
+    assert.equal(chalRed[0].payload.attack_scenarios[0].finding_id, null);
     const nullOv = redactAdjudicationEntries([{ finding_id: 'challenge-r2-codex-1', reason: 'INERT_R', evidence: 'INERT_E', override: null }]);
     assert.equal(nullOv[0].override, null);
     assert.equal(nullOv[0].reason, '[REDACTED]');
@@ -1352,7 +953,10 @@ exec '${realGit}' "$@"
     console.log('PASS: --redact-narrative emits exact deterministic narrative-only placeholders without touching retained bytes');
   }
 
-  // 5. Ambient global diff.interHunkContext=2 and --no-ext-diff/--no-textconv compatibility.
+  // 5. Ambient global diff.interHunkContext=2 joins edits on lines 1 and 3 in
+  //    run-record.mjs ledgerEntries; prover ledger recomputation matches it while
+  //    preserving --no-ext-diff and --no-textconv and isolating anchor tracing
+  //    separately with explicit --inter-hunk-context=0.
   {
     const ihConfig = join(tmp, 'interhunk-gitconfig');
     writeFileSync(ihConfig, [
@@ -1372,6 +976,9 @@ exec '${realGit}' "$@"
     put(join(ihRepo, 'agent-registry.json'), registry);
     writeFileSync(join(ihRepo, '.devflow.toml'), reviewOnlyPolicy);
     writeFileSync(join(ihRepo, '.gitattributes'), '*.mjs diff=broken\n');
+    const vDest = join(ihRepo, 'ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs');
+    mkdirSync(dirname(vDest), { recursive: true });
+    writeFileSync(vDest, legacyEngineBytes);
     ihg('add', '.'); ihg('commit', '-qm', 'base');
     const ihBase = ihg('rev-parse', 'HEAD');
     ihg('remote', 'add', 'origin', 'https://github.com/example/repo');
@@ -1381,6 +988,7 @@ exec '${realGit}' "$@"
 
     const pre1 = mkLines('pre', 20);
     const tail1 = mkLines('tail', 10);
+    // H1: block at 21..29 (anchor 26), adjacent line at 30.
     writeFileSync(join(ihRepo, 'target.mjs'), [...pre1, ...uniqueBlock, 'const adj = "v1";\n', ...tail1].join(''));
     ihg('add', 'target.mjs'); ihg('commit', '-qm', 'feat: H1');
     const h1 = ihg('rev-parse', 'HEAD');
@@ -1408,19 +1016,43 @@ exec '${realGit}' "$@"
     };
 
     assert.equal(ihRec(1, h1, [{ id: `review-r1-${ihFinder}-1`, path: 'target.mjs', line: 1, class: 'correctness', provenance: 'original', fingerprint: 'new', priority: 'P1', recommended_disposition: 'fix', evidence: 'r1' }], 'fix').status, 0);
+    // Intermediate commit modifies lines 1 & 3 (joined by interHunkContext=2), inserts 3 lines above,
+    // AND modifies both the line right before the block and the line right after the block.
     const preMid = [...pre1];
     preMid[0] = 'const pre_1 = 101;\n';
     preMid[2] = 'const pre_3 = 103;\n';
+    preMid[19] = 'const pre_20 = 200;\n';
     const pre2 = [...preMid.slice(0, 6), ...mkLines('r1', 3), ...preMid.slice(6)];
+    writeFileSync(join(ihRepo, 'target.mjs'), [...pre2, ...uniqueBlock, 'const adj = "v2-mid";\n', ...tail1].join(''));
+    ihg('add', 'target.mjs'); ihg('commit', '-qm', 'fix: mid edits lines 1 & 3 and brackets block');
+    // Final round-2 commit reverts the post-block edit so H1..H2 ledger does not bridge across anchor even at interHunkContext=10,
+    // while H1..H_mid STILL brackets the 9-line block on both sides to prove traceAnchorStep enforces --inter-hunk-context=0.
     writeFileSync(join(ihRepo, 'target.mjs'), [...pre2, ...uniqueBlock, 'const adj = "v1";\n', ...tail1].join(''));
-    ihg('add', 'target.mjs'); ihg('commit', '-qm', 'fix: r1');
+    ihg('add', 'target.mjs'); ihg('commit', '-qm', 'fix: r1 final');
     const h2 = ihg('rev-parse', 'HEAD');
 
     const ihf2 = { id: `review-r2-${ihFinder}-1`, path: 'target.mjs', line: 29, class: 'hardening', provenance: 'original', fingerprint: 'new', priority: 'P2', recommended_disposition: 'defer', evidence: 'shifted under interHunkContext' };
     assert.equal(ihRec(2, h2, [ihf2], 'defer').status, 0);
-    const ihRes = spawnSync(process.execPath, [prover, '--repo-root', ihRepo, '--tool-repo', toolRepo, '--run', join(ihDir, 'run.json'), '--stage', 'review', '--round', '2', '--head', h2], { cwd: ihRepo, env: ihEnv, encoding: 'utf8' });
+    const ihHist = read(join(ihDir, 'history.review.json'));
+    const ihEntry = ihHist.find((e) => e.round === 1 && e.path === 'target.mjs');
+    assert.ok(ihEntry && [1, 2, 3].every((l) => ihEntry.added_lines.includes(l) && ihEntry.deleted_lines.includes(l)), `expected diff.interHunkContext=2 to join lines 1 and 3 in ledger, got ${JSON.stringify(ihEntry)}`);
+    const ihRes = spawnSync(process.execPath, [prover, '--repo-root', ihRepo, '--run', join(ihDir, 'run.json'), '--stage', 'review', '--round', '2', '--head', h2, '--finding', ihf2.id], { cwd: ihRepo, env: ihEnv, encoding: 'utf8' });
     assert.equal(ihRes.status, 0, ihRes.stderr);
-    console.log('PASS: prover matches ambient run-record ledger diff.interHunkContext=2 and preserves --no-ext-diff/--no-textconv');
+    // Raise interHunkContext to 10 (wider than the 9-line block) and re-run ledger + prover:
+    // H1..H_mid brackets the block on lines immediately before and after it; without --inter-hunk-context=0
+    // tracing would merge them across anchor line 29 and fail.
+    writeFileSync(ihConfig, [
+      '[diff]',
+      '\tinterHunkContext = 10',
+      '\texternal = /nonexistent-ext-diff-driver',
+      '[diff "broken"]',
+      '\ttextconv = /nonexistent-textconv-driver',
+      '',
+    ].join('\n'));
+    ihw('ledger', '--stage', 'review');
+    const ihRes10 = spawnSync(process.execPath, [prover, '--repo-root', ihRepo, '--run', join(ihDir, 'run.json'), '--stage', 'review', '--round', '2', '--head', h2, '--finding', ihf2.id], { cwd: ihRepo, env: ihEnv, encoding: 'utf8' });
+    assert.equal(ihRes10.status, 0, ihRes10.stderr);
+    console.log('PASS: prover matches ambient run-record ledger diff.interHunkContext=2 (lines 1 and 3 joined), preserves --no-ext-diff/--no-textconv, and isolates tracing with --inter-hunk-context=0');
   }
 }
 JS

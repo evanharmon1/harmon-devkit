@@ -26,15 +26,14 @@ import { pathToFileURL } from 'node:url';
 const [assetDir, ...args] = process.argv.slice(1);
 const fail = (message) => { throw new Error(message); };
 const options = {};
-const names = ['repo', 'repo-root', 'run', 'branch', 'generation', 'active-state', 'head', 'actor-id', 'role', 'finder', 'issue', 'marker-file', 'body-file', 'scratch-dir', 'tool-repo', 'verifier-ref'];
-const optionalNames = new Set(['body-file', 'tool-repo', 'verifier-ref']);
+const names = ['repo', 'repo-root', 'run', 'branch', 'generation', 'active-state', 'head', 'actor-id', 'role', 'finder', 'issue', 'marker-file', 'body-file', 'scratch-dir'];
 try {
   for (let i = 0; i < args.length; i += 2) {
     const name = args[i].replace(/^--/, '');
     if (!args[i].startsWith('--') || !names.includes(name) || !args[i + 1] || options[name]) fail('invalid or duplicate argument');
     options[name] = args[i + 1];
   }
-  if (names.filter((name) => !optionalNames.has(name)).some((name) => !options[name])) fail('usage: post-evidence.sh --repo OWNER/REPO --repo-root DIR --run FILE --branch NAME --generation N --active-state FILE --head SHA --actor-id ID --role ROLE --finder FINDER --issue N --marker-file FILE [--body-file FILE] [--tool-repo DIR] [--verifier-ref SHA|TAG] --scratch-dir DIR');
+  if (names.filter((name) => name !== 'body-file').some((name) => !options[name])) fail('usage: post-evidence.sh --repo OWNER/REPO --repo-root DIR --run FILE --branch NAME --generation N --active-state FILE --head SHA --actor-id ID --role ROLE --finder FINDER --issue N --marker-file FILE [--body-file FILE] --scratch-dir DIR');
   const o = options;
   const sha = (text) => createHash('sha256').update(text, 'utf8').digest('hex');
   const canon = (v) => v === null || typeof v !== 'object' ? JSON.stringify(v)
@@ -127,14 +126,10 @@ try {
   // Caller contract; the harvester authenticates the whole body and reads
   // retained local evidence rather than parsing this current-grammar fence.
   if (!Array.isArray(projection.passes) || !projection.passes.every((pass) => Array.isArray(pass?.payload?.findings))) fail('projection requires passes with payload.findings arrays');
-  await validatePublicationProvenance({
+  validatePublicationProvenance({
     runDir: dirname(runPath),
     runPath,
     laneRoot: destination.laneRoot,
-    conductorRoot: o['repo-root'],
-    toolRepo: o['tool-repo'] ?? o['repo-root'],
-    verifierRef: o['verifier-ref'] ?? null,
-    reservedReplay: reserved,
     stage: marker.stage,
     round: marker.round,
     head: o.head,
