@@ -6,7 +6,7 @@
 // immutable Git history and retained receipts without mutating run files.
 
 import { createHash } from 'node:crypto'
-import { spawnSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import {
   chmodSync,
   existsSync,
@@ -395,7 +395,9 @@ async function runRecoveryWithClosure({
   let lane = { repoRoot: normalizedRepoRoot, head: null }
   if (existsSync(join(runDir, 'branch.json'))) {
     try {
-      lane = branchHead(runDir, normalizedConductorRoot)
+      lane = branchHead(runDir, normalizedConductorRoot, (file, args, options) => (
+        execFileSync(file, args, { ...options, timeout: GIT_NETWORK_TIMEOUT_MS })
+      ))
     } catch {
       fail(`lane binding for retained run could not be established for ${stage} round ${round}`)
     }
