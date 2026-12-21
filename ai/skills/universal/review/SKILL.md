@@ -656,17 +656,29 @@ manual attestation:
 4. **Abandoning a run that cannot be published.** When a retained round cannot
    be published (broader retained-round recovery is tracked in `#2549`) and the
    maintainer rules that the run is to end instead of being published, record
-   the maintainer's ruling in a non-empty file — stating which round cannot be
-   published, why the run is ending as abandoned rather than recovered, and the
-   maintainer's decision to close it — and close the run with
-   `dev-flow-support/assets/run-record.mjs close --outcome abandoned --exit <reason> --ruling <file>`.
+   the maintainer's ruling in a non-empty regular file — listing every
+   adjudicated round whose evidence is unpublished, why the run is ending as
+   abandoned rather than recovered, and the maintainer's decision to close it —
+   and close the run with
+   `run-record.mjs close --slate <slate> --session <session> --run-id <run-id> --outcome abandoned --exit <reason> --ruling <file>`
+   (from `dev-flow-support/assets/`), supplying the owner token as the
+   owner-token caller contract in `dev-flow-support/SKILL.md` describes.
    `close` hashes and snapshots the ruling file under
-   `runs/<run-id>/rulings/<sha256>` and records an authenticated abandonment
-   intervention accepted by `validate-result-schemas.mjs` in place of the
-   missing per-round issue evidence markers for `outcome: "abandoned"` only;
-   any other outcome, empty or missing ruling file, conflicting retry, or
-   forged intervention note is refused. An abandoned run can never be promoted
-   (`promote`, `takeover`, and schema promotion checks all refuse it).
+   `dev-flow-v2/runs/<run-id>/rulings/<sha256>` (under the Git common
+   directory) and records a writer-recorded abandonment intervention accepted
+   by `validate-result-schemas.mjs` in place of missing per-round issue
+   evidence for every adjudicated unpublished round of the run for
+   `outcome: "abandoned"` only (a round with only a pull-request evidence
+   marker is still refused). The recorded digest identifies the bytes the close
+   relied on; it does not verify who approved them, and nothing re-reads the
+   ruling file afterwards. `close` refuses `--ruling` for any outcome other
+   than `abandoned`, for an empty, missing, or non-regular ruling file, and on
+   a conflicting retry of an already-closed run; `run-record.mjs intervention`
+   refuses any `--note` carrying the abandonment ruling prefix. An abandoned
+   run can never be promoted (`promote`, `takeover`, `takeover-promote`, and
+   schema promotion checks all refuse it). A run abandoned this way that has no
+   published evidence comment at all is not picked up by the retro statistics
+   (tracked in `#2550`).
 
 Scan and redact the complete verification-bound projection first. If the comment
 would exceed the 60,000-byte single-comment budget, split the sanitized projection

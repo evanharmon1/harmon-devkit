@@ -1873,7 +1873,7 @@ run_context_case \
     'the per-round record belongs on the issue, and a pr comment never substitutes for it' \
     --adjudication "$settlement_cross_check_adjudication"
 
-# Criterion 5 (harmon-devkit#2517): an abandoned run may substitute a recorded
+# Criterion 1 (harmon-devkit#2517): an abandoned run may substitute a recorded
 # maintainer ruling for missing per-round issue evidence, while never relaxing
 # non-abandoned outcomes, pr-only mismatches, or promotion/takeover gates.
 TEST_TMP="$test_tmp" VALIDATOR="$validator" \

@@ -4076,7 +4076,7 @@ function checkSplitAdjudicationsRecordedBeforePromotion(document, adjudications,
 // comment at all, so it never satisfies (and is never faulted by) this
 // whatever its destination — only a marker naming the same round matters.
 // An abandoned run may substitute a recorded maintainer ruling for missing
-// per-round issue evidence (harmon-devkit#2517, criterion 5). This never
+// per-round issue evidence (harmon-devkit#2517, criterion 1). This never
 // applies to ready-for-review, capped, or escalated runs, and an abandoned
 // run can never carry a promotion or takeover_history.
 function hasAbandonedEvidenceRuling(document) {

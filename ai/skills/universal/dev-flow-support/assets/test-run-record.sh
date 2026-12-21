@@ -5732,7 +5732,7 @@ JS
     pass "the monitor waits on a live Node pointer-lock owner and breaks a dead one's stamp"
 )
 
-# Criterion 5 (harmon-devkit#2517): close --outcome abandoned --ruling FILE
+# Criterion 1 (harmon-devkit#2517): close --outcome abandoned --ruling FILE
 # accepts a recorded maintainer ruling in place of missing per-round issue
 # evidence, refuses non-abandoned/forged/empty rulings without leaving stray
 # ruling snapshots, and an abandoned run can never satisfy a promotion gate.
