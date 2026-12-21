@@ -5961,6 +5961,13 @@ JS
     [ ! -e "$ab_dir/orchestrator/abandon-ruling.md" ] || fail "retry archived a decoy file from the symlink target"
     rm "$state/slates/$ab_slate/orchestrator/$ab_run"
 
+    # challenge-r2-codex-adversarial-2: an empty real directory left at the archive source path
+    # (as after an interrupted close) still lets the identical retry map to the archived ruling.
+    mkdir -p "$state/slates/$ab_slate/orchestrator/$ab_run"
+    ab_rr close --outcome abandoned --exit "maintainer abandoned" --ruling "$ruling_file" --at 2026-01-01T00:02:00Z >/dev/null
+    [ ! -e "$state/slates/$ab_slate/orchestrator/$ab_run" ] || fail "retry did not remove leftover empty orchestrator dir"
+    [ "$(sha256sum "$ab_dir/run.json" | awk '{print $1}')" = "$before_close_sha" ] || fail "retry after empty leftover dir mutated run.json"
+
     # If a file exists at the original path with differing bytes, it is read from where it is and refused.
     mkdir -p "$attempt_dir"
     printf 'Maintainer ruling: recreated with different bytes at original path.\n' >"$ruling_file"
