@@ -1292,10 +1292,12 @@ console.log('PASS: wrong destinations, unbound/stale/malformed plans, and canoni
     assert.equal(read(data).posts,0); assert.equal(read(shiftState).actions.length,0);
   }
 
-  // Refused controls before reserve or POST: missing recovery, tampered digest, forbidden exit, legacy_origin_proofs.
+  // Refused controls before reserve or POST: missing recovery, tampered digest, extra top-level field, forbidden exit, legacy_origin_proofs.
   for(const [mutator,needle] of [
     [(p)=>{delete p.recovery;},'recover retained round before publication'],
-    [(p)=>{p.recovery.verifier_closure_sha256='sha256:'+'0'.repeat(64);},'does not match freshly re-derived trusted-closure recovery'],
+    [(p)=>{p.recovery.verifier_closure_sha256='sha256:'+'0'.repeat(64);},'recovery projection does not match freshly re-derived trusted-closure projection'],
+    [(p)=>{p.extra_unproven_field='unredacted-note';},'recovery projection does not match freshly re-derived trusted-closure projection'],
+    [(p)=>{p.adjudication=p.adjudication.adjudications;},'recovery projection does not match freshly re-derived trusted-closure projection'],
     [(p)=>{p.exit=read(join(shiftDir,'verdict.json'));},'must not carry a historical exit decision'],
     [(p)=>{p.legacy_origin_proofs=[{}];},'legacy_origin_proofs is superseded'],
   ]) {
@@ -1305,7 +1307,7 @@ console.log('PASS: wrong destinations, unbound/stale/malformed plans, and canoni
   }
   // Untrusted body with pinned v0.91.0 MUST be refused when post-evidence.sh is NOT given --verifier-ref v0.91.0.
   resetShift(); writeProj(pinnedProof.projection);
-  invoke(2,'does not match freshly re-derived trusted-closure recovery',shiftPoster,pubArgs());
+  invoke(2,'recovery projection does not match freshly re-derived trusted-closure projection',shiftPoster,pubArgs());
   assert.equal(read(data).posts,0);
   // Explicit operator --verifier-ref v0.91.0 publishes cleanly.
   resetShift(); writeProj(pinnedProof.projection);
@@ -1352,7 +1354,7 @@ console.log('PASS: wrong destinations, unbound/stale/malformed plans, and canoni
   assert.equal(read(data).posts,0);
 
   for(const [mutator,needle] of [
-    [(p)=>{p.passes[0].payload.findings[0].evidence='[REDACTED]';},'verification-bound passes'],
+    [(p)=>{p.passes[0].payload.findings[0].evidence='[REDACTED]';},'recovery projection does not match freshly re-derived trusted-closure projection'],
     [(p)=>{p.narrative_redaction='custom';},'unsupported narrative_redaction mode'],
   ]) {
     resetShift({rejectMarker:inertMarker}); const bad=JSON.parse(JSON.stringify(shiftProof.projection)); mutator(bad); writeProj(bad);
@@ -1360,9 +1362,10 @@ console.log('PASS: wrong destinations, unbound/stale/malformed plans, and canoni
     assert.equal(read(data).posts,0);
   }
   for(const [mutator,needle] of [
-    [(p)=>{p.passes[0].payload.findings[0].evidence='custom sanitized text';},'deterministic narrative-redacted passes'],
-    [(p)=>{p.adjudication.adjudications[0].reason='custom reason';},'deterministic narrative-redacted round adjudication'],
-    [(p)=>{p.recovery.verifier_closure_sha256='sha256:'+'0'.repeat(64);},'does not match freshly re-derived trusted-closure recovery'],
+    [(p)=>{p.passes[0].payload.findings[0].evidence='custom sanitized text';},'recovery projection does not match freshly re-derived trusted-closure projection'],
+    [(p)=>{p.adjudication.adjudications[0].reason='custom reason';},'recovery projection does not match freshly re-derived trusted-closure projection'],
+    [(p)=>{p.recovery.verifier_closure_sha256='sha256:'+'0'.repeat(64);},'recovery projection does not match freshly re-derived trusted-closure projection'],
+    [(p)=>{p.extra_top_level='leaked';},'recovery projection does not match freshly re-derived trusted-closure projection'],
   ]) {
     resetShift({rejectMarker:inertMarker}); const bad=JSON.parse(JSON.stringify(redShiftProof.projection)); mutator(bad); writeProj(bad);
     invoke(2,needle,shiftPoster,pubArgs());

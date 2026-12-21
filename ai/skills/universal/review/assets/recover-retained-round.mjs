@@ -46,18 +46,26 @@ for (const k of Object.keys(process.env)) {
 }
 
 // Structural working-tree refusal at module load time (Invariant 1):
-// never import or execute this module from inside any Git working tree or repo.
+// never import or execute this module from inside any Git working tree or repo;
+// proceed only when Git explicitly reports there is no repository.
 const SELF_FILE = realpathSync(fileURLToPath(import.meta.url))
 const SELF_CLOSURE_DIR = realpathSync(join(dirname(SELF_FILE), '../..'))
 {
   const probe = spawnSync('git', ['--no-replace-objects', '-C', SELF_CLOSURE_DIR, 'rev-parse', '--git-dir'], {
     cwd: SELF_CLOSURE_DIR,
-    env: process.env,
+    env: { ...process.env, LC_ALL: 'C', LANG: 'C', LANGUAGE: 'C' },
     encoding: 'utf8',
     maxBuffer: MAX_GIT_BUFFER,
   })
-  if (probe.error || probe.status === 0) {
+  if (!probe.error && probe.status === 0) {
     fail('recover-retained-round must run only from an extracted temporary closure, never from a Git working tree or repository')
+  }
+  const isNotRepo = !probe.error
+    && probe.status === 128
+    && (probe.stdout || '').trim() === ''
+    && /^fatal: not a git repository\b/.test((probe.stderr || '').trim())
+  if (!isNotRepo) {
+    fail('recover-retained-round could not establish that the worker is outside a Git working tree or repository')
   }
 }
 
@@ -274,7 +282,8 @@ function buildUnverifiedReason({ finding, te, droppedRounds, priorById }) {
 
 // Invariant 7: take the retained heads chain's explicit root when it is an
 // ancestor of `head`, or a missing-entry terminal only when no merge commit
-// lies between; otherwise refuse naming stage and round. Never guess default.
+// lies between and the map has exactly one explicit root of which that
+// terminal is an ancestor; otherwise refuse naming stage and round. Never guess default.
 function resolveHistoricalHeadsChain(laneRoot, retainedHeads, head, stage, round) {
   if (!retainedHeads || typeof retainedHeads !== 'object' || Array.isArray(retainedHeads) || !Object.hasOwn(retainedHeads, head)) {
     fail(`heads.json is missing target head ${head}`)
@@ -299,7 +308,12 @@ function resolveHistoricalHeadsChain(laneRoot, retainedHeads, head, stage, round
       if (roots.length === 1 && gitRaw(laneRoot, ['merge-base', '--is-ancestor', roots[0], head], { allow: [0, 1] }).status === 0) {
         assertCommit(laneRoot, roots[0], 'heads.json root')
         historicalMergeBase = roots[0]
-      } else if (!sawMerge) {
+      } else if (
+        !sawMerge
+        && roots.length === 1
+        && gitRaw(laneRoot, ['merge-base', '--is-ancestor', cur, roots[0]], { allow: [0, 1] }).status === 0
+      ) {
+        assertCommit(laneRoot, roots[0], 'heads.json root')
         historicalMergeBase = cur
       } else {
         fail(`cannot establish historical base for ${stage} round ${round} from retained heads.json chain`)
@@ -357,7 +371,11 @@ async function runRecoveryWithClosure({
   const runPath = canonicalFile(runPathArg, 'runPath')
   const runDir = dirname(runPath)
 
-  validateFile('run', runPath, 'run record')
+  try {
+    validateFile('run', runPath, 'run record')
+  } catch {
+    fail(`retained run record does not validate for ${stage} round ${round}`)
+  }
   const run = readJson(runPath, 'run.json')
   if (typeof run.run_id !== 'string' || !SAFE_ID.test(run.run_id) || !run.stage_transitions?.some((t) => t.stage === stage)) {
     fail(`run.json does not record stage ${stage}`)

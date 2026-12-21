@@ -615,7 +615,10 @@ checkout.**
      blobs under `review/assets` and `dev-flow-support/assets` from that exact
      commit into a private temporary directory, computes the closure SHA-256
      digest, and spawns `assets/recover-retained-round.mjs` strictly from that
-     extracted directory. No recovery logic runs from a working tree, and
+     extracted directory. For a lane in another repository, pass
+     `--conductor-root` (or `--tool-repo`) explicitly, because the default
+     would otherwise resolve the verifier from the lane repository's `origin`.
+     No recovery logic runs from a working tree, and
      `assets/recover-retained-round.mjs` structurally refuses to load or run
      inside any Git working tree or repository.
    - **Operator override.** `--verifier-ref` accepts an exact 40-char commit SHA

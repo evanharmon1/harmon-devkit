@@ -313,7 +313,7 @@ function resolveDefaultBranchCommit(toolRoot) {
   if (!refMatch || !oidMatch) fail('origin has no resolvable default branch')
   const defaultBranchRef = refMatch[1]
   const defaultCommit = oidMatch[1]
-  gitRaw(toolRoot, ['fetch', '--no-tags', '--no-write-fetch-head', '--refmap=', 'origin', defaultBranchRef], { timeout: GIT_NETWORK_TIMEOUT_MS })
+  gitRaw(toolRoot, ['fetch', '--no-tags', '--no-write-fetch-head', '--no-recurse-submodules', '--refmap=', 'origin', defaultBranchRef], { timeout: GIT_NETWORK_TIMEOUT_MS })
   assertCommit(toolRoot, defaultCommit, `default branch ${defaultBranchRef}`)
   return { defaultBranchRef, defaultCommit }
 }
@@ -569,25 +569,8 @@ export async function validatePublicationProvenance({
     redactNarrative,
   })
 
-  if (canonicalJson(projection.recovery) !== canonicalJson(recomputed.projection.recovery)) {
-    fail('projection recovery record does not match freshly re-derived trusted-closure recovery')
-  }
-  if (canonicalJson(projection.findingAttributions) !== canonicalJson(recomputed.projection.findingAttributions)) {
-    fail('projection findingAttributions does not match freshly re-derived proven attributions')
-  }
-  if (canonicalJson(projection.passes) !== canonicalJson(recomputed.projection.passes)) {
-    fail(redactNarrative
-      ? 'projection passes do not match freshly recomputed deterministic narrative-redacted passes'
-      : 'projection passes do not match freshly recomputed verification-bound passes')
-  }
-  const expectedAdjudication = recomputed.projection.adjudication
-  if (
-    canonicalJson(projection.adjudication) !== canonicalJson(expectedAdjudication)
-    && canonicalJson(projection.adjudication) !== canonicalJson(expectedAdjudication.adjudications)
-  ) {
-    fail(redactNarrative
-      ? 'projection adjudication does not match deterministic narrative-redacted round adjudication'
-      : 'projection adjudication does not match the retained round adjudication')
+  if (canonicalJson(projection) !== canonicalJson(recomputed.projection)) {
+    fail('recovery projection does not match freshly re-derived trusted-closure projection')
   }
 }
 

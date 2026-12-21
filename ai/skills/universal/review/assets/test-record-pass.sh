@@ -914,8 +914,25 @@ console.log('PASS: detached exact-head trusted finder execution, default and pin
   assert.notEqual(importWtWorker.status, 0);
   assert.match(importWtWorker.stderr, /never from a Git working tree or repository/);
 
-  // Invariant 10: worker rejects --default-commit even when extracted outside any Git repository.
+  // Invariant 1 (fail-closed guard): non-"not a git repository" probe failures (e.g. dubious ownership / bad config) refuse.
   const workerOutsideRepo = join(copied, 'review/assets/recover-retained-round.mjs');
+  const badGitConfig = join(tmp, 'bad-global-gitconfig');
+  writeFileSync(badGitConfig, '[broken\n');
+  const badCfgWorker = spawnSync(process.execPath, [
+    '--input-type=module', '-e', `await import(${JSON.stringify(workerOutsideRepo)});`,
+  ], { cwd: copied, env: { ...env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: badGitConfig }, encoding: 'utf8' });
+  assert.notEqual(badCfgWorker.status, 0);
+  assert.match(badCfgWorker.stderr, /could not establish that the worker is outside a Git working tree or repository/);
+  const dubiousGitBin = join(tmp, 'dubious-git-bin');
+  mkdirSync(dubiousGitBin);
+  writeFileSync(join(dubiousGitBin, 'git'), '#!/usr/bin/env bash\necho "fatal: detected dubious ownership in repository at \'/worktree\'" >&2\nexit 128\n', { mode: 0o755 });
+  const dubiousWorker = spawnSync(process.execPath, [
+    '--input-type=module', '-e', `await import(${JSON.stringify(sourceWorker)});`,
+  ], { cwd: source, env: { ...env, PATH: `${dubiousGitBin}:${env.PATH}` }, encoding: 'utf8' });
+  assert.notEqual(dubiousWorker.status, 0);
+  assert.match(dubiousWorker.stderr, /could not establish that the worker is outside a Git working tree or repository/);
+
+  // Invariant 10: worker rejects --default-commit even when extracted outside any Git repository.
   const workerDefaultCommitArg = spawnSync(process.execPath, [
     workerOutsideRepo, '--tool-repo', toolRepo, '--verifier-commit', toolV2Commit,
     '--verifier-closure-sha256', proofDoc.verifier_closure_sha256, '--default-commit', toolV2Commit,
@@ -924,12 +941,25 @@ console.log('PASS: detached exact-head trusted finder execution, default and pin
   assert.equal(workerDefaultCommitArg.status, 2);
   assert.match(workerDefaultCommitArg.stderr, /usage:/);
 
-  // Invariant 11: failing child verifier output (stdout and stderr) is NEVER echoed in error messages.
+  // Invariant 11: failing child verifier and run-record validator output is NEVER echoed in error messages.
   const failVerRes = runProver(ok, null, ok.h3, ['--verifier-ref', 'v0.85.0-fail']);
   assert.equal(failVerRes.status, 2);
   assert.match(failVerRes.stderr, /trusted verifier failed for review round 3 \(exit 2\)/);
   assert.doesNotMatch(failVerRes.stderr, /UNIQUE_VERIFIER_STDERR_LEAK_TOKEN|UNIQUE_VERIFIER_STDOUT_LEAK_TOKEN/);
   assert.doesNotMatch(failVerRes.stdout, /UNIQUE_VERIFIER_STDERR_LEAK_TOKEN|UNIQUE_VERIFIER_STDOUT_LEAK_TOKEN/);
+  {
+    const runFilePath = join(ok.sDir, 'run.json');
+    const origRunBytes = readFileSync(runFilePath);
+    const badRunDoc = read(runFilePath);
+    badRunDoc.UNIQUE_RUN_VALIDATOR_LEAK_TOKEN = 'secret-run-field';
+    put(runFilePath, badRunDoc);
+    const failRunValRes = runProver(ok);
+    writeFileSync(runFilePath, origRunBytes);
+    assert.equal(failRunValRes.status, 2);
+    assert.match(failRunValRes.stderr, /retained run record does not validate for review round 3/);
+    assert.doesNotMatch(failRunValRes.stderr, /UNIQUE_RUN_VALIDATOR_LEAK_TOKEN|secret-run-field|additionalProperties/);
+    assert.doesNotMatch(failRunValRes.stdout, /UNIQUE_RUN_VALIDATOR_LEAK_TOKEN|secret-run-field|additionalProperties/);
+  }
 
   // Invariant 12: review/SKILL.md requires running recovery and publication from a default-branch checkout
   // and keeps PR #2552's abandonment step intact.
@@ -1010,6 +1040,14 @@ set -euo pipefail
 [ "\${GIT_TERMINAL_PROMPT:-}" = "0" ] || { echo "missing GIT_TERMINAL_PROMPT=0" >&2; exit 91; }
 [ "\${GIT_NO_REPLACE_OBJECTS:-}" = "1" ] || { echo "missing GIT_NO_REPLACE_OBJECTS=1" >&2; exit 92; }
 [ -z "\${RESULT_SCHEMAS_DIR:-}" ] || { echo "leaked RESULT_SCHEMAS_DIR" >&2; exit 93; }
+case " $* " in
+  *" fetch "*)
+    case " $* " in
+      *" --no-recurse-submodules "*) ;;
+      *) echo "missing --no-recurse-submodules on recovery fetch" >&2; exit 94 ;;
+    esac
+    ;;
+esac
 exec '${realGit}' "$@"
 `);
     chmodSync(join(envCheckBin, 'git'), 0o755);
@@ -1254,7 +1292,19 @@ exec '${realGit}' "$@"
       assert.equal(truncRes.status, 2);
       assert.match(truncRes.stderr, /cannot establish historical base for review round 3/);
     }
-    console.log('PASS (edge case 1 / Invariant 7): catch-up before and after round, merged lane, and truncated-merge refusal naming round');
+    // Linear history whose heads.json has lost its root and lower entries refuses naming the round (tightened Invariant 7).
+    {
+      const savedOkHeads = readFileSync(join(ok.sDir, 'heads.json'));
+      const noRootHeads = read(join(ok.sDir, 'heads.json'));
+      delete noRootHeads[ok.sBase];
+      delete noRootHeads[ok.h1];
+      put(join(ok.sDir, 'heads.json'), noRootHeads);
+      const noRootRes = runProver(ok);
+      writeFileSync(join(ok.sDir, 'heads.json'), savedOkHeads);
+      assert.equal(noRootRes.status, 2);
+      assert.match(noRootRes.stderr, /cannot establish historical base for review round 3/);
+    }
+    console.log('PASS (edge case 1 / Invariant 7): catch-up before and after round, merged lane, truncated-merge refusal, and rootless-linear refusal naming round');
   }
 
   // 3d. Edge Case 3: Later round that is incomplete (pending slot) or capped (slot_failures).
