@@ -663,10 +663,7 @@ manual attestation:
    `run-record.mjs close --slate <slate> --session <session> --run-id <run-id> --outcome abandoned --exit <reason> --ruling <file>`
    (from `dev-flow-support/assets/`), supplying the owner token as the
    owner-token caller contract in `dev-flow-support/SKILL.md` describes.
-   Before closing, re-run `assets/post-evidence.sh` for any round whose
-   publication was started, so a comment that already landed is registered; a
-   ruling stands in only for rounds that were never published. `close` hashes
-   and snapshots the ruling file under
+   `close` hashes and snapshots the ruling file under
    `dev-flow-v2/runs/<run-id>/rulings/<sha256>` (under the Git common
    directory) and records a writer-recorded abandonment intervention accepted
    by `validate-result-schemas.mjs` in place of missing per-round issue
