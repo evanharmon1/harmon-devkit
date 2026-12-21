@@ -422,6 +422,13 @@ export function nextConfidenceRound(run, stage, adjudicatedRounds, slots) {
   return { next: round, ...(received.has(round) && !adjudicated.has(round) ? { pending: round } : {}) }
 }
 
+// carriedPriorityLabel — the one rendering of a carried finding's priority:
+// its adjudicated priority, or its finder's reported priority marked as never
+// adjudicated. Every summary and the deferred findings print this.
+export function carriedPriorityLabel(entry) {
+  return entry.adjudicated_priority ?? `${entry.reported_priority}, unadjudicated partial round`
+}
+
 // Every finding carried by a directive, in directive order, first carry wins.
 export function carriedFindings(run) {
   const seen = new Map()

@@ -155,7 +155,7 @@ import { isRunStage, isAllowedStageEdge } from './dev-flow-exit.mjs'
 import { pathMatches } from './lib/fence-match.mjs'
 import { planGraph, issueKey, itemRepository, repository } from './run-record.mjs'
 import { validateCapAuthorizations } from './lib/cap-authorizations.mjs'
-import { DIRECTIVE_CONTENT_FIELDS, carriedFindings, epochErrors, replayDirectives } from './lib/directives.mjs'
+import { DIRECTIVE_CONTENT_FIELDS, carriedFindings, directiveLabel, epochErrors, replayDirectives } from './lib/directives.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
 import process from 'node:process'
@@ -3786,9 +3786,15 @@ function checkCapAuthorizationKeys(document, errors) {
 // only terminal outcome. lib/directives.mjs is the shared replay, so the
 // writer refuses exactly what this check rejects.
 function checkDirectives(document, errors) {
-  const { errors: replayErrors } = replayDirectives(document)
+  const { errors: replayErrors, state } = replayDirectives(document)
   for (const error of replayErrors) errors.push(`$run.${error}`)
   if (replayErrors.length > 0) return
+  // A destination binds until reached: ready-for-review — and so promote and
+  // its --check rehearsal, which validate this candidate — never leaves one
+  // unvisited.
+  if (document.outcome === 'ready-for-review' && state.pending) {
+    errors.push(`$run.outcome: promotion leaves ${directiveLabel(state.pending)} destination ${state.pending.to_stage} unvisited`)
+  }
   // Epochs are recorded on every challenge/review entry the #1008 writer
   // appends, with or without a directive, so they are checked on every record.
   for (const error of epochErrors(document)) errors.push(`$run.${error}`)
@@ -4209,7 +4215,9 @@ function checkAdjudicationEvidenceMarkers(document, adjudications, errors) {
 // — a run still short of ready-for-review may legitimately have
 // unsettled deferrals in flight.
 function checkDeferredFindingsSettledBeforePromotion(document, adjudications, errors) {
-  if (adjudications.length === 0 || document.outcome !== 'ready-for-review') return
+  // Carried findings are checked below even with no adjudication documents
+  // (--no-adjudications): a partial-round carry is never adjudicated at all.
+  if (document.outcome !== 'ready-for-review') return
   const settledIds = new Set(
     (document.settlements ?? [])
       .map((entry) => entry.finding_id)

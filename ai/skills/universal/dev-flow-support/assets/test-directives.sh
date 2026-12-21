@@ -134,10 +134,10 @@ write_plan() {
     ' >"$state/slates/$slate/plan.json"
 }
 
-(cd "$repo" && node "$writer" lock acquire --slate s1 --session alice --issues 21,22,23,24,25,26,27,28) >"$tmp/token"
+(cd "$repo" && node "$writer" lock acquire --slate s1 --session alice --issues 21,22,23,24,25,26,27,28,29) >"$tmp/token"
 token="$(cat "$tmp/token")"
 [[ "$token" =~ ^[0-9a-f]{64}$ ]] || fail "lock acquire printed no token"
-write_plan s1 21:run-d 22:run-e 23:run-f 24:run-g 25:run-h 26:run-i 27:run-j 28:run-k
+write_plan s1 21:run-d 22:run-e 23:run-f 24:run-g 25:run-h 26:run-i 27:run-j 28:run-k 29:run-l
 new_run run-d
 new_run run-e
 new_run run-f
@@ -146,6 +146,7 @@ new_run run-h
 new_run run-i
 new_run run-j
 new_run run-k
+new_run run-l
 
 # The fixture issue has no GitHub identity, so the best-effort stage-label
 # projection reports a skip on stderr after each committed write; drop only that.
@@ -844,5 +845,105 @@ end_j=(directive --run-id run-j --kind move-to-stage --to-stage implement --end 
 expect_refused "renewal over new pending evidence" "review round 2 is receipted but not adjudicated" rr "${end_j[@]}"
 cmp -s "$j_run" "$tmp/j-reopened.json" || fail "a replay or a refused renewal changed run.json"
 pass "an exact replay is recognized from the recorded instruction after a reopen with new evidence; a renewal is judged against the current record"
+
+# -- promotion never leaves a destination unvisited ---------------------------
+# run-l reaches integration; the operator redirects it back to review. Until
+# review is reached, promotion — and promote --check, the rehearsal promote.sh
+# runs before notifying anyone — is refused; once the run has gone through
+# review and back to integration, it promotes normally.
+l_run="$state/runs/run-l/run.json"
+for step in "claim:kicked:00:01" "implement:claimed:00:02" "verify:implemented:00:03" "challenge:verified:00:04"; do
+    IFS=: read -r stage exit mm ss <<<"$step"
+    rr transition --run-id run-l --stage "$stage" --exit "$exit" --at "2026-01-01T00:${mm}:${ss}Z" >/dev/null
+done
+advance run-l challenge --stage review --exit converged --at 2026-01-01T00:00:05Z >/dev/null
+advance run-l review --stage security --exit converged --at 2026-01-01T00:00:06Z >/dev/null
+rr transition --run-id run-l --stage integration --exit secure --at 2026-01-01T00:00:07Z >/dev/null
+rr bind-pr --run-id run-l --number 29 --url https://example.test/org/repo/pull/29 --at 2026-01-01T00:00:07Z >/dev/null
+head_l="$(head_of run-l)"
+printf '{"status":"pass","condition":"ready","head":"%s","fingerprint":"fp"}\n' "$head_l" >"$tmp/l-gate.json"
+promote_l=(promote --run-id run-l --head "$head_l" --fingerprint fp --gate "$tmp/l-gate.json")
+rr directive --run-id run-l --kind move-to-stage --to-stage review --actor maintainer --source 'operator session dec21' \
+    --instruction 'Review once more before this is handed off.' --head "$head_l" --at 2026-01-01T00:00:08Z >/dev/null
+cp "$l_run" "$tmp/l-pending.json"
+for mode in --check ''; do
+    expect_refused "promotion over a pending destination ${mode:-(write)}" "promotion leaves directive #0 (move-to-stage by maintainer) destination review unvisited" \
+        rr "${promote_l[@]}" ${mode:+"$mode"} --at 2026-01-01T00:00:09Z
+done
+cmp -s "$l_run" "$tmp/l-pending.json" || fail "a refused promotion changed run.json"
+[ "$(dstate run-l | jq -r '.pending_destination.stage')" = review ] || fail "a resumed reader does not see the pending destination"
+# The terminal shape the writer refused, written by hand, is invalid too.
+WRITER="$writer" node --input-type=module - "$tmp/l-pending.json" "$tmp/l-forged.json" "$head_l" <<'NODE'
+import { readFileSync, writeFileSync } from 'node:fs'
+const { chainDigest } = await import(process.env.WRITER)
+const [source, target, head] = process.argv.slice(2)
+const run = JSON.parse(readFileSync(source, 'utf8'))
+run.stage_transitions.at(-1).exit = `ready-for-review: promoted at ${head}`
+run.outcome_transitions = [{ seq: 0, outcome: 'ready-for-review', at: '2026-01-01T00:00:09Z', prev_digest: 'genesis',
+  digest: chainDigest({ outcome: 'ready-for-review', at: '2026-01-01T00:00:09Z' }, 'genesis') }]
+run.outcome = 'ready-for-review'
+run.promotion = { head, promoted_at: '2026-01-01T00:00:09Z', gate_fingerprint: 'fp' }
+writeFileSync(target, JSON.stringify(run))
+NODE
+forged="$(node "$validator" run "$tmp/l-forged.json" 2>&1)" && fail "the validator accepted a promotion over a pending destination"
+grep -qF "promotion leaves directive #0 (move-to-stage by maintainer) destination review unvisited" <<<"$forged" ||
+    fail "wrong rejection for a promoted record with a pending destination: $forged"
+# Leaving integration is a remediation return, which reads the live branch;
+# make the fixture branch current in this test's own temporary repository.
+git -C "$repo" checkout -q fixture-run-l
+rr transition --run-id run-l --stage implement --exit "redirected by directive #0" --at 2026-01-01T00:00:10Z >/dev/null
+rr transition --run-id run-l --stage verify --exit green --at 2026-01-01T00:00:11Z >/dev/null
+rr transition --run-id run-l --stage review --exit green --at 2026-01-01T00:00:12Z >/dev/null
+advance run-l review --stage security --exit converged --at 2026-01-01T00:00:13Z >/dev/null
+rr transition --run-id run-l --stage integration --exit secure --at 2026-01-01T00:00:14Z >/dev/null
+rr "${promote_l[@]}" --check --at 2026-01-01T00:00:15Z >/dev/null || fail "the promotion rehearsal was refused after the destination was reached"
+rr "${promote_l[@]}" --at 2026-01-01T00:00:15Z >/dev/null || fail "the promotion was refused after the destination was reached"
+[ "$(jq -r .outcome "$l_run")" = ready-for-review ] || fail "the run did not promote"
+pass "promotion (and its --check rehearsal) is refused while a directive's destination is unvisited, a hand-written one is invalid, and it promotes once the destination is reached"
+
+# -- carried partial findings need settling even with no adjudications ------
+# run-g carries an unadjudicated partial-round P1 and has no adjudication at
+# all. It enters integration and binds its PR through the writer; promotion
+# is then refused until the carry is settled, with --no-adjudications.
+rr transition --run-id run-g --stage integration --exit secure --at 2026-01-01T00:00:08Z >/dev/null
+rr bind-pr --run-id run-g --number 24 --url https://example.test/org/repo/pull/24 --at 2026-01-01T00:00:08Z >/dev/null
+printf '{"status":"pass","condition":"ready","head":"%s","fingerprint":"fp"}\n' "$(head_of run-g)" >"$tmp/g-gate.json"
+expect_refused "promotion over an unsettled partial carry" "finding review-r1-codex-cli-1 carried by directives[0] (stop-stage) has no settlement" \
+    rr promote --check --run-id run-g --head "$(head_of run-g)" --fingerprint fp --gate "$tmp/g-gate.json" --at 2026-01-01T00:00:09Z
+# The same promoted shape, settled, validates cleanly; unsettled, it does not.
+WRITER="$writer" node --input-type=module - "$g_run" "$tmp/g-promoted.json" "$(head_of run-g)" <<'NODE'
+import { readFileSync, writeFileSync } from 'node:fs'
+const { chainDigest } = await import(process.env.WRITER)
+const [source, target, head] = process.argv.slice(2)
+const run = JSON.parse(readFileSync(source, 'utf8'))
+const at = '2026-01-01T00:00:10Z'
+run.stage_transitions.at(-1).exit = `ready-for-review: promoted at ${head}`
+run.outcome_transitions = [{ seq: 0, outcome: 'ready-for-review', at, prev_digest: 'genesis', digest: chainDigest({ outcome: 'ready-for-review', at }, 'genesis') }]
+run.outcome = 'ready-for-review'
+run.promotion = { head, promoted_at: at, gate_fingerprint: 'fp' }
+writeFileSync(target, JSON.stringify(run))
+NODE
+unsettled="$(node "$validator" run "$tmp/g-promoted.json" --receipts "$tmp/g-promoted.json" --no-adjudications 2>&1)" &&
+    fail "a promoted record with an unsettled carry was accepted"
+grep -qF "finding review-r1-codex-cli-1 carried by directives[0] (stop-stage) has no settlement" <<<"$unsettled" ||
+    fail "the unsettled partial carry was not reported with --no-adjudications: $unsettled"
+jq '.settlements = [{finding_id: "review-r1-codex-cli-1", disposition: "file", settled_at: "2026-01-01T00:00:09Z", reference: {type: "issue_number", value: "901"}}]' \
+    "$tmp/g-promoted.json" >"$tmp/g-promoted-settled.json"
+settled="$(node "$validator" run "$tmp/g-promoted-settled.json" --receipts "$tmp/g-promoted-settled.json" --no-adjudications 2>&1)" ||
+    fail "the settled promoted record does not validate: $settled"
+pass "with --no-adjudications promotion is refused until every carried partial-round finding is settled, and the settled record validates"
+
+# -- the reported priority is rendered, never "undefined" ---------------------
+# A fresh record from run-g (the earlier tamper case left grecord rescaled).
+cp "$g_run" "$grecord/run.json"
+section="$(node "$renderer" directives --record "$grecord" 2>&1)" || fail "directives failed on a partial carry: $section"
+ledger="$(node "$renderer" stage-ledger --record "$grecord" 2>&1)" || fail "stage-ledger failed on a partial carry: $ledger"
+! grep -qF "undefined" <<<"$section$ledger" || fail "a carried priority rendered as undefined: $section"
+grep -qF -- 'carries `review-r1-codex-cli-1` (P1, unadjudicated partial round)' <<<"$section" ||
+    fail "the directive line does not show the reported priority as unadjudicated: $section"
+grep -qF -- 'carries `review-r1-codex-cli-1` (P1, unadjudicated partial round)' <<<"$ledger" || fail "the ledger's directive row differs: $ledger"
+deferred="$(node "$renderer" deferred-findings --record "$grecord" 2>&1)" || fail "deferred-findings failed: $deferred"
+grep -qF -- '(P1, unadjudicated partial round) — carried: directive #0' <<<"$deferred" || fail "the deferred finding's priority text differs: $deferred"
+pass "a reported carry renders its priority as unadjudicated in the directive line, the ledger and the deferred findings alike"
 
 echo "test-directives: all checks passed"

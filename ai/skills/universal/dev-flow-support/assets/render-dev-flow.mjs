@@ -140,7 +140,7 @@ import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { createSchemaValidator } from './lib/json-schema-subset.mjs'
 import { authorizedCeiling, isAuthorizedOverCap, integrationCycleAccounting, validateCapAuthorizations, contiguousRounds } from './lib/cap-authorizations.mjs'
-import { carriedFindings, directiveLabel, replayDirectives } from './lib/directives.mjs'
+import { carriedFindings, carriedPriorityLabel, directiveLabel, replayDirectives } from './lib/directives.mjs'
 
 // The package's OWN schema copy, resolved from this file's location — never a
 // repository-root `ai/schemas`. A vendored consumer has no `ai/` tree, and the
@@ -1452,7 +1452,7 @@ function deferredRows(record, carried = carriedIndex(record)) {
 }
 
 function priorityText(row) {
-  return row.partial ? ` (${row.carry.reported_priority}, unadjudicated partial round)` : ''
+  return row.partial ? ` (${carriedPriorityLabel(row.carry)})` : ''
 }
 
 function carrySuffix(entry) {
@@ -1655,7 +1655,7 @@ function directiveLine(directive) {
   if (directive.ended_stages.length > 0) parts.push(`ends ${directive.ended_stages.join(', ')}`)
   if (directive.cap) parts.push(`authorizes ${directive.cap.stage} round ${directive.cap.round}`)
   if (directive.carried_findings.length > 0) {
-    parts.push(`carries ${directive.carried_findings.map((entry) => `\`${entry.finding_id}\` (${entry.adjudicated_priority})`).join(', ')}`)
+    parts.push(`carries ${directive.carried_findings.map((entry) => `\`${entry.finding_id}\` (${carriedPriorityLabel(entry)})`).join(', ')}`)
   }
   parts.push(`by ${escapeCell(directive.actor)} via ${escapeCell(directive.source)} at \`${shortSha(directive.head)}\`, ${directive.at}`)
   return `${parts.join('; ')} — “${escapeCell(directive.instruction)}”`
