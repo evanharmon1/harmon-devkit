@@ -32,7 +32,7 @@
 //   run-record.mjs promote [--check] --slate ID --session ID --run-id ID --head SHA --fingerprint TEXT --gate FILE [--exit TEXT] [--at TS]
 //   run-record.mjs takeover --slate ID --session ID --owner-token TOKEN --run-id ID --actor TEXT --reason TEXT --number N --url URL [--at TS]
 //   run-record.mjs takeover-promote [--check] --slate ID --session ID --owner-token TOKEN --run-id ID --number N --url URL --head SHA --fingerprint TEXT --gate FILE [--at TS]
-//   run-record.mjs close        --slate ID --session ID --run-id ID [--outcome capped|escalated|abandoned --exit TEXT] [--at TS]
+//   run-record.mjs close        --slate ID --session ID --run-id ID [--outcome capped|escalated|abandoned --exit TEXT [--ruling FILE]] [--at TS]
 //   run-record.mjs prune        [--dry-run] [--repo-root DIR]
 //   run-record.mjs solo-init    --session ID --run-id run-<issue>-<name> --issue N --title TEXT --url URL
 //                               --branch NAME --base SHA --policy FILE --actor-id N --strategy-source TEXT
@@ -1017,6 +1017,40 @@ function rulingSuffix(common, runId, file) {
   return ` [ruling ${relative(common, snapshot)} sha256=${digest}]`
 }
 
+const ABANDONED_RULING_PREFIX = 'abandoned-without-round-evidence '
+
+// Prepare a maintainer ruling snapshot for `close --outcome abandoned --ruling`
+// without publishing it yet. A refused close must leave no retained ruling.
+function prepareAbandonedRuling(common, runId, file) {
+  let absolute
+  try {
+    absolute = realpathSync(resolve(file))
+  } catch {
+    throw new Refusal(`ruling file not found: ${file}`)
+  }
+  if (!lstatSync(absolute).isFile()) {
+    throw new Refusal(`ruling path is not a regular file: ${file}`)
+  }
+  const content = readFileSync(absolute)
+  if (content.toString('utf8').trim().length === 0) {
+    throw new Refusal('ruling file must not be empty')
+  }
+  try {
+    if (JSON.parse(content)?.kind === 'pre-cycle-remediation-admission') {
+      throw new Refusal('pre-cycle remediation admissions are recorded only by the authenticated transition writer')
+    }
+  } catch (error) {
+    if (error instanceof Refusal) throw error
+  }
+  const digest = createHash('sha256').update(content).digest('hex')
+  const snapshot = join(common, 'dev-flow-v2', 'runs', runId, 'rulings', digest)
+  return {
+    digest,
+    note: `${ABANDONED_RULING_PREFIX}v1 sha256=${digest} [ruling ${relative(common, snapshot)} sha256=${digest}]`,
+    publish() { publishExclusive(snapshot, content, 'ruling') },
+  }
+}
+
 // Build an admission before its mutable projection is validated, but do not
 // publish it yet. A refused transition must leave no retained ruling.
 function preCycleAdmission(common, runId, admission) {
@@ -1500,6 +1534,9 @@ const MUTATORS = {
     if (args.note.trimStart().startsWith(AUTHORITY_NOTE_PREFIX)) {
       throw new Refusal('integration review authority is recorded only by integration-review-capture or settle-retained-review')
     }
+    if (args.note.trimStart().startsWith(ABANDONED_RULING_PREFIX)) {
+      throw new Refusal('abandonment evidence ruling is recorded only by close --outcome abandoned --ruling')
+    }
     guardTimestamp(record, args.at)
     const note = args.ruling === undefined ? args.note : `${args.note}${rulingSuffix(context.common, record.run_id, args.ruling)}`
     record.interventions.push({ kind: args.kind, at: args.at, note, ...prompt })
@@ -1563,15 +1600,27 @@ const MUTATORS = {
     record.promotion = { head: args.head, promoted_at: args.at, gate_fingerprint: args.fingerprint }
     return 'promotion'
   },
-  close(record, args) {
+  close(record, args, context) {
     if (record.outcome !== null) {
       if (args.outcome !== undefined && args.outcome !== record.outcome) {
         throw new Refusal(`run already ended with outcome ${record.outcome}; refusing ${args.outcome}`)
+      }
+      if (args.ruling !== undefined) {
+        if (record.outcome !== 'abandoned') {
+          throw new Refusal(`run already ended with outcome ${record.outcome}; --ruling is accepted only for abandoned`)
+        }
+        const ruling = prepareAbandonedRuling(context.common, record.run_id, args.ruling)
+        if (!(record.interventions ?? []).some((entry) => entry.kind === 'other' && entry.note === ruling.note)) {
+          throw new Refusal('run already closed as abandoned without this ruling; history is never rewritten')
+        }
       }
       return null
     }
     if (!['capped', 'escalated', 'abandoned'].includes(args.outcome)) {
       throw new UsageError('--outcome must be capped, escalated or abandoned for an open run (ready-for-review is `promote`)')
+    }
+    if (args.ruling !== undefined && args.outcome !== 'abandoned') {
+      throw new UsageError('--ruling is accepted only with --outcome abandoned')
     }
     guardTimestamp(record, args.at)
     const enteredAt = record.stage_transitions.at(-1).entered_at
@@ -1579,9 +1628,15 @@ const MUTATORS = {
       throw new Refusal(`${args.at} is before the active stage ${record.stage_transitions.at(-1).stage} began (${enteredAt}); a run cannot end before its last stage started`)
     }
     closeLastExit(record, args.exit, { required: true })
+    let afterValidate = null
+    if (args.ruling !== undefined) {
+      const ruling = prepareAbandonedRuling(context.common, record.run_id, args.ruling)
+      record.interventions.push({ kind: 'other', at: args.at, note: ruling.note })
+      afterValidate = ruling.publish
+    }
     record.outcome_transitions = appendChain(record.outcome_transitions, OUTCOME_FIELDS, { outcome: args.outcome, at: args.at })
     record.outcome = args.outcome
-    return `outcome → ${args.outcome}`
+    return afterValidate ? { summary: `outcome → ${args.outcome}`, afterValidate } : `outcome → ${args.outcome}`
   },
 }
 

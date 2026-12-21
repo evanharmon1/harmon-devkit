@@ -1873,6 +1873,101 @@ run_context_case \
     'the per-round record belongs on the issue, and a pr comment never substitutes for it' \
     --adjudication "$settlement_cross_check_adjudication"
 
+# Criterion 1 (harmon-devkit#2517): an abandoned run may substitute a recorded
+# maintainer ruling for missing per-round issue evidence, while never relaxing
+# non-abandoned outcomes, pr-only mismatches, or promotion/takeover gates.
+TEST_TMP="$test_tmp" VALIDATOR="$validator" \
+    CAPPED_FIXTURE="$fixtures_dir/run.schema/invalid/adjudicated-round-capped-without-issue-evidence-marker.json" \
+    PROMOTED_FIXTURE="$fixtures_dir/run.schema/invalid/adjudicated-round-without-issue-evidence-marker.json" \
+    PR_ONLY_FIXTURE="$fixtures_dir/run.schema/invalid/adjudicated-round-only-pr-evidence-marker.json" \
+    ADJ_FIXTURE="$settlement_cross_check_adjudication" \
+    node --input-type=module <<'NODE'
+import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import { readFileSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+
+const tmp = process.env.TEST_TMP
+const validator = process.env.VALIDATOR
+const adj = process.env.ADJ_FIXTURE
+const canon = (v) => v === null || typeof v !== 'object' ? JSON.stringify(v)
+  : Array.isArray(v) ? `[${v.map(canon).join(',')}]`
+    : `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${canon(v[k])}`).join(',')}}`
+const sha = (s) => createHash('sha256').update(s).digest('hex')
+const reOutcome = (doc, outcome) => {
+  const at = doc.outcome_transitions.at(-1).at
+  const entry = { outcome, at }
+  const digest = sha(canon({ ...entry, prev_digest: 'genesis' }))
+  doc.outcome = outcome
+  doc.outcome_transitions = [{ seq: 0, prev_digest: 'genesis', digest, ...entry }]
+}
+const validateRun = (name, doc) => {
+  const path = `${tmp}/abandoned-ruling-${name}.json`
+  writeFileSync(path, JSON.stringify(doc, null, 2))
+  return spawnSync(process.execPath, [validator, 'run', path, '--adjudication', adj], { encoding: 'utf8' })
+}
+const rulingDigest = 'a'.repeat(64)
+const rulingNote = (runId, digest = rulingDigest) =>
+  `abandoned-without-round-evidence v1 sha256=${digest} [ruling dev-flow-v2/runs/${runId}/rulings/${digest} sha256=${digest}]`
+
+const cappedBase = JSON.parse(readFileSync(process.env.CAPPED_FIXTURE, 'utf8'))
+const abandonedNoRuling = structuredClone(cappedBase)
+reOutcome(abandonedNoRuling, 'abandoned')
+let r = validateRun('no-ruling', abandonedNoRuling)
+assert.equal(r.status, 1, 'abandoned without ruling must still fail')
+assert.match(r.stderr, /required once the run has ended/)
+
+const abandonedWithRuling = structuredClone(abandonedNoRuling)
+abandonedWithRuling.interventions.push({ kind: 'other', at: abandonedWithRuling.outcome_transitions[0].at, note: rulingNote(abandonedWithRuling.run_id) })
+r = validateRun('with-ruling', abandonedWithRuling)
+assert.equal(r.status, 0, `abandoned with recorded ruling should validate: ${r.stdout}${r.stderr}`)
+
+const abandonedWrongRunId = structuredClone(abandonedNoRuling)
+abandonedWrongRunId.interventions.push({ kind: 'other', at: abandonedWrongRunId.outcome_transitions[0].at, note: rulingNote('run-other-999') })
+r = validateRun('wrong-run-id', abandonedWrongRunId)
+assert.equal(r.status, 1)
+assert.match(r.stderr, /required once the run has ended/)
+
+const abandonedMismatchedDigest = structuredClone(abandonedNoRuling)
+abandonedMismatchedDigest.interventions.push({
+  kind: 'other',
+  at: abandonedMismatchedDigest.outcome_transitions[0].at,
+  note: `abandoned-without-round-evidence v1 sha256=${'a'.repeat(64)} [ruling dev-flow-v2/runs/${abandonedMismatchedDigest.run_id}/rulings/${'b'.repeat(64)} sha256=${'a'.repeat(64)}]`,
+})
+r = validateRun('mismatched-digest', abandonedMismatchedDigest)
+assert.equal(r.status, 1)
+assert.match(r.stderr, /required once the run has ended/)
+
+const cappedWithRuling = structuredClone(cappedBase)
+cappedWithRuling.interventions.push({ kind: 'other', at: cappedWithRuling.outcome_transitions[0].at, note: rulingNote(cappedWithRuling.run_id) })
+r = validateRun('capped-with-ruling', cappedWithRuling)
+assert.equal(r.status, 1)
+assert.match(r.stderr, /abandoned-without-round-evidence ruling is permitted only when outcome is "abandoned"/)
+assert.match(r.stderr, /required once the run has ended/)
+
+const promotedWithRuling = JSON.parse(readFileSync(process.env.PROMOTED_FIXTURE, 'utf8'))
+promotedWithRuling.interventions.push({ kind: 'other', at: promotedWithRuling.promotion.promoted_at, note: rulingNote(promotedWithRuling.run_id) })
+r = validateRun('promoted-with-ruling', promotedWithRuling)
+assert.equal(r.status, 1)
+assert.match(r.stderr, /abandoned-without-round-evidence ruling is permitted only when outcome is "abandoned"/)
+
+const abandonedWithPromotion = structuredClone(abandonedWithRuling)
+abandonedWithPromotion.promotion = { head: 'b'.repeat(40), promoted_at: abandonedWithPromotion.outcome_transitions[0].at, gate_fingerprint: 'fp' }
+r = validateRun('abandoned-with-promotion', abandonedWithPromotion)
+assert.equal(r.status, 1)
+assert.match(r.stderr, /present but outcome is "abandoned", not "ready-for-review"/)
+
+const abandonedPrOnly = JSON.parse(readFileSync(process.env.PR_ONLY_FIXTURE, 'utf8'))
+abandonedPrOnly.promotion = null
+reOutcome(abandonedPrOnly, 'abandoned')
+abandonedPrOnly.interventions.push({ kind: 'other', at: abandonedPrOnly.outcome_transitions[0].at, note: rulingNote(abandonedPrOnly.run_id) })
+r = validateRun('abandoned-pr-only', abandonedPrOnly)
+assert.equal(r.status, 1)
+assert.match(r.stderr, /pr comment never substitutes for it/)
+
+console.log('PASS: abandoned-run maintainer ruling substitutes for missing issue evidence only when outcome is abandoned and never satisfies promotion (harmon-devkit#2517)')
+NODE
+
 # --- Argument validation: fail closed, never silently skip a check --------
 
 # A malformed --known-ids / --known-adjudicated file (valid JSON, but not an
