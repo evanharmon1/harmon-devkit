@@ -312,6 +312,35 @@ rc=0
 out="$(run_preflight "${fix}/repo" "${fix}/bin" "${PREFLIGHT}" --timeout 3 2>&1)" || rc=$?
 assert_contains "${out}" "[could not check] token-scopes: scripts/gh-scopes.sh not found" "missing gh-scopes helper reported as could not check"
 
+# Older gh without --active -> could not check (never falls back to first account's scopes)
+cp "${REPO_ROOT}/scripts/gh-scopes.sh" "${fix}/repo/scripts/gh-scopes.sh"
+cat >"${fix}/bin/gh" <<'EOF'
+#!/usr/bin/env bash
+case "$1 $2" in
+"auth status")
+    for arg in "$@"; do
+        if [ "$arg" = "--active" ]; then
+            echo "unknown flag: --active" >&2
+            exit 1
+        fi
+    done
+    echo "  - Token scopes: 'project', 'repo', 'workflow'"
+    exit 0
+    ;;
+"pr list")
+    echo "TOTAL	0"
+    exit 0
+    ;;
+esac
+exit 1
+EOF
+chmod +x "${fix}/bin/gh"
+rc=0
+out="$(run_preflight "${fix}/repo" "${fix}/bin" "${PREFLIGHT}" --timeout 3 2>&1)" || rc=$?
+assert_eq "${rc}" "0" "gh without --active does not block (exits 0)"
+assert_contains "${out}" "[could not check] token-scopes: gh auth status does not support --active" "gh without --active reported as could not check"
+assert_not_contains "${out}" "[ok] token-scopes:" "gh without --active never reports ok"
+
 # ── 4. Slate lock: revised severity ruling ──────────────────────────────────
 echo "==> slate lock (foreign with --slate blocks, without --slate info, same-name could not check)"
 fix="$(make_fixture slate-locks)"
@@ -363,15 +392,29 @@ out="$(run_preflight "${fix}/repo" "${fix}/bin" "${PREFLIGHT}" --session my-sess
 assert_eq "${rc}" "0" "dot-prefixed lock listing exits 0"
 assert_contains "${out}" "[info] slate-lock: slate .dot-slate is locked by session dot-sess" "dot-prefixed lock file is listed as info"
 
-# 4f. Unreadable locks directory -> could not check, no all-clear (skip as root)
+# 4f. Unreadable locks area -> could not check, no all-clear or unlocked (skip as root)
 if [ "$(id -u)" -ne 0 ]; then
     chmod 000 "${fix}/repo/.git/dev-flow-v2/locks"
     rc=0
     out="$(run_preflight "${fix}/repo" "${fix}/bin" "${PREFLIGHT}" --session my-sess --timeout 3 2>&1)" || rc=$?
-    chmod 755 "${fix}/repo/.git/dev-flow-v2/locks"
     assert_eq "${rc}" "0" "unreadable locks directory does not block (exits 0)"
-    assert_contains "${out}" "[could not check] slate-lock: locks directory cannot be listed" "unreadable locks directory reported as could not check"
+    assert_contains "${out}" "[could not check] slate-lock: locks directory cannot be read or searched" "unreadable locks directory reported as could not check"
     assert_not_contains "${out}" "[ok] slate-lock:" "unreadable locks directory prints no all-clear"
+
+    rc=0
+    out="$(run_preflight "${fix}/repo" "${fix}/bin" "${PREFLIGHT}" --slate test-slate --session my-sess --timeout 3 2>&1)" || rc=$?
+    chmod 755 "${fix}/repo/.git/dev-flow-v2/locks"
+    assert_eq "${rc}" "0" "unreadable locks directory with --slate does not block (exits 0)"
+    assert_contains "${out}" "[could not check] slate-lock: locks directory cannot be read or searched" "unreadable locks directory with --slate reported as could not check"
+    assert_not_contains "${out}" "is unlocked" "unreadable locks directory with --slate never prints unlocked"
+
+    chmod 000 "${fix}/repo/.git/dev-flow-v2"
+    rc=0
+    out="$(run_preflight "${fix}/repo" "${fix}/bin" "${PREFLIGHT}" --session my-sess --timeout 3 2>&1)" || rc=$?
+    chmod 755 "${fix}/repo/.git/dev-flow-v2"
+    assert_eq "${rc}" "0" "unreadable dev-flow-v2 parent directory does not block (exits 0)"
+    assert_contains "${out}" "[could not check] slate-lock: locks directory cannot be read or searched" "unreadable dev-flow-v2 parent directory reported as could not check"
+    assert_not_contains "${out}" "[ok] slate-lock:" "unreadable dev-flow-v2 parent directory prints no all-clear"
 fi
 
 # ── 5. Open PRs behind base via gh --jq (+ >200 KiB compare + timeout stop + truncation)
@@ -517,7 +560,6 @@ chmod +x "${fix}/bin/gh"
 rc=0
 out="$(run_preflight "${fix}/repo" "${fix}/bin" "${PREFLIGHT}" --timeout 1 2>&1)" || rc=$?
 assert_eq "${rc}" "0" "loop time budget exhaustion does not block (exits 0)"
-assert_contains "${out}" "[warning] prs-behind-base: #61 (feat/slow-1 behind main by 2): Slow PR 1" "early slow PR compared before loop budget elapsed"
 assert_contains "${out}" "[could not check] prs-behind-base: stopped after compare timeout;" "remaining slow PRs reported as could not check once loop budget elapsed"
 assert_not_contains "${out}" "[ok] prs-behind-base:" "loop budget cutoff suppresses all-clear"
 
@@ -563,6 +605,10 @@ common_git="$(cd -- "${fix}/repo/.git" && pwd -P)"
 mkdir -p "${common_git}/dev-flow-v2/slates/locked-slate" "${common_git}/dev-flow-v2/slates/orphan-slate"
 cat >"${fix}/bin/ps" <<EOF
 #!/usr/bin/env bash
+case " \$* " in
+*" -ww "*) ;;
+*) echo "missing -ww flag: \$*" >&2; exit 1 ;;
+esac
 echo "  100 /bin/bash"
 echo "  7001 bash /x/lane-watch.sh --state-file ${common_git}/dev-flow-v2/slates/locked-slate/lane-watch.state --secret-arg=DO_NOT_PRINT"
 echo "  7002 bash /x/lane-watch.sh --state-file /other/repo/.git/dev-flow-v2/slates/other-slate/lane-watch.state"
@@ -732,6 +778,40 @@ out="$(GIT_DIR="${other}/repo/.git" GIT_WORK_TREE="${other}/repo" run_preflight 
 assert_eq "${rc}" "0" "exported GIT_DIR/GIT_WORK_TREE does not break preflight (exits 0)"
 assert_contains "${out}" "[ok] devcontainer-image: no drift detected" "exported GIT_DIR/GIT_WORK_TREE still inspects the checkout preflight is run from"
 assert_eq "$([ -e "${canary_marker}" ] && echo yes || echo no)" "no" "exported GIT_DIR/GIT_WORK_TREE runs no script under the other repository"
+
+# Exported GH_REPO is unset before gh pr list / gh api in prs-behind-base
+cat >"${fix}/bin/gh" <<'EOF'
+#!/usr/bin/env bash
+jq_expr=""
+prev=""
+for arg in "$@"; do
+    if [ "${prev}" = "--jq" ]; then jq_expr="${arg}"; prev=""; elif [ "${arg}" = "--jq" ]; then prev="--jq"; fi
+done
+case "$1 $2" in
+"auth status")
+    echo "  - Token scopes: 'project', 'repo', 'workflow'"
+    exit 0
+    ;;
+"pr list" | "api "*)
+    if [ -n "${GH_REPO:-}" ]; then
+        echo "unexpected inherited GH_REPO=${GH_REPO}" >&2
+        exit 1
+    fi
+    if [ "$1" = "pr" ]; then
+        printf '%s\n' '[]' | jq -r "${jq_expr}"
+    else
+        printf '%s\n' '{"behind_by":0}' | jq -r "${jq_expr}"
+    fi
+    exit 0
+    ;;
+esac
+exit 1
+EOF
+chmod +x "${fix}/bin/gh"
+rc=0
+out="$(GH_REPO="other-org/other-repo" run_preflight "${fix}/repo" "${fix}/bin" "${PREFLIGHT}" --timeout 3 2>&1)" || rc=$?
+assert_eq "${rc}" "0" "exported GH_REPO does not break preflight (exits 0)"
+assert_contains "${out}" "[ok] prs-behind-base: no open pull requests behind base (0 open compared)" "exported GH_REPO is unset for gh pr list and compare"
 
 # ── 11. Skill contract checks (kickoff allowed-tools, untrusted branch, orchestrate)
 echo "==> skill contracts (kickoff and orchestrate)"

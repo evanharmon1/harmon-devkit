@@ -380,8 +380,8 @@ check_token_scopes() {
     local out="" rc=0
     out="$(run_bounded "${CHECK_TIMEOUT}" gh auth status --active --hostname "${target_host}" 2>&1)" || rc=$?
     if [ "${rc}" -ne 0 ] && [ "${rc}" -ne 124 ] && [ "${rc}" -ne 137 ] && grep -i 'unknown flag' <<<"${out}" >/dev/null; then
-        rc=0
-        out="$(run_bounded "${CHECK_TIMEOUT}" gh auth status --hostname "${target_host}" 2>&1)" || rc=$?
+        emit_unknown "token-scopes" "gh auth status does not support --active; cannot isolate active account token scopes"
+        return 0
     fi
 
     case "${rc}" in
@@ -458,17 +458,20 @@ check_slate_locks() {
         return 0
     fi
 
+    local devflow_dir="${common_dir}/dev-flow-v2"
+    local locks_dir="${devflow_dir}/locks"
+    if { [ -e "${devflow_dir}" ] && { [ ! -r "${devflow_dir}" ] || [ ! -x "${devflow_dir}" ]; }; } ||
+        { [ -e "${locks_dir}" ] && { [ ! -r "${locks_dir}" ] || [ ! -x "${locks_dir}" ]; }; }; then
+        emit_unknown "slate-lock" "locks directory cannot be read or searched"
+        emit_info "slate-lock" "contention over issues or a milestone is decided when the lock is acquired, not by this preflight"
+        return 0
+    fi
+
     local slates=()
     if [ -n "${SLATE_ID}" ]; then
         slates+=("${SLATE_ID}")
     else
-        local locks_dir="${common_dir}/dev-flow-v2/locks"
         if [ -d "${locks_dir}" ]; then
-            if [ ! -r "${locks_dir}" ] || [ ! -x "${locks_dir}" ]; then
-                emit_unknown "slate-lock" "locks directory cannot be listed (missing read or search permission)"
-                emit_info "slate-lock" "contention over issues or a milestone is decided when the lock is acquired, not by this preflight"
-                return 0
-            fi
             local f
             for f in "${locks_dir}"/*.json "${locks_dir}"/.*.json; do
                 [ -f "${f}" ] || continue
@@ -554,6 +557,7 @@ check_prs_behind_base() {
     local list_jq='("TOTAL\t" + (length | tostring)), (.[] | ["PR", ((.number // "") | tostring | if . == "" then "-" else . end), ((.baseRefName // "") | gsub("[\t\r\n]+"; " ") | if . == "" then "-" else . end), ((.baseRefName // "") | @uri | gsub("%2F"; "/") | if . == "" then "-" else . end), ((.headRefName // "") | gsub("[\t\r\n]+"; " ") | if . == "" then "-" else . end), ((.headRefOid // "") | gsub("[\t\r\n]+"; " ") | if . == "" then "-" else . end), ((.title // "") | gsub("[\t\r\n]+"; " "))] | join("\t"))'
     local parsed="" rc=0
     parsed="$(
+        unset GH_REPO
         cd -- "${REPO_ROOT}" &&
             run_bounded "${CHECK_TIMEOUT}" gh pr list --state open --limit 100 \
                 --json number,title,headRefName,baseRefName,headRefOid --jq "${list_jq}" 2>/dev/null
@@ -604,6 +608,7 @@ check_prs_behind_base() {
             behind_by=""
             comp_rc=0
             behind_by="$(
+                unset GH_REPO
                 cd -- "${REPO_ROOT}" &&
                     run_bounded "${CHECK_TIMEOUT}" gh api "repos/{owner}/{repo}/compare/${enc_base}...${head_oid}" --jq '.behind_by' 2>/dev/null
             )" || comp_rc=$?
@@ -671,7 +676,7 @@ check_leftover_watcher() {
     fi
 
     local ps_out="" ps_rc=0
-    ps_out="$(run_bounded "${CHECK_TIMEOUT}" ps -eo pid=,args= 2>/dev/null)" || ps_rc=$?
+    ps_out="$(run_bounded "${CHECK_TIMEOUT}" ps -ww -eo pid=,args= 2>/dev/null)" || ps_rc=$?
     case "${ps_rc}" in
     124 | 137)
         emit_unknown "leftover-watcher" "ps timed out after ${CHECK_TIMEOUT}s"
