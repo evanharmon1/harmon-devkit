@@ -67,34 +67,34 @@ add_harness_arg() {
 while [ "$#" -gt 0 ]; do
     case "$1" in
     --slate)
-        [ "$#" -ge 2 ] || {
+        if [ "$#" -lt 2 ] || [[ "$2" == --* ]]; then
             echo "session-preflight: --slate requires a value" >&2
             exit 2
-        }
+        fi
         SLATE_ID="$2"
         shift 2
         ;;
     --session)
-        [ "$#" -ge 2 ] || {
+        if [ "$#" -lt 2 ] || [[ "$2" == --* ]]; then
             echo "session-preflight: --session requires a value" >&2
             exit 2
-        }
+        fi
         SESSION_ID="$2"
         shift 2
         ;;
     --harness)
-        [ "$#" -ge 2 ] || {
+        if [ "$#" -lt 2 ] || [[ "$2" == --* ]]; then
             echo "session-preflight: --harness requires a value" >&2
             exit 2
-        }
+        fi
         add_harness_arg "$2"
         shift 2
         ;;
     --timeout)
-        [ "$#" -ge 2 ] || {
+        if [ "$#" -lt 2 ] || [[ "$2" == --* ]]; then
             echo "session-preflight: --timeout requires a value" >&2
             exit 2
-        }
+        fi
         CHECK_TIMEOUT="$2"
         shift 2
         ;;

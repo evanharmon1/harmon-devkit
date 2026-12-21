@@ -818,28 +818,37 @@ assert_eq "${rc}" "0" "exported GIT_DIR/GIT_WORK_TREE does not break preflight (
 assert_contains "${out}" "[ok] devcontainer-image: no drift detected" "exported GIT_DIR/GIT_WORK_TREE still inspects the checkout preflight is run from"
 assert_eq "$([ -e "${canary_marker}" ] && echo yes || echo no)" "no" "exported GIT_DIR/GIT_WORK_TREE runs no script under the other repository"
 
+# Option given without a value must not swallow a following --option
+rc=0
+out="$(run_preflight "${fix}/repo" "${fix}/bin" "${PREFLIGHT}" --session --no-network --timeout 3 2>&1)" || rc=$?
+assert_eq "${rc}" "2" "--session --no-network rejected with exit 2"
+assert_contains "${out}" "--session requires a value" "--session --no-network prints requires a value error"
+
 # Exported GH_REPO is unset before gh pr list / gh api in prs-behind-base
-cat >"${fix}/bin/gh" <<'EOF'
+gh_repo_api_log="${fix}/gh-repo-api.log"
+: >"${gh_repo_api_log}"
+cat >"${fix}/bin/gh" <<EOF
 #!/usr/bin/env bash
 jq_expr=""
 prev=""
-for arg in "$@"; do
-    if [ "${prev}" = "--jq" ]; then jq_expr="${arg}"; prev=""; elif [ "${arg}" = "--jq" ]; then prev="--jq"; fi
+for arg in "\$@"; do
+    if [ "\${prev}" = "--jq" ]; then jq_expr="\${arg}"; prev=""; elif [ "\${arg}" = "--jq" ]; then prev="--jq"; fi
 done
-case "$1 $2" in
+case "\$1 \$2" in
 "auth status")
     echo "  - Token scopes: 'project', 'repo', 'workflow'"
     exit 0
     ;;
 "pr list" | "api "*)
-    if [ -n "${GH_REPO:-}" ]; then
-        echo "unexpected inherited GH_REPO=${GH_REPO}" >&2
+    if [ -n "\${GH_REPO:-}" ]; then
+        echo "unexpected inherited GH_REPO=\${GH_REPO}" >&2
         exit 1
     fi
-    if [ "$1" = "pr" ]; then
-        printf '%s\n' '[]' | jq -r "${jq_expr}"
+    if [ "\$1" = "pr" ]; then
+        printf '%s\n' '[{"number":91,"title":"GH_REPO isolation PR","headRefName":"feat/gh-repo","baseRefName":"main","headRefOid":"${SHA_HEAD}"}]' | jq -r "\${jq_expr}"
     else
-        printf '%s\n' '{"behind_by":0}' | jq -r "${jq_expr}"
+        printf '%s\n' "\$2" >>"${gh_repo_api_log}"
+        printf '%s\n' '{"behind_by":0}' | jq -r "\${jq_expr}"
     fi
     exit 0
     ;;
@@ -849,8 +858,10 @@ EOF
 chmod +x "${fix}/bin/gh"
 rc=0
 out="$(GH_REPO="other-org/other-repo" run_preflight "${fix}/repo" "${fix}/bin" "${PREFLIGHT}" --timeout 3 2>&1)" || rc=$?
+gh_repo_api_seen="$(cat "${gh_repo_api_log}")"
 assert_eq "${rc}" "0" "exported GH_REPO does not break preflight (exits 0)"
-assert_contains "${out}" "[ok] prs-behind-base: no open pull requests behind base (0 open compared)" "exported GH_REPO is unset for gh pr list and compare"
+assert_eq "${gh_repo_api_seen}" "repos/{owner}/{repo}/compare/main...${SHA_HEAD}" "compare call uses repo placeholders with GH_REPO unset"
+assert_contains "${out}" "[ok] prs-behind-base: no open pull requests behind base (1 open compared)" "exported GH_REPO is unset for gh pr list and compare"
 
 # ── 11. Skill contract checks (kickoff allowed-tools, untrusted branch, orchestrate)
 echo "==> skill contracts (kickoff and orchestrate)"
