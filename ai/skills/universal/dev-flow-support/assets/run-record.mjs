@@ -154,6 +154,7 @@ import {
   DIRECTIVE_CONTENT_FIELDS,
   DIRECTIVE_KINDS,
   carriedFindings,
+  confidenceStagesBefore,
   directiveLabel,
   directiveRouteRefusal,
   directiveShapeErrors,
@@ -1729,6 +1730,27 @@ const MUTATORS = {
         throw new Refusal(stage === content.from_stage
           ? `${stage} ${unresolved}; a directive that redirects the run away from ${stage} would orphan it — end ${stage} explicitly (--end ${stage}) to carry its findings, or resolve the round through the default flow first`
           : `${stage} ${unresolved}; a directive that reopens ${stage} would orphan it — carry its findings first with a directive that ends ${stage}, or resolve the round`)
+      }
+    }
+    // No open P0/P1 is lost: a directive whose destination lies past a
+    // confidence stage is refused while that stage's latest adjudicated round
+    // holds a P0/P1 whose remedy no round re-checked (openFindingsForStage)
+    // and that is not resolved — carried by an earlier directive, carried by
+    // this one's --end of the stage (carriedFor), or settled. --carry alone
+    // never carries a stage's finding without ending it (directiveShapeErrors).
+    // The fix path back through the stage passes nothing; a clean re-check
+    // closes it.
+    if (content.to_stage !== null) {
+      const resolved = new Set([
+        ...carriedFindings(record).map((entry) => entry.finding_id),
+        ...content.carried_findings.map((entry) => entry.finding_id),
+        ...(record.settlements ?? []).map((entry) => entry.finding_id),
+      ])
+      const adjudications = runAdjudications(runDir)
+      for (const stage of confidenceStagesBefore(content.to_stage)) {
+        const open = openFindingsForStage(adjudications, stage).filter((entry) => !resolved.has(entry.finding_id))
+        if (open.length === 0) continue
+        throw new Refusal(`${content.kind} to ${content.to_stage} passes ${stage} with open gating finding(s) ${open.map((entry) => entry.finding_id).join(', ')} that no round has re-checked and no directive carries — end ${stage} (--end ${stage}) so they are carried, or route the fix back through ${stage} for a clean re-check`)
       }
     }
     const carryErrors = directiveShapeErrors(content, 'directive')

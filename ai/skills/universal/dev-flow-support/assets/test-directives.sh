@@ -134,10 +134,10 @@ write_plan() {
     ' >"$state/slates/$slate/plan.json"
 }
 
-(cd "$repo" && node "$writer" lock acquire --slate s1 --session alice --issues 21,22,23,24,25,26,27,28,29,30) >"$tmp/token"
+(cd "$repo" && node "$writer" lock acquire --slate s1 --session alice --issues 21,22,23,24,25,26,27,28,29,30,31,32,33) >"$tmp/token"
 token="$(cat "$tmp/token")"
 [[ "$token" =~ ^[0-9a-f]{64}$ ]] || fail "lock acquire printed no token"
-write_plan s1 21:run-d 22:run-e 23:run-f 24:run-g 25:run-h 26:run-i 27:run-j 28:run-k 29:run-l 30:run-m
+write_plan s1 21:run-d 22:run-e 23:run-f 24:run-g 25:run-h 26:run-i 27:run-j 28:run-k 29:run-l 30:run-m 31:run-n 32:run-o 33:run-p
 new_run run-d
 new_run run-e
 new_run run-f
@@ -148,6 +148,9 @@ new_run run-j
 new_run run-k
 new_run run-l
 new_run run-m
+new_run run-n
+new_run run-o
+new_run run-p
 
 # The fixture issue has no GitHub identity, so the best-effort stage-label
 # projection reports a skip on stderr after each committed write; drop only that.
@@ -985,5 +988,74 @@ rr directive --run-id run-m --kind move-to-stage --to-stage implement --actor ma
     --instruction 'Both finders are down; go fix first.' --head "$(head_of run-m)" --at 2026-01-01T00:00:10Z >/dev/null ||
     fail "leaving a fully exhausted round with no findings was refused"
 pass "a round started only by a slot failure blocks a redirect away, an explicit end and a reopen, before and after a restart, until it is exhausted"
+
+# -- directing past a stage never orphans its open gating findings -----------
+# challenge round 1 adjudicated a P1 with a fix still unverified. A directive
+# whose destination lies past challenge — from challenge itself, or later from
+# implement after a fix detour — would leave that P1 unconfirmed and uncarried:
+# refused unless it ends challenge (which carries the P1). The fix path back
+# through challenge stays open, and once a re-check is clean, passing is legal.
+gating_run() {
+    local run_id="$1" dir="$state/runs/$1" step stage exit mm ss
+    for step in "claim:kicked:00:01" "implement:claimed:00:02" "verify:implemented:00:03" "challenge:verified:00:04"; do
+        IFS=: read -r stage exit mm ss <<<"$step"
+        rr transition --run-id "$run_id" --stage "$stage" --exit "$exit" --at "2026-01-01T00:${mm}:${ss}Z" >/dev/null
+    done
+    mkdir -p "$dir/adjudications"
+    jq '.receipts += [{kind: "pass", file: "challenge-r1-codex-adversarial"}]' "$dir/run.json" >"$tmp/gate.json" && mv "$tmp/gate.json" "$dir/run.json"
+    jq -n --arg id "$run_id" '{schema: 2, run_id: $id, stage: "challenge", round: 1, reviewed_head: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      adjudications: [{finding_id: "challenge-r1-codex-adversarial-1", reviewer_priority: "P1", adjudicated_priority: "P1", disposition: "fix", reason: "r", evidence: "e", override: null}]}' \
+        >"$dir/adjudications/challenge-r1.json"
+}
+gating_run run-n
+n_run="$state/runs/run-n/run.json"
+passing="passes challenge with open gating finding(s) challenge-r1-codex-adversarial-1 that no round has re-checked and no directive carries"
+cp "$n_run" "$tmp/n-before.json"
+expect_refused "direct past challenge from challenge" "$passing" \
+    rr directive --run-id run-n --kind move-to-stage --to-stage review --actor maintainer --source s \
+    --instruction 'Go to review.' --head "$(head_of run-n)" --at 2026-01-01T00:00:05Z
+cmp -s "$n_run" "$tmp/n-before.json" || fail "a refused directive changed run.json"
+# The fix detour is legal; directing past challenge from there is not.
+rr directive --run-id run-n --kind move-to-stage --to-stage implement --actor maintainer --source 'operator session dec21' \
+    --instruction 'Fix the P1.' --head "$(head_of run-n)" --at 2026-01-01T00:00:05Z >/dev/null || fail "the fix detour was refused"
+rr transition --run-id run-n --stage implement --exit "directive #0" --at 2026-01-01T00:00:06Z >/dev/null
+cp "$n_run" "$tmp/n-before.json"
+expect_refused "direct past challenge from implement" "$passing" \
+    rr directive --run-id run-n --kind move-to-stage --to-stage review --actor maintainer --source s \
+    --instruction 'Skip ahead to review.' --head "$(head_of run-n)" --at 2026-01-01T00:00:07Z
+cmp -s "$n_run" "$tmp/n-before.json" || fail "a refused indirect directive changed run.json"
+# Ending challenge explicitly carries the P1, and survives a restart.
+skip_n=(directive --run-id run-n --kind move-to-stage --to-stage review --end challenge --actor maintainer --source 'operator session dec21'
+    --instruction 'End challenge and carry its P1; go to review.' --head "$(head_of run-n)" --at 2026-01-01T00:00:07Z)
+rr "${skip_n[@]}" >/dev/null || fail "ending challenge to carry its open P1 was refused"
+[ "$(rr "${skip_n[@]}")" = "no change (already recorded)" ] || fail "the end-and-carry replay was not a no-op"
+[ "$(dstate run-n | jq -c '[.carried_findings, .ended_stages.challenge.seq, .pending_destination.stage]')" = \
+    '[[{"finding_id":"challenge-r1-codex-adversarial-1","adjudicated_priority":"P1","directive":1}],1,"review"]' ] ||
+    fail "a fresh reader did not see the carried P1: $(dstate run-n)"
+rr transition --run-id run-n --stage verify --exit green --at 2026-01-01T00:00:08Z >/dev/null
+rr transition --run-id run-n --stage review --exit green --at 2026-01-01T00:00:09Z >/dev/null
+node "$validator" run "$n_run" --receipts "$n_run" --adjudication "$state/runs/run-n/adjudications/challenge-r1.json" >/dev/null ||
+    fail "the carried record does not validate"
+# run-o: the ordinary fix-and-recheck — after a clean round 2, passing challenge is legal.
+gating_run run-o
+o_run="$state/runs/run-o/run.json"
+rr transition --run-id run-o --stage implement --exit fixing --at 2026-01-01T00:00:05Z >/dev/null
+rr transition --run-id run-o --stage verify --exit green --at 2026-01-01T00:00:06Z >/dev/null
+rr transition --run-id run-o --stage challenge --exit green --at 2026-01-01T00:00:07Z >/dev/null
+jq '.receipts += [{kind: "pass", file: "challenge-r2-codex-adversarial"}]' "$o_run" >"$tmp/o.json" && mv "$tmp/o.json" "$o_run"
+jq -n '{schema: 2, run_id: "run-o", stage: "challenge", round: 2, reviewed_head: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", adjudications: []}' \
+    >"$state/runs/run-o/adjudications/challenge-r2.json"
+rr directive --run-id run-o --kind move-to-stage --to-stage security --actor maintainer --source 'operator session dec21' \
+    --instruction 'Re-check is clean; go to security.' --head "$(head_of run-o)" --at 2026-01-01T00:00:08Z >/dev/null ||
+    fail "directing past a re-checked clean challenge was refused"
+# run-p: --carry without --end is no route — a finding is carried only out of
+# a stage the directive ends — so it is refused and nothing is persisted.
+gating_run run-p
+cp "$state/runs/run-p/run.json" "$tmp/p-before.json"
+expect_refused "--carry without --end" "belongs to challenge, which this directive does not end" \
+    rr directive --run-id run-p --kind move-to-stage --to-stage review --carry challenge-r1-codex-adversarial-1 --actor maintainer \
+    --source 'operator session dec21' --instruction 'Carry the P1 and go to review.' --head "$(head_of run-p)" --at 2026-01-01T00:00:05Z
+cmp -s "$state/runs/run-p/run.json" "$tmp/p-before.json" || fail "a refused --carry changed run.json"
+pass "directing past a stage with open gating findings is refused (directly, after a fix detour, and with --carry alone) unless it ends the stage to carry them; fix-and-recheck, replay and restart keep working"
 
 echo "test-directives: all checks passed"

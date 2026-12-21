@@ -159,6 +159,12 @@ run-record.mjs directive --slate ID --session ID --run-id ID \
   being collected, or a finding received in a never-adjudicated (exhausted)
   round that no directive carries. End the stage explicitly (`--end`) to
   carry such findings, or resolve the round through the default flow first.
+- Before directing the run past challenge or review, account for each open
+  P0/P1 from that stage, even after a return to implementation. The writer
+  accepts findings already carried or settled. For the rest, recheck the fix
+  in that stage or use `--end` to carry its findings. `--carry` requires the
+  directive to end the corresponding stage. Moves back to implement or verify
+  remain available.
 - A directive that ends a stage withdraws, in the same write, any upward
   override of that stage that no pass has fulfilled (`cancel-workflow`
   withdraws every one). The revocation and an intervention name the

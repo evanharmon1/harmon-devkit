@@ -140,6 +140,14 @@ export function directiveShapeErrors(directive, location = 'directive') {
   return errors
 }
 
+// confidenceStagesBefore — the confidence stages a run directed to `target`
+// passes on its way there: those before it on the lifecycle. A destination at
+// or before a stage (implement, verify, the stage itself) is the fix path back
+// through it, which passes nothing.
+export function confidenceStagesBefore(target) {
+  return ENDABLE_STAGES.filter((stage) => ORDER[stage] < ORDER[target])
+}
+
 // The pending-destination entry rule: the destination itself, or a not-ended
 // stage before it on the lifecycle.
 function admitsToward(target, ended, stage) {
