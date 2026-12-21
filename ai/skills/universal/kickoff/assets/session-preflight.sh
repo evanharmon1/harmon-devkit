@@ -25,7 +25,7 @@ Options:
   --slate ID                Slate ID to inspect for locks (default: list held locks as info)
   --session ID              Current session ID (compared against slate lock holder)
   --harness NAME            Harness login to verify (repeatable or comma-separated)
-  --timeout SECS            Per-check timeout in seconds (positive integer, default: 5)
+  --timeout SECS            Per-check timeout in seconds (positive integer, default: 5; PR compare loop capped at 4x)
   --no-network              Skip network-requiring probes (reported as could not check)
   -h, --help                Show this help message
 
@@ -483,6 +483,11 @@ check_slate_locks() {
     else
         local locks_dir="${common_dir}/dev-flow-v2/locks"
         if [ -d "${locks_dir}" ]; then
+            if [ ! -r "${locks_dir}" ] || [ ! -x "${locks_dir}" ]; then
+                emit_unknown "slate-lock" "locks directory cannot be listed (missing read or search permission)"
+                emit_info "slate-lock" "contention over issues or a milestone is decided when the lock is acquired, not by this preflight"
+                return 0
+            fi
             local f
             for f in "${locks_dir}"/*.json "${locks_dir}"/.*.json; do
                 [ -f "${f}" ] || continue
@@ -585,6 +590,7 @@ check_prs_behind_base() {
     esac
 
     local saw_total=0 total=0 truncated=0 behind_count=0 failed_count=0 timed_out=0 remaining=0
+    local loop_start="${SECONDS}" loop_budget=$((CHECK_TIMEOUT * 4))
     local kind num base enc_base head_ref head_oid title comp_rc behind_by
     while IFS=$'\t' read -r kind num base enc_base head_ref head_oid title; do
         case "${kind}" in
@@ -603,7 +609,8 @@ check_prs_behind_base() {
             fi
             ;;
         PR)
-            if [ "${timed_out}" -eq 1 ]; then
+            if [ "${timed_out}" -eq 1 ] || [ $((SECONDS - loop_start)) -ge "${loop_budget}" ]; then
+                timed_out=1
                 failed_count=$((failed_count + 1))
                 remaining=$((remaining + 1))
                 continue
@@ -726,9 +733,17 @@ check_leftover_watcher() {
         }
     ' <<<"${ps_out}")"
 
-    local found=0 wpid sf sf_dir sf_norm rest slate
+    local found=0 unknown=0 wpid sf sf_dir sf_norm rest slate
     while IFS=$'\t' read -r wpid sf; do
         [ -n "${wpid}" ] && [ -n "${sf}" ] || continue
+        case "${sf}" in
+        /*) ;;
+        *)
+            unknown=$((unknown + 1))
+            emit_unknown "leftover-watcher" "pid ${wpid} has non-absolute state path; ownership unknown"
+            continue
+            ;;
+        esac
         sf_dir="$(dirname -- "${sf}")"
         if [ -d "${sf_dir}" ]; then
             sf_norm="$(cd -- "${sf_dir}" && pwd -P)/$(basename -- "${sf}")"
@@ -754,7 +769,7 @@ check_leftover_watcher() {
         esac
     done <<<"${candidates}"
 
-    if [ "${found}" -eq 0 ]; then
+    if [ "${found}" -eq 0 ] && [ "${unknown}" -eq 0 ]; then
         emit_ok "leftover-watcher" "no leftover watcher processes for unlocked slates"
     fi
     return 0

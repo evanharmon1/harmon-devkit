@@ -81,7 +81,7 @@ assert_not_contains() {
 }
 
 TEST_TMP="$(mktemp -d "${TMPDIR:-/tmp}/test-session-preflight.XXXXXX")"
-trap 'rm -rf "${TEST_TMP}"' EXIT
+trap 'chmod -R u+rwx "${TEST_TMP}" 2>/dev/null || true; rm -rf "${TEST_TMP}"' EXIT
 
 SHA_BASE="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 SHA_HEAD="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -360,6 +360,17 @@ out="$(run_preflight "${fix}/bin" "${PREFLIGHT}" --repo-root "${fix}/repo" --ses
 assert_eq "${rc}" "0" "dot-prefixed lock listing exits 0"
 assert_contains "${out}" "[info] slate-lock: slate .dot-slate is locked by session dot-sess" "dot-prefixed lock file is listed as info"
 
+# 4f. Unreadable locks directory -> could not check, no all-clear (skip as root)
+if [ "$(id -u)" -ne 0 ]; then
+    chmod 000 "${fix}/repo/.git/dev-flow-v2/locks"
+    rc=0
+    out="$(run_preflight "${fix}/bin" "${PREFLIGHT}" --repo-root "${fix}/repo" --session my-sess --timeout 3 2>&1)" || rc=$?
+    chmod 755 "${fix}/repo/.git/dev-flow-v2/locks"
+    assert_eq "${rc}" "0" "unreadable locks directory does not block (exits 0)"
+    assert_contains "${out}" "[could not check] slate-lock: locks directory cannot be listed" "unreadable locks directory reported as could not check"
+    assert_not_contains "${out}" "[ok] slate-lock:" "unreadable locks directory prints no all-clear"
+fi
+
 # ── 5. Open PRs behind base via gh --jq (+ >200 KiB compare + timeout stop + truncation)
 echo "==> open PRs behind base (gh --jq, >200 KiB compare, failed compare, timeout stop, truncation)"
 fix="$(make_fixture behind-prs)"
@@ -471,6 +482,42 @@ assert_contains "${out}" "[could not check] prs-behind-base: #51 (feat/hang): co
 assert_contains "${out}" "[could not check] prs-behind-base: stopped after compare timeout; 2 remaining pull request(s) not checked" "remaining PRs reported as could not check after timeout"
 assert_not_contains "${out}" "[ok] prs-behind-base:" "timed-out compare suppresses all-clear"
 
+# Overall loop time budget (4 * CHECK_TIMEOUT): slow compares under 1s stop once budget elapses
+cat >"${fix}/bin/gh" <<EOF
+#!/usr/bin/env bash
+jq_expr=""
+prev=""
+for arg in "\$@"; do
+    if [ "\${prev}" = "--jq" ]; then jq_expr="\${arg}"; prev=""; elif [ "\${arg}" = "--jq" ]; then prev="--jq"; fi
+done
+case "\$1 \$2" in
+"auth status")
+    echo "  - Token scopes: 'project', 'repo', 'workflow'"
+    exit 0
+    ;;
+"pr list")
+    node -e 'console.log(JSON.stringify(Array.from({length:10}, (_, i) => ({number:61+i,title:"Slow PR "+(i+1),headRefName:"feat/slow-"+(i+1),baseRefName:"main",headRefOid:i===0?"${SHA_HEAD}":"${SHA_BASE}"}))))' | jq -r "\${jq_expr}"
+    exit 0
+    ;;
+"api "*)
+    sleep 0.7
+    case "\$2" in
+    *"${SHA_HEAD}") printf '%s\n' '{"behind_by":2}' | jq -r "\${jq_expr}" ;;
+    *) printf '%s\n' '{"behind_by":0}' | jq -r "\${jq_expr}" ;;
+    esac
+    exit 0
+    ;;
+esac
+exit 1
+EOF
+chmod +x "${fix}/bin/gh"
+rc=0
+out="$(run_preflight "${fix}/bin" "${PREFLIGHT}" --repo-root "${fix}/repo" --timeout 1 2>&1)" || rc=$?
+assert_eq "${rc}" "0" "loop time budget exhaustion does not block (exits 0)"
+assert_contains "${out}" "[warning] prs-behind-base: #61 (feat/slow-1 behind main by 2): Slow PR 1" "early slow PR compared before loop budget elapsed"
+assert_contains "${out}" "[could not check] prs-behind-base: stopped after compare timeout;" "remaining slow PRs reported as could not check once loop budget elapsed"
+assert_not_contains "${out}" "[ok] prs-behind-base:" "loop budget cutoff suppresses all-clear"
+
 # Truncated list (100 PRs) -> could not check: list truncated, NO all-clear
 cat >"${fix}/bin/gh" <<EOF
 #!/usr/bin/env bash
@@ -536,6 +583,19 @@ out="$(run_preflight "${fix}/bin" "${PREFLIGHT}" --repo-root "${ws_dir}" --no-ne
 assert_eq "${rc}" "0" "whitespace git dir does not block (exits 0)"
 assert_contains "${out}" "[could not check] leftover-watcher: git common directory contains whitespace" "whitespace git dir reported as could not check for watcher"
 assert_not_contains "${out}" "[ok] leftover-watcher:" "whitespace git dir watcher check is never ok"
+
+# Relative watcher --state-file path -> could not check (ownership unknown), no all-clear
+cat >"${fix}/bin/ps" <<'EOF'
+#!/usr/bin/env bash
+echo "  100 /bin/bash"
+echo "  7004 bash /x/lane-watch.sh --state-file .git/dev-flow-v2/slates/rel-slate/lane-watch.state"
+EOF
+chmod +x "${fix}/bin/ps"
+rc=0
+out="$(run_preflight "${fix}/bin" "${PREFLIGHT}" --repo-root "${fix}/repo" --no-network --timeout 3 2>&1)" || rc=$?
+assert_eq "${rc}" "0" "relative watcher state path does not block (exits 0)"
+assert_contains "${out}" "[could not check] leftover-watcher: pid 7004 has non-absolute state path; ownership unknown" "relative watcher state path reported as could not check"
+assert_not_contains "${out}" "[ok] leftover-watcher:" "relative watcher state path prints no all-clear"
 
 # ── 7. Harnesses: probed (claude-code, codex-cli) vs unprobed ───────────────
 echo "==> named harness logins (probed blockers vs unprobed could not check)"
