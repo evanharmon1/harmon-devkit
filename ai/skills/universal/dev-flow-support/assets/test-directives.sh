@@ -1109,6 +1109,81 @@ expect_refused "--carry without --end" "belongs to challenge, which this directi
     rr directive --run-id run-p --kind move-to-stage --to-stage review --carry challenge-r1-codex-adversarial-1 --actor maintainer \
     --source 'operator session dec21' --instruction 'Carry the P1 and go to review.' --head "$(head_of run-p)" --at 2026-01-01T00:00:05Z
 cmp -s "$state/runs/run-p/run.json" "$tmp/p-before.json" || fail "a refused --carry changed run.json"
+# A pending destination that routes the run away from challenge stops new
+# challenge work at admission (and an extra pass); one on the way permits it.
+o_pass="$tmp/o-r3.json"
+printf '%s\n' '{"role":"challenger","payload":{"stage":"challenge","round":3,"finder":"codex-adversarial"}}' >"$o_pass"
+on_route="$(rr receipt --run-id run-o --pass "$o_pass" 2>&1)" && fail "a malformed pass was admitted: $on_route"
+! grep -qF "directs the run to" <<<"$on_route" || fail "challenge work on the way to security was refused as off-route: $on_route"
+rr directive --run-id run-o --kind move-to-stage --to-stage implement --actor maintainer --source 'operator session dec21' \
+    --instruction 'Go fix the docs first.' --head "$(head_of run-o)" --at 2026-01-01T00:00:09Z >/dev/null || fail "the move to implement was refused"
+expect_refused "admission off the route" "directive #1 (move-to-stage by maintainer) directs the run to implement; no further challenge work is dispatched on the way there" \
+    rr receipt --run-id run-o --pass "$o_pass"
+expect_refused "upward override off the route" "no further challenge work is dispatched on the way there; an upward override needs a newer directive that routes the run back" \
+    rr upward-override --run-id run-o --stage challenge --round 3 --actor maintainer --instruction 'one more' \
+    --policy "$tool_root/.devflow.toml" --merge-base-policy-absent
 pass "directing past a stage with open gating findings is refused (directly, after a fix detour, and with --carry alone) unless it ends the stage to carry them; fix-and-recheck, replay and restart keep working"
+
+# -- a pending destination away from the open stage dispatches no new work ---
+# The reopened-epoch fixture (review open, round 2 a fresh clean round below
+# the threshold) gets one more directive. Routed to implement, review is off
+# the route: neither verdict nor the stage-outcome mapper dispatches round 3.
+# Routed to security, review is on the way and round 3 is dispatched as before.
+offroute_fixture="$source_root/ai/schemas/fixtures/exit/reopened-epoch-old-clean-round-cannot-confirm"
+offroute() {
+    local to="$1" dir="$tmp/offroute-$1"
+    rm -rf "$dir"
+    cp -R "$offroute_fixture/run" "$dir"
+    WRITER="$writer" node --input-type=module - "$dir/run.json" "$to" <<'NODE'
+import { readFileSync, writeFileSync } from 'node:fs'
+const { chainDigest } = await import(process.env.WRITER)
+const { DIRECTIVE_CONTENT_FIELDS } = await import(new URL('lib/directives.mjs', `file://${process.env.WRITER}`).href)
+const [file, to] = process.argv.slice(2)
+const run = JSON.parse(readFileSync(file, 'utf8'))
+const prev = run.directives.at(-1).digest
+const content = { kind: 'move-to-stage', actor: 'evanharmon1', instruction: `Go to ${to}.`, source: 'operator session',
+  at: '2026-09-19T12:30:00Z', head: '02'.repeat(20), transition_index: run.stage_transitions.length - 1,
+  from_stage: 'review', to_stage: to, ended_stages: [], cap: null, carried_findings: [] }
+run.directives.push({ seq: run.directives.length, ...content, prev_digest: prev,
+  digest: chainDigest(Object.fromEntries(DIRECTIVE_CONTENT_FIELDS.map((field) => [field, content[field]])), prev) })
+writeFileSync(file, JSON.stringify(run, null, 2))
+NODE
+    echo "$dir"
+}
+offroute_verdict() {
+    rc=0
+    out="$(node "$engine" --run "$1" --stage review --policy "$offroute_fixture/policy.toml" --heads "$offroute_fixture/heads.json" \
+        --current-head "$(printf '02%.0s' {1..20})" --json "${@:2}" 2>/dev/null)" || rc=$?
+}
+away="$(offroute implement)"
+for mode in normal verification-only; do
+    flag=()
+    [ "$mode" = normal ] || flag=(--verification-only)
+    offroute_verdict "$away" "${flag[@]}"
+    [ "$rc" = 2 ] && [ "$(jq -r .code <<<"$out")" = stage-off-route ] ||
+        fail "$mode: review work was dispatched while a directive routes the run to implement (exit $rc): $out"
+done
+onway="$(offroute security)"
+for mode in normal verification-only; do
+    flag=()
+    [ "$mode" = normal ] || flag=(--verification-only)
+    offroute_verdict "$onway" "${flag[@]}"
+    [ "$rc" = 0 ] && [ "$(jq -c '[.outcome, .action, .next_round]' <<<"$out")" = '["continue","dispatch",3]' ] ||
+        fail "$mode: review on the way to security was not dispatched (exit $rc): $out"
+done
+STAGE_OUTCOME="$assets/lib/stage-outcome.mjs" node --input-type=module - "$away/run.json" "$onway/run.json" <<'NODE'
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+const { mapStageExit } = await import(process.env.STAGE_OUTCOME)
+const [away, onway] = process.argv.slice(2).map((file) => JSON.parse(readFileSync(file, 'utf8')))
+const context = (record) => ({ run: { run_id: record.run_id, generation: 1 }, head: '02'.repeat(20), record, nextStage: 'review' })
+const blocked = mapStageExit('push-fix-round.sh', 0, context(away))
+assert.equal(blocked.outcome, 'terminal-blocker')
+assert.match(blocked.next_action.reason, /directs the run to implement; no further review work is dispatched/)
+const allowed = mapStageExit('push-fix-round.sh', 0, context(onway))
+assert.equal(allowed.outcome, 'progress')
+assert.equal(allowed.next_action.stage, 'review')
+NODE
+pass "a pending destination away from the open stage stops new work in it (both verdicts, the stage-outcome mapper, admission, an extra pass); one on the way does not"
 
 echo "test-directives: all checks passed"

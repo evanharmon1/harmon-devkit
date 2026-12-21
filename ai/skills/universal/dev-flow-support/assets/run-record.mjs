@@ -162,6 +162,8 @@ import {
   directiveSummary,
   nextConfidenceRound,
   nextEpoch,
+  offRouteDirective,
+  offRouteReason,
   roundExhausted,
   openFindingsForStage,
   stageClosedBy,
@@ -1817,6 +1819,8 @@ const MUTATORS = {
     // takes none (harmon-devkit#1008). Withdrawing a grant is always allowed.
     const closedBy = revoke ? null : replayed(() => stageClosedBy(record, stage))
     if (closedBy) throw new Refusal(`${stage} was ended by ${directiveLabel(closedBy)}; an upward override needs a newer directive that reopens it`)
+    const offRoute = revoke ? null : replayed(() => offRouteDirective(record, stage))
+    if (offRoute) throw new Refusal(`${offRouteReason(offRoute, stage)}; an upward override needs a newer directive that routes the run back`)
     if (revoke) {
       const grant = outstandingOverrides(record, runDir, stage).find((entry) => entry.round === round && entry.at === args['grant-at'])
       if (!grant) throw new Refusal(`no outstanding upward override for ${stage} round ${round}`)
@@ -3684,6 +3688,11 @@ const SIDE_EFFECTS = {
     // receipted round of that stage was adjudicated, so nothing is lost.
     const closedBy = replayed(() => stageClosedBy(record, stage))
     if (closedBy) throw new Refusal(`pass ${name} is not admissible: ${stage} was ended by ${directiveLabel(closedBy)}`)
+    // A new confidence round off the route is refused; an integration
+    // receipt records evidence of an existing cycle, which the return to
+    // implement needs (requireRemediationReceipts), so it is never blocked.
+    const offRoute = CONFIDENCE_STAGES.has(stage) ? replayed(() => offRouteDirective(record, stage)) : null
+    if (offRoute) throw new Refusal(`pass ${name} is not admissible: ${offRouteReason(offRoute, stage)}`)
     // Only an integrator result that records its collection can be a duplicate
     // wakeup; every other changed replay keeps the immutable-pass refusal.
     const collected = integrator && Boolean(envelope.payload?.collection)

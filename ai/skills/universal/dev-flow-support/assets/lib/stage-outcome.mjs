@@ -1,4 +1,4 @@
-import { directiveLabel, stageClosedBy, transitionRefusal } from './directives.mjs'
+import { directiveLabel, offRouteDirective, offRouteReason, stageClosedBy, transitionRefusal } from './directives.mjs'
 
 const STAGES = new Set(['implement', 'verify', 'challenge', 'review', 'security', 'integration'])
 
@@ -188,7 +188,9 @@ export function mapStageExit(tool, code, context) {
       const next = mapped.next_action.stage
       if (next === context.record?.stage_transitions?.at(-1)?.stage) {
         const closed = stageClosedBy(context.record, next)
-        refusal = closed ? `${next} was ended by ${directiveLabel(closed)}; no further ${next} work continues` : null
+        const offRoute = closed ? null : offRouteDirective(context.record, next)
+        refusal = closed ? `${next} was ended by ${directiveLabel(closed)}; no further ${next} work continues`
+          : offRoute ? offRouteReason(offRoute, next) : null
       } else refusal = transitionRefusal(context.record, next)
     } catch (error) {
       refusal = error.message

@@ -378,6 +378,23 @@ export function stageClosedBy(run, stage) {
   return state.cancelled ?? state.ended.get(stage) ?? null
 }
 
+// offRouteDirective — the pending directive that routes the run away from
+// `stage`, or null: new work in a stage is permissible only where the run may
+// enter it on its way to the destination (admitsToward — the same rule a
+// transition is held to), so a pending `implement` stops review rounds while
+// a pending `security` permits them. Checked after stageClosedBy, whose
+// diagnostics come first.
+export function offRouteDirective(run, stage) {
+  const { pending, ended } = directiveState(run)
+  return pending && !admitsToward(pending.to_stage, ended, stage) ? pending : null
+}
+
+// The refusal reason for new work in a stage a pending directive routes the
+// run away from — shared by every dispatch surface.
+export function offRouteReason(directive, stage) {
+  return `${directiveLabel(directive)} directs the run to ${directive.to_stage}; no further ${stage} work is dispatched on the way there`
+}
+
 // epochBoundary — the stage's run-wide round count before its current epoch
 // opened (the recorded epoch's `invocations - (round - 1)`); 0 for epoch 1 or
 // a record without epochs. The exit engine's current-epoch view and the

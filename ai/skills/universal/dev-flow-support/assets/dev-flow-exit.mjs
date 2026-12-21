@@ -3803,7 +3803,7 @@ async function main() {
   const { codexRequired } = await import("./lib/integration-finder-requirements.mjs");
   // Human workflow directives (harmon-devkit#1008), deferred like the modules
   // above. A stage a directive ended never yields a dispatch verdict.
-  const { directiveState, directiveLabel, epochBoundary } = await import("./lib/directives.mjs");
+  const { directiveState, directiveLabel, epochBoundary, offRouteDirective, offRouteReason } = await import("./lib/directives.mjs");
 
   // --add-finder / --select-finder are repeatable and must be lifted out
   // before parseArgs, which is last-wins. See devflow-policy.mjs's own
@@ -3895,14 +3895,22 @@ async function main() {
   // `continue` (and the verification projection's `dispatch`) would authorize
   // more work in a stage the operator ended; retrospective verdicts and an
   // adjudication of an already-receipted round stay readable.
-  const refuseClosedDispatch = (verdict) =>
-    closedBy && (verdict.outcome === "continue" || verdict.action === "dispatch")
-      ? indeterminate(
-          args,
-          `${args.stage} was ended by ${directiveLabel(closedBy)} — no further ${args.stage} work is dispatched without a newer directive that reopens it`,
-          "stage-ended-by-directive",
-        )
-      : null;
+  // A pending destination the run may not reach through this stage refuses
+  // new work in it too (stage-off-route), after the ended/cancelled check —
+  // only an actual dispatch: adjudicating, fixing or settling evidence already
+  // received (an integration `continue` included) stays readable, so it can
+  // be resolved before the run returns to implement.
+  const offRoute = closedBy ? null : offRouteDirective(runDir.runRecord, args.stage);
+  const refuseClosedDispatch = (verdict) => {
+    if (closedBy && (verdict.outcome === "continue" || verdict.action === "dispatch")) {
+      return indeterminate(
+        args,
+        `${args.stage} was ended by ${directiveLabel(closedBy)} — no further ${args.stage} work is dispatched without a newer directive that reopens it`,
+        "stage-ended-by-directive",
+      );
+    }
+    return offRoute && verdict.action === "dispatch" ? indeterminate(args, offRouteReason(offRoute, args.stage), "stage-off-route") : null;
+  };
 
   // The integration stage has its own self-contained computation (see
   // computeIntegrationExit). It branches off here, before any of the
