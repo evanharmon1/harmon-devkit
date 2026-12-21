@@ -199,10 +199,10 @@ blocks promotion rather than passing it.
    `printenv OPENAI_API_KEY | codex login --with-api-key` (billed API usage).
    Confirm with `codex login status`.
 3. **Trust the repo in Codex** when prompted on first run. The committed
-   `.codex/config.toml` raises the project-instruction budget to 64 KiB.
-   `task challenge` / `task review` run Codex at the model and effort the
-   policy resolves for its finder (see "Which finders run, and at which model
-   and effort" below); `scripts/codex-review.sh` on its own takes them from
+   `.codex/config.toml` raises the project-instruction budget to 64 KiB. Review
+   tasks (`task challenge` / `task review`) run Codex at the model and effort
+   the policy resolves for its finder (see "Which finders run, and at which
+   model and effort" below); `scripts/codex-review.sh` on its own takes them from
    `--policy <projection.json>`, and falls back to `gpt-6.1-sol` at high
    reasoning only where neither a flag nor a projection names one. Explicit
    `--model <model>` and `--reasoning <level>` arguments always win.
