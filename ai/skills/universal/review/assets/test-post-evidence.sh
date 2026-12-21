@@ -1049,6 +1049,56 @@ console.log('PASS: wrong destinations, unbound/stale/malformed plans, and canoni
       '--marker-file',sm1,'--body-file',sb1,'--scratch-dir',tmp]);
     assert.equal(read(data).posts,1);
 
+    // Finding 5 & 6 controls on ordinary publication through post-evidence.sh:
+    // (a) conflicting usable verdict.json vs verification.review.json must refuse;
+    // (b) indeterminate same-stage verdict.json with NO verification.review.json must refuse.
+    {
+      const savedSoloVerdict=readFileSync(join(soloDir,'verdict.json'));
+      const savedSoloVer=readFileSync(join(soloDir,'verification.review.json'));
+      const savedSoloRun=readFileSync(soloRunFile);
+      const savedSoloState=readFileSync(soloState);
+      const resetSoloCheck=()=>{
+        rmSync(join(soloDir,'evidence-issue-review-r1-s1.body.md'),{force:true});
+        writeFileSync(soloRunFile,savedSoloRun);
+        put(soloState,{version:1,cursor:null,actions:[]});
+        put(data,{monitor:soloState,head:soloHead,posts:0,comments:[],nextId:205,endpoints:[],login:'writer'});
+      };
+      // Disagreement between usable verdict.json and verification.review.json on ordinary publication.
+      resetSoloCheck();
+      const badSoloVerdict=read(join(soloDir,'verdict.json'));
+      badSoloVerdict.verified_findings[0].provenance_status='corrected';
+      put(join(soloDir,'verdict.json'),badSoloVerdict);
+      invoke(2,'disagree',soloPoster,[
+        '--repo','example/repo','--repo-root',soloRepo,'--run',soloRunFile,'--branch','feat-solo-single',
+        '--generation',String(soloIdent.generation),'--active-state',soloIdent.active_state_path,'--head',soloHead,
+        '--actor-id','12345','--role','reviewer','--finder',soloFinder,'--issue','1',
+        '--marker-file',sm1,'--body-file',sb1,'--scratch-dir',tmp]);
+      assert.equal(read(data).posts,0);
+      assert.equal(read(soloState).actions.length,0);
+      // Indeterminate same-stage verdict.json with NO verification.review.json must refuse.
+      resetSoloCheck();
+      rmSync(join(soloDir,'verification.review.json'));
+      put(join(soloDir,'verdict.json'),{stage:'review',round:1,reviewed_head:soloHead,outcome:'indeterminate',action:'escalate',reason:'failed verification'});
+      const sb1NoExit=join(tmp,'solo-b1-no-exit.md');
+      writeFileSync(sb1NoExit,`Solo round 1\n\n\`\`\`json\n${JSON.stringify({
+        run_id:soloRunId,stage:'review',round:1,reviewed_head:soloHead,
+        passes:[read(join(soloDir,'passes',`review-r1-${soloFinder}.json`))],
+        adjudication:read(join(soloDir,'adjudications/review-r1.json')),
+      },null,2)}\n\`\`\`\n`);
+      invoke(2,'unusable',soloPoster,[
+        '--repo','example/repo','--repo-root',soloRepo,'--run',soloRunFile,'--branch','feat-solo-single',
+        '--generation',String(soloIdent.generation),'--active-state',soloIdent.active_state_path,'--head',soloHead,
+        '--actor-id','12345','--role','reviewer','--finder',soloFinder,'--issue','1',
+        '--marker-file',sm1,'--body-file',sb1NoExit,'--scratch-dir',tmp]);
+      assert.equal(read(data).posts,0);
+      assert.equal(read(soloState).actions.length,0);
+      // Restore intact solo state for the clean-round test.
+      writeFileSync(join(soloDir,'verdict.json'),savedSoloVerdict);
+      writeFileSync(join(soloDir,'verification.review.json'),savedSoloVer);
+      writeFileSync(soloRunFile,savedSoloRun);
+      writeFileSync(soloState,savedSoloState);
+    }
+
     // 2) Clean-round fixture (zero findings) from the same single checkout.
     const sp2=join(tmp,'solo-r2.pass.json'), sa2=join(tmp,'solo-r2.adj.json');
     put(sp2,{schema:2,role:'reviewer',status:'completed',head:soloHead,produced_at:new Date().toISOString().replace(/\.\d{3}Z$/,'Z'),
@@ -1184,7 +1234,7 @@ console.log('PASS: wrong destinations, unbound/stale/malformed plans, and canoni
   assert.equal(pinnedProofRes.status,0,pinnedProofRes.stderr);
   const pinnedProof=JSON.parse(pinnedProofRes.stdout);
   assert.equal(pinnedProof.projection.recovery.verifier_commit,pubToolV1);
-  assert.equal(pinnedProof.projection.recovery.verifier_pin,'v0.91.0');
+  assert.notEqual(pinnedProof.projection.recovery.verifier_closure_sha256,shiftProof.projection.recovery.verifier_closure_sha256);
 
   const sMarker={run_id:shiftRunId,stage:'review',round:2,sequence:1,destination:'issue'};
   const sMarkerFile=join(tmp,'shift-marker.json'), sBodyFile=join(tmp,'shift-body.md');
@@ -1462,6 +1512,40 @@ console.log('PASS: wrong destinations, unbound/stale/malformed plans, and canoni
     assert.equal(harv2024.status,0,harv2024.stderr);
     assert.deepEqual(JSON.parse(harv2024.stdout).tampered_comments,[]);
     console.log('PASS (AC 6): fixture modelled on run-2024-record-unlisted-models challenge round 2 recovers all 5 unverified findings on an advanced lane, publishes, and authenticates cleanly');
+
+    // Finding 8: reserved recovery comment remains replayable after origin's default branch moves forward.
+    // Reserve at pubToolV2 with an ambiguous POST, advance origin/main to pubToolV3, replay without --body-file
+    // or --verifier-ref, and confirm the exact same comment is adopted with zero extra POSTs.
+    {
+      rmSync(join(dir2024,'evidence-issue-challenge-r2-s1.body.md'),{force:true});
+      const r2024BaseRun=read(runFile2024);
+      r2024BaseRun.evidence_comments=[];
+      r2024BaseRun.evidence_registrations=[];
+      put(runFile2024,r2024BaseRun);
+      put(state2024,{version:1,cursor:null,actions:[]});
+      put(data,{monitor:state2024,head:ch2,posts:0,comments:[],nextId:310,endpoints:[],login:'writer',ambiguous:true});
+      const replayArgs=(withBody)=>[
+        '--repo','example/repo','--repo-root',r2024Repo,'--tool-repo',pubToolRepo,'--run',runFile2024,'--branch','fix-2024-model',
+        '--generation',String(id2024.generation),'--active-state',id2024.active_state_path,'--head',ch2,
+        '--actor-id','12345','--role','challenger','--finder',cFinder,'--issue','2024',
+        '--marker-file',m2024,...(withBody?['--body-file',b2024]:[]),'--scratch-dir',tmp];
+      invoke(2,'Command failed',shiftPoster,replayArgs(true));
+      assert.equal(read(data).posts,1,'ambiguous POST should land once and leave reservation persisted');
+      assert.equal(read(runFile2024).evidence_registrations.length,0);
+      // Advance pubToolBare's default branch from pubToolV2 -> pubToolV3 (keeping pubToolV2 as ancestor).
+      writeFileSync(ptPc,`${readFileSync(ptPc,'utf8')}\n`);
+      ptg('add','.'); ptg('commit','-qm','v3 pub trusted closure');
+      const pubToolV3=ptg('rev-parse','HEAD');
+      assert.notEqual(pubToolV3,pubToolV2);
+      ptg('push','-q','origin','main');
+      const dReplay=read(data); dReplay.ambiguous=false; put(data,dReplay);
+      invoke(0,'',shiftPoster,replayArgs(false));
+      assert.equal(read(data).posts,1,'reserved replay after default-branch advance must adopt without reposting');
+      assert.equal(read(runFile2024).evidence_registrations.length,1);
+      assert.equal(read(runFile2024).evidence_comments[0].id,'310');
+      assert.ok(read(data).comments[0].body.includes(pubToolV2));
+      console.log('PASS (Finding 8): reserved recovery comment replays and adopts cleanly after default branch advances');
+    }
   }
 }
 JS

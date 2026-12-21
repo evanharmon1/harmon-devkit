@@ -642,7 +642,7 @@ console.log('PASS: detached exact-head trusted finder execution, default and pin
   const legacyEngineBytes = loadLegacyEngine(source, legacyEnginePath);
 
   // Build an isolated trusted tool repository with a real bare `origin` remote:
-  // v1Commit (annotated tag v0.90.0) -> v2Commit (origin/main tip)
+  // preWorkerCommit (tag v0.80.0, lacks extracted worker) -> v1Commit (tag v0.90.0) -> v2Commit (origin/main tip)
   // plus an untrusted lane branch commit + tag (NOT an ancestor of origin/main).
   const toolBare = join(tmp, 'trusted-tools-origin.git');
   const toolRepo = join(tmp, 'trusted-tools-repo');
@@ -655,7 +655,15 @@ console.log('PASS: detached exact-head trusted finder execution, default and pin
   cpSync(join(copied, 'dev-flow-support/assets'), join(toolRepo, 'ai/skills/universal/dev-flow-support/assets'), { recursive: true });
   cpSync(join(copied, 'review/assets'), join(toolRepo, 'ai/skills/universal/review/assets'), { recursive: true });
   cpSync(join(assets, 'policy-contract.json'), join(toolRepo, 'ai/skills/universal/review/assets/policy-contract.json'));
+  // Ancestor commit predating the extracted recovery worker (must be refused, never fall back to working tree).
+  const toolProverPath = join(toolRepo, 'ai/skills/universal/review/assets/prove-retained-origin.mjs');
+  const currentProverBytes = readFileSync(toolProverPath);
+  writeFileSync(toolProverPath, '#!/usr/bin/env node\nconsole.log("pre-worker")\n');
+  tg('add', '.'); tg('commit', '-qm', 'v0 pre-worker closure');
+  const toolPreWorkerCommit = tg('rev-parse', 'HEAD');
+  tg('tag', '-a', 'v0.80.0', '-m', 'release v0.80.0');
   // Intentionally omit .devflow.toml from toolRepo so Edge Case #5 proves no tool-repo policy is required.
+  writeFileSync(toolProverPath, currentProverBytes);
   tg('add', '.'); tg('commit', '-qm', 'v1 trusted verifier closure');
   const toolV1Commit = tg('rev-parse', 'HEAD');
   tg('tag', '-a', 'v0.90.0', '-m', 'release v0.90.0');
@@ -665,7 +673,7 @@ console.log('PASS: detached exact-head trusted finder execution, default and pin
   tg('add', '.'); tg('commit', '-qm', 'v2 trusted verifier closure');
   const toolV2Commit = tg('rev-parse', 'HEAD');
   tg('remote', 'add', 'origin', toolBare);
-  tg('push', '-q', 'origin', 'main', 'refs/tags/v0.90.0');
+  tg('push', '-q', 'origin', 'main', 'refs/tags/v0.80.0', 'refs/tags/v0.90.0');
   // Create a non-ancestor lane branch commit + tag on origin.
   tg('switch', '-qc', 'lane-branch-untrusted');
   writeFileSync(join(toolRepo, 'ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs'), '#!/usr/bin/env node\nthrow new Error("LANE-BRANCH-CODE-EXECUTED");\n');
@@ -821,10 +829,9 @@ console.log('PASS: detached exact-head trusted finder execution, default and pin
   assert.equal(proved.status, 0, proved.stderr);
   const proofDoc = JSON.parse(proved.stdout);
   assert.equal(proofDoc.verifier_commit, toolV2Commit);
-  assert.equal(proofDoc.verifier_default_commit, toolV2Commit);
-  assert.equal(proofDoc.verifier_pin, null);
   assert.match(proofDoc.verifier_closure_sha256, /^sha256:[0-9a-f]{64}$/);
   assert.equal(proofDoc.projection.exit, undefined, 'recovery projection must not carry a historical exit decision');
+  assert.deepEqual(Object.keys(proofDoc.projection.recovery).sort(), ['kind', 'recovered_findings', 'schema', 'verifier_closure_sha256', 'verifier_commit']);
   assert.equal(proofDoc.projection.recovery.verifier_commit, toolV2Commit);
   assert.equal(proofDoc.projection.recovery.verifier_closure_sha256, proofDoc.verifier_closure_sha256);
   assert.equal(proofDoc.recovered_findings.length, 2);
@@ -833,25 +840,25 @@ console.log('PASS: detached exact-head trusted finder execution, default and pin
     { id: f3b.id, provenance: 'original', provenance_status: 'verified', fingerprint: 'new', fingerprint_status: 'verified' },
   ]);
   assert.equal(hash(ok.sDir), afterReplayDir, 'prover must not modify retained files');
+  assert.notEqual(spawnSync('git', ['-C', toolRepo, 'symbolic-ref', 'refs/remotes/origin/HEAD'], { env, encoding: 'utf8' }).status, 0, 'recovery must not write refs/remotes/origin/HEAD');
 
   // Operator ancestor commit pin and release tag pin (v0.90.0 -> toolV1Commit).
   const pinCommitRes = runProver(ok, null, ok.h3, ['--verifier-ref', toolV1Commit]);
   assert.equal(pinCommitRes.status, 0, pinCommitRes.stderr);
   const pinCommitDoc = JSON.parse(pinCommitRes.stdout);
   assert.equal(pinCommitDoc.verifier_commit, toolV1Commit);
-  assert.equal(pinCommitDoc.verifier_default_commit, toolV2Commit);
-  assert.equal(pinCommitDoc.verifier_pin, toolV1Commit);
   assert.notEqual(pinCommitDoc.verifier_closure_sha256, proofDoc.verifier_closure_sha256);
 
   const pinTagRes = runProver(ok, null, ok.h3, ['--verifier-ref', 'v0.90.0']);
   assert.equal(pinTagRes.status, 0, pinTagRes.stderr);
   const pinTagDoc = JSON.parse(pinTagRes.stdout);
   assert.equal(pinTagDoc.verifier_commit, toolV1Commit);
-  assert.equal(pinTagDoc.verifier_pin, 'v0.90.0');
   assert.equal(pinTagDoc.verifier_closure_sha256, pinCommitDoc.verifier_closure_sha256);
 
-  // Refusals: lane-branch commit pin, non-ancestor tag pin, branch/HEAD ref, location overrides, direct working-tree worker.
+  // Refusals: pre-worker closure commit/tag, lane-branch commit pin, non-ancestor tag pin, branch/HEAD ref, location overrides, direct working-tree worker.
   for (const [label, extra, pat] of [
+    ['pre-worker commit', ['--verifier-ref', toolPreWorkerCommit], new RegExp(`${toolPreWorkerCommit}.*lacks the extracted recovery worker`)],
+    ['pre-worker tag', ['--verifier-ref', 'v0.80.0'], new RegExp(`${toolPreWorkerCommit}.*lacks the extracted recovery worker`)],
     ['lane-branch commit', ['--verifier-ref', toolLaneCommit], /not an ancestor of default branch/],
     ['non-ancestor tag', ['--verifier-ref', 'v0.99.0-lane'], /not an ancestor of default branch/],
     ['branch ref', ['--verifier-ref', 'lane-branch-untrusted'], /does not exist on origin|refused/],
@@ -872,29 +879,73 @@ console.log('PASS: detached exact-head trusted finder execution, default and pin
   const directWorker = spawnSync(process.execPath, [
     join(toolRepo, 'ai/skills/universal/review/assets/prove-retained-origin.mjs'),
     '--run-extracted-closure', '--tool-repo', toolRepo, '--verifier-commit', toolV2Commit,
-    '--verifier-default-commit', toolV2Commit, '--verifier-source-prefix', 'ai/skills/universal',
-    '--verifier-closure-sha256', proofDoc.verifier_closure_sha256,
+    '--verifier-default-commit', toolV2Commit, '--verifier-closure-sha256', proofDoc.verifier_closure_sha256,
     '--repo-root', ok.sRepo, '--run', join(ok.sDir, 'run.json'), '--stage', 'review', '--round', '3', '--head', ok.h3,
   ], { cwd: toolRepo, env, encoding: 'utf8' });
   assert.equal(directWorker.status, 2);
   assert.match(directWorker.stderr, /never from a Git working tree/);
-  console.log('PASS: recovery extracts trusted default-branch or ancestor-pinned closure into tempdir, records commit and digest, ignores working-tree edits, and refuses lane-branch or location-selected verifiers');
+  console.log('PASS: recovery extracts trusted default-branch or ancestor-pinned closure into tempdir, records commit and digest, refuses pre-worker closures and working-tree/lane-branch/location verifiers');
 
-  // 2. Tamper & provenance refusal controls: wrong head/finding, tampered history/heads/verification/adjudication, grafts, non-ancestor head, unprovable repeat of fixed finding.
+  // 2. Tamper & provenance refusal controls: wrong head/finding, tampered history/heads/verification/adjudication,
+  //    missing verification.<stage>.json, unsafe ../ receipt name, RESULT_SCHEMAS_DIR override, grafts, unprovable repeat of fixed finding.
   assert.equal(runProver(ok, 'review-r3-missing-1').status, 2);
   assert.equal(runProver(ok, f3a.id, ok.h2).status, 2);
-  const mutateAndRefuse = (file, mutator, pat) => {
+  const mutateAndRefuse = (file, mutator, pat, customEnv = env) => {
     const orig = readFileSync(file);
     mutator(file);
-    const r = runProver(ok);
+    const r = spawnSync(process.execPath, [
+      prover, '--repo-root', ok.sRepo, '--tool-repo', toolRepo, '--run', join(ok.sDir, 'run.json'),
+      '--stage', 'review', '--round', '3', '--head', ok.h3,
+    ], { cwd: ok.sRepo, env: customEnv, encoding: 'utf8' });
     writeFileSync(file, orig);
-    assert.equal(r.status, 2); assert.match(r.stderr, pat);
+    assert.equal(r.status, 2, `${file}: expected exit 2, got ${r.status} (${r.stderr})`);
+    assert.match(r.stderr, pat, `${file}: ${r.stderr}`);
   };
   mutateAndRefuse(join(ok.sDir, 'history.review.json'), (p) => put(p, []), /conflicts with immutable Git diffs/);
   mutateAndRefuse(join(ok.sDir, 'heads.json'), (p) => { const h = read(p); h[ok.h3].parent = ok.h1; put(p, h); }, /parent mismatch/);
   mutateAndRefuse(join(ok.sDir, 'verification.review.json'), (p) => { const v = read(p); v.verified_findings[v.verified_findings.length - 1].provenance_status = 'verified'; put(p, v); }, /disagree/);
   mutateAndRefuse(join(ok.sDir, 'verification.review.json'), (p) => { const v = read(p); v.rounds.find((x) => x.round === 3).passes[0].envelope.payload.findings[0].line = 1267; put(p, v); }, /envelope conflicts with receipted pass/);
   mutateAndRefuse(join(ok.sDir, 'verification.review.json'), (p) => { const v = read(p); v.rounds.find((x) => x.round === 1).adjudication.adjudications[0].disposition = 'defer'; put(p, v); }, /adjudication review-r1 conflicts/);
+  // Finding 7: recovery refuses when verification.<stage>.json is missing even if verdict.json is final.
+  {
+    const verFile = join(ok.sDir, 'verification.review.json');
+    const savedVer = readFileSync(verFile);
+    rmSync(verFile);
+    const missingVer = runProver(ok);
+    writeFileSync(verFile, savedVer);
+    assert.equal(missingVer.status, 2);
+    assert.match(missingVer.stderr, /requires a usable verification\.review\.json/);
+  }
+  // Finding 4: unsafe ../ pass receipt name in run.json is refused before reading or snapshotting.
+  mutateAndRefuse(join(ok.sDir, 'run.json'), (p) => {
+    const r = read(p);
+    r.receipts.push({ kind: 'pass', file: '../escaped-receipt' });
+    put(p, r);
+  }, /unsafe pass receipt name/);
+  // Finding 9: exported RESULT_SCHEMAS_DIR pointing to permissive schemas cannot weaken recovery validation.
+  {
+    const permissiveSchemas = join(tmp, 'permissive-schemas');
+    mkdirSync(permissiveSchemas, { recursive: true });
+    for (const sf of ['result.envelope.schema.json', 'result.schema.json', 'result.reviewer.schema.json', 'result.challenger.schema.json', 'adjudication.schema.json', 'run.schema.json']) {
+      put(join(permissiveSchemas, sf), { type: 'object' });
+    }
+    const p3Path = join(ok.sDir, 'passes', `review-r3-${ok.sFinder}.json`);
+    const origP3 = readFileSync(p3Path);
+    const badP3 = read(p3Path);
+    badP3.unexpected_schema_bypass = true;
+    put(p3Path, badP3);
+    const permissiveCheck = spawnSync(process.execPath, [
+      join(support, 'validate-result-schemas.mjs'), 'envelope', p3Path, '--run-id', ok.sRunId, '--initiated-by', 'human',
+    ], { cwd: ok.sRepo, env: { ...env, RESULT_SCHEMAS_DIR: permissiveSchemas }, encoding: 'utf8' });
+    assert.equal(permissiveCheck.status, 0, 'permissive RESULT_SCHEMAS_DIR should accept mutated envelope when honored');
+    const recWithPermissive = spawnSync(process.execPath, [
+      prover, '--repo-root', ok.sRepo, '--tool-repo', toolRepo, '--run', join(ok.sDir, 'run.json'),
+      '--stage', 'review', '--round', '3', '--head', ok.h3,
+    ], { cwd: ok.sRepo, env: { ...env, RESULT_SCHEMAS_DIR: permissiveSchemas }, encoding: 'utf8' });
+    writeFileSync(p3Path, origP3);
+    assert.equal(recWithPermissive.status, 2, 'recovery must ignore exported RESULT_SCHEMAS_DIR and judge with closure schemas');
+    assert.match(recWithPermissive.stderr, /failed envelope validation/);
+  }
   writeFileSync(join(ok.sRepo, '.git/info/grafts'), `${ok.h3} ${ok.h1}\n`);
   let gr = runProver(ok); rmSync(join(ok.sRepo, '.git/info/grafts'), { force: true });
   assert.equal(gr.status, 2); assert.match(gr.stderr, /grafted history/);
@@ -961,7 +1012,7 @@ console.log('PASS: detached exact-head trusted finder execution, default and pin
     const before = hash(cu.sDir);
     const cur = runProver(cu, null, cu.h3, [], '3', 'review');
     assert.equal(cur.status, 0, cur.stderr);
-    assert.equal(JSON.parse(cur.stdout).historical_merge_base, cu.sBase);
+    assert.equal(JSON.parse(cur.stdout).recovered_findings[0].provenance_status, 'verified');
     assert.equal(hash(cu.sDir), before);
     console.log('PASS (edge case 1): recovers historical round after merge-mode catch-up followed by another recorded round');
   }

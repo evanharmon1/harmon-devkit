@@ -3,9 +3,10 @@
 // prove-retained-origin.mjs — recover and verify a retained confidence round
 // from an immutable, positively authenticated verifier closure extracted from
 // Git (the fetched default branch tip, or an operator-pinned commit or release
-// tag proven to be an ancestor of the default branch). Read-only (stdout JSON
-// only; never writes or mutates run files, never imports repo code from a
-// working tree).
+// tag proven to be an ancestor of the default branch). Fetches default-branch
+// objects into the tool repository (writing no refs) and extracts into private
+// temporary directories; never mutates run files, lane refs, or working trees,
+// and never imports repo code from a working tree.
 
 import { createHash } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
@@ -34,6 +35,7 @@ export const RECOVERY_KIND = 'trusted-closure-round-recovery'
 
 const CLOSURE_CAPABILITY_MARKER = '// dev-flow-recovery-closure: v1'
 const MAX_GIT_BUFFER = 16 * 1024 * 1024
+const GIT_NETWORK_TIMEOUT_MS = 30_000
 const CONFIDENCE_STAGES = new Set(['challenge', 'review'])
 const FINAL_OUTCOMES = new Set(['continue', 'converged', 'diverging', 'capped'])
 const VALID_STATUSES = new Set(['verified', 'corrected', 'unverified'])
@@ -99,9 +101,11 @@ function canonicalFile(filePath, label) {
 }
 
 // Inherit owner Git configuration (including approved safe.directory entries)
-// without adding trust or disabling hooks; strip only repo-targeting overrides.
-function gitEnv({ isolateDiff = false } = {}) {
-  const env = { ...process.env, GIT_NO_REPLACE_OBJECTS: '1' }
+// without adding trust or disabling hooks; strip repo-targeting and external
+// schema overrides and disable interactive Git prompts for every child process.
+function childEnv({ isolateDiff = false } = {}) {
+  const env = { ...process.env, GIT_NO_REPLACE_OBJECTS: '1', GIT_TERMINAL_PROMPT: '0' }
+  delete env.RESULT_SCHEMAS_DIR
   for (const k of Object.keys(env)) {
     if (/^GIT_(DIR|WORK_TREE|INDEX_FILE|COMMON_DIR|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|PREFIX)$/.test(k)) {
       delete env[k]
@@ -113,7 +117,7 @@ function gitEnv({ isolateDiff = false } = {}) {
   return env
 }
 
-function gitRaw(repoRoot, args, { encoding = 'utf8', allow = [0], isolateDiff = false } = {}) {
+function gitRaw(repoRoot, args, { encoding = 'utf8', allow = [0], isolateDiff = false, timeout } = {}) {
   const absRoot = canonicalDir(repoRoot, 'repoRoot')
   const res = spawnSync('git', [
     '--no-replace-objects',
@@ -121,9 +125,10 @@ function gitRaw(repoRoot, args, { encoding = 'utf8', allow = [0], isolateDiff = 
     ...args,
   ], {
     cwd: absRoot,
-    env: gitEnv({ isolateDiff }),
+    env: childEnv({ isolateDiff }),
     encoding: encoding === 'buffer' ? 'buffer' : 'utf8',
     maxBuffer: MAX_GIT_BUFFER,
+    ...(timeout !== undefined ? { timeout } : {}),
   })
   if (res.error || !allow.includes(res.status)) {
     let cmd = args[0] ?? ''
@@ -131,7 +136,7 @@ function gitRaw(repoRoot, args, { encoding = 'utf8', allow = [0], isolateDiff = 
       if (args[i] === '-c') { i += 1; continue }
       if (!args[i].startsWith('-')) { cmd = args[i]; break }
     }
-    const err = (res.stderr ? res.stderr.toString('utf8') : '').trim()
+    const err = (res.stderr ? res.stderr.toString('utf8') : '').trim() || res.error?.message || ''
     fail(`git ${cmd} failed (exit ${res.status ?? 'unknown'})${err ? `: ${err}` : ''}`)
   }
   return res
@@ -264,21 +269,24 @@ function indexVerified(list, label) {
 }
 
 // Shared governing-artifact selection used identically by both recovery and
-// publication verification so an indeterminate verdict.json written by a failed
-// later same-stage pass never masks an intact verification.<stage>.json.
+// publication verification: refuses when a same-stage verdict or stage
+// verification exists but neither is usable, and refuses when both are usable
+// and disagree on any finding.
 export function selectGoverningVerification(runDir, stage) {
   const verdictPath = join(runDir, 'verdict.json')
   const verificationPath = join(runDir, `verification.${stage}.json`)
 
   let verdict = null
+  let verdictSameStage = false
   let verdictUsable = false
   if (existsSync(verdictPath)) {
     verdict = readJsonLocal(verdictPath, 'verdict.json')
+    if (!verdict || typeof verdict !== 'object' || Array.isArray(verdict)) {
+      fail('verdict.json must be a JSON object')
+    }
+    verdictSameStage = verdict.stage === stage
     verdictUsable = Boolean(
-      verdict
-      && typeof verdict === 'object'
-      && !Array.isArray(verdict)
-      && verdict.stage === stage
+      verdictSameStage
       && FINAL_OUTCOMES.has(verdict.outcome)
       && Array.isArray(verdict.verified_findings)
       && !(verdict.diagnostics ?? []).some((d) => d?.level === 'reject'),
@@ -286,33 +294,46 @@ export function selectGoverningVerification(runDir, stage) {
   }
 
   let verification = null
+  const verificationExists = existsSync(verificationPath)
   let verificationUsable = false
-  if (existsSync(verificationPath)) {
+  if (verificationExists) {
     verification = readJsonLocal(verificationPath, `verification.${stage}.json`)
+    if (!verification || typeof verification !== 'object' || Array.isArray(verification)) {
+      fail(`verification.${stage}.json must be a JSON object`)
+    }
     verificationUsable = Boolean(
-      verification
-      && typeof verification === 'object'
-      && !Array.isArray(verification)
-      && verification.stage === stage
+      verification.stage === stage
       && Array.isArray(verification.rounds)
       && Array.isArray(verification.verified_findings)
       && !(verification.diagnostics ?? []).some((d) => d?.level === 'reject'),
     )
   }
 
-  const primary = verificationUsable ? verification : (verdictUsable ? verdict : null)
-  const primaryLabel = verificationUsable ? `verification.${stage}.json` : (verdictUsable ? 'verdict.json' : null)
-  const primaryPath = verificationUsable ? verificationPath : (verdictUsable ? verdictPath : null)
+  if ((verdictSameStage || verificationExists) && !verificationUsable && !verdictUsable) {
+    fail(`governing verification for stage ${stage} exists but is unusable (indeterminate or rejected)`)
+  }
+
+  const verificationById = verificationUsable
+    ? indexVerified(verification.verified_findings, `verification.${stage}.json`)
+    : null
+  const verdictById = verdictUsable
+    ? indexVerified(verdict.verified_findings, 'verdict.json')
+    : null
+  if (verificationById && verdictById) {
+    for (const id of new Set([...verificationById.keys(), ...verdictById.keys()])) {
+      const ve = verdictById.get(id)
+      const vire = verificationById.get(id)
+      if (!ve || !vire || canonicalJsonLocal(ve) !== canonicalJsonLocal(vire)) {
+        fail(`verdict.json and verification.${stage}.json disagree on finding ${id}`)
+      }
+    }
+  }
+
   return {
-    verdictPath,
-    verificationPath,
-    verdict,
-    verdictUsable,
     verification,
     verificationUsable,
-    primary,
-    primaryLabel,
-    primaryPath,
+    primary: verificationUsable ? verification : (verdictUsable ? verdict : null),
+    byId: verificationById ?? verdictById,
   }
 }
 
@@ -403,19 +424,18 @@ function listClosureEntriesFromCommit(toolRoot, commit) {
 function resolveDefaultBranchCommit(toolRoot) {
   const remoteUrl = gitText(toolRoot, ['remote', 'get-url', 'origin']).trim()
   if (!remoteUrl) fail('tool repository has no origin remote')
-  const symref = gitText(toolRoot, ['ls-remote', '--symref', 'origin', 'HEAD'])
-  const match = /^ref: (refs\/heads\/[^\s]+)\s+HEAD$/m.exec(symref)
-  if (!match) fail('origin has no resolvable default branch')
-  const defaultBranchRef = match[1]
-  const defaultTracking = `refs/remotes/origin/${defaultBranchRef.slice('refs/heads/'.length)}`
-  gitRaw(toolRoot, ['fetch', '--no-tags', 'origin', `+${defaultBranchRef}:${defaultTracking}`])
-  gitRaw(toolRoot, ['symbolic-ref', 'refs/remotes/origin/HEAD', defaultTracking])
-  const defaultCommit = gitText(toolRoot, ['rev-parse', '--verify', `${defaultTracking}^{commit}`]).trim()
-  if (!SHA40.test(defaultCommit)) fail(`default branch ${defaultTracking} did not resolve to a commit`)
-  return { defaultTracking, defaultCommit }
+  const symref = gitText(toolRoot, ['ls-remote', '--symref', 'origin', 'HEAD'], { timeout: GIT_NETWORK_TIMEOUT_MS })
+  const refMatch = /^ref: (refs\/heads\/[^\s]+)\s+HEAD$/m.exec(symref)
+  const oidMatch = /^([0-9a-f]{40})\s+HEAD$/m.exec(symref)
+  if (!refMatch || !oidMatch) fail('origin has no resolvable default branch')
+  const defaultBranchRef = refMatch[1]
+  const defaultCommit = oidMatch[1]
+  gitRaw(toolRoot, ['fetch', '--no-tags', '--no-write-fetch-head', 'origin', defaultBranchRef], { timeout: GIT_NETWORK_TIMEOUT_MS })
+  assertCommit(toolRoot, defaultCommit, `default branch ${defaultBranchRef}`)
+  return { defaultBranchRef, defaultCommit }
 }
 
-function resolveOperatorPin(toolRoot, verifierRef, defaultTracking, defaultCommit) {
+function resolveOperatorPin(toolRoot, verifierRef, defaultBranchRef, defaultCommit) {
   if (typeof verifierRef !== 'string' || !verifierRef) {
     fail('verifierRef must be a non-empty commit SHA or release tag')
   }
@@ -431,7 +451,7 @@ function resolveOperatorPin(toolRoot, verifierRef, defaultTracking, defaultCommi
     || verifierRef.includes('^')
     || verifierRef.includes(':')
   ) {
-    fail(`verifier pin ${JSON.stringify(verifierRef)} is refused; pin a 40-char commit SHA or release tag that is an ancestor of ${defaultTracking}`)
+    fail(`verifier pin ${JSON.stringify(verifierRef)} is refused; pin a 40-char commit SHA or release tag that is an ancestor of ${defaultBranchRef}`)
   }
 
   let pinnedCommit
@@ -453,7 +473,11 @@ function resolveOperatorPin(toolRoot, verifierRef, defaultTracking, defaultCommi
     ) {
       fail(`verifier pin ${JSON.stringify(verifierRef)} is not a valid commit SHA or release tag`)
     }
-    const lsOut = gitText(toolRoot, ['ls-remote', 'origin', `refs/tags/${tagName}`, `refs/tags/${tagName}^{}`]).trim()
+    const lsOut = gitText(
+      toolRoot,
+      ['ls-remote', 'origin', `refs/tags/${tagName}`, `refs/tags/${tagName}^{}`],
+      { timeout: GIT_NETWORK_TIMEOUT_MS },
+    ).trim()
     if (!lsOut) {
       fail(`verifier tag ${JSON.stringify(verifierRef)} does not exist on origin (branch names and local-only refs are refused)`)
     }
@@ -468,14 +492,14 @@ function resolveOperatorPin(toolRoot, verifierRef, defaultTracking, defaultCommi
     if (!candidateSha) fail(`verifier tag ${JSON.stringify(verifierRef)} did not resolve to a commit on origin`)
     const check = gitRaw(toolRoot, ['cat-file', '-t', candidateSha], { allow: [0, 128] })
     if (check.status !== 0 || check.stdout.trim() !== 'commit') {
-      fail(`verifier tag ${JSON.stringify(verifierRef)} (${candidateSha}) is not an ancestor commit of ${defaultTracking} (${defaultCommit})`)
+      fail(`verifier tag ${JSON.stringify(verifierRef)} (${candidateSha}) is not an ancestor commit of ${defaultBranchRef} (${defaultCommit})`)
     }
     pinnedCommit = candidateSha
   }
 
   const anc = gitRaw(toolRoot, ['merge-base', '--is-ancestor', pinnedCommit, defaultCommit], { allow: [0, 1] })
   if (anc.status !== 0) {
-    fail(`verifier pin ${JSON.stringify(verifierRef)} (${pinnedCommit}) is not an ancestor of default branch ${defaultTracking} (${defaultCommit}); a verifier from a lane branch or non-ancestor revision is refused`)
+    fail(`verifier pin ${JSON.stringify(verifierRef)} (${pinnedCommit}) is not an ancestor of default branch ${defaultBranchRef} (${defaultCommit}); a verifier from a lane branch or non-ancestor revision is refused`)
   }
   return pinnedCommit
 }
@@ -483,12 +507,12 @@ function resolveOperatorPin(toolRoot, verifierRef, defaultTracking, defaultCommi
 function extractTrustedClosure(toolRepoArg, verifierRef = null) {
   const toolRoot = canonicalDir(toolRepoArg, 'toolRepo')
   assertCleanGit(toolRoot)
-  const { defaultTracking, defaultCommit } = resolveDefaultBranchCommit(toolRoot)
+  const { defaultBranchRef, defaultCommit } = resolveDefaultBranchCommit(toolRoot)
   const verifierCommit = verifierRef !== null && verifierRef !== undefined
-    ? resolveOperatorPin(toolRoot, verifierRef, defaultTracking, defaultCommit)
+    ? resolveOperatorPin(toolRoot, verifierRef, defaultBranchRef, defaultCommit)
     : defaultCommit
 
-  const { sourcePrefix, entries } = listClosureEntriesFromCommit(toolRoot, verifierCommit)
+  const { entries } = listClosureEntriesFromCommit(toolRoot, verifierCommit)
   const closureDir = mkdtempSync(join(tmpdir(), 'devflow-recovery-closure-'))
   chmodSync(closureDir, 0o700)
   try {
@@ -504,17 +528,12 @@ function extractTrustedClosure(toolRepoArg, verifierRef = null) {
       writeFileSync(dest, bytes, { flag: 'wx', mode: entry.mode === '100755' ? 0o700 : 0o600 })
       manifestHash.update(`${entry.mode} ${entry.relPath}\0${sha256(bytes)}\n`, 'utf8')
     }
-    const closureSha256 = `sha256:${manifestHash.digest('hex')}`
     return {
       toolRoot,
       closureDir,
-      defaultTracking,
       defaultCommit,
       verifierCommit,
-      verifierPin: verifierRef ?? null,
-      sourcePrefix,
-      fileCount: entries.length,
-      closureSha256,
+      closureSha256: `sha256:${manifestHash.digest('hex')}`,
     }
   } catch (error) {
     rmSync(closureDir, { recursive: true, force: true })
@@ -522,14 +541,14 @@ function extractTrustedClosure(toolRepoArg, verifierRef = null) {
   }
 }
 
-function verifySelfExtractedClosure({ toolRepo, verifierCommit, defaultCommit, verifierPin, sourcePrefix, expectedClosureSha256 }) {
+function verifySelfExtractedClosure({ toolRepo, verifierCommit, defaultCommit, expectedClosureSha256 }) {
   const selfFile = realpathSync(fileURLToPath(import.meta.url))
   const selfClosureDir = realpathSync(join(dirname(selfFile), '../..'))
 
   // Never execute from inside any Git working tree.
   const insideWorkTree = spawnSync('git', ['--no-replace-objects', '-C', selfClosureDir, 'rev-parse', '--is-inside-work-tree'], {
     cwd: selfClosureDir,
-    env: gitEnv(),
+    env: childEnv(),
     encoding: 'utf8',
     maxBuffer: MAX_GIT_BUFFER,
   })
@@ -541,21 +560,11 @@ function verifySelfExtractedClosure({ toolRepo, verifierCommit, defaultCommit, v
   assertCleanGit(toolRoot)
   assertCommit(toolRoot, defaultCommit, 'verifier default commit')
   assertCommit(toolRoot, verifierCommit, 'verifier commit')
-  const trackedDefault = gitText(toolRoot, ['rev-parse', '--verify', 'refs/remotes/origin/HEAD^{commit}']).trim()
-  if (trackedDefault !== defaultCommit) {
-    fail(`verifier default commit ${defaultCommit} disagrees with origin/HEAD ${trackedDefault}`)
-  }
-  if (verifierPin === null && verifierCommit !== defaultCommit) {
-    fail(`unpinned recovery verifier commit ${verifierCommit} does not equal default branch tip ${defaultCommit}`)
-  }
   if (gitRaw(toolRoot, ['merge-base', '--is-ancestor', verifierCommit, defaultCommit], { allow: [0, 1] }).status !== 0) {
     fail(`verifier commit ${verifierCommit} is not an ancestor of default branch ${defaultCommit}`)
   }
 
-  const { sourcePrefix: actualPrefix, entries } = listClosureEntriesFromCommit(toolRoot, verifierCommit)
-  if (actualPrefix !== sourcePrefix) {
-    fail(`verifier closure prefix mismatch: expected ${sourcePrefix}, got ${actualPrefix}`)
-  }
+  const { entries } = listClosureEntriesFromCommit(toolRoot, verifierCommit)
 
   // Collect every physical file inside selfClosureDir (refusing symlinks and extras).
   const onDisk = []
@@ -597,9 +606,6 @@ function verifySelfExtractedClosure({ toolRepo, verifierCommit, defaultCommit, v
     toolRoot,
     verifierCommit,
     defaultCommit,
-    verifierPin,
-    sourcePrefix,
-    fileCount: entries.length,
     closureSha256: recomputedDigest,
   }
 }
@@ -624,7 +630,7 @@ function extractCommitBlobIfPresent(repoRoot, commit, relPath, destPath) {
   if (!Number.isSafeInteger(size) || size < 0 || size > MAX_FILE_BYTES) {
     fail(`${relPath} at ${commit} exceeds ${MAX_FILE_BYTES}-byte bound`)
   }
-  writeFileSync(destPath, gitRaw(repoRoot, ['cat-file', 'blob', oid], { encoding: 'buffer' }).stdout, { mode: 0o600 })
+  writeFileSync(destPath, gitRaw(repoRoot, ['cat-file', 'blob', oid], { encoding: 'buffer' }).stdout, { flag: 'wx', mode: 0o600 })
   return true
 }
 
@@ -709,6 +715,9 @@ async function runRecoveryWithClosure({
   const seenFindings = new Set()
   const passMetaByName = new Map()
   for (const r of (run.receipts ?? []).filter((e) => e.kind === 'pass')) {
+    if (typeof r.file !== 'string' || !SAFE_ID.test(r.file)) {
+      fail(`unsafe pass receipt name ${JSON.stringify(r.file)}`)
+    }
     if (seenPass.has(r.file)) fail(`duplicate pass receipt ${r.file}`)
     seenPass.add(r.file)
     const passPath = join(runDir, 'passes', `${r.file}.json`)
@@ -735,7 +744,7 @@ async function runRecoveryWithClosure({
     const v = spawnSync(
       process.execPath,
       [validatorPath, 'envelope', passPath, '--run-id', run.run_id, '--initiated-by', run.initiated_by],
-      { encoding: 'utf8', maxBuffer: MAX_GIT_BUFFER },
+      { env: childEnv(), encoding: 'utf8', maxBuffer: MAX_GIT_BUFFER },
     )
     if (v.error || v.status !== 0) fail(`receipted pass ${r.file} failed envelope validation`)
     if (!byRound.has(env.payload.round)) byRound.set(env.payload.round, [])
@@ -776,7 +785,7 @@ async function runRecoveryWithClosure({
         '--initiated-by',
         run.initiated_by,
       ],
-      { encoding: 'utf8', maxBuffer: MAX_GIT_BUFFER },
+      { env: childEnv(), encoding: 'utf8', maxBuffer: MAX_GIT_BUFFER },
     )
     if (av.error || av.status !== 0) fail(`adjudication ${stage}-r${rh.round} failed schema/pass binding validation`)
     adjudicationsByRound.set(rh.round, { path: adjPath, doc: adj })
@@ -793,38 +802,34 @@ async function runRecoveryWithClosure({
   const targetPasses = byRound.get(round)
   const adjudication = adjudicationsByRound.get(round).doc
 
-  // Cross-check governing verification artifacts using shared selection.
+  // Recovery requires a usable verification.<stage>.json; selectGoverningVerification
+  // already cross-checked any usable same-stage verdict.json.
   const gov = selectGoverningVerification(runDir, stage)
-  if (!gov.primary) {
-    fail(`no usable governing verdict.json or verification.${stage}.json for stage ${stage}`)
+  if (!gov.verificationUsable) {
+    fail(`recovery requires a usable verification.${stage}.json for stage ${stage}`)
   }
-  const governingSha256 = sha256(readFileSync(gov.primaryPath))
-  const governingById = indexVerified(gov.primary.verified_findings, gov.primaryLabel)
-  const verdictById = gov.verdictUsable ? indexVerified(gov.verdict.verified_findings, 'verdict.json') : null
-  const verificationById = gov.verificationUsable ? indexVerified(gov.verification.verified_findings, `verification.${stage}.json`) : null
+  const governingById = gov.byId
 
-  if (gov.verificationUsable) {
-    for (const rh of roundHeads) {
-      const vr = gov.verification.rounds.find((x) => x.round === rh.round)
-      if (!vr || vr.status !== 'complete' || vr.reviewed_head !== rh.head) {
-        fail(`verification.${stage}.json conflicts with receipted round ${rh.round}`)
+  for (const rh of roundHeads) {
+    const vr = gov.verification.rounds.find((x) => x.round === rh.round)
+    if (!vr || vr.status !== 'complete' || vr.reviewed_head !== rh.head) {
+      fail(`verification.${stage}.json conflicts with receipted round ${rh.round}`)
+    }
+    const roundPasses = byRound.get(rh.round)
+    if (!Array.isArray(vr.passes) || vr.passes.length !== roundPasses.length) {
+      fail(`verification.${stage}.json round ${rh.round} passes count conflicts with receipted passes`)
+    }
+    for (const rp of roundPasses) {
+      const vp = vr.passes.find((p) => p?.name === rp.name)
+      if (!vp || canonicalJson(vp.envelope) !== canonicalJson(rp.envelope)) {
+        fail(`verification.${stage}.json round ${rh.round} pass ${rp.name} envelope conflicts with receipted pass`)
       }
-      const roundPasses = byRound.get(rh.round)
-      if (!Array.isArray(vr.passes) || vr.passes.length !== roundPasses.length) {
-        fail(`verification.${stage}.json round ${rh.round} passes count conflicts with receipted passes`)
-      }
-      for (const rp of roundPasses) {
-        const vp = vr.passes.find((p) => p?.name === rp.name)
-        if (!vp || canonicalJson(vp.envelope) !== canonicalJson(rp.envelope)) {
-          fail(`verification.${stage}.json round ${rh.round} pass ${rp.name} envelope conflicts with receipted pass`)
-        }
-      }
-      // Bind earlier round dispositions to the adjudication captured by verification.<stage>.json.
-      if (vr.has_adjudication === true) {
-        const retainedAdj = adjudicationsByRound.get(rh.round).doc
-        if (!vr.adjudication || typeof vr.adjudication !== 'object' || canonicalJson(vr.adjudication) !== canonicalJson(retainedAdj)) {
-          fail(`adjudication ${stage}-r${rh.round} conflicts with governing verification.${stage}.json adjudication`)
-        }
+    }
+    // Bind earlier round dispositions to the adjudication captured by verification.<stage>.json.
+    if (vr.has_adjudication === true) {
+      const retainedAdj = adjudicationsByRound.get(rh.round).doc
+      if (!vr.adjudication || typeof vr.adjudication !== 'object' || canonicalJson(vr.adjudication) !== canonicalJson(retainedAdj)) {
+        fail(`adjudication ${stage}-r${rh.round} conflicts with governing verification.${stage}.json adjudication`)
       }
     }
   }
@@ -835,34 +840,23 @@ async function runRecoveryWithClosure({
     fail(`finding ${findingId} is not in ${stage}-r${round}`)
   }
 
-  const vRoundFindings = gov.verificationUsable
-    ? new Map((gov.verification.rounds.find((x) => x.round === round)?.findings ?? []).map((f) => [f.id, f]))
-    : null
+  const vRoundFindings = new Map(
+    (gov.verification.rounds.find((x) => x.round === round)?.findings ?? []).map((f) => [f.id, f]),
+  )
   const unverifiedIds = []
   for (const f of roundFindings) {
     if (!adjudicatedIds.has(f.id)) fail(`finding ${f.id} is missing from adjudication`)
     const ge = governingById.get(f.id)
     if (!ge) fail(`governing verification omits finding ${f.id}`)
-    if (verdictById && verificationById) {
-      const ve = verdictById.get(f.id)
-      const vire = verificationById.get(f.id)
-      if (!ve || !vire || canonicalJson(ve) !== canonicalJson(vire)) {
-        fail(`verdict.json and verification.${stage}.json disagree on finding ${f.id}`)
-      }
-    }
-    if (verificationById) {
-      const vire = verificationById.get(f.id)
-      const vrf = vRoundFindings?.get(f.id)
-      if (
-        !vire
-        || !vrf
-        || vrf.provenance_status !== vire.provenance_status
-        || vrf.verified_provenance !== vire.verified_provenance
-        || vrf.fingerprint_status !== vire.fingerprint_status
-        || vrf.verified_fingerprint !== vire.verified_fingerprint
-      ) {
-        fail(`verification.${stage}.json top-level and round entries disagree on finding ${f.id}`)
-      }
+    const vrf = vRoundFindings.get(f.id)
+    if (
+      !vrf
+      || vrf.provenance_status !== ge.provenance_status
+      || vrf.verified_provenance !== ge.verified_provenance
+      || vrf.fingerprint_status !== ge.fingerprint_status
+      || vrf.verified_fingerprint !== ge.verified_fingerprint
+    ) {
+      fail(`verification.${stage}.json top-level and round entries disagree on finding ${f.id}`)
     }
     if (ge.provenance_status === 'unverified' || ge.fingerprint_status === 'unverified') {
       unverifiedIds.push(f.id)
@@ -1016,11 +1010,9 @@ async function runRecoveryWithClosure({
 
     const snapReceipts = []
     const includedPasses = []
-    let transitionCount = 0
     for (let i = 0; i <= lastTargetIdx; i += 1) {
       const entry = allReceipts[i]
       if (entry.kind === 'transition') {
-        transitionCount += 1
         snapReceipts.push(entry)
       } else if (entry.kind === 'pass') {
         const meta = passMetaByName.get(entry.file)
@@ -1031,7 +1023,7 @@ async function runRecoveryWithClosure({
       }
     }
     for (const ip of includedPasses) {
-      writeFileSync(join(snapDir, 'passes', `${ip.name}.json`), readFileSync(ip.path), { mode: 0o600 })
+      writeFileSync(join(snapDir, 'passes', `${ip.name}.json`), readFileSync(ip.path), { flag: 'wx', mode: 0o600 })
     }
     // Copy retained adjudications for every included confidence stage/round.
     const copiedAdj = new Set()
@@ -1043,19 +1035,16 @@ async function runRecoveryWithClosure({
       if (copiedAdj.has(key)) continue
       const src = join(runDir, 'adjudications', key)
       if (existsSync(src)) {
-        writeFileSync(join(snapDir, 'adjudications', key), readFileSync(src), { mode: 0o600 })
+        writeFileSync(join(snapDir, 'adjudications', key), readFileSync(src), { flag: 'wx', mode: 0o600 })
         copiedAdj.add(key)
       }
     }
 
-    const snapTransitions = (run.stage_transitions ?? []).slice(0, transitionCount).map((t) => ({ ...t }))
-    if (snapTransitions.length > 0) snapTransitions[snapTransitions.length - 1].exit = null
     const snapSlotFailures = (run.slot_failures ?? []).filter(
       (sf) => sf.stage !== stage || sf.round <= round,
     )
     const snapRun = {
       ...JSON.parse(JSON.stringify(run)),
-      stage_transitions: snapTransitions,
       receipts: snapReceipts,
       slot_failures: snapSlotFailures,
       outcome: null,
@@ -1064,12 +1053,12 @@ async function runRecoveryWithClosure({
       evidence_comments: [],
       evidence_registrations: [],
     }
-    writeFileSync(join(snapDir, 'run.json'), `${JSON.stringify(snapRun, null, 2)}\n`, { mode: 0o600 })
-    writeFileSync(join(snapDir, 'policy.json'), readFileSync(join(runDir, 'policy.json')), { mode: 0o600 })
+    writeFileSync(join(snapDir, 'run.json'), `${JSON.stringify(snapRun, null, 2)}\n`, { flag: 'wx', mode: 0o600 })
+    writeFileSync(join(snapDir, 'policy.json'), readFileSync(join(runDir, 'policy.json')), { flag: 'wx', mode: 0o600 })
     const snapHeadsPath = join(snapDir, 'heads.json')
     const snapHistoryPath = join(snapDir, `history.${stage}.json`)
-    writeFileSync(snapHeadsPath, `${JSON.stringify(roundHeadsMap, null, 2)}\n`, { mode: 0o600 })
-    writeFileSync(snapHistoryPath, `${JSON.stringify(roundHistory, null, 2)}\n`, { mode: 0o600 })
+    writeFileSync(snapHeadsPath, `${JSON.stringify(roundHeadsMap, null, 2)}\n`, { flag: 'wx', mode: 0o600 })
+    writeFileSync(snapHistoryPath, `${JSON.stringify(roundHistory, null, 2)}\n`, { flag: 'wx', mode: 0o600 })
 
     // Extract .devflow.toml from historical merge base and reviewed head when present;
     // when absent at either/both, preserve built-in fallback without touching tool repo files.
@@ -1098,7 +1087,7 @@ async function runRecoveryWithClosure({
     ]
     const res = spawnSync(process.execPath, exitArgs, {
       cwd: closure.closureDir,
-      env: gitEnv(),
+      env: childEnv(),
       encoding: 'utf8',
       maxBuffer: MAX_GIT_BUFFER,
     })
@@ -1186,13 +1175,7 @@ async function runRecoveryWithClosure({
       schema: 1,
       kind: RECOVERY_KIND,
       verifier_commit: closure.verifierCommit,
-      verifier_default_commit: closure.defaultCommit,
-      verifier_pin: closure.verifierPin,
       verifier_closure_sha256: closure.closureSha256,
-      verifier_source_prefix: closure.sourcePrefix,
-      verifier_file_count: closure.fileCount,
-      historical_merge_base: historicalMergeBase,
-      governing_verification_sha256: governingSha256,
       recovered_findings: recoveredFindings,
     }
 
@@ -1207,13 +1190,7 @@ async function runRecoveryWithClosure({
       round,
       reviewed_head: head,
       verifier_commit: closure.verifierCommit,
-      verifier_default_commit: closure.defaultCommit,
-      verifier_pin: closure.verifierPin,
       verifier_closure_sha256: closure.closureSha256,
-      verifier_source_prefix: closure.sourcePrefix,
-      verifier_file_count: closure.fileCount,
-      historical_merge_base: historicalMergeBase,
-      governing_verification_sha256: governingSha256,
       recovered_findings: recoveredFindings,
       projection: {
         run_id: run.run_id,
@@ -1260,53 +1237,36 @@ export async function proveRetainedOrigin({
   const closure = extractTrustedClosure(normalizedToolRepo, verifierRef)
   try {
     const extractedProver = join(closure.closureDir, 'review/assets/prove-retained-origin.mjs')
-    const canDelegate = existsSync(extractedProver) && readFileSync(extractedProver, 'utf8').includes(CLOSURE_CAPABILITY_MARKER)
-    if (canDelegate) {
-      const workerArgs = [
-        extractedProver,
-        '--run-extracted-closure',
-        '--tool-repo', closure.toolRoot,
-        '--verifier-commit', closure.verifierCommit,
-        '--verifier-default-commit', closure.defaultCommit,
-        '--verifier-source-prefix', closure.sourcePrefix,
-        '--verifier-closure-sha256', closure.closureSha256,
-        '--repo-root', normalizedRepoRoot,
-        '--conductor-root', normalizedConductorRoot,
-        '--run', normalizedRunPath,
-        '--stage', stage,
-        '--round', String(round),
-        '--head', head,
-      ]
-      if (closure.verifierPin !== null) workerArgs.push('--verifier-pin', closure.verifierPin)
-      if (findingId !== null) workerArgs.push('--finding', findingId)
-      if (redactNarrative) workerArgs.push('--redact-narrative')
-      const res = spawnSync(process.execPath, workerArgs, {
-        cwd: closure.closureDir,
-        env: gitEnv(),
-        encoding: 'utf8',
-        maxBuffer: MAX_GIT_BUFFER,
-      })
-      if (res.error || res.status !== 0) {
-        const detail = (res.stderr || res.stdout || res.error?.message || '').trim()
-        fail(detail.replace(/^prove-retained-origin:\s*/, '') || `extracted closure worker failed (exit ${res.status ?? 'unknown'})`)
-      }
-      return JSON.parse(res.stdout)
+    if (!existsSync(extractedProver) || !readFileSync(extractedProver, 'utf8').includes(CLOSURE_CAPABILITY_MARKER)) {
+      fail(`trusted verifier closure at commit ${closure.verifierCommit} lacks the extracted recovery worker; pin a commit that includes it`)
     }
-
-    // Operator pinned an older ancestor commit/tag whose prove-retained-origin.mjs
-    // predates CLOSURE_CAPABILITY_MARKER: still execute dev-flow-exit.mjs,
-    // validate-result-schemas.mjs, and run-record.mjs strictly from closure.closureDir.
-    return await runRecoveryWithClosure({
-      closure,
-      repoRoot: normalizedRepoRoot,
-      conductorRoot: normalizedConductorRoot,
-      runPath: normalizedRunPath,
-      stage,
-      round,
-      head,
-      findingId,
-      redactNarrative,
+    const workerArgs = [
+      extractedProver,
+      '--run-extracted-closure',
+      '--tool-repo', closure.toolRoot,
+      '--verifier-commit', closure.verifierCommit,
+      '--verifier-default-commit', closure.defaultCommit,
+      '--verifier-closure-sha256', closure.closureSha256,
+      '--repo-root', normalizedRepoRoot,
+      '--conductor-root', normalizedConductorRoot,
+      '--run', normalizedRunPath,
+      '--stage', stage,
+      '--round', String(round),
+      '--head', head,
+    ]
+    if (findingId !== null) workerArgs.push('--finding', findingId)
+    if (redactNarrative) workerArgs.push('--redact-narrative')
+    const res = spawnSync(process.execPath, workerArgs, {
+      cwd: closure.closureDir,
+      env: childEnv(),
+      encoding: 'utf8',
+      maxBuffer: MAX_GIT_BUFFER,
     })
+    if (res.error || res.status !== 0) {
+      const detail = (res.stderr || res.stdout || res.error?.message || '').trim()
+      fail(detail.replace(/^prove-retained-origin:\s*/, '') || `extracted closure worker failed (exit ${res.status ?? 'unknown'})`)
+    }
+    return JSON.parse(res.stdout)
   } finally {
     rmSync(closure.closureDir, { recursive: true, force: true })
   }
@@ -1319,6 +1279,7 @@ export async function validatePublicationProvenance({
   conductorRoot = null,
   toolRepo = null,
   verifierRef = null,
+  reservedReplay = false,
   stage,
   round,
   head,
@@ -1352,7 +1313,7 @@ export async function validatePublicationProvenance({
 
   const gov = selectGoverningVerification(runDir, stage)
   if (!gov.primary) {
-    if (hasRecoveryPayload) fail(`recovery requires governing verdict.json or verification.${stage}.json`)
+    if (hasRecoveryPayload) fail(`recovery requires a usable verification.${stage}.json`)
     if (projection.narrative_redaction !== undefined) fail('narrative_redaction is only permitted with recovery')
     if (Array.isArray(projection.exit?.verified_findings)) {
       const byId = indexVerified(projection.exit.verified_findings, 'projection.exit')
@@ -1366,7 +1327,7 @@ export async function validatePublicationProvenance({
     return
   }
 
-  const byId = indexVerified(gov.primary.verified_findings, gov.primaryLabel)
+  const byId = gov.byId
   const unverifiedProvIds = []
   const unverifiedFpIds = []
   for (const f of retainedFindings) {
@@ -1410,15 +1371,26 @@ export async function validatePublicationProvenance({
     fail(`unsupported narrative_redaction mode ${JSON.stringify(projection.narrative_redaction)}`)
   }
 
-  // Only an explicit operator --verifier-ref CLI flag may pin an ancestor verifier;
-  // never let an untrusted body file downgrade the verifier commit.
+  // For a new publication, only an explicit operator --verifier-ref CLI flag may
+  // pin an ancestor verifier; never let an unreserved body downgrade the commit.
+  // For an already-reserved replay, re-derive at the recorded verifier_commit
+  // under the same ancestor-of-default check so a moving default branch does not
+  // wedge reconciliation.
+  let effectiveVerifierRef = verifierRef
+  if (reservedReplay && effectiveVerifierRef === null) {
+    const recordedCommit = projection.recovery.verifier_commit
+    if (typeof recordedCommit !== 'string' || !SHA40.test(recordedCommit)) {
+      fail('reserved recovery record is missing a valid 40-char verifier_commit')
+    }
+    effectiveVerifierRef = recordedCommit
+  }
   const effectiveConductor = conductorRoot ?? laneRoot
   const effectiveToolRepo = toolRepo ?? effectiveConductor
   const recomputed = await proveRetainedOrigin({
     repoRoot: laneRoot,
     conductorRoot: effectiveConductor,
     toolRepo: effectiveToolRepo,
-    verifierRef,
+    verifierRef: effectiveVerifierRef,
     runPath,
     stage,
     round,
@@ -1463,8 +1435,8 @@ if (isMain) {
     const allowedValueFlags = workerMode
       ? new Set([
         'repo-root', 'conductor-root', 'tool-repo', 'verifier-commit',
-        'verifier-default-commit', 'verifier-pin', 'verifier-source-prefix',
-        'verifier-closure-sha256', 'run', 'stage', 'round', 'head', 'finding',
+        'verifier-default-commit', 'verifier-closure-sha256', 'run',
+        'stage', 'round', 'head', 'finding',
       ])
       : new Set([
         'repo-root', 'conductor-root', 'tool-repo', 'verifier-ref',
@@ -1489,16 +1461,13 @@ if (isMain) {
     if (workerMode) {
       const required = [
         'tool-repo', 'verifier-commit', 'verifier-default-commit',
-        'verifier-source-prefix', 'verifier-closure-sha256',
-        'repo-root', 'run', 'stage', 'round', 'head',
+        'verifier-closure-sha256', 'repo-root', 'run', 'stage', 'round', 'head',
       ]
       if (required.some((k) => !opts[k]) || !/^[1-9][0-9]*$/.test(opts.round)) fail(usage)
       const closure = verifySelfExtractedClosure({
         toolRepo: opts['tool-repo'],
         verifierCommit: opts['verifier-commit'],
         defaultCommit: opts['verifier-default-commit'],
-        verifierPin: opts['verifier-pin'] ?? null,
-        sourcePrefix: opts['verifier-source-prefix'],
         expectedClosureSha256: opts['verifier-closure-sha256'],
       })
       const proof = await runRecoveryWithClosure({
