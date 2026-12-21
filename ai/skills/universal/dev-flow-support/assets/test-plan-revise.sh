@@ -3095,4 +3095,40 @@ jq -e '(.ready | map(.issue)) == [3] and (.waiting | map(.issue)) == [2, 4]
     fail "ready after the overlap is wrong: $ready_after"
 pass "an overlap is recorded between unprovisioned lanes and ready holds the later lane"
 
+# review-r3-codex-verification-1 (#2502): planPolicy preserves recorded operator_pins
+# verbatim (including duplicates) when no gate override is present, and appends only
+# gate pins not already recorded.
+node --input-type=module - "$writer" <<'NODE'
+import assert from 'node:assert/strict'
+import { pathToFileURL } from 'node:url'
+const { planPolicy } = await import(pathToFileURL(process.argv[2]))
+const basePolicy = {
+  rigor: { level: 'standard', source: 'default_rigor' },
+  rounds: { challenge: 3, review: 3, integration: 4, remediation: 4, min_rounds: 1, wall_clock_min: 720, full_gate_runs: null },
+  breadth: { max_agent_runs: 6, max_parallel_agents: 3, max_in_flight: 3 },
+  gates: { round_code: 'verify', round_docs: 'check', secret_scan: 'security:secrets', max_concurrent_full_gates: null },
+  strategy: { name: 'plan' },
+  roles: {
+    orchestrator: { tier: 'frontier' },
+    implementer: { tier: 'standard' },
+    challenger: { tier: 'frontier' },
+    reviewer: { tier: 'standard' },
+    integrator: { tier: 'economy' },
+  },
+  disclosures: [],
+}
+const unchanged = planPolicy(basePolicy, { operatorPins: ['dup-pin', 'dup-pin'] })
+assert.deepEqual(unchanged.operator_pins, ['dup-pin', 'dup-pin'])
+const withOverride = planPolicy(
+  {
+    ...basePolicy,
+    rounds: { ...basePolicy.rounds, full_gate_runs: 1 },
+    disclosures: [{ code: 'gate-budget-override', setting: 'full_gate_runs', value: '1', baseline: 'unbounded', source: 'operator' }],
+  },
+  { operatorPins: ['dup-pin', 'dup-pin'] },
+)
+assert.deepEqual(withOverride.operator_pins, ['dup-pin', 'dup-pin', 'gate full_gate_runs=1 (baseline unbounded; source operator)'])
+NODE
+pass "planPolicy preserves duplicated recorded operator_pins unchanged and appends new gate pins"
+
 echo "test-plan-revise: all cases passed"

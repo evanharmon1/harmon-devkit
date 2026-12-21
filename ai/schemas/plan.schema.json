@@ -315,7 +315,20 @@
             "integration": { "type": "integer", "minimum": 0 },
             "remediation": { "type": "integer", "minimum": 0 },
             "min_rounds": { "type": "integer", "minimum": 0 },
-            "wall_clock_min": { "type": "integer", "minimum": 1 }
+            "wall_clock_min": { "type": "integer", "minimum": 1 },
+            "full_gate_runs": { "type": ["integer", "null"], "minimum": 1, "maximum": 100 }
+          }
+        },
+        "gates": {
+          "description": "Optional full-gate concurrency ceiling and gate target names resolved for this plan.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["round_code", "round_docs", "secret_scan"],
+          "properties": {
+            "round_code": { "type": "string", "minLength": 1 },
+            "round_docs": { "type": "string", "minLength": 1 },
+            "secret_scan": { "type": "string", "minLength": 1 },
+            "max_concurrent_full_gates": { "type": ["integer", "null"], "minimum": 1, "maximum": 100 }
           }
         },
         "breadth": {

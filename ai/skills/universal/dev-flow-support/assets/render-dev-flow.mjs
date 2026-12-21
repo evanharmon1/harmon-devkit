@@ -584,6 +584,23 @@ function validatePolicyShape(policy, file) {
       )
     }
   }
+  if (policy.rounds.full_gate_runs !== undefined && policy.rounds.full_gate_runs !== null) {
+    const budget = policy.rounds.full_gate_runs
+    if (!(Number.isInteger(budget) && budget >= 1 && budget <= 100)) {
+      fail(`${file}: rounds.full_gate_runs, if present and non-null, must be an integer between 1 and 100`)
+    }
+  }
+  if (policy.gates !== undefined && policy.gates !== null) {
+    if (typeof policy.gates !== 'object' || Array.isArray(policy.gates)) {
+      fail(`${file}: gates, if present, must be an object`)
+    }
+    const maxConcurrent = policy.gates.max_concurrent_full_gates
+    if (maxConcurrent !== undefined && maxConcurrent !== null) {
+      if (!(Number.isInteger(maxConcurrent) && maxConcurrent >= 1 && maxConcurrent <= 100)) {
+        fail(`${file}: gates.max_concurrent_full_gates, if present and non-null, must be an integer between 1 and 100`)
+      }
+    }
+  }
   if (policy.disclosures !== undefined) {
     if (!Array.isArray(policy.disclosures)) fail(`${file}: disclosures, if present, must be an array`)
     for (const d of policy.disclosures) validateDisclosureEntry(d, file)
@@ -602,6 +619,7 @@ function validateDisclosureEntry(disclosure, file) {
   const fieldsByCode = {
     'off-profile-tier': ['code', 'role', 'tier', 'profile_tier', 'source'],
     'role-tier-floor': ['code', 'role', 'tier', 'implementer_tier', 'implementer_source'],
+    'gate-budget-override': ['code', 'setting', 'value', 'baseline', 'source'],
   }
   if (typeof disclosure.code !== 'string' || !Object.hasOwn(fieldsByCode, disclosure.code)) {
     fail(`${file}: each disclosures[] entry must be {kind: string, detail: string} or use a recognized policy-reader code`)
@@ -612,6 +630,13 @@ function validateDisclosureEntry(disclosure, file) {
   if (!exactFields || !stringFields) {
     fail(`${file}: disclosures[] ${disclosure.code} entry must contain exactly string fields {${fields.join(', ')}}`)
   }
+  if (
+    disclosure.code === 'gate-budget-override' &&
+    disclosure.setting !== 'full_gate_runs' &&
+    disclosure.setting !== 'max_concurrent_full_gates'
+  ) {
+    fail(`${file}: disclosures[] gate-budget-override setting must be full_gate_runs or max_concurrent_full_gates`)
+  }
 }
 
 function renderPolicyDisclosureEntry(disclosure) {
@@ -619,6 +644,10 @@ function renderPolicyDisclosureEntry(disclosure) {
     // Neutralized as one string: the joining ": " can complete a closing
     // keyword split across the two fields (kind "Fixes", detail "#12").
     return neutralizeMarkers(`${disclosure.kind}: ${disclosure.detail}`)
+  }
+  if (disclosure.code === 'gate-budget-override') {
+    return `gate ${neutralizeMarkers(disclosure.setting)} overridden to ${neutralizeMarkers(disclosure.value)} ` +
+      `(baseline ${neutralizeMarkers(disclosure.baseline)}; source ${neutralizeMarkers(disclosure.source)})`
   }
   if (disclosure.code === 'off-profile-tier') {
     return `${neutralizeMarkers(disclosure.role)} tier ${neutralizeMarkers(disclosure.tier)} is off-profile ` +

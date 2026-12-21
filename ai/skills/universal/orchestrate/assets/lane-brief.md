@@ -131,9 +131,24 @@ Do not infer, repair, or fabricate a missing value.
   **{{deadline}}**.
 - Breadth: max_agent_runs {{max-agent-runs}}, max_parallel_agents
   {{max-parallel-agents}}, max_in_flight {{max-in-flight}} (orchestrator-held).
+- Full-gate budget: **{{full-gate-budget}}**; post-budget fix-round gate
+  (the gate a fix round uses where the repository or the operator permits it
+  once the budget is spent): **{{post-budget-fix-gate}}**.
 - Strategy: **{{strategy}}** (source: {{strategy-source}}).
 - Role tiers: {{role-tiers}}.
 - Operator pins: {{operator-pins}}
+
+The full-gate budget above is a policy value the orchestrator follows (no
+separate admission command or push-gate enforcement is assumed here; the
+pre-push hook runs only the secret scan, and the round-push broker
+`review/assets/round-push.sh` runs `[gates].round_code` on a code push).
+A full-gate budget changes no repository push-gate requirement and a spent
+budget is never a verdict: when a push still requires the full gate and the
+budget is spent, stop and escalate unless the repository's agent instructions
+or an attributable operator instruction for this run permit substituting
+{{post-budget-fix-gate}}; if the full gate last ran red or indeterminate when
+the budget is spent, stop and report BLOCKED — never report a red gate as
+passing.
 
 Active `run.json.started_at` plus `wall_clock_min` is the only deadline source;
 do not restart the clock at dispatch or resume.

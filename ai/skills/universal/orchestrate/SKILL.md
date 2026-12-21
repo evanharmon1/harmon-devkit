@@ -1085,6 +1085,8 @@ table before their intended sections.
 | `{{min-rounds}}` | Selected rounds policy |
 | `{{wall-clock-min}}` | Selected rounds policy |
 | `{{deadline}}` | Active `run.json.started_at` plus `wall_clock_min` |
+| `{{full-gate-budget}}` | Resolved `[rounds.*].full_gate_runs` per-issue full-gate ceiling (or `unbounded`) |
+| `{{post-budget-fix-gate}}` | Lighter fix-round gate used where the repository or operator permits it once the per-issue full-gate budget is spent (`[gates].round_docs` + targeted tests + `[gates].secret_scan`, with PR CI authoritative) |
 | `{{max-agent-runs}}` | Selected breadth envelope |
 | `{{max-parallel-agents}}` | Selected breadth envelope |
 | `{{max-in-flight}}` | Selected breadth max_in_flight, defaulting to max_parallel_agents for older profiles |
@@ -2004,7 +2006,19 @@ A resumed session reads that record before re-running so it cannot spend the
 allowance again.
 
 Bound parallel implementers by `[breadth]` and strategy and heavy local stages
-by host capacity. Product, scope, consent, and safety decisions stop for a
+by host capacity. When resolved, `[gates].max_concurrent_full_gates` sets a
+per-slate concurrency ceiling on full gate runs (default unbounded beyond
+`max_parallel_agents`) and `[rounds.*].full_gate_runs` sets a per-issue
+full-gate budget (default unbounded so repositories that set neither key keep
+today's behavior). Where lane profiles in one slate record different values for
+`[gates].max_concurrent_full_gates`, the orchestrator follows the lowest. Both
+values are resolved policy the orchestrator follows (no separate admission
+command or push-gate enforcement is assumed here). A spent budget is a ceiling on work and never a verdict: if the full gate last ran red or
+indeterminate when the budget is spent, report the lane as blocked and escalate —
+never as passing. Pass operator values to `devflow-policy.mjs resolve` as
+`--full-gate-runs <n>` and `--max-concurrent-full-gates <n>`. An operator value
+supplied when resolving the lane's policy is recorded in the slate plan and
+disclosed in the pull request body's `policy-disclosure` block. Product, scope, consent, and safety decisions stop for a
 human; re-scoping requires two traces.
 A human *task* is not such a decision: when a lane reports a step only a human
 can do, queue it for its collector (`track-work` §5): an action for the

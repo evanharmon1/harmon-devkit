@@ -124,6 +124,14 @@ export function buildBriefValues({ plan, lane, facts, nonce, at, generation, act
           `${fenceMark}text\n${lines.join('\n')}\n${fenceMark}`
       }).join('')
     : ''
+  const fullGateRuns = profile.caps?.full_gate_runs ?? null
+  const roundCodeLabel = profile.gates?.round_code ? `task ${profile.gates.round_code}` : '[gates].round_code'
+  const roundDocsLabel = profile.gates?.round_docs ? `task ${profile.gates.round_docs}` : '[gates].round_docs'
+  const secretScanLabel = profile.gates?.secret_scan ? `task ${profile.gates.secret_scan}` : '[gates].secret_scan'
+  const fullGateBudgetText = fullGateRuns === null
+    ? `unbounded (every code round runs ${roundCodeLabel})`
+    : `${fullGateRuns} full gate run(s) per issue (${roundCodeLabel})`
+  const postBudgetFixGateText = `${roundDocsLabel} + targeted tests for touched files + ${secretScanLabel} (PR CI remains authoritative)`
   const deadline = new Date(Date.parse(at) + profile.caps.wall_clock_min * 60000).toISOString().replace(/\.000Z$/, 'Z')
   const projection = `rigor ${profile.rigor} (${profile.rigor_source}); caps ${JSON.stringify(profile.caps)}; breadth ${JSON.stringify(profile.breadth)}; tiers ${JSON.stringify(profile.role_tiers)}; strategy ${profile.strategy} (${profile.strategy_source}); projection file ${runDir}/policy.json`
   const sentinelPrefixes = { ready: 'MERGE-READY', handoff: 'DRAFT-PUBLISHED', blocked: 'BLOCKED' }
@@ -161,6 +169,7 @@ export function buildBriefValues({ plan, lane, facts, nonce, at, generation, act
     rigor: profile.rigor, 'rigor-source': profile.rigor_source,
     ...Object.fromEntries(['challenge', 'review', 'integration', 'remediation'].map((key) => [`${key}-cap`, String(profile.caps[key])])),
     'min-rounds': String(profile.caps.min_rounds), 'wall-clock-min': String(profile.caps.wall_clock_min), deadline,
+    'full-gate-budget': fullGateBudgetText, 'post-budget-fix-gate': postBudgetFixGateText,
     'max-in-flight': String(profile.breadth.max_in_flight),
     'max-agent-runs': String(profile.breadth.max_agent_runs), 'max-parallel-agents': String(profile.breadth.max_parallel_agents),
     strategy: profile.strategy, 'strategy-source': profile.strategy_source,

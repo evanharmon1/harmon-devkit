@@ -2201,6 +2201,12 @@ export function lanePolicyProjection(plan, lane, policyFile) {
   projected.rigor_source = profile.rigor_source
   const expected = { ...profile, breadth: { ...profile.breadth,
     max_in_flight: profile.breadth.max_in_flight ?? profile.breadth.max_parallel_agents } }
+  if (Object.hasOwn(expected.caps, 'full_gate_runs') && !Object.hasOwn(projected.caps, 'full_gate_runs')) {
+    projected.caps = { ...projected.caps, full_gate_runs: policy.rounds.full_gate_runs ?? null }
+  }
+  if (expected.gates === undefined && projected.gates !== undefined && (projected.gates.max_concurrent_full_gates ?? null) === null) {
+    delete projected.gates
+  }
   if (canonicalJson(projected) !== canonicalJson(expected)) {
     throw new Refusal('--policy does not match the lane profile in the last validated plan revision')
   }
@@ -2382,18 +2388,38 @@ export function planPolicy(policy, { strategySource = policy?.strategy?.chosen_b
     if (typeof tier !== 'string') fail(`no roles.${role}.tier`)
     role_tiers[role] = tier
   }
+  const caps = Object.fromEntries(['challenge', 'review', 'integration', 'remediation', 'min_rounds', 'wall_clock_min'].map((k) => [k, rounds[k]]))
+  if (rounds.full_gate_runs !== undefined && rounds.full_gate_runs !== null) {
+    caps.full_gate_runs = rounds.full_gate_runs
+  }
+  const gates = policy?.gates
+    ? {
+        round_code: policy.gates.round_code,
+        round_docs: policy.gates.round_docs,
+        secret_scan: policy.gates.secret_scan,
+        max_concurrent_full_gates: policy.gates.max_concurrent_full_gates ?? null,
+      }
+    : undefined
+  const gateOverridePins = (Array.isArray(policy?.disclosures) ? policy.disclosures : [])
+    .filter((entry) => entry?.code === 'gate-budget-override')
+    .map((entry) => `gate ${entry.setting}=${entry.value} (baseline ${entry.baseline}; source ${entry.source})`)
+  const mergedPins = [...operatorPins]
+  for (const pin of gateOverridePins) {
+    if (!mergedPins.includes(pin)) mergedPins.push(pin)
+  }
   return {
     rigor: policy.rigor.level,
     // The projection names its own source for an operator or label choice;
     // `chosen_by: null` is the reader's statement that the default applied.
     rigor_source: policy.rigor.source ?? policy.rigor.chosen_by ?? 'default_rigor',
-    caps: Object.fromEntries(['challenge', 'review', 'integration', 'remediation', 'min_rounds', 'wall_clock_min'].map((k) => [k, rounds[k]])),
+    caps,
+    ...(gates !== undefined ? { gates } : {}),
     breadth: { max_agent_runs: breadth.max_agent_runs, max_parallel_agents: breadth.max_parallel_agents,
       max_in_flight: breadth.max_in_flight ?? breadth.max_parallel_agents },
     strategy: policy.strategy.name,
     strategy_source: strategySource,
     role_tiers,
-    operator_pins: operatorPins,
+    operator_pins: mergedPins,
   }
 }
 

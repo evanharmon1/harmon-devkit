@@ -36,6 +36,7 @@ required_placeholders=(
     '{{deadline}}'
     '{{default-branch}}'
     '{{file-scope-fence}}'
+    '{{full-gate-budget}}'
     '{{gate-bounds-override}}'
     '{{gate-commands}}'
     '{{generation}}'
@@ -56,6 +57,7 @@ required_placeholders=(
     '{{min-rounds}}'
     '{{operator-pins}}'
     '{{policy-projection}}'
+    '{{post-budget-fix-gate}}'
     '{{pr-title}}'
     '{{ready-sentinel}}'
     '{{record-directory}}'
@@ -1613,3 +1615,31 @@ if grep -Fq -- 'Copy the Resolved policy disclosure block above verbatim into th
     fail "lane-brief still instructs copying Resolved policy disclosure verbatim by hand"
 fi
 echo 'PASS: lane-brief requires rendered policy-disclosure publication and check'
+
+# harmon-devkit#2502: lane-brief.md carries the per-issue full-gate budget,
+# post-budget fix-round gate, and spent-budget-red rule as orchestrator-followed
+# policy without naming unshipped commands or a per-slate concurrency line.
+for required in \
+    'Full-gate budget:' \
+    'post-budget fix-round gate (the gate a fix round uses where the repository or the operator permits it once the budget is spent):' \
+    'policy value the orchestrator follows' \
+    'the pre-push hook runs only the secret scan, and the round-push broker' \
+    'A full-gate budget changes no repository push-gate requirement and a spent budget is never a verdict' \
+    'stop and escalate unless the repository'\''s agent instructions or an attributable operator instruction for this run permit substituting' \
+    'never report a red gate as passing'; do
+    grep -Fq -- "$required" <(tr '\n' ' ' <"$rendered_file" | tr -s '[:space:]' ' ') ||
+        fail "lane-brief omits full-gate budget contract: $required"
+done
+for forbidden in \
+    'concurrent full gates:' \
+    '{{max-concurrent-full-gates}}' \
+    'push-time hooks still run' \
+    'Only full gate runs wait on the slate'\''s concurrency ceiling' \
+    'gate-slots.json' \
+    'run-record.mjs gate' \
+    'plan-revise.mjs gate-override'; do
+    if grep -Fq -- "$forbidden" <(tr '\n' ' ' <"$rendered_file" | tr -s '[:space:]' ' '); then
+        fail "lane-brief must not reference deleted admission/override/concurrency contract: $forbidden"
+    fi
+done
+echo 'PASS: lane-brief carries full-gate budget policy without unshipped enforcement claims'

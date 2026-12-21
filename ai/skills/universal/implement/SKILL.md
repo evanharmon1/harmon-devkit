@@ -374,8 +374,15 @@ Two further obligations that are easy to defer and expensive to defer:
 ## 5. Definition-of-done gate
 
 When the change feels complete, run the repo's definition-of-done gate —
-`task verify` where it exists — and loop edit → verify until it is green.
-Actually run it and read the exit code; "should pass" is not a result.
+`task verify` (`[gates].round_code`) where it exists — and loop edit → verify
+until it is green, within any resolved `[rounds.*].full_gate_runs` ceiling
+(default unbounded). Actually run it and read the exit code; "should pass" is
+not a result.
+
+Any resolved `[rounds.*].full_gate_runs` or `[gates].max_concurrent_full_gates`
+value is policy the orchestrator and agent follow, never enforced by a separate
+command; see step 8's **Gate the exact commit that will travel** rule for what
+a spent budget permits and when to escalate.
 
 Never `--no-verify`, never weaken or disable a gate, hook, linter, or test to
 get a change through. If a gate is wrong, fix the gate as part of the work and
@@ -709,11 +716,23 @@ publishing.
   after step 5's verify but before step 7 is not re-verified by step 7 alone.
   Where anything changed since `task verify` last ran, re-run it with a
   **clean tree**, so it cannot pass on the strength of uncommitted or
-  untracked files the push would then omit. Where the fix followed a step 7
-  **security** finding, also re-run `task security` against that same
-  commit — a security-only marker never authorizes code changed after the
-  last green definition-of-done gate, and `task verify` does not itself
-  exercise the security checks.
+  untracked files the push would then omit. A resolved full-gate budget
+  (`[rounds.*].full_gate_runs`) is a ceiling on how many times the full gate
+  is run for an issue and changes no gate requirement: when a push still
+  requires the full gate under the repository's policy and the budget is
+  spent, stop and escalate (do not push and do not substitute a lighter gate
+  on your own). A lighter gate (`[gates].round_docs` plus targeted tests for
+  touched files plus `[gates].secret_scan`) covers that push only where the
+  repository's agent instructions, or an attributable operator instruction for
+  this run, say a spent budget permits it — then gate the changed commit on
+  that lighter gate with a **clean tree** and record in the pull request body
+  which commit the last full gate ran on, what changed since, and whose
+  instruction permits it. If the last full gate was red or indeterminate, a
+  spent budget means blocked (a lighter gate never turns a red full gate into
+  a pass). Where the fix followed a step 7 **security** finding, still re-run
+  `task security` against that same commit — a security-only marker never
+  authorizes code changed after the last green definition-of-done gate, and
+  `task verify` does not itself exercise the security checks.
 - Conventional-commit message and PR title, per the repo's commitlint config.
   Watch for repo-specific title rules that gate a release — harmon-init
   requires a `fix:`/`feat:` title on any PR touching `template/`, and its

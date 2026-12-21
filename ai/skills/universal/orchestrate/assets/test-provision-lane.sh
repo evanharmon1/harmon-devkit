@@ -40,7 +40,7 @@ const support = resolve(assets, '../../dev-flow-support/assets')
 const writer = join(support, 'run-record.mjs')
 const validator = join(support, 'validate-result-schemas.mjs')
 const command = join(assets, 'provision-lane.mjs')
-const { chainDigest } = await import(writer)
+const { chainDigest, planPolicy } = await import(writer)
 const { buildBriefValues, renderBrief, assertDisjointFences } = await import(join(assets, 'lane-brief-values.mjs'))
 const { resolvePolicy, validateResolvedPolicy } = await import(join(support, 'devflow-policy.mjs'))
 const { parseToml } = await import(join(support, 'lib/toml-lite.mjs'))
@@ -2011,5 +2011,195 @@ const plant = (dir, marker) => writeFileSync(join(dir, 'fnmatch.py'), `open(${JS
   assert.equal(isReactivatedLane(shape(plan(lane('run-one', 2, 'fix/2'), 101), reused), reused, reused.lanes[0], f.root, 's'), false,
     'a lane name reused for another issue is not a reactivation')
   console.log('PASS: a reactivation needs a recorded reactivate of the same lane, issue, branch and bound PR')
+}
+{
+  // harmon-devkit#2502 (AC3, AC4, challenge r1 findings 1 & 6, challenge r2 findings 3, 4 & 9):
+  // Own the fixture policy TOML here rather than reading the repository's live .devflow.toml.
+  const gateFixtureToml = `
+schema_version = 2
+default_rigor = "thorough"
+default_strategy = "plan"
+rigor_order = ["cursory", "light", "standard", "thorough", "deep", "forensic"]
+tier_order = ["micro", "economy", "standard", "frontier", "apex"]
+
+[rigor.thorough]
+rounds = "thorough"
+breadth = "thorough"
+orchestrator_tier = "apex"
+implementer_tier = "frontier"
+challenger_tier = "apex"
+reviewer_tier = "frontier"
+integrator_tier = "economy"
+tier_escalation = true
+
+[rounds.thorough]
+challenge = 4
+review = 4
+integration = 5
+remediation = 5
+min_rounds = 1
+wall_clock_min = 60
+
+[breadth.thorough]
+max_agent_runs = 12
+max_parallel_agents = 3
+challenge_finders = 1
+review_finders = 1
+
+[gates]
+round_code = "verify"
+round_docs = "check"
+secret_scan = "security:secrets"
+pre_pr = "security"
+docs_only_paths = ["docs/**", "specs/**", "*.md"]
+
+[convergence]
+converged = { all = [ { predicate = "no_gating_findings" } ] }
+diverging = { any = [ { predicate = "count_rising", increases = 2 } ] }
+
+[role.orchestrator]
+tier = "apex"
+families = ["claude", "gpt"]
+
+[role.implementer]
+tier = "frontier"
+families = ["claude", "gpt", "gemini"]
+harnesses = ["claude-code", "codex-cli", "antigravity"]
+
+[role.challenger]
+tier = "apex"
+families = ["gpt", "claude", "gemini"]
+harnesses = ["codex-cli", "claude-code"]
+
+[role.reviewer]
+tier = "frontier"
+families = ["gpt", "claude", "gemini"]
+harnesses = ["codex-cli", "claude-code"]
+
+[role.integrator]
+tier = "economy"
+families = ["claude", "gpt"]
+harnesses = ["claude-code"]
+
+[stage.challenge]
+finders = ["codex-adversarial"]
+
+[stage.review]
+finders = ["codex-verification"]
+
+[stage.integration]
+finder = [
+  { id = "codex-cloud", trigger = "@codex review", completion = { kind = "comment", actor_id = 199175422, body = "Reviewed commit:" }, gates = true, carry = "identity" },
+]
+review_trigger = "after-ci"
+
+[strategy.plan]
+topology = "single-agent"
+planning = "explicit"
+delegation = "optional"
+human_gates = []
+description = "Plan first"
+
+[review_guidelines]
+file = "docs/review-guidelines.md"
+challenge_focus = ""
+review_focus = ""
+`
+  // 1) A lane provisioned with a per-issue full-gate budget and concurrency ceiling
+  //    produces a brief that passes brief.envelope.schema.json validation and carries
+  //    only the per-issue budget (no per-slate concurrency line).
+  const cappedResolved = resolvePolicy(parseToml(gateFixtureToml), {
+    rigor: 'thorough', rigorSource: 'operator', tierOverrides: { implementer: 'frontier' },
+    fullGateRuns: 1, maxConcurrentFullGates: 1,
+  })
+  const cappedProjected = planPolicy(cappedResolved)
+  assert.equal(cappedProjected.caps.full_gate_runs, 1)
+  assert.equal(cappedProjected.gates.max_concurrent_full_gates, 1)
+  assert.equal(cappedProjected.gates.round_code, 'verify')
+  {
+    const f = fixture()
+    f.plan.policy = cappedProjected
+    f.plan.lane_profiles = [{ lane: f.lane.lane, policy: structuredClone(cappedProjected) }]
+    f.plan.dispatcher.parallel_cap = cappedProjected.breadth.max_parallel_agents
+    f.plan.lanes[0].expansions = []
+    const capRevisions = []
+    const capContent = { seq: 0, at, reason: 'capped genesis', plan: structuredClone(f.plan) }
+    capRevisions.push({ ...capContent, prev_digest: 'genesis', digest: chainDigest(capContent, 'genesis') })
+    writeFileSync(f.planFile, JSON.stringify({ schema: 1, slate_id: 's', revisions: capRevisions }))
+    execFileSync(process.execPath, [validator, 'plan', f.planFile], { cwd: f.repo, stdio: 'inherit' })
+    writeFileSync(f.policyFile, JSON.stringify(cappedResolved))
+    const provResult = JSON.parse(node(f.repo, command, [
+      '--slate', 's', '--session', 'owner', '--owner-token', f.token, '--lane', f.lane.lane,
+      '--facts', f.factsFile, '--policy', f.policyFile, '--nonce', 'b1', '--at', at,
+    ]))
+    execFileSync(process.execPath, [validator, 'brief', provResult.brief_path], { cwd: f.repo, stdio: 'inherit' })
+    const provBrief = readFileSync(provResult.brief_path, 'utf8')
+    assert.ok(provBrief.includes('1 full gate run(s) per issue (task verify)'))
+    assert.ok(provBrief.includes('task check + targeted tests for touched files + task security:secrets (PR CI remains authoritative)'))
+    assert.ok(!provBrief.includes('concurrent full gate'))
+    console.log('PASS: provisioning a lane with full_gate_runs and max_concurrent_full_gates validates against brief.envelope.schema.json')
+  }
+
+  // 2) Challenge r1 finding 6: planPolicy keeps the repository's resolved gate target names
+  //    even when no ceiling is set, and a provisioned brief prints those custom targets.
+  const customDoc = parseToml(gateFixtureToml)
+  customDoc.gates.round_code = 'verify:custom'
+  customDoc.gates.round_docs = 'check:custom'
+  customDoc.gates.secret_scan = 'secrets:custom'
+  const customResolved = resolvePolicy(customDoc, {
+    rigor: 'thorough', rigorSource: 'operator', tierOverrides: { implementer: 'frontier' },
+  })
+  assert.equal(customResolved.rounds.full_gate_runs, null)
+  assert.equal(customResolved.gates.max_concurrent_full_gates, null)
+  const customProjected = planPolicy(customResolved)
+  assert.deepEqual(customProjected.gates, {
+    round_code: 'verify:custom',
+    round_docs: 'check:custom',
+    secret_scan: 'secrets:custom',
+    max_concurrent_full_gates: null,
+  })
+  {
+    const f = fixture()
+    f.plan.policy = customProjected
+    f.plan.lane_profiles = [{ lane: f.lane.lane, policy: structuredClone(customProjected) }]
+    f.plan.dispatcher.parallel_cap = customProjected.breadth.max_parallel_agents
+    f.plan.lanes[0].expansions = []
+    const customRevisions = []
+    const customContent = { seq: 0, at, reason: 'custom gate targets without ceilings', plan: structuredClone(f.plan) }
+    customRevisions.push({ ...customContent, prev_digest: 'genesis', digest: chainDigest(customContent, 'genesis') })
+    writeFileSync(f.planFile, JSON.stringify({ schema: 1, slate_id: 's', revisions: customRevisions }))
+    execFileSync(process.execPath, [validator, 'plan', f.planFile], { cwd: f.repo, stdio: 'inherit' })
+    writeFileSync(f.policyFile, JSON.stringify(customResolved))
+    const customResult = JSON.parse(node(f.repo, command, [
+      '--slate', 's', '--session', 'owner', '--owner-token', f.token, '--lane', f.lane.lane,
+      '--facts', f.factsFile, '--policy', f.policyFile, '--nonce', 'c1', '--at', at,
+    ]))
+    execFileSync(process.execPath, [validator, 'brief', customResult.brief_path], { cwd: f.repo, stdio: 'inherit' })
+    const customBrief = readFileSync(customResult.brief_path, 'utf8')
+    assert.ok(customBrief.includes('unbounded (every code round runs task verify:custom)'))
+    assert.ok(customBrief.includes('task check:custom + targeted tests for touched files + task secrets:custom (PR CI remains authoritative)'))
+    assert.ok(!customBrief.includes('every code round runs task verify)'))
+    console.log('PASS: custom round_code without ceilings is preserved in planPolicy and rendered in the provisioned brief')
+  }
+
+  // 3) Challenge r2 finding 4: a profile with no gates object (plan written before this
+  //    change) names the policy keys and never falls back to default task names.
+  {
+    const f = fixture()
+    const legacyPlan = structuredClone(f.plan)
+    delete legacyPlan.policy.gates
+    delete legacyPlan.lane_profiles[0].policy.gates
+    const { values } = buildBriefValues({
+      plan: legacyPlan, lane: f.lane, facts: f.facts,
+      nonce: 'legacy-gates', at, generation: 1, active: '/tmp/active.json', runDir: '/tmp/run', defaultBranch: 'main',
+    })
+    assert.equal(values['full-gate-budget'], 'unbounded (every code round runs [gates].round_code)')
+    assert.equal(values['post-budget-fix-gate'], '[gates].round_docs + targeted tests for touched files + [gates].secret_scan (PR CI remains authoritative)')
+    assert.ok(!values['full-gate-budget'].includes('task verify'))
+    assert.ok(!values['post-budget-fix-gate'].includes('task check'))
+    assert.ok(!values['post-budget-fix-gate'].includes('task security:secrets'))
+    assert.equal(Object.hasOwn(values, 'max-concurrent-full-gates'), false)
+    console.log('PASS: profile without gates names policy keys and never falls back to default task names')
+  }
 }
 NODE
