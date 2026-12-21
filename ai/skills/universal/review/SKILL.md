@@ -690,7 +690,11 @@ checkout.**
    ruling file afterwards. `close` refuses `--ruling` for any outcome other
    than `abandoned`, for an empty, missing, or non-regular ruling file, and on
    a conflicting retry of an already-closed run; `run-record.mjs intervention`
-   refuses any `--note` carrying the abandonment ruling prefix. An abandoned
+   refuses any `--note` carrying the abandonment ruling prefix. On an identical
+   retry of an already-closed run, a ruling file that was in the archived
+   orchestrator attempt directory is read from its archived copy under
+   `dev-flow-v2/runs/<run-id>/orchestrator/`; any other missing ruling file is
+   still refused. An abandoned
    run can never be promoted (`promote`, `takeover`, `takeover-promote`, and
    schema promotion checks all refuse it). A run abandoned this way that has no
    published evidence comment at all is not picked up by the retro statistics
