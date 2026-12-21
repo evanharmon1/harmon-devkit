@@ -2015,9 +2015,10 @@ today's behavior). Where lane profiles in one slate record different values for
 values are resolved policy the orchestrator follows (no separate admission
 command or push-gate enforcement is assumed here). A spent budget is a ceiling on work and never a verdict: if the full gate last ran red or
 indeterminate when the budget is spent, report the lane as blocked and escalate —
-never as passing. An operator value supplied when resolving the lane's policy is
-recorded in the slate plan and disclosed in the pull request body's
-`policy-disclosure` block. Product, scope, consent, and safety decisions stop for a
+never as passing. Pass operator values to `devflow-policy.mjs resolve` as
+`--full-gate-runs <n>` and `--max-concurrent-full-gates <n>`. An operator value
+supplied when resolving the lane's policy is recorded in the slate plan and
+disclosed in the pull request body's `policy-disclosure` block. Product, scope, consent, and safety decisions stop for a
 human; re-scoping requires two traces.
 A human *task* is not such a decision: when a lane reports a step only a human
 can do, queue it for its collector (`track-work` §5): an action for the

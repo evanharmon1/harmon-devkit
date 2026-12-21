@@ -2403,7 +2403,10 @@ export function planPolicy(policy, { strategySource = policy?.strategy?.chosen_b
   const gateOverridePins = (Array.isArray(policy?.disclosures) ? policy.disclosures : [])
     .filter((entry) => entry?.code === 'gate-budget-override')
     .map((entry) => `gate ${entry.setting}=${entry.value} (baseline ${entry.baseline}; source ${entry.source})`)
-  const mergedPins = [...new Set([...operatorPins, ...gateOverridePins])]
+  const mergedPins = [...operatorPins]
+  for (const pin of gateOverridePins) {
+    if (!mergedPins.includes(pin)) mergedPins.push(pin)
+  }
   return {
     rigor: policy.rigor.level,
     // The projection names its own source for an operator or label choice;
