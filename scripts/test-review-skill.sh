@@ -292,9 +292,9 @@ for text in 'The role agents assemble the pass for every `labelled-text` finder'
     'Append the pass receipt, then verify.' 'never writes `run.json`' \
     'One command decides whether a pass is accepted: `dev-flow-support/assets/run-record.mjs receipt`, run by the owner of the run record' \
     'Never repair, complete, or unwrap that text.' \
-    'it compares the finder, slot, round, and head in it with what it dispatched, and a mismatch is a refusal with nothing recorded' \
-    'first look whether the run already holds a pass for this stage, round, and slot' \
-    'the envelope was accepted: remove the cause and run the same bytes again. Never ask for a new envelope then, and never record the slot as failed.' \
+    'it compares every fact the finder had to copy, the producer included' \
+    '**A receipted pass stands** for its stage, round, and slot.' \
+    '**Otherwise act on the cause a refusal names.** Only when the envelope itself is refused' \
     'the fallback list, which only `record-pass.sh` checks' \
     'a finder without a clock copies that time into `produced_at`' \
     '{"kind": "pass", "file": "<stage>-r<round>-<slot>"}' 'is an **orphan**' \

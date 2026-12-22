@@ -341,18 +341,17 @@ the dispatcher's comparison below and the fallback list, which only
 Give the receipt a runner's published file, or a file holding the exact text a
 role agent returned. Never repair, complete, or unwrap that text. Only the
 dispatcher knows whom it asked: before the file goes to the receipt, it
-compares the finder, slot, round, and head in it with what it dispatched, and a
-mismatch is a refusal with nothing recorded.
+compares every fact the finder had to copy, the producer included, with what it
+supplied. A difference is a refusal with nothing recorded.
 
-`record-pass.sh` can also fail after the receipt is written. So after any
-failure, first look whether the run already holds a pass for this stage, round,
-and slot: its receipt in `run.json` or, for a role agent's text, its file in
-`passes/`. If it does, the envelope was accepted: remove the cause and run the
-same bytes again. Never ask for a new envelope then, and never record the slot
-as failed. Only if the run holds none, you may hand the refusal text back to
-the same role agent once and ask for a whole new envelope. After a second
-refusal the slot counts as unavailable, and the retry and fallback rules above
-apply.
+- **A receipted pass stands** for its stage, round, and slot. Nothing replaces
+  it, and the slot is not failed. Resume an interrupted recording with that
+  pass's own bytes, which are in `passes/`.
+- **Otherwise act on the cause a refusal names.** Only when the envelope itself
+  is refused, for its form or for facts that differ from the dispatch, hand the
+  refusal text back to the same role agent, once, for a whole new envelope. If
+  that is refused too, the slot counts as unavailable. Correct a caller's own
+  error, such as a wrong policy file or token, and record the same envelope.
 
 Only a receipted pass enters verification below. A pass you have not receipted
 is an **orphan**: it is never evidence, the exit
