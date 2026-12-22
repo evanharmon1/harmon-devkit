@@ -43,7 +43,7 @@ git -C "$work" config user.email fixture@example.invalid
 git -C "$work" config user.name 'Fixture Author'
 mkdir -p "$work/scripts/lib" "$work/src"
 cp "$repo/$runner" "$work/scripts/"
-cp "$repo/scripts/lib/review-scope.sh" "$work/scripts/lib/"
+cp "$repo/scripts/lib/review-scope.sh" "$repo/scripts/lib/finder-policy.sh" "$work/scripts/lib/"
 cp "$repo/scripts/lib/readonly-sandbox.sh" "$work/scripts/lib/"
 cp -R "$repo/scripts/lib/review-instructions" "$work/scripts/lib/"
 cp "$repo/agent-registry.json" "$work/"
@@ -92,7 +92,7 @@ mkdir -p "$standardize_work/scripts/lib" \
     "$standardize_work/ai/skills/repo/standardize-repo/assets" \
     "$standardize_work/src" "$standardize_bundle/previous/src" "$standardize_bundle/current/src"
 cp "$repo/$runner" "$standardize_work/scripts/"
-cp "$repo/scripts/lib/review-scope.sh" "$standardize_work/scripts/lib/"
+cp "$repo/scripts/lib/review-scope.sh" "$repo/scripts/lib/finder-policy.sh" "$standardize_work/scripts/lib/"
 cp "$repo/scripts/lib/readonly-sandbox.sh" "$standardize_work/scripts/lib/"
 cp -R "$repo/scripts/lib/review-instructions" "$standardize_work/scripts/lib/"
 cp "$repo/agent-registry.json" "$standardize_work/"
@@ -859,7 +859,7 @@ git -C "$ework" config user.email fixture@example.invalid
 git -C "$ework" config user.name 'Fixture Author'
 mkdir -p "$ework/scripts/lib" "$ework/ai/skills/universal"
 cp "$repo/$runner" "$ework/scripts/"
-cp "$repo/scripts/lib/review-scope.sh" "$repo/scripts/lib/readonly-sandbox.sh" "$ework/scripts/lib/"
+cp "$repo/scripts/lib/review-scope.sh" "$repo/scripts/lib/finder-policy.sh" "$repo/scripts/lib/readonly-sandbox.sh" "$ework/scripts/lib/"
 cp -R "$repo/scripts/lib/review-instructions" "$ework/scripts/lib/"
 cp -R "$repo/ai/skills/universal/dev-flow-support" "$ework/ai/skills/universal/"
 cp "$repo/agent-registry.json" "$ework/"
@@ -940,13 +940,100 @@ rc=0
 envelope_finder env FINDER_REVIEW_COPILOT_ARGS='-p --model other' >/dev/null 2>&1 || rc=$?
 [ "$rc" -eq 2 ] || fail "a vendor-arg model override was accepted in envelope mode (rc $rc)"
 
-echo "==> envelope: --envelope without --model, and --model without --envelope, are refused"
+echo "==> envelope: --envelope without --model (or a policy that resolves one) is refused"
 rc=0
 (cd "$ework" && PATH="$ebin:$PATH" ./scripts/finder-review.sh challenge copilot --envelope --base main) >/dev/null 2>&1 || rc=$?
 [ "$rc" -eq 2 ] || fail "--envelope without --model exited $rc, want 2"
+
+echo "==> --model and --policy select the model in a prose pass too, and the header says where it came from (#942)"
+finder_dry() {
+    (cd "$ework" && PATH="$ebin:$PATH" FINDER_REVIEW_DRY_RUN=1 ./scripts/finder-review.sh challenge copilot "$@" --base main)
+}
+out="$(finder_dry --model claude-sonnet-5-5 2>"$tmp/herr")" || fail "--model without --envelope failed: $(cat "$tmp/herr")"
+grep -Fq 'command: copilot --model claude-sonnet-5-5 -p' <<<"$out" || fail "prose --model not pinned: $out"
+grep -Fq '==> copilot-adversarial: model claude-sonnet-5-5 [explicit --model]; reasoning effort none requested' "$tmp/herr" ||
+    fail "prose header wrong: $(cat "$tmp/herr")"
+out="$(finder_dry 2>"$tmp/herr")" || fail "default prose dry run failed"
+grep -Fq 'command: copilot -p' <<<"$out" || fail "default prose command changed: $out"
+grep -Fq 'model the vendor default [default (the vendor default) — no --policy given]' "$tmp/herr" ||
+    fail "default header does not say the vendor default applies: $(cat "$tmp/herr")"
 rc=0
-(cd "$ework" && PATH="$ebin:$PATH" ./scripts/finder-review.sh challenge copilot --model m --base main) >/dev/null 2>&1 || rc=$?
-[ "$rc" -eq 2 ] || fail "--model without --envelope exited $rc, want 2"
+(cd "$ework" && PATH="$ebin:$PATH" FINDER_REVIEW_COPILOT_ARGS='-p --model other' \
+    ./scripts/finder-review.sh challenge copilot --model m --base main) >/dev/null 2>&1 || rc=$?
+[ "$rc" -eq 2 ] || fail "a vendor-arg model beside --model was accepted in a prose pass (rc $rc)"
+# A projection: a copilot finder declares no registry family, so the policy
+# resolves no CLI model (vendor default), and its effort is disclosed unapplied.
+policy_json="$tmp/policy.json"
+jq -n '{finder_models: {challenge: [{finder: "copilot-adversarial", slot: "primary", family: null, harness: null,
+  model: null, cli_model: null, tier: null, role_tier: "apex", model_source: "harness-default",
+  effort: null, requested_effort: "high", effort_source: "rigor"}], review: []}}' >"$policy_json"
+out="$(finder_dry --policy "$policy_json" 2>"$tmp/herr")" || fail "--policy dry run failed: $(cat "$tmp/herr")"
+grep -Fq 'command: copilot -p' <<<"$out" || fail "a policy with no CLI model pinned one: $out"
+grep -Fq 'the policy resolves no CLI model for copilot-adversarial (harness-default)' "$tmp/herr" &&
+    grep -Fq 'reasoning effort high NOT APPLIED' "$tmp/herr" || fail "policy header wrong: $(cat "$tmp/herr")"
+# A projection that does resolve one pins it, and satisfies envelope mode's model requirement.
+jq '.finder_models.challenge[0] += {model: "sonnet", cli_model: "claude-sonnet-5-5", tier: "standard", model_source: "finder-override"}' \
+    "$policy_json" >"$tmp/policy-model.json"
+out="$(finder_dry --policy "$tmp/policy-model.json" 2>"$tmp/herr")" || fail "policy model dry run failed: $(cat "$tmp/herr")"
+grep -Fq 'command: copilot --model claude-sonnet-5-5 -p' <<<"$out" || fail "the policy model was not pinned: $out"
+grep -Fq '[policy: finder-override → sonnet (standard)]' "$tmp/herr" || fail "policy model header wrong: $(cat "$tmp/herr")"
+out="$(finder_dry --policy "$tmp/policy-model.json" --model claude-opus-5-5 2>"$tmp/herr")" || fail "explicit over policy failed"
+grep -Fq 'command: copilot --model claude-opus-5-5 -p' <<<"$out" &&
+    grep -Fq 'explicit --model; overrides policy-resolved claude-sonnet-5-5 (finder-override)' "$tmp/herr" ||
+    fail "the explicit model did not win over the policy: $out $(cat "$tmp/herr")"
+# Explicit flags written AFTER a scope flag stay flags: they are neither
+# swallowed into focus text nor dropped (challenge 1, finder-review.sh:184).
+out="$( (cd "$ework" && PATH="$ebin:$PATH" FINDER_REVIEW_DRY_RUN=1 ./scripts/finder-review.sh challenge copilot \
+    --base main --model claude-opus-5-5 --reasoning xhigh --policy "$tmp/policy-model.json" focus on rollback) 2>"$tmp/herr")" ||
+    fail "flags after --base were refused: $(cat "$tmp/herr")"
+grep -Fq 'command: copilot --model claude-opus-5-5 -p' <<<"$out" ||
+    fail "--model after --base did not pin the model: $out"
+grep -Fq 'explicit --model; overrides policy-resolved claude-sonnet-5-5 (finder-override)' "$tmp/herr" &&
+    grep -Fq 'reasoning effort xhigh NOT APPLIED' "$tmp/herr" ||
+    fail "--model/--reasoning/--policy after --base did not reach the resolver: $(cat "$tmp/herr")"
+grep -Fq 'Additional focus from the invoker (weight it heavily): focus on rollback' <<<"$out" ||
+    fail "the focus text after the flags was lost: $out"
+! grep -Eq 'focus.*(--model|--reasoning|--policy|claude-opus-5-5)' <<<"$out" ||
+    fail "a flag after --base leaked into the focus text: $(grep -E 'Additional focus' <<<"$out")"
+grep -Fq "relative to base branch 'main' (the merge-base diff main...HEAD)." <<<"$out" ||
+    fail "the --base scope was lost: $(head -5 <<<"$out")"
+# --finder fills the selected slug, validated against --finder-registry (the
+# registry the dispatcher validated against), not the working tree's (#942).
+jq '.finders += [(.finders[] | select(.slug == "copilot-adversarial") | .slug = "copilot-alt" | .display_name = "Copilot Alt")]' \
+    "$repo/agent-registry.json" >"$tmp/alias-registry.json"
+! jq -e '.finders[] | select(.slug == "copilot-alt")' "$ework/agent-registry.json" >/dev/null ||
+    fail "fixture: the worktree registry must not know the alias"
+out="$(finder_dry --finder copilot-alt --finder-registry "$tmp/alias-registry.json" 2>"$tmp/herr")" ||
+    fail "a registry alias of the copilot runner was refused: $(cat "$tmp/herr")"
+grep -Fq 'finder: copilot-alt' <<<"$out" && grep -Fq '==> copilot-alt: model' "$tmp/herr" ||
+    fail "the alias was not filled and reported as itself: $out $(cat "$tmp/herr")"
+# Its policy entry is its own; the default slug's does not answer for it.
+jq '.finder_models.challenge[0].finder = "copilot-alt"' "$tmp/policy-model.json" >"$tmp/policy-alias.json"
+out="$(finder_dry --finder copilot-alt --finder-registry "$tmp/alias-registry.json" --policy "$tmp/policy-alias.json" 2>"$tmp/herr")" ||
+    fail "the alias's own policy entry was refused: $(cat "$tmp/herr")"
+grep -Fq 'command: copilot --model claude-sonnet-5-5 -p' <<<"$out" || fail "the alias's policy model did not run: $out"
+rc=0
+finder_dry --finder copilot-alt --finder-registry "$tmp/alias-registry.json" --policy "$tmp/policy-model.json" >/dev/null 2>&1 || rc=$?
+[ "$rc" -eq 2 ] || fail "the alias borrowed the default slug's policy entry (rc $rc)"
+# Without the validating registry the worktree's does not know it; bindings to
+# another runner or stage, and a registry without a slug, are refused.
+for bad in "--finder copilot-alt" "--finder codex-adversarial --finder-registry $tmp/alias-registry.json" \
+    "--finder copilot-verification --finder-registry $tmp/alias-registry.json" \
+    "--finder-registry $tmp/alias-registry.json"; do
+    rc=0
+    # shellcheck disable=SC2086 # deliberate word-splitting of each case
+    finder_dry $bad >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq 2 ] || fail "'$bad' was not refused (rc $rc)"
+done
+# A missing value for a scope flag is still a usage error.
+rc=0
+(cd "$ework" && PATH="$ebin:$PATH" FINDER_REVIEW_DRY_RUN=1 ./scripts/finder-review.sh challenge copilot --base) >/dev/null 2>&1 || rc=$?
+[ "$rc" -eq 2 ] || fail "--base without a value exited $rc, want 2"
+# A projection that does not resolve this finder is refused before any call.
+rc=0
+(cd "$ework" && PATH="$ebin:$PATH" ./scripts/finder-review.sh review copilot --policy "$policy_json" --base main) >/dev/null 2>"$tmp/herr" || rc=$?
+[ "$rc" -eq 2 ] && grep -Fq "resolves no review finder 'copilot-verification'" "$tmp/herr" ||
+    fail "an unresolved finder was not refused (rc $rc): $(cat "$tmp/herr")"
 
 echo "==> envelope: a refused finder keeps its own refusal, not an envelope-input one"
 # challenge-r2-codex-adversarial-3: the per-tool case runs before envelope

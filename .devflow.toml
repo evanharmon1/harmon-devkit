@@ -81,7 +81,10 @@ tier_order = ["local", "economy", "standard", "frontier", "apex"]
 # ── Rigor levels ────────────────────────────────────────────────────────────
 # Each names a [rounds.*] policy, a [breadth.*] envelope, five role tiers,
 # and tier_escalation (whether roles may climb tier_order, one rung at a
-# time).
+# time). effort (optional; low | medium | high | xhigh) is the reasoning
+# effort the level's local finders run at unless a [finder.<slug>] block
+# below says otherwise (harmon-devkit#942); absent, the finder's runner keeps
+# its own default and says so.
 # Invariants: orchestrator_tier >= implementer_tier; challenger_tier >=
 # implementer_tier; reviewer_tier >= implementer_tier (ladder order — minima,
 # not maxima). challenger vs reviewer: adversarial design attack is
@@ -96,6 +99,7 @@ challenger_tier   = "standard"
 reviewer_tier     = "economy"
 integrator_tier   = "economy"
 tier_escalation   = false
+effort            = "medium"
 description       = "Rigor: one quick adversarial glance, economy elsewhere — near-zero-risk changes"
 
 [rigor.light]
@@ -107,6 +111,7 @@ challenger_tier   = "frontier"
 reviewer_tier     = "standard"
 integrator_tier   = "economy"
 tier_escalation   = false
+effort            = "medium"
 description       = "Rigor: light rounds, frontier orchestrator/challenger, economy implementer"
 
 [rigor.standard]
@@ -118,6 +123,7 @@ challenger_tier   = "frontier"
 reviewer_tier     = "standard"
 integrator_tier   = "economy"
 tier_escalation   = true
+effort            = "high"
 description       = "Rigor: standard rounds and breadth, frontier challenger, standard implementer — the default"
 
 [rigor.thorough]
@@ -129,6 +135,7 @@ challenger_tier   = "apex"
 reviewer_tier     = "frontier"
 integrator_tier   = "economy"
 tier_escalation   = true
+effort            = "high"
 description       = "Rigor: thorough rounds, apex orchestrator/challenger, frontier reviewer"
 
 [rigor.deep]
@@ -140,6 +147,7 @@ challenger_tier   = "apex"
 reviewer_tier     = "frontier"
 integrator_tier   = "economy"
 tier_escalation   = true
+effort            = "high"
 description       = "Rigor: deep rounds, apex orchestrator/challenger, frontier implementer/reviewer"
 
 [rigor.forensic]
@@ -151,6 +159,7 @@ challenger_tier   = "apex"
 reviewer_tier     = "apex"
 integrator_tier   = "standard"
 tier_escalation   = true
+effort            = "xhigh"
 description       = "Rigor: maximum scrutiny at every role — irreversible failure modes, security, data paths"
 
 # A [rigor.<level>.convergence] table may replace `converged`, `diverging`,
@@ -433,6 +442,34 @@ finders = ["codex-adversarial"]
 [stage.review]
 finders = ["codex-verification"]
 # finder_fallbacks = []
+
+# ── Finders — per-finder model and effort (harmon-devkit#942) ───────────────
+# `task challenge` / `task review` run the stage's resolved finder list (the
+# finders above), each at a model and effort resolved in this order:
+#   explicit CLI flag (--model / --reasoning; disclosed in the finder header)
+#     > [finder.<slug>] below
+#     > the registry finder's own model/tier/effort (agent finders)
+#     > the role's tier via the rigor level ([rigor.*].challenger_tier /
+#       reviewer_tier → the finder's family's registry model at that tier)
+#       and the level's `effort`
+#     > the runner's script default — reachable only where nothing above
+#       names a value (no policy file, no registry, or a level with no effort)
+# A [finder.<slug>] block takes `model` (a registry model slug of the
+# finder's own family — `astra`, not `gpt-6-astra`) and/or `effort` (low |
+# medium | high | xhigh). The reader refuses a model outside the finder's
+# family and a slug that names no challenge or review finder; a model whose
+# tier differs from the role's resolved tier is an OFF-PROFILE choice,
+# disclosed in the PR body exactly like an operator tier pin. A finder whose
+# harness has no effort axis ignores `effort`, with a disclosure.
+# Why a [finder.<slug>] block and not table entries inside `finders`: the
+# stage arrays stay plain slugs, which every consumer (the exit engine, run
+# records, Foreman, harmon-init's conformance corpus) reads as strings; one
+# block applies wherever the finder is listed, primary or fallback; and it
+# is keyed exactly as agent-registry.json keys the finder. Like the rest of
+# this file it is read from the merge base when the change edits it.
+# [finder.codex-adversarial]
+# model  = "astra"   # apex — off-profile below a rigor whose challenger is apex
+# effort = "xhigh"
 
 [stage.integration]
 # The integration cap opens the stage only when Codex cloud review is enabled.
