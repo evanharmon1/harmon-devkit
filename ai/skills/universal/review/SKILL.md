@@ -334,13 +334,25 @@ through `assets/record-pass.sh` (next section), never the lane that ran the
 finder. It validates the envelope against the run, publishes it in `passes/`,
 and appends `{"kind": "pass", "file": "<stage>-r<round>-<slot>"}` (the filename
 without `.json`) to `run.json`'s `receipts`; never do any of the three by hand.
-Every earlier check, a runner's own included, is only an early refusal.
+Every earlier check, a runner's own included, is only an early refusal, except
+the dispatcher's comparison below and the fallback list, which only
+`record-pass.sh` checks.
 
 Give the receipt a runner's published file, or a file holding the exact text a
-role agent returned. Never repair, complete, or unwrap that text. A refusal
-publishes nothing. You may hand its text back to the same role agent once and
-ask for a whole new envelope. After a second refusal the slot counts as
-unavailable, and the retry and fallback rules above apply.
+role agent returned. Never repair, complete, or unwrap that text. Only the
+dispatcher knows whom it asked: before the file goes to the receipt, it
+compares the finder, slot, round, and head in it with what it dispatched, and a
+mismatch is a refusal with nothing recorded.
+
+`record-pass.sh` can also fail after the receipt is written. So after any
+failure, first look whether the run already holds a pass for this stage, round,
+and slot: its receipt in `run.json` or, for a role agent's text, its file in
+`passes/`. If it does, the envelope was accepted: remove the cause and run the
+same bytes again. Never ask for a new envelope then, and never record the slot
+as failed. Only if the run holds none, you may hand the refusal text back to
+the same role agent once and ask for a whole new envelope. After a second
+refusal the slot counts as unavailable, and the retry and fallback rules above
+apply.
 
 Only a receipted pass enters verification below. A pass you have not receipted
 is an **orphan**: it is never evidence, the exit

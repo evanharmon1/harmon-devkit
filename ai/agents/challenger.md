@@ -20,8 +20,9 @@ answer or in the one file your dispatch names. The envelope follows
 `ai/schemas/result.envelope.schema.json` and its payload
 `ai/schemas/result.challenger.schema.json`; a bare payload is not a result. Copy
 the facts your dispatch supplies unchanged: run, head, stage, round, finder,
-slot, any `substitutes_for`, and producer. For `produced_at`, use the exact
-time if you can read a clock, otherwise the timestamp your dispatch supplies.
+slot, any `substitutes_for`, producer, and the observed effort of each Codex run
+(as `invocation_observations`). For `produced_at`, use the exact time if you can
+read a clock, otherwise the timestamp your dispatch supplies.
 
 Do not validate the envelope yourself, so a missing shell never stops you from
 returning it. The owner of the run record validates it when it is receipted. If

@@ -3545,11 +3545,13 @@ function admitPass(record, envelope, runDir) {
   // A round's head is fixed from its first receipt to its adjudication; a
   // round whose head moved is invalidated and re-run, never mixed
   // (harmon-devkit#1445 owns that invalidation).
-  const fixed = receiptedPassNames(record)
+  const others = receiptedPassNames(record)
     .filter((file) => file.startsWith(`${stage}-r${round}-`))
-    .map((file) => readJson(join(runDir, 'passes', `${file}.json`), 'receipted pass').payload?.reviewed_head)
-    .find((value) => value !== reviewed)
+    .map((file) => readJson(join(runDir, 'passes', `${file}.json`), 'receipted pass').payload)
+  const fixed = others.map((payload) => payload?.reviewed_head).find((value) => value !== reviewed)
   if (fixed !== undefined) refuse(`${stage} round ${round} is fixed at head ${fixed} by its receipted passes; a moved round is invalidated and re-run (harmon-devkit#1445), never mixed`)
+  // The exit engine counts one finder for one slot of a round.
+  if (others.some((payload) => payload?.finder === finder)) refuse(`finder ${finder} already fills another slot of ${stage} round ${round}`)
   const { branch, head } = branchHead(runDir)
   if (envelope.head !== head || reviewed !== head) refuse(`it reviewed ${reviewed}, not ${branch}'s head ${head}`)
   if (typeof envelope.produced_at !== 'string' || !TIMESTAMP.test(envelope.produced_at) ||

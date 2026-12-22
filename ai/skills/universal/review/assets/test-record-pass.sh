@@ -163,6 +163,15 @@ assert.equal(awaiting.status,24,awaiting.stdout+awaiting.stderr);
 assert.equal(awaiting.stdout,`awaiting slots: ${secondSlot}\n`);
 assert.equal(readFileSync(join(dir,'verdict.json'),'utf8'),priorVerdict);
 assert.equal(existsSync(join(dir,'heads.json')),false);
+// The finder that filled the first slot cannot substitute in the second: the
+// exit engine counts it once, so its receipt would block that slot for good.
+const reusedPass = envelope('challenge'); Object.assign(reusedPass.payload,{slot:secondSlot,substitutes_for:secondSlot});
+put(passFile,reusedPass);
+refused('finder already fills another slot of the round',()=>{
+  const r = run(process.execPath,[writer,'receipt','--owner-token',token,'--slate',slate,'--session','fixture','--run-id',runId,'--pass',passFile]);
+  assert.match(r.stderr,new RegExp(`finder ${reusedPass.payload.finder} already fills another slot of challenge round 1`));
+  return r;
+});
 const secondPass = envelope('challenge'); secondPass.payload.finder = secondSlot; secondPass.payload.slot = secondSlot;
 put(passFile,secondPass);
 const complete = invoke(multiArgs);

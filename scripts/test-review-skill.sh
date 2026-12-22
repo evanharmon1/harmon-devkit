@@ -268,6 +268,7 @@ for role in challenger reviewer; do
     for text in "Return one complete \`result.$role\` envelope with nothing around it" \
         'a bare payload is not a result' \
         'otherwise the timestamp your dispatch supplies' \
+        'the observed effort of each Codex run (as `invocation_observations`)' \
         'The owner of the run record validates it when it is receipted.'; do
         case "$agent_flat" in
         *"$text"*) ;;
@@ -291,6 +292,10 @@ for text in 'The role agents assemble the pass for every `labelled-text` finder'
     'Append the pass receipt, then verify.' 'never writes `run.json`' \
     'One command decides whether a pass is accepted: `dev-flow-support/assets/run-record.mjs receipt`, run by the owner of the run record' \
     'Never repair, complete, or unwrap that text.' \
+    'it compares the finder, slot, round, and head in it with what it dispatched, and a mismatch is a refusal with nothing recorded' \
+    'first look whether the run already holds a pass for this stage, round, and slot' \
+    'the envelope was accepted: remove the cause and run the same bytes again. Never ask for a new envelope then, and never record the slot as failed.' \
+    'the fallback list, which only `record-pass.sh` checks' \
     'a finder without a clock copies that time into `produced_at`' \
     '{"kind": "pass", "file": "<stage>-r<round>-<slot>"}' 'is an **orphan**' \
     'never delete or overwrite that file' 'a pre-existing destination is a refusal, never an overwrite'; do
