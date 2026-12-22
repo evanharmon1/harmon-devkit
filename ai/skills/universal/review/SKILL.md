@@ -734,6 +734,13 @@ a `passes` array with `payload.findings` arrays (the caller's projection
 contract).
 The helper scans the exact final comment, including its canonical marker line, with `gitleaks stdin --no-banner --redact` and the repository's `.gitleaks.toml` when present, refusing detections, scanner failures or a missing scanner before any reservation or POST; projection adjudication remains caller-owned.
 
+GitHub can store a comment with some of its text altered, so the helper makes
+a new body safe before it reserves; it refuses what it cannot make safe and
+names the way out. If the stored comment still differs from the reserved body,
+the refusal prints the command (`--replace-comment`) with which the slate owner
+replaces that comment on a live run before it is adopted. Never edit
+`monitor.json` or the persisted body by hand.
+
 ```sh
 assets/post-evidence.sh --repo <owner/repo> --repo-root <checkout> \
   --run <record>/run.json --branch <branch> --generation <generation> \

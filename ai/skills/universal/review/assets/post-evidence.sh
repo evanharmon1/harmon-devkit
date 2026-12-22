@@ -21,21 +21,26 @@ IFS= read -r -d '' js_source <<'JS' || :
 import { readFileSync, writeFileSync, renameSync, rmSync, mkdtempSync, realpathSync, existsSync, readdirSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { join, dirname } from 'node:path';
+import { tmpdir } from 'node:os';
+import { join, dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 const [assetDir, ...args] = process.argv.slice(1);
 const fail = (message) => { throw new Error(message); };
 const options = {};
-const names = ['repo', 'repo-root', 'run', 'branch', 'generation', 'active-state', 'head', 'actor-id', 'role', 'finder', 'issue', 'marker-file', 'body-file', 'scratch-dir', 'tool-repo', 'verifier-ref'];
-const optionalNames = new Set(['body-file', 'tool-repo', 'verifier-ref']);
+const names = ['repo', 'repo-root', 'run', 'branch', 'generation', 'active-state', 'head', 'actor-id', 'role', 'finder', 'issue', 'marker-file', 'body-file', 'scratch-dir', 'tool-repo', 'verifier-ref', 'replace-comment', 'slate', 'session'];
+const replacementNames = ['replace-comment', 'slate', 'session'];
+const optionalNames = new Set(['body-file', 'tool-repo', 'verifier-ref', ...replacementNames]);
 try {
   for (let i = 0; i < args.length; i += 2) {
     const name = args[i].replace(/^--/, '');
     if (!args[i].startsWith('--') || !names.includes(name) || !args[i + 1] || options[name]) fail('invalid or duplicate argument');
     options[name] = args[i + 1];
   }
-  if (names.filter((name) => !optionalNames.has(name)).some((name) => !options[name])) fail('usage: post-evidence.sh --repo OWNER/REPO --repo-root DIR --run FILE --branch NAME --generation N --active-state FILE --head SHA --actor-id ID --role ROLE --finder FINDER --issue N --marker-file FILE [--body-file FILE] [--tool-repo DIR] [--verifier-ref SHA|TAG] --scratch-dir DIR');
+  if (names.filter((name) => !optionalNames.has(name)).some((name) => !options[name])) fail('usage: post-evidence.sh --repo OWNER/REPO --repo-root DIR --run FILE --branch NAME --generation N --active-state FILE --head SHA --actor-id ID --role ROLE --finder FINDER --issue N --marker-file FILE [--body-file FILE] [--tool-repo DIR] [--verifier-ref SHA|TAG] --scratch-dir DIR [--replace-comment ID --slate ID --session NAME]');
   const o = options;
+  const replacing = o['replace-comment'];
+  if (replacementNames.some((name) => options[name]) && !replacementNames.every((name) => options[name])) fail('--replace-comment, --slate and --session are supplied together');
+  if (replacing !== undefined && (!/^[1-9][0-9]*$/.test(replacing) || !Number.isSafeInteger(Number(replacing)))) fail('--replace-comment must be a comment ID');
   const sha = (text) => createHash('sha256').update(text, 'utf8').digest('hex');
   const canon = (v) => v === null || typeof v !== 'object' ? JSON.stringify(v)
     : Array.isArray(v) ? `[${v.map(canon).join(',')}]`
@@ -49,8 +54,60 @@ try {
       ? ['pipe', 'pipe', 'pipe', 'ignore', 'ignore', 'ignore', 'ignore', 'ignore', 'ignore', 9]
       : ['pipe', 'pipe', 'pipe'] }).trim();
   const monitor = join(assetDir, '../../orchestrate/assets/dev-flow-monitor.sh');
-  const { withMutex, validateFile, writeValidated, resolveEvidenceDestination } = await import(pathToFileURL(join(assetDir, '../../dev-flow-support/assets/run-record.mjs')).href);
+  const { withMutex, validateFile, writeValidated, resolveEvidenceDestination, stateRoot, assertRunOwner, checkSlateLock, resolveAt } = await import(pathToFileURL(join(assetDir, '../../dev-flow-support/assets/run-record.mjs')).href);
   const { validatePublicationProvenance } = await import(pathToFileURL(join(assetDir, 'prove-retained-origin.mjs')).href);
+  // GitHub can store a comment with a backslash-u escape rewritten, which
+  // breaks the byte-exact readback (harmon-devkit#2531). One rule keeps every
+  // such sequence out of a new body: the only escape of that form left in the
+  // fenced JSON is the one for the backslash itself, and prose names the code
+  // point instead. Strings without an unsafe escape keep their exact bytes.
+  const fencePattern = /```json\r?\n([\s\S]*?)\r?\n```/g;
+  const safeBackslash = `\\${'u005c'}`;
+  const spellsEscape = /^u[0-9a-fA-F]{4}/;
+  const shortEscapes = new Map([['"', '\\"'], ['\b', '\\b'], ['\t', '\\t'], ['\n', '\\n'], ['\f', '\\f'], ['\r', '\\r']]);
+  const hasUnsafeEscape = (token) => [...token.matchAll(/\\(?:u([0-9a-fA-F]{4})|(.))/g)].some((m) => m[1] !== undefined
+    ? m[1] !== '005c' : m[2] === '\\' && spellsEscape.test(token.slice(m.index + 2)));
+  const encodeToken = (token) => {
+    const value = JSON.parse(token);
+    return `"${[...value].map((c, i, all) => c === '\\'
+      ? (spellsEscape.test(all.slice(i + 1, i + 6).join('')) ? safeBackslash : '\\\\')
+      : shortEscapes.get(c) ?? c).join('')}"`;
+  };
+  // JSON can spell a control character without a short escape, or half of a
+  // surrogate pair, only in the unsafe form. Report the first one and where.
+  const uncarriable = (value, path = '', finding = null) => {
+    if (typeof value === 'string') {
+      const c = [...value].find((char) => (char < ' ' && !shortEscapes.has(char)) || /^[\p{Cs}]$/u.test(char));
+      return c === undefined ? null : { path, finding, name: `U+${c.codePointAt(0).toString(16).toUpperCase().padStart(4, '0')}` };
+    }
+    if (value === null || typeof value !== 'object') return null;
+    const owner = [value.finding_id, value.id].find((id) => typeof id === 'string') ?? finding;
+    for (const [key, child] of Object.entries(value)) {
+      const at = Array.isArray(value) ? `${path}[${key}]` : `${path}${path && '.'}${key}`;
+      const found = uncarriable(key, `the name of a field in ${path || 'the projection'}`, owner) ?? uncarriable(child, at, owner);
+      if (found) return found;
+    }
+    return null;
+  };
+  const makeSafe = (summary) => {
+    const fences = [...summary.matchAll(fencePattern)];
+    let original;
+    // A body the checks below refuse anyway is left for them to report.
+    if (fences.length !== 1) return summary;
+    try { original = JSON.parse(fences[0][1]); } catch { return summary; }
+    const blocked = uncarriable(original);
+    if (blocked) fail(`character ${blocked.name} in ${blocked.finding ? `finding ${blocked.finding}` : 'the projection'} (${blocked.path}) can be written in JSON only as an escape GitHub may alter; nothing was reserved. ${original.recovery === undefined
+      ? `Supply the body with that character written as ${blocked.name} in that text`
+      : 'Prepare this recovery round again with --redact-narrative'}`);
+    const payload = fences[0][1].replace(/"[^"\\]*(?:\\.[^"\\]*)*"/g, (token) => hasUnsafeEscape(token) ? encodeToken(token) : token);
+    if (canon(JSON.parse(payload)) !== canon(original)) fail('encoded projection differs from the supplied projection; nothing was reserved');
+    const prose = (text) => text.replace(/\\+u([0-9a-fA-F]{4})/g, (_, hex) => `U+${hex.toUpperCase()}`);
+    const start = fences[0].index;
+    const fence = fences[0][0];
+    const payloadAt = fence.indexOf('\n') + 1;
+    return prose(summary.slice(0, start)) + fence.slice(0, payloadAt) + payload
+      + fence.slice(payloadAt + fences[0][1].length) + prose(summary.slice(start + fence.length));
+  };
   const marker = read(o['marker-file']);
   const stages = ['kickoff', 'claim', 'explore', 'plan', 'implement', 'verify', 'challenge', 'review', 'security', 'integration'];
   if (!marker || typeof marker !== 'object' || Array.isArray(marker)
@@ -101,13 +158,26 @@ try {
   } else {
     rmSync(persistedFile, { force: true });
   }
-  const suppliedBody = o['body-file'] ? `${markerLine}\n\n${readFileSync(o['body-file'], 'utf8')}` : undefined;
-  if (persistedBody !== undefined && suppliedBody !== undefined && persistedBody !== suppliedBody) fail('caller body differs from persisted reserved body');
-  const body = persistedBody ?? suppliedBody;
+  const bodyHead = `${markerLine}\n\n`;
+  const suppliedSummary = o['body-file'] ? readFileSync(o['body-file'], 'utf8') : undefined;
+  let body;
+  if (replacing !== undefined) {
+    if (!reserved) fail(`no reservation ${event} to replace`);
+    if (persistedBody !== undefined && !persistedBody.startsWith(bodyHead)) fail('persisted body does not bind the canonical marker');
+    const replacement = suppliedSummary ?? persistedBody?.slice(bodyHead.length);
+    body = replacement === undefined ? undefined : bodyHead + makeSafe(replacement);
+  } else if (persistedBody !== undefined) {
+    // Reserved bytes are final, including those an older poster reserved
+    // before it encoded anything.
+    if (suppliedSummary !== undefined && persistedBody !== bodyHead + suppliedSummary && persistedBody !== bodyHead + makeSafe(suppliedSummary)) fail('caller body differs from persisted reserved body');
+    body = persistedBody;
+  } else if (suppliedSummary !== undefined) {
+    body = bodyHead + makeSafe(suppliedSummary);
+  }
   if (body === undefined) fail('body-file is required for a new publication');
-  if (!body.startsWith(`${markerLine}\n\n`)) fail('persisted body does not bind the canonical marker');
-  const summary = body.slice(markerLine.length + 2);
-  const fences = [...summary.matchAll(/```json\r?\n([\s\S]*?)\r?\n```/g)];
+  if (!body.startsWith(bodyHead)) fail('persisted body does not bind the canonical marker');
+  const summary = body.slice(bodyHead.length);
+  const fences = [...summary.matchAll(fencePattern)];
   if (fences.length !== 1 || /^\s*<!-- dev-flow-v2-evidence:/m.test(summary)) fail('body must contain exactly one fenced JSON projection and no evidence marker');
   const payload = fences[0][1];
   const projection = JSON.parse(payload);
@@ -166,16 +236,37 @@ try {
   if (actor.id !== Number(o['actor-id'])) fail('authenticated actor does not match requested actor');
   const common = ['--active-state', o['active-state'], '--run-id', marker.run_id, '--branch', destination.branch, '--generation', o.generation, '--repo-root', o['repo-root']];
   const digest = sha(body);
-  sh('bash', [monitor, 'reserve', '--state', state, '--event', event, '--action', 'comment', '--expected-head', o.head, '--writer', 'feature-owner', ...common, '--trusted-actor-id', o['actor-id'], '--evidence-role', o.role, '--evidence-finder', o.finder, '--marker', markerLine, '--payload-digest', digest,
-    '--comment-lock-fd', '9']);
-  // Only a successful reservation makes these bytes authoritative. Publish
-  // the complete copy atomically before any external POST can begin.
-  if (persistedBody === undefined) {
+  const reserve = (payloadDigest, ...extra) => sh('bash', [monitor, 'reserve', '--state', state, '--event', event, '--action', 'comment', '--expected-head', o.head, '--writer', 'feature-owner', ...common, '--trusted-actor-id', o['actor-id'], '--evidence-role', o.role, '--evidence-finder', o.finder, '--marker', markerLine, '--payload-digest', payloadDigest,
+    '--comment-lock-fd', '9', ...extra]);
+  const persist = () => {
     const candidate = `${persistedFile}.candidate-${process.pid}`;
     try {
       writeFileSync(candidate, body, { flag: 'wx', mode: 0o600 });
       renameSync(candidate, persistedFile);
     } finally { rmSync(candidate, { force: true }); }
+  };
+  const ownAction = () => read(state).actions.find((a) => a.event === event);
+  const registered = (record) => record.evidence_comments.some((c) => canon(c.marker) === canon(marker));
+  // A replacement is refused before any write unless the run is open, this
+  // session owns its slate, and nobody has adopted or registered the comment.
+  // Repeating a finished one finds its own digest adopted and changes nothing.
+  let replacementPending = false;
+  if (replacing !== undefined) {
+    if (run.outcome !== null) fail(`run already ended with outcome ${run.outcome}; its evidence cannot be replaced`);
+    const { root } = stateRoot(o['repo-root']);
+    if (assertRunOwner(root, o.slate, marker.run_id) !== o.slate) fail(`run ${marker.run_id} is not owned by slate ${o.slate}`);
+    checkSlateLock({ root, slate: o.slate, session: o.session });
+    const action = ownAction();
+    replacementPending = action.state === 'reserved' && !registered(run);
+    if (!replacementPending && (action.comment_auth.payload_digest !== digest || action.postcondition?.comment_id !== replacing)) {
+      fail(`comment ${replacing} cannot be replaced: evidence for ${event} is already adopted or registered`);
+    }
+  }
+  if (!replacementPending) {
+    reserve(digest);
+    // Only a successful reservation makes these bytes authoritative. Publish
+    // the complete copy atomically before any external POST can begin.
+    if (persistedBody === undefined) persist();
   }
   const scratch = mkdtempSync(join(realpathSync(o['scratch-dir']), 'post-evidence-'));
   try {
@@ -201,11 +292,57 @@ try {
       const matched = candidates.some((c) => c.actor_id === actor.id);
       if (candidates.some((c) => c.actor_id !== actor.id)) process.stderr.write('post-evidence: untrusted matching marker ignored\n');
       writeFileSync(observed, JSON.stringify({ status: matched ? 'landed' : 'absent', event, action: 'comment', head: o.head, comments: candidates }));
-      return sh('bash', [monitor, 'reconcile', '--state', state, '--event', event, '--observed', observed, ...common]);
+      try {
+        return sh('bash', [monitor, 'reconcile', '--state', state, '--event', event, '--observed', observed, ...common]);
+      } catch (error) {
+        const altered = candidates.filter((c) => c.actor_id === actor.id && c.payload_digest !== digest).sort((a, b) => a.comment_id - b.comment_id)[0];
+        if (!altered || ownAction().state !== 'reserved' || registered(run)) throw error;
+        fail(`${error.message.trim()}\n${recoveryAdvice(altered.comment_id)}`);
+      }
+    };
+    // The command must still work after a caller removed its scratch files, so
+    // it names a marker copy beside the persisted body and a fresh scratch root.
+    const recoveryAdvice = (id) => {
+      const markerCopy = join(dirname(state), `${event}.marker.json`);
+      writeFileSync(markerCopy, `${JSON.stringify(marker)}\n`, { mode: 0o600 });
+      const { root } = stateRoot(o['repo-root']);
+      const known = (file, pick) => { try { return pick(readFileSync(file, 'utf8')); } catch { return undefined; } };
+      const slate = known(join(root, 'runs', marker.run_id, 'owner-slate'), (text) => text.trim()) ?? 'SLATE';
+      const session = known(join(root, 'locks', `${slate}.json`), (text) => JSON.parse(text).session) ?? 'SESSION';
+      const values = { ...o, 'repo-root': resolve(o['repo-root']), run: runPath, 'marker-file': markerCopy, 'scratch-dir': tmpdir(),
+        'replace-comment': String(id), slate, session, ...(o['tool-repo'] && { 'tool-repo': resolve(o['tool-repo']) }) };
+      const quote = (word) => /^[A-Za-z0-9_@%+=:,./-]+$/.test(word) ? word : `'${word.replaceAll("'", "'\\''")}'`;
+      const words = names.filter((name) => name !== 'body-file' && values[name] !== undefined).flatMap((name) => [`--${name}`, values[name]]);
+      return `The stored body of comment ${id} differs from the reserved body. To replace it, the slate owner runs this with RUN_RECORD_OWNER_TOKEN set${replacing === undefined ? '' : ', adding --body-file with the altered passage written another way'}:\n  ${[join(assetDir, 'post-evidence.sh'), ...words].map(quote).join(' ')}`;
     };
     let comments = fetchCandidates();
+    if (replacementPending) {
+      const target = comments.find((c) => String(c.id) === replacing);
+      if (!target || target.user?.id !== actor.id || typeof target.body !== 'string' || target.body.split(/\r?\n/, 1)[0] !== markerLine) fail(`comment ${replacing} is not this actor's evidence comment for ${event}`);
+      const reservedDigest = ownAction().comment_auth.payload_digest;
+      const edit = target.body !== body;
+      if (edit || reservedDigest !== digest) {
+        // The exact re-arm proves the actor, the bindings and the publication
+        // lock before the first write. Every later step repeats safely, and
+        // the run holds the record before anything it describes has changed.
+        reserve(reservedDigest);
+        const note = `evidence comment replacement: event ${event}, comment ${replacing}, stored body sha256 ${sha(target.body)} replaced by sha256 ${digest}`;
+        withMutex(runPath, () => {
+          validateFile('run', runPath, 'existing run record');
+          const record = read(runPath);
+          if (record.outcome !== null || registered(record)) fail('run ended or registered this evidence before its replacement');
+          if (record.interventions.some((entry) => entry.note === note)) return;
+          record.interventions.push({ kind: 'other', at: resolveAt(undefined), note });
+          writeValidated('run', runPath, record);
+        });
+        reserve(digest, '--replaces-digest', reservedDigest);
+        persist();
+        if (edit) sh('gh', ['api', '-X', 'PATCH', `repos/${destination.repo}/issues/comments/${replacing}`, '-F', `body=@${bodyFile}`]);
+        comments = fetchCandidates();
+      }
+    }
     let decision = reconcile(comments);
-    if (decision === `retry ${event}`) {
+    if (decision === `retry ${event}` && replacing === undefined) {
       // On an ambiguous POST failure, stop; a re-arm fetches and adopts it.
       sh('gh', ['api', endpoint, '-F', `body=@${bodyFile}`]);
       comments = fetchCandidates();

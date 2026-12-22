@@ -38,7 +38,7 @@ Usage:
     [--trusted-actor-id ID --repo-root DIR \
      --evidence-role ROLE --evidence-finder FINDER \
      --marker TEXT --payload-digest SHA256 \
-     --comment-lock-fd N]
+     --comment-lock-fd N [--replaces-digest SHA256]]
   dev-flow-monitor.sh reconcile --state FILE --event ID --observed FILE \
     --active-state FILE --run-id ID --branch BRANCH --generation N \
     [--repo-root DIR]
@@ -56,6 +56,9 @@ discarded_lanes; a landed observation must reproduce both lists exactly.
 Comment reservations authenticate the actor against the governing registry
 revision (the newest revision on the default branch, resolved per write). Comment observations provide a complete comments[] candidate set;
 the monitor filters and hashes it, then adopts the lowest matching comment ID.
+The publication lock holder may move a reserved comment to a new payload digest
+by naming the digest it replaces (`--replaces-digest`); an adopted comment is
+never replaced. `review/assets/post-evidence.sh --replace-comment` is the caller.
 Agent-run reservations durably enforce the run-wide max_agent_runs ceiling;
 an exact event re-arm adopts an unreconciled slot without consuming another
 and refuses once reconciled `no-required-artifact`.
@@ -327,6 +330,7 @@ now_at=""
 now_set=false
 nonce=""
 comment_lock_fd=""
+replaces_digest=""
 dry_run=false
 
 while [ "$#" -gt 0 ]; do
@@ -414,6 +418,11 @@ while [ "$#" -gt 0 ]; do
         ;;
     --comment-lock-fd)
         comment_lock_fd="${2:-}"
+        shift 2
+        ;;
+    --replaces-digest)
+        [[ "${2:-}" =~ ^[0-9a-f]{64}$ ]] || usage
+        replaces_digest="$2"
         shift 2
         ;;
     --dry-run)
@@ -756,7 +765,7 @@ validate_observation_binding() {
 validate_comment_observation() {
     local reservation_json="$1" observation_file="$2" observation_status="$3"
     local expected_actor expected_run expected_role expected_finder expected_marker expected_digest expected_head_value
-    local candidates candidate actual_digest
+    local candidates candidate candidate_id actual_digest mismatch
     expected_actor="$(jq -r '.comment_auth.trusted_actor_id' <<<"$reservation_json")"
     expected_run="$(jq -r '.comment_auth.run_id' <<<"$reservation_json")"
     expected_role="$(jq -r '.comment_auth.role' <<<"$reservation_json")"
@@ -786,17 +795,25 @@ validate_comment_observation() {
     ' "$observation_file")"
     while IFS= read -r candidate; do
         [ -n "$candidate" ] || continue
+        candidate_id="$(jq -r '.comment_id' <<<"$candidate")"
         jq -e --arg run "$expected_run" --arg head "$expected_head_value" \
             --arg role "$expected_role" --arg finder "$expected_finder" \
-            --arg marker "$expected_marker" --arg digest "$expected_digest" '
+            --arg marker "$expected_marker" '
                 .run_id == $run and .head == $head and .role == $role and
                 .finder == $finder and .marker == $marker and
-                .payload_digest == $digest and (.body | contains($marker))
+                (.body | contains($marker))
             ' <<<"$candidate" >/dev/null ||
-            die "comment candidate conflicts with reservation bindings"
+            die "comment candidate conflicts with reservation bindings: comment $candidate_id names another run, head, role, finder, or marker"
         actual_digest="$(jq -j '.body' <<<"$candidate" | sha256_stream)"
-        [ "$actual_digest" = "$expected_digest" ] ||
-            die "comment candidate body digest conflicts with reservation"
+        if [ "$actual_digest" != "$expected_digest" ] ||
+            [ "$(jq -r '.payload_digest' <<<"$candidate")" != "$expected_digest" ]; then
+            mismatch="comment candidate conflicts with reservation bindings: the stored body of comment $candidate_id differs from the reserved body"
+            # Only a comment nobody adopted yet may be replaced; a later edit
+            # of an adopted one is tampering, not an alteration to repair.
+            [ "$(jq -r '.state' <<<"$reservation_json")" = reserved ] ||
+                die "$mismatch; the comment was already adopted, so it cannot be replaced"
+            die "$mismatch; on a live run its owner recovers it with review/assets/post-evidence.sh --replace-comment $candidate_id"
+        fi
         if [ -z "$comment_id" ]; then
             comment_id="$(jq -r '.comment_id' <<<"$candidate")"
         fi
@@ -1404,6 +1421,8 @@ reserve)
     elif [ -n "$assembly_plan" ]; then
         die "assembly plan is permitted only for an assembly reservation"
     fi
+    [ -z "$replaces_digest" ] || [ "$action" = "comment" ] ||
+        die "a replacement digest is permitted only for a comment reservation"
     if [ "$action" = "comment" ]; then
         [[ "$trusted_actor_id" =~ ^[1-9][0-9]*$ ]] || die "comment reservation requires a trusted actor id"
         [ -n "$marker" ] || die "comment reservation requires a deterministic marker"
@@ -1464,18 +1483,38 @@ try:
 except BlockingIOError:
     sys.exit(2)  # Another open file description owns the lock.
 PY
+            # A replacement is a compare-and-swap on the digest alone: every
+            # other binding must still match, and the comment must not be
+            # adopted. Repeating a landed one is the ordinary exact re-arm.
+            comment_digest_now="$payload_digest"
+            if [ -n "$replaces_digest" ] &&
+                [ "$(jq -r '.comment_auth.payload_digest // empty' <<<"$existing")" != "$payload_digest" ]; then
+                [ "$(jq -r '.state' <<<"$existing")" = reserved ] ||
+                    die "comment replacement refused: event $event is not awaiting adoption"
+                comment_digest_now="$replaces_digest"
+            fi
             jq -e --arg head "$expected_head" --arg actor "$trusted_actor_id" \
                 --arg run "$run_id" --arg role "$evidence_role" --arg finder "$evidence_finder" \
-                --arg marker "$marker" --arg digest "$payload_digest" '
+                --arg marker "$marker" --arg digest "$comment_digest_now" '
                 .action == "comment" and .expected_head == $head and
                 (.state == "reserved" or .state == "adopted") and
                 .comment_auth.trusted_actor_id == $actor and .comment_auth.run_id == $run and
                 .comment_auth.role == $role and .comment_auth.finder == $finder and
                 .comment_auth.marker == $marker and .comment_auth.payload_digest == $digest
             ' <<<"$existing" >/dev/null || die "comment re-arm conflicts with reservation bindings"
+            if [ "$comment_digest_now" != "$payload_digest" ]; then
+                tmp="${state}.tmp.$$"
+                jq --arg event "$event" --arg digest "$payload_digest" '
+                    .actions |= map(if .event == $event then
+                        .comment_auth.payload_digest = $digest
+                    else . end)
+                ' "$state" >"$tmp"
+                mv "$tmp" "$state"
+            fi
             printf 'reserved %s\n' "$event"
             exit 0
         fi
+        [ -z "$replaces_digest" ] || die "no reservation $event to replace"
         jq -e --arg marker "$marker" '
             [.actions[] | select(
                 .action == "comment" and .comment_auth.marker == $marker
