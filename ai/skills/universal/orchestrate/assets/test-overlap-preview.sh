@@ -325,8 +325,8 @@ try {
     assert.match(words, /assets\/overlap-preview\.mjs/)
     assert.match(words, /dispatch-time overlap checks still govern/)
     assert.match(words, /issues step 2 left `valid` or `partial`, not the original selection/)
-    assert.match(words, /add every issue already in progress: work that is not listed is not seen/)
-    assert.match(words, /is not one of this slate's lanes: read the part that can start, not the total/)
+    assert.match(words, /add every open issue labelled `claim:\*`, `agent:\*`, `stage:integration`, `parked` or `merge-ready`: unlisted work is not seen/)
+    assert.match(words, /lane count is what can start plus its own lanes in progress; leave out another slate's lanes/)
   })
 } finally { rmSync(scratch, { recursive: true, force: true }) }
 // run() itself requires GET requests only and no file left behind, in every run above.
