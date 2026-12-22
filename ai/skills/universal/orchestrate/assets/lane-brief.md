@@ -427,8 +427,8 @@ body with `<support-dir>/render-dev-flow.sh publish --record {{record-directory}
 section, and never write the rigor and rounds line by hand. Everything in the
 "Resolved policy disclosure" block above that the renderer does not emit (rigor
 source, wall-clock ceiling and deadline, breadth, strategy and its source, role
-tiers, operator pins) must still be written into the PR body as prose outside
-the `policy-disclosure` markers. Use challenge **{{challenge-cap}}**, review **{{review-cap}}**, integration
+tiers) must still be written into the PR body as prose outside
+the `policy-disclosure` markers. The rendered section carries the operator pins. Use challenge **{{challenge-cap}}**, review **{{review-cap}}**, integration
 **{{integration-cap}}**, and remediation **{{remediation-cap}}** as separate
 ledger denominators. Stop at **{{deadline}}** with a blocker report.
 

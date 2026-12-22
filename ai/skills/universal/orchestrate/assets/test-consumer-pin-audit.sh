@@ -1673,10 +1673,12 @@ echo "== no skill decodes a policy table by hand (harmon-devkit#2268) =="
 #   dispatch-preflight.mjs   -> resolveStagePolicy
 #   record-pass.sh           -> resolveStagePolicy (readBranchPolicy docs)
 #   tier-inputs.mjs          -> policyCatalog (readBranchPolicy doc)
+#   intake.mjs               -> resolveStagePolicy, policyCatalog (readBranchPolicy doc)
 #   lib/toml-lite.mjs        -> defines parseToml
 POLICY_READ_ALLOWED="dev-flow-support/assets/lib/toml-lite.mjs
 dev-flow-support/assets/dev-flow-exit.mjs
 orchestrate/assets/dispatch-preflight.mjs
+orchestrate/assets/intake.mjs
 review/assets/record-pass.sh
 dev-flow-support/assets/tier-inputs.mjs"
 # scan_skill_assets ROOT — scan every non-test asset under ROOT (an ai/skills
