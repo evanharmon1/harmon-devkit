@@ -359,6 +359,33 @@ if (errors.length === 0) {
     if ((finder.kind === 'agent' || finder.kind === 'cli') && finder.role === 'integrator') {
       semanticError(`${label}: role must be challenger or reviewer`)
     }
+    // The fields the policy reader resolves a finder's model and effort from
+    // (harmon-devkit#942). Optional on a cli finder, required on an agent one;
+    // where present they must name registry records that agree with each other,
+    // or the reader would cross-check an override against the wrong family.
+    const finderHarness = finder.harness == null ? null : harnessesBySlug.get(finder.harness)
+    if (finder.harness != null && !finderHarness) {
+      semanticError(`${label}: harness ${finder.harness} is not a registered harness`)
+    }
+    const finderFamily = finder.family == null ? null : registry.families.find((family) => family.slug === finder.family)
+    if (finder.family != null && !finderFamily) {
+      semanticError(`${label}: family ${finder.family} is not a registered family`)
+    }
+    if (finderHarness && finderFamily && finderHarness.family_constraint.kind === 'fixed' &&
+        finderHarness.family_constraint.family !== finderFamily.slug) {
+      semanticError(`${label}: harness ${finderHarness.slug} is fixed to family ${finderHarness.family_constraint.family}, not ${finderFamily.slug}`)
+    }
+    if (finder.model != null) {
+      const model = finderFamily?.models.find((candidate) => candidate.slug === finder.model)
+      if (!model) {
+        semanticError(`${label}: model ${finder.model} is not a model of its family ${finder.family ?? '(none)'}`)
+      } else if (finder.tier != null && model.tier !== finder.tier) {
+        semanticError(`${label}: model ${finder.model} is tier ${model.tier}, not the declared tier ${finder.tier}`)
+      }
+    }
+    if (finder.effort != null && !(finderHarness?.efforts ?? []).includes(finder.effort)) {
+      semanticError(`${label}: effort ${finder.effort} is not an effort level of its harness ${finder.harness ?? '(none)'}`)
+    }
     if (finder.kind === 'cli' && finder.surface !== 'local-cli') {
       semanticError(`${label}: surface must be local-cli`)
     }

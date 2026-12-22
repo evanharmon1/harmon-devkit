@@ -133,6 +133,12 @@
     { "name": "runner: a non-finite TOML number is a runner error, not a schema verdict", "base": "v3", "expect": "error", "set_toml": { "/spend": "example.max_usd = inf" }, "error": "$.spend.example.max_usd: non-finite number" },
     { "name": "runner: a JSON number that overflows to inf is a runner error", "base": "v3", "expect": "error", "set": { "/spend": { "example": { "max_usd": 1e400 } } }, "error": "$.spend.example.max_usd: non-finite number" },
     { "name": "runner: a malformed set_toml document is a runner error", "base": "v3", "expect": "error", "set_toml": { "/spend": "example.max_usd =" }, "error": "set_toml /spend:" },
+    { "name": "v2 finder: [finder.<slug>] model and effort, and a rigor effort (#942)", "base": "v2", "expect": "valid", "set": { "/finder": { "codex-adversarial": { "model": "astra", "effort": "xhigh" }, "codex-verification": { "effort": "low" } }, "/rigor/standard/effort": "high" } },
+    { "name": "v2 finder: an empty [finder.<slug>] sets nothing", "base": "v2", "expect": "invalid", "set": { "/finder": { "codex-adversarial": {} } }, "error": "$.finder.codex-adversarial: minProperties" },
+    { "name": "v2 finder: [finder.<slug>] is closed (tier is not an override)", "base": "v2", "expect": "invalid", "set": { "/finder": { "codex-adversarial": { "tier": "apex" } } }, "error": "$.finder.codex-adversarial.tier: not allowed" },
+    { "name": "v2 finder: effort outside low|medium|high|xhigh", "base": "v2", "expect": "invalid", "set": { "/finder": { "codex-adversarial": { "effort": "max" } } }, "error": "$.finder.codex-adversarial.effort: enum mismatch" },
+    { "name": "v2 finder: a model is a registry model slug, never a CLI id with spaces", "base": "v2", "expect": "invalid", "set": { "/finder": { "codex-adversarial": { "model": "GPT 6 Astra" } } }, "error": "$.finder.codex-adversarial.model: pattern" },
+    { "name": "v2 finder: a rigor effort outside the vocabulary", "base": "v2", "expect": "invalid", "set": { "/rigor/standard/effort": "ultra" }, "error": "$.rigor.standard.effort: enum mismatch" },
     { "name": "runner: an unknown schema keyword is refused", "base": "v3", "expect": "unsupported", "schema_set": { "/$defs/findings/patternProperties": {} }, "error": "unsupported schema keywords: ['patternProperties']" }
   ]
 }

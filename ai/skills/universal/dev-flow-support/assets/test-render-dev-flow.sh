@@ -2136,4 +2136,47 @@ run policy-disclosure --record "$bad_gate_record"
 assert_rc 1
 assert_contains "$err" 'setting must be full_gate_runs or max_concurrent_full_gates'
 
+# harmon-devkit#942: the reader's per-finder (model, effort, source) triple and
+# its off-profile disclosure reach the PR body's policy block from policy.json.
+finder_toml="${test_tmp}/finder-override.toml"
+{
+    cat "$gate_override_toml"
+    printf '\n[finder.codex-adversarial]\nmodel = "astra"\neffort = "xhigh"\n'
+} >"$finder_toml"
+finder_record="$(fresh_record finder-models)"
+(
+    cd "$repo_root"
+    node "${asset_dir}/devflow-policy.mjs" resolve --policy "$finder_toml" --registry agent-registry.json \
+        --taskfile-dir . --json
+) | jq '.rigor.source = "default_rigor"' >"$finder_record/policy.json" || fail "policy reader failed on a finder override"
+jq -e '.finder_models.challenge[0].cli_model == "gpt-6-astra" and
+  (.disclosures | any(.code == "off-profile-finder-model"))' "$finder_record/policy.json" >/dev/null ||
+    fail "the reader did not resolve the finder override"
+run policy-disclosure --record "$finder_record"
+assert_rc 0
+assert_contains "$out" '- challenge finder codex-adversarial model astra (apex) is off-profile (challenger tier '
+assert_contains "$out" '- challenge finder codex-adversarial [primary]: model gpt-6-astra (astra, apex; finder-override), effort xhigh (finder-override)'
+assert_contains "$out" '- review finder codex-verification [primary]: model '
+finder_body_file="${test_tmp}/finder-pr-body.md"
+printf '<!-- dev-flow:begin:policy-disclosure -->\n%s\n<!-- dev-flow:end:policy-disclosure -->\n' "$out" >"$finder_body_file"
+run check-pr-body --file "$finder_body_file"
+assert_rc 0
+jq '.disclosures += [{"code":"finder-effort-ignored","role":"challenger","stage":"challenge","finder":"copilot-adversarial","effort":"high","source":"rigor","reason":"the finder names no harness with an effort axis"}]' \
+    "$finder_record/policy.json" >"${test_tmp}/finder-ignored.json"
+cp "${test_tmp}/finder-ignored.json" "$finder_record/policy.json"
+run policy-disclosure --record "$finder_record"
+assert_rc 0
+assert_contains "$out" '- challenge finder copilot-adversarial effort high ignored: the finder names no harness with an effort axis (source rigor)'
+# Refusals: a malformed triple, and a disclosure missing a field.
+bad_finder_record="$(fresh_record bad-finder-models)"
+jq '.finder_models.challenge[0].model_source = 7' "$finder_record/policy.json" >"$bad_finder_record/policy.json"
+run policy-disclosure --record "$bad_finder_record"
+assert_rc 1
+assert_contains "$err" 'finder_models.challenge[] entries need string'
+jq '.disclosures = [{"code":"off-profile-finder-model","role":"challenger","stage":"challenge","finder":"codex-adversarial","model":"astra","tier":"apex","source":"finder-override"}]' \
+    "$finder_record/policy.json" >"$bad_finder_record/policy.json"
+run policy-disclosure --record "$bad_finder_record"
+assert_rc 1
+assert_contains "$err" 'off-profile-finder-model entry must contain exactly string fields'
+
 echo "ai/skills/universal/dev-flow-support/assets/render-dev-flow.mjs publish (fake gh, no network): PASS"
