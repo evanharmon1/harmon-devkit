@@ -276,7 +276,20 @@ const passFile = (name, value) => {
 }
 const challengeFinder = policy.stages.challenge.finders[0]
 const reviewFinder = policy.stages.review.finders[0]
-const challengePass = passFile('challenge-r1', envelope('challenger', 'challenge', 1, challengeFinder, []))
+// What a finder without a shell hands over (harmon-devkit#787): one complete
+// envelope as plain text, unvalidated, with the time its dispatch supplied.
+// The caller writes that text to a file unchanged.
+const dispatchedAt = now()
+const returned = JSON.stringify(envelope('challenger', 'challenge', 1, challengeFinder, [], { produced_at: dispatchedAt }))
+const textFile = (name, text) => {
+  const file = join(scratch, `${name}.json`)
+  writeFileSync(file, text)
+  return file
+}
+const challengePass = textFile('challenge-r1', returned)
+const contents = (dir) => readdirSync(dir, { recursive: true, withFileTypes: true }).filter((e) => e.isFile())
+  .map((e) => join(e.parentPath ?? e.path, e.name)).sort().map((file) => [file, readFileSync(file, 'base64')])
+const untouched = contents(record)
 
 // The receipt invariant: a completed pass for a configured slot of the
 // active stage's next unadjudicated round, of the branch head, produced
@@ -298,10 +311,18 @@ for (const [name, value, pattern] of inadmissible) {
   refused(slateArgs, ['receipt', '--pass', passFile(`bad-${name.replace(/ /g, '-')}`, value)], new RegExp(`is not admissible: .*${pattern.source}`))
 }
 refused(slateArgs, ['receipt', '--pass', passFile('foreign-run', envelope('challenger', 'challenge', 1, challengeFinder, [], { runId: 'run-9-other' }))], /failed receipt validation/)
+for (const [name, text, pattern] of [
+  ['malformed', returned.slice(0, -1), /pass is not valid JSON/],
+  ['prose around the JSON', `Here is my result:\n${returned}\n`, /pass is not valid JSON/],
+  ['payload only', JSON.stringify(JSON.parse(returned).payload), /do not form a safe file name/],
+]) {
+  refused(slateArgs, ['receipt', '--pass', textFile(`bad-${name.replace(/ /g, '-')}`, text)], pattern)
+}
+assert.deepEqual(contents(record), untouched, 'a refused pass changed the run directory')
 assert.equal(existsSync(join(record, 'passes')), false)
 assert.equal(existsSync(join(record, 'escape.json')), false)
 assert.deepEqual(read(runJson).receipts.filter((x) => x.kind === 'pass'), [])
-pass('receipt refuses a pass for another stage or role, below the resolved role tier, a blocked one, an unconfigured or unsafe slot, a skipped round, a foreign head, a future or stale one, or another run, publishing nothing')
+pass('receipt refuses a pass for another stage or role, below the resolved role tier, a blocked one, an unconfigured or unsafe slot, a skipped round, a foreign head, a future or stale one, another run, malformed or prose-wrapped JSON, or a bare payload, leaving the run directory byte-identical')
 
 // The bottom rung has two spellings, `micro` and its deprecated alias `local`
 // (harmon-devkit#2518). A producer reporting the spelling the run's ladder
@@ -328,11 +349,11 @@ pass('receipt refuses a pass for another stage or role, below the resolved role 
 }
 
 assert.match(write('receipt', '--pass', challengePass), /recorded pass receipt challenge-r1-/)
-assert.equal(readFileSync(join(record, 'passes', `challenge-r1-${challengeFinder}.json`), 'utf8'), readFileSync(challengePass, 'utf8'))
+assert.equal(readFileSync(join(record, 'passes', `challenge-r1-${challengeFinder}.json`), 'utf8'), returned)
 assert.match(write('receipt', '--pass', challengePass), /no change/)
 refused(slateArgs, ['receipt', '--pass', passFile('altered', envelope('challenger', 'challenge', 1, challengeFinder, [], { producer: { harness: 'codex-cli', model: 'other', tier: 'frontier' } }))], /immutable/)
 assert.deepEqual(read(runJson).receipts.filter((x) => x.kind === 'pass'), [{ kind: 'pass', file: `challenge-r1-${challengeFinder}` }])
-pass('receipt publishes the pass no-clobber and appends exactly one receipt; a re-receipt is a no-op, a changed one refused')
+pass('receipt accepts the plain text of a finder without a shell unchanged, publishes it no-clobber and appends exactly one receipt; a re-receipt is a no-op, a changed one refused')
 
 const adjudication = (stage, round, entries, { runId = RUN, reviewed = head } = {}) => ({ schema: 2, run_id: runId, stage, round, reviewed_head: reviewed, adjudications: entries })
 const adjFile = (name, value) => {

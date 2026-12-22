@@ -207,7 +207,8 @@ remaining whole-run wall-clock budget and bound the caller's supervision and
 wait by that deadline. On expiry, stop waiting, follow the orchestrator's
 capped-run handling, and reject any late result; any process-ending action
 follows the orchestrate skill's process-ending convention. Give every pass the
-run identity, policy, and finder slot.
+run identity, policy, finder slot, producer identity, and the current time: a
+finder without a clock copies that time into `produced_at`.
 Include the complete
 validated finding records from every earlier round of this same stage, not
 merely their IDs, so the role can compare evidence before asserting
@@ -284,11 +285,10 @@ round, slot, and producer identity and returns `result.challenger` or
 `labelled-text` finder — all of the Codex finders today.** A finder is
 unavailable only where the harness can neither dispatch that role nor run a
 runner whose envelope mode publishes for it; the orchestrator never fabricates
-runtime-attested envelope data. Reject a result until
-`dev-flow-support/assets/validate-result-schemas.mjs envelope` validates it and
-its run, base, head, stage, round, finder, and previously seen ids match the
-captured scope. Persist each immutable accepted result in `passes/` before
-using it.
+runtime-attested envelope data. A result is one complete envelope, whoever
+assembled it: the role agent, or a runner that builds it around a finder's
+payload. A bare payload is not a result. The finder never validates its own
+result; the receipt below does.
 
 For an ordinary `codex-cli` labelled-text pass, the dispatcher captures the
 runner's stderr line `Codex reasoning effort: requested=… effective=…
@@ -327,22 +327,30 @@ writes `run.json`**. **Codex envelope mode currently fails closed**:
 publishes no pass, and Codex slots stay with the role agents until
 harmon-devkit#1365 delivers a schema-enforcing, approval-never path.
 
-**Append the pass receipt, then verify.** Receipt authority stays with the
-caller that owns the run record — in an orchestrated run, the supervising
-orchestrator, never the lane that ran the finder. Whichever producer
-filled the slot — a role agent's result persisted in `passes/`, or a runner's
-published file — re-validate it with the same `envelope --receipt` call
-against the captured run, then append
-`{"kind": "pass", "file": "<stage>-r<round>-<slot>"}` (the filename without
-`.json`) to `run.json`'s `receipts` under the shared mutex and validated-write
-path below, and only then enter verification below. A pass you have not receipted is an **orphan**: it is never evidence, the exit
+**Append the pass receipt, then verify.** One command decides whether a pass
+is accepted: `dev-flow-support/assets/run-record.mjs receipt`, run by the owner
+of the run record — in an orchestrated run, the supervising orchestrator
+through `assets/record-pass.sh` (next section), never the lane that ran the
+finder. It validates the envelope against the run, publishes it in `passes/`,
+and appends `{"kind": "pass", "file": "<stage>-r<round>-<slot>"}` (the filename
+without `.json`) to `run.json`'s `receipts`; never do any of the three by hand.
+Every earlier check, a runner's own included, is only an early refusal.
+
+Give the receipt a runner's published file, or a file holding the exact text a
+role agent returned. Never repair, complete, or unwrap that text. A refusal
+publishes nothing. You may hand its text back to the same role agent once and
+ask for a whole new envelope. After a second refusal the slot counts as
+unavailable, and the retry and fallback rules above apply.
+
+Only a receipted pass enters verification below. A pass you have not receipted
+is an **orphan**: it is never evidence, the exit
 computation rejects it, and its finding ids reserve nothing. A runner in
 envelope mode that exited non-zero published nothing under a `.json` name. A
 retry refused because its destination already exists means an earlier attempt — typically
 one you stopped waiting on — published after all; never delete or overwrite
-that file to make room. Validate it and receipt it as this slot's pass if it
-binds the captured scope, or record the slot as failed; either way the decision
-and the receipt are yours, not the runner's. A finder failure is retried by
+that file to make room. Receipt it as this slot's pass, or record the slot as
+failed if the receipt refuses it; either way the decision and the receipt are
+yours, not the runner's. A finder failure is retried by
 its configured fallback and the substitution is recorded; exhausted coverage
 is a blocker, never a smaller round disguised as complete.
 
@@ -350,8 +358,8 @@ is a blocker, never a smaller round disguised as complete.
 
 Use `assets/record-pass.sh` to record a local role envelope and `assets/prepare-review-checkout.sh` to run a trusted finder against a clean detached candidate checkout.
 
-The **owning orchestrator**, never the lane, calls the recorder with the role's
-validated envelope file; it never decodes CLI prose or invents challenger
+The **owning orchestrator**, never the lane, calls the recorder with the file
+that holds the returned envelope; it never decodes CLI prose or invents challenger
 `attack_scenarios`. Integrator passes are outside this command's scope.
 Resolve the support directory physically, following its owner-token contract.
 For example, pass the reserved owner's token as specified there:
