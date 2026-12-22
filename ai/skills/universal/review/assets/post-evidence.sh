@@ -89,6 +89,9 @@ try {
     }
     return null;
   };
+  // Known once the reservation is read, before any body is encoded.
+  let reservedDigest;
+  const untouched = () => reservedDigest === undefined ? 'nothing was reserved' : 'the existing reservation is unchanged';
   const makeSafe = (summary) => {
     const fences = [...summary.matchAll(fencePattern)];
     let original;
@@ -96,11 +99,11 @@ try {
     if (fences.length !== 1) return summary;
     try { original = JSON.parse(fences[0][1]); } catch { return summary; }
     const blocked = uncarriable(original);
-    if (blocked) fail(`character ${blocked.name} in ${blocked.finding ? `finding ${blocked.finding}` : 'the projection'} (${blocked.path}) can be written in JSON only as an escape GitHub may alter; nothing was reserved. ${original.recovery === undefined
+    if (blocked) fail(`character ${blocked.name} in ${blocked.finding ? `finding ${blocked.finding}` : 'the projection'} (${blocked.path}) can be written in JSON only as an escape GitHub may alter; ${untouched()}. ${original.recovery === undefined
       ? `Supply the body with that character written as ${blocked.name} in that text`
-      : 'Prepare this recovery round again with --redact-narrative'}`);
+      : 'If that field is narrative text, prepare this recovery round again with --redact-narrative; a field redaction keeps, such as a file path, blocks the round and goes to the orchestrator'}`);
     const payload = fences[0][1].replace(/"[^"\\]*(?:\\.[^"\\]*)*"/g, (token) => hasUnsafeEscape(token) ? encodeToken(token) : token);
-    if (canon(JSON.parse(payload)) !== canon(original)) fail('encoded projection differs from the supplied projection; nothing was reserved');
+    if (canon(JSON.parse(payload)) !== canon(original)) fail(`encoded projection differs from the supplied projection; ${untouched()}`);
     const prose = (text) => text.replace(/\\+u([0-9a-fA-F]{4})/g, (_, hex) => `U+${hex.toUpperCase()}`);
     const start = fences[0].index;
     const fence = fences[0][0];
@@ -148,9 +151,11 @@ try {
   const event = `evidence-${marker.destination}-${marker.stage}-r${marker.round}-s${marker.sequence}`;
   const persistedFile = join(dirname(state), `${event}.body.md`);
   let persistedBody;
-  let reserved = false;
-  try { reserved = read(state).actions.some((action) => action.event === event); }
+  let reservation;
+  try { reservation = read(state).actions.find((action) => action.event === event); }
   catch (error) { if (error.code !== 'ENOENT') throw error; }
+  const reserved = reservation !== undefined;
+  reservedDigest = reservation?.comment_auth?.payload_digest;
   // An orphan body has no reservation authority, including a torn write.
   if (reserved) {
     try { persistedBody = readFileSync(persistedFile, 'utf8'); }
@@ -172,7 +177,10 @@ try {
     if (suppliedSummary !== undefined && persistedBody !== bodyHead + suppliedSummary && persistedBody !== bodyHead + makeSafe(suppliedSummary)) fail('caller body differs from persisted reserved body');
     body = persistedBody;
   } else if (suppliedSummary !== undefined) {
-    body = bodyHead + makeSafe(suppliedSummary);
+    // An older poster can stop after it reserved raw bytes and before it
+    // copied them; those exact bytes still are the reserved body.
+    const raw = bodyHead + suppliedSummary;
+    body = reserved && sha(raw) === reservedDigest ? raw : bodyHead + makeSafe(suppliedSummary);
   }
   if (body === undefined) fail('body-file is required for a new publication');
   if (!body.startsWith(bodyHead)) fail('persisted body does not bind the canonical marker');
@@ -209,7 +217,9 @@ try {
     conductorRoot: o['repo-root'],
     toolRepo: o['tool-repo'] ?? o['repo-root'],
     verifierRef: o['verifier-ref'] ?? null,
-    reservedReplay: reserved,
+    // Only bytes this event already holds replay under their recorded
+    // verifier; a newly supplied body is validated as a new publication.
+    reservedReplay: reserved && (suppliedSummary === undefined || body === persistedBody || sha(body) === reservedDigest),
     stage: marker.stage,
     round: marker.round,
     head: o.head,
@@ -246,7 +256,7 @@ try {
     } finally { rmSync(candidate, { force: true }); }
   };
   const ownAction = () => read(state).actions.find((a) => a.event === event);
-  const registered = (record) => record.evidence_comments.some((c) => canon(c.marker) === canon(marker));
+  const registered = (record) => record.evidence_comments.some((c) => c.id === replacing || canon(c.marker) === canon(marker));
   // A replacement is refused before any write unless the run is open, this
   // session owns its slate, and nobody has adopted or registered the comment.
   // Repeating a finished one finds its own digest adopted and changes nothing.
@@ -319,14 +329,15 @@ try {
     if (replacementPending) {
       const target = comments.find((c) => String(c.id) === replacing);
       if (!target || target.user?.id !== actor.id || typeof target.body !== 'string' || target.body.split(/\r?\n/, 1)[0] !== markerLine) fail(`comment ${replacing} is not this actor's evidence comment for ${event}`);
-      const reservedDigest = ownAction().comment_auth.payload_digest;
+      // The exact re-arm proves the actor, the bindings and the publication
+      // lock, also for an edit that already landed. Every later step repeats
+      // safely, and the run holds the record before anything has changed.
+      reserve(reservedDigest);
+      const storedDigest = sha(target.body);
+      if (storedDigest === reservedDigest && digest !== reservedDigest) fail(`comment ${replacing} is intact: it still matches its reservation, so the ordinary command without --replace-comment adopts it`);
       const edit = target.body !== body;
       if (edit || reservedDigest !== digest) {
-        // The exact re-arm proves the actor, the bindings and the publication
-        // lock before the first write. Every later step repeats safely, and
-        // the run holds the record before anything it describes has changed.
-        reserve(reservedDigest);
-        const note = `evidence comment replacement: event ${event}, comment ${replacing}, stored body sha256 ${sha(target.body)} replaced by sha256 ${digest}`;
+        const note = `evidence comment replacement: event ${event}, comment ${replacing}, stored body sha256 ${storedDigest} replaced by sha256 ${digest}`;
         withMutex(runPath, () => {
           validateFile('run', runPath, 'existing run record');
           const record = read(runPath);
@@ -335,8 +346,10 @@ try {
           record.interventions.push({ kind: 'other', at: resolveAt(undefined), note });
           writeValidated('run', runPath, record);
         });
-        reserve(digest, '--replaces-digest', reservedDigest);
+        // The copy goes first, so a reworded body is on disk before the
+        // reservation names it.
         persist();
+        reserve(digest, '--replaces-digest', reservedDigest);
         if (edit) sh('gh', ['api', '-X', 'PATCH', `repos/${destination.repo}/issues/comments/${replacing}`, '-F', `body=@${bodyFile}`]);
         comments = fetchCandidates();
       }

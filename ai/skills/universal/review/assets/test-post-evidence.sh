@@ -644,13 +644,13 @@ invoke(2,'supplied together',poster,[...noBodyArgs,'--replace-comment','200']); 
 reset(); replace(200,2,'no reservation',{args:argv}); assert.equal(read(state).actions.length,0);
 console.log('PASS: replacement refuses an adopted or registered comment, a wrong owner, session, slate or comment, and a missing reservation');
 // Any interrupted replacement is finished by the same call, recorded once.
-for(const crash of ['before the edit','after the edit','before the reservation moved','before the copy moved']) {
+for(const crash of ['before the edit','after the edit','before the reservation moved','before the copy was written']) {
   stuck(); const rawDigest=read(state).actions[0].comment_auth.payload_digest;
   d=read(data); d[crash==='after the edit'?'patchAmbiguous':'patchFailure']=true; put(data,d);
   replace(200,2,'Command failed'); assert.equal(replacements().length,1);
   d=read(data); d.patchAmbiguous=false; d.patchFailure=false; put(data,d);
-  if(crash.endsWith('moved')) writeFileSync(bodyCopy,markerHead+unsafeRound);
-  if(crash==='before the reservation moved') { const s=read(state); s.actions[0].comment_auth.payload_digest=rawDigest; put(state,s); }
+  if(crash==='before the copy was written') writeFileSync(bodyCopy,markerHead+unsafeRound);
+  if(crash==='before the reservation moved'||crash==='before the copy was written') { const s=read(state); s.actions[0].comment_auth.payload_digest=rawDigest; put(state,s); }
   replace(200); recovered(200,safeBody); assert.equal(replacements().length,1,crash); assert.equal(read(data).posts,1);
 }
 console.log('PASS: a replacement interrupted at any step is finished by the same call and recorded once');
@@ -660,6 +660,69 @@ invoke(2,'--replace-comment 200'); replace(200,2,'adding --body-file');
 const reworded=roundBody({...projection,note:'a sturdy phrase'}); writeFileSync(bodyFile,reworded);
 replace(200,0,'',{args:argv}); recovered(200,markerHead+reworded); assert.equal(read(data).posts,1); assert.equal(replacements().length,2);
 console.log('PASS: the owner recovers from any other alteration with a reworded body');
+
+// Challenge round 1 (harmon-devkit#2531): the edges of a replacement.
+// A landed edit is adopted only while the registry still trusts the actor.
+const distrusted=(()=>{
+  const blob=execFileSync('git',['-C',repo,'hash-object','-w','--stdin'],{env,encoding:'utf8',input:JSON.stringify({trusted_orchestrator_actor_ids:[999]})}).trim();
+  const tree=execFileSync('git',['-C',repo,'mktree'],{env,encoding:'utf8',input:`100644 blob ${blob}\tagent-registry.json\n`}).trim();
+  return command('git',['-C',repo,'commit-tree',tree,'-p',head,'-m','distrust the actor']);
+})();
+stuck(); d=read(data); d.patchAmbiguous=true; put(data,d); replace(200,2,'Command failed');
+d=read(data); d.patchAmbiguous=false; put(data,d); assert.equal(d.comments[0].body,safeBody); before=durable();
+command('git',['-C',repo,'update-ref','refs/remotes/origin/main',distrusted]);
+try { replace(200,2,'not trusted by the governing registry revision'); }
+finally { command('git',['-C',repo,'update-ref','refs/remotes/origin/main',head]); }
+assert.deepEqual(durable(),before); replace(200); recovered(200,safeBody);
+console.log('PASS: a landed edit is adopted only after the current allowlist is checked again');
+// A comment that still matches its reservation is adopted, never rewritten.
+reset({ambiguous:true}); invoke(2,'Command failed'); d=read(data); d.ambiguous=false; put(data,d); before=durable();
+writeFileSync(bodyFile,roundBody(projection,'Another text'));
+replace(200,2,'comment 200 is intact',{args:argv}); assert.deepEqual(durable(),before);
+invoke(0,'',poster,noBodyArgs); recovered(200,body);
+console.log('PASS: an intact comment is refused for replacement and adopted by the ordinary command');
+// A comment registered for another round is not edited, whatever its first
+// line says now.
+stuck(); const elsewhere=read(run), otherMarker={...marker,stage:'verify'};
+const otherContent={id:'200',author_actor_id:12345,login:'writer',payload_digest:`sha256:${'1'.repeat(64)}`,marker:otherMarker,registered_at:at};
+elsewhere.evidence_registrations=[{seq:0,prev_digest:'genesis',digest:sha(canon({...otherContent,prev_digest:'genesis'})),...otherContent}];
+elsewhere.evidence_comments=[{id:'200',author_actor_id:12345,login:'writer',digest:otherContent.payload_digest,marker:otherMarker}];
+put(run,elsewhere); before=durable();
+replace(200,2,'already adopted or registered'); assert.deepEqual(durable(),before);
+console.log('PASS: a comment registered under another marker is never replaced');
+// Raw bytes an older poster reserved without a copy are used as they are.
+reset(); reserveRaw(unsafeRound); rmSync(bodyCopy); writeFileSync(bodyFile,unsafeRound);
+invoke(); recovered(200,markerHead+unsafeRound);
+console.log('PASS: a reservation without a copy accepts the exact raw bytes it names');
+// Two physical copies of the tools: one whose monitor dies when the digest
+// moves, one whose provenance guard only reports how it was called.
+const variant=(name,file,edit)=>{
+  const root=join(tmp,name); mkdirSync(root);
+  for(const skill of ['review','orchestrate','dev-flow-support']) cpSync(join(assets,'../..',skill),join(root,skill),{recursive:true});
+  writeFileSync(join(root,file),edit(readFileSync(join(root,file),'utf8')));
+  return join(root,'review/assets/post-evidence.sh');
+};
+const replaceWith=(helper,expected,needle,args)=>{
+  env.RUN_RECORD_OWNER_TOKEN=ownerToken;
+  try { return invoke(expected,needle,helper,owned([...args,'--replace-comment','200'])); } finally { delete env.RUN_RECORD_OWNER_TOKEN; }
+};
+const crashing=variant('crashing-monitor','orchestrate/assets/dev-flow-monitor.sh',(text)=>text.replace('set -euo pipefail\n',
+  `set -euo pipefail\ncase " $* " in *' --replaces-digest '*) echo 'fixture crash' >&2; exit 9 ;; esac\n`));
+reset({alterText:['a fragile phrase','an altered phrase']}); writeFileSync(bodyFile,roundBody({...projection,note:'a fragile phrase'}));
+invoke(2,'--replace-comment 200'); writeFileSync(bodyFile,reworded);
+replaceWith(crashing,2,'fixture crash',argv); assert.equal(read(data).patches??0,0); rmSync(bodyFile);
+replace(200); recovered(200,markerHead+reworded); assert.equal(replacements().length,1);
+console.log('PASS: a reworded replacement that stops before the digest moves is resumed without its body file');
+const guardLog=join(tmp,'guard.log');
+const reporting=variant('reporting-guard','review/assets/prove-retained-origin.mjs',()=>`import {appendFileSync} from 'node:fs';
+export async function validatePublicationProvenance({reservedReplay,verifierRef}) { appendFileSync(${JSON.stringify(guardLog)},JSON.stringify([reservedReplay,verifierRef])+'\\n'); }
+`);
+const guardCalls=()=>{ const calls=readFileSync(guardLog,'utf8').trim().split('\n').map((line)=>JSON.parse(line)); rmSync(guardLog); return calls; };
+stuck(); writeFileSync(bodyFile,reworded);
+replaceWith(reporting,0,'',[...argv,'--verifier-ref',head]); assert.deepEqual(guardCalls(),[[false,head]]);
+invoke(0,'',reporting,noBodyArgs); assert.deepEqual(guardCalls(),[[true,null]]);
+stuck(); replaceWith(reporting,0,'',noBodyArgs); assert.deepEqual(guardCalls(),[[true,null]]);
+console.log('PASS: a newly supplied replacement is validated as a new publication; the held bytes replay');
 
 // A control character JSON can spell only in the unsafe form, in a finding
 // that is already receipted: nothing is left behind and the round is not stuck.
@@ -682,8 +745,11 @@ writeFileSync(bodyFile,withEvidence(finding.evidence.replace(String.fromCharCode
 assert.equal(read(data).posts,1); assert.equal(read(run).evidence_comments.length,1);
 reset(); writeFileSync(bodyFile,withEvidence('fine',{recovery:{verifier_commit:head,note:String.fromCharCode(1)}}));
 const blockedRecovery=invoke(2,'character U+0001 in the projection (recovery.note)'); nothingPublished();
-assert.ok(blockedRecovery.stderr.includes('--redact-narrative')); assert.ok(!blockedRecovery.stderr.includes('Supply the body'));
+assert.ok(blockedRecovery.stderr.includes('If that field is narrative text, prepare this recovery round again with --redact-narrative; a field redaction keeps, such as a file path, blocks the round')); assert.ok(!blockedRecovery.stderr.includes('Supply the body'));
 reset(); writeFileSync(bodyFile,withEvidence(`half ${String.fromCharCode(0xd83d)} pair`)); invoke(2,`character U+D83D in finding ${finding.id}`); nothingPublished();
+reset({alterEscapes:true}); reserveRaw(withEvidence(`spelled ${esc('0085')}`)); invoke(2,'--replace-comment 200',poster,noBodyArgs); before=durable();
+writeFileSync(bodyFile,withEvidence(finding.evidence)); const blockedReplacement=replace(200,2,'the existing reservation is unchanged',{args:argv});
+assert.ok(!blockedReplacement.stderr.includes('nothing was reserved')); assert.deepEqual(durable(),before);
 writeFileSync(controlPass,savedPass); writeFileSync(controlAdjudication,savedAdjudication); rmSync(controlVerification);
 console.log('PASS: a character JSON cannot carry safely refuses before the reservation, names the way out, and the corrected body publishes in the same run');
 // The named round must exist locally before any publication reservation.
