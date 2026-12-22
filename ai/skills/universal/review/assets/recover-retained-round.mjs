@@ -262,11 +262,8 @@ function buildUnverifiedReason({ finding, te, droppedRounds, priorById }) {
     parts.push(`ancestry filtering dropped earlier round(s) ${droppedRounds.join(', ')}`)
   }
   if (te.provenance_status === 'unverified') {
-    if (!Number.isInteger(finding.line) || finding.line < 1) {
-      parts.push(`provenance unverified for ${finding.path} (no line, and its history could not be read or conflicts)`)
-    } else {
-      parts.push(`provenance unverified at ${finding.path}:${finding.line} (its history could not be read, conflicts or exceeds a budget)`)
-    }
+    const anchor = Number.isInteger(finding.line) ? `${finding.path}:${finding.line}` : finding.path
+    parts.push(`provenance unverified at ${anchor} (its history is missing, grafted, in conflict with the change ledger, or not completely readable)`)
   }
   if (te.fingerprint_status === 'unverified') {
     const m = /^(repeat-of|supersedes):(.+)$/.exec(finding.fingerprint ?? '')

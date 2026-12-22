@@ -167,14 +167,14 @@ requiring a forbidden confirmation round.
 
 The evaluator SHALL verify `original`, `round:N`, `repeat-of`, and `supersedes`
 assertions against repository and run evidence, recording any correction and
-its evidence. Where intact history leaves several origins possible, or a
-finding names a path and no line, the evaluator SHALL decide the origin as the
-latest round whose fix could have introduced the finding, and SHALL mark a
-decided origin with a `provenance_reason` that a proven origin never carries.
-An assertion that missing, grafted or conflicting history, an exceeded budget
-or an unreadable diff leaves undecidable SHALL remain `unverified`, retain its
-adjudicated priority for gating, and be excluded from predicates that require
-verified provenance without disappearing from total counts.
+its evidence. When history is intact and readable, every finding SHALL get an
+origin: proven, or decided as the latest round whose fix could have introduced
+it. The evaluator SHALL mark a decided origin with a `provenance_reason` that a
+proven origin never carries. An assertion SHALL remain `unverified` only when
+history is missing, grafted, in conflict with the change ledger or with itself,
+or not completely reported by Git; it then retains its adjudicated priority for
+gating and is excluded from predicates that require verified provenance without
+disappearing from total counts.
 
 #### Scenario: A finding claims original provenance on round-one code
 
@@ -186,19 +186,24 @@ verified provenance without disappearing from total counts.
 - **WHEN** a fix swapped or duplicated the implicated line, or renamed or copied its file ambiguously
 - **THEN** computation uses the round of that fix, records that it could have introduced the finding, and counts the origin like a proven one
 
+#### Scenario: A changed file cannot be compared line by line
+
+- **WHEN** a fix changed the implicated file and the file is binary, was not a regular file before, or exceeds a comparison budget
+- **THEN** computation uses the round of that fix and records why the comparison could not prove more
+
 #### Scenario: A finding names a path and no line
 
-- **WHEN** the path is a file or directory in the reviewed tree
+- **WHEN** the path is a file, or a directory without symbolic links, in the reviewed tree
 - **THEN** computation uses the latest round whose fix touched the path, or a proven `original` when none did
 
-#### Scenario: A finding names a symbolic link or a path that is not in the reviewed tree
+#### Scenario: A finding cites a link or a place that does not exist
 
-- **WHEN** a finding without a line names a symbolic link, or a deleted, renamed, mistyped or combined path
-- **THEN** computation uses the latest round whose fix changed anything, and the path alone never proves `original`
+- **WHEN** a finding names a path that is or contains a symbolic link, a path that is not in the reviewed tree, or a line the path does not have
+- **THEN** computation uses the latest round whose fix changed anything, and the citation alone never proves `original`
 
 #### Scenario: Unreadable or incomplete history prevents mechanical attribution
 
-- **WHEN** the evaluator cannot attribute a finding because history is missing, grafted or in conflict with the change ledger, or a diff exceeds a budget or cannot be read
+- **WHEN** history is missing, grafted or in conflict with the change ledger, or Git fails or answers incompletely
 - **THEN** the finding is marked unverified, still blocks if adjudicated P1, and cannot alone satisfy a provenance-share predicate
 
 ### Requirement: Divergence detects self-feeding remediation

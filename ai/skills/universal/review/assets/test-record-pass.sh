@@ -1825,6 +1825,7 @@ exec '${realGit}' "$@"
     assert.equal(ancRes.status, 2);
     assert.match(ancRes.stderr, new RegExp(fanc.id));
     assert.match(ancRes.stderr, /ancestry filtering dropped earlier round\(s\) 1/);
+    assert.match(ancRes.stderr, /provenance unverified at target\.mjs:\d+ \(its history is missing, grafted, in conflict with the change ledger, or not completely readable\)/);
     console.log('PASS (edge case 4): ancestry filtering dropping earlier round 1 refuses naming finding ID and dropped round');
   }
 

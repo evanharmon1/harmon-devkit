@@ -375,19 +375,22 @@ where it can be tested:
 
 - The script may **downgrade** a producer's `original` to `round:N`, or
   refuse a `repeat-of`/`supersedes`, only with evidence it records alongside
-  the finding; it never silently overrides. Where intact history leaves
-  several origins possible (swapped or duplicated lines, an ambiguous rename
-  or copy), the origin is **decided**: the latest round whose fix could have
-  introduced the finding. A finding with a path and no line is about the
-  whole path, so it takes the latest round whose fix touched that path, and
-  is a proven `original` when none did. Where that path is a symbolic link,
-  or is not in the reviewed tree (deleted, renamed, mistyped, several paths),
-  it takes the latest round whose fix changed anything. A decided origin is
-  `verified` or `corrected` like a proven one; its `verified_findings[]` entry
-  carries a `provenance_reason`, which a proven origin never has. A case the script
-  cannot decide (missing, grafted or conflicting history, an exceeded
-  budget, an unreadable diff) is logged `unverified`. An unverified finding
-  **keeps its adjudicated priority for gating** — an unverified P1 still blocks `converged` and
+  the finding; it never silently overrides. When the history is intact and
+  readable, every finding gets an origin: **proven**, or **decided** as the
+  latest round whose fix could have introduced it. A line is decided where
+  several origins are possible (swapped or duplicated lines, an ambiguous
+  rename or copy) or where the round changed a file that is binary or too
+  large to compare. A finding with a path and no line is about the whole
+  path: it takes the latest round whose fix touched that path, and is a
+  proven `original` when none did. Where the path is or contains a symbolic
+  link, is not in the reviewed tree (deleted, renamed, mistyped, several
+  paths), or has no such line, it takes the latest round whose fix changed
+  anything. A decided origin is `verified` or `corrected` like a proven one;
+  its `verified_findings[]` entry carries a `provenance_reason`, which a
+  proven origin never has. `unverified` is left only for history that is
+  missing, grafted, in conflict with the ledger or with itself, or that Git
+  could not report completely. An unverified finding **keeps its adjudicated
+  priority for gating** — an unverified P1 still blocks `converged` and
   capped-clean, because fail-closed means a defect of unknown origin is still
   a defect — and is **excluded from the provenance-dependent predicates**
   (`provenance_share`, `repeat_after_fix`), whose truth needs the very fact
