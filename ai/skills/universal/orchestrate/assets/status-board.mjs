@@ -5,28 +5,14 @@ import { spawnSync } from 'node:child_process'
 import { realpathSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { glyphsById } from '../../dev-flow-support/assets/lib/glyph-legend.mjs'
 import { parseFlags, requireId } from '../../dev-flow-support/assets/run-record.mjs'
 
-// Glyph legend as structured data matching AGENTS.md § "Stage Ledger".
+// Stage and status glyphs come from the shared legend; the track and progress
+// characters are plain text for this board only.
 export const GLYPHS = Object.freeze({
-  stages: Object.freeze({
-    implement: '🔨',
-    verify: '🧪',
-    challenge: '⚔️',
-    review: '🔍',
-    security: '🛡️',
-    ci: '🏗️',
-    integration: '🚢',
-  }),
-  status: Object.freeze({
-    clean: '✅',
-    p0_p1_open: '🔴',
-    p2_deferred: '🟡',
-    p3_noted: '⚪',
-    waiting: '⏳',
-    blocked: '⛔',
-    converged: '🏁',
-  }),
+  stages: glyphsById('stages'),
+  status: glyphsById('status'),
   track: Object.freeze({ done: '●', current: '◉', pending: '○' }),
   progress: Object.freeze({ filled: '▰', empty: '▱' }),
 })
