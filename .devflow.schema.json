@@ -70,8 +70,29 @@
         },
         "role": { "$ref": "#/$defs/role_profiles" },
         "stage": { "$ref": "#/$defs/stage_profiles" },
+        "finder": { "$ref": "#/$defs/finder_settings" },
         "strategy": { "$ref": "#/$defs/strategy_profiles" }
       }
+    },
+    "finder_effort": {
+      "description": "Reasoning effort for a local finder (harmon-devkit#942): the vocabulary scripts/codex-review.sh --reasoning shares with every harness that has an effort axis. A finder whose harness has no effort axis ignores it with a disclosure.",
+      "type": "string",
+      "enum": ["low", "medium", "high", "xhigh"]
+    },
+    "finder_setting": {
+      "description": "Per-finder override (harmon-devkit#942). model is a registry model slug (families[].models[].slug) of the finder's own family, cross-checked by the policy reader against agent-registry.json; a model whose tier differs from the role's resolved tier is disclosed as off-profile.",
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "properties": {
+        "model": { "type": "string", "pattern": "^[a-z0-9][a-z0-9.-]*$" },
+        "effort": { "$ref": "#/$defs/finder_effort" }
+      }
+    },
+    "finder_settings": {
+      "description": "[finder.<slug>] blocks keyed by registry finder slug (the policy reader refuses a key that is not one, and one naming no registered challenge or review finder). They sit beside the stage arrays rather than inside them so [stage.*].finders stays a list of plain slugs for every consumer.",
+      "type": "object",
+      "additionalProperties": { "$ref": "#/$defs/finder_setting" }
     },
     "review_guidelines": {
       "description": "Where the repository's reviewer instructions live (harmon-init#1530; the interface shared with harmon-devkit#1289). file is a repo-relative POSIX path (no leading / or -, no .. segment, no backslash or NUL, at most 255 bytes); text is the inline alternative (at most 16 KiB) and the two are mutually exclusive; each *_focus string (at most 2 KiB) is appended to the matching local pass only when the CLI gives no focus text. Readers never open the file: codex-review.sh reads it from the review's base revision.",
@@ -179,6 +200,7 @@
         "reviewer_tier": { "$ref": "#/$defs/tier" },
         "integrator_tier": { "$ref": "#/$defs/tier" },
         "tier_escalation": { "type": "boolean" },
+        "effort": { "$ref": "#/$defs/finder_effort" },
         "description": { "type": "string", "minLength": 1, "maxLength": 100 },
         "convergence": { "$ref": "#/$defs/convergence_override" }
       }
