@@ -781,6 +781,15 @@ for field in assignee direct chain direct_model chain_model; do
     printf -v "$field" '%s' "$why"
     expect_refusal "a $field field that holds only an explanation" 2
 done
+# An explained label still has to be one that the earlier record owned.
+reset_record
+owns_nothing="$(explained_body)"
+for fields in chain 'direct_displaced chain_displaced'; do
+    reset_record
+    earlier="$owns_nothing" assignee=no live_labels='[{"name":"claim:gpt"}]'
+    for field in $fields; do printf -v "$field" '%s' "claim:gpt$why"; done
+    expect_refusal "an explained label in $fields that the earlier record did not own" 2
+done
 
 echo "==> 17. a value without a comma keeps the result it had before #2505"
 # Each line is a field of a labelled claim, the value put there, the exit code
