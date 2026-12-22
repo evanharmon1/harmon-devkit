@@ -60,6 +60,7 @@
 #   release-claim.sh --repo owner/repo --issue N --reason TEXT
 #                    [--not-after ISO8601] [--require-closed] [--branch NAME]
 #                    [--pr NUMBER] [--idempotency-key SHA256] [--dry-run]
+#                    [--reconcile-merged [--expect IDS]]
 #
 # --reason lands verbatim in the fixed first line:
 #   Claim released — <reason>. (Supersedes the claim record above.)
@@ -67,6 +68,26 @@
 #   a trusted claim created after it is left alone.
 # --pr targets ONLY that specific same-repo delivery PR (even if closed),
 #   skipping closing-reference and branch discovery of sibling PRs.
+# --reconcile-merged (only `lifecycle-labels.sh close` passes it; needs --pr,
+#   --branch and --idempotency-key) finishes a merged delivery whose claim was
+#   already released and that the plain handoff proof cannot settle. It applies
+#   only when the PR is merged, the issue is closed as completed and GitHub lists
+#   the PR as closing it (a closing link survives a reopen, so the reason counts);
+#   otherwise the run is exactly the one without the flag. Every part of
+#   unproven_part() has to hold; then its only write removes the recorded claim
+#   label from that PR. The mode also refuses a claim made after the merge, and
+#   trusts a release by the claim's own author that carries the exact key:
+#   organization repositories stop trusting it once the claimant is unassigned.
+#   Exit 0 = proven and clean (stdout: `RELEASE-VERIFIED <ids>`, never on a dry
+#   run), 3 = refused before any write (stderr names the part), 4 = the label
+#   did not come off, or the evidence no longer held after that write.
+#   GitHub has no conditional label edit, and there is one check per object, not
+#   per label: a claim that lands after the check of an object is not seen until
+#   all labels of that object are off. With an open sibling PR, one check covers
+#   the stage label of two objects: the helper takes it off the PR and the issue.
+# --expect IDS proves the full evidence again and never writes; it exits 3 when
+#   the claim, the release or the issue state is not the one an earlier run
+#   printed, when no release follows the claim, or when the mode does not apply.
 #
 # Auth: GH_TOKEN with `issues: write` suffices (assignee and label edits are
 # ordinary issue writes). No project scope — this script never touches boards;
@@ -92,7 +113,7 @@
 set -euo pipefail
 
 usage() {
-    echo "Usage: $0 --repo owner/repo --issue N --reason TEXT [--not-after ISO8601] [--require-closed] [--branch NAME] [--pr NUMBER] [--idempotency-key SHA256] [--dry-run]" >&2
+    echo "Usage: $0 --repo owner/repo --issue N --reason TEXT [--not-after ISO8601] [--require-closed] [--branch NAME] [--pr NUMBER] [--idempotency-key SHA256] [--reconcile-merged [--expect IDS]] [--dry-run]" >&2
     exit 2
 }
 
@@ -105,6 +126,8 @@ match_branch=""
 pr_number=""
 dry_run=0
 idempotency_key=""
+reconcile_merged=0
+expected_ids=""
 while [ "$#" -gt 0 ]; do
     case "$1" in
     --repo)
@@ -146,6 +169,15 @@ while [ "$#" -gt 0 ]; do
         idempotency_key="$2"
         shift 2
         ;;
+    --reconcile-merged)
+        reconcile_merged=1
+        shift
+        ;;
+    --expect)
+        [ "$#" -ge 2 ] && [ -n "$2" ] || usage
+        expected_ids="$2"
+        shift 2
+        ;;
     --dry-run)
         dry_run=1
         shift
@@ -170,6 +202,11 @@ if [ -n "$idempotency_key" ]; then
         echo "--idempotency-key requires a lowercase SHA-256 key and --branch" >&2
         exit 2
     }
+fi
+if [ "$reconcile_merged" -eq 1 ] && { [ -z "$pr_number" ] || [ -z "$idempotency_key" ]; } ||
+    { [ "$reconcile_merged" -eq 0 ] && [ -n "$expected_ids" ]; }; then
+    echo "--reconcile-merged requires --pr, --branch and --idempotency-key; --expect requires --reconcile-merged" >&2
+    exit 2
 fi
 case "$issue" in
 '' | *[!0-9]*)
@@ -311,6 +348,44 @@ if ! timeline_well_formed "$lineage_timeline"; then
     exit 2
 fi
 
+# Read the delivery: the PR, then the issue, because a new claim has to reopen
+# the issue first. Labels or assignees that are not there are unreadable.
+read_delivery() {
+    delivery_pr="$(gh pr view "$pr_number" --repo "$repo" \
+        --json number,state,isCrossRepository,headRefName,mergedAt,labels)" &&
+        delivery_issue="$(gh issue view "$issue" --repo "$repo" \
+            --json state,stateReason,labels,assignees,closedByPullRequestsReferences)" &&
+        jq -es 'length == 2 and (.[1].assignees | type == "array")
+            and all(.[]; (.labels | type == "array") and all(.labels[]; .name | type == "string"))' \
+            <<<"$delivery_pr$delivery_issue" >/dev/null
+}
+# shellcheck disable=SC2016 # single quotes hold a jq program, not shell
+closes_issue='def closes_issue($pr; $repo): (.state | ascii_downcase) == "closed" and .stateReason == "COMPLETED"
+    and $pr.state == "MERGED" and $pr.mergedAt != null
+    and any(.closedByPullRequestsReferences[]?; .number == $pr.number
+        and (.repository.owner.login + "/" + .repository.name | ascii_downcase) == $repo);'
+if [ "$reconcile_merged" -eq 1 ]; then
+    if ! read_delivery; then
+        echo "$repo#$issue: could not read the issue and PR #$pr_number — cannot verify, treat as unsafe" >&2
+        exit 2
+    fi
+    # The one place that decides whether the mode applies.
+    merged_at="$(jq -r --argjson pr "$delivery_pr" --arg repo "$(lower "$repo")" \
+        "$closes_issue"' if closes_issue($pr; $repo) then $pr.mergedAt else empty end' <<<"$delivery_issue")"
+    if [ -z "$merged_at" ]; then
+        reconcile_merged=0
+        [ -z "$expected_ids" ] || {
+            echo "$repo#$issue: PR #$pr_number is not a merged PR that closes the completed issue — nothing to verify" >&2
+            exit 3
+        }
+    elif [ -z "$not_after" ] || [[ "$merged_at" < "$not_after" ]]; then
+        not_after="$merged_at"
+    fi
+fi
+# A key counts as a whole: a longer one that starts with it is another key.
+own_key=""
+[ "$reconcile_merged" -eq 0 ] || own_key="(^|[^[:alnum:]_-])key=$idempotency_key([^[:alnum:]_-]|\$)"
+
 # ── Find the claim (trusted comments only) ───────────────────────────────────
 # --paginate --slurp: an array of pages; `add` flattens. The latest trusted
 # `Claiming —` comment is the claim of record; a later trusted
@@ -378,6 +453,7 @@ fetch_claim() {
     if ! out="$(jq --rawfile trusted_raw "$trusted_json_file" \
         --rawfile timeline_raw "$lineage_timeline_file" \
         --arg owner "$owner" \
+        --arg own_key "$own_key" \
         --arg cutoff "$not_after" '
             ($trusted_raw | fromjson) as $trusted
             | ($timeline_raw | fromjson) as $timeline
@@ -420,18 +496,25 @@ fetch_claim() {
                 and (trusted_claimant or dl == "github-actions[bot]");
             add // []
             | map(select(.body != null))
+            # own: a release by the author of the claim right before it. Before the
+            # latest claim it ends the chain of ownership whatever key it carries;
+            # after the latest claim it is evidence, and only with this whole key.
+            | . as $all | map((.body | startswith("Claiming —")) and historical_claimant) as $claims
+            | [foreach range(length) as $i (null; if $claims[$i] then $all[$i] | dl else . end;
+                . as $by | $all[$i] | .own = ($own_key != "" and dl == $by and (.body
+                    | startswith("Claim released —") and (test($own_key) or $i < ($claims | rindex(true))))))]
             # Historical claims remain lineage evidence after a partial retry
             # removes their assignee only when the timeline proves that the
             # author remained assigned through the current body version.
             | map(select(trusted_claimant
-                         or trusted_release
+                         or trusted_release or .own
                          or ((.body | startswith("Claiming —")) and historical_claimant))) as $events
             | ($events
                | map((.body | startswith("Claiming —")) and historical_claimant)
                | rindex(true)) as $ci
             | if $ci == null then {found: false}
               else ([range(0; $ci) as $i
-                     | select($events[$i] | trusted_release)
+                     | select($events[$i] | trusted_release or .own)
                      | $i] | last // -1) as $release_before
               | ([range($release_before + 1; $ci) as $i
                   | select($events[$i]
@@ -465,9 +548,12 @@ fetch_claim() {
                                   | select(.body
                                            | startswith("Claim released —"))]
                                  | length > 0),
+                    releases: [$events[($ci + 1):][] | select(.body | startswith("Claim released —"))],
+                    later_claim: any($events[($ci + 1):][]; .body | startswith("Claiming —")),
                     latest_release: ([range($ci + 1; $events | length) as $i
-                                      | select($events[$i] | trusted_release)
-                                      | $events[$i]] | last // null)}
+                                      | select($events[$i] | trusted_release or .own)
+                                      | $events[$i]
+                                        + {trusted: ($events[$i] | trusted_release)}] | last // null)}
               end' <<<"$comments_raw" 2>"$jq_stderr_file")"; then
         printf 'jq failed while evaluating the claim of record: %s' "$(cat "$jq_stderr_file")" >"$fetch_claim_error_file"
         return 1
@@ -511,6 +597,14 @@ if [ "$(jq -r '.too_new' <<<"$claim_json")" = "true" ]; then
     exit 3
 fi
 claim_id="$(jq -r '.id' <<<"$claim_json")"
+verified_ids="$claim_id:$(jq -r '.latest_release.id // "none"' <<<"$claim_json"):$issue_state"
+if [ -n "$expected_ids" ] && [ "$(jq -r '.superseded' <<<"$claim_json")" != true ]; then
+    echo "$repo#$issue: no release follows claim $claim_id — nothing to verify, leaving it" >&2
+    exit 3
+elif [ -n "$expected_ids" ] && [ "$verified_ids" != "$expected_ids" ]; then
+    echo "$repo#$issue: expected the released claim $expected_ids, found $verified_ids — something moved, leaving it" >&2
+    exit 3
+fi
 claim_created="$(jq -er '.created | select(type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"))' \
     <<<"$claim_json")" ||
     {
@@ -1321,18 +1415,24 @@ done <"$owned_assignees_file"
 # claim marker is already absent. A newer claim or a partial release remains a
 # refusal for the caller to report and reconcile.
 already_released=0
+reconcile=0
 if [ "$(jq -r '.superseded' <<<"$claim_json")" = "true" ]; then
     release_body="$(jq -r '.latest_release.body // empty' <<<"$claim_json")"
     if [ -z "$idempotency_key" ] || ! grep -Fq "key=$idempotency_key" <<<"$release_body" ||
+        [ -n "$expected_ids" ] ||
+        [ "$(jq -r '.latest_release.trusted' <<<"$claim_json")" != true ] ||
         [ -s "$assignees_to_remove" ] ||
         jq -e 'any(.labels[]?; .name | startswith("claim:") or startswith("agent:"))' \
             <<<"$issue_json" >/dev/null ||
         jq -e 'any(.[].labels[]?; .name | startswith("claim:") or startswith("agent:"))' \
             "$delivery_prs_json_file" >/dev/null; then
-        echo "$repo#$issue: claim was superseded but this handoff release cannot be proven complete" >&2
-        exit 3
+        if [ "$reconcile_merged" -eq 0 ]; then
+            echo "$repo#$issue: claim was superseded but this handoff release cannot be proven complete" >&2
+            exit 3
+        fi
+        reconcile=1
     fi
-    already_released=1
+    already_released=$((1 - reconcile))
 fi
 
 restore_displaced=""
@@ -1404,9 +1504,11 @@ if [ "$already_released" -eq 1 ]; then
         exit 3
     fi
     echo "$repo#$issue: previous branch release verified; idempotent retry" >&2
-    exit 0
+    [ "$reconcile_merged" -eq 1 ] || exit 0
+    # Success either way; the full evidence only decides about the proof line.
+    reconcile=1
 fi
-if [ "$(jq -r '.superseded' <<<"$recheck_json")" = "true" ]; then
+if [ "$reconcile" -eq 0 ] && [ "$(jq -r '.superseded' <<<"$recheck_json")" = "true" ]; then
     echo "$repo#$issue: a release appeared before marker cleanup — leaving it for reconciliation" >&2
     exit 3
 fi
@@ -1483,6 +1585,63 @@ remove_claim_label_from() {
     local target_kind="$1" target_num="$2" l="$3"
     run_write gh "$target_kind" edit "$target_num" --repo "$repo" --remove-label "$l" >/dev/null
 }
+
+# Print the first part of the reconcile evidence that does not hold, or nothing.
+# The delivery is read after the comments; see read_delivery.
+unproven_part() {
+    local owned
+    # A legacy `yes` record names no label, so it cannot own one on the PR.
+    owned="$([ "$(lower "$label_added")" = yes ] || printf '%s' "$owned_label_candidates")"
+    jq -r --arg repo "$(lower "$repo")" --arg branch "$match_branch" --arg key "$own_key" \
+        --argjson pr "$delivery_pr" --argjson issue "$delivery_issue" \
+        --arg ids "$verified_ids" --arg expected "$expected_ids" \
+        --arg owned "$owned" --rawfile assigned "$owned_assignees_file" "$closes_issue"'
+        def claims: [.labels[].name | select(startswith("claim:") or startswith("agent:"))];
+        def need($holds; $part): if $holds then empty else $part end;
+        [need($issue | closes_issue($pr; $repo); "it is no longer a merged PR that closes the completed issue"),
+         need(($issue | claims) == []; "a claim label is live on the issue"),
+         need(all($issue.assignees[].login | ascii_downcase; IN($assigned | split("\n")[]) | not);
+              "an assignee of the claim is still assigned"),
+         need($pr.isCrossRepository == false; "the PR is not from this repository"),
+         need($pr.headRefName == $branch; "the PR has another head branch"),
+         need("\(.id):\(.latest_release.id):closed" == $ids and (.later_claim | not);
+              "a newer claim or release appeared"),
+         need(.created < $pr.mergedAt and .updated < $pr.mergedAt; "the claim does not predate the merge"),
+         need(all(.releases[]; .updated_at == .created_at); "a release comment was edited"),
+         need((.author | ascii_downcase) as $claimant | any(.releases[]; (.user.login | ascii_downcase) as $by
+              | ($by == "github-actions[bot]" and .created_at >= $pr.mergedAt)
+                or ($by == $claimant and (.body | test($key))));
+              "no release by the automation after the merge, or by the claimant with this key"),
+         need(($pr | claims) - ($owned | split("\n")) == []; "the PR carries a claim label the record does not name"),
+         need($expected == "" or ($pr | claims) == []; "a claim label came back on the PR")
+        ][0] // empty' <<<"$recheck_json"
+}
+if [ "$reconcile" -eq 1 ]; then
+    refusal=3
+    if ! read_delivery || ! unproven="$(unproven_part)"; then
+        unproven="the evidence is unreadable"
+        refusal=2
+    fi
+    if [ -n "$unproven" ]; then
+        [ "$already_released" -eq 0 ] || exit 0
+        echo "$repo#$issue: claim was superseded but this delivery cannot be reconciled with PR #$pr_number: $unproven" >&2
+        exit "$refusal"
+    fi
+    mirrors="$(jq -r '.labels[].name | select(startswith("claim:") or startswith("agent:"))' <<<"$delivery_pr")"
+    while IFS= read -r l; do
+        [ -z "$l" ] || remove_claim_label_from pr "$pr_number" "$l" || marker_failed=1
+    done <<<"$mirrors"
+    [ "$dry_run" -eq 0 ] || exit 0
+    # After a write the same evidence has to hold again, now without a claim label.
+    expected_ids="$verified_ids"
+    if [ -n "$mirrors" ] && { [ "$marker_failed" -eq 1 ] || ! read_delivery ||
+        ! unproven="$(unproven_part)" || [ -n "$unproven" ]; }; then
+        echo "$repo#$issue: not proven after the claim label write on PR #$pr_number: ${unproven:-the write or the read after it failed} — re-run to retry" >&2
+        exit 4
+    fi
+    echo "RELEASE-VERIFIED $verified_ids"
+    exit 0
+fi
 
 if [ -n "$labels_to_remove" ]; then
     while IFS= read -r l; do

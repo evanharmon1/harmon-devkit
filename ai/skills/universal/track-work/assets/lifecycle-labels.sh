@@ -857,9 +857,13 @@ run_claim_add() {
     fi
 }
 
+# Set by a close whose claim an earlier release already ended: the claim and
+# release comment ids and the issue state that release-claim.sh proved.
+verified_ids=""
+rel_args=()
+
 run_claim_release() {
     local eff_reason eff_key rc err_text surviving_claim
-    local -a rel_args
     [ -x "$release_claim_sh" ] || {
         echo "lifecycle-labels: release-claim helper is unavailable at $release_claim_sh (cannot remove 'claim:*' on issue #$issue)" >&2
         exit 1
@@ -899,9 +903,11 @@ run_claim_release() {
     [ -z "$pr" ] || rel_args+=(--pr "$pr")
     [ -z "$not_after" ] || rel_args+=(--not-after "$not_after")
     [ "$require_closed" -eq 0 ] || rel_args+=(--require-closed)
+    [ "$event" != "close" ] || [ -z "$pr" ] || [ -z "$branch" ] || rel_args+=(--reconcile-merged)
     rc=0
     "$release_claim_sh" "${rel_args[@]}" >"$tmp/release.out" 2>"$tmp/release.err" || rc=$?
     if [ "$rc" -eq 0 ]; then
+        verified_ids="$(sed -n 's/^RELEASE-VERIFIED //p' "$tmp/release.out")"
         return 0
     fi
     err_text="$(cat "$tmp/release.err")"
@@ -952,6 +958,22 @@ run_claim_release() {
     [ -z "$err_text" ] || printf '%s\n' "$err_text" >&2
     echo "lifecycle-labels: release-claim.sh failed (exit $rc) while removing 'claim:*' on issue #$issue" >&2
     exit 1
+}
+
+# That proof covers the writes of one object: repeat it before the next one, so
+# a newer claim stops the cleanup. Never releases or writes anything itself.
+# Usage: recheck_release WHAT [SNAPSHOT] — skipped when the snapshot that the
+# next step uses has no label to remove (jq exit 1); any other jq failure, and
+# a step that reads fresh state itself (no snapshot), still runs the check.
+recheck_release() {
+    [ -n "$verified_ids" ] || return 0
+    [ "$#" -eq 1 ] || jq -e --slurpfile plan "$tmp/plan.json" 'any(.labels[].name | ascii_downcase;
+        IN($plan[0].direct_removes[]))' "$2" >/dev/null || [ "$?" -ne 1 ] || return 0
+    if ! "$release_claim_sh" "${rel_args[@]}" --expect "$verified_ids" >/dev/null 2>"$tmp/recheck.err"; then
+        cat "$tmp/recheck.err" >&2
+        echo "lifecycle-labels: the released claim moved; stopped before the lifecycle labels of $1" >&2
+        exit 1
+    fi
 }
 
 run_clear_needs_review() {
@@ -1052,6 +1074,7 @@ fix-round)
 close)
     if [ "$close_pr_has_open_sibling" -eq 1 ]; then
         delegated_needs_review=1
+        recheck_release "pr #$pr"
         run_clear_needs_review
         if grep -Fxq "STAGE-INTEGRATION-RETAINED" "$tmp/cnr.out"; then
             needs_review_retained=1
@@ -1065,6 +1088,7 @@ esac
 # target delivery PRs, then restore/start claim if applicable, then apply adds.
 if [ "$event" != "fix-round" ]; then
     if [ "$close_retain_open_issue" -eq 0 ]; then
+        recheck_release "issue #$issue" "$tmp/issue.json"
         apply_object_removes issue "$issue" "$tmp/issue.json" "$delegated_needs_review"
     fi
     while IFS= read -r delivery; do
@@ -1072,6 +1096,7 @@ if [ "$event" != "fix-round" ]; then
         if [ "$close_pr_has_open_sibling" -eq 1 ] && [ "$delivery" != "$pr" ]; then
             continue
         fi
+        recheck_release "pr #$delivery" "$tmp/pr-$delivery.json"
         apply_object_removes pr "$delivery" "$tmp/pr-$delivery.json" "$delegated_needs_review"
     done <"$tmp/target-prs"
 

@@ -50,6 +50,10 @@ if [ "${1:-}" = api ]; then
     exit 0
 fi
 if [ "${1:-}" = issue ] && [ "${2:-}" = view ]; then
+    if [ -n "${RC_REOPEN_AFTER_EDIT:-}" ] && grep -q '^gh pr edit' "$RC_LOG"; then
+        jq '.state = "OPEN"' "$RC_ISSUE_FILE"
+        exit 0
+    fi
     cat "$RC_ISSUE_FILE"
     exit 0
 fi
@@ -64,6 +68,10 @@ fi
 if [ "${1:-}" = pr ] && [ "${2:-}" = view ]; then
     [ -z "${RC_PR_VIEW_FAIL:-}" ] || exit 1
     pr_num="${3:-}"
+    if [ -n "${RC_PR_NULL_LABELS:-}" ] && grep -q '^gh pr edit' "$RC_LOG"; then
+        jq '.labels = null' "$RC_PR_DIR/$pr_num.json"
+        exit 0
+    fi
     if [ -n "${RC_PR_DIR:-}" ] && [ -e "$RC_PR_DIR/$pr_num.json" ]; then
         cat "$RC_PR_DIR/$pr_num.json"
     elif [ -n "${RC_PR_FILE:-}" ] && [ -e "$RC_PR_FILE" ]; then
@@ -877,6 +885,239 @@ for field in direct direct_displaced; do
     reset_record
     earlier="$blank_record"
     expect_label_less_release "a claim after an earlier record with a blank $field value"
+done
+
+echo "==> 18. --reconcile-merged needs every part of its evidence, and is off without the flag (#2510)"
+rm_key="$(printf 'b%.0s' {1..64})"
+# rm_fixture DIR — a merged PR of an organization repository that kept its claim
+# label, and an issue that the automation already released.
+rm_fixture() {
+    mkdir -p "$1/prs"
+    : >"$1/writes"
+    jq -n '{state: "closed", stateReason: "COMPLETED", assignees: [], labels: [{name: "feature"}, {name: "blocked"}],
+        closedByPullRequestsReferences: [{number: 171, repository: {name: "test-repo", owner: {login: "test-owner"}}}]}' \
+        >"$1/issue.json"
+    jq -n '{number: 171, state: "MERGED", isCrossRepository: false, headRefName: "fix/test",
+        mergedAt: "2026-01-05T00:00:00Z", labels: [{name: "blocked"}, {name: "queue"}, {name: "claim:gpt"}]}' \
+        >"$1/prs/171.json"
+    jq -n '[[{event: "assigned", created_at: "2026-01-01T00:00:00Z", assignee: {login: "workerbot"}},
+        {event: "unlabeled", created_at: "2026-01-05T00:00:18Z", label: {name: "claim:gpt"}},
+        {event: "unassigned", created_at: "2026-01-05T00:00:19Z", assignee: {login: "workerbot"}}]]' \
+        >"$1/timeline.json"
+    jq -n --arg body "$(make_comment_body)" 'def at($t): {created_at: $t, updated_at: $t};
+        [[{id: 1, user: {login: "workerbot"}, author_association: "MEMBER", body: $body} + at("2026-01-02T00:00:00Z"),
+          {id: 2, user: {login: "github-actions[bot]"}, author_association: "NONE",
+           body: "Claim released — any wording."} + at("2026-01-05T00:00:20Z")]]' >"$1/comments.json"
+}
+# rm_run DIR RC TEXT [FLAG...] — compare the exit code and find TEXT in stderr.
+rm_run() {
+    local dir="$1" want="$2" text="$3" rc=0
+    shift 3
+    env PATH="$stub:$PATH" RC_ISSUE_FILE="$dir/issue.json" RC_COMMENTS_FILE="$dir/comments.json" \
+        RC_TIMELINE_FILE="$dir/timeline.json" RC_PR_DIR="$dir/prs" RC_LOG="$dir/writes" \
+        "$script" --repo test-owner/test-repo --issue 1 --reason "test; key=$rm_key" --branch fix/test \
+        --pr 171 --idempotency-key "$rm_key" "$@" >"$dir/out" 2>"$dir/err" || rc=$?
+    [ "$rc" = "$want" ] || fail "$dir: expected exit $want, got $rc: $(cat "$dir/err")"
+    grep -Fq -- "$text" "$dir/err" || fail "$dir: stderr must say '$text': $(cat "$dir/err")"
+}
+rm_clean() { # DIR — the case wrote nothing
+    [ ! -s "$1/writes" ] || fail "$1: a refusal must write nothing: $(cat "$1/writes")"
+}
+# rm_refuses TEXT [FILE FILTER]... — change the fixture, then expect a refusal.
+rm_refuses() {
+    local dir="$case_dir" text="$1"
+    shift
+    rm_fixture "$dir"
+    while [ "$#" -gt 0 ]; do
+        jq --arg key "$rm_key" "$2" "$dir/$1.json" >"$dir/next"
+        mv "$dir/next" "$dir/$1.json"
+        shift 2
+    done
+    rm_run "$dir" 3 "$text" --reconcile-merged
+    rm_clean "$dir"
+}
+rm_proves() {
+    local dir="$case_dir"
+    rm_fixture "$dir"
+    rm_run "$dir" 0 "" --reconcile-merged
+    [ "$(cat "$dir/writes")" = "gh pr edit 171 --repo test-owner/test-repo --remove-label claim:gpt" ] ||
+        fail "the only write is the recorded label on the named PR: $(cat "$dir/writes")"
+    [ "$(cat "$dir/out")" = "RELEASE-VERIFIED 1:2:closed" ] || fail "unexpected proof line: $(cat "$dir/out")"
+    : >"$dir/writes"
+    rm_run "$dir" 0 "" --reconcile-merged
+    rm_run "$dir" 0 "" --reconcile-merged --expect 1:2:closed
+    rm_run "$dir" 3 "expected the released claim 1:9:closed" --reconcile-merged --expect 1:9:closed
+    rm_clean "$dir"
+}
+# A dry run and a read without labels prove nothing, so neither prints a proof.
+rm_no_false_proof() {
+    local dir="$case_dir"
+    rm_fixture "$dir"
+    rm_run "$dir" 0 "DRY-RUN: gh pr edit 171" --reconcile-merged --dry-run
+    [ ! -s "$dir/out" ] || fail "a dry run must not print a proof: $(cat "$dir/out")"
+    rm_clean "$dir"
+    RC_PR_NULL_LABELS=1 rm_run "$dir" 4 "not proven after the claim label write on PR #171" --reconcile-merged
+    [ ! -s "$dir/out" ] || fail "unreadable labels must not print a proof: $(cat "$dir/out")"
+}
+# The issue is reopened right after the claim label came off: the last read has
+# to prove as much as the first one.
+rm_reopened_after_write() {
+    local dir="$case_dir"
+    rm_fixture "$dir"
+    RC_REOPEN_AFTER_EDIT=1 rm_run "$dir" 4 "it is no longer a merged PR that closes the completed issue" --reconcile-merged
+    [ ! -s "$dir/out" ] || fail "a reopened issue must not get a proof line: $(cat "$dir/out")"
+    [ "$(wc -l <"$dir/writes" | tr -d ' ')" = 1 ] || fail "only the label write was made: $(cat "$dir/writes")"
+}
+# --expect never writes, not even for a claim that was never released.
+rm_expect_live_claim() {
+    local dir="$case_dir"
+    rm_fixture "$dir"
+    jq '.[0] |= .[:1]' "$dir/comments.json" >"$dir/next"
+    mv "$dir/next" "$dir/comments.json"
+    jq '.[0] |= .[:1]' "$dir/timeline.json" >"$dir/next"
+    mv "$dir/next" "$dir/timeline.json"
+    jq '.assignees = [{login: "workerbot"}] | .labels += [{name: "claim:gpt"}]' "$dir/issue.json" >"$dir/next"
+    mv "$dir/next" "$dir/issue.json"
+    rm_run "$dir" 3 "no release follows claim 1" --reconcile-merged --expect 1:none:closed
+    rm_clean "$dir"
+}
+# --expect proves everything again where the plain handoff proof would do: here
+# the owner made the claim and the release, and the release is edited afterwards.
+rm_expect_full_evidence() {
+    local dir="$case_dir"
+    rm_fixture "$dir"
+    jq --arg key "$rm_key" '.[0][0].user.login = "test-owner" | .[0][0].author_association = "OWNER"
+        | .[0][0].body |= sub("chain: workerbot"; "chain: test-owner")
+        | .[0][1] += {user: {login: "test-owner"}, author_association: "OWNER", body: ("Claim released — key=" + $key + ".")}' \
+        "$dir/comments.json" >"$dir/next"
+    mv "$dir/next" "$dir/comments.json"
+    jq '.labels |= map(select(.name != "claim:gpt"))' "$dir/prs/171.json" >"$dir/next"
+    mv "$dir/next" "$dir/prs/171.json"
+    rm_run "$dir" 0 "previous branch release verified" --reconcile-merged
+    grep -Fxq "RELEASE-VERIFIED 1:2:closed" "$dir/out" || fail "the first proof must be printed: $(cat "$dir/out")"
+    rm_run "$dir" 0 "" --reconcile-merged --expect 1:2:closed
+    jq '.[0][1].updated_at = "2026-01-06T00:00:00Z"' "$dir/comments.json" >"$dir/next"
+    mv "$dir/next" "$dir/comments.json"
+    rm_run "$dir" 3 "a release comment was edited" --reconcile-merged --expect 1:2:closed
+    # Without --expect the plain proof still succeeds, but proves nothing more.
+    rm_run "$dir" 0 "previous branch release verified" --reconcile-merged
+    [ ! -s "$dir/out" ] || fail "an edited release must not get a proof line: $(cat "$dir/out")"
+    rm_clean "$dir"
+}
+# rm_release_ends_chain BY SECOND TEXT — a release by the author of the claim
+# before it ends the chain, whatever key it carries: a later claim that inherits
+# the label across it has no provenance, as after a release by the automation.
+# BY released claim 1 with TEXT, and SECOND made claim 2.
+rm_release_ends_chain() {
+    local dir="$case_dir"
+    rm_fixture "$dir"
+    jq --arg by "$1" --arg second "$2" --arg text "$3" '.[0] |= [.[0],
+        (.[1] + {id: 5, user: {login: $by}, body: ("Claim released — " + $text),
+            created_at: "2026-01-03T00:00:00Z", updated_at: "2026-01-03T00:00:00Z"}),
+        (.[0] + {id: 6, user: {login: $second}, created_at: "2026-01-04T00:00:05Z", updated_at: "2026-01-04T00:00:05Z"}
+            | .body |= (sub("label added by this claim: claim:gpt"; "label added by this claim: no")
+                | sub("chain: workerbot"; "chain: " + $second))), .[1]]' \
+        "$dir/comments.json" >"$dir/next"
+    mv "$dir/next" "$dir/comments.json"
+    jq --arg second "$2" '.[0] |= [.[0], (.[2] | .created_at = "2026-01-03T00:00:00Z"),
+        (.[0] | .created_at = "2026-01-04T00:00:00Z" | .assignee.login = $second), .[1],
+        (.[2] | .assignee.login = $second)]' "$dir/timeline.json" >"$dir/next"
+    mv "$dir/next" "$dir/timeline.json"
+    rm_run "$dir" 2 "inherited label targets lack unambiguous predecessor provenance" --reconcile-merged
+    rm_clean "$dir"
+}
+# A longer key that starts with the digest is somebody else's: such a comment is
+# no release, so the run is the ordinary one, as it is without the flag.
+rm_whole_key() {
+    local dir="$case_dir"
+    rm_fixture "$dir"
+    jq --arg key "$rm_key" '.[0][1] += {user: {login: "workerbot"}, body: ("Claim released — key=" + $key + "ffff;")}' \
+        "$dir/comments.json" >"$dir/next"
+    mv "$dir/next" "$dir/comments.json"
+    rm_run "$dir" 0 "" --reconcile-merged --dry-run
+    grep -Fq "gh issue comment 1" "$dir/out" || fail "a longer key must not count as a release: $(cat "$dir/out")"
+    rm_run "$dir" 3 "no release follows claim 1" --reconcile-merged --expect 1:2:closed
+    rm_clean "$dir"
+}
+rm_off_without_flag() {
+    local dir="$case_dir"
+    rm_fixture "$dir"
+    rm_run "$dir" 3 "claim was superseded but this handoff release cannot be proven complete"
+    [ ! -s "$dir/out" ] || fail "without the flag there is no proof line: $(cat "$dir/out")"
+    rm_run "$dir" 2 "requires --reconcile-merged" --expect 1:2:closed
+    # The claimant's own keyed release stays untrusted here without the flag.
+    jq --arg key "$rm_key" '.[0][1] += {user: {login: "workerbot"}, body: ("Claim released — key=" + $key)}' \
+        "$dir/comments.json" >"$dir/next"
+    mv "$dir/next" "$dir/comments.json"
+    rm_clean "$dir"
+    rm_run "$dir" 0 "DRY-RUN: gh pr edit 171" --dry-run
+    grep -Fq "gh issue comment 1" "$dir/out" || fail "without the flag that claim still reads as unreleased"
+    rm_run "$dir" 0 "" --reconcile-merged
+    [ "$(wc -l <"$dir/writes" | tr -d ' ')" = 1 ] || fail "with the flag it is a release: $(cat "$dir/writes")"
+}
+rm_mirror_came_back() {
+    local dir="$case_dir"
+    rm_fixture "$dir"
+    rm_run "$dir" 3 "a claim label came back on the PR" --reconcile-merged --expect 1:2:closed
+    rm_clean "$dir"
+}
+rm_unreadable() {
+    local dir="$case_dir"
+    rm_fixture "$dir"
+    RC_PR_VIEW_FAIL=1 rm_run "$dir" 2 "could not read the issue and PR #171" --reconcile-merged
+    rm_clean "$dir"
+}
+
+rm_pids=()
+rm_case() {
+    local dir="$tmp/rm-${#rm_pids[@]}"
+    mkdir -p "$dir"
+    (
+        trap - EXIT
+        case_dir="$dir"
+        "$@"
+    ) >"$dir/log" 2>&1 &
+    rm_pids+=("$!")
+}
+rm_case rm_proves
+rm_case rm_off_without_flag
+rm_case rm_mirror_came_back
+rm_case rm_unreadable
+rm_case rm_no_false_proof
+rm_case rm_reopened_after_write
+rm_case rm_expect_live_claim
+rm_case rm_expect_full_evidence
+rm_case rm_release_ends_chain 'github-actions[bot]' workerbot "any wording."
+for second in workerbot other; do
+    rm_case rm_release_ends_chain workerbot "$second" "key=$rm_key;"
+    rm_case rm_release_ends_chain workerbot "$second" "key=${rm_key//b/c}; for another branch"
+    rm_case rm_release_ends_chain workerbot "$second" "by hand, without a key."
+done
+rm_case rm_whole_key
+# Not a merged PR that closes the completed issue: the mode is off, the old refusal stays.
+old_refusal="claim was superseded but this handoff release cannot be proven complete"
+rm_case rm_refuses "$old_refusal" issue '.stateReason = "NOT_PLANNED"'
+rm_case rm_refuses "$old_refusal" issue 'del(.stateReason)'
+rm_case rm_refuses "$old_refusal" issue '.state = "open"'
+rm_case rm_refuses "$old_refusal" issue '.closedByPullRequestsReferences = []'
+rm_case rm_refuses "$old_refusal" issue '.closedByPullRequestsReferences[0].repository.name = "other"'
+rm_case rm_refuses "$old_refusal" prs/171 '.state = "CLOSED" | .mergedAt = null'
+rm_case rm_refuses "a claim label is live on the issue" issue '.labels += [{name: "claim:gpt"}]' timeline '.[0] |= .[:1]'
+rm_case rm_refuses "an assignee of the claim is still assigned" issue '.assignees = [{login: "workerbot"}]' timeline '.[0] |= .[:1]'
+rm_case rm_refuses "the PR is not from this repository" prs/171 '.isCrossRepository = true'
+rm_case rm_refuses "the PR has another head branch" prs/171 '.headRefName = "fix/other"'
+rm_case rm_refuses "claim of record is for branch" comments '.[0][0].body |= sub("fix/test"; "fix/other")'
+rm_case rm_refuses "it belongs to newer work" comments '.[0] += [.[0][0] + {id: 3, created_at: "2026-01-06T00:00:00Z", updated_at: "2026-01-06T00:00:00Z"}]' \
+    timeline '.[0] += [{event: "assigned", created_at: "2026-01-05T12:00:00Z", assignee: {login: "workerbot"}}]'
+rm_case rm_refuses "the claim does not predate the merge" comments '.[0][0].updated_at = "2026-01-05T00:00:10Z"'
+rm_case rm_refuses "a release comment was edited" comments '.[0][1].updated_at = "2026-01-06T00:00:00Z"'
+rm_case rm_refuses "no release by the automation after the merge" comments '.[0][1] += {created_at: "2026-01-04T00:00:00Z", updated_at: "2026-01-04T00:00:00Z"}'
+rm_case rm_refuses "no release by the automation after the merge" \
+    comments '.[0][1] += {user: {login: "test-owner"}, author_association: "OWNER", body: ("Claim released — key=" + $key)}'
+rm_case rm_refuses "carries a claim label the record does not name" prs/171 '.labels += [{name: "claim:claude"}]'
+rm_case rm_refuses "carries a claim label the record does not name" comments '.[0][0].body |= (sub("claim: claim:gpt"; "claim: yes") | split("\n") | map(select(contains("owned by this claim chain") or contains("displaced by this claim chain") | not)) | join("\n"))'
+for i in "${!rm_pids[@]}"; do
+    wait "${rm_pids[$i]}" || fail "reconcile case $i: $(cat "$tmp/rm-$i/log")"
 done
 
 echo "ALL PASS"
