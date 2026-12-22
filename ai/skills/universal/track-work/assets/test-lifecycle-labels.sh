@@ -1817,6 +1817,10 @@ issue edit 155 -blocked
 pr edit 171 -blocked"
     expect_settled "surviving mirror"
     expect_close 0 "surviving mirror, second close" ""
+    # Nothing to remove, nothing to check again: one release run reads the
+    # comments twice, and each repeated check would read them twice more.
+    [ "$(grep -c '/comments$' "$calls_log")" = 2 ] ||
+        die "a close of a clean delivery must not repeat its proof: $(cat "$calls_log")"
 }
 # The claimant's own keyed release is not trusted in an organization repository
 # once they are unassigned; every close then used to post one more release.

@@ -50,6 +50,10 @@ if [ "${1:-}" = api ]; then
     exit 0
 fi
 if [ "${1:-}" = issue ] && [ "${2:-}" = view ]; then
+    if [ -n "${RC_REOPEN_AFTER_EDIT:-}" ] && grep -q '^gh pr edit' "$RC_LOG"; then
+        jq '.state = "OPEN"' "$RC_ISSUE_FILE"
+        exit 0
+    fi
     cat "$RC_ISSUE_FILE"
     exit 0
 fi
@@ -952,8 +956,17 @@ rm_no_false_proof() {
     rm_run "$dir" 0 "DRY-RUN: gh pr edit 171" --reconcile-merged --dry-run
     [ ! -s "$dir/out" ] || fail "a dry run must not print a proof: $(cat "$dir/out")"
     rm_clean "$dir"
-    RC_PR_NULL_LABELS=1 rm_run "$dir" 4 "could not confirm that the claim label left PR #171" --reconcile-merged
+    RC_PR_NULL_LABELS=1 rm_run "$dir" 4 "not proven after the claim label write on PR #171" --reconcile-merged
     [ ! -s "$dir/out" ] || fail "unreadable labels must not print a proof: $(cat "$dir/out")"
+}
+# The issue is reopened right after the claim label came off: the last read has
+# to prove as much as the first one.
+rm_reopened_after_write() {
+    local dir="$case_dir"
+    rm_fixture "$dir"
+    RC_REOPEN_AFTER_EDIT=1 rm_run "$dir" 4 "it is no longer a merged PR that closes the closed issue" --reconcile-merged
+    [ ! -s "$dir/out" ] || fail "a reopened issue must not get a proof line: $(cat "$dir/out")"
+    [ "$(wc -l <"$dir/writes" | tr -d ' ')" = 1 ] || fail "only the label write was made: $(cat "$dir/writes")"
 }
 # --expect never writes, not even for a claim that was never released.
 rm_expect_live_claim() {
@@ -965,7 +978,7 @@ rm_expect_live_claim() {
     mv "$dir/next" "$dir/timeline.json"
     jq '.assignees = [{login: "workerbot"}] | .labels += [{name: "claim:gpt"}]' "$dir/issue.json" >"$dir/next"
     mv "$dir/next" "$dir/issue.json"
-    rm_run "$dir" 3 "found 1:none:closed" --reconcile-merged --expect 1:none:closed
+    rm_run "$dir" 3 "no release follows claim 1" --reconcile-merged --expect 1:none:closed
     rm_clean "$dir"
 }
 # --expect proves everything again where the plain handoff proof would do: here
@@ -991,21 +1004,25 @@ rm_expect_full_evidence() {
     [ ! -s "$dir/out" ] || fail "an edited release must not get a proof line: $(cat "$dir/out")"
     rm_clean "$dir"
 }
-# The claimant's own keyed release ends the chain: a later claim that inherits
-# the label across it has no provenance, as after a release by the automation.
+# A keyed release by the author of the claim it releases ends the chain: a later
+# claim that inherits the label across it has no provenance, as after a release
+# by the automation. BY released claim 1 and SECOND made claim 2.
 rm_release_ends_chain() {
-    local dir="$case_dir" by
-    for by in workerbot 'github-actions[bot]'; do
+    local dir="$case_dir" by second
+    for second in workerbot:workerbot workerbot:other 'github-actions[bot]:workerbot'; do
+        by="${second%:*}" second="${second##*:}"
         rm_fixture "$dir"
-        jq --arg key "$rm_key" --arg by "$by" '.[0] |= [.[0],
+        jq --arg key "$rm_key" --arg by "$by" --arg second "$second" '.[0] |= [.[0],
             (.[1] + {id: 5, user: {login: $by}, body: ("Claim released — key=" + $key + ";"),
                 created_at: "2026-01-03T00:00:00Z", updated_at: "2026-01-03T00:00:00Z"}),
-            (.[0] + {id: 6, created_at: "2026-01-04T00:00:05Z", updated_at: "2026-01-04T00:00:05Z"}
-                | .body |= sub("label added by this claim: claim:gpt"; "label added by this claim: no")), .[1]]' \
+            (.[0] + {id: 6, user: {login: $second}, created_at: "2026-01-04T00:00:05Z", updated_at: "2026-01-04T00:00:05Z"}
+                | .body |= (sub("label added by this claim: claim:gpt"; "label added by this claim: no")
+                    | sub("chain: workerbot"; "chain: " + $second))), .[1]]' \
             "$dir/comments.json" >"$dir/next"
         mv "$dir/next" "$dir/comments.json"
-        jq '.[0] |= [.[0], (.[2] | .created_at = "2026-01-03T00:00:00Z"),
-            (.[0] | .created_at = "2026-01-04T00:00:00Z"), .[1], .[2]]' "$dir/timeline.json" >"$dir/next"
+        jq --arg second "$second" '.[0] |= [.[0], (.[2] | .created_at = "2026-01-03T00:00:00Z"),
+            (.[0] | .created_at = "2026-01-04T00:00:00Z" | .assignee.login = $second), .[1],
+            (.[2] | .assignee.login = $second)]' "$dir/timeline.json" >"$dir/next"
         mv "$dir/next" "$dir/timeline.json"
         rm_run "$dir" 2 "inherited label targets lack unambiguous predecessor provenance" --reconcile-merged
         rm_clean "$dir"
@@ -1021,7 +1038,7 @@ rm_whole_key() {
     mv "$dir/next" "$dir/comments.json"
     rm_run "$dir" 0 "" --reconcile-merged --dry-run
     grep -Fq "gh issue comment 1" "$dir/out" || fail "a longer key must not count as a release: $(cat "$dir/out")"
-    rm_run "$dir" 3 "found 1:none:closed" --reconcile-merged --expect 1:2:closed
+    rm_run "$dir" 3 "no release follows claim 1" --reconcile-merged --expect 1:2:closed
     rm_clean "$dir"
 }
 rm_off_without_flag() {
@@ -1069,6 +1086,7 @@ rm_case rm_off_without_flag
 rm_case rm_mirror_came_back
 rm_case rm_unreadable
 rm_case rm_no_false_proof
+rm_case rm_reopened_after_write
 rm_case rm_expect_live_claim
 rm_case rm_expect_full_evidence
 rm_case rm_release_ends_chain

@@ -79,10 +79,11 @@
 #   organization repositories stop trusting it once the claimant is unassigned.
 #   Exit 0 = proven and clean (stdout: `RELEASE-VERIFIED <ids>`, never on a dry
 #   run), 3 = refused before any write (stderr names the part), 4 = the label
-#   did not come off.
+#   did not come off, or the evidence no longer held after that write.
 #   GitHub has no conditional label edit, and there is one check per object, not
 #   per label: a claim that lands after the check of an object is not seen until
-#   all labels of that object are off.
+#   all labels of that object are off. With an open sibling PR, one check covers
+#   the stage label of two objects: the helper takes it off the PR and the issue.
 # --expect IDS proves the full evidence again and never writes; it exits 3 when
 #   the claim, the release or the issue state is not the one an earlier run
 #   printed, when no release follows the claim, or when the mode does not apply.
@@ -494,22 +495,23 @@ fetch_claim() {
                 and (trusted_claimant or dl == "github-actions[bot]");
             add // []
             | map(select(.body != null))
-            | ([.[] | select((.body | startswith("Claiming —")) and historical_claimant) | dl] | last) as $claimant
-            | def own_release: $own_key != "" and dl == $claimant
-                and (.body | startswith("Claim released —") and test($own_key));
-            .
+            # own: a keyed release by the author of the claim right before it.
+            | [foreach .[] as $e (null;
+                if ($e | (.body | startswith("Claiming —")) and historical_claimant) then $e | dl else . end;
+                . as $by | $e | .own = ($own_key != "" and dl == $by
+                    and (.body | startswith("Claim released —") and test($own_key))))]
             # Historical claims remain lineage evidence after a partial retry
             # removes their assignee only when the timeline proves that the
             # author remained assigned through the current body version.
             | map(select(trusted_claimant
-                         or trusted_release or own_release
+                         or trusted_release or .own
                          or ((.body | startswith("Claiming —")) and historical_claimant))) as $events
             | ($events
                | map((.body | startswith("Claiming —")) and historical_claimant)
                | rindex(true)) as $ci
             | if $ci == null then {found: false}
               else ([range(0; $ci) as $i
-                     | select($events[$i] | trusted_release or own_release)
+                     | select($events[$i] | trusted_release or .own)
                      | $i] | last // -1) as $release_before
               | ([range($release_before + 1; $ci) as $i
                   | select($events[$i]
@@ -546,7 +548,7 @@ fetch_claim() {
                     releases: [$events[($ci + 1):][] | select(.body | startswith("Claim released —"))],
                     later_claim: any($events[($ci + 1):][]; .body | startswith("Claiming —")),
                     latest_release: ([range($ci + 1; $events | length) as $i
-                                      | select($events[$i] | trusted_release or own_release)
+                                      | select($events[$i] | trusted_release or .own)
                                       | $events[$i]
                                         + {trusted: ($events[$i] | trusted_release)}] | last // null)}
               end' <<<"$comments_raw" 2>"$jq_stderr_file")"; then
@@ -593,8 +595,10 @@ if [ "$(jq -r '.too_new' <<<"$claim_json")" = "true" ]; then
 fi
 claim_id="$(jq -r '.id' <<<"$claim_json")"
 verified_ids="$claim_id:$(jq -r '.latest_release.id // "none"' <<<"$claim_json"):$issue_state"
-if [ -n "$expected_ids" ] && { [ "$verified_ids" != "$expected_ids" ] ||
-    [ "$(jq -r '.superseded' <<<"$claim_json")" != true ]; }; then
+if [ -n "$expected_ids" ] && [ "$(jq -r '.superseded' <<<"$claim_json")" != true ]; then
+    echo "$repo#$issue: no release follows claim $claim_id — nothing to verify, leaving it" >&2
+    exit 3
+elif [ -n "$expected_ids" ] && [ "$verified_ids" != "$expected_ids" ]; then
     echo "$repo#$issue: expected the released claim $expected_ids, found $verified_ids — something moved, leaving it" >&2
     exit 3
 fi
@@ -1620,13 +1624,16 @@ if [ "$reconcile" -eq 1 ]; then
         echo "$repo#$issue: claim was superseded but this delivery cannot be reconciled with PR #$pr_number: $unproven" >&2
         exit "$refusal"
     fi
-    live_claims='.labels[].name | select(startswith("claim:") or startswith("agent:"))'
+    mirrors="$(jq -r '.labels[].name | select(startswith("claim:") or startswith("agent:"))' <<<"$delivery_pr")"
     while IFS= read -r l; do
         [ -z "$l" ] || remove_claim_label_from pr "$pr_number" "$l" || marker_failed=1
-    done < <(jq -r "$live_claims" <<<"$delivery_pr")
+    done <<<"$mirrors"
     [ "$dry_run" -eq 0 ] || exit 0
-    if [ "$marker_failed" -eq 1 ] || ! read_delivery || [ -n "$(jq -r "$live_claims" <<<"$delivery_pr")" ]; then
-        echo "$repo#$issue: could not confirm that the claim label left PR #$pr_number — re-run to retry" >&2
+    # After a write the same evidence has to hold again, now without a claim label.
+    expected_ids="$verified_ids"
+    if [ -n "$mirrors" ] && { [ "$marker_failed" -eq 1 ] || ! read_delivery ||
+        ! unproven="$(unproven_part)" || [ -n "$unproven" ]; }; then
+        echo "$repo#$issue: not proven after the claim label write on PR #$pr_number: ${unproven:-the write or the read after it failed} — re-run to retry" >&2
         exit 4
     fi
     echo "RELEASE-VERIFIED $verified_ids"
