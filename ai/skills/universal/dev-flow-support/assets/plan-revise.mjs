@@ -141,14 +141,15 @@ function readPlanPolicy(policyFile, operatorPins = []) {
 }
 
 // A lane's profile carries the slate's operator pins together with its own, so its brief and
-// pull request disclose them. The pins about rigor and the gate budget stay out: each lane's
-// own resolution discloses both, and the slate's would claim a value the lane may not have.
+// pull request disclose them. The slate's answers about rigor and the gate budget stay out, also
+// where a profile copied them: each lane's own resolution discloses both, and the slate's would
+// claim a value the lane may not have. A gate pin already in the profile is the lane's own.
 const RESOLVED_PIN = /^intake (?:rigor|full-gates-per-issue|full-gates-at-once) = /
 function withSlatePins(plan, policy) {
-  const [own, slate] = [policy.operator_pins, plan.policy.operator_pins]
-  if (!Array.isArray(own) || !Array.isArray(slate)) return policy // refused by the plan schema
-  const missing = slate.filter((pin) => !own.includes(pin) && !GATE_PIN.test(pin) && !RESOLVED_PIN.test(pin))
-  return missing.length ? { ...policy, operator_pins: [...own, ...missing] } : policy
+  if (![policy, plan.policy].every((entry) => Array.isArray(entry.operator_pins))) return policy // refused by the plan schema
+  const own = policy.operator_pins.filter((pin) => !RESOLVED_PIN.test(pin))
+  const missing = plan.policy.operator_pins.filter((pin) => !own.includes(pin) && !GATE_PIN.test(pin) && !RESOLVED_PIN.test(pin))
+  return { ...policy, operator_pins: [...own, ...missing] }
 }
 
 // The caller owns the slate lock or is retiring an unlocked slate. GitHub writes are reconciled

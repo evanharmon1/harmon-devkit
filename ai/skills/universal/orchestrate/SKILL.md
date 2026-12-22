@@ -201,7 +201,8 @@ the policy and asks nothing itself. Run it from the conductor checkout and pass
    first, alone: use the defaults, same as the last slate, or customize. Show the
    last slate's id and date. When `last_slate.unavailable` is set, do not offer
    that answer and say why. What the operator already typed with the command is an
-   answer: record it with mode `customize` and do not ask for it again.
+   answer in the mode they then choose, not asked again; only "use the defaults"
+   with typed answers is recorded with mode `customize`.
 2. **Customize.** Ask the scope questions, then the rigor questions. Then run
    `intake.mjs questions --rigor <level>` for the rest, whose defaults follow that
    rigor. Show the [overlap preview](#planning) (step 4) for the chosen selection
@@ -403,8 +404,8 @@ Build and publish the plan in this order:
    **Persist lane profiles at dispatch.** Write each lane's complete resolved
    profile as `{lane, policy}` in `plan.lane_profiles` in the validated
    revision before dispatch, including its caps, breadth, all five role tiers, sources and
-   operator pins. `plan.policy` is the slate baseline; `lane_profiles` is a
-   complete projection, not a partial override.
+   the lane's own operator pins (the writer adds the slate's). `plan.policy` is
+   the slate baseline; `lane_profiles` is a complete projection, not a partial override.
    A recorded lane profile is immutable for its run; changing it requires a new run.
    When the array is present it
    must cover every planned lane and name no unknown lane. On resume, read

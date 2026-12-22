@@ -149,7 +149,10 @@ function readPins(pins) {
   const marker = found.get('recorded') ?? null
   found.delete('recorded')
   for (const [id, data] of found) if (data.answer === undefined || data.default === undefined) throw new Refusal(`malformed intake pin: ${id}`)
-  if (marker && (!Object.hasOwn(MODES, marker.mode) || !/^\d{4}-\d{2}-\d{2}$/.test(marker.at))) throw new Refusal('malformed intake marker')
+  // The form of an id, not today's list: a question may have been dropped since the plan was written.
+  const { changes = ['none'] } = marker ?? {}
+  const ids = Array.isArray(changes) && changes.length > 0 && changes.every((id) => typeof id === 'string' && /^[a-z]+(-[a-z]+)*$/.test(id))
+  if (marker && (!Object.hasOwn(MODES, marker.mode) || !/^\d{4}-\d{2}-\d{2}$/.test(marker.at) || !ids)) throw new Refusal('malformed intake marker')
   return { marker, answers: found }
 }
 

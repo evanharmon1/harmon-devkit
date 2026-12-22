@@ -1102,9 +1102,10 @@ pinnedPlan = pinned.ok('add-issue', { input: resolvedAddition(2), flags: ['--pol
 assert.deepEqual(pinsOf(pinnedPlan, 'l2'), slatePins)
 assert.doesNotThrow(() => lanePolicyProjection(pinnedPlan, pinnedPlan.lanes.find((lane) => lane.lane === 'l2'), pinnedPolicy))
 const ownPins = addition(3)
-ownPins.profile.policy = { ...ownPins.profile.policy, operator_pins: ['lane only', slatePins[1]] }
+// A profile that copied the slate's pins sheds its answers about rigor and full gates, and keeps its gate pin.
+ownPins.profile.policy = { ...ownPins.profile.policy, operator_pins: ['lane only', ...laneResolved, slatePins[1], slateGatePin] }
 pinnedPlan = pinned.ok('add-issue', { input: ownPins })
-assert.deepEqual(pinsOf(pinnedPlan, 'l3'), ['lane only', slatePins[1], slatePins[0], slatePins[2]])
+assert.deepEqual(pinsOf(pinnedPlan, 'l3'), ['lane only', slatePins[1], slateGatePin, slatePins[0], slatePins[2]])
 pinnedPlan = pinned.ok('replace-unprovisioned', { flags: ['--lane', 'l2', '--run-id', 'fresh-l2', '--policy', pinnedPolicy] })
 assert.deepEqual(pinsOf(pinnedPlan, 'l2'), slatePins)
 console.log('  PASS: genesis, added and replaced lanes inherit the slate pins, never those about rigor or the gate budget')

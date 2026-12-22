@@ -242,7 +242,8 @@ try {
     slate('forged', '2026-01-01T00:00:00Z', pins)
     assert.match(ok('resume', '--slate', 'forged'), /^Session card: customized, 2026-12-22$/m)
     for (const forged of [[marker, marker], [`${marker} `], [' intake recorded = {}'], ['intake recorded = {"at":"2026-12-22","mode":"approved"}'],
-      [marker, 'intake retro = {"default":false, "answer":true}'], ['Intake recorded: yes'], [marker, 'intake retro = 3']]) {
+      [marker, 'intake retro = {"default":false, "answer":true}'], ['Intake recorded: yes'], [marker, 'intake retro = 3'],
+      ...['rigor', 1, {}, [], [3], ['Rigor, all'], null].map((changes) => [`intake recorded = ${JSON.stringify({ at: '2026-12-22', mode: 'last-slate', from: 'prev', changes })}`])]) {
       slate('forged', '2026-01-01T00:00:00Z', forged)
       refused(/malformed/, 'resume', '--slate', 'forged')
     }
@@ -318,6 +319,7 @@ try {
     assert.ok(skill.indexOf('\n## Session intake\n') < skill.indexOf('\n## Planning\n'))
     const words = section.replace(/\s+/g, ' ')
     for (const part of ['when an operator is present', 'use the defaults, same as the last slate, or customize', 'before any lane is provisioned',
+      'typed with the command is an answer in the mode they then choose, not asked again; only "use the defaults" with typed answers is recorded with mode `customize`',
       '`plan.policy.operator_pins`', 'With no operator present ask nothing', 'and ask nothing, also when it reports', 'The recorded answers govern the later steps']) {
       assert.ok(words.includes(part), part)
     }
