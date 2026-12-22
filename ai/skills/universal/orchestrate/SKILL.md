@@ -239,7 +239,8 @@ and ask nothing, also when it reports that the slate was never asked.
 
 The recorded answers govern the later steps, over the default a step names. They
 never skip a gate, a handoff-check condition or an approval § "Orchestrator
-autonomy contract" always asks for.
+autonomy contract" always asks for. A cleanup step the operator opted out of is
+skipped, and the lane is still retired.
 
 | Question id | Step it governs |
 | --- | --- |
