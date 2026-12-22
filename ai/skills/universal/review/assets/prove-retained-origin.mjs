@@ -435,11 +435,16 @@ async function runWorkerGroup(args, { timeout, maxBuffer, ...options }) {
   let child
   let endWait
   const waitOver = new Promise((done) => { endWait = done })
-  // False once no process is left in the group.
+  // False once no process is left in the group. From then on the id is never
+  // signalled again, because the system may give it to another group.
+  let idFree = false
   const signalGroup = (name) => {
-    if (child?.pid === undefined) return false
+    if (idFree || child?.pid === undefined) return false
     try { return process.kill(-child.pid, name) }
-    catch (error) { return error.code !== 'ESRCH' }
+    catch (error) {
+      idFree = error.code === 'ESRCH'
+      return !idFree
+    }
   }
   let forceTimer
   const onInterrupt = (name) => {

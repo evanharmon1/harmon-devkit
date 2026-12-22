@@ -756,9 +756,14 @@ time.sleep(120)\`, String(process.pid), pids], { stdio: 'ignore' }).unref();
     record('ready');
     await new Promise((done) => setTimeout(done, 120_000));
   }
+  if (mode === 'ignores-signals') {
+    for (const name of ['SIGTERM', 'SIGINT', 'SIGHUP', 'SIGQUIT']) process.on(name, () => {});
+    record('ready');
+    await new Promise((done) => setTimeout(done, 120_000));
+  }
   if (mode === 'slow') nap(Number(process.env.FIXTURE_NAP_MS));
-  // Holds the worker's output pipes open as well as staying alive.
-  if (mode === 'background') { fxSpawn('bash', ['-c', tree, pids], { stdio: 'inherit' }).unref(); while (!fxExists(pids + '/child')) nap(20); }`)).replace(
+  // Holds the worker's output pipes open as well as staying alive, in the worker's group or in its own session.
+  if (mode === 'background' || mode === 'holds-output') { fxSpawn('bash', ['-c', tree, pids], { stdio: 'inherit', detached: mode === 'holds-output' }).unref(); while (!fxExists(pids + '/child')) nap(20); }`)).replace(
     /^export const EXIT_ENGINE_TIMEOUT_MS = 4 \* GIT_NETWORK_TIMEOUT_MS$/m,
     'export const EXIT_ENGINE_TIMEOUT_MS = Number(process.env.FIXTURE_LIMIT_MS ?? 4 * GIT_NETWORK_TIMEOUT_MS)',
   );
@@ -1254,16 +1259,26 @@ time.sleep(120)\`, String(process.pid), pids], { stdio: 'ignore' }).unref();
     }
     // A signal to the launcher alone reaches the group, and the launcher ends by that signal.
     // The engine is running by then, so the worker's snapshot exists and has to go too.
-    const interruptRecovery = async (mode, names, signal) => {
-      const fixture = start(mode);
-      const launcher = spawn(process.execPath, launcherArgs(prover), { cwd: ok.sRepo, env: fixture.env, stdio: 'ignore' });
+    const interruptLauncher = async (fixture, signal, ready, nodeArgs = []) => {
+      const launcher = spawn(process.execPath, [...nodeArgs, ...launcherArgs(prover)], { cwd: ok.sRepo, env: fixture.env, stdio: 'ignore' });
       const exited = new Promise((done) => launcher.once('exit', (code, by) => done({ code, by })));
       const deadline = performance.now() + 60_000;
-      while (!recorded(fixture, names) && launcher.exitCode === null && performance.now() < deadline) await new Promise((done) => setTimeout(done, 20));
+      while (!ready() && launcher.exitCode === null && performance.now() < deadline) await new Promise((done) => setTimeout(done, 20));
       launcher.kill(signal);
-      const outcome = await exited;
-      assertAllEnded(fixture, names, signal);
+      // Far above the 5 s grace period and far below the bound, for a loaded host.
+      let late;
+      const outcome = await Promise.race([exited, new Promise((done) => { late = setTimeout(done, 30_000, 'still running 30 s after the signal'); })]);
+      clearTimeout(late);
+      if (typeof outcome === 'string') launcher.kill('SIGKILL');
+      return outcome;
+    };
+    const interruptRecovery = async (mode, names, signal) => {
+      const fixture = start(mode);
+      const outcome = await interruptLauncher(fixture, signal, () => recorded(fixture, names));
+      const left = running(fixture);
+      if (typeof outcome === 'string') for (const name of left) process.kill(Number(readFileSync(join(fixture.pids, name), 'utf8')), 'SIGKILL');
       assert.deepEqual(outcome, { code: null, by: signal });
+      assertAllEnded(fixture, names, signal);
       return fixture;
     };
     // The second recovery shows that the worker receives that same signal, not only the kill that follows.
@@ -1271,6 +1286,33 @@ time.sleep(120)\`, String(process.pid), pids], { stdio: 'ignore' }).unref();
       await interruptRecovery('engine-waits', ['worker', 'engine', 'child', 'grandchild'], signal);
       const received = join((await interruptRecovery('takes-signal', ['worker', 'ready'], signal)).pids, '../signal');
       assert.equal(existsSync(received) ? readFileSync(received, 'utf8') : 'none', signal, 'the signal the worker received');
+    }
+    // A worker that ignores the signals is ended after the grace period, not at the bound.
+    {
+      await interruptRecovery('ignores-signals', ['worker', 'ready'], 'SIGTERM');
+    }
+    // Once the group is gone its id may belong to another one, so a signal during the wait for late output is not sent to it.
+    {
+      const fixture = start('holds-output');
+      const log = join(fixture.pids, '../group-signals'), kills = join(tmp, 'record-group-signals.mjs');
+      writeFileSync(log, '');
+      writeFileSync(kills, `import { appendFileSync } from 'node:fs';
+        const real = process.kill;
+        process.kill = (pid, name) => {
+          let answer = 'sent';
+          try { return real.call(process, pid, name); }
+          catch (error) { answer = error.code; throw error; }
+          finally { if (pid < 0) appendFileSync(${JSON.stringify(log)}, name + ' ' + answer + '\\n'); }
+        };`);
+      const outcome = await interruptLauncher(fixture, 'SIGTERM', () => readFileSync(log, 'utf8').includes('ESRCH'), ['--import', kills]);
+      // The holder left the group on purpose, so the launcher does not reach it.
+      const holders = running(fixture);
+      for (const name of holders) process.kill(Number(readFileSync(join(fixture.pids, name), 'utf8')), 'SIGKILL');
+      assert.deepEqual(holders.sort(), ['child', 'grandchild']);
+      assert.deepEqual(outcome, { code: null, by: 'SIGTERM' });
+      const signals = readFileSync(log, 'utf8').trim().split('\n');
+      assert.equal(signals.findIndex((line) => line.endsWith('ESRCH')), signals.length - 1, `no signal after the group is gone: ${signals.join(', ')}`);
+      assert.deepEqual(leftovers(fixture), []);
     }
     // One output limit covers both streams, and the launcher prints its own reason, not the worker's text.
     for (const mib of ['17,0', '9,9']) {
