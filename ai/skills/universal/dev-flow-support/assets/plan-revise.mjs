@@ -33,6 +33,7 @@
 // state (GET only), direct landing only. Dispatch only an issue it lists as
 // ready; an entry naming a lane is provisioned, not added again.
 // Addition input: {issue, lane, repository_base?: {repo, base_sha}, overlaps?: [...], waves?: [...]}.
+// Lane profiles written here inherit the slate's operator pins.
 // With --policy, derive the profile from resolved-policy JSON; otherwise the
 // addition must include the legacy profile: {lane, policy}.
 // A plan without waves also takes an addition without lane or profile, which
@@ -107,6 +108,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   Refusal,
+  GATE_PIN,
   planPolicy,
   assertDispatchCapacity,
   planGraph, planWire, issueKey, itemKey, itemRepository, originRepository, repository,
@@ -136,6 +138,18 @@ function readPlanPolicy(policyFile, operatorPins = []) {
   try { validateResolvedPolicy(policy) }
   catch (error) { throw new Refusal(`--policy is not a complete resolved policy projection: ${error.message}`) }
   return planPolicy(policy, { operatorPins })
+}
+
+// A lane's profile carries the slate's operator pins together with its own, so its brief and
+// pull request disclose them. The slate's answers about rigor and the gate budget stay out, also
+// where a profile copied them: each lane's own resolution discloses both, and the slate's would
+// claim a value the lane may not have. A gate pin already in the profile is the lane's own.
+const RESOLVED_PIN = /^intake (?:rigor|full-gates-per-issue|full-gates-at-once) = /
+function withSlatePins(plan, policy) {
+  if (![policy, plan.policy].every((entry) => Array.isArray(entry.operator_pins))) return policy // refused by the plan schema
+  const own = policy.operator_pins.filter((pin) => !RESOLVED_PIN.test(pin))
+  const missing = plan.policy.operator_pins.filter((pin) => !own.includes(pin) && !GATE_PIN.test(pin) && !RESOLVED_PIN.test(pin))
+  return { ...policy, operator_pins: [...own, ...missing] }
 }
 
 // The caller owns the slate lock or is retiring an unlocked slate. GitHub writes are reconciled
@@ -1155,7 +1169,7 @@ function appendIssue(plan, input, policyFile) {
   if (!assigning) plan.issues.push(structuredClone(input.issue))
   if (!waiting) {
     plan.lanes.push(structuredClone(input.lane))
-    plan.lane_profiles.push(structuredClone(input.profile))
+    plan.lane_profiles.push(structuredClone({ ...input.profile, policy: withSlatePins(plan, input.profile.policy) }))
   }
   if (plan.waves === undefined) {
     if (input.lane?.wave !== undefined || input.waves !== undefined) throw new Refusal(noWaves('an addition cannot be placed in a wave'))
@@ -1391,6 +1405,9 @@ function decisionWrite(command, args) {
       if (!Array.isArray(plan.lanes)) throw new UsageError('plan.lanes must be an array')
       for (const issue of plan.issues) if (issue?.verdict !== 'done') decisionPaths(issue?.candidate_files, 'issue.candidate_files')
       for (const lane of plan.lanes) decisionPaths(lane?.fence, 'lane.fence', true)
+      if (plan.policy && Array.isArray(plan.lane_profiles)) {
+        plan.lane_profiles = plan.lane_profiles.map((entry) => entry?.policy ? { ...entry, policy: withSlatePins(plan, entry.policy) } : entry)
+      }
       const outside = plan.issues?.filter((issue) => !held.issues.map((n) => issueKey(plan, n)).includes(issue.number)) ?? []
       if (outside.length) throw new Refusal(`genesis issues outside the lock reservation: ${outside.map((issue) => issue.number).join(', ')}`)
     } else if (command === 'add-issue') {
@@ -1423,7 +1440,7 @@ function decisionWrite(command, args) {
       if (lane.expansions.length) lane.fence = effectiveFence(lane)
       lane.expansions = []
       plan.lane_profiles = plan.lane_profiles.filter((entry) => entry.lane !== lane.lane)
-      plan.lane_profiles.push({ lane: lane.lane, policy })
+      plan.lane_profiles.push({ lane: lane.lane, policy: withSlatePins(plan, policy) })
     } else if (command === 'overlap') {
       fields(input, [], 'overlap input')
       const a = plan.lanes.find((lane) => lane.lane === args['lane-a'])

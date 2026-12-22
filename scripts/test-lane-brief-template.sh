@@ -1608,7 +1608,8 @@ for required in \
     '--sections policy-disclosure,deferred-findings' \
     'check-pr-body' \
     '## Unrecorded deferred findings' \
-    'rigor source, wall-clock ceiling and deadline, breadth, strategy and its source, role tiers, operator pins'; do
+    'rigor source, wall-clock ceiling and deadline, breadth, strategy and its source, role tiers) must still be written' \
+    'The rendered section carries the operator pins'; do
     grep -Fq -- "$required" <(tr '\n' ' ' <"$rendered_file" | tr -s '[:space:]' ' ') || fail "lane-brief omits rendered PR disclosure requirement: $required"
 done
 if grep -Fq -- 'Copy the Resolved policy disclosure block above verbatim into the PR body' "$rendered_file"; then

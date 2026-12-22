@@ -1,0 +1,313 @@
+{
+  "$comment": "Every question the /orchestrate intake can ask, read by intake.mjs. default.policy names one key of the resolved policy, or several keys shown together; never copy a policy value here. stages.integration.required and stages.integration.enabled are what the shared finder classifier derives from that policy. default.value is only for a question no policy key answers, and no_policy_value says why. A free_text question also takes a short text answer. per_slate answers are never reused from the last slate.",
+  "gate": {
+    "question": "How should this session be set up?",
+    "explanation": "Decides whether you are asked anything else. The session card is shown before any lane starts, whichever you choose.",
+    "options": [
+      { "value": "defaults", "label": "Use the defaults", "recommended": true },
+      { "value": "last-slate", "label": "Same as the last slate" },
+      { "value": "customize", "label": "Customize" }
+    ]
+  },
+  "questions": [
+    {
+      "id": "slate",
+      "group": "scope",
+      "question": "What is on the slate?",
+      "explanation": "Decides which issues this session may plan and dispatch. Name issues by bare number, without a # sign.",
+      "options": [
+        { "value": "milestone-in-flight", "label": "The milestone in flight; with none, the ready set" },
+        { "value": "ready-set", "label": "The ready set, chosen by the orchestrator" }
+      ],
+      "free_text": "a milestone or a list of issues",
+      "per_slate": true,
+      "default": { "value": "milestone-in-flight", "no_policy_value": "Which work comes next is live state in GitHub, not policy." }
+    },
+    {
+      "id": "excluded-issues",
+      "group": "scope",
+      "question": "Which issues are excluded or held?",
+      "explanation": "These issues are not planned or dispatched even when they are ready. Name them by bare number, without a # sign.",
+      "options": [{ "value": "none", "label": "None" }],
+      "free_text": "the issues to leave out",
+      "per_slate": true,
+      "default": { "value": "none", "no_policy_value": "It names issues of this slate." }
+    },
+    {
+      "id": "extra-ordering",
+      "group": "scope",
+      "question": "Is there an order to keep on top of the dependencies?",
+      "explanation": "Adds waits between issues that neither a blocked-by link nor a shared file requires. Name issues by bare number, without a # sign.",
+      "options": [{ "value": "none", "label": "None" }],
+      "free_text": "which issue goes before which",
+      "per_slate": true,
+      "default": { "value": "none", "no_policy_value": "It names issues of this slate." }
+    },
+    {
+      "id": "mid-session-additions",
+      "group": "scope",
+      "question": "May the orchestrator add issues while the session runs?",
+      "explanation": "Decides whether the slate can grow after planning, and from where.",
+      "options": [
+        { "value": "same-milestone", "label": "Yes, from the same milestone only" },
+        { "value": "any-ready", "label": "Yes, any ready issue" },
+        { "value": "ask", "label": "Ask each time" },
+        { "value": "none", "label": "No" }
+      ],
+      "default": { "policy": "session_defaults.mid_session_additions" }
+    },
+    {
+      "id": "session-end",
+      "group": "scope",
+      "question": "When does the session end?",
+      "explanation": "At this point no new lane starts. Work already in flight is still finished or handed over.",
+      "options": [{ "value": "slate-done", "label": "When the slate is done" }],
+      "free_text": "a wall-clock limit, a number of merge-ready pull requests, or a named subscription's usage limit",
+      "per_slate": true,
+      "default": { "value": "slate-done", "no_policy_value": "The session defaults table leaves the end condition to each slate." }
+    },
+    {
+      "id": "rigor",
+      "group": "rigor",
+      "question": "Which rigor does the slate run at?",
+      "explanation": "Sets the review rounds, the role tiers and the lane limits. The later questions show their defaults at the rigor chosen here.",
+      "options_from": "rigor.order",
+      "default": { "policy": "rigor.level" }
+    },
+    {
+      "id": "rigor-exceptions",
+      "group": "rigor",
+      "question": "Does any issue run at a different rigor?",
+      "explanation": "Applies another rigor to the named issues only. Name them by bare number, without a # sign.",
+      "options": [{ "value": "none", "label": "None" }],
+      "free_text": "each issue with its rigor",
+      "per_slate": true,
+      "default": { "value": "none", "no_policy_value": "It names issues of this slate." }
+    },
+    {
+      "id": "parallel-lanes",
+      "group": "capacity",
+      "question": "How many lanes work at the same time?",
+      "explanation": "More lanes finish sooner but use more quota and collide more often. Look at the overlap preview first.",
+      "options": [{ "value": "default", "label": "The policy's limit" }],
+      "count": true,
+      "default": { "policy": "breadth.max_parallel_agents" }
+    },
+    {
+      "id": "in-flight",
+      "group": "capacity",
+      "question": "How many issues may be in flight?",
+      "explanation": "Counts working lanes and open pull requests together, so it limits how much waits for your review.",
+      "options": [{ "value": "default", "label": "The policy's limit" }],
+      "count": true,
+      "default": { "policy": "breadth.max_in_flight" }
+    },
+    {
+      "id": "full-gates-per-issue",
+      "group": "capacity",
+      "question": "How many full gate runs may each issue use?",
+      "explanation": "Limits the slowest local check. Once it is spent, fix rounds use the targeted tests.",
+      "options": [{ "value": "default", "label": "The policy's limit" }],
+      "count": true,
+      "default": { "policy": "rounds.full_gate_runs" }
+    },
+    {
+      "id": "full-gates-at-once",
+      "group": "capacity",
+      "question": "How many full gate runs may run at once?",
+      "explanation": "Protects this machine when several lanes finish together.",
+      "options": [{ "value": "default", "label": "The policy's limit" }],
+      "count": true,
+      "default": { "policy": "gates.max_concurrent_full_gates" }
+    },
+    {
+      "id": "refill-slots",
+      "group": "capacity",
+      "question": "Is a freed slot refilled without asking?",
+      "explanation": "Decides whether the next ready issue starts as soon as a lane hands off.",
+      "options": [
+        { "value": true, "label": "Yes" },
+        { "value": false, "label": "No, ask first" }
+      ],
+      "default": { "policy": "session_defaults.refill_freed_slot" }
+    },
+    {
+      "id": "implementer",
+      "group": "models",
+      "question": "Who implements the lanes?",
+      "explanation": "The policy picks a model by tier from its family order. A named harness and model replaces that for every lane.",
+      "options": [{ "value": "default", "label": "The policy's choice by tier" }],
+      "free_text": "a harness and model, or the last slate's answer",
+      "default": { "policy": ["roles.implementer.tier", "roles.implementer.families", "roles.implementer.harnesses"] }
+    },
+    {
+      "id": "challenger",
+      "group": "models",
+      "question": "Who runs the challenge rounds?",
+      "explanation": "Sets the family order, harness and tier of the adversarial reviewer. A family other than the implementer's finds more.",
+      "options": [{ "value": "default", "label": "The policy's order" }],
+      "free_text": "a family order, harness and tier",
+      "default": { "policy": ["roles.challenger.tier", "roles.challenger.families", "roles.challenger.harnesses"] }
+    },
+    {
+      "id": "reviewer",
+      "group": "models",
+      "question": "Who runs the review rounds?",
+      "explanation": "Sets the family order, harness and tier of the verification reviewer.",
+      "options": [{ "value": "default", "label": "The policy's order" }],
+      "free_text": "a family order, harness and tier",
+      "default": { "policy": ["roles.reviewer.tier", "roles.reviewer.families", "roles.reviewer.harnesses"] }
+    },
+    {
+      "id": "review-bots",
+      "group": "models",
+      "question": "Which pull request review bots are triggered?",
+      "explanation": "Each bot adds findings and waiting time. A bot the policy requires cannot be left out.",
+      "options_from": "stages.integration.enabled",
+      "subset": true,
+      "default": { "policy": "stages.integration.enabled" }
+    },
+    {
+      "id": "gating-bots",
+      "group": "models",
+      "question": "Which review bots must finish before a pull request is handed over?",
+      "explanation": "An advisory bot named here also holds the handoff until it has answered. A bot the policy requires stays required.",
+      "options_from": "stages.integration.enabled",
+      "subset": true,
+      "default": { "policy": "stages.integration.required" }
+    },
+    {
+      "id": "usage-limit",
+      "group": "models",
+      "question": "What happens when a subscription reaches its usage limit?",
+      "explanation": "Lanes keep full speed until a real limit reply arrives. This decides what happens then.",
+      "options": [
+        { "value": "pause-until-reset", "label": "Pause until the limit resets" },
+        { "value": "switch-family", "label": "Switch to another model family" },
+        { "value": "wrap-up", "label": "Wrap up the session" }
+      ],
+      "default": { "policy": "session_defaults.on_usage_limit" }
+    },
+    {
+      "id": "always-ask",
+      "group": "autonomy",
+      "question": "What must the orchestrator always ask you about?",
+      "explanation": "Everything else inside its authority it decides itself. Scope changes and cap overrides cannot be removed.",
+      "options": [
+        { "value": "scope-changes", "label": "Scope changes" },
+        { "value": "cap-overrides", "label": "Going past a round cap" },
+        { "value": "fence-expansions", "label": "A lane needing more files" },
+        { "value": "family-fallback", "label": "Switching model family" },
+        { "value": "follow-up-issues", "label": "Filing follow-up issues" },
+        { "value": "off-default-rigor", "label": "A rigor other than the default" }
+      ],
+      "default": { "policy": "session_defaults.always_ask" }
+    },
+    {
+      "id": "lane-prompts",
+      "group": "autonomy",
+      "question": "Does the orchestrator answer the permission prompts it expects from lanes?",
+      "explanation": "It may approve a single command it has read in full, never a standing permission.",
+      "options": [
+        { "value": "single-approval-only", "label": "Yes, one approval at a time" },
+        { "value": "ask-operator", "label": "No, bring them to me" }
+      ],
+      "default": { "policy": "session_defaults.lane_permission_prompts" }
+    },
+    {
+      "id": "follow-ups",
+      "group": "autonomy",
+      "question": "Which follow-up issues may be filed?",
+      "explanation": "Filings the policy requires always happen. This decides about the optional ones.",
+      "options": [
+        { "value": "required-only", "label": "Only the required ones" },
+        { "value": "anything-useful", "label": "Anything useful" },
+        { "value": "ask-each-time", "label": "Ask each time" }
+      ],
+      "default": { "policy": "session_defaults.follow_up_filing" }
+    },
+    {
+      "id": "reach-operator",
+      "group": "autonomy",
+      "question": "How does the orchestrator reach you?",
+      "explanation": "Used for a blocker and for a merge-ready pull request.",
+      "options": [
+        { "value": "push-notification", "label": "A push notification" },
+        { "value": "chat-only", "label": "In the chat only" }
+      ],
+      "default": { "policy": "session_defaults.escalation_channel" }
+    },
+    {
+      "id": "operator-presence",
+      "group": "autonomy",
+      "question": "Are you here or away?",
+      "explanation": "Away means questions are collected and never hold up a lane that can continue.",
+      "options": [
+        { "value": "away", "label": "Away" },
+        { "value": "present", "label": "Here, ask as questions come up" }
+      ],
+      "per_slate": true,
+      "default": { "value": "away", "no_policy_value": "Only you know it, and it changes from session to session." }
+    },
+    {
+      "id": "dispatch-order",
+      "group": "order",
+      "question": "In which order are ready issues started?",
+      "explanation": "The orchestrator's choice starts issues that unblock others first, then the highest impact, with long work started early.",
+      "options": [
+        { "value": "orchestrator-choice", "label": "The orchestrator's choice" },
+        { "value": "highest-impact", "label": "Highest impact first" },
+        { "value": "largest", "label": "Largest first" },
+        { "value": "smallest", "label": "Smallest first" },
+        { "value": "priority-labels", "label": "By your Priority labels" },
+        { "value": "as-listed", "label": "In the order listed" }
+      ],
+      "default": { "policy": "session_defaults.dispatch_order" }
+    },
+    {
+      "id": "teardown",
+      "group": "order",
+      "question": "What is cleaned up after a merge?",
+      "explanation": "Applies to a lane whose pull request is confirmed merged. A branch can only go together with its worktree.",
+      "options": [
+        { "value": { "branches": true, "worktrees": true, "tabs": true }, "label": "Branch, worktree and tab" },
+        { "value": { "branches": false, "worktrees": true, "tabs": true }, "label": "Worktree and tab, keep the branch" },
+        { "value": { "branches": false, "worktrees": false, "tabs": true }, "label": "The tab only" },
+        { "value": { "branches": false, "worktrees": false, "tabs": false }, "label": "Nothing" }
+      ],
+      "default": { "policy": "session_defaults.teardown_after_merge" }
+    },
+    {
+      "id": "retro",
+      "group": "order",
+      "question": "Does the session end with a retro and a published run summary?",
+      "explanation": "The retro reads the run records and proposes improvements.",
+      "options": [
+        { "value": true, "label": "Yes" },
+        { "value": false, "label": "No" }
+      ],
+      "default": { "policy": "session_defaults.run_retro" }
+    },
+    {
+      "id": "board-minutes",
+      "group": "reporting",
+      "question": "How often is the status board posted, in minutes?",
+      "explanation": "The board is also posted whenever a lane changes state.",
+      "options": [{ "value": "default", "label": "The policy's interval" }],
+      "count": true,
+      "default": { "policy": "session_defaults.status_board_cadence_minutes" }
+    },
+    {
+      "id": "board-style",
+      "group": "reporting",
+      "question": "How is the status board shown?",
+      "explanation": "Sets how much of the board is a table and how much is cards.",
+      "options": [
+        { "value": "combined", "label": "Table and cards" },
+        { "value": "table-only", "label": "Table only" },
+        { "value": "cards-only", "label": "Cards only" }
+      ],
+      "default": { "policy": "session_defaults.status_board_style" }
+    }
+  ]
+}
