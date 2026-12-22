@@ -2342,9 +2342,15 @@ const swapThenReport = (label, engine) => {
   for (const id of [swapped.id, pathOnly.id]) {
     assert.match(doc.recovered_findings.find((x) => x.finding_id === id).provenance_correction_reason, /round 1's fix is the latest that could have introduced/);
   }
+  // The claim that was already right is no correction, but keeps its reason.
+  const alreadyRight = doc.recovered_findings.find((x) => x.finding_id === claimed.id);
+  assert.match(alreadyRight.provenance_reason, /round 1's fix is the latest that could have introduced/);
+  assert.equal(Object.hasOwn(alreadyRight, 'provenance_correction_reason'), false);
+  assert.deepEqual(doc.projection.recovery.recovered_findings, doc.recovered_findings);
   const published = r.publish('review', 2, head, doc.projection);
   assert.equal(published.status, 0, published.stderr);
   assert.equal(comments().length, 1);
+  assert.ok(comments()[0].body.includes(JSON.stringify(alreadyRight.provenance_reason)), 'the reason is published');
   assert.equal(read(r.runFile).evidence_comments.at(-1).marker.round, 2);
   assert.deepEqual(['passes', 'adjudications'].map((d) => readdirSync(join(r.dir, d)).map((f) => readFileSync(join(r.dir, d, f), 'utf8'))), kept, 'the retained round is unchanged');
 

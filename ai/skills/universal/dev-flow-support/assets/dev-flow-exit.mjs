@@ -1832,30 +1832,30 @@ function latestPossible(round, because) {
 }
 
 // A finding without a line is about its whole path, or everything below it for
-// a directory. Git alone records a deleted path, so the ledger is compared for
-// the paths it can hold and never decides on its own.
+// a directory. A path that is not in the reviewed tree (deleted, renamed away,
+// mistyped, a pattern, several paths) could be about any change, so there the
+// latest fix that changed anything counts. The ledger has no row for a deleted
+// file; it is compared with Git and never decides on its own.
 function tracePathOriginInGit(finding, ledger, ctx, heads, stopAtRound) {
   const base = finding.path.replace(/\/$/, "");
-  if (!isSafeRepoPath(base)) return { ok: false, reason: `path "${finding.path}" is unsafe to inspect` };
-  const covers = (p) => typeof p === "string" && (p === base || p.startsWith(`${base}/`));
-  const keys = (pairs) =>
-    pairs.filter(([from, to]) => covers(from) || covers(to)).map(([from, to]) => `${from ?? ""}\0${to}`).sort().join("\0\0");
+  let inTree = false;
+  if (isSafeRepoPath(base)) {
+    const found = gitPlumbing(ctx.repoRoot, ["ls-tree", "--full-tree", "-z", finding.reviewedHead, "--", `:(literal)${base}`]);
+    if (!found.ok || found.stderr !== "") return { ok: false, reason: `could not look up "${finding.path}" in the reviewed tree` };
+    inTree = found.stdout !== "";
+  }
+  const covers = (p) => !inTree || p === base || p.startsWith(`${base}/`);
+  const rows = (pairs) => pairs.map(([from, to]) => `${from ?? ""}\0${to}`).sort().join("\0\0");
   for (let r = finding.round - 1; r >= stopAtRound; r--) {
     const step = readStepNameStatus(ctx, heads[r - 1], heads[r]);
     if (!step.ok) return { ok: false, reason: `${step.reason} (round ${r} -> round ${r + 1})` };
-    const records = [...step.byDest.values()];
-    if (records.some((rec) => rec.ambiguous)) return { ok: false, reason: `Git reports one path twice in round ${r}` };
-    const inGit = keys(records.map((rec) => [rec.status.startsWith("R") ? rec.source : null, rec.dest]));
-    const inLedger = keys(ledger.filter((e) => e && e.round === r).map((e) => [e.renamed_from ?? null, e.path]));
-    if (inGit !== inLedger) {
-      return { ok: false, reason: `change ledger conflicts with Git history for round ${r} at "${finding.path}"` };
+    const inGit = rows([...step.byDest.values()].map((rec) => [rec.status.startsWith("R") ? rec.source : null, rec.dest]));
+    if (inGit !== rows(ledger.filter((e) => e && e.round === r).map((e) => [e.renamed_from, e.path]))) {
+      return { ok: false, reason: `change ledger conflicts with Git history for round ${r}` };
     }
-    if (inGit !== "" || step.removedSources.some(covers)) {
-      return {
-        ok: false,
-        reason: `round ${r} touched "${finding.path}"`,
-        ...latestPossible(r, `the finding names no line and that fix touched "${finding.path}"`),
-      };
+    if ([...step.byDest.keys(), ...step.removedSources].some(covers)) {
+      const because = inTree ? `that fix touched "${finding.path}"` : `"${finding.path}" is not in the reviewed tree`;
+      return { ok: false, reason: because, ...latestPossible(r, `the finding names no line and ${because}`) };
     }
   }
   return { ok: true, introducedAtRound: null };
@@ -2001,12 +2001,6 @@ function traceLineOriginInGit(finding, ledger, ctx, { stopAtRound = 1 } = {}) {
           reason: `prior blob "${prevPath}" exceeds mechanical alignment budget (${MAX_ALIGN_LINES} lines) at round ${r}'s head; attribution is undecidable`,
         };
       }
-      if (renamed) {
-        const renameCheck = checkRenameUnambiguous(ctx, fromSha, toSha, prevPath, curPath, removedSources, addedDests);
-        if (!renameCheck.ok) {
-          return { ok: false, reason: renameCheck.reason, ...latestPossible(r, renameCheck.severalOrigins) };
-        }
-      }
       const primaryHunks = readBlobDiffHunks(ctx, fromBlob.oid, curBlob.oid, null);
       if (primaryHunks === null) {
         return { ok: false, reason: `could not parse Git diff hunks for round ${r} at "${curPath}"` };
@@ -2015,16 +2009,23 @@ function traceLineOriginInGit(finding, ledger, ctx, { stopAtRound = 1 } = {}) {
       if (!sameLineNumberList(ledgerEntry.added_lines, added) || !sameLineNumberList(ledgerEntry.deleted_lines, deleted)) {
         return { ok: false, reason: `change ledger line numbers conflict with Git diff for round ${r} at "${curPath}"` };
       }
+      const primaryMap = mapLineFromHunks(curLine, primaryHunks, fromBlob.lines, curBlob.lines);
+      if (primaryMap.kind === "ambiguous") {
+        return { ok: false, reason: primaryMap.reason };
+      }
+      // After the ledger and the diff agreed, like every other mark.
+      if (renamed) {
+        const renameCheck = checkRenameUnambiguous(ctx, fromSha, toSha, prevPath, curPath, removedSources, addedDests);
+        if (!renameCheck.ok) {
+          return { ok: false, reason: renameCheck.reason, ...latestPossible(r, renameCheck.severalOrigins) };
+        }
+      }
       if (fromBlob.oid === curBlob.oid) {
         curPath = prevPath;
         curBlob = fromBlob;
         continue;
       }
       blobChanged = true;
-      const primaryMap = mapLineFromHunks(curLine, primaryHunks, fromBlob.lines, curBlob.lines);
-      if (primaryMap.kind === "ambiguous") {
-        return { ok: false, reason: primaryMap.reason };
-      }
       const alignPrep = prepareOptimalAlignment(ctx, fromBlob.oid, curBlob.oid, fromBlob.lines, curBlob.lines, primaryHunks);
       const optimalMap = verifyUniqueOptimalLineOrigin(alignPrep, curLine);
       if (optimalMap.kind === "ambiguous") {

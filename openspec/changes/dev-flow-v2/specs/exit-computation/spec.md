@@ -167,7 +167,12 @@ requiring a forbidden confirmation round.
 
 The evaluator SHALL verify `original`, `round:N`, `repeat-of`, and `supersedes`
 assertions against repository and run evidence, recording any correction and
-its evidence. An undecidable assertion SHALL remain `unverified`, retain its
+its evidence. Where intact history leaves several origins possible, or a
+finding names a path and no line, the evaluator SHALL decide the origin as the
+latest round whose fix could have introduced the finding, and SHALL mark a
+decided origin with a `provenance_reason` that a proven origin never carries.
+An assertion that missing, grafted or conflicting history, an exceeded budget
+or an unreadable diff leaves undecidable SHALL remain `unverified`, retain its
 adjudicated priority for gating, and be excluded from predicates that require
 verified provenance without disappearing from total counts.
 
@@ -176,9 +181,24 @@ verified provenance without disappearing from total counts.
 - **WHEN** evidence proves the implicated behavior was introduced by round 1's fix
 - **THEN** computation uses `round:1` for provenance predicates and records the disagreement
 
-#### Scenario: A deleted line prevents mechanical attribution
+#### Scenario: Intact history leaves several origins possible
 
-- **WHEN** the evaluator cannot reliably attribute a finding after the fix deleted its original line
+- **WHEN** a fix swapped or duplicated the implicated line, or renamed or copied its file ambiguously
+- **THEN** computation uses the round of that fix, records that it could have introduced the finding, and counts the origin like a proven one
+
+#### Scenario: A finding names a path and no line
+
+- **WHEN** the path is in the reviewed tree
+- **THEN** computation uses the latest round whose fix touched the path, or a proven `original` when none did
+
+#### Scenario: A finding names a path that is not in the reviewed tree
+
+- **WHEN** a finding without a line names a deleted, renamed, mistyped or combined path
+- **THEN** computation uses the latest round whose fix changed anything, and the path alone never proves `original`
+
+#### Scenario: Unreadable or incomplete history prevents mechanical attribution
+
+- **WHEN** the evaluator cannot attribute a finding because history is missing, grafted or in conflict with the change ledger, or a diff exceeds a budget or cannot be read
 - **THEN** the finding is marked unverified, still blocks if adjudicated P1, and cannot alone satisfy a provenance-share predicate
 
 ### Requirement: Divergence detects self-feeding remediation

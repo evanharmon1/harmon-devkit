@@ -3042,10 +3042,12 @@ for (const split of [false, true]) {
 }
 
 // 9. Decided and undecided origins (harmon-devkit#2534): a finding without a
-//    line takes the latest round that touched its path, and only an origin that
-//    intact history leaves open is ever decided.
+//    line takes the latest round that touched its path, or that changed
+//    anything when the path is not in the reviewed tree, and only an origin
+//    that intact history leaves open is ever decided.
 {
   const { dir, commit, ledgerBetween } = createRepo("decided-origins");
+  const twin = Array.from({ length: 8 }, (_, i) => `twin_${i + 1}();`);
   const swapped = ["p();", "b();", "a();", "q();"].join("\n") + "\n";
   const h1 = commit(
     {
@@ -3054,8 +3056,13 @@ for (const split of [false, true]) {
       "both.md": "v1\n",
       "first.md": "v1\n",
       "docs/guide.md": "v1\n",
+      "docs/extra.md": "extra\n",
+      "src/a.js": "a();\n",
+      "src/b.js": "b();\n",
       "deleted.md": "deleted\n",
       "old-name.md": "one\ntwo\nthree\nfour\n",
+      "twin-a.js": `${twin.join("\n")}\n`,
+      "twin-b.js": `${twin.join("\n")}\n`,
     },
     "feat: original files",
   );
@@ -3065,13 +3072,19 @@ for (const split of [false, true]) {
       "both.md": "v2\n",
       "first.md": "v2\n",
       "deleted.md": null,
+      "src-notes.md": "notes\n",
       "old-name.md": null,
       "new-name.md": "one\ntwo\nthree\nfour\n",
+      "twin-a.js": null,
+      "twin-b.js": null,
+      "twin.js": `prefix();\n${twin.join("\n")}\n`,
     },
     "fix: round 1",
   );
-  const h3 = commit({ "both.md": "v3\n", "docs/guide.md": "v2\n" }, "fix: round 2");
+  const h3 = commit({ "both.md": "v3\n", "docs/guide.md": "v2\n", "new-name.md": "one\ntwo\nthree\nfour\nfive\n" }, "fix: round 2");
+  const h4 = commit({ "docs/extra.md": null }, "fix: round 3 only deletes a file");
   const ledger = [...ledgerBetween(1, h1, h2), ...ledgerBetween(2, h2, h3)];
+  assert.deepEqual(ledgerBetween(3, h3, h4), [], "fixture precondition: a deletion has no ledger row");
   const heads = [h1, h2, h3];
   const verifyOne = (finding, { useLedger = ledger, useHeads = heads, repoRoot = dir, extraRounds = [] } = {}) => {
     const round = finding.round ?? useHeads.length;
@@ -3096,14 +3109,30 @@ for (const split of [false, true]) {
   for (const provenance of ["original", "round:1", "round:2"]) {
     const says = (what) => `${what}, claiming ${provenance}`;
     assertProven(verifyOne({ path: "untouched.md", provenance }), "original", says("a path no fix touched"));
-    assertProven(verifyOne({ path: "first", provenance }), "original", says("a path that is only the prefix of a touched one"));
+    // Round 1 touched src-notes.md, which only shares the directory's prefix.
+    for (const untouched of ["src", "src/"]) {
+      assertProven(verifyOne({ path: untouched, provenance }), "original", says(`the untouched directory ${untouched}`));
+    }
     assertDecided(verifyOne({ path: "first.md", provenance }), "round:1", says("a path only round 1 touched"));
     assertDecided(verifyOne({ path: "both.md", provenance }), "round:2", says("a path both rounds touched"));
     assertDecided(verifyOne({ path: "docs", provenance }), "round:2", says("a directory"));
     assertDecided(verifyOne({ path: "docs/", provenance }), "round:2", says("a directory with a trailing slash"));
-    assertDecided(verifyOne({ path: "deleted.md", provenance }), "round:1", says("a deleted path"));
-    assertDecided(verifyOne({ path: "new-name.md", provenance }), "round:1", says("the new name of a renamed path"));
-    assertDecided(verifyOne({ path: "old-name.md", provenance }), "round:1", says("the old name of a renamed path"));
+    assertDecided(verifyOne({ path: "docs", provenance }, { useHeads: [h1, h2, h3, h4] }), "round:3", says("a directory that lost a file"));
+    assertDecided(verifyOne({ path: "new-name.md", provenance }, { useHeads: [h1, h2] }), "round:1", says("the new name of a renamed path"));
+    // A path that is not in the reviewed tree takes the latest fix that changed
+    // anything, and is never a proven original.
+    for (const missing of [
+      "src/a.js, src/b.js", "src/*.js", "src/a.js:1", "SRC/a.js", "src//a.js", "./src/a.js", "never-existed.md", "first", "src/a.js/x",
+      "deleted.md", "old-name.md",
+    ]) {
+      const f = verifyOne({ path: missing, provenance });
+      assertDecided(f, "round:2", says(missing));
+      assert.match(f.provenanceReason, /is not in the reviewed tree/);
+      assertDecided(verifyOne({ path: missing, provenance }, { useHeads: [h1, h2] }), "round:1", says(`${missing} in round 2`));
+      assertDecided(verifyOne({ path: missing, provenance }, { useHeads: [h1, h2, h2], useLedger: ledgerBetween(1, h1, h2) }), "round:1", says(`${missing} after a round without a fix`));
+      assertDecided(verifyOne({ path: missing, provenance }, { useHeads: [h1, h2, h3, h4] }), "round:3", says(`${missing} after a deletion`));
+    }
+    assertProven(verifyOne({ path: "never-existed.md", provenance }, { useHeads: [h1, h1], useLedger: [] }), "original", says("no fix changed anything yet"));
   }
   assertProven(verifyOne({ path: "both.md", round: 1 }), "original", "round 1 has no earlier fix");
   // Each kind of proven line origin stays without a reason.
@@ -3122,12 +3151,18 @@ for (const split of [false, true]) {
     assert.match(f.provenanceReason, algorithm === "myers" ? /diff algorithms give/ : /optimal alignment give/);
   }
 
-  // 9c. Without intact history nothing is decided, for the swapped line and for
-  //     the touched path alike.
-  const anchors = [
+  // 9c. Without intact history nothing is decided, for the swapped line, the
+  //     ambiguous rename and the touched path alike.
+  const lineAnchors = [
     ["swapped line", { path: "swap.js", line: 2 }],
-    ["path without a line", { path: "first.md" }],
+    ["ambiguous rename", { path: "twin.js", line: 5 }],
   ];
+  const anchors = [...lineAnchors, ["path without a line", { path: "first.md" }]];
+  assert.match(verifyOne(lineAnchors[1][1]).provenanceReason, /is ambiguous with competing rename source/);
+  for (const [what, anchor] of lineAnchors) {
+    const moved = ledger.map((e) => (e.path === anchor.path ? { ...e, added_lines: e.added_lines.map((l) => l + 1) } : e));
+    assertUndecided(verifyOne(anchor, { useLedger: moved }), `${what}: a ledger with other line numbers`);
+  }
   for (const [what, anchor] of anchors) {
     assertDecided(verifyOne(anchor), "round:1", `${what}: control`);
     const blob = execFileSync("git", ["rev-parse", "HEAD:first.md"], { cwd: dir, env: gitEnv, encoding: "utf8" }).trim();
@@ -3172,6 +3207,7 @@ case "$STUB_DIFF: $* " in
 "malformed:"*" --unified=0 "*) echo '@@ malformed @@'; exit 0 ;;
 "inconsistent:"*" --diff-algorithm=patience "*) echo '@@ -1,9 +1,9 @@'; exit 0 ;;
 "failed:"*" --diff-algorithm=histogram "*) exit 1 ;;
+"no-tree:"*" ls-tree "*) exit 1 ;;
 esac
 exec '${realGit}' "$@"
 `,
@@ -3185,7 +3221,8 @@ exec '${realGit}' "$@"
     for (const [mode, affected] of [
       ["warning", anchors],
       ["truncated", anchors],
-      ["malformed", anchors.slice(0, 1)],
+      ["malformed", lineAnchors],
+      ["no-tree", [["path without a line", { path: "first.md" }], ["path not in the tree", { path: "never-existed.md" }]]],
       ["inconsistent", uniqueLine],
       ["failed", uniqueLine],
     ]) {

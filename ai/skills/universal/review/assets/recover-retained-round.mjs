@@ -763,6 +763,8 @@ async function runRecoveryWithClosure({
           fingerprint_status: te.fingerprint_status,
           verified_fingerprint: te.verified_fingerprint,
           ...(provReason ? { provenance_correction_reason: provReason } : {}),
+          // A decided origin the finder had already claimed is no correction.
+          ...(te.provenance_status === 'verified' && te.provenance_reason ? { provenance_reason: te.provenance_reason } : {}),
           ...(fpReason ? { fingerprint_correction_reason: fpReason } : {}),
         })
       }
