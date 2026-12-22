@@ -36,10 +36,11 @@ export const GIT_NETWORK_TIMEOUT_MS = 30_000
 // case is 1355 s, the largest counts at their measured cost (2026-12-22):
 //   - 120 s: the exit engine's full limit (EXIT_ENGINE_TIMEOUT_MS in the worker);
 //   - 35 s: local work outside the engine for 128 commits, 64 rounds with two
-//     finders each, and about 1000 changed files (a Git call took 4 to 10 ms, a
-//     validator run at most 110 ms);
-//   - 1200 s: in a partial clone, one download for each of those 1000 files at
-//     the slowest measured 1.2 s.
+//     finders each, and about 1000 changed paths over all rounds together, one
+//     diff per path and round (a Git call took 4 to 10 ms, a validator run at
+//     most 110 ms);
+//   - 1200 s: in a partial clone, one download for each of those 1000 changed
+//     paths over all rounds together, at the slowest measured 1.2 s.
 // The sum of all per-call limits is not used: over 500 calls make it hours.
 export const RECOVERY_WORKER_TIMEOUT_MS = 50 * GIT_NETWORK_TIMEOUT_MS
 // How long an ended process group may take to disappear.
