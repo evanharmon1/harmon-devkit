@@ -49,6 +49,8 @@ function reader(action) {
 function policyAt(repoRoot, rigor) {
   const document = reader(() => readBranchPolicy(join(repoRoot, '.devflow.toml')))
   const policy = reader(() => resolveStagePolicy(document, rigor === undefined ? {} : { rigor }))
+  // The order may name a level the policy does not define; only a defined one can be chosen.
+  if (document) policy.rigor.order = policy.rigor.order.filter((level) => policyCatalog(document).rigors.includes(level))
   // The handoff check's own classifier says which bots the policy requires. Asked about the same
   // bots with none marked advisory, it leaves out exactly those the policy disables.
   const { integration } = policy.stages
@@ -230,8 +232,8 @@ function readSession(repoRoot, args) {
   if (unknown.length) throw new Refusal(`unknown question: ${unknown.map((id) => JSON.stringify(id)).join(', ')}`)
   const last = mode === 'last-slate' ? lastSlate(repoRoot, args.slate) : { answers: {} }
   if (!last.answers) throw new Refusal(last.unavailable)
-  let given = { ...last.answers, ...answers }
-  given = Object.fromEntries(Object.entries(given).filter(([, value]) => value !== 'default'))
+  const said = { ...last.answers, ...answers }
+  const given = Object.fromEntries(Object.entries(said).filter(([, value]) => value !== 'default'))
   const base = policyAt(repoRoot)
   if (given.rigor !== undefined) checkAnswer(questions.find(({ id }) => id === 'rigor'), given.rigor, base.policy)
   const { document, policy } = policyAt(repoRoot, given.rigor)
@@ -244,9 +246,13 @@ function readSession(repoRoot, args) {
   })
   const row = (id) => rows.find(({ question }) => question.id === id)
   const [lanes, flight] = [row('parallel-lanes'), row('in-flight')]
+  // A lane count alone raises the in-flight limit with it; an answered one is never overridden.
+  const raised = flight.value < lanes.value && !Object.hasOwn(said, 'in-flight')
+  if (raised) Object.assign(flight, { value: lanes.value, changed: true })
   if (flight.value < lanes.value) throw new Refusal(`in-flight ${flight.value} is below parallel-lanes ${lanes.value}; answer in-flight with at least ${lanes.value}`)
   if (row('gating-bots').value.some((id) => !row('review-bots').value.includes(id))) throw new Refusal('gating-bots names a bot that review-bots leaves out')
   noteLimits(document, policy.breadth, lanes, flight)
+  if (raised) flight.note = `raised with the lane count; ${flight.note}`
   if (!last.id) return { marker: { at, mode }, rows }
   // Settings answered differently from the last slate, one put back to its default included.
   const changes = rows.filter(({ question: { id, per_slate }, value, fallback }) => !per_slate && Object.hasOwn(answers, id) &&

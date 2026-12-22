@@ -168,6 +168,14 @@ try {
     }
   })
 
+  check('a rigor level the policy orders but does not define is not offered', () => {
+    underPolicy(POLICY.replace(/^\[rigor\.cursory\]\n(?:(?!\[).*\n)*/m, ''), () => {
+      const { questions } = JSON.parse(ok('questions'))
+      assert.deepEqual(questions.find(({ id }) => id === 'rigor').options.map(({ value }) => value), ['light', 'standard', 'thorough', 'deep', 'forensic'])
+      refused(/answer to rigor: must be one of: light, /, 'pins', ...answers({ rigor: 'cursory' }))
+    })
+  })
+
   check('a start in a subdirectory reads the policy and the state of the whole repository', () => {
     const from = (directory, ...args) => spawnSync(process.execPath, [join(assets, 'intake.mjs'), ...args], { cwd: directory, encoding: 'utf8' })
     const inside = join(repo, 'docs/guides')
@@ -193,6 +201,14 @@ try {
     assert.match(ok('card', ...answers({ 'parallel-lanes': 5, 'in-flight': 15 })), /parallel-lanes: 5 .*needs the policy's fleet envelope, which also sets the agent runs to 30 \(now 6\)/)
     // Two envelopes have 4 and 4; the one that costs no agent runs is named.
     assert.match(ok('card', ...answers({ 'parallel-lanes': 4, 'in-flight': 4 })), /needs the policy's deep envelope, which also sets the agent runs to 20 \(now 6\)/)
+    // A lane count alone raises the in-flight limit with it, asked or not, and the pins record both.
+    for (const mode of ['customize', 'unattended']) {
+      assert.match(ok('card', ...answers({ 'parallel-lanes': 4 }, mode)), /^\* in-flight: 4 \(default 3\); raised with the lane count; needs the policy's deep envelope, /m)
+      const recorded = pinsFor({ 'parallel-lanes': 4 }, mode)
+      assert.deepEqual(recorded.slice(1), ['intake parallel-lanes = {"answer":4,"default":3}', 'intake in-flight = {"answer":4,"default":3}'])
+      slate('lanes-only', '2026-01-03T00:00:00Z', recorded)
+      assert.match(ok('resume', '--slate', 'lanes-only'), /^\* in-flight: 4 \(default 3\)$/m)
+    }
     for (const lower of [{ rigor: 'deep', 'parallel-lanes': 1, 'in-flight': 1 }, { rigor: 'forensic', 'parallel-lanes': 4, 'in-flight': 4 }]) {
       const kept = ok('card', ...answers(lower))
       assert.doesNotMatch(kept, /envelope/)
@@ -203,7 +219,8 @@ try {
 
   check('answers outside the policy limits are refused', () => {
     for (const [pattern, given] of [
-      [/in-flight 3 is below parallel-lanes 4/, { 'parallel-lanes': 4 }],
+      [/in-flight 3 is below parallel-lanes 4/, { 'parallel-lanes': 4, 'in-flight': 3 }], [/in-flight 3 is below parallel-lanes 4/, { 'parallel-lanes': 4, 'in-flight': 'default' }],
+      [/5 lanes with 5 in flight is above .* envelopes that allow it: forensic \(6 lanes, 6 in flight\), fleet \(5 lanes, 15 in flight\)/, { 'parallel-lanes': 5 }],
       [/whole number/, { 'parallel-lanes': 0 }], [/whole number/, { 'in-flight': '4' }],
       [/5 lanes with 6 in flight is above the policy's limit of 3 lanes and 3 in flight, and no envelope has it; envelopes that allow it: forensic \(6 lanes, 6 in flight\), fleet \(5 lanes, 15 in flight\)/, { 'parallel-lanes': 5, 'in-flight': 6 }],
       [/above the policy's limit .* envelopes that allow it: fleet/, { 'in-flight': 9 }], [/envelopes that allow it: none/, { 'parallel-lanes': 7, 'in-flight': 40 }],
