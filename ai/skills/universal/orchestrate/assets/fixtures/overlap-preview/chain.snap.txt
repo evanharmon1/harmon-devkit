@@ -1,0 +1,19 @@
+**Overlap preview**: an estimate from each issue's `## Surface` section. The checks at dispatch still decide.
+
+| | #11 | #12 | #13 |
+| --- | :-: | :-: | :-: |
+| #11 `Record lock recovery` | · | 🟥 2 | 🟩 |
+| #12 `Record tier cache` | 🟥 2 | · | 🟥 1 |
+| #13 `Watcher quiet period` | 🟩 | 🟥 1 | · |
+
+🟩 no shared file · 🟨 shared file, each issue names a different section · 🟥 shared test, same section, or region not stated · number: shared files or directories · ?: files unknown
+
+Issues are taken in the listed order; another order can give another count. Only GitHub's own blocked-by links are read, not a `Blocked by:` line in an issue.
+
+```diff
++ #11 ━━━━━━▶ can start
+- #12 ━┛ waits on #11: src/record.mjs, tests/record-check.sh
+-     ━┛ waits on #13: src/watch.mjs
++ #13 ━━━━━━▶ can start
+! useful parallel lanes now: 2
+```
