@@ -572,6 +572,14 @@ corrects it to `new` with the reason recorded rather than blocking publication,
 and a corrected claim never counts as a repeat after a fix. A repeat of a fixed
 finding still requires ledger evidence of that fix and keeps its `unverified`
 outcome when unproven.
+
+A finding with a path and no line (`line: null`) is valid: receipt, adjudicate
+and publish it like any other; never invent a line. With intact history every
+finding gets an origin, proven or decided as the latest round whose fix could
+have introduced it: for a path without a line, the latest that touched it; for a
+link or a wrong citation, the latest that changed anything. Only missing,
+conflicting or unreadable history stays `unverified` and blocks publication.
+
 As a caller contract, its `passes` array contains envelopes with
 verified/corrected `payload.findings`. Then append the human table from
 `dev-flow-support/assets/render-dev-flow.sh round-table --record <record> --stage <stage>
