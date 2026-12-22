@@ -739,11 +739,12 @@ ${body}
     fxSpawn('python3', ['-c', \`import os, sys, time
 group, pids = int(sys.argv[1]), sys.argv[2]
 os.setpgid(0, 0)
-child = os.fork()
-if child == 0:
+ended, held = os.pipe()
+if os.fork() == 0:
     os.setpgid(0, group)
     os._exit(0)
-os.waitid(os.P_PID, child, os.WEXITED | os.WNOWAIT)
+os.close(held)
+os.read(ended, 1)  # End of file: the child held the only write end, so it has ended.
 with open(pids + "/holder.tmp", "w") as f: f.write(str(os.getpid()))
 os.rename(pids + "/holder.tmp", pids + "/holder")
 time.sleep(120)\`, String(process.pid), pids], { stdio: 'ignore' }).unref();
@@ -1172,12 +1173,14 @@ time.sleep(120)\`, String(process.pid), pids], { stdio: 'ignore' }).unref();
       const state = spawnSync('ps', ['-o', 'stat=', '-p', pid], { encoding: 'utf8' }).stdout.trim();
       return state !== '' && !state.startsWith('Z');
     });
+    // Only what a recovery creates; other tools may keep a cache in the same place.
+    const leftovers = (fixture) => readdirSync(fixture.scratch).filter((name) => name.startsWith('devflow-recovery-'));
     const assertAllEnded = (fixture, names, label) => {
       const left = running(fixture);
       for (const name of left) { try { process.kill(Number(readFileSync(join(fixture.pids, name), 'utf8')), 'SIGKILL'); } catch {} }
       assert.deepEqual(readdirSync(fixture.pids).sort(), [...names].sort(), `${label}: every process started`);
       assert.deepEqual(left, [], `${label}: no process is left running`);
-      assert.deepEqual(readdirSync(fixture.scratch), [], `${label}: nothing is left in the temporary directory`);
+      assert.deepEqual(leftovers(fixture), [], `${label}: nothing is left in the temporary directory`);
     };
     // A loaded host can reach a short limit before the whole tree has started, so lengthen it until it has.
     const recoverPastLimit = (launcher, mode, names) => {
@@ -1211,6 +1214,9 @@ time.sleep(120)\`, String(process.pid), pids], { stdio: 'ignore' }).unref();
     }
     // A recovery slower than one Git limit is not ended: the bound stays the shipped multiple of a shorter limit.
     {
+      // The worst case stated beside the constant is 1355 s.
+      const { RECOVERY_WORKER_TIMEOUT_MS: bound } = await import(prover);
+      assert.ok(bound >= 1_355_000, `the bound of ${bound}ms is below the stated worst case`);
       const gitLimit = 3000;
       const slowProver = variant('slow-prover.mjs', /^export const GIT_NETWORK_TIMEOUT_MS = 30_000$/m, `export const GIT_NETWORK_TIMEOUT_MS = ${gitLimit}`);
       const fixture = start('slow', { FIXTURE_NAP_MS: String(gitLimit + 500) });
@@ -1238,7 +1244,7 @@ time.sleep(120)\`, String(process.pid), pids], { stdio: 'ignore' }).unref();
       process.kill(Number(readFileSync(join(fixture.pids, 'holder'), 'utf8')), 'SIGKILL');
       assert.equal(res.status, 0, res.stderr);
       assert.equal(JSON.parse(res.stdout).recovered_findings.length, 2);
-      assert.deepEqual(readdirSync(fixture.scratch), []);
+      assert.deepEqual(leftovers(fixture), []);
     }
     // A signal to the launcher alone reaches the group, and the launcher ends by that signal.
     // The engine is running by then, so the worker's snapshot exists and has to go too.
