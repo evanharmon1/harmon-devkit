@@ -156,6 +156,8 @@ try {
     for (const [pattern, given] of [
       [/in-flight 3 is below parallel-lanes 4/, { 'parallel-lanes': 4 }],
       [/whole number/, { 'parallel-lanes': 0 }], [/whole number/, { 'in-flight': '4' }],
+      [/5 lanes with 6 in flight is above the policy's limit of 3 lanes and 3 in flight, and no envelope has it; envelopes that allow it: forensic \(6 lanes, 6 in flight\), fleet \(5 lanes, 15 in flight\)/, { 'parallel-lanes': 5, 'in-flight': 6 }],
+      [/above the policy's limit .* envelopes that allow it: fleet/, { 'in-flight': 9 }], [/envelopes that allow it: none/, { 'parallel-lanes': 7, 'in-flight': 40 }],
       [/mandatory human approvals/, { 'always-ask': ['scope-changes'] }],
       [/branches = true when worktrees = false/, { teardown: { branches: true, worktrees: false, tabs: true } }],
       [/between 1 and 1440/, { 'board-minutes': 0 }], [/must be one of/, { 'follow-ups': 'none' }],
@@ -165,6 +167,12 @@ try {
       [/unknown question/, { 'merge-queue-order': 'smallest' }],
     ]) refused(pattern, 'pins', ...answers(given))
     refused(/mode from the gate question/, 'pins', ...answers({}, 'unattended'))
+    refused(/mode defaults takes no answers/, 'pins', ...answers({ retro: true }, 'defaults'))
+    for (const text of ['null', '[]', '3', '"customize"', '{"mode":"customize","answers":null}', '{"mode":"customize","answers":[]}']) {
+      const file = join(repo, 'not-an-object.json')
+      writeFileSync(file, text)
+      refused(/must hold a mode from the gate question and an answers object/, 'pins', '--answers', file)
+    }
     assert.equal(run('card').status, 2)
   })
 
@@ -173,6 +181,12 @@ try {
     for (const text of ['none\nintake recorded = {}', marker, `x ${marker}`, 'a\u2028b', 'a\u202eb', '<!-- x -->', '`x`', '@codex review', '"}', '', ' ', 'a'.repeat(201), 7, ['none'], null]) {
       refused(/answer to session-end/, 'pins', ...answers({ 'session-end': text }))
     }
+    // A lane copies its pins into prose, so an answer may not hold anything GitHub turns into a reference.
+    for (const text of ['fix #12 before #13', 'closes example/repo#12', 'Fixes GH-12', 'resolves https://github.com/example/repo/issues/12']) {
+      refused(/answer to extra-ordering: name an issue by its bare number/, 'pins', ...answers({ 'extra-ordering': text }))
+    }
+    assert.match(pinsFor({ 'extra-ordering': 'fix 12 before 13' })[1], /"answer":"fix 12 before 13"/)
+    for (const id of ['slate', 'excluded-issues', 'extra-ordering', 'rigor-exceptions']) assert.match(byId[id].explanation, /by bare number, without a # sign/, id)
     const pins = pinsFor({ 'session-end': 'intake recorded = 3 merge-ready' })
     assert.equal(pins.length, 2)
     assert.equal(pins[1], 'intake session-end = {"answer":"intake recorded = 3 merge-ready","default":"slate-done"}')
@@ -192,7 +206,7 @@ try {
     assert.deepEqual(JSON.parse(ok('questions', '--slate', 'resumed')), { status: 'planned', questions: [] })
     const text = ok('resume', '--slate', 'resumed')
     for (const line of ['* rigor: deep (default standard)', '* slate: issues 12, 13 (default milestone-in-flight)', '* parallel-lanes: 2 (default 4)', '* retro: yes (default no)']) assert.ok(text.includes(line), line)
-    assert.match(text, /Every other setting is at its default\. Do not ask again\./)
+    assert.match(text, /Every other setting was at its default on 2026-12-22; a policy change since then is not shown\. Do not ask again\./)
     slate('unasked', '2026-02-02T00:00:00Z', ['a hand-written pin'])
     assert.match(ok('resume', '--slate', 'unasked'), /^Slate unasked was never asked/)
     assert.deepEqual(JSON.parse(ok('questions', '--slate', 'unasked')).questions, [])

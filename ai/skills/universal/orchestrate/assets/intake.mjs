@@ -21,7 +21,9 @@ const FIRST_GROUPS = ['scope', 'rigor']
 const MODES = { defaults: 'defaults accepted', 'last-slate': 'same as the last slate', customize: 'customized', unattended: 'unattended, every value from policy' }
 // Letters, digits, spaces and plain punctuation: no line break, control or format character,
 // quote, brace, backtick, mention or HTML can enter a pin or the pull request body through an answer.
-const TEXT = /^[\p{L}\p{N}][\p{L}\p{N} .,:;#/()+_'=&%-]{0,199}$/u
+// Nor can a reference GitHub links: "fix #12 before #13" would close issue 12 at the merge.
+const TEXT = /^[\p{L}\p{N}][\p{L}\p{N} .,:;/()+_'=&%-]{0,199}$/u
+const REFERENCE = /#|\/\/|(?<![\p{L}\p{N}])GH-\d/iu
 const MAX_COUNT = 100
 
 const comparable = (value) => canonicalJson(Array.isArray(value) ? [...value].sort() : value)
@@ -49,14 +51,33 @@ function policyAt(repoRoot, rigor) {
   return { document, policy }
 }
 
-// The name of the envelope a rigor level or run profile uses that has exactly these limits.
-function envelopeOf(document, lanes, flight) {
-  const { rigor_breadths: levels, runs } = document === null ? { rigor_breadths: {}, runs: {} } : reader(() => policyCatalog(document))
+// The envelopes the rigor levels and run profiles use, with their limits.
+function envelopesOf(document) {
+  if (document === null) return []
+  const { rigor_breadths: levels, runs } = reader(() => policyCatalog(document))
   const names = new Set([...Object.values(levels), ...Object.values(runs).map(({ breadth }) => breadth)])
-  return [...names].find((name) => {
+  return [...names].map((name) => {
     const { breadth } = reader(() => resolveStagePolicy(document, { breadth: name }))
-    return breadth.max_parallel_agents === lanes && breadth.max_in_flight === flight
+    return { name, lanes: breadth.max_parallel_agents, flight: breadth.max_in_flight }
   })
+}
+
+// How each changed limit is kept. The plan and the dispatch check hold a slate to its envelope,
+// so the orchestrator can keep a lower limit itself but never a higher one.
+function noteLimits(document, breadth, lanes, flight) {
+  const limits = [lanes, flight].filter(({ changed }) => changed)
+  if (!limits.length) return
+  const envelopes = envelopesOf(document)
+  const exact = envelopes.find((entry) => entry.lanes === lanes.value && entry.flight === flight.value)
+  if (!exact && (lanes.value > breadth.max_parallel_agents || flight.value > breadth.max_in_flight)) {
+    const larger = envelopes.filter((entry) => entry.lanes >= lanes.value && entry.flight >= flight.value)
+      .map((entry) => `${entry.name} (${entry.lanes} lanes, ${entry.flight} in flight)`)
+    throw new Refusal(`${lanes.value} lanes with ${flight.value} in flight is above the policy's limit of ${breadth.max_parallel_agents} lanes and ${breadth.max_in_flight} in flight, and no envelope has it; ` +
+      `envelopes that allow it: ${larger.join(', ') || 'none'}`)
+  }
+  for (const entry of limits) {
+    entry.note = exact ? `the policy's ${exact.name} envelope has both limits` : 'no policy envelope has these limits, so the orchestrator keeps this one itself'
+  }
 }
 
 // "a.b" reads a key, "list[flag].id" the ids of the entries whose flag is true.
@@ -99,6 +120,7 @@ function checkAnswer(question, value, policy) {
   }
   if (allowed.includes(value)) return
   if (!question.free_text) refuse(`must be one of: ${allowed.join(', ')}`)
+  if (typeof value === 'string' && REFERENCE.test(value)) refuse('name an issue by its bare number, without #, GH- or a link')
   if (typeof value !== 'string' || !TEXT.test(value)) refuse('must be one line of at most 200 letters, digits, spaces and plain punctuation')
 }
 
@@ -180,9 +202,11 @@ function readSession(repoRoot, args) {
   const at = args.at ?? new Date().toISOString().slice(0, 10)
   if (!/^\d{4}-\d{2}-\d{2}$/.test(at)) throw new UsageError('--at must be YYYY-MM-DD')
   if ((args.answers === undefined) !== Boolean(args.unattended)) throw new UsageError('give exactly one of --answers and --unattended')
-  const { mode, answers = {}, ...extra } = args.unattended ? { mode: 'unattended' } : readJson(resolve(args.answers), '--answers')
+  // Anything but an object has no mode, so it is refused below.
+  const { mode, answers = {}, ...extra } = args.unattended ? { mode: 'unattended' } : readJson(resolve(args.answers), '--answers') ?? {}
   if ((!args.unattended && !gate.options.some(({ value }) => value === mode)) || Object.keys(extra).length ||
       !answers || typeof answers !== 'object' || Array.isArray(answers)) throw new Refusal('--answers must hold a mode from the gate question and an answers object')
+  if (mode === 'defaults' && Object.keys(answers).length) throw new Refusal('mode defaults takes no answers; use customize to change some and keep the other defaults')
   const unknown = Object.keys(answers).filter((id) => !questions.some((question) => question.id === id))
   if (unknown.length) throw new Refusal(`unknown question: ${unknown.map((id) => JSON.stringify(id)).join(', ')}`)
   let from
@@ -208,11 +232,7 @@ function readSession(repoRoot, args) {
   const [lanes, flight] = [row('parallel-lanes'), row('in-flight')]
   if (flight.value < lanes.value) throw new Refusal(`in-flight ${flight.value} is below parallel-lanes ${lanes.value}; answer in-flight with at least ${lanes.value}`)
   if (row('gating-bots').value.some((id) => !row('review-bots').value.includes(id))) throw new Refusal('gating-bots names a bot that review-bots leaves out')
-  const limits = [lanes, flight].filter(({ changed }) => changed)
-  const envelope = limits.length ? envelopeOf(document, lanes.value, flight.value) : undefined
-  for (const entry of limits) {
-    entry.note = envelope ? `the policy's ${envelope} envelope has both limits` : 'no policy envelope has these limits, so the orchestrator keeps this one itself'
-  }
+  noteLimits(document, policy.breadth, lanes, flight)
   return { marker: { at, mode, ...(from ? { from } : {}) }, rows }
 }
 
@@ -233,7 +253,7 @@ function resume(repoRoot, slate) {
   if (!marker) return `Slate ${slate} was never asked: its plan records no intake. Follow the plan's own policy and pins.`
   const rows = [...answers].map(([id, pin]) => ({ value: pin.answer, fallback: pin.default, changed: true,
     question: questions.find((question) => question.id === id) ?? { id, group: 'no longer asked' } }))
-  return card({ marker, rows }, ['', 'Every other setting is at its default. Do not ask again.'])
+  return card({ marker, rows }, ['', `Every other setting was at its default on ${marker.at}; a policy change since then is not shown. Do not ask again.`])
 }
 
 function main([command, ...rest]) {

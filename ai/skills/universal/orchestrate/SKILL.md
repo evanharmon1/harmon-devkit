@@ -201,7 +201,7 @@ the policy and asks nothing itself. Run it from the conductor checkout and pass
    first, alone: use the defaults, same as the last slate, or customize. Show the
    last slate's id and date. When `last_slate.unavailable` is set, do not offer
    that answer and say why. What the operator already typed with the command is an
-   answer: record it and do not ask for it again.
+   answer: record it with mode `customize` and do not ask for it again.
 2. **Customize.** Ask the scope questions, then the rigor questions. Then run
    `intake.mjs questions --rigor <level>` for the rest, whose defaults follow that
    rigor. Show the [overlap preview](#planning) (step 4) for the chosen selection
