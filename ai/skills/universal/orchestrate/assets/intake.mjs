@@ -26,6 +26,7 @@ const MODES = { defaults: 'defaults accepted', 'last-slate': 'same as the last s
 const TEXT = /^[\p{L}\p{N}][\p{L}\p{N} .,:;/()+_'=&%-]{0,199}$/u
 const REFERENCE = /#|\/\/|(?<![\p{L}\p{N}])GH-\d/iu
 const MAX_COUNT = 100
+const KEPT = 'below the policy\'s limit, so the orchestrator keeps this one itself'
 
 const comparable = (value) => canonicalJson(Array.isArray(value) ? [...value].sort() : value)
 const same = (a, b) => comparable(a) === comparable(b)
@@ -73,7 +74,7 @@ function envelopesOf(document) {
 function noteLimits(document, breadth, lanes, flight) {
   const limits = [lanes, flight].filter(({ changed }) => changed)
   if (lanes.value <= breadth.max_parallel_agents && flight.value <= breadth.max_in_flight) {
-    for (const entry of limits) entry.note = 'below the policy\'s limit, so the orchestrator keeps this one itself'
+    for (const entry of limits) entry.note = KEPT
     return
   }
   const envelopes = envelopesOf(document)
@@ -275,6 +276,7 @@ function resume(repoRoot, slate) {
   const { marker, answers } = readPins(plan.pins)
   if (!marker) return `Slate ${slate} was never asked: its plan records no intake. Follow the plan's own policy and pins.`
   const rows = [...answers].map(([id, pin]) => ({ value: pin.answer, fallback: pin.default, changed: true,
+    note: ['parallel-lanes', 'in-flight'].includes(id) && pin.answer < pin.default ? KEPT : undefined,
     question: questions.find((question) => question.id === id) ?? { id, group: 'no longer asked' } }))
   return card({ marker, rows }, ['', `Every other setting was at its default on ${marker.at}; a policy change since then is not shown. Do not ask again.`])
 }

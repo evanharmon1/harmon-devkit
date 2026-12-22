@@ -2713,8 +2713,10 @@ export function lanePolicyProjection(plan, lane, policyFile) {
   }
   // The rendered policy-disclosure section reads disclosures[], so the lane's operator pins go
   // there. A gate-budget pin does not: the resolution states the current budget in it already,
-  // and a pin kept from an earlier resolution would contradict that.
-  const pins = profile.operator_pins.filter((pin) => !GATE_PIN.test(pin))
+  // and a pin kept from an earlier resolution would contradict that. A fresh run may start from
+  // an earlier run's projection, which carries the pins already.
+  const carried = (policy.disclosures ?? []).filter(({ kind }) => kind === 'operator pin').map(({ detail }) => detail)
+  const pins = profile.operator_pins.filter((pin) => !GATE_PIN.test(pin) && !carried.includes(pin))
   const projection = kickoffPolicyProjection(policy, profile)
   return pins.length === 0 ? projection
     : { ...projection, disclosures: [...(policy.disclosures ?? []), ...pins.map((detail) => ({ kind: 'operator pin', detail }))] }

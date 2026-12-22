@@ -63,6 +63,7 @@
       "explanation": "At this point no new lane starts. Work already in flight is still finished or handed over.",
       "options": [{ "value": "slate-done", "label": "When the slate is done" }],
       "free_text": "a wall-clock limit, a number of merge-ready pull requests, or a named subscription's usage limit",
+      "per_slate": true,
       "default": { "value": "slate-done", "no_policy_value": "The session defaults table leaves the end condition to each slate." }
     },
     {
@@ -245,6 +246,7 @@
         { "value": "away", "label": "Away" },
         { "value": "present", "label": "Here, ask as questions come up" }
       ],
+      "per_slate": true,
       "default": { "value": "away", "no_policy_value": "Only you know it, and it changes from session to session." }
     },
     {

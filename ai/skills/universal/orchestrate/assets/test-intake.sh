@@ -255,7 +255,9 @@ try {
     slate('resumed', '2026-02-01T00:00:00Z', ['a hand-written pin', ...recorded])
     assert.deepEqual(JSON.parse(ok('questions', '--slate', 'resumed')), { status: 'planned', questions: [] })
     const text = ok('resume', '--slate', 'resumed')
-    for (const line of ['* rigor: deep (default standard)', '* slate: issues 12, 13 (default milestone-in-flight)', '* parallel-lanes: 2 (default 4)', '* retro: yes (default no)']) assert.ok(text.includes(line), line)
+    for (const line of ['* rigor: deep (default standard)', '* slate: issues 12, 13 (default milestone-in-flight)', '* parallel-lanes: 2 (default 4); below the policy\'s limit, so the orchestrator keeps this one itself', '* retro: yes (default no)']) assert.ok(text.includes(`${line}\n`), line)
+    slate('raised', '2026-02-01T00:00:00Z', pinsFor({ 'parallel-lanes': 5, 'in-flight': 15, 'board-minutes': 15 }))
+    assert.doesNotMatch(ok('resume', '--slate', 'raised'), /below the policy's limit/)
     assert.match(text, /Every other setting was at its default on 2026-12-22; a policy change since then is not shown\. Do not ask again\./)
     slate('unasked', '2026-02-02T00:00:00Z', ['a hand-written pin'])
     assert.match(ok('resume', '--slate', 'unasked'), /^Slate unasked was never asked/)
@@ -273,21 +275,24 @@ try {
     rmSync(join(repo, '.git/dev-flow-v2/slates/damaged'), { recursive: true })
   })
 
-  check('the last slate is the newest of this repository and lends settings, never issues', () => {
-    slate('older', '2026-03-01T00:00:00Z', pinsFor({ 'operator-presence': 'present' }))
-    slate('last', '2026-03-02T00:00:00Z', pinsFor({ slate: 'issue 9', 'excluded-issues': 'issue 8', 'rigor-exceptions': 'issue 9 deep', 'session-end': '3 merge-ready', retro: true }), null) // names no repository, as an ordinary plan does
+  check('the last slate is the newest of this repository and lends settings, never what belongs to one slate', () => {
+    slate('older', '2026-03-01T00:00:00Z', pinsFor({ 'refill-slots': true }))
+    slate('last', '2026-03-02T00:00:00Z', pinsFor({ slate: 'issue 9', 'excluded-issues': 'issue 8', 'extra-ordering': '8 before 9', 'rigor-exceptions': 'issue 9 deep',
+      'session-end': 'at 18:00 on 18 December', 'operator-presence': 'present', 'board-minutes': 15, retro: true }), null) // names no repository, as an ordinary plan does
     slate('solo-run-1', '2026-03-03T00:00:00Z', pinsFor({ retro: true }))
     slate('elsewhere', '2026-03-04T00:00:00Z', pinsFor({ retro: true }), 'example/other')
     const { gate, last_slate: last } = JSON.parse(ok('questions', '--slate', 'next'))
     assert.deepEqual(gate.options.map(({ value }) => value), ['defaults', 'last-slate', 'customize'])
-    assert.deepEqual(last, { id: 'last', at: '2026-03-02T00:00:00Z', answers: { 'session-end': '3 merge-ready', retro: true } })
+    assert.deepEqual(last, { id: 'last', at: '2026-03-02T00:00:00Z', answers: { retro: true, 'board-minutes': 15 } })
     const reused = ok('card', ...answers({ slate: 'issue 10' }, 'last-slate'))
+    assert.match(reused, /^ {2}session-end: slate-done$/m)
+    assert.match(reused, /^ {2}operator-presence: away$/m)
     assert.match(reused, /^Session card: same as the last slate \(last\)/)
     assert.match(reused, /^\* slate: issue 10 /m)
     assert.match(reused, /^\* retro: yes /m)
     assert.match(reused, /^ {2}excluded-issues: none$/m)
     // Other settings beside the last slate's are named in the title, one put back to its default included.
-    const mixed = { slate: 'issue 10', rigor: 'forensic', retro: 'default', 'session-end': '3 merge-ready' }
+    const mixed = { slate: 'issue 10', rigor: 'forensic', retro: 'default', 'board-minutes': 15, 'session-end': '3 merge-ready' }
     const title = 'Session card: based on the last slate (last), with changes to rigor, retro, 2026-12-22'
     assert.ok(ok('card', ...answers(mixed, 'last-slate')).startsWith(`${title}\n`))
     const mixedPins = pinsFor(mixed, 'last-slate')
@@ -323,6 +328,9 @@ try {
       '`plan.policy.operator_pins`', 'With no operator present ask nothing', 'and ask nothing, also when it reports', 'The recorded answers govern the later steps']) {
       assert.ok(words.includes(part), part)
     }
+    const anew = words.split('so with that answer ask ')[1].split('. ')[0]
+    assert.deepEqual([...anew.matchAll(/`([^`]+)`/g)].map((match) => match[1]).sort(),
+      catalogue.questions.filter(({ per_slate }) => per_slate).map(({ id }) => id).sort(), 'the text names every question of one slate')
     const named = [...section.matchAll(/^\| (`[^|]+`) \|/gm)].flatMap((row) => [...row[1].matchAll(/`([^`]+)`/g)].map((match) => match[1]))
     assert.deepEqual(named.sort(), Object.keys(byId).sort(), 'the table names every question once')
   })

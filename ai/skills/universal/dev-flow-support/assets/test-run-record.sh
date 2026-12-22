@@ -4764,6 +4764,16 @@ if grep -qE 'Closes #12|<!-- end' "$tmp/pinned-disclosure.md"; then fail "a pin 
     fail "the gate budget is not disclosed exactly once: $(cat "$tmp/pinned-disclosure.md")"
 grep -qF 'gate full_gate_runs overridden to 1' "$tmp/pinned-disclosure.md" || fail "the disclosed gate budget is not the current one"
 pass "a lane's operator pins render in its policy disclosure, with only the current gate budget"
+node --input-type=module - "$writer" "$state/slates/pinned-lane/plan.json" "$state/runs/run-pinned-lane/policy.json" <<'NODE'
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+const [writer, planFile, recorded] = process.argv.slice(2)
+process.argv[1] = planFile
+const { lanePolicyProjection } = await import(writer)
+const plan = JSON.parse(readFileSync(planFile)).revisions.at(-1).plan
+assert.deepEqual(lanePolicyProjection(plan, plan.lanes[0], recorded).disclosures, JSON.parse(readFileSync(recorded)).disclosures)
+NODE
+pass "a fresh run that starts from a recorded projection lists each operator pin once"
 
 # A fresh retained run must be usable by confidence-stage consumers immediately.
 acquire retained-lane alice --issues 334

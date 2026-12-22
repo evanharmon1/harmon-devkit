@@ -202,19 +202,21 @@ the policy and asks nothing itself. Run it from the conductor checkout and pass
    last slate's id and date. When `last_slate.unavailable` is set, do not offer
    that answer and say why. What the operator already typed with the command is an
    answer in the mode they then choose, not asked again; only "use the defaults"
-   with typed answers is recorded with mode `customize`.
+   with typed answers is recorded with mode `customize`. The defaults answer asks
+   nothing more, whether or not something was typed.
 2. **Customize.** Ask the scope questions, then the rigor questions. Then run
    `intake.mjs questions --rigor <level>` for the rest, whose defaults follow that
    rigor. Show the [overlap preview](#planning) (step 4) for the chosen selection
-   before the lane count. The last slate's settings are reused, never its issues,
-   so with that answer ask `slate`, `excluded-issues`, `extra-ordering` and
-   `rigor-exceptions`.
+   before the lane count. The last slate's settings are reused, never what belongs
+   to one slate, so with that answer ask `slate`, `excluded-issues`,
+   `extra-ordering`, `session-end`, `rigor-exceptions` and `operator-presence`.
 3. **How to ask.** Use the harness's question tool where it has one, a few
    questions per screen (Claude Code: `AskUserQuestion`, at most 4 questions of 2
    to 4 options), and a numbered list in chat otherwise. Show each question's
    explanation and recommended default. When the options do not fit, offer the
    default and the likeliest others and name the rest in the question text. For a
-   number, offer the default and one or two values near it.
+   number, offer the default and one or two values near it. Ask a question with one
+   listed option with that option and a second one for the operator's own words.
 4. **Record.** Write `{"mode", "answers"}` to a file as the script's header
    describes. Print `intake.mjs card --answers <file>` unchanged, in a code block,
    before any lane is provisioned. Put the strings from
@@ -372,7 +374,8 @@ Build and publish the plan in this order:
    if N is larger, and announce both values. Limits above the profile's need an
    envelope that has both; with none, the [session intake](#session-intake)
    refuses them and names the envelopes that allow more. A lower limit is a pin
-   the orchestrator keeps itself. Open tabs follow the in-flight
+   the orchestrator keeps itself; the plan's `parallel_cap` stays the policy's
+   value. Open tabs follow the in-flight
    set, including idle handed-off lanes, rather than the working set; a parked
    or blocked lane's pane may close under § Orchestrator autonomy contract.
 
