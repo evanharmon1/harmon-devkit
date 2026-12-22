@@ -201,6 +201,11 @@ disappearing from total counts.
 - **WHEN** a finding names a path that is or contains a symbolic link, a path that is not in the reviewed tree, or a line the path does not have
 - **THEN** computation uses the latest round whose fix changed anything, and the citation alone never proves `original`
 
+#### Scenario: A finding claims to repeat a fixed finding
+
+- **WHEN** a finding claims `repeat-of` a finding whose disposition changed code, or claims `supersedes`
+- **THEN** the claim is verified only if the origin of its line, mapped back through the later rounds, is proven to be that fix, and is otherwise corrected to `new` with the reason recorded
+
 #### Scenario: Unreadable or incomplete history prevents mechanical attribution
 
 - **WHEN** history is missing, grafted or in conflict with the change ledger, or Git fails or answers incompletely

@@ -401,9 +401,14 @@ where it can be tested:
   on their own. So a mistaken assertion cannot force or hide a
   provenance-based divergence, and a self-feeding trajectory still shows in
   the counts.
-- A finding's identity is stable across the fix that addresses it: a
-  round-2 recurrence of a round-1 finding is detected as a repeat whether or
-  not the fix rewrote the implicated lines.
+- A finding's identity is stable across the fix that addresses it, also when
+  the fix rewrote the implicated lines and later rounds moved them. A
+  `repeat-of` a fixed finding, and every `supersedes`, is `verified` only when
+  the history proves that the cited line, mapped back through the later
+  rounds, was written by that fix. Otherwise it is `corrected` to `new` with
+  the reason recorded, so it can be published and never counts as a repeat
+  after a fix. A decided origin is no such proof. Without a change ledger the
+  claim stays `unverified`.
 - One fix commit per round, so "round N's fix" is one commit.
 - **Required test cases**, carried from these reviews: a finding on a line
   deleted by the fix; a finding on an unchanged helper exposed by a fix; a
