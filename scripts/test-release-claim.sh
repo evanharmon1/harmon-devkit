@@ -637,7 +637,7 @@ why=', registry mismatch, maintainer approved a label-less claim'
 reset_record() {
     assignee=yes direct=n/a chain=n/a direct_model=n/a chain_model=n/a
     direct_displaced=none chain_displaced=none
-    live_labels='[]' association=COLLABORATOR assigned=true earlier=''
+    live_labels='[]' association=COLLABORATOR assigned=true earlier='' state=closed
 }
 labelled_record() {
     reset_record
@@ -661,13 +661,14 @@ Claim record (for \`/wrap\` — undo only what this claim added):
 - \`claim:\` label displaced by this claim chain: $chain_displaced
 EOF
 }
-# Release a closed issue for real against the stub: the writes land in $rc_log
+# Release the issue for real against the stub: the writes land in $rc_log
 # and $issue_file, the release comment in $rc_comment. A body in $earlier is
 # posted as the record before the current one.
 run_explained() {
-    local rc=0
-    jq -n --argjson labels "$live_labels" \
-        '{state: "closed", assignees: [{login: "workerbot"}], labels: $labels}' >"$issue_file"
+    local rc=0 args=(--repo test-owner/test-repo --issue 1 --reason "issue closed (completed)")
+    [ "$state" = open ] || args+=(--require-closed)
+    jq -n --arg state "$state" --argjson labels "$live_labels" \
+        '{state: $state, assignees: [{login: "workerbot"}], labels: $labels}' >"$issue_file"
     jq -n --arg earlier "$earlier" --arg body "$(explained_body)" --arg association "$association" '
         [[$earlier, $body] | map(select(. != "")) | to_entries[]
          | "2026-01-0\(.key + 2)T00:00:00Z" as $at
@@ -683,8 +684,7 @@ run_explained() {
         RC_ISSUE_FILE="$issue_file" RC_COMMENTS_FILE="$comments_file" \
         RC_TIMELINE_FILE="$timeline_file" RC_LOG="$rc_log" \
         RC_MUTATE_ISSUE=1 RC_COMMENT_OUT="$rc_comment" \
-        "$script" --repo test-owner/test-repo --issue 1 \
-        --reason "issue closed (completed)" --require-closed >"$tmp/out" 2>"$tmp/err" || rc=$?
+        "$script" "${args[@]}" >"$tmp/out" 2>"$tmp/err" || rc=$?
     printf '%s\n' "$rc"
 }
 expect_label_less_release() {
@@ -702,8 +702,9 @@ expect_refusal() {
     [ ! -s "$rc_log" ] || fail "$1 must write nothing: $(cat "$rc_log")"
 }
 
-# The second explanation repeats a field phrase, which is still only prose.
-for explanation in "$why" ', nothing added by this claim: no registry entry'; do
+# The second explanation repeats a field phrase, which is still only prose. The
+# third has a blank in front of its comma.
+for explanation in "$why" ', nothing added by this claim: no registry entry' " $why"; do
     for field in assignee direct chain direct_model chain_model direct_displaced chain_displaced; do
         reset_record
         printf -v "$field" '%s' "${!field}$explanation"
@@ -729,10 +730,29 @@ labelled_release() {
         fail "a labelled claim ('$direct') must clear its own markers only: $(cat "$issue_file")"
     cat "$rc_log" "$rc_comment"
 }
-labelled_release '' >"$tmp/labelled.bare"
-labelled_release ', added on request' >"$tmp/labelled.explained"
-diff "$tmp/labelled.bare" "$tmp/labelled.explained" >/dev/null ||
-    fail "an explanation must not change what a labelled claim releases"
+# On an open issue the release also restores the label the claim displaced.
+displaced_release() {
+    reset_record
+    direct=claim:gpt chain=claim:gpt
+    local taken_over
+    taken_over="$(explained_body)"
+    reset_record
+    earlier="$taken_over" state=open live_labels='[{"name":"claim:claude"},{"name":"bug"}]'
+    assignee=no direct=claim:claude chain=claim:claude
+    direct_displaced="claim:gpt$1" chain_displaced="claim:gpt$1"
+    [ "$(run_explained)" = 0 ] || fail "a takeover of '$direct_displaced' must release: $(cat "$tmp/err")"
+    jq -e '.assignees == [] and [.labels[].name] == ["bug", "claim:gpt"]' "$issue_file" >/dev/null ||
+        fail "a takeover of '$direct_displaced' must restore the displaced label: $(cat "$issue_file")"
+    cat "$rc_log" "$rc_comment"
+}
+for release in labelled_release displaced_release; do
+    "$release" '' >"$tmp/release.bare"
+    for explanation in ', added on request' ' , added on request'; do
+        "$release" "$explanation" >"$tmp/release.explained"
+        diff "$tmp/release.bare" "$tmp/release.explained" >/dev/null ||
+            fail "an explanation must not change what $release does ('$explanation')"
+    done
+done
 
 echo "==> 16. untrusted and malformed explained records are still refused with zero writes"
 reset_record
@@ -751,6 +771,9 @@ chain claim:gpt extra
 direct_model claim:gpt:gpt-5 extra
 direct_model claim:gpt:gp"t-5
 chain_model claim:gpt:gp`t-5
+assignee no by this claim: yes
+direct n/a by this claim: claim:gpt
+direct n/a claim chain: claim:gpt
 EOF
 # An explanation with no value in front of it is not a value.
 for field in assignee direct chain direct_model chain_model; do

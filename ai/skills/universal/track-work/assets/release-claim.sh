@@ -677,14 +677,20 @@ line_value() {
 }
 
 # A writer may explain a recorded value after a comma ("n/a, repo has no such
-# label"). Drop only that explanation, before any other read of the value: a
-# value without a comma passes through untouched, and an explanation with no
-# value in front of it is unreadable.
+# label"). Drop only that explanation, with the blanks in front of its comma,
+# before any other read of the value: a value without a comma passes through
+# untouched. An explanation with no value in front of it is unreadable. So is a
+# value that still holds a field phrase: line_value would skip to the text after
+# the phrase, while the main parser reads the text before it.
 without_explanation() {
+    local value
     case "$1" in
     *,*)
-        [ -n "$(line_value "${1%%,*}")" ] || return 1
-        printf '%s' "${1%%,*}"
+        value="${1%%,*}"
+        value="${value%"${value##*[![:space:]]}"}"
+        case "$value" in *'by this claim:'* | *'claim chain:'*) return 1 ;; esac
+        [ -n "$(line_value "$value")" ] || return 1
+        printf '%s' "$value"
         ;;
     *) printf '%s' "$1" ;;
     esac
