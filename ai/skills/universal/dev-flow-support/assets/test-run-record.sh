@@ -5883,7 +5883,9 @@ JS
         settle_cases
         pass 'a reused process id is stale by its start ticks or its boot, whatever ps prints'
         # 36 characters of the right kind, but not a boot id's layout.
-        both damaged-matches keep "$(monitor_stamp "$$" "$stamped" "$ticks.000000000000-0000-0000-0000-00000000")" "$$" "$stamped" ''
+        damaged="$ticks.000000000000-0000-0000-0000-00000000"
+        both damaged-matches keep "$(monitor_stamp "$$" "$stamped" "$damaged")" "$$" "$stamped" ''
+        both damaged-differs break "$(monitor_stamp "$$" "$stamped" "$damaged")" "$$" "$shifted" ''
         settle_cases
         pass 'a damaged identity leaves the printed start time to decide'
         both hidden-differs break "$(monitor_stamp "$$" "$stamped" "$identity")" "$$" "$shifted" 1
