@@ -111,23 +111,48 @@ release_lock() {
     fi
 }
 
+boot_identity_pattern='t[0-9]+\.[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}'
+
+# Print a process's t<start ticks>.<boot id>, or nothing where Linux's /proc
+# cannot say. The command name in stat may itself hold spaces and parentheses.
+boot_identity() {
+    local stat boot identity
+    local -a fields
+    stat="$(cat "/proc/$1/stat" 2>/dev/null)" || return 0
+    boot="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)" || return 0
+    read -ra fields <<<"${stat##*)}"
+    identity="t${fields[19]:-}.$boot"
+    if [[ "$identity" =~ ^$boot_identity_pattern$ ]]; then printf '%s\n' "$identity"; fi
+}
+
 lock_owner_stamp() {
+    local owner_identity
     owner_start="$(LC_ALL=C TZ=UTC ps -o lstart= -p $$ 2>/dev/null |
         sed 's/^ *//;s/ *$//')"
     [ -n "$owner_start" ] || die "could not identify the monitor lock owner"
+    owner_identity="$(boot_identity "$$")"
     printf '%s|%s|%s|%s|%s\n' "$$" "$lock_host" "$lock_uid" \
-        "n$$.$RANDOM$RANDOM$RANDOM" "$owner_start"
+        "n$$.$RANDOM$RANDOM$RANDOM${owner_identity:+.$owner_identity}" "$owner_start"
 }
 
 lock_owner_alive() {
+    local recorded_identity current_identity
     owner_record="$1"
-    IFS='|' read -r owner_pid owner_host owner_uid _owner_nonce owner_start <<EOF
+    IFS='|' read -r owner_pid owner_host owner_uid owner_nonce owner_start <<EOF
 $owner_record
 EOF
     [ "$owner_host" = "$lock_host" ] || return 0
     [ "$owner_uid" = "$lock_uid" ] || return 0
     case "$owner_pid" in "" | *[!0-9]*) return 0 ;; esac
     [ -n "$owner_start" ] || return 0
+    if [[ "$owner_nonce" =~ \.($boot_identity_pattern)$ ]]; then
+        recorded_identity="${BASH_REMATCH[1]}"
+        current_identity="$(boot_identity "$owner_pid")"
+        if [ -n "$current_identity" ]; then
+            [ "$current_identity" = "$recorded_identity" ]
+            return
+        fi
+    fi
     if current_start="$(LC_ALL=C TZ=UTC ps -o lstart= -p "$owner_pid" 2>/dev/null |
         sed 's/^ *//;s/ *$//')" && [ -n "$current_start" ]; then
         [ "$current_start" = "$owner_start" ]
@@ -163,9 +188,21 @@ try_break_stale_lock() {
 }
 
 # run-record.mjs acquirePointerLock mirrors this protocol (the claim-file link,
-# the pid|host|uid|nonce|lstart stamp, liveness and the .break guard) to hold
-# an active pointer's lock across a stage advance (harmon-devkit#2437). Change
-# both together; test-run-record.sh pins each against the other.
+# the stamp, liveness and the .break guard) to hold an active pointer's lock
+# across a stage advance (harmon-devkit#2437). Change both together;
+# test-run-record.sh pins each against the other.
+#
+# The stamp is pid|host|uid|nonce|lstart. Where the system has a start time
+# that does not follow the wall clock, the nonce ends in .t<start ticks>.<boot
+# id>; readers from before harmon-devkit#2563 ignore the nonce. The owner is:
+#   - alive when the host or uid is foreign, or the stamp is malformed;
+#   - dead when no process has that pid;
+#   - decided by ticks and boot id alone when both the stamp and the running
+#     process have them, because a clock step moves lstart for good. Ticks
+#     compare only within one time namespace, which is assumed;
+#   - otherwise decided by an exact lstart comparison. An older stamp on a
+#     stepped clock can therefore still read as dead. Calling it alive instead
+#     would hold a lock for ever once its pid is reused.
 acquire_lock() {
     local lock_wait_limit="${2:-600}"
     candidate_lock_file="${1}.lock"
