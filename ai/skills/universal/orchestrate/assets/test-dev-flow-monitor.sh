@@ -309,6 +309,57 @@ output="$(try_comment_reservation "$FIXTURE_REPO" "run-rearm" "test-branch" "123
 grep -q 'not trusted' <<<"$output" || fail "re-arm trusted a removed actor"
 pass "unlocked re-arm refuses duplicate events and rechecks the governing allowlist"
 
+# The lock holder may move a reserved comment to a new digest by naming the
+# one it replaces, and nothing else about the reservation (harmon-devkit#2531).
+setup_fixture '{"trusted_orchestrator_actor_ids": [12345]}'
+activate_run "$FIXTURE_REPO" "run-replace" "test-branch" "$FIXTURE_REV" >/dev/null
+try_comment_reservation "$FIXTURE_REPO" "run-replace" "test-branch" "12345" "evt-replace" >/dev/null
+state="$("$MONITOR" state-path --run-id run-replace --repo-root "$FIXTURE_REPO")"
+replace_reservation() {
+    local old="$1" new="$2" finder="$3"
+    shift 3
+    "$MONITOR" reserve --state "$state" --event evt-replace --action comment \
+        --expected-head "$(git -C "$FIXTURE_REPO" rev-parse HEAD)" --writer feature-owner \
+        --active-state "$("$MONITOR" active-path --branch test-branch --repo-root "$FIXTURE_REPO")" \
+        --run-id run-replace --branch test-branch --generation 1 \
+        --trusted-actor-id 12345 --repo-root "$FIXTURE_REPO" \
+        --evidence-role reviewer --evidence-finder "$finder" \
+        --marker marker-evt-replace --payload-digest "$new" --replaces-digest "$old" "$@" 2>&1
+}
+locked_replace() {
+    (
+        exec 9<>"$(dirname "$state")/post-evidence.lock"
+        python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)'
+        replace_reservation "$@" --comment-lock-fd 9
+    )
+}
+old_digest="$(sha256_of test-body-evt-replace)"
+new_digest="$(sha256_of replacement-body)"
+other_digest="$(sha256_of other-body)"
+cp "$state" "$tmp/replace-before.json"
+refuse_replace() {
+    local label="$1" needle="$2"
+    shift 2
+    if output="$("$@")"; then fail "replacement accepted $label"; fi
+    grep -Fq "$needle" <<<"$output" || fail "replacement with $label refused for another reason: $output"
+    cmp -s "$state" "$tmp/replace-before.json" || fail "replacement with $label changed the state"
+}
+refuse_replace "no publication lock" 'duplicate event' replace_reservation "$old_digest" "$new_digest" codex
+refuse_replace "a stale old digest" 'conflicts with reservation bindings' locked_replace "$other_digest" "$new_digest" codex
+refuse_replace "another finder" 'conflicts with reservation bindings' locked_replace "$old_digest" "$new_digest" other-finder
+locked_replace "$old_digest" "$new_digest" codex >/dev/null || fail "lock holder could not replace the reserved digest"
+jq -e --arg digest "$new_digest" --slurpfile before "$tmp/replace-before.json" '
+    . == ($before[0] | .actions[0].comment_auth.payload_digest = $digest)
+' "$state" >/dev/null || fail "replacement changed more than the payload digest"
+cp "$state" "$tmp/replace-before.json"
+locked_replace "$old_digest" "$new_digest" codex >/dev/null || fail "repeated replacement was refused"
+cmp -s "$state" "$tmp/replace-before.json" || fail "repeated replacement changed the state"
+jq '.actions[0].state = "adopted" | .actions[0].postcondition = {comment_id: "7"}' "$state" >"$tmp/replace-adopted.json"
+cp "$tmp/replace-adopted.json" "$state"
+cp "$state" "$tmp/replace-before.json"
+refuse_replace "an adopted comment" 'is not awaiting adoption' locked_replace "$new_digest" "$other_digest" codex
+pass "only the publication lock holder replaces a reserved comment digest, once, and never an adopted one"
+
 # ── Active-pointer retirement ----------------------------------------------
 echo ""
 echo "--- Active-pointer retirement is run-bound and reservation-aware ---"
