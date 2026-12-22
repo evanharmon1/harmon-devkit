@@ -36,6 +36,7 @@ function listed(items) {
 
 const wildcard = (pattern) => /[*?]/.test(pattern)
 const hasExtension = (path) => /[^/]\.[A-Za-z]\w*$/.test(path)
+const BLOCKED = 'waits: labelled blocked'
 const WORKING = /^(claim|agent):./i
 const HOLDING = /^((claim|agent):.+|stage:integration|parked|merge-ready)$/i
 const testFile = (path) => /(^|\/)(tests?|__tests__)\/|(^|\/)test[-_][^/]*$|[-_.](test|spec)\.[^/]+$|\.bats$/.test(path)
@@ -75,7 +76,8 @@ function readName(written, quoted, tree, planned) {
   const path = name.replace(/\/+$/, '')
   if (written.length > MAX_NAME || name.split(/[*?]/).length > MAX_WILDCARDS + 1) return null
   if (name.includes('://')) return /\/(blob|tree)\//.test(name) ? null : []
-  if (!/[\p{L}\p{N}]/u.test(name)) return []
+  // Punctuation is plain text; a glob such as "**/*" is not.
+  if (!/[\p{L}\p{N}]|[*?].*\/|\/.*[*?]/u.test(name)) return []
   const names = tracked(path, path !== name, quoted || name.includes('/'), tree)
   if (names.length) return names.length > MAX_MATCHES ? null : names
   if (!/[/\\]|^\S*\.[^\s\d.]\S*$/.test(name) || /^(e\.g|i\.e|\/[\w-]+)$/.test(name)) return []
@@ -189,7 +191,7 @@ async function readIssues(options) {
       return blocker.state === 'open' ? [`waits on ${name(match[1], match[2])} (open blocker)`] : []
     })
     return [...new Set(open), ...(written.some((references) => !references.length) ? ['a Blocked by: line could not be read'] : []),
-      ...(issue.labels.some((label) => label.toLowerCase() === 'blocked') ? ['waits: labelled blocked'] : [])]
+      ...(issue.labels.some((label) => label.toLowerCase() === 'blocked') ? [BLOCKED] : [])]
   }
   const trees = new Map()
   const issues = slate.candidates.map((issue) => {
@@ -224,7 +226,7 @@ function render({ issues, skipped }) {
   // An issue whose labels say it is under way holds its files wherever it is listed; then the
   // listed order decides. Only a green cell against every holder lets an issue start.
   const holding = issues.filter((issue) => issue.holds.length)
-  const working = holding.filter((issue) => issue.holds.some((label) => WORKING.test(label)))
+  const working = holding.filter((issue) => issue.holds.some((label) => WORKING.test(label)) && !issue.waits.includes(BLOCKED))
   const started = []
   for (const issue of issues) {
     if (issue.holds.length || !read(issue) || issue.waits.length || holding.some((other) => cell(issue, other) !== '🟩')) continue
@@ -250,7 +252,8 @@ function render({ issues, skipped }) {
   }
   if (planned.length) lines.push('')
   if (skipped) lines.push(`Not shown: ${skipped} closed, \`human\` or \`umbrella\`.`, '')
-  lines.push('Only the paths an issue names are compared; phrases such as "and its tests" are not. '
+  lines.push('Only the listed issues are compared, so work in progress that is not in the list is not seen. '
+    + 'Only the paths an issue names are compared; phrases such as "and its tests" are not. '
     + 'Blockers come from GitHub\'s blocked-by links, "Blocked by:" lines and the blocked label, and ownership comes from labels; '
     + 'Foreman\'s Depends-on lines and open pull requests are not checked. '
     + 'Issues are taken in the listed order, and another order can give another count.', '', '```diff')
@@ -258,7 +261,7 @@ function render({ issues, skipped }) {
   for (const issue of issues) {
     const label = issue.name.padEnd(width)
     if (issue.holds.length) {
-      const state = working.includes(issue) ? 'in progress' : 'holds its files'
+      const state = working.includes(issue) ? 'in progress' : `${issue.waits.includes(BLOCKED) ? 'blocked, ' : ''}holds its files`
       lines.push(`  ${label} ━━━━━━▶ ${state} (${listed(issue.holds.map((entry) => shorten(entry, MAX_TITLE)))})${read(issue) ? '' : `; ${doubt(issue)}`}`)
       continue
     }

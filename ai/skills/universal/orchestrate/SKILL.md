@@ -314,10 +314,12 @@ Build and publish the plan in this order:
    or blocked lane's pane may close under § Orchestrator autonomy contract.
 
    **Overlap preview.** Before asking the operator for a lane count, run
-   `assets/overlap-preview.mjs` with the slate's `slate-input.mjs` flags and
-   show its output. It is read-only and needs no plan. It is an estimate from
-   the authors' `## Surface` sections: step 2's re-verified file lists and the
-   dispatch-time overlap checks still govern.
+   `assets/overlap-preview.mjs --repo <owner/repo> --issues <list>` and show
+   its output. List the issues step 2 left `valid` or `partial`, not the
+   original selection, and add every issue already in progress: work that is
+   not listed is not seen. The preview is read-only and needs no plan. It is an
+   estimate from the authors' `## Surface` sections: step 2's re-verified file
+   lists and the dispatch-time overlap checks still govern.
 5. **Project.** In a complete revision `plan`, record the resolved policy
    snapshot; re-verified issues and candidate files; pairwise overlaps and
    resolutions; and each dispatched issue's lane, branch, run id, and fence

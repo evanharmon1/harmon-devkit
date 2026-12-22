@@ -178,6 +178,12 @@ try {
     assert.equal(preview('101,2').schedule.at(-1), '! useful parallel lanes now: 2 (1 in progress, 1 can start)')
     assert.equal(preview('102,1').schedule.at(-1), '! useful parallel lanes now: 1 (0 in progress, 1 can start)')
   })
+  check('claimed work that is blocked holds its files and is not counted', () => {
+    const stuck = preview('109,1')
+    assert.equal(stuck.line('#109'), '  #109 ━━━━━━▶ blocked, holds its files (claim:gpt)')
+    assert.equal(stuck.line('#1'), '- #1   ━┛ waits on #109: src/lock.mjs')
+    assert.equal(stuck.schedule.at(-1), '! useful parallel lanes now: 0 (0 in progress, 0 can start)')
+  })
   check('issues under way hold their files wherever they are listed', () => {
     const progress = preview('1,2,3,101,102,103,104')
     assert.equal(progress.line('#101'), "  #101 ━━━━━━▶ in progress (claim:cla'ude¦x)")
@@ -253,6 +259,10 @@ try {
     assert.equal(globs.cell('#76', '#77'), '🟥 2')
     assert.equal(globs.cell('#77', '#76'), '🟥 2')
   })
+  check('a glob without a letter or digit is not plain text', () => {
+    assert.equal(preview('80,3').cell('#80', '#3'), '🟥 1')
+    assert.equal(preview('83,3').cell('#83', '#3'), '🟥 1', 'the same without backticks')
+  })
   check('a wildcard without backticks is kept as written', () => {
     assert.equal(preview('56,11').cell('#56', '#11'), '🟥 1')
     assert.equal(preview('57,79').cell('#57', '#79'), '🟥 1')
@@ -271,7 +281,8 @@ try {
   })
   check('the output states what is not checked', () => {
     const { text } = preview('1')
-    assert.match(text, /^Only the paths an issue names are compared; phrases such as "and its tests" are not\./m)
+    assert.match(text, /^Only the listed issues are compared, so work in progress that is not in the list is not seen\./m)
+    assert.match(text, /Only the paths an issue names are compared; phrases such as "and its tests" are not\./)
     assert.match(text, /Foreman's Depends-on lines and open pull requests are not checked\. Issues are taken in the listed order/)
   })
   check('a milestone and an issue with sub-issues are previewed, later pages included', () => {
@@ -307,6 +318,8 @@ try {
     assert.match(words, /[Bb]efore asking the operator for a lane count/)
     assert.match(words, /assets\/overlap-preview\.mjs/)
     assert.match(words, /dispatch-time overlap checks still govern/)
+    assert.match(words, /issues step 2 left `valid` or `partial`, not the original selection/)
+    assert.match(words, /add every issue already in progress: work that is not listed is not seen/)
   })
 } finally { rmSync(scratch, { recursive: true, force: true }) }
 // run() itself requires GET requests only and no file left behind, in every run above.

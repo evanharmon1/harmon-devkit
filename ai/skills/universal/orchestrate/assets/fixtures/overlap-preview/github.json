@@ -291,6 +291,14 @@
       "title": "Deep file",
       "body": "## Problem\n\nText.\n\n## Surface\n\n- `src/lib/deep.mjs`\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n"
     },
+    "80": {
+      "title": "Whole tree",
+      "body": "## Problem\n\nText.\n\n## Surface\n\n- `src/` and `**/*`\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n"
+    },
+    "83": {
+      "title": "Whole tree, bare",
+      "body": "## Problem\n\nText.\n\n## Surface\n\n- src/ and **/*\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n"
+    },
     "81": {
       "title": "Closed already",
       "body": "## Problem\n\nText.\n\n## Surface\n\n- `src/lock.mjs`\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n",
@@ -355,6 +363,14 @@
     "107": {
       "title": "Empty blocker line",
       "body": "## Problem\n\nText.\n\n## Surface\n\n- `src/watch.mjs`\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n\nBlocked by:\n"
+    },
+    "109": {
+      "title": "Claimed and blocked",
+      "body": "## Problem\n\nText.\n\n## Surface\n\n- `src/lock.mjs`\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n",
+      "labels": [
+        "claim:gpt",
+        "blocked"
+      ]
     },
     "108": {
       "title": "Unknown work elsewhere",
