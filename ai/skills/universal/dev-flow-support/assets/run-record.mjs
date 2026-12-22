@@ -3533,6 +3533,12 @@ function admitPass(record, envelope, runDir) {
   if (active.stage !== stage) refuse(`the run's active stage is ${active.stage}`)
   const slots = resolvedSlots(record, runDir, stage)
   if (!slots.has(slot)) refuse(`slot ${slot} is not a configured ${stage} finder (${[...slots].join(', ') || 'none'})`)
+  // The shape the exit engine counts. Whether a substitute is a configured
+  // fallback depends on the governing policy, which record-pass.sh checks.
+  const { finder, substitutes_for: substituted } = envelope.payload
+  if (substituted ? substituted !== slot || finder === slot : finder !== slot) {
+    refuse(`finder ${finder}${substituted ? ` substituting for ${substituted}` : ''} does not fill slot ${slot}; only the slot's own finder does, or another one that names the slot in substitutes_for`)
+  }
   const { next, exhausted } = nextConfidenceRound(record, stage, adjudicatedRounds(runDir, stage), [...slots])
   if (next === null) refuse(exhaustedRefusal(stage, exhausted))
   if (round !== next) refuse(`the next unadjudicated ${stage} round is ${next}`)

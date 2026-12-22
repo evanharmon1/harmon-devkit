@@ -301,6 +301,17 @@ const inadmissible = [
     new RegExp(`producer tier "economy" is below the run's resolved challenger tier ${policy.roles.challenger.tier}`)],
   ['blocked', envelope('challenger', 'challenge', 1, challengeFinder, [], { status: 'blocked' }), /status is "blocked"/],
   ['unconfigured slot', envelope('challenger', 'challenge', 1, 'not-a-finder', []), /slot not-a-finder is not a configured challenge finder/],
+  // Receipted, each of these would block its slot for good: the exit engine
+  // never counts it and the slot's own pass is then refused (harmon-devkit#787).
+  ...[
+    ['wrong finder', { finder: 'nobody' }],
+    ['wrong finder for another slot', { finder: 'nobody', substitutes_for: reviewFinder }],
+    ['own finder as a substitute', { substitutes_for: challengeFinder }],
+  ].map(([name, fields]) => {
+    const value = envelope('challenger', 'challenge', 1, challengeFinder, [])
+    Object.assign(value.payload, fields)
+    return [name, value, new RegExp(`finder ${value.payload.finder}.* does not fill slot ${challengeFinder}`)]
+  }),
   ['unsafe slot', envelope('challenger', 'challenge', 1, '../escape', []), /do not form a safe file name/],
   ['skipped round', envelope('challenger', 'challenge', 2, challengeFinder, []), /next unadjudicated challenge round is 1/],
   ['foreign head', envelope('challenger', 'challenge', 1, challengeFinder, [], { reviewed: base }), /reviewed [0-9a-f]{40}, not 1-solo's head/],
@@ -322,7 +333,7 @@ assert.deepEqual(contents(record), untouched, 'a refused pass changed the run di
 assert.equal(existsSync(join(record, 'passes')), false)
 assert.equal(existsSync(join(record, 'escape.json')), false)
 assert.deepEqual(read(runJson).receipts.filter((x) => x.kind === 'pass'), [])
-pass('receipt refuses a pass for another stage or role, below the resolved role tier, a blocked one, an unconfigured or unsafe slot, a skipped round, a foreign head, a future or stale one, another run, malformed or prose-wrapped JSON, or a bare payload, leaving the run directory byte-identical')
+pass('receipt refuses a pass for another stage or role, below the resolved role tier, a blocked one, an unconfigured or unsafe slot, a finder that does not fill its slot, a skipped round, a foreign head, a future or stale one, another run, malformed or prose-wrapped JSON, or a bare payload, leaving the run directory byte-identical')
 
 // The bottom rung has two spellings, `micro` and its deprecated alias `local`
 // (harmon-devkit#2518). A producer reporting the spelling the run's ladder
