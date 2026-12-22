@@ -146,8 +146,17 @@ try {
         refused(/policy requires codex-cloud/, 'pins', ...answers({ 'review-bots': [], 'gating-bots': [] }))
       })
     }
+    // A bot the policy disables is neither offered as triggered nor accepted as gating.
+    const bots = (id) => JSON.parse(ok('questions', '--rigor', 'standard')).questions.find((question) => question.id === id)
+    underPolicy(integration('finder = [{ id = "codex-cloud", trigger = "@codex review" }, { id = "greptile", gates = false, budget = 0, trigger = "@greptileai" }]'), () => {
+      assert.match(ok('card', '--unattended'), /^ {2}review-bots: codex-cloud\n {2}gating-bots: codex-cloud$/m)
+      assert.deepEqual(bots('review-bots').options.map(({ value }) => value), ['codex-cloud'])
+      for (const id of ['review-bots', 'gating-bots']) refused(/must list some of: codex-cloud$/m, 'pins', ...answers({ [id]: ['codex-cloud', 'greptile'] }))
+    })
     underPolicy(POLICY.replace(/^(integration\s*=\s*)\d+/gm, '$10'), () => {
-      assert.match(ok('card', ...answers({ 'review-bots': [] })), /^\* review-bots: none .*\n {2}gating-bots: none$/m)
+      assert.match(ok('card', '--unattended'), /^ {2}review-bots: none\n {2}gating-bots: none$/m)
+      assert.deepEqual(bots('gating-bots').options.map(({ value }) => value), ['default'])
+      refused(/must list some of: none$/m, 'pins', ...answers({ 'gating-bots': ['codex-cloud'] }))
     })
   })
 
@@ -173,6 +182,8 @@ try {
     assert.equal(text.match(/^\* \S+:/gm).length, 2, 'an answer equal to its default is not marked')
     // An envelope also sets the agent runs, so it is named only to raise a limit.
     assert.match(ok('card', ...answers({ 'parallel-lanes': 5, 'in-flight': 15 })), /parallel-lanes: 5 .*needs the policy's fleet envelope, which also sets the agent runs to 30 \(now 6\)/)
+    // Two envelopes have 4 and 4; the one that costs no agent runs is named.
+    assert.match(ok('card', ...answers({ 'parallel-lanes': 4, 'in-flight': 4 })), /needs the policy's deep envelope, which also sets the agent runs to 20 \(now 6\)/)
     for (const lower of [{ rigor: 'deep', 'parallel-lanes': 1, 'in-flight': 1 }, { rigor: 'forensic', 'parallel-lanes': 4, 'in-flight': 4 }]) {
       const kept = ok('card', ...answers(lower))
       assert.doesNotMatch(kept, /envelope/)
@@ -188,14 +199,17 @@ try {
       [/5 lanes with 6 in flight is above the policy's limit of 3 lanes and 3 in flight, and no envelope has it; envelopes that allow it: forensic \(6 lanes, 6 in flight\), fleet \(5 lanes, 15 in flight\)/, { 'parallel-lanes': 5, 'in-flight': 6 }],
       [/above the policy's limit .* envelopes that allow it: fleet/, { 'in-flight': 9 }], [/envelopes that allow it: none/, { 'parallel-lanes': 7, 'in-flight': 40 }],
       [/mandatory human approvals/, { 'always-ask': ['scope-changes'] }],
-      [/teardown: must be one of/, { teardown: { branches: true, worktrees: false, tabs: true } }],
-      [/teardown: must be one of/, { teardown: { branches: false } }], [/teardown: must be one of/, { teardown: { worktrees: false } }],
+      [/branches = true when worktrees = false/, { teardown: { branches: true, worktrees: false, tabs: true } }],
+      ...[{ branches: false }, { worktrees: false }, 'none', null].map((teardown) => [/teardown: must name all of: branches, worktrees, tabs/, { teardown }]),
       [/between 1 and 1440/, { 'board-minutes': 0 }], [/must be one of/, { 'follow-ups': 'none' }],
       [/policy requires codex-cloud/, { 'review-bots': ['claude'] }], [/must list some of/, { 'gating-bots': ['codex-cloud', 'other'] }],
       [/review-bots leaves out/, { 'review-bots': ['codex-cloud'], 'gating-bots': ['codex-cloud', 'claude'] }],
       [/must be one of/, { rigor: 'extreme' }], [/must be one of/, { 'operator-presence': 'asleep' }],
       [/unknown question/, { 'merge-queue-order': 'smallest' }],
     ]) refused(pattern, 'pins', ...answers(given))
+    // A complete teardown answer the policy accepts needs no matching option, the policy's own value least of all.
+    assert.equal(pinsFor({ teardown: SESSION.teardown_after_merge }).length, 1)
+    assert.match(pinsFor({ teardown: { branches: true, worktrees: true, tabs: false } })[1], /^intake teardown = /)
     refused(/mode from the gate question/, 'pins', ...answers({}, 'unattended'))
     refused(/mode defaults takes no answers/, 'pins', ...answers({ retro: true }, 'defaults'))
     for (const text of ['null', '[]', '3', '"customize"', '{"mode":"customize","answers":null}', '{"mode":"customize","answers":[]}']) {
@@ -216,7 +230,7 @@ try {
     for (const text of ['none\nintake recorded = {}', marker, `x ${marker}`, 'a\u2028b', 'a\u202eb', '<!-- x -->', '`x`', '@codex review', '"}', '', ' ', 'a'.repeat(201), 7, ['none'], null]) {
       refused(/answer to session-end/, 'pins', ...answers({ 'session-end': text }))
     }
-    // A lane copies its pins into prose, so an answer may not hold anything GitHub turns into a reference.
+    // Pins reach the pull request body, so an answer may not hold anything GitHub turns into a reference.
     for (const text of ['fix #12 before #13', 'closes example/repo#12', 'Fixes GH-12', 'resolves https://github.com/example/repo/issues/12']) {
       refused(/answer to extra-ordering: name an issue by its bare number/, 'pins', ...answers({ 'extra-ordering': text }))
     }
@@ -247,7 +261,10 @@ try {
     assert.deepEqual(JSON.parse(ok('questions', '--slate', 'unasked')).questions, [])
     refused(/has no plan/, 'resume', '--slate', 'missing')
     // A damaged plan is refused; taken for no plan, it would make the session ask again.
-    for (const text of ['null', '{}', '{"revisions":[]}', '{"revisions":[null]}', '{"revisions":[{"plan":{"policy":{}}}]}']) {
+    const usable = { at: '2026-04-01T00:00:00Z', plan: { policy: { operator_pins: [] } } }
+    for (const text of ['null', '{}', '{"revisions":[]}', '{"revisions":[null]}', '{"revisions":[{"plan":{"policy":{}}}]}',
+      ...[{ ...usable, at: undefined }, { ...usable, at: 'soon' }, { ...usable, at: 2026 }, { ...usable, plan: { ...usable.plan, repo: 123 } }]
+        .map((revision) => JSON.stringify({ revisions: [revision] }))]) {
       slate('damaged', '', text)
       refused(/holds no usable plan revision/, 'resume', '--slate', 'damaged')
       refused(/holds no usable plan revision/, 'questions', '--slate', 'damaged')
@@ -268,6 +285,14 @@ try {
     assert.match(reused, /^\* slate: issue 10 /m)
     assert.match(reused, /^\* retro: yes /m)
     assert.match(reused, /^ {2}excluded-issues: none$/m)
+    // Other settings beside the last slate's are named in the title, one put back to its default included.
+    const mixed = { slate: 'issue 10', rigor: 'forensic', retro: 'default', 'session-end': '3 merge-ready' }
+    const title = 'Session card: based on the last slate (last), with changes to rigor, retro, 2026-12-22'
+    assert.ok(ok('card', ...answers(mixed, 'last-slate')).startsWith(`${title}\n`))
+    const mixedPins = pinsFor(mixed, 'last-slate')
+    assert.equal(mixedPins[0], 'intake recorded = {"at":"2026-12-22","mode":"last-slate","from":"last","changes":["rigor","retro"]}')
+    slate('mixed', '2026-01-02T00:00:00Z', mixedPins)
+    assert.ok(ok('resume', '--slate', 'mixed').startsWith(`${title}\n`))
     // The newest slate decides: an older one with answers never stands in for it.
     for (const [pins, reason] of [[['a hand-written pin'], /newest \(2026-04-01\) recorded no intake answers/], ['{', /cannot be read/], ['{}', /cannot be read/]]) {
       slate('newest', '2026-04-01T00:00:00Z', pins)

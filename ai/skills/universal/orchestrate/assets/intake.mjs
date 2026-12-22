@@ -47,12 +47,16 @@ function reader(action) {
 function policyAt(repoRoot, rigor) {
   const document = reader(() => readBranchPolicy(join(repoRoot, '.devflow.toml')))
   const policy = reader(() => resolveStagePolicy(document, rigor === undefined ? {} : { rigor }))
-  // The handoff check's own classifier says which bots the policy requires.
-  policy.stages.integration.required = classifyIntegrationFinders({}, policy, policy.stages.integration.finders).required
+  // The handoff check's own classifier says which bots the policy requires. Asked about the same
+  // bots with none marked advisory, it leaves out exactly those the policy disables.
+  const { integration } = policy.stages
+  const requiredOf = (finder) => classifyIntegrationFinders({}, { ...policy, stages: { integration: { ...integration, finder } } }, integration.finders).required
+  const able = requiredOf(integration.finder?.map(({ gates, ...entry }) => entry))
+  Object.assign(integration, { required: requiredOf(integration.finder), enabled: integration.finders.filter((id) => able.includes(id)) })
   return { document, policy }
 }
 
-// The envelopes the rigor levels and run profiles use, with their limits.
+// The envelopes the rigor levels and run profiles use, with their limits, most agent runs first.
 function envelopesOf(document) {
   if (document === null) return []
   const { rigor_breadths: levels, runs } = reader(() => policyCatalog(document))
@@ -60,7 +64,7 @@ function envelopesOf(document) {
   return [...names].map((name) => {
     const { breadth } = reader(() => resolveStagePolicy(document, { breadth: name }))
     return { name, lanes: breadth.max_parallel_agents, flight: breadth.max_in_flight, runs: breadth.max_agent_runs }
-  })
+  }).sort((a, b) => b.runs - a.runs)
 }
 
 // How each changed limit is kept. The plan and the dispatch check hold a slate to its envelope, so
@@ -102,11 +106,12 @@ const optionsOf = (question, policy) => question.options ?? lookup(policy, quest
 
 function checkAnswer(question, value, policy) {
   const refuse = (why) => { throw new Refusal(`answer to ${question.id}: ${why}`) }
-  const oneOf = (options) => refuse(`must be one of: ${options.map((option) => describe(option.value)).join(' | ')}`)
   const table = /^session_defaults\.(\w+)$/.exec(question.default.policy)
   if (table) {
-    // The reader completes a partial table, so a single answer must be an option as it stands.
-    if (!question.count && !Array.isArray(value) && !question.options.some((option) => same(option.value, value))) oneOf(question.options)
+    // The reader completes a partial table from its own defaults, so the answer must name every key.
+    const current = policy.session_defaults[table[1]]
+    const keys = typeof current === 'object' && !Array.isArray(current) ? Object.keys(current) : []
+    if (keys.some((key) => !value || !Object.hasOwn(value, key))) refuse(`must name all of: ${keys.join(', ')}`)
     // The policy reader owns these values, so the answer meets the same limits as the file.
     try { resolveSessionDefaults({ session_defaults: { ...policy.session_defaults, [table[1]]: value } }) }
     catch (error) { if (error instanceof PolicyError) refuse(error.message); throw error }
@@ -118,13 +123,13 @@ function checkAnswer(question, value, policy) {
   }
   const allowed = optionsOf(question, policy).map((option) => option.value)
   if (question.subset) {
-    if (!Array.isArray(value) || new Set(value).size !== value.length || value.some((entry) => !allowed.includes(entry))) refuse(`must list some of: ${allowed.join(', ')}`)
+    if (!Array.isArray(value) || new Set(value).size !== value.length || value.some((entry) => !allowed.includes(entry))) refuse(`must list some of: ${describe(allowed)}`)
     const missing = policy.stages.integration.required.filter((id) => !value.includes(id))
     if (missing.length) refuse(`the policy requires ${missing.join(', ')}`)
     return
   }
   if (allowed.includes(value)) return
-  if (!question.free_text) oneOf(optionsOf(question, policy))
+  if (!question.free_text) refuse(`must be one of: ${allowed.join(', ')}`)
   if (typeof value === 'string' && REFERENCE.test(value)) refuse('name an issue by its bare number, without #, GH- or a link')
   if (typeof value !== 'string' || !TEXT.test(value)) refuse('must be one line of at most 200 letters, digits, spaces and plain punctuation')
 }
@@ -153,9 +158,11 @@ function planOf(root, slate) {
   const file = join(root, 'slates', slate, 'plan.json')
   if (!existsSync(file)) return null
   const revisions = readJson(file, file)?.revisions
-  const plan = Array.isArray(revisions) ? revisions.at(-1)?.plan : undefined
-  if (!Array.isArray(plan?.policy?.operator_pins)) throw new Refusal(`${file} holds no usable plan revision`)
-  return { at: revisions[0]?.at, repo: plan.repo, pins: plan.policy.operator_pins }
+  const [first, last] = Array.isArray(revisions) ? [revisions[0], revisions.at(-1)] : []
+  const { repo, policy } = last?.plan ?? {}
+  if (!Array.isArray(policy?.operator_pins) || typeof first?.at !== 'string' || !Number.isFinite(Date.parse(first.at)) ||
+      !['string', 'undefined'].includes(typeof repo)) throw new Refusal(`${file} holds no usable plan revision`)
+  return { at: first.at, repo, pins: policy.operator_pins }
 }
 
 // The newest plan of this repository, by its first revision, without solo runs and this slate.
@@ -221,14 +228,9 @@ function readSession(repoRoot, args) {
   if (mode === 'defaults' && Object.keys(answers).length) throw new Refusal('mode defaults takes no answers; use customize to change some and keep the other defaults')
   const unknown = Object.keys(answers).filter((id) => !questions.some((question) => question.id === id))
   if (unknown.length) throw new Refusal(`unknown question: ${unknown.map((id) => JSON.stringify(id)).join(', ')}`)
-  let from
-  let given = answers
-  if (mode === 'last-slate') {
-    const last = lastSlate(repoRoot, args.slate)
-    if (!last.answers) throw new Refusal(last.unavailable)
-    from = last.id
-    given = { ...last.answers, ...answers }
-  }
+  const last = mode === 'last-slate' ? lastSlate(repoRoot, args.slate) : { answers: {} }
+  if (!last.answers) throw new Refusal(last.unavailable)
+  let given = { ...last.answers, ...answers }
   given = Object.fromEntries(Object.entries(given).filter(([, value]) => value !== 'default'))
   const base = policyAt(repoRoot)
   if (given.rigor !== undefined) checkAnswer(questions.find(({ id }) => id === 'rigor'), given.rigor, base.policy)
@@ -245,11 +247,17 @@ function readSession(repoRoot, args) {
   if (flight.value < lanes.value) throw new Refusal(`in-flight ${flight.value} is below parallel-lanes ${lanes.value}; answer in-flight with at least ${lanes.value}`)
   if (row('gating-bots').value.some((id) => !row('review-bots').value.includes(id))) throw new Refusal('gating-bots names a bot that review-bots leaves out')
   noteLimits(document, policy.breadth, lanes, flight)
-  return { marker: { at, mode, ...(from ? { from } : {}) }, rows }
+  if (!last.id) return { marker: { at, mode }, rows }
+  // Settings answered differently from the last slate, one put back to its default included.
+  const changes = rows.filter(({ question: { id, per_slate }, value, fallback }) => !per_slate && Object.hasOwn(answers, id) &&
+    !same(value, Object.hasOwn(last.answers, id) ? last.answers[id] : fallback)).map(({ question }) => question.id)
+  return { marker: { at, mode, from: last.id, ...(changes.length ? { changes } : {}) }, rows }
 }
 
 function card({ marker, rows }, footer = []) {
-  const lines = [`Session card: ${MODES[marker.mode]}${marker.from ? ` (${marker.from})` : ''}, ${marker.at}`, '* marks a value that differs from its default']
+  const { at, mode, from, changes } = marker
+  const title = changes ? `based on the last slate (${from}), with changes to ${changes.join(', ')}` : `${MODES[mode]}${from ? ` (${from})` : ''}`
+  const lines = [`Session card: ${title}, ${at}`, '* marks a value that differs from its default']
   let group
   for (const { question, value, fallback, changed, note } of rows) {
     if (question.group !== group) lines.push('', (group = question.group))
