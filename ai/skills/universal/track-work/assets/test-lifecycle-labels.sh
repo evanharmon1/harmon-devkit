@@ -1746,6 +1746,7 @@ state = {
     "issues": {
         "155": {
             "state": "CLOSED",
+            "stateReason": "COMPLETED",
             "labels": names("feature", *state_labels),
             "assignees": [],
             "comments": comments,
@@ -1882,7 +1883,7 @@ yard_refused() {
     expect_close 1 "$1" ""
     grep -Fq "$3" "$tmp/stderr" || die "$1: the refusal must say '$3': $(cat "$tmp/stderr")"
 }
-# yard_old_path WHAT EDIT [ARG...] — not a merged PR that closes the closed
+# yard_old_path WHAT EDIT [ARG...] — not a merged PR that closes the completed
 # issue, so the reconcile mode is off. The expected writes are those of the
 # scripts before that mode existed (a34ac2c7), one more release comment for each
 # close of an unassigned claimant's handoff release included.
@@ -1960,6 +1961,14 @@ yard_case yard_old_path "unmerged PR, closed issue" "$unmerged" --require-closed
 yard_case yard_old_path "reference only, closed issue" "$refs_only" --require-closed
 yard_case yard_old_path "reference only, open issue" "$refs_only; issue['state'] = 'OPEN'"
 yard_case yard_old_path "merged closing PR, open issue" "issue['state'] = 'OPEN'"
+# Reopened after the merge and closed as not planned: the closing link is still
+# there, but the merged PR did not complete the issue.
+not_planned='issue["stateReason"] = "NOT_PLANNED"
+issue["timeline"] += [{"event": "reopened", "created_at": "2026-12-20T00:00:00Z"},
+                      {"event": "closed", "created_at": "2026-12-21T00:00:00Z"}]'
+yard_case yard_old_path "closed as not planned, handoff release" "$not_planned" --require-closed
+yard_case yard_refused "closed as not planned, automation release" "$not_planned" \
+    "claim was superseded but this handoff release cannot be proven complete"
 yard_case yard_old_path_stopped
 yard_case yard_refused "fork PR with the same branch" 'pr["isCrossRepository"] = True' "cross-repository"
 yard_case yard_refused "edited release" 'releases[0]["updated_at"] = "2026-12-20T00:00:00Z"' "a release comment was edited"

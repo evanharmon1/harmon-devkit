@@ -110,7 +110,7 @@ unless its count is stated.
 
 `track-work/assets/clear-stage-integration.sh --repo OWNER/NAME --issue N [--pr N] [--branch BRANCH]` clears selected terminal deliveries and retains the issue marker while a discoverable open same-repository sibling delivery carries it. Discovery uses closing links and the recorded branch. A Refs delivery on another branch is not discoverable. The helper verifies each removal; `STAGE-INTEGRATION-RETAINED` reports issue retention.
 
-`lifecycle-labels.sh close` with `--pr` and `--branch` also finishes a merged delivery whose claim was already released: it proves the claim, the release and the merge belong together, or refuses without a write (`release-claim.sh --reconcile-merged`).
+`lifecycle-labels.sh close` with `--pr` and `--branch` also finishes a merged delivery whose claim was already released: where the older handoff proof holds, it goes on as before; otherwise it proves the claim, the release and the merge belong together, or refuses without a write (`release-claim.sh --reconcile-merged`).
 
 **The `queue` label belongs to Queuekeeper, not to this table.** Where a
 repository merges through Queuekeeper, a maintainer adds `queue` to a ready pull

@@ -894,7 +894,7 @@ rm_key="$(printf 'b%.0s' {1..64})"
 rm_fixture() {
     mkdir -p "$1/prs"
     : >"$1/writes"
-    jq -n '{state: "closed", assignees: [], labels: [{name: "feature"}, {name: "blocked"}],
+    jq -n '{state: "closed", stateReason: "COMPLETED", assignees: [], labels: [{name: "feature"}, {name: "blocked"}],
         closedByPullRequestsReferences: [{number: 171, repository: {name: "test-repo", owner: {login: "test-owner"}}}]}' \
         >"$1/issue.json"
     jq -n '{number: 171, state: "MERGED", isCrossRepository: false, headRefName: "fix/test",
@@ -964,7 +964,7 @@ rm_no_false_proof() {
 rm_reopened_after_write() {
     local dir="$case_dir"
     rm_fixture "$dir"
-    RC_REOPEN_AFTER_EDIT=1 rm_run "$dir" 4 "it is no longer a merged PR that closes the closed issue" --reconcile-merged
+    RC_REOPEN_AFTER_EDIT=1 rm_run "$dir" 4 "it is no longer a merged PR that closes the completed issue" --reconcile-merged
     [ ! -s "$dir/out" ] || fail "a reopened issue must not get a proof line: $(cat "$dir/out")"
     [ "$(wc -l <"$dir/writes" | tr -d ' ')" = 1 ] || fail "only the label write was made: $(cat "$dir/writes")"
 }
@@ -1094,8 +1094,10 @@ for second in workerbot other; do
     rm_case rm_release_ends_chain workerbot "$second" "by hand, without a key."
 done
 rm_case rm_whole_key
-# Not a merged PR that closes the closed issue: the mode is off, the old refusal stays.
+# Not a merged PR that closes the completed issue: the mode is off, the old refusal stays.
 old_refusal="claim was superseded but this handoff release cannot be proven complete"
+rm_case rm_refuses "$old_refusal" issue '.stateReason = "NOT_PLANNED"'
+rm_case rm_refuses "$old_refusal" issue 'del(.stateReason)'
 rm_case rm_refuses "$old_refusal" issue '.state = "open"'
 rm_case rm_refuses "$old_refusal" issue '.closedByPullRequestsReferences = []'
 rm_case rm_refuses "$old_refusal" issue '.closedByPullRequestsReferences[0].repository.name = "other"'

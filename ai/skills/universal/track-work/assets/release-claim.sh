@@ -71,7 +71,8 @@
 # --reconcile-merged (only `lifecycle-labels.sh close` passes it; needs --pr,
 #   --branch and --idempotency-key) finishes a merged delivery whose claim was
 #   already released and that the plain handoff proof cannot settle. It applies
-#   only when the PR is merged and GitHub lists it as closing the closed issue;
+#   only when the PR is merged, the issue is closed as completed and GitHub lists
+#   the PR as closing it (a closing link survives a reopen, so the reason counts);
 #   otherwise the run is exactly the one without the flag. Every part of
 #   unproven_part() has to hold; then its only write removes the recorded claim
 #   label from that PR. The mode also refuses a claim made after the merge, and
@@ -353,13 +354,13 @@ read_delivery() {
     delivery_pr="$(gh pr view "$pr_number" --repo "$repo" \
         --json number,state,isCrossRepository,headRefName,mergedAt,labels)" &&
         delivery_issue="$(gh issue view "$issue" --repo "$repo" \
-            --json state,labels,assignees,closedByPullRequestsReferences)" &&
+            --json state,stateReason,labels,assignees,closedByPullRequestsReferences)" &&
         jq -es 'length == 2 and (.[1].assignees | type == "array")
             and all(.[]; (.labels | type == "array") and all(.labels[]; .name | type == "string"))' \
             <<<"$delivery_pr$delivery_issue" >/dev/null
 }
 # shellcheck disable=SC2016 # single quotes hold a jq program, not shell
-closes_issue='def closes_issue($pr; $repo): (.state | ascii_downcase) == "closed"
+closes_issue='def closes_issue($pr; $repo): (.state | ascii_downcase) == "closed" and .stateReason == "COMPLETED"
     and $pr.state == "MERGED" and $pr.mergedAt != null
     and any(.closedByPullRequestsReferences[]?; .number == $pr.number
         and (.repository.owner.login + "/" + .repository.name | ascii_downcase) == $repo);'
@@ -374,7 +375,7 @@ if [ "$reconcile_merged" -eq 1 ]; then
     if [ -z "$merged_at" ]; then
         reconcile_merged=0
         [ -z "$expected_ids" ] || {
-            echo "$repo#$issue: PR #$pr_number is not a merged PR that closes the closed issue — nothing to verify" >&2
+            echo "$repo#$issue: PR #$pr_number is not a merged PR that closes the completed issue — nothing to verify" >&2
             exit 3
         }
     elif [ -z "$not_after" ] || [[ "$merged_at" < "$not_after" ]]; then
@@ -1597,7 +1598,7 @@ unproven_part() {
         --arg owned "$owned" --rawfile assigned "$owned_assignees_file" "$closes_issue"'
         def claims: [.labels[].name | select(startswith("claim:") or startswith("agent:"))];
         def need($holds; $part): if $holds then empty else $part end;
-        [need($issue | closes_issue($pr; $repo); "it is no longer a merged PR that closes the closed issue"),
+        [need($issue | closes_issue($pr; $repo); "it is no longer a merged PR that closes the completed issue"),
          need(($issue | claims) == []; "a claim label is live on the issue"),
          need(all($issue.assignees[].login | ascii_downcase; IN($assigned | split("\n")[]) | not);
               "an assignee of the claim is still assigned"),
