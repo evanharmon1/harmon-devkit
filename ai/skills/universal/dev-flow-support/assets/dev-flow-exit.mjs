@@ -1314,6 +1314,7 @@ function checkRenameCandidatesUnrelated(
     }
     return {
       ok: false,
+      severalOrigins: `${subject} is ambiguous with ${candidateRole} "${candidate}"`,
       reason: `${subject} is ambiguous with ${candidateRole} "${candidate}"; mechanical attribution is undecidable`,
     };
   }
@@ -1815,8 +1816,49 @@ function verifyUniqueOptimalLineOrigin(prep, curLine) {
   }
   return {
     kind: "ambiguous",
+    severalOrigins: `line ${curLine} has several equal-cost alignments with different origins`,
     reason: `line ${curLine} admits multiple equal-cost alignments with different origins; mechanical attribution is undecidable`,
   };
+}
+
+// The mark of an origin that intact history leaves open between round `round`'s
+// fix and something earlier. The trace walks from the newest round backward, so
+// this is the latest round whose fix could have introduced the finding
+// (harmon-devkit#2534). Only a result that carries this mark is ever decided.
+// Missing, grafted or conflicting history, an exhausted budget and a malformed
+// diff return no mark, whatever their reason text says.
+function latestPossible(round, because) {
+  return because ? { latestPossible: { round, because } } : {};
+}
+
+// A finding without a line is about its whole path, or everything below it for
+// a directory. Git alone records a deleted path, so the ledger is compared for
+// the paths it can hold and never decides on its own.
+function tracePathOriginInGit(finding, ledger, ctx, heads, stopAtRound) {
+  const base = finding.path.replace(/\/$/, "");
+  if (!isSafeRepoPath(base)) return { ok: false, reason: `path "${finding.path}" is unsafe to inspect` };
+  const covers = (p) => typeof p === "string" && (p === base || p.startsWith(`${base}/`));
+  const keys = (pairs) =>
+    pairs.filter(([from, to]) => covers(from) || covers(to)).map(([from, to]) => `${from ?? ""}\0${to}`).sort().join("\0\0");
+  for (let r = finding.round - 1; r >= stopAtRound; r--) {
+    const step = readStepNameStatus(ctx, heads[r - 1], heads[r]);
+    if (!step.ok) return { ok: false, reason: `${step.reason} (round ${r} -> round ${r + 1})` };
+    const records = [...step.byDest.values()];
+    if (records.some((rec) => rec.ambiguous)) return { ok: false, reason: `Git reports one path twice in round ${r}` };
+    const inGit = keys(records.map((rec) => [rec.status.startsWith("R") ? rec.source : null, rec.dest]));
+    const inLedger = keys(ledger.filter((e) => e && e.round === r).map((e) => [e.renamed_from ?? null, e.path]));
+    if (inGit !== inLedger) {
+      return { ok: false, reason: `change ledger conflicts with Git history for round ${r} at "${finding.path}"` };
+    }
+    if (inGit !== "" || step.removedSources.some(covers)) {
+      return {
+        ok: false,
+        reason: `round ${r} touched "${finding.path}"`,
+        ...latestPossible(r, `the finding names no line and that fix touched "${finding.path}"`),
+      };
+    }
+  }
+  return { ok: true, introducedAtRound: null };
 }
 
 function traceLineOriginInGit(finding, ledger, ctx, { stopAtRound = 1 } = {}) {
@@ -1871,6 +1913,8 @@ function traceLineOriginInGit(finding, ledger, ctx, { stopAtRound = 1 } = {}) {
       return { ok: false, reason: `round ${r}'s reviewed commit is not an ancestor of round ${r + 1}'s commit` };
     }
   }
+
+  if (finding.line === null) return tracePathOriginInGit(finding, ledger, ctx, heads, stopAtRound);
 
   let curPath = finding.path;
   let curLine = finding.line;
@@ -1935,7 +1979,7 @@ function traceLineOriginInGit(finding, ledger, ctx, { stopAtRound = 1 } = {}) {
       }
       const addCheck = checkAdditionUnambiguous(ctx, fromSha, toSha, curPath, removedSources);
       if (!addCheck.ok) {
-        return { ok: false, reason: addCheck.reason };
+        return { ok: false, reason: addCheck.reason, ...latestPossible(r, addCheck.severalOrigins) };
       }
       return { ok: true, introducedAtRound: r, introducedPath: curPath, introducedLine: curLine };
     }
@@ -1960,7 +2004,7 @@ function traceLineOriginInGit(finding, ledger, ctx, { stopAtRound = 1 } = {}) {
       if (renamed) {
         const renameCheck = checkRenameUnambiguous(ctx, fromSha, toSha, prevPath, curPath, removedSources, addedDests);
         if (!renameCheck.ok) {
-          return { ok: false, reason: renameCheck.reason };
+          return { ok: false, reason: renameCheck.reason, ...latestPossible(r, renameCheck.severalOrigins) };
         }
       }
       const primaryHunks = readBlobDiffHunks(ctx, fromBlob.oid, curBlob.oid, null);
@@ -1984,11 +2028,12 @@ function traceLineOriginInGit(finding, ledger, ctx, { stopAtRound = 1 } = {}) {
       const alignPrep = prepareOptimalAlignment(ctx, fromBlob.oid, curBlob.oid, fromBlob.lines, curBlob.lines, primaryHunks);
       const optimalMap = verifyUniqueOptimalLineOrigin(alignPrep, curLine);
       if (optimalMap.kind === "ambiguous") {
-        return { ok: false, reason: optimalMap.reason };
+        return { ok: false, reason: optimalMap.reason, ...latestPossible(r, optimalMap.severalOrigins) };
       }
       if (primaryMap.kind !== optimalMap.kind || primaryMap.prevLine !== optimalMap.prevLine) {
         return {
           ok: false,
+          ...latestPossible(r, `Git's diff and the optimal alignment give line ${curLine} different origins`),
           reason: `Git diff disagrees with unique optimal alignment on line ${curLine} at "${curPath}" in round ${r}; mechanical attribution is undecidable`,
         };
       }
@@ -2001,6 +2046,8 @@ function traceLineOriginInGit(finding, ledger, ctx, { stopAtRound = 1 } = {}) {
         if (algMap.kind !== optimalMap.kind || algMap.prevLine !== optimalMap.prevLine) {
           return {
             ok: false,
+            // A malformed diff also maps to "ambiguous"; it decides nothing.
+            ...latestPossible(r, algMap.kind !== "ambiguous" && `Git's diff algorithms give line ${curLine} different origins`),
             reason: `diff algorithms disagree on line ${curLine} at "${curPath}" in round ${r}; mechanical attribution is undecidable`,
           };
         }
@@ -2042,8 +2089,14 @@ function verifyProvenance(finding, ledger, gitContext = null) {
   if (ledger === null) {
     return { status: "unverified", value: finding.provenance, reason: "no change ledger is available to verify against" };
   }
-  if (finding.line === null || finding.line === undefined || !Number.isInteger(finding.line) || finding.line < 1) {
+  const pathOnly = finding.line === null;
+  if (!pathOnly && (!Number.isInteger(finding.line) || finding.line < 1)) {
     return { status: "unverified", value: finding.provenance, reason: "not line-anchored" };
+  }
+  // No fix of this stage precedes its first round.
+  if (pathOnly && finding.round === 1) {
+    if (finding.provenance === "original") return { status: "verified", value: "original" };
+    return { status: "corrected", value: "original", reason: `asserted "${finding.provenance}" but no fix precedes round 1` };
   }
   if (gitContext && gitContext.repoRoot && Number.isInteger(finding.round) && finding.round >= 2) {
     const traced = traceLineOriginInGit(finding, ledger, gitContext);
@@ -2061,12 +2114,27 @@ function verifyProvenance(finding, ledger, gitContext = null) {
       return {
         status: "corrected",
         value: "original",
-        reason: `asserted "${finding.provenance}" but line ${finding.line} at ${finding.path} traces to unchanged original line ${traced.originLine} at ${traced.originPath}`,
+        reason: pathOnly
+          ? `asserted "${finding.provenance}" but no earlier round's fix touched "${finding.path}"`
+          : `asserted "${finding.provenance}" but line ${finding.line} at ${finding.path} traces to unchanged original line ${traced.originLine} at ${traced.originPath}`,
+      };
+    }
+    if (traced.latestPossible) {
+      const { round, because } = traced.latestPossible;
+      const computed = `round:${round}`;
+      return {
+        status: finding.provenance === computed ? "verified" : "corrected",
+        value: computed,
+        decided: true,
+        reason: `asserted "${finding.provenance}"; round ${round}'s fix is the latest that could have introduced this: ${because}`,
       };
     }
     if (!traced.fallbackToLedger) {
       return { status: "unverified", value: finding.provenance, reason: traced.reason };
     }
+  }
+  if (pathOnly) {
+    return { status: "unverified", value: finding.provenance, reason: "a finding without a line needs the round commits in Git from round 2 on" };
   }
   const originPath = resolveOriginPath(finding.path, finding.round, ledger);
   const relevant = ledgerEntriesForOrigin(originPath, finding.round, ledger);
@@ -2317,6 +2385,7 @@ function applyVerification(rounds, ledger, { repoRoot = null } = {}) {
       const pv = verifyProvenance(f, ledger, gitContext);
       f.verifiedProvenance = pv.value;
       f.provenanceStatus = pv.status;
+      f.provenanceReason = pv.decided ? pv.reason : null;
       if (pv.status === "corrected") {
         corrections.push({ finding_id: f.id, field: "provenance", asserted: f.provenance, corrected: pv.value, evidence: pv.reason });
       }
@@ -4476,6 +4545,8 @@ async function main() {
       id: f.id,
       provenance_status: f.provenanceStatus,
       verified_provenance: f.verifiedProvenance,
+      // Only an origin that was decided, not proven, carries its reason.
+      ...(f.provenanceReason ? { provenance_reason: f.provenanceReason } : {}),
       fingerprint_status: f.fingerprintStatus,
       verified_fingerprint: f.verifiedFingerprint,
     })),

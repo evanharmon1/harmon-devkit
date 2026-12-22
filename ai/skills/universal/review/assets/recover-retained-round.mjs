@@ -263,9 +263,9 @@ function buildUnverifiedReason({ finding, te, droppedRounds, priorById }) {
   }
   if (te.provenance_status === 'unverified') {
     if (!Number.isInteger(finding.line) || finding.line < 1) {
-      parts.push('provenance unverified (not line-anchored)')
+      parts.push(`provenance unverified for ${finding.path} (no line, and its history could not be read or conflicts)`)
     } else {
-      parts.push(`provenance unverified at ${finding.path}:${finding.line} (ambiguous or untraceable anchor history)`)
+      parts.push(`provenance unverified at ${finding.path}:${finding.line} (its history could not be read, conflicts or exceeds a budget)`)
     }
   }
   if (te.fingerprint_status === 'unverified') {

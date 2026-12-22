@@ -375,9 +375,17 @@ where it can be tested:
 
 - The script may **downgrade** a producer's `original` to `round:N`, or
   refuse a `repeat-of`/`supersedes`, only with evidence it records alongside
-  the finding; it never silently overrides. A case it cannot decide is
-  logged `unverified`. An unverified finding **keeps its adjudicated
-  priority for gating** — an unverified P1 still blocks `converged` and
+  the finding; it never silently overrides. Where intact history leaves
+  several origins possible (swapped or duplicated lines, an ambiguous rename
+  or copy), the origin is **decided**: the latest round whose fix could have
+  introduced the finding. A finding with a path and no line is about the
+  whole path, so it takes the latest round whose fix touched that path, and
+  is a proven `original` when none did. A decided origin is `verified` or
+  `corrected` like a proven one; its `verified_findings[]` entry carries a
+  `provenance_reason`, which a proven origin never has. A case the script
+  cannot decide (missing, grafted or conflicting history, an exceeded
+  budget, an unreadable diff) is logged `unverified`. An unverified finding
+  **keeps its adjudicated priority for gating** — an unverified P1 still blocks `converged` and
   capped-clean, because fail-closed means a defect of unknown origin is still
   a defect — and is **excluded from the provenance-dependent predicates**
   (`provenance_share`, `repeat_after_fix`), whose truth needs the very fact
@@ -595,8 +603,10 @@ An `unverified` provenance claim leaves `provenance_share`'s numerator and
 denominator alike, exactly as the `provenance_share` predicate treats it — a
 claim no ledger could decide must neither manufacture nor mask the signal —
 while still counting toward `concentration`, which is about where the findings
-are rather than where they came from. `exclude_classes` is not applied to this
-projection at all: that parameter tunes a gate, and this is evidence.
+are rather than where they came from. A decided origin, marked by
+`provenance_reason`, counts here like a proven one. `exclude_classes` is not
+applied to this projection at all: that parameter tunes a gate, and this is
+evidence.
 
 **Only rounds that reviewed the current head can satisfy `converged` or
 `capped`-clean.** Rounds on an ancestor head still count toward trajectory

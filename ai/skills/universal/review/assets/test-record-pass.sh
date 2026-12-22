@@ -2084,3 +2084,315 @@ exec '${realGit}' "$@"
   }
 }
 JS
+
+# Rounds whose finding has no provable line origin (harmon-devkit#2534), from
+# receipt to the published evidence comment and the handoff check. The tools run
+# from their own committed repository, as the handoff check requires, against
+# real records and a fake GitHub transport.
+node --input-type=module - "$asset_dir" "$test_tmp" <<'JS'
+import assert from 'node:assert/strict';
+import { readFileSync, writeFileSync, mkdirSync, cpSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+const [assets, tmp] = process.argv.slice(2);
+const source = join(assets, '../../../../..');
+const root = join(tmp, 'published-rounds');
+const bin = join(root, 'bin'), data = join(root, 'github.json');
+mkdirSync(bin, { recursive: true });
+const env = { ...process.env, GIT_CONFIG_GLOBAL: join(root, 'gitconfig'), GIT_CONFIG_NOSYSTEM: '1', PATH: `${bin}:${process.env.PATH}`, FIXTURE_GITHUB: data };
+for (const k of Object.keys(env)) if (/^GIT_CONFIG_(COUNT|PARAMETERS|KEY_|VALUE_)/.test(k)) delete env[k];
+const put = (p, v) => writeFileSync(p, JSON.stringify(v, null, 2) + '\n');
+const read = (p) => JSON.parse(readFileSync(p, 'utf8'));
+const exec = (cmd, argv, cwd, extra = {}) => spawnSync(cmd, argv, { cwd, env: { ...env, ...extra }, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 });
+const sh = (cmd, argv, cwd) => {
+  const r = exec(cmd, argv, cwd);
+  assert.equal(r.status, 0, `${cmd} ${argv.slice(0, 3).join(' ')}: ${r.stdout}${r.stderr}`);
+  return r.stdout.trim();
+};
+const initRepo = (dir) => {
+  mkdirSync(dir, { recursive: true });
+  const g = (...a) => sh('git', a, dir);
+  g('init', '-q', '-b', 'main');
+  for (const [k, v] of [['user.name', 'Test'], ['user.email', 'test@example.invalid'], ['commit.gpgsign', 'false']]) g('config', k, v);
+  return g;
+};
+
+writeFileSync(join(bin, 'gitleaks'), '#!/usr/bin/env bash\ncat >/dev/null\n', { mode: 0o755 });
+writeFileSync(join(bin, 'gh'), `#!/usr/bin/env node
+const fs = require('node:fs');
+const file = process.env.FIXTURE_GITHUB, d = JSON.parse(fs.readFileSync(file, 'utf8')), a = process.argv.slice(2);
+const endpoint = a.find((arg) => arg.startsWith('repos/')) ?? '';
+const emit = (value) => { console.log(JSON.stringify(a.includes('--slurp') ? [value] : value)); process.exit(0); };
+if (a[0] === 'pr' && a[1] === 'view') {
+  if (a.includes('--jq')) { console.log(d.toolHead); process.exit(0); }
+  emit({ state: 'OPEN', isDraft: true, headRefOid: d.head, headRefName: d.branch, baseRefName: 'main', baseRefOid: d.base,
+    reviewDecision: 'REVIEW_REQUIRED', mergeStateStatus: 'CLEAN', body: d.prBody, closingIssuesReferences: [] });
+}
+if (a[0] === 'repo') { console.log('https://github.com/example/repo'); process.exit(0); }
+if (a[1] === 'user') emit({ id: 12345, login: 'writer' });
+if (a.includes('graphql')) emit({ data: { repository: { pullRequest: { reviewThreads: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } } } } });
+if (a.includes('-F')) {
+  const now = new Date().toISOString();
+  const comment = { id: 200 + d.comments.length, user: { id: 12345, login: 'writer' }, body: fs.readFileSync(a[a.indexOf('-F') + 1].slice(6), 'utf8'), created_at: now, updated_at: now };
+  d.comments.push(comment);
+  fs.writeFileSync(file, JSON.stringify(d));
+  emit(comment);
+}
+if (endpoint === 'repos/example/repo') emit({ default_branch: 'main' });
+if (endpoint.includes('commits?path=agent-registry.json')) emit([{ sha: d.base }]);
+if (endpoint.includes('contents/agent-registry.json')) emit({ encoding: 'base64', content: Buffer.from(JSON.stringify(d.registry)).toString('base64') });
+if (endpoint === 'repos/example/repo/pulls/7') emit({ number: 7, title: 'fix: fixture', body: d.prBody, head: { sha: d.head }, user: { id: 12345, login: 'writer' } });
+if (/\\/(pulls\\/7\\/(comments|reviews)|issues\\/7\\/comments|statuses)/.test(endpoint)) emit([]);
+if (endpoint.includes('/check-runs')) emit({ total_count: 1, check_runs: [{ name: 'verify', status: 'completed', conclusion: 'success' }] });
+if (endpoint.includes('/actions/runs')) emit({ total_count: 0, workflow_runs: [] });
+if (endpoint.includes('/compare/')) emit({ status: 'ahead', ahead_by: 1, behind_by: 0, base_commit: { sha: d.base } });
+if (endpoint === 'repos/example/repo/git/ref/heads/main') emit({ object: { sha: d.base } });
+if (endpoint.endsWith('/pulls')) emit([{ merged_at: '2026-08-01T00:00:00Z', base: { ref: 'main', repo: { full_name: 'example/repo' } } }]);
+if (/issues\\/2534$/.test(endpoint)) emit({ number: 2534 });
+emit(d.comments);
+`, { mode: 0o755 });
+
+// The committed tool repository, with a real local origin for recovery.
+const tools = join(root, 'tools'), toolOrigin = join(root, 'tools-origin.git');
+const tg = initRepo(tools);
+cpSync(join(source, 'ai'), join(tools, 'ai'), { recursive: true });
+for (const f of ['.devflow.toml', 'agent-registry.json', '.gitleaks.toml']) cpSync(join(source, f), join(tools, f));
+tg('add', '.'); tg('commit', '-qm', 'tools');
+sh('git', ['init', '-q', '--bare', '-b', 'main', toolOrigin], root);
+tg('remote', 'add', 'origin', toolOrigin); tg('push', '-q', 'origin', 'main');
+tg('update-ref', 'refs/remotes/origin/main', 'HEAD'); tg('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
+const toolHead = tg('rev-parse', 'HEAD');
+const skill = (rel) => join(tools, 'ai/skills/universal', rel);
+const writer = skill('dev-flow-support/assets/run-record.mjs');
+
+// The engine of the release before this change, where the checkout still holds
+// it. A shallow checkout has no such blob: there the current engine runs, and
+// the fixture gives the affected findings the result that engine recorded.
+const engineBefore = skill('dev-flow-support/assets/engine-before.mjs');
+const old = spawnSync('git', ['-C', source, 'cat-file', 'blob', '0db232b0e1772d3cb952d184fa80ac57fee1b35c:ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs'], { env, maxBuffer: 32 * 1024 * 1024 });
+const haveOld = old.status === 0
+  && createHash('sha256').update(old.stdout).digest('hex') === 'ec5d966e631f60b24feff6e49908a5ed14e81be13d74da08340d5d07bee5a54f';
+writeFileSync(engineBefore, haveOld ? old.stdout : `#!/usr/bin/env node
+import { spawnSync } from 'node:child_process';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+const r = spawnSync(process.execPath, [join(dirname(fileURLToPath(import.meta.url)), 'dev-flow-exit.mjs'), ...process.argv.slice(2)], { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 });
+let out = r.stdout;
+try {
+  const doc = JSON.parse(out);
+  const affected = new Set((doc.verified_findings ?? []).filter((f) => f.provenance_reason).map((f) => f.id));
+  for (const f of [...(doc.verified_findings ?? []), ...(doc.rounds ?? []).flatMap((x) => x.findings)]) {
+    if (affected.has(f.id)) { f.provenance_status = 'unverified'; f.verified_provenance = 'original'; delete f.provenance_reason; }
+  }
+  doc.corrections = (doc.corrections ?? []).filter((c) => !affected.has(c.finding_id));
+  out = JSON.stringify(doc);
+} catch { /* not a verification document */ }
+process.stdout.write(out); process.stderr.write(r.stderr); process.exitCode = r.status;
+`, { mode: 0o755 });
+
+// One review-only run with real writers.
+const newRun = (label, reviewCap) => {
+  const repo = join(root, label), branch = `2534-${label}`;
+  const g = initRepo(repo);
+  const registry = read(join(source, 'agent-registry.json'));
+  registry.trusted_orchestrator_actor_ids = [12345];
+  put(join(repo, 'agent-registry.json'), registry);
+  const policyText = readFileSync(join(source, '.devflow.toml'), 'utf8').replace(/(\[rounds\.thorough\]\n)([\s\S]*?)(?=\n\[)/, (_, heading, table) =>
+    heading + table.replace(/^challenge\s*=\s*\d+/m, 'challenge = 0').replace(/^review\s*=\s*\d+/m, `review = ${reviewCap}`).replace(/^integration\s*=\s*\d+/m, 'integration = 0'));
+  writeFileSync(join(repo, '.devflow.toml'), policyText);
+  cpSync(join(source, '.gitleaks.toml'), join(repo, '.gitleaks.toml'));
+  writeFileSync(join(repo, 'design.md'), 'a design\n');
+  writeFileSync(join(repo, 'swap.js'), 'first();\nstep_a();\nstep_b();\nlast();\n');
+  g('add', '.'); g('commit', '-qm', 'base');
+  const base = g('rev-parse', 'HEAD');
+  g('remote', 'add', 'origin', 'https://github.com/example/repo');
+  g('update-ref', 'refs/remotes/origin/main', base);
+  g('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
+  g('switch', '-qc', branch);
+  writeFileSync(join(repo, 'feature.js'), 'feature();\n');
+  g('add', '.'); g('commit', '-qm', 'feat: change');
+  const resolved = exec(process.execPath, [skill('dev-flow-support/assets/devflow-policy.mjs'), 'resolve', '--policy', '.devflow.toml', '--registry', 'agent-registry.json', '--json', '--rigor', 'thorough'], repo);
+  assert.ok([0, 3].includes(resolved.status), resolved.stderr);
+  const policyFile = join(root, `${label}-policy.json`);
+  writeFileSync(policyFile, resolved.stdout);
+  const finder = JSON.parse(resolved.stdout).stages.review.finders[0];
+  const runId = `run-2534-${label}`, slate = `solo-${runId}`, session = 'fixture';
+  const token = sh(process.execPath, [writer, 'lock', 'acquire', '--slate', slate, '--session', session, '--issues', '2534'], repo);
+  const identity = JSON.parse(sh(process.execPath, [writer, 'solo-init', '--owner-token', token, '--session', session, '--run-id', runId, '--issue', '2534',
+    '--title', 'fixture', '--url', 'https://github.com/example/repo/issues/2534', '--branch', branch, '--base', base, '--policy', policyFile,
+    '--actor-id', '12345', '--strategy-source', 'default_strategy'], repo));
+  const dir = identity.record_directory, runFile = join(dir, 'run.json');
+  const write = (command, ...a) => sh(process.execPath, [writer, command, '--owner-token', token, '--slate', slate, '--session', session, '--run-id', runId, ...a], repo);
+  write('transition', '--stage', 'claim');
+  for (const stage of ['implement', 'verify', 'review']) write('transition', '--stage', stage, '--exit', 'fixture');
+  put(data, { toolHead, base, branch, registry, head: g('rev-parse', 'HEAD'), prBody: 'Fixture.\n\n## Deferred findings\n\nNone.\n', comments: [] });
+  const finding = (round, n, fields) => ({ id: `review-r${round}-${finder}-${n}`, line: null, class: 'design', provenance: 'original', fingerprint: 'new', priority: 'P2', recommended_disposition: 'decline', evidence: 'fixture', ...fields });
+  const record = (round, findings, disposition, engine = null) => {
+    const head = g('rev-parse', 'HEAD'), pass = join(root, `${label}-r${round}.pass.json`), adj = join(root, `${label}-r${round}.adj.json`);
+    const count = (p) => findings.filter((f) => f.priority === p).length;
+    put(pass, { schema: 2, role: 'reviewer', status: 'completed', head, produced_at: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
+      producer: { harness: 'codex-cli', model: 'fixture-model', tier: 'apex' }, run: { run_id: runId, initiated_by: 'human' },
+      payload: { stage: 'review', round, reviewed_head: head, finder, slot: finder, findings, counts: { P0: 0, P1: count('P1'), P2: count('P2'), P3: 0 } } });
+    put(adj, { schema: 2, run_id: runId, stage: 'review', round, reviewed_head: head, adjudications: findings.map((f) => ({ finding_id: f.id,
+      reviewer_priority: f.priority, adjudicated_priority: f.priority, disposition, reason: 'fixture', evidence: 'fixture', override: null })) });
+    const r = exec('bash', [skill('review/assets/record-pass.sh'), '--repo-root', repo, '--slate', slate, '--session', session, '--run-id', runId, '--pass', pass,
+      '--head', head, '--policy', join(repo, '.devflow.toml'), '--adjudication', adj, ...(engine ? ['--exit-engine', engine] : [])], repo, { RUN_RECORD_OWNER_TOKEN: token });
+    assert.ok([0, 20, 25].includes(r.status), `${label} r${round}: ${r.status} ${r.stdout}${r.stderr}`);
+    return head;
+  };
+  const verified = (file) => new Map(read(join(dir, file)).verified_findings.map((f) => [f.id, f]));
+  // The projection a session builds: retained passes with verified values.
+  const projection = (stage, round, head) => {
+    const facts = stage === 'review' ? verified('verdict.json') : new Map();
+    const passes = readdirSync(join(dir, 'passes')).filter((f) => f.startsWith(`${stage}-r${round}-`)).map((f) => read(join(dir, 'passes', f)));
+    for (const pass of passes) for (const f of pass.payload.findings) Object.assign(f, { provenance: facts.get(f.id).verified_provenance, fingerprint: facts.get(f.id).verified_fingerprint });
+    return { run_id: runId, stage, round, reviewed_head: head, passes, adjudication: read(join(dir, 'adjudications', `${stage}-r${round}.json`)) };
+  };
+  const publish = (stage, round, head, doc, role = 'reviewer') => {
+    const marker = join(root, `${label}-${stage}-${round}.marker.json`), body = join(root, `${label}-${stage}-${round}.md`);
+    put(marker, { run_id: runId, stage, round, sequence: 1, destination: 'issue' });
+    writeFileSync(body, `\`\`\`json\n${JSON.stringify(doc, null, 2)}\n\`\`\`\n`);
+    return exec('bash', [skill('review/assets/post-evidence.sh'), '--repo', 'example/repo', '--repo-root', repo, '--tool-repo', tools, '--run', runFile,
+      '--branch', branch, '--generation', String(identity.generation), '--active-state', identity.active_state_path, '--head', head, '--actor-id', '12345',
+      '--role', role, '--finder', role === 'reviewer' ? finder : role, '--issue', '2534', '--marker-file', marker, '--body-file', body, '--scratch-dir', root], repo);
+  };
+  const recover = (round, head) => exec(process.execPath, [skill('review/assets/prove-retained-origin.mjs'), '--repo-root', repo, '--tool-repo', tools,
+    '--run', runFile, '--stage', 'review', '--round', String(round), '--head', head], repo);
+  const commit = (files, message) => {
+    for (const [name, text] of Object.entries(files)) writeFileSync(join(repo, name), text);
+    g('add', '.'); g('commit', '-qm', message);
+  };
+  return { repo, dir, runFile, runId, identity, finding, record, verified, projection, publish, recover, commit, write };
+};
+const comments = () => read(data).comments;
+
+// 1. A null line in round 1: receipt, verification, publication, handoff check.
+{
+  const r = newRun('null-line', 1);
+  const f = r.finding(1, 1, { path: 'design.md' });
+  const head = r.record(1, [f], 'decline');
+  assert.equal(read(join(r.dir, 'passes', readdirSync(join(r.dir, 'passes'))[0])).payload.findings[0].line, null, 'the receipted pass keeps the null line');
+  for (const file of ['verification.review.json', 'verdict.json']) {
+    assert.deepEqual(r.verified(file).get(f.id), { id: f.id, provenance_status: 'verified', verified_provenance: 'original', fingerprint_status: 'verified', verified_fingerprint: 'new' });
+  }
+  const digest = `sha256:${createHash('sha256').update(readFileSync(r.runFile)).digest('hex')}`;
+  r.write('transition', '--stage', 'security', '--exit', 'capped-clean: round 1', '--from-stage', 'review', '--record-digest', digest, '--generation', String(r.identity.generation));
+  r.write('transition', '--stage', 'integration', '--exit', 'security clean');
+  r.write('bind-pr', '--number', '7', '--url', 'https://github.com/example/repo/pull/7');
+  const at = new Date().toISOString();
+  const integrator = join(root, 'integrator.json'), integratorAdj = join(root, 'integrator-adj.json');
+  put(integrator, { schema: 2, role: 'integrator', status: 'completed', head, produced_at: at, producer: { harness: 'codex-cli', model: 'fixture-model', tier: 'economy' },
+    run: { run_id: r.runId, initiated_by: 'human' }, payload: { checks: [{ name: 'verify', bucket: 'pass', run_id: '1', required: true }], codex_cycle: null,
+      integration_round: 1, findings: [], unanswered_thread_roots: [], settled_at: at, verdict: 'clean', applied_dispositions: [] } });
+  r.write('receipt', '--pass', integrator);
+  put(integratorAdj, { schema: 2, run_id: r.runId, stage: 'integration', round: 1, reviewed_head: head, adjudications: [] });
+  r.write('adjudicate', '--file', integratorAdj);
+  const posted = r.publish('integration', 1, head, r.projection('integration', 1, head), 'integrator');
+  assert.equal(posted.status, 0, posted.stderr);
+
+  const gate = () => {
+    const g = exec('bash', [skill('integrate/assets/readiness-gate.sh'), 'check', '--repo', 'example/repo', '--pr', '7', '--head', head, '--record', r.dir,
+      '--integrator-result', join(r.dir, 'passes/integration-r1-integrator.json'), '--integration-cap', '0', '--remediation-cap', '4'], r.repo);
+    assert.ok(g.stdout.trim(), g.stderr);
+    return JSON.parse(g.stdout);
+  };
+  const before = gate();
+  assert.equal(before.condition, 'evidence-marker-missing', JSON.stringify(before));
+  assert.match(JSON.stringify(before), /review round 1/, 'only the null-line round is still unpublished');
+  const evidence = r.publish('review', 1, head, r.projection('review', 1, head));
+  assert.equal(evidence.status, 0, evidence.stderr);
+  assert.match(comments().at(-1).body, /"line": null/);
+  assert.equal(gate().condition, 'ready');
+  console.log('PASS: a round with a null-line finding is receipted, verified and published, and passes the handoff check');
+}
+
+// 2. A round the engine of before this change refused recovers and publishes.
+const swapThenReport = (label, engine) => {
+  const r = newRun(label, 4);
+  r.record(1, [r.finding(1, 1, { path: 'feature.js', line: 1, class: 'correctness', priority: 'P1', recommended_disposition: 'fix' })], 'fix');
+  r.commit({ 'swap.js': 'first();\nstep_b();\nstep_a();\nlast();\n', 'feature.js': 'feature(1);\n' }, 'fix: round 1');
+  const findings = [
+    r.finding(2, 1, { path: 'swap.js', line: 2 }),
+    r.finding(2, 2, { path: 'swap.js' }),
+    r.finding(2, 3, { path: 'swap.js', line: 3, provenance: 'round:1' }),
+    r.finding(2, 4, { path: 'design.md', line: 1 }),
+  ];
+  const head = r.record(2, findings, 'decline', engine);
+  return { r, findings, head };
+};
+{
+  const { r, findings, head } = swapThenReport('refused', engineBefore);
+  const [swapped, pathOnly, claimed, proven] = findings;
+  const old = r.verified('verdict.json');
+  for (const f of [swapped, pathOnly, claimed]) assert.equal(old.get(f.id).provenance_status, 'unverified', `the old engine left ${f.id} open`);
+  assert.equal(old.get(proven.id).provenance_status, 'verified');
+  const kept = ['passes', 'adjudications'].map((d) => readdirSync(join(r.dir, d)).map((f) => readFileSync(join(r.dir, d, f), 'utf8')));
+  const refused = r.publish('review', 2, head, r.projection('review', 2, head));
+  assert.equal(refused.status, 2);
+  assert.match(refused.stderr, /recover retained round before publication/);
+  assert.equal(comments().length, 0);
+
+  const recovered = r.recover(2, head);
+  assert.equal(recovered.status, 0, recovered.stderr);
+  const doc = JSON.parse(recovered.stdout);
+  assert.deepEqual(doc.projection.findingAttributions.map((a) => [a.id, a.provenance, a.provenance_status]), [
+    [swapped.id, 'round:1', 'corrected'], [pathOnly.id, 'round:1', 'corrected'], [claimed.id, 'round:1', 'verified'], [proven.id, 'original', 'verified'],
+  ]);
+  for (const id of [swapped.id, pathOnly.id]) {
+    assert.match(doc.recovered_findings.find((x) => x.finding_id === id).provenance_correction_reason, /round 1's fix is the latest that could have introduced/);
+  }
+  const published = r.publish('review', 2, head, doc.projection);
+  assert.equal(published.status, 0, published.stderr);
+  assert.equal(comments().length, 1);
+  assert.equal(read(r.runFile).evidence_comments.at(-1).marker.round, 2);
+  assert.deepEqual(['passes', 'adjudications'].map((d) => readdirSync(join(r.dir, d)).map((f) => readFileSync(join(r.dir, d, f), 'utf8'))), kept, 'the retained round is unchanged');
+
+  // A retained ledger that conflicts with Git still refuses.
+  writeFileSync(join(r.dir, 'history.review.json'), '[]\n');
+  const conflicting = r.recover(2, head);
+  assert.equal(conflicting.status, 2);
+  assert.match(conflicting.stderr, /conflicts with immutable Git diffs/);
+  console.log(`PASS: a round refused by the ${haveOld ? 'previous' : 'simulated previous'} engine recovers and publishes with the decided origin`);
+}
+
+// 3. The reason of a decided origin is part of the record every reader compares.
+{
+  const { r, findings, head } = swapThenReport('decided', null);
+  const [swapped, pathOnly, claimed, proven] = findings;
+  const verdict = r.verified('verdict.json');
+  assert.deepEqual(verdict, r.verified('verification.review.json'), 'both records carry the same facts');
+  for (const f of [swapped, pathOnly, claimed]) {
+    assert.equal(verdict.get(f.id).verified_provenance, 'round:1');
+    assert.match(verdict.get(f.id).provenance_reason, /could have introduced/);
+  }
+  assert.equal(verdict.get(claimed.id).provenance_status, 'verified');
+  assert.equal(Object.hasOwn(verdict.get(proven.id), 'provenance_reason'), false, 'a proven origin has no reason');
+  // corrections[] keeps its meaning: mismatches only.
+  assert.deepEqual(read(join(r.dir, 'verdict.json')).corrections.map((c) => c.finding_id).sort(), [swapped.id, pathOnly.id].sort());
+
+  // Mark the proven finding as an older engine might have left it. Recovery
+  // then reads records in which decided origins and an open one stand together.
+  const files = ['verdict.json', 'verification.review.json'];
+  const original = files.map((f) => readFileSync(join(r.dir, f)));
+  const openProven = (doc) => {
+    for (const list of [doc.verified_findings, ...(doc.rounds ?? []).map((x) => x.findings)]) for (const f of list) if (f.id === proven.id) f.provenance_status = 'unverified';
+    return doc;
+  };
+  for (const f of files) put(join(r.dir, f), openProven(read(join(r.dir, f))));
+  const recovered = r.recover(2, head);
+  assert.equal(recovered.status, 0, recovered.stderr);
+  assert.deepEqual(JSON.parse(recovered.stdout).recovered_findings.map((x) => x.finding_id), [proven.id]);
+  const differs = read(join(r.dir, 'verdict.json'));
+  delete differs.verified_findings.find((f) => f.id === swapped.id).provenance_reason;
+  put(join(r.dir, 'verdict.json'), differs);
+  const disagreeing = r.recover(2, head);
+  assert.equal(disagreeing.status, 2);
+  assert.match(disagreeing.stderr, new RegExp(`disagree on finding ${swapped.id}`));
+
+  files.forEach((f, i) => writeFileSync(join(r.dir, f), original[i]));
+  const published = r.publish('review', 2, head, r.projection('review', 2, head));
+  assert.equal(published.status, 0, published.stderr);
+  console.log('PASS: the reason of a decided origin is compared by publication and recovery, and a proven origin has none');
+}
+JS
