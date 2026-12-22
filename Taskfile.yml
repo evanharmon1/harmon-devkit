@@ -470,6 +470,7 @@ tasks:
       - test:plan-revise
       - test:slate-input
       - test:status-board
+      - test:overlap-preview
       - test:session-preflight
       - test:devflow-conformance
       - test:devflow-finders
@@ -558,6 +559,11 @@ tasks:
     desc: Snapshot and invariant tests for the read-only orchestrator status board renderer
     cmds:
       - ./ai/skills/universal/orchestrate/assets/test-status-board.sh
+
+  test:overlap-preview:
+    desc: Snapshot and refusal tests for the read-only file-overlap preview (offline, fake gh)
+    cmds:
+      - ./ai/skills/universal/orchestrate/assets/test-overlap-preview.sh
 
   test:session-preflight:
     desc: Unit-test the shared kickoff/orchestrate session preflight script (offline, stubbed tools)
