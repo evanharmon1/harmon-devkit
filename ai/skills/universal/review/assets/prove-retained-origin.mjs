@@ -8,7 +8,7 @@
 // imports repo code or runs recovery logic from a working tree.
 
 import { createHash } from 'node:crypto'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import {
   chmodSync,
   existsSync,
@@ -22,6 +22,7 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 
 export const MAX_FILE_BYTES = 2 * 1024 * 1024
@@ -31,6 +32,19 @@ export const RECOVERY_KIND = 'trusted-closure-round-recovery'
 
 const MAX_GIT_BUFFER = 16 * 1024 * 1024
 export const GIT_NETWORK_TIMEOUT_MS = 30_000
+// How long the launcher waits for the recovery worker: 600 s. The stated worst
+// case is the largest counts at their measured cost (2026-12-22):
+//   - 120 s: the exit engine's full limit (EXIT_ENGINE_TIMEOUT_MS in the worker);
+//   - 35 s: local work outside the engine for 128 commits, 64 rounds with two
+//     finders each, and about 1000 changed files (a Git call took 4 to 10 ms, a
+//     validator run at most 110 ms);
+//   - 445 s: what is left for downloads in a partial clone, about 380 at the
+//     slowest measured 1.2 s, or 14 that each nearly reach the 30 s Git limit.
+// The sum of all per-call limits is not used: over 500 calls make it hours.
+export const RECOVERY_WORKER_TIMEOUT_MS = 20 * GIT_NETWORK_TIMEOUT_MS
+// How long an ended process group may take to disappear.
+const GROUP_EXIT_GRACE_MS = 5000
+const INTERRUPTS = ['SIGINT', 'SIGTERM', 'SIGHUP']
 const CONFIDENCE_STAGES = new Set(['challenge', 'review'])
 const VALID_STATUSES = new Set(['verified', 'corrected', 'unverified'])
 const SHA40 = /^[0-9a-f]{40}$/
@@ -391,6 +405,86 @@ function extractTrustedClosure(toolRepoArg, verifierRef = null) {
   }
 }
 
+// Runs the worker as the leader of its own process group and settles only once
+// that group is gone, because the caller then releases the publication lock.
+// Whatever ends the wait (the worker's exit, the bound, the output limit or a
+// signal), the whole group is ended: a timeout inside the worker reaches only
+// its direct child, and that child's own children stay in this group.
+// A process that starts its own session leaves the group and is not reached.
+async function runWorkerGroup(args, { timeout, maxBuffer, ...options }) {
+  const result = { status: null, stdout: '', stderr: '', error: null, timedOut: false, interrupt: null, groupGone: true }
+  let child
+  let endWait
+  const waitOver = new Promise((done) => { endWait = done })
+  // False once no process is left in the group.
+  const signalGroup = (name) => {
+    if (child?.pid === undefined) return false
+    try { return process.kill(-child.pid, name) }
+    catch (error) { return error.code !== 'ESRCH' }
+  }
+  let forceTimer
+  const onInterrupt = (name) => {
+    if (result.interrupt) return
+    result.interrupt = name
+    signalGroup(name)
+    forceTimer = setTimeout(endWait, GROUP_EXIT_GRACE_MS)
+  }
+  // Installed before the spawn, so no signal can end the launcher in between.
+  for (const name of INTERRUPTS) process.on(name, onInterrupt)
+  let boundTimer
+  let drainTimer
+  try {
+    child = spawn(process.execPath, args, { ...options, detached: true, stdio: ['ignore', 'pipe', 'pipe'] })
+    let endDrain
+    const drained = new Promise((done) => { endDrain = done })
+    child.once('close', endDrain)
+    child.once('error', (error) => { result.error ??= error; endWait() })
+    child.once('exit', (code) => { result.status = code; endWait() })
+    const capture = (stream) => {
+      const chunks = []
+      let size = 0
+      stream.on('error', (error) => { result.error ??= error; endWait() })
+      stream.on('data', (chunk) => {
+        if (size > maxBuffer) return
+        size += chunk.length
+        chunks.push(chunk)
+        if (size > maxBuffer) {
+          result.error ??= new Error(`recovery worker output exceeded ${maxBuffer} bytes`)
+          endWait()
+        }
+      })
+      return () => Buffer.concat(chunks).subarray(0, maxBuffer).toString('utf8')
+    }
+    const stdout = capture(child.stdout)
+    const stderr = capture(child.stderr)
+    boundTimer = setTimeout(() => { result.timedOut = true; endWait() }, timeout)
+
+    await waitOver
+    clearTimeout(boundTimer)
+    const graceEnd = performance.now() + GROUP_EXIT_GRACE_MS
+    result.groupGone = !signalGroup('SIGKILL')
+    while (!result.groupGone && performance.now() < graceEnd) {
+      await delay(10)
+      result.groupGone = !signalGroup('SIGKILL')
+    }
+    // Read what the worker wrote. Only a process outside the group can still
+    // hold the pipes open, so this wait shares the same grace period.
+    drainTimer = setTimeout(endDrain, Math.max(0, graceEnd - performance.now()))
+    await drained
+    child.stdout.destroy()
+    child.stderr.destroy()
+    child.unref()
+    result.stdout = stdout()
+    result.stderr = stderr()
+    return result
+  } finally {
+    clearTimeout(boundTimer)
+    clearTimeout(forceTimer)
+    clearTimeout(drainTimer)
+    for (const name of INTERRUPTS) process.off(name, onInterrupt)
+  }
+}
+
 export async function proveRetainedOrigin({
   repoRoot: repoRootArg,
   conductorRoot: conductorRootArg = null,
@@ -425,6 +519,7 @@ export async function proveRetainedOrigin({
   }
 
   const closure = extractTrustedClosure(normalizedToolRepo, verifierRef)
+  let interrupt = null
   try {
     const workerPath = join(closure.closureDir, WORKER_REL_PATH)
     const workerArgs = [
@@ -441,12 +536,20 @@ export async function proveRetainedOrigin({
     ]
     if (findingId !== null) workerArgs.push('--finding', findingId)
     if (redactNarrative) workerArgs.push('--redact-narrative')
-    const res = spawnSync(process.execPath, workerArgs, {
+    const res = await runWorkerGroup(workerArgs, {
       cwd: closure.closureDir,
       env: childEnv(),
-      encoding: 'utf8',
       maxBuffer: MAX_GIT_BUFFER,
+      timeout: RECOVERY_WORKER_TIMEOUT_MS,
     })
+    interrupt = res.interrupt
+    const leftover = res.groupGone ? '' : '; some of its processes could not be ended'
+    if (interrupt) fail(`recovery for ${stage} round ${round} was interrupted by ${interrupt}${leftover}`)
+    // Never echo the output of a worker that was stopped (Invariant 11).
+    if (res.timedOut) {
+      fail(`recovery for ${stage} round ${round} was stopped after ${RECOVERY_WORKER_TIMEOUT_MS}ms${leftover}`)
+    }
+    if (leftover) fail(`recovery for ${stage} round ${round} ended${leftover}`)
     if (res.error || res.status !== 0) {
       const detail = (res.stderr || res.error?.message || '').trim()
       fail(detail.replace(/^recover-retained-round:\s*/, '') || `recovery worker failed (exit ${res.status ?? 'unknown'})`)
@@ -454,6 +557,8 @@ export async function proveRetainedOrigin({
     return JSON.parse(res.stdout)
   } finally {
     rmSync(closure.closureDir, { recursive: true, force: true })
+    // The handlers are gone, so this ends the launcher as the signal would have.
+    if (interrupt) process.kill(process.pid, interrupt)
   }
 }
 

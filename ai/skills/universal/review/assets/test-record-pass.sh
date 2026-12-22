@@ -9,7 +9,7 @@ node --input-type=module - "$asset_dir" "$test_tmp" <<'JS'
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync, mkdirSync, cpSync, existsSync, readdirSync, renameSync, chmodSync, rmSync, realpathSync } from 'node:fs';
 import { join, dirname } from 'node:path';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 const [assets, tmp] = process.argv.slice(2);
 const source = join(assets, '../../../../..');
@@ -710,6 +710,40 @@ console.log('PASS: detached exact-head trusted finder execution, default and pin
   tg('add', '-A'); tg('commit', '-qm', 'v0.85.2 short network-timeout closure for branchHead test');
   tg('tag', '-a', 'v0.85.2-branch-timeout', '-m', 'release v0.85.2-branch-timeout');
 
+  // Commit 1d (v0.85.3-processes): worker and engine misbehave as FIXTURE_RECOVERY asks (harmon-devkit#2557).
+  // Each process records its pid in FIXTURE_PIDS; the shell and its sleep ignore the forwarded signals.
+  const processFixture = (role, body) => `#!/usr/bin/env node
+if (process.env.FIXTURE_RECOVERY && process.argv[1]?.endsWith(${JSON.stringify(role === 'engine' ? 'dev-flow-exit.mjs' : 'recover-retained-round.mjs')})) {
+  const { spawn: fxSpawn, spawnSync: fxSpawnSync } = await import('node:child_process');
+  const { existsSync: fxExists, writeFileSync: fxWrite, renameSync: fxRename } = await import('node:fs');
+  const mode = process.env.FIXTURE_RECOVERY, pids = process.env.FIXTURE_PIDS;
+  const record = (name) => { fxWrite(pids + '/' + name + '.tmp', String(process.pid)); fxRename(pids + '/' + name + '.tmp', pids + '/' + name); };
+  const tree = 'trap "" TERM INT HUP; sleep 120 & echo $! >"$0/g.tmp"; mv "$0/g.tmp" "$0/grandchild"; echo $$ >"$0/c.tmp"; mv "$0/c.tmp" "$0/child"; wait';
+  const nap = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+${body}
+}
+`;
+  const processWorkerSource = realWorkerBytes.toString('utf8').replace(/^#!\/usr\/bin\/env node\n/, () => processFixture('worker', `
+  record('worker');
+  if (mode === 'never-ends') {
+    process.stdout.write('UNIQUE_STOPPED_WORKER_STDOUT_TOKEN\\n'); process.stderr.write('UNIQUE_STOPPED_WORKER_STDERR_TOKEN\\n');
+    fxSpawnSync('bash', ['-c', tree, pids], { stdio: 'ignore' });
+  }
+  if (mode === 'flood') { process.stdout.write(Buffer.alloc(17 * 1024 * 1024, 120)); await new Promise((done) => setTimeout(done, 120_000)); }
+  if (mode === 'slow') nap(Number(process.env.FIXTURE_NAP_MS));
+  // Holds the worker's output pipes open as well as staying alive.
+  if (mode === 'background') { fxSpawn('bash', ['-c', tree, pids], { stdio: 'inherit' }).unref(); while (!fxExists(pids + '/child')) nap(20); }`)).replace(
+    /^export const EXIT_ENGINE_TIMEOUT_MS = 4 \* GIT_NETWORK_TIMEOUT_MS$/m,
+    'export const EXIT_ENGINE_TIMEOUT_MS = Number(process.env.FIXTURE_LIMIT_MS ?? 4 * GIT_NETWORK_TIMEOUT_MS)',
+  );
+  assert.match(processWorkerSource, /FIXTURE_LIMIT_MS \?\? 4/);
+  writeFileSync(toolWorkerPath, processWorkerSource, { mode: 0o755 });
+  writeFileSync(toolExitPath, realExitBytes.toString('utf8').replace(/^#!\/usr\/bin\/env node\n/, () => processFixture('engine', `
+  if (mode === 'engine-waits') { record('engine'); fxSpawnSync('bash', ['-c', tree, pids], { stdio: 'ignore' }); }`)), { mode: 0o755 });
+  writeFileSync(toolProverPath, realProverBytes, { mode: 0o755 });
+  tg('add', '-A'); tg('commit', '-qm', 'v0.85.3 closure whose processes misbehave on request');
+  tg('tag', '-a', 'v0.85.3-processes', '-m', 'release v0.85.3-processes');
+
   // Commit 2 (v0.90.0): valid closure v1 (intentionally omits .devflow.toml from toolRepo).
   writeFileSync(toolProverPath, realProverBytes, { mode: 0o755 });
   writeFileSync(toolWorkerPath, realWorkerBytes, { mode: 0o755 });
@@ -724,7 +758,7 @@ console.log('PASS: detached exact-head trusted finder execution, default and pin
   tg('add', '-A'); tg('commit', '-qm', 'v2 trusted verifier closure');
   const toolV2Commit = tg('rev-parse', 'HEAD');
   tg('remote', 'add', 'origin', toolBare);
-  tg('push', '-q', 'origin', 'main', 'refs/tags/v0.80.0', 'refs/tags/v0.85.0-fail', 'refs/tags/v0.85.1-timeout', 'refs/tags/v0.85.2-branch-timeout', 'refs/tags/v0.90.0');
+  tg('push', '-q', 'origin', 'main', 'refs/tags/v0.80.0', 'refs/tags/v0.85.0-fail', 'refs/tags/v0.85.1-timeout', 'refs/tags/v0.85.2-branch-timeout', 'refs/tags/v0.85.3-processes', 'refs/tags/v0.90.0');
 
   // Non-ancestor lane branch + tag on origin.
   tg('switch', '-qc', 'lane-branch-untrusted');
@@ -1090,6 +1124,150 @@ console.log('PASS: detached exact-head trusted finder execution, default and pin
     assert.doesNotMatch(branchTimeoutRes.stderr, /ETIMEDOUT|rev-parse/);
   }
   console.log('PASS: recovery gitRaw default/override timeouts, branchHead timeout, and exit-engine timeout with silent output');
+
+  // Nothing a recovery started outlives the launcher (harmon-devkit#2557).
+  // Durations use the monotonic clock; the only fixed wait is the slow recovery's own.
+  {
+    const proverSource = readFileSync(prover, 'utf8');
+    const variant = (name, pattern, replacement) => {
+      const path = join(tmp, name), text = proverSource.replace(pattern, () => replacement);
+      assert.notEqual(text, proverSource, `${name}: expected the constant`);
+      writeFileSync(path, text, { mode: 0o755 });
+      return path;
+    };
+    let attempts = 0;
+    const start = (mode, extra = {}) => {
+      const dir = join(tmp, `processes-${attempts += 1}-${mode}`);
+      const pids = join(dir, 'pids'), scratch = join(dir, 'tmp');
+      mkdirSync(pids, { recursive: true }); mkdirSync(scratch);
+      return { pids, scratch, env: { ...env, TMPDIR: scratch, FIXTURE_RECOVERY: mode, FIXTURE_PIDS: pids, ...extra } };
+    };
+    const launcherArgs = (launcher) => [launcher, '--repo-root', ok.sRepo, '--tool-repo', toolRepo, '--verifier-ref', 'v0.85.3-processes',
+      '--run', join(ok.sDir, 'run.json'), '--stage', 'review', '--round', '3', '--head', ok.h3];
+    const recover = (launcher, fixture, nodeArgs = []) => spawnSync(process.execPath, [...nodeArgs, ...launcherArgs(launcher)],
+      { cwd: ok.sRepo, env: fixture.env, encoding: 'utf8', timeout: 90_000, maxBuffer: 64 * 1024 * 1024 });
+    const recorded = (fixture, names) => names.every((name) => existsSync(join(fixture.pids, name)));
+    // A zombie has ended; only its parent has not collected it yet.
+    const running = (fixture) => readdirSync(fixture.pids).filter((name) => {
+      const pid = readFileSync(join(fixture.pids, name), 'utf8').trim();
+      const state = spawnSync('ps', ['-o', 'stat=', '-p', pid], { encoding: 'utf8' }).stdout.trim();
+      return state !== '' && !state.startsWith('Z');
+    });
+    const assertAllEnded = (fixture, names, label) => {
+      const left = running(fixture);
+      for (const name of left) { try { process.kill(Number(readFileSync(join(fixture.pids, name), 'utf8')), 'SIGKILL'); } catch {} }
+      assert.deepEqual(readdirSync(fixture.pids).sort(), [...names].sort(), `${label}: every process started`);
+      assert.deepEqual(left, [], `${label}: no process is left running`);
+      assert.deepEqual(readdirSync(fixture.scratch).filter((name) => name.startsWith('devflow-recovery-closure-')), [], `${label}: closure removed`);
+    };
+    // A loaded host can reach a short limit before the whole tree has started, so lengthen it until it has.
+    const recoverPastLimit = (launcher, mode, names) => {
+      for (const limit of [1500, 6000, 24_000]) {
+        const fixture = start(mode, { FIXTURE_LIMIT_MS: String(limit) });
+        const res = recover(launcher, fixture);
+        if (recorded(fixture, names) || limit === 24_000) return { fixture, res, limit };
+        assertAllEnded(fixture, readdirSync(fixture.pids), `${mode} before its tree started`);
+      }
+    };
+
+    // The engine's own deadline: the worker ends only the engine; the launcher ends the rest.
+    {
+      const names = ['worker', 'engine', 'child', 'grandchild'];
+      const { fixture, res, limit } = recoverPastLimit(prover, 'engine-waits', names);
+      assertAllEnded(fixture, names, 'engine deadline');
+      assert.equal(res.status, 2, res.stderr);
+      assert.equal(res.stderr, `prove-retained-origin: trusted verifier timed out for review round 3 after ${limit}ms\n`);
+    }
+    // A worker that never ends is stopped at the launcher's bound.
+    {
+      const boundedProver = variant('bounded-prover.mjs',
+        /^export const RECOVERY_WORKER_TIMEOUT_MS = 20 \* GIT_NETWORK_TIMEOUT_MS$/m,
+        'export const RECOVERY_WORKER_TIMEOUT_MS = Number(process.env.FIXTURE_LIMIT_MS)');
+      const names = ['worker', 'child', 'grandchild'];
+      const { fixture, res, limit } = recoverPastLimit(boundedProver, 'never-ends', names);
+      assertAllEnded(fixture, names, 'launcher bound');
+      assert.equal(res.status, 2, res.stderr);
+      assert.equal(res.stdout, '');
+      assert.equal(res.stderr, `prove-retained-origin: recovery for review round 3 was stopped after ${limit}ms\n`);
+    }
+    // A recovery slower than one Git limit is not ended: the bound stays the shipped multiple of a shorter limit.
+    {
+      const gitLimit = 3000;
+      const slowProver = variant('slow-prover.mjs', /^export const GIT_NETWORK_TIMEOUT_MS = 30_000$/m, `export const GIT_NETWORK_TIMEOUT_MS = ${gitLimit}`);
+      const fixture = start('slow', { FIXTURE_NAP_MS: String(gitLimit + 500) });
+      const began = performance.now();
+      const res = recover(slowProver, fixture);
+      assert.equal(res.status, 0, res.stderr);
+      assert.ok(performance.now() - began > gitLimit, 'the recovery must outlast one Git limit');
+      assert.equal(JSON.parse(res.stdout).recovered_findings.length, 2);
+      assertAllEnded(fixture, ['worker'], 'slow recovery');
+    }
+    // A worker that succeeds but leaves a child holding its output pipes.
+    {
+      const fixture = start('background');
+      const res = recover(prover, fixture);
+      assertAllEnded(fixture, ['worker', 'child', 'grandchild'], 'background child');
+      assert.equal(res.status, 0, res.stderr);
+      assert.equal(JSON.parse(res.stdout).recovered_findings.length, 2);
+    }
+    // A signal to the launcher alone reaches the group, and the launcher ends by that signal.
+    for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
+      const names = ['worker', 'child', 'grandchild'];
+      const fixture = start('never-ends');
+      const launcher = spawn(process.execPath, launcherArgs(prover), { cwd: ok.sRepo, env: fixture.env, stdio: 'ignore' });
+      const exited = new Promise((done) => launcher.once('exit', (code, by) => done({ code, by })));
+      const deadline = performance.now() + 60_000;
+      while (!recorded(fixture, names) && launcher.exitCode === null && performance.now() < deadline) await new Promise((done) => setTimeout(done, 20));
+      launcher.kill(signal);
+      const outcome = await exited;
+      assertAllEnded(fixture, names, signal);
+      assert.deepEqual(outcome, { code: null, by: signal });
+    }
+    // The output limit still applies, and a worker that cannot start still fails.
+    {
+      const fixture = start('flood');
+      const res = recover(prover, fixture);
+      assertAllEnded(fixture, ['worker'], 'output limit');
+      assert.equal(res.status, 2);
+      assert.equal(res.stdout, '');
+      assert.match(res.stderr, /^prove-retained-origin: recovery worker output exceeded 16777216 bytes\n$/);
+      const unstarted = start('never-ends');
+      const missing = recover(prover, unstarted, ['--import', 'data:text/javascript,process.execPath="/nonexistent/node"']);
+      assertAllEnded(unstarted, [], 'unstartable worker');
+      assert.equal(missing.status, 2);
+      assert.match(missing.stderr, /^prove-retained-origin: .*\/nonexistent\/node ENOENT\n$/);
+    }
+    console.log('PASS: engine deadline, launcher bound, background child, SIGTERM/SIGINT/SIGHUP, output limit, and start failure leave no recovery process; a slow recovery completes');
+
+    // Ordinary publication starts no process at all. The hook records every start; the recovery is the positive control.
+    const hook = join(tmp, 'record-process-starts.mjs'), starts = join(tmp, 'process-starts');
+    writeFileSync(hook, `import cp from 'node:child_process';
+      import { appendFileSync } from 'node:fs';
+      import { syncBuiltinESMExports } from 'node:module';
+      for (const name of ['spawn', 'spawnSync', 'execFile', 'execFileSync', 'exec', 'execSync', 'fork']) {
+        const real = cp[name];
+        cp[name] = (...args) => { appendFileSync(process.env.PROCESS_STARTS, name + '\\n'); return real(...args); };
+      }
+      syncBuiltinESMExports();`);
+    const countStarts = (args) => {
+      writeFileSync(starts, '');
+      const res = spawnSync(process.execPath, ['--import', hook, ...args], { cwd: ok.sRepo, env: { ...env, PROCESS_STARTS: starts }, encoding: 'utf8' });
+      assert.equal(res.status, 0, res.stderr);
+      return readFileSync(starts, 'utf8').split('\n').filter(Boolean);
+    };
+    const roundOne = `review-r1-${ok.sFinder}.json`;
+    const ordinary = `const { readFileSync } = await import('node:fs');
+      const { validatePublicationProvenance } = await import(${JSON.stringify(prover)});
+      const [runDir, laneRoot, head, name] = process.argv.slice(1);
+      const pass = JSON.parse(readFileSync(runDir + '/passes/' + name, 'utf8'));
+      await validatePublicationProvenance({ runDir, runPath: runDir + '/run.json', laneRoot, stage: 'review', round: 1, head,
+        receiptedPasses: [name], adjudication: {}, projection: { passes: [pass] } });`;
+    assert.deepEqual(countStarts(['--input-type=module', '-e', ordinary, ok.sDir, ok.sRepo, ok.h1, roundOne]), [], 'ordinary publication starts no process');
+    const recoveryStarts = countStarts([prover, '--repo-root', ok.sRepo, '--tool-repo', toolRepo, '--run', join(ok.sDir, 'run.json'),
+      '--stage', 'review', '--round', '3', '--head', ok.h3]);
+    assert.equal(recoveryStarts.filter((name) => name === 'spawn').length, 1, 'a recovery starts exactly one worker');
+    console.log('PASS: ordinary publication starts no process');
+  }
   {
     const runFilePath = join(ok.sDir, 'run.json');
     const origRunBytes = readFileSync(runFilePath);
