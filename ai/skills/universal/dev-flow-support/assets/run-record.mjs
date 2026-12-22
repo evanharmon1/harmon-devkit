@@ -384,11 +384,35 @@ export function withMutex(target, fn, { timeoutMs = 15000 } = {}) {
 // `acquire_lock`, mirrored here so either language waits on, and breaks, the
 // other's: `<pointer>.lock` is linked from a claim file and stamped
 // `pid|host|uid|nonce|lstart`, where lstart is `LC_ALL=C TZ=UTC ps -o lstart=`
-// of the owner. An owner on another host or uid, or with a malformed stamp,
-// counts as live. Only PID reuse or ESRCH proves death. A failed ps alone
-// is inconclusive. Break after 20 consecutive dead observations under a
-// `<lock>.break` directory guard. test-run-record.sh pins both directions
-// against the monitor itself, so the two copies cannot drift silently.
+// of the owner. Where the system has a start time that does not follow the
+// wall clock, the nonce ends in `.t<start ticks>.<boot id>`; readers from
+// before harmon-devkit#2563 ignore the nonce. The owner is:
+//   - alive when the host or uid is foreign, or the stamp is malformed;
+//   - dead when no process has that pid (ESRCH; a failed ps is inconclusive);
+//   - decided by ticks and boot id alone when both the stamp and the running
+//     process have them, because a clock step moves lstart for good;
+//   - otherwise decided by an exact lstart comparison. An older stamp on a
+//     stepped clock can therefore still read as dead. Calling it alive instead
+//     would hold a lock for ever once its pid is reused.
+// Break after 20 consecutive dead observations under a `<lock>.break`
+// directory guard. test-run-record.sh pins both directions against the monitor
+// itself, so the two copies cannot drift silently.
+const BOOT_IDENTITY = 't[0-9]+\\.[0-9a-f-]{36}'
+const STAMPED_IDENTITY = new RegExp(`\\.(${BOOT_IDENTITY})$`)
+
+// A process's t<start ticks>.<boot id>, or '' where Linux's /proc cannot say.
+// The command name in stat may itself hold spaces and parentheses.
+function bootIdentity(pid) {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8')
+    const ticks = stat.slice(stat.lastIndexOf(')') + 1).trim().split(/\s+/)[19]
+    const identity = `t${ticks}.${readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim()}`
+    return new RegExp(`^${BOOT_IDENTITY}$`).test(identity) ? identity : ''
+  } catch {
+    return ''
+  }
+}
+
 function processStart(pid) {
   try {
     return execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], {
@@ -408,8 +432,11 @@ function readPointerLockOwner(lock) {
 }
 
 function pointerLockOwnerAlive(owner) {
-  const [pid, host, uid, , ...start] = owner.split('|')
+  const [pid, host, uid, nonce, ...start] = owner.split('|')
   if (host !== hostname() || uid !== String(process.getuid()) || !/^[0-9]+$/.test(pid ?? '') || start.join('|') === '') return true
+  const recorded = STAMPED_IDENTITY.exec(nonce)?.[1]
+  const running = recorded ? bootIdentity(pid) : ''
+  if (running !== '') return running === recorded
   const current = processStart(pid)
   if (current !== '') return current === start.join('|')
   try {
@@ -447,7 +474,9 @@ export function acquirePointerLock(pointer) {
   const lock = `${pointer}.lock`
   const start = processStart(process.pid)
   if (start === '') throw new Refusal('could not identify the pointer lock owner')
-  const owner = `${process.pid}|${hostname()}|${process.getuid()}|n${process.pid}.${randomBytes(6).toString('hex')}|${start}`
+  const identity = bootIdentity(process.pid)
+  const nonce = `n${process.pid}.${randomBytes(6).toString('hex')}${identity && `.${identity}`}`
+  const owner = `${process.pid}|${hostname()}|${process.getuid()}|${nonce}|${start}`
   const claim = `${lock}.claim.${process.pid}.${randomBytes(4).toString('hex')}`
   writeFileSync(claim, `${owner}\n`)
   try {

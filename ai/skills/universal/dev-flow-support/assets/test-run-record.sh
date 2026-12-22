@@ -5530,7 +5530,14 @@ JS
 # through publication (harmon-devkit#2437). The lock is dev-flow-monitor.sh's
 # own protocol, so each language waits on the other's live owner and breaks
 # the other's dead one; these cases pin the two copies together.
-monitor_stamp() { printf '%s|%s|%s|n%s.fixture|%s\n' "$1" "$(hostname)" "$(id -u)" "$1" "$2"; }
+# monitor_stamp PID PRINTED_START [BOOT_IDENTITY] (none: a stamp from before harmon-devkit#2563)
+monitor_stamp() { printf '%s|%s|%s|n%s.fixture%s|%s\n' "$1" "$(hostname)" "$(id -u)" "$1" "${3:+.$3}" "$2"; }
+boot_identity() {
+    local stat fields
+    stat="$(cat "/proc/$1/stat")"
+    read -ra fields <<<"${stat##*)}"
+    printf 't%s.%s\n' "${fields[19]}" "$(cat /proc/sys/kernel/random/boot_id)"
+}
 process_start() { LC_ALL=C TZ=UTC ps -o lstart= -p "$1" 2>/dev/null | sed 's/^ *//;s/ *$//'; }
 wait_for_file() {
     local attempt
@@ -5552,19 +5559,35 @@ unlock()
 JS
 # Observe real owner probes. Fail only the specified owner's lookup, never
 # the contender's own stamp. The 22nd observation is past the stale window.
+# PRINTED_START answers that lookup with a fixed start time instead.
 mkdir "$tmp/probe-bin"
 cat >"$tmp/probe-bin/ps" <<'SH'
 #!/usr/bin/env bash
 if [ "${!#}" = "$OBSERVE_PID" ]; then
+    if [ -n "${PRINTED_START:-}" ]; then
+        echo "$PRINTED_START"
+        exit 0
+    fi
     echo x >>"$PROBES"
     if [ "$(wc -l <"$PROBES")" -ge "$OBSERVATIONS" ]; then touch "$PROBES.ready"; fi
-    if [ "$OBSERVATIONS" -gt 1 ]; then exit 1; fi
+    exit 1
 fi
 exec "$REAL_PS" "$@"
 SH
-chmod +x "$tmp/probe-bin/ps"
-export REAL_PS
+# Count the monitor's reads of a watched lock, one per observation. HIDE_PROC
+# makes the boot-relative identity unavailable, as on macOS.
+cat >"$tmp/probe-bin/cat" <<'SH'
+#!/usr/bin/env bash
+case "${1:-}" in
+/proc/*) [ -z "${HIDE_PROC:-}" ] || exit 1 ;;
+"${WATCHED_LOCK:-unwatched}") echo x >>"$LOCK_READS" ;;
+esac
+exec "$REAL_CAT" "$@"
+SH
+chmod +x "$tmp/probe-bin/ps" "$tmp/probe-bin/cat"
+export REAL_PS REAL_CAT
 REAL_PS="$(command -v ps)"
+REAL_CAT="$(command -v cat)"
 (
     for language in node monitor; do
         xl="run-probe-$language"
@@ -5650,7 +5673,7 @@ REAL_PS="$(command -v ps)"
     pass "the advance breaks a dead monitor owner's pointer lock and releases its own"
 
     # Pause the real writer at the last possible point before publication.
-    # A monitor that actually probes its PID has lost the lock acquisition.
+    # A monitor that reads the writer's lock has lost the lock acquisition.
     cp "$tmp/locks-open.json" "$lk_run"
     cat >"$tmp/pause-rename.mjs" <<'JS'
 import fs from 'node:fs'
@@ -5676,13 +5699,13 @@ JS
     wait_for_file "$lk_run.paused" 'writer did not pause before rename'
     paused_pid="$(cat "$lk_run.paused")"
     [ "$(cut -d'|' -f1 "$lk_pointer.lock")" = "$paused_pid" ] || fail 'writer released the pointer lock before rename'
-    PATH="$tmp/probe-bin:$PATH" OBSERVE_PID="$paused_pid" PROBES="$tmp/bump" OBSERVATIONS=1 \
+    PATH="$tmp/probe-bin:$PATH" WATCHED_LOCK="$lk_pointer.lock" LOCK_READS="$tmp/bump.reads" \
         "$monitor" activate --active-state "$lk_pointer" --run-id "$lk" --branch "fixture-$lk" \
         --expected-predecessor "$lk" --expected-generation 2 --registry-revision "$(git -C "$repo" rev-parse HEAD)" \
         --writer feature-owner --repo-root "$repo" >"$tmp/bump.out" 2>&1 &
     activator=$!
     track_background "$activator"
-    wait_for_file "$tmp/bump.ready" 'monitor did not contend for the paused writer lock'
+    wait_for_file "$tmp/bump.reads" 'monitor did not contend for the paused writer lock'
     cmp -s "$lk_run" "$tmp/locks-open.json" || fail 'advance published before resume'
     [ "$(jq .generation "$lk_pointer")" = 2 ] || fail 'monitor bumped generation during publication'
     touch "$lk_run.resume"
@@ -5730,6 +5753,151 @@ JS
         rm "$state/runs/$xl/owner-slate"
     done
     pass "the monitor waits on a live Node pointer-lock owner and breaks a dead one's stamp"
+)
+# How a stamp identifies its owner (harmon-devkit#2563). A contender's reads of
+# the lock count its observations in either language; 25 are past the stale
+# window. watch-lock.mjs is the cat stub's counterpart for Node.
+cat >"$tmp/probe-bin/ln" <<'SH'
+#!/usr/bin/env bash
+"$REAL_LN" "$@" || exit
+if [ "${!#}" = "${PAUSE_LOCK:-}" ]; then
+    touch "$PAUSE_LOCK.held"
+    while [ ! -e "$PAUSE_LOCK.release" ]; do sleep 0.05; done
+fi
+SH
+chmod +x "$tmp/probe-bin/ln"
+export REAL_LN
+REAL_LN="$(command -v ln)"
+cat >"$tmp/watch-lock.mjs" <<'JS'
+import fs from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
+const read = fs.readFileSync
+fs.readFileSync = (file, ...rest) => {
+  if (process.env.HIDE_PROC && String(file).startsWith('/proc/')) throw Object.assign(Error('hidden'), { code: 'ENOENT' })
+  if (file === process.env.WATCHED_LOCK) fs.appendFileSync(process.env.LOCK_READS, 'x\n')
+  return read(file, ...rest)
+}
+syncBuiltinESMExports()
+JS
+(
+    stamped='Mon Jan  5 10:00:00 2026'
+    shifted='Mon Jan  5 10:00:03 2026'
+    lock_fixture() {
+        new_record "$1"
+        printf 'fixture\n' >"$state/runs/$1/owner-slate"
+        pointer="$(pointer_for_run "$1")"
+    }
+    activate_pointer() {
+        exec timeout 60 "$monitor" activate --active-state "$pointer" --run-id "$1" --branch "fixture-$1" \
+            --expected-predecessor absent --expected-generation 0 --registry-revision "$(git -C "$repo" rev-parse HEAD)" \
+            --writer feature-owner --repo-root "$repo"
+    }
+    # contend LANGUAGE RUN OWNER_PID PRINTED_START HIDE_PROC — take and release
+    # the pointer lock, seeing PRINTED_START whenever ps is asked for the owner.
+    contend() {
+        export PATH="$tmp/probe-bin:$PATH" OBSERVE_PID="$3" PRINTED_START="$4" HIDE_PROC="$5"
+        export WATCHED_LOCK="$pointer.lock" LOCK_READS="$tmp/$2.reads"
+        if [ "$1" = monitor ]; then activate_pointer "$2"; fi
+        touch "$tmp/$2.go"
+        export NODE_OPTIONS="--import=\"$tmp/watch-lock.mjs\""
+        exec timeout 60 node "$tmp/hold-pointer-lock.mjs" "$writer" "$pointer" "$tmp/$2.took" "$tmp/$2.go"
+    }
+    # still_waiting RUN PID STAMP — PID observed the lock past the stale window
+    # and left it alone.
+    still_waiting() {
+        : >>"$tmp/$1.reads"
+        for _ in $(seq 1 1000); do
+            [ "$(wc -l <"$tmp/$1.reads")" -lt 25 ] || break
+            kill -0 "$2" 2>/dev/null || fail "$1: the contender took a live owner's lock: $(cat "$tmp/$1.out")"
+            sleep 0.05
+        done
+        [ "$(wc -l <"$tmp/$1.reads")" -ge 25 ] || fail "$1: the contender stopped observing the lock"
+        [ "$(cat "$pointer.lock")" = "$3" ] || fail "$1: a live owner's lock was broken"
+    }
+    # lock_case LANGUAGE NAME keep|break STAMP OWNER_PID PRINTED_START HIDE_PROC
+    lock_case() {
+        local xl="run-stamp-$1-$2" contender
+        lock_fixture "$xl"
+        printf '%s\n' "$4" >"$pointer.lock"
+        contend "$1" "$xl" "$5" "$6" "$7" >"$tmp/$xl.out" 2>&1 &
+        contender=$!
+        track_background "$contender"
+        if [ "$3" = keep ]; then
+            still_waiting "$xl" "$contender" "$4"
+            rm "$pointer.lock"
+        fi
+        wait "$contender" || fail "$xl: the contender did not take the lock: $(cat "$tmp/$xl.out")"
+        [ ! -e "$pointer.lock" ] || fail "$xl: the contender left the lock behind"
+    }
+    # both NAME ARGS... — queue the same case for each language.
+    cases=()
+    both() {
+        local language
+        for language in monitor node; do
+            (lock_case "$language" "$@") >"$tmp/stamp-$language-$1.log" 2>&1 &
+            track_background "$!"
+            cases+=("$!:$language-$1")
+        done
+    }
+    settle_cases() {
+        local entry
+        for entry in "${cases[@]}"; do
+            wait "${entry%%:*}" || fail "$(cat "$tmp/stamp-${entry#*:}.log")"
+        done
+        cases=()
+    }
+
+    if [ -r /proc/self/stat ] && [ -r /proc/sys/kernel/random/boot_id ]; then
+        # A real owner of each language stamps its lock, then every later ps
+        # answer for it differs: the wall clock stepped and stayed there.
+        for language in monitor node; do
+            xl="run-shift-$language-waits"
+            lock_fixture "$xl"
+            if [ "$language" = monitor ]; then
+                node "$tmp/hold-pointer-lock.mjs" "$writer" "$pointer" "$pointer.lock.held" "$pointer.lock.release" &
+            else
+                (PATH="$tmp/probe-bin:$PATH" OBSERVE_PID=none PAUSE_LOCK="$pointer.lock" activate_pointer "$xl") >"$tmp/$xl.owner" 2>&1 &
+            fi
+            owner=$!
+            track_background "$owner"
+            wait_for_file "$pointer.lock.held" "$xl: the owner never took the pointer lock"
+            stamp="$(cat "$pointer.lock")"
+            contend "$language" "$xl" "${stamp%%|*}" "$shifted" '' >"$tmp/$xl.out" 2>&1 &
+            contender=$!
+            track_background "$contender"
+            still_waiting "$xl" "$contender" "$stamp"
+            # Five fields, printed start last: what an older reader parses.
+            [[ "$stamp" =~ ^[0-9]+\|[^\|]+\|[0-9]+\|[^\|]+\|[A-Z][a-z]+\ [A-Z][a-z]+\ [\ 0-9][0-9]\ [0-9:]+\ [0-9]+$ ]] ||
+                fail "$xl: an older reader cannot parse the stamp: $stamp"
+            [[ "$stamp" == *".$(boot_identity "${stamp%%|*}")|"* ]] || fail "$xl: the stamp lacks its owner's boot identity: $stamp"
+            touch "$pointer.lock.release"
+            wait "$owner" || fail "$xl: the owner failed"
+            wait "$contender" || fail "$xl: the contender failed after release: $(cat "$tmp/$xl.out")"
+        done
+        pass 'a lasting shift of the printed start time never breaks a live owner lock, in either direction'
+
+        identity="$(boot_identity "$$")"
+        ticks="${identity%%.*}"
+        both reused-pid break "$(monitor_stamp "$$" "$stamped" "${ticks}0.${identity#*.}")" "$$" "$stamped" ''
+        both other-boot break "$(monitor_stamp "$$" "$stamped" "$ticks.00000000-0000-0000-0000-000000000000")" "$$" "$stamped" ''
+        settle_cases
+        pass 'a reused process id is stale by its start ticks or its boot, whatever ps prints'
+        both hidden-differs break "$(monitor_stamp "$$" "$stamped" "$identity")" "$$" "$shifted" 1
+    else
+        echo '  SKIP: this system has no boot-relative process identity'
+    fi
+    foreign='t1.00000000-0000-0000-0000-000000000000'
+    both hidden-matches keep "$(monitor_stamp "$$" "$stamped" "$foreign")" "$$" "$stamped" 1
+    settle_cases
+    pass 'without a boot-relative identity the printed start time decides'
+    both old-matches keep "$(monitor_stamp "$$" "$stamped")" "$$" "$stamped" ''
+    both old-differs break "$(monitor_stamp "$$" "$stamped")" "$$" "$shifted" ''
+    settle_cases
+    pass 'both languages give an old stamp the same answer'
+    dead_pid="$(sh -c 'echo $$')"
+    both dead break "$(monitor_stamp "$dead_pid" "$stamped" "$foreign")" none '' ''
+    settle_cases
+    pass "both languages break a dead owner's lock"
 )
 
 # Criterion 1 (harmon-devkit#2517): close --outcome abandoned --ruling FILE
