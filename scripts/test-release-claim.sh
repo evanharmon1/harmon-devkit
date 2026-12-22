@@ -1004,29 +1004,27 @@ rm_expect_full_evidence() {
     [ ! -s "$dir/out" ] || fail "an edited release must not get a proof line: $(cat "$dir/out")"
     rm_clean "$dir"
 }
-# A keyed release by the author of the claim it releases ends the chain: a later
-# claim that inherits the label across it has no provenance, as after a release
-# by the automation. BY released claim 1 and SECOND made claim 2.
+# rm_release_ends_chain BY SECOND TEXT — a release by the author of the claim
+# before it ends the chain, whatever key it carries: a later claim that inherits
+# the label across it has no provenance, as after a release by the automation.
+# BY released claim 1 with TEXT, and SECOND made claim 2.
 rm_release_ends_chain() {
-    local dir="$case_dir" by second
-    for second in workerbot:workerbot workerbot:other 'github-actions[bot]:workerbot'; do
-        by="${second%:*}" second="${second##*:}"
-        rm_fixture "$dir"
-        jq --arg key "$rm_key" --arg by "$by" --arg second "$second" '.[0] |= [.[0],
-            (.[1] + {id: 5, user: {login: $by}, body: ("Claim released — key=" + $key + ";"),
-                created_at: "2026-01-03T00:00:00Z", updated_at: "2026-01-03T00:00:00Z"}),
-            (.[0] + {id: 6, user: {login: $second}, created_at: "2026-01-04T00:00:05Z", updated_at: "2026-01-04T00:00:05Z"}
-                | .body |= (sub("label added by this claim: claim:gpt"; "label added by this claim: no")
-                    | sub("chain: workerbot"; "chain: " + $second))), .[1]]' \
-            "$dir/comments.json" >"$dir/next"
-        mv "$dir/next" "$dir/comments.json"
-        jq --arg second "$second" '.[0] |= [.[0], (.[2] | .created_at = "2026-01-03T00:00:00Z"),
-            (.[0] | .created_at = "2026-01-04T00:00:00Z" | .assignee.login = $second), .[1],
-            (.[2] | .assignee.login = $second)]' "$dir/timeline.json" >"$dir/next"
-        mv "$dir/next" "$dir/timeline.json"
-        rm_run "$dir" 2 "inherited label targets lack unambiguous predecessor provenance" --reconcile-merged
-        rm_clean "$dir"
-    done
+    local dir="$case_dir"
+    rm_fixture "$dir"
+    jq --arg by "$1" --arg second "$2" --arg text "$3" '.[0] |= [.[0],
+        (.[1] + {id: 5, user: {login: $by}, body: ("Claim released — " + $text),
+            created_at: "2026-01-03T00:00:00Z", updated_at: "2026-01-03T00:00:00Z"}),
+        (.[0] + {id: 6, user: {login: $second}, created_at: "2026-01-04T00:00:05Z", updated_at: "2026-01-04T00:00:05Z"}
+            | .body |= (sub("label added by this claim: claim:gpt"; "label added by this claim: no")
+                | sub("chain: workerbot"; "chain: " + $second))), .[1]]' \
+        "$dir/comments.json" >"$dir/next"
+    mv "$dir/next" "$dir/comments.json"
+    jq --arg second "$2" '.[0] |= [.[0], (.[2] | .created_at = "2026-01-03T00:00:00Z"),
+        (.[0] | .created_at = "2026-01-04T00:00:00Z" | .assignee.login = $second), .[1],
+        (.[2] | .assignee.login = $second)]' "$dir/timeline.json" >"$dir/next"
+    mv "$dir/next" "$dir/timeline.json"
+    rm_run "$dir" 2 "inherited label targets lack unambiguous predecessor provenance" --reconcile-merged
+    rm_clean "$dir"
 }
 # A longer key that starts with the digest is somebody else's: such a comment is
 # no release, so the run is the ordinary one, as it is without the flag.
@@ -1089,7 +1087,12 @@ rm_case rm_no_false_proof
 rm_case rm_reopened_after_write
 rm_case rm_expect_live_claim
 rm_case rm_expect_full_evidence
-rm_case rm_release_ends_chain
+rm_case rm_release_ends_chain 'github-actions[bot]' workerbot "any wording."
+for second in workerbot other; do
+    rm_case rm_release_ends_chain workerbot "$second" "key=$rm_key;"
+    rm_case rm_release_ends_chain workerbot "$second" "key=${rm_key//b/c}; for another branch"
+    rm_case rm_release_ends_chain workerbot "$second" "by hand, without a key."
+done
 rm_case rm_whole_key
 # Not a merged PR that closes the closed issue: the mode is off, the old refusal stays.
 old_refusal="claim was superseded but this handoff release cannot be proven complete"

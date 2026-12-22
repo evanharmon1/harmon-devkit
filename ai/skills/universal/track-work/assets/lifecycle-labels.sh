@@ -962,12 +962,13 @@ run_claim_release() {
 
 # That proof covers the writes of one object: repeat it before the next one, so
 # a newer claim stops the cleanup. Never releases or writes anything itself.
-# Usage: recheck_release WHAT SNAPSHOT... — skipped when no snapshot carries a
-# label to remove (jq exit 1); any other jq failure still runs the check.
+# Usage: recheck_release WHAT [SNAPSHOT] — skipped when the snapshot that the
+# next step uses has no label to remove (jq exit 1); any other jq failure, and
+# a step that reads fresh state itself (no snapshot), still runs the check.
 recheck_release() {
     [ -n "$verified_ids" ] || return 0
-    jq -es --slurpfile plan "$tmp/plan.json" 'any(.[].labels[].name | ascii_downcase;
-        IN($plan[0].direct_removes[]))' "${@:2}" >/dev/null || [ "$?" -ne 1 ] || return 0
+    [ "$#" -eq 1 ] || jq -e --slurpfile plan "$tmp/plan.json" 'any(.labels[].name | ascii_downcase;
+        IN($plan[0].direct_removes[]))' "$2" >/dev/null || [ "$?" -ne 1 ] || return 0
     if ! "$release_claim_sh" "${rel_args[@]}" --expect "$verified_ids" >/dev/null 2>"$tmp/recheck.err"; then
         cat "$tmp/recheck.err" >&2
         echo "lifecycle-labels: the released claim moved; stopped before the lifecycle labels of $1" >&2
@@ -1073,7 +1074,7 @@ fix-round)
 close)
     if [ "$close_pr_has_open_sibling" -eq 1 ]; then
         delegated_needs_review=1
-        recheck_release "pr #$pr" "$tmp/pr-$pr.json" "$tmp/issue.json"
+        recheck_release "pr #$pr"
         run_clear_needs_review
         if grep -Fxq "STAGE-INTEGRATION-RETAINED" "$tmp/cnr.out"; then
             needs_review_retained=1

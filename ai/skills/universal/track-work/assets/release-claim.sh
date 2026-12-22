@@ -495,11 +495,13 @@ fetch_claim() {
                 and (trusted_claimant or dl == "github-actions[bot]");
             add // []
             | map(select(.body != null))
-            # own: a keyed release by the author of the claim right before it.
-            | [foreach .[] as $e (null;
-                if ($e | (.body | startswith("Claiming —")) and historical_claimant) then $e | dl else . end;
-                . as $by | $e | .own = ($own_key != "" and dl == $by
-                    and (.body | startswith("Claim released —") and test($own_key))))]
+            # own: a release by the author of the claim right before it. Before the
+            # latest claim it ends the chain of ownership whatever key it carries;
+            # after the latest claim it is evidence, and only with this whole key.
+            | . as $all | map((.body | startswith("Claiming —")) and historical_claimant) as $claims
+            | [foreach range(length) as $i (null; if $claims[$i] then $all[$i] | dl else . end;
+                . as $by | $all[$i] | .own = ($own_key != "" and dl == $by and (.body
+                    | startswith("Claim released —") and (test($own_key) or $i < ($claims | rindex(true))))))]
             # Historical claims remain lineage evidence after a partial retry
             # removes their assignee only when the timeline proves that the
             # author remained assigned through the current body version.

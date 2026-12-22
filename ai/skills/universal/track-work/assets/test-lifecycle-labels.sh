@@ -1866,6 +1866,14 @@ yard_sibling() {
     [ "$(labels_of issue 155)" = "feature,stage:integration" ] ||
         die "the issue marker of the open sibling must stay: $(labels_of issue 155)"
     expect_close 0 "open sibling, second close" ""
+    # The stage helper reads fresh labels itself, so the check before it runs
+    # although no label was there before: a claim that lands now is still seen.
+    yard_fixture sibling
+    yard_edit 'issue["labels"] = [{"name": "feature"}]
+for each in state["prs"].values(): each["labels"] = [{"name": "queue"}]'
+    MOCK_RECLAIM="comments=3" expect_close 1 "claim before the stage helper" ""
+    grep -Fq "stopped before the lifecycle labels of pr #171" "$tmp/stderr" ||
+        die "the check before the stage helper must see the claim: $(cat "$tmp/stderr")"
 }
 # yard_refused WHAT EDIT TEXT — the changed fixture is refused with no write.
 yard_refused() {
