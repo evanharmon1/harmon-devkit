@@ -358,6 +358,24 @@ try {
     assert.match(again({ 'parallel-lanes': 4 }), /, with changes to parallel-lanes, in-flight, 2026-12-22\n[^]*^ {2}parallel-lanes: 4\n {2}in-flight: 4$/m)
     assert.match(again({ 'parallel-lanes': 2 }), /^Session card: same as the last slate \(limits\), [^]*^\* in-flight: 3 /m)
     assert.match(again({ 'parallel-lanes': 1, 'in-flight': 3 }), /, with changes to parallel-lanes, 2026-12-22\n[^]*^\* in-flight: 3 /m)
+    // Defaults are not recorded, so a slate under another run profile is not the same: the answer is withdrawn.
+    const fleet = ['--run', 'standardize-repo']
+    for (const [before, now, reason] of [
+      [fleet, [], /^slate profiled \(2026-03-06\) had run profile standardize-repo, and this start has no run profile$/],
+      [[], fleet, /^slate profiled \(2026-03-06\) had no run profile, and this start has run profile standardize-repo$/]]) {
+      slate('profiled', '2026-03-06T00:00:00Z', JSON.parse(ok('pins', ...answers({ retro: true }), ...before)))
+      const start = JSON.parse(ok('questions', ...now))
+      assert.deepEqual(start.gate.options.map(({ value }) => value), ['defaults', 'customize'])
+      assert.match(start.last_slate.unavailable, reason)
+      const message = new RegExp(reason.source.slice(1), 'm')
+      for (const command of ['card', 'pins']) {
+        refused(message, command, ...answers({}, 'last-slate'), ...now)
+        for (const mode of ['defaults', 'customize']) ok(command, ...answers({}, mode), ...now)
+      }
+      // The same profile on both sides, or none, still lends the answers.
+      assert.deepEqual(JSON.parse(ok('questions', ...before)).last_slate.answers, { retro: true })
+      assert.match(ok('card', ...answers({}, 'last-slate'), ...before), /^Session card: same as the last slate \(profiled\)[^]*^\* retro: yes /m)
+    }
     // The newest slate decides: an older one with answers never stands in for it.
     for (const [pins, reason] of [[['a hand-written pin'], /newest \(2026-04-01\) recorded no intake answers/], ['{', /cannot be read/], ['{}', /cannot be read/]]) {
       slate('newest', '2026-04-01T00:00:00Z', pins)

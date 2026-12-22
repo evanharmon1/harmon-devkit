@@ -174,12 +174,14 @@ function planOf(root, slate) {
 
 // The newest plan of this repository, by its first revision, without solo runs and this slate.
 // A plan that cannot be read only withdraws the option; the other two answers still work.
-function lastSlate(repoRoot, current) {
-  try { return newestSlate(repoRoot, current) }
+function lastSlate(repoRoot, current, run) {
+  try { return newestSlate(repoRoot, current, run) }
   catch (error) { return { unavailable: `the last slate cannot be read: ${error.message}` } }
 }
 
-function newestSlate(repoRoot, current) {
+const profileText = (run) => run === undefined ? 'no run profile' : `run profile ${run}`
+
+function newestSlate(repoRoot, current, run) {
   const { root } = stateRoot(repoRoot)
   const directory = join(root, 'slates')
   const repo = originRepository(repoRoot)
@@ -194,6 +196,8 @@ function newestSlate(repoRoot, current) {
   if (!last) return { unavailable: 'this clone holds no earlier slate for this repository' }
   const { marker, answers } = readPins(last.pins)
   if (!marker) return { id: last.id, at: last.at, unavailable: `slate ${last.id} (${last.at.slice(0, 10)}) recorded no intake answers` }
+  // Only answers that differ from their default are recorded, and another profile has other defaults.
+  if (marker.run !== run) return { id: last.id, at: last.at, unavailable: `slate ${last.id} (${last.at.slice(0, 10)}) had ${profileText(marker.run)}, and this start has ${profileText(run)}` }
   const reusable = questions.filter(({ id, per_slate }) => !per_slate && answers.has(id))
   return { id: last.id, at: last.at, answers: Object.fromEntries(reusable.map(({ id }) => [id, answers.get(id).answer])) }
 }
@@ -202,7 +206,7 @@ function printQuestions(repoRoot, args) {
   const plan = args.slate === undefined ? null : planOf(stateRoot(repoRoot).root, requireId('slate', args.slate))
   if (args.unattended || plan) return { status: args.unattended ? 'unattended' : 'planned', questions: [] }
   const { document, policy } = policyAt(repoRoot, args.rigor, args.run)
-  const last = lastSlate(repoRoot, args.slate)
+  const last = lastSlate(repoRoot, args.slate, args.run)
   const caps = (level) => {
     const rounds = stageRounds(document === null ? policy : reader(() => resolveStagePolicy(document, { rigor: level })))
     return `${level}: at most ${rounds.challenge} challenge, ${rounds.review} review, ${rounds.integration} integration and ${rounds.remediation} fix rounds`
@@ -234,7 +238,7 @@ function readSession(repoRoot, args) {
   if (mode === 'defaults' && Object.keys(answers).length) throw new Refusal('mode defaults takes no answers; use customize to change some and keep the other defaults')
   const unknown = Object.keys(answers).filter((id) => !questions.some((question) => question.id === id))
   if (unknown.length) throw new Refusal(`unknown question: ${unknown.map((id) => JSON.stringify(id)).join(', ')}`)
-  const last = mode === 'last-slate' ? lastSlate(repoRoot, args.slate) : { answers: {} }
+  const last = mode === 'last-slate' ? lastSlate(repoRoot, args.slate, args.run) : { answers: {} }
   if (!last.answers) throw new Refusal(last.unavailable)
   const said = { ...last.answers, ...answers }
   // A new lane count alone does not keep the in-flight limit the last slate had for another one.
