@@ -48,6 +48,7 @@ const put = (p, v) => writeFileSync(p, JSON.stringify(v));
 const env = { ...process.env, GIT_CONFIG_GLOBAL: join(tmp, 'gitconfig'), GIT_CONFIG_NOSYSTEM: '1' };
 delete env.GIT_CONFIG_COUNT;
 delete env.GIT_CONFIG_PARAMETERS;
+delete env.RUN_RECORD_OWNER_TOKEN;
 for (const key of Object.keys(env)) if (/^GIT_CONFIG_(KEY|VALUE)_/.test(key)) delete env[key];
 const command = (cmd, args) => execFileSync(cmd, args, { env, encoding: 'utf8' }).trim();
 const repo = join(tmp, 'repo');
@@ -107,6 +108,28 @@ if(endpoint?.endsWith('/pulls')) emit([{merged_at:'2026-08-01T00:00:00Z',base:{r
 if(endpoint?.includes('contents/agent-registry.json')) emit({encoding:'base64',content:Buffer.from(JSON.stringify({trusted_orchestrator_actor_ids:[12345]})).toString('base64')});
 if (a[0] === 'repo') { console.log(a[2] && a[2].startsWith('https://github.com/') ? a[2].replace(/\.git$/, '') : 'https://github.com/example/repo'); process.exit(0); }
 if (a[1] === 'user') { console.log(JSON.stringify({id:12345,login:d.login})); process.exit(0); }
+// harmon-devkit#2531, as recorded on 2026-12-20: behind a backslash, the
+// letter u and the digits of a control character become caret notation.
+// GitHub's full rule is unknown; alterText stands in for anything else.
+const stored = (text) => {
+  const slash = String.fromCharCode(92);
+  let out = text;
+  if (d.alterEscapes) out = out.replace(new RegExp('(' + slash + slash + ')u(00[01][0-9a-fA-F]|007[fF]|00[89][0-9a-fA-F])','g'),
+    (_, lead, hex) => lead + '^' + String.fromCharCode((parseInt(hex,16) % 32) + 64));
+  if (d.alterText) out = out.split(d.alterText[0]).join(d.alterText[1]);
+  return out;
+};
+if (a.includes('PATCH')) {
+  if(!fs.fstatSync(9).isFile() || d.patchFailure) process.exit(9);
+  const target = d.comments.find((c) => endpoint === 'repos/example/repo/issues/comments/' + c.id);
+  if (!target) process.exit(1);
+  target.body = stored(fs.readFileSync(a[a.indexOf('-F')+1].slice(6),'utf8'));
+  d.patches = (d.patches || 0) + 1;
+  d.endpoints = [...(d.endpoints || []), endpoint];
+  fs.writeFileSync(p,JSON.stringify(d));
+  if (d.patchAmbiguous) process.exit(1);
+  console.log(JSON.stringify(target)); process.exit(0);
+}
 if (a.includes('-F')) {
   if(!fs.fstatSync(9).isFile()) process.exit(9);
   // An append-only transport audit cannot lose a POST through competing
@@ -116,7 +139,7 @@ if (a.includes('-F')) {
   d.posts++;
   d.endpoints = [...(d.endpoints || []), endpoint];
   if (!fs.existsSync(d.monitor) || !JSON.parse(fs.readFileSync(d.monitor)).actions.length) process.exit(9);
-  const body = fs.readFileSync(a[a.indexOf('-F')+1].slice(6),'utf8');
+  const body = stored(fs.readFileSync(a[a.indexOf('-F')+1].slice(6),'utf8'));
   const cid = d.nextId ?? 200;
   if (d.nextId !== undefined) d.nextId = cid + 1;
   d.comments.push({id:cid,user:{id:12345,login:d.login},body,created_at:d.integration ? new Date().toISOString() : '2026-08-20T09:01:00Z',updated_at:d.integration ? new Date().toISOString() : '2026-08-20T09:01:00Z'});
@@ -125,6 +148,7 @@ if (a.includes('-F')) {
   console.log(JSON.stringify(d.comments.at(-1))); process.exit(0);
 }
 if (d.fetchFailure) process.exit(1);
+if (d.runDuringFetch) fs.writeFileSync(...d.runDuringFetch);
 if (d.fullPages) { console.log(JSON.stringify(Array.from({length:100},()=>({id:1,user:{id:999},body:'unrelated'})))); process.exit(0); }
 emit(d.comments);
 `);
@@ -506,6 +530,256 @@ invoke(); assert.equal(read(data).posts,1);
 reset(); writeFileSync(bodyFile,summary+'  <!-- dev-flow-v2-evidence: example -->\n');
 invoke(2,'no evidence marker'); assert.equal(read(state).actions.length,0); assert.equal(read(data).posts,0);
 console.log('PASS: marker text quoted in JSON/prose is accepted; a second marker-form line refuses before reserve or POST');
+// harmon-devkit#2531: GitHub stores some comments with a backslash-u escape
+// rewritten. Every such sequence here is built from parts, so no tool that
+// handles this file can turn one into the character it names.
+const BS=String.fromCharCode(92);
+const esc=(hex)=>`${BS}u${hex}`;
+const unsafeForm=new RegExp(`${BS}${BS}u(?!005c)[0-9a-fA-F]{4}`);
+const bodyCopy=join(dirname(state),'evidence-issue-challenge-r1-s1.body.md');
+const markerHead=body.slice(0,body.indexOf('\n\n')+2);
+const fenceOf=(text)=>text.match(/```json\r?\n([\s\S]*?)\r?\n```/)[1];
+const roundBody=(value,prose='Round evidence')=>`${prose}\n\n\`\`\`json\n${typeof value==='string'?value:JSON.stringify(value,null,2)}\n\`\`\`\n`;
+const nothingPublished=()=>{
+  assert.equal(read(state).actions.length,0); assert.equal(read(data).posts,0); assert.equal(read(data).comments.length,0);
+  assert.ok(!existsSync(bodyCopy)); assert.equal(read(run).evidence_registrations.length,0);
+};
+// A body without an unsafe sequence is posted byte for byte, whatever other
+// backslashes, short escapes, raw characters or line endings it holds.
+const plainText=['C:\\new\\users',`${BS}d+ ${BS}u{85} ${BS}U0085 ${BS}u00`,'é — 👍 "quoted"\n\t\b\f/',String.fromCharCode(0x7f,0x85,0x9f)];
+for(const plain of [roundBody({...projection,plainText},`Prose C:\\new ${BS}d+ é`),roundBody({...projection,plainText}).replaceAll('\n','\r\n'),
+  roundBody(JSON.stringify(projection).replace('{',`{"kept":"${esc('005c')}u0085 ${BS}/",`))]) {
+  reset({alterEscapes:true}); writeFileSync(bodyFile,plain); invoke();
+  assert.equal(read(data).comments[0].body,markerHead+plain); assert.equal(readFileSync(bodyCopy,'utf8'),markerHead+plain);
+}
+console.log('PASS: a body with nothing unsafe is posted byte for byte');
+// The finding text spells escapes; the ASCII-only field uses real ones.
+const spelled=[`key ${esc('0085')} ok`,`${BS}${esc('0085')} twice`,`${esc('001b')}[8m${esc('000c')}`,`${esc('005c')}u0085 already`,esc('005c'),
+  `${esc('D83D')}${esc('dc4d')}`,`${BS}${BS}${BS}${esc('2028')}`,`plain ${BS}d`];
+const asciiField=`"ascii":"${['2014','00e9','000c','0022','0085','d83d','dc4d','005c'].map(esc).join('')}${BS}${esc('0075')}0085"`;
+const unsafeRound=roundBody(JSON.stringify({...projection,spelled,[`name ${esc('0085')}`]:1},null,2).replace('{',`{\n  ${asciiField},`),
+  `Finding ${esc('0085')} and \`${BS}${esc('001b')}\` in a table | ${esc('D83D')}${esc('dc4d')} |`);
+const unsafeProjection=JSON.parse(fenceOf(unsafeRound));
+reset({alterEscapes:true}); writeFileSync(bodyFile,unsafeRound); invoke();
+d=read(data); const safeBody=d.comments[0].body;
+assert.equal(d.posts,1); assert.ok(!unsafeForm.test(safeBody)); assert.deepEqual(JSON.parse(fenceOf(safeBody)),unsafeProjection);
+assert.ok(safeBody.includes(`"key ${esc('005c')}u0085 ok"`)); assert.ok(safeBody.includes(JSON.stringify(`plain ${BS}d`)));
+assert.ok(safeBody.startsWith(`${markerHead}Finding U+0085 and \`U+001B\` in a table | U+D83DU+DC4D |\n`));
+assert.equal(JSON.parse(readFileSync(data+'.scans','utf8').trim()).body,safeBody);
+assert.equal(readFileSync(bodyCopy,'utf8'),safeBody); assert.equal(read(state).actions[0].comment_auth.payload_digest,sha(safeBody));
+assert.equal(read(run).evidence_comments[0].digest,`sha256:${sha(safeBody)}`);
+invoke(); assert.equal(read(data).posts,1);
+console.log('PASS: unsafe sequences in prose, a code span and the fence are encoded before scan, reservation and POST; the projection is identical');
+// The size budget applies to the encoded bytes, which are the ones posted.
+reset(); const nearBudget=roundBody({...projection,spelled:esc('0085').repeat(6500)}); writeFileSync(bodyFile,nearBudget);
+assert.ok(Buffer.byteLength(markerHead+nearBudget)<60000); invoke(2,'60,000-byte single-comment budget'); nothingPublished();
+console.log('PASS: the size budget is checked on the encoded body');
+
+// The state an older poster left behind: raw bytes reserved and persisted.
+const optionValue=(name)=>argv[argv.indexOf(name)+1];
+const reserveRaw=(text)=>{
+  command('bash',[monitor,'reserve','--state',state,'--event','evidence-issue-challenge-r1-s1','--action','comment','--expected-head',head,'--writer','feature-owner',
+    '--active-state',active,'--run-id',runID,'--branch','test','--generation','1','--repo-root',repo,'--trusted-actor-id','12345',
+    '--evidence-role',optionValue('--role'),'--evidence-finder',optionValue('--finder'),'--marker',markerHead.trimEnd(),'--payload-digest',sha(markerHead+text)]);
+  writeFileSync(bodyCopy,markerHead+text);
+};
+const poster=join(assets,'post-evidence.sh');
+const owned=(args,slate="test-slate",session="test-session")=>[...args,"--slate",slate,"--session",session];
+const replace=(id,expected=0,needle='',{token=ownerToken,slate,session,args=noBodyArgs}={})=>{
+  env.RUN_RECORD_OWNER_TOKEN=token;
+  try { return invoke(expected,needle,poster,owned([...args,"--replace-comment",String(id)],slate,session)); }
+  finally { delete env.RUN_RECORD_OWNER_TOKEN; }
+};
+const durable=()=>[run,state,bodyCopy].map((file)=>readFileSync(file,'utf8')).concat(JSON.stringify(read(data)));
+const replacements=()=>read(run).interventions.filter((entry)=>entry.note.startsWith('evidence comment replacement: '));
+const recovered=(id,expected)=>{
+  d=read(data); const stored=d.comments.find((c)=>c.id===id).body;
+  assert.equal(stored,expected); assert.equal(readFileSync(bodyCopy,'utf8'),expected);
+  assert.equal(read(state).actions[0].state,'adopted'); assert.equal(read(state).actions[0].comment_auth.payload_digest,sha(expected));
+  assert.equal(read(run).evidence_comments.length,1); assert.equal(read(run).evidence_comments[0].id,String(id));
+  assert.equal(read(run).evidence_comments[0].digest,`sha256:${sha(expected)}`);
+};
+// Unaltered raw bytes from the older poster are adopted as they are.
+reset({alterEscapes:true}); reserveRaw(unsafeRound); writeFileSync(bodyFile,unsafeRound);
+d=read(data); d.comments=[{id:70,user:{id:12345,login:'writer'},body:markerHead+unsafeRound}]; put(data,d);
+invoke(); recovered(70,markerHead+unsafeRound); assert.equal(read(data).posts,0);
+console.log('PASS: a body an older poster persisted is accepted unchanged on a retry');
+// Without the encoding the same body is altered and refused, which is what
+// proves the encoding helps; it also leaves the run stuck, as on 2026-12-20.
+const stuck=()=>{
+  reset({alterEscapes:true}); reserveRaw(unsafeRound);
+  const refusal=invoke(2,'comment candidate conflicts with reservation bindings: the stored body of comment 200 differs from the reserved body',poster,noBodyArgs);
+  assert.notEqual(read(data).comments[0].body,markerHead+unsafeRound); assert.ok(read(data).comments[0].body.includes(`${BS}^E`));
+  assert.equal(read(state).actions[0].state,'reserved'); assert.equal(read(run).evidence_comments.length,0);
+  return refusal.stderr;
+};
+const refusal=stuck();
+assert.ok(refusal.includes('--replace-comment 200 when the round is one comment; split evidence goes to the orchestrator')); assert.ok(!refusal.includes(ownerToken));
+// The refusal's own last line is the recovery, run exactly as printed after
+// the caller's marker and body files are gone.
+const printed=refusal.trimEnd().split('\n').at(-1).trim();
+rmSync(markerFile); rmSync(bodyFile,{force:true});
+const asPrinted=()=>spawnSync(evidenceShell,['-c',printed],{env:{...env,RUN_RECORD_OWNER_TOKEN:ownerToken},cwd:tmp,encoding:'utf8'});
+let recovery=asPrinted(); assert.equal(recovery.status,0,recovery.stderr); assert.equal(recovery.stdout.trim(),'200');
+recovered(200,safeBody); assert.equal(read(data).posts,1); assert.equal(read(data).patches,1);
+assert.deepEqual(read(data).endpoints,['repos/example/repo/issues/1/comments','repos/example/repo/issues/comments/200']);
+assert.equal(replacements().length,1); assert.equal(replacements()[0].kind,'other');
+assert.ok(replacements()[0].note.includes('comment 200, stored body sha256')&&replacements()[0].note.includes(' is to be replaced by sha256 ')&&replacements()[0].note.endsWith(sha(safeBody)));
+const finished=durable(); recovery=asPrinted(); assert.equal(recovery.status,0,recovery.stderr); assert.deepEqual(durable(),finished);
+console.log('PASS: the printed command recovers a stuck live run to a registered marker, records the replacement, and repeats as a no-op');
+// An adopted or registered comment is never replaced, even after an edit.
+put(markerFile,marker); d=read(data); d.comments[0].body+='edited'; put(data,d); let before=durable();
+invoke(2,'already adopted, so it cannot be replaced',poster,noBodyArgs); assert.deepEqual(durable(),before);
+writeFileSync(bodyFile,roundBody(projection,'Another text'));
+replace(200,2,'already adopted or registered',{args:argv}); assert.deepEqual(durable(),before);
+const unregisteredRun=read(run); unregisteredRun.evidence_comments=[]; unregisteredRun.evidence_registrations=[]; put(run,unregisteredRun); before=durable();
+replace(200,2,'already adopted or registered',{args:argv}); assert.deepEqual(durable(),before);
+// Refused before any write: another owner, session, slate or comment.
+stuck(); d=read(data); d.comments.push({id:300,user:{id:999,login:'other'},body:markerHead+'x'},{id:301,user:{id:12345,login:'writer'},body:'unrelated'}); put(data,d);
+before=durable();
+for(const [id,needle,who] of [[200,'owner token does not match',{token:'0'.repeat(64)}],[200,'locked by session',{session:'other-session'}],
+  [200,'owned by slate',{slate:'other-slate'}],[300,'is not this actor',{}],[301,'is not this actor',{}],[999,'is not this actor',{}],['x','must be a comment ID',{}]]) {
+  replace(id,2,needle,who); assert.deepEqual(durable(),before,`${needle} left a write behind`);
+}
+invoke(2,'supplied together',poster,[...noBodyArgs,'--replace-comment','200']); assert.deepEqual(durable(),before);
+reset(); replace(200,2,'no reservation',{args:argv}); assert.equal(read(state).actions.length,0);
+console.log('PASS: replacement refuses an adopted or registered comment, a wrong owner, session, slate or comment, and a missing reservation');
+// Any interrupted replacement is finished by the same call, recorded once.
+for(const crash of ['before the edit','after the edit','before the reservation moved','before the copy was written']) {
+  stuck(); const rawDigest=read(state).actions[0].comment_auth.payload_digest;
+  d=read(data); d[crash==='after the edit'?'patchAmbiguous':'patchFailure']=true; put(data,d);
+  replace(200,2,'Command failed'); assert.equal(replacements().length,1);
+  d=read(data); d.patchAmbiguous=false; d.patchFailure=false; put(data,d);
+  if(crash==='before the copy was written') writeFileSync(bodyCopy,markerHead+unsafeRound);
+  if(crash==='before the reservation moved'||crash==='before the copy was written') { const s=read(state); s.actions[0].comment_auth.payload_digest=rawDigest; put(state,s); }
+  replace(200); recovered(200,safeBody); assert.equal(replacements().length,1,crash); assert.equal(read(data).posts,1);
+}
+console.log('PASS: a replacement interrupted at any step is finished by the same call and recorded once');
+// An alteration the encoding cannot foresee: the owner words it another way.
+reset({alterText:['a fragile phrase','an altered phrase']}); writeFileSync(bodyFile,roundBody({...projection,note:'a fragile phrase'}));
+invoke(2,'--replace-comment 200'); replace(200,2,'adding --body-file');
+const reworded=roundBody({...projection,note:'a sturdy phrase'}); writeFileSync(bodyFile,reworded);
+replace(200,0,'',{args:argv}); recovered(200,markerHead+reworded); assert.equal(read(data).posts,1); assert.equal(replacements().length,2);
+console.log('PASS: the owner recovers from any other alteration with a reworded body');
+
+// Challenge round 1 (harmon-devkit#2531): the edges of a replacement.
+// A landed edit is adopted only while the registry still trusts the actor.
+const distrusted=(()=>{
+  const blob=execFileSync('git',['-C',repo,'hash-object','-w','--stdin'],{env,encoding:'utf8',input:JSON.stringify({trusted_orchestrator_actor_ids:[999]})}).trim();
+  const tree=execFileSync('git',['-C',repo,'mktree'],{env,encoding:'utf8',input:`100644 blob ${blob}\tagent-registry.json\n`}).trim();
+  return command('git',['-C',repo,'commit-tree',tree,'-p',head,'-m','distrust the actor']);
+})();
+stuck(); d=read(data); d.patchAmbiguous=true; put(data,d); replace(200,2,'Command failed');
+d=read(data); d.patchAmbiguous=false; put(data,d); assert.equal(d.comments[0].body,safeBody); before=durable();
+command('git',['-C',repo,'update-ref','refs/remotes/origin/main',distrusted]);
+try { replace(200,2,'not trusted by the governing registry revision'); }
+finally { command('git',['-C',repo,'update-ref','refs/remotes/origin/main',head]); }
+assert.deepEqual(durable(),before); replace(200); recovered(200,safeBody);
+console.log('PASS: a landed edit is adopted only after the current allowlist is checked again');
+// A comment that still matches its reservation is adopted, never rewritten.
+reset({ambiguous:true}); invoke(2,'Command failed'); d=read(data); d.ambiguous=false; put(data,d); before=durable();
+writeFileSync(bodyFile,roundBody(projection,'Another text'));
+replace(200,2,'comment 200 is intact',{args:argv}); assert.deepEqual(durable(),before);
+invoke(0,'',poster,noBodyArgs); recovered(200,body);
+console.log('PASS: an intact comment is refused for replacement and adopted by the ordinary command');
+// A comment registered for another round is not edited, whatever its first
+// line says now.
+stuck(); const elsewhere=read(run), otherMarker={...marker,stage:'verify'};
+const otherContent={id:'200',author_actor_id:12345,login:'writer',payload_digest:`sha256:${'1'.repeat(64)}`,marker:otherMarker,registered_at:at};
+elsewhere.evidence_registrations=[{seq:0,prev_digest:'genesis',digest:sha(canon({...otherContent,prev_digest:'genesis'})),...otherContent}];
+elsewhere.evidence_comments=[{id:'200',author_actor_id:12345,login:'writer',digest:otherContent.payload_digest,marker:otherMarker}];
+put(run,elsewhere); before=durable();
+replace(200,2,'already adopted or registered'); assert.deepEqual(durable(),before);
+console.log('PASS: a comment registered under another marker is never replaced');
+// Raw bytes an older poster reserved without a copy are used as they are.
+reset(); reserveRaw(unsafeRound); rmSync(bodyCopy); writeFileSync(bodyFile,unsafeRound);
+invoke(); recovered(200,markerHead+unsafeRound);
+console.log('PASS: a reservation without a copy accepts the exact raw bytes it names');
+// Two physical copies of the tools: one whose monitor dies when the digest
+// moves, one whose provenance guard only reports how it was called.
+const variant=(name,file,edit)=>{
+  const root=join(tmp,name); mkdirSync(root);
+  for(const skill of ['review','orchestrate','dev-flow-support']) cpSync(join(assets,'../..',skill),join(root,skill),{recursive:true});
+  writeFileSync(join(root,file),edit(readFileSync(join(root,file),'utf8')));
+  return join(root,'review/assets/post-evidence.sh');
+};
+const replaceWith=(helper,expected,needle,args)=>{
+  env.RUN_RECORD_OWNER_TOKEN=ownerToken;
+  try { return invoke(expected,needle,helper,owned([...args,'--replace-comment','200'])); } finally { delete env.RUN_RECORD_OWNER_TOKEN; }
+};
+const crashing=variant('crashing-monitor','orchestrate/assets/dev-flow-monitor.sh',(text)=>text.replace('set -euo pipefail\n',
+  `set -euo pipefail\ncase " $* " in *' --replaces-digest '*) echo 'fixture crash' >&2; exit 9 ;; esac\n`));
+reset({alterText:['a fragile phrase','an altered phrase']}); writeFileSync(bodyFile,roundBody({...projection,note:'a fragile phrase'}));
+invoke(2,'--replace-comment 200'); writeFileSync(bodyFile,reworded);
+replaceWith(crashing,2,'fixture crash',argv); assert.equal(read(data).patches??0,0); rmSync(bodyFile);
+replace(200); recovered(200,markerHead+reworded); assert.equal(replacements().length,1);
+console.log('PASS: a reworded replacement that stops before the digest moves is resumed without its body file');
+const guardLog=join(tmp,'guard.log');
+const reporting=variant('reporting-guard','review/assets/prove-retained-origin.mjs',()=>`import {appendFileSync} from 'node:fs';
+export async function validatePublicationProvenance({reservedReplay,verifierRef}) { appendFileSync(${JSON.stringify(guardLog)},JSON.stringify([reservedReplay,verifierRef])+'\\n'); }
+`);
+const guardCalls=()=>{ const calls=readFileSync(guardLog,'utf8').trim().split('\n').map((line)=>JSON.parse(line)); rmSync(guardLog); return calls; };
+stuck(); writeFileSync(bodyFile,reworded);
+replaceWith(reporting,0,'',[...argv,'--verifier-ref',head]); assert.deepEqual(guardCalls(),[[false,head]]);
+invoke(0,'',reporting,noBodyArgs); assert.deepEqual(guardCalls(),[[true,null]]);
+stuck(); replaceWith(reporting,0,'',noBodyArgs); assert.deepEqual(guardCalls(),[[true,null]]);
+console.log('PASS: a newly supplied replacement is validated as a new publication; the held bytes replay');
+
+// Review round 1 (harmon-devkit#2531). A cancelled workflow accepts no
+// replacement, also when the cancellation lands after the first check.
+// The directive writer checks the instruction's head against the run's branch.
+command('git',['-C',repo,'branch','test',head]);
+const cancelRun=()=>command('node',[runWriter,'directive','--slate','test-slate','--session','test-session','--owner-token',ownerToken,'--run-id',runID,
+  '--kind','cancel-workflow','--actor','maintainer','--source','fixture','--instruction','cancel this run','--head',head]);
+const commandCwd=process.cwd(); process.chdir(repo);
+stuck(); cancelRun(); before=durable();
+replace(200,2,'the workflow was cancelled by'); assert.deepEqual(durable(),before);
+const cancelledRun=readFileSync(run,'utf8');
+stuck(); before=durable(); d=read(data); d.runDuringFetch=[run,cancelledRun]; put(data,d);
+replace(200,2,'the workflow was cancelled by');
+assert.equal(readFileSync(run,'utf8'),cancelledRun); assert.deepEqual(durable().slice(1,3),before.slice(1,3)); assert.equal(read(data).patches??0,0);
+reset(); cancelRun(); invoke(); assert.equal(read(run).evidence_comments.length,1);
+process.chdir(commandCwd);
+command('git',['-C',repo,'branch','-q','-D','test']);
+console.log('PASS: a cancelled run refuses a replacement before any write and under the run mutex; its ordinary publication is unchanged');
+// No slate owns the run: nobody can replace, so no command is printed. A
+// known slate whose lock is free keeps the command.
+const ownerFile=join(dirname(run),'owner-slate'), slateLock=join(repo,'.git/dev-flow-v2/locks/test-slate.json');
+stuck(); rmSync(ownerFile);
+const ownerless=invoke(2,`No slate owns run ${runID}, so no owner can replace the comment; the orchestrator has to decide`,poster,noBodyArgs);
+assert.ok(ownerless.stderr.includes('The stored body of comment 200 differs')); assert.ok(!/SLATE|SESSION|--slate/.test(ownerless.stderr));
+writeFileSync(ownerFile,'test-slate\n'); const savedLock=readFileSync(slateLock,'utf8'); rmSync(slateLock);
+invoke(2,'--slate test-slate --session SESSION',poster,noBodyArgs); writeFileSync(slateLock,savedLock);
+console.log('PASS: a run no slate owns gets no replacement command; a slate without a lock holder keeps it');
+
+// A control character JSON can spell only in the unsafe form, in a finding
+// that is already receipted: nothing is left behind and the round is not stuck.
+const controlPass=join(dirname(run),'passes/challenge-r1-codex.json'), controlAdjudication=join(dirname(run),'adjudications/challenge-r1.json');
+const controlVerification=join(dirname(run),'verification.challenge.json');
+const savedPass=readFileSync(controlPass,'utf8'), savedAdjudication=readFileSync(controlAdjudication,'utf8');
+const finding={id:'challenge-r1-codex-adversarial-1',path:'agent-registry.json',line:1,class:'correctness',provenance:'original',fingerprint:'new',priority:'P2',
+  recommended_disposition:'defer',evidence:`prints ${String.fromCharCode(0x1b)}[8m raw`};
+const controlEnvelope=JSON.parse(savedPass); controlEnvelope.payload.findings=[finding]; controlEnvelope.payload.counts.P2=1; put(controlPass,controlEnvelope);
+put(controlAdjudication,{...JSON.parse(savedAdjudication),adjudications:[{finding_id:finding.id,reviewer_priority:'P2',adjudicated_priority:'P2',
+  disposition:'defer',reason:'fixture',evidence:'fixture',override:null}]});
+put(controlVerification,{stage:'challenge',rounds:[],diagnostics:[],verified_findings:[{id:finding.id,provenance_status:'verified',verified_provenance:'original',
+  fingerprint_status:'verified',verified_fingerprint:'new'}]});
+const withEvidence=(evidence,extra={})=>roundBody({...projection,passes:[{payload:{findings:[{...finding,evidence}]}}],...extra});
+reset({alterEscapes:true}); writeFileSync(bodyFile,withEvidence(finding.evidence));
+const blocked=invoke(2,`character U+001B in finding ${finding.id} (passes[0].payload.findings[0].evidence)`);
+assert.ok(blocked.stderr.includes('Supply the body with that character written as U+001B')); assert.ok(!blocked.stderr.includes('--redact-narrative'));
+nothingPublished(); assert.ok(!existsSync(data+'.scans'));
+writeFileSync(bodyFile,withEvidence(finding.evidence.replace(String.fromCharCode(0x1b),'U+001B'))); invoke();
+assert.equal(read(data).posts,1); assert.equal(read(run).evidence_comments.length,1);
+reset(); writeFileSync(bodyFile,withEvidence('fine',{recovery:{verifier_commit:head,note:String.fromCharCode(1)}}));
+const blockedRecovery=invoke(2,'character U+0001 in the projection (recovery.note)'); nothingPublished();
+assert.ok(blockedRecovery.stderr.includes('If that field is narrative text, prepare this recovery round again with --redact-narrative; a field redaction keeps, such as a file path, blocks the round')); assert.ok(!blockedRecovery.stderr.includes('Supply the body'));
+reset(); writeFileSync(bodyFile,withEvidence(`half ${String.fromCharCode(0xd83d)} pair`)); invoke(2,`character U+D83D in finding ${finding.id}`); nothingPublished();
+reset({alterEscapes:true}); reserveRaw(withEvidence(`spelled ${esc('0085')}`)); invoke(2,'--replace-comment 200',poster,noBodyArgs); before=durable();
+writeFileSync(bodyFile,withEvidence(finding.evidence)); const blockedReplacement=replace(200,2,'the existing reservation is unchanged',{args:argv});
+assert.ok(!blockedReplacement.stderr.includes('nothing was reserved')); assert.deepEqual(durable(),before);
+writeFileSync(controlPass,savedPass); writeFileSync(controlAdjudication,savedAdjudication); rmSync(controlVerification);
+console.log('PASS: a character JSON cannot carry safely refuses before the reservation, names the way out, and the corrected body publishes in the same run');
 // The named round must exist locally before any publication reservation.
 reset(); put(markerFile,{...marker,round:2});
 writeFileSync(bodyFile,`\`\`\`json\n${JSON.stringify({...projection,round:2})}\n\`\`\`\n`);
@@ -570,6 +844,10 @@ const fixtureWriter = (args, token, expected=0) => {
   return result;
 };
 fixtureWriter(['close','--slate','test-slate','--run-id',runID,'--outcome','abandoned','--exit','publication fixture complete'],ownerToken);
+// An ended run keeps its evidence as it is, even with the owner's token.
+const endedState=read(state); endedState.actions[0].state='reserved'; delete endedState.actions[0].postcondition; put(state,endedState);
+const endedBefore=durable(); replace(200,2,'run already ended with outcome abandoned'); assert.deepEqual(durable(),endedBefore);
+console.log('PASS: replacement refuses a terminal run');
 fixtureWriter(['lock','release','--slate','test-slate'],ownerToken);
 const sourceRoot=join(assets,'../../../../..');
 const registry=read(join(sourceRoot,'agent-registry.json'));

@@ -1726,7 +1726,7 @@ echo "== shifted-line provenance verification across trusted local Git history =
 SHIFT_TMP="${scratch}" node --input-type=module <<'JS'
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, writeFileSync, rmSync, unlinkSync } from "node:fs";
+import { mkdirSync, writeFileSync, rmSync, symlinkSync, unlinkSync } from "node:fs";
 import path from "node:path";
 import { applyVerification } from "./ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs";
 
@@ -1742,6 +1742,15 @@ for (const key of Object.keys(gitEnv)) {
   if (/^GIT_(DIR|WORK_TREE|INDEX_FILE|COMMON_DIR|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|PREFIX|GRAFT_FILE)$/.test(key)) {
     delete gitEnv[key];
   }
+}
+
+// An origin that intact history leaves open takes the latest round whose fix
+// could have introduced the finding, with its reason (harmon-devkit#2534).
+function assertDecided(finding, value, message) {
+  assert.equal(finding.verifiedProvenance, value, message);
+  assert.equal(finding.provenanceStatus, finding.provenance === value ? "verified" : "corrected", message);
+  assert.match(finding.provenanceReason, /could have introduced/, message);
+  assert.doesNotMatch(finding.provenanceReason, /(was|is|been) introduced|introduced by/, message);
 }
 
 function createRepo(name) {
@@ -1919,7 +1928,7 @@ function createRepo(name) {
   );
   assert.equal(fConflict.provenanceStatus, "unverified", "conflicting ledger vs Git history must fail closed as unverified");
 
-  // Control: out-of-range line stays fail-closed.
+  // A line outside the file is a wrong citation: the latest fix counts.
   const fOob = { id: "c-r2-oob", round: 2, reviewedHead: h2, path: "src/insert.js", line: 999, provenance: "original", fingerprint: "new" };
   applyVerification(
     [
@@ -1929,7 +1938,7 @@ function createRepo(name) {
     ledger,
     { repoRoot: dir },
   );
-  assert.equal(fOob.provenanceStatus, "unverified", "out-of-bounds line anchor must stay unverified");
+  assertDecided(fOob, "round:1", "out-of-bounds line anchor");
 
   // Control: grafted history stays fail-closed.
   const graftFile = path.join(dir, ".git", "info", "grafts");
@@ -1950,7 +1959,7 @@ function createRepo(name) {
   }
 }
 
-// 2. Genuinely ambiguous duplicate-line edits stay fail-closed (unverified),
+// 2. Genuinely ambiguous duplicate-line edits take the round of the edit,
 //    while unambiguous lines outside the slide/duplicate zone still verify.
 {
   const { dir, commit, ledgerBetween } = createRepo("ambiguous-mappings");
@@ -1995,14 +2004,14 @@ function createRepo(name) {
     { repoRoot: dir },
   );
 
-  assert.equal(fSlideBrace1.provenanceStatus, "unverified", "slidable boundary brace must remain unverified");
-  assert.equal(fSlideBrace2.provenanceStatus, "unverified", "slidable boundary brace in hunk must remain unverified");
+  assertDecided(fSlideBrace1, "round:1", "slidable boundary brace");
+  assertDecided(fSlideBrace2, "round:1", "slidable boundary brace in hunk");
   assert.equal(fSlideCore.provenanceStatus, "verified", "invariant interior line of inserted block verifies as round:1");
   assert.equal(fSlideCore.verifiedProvenance, "round:1");
   assert.equal(fSlideBelow.provenanceStatus, "verified", "unchanged line below slidable block verifies as original");
-  assert.equal(fDupDel.provenanceStatus, "unverified", "surviving duplicate line after deleting one identical copy must remain unverified");
+  assertDecided(fDupDel, "round:1", "surviving duplicate line after deleting one identical copy");
   assert.equal(fDupDelBelow.provenanceStatus, "verified", "distinct line below duplicate deletion verifies as original");
-  assert.equal(fDupReplace.provenanceStatus, "unverified", "line adjacent to replacement deleting an identical line must remain unverified");
+  assertDecided(fDupReplace, "round:1", "line adjacent to replacement deleting an identical line");
   assert.equal(fDupReplaceBelow.provenanceStatus, "verified", "distinct line below ambiguous replacement verifies as original");
 }
 
@@ -2124,8 +2133,8 @@ function createRepo(name) {
 
 // 4. Ambiguous alternative optimal alignments (challenge-r1-codex-adversarial-1):
 //    both copies of an ambiguously aligned line — whether inside or outside a
-//    diff hunk, across insertion, deletion, replacement, and swaps — must stay
-//    unverified, while distinct controls, anchored duplicates, prior fix
+//    diff hunk, across insertion, deletion, replacement, and swaps — must take
+//    the round of that edit, while distinct controls, anchored duplicates, prior fix
 //    attributions, and bounded-budget large files continue to verify.
 {
   const { dir, commit, ledgerBetween } = createRepo("alternative-alignment-ambiguity");
@@ -2171,7 +2180,7 @@ function createRepo(name) {
   );
   const ledger = [...ledgerBetween(1, h1, h2), ...ledgerBetween(2, h2, h3)];
 
-  // Round 3 confirmed fixture: both dup copies (lines 4 and 6) unverified under either claim.
+  // Round 3 confirmed fixture: both dup copies (lines 4 and 6) take round 1 under either claim.
   const fConfR3Dup1Orig = { id: "c-r3-cf-1", round: 3, reviewedHead: h3, path: "src/confirmed.js", line: 4, provenance: "original", fingerprint: "new" };
   const fConfR3Dup1R1 = { id: "c-r3-cf-2", round: 3, reviewedHead: h3, path: "src/confirmed.js", line: 4, provenance: "round:1", fingerprint: "new" };
   const fConfR3Dup2Orig = { id: "c-r3-cf-3", round: 3, reviewedHead: h3, path: "src/confirmed.js", line: 6, provenance: "original", fingerprint: "new" };
@@ -2247,46 +2256,46 @@ function createRepo(name) {
     { repoRoot: dir },
   );
 
-  // Confirmed example: both copies must remain unverified; distinct controls verify/correct.
-  assert.equal(fConfR3Dup1Orig.provenanceStatus, "unverified", "confirmed fixture line 4 (original claim) must stay unverified");
-  assert.equal(fConfR3Dup1R1.provenanceStatus, "unverified", "confirmed fixture line 4 (round:1 claim) must stay unverified");
-  assert.equal(fConfR3Dup2Orig.provenanceStatus, "unverified", "confirmed fixture line 6 (original claim) must stay unverified");
-  assert.equal(fConfR3Dup2R1.provenanceStatus, "unverified", "confirmed fixture line 6 (round:1 claim) must stay unverified");
+  // Confirmed example: both copies take the round of the edit; distinct controls verify/correct.
+  assertDecided(fConfR3Dup1Orig, "round:1", "confirmed fixture line 4 (original claim)");
+  assertDecided(fConfR3Dup1R1, "round:1", "confirmed fixture line 4 (round:1 claim)");
+  assertDecided(fConfR3Dup2Orig, "round:1", "confirmed fixture line 6 (original claim)");
+  assertDecided(fConfR3Dup2R1, "round:1", "confirmed fixture line 6 (round:1 claim)");
   assert.equal(fConfR3Between.provenanceStatus, "corrected", "confirmed fixture distinct new line 5 must correct to round:1");
   assert.equal(fConfR3Between.verifiedProvenance, "round:1");
   assert.equal(fConfR3Tail.provenanceStatus, "corrected", "confirmed fixture distinct original line 8 must correct to original");
   assert.equal(fConfR3Tail.verifiedProvenance, "original");
-  assert.equal(fConfR2Dup1.provenanceStatus, "unverified", "confirmed fixture round 2 line 3 must stay unverified");
-  assert.equal(fConfR2Dup2.provenanceStatus, "unverified", "confirmed fixture round 2 line 5 must stay unverified");
+  assertDecided(fConfR2Dup1, "round:1", "confirmed fixture round 2 line 3");
+  assertDecided(fConfR2Dup2, "round:1", "confirmed fixture round 2 line 5");
 
   // Asymmetric insertion, leading/trailing duplicates.
-  assert.equal(fAsymDup1.provenanceStatus, "unverified", "asymmetric insertion outside-hunk copy must stay unverified");
-  assert.equal(fAsymDup2.provenanceStatus, "unverified", "asymmetric insertion inside-hunk copy must stay unverified");
+  assertDecided(fAsymDup1, "round:1", "asymmetric insertion outside-hunk copy");
+  assertDecided(fAsymDup2, "round:1", "asymmetric insertion inside-hunk copy");
   assert.equal(fAsymBetween.provenanceStatus, "verified");
   assert.equal(fAsymBetween.verifiedProvenance, "round:1");
   assert.equal(fAsymTail.provenanceStatus, "verified");
   assert.equal(fAsymTail.verifiedProvenance, "original");
-  assert.equal(fLeadDup1.provenanceStatus, "unverified", "leading duplicate copy 1 must not be stripped as unique prefix");
-  assert.equal(fLeadDup2.provenanceStatus, "unverified", "leading duplicate copy 2 must stay unverified");
+  assertDecided(fLeadDup1, "round:1", "leading duplicate copy 1 must not be stripped as unique prefix");
+  assertDecided(fLeadDup2, "round:1", "leading duplicate copy 2");
   assert.equal(fLeadTail.provenanceStatus, "verified");
-  assert.equal(fTrailDup1.provenanceStatus, "unverified", "trailing duplicate copy 1 must stay unverified");
-  assert.equal(fTrailDup2.provenanceStatus, "unverified", "trailing duplicate copy 2 must not be stripped as unique suffix");
+  assertDecided(fTrailDup1, "round:1", "trailing duplicate copy 1");
+  assertDecided(fTrailDup2, "round:1", "trailing duplicate copy 2 must not be stripped as unique suffix");
   assert.equal(fTrailHead.provenanceStatus, "verified");
 
   // Deletion and replacement ambiguity inside and outside hunks.
-  assert.equal(fDelDup.provenanceStatus, "unverified", "surviving copy after deleting duplicate separated by mid_del must stay unverified");
+  assertDecided(fDelDup, "round:1", "surviving copy after deleting duplicate separated by mid_del");
   assert.equal(fDelTail.provenanceStatus, "verified");
-  assert.equal(fRepAddDup1.provenanceStatus, "unverified", "replacement copy 1 must stay unverified");
-  assert.equal(fRepAddDup2.provenanceStatus, "unverified", "replacement copy 2 inside hunk must stay unverified");
+  assertDecided(fRepAddDup1, "round:1", "replacement copy 1");
+  assertDecided(fRepAddDup2, "round:1", "replacement copy 2 inside hunk");
   assert.equal(fRepAddNew2.provenanceStatus, "verified");
   assert.equal(fRepAddTail.provenanceStatus, "verified");
-  assert.equal(fRepDelDup.provenanceStatus, "unverified", "replacement surviving one of two prior duplicates must stay unverified");
+  assertDecided(fRepDelDup, "round:1", "replacement surviving one of two prior duplicates");
   assert.equal(fRepDelNew2.provenanceStatus, "verified");
   assert.equal(fRepDelTail.provenanceStatus, "verified");
 
   // Swap ambiguity.
-  assert.equal(fSwapB.provenanceStatus, "unverified", "swapped line B has equal-cost alternative origin and must stay unverified");
-  assert.equal(fSwapA.provenanceStatus, "unverified", "swapped line A has equal-cost alternative origin and must stay unverified");
+  assertDecided(fSwapB, "round:1", "swapped line B has equal-cost alternative origin");
+  assertDecided(fSwapA, "round:1", "swapped line A has equal-cost alternative origin");
   assert.equal(fSwapTail.provenanceStatus, "verified");
 
   // Unambiguous duplicate separated by unchanged anchor.
@@ -2295,9 +2304,9 @@ function createRepo(name) {
   assert.equal(fAncNewDup.provenanceStatus, "verified", "anchored newly added duplicate must still verify");
   assert.equal(fAncNewDup.verifiedProvenance, "round:1");
 
-  // Multi-round prior fix preserved while duplicated prior fix stays unverified.
-  assert.equal(fMultiDup1.provenanceStatus, "unverified", "ambiguous duplicate 1 of round-1 fix must stay unverified");
-  assert.equal(fMultiDup2.provenanceStatus, "unverified", "ambiguous duplicate 2 of round-1 fix must stay unverified");
+  // Multi-round prior fix preserved while duplicated prior fix takes the later round.
+  assertDecided(fMultiDup1, "round:2", "ambiguous duplicate 1 of round-1 fix");
+  assertDecided(fMultiDup2, "round:2", "ambiguous duplicate 2 of round-1 fix");
   assert.equal(fMultiBetween.provenanceStatus, "verified");
   assert.equal(fMultiBetween.verifiedProvenance, "round:2");
   assert.equal(fMultiAnchor.provenanceStatus, "verified", "unambiguous shifted round-1 fix must preserve round:1 attribution");
@@ -2337,11 +2346,12 @@ function createRepo(name) {
   );
   assert.equal(fLargeShift.provenanceStatus, "verified", "large file with small localized shift must verify within budget");
   assert.equal(fLargeShift.verifiedProvenance, "original");
-  assert.equal(fWideBudget.provenanceStatus, "unverified", "wide diff exceeding alignment DP budget must fail closed as unverified");
+  assertDecided(fWideBudget, "round:1", "wide diff exceeding alignment DP budget");
+  assert.match(fWideBudget.provenanceReason, /changed too much of the file to trace line 1100/);
 }
 
 // 5. Ambiguous rename sources (P1 at line 1732): competing deleted or renamed
-//    sources make Git -M's choice non-unique and must fail closed as unverified
+//    sources make Git -M's choice non-unique and must take the round of the rename
 //    in both orientations, while unambiguous renames alongside unrelated
 //    deletions or unrelated renames continue to verify.
 {
@@ -2349,7 +2359,7 @@ function createRepo(name) {
 
   // 5a. Identical a.js and b.js consolidated into c.js with unique prefix
   //     insertion: both orientations (a original / b r1 vs b original / a r1)
-  //     must stay unverified regardless of the asserted provenance.
+  //     must take round 2 regardless of the asserted provenance.
   for (const [label, origPath, r1Path] of [
     ["a-orig-b-r1", "src/a.js", "src/b.js"],
     ["b-orig-a-r1", "src/b.js", "src/a.js"],
@@ -2377,8 +2387,8 @@ function createRepo(name) {
       ledger,
       { repoRoot: dir },
     );
-    assert.equal(fOrig.provenanceStatus, "unverified", `${label}: consolidated rename claiming original must fail closed`);
-    assert.equal(fR1.provenanceStatus, "unverified", `${label}: consolidated rename claiming round:1 must fail closed`);
+    assertDecided(fOrig, "round:2", `${label}: consolidated rename claiming original`);
+    assertDecided(fR1, "round:2", `${label}: consolidated rename claiming round:1`);
   }
 
   // 5b. Competing RENAMED identical sources (a.js -> c.js, b.js -> d.js):
@@ -2408,8 +2418,8 @@ function createRepo(name) {
       ledger,
       { repoRoot: dir },
     );
-    assert.equal(fC.provenanceStatus, "unverified", "rename with competing renamed twin c.js must fail closed");
-    assert.equal(fD.provenanceStatus, "unverified", "rename with competing renamed twin d.js must fail closed");
+    assertDecided(fC, "round:2", "rename with competing renamed twin c.js");
+    assertDecided(fD, "round:2", "rename with competing renamed twin d.js");
   }
 
   // 5c. Competing near-identical deleted source (different OID, high similarity).
@@ -2436,7 +2446,7 @@ function createRepo(name) {
       ledger,
       { repoRoot: dir },
     );
-    assert.equal(fNear.provenanceStatus, "unverified", "rename with near-identical competing deleted source must fail closed");
+    assertDecided(fNear, "round:2", "rename with near-identical competing deleted source");
   }
 
   // 5d. Positive controls: unambiguous rename alongside an unrelated deletion,
@@ -2510,14 +2520,15 @@ function createRepo(name) {
       ledger,
       { repoRoot: dir },
     );
-    assert.equal(fExcess.provenanceStatus, "unverified", "rename with excess candidate count must fail closed as unverified");
+    assertDecided(fExcess, "round:1", "rename with excess candidate count");
+    assert.match(fExcess.provenanceReason, /too many competing rename sources to compare/);
   }
 }
 
 // 6. Line budget enforcement before line-view allocation (P2 at line 1005):
 //    MAX_ALIGN_LINES (100,000) includes any unterminated final line; files at
 //    exact budget verify, while files over budget (current or prior, including
-//    by a single unterminated final line) stay fail-closed unverified.
+//    by a single unterminated final line) take the round that changed them.
 {
   const { dir, commit, ledgerBetween } = createRepo("line-budget-boundary");
   const exactBase = Array.from({ length: 99_997 }, (_, i) => `e${i + 1}`);
@@ -2565,10 +2576,24 @@ function createRepo(name) {
 
   assert.equal(fExactTail.provenanceStatus, "verified", "file at exact MAX_ALIGN_LINES with unterminated final line must verify");
   assert.equal(fExactTail.verifiedProvenance, "original");
-  assert.equal(fOverUntermTail.provenanceStatus, "unverified", "file exceeding MAX_ALIGN_LINES via unterminated final line must stay unverified");
-  assert.equal(fOverUntermHdr.provenanceStatus, "unverified", "over-budget file must stay unverified even on a direct round-1 added line");
-  assert.equal(fOverPrior.provenanceStatus, "unverified", "prior blob exceeding MAX_ALIGN_LINES via unterminated final line must stay unverified");
-  assert.equal(fOverHuge.provenanceStatus, "unverified", "huge over-budget file must fail closed as unverified");
+  assertDecided(fOverUntermTail, "round:1", "file exceeding MAX_ALIGN_LINES via unterminated final line");
+  assertDecided(fOverUntermHdr, "round:1", "over-budget file on a direct round-1 added line");
+  assertDecided(fOverPrior, "round:1", "prior blob exceeding MAX_ALIGN_LINES via unterminated final line");
+  assertDecided(fOverHuge, "round:1", "huge over-budget file");
+  assert.match(fOverHuge.provenanceReason, /has more than 100000 lines/);
+  assert.match(fOverPrior.provenanceReason, /before that fix "src\/over-prior\.js" has more than 100000 lines/);
+
+  // A ledger with other line numbers for the prior file still decides nothing.
+  const fPriorConflict = { ...fOverPrior, id: "c-r2-lb-6", provenanceReason: undefined };
+  applyVerification(
+    [
+      { round: 1, status: "complete", reviewedHead: h1, findings: [] },
+      { round: 2, status: "complete", reviewedHead: h2, findings: [fPriorConflict] },
+    ],
+    ledger.map((e) => (e.path === "src/over-prior.js" ? { ...e, deleted_lines: [1, 3] } : e)),
+    { repoRoot: dir },
+  );
+  assert.equal(fPriorConflict.provenanceStatus, "unverified", "over-budget prior file with a conflicting ledger");
 }
 
 // 7. Incomplete rename analysis (P2 at dev-flow-exit.mjs:1268):
@@ -2675,7 +2700,7 @@ function createRepo(name) {
 // 8. Split / duplicated rename destinations and addition provenance (P1 at
 //    dev-flow-exit.mjs:1828): when a deleted source becomes two (or more)
 //    exact or edited destinations, `git diff -M` silently pairs one as Rxxx
-//    and leaves the other as A. Both sides must fail closed as unverified
+//    and leaves the other as A. Both sides must take the round of the split
 //    regardless of filename or ordering, while unrelated additions coexisting
 //    with unique renames continue to verify.
 {
@@ -2759,7 +2784,7 @@ function createRepo(name) {
       ["A-side round 3 original", fR3AddOrig],
       ["A-side round 3 round:1", fR3AddR1],
     ]) {
-      assert.equal(f.provenanceStatus, "unverified", `${label}: ${tag} must remain unverified`);
+      assertDecided(f, "round:1", `${label}: ${tag}`);
     }
     assert.equal(fR3RenameR2New.provenanceStatus, "verified", `${label}: unambiguous round-2 prefix on R side still verifies as round:2`);
     assert.equal(fR3RenameR2New.verifiedProvenance, "round:2");
@@ -2767,7 +2792,7 @@ function createRepo(name) {
     assert.equal(fR3AddR2New.verifiedProvenance, "round:2");
   }
 
-  // 8b. Exact copies (R100 + A, equal OIDs): both sides must stay unverified.
+  // 8b. Exact copies (R100 + A, equal OIDs): both sides take round 1.
   {
     const { dir, commit, ledgerBetween } = createRepo("split-exact-copies");
     const exactContent = `${baseBody.join("\n")}\n`;
@@ -2805,15 +2830,15 @@ function createRepo(name) {
       ledger,
       { repoRoot: dir },
     );
-    assert.equal(fR2R.provenanceStatus, "unverified", "exact copy R100 side at round 2 must stay unverified");
-    assert.equal(fR2A.provenanceStatus, "unverified", "exact copy A side at round 2 must stay unverified");
-    assert.equal(fR3R.provenanceStatus, "unverified", "exact copy R100 side at round 3 must stay unverified");
-    assert.equal(fR3A.provenanceStatus, "unverified", "exact copy A side at round 3 must stay unverified");
+    assertDecided(fR2R, "round:1", "exact copy R100 side at round 2");
+    assertDecided(fR2A, "round:1", "exact copy A side at round 2");
+    assertDecided(fR3R, "round:1", "exact copy R100 side at round 3");
+    assertDecided(fR3A, "round:1", "exact copy A side at round 3");
   }
 
   // 8c. Edited copies with distinct OIDs (neither equal to source nor to each
   //     other): test both similarity orientations so Git assigns R to b.js in
-  //     one and to c.js in the other; both R and A sides stay unverified.
+  //     one and to c.js in the other; both R and A sides take round 1.
   for (const [label, bPrefix, cPrefix, expectedR, expectedA] of [
     ["b-closer-than-c", ["r1_b_1();"], ["r1_c_1();", "r1_c_2();"], "src/b.js", "src/c.js"],
     ["c-closer-than-b", ["r1_b_1();", "r1_b_2();"], ["r1_c_1();"], "src/c.js", "src/b.js"],
@@ -2863,10 +2888,10 @@ function createRepo(name) {
       ledger,
       { repoRoot: dir },
     );
-    assert.equal(fR3ROrig.provenanceStatus, "unverified", `${label}: edited split R-side original claim must stay unverified`);
-    assert.equal(fR3RR1.provenanceStatus, "unverified", `${label}: edited split R-side round:1 claim must stay unverified`);
-    assert.equal(fR3AOrig.provenanceStatus, "unverified", `${label}: edited split A-side original claim must stay unverified`);
-    assert.equal(fR3AR1.provenanceStatus, "unverified", `${label}: edited split A-side round:1 claim must stay unverified`);
+    assertDecided(fR3ROrig, "round:1", `${label}: edited split R-side original claim`);
+    assertDecided(fR3RR1, "round:1", `${label}: edited split R-side round:1 claim`);
+    assertDecided(fR3AOrig, "round:1", `${label}: edited split A-side original claim`);
+    assertDecided(fR3AR1, "round:1", `${label}: edited split A-side round:1 claim`);
   }
 
   // 8d. Positive controls: unrelated additions coexisting with unique renames
@@ -2966,7 +2991,7 @@ function createRepo(name) {
       ledger,
       { repoRoot: dir },
     );
-    assert.equal(fExcessDests.provenanceStatus, "unverified", "rename with > MAX_RENAME_CANDIDATES competing destinations must fail closed");
+    assertDecided(fExcessDests, "round:1", "rename with > MAX_RENAME_CANDIDATES competing destinations");
   }
   {
     const { dir, commit, ledgerBetween } = createRepo("addition-excess-source-budget");
@@ -2989,7 +3014,7 @@ function createRepo(name) {
       ledger,
       { repoRoot: dir },
     );
-    assert.equal(fExcessSources.provenanceStatus, "unverified", "addition with > MAX_RENAME_CANDIDATES potential sources must fail closed");
+    assertDecided(fExcessSources, "round:1", "addition with > MAX_RENAME_CANDIDATES potential sources");
   }
 }
 
@@ -3028,7 +3053,366 @@ for (const split of [false, true]) {
     { repoRoot: dir },
   );
   for (const finding of findings) {
-    assert.equal(finding.provenanceStatus, "unverified", `cannot prove or correct ${finding.provenance} for ${finding.path}`);
+    assertDecided(finding, "round:1", `${finding.provenance} for ${finding.path}`);
+  }
+}
+
+// 9. Decided and undecided origins (harmon-devkit#2534): with intact and
+//    readable history every finding gets an origin. One without a line takes
+//    the latest round that touched its path, a wrong citation the latest round
+//    that changed anything. Only history problems leave an origin unverified.
+{
+  const { dir, commit, ledgerBetween } = createRepo("decided-origins");
+  const twin = Array.from({ length: 8 }, (_, i) => `twin_${i + 1}();`);
+  mkdirSync(path.join(dir, "with-link/deep"), { recursive: true });
+  for (const [link, target] of [
+    ["link-to-changed.md", "first.md"], ["link-to-untouched.md", "untouched.md"], ["link-to-directory", "src"], ["with-link/deep/alias.md", "../../untouched.md"],
+  ]) {
+    symlinkSync(target, path.join(dir, link));
+  }
+  const swapped = ["p();", "b();", "a();", "q();"].join("\n") + "\n";
+  const h1 = commit(
+    {
+      "swap.js": ["p();", "a();", "b();", "q();"].join("\n") + "\n",
+      "untouched.md": "untouched\n",
+      "both.md": "v1\n",
+      "first.md": "v1\n",
+      "docs/guide.md": "v1\n",
+      "docs/extra.md": "extra\n",
+      "src/a.js": "a();\n",
+      "src/b.js": "b();\n",
+      "deleted.md": "deleted\n",
+      "old-name.md": "one\ntwo\nthree\nfour\n",
+      "twin-a.js": `${twin.join("\n")}\n`,
+      "twin-b.js": `${twin.join("\n")}\n`,
+    },
+    "feat: original files",
+  );
+  const h2 = commit(
+    {
+      "swap.js": swapped,
+      "both.md": "v2\n",
+      "first.md": "v2\n",
+      "deleted.md": null,
+      "src-notes.md": "notes\n",
+      "old-name.md": null,
+      "new-name.md": "one\ntwo\nthree\nfour\n",
+      "twin-a.js": null,
+      "twin-b.js": null,
+      "twin.js": `prefix();\n${twin.join("\n")}\n`,
+    },
+    "fix: round 1",
+  );
+  const h3 = commit({ "both.md": "v3\n", "docs/guide.md": "v2\n", "new-name.md": "one\ntwo\nthree\nfour\nfive\n" }, "fix: round 2");
+  const h4 = commit({ "docs/extra.md": null }, "fix: round 3 only deletes a file");
+  const ledger = [...ledgerBetween(1, h1, h2), ...ledgerBetween(2, h2, h3)];
+  assert.deepEqual(ledgerBetween(3, h3, h4), [], "fixture precondition: a deletion has no ledger row");
+  const heads = [h1, h2, h3];
+  const verifyOne = (finding, { useLedger = ledger, useHeads = heads, repoRoot = dir, extraRounds = [] } = {}) => {
+    const round = finding.round ?? useHeads.length;
+    const f = { id: `c-r${round}-do-1`, provenance: "original", fingerprint: "new", line: null, ...finding, round, reviewedHead: useHeads[round - 1] };
+    const rounds = useHeads.map((reviewedHead, i) => ({ round: i + 1, status: "complete", reviewedHead, findings: i + 1 === round ? [f] : [] }));
+    applyVerification([...rounds, ...extraRounds], useLedger, { repoRoot });
+    return f;
+  };
+  // A proven origin carries no reason, so a reader can tell the two apart.
+  const assertProven = (finding, value, message) => {
+    assert.equal(finding.verifiedProvenance, value, message);
+    assert.equal(finding.provenanceStatus, finding.provenance === value ? "verified" : "corrected", message);
+    assert.equal(finding.provenanceReason, null, message);
+  };
+  const assertUndecided = (finding, message) => {
+    assert.equal(finding.provenanceStatus, "unverified", message);
+    assert.equal(finding.verifiedProvenance, finding.provenance, message);
+    assert.equal(finding.provenanceReason, null, message);
+  };
+
+  // 9a. The path of a finding without a line.
+  for (const provenance of ["original", "round:1", "round:2"]) {
+    const says = (what) => `${what}, claiming ${provenance}`;
+    assertProven(verifyOne({ path: "untouched.md", provenance }), "original", says("a path no fix touched"));
+    // Round 1 touched src-notes.md, which only shares the directory's prefix.
+    for (const untouched of ["src", "src/"]) {
+      assertProven(verifyOne({ path: untouched, provenance }), "original", says(`the untouched directory ${untouched}`));
+    }
+    assertDecided(verifyOne({ path: "first.md", provenance }), "round:1", says("a path only round 1 touched"));
+    assertDecided(verifyOne({ path: "both.md", provenance }), "round:2", says("a path both rounds touched"));
+    assertDecided(verifyOne({ path: "docs", provenance }), "round:2", says("a directory"));
+    assertDecided(verifyOne({ path: "docs/", provenance }), "round:2", says("a directory with a trailing slash"));
+    assertDecided(verifyOne({ path: "docs", provenance }, { useHeads: [h1, h2, h3, h4] }), "round:3", says("a directory that lost a file"));
+    assertDecided(verifyOne({ path: "new-name.md", provenance }, { useHeads: [h1, h2] }), "round:1", says("the new name of a renamed path"));
+    // A path that is not in the reviewed tree takes the latest fix that changed
+    // anything, and is never a proven original.
+    for (const missing of [
+      "src/a.js, src/b.js", "src/*.js", "src/a.js:1", "SRC/a.js", "src//a.js", "./src/a.js", "never-existed.md", "first", "src/a.js/x",
+      "deleted.md", "old-name.md",
+    ]) {
+      const f = verifyOne({ path: missing, provenance });
+      assertDecided(f, "round:2", says(missing));
+      assert.match(f.provenanceReason, /is not in the reviewed tree/);
+      assertDecided(verifyOne({ path: missing, provenance }, { useHeads: [h1, h2] }), "round:1", says(`${missing} in round 2`));
+      assertDecided(verifyOne({ path: missing, provenance }, { useHeads: [h1, h2, h2], useLedger: ledgerBetween(1, h1, h2) }), "round:1", says(`${missing} after a round without a fix`));
+      assertDecided(verifyOne({ path: missing, provenance }, { useHeads: [h1, h2, h3, h4] }), "round:3", says(`${missing} after a deletion`));
+      const withLine = verifyOne({ path: missing, line: 1, provenance });
+      assertDecided(withLine, "round:2", says(`line 1 of ${missing}`));
+      assert.match(withLine.provenanceReason, /cites line 1 and .* is not in the reviewed tree/);
+    }
+    // A line cited where there is none: outside the file, in a directory.
+    for (const [anchor, why] of [
+      [{ path: "src/a.js", line: 2 }, /"src\/a\.js" has no such line/],
+      [{ path: "src", line: 1 }, /"src" is not a regular file/],
+      [{ path: "link-to-untouched.md", line: 1 }, /is or contains a symbolic link/],
+    ]) {
+      const f = verifyOne({ ...anchor, provenance });
+      assertDecided(f, "round:2", says(`line ${anchor.line} of ${anchor.path}`));
+      assert.match(f.provenanceReason, why);
+    }
+    assertProven(verifyOne({ path: "src/a.js", line: 1, provenance }), "original", says("the last line of an untouched file"));
+    // A link is not followed: the file behind it may have changed.
+    for (const link of ["link-to-changed.md", "link-to-untouched.md", "link-to-directory", "link-to-directory/", "with-link", "with-link/deep"]) {
+      const f = verifyOne({ path: link, provenance });
+      assertDecided(f, "round:2", says(link));
+      assert.match(f.provenanceReason, /is or contains a symbolic link/);
+      assertDecided(verifyOne({ path: link, provenance }, { useHeads: [h1, h2] }), "round:1", says(`${link} in round 2`));
+    }
+    assertProven(verifyOne({ path: "never-existed.md", provenance }, { useHeads: [h1, h1], useLedger: [] }), "original", says("no fix changed anything yet"));
+  }
+  assertProven(verifyOne({ path: "both.md", round: 1 }), "original", "round 1 has no earlier fix");
+  // Each kind of proven line origin stays without a reason.
+  assertProven(verifyOne({ path: "swap.js", line: 1 }), "original", "an unchanged line");
+  assertProven(verifyOne({ path: "both.md", line: 1 }), "round:2", "a line the fix added");
+
+  // 9b. Git's diff algorithms give one line different, well-formed origins:
+  //     first the named algorithms, then the repository's own default.
+  for (const algorithm of ["myers", "patience"]) {
+    const repo = createRepo(`disagreeing-${algorithm}`);
+    execFileSync("git", ["config", "diff.algorithm", algorithm], { cwd: repo.dir, env: gitEnv });
+    const d1 = repo.commit({ "f.txt": [..."AACABB"].join("\n") + "\n" }, "feat: before");
+    const d2 = repo.commit({ "f.txt": [..."CBBADE"].join("\n") + "\n" }, "fix: after");
+    const f = verifyOne({ path: "f.txt", line: 2 }, { useHeads: [d1, d2], useLedger: repo.ledgerBetween(1, d1, d2), repoRoot: repo.dir });
+    assertDecided(f, "round:1", `disagreeing algorithms with ${algorithm} as the default`);
+    assert.match(f.provenanceReason, algorithm === "myers" ? /diff algorithms give/ : /optimal alignment give/);
+  }
+
+  // 9c. Without intact history nothing is decided, whatever kind of finding it
+  //     is. Each kind is decided first, so every row proves that it matters.
+  const assertHistoryRows = (context, what, anchor, { value = "round:1", row = anchor.path, archived = false } = {}) => {
+    const verify = (options) => verifyOne(anchor, { ...context, ...options });
+    const { useLedger: rows, useHeads: shas, repoRoot: root } = context;
+    assertDecided(verify({}), value, `${what}: control`);
+    const inRepo = (...args) => execFileSync("git", args, { cwd: root, env: gitEnv, encoding: "utf8" }).trim();
+    const notACommit = inRepo("rev-parse", `${shas[0]}^{tree}`);
+    const orphan = inRepo("commit-tree", "-m", "unrelated", `${shas[1]}^{tree}`);
+    for (const [why, options] of [
+      ["no ledger", { useLedger: null }],
+      ["one commit missing", { useHeads: ["1".repeat(40), ...shas.slice(1)] }],
+      ["a head that is not a commit", { useHeads: [notACommit, ...shas.slice(1)] }],
+      ["a head outside the later heads' history", { useHeads: [shas[0], orphan, ...shas.slice(2)] }],
+      ["conflicting heads for one round", { extraRounds: [{ round: 1, status: "complete", reviewedHead: shas[1], findings: [] }] }],
+      ["a ledger without the change", { useLedger: rows.filter((e) => e.path !== row) }],
+      ["a ledger with the change twice", { useLedger: [...rows, ...rows.filter((e) => e.path === row)] }],
+      // Without any commit a cited line is replayed from the ledger alone, as
+      // before, so these two rows hold only where that replay is open too.
+      ...(archived ? [["no repository", { repoRoot: null }], ["every commit missing", { useHeads: shas.map((_, i) => String(i + 1).repeat(40)) }]] : []),
+    ]) {
+      assertUndecided(verify(options), `${what}: ${why}`);
+    }
+    const grafts = path.join(root, ".git", "info", "grafts");
+    mkdirSync(path.dirname(grafts), { recursive: true });
+    writeFileSync(grafts, `${shas.at(-1)}\n`);
+    try {
+      assertUndecided(verify({}), `${what}: grafted history`);
+    } finally {
+      unlinkSync(grafts);
+    }
+  };
+  const lineAnchors = [
+    ["swapped line", { path: "swap.js", line: 2 }],
+    ["ambiguous rename", { path: "twin.js", line: 5 }],
+  ];
+  const anchors = [...lineAnchors, ["path without a line", { path: "first.md" }]];
+  assert.match(verifyOne(lineAnchors[1][1]).provenanceReason, /is ambiguous with competing rename source/);
+  for (const [what, anchor] of lineAnchors) {
+    const moved = ledger.map((e) => (e.path === anchor.path ? { ...e, added_lines: e.added_lines.map((l) => l + 1) } : e));
+    assertUndecided(verifyOne(anchor, { useLedger: moved }), `${what}: a ledger with other line numbers`);
+  }
+  const main = { useLedger: ledger, useHeads: heads, repoRoot: dir };
+  for (const [what, anchor] of anchors) assertHistoryRows(main, what, anchor, { archived: true });
+  assertHistoryRows(main, "line outside the file", { path: "src/a.js", line: 99 }, { value: "round:2", row: "both.md" });
+  assertHistoryRows(main, "line of a missing path", { path: "never-existed.md", line: 1 }, { value: "round:2", row: "both.md" });
+  assertHistoryRows(main, "directory with a link", { path: "with-link" }, { value: "round:2", row: "both.md", archived: true });
+  assertUndecided(verifyOne({ path: "untouched.md" }, { useLedger: [...ledger, { ...ledger[0], path: "untouched.md" }] }),
+    "a ledger row for a path Git never changed");
+  assertUndecided(verifyOne({ path: "first.md", line: 0 }), "a line that is neither null nor positive");
+
+  // 9d. A diff that is incomplete, malformed or inconsistent decides nothing,
+  //     although some of these share an internal name with real ambiguity.
+  const realGit = execFileSync("bash", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+  const stubDir = path.join(baseTmp, "git-stub");
+  mkdirSync(stubDir, { recursive: true });
+  writeFileSync(
+    path.join(stubDir, "git"),
+    `#!/usr/bin/env bash
+case "$STUB_DIFF: $* " in
+"warning:"*" --name-status "*) echo 'warning: exhaustive rename detection was skipped' >&2 ;;
+"truncated:"*" --name-status "*) printf 'M\\0'; exit 0 ;;
+"malformed:"*" --unified=0 "*) echo '@@ malformed @@'; exit 0 ;;
+"inconsistent:"*" --diff-algorithm=patience "*) echo '@@ -1,9 +1,9 @@'; exit 0 ;;
+"failed:"*" --diff-algorithm=histogram "*) exit 1 ;;
+"no-tree:"*" ls-tree "*) exit 1 ;;
+"no-blob:"*" cat-file blob "*) exit 1 ;;
+"no-one-blob:"*" cat-file blob $STUB_OID "*) exit 1 ;;
+"huge-blob:"*" cat-file blob "*) head -c 33600000 /dev/zero; exit 0 ;;
+"huge-error:"*" cat-file blob "*) head -c 33600000 /dev/zero >&2; exit 0 ;;
+"no-pair:"*" --name-status "*":(literal)"*) exit 1 ;;
+esac
+exec '${realGit}' "$@"
+`,
+    { mode: 0o755 },
+  );
+  const savedPath = process.env.PATH;
+  process.env.PATH = `${stubDir}:${savedPath}`;
+  // The named algorithms run only for a line whose optimal origin is unique.
+  const uniqueLine = [["line with a unique origin", { path: "swap.js", line: 1 }]];
+  const wrongCitations = [["path not in the tree", { path: "never-existed.md" }], ["line outside the file", { path: "src/a.js", line: 99 }]];
+  const renamedLine = [["line of a renamed file", { path: "new-name.md", line: 2 }]];
+  const addedLine = [["line of an added file", { path: "src-notes.md", line: 1 }]];
+  const oidOf = (rev) => execFileSync("git", ["rev-parse", rev], { cwd: dir, env: gitEnv, encoding: "utf8" }).trim();
+  try {
+    for (const [mode, affected, oid = ""] of [
+      ["warning", [...anchors, ...wrongCitations]],
+      ["truncated", [...anchors, ...wrongCitations]],
+      ["malformed", lineAnchors],
+      ["no-tree", [...anchors, ...wrongCitations]],
+      ["inconsistent", uniqueLine],
+      ["failed", uniqueLine],
+      // Git reports these files but cannot read them: the cited one, the one
+      // before the fix, and one that competes as the source of a rename.
+      ["no-blob", [...lineAnchors, ...uniqueLine, wrongCitations[1]]],
+      ["no-one-blob", uniqueLine, oidOf(`${h1}:swap.js`)],
+      ["no-one-blob", renamedLine, oidOf(`${h1}:deleted.md`)],
+      ["no-pair", [...renamedLine, ...addedLine]],
+      // Error output that reaches the limit is a failure, not a large file.
+      ["huge-error", [...lineAnchors, ...uniqueLine]],
+    ]) {
+      Object.assign(process.env, { STUB_DIFF: mode, STUB_OID: oid });
+      for (const [what, anchor] of affected) assertUndecided(verifyOne(anchor), `${what}: ${mode} answer`);
+    }
+    process.env.STUB_DIFF = "none";
+    for (const [what, anchor] of anchors) assertDecided(verifyOne(anchor), "round:1", `${what}: stub control`);
+    for (const [what, anchor] of wrongCitations) assertDecided(verifyOne(anchor), "round:2", `${what}: stub control`);
+    for (const [what, anchor] of [...uniqueLine, ...renamedLine]) assertProven(verifyOne(anchor), "original", `${what}: stub control`);
+    assertProven(verifyOne(addedLine[0][1]), "round:1", "line of an added file: stub control");
+    // A file too large to read is no failure: Git answered, the limit is ours.
+    process.env.STUB_DIFF = "huge-blob";
+    const huge = verifyOne({ path: "first.md", line: 1 });
+    assertDecided(huge, "round:1", "a very large file");
+    assert.match(huge.provenanceReason, /that fix touched "first\.md", which is too large to compare/);
+    assertProven(verifyOne({ path: "untouched.md", line: 1 }), "original", "a very large file no fix touched");
+  } finally {
+    process.env.PATH = savedPath;
+    delete process.env.STUB_DIFF;
+    delete process.env.STUB_OID;
+  }
+
+  // 9e. Files Git reports completely but that have no lines to compare.
+  const wide = createRepo("no-lines-to-compare");
+  const nested = path.join(wide.dir, "vendor");
+  mkdirSync(nested);
+  execFileSync("git", ["init", "-q"], { cwd: nested, env: gitEnv });
+  execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "nested"], { cwd: nested, env: gitEnv });
+  symlinkSync("still.md", path.join(wide.dir, "typed.md"));
+  // Git looks for the zero byte only at the start, so it reports lines here.
+  const lateZero = `${"text\n".repeat(2000)}\0\nlast\n`;
+  const w1 = wide.commit(
+    { "changed.bin": "\0one\n", "still.bin": "\0still\n", "was-binary.txt": "\0old\n", "late-zero.txt": lateZero, "still.md": "still\n", "gone.bin": "\0gone\n", "odd\nname.txt": "odd\n" },
+    "feat: files without lines",
+  );
+  unlinkSync(path.join(wide.dir, "typed.md"));
+  const w2 = wide.commit(
+    { "changed.bin": "\0two\n", "was-binary.txt": "text\n", "late-zero.txt": "text\nmore\n", "typed.md": "typed\n", "gone.bin": null, "added.js": "added();\n" },
+    "fix: round 1",
+  );
+  const w3 = wide.commit({ "odd\nname.txt": null, "later.js": "later();\n" }, "fix: round 2");
+  const wideContext = { useLedger: [...wide.ledgerBetween(1, w1, w2), ...wide.ledgerBetween(2, w2, w3)], useHeads: [w1, w2, w3], repoRoot: wide.dir };
+  for (const [file, value, why] of [
+    ["changed.bin", "round:1", /that fix touched "changed\.bin", which is a binary file/],
+    ["was-binary.txt", "round:1", /before that fix "was-binary\.txt" is a binary file/],
+    ["late-zero.txt", "round:1", /before that fix "late-zero\.txt" is a binary file/],
+    ["typed.md", "round:1", /"typed\.md" was not a regular file before that fix/],
+    ["added.js", "round:1", /cannot be compared with potential rename source/],
+    ["later.js", "round:2", /cannot be compared with potential rename source/],
+  ]) {
+    assertHistoryRows(wideContext, file, { path: file, line: 1 }, { value });
+    assert.match(verifyOne({ path: file, line: 1 }, wideContext).provenanceReason, why);
+    if (file.endsWith(".bin")) continue;
+    const moved = wideContext.useLedger.map((e) => (e.path === file ? { ...e, added_lines: [...e.added_lines, 99] } : e));
+    assertUndecided(verifyOne({ path: file, line: 1 }, { ...wideContext, useLedger: moved }), `${file}: a ledger with other line numbers`);
+  }
+  for (const deleted_lines of [[], [2], [1, 2]]) {
+    const other = wideContext.useLedger.map((e) => (e.path === "typed.md" ? { ...e, deleted_lines } : e));
+    assertUndecided(verifyOne({ path: "typed.md", line: 1 }, { ...wideContext, useLedger: other }), `a type change that deleted ${JSON.stringify(deleted_lines)}`);
+  }
+  // The caller's pathspec settings must not change what Git is asked.
+  for (const name of ["LITERAL", "GLOB", "NOGLOB", "ICASE"].map((kind) => `GIT_${kind}_PATHSPECS`)) {
+    process.env[name] = "1";
+    try {
+      assertProven(verifyOne({ path: "untouched.md", line: 1 }), "original", `${name}: an untouched line`);
+      assertProven(verifyOne({ path: "both.md", line: 1 }), "round:2", `${name}: a line the fix added`);
+      assertProven(verifyOne({ path: "src" }), "original", `${name}: an untouched directory`);
+      assertDecided(verifyOne({ path: "SRC/a.js", line: 1 }), "round:2", `${name}: a path in the wrong case`);
+    } finally {
+      delete process.env[name];
+    }
+  }
+  assertProven(verifyOne({ path: "still.bin", line: 1 }, wideContext), "original", "a binary file no fix touched");
+  assertProven(verifyOne({ path: "vendor" }, wideContext), "original", "a submodule no fix touched");
+  const inSubmodule = verifyOne({ path: "vendor", line: 1 }, wideContext);
+  assertDecided(inSubmodule, "round:2", "a line of a submodule");
+  assert.match(inSubmodule.provenanceReason, /"vendor" is not a regular file/);
+
+  // A setting that hides submodule changes never makes a moved submodule a
+  // proven original. A ledger written under that setting lacks the change.
+  for (const hiddenBy of ["nothing", "diff.ignoreSubmodules", ".gitmodules"]) {
+    const { dir: sub, commit: commitSub, ledgerBetween: ledgerSub } = createRepo(`moved-submodule-${hiddenBy}`);
+    const inSub = (...args) => execFileSync("git", args, { cwd: sub, env: gitEnv, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+    const first = commitSub({ "file.md": "one\n" }, "feat: a commit to point at");
+    const ignore = hiddenBy === ".gitmodules" ? "\tignore = all\n" : "";
+    writeFileSync(path.join(sub, ".gitmodules"), `[submodule "vendor"]\n\tpath = vendor\n\turl = ./vendor\n${ignore}`);
+    inSub("add", ".gitmodules");
+    const pointAt = (target, parent) => {
+      inSub("update-index", "--add", "--cacheinfo", `160000,${target},vendor`);
+      return inSub("commit-tree", "-m", "point the submodule", "-p", parent, inSub("write-tree"));
+    };
+    const s1 = pointAt(first, first);
+    const s2 = pointAt(s1, s1);
+    const complete = ledgerSub(1, s1, s2);
+    if (hiddenBy === "diff.ignoreSubmodules") inSub("config", "diff.ignoreSubmodules", "all");
+    const written = ledgerSub(1, s1, s2);
+    assert.equal(written.length, hiddenBy === "nothing" ? 1 : 0, `fixture precondition: ${hiddenBy} hides the change from the ledger`);
+    const verifySub = (useLedger) => verifyOne({ path: "vendor" }, { useLedger, useHeads: [s1, s2], repoRoot: sub });
+    if (hiddenBy === "nothing") assertDecided(verifySub(written), "round:1", "a moved submodule");
+    else assertUndecided(verifySub(written), `a moved submodule hidden by ${hiddenBy}`);
+    if (hiddenBy === "diff.ignoreSubmodules") assertDecided(verifySub(complete), "round:1", "a hidden submodule change with a complete ledger");
+  }
+
+  // 9f. A decided origin, or a path that is only untouched, proves no repeat.
+  for (const [context, earlier, later, why] of [
+    [main, { path: "swap.js", line: 3 }, { path: "swap.js", line: 2 }, /multiple equal-cost alignments/],
+    [main, { path: "src/a.js", line: 99 }, { path: "src/a.js", line: 99 }, /has no such line/],
+    [wideContext, { path: "still.bin", line: 1 }, { path: "still.bin", line: 1 }, /no earlier round's fix touched "still\.bin"/],
+  ]) {
+    const [first, , last] = context.useHeads;
+    const target = { id: "c-r1-rep-1", round: 1, reviewedHead: first, provenance: "original", fingerprint: "new", disposition: "defer", ...earlier };
+    const repeat = { id: "c-r3-rep-1", round: 3, reviewedHead: last, provenance: "original", fingerprint: `repeat-of:${target.id}`, ...later };
+    const corrections = applyVerification(
+      context.useHeads.map((reviewedHead, i) => ({ round: i + 1, status: "complete", reviewedHead, findings: [[target], [], [repeat]][i] })),
+      context.useLedger,
+      { repoRoot: context.repoRoot },
+    );
+    assert.match(corrections.find((c) => c.field === "fingerprint").evidence, why);
+    assert.equal(repeat.fingerprintStatus, "corrected", `${later.path}:${later.line} is not proven to repeat`);
+    assert.equal(repeat.verifiedFingerprint, "new");
   }
 }
 

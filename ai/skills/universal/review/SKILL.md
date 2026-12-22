@@ -572,6 +572,14 @@ corrects it to `new` with the reason recorded rather than blocking publication,
 and a corrected claim never counts as a repeat after a fix. A repeat of a fixed
 finding still requires ledger evidence of that fix and keeps its `unverified`
 outcome when unproven.
+
+A finding with a path and no line (`line: null`) is valid: receipt, adjudicate
+and publish it like any other; never invent a line. With intact history every
+finding gets an origin, proven or decided as the latest round whose fix could
+have introduced it: for a path without a line, the latest that touched it; for a
+link or a wrong citation, the latest that changed anything. Only missing,
+conflicting or unreadable history stays `unverified` and blocks publication.
+
 As a caller contract, its `passes` array contains envelopes with
 verified/corrected `payload.findings`. Then append the human table from
 `dev-flow-support/assets/render-dev-flow.sh round-table --record <record> --stage <stage>
@@ -733,6 +741,13 @@ summary plus exactly one fenced JSON verification-bound projection to
 a `passes` array with `payload.findings` arrays (the caller's projection
 contract).
 The helper scans the exact final comment, including its canonical marker line, with `gitleaks stdin --no-banner --redact` and the repository's `.gitleaks.toml` when present, refusing detections, scanner failures or a missing scanner before any reservation or POST; projection adjudication remains caller-owned.
+
+GitHub can store a comment with some of its text altered, so the helper makes
+a new body safe before it reserves; it refuses what it cannot make safe and
+names the way out. If the stored comment still differs from the reserved body,
+the refusal prints the command (`--replace-comment`) with which the slate owner
+replaces that comment on a live run before it is adopted. Never edit
+`monitor.json` or the persisted body by hand.
 
 ```sh
 assets/post-evidence.sh --repo <owner/repo> --repo-root <checkout> \

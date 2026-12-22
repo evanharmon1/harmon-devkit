@@ -993,7 +993,7 @@ function ledgerEntriesForOrigin(originPath, beforeRound, ledger) {
 
 const FULL_SHA_RE = /^[0-9a-f]{40}$/;
 const GIT_OVERRIDE_ENV_RE =
-  /^GIT_(DIR|WORK_TREE|INDEX_FILE|COMMON_DIR|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|PREFIX)$/;
+  /^GIT_(DIR|WORK_TREE|INDEX_FILE|COMMON_DIR|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|PREFIX|(LITERAL|GLOB|NOGLOB|ICASE)_PATHSPECS)$/;
 const MAX_ALIGN_LINES = 100_000;
 const MAX_ALIGN_DP_CELLS = 2_000_000;
 const ALIGN_NEG_INF = -1_000_000_000;
@@ -1047,6 +1047,7 @@ function gitPlumbing(repoRoot, argv, { binary = false, input = undefined } = {})
   return {
     ok: !result.error && result.status === 0,
     status: result.status,
+    tooLarge: result.error?.code === "ENOBUFS" && result.stdout?.length >= 32 * 1024 * 1024,
     stdout: result.stdout,
     stderr: result.stderr,
   };
@@ -1137,6 +1138,8 @@ function isCommitAncestorOrEqual(ctx, fromSha, toSha) {
   return ok;
 }
 
+// Returns null when Git did not report the file. An entry Git did report but
+// that has no lines to compare comes back with `noLines`, which says why.
 function readCommitBlob(ctx, commitSha, filePath) {
   if (!isSafeRepoPath(filePath)) return null;
   const key = `${commitSha}\0${filePath}`;
@@ -1158,40 +1161,32 @@ function readCommitBlob(ctx, commitSha, filePath) {
     return null;
   }
   const [, mode, type, oid, entryPath] = m;
-  if (type !== "blob" || (mode !== "100644" && mode !== "100755") || entryPath !== filePath) {
+  if (entryPath !== filePath) {
     ctx.blobs.set(key, null);
     return null;
+  }
+  if (type !== "blob" || (mode !== "100644" && mode !== "100755")) {
+    const value = { oid, noLines: "is not a regular file" };
+    ctx.blobs.set(key, value);
+    return value;
   }
   let blobData = ctx.blobContents.get(oid);
   if (blobData === undefined) {
     const catRes = gitPlumbing(ctx.repoRoot, ["cat-file", "blob", oid], { binary: true });
-    if (
-      !catRes.ok ||
-      (Buffer.isBuffer(catRes.stderr) && catRes.stderr.length > 0) ||
-      !Buffer.isBuffer(catRes.stdout) ||
-      catRes.stdout.includes(0)
-    ) {
-      blobData = { status: "unreadable" };
-      ctx.blobContents.set(oid, blobData);
-      ctx.blobs.set(key, null);
-      return null;
+    if (catRes.tooLarge) {
+      blobData = { oid, noLines: "is too large to compare" };
+    } else if (!catRes.ok || !Buffer.isBuffer(catRes.stdout) || (Buffer.isBuffer(catRes.stderr) && catRes.stderr.length > 0)) {
+      blobData = null;
+    } else if (catRes.stdout.includes(0)) {
+      blobData = { oid, noLines: "is a binary file" };
+    } else {
+      const lines = splitFileLines(catRes.stdout, MAX_ALIGN_LINES);
+      blobData = lines === null ? { oid, noLines: `has more than ${MAX_ALIGN_LINES} lines` } : { oid, lines, byteLength: catRes.stdout.length };
     }
-    const lines = splitFileLines(catRes.stdout, MAX_ALIGN_LINES);
-    blobData = lines === null ? { status: "over-budget" } : { status: "ok", lines, byteLength: catRes.stdout.length };
     ctx.blobContents.set(oid, blobData);
   }
-  if (blobData.status === "unreadable") {
-    ctx.blobs.set(key, null);
-    return null;
-  }
-  if (blobData.status === "over-budget") {
-    const value = { oid, overBudget: true, lines: null, byteLength: null };
-    ctx.blobs.set(key, value);
-    return value;
-  }
-  const value = { oid, overBudget: false, lines: blobData.lines, byteLength: blobData.byteLength };
-  ctx.blobs.set(key, value);
-  return value;
+  ctx.blobs.set(key, blobData);
+  return blobData;
 }
 
 function parseNameStatusZ(stdout) {
@@ -1268,29 +1263,31 @@ function checkRenameCandidatesUnrelated(
   if (candidates.length > MAX_RENAME_CANDIDATES) {
     return {
       ok: false,
+      open: `${subject} has too many ${candidateRole}s to compare`,
       reason: `${subject} has ${candidates.length} ${candidateRole}s (exceeds ${MAX_RENAME_CANDIDATES}); mechanical attribution is undecidable`,
     };
   }
   const fixed = readCommitBlob(ctx, fixedSource ? fromSha : toSha, fixedPath);
-  if (!fixed || fixed.overBudget) {
+  if (!fixed || fixed.noLines) {
     return { ok: false, reason: `cannot compare lines for ${subject}; mechanical attribution is undecidable` };
   }
   let scannedLines = fixed.lines.length;
   let scannedBytes = fixed.byteLength;
   let fixedKeys;
   for (const candidate of candidates) {
+    const uncompared = `${subject} cannot be compared with ${candidateRole} "${candidate}"`;
     if (!isSafeRepoPath(candidate)) {
-      return { ok: false, reason: `${candidateRole} path "${candidate}" is unsafe to inspect; mechanical attribution is undecidable` };
+      return { ok: false, open: uncompared, reason: `${candidateRole} path "${candidate}" is unsafe to inspect; mechanical attribution is undecidable` };
     }
     const other = readCommitBlob(ctx, fixedSource ? toSha : fromSha, candidate);
-    if (!other || other.overBudget) {
-      return { ok: false, reason: `cannot compare ${candidateRole} "${candidate}" for ${subject}; mechanical attribution is undecidable` };
+    if (!other || other.noLines) {
+      return { ok: false, open: other && uncompared, reason: `cannot compare ${candidateRole} "${candidate}" for ${subject}; mechanical attribution is undecidable` };
     }
     // Charge cached pairs too, so the result is independent of finding order.
     scannedLines += other.lines.length;
     scannedBytes += other.byteLength;
     if (scannedLines > MAX_RENAME_SCAN_LINES || scannedBytes > MAX_RENAME_SCAN_BYTES) {
-      return { ok: false, reason: `${subject} exceeds mechanical line-comparison budget; attribution is undecidable` };
+      return { ok: false, open: uncompared, reason: `${subject} exceeds mechanical line-comparison budget; attribution is undecidable` };
     }
     const sourcePath = fixedSource ? fixedPath : candidate;
     const destPath = fixedSource ? candidate : fixedPath;
@@ -1314,6 +1311,7 @@ function checkRenameCandidatesUnrelated(
     }
     return {
       ok: false,
+      open: `${subject} is ambiguous with ${candidateRole} "${candidate}"`,
       reason: `${subject} is ambiguous with ${candidateRole} "${candidate}"; mechanical attribution is undecidable`,
     };
   }
@@ -1357,7 +1355,7 @@ function readStepNameStatus(ctx, fromSha, toSha) {
   }
   const res = gitPlumbing(ctx.repoRoot, [
     "-c", "core.quotePath=false",
-    "diff", "--no-ext-diff", "--no-color", "--no-textconv", "-M", "--name-status", "-z",
+    "diff", "--no-ext-diff", "--no-color", "--no-textconv", "--ignore-submodules=none", "-M", "--name-status", "-z",
     fromSha, toSha,
   ]);
   if (!res.ok) {
@@ -1408,7 +1406,9 @@ function readStepNameStatus(ctx, fromSha, toSha) {
 function parseDiffHunks(diffText) {
   const hunks = [];
   for (const line of diffText.split("\n")) {
-    if (line.startsWith("Binary files ") || line === "GIT binary patch") return null;
+    if (line === "GIT binary patch") return null;
+    // A binary change has no line hunks, and the ledger records none for it.
+    if (line.startsWith("Binary files ")) return [];
     if (!line.startsWith("@@ ")) continue;
     const m = /^@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@/.exec(line);
     if (!m) return null;
@@ -1699,6 +1699,7 @@ function verifyUniqueOptimalLineOrigin(prep, curLine) {
   if ((subN + 1) * bandWidth > MAX_ALIGN_DP_CELLS) {
     return {
       kind: "ambiguous",
+      open: `that fix changed too much of the file to trace line ${curLine} further`,
       reason: `line ${curLine} alignment exceeds mechanical complexity budget; attribution is undecidable`,
     };
   }
@@ -1815,8 +1816,58 @@ function verifyUniqueOptimalLineOrigin(prep, curLine) {
   }
   return {
     kind: "ambiguous",
+    open: `line ${curLine} has several equal-cost alignments with different origins`,
     reason: `line ${curLine} admits multiple equal-cost alignments with different origins; mechanical attribution is undecidable`,
   };
+}
+
+// The mark of an origin that intact history leaves open between round `round`'s
+// fix and something earlier. The trace walks from the newest round backward, so
+// this is the latest round whose fix could have introduced the finding
+// (harmon-devkit#2534). With intact and readable history every finding is
+// proven or gets this mark, also when a file is too large or has no lines to
+// compare. Without the mark nothing is decided: history that is missing,
+// grafted or in conflict, and answers Git could not give completely.
+function latestPossible(round, because) {
+  return because ? { latestPossible: { round, because } } : {};
+}
+
+// The origin of a finding that has no line to trace: it names none, or `blob`,
+// the file it cites, has no such line or none to compare. It is about its whole
+// path, or everything below it for a directory. A citation that is wrong (a
+// path not in the reviewed tree, a line that is not there) could be about any
+// change, and so could a symbolic link, which is not followed: there the latest
+// fix that changed anything counts. The ledger has no row for a deleted file;
+// it is compared with Git and never decides on its own.
+function tracePathOriginInGit(finding, blob, ledger, ctx, heads, stopAtRound) {
+  const hasLine = finding.line !== null;
+  const base = hasLine ? finding.path : finding.path.replace(/\/$/, "");
+  let elsewhere = "is not in the reviewed tree";
+  if (isSafeRepoPath(base)) {
+    const found = gitPlumbing(ctx.repoRoot, ["ls-tree", "--full-tree", "-r", "-z", finding.reviewedHead, "--", `:(literal)${base}`]);
+    if (!found.ok || found.stderr !== "") return { ok: false, reason: `could not look up "${finding.path}" in the reviewed tree` };
+    const entries = found.stdout.split("\0").filter(Boolean);
+    const isFile = entries.length === 1 && /^100(644|755) /.test(entries[0]) && entries[0].slice(entries[0].indexOf("\t") + 1) === base;
+    if (hasLine && isFile && !blob) return { ok: false, reason: `could not read "${finding.path}" in the reviewed tree` };
+    if (entries.some((entry) => entry.startsWith("120000 "))) elsewhere = "is or contains a symbolic link";
+    else if (entries.length > 0 && hasLine) elsewhere = !isFile ? "is not a regular file" : blob.noLines ? null : "has no such line";
+    else if (entries.length > 0) elsewhere = null;
+  }
+  const covers = (p) => elsewhere || p === base || p.startsWith(`${base}/`);
+  const rows = (pairs) => pairs.map(([from, to]) => `${from ?? ""}\0${to}`).sort().join("\0\0");
+  for (let r = finding.round - 1; r >= stopAtRound; r--) {
+    const step = readStepNameStatus(ctx, heads[r - 1], heads[r]);
+    if (!step.ok) return { ok: false, reason: `${step.reason} (round ${r} -> round ${r + 1})` };
+    const inGit = rows([...step.byDest.values()].map((rec) => [rec.status.startsWith("R") ? rec.source : null, rec.dest]));
+    if (inGit !== rows(ledger.filter((e) => e && e.round === r).map((e) => [e.renamed_from, e.path]))) {
+      return { ok: false, reason: `change ledger conflicts with Git history for round ${r}` };
+    }
+    if ([...step.byDest.keys(), ...step.removedSources].some(covers)) {
+      const because = elsewhere ? `"${finding.path}" ${elsewhere}` : `that fix touched "${finding.path}"${blob ? `, which ${blob.noLines}` : ""}`;
+      return { ok: false, reason: because, ...latestPossible(r, `the finding ${hasLine ? `cites line ${finding.line}` : "names no line"} and ${because}`) };
+    }
+  }
+  return { ok: false, untouched: true, reason: `no earlier round's fix touched "${finding.path}"` };
 }
 
 function traceLineOriginInGit(finding, ledger, ctx, { stopAtRound = 1 } = {}) {
@@ -1874,18 +1925,9 @@ function traceLineOriginInGit(finding, ledger, ctx, { stopAtRound = 1 } = {}) {
 
   let curPath = finding.path;
   let curLine = finding.line;
-  let curBlob = readCommitBlob(ctx, heads[finding.round - 1], curPath);
-  if (!curBlob) {
-    return { ok: false, reason: `anchor path "${curPath}" is missing, binary, or not a regular file at round ${finding.round}'s head` };
-  }
-  if (curBlob.overBudget) {
-    return {
-      ok: false,
-      reason: `anchor path "${curPath}" exceeds mechanical alignment budget (${MAX_ALIGN_LINES} lines) at round ${finding.round}'s head; attribution is undecidable`,
-    };
-  }
-  if (curLine < 1 || curLine > curBlob.lines.length) {
-    return { ok: false, reason: `anchor line ${curLine} is outside "${curPath}" (${curBlob.lines.length} lines) at round ${finding.round}'s head` };
+  let curBlob = curLine === null ? null : readCommitBlob(ctx, heads[finding.round - 1], curPath);
+  if (!curBlob || curBlob.noLines || curLine > curBlob.lines.length) {
+    return tracePathOriginInGit(finding, curBlob, ledger, ctx, heads, stopAtRound);
   }
   const findingLineContent = curBlob.lines[curLine - 1];
   let blobChanged = false;
@@ -1912,30 +1954,35 @@ function traceLineOriginInGit(finding, ledger, ctx, { stopAtRound = 1 } = {}) {
         return { ok: false, reason: `change ledger conflicts with Git history for round ${r} at "${curPath}"` };
       }
       const fromBlob = readCommitBlob(ctx, fromSha, curPath);
-      if (!fromBlob || fromBlob.overBudget || fromBlob.oid !== curBlob.oid) {
+      if (!fromBlob || fromBlob.oid !== curBlob.oid) {
         return { ok: false, reason: `could not corroborate untouched blob for "${curPath}" at round ${r}'s head` };
       }
       curBlob = fromBlob;
       continue;
     }
 
-    if (diffRec.ambiguous || diffRec.status === "T" || diffRec.status.startsWith("C")) {
+    if (diffRec.ambiguous || diffRec.status.startsWith("C")) {
       return { ok: false, reason: `non-linear or ambiguous file status "${diffRec.status}" for "${curPath}" in round ${r}` };
     }
 
-    if (diffRec.status === "A") {
+    if (diffRec.status === "A" || diffRec.status === "T") {
+      const typeChanged = diffRec.status === "T";
       const expectedAdded = Array.from({ length: curBlob.lines.length }, (_, idx) => idx + 1);
       if (
         !ledgerEntry ||
         (ledgerEntry.renamed_from ?? null) !== null ||
-        !sameLineNumberList(ledgerEntry.deleted_lines, []) ||
+        !sameLineNumberList(ledgerEntry.deleted_lines, typeChanged ? [1] : []) ||
         !sameLineNumberList(ledgerEntry.added_lines, expectedAdded)
       ) {
         return { ok: false, reason: `change ledger conflicts with Git file addition for round ${r} at "${curPath}"` };
       }
+      if (typeChanged) {
+        const because = `"${curPath}" was not a regular file before that fix`;
+        return { ok: false, reason: because, ...latestPossible(r, because) };
+      }
       const addCheck = checkAdditionUnambiguous(ctx, fromSha, toSha, curPath, removedSources);
       if (!addCheck.ok) {
-        return { ok: false, reason: addCheck.reason };
+        return { ok: false, reason: addCheck.reason, ...latestPossible(r, addCheck.open) };
       }
       return { ok: true, introducedAtRound: r, introducedPath: curPath, introducedLine: curLine };
     }
@@ -1949,19 +1996,7 @@ function traceLineOriginInGit(finding, ledger, ctx, { stopAtRound = 1 } = {}) {
       }
       const fromBlob = readCommitBlob(ctx, fromSha, prevPath);
       if (!fromBlob) {
-        return { ok: false, reason: `prior blob "${prevPath}" is missing, binary, or not a regular file at round ${r}'s head` };
-      }
-      if (fromBlob.overBudget) {
-        return {
-          ok: false,
-          reason: `prior blob "${prevPath}" exceeds mechanical alignment budget (${MAX_ALIGN_LINES} lines) at round ${r}'s head; attribution is undecidable`,
-        };
-      }
-      if (renamed) {
-        const renameCheck = checkRenameUnambiguous(ctx, fromSha, toSha, prevPath, curPath, removedSources, addedDests);
-        if (!renameCheck.ok) {
-          return { ok: false, reason: renameCheck.reason };
-        }
+        return { ok: false, reason: `prior blob "${prevPath}" could not be read at round ${r}'s head` };
       }
       const primaryHunks = readBlobDiffHunks(ctx, fromBlob.oid, curBlob.oid, null);
       if (primaryHunks === null) {
@@ -1971,24 +2006,36 @@ function traceLineOriginInGit(finding, ledger, ctx, { stopAtRound = 1 } = {}) {
       if (!sameLineNumberList(ledgerEntry.added_lines, added) || !sameLineNumberList(ledgerEntry.deleted_lines, deleted)) {
         return { ok: false, reason: `change ledger line numbers conflict with Git diff for round ${r} at "${curPath}"` };
       }
+      if (fromBlob.noLines) {
+        const because = `before that fix "${prevPath}" ${fromBlob.noLines}`;
+        return { ok: false, reason: because, ...latestPossible(r, because) };
+      }
+      const primaryMap = mapLineFromHunks(curLine, primaryHunks, fromBlob.lines, curBlob.lines);
+      if (primaryMap.kind === "ambiguous") {
+        return { ok: false, reason: primaryMap.reason };
+      }
+      // After the ledger and the diff agreed, like every other mark.
+      if (renamed) {
+        const renameCheck = checkRenameUnambiguous(ctx, fromSha, toSha, prevPath, curPath, removedSources, addedDests);
+        if (!renameCheck.ok) {
+          return { ok: false, reason: renameCheck.reason, ...latestPossible(r, renameCheck.open) };
+        }
+      }
       if (fromBlob.oid === curBlob.oid) {
         curPath = prevPath;
         curBlob = fromBlob;
         continue;
       }
       blobChanged = true;
-      const primaryMap = mapLineFromHunks(curLine, primaryHunks, fromBlob.lines, curBlob.lines);
-      if (primaryMap.kind === "ambiguous") {
-        return { ok: false, reason: primaryMap.reason };
-      }
       const alignPrep = prepareOptimalAlignment(ctx, fromBlob.oid, curBlob.oid, fromBlob.lines, curBlob.lines, primaryHunks);
       const optimalMap = verifyUniqueOptimalLineOrigin(alignPrep, curLine);
       if (optimalMap.kind === "ambiguous") {
-        return { ok: false, reason: optimalMap.reason };
+        return { ok: false, reason: optimalMap.reason, ...latestPossible(r, optimalMap.open) };
       }
       if (primaryMap.kind !== optimalMap.kind || primaryMap.prevLine !== optimalMap.prevLine) {
         return {
           ok: false,
+          ...latestPossible(r, `Git's diff and the optimal alignment give line ${curLine} different origins`),
           reason: `Git diff disagrees with unique optimal alignment on line ${curLine} at "${curPath}" in round ${r}; mechanical attribution is undecidable`,
         };
       }
@@ -2001,6 +2048,8 @@ function traceLineOriginInGit(finding, ledger, ctx, { stopAtRound = 1 } = {}) {
         if (algMap.kind !== optimalMap.kind || algMap.prevLine !== optimalMap.prevLine) {
           return {
             ok: false,
+            // A malformed diff also maps to "ambiguous"; it decides nothing.
+            ...latestPossible(r, algMap.kind !== "ambiguous" && `Git's diff algorithms give line ${curLine} different origins`),
             reason: `diff algorithms disagree on line ${curLine} at "${curPath}" in round ${r}; mechanical attribution is undecidable`,
           };
         }
@@ -2042,8 +2091,14 @@ function verifyProvenance(finding, ledger, gitContext = null) {
   if (ledger === null) {
     return { status: "unverified", value: finding.provenance, reason: "no change ledger is available to verify against" };
   }
-  if (finding.line === null || finding.line === undefined || !Number.isInteger(finding.line) || finding.line < 1) {
+  const pathOnly = finding.line === null;
+  if (!pathOnly && (!Number.isInteger(finding.line) || finding.line < 1)) {
     return { status: "unverified", value: finding.provenance, reason: "not line-anchored" };
+  }
+  // No fix of this stage precedes its first round.
+  if (pathOnly && finding.round === 1) {
+    if (finding.provenance === "original") return { status: "verified", value: "original" };
+    return { status: "corrected", value: "original", reason: `asserted "${finding.provenance}" but no fix precedes round 1` };
   }
   if (gitContext && gitContext.repoRoot && Number.isInteger(finding.round) && finding.round >= 2) {
     const traced = traceLineOriginInGit(finding, ledger, gitContext);
@@ -2064,9 +2119,26 @@ function verifyProvenance(finding, ledger, gitContext = null) {
         reason: `asserted "${finding.provenance}" but line ${finding.line} at ${finding.path} traces to unchanged original line ${traced.originLine} at ${traced.originPath}`,
       };
     }
+    if (traced.untouched) {
+      if (finding.provenance === "original") return { status: "verified", value: "original" };
+      return { status: "corrected", value: "original", reason: `asserted "${finding.provenance}" but ${traced.reason}` };
+    }
+    if (traced.latestPossible) {
+      const { round, because } = traced.latestPossible;
+      const computed = `round:${round}`;
+      return {
+        status: finding.provenance === computed ? "verified" : "corrected",
+        value: computed,
+        decided: true,
+        reason: `asserted "${finding.provenance}"; round ${round}'s fix is the latest that could have introduced this: ${because}`,
+      };
+    }
     if (!traced.fallbackToLedger) {
       return { status: "unverified", value: finding.provenance, reason: traced.reason };
     }
+  }
+  if (pathOnly) {
+    return { status: "unverified", value: finding.provenance, reason: "a finding without a line needs the round commits in Git from round 2 on" };
   }
   const originPath = resolveOriginPath(finding.path, finding.round, ledger);
   const relevant = ledgerEntriesForOrigin(originPath, finding.round, ledger);
@@ -2317,6 +2389,7 @@ function applyVerification(rounds, ledger, { repoRoot = null } = {}) {
       const pv = verifyProvenance(f, ledger, gitContext);
       f.verifiedProvenance = pv.value;
       f.provenanceStatus = pv.status;
+      f.provenanceReason = pv.decided ? pv.reason : null;
       if (pv.status === "corrected") {
         corrections.push({ finding_id: f.id, field: "provenance", asserted: f.provenance, corrected: pv.value, evidence: pv.reason });
       }
@@ -4476,6 +4549,8 @@ async function main() {
       id: f.id,
       provenance_status: f.provenanceStatus,
       verified_provenance: f.verifiedProvenance,
+      // Only an origin that was decided, not proven, carries its reason.
+      ...(f.provenanceReason ? { provenance_reason: f.provenanceReason } : {}),
       fingerprint_status: f.fingerprintStatus,
       verified_fingerprint: f.verifiedFingerprint,
     })),
