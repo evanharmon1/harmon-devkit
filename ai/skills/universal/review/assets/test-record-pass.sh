@@ -9,7 +9,7 @@ node --input-type=module - "$asset_dir" "$test_tmp" <<'JS'
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync, mkdirSync, cpSync, existsSync, readdirSync, renameSync, chmodSync, rmSync, realpathSync } from 'node:fs';
 import { join, dirname } from 'node:path';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 const [assets, tmp] = process.argv.slice(2);
 const source = join(assets, '../../../../..');
@@ -710,6 +710,71 @@ console.log('PASS: detached exact-head trusted finder execution, default and pin
   tg('add', '-A'); tg('commit', '-qm', 'v0.85.2 short network-timeout closure for branchHead test');
   tg('tag', '-a', 'v0.85.2-branch-timeout', '-m', 'release v0.85.2-branch-timeout');
 
+  // Commit 1d (v0.85.3-processes): worker and engine misbehave as FIXTURE_RECOVERY asks (harmon-devkit#2557).
+  // Each process records its pid in FIXTURE_PIDS; the shell and its sleep ignore the forwarded signals.
+  const processFixture = (role, body) => `#!/usr/bin/env node
+if (process.env.FIXTURE_RECOVERY && process.argv[1]?.endsWith(${JSON.stringify(role === 'engine' ? 'dev-flow-exit.mjs' : 'recover-retained-round.mjs')})) {
+  const { spawn: fxSpawn, spawnSync: fxSpawnSync } = await import('node:child_process');
+  const { existsSync: fxExists, writeFileSync: fxWrite, renameSync: fxRename } = await import('node:fs');
+  const mode = process.env.FIXTURE_RECOVERY, pids = process.env.FIXTURE_PIDS;
+  const record = (name) => { fxWrite(pids + '/' + name + '.tmp', String(process.pid)); fxRename(pids + '/' + name + '.tmp', pids + '/' + name); };
+  const tree = 'trap "" TERM INT HUP QUIT; sleep 120 & echo $! >"$0/g.tmp"; mv "$0/g.tmp" "$0/grandchild"; echo $$ >"$0/c.tmp"; mv "$0/c.tmp" "$0/child"; wait';
+  const nap = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+${body}
+}
+`;
+  const processWorkerSource = realWorkerBytes.toString('utf8').replace(/^#!\/usr\/bin\/env node\n/, () => processFixture('worker', `
+  record('worker');
+  if (mode === 'never-ends') {
+    process.stdout.write('UNIQUE_STOPPED_WORKER_STDOUT_TOKEN\\n'); process.stderr.write('UNIQUE_STOPPED_WORKER_STDERR_TOKEN\\n');
+    fxSpawnSync('bash', ['-c', tree, pids], { stdio: 'ignore' });
+  }
+  if (mode === 'flood') {
+    const [out, err] = process.env.FIXTURE_FLOOD_MIB.split(',').map((mib) => Buffer.alloc(mib * 1024 * 1024, 120));
+    process.stderr.write('UNIQUE_STOPPED_WORKER_STDERR_TOKEN\\n'); process.stderr.write(err); process.stdout.write(out);
+    await new Promise((done) => setTimeout(done, 120_000));
+  }
+  // Leaves an ended process in the worker's group; its parent has left the group and never collects it.
+  if (mode === 'uncollected') {
+    fxSpawn('python3', ['-c', \`import os, sys, time
+group, pids = int(sys.argv[1]), sys.argv[2]
+os.setpgid(0, 0)
+ended, held = os.pipe()
+if os.fork() == 0:
+    os.setpgid(0, group)
+    os._exit(0)
+os.close(held)
+os.read(ended, 1)  # End of file: the child held the only write end, so it has ended.
+with open(pids + "/holder.tmp", "w") as f: f.write(str(os.getpid()))
+os.rename(pids + "/holder.tmp", pids + "/holder")
+time.sleep(120)\`, String(process.pid), pids], { stdio: 'ignore' }).unref();
+    while (!fxExists(pids + '/holder')) nap(20);
+  }
+  // Records the signal it receives and only then ends, so a kill without a signal first leaves no record.
+  if (mode === 'takes-signal') {
+    for (const name of ['SIGTERM', 'SIGINT', 'SIGHUP', 'SIGQUIT']) process.on(name, () => { fxWrite(pids + '/../signal', name); process.exit(0); });
+    record('ready');
+    await new Promise((done) => setTimeout(done, 120_000));
+  }
+  if (mode === 'ignores-signals') {
+    for (const name of ['SIGTERM', 'SIGINT', 'SIGHUP', 'SIGQUIT']) process.on(name, () => {});
+    record('ready');
+    await new Promise((done) => setTimeout(done, 120_000));
+  }
+  if (mode === 'slow') nap(Number(process.env.FIXTURE_NAP_MS));
+  // Holds the worker's output pipes open as well as staying alive, in the worker's group or in its own session.
+  if (mode === 'background' || mode === 'holds-output') { fxSpawn('bash', ['-c', tree, pids], { stdio: 'inherit', detached: mode === 'holds-output' }).unref(); while (!fxExists(pids + '/child')) nap(20); }`)).replace(
+    /^export const EXIT_ENGINE_TIMEOUT_MS = 4 \* GIT_NETWORK_TIMEOUT_MS$/m,
+    'export const EXIT_ENGINE_TIMEOUT_MS = Number(process.env.FIXTURE_LIMIT_MS ?? 4 * GIT_NETWORK_TIMEOUT_MS)',
+  );
+  assert.match(processWorkerSource, /FIXTURE_LIMIT_MS \?\? 4/);
+  writeFileSync(toolWorkerPath, processWorkerSource, { mode: 0o755 });
+  writeFileSync(toolExitPath, realExitBytes.toString('utf8').replace(/^#!\/usr\/bin\/env node\n/, () => processFixture('engine', `
+  if (mode === 'engine-waits') { record('engine'); fxSpawnSync('bash', ['-c', tree, pids], { stdio: 'ignore' }); }`)), { mode: 0o755 });
+  writeFileSync(toolProverPath, realProverBytes, { mode: 0o755 });
+  tg('add', '-A'); tg('commit', '-qm', 'v0.85.3 closure whose processes misbehave on request');
+  tg('tag', '-a', 'v0.85.3-processes', '-m', 'release v0.85.3-processes');
+
   // Commit 2 (v0.90.0): valid closure v1 (intentionally omits .devflow.toml from toolRepo).
   writeFileSync(toolProverPath, realProverBytes, { mode: 0o755 });
   writeFileSync(toolWorkerPath, realWorkerBytes, { mode: 0o755 });
@@ -724,7 +789,7 @@ console.log('PASS: detached exact-head trusted finder execution, default and pin
   tg('add', '-A'); tg('commit', '-qm', 'v2 trusted verifier closure');
   const toolV2Commit = tg('rev-parse', 'HEAD');
   tg('remote', 'add', 'origin', toolBare);
-  tg('push', '-q', 'origin', 'main', 'refs/tags/v0.80.0', 'refs/tags/v0.85.0-fail', 'refs/tags/v0.85.1-timeout', 'refs/tags/v0.85.2-branch-timeout', 'refs/tags/v0.90.0');
+  tg('push', '-q', 'origin', 'main', 'refs/tags/v0.80.0', 'refs/tags/v0.85.0-fail', 'refs/tags/v0.85.1-timeout', 'refs/tags/v0.85.2-branch-timeout', 'refs/tags/v0.85.3-processes', 'refs/tags/v0.90.0');
 
   // Non-ancestor lane branch + tag on origin.
   tg('switch', '-qc', 'lane-branch-untrusted');
@@ -1090,6 +1155,230 @@ console.log('PASS: detached exact-head trusted finder execution, default and pin
     assert.doesNotMatch(branchTimeoutRes.stderr, /ETIMEDOUT|rev-parse/);
   }
   console.log('PASS: recovery gitRaw default/override timeouts, branchHead timeout, and exit-engine timeout with silent output');
+
+  // Nothing a recovery started outlives the launcher (harmon-devkit#2557).
+  // Durations use the monotonic clock; the only fixed wait is the slow recovery's own.
+  {
+    const proverSource = readFileSync(prover, 'utf8');
+    const variant = (name, pattern, replacement) => {
+      const path = join(tmp, name), text = proverSource.replace(pattern, () => replacement);
+      assert.notEqual(text, proverSource, `${name}: expected the constant`);
+      writeFileSync(path, text, { mode: 0o755 });
+      return path;
+    };
+    let attempts = 0;
+    const start = (mode, extra = {}) => {
+      const dir = join(tmp, `processes-${attempts += 1}-${mode}`);
+      const pids = join(dir, 'pids'), scratch = join(dir, 'tmp');
+      mkdirSync(pids, { recursive: true }); mkdirSync(scratch);
+      return { pids, scratch, env: { ...env, TMPDIR: scratch, FIXTURE_RECOVERY: mode, FIXTURE_PIDS: pids, ...extra } };
+    };
+    const launcherArgs = (launcher) => [launcher, '--repo-root', ok.sRepo, '--tool-repo', toolRepo, '--verifier-ref', 'v0.85.3-processes',
+      '--run', join(ok.sDir, 'run.json'), '--stage', 'review', '--round', '3', '--head', ok.h3];
+    const recover = (launcher, fixture, nodeArgs = []) => spawnSync(process.execPath, [...nodeArgs, ...launcherArgs(launcher)],
+      { cwd: ok.sRepo, env: fixture.env, encoding: 'utf8', timeout: 90_000, maxBuffer: 64 * 1024 * 1024 });
+    const recorded = (fixture, names) => names.every((name) => existsSync(join(fixture.pids, name)));
+    // A zombie has ended; only its parent has not collected it yet.
+    const running = (fixture) => readdirSync(fixture.pids).filter((name) => {
+      const pid = readFileSync(join(fixture.pids, name), 'utf8').trim();
+      const state = spawnSync('ps', ['-o', 'stat=', '-p', pid], { encoding: 'utf8' }).stdout.trim();
+      return state !== '' && !state.startsWith('Z');
+    });
+    // Only what a recovery creates; other tools may keep a cache in the same place.
+    const leftovers = (fixture) => readdirSync(fixture.scratch).filter((name) => name.startsWith('devflow-recovery-'));
+    const assertAllEnded = (fixture, names, label) => {
+      const left = running(fixture);
+      for (const name of left) { try { process.kill(Number(readFileSync(join(fixture.pids, name), 'utf8')), 'SIGKILL'); } catch {} }
+      assert.deepEqual(readdirSync(fixture.pids).sort(), [...names].sort(), `${label}: every process started`);
+      assert.deepEqual(left, [], `${label}: no process is left running`);
+      assert.deepEqual(leftovers(fixture), [], `${label}: nothing is left in the temporary directory`);
+    };
+    // A loaded host can reach a short limit before the whole tree has started, so lengthen it until it has.
+    const recoverPastLimit = (launcher, mode, names) => {
+      for (const limit of [1500, 6000, 24_000]) {
+        const fixture = start(mode, { FIXTURE_LIMIT_MS: String(limit) });
+        const res = recover(launcher, fixture);
+        if (recorded(fixture, names) || limit === 24_000) return { fixture, res, limit };
+        assertAllEnded(fixture, readdirSync(fixture.pids), `${mode} before its tree started`);
+      }
+    };
+
+    // The engine's own deadline: the worker ends only the engine; the launcher ends the rest.
+    {
+      const names = ['worker', 'engine', 'child', 'grandchild'];
+      const { fixture, res, limit } = recoverPastLimit(prover, 'engine-waits', names);
+      assertAllEnded(fixture, names, 'engine deadline');
+      assert.equal(res.status, 2, res.stderr);
+      assert.equal(res.stderr, `prove-retained-origin: trusted verifier timed out for review round 3 after ${limit}ms\n`);
+    }
+    // A worker that never ends is stopped at the launcher's bound.
+    {
+      const boundedProver = variant('bounded-prover.mjs',
+        /^export const RECOVERY_WORKER_TIMEOUT_MS = 50 \* GIT_NETWORK_TIMEOUT_MS$/m,
+        'export const RECOVERY_WORKER_TIMEOUT_MS = Number(process.env.FIXTURE_LIMIT_MS)');
+      const names = ['worker', 'child', 'grandchild'];
+      const { fixture, res, limit } = recoverPastLimit(boundedProver, 'never-ends', names);
+      assertAllEnded(fixture, names, 'launcher bound');
+      assert.equal(res.status, 2, res.stderr);
+      assert.equal(res.stdout, '');
+      assert.equal(res.stderr, `prove-retained-origin: recovery for review round 3 was stopped after ${limit}ms\n`);
+    }
+    // A recovery slower than one Git limit is not ended: the bound stays the shipped multiple of a shorter limit.
+    {
+      // The worst case stated beside the constant is 1355 s.
+      const { RECOVERY_WORKER_TIMEOUT_MS: bound } = await import(prover);
+      assert.ok(bound >= 1_355_000, `the bound of ${bound}ms is below the stated worst case`);
+      const gitLimit = 3000;
+      const slowProver = variant('slow-prover.mjs', /^export const GIT_NETWORK_TIMEOUT_MS = 30_000$/m, `export const GIT_NETWORK_TIMEOUT_MS = ${gitLimit}`);
+      const fixture = start('slow', { FIXTURE_NAP_MS: String(gitLimit + 500) });
+      const began = performance.now();
+      const res = recover(slowProver, fixture);
+      assert.equal(res.status, 0, res.stderr);
+      assert.ok(performance.now() - began > gitLimit, 'the recovery must outlast one Git limit');
+      assert.equal(JSON.parse(res.stdout).recovered_findings.length, 2);
+      assertAllEnded(fixture, ['worker'], 'slow recovery');
+    }
+    // A worker that succeeds but leaves a child holding its output pipes.
+    {
+      const fixture = start('background');
+      const res = recover(prover, fixture);
+      assertAllEnded(fixture, ['worker', 'child', 'grandchild'], 'background child');
+      assert.equal(res.status, 0, res.stderr);
+      assert.equal(JSON.parse(res.stdout).recovered_findings.length, 2);
+    }
+    // An ended process that nobody collects is not a process that could not be ended.
+    {
+      const fixture = start('uncollected');
+      const res = recover(prover, fixture);
+      // The parent left the group on purpose, so the launcher does not reach it.
+      assert.deepEqual(running(fixture), ['holder']);
+      process.kill(Number(readFileSync(join(fixture.pids, 'holder'), 'utf8')), 'SIGKILL');
+      assert.equal(res.status, 0, res.stderr);
+      assert.equal(JSON.parse(res.stdout).recovered_findings.length, 2);
+      assert.deepEqual(leftovers(fixture), []);
+    }
+    // A signal to the launcher alone reaches the group, and the launcher ends by that signal.
+    // The engine is running by then, so the worker's snapshot exists and has to go too.
+    const interruptLauncher = async (fixture, signal, ready, nodeArgs = []) => {
+      const launcher = spawn(process.execPath, [...nodeArgs, ...launcherArgs(prover)], { cwd: ok.sRepo, env: fixture.env, stdio: 'ignore' });
+      const exited = new Promise((done) => launcher.once('exit', (code, by) => done({ code, by })));
+      const deadline = performance.now() + 60_000;
+      while (!ready() && launcher.exitCode === null && performance.now() < deadline) await new Promise((done) => setTimeout(done, 20));
+      launcher.kill(signal);
+      // Far above the 5 s grace period and far below the bound, for a loaded host.
+      let late;
+      const outcome = await Promise.race([exited, new Promise((done) => { late = setTimeout(done, 30_000, 'still running 30 s after the signal'); })]);
+      clearTimeout(late);
+      if (typeof outcome === 'string') launcher.kill('SIGKILL');
+      return outcome;
+    };
+    const interruptRecovery = async (mode, names, signal) => {
+      const fixture = start(mode);
+      const outcome = await interruptLauncher(fixture, signal, () => recorded(fixture, names));
+      const left = running(fixture);
+      if (typeof outcome === 'string') for (const name of left) process.kill(Number(readFileSync(join(fixture.pids, name), 'utf8')), 'SIGKILL');
+      assert.deepEqual(outcome, { code: null, by: signal });
+      assertAllEnded(fixture, names, signal);
+      return fixture;
+    };
+    // The second recovery shows that the worker receives that same signal, not only the kill that follows.
+    for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP', 'SIGQUIT']) {
+      await interruptRecovery('engine-waits', ['worker', 'engine', 'child', 'grandchild'], signal);
+      const received = join((await interruptRecovery('takes-signal', ['worker', 'ready'], signal)).pids, '../signal');
+      assert.equal(existsSync(received) ? readFileSync(received, 'utf8') : 'none', signal, 'the signal the worker received');
+    }
+    // A worker that ignores the signals is ended after the grace period, not at the bound.
+    {
+      await interruptRecovery('ignores-signals', ['worker', 'ready'], 'SIGTERM');
+    }
+    // Once the group is gone its id may belong to another one, so a signal during the wait for late output is not sent to it.
+    {
+      const fixture = start('holds-output');
+      const log = join(fixture.pids, '../group-signals'), kills = join(tmp, 'record-group-signals.mjs');
+      writeFileSync(log, '');
+      writeFileSync(kills, `import { appendFileSync } from 'node:fs';
+        const real = process.kill;
+        process.kill = (pid, name) => {
+          let answer = 'sent';
+          try { return real.call(process, pid, name); }
+          catch (error) { answer = error.code; throw error; }
+          finally { if (pid < 0) appendFileSync(${JSON.stringify(log)}, name + ' ' + answer + '\\n'); }
+        };`);
+      const outcome = await interruptLauncher(fixture, 'SIGTERM', () => readFileSync(log, 'utf8').includes('ESRCH'), ['--import', kills]);
+      // The holder left the group on purpose, so the launcher does not reach it.
+      const holders = running(fixture);
+      for (const name of holders) process.kill(Number(readFileSync(join(fixture.pids, name), 'utf8')), 'SIGKILL');
+      assert.deepEqual(holders.sort(), ['child', 'grandchild']);
+      assert.deepEqual(outcome, { code: null, by: 'SIGTERM' });
+      const signals = readFileSync(log, 'utf8').trim().split('\n');
+      assert.equal(signals.findIndex((line) => line.endsWith('ESRCH')), signals.length - 1, `no signal after the group is gone: ${signals.join(', ')}`);
+      assert.deepEqual(leftovers(fixture), []);
+    }
+    // One output limit covers both streams, and the launcher prints its own reason, not the worker's text.
+    for (const mib of ['17,0', '9,9']) {
+      const fixture = start('flood', { FIXTURE_FLOOD_MIB: mib });
+      const res = recover(prover, fixture);
+      assertAllEnded(fixture, ['worker'], `output limit ${mib}`);
+      assert.equal(res.status, 2);
+      assert.equal(res.stdout, '');
+      assert.equal(res.stderr.slice(0, 200), 'prove-retained-origin: recovery worker output exceeded 16777216 bytes\n');
+    }
+    // A worker that cannot start reports why, also when no file descriptor is left for its pipes.
+    {
+      const unstarted = start('never-ends');
+      const missing = recover(prover, unstarted, ['--import', 'data:text/javascript,process.execPath="/nonexistent/node"']);
+      assertAllEnded(unstarted, [], 'unstartable worker');
+      assert.equal(missing.status, 2);
+      assert.match(missing.stderr, /^prove-retained-origin: .*\/nonexistent\/node ENOENT\n$/);
+      const exhaust = join(tmp, 'exhaust-descriptors.mjs');
+      writeFileSync(exhaust, `import cp from 'node:child_process';
+        import { closeSync, openSync } from 'node:fs';
+        import { syncBuiltinESMExports } from 'node:module';
+        const real = cp.spawn;
+        cp.spawn = (...args) => {
+          const held = [];
+          try { for (;;) held.push(openSync('/dev/null')); } catch {}
+          try { return real(...args); } finally { held.forEach((fd) => closeSync(fd)); }
+        };
+        syncBuiltinESMExports();`);
+      const exhausted = start('never-ends');
+      const full = spawnSync('bash', ['-c', 'ulimit -n 256; exec "$@"', 'bash', process.execPath, '--import', exhaust, ...launcherArgs(prover)],
+        { cwd: ok.sRepo, env: exhausted.env, encoding: 'utf8', timeout: 90_000 });
+      assertAllEnded(exhausted, [], 'no descriptor left');
+      assert.equal(full.status, 2);
+      assert.match(full.stderr, /^prove-retained-origin: spawn .* EMFILE\n$/);
+    }
+    console.log('PASS: engine deadline, launcher bound, background child, SIGTERM/SIGINT/SIGHUP/SIGQUIT, output limit, and start failure leave no recovery process or directory; a slow recovery and one with an uncollected process complete');
+
+    // Ordinary publication starts no process at all. The hook records every start; the recovery is the positive control.
+    const hook = join(tmp, 'record-process-starts.mjs'), starts = join(tmp, 'process-starts');
+    writeFileSync(hook, `import cp from 'node:child_process';
+      import { appendFileSync } from 'node:fs';
+      import { syncBuiltinESMExports } from 'node:module';
+      for (const name of ['spawn', 'spawnSync', 'execFile', 'execFileSync', 'exec', 'execSync', 'fork']) {
+        const real = cp[name];
+        cp[name] = (...args) => { appendFileSync(process.env.PROCESS_STARTS, name + '\\n'); return real(...args); };
+      }
+      syncBuiltinESMExports();`);
+    const countStarts = (args) => {
+      writeFileSync(starts, '');
+      const res = spawnSync(process.execPath, ['--import', hook, ...args], { cwd: ok.sRepo, env: { ...env, PROCESS_STARTS: starts }, encoding: 'utf8' });
+      assert.equal(res.status, 0, res.stderr);
+      return readFileSync(starts, 'utf8').split('\n').filter(Boolean);
+    };
+    const roundOne = `review-r1-${ok.sFinder}.json`;
+    const ordinary = `const { readFileSync } = await import('node:fs');
+      const { validatePublicationProvenance } = await import(${JSON.stringify(prover)});
+      const [runDir, laneRoot, head, name] = process.argv.slice(1);
+      const pass = JSON.parse(readFileSync(runDir + '/passes/' + name, 'utf8'));
+      await validatePublicationProvenance({ runDir, runPath: runDir + '/run.json', laneRoot, stage: 'review', round: 1, head,
+        receiptedPasses: [name], adjudication: {}, projection: { passes: [pass] } });`;
+    assert.deepEqual(countStarts(['--input-type=module', '-e', ordinary, ok.sDir, ok.sRepo, ok.h1, roundOne]), [], 'ordinary publication starts no process');
+    const recoveryStarts = countStarts([prover, '--repo-root', ok.sRepo, '--tool-repo', toolRepo, '--run', join(ok.sDir, 'run.json'),
+      '--stage', 'review', '--round', '3', '--head', ok.h3]);
+    assert.equal(recoveryStarts.filter((name) => name === 'spawn').length, 1, 'a recovery starts exactly one worker');
+    console.log('PASS: ordinary publication starts no process');
+  }
   {
     const runFilePath = join(ok.sDir, 'run.json');
     const origRunBytes = readFileSync(runFilePath);
@@ -1536,6 +1825,7 @@ exec '${realGit}' "$@"
     assert.equal(ancRes.status, 2);
     assert.match(ancRes.stderr, new RegExp(fanc.id));
     assert.match(ancRes.stderr, /ancestry filtering dropped earlier round\(s\) 1/);
+    assert.match(ancRes.stderr, /provenance unverified at target\.mjs:\d+ \(its history is missing, grafted, in conflict with the change ledger, or not completely readable\)/);
     console.log('PASS (edge case 4): ancestry filtering dropping earlier round 1 refuses naming finding ID and dropped round');
   }
 
@@ -1793,5 +2083,323 @@ exec '${realGit}' "$@"
     assert.equal(ihRes.status, 0, ihRes.stderr);
     console.log('PASS: prover matches ambient run-record ledger diff.interHunkContext=2 and preserves --no-ext-diff/--no-textconv');
   }
+}
+JS
+
+# Rounds whose finding has no provable line origin (harmon-devkit#2534), from
+# receipt to the published evidence comment and the handoff check. The tools run
+# from their own committed repository, as the handoff check requires, against
+# real records and a fake GitHub transport.
+node --input-type=module - "$asset_dir" "$test_tmp" <<'JS'
+import assert from 'node:assert/strict';
+import { readFileSync, writeFileSync, mkdirSync, cpSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+const [assets, tmp] = process.argv.slice(2);
+const source = join(assets, '../../../../..');
+const root = join(tmp, 'published-rounds');
+const bin = join(root, 'bin'), data = join(root, 'github.json');
+mkdirSync(bin, { recursive: true });
+const env = { ...process.env, GIT_CONFIG_GLOBAL: join(root, 'gitconfig'), GIT_CONFIG_NOSYSTEM: '1', PATH: `${bin}:${process.env.PATH}`, FIXTURE_GITHUB: data };
+for (const k of Object.keys(env)) if (/^GIT_CONFIG_(COUNT|PARAMETERS|KEY_|VALUE_)/.test(k)) delete env[k];
+const put = (p, v) => writeFileSync(p, JSON.stringify(v, null, 2) + '\n');
+const read = (p) => JSON.parse(readFileSync(p, 'utf8'));
+const exec = (cmd, argv, cwd, extra = {}) => spawnSync(cmd, argv, { cwd, env: { ...env, ...extra }, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 });
+const sh = (cmd, argv, cwd) => {
+  const r = exec(cmd, argv, cwd);
+  assert.equal(r.status, 0, `${cmd} ${argv.slice(0, 3).join(' ')}: ${r.stdout}${r.stderr}`);
+  return r.stdout.trim();
+};
+const initRepo = (dir) => {
+  mkdirSync(dir, { recursive: true });
+  const g = (...a) => sh('git', a, dir);
+  g('init', '-q', '-b', 'main');
+  for (const [k, v] of [['user.name', 'Test'], ['user.email', 'test@example.invalid'], ['commit.gpgsign', 'false']]) g('config', k, v);
+  return g;
+};
+
+writeFileSync(join(bin, 'gitleaks'), '#!/usr/bin/env bash\ncat >/dev/null\n', { mode: 0o755 });
+writeFileSync(join(bin, 'gh'), `#!/usr/bin/env node
+const fs = require('node:fs');
+const file = process.env.FIXTURE_GITHUB, d = JSON.parse(fs.readFileSync(file, 'utf8')), a = process.argv.slice(2);
+const endpoint = a.find((arg) => arg.startsWith('repos/')) ?? '';
+const emit = (value) => { console.log(JSON.stringify(a.includes('--slurp') ? [value] : value)); process.exit(0); };
+if (a[0] === 'pr' && a[1] === 'view') {
+  if (a.includes('--jq')) { console.log(d.toolHead); process.exit(0); }
+  emit({ state: 'OPEN', isDraft: true, headRefOid: d.head, headRefName: d.branch, baseRefName: 'main', baseRefOid: d.base,
+    reviewDecision: 'REVIEW_REQUIRED', mergeStateStatus: 'CLEAN', body: d.prBody, closingIssuesReferences: [] });
+}
+if (a[0] === 'repo') { console.log('https://github.com/example/repo'); process.exit(0); }
+if (a[1] === 'user') emit({ id: 12345, login: 'writer' });
+if (a.includes('graphql')) emit({ data: { repository: { pullRequest: { reviewThreads: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } } } } });
+if (a.includes('-F')) {
+  const now = new Date().toISOString();
+  const comment = { id: 200 + d.comments.length, user: { id: 12345, login: 'writer' }, body: fs.readFileSync(a[a.indexOf('-F') + 1].slice(6), 'utf8'), created_at: now, updated_at: now };
+  d.comments.push(comment);
+  fs.writeFileSync(file, JSON.stringify(d));
+  emit(comment);
+}
+if (endpoint === 'repos/example/repo') emit({ default_branch: 'main' });
+if (endpoint.includes('commits?path=agent-registry.json')) emit([{ sha: d.base }]);
+if (endpoint.includes('contents/agent-registry.json')) emit({ encoding: 'base64', content: Buffer.from(JSON.stringify(d.registry)).toString('base64') });
+if (endpoint === 'repos/example/repo/pulls/7') emit({ number: 7, title: 'fix: fixture', body: d.prBody, head: { sha: d.head }, user: { id: 12345, login: 'writer' } });
+if (/\\/(pulls\\/7\\/(comments|reviews)|issues\\/7\\/comments|statuses)/.test(endpoint)) emit([]);
+if (endpoint.includes('/check-runs')) emit({ total_count: 1, check_runs: [{ name: 'verify', status: 'completed', conclusion: 'success' }] });
+if (endpoint.includes('/actions/runs')) emit({ total_count: 0, workflow_runs: [] });
+if (endpoint.includes('/compare/')) emit({ status: 'ahead', ahead_by: 1, behind_by: 0, base_commit: { sha: d.base } });
+if (endpoint === 'repos/example/repo/git/ref/heads/main') emit({ object: { sha: d.base } });
+if (endpoint.endsWith('/pulls')) emit([{ merged_at: '2026-08-01T00:00:00Z', base: { ref: 'main', repo: { full_name: 'example/repo' } } }]);
+if (/issues\\/2534$/.test(endpoint)) emit({ number: 2534 });
+emit(d.comments);
+`, { mode: 0o755 });
+
+// The committed tool repository, with a real local origin for recovery.
+const tools = join(root, 'tools'), toolOrigin = join(root, 'tools-origin.git');
+const tg = initRepo(tools);
+cpSync(join(source, 'ai'), join(tools, 'ai'), { recursive: true });
+for (const f of ['.devflow.toml', 'agent-registry.json', '.gitleaks.toml']) cpSync(join(source, f), join(tools, f));
+tg('add', '.'); tg('commit', '-qm', 'tools');
+sh('git', ['init', '-q', '--bare', '-b', 'main', toolOrigin], root);
+tg('remote', 'add', 'origin', toolOrigin); tg('push', '-q', 'origin', 'main');
+tg('update-ref', 'refs/remotes/origin/main', 'HEAD'); tg('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
+const toolHead = tg('rev-parse', 'HEAD');
+const skill = (rel) => join(tools, 'ai/skills/universal', rel);
+const writer = skill('dev-flow-support/assets/run-record.mjs');
+
+// The engine of the release before this change, where the checkout still holds
+// it. A shallow checkout has no such blob: there the current engine runs, and
+// the fixture gives the affected findings the result that engine recorded.
+const engineBefore = skill('dev-flow-support/assets/engine-before.mjs');
+const old = spawnSync('git', ['-C', source, 'cat-file', 'blob', '0db232b0e1772d3cb952d184fa80ac57fee1b35c:ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs'], { env, maxBuffer: 32 * 1024 * 1024 });
+const haveOld = old.status === 0
+  && createHash('sha256').update(old.stdout).digest('hex') === 'ec5d966e631f60b24feff6e49908a5ed14e81be13d74da08340d5d07bee5a54f';
+writeFileSync(engineBefore, haveOld ? old.stdout : `#!/usr/bin/env node
+import { spawnSync } from 'node:child_process';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+const r = spawnSync(process.execPath, [join(dirname(fileURLToPath(import.meta.url)), 'dev-flow-exit.mjs'), ...process.argv.slice(2)], { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 });
+let out = r.stdout;
+try {
+  const doc = JSON.parse(out);
+  const affected = new Set((doc.verified_findings ?? []).filter((f) => f.provenance_reason).map((f) => f.id));
+  for (const f of [...(doc.verified_findings ?? []), ...(doc.rounds ?? []).flatMap((x) => x.findings)]) {
+    if (affected.has(f.id)) { f.provenance_status = 'unverified'; f.verified_provenance = 'original'; delete f.provenance_reason; }
+  }
+  doc.corrections = (doc.corrections ?? []).filter((c) => !affected.has(c.finding_id));
+  out = JSON.stringify(doc);
+} catch { /* not a verification document */ }
+process.stdout.write(out); process.stderr.write(r.stderr); process.exitCode = r.status;
+`, { mode: 0o755 });
+
+// One review-only run with real writers.
+const newRun = (label, reviewCap) => {
+  const repo = join(root, label), branch = `2534-${label}`;
+  const g = initRepo(repo);
+  const registry = read(join(source, 'agent-registry.json'));
+  registry.trusted_orchestrator_actor_ids = [12345];
+  put(join(repo, 'agent-registry.json'), registry);
+  const policyText = readFileSync(join(source, '.devflow.toml'), 'utf8').replace(/(\[rounds\.thorough\]\n)([\s\S]*?)(?=\n\[)/, (_, heading, table) =>
+    heading + table.replace(/^challenge\s*=\s*\d+/m, 'challenge = 0').replace(/^review\s*=\s*\d+/m, `review = ${reviewCap}`).replace(/^integration\s*=\s*\d+/m, 'integration = 0'));
+  writeFileSync(join(repo, '.devflow.toml'), policyText);
+  cpSync(join(source, '.gitleaks.toml'), join(repo, '.gitleaks.toml'));
+  writeFileSync(join(repo, 'design.md'), 'a design\n');
+  writeFileSync(join(repo, 'swap.js'), 'first();\nstep_a();\nstep_b();\nlast();\n');
+  g('add', '.'); g('commit', '-qm', 'base');
+  const base = g('rev-parse', 'HEAD');
+  g('remote', 'add', 'origin', 'https://github.com/example/repo');
+  g('update-ref', 'refs/remotes/origin/main', base);
+  g('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
+  g('switch', '-qc', branch);
+  writeFileSync(join(repo, 'feature.js'), 'feature();\n');
+  g('add', '.'); g('commit', '-qm', 'feat: change');
+  const resolved = exec(process.execPath, [skill('dev-flow-support/assets/devflow-policy.mjs'), 'resolve', '--policy', '.devflow.toml', '--registry', 'agent-registry.json', '--json', '--rigor', 'thorough'], repo);
+  assert.ok([0, 3].includes(resolved.status), resolved.stderr);
+  const policyFile = join(root, `${label}-policy.json`);
+  writeFileSync(policyFile, resolved.stdout);
+  const finder = JSON.parse(resolved.stdout).stages.review.finders[0];
+  const runId = `run-2534-${label}`, slate = `solo-${runId}`, session = 'fixture';
+  const token = sh(process.execPath, [writer, 'lock', 'acquire', '--slate', slate, '--session', session, '--issues', '2534'], repo);
+  const identity = JSON.parse(sh(process.execPath, [writer, 'solo-init', '--owner-token', token, '--session', session, '--run-id', runId, '--issue', '2534',
+    '--title', 'fixture', '--url', 'https://github.com/example/repo/issues/2534', '--branch', branch, '--base', base, '--policy', policyFile,
+    '--actor-id', '12345', '--strategy-source', 'default_strategy'], repo));
+  const dir = identity.record_directory, runFile = join(dir, 'run.json');
+  const write = (command, ...a) => sh(process.execPath, [writer, command, '--owner-token', token, '--slate', slate, '--session', session, '--run-id', runId, ...a], repo);
+  write('transition', '--stage', 'claim');
+  for (const stage of ['implement', 'verify', 'review']) write('transition', '--stage', stage, '--exit', 'fixture');
+  put(data, { toolHead, base, branch, registry, head: g('rev-parse', 'HEAD'), prBody: 'Fixture.\n\n## Deferred findings\n\nNone.\n', comments: [] });
+  const finding = (round, n, fields) => ({ id: `review-r${round}-${finder}-${n}`, line: null, class: 'design', provenance: 'original', fingerprint: 'new', priority: 'P2', recommended_disposition: 'decline', evidence: 'fixture', ...fields });
+  const record = (round, findings, disposition, engine = null) => {
+    const head = g('rev-parse', 'HEAD'), pass = join(root, `${label}-r${round}.pass.json`), adj = join(root, `${label}-r${round}.adj.json`);
+    const count = (p) => findings.filter((f) => f.priority === p).length;
+    put(pass, { schema: 2, role: 'reviewer', status: 'completed', head, produced_at: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
+      producer: { harness: 'codex-cli', model: 'fixture-model', tier: 'apex' }, run: { run_id: runId, initiated_by: 'human' },
+      payload: { stage: 'review', round, reviewed_head: head, finder, slot: finder, findings, counts: { P0: 0, P1: count('P1'), P2: count('P2'), P3: 0 } } });
+    put(adj, { schema: 2, run_id: runId, stage: 'review', round, reviewed_head: head, adjudications: findings.map((f) => ({ finding_id: f.id,
+      reviewer_priority: f.priority, adjudicated_priority: f.priority, disposition, reason: 'fixture', evidence: 'fixture', override: null })) });
+    const r = exec('bash', [skill('review/assets/record-pass.sh'), '--repo-root', repo, '--slate', slate, '--session', session, '--run-id', runId, '--pass', pass,
+      '--head', head, '--policy', join(repo, '.devflow.toml'), '--adjudication', adj, ...(engine ? ['--exit-engine', engine] : [])], repo, { RUN_RECORD_OWNER_TOKEN: token });
+    assert.ok([0, 20, 25].includes(r.status), `${label} r${round}: ${r.status} ${r.stdout}${r.stderr}`);
+    return head;
+  };
+  const verified = (file) => new Map(read(join(dir, file)).verified_findings.map((f) => [f.id, f]));
+  // The projection a session builds: retained passes with verified values.
+  const projection = (stage, round, head) => {
+    const facts = stage === 'review' ? verified('verdict.json') : new Map();
+    const passes = readdirSync(join(dir, 'passes')).filter((f) => f.startsWith(`${stage}-r${round}-`)).map((f) => read(join(dir, 'passes', f)));
+    for (const pass of passes) for (const f of pass.payload.findings) Object.assign(f, { provenance: facts.get(f.id).verified_provenance, fingerprint: facts.get(f.id).verified_fingerprint });
+    return { run_id: runId, stage, round, reviewed_head: head, passes, adjudication: read(join(dir, 'adjudications', `${stage}-r${round}.json`)) };
+  };
+  const publish = (stage, round, head, doc, role = 'reviewer') => {
+    const marker = join(root, `${label}-${stage}-${round}.marker.json`), body = join(root, `${label}-${stage}-${round}.md`);
+    put(marker, { run_id: runId, stage, round, sequence: 1, destination: 'issue' });
+    writeFileSync(body, `\`\`\`json\n${JSON.stringify(doc, null, 2)}\n\`\`\`\n`);
+    return exec('bash', [skill('review/assets/post-evidence.sh'), '--repo', 'example/repo', '--repo-root', repo, '--tool-repo', tools, '--run', runFile,
+      '--branch', branch, '--generation', String(identity.generation), '--active-state', identity.active_state_path, '--head', head, '--actor-id', '12345',
+      '--role', role, '--finder', role === 'reviewer' ? finder : role, '--issue', '2534', '--marker-file', marker, '--body-file', body, '--scratch-dir', root], repo);
+  };
+  const recover = (round, head) => exec(process.execPath, [skill('review/assets/prove-retained-origin.mjs'), '--repo-root', repo, '--tool-repo', tools,
+    '--run', runFile, '--stage', 'review', '--round', String(round), '--head', head], repo);
+  const commit = (files, message) => {
+    for (const [name, text] of Object.entries(files)) writeFileSync(join(repo, name), text);
+    g('add', '.'); g('commit', '-qm', message);
+  };
+  return { repo, dir, runFile, runId, identity, finding, record, verified, projection, publish, recover, commit, write };
+};
+const comments = () => read(data).comments;
+
+// 1. A null line in round 1: receipt, verification, publication, handoff check.
+{
+  const r = newRun('null-line', 1);
+  const f = r.finding(1, 1, { path: 'design.md' });
+  const head = r.record(1, [f], 'decline');
+  assert.equal(read(join(r.dir, 'passes', readdirSync(join(r.dir, 'passes'))[0])).payload.findings[0].line, null, 'the receipted pass keeps the null line');
+  for (const file of ['verification.review.json', 'verdict.json']) {
+    assert.deepEqual(r.verified(file).get(f.id), { id: f.id, provenance_status: 'verified', verified_provenance: 'original', fingerprint_status: 'verified', verified_fingerprint: 'new' });
+  }
+  const digest = `sha256:${createHash('sha256').update(readFileSync(r.runFile)).digest('hex')}`;
+  r.write('transition', '--stage', 'security', '--exit', 'capped-clean: round 1', '--from-stage', 'review', '--record-digest', digest, '--generation', String(r.identity.generation));
+  r.write('transition', '--stage', 'integration', '--exit', 'security clean');
+  r.write('bind-pr', '--number', '7', '--url', 'https://github.com/example/repo/pull/7');
+  const at = new Date().toISOString();
+  const integrator = join(root, 'integrator.json'), integratorAdj = join(root, 'integrator-adj.json');
+  put(integrator, { schema: 2, role: 'integrator', status: 'completed', head, produced_at: at, producer: { harness: 'codex-cli', model: 'fixture-model', tier: 'economy' },
+    run: { run_id: r.runId, initiated_by: 'human' }, payload: { checks: [{ name: 'verify', bucket: 'pass', run_id: '1', required: true }], codex_cycle: null,
+      integration_round: 1, findings: [], unanswered_thread_roots: [], settled_at: at, verdict: 'clean', applied_dispositions: [] } });
+  r.write('receipt', '--pass', integrator);
+  put(integratorAdj, { schema: 2, run_id: r.runId, stage: 'integration', round: 1, reviewed_head: head, adjudications: [] });
+  r.write('adjudicate', '--file', integratorAdj);
+  const posted = r.publish('integration', 1, head, r.projection('integration', 1, head), 'integrator');
+  assert.equal(posted.status, 0, posted.stderr);
+
+  const gate = () => {
+    const g = exec('bash', [skill('integrate/assets/readiness-gate.sh'), 'check', '--repo', 'example/repo', '--pr', '7', '--head', head, '--record', r.dir,
+      '--integrator-result', join(r.dir, 'passes/integration-r1-integrator.json'), '--integration-cap', '0', '--remediation-cap', '4'], r.repo);
+    assert.ok(g.stdout.trim(), g.stderr);
+    return JSON.parse(g.stdout);
+  };
+  const before = gate();
+  assert.equal(before.condition, 'evidence-marker-missing', JSON.stringify(before));
+  assert.match(JSON.stringify(before), /review round 1/, 'only the null-line round is still unpublished');
+  const evidence = r.publish('review', 1, head, r.projection('review', 1, head));
+  assert.equal(evidence.status, 0, evidence.stderr);
+  assert.match(comments().at(-1).body, /"line": null/);
+  assert.equal(gate().condition, 'ready');
+  console.log('PASS: a round with a null-line finding is receipted, verified and published, and passes the handoff check');
+}
+
+// 2. A round the engine of before this change refused recovers and publishes.
+const swapThenReport = (label, engine) => {
+  const r = newRun(label, 4);
+  r.record(1, [r.finding(1, 1, { path: 'feature.js', line: 1, class: 'correctness', priority: 'P1', recommended_disposition: 'fix' })], 'fix');
+  r.commit({ 'swap.js': 'first();\nstep_b();\nstep_a();\nlast();\n', 'feature.js': 'feature(1);\n' }, 'fix: round 1');
+  const findings = [
+    r.finding(2, 1, { path: 'swap.js', line: 2 }),
+    r.finding(2, 2, { path: 'swap.js' }),
+    r.finding(2, 3, { path: 'swap.js', line: 3, provenance: 'round:1' }),
+    r.finding(2, 4, { path: 'design.md', line: 1 }),
+  ];
+  const head = r.record(2, findings, 'decline', engine);
+  return { r, findings, head };
+};
+{
+  const { r, findings, head } = swapThenReport('refused', engineBefore);
+  const [swapped, pathOnly, claimed, proven] = findings;
+  const old = r.verified('verdict.json');
+  for (const f of [swapped, pathOnly, claimed]) assert.equal(old.get(f.id).provenance_status, 'unverified', `the old engine left ${f.id} open`);
+  assert.equal(old.get(proven.id).provenance_status, 'verified');
+  const kept = ['passes', 'adjudications'].map((d) => readdirSync(join(r.dir, d)).map((f) => readFileSync(join(r.dir, d, f), 'utf8')));
+  const refused = r.publish('review', 2, head, r.projection('review', 2, head));
+  assert.equal(refused.status, 2);
+  assert.match(refused.stderr, /recover retained round before publication/);
+  assert.equal(comments().length, 0);
+
+  const recovered = r.recover(2, head);
+  assert.equal(recovered.status, 0, recovered.stderr);
+  const doc = JSON.parse(recovered.stdout);
+  assert.deepEqual(doc.projection.findingAttributions.map((a) => [a.id, a.provenance, a.provenance_status]), [
+    [swapped.id, 'round:1', 'corrected'], [pathOnly.id, 'round:1', 'corrected'], [claimed.id, 'round:1', 'verified'], [proven.id, 'original', 'verified'],
+  ]);
+  for (const id of [swapped.id, pathOnly.id]) {
+    assert.match(doc.recovered_findings.find((x) => x.finding_id === id).provenance_correction_reason, /round 1's fix is the latest that could have introduced/);
+  }
+  // The claim that was already right is no correction, but keeps its reason.
+  const alreadyRight = doc.recovered_findings.find((x) => x.finding_id === claimed.id);
+  assert.match(alreadyRight.provenance_reason, /round 1's fix is the latest that could have introduced/);
+  assert.equal(Object.hasOwn(alreadyRight, 'provenance_correction_reason'), false);
+  assert.deepEqual(doc.projection.recovery.recovered_findings, doc.recovered_findings);
+  const published = r.publish('review', 2, head, doc.projection);
+  assert.equal(published.status, 0, published.stderr);
+  assert.equal(comments().length, 1);
+  assert.ok(comments()[0].body.includes(JSON.stringify(alreadyRight.provenance_reason)), 'the reason is published');
+  assert.equal(read(r.runFile).evidence_comments.at(-1).marker.round, 2);
+  assert.deepEqual(['passes', 'adjudications'].map((d) => readdirSync(join(r.dir, d)).map((f) => readFileSync(join(r.dir, d, f), 'utf8'))), kept, 'the retained round is unchanged');
+
+  // A retained ledger that conflicts with Git still refuses.
+  writeFileSync(join(r.dir, 'history.review.json'), '[]\n');
+  const conflicting = r.recover(2, head);
+  assert.equal(conflicting.status, 2);
+  assert.match(conflicting.stderr, /conflicts with immutable Git diffs/);
+  console.log(`PASS: a round refused by the ${haveOld ? 'previous' : 'simulated previous'} engine recovers and publishes with the decided origin`);
+}
+
+// 3. The reason of a decided origin is part of the record every reader compares.
+{
+  const { r, findings, head } = swapThenReport('decided', null);
+  const [swapped, pathOnly, claimed, proven] = findings;
+  const verdict = r.verified('verdict.json');
+  assert.deepEqual(verdict, r.verified('verification.review.json'), 'both records carry the same facts');
+  for (const f of [swapped, pathOnly, claimed]) {
+    assert.equal(verdict.get(f.id).verified_provenance, 'round:1');
+    assert.match(verdict.get(f.id).provenance_reason, /could have introduced/);
+  }
+  assert.equal(verdict.get(claimed.id).provenance_status, 'verified');
+  assert.equal(Object.hasOwn(verdict.get(proven.id), 'provenance_reason'), false, 'a proven origin has no reason');
+  // corrections[] keeps its meaning: mismatches only.
+  assert.deepEqual(read(join(r.dir, 'verdict.json')).corrections.map((c) => c.finding_id).sort(), [swapped.id, pathOnly.id].sort());
+
+  // Mark the proven finding as an older engine might have left it. Recovery
+  // then reads records in which decided origins and an open one stand together.
+  const files = ['verdict.json', 'verification.review.json'];
+  const original = files.map((f) => readFileSync(join(r.dir, f)));
+  const openProven = (doc) => {
+    for (const list of [doc.verified_findings, ...(doc.rounds ?? []).map((x) => x.findings)]) for (const f of list) if (f.id === proven.id) f.provenance_status = 'unverified';
+    return doc;
+  };
+  for (const f of files) put(join(r.dir, f), openProven(read(join(r.dir, f))));
+  const recovered = r.recover(2, head);
+  assert.equal(recovered.status, 0, recovered.stderr);
+  assert.deepEqual(JSON.parse(recovered.stdout).recovered_findings.map((x) => x.finding_id), [proven.id]);
+  const differs = read(join(r.dir, 'verdict.json'));
+  delete differs.verified_findings.find((f) => f.id === swapped.id).provenance_reason;
+  put(join(r.dir, 'verdict.json'), differs);
+  const disagreeing = r.recover(2, head);
+  assert.equal(disagreeing.status, 2);
+  assert.match(disagreeing.stderr, new RegExp(`disagree on finding ${swapped.id}`));
+
+  files.forEach((f, i) => writeFileSync(join(r.dir, f), original[i]));
+  const published = r.publish('review', 2, head, r.projection('review', 2, head));
+  assert.equal(published.status, 0, published.stderr);
+  console.log('PASS: the reason of a decided origin is compared by publication and recovery, and a proven origin has none');
 }
 JS
