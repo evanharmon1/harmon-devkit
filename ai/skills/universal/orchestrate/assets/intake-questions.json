@@ -1,5 +1,5 @@
 {
-  "$comment": "Every question the /orchestrate intake can ask, read by intake.mjs. default.policy names one key of the resolved policy, or several keys shown together; never copy a policy value here. default.value is only for a question no policy key answers, and no_policy_value says why. A free_text question also takes a short text answer. per_slate answers are never reused from the last slate.",
+  "$comment": "Every question the /orchestrate intake can ask, read by intake.mjs. default.policy names one key of the resolved policy, or several keys shown together; never copy a policy value here. stages.integration.required is what the shared finder classifier derives from that policy. default.value is only for a question no policy key answers, and no_policy_value says why. A free_text question also takes a short text answer. per_slate answers are never reused from the last slate.",
   "gate": {
     "question": "How should this session be set up?",
     "explanation": "Decides whether you are asked anything else. The session card is shown before any lane starts, whichever you choose.",
@@ -173,7 +173,7 @@
       "explanation": "An advisory bot named here also holds the handoff until it has answered. A bot the policy requires stays required.",
       "options_from": "stages.integration.finders",
       "subset": true,
-      "default": { "policy": "stages.integration.finder[gates].id" }
+      "default": { "policy": "stages.integration.required" }
     },
     {
       "id": "usage-limit",

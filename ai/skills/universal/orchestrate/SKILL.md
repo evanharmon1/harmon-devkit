@@ -206,7 +206,8 @@ the policy and asks nothing itself. Run it from the conductor checkout and pass
    `intake.mjs questions --rigor <level>` for the rest, whose defaults follow that
    rigor. Show the [overlap preview](#planning) (step 4) for the chosen selection
    before the lane count. The last slate's settings are reused, never its issues,
-   so with that answer ask the scope questions that name issues.
+   so with that answer ask `slate`, `excluded-issues`, `extra-ordering` and
+   `rigor-exceptions`.
 3. **How to ask.** Use the harness's question tool where it has one, a few
    questions per screen (Claude Code: `AskUserQuestion`, at most 4 questions of 2
    to 4 options), and a numbered list in chat otherwise. Show each question's
@@ -367,10 +368,10 @@ Build and publish the plan in this order:
    configured Foreman limit never lowers an interactive run's cap.
    An operator instruction naming only a lane count ("up to N parallel lanes")
    sets the working-lane cap. Keep the profile's in-flight cap, raised to N
-   if N is larger, and announce both values. When N exceeds the profile's
-   `max_parallel_agents`, record an operator pin on `max_parallel_agents`;
-   when N also exceeds `max_in_flight`, pin that value too, preserving
-   `max_in_flight >= max_parallel_agents`. Open tabs follow the in-flight
+   if N is larger, and announce both values. Limits above the profile's need an
+   envelope that has both; with none, the [session intake](#session-intake)
+   refuses them and names the envelopes that allow more. A lower limit is a pin
+   the orchestrator keeps itself. Open tabs follow the in-flight
    set, including idle handed-off lanes, rather than the working set; a parked
    or blocked lane's pane may close under § Orchestrator autonomy contract.
 

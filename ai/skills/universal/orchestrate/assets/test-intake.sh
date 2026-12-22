@@ -33,8 +33,14 @@ const toml = (value) => value && typeof value === 'object' && !Array.isArray(val
   ? `{ ${Object.entries(value).map(([key, item]) => `${key} = ${item}`).join(', ')} }` : JSON.stringify(value)
 const shipped = readFileSync(join(assets, '../../../../../.devflow.toml'), 'utf8')
   .replace(/^\[session_defaults\]\n(?:(?!\[).*\n)*/m, '')
-writeFileSync(join(repo, '.devflow.toml'),
-  `${shipped}\n[session_defaults]\n${Object.entries(SESSION).map(([key, value]) => `${key} = ${toml(value)}`).join('\n')}\n`)
+const policyFile = join(repo, '.devflow.toml')
+const POLICY = `${shipped}\n[session_defaults]\n${Object.entries(SESSION).map(([key, value]) => `${key} = ${toml(value)}`).join('\n')}\n`
+writeFileSync(policyFile, POLICY)
+function underPolicy(text, body) {
+  assert.notEqual(text, POLICY, 'the policy variant changed nothing')
+  writeFileSync(policyFile, text)
+  try { body() } finally { writeFileSync(policyFile, POLICY) }
+}
 const V3_POLICY = readFileSync(join(assets, '../../../../schemas/fixtures/devflow-conformance/v3/base.toml'), 'utf8')
 execFileSync('git', ['init', '-q', repo])
 execFileSync('git', ['-C', repo, 'remote', 'add', 'origin', 'https://github.com/Example/Repo'])
@@ -64,7 +70,7 @@ function answers(given, mode = 'customize') {
 function slate(id, at, pins, planRepo = 'example/repo') {
   mkdirSync(join(repo, '.git/dev-flow-v2/slates', id), { recursive: true })
   writeFileSync(join(repo, '.git/dev-flow-v2/slates', id, 'plan.json'), typeof pins === 'string' ? pins
-    : JSON.stringify({ slate_id: id, revisions: [{ at, plan: { repo: planRepo, policy: { operator_pins: pins } } }] }))
+    : JSON.stringify({ slate_id: id, revisions: [{ at, plan: { ...(planRepo ? { repo: planRepo } : {}), policy: { operator_pins: pins } } }] }))
 }
 const pinsFor = (given, mode) => JSON.parse(ok('pins', ...answers(given, mode)))
 
@@ -121,11 +127,28 @@ try {
     assert.equal(all['parallel-lanes'].default, 6, 'the capacity default follows the chosen rigor')
     assert.equal(all.challenger.default.tier, 'apex')
     assert.deepEqual(all['gating-bots'].default, ['codex-cloud'])
+    // No question is exempt: a list marks every member of its default, any other question one option.
     for (const question of Object.values(all)) {
-      const single = question.subset || Array.isArray(question.default) ||
-        (question.id === 'teardown') || question.options.filter(({ recommended }) => recommended).length === 1
-      assert.ok(single && question.default_text, `${question.id}: one recommended default`)
+      const marked = question.options.filter(({ recommended }) => recommended).map(({ value }) => value)
+      if (Array.isArray(question.default)) assert.deepEqual(marked.sort(), [...question.default].sort(), question.id)
+      else assert.equal(marked.length, 1, `${question.id}: one recommended default`)
+      assert.ok(question.default_text, question.id)
     }
+    assert.deepEqual(all.teardown.options[0], { value: 'default', label: 'The policy\'s setting', recommended: true }, 'a policy value no option has')
+  })
+
+  check('the shared classifier says which review bots the policy requires', () => {
+    const integration = (body) => POLICY.replace(/^finder = \[\n(?: {2}.*\n)*\]\n/m, `${body}\n`)
+    for (const text of [integration('finder = [{ id = "codex-cloud", trigger = "@codex review" }]'),
+      integration('finders = ["codex-cloud", "greptile"]\nfinder = [{ id = "greptile", gates = false, trigger = "@greptileai" }]')]) {
+      underPolicy(text, () => {
+        assert.match(ok('card', '--unattended'), /^ {2}gating-bots: codex-cloud$/m)
+        refused(/policy requires codex-cloud/, 'pins', ...answers({ 'review-bots': [], 'gating-bots': [] }))
+      })
+    }
+    underPolicy(POLICY.replace(/^(integration\s*=\s*)\d+/gm, '$10'), () => {
+      assert.match(ok('card', ...answers({ 'review-bots': [] })), /^\* review-bots: none .*\n {2}gating-bots: none$/m)
+    })
   })
 
   check('a schema v3 policy is refused as indeterminate, a broken one as invalid', () => {
@@ -145,10 +168,16 @@ try {
   check('the card marks what differs, and a lane count the policy cannot express', () => {
     const text = ok('card', ...answers({ rigor: 'deep', 'parallel-lanes': 2, retro: false, 'board-minutes': 'default', 'always-ask': ['family-fallback', 'cap-overrides', 'scope-changes'] }))
     assert.match(text, /^\* rigor: deep \(default standard\)$/m)
-    assert.match(text, /^\* parallel-lanes: 2 \(default 4\); no policy envelope has these limits, so the orchestrator keeps this one itself$/m)
+    assert.match(text, /^\* parallel-lanes: 2 \(default 4\); below the policy's limit, so the orchestrator keeps this one itself$/m)
     for (const same of ['in-flight: 4', 'retro: no', 'board-minutes: 45', 'dispatch-order: smallest']) assert.match(text, new RegExp(`^  ${same}$`, 'm'))
     assert.equal(text.match(/^\* \S+:/gm).length, 2, 'an answer equal to its default is not marked')
-    assert.match(ok('card', ...answers({ 'parallel-lanes': 5, 'in-flight': 15 })), /parallel-lanes: 5 .*the policy's fleet envelope has both limits/)
+    // An envelope also sets the agent runs, so it is named only to raise a limit.
+    assert.match(ok('card', ...answers({ 'parallel-lanes': 5, 'in-flight': 15 })), /parallel-lanes: 5 .*needs the policy's fleet envelope, which also sets the agent runs to 30 \(now 6\)/)
+    for (const lower of [{ rigor: 'deep', 'parallel-lanes': 1, 'in-flight': 1 }, { rigor: 'forensic', 'parallel-lanes': 4, 'in-flight': 4 }]) {
+      const kept = ok('card', ...answers(lower))
+      assert.doesNotMatch(kept, /envelope/)
+      assert.equal(kept.match(/below the policy's limit/g).length, 2)
+    }
     assert.equal(ok('card', ...answers({}, 'defaults')).match(/^\* \S+:/gm), null)
   })
 
@@ -159,7 +188,8 @@ try {
       [/5 lanes with 6 in flight is above the policy's limit of 3 lanes and 3 in flight, and no envelope has it; envelopes that allow it: forensic \(6 lanes, 6 in flight\), fleet \(5 lanes, 15 in flight\)/, { 'parallel-lanes': 5, 'in-flight': 6 }],
       [/above the policy's limit .* envelopes that allow it: fleet/, { 'in-flight': 9 }], [/envelopes that allow it: none/, { 'parallel-lanes': 7, 'in-flight': 40 }],
       [/mandatory human approvals/, { 'always-ask': ['scope-changes'] }],
-      [/branches = true when worktrees = false/, { teardown: { branches: true, worktrees: false, tabs: true } }],
+      [/teardown: must be one of/, { teardown: { branches: true, worktrees: false, tabs: true } }],
+      [/teardown: must be one of/, { teardown: { branches: false } }], [/teardown: must be one of/, { teardown: { worktrees: false } }],
       [/between 1 and 1440/, { 'board-minutes': 0 }], [/must be one of/, { 'follow-ups': 'none' }],
       [/policy requires codex-cloud/, { 'review-bots': ['claude'] }], [/must list some of/, { 'gating-bots': ['codex-cloud', 'other'] }],
       [/review-bots leaves out/, { 'review-bots': ['codex-cloud'], 'gating-bots': ['codex-cloud', 'claude'] }],
@@ -174,6 +204,11 @@ try {
       refused(/must hold a mode from the gate question and an answers object/, 'pins', '--answers', file)
     }
     assert.equal(run('card').status, 2)
+    for (const command of ['card', 'pins']) {
+      const ignored = run(command, '--unattended', '--rigor', 'deep')
+      assert.equal(ignored.status, 2, `${command} --rigor`)
+      assert.match(ignored.stderr, /--rigor is for questions/)
+    }
   })
 
   check('free text cannot forge the marker or another pin', () => {
@@ -211,11 +246,18 @@ try {
     assert.match(ok('resume', '--slate', 'unasked'), /^Slate unasked was never asked/)
     assert.deepEqual(JSON.parse(ok('questions', '--slate', 'unasked')).questions, [])
     refused(/has no plan/, 'resume', '--slate', 'missing')
+    // A damaged plan is refused; taken for no plan, it would make the session ask again.
+    for (const text of ['null', '{}', '{"revisions":[]}', '{"revisions":[null]}', '{"revisions":[{"plan":{"policy":{}}}]}']) {
+      slate('damaged', '', text)
+      refused(/holds no usable plan revision/, 'resume', '--slate', 'damaged')
+      refused(/holds no usable plan revision/, 'questions', '--slate', 'damaged')
+    }
+    rmSync(join(repo, '.git/dev-flow-v2/slates/damaged'), { recursive: true })
   })
 
   check('the last slate is the newest of this repository and lends settings, never issues', () => {
     slate('older', '2026-03-01T00:00:00Z', pinsFor({ 'operator-presence': 'present' }))
-    slate('last', '2026-03-02T00:00:00Z', pinsFor({ slate: 'issue 9', 'excluded-issues': 'issue 8', 'rigor-exceptions': 'issue 9 deep', 'session-end': '3 merge-ready', retro: true }))
+    slate('last', '2026-03-02T00:00:00Z', pinsFor({ slate: 'issue 9', 'excluded-issues': 'issue 8', 'rigor-exceptions': 'issue 9 deep', 'session-end': '3 merge-ready', retro: true }), null) // names no repository, as an ordinary plan does
     slate('solo-run-1', '2026-03-03T00:00:00Z', pinsFor({ retro: true }))
     slate('elsewhere', '2026-03-04T00:00:00Z', pinsFor({ retro: true }), 'example/other')
     const { gate, last_slate: last } = JSON.parse(ok('questions', '--slate', 'next'))
@@ -227,7 +269,7 @@ try {
     assert.match(reused, /^\* retro: yes /m)
     assert.match(reused, /^ {2}excluded-issues: none$/m)
     // The newest slate decides: an older one with answers never stands in for it.
-    for (const [pins, reason] of [[['a hand-written pin'], /newest \(2026-04-01\) recorded no intake answers/], ['{', /cannot be read/]]) {
+    for (const [pins, reason] of [[['a hand-written pin'], /newest \(2026-04-01\) recorded no intake answers/], ['{', /cannot be read/], ['{}', /cannot be read/]]) {
       slate('newest', '2026-04-01T00:00:00Z', pins)
       const without = JSON.parse(ok('questions'))
       assert.deepEqual(without.gate.options.map(({ value }) => value), ['defaults', 'customize'])

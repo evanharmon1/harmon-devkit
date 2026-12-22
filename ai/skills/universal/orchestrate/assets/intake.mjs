@@ -14,6 +14,7 @@ import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { PolicyError, policyCatalog, readBranchPolicy, resolveSessionDefaults, resolveStagePolicy, stageRounds } from '../../dev-flow-support/assets/devflow-policy.mjs'
+import { classifyIntegrationFinders } from '../../dev-flow-support/assets/lib/integration-finder-requirements.mjs'
 import { Refusal, UsageError, canonicalJson, originRepository, parseFlags, readJson, requireId, runCli, stateRoot } from '../../dev-flow-support/assets/run-record.mjs'
 
 const { gate, questions } = JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'intake-questions.json'), 'utf8'))
@@ -46,8 +47,8 @@ function reader(action) {
 function policyAt(repoRoot, rigor) {
   const document = reader(() => readBranchPolicy(join(repoRoot, '.devflow.toml')))
   const policy = reader(() => resolveStagePolicy(document, rigor === undefined ? {} : { rigor }))
-  const { integration } = policy.stages
-  integration.finder ??= integration.finders.map((id) => ({ id, gates: true }))
+  // The handoff check's own classifier says which bots the policy requires.
+  policy.stages.integration.required = classifyIntegrationFinders({}, policy, policy.stages.integration.finders).required
   return { document, policy }
 }
 
@@ -58,35 +59,36 @@ function envelopesOf(document) {
   const names = new Set([...Object.values(levels), ...Object.values(runs).map(({ breadth }) => breadth)])
   return [...names].map((name) => {
     const { breadth } = reader(() => resolveStagePolicy(document, { breadth: name }))
-    return { name, lanes: breadth.max_parallel_agents, flight: breadth.max_in_flight }
+    return { name, lanes: breadth.max_parallel_agents, flight: breadth.max_in_flight, runs: breadth.max_agent_runs }
   })
 }
 
-// How each changed limit is kept. The plan and the dispatch check hold a slate to its envelope,
-// so the orchestrator can keep a lower limit itself but never a higher one.
+// How each changed limit is kept. The plan and the dispatch check hold a slate to its envelope, so
+// only a higher limit needs another one. The orchestrator keeps a lower limit itself, even one some
+// envelope has, because an envelope also sets the agent runs.
 function noteLimits(document, breadth, lanes, flight) {
   const limits = [lanes, flight].filter(({ changed }) => changed)
-  if (!limits.length) return
+  if (lanes.value <= breadth.max_parallel_agents && flight.value <= breadth.max_in_flight) {
+    for (const entry of limits) entry.note = 'below the policy\'s limit, so the orchestrator keeps this one itself'
+    return
+  }
   const envelopes = envelopesOf(document)
   const exact = envelopes.find((entry) => entry.lanes === lanes.value && entry.flight === flight.value)
-  if (!exact && (lanes.value > breadth.max_parallel_agents || flight.value > breadth.max_in_flight)) {
+  if (!exact) {
     const larger = envelopes.filter((entry) => entry.lanes >= lanes.value && entry.flight >= flight.value)
       .map((entry) => `${entry.name} (${entry.lanes} lanes, ${entry.flight} in flight)`)
     throw new Refusal(`${lanes.value} lanes with ${flight.value} in flight is above the policy's limit of ${breadth.max_parallel_agents} lanes and ${breadth.max_in_flight} in flight, and no envelope has it; ` +
       `envelopes that allow it: ${larger.join(', ') || 'none'}`)
   }
   for (const entry of limits) {
-    entry.note = exact ? `the policy's ${exact.name} envelope has both limits` : 'no policy envelope has these limits, so the orchestrator keeps this one itself'
+    entry.note = `needs the policy's ${exact.name} envelope, which also sets the agent runs to ${exact.runs} (now ${breadth.max_agent_runs})`
   }
 }
 
-// "a.b" reads a key, "list[flag].id" the ids of the entries whose flag is true.
 function lookup(policy, path) {
-  return path.split('.').reduce((value, part) => {
-    if (Array.isArray(value)) return value.map((entry) => entry[part])
-    const [, key, flag] = /^(\w+)(?:\[(\w+)\])?$/.exec(part)
-    if (value === null || typeof value !== 'object' || value[key] === undefined) throw new Refusal(`the resolved policy has no key ${path}`)
-    return flag ? value[key].filter((entry) => entry[flag] === true) : value[key]
+  return path.split('.').reduce((value, key) => {
+    if (value?.[key] === undefined) throw new Refusal(`the resolved policy has no key ${path}`)
+    return value[key]
   }, policy)
 }
 
@@ -100,8 +102,11 @@ const optionsOf = (question, policy) => question.options ?? lookup(policy, quest
 
 function checkAnswer(question, value, policy) {
   const refuse = (why) => { throw new Refusal(`answer to ${question.id}: ${why}`) }
+  const oneOf = (options) => refuse(`must be one of: ${options.map((option) => describe(option.value)).join(' | ')}`)
   const table = /^session_defaults\.(\w+)$/.exec(question.default.policy)
   if (table) {
+    // The reader completes a partial table, so a single answer must be an option as it stands.
+    if (!question.count && !Array.isArray(value) && !question.options.some((option) => same(option.value, value))) oneOf(question.options)
     // The policy reader owns these values, so the answer meets the same limits as the file.
     try { resolveSessionDefaults({ session_defaults: { ...policy.session_defaults, [table[1]]: value } }) }
     catch (error) { if (error instanceof PolicyError) refuse(error.message); throw error }
@@ -114,12 +119,12 @@ function checkAnswer(question, value, policy) {
   const allowed = optionsOf(question, policy).map((option) => option.value)
   if (question.subset) {
     if (!Array.isArray(value) || new Set(value).size !== value.length || value.some((entry) => !allowed.includes(entry))) refuse(`must list some of: ${allowed.join(', ')}`)
-    const missing = lookup(policy, 'stages.integration.finder[gates].id').filter((id) => !value.includes(id))
+    const missing = policy.stages.integration.required.filter((id) => !value.includes(id))
     if (missing.length) refuse(`the policy requires ${missing.join(', ')}`)
     return
   }
   if (allowed.includes(value)) return
-  if (!question.free_text) refuse(`must be one of: ${allowed.join(', ')}`)
+  if (!question.free_text) oneOf(optionsOf(question, policy))
   if (typeof value === 'string' && REFERENCE.test(value)) refuse('name an issue by its bare number, without #, GH- or a link')
   if (typeof value !== 'string' || !TEXT.test(value)) refuse('must be one line of at most 200 letters, digits, spaces and plain punctuation')
 }
@@ -127,7 +132,7 @@ function checkAnswer(question, value, policy) {
 const pinOf = (name, data) => `intake ${name} = ${JSON.stringify(data)}`
 
 // Only an exact re-serialization counts, so a pin that merely resembles one is refused.
-export function readPins(pins) {
+function readPins(pins) {
   const found = new Map()
   for (const pin of pins.filter((entry) => /^\s*intake\b/i.test(entry))) {
     const match = /^intake ([a-z-]+) = (.*)$/.exec(pin)
@@ -143,9 +148,14 @@ export function readPins(pins) {
   return { marker, answers: found }
 }
 
+// The one place a plan is read. A file without a usable revision is refused, never taken for no plan.
 function planOf(root, slate) {
   const file = join(root, 'slates', slate, 'plan.json')
-  return existsSync(file) ? readJson(file, file).revisions : null
+  if (!existsSync(file)) return null
+  const revisions = readJson(file, file)?.revisions
+  const plan = Array.isArray(revisions) ? revisions.at(-1)?.plan : undefined
+  if (!Array.isArray(plan?.policy?.operator_pins)) throw new Refusal(`${file} holds no usable plan revision`)
+  return { at: revisions[0]?.at, repo: plan.repo, pins: plan.policy.operator_pins }
 }
 
 // The newest plan of this repository, by its first revision, without solo runs and this slate.
@@ -162,9 +172,9 @@ function newestSlate(repoRoot, current) {
   const slates = []
   for (const id of existsSync(directory) ? readdirSync(directory) : []) {
     if (id === current || id.startsWith('solo-')) continue
-    const revisions = planOf(root, id)
-    if (revisions?.at(-1).plan.repo?.toLowerCase() !== repo) continue
-    slates.push({ id, at: revisions[0].at, pins: revisions.at(-1).plan.policy.operator_pins })
+    const plan = planOf(root, id)
+    // A plan that names no repository is the conductor's own.
+    if (plan && (plan.repo ?? repo).toLowerCase() === repo) slates.push({ id, ...plan })
   }
   const last = slates.sort((a, b) => Date.parse(a.at) - Date.parse(b.at)).at(-1)
   if (!last) return { unavailable: 'this clone holds no earlier slate for this repository' }
@@ -175,8 +185,8 @@ function newestSlate(repoRoot, current) {
 }
 
 function printQuestions(repoRoot, args) {
-  const revisions = args.slate === undefined ? null : planOf(stateRoot(repoRoot).root, requireId('slate', args.slate))
-  if (args.unattended || revisions) return { status: args.unattended ? 'unattended' : 'planned', questions: [] }
+  const plan = args.slate === undefined ? null : planOf(stateRoot(repoRoot).root, requireId('slate', args.slate))
+  if (args.unattended || plan) return { status: args.unattended ? 'unattended' : 'planned', questions: [] }
   const { document, policy } = policyAt(repoRoot, args.rigor)
   const last = lastSlate(repoRoot, args.slate)
   const caps = (level) => {
@@ -185,11 +195,13 @@ function printQuestions(repoRoot, args) {
   }
   const shown = questions.filter(({ group }) => FIRST_GROUPS.includes(group) === (args.rigor === undefined)).map((question) => {
     const value = defaultOf(question, policy)
-    const { default: source, options, options_from: from, ...rest } = question
-    return { ...rest,
-      options: optionsOf(question, policy).map((option) => ({ ...option,
-        ...(question.id === 'rigor' ? { label: caps(option.value) } : {}),
-        recommended: option.value === 'default' || (question.subset ? value.includes(option.value) : same(option.value, value)) })),
+    const { default: source, options: listed, options_from: from, ...rest } = question
+    const options = optionsOf(question, policy).map((option) => ({ ...option,
+      ...(question.id === 'rigor' ? { label: caps(option.value) } : {}),
+      recommended: option.value === 'default' || (Array.isArray(value) ? value.includes(option.value) : same(option.value, value)) }))
+    // A policy value no option has is still the recommended answer.
+    if (!options.some(({ recommended }) => recommended)) options.unshift({ value: 'default', label: 'The policy\'s setting', recommended: true })
+    return { ...rest, options,
       default: value, default_text: describe(value), default_source: source.policy ?? source.no_policy_value,
       ...(last.answers && Object.hasOwn(last.answers, question.id) ? { last_slate_answer: last.answers[question.id] } : {}) }
   })
@@ -247,9 +259,9 @@ function card({ marker, rows }, footer = []) {
 }
 
 function resume(repoRoot, slate) {
-  const revisions = planOf(stateRoot(repoRoot).root, requireId('slate', slate))
-  if (!revisions) throw new Refusal(`slate ${slate} has no plan`)
-  const { marker, answers } = readPins(revisions.at(-1).plan.policy.operator_pins)
+  const plan = planOf(stateRoot(repoRoot).root, requireId('slate', slate))
+  if (!plan) throw new Refusal(`slate ${slate} has no plan`)
+  const { marker, answers } = readPins(plan.pins)
   if (!marker) return `Slate ${slate} was never asked: its plan records no intake. Follow the plan's own policy and pins.`
   const rows = [...answers].map(([id, pin]) => ({ value: pin.answer, fallback: pin.default, changed: true,
     question: questions.find((question) => question.id === id) ?? { id, group: 'no longer asked' } }))
@@ -258,6 +270,7 @@ function resume(repoRoot, slate) {
 
 function main([command, ...rest]) {
   const args = parseFlags(rest, new Set(['answers', 'at', 'repo-root', 'rigor', 'slate']), new Set(['unattended']))
+  if (args.rigor !== undefined && command !== 'questions') throw new UsageError('--rigor is for questions; elsewhere the answers set the rigor')
   const repoRoot = resolve(args['repo-root'] ?? '.')
   if (command === 'questions') return JSON.stringify(printQuestions(repoRoot, args), null, 2)
   if (command === 'card') return card(readSession(repoRoot, args))

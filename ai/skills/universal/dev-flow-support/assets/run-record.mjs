@@ -2684,6 +2684,9 @@ function finderSelection(policy) {
     .map(({ stage, configured, requested, effective }) => ({ stage, configured, requested, effective }))
 }
 
+// The pins planPolicy derives from a resolution's gate-budget disclosures.
+export const GATE_PIN = /^gate (?:full_gate_runs|max_concurrent_full_gates)=/
+
 export function lanePolicyProjection(plan, lane, policyFile) {
   if (typeof policyFile !== 'string' || !policyFile) throw new UsageError('--policy is required (resolved-policy JSON)')
   const policy = readJson(policyFile, '--policy')
@@ -2709,9 +2712,9 @@ export function lanePolicyProjection(plan, lane, policyFile) {
     throw new Refusal('--policy does not match the lane profile in the last validated plan revision')
   }
   // The rendered policy-disclosure section reads disclosures[], so the lane's operator pins go
-  // there, except the gate-budget pins planPolicy derives from a disclosure already in it.
-  const disclosed = planPolicy(policy).operator_pins
-  const pins = profile.operator_pins.filter((pin) => !disclosed.includes(pin))
+  // there. A gate-budget pin does not: the resolution states the current budget in it already,
+  // and a pin kept from an earlier resolution would contradict that.
+  const pins = profile.operator_pins.filter((pin) => !GATE_PIN.test(pin))
   const projection = kickoffPolicyProjection(policy, profile)
   return pins.length === 0 ? projection
     : { ...projection, disclosures: [...(policy.disclosures ?? []), ...pins.map((detail) => ({ kind: 'operator pin', detail }))] }

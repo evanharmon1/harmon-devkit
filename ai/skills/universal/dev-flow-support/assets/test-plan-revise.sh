@@ -1091,6 +1091,7 @@ pinned.plan.policy = { ...pinned.plan.policy, operator_pins: [...slatePins, slat
 const pinnedPolicy = join(pinned.repo, 'policy.json')
 writeFileSync(pinnedPolicy, JSON.stringify(fullPolicy))
 const pinsOf = (plan, lane) => plan.lane_profiles.find((entry) => entry.lane === lane).policy.operator_pins
+pinned.refuse('genesis', { input: { ...pinned.plan, policy: { ...pinned.plan.policy, operator_pins: 'text' } } }, /operator_pins/)
 let pinnedPlan = pinned.ok('genesis', { input: pinned.plan })
 assert.deepEqual(pinsOf(pinnedPlan, 'l1'), slatePins)
 assert.deepEqual(pinnedPlan.policy, pinned.plan.policy)

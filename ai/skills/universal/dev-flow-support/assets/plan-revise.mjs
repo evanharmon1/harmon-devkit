@@ -108,6 +108,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   Refusal,
+  GATE_PIN,
   planPolicy,
   assertDispatchCapacity,
   planGraph, planWire, issueKey, itemKey, itemRepository, originRepository, repository,
@@ -142,10 +143,11 @@ function readPlanPolicy(policyFile, operatorPins = []) {
 // A lane's profile carries the slate's operator pins together with its own, so its brief and
 // pull request disclose them. The pins about rigor and the gate budget stay out: each lane's
 // own resolution discloses both, and the slate's would claim a value the lane may not have.
-const RESOLVED_PIN = /^(?:gate (?:full_gate_runs|max_concurrent_full_gates)=|intake (?:rigor|full-gates-per-issue|full-gates-at-once) = )/
+const RESOLVED_PIN = /^intake (?:rigor|full-gates-per-issue|full-gates-at-once) = /
 function withSlatePins(plan, policy) {
-  const own = policy.operator_pins ?? []
-  const missing = (plan.policy.operator_pins ?? []).filter((pin) => !own.includes(pin) && !RESOLVED_PIN.test(pin))
+  const [own, slate] = [policy.operator_pins, plan.policy.operator_pins]
+  if (!Array.isArray(own) || !Array.isArray(slate)) return policy // refused by the plan schema
+  const missing = slate.filter((pin) => !own.includes(pin) && !GATE_PIN.test(pin) && !RESOLVED_PIN.test(pin))
   return missing.length ? { ...policy, operator_pins: [...own, ...missing] } : policy
 }
 

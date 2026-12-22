@@ -4745,7 +4745,9 @@ policy.disclosures.push({ code: 'gate-budget-override', setting: 'full_gate_runs
 writeFileSync(budgetFile, JSON.stringify(policy))
 const document = JSON.parse(readFileSync(file))
 const revision = document.revisions[0]
-const pins = ['intake parallel-lanes = {"answer":2,"default":4}', 'operator note: Closes #12 <!-- end -->']
+// A lane replaced under a new budget keeps the pin of its earlier one.
+const pins = ['intake parallel-lanes = {"answer":2,"default":4}', 'operator note: Closes #12 <!-- end -->',
+  'gate full_gate_runs=2 (baseline unbounded; source operator)']
 revision.plan.policy = { ...revision.plan.policy, caps: { ...revision.plan.policy.caps, full_gate_runs: 1 },
   operator_pins: planPolicy(policy, { operatorPins: pins }).operator_pins }
 revision.digest = chainDigest({ seq: revision.seq, plan: revision.plan, at: revision.at, reason: revision.reason }, revision.prev_digest)
@@ -4758,8 +4760,10 @@ grep -qF -- '- operator pin: intake parallel-lanes = {"answer":2,"default":4}' "
     fail "policy disclosure omits an operator pin: $(cat "$tmp/pinned-disclosure.md")"
 grep -qF 'operator pin: operator note:' "$tmp/pinned-disclosure.md" || fail "policy disclosure omits the second pin"
 if grep -qE 'Closes #12|<!-- end' "$tmp/pinned-disclosure.md"; then fail "a pin kept a live closing keyword or marker"; fi
-[ "$(grep -c 'full_gate_runs' "$tmp/pinned-disclosure.md")" -eq 1 ] || fail "the gate budget is disclosed twice or not at all"
-pass "a lane's operator pins render in its policy disclosure, with the gate budget stated once"
+[ "$(grep -c 'full_gate_runs' "$tmp/pinned-disclosure.md")" -eq 1 ] ||
+    fail "the gate budget is not disclosed exactly once: $(cat "$tmp/pinned-disclosure.md")"
+grep -qF 'gate full_gate_runs overridden to 1' "$tmp/pinned-disclosure.md" || fail "the disclosed gate budget is not the current one"
+pass "a lane's operator pins render in its policy disclosure, with only the current gate budget"
 
 # A fresh retained run must be usable by confidence-stage consumers immediately.
 acquire retained-lane alice --issues 334
