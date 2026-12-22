@@ -13,7 +13,7 @@
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { PolicyError, readBranchPolicy, resolvePolicy, resolveSessionDefaults } from '../../dev-flow-support/assets/devflow-policy.mjs'
+import { PolicyError, policyCatalog, readBranchPolicy, resolveSessionDefaults, resolveStagePolicy, stageRounds } from '../../dev-flow-support/assets/devflow-policy.mjs'
 import { Refusal, UsageError, canonicalJson, originRepository, parseFlags, readJson, requireId, runCli, stateRoot } from '../../dev-flow-support/assets/run-record.mjs'
 
 const { gate, questions } = JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'intake-questions.json'), 'utf8'))
@@ -35,17 +35,28 @@ function describe(value) {
   return String(value)
 }
 
+// The parsed file goes to the policy reader unread; every value below comes from a resolution.
+function reader(action) {
+  try { return action() }
+  catch (error) { if (error instanceof PolicyError) throw new Refusal(error.message); throw error }
+}
+
 function policyAt(repoRoot, rigor) {
-  try {
-    const document = readBranchPolicy(join(repoRoot, '.devflow.toml'))
-    const policy = resolvePolicy(document, rigor === undefined ? {} : { rigor })
-    const { integration } = policy.stages
-    integration.finder ??= integration.finders.map((id) => ({ id, gates: true }))
-    return { document, policy }
-  } catch (error) {
-    if (error instanceof PolicyError) throw new Refusal(error.message)
-    throw error
-  }
+  const document = reader(() => readBranchPolicy(join(repoRoot, '.devflow.toml')))
+  const policy = reader(() => resolveStagePolicy(document, rigor === undefined ? {} : { rigor }))
+  const { integration } = policy.stages
+  integration.finder ??= integration.finders.map((id) => ({ id, gates: true }))
+  return { document, policy }
+}
+
+// The name of the envelope a rigor level or run profile uses that has exactly these limits.
+function envelopeOf(document, lanes, flight) {
+  const { rigor_breadths: levels, runs } = document === null ? { rigor_breadths: {}, runs: {} } : reader(() => policyCatalog(document))
+  const names = new Set([...Object.values(levels), ...Object.values(runs).map(({ breadth }) => breadth)])
+  return [...names].find((name) => {
+    const { breadth } = reader(() => resolveStagePolicy(document, { breadth: name }))
+    return breadth.max_parallel_agents === lanes && breadth.max_in_flight === flight
+  })
 }
 
 // "a.b" reads a key, "list[flag].id" the ids of the entries whose flag is true.
@@ -147,7 +158,7 @@ function printQuestions(repoRoot, args) {
   const { document, policy } = policyAt(repoRoot, args.rigor)
   const last = lastSlate(repoRoot, args.slate)
   const caps = (level) => {
-    const { rounds } = document === null ? policy : resolvePolicy(document, { rigor: level })
+    const rounds = stageRounds(document === null ? policy : reader(() => resolveStagePolicy(document, { rigor: level })))
     return `${level}: at most ${rounds.challenge} challenge, ${rounds.review} review, ${rounds.integration} integration and ${rounds.remediation} fix rounds`
   }
   const shown = questions.filter(({ group }) => FIRST_GROUPS.includes(group) === (args.rigor === undefined)).map((question) => {
@@ -197,10 +208,10 @@ function readSession(repoRoot, args) {
   const [lanes, flight] = [row('parallel-lanes'), row('in-flight')]
   if (flight.value < lanes.value) throw new Refusal(`in-flight ${flight.value} is below parallel-lanes ${lanes.value}; answer in-flight with at least ${lanes.value}`)
   if (row('gating-bots').value.some((id) => !row('review-bots').value.includes(id))) throw new Refusal('gating-bots names a bot that review-bots leaves out')
-  const envelope = Object.entries(document?.breadth ?? {}).find(([, table]) =>
-    table.max_parallel_agents === lanes.value && (table.max_in_flight ?? table.max_parallel_agents) === flight.value)
-  for (const entry of [lanes, flight].filter(({ changed }) => changed)) {
-    entry.note = envelope ? `the policy's ${envelope[0]} envelope has both limits` : 'no policy envelope has these limits, so the orchestrator keeps this one itself'
+  const limits = [lanes, flight].filter(({ changed }) => changed)
+  const envelope = limits.length ? envelopeOf(document, lanes.value, flight.value) : undefined
+  for (const entry of limits) {
+    entry.note = envelope ? `the policy's ${envelope} envelope has both limits` : 'no policy envelope has these limits, so the orchestrator keeps this one itself'
   }
   return { marker: { at, mode, ...(from ? { from } : {}) }, rows }
 }

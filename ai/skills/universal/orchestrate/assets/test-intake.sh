@@ -35,6 +35,7 @@ const shipped = readFileSync(join(assets, '../../../../../.devflow.toml'), 'utf8
   .replace(/^\[session_defaults\]\n(?:(?!\[).*\n)*/m, '')
 writeFileSync(join(repo, '.devflow.toml'),
   `${shipped}\n[session_defaults]\n${Object.entries(SESSION).map(([key, value]) => `${key} = ${toml(value)}`).join('\n')}\n`)
+const V3_POLICY = readFileSync(join(assets, '../../../../schemas/fixtures/devflow-conformance/v3/base.toml'), 'utf8')
 execFileSync('git', ['init', '-q', repo])
 execFileSync('git', ['-C', repo, 'remote', 'add', 'origin', 'https://github.com/Example/Repo'])
 
@@ -127,13 +128,18 @@ try {
     }
   })
 
-  check('a policy the reader does not accept is refused', () => {
+  check('a schema v3 policy is refused as indeterminate, a broken one as invalid', () => {
     const broken = join(repo, 'broken')
     mkdirSync(broken)
-    writeFileSync(join(broken, '.devflow.toml'), 'schema_version = 3\n')
-    const result = spawnSync(process.execPath, [join(assets, 'intake.mjs'), 'card', '--unattended', '--repo-root', broken], { encoding: 'utf8' })
-    assert.equal(result.status, 1, result.stderr)
-    assert.match(result.stderr, /^refused: /)
+    for (const [text, reason] of [[V3_POLICY, /^refused: schema v3 policy accepted, but the stage cannot operate under it yet/], ['schema_version = 3\n', /^refused: /]]) {
+      writeFileSync(join(broken, '.devflow.toml'), text)
+      for (const command of [['card', '--unattended'], ['pins', '--unattended'], ['questions']]) {
+        const result = spawnSync(process.execPath, [join(assets, 'intake.mjs'), ...command, '--repo-root', broken], { encoding: 'utf8' })
+        assert.equal(result.status, 1, result.stderr)
+        assert.equal(result.stdout, '')
+        assert.match(result.stderr, reason)
+      }
+    }
   })
 
   check('the card marks what differs, and a lane count the policy cannot express', () => {
