@@ -9,7 +9,7 @@ node --input-type=module - "$asset_dir" "$test_tmp" <<'JS'
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync, mkdirSync, cpSync, existsSync, readdirSync, renameSync, chmodSync, rmSync, realpathSync } from 'node:fs';
 import { join, dirname } from 'node:path';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 const [assets, tmp] = process.argv.slice(2);
 const source = join(assets, '../../../../..');
@@ -710,6 +710,71 @@ console.log('PASS: detached exact-head trusted finder execution, default and pin
   tg('add', '-A'); tg('commit', '-qm', 'v0.85.2 short network-timeout closure for branchHead test');
   tg('tag', '-a', 'v0.85.2-branch-timeout', '-m', 'release v0.85.2-branch-timeout');
 
+  // Commit 1d (v0.85.3-processes): worker and engine misbehave as FIXTURE_RECOVERY asks (harmon-devkit#2557).
+  // Each process records its pid in FIXTURE_PIDS; the shell and its sleep ignore the forwarded signals.
+  const processFixture = (role, body) => `#!/usr/bin/env node
+if (process.env.FIXTURE_RECOVERY && process.argv[1]?.endsWith(${JSON.stringify(role === 'engine' ? 'dev-flow-exit.mjs' : 'recover-retained-round.mjs')})) {
+  const { spawn: fxSpawn, spawnSync: fxSpawnSync } = await import('node:child_process');
+  const { existsSync: fxExists, writeFileSync: fxWrite, renameSync: fxRename } = await import('node:fs');
+  const mode = process.env.FIXTURE_RECOVERY, pids = process.env.FIXTURE_PIDS;
+  const record = (name) => { fxWrite(pids + '/' + name + '.tmp', String(process.pid)); fxRename(pids + '/' + name + '.tmp', pids + '/' + name); };
+  const tree = 'trap "" TERM INT HUP QUIT; sleep 120 & echo $! >"$0/g.tmp"; mv "$0/g.tmp" "$0/grandchild"; echo $$ >"$0/c.tmp"; mv "$0/c.tmp" "$0/child"; wait';
+  const nap = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+${body}
+}
+`;
+  const processWorkerSource = realWorkerBytes.toString('utf8').replace(/^#!\/usr\/bin\/env node\n/, () => processFixture('worker', `
+  record('worker');
+  if (mode === 'never-ends') {
+    process.stdout.write('UNIQUE_STOPPED_WORKER_STDOUT_TOKEN\\n'); process.stderr.write('UNIQUE_STOPPED_WORKER_STDERR_TOKEN\\n');
+    fxSpawnSync('bash', ['-c', tree, pids], { stdio: 'ignore' });
+  }
+  if (mode === 'flood') {
+    const [out, err] = process.env.FIXTURE_FLOOD_MIB.split(',').map((mib) => Buffer.alloc(mib * 1024 * 1024, 120));
+    process.stderr.write('UNIQUE_STOPPED_WORKER_STDERR_TOKEN\\n'); process.stderr.write(err); process.stdout.write(out);
+    await new Promise((done) => setTimeout(done, 120_000));
+  }
+  // Leaves an ended process in the worker's group; its parent has left the group and never collects it.
+  if (mode === 'uncollected') {
+    fxSpawn('python3', ['-c', \`import os, sys, time
+group, pids = int(sys.argv[1]), sys.argv[2]
+os.setpgid(0, 0)
+ended, held = os.pipe()
+if os.fork() == 0:
+    os.setpgid(0, group)
+    os._exit(0)
+os.close(held)
+os.read(ended, 1)  # End of file: the child held the only write end, so it has ended.
+with open(pids + "/holder.tmp", "w") as f: f.write(str(os.getpid()))
+os.rename(pids + "/holder.tmp", pids + "/holder")
+time.sleep(120)\`, String(process.pid), pids], { stdio: 'ignore' }).unref();
+    while (!fxExists(pids + '/holder')) nap(20);
+  }
+  // Records the signal it receives and only then ends, so a kill without a signal first leaves no record.
+  if (mode === 'takes-signal') {
+    for (const name of ['SIGTERM', 'SIGINT', 'SIGHUP', 'SIGQUIT']) process.on(name, () => { fxWrite(pids + '/../signal', name); process.exit(0); });
+    record('ready');
+    await new Promise((done) => setTimeout(done, 120_000));
+  }
+  if (mode === 'ignores-signals') {
+    for (const name of ['SIGTERM', 'SIGINT', 'SIGHUP', 'SIGQUIT']) process.on(name, () => {});
+    record('ready');
+    await new Promise((done) => setTimeout(done, 120_000));
+  }
+  if (mode === 'slow') nap(Number(process.env.FIXTURE_NAP_MS));
+  // Holds the worker's output pipes open as well as staying alive, in the worker's group or in its own session.
+  if (mode === 'background' || mode === 'holds-output') { fxSpawn('bash', ['-c', tree, pids], { stdio: 'inherit', detached: mode === 'holds-output' }).unref(); while (!fxExists(pids + '/child')) nap(20); }`)).replace(
+    /^export const EXIT_ENGINE_TIMEOUT_MS = 4 \* GIT_NETWORK_TIMEOUT_MS$/m,
+    'export const EXIT_ENGINE_TIMEOUT_MS = Number(process.env.FIXTURE_LIMIT_MS ?? 4 * GIT_NETWORK_TIMEOUT_MS)',
+  );
+  assert.match(processWorkerSource, /FIXTURE_LIMIT_MS \?\? 4/);
+  writeFileSync(toolWorkerPath, processWorkerSource, { mode: 0o755 });
+  writeFileSync(toolExitPath, realExitBytes.toString('utf8').replace(/^#!\/usr\/bin\/env node\n/, () => processFixture('engine', `
+  if (mode === 'engine-waits') { record('engine'); fxSpawnSync('bash', ['-c', tree, pids], { stdio: 'ignore' }); }`)), { mode: 0o755 });
+  writeFileSync(toolProverPath, realProverBytes, { mode: 0o755 });
+  tg('add', '-A'); tg('commit', '-qm', 'v0.85.3 closure whose processes misbehave on request');
+  tg('tag', '-a', 'v0.85.3-processes', '-m', 'release v0.85.3-processes');
+
   // Commit 2 (v0.90.0): valid closure v1 (intentionally omits .devflow.toml from toolRepo).
   writeFileSync(toolProverPath, realProverBytes, { mode: 0o755 });
   writeFileSync(toolWorkerPath, realWorkerBytes, { mode: 0o755 });
@@ -724,7 +789,7 @@ console.log('PASS: detached exact-head trusted finder execution, default and pin
   tg('add', '-A'); tg('commit', '-qm', 'v2 trusted verifier closure');
   const toolV2Commit = tg('rev-parse', 'HEAD');
   tg('remote', 'add', 'origin', toolBare);
-  tg('push', '-q', 'origin', 'main', 'refs/tags/v0.80.0', 'refs/tags/v0.85.0-fail', 'refs/tags/v0.85.1-timeout', 'refs/tags/v0.85.2-branch-timeout', 'refs/tags/v0.90.0');
+  tg('push', '-q', 'origin', 'main', 'refs/tags/v0.80.0', 'refs/tags/v0.85.0-fail', 'refs/tags/v0.85.1-timeout', 'refs/tags/v0.85.2-branch-timeout', 'refs/tags/v0.85.3-processes', 'refs/tags/v0.90.0');
 
   // Non-ancestor lane branch + tag on origin.
   tg('switch', '-qc', 'lane-branch-untrusted');
@@ -1090,6 +1155,230 @@ console.log('PASS: detached exact-head trusted finder execution, default and pin
     assert.doesNotMatch(branchTimeoutRes.stderr, /ETIMEDOUT|rev-parse/);
   }
   console.log('PASS: recovery gitRaw default/override timeouts, branchHead timeout, and exit-engine timeout with silent output');
+
+  // Nothing a recovery started outlives the launcher (harmon-devkit#2557).
+  // Durations use the monotonic clock; the only fixed wait is the slow recovery's own.
+  {
+    const proverSource = readFileSync(prover, 'utf8');
+    const variant = (name, pattern, replacement) => {
+      const path = join(tmp, name), text = proverSource.replace(pattern, () => replacement);
+      assert.notEqual(text, proverSource, `${name}: expected the constant`);
+      writeFileSync(path, text, { mode: 0o755 });
+      return path;
+    };
+    let attempts = 0;
+    const start = (mode, extra = {}) => {
+      const dir = join(tmp, `processes-${attempts += 1}-${mode}`);
+      const pids = join(dir, 'pids'), scratch = join(dir, 'tmp');
+      mkdirSync(pids, { recursive: true }); mkdirSync(scratch);
+      return { pids, scratch, env: { ...env, TMPDIR: scratch, FIXTURE_RECOVERY: mode, FIXTURE_PIDS: pids, ...extra } };
+    };
+    const launcherArgs = (launcher) => [launcher, '--repo-root', ok.sRepo, '--tool-repo', toolRepo, '--verifier-ref', 'v0.85.3-processes',
+      '--run', join(ok.sDir, 'run.json'), '--stage', 'review', '--round', '3', '--head', ok.h3];
+    const recover = (launcher, fixture, nodeArgs = []) => spawnSync(process.execPath, [...nodeArgs, ...launcherArgs(launcher)],
+      { cwd: ok.sRepo, env: fixture.env, encoding: 'utf8', timeout: 90_000, maxBuffer: 64 * 1024 * 1024 });
+    const recorded = (fixture, names) => names.every((name) => existsSync(join(fixture.pids, name)));
+    // A zombie has ended; only its parent has not collected it yet.
+    const running = (fixture) => readdirSync(fixture.pids).filter((name) => {
+      const pid = readFileSync(join(fixture.pids, name), 'utf8').trim();
+      const state = spawnSync('ps', ['-o', 'stat=', '-p', pid], { encoding: 'utf8' }).stdout.trim();
+      return state !== '' && !state.startsWith('Z');
+    });
+    // Only what a recovery creates; other tools may keep a cache in the same place.
+    const leftovers = (fixture) => readdirSync(fixture.scratch).filter((name) => name.startsWith('devflow-recovery-'));
+    const assertAllEnded = (fixture, names, label) => {
+      const left = running(fixture);
+      for (const name of left) { try { process.kill(Number(readFileSync(join(fixture.pids, name), 'utf8')), 'SIGKILL'); } catch {} }
+      assert.deepEqual(readdirSync(fixture.pids).sort(), [...names].sort(), `${label}: every process started`);
+      assert.deepEqual(left, [], `${label}: no process is left running`);
+      assert.deepEqual(leftovers(fixture), [], `${label}: nothing is left in the temporary directory`);
+    };
+    // A loaded host can reach a short limit before the whole tree has started, so lengthen it until it has.
+    const recoverPastLimit = (launcher, mode, names) => {
+      for (const limit of [1500, 6000, 24_000]) {
+        const fixture = start(mode, { FIXTURE_LIMIT_MS: String(limit) });
+        const res = recover(launcher, fixture);
+        if (recorded(fixture, names) || limit === 24_000) return { fixture, res, limit };
+        assertAllEnded(fixture, readdirSync(fixture.pids), `${mode} before its tree started`);
+      }
+    };
+
+    // The engine's own deadline: the worker ends only the engine; the launcher ends the rest.
+    {
+      const names = ['worker', 'engine', 'child', 'grandchild'];
+      const { fixture, res, limit } = recoverPastLimit(prover, 'engine-waits', names);
+      assertAllEnded(fixture, names, 'engine deadline');
+      assert.equal(res.status, 2, res.stderr);
+      assert.equal(res.stderr, `prove-retained-origin: trusted verifier timed out for review round 3 after ${limit}ms\n`);
+    }
+    // A worker that never ends is stopped at the launcher's bound.
+    {
+      const boundedProver = variant('bounded-prover.mjs',
+        /^export const RECOVERY_WORKER_TIMEOUT_MS = 50 \* GIT_NETWORK_TIMEOUT_MS$/m,
+        'export const RECOVERY_WORKER_TIMEOUT_MS = Number(process.env.FIXTURE_LIMIT_MS)');
+      const names = ['worker', 'child', 'grandchild'];
+      const { fixture, res, limit } = recoverPastLimit(boundedProver, 'never-ends', names);
+      assertAllEnded(fixture, names, 'launcher bound');
+      assert.equal(res.status, 2, res.stderr);
+      assert.equal(res.stdout, '');
+      assert.equal(res.stderr, `prove-retained-origin: recovery for review round 3 was stopped after ${limit}ms\n`);
+    }
+    // A recovery slower than one Git limit is not ended: the bound stays the shipped multiple of a shorter limit.
+    {
+      // The worst case stated beside the constant is 1355 s.
+      const { RECOVERY_WORKER_TIMEOUT_MS: bound } = await import(prover);
+      assert.ok(bound >= 1_355_000, `the bound of ${bound}ms is below the stated worst case`);
+      const gitLimit = 3000;
+      const slowProver = variant('slow-prover.mjs', /^export const GIT_NETWORK_TIMEOUT_MS = 30_000$/m, `export const GIT_NETWORK_TIMEOUT_MS = ${gitLimit}`);
+      const fixture = start('slow', { FIXTURE_NAP_MS: String(gitLimit + 500) });
+      const began = performance.now();
+      const res = recover(slowProver, fixture);
+      assert.equal(res.status, 0, res.stderr);
+      assert.ok(performance.now() - began > gitLimit, 'the recovery must outlast one Git limit');
+      assert.equal(JSON.parse(res.stdout).recovered_findings.length, 2);
+      assertAllEnded(fixture, ['worker'], 'slow recovery');
+    }
+    // A worker that succeeds but leaves a child holding its output pipes.
+    {
+      const fixture = start('background');
+      const res = recover(prover, fixture);
+      assertAllEnded(fixture, ['worker', 'child', 'grandchild'], 'background child');
+      assert.equal(res.status, 0, res.stderr);
+      assert.equal(JSON.parse(res.stdout).recovered_findings.length, 2);
+    }
+    // An ended process that nobody collects is not a process that could not be ended.
+    {
+      const fixture = start('uncollected');
+      const res = recover(prover, fixture);
+      // The parent left the group on purpose, so the launcher does not reach it.
+      assert.deepEqual(running(fixture), ['holder']);
+      process.kill(Number(readFileSync(join(fixture.pids, 'holder'), 'utf8')), 'SIGKILL');
+      assert.equal(res.status, 0, res.stderr);
+      assert.equal(JSON.parse(res.stdout).recovered_findings.length, 2);
+      assert.deepEqual(leftovers(fixture), []);
+    }
+    // A signal to the launcher alone reaches the group, and the launcher ends by that signal.
+    // The engine is running by then, so the worker's snapshot exists and has to go too.
+    const interruptLauncher = async (fixture, signal, ready, nodeArgs = []) => {
+      const launcher = spawn(process.execPath, [...nodeArgs, ...launcherArgs(prover)], { cwd: ok.sRepo, env: fixture.env, stdio: 'ignore' });
+      const exited = new Promise((done) => launcher.once('exit', (code, by) => done({ code, by })));
+      const deadline = performance.now() + 60_000;
+      while (!ready() && launcher.exitCode === null && performance.now() < deadline) await new Promise((done) => setTimeout(done, 20));
+      launcher.kill(signal);
+      // Far above the 5 s grace period and far below the bound, for a loaded host.
+      let late;
+      const outcome = await Promise.race([exited, new Promise((done) => { late = setTimeout(done, 30_000, 'still running 30 s after the signal'); })]);
+      clearTimeout(late);
+      if (typeof outcome === 'string') launcher.kill('SIGKILL');
+      return outcome;
+    };
+    const interruptRecovery = async (mode, names, signal) => {
+      const fixture = start(mode);
+      const outcome = await interruptLauncher(fixture, signal, () => recorded(fixture, names));
+      const left = running(fixture);
+      if (typeof outcome === 'string') for (const name of left) process.kill(Number(readFileSync(join(fixture.pids, name), 'utf8')), 'SIGKILL');
+      assert.deepEqual(outcome, { code: null, by: signal });
+      assertAllEnded(fixture, names, signal);
+      return fixture;
+    };
+    // The second recovery shows that the worker receives that same signal, not only the kill that follows.
+    for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP', 'SIGQUIT']) {
+      await interruptRecovery('engine-waits', ['worker', 'engine', 'child', 'grandchild'], signal);
+      const received = join((await interruptRecovery('takes-signal', ['worker', 'ready'], signal)).pids, '../signal');
+      assert.equal(existsSync(received) ? readFileSync(received, 'utf8') : 'none', signal, 'the signal the worker received');
+    }
+    // A worker that ignores the signals is ended after the grace period, not at the bound.
+    {
+      await interruptRecovery('ignores-signals', ['worker', 'ready'], 'SIGTERM');
+    }
+    // Once the group is gone its id may belong to another one, so a signal during the wait for late output is not sent to it.
+    {
+      const fixture = start('holds-output');
+      const log = join(fixture.pids, '../group-signals'), kills = join(tmp, 'record-group-signals.mjs');
+      writeFileSync(log, '');
+      writeFileSync(kills, `import { appendFileSync } from 'node:fs';
+        const real = process.kill;
+        process.kill = (pid, name) => {
+          let answer = 'sent';
+          try { return real.call(process, pid, name); }
+          catch (error) { answer = error.code; throw error; }
+          finally { if (pid < 0) appendFileSync(${JSON.stringify(log)}, name + ' ' + answer + '\\n'); }
+        };`);
+      const outcome = await interruptLauncher(fixture, 'SIGTERM', () => readFileSync(log, 'utf8').includes('ESRCH'), ['--import', kills]);
+      // The holder left the group on purpose, so the launcher does not reach it.
+      const holders = running(fixture);
+      for (const name of holders) process.kill(Number(readFileSync(join(fixture.pids, name), 'utf8')), 'SIGKILL');
+      assert.deepEqual(holders.sort(), ['child', 'grandchild']);
+      assert.deepEqual(outcome, { code: null, by: 'SIGTERM' });
+      const signals = readFileSync(log, 'utf8').trim().split('\n');
+      assert.equal(signals.findIndex((line) => line.endsWith('ESRCH')), signals.length - 1, `no signal after the group is gone: ${signals.join(', ')}`);
+      assert.deepEqual(leftovers(fixture), []);
+    }
+    // One output limit covers both streams, and the launcher prints its own reason, not the worker's text.
+    for (const mib of ['17,0', '9,9']) {
+      const fixture = start('flood', { FIXTURE_FLOOD_MIB: mib });
+      const res = recover(prover, fixture);
+      assertAllEnded(fixture, ['worker'], `output limit ${mib}`);
+      assert.equal(res.status, 2);
+      assert.equal(res.stdout, '');
+      assert.equal(res.stderr.slice(0, 200), 'prove-retained-origin: recovery worker output exceeded 16777216 bytes\n');
+    }
+    // A worker that cannot start reports why, also when no file descriptor is left for its pipes.
+    {
+      const unstarted = start('never-ends');
+      const missing = recover(prover, unstarted, ['--import', 'data:text/javascript,process.execPath="/nonexistent/node"']);
+      assertAllEnded(unstarted, [], 'unstartable worker');
+      assert.equal(missing.status, 2);
+      assert.match(missing.stderr, /^prove-retained-origin: .*\/nonexistent\/node ENOENT\n$/);
+      const exhaust = join(tmp, 'exhaust-descriptors.mjs');
+      writeFileSync(exhaust, `import cp from 'node:child_process';
+        import { closeSync, openSync } from 'node:fs';
+        import { syncBuiltinESMExports } from 'node:module';
+        const real = cp.spawn;
+        cp.spawn = (...args) => {
+          const held = [];
+          try { for (;;) held.push(openSync('/dev/null')); } catch {}
+          try { return real(...args); } finally { held.forEach((fd) => closeSync(fd)); }
+        };
+        syncBuiltinESMExports();`);
+      const exhausted = start('never-ends');
+      const full = spawnSync('bash', ['-c', 'ulimit -n 256; exec "$@"', 'bash', process.execPath, '--import', exhaust, ...launcherArgs(prover)],
+        { cwd: ok.sRepo, env: exhausted.env, encoding: 'utf8', timeout: 90_000 });
+      assertAllEnded(exhausted, [], 'no descriptor left');
+      assert.equal(full.status, 2);
+      assert.match(full.stderr, /^prove-retained-origin: spawn .* EMFILE\n$/);
+    }
+    console.log('PASS: engine deadline, launcher bound, background child, SIGTERM/SIGINT/SIGHUP/SIGQUIT, output limit, and start failure leave no recovery process or directory; a slow recovery and one with an uncollected process complete');
+
+    // Ordinary publication starts no process at all. The hook records every start; the recovery is the positive control.
+    const hook = join(tmp, 'record-process-starts.mjs'), starts = join(tmp, 'process-starts');
+    writeFileSync(hook, `import cp from 'node:child_process';
+      import { appendFileSync } from 'node:fs';
+      import { syncBuiltinESMExports } from 'node:module';
+      for (const name of ['spawn', 'spawnSync', 'execFile', 'execFileSync', 'exec', 'execSync', 'fork']) {
+        const real = cp[name];
+        cp[name] = (...args) => { appendFileSync(process.env.PROCESS_STARTS, name + '\\n'); return real(...args); };
+      }
+      syncBuiltinESMExports();`);
+    const countStarts = (args) => {
+      writeFileSync(starts, '');
+      const res = spawnSync(process.execPath, ['--import', hook, ...args], { cwd: ok.sRepo, env: { ...env, PROCESS_STARTS: starts }, encoding: 'utf8' });
+      assert.equal(res.status, 0, res.stderr);
+      return readFileSync(starts, 'utf8').split('\n').filter(Boolean);
+    };
+    const roundOne = `review-r1-${ok.sFinder}.json`;
+    const ordinary = `const { readFileSync } = await import('node:fs');
+      const { validatePublicationProvenance } = await import(${JSON.stringify(prover)});
+      const [runDir, laneRoot, head, name] = process.argv.slice(1);
+      const pass = JSON.parse(readFileSync(runDir + '/passes/' + name, 'utf8'));
+      await validatePublicationProvenance({ runDir, runPath: runDir + '/run.json', laneRoot, stage: 'review', round: 1, head,
+        receiptedPasses: [name], adjudication: {}, projection: { passes: [pass] } });`;
+    assert.deepEqual(countStarts(['--input-type=module', '-e', ordinary, ok.sDir, ok.sRepo, ok.h1, roundOne]), [], 'ordinary publication starts no process');
+    const recoveryStarts = countStarts([prover, '--repo-root', ok.sRepo, '--tool-repo', toolRepo, '--run', join(ok.sDir, 'run.json'),
+      '--stage', 'review', '--round', '3', '--head', ok.h3]);
+    assert.equal(recoveryStarts.filter((name) => name === 'spawn').length, 1, 'a recovery starts exactly one worker');
+    console.log('PASS: ordinary publication starts no process');
+  }
   {
     const runFilePath = join(ok.sDir, 'run.json');
     const origRunBytes = readFileSync(runFilePath);

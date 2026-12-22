@@ -312,6 +312,16 @@ Build and publish the plan in this order:
    `max_in_flight >= max_parallel_agents`. Open tabs follow the in-flight
    set, including idle handed-off lanes, rather than the working set; a parked
    or blocked lane's pane may close under § Orchestrator autonomy contract.
+
+   **Overlap preview.** Before asking the operator for a lane count, run
+   `assets/overlap-preview.mjs --repo <owner/repo> --issues <list>` and show
+   its output. List the issues step 2 left `valid` or `partial`, not the
+   original selection, and add every open issue labelled `claim:*`, `agent:*`,
+   `stage:integration`, `parked` or `merge-ready`: unlisted work is not seen.
+   This slate's lane count is what can start plus its own claimed lanes; leave
+   out another slate's lanes, listed only so that their files are held. The
+   preview is an estimate from the authors' `## Surface` sections: step 2's
+   re-verified file lists and the dispatch-time overlap checks still govern.
 5. **Project.** In a complete revision `plan`, record the resolved policy
    snapshot; re-verified issues and candidate files; pairwise overlaps and
    resolutions; and each dispatched issue's lane, branch, run id, and fence

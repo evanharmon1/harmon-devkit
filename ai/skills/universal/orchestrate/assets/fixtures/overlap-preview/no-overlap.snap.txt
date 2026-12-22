@@ -1,0 +1,18 @@
+**Overlap preview**: an estimate from each issue's `## Surface` section. The checks at dispatch still decide.
+
+| | #1 | #2 | #3 |
+| --- | :-: | :-: | :-: |
+| #1 `Lock recovery` | · | 🟩 | 🟩 |
+| #2 `Tier cache` | 🟩 | · | 🟩 |
+| #3 `Doc map` | 🟩 | 🟩 | · |
+
+🟩 no shared file · 🟨 shared file, each issue names a different section · 🟥 shared test, same section, or region not stated · number: shared files or directories · ?: files unknown
+
+Only the listed issues are compared, so work in progress that is not in the list is not seen. Only the paths an issue names are compared; phrases such as "and its tests" are not. Blockers come from GitHub's blocked-by links, "Blocked by:" lines and the blocked label, and ownership comes from labels; Foreman's Depends-on lines and open pull requests are not checked. Issues are taken in the listed order, and another order can give another count.
+
+```diff
++ #1 ━━━━━━▶ can start
++ #2 ━━━━━━▶ can start
++ #3 ━━━━━━▶ can start
+! useful parallel lanes now: 3 (0 in progress, 3 can start)
+```
