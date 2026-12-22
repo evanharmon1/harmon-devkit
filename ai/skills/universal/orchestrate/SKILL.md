@@ -317,9 +317,11 @@ Build and publish the plan in this order:
    `assets/overlap-preview.mjs --repo <owner/repo> --issues <list>` and show
    its output. List the issues step 2 left `valid` or `partial`, not the
    original selection, and add every issue already in progress: work that is
-   not listed is not seen. The preview is read-only and needs no plan. It is an
-   estimate from the authors' `## Surface` sections: step 2's re-verified file
-   lists and the dispatch-time overlap checks still govern.
+   not listed is not seen. Another slate's work listed only so that its files
+   are held is not one of this slate's lanes: read the part that can start, not
+   the total. The preview is read-only and needs no plan. It is an estimate from
+   the authors' `## Surface` sections: step 2's re-verified file lists and the
+   dispatch-time overlap checks still govern.
 5. **Project.** In a complete revision `plan`, record the resolved policy
    snapshot; re-verified issues and candidate files; pairwise overlaps and
    resolutions; and each dispatched issue's lane, branch, run id, and fence

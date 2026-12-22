@@ -36,7 +36,6 @@ function listed(items) {
 
 const wildcard = (pattern) => /[*?]/.test(pattern)
 const hasExtension = (path) => /[^/]\.[A-Za-z]\w*$/.test(path)
-const BLOCKED = 'waits: labelled blocked'
 const WORKING = /^(claim|agent):./i
 const HOLDING = /^((claim|agent):.+|stage:integration|parked|merge-ready)$/i
 const testFile = (path) => /(^|\/)(tests?|__tests__)\/|(^|\/)test[-_][^/]*$|[-_.](test|spec)\.[^/]+$|\.bats$/.test(path)
@@ -191,7 +190,7 @@ async function readIssues(options) {
       return blocker.state === 'open' ? [`waits on ${name(match[1], match[2])} (open blocker)`] : []
     })
     return [...new Set(open), ...(written.some((references) => !references.length) ? ['a Blocked by: line could not be read'] : []),
-      ...(issue.labels.some((label) => label.toLowerCase() === 'blocked') ? [BLOCKED] : [])]
+      ...(issue.labels.some((label) => label.toLowerCase() === 'blocked') ? ['waits: labelled blocked'] : [])]
   }
   const trees = new Map()
   const issues = slate.candidates.map((issue) => {
@@ -226,7 +225,7 @@ function render({ issues, skipped }) {
   // An issue whose labels say it is under way holds its files wherever it is listed; then the
   // listed order decides. Only a green cell against every holder lets an issue start.
   const holding = issues.filter((issue) => issue.holds.length)
-  const working = holding.filter((issue) => issue.holds.some((label) => WORKING.test(label)) && !issue.waits.includes(BLOCKED))
+  const working = holding.filter((issue) => issue.holds.some((label) => WORKING.test(label)) && !issue.waits.length)
   const started = []
   for (const issue of issues) {
     if (issue.holds.length || !read(issue) || issue.waits.length || holding.some((other) => cell(issue, other) !== '🟩')) continue
@@ -260,13 +259,14 @@ function render({ issues, skipped }) {
   const width = Math.max(0, ...issues.map((issue) => issue.name.length))
   for (const issue of issues) {
     const label = issue.name.padEnd(width)
+    const own = [...(read(issue) ? [] : [doubt(issue)]), ...issue.waits]
     if (issue.holds.length) {
-      const state = working.includes(issue) ? 'in progress' : `${issue.waits.includes(BLOCKED) ? 'blocked, ' : ''}holds its files`
-      lines.push(`  ${label} ━━━━━━▶ ${state} (${listed(issue.holds.map((entry) => shorten(entry, MAX_TITLE)))})${read(issue) ? '' : `; ${doubt(issue)}`}`)
+      const state = `${working.includes(issue) ? 'in progress' : 'holds its files'} (${listed(issue.holds.map((entry) => shorten(entry, MAX_TITLE)))})`
+      lines.push(`  ${label} ━━━━━━▶ ${[state, ...own].join('; ')}`)
       continue
     }
     if (started.includes(issue)) { lines.push(`+ ${label} ━━━━━━▶ can start`); continue }
-    const reasons = [...(read(issue) ? [] : [doubt(issue)]), ...issue.waits, ...holding.flatMap((other) => conflict(issue, other))]
+    const reasons = [...own, ...holding.flatMap((other) => conflict(issue, other))]
     reasons.forEach((reason, index) => lines.push(`- ${index ? ' '.repeat(width) : label} ━┛ ${reason}`))
   }
   lines.push(`! useful parallel lanes now: ${working.length + started.length} (${working.length} in progress, ${started.length} can start)`, '```')

@@ -178,9 +178,15 @@ try {
     assert.equal(preview('101,2').schedule.at(-1), '! useful parallel lanes now: 2 (1 in progress, 1 can start)')
     assert.equal(preview('102,1').schedule.at(-1), '! useful parallel lanes now: 1 (0 in progress, 1 can start)')
   })
-  check('claimed work that is blocked holds its files and is not counted', () => {
+  check('claimed work with an open blocker or an unreadable blocker line holds its files and is not counted', () => {
+    const waiting = preview('110,111')
+    assert.equal(waiting.line('#110'), '  #110 ━━━━━━▶ holds its files (claim:gpt); waits on #90 (open blocker)')
+    assert.equal(waiting.line('#111'), '  #111 ━━━━━━▶ holds its files (claim:gpt); a Blocked by: line could not be read')
+    assert.equal(waiting.schedule.at(-1), '! useful parallel lanes now: 0 (0 in progress, 0 can start)')
+  })
+  check('claimed work that is labelled blocked holds its files and is not counted', () => {
     const stuck = preview('109,1')
-    assert.equal(stuck.line('#109'), '  #109 ━━━━━━▶ blocked, holds its files (claim:gpt)')
+    assert.equal(stuck.line('#109'), '  #109 ━━━━━━▶ holds its files (claim:gpt); waits: labelled blocked')
     assert.equal(stuck.line('#1'), '- #1   ━┛ waits on #109: src/lock.mjs')
     assert.equal(stuck.schedule.at(-1), '! useful parallel lanes now: 0 (0 in progress, 0 can start)')
   })
@@ -320,6 +326,7 @@ try {
     assert.match(words, /dispatch-time overlap checks still govern/)
     assert.match(words, /issues step 2 left `valid` or `partial`, not the original selection/)
     assert.match(words, /add every issue already in progress: work that is not listed is not seen/)
+    assert.match(words, /is not one of this slate's lanes: read the part that can start, not the total/)
   })
 } finally { rmSync(scratch, { recursive: true, force: true }) }
 // run() itself requires GET requests only and no file left behind, in every run above.

@@ -364,6 +364,27 @@
       "title": "Empty blocker line",
       "body": "## Problem\n\nText.\n\n## Surface\n\n- `src/watch.mjs`\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n\nBlocked by:\n"
     },
+    "110": {
+      "title": "Claimed with an open blocker",
+      "body": "## Problem\n\nText.\n\n## Surface\n\n- `docs/map.md`\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n",
+      "labels": [
+        "claim:gpt"
+      ],
+      "blocked_by": [
+        [
+          "example/repo",
+          90,
+          "open"
+        ]
+      ]
+    },
+    "111": {
+      "title": "Claimed with an unreadable blocker line",
+      "body": "## Problem\n\nText.\n\n## Surface\n\n- `src/watch.mjs`\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n\nBlocked by:\n",
+      "labels": [
+        "claim:gpt"
+      ]
+    },
     "109": {
       "title": "Claimed and blocked",
       "body": "## Problem\n\nText.\n\n## Surface\n\n- `src/lock.mjs`\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n",
