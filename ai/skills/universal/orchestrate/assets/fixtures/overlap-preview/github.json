@@ -2,6 +2,28 @@
   "tree": [
     "LICENSE",
     "README.md",
+    "docker/Dockerfile",
+    "pages/0/page.mjs",
+    "pages/1/page.mjs",
+    "pages/2/page.mjs",
+    "pages/3/page.mjs",
+    "pages/4/page.mjs",
+    "pages/5/page.mjs",
+    "pages/6/page.mjs",
+    "pages/7/page.mjs",
+    "pages/8/page.mjs",
+    "pages/9/page.mjs",
+    "pages/10/page.mjs",
+    "pages/11/page.mjs",
+    "pages/12/page.mjs",
+    "pages/13/page.mjs",
+    "pages/14/page.mjs",
+    "pages/15/page.mjs",
+    "pages/16/page.mjs",
+    "pages/17/page.mjs",
+    "pages/18/page.mjs",
+    "pages/19/page.mjs",
+    "pages/20/page.mjs",
     "docs/Rule One.md",
     "docs/Rule Two.md",
     "docs/guide.md",
@@ -181,8 +203,8 @@
       "body": "## Problem\n\nText.\n\n## Surface\n\n- src/re*\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n"
     },
     "57": {
-      "title": "Emphasised path",
-      "body": "## Problem\n\nText.\n\n## Surface\n\n- **src/record.mjs**, in full\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n"
+      "title": "Bare recursive glob",
+      "body": "## Problem\n\nText.\n\n## Surface\n\n- **/src/**\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n"
     },
     "58": {
       "title": "Line range",
@@ -237,6 +259,38 @@
       "body": "## Problem\n\nText.\n\n## Surface\n\n- `src/lock.mjs`\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n",
       "repo": "other/project"
     },
+    "72": {
+      "title": "Name without extension below the root",
+      "body": "## Problem\n\nText.\n\n## Surface\n\n- `README.md` and `Dockerfile`\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n"
+    },
+    "73": {
+      "title": "Same file in full",
+      "body": "## Problem\n\nText.\n\n## Surface\n\n- `docker/Dockerfile`\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n"
+    },
+    "74": {
+      "title": "Only code and prose words",
+      "body": "## Problem\n\nText.\n\n## Surface\n\n- the `JSON.parse` call and its read/write path\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n"
+    },
+    "75": {
+      "title": "Too many matches",
+      "body": "## Problem\n\nText.\n\n## Surface\n\n- `page.mjs`\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n"
+    },
+    "76": {
+      "title": "Two globs",
+      "body": "## Problem\n\nText.\n\n## Surface\n\n- `src/a*.js` and `src/b*.js`\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n"
+    },
+    "77": {
+      "title": "One glob covering both",
+      "body": "## Problem\n\nText.\n\n## Surface\n\n- `src/?*.js`\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n"
+    },
+    "78": {
+      "title": "New name with a space",
+      "body": "## Problem\n\nText.\n\n## Surface\n\n- `README.md`\n- `docs/New File.md`\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n"
+    },
+    "79": {
+      "title": "Deep file",
+      "body": "## Problem\n\nText.\n\n## Surface\n\n- `src/lib/deep.mjs`\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n"
+    },
     "81": {
       "title": "Closed already",
       "body": "## Problem\n\nText.\n\n## Surface\n\n- `src/lock.mjs`\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n",
@@ -286,6 +340,29 @@
       "labels": [
         "merge-ready"
       ]
+    },
+    "105": {
+      "title": "Blocked on a person",
+      "body": "## Problem\n\nText.\n\n## Surface\n\n- `docs/lock.md`\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n",
+      "labels": [
+        "Blocked"
+      ]
+    },
+    "106": {
+      "title": "Blocker on another host",
+      "body": "## Problem\n\nText.\n\n## Surface\n\n- `docs/map.md`\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n\nBlocked by: https://github.example.org/team/project/issues/42\n"
+    },
+    "107": {
+      "title": "Empty blocker line",
+      "body": "## Problem\n\nText.\n\n## Surface\n\n- `src/watch.mjs`\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n\nBlocked by:\n"
+    },
+    "108": {
+      "title": "Unknown work elsewhere",
+      "body": "No section.",
+      "labels": [
+        "claim:gpt"
+      ],
+      "repo": "other/project"
     }
   }
 }

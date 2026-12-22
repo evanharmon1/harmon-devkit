@@ -9,12 +9,12 @@
 
 🟩 no shared file · 🟨 shared file, each issue names a different section · 🟥 shared test, same section, or region not stated · number: shared files or directories · ?: files unknown
 
-Issues are taken in the listed order; another order can give another count.
+Only the paths an issue names are compared; phrases such as "and its tests" are not. Blockers come from GitHub's blocked-by links, "Blocked by:" lines and the blocked label, and ownership comes from labels; Foreman's Depends-on lines and open pull requests are not checked. Issues are taken in the listed order, and another order can give another count.
 
 ```diff
 + #1  ━━━━━━▶ can start
 - #21 ━┛ files unknown
 - #22 ━┛ files unknown
 - #23 ━┛ files unknown
-! useful parallel lanes now: 1
+! useful parallel lanes now: 1 (0 in progress, 1 can start)
 ```

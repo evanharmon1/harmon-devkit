@@ -11,8 +11,9 @@ import { resolveSlateInput } from './slate-input.mjs'
 
 const MAX_TITLE = 40
 const MAX_PATH = 80
-const MAX_TOKEN = 300
+const MAX_NAME = 300
 const MAX_SURFACE = 5000
+const MAX_MATCHES = 20
 const MAX_LISTED = 3
 const MAX_WILDCARDS = 6
 
@@ -35,7 +36,8 @@ function listed(items) {
 
 const wildcard = (pattern) => /[*?]/.test(pattern)
 const hasExtension = (path) => /[^/]\.[A-Za-z]\w*$/.test(path)
-const IN_PROGRESS = /^(claim:.+|agent:.+|stage:integration|parked|merge-ready)$/i
+const WORKING = /^(claim|agent):./i
+const HOLDING = /^((claim|agent):.+|stage:integration|parked|merge-ready)$/i
 const testFile = (path) => /(^|\/)(tests?|__tests__)\/|(^|\/)test[-_][^/]*$|[-_.](test|spec)\.[^/]+$|\.bats$/.test(path)
 // "a/b/**" is shown as "a/b/"; a longer path keeps its last two parts.
 function shown(pattern) {
@@ -54,40 +56,33 @@ function readTree(raw, repo) {
   return { files, directories }
 }
 
-// The tracked paths a name stands for: itself, else everything it is a path suffix of.
-function tracked(name, tree) {
-  const path = name.replace(/\/+$/, ''), directory = path !== name
+// The tracked paths a name stands for: itself, else (anywhere) everything it is a path suffix of.
+function tracked(path, directory, anywhere, tree) {
+  if (wildcard(path)) {
+    const globs = [path, ...(anywhere ? [`**/${path}`] : [])].map((glob) => (directory ? `${glob}/**` : glob))
+    return globs.filter((glob) => [...tree.files].some((file) => pathMatches(file, glob))).slice(0, 1)
+  }
   if (!directory && tree.files.has(path)) return [path]
   if (tree.directories.has(path)) return [`${path}/**`]
-  if (!name.includes('/') && !hasExtension(path)) return []
-  return [...(directory ? [] : [...tree.files].filter((file) => file.endsWith(`/${path}`))),
-    ...[...tree.directories].filter((entry) => entry.endsWith(`/${path}`)).map((entry) => `${entry}/**`)]
+  const ends = (entries) => (anywhere ? [...entries].filter((entry) => entry.endsWith(`/${path}`)) : [])
+  return [...(directory ? [] : ends(tree.files)), ...ends(tree.directories).map((entry) => `${entry}/**`)]
 }
 
-// One word to the patterns it names, [] for plain prose, or null for something path-like that
-// these rules cannot read. A path that matches nothing is kept: the issue may plan to create it.
-function readWord(written, quoted, tree, planned) {
-  if (written.length > MAX_TOKEN) return null
-  const trim = (word) => word.replace(/^[("'“‘[<]+|[.,;:!)"'”’\]>]+$/g, '')
-  const word = trim(quoted ? written : trim(written).replace(/^(\*\*|__|\*|_)([^/].*[^/])\1$/, '$2'))
-    .replace(/^\.\//, '').replace(/(:\d+(-\d+)?|#L\d+(-L?\d+)?)$/, '')
-  if (word.includes('://')) return /\/(blob|tree)\//.test(word) ? null : []
-  const names = tracked(word, tree)
-  if (names.length) return names
-  const path = word.replace(/\/+$/, '')
-  // Prose, an abbreviation, an identifier or a slash command.
-  if (!path || !/[/\\]|\.[^\s\d.]/.test(word) || /^(e\.g|i\.e|\/[\w-]+)$/.test(word)) return []
-  if (!/^[\w.@+*?-]+(\/[\w.@+*?-]+)*$/.test(path) || /(^|\/)\.\.?(\/|$)/.test(path)) return null
-  const pattern = path === word ? path : `${path}/**`
-  if (wildcard(path)) {
-    if (path.match(/[*?]/g).length > MAX_WILDCARDS) return null
-    const found = [pattern, `**/${pattern}`].find((glob) => [...tree.files].some((file) => pathMatches(file, glob)))
-    if (!found) planned.add(pattern)
-    return [found ?? pattern]
-  }
-  if (quoted ? !word.includes('/') && !hasExtension(path) : !word.includes('/') || !hasExtension(path)) return null
-  planned.add(pattern)
-  return [pattern]
+// One code span or bare word to the patterns it names, [] for plain text, or null for something
+// path-like that is not read. A path matching nothing may be a file the issue plans to create.
+function readName(written, quoted, tree, planned) {
+  const name = written.slice(0, MAX_NAME).replace(/^[\s("'“‘[<]+|[\s.,;:!)"'”’\]>]+$/g, '').replace(/^\.\//, '').replace(/(:\d+(-\d+)?|#L\d+(-L?\d+)?)$/, '')
+  const path = name.replace(/\/+$/, '')
+  if (written.length > MAX_NAME || name.split(/[*?]/).length > MAX_WILDCARDS + 1) return null
+  if (name.includes('://')) return /\/(blob|tree)\//.test(name) ? null : []
+  if (!/[\p{L}\p{N}]/u.test(name)) return []
+  const names = tracked(path, path !== name, quoted || name.includes('/'), tree)
+  if (names.length) return names.length > MAX_MATCHES ? null : names
+  if (!/[/\\]|^\S*\.[^\s\d.]\S*$/.test(name) || /^(e\.g|i\.e|\/[\w-]+)$/.test(name)) return []
+  if (!/^[\w.@+*?-]+(\/[\w.@+*?-]+)+$/.test(path) || /(^|\/)\.\.?(\/|$)/.test(path)) return null
+  if (!hasExtension(path) && !tree.directories.has(path.split('/')[0])) return null
+  planned.add(path === name ? path : `${path}/**`)
+  return [path === name ? path : `${path}/**`]
 }
 
 // Body lines with a flag for those inside a fence, which only a matching marker closes.
@@ -136,14 +131,10 @@ function readSurface(body, tree) {
       const section = straight ?? curly
       if (section && last) { for (const mention of last) mention.section = section.trim().toLowerCase(); last = null; continue }
       if (span === undefined && /[§"“”]/.test(token)) stated = false
-      const whole = span?.includes(' ') ? tracked(span.trim(), tree) : []
-      last = null
-      for (const word of whole.length ? [] : (span ?? token).trim().split(' ')) {
-        const names = readWord(word, span !== undefined, tree, planned)
-        if (names) whole.push(...names)
-        else complete = false
-      }
-      if (whole.length) mentions.push(...(last = whole.map((pattern) => ({ pattern, section: null }))))
+      const names = readName(span ?? token, span !== undefined, tree, planned)
+      if (!names) complete = false
+      last = names?.length ? names.map((pattern) => ({ pattern, section: null })) : null
+      mentions.push(...(last ?? []))
     }
     if (!complete || !mentions.length) unread += 1
     for (const { pattern, section } of mentions) {
@@ -183,27 +174,30 @@ async function readIssues(options) {
   const slate = await resolveSlateInput(options, { gh })
   if (!slate.ok) throw new Error(slate.errors.join('; '))
   const name = (repo, number) => (repo.toLowerCase() === options.repo.toLowerCase() ? `#${number}` : `${repo}#${number}`)
-  // GitHub's blocked-by links, then the issues named on a fixed "Blocked by:" line of the body.
-  const openBlockers = (issue, body) => {
+  // Reasons to wait: GitHub's blocked-by links, the issues named on a fixed "Blocked by:" line of
+  // the body, such a line that names none, and the blocked label.
+  const waits = (issue, body) => {
     const pages = get(`repos/${issue.repository}/issues/${issue.number}/dependencies/blocked_by?per_page=100`, '--paginate', '--slurp')
     if (!Array.isArray(pages) || pages.some((page) => !Array.isArray(page))) throw new Error(`incomplete blocked-by list for ${issue.url}`)
     const written = bodyLines(body).filter(({ text, fenced }) => !fenced && text.startsWith('Blocked by:'))
-      .flatMap(({ text }) => [...text.matchAll(new RegExp(`${ISSUE_URL.source}|([\\w.-]{1,100}/[\\w.-]{1,100})?#(\\d+)`, 'g'))])
-      .map(([, urlRepo, urlNumber, repo, number]) => `repos/${urlRepo ?? repo ?? issue.repository}/issues/${urlNumber ?? number}`)
-    const blockers = [...pages.flat(), ...[...new Set(written)].map((endpoint) => get(endpoint))]
-    return [...new Set(blockers.flatMap((blocker) => {
+      .map(({ text }) => [...text.matchAll(new RegExp(`${ISSUE_URL.source}|([\\w.-]{1,100}/[\\w.-]{1,100})?#(\\d+)`, 'g'))]
+        .map(([, urlRepo, urlNumber, repo, number]) => `repos/${urlRepo ?? repo ?? issue.repository}/issues/${urlNumber ?? number}`))
+    const blockers = [...pages.flat(), ...[...new Set(written.flat())].map((endpoint) => get(endpoint))]
+    const open = blockers.flatMap((blocker) => {
       const match = ISSUE_URL.exec(blocker?.html_url)
       if (!match || !['open', 'closed'].includes(blocker.state)) throw new Error(`incomplete blocker data for ${issue.url}`)
-      return blocker.state === 'open' ? [name(match[1], match[2])] : []
-    }))]
+      return blocker.state === 'open' ? [`waits on ${name(match[1], match[2])} (open blocker)`] : []
+    })
+    return [...new Set(open), ...(written.some((references) => !references.length) ? ['a Blocked by: line could not be read'] : []),
+      ...(issue.labels.some((label) => label.toLowerCase() === 'blocked') ? ['waits: labelled blocked'] : [])]
   }
   const trees = new Map()
   const issues = slate.candidates.map((issue) => {
     const body = bodies.get(issue.url.toLowerCase())
     if (typeof body !== 'string') throw new Error(`no issue body returned for ${issue.url}`)
     if (!trees.has(issue.repo)) trees.set(issue.repo, readTree(get(`repos/${issue.repository}/git/trees/HEAD?recursive=1`), issue.repository))
-    return { name: name(issue.repository, issue.number), repo: issue.repo, title: issue.title, blockers: openBlockers(issue, body),
-      progress: issue.labels.filter((label) => IN_PROGRESS.test(label)), ...readSurface(body, trees.get(issue.repo)) }
+    return { name: name(issue.repository, issue.number), repo: issue.repo, title: issue.title, waits: waits(issue, body),
+      holds: issue.labels.filter((label) => HOLDING.test(label)), ...readSurface(body, trees.get(issue.repo)) }
   })
   return { issues, skipped: slate.done.length + slate.excluded.length }
 }
@@ -214,22 +208,33 @@ function render({ issues, skipped }) {
     return unread ? `files partly unknown: ${unread} Surface ${unread === 1 ? 'entry' : 'entries'} not read` : ''
   }
   const read = (issue) => !doubt(issue)
-  const overlaps = new Map(issues.map((left) => [left, new Map(issues.filter((right) => right !== left)
-    .map((right) => [right, compare(left, right)]))]))
-  const shares = (left, right) => overlaps.get(left).get(right).files.length > 0
+  // Each pair is compared once, so both directions agree.
+  const overlaps = new Map(issues.map((issue) => [issue, new Map()]))
+  issues.forEach((left, index) => issues.slice(index + 1).forEach((right) => {
+    const overlap = compare(left, right)
+    overlaps.get(left).set(right, overlap)
+    overlaps.get(right).set(left, overlap)
+  }))
   const cell = (left, right) => {
     if (left === right) return '·'
     const { files, separate } = overlaps.get(left).get(right), complete = read(left) && read(right)
     if (files.length) return `${separate && complete ? '🟨' : '🟥'} ${files.length}`
-    return complete ? '🟩' : '?'
+    return complete || left.repo !== right.repo ? '🟩' : '?'
   }
-  // Work in progress holds its files wherever it is listed; then the listed order decides.
-  const holding = issues.filter((issue) => issue.progress.length)
+  // An issue whose labels say it is under way holds its files wherever it is listed; then the
+  // listed order decides. Only a green cell against every holder lets an issue start.
+  const holding = issues.filter((issue) => issue.holds.length)
+  const working = holding.filter((issue) => issue.holds.some((label) => WORKING.test(label)))
   const started = []
   for (const issue of issues) {
-    if (issue.progress.length || !read(issue) || issue.blockers.length || holding.some((other) => shares(issue, other))) continue
+    if (issue.holds.length || !read(issue) || issue.waits.length || holding.some((other) => cell(issue, other) !== '🟩')) continue
     started.push(issue)
     holding.push(issue)
+  }
+  const conflict = (issue, other) => {
+    const { files } = overlaps.get(issue).get(other)
+    if (files.length) return [`waits on ${other.name}: ${listed(files.map(shown))}`]
+    return read(other) || cell(issue, other) === '🟩' ? [] : [`waits on ${other.name}: its files are not fully known`]
   }
   const lines = ['**Overlap preview**: an estimate from each issue\'s `## Surface` section. The checks at dispatch still decide.', '']
   if (issues.length) {
@@ -245,24 +250,23 @@ function render({ issues, skipped }) {
   }
   if (planned.length) lines.push('')
   if (skipped) lines.push(`Not shown: ${skipped} closed, \`human\` or \`umbrella\`.`, '')
-  lines.push('Issues are taken in the listed order; another order can give another count.', '', '```diff')
+  lines.push('Only the paths an issue names are compared; phrases such as "and its tests" are not. '
+    + 'Blockers come from GitHub\'s blocked-by links, "Blocked by:" lines and the blocked label, and ownership comes from labels; '
+    + 'Foreman\'s Depends-on lines and open pull requests are not checked. '
+    + 'Issues are taken in the listed order, and another order can give another count.', '', '```diff')
   const width = Math.max(0, ...issues.map((issue) => issue.name.length))
   for (const issue of issues) {
     const label = issue.name.padEnd(width)
-    if (issue.progress.length) {
-      lines.push(`  ${label} ━━━━━━▶ in progress (${listed(issue.progress.map((entry) => shorten(entry, MAX_TITLE)))})${read(issue) ? '' : `; ${doubt(issue)}`}`)
+    if (issue.holds.length) {
+      const state = working.includes(issue) ? 'in progress' : 'holds its files'
+      lines.push(`  ${label} ━━━━━━▶ ${state} (${listed(issue.holds.map((entry) => shorten(entry, MAX_TITLE)))})${read(issue) ? '' : `; ${doubt(issue)}`}`)
       continue
     }
     if (started.includes(issue)) { lines.push(`+ ${label} ━━━━━━▶ can start`); continue }
-    const reasons = [
-      ...(read(issue) ? [] : [doubt(issue)]),
-      ...issue.blockers.map((blocker) => `waits on ${blocker} (open blocker)`),
-      ...holding.filter((other) => shares(issue, other))
-        .map((other) => `waits on ${other.name}: ${listed(overlaps.get(issue).get(other).files.map(shown))}`),
-    ]
+    const reasons = [...(read(issue) ? [] : [doubt(issue)]), ...issue.waits, ...holding.flatMap((other) => conflict(issue, other))]
     reasons.forEach((reason, index) => lines.push(`- ${index ? ' '.repeat(width) : label} ━┛ ${reason}`))
   }
-  lines.push(`! useful parallel lanes now: ${started.length}`, '```')
+  lines.push(`! useful parallel lanes now: ${working.length + started.length} (${working.length} in progress, ${started.length} can start)`, '```')
   return lines.join('\n')
 }
 

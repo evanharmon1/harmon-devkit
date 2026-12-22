@@ -74,17 +74,19 @@ function preview(selection, selector = '--issues') {
   assert.ok(block, 'the output ends with one diff block')
   assert.equal(text.match(/```/g).length, 2, 'only the schedule opens or closes a fence')
   const schedule = block[1].split('\n')
-  const count = /^! useful parallel lanes now: (\d+)$/.exec(schedule.at(-1))
-  assert.ok(count, 'the schedule ends with the lane count')
-  for (const line of schedule.slice(0, -1)) assert.match(line, /^(\+ .* can start|- .*(waits on|files (partly )?unknown).*| {2}\S.* in progress \(.*)$/)
-  assert.equal(schedule.filter((line) => line.startsWith('+')).length, Number(count[1]), 'the count is the startable lines')
+  const count = /^! useful parallel lanes now: (\d+) \((\d+) in progress, (\d+) can start\)$/.exec(schedule.at(-1))
+  assert.ok(count, 'the schedule ends with the lane count and its parts')
+  for (const line of schedule.slice(0, -1)) assert.match(line, /^(\+ .* can start|- .* ━┛ \S.*| {2}\S.* (in progress|holds its files) \(.*)$/)
+  assert.equal(schedule.filter((line) => line.startsWith('+')).length, Number(count[3]), 'the startable lines')
+  assert.equal(schedule.filter((line) => line.includes('▶ in progress')).length, Number(count[2]), 'the lines in progress')
+  assert.equal(Number(count[1]), Number(count[2]) + Number(count[3]))
   const table = text.split('\n').filter((line) => line.startsWith('|'))
   const cells = table.map((line) => line.split('|').slice(1, -1).map((value) => value.trim()))
   for (const row of cells) assert.equal(row.length, cells[0].length, 'every table row has the same number of cells')
   for (const row of cells.slice(2)) for (const value of row.slice(1)) assert.match(value, /^(·|\?|🟩|🟨 \d+|🟥 \d+)$/u)
   assert.deepEqual([...new Set(text.match(/[🟥🟧🟨🟩🟦🟪🟫⬛⬜]/gu) ?? [])].sort(), ['🟥', '🟨', '🟩'].sort(), 'only the three overlap squares')
   assert.match(text, /^🟩 no shared file · 🟨 .* · 🟥 .*region not stated · .*\?: files unknown$/mu)
-  return { text, schedule, table, count: Number(count[1]),
+  return { text, schedule, table, count: Number(count[3]),
     cell: (left, right) => cells.slice(2).find((row) => row[0].startsWith(`${left} `))[cells[0].indexOf(right)],
     line: (name) => schedule.find((line) => line.slice(2).startsWith(`${name} `)) }
 }
@@ -110,7 +112,7 @@ try {
     // #12 waits on both of its neighbours, including the one listed after it.
     assert.deepEqual(chain.schedule, ['+ #11 ━━━━━━▶ can start',
       '- #12 ━┛ waits on #11: src/record.mjs, tests/record-check.sh', '-     ━┛ waits on #13: src/watch.mjs',
-      '+ #13 ━━━━━━▶ can start', '! useful parallel lanes now: 2'])
+      '+ #13 ━━━━━━▶ can start', '! useful parallel lanes now: 2 (0 in progress, 2 can start)'])
     assert.equal(preview('12,11,13').count, 1, 'the listed order decides, not the largest independent set')
     assert.match(chain.text, /taken in the listed order/)
   })
@@ -153,17 +155,35 @@ try {
     const written = preview('32,33')
     assert.equal(written.line('#32'), '- #32 ━┛ waits on #90 (open blocker)')
     assert.match(written.text, /^- {5}━┛ waits on other\/project#7 \(open blocker\)$/m)
-    assert.doesNotMatch(written.text, /#91|Blocked by:/)
+    assert.doesNotMatch(written.text, /#91|could not be read/)
     assert.equal(written.line('#33'), '+ #33 ━━━━━━▶ can start')
     assert.equal(written.count, 1)
   })
+  check('a blocker line that names no readable reference makes the issue wait', () => {
+    const unreadable = preview('106,107')
+    assert.equal(unreadable.line('#106'), '- #106 ━┛ a Blocked by: line could not be read')
+    assert.equal(unreadable.line('#107'), '- #107 ━┛ a Blocked by: line could not be read')
+  })
+  check('an issue labelled blocked waits', () => assert.equal(preview('105').line('#105'), '- #105 ━┛ waits: labelled blocked'))
 
-  check('issues in progress hold their files wherever they are listed and are not counted', () => {
+  check('an issue waits on a holder whose files are not fully known, but not on one in another repository', () => {
+    const doubtful = preview('104,1')
+    assert.equal(doubtful.cell('#104', '#1'), '?')
+    assert.equal(doubtful.line('#1'), '- #1   ━┛ waits on #104: its files are not fully known')
+    const elsewhere = preview('https://github.com/other/project/issues/108,1')
+    assert.equal(elsewhere.cell('#1', 'other/project#108'), '🟩')
+    assert.equal(elsewhere.count, 1)
+  })
+  check('the last line gives the total and its parts; only claimed work counts as in progress', () => {
+    assert.equal(preview('101,2').schedule.at(-1), '! useful parallel lanes now: 2 (1 in progress, 1 can start)')
+    assert.equal(preview('102,1').schedule.at(-1), '! useful parallel lanes now: 1 (0 in progress, 1 can start)')
+  })
+  check('issues under way hold their files wherever they are listed', () => {
     const progress = preview('1,2,3,101,102,103,104')
     assert.equal(progress.line('#101'), "  #101 ━━━━━━▶ in progress (claim:cla'ude¦x)")
-    assert.equal(progress.line('#102'), '  #102 ━━━━━━▶ in progress (stage:integration)')
-    assert.equal(progress.line('#103'), '  #103 ━━━━━━▶ in progress (parked); files partly unknown: 1 Surface entry not read')
-    assert.equal(progress.line('#104'), '  #104 ━━━━━━▶ in progress (merge-ready); files unknown')
+    assert.equal(progress.line('#102'), '  #102 ━━━━━━▶ holds its files (stage:integration)')
+    assert.equal(progress.line('#103'), '  #103 ━━━━━━▶ holds its files (parked); files partly unknown: 1 Surface entry not read')
+    assert.equal(progress.line('#104'), '  #104 ━━━━━━▶ holds its files (merge-ready); files unknown')
     assert.equal(progress.line('#1'), '- #1   ━┛ waits on #101: src/lock.mjs')
     assert.equal(progress.line('#2'), '- #2   ━┛ waits on #102: src/tier.mjs')
     assert.equal(progress.line('#3'), '- #3   ━┛ waits on #103: docs/map.md')
@@ -192,8 +212,8 @@ try {
     assert.match(row, /… \+\d+` \|/)
     assert.equal(row.match(/`/g).length, 2, 'the title is one closed code span')
     assert.doesNotMatch(hostile.text, /[\u202a-\u202e\u2066-\u2069\r\0]/)
-    assert.equal(hostile.line('#51'), entryUnread('#51'))
-    assert.deepEqual(hostile.schedule.slice(1), ['-     ━┛ waits on #1: src/lock.mjs', '+ #1  ━━━━━━▶ can start', '! useful parallel lanes now: 1'])
+    assert.deepEqual(hostile.schedule, ['- #51 ━┛ files partly unknown: 2 Surface entries not read', '-     ━┛ waits on #1: src/lock.mjs',
+      '+ #1  ━━━━━━▶ can start', '! useful parallel lanes now: 1 (0 in progress, 1 can start)'])
   })
 
   check('an oversized Surface section is unknown', () => assert.equal(preview('50').line('#50'), '- #50 ━┛ files unknown'))
@@ -220,7 +240,23 @@ try {
     assert.doesNotMatch(spaces.text, /not matched/)
   })
   check('a tracked name needs no backticks and no extension', () => assert.equal(preview('54,55').cell('#54', '#55'), '🟥 1'))
-  check('a wildcard without backticks is kept, and emphasis marks are not part of a path', () => assert.equal(preview('56,57').cell('#56', '#57'), '🟥 1'))
+  check('a new name with a space is an entry not read', () => {
+    const spaced = preview('78')
+    assert.equal(spaced.line('#78'), entryUnread('#78'))
+    assert.doesNotMatch(spaced.text, /not matched/)
+  })
+  check('a name in backticks is found below the root without an extension', () => assert.equal(preview('72,73').cell('#72', '#73'), '🟥 1'))
+  check('code and prose words do not make an unknown issue known', () => assert.equal(preview('74').line('#74'), '- #74 ━┛ files unknown'))
+  check('a name matching more than twenty tracked paths is not read', () => assert.equal(preview('75').line('#75'), '- #75 ━┛ files unknown'))
+  check('both directions of a pair show the same count', () => {
+    const globs = preview('76,77')
+    assert.equal(globs.cell('#76', '#77'), '🟥 2')
+    assert.equal(globs.cell('#77', '#76'), '🟥 2')
+  })
+  check('a wildcard without backticks is kept as written', () => {
+    assert.equal(preview('56,11').cell('#56', '#11'), '🟥 1')
+    assert.equal(preview('57,79').cell('#57', '#79'), '🟥 1')
+  })
   check('a wildcard in backticks is kept at both ends', () => assert.equal(preview('59,65').cell('#59', '#65'), '🟥 1'))
   check('a line suffix is dropped', () => assert.equal(preview('58,2').cell('#58', '#2'), '🟥 1'))
 
@@ -231,7 +267,12 @@ try {
     assert.match(across.text, /^Not shown: 2 closed, `human` or `umbrella`\.$/m)
     const empty = run(['--repo', 'example/repo', '--issues', '81'])
     assert.equal(empty.status, 0, empty.stderr)
-    assert.match(empty.stdout, /No open issues to compare\.[\s\S]*! useful parallel lanes now: 0\n```\n$/)
+    assert.match(empty.stdout, /No open issues to compare\.[\s\S]*! useful parallel lanes now: 0 \(0 in progress, 0 can start\)\n```\n$/)
+  })
+  check('the output states what is not checked', () => {
+    const { text } = preview('1')
+    assert.match(text, /^Only the paths an issue names are compared; phrases such as "and its tests" are not\./m)
+    assert.match(text, /Foreman's Depends-on lines and open pull requests are not checked\. Issues are taken in the listed order/)
   })
   check('a milestone and an issue with sub-issues are previewed, later pages included', () => {
     assert.equal(preview('4', '--milestone').text, preview('11,12,13').text)
