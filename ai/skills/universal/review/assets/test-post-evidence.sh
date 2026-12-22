@@ -148,6 +148,7 @@ if (a.includes('-F')) {
   console.log(JSON.stringify(d.comments.at(-1))); process.exit(0);
 }
 if (d.fetchFailure) process.exit(1);
+if (d.runDuringFetch) fs.writeFileSync(...d.runDuringFetch);
 if (d.fullPages) { console.log(JSON.stringify(Array.from({length:100},()=>({id:1,user:{id:999},body:'unrelated'})))); process.exit(0); }
 emit(d.comments);
 `);
@@ -723,6 +724,33 @@ replaceWith(reporting,0,'',[...argv,'--verifier-ref',head]); assert.deepEqual(gu
 invoke(0,'',reporting,noBodyArgs); assert.deepEqual(guardCalls(),[[true,null]]);
 stuck(); replaceWith(reporting,0,'',noBodyArgs); assert.deepEqual(guardCalls(),[[true,null]]);
 console.log('PASS: a newly supplied replacement is validated as a new publication; the held bytes replay');
+
+// Review round 1 (harmon-devkit#2531). A cancelled workflow accepts no
+// replacement, also when the cancellation lands after the first check.
+// The directive writer checks the instruction's head against the run's branch.
+command('git',['-C',repo,'branch','test',head]);
+const cancelRun=()=>command('node',[runWriter,'directive','--slate','test-slate','--session','test-session','--owner-token',ownerToken,'--run-id',runID,
+  '--kind','cancel-workflow','--actor','maintainer','--source','fixture','--instruction','cancel this run','--head',head]);
+const commandCwd=process.cwd(); process.chdir(repo);
+stuck(); cancelRun(); before=durable();
+replace(200,2,'the workflow was cancelled by'); assert.deepEqual(durable(),before);
+const cancelledRun=readFileSync(run,'utf8');
+stuck(); before=durable(); d=read(data); d.runDuringFetch=[run,cancelledRun]; put(data,d);
+replace(200,2,'the workflow was cancelled by');
+assert.equal(readFileSync(run,'utf8'),cancelledRun); assert.deepEqual(durable().slice(1,3),before.slice(1,3)); assert.equal(read(data).patches??0,0);
+reset(); cancelRun(); invoke(); assert.equal(read(run).evidence_comments.length,1);
+process.chdir(commandCwd);
+command('git',['-C',repo,'branch','-q','-D','test']);
+console.log('PASS: a cancelled run refuses a replacement before any write and under the run mutex; its ordinary publication is unchanged');
+// No slate owns the run: nobody can replace, so no command is printed. A
+// known slate whose lock is free keeps the command.
+const ownerFile=join(dirname(run),'owner-slate'), slateLock=join(repo,'.git/dev-flow-v2/locks/test-slate.json');
+stuck(); rmSync(ownerFile);
+const ownerless=invoke(2,`No slate owns run ${runID}, so no owner can replace the comment; the orchestrator has to decide`,poster,noBodyArgs);
+assert.ok(ownerless.stderr.includes('The stored body of comment 200 differs')); assert.ok(!/SLATE|SESSION|--slate/.test(ownerless.stderr));
+writeFileSync(ownerFile,'test-slate\n'); const savedLock=readFileSync(slateLock,'utf8'); rmSync(slateLock);
+invoke(2,'--slate test-slate --session SESSION',poster,noBodyArgs); writeFileSync(slateLock,savedLock);
+console.log('PASS: a run no slate owns gets no replacement command; a slate without a lock holder keeps it');
 
 // A control character JSON can spell only in the unsafe form, in a finding
 // that is already receipted: nothing is left behind and the round is not stuck.

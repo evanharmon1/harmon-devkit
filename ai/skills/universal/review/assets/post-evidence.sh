@@ -55,6 +55,7 @@ try {
       : ['pipe', 'pipe', 'pipe'] }).trim();
   const monitor = join(assetDir, '../../orchestrate/assets/dev-flow-monitor.sh');
   const { withMutex, validateFile, writeValidated, resolveEvidenceDestination, stateRoot, assertRunOwner, checkSlateLock, resolveAt } = await import(pathToFileURL(join(assetDir, '../../dev-flow-support/assets/run-record.mjs')).href);
+  const { directiveState, directiveLabel } = await import(pathToFileURL(join(assetDir, '../../dev-flow-support/assets/lib/directives.mjs')).href);
   const { validatePublicationProvenance } = await import(pathToFileURL(join(assetDir, 'prove-retained-origin.mjs')).href);
   // GitHub can store a comment with a backslash-u escape rewritten, which
   // breaks the byte-exact readback (harmon-devkit#2531). One rule keeps every
@@ -257,12 +258,18 @@ try {
   };
   const ownAction = () => read(state).actions.find((a) => a.event === event);
   const registered = (record) => record.evidence_comments.some((c) => c.id === replacing || canon(c.marker) === canon(marker));
+  // After a cancelled workflow only a note and the abandoning close remain.
+  const refuseCancelled = (record) => {
+    const { cancelled } = directiveState(record);
+    if (cancelled) fail(`the workflow was cancelled by ${directiveLabel(cancelled)}; its evidence cannot be replaced`);
+  };
   // A replacement is refused before any write unless the run is open, this
   // session owns its slate, and nobody has adopted or registered the comment.
   // Repeating a finished one finds its own digest adopted and changes nothing.
   let replacementPending = false;
   if (replacing !== undefined) {
     if (run.outcome !== null) fail(`run already ended with outcome ${run.outcome}; its evidence cannot be replaced`);
+    refuseCancelled(run);
     const { root } = stateRoot(o['repo-root']);
     if (assertRunOwner(root, o.slate, marker.run_id) !== o.slate) fail(`run ${marker.run_id} is not owned by slate ${o.slate}`);
     checkSlateLock({ root, slate: o.slate, session: o.session });
@@ -317,7 +324,8 @@ try {
       writeFileSync(markerCopy, `${JSON.stringify(marker)}\n`, { mode: 0o600 });
       const { root } = stateRoot(o['repo-root']);
       const known = (file, pick) => { try { return pick(readFileSync(file, 'utf8')); } catch { return undefined; } };
-      const slate = known(join(root, 'runs', marker.run_id, 'owner-slate'), (text) => text.trim()) ?? 'SLATE';
+      const slate = known(join(root, 'runs', marker.run_id, 'owner-slate'), (text) => text.trim());
+      if (!slate) return `The stored body of comment ${id} differs from the reserved body. No slate owns run ${marker.run_id}, so no owner can replace the comment; the orchestrator has to decide.`;
       const session = known(join(root, 'locks', `${slate}.json`), (text) => JSON.parse(text).session) ?? 'SESSION';
       const values = { ...o, 'repo-root': resolve(o['repo-root']), run: runPath, 'marker-file': markerCopy, 'scratch-dir': tmpdir(),
         'replace-comment': String(id), slate, session, ...(o['tool-repo'] && { 'tool-repo': resolve(o['tool-repo']) }) };
@@ -342,6 +350,7 @@ try {
           validateFile('run', runPath, 'existing run record');
           const record = read(runPath);
           if (record.outcome !== null || registered(record)) fail('run ended or registered this evidence before its replacement');
+          refuseCancelled(record);
           if (record.interventions.some((entry) => entry.note === note)) return;
           record.interventions.push({ kind: 'other', at: resolveAt(undefined), note });
           writeValidated('run', runPath, record);
