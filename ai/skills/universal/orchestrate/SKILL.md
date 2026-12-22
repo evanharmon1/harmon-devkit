@@ -210,6 +210,7 @@ the policy and asks nothing itself. Run it from the conductor checkout and pass
    before the lane count. The last slate's settings are reused, never what belongs
    to one slate, so with that answer ask `slate`, `excluded-issues`,
    `extra-ordering`, `session-end`, `rigor-exceptions` and `operator-presence`.
+   The last of these comes with the second `questions` call.
 3. **How to ask.** Use the harness's question tool where it has one, a few
    questions per screen (Claude Code: `AskUserQuestion`, at most 4 questions of 2
    to 4 options), and a numbered list in chat otherwise. Show each question's
@@ -227,8 +228,9 @@ the policy and asks nothing itself. Run it from the conductor checkout and pass
    (harmon-devkit#1023), so an answer changed mid-slate is followed and disclosed
    but not recorded in the plan.
 
-**Unattended.** With no operator present ask nothing: use `--unattended` instead
-of `--answers` for the card and the pins, and every value comes from the policy.
+**Unattended.** With no operator present ask nothing. Record what the command
+says as answers with mode `unattended`; when it says nothing, use `--unattended`
+instead of `--answers`. Every other value comes from the policy.
 **Resumed.** For a slate that has a plan, print `intake.mjs resume --slate <id>`
 and ask nothing, also when it reports that the slate was never asked.
 

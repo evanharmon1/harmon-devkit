@@ -7,9 +7,10 @@
 //   intake.mjs pins (--answers FILE | --unattended) [--slate ID] [--at YYYY-MM-DD]
 //       JSON array for the genesis input's plan.policy.operator_pins
 //   intake.mjs resume --slate ID   the card of a slate that already has a plan, from its pins
-// Every command takes --repo-root DIR (default: the current directory).
-// FILE holds {"mode": "defaults"|"last-slate"|"customize", "answers": {question id: value}}.
+// Every command takes --repo-root DIR, any directory of the repository (default: the current one).
+// FILE holds {"mode": "defaults"|"last-slate"|"customize"|"unattended", "answers": {question id: value}}.
 // Exit 0 printed, 1 refused, 2 usage.
+import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -19,7 +20,7 @@ import { Refusal, UsageError, canonicalJson, originRepository, parseFlags, readJ
 
 const { gate, questions } = JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'intake-questions.json'), 'utf8'))
 const FIRST_GROUPS = ['scope', 'rigor']
-const MODES = { defaults: 'defaults accepted', 'last-slate': 'same as the last slate', customize: 'customized', unattended: 'unattended, every value from policy' }
+const MODES = { defaults: 'defaults accepted', 'last-slate': 'same as the last slate', customize: 'customized', unattended: 'unattended, nobody was asked' }
 // Letters, digits, spaces and plain punctuation: no line break, control or format character,
 // quote, brace, backtick, mention or HTML can enter a pin or the pull request body through an answer.
 // Nor can a reference GitHub links: "fix #12 before #13" would close issue 12 at the merge.
@@ -73,10 +74,8 @@ function envelopesOf(document) {
 // envelope has, because an envelope also sets the agent runs.
 function noteLimits(document, breadth, lanes, flight) {
   const limits = [lanes, flight].filter(({ changed }) => changed)
-  if (lanes.value <= breadth.max_parallel_agents && flight.value <= breadth.max_in_flight) {
-    for (const entry of limits) entry.note = KEPT
-    return
-  }
+  for (const entry of limits) entry.note = KEPT
+  if (lanes.value <= breadth.max_parallel_agents && flight.value <= breadth.max_in_flight) return
   const envelopes = envelopesOf(document)
   const exact = envelopes.find((entry) => entry.lanes === lanes.value && entry.flight === flight.value)
   if (!exact) {
@@ -85,9 +84,7 @@ function noteLimits(document, breadth, lanes, flight) {
     throw new Refusal(`${lanes.value} lanes with ${flight.value} in flight is above the policy's limit of ${breadth.max_parallel_agents} lanes and ${breadth.max_in_flight} in flight, and no envelope has it; ` +
       `envelopes that allow it: ${larger.join(', ') || 'none'}`)
   }
-  for (const entry of limits) {
-    entry.note = `needs the policy's ${exact.name} envelope, which also sets the agent runs to ${exact.runs} (now ${breadth.max_agent_runs})`
-  }
+  for (const entry of limits) entry.note = `needs the policy's ${exact.name} envelope, which also sets the agent runs to ${exact.runs} (now ${breadth.max_agent_runs})`
 }
 
 function lookup(policy, path) {
@@ -225,10 +222,9 @@ function readSession(repoRoot, args) {
   const at = args.at ?? new Date().toISOString().slice(0, 10)
   if (!/^\d{4}-\d{2}-\d{2}$/.test(at)) throw new UsageError('--at must be YYYY-MM-DD')
   if ((args.answers === undefined) !== Boolean(args.unattended)) throw new UsageError('give exactly one of --answers and --unattended')
-  // Anything but an object has no mode, so it is refused below.
   const { mode, answers = {}, ...extra } = args.unattended ? { mode: 'unattended' } : readJson(resolve(args.answers), '--answers') ?? {}
-  if ((!args.unattended && !gate.options.some(({ value }) => value === mode)) || Object.keys(extra).length ||
-      !answers || typeof answers !== 'object' || Array.isArray(answers)) throw new Refusal('--answers must hold a mode from the gate question and an answers object')
+  if (!Object.hasOwn(MODES, mode) || Object.keys(extra).length ||
+      !answers || typeof answers !== 'object' || Array.isArray(answers)) throw new Refusal(`--answers must hold a mode (${Object.keys(MODES).join(', ')}) and an answers object`)
   if (mode === 'defaults' && Object.keys(answers).length) throw new Refusal('mode defaults takes no answers; use customize to change some and keep the other defaults')
   const unknown = Object.keys(answers).filter((id) => !questions.some((question) => question.id === id))
   if (unknown.length) throw new Refusal(`unknown question: ${unknown.map((id) => JSON.stringify(id)).join(', ')}`)
@@ -281,10 +277,15 @@ function resume(repoRoot, slate) {
   return card({ marker, rows }, ['', `Every other setting was at its default on ${marker.at}; a policy change since then is not shown. Do not ask again.`])
 }
 
+function topLevel(directory) {
+  try { return execFileSync('git', ['-C', directory, 'rev-parse', '--show-toplevel'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim() }
+  catch { throw new Refusal(`${directory} is not inside the working tree of a repository`) }
+}
+
 function main([command, ...rest]) {
   const args = parseFlags(rest, new Set(['answers', 'at', 'repo-root', 'rigor', 'slate']), new Set(['unattended']))
   if (args.rigor !== undefined && command !== 'questions') throw new UsageError('--rigor is for questions; elsewhere the answers set the rigor')
-  const repoRoot = resolve(args['repo-root'] ?? '.')
+  const repoRoot = topLevel(resolve(args['repo-root'] ?? '.'))
   if (command === 'questions') return JSON.stringify(printQuestions(repoRoot, args), null, 2)
   if (command === 'card') return card(readSession(repoRoot, args))
   if (command === 'pins') {

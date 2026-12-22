@@ -161,17 +161,26 @@ try {
   })
 
   check('a schema v3 policy is refused as indeterminate, a broken one as invalid', () => {
-    const broken = join(repo, 'broken')
-    mkdirSync(broken)
     for (const [text, reason] of [[V3_POLICY, /^refused: schema v3 policy accepted, but the stage cannot operate under it yet/], ['schema_version = 3\n', /^refused: /]]) {
-      writeFileSync(join(broken, '.devflow.toml'), text)
-      for (const command of [['card', '--unattended'], ['pins', '--unattended'], ['questions']]) {
-        const result = spawnSync(process.execPath, [join(assets, 'intake.mjs'), ...command, '--repo-root', broken], { encoding: 'utf8' })
-        assert.equal(result.status, 1, result.stderr)
-        assert.equal(result.stdout, '')
-        assert.match(result.stderr, reason)
-      }
+      underPolicy(text, () => {
+        for (const command of [['card', '--unattended'], ['pins', '--unattended'], ['questions']]) refused(reason, ...command)
+      })
     }
+  })
+
+  check('a start in a subdirectory reads the policy and the state of the whole repository', () => {
+    const from = (directory, ...args) => spawnSync(process.execPath, [join(assets, 'intake.mjs'), ...args], { cwd: directory, encoding: 'utf8' })
+    const inside = join(repo, 'docs/guides')
+    mkdirSync(inside, { recursive: true })
+    const card = ['card', '--unattended', '--at', '2026-12-22']
+    assert.equal(from(inside, ...card).stdout, ok(...card))
+    const outside = mkdtempSync(join(tmpdir(), 'intake-outside-'))
+    try {
+      const result = from(outside, ...card)
+      assert.equal(result.status, 1)
+      assert.equal(result.stdout, '')
+      assert.match(result.stderr, /^refused: .* is not inside the working tree of a repository$/m)
+    } finally { rmSync(outside, { recursive: true }) }
   })
 
   check('the card marks what differs, and a lane count the policy cannot express', () => {
@@ -210,12 +219,12 @@ try {
     // A complete teardown answer the policy accepts needs no matching option, the policy's own value least of all.
     assert.equal(pinsFor({ teardown: SESSION.teardown_after_merge }).length, 1)
     assert.match(pinsFor({ teardown: { branches: true, worktrees: true, tabs: false } })[1], /^intake teardown = /)
-    refused(/mode from the gate question/, 'pins', ...answers({}, 'unattended'))
+    refused(/must hold a mode \(defaults, last-slate, customize, unattended\)/, 'pins', ...answers({}, 'approved'))
     refused(/mode defaults takes no answers/, 'pins', ...answers({ retro: true }, 'defaults'))
     for (const text of ['null', '[]', '3', '"customize"', '{"mode":"customize","answers":null}', '{"mode":"customize","answers":[]}']) {
       const file = join(repo, 'not-an-object.json')
       writeFileSync(file, text)
-      refused(/must hold a mode from the gate question and an answers object/, 'pins', '--answers', file)
+      refused(/must hold a mode .* and an answers object/, 'pins', '--answers', file)
     }
     assert.equal(run('card').status, 2)
     for (const command of ['card', 'pins']) {
@@ -309,10 +318,17 @@ try {
     }
   })
 
-  check('an unattended run asks nothing and takes every value from the policy', () => {
+  check('an unattended run asks nothing, keeps what the command said and takes the rest from the policy', () => {
     assert.deepEqual(JSON.parse(ok('questions', '--unattended')), { status: 'unattended', questions: [] })
+    const named = answers({ slate: 'issues 12, 13', rigor: 'deep' }, 'unattended')
+    const said = ok('card', ...named)
+    assert.match(said, /^Session card: unattended, nobody was asked, 2026-12-22$/m)
+    assert.deepEqual(said.match(/^\* \S+: .*$/gm), ['* slate: issues 12, 13 (default milestone-in-flight)', '* rigor: deep (default standard)'])
+    assert.match(said, /^ {2}dispatch-order: smallest$/m)
+    assert.deepEqual(JSON.parse(ok('pins', ...named)), ['intake recorded = {"at":"2026-12-22","mode":"unattended"}',
+      'intake slate = {"answer":"issues 12, 13","default":"milestone-in-flight"}', 'intake rigor = {"answer":"deep","default":"standard"}'])
     const text = ok('card', '--unattended', '--at', '2026-12-22')
-    assert.match(text, /^Session card: unattended, every value from policy, 2026-12-22$/m)
+    assert.match(text, /^Session card: unattended, nobody was asked, 2026-12-22$/m)
     assert.equal(text.match(/^\* \S+:/gm), null)
     assert.match(text, /^ {2}dispatch-order: smallest$/m)
     assert.deepEqual(JSON.parse(ok('pins', '--unattended', '--at', '2026-12-22')), ['intake recorded = {"at":"2026-12-22","mode":"unattended"}'])
