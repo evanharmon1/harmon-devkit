@@ -53,6 +53,46 @@ def save_state():
         json.dump(state, fh, indent=2)
 
 
+# Fault injection for the reconcile cases (#2510), counted from the call log.
+# MOCK_STOP_AFTER_WRITES=N: every call fails once N writes were made.
+# MOCK_RECLAIM=writes=N or comments=N: somebody reopens and claims the issue
+# after N writes, or just before comment read N is served.
+WRITE = re.compile(r"gh (issue|pr) (edit|comment) ")
+with open(calls_path, encoding="utf-8") as fh:
+    logged = fh.read().splitlines()
+seen = {
+    "writes": sum(1 for line in logged[:-1] if WRITE.match(line)),
+    "comments": sum(1 for line in logged if line.endswith("/comments")),
+}
+stop_after = os.environ.get("MOCK_STOP_AFTER_WRITES", "")
+if stop_after and seen["writes"] >= int(stop_after):
+    sys.exit(1)
+reclaim_on, _, reclaim_n = os.environ.get("MOCK_RECLAIM", "").partition("=")
+if reclaim_on and seen[reclaim_on] >= int(reclaim_n) and not state.get("reclaimed"):
+    state["reclaimed"] = True
+    for issue in state["issues"].values():
+        first = issue["comments"][0]
+        issue["state"] = "OPEN"
+        issue["labels"].append({"name": "claim:gpt"})
+        issue["assignees"].append({"login": "member"})
+        issue["timeline"].append(
+            {
+                "event": "assigned",
+                "created_at": "2026-12-20T00:00:00Z",
+                "assignee": {"login": "member"},
+            }
+        )
+        issue["comments"].append(
+            dict(
+                first,
+                id=900,
+                created_at="2026-12-20T00:00:05Z",
+                updated_at="2026-12-20T00:00:05Z",
+            )
+        )
+    save_state()
+
+
 def flag_val(args, name):
     for i, tok in enumerate(args):
         if tok == name and i + 1 < len(args):
@@ -1607,5 +1647,273 @@ PYCASE
 [ "$(labels_of issue 42)" = "stage:integration" ] && [ "$(labels_of pr 11)" = "stage:integration" ] ||
     die "review-entry left competing stages: issue=$(labels_of issue 42); pr=$(labels_of pr 11)"
 ok "review-entry replaces stage:security on both the issue and delivery PR"
+
+echo "==> #2510: close finishes a merged delivery whose claim was already released"
+yard_repo="yard-org/yard"
+yard_branch="fix/yard"
+yard_close=(--repo "$yard_repo" --require-closed --issue 155 --pr 171 --branch "$yard_branch")
+
+# yard_fixture SHAPE — the state after a merge and the automatic release, in an
+# organization repository where the claimant is only a member. In both shapes
+# the issue's own claim markers are already gone.
+#   absent     a keyed handoff release cleared the PR mirror before the merge,
+#              then the automation posted a second, unkeyed release
+#   surviving  only the automation released; the merged PR kept its mirror
+#   handoff    like absent, but the automation never ran
+#   loaded     surviving, with more lifecycle labels on both objects
+#   sibling    loaded, with a second, open delivery PR that owes review
+yard_fixture() {
+    python3 - "$state_file" "$1" "$yard_branch" "$head_sha" <<'PY'
+import hashlib
+import json
+import sys
+
+path, shape, branch, head_sha = sys.argv[1:]
+key = hashlib.sha256(
+    json.dumps(
+        {"repo": "yard-org/yard", "issue": 155, "branch": branch}, separators=(",", ":")
+    ).encode()
+).hexdigest()
+record = f"""Claiming — starting implementation on branch {branch} (session s-155).
+
+Claim record (for `/wrap` — undo only what this claim added):
+- assignee added by this claim: yes
+- `claim:` label added by this claim: claim:gpt
+- `claim:` model label added by this claim: no
+- `claim:` label displaced by this claim: none
+- assignee logins owned by this claim chain: member
+- `claim:` label owned by this claim chain: claim:gpt
+- `claim:` model label owned by this claim chain: no
+- `claim:` label displaced by this claim chain: none
+"""
+tail = " (Supersedes the claim record above.)"
+
+
+def comment(cid, at, login, association, body):
+    return {
+        "id": cid,
+        "created_at": at,
+        "updated_at": at,
+        "author_association": association,
+        "user": {"login": login},
+        "body": body,
+    }
+
+
+def names(*labels):
+    return [{"name": label} for label in labels]
+
+
+comments = [comment(1, "2026-12-17T00:34:42Z", "member", "MEMBER", record)]
+released_at = "2026-12-19T01:39:45Z"
+if shape in ("absent", "handoff"):
+    released_at = "2026-12-18T21:57:44Z"
+    comments.append(
+        comment(2, "2026-12-18T21:57:48Z", "member", "MEMBER",
+                f"Claim released — handoff key={key}; ok." + tail)
+    )
+if shape != "handoff":
+    comments.append(
+        comment(3, "2026-12-19T01:39:47Z", "github-actions[bot]", "NONE",
+                "Claim released — issue closed (completed)." + tail)
+    )
+issue_labels = {"absent": ["merge-ready"], "handoff": ["merge-ready"], "surviving": ["blocked"]}
+state_labels = issue_labels.get(shape, ["blocked", "merge-ready", "stage:integration"])
+pr_labels = state_labels + (["claim:gpt"] if shape not in ("absent", "handoff") else [])
+
+
+def pull(number, state, labels):
+    return {
+        "number": number,
+        "state": state,
+        "isDraft": False,
+        "isCrossRepository": False,
+        "headRefName": branch if number == 171 else "fix/other",
+        "headRefOid": head_sha,
+        "mergedAt": "2026-12-19T01:39:26Z" if state == "MERGED" else None,
+        "labels": labels,
+    }
+
+
+prs = {"171": pull(171, "MERGED", names("queue", "feature", *pr_labels))}
+if shape == "sibling":
+    prs["172"] = pull(172, "OPEN", names("blocked", "claim:gpt", "queue", "stage:integration"))
+state = {
+    "auth_login": "member",
+    "clock": 10,
+    "next_comment_id": 100,
+    "repo_labels": ["claim:gpt", "queue", "feature"],
+    "issues": {
+        "155": {
+            "state": "CLOSED",
+            "labels": names("feature", *state_labels),
+            "assignees": [],
+            "comments": comments,
+            "timeline": [
+                {"event": "assigned", "created_at": "2026-12-17T00:34:38Z", "assignee": {"login": "member"}},
+                {"event": "unlabeled", "created_at": released_at, "label": {"name": "claim:gpt"}},
+                {"event": "unassigned", "created_at": released_at, "assignee": {"login": "member"}},
+            ],
+            "closedByPullRequestsReferences": [
+                {"number": int(n), "repository": {"name": "yard", "owner": {"login": "yard-org"}}}
+                for n in prs
+            ],
+        }
+    },
+    "prs": prs,
+}
+with open(path, "w", encoding="utf-8") as fh:
+    json.dump(state, fh, indent=2)
+PY
+}
+
+# yard_edit PYTHON — change the fixture; `issue`, `pr` and `releases` are bound.
+yard_edit() {
+    python3 - "$state_file" "$1" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as fh:
+    state = json.load(fh)
+issue, pr = state["issues"]["155"], state["prs"]["171"]
+releases = [c for c in issue["comments"] if c["body"].startswith("Claim released")]
+exec(sys.argv[2])
+with open(sys.argv[1], "w", encoding="utf-8") as fh:
+    json.dump(state, fh, indent=2)
+PY
+}
+
+writes_made() {
+    # "pr edit 171 -blocked" stands for the removal of that label.
+    sed -nE "s#^gh ((issue|pr) (edit|comment) [0-9]+) --repo $yard_repo (--remove-l[a-z]+ )?#\\1 -#p" "$calls_log"
+}
+
+# expect_close RC WHAT [WRITES] — run close once and compare its write log.
+expect_close() {
+    local want="$1" what="$2" rc
+    : >"$calls_log"
+    rc="$(run_lc close "${yard_close[@]}")"
+    [ "$rc" = "$want" ] || die "$what: expected exit $want, got $rc: $(cat "$tmp/stderr")"
+    [ "$#" -lt 3 ] || [ "$(writes_made)" = "$3" ] ||
+        die "$what: expected writes [$3], got [$(writes_made)]"
+}
+
+expect_settled() {
+    [ "$(labels_of issue 155)" = "feature" ] || die "$1: issue kept $(labels_of issue 155)"
+    [ "$(labels_of pr 171)" = "feature,queue" ] || die "$1: PR has $(labels_of pr 171)"
+}
+
+yard_absent() {
+    yard_fixture absent
+    expect_close 0 "absent mirror" "issue edit 155 -merge-ready
+pr edit 171 -merge-ready"
+    expect_settled "absent mirror"
+    expect_close 0 "absent mirror, second close" ""
+}
+yard_surviving() {
+    yard_fixture surviving
+    expect_close 0 "surviving mirror" "pr edit 171 -claim:gpt
+issue edit 155 -blocked
+pr edit 171 -blocked"
+    expect_settled "surviving mirror"
+    expect_close 0 "surviving mirror, second close" ""
+}
+# The claimant's own keyed release is not trusted in an organization repository
+# once they are unassigned; every close then used to post one more release.
+yard_handoff_only() {
+    yard_fixture handoff
+    expect_close 0 "handoff release only" "issue edit 155 -merge-ready
+pr edit 171 -merge-ready"
+    expect_settled "handoff release only"
+    expect_close 0 "handoff release only, second close" ""
+}
+yard_stop_and_retry() {
+    yard_fixture loaded
+    MOCK_STOP_AFTER_WRITES="$1" expect_close 1 "stop after write $1"
+    expect_close 0 "retry after write $1"
+    [ "$(writes_made | wc -l | tr -d ' ')" = "$((7 - $1))" ] ||
+        die "retry after write $1 must make only the writes that are left: $(writes_made)"
+    expect_settled "retry after write $1"
+    expect_close 0 "close after that retry" ""
+}
+yard_failed_mirror() {
+    yard_fixture surviving
+    MOCK_NO_STICK="remove:pr:171:claim:gpt" expect_close 1 "a mirror that does not come off" \
+        "pr edit 171 -claim:gpt"
+    expect_close 0 "retry after the mirror stuck"
+    expect_settled "retry after the mirror stuck"
+}
+# yard_reclaimed WHEN WRITES — a newer claim lands; nothing after it is written.
+yard_reclaimed() {
+    yard_fixture surviving
+    MOCK_RECLAIM="$1" expect_close 1 "newer claim at $1"
+    [ "$(writes_made | grep -c .)" = "$2" ] || die "newer claim at $1: writes [$(writes_made)]"
+    case ",$(labels_of issue 155)," in *,claim:gpt,*) ;; *) die "newer claim at $1 lost its label" ;; esac
+    grep -q '"login": "member"' <(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1]))["issues"]["155"]["assignees"]))' "$state_file") ||
+        die "newer claim at $1 lost its assignee"
+    [[ "$(labels_of pr 171)" == *blocked* ]] || die "newer claim at $1: PR labels were still cleaned"
+}
+yard_sibling() {
+    yard_fixture sibling
+    expect_close 0 "open sibling"
+    [ "$(labels_of pr 172)" = "blocked,claim:gpt,queue,stage:integration" ] ||
+        die "the open sibling changed: $(labels_of pr 172)"
+    [ "$(labels_of pr 171)" = "feature,queue" ] || die "merged PR beside a sibling: $(labels_of pr 171)"
+    [ "$(labels_of issue 155)" = "feature,stage:integration" ] ||
+        die "the issue marker of the open sibling must stay: $(labels_of issue 155)"
+    expect_close 0 "open sibling, second close" ""
+}
+# yard_refused WHAT EDIT TEXT — the changed fixture is refused with no write.
+yard_refused() {
+    yard_fixture surviving
+    yard_edit "$2"
+    expect_close 1 "$1" ""
+    grep -Fq "$3" "$tmp/stderr" || die "$1: the refusal must say '$3': $(cat "$tmp/stderr")"
+}
+# An outsider's look-alike proves nothing: the claim reads as never released,
+# so close does the ordinary release, exactly as without that comment.
+yard_look_alike() {
+    yard_fixture surviving
+    yard_edit 'releases[0].update(user={"login": "outsider"})'
+    expect_close 0 "look-alike release" "pr edit 171 -claim:gpt
+issue comment 155 ---body-file -
+issue edit 155 -blocked
+pr edit 171 -blocked"
+    yard_fixture surviving
+    yard_edit 'issue["comments"].append(dict(releases[0], id=9, user={"login": "outsider"}, updated_at="2027-01-01T00:00:00Z"))'
+    expect_close 0 "look-alike beside the real release" "pr edit 171 -claim:gpt
+issue edit 155 -blocked
+pr edit 171 -blocked"
+}
+
+# Each case owns a directory and its state, so they run side by side.
+yard_pids=()
+yard_case() {
+    local dir="$tmp/yard-${#yard_pids[@]}"
+    mkdir -p "$dir"
+    (
+        trap - EXIT
+        tmp="$dir" state_file="$dir/state.json" calls_log="$dir/calls.log"
+        "$@"
+    ) >"$dir/log" 2>&1 &
+    yard_pids+=("$!")
+}
+yard_case yard_absent
+yard_case yard_surviving
+yard_case yard_handoff_only
+yard_case yard_failed_mirror
+yard_case yard_sibling
+yard_case yard_look_alike
+for writes in 1 2 3 4 5 6; do yard_case yard_stop_and_retry "$writes"; done
+yard_case yard_reclaimed comments=1 0
+yard_case yard_reclaimed comments=2 0
+yard_case yard_reclaimed writes=1 1
+yard_case yard_reclaimed writes=2 2
+yard_case yard_refused "fork PR with the same branch" 'pr["isCrossRepository"] = True' "cross-repository"
+yard_case yard_refused "edited release" 'releases[0]["updated_at"] = "2026-12-20T00:00:00Z"' "a release comment was edited"
+for i in "${!yard_pids[@]}"; do
+    wait "${yard_pids[$i]}" || die "reconcile case $i: $(cat "$tmp/yard-$i/log")"
+done
+ok "close reconciles both released shapes, converges after every stop and leaves newer claims, siblings and queue alone"
 
 printf 'lifecycle-labels tests: %d passed\n' "$pass"
