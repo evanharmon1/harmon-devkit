@@ -111,7 +111,7 @@ release_lock() {
     fi
 }
 
-boot_identity_pattern='t[0-9]+\.[0-9a-f-]{36}'
+boot_identity_pattern='t[0-9]+\.[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}'
 
 # Print a process's t<start ticks>.<boot id>, or nothing where Linux's /proc
 # cannot say. The command name in stat may itself hold spaces and parentheses.
@@ -198,7 +198,8 @@ try_break_stale_lock() {
 #   - alive when the host or uid is foreign, or the stamp is malformed;
 #   - dead when no process has that pid;
 #   - decided by ticks and boot id alone when both the stamp and the running
-#     process have them, because a clock step moves lstart for good;
+#     process have them, because a clock step moves lstart for good. Ticks
+#     compare only within one time namespace, which is assumed;
 #   - otherwise decided by an exact lstart comparison. An older stamp on a
 #     stepped clock can therefore still read as dead. Calling it alive instead
 #     would hold a lock for ever once its pid is reused.

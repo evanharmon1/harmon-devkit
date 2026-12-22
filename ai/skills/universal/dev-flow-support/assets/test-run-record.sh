@@ -5847,7 +5847,8 @@ JS
         cases=()
     }
 
-    if [ -r /proc/self/stat ] && [ -r /proc/sys/kernel/random/boot_id ]; then
+    identity="$(boot_identity "$$" 2>/dev/null)" || identity=''
+    if [[ "$identity" =~ ^t[0-9]+\.[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]]; then
         # A real owner of each language stamps its lock, then every later ps
         # answer for it differs: the wall clock stepped and stayed there.
         for language in monitor node; do
@@ -5876,12 +5877,15 @@ JS
         done
         pass 'a lasting shift of the printed start time never breaks a live owner lock, in either direction'
 
-        identity="$(boot_identity "$$")"
         ticks="${identity%%.*}"
         both reused-pid break "$(monitor_stamp "$$" "$stamped" "${ticks}0.${identity#*.}")" "$$" "$stamped" ''
         both other-boot break "$(monitor_stamp "$$" "$stamped" "$ticks.00000000-0000-0000-0000-000000000000")" "$$" "$stamped" ''
         settle_cases
         pass 'a reused process id is stale by its start ticks or its boot, whatever ps prints'
+        # 36 characters of the right kind, but not a boot id's layout.
+        both damaged-matches keep "$(monitor_stamp "$$" "$stamped" "$ticks.000000000000-0000-0000-0000-00000000")" "$$" "$stamped" ''
+        settle_cases
+        pass 'a damaged identity leaves the printed start time to decide'
         both hidden-differs break "$(monitor_stamp "$$" "$stamped" "$identity")" "$$" "$shifted" 1
     else
         echo '  SKIP: this system has no boot-relative process identity'

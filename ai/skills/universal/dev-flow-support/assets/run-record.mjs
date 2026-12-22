@@ -390,14 +390,15 @@ export function withMutex(target, fn, { timeoutMs = 15000 } = {}) {
 //   - alive when the host or uid is foreign, or the stamp is malformed;
 //   - dead when no process has that pid (ESRCH; a failed ps is inconclusive);
 //   - decided by ticks and boot id alone when both the stamp and the running
-//     process have them, because a clock step moves lstart for good;
+//     process have them, because a clock step moves lstart for good. Ticks
+//     compare only within one time namespace, which is assumed;
 //   - otherwise decided by an exact lstart comparison. An older stamp on a
 //     stepped clock can therefore still read as dead. Calling it alive instead
 //     would hold a lock for ever once its pid is reused.
 // Break after 20 consecutive dead observations under a `<lock>.break`
 // directory guard. test-run-record.sh pins both directions against the monitor
 // itself, so the two copies cannot drift silently.
-const BOOT_IDENTITY = 't[0-9]+\\.[0-9a-f-]{36}'
+const BOOT_IDENTITY = 't[0-9]+\\.[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}'
 const STAMPED_IDENTITY = new RegExp(`\\.(${BOOT_IDENTITY})$`)
 
 // A process's t<start ticks>.<boot id>, or '' where Linux's /proc cannot say.
