@@ -750,6 +750,12 @@ os.rename(pids + "/holder.tmp", pids + "/holder")
 time.sleep(120)\`, String(process.pid), pids], { stdio: 'ignore' }).unref();
     while (!fxExists(pids + '/holder')) nap(20);
   }
+  // Records the signal it receives and only then ends, so a kill without a signal first leaves no record.
+  if (mode === 'takes-signal') {
+    for (const name of ['SIGTERM', 'SIGINT', 'SIGHUP', 'SIGQUIT']) process.on(name, () => { fxWrite(pids + '/../signal', name); process.exit(0); });
+    record('ready');
+    await new Promise((done) => setTimeout(done, 120_000));
+  }
   if (mode === 'slow') nap(Number(process.env.FIXTURE_NAP_MS));
   // Holds the worker's output pipes open as well as staying alive.
   if (mode === 'background') { fxSpawn('bash', ['-c', tree, pids], { stdio: 'inherit' }).unref(); while (!fxExists(pids + '/child')) nap(20); }`)).replace(
@@ -1248,9 +1254,8 @@ time.sleep(120)\`, String(process.pid), pids], { stdio: 'ignore' }).unref();
     }
     // A signal to the launcher alone reaches the group, and the launcher ends by that signal.
     // The engine is running by then, so the worker's snapshot exists and has to go too.
-    for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP', 'SIGQUIT']) {
-      const names = ['worker', 'engine', 'child', 'grandchild'];
-      const fixture = start('engine-waits');
+    const interruptRecovery = async (mode, names, signal) => {
+      const fixture = start(mode);
       const launcher = spawn(process.execPath, launcherArgs(prover), { cwd: ok.sRepo, env: fixture.env, stdio: 'ignore' });
       const exited = new Promise((done) => launcher.once('exit', (code, by) => done({ code, by })));
       const deadline = performance.now() + 60_000;
@@ -1259,6 +1264,13 @@ time.sleep(120)\`, String(process.pid), pids], { stdio: 'ignore' }).unref();
       const outcome = await exited;
       assertAllEnded(fixture, names, signal);
       assert.deepEqual(outcome, { code: null, by: signal });
+      return fixture;
+    };
+    // The second recovery shows that the worker receives that same signal, not only the kill that follows.
+    for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP', 'SIGQUIT']) {
+      await interruptRecovery('engine-waits', ['worker', 'engine', 'child', 'grandchild'], signal);
+      const received = join((await interruptRecovery('takes-signal', ['worker', 'ready'], signal)).pids, '../signal');
+      assert.equal(existsSync(received) ? readFileSync(received, 'utf8') : 'none', signal, 'the signal the worker received');
     }
     // One output limit covers both streams, and the launcher prints its own reason, not the worker's text.
     for (const mib of ['17,0', '9,9']) {
