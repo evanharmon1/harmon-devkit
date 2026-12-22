@@ -195,7 +195,9 @@ Runs once per slate, after the session preflight and before
 [Planning](#planning), when an operator is present. The questions live in
 `assets/intake-questions.json`; `assets/intake.mjs` resolves their defaults from
 the policy and asks nothing itself. Run it from the conductor checkout and pass
-`--slate <slate-id>` once the id is chosen.
+`--slate <slate-id>` once the id is chosen. When a run profile of the policy
+(`[run.*]`) governs the session, as in a fleet run, pass `--run <profile>` to
+every call but `resume`, and to the policy resolution.
 
 1. **Gate question.** Run `intake.mjs questions` and ask its `gate` question
    first, alone: use the defaults, same as the last slate, or customize. Show the
@@ -223,8 +225,9 @@ the policy and asks nothing itself. Run it from the conductor checkout and pass
    before any lane is provisioned. Put the strings from
    `intake.mjs pins --answers <file>` in the genesis input's
    `plan.policy.operator_pins`, never typed by hand. Resolve the plan's policy
-   with the answered rigor and full-gate limits, and with `--breadth` when the card
-   names an envelope. The plan's policy cannot change after genesis
+   with the answered rigor and full-gate limits. When the card names an envelope,
+   pass it with `--breadth` for the slate's policy and also when resolving the
+   policy of every lane. The plan's policy cannot change after genesis
    (harmon-devkit#1023), so an answer changed mid-slate is followed and disclosed
    but not recorded in the plan.
 

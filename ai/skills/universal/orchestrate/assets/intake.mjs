@@ -7,6 +7,7 @@
 //   intake.mjs pins (--answers FILE | --unattended) [--slate ID] [--at YYYY-MM-DD]
 //       JSON array for the genesis input's plan.policy.operator_pins
 //   intake.mjs resume --slate ID   the card of a slate that already has a plan, from its pins
+// The first three take --run PROFILE when a run profile of the policy governs the session.
 // Every command takes --repo-root DIR, any directory of the repository (default: the current one).
 // FILE holds {"mode": "defaults"|"last-slate"|"customize"|"unattended", "answers": {question id: value}}.
 // Exit 0 printed, 1 refused, 2 usage.
@@ -46,11 +47,12 @@ function reader(action) {
   catch (error) { if (error instanceof PolicyError) throw new Refusal(error.message); throw error }
 }
 
-function policyAt(repoRoot, rigor) {
+function policyAt(repoRoot, rigor, run) {
   const document = reader(() => readBranchPolicy(join(repoRoot, '.devflow.toml')))
-  const policy = reader(() => resolveStagePolicy(document, rigor === undefined ? {} : { rigor }))
-  // The order may name a level the policy does not define; only a defined one can be chosen.
-  if (document) policy.rigor.order = policy.rigor.order.filter((level) => policyCatalog(document).rigors.includes(level))
+  const policy = reader(() => resolveStagePolicy(document, { rigor, run }))
+  // The order may name a level the policy does not define; only a defined one can be chosen, and
+  // beside a run profile only its own, because the reader refuses every other.
+  if (document) policy.rigor.order = run === undefined ? policy.rigor.order.filter((level) => policyCatalog(document).rigors.includes(level)) : [policy.rigor.level]
   // The handoff check's own classifier says which bots the policy requires. Asked about the same
   // bots with none marked advisory, it leaves out exactly those the policy disables.
   const { integration } = policy.stages
@@ -73,18 +75,19 @@ function envelopesOf(document) {
 
 // How each changed limit is kept. The plan and the dispatch check hold a slate to its envelope, so
 // only a higher limit needs another one. The orchestrator keeps a lower limit itself, even one some
-// envelope has, because an envelope also sets the agent runs.
-function noteLimits(document, breadth, lanes, flight) {
+// envelope has, because an envelope also sets the agent runs. The reader takes no other envelope
+// beside a run profile.
+function noteLimits(document, breadth, lanes, flight, run) {
   const limits = [lanes, flight].filter(({ changed }) => changed)
   for (const entry of limits) entry.note = KEPT
   if (lanes.value <= breadth.max_parallel_agents && flight.value <= breadth.max_in_flight) return
-  const envelopes = envelopesOf(document)
+  const envelopes = run === undefined ? envelopesOf(document) : []
   const exact = envelopes.find((entry) => entry.lanes === lanes.value && entry.flight === flight.value)
   if (!exact) {
     const larger = envelopes.filter((entry) => entry.lanes >= lanes.value && entry.flight >= flight.value)
       .map((entry) => `${entry.name} (${entry.lanes} lanes, ${entry.flight} in flight)`)
-    throw new Refusal(`${lanes.value} lanes with ${flight.value} in flight is above the policy's limit of ${breadth.max_parallel_agents} lanes and ${breadth.max_in_flight} in flight, and no envelope has it; ` +
-      `envelopes that allow it: ${larger.join(', ') || 'none'}`)
+    throw new Refusal(`${lanes.value} lanes with ${flight.value} in flight is above the policy's limit of ${breadth.max_parallel_agents} lanes and ${breadth.max_in_flight} in flight, and ` +
+      (run === undefined ? `no envelope has it; envelopes that allow it: ${larger.join(', ') || 'none'}` : `run profile ${run} takes no other envelope`))
   }
   for (const entry of limits) entry.note = `needs the policy's ${exact.name} envelope, which also sets the agent runs to ${exact.runs} (now ${breadth.max_agent_runs})`
 }
@@ -152,7 +155,8 @@ function readPins(pins) {
   // The form of an id, not today's list: a question may have been dropped since the plan was written.
   const { changes = ['none'] } = marker ?? {}
   const ids = Array.isArray(changes) && changes.length > 0 && changes.every((id) => typeof id === 'string' && /^[a-z]+(-[a-z]+)*$/.test(id))
-  if (marker && (!Object.hasOwn(MODES, marker.mode) || !/^\d{4}-\d{2}-\d{2}$/.test(marker.at) || !ids)) throw new Refusal('malformed intake marker')
+  if (marker && (!Object.hasOwn(MODES, marker.mode) || !/^\d{4}-\d{2}-\d{2}$/.test(marker.at) || !ids ||
+      (marker.run !== undefined && (typeof marker.run !== 'string' || !marker.run)))) throw new Refusal('malformed intake marker')
   return { marker, answers: found }
 }
 
@@ -197,7 +201,7 @@ function newestSlate(repoRoot, current) {
 function printQuestions(repoRoot, args) {
   const plan = args.slate === undefined ? null : planOf(stateRoot(repoRoot).root, requireId('slate', args.slate))
   if (args.unattended || plan) return { status: args.unattended ? 'unattended' : 'planned', questions: [] }
-  const { document, policy } = policyAt(repoRoot, args.rigor)
+  const { document, policy } = policyAt(repoRoot, args.rigor, args.run)
   const last = lastSlate(repoRoot, args.slate)
   const caps = (level) => {
     const rounds = stageRounds(document === null ? policy : reader(() => resolveStagePolicy(document, { rigor: level })))
@@ -233,10 +237,12 @@ function readSession(repoRoot, args) {
   const last = mode === 'last-slate' ? lastSlate(repoRoot, args.slate) : { answers: {} }
   if (!last.answers) throw new Refusal(last.unavailable)
   const said = { ...last.answers, ...answers }
+  // A new lane count alone does not keep the in-flight limit the last slate had for another one.
+  if (Object.hasOwn(answers, 'parallel-lanes') && !same(answers['parallel-lanes'], last.answers['parallel-lanes']) && !Object.hasOwn(answers, 'in-flight')) delete said['in-flight']
   const given = Object.fromEntries(Object.entries(said).filter(([, value]) => value !== 'default'))
-  const base = policyAt(repoRoot)
+  const base = policyAt(repoRoot, undefined, args.run)
   if (given.rigor !== undefined) checkAnswer(questions.find(({ id }) => id === 'rigor'), given.rigor, base.policy)
-  const { document, policy } = policyAt(repoRoot, given.rigor)
+  const { document, policy } = policyAt(repoRoot, given.rigor, args.run)
   const rows = questions.map((question) => {
     const fallback = defaultOf(question, question.id === 'rigor' ? base.policy : policy)
     if (!Object.hasOwn(given, question.id)) return { question, value: fallback, fallback, changed: false }
@@ -251,19 +257,20 @@ function readSession(repoRoot, args) {
   if (raised) Object.assign(flight, { value: lanes.value, changed: true })
   if (flight.value < lanes.value) throw new Refusal(`in-flight ${flight.value} is below parallel-lanes ${lanes.value}; answer in-flight with at least ${lanes.value}`)
   if (row('gating-bots').value.some((id) => !row('review-bots').value.includes(id))) throw new Refusal('gating-bots names a bot that review-bots leaves out')
-  noteLimits(document, policy.breadth, lanes, flight)
+  noteLimits(document, policy.breadth, lanes, flight, args.run)
   if (raised) flight.note = `raised with the lane count; ${flight.note}`
-  if (!last.id) return { marker: { at, mode }, rows }
-  // Settings answered differently from the last slate, one put back to its default included.
-  const changes = rows.filter(({ question: { id, per_slate }, value, fallback }) => !per_slate && Object.hasOwn(answers, id) &&
+  const marker = { at, mode, ...(args.run === undefined ? {} : { run: args.run }) }
+  if (!last.id) return { marker, rows }
+  // Settings that differ from the last slate's, one put back to its default included.
+  const changes = rows.filter(({ question: { id, per_slate }, value, fallback }) => !per_slate &&
     !same(value, Object.hasOwn(last.answers, id) ? last.answers[id] : fallback)).map(({ question }) => question.id)
-  return { marker: { at, mode, from: last.id, ...(changes.length ? { changes } : {}) }, rows }
+  return { marker: { ...marker, from: last.id, ...(changes.length ? { changes } : {}) }, rows }
 }
 
 function card({ marker, rows }, footer = []) {
-  const { at, mode, from, changes } = marker
+  const { at, mode, run, from, changes } = marker
   const title = changes ? `based on the last slate (${from}), with changes to ${changes.join(', ')}` : `${MODES[mode]}${from ? ` (${from})` : ''}`
-  const lines = [`Session card: ${title}, ${at}`, '* marks a value that differs from its default']
+  const lines = [`Session card: ${title}${run ? `, run profile ${run}` : ''}, ${at}`, '* marks a value that differs from its default']
   let group
   for (const { question, value, fallback, changed, note } of rows) {
     if (question.group !== group) lines.push('', (group = question.group))
@@ -289,8 +296,9 @@ function topLevel(directory) {
 }
 
 function main([command, ...rest]) {
-  const args = parseFlags(rest, new Set(['answers', 'at', 'repo-root', 'rigor', 'slate']), new Set(['unattended']))
+  const args = parseFlags(rest, new Set(['answers', 'at', 'repo-root', 'rigor', 'run', 'slate']), new Set(['unattended']))
   if (args.rigor !== undefined && command !== 'questions') throw new UsageError('--rigor is for questions; elsewhere the answers set the rigor')
+  if (args.run !== undefined && command === 'resume') throw new UsageError('resume reads the run profile from the plan')
   const repoRoot = topLevel(resolve(args['repo-root'] ?? '.'))
   if (command === 'questions') return JSON.stringify(printQuestions(repoRoot, args), null, 2)
   if (command === 'card') return card(readSession(repoRoot, args))

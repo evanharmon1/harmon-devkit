@@ -217,6 +217,33 @@ try {
     assert.equal(ok('card', ...answers({}, 'defaults')).match(/^\* \S+:/gm), null)
   })
 
+  check('a run profile gives the defaults, and the card, the marker and the resumed card name it', () => {
+    const fleet = ['--run', 'standardize-repo']
+    const lanes = (...args) => JSON.parse(ok('questions', '--rigor', 'standard', ...args)).questions.filter(({ id }) => ['parallel-lanes', 'in-flight'].includes(id)).map((question) => question.default)
+    assert.deepEqual(lanes(...fleet), [5, 15])
+    assert.deepEqual(lanes(), [3, 3])
+    const text = ok('card', ...answers({}, 'defaults'), ...fleet)
+    assert.match(text, /^Session card: defaults accepted, run profile standardize-repo, 2026-12-22$/m)
+    assert.match(text, /^ {2}parallel-lanes: 5\n {2}in-flight: 15$/m)
+    const recorded = JSON.parse(ok('pins', ...answers({ 'parallel-lanes': 2 }), ...fleet))
+    assert.deepEqual(recorded, ['intake recorded = {"at":"2026-12-22","mode":"customize","run":"standardize-repo"}', 'intake parallel-lanes = {"answer":2,"default":5}'])
+    slate('fleet', '2026-01-04T00:00:00Z', recorded)
+    assert.match(ok('resume', '--slate', 'fleet'), /^Session card: customized, run profile standardize-repo, 2026-12-22$/m)
+    // The reader refuses another rigor or envelope beside a profile, so neither is offered.
+    const offered = JSON.parse(ok('questions', ...fleet)).questions.find(({ id }) => id === 'rigor')
+    assert.deepEqual(offered.options.map(({ value }) => value), ['standard'])
+    assert.equal(JSON.parse(ok('pins', ...answers({ rigor: 'standard' }), ...fleet)).length, 1)
+    refused(/answer to rigor: must be one of: standard$/m, 'pins', ...answers({ rigor: 'deep' }), ...fleet)
+    refused(/run profile "standardize-repo" conflicts with explicit operator rigor "deep"/, 'questions', '--rigor', 'deep', ...fleet)
+    refused(/6 lanes with 15 in flight is above .*, and run profile standardize-repo takes no other envelope$/m, 'pins', ...answers({ 'parallel-lanes': 6 }), ...fleet)
+    for (const command of [['questions'], ['card', '--unattended'], ['pins', '--unattended']]) refused(/run profile "unknown" has no \[run\.unknown\] table/, ...command, '--run', 'unknown')
+    assert.equal(run('resume', '--slate', 'fleet', ...fleet).status, 2)
+    for (const profile of ['', 3, null]) {
+      slate('fleet', '2026-01-04T00:00:00Z', [`intake recorded = ${JSON.stringify({ at: '2026-12-22', mode: 'defaults', run: profile })}`])
+      refused(/malformed intake marker/, 'resume', '--slate', 'fleet')
+    }
+  })
+
   check('answers outside the policy limits are refused', () => {
     for (const [pattern, given] of [
       [/in-flight 3 is below parallel-lanes 4/, { 'parallel-lanes': 4, 'in-flight': 3 }], [/in-flight 3 is below parallel-lanes 4/, { 'parallel-lanes': 4, 'in-flight': 'default' }],
@@ -325,6 +352,12 @@ try {
     assert.equal(mixedPins[0], 'intake recorded = {"at":"2026-12-22","mode":"last-slate","from":"last","changes":["rigor","retro"]}')
     slate('mixed', '2026-01-02T00:00:00Z', mixedPins)
     assert.ok(ok('resume', '--slate', 'mixed').startsWith(`${title}\n`))
+    // A new lane count alone does not keep the last in-flight limit; the same count, or an answer, does.
+    slate('limits', '2026-03-05T00:00:00Z', pinsFor({ rigor: 'deep', 'parallel-lanes': 2, 'in-flight': 3 }))
+    const again = (given) => ok('card', ...answers(given, 'last-slate'))
+    assert.match(again({ 'parallel-lanes': 4 }), /, with changes to parallel-lanes, in-flight, 2026-12-22\n[^]*^ {2}parallel-lanes: 4\n {2}in-flight: 4$/m)
+    assert.match(again({ 'parallel-lanes': 2 }), /^Session card: same as the last slate \(limits\), [^]*^\* in-flight: 3 /m)
+    assert.match(again({ 'parallel-lanes': 1, 'in-flight': 3 }), /, with changes to parallel-lanes, 2026-12-22\n[^]*^\* in-flight: 3 /m)
     // The newest slate decides: an older one with answers never stands in for it.
     for (const [pins, reason] of [[['a hand-written pin'], /newest \(2026-04-01\) recorded no intake answers/], ['{', /cannot be read/], ['{}', /cannot be read/]]) {
       slate('newest', '2026-04-01T00:00:00Z', pins)
@@ -358,6 +391,8 @@ try {
     const words = section.replace(/\s+/g, ' ')
     for (const part of ['when an operator is present', 'use the defaults, same as the last slate, or customize', 'before any lane is provisioned',
       'typed with the command is an answer in the mode they then choose, not asked again; only "use the defaults" with typed answers is recorded with mode `customize`',
+      'as in a fleet run, pass `--run <profile>` to every call but `resume`, and to the policy resolution',
+      'pass it with `--breadth` for the slate\'s policy and also when resolving the policy of every lane',
       '`plan.policy.operator_pins`', 'With no operator present ask nothing', 'and ask nothing, also when it reports', 'The recorded answers govern the later steps']) {
       assert.ok(words.includes(part), part)
     }
