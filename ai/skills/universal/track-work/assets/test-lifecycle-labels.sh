@@ -1870,6 +1870,38 @@ yard_refused() {
     expect_close 1 "$1" ""
     grep -Fq "$3" "$tmp/stderr" || die "$1: the refusal must say '$3': $(cat "$tmp/stderr")"
 }
+# yard_old_path WHAT EDIT [ARG...] — not a merged PR that closes the closed
+# issue, so the reconcile mode is off. The expected writes are those of the
+# scripts before that mode existed (a34ac2c7), one more release comment for each
+# close of an unassigned claimant's handoff release included.
+yard_old_path() {
+    local what="$1" edit="$2"
+    shift 2
+    yard_close=(--repo "$yard_repo" --issue 155 --pr 171 --branch "$yard_branch" "$@")
+    yard_fixture handoff
+    yard_edit "$edit"
+    expect_close 0 "$what" "issue comment 155 ---body-file -
+issue edit 155 -merge-ready
+pr edit 171 -merge-ready"
+    expect_settled "$what"
+    expect_close 0 "$what, second close" "issue comment 155 ---body-file -"
+}
+# A live claim on an unmerged PR; the close stops right after it posted its own
+# release comment, and the retry has to finish.
+yard_old_path_stopped() {
+    yard_fixture surviving
+    yard_edit 'issue["comments"] = issue["comments"][:1]; issue["timeline"] = issue["timeline"][:1]
+issue["assignees"] = [{"login": "member"}]; issue["labels"].append({"name": "claim:gpt"})
+pr.update(state="CLOSED", mergedAt=None)'
+    MOCK_STOP_AFTER_WRITES=4 expect_close 1 "stopped after its release comment" "issue edit 155 -claim:gpt
+pr edit 171 -claim:gpt
+issue edit 155 ---remove-assignee member
+issue comment 155 ---body-file -"
+    expect_close 0 "retry of a stopped release" "issue comment 155 ---body-file -
+issue edit 155 -blocked
+pr edit 171 -blocked"
+    expect_settled "retry of a stopped release"
+}
 # An outsider's look-alike proves nothing: the claim reads as never released,
 # so close does the ordinary release, exactly as without that comment.
 yard_look_alike() {
@@ -1909,6 +1941,14 @@ yard_case yard_reclaimed comments=1 0
 yard_case yard_reclaimed comments=2 0
 yard_case yard_reclaimed writes=1 1
 yard_case yard_reclaimed writes=2 2
+unmerged='pr.update(state="CLOSED", mergedAt=None)'
+refs_only='issue["closedByPullRequestsReferences"] = []'
+yard_case yard_old_path "unmerged PR, open issue" "$unmerged; issue['state'] = 'OPEN'"
+yard_case yard_old_path "unmerged PR, closed issue" "$unmerged" --require-closed
+yard_case yard_old_path "reference only, closed issue" "$refs_only" --require-closed
+yard_case yard_old_path "reference only, open issue" "$refs_only; issue['state'] = 'OPEN'"
+yard_case yard_old_path "merged closing PR, open issue" "issue['state'] = 'OPEN'"
+yard_case yard_old_path_stopped
 yard_case yard_refused "fork PR with the same branch" 'pr["isCrossRepository"] = True' "cross-repository"
 yard_case yard_refused "edited release" 'releases[0]["updated_at"] = "2026-12-20T00:00:00Z"' "a release comment was edited"
 for i in "${!yard_pids[@]}"; do

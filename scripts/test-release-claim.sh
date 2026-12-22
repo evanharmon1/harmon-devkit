@@ -64,6 +64,10 @@ fi
 if [ "${1:-}" = pr ] && [ "${2:-}" = view ]; then
     [ -z "${RC_PR_VIEW_FAIL:-}" ] || exit 1
     pr_num="${3:-}"
+    if [ -n "${RC_PR_NULL_LABELS:-}" ] && grep -q '^gh pr edit' "$RC_LOG"; then
+        jq '.labels = null' "$RC_PR_DIR/$pr_num.json"
+        exit 0
+    fi
     if [ -n "${RC_PR_DIR:-}" ] && [ -e "$RC_PR_DIR/$pr_num.json" ]; then
         cat "$RC_PR_DIR/$pr_num.json"
     elif [ -n "${RC_PR_FILE:-}" ] && [ -e "$RC_PR_FILE" ]; then
@@ -938,7 +942,86 @@ rm_proves() {
     : >"$dir/writes"
     rm_run "$dir" 0 "" --reconcile-merged
     rm_run "$dir" 0 "" --reconcile-merged --expect 1:2:closed
-    rm_run "$dir" 3 "moved since it was verified" --reconcile-merged --expect 1:9:closed
+    rm_run "$dir" 3 "expected the released claim 1:9:closed" --reconcile-merged --expect 1:9:closed
+    rm_clean "$dir"
+}
+# A dry run and a read without labels prove nothing, so neither prints a proof.
+rm_no_false_proof() {
+    local dir="$case_dir"
+    rm_fixture "$dir"
+    rm_run "$dir" 0 "DRY-RUN: gh pr edit 171" --reconcile-merged --dry-run
+    [ ! -s "$dir/out" ] || fail "a dry run must not print a proof: $(cat "$dir/out")"
+    rm_clean "$dir"
+    RC_PR_NULL_LABELS=1 rm_run "$dir" 4 "could not confirm that the claim label left PR #171" --reconcile-merged
+    [ ! -s "$dir/out" ] || fail "unreadable labels must not print a proof: $(cat "$dir/out")"
+}
+# --expect never writes, not even for a claim that was never released.
+rm_expect_live_claim() {
+    local dir="$case_dir"
+    rm_fixture "$dir"
+    jq '.[0] |= .[:1]' "$dir/comments.json" >"$dir/next"
+    mv "$dir/next" "$dir/comments.json"
+    jq '.[0] |= .[:1]' "$dir/timeline.json" >"$dir/next"
+    mv "$dir/next" "$dir/timeline.json"
+    jq '.assignees = [{login: "workerbot"}] | .labels += [{name: "claim:gpt"}]' "$dir/issue.json" >"$dir/next"
+    mv "$dir/next" "$dir/issue.json"
+    rm_run "$dir" 3 "found 1:none:closed" --reconcile-merged --expect 1:none:closed
+    rm_clean "$dir"
+}
+# --expect proves everything again where the plain handoff proof would do: here
+# the owner made the claim and the release, and the release is edited afterwards.
+rm_expect_full_evidence() {
+    local dir="$case_dir"
+    rm_fixture "$dir"
+    jq --arg key "$rm_key" '.[0][0].user.login = "test-owner" | .[0][0].author_association = "OWNER"
+        | .[0][0].body |= sub("chain: workerbot"; "chain: test-owner")
+        | .[0][1] += {user: {login: "test-owner"}, author_association: "OWNER", body: ("Claim released — key=" + $key + ".")}' \
+        "$dir/comments.json" >"$dir/next"
+    mv "$dir/next" "$dir/comments.json"
+    jq '.labels |= map(select(.name != "claim:gpt"))' "$dir/prs/171.json" >"$dir/next"
+    mv "$dir/next" "$dir/prs/171.json"
+    rm_run "$dir" 0 "previous branch release verified" --reconcile-merged
+    grep -Fxq "RELEASE-VERIFIED 1:2:closed" "$dir/out" || fail "the first proof must be printed: $(cat "$dir/out")"
+    rm_run "$dir" 0 "" --reconcile-merged --expect 1:2:closed
+    jq '.[0][1].updated_at = "2026-01-06T00:00:00Z"' "$dir/comments.json" >"$dir/next"
+    mv "$dir/next" "$dir/comments.json"
+    rm_run "$dir" 3 "a release comment was edited" --reconcile-merged --expect 1:2:closed
+    # Without --expect the plain proof still succeeds, but proves nothing more.
+    rm_run "$dir" 0 "previous branch release verified" --reconcile-merged
+    [ ! -s "$dir/out" ] || fail "an edited release must not get a proof line: $(cat "$dir/out")"
+    rm_clean "$dir"
+}
+# The claimant's own keyed release ends the chain: a later claim that inherits
+# the label across it has no provenance, as after a release by the automation.
+rm_release_ends_chain() {
+    local dir="$case_dir" by
+    for by in workerbot 'github-actions[bot]'; do
+        rm_fixture "$dir"
+        jq --arg key "$rm_key" --arg by "$by" '.[0] |= [.[0],
+            (.[1] + {id: 5, user: {login: $by}, body: ("Claim released — key=" + $key + ";"),
+                created_at: "2026-01-03T00:00:00Z", updated_at: "2026-01-03T00:00:00Z"}),
+            (.[0] + {id: 6, created_at: "2026-01-04T00:00:05Z", updated_at: "2026-01-04T00:00:05Z"}
+                | .body |= sub("label added by this claim: claim:gpt"; "label added by this claim: no")), .[1]]' \
+            "$dir/comments.json" >"$dir/next"
+        mv "$dir/next" "$dir/comments.json"
+        jq '.[0] |= [.[0], (.[2] | .created_at = "2026-01-03T00:00:00Z"),
+            (.[0] | .created_at = "2026-01-04T00:00:00Z"), .[1], .[2]]' "$dir/timeline.json" >"$dir/next"
+        mv "$dir/next" "$dir/timeline.json"
+        rm_run "$dir" 2 "inherited label targets lack unambiguous predecessor provenance" --reconcile-merged
+        rm_clean "$dir"
+    done
+}
+# A longer key that starts with the digest is somebody else's: such a comment is
+# no release, so the run is the ordinary one, as it is without the flag.
+rm_whole_key() {
+    local dir="$case_dir"
+    rm_fixture "$dir"
+    jq --arg key "$rm_key" '.[0][1] += {user: {login: "workerbot"}, body: ("Claim released — key=" + $key + "ffff;")}' \
+        "$dir/comments.json" >"$dir/next"
+    mv "$dir/next" "$dir/comments.json"
+    rm_run "$dir" 0 "" --reconcile-merged --dry-run
+    grep -Fq "gh issue comment 1" "$dir/out" || fail "a longer key must not count as a release: $(cat "$dir/out")"
+    rm_run "$dir" 3 "found 1:none:closed" --reconcile-merged --expect 1:2:closed
     rm_clean "$dir"
 }
 rm_off_without_flag() {
@@ -966,7 +1049,7 @@ rm_mirror_came_back() {
 rm_unreadable() {
     local dir="$case_dir"
     rm_fixture "$dir"
-    RC_PR_VIEW_FAIL=1 rm_run "$dir" 2 "could not read PR #171" --reconcile-merged
+    RC_PR_VIEW_FAIL=1 rm_run "$dir" 2 "could not read the issue and PR #171" --reconcile-merged
     rm_clean "$dir"
 }
 
@@ -985,12 +1068,19 @@ rm_case rm_proves
 rm_case rm_off_without_flag
 rm_case rm_mirror_came_back
 rm_case rm_unreadable
-rm_case rm_refuses "the issue is not closed" issue '.state = "open"'
+rm_case rm_no_false_proof
+rm_case rm_expect_live_claim
+rm_case rm_expect_full_evidence
+rm_case rm_release_ends_chain
+rm_case rm_whole_key
+# Not a merged PR that closes the closed issue: the mode is off, the old refusal stays.
+old_refusal="claim was superseded but this handoff release cannot be proven complete"
+rm_case rm_refuses "$old_refusal" issue '.state = "open"'
+rm_case rm_refuses "$old_refusal" issue '.closedByPullRequestsReferences = []'
+rm_case rm_refuses "$old_refusal" issue '.closedByPullRequestsReferences[0].repository.name = "other"'
+rm_case rm_refuses "$old_refusal" prs/171 '.state = "CLOSED" | .mergedAt = null'
 rm_case rm_refuses "a claim label is live on the issue" issue '.labels += [{name: "claim:gpt"}]' timeline '.[0] |= .[:1]'
 rm_case rm_refuses "an assignee of the claim is still assigned" issue '.assignees = [{login: "workerbot"}]' timeline '.[0] |= .[:1]'
-rm_case rm_refuses "GitHub does not list the PR" issue '.closedByPullRequestsReferences = []'
-rm_case rm_refuses "GitHub does not list the PR" issue '.closedByPullRequestsReferences[0].repository.name = "other"'
-rm_case rm_refuses "the PR is not merged" prs/171 '.state = "CLOSED"'
 rm_case rm_refuses "the PR is not from this repository" prs/171 '.isCrossRepository = true'
 rm_case rm_refuses "the PR has another head branch" prs/171 '.headRefName = "fix/other"'
 rm_case rm_refuses "claim of record is for branch" comments '.[0][0].body |= sub("fix/test"; "fix/other")'
