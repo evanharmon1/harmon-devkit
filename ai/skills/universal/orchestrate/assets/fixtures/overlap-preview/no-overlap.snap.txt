@@ -8,7 +8,7 @@
 
 🟩 no shared file · 🟨 shared file, each issue names a different section · 🟥 shared test, same section, or region not stated · number: shared files or directories · ?: files unknown
 
-Issues are taken in the listed order; another order can give another count. Only GitHub's own blocked-by links are read, not a `Blocked by:` line in an issue.
+Issues are taken in the listed order; another order can give another count.
 
 ```diff
 + #1 ━━━━━━▶ can start

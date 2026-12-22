@@ -1,6 +1,9 @@
 {
   "tree": [
+    "LICENSE",
     "README.md",
+    "docs/Rule One.md",
+    "docs/Rule Two.md",
     "docs/guide.md",
     "docs/lock.md",
     "docs/map.md",
@@ -13,6 +16,27 @@
     "src/watch.mjs",
     "tests/record-check.sh"
   ],
+  "milestones": {
+    "4": [
+      [
+        11
+      ],
+      [
+        12,
+        13
+      ]
+    ]
+  },
+  "sub_issues": {
+    "10": [
+      [
+        1
+      ],
+      [
+        2
+      ]
+    ]
+  },
   "issues": {
     "1": {
       "title": "Lock recovery",
@@ -25,6 +49,15 @@
     "3": {
       "title": "Doc map",
       "body": "## Problem\n\nText.\n\n## Surface\n\n- `docs/map.md` (the index)\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n"
+    },
+    "7": {
+      "title": "An open prerequisite elsewhere",
+      "body": "",
+      "repo": "other/project"
+    },
+    "10": {
+      "title": "Epic",
+      "body": ""
     },
     "11": {
       "title": "Record lock recovery",
@@ -50,6 +83,10 @@
       "title": "Empty body",
       "body": null
     },
+    "24": {
+      "title": "Example heading in a fence",
+      "body": "## Problem\n\n~~~markdown\n```\n## Surface\n\n- `src/lock.mjs`\n~~~\n"
+    },
     "31": {
       "title": "Waits on an open blocker",
       "body": "## Problem\n\nText.\n\n## Surface\n\n- `src/tier.mjs`\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n",
@@ -71,13 +108,21 @@
         ]
       ]
     },
+    "32": {
+      "title": "Fixed blocker line",
+      "body": "## Problem\n\nText.\n\n## Surface\n\n- `src/watch.mjs`\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n\nBlocked by: #90, other/project#7 and https://github.com/example/repo/issues/91.\n"
+    },
+    "33": {
+      "title": "Looser wording",
+      "body": "## Problem\n\nText.\n\n## Surface\n\n- `src/lock.mjs`\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n\nThis is not blocked by: #90\n\n- Blocked by: #90\n\n```text\nBlocked by: #90\n```\n"
+    },
     "41": {
       "title": "Planning section",
       "body": "## Problem\n\nText.\n\n## Surface\n\n- `docs/guide.md` \u00a7 \"Planning\"\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n"
     },
     "42": {
       "title": "Teardown section",
-      "body": "## Problem\n\nText.\n\n## Surface\n\n- `docs/guide.md` \u00a7 Teardown (the last step)\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n"
+      "body": "## Problem\n\nText.\n\n## Surface\n\n- `docs/guide.md` \u00a7 \"Teardown\" (the last step)\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n"
     },
     "43": {
       "title": "Same section again",
@@ -96,12 +141,56 @@
       "body": "## Problem\n\nText.\n\n## Surface\n\n- `tests/record-check.sh` \u00a7 \"Two\"\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n"
     },
     "47": {
-      "title": "Section not tied to the file",
-      "body": "## Problem\n\nText.\n\n## Surface\n\n- `docs/guide.md` \u00a7 Teardown and \u00a7 Planning\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n"
+      "title": "Two plain section marks",
+      "body": "## Problem\n\nText.\n\n## Surface\n\n- `docs/guide.md` \u00a7 Planning and \u00a7 Teardown\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n"
+    },
+    "48": {
+      "title": "Two sections in plain words",
+      "body": "## Problem\n\nText.\n\n## Surface\n\n- `docs/guide.md` \u00a7 Planning and Teardown\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n"
+    },
+    "49": {
+      "title": "Two quoted sections",
+      "body": "## Problem\n\nText.\n\n## Surface\n\n- `docs/guide.md` \u00a7 \"Planning\" and \"Teardown\"\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n"
+    },
+    "50": {
+      "title": "Oversized section",
+      "body": "## Problem\n\nText.\n\n## Surface\n\n- `src/lock.mjs`\n- `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` - `src/*.mjs` \n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n"
     },
     "51": {
       "title": "x | y `z`\r\n```\n- #1 \u202eevil @maintainer Closes #1 \ud83d\udfe9\ud83d\udfe6 <!-- long long long long long long long long long long long long long long long long long long long long ",
       "body": "## Problem\n\nText.\n\n## Surface\n\n- `src/```+injected.mjs`\n- `src/a|b.mjs`\n- `src/lock.mjs`\n```\n+ src/fenced.mjs can start\n```\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n"
+    },
+    "52": {
+      "title": "First name with spaces",
+      "body": "## Problem\n\nText.\n\n## Surface\n\n- `docs/Rule One.md`\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n"
+    },
+    "53": {
+      "title": "Second name with spaces",
+      "body": "## Problem\n\nText.\n\n## Surface\n\n- `docs/Rule Two.md`\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n"
+    },
+    "54": {
+      "title": "Bare name, no extension",
+      "body": "## Problem\n\nText.\n\n## Surface\n\n- LICENSE\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n"
+    },
+    "55": {
+      "title": "Same name in backticks",
+      "body": "## Problem\n\nText.\n\n## Surface\n\n- `LICENSE` and the `claim` step\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n"
+    },
+    "56": {
+      "title": "Bare glob",
+      "body": "## Problem\n\nText.\n\n## Surface\n\n- src/re*\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n"
+    },
+    "57": {
+      "title": "Emphasised path",
+      "body": "## Problem\n\nText.\n\n## Surface\n\n- **src/record.mjs**, in full\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n"
+    },
+    "58": {
+      "title": "Line range",
+      "body": "## Problem\n\nText.\n\n## Surface\n\n- `src/tier.mjs#L20-L30`\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n"
+    },
+    "59": {
+      "title": "Glob in backticks",
+      "body": "## Problem\n\nText.\n\n## Surface\n\n- `**/two/**`\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n"
     },
     "61": {
       "title": "Whole directory",
@@ -113,11 +202,11 @@
     },
     "63": {
       "title": "New file",
-      "body": "## Problem\n\nText.\n\n## Surface\n\n- `src/new-thing.mjs`\n- its tests\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n"
+      "body": "## Problem\n\nText.\n\n## Surface\n\n- `src/new-thing.mjs`\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n"
     },
     "64": {
       "title": "Same new file",
-      "body": "## Problem\n\nText.\n\n## Surface\n\n1. src/new-thing.mjs:12-30\n2. <https://github.com/example/repo/blob/main/src/lock.mjs>\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n"
+      "body": "## Problem\n\nText.\n\n## Surface\n\n1. src/new-thing.mjs:12-30\n2. `src/new-dir/` ([why](https://github.com/example/repo/issues/9))\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n"
     },
     "65": {
       "title": "Ambiguous name",
@@ -126,6 +215,22 @@
     "66": {
       "title": "Many files",
       "body": "## Problem\n\nText.\n\n## Surface\n\n- `src/lock.mjs`\n- `src/tier.mjs`\n- `src/record.mjs`\n- `src/watch.mjs`\n- `src/one/index.mjs`\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n"
+    },
+    "67": {
+      "title": "One entry without a path",
+      "body": "## Problem\n\nText.\n\n## Surface\n\n- `src/lock.mjs`\n- its callers\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n"
+    },
+    "68": {
+      "title": "A brace list",
+      "body": "## Problem\n\nText.\n\n## Surface\n\n- `src/tier.mjs` and `src/{record,watch}.mjs`\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n"
+    },
+    "69": {
+      "title": "A link to a file",
+      "body": "## Problem\n\nText.\n\n## Surface\n\n- `docs/map.md`, see [this](https://github.com/example/repo/blob/main/src/lock.mjs)\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n"
+    },
+    "70": {
+      "title": "A path in a subheading",
+      "body": "## Problem\n\nText.\n\n## Surface\n\n### src/watch.mjs\n- `docs/guide.md`\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n"
     },
     "71": {
       "title": "Same path elsewhere",
@@ -142,6 +247,44 @@
       "body": "## Problem\n\nText.\n\n## Surface\n\n- `src/lock.mjs`\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n",
       "labels": [
         "human"
+      ]
+    },
+    "90": {
+      "title": "An open prerequisite",
+      "body": "## Problem\n\nText.\n\n## Surface\n\n- `docs/lock.md`\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n"
+    },
+    "91": {
+      "title": "A closed prerequisite",
+      "body": "",
+      "state": "closed"
+    },
+    "101": {
+      "title": "Claimed",
+      "body": "## Problem\n\nText.\n\n## Surface\n\n- `src/lock.mjs`\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n",
+      "labels": [
+        "feature",
+        "claim:cla`ude|x"
+      ]
+    },
+    "102": {
+      "title": "In integration",
+      "body": "## Problem\n\nText.\n\n## Surface\n\n- `src/tier.mjs`\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n",
+      "labels": [
+        "stage:integration"
+      ]
+    },
+    "103": {
+      "title": "Parked",
+      "body": "## Problem\n\nText.\n\n## Surface\n\n- `docs/map.md`\n- its callers\n\n## Acceptance criteria\n\n- [ ] `src/criteria-only.mjs` is not a surface\n",
+      "labels": [
+        "parked"
+      ]
+    },
+    "104": {
+      "title": "Merge-ready",
+      "body": "No section.",
+      "labels": [
+        "merge-ready"
       ]
     }
   }
