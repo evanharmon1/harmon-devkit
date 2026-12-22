@@ -993,7 +993,7 @@ function ledgerEntriesForOrigin(originPath, beforeRound, ledger) {
 
 const FULL_SHA_RE = /^[0-9a-f]{40}$/;
 const GIT_OVERRIDE_ENV_RE =
-  /^GIT_(DIR|WORK_TREE|INDEX_FILE|COMMON_DIR|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|PREFIX)$/;
+  /^GIT_(DIR|WORK_TREE|INDEX_FILE|COMMON_DIR|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|PREFIX|(LITERAL|GLOB|NOGLOB|ICASE)_PATHSPECS)$/;
 const MAX_ALIGN_LINES = 100_000;
 const MAX_ALIGN_DP_CELLS = 2_000_000;
 const ALIGN_NEG_INF = -1_000_000_000;
@@ -1047,7 +1047,7 @@ function gitPlumbing(repoRoot, argv, { binary = false, input = undefined } = {})
   return {
     ok: !result.error && result.status === 0,
     status: result.status,
-    tooLarge: result.error?.code === "ENOBUFS",
+    tooLarge: result.error?.code === "ENOBUFS" && result.stdout?.length >= 32 * 1024 * 1024,
     stdout: result.stdout,
     stderr: result.stderr,
   };
@@ -1971,7 +1971,7 @@ function traceLineOriginInGit(finding, ledger, ctx, { stopAtRound = 1 } = {}) {
       if (
         !ledgerEntry ||
         (ledgerEntry.renamed_from ?? null) !== null ||
-        (!typeChanged && !sameLineNumberList(ledgerEntry.deleted_lines, [])) ||
+        !sameLineNumberList(ledgerEntry.deleted_lines, typeChanged ? [1] : []) ||
         !sameLineNumberList(ledgerEntry.added_lines, expectedAdded)
       ) {
         return { ok: false, reason: `change ledger conflicts with Git file addition for round ${r} at "${curPath}"` };

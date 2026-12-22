@@ -3263,6 +3263,7 @@ case "$STUB_DIFF: $* " in
 "no-blob:"*" cat-file blob "*) exit 1 ;;
 "no-one-blob:"*" cat-file blob $STUB_OID "*) exit 1 ;;
 "huge-blob:"*" cat-file blob "*) head -c 33600000 /dev/zero; exit 0 ;;
+"huge-error:"*" cat-file blob "*) head -c 33600000 /dev/zero >&2; exit 0 ;;
 "no-pair:"*" --name-status "*":(literal)"*) exit 1 ;;
 esac
 exec '${realGit}' "$@"
@@ -3291,6 +3292,8 @@ exec '${realGit}' "$@"
       ["no-one-blob", uniqueLine, oidOf(`${h1}:swap.js`)],
       ["no-one-blob", renamedLine, oidOf(`${h1}:deleted.md`)],
       ["no-pair", [...renamedLine, ...addedLine]],
+      // Error output that reaches the limit is a failure, not a large file.
+      ["huge-error", [...lineAnchors, ...uniqueLine]],
     ]) {
       Object.assign(process.env, { STUB_DIFF: mode, STUB_OID: oid });
       for (const [what, anchor] of affected) assertUndecided(verifyOne(anchor), `${what}: ${mode} answer`);
@@ -3345,6 +3348,22 @@ exec '${realGit}' "$@"
     if (file.endsWith(".bin")) continue;
     const moved = wideContext.useLedger.map((e) => (e.path === file ? { ...e, added_lines: [...e.added_lines, 99] } : e));
     assertUndecided(verifyOne({ path: file, line: 1 }, { ...wideContext, useLedger: moved }), `${file}: a ledger with other line numbers`);
+  }
+  for (const deleted_lines of [[], [2], [1, 2]]) {
+    const other = wideContext.useLedger.map((e) => (e.path === "typed.md" ? { ...e, deleted_lines } : e));
+    assertUndecided(verifyOne({ path: "typed.md", line: 1 }, { ...wideContext, useLedger: other }), `a type change that deleted ${JSON.stringify(deleted_lines)}`);
+  }
+  // The caller's pathspec settings must not change what Git is asked.
+  for (const name of ["LITERAL", "GLOB", "NOGLOB", "ICASE"].map((kind) => `GIT_${kind}_PATHSPECS`)) {
+    process.env[name] = "1";
+    try {
+      assertProven(verifyOne({ path: "untouched.md", line: 1 }), "original", `${name}: an untouched line`);
+      assertProven(verifyOne({ path: "both.md", line: 1 }), "round:2", `${name}: a line the fix added`);
+      assertProven(verifyOne({ path: "src" }), "original", `${name}: an untouched directory`);
+      assertDecided(verifyOne({ path: "SRC/a.js", line: 1 }), "round:2", `${name}: a path in the wrong case`);
+    } finally {
+      delete process.env[name];
+    }
   }
   assertProven(verifyOne({ path: "still.bin", line: 1 }, wideContext), "original", "a binary file no fix touched");
   assertProven(verifyOne({ path: "vendor" }, wideContext), "original", "a submodule no fix touched");
