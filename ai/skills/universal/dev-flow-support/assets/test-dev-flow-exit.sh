@@ -1726,7 +1726,7 @@ echo "== shifted-line provenance verification across trusted local Git history =
 SHIFT_TMP="${scratch}" node --input-type=module <<'JS'
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, writeFileSync, rmSync, unlinkSync } from "node:fs";
+import { mkdirSync, writeFileSync, rmSync, symlinkSync, unlinkSync } from "node:fs";
 import path from "node:path";
 import { applyVerification } from "./ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs";
 
@@ -3048,6 +3048,9 @@ for (const split of [false, true]) {
 {
   const { dir, commit, ledgerBetween } = createRepo("decided-origins");
   const twin = Array.from({ length: 8 }, (_, i) => `twin_${i + 1}();`);
+  for (const [link, target] of [["link-to-changed.md", "first.md"], ["link-to-untouched.md", "untouched.md"], ["link-to-directory", "src"]]) {
+    symlinkSync(target, path.join(dir, link));
+  }
   const swapped = ["p();", "b();", "a();", "q();"].join("\n") + "\n";
   const h1 = commit(
     {
@@ -3131,6 +3134,13 @@ for (const split of [false, true]) {
       assertDecided(verifyOne({ path: missing, provenance }, { useHeads: [h1, h2] }), "round:1", says(`${missing} in round 2`));
       assertDecided(verifyOne({ path: missing, provenance }, { useHeads: [h1, h2, h2], useLedger: ledgerBetween(1, h1, h2) }), "round:1", says(`${missing} after a round without a fix`));
       assertDecided(verifyOne({ path: missing, provenance }, { useHeads: [h1, h2, h3, h4] }), "round:3", says(`${missing} after a deletion`));
+    }
+    // A link is not followed: the file behind it may have changed.
+    for (const link of ["link-to-changed.md", "link-to-untouched.md", "link-to-directory", "link-to-directory/"]) {
+      const f = verifyOne({ path: link, provenance });
+      assertDecided(f, "round:2", says(link));
+      assert.match(f.provenanceReason, /is a symbolic link in the reviewed tree/);
+      assertDecided(verifyOne({ path: link, provenance }, { useHeads: [h1, h2] }), "round:1", says(`${link} in round 2`));
     }
     assertProven(verifyOne({ path: "never-existed.md", provenance }, { useHeads: [h1, h1], useLedger: [] }), "original", says("no fix changed anything yet"));
   }

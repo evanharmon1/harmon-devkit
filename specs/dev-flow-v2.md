@@ -380,11 +380,11 @@ where it can be tested:
   or copy), the origin is **decided**: the latest round whose fix could have
   introduced the finding. A finding with a path and no line is about the
   whole path, so it takes the latest round whose fix touched that path, and
-  is a proven `original` when none did. Where that path is not in the
-  reviewed tree (deleted, renamed, mistyped, several paths), it takes the
-  latest round whose fix changed anything. A decided origin is `verified` or
-  `corrected` like a proven one; its `verified_findings[]` entry carries a
-  `provenance_reason`, which a proven origin never has. A case the script
+  is a proven `original` when none did. Where that path is a symbolic link,
+  or is not in the reviewed tree (deleted, renamed, mistyped, several paths),
+  it takes the latest round whose fix changed anything. A decided origin is
+  `verified` or `corrected` like a proven one; its `verified_findings[]` entry
+  carries a `provenance_reason`, which a proven origin never has. A case the script
   cannot decide (missing, grafted or conflicting history, an exceeded
   budget, an unreadable diff) is logged `unverified`. An unverified finding
   **keeps its adjudicated priority for gating** — an unverified P1 still blocks `converged` and

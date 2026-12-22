@@ -1833,18 +1833,19 @@ function latestPossible(round, because) {
 
 // A finding without a line is about its whole path, or everything below it for
 // a directory. A path that is not in the reviewed tree (deleted, renamed away,
-// mistyped, a pattern, several paths) could be about any change, so there the
-// latest fix that changed anything counts. The ledger has no row for a deleted
-// file; it is compared with Git and never decides on its own.
+// mistyped, a pattern, several paths) could be about any change, and so could a
+// symbolic link, which is not followed: there the latest fix that changed
+// anything counts. The ledger has no row for a deleted file; it is compared
+// with Git and never decides on its own.
 function tracePathOriginInGit(finding, ledger, ctx, heads, stopAtRound) {
   const base = finding.path.replace(/\/$/, "");
-  let inTree = false;
+  let elsewhere = "is not in the reviewed tree";
   if (isSafeRepoPath(base)) {
     const found = gitPlumbing(ctx.repoRoot, ["ls-tree", "--full-tree", "-z", finding.reviewedHead, "--", `:(literal)${base}`]);
     if (!found.ok || found.stderr !== "") return { ok: false, reason: `could not look up "${finding.path}" in the reviewed tree` };
-    inTree = found.stdout !== "";
+    if (found.stdout !== "") elsewhere = found.stdout.startsWith("120000 ") ? "is a symbolic link in the reviewed tree" : null;
   }
-  const covers = (p) => !inTree || p === base || p.startsWith(`${base}/`);
+  const covers = (p) => elsewhere || p === base || p.startsWith(`${base}/`);
   const rows = (pairs) => pairs.map(([from, to]) => `${from ?? ""}\0${to}`).sort().join("\0\0");
   for (let r = finding.round - 1; r >= stopAtRound; r--) {
     const step = readStepNameStatus(ctx, heads[r - 1], heads[r]);
@@ -1854,7 +1855,7 @@ function tracePathOriginInGit(finding, ledger, ctx, heads, stopAtRound) {
       return { ok: false, reason: `change ledger conflicts with Git history for round ${r}` };
     }
     if ([...step.byDest.keys(), ...step.removedSources].some(covers)) {
-      const because = inTree ? `that fix touched "${finding.path}"` : `"${finding.path}" is not in the reviewed tree`;
+      const because = elsewhere ? `"${finding.path}" ${elsewhere}` : `that fix touched "${finding.path}"`;
       return { ok: false, reason: because, ...latestPossible(r, `the finding names no line and ${because}`) };
     }
   }

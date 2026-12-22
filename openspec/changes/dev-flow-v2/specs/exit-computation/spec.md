@@ -188,12 +188,12 @@ verified provenance without disappearing from total counts.
 
 #### Scenario: A finding names a path and no line
 
-- **WHEN** the path is in the reviewed tree
+- **WHEN** the path is a file or directory in the reviewed tree
 - **THEN** computation uses the latest round whose fix touched the path, or a proven `original` when none did
 
-#### Scenario: A finding names a path that is not in the reviewed tree
+#### Scenario: A finding names a symbolic link or a path that is not in the reviewed tree
 
-- **WHEN** a finding without a line names a deleted, renamed, mistyped or combined path
+- **WHEN** a finding without a line names a symbolic link, or a deleted, renamed, mistyped or combined path
 - **THEN** computation uses the latest round whose fix changed anything, and the path alone never proves `original`
 
 #### Scenario: Unreadable or incomplete history prevents mechanical attribution
