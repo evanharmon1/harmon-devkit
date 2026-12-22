@@ -2710,6 +2710,161 @@ for (const bad of invalidValues) {
 console.log("  ✓ full-gate run budget and gate concurrency reader, bounds, defaults, overrides, and CLI checks passed");
 NODE
 
+echo "==> toml-lite refuses malformed numbers and preserves valid decimal TOML forms (#2544)"
+node --input-type=module - "$support/devflow-policy.mjs" "$support/lib/toml-lite.mjs" "$fixtures/policy.toml" "$fixtures/agent-registry.json" "$scratch" <<'NODE'
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { readFileSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+const [policyModulePath, tomlModulePath, v2PolicyPath, registryPath, scratchDir] = process.argv.slice(2);
+const { parseToml, TomlError } = await import(pathToFileURL(tomlModulePath));
+
+// 1. Malformed numbers fed directly as raw TOML text must be refused with TomlError naming the line.
+// Covers empty exponents (including #731's 2e, 1e+, 1e-), trailing signs, trailing non-numeric chars,
+// trailing dots, leading zeros, misplaced underscores, and non-decimal forms outside this subset.
+const refusedCases = [
+  ["empty exponent 30e", "v = 30e\n", 1, /^line 1: malformed number$/],
+  ["empty exponent 30E", "v = 30E\n", 1, /^line 1: malformed number$/],
+  ["empty exponent 30e+", "v = 30e+\n", 1, /^line 1: malformed number$/],
+  ["empty exponent 30e-", "v = 30e-\n", 1, /^line 1: malformed number$/],
+  ["empty exponent 2e (#731)", "v = 2e\n", 1, /^line 1: malformed number$/],
+  ["empty exponent 1e+ (#731)", "v = 1e+\n", 1, /^line 1: malformed number$/],
+  ["empty exponent 1e- (#731)", "v = 1e-\n", 1, /^line 1: malformed number$/],
+  ["empty exponent with underscore 30e_", "v = 30e_\n", 1, /^line 1: malformed number$/],
+  ["empty exponent with sign+underscore 30e+_", "v = 30e+_\n", 1, /^line 1: malformed number$/],
+  ["trailing sign 30+", "v = 30+\n", 1, /^line 1: malformed number$/],
+  ["trailing sign 30-", "v = 30-\n", 1, /^line 1: malformed number$/],
+  ["trailing sign with digits 30+1", "v = 30+1\n", 1, /^line 1: malformed number$/],
+  ["trailing sign with digits 30-1", "v = 30-1\n", 1, /^line 1: malformed number$/],
+  ["bare sign +", "v = +\n", 1, /^line 1: malformed number$/],
+  ["bare sign -", "v = -\n", 1, /^line 1: malformed number$/],
+  ["sign followed by underscore +_", "v = +_\n", 1, /^line 1: malformed number$/],
+  ["sign followed by underscore -_", "v = -_\n", 1, /^line 1: malformed number$/],
+  ["trailing non-numeric 30abc", "v = 30abc\n", 1, /^line 1: malformed number$/],
+  ["trailing non-numeric 30.5abc", "v = 30.5abc\n", 1, /^line 1: malformed number$/],
+  ["trailing non-numeric 30e2abc", "v = 30e2abc\n", 1, /^line 1: malformed number$/],
+  ["trailing non-numeric before assignment 30abc = 1", "v = 30abc = 1\n", 1, /^line 1: malformed number$/],
+  ["trailing non-numeric in array [30abc]", "v = [30abc]\n", 1, /^line 1: malformed number$/],
+  ["trailing dot 30.", "v = 30.\n", 1, /^line 1: malformed number$/],
+  ["trailing dot with identifier 30.foo", "v = 30.foo\n", 1, /^line 1: malformed number$/],
+  ["double dot 30.1.2", "v = 30.1.2\n", 1, /^line 1: malformed number$/],
+  ["leading zero 01", "v = 01\n", 1, /^line 1: malformed number$/],
+  ["leading zero 012", "v = 012\n", 1, /^line 1: malformed number$/],
+  ["signed leading zero +01", "v = +01\n", 1, /^line 1: malformed number$/],
+  ["signed leading zero -012", "v = -012\n", 1, /^line 1: malformed number$/],
+  ["trailing underscore 1_", "v = 1_\n", 1, /^line 1: malformed number$/],
+  ["double underscore 1__0", "v = 1__0\n", 1, /^line 1: malformed number$/],
+  ["underscore before dot 1_.0", "v = 1_.0\n", 1, /^line 1: malformed number$/],
+  ["underscore after dot 1._0", "v = 1._0\n", 1, /^line 1: malformed number$/],
+  ["underscore before exponent 1_e2", "v = 1_e2\n", 1, /^line 1: malformed number$/],
+  ["underscore after exponent 1e_2", "v = 1e_2\n", 1, /^line 1: malformed number$/],
+  ["trailing underscore in exponent 1e2_", "v = 1e2_\n", 1, /^line 1: malformed number$/],
+  ["hex literal stays refused", "v = 0xdeadbeef\n", 1, /^line 1: malformed number$/],
+  ["octal literal stays refused", "v = 0o755\n", 1, /^line 1: malformed number$/],
+  ["binary literal stays refused", "v = 0b1101\n", 1, /^line 1: malformed number$/],
+  ["signed +inf stays refused", "v = +inf\n", 1, /^line 1: malformed number$/],
+  ["signed -inf stays refused", "v = -inf\n", 1, /^line 1: malformed number$/],
+  ["signed +nan stays refused", "v = +nan\n", 1, /^line 1: malformed number$/],
+  ["bare inf stays refused", "v = inf\n", 1, /^line 1: expected a value, got bareword$/],
+  ["bare nan stays refused", "v = nan\n", 1, /^line 1: expected a value, got bareword$/],
+  ["non-line-1 empty exponent", "ok = 1\n# comment\nbad = 30e+\n", 3, /^line 3: malformed number$/],
+  ["non-line-1 trailing non-numeric", "a = 1\nb = 2\nc = 30abc\nd = 4\n", 3, /^line 3: malformed number$/],
+  ["non-line-1 trailing sign", "a = 1\nb = 30-\n", 2, /^line 2: malformed number$/],
+];
+
+for (const [label, src, lineNo, pattern] of refusedCases) {
+  assert.throws(
+    () => parseToml(src),
+    (err) => {
+      assert.ok(err instanceof TomlError, `${label}: expected TomlError, got ${err?.constructor?.name}`);
+      assert.match(err.message, pattern, `${label}: expected message matching ${pattern}, got "${err.message}"`);
+      assert.ok(err.message.includes(`line ${lineNo}:`), `${label}: expected line ${lineNo} in "${err.message}"`);
+      return true;
+    },
+    `${label}: malformed number must be refused`,
+  );
+}
+
+// 2. Valid decimal TOML numbers (integers, signed integers, digit-group underscores, floats, exponents,
+// including #731's 2e5, 1e+3, 1e-2) must parse to exact values with expected integer vs float status.
+// Tuple: [label, rawToml, expectedValue, expectNonIntegerFloat]
+const acceptedCases = [
+  ["integer 0", "v = 0\n", 0, false],
+  ["integer 0 at EOF", "v = 0", 0, false],
+  ["integer 42", "v = 42\n", 42, false],
+  ["integer before comment", "v = 42#comment\n", 42, false],
+  ["signed integer +42", "v = +42\n", 42, false],
+  ["signed integer -42", "v = -42\n", -42, false],
+  ["signed zero +0", "v = +0\n", 0, false],
+  ["signed zero -0", "v = -0\n", -0, false],
+  ["digit-group underscores 1_000_000", "v = 1_000_000\n", 1000000, false],
+  ["digit-group underscores 1_2_3", "v = 1_2_3\n", 123, false],
+  ["float 3.14", "v = 3.14\n", 3.14, true],
+  ["float +1.0", "v = +1.0\n", 1, false],
+  ["float -0.01", "v = -0.01\n", -0.01, true],
+  ["float with underscores 1_000.5_0", "v = 1_000.5_0\n", 1000.5, true],
+  ["float with fractional underscores 0.0_1", "v = 0.0_1\n", 0.01, true],
+  ["exponent 2e5 (#731)", "v = 2e5\n", 200000, false],
+  ["exponent 1e+3 (#731)", "v = 1e+3\n", 1000, false],
+  ["exponent 1e-2 (#731)", "v = 1e-2\n", 0.01, true],
+  ["exponent 5e+22", "v = 5e+22\n", 5e22, false],
+  ["exponent 1e06", "v = 1e06\n", 1000000, false],
+  ["exponent -2E-2", "v = -2E-2\n", -0.02, true],
+  ["float+exponent 6.626e-34", "v = 6.626e-34\n", 6.626e-34, true],
+  ["exponent with underscores 1e1_0", "v = 1e1_0\n", 10000000000, false],
+  ["exponent with leading-zero exponent 1e0_5", "v = 1e0_5\n", 100000, false],
+];
+
+for (const [label, src, expectedValue, expectNonIntegerFloat] of acceptedCases) {
+  const parsed = parseToml(src);
+  assert.equal(typeof parsed.v, "number", `${label}: expected number`);
+  assert.ok(Object.is(parsed.v, expectedValue), `${label}: expected ${Object.is(expectedValue, -0) ? "-0" : expectedValue}, got ${parsed.v}`);
+  assert.equal(!Number.isInteger(parsed.v), expectNonIntegerFloat, `${label}: unexpected float/integer classification`);
+}
+
+// Valid boundary delimiters: comma, closing bracket, closing brace, comment, whitespace.
+{
+  const parsed = parseToml("arr = [1,2.5,-3e+1,1_000]\ntbl = {a=1,b=2.5,c=1e-2}\ncommented = 7#ok\n");
+  assert.deepEqual(parsed.arr, [1, 2.5, -30, 1000]);
+  assert.equal(parsed.tbl.a, 1);
+  assert.equal(parsed.tbl.b, 2.5);
+  assert.equal(parsed.tbl.c, 0.01);
+  assert.equal(parsed.commented, 7);
+}
+
+// 3. End-to-end CLI check: devflow-policy.mjs resolve refuses raw policy text with malformed numbers.
+{
+  const targetsFile = path.join(scratchDir, "malformed-number-targets.json");
+  writeFileSync(targetsFile, JSON.stringify(["verify", "check", "security:secrets", "security", "challenge", "review"]));
+  const baseText = readFileSync(v2PolicyPath, "utf8").trimEnd();
+  const baseLines = baseText.split("\n").length;
+  for (const [tag, rawLiteral] of [
+    ["30e", "30e"],
+    ["30e-plus", "30e+"],
+    ["30-plus", "30+"],
+    ["30abc", "30abc"],
+  ]) {
+    const policyFile = path.join(scratchDir, `malformed-number-${tag}.toml`);
+    const expectedLine = baseLines + 3;
+    writeFileSync(policyFile, `${baseText}\n\n[session_defaults]\nstatus_board_cadence_minutes = ${rawLiteral}\n`);
+    const res = spawnSync(process.execPath, [
+      policyModulePath, "resolve", "--policy", policyFile, "--registry", registryPath,
+      "--task-targets", targetsFile, "--json",
+    ], { encoding: "utf8" });
+    assert.notEqual(res.status, 0, `CLI resolve with ${rawLiteral} must exit non-zero, got ${res.status}`);
+    assert.equal(res.status, 2, `CLI resolve with ${rawLiteral} must exit 2 (parse error), got ${res.status}`);
+    assert.match(
+      res.stderr,
+      new RegExp(`line ${expectedLine}: malformed number`),
+      `CLI stderr for ${rawLiteral} must name line ${expectedLine}: malformed number, got: ${res.stderr}`,
+    );
+  }
+}
+console.log("  ✓ toml-lite malformed-number refusals, valid decimal forms, and CLI resolve checks passed");
+NODE
+
 if [ "$fail" -ne 0 ]; then
     exit 1
 fi
