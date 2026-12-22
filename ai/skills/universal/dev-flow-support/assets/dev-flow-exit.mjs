@@ -1355,7 +1355,7 @@ function readStepNameStatus(ctx, fromSha, toSha) {
   }
   const res = gitPlumbing(ctx.repoRoot, [
     "-c", "core.quotePath=false",
-    "diff", "--no-ext-diff", "--no-color", "--no-textconv", "-M", "--name-status", "-z",
+    "diff", "--no-ext-diff", "--no-color", "--no-textconv", "--ignore-submodules=none", "-M", "--name-status", "-z",
     fromSha, toSha,
   ]);
   if (!res.ok) {

@@ -3371,6 +3371,31 @@ exec '${realGit}' "$@"
   assertDecided(inSubmodule, "round:2", "a line of a submodule");
   assert.match(inSubmodule.provenanceReason, /"vendor" is not a regular file/);
 
+  // A setting that hides submodule changes never makes a moved submodule a
+  // proven original. A ledger written under that setting lacks the change.
+  for (const hiddenBy of ["nothing", "diff.ignoreSubmodules", ".gitmodules"]) {
+    const { dir: sub, commit: commitSub, ledgerBetween: ledgerSub } = createRepo(`moved-submodule-${hiddenBy}`);
+    const inSub = (...args) => execFileSync("git", args, { cwd: sub, env: gitEnv, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+    const first = commitSub({ "file.md": "one\n" }, "feat: a commit to point at");
+    const ignore = hiddenBy === ".gitmodules" ? "\tignore = all\n" : "";
+    writeFileSync(path.join(sub, ".gitmodules"), `[submodule "vendor"]\n\tpath = vendor\n\turl = ./vendor\n${ignore}`);
+    inSub("add", ".gitmodules");
+    const pointAt = (target, parent) => {
+      inSub("update-index", "--add", "--cacheinfo", `160000,${target},vendor`);
+      return inSub("commit-tree", "-m", "point the submodule", "-p", parent, inSub("write-tree"));
+    };
+    const s1 = pointAt(first, first);
+    const s2 = pointAt(s1, s1);
+    const complete = ledgerSub(1, s1, s2);
+    if (hiddenBy === "diff.ignoreSubmodules") inSub("config", "diff.ignoreSubmodules", "all");
+    const written = ledgerSub(1, s1, s2);
+    assert.equal(written.length, hiddenBy === "nothing" ? 1 : 0, `fixture precondition: ${hiddenBy} hides the change from the ledger`);
+    const verifySub = (useLedger) => verifyOne({ path: "vendor" }, { useLedger, useHeads: [s1, s2], repoRoot: sub });
+    if (hiddenBy === "nothing") assertDecided(verifySub(written), "round:1", "a moved submodule");
+    else assertUndecided(verifySub(written), `a moved submodule hidden by ${hiddenBy}`);
+    if (hiddenBy === "diff.ignoreSubmodules") assertDecided(verifySub(complete), "round:1", "a hidden submodule change with a complete ledger");
+  }
+
   // 9f. A decided origin, or a path that is only untouched, proves no repeat.
   for (const [context, earlier, later, why] of [
     [main, { path: "swap.js", line: 3 }, { path: "swap.js", line: 2 }, /multiple equal-cost alignments/],
