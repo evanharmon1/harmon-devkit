@@ -1,0 +1,242 @@
+#!/usr/bin/env node
+// Session intake for /orchestrate. Read-only: it resolves defaults, prints the questions, the
+// session card and the pin strings. The agent asks the questions; this script asks nothing.
+//   intake.mjs questions [--rigor LEVEL] [--slate ID] [--unattended]   JSON: the gate, scope and
+//       rigor questions; with --rigor the remaining groups, their defaults resolved at that rigor
+//   intake.mjs card (--answers FILE | --unattended) [--slate ID] [--at YYYY-MM-DD]   the card
+//   intake.mjs pins (--answers FILE | --unattended) [--slate ID] [--at YYYY-MM-DD]
+//       JSON array for the genesis input's plan.policy.operator_pins
+//   intake.mjs resume --slate ID   the card of a slate that already has a plan, from its pins
+// Every command takes --repo-root DIR (default: the current directory).
+// FILE holds {"mode": "defaults"|"last-slate"|"customize", "answers": {question id: value}}.
+// Exit 0 printed, 1 refused, 2 usage.
+import { existsSync, readFileSync, readdirSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { PolicyError, readBranchPolicy, resolvePolicy, resolveSessionDefaults } from '../../dev-flow-support/assets/devflow-policy.mjs'
+import { Refusal, UsageError, canonicalJson, originRepository, parseFlags, readJson, requireId, runCli, stateRoot } from '../../dev-flow-support/assets/run-record.mjs'
+
+const { gate, questions } = JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'intake-questions.json'), 'utf8'))
+const FIRST_GROUPS = ['scope', 'rigor']
+const MODES = { defaults: 'defaults accepted', 'last-slate': 'same as the last slate', customize: 'customized', unattended: 'unattended, every value from policy' }
+// Letters, digits, spaces and plain punctuation: no line break, control or format character,
+// quote, brace, backtick, mention or HTML can enter a pin or the pull request body through an answer.
+const TEXT = /^[\p{L}\p{N}][\p{L}\p{N} .,:;#/()+_'=&%-]{0,199}$/u
+const MAX_COUNT = 100
+
+const comparable = (value) => canonicalJson(Array.isArray(value) ? [...value].sort() : value)
+const same = (a, b) => comparable(a) === comparable(b)
+
+function describe(value) {
+  if (value === null) return 'unbounded'
+  if (typeof value === 'boolean') return value ? 'yes' : 'no'
+  if (Array.isArray(value)) return value.join(', ') || 'none'
+  if (typeof value === 'object') return Object.entries(value).map(([key, item]) => `${key} ${describe(item)}`).join('; ')
+  return String(value)
+}
+
+function policyAt(repoRoot, rigor) {
+  try {
+    const document = readBranchPolicy(join(repoRoot, '.devflow.toml'))
+    const policy = resolvePolicy(document, rigor === undefined ? {} : { rigor })
+    const { integration } = policy.stages
+    integration.finder ??= integration.finders.map((id) => ({ id, gates: true }))
+    return { document, policy }
+  } catch (error) {
+    if (error instanceof PolicyError) throw new Refusal(error.message)
+    throw error
+  }
+}
+
+// "a.b" reads a key, "list[flag].id" the ids of the entries whose flag is true.
+function lookup(policy, path) {
+  return path.split('.').reduce((value, part) => {
+    if (Array.isArray(value)) return value.map((entry) => entry[part])
+    const [, key, flag] = /^(\w+)(?:\[(\w+)\])?$/.exec(part)
+    if (value === null || typeof value !== 'object' || value[key] === undefined) throw new Refusal(`the resolved policy has no key ${path}`)
+    return flag ? value[key].filter((entry) => entry[flag] === true) : value[key]
+  }, policy)
+}
+
+function defaultOf(question, policy) {
+  const { policy: source, value } = question.default
+  if (source === undefined) return value
+  return Array.isArray(source) ? Object.fromEntries(source.map((path) => [path.split('.').at(-1), lookup(policy, path)])) : lookup(policy, source)
+}
+
+const optionsOf = (question, policy) => question.options ?? lookup(policy, question.options_from).map((value) => ({ value, label: value }))
+
+function checkAnswer(question, value, policy) {
+  const refuse = (why) => { throw new Refusal(`answer to ${question.id}: ${why}`) }
+  const table = /^session_defaults\.(\w+)$/.exec(question.default.policy)
+  if (table) {
+    // The policy reader owns these values, so the answer meets the same limits as the file.
+    try { resolveSessionDefaults({ session_defaults: { ...policy.session_defaults, [table[1]]: value } }) }
+    catch (error) { if (error instanceof PolicyError) refuse(error.message); throw error }
+    return
+  }
+  if (question.count) {
+    if (!Number.isSafeInteger(value) || value < 1 || value > MAX_COUNT) refuse(`must be a whole number from 1 to ${MAX_COUNT}`)
+    return
+  }
+  const allowed = optionsOf(question, policy).map((option) => option.value)
+  if (question.subset) {
+    if (!Array.isArray(value) || new Set(value).size !== value.length || value.some((entry) => !allowed.includes(entry))) refuse(`must list some of: ${allowed.join(', ')}`)
+    const missing = lookup(policy, 'stages.integration.finder[gates].id').filter((id) => !value.includes(id))
+    if (missing.length) refuse(`the policy requires ${missing.join(', ')}`)
+    return
+  }
+  if (allowed.includes(value)) return
+  if (!question.free_text) refuse(`must be one of: ${allowed.join(', ')}`)
+  if (typeof value !== 'string' || !TEXT.test(value)) refuse('must be one line of at most 200 letters, digits, spaces and plain punctuation')
+}
+
+const pinOf = (name, data) => `intake ${name} = ${JSON.stringify(data)}`
+
+// Only an exact re-serialization counts, so a pin that merely resembles one is refused.
+export function readPins(pins) {
+  const found = new Map()
+  for (const pin of pins.filter((entry) => /^\s*intake\b/i.test(entry))) {
+    const match = /^intake ([a-z-]+) = (.*)$/.exec(pin)
+    let data
+    try { data = JSON.parse(match[2]) } catch { /* refused below */ }
+    if (!data || pinOf(match[1], data) !== pin || found.has(match[1])) throw new Refusal(`malformed or repeated intake pin: ${JSON.stringify(pin)}`)
+    found.set(match[1], data)
+  }
+  const marker = found.get('recorded') ?? null
+  found.delete('recorded')
+  for (const [id, data] of found) if (data.answer === undefined || data.default === undefined) throw new Refusal(`malformed intake pin: ${id}`)
+  if (marker && (!Object.hasOwn(MODES, marker.mode) || !/^\d{4}-\d{2}-\d{2}$/.test(marker.at))) throw new Refusal('malformed intake marker')
+  return { marker, answers: found }
+}
+
+function planOf(root, slate) {
+  const file = join(root, 'slates', slate, 'plan.json')
+  return existsSync(file) ? readJson(file, file).revisions : null
+}
+
+// The newest plan of this repository, by its first revision, without solo runs and this slate.
+// A plan that cannot be read only withdraws the option; the other two answers still work.
+function lastSlate(repoRoot, current) {
+  try { return newestSlate(repoRoot, current) }
+  catch (error) { return { unavailable: `the last slate cannot be read: ${error.message}` } }
+}
+
+function newestSlate(repoRoot, current) {
+  const { root } = stateRoot(repoRoot)
+  const directory = join(root, 'slates')
+  const repo = originRepository(repoRoot)
+  const slates = []
+  for (const id of existsSync(directory) ? readdirSync(directory) : []) {
+    if (id === current || id.startsWith('solo-')) continue
+    const revisions = planOf(root, id)
+    if (revisions?.at(-1).plan.repo?.toLowerCase() !== repo) continue
+    slates.push({ id, at: revisions[0].at, pins: revisions.at(-1).plan.policy.operator_pins })
+  }
+  const last = slates.sort((a, b) => Date.parse(a.at) - Date.parse(b.at)).at(-1)
+  if (!last) return { unavailable: 'this clone holds no earlier slate for this repository' }
+  const { marker, answers } = readPins(last.pins)
+  if (!marker) return { id: last.id, at: last.at, unavailable: `slate ${last.id} (${last.at.slice(0, 10)}) recorded no intake answers` }
+  const reusable = questions.filter(({ id, per_slate }) => !per_slate && answers.has(id))
+  return { id: last.id, at: last.at, answers: Object.fromEntries(reusable.map(({ id }) => [id, answers.get(id).answer])) }
+}
+
+function printQuestions(repoRoot, args) {
+  const revisions = args.slate === undefined ? null : planOf(stateRoot(repoRoot).root, requireId('slate', args.slate))
+  if (args.unattended || revisions) return { status: args.unattended ? 'unattended' : 'planned', questions: [] }
+  const { document, policy } = policyAt(repoRoot, args.rigor)
+  const last = lastSlate(repoRoot, args.slate)
+  const caps = (level) => {
+    const { rounds } = document === null ? policy : resolvePolicy(document, { rigor: level })
+    return `${level}: at most ${rounds.challenge} challenge, ${rounds.review} review, ${rounds.integration} integration and ${rounds.remediation} fix rounds`
+  }
+  const shown = questions.filter(({ group }) => FIRST_GROUPS.includes(group) === (args.rigor === undefined)).map((question) => {
+    const value = defaultOf(question, policy)
+    const { default: source, options, options_from: from, ...rest } = question
+    return { ...rest,
+      options: optionsOf(question, policy).map((option) => ({ ...option,
+        ...(question.id === 'rigor' ? { label: caps(option.value) } : {}),
+        recommended: option.value === 'default' || (question.subset ? value.includes(option.value) : same(option.value, value)) })),
+      default: value, default_text: describe(value), default_source: source.policy ?? source.no_policy_value,
+      ...(last.answers && Object.hasOwn(last.answers, question.id) ? { last_slate_answer: last.answers[question.id] } : {}) }
+  })
+  if (args.rigor !== undefined) return { status: 'ask', questions: shown }
+  const offered = gate.options.filter(({ value }) => value !== 'last-slate' || last.answers)
+  return { status: 'ask', gate: { ...gate, options: offered }, last_slate: last, questions: shown }
+}
+
+function readSession(repoRoot, args) {
+  const at = args.at ?? new Date().toISOString().slice(0, 10)
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(at)) throw new UsageError('--at must be YYYY-MM-DD')
+  if ((args.answers === undefined) !== Boolean(args.unattended)) throw new UsageError('give exactly one of --answers and --unattended')
+  const { mode, answers = {}, ...extra } = args.unattended ? { mode: 'unattended' } : readJson(resolve(args.answers), '--answers')
+  if ((!args.unattended && !gate.options.some(({ value }) => value === mode)) || Object.keys(extra).length ||
+      !answers || typeof answers !== 'object' || Array.isArray(answers)) throw new Refusal('--answers must hold a mode from the gate question and an answers object')
+  const unknown = Object.keys(answers).filter((id) => !questions.some((question) => question.id === id))
+  if (unknown.length) throw new Refusal(`unknown question: ${unknown.map((id) => JSON.stringify(id)).join(', ')}`)
+  let from
+  let given = answers
+  if (mode === 'last-slate') {
+    const last = lastSlate(repoRoot, args.slate)
+    if (!last.answers) throw new Refusal(last.unavailable)
+    from = last.id
+    given = { ...last.answers, ...answers }
+  }
+  given = Object.fromEntries(Object.entries(given).filter(([, value]) => value !== 'default'))
+  const base = policyAt(repoRoot)
+  if (given.rigor !== undefined) checkAnswer(questions.find(({ id }) => id === 'rigor'), given.rigor, base.policy)
+  const { document, policy } = policyAt(repoRoot, given.rigor)
+  const rows = questions.map((question) => {
+    const fallback = defaultOf(question, question.id === 'rigor' ? base.policy : policy)
+    if (!Object.hasOwn(given, question.id)) return { question, value: fallback, fallback, changed: false }
+    const value = given[question.id]
+    checkAnswer(question, value, policy)
+    return { question, value, fallback, changed: !same(value, fallback) }
+  })
+  const row = (id) => rows.find(({ question }) => question.id === id)
+  const [lanes, flight] = [row('parallel-lanes'), row('in-flight')]
+  if (flight.value < lanes.value) throw new Refusal(`in-flight ${flight.value} is below parallel-lanes ${lanes.value}; answer in-flight with at least ${lanes.value}`)
+  if (row('gating-bots').value.some((id) => !row('review-bots').value.includes(id))) throw new Refusal('gating-bots names a bot that review-bots leaves out')
+  const envelope = Object.entries(document?.breadth ?? {}).find(([, table]) =>
+    table.max_parallel_agents === lanes.value && (table.max_in_flight ?? table.max_parallel_agents) === flight.value)
+  for (const entry of [lanes, flight].filter(({ changed }) => changed)) {
+    entry.note = envelope ? `the policy's ${envelope[0]} envelope has both limits` : 'no policy envelope has these limits, so the orchestrator keeps this one itself'
+  }
+  return { marker: { at, mode, ...(from ? { from } : {}) }, rows }
+}
+
+function card({ marker, rows }, footer = []) {
+  const lines = [`Session card: ${MODES[marker.mode]}${marker.from ? ` (${marker.from})` : ''}, ${marker.at}`, '* marks a value that differs from its default']
+  let group
+  for (const { question, value, fallback, changed, note } of rows) {
+    if (question.group !== group) lines.push('', (group = question.group))
+    lines.push(`${changed ? '*' : ' '} ${question.id}: ${describe(value)}${changed ? ` (default ${describe(fallback)})` : ''}${note ? `; ${note}` : ''}`)
+  }
+  return [...lines, ...footer].join('\n')
+}
+
+function resume(repoRoot, slate) {
+  const revisions = planOf(stateRoot(repoRoot).root, requireId('slate', slate))
+  if (!revisions) throw new Refusal(`slate ${slate} has no plan`)
+  const { marker, answers } = readPins(revisions.at(-1).plan.policy.operator_pins)
+  if (!marker) return `Slate ${slate} was never asked: its plan records no intake. Follow the plan's own policy and pins.`
+  const rows = [...answers].map(([id, pin]) => ({ value: pin.answer, fallback: pin.default, changed: true,
+    question: questions.find((question) => question.id === id) ?? { id, group: 'no longer asked' } }))
+  return card({ marker, rows }, ['', 'Every other setting is at its default. Do not ask again.'])
+}
+
+function main([command, ...rest]) {
+  const args = parseFlags(rest, new Set(['answers', 'at', 'repo-root', 'rigor', 'slate']), new Set(['unattended']))
+  const repoRoot = resolve(args['repo-root'] ?? '.')
+  if (command === 'questions') return JSON.stringify(printQuestions(repoRoot, args), null, 2)
+  if (command === 'card') return card(readSession(repoRoot, args))
+  if (command === 'pins') {
+    const { marker, rows } = readSession(repoRoot, args)
+    const changed = rows.filter((entry) => entry.changed).map(({ question, value, fallback }) => pinOf(question.id, { answer: value, default: fallback }))
+    return JSON.stringify([pinOf('recorded', marker), ...changed], null, 2)
+  }
+  if (command === 'resume') return resume(repoRoot, args.slate)
+  throw new UsageError('intake.mjs questions|card|pins|resume (see the header)')
+}
+
+runCli(main)

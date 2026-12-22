@@ -1,0 +1,243 @@
+#!/usr/bin/env bash
+# Offline tests for intake.mjs and intake-questions.json: the real command in a scratch clone
+# whose policy differs from every built-in default, so a copied literal cannot pass.
+set -euo pipefail
+asset_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+node --input-type=module - "$asset_dir" <<'NODE'
+import assert from 'node:assert/strict'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { execFileSync, spawnSync } from 'node:child_process'
+
+const assets = process.argv[2]
+process.argv[1] = assets
+const { DEFAULT_SESSION_DEFAULTS, SESSION_DEFAULT_ENUMS } = await import(join(assets, '../../dev-flow-support/assets/devflow-policy.mjs'))
+const catalogue = JSON.parse(readFileSync(join(assets, 'intake-questions.json'), 'utf8'))
+const byId = Object.fromEntries(catalogue.questions.map((question) => [question.id, question]))
+const repo = mkdtempSync(join(tmpdir(), 'intake-'))
+let failed = 0
+// Every check runs, so one failure does not hide the others.
+function check(name, body) {
+  try { body(); console.log(`PASS: ${name}`) } catch (error) { failed += 1; console.log(`FAIL: ${name}: ${error.message}`) }
+}
+
+const SESSION = {
+  dispatch_order: 'smallest', refill_freed_slot: false, mid_session_additions: 'ask', on_usage_limit: 'wrap-up',
+  follow_up_filing: 'ask-each-time', always_ask: ['scope-changes', 'cap-overrides', 'family-fallback'],
+  lane_permission_prompts: 'ask-operator', escalation_channel: 'chat-only',
+  teardown_after_merge: { branches: false, worktrees: true, tabs: false }, run_retro: false,
+  status_board_cadence_minutes: 45, status_board_style: 'table-only',
+}
+const toml = (value) => value && typeof value === 'object' && !Array.isArray(value)
+  ? `{ ${Object.entries(value).map(([key, item]) => `${key} = ${item}`).join(', ')} }` : JSON.stringify(value)
+const shipped = readFileSync(join(assets, '../../../../../.devflow.toml'), 'utf8')
+  .replace(/^\[session_defaults\]\n(?:(?!\[).*\n)*/m, '')
+writeFileSync(join(repo, '.devflow.toml'),
+  `${shipped}\n[session_defaults]\n${Object.entries(SESSION).map(([key, value]) => `${key} = ${toml(value)}`).join('\n')}\n`)
+execFileSync('git', ['init', '-q', repo])
+execFileSync('git', ['-C', repo, 'remote', 'add', 'origin', 'https://github.com/Example/Repo'])
+
+function run(...args) {
+  const result = spawnSync(process.execPath, [join(assets, 'intake.mjs'), ...args, '--repo-root', repo], { encoding: 'utf8' })
+  assert.doesNotMatch(result.stderr, /TypeError|\n\s+at /, 'an input error leaked a stack trace')
+  return result
+}
+function ok(...args) {
+  const result = run(...args)
+  assert.equal(result.status, 0, result.stderr)
+  return result.stdout
+}
+function refused(pattern, ...args) {
+  const result = run(...args)
+  assert.equal(result.status, 1, `expected a refusal: ${result.stdout}`)
+  assert.equal(result.stdout, '')
+  assert.match(result.stderr, pattern)
+}
+let files = 0
+function answers(given, mode = 'customize') {
+  const file = join(repo, `answers-${files += 1}.json`)
+  writeFileSync(file, JSON.stringify({ mode, answers: given }))
+  return ['--answers', file, '--at', '2026-12-22']
+}
+function slate(id, at, pins, planRepo = 'example/repo') {
+  mkdirSync(join(repo, '.git/dev-flow-v2/slates', id), { recursive: true })
+  writeFileSync(join(repo, '.git/dev-flow-v2/slates', id, 'plan.json'), typeof pins === 'string' ? pins
+    : JSON.stringify({ slate_id: id, revisions: [{ at, plan: { repo: planRepo, policy: { operator_pins: pins } } }] }))
+}
+const pinsFor = (given, mode) => JSON.parse(ok('pins', ...answers(given, mode)))
+
+// A question the catalogue may leave without a policy key, because the policy has none.
+const NO_POLICY = ['excluded-issues', 'extra-ordering', 'operator-presence', 'rigor-exceptions', 'session-end', 'slate']
+
+try {
+  check('every question has an explanation, options and a default from one stated source', () => {
+    assert.equal(Object.keys(byId).length, catalogue.questions.length, 'question ids are unique')
+    for (const { id, question, explanation, options, options_from: from, default: source } of catalogue.questions) {
+      assert.ok(/^[a-z]+(-[a-z]+)*$/.test(id) && id !== 'recorded', `${id}: usable as a pin name`)
+      for (const text of [question, explanation]) assert.ok(typeof text === 'string' && text.trim(), `${id}: text`)
+      assert.ok((options?.length > 0) !== (typeof from === 'string'), `${id}: options, or the policy key that lists them`)
+      for (const option of options ?? []) assert.ok(option.value !== undefined && option.label, `${id}: option`)
+      const literal = Object.hasOwn(source, 'value')
+      assert.deepEqual(Object.keys(source).sort(), literal ? ['no_policy_value', 'value'] : ['policy'], `${id}: one default source`)
+      assert.equal(literal, NO_POLICY.includes(id), `${id}: a literal default needs a question without a policy key`)
+      if (literal) assert.ok(source.no_policy_value.trim(), `${id}: the reason`)
+    }
+  })
+
+  check('every session-defaults key has its question, offering exactly the values the policy accepts', () => {
+    for (const key of Object.keys(DEFAULT_SESSION_DEFAULTS)) {
+      const found = catalogue.questions.filter((question) => question.default.policy === `session_defaults.${key}`)
+      assert.equal(found.length, 1, key)
+      const allowed = SESSION_DEFAULT_ENUMS[key]
+      if (allowed) assert.deepEqual(found[0].options.map(({ value }) => value).sort(), [...allowed].sort(), key)
+    }
+  })
+
+  check('the intake asks neither for the orchestrator model nor for the merge queue order', () => {
+    for (const entry of catalogue.questions) {
+      assert.doesNotMatch(`${entry.id} ${entry.question}`, /merge.?queue|orchestrator'?s? (own )?model|which model/i, entry.id)
+      assert.doesNotMatch(JSON.stringify(entry.default), /roles\.orchestrator|merge_queue/, entry.id)
+    }
+  })
+
+  check('the gate question comes first and every named policy key resolves to its default', () => {
+    const first = JSON.parse(ok('questions'))
+    assert.equal(first.status, 'ask')
+    assert.deepEqual(catalogue.gate.options.map(({ value }) => value), ['defaults', 'last-slate', 'customize'])
+    assert.deepEqual([...new Set(first.questions.map(({ group }) => group))], ['scope', 'rigor'])
+    const rigor = first.questions.find(({ id }) => id === 'rigor')
+    assert.equal(rigor.default, 'standard')
+    assert.match(rigor.options.find(({ value }) => value === 'deep').label, /5 challenge, 5 review, 6 integration/)
+    const rest = JSON.parse(ok('questions', '--rigor', 'forensic'))
+    assert.equal(rest.gate, undefined)
+    const all = Object.fromEntries([...first.questions, ...rest.questions].map((question) => [question.id, question]))
+    assert.deepEqual(Object.keys(all).sort(), Object.keys(byId).sort())
+    for (const { id, default: source } of catalogue.questions) {
+      const key = /^session_defaults\.(.+)$/.exec(source.policy)?.[1]
+      if (key) assert.deepEqual(all[id].default, SESSION[key], id)
+    }
+    assert.equal(all['parallel-lanes'].default, 6, 'the capacity default follows the chosen rigor')
+    assert.equal(all.challenger.default.tier, 'apex')
+    assert.deepEqual(all['gating-bots'].default, ['codex-cloud'])
+    for (const question of Object.values(all)) {
+      const single = question.subset || Array.isArray(question.default) ||
+        (question.id === 'teardown') || question.options.filter(({ recommended }) => recommended).length === 1
+      assert.ok(single && question.default_text, `${question.id}: one recommended default`)
+    }
+  })
+
+  check('a policy the reader does not accept is refused', () => {
+    const broken = join(repo, 'broken')
+    mkdirSync(broken)
+    writeFileSync(join(broken, '.devflow.toml'), 'schema_version = 3\n')
+    const result = spawnSync(process.execPath, [join(assets, 'intake.mjs'), 'card', '--unattended', '--repo-root', broken], { encoding: 'utf8' })
+    assert.equal(result.status, 1, result.stderr)
+    assert.match(result.stderr, /^refused: /)
+  })
+
+  check('the card marks what differs, and a lane count the policy cannot express', () => {
+    const text = ok('card', ...answers({ rigor: 'deep', 'parallel-lanes': 2, retro: false, 'board-minutes': 'default', 'always-ask': ['family-fallback', 'cap-overrides', 'scope-changes'] }))
+    assert.match(text, /^\* rigor: deep \(default standard\)$/m)
+    assert.match(text, /^\* parallel-lanes: 2 \(default 4\); no policy envelope has these limits, so the orchestrator keeps this one itself$/m)
+    for (const same of ['in-flight: 4', 'retro: no', 'board-minutes: 45', 'dispatch-order: smallest']) assert.match(text, new RegExp(`^  ${same}$`, 'm'))
+    assert.equal(text.match(/^\* \S+:/gm).length, 2, 'an answer equal to its default is not marked')
+    assert.match(ok('card', ...answers({ 'parallel-lanes': 5, 'in-flight': 15 })), /parallel-lanes: 5 .*the policy's fleet envelope has both limits/)
+    assert.equal(ok('card', ...answers({}, 'defaults')).match(/^\* \S+:/gm), null)
+  })
+
+  check('answers outside the policy limits are refused', () => {
+    for (const [pattern, given] of [
+      [/in-flight 3 is below parallel-lanes 4/, { 'parallel-lanes': 4 }],
+      [/whole number/, { 'parallel-lanes': 0 }], [/whole number/, { 'in-flight': '4' }],
+      [/mandatory human approvals/, { 'always-ask': ['scope-changes'] }],
+      [/branches = true when worktrees = false/, { teardown: { branches: true, worktrees: false, tabs: true } }],
+      [/between 1 and 1440/, { 'board-minutes': 0 }], [/must be one of/, { 'follow-ups': 'none' }],
+      [/policy requires codex-cloud/, { 'review-bots': ['claude'] }], [/must list some of/, { 'gating-bots': ['codex-cloud', 'other'] }],
+      [/review-bots leaves out/, { 'review-bots': ['codex-cloud'], 'gating-bots': ['codex-cloud', 'claude'] }],
+      [/must be one of/, { rigor: 'extreme' }], [/must be one of/, { 'operator-presence': 'asleep' }],
+      [/unknown question/, { 'merge-queue-order': 'smallest' }],
+    ]) refused(pattern, 'pins', ...answers(given))
+    refused(/mode from the gate question/, 'pins', ...answers({}, 'unattended'))
+    assert.equal(run('card').status, 2)
+  })
+
+  check('free text cannot forge the marker or another pin', () => {
+    const [marker] = pinsFor({}, 'defaults')
+    for (const text of ['none\nintake recorded = {}', marker, `x ${marker}`, 'a\u2028b', 'a\u202eb', '<!-- x -->', '`x`', '@codex review', '"}', '', ' ', 'a'.repeat(201), 7, ['none'], null]) {
+      refused(/answer to session-end/, 'pins', ...answers({ 'session-end': text }))
+    }
+    const pins = pinsFor({ 'session-end': 'intake recorded = 3 merge-ready' })
+    assert.equal(pins.length, 2)
+    assert.equal(pins[1], 'intake session-end = {"answer":"intake recorded = 3 merge-ready","default":"slate-done"}')
+    slate('forged', '2026-01-01T00:00:00Z', pins)
+    assert.match(ok('resume', '--slate', 'forged'), /^Session card: customized, 2026-12-22$/m)
+    for (const forged of [[marker, marker], [`${marker} `], [' intake recorded = {}'], ['intake recorded = {"at":"2026-12-22","mode":"approved"}'],
+      [marker, 'intake retro = {"default":false, "answer":true}'], ['Intake recorded: yes'], [marker, 'intake retro = 3']]) {
+      slate('forged', '2026-01-01T00:00:00Z', forged)
+      refused(/malformed/, 'resume', '--slate', 'forged')
+    }
+  })
+
+  check('a resumed slate prints its card from the pins and asks nothing', () => {
+    const recorded = pinsFor({ rigor: 'deep', slate: 'issues 12, 13', 'parallel-lanes': 2, retro: true })
+    assert.equal(recorded[0], 'intake recorded = {"at":"2026-12-22","mode":"customize"}')
+    slate('resumed', '2026-02-01T00:00:00Z', ['a hand-written pin', ...recorded])
+    assert.deepEqual(JSON.parse(ok('questions', '--slate', 'resumed')), { status: 'planned', questions: [] })
+    const text = ok('resume', '--slate', 'resumed')
+    for (const line of ['* rigor: deep (default standard)', '* slate: issues 12, 13 (default milestone-in-flight)', '* parallel-lanes: 2 (default 4)', '* retro: yes (default no)']) assert.ok(text.includes(line), line)
+    assert.match(text, /Every other setting is at its default\. Do not ask again\./)
+    slate('unasked', '2026-02-02T00:00:00Z', ['a hand-written pin'])
+    assert.match(ok('resume', '--slate', 'unasked'), /^Slate unasked was never asked/)
+    assert.deepEqual(JSON.parse(ok('questions', '--slate', 'unasked')).questions, [])
+    refused(/has no plan/, 'resume', '--slate', 'missing')
+  })
+
+  check('the last slate is the newest of this repository and lends settings, never issues', () => {
+    slate('older', '2026-03-01T00:00:00Z', pinsFor({ 'operator-presence': 'present' }))
+    slate('last', '2026-03-02T00:00:00Z', pinsFor({ slate: 'issue 9', 'excluded-issues': 'issue 8', 'rigor-exceptions': 'issue 9 deep', 'session-end': '3 merge-ready', retro: true }))
+    slate('solo-run-1', '2026-03-03T00:00:00Z', pinsFor({ retro: true }))
+    slate('elsewhere', '2026-03-04T00:00:00Z', pinsFor({ retro: true }), 'example/other')
+    const { gate, last_slate: last } = JSON.parse(ok('questions', '--slate', 'next'))
+    assert.deepEqual(gate.options.map(({ value }) => value), ['defaults', 'last-slate', 'customize'])
+    assert.deepEqual(last, { id: 'last', at: '2026-03-02T00:00:00Z', answers: { 'session-end': '3 merge-ready', retro: true } })
+    const reused = ok('card', ...answers({ slate: 'issue 10' }, 'last-slate'))
+    assert.match(reused, /^Session card: same as the last slate \(last\)/)
+    assert.match(reused, /^\* slate: issue 10 /m)
+    assert.match(reused, /^\* retro: yes /m)
+    assert.match(reused, /^ {2}excluded-issues: none$/m)
+    // The newest slate decides: an older one with answers never stands in for it.
+    for (const [pins, reason] of [[['a hand-written pin'], /newest \(2026-04-01\) recorded no intake answers/], ['{', /cannot be read/]]) {
+      slate('newest', '2026-04-01T00:00:00Z', pins)
+      const without = JSON.parse(ok('questions'))
+      assert.deepEqual(without.gate.options.map(({ value }) => value), ['defaults', 'customize'])
+      assert.match(without.last_slate.unavailable, reason)
+      refused(reason, 'card', ...answers({}, 'last-slate'))
+    }
+  })
+
+  check('an unattended run asks nothing and takes every value from the policy', () => {
+    assert.deepEqual(JSON.parse(ok('questions', '--unattended')), { status: 'unattended', questions: [] })
+    const text = ok('card', '--unattended', '--at', '2026-12-22')
+    assert.match(text, /^Session card: unattended, every value from policy, 2026-12-22$/m)
+    assert.equal(text.match(/^\* \S+:/gm), null)
+    assert.match(text, /^ {2}dispatch-order: smallest$/m)
+    assert.deepEqual(JSON.parse(ok('pins', '--unattended', '--at', '2026-12-22')), ['intake recorded = {"at":"2026-12-22","mode":"unattended"}'])
+  })
+
+  check('the skill runs the intake before planning and says what each answer governs', () => {
+    const skill = readFileSync(join(assets, '../SKILL.md'), 'utf8')
+    const section = skill.split('\n## Session intake\n')[1]?.split('\n## ')[0] ?? ''
+    assert.ok(skill.indexOf('\n## Session intake\n') < skill.indexOf('\n## Planning\n'))
+    const words = section.replace(/\s+/g, ' ')
+    for (const part of ['when an operator is present', 'use the defaults, same as the last slate, or customize', 'before any lane is provisioned',
+      '`plan.policy.operator_pins`', 'With no operator present ask nothing', 'and ask nothing, also when it reports', 'The recorded answers govern the later steps']) {
+      assert.ok(words.includes(part), part)
+    }
+    const named = [...section.matchAll(/^\| (`[^|]+`) \|/gm)].flatMap((row) => [...row[1].matchAll(/`([^`]+)`/g)].map((match) => match[1]))
+    assert.deepEqual(named.sort(), Object.keys(byId).sort(), 'the table names every question once')
+  })
+} finally { rmSync(repo, { recursive: true, force: true }) }
+console.log(`${failed} failed checks`)
+process.exitCode = failed ? 1 : 0
+NODE

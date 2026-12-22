@@ -4730,6 +4730,37 @@ expect_refused "unknown planned lane" "unknown lane" \
     _ "$repo" "$writer" "$(token_for planned-lane)"
 pass "lane-init creates a receipt-complete owned run, accepts an intervention, and never overwrites"
 
+# #2514: the lane's operator pins reach the rendered policy-disclosure section.
+acquire pinned-lane alice --issues 335
+PLAN_REVIEWER_TIER=economy write_plan pinned-lane 335:run-pinned-lane
+node --input-type=module - "$writer" "$state/slates/pinned-lane/plan.json" "$tmp/lane-policy.json" "$tmp/pinned-policy.json" <<'NODE'
+import { readFileSync, writeFileSync } from 'node:fs'
+const [writer, file, policyFile, budgetFile] = process.argv.slice(2)
+process.argv[1] = file
+const { chainDigest, planPolicy } = await import(writer)
+// The resolution carries a gate-budget disclosure, which must not be printed twice.
+const policy = JSON.parse(readFileSync(policyFile))
+policy.rounds.full_gate_runs = 1
+policy.disclosures.push({ code: 'gate-budget-override', setting: 'full_gate_runs', value: '1', baseline: 'unbounded', source: 'operator' })
+writeFileSync(budgetFile, JSON.stringify(policy))
+const document = JSON.parse(readFileSync(file))
+const revision = document.revisions[0]
+const pins = ['intake parallel-lanes = {"answer":2,"default":4}', 'operator note: Closes #12 <!-- end -->']
+revision.plan.policy = { ...revision.plan.policy, caps: { ...revision.plan.policy.caps, full_gate_runs: 1 },
+  operator_pins: planPolicy(policy, { operatorPins: pins }).operator_pins }
+revision.digest = chainDigest({ seq: revision.seq, plan: revision.plan, at: revision.at, reason: revision.reason }, revision.prev_digest)
+writeFileSync(file, JSON.stringify(document))
+NODE
+(cd "$repo" && node "$writer" lane-init --slate pinned-lane --session alice \
+    --owner-token "$(token_for pinned-lane)" --lane l335 --policy "$tmp/pinned-policy.json" --at 2026-01-01T00:00:00Z) >/dev/null
+bash "$asset_dir/render-dev-flow.sh" policy-disclosure --record "$state/runs/run-pinned-lane" >"$tmp/pinned-disclosure.md"
+grep -qF -- '- operator pin: intake parallel-lanes = {"answer":2,"default":4}' "$tmp/pinned-disclosure.md" ||
+    fail "policy disclosure omits an operator pin: $(cat "$tmp/pinned-disclosure.md")"
+grep -qF 'operator pin: operator note:' "$tmp/pinned-disclosure.md" || fail "policy disclosure omits the second pin"
+if grep -qE 'Closes #12|<!-- end' "$tmp/pinned-disclosure.md"; then fail "a pin kept a live closing keyword or marker"; fi
+[ "$(grep -c 'full_gate_runs' "$tmp/pinned-disclosure.md")" -eq 1 ] || fail "the gate budget is disclosed twice or not at all"
+pass "a lane's operator pins render in its policy disclosure, with the gate budget stated once"
+
 # A fresh retained run must be usable by confidence-stage consumers immediately.
 acquire retained-lane alice --issues 334
 PLAN_REVIEWER_TIER=economy write_plan retained-lane 334:run-retained-old

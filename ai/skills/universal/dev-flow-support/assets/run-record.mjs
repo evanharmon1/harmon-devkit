@@ -2708,7 +2708,13 @@ export function lanePolicyProjection(plan, lane, policyFile) {
   if (canonicalJson(projected) !== canonicalJson(expected)) {
     throw new Refusal('--policy does not match the lane profile in the last validated plan revision')
   }
-  return kickoffPolicyProjection(policy, profile)
+  // The rendered policy-disclosure section reads disclosures[], so the lane's operator pins go
+  // there, except the gate-budget pins planPolicy derives from a disclosure already in it.
+  const disclosed = planPolicy(policy).operator_pins
+  const pins = profile.operator_pins.filter((pin) => !disclosed.includes(pin))
+  const projection = kickoffPolicyProjection(policy, profile)
+  return pins.length === 0 ? projection
+    : { ...projection, disclosures: [...(policy.disclosures ?? []), ...pins.map((detail) => ({ kind: 'operator pin', detail }))] }
 }
 
 // ---------------------------------------------------------------------------

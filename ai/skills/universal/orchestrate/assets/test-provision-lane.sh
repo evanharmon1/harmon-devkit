@@ -1428,7 +1428,9 @@ const budget = JSON.parse(readFileSync(join(first.record_directory, 'monitor.jso
 assert.equal(budget.max_agent_runs, 12)
 assert.equal(budget.reservations.length, 1)
 assert.equal(budget.reservations[0].event, 'dispatch-l1-a1')
-assert.deepEqual(JSON.parse(readFileSync(join(first.record_directory, 'policy.json'))), JSON.parse(readFileSync(f.policyFile)))
+const givenPolicy = JSON.parse(readFileSync(f.policyFile))
+assert.deepEqual(JSON.parse(readFileSync(join(first.record_directory, 'policy.json'))),
+  { ...givenPolicy, disclosures: [...givenPolicy.disclosures, { kind: 'operator pin', detail: 'maintainer fixture pin' }] })
 for (const stage of ['claim', 'implement', 'verify', 'challenge']) {
   node(f.repo, writer, ['transition', '--slate', 's', '--session', 'owner', '--owner-token', f.token,
     '--run-id', 'run-one', '--stage', stage, ...(stage === 'claim' ? [] : ['--exit', 'fixture gate passed']), '--at', at])

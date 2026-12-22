@@ -189,6 +189,67 @@ other than the derived level, a run below `default_rigor`, a rigor held at
 `default_rigor` for a first Risk, an ignored decrease, and a missing start
 value.
 
+## Session intake
+
+Runs once per slate, after the session preflight and before
+[Planning](#planning), when an operator is present. The questions live in
+`assets/intake-questions.json`; `assets/intake.mjs` resolves their defaults from
+the policy and asks nothing itself. Run it from the conductor checkout and pass
+`--slate <slate-id>` once the id is chosen.
+
+1. **Gate question.** Run `intake.mjs questions` and ask its `gate` question
+   first, alone: use the defaults, same as the last slate, or customize. Show the
+   last slate's id and date. When `last_slate.unavailable` is set, do not offer
+   that answer and say why. What the operator already typed with the command is an
+   answer: record it and do not ask for it again.
+2. **Customize.** Ask the scope questions, then the rigor questions. Then run
+   `intake.mjs questions --rigor <level>` for the rest, whose defaults follow that
+   rigor. Show the [overlap preview](#planning) (step 4) for the chosen selection
+   before the lane count. The last slate's settings are reused, never its issues,
+   so with that answer ask the scope questions that name issues.
+3. **How to ask.** Use the harness's question tool where it has one, a few
+   questions per screen (Claude Code: `AskUserQuestion`, at most 4 questions of 2
+   to 4 options), and a numbered list in chat otherwise. Show each question's
+   explanation and recommended default. When the options do not fit, offer the
+   default and the likeliest others and name the rest in the question text. For a
+   number, offer the default and one or two values near it.
+4. **Record.** Write `{"mode", "answers"}` to a file as the script's header
+   describes. Print `intake.mjs card --answers <file>` unchanged, in a code block,
+   before any lane is provisioned. Put the strings from
+   `intake.mjs pins --answers <file>` in the genesis input's
+   `plan.policy.operator_pins`, never typed by hand. Resolve the plan's policy
+   with the answered rigor and full-gate limits, and with `--breadth` when the card
+   names an envelope. The plan's policy cannot change after genesis
+   (harmon-devkit#1023), so an answer changed mid-slate is followed and disclosed
+   but not recorded in the plan.
+
+**Unattended.** With no operator present ask nothing: use `--unattended` instead
+of `--answers` for the card and the pins, and every value comes from the policy.
+**Resumed.** For a slate that has a plan, print `intake.mjs resume --slate <id>`
+and ask nothing, also when it reports that the slate was never asked.
+
+The recorded answers govern the later steps, over the default a step names. They
+never skip a gate, a handoff-check condition or an approval § "Orchestrator
+autonomy contract" always asks for.
+
+| Question id | Step it governs |
+| --- | --- |
+| `slate`, `excluded-issues`, `extra-ordering` | Planning: the input and steps 1 to 3 |
+| `mid-session-additions` | Adding issues to the live slate (Ready set) |
+| `session-end` | When dispatch from the ready set stops |
+| `rigor`, `rigor-exceptions` | Policy resolution for the slate and for the named issues |
+| `parallel-lanes`, `in-flight`, `refill-slots` | Every dispatch, and refilling a slot after a handoff |
+| `full-gates-per-issue`, `full-gates-at-once` | The gate budget in each lane brief, and the go for each full gate |
+| `implementer`, `challenger`, `reviewer` | Implementer selection and each role dispatch |
+| `review-bots`, `gating-bots` | Each run's `--finder-overrides`, and the handoff check |
+| `usage-limit` | A real usage-limit reply from any lane or role |
+| `always-ask`, `operator-presence`, `reach-operator` | Escalation: what is asked, when, and by which channel |
+| `lane-prompts` | Answering a `PROMPT` event |
+| `follow-ups` | Filing an issue the policy does not require |
+| `dispatch-order` | Which ready issue starts next, never the merge queue |
+| `teardown`, `retro` | Lane teardown, and the end of the session |
+| `board-minutes`, `board-style` | Status board; its one fixed layout does not follow a style yet, so say so when one is chosen |
+
 ## Planning
 
 Multi-repository slates record the conductor origin as `plan.repo`. Each issue,
@@ -315,8 +376,10 @@ Build and publish the plan in this order:
 
    **Overlap preview.** Before asking the operator for a lane count, run
    `assets/overlap-preview.mjs --repo <owner/repo> --issues <list>` and show
-   its output. List the issues step 2 left `valid` or `partial`, not the
-   original selection, and add every open issue labelled `claim:*`, `agent:*`,
+   its output. At the [session intake](#session-intake) nothing is re-verified
+   yet, so list the chosen selection. Once step 2 has run, list the
+   issues step 2 left `valid` or `partial`, not the
+   original selection. Either way add every open issue labelled `claim:*`, `agent:*`,
    `stage:integration`, `parked` or `merge-ready`: unlisted work is not seen.
    This slate's lane count is what can start plus its own claimed lanes; leave
    out another slate's lanes, listed only so that their files are held. The

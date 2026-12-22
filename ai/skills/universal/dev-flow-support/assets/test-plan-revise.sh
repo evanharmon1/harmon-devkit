@@ -1076,6 +1076,35 @@ ambiguousPolicy.profile = addition(4).profile
 resolved.refuse('add-issue', { input: ambiguousPolicy, flags: policyFlags }, /not both/)
 console.log('  PASS: additions and done-with-addition project complete resolver JSON identically to lane-init')
 
+// #2514: every lane carries the slate's pins, whichever command records its profile.
+const pinned = fixture()
+const intake = (...args) => execFileSync(process.execPath, [join(assets, '../../orchestrate/assets/intake.mjs'), ...args, '--repo-root', pinned.repo], { encoding: 'utf8' })
+const intakeAnswers = join(pinned.repo, 'answers.json')
+writeFileSync(intakeAnswers, JSON.stringify({ mode: 'customize', answers: { 'session-end': '3 merge-ready' } }))
+const slatePins = [...JSON.parse(intake('pins', '--answers', intakeAnswers, '--at', '2026-12-22')), 'operator: two lanes']
+assert.equal(slatePins.length, 3)
+const slateGatePin = 'gate full_gate_runs=1 (baseline unbounded; source operator)'
+pinned.plan.policy = { ...pinned.plan.policy, operator_pins: [...slatePins, slateGatePin] }
+const pinnedPolicy = join(pinned.repo, 'policy.json')
+writeFileSync(pinnedPolicy, JSON.stringify(fullPolicy))
+const pinsOf = (plan, lane) => plan.lane_profiles.find((entry) => entry.lane === lane).policy.operator_pins
+let pinnedPlan = pinned.ok('genesis', { input: pinned.plan })
+assert.deepEqual(pinsOf(pinnedPlan, 'l1'), slatePins)
+assert.deepEqual(pinnedPlan.policy, pinned.plan.policy)
+// A new session reads the answers back from the plan genesis wrote, and asks nothing.
+assert.deepEqual(JSON.parse(intake('questions', '--slate', 's')).questions, [])
+assert.match(intake('resume', '--slate', 's'), /^Session card: customized, 2026-12-22\n[^]*\n\* session-end: 3 merge-ready \(default slate-done\)\n/)
+pinnedPlan = pinned.ok('add-issue', { input: resolvedAddition(2), flags: ['--policy', pinnedPolicy] })
+assert.deepEqual(pinsOf(pinnedPlan, 'l2'), slatePins)
+assert.doesNotThrow(() => lanePolicyProjection(pinnedPlan, pinnedPlan.lanes.find((lane) => lane.lane === 'l2'), pinnedPolicy))
+const ownPins = addition(3)
+ownPins.profile.policy = { ...ownPins.profile.policy, operator_pins: ['lane only', slatePins[1]] }
+pinnedPlan = pinned.ok('add-issue', { input: ownPins })
+assert.deepEqual(pinsOf(pinnedPlan, 'l3'), ['lane only', slatePins[1], slatePins[0], slatePins[2]])
+pinnedPlan = pinned.ok('replace-unprovisioned', { flags: ['--lane', 'l2', '--run-id', 'fresh-l2', '--policy', pinnedPolicy] })
+assert.deepEqual(pinsOf(pinnedPlan, 'l2'), slatePins)
+console.log('  PASS: genesis, added and replaced lanes inherit the slate pins, never its gate-budget pin')
+
 // Run/profile replacement is one validated revision and is closed once provisioned.
 const replacement = fixture()
 const operatorPins = ['Do not terminate any process', 'Preserve the existing deployment configuration']
