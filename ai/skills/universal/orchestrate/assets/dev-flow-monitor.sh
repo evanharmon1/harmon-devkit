@@ -812,7 +812,7 @@ validate_comment_observation() {
             # of an adopted one is tampering, not an alteration to repair.
             [ "$(jq -r '.state' <<<"$reservation_json")" = reserved ] ||
                 die "$mismatch; the comment was already adopted, so it cannot be replaced"
-            die "$mismatch; on a live run its owner recovers it with review/assets/post-evidence.sh --replace-comment $candidate_id"
+            die "$mismatch; on a live run its owner recovers it with review/assets/post-evidence.sh --replace-comment $candidate_id when the round is one comment; split evidence goes to the orchestrator"
         fi
         if [ -z "$comment_id" ]; then
             comment_id="$(jq -r '.comment_id' <<<"$candidate")"

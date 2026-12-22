@@ -613,7 +613,7 @@ const stuck=()=>{
   return refusal.stderr;
 };
 const refusal=stuck();
-assert.ok(refusal.includes('--replace-comment 200')); assert.ok(!refusal.includes(ownerToken));
+assert.ok(refusal.includes('--replace-comment 200 when the round is one comment; split evidence goes to the orchestrator')); assert.ok(!refusal.includes(ownerToken));
 // The refusal's own last line is the recovery, run exactly as printed after
 // the caller's marker and body files are gone.
 const printed=refusal.trimEnd().split('\n').at(-1).trim();
@@ -623,7 +623,7 @@ let recovery=asPrinted(); assert.equal(recovery.status,0,recovery.stderr); asser
 recovered(200,safeBody); assert.equal(read(data).posts,1); assert.equal(read(data).patches,1);
 assert.deepEqual(read(data).endpoints,['repos/example/repo/issues/1/comments','repos/example/repo/issues/comments/200']);
 assert.equal(replacements().length,1); assert.equal(replacements()[0].kind,'other');
-assert.ok(replacements()[0].note.includes('comment 200')&&replacements()[0].note.endsWith(sha(safeBody)));
+assert.ok(replacements()[0].note.includes('comment 200, stored body sha256')&&replacements()[0].note.includes(' is to be replaced by sha256 ')&&replacements()[0].note.endsWith(sha(safeBody)));
 const finished=durable(); recovery=asPrinted(); assert.equal(recovery.status,0,recovery.stderr); assert.deepEqual(durable(),finished);
 console.log('PASS: the printed command recovers a stuck live run to a registered marker, records the replacement, and repeats as a no-op');
 // An adopted or registered comment is never replaced, even after an edit.

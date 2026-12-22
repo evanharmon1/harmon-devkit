@@ -337,7 +337,7 @@ try {
       if (storedDigest === reservedDigest && digest !== reservedDigest) fail(`comment ${replacing} is intact: it still matches its reservation, so the ordinary command without --replace-comment adopts it`);
       const edit = target.body !== body;
       if (edit || reservedDigest !== digest) {
-        const note = `evidence comment replacement: event ${event}, comment ${replacing}, stored body sha256 ${storedDigest} replaced by sha256 ${digest}`;
+        const note = `evidence comment replacement: event ${event}, comment ${replacing}, stored body sha256 ${storedDigest} is to be replaced by sha256 ${digest}`;
         withMutex(runPath, () => {
           validateFile('run', runPath, 'existing run record');
           const record = read(runPath);
