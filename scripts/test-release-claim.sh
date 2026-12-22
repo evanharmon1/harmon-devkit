@@ -629,14 +629,20 @@ jq -e '([.labels[].name] | sort) == ["parked"]' "$pr_dir/11.json" >/dev/null ||
 jq -e '.labels == []' "$pr_dir/12.json" >/dev/null ||
     fail "no---pr release must clear claim:gpt from PR #12: $(cat "$pr_dir/12.json")"
 
-echo "==> 14. a recorded label value may carry an explanation after a comma (#2505)"
+echo "==> 14. a recorded value may carry an explanation after a comma (#2505)"
 # The claim skill lets a writer explain a value ("n/a, repo has no such
 # label"), and the main parser stops at the comma. The lineage proofs must read
 # the same value, or a trusted claim strands its assignee when the issue closes.
 why=', registry mismatch, maintainer approved a label-less claim'
 reset_record() {
-    direct=n/a chain=n/a direct_model=n/a chain_model=n/a direct_displaced=none chain_displaced=none
-    live_labels='[]' association=COLLABORATOR assigned=true
+    assignee=yes direct=n/a chain=n/a direct_model=n/a chain_model=n/a
+    direct_displaced=none chain_displaced=none
+    live_labels='[]' association=COLLABORATOR assigned=true earlier=''
+}
+labelled_record() {
+    reset_record
+    direct=claim:gpt chain=claim:gpt direct_model=claim:gpt:gpt-5 chain_model=claim:gpt:gpt-5
+    live_labels='[{"name":"claim:gpt"},{"name":"claim:gpt:gpt-5"},{"name":"bug"}]'
 }
 explained_body() {
     cat <<EOF
@@ -645,7 +651,7 @@ Claiming — starting implementation on branch fix/test (session test-session).
 Claim record (for \`/wrap\` — undo only what this claim added):
 - harness: test
 - family: gpt
-- assignee added by this claim: yes
+- assignee added by this claim: $assignee
 - \`claim:\` label added by this claim: $direct
 - \`claim:\` model label added by this claim: $direct_model
 - \`claim:\` label displaced by this claim: $direct_displaced
@@ -656,15 +662,17 @@ Claim record (for \`/wrap\` — undo only what this claim added):
 EOF
 }
 # Release a closed issue for real against the stub: the writes land in $rc_log
-# and $issue_file, the release comment in $rc_comment.
+# and $issue_file, the release comment in $rc_comment. A body in $earlier is
+# posted as the record before the current one.
 run_explained() {
     local rc=0
     jq -n --argjson labels "$live_labels" \
         '{state: "closed", assignees: [{login: "workerbot"}], labels: $labels}' >"$issue_file"
-    jq -n --arg body "$(explained_body)" --arg association "$association" '[[
-        {id: 1, user: {login: "workerbot"}, author_association: $association,
-         created_at: "2026-01-02T00:00:00Z", updated_at: "2026-01-02T00:00:00Z", body: $body}
-    ]]' >"$comments_file"
+    jq -n --arg earlier "$earlier" --arg body "$(explained_body)" --arg association "$association" '
+        [[$earlier, $body] | map(select(. != "")) | to_entries[]
+         | "2026-01-0\(.key + 2)T00:00:00Z" as $at
+         | {id: (.key + 1), user: {login: "workerbot"}, author_association: $association,
+            created_at: $at, updated_at: $at, body: .value}] | [.]' >"$comments_file"
     jq -n --argjson assigned "$assigned" '[[
         {event: "assigned", created_at: "2026-01-01T00:00:00Z", assignee: {login: "workerbot"}}
         | select($assigned)
@@ -694,12 +702,13 @@ expect_refusal() {
     [ ! -s "$rc_log" ] || fail "$1 must write nothing: $(cat "$rc_log")"
 }
 
-reset_record
-expect_label_less_release "a bare label-less record"
-for field in direct chain direct_model chain_model direct_displaced chain_displaced; do
-    reset_record
-    printf -v "$field" '%s' "${!field}$why"
-    expect_label_less_release "an explained $field value"
+# The second explanation repeats a field phrase, which is still only prose.
+for explanation in "$why" ', nothing added by this claim: no registry entry'; do
+    for field in assignee direct chain direct_model chain_model direct_displaced chain_displaced; do
+        reset_record
+        printf -v "$field" '%s' "${!field}$explanation"
+        expect_label_less_release "an explained $field value ('$explanation')"
+    done
 done
 
 # A record that owns no label leaves a live one alone, explained or not.
@@ -713,10 +722,8 @@ done
 
 echo "==> 15. an explained label releases exactly like a bare one"
 labelled_release() {
-    reset_record
-    direct="claim:gpt$1" chain="claim:gpt$1"
-    direct_model="claim:gpt:gpt-5$1" chain_model="claim:gpt:gpt-5$1"
-    live_labels='[{"name":"claim:gpt"},{"name":"claim:gpt:gpt-5"},{"name":"bug"}]'
+    labelled_record
+    direct+="$1" chain+="$1" direct_model+="$1" chain_model+="$1"
     [ "$(run_explained)" = 0 ] || fail "a labelled claim ('$direct') must release: $(cat "$tmp/err")"
     jq -e '.assignees == [] and [.labels[].name] == ["bug"]' "$issue_file" >/dev/null ||
         fail "a labelled claim ('$direct') must clear its own markers only: $(cat "$issue_file")"
@@ -727,26 +734,117 @@ labelled_release ', added on request' >"$tmp/labelled.explained"
 diff "$tmp/labelled.bare" "$tmp/labelled.explained" >/dev/null ||
     fail "an explanation must not change what a labelled claim releases"
 
-echo "==> 16. untrusted and malformed records are still refused with zero writes"
+echo "==> 16. untrusted and malformed explained records are still refused with zero writes"
 reset_record
 direct="n/a$why" association=NONE assigned=false
 expect_refusal "an untrusted explained record" 5
-for explanation in '' "$why"; do
-    for field in direct chain; do
-        # A word that is no label, and a label with stray words before the comma.
-        for value in nonsense 'claim:gpt garbage'; do
-            reset_record
-            direct=claim:gpt chain=claim:gpt live_labels='[{"name":"claim:gpt"}]'
-            printf -v "$field" '%s' "$value$explanation"
-            expect_refusal "a malformed $field value ('$value$explanation')" 2
-        done
-    done
-done
+while read -r field value; do
+    labelled_record
+    printf -v "$field" '%s' "$value$why"
+    expect_refusal "a malformed $field value ('$value$why')" 2
+done <<'EOF'
+assignee yes extra
+direct nonsense
+direct claim:gpt extra
+chain nonsense
+chain claim:gpt extra
+direct_model claim:gpt:gpt-5 extra
+direct_model claim:gpt:gp"t-5
+chain_model claim:gpt:gp`t-5
+EOF
 # An explanation with no value in front of it is not a value.
-for field in direct chain direct_model chain_model; do
+for field in assignee direct chain direct_model chain_model; do
     reset_record
     printf -v "$field" '%s' "$why"
     expect_refusal "a $field field that holds only an explanation" 2
+done
+
+echo "==> 17. a value without a comma keeps the result it had before #2505"
+# Each line is a field of a labelled claim, the value put there, the exit code
+# and the labels left. The results were recorded by running the script as it was
+# before the change, so regenerate them only for an intended contract change.
+cat >"$tmp/plain.expected" <<'EOF'
+assignee [yes] exit 0, left: bug
+assignee ["yes"] exit 0, left: bug
+assignee [no] exit 2, left: claim:gpt claim:gpt:gpt-5 bug
+assignee [yes extra] exit 2, left: claim:gpt claim:gpt:gpt-5 bug
+assignee [ ] exit 2, left: claim:gpt claim:gpt:gpt-5 bug
+direct [claim:gpt] exit 0, left: bug
+direct [`claim:gpt`] exit 0, left: bug
+direct [claim:"gpt"] exit 0, left: bug
+direct [n/a] exit 2, left: claim:gpt claim:gpt:gpt-5 bug
+direct [yes] exit 2, left: claim:gpt claim:gpt:gpt-5 bug
+direct [claim:gpt extra] exit 2, left: claim:gpt claim:gpt:gpt-5 bug
+direct [ ] exit 2, left: claim:gpt claim:gpt:gpt-5 bug
+chain [claim:gpt] exit 0, left: bug
+chain [`claim:gpt`] exit 0, left: bug
+chain [claim:"gpt"] exit 0, left: bug
+chain [n/a] exit 0, left: claim:gpt bug
+chain [yes] exit 2, left: claim:gpt claim:gpt:gpt-5 bug
+chain [claim:gpt extra] exit 2, left: claim:gpt claim:gpt:gpt-5 bug
+chain [ ] exit 2, left: claim:gpt claim:gpt:gpt-5 bug
+direct_model [claim:gpt:gpt-5] exit 0, left: bug
+direct_model [`claim:gpt:gpt-5`] exit 2, left: claim:gpt claim:gpt:gpt-5 bug
+direct_model [claim:gpt:gp"t-5] exit 2, left: claim:gpt claim:gpt:gpt-5 bug
+direct_model [n/a] exit 2, left: claim:gpt claim:gpt:gpt-5 bug
+direct_model [yes] exit 2, left: claim:gpt claim:gpt:gpt-5 bug
+direct_model [claim:gpt:gpt-5 extra] exit 2, left: claim:gpt claim:gpt:gpt-5 bug
+direct_model [ ] exit 2, left: claim:gpt claim:gpt:gpt-5 bug
+chain_model [claim:gpt:gpt-5] exit 0, left: bug
+chain_model [`claim:gpt:gpt-5`] exit 2, left: claim:gpt claim:gpt:gpt-5 bug
+chain_model [claim:gpt:gp"t-5] exit 2, left: claim:gpt claim:gpt:gpt-5 bug
+chain_model [n/a] exit 0, left: bug
+chain_model [yes] exit 2, left: claim:gpt claim:gpt:gpt-5 bug
+chain_model [claim:gpt:gpt-5 extra] exit 2, left: claim:gpt claim:gpt:gpt-5 bug
+chain_model [ ] exit 2, left: claim:gpt claim:gpt:gpt-5 bug
+direct_displaced [none] exit 0, left: bug
+direct_displaced [`none`] exit 0, left: bug
+direct_displaced [claim:gpt] exit 2, left: claim:gpt claim:gpt:gpt-5 bug
+direct_displaced [ ] exit 2, left: claim:gpt claim:gpt:gpt-5 bug
+chain_displaced [none] exit 0, left: bug
+chain_displaced [`none`] exit 0, left: bug
+chain_displaced [claim:gpt] exit 2, left: claim:gpt claim:gpt:gpt-5 bug
+chain_displaced [ ] exit 2, left: claim:gpt claim:gpt:gpt-5 bug
+EOF
+# One background subshell per field, each with its own fixture directory.
+plain_results() {
+    local field="$1" value rc
+    tmp="$tmp/plain.$field"
+    mkdir "$tmp"
+    issue_file="$tmp/issue" comments_file="$tmp/comments" timeline_file="$tmp/timeline"
+    rc_log="$tmp/log" rc_comment="$tmp/comment"
+    while IFS= read -r value; do
+        labelled_record
+        printf -v "$field" '%s' "$value"
+        rc="$(run_explained)"
+        printf '%s [%s] exit %s, left: %s\n' "$field" "$value" "$rc" \
+            "$(jq -r '[.labels[].name] | join(" ")' "$issue_file")"
+    done
+}
+plain_fields='assignee direct chain direct_model chain_model direct_displaced chain_displaced'
+for field in $plain_fields; do
+    case "$field" in
+    assignee) values='yes "yes" no yes~extra ~' ;;
+    *_model) values='claim:gpt:gpt-5 `claim:gpt:gpt-5` claim:gpt:gp"t-5 n/a yes claim:gpt:gpt-5~extra ~' ;;
+    *_displaced) values='none `none` claim:gpt ~' ;;
+    *) values='claim:gpt `claim:gpt` claim:"gpt" n/a yes claim:gpt~extra ~' ;;
+    esac
+    # "~" stands for a space, so that the list itself can split on spaces.
+    tr ' ~' '\n ' <<<"$values" | plain_results "$field" >"$tmp/plain.$field.out" &
+done
+wait
+for field in $plain_fields; do cat "$tmp/plain.$field.out"; done >"$tmp/plain.actual"
+diff "$tmp/plain.expected" "$tmp/plain.actual" >&2 ||
+    fail "a value without a comma changed its result (expected <, actual >)"
+
+# The same holds for an earlier record of the chain, which only the proofs read.
+for field in direct direct_displaced; do
+    reset_record
+    printf -v "$field" '%s' ' '
+    blank_record="$(explained_body)"
+    reset_record
+    earlier="$blank_record"
+    expect_label_less_release "a claim after an earlier record with a blank $field value"
 done
 
 echo "ALL PASS"

@@ -676,6 +676,20 @@ line_value() {
     printf '%s' "$v"
 }
 
+# A writer may explain a recorded value after a comma ("n/a, repo has no such
+# label"). Drop only that explanation, before any other read of the value: a
+# value without a comma passes through untouched, and an explanation with no
+# value in front of it is unreadable.
+without_explanation() {
+    case "$1" in
+    *,*)
+        [ -n "$(line_value "${1%%,*}")" ] || return 1
+        printf '%s' "${1%%,*}"
+        ;;
+    *) printf '%s' "$1" ;;
+    esac
+}
+
 optional_body_value() {
     local prefix="$1" body="$2"
     awk -v prefix="$prefix" '
@@ -757,6 +771,7 @@ prove_assignee_lineage() {
         if ! direct="$(optional_body_value '- assignee added by this claim: ' "$body")"; then
             return 1
         fi
+        direct="$(without_explanation "$direct")" || return 1
         direct="$(lower "$(line_value "$direct")")"
         case "$direct" in yes | no) ;; *) return 1 ;; esac
 
@@ -822,19 +837,6 @@ prove_assignee_lineage() {
     cat "$proven"
 }
 
-# Read one recorded label value for the lineage proofs with the main parser's
-# own reader, so both stop at the first comma: a writer may explain a value
-# after it ("n/a, repo has no such label"). Only that explanation is dropped.
-# Extra words before the comma, or nothing before it, stay unreadable. An
-# absent field stays empty.
-recorded_label() {
-    local value
-    [ -n "$1" ] || return 0
-    value="$(extract_value "$1")"
-    [ -n "$value" ] && [ "$value" = "$(line_value "${1%%,*}")" ] || return 1
-    printf '%s' "$value"
-}
-
 # Prove family/model cleanup targets across the same trusted lineage. A leaf
 # may retain only the predecessor's proven target or initialize ownership with
 # the exact label that leaf directly added.
@@ -850,18 +852,20 @@ prove_label_lineage() {
         [ -n "$direct" ] || direct="$(optional_body_value '- claim: label added by this claim: ' "$body")" || return 1
         [ -n "$direct" ] || direct="$(optional_body_value '- `agent:` label added by this claim: ' "$body")" || return 1
         [ -n "$direct" ] || direct="$(optional_body_value '- agent: label added by this claim: ' "$body")" || return 1
-        direct="$(recorded_label "$direct")" || return 1
+        direct="$(without_explanation "$direct")" || return 1
+        direct="$(line_value "$direct")"
         direct_model="$(optional_body_value '- `claim:` model label added by this claim: ' "$body")" || return 1
         [ -n "$direct_model" ] || direct_model="$(optional_body_value '- claim: model label added by this claim: ' "$body")" || return 1
-        direct_model="$(recorded_label "$direct_model")" || return 1
+        direct_model="$(without_explanation "$direct_model")" || return 1
         chain="$(optional_body_value '- `claim:` label owned by this claim chain: ' "$body")" || return 1
         [ -n "$chain" ] || chain="$(optional_body_value '- claim: label owned by this claim chain: ' "$body")" || return 1
         [ -n "$chain" ] || chain="$(optional_body_value '- `agent:` label owned by this claim chain: ' "$body")" || return 1
         [ -n "$chain" ] || chain="$(optional_body_value '- agent: label owned by this claim chain: ' "$body")" || return 1
-        chain="$(recorded_label "$chain")" || return 1
+        chain="$(without_explanation "$chain")" || return 1
+        chain="$(line_value "$chain")"
         chain_model="$(optional_body_value '- `claim:` model label owned by this claim chain: ' "$body")" || return 1
         [ -n "$chain_model" ] || chain_model="$(optional_body_value '- claim: model label owned by this claim chain: ' "$body")" || return 1
-        chain_model="$(recorded_label "$chain_model")" || return 1
+        chain_model="$(without_explanation "$chain_model")" || return 1
 
         # Legacy `yes` proves that its own release may sweep then-live labels,
         # but names no exact target a later structured record may inherit.
@@ -914,7 +918,8 @@ prove_displaced_lineage() {
         [ -n "$direct" ] || direct="$(optional_body_value '- claim: label added by this claim: ' "$body")" || return 1
         [ -n "$direct" ] || direct="$(optional_body_value '- `agent:` label added by this claim: ' "$body")" || return 1
         [ -n "$direct" ] || direct="$(optional_body_value '- agent: label added by this claim: ' "$body")" || return 1
-        direct="$(recorded_label "$direct")" || return 1
+        direct="$(without_explanation "$direct")" || return 1
+        direct="$(line_value "$direct")"
         chain="$(optional_body_value '- `claim:` label owned by this claim chain: ' "$body")" || return 1
         [ -n "$chain" ] || chain="$(optional_body_value '- claim: label owned by this claim chain: ' "$body")" || return 1
         [ -n "$chain" ] || chain="$(optional_body_value '- `agent:` label owned by this claim chain: ' "$body")" || return 1
@@ -931,7 +936,8 @@ prove_displaced_lineage() {
         prior_owned="$proven_owned"
         case "$(lower "$direct")" in yes | no | n/a | none | '') direct="" ;; *) valid_label "$direct" || return 1 ;; esac
         if [ -n "$chain" ]; then
-            chain="$(recorded_label "$chain")" || return 1
+            chain="$(without_explanation "$chain")" || return 1
+            chain="$(line_value "$chain")"
             case "$(lower "$chain")" in
             no | n/a | none) proven_owned="" ;;
             *)
@@ -944,13 +950,15 @@ prove_displaced_lineage() {
             proven_owned="$direct"
         fi
 
-        direct_displaced="$(recorded_label "$direct_displaced")" || return 1
+        direct_displaced="$(without_explanation "$direct_displaced")" || return 1
+        direct_displaced="$(line_value "$direct_displaced")"
         case "$(lower "$direct_displaced")" in
         none | '') direct_displaced="" ;;
         *) valid_label "$direct_displaced" || return 1 ;;
         esac
         if [ -n "$chain_displaced" ]; then
-            chain_displaced="$(recorded_label "$chain_displaced")" || return 1
+            chain_displaced="$(without_explanation "$chain_displaced")" || return 1
+            chain_displaced="$(line_value "$chain_displaced")"
             case "$(lower "$chain_displaced")" in
             none) chain_displaced="" ;;
             *) valid_label "$chain_displaced" || return 1 ;;
