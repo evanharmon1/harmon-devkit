@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Releases are cut manually with `task release:patch|minor|major` (never
 automatically on merge).
 
+## [0.85.0](https://github.com/evanharmon1/harmon-devkit/compare/v0.84.0...v0.85.0) (2026-12-22)
+
+
+### Features
+
+* **dev-flow-support:** enforce human workflow decisions across restarts ([#2554](https://github.com/evanharmon1/harmon-devkit/issues/2554)) ([f980d08](https://github.com/evanharmon1/harmon-devkit/commit/f980d086d9a7cdad6969e98f5582d91d3d183bd4))
+* **dev-flow-support:** let an unrecoverable run end as abandoned on a recorded ruling ([#2552](https://github.com/evanharmon1/harmon-devkit/issues/2552)) ([01065ec](https://github.com/evanharmon1/harmon-devkit/commit/01065ec053e6612039cc7739b1195bc7a86ab0b1))
+* **kickoff:** share one session preflight with orchestrate and report blockers before any question ([#2559](https://github.com/evanharmon1/harmon-devkit/issues/2559)) ([129954a](https://github.com/evanharmon1/harmon-devkit/commit/129954aded23c41901a165b37f7651a1eb276f9c))
+* **retro:** show adjudication overrides in stage reports ([#2562](https://github.com/evanharmon1/harmon-devkit/issues/2562)) ([11c6e11](https://github.com/evanharmon1/harmon-devkit/commit/11c6e119605b144e01444707d9b853f03413795f))
+* **review:** recover and publish a retained round from a trusted verifier closure ([#2555](https://github.com/evanharmon1/harmon-devkit/issues/2555)) ([61d0610](https://github.com/evanharmon1/harmon-devkit/commit/61d0610f25d7d2f5e39a5affd946f046465b3db2)), closes [#2549](https://github.com/evanharmon1/harmon-devkit/issues/2549)
+* **review:** run configured finders with policy-selected models and effort ([#2548](https://github.com/evanharmon1/harmon-devkit/issues/2548)) ([e49e4a5](https://github.com/evanharmon1/harmon-devkit/commit/e49e4a50554aeb365234859ba51ef2727752aa44))
+
+
+### Bug Fixes
+
+* **dev-flow-support:** make an abandoned close retry succeed after the ruling file was archived ([#2560](https://github.com/evanharmon1/harmon-devkit/issues/2560)) ([6e61d15](https://github.com/evanharmon1/harmon-devkit/commit/6e61d15071591e788892b6700d747d30ebe95726))
+* **devflow-policy:** refuse malformed numbers in the policy parser ([#2564](https://github.com/evanharmon1/harmon-devkit/issues/2564)) ([916bd77](https://github.com/evanharmon1/harmon-devkit/commit/916bd77c95c8c2f2d0da9d1eb6baf4e7b33dd290))
+* **review:** bound the remaining Git reads and the exit-engine process in retained-round recovery ([#2558](https://github.com/evanharmon1/harmon-devkit/issues/2558)) ([ad63a37](https://github.com/evanharmon1/harmon-devkit/commit/ad63a374648cac43d92b30b94a04078fc4bc8222))
+* **review:** resolve round gate inputs from the merge base ([#2561](https://github.com/evanharmon1/harmon-devkit/issues/2561)) ([3068cc3](https://github.com/evanharmon1/harmon-devkit/commit/3068cc34b9317ab4bb1987137977a4c591266634)), closes [#791](https://github.com/evanharmon1/harmon-devkit/issues/791)
+
 ## [0.84.0](https://github.com/evanharmon1/harmon-devkit/compare/v0.83.1...v0.84.0) (2026-12-21)
 
 

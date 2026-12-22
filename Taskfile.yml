@@ -435,6 +435,7 @@ tasks:
       - test:schema-parity
       - test:finder-normalization
       - test:finder-review
+      - test:stage-review
       - test:groom-skill
 
   test:project:helpers:
@@ -473,6 +474,7 @@ tasks:
       - test:session-preflight
       - test:devflow-conformance
       - test:devflow-finders
+      - test:devflow-finder-models
       - test:dev-flow-monitor
       - test:provision-lane
       - test:post-evidence
@@ -583,6 +585,11 @@ tasks:
     cmds:
       - ./ai/skills/universal/dev-flow-support/assets/test-devflow-finders.sh
 
+  test:devflow-finder-models:
+    desc: Test per-finder model and effort resolution, the family cross-check and its disclosures
+    cmds:
+      - ./ai/skills/universal/dev-flow-support/assets/test-devflow-finder-models.sh
+
   test:devflow-conformance:
     desc: Run harmon-init's vendored .devflow.toml v2 conformance corpus against the vendored policy reader (blob-pinned inputs + a pin-mutation control)
     cmds:
@@ -653,6 +660,11 @@ tasks:
     desc: Offline guards for the non-Codex local-CLI finder runner
     cmds:
       - ./scripts/test-finder-review.sh
+
+  test:stage-review:
+    desc: Offline guards for task challenge/review's finder dispatch (base-revision policy, finder and focus flags)
+    cmds:
+      - ./scripts/test-stage-review.sh
 
   test:lane-brief-template:
     desc: Render and validate the orchestrator lane-brief template contract
@@ -1143,15 +1155,18 @@ tasks:
   # Review"). The codex:gate:* tasks toggle the Claude Code codex plugin's
   # automatic stop-time review for this repo + machine. See
   # docs/guides/codex-review.md for setup, mechanics, and the loop caps.
+  # Both run the stage's resolved finder list from .devflow.toml (read at the
+  # review's base revision), each at its policy-resolved model and effort
+  # (harmon-devkit#942). The per-finder targets below run one finder directly.
   review:
-    desc: "Second-model verification review of the current change (Codex; usage: task review -- [--base <ref>|--uncommitted] [focus text])"
+    desc: "Verification review by the review stage's finders (task review -- [--finder <slug>]... [--focus <text>] [--rigor <level>|--policy <file>] [--base <ref>|--uncommitted])"
     cmds:
-      - task: review:codex
+      - ./scripts/stage-review.sh review {{.CLI_ARGS}}
 
   challenge:
-    desc: "Second-model adversarial review of the current change (Codex; usage: task challenge -- [--base <ref>|--uncommitted] [focus text])"
+    desc: "Adversarial review by the challenge stage's finders (task challenge -- [--finder <slug>]... [--focus <text>] [--rigor <level>|--policy <file>] [--base <ref>|--uncommitted])"
     cmds:
-      - task: challenge:codex
+      - ./scripts/stage-review.sh challenge {{.CLI_ARGS}}
 
   triage:
     # Backlog triage with a cheap headless model. Dry-run by default;

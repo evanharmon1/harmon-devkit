@@ -5530,7 +5530,14 @@ JS
 # through publication (harmon-devkit#2437). The lock is dev-flow-monitor.sh's
 # own protocol, so each language waits on the other's live owner and breaks
 # the other's dead one; these cases pin the two copies together.
-monitor_stamp() { printf '%s|%s|%s|n%s.fixture|%s\n' "$1" "$(hostname)" "$(id -u)" "$1" "$2"; }
+# monitor_stamp PID PRINTED_START [BOOT_IDENTITY] (none: a stamp from before harmon-devkit#2563)
+monitor_stamp() { printf '%s|%s|%s|n%s.fixture%s|%s\n' "$1" "$(hostname)" "$(id -u)" "$1" "${3:+.$3}" "$2"; }
+boot_identity() {
+    local stat fields
+    stat="$(cat "/proc/$1/stat")"
+    read -ra fields <<<"${stat##*)}"
+    printf 't%s.%s\n' "${fields[19]}" "$(cat /proc/sys/kernel/random/boot_id)"
+}
 process_start() { LC_ALL=C TZ=UTC ps -o lstart= -p "$1" 2>/dev/null | sed 's/^ *//;s/ *$//'; }
 wait_for_file() {
     local attempt
@@ -5552,19 +5559,35 @@ unlock()
 JS
 # Observe real owner probes. Fail only the specified owner's lookup, never
 # the contender's own stamp. The 22nd observation is past the stale window.
+# PRINTED_START answers that lookup with a fixed start time instead.
 mkdir "$tmp/probe-bin"
 cat >"$tmp/probe-bin/ps" <<'SH'
 #!/usr/bin/env bash
 if [ "${!#}" = "$OBSERVE_PID" ]; then
+    if [ -n "${PRINTED_START:-}" ]; then
+        echo "$PRINTED_START"
+        exit 0
+    fi
     echo x >>"$PROBES"
     if [ "$(wc -l <"$PROBES")" -ge "$OBSERVATIONS" ]; then touch "$PROBES.ready"; fi
-    if [ "$OBSERVATIONS" -gt 1 ]; then exit 1; fi
+    exit 1
 fi
 exec "$REAL_PS" "$@"
 SH
-chmod +x "$tmp/probe-bin/ps"
-export REAL_PS
+# Count the monitor's reads of a watched lock, one per observation. HIDE_PROC
+# makes the boot-relative identity unavailable, as on macOS.
+cat >"$tmp/probe-bin/cat" <<'SH'
+#!/usr/bin/env bash
+case "${1:-}" in
+/proc/*) [ -z "${HIDE_PROC:-}" ] || exit 1 ;;
+"${WATCHED_LOCK:-unwatched}") echo x >>"$LOCK_READS" ;;
+esac
+exec "$REAL_CAT" "$@"
+SH
+chmod +x "$tmp/probe-bin/ps" "$tmp/probe-bin/cat"
+export REAL_PS REAL_CAT
 REAL_PS="$(command -v ps)"
+REAL_CAT="$(command -v cat)"
 (
     for language in node monitor; do
         xl="run-probe-$language"
@@ -5650,7 +5673,7 @@ REAL_PS="$(command -v ps)"
     pass "the advance breaks a dead monitor owner's pointer lock and releases its own"
 
     # Pause the real writer at the last possible point before publication.
-    # A monitor that actually probes its PID has lost the lock acquisition.
+    # A monitor that reads the writer's lock has lost the lock acquisition.
     cp "$tmp/locks-open.json" "$lk_run"
     cat >"$tmp/pause-rename.mjs" <<'JS'
 import fs from 'node:fs'
@@ -5676,13 +5699,13 @@ JS
     wait_for_file "$lk_run.paused" 'writer did not pause before rename'
     paused_pid="$(cat "$lk_run.paused")"
     [ "$(cut -d'|' -f1 "$lk_pointer.lock")" = "$paused_pid" ] || fail 'writer released the pointer lock before rename'
-    PATH="$tmp/probe-bin:$PATH" OBSERVE_PID="$paused_pid" PROBES="$tmp/bump" OBSERVATIONS=1 \
+    PATH="$tmp/probe-bin:$PATH" WATCHED_LOCK="$lk_pointer.lock" LOCK_READS="$tmp/bump.reads" \
         "$monitor" activate --active-state "$lk_pointer" --run-id "$lk" --branch "fixture-$lk" \
         --expected-predecessor "$lk" --expected-generation 2 --registry-revision "$(git -C "$repo" rev-parse HEAD)" \
         --writer feature-owner --repo-root "$repo" >"$tmp/bump.out" 2>&1 &
     activator=$!
     track_background "$activator"
-    wait_for_file "$tmp/bump.ready" 'monitor did not contend for the paused writer lock'
+    wait_for_file "$tmp/bump.reads" 'monitor did not contend for the paused writer lock'
     cmp -s "$lk_run" "$tmp/locks-open.json" || fail 'advance published before resume'
     [ "$(jq .generation "$lk_pointer")" = 2 ] || fail 'monitor bumped generation during publication'
     touch "$lk_run.resume"
@@ -5730,6 +5753,157 @@ JS
         rm "$state/runs/$xl/owner-slate"
     done
     pass "the monitor waits on a live Node pointer-lock owner and breaks a dead one's stamp"
+)
+# How a stamp identifies its owner (harmon-devkit#2563). A contender's reads of
+# the lock count its observations in either language; 25 are past the stale
+# window. watch-lock.mjs is the cat stub's counterpart for Node.
+cat >"$tmp/probe-bin/ln" <<'SH'
+#!/usr/bin/env bash
+"$REAL_LN" "$@" || exit
+if [ "${!#}" = "${PAUSE_LOCK:-}" ]; then
+    touch "$PAUSE_LOCK.held"
+    while [ ! -e "$PAUSE_LOCK.release" ]; do sleep 0.05; done
+fi
+SH
+chmod +x "$tmp/probe-bin/ln"
+export REAL_LN
+REAL_LN="$(command -v ln)"
+cat >"$tmp/watch-lock.mjs" <<'JS'
+import fs from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
+const read = fs.readFileSync
+fs.readFileSync = (file, ...rest) => {
+  if (process.env.HIDE_PROC && String(file).startsWith('/proc/')) throw Object.assign(Error('hidden'), { code: 'ENOENT' })
+  if (file === process.env.WATCHED_LOCK) fs.appendFileSync(process.env.LOCK_READS, 'x\n')
+  return read(file, ...rest)
+}
+syncBuiltinESMExports()
+JS
+(
+    stamped='Mon Jan  5 10:00:00 2026'
+    shifted='Mon Jan  5 10:00:03 2026'
+    lock_fixture() {
+        new_record "$1"
+        printf 'fixture\n' >"$state/runs/$1/owner-slate"
+        pointer="$(pointer_for_run "$1")"
+    }
+    activate_pointer() {
+        exec timeout 60 "$monitor" activate --active-state "$pointer" --run-id "$1" --branch "fixture-$1" \
+            --expected-predecessor absent --expected-generation 0 --registry-revision "$(git -C "$repo" rev-parse HEAD)" \
+            --writer feature-owner --repo-root "$repo"
+    }
+    # contend LANGUAGE RUN OWNER_PID PRINTED_START HIDE_PROC — take and release
+    # the pointer lock, seeing PRINTED_START whenever ps is asked for the owner.
+    contend() {
+        export PATH="$tmp/probe-bin:$PATH" OBSERVE_PID="$3" PRINTED_START="$4" HIDE_PROC="$5"
+        export WATCHED_LOCK="$pointer.lock" LOCK_READS="$tmp/$2.reads"
+        if [ "$1" = monitor ]; then activate_pointer "$2"; fi
+        touch "$tmp/$2.go"
+        export NODE_OPTIONS="--import=\"$tmp/watch-lock.mjs\""
+        exec timeout 60 node "$tmp/hold-pointer-lock.mjs" "$writer" "$pointer" "$tmp/$2.took" "$tmp/$2.go"
+    }
+    # still_waiting RUN PID STAMP — PID observed the lock past the stale window
+    # and left it alone.
+    still_waiting() {
+        : >>"$tmp/$1.reads"
+        for _ in $(seq 1 1000); do
+            [ "$(wc -l <"$tmp/$1.reads")" -lt 25 ] || break
+            kill -0 "$2" 2>/dev/null || fail "$1: the contender took a live owner's lock: $(cat "$tmp/$1.out")"
+            sleep 0.05
+        done
+        [ "$(wc -l <"$tmp/$1.reads")" -ge 25 ] || fail "$1: the contender stopped observing the lock"
+        [ "$(cat "$pointer.lock")" = "$3" ] || fail "$1: a live owner's lock was broken"
+    }
+    # lock_case LANGUAGE NAME keep|break STAMP OWNER_PID PRINTED_START HIDE_PROC
+    lock_case() {
+        local xl="run-stamp-$1-$2" contender
+        lock_fixture "$xl"
+        printf '%s\n' "$4" >"$pointer.lock"
+        contend "$1" "$xl" "$5" "$6" "$7" >"$tmp/$xl.out" 2>&1 &
+        contender=$!
+        track_background "$contender"
+        if [ "$3" = keep ]; then
+            still_waiting "$xl" "$contender" "$4"
+            rm "$pointer.lock"
+        fi
+        wait "$contender" || fail "$xl: the contender did not take the lock: $(cat "$tmp/$xl.out")"
+        [ ! -e "$pointer.lock" ] || fail "$xl: the contender left the lock behind"
+    }
+    # both NAME ARGS... — queue the same case for each language.
+    cases=()
+    both() {
+        local language
+        for language in monitor node; do
+            (lock_case "$language" "$@") >"$tmp/stamp-$language-$1.log" 2>&1 &
+            track_background "$!"
+            cases+=("$!:$language-$1")
+        done
+    }
+    settle_cases() {
+        local entry
+        for entry in "${cases[@]}"; do
+            wait "${entry%%:*}" || fail "$(cat "$tmp/stamp-${entry#*:}.log")"
+        done
+        cases=()
+    }
+
+    identity="$(boot_identity "$$" 2>/dev/null)" || identity=''
+    if [[ "$identity" =~ ^t[0-9]+\.[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]]; then
+        # A real owner of each language stamps its lock, then every later ps
+        # answer for it differs: the wall clock stepped and stayed there.
+        for language in monitor node; do
+            xl="run-shift-$language-waits"
+            lock_fixture "$xl"
+            if [ "$language" = monitor ]; then
+                node "$tmp/hold-pointer-lock.mjs" "$writer" "$pointer" "$pointer.lock.held" "$pointer.lock.release" &
+            else
+                (PATH="$tmp/probe-bin:$PATH" OBSERVE_PID=none PAUSE_LOCK="$pointer.lock" activate_pointer "$xl") >"$tmp/$xl.owner" 2>&1 &
+            fi
+            owner=$!
+            track_background "$owner"
+            wait_for_file "$pointer.lock.held" "$xl: the owner never took the pointer lock"
+            stamp="$(cat "$pointer.lock")"
+            contend "$language" "$xl" "${stamp%%|*}" "$shifted" '' >"$tmp/$xl.out" 2>&1 &
+            contender=$!
+            track_background "$contender"
+            still_waiting "$xl" "$contender" "$stamp"
+            # Five fields, printed start last: what an older reader parses.
+            [[ "$stamp" =~ ^[0-9]+\|[^\|]+\|[0-9]+\|[^\|]+\|[A-Z][a-z]+\ [A-Z][a-z]+\ [\ 0-9][0-9]\ [0-9:]+\ [0-9]+$ ]] ||
+                fail "$xl: an older reader cannot parse the stamp: $stamp"
+            [[ "$stamp" == *".$(boot_identity "${stamp%%|*}")|"* ]] || fail "$xl: the stamp lacks its owner's boot identity: $stamp"
+            touch "$pointer.lock.release"
+            wait "$owner" || fail "$xl: the owner failed"
+            wait "$contender" || fail "$xl: the contender failed after release: $(cat "$tmp/$xl.out")"
+        done
+        pass 'a lasting shift of the printed start time never breaks a live owner lock, in either direction'
+
+        ticks="${identity%%.*}"
+        both reused-pid break "$(monitor_stamp "$$" "$stamped" "${ticks}0.${identity#*.}")" "$$" "$stamped" ''
+        both other-boot break "$(monitor_stamp "$$" "$stamped" "$ticks.00000000-0000-0000-0000-000000000000")" "$$" "$stamped" ''
+        settle_cases
+        pass 'a reused process id is stale by its start ticks or its boot, whatever ps prints'
+        # 36 characters of the right kind, but not a boot id's layout.
+        damaged="$ticks.000000000000-0000-0000-0000-00000000"
+        both damaged-matches keep "$(monitor_stamp "$$" "$stamped" "$damaged")" "$$" "$stamped" ''
+        both damaged-differs break "$(monitor_stamp "$$" "$stamped" "$damaged")" "$$" "$shifted" ''
+        settle_cases
+        pass 'a damaged identity leaves the printed start time to decide'
+        both hidden-differs break "$(monitor_stamp "$$" "$stamped" "$identity")" "$$" "$shifted" 1
+    else
+        echo '  SKIP: this system has no boot-relative process identity'
+    fi
+    foreign='t1.00000000-0000-0000-0000-000000000000'
+    both hidden-matches keep "$(monitor_stamp "$$" "$stamped" "$foreign")" "$$" "$stamped" 1
+    settle_cases
+    pass 'without a boot-relative identity the printed start time decides'
+    both old-matches keep "$(monitor_stamp "$$" "$stamped")" "$$" "$stamped" ''
+    both old-differs break "$(monitor_stamp "$$" "$stamped")" "$$" "$shifted" ''
+    settle_cases
+    pass 'both languages give an old stamp the same answer'
+    dead_pid="$(sh -c 'echo $$')"
+    both dead break "$(monitor_stamp "$dead_pid" "$stamped" "$foreign")" none '' ''
+    settle_cases
+    pass "both languages break a dead owner's lock"
 )
 
 # Criterion 1 (harmon-devkit#2517): close --outcome abandoned --ruling FILE
@@ -5853,4 +6027,128 @@ JS
 
     (cd "$repo" && node "$writer" lock release --slate "$ab_slate" --session alice --owner-token "$(token_for "$ab_slate")") >/dev/null
     pass "close --outcome abandoned --ruling accepts a maintainer ruling in place of missing round evidence and can never satisfy a promotion gate"
+)
+
+# harmon-devkit#2551: repeating an identical `close --outcome abandoned --ruling`
+# succeeds after the first close archived the orchestrator attempt directory,
+# while differing bytes and missing paths outside that directory are still refused.
+(
+    repo="$tmp/abandoned-ruling-archived-retry-repo"
+    git init -q -b main "$repo"
+    cp "$asset_dir/../../../../../agent-registry.json" "$repo/agent-registry.json"
+    git -C "$repo" add agent-registry.json
+    git -C "$repo" -c user.name=test -c user.email=test@example.test commit -qm 'init'
+    git -C "$repo" remote add origin https://github.com/example/repo
+    git -C "$repo" update-ref refs/remotes/origin/main HEAD
+    git -C "$repo" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
+    state="$repo/.git/dev-flow-v2"
+    ab_run="run-abandoned-archived-2551"
+    ab_slate="s-abandoned-2551"
+    new_run "$ab_run"
+    write_plan "$ab_slate" "2551:$ab_run"
+    acquire "$ab_slate" alice
+    ab_rr() {
+        (cd "$repo" && RUN_RECORD_OWNER_TOKEN="$(token_for "$ab_slate")" \
+            node "$writer" "$@" --slate "$ab_slate" --session alice --run-id "$ab_run")
+    }
+    ab_dir="$state/runs/$ab_run"
+    resolve_fixture_policy "$ab_dir/policy.json" 0
+    ab_head="$(git -C "$repo" rev-parse HEAD)"
+    git -C "$repo" branch "fixture-$ab_run" "$ab_head"
+    ab_rr transition --stage claim --exit "claimed" --at 2026-01-01T00:00:10Z >/dev/null
+    ab_rr transition --stage implement --exit "impl" --at 2026-01-01T00:00:20Z >/dev/null
+    ab_rr transition --stage verify --exit "verified" --at 2026-01-01T00:00:30Z >/dev/null
+    ab_rr transition --stage challenge --exit "enter challenge" --at 2026-01-01T00:00:40Z >/dev/null
+    ab_pass="$tmp/ab-2551-challenge-r1.json"
+    jq -n --arg run "$ab_run" --arg head "$ab_head" '{
+        schema: 2, role: "challenger", status: "completed", head: $head,
+        produced_at: "2026-01-01T00:00:45Z",
+        producer: { harness: "codex-cli", model: "fixture-model", tier: "apex" },
+        run: { run_id: $run, initiated_by: "human" },
+        payload: {
+            stage: "challenge", round: 1, reviewed_head: $head,
+            finder: "codex-adversarial", slot: "codex-adversarial",
+            findings: [], counts: { P0: 0, P1: 0, P2: 0, P3: 0 },
+            attack_scenarios: [{ id: "as-1", description: "fixture", outcome: "held", finding_id: null }]
+        }
+    }' >"$ab_pass"
+    ab_rr receipt --pass "$ab_pass" >/dev/null
+    ab_adj="$tmp/ab-2551-challenge-r1-adj.json"
+    jq -n --arg run "$ab_run" --arg head "$ab_head" '{
+        schema: 2, run_id: $run, stage: "challenge", round: 1, reviewed_head: $head, adjudications: []
+    }' >"$ab_adj"
+    ab_rr adjudicate --file "$ab_adj" >/dev/null
+    advance_bound "$ab_run" challenge ab_rr transition --stage security --exit "done challenge" --at 2026-01-01T00:00:50Z >/dev/null
+
+    attempt_dir="$state/slates/$ab_slate/orchestrator/$ab_run/a1"
+    mkdir -p "$attempt_dir"
+    ruling_file="$attempt_dir/abandon-ruling.md"
+    other_archived_ruling="$attempt_dir/other-ruling.md"
+    printf 'Maintainer ruling: abandon run 2551 after unrecoverable evidence loss.\n' >"$ruling_file"
+    printf 'Maintainer ruling: a different archived file in the same attempt dir.\n' >"$other_archived_ruling"
+    outside_ruling="$tmp/ab-2551-outside-different.md"
+    printf 'Maintainer ruling: different bytes outside orchestrator dir.\n' >"$outside_ruling"
+
+    # First close records the ruling snapshot and archives the attempt directory.
+    ruling_digest="$(sha256sum "$ruling_file" | awk '{print $1}')"
+    ab_rr close --outcome abandoned --exit "maintainer abandoned" --ruling "$ruling_file" --at 2026-01-01T00:02:00Z >/dev/null
+    [ ! -e "$ruling_file" ] || fail "first close did not archive ruling file out of slate orchestrator dir"
+    [ -f "$ab_dir/orchestrator/a1/abandon-ruling.md" ] || fail "archived ruling file missing under runs/<run-id>/orchestrator"
+    cmp -s "$ab_dir/orchestrator/a1/abandon-ruling.md" "$ab_dir/rulings/$ruling_digest" || fail "archived ruling differs from ruling snapshot"
+
+    # Criterion 1: identical retry with the original (now archived) path succeeds without mutating run.json.
+    before_close_sha="$(sha256sum "$ab_dir/run.json" | awk '{print $1}')"
+    ab_rr close --outcome abandoned --exit "maintainer abandoned" --ruling "$ruling_file" --at 2026-01-01T00:02:00Z >/dev/null
+    after_close_sha="$(sha256sum "$ab_dir/run.json" | awk '{print $1}')"
+    [ "$before_close_sha" = "$after_close_sha" ] || fail "idempotent abandoned close retry mutated run.json"
+
+    # Criterion 2: retry with differing bytes is refused (both archived sibling and outside file).
+    expect_refused "abandoned close retry with different archived sibling ruling refused" \
+        'without this ruling; history is never rewritten' \
+        ab_rr close --outcome abandoned --exit "maintainer abandoned" --ruling "$other_archived_ruling" --at 2026-01-01T00:02:00Z
+    expect_refused "abandoned close retry with different existing outside ruling refused" \
+        'without this ruling; history is never rewritten' \
+        ab_rr close --outcome abandoned --exit "maintainer abandoned" --ruling "$outside_ruling" --at 2026-01-01T00:02:00Z
+
+    # Missing paths outside the run's orchestrator directory (and nonexistent paths inside it) still fail.
+    expect_refused "abandoned close retry with missing path outside attempt dir refused" \
+        'ruling file not found' \
+        ab_rr close --outcome abandoned --exit "maintainer abandoned" --ruling "$tmp/missing-outside-ruling.md" --at 2026-01-01T00:02:00Z
+    expect_refused "abandoned close retry with missing path under sibling run dir refused" \
+        'ruling file not found' \
+        ab_rr close --outcome abandoned --exit "maintainer abandoned" --ruling "$state/slates/$ab_slate/orchestrator/${ab_run}-other/a1/abandon-ruling.md" --at 2026-01-01T00:02:00Z
+    expect_refused "abandoned close retry with nonexistent path inside attempt dir refused" \
+        'ruling file not found' \
+        ab_rr close --outcome abandoned --exit "maintainer abandoned" --ruling "$attempt_dir/never-existed.md" --at 2026-01-01T00:02:00Z
+
+    # challenge-r1-codex-adversarial-1: if a symlink exists at the archived orchestrator source path,
+    # the retry refuses with not-found and does not archive anything from the symlink target.
+    decoy_dir="$tmp/ab-2551-symlink-target"
+    mkdir -p "$decoy_dir"
+    decoy_file="$decoy_dir/abandon-ruling.md"
+    printf 'Maintainer ruling: decoy file in symlink target.\n' >"$decoy_file"
+    ln -s "$decoy_dir" "$state/slates/$ab_slate/orchestrator/$ab_run"
+    expect_refused "abandoned close retry refuses when a symlink replaces the archived orchestrator dir" \
+        'ruling file not found' \
+        ab_rr close --outcome abandoned --exit "maintainer abandoned" --ruling "$ruling_file" --at 2026-01-01T00:02:00Z
+    [ -f "$decoy_file" ] || fail "retry moved a file out of the symlink target directory"
+    [ ! -e "$ab_dir/orchestrator/abandon-ruling.md" ] || fail "retry archived a decoy file from the symlink target"
+    rm "$state/slates/$ab_slate/orchestrator/$ab_run"
+
+    # challenge-r2-codex-adversarial-2: an empty real directory left at the archive source path
+    # (as after an interrupted close) still lets the identical retry map to the archived ruling.
+    mkdir -p "$state/slates/$ab_slate/orchestrator/$ab_run"
+    ab_rr close --outcome abandoned --exit "maintainer abandoned" --ruling "$ruling_file" --at 2026-01-01T00:02:00Z >/dev/null
+    [ ! -e "$state/slates/$ab_slate/orchestrator/$ab_run" ] || fail "retry did not remove leftover empty orchestrator dir"
+    [ "$(sha256sum "$ab_dir/run.json" | awk '{print $1}')" = "$before_close_sha" ] || fail "retry after empty leftover dir mutated run.json"
+
+    # If a file exists at the original path with differing bytes, it is read from where it is and refused.
+    mkdir -p "$attempt_dir"
+    printf 'Maintainer ruling: recreated with different bytes at original path.\n' >"$ruling_file"
+    expect_refused "abandoned close retry reads existing file at original path and refuses differing bytes" \
+        'without this ruling; history is never rewritten' \
+        ab_rr close --outcome abandoned --exit "maintainer abandoned" --ruling "$ruling_file" --at 2026-01-01T00:02:00Z
+
+    (cd "$repo" && node "$writer" lock release --slate "$ab_slate" --session alice --owner-token "$(token_for "$ab_slate")") >/dev/null
+    pass "abandoned close retry succeeds for an archived orchestrator ruling while refusing differing bytes and missing external paths"
 )

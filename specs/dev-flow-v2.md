@@ -902,6 +902,29 @@ The v2 shape is:
   receives `result.challenger`, the review stage receives `result.reviewer`,
   and the exit script consumes their shared finding core by stage rather than
   hardcoding one result role.
+- **Per-finder model and effort** (harmon-devkit#942). `[rigor.<level>]` may
+  carry `effort` (`low | medium | high | xhigh`), the reasoning effort that
+  level's local finders run at, and a top-level `[finder.<slug>]` block,
+  keyed by registry finder slug, may set a finder's `model` (a
+  `families[].models[].slug` of that finder's own registry family) and/or
+  `effort`. The stage arrays stay plain slugs, so the override applies
+  wherever the finder is listed, primary or fallback. With the registry, the
+  reader resolves every challenge and review finder into `finder_models`:
+  model from `[finder.<slug>].model` > the registry finder's own
+  `model`/`tier` > the family's model at the role's resolved tier, and effort
+  from `[finder.<slug>].effort` > the registry finder's `effort` >
+  `[rigor.<level>].effort`. An explicit `--model`/`--reasoning` on the runner
+  outranks all of it, and a runner's script default applies only where
+  nothing names a value. A model outside the finder's family is refused; one
+  whose tier differs from the role's resolved tier is an off-profile choice,
+  disclosed as `off-profile-finder-model` exactly like an operator tier pin;
+  an effort the finder's harness has no level for is ignored with a
+  `finder-effort-ignored` disclosure, never an error. `task challenge` /
+  `task review` run the stage's resolved finder list, read at the review's
+  base revision, and take `--finder` and `--focus` on the command line
+  (`scripts/stage-review.sh`); each runner prints the model and effort it
+  runs at and where each came from, and the PR body's policy block renders
+  the resolved triple per finder.
 - There are **no `[tier.*]` tables**. Model-stratum classification belongs to
   `agent-registry.json` `families[].models[].tier`; when a family exposes two
   or more models at one rung, exactly one carries `default: true`
@@ -925,7 +948,7 @@ The v2 shape is:
   resolution comes from the merge-base copy: defaults and both rankings, the
   rigor profile, `[rounds]`, `[breadth]`, any `[spend]`, `[gates]`
   (`docs_only_paths` included), `[convergence]`, `[role]`, `[stage]`,
-  `[strategy]`, and the registry's roles, actors, model classifications, and
+  `[finder]`, `[strategy]`, and the registry's roles, actors, model classifications, and
   trusted IDs. A branch therefore cannot lower or widen the gate it is
   changing. A v1→v2 migration therefore resolves its budget from the v1
   merge-base by v1 rules while shipping the v2 file. An explicit human
