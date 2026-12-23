@@ -14,9 +14,10 @@
 # turn through the runner its registry invocation names: `<stage>:codex` is
 # scripts/codex-review.sh, any other `<stage>:<tool>` is
 # scripts/finder-review.sh <stage> <tool>, which refuses a tool it has no
-# runner for. An `agent` finder has no local runner yet (the /review stage
-# skill dispatches it as the challenger/reviewer role agent), and a `pr`
-# finder runs on the PR; both are refused before anything runs.
+# runner for. An `agent` finder runs through scripts/finder-review.sh <stage>
+# agent, on the harness and with the prompt file its registry entry declares;
+# that runner reads both at the merge base. It runs only with the envelope
+# flags. A `pr` finder runs on the PR and is refused before anything runs.
 #
 # Which model and effort: each runner gets the policy projection with
 # --policy, and takes its finder's model and effort from it (resolution order
@@ -149,7 +150,7 @@ command -v jq >/dev/null 2>&1 || die "jq is required"
 # Git runs against the reviewed checkout: --repo-root's, else this one.
 repo="${repo_root:-$script_dir/..}"
 repo="$(cd "$repo" && pwd -P)" || die "--repo-root is not a directory: $repo_root"
-g() { git -C "$repo" "$@"; }
+g() { GIT_NO_REPLACE_OBJECTS=1 git -C "$repo" "$@"; }
 # shellcheck source=scripts/lib/review-scope.sh
 . "$script_dir/lib/review-scope.sh"
 
@@ -176,6 +177,18 @@ has_policy_at() {
 # working tree's. An empty registry_file then means the base has none.
 self_resolved=false
 registry_file=""
+# A regular file at <rev>, or absent (return 1); anything else refuses.
+show_at() {
+    local entry
+    [ -n "$rev" ] || return 1
+    entry="$(g --literal-pathspecs ls-tree --full-tree "$rev" -- "$1")" || die "could not inspect $1 at $short"
+    [ -n "$entry" ] || return 1
+    case "$entry" in
+    '100644 blob '* | '100755 blob '*) ;;
+    *) die "$1 at $short is not a regular file" ;;
+    esac
+    g show "${rev}:$1" >"$2" || die "could not read $1 at $short"
+}
 if [ -z "$policy_file" ]; then
     self_resolved=true
     # ── Resolve the policy at the review's base revision ───────────────────
@@ -208,18 +221,6 @@ if [ -z "$policy_file" ]; then
     else
         die "no base branch could be detected to read the policy from (no origin/HEAD, no local main or master); pass --base <ref>, --commit <sha>, --uncommitted, or --policy"
     fi
-    # A regular file at <rev>, or absent (return 1); anything else refuses.
-    show_at() {
-        local entry
-        [ -n "$rev" ] || return 1
-        entry="$(g --literal-pathspecs ls-tree --full-tree "$rev" -- "$1")" || die "could not inspect $1 at $short"
-        [ -n "$entry" ] || return 1
-        case "$entry" in
-        '100644 blob '* | '100755 blob '*) ;;
-        *) die "$1 at $short is not a regular file" ;;
-        esac
-        g show "${rev}:$1" >"$2" || die "could not read $1 at $short"
-    }
     if show_at agent-registry.json "$scratch/agent-registry.json"; then
         registry_file="$scratch/agent-registry.json"
     fi
@@ -288,7 +289,15 @@ if [ -z "$policy_file" ]; then
         fi
     fi
 else
+    # The caller resolved the policy, but which runner a finder starts is still
+    # read at the merge base, so a branch cannot swap its reviewer. Only where
+    # there is no base, or no registry at it, is the checkout's one used; the
+    # agent runner refuses on its own there.
     registry_file="$repo/agent-registry.json"
+    default_base="${base_ref:-$(cd "$repo" && review_default_base)}"
+    rev="$([ -z "$default_base" ] || g merge-base "$default_base" "${commit_sha:-HEAD}" 2>/dev/null || true)"
+    short="${rev:0:12}"
+    ! show_at agent-registry.json "$scratch/agent-registry.json" || registry_file="$scratch/agent-registry.json"
     if jq -e '.policy_schema_version == 3' "$policy_file" >/dev/null; then
         die "$policy_file is a schema v3 projection; its finder resolution lands with harmon-devkit#2263"
     fi
@@ -358,9 +367,10 @@ else
         kind="$(jq -r '.kind // "cli"' <<<"$entry")"
         case "$kind" in
         agent)
-            role=reviewer
-            [ "$MODE" = review ] || role=challenger
-            die "'$slug' is an agent finder, which has no local runner yet: the /review stage skill dispatches it as the $role role agent"
+            [ "$envelope" = true ] ||
+                die "'$slug' is an agent finder, which runs only with the envelope flags: --envelope --run-id --head --stage --round --slot --tier --record-dir --base"
+            runners+=("$slug|agent|agent")
+            continue
             ;;
         pr) die "'$slug' is a PR-side finder: it reviews the pull request, never a local stage" ;;
         esac
@@ -420,7 +430,9 @@ for runner in "${runners[@]}"; do
     bind="${rest#*|}"
     argv=()
     [ -z "$policy_file" ] || argv+=(--policy "$policy_file")
-    [ "$bind" = no ] || argv+=(--finder "$slug" --finder-registry "$registry_file")
+    [ "$bind" = no ] || argv+=(--finder "$slug")
+    # The agent runner takes no registry: it reads the governing one itself.
+    [ "$bind" != yes ] || argv+=(--finder-registry "$registry_file")
     argv+=(${pass[@]+"${pass[@]}"} ${focus_texts[@]+"${focus_texts[@]}"})
     echo "==> stage-review [$index/${#runners[@]}] $MODE finder $slug" >&2
     status=0

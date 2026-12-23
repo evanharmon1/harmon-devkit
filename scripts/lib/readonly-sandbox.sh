@@ -316,7 +316,9 @@ sandbox_create() {
     readonly_sandbox_dir="$(mktemp -d -t finder-readonly-XXXXXX)" || return 1
     # The directory has to be EMPTY for `git worktree add`, and mktemp made it.
     rmdir "$readonly_sandbox_dir" || return 1
-    git worktree add --detach --quiet "$readonly_sandbox_dir" "$head" || {
+    # Without hooks: they run on the host, and a post-checkout hook commonly
+    # installs whatever the reviewed commit's lockfile names.
+    git -c core.hooksPath=/dev/null worktree add --detach --quiet "$readonly_sandbox_dir" "$head" || {
         echo "readonly-sandbox: could not create the scratch checkout" >&2
         return 1
     }

@@ -577,20 +577,43 @@ on with the inline procedure.
    own task target** so — for a `scripts/finder-review.sh` finder, for
    example `task challenge:copilot -- --model <model> --envelope --run-id …
    --head … --stage challenge --round <n> --slot <finder> --tier <challenger
-   tier> --record-dir <record> --base <default branch>`. The bare `task
-   challenge` / `task review` targets run Codex, whose envelope mode fails
-   closed today (harmon-devkit#1365), so for every Codex finder run the task
-   as usual and have the
+   tier> --record-dir <record> --base <default branch>`. For a finder of kind
+   `agent`, unless the rule on changed paths in `review/SKILL.md` makes it
+   unavailable, run the stage's own task, `task challenge -- --finder <finder>
+   --policy <record>/policy.json` or `task review -- --finder <finder>
+   --policy <record>/policy.json`, with the same envelope flags for that stage,
+   and as `--tier` the tier that file's `finder_models` resolves for it. It
+   runs only with the envelope flags. Its harness and prompt file come from the
+   registry at the merge base, its model from that policy file. It prints a file
+   under `<record>/candidates/`, which the receipt publishes, so a refused one
+   does not occupy the slot; the other runners still write into `passes/`
+   directly. The task command prints Task's own lines and the runner's messages
+   around that path: take the one line that names a file under
+   `<record>/candidates/`, or call `scripts/stage-review.sh` directly, which
+   prints only the path. A line that starts with `unavailable:` means that no
+   review ran.
+   Codex's envelope mode fails closed today (harmon-devkit#1365), so for every
+   Codex finder run the stage's task without the envelope flags, but name the
+   finder and the run's policy: `task challenge -- --finder <finder> --policy
+   <record>/policy.json` or `task review -- --finder <finder> --policy
+   <record>/policy.json`. The bare task runs every finder of the stage, at the
+   default rigor, and is refused when one of them is an agent finder. Have the
    `challenger`/`reviewer` role agent assemble `result.<role>` from its output,
    or, where the harness has no role agent, assemble it yourself the way the
    role would: decode the finder's badges against its registry `severity_map`,
    and set `producer` to **your own** harness, model and tier — the finder's
-   CLI did not produce the envelope. That last option exists only when your
+   CLI did not produce the envelope. The producer is always whoever made the
+   judgements in the envelope: the CLI, where a runner had it answer with the
+   payload, and the role agent (or you), where it read a CLI's text. Give a
+   role agent the current time with its dispatch; one without a clock copies
+   it into `produced_at`. Assembling it yourself is possible only when your
    own tier is **at least the run's resolved tier for that role**
    (`policy.json` `roles.<challenger|reviewer>.tier`); below it, dispatch the
    role agent. Then `receipt --pass <file>`. It admits only a **completed**
    pass of the stage's own role (`challenger` for challenge, `reviewer` for
-   review), produced at no lower than that resolved tier, for a
+   review), produced at no lower than that resolved tier or, for an agent
+   finder, whatever that tier is, on exactly the harness, model and tier that
+   `policy.json` resolved for that finder, for a
    **configured** slot of the **active**
    stage's **next unadjudicated** round, reviewing the branch's **current
    head**, produced inside the stage's span; anything else is refused with

@@ -84,7 +84,8 @@ finder_policy_lookup() {
 # own `MODE:TOOL` target. A registry alias of a runner (another slug bound to
 # the same target) therefore passes and is filled, reported and bound as
 # itself; a slug bound to another runner, another stage, or an agent or PR
-# finder is refused before any model call. Exits 2 on refusal.
+# finder is refused before any model call. TOOL `agent` is the runner for
+# agent finders: it accepts exactly those. Exits 2 on refusal.
 finder_binding_check() {
     local registry="$1" slug="$2" mode="$3" tool="$4" entry
     [[ "$slug" =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]] || fp_binding_fail "--finder requires a registry finder slug, got '$slug'"
@@ -92,6 +93,13 @@ finder_binding_check() {
     entry="$(jq -c --arg f "$slug" 'if (.finders | type) == "array" then [.finders[] | select(type == "object" and .slug == $f)] | .[0] // empty else empty end' "$registry" 2>/dev/null)" ||
         fp_binding_fail "could not read $registry"
     [ -n "$entry" ] || fp_binding_fail "'$slug' is not a registered finder in $registry"
+    if [ "$tool" = agent ]; then
+        jq -e --arg mode "$mode" --arg role "$([ "$mode" = review ] && echo reviewer || echo challenger)" '
+          .kind == "agent" and .role == $role and (.stages | index($mode) != null) and
+          ([.harness, .family, .prompt_file] | all(type == "string" and length > 0))' <<<"$entry" >/dev/null 2>&1 ||
+            fp_binding_fail "finder '$slug' is not a complete $mode agent finder (kind, role, stage, harness, family and prompt file) in $registry"
+        return 0
+    fi
     jq -e --arg mode "$mode" --arg target "$mode:$tool" '
       ((.kind // "cli") == "cli") and ((.surface // "local-cli") == "local-cli") and
       (.invocation.target == $target) and
@@ -101,6 +109,54 @@ finder_binding_check() {
 fp_binding_fail() {
     echo "--finder: $*" >&2
     exit 2
+}
+
+# finder_trusted_path CHECKOUT — print PATH without its relative and empty
+# entries and without those inside CHECKOUT, where a reviewed branch can ship a
+# program under any name. An entry that does not exist is dropped too.
+finder_trusted_path() {
+    local root entry real trusted=
+    root="$(cd "$1" && pwd -P)"
+    while IFS= read -r -d : entry; do
+        case "$entry" in /*) ;; *) continue ;; esac
+        real="$(cd "$entry" 2>/dev/null && pwd -P)" || continue
+        case "$real/" in "$root"/*) continue ;; esac
+        trusted="${trusted:+$trusted:}$entry"
+    done <<<"$PATH:"
+    printf '%s\n' "${trusted:-/usr/bin:/bin}"
+}
+
+# finder_agent_revision BASE — print the revision whose registry and prompt
+# file govern an agent finder: the merge base of HEAD with BASE. The same rule
+# stage-review.sh reads the policy by, so a change never chooses the
+# instructions that review it.
+finder_agent_revision() {
+    local rev=
+    [ -z "$1" ] || rev="$(GIT_NO_REPLACE_OBJECTS=1 git merge-base "$1" HEAD 2>/dev/null)" || rev=
+    [ -n "$rev" ] || fp_binding_fail "an agent finder needs a base revision to read its registry entry and prompt file from; pass --base <ref>"
+    printf '%s\n' "$rev"
+}
+
+# finder_agent_file REV PATH MAX_BYTES — print one governing file at REV. It
+# must be a repository-relative, regular (never a symlink), non-empty file of
+# at most MAX_BYTES bytes. A path below a symlinked directory names no tree
+# entry, so it is refused like a missing one.
+finder_agent_file() {
+    local rev="$1" path="$2" max="$3" entry size
+    case "/$path/" in
+    *//* | */./* | */../* | *[\\:[:cntrl:]]*) fp_binding_fail "not a repository-relative path: '$path'" ;;
+    esac
+    entry="$(GIT_NO_REPLACE_OBJECTS=1 git --literal-pathspecs ls-tree --full-tree "$rev" -- "$path")" ||
+        fp_binding_fail "could not inspect $path at $rev"
+    case "$entry" in
+    '100644 blob '* | '100755 blob '*) ;;
+    '') fp_binding_fail "$path does not exist at the governing revision $rev" ;;
+    *) fp_binding_fail "$path at $rev is not a regular file" ;;
+    esac
+    size="$(GIT_NO_REPLACE_OBJECTS=1 git cat-file -s "$rev:$path")" || fp_binding_fail "could not read $path at $rev"
+    [ "$size" -gt 0 ] && [ "$size" -le "$max" ] ||
+        fp_binding_fail "$path at $rev is $size bytes; it must have between 1 and $max"
+    GIT_NO_REPLACE_OBJECTS=1 git cat-file blob "$rev:$path" || fp_binding_fail "could not read $path at $rev"
 }
 
 finder_policy_resolve() {
