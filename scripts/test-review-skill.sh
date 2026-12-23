@@ -289,6 +289,8 @@ skill_flat="$(tr '\n' ' ' <"$skill" | tr -s '[:space:]' ' ')"
 for text in 'The role agents assemble the pass for every `labelled-text` finder' \
     'Envelope mode is an additional producer, where it publishes.' \
     'Codex envelope mode currently fails closed' 'harmon-devkit#1365' \
+    '**An `agent` finder always runs through its runner.**' 'It writes its envelope to `<record>/candidates/`, not to `passes/`' \
+    'never run the finder on another harness' \
     'Append the pass receipt, then verify.' 'never writes `run.json`' \
     'One command decides whether a pass is accepted: `dev-flow-support/assets/run-record.mjs receipt`, run by the owner of the run record' \
     'Never repair, complete, or unwrap that text.' \
@@ -315,6 +317,7 @@ case "$skill_flat" in
 esac
 implement_flat="$(tr '\n' ' ' <ai/skills/universal/implement/SKILL.md | tr -s '[:space:]' ' ')"
 for text in 'role agents assemble the pass for every `labelled-text` finder' \
+    '`task challenge -- --finder <finder> --policy <record>/policy.json` or `task review -- --finder <finder> --policy <record>/policy.json`' \
     'a lane never receipts or adjudicates its own'; do
     case "$implement_flat" in
     *"$text"*) ;;

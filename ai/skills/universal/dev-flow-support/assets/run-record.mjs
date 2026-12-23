@@ -3527,10 +3527,12 @@ function admitPass(record, envelope, runDir) {
   const resolvedTier = resolution?.roles?.[role]?.tier
   // An agent finder may name a tier or model of its own (harmon-devkit#2298).
   // Below the role's tier it is admitted only as exactly the producer this
-  // run's own policy resolved for that finder: harness, model and tier.
+  // run's own policy resolved for that finder: harness, model and tier, in the
+  // slot it resolved it for (its own as a primary, a primary's as a fallback).
   const producer = envelope.producer ?? {}
   const ownResolution = [resolution?.finder_models?.[stage]].flat().find((entry) =>
-    entry?.kind === 'agent' && entry.finder === envelope.payload.finder && entry.model !== null)
+    entry?.kind === 'agent' && entry.finder === envelope.payload.finder && entry.model !== null &&
+    (entry.slot === 'primary' ? slot === entry.finder : entry.slot === 'fallback' && resolution.stages?.[stage]?.finders?.includes(slot)))
   const asResolved = order !== null && ownResolution !== undefined && producer.harness === ownResolution.harness &&
     producer.model === ownResolution.cli_model && canonicalTier(producer.tier, order) === canonicalTier(ownResolution.tier, order)
   if (!asResolved && order !== null && typeof resolvedTier === 'string' && order.includes(resolvedTier) &&

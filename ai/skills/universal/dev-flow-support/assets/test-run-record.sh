@@ -6277,6 +6277,7 @@ JS
 an agent finder on another model|.producer.model = "fixture-gemini-neon"
 an agent finder on another harness|.producer.harness = "claude-code"
 an agent finder at another tier|.producer.tier = "frontier"
+a primary agent finder in the slot of another primary|.payload.slot = "codex-adversarial" | .payload.substitutes_for = "codex-adversarial"
 a primary cli finder below the role tier, exactly as an override resolved it|.producer = {harness: "codex-cli", model: "gpt-5.6-terra", tier: "standard"} | .payload.finder = "codex-adversarial" | .payload.slot = "codex-adversarial"
 ROWS
     jq -e '.finder_models.challenge[] | select(.finder == "codex-adversarial") | .cli_model == "gpt-5.6-terra" and .tier == "standard"' \
@@ -6289,6 +6290,14 @@ ROWS
     cp "$af_dir/policy.json" "$tmp/agent-policy.json"
     jq 'del(.finder_models[][].kind)' "$tmp/agent-policy.json" >"$af_dir/policy.json"
     expect_refused 'an older policy record' "below the run's resolved challenger tier apex" aw receipt --pass "$candidate"
+    # Resolved as a fallback, it passes the floor in a primary's slot only. The
+    # accepted form stops at a later check, so that slot stays free here.
+    jq '(.finder_models.challenge[] | select(.finder == "gemini-low")).slot = "fallback" | .stages.challenge.finders = ["codex-adversarial"]' \
+        "$tmp/agent-policy.json" >"$af_dir/policy.json"
+    expect_refused 'a fallback in its own slot' "below the run's resolved challenger tier apex" aw receipt --pass "$candidate"
+    jq '.payload.slot = "codex-adversarial" | .payload.substitutes_for = "codex-adversarial" | .payload.counts.P1 = 2' "$candidate" >"$tmp/agent-mutated.json"
+    expect_refused 'a fallback in the slot of a primary' 'failed receipt validation' aw receipt --pass "$tmp/agent-mutated.json"
+    [ -z "$(find "$af_dir/passes" -type f 2>/dev/null)" ] || fail 'a refused fallback envelope reached passes/'
     cp "$tmp/agent-policy.json" "$af_dir/policy.json"
 
     aw receipt --pass "$candidate" >/dev/null || fail 'the agent finder was refused as its own policy resolved it'

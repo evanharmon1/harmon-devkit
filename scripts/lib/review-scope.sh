@@ -1009,13 +1009,13 @@ review_envelope_prepare() {
     envelope_substitutes_for=
     if [ "$envelope_slot" != "$finder_slug" ]; then
         slot_entry="$(jq -c --arg slot "$envelope_slot" --arg stage "$mode" \
-            '.finders[] | select(.slug == $slot and .surface == "local-cli" and ((.stages // []) | index($stage) != null))' \
+            '.finders[] | select(.slug == $slot and (.surface == "local-cli" or .kind == "agent") and ((.stages // []) | index($stage) != null))' \
             "$envelope_registry")" || {
                 echo "could not read $envelope_registry" >&2
                 exit 2
             }
         [ -n "$slot_entry" ] || {
-            echo "--slot $envelope_slot is not a registered local-cli finder for stage $mode" >&2
+            echo "--slot $envelope_slot is not a registered local-cli or agent finder for stage $mode" >&2
             exit 1
         }
         envelope_substitutes_for="$envelope_slot"

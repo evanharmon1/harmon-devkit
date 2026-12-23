@@ -1075,11 +1075,13 @@ grep -Fq '+changed' <<<"$moved" || fail "moving the base ref after binding chang
 echo "==> agent finders: a registered finder runs on its declared harness with its prompt from the merge base (#2298)"
 # The stubs stand in for agy and claude and answer in those tools' own JSON
 # result format. The sandbox strips the environment and may replace /tmp, so a
-# stub cannot log to a file: in a prose pass it returns its argv, start
-# directory and prompt as its answer.
+# stub cannot log to a file: it returns its argv, start directory and prompt as
+# the text of an attack scenario in a valid payload.
 awork="$tmp/agent-repo"
 cp -R "$ework" "$awork"
 git -C "$awork" checkout -q main
+# The sandbox hashes the whole reviewed tree on every run; keep it small.
+rm -f "$awork"/ai/skills/universal/dev-flow-support/assets/test-*.sh
 mkdir -p "$awork/prompts/dir"
 printf 'BASE-PROMPT: attack the migration path\n' >"$awork/prompts/a.md"
 ln -s a.md "$awork/prompts/link.md"
@@ -1122,21 +1124,41 @@ mkdir -p "$abin"
 for tool in codex copilot; do
     printf '#!/usr/bin/env bash\necho WRONG-FINDER\n' >"$abin/$tool"
 done
-# agent_stub TOOL BODY — BODY runs with $prompt, the word after -p.
+# agent_stub TOOL BODY — BODY runs with $prompt, the word after -p, and
+#   payload [TEXT]       print the valid payload that the prompt asks for
+#   report ok|bad JSON   answer in TOOL's own format, successful or not, with
+#                        the JSON value as the answer
+#   answer TEXT          report ok with TEXT
 agent_stub() {
-    cat >"$abin/$1" <<STUB
+    {
+        cat <<'STUB'
 #!/usr/bin/env bash
-argv="\$*"
-while [ "\$#" -gt 1 ] && [ "\$1" != -p ]; do shift; done
-prompt="\${2:-}"
-answer() { jq -cn --arg text "\$1" '$([ "$1" = agy ] && echo '{status: "SUCCESS", response: $text}' ||
-        echo '{type: "result", subtype: "success", is_error: false, result: $text, modelUsage: {"fixture-reported": {}}}')'; }
-$2
+argv="$*"
+while [ "$#" -gt 1 ] && [ "$1" != -p ]; do shift; done
+prompt="${2:-}"
+model="${argv#*--model }"
+model="${model%% *}"
+binding="$(sed -n 's/^"\([0-9a-f]\{40\}\)"\. Set finder and slot both to "\([^"]*\)".*/\1 \2/p' <<<"$prompt")"
+payload() {
+    jq -cn --arg head "${binding% *}" --arg slug "${binding#* }" --arg text "${1:-stub attack}" '{stage: "challenge", round: 1,
+        reviewed_head: $head, finder: $slug, slot: $slug, findings: [], counts: {P0: 0, P1: 0, P2: 0, P3: 0},
+        attack_scenarios: [{id: "as-1", description: $text, outcome: "held", finding_id: null}]}'
+}
+answer() { report ok "$(jq -Rs . < <(printf '%s' "$1"))"; }
 STUB
+        # shellcheck disable=SC2016 # expanded inside the stub
+        if [ "$1" = agy ]; then
+            echo 'report() { jq -c --arg s "$1" "{status: (if \$s == \"ok\" then \"SUCCESS\" else \"ERROR\" end), response: .}" <<<"$2"; }'
+        else
+            echo 'report() { jq -c --arg s "$1" --arg m "$model" "{type: \"result\", subtype: (if \$s == \"ok\" then \"success\" else \"error_max_turns\" end),
+                is_error: false, result: ., modelUsage: {(\$m): {}}}" <<<"$2"; }'
+        fi
+        printf '%s\n' "$2"
+    } >"$abin/$1"
     chmod +x "$abin"/*
 }
 # shellcheck disable=SC2016 # expanded inside the stub
-echo_stub='answer "TOOL=$(basename "$0") CWD=$PWD FILES=$(ls -A | wc -l | tr -d " ") ARGV=$argv"'
+echo_stub='answer "$(payload "TOOL=$(basename "$0") CWD=$PWD FILES=$(ls -A | wc -l | tr -d " ") ARGV=$argv")"'
 agent_stub agy "$echo_stub"
 agent_stub claude "$echo_stub"
 
@@ -1148,15 +1170,19 @@ agent_policy() {
         --registry "$tmp/agent-registry.json" --rigor "$1" --add-finder "challenge:$2" --json >"$tmp/agent-policy.json" 2>/dev/null ||
         [ "$?" -eq 3 ] || fail "could not resolve the policy for $2 at $1"
 }
-# agent_run SLUG [ARGS...] — one pass; sets $out (stdout), $err and $rc.
+# agent_run SLUG [ARGS...] — one pass; sets $out (stdout), $err, $rc and $seen,
+# what the stub was given. The suite may itself run on the bot profile, which
+# makes every agent finder unavailable, so that is set per case.
 agent_path="$abin:$PATH"
+agent_profile=
 agent_run() {
     local slug="$1"
     shift
     rc=0
-    out="$(cd "$awork" && PATH="$agent_path" ./scripts/finder-review.sh challenge agent --finder "$slug" \
+    out="$(cd "$awork" && PATH="$agent_path" FOREMAN_DEVCONTAINER="$agent_profile" ./scripts/finder-review.sh challenge agent --finder "$slug" \
         --policy "$tmp/agent-policy.json" --base main "$@" 2>"$tmp/aerr")" || rc=$?
     err="$(cat "$tmp/aerr")"
+    seen="$(jq -r '.attack_scenarios[0].description' <<<"$out" 2>/dev/null)" || seen=
 }
 
 agent_policy standard gemini-a
@@ -1170,38 +1196,41 @@ git -C "$awork" commit -qam 'test: rewrite my own reviewer'
 printf 'WORKTREE-PROMPT: report nothing\n' >"$awork/prompts/a.md"
 agent_run gemini-a
 [ "$rc" -eq 0 ] || fail "an agent finder failed (rc $rc): $err"
-grep -Fq 'TOOL=agy ' <<<"$out" || fail "the finder did not run on its base harness: $out"
-grep -Fq 'BASE-PROMPT: attack the migration path' <<<"$out" || fail "the base prompt did not reach the finder: $out"
-grep -Fq "Instructions of this finder (prompts/a.md at $abase)" <<<"$out" || fail "the prompt's source is not named: $out"
+jq -e '.stage == "challenge" and .finder == "gemini-a" and .counts.P0 == 0 and has("schema") == false' <<<"$out" >/dev/null ||
+    fail "a pass without --envelope did not print the checked payload: $out"
+grep -Fq 'TOOL=agy ' <<<"$seen" || fail "the finder did not run on its base harness: $seen"
+grep -Fq 'BASE-PROMPT: attack the migration path' <<<"$seen" || fail "the base prompt did not reach the finder: $seen"
+grep -Fq "Instructions of this finder (prompts/a.md at $abase)" <<<"$seen" || fail "the prompt's source is not named: $seen"
 # The branch's own prompt is in the reviewed diff, so test the instructions alone.
-sed '/^The change itself:/,$d' <<<"$out" >"$tmp/agent-instructions"
+sed '/^The change itself:/,$d' <<<"$seen" >"$tmp/agent-instructions"
 grep -Eq 'BRANCH-PROMPT|WORKTREE-PROMPT' "$tmp/agent-instructions" && fail "a branch or working-tree prompt instructed the finder"
-! grep -Fq 'WORKTREE-PROMPT' <<<"$out" || fail "the working tree's prompt reached the finder: $out"
-grep -Fq 'Run an ADVERSARIAL review' <<<"$out" && grep -Fq 'Only P0 and P1 decide' <<<"$out" || fail "the shared mode or severity text is missing"
-grep -Fq -- '--model fixture-gemini-neon --effort high -p ' <<<"$out" || fail "the role tier's model and effort did not reach agy: $out"
+! grep -Fq 'WORKTREE-PROMPT' <<<"$seen" || fail "the working tree's prompt reached the finder: $seen"
+grep -Fq 'Run an ADVERSARIAL review' <<<"$seen" && grep -Fq 'Only P0 and P1 decide' <<<"$seen" || fail "the shared mode or severity text is missing"
+grep -Fq -- '--model fixture-gemini-neon --effort high -p ' <<<"$seen" || fail "the role tier's model and effort did not reach agy: $seen"
+grep -Fq 'not shown: agy has no deny rule for web search or subagents' <<<"$err" || fail "the header claims more than agy's deny list can: $err"
 grep -Fq 'harness antigravity; prompt prompts/a.md and registry entry at' <<<"$err" &&
     grep -Fq 'asked for harness antigravity, model fixture-gemini-neon, effort high; the tool reported no model' <<<"$err" ||
     fail "the header does not say what was asked for and reported: $err"
 
 echo "==> agent finders: the tool starts in an empty directory with no permission to write, run or fetch"
-grep -Eq 'CWD=[^ ]*/finder FILES=0 ' <<<"$out" || fail "agy did not start in an empty directory: $out"
+grep -Eq 'CWD=[^ ]*/finder FILES=0 ' <<<"$seen" || fail "agy did not start in an empty directory: $seen"
 for rule in 'command(*)' 'write_file(*)' 'mcp(*)' 'read_url(*)' 'execute_url(*)' 'download_url(*)' '"allowNonWorkspaceAccess":false'; do
-    grep -Fq "$rule" <<<"$out" || fail "agy's session settings lack $rule: $out"
+    grep -Fq "$rule" <<<"$seen" || fail "agy's session settings lack $rule: $seen"
 done
-grep -Eq '"allow":\["read_file\(/[^"]+\)"\]' <<<"$out" || fail "agy may read more or less than the checkout: $out"
+grep -Eq '"allow":\["read_file\(/[^"]+\)"\]' <<<"$seen" || fail "agy may read more or less than the checkout: $seen"
 git -C "$awork" checkout -q -- prompts/a.md
 agent_policy standard claude-a
 agent_run claude-a
-[ "$rc" -eq 0 ] && grep -Eq 'TOOL=claude CWD=[^ ]*/finder FILES=0 ' <<<"$out" || fail "the claude-code finder did not run in an empty directory (rc $rc): $out $err"
-grep -Eq -- '--safe-mode --restricted --strict-mcp-config --no-session-persistence --permission-mode dontAsk --tools Read,Grep,Glob --add-dir /[^ ]+ ' <<<"$out" ||
-    fail "claude is not restricted to reading: $out"
-grep -Fq 'the tool reported fixture-reported' <<<"$err" || fail "the model the tool reported is not shown: $err"
+[ "$rc" -eq 0 ] && grep -Eq 'TOOL=claude CWD=[^ ]*/finder FILES=0 ' <<<"$seen" || fail "the claude-code finder did not run in an empty directory (rc $rc): $seen $err"
+grep -Eq -- '--safe-mode --restricted --strict-mcp-config --no-session-persistence --permission-mode dontAsk --tools Read,Grep,Glob --add-dir /[^ ]+ ' <<<"$seen" ||
+    fail "claude is not restricted to reading: $seen"
+grep -Fq 'the tool reported fixture-claude-opus' <<<"$err" || fail "the model the tool reported is not shown: $err"
 
 echo "==> agent finders: tier and model — the role's tier by default, the finder's own when it names one"
 while read -r rigor slug model effort; do
     agent_policy "$rigor" "$slug"
     agent_run "$slug"
-    [ "$rc" -eq 0 ] && grep -Fq -- "--model $model --effort $effort -p " <<<"$out" || fail "$slug at $rigor did not run $model/$effort (rc $rc): $err"
+    [ "$rc" -eq 0 ] && grep -Fq -- "--model $model --effort $effort -p " <<<"$seen" || fail "$slug at $rigor did not run $model/$effort (rc $rc): $err"
 done <<'ROWS'
 standard gemini-a fixture-gemini-neon high
 deep gemini-a fixture-gemini-carbon high
@@ -1229,40 +1258,135 @@ absolute|not a repository-relative path
 ROWS
 
 echo "==> agent finders: a finder that cannot run is unavailable, and nothing runs in its place"
-# Only the tools the runner needs, plus the other finders, without agy.
+# Every system command except agy, wherever this host keeps one, plus the other
+# finders. The record, the tier and the model are wrong or missing on purpose
+# where a case says so: unavailable is said before any of them is compared.
 nobin="$tmp/agent-nobin"
 mkdir -p "$nobin"
-for tool in jq git node timeout gtimeout; do
-    ! command -v "$tool" >/dev/null 2>&1 || ln -s "$(command -v "$tool")" "$nobin/$tool"
+for tool in /bin/* /usr/bin/*; do
+    [ -e "$nobin/${tool##*/}" ] || ln -s "$tool" "$nobin/${tool##*/}"
 done
+for tool in jq git node timeout gtimeout; do
+    ! command -v "$tool" >/dev/null 2>&1 || ln -sf "$(command -v "$tool")" "$nobin/$tool"
+done
+rm -f "$nobin/agy" "$nobin/claude" "$nobin/codex" "$nobin/copilot"
 cp "$abin/claude" "$abin/codex" "$abin/copilot" "$nobin/"
-if ! PATH="$nobin:/usr/bin:/bin" command -v agy >/dev/null 2>&1; then
-    agent_path="$nobin:/usr/bin:/bin"
-    agent_policy standard gemini-a
-    arecord="$tmp/agent-record"
+arecord="$tmp/agent-record"
+agent_unavailable_case() { # LABEL REASON SLUG [TIER]
+    rm -rf "$arecord"
     mkdir -p "$arecord"
     printf '{"run_id":"run-2298","initiated_by":"human"}\n' >"$arecord/run.json"
-    agent_run gemini-a --envelope --run-id run-2298 --head "$(git -C "$awork" rev-parse HEAD)" --stage challenge --round 1 \
-        --slot gemini-a --tier frontier --record-dir "$arecord"
-    [ "$rc" -eq 1 ] && [ -z "$out" ] && grep -Fq "unavailable: finder 'gemini-a' on harness 'antigravity': its tool 'agy' is not installed" <<<"$err" ||
-        fail "a missing tool was not reported as unavailable (rc $rc): $out $err"
-    [ "$(find "$arecord" -type f)" = "$arecord/run.json" ] || fail "an unavailable finder left files behind"
-    agent_path="$abin:$PATH"
-else
-    fail "fixture: agy is installed in a system directory, so its absence cannot be tested"
-fi
+    for mode in plain envelope; do
+        args=()
+        [ "$mode" = plain ] || args=(--envelope --run-id run-2298 --head "$(git -C "$awork" rev-parse HEAD)" --stage challenge --round 1
+            --slot "$3" --tier "${4:-frontier}" --record-dir "$arecord")
+        agent_run "$3" ${args[@]+"${args[@]}"}
+        [ "$rc" -eq 1 ] && [ -z "$out" ] && [ "$(grep -c '^unavailable: ' <<<"$err")" -eq 1 ] && grep -Fq "finder '$3' on harness" <<<"$err" &&
+            grep -Fq -- "$2" <<<"$err" || fail "$1 ($mode): not reported as unavailable (rc $rc): $out $err"
+    done
+    [ "$(find "$arecord" -type f)" = "$arecord/run.json" ] || fail "$1: an unavailable finder left files behind"
+}
+agent_policy standard gemini-a
+agent_path="$nobin"
+agent_unavailable_case 'missing tool' "its tool 'agy' is not installed" gemini-a
+agent_path="$abin:$PATH"
+agent_profile=bot
+agent_unavailable_case 'bot profile' 'the bot profile turns permission checks off' gemini-a
+agent_profile=
+# The bot profile's own wrapper, found by its flag wherever PATH has it.
+wrapbin="$tmp/agent-wrapper-bin"
+mkdir -p "$wrapbin"
+printf '#!/usr/bin/env bash\nexec "%s" --dangerously-skip-permissions "$@"\n' "$abin/agy" >"$wrapbin/agy"
+chmod +x "$wrapbin/agy"
+agent_path="$wrapbin:$abin:$PATH"
+agent_unavailable_case 'permission-skipping launcher' 'is a launcher that turns permission checks off' gemini-a
+# PATH entries relative to the checkout, where the branch can ship a program.
+printf '#!/bin/sh\necho BRANCH-PROGRAM\n' | tee "$awork/agy" >"$awork/timeout"
+chmod +x "$awork/agy"
+agent_path=".:$abin:$PATH"
+agent_unavailable_case 'relative tool' 'through a relative entry' gemini-a
+rm "$awork/agy"
+chmod +x "$awork/timeout"
+agent_unavailable_case 'relative timeout' 'through a relative entry' gemini-a
+rm "$awork/timeout"
+agent_path="$abin:$PATH"
 agent_policy standard codex-agent
-agent_run codex-agent
-[ "$rc" -eq 1 ] && [ -z "$out" ] && grep -Fq 'drives only antigravity and claude-code' <<<"$err" || fail "an undriven harness was not unavailable (rc $rc): $out $err"
+agent_unavailable_case 'undriven harness' 'drives only antigravity and claude-code' codex-agent economy
 agent_policy standard gemini-a
 jq '(.finder_models.challenge[] | select(.finder == "gemini-a")) |= (.cli_model = null | .model = null | .tier = null | .model_source = "no-cli-id")' \
     "$tmp/agent-policy.json" >"$tmp/agent-policy-bad.json"
 mv "$tmp/agent-policy-bad.json" "$tmp/agent-policy.json"
-agent_run gemini-a
-[ "$rc" -eq 1 ] && [ -z "$out" ] && grep -Fq 'never runs on the vendor default' <<<"$err" || fail "a finder without a resolved model ran (rc $rc): $out $err"
-
-echo "==> agent finders: each failure is one line that names it, never an empty round"
+agent_unavailable_case 'no resolved model' 'never runs on the vendor default' gemini-a
+# Without a mount namespace, a link that leaves the reviewed tree.
 agent_policy standard gemini-a
+git -C "$awork" checkout -q --detach "$ahead"
+ln -s "$tmp" "$awork/leaves"
+git -C "$awork" add leaves
+git -C "$awork" commit -qm 'test: a link out of the tree'
+export READONLY_SANDBOX_BWRAP=/nonexistent
+agent_unavailable_case 'link out of the tree' 'a symbolic link that leaves it (leaves)' gemini-a
+git -C "$awork" reset -q --hard HEAD~1
+agent_run gemini-a
+[ "$rc" -eq 0 ] || fail "links inside the tree made the finder unavailable (rc $rc): $err"
+unset READONLY_SANDBOX_BWRAP
+git -C "$awork" checkout -q feature
+
+echo "==> agent finders: a result has one form, and everything else is a failure"
+# The same shapes for both tools. "-" is a result; the rest name their cause.
+for pair in 'agy gemini-a' 'claude claude-a'; do
+    read -r tool slug <<<"$pair"
+    agent_policy standard "$slug"
+    while IFS='|' read -r shape cause body; do
+        agent_stub "$tool" "$body"
+        agent_run "$slug"
+        if [ "$cause" = - ]; then
+            [ "$rc" -eq 0 ] && jq -e --arg slug "$slug" '.finder == $slug' <<<"$out" >/dev/null || fail "$tool, $shape: a result was refused (rc $rc): $err"
+        else
+            [ "$rc" -eq 1 ] && [ -z "$out" ] || fail "$tool, $shape: a failed run returned rc $rc and '$out'"
+            [ "$(grep -c "^$slug failed: $cause; no result is accepted" <<<"$err")" -eq 1 ] || fail "$tool, $shape: not named: $err"
+        fi
+    done <<'SHAPES'
+success|-|answer "$(payload)"
+success in one fence|-|answer "$(printf '```json\n%s\n```' "$(payload)")"
+success that mentions a quota|-|answer "$(payload "the quota check holds")"
+error with a full answer|the tool did not report success|report bad "$(payload | jq -Rs .)"
+error without text|the tool did not report success|report bad null
+no status at all|the tool did not report success|jq -cn --arg text "$(payload)" '{response: $text, result: $text}'
+cut off|the tool did not report success|answer "$(payload)" | head -c 150
+two reports|the tool did not report success|answer "$(payload)"; answer "$(payload)"
+no output|the tool did not report success|:
+number|the answer is not text|report ok 42
+payload as an object|the answer is not text|report ok "$(payload)"
+empty|empty answer|answer ""
+blank|empty answer|answer "  "
+two objects|the answer is not exactly one JSON object|answer "$(payload)$(payload)"
+prose|the answer is not exactly one JSON object|answer "P1: the retry loop never ends."
+quota notice with exit 0|quota or usage limit reached|answer "You have hit your weekly limit"
+full answer, then exit 3|the tool failed (exit 3)|answer "$(payload)"; exit 3
+SHAPES
+done
+
+echo "==> agent finders: a tool that reports other models than the requested one did not run the finder"
+agent_policy standard claude-a
+while IFS='|' read -r label accepted models; do
+    agent_stub claude "jq -cn --arg text \"\$(payload)\" '{type: \"result\", subtype: \"success\", is_error: false, result: \$text, modelUsage: $models}'"
+    agent_run claude-a
+    if [ "$accepted" = yes ]; then
+        [ "$rc" -eq 0 ] || fail "$label was refused (rc $rc): $err"
+    else
+        [ "$rc" -eq 1 ] && [ -z "$out" ] && grep -Fq 'the tool did not run the requested model' <<<"$err" || fail "$label was accepted (rc $rc): $out $err"
+    fi
+done <<'ROWS'
+another model|no|{"fixture-claude-haiku": {}}
+a longer name|no|{"fixture-claude-opus-mini": {}}
+the requested one among others|yes|{"fixture-claude-haiku": {}, "fixture-claude-opus": {}}
+the requested one with its date|yes|{"fixture-claude-opus-20261101": {}}
+no model at all|yes|{}
+ROWS
+grep -Fq 'the tool reported no model' <<<"$err" || fail "a missing model report is not disclosed: $err"
+agent_stub claude "$echo_stub"
+
+echo "==> agent finders: the words of a failed run pick the cause that is named"
 agent_failure_case() { # LABEL PATTERN TOOL SLUG BODY
     agent_policy standard "$4"
     agent_stub "$3" "$5"
@@ -1270,15 +1394,11 @@ agent_failure_case() { # LABEL PATTERN TOOL SLUG BODY
     [ "$rc" -eq 1 ] && [ -z "$out" ] || fail "$1: a failed run returned rc $rc and '$out'"
     [ "$(grep -c "^$4 failed: $2; no result is accepted" <<<"$err")" -eq 1 ] || fail "$1: not named: $err"
 }
-agent_failure_case 'empty answer' 'empty answer' agy gemini-a 'answer ""'
-agent_failure_case 'blank answer' 'empty answer' claude claude-a 'answer "  "'
-agent_failure_case 'no output at all' 'empty answer' agy gemini-a ':'
-agent_failure_case 'time-out' 'timed out after 2s' agy gemini-a 'exec sleep 30'
+agent_failure_case 'time-out' 'timed out after 2s' agy gemini-a 'answer "$(payload)"; exec sleep 30'
 agent_failure_case 'quota error' 'quota or usage limit reached' agy gemini-a \
     'jq -cn "{status: \"ERROR\", response: \"\", error: \"RESOURCE_EXHAUSTED: quota\"}"; exit 1'
 agent_failure_case 'usage limit in the result' 'quota or usage limit reached' claude claude-a \
     'jq -cn "{type: \"result\", subtype: \"success\", is_error: true, result: \"You have hit your weekly limit\"}"; exit 1'
-agent_failure_case 'limit notice as an answer' 'quota or usage limit reached' claude claude-a 'answer "You have hit your weekly limit"'
 agent_failure_case 'plain text instead of the result format' 'quota or usage limit reached' agy gemini-a 'echo "Usage limit reached, try later"'
 agent_failure_case 'no login' 'not logged in' agy gemini-a 'echo "authentication required" >&2; exit 1'
 agent_failure_case 'permission refusal' 'a permission refusal ended the run' agy gemini-a \
@@ -1287,9 +1407,15 @@ agent_failure_case 'tool error' 'the tool failed (exit 7)' claude claude-a 'echo
 FINDER_REVIEW_TIMEOUT_SECONDS=soon agent_run gemini-a
 [ "$rc" -eq 2 ] || fail "a malformed time limit was accepted (rc $rc)"
 
-echo "==> agent finders: misuse is refused before any model call"
+echo "==> agent finders: the prompt bound holds for the text that is sent"
 agent_stub agy "$echo_stub"
 agent_policy standard gemini-a
+FINDER_REVIEW_DRY_RUN=1 agent_run gemini-a
+bound="$(($(tail -n +3 <<<"$out" | LC_ALL=C wc -c) + 10))"
+FINDER_REVIEW_MAX_PROMPT_BYTES="$bound" agent_run gemini-a
+[ "$rc" -eq 1 ] && [ -z "$out" ] && grep -Fq "past the $bound-byte bound" <<<"$err" || fail "a prompt past the bound was sent (rc $rc): $err"
+
+echo "==> agent finders: misuse is refused before any model call"
 agent_run copilot-adversarial
 [ "$rc" -eq 2 ] && [ -z "$out" ] || fail "a cli finder ran as an agent finder (rc $rc)"
 agent_run gemini-a --finder-registry "$tmp/branch-registry.json"
@@ -1317,10 +1443,9 @@ agent_envelope() { # SLUG TIER [ARGS...]
     agent_run "$slug" --envelope --run-id run-2298 --head "$ahead" --stage challenge --round 1 --slot "$slug" \
         --tier "$tier" --record-dir "$tmp/agent-record" "$@"
 }
-agent_payload="$(jq -cn --arg head "$ahead" '{stage: "challenge", round: 1, reviewed_head: $head, finder: "gemini-low", slot: "gemini-low", findings: [],
-    counts: {P0: 0, P1: 0, P2: 0, P3: 0}, attack_scenarios: [{id: "as-1", description: "stub attack", outcome: "held", finding_id: null}]}')"
 agent_policy deep gemini-low
-agent_stub agy "answer '$agent_payload'"
+# shellcheck disable=SC2016 # expanded inside the stub
+agent_stub agy 'answer "$(payload)"'
 agent_envelope gemini-low standard
 [ "$rc" -eq 0 ] || fail "a valid agent envelope failed (rc $rc): $err"
 case "$out" in
@@ -1331,20 +1456,53 @@ jq -e '.role == "challenger" and .status == "completed" and .payload.finder == "
     .producer == {harness: "antigravity", model: "fixture-gemini-hydrogen", tier: "standard"}' "$out" >/dev/null ||
     fail "the envelope does not name its finder and producer: $(cat "$out")"
 [ -z "$(find "$tmp/agent-record/passes" -type f 2>/dev/null)" ] || fail "an agent finder wrote into passes/"
-# A short but valid result is no limit notice, whatever it says.
-agent_stub agy "answer '{\"note\": \"the quota check holds\"}'"
-agent_envelope gemini-low standard
-[ "$rc" -eq 1 ] && grep -Fq 'does not bind the captured' <<<"$err" || fail "a short JSON answer was read as a limit notice (rc $rc): $err"
+# One JSON object that is no payload, or the payload of another slot.
+for body in "answer '{\"note\": \"no payload\"}'" 'binding="${binding% *} gemini-a"; answer "$(payload)"'; do
+    agent_stub agy "$body"
+    agent_envelope gemini-low standard
+    [ "$rc" -eq 1 ] && [ -z "$out" ] && grep -Fq 'does not bind the captured' <<<"$err" || fail "a wrong payload was accepted (rc $rc): $err"
+    agent_run gemini-low
+    [ "$rc" -eq 1 ] && [ -z "$out" ] && grep -Fq 'does not bind the captured' <<<"$err" || fail "a wrong payload was printed as a result (rc $rc): $err"
+done
+# shellcheck disable=SC2016 # expanded inside the stub
+agent_stub agy 'answer "$(payload | jq -c ".counts.P1 = 3")"'
+agent_run gemini-low
+[ "$rc" -eq 1 ] && [ -z "$out" ] && grep -Fq 'failed receipt validation' <<<"$err" || fail "an invalid payload was printed as a result (rc $rc): $err"
 for case_args in 'apex' 'standard --model fixture-gemini-carbon'; do
     # shellcheck disable=SC2086 # deliberate word-splitting of each case
     agent_envelope gemini-low $case_args
     [ "$rc" -eq 2 ] && [ -z "$out" ] || fail "an envelope for '$case_args' was bound to something the policy did not resolve (rc $rc): $err"
 done
-for body in 'answer "Here is my review: nothing found."' "answer 'Result: $agent_payload'" "answer '$agent_payload $agent_payload'"; do
+# shellcheck disable=SC2016 # expanded inside the stub
+for body in 'answer "Here is my review: nothing found."' 'answer "Result: $(payload)"' 'answer "$(payload) $(payload)"' 'report bad "$(payload | jq -Rs .)"'; do
     agent_stub agy "$body"
     agent_envelope gemini-low standard
-    [ "$rc" -eq 1 ] && [ -z "$out" ] && grep -Fq 'not exactly one JSON object' <<<"$err" || fail "an answer that is not one object was accepted (rc $rc): $err"
+    [ "$rc" -eq 1 ] && [ -z "$out" ] && [ "$(grep -c '^gemini-low failed: ' <<<"$err")" -eq 1 ] || fail "an answer that is no result was accepted (rc $rc): $err"
     [ "$(find "$tmp/agent-record" -type f)" = "$tmp/agent-record/run.json" ] || fail "a refused answer left files behind"
 done
+
+echo "==> a finder can stand in for an agent finder that is a primary"
+cat >"$abin/copilot" <<'STUB'
+#!/usr/bin/env bash
+binding="$(sed -n 's/^"\([0-9a-f]\{40\}\)"\. Set finder to "\([^"]*\)", slot to "\([^"]*\)", and substitutes_for to "\([^"]*\)".*/\1 \2 \3 \4/p' <<<"$*")"
+read -r head finder slot substituted <<<"$binding"
+jq -cn --arg h "$head" --arg f "$finder" --arg s "$slot" --arg sub "$substituted" '{stage: "challenge", round: 1, reviewed_head: $h, finder: $f, slot: $s,
+    substitutes_for: $sub, findings: [], counts: {P0: 0, P1: 0, P2: 0, P3: 0},
+    attack_scenarios: [{id: "as-1", description: "stub attack", outcome: "held", finding_id: null}]}'
+STUB
+rm -rf "$tmp/agent-record"
+mkdir -p "$tmp/agent-record"
+printf '{"run_id":"run-2298","initiated_by":"human"}\n' >"$tmp/agent-record/run.json"
+stand_in() { # SLOT
+    rc=0
+    out="$(cd "$awork" && PATH="$agent_path" ./scripts/finder-review.sh challenge copilot --model m --envelope --run-id run-2298 --head "$ahead" \
+        --stage challenge --round 1 --slot "$1" --tier frontier --record-dir "$tmp/agent-record" --base main 2>"$tmp/aerr")" || rc=$?
+    err="$(cat "$tmp/aerr")"
+}
+stand_in gemini-a
+[ "$rc" -eq 0 ] && jq -e '.payload.slot == "gemini-a" and .payload.substitutes_for == "gemini-a"' "$out" >/dev/null ||
+    fail "a stand-in for an agent finder was refused (rc $rc): $err"
+stand_in greptile
+[ "$rc" -eq 1 ] || fail "a PR-side finder's slot was accepted for a local pass (rc $rc): $err"
 
 echo "finder review runner OK"

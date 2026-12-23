@@ -578,14 +578,15 @@ on with the inline procedure.
    example `task challenge:copilot -- --model <model> --envelope --run-id …
    --head … --stage challenge --round <n> --slot <finder> --tier <challenger
    tier> --record-dir <record> --base <default branch>`. For a finder of kind
-   `agent`, run `task challenge -- --finder <finder> --policy
-   <record>/policy.json` with the same envelope flags, and as `--tier` the
-   tier that file's `finder_models` resolves for it. Its harness, prompt file
-   and model come from the registry and the policy at the merge base. It prints
-   a file under `<record>/candidates/`, which the receipt publishes, so a
-   refused one does not occupy the slot; the other runners still write into
-   `passes/` directly. A line that starts with `unavailable:` means that no
-   review ran. The bare `task
+   `agent`, run the stage's own task, `task challenge -- --finder <finder>
+   --policy <record>/policy.json` or `task review -- --finder <finder>
+   --policy <record>/policy.json`, with the same envelope flags for that stage,
+   and as `--tier` the tier that file's `finder_models` resolves for it. Its
+   harness and prompt file come from the registry at the merge base, its model
+   from that policy file. It prints a file under `<record>/candidates/`, which
+   the receipt publishes, so a refused one does not occupy the slot; the other
+   runners still write into `passes/` directly. A line that starts with
+   `unavailable:` means that no review ran. The bare `task
    challenge` / `task review` targets run Codex, whose envelope mode fails
    closed today (harmon-devkit#1365), so for every Codex finder run the task
    as usual and have the

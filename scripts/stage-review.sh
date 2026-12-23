@@ -177,6 +177,18 @@ has_policy_at() {
 # working tree's. An empty registry_file then means the base has none.
 self_resolved=false
 registry_file=""
+# A regular file at <rev>, or absent (return 1); anything else refuses.
+show_at() {
+    local entry
+    [ -n "$rev" ] || return 1
+    entry="$(g --literal-pathspecs ls-tree --full-tree "$rev" -- "$1")" || die "could not inspect $1 at $short"
+    [ -n "$entry" ] || return 1
+    case "$entry" in
+    '100644 blob '* | '100755 blob '*) ;;
+    *) die "$1 at $short is not a regular file" ;;
+    esac
+    g show "${rev}:$1" >"$2" || die "could not read $1 at $short"
+}
 if [ -z "$policy_file" ]; then
     self_resolved=true
     # ── Resolve the policy at the review's base revision ───────────────────
@@ -209,18 +221,6 @@ if [ -z "$policy_file" ]; then
     else
         die "no base branch could be detected to read the policy from (no origin/HEAD, no local main or master); pass --base <ref>, --commit <sha>, --uncommitted, or --policy"
     fi
-    # A regular file at <rev>, or absent (return 1); anything else refuses.
-    show_at() {
-        local entry
-        [ -n "$rev" ] || return 1
-        entry="$(g --literal-pathspecs ls-tree --full-tree "$rev" -- "$1")" || die "could not inspect $1 at $short"
-        [ -n "$entry" ] || return 1
-        case "$entry" in
-        '100644 blob '* | '100755 blob '*) ;;
-        *) die "$1 at $short is not a regular file" ;;
-        esac
-        g show "${rev}:$1" >"$2" || die "could not read $1 at $short"
-    }
     if show_at agent-registry.json "$scratch/agent-registry.json"; then
         registry_file="$scratch/agent-registry.json"
     fi
@@ -289,7 +289,15 @@ if [ -z "$policy_file" ]; then
         fi
     fi
 else
+    # The caller resolved the policy, but which runner a finder starts is still
+    # read at the merge base, so a branch cannot swap its reviewer. Only where
+    # there is no base, or no registry at it, is the checkout's one used; the
+    # agent runner refuses on its own there.
     registry_file="$repo/agent-registry.json"
+    default_base="${base_ref:-$(cd "$repo" && review_default_base)}"
+    rev="$([ -z "$default_base" ] || g merge-base "$default_base" "${commit_sha:-HEAD}" 2>/dev/null || true)"
+    short="${rev:0:12}"
+    ! show_at agent-registry.json "$scratch/agent-registry.json" || registry_file="$scratch/agent-registry.json"
     if jq -e '.policy_schema_version == 3' "$policy_file" >/dev/null; then
         die "$policy_file is a schema v3 projection; its finder resolution lands with harmon-devkit#2263"
     fi
