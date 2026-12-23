@@ -4,5 +4,6 @@
 + | (_| (_) | |\/| |  _/ |__| _|  | | | _|
 +  \___\___/|_|  |_|_| |____|___| |_| |___|
 ```
-slate demo-20261220 · 6 of 6 issues done
+`slate demo-20261220 · 6 of 6 issues done`
+
 https://github.com/acme/demo/milestone/6

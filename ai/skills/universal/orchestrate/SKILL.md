@@ -2033,9 +2033,10 @@ node <orchestrate-skill-dir>/assets/event-banner.mjs \
   --event <event> --detail-file <path> --url <full-url>
 ```
 
-Post the output unchanged: a `diff` block of fixed art, the detail line, then
-the full URL. Never compose, edit or imitate a banner by hand. When the command
-refuses the event, the detail or the URL, correct what it names.
+Post the output unchanged: a `diff` block of fixed art, the detail as one code
+span without emoji, a blank line, then the full URL. Never compose, edit or
+imitate a banner by hand. When the command refuses the event, the detail or the
+URL, correct what it names.
 
 Resolve the shared run directory with `git rev-parse --git-common-dir`, never by
 appending to a worktree's `.git` path (which is a file in linked worktrees).

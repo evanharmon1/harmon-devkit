@@ -31,8 +31,10 @@ const printedDetail = (detail) => {
   const { status, stdout, stderr } = run(args({ detail }))
   assert.equal(status, 0, stderr)
   const after = stdout.split('\n```\n')[1].split('\n')
-  assert.deepEqual(after.slice(1), ['https://github.com/acme/demo/pull/7', ''], 'one detail line, then the URL')
-  return after[0]
+  assert.deepEqual(after.slice(1), ['', 'https://github.com/acme/demo/pull/7', ''], 'one detail line, a blank line, then the URL')
+  // One code span and nothing else on the line, so Markdown reads no part of it.
+  assert.match(after[0], /^`[^`]+`$/)
+  return after[0].slice(1, -1)
 }
 const refused = (list, reason) => {
   const result = run(list)
@@ -70,7 +72,7 @@ for (const [event, [sign, detail, url]] of Object.entries(CASES)) {
       assert.ok([...line].length <= 60, `wider than 60 columns: ${line}`)
       assert.match(line, /^[\x20-\x7e]+$/, 'the art is plain characters')
     }
-    assert.deepEqual(lines.slice(end + 1), [detail, url], 'the detail line, then the URL, after the block')
+    assert.deepEqual(lines.slice(end + 1), [`\`${detail}\``, '', url], 'the detail line, a blank line, then the URL, after the block')
   })
 }
 
@@ -92,21 +94,29 @@ check('the detail comes from a file only, never from the command line', () => {
 check('shell syntax in a title comes out as text', () => {
   const marker = join(scratch, 'ran')
   const title = `#7 doesn't stop \`touch ${marker}\` or $(touch ${marker})`
-  assert.equal(printedDetail(title).replace(/\\(.)/g, '$1'), title)
+  assert.equal(printedDetail(title), title.replaceAll('`', "'"))
   assert.ok(!existsSync(marker), 'nothing in the title ran')
 })
 
-check('Markdown and HTML in a title come out as literal text', () => {
-  assert.equal(printedDetail('[merge](https://evil.example/x) ![i](y)'), '\\[merge\\]\\(https://evil.example/x\\) \\!\\[i\\]\\(y\\)')
-  assert.equal(printedDetail('<b>READY</b> <!-- x -->'), '&lt;b&gt;READY&lt;/b&gt; &lt;\\!-- x --&gt;')
-  assert.equal(printedDetail('```'), '\\`\\`\\`')
-  assert.equal(printedDetail('~~~'), '\\~\\~\\~')
-  for (const start of ['# heading', '- item', '+ item', '---', '===']) assert.equal(printedDetail(start), `\\${start}`)
+check('a title comes out as it is, inside one code span', () => {
+  const titles = [
+    `#7 the lane's "quiet" state`, '(orchestrate): Fix [x]', '#7 50% done; a & b?', '#7 a \\ b',
+    // Markdown, HTML, entities, lists and links that a code span leaves alone.
+    '[merge](https://evil.example/x) ![i](y)', '<b>READY</b> <!-- x -->', 'about &copy; and x&#8238;y', '1. release notes', '1) notes',
+    '# heading', '- item', '+ item', '---', '===', '~~~', 'see https://evil.example/x and www.evil.example', '@someone',
+  ]
+  for (const title of titles) assert.equal(printedDetail(title), title)
+  assert.equal(printedDetail('fix `a` and ``b``'), "fix 'a' and ''b''")
+  assert.equal(printedDetail('```'), "'''")
 })
 
-check('an ordinary title stays readable', () => {
-  for (const title of [`#7 the lane's "quiet" state 💤`, "'quoted' first", '💤 first', '#7 50% done; a & b?']) assert.equal(printedDetail(title), title)
-  assert.equal(printedDetail('(orchestrate): Fix [x]'), '\\(orchestrate\\): Fix \\[x\\]')
+check('no emoji of a title reaches the banner', () => {
+  assert.equal(printedDetail('🚀 ship it'), 'ship it')
+  assert.equal(printedDetail('#7 the 💤 state 🧑‍💻'), '#7 the state')
+  const legend = JSON.parse(readFileSync(join(assets, '../../dev-flow-support/assets/glyph-legend.json'), 'utf8'))
+  const glyphs = ['stages', 'status', 'lanes'].flatMap((group) => legend[group]).flatMap(({ glyph, fallback = '' }) => [glyph, fallback])
+  assert.equal(printedDetail(`#7 ${[...glyphs, ...legend.reserved.glyphs].join('')}x`), '#7 x')
+  refused(args({ detail: '🚀 💤' }), /the detail is empty/)
 })
 
 check('a detail of several lines, with control characters, too long or empty is refused', () => {
@@ -114,7 +124,7 @@ check('a detail of several lines, with control characters, too long or empty is 
   for (const code of [0x0a, 0x0d, 0x1b, 0x85, 0x2028, 0x2029, 0x061c, 0x200e, 0x200f, 0x202e, 0x2066, 0x2069]) {
     refused(args({ detail: `two${character(code)}parts` }), /one line without control characters/)
   }
-  assert.equal(printedDetail('💤'.repeat(200)), '💤'.repeat(200))
+  assert.equal(printedDetail('x'.repeat(200)), 'x'.repeat(200))
   refused(args({ detail: 'x'.repeat(201) }), /at most 200 characters/)
   for (const detail of ['', '   ']) refused(args({ detail }), /the detail is empty/)
 })
@@ -124,10 +134,20 @@ check('anything but one full https URL is refused', () => {
     '', '#7', 'http://github.com/acme/demo', 'https://github.com', 'https://github.com/', 'https://github.com/a b',
     'https://github.com/a\nb', 'https://github.com/a\tb', `https://github.com/a${String.fromCodePoint(0x1b)}b`,
     `https://github.com/a${String.fromCodePoint(0x202e)}b`, 'https://github.com/`a`', 'https://:443/pull/7',
-    'https://github.com@evil.example/pull/7', 'https://user:secret@github.com/pull/7',
+    'https://github.com@evil.example/pull/7', 'https://user:secret@github.com/pull/7', 'https://github.com/..',
+    ...[...'[](){}"\'*|\\&%;,!~$@é'].map((character) => `https://github.com/acme/demo/pull/7${character}x`),
   ]
   for (const url of rejected) refused(args({ url }), /one full https URL/)
   refused(args().slice(0, 4), /one full https URL/)
+})
+
+check('the URLs of issues, pull requests, milestones and runs are printed as they are', () => {
+  const repo = 'https://github.com/acme/my_demo.js'
+  for (const path of ['issues/7#issuecomment-123', 'pull/7#discussion_r45', 'milestone/6', 'actions/runs/12/job/34?pr=7']) {
+    const { status, stdout, stderr } = run(args({ url: `${repo}/${path}` }))
+    assert.equal(status, 0, stderr)
+    assert.ok(stdout.endsWith(`\n\n${repo}/${path}\n`), stdout)
+  }
 })
 
 check('an unknown flag is refused', () => refused([...args(), '--art', 'mine'], /--art/))
@@ -145,7 +165,7 @@ check('the skill names the five events and forbids composing a banner', () => {
   const section = skill.split('\n### Event banners\n')[1]?.split('\nResolve the shared run directory')[0] ?? ''
   const rows = [...section.matchAll(/^\| `([a-z-]+)` \|.*\| (green|red) \|$/gm)].map(([, event, colour]) => [event, colour])
   assert.deepEqual(rows, Object.entries(CASES).map(([event, [sign]]) => [event, sign === '+' ? 'green' : 'red']))
-  assert.match(section, /Never compose, edit or imitate a banner by hand/)
+  assert.match(section, /Never compose, edit or\s+imitate a banner by hand/)
   assert.match(section, /the detail never stands on a command line/)
   assert.match(section, /event-banner\.mjs \\\n {2}--event <event> --detail-file <path> --url <full-url>\n/)
 })

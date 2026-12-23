@@ -33,7 +33,7 @@ function sanitizeInline(value, fallback = '') {
   return text === '' ? fallback : text
 }
 
-function stripEmoji(value) {
+export function stripEmoji(value) {
   return sanitizeInline(value).replace(EMOJI_RE, '').replace(/\s+/g, ' ').trim()
 }
 

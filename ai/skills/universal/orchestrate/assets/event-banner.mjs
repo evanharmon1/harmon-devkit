@@ -4,9 +4,9 @@
 import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
-import { escapeUntrusted } from './status-board.mjs'
+import { stripEmoji } from './status-board.mjs'
 
-const TICK = '`' // the N of QUESTION holds one, which a template literal cannot
+const TICK = '`' // a template literal cannot hold one, and the N of QUESTION needs it
 
 // figlet "Small". Green events begin every line with +, red ones with -.
 const BANNERS = {
@@ -45,32 +45,31 @@ const BANNERS = {
 export const EVENTS = Object.freeze(Object.keys(BANNERS))
 
 const DETAIL_MAX = 200
-const UNPRINTABLE = /[\p{Cc}\p{Zl}\p{Zp}\p{Bidi_Control}]/u
+// The characters that the URL of an issue, a pull request, a milestone or a run needs.
+const PLAIN_URL = /^https:\/\/[A-Za-z0-9.-]+(:\d+)?\/[A-Za-z0-9._/?#=-]+$/
 
-// The detail is often an issue title, so untrusted: it comes out as one line of
-// literal text, whatever Markdown it holds.
+// The detail is often an issue title, so untrusted. One code span prints it as
+// literal text; without emoji, no glyph in it can pass for one of the legend.
 function detailLine(detail) {
-  if (UNPRINTABLE.test(detail)) throw new Error('the detail must be one line without control characters')
+  if (/[\p{Cc}\p{Zl}\p{Zp}\p{Bidi_Control}]/u.test(detail)) throw new Error('the detail must be one line without control characters')
   if ([...detail].length > DETAIL_MAX) throw new Error(`the detail must be at most ${DETAIL_MAX} characters`)
-  const text = escapeUntrusted(detail)
+  const text = stripEmoji(detail).replaceAll(TICK, "'")
   if (!text) throw new Error('the detail is empty')
-  // What escapeUntrusted leaves, because it matters only where a line begins.
-  return text.replace(/^(#(?!\d)|[-+=])/, '\\$1')
+  return TICK + text + TICK
 }
 
 function fullUrl(url) {
-  const parsed = !UNPRINTABLE.test(url) && !/[\s`<>]/u.test(url) && URL.canParse(url) ? new URL(url) : null
-  if (parsed?.protocol !== 'https:' || !parsed.hostname || parsed.username || parsed.password || parsed.pathname === '/') {
-    throw new Error('--url must be one full https URL without credentials')
-  }
-  return parsed.href
+  // Checked before parsing too, because the parser drops line breaks and tabs.
+  const href = PLAIN_URL.test(url) && URL.canParse(url) ? new URL(url).href : ''
+  if (!PLAIN_URL.test(href)) throw new Error('--url must be one full https URL with only letters, digits and . _ / ? # = -')
+  return href
 }
 
 export function renderBanner({ event, detail = '', url = '' }) {
   if (!EVENTS.includes(event)) throw new Error(`--event must be one of ${EVENTS.join(', ')}`)
   const [sign, art] = BANNERS[event]
   const lines = art.slice(1, -1).split('\n').map((line) => `${sign}${line}`)
-  return ['```diff', ...lines, '```', detailLine(detail), fullUrl(url)].join('\n')
+  return ['```diff', ...lines, '```', detailLine(detail), '', fullUrl(url)].join('\n')
 }
 
 function main() {

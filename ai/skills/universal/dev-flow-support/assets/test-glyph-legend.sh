@@ -29,12 +29,12 @@ function filesWith(text) {
   return found.stdout.split('\n').filter(Boolean)
 }
 const HEADINGS = ['Stage glyphs:', 'Status glyphs:', 'Lane and PR glyphs:']
-// How the legends in a Markdown text compare with the generated one. Every place
+// How the legends in a Markdown text compare with the expected one. Every place
 // that starts a legend, or a part of one, has to be a whole and equal legend.
-function printedLegends(text) {
+function printedLegends(text, expected = legendText()) {
   const line = text.replace(/\s+/g, ' ')
   if (!HEADINGS.some((heading) => line.includes(heading))) return 'none'
-  const rest = line.replaceAll(legendText(), '')
+  const rest = line.replaceAll(expected, '')
   return HEADINGS.some((heading) => rest.includes(heading)) ? 'different' : 'equal'
 }
 
@@ -124,24 +124,27 @@ check('the overlap preview uses exactly the reserved squares', () => {
 })
 
 // AGENTS.md comes from the harmon-init template, so its legend changes with a
-// template update. While its § Stage Ledger still gives the integrate stage the
-// retired glyph the comparison is pending; any other legend there must be equal.
-const RETIRED = `${String.fromCodePoint(0x1f6a2)} integrate.`
+// template update. While its § Stage Ledger holds the old legend, word for word,
+// the comparison is pending; any other legend there must be the generated one.
+const OLD_LEGEND = 'Stage glyphs: 🔨 implement · 🧪 verify · ⚔️ challenge · 🔍 review · 🛡️ security · ' +
+  `🏗️ ci · ${String.fromCodePoint(0x1f6a2)} integrate. Status glyphs: ✅ clean/green · 🔴 P0/P1 open · 🟡 P2 deferred · ` +
+  '⚪ P3 noted · ⏳ waiting on CI or a reviewer · ⛔ blocked/escalating · 🏁 stage converged — one glyph, one meaning,'
 function agentsLegend(text) {
   const section = text.split(/^(?=## )/m).find((part) => /^## Stage Ledger$/m.test(part)) ?? ''
-  const stages = section.replace(/\s+/g, ' ').match(/Stage glyphs: [^.]*\./u)?.[0] ?? ''
-  return stages.endsWith(RETIRED) ? 'pending' : printedLegends(section)
+  return printedLegends(section, OLD_LEGEND) === 'equal' ? 'pending' : printedLegends(section)
 }
 
 check('the AGENTS.md comparison reads the legend of § Stage Ledger', () => {
   const agents = (legend, elsewhere = '') => `# A\n\n${elsewhere}\n\n## Stage Ledger\n\n${legend}\n\n## Rigor\n\n${elsewhere}\n`
-  const retired = `Stage glyphs: 🔨 implement ·\n${RETIRED} Status glyphs: ✅ clean/green.`
-  assert.equal(agentsLegend(agents(retired)), 'pending')
-  assert.equal(agentsLegend(agents(retired, 'A 📦 elsewhere')), 'pending', 'a new glyph elsewhere plays no part')
+  const old = OLD_LEGEND.replace(/ · /g, ' ·\n')
+  assert.equal(agentsLegend(agents(old)), 'pending')
+  assert.equal(agentsLegend(agents(old, 'A 📦 elsewhere')), 'pending', 'a new glyph elsewhere plays no part')
   assert.equal(agentsLegend(agents(legendText().replace(/ · /g, ' ·\n'))), 'equal')
   assert.equal(agentsLegend(agents('no legend')), 'none')
-  assert.equal(agentsLegend(agents('no legend', retired)), 'none', 'a legend elsewhere does not count')
-  assert.equal(agentsLegend(agents(`no legend, but a ${RETIRED}`)), 'none')
+  assert.equal(agentsLegend(agents('no legend', old)), 'none', 'a legend elsewhere does not count')
+  assert.equal(agentsLegend(agents(old.replace('P3 noted', 'P3 seen'))), 'different', 'an edited old legend')
+  assert.equal(agentsLegend(agents(old.replace(' — one glyph', ' · 📦 parked — one glyph'))), 'different', 'a half-updated legend')
+  assert.equal(agentsLegend(agents(`${old}\n${legendText()}`)), 'different', 'both legends')
   assert.equal(agentsLegend('# A\n'), 'none')
   assert.equal(agentsLegend(agents('Stage glyphs: 🔨 implement.')), 'different')
   assert.equal(agentsLegend(agents(legendText().replace('🎉 merged', '🎉 landed'))), 'different')
@@ -150,7 +153,7 @@ check('the AGENTS.md comparison reads the legend of § Stage Ledger', () => {
 check('the AGENTS.md legend equals the data file or is still pending', () => {
   const state = agentsLegend(read('AGENTS.md'))
   assert.ok(['equal', 'pending'].includes(state), `the § Stage Ledger legend is: ${state}`)
-  if (state === 'pending') console.log('PENDING: AGENTS.md still has the retired integrate glyph; it needs the harmon-init v5.23.0 template update')
+  if (state === 'pending') console.log('PENDING: AGENTS.md still has the old legend; it needs the harmon-init v5.23.0 template update')
 })
 
 if (failed) { console.log(`${failed} check(s) failed`); process.exitCode = 1 } else console.log('=== All glyph-legend tests passed ===')
