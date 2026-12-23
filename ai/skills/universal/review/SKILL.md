@@ -623,7 +623,10 @@ finding, and every `supersedes`, verifies when the cited line, mapped back
 through the later rounds, is proven to come, in the same file, from the fix of
 any finding that verified `repeat-of` links join to the named one, and is
 otherwise corrected in the same way. Such a fix, made in its round or later, also
-proves a repeat of a deferred, declined, or filed finding.
+proves a repeat of a deferred, declined, or filed finding. A claim on a finding
+of the run's other confidence stage is always corrected to `new`, because a stage
+is judged only against its own rounds; the recorded reason holds the claim and
+that finding's stage and round.
 
 A finding with a path and no line (`line: null`) is valid: receipt, adjudicate
 and publish it like any other; never invent a line. With intact history every
@@ -700,7 +703,7 @@ checkout.**
      `heads.json` without guessing today's default branch, and re-verifies every
      finding of the round under the extracted exit engine. Any ambiguous record
      or finding that still cannot be verified (its history is missing or in
-     conflict, or it names an earlier finding of another stage) refuses cleanly
+     conflict, or it names an id no earlier confidence pass holds) refuses
      naming the round or finding and the reason, with no verifier output echoed
      in error messages.
 2. **Prepare the fence-alone recovery comment.** Place stdout's `projection`

@@ -207,6 +207,12 @@ disappearing from total counts.
 - **THEN** the claim is verified only if the origin of its line, mapped back through the later rounds, is proven to be, in the same file, the fix of any finding that verified `repeat-of` links join to the named one, and is otherwise corrected to `new` with the reason recorded
 - **AND** a `repeat-of` a finding that was left open is tried first against such a fix from that finding's round or later, and then as an unresolved repeat of an unchanged line
 
+#### Scenario: A finding claims to repeat a finding of the other stage
+
+- **WHEN** a finding claims `repeat-of` or `supersedes` a finding that an accepted earlier pass of the run's other confidence stage holds
+- **THEN** the claim is corrected to `new`, never counts as a repeat after a fix, and the recorded reason holds the claim and that finding's stage and round
+- **AND** a claim on an id that no accepted earlier pass of the two stages holds is marked unverified
+
 #### Scenario: Unreadable or incomplete history prevents mechanical attribution
 
 - **WHEN** history is missing, grafted or in conflict with the change ledger, or Git fails or answers incompletely

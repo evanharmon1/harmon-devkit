@@ -1232,7 +1232,7 @@ console.log('PASS: wrong destinations, unbound/stale/malformed plans, and canoni
       if(r.status===0 && createHash('sha256').update(r.stdout).digest('hex')===expected) { writeFileSync(shiftExit,r.stdout); return r.stdout; }
     }
     const shim=Buffer.from(
-      `#!/usr/bin/env node\nimport { spawnSync } from 'node:child_process';\nimport { dirname, join } from 'node:path';\nimport { fileURLToPath } from 'node:url';\nimport { readFileSync } from 'node:fs';\nconst here=dirname(fileURLToPath(import.meta.url));\nconst r=spawnSync(process.execPath,[join(here,'dev-flow-exit.mjs'),...process.argv.slice(2)],{encoding:'utf8',maxBuffer:32*1024*1024});\nif(r.stderr) process.stderr.write(r.stderr);\nif([0,20,21,22,25].includes(r.status)&&process.argv.includes('--json')&&process.argv.includes('--history')) {\n  const doc=JSON.parse(r.stdout),hist=JSON.parse(readFileSync(process.argv[process.argv.indexOf('--history')+1],'utf8')),runDir=process.argv[process.argv.indexOf('--run')+1];\n  const run=JSON.parse(readFileSync(join(runDir,'run.json'),'utf8')),byId=new Map();\n  for(const rc of (run.receipts||[]).filter((e)=>e.kind==='pass')) { const p=JSON.parse(readFileSync(join(runDir,'passes',rc.file+'.json'),'utf8')); for(const f of p.payload?.findings||[]) byId.set(f.id,{...f,round:p.payload.round}); }\n  const mark=(e)=>{ const f=byId.get(e.id); if(!f||!Number.isInteger(f.line)) return e; const hit=hist.some((h)=>h.round<f.round&&h.path===f.path&&[...(h.added_lines||[]),...(h.deleted_lines||[])].some((l)=>l<=f.line)); return hit?{...e,provenance_status:'unverified',verified_provenance:f.provenance}:e; };\n  if(Array.isArray(doc.verified_findings)) doc.verified_findings=doc.verified_findings.map(mark);\n  if(Array.isArray(doc.rounds)) doc.rounds=doc.rounds.map((rd)=>({...rd,findings:(rd.findings||[]).map(mark)}));\n  process.stdout.write(JSON.stringify(doc,null,2)+'\\n');\n} else { process.stdout.write(r.stdout||''); }\nprocess.exitCode=r.status??1;\n`,
+      `#!/usr/bin/env node\nimport { spawnSync } from 'node:child_process';\nimport { dirname, join } from 'node:path';\nimport { fileURLToPath } from 'node:url';\nimport { readFileSync } from 'node:fs';\nconst here=dirname(fileURLToPath(import.meta.url));\nconst r=spawnSync(process.execPath,[join(here,'dev-flow-exit.mjs'),...process.argv.slice(2)],{encoding:'utf8',maxBuffer:32*1024*1024});\nif(r.stderr) process.stderr.write(r.stderr);\nif([0,20,21,22,25].includes(r.status)&&process.argv.includes('--json')&&process.argv.includes('--history')) {\n  const doc=JSON.parse(r.stdout),hist=JSON.parse(readFileSync(process.argv[process.argv.indexOf('--history')+1],'utf8')),runDir=process.argv[process.argv.indexOf('--run')+1];\n  const run=JSON.parse(readFileSync(join(runDir,'run.json'),'utf8')),byId=new Map();\n  for(const rc of (run.receipts||[]).filter((e)=>e.kind==='pass')) { const p=JSON.parse(readFileSync(join(runDir,'passes',rc.file+'.json'),'utf8')); for(const f of p.payload?.findings||[]) byId.set(f.id,{...f,stage:p.payload.stage,round:p.payload.round}); }\n  const mark=(e)=>{ const f=byId.get(e.id); if(!f||!Number.isInteger(f.line)) return e; const named=byId.get((f.fingerprint||'').split(':')[1]); if(named&&named.stage!==f.stage) e={...e,fingerprint_status:'unverified',verified_fingerprint:f.fingerprint}; const hit=hist.some((h)=>h.round<f.round&&h.path===f.path&&[...(h.added_lines||[]),...(h.deleted_lines||[])].some((l)=>l<=f.line)); return hit?{...e,provenance_status:'unverified',verified_provenance:f.provenance}:e; };\n  if(Array.isArray(doc.verified_findings)) doc.verified_findings=doc.verified_findings.map(mark);\n  if(Array.isArray(doc.rounds)) doc.rounds=doc.rounds.map((rd)=>({...rd,findings:(rd.findings||[]).map(mark)}));\n  process.stdout.write(JSON.stringify(doc,null,2)+'\\n');\n} else { process.stdout.write(r.stdout||''); }\nprocess.exitCode=r.status??1;\n`,
       'utf8',
     );
     writeFileSync(shiftExit,shim);
@@ -1827,7 +1827,10 @@ console.log('PASS: wrong destinations, unbound/stale/malformed plans, and canoni
     rec2024('challenge',3,ch3,[],()=>'defer',shiftExit);
     const digBeforeRev=`sha256:${createHash('sha256').update(readFileSync(runFile2024)).digest('hex')}`;
     w2024(['transition','--slate',slate2024,'--run-id',runId2024,'--stage','review','--exit','converged','--from-stage','challenge','--record-digest',digBeforeRev,'--generation',String(id2024.generation)],tok2024);
-    rec2024('review',1,ch3,[],()=>'defer',join(consumer,'dev-flow-support/assets/dev-flow-exit.mjs'));
+    // Both review findings name a finding of the challenge stage (harmon-devkit#2579).
+    const [cross1,cross2]=['repeat-of','supersedes'].map((kind,i)=>({id:`review-r${i+1}-${rFinder}-1`,path:'fileA.md',line:3,class:'hardening',provenance:'original',fingerprint:`${kind}:${r1f1.id}`,priority:'P2',recommended_disposition:'defer',evidence:'names a challenge finding'}));
+    rec2024('review',1,ch3,[cross1],()=>'defer',shiftExit);
+    rec2024('review',2,ch3,[cross2],()=>'defer',shiftExit);
     assert.equal(read(join(dir2024,'verdict.json')).stage,'review','verdict.json must now belong to review');
 
     const snap2024={
@@ -1874,6 +1877,65 @@ console.log('PASS: wrong destinations, unbound/stale/malformed plans, and canoni
     assert.equal(harv2024.status,0,harv2024.stderr);
     assert.deepEqual(JSON.parse(harv2024.stdout).tampered_comments,[]);
     console.log('PASS (AC 6): fixture modelled on run-2024-record-unlisted-models challenge round 2 recovers all 5 unverified findings on an advanced lane, publishes fence-alone, and authenticates cleanly');
+
+    // The legacy verifier leaves a claim across the stages open and its round
+    // blocked. Recovery settles it, and so does the current verifier in the run
+    // itself, with the same answer; then the rounds publish (harmon-devkit#2579).
+    {
+      const judged=(f)=>{ const v=read(join(dir2024,'verdict.json')).verified_findings.find((x)=>x.id===f.id); return [v.provenance_status,v.fingerprint_status,v.verified_fingerprint]; };
+      const savedCrossRun=readFileSync(runFile2024), savedCrossData=readFileSync(data);
+      const restoreCross=()=>{ writeFileSync(runFile2024,savedCrossRun); writeFileSync(data,savedCrossData); };
+      const publishCross=(round,projected,status,needle='')=>{
+        const marker=join(tmp,'m2024-cross.json'), body=join(tmp,'b2024-cross.md');
+        rmSync(join(dir2024,`evidence-issue-review-r${round}-s1.body.md`),{force:true});
+        writeFileSync(runFile2024,savedCrossRun); put(state2024,{version:1,cursor:null,actions:[]});
+        put(data,{...JSON.parse(savedCrossData),head:ch3,posts:0,nextId:320});
+        put(marker,{run_id:runId2024,stage:'review',round,sequence:1,destination:'issue'});
+        writeFileSync(body,`\`\`\`json\n${JSON.stringify(projected,null,2)}\n\`\`\`\n`);
+        invoke(status,needle,shiftPoster,[
+          '--repo','example/repo','--repo-root',r2024Repo,'--tool-repo',pubToolRepo,'--run',runFile2024,'--branch','fix-2024-model',
+          '--generation',String(id2024.generation),'--active-state',id2024.active_state_path,'--head',ch3,
+          '--actor-id','12345','--role','reviewer','--finder',rFinder,'--issue','2024',
+          '--marker-file',marker,'--body-file',body,'--scratch-dir',tmp]);
+        assert.equal(read(data).posts,status===0?1:0);
+      };
+      const settledAs=(f)=>[{id:f.id,provenance:'original',provenance_status:'verified',fingerprint:'new',fingerprint_status:'corrected'}];
+      const ordinary=(round,f)=>{
+        const pass=read(join(dir2024,'passes',`review-r${round}-${rFinder}.json`));
+        pass.payload.findings[0].fingerprint='new';
+        return {run_id:runId2024,stage:'review',round,reviewed_head:ch3,passes:[pass],
+          adjudication:read(join(dir2024,`adjudications/review-r${round}.json`)),findingAttributions:settledAs(f)};
+      };
+      for(const [round,f] of [[1,cross1],[2,cross2]]) {
+        assert.deepEqual(judged(f),['verified','unverified',f.fingerprint]);
+        publishCross(round,ordinary(round,f),2,`unverified fingerprint for ${f.id}`);
+      }
+
+      const why=`cannot prove "${cross2.fingerprint}": it names a finding of challenge round 1, and a claim is judged only against the review stage's own rounds; corrected to "new"`;
+      const crossProof=spawnSync('node',[shiftProver,'--repo-root',r2024Repo,'--tool-repo',pubToolRepo,'--run',runFile2024,'--stage','review','--round','2','--head',ch3],{cwd:r2024Repo,env,encoding:'utf8'});
+      assert.equal(crossProof.status,0,crossProof.stderr);
+      const recovered=JSON.parse(crossProof.stdout);
+      assert.deepEqual(recovered.projection.findingAttributions,settledAs(cross2));
+      assert.equal(recovered.recovered_findings[0].fingerprint_correction_reason,why);
+      publishCross(2,recovered.projection,0);
+
+      restoreCross();
+      const live=spawnSync(evidenceShell,[shiftRecorder,'--repo-root',r2024Repo,'--slate',slate2024,'--session','s2024','--run-id',runId2024,'--pass',join(dir2024,'passes',`review-r2-${rFinder}.json`),'--head',ch3,'--policy',join(r2024Repo,'.devflow.toml')],{cwd:r2024Repo,env:{...env,RUN_RECORD_OWNER_TOKEN:tok2024},encoding:'utf8'});
+      assert.ok([0,20].includes(live.status),live.stdout+live.stderr);
+      const corrections=read(join(dir2024,'verdict.json')).corrections;
+      assert.equal(corrections.find((c)=>c.finding_id===cross2.id).evidence,why,'the live run and the recovery give one reason');
+      for(const [round,f] of [[1,cross1],[2,cross2]]) {
+        assert.deepEqual(judged(f),['verified','corrected','new']);
+        publishCross(round,ordinary(round,f),0);
+        const harvested=spawnSync('node',[join(assets,'../../retro/assets/dev-flow-stats.mjs'),'--repo','example/repo',
+          '--run',runId2024,'--record-dir',dirname(dir2024),'--repo-root',r2024Repo,'--trusted-actor-id','12345','--json'],{env,encoding:'utf8'});
+        assert.equal(harvested.status,0,harvested.stderr);
+        const row=JSON.parse(harvested.stdout).rounds.find((r)=>r.stage==='review'&&r.round===round);
+        assert.deepEqual(row.finding_attributions,settledAs(f),'the statistics give the live answer');
+      }
+      restoreCross();
+      console.log('PASS (harmon-devkit#2579): review rounds that name a challenge finding are settled, recovered and published, with one answer everywhere');
+    }
 
     // Invariant 9: reserved recovery comment replays and adopts cleanly after origin's default branch advances.
     {

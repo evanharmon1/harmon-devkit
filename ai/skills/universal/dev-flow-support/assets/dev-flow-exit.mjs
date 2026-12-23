@@ -893,6 +893,7 @@ function assembleLogicalRounds(stage, validPasses, adjudications, resolvedStage,
           stage,
           finder: p.payload.finder,
           reviewedHead: p.envelope.head,
+          receiptSeq: p.receiptSeq,
           adjudicated_priority: entry ? entry.adjudicated_priority : null,
           disposition: entry ? entry.disposition : null,
         });
@@ -2241,8 +2242,9 @@ function findingsOfOneDefect(named, currentRound, allByStageId) {
   return [...members];
 }
 
-// `origin` is what verifyProvenance returned for the same finding.
-function verifyFingerprint(finding, allByStageId, ledger, gitContext, origin) {
+// `origin` is what verifyProvenance returned for the same finding; `otherStages`
+// holds the findings of the run's other stages by id, with stage, round and receiptSeq.
+function verifyFingerprint(finding, allByStageId, ledger, gitContext, origin, otherStages = new Map()) {
   const m = /^(repeat-of|supersedes):(.+)$/.exec(finding.fingerprint);
   if (!m) {
     if (finding.fingerprint !== "new") return { status: "unverified", value: finding.fingerprint, reason: "malformed fingerprint" };
@@ -2250,6 +2252,18 @@ function verifyFingerprint(finding, allByStageId, ledger, gitContext, origin) {
   }
   const [, , targetId] = m;
   const target = allByStageId.get(targetId);
+  // A stage's rounds and change ledger cannot prove a claim on another stage's
+  // finding, so such a claim is settled as "new" (harmon-devkit#2579). Only a pass
+  // receipted before the finding's own counts: retained-round recovery sees no
+  // later one, and its answer has to be the live run's.
+  const other = target ? undefined : otherStages.get(targetId);
+  if (other && other.receiptSeq < finding.receiptSeq) {
+    return {
+      status: "corrected",
+      value: "new",
+      reason: `cannot prove "${finding.fingerprint}": it names a finding of ${other.stage} round ${other.round}, and a claim is judged only against the ${finding.stage} stage's own rounds; corrected to "new"`,
+    };
+  }
   if (!target) return { status: "unverified", value: finding.fingerprint, reason: `referenced id "${targetId}" is not a known earlier finding` };
   if (target.round >= finding.round) {
     return { status: "unverified", value: finding.fingerprint, reason: `referenced id "${targetId}" is not from an earlier round` };
@@ -2385,7 +2399,7 @@ function verifyFingerprint(finding, allByStageId, ledger, gitContext, origin) {
   return { status: "corrected", value: "new", reason: `${unproven}${fixes.length > 0 ? "" : ": the named finding has no fix"}; corrected to "new"` };
 }
 
-function applyVerification(rounds, ledger, { repoRoot = null } = {}) {
+function applyVerification(rounds, ledger, { repoRoot = null, otherStages = new Map() } = {}) {
   const corrections = [];
   const allByStageId = new Map();
   for (const r of rounds) for (const f of r.findings) allByStageId.set(f.id, f);
@@ -2401,7 +2415,7 @@ function applyVerification(rounds, ledger, { repoRoot = null } = {}) {
         corrections.push({ finding_id: f.id, field: "provenance", asserted: f.provenance, corrected: pv.value, evidence: pv.reason });
       }
 
-      const fv = verifyFingerprint(f, allByStageId, ledger, gitContext, pv);
+      const fv = verifyFingerprint(f, allByStageId, ledger, gitContext, pv, otherStages);
       f.verifiedFingerprint = fv.value;
       f.fingerprintStatus = fv.status;
       f.fingerprintTargetDisposition = fv.targetDisposition || null;
@@ -4510,8 +4524,14 @@ async function main() {
   // The one current-epoch view every decision below reads; the trajectory,
   // verified findings, corrections and counts stay cumulative.
   const epochView = currentEpochView(epochBoundary, runDir.runRecord, args.stage, rounds, ancestryRetainedForVerification);
+  const otherStages = new Map(
+    validPasses
+      .filter((p) => p.payload.stage !== args.stage)
+      .flatMap((p) => p.payload.findings.map((f) => [f.id, { stage: p.payload.stage, round: p.payload.round, receiptSeq: p.receiptSeq }])),
+  );
   const corrections = applyVerification(ancestryRetainedForVerification, ledger, {
     repoRoot: args["repo-root"] || null,
+    otherStages,
   });
 
   // The full (pre-ancestry-filter) trajectory, for a caller that reports
