@@ -1279,8 +1279,9 @@ echo "==> agent finders: a finder that cannot run is unavailable, and nothing ru
 # said before the envelope arguments are compared.
 nobin="$tmp/agent-nobin"
 mkdir -p "$nobin"
+# The first program of a name wins and a broken link is passed over, as on PATH.
 for tool in /bin/* /usr/bin/*; do
-    [ -e "$nobin/${tool##*/}" ] || ln -s "$tool" "$nobin/${tool##*/}"
+    [ ! -e "$tool" ] || [ -e "$nobin/${tool##*/}" ] || ln -s "$tool" "$nobin/${tool##*/}"
 done
 for tool in jq git node timeout gtimeout; do
     ! command -v "$tool" >/dev/null 2>&1 || ln -sf "$(command -v "$tool")" "$nobin/$tool"
