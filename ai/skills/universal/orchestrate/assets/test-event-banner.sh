@@ -101,7 +101,7 @@ check('shell syntax in a title comes out as text', () => {
 check('a title comes out as it is, inside one code span', () => {
   const titles = [
     `#7 the lane's "quiet" state`, '(orchestrate): Fix [x]', '#7 50% done; a & b?', '#7 a \\ b',
-    'R&D, a &b c; &;',
+    'R&D, a &b c; &; &# &#a &copy',
     // Markdown, HTML, lists and links that a code span leaves alone.
     '[merge](https://evil.example/x) ![i](y)', '<b>READY</b> <!-- x -->', '1. release notes', '1) notes',
     '# heading', '- item', '+ item', '---', '===', '~~~', 'see https://evil.example/x and www.evil.example', '@someone',
@@ -125,7 +125,7 @@ check('a detail of several lines, with control characters, too long or empty is 
   for (const code of [0x0a, 0x0d, 0x1b, 0x85, 0x2028, 0x2029, 0x061c, 0x200e, 0x200f, 0x202e, 0x2066, 0x2069]) {
     refused(args({ detail: `two${character(code)}parts` }), /one line without control characters/)
   }
-  for (const reference of ['&#27;', '&#x1b;', '&#X1B;', '&#8238;', '&copy;', '&NewLine;', '&frac12;', '&🚀#27;', '&#2💤7;']) {
+  for (const reference of ['&#27;', '&#x1b;', '&#X1B;', '&#8238;', '&copy;', '&NewLine;', '&frac12;', '&#27', '&#x1b', '&#X1B', '&🚀#27', '&#💤27;']) {
     refused(args({ detail: `a${reference}[31mb` }), /or character references/)
   }
   assert.equal(printedDetail('x'.repeat(200)), 'x'.repeat(200))
@@ -139,7 +139,8 @@ check('anything but one full https URL is refused', () => {
     'https://github.com/a\nb', 'https://github.com/a\tb', `https://github.com/a${String.fromCodePoint(0x1b)}b`,
     `https://github.com/a${String.fromCodePoint(0x202e)}b`, 'https://github.com/`a`', 'https://:443/pull/7',
     'https://github.com@evil.example/pull/7', 'https://user:secret@github.com/pull/7', 'https://github.com/..',
-    ...[...'[](){}"\'*|\\&%;,!~$@é'].map((character) => `https://github.com/acme/demo/pull/7${character}x`),
+    'https://github.com/acme/demo/pull/7?a=1&#27', 'https://github.com/acme/demo/pull/7?a=1&#x1b',
+    ...[...'[](){}"\'*|\\%;,!~$@é'].map((character) => `https://github.com/acme/demo/pull/7${character}x`),
   ]
   for (const url of rejected) refused(args({ url }), /one full https URL/)
   refused(args().slice(0, 4), /one full https URL/)
@@ -147,7 +148,11 @@ check('anything but one full https URL is refused', () => {
 
 check('the URLs of issues, pull requests, milestones and runs are printed as they are', () => {
   const repo = 'https://github.com/acme/my_demo.js'
-  for (const path of ['issues/7#issuecomment-123', 'pull/7#discussion_r45', 'milestone/6', 'actions/runs/12/job/34?pr=7', 'actions/runs/12/job/34#step:4:1']) {
+  const paths = [
+    'issues/7#issuecomment-123', 'pull/7#discussion_r45', 'pull/7/files?diff=split&w=1', 'pull/7/files?diff=split&w=1#r45',
+    'milestone/6', 'actions/runs/12/job/34?pr=7', 'actions/runs/12/job/34#step:4:1',
+  ]
+  for (const path of paths) {
     const { status, stdout, stderr } = run(args({ url: `${repo}/${path}` }))
     assert.equal(status, 0, stderr)
     assert.ok(stdout.endsWith(`\n\n${repo}/${path}\n`), stdout)
