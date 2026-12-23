@@ -360,9 +360,9 @@ computation rejects it, and its finding ids reserve nothing. A runner in
 envelope mode that exited non-zero published nothing under a `.json` name. A
 retry refused because its destination already exists means an earlier attempt — typically
 one you stopped waiting on — published after all; never delete or overwrite
-that file to make room. Receipt it as this slot's pass, or record the slot as
-failed if the receipt refuses it; either way the decision and the receipt are
-yours, not the runner's. A finder failure is retried by
+that file to make room. Receipt it as this slot's pass under the two rules
+above; the decision and the receipt are yours, not the runner's. A finder
+failure is retried by
 its configured fallback and the substitution is recorded; exhausted coverage
 is a blocker, never a smaller round disguised as complete.
 
