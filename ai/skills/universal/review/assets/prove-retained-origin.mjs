@@ -22,7 +22,7 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
-import { setTimeout as delay } from 'node:timers/promises'
+import { setImmediate as loopTurn, setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 
 export const MAX_FILE_BYTES = 2 * 1024 * 1024
@@ -46,6 +46,10 @@ export const RECOVERY_WORKER_TIMEOUT_MS = 50 * GIT_NETWORK_TIMEOUT_MS
 // How long an ended process group may take to disappear.
 const GROUP_EXIT_GRACE_MS = 5000
 const INTERRUPTS = ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGQUIT']
+const LEFTOVER = '; some of its processes could not be ended'
+// How ssh fails when it cannot ask for a passphrase or about a host key.
+const SSH_NEEDS_TERMINAL = /Permission denied \(|Host key verification failed|\/dev\/tty/
+const TERMINAL_HINT = '; recovery has no terminal to ask for a passphrase or about a host key: an ssh agent or an HTTPS login avoids it'
 const CONFIDENCE_STAGES = new Set(['challenge', 'review'])
 const VALID_STATUSES = new Set(['verified', 'corrected', 'unverified'])
 const SHA40 = /^[0-9a-f]{40}$/
@@ -127,6 +131,10 @@ export function gitRaw(repoRoot, args, { encoding = 'utf8', allow = [0], isolate
     maxBuffer: MAX_GIT_BUFFER,
     timeout,
   })
+  return checkGitResult(res, args, allow, timeout)
+}
+
+function checkGitResult(res, args, allow, timeout, note = '') {
   if (res.error || !allow.includes(res.status)) {
     let cmd = args[0] ?? ''
     for (let i = 0; i < args.length; i += 1) {
@@ -134,15 +142,29 @@ export function gitRaw(repoRoot, args, { encoding = 'utf8', allow = [0], isolate
       if (!args[i].startsWith('-')) { cmd = args[i]; break }
     }
     if (res.error?.code === 'ETIMEDOUT') {
-      fail(`git ${cmd} timed out after ${timeout}ms`)
+      fail(`git ${cmd} timed out after ${timeout}ms${note}`)
     }
     const err = (res.stderr ? res.stderr.toString('utf8') : '').trim() || res.error?.message || ''
-    fail(`git ${cmd} failed (exit ${res.status ?? 'unknown'})${err ? `: ${err}` : ''}`)
+    fail(`git ${cmd} failed (exit ${res.status ?? 'unknown'})${err ? `: ${err}` : ''}${note}`)
   }
   return res
 }
 
 export const gitText = (repoRoot, args, opts) => gitRaw(repoRoot, args, opts).stdout
+
+// gitRaw for a call that may use the network, with the same results. Git leads
+// its own process group, so at the limit its transport process ends with it.
+export async function gitInGroup(repoRoot, args, { encoding = 'utf8', allow = [0], timeout = GIT_NETWORK_TIMEOUT_MS, interrupts = {} } = {}) {
+  const absRoot = canonicalDir(repoRoot, 'repoRoot')
+  const res = await runInGroup('git', ['--no-replace-objects', '-C', absRoot, ...args], {
+    cwd: absRoot, env: childEnv(), encoding, maxBuffer: MAX_GIT_BUFFER, timeout, interrupts, leaveFinished: true,
+  })
+  if (interrupts.name) fail(`git was interrupted by ${interrupts.name}`)
+  const code = res.timedOut ? 'ETIMEDOUT' : res.error && (res.error.code ?? res.error.message)
+  const error = code && { code, message: `spawnSync git ${code}` }
+  const note = res.groupGone ? (SSH_NEEDS_TERMINAL.test(res.stderr) ? TERMINAL_HINT : '') : LEFTOVER
+  return checkGitResult({ ...res, error }, args, allow, timeout, note)
+}
 
 export function assertCleanGit(repoRoot) {
   const graftsRaw = gitText(repoRoot, ['rev-parse', '--git-path', 'info/grafts']).trim()
@@ -323,27 +345,27 @@ export function listClosureEntriesFromCommit(toolRoot, commit) {
   fail(`commit ${commit} does not contain a complete review and dev-flow-support closure with ${WORKER_REL_PATH}; pin a release containing the recovery worker`)
 }
 
-function resolveDefaultBranchCommit(toolRoot) {
+async function resolveDefaultBranchCommit(toolRoot, interrupts) {
   if (!gitText(toolRoot, ['remote', 'get-url', 'origin']).trim()) fail('tool repository has no origin remote')
-  const symref = gitText(toolRoot, ['ls-remote', '--symref', 'origin', 'HEAD'], { timeout: GIT_NETWORK_TIMEOUT_MS })
+  const symref = (await gitInGroup(toolRoot, ['ls-remote', '--symref', 'origin', 'HEAD'], { interrupts })).stdout
   const refMatch = /^ref: (refs\/heads\/[^\s]+)\s+HEAD$/m.exec(symref)
   const oidMatch = /^([0-9a-f]{40})\s+HEAD$/m.exec(symref)
   if (!refMatch || !oidMatch) fail('origin has no resolvable default branch')
   const defaultBranchRef = refMatch[1]
   const defaultCommit = oidMatch[1]
-  gitRaw(toolRoot, ['fetch', '--no-tags', '--no-write-fetch-head', '--no-recurse-submodules', '--refmap=', 'origin', defaultBranchRef], { timeout: GIT_NETWORK_TIMEOUT_MS })
+  await gitInGroup(toolRoot, ['fetch', '--no-tags', '--no-write-fetch-head', '--no-recurse-submodules', '--refmap=', 'origin', defaultBranchRef], { interrupts })
   assertCommit(toolRoot, defaultCommit, `default branch ${defaultBranchRef}`)
   return { defaultBranchRef, defaultCommit }
 }
 
-function resolveOperatorPin(toolRoot, verifierRef, defaultBranchRef, defaultCommit) {
+async function resolveOperatorPin(toolRoot, verifierRef, defaultBranchRef, defaultCommit, interrupts) {
   if (typeof verifierRef !== 'string' || !verifierRef) fail('verifierRef must be a non-empty commit SHA or release tag')
   if (/[\s~^:]|\.\.|@\{|^-|^HEAD$|^refs\/(?:heads|remotes)\//.test(verifierRef)) {
     fail(`verifier pin ${JSON.stringify(verifierRef)} is refused; pin a 40-char commit SHA or release tag that is an ancestor of ${defaultBranchRef}`)
   }
   let pinnedCommit
   if (SHA40.test(verifierRef)) {
-    const check = gitRaw(toolRoot, ['cat-file', '-t', verifierRef], { allow: [0, 128] })
+    const check = await gitInGroup(toolRoot, ['cat-file', '-t', verifierRef], { allow: [0, 128], interrupts })
     if (check.status !== 0 || check.stdout.trim() !== 'commit') {
       fail(`verifier pin ${verifierRef} is not an available commit in ${toolRoot}`)
     }
@@ -353,7 +375,7 @@ function resolveOperatorPin(toolRoot, verifierRef, defaultBranchRef, defaultComm
     if (!tag || tag.startsWith('refs/') || !/^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(tag) || tag.includes('//') || tag.endsWith('/') || tag.endsWith('.lock')) {
       fail(`verifier pin ${JSON.stringify(verifierRef)} is not a valid commit SHA or release tag`)
     }
-    const lsOut = gitText(toolRoot, ['ls-remote', 'origin', `refs/tags/${tag}`, `refs/tags/${tag}^{}`], { timeout: GIT_NETWORK_TIMEOUT_MS }).trim()
+    const lsOut = (await gitInGroup(toolRoot, ['ls-remote', 'origin', `refs/tags/${tag}`, `refs/tags/${tag}^{}`], { interrupts })).stdout.trim()
     if (!lsOut) fail(`verifier tag ${JSON.stringify(verifierRef)} does not exist on origin (branch names and local-only refs are refused)`)
     let direct = null
     let peeled = null
@@ -364,7 +386,7 @@ function resolveOperatorPin(toolRoot, verifierRef, defaultBranchRef, defaultComm
     }
     const candidate = peeled ?? direct
     if (!candidate) fail(`verifier tag ${JSON.stringify(verifierRef)} did not resolve to a commit on origin`)
-    const check = gitRaw(toolRoot, ['cat-file', '-t', candidate], { allow: [0, 128] })
+    const check = await gitInGroup(toolRoot, ['cat-file', '-t', candidate], { allow: [0, 128], interrupts })
     if (check.status !== 0 || check.stdout.trim() !== 'commit') {
       fail(`verifier tag ${JSON.stringify(verifierRef)} (${candidate}) is not an ancestor commit of ${defaultBranchRef} (${defaultCommit})`)
     }
@@ -376,12 +398,12 @@ function resolveOperatorPin(toolRoot, verifierRef, defaultBranchRef, defaultComm
   return pinnedCommit
 }
 
-function extractTrustedClosure(toolRepoArg, verifierRef = null) {
+async function extractTrustedClosure(toolRepoArg, verifierRef, interrupts) {
   const toolRoot = canonicalDir(toolRepoArg, 'toolRepo')
   assertCleanGit(toolRoot)
-  const { defaultBranchRef, defaultCommit } = resolveDefaultBranchCommit(toolRoot)
+  const { defaultBranchRef, defaultCommit } = await resolveDefaultBranchCommit(toolRoot, interrupts)
   const verifierCommit = verifierRef !== null && verifierRef !== undefined
-    ? resolveOperatorPin(toolRoot, verifierRef, defaultBranchRef, defaultCommit)
+    ? await resolveOperatorPin(toolRoot, verifierRef, defaultBranchRef, defaultCommit, interrupts)
     : defaultCommit
   const { entries } = listClosureEntriesFromCommit(toolRoot, verifierCommit)
   // Holds the closure and, beside it, the worker's own temporary directory, so
@@ -395,11 +417,12 @@ function extractTrustedClosure(toolRepoArg, verifierRef = null) {
     mkdirSync(workerTmpDir, { mode: 0o700 })
     const manifestHash = createHash('sha256')
     for (const entry of entries) {
-      const size = Number(gitText(toolRoot, ['cat-file', '-s', entry.oid], { timeout: GIT_NETWORK_TIMEOUT_MS }).trim())
+      // In a partial clone each of these reads may download the object.
+      const size = Number((await gitInGroup(toolRoot, ['cat-file', '-s', entry.oid], { interrupts })).stdout.trim())
       if (!Number.isSafeInteger(size) || size < 0 || size > MAX_FILE_BYTES) {
         fail(`trusted verifier closure file ${JSON.stringify(entry.fullPath)} exceeds ${MAX_FILE_BYTES}-byte bound`)
       }
-      const bytes = gitRaw(toolRoot, ['cat-file', 'blob', entry.oid], { encoding: 'buffer', timeout: GIT_NETWORK_TIMEOUT_MS }).stdout
+      const bytes = (await gitInGroup(toolRoot, ['cat-file', 'blob', entry.oid], { encoding: 'buffer', interrupts })).stdout
       const dest = join(closureDir, entry.relPath)
       mkdirSync(dirname(dest), { recursive: true, mode: 0o700 })
       writeFileSync(dest, bytes, { flag: 'wx', mode: entry.mode === '100755' ? 0o700 : 0o600 })
@@ -425,14 +448,38 @@ function onlyUncollectedLeft(pgid) {
   })
 }
 
-// Runs the worker as the leader of its own process group and settles only once
+// Holds back the signals that would end the launcher, so that it can clean up
+// first; release() then ends it by that signal. While a process group is
+// running, `forward` passes the signal on to it.
+function holdInterrupts() {
+  const held = { name: null, forward: null }
+  const onInterrupt = (name) => {
+    if (held.name) return
+    held.name = name
+    held.forward?.(name)
+  }
+  for (const name of INTERRUPTS) process.on(name, onInterrupt)
+  held.release = async () => {
+    // A signal that came during synchronous work is delivered when the event
+    // loop polls; the second turn has a whole poll before it.
+    await loopTurn()
+    await loopTurn()
+    for (const name of INTERRUPTS) process.off(name, onInterrupt)
+    if (held.name) process.kill(process.pid, held.name)
+  }
+  return held
+}
+
+// Runs a command as the leader of its own process group and settles only once
 // that group is gone, because the caller then releases the publication lock.
-// Whatever ends the wait (the worker's exit, the bound, the output limit or a
+// Whatever ends the wait (the command's exit, the bound, the output limit or a
 // signal), the whole group is ended: a timeout inside the worker reaches only
 // its direct child, and that child's own children stay in this group.
+// With leaveFinished, a command that ended by itself, its pipes closed, keeps
+// its group: Git may leave a helper there on purpose, such as a credential cache.
 // A process that starts its own session leaves the group and is not reached.
-async function runWorkerGroup(args, { timeout, maxBuffer, ...options }) {
-  const result = { status: null, stdout: '', stderr: '', error: null, timedOut: false, interrupt: null, groupGone: true }
+async function runInGroup(command, args, { timeout, maxBuffer, interrupts, encoding = 'utf8', leaveFinished = false, ...options }) {
+  const result = { status: null, stdout: '', stderr: '', error: null, timedOut: false, groupGone: true }
   let child
   let endWait
   const waitOver = new Promise((done) => { endWait = done })
@@ -448,23 +495,29 @@ async function runWorkerGroup(args, { timeout, maxBuffer, ...options }) {
     }
   }
   let forceTimer
-  const onInterrupt = (name) => {
-    if (result.interrupt) return
-    result.interrupt = name
+  const stop = (name) => {
     signalGroup(name)
-    forceTimer = setTimeout(endWait, GROUP_EXIT_GRACE_MS)
+    forceTimer ??= setTimeout(endWait, GROUP_EXIT_GRACE_MS)
   }
-  // Installed before the spawn, so no signal can end the launcher in between.
-  for (const name of INTERRUPTS) process.on(name, onInterrupt)
+  interrupts.forward = stop
+  let finished = false
   let boundTimer
   let drainTimer
   try {
-    child = spawn(process.execPath, args, { ...options, detached: true, stdio: ['ignore', 'pipe', 'pipe'] })
+    child = spawn(command, args, { ...options, detached: true, stdio: ['ignore', 'pipe', 'pipe'] })
     let endDrain
     const drained = new Promise((done) => { endDrain = done })
-    child.once('close', endDrain)
+    child.once('close', () => {
+      endDrain()
+      if (!leaveFinished) return
+      finished = !result.error && !result.timedOut && !interrupts.name
+      endWait()
+    })
     child.once('error', (error) => { result.error ??= error; endWait() })
-    child.once('exit', (code) => { result.status = code; endWait() })
+    child.once('exit', (code) => {
+      result.status = code
+      if (!leaveFinished || result.timedOut || interrupts.name) endWait()
+    })
     let size = 0 // Both streams together, as spawnSync counts them.
     const capture = (stream) => {
       const chunks = []
@@ -476,18 +529,24 @@ async function runWorkerGroup(args, { timeout, maxBuffer, ...options }) {
         size += chunk.length
         chunks.push(chunk)
         if (size > maxBuffer) {
-          result.error ??= new Error(`recovery worker output exceeded ${maxBuffer} bytes`)
+          result.error ??= Object.assign(new Error(`recovery worker output exceeded ${maxBuffer} bytes`), { code: 'ENOBUFS' })
           endWait()
         }
       })
-      return () => Buffer.concat(chunks).toString('utf8')
+      return () => (encoding === 'buffer' ? Buffer.concat(chunks) : Buffer.concat(chunks).toString('utf8'))
     }
     const stdout = capture(child.stdout)
     const stderr = capture(child.stderr)
-    boundTimer = setTimeout(() => { result.timedOut = true; endWait() }, timeout)
+    boundTimer = setTimeout(() => {
+      result.timedOut = true
+      // Git removes its lock files on SIGTERM.
+      if (leaveFinished) stop('SIGTERM')
+      else endWait()
+    }, timeout)
 
     await waitOver
     clearTimeout(boundTimer)
+    if (finished) return { ...result, stdout: stdout(), stderr: stderr() }
     const graceEnd = performance.now() + GROUP_EXIT_GRACE_MS
     result.groupGone = !signalGroup('SIGKILL')
     while (!result.groupGone && performance.now() < graceEnd) {
@@ -509,7 +568,7 @@ async function runWorkerGroup(args, { timeout, maxBuffer, ...options }) {
     clearTimeout(boundTimer)
     clearTimeout(forceTimer)
     clearTimeout(drainTimer)
-    for (const name of INTERRUPTS) process.off(name, onInterrupt)
+    interrupts.forward = null
   }
 }
 
@@ -546,9 +605,10 @@ export async function proveRetainedOrigin({
     }
   }
 
-  const closure = extractTrustedClosure(normalizedToolRepo, verifierRef)
-  let interrupt = null
+  const interrupts = holdInterrupts()
+  let closure = null
   try {
+    closure = await extractTrustedClosure(normalizedToolRepo, verifierRef, interrupts)
     const workerPath = join(closure.closureDir, WORKER_REL_PATH)
     const workerArgs = [
       workerPath,
@@ -564,15 +624,15 @@ export async function proveRetainedOrigin({
     ]
     if (findingId !== null) workerArgs.push('--finding', findingId)
     if (redactNarrative) workerArgs.push('--redact-narrative')
-    const res = await runWorkerGroup(workerArgs, {
+    const res = await runInGroup(process.execPath, workerArgs, {
       cwd: closure.closureDir,
       env: { ...childEnv(), TMPDIR: closure.workerTmpDir },
       maxBuffer: MAX_GIT_BUFFER,
       timeout: RECOVERY_WORKER_TIMEOUT_MS,
+      interrupts,
     })
-    interrupt = res.interrupt
-    const leftover = res.groupGone ? '' : '; some of its processes could not be ended'
-    if (interrupt) fail(`recovery for ${stage} round ${round} was interrupted by ${interrupt}${leftover}`)
+    const leftover = res.groupGone ? '' : LEFTOVER
+    if (interrupts.name) fail(`recovery for ${stage} round ${round} was interrupted by ${interrupts.name}${leftover}`)
     // Never echo the output of a worker that was stopped (Invariant 11).
     if (res.timedOut) {
       fail(`recovery for ${stage} round ${round} was stopped after ${RECOVERY_WORKER_TIMEOUT_MS}ms${leftover}`)
@@ -585,9 +645,8 @@ export async function proveRetainedOrigin({
     }
     return JSON.parse(res.stdout)
   } finally {
-    rmSync(closure.workDir, { recursive: true, force: true })
-    // The handlers are gone, so this ends the launcher as the signal would have.
-    if (interrupt) process.kill(process.pid, interrupt)
+    if (closure) rmSync(closure.workDir, { recursive: true, force: true })
+    await interrupts.release()
   }
 }
 
