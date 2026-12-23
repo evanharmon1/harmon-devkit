@@ -92,7 +92,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { applyVerification, evalPredicate } from "./ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs";
+import { applyVerification, computeVerdict, evalPredicate } from "./ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs";
 const target = { id: "challenge-r1-test-1", round: 1, path: "src/a.js", line: 12, provenance: "original", fingerprint: "new" };
 const repeat = { id: "challenge-r3-test-1", round: 3, path: "src/a.js", line: 12, provenance: "original", fingerprint: `repeat-of:${target.id}` };
 function check(disposition, ledger) {
@@ -109,7 +109,8 @@ for (const disposition of ["defer", "decline", "file"]) {
   assert.equal(check(disposition, null).status, "unverified");
 }
 assert.equal(check("fix", [{ round: 1, path: "src/a.js", added_lines: [12], deleted_lines: [] }]).status, "verified");
-assert.equal(check("fix", []).status, "unverified");
+assert.equal(check("fix", []).status, "corrected");
+assert.equal(check("fix", null).status, "unverified");
 
 // Follow verified repeat chain when a later repeat took a code-changing disposition (#2508, challenge-r4-codex-adversarial-1).
 for (const disp of ["fix", "restructure", "delete", "split"]) {
@@ -134,7 +135,8 @@ for (const disp of ["fix", "restructure", "delete", "split"]) {
     [{ round: 1, findings: [f1] }, { round: 2, findings: [f2] }, { round: 3, findings: [f3] }],
     [{ round: 2, path: "src/a.js", added_lines: [99], deleted_lines: [99] }],
   );
-  assert.equal(f3.fingerprintStatus, "unverified");
+  assert.equal(f3.fingerprintStatus, "corrected");
+  assert.equal(f3.verifiedFingerprint, "new");
   assert.equal(evalPredicate("repeat_after_fix", {}, { currentRound: { findings: [f3] } }), false);
 }
 {
@@ -168,6 +170,10 @@ try {
     const commit = (files, msg) => {
       for (const [rel, body] of Object.entries(files)) {
         const full = path.join(dir, rel);
+        if (body === null) {
+          rmSync(full);
+          continue;
+        }
         mkdirSync(path.dirname(full), { recursive: true });
         writeFileSync(full, body);
       }
@@ -227,7 +233,7 @@ try {
     { name: "ambiguous-duplicate-corrected", disp: "defer", p1: skillPath, l1: 11, b1: dupLines, p2: skillPath, l2: 12, b2: dupEdited, status: "corrected", fp: "new" },
     { name: "missing-line-anchor-corrected", disp: "defer", p1: skillPath, l1: 3216, b1: baseLines, p2: skillPath, l2: null, b2: belowEdited, status: "corrected", fp: "new" },
     { name: "no-rename-evidence-corrected", disp: "defer", p1: skillPath, l1: 3216, b1: baseLines, p2: "other.md", l2: 3216, b2: belowEdited, status: "corrected", fp: "new", extraFile: true },
-    { name: "fixed-target-stays-unverified", disp: "fix", p1: skillPath, l1: 3216, b1: baseLines, p2: skillPath, l2: 3216, b2: belowEdited, status: "unverified", fp: "repeat-of:challenge-r1-test-1" },
+    { name: "fixed-target-unchanged-line-corrected", disp: "fix", p1: skillPath, l1: 3216, b1: baseLines, p2: skillPath, l2: 3216, b2: belowEdited, status: "corrected", fp: "new" },
   ];
 
   for (const tc of cases) {
@@ -253,6 +259,236 @@ try {
       const c = corr.find((e) => e.finding_id === f2.id && e.field === "fingerprint");
       assert.ok(c && c.corrected === "new" && c.evidence.length > 0, `${tc.name}: expected correction record`);
       assert.equal(evalPredicate("repeat_after_fix", {}, { currentRound: { findings: [f2] } }), false, `${tc.name}: corrected claim must not trigger repeat_after_fix`);
+    }
+  }
+
+  // A repeat of a FIXED finding (#2520): verified only when Git proves that the
+  // cited line, mapped back through the later rounds, was written by that fix.
+  // `trees` are the files each round reviewed, so round N's fix is N -> N+1.
+  {
+    const rows = Array.from({ length: 30 }, (_, i) => `row ${i + 1} of the file\n`);
+    const splice = (lines, at, drop, ...add) => [...lines.slice(0, at - 1), ...add, ...lines.slice(at - 1 + drop)];
+    const top = ["new top a\n", "new top b\n", "new top c\n"];
+    const fixed = splice(rows, 12, 1, "the fix wrote this\n", "and also this\n");
+    const swapped = splice(rows, 12, 2, rows[12], rows[11]);
+    const at = (lines) => ({ "a.txt": lines.join("") });
+    const claim = (name, trees, finding, { damage, target: over = {}, middle = [], later = [], repoRoot, ledger: useLedger = true } = {}) => {
+      const r = makeRepo(`fixed-${name}`);
+      const heads = trees.map((files, i) => r.commit(files, `round ${i + 1}`));
+      const n = heads.length;
+      const history = heads.slice(1).flatMap((to, i) => r.ledgerBetween(i + 1, heads[i], to));
+      const first = { id: "challenge-r1-fixed-1", round: 1, path: "a.txt", line: 12, provenance: "original", fingerprint: "new", disposition: "fix", adjudicated_priority: "P1", ...over };
+      const last = { id: `challenge-r${n}-again-1`, round: n, path: "a.txt", provenance: "round:1", fingerprint: `repeat-of:${first.id}`, disposition: "defer", adjudicated_priority: "P1", ...finding };
+      damage?.({ dir: r.dir, heads, history });
+      const rounds = heads.map((head, i) => ({ round: i + 1, status: "complete", reviewedHead: head, findings: [first, ...middle, last, ...later].filter((f) => f.round === i + 1) }));
+      for (const round of rounds) for (const f of round.findings) f.reviewedHead = round.reviewedHead;
+      const corrections = applyVerification(rounds, useLedger ? history : null, { repoRoot: repoRoot ?? r.dir });
+      const why = corrections.find((c) => c.finding_id === last.id && c.field === "fingerprint")?.evidence ?? "";
+      return { last, why, rounds, head: heads.at(-1), dir: r.dir, repeats: evalPredicate("repeat_after_fix", {}, { currentRound: rounds.at(-1) }) };
+    };
+    const proven = (name, got, disposition = "fix") => {
+      assert.equal(got.last.fingerprintStatus, "verified", `${name}: verified`);
+      assert.equal(got.last.verifiedFingerprint, got.last.fingerprint, `${name}: keeps the claim`);
+      assert.equal(got.last.fingerprintTargetDisposition, disposition, `${name}: names what the fix was`);
+      assert.equal(got.repeats, got.last.fingerprint.startsWith("repeat-of:"), `${name}: repeat_after_fix`);
+    };
+    const refused = (name, got, because) => {
+      assert.equal(got.last.fingerprintStatus, "corrected", `${name}: corrected`);
+      assert.equal(got.last.verifiedFingerprint, "new", `${name}: becomes new`);
+      assert.ok(got.why.startsWith(`cannot prove "${got.last.fingerprint}"`), `${name}: names the claim: ${got.why}`);
+      assert.match(got.why, because, `${name}: says what was found`);
+      assert.ok(got.why.endsWith(`; corrected to "new"`), `${name}: says the outcome: ${got.why}`);
+      assert.equal(got.repeats, false, `${name}: never a repeat after a fix`);
+    };
+
+    // The line that fix wrote, where it was and after later rounds moved it.
+    proven("same-place", claim("same-place", [at(rows), at(fixed)], { line: 12 }));
+    const moved = [at(rows), at(fixed), at([...top, ...fixed])];
+    const provenRepeat = claim("lines-inserted-above", moved, { line: 15 });
+    proven("lines-inserted-above", provenRepeat);
+    proven("lines-deleted-above", claim("lines-deleted-above", [at(rows), at(fixed), at(fixed.slice(4))], { line: 8 }));
+    proven("two-later-rounds", claim("two-later-rounds", [...moved, at(splice([...top, ...fixed], 1, 5))], { line: 10 }));
+    proven("file-renamed-later", claim("file-renamed-later", [at(rows), at(fixed), { "a.txt": null, "b.txt": [...top, ...fixed].join("") }], { path: "b.txt", line: 15 }));
+    proven("file-renamed-by-the-fix", claim("file-renamed-by-the-fix", [at(rows), { "a.txt": null, "b.txt": fixed.join("") }], { path: "b.txt", line: 12 }));
+    // Accepted limit: another line that the same fix plainly wrote.
+    proven("elsewhere-in-that-fix", claim("elsewhere-in-that-fix", [at(rows), at(splice(fixed, 25, 1, "the same fix, elsewhere\n"))], { line: 25 }));
+
+    // The number matches a line that fix added, but it is another line now.
+    const wrongRepeat = claim("stale-number", moved, { line: 12 });
+    refused("stale-number", wrongRepeat, /round 1's own fix: line 12 at "a\.txt" was written by no round's fix/);
+    refused("rewritten-later", claim("rewritten-later", [at(rows), at(fixed), at(splice(fixed, 12, 1, "round two rewrote it\n"))], { line: 12 }), /line 12 at "a\.txt" was written by round 2's fix/);
+    refused("unchanged-line", claim("unchanged-line", [at(rows), at(fixed)], { line: 20 }), /was written by no round's fix/);
+    refused("fix-of-an-earlier-round", claim("fix-of-an-earlier-round", [at(rows), at(fixed), at(splice(fixed, 25, 1, "round two\n"))], { line: 12, fingerprint: "repeat-of:challenge-r2-mid-1" }, { middle: [{ id: "challenge-r2-mid-1", round: 2, path: "a.txt", line: 25, provenance: "original", fingerprint: "new", disposition: "fix", adjudicated_priority: "P1" }] }), /round 2's own fix: line 12 at "a\.txt" was written by round 1's fix/);
+
+    // A possible origin decides provenance, but it is no proof of a repeat.
+    const undecided = /decided, not proven .*round 1's fix is the latest that could have introduced this/;
+    for (const [name, tree, finding] of [
+      ["swapped-first", at(swapped), { line: 12 }],
+      ["swapped-second", at(swapped), { line: 13 }],
+      ["duplicated", at(splice(rows, 12, 1, rows[11], rows[11])), { line: 12 }],
+      ["no-line", at(fixed), { line: null }],
+    ]) {
+      const got = claim(name, [at(rows), tree], finding);
+      refused(name, got, undecided);
+      assert.equal(got.last.provenanceStatus, "verified", `${name}: its origin stays decided`);
+      assert.equal(got.last.verifiedProvenance, "round:1", `${name}: its origin stays round 1`);
+      assert.ok(got.last.provenanceReason, `${name}: its origin stays marked as decided`);
+    }
+    const twins = { "a.txt": rows.join(""), "twin.txt": rows.join("") };
+    refused("ambiguous-rename", claim("ambiguous-rename", [twins, { "a.txt": null, "twin.txt": null, "b.txt": fixed.join("") }], { path: "b.txt", line: 20 }), undecided);
+    refused("no-rename-evidence", claim("no-rename-evidence", [{ ...at(rows), "other.txt": "one\n" }, { ...at(fixed), "other.txt": "two\n" }], { path: "other.txt", line: 1 }), /line 1 at "other\.txt" comes from another file than "a\.txt" of round 1/);
+    refused("no-line-untouched", claim("no-line-untouched", [{ ...at(rows), "other.txt": "one\n" }, { ...at(fixed), "other.txt": "one\n" }], { path: "other.txt", line: null }), /the finding names no line, and "other\.txt" was written by no round's fix/);
+
+    // A path that is freed and used again: the fix wrote the line, but in
+    // another file than the one the named finding was about.
+    const others = rows.map((l) => `other ${l}`);
+    const otherFixed = splice(others, 12, 1, "unrelated fix\n").join("");
+    const two = { ...at(rows), "b.txt": others.join("") };
+    const freed = { "a.txt": null, "c.txt": fixed.join(""), "b.txt": otherFixed };
+    const elsewhere = /comes from another file than "a\.txt" of round 1/;
+    refused("path-reused", claim("path-reused", [two, freed, { "b.txt": null, "a.txt": otherFixed }], { line: 12 }), elsewhere);
+    refused("path-reused-shifted", claim("path-reused-shifted", [two, freed, { "b.txt": null, "a.txt": top.join("") + otherFixed }], { line: 15 }), elsewhere);
+
+    const supersedes = "supersedes:challenge-r1-fixed-1";
+    // A deferred finding whose later repeat was fixed is judged by that fix.
+    const deferred = { target: { disposition: "defer", adjudicated_priority: "P2" } };
+    const repaired = () => [{ id: "challenge-r2-mid-1", round: 2, path: "a.txt", line: 12, provenance: "original", fingerprint: "repeat-of:challenge-r1-fixed-1", disposition: "restructure", adjudicated_priority: "P1" }];
+    const chain = [at(rows), at([...rows, "end\n"]), at([...fixed, "end\n"]), at([...top, ...fixed, "end\n"])];
+    proven("chain-shifted", claim("chain-shifted", chain, { line: 15 }, { ...deferred, middle: repaired() }), "restructure");
+    refused("chain-stale-number", claim("chain-stale-number", chain, { line: 12 }, { ...deferred, middle: repaired() }), /round 2's own fix: line 12/);
+
+    // A fix that failed, and a second fix for a proven repeat of the finding: a
+    // claim may name any id of that defect, and either fix can have written the line.
+    const again = (id, round, line, names, disposition, more = {}) => ({ id, round, path: "a.txt", line, provenance: "original", fingerprint: `repeat-of:${names}`, disposition, adjudicated_priority: "P1", ...more });
+    const refixed = splice(fixed, 12, 1, "the second fix wrote this\n");
+    const twice = [at(rows), at(fixed), at(refixed), at([...top, ...refixed])];
+    const second = () => ({ middle: [again("challenge-r2-mid-1", 2, 12, "challenge-r1-fixed-1", "delete")] });
+    const namesFirst = claim("chain-names-first", twice.slice(0, 3), { line: 12 }, second());
+    proven("chain-names-first", namesFirst, "delete");
+    proven("chain-names-first-shifted", claim("chain-names-first-shifted", twice, { line: 15 }, second()), "delete");
+    proven("chain-names-last", claim("chain-names-last", twice, { line: 15, fingerprint: "repeat-of:challenge-r2-mid-1" }, second()), "delete");
+    proven("chain-line-of-the-first-fix", claim("chain-line-of-the-first-fix", twice, { line: 16 }, second()), "fix");
+    proven("chain-names-last-line-of-the-first-fix", claim("chain-names-last-line-of-the-first-fix", twice, { line: 16, fingerprint: "repeat-of:challenge-r2-mid-1" }, second()), "fix");
+    proven("chain-supersedes", claim("chain-supersedes", twice, { line: 15, fingerprint: "supersedes:challenge-r1-fixed-1" }, second()), "delete");
+    const thirdFix = splice(refixed, 12, 1, "the third fix wrote this\n");
+    const thrice = [at(rows), at(fixed), at(refixed), at(thirdFix), at([...top, ...thirdFix])];
+    const third = () => ({ middle: [...second().middle, again("challenge-r3-mid-1", 3, 12, "challenge-r2-mid-1", "restructure")] });
+    proven("chain-names-first-of-three", claim("chain-names-first-of-three", thrice, { line: 15 }, third()), "restructure");
+    proven("chain-names-middle-of-three", claim("chain-names-middle-of-three", thrice, { line: 15, fingerprint: "repeat-of:challenge-r2-mid-1" }, third()), "restructure");
+    // Rounds 2 and 3 both name round 1's finding. Whichever id round 5 names, the
+    // line of the third fix proves it, and so do the lines of the other two.
+    const siblings = () => ({ middle: [...second().middle, again("challenge-r3-mid-1", 3, 12, "challenge-r1-fixed-1", "restructure")] });
+    const spread = [at(rows), at(fixed), at(splice(fixed, 20, 1, "the second fix, elsewhere\n")), at(thirdFix.map((l, i) => (i === 19 ? "the second fix, elsewhere\n" : l)))];
+    const secondSpread = again("challenge-r2-mid-1", 2, 12, "challenge-r1-fixed-1", "delete");
+    const thirdSpread = again("challenge-r3-mid-1", 3, 12, "challenge-r1-fixed-1", "restructure");
+    for (const id of ["challenge-r1-fixed-1", "challenge-r2-mid-1", "challenge-r3-mid-1"]) {
+      proven(`siblings-name-${id}`, claim(`siblings-name-${id}`, thrice, { line: 15, fingerprint: `repeat-of:${id}` }, siblings()), "restructure");
+      for (const [line, disposition] of [[13, "fix"], [20, "delete"], [12, "restructure"]]) {
+        proven(`siblings-name-${id}-line-${line}`, claim(`siblings-name-${id}-line-${line}`, spread, { line, fingerprint: `repeat-of:${id}` }, { middle: [{ ...secondSpread }, { ...thirdSpread }] }), disposition);
+      }
+    }
+    // Two defects of one file stay two: round 2 fixed the other one.
+    const apart = (names) => ({ middle: [again("challenge-r1-other-1", 1, 25, "", "fix", { fingerprint: "new" }), again("challenge-r2-mid-1", 2, 25, names, "fix")] });
+    const pair = [at(rows), at(splice(fixed, 25, 1, "first fix of the other defect\n")), at(splice(fixed, 25, 1, "second fix of the other defect\n"))];
+    refused("two-defects", claim("two-defects", pair, { line: 25 }, apart("challenge-r1-other-1")), /round 1's own fix: line 25 at "a\.txt" was written by round 2's fix/);
+    proven("two-defects-names-the-other", claim("two-defects-names-the-other", pair, { line: 25, fingerprint: "repeat-of:challenge-r1-other-1" }, apart("challenge-r1-other-1")));
+    refused("supersedes-is-no-link", claim("supersedes-is-no-link", twice, { line: 15 }, { middle: [again("challenge-r2-mid-1", 2, 12, "", "fix", { fingerprint: "supersedes:challenge-r1-fixed-1" })] }), /round 1's own fix: line 15 at "a\.txt" was written by round 2's fix/);
+
+    // A finding that was left open: a fix made before it does not count, and
+    // without another one the check for an unresolved repeat decides.
+    const open = [at(rows), at(fixed), at([...fixed, "end\n"])];
+    const leftOpen = (disposition) => ({ middle: [again("challenge-r2-mid-1", 2, 12, "challenge-r1-fixed-1", disposition)] });
+    for (const disposition of ["defer", "decline", "file"]) {
+      const got = claim(`left-open-${disposition}`, open, { line: 12, fingerprint: "repeat-of:challenge-r2-mid-1" }, leftOpen(disposition));
+      assert.deepEqual([got.last.fingerprintStatus, got.last.fingerprintTargetDisposition, got.repeats], ["verified", disposition, false], `left-open-${disposition}: an unresolved repeat`);
+      const line13 = claim(`left-open-${disposition}-other-line`, open, { line: 13, fingerprint: "repeat-of:challenge-r2-mid-1" }, leftOpen(disposition));
+      refused(`left-open-${disposition}-other-line`, line13, /maps to a\.txt:13 in round 2, not a\.txt:12/);
+      // supersedes has no such check: with no fix of the defect nothing proves it,
+      // also when another fix of that round wrote the line. A fix of the defect does.
+      const noFix = claim(`left-open-${disposition}-supersedes`, [at(rows), at(fixed)], { line: 12, fingerprint: supersedes }, { target: { disposition } });
+      refused(`left-open-${disposition}-supersedes`, noFix, /^cannot prove "supersedes:challenge-r1-fixed-1": the named finding has no fix;/);
+      proven(`left-open-${disposition}-supersedes-fixed`, claim(`left-open-${disposition}-supersedes-fixed`, open, { line: 12, fingerprint: "supersedes:challenge-r2-mid-1" }, leftOpen(disposition)));
+      proven(`left-open-${disposition}-names-the-first`, claim(`left-open-${disposition}-names-the-first`, open, { line: 12 }, leftOpen(disposition)));
+    }
+    proven("chain-deferred-then-fixed-twice", claim("chain-deferred-then-fixed-twice", [at(rows), at([...rows, "end\n"]), at([...fixed, "end\n"]), at([...refixed, "end\n"])], { line: 13 }, { ...deferred, middle: [...repaired(), again("challenge-r3-mid-1", 3, 12, "challenge-r2-mid-1", "fix")] }), "restructure");
+    proven("chain-renamed", claim("chain-renamed", [at(rows), { "a.txt": null, "b.txt": fixed.join("") }, { "b.txt": refixed.join("") }], { path: "b.txt", line: 12 }, { middle: [again("challenge-r2-mid-1", 2, 12, "challenge-r1-fixed-1", "fix", { path: "b.txt" })] }));
+    // A finding that is not a proven repeat is no link of the chain.
+    refused("chain-unproven-link", claim("chain-unproven-link", twice, { line: 15 }, { middle: [again("challenge-r2-mid-1", 2, 20, "challenge-r1-fixed-1", "fix")] }), /round 1's own fix: line 15 at "a\.txt" was written by round 2's fix/);
+    refused("chain-declined-link", claim("chain-declined-link", twice, { line: 15 }, { middle: [again("challenge-r2-mid-1", 2, 12, "challenge-r1-fixed-1", "decline")] }), /round 1's own fix: line 15 at "a\.txt" was written by round 2's fix/);
+    refused("chain-neither-fix", claim("chain-neither-fix", twice, { line: 1 }, second()), /against round 1's or round 2's own fix: line 1 at "a\.txt" was written by round 3's fix/);
+
+    // supersedes gets the same proof, and never counts as a repeat after a fix.
+    proven("supersedes-shifted", claim("supersedes-shifted", moved, { line: 15, fingerprint: supersedes }));
+    refused("supersedes-stale-number", claim("supersedes-stale-number", moved, { line: 12, fingerprint: supersedes }), /was written by no round's fix/);
+
+    // Damaged history proves nothing. The claim is corrected, and the origin
+    // stays unverified, so the claim is never what makes such a round
+    // publishable. Line 12 is one that the change ledger alone would accept.
+    for (const [name, damage, because] of [
+      ["missing-head", ({ heads }) => { heads[0] = "3".repeat(40); }, /round 1's reviewed head could not be verified as a commit/],
+      ["grafted", ({ dir, heads }) => { mkdirSync(path.join(dir, ".git", "info"), { recursive: true }); writeFileSync(path.join(dir, ".git", "info", "grafts"), `${heads[1]}\n`); }, /grafted or unreadable/],
+      ["ledger-conflict", ({ history }) => { history[0].added_lines.push(29); }, /conflict with Git diff/],
+    ]) {
+      const got = claim(name, [at(rows), at(fixed)], { line: 12 }, { damage });
+      refused(name, got, because);
+      assert.equal(got.last.provenanceStatus, "unverified", `${name}: the origin still blocks the round`);
+    }
+
+    // Archived commits: only the change ledger is left, and it cannot follow a
+    // line that a later round's edit at or above it may have moved.
+    const archive = path.join(root, "fixed-archive");
+    mkdirSync(archive);
+    execFileSync("git", ["init", "-q", "-b", "main"], { cwd: archive, env: gitEnv });
+    const below = [at(rows), at(fixed), at(splice(fixed, 25, 1, "later, below\n"))];
+    proven("archived", claim("archived", below, { line: 12 }, { repoRoot: archive }));
+    refused("archived-moved", claim("archived-moved", moved, { line: 12 }, { repoRoot: archive }), /its region was later modified/);
+    refused("archived-other-line", claim("archived-other-line", below, { line: 5 }, { repoRoot: archive }), /was written by no round's fix/);
+    const blind = claim("no-ledger", [at(rows), at(fixed)], { line: 12 }, { ledger: false });
+    assert.equal(blind.last.fingerprintStatus, "unverified", "no-ledger: nothing is decided without a change ledger");
+    assert.equal(blind.repeats, false);
+
+    // The stage exit: the same P1 on the same history ends the stage when the
+    // repeat is proven, and does not when the claim was corrected.
+    const convergence = { converged: { kind: "all", list: [{ predicate: "no_gating_findings" }] }, diverging: { kind: "any", list: [{ predicate: "repeat_after_fix" }] } };
+    const outcome = ({ rounds, head, dir }) => computeVerdict({ stage: "challenge", rounds, convergence, cap: 9, minRounds: 1, currentHead: head, ancestryOpts: { headsMap: null, repoRoot: dir } }).outcome;
+    assert.equal(outcome(provenRepeat), "diverging");
+    assert.equal(outcome(namesFirst), "diverging");
+    assert.equal(outcome(wrongRepeat), "continue");
+
+    // A named finding that was left open while its defect was fixed: first the
+    // proof by a fix, its own round's included, then the unresolved check.
+    const ended = (lines, ...more) => at([...lines, ...more]);
+    const beside = splice(rows, 13, 1, "the fix changed only this\n");
+    for (const disposition of ["defer", "decline", "file"]) {
+      const open = again("challenge-r2-mid-1", 2, 12, "challenge-r1-fixed-1", disposition);
+      const naming = (line) => ({ line, fingerprint: "repeat-of:challenge-r2-mid-1" });
+
+      // Round 2 reported it twice, left one report open and fixed the other.
+      const sameRound = () => ({ middle: [{ ...open }, again("challenge-r2-mid-2", 2, 12, "challenge-r1-fixed-1", "fix")] });
+      // Round 3 fixed a sibling, and that fix wrote the line.
+      const sibling = () => ({ middle: [{ ...open }, again("challenge-r3-mid-1", 3, 12, "challenge-r1-fixed-1", "delete")] });
+      const later = [at(rows), at(fixed), ended(fixed, "end\n"), ended(refixed, "end\n"), ended([...top, ...refixed], "end\n")];
+      for (const [name, trees, line, by, fixedAs] of [
+        ["fixed-in-its-round", twice.slice(0, 3), 12, sameRound, "fix"],
+        ["fixed-in-its-round-shifted", twice, 15, sameRound, "fix"],
+        ["sibling-fixed-later", later.slice(0, 4), 12, sibling, "delete"],
+        ["sibling-fixed-later-shifted", later, 15, sibling, "delete"],
+      ]) {
+        const got = claim(`${name}-${disposition}`, trees, naming(line), by());
+        proven(`${name}-${disposition}`, got, fixedAs);
+        assert.equal(outcome(got), "diverging", `${name}-${disposition}: exit`);
+      }
+
+      // The same sibling's fix left the line alone: the finding recurs unchanged.
+      const untouched = [at(rows), ended(rows, "end\n"), ended(rows, "end\n", "end 2\n"), ended(beside, "end\n", "end 2\n"), ended([...top, ...beside], "end\n", "end 2\n")];
+      const spared = () => ({ target: { disposition: "defer", adjudicated_priority: "P2" }, ...sibling() });
+      for (const [name, trees, line] of [["spared", untouched.slice(0, 4), 12], ["spared-shifted", untouched, 15]]) {
+        const got = claim(`${name}-${disposition}`, trees, naming(line), spared());
+        assert.deepEqual([got.last.fingerprintStatus, got.last.verifiedFingerprint, got.last.fingerprintTargetDisposition, got.repeats], ["verified", "repeat-of:challenge-r2-mid-1", disposition, false], `${name}-${disposition}: an unresolved repeat`);
+        assert.equal(outcome(got), "continue", `${name}-${disposition}: exit`);
+      }
+      proven(`spared-changed-line-${disposition}`, claim(`spared-changed-line-${disposition}`, untouched.slice(0, 4), naming(13), spared()), "delete");
+      refused(`spared-neither-${disposition}`, claim(`spared-neither-${disposition}`, untouched.slice(0, 4), naming(20), spared()), /against round 3's own fix: line 20 at "a\.txt" was written by no round's fix; nor as an unresolved repeat: line 20 at "a\.txt" maps to a\.txt:20 in round 2, not a\.txt:12;/);
     }
   }
 

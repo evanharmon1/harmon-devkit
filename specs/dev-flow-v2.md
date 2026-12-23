@@ -401,9 +401,18 @@ where it can be tested:
   on their own. So a mistaken assertion cannot force or hide a
   provenance-based divergence, and a self-feeding trajectory still shows in
   the counts.
-- A finding's identity is stable across the fix that addresses it: a
-  round-2 recurrence of a round-1 finding is detected as a repeat whether or
-  not the fix rewrote the implicated lines.
+- A finding's identity is stable across the fix that addresses it, also when
+  the fix rewrote the implicated lines and later rounds moved them. A
+  `repeat-of` a fixed finding, and every `supersedes`, is `verified` only when
+  the history proves that the cited line, mapped back through the later
+  rounds, was written in the same file by a fix of that defect: all findings
+  joined by verified `repeat-of` links are one defect, whichever of them the
+  claim names. Otherwise it is `corrected` to `new` with
+  the reason recorded, so it can be published and never counts as a repeat
+  after a fix. A `repeat-of` a finding that was left open is first tried
+  against a fix of the defect from that finding's round or later, and then as
+  an unresolved repeat of an unchanged line. A decided origin is no such
+  proof. Without a change ledger the claim stays `unverified`.
 - One fix commit per round, so "round N's fix" is one commit.
 - **Required test cases**, carried from these reviews: a finding on a line
   deleted by the fix; a finding on an unchanged helper exposed by a fix; a
@@ -483,8 +492,10 @@ is clean, which is where omator#397 would have been stopped.
 - `repeat_after_fix()` — true when any current-round finding is
   `repeat-of:<id>` (verified, or a script-detected repeat) where `<id>`'s
   adjudicated disposition **changed the code** — `fix`, `restructure`,
-  `delete`, or `split` — in an earlier round. (A repeat after `decline` is
-  the finding producer disagreeing, not the loop feeding on itself.)
+  `delete`, or `split` — in an earlier round, or where the fix of any other
+  finding of the same defect proves the claim, also when `<id>` itself was
+  left open. (A repeat after `decline` that no fix proves is the finding
+  producer disagreeing, not the loop feeding on itself.)
 
 Boundary fixtures for each — empty current round, a single round, a
 denominator of zero, a repeat whose original was `decline`d — ship with the

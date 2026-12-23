@@ -1216,7 +1216,7 @@ console.log('PASS: wrong destinations, unbound/stale/malformed plans, and canoni
 // - Invariant 11: recovery comment MUST be the JSON fence alone (prose / round-table refused)
 // - Invariant 9: reserved recovery comment replays cleanly after default branch advances
 // - AC 6: fixture modelled on run-2024-record-unlisted-models challenge round 2 publishes cleanly
-// - AC 7: fixture modelled on run-2502-gate-run-budget challenge round 3 refuses cleanly
+// - #2520: a round whose repeat of a fixed finding is not proven publishes with the claim corrected
 {
   const shiftWriter=join(consumer,'dev-flow-support/assets/run-record.mjs');
   const shiftRecorder=join(consumer,'review/assets/record-pass.sh');
@@ -1670,7 +1670,7 @@ console.log('PASS: wrong destinations, unbound/stale/malformed plans, and canoni
   invoke(2,'narrative_redaction is only permitted with recovery');
   assert.equal(read(data).posts,0);
 
-  // Recovery in `outcome: 'verification'` window (round 3 received awaiting adjudication) + AC 7 refusal through post-evidence.sh.
+  // Recovery in `outcome: 'verification'` window (round 3 received awaiting adjudication), then round 3 itself: a repeat of a fixed finding that is not proven.
   const sr3f={id:`review-r3-${shiftFinder}-1`,path:'shifted.mjs',line:22,class:'hardening',provenance:'original',fingerprint:`repeat-of:review-r1-${shiftFinder}-1`,priority:'P2',recommended_disposition:'defer',evidence:'unproven repeat of fixed finding'};
   {
     const pf3Pre=join(tmp,'sp-r3-pre.pass.json');
@@ -1695,24 +1695,50 @@ console.log('PASS: wrong destinations, unbound/stale/malformed plans, and canoni
     const r3Fin=spawnSync(evidenceShell,[shiftRecorder,'--repo-root',shiftRepo,'--slate',shiftSlate,'--session','shift-session','--run-id',shiftRunId,'--pass',pf3Pre,'--head',sh2,'--policy',join(shiftRepo,'.devflow.toml'),'--exit-engine',shiftExit,'--adjudication',af3],{cwd:shiftRepo,env:{...env,RUN_RECORD_OWNER_TOKEN:shiftToken},encoding:'utf8'});
     assert.ok([0,20].includes(r3Fin.status),r3Fin.stdout+r3Fin.stderr);
   }
-  assert.equal(read(join(shiftDir,'verdict.json')).verified_findings.find((f)=>f.id===sr3f.id).fingerprint_status,'unverified');
+  // The legacy verifier leaves the round open. A made-up attribution is refused,
+  // and the round is recovered with the claim corrected (harmon-devkit#2520).
+  const sr3Verdict=()=>read(join(shiftDir,'verdict.json')).verified_findings.find((f)=>f.id===sr3f.id);
+  assert.ok([sr3Verdict().provenance_status,sr3Verdict().fingerprint_status].includes('unverified'));
   const m3={run_id:shiftRunId,stage:'review',round:3,sequence:1,destination:'issue'};
   put(sMarkerFile,m3);
-  writeProj({
+  const round3={
     run_id:shiftRunId,stage:'review',round:3,reviewed_head:sh2,
     passes:[read(join(shiftDir,'passes',`review-r3-${shiftFinder}.json`))],
     adjudication:read(join(shiftDir,'adjudications/review-r3.json')),
     findingAttributions:[{id:sr3f.id,provenance:'original',provenance_status:'verified',fingerprint:'new',fingerprint_status:'corrected'}],
-    recovery:shiftProof.projection.recovery,
-  });
-  put(shiftState,{version:1,cursor:null,actions:[]});
-  put(data,{monitor:shiftState,head:sh2,posts:0,comments:[],endpoints:[],login:'writer'});
-  invoke(2,sr3f.id,shiftPoster,[
-    '--repo','example/repo','--repo-root',shiftRepo,'--tool-repo',pubToolRepo,'--run',shiftRunFile,'--branch','fix-shift-pub',
-    '--generation',String(shiftIdent.generation),'--active-state',shiftIdent.active_state_path,'--head',sh2,
-    '--actor-id','12345','--role','reviewer','--finder',shiftFinder,'--issue','1',
-    '--marker-file',sMarkerFile,'--body-file',sBodyFile,'--scratch-dir',tmp]);
+  };
+  const savedShiftRun=readFileSync(shiftRunFile);
+  const resetRound3=()=>{
+    rmSync(join(shiftDir,'evidence-issue-review-r3-s1.body.md'),{force:true});
+    writeFileSync(shiftRunFile,savedShiftRun); put(shiftState,{version:1,cursor:null,actions:[]});
+    put(data,{monitor:shiftState,head:sh2,posts:0,comments:[],nextId:213,endpoints:[],login:'writer'});
+  };
+  resetRound3(); writeProj({...round3,recovery:shiftProof.projection.recovery});
+  invoke(2,'recovery projection does not match freshly re-derived trusted-closure projection',shiftPoster,pubArgs());
   assert.equal(read(data).posts,0); assert.equal(read(shiftState).actions.length,0);
+
+  const r3ProofRes=spawnSync('node',[shiftProver,'--repo-root',shiftRepo,'--tool-repo',pubToolRepo,'--run',shiftRunFile,'--stage','review','--round','3','--head',sh2],{cwd:shiftRepo,env,encoding:'utf8'});
+  assert.equal(r3ProofRes.status,0,r3ProofRes.stderr);
+  const r3Proof=JSON.parse(r3ProofRes.stdout);
+  assert.deepEqual(r3Proof.projection.findingAttributions.map((f)=>[f.id,f.fingerprint,f.fingerprint_status]),[[sr3f.id,'new','corrected']]);
+  assert.match(r3Proof.recovered_findings[0].fingerprint_correction_reason,/against round 1's own fix: line 22 at "shifted\.mjs" was written by no round's fix; corrected to "new"$/);
+  resetRound3(); writeProj(r3Proof.projection);
+  invoke(0,'',shiftPoster,pubArgs());
+  assert.equal(read(data).posts,1);
+
+  // Under the current verifier the same round publishes the ordinary way.
+  writeFileSync(shiftRunFile,savedShiftRun);
+  const r3Now=spawnSync(evidenceShell,[shiftRecorder,'--repo-root',shiftRepo,'--slate',shiftSlate,'--session','shift-session','--run-id',shiftRunId,'--pass',join(shiftDir,'passes',`review-r3-${shiftFinder}.json`),'--head',sh2,'--policy',join(shiftRepo,'.devflow.toml')],{cwd:shiftRepo,env:{...env,RUN_RECORD_OWNER_TOKEN:shiftToken},encoding:'utf8'});
+  assert.ok([0,20].includes(r3Now.status),r3Now.stdout+r3Now.stderr);
+  assert.deepEqual([sr3Verdict().provenance_status,sr3Verdict().fingerprint_status,sr3Verdict().verified_fingerprint],['verified','corrected','new']);
+  round3.exit=read(join(shiftDir,'verdict.json'));
+  resetRound3(); writeProj(round3);
+  invoke(2,`projection finding ${sr3f.id} disagrees with governing verified provenance/fingerprint`,shiftPoster,pubArgs());
+  assert.equal(read(data).posts,0);
+  round3.passes[0].payload.findings[0].fingerprint='new';
+  resetRound3(); writeProj(round3);
+  invoke(0,'',shiftPoster,pubArgs());
+  assert.equal(read(data).posts,1);
   console.log('PASS (Invariant 11 / recovery publication): post-evidence.sh enforces fence-alone recovery comments, binds trusted-closure recovery (default + pinned), preserves retained bytes, authenticates with harvester, and refuses tampered/forged/historical-exit projections');
 
   // AC 6: Fixture modelled on run-2024-record-unlisted-models challenge round 2 (5 unverified findings on advanced lane) publishes.

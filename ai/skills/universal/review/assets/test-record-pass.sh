@@ -1547,8 +1547,8 @@ exec '${realGit}' "$@"
   // 2b. AC 7: Fixture modelled on run-2502-gate-run-budget challenge round 3:
   //     challenge round 2 finding on ai/schemas/plan.schema.json adjudicated `fix`,
   //     challenge round 3 finding on ai/skills/universal/dev-flow-support/assets/run-record.mjs
-  //     asserting `repeat-of` naming that fixed finding -> refused cleanly naming finding and reason,
-  //     agreeing with dev-flow-exit.mjs (fixed-target-stays-unverified).
+  //     asserting `repeat-of` naming that fixed finding -> corrected to `new` with the reason (#2520),
+  //     so the round is not stuck and recovery has nothing to do.
   {
     const r2502Repo = join(tmp, 'run-2502-model-repo');
     mkdirSync(r2502Repo);
@@ -1610,22 +1610,23 @@ exec '${realGit}' "$@"
     rg('add', '.'); rg('commit', '-qm', 'fix: r2 schema');
     const h3 = rg('rev-parse', 'HEAD');
 
-    // Round 3: finding in run-record.mjs asserting repeat-of the fixed r2 schema finding -> exit engine leaves it unverified, recovery refuses cleanly!
+    // Round 3: finding in run-record.mjs asserting repeat-of the fixed r2 schema finding -> the exit engine corrects the claim, recovery finds nothing open.
     const r3f = { id: `challenge-r3-${cFinder}-1`, path: 'ai/skills/universal/dev-flow-support/assets/run-record.mjs', line: 3, class: 'correctness', provenance: 'round:1', fingerprint: `repeat-of:${r2f.id}`, priority: 'P2', recommended_disposition: 'defer', evidence: 'unprovable repeat of fixed r2-6' };
     const rec2502R3 = rec2502(3, h3, [r3f], 'defer');
     assert.ok([0, 20, 25].includes(rec2502R3.status), `r3 exit ${rec2502R3.status}: ${rec2502R3.stdout}${rec2502R3.stderr}`);
-    assert.equal(read(join(dir2502, 'verification.challenge.json')).verified_findings.find((f) => f.id === r3f.id).fingerprint_status, 'unverified');
+    const ver2502 = read(join(dir2502, 'verification.challenge.json'));
+    const got2502 = ver2502.verified_findings.find((f) => f.id === r3f.id);
+    assert.deepEqual([got2502.fingerprint_status, got2502.verified_fingerprint], ['corrected', 'new']);
+    assert.match(ver2502.corrections.find((c) => c.finding_id === r3f.id && c.field === 'fingerprint').evidence, /against round 2's own fix: line 3 at .* was written by round 1's fix/);
     const before2502 = hash(dir2502);
     const res2502 = spawnSync(process.execPath, [
       prover, '--repo-root', r2502Repo, '--tool-repo', toolRepo, '--run', join(dir2502, 'run.json'),
       '--stage', 'challenge', '--round', '3', '--head', h3,
     ], { cwd: r2502Repo, env, encoding: 'utf8' });
     assert.equal(res2502.status, 2);
-    assert.match(res2502.stderr, new RegExp(r3f.id));
-    assert.match(res2502.stderr, /disposition "fix"/);
-    assert.match(res2502.stderr, /lacks ledger fix proof/);
+    assert.match(res2502.stderr, /no unverified findings in challenge-r3/);
     assert.equal(hash(dir2502), before2502, 'refusal must not mutate retained files');
-    console.log('PASS (AC 7): fixture modelled on run-2502-gate-run-budget challenge round 3 refuses cleanly naming the finding and fixed-target reason');
+    console.log('PASS (AC 7): fixture modelled on run-2502-gate-run-budget challenge round 3 corrects the unproven repeat of a fixed finding and leaves nothing to recover');
   }
 
   // 3. All 7 edge cases + Invariant 7:

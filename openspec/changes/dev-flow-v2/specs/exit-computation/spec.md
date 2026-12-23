@@ -201,6 +201,12 @@ disappearing from total counts.
 - **WHEN** a finding names a path that is or contains a symbolic link, a path that is not in the reviewed tree, or a line the path does not have
 - **THEN** computation uses the latest round whose fix changed anything, and the citation alone never proves `original`
 
+#### Scenario: A finding claims to repeat a fixed finding
+
+- **WHEN** a finding claims `repeat-of` a finding whose disposition changed code, or claims `supersedes`
+- **THEN** the claim is verified only if the origin of its line, mapped back through the later rounds, is proven to be, in the same file, the fix of any finding that verified `repeat-of` links join to the named one, and is otherwise corrected to `new` with the reason recorded
+- **AND** a `repeat-of` a finding that was left open is tried first against such a fix from that finding's round or later, and then as an unresolved repeat of an unchanged line
+
 #### Scenario: Unreadable or incomplete history prevents mechanical attribution
 
 - **WHEN** history is missing, grafted or in conflict with the change ledger, or Git fails or answers incompletely
@@ -211,13 +217,14 @@ disappearing from total counts.
 Divergence predicates SHALL evaluate only adjudicated P0/P1 findings and SHALL
 detect verified provenance share, strictly rising gating-finding counts with a
 verified round-provenance guard, and repeats after a code-changing disposition.
-A repeat after `decline` SHALL NOT count as a repeat after fix. A diverging
+A repeat after `decline` SHALL NOT count as a repeat after fix, unless the fix
+of another finding of the same defect proves the claim. A diverging
 stage SHALL permit only `delete` or `restructure` dispositions on the
 round-provenance findings; otherwise it SHALL stop with a blocker.
 
 #### Scenario: A fixed finding repeats
 
-- **WHEN** a current finding is verified as a repeat of an earlier finding whose disposition changed code
+- **WHEN** a current finding is verified as a repeat by the fix of the finding it names, or of any other finding of the same defect
 - **THEN** the repeat-after-fix predicate is true even if the fix rewrote or renamed the implicated line
 
 #### Scenario: Divergence is answered with another hardening fix
