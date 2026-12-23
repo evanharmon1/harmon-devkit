@@ -342,7 +342,7 @@ Give the receipt a runner's published file, or a file holding the exact text a
 role agent returned. Never repair, complete, or unwrap that text. Only the
 dispatcher knows whom it asked: before the file goes to the receipt, it
 compares every fact the finder had to copy, the producer included, with what it
-supplied. A difference is a refusal with nothing recorded.
+supplied. A difference is a refusal: no receipt is written.
 
 - **A receipted pass stands** for its stage, round, and slot. Nothing replaces
   it, and the slot is not failed. Resume an interrupted recording with that
@@ -350,8 +350,9 @@ supplied. A difference is a refusal with nothing recorded.
 - **Otherwise act on the cause a refusal names.** Only when the envelope itself
   is refused, for its form or for facts that differ from the dispatch, hand the
   refusal text back to the same role agent, once, for a whole new envelope. If
-  that is refused too, the slot counts as unavailable. Correct a caller's own
-  error, such as a wrong policy file or token, and record the same envelope.
+  that is refused too, the slot counts as unavailable, and the retry and
+  fallback rules above apply. Correct a caller's own error, such as a wrong
+  policy file or token, and record the same envelope.
 
 Only a receipted pass enters verification below. A pass you have not receipted
 is an **orphan**: it is never evidence, the exit

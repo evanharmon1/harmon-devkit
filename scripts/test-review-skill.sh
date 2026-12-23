@@ -295,6 +295,7 @@ for text in 'The role agents assemble the pass for every `labelled-text` finder'
     'it compares every fact the finder had to copy, the producer included' \
     '**A receipted pass stands** for its stage, round, and slot.' \
     '**Otherwise act on the cause a refusal names.** Only when the envelope itself is refused' \
+    'the slot counts as unavailable, and the retry and fallback rules above apply' \
     'the fallback list, which only `record-pass.sh` checks' \
     'a finder without a clock copies that time into `produced_at`' \
     '{"kind": "pass", "file": "<stage>-r<round>-<slot>"}' 'is an **orphan**' \
