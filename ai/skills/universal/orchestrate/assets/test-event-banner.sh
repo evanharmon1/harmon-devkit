@@ -176,7 +176,7 @@ check('the skill names the five events and forbids composing a banner', () => {
   assert.deepEqual(rows, Object.entries(CASES).map(([event, [sign]]) => [event, sign === '+' ? 'green' : 'red']))
   assert.match(section, /Never compose, edit or\s+imitate a banner by hand/)
   assert.match(section, /the detail never stands on a command line/)
-  assert.match(section, /event-banner\.mjs \\\n {2}--event <event> --detail-file <path> --url <full-url>\n/)
+  assert.match(section, /event-banner\.mjs \\\n {2}--event <event> --detail-file "<path>" --url "<full-url>"\n/)
 })
 
 if (failed) { console.log(`${failed} check(s) failed`); process.exitCode = 1 } else console.log('=== All event-banner tests passed ===')

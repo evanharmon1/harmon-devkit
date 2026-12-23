@@ -2030,7 +2030,7 @@ file tool, and pass the path.
 
 ```sh
 node <orchestrate-skill-dir>/assets/event-banner.mjs \
-  --event <event> --detail-file <path> --url <full-url>
+  --event <event> --detail-file "<path>" --url "<full-url>"
 ```
 
 Post the output unchanged: a `diff` block of fixed art, the detail as one code
