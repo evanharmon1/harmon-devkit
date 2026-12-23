@@ -115,6 +115,10 @@ try {
   const requests = (flag) => extra.filter((_, i) => i % 2 === 1 && extra[i - 1] === flag);
   const selection = reader.applyFinderSelection(resolution, requests('--add-finder'), requests('--select-finder'));
   if (selection.error) fail(`invalid finder selection: ${selection.error}`);
+  // The exit engine counts a substitute only from this policy's own fallback
+  // chain. A receipted pass it does not count would block the slot for good.
+  const { finder } = envelope.payload, fallbacks = resolution.stages?.[stage]?.finder_fallbacks ?? [];
+  if (finder !== slot && !fallbacks.includes(finder)) fail(`finder ${finder} is not a configured ${stage} fallback for slot ${slot} (${fallbacks.join(', ') || 'none'})`);
   // All input refusals above precede the first writer invocation. Receipt and
   // adjudication publication, including replay, belong to the shared writer.
   const writer = (command, ...a) => execute(process.execPath, [join(support, 'run-record.mjs'), command, '--slate', o.slate, '--session', o.session, '--run-id', record.run_id, ...a], [0], { ...process.env, RUN_RECORD_OWNER_TOKEN: token });

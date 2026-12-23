@@ -258,12 +258,23 @@ for role in challenger reviewer; do
     agent="ai/agents/$role.md"
     grep -Fq "ai/schemas/result.$role.schema.json" "$agent" ||
         fail "$role does not name its result schema"
-    grep -Fq 'Resolving the assets' "$agent" ||
-        fail "$role does not reference the named dev-flow-support asset resolution rule"
-    grep -Fq 'DEV_FLOW_SUPPORT' "$agent" ||
-        fail "$role does not resolve \$DEV_FLOW_SUPPORT before validating"
-    grep -Fq 'validate-result-schemas.mjs" envelope ... --receipt' "$agent" ||
-        fail "$role does not validate its full result envelope before handoff"
+    # harmon-devkit#787: a finder without a shell can fulfil this contract. It
+    # returns the envelope; the owner of the run record validates it.
+    for text in 'Resolving the assets' 'DEV_FLOW_SUPPORT' 'validate-result-schemas'; do
+        ! grep -Fq "$text" "$agent" ||
+            fail "$role is told to run the validator, which needs a shell: $text"
+    done
+    agent_flat="$(tr '\n' ' ' <"$agent" | tr -s '[:space:]' ' ')"
+    for text in "Return one complete \`result.$role\` envelope with nothing around it" \
+        'a bare payload is not a result' \
+        'otherwise the timestamp your dispatch supplies' \
+        'the observed effort of each Codex run (as `invocation_observations`)' \
+        'The owner of the run record validates it when it is receipted.'; do
+        case "$agent_flat" in
+        *"$text"*) ;;
+        *) fail "$role is missing the result contract: $text" ;;
+        esac
+    done
     grep -Fq 'validated finding records' "$agent" ||
         fail "$role cannot compare finding provenance across rounds"
     # harmon-devkit#941 challenge round 5 (maintainer decision): the role
@@ -279,6 +290,14 @@ for text in 'The role agents assemble the pass for every `labelled-text` finder'
     'Envelope mode is an additional producer, where it publishes.' \
     'Codex envelope mode currently fails closed' 'harmon-devkit#1365' \
     'Append the pass receipt, then verify.' 'never writes `run.json`' \
+    'One command decides whether a pass is accepted: `dev-flow-support/assets/run-record.mjs receipt`, run by the owner of the run record' \
+    'Never repair, complete, or unwrap that text.' \
+    'it compares every fact the finder had to copy, the producer included' \
+    '**A receipted pass stands** for its stage, round, and slot.' \
+    '**Otherwise act on the cause a refusal names.** Only when the envelope itself is refused' \
+    'the slot counts as unavailable, and the retry and fallback rules above apply' \
+    'the fallback list, which only `record-pass.sh` checks' \
+    'a finder without a clock copies that time into `produced_at`' \
     '{"kind": "pass", "file": "<stage>-r<round>-<slot>"}' 'is an **orphan**' \
     'never delete or overwrite that file' 'a pre-existing destination is a refusal, never an overwrite'; do
     case "$skill_flat" in
@@ -289,6 +308,9 @@ done
 case "$skill_flat" in
 *'The finder invocation in envelope mode is the dispatched role'*)
     fail "review skill still makes envelope mode the only producer"
+    ;;
+*'re-validate it with the same'* | *'Persist each immutable accepted result'*)
+    fail "review skill names a second owner beside the receipt (harmon-devkit#787)"
     ;;
 esac
 implement_flat="$(tr '\n' ' ' <ai/skills/universal/implement/SKILL.md | tr -s '[:space:]' ' ')"

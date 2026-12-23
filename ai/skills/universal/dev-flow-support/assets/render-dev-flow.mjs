@@ -141,6 +141,7 @@ import { fileURLToPath } from 'node:url'
 import { createSchemaValidator } from './lib/json-schema-subset.mjs'
 import { authorizedCeiling, isAuthorizedOverCap, integrationCycleAccounting, validateCapAuthorizations, contiguousRounds } from './lib/cap-authorizations.mjs'
 import { carriedFindings, carriedPriorityLabel, directiveLabel, exhaustedRounds, replayDirectives } from './lib/directives.mjs'
+import { glyphsById } from './lib/glyph-legend.mjs'
 
 // The package's OWN schema copy, resolved from this file's location — never a
 // repository-root `ai/schemas`. A vendored consumer has no `ai/` tree, and the
@@ -1795,7 +1796,7 @@ function renderDirectives(record) {
   return lines.join('\n')
 }
 
-const STAGE_GLYPH = { implement: '🔨', verify: '🧪', challenge: '⚔️', review: '🔍', security: '🛡️', integration: '🚢' }
+const STAGE_GLYPH = glyphsById('stages')
 
 function renderStageLedger(record) {
   if (!record.run) fail('stage-ledger requires run.json in the record directory')

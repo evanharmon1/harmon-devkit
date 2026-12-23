@@ -625,10 +625,9 @@ A `.mjs` asset uses a path relative to its own file for the same reason.
 ## Resolving the assets from an agent file
 
 The section above is for another skill's *script* resolving this package via
-`$0` / `import.meta.url`. An **agent file** (`ai/agents/reviewer.md`,
-`ai/agents/challenger.md`, `ai/agents/integrator.md`) has no such anchor — it
-is prose run by an LLM in a shell, not a script with a physical location of
-its own — so it must resolve this package's `assets/` the same way
+`$0` / `import.meta.url`. An **agent file** (`ai/agents/integrator.md`) has no
+such anchor — it is prose run by an LLM in a shell, not a script with a
+physical location of its own — so it must resolve this package's `assets/` the same way
 `devflow-policy.mjs` resolves its own vendored copy: probe, in order, the
 vendored skill layouts that `CLOSURE_READER_PATHS`
 (`assets/devflow-policy.mjs`) carries — `ai/skills/universal/`, then

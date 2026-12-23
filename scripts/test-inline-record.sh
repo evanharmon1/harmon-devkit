@@ -276,7 +276,20 @@ const passFile = (name, value) => {
 }
 const challengeFinder = policy.stages.challenge.finders[0]
 const reviewFinder = policy.stages.review.finders[0]
-const challengePass = passFile('challenge-r1', envelope('challenger', 'challenge', 1, challengeFinder, []))
+// What a finder without a shell hands over (harmon-devkit#787): one complete
+// envelope as plain text, unvalidated, with the time its dispatch supplied.
+// The caller writes that text to a file unchanged.
+const dispatchedAt = now()
+const returned = JSON.stringify(envelope('challenger', 'challenge', 1, challengeFinder, [], { produced_at: dispatchedAt }))
+const textFile = (name, text) => {
+  const file = join(scratch, `${name}.json`)
+  writeFileSync(file, text)
+  return file
+}
+const challengePass = textFile('challenge-r1', returned)
+const contents = (dir) => readdirSync(dir, { recursive: true, withFileTypes: true }).filter((e) => e.isFile())
+  .map((e) => join(e.parentPath ?? e.path, e.name)).sort().map((file) => [file, readFileSync(file, 'base64')])
+const untouched = contents(record)
 
 // The receipt invariant: a completed pass for a configured slot of the
 // active stage's next unadjudicated round, of the branch head, produced
@@ -288,6 +301,17 @@ const inadmissible = [
     new RegExp(`producer tier "economy" is below the run's resolved challenger tier ${policy.roles.challenger.tier}`)],
   ['blocked', envelope('challenger', 'challenge', 1, challengeFinder, [], { status: 'blocked' }), /status is "blocked"/],
   ['unconfigured slot', envelope('challenger', 'challenge', 1, 'not-a-finder', []), /slot not-a-finder is not a configured challenge finder/],
+  // Receipted, each of these would block its slot for good: the exit engine
+  // never counts it and the slot's own pass is then refused (harmon-devkit#787).
+  ...[
+    ['wrong finder', { finder: 'nobody' }],
+    ['wrong finder for another slot', { finder: 'nobody', substitutes_for: reviewFinder }],
+    ['own finder as a substitute', { substitutes_for: challengeFinder }],
+  ].map(([name, fields]) => {
+    const value = envelope('challenger', 'challenge', 1, challengeFinder, [])
+    Object.assign(value.payload, fields)
+    return [name, value, new RegExp(`finder ${value.payload.finder}.* does not fill slot ${challengeFinder}`)]
+  }),
   ['unsafe slot', envelope('challenger', 'challenge', 1, '../escape', []), /do not form a safe file name/],
   ['skipped round', envelope('challenger', 'challenge', 2, challengeFinder, []), /next unadjudicated challenge round is 1/],
   ['foreign head', envelope('challenger', 'challenge', 1, challengeFinder, [], { reviewed: base }), /reviewed [0-9a-f]{40}, not 1-solo's head/],
@@ -298,10 +322,18 @@ for (const [name, value, pattern] of inadmissible) {
   refused(slateArgs, ['receipt', '--pass', passFile(`bad-${name.replace(/ /g, '-')}`, value)], new RegExp(`is not admissible: .*${pattern.source}`))
 }
 refused(slateArgs, ['receipt', '--pass', passFile('foreign-run', envelope('challenger', 'challenge', 1, challengeFinder, [], { runId: 'run-9-other' }))], /failed receipt validation/)
+for (const [name, text, pattern] of [
+  ['malformed', returned.slice(0, -1), /pass is not valid JSON/],
+  ['prose around the JSON', `Here is my result:\n${returned}\n`, /pass is not valid JSON/],
+  ['payload only', JSON.stringify(JSON.parse(returned).payload), /do not form a safe file name/],
+]) {
+  refused(slateArgs, ['receipt', '--pass', textFile(`bad-${name.replace(/ /g, '-')}`, text)], pattern)
+}
+assert.deepEqual(contents(record), untouched, 'a refused pass changed the run directory')
 assert.equal(existsSync(join(record, 'passes')), false)
 assert.equal(existsSync(join(record, 'escape.json')), false)
 assert.deepEqual(read(runJson).receipts.filter((x) => x.kind === 'pass'), [])
-pass('receipt refuses a pass for another stage or role, below the resolved role tier, a blocked one, an unconfigured or unsafe slot, a skipped round, a foreign head, a future or stale one, or another run, publishing nothing')
+pass('receipt refuses a pass for another stage or role, below the resolved role tier, a blocked one, an unconfigured or unsafe slot, a finder that does not fill its slot, a skipped round, a foreign head, a future or stale one, another run, malformed or prose-wrapped JSON, or a bare payload, leaving the run directory byte-identical')
 
 // The bottom rung has two spellings, `micro` and its deprecated alias `local`
 // (harmon-devkit#2518). A producer reporting the spelling the run's ladder
@@ -328,11 +360,11 @@ pass('receipt refuses a pass for another stage or role, below the resolved role 
 }
 
 assert.match(write('receipt', '--pass', challengePass), /recorded pass receipt challenge-r1-/)
-assert.equal(readFileSync(join(record, 'passes', `challenge-r1-${challengeFinder}.json`), 'utf8'), readFileSync(challengePass, 'utf8'))
+assert.equal(readFileSync(join(record, 'passes', `challenge-r1-${challengeFinder}.json`), 'utf8'), returned)
 assert.match(write('receipt', '--pass', challengePass), /no change/)
 refused(slateArgs, ['receipt', '--pass', passFile('altered', envelope('challenger', 'challenge', 1, challengeFinder, [], { producer: { harness: 'codex-cli', model: 'other', tier: 'frontier' } }))], /immutable/)
 assert.deepEqual(read(runJson).receipts.filter((x) => x.kind === 'pass'), [{ kind: 'pass', file: `challenge-r1-${challengeFinder}` }])
-pass('receipt publishes the pass no-clobber and appends exactly one receipt; a re-receipt is a no-op, a changed one refused')
+pass('receipt accepts the plain text of a finder without a shell unchanged, publishes it no-clobber and appends exactly one receipt; a re-receipt is a no-op, a changed one refused')
 
 const adjudication = (stage, round, entries, { runId = RUN, reviewed = head } = {}) => ({ schema: 2, run_id: runId, stage, round, reviewed_head: reviewed, adjudications: entries })
 const adjFile = (name, value) => {
