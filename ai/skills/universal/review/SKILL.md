@@ -330,14 +330,22 @@ harmon-devkit#1365 delivers a schema-enforcing, approval-never path.
 **An `agent` finder always runs through its runner.** Dispatch it with
 `scripts/stage-review.sh <stage> --finder <slug> --policy <record>/policy.json`
 and the envelope flags above; `--tier` is the tier that `policy.json`
-`finder_models` resolves for that finder, which may be below the role's. The
-runner takes the finder's harness, family and prompt file from the registry at
-the merge base, never from the checkout, and drives `antigravity` and
-`claude-code`. It writes its envelope to `<record>/candidates/`, not to
-`passes/`: give that file to the receipt, and a refused one leaves the slot
-free. A line that starts with `unavailable:` means that no review ran: apply
-the retry and fallback rules, and never run the finder on another harness. A
-fallback that stands in for it names it as `--slot`.
+`finder_models` resolves for that finder, which may be below the role's. It
+runs only with the envelope flags. The runner takes the finder's harness,
+family and prompt file from the registry at the merge base, never from the
+checkout, and drives `antigravity` and `claude-code`. It writes its envelope to
+`<record>/candidates/`, not to `passes/`: give that file to the receipt, and a
+refused one leaves the slot free. A line that starts with `unavailable:` means
+that no review ran: apply the retry and fallback rules, and never run the
+finder on another harness. A fallback that stands in for it names it as
+`--slot`.
+
+The dispatcher, the runner and their libraries are the reviewed checkout's own,
+as for the Copilot finder. So before you dispatch an `agent` finder, look at the
+changed paths (`git diff --name-only <base>...<head>`): if the change touches
+`scripts/stage-review.sh`, `scripts/finder-review.sh`, `scripts/lib/` or the
+`dev-flow-support` package, the finder counts as unavailable and a role agent
+takes the slot.
 
 **Append the pass receipt, then verify.** One command decides whether a pass
 is accepted: `dev-flow-support/assets/run-record.mjs receipt`, run by the owner

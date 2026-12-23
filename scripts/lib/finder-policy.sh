@@ -111,13 +111,28 @@ fp_binding_fail() {
     exit 2
 }
 
-# finder_agent_revision BASE COMMIT — print the revision whose registry and
-# prompt file govern an agent finder: the merge base of the reviewed commit
-# with BASE, or with the default branch. The same rule stage-review.sh reads
-# the policy by, so a change never chooses the instructions that review it.
+# finder_trusted_path CHECKOUT — print PATH without its relative and empty
+# entries and without those inside CHECKOUT, where a reviewed branch can ship a
+# program under any name. An entry that does not exist is dropped too.
+finder_trusted_path() {
+    local root entry real trusted=
+    root="$(cd "$1" && pwd -P)"
+    while IFS= read -r -d : entry; do
+        case "$entry" in /*) ;; *) continue ;; esac
+        real="$(cd "$entry" 2>/dev/null && pwd -P)" || continue
+        case "$real/" in "$root"/*) continue ;; esac
+        trusted="${trusted:+$trusted:}$entry"
+    done <<<"$PATH:"
+    printf '%s\n' "${trusted:-/usr/bin:/bin}"
+}
+
+# finder_agent_revision BASE — print the revision whose registry and prompt
+# file govern an agent finder: the merge base of HEAD with BASE, or with the
+# default branch. The same rule stage-review.sh reads the policy by, so a
+# change never chooses the instructions that review it.
 finder_agent_revision() {
     local base="${1:-$(review_default_base)}" rev=
-    [ -z "$base" ] || rev="$(GIT_NO_REPLACE_OBJECTS=1 git merge-base "$base" "${2:-HEAD}" 2>/dev/null)" || rev=
+    [ -z "$base" ] || rev="$(GIT_NO_REPLACE_OBJECTS=1 git merge-base "$base" HEAD 2>/dev/null)" || rev=
     [ -n "$rev" ] || fp_binding_fail "an agent finder needs a base revision to read its registry entry and prompt file from; pass --base <ref>"
     printf '%s\n' "$rev"
 }

@@ -16,8 +16,8 @@
 # scripts/finder-review.sh <stage> <tool>, which refuses a tool it has no
 # runner for. An `agent` finder runs through scripts/finder-review.sh <stage>
 # agent, on the harness and with the prompt file its registry entry declares;
-# that runner reads both at the merge base. A `pr` finder runs on the PR and is
-# refused before anything runs.
+# that runner reads both at the merge base. It runs only with the envelope
+# flags. A `pr` finder runs on the PR and is refused before anything runs.
 #
 # Which model and effort: each runner gets the policy projection with
 # --policy, and takes its finder's model and effort from it (resolution order
@@ -367,6 +367,8 @@ else
         kind="$(jq -r '.kind // "cli"' <<<"$entry")"
         case "$kind" in
         agent)
+            [ "$envelope" = true ] ||
+                die "'$slug' is an agent finder, which runs only with the envelope flags: --envelope --run-id --head --stage --round --slot --tier --record-dir --base"
             runners+=("$slug|agent|agent")
             continue
             ;;

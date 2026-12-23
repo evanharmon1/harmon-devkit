@@ -581,7 +581,8 @@ on with the inline procedure.
    `agent`, run the stage's own task, `task challenge -- --finder <finder>
    --policy <record>/policy.json` or `task review -- --finder <finder>
    --policy <record>/policy.json`, with the same envelope flags for that stage,
-   and as `--tier` the tier that file's `finder_models` resolves for it. Its
+   and as `--tier` the tier that file's `finder_models` resolves for it. It
+   runs only with the envelope flags. Its
    harness and prompt file come from the registry at the merge base, its model
    from that policy file. It prints a file under `<record>/candidates/`, which
    the receipt publishes, so a refused one does not occupy the slot; the other

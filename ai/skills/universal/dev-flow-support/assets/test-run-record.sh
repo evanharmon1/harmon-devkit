@@ -6249,7 +6249,10 @@ JS
     done
 
     # dispatch COUNTS — one pass through task challenge's own script; the stub
-    # answers with a payload whose P1 count is COUNTS.
+    # answers with a payload whose P1 count is COUNTS. The suite may itself run
+    # on the bot profile, which makes every agent finder unavailable: the marker
+    # is set here, so a dispatch that does not clear it fails on every host.
+    export FOREMAN_DEVCONTAINER=bot
     dispatch() {
         {
             printf '#!/usr/bin/env bash\ncat <<'"'"'ANSWER'"'"'\n'
@@ -6260,7 +6263,7 @@ JS
             printf 'ANSWER\n'
         } >"$tmp/bin/agy"
         chmod +x "$tmp/bin/agy"
-        (cd "$repo" && ./scripts/stage-review.sh challenge --policy "$af_dir/policy.json" --finder gemini-low --envelope \
+        (cd "$repo" && FOREMAN_DEVCONTAINER='' ./scripts/stage-review.sh challenge --policy "$af_dir/policy.json" --finder gemini-low --envelope \
             --run-id "$af" --head "$head" --stage challenge --round 1 --slot gemini-low --tier standard \
             --record-dir "$af_dir" --base main 2>"$tmp/agent-dispatch.err")
     }

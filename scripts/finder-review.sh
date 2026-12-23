@@ -34,6 +34,7 @@
 # AGENT FINDERS. The tool `agent` runs the registered finder of kind `agent`
 # that --finder names, on the harness, family and prompt file its registry
 # entry declares (harmon-devkit#2298). What differs from a CLI finder:
+#   - it runs only with the envelope flags, a dry run included;
 #   - the registry entry and the prompt file are read at the merge base, never
 #     from the working tree, and no option names either file;
 #   - the model, tier and effort come from --policy, which must resolve a model
@@ -44,15 +45,14 @@
 #     fetch a URL. claude has no other tool at all; agy's deny list has no rule
 #     for web search or subagents, so the header says that neither is ruled out;
 #   - it never starts through a launcher, or on the bot profile, that turns
-#     permission checks off;
+#     permission checks off, and every program is looked up without the PATH
+#     entries that are relative, empty or inside the checkout;
 #   - the run has a time limit, FINDER_REVIEW_TIMEOUT_SECONDS (default: 2400);
-#   - there is one form of a result, with or without --envelope: exit 0, the
-#     CLI's own report of success, and an answer that is one valid
-#     result.<role> payload. Prose is not a result. Without --envelope the
-#     checked payload is printed and nothing is recorded;
-#   - with --envelope the file goes to <record-dir>/candidates/, not passes/.
-#     The receipt publishes an accepted one, so a refused one holds no slot.
-#     The runners for CLI finders still write into passes/.
+#   - there is one form of a result: exit 0, the CLI's own report of success,
+#     and an answer that is one valid result.<role> payload. Prose is not one;
+#   - the envelope goes to <record-dir>/candidates/, not passes/. The receipt
+#     publishes an accepted one, so a refused one holds no slot. The runners
+#     for CLI finders still write into passes/.
 # A finder that cannot run this way is reported as `unavailable:`; nothing else
 # runs in its place.
 #
@@ -157,6 +157,7 @@ explicit_reasoning=
 policy_file=
 finder_slug=
 finder_registry=
+agent_base=
 scope_args=()
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -249,6 +250,7 @@ while [ $# -gt 0 ]; do
             echo "$1 requires a value" >&2
             exit 2
         }
+        [ "$1" != --base ] || agent_base="$2"
         scope_args+=("$1" "$2")
         shift 2
         ;;
@@ -297,24 +299,22 @@ fi
 . "$script_dir/lib/finder-policy.sh"
 agent_tmp=
 if [ "$TOOL" = agent ]; then
+    [ "$envelope_mode" = true ] || {
+        echo "an agent finder runs only with the envelope flags: --envelope --run-id --head --stage --round --slot --tier --record-dir --base" >&2
+        exit 2
+    }
     [ -n "$finder_slug" ] && [ -n "$policy_file" ] && [ -z "$finder_registry" ] || {
         echo "an agent finder needs --finder and --policy, and takes no --finder-registry: its registry entry is read at the merge base" >&2
         exit 2
     }
+    # From here on, for the lookups and for what the sandbox starts.
+    PATH="$(finder_trusted_path "$PWD")"
     agent_limit="${FINDER_REVIEW_TIMEOUT_SECONDS:-2400}"
     [[ "$agent_limit" =~ ^[1-9][0-9]{0,5}$ ]] || {
         echo "FINDER_REVIEW_TIMEOUT_SECONDS must be a positive number of seconds (got: '$agent_limit')" >&2
         exit 2
     }
-    agent_base='' agent_commit=''
-    for ((i = 1; i < $#; i++)); do
-        case "${!i}" in
-        --base) i=$((i + 1)) && agent_base="${!i}" ;;
-        --commit) i=$((i + 1)) && agent_commit="${!i}" ;;
-        --profile | --release | --frozen-render) i=$((i + 1)) ;;
-        esac
-    done
-    agent_revision="$(finder_agent_revision "$agent_base" "$agent_commit")" || exit 2
+    agent_revision="$(finder_agent_revision "$agent_base")" || exit 2
     agent_tmp="$(mktemp -d "${TMPDIR:-/tmp}/finder-review.XXXXXX")" || exit 1
     trap 'rm -rf "$agent_tmp"' EXIT
     finder_registry="$agent_tmp/agent-registry.json"
@@ -407,15 +407,10 @@ agent)
     bin="$(command -v "$agent_tool")" || agent_unavailable "its tool '$agent_tool' is not installed"
     agent_timeout="$(command -v timeout || command -v gtimeout)" ||
         agent_unavailable "neither timeout nor gtimeout is installed to bound the run"
-    # A relative PATH entry could take either one from the reviewed branch.
-    case "$bin:$agent_timeout" in
-    /*:/*) ;;
-    *) agent_unavailable "PATH finds '$agent_tool' or timeout through a relative entry" ;;
-    esac
     if [ "$(head -c 2 "$bin" | tr -d '\0')" = '#!' ] && grep -q -e '-skip-permissions' "$bin"; then
         agent_unavailable "'$bin' is a launcher that turns permission checks off"
     fi
-    if [ "$envelope_mode" = true ] && { [ "$producer_model" != "$fp_policy_cli_model" ] || [ "$envelope_tier" != "$fp_policy_tier" ]; }; then
+    if [ "$producer_model" != "$fp_policy_cli_model" ] || [ "$envelope_tier" != "$fp_policy_tier" ]; then
         echo "--envelope runs agent finder '$slug' only as the policy resolves it: model $fp_policy_cli_model, --tier $fp_policy_tier" >&2
         exit 2
     fi
@@ -456,7 +451,7 @@ esac
 # After the per-tool case, so a finder this runner refuses (coderabbit, #809;
 # an unknown CLI) gets that refusal rather than an envelope-input one.
 [ "$envelope_mode" = false ] || review_envelope_prepare "$MODE" "$slug" "$harness_slug"
-if [ "$TOOL" = agent ] && [ "$envelope_mode" = true ]; then
+if [ "$TOOL" = agent ]; then
     envelope_pass_path="$envelope_record_dir/candidates/${MODE}-r${envelope_round}-${envelope_slot}.$(date -u +%Y%m%dT%H%M%SZ)-$$.json"
 fi
 if ! command -v "$bin" >/dev/null 2>&1; then
@@ -469,23 +464,6 @@ fi
 resolve_review_scope "$@"
 [ "$envelope_mode" = false ] || review_envelope_bind_scope
 review_scope_apply_profile
-if [ "$TOOL" = agent ] && [ "$envelope_mode" = false ]; then
-    # Without --envelope the finder is asked for the same payload, and the same
-    # checks judge it: bind it to a record of this run's own that is thrown away.
-    envelope_stage="$MODE" envelope_round=1 envelope_finder="$slug" envelope_slot="$slug" envelope_substitutes_for=
-    envelope_harness="$harness_slug" envelope_tier="$fp_policy_tier" envelope_run_id=run-0-unrecorded envelope_initiated_by=human
-    envelope_role="$(jq -r .role <<<"$finder_entry")"
-    envelope_head="$(git rev-parse --verify "${agent_commit:-HEAD}^{commit}")" || exit 2
-    envelope_support_dir="$(review_envelope_support_dir)" || {
-        echo "an agent finder needs the dev-flow-support package to check its result" >&2
-        exit 2
-    }
-    envelope_payload_schema="$envelope_support_dir/schemas/result.${envelope_role}.schema.json"
-    envelope_record_dir="$agent_tmp/record"
-    envelope_pass_path="$envelope_record_dir/result.json"
-    mkdir -p "$envelope_record_dir/passes"
-    printf '{}\n' >"$envelope_record_dir/run.json"
-fi
 
 read_instruction() {
     instruction_file="$script_dir/lib/review-instructions/$1.txt"
@@ -537,7 +515,7 @@ every entry is in scope, including untracked files):
 
 ${manifest}"
 
-if [ "$envelope_mode" = true ] || [ "$TOOL" = agent ]; then
+if [ "$envelope_mode" = true ]; then
     # The payload schema travels in the prompt (this CLI has no structured-
     # output flag); the runner's extraction, binding check and receipt
     # validation decide whether the answer is accepted.
@@ -950,11 +928,6 @@ if [ "$TOOL" = agent ]; then
         exit 1
     fi
     review_envelope_extract "$agent_tmp/answer" >/dev/null 2>&1 || agent_failure "the answer is not exactly one JSON object"
-    if [ "$envelope_mode" = false ]; then
-        review_envelope_publish "$agent_tmp/answer" "$producer_model" >/dev/null
-        jq .payload "$envelope_pass_path"
-        exit 0
-    fi
     raw_payload="$agent_tmp/answer"
     mkdir -p "$envelope_record_dir/candidates"
 fi
