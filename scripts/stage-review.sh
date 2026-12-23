@@ -150,7 +150,7 @@ command -v jq >/dev/null 2>&1 || die "jq is required"
 # Git runs against the reviewed checkout: --repo-root's, else this one.
 repo="${repo_root:-$script_dir/..}"
 repo="$(cd "$repo" && pwd -P)" || die "--repo-root is not a directory: $repo_root"
-g() { git -C "$repo" "$@"; }
+g() { GIT_NO_REPLACE_OBJECTS=1 git -C "$repo" "$@"; }
 # shellcheck source=scripts/lib/review-scope.sh
 . "$script_dir/lib/review-scope.sh"
 

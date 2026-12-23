@@ -265,6 +265,14 @@ for edit in committed 'and dropped in the working tree'; do
     [ "$rc" -eq 2 ] && [ ! -s "$log" ] && grep -Fq "'branch-own' is not a registered finder" <<<"$out" || fail "$edit: a finder the branch registered ran (rc $rc): $out"
     jq 'del(.finders[] | select(.slug == "agent-a"))' "$tmp/reg.json" >"$work/agent-registry.json"
 done
+# A local replace ref that shows the branch's registry at the merge base.
+git -C "$work" replace "$(git -C "$work" rev-parse main:agent-registry.json)" "$(git -C "$work" rev-parse HEAD:agent-registry.json)"
+for policy in "--policy $tmp/both.json" ''; do
+    # shellcheck disable=SC2086 # deliberate word-splitting of the optional flag
+    dispatch "$work" challenge $policy --finder agent-a --envelope
+    [ "$rc" -eq 0 ] && grep -q '^finder-review.sh \[challenge\] \[agent\] ' "$log" ||
+        fail "a replace ref chose the runner of agent-a (policy '$policy', rc $rc): $(cat "$log") $out"
+done
 work="$plain"
 # Without a base, or without a registry at it, a caller's projection still runs
 # on the checkout's registry, as before.

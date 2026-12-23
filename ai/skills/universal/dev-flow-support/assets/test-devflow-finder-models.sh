@@ -141,6 +141,23 @@ try {
   assert.deepEqual([agent.cli_model, agent.model_source, agent.effort, agent.effort_source], ['gpt-6-luna', 'registry', 'low', 'registry']);
   // The kind is projected: only an agent finder's own tier can be the receipt's floor (#2298).
   assert.equal(agent.kind, 'agent');
+  // Without a selectable model an agent finder does not run; a cli finder keeps its default (#2298).
+  for (const [kind, noModel, noId] of [
+    ['agent', 'the finder is unavailable until the registry names a model id for its harness', 'the finder is unavailable until the registry names a model id for its harness'],
+    ['cli', 'its runner keeps its default model', 'it keeps its default model'],
+  ]) {
+    const derived = structuredClone(agentRegistry);
+    const finder = derived.finders.find((f) => f.slug === 'agent-a');
+    finder.kind = kind;
+    delete finder.model;
+    const message = (code) => resolveFinderModels(agentPolicy, derived).warnings.find((w) => w.code === code && w.finder === 'agent-a').message;
+    const gpt = derived.families.find((f) => f.slug === 'gpt');
+    delete gpt.models.find((m) => m.slug === 'sol').cli_ids;
+    assert.equal(message('finder-model-no-cli-id'),
+      `finder "agent-a" (challenge): model "sol" has no codex-cli CLI id in the registry, so its runner cannot select it; ${noId}`);
+    gpt.models = gpt.models.filter((m) => m.tier !== 'frontier');
+    assert.equal(message('finder-model-unresolved'), `finder "agent-a" (challenge): family "gpt" has no single model at tier frontier; ${noModel}`);
+  }
   delete agentRegistry.finders.find((f) => f.slug === 'agent-a').kind;
   assert.equal(entry(resolveFinderModels(agentPolicy, agentRegistry), 'challenge', 'agent-a').kind, null);
   assert.ok(r.disclosures.some((d) => d.code === 'off-profile-finder-model' && d.finder === 'agent-a' && d.source === 'registry'));
@@ -199,6 +216,14 @@ try {
   out = cli('--policy', branch, '--registry', regFile);
   assert.match(out.stdout, /finder\[challenge\] codex-adversarial \[primary\]: model gpt-6-luna \(luna, economy; finder-override\) · effort low \(finder-override\)/);
   assert.match(out.stdout, /challenge finder codex-adversarial model luna \(economy\) is off-profile \(challenger tier frontier; source finder-override\)/);
+  // Without a model, an agent finder is reported as unavailable and a cli finder on its default (#2298).
+  const noAgentModel = structuredClone(agentRegistry);
+  Object.assign(noAgentModel.finders.find((f) => f.slug === 'agent-a'), { kind: 'agent', harness: 'antigravity', family: 'gemini', model: undefined });
+  noAgentModel.families.find((f) => f.slug === 'gemini').models.forEach((m) => { delete m.cli_ids; });
+  out = cli('--policy', branch, '--registry', write('no-agent-model.json', JSON.stringify(noAgentModel)),
+    '--add-finder', 'challenge:agent-a', '--add-finder', 'challenge:copilot-adversarial');
+  assert.match(out.stdout, /finder\[challenge\] agent-a \[primary\]: model none, the finder is unavailable until the registry names a model id for its harness \(no-cli-id: neon not selectable\) · /);
+  assert.match(out.stdout, /finder\[challenge\] copilot-adversarial \[primary\]: model harness default \(harness-default\) · /);
   // A model outside the family fails resolve (exit 1) with the cross-check error.
   out = cli('--policy', write('wrong.toml', `${policyText}\n[finder.codex-adversarial]\nmodel = "opus"\n`), '--registry', regFile, '--json');
   assert.equal(out.status, 1);

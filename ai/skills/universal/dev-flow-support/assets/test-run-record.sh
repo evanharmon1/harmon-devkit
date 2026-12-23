@@ -6215,10 +6215,16 @@ JS
     cp "$source_root/scripts/lib/"{review-scope,finder-policy,readonly-sandbox}.sh "$repo/scripts/lib/"
     cp -R "$source_root/scripts/lib/review-instructions" "$repo/scripts/lib/"
     printf 'Attack the change.\n' >"$repo/prompts/challenger.md"
+    printf 'Check the change.\n' >"$repo/prompts/reviewer.md"
     jq '(.families[] | select(.slug == "gemini") | .models[]) |= (.cli_ids = {antigravity: ("fixture-gemini-" + .slug)}) |
+        (.families[] | select(.slug == "claude") | .models[]) |= (.cli_ids = {"claude-code": ("fixture-claude-" + .slug)}) |
+        def reviewer($slug; $harness; $family): {slug: $slug, kind: "agent", display_name: $slug, stages: ["review"], role: "reviewer",
+            trusted_actor_id: null, trusted_actor_login: null, result_schema: "ai/schemas/result.reviewer.schema.json",
+            harness: $harness, family: $family, prompt_file: "prompts/reviewer.md"};
         .finders += [{slug: "gemini-low", kind: "agent", display_name: "Gemini", stages: ["challenge"], role: "challenger",
             trusted_actor_id: null, trusted_actor_login: null, result_schema: "ai/schemas/result.challenger.schema.json",
-            harness: "antigravity", family: "gemini", prompt_file: "prompts/challenger.md", tier: "standard"}]' \
+            harness: "antigravity", family: "gemini", prompt_file: "prompts/challenger.md", tier: "standard"},
+            reviewer("gemini-reviewer"; "antigravity"; "gemini"), reviewer("claude-reviewer"; "claude-code"; "claude")]' \
         "$source_root/agent-registry.json" >"$repo/agent-registry.json"
     # The CLI finder of the round is lowered too, by a policy override.
     printf '\n[finder.codex-adversarial]\nmodel = "terra"\n' >>"$repo/.devflow.toml"
@@ -6239,8 +6245,9 @@ JS
     printf '{"branch":"fixture-%s"}\n' "$af" >"$af_dir/branch.json"
     node "$asset_dir/devflow-policy.mjs" resolve --policy "$repo/.devflow.toml" --registry "$repo/agent-registry.json" \
         --taskfile-dir "$source_root" --rigor deep --add-finder challenge:gemini-low --json >"$af_dir/policy.json"
+    slate=s-agent
     # shell-robustness: begin-exempt — a wrapper that must return the writer's own status
-    aw() { (cd "$repo" && RUN_RECORD_OWNER_TOKEN="$(token_for s-agent)" node "$writer" "$@" --slate s-agent --session alice --run-id "$af") </dev/null; }
+    aw() { (cd "$repo" && RUN_RECORD_OWNER_TOKEN="$(token_for "$slate")" node "$writer" "$@" --slate "$slate" --session alice --run-id "$af") </dev/null; }
     # shell-robustness: end-exempt
     minute=1
     for stage in claim implement verify challenge; do
@@ -6334,6 +6341,42 @@ ROWS
         --verification-only --add-finder challenge:gemini-low --json) >"$tmp/agent-exit.json" 2>&1 || true
     jq -e '.action == "adjudicate" and .stage == "challenge"' "$tmp/agent-exit.json" >/dev/null ||
         fail "the exit engine does not count the agent finder's pass: $(head -c 900 "$tmp/agent-exit.json")"
-    rm "$tmp/bin/agy"
     pass "an agent finder's candidate is receipted only as the producer its run's policy resolved, and every other pass needs the role's tier"
+
+    # The review stage, once per harness: both fill their slots of one round.
+    af=run-agent-reviewer slate=s-agent-reviewer
+    af_dir="$state/runs/$af"
+    new_run "$af"
+    write_plan "$slate" "902299:$af"
+    acquire "$slate" alice
+    cp "$state/runs/run-agent-finder/branch.json" "$af_dir/branch.json"
+    node "$asset_dir/devflow-policy.mjs" resolve --policy "$repo/.devflow.toml" --registry "$repo/agent-registry.json" --taskfile-dir "$source_root" \
+        --rigor deep --add-finder review:gemini-reviewer --add-finder review:claude-reviewer --json >"$af_dir/policy.json"
+    for step in claim:1 implement:2 verify:3 review:4; do
+        aw transition --stage "${step%:*}" --exit fixture --at "2026-01-01T00:0${step#*:}:00Z" >/dev/null
+    done
+    while read -r tool harness finder; do
+        entry="$(jq -c --arg finder "$finder" '.finder_models.review[] | select(.finder == $finder)' "$af_dir/policy.json")"
+        {
+            printf '#!/usr/bin/env bash\ngrep -q VERIFICATION-CHECKPOINT <<<"$*" && grep -q "Check the change." <<<"$*" || exit 9\ncat <<'"'"'ANSWER'"'"'\n'
+            jq -n --arg head "$head" --arg finder "$finder" --arg tool "$tool" --argjson entry "$entry" '{stage: "review", round: 1, reviewed_head: $head,
+                finder: $finder, slot: $finder, findings: [], counts: {P0: 0, P1: 0, P2: 0, P3: 0}} | tojson |
+                if $tool == "agy" then {status: "SUCCESS", response: .}
+                else {type: "result", subtype: "success", is_error: false, result: ., modelUsage: {($entry.cli_model): {}}} end'
+            printf 'ANSWER\n'
+        } >"$tmp/bin/$tool"
+        chmod +x "$tmp/bin/$tool"
+        candidate="$(cd "$repo" && FOREMAN_DEVCONTAINER='' ./scripts/stage-review.sh review --policy "$af_dir/policy.json" --finder "$finder" --envelope \
+            --run-id "$af" --head "$head" --stage review --round 1 --slot "$finder" --tier "$(jq -r .tier <<<"$entry")" \
+            --record-dir "$af_dir" --base main 2>"$tmp/agent-dispatch.err")" || fail "$finder failed in the review stage: $(cat "$tmp/agent-dispatch.err")"
+        jq -e --arg harness "$harness" --argjson entry "$entry" '.role == "reviewer" and .payload.stage == "review" and
+            .producer == {harness: $harness, model: $entry.cli_model, tier: $entry.tier}' "$candidate" >/dev/null || fail "wrong reviewer envelope: $(cat "$candidate")"
+        aw receipt --pass "$candidate" >/dev/null || fail "the receipt refused $finder in the review stage"
+        cmp -s "$candidate" "$af_dir/passes/review-r1-$finder.json" || fail "the receipt did not publish the pass of $finder"
+        rm "$tmp/bin/$tool"
+    done <<'ROWS'
+agy antigravity gemini-reviewer
+claude claude-code claude-reviewer
+ROWS
+    pass 'an agent finder of each harness runs in the review stage, and the receipt accepts its reviewer envelope'
 )
