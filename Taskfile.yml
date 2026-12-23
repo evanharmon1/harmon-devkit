@@ -471,6 +471,8 @@ tasks:
       - test:slate-input
       - test:status-board
       - test:overlap-preview
+      - test:glyph-legend
+      - test:event-banner
       - test:intake
       - test:session-preflight
       - test:devflow-conformance
@@ -565,6 +567,16 @@ tasks:
     desc: Snapshot and refusal tests for the read-only file-overlap preview (offline, fake gh)
     cmds:
       - ./ai/skills/universal/orchestrate/assets/test-overlap-preview.sh
+
+  test:glyph-legend:
+    desc: One glyph legend, and every skill and renderer that prints it agrees with it (offline)
+    cmds:
+      - ./ai/skills/universal/dev-flow-support/assets/test-glyph-legend.sh
+
+  test:event-banner:
+    desc: Snapshot and refusal tests for the five operator event banners (offline)
+    cmds:
+      - ./ai/skills/universal/orchestrate/assets/test-event-banner.sh
 
   test:intake:
     desc: Catalogue, card, pin and resume tests for the orchestrate session intake (offline)

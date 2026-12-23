@@ -279,9 +279,15 @@ legend:
 | **Next** | fix P1 → `task verify` → ⚔️ challenge round 3 |
 
 Stage glyphs: 🔨 implement · 🧪 verify · ⚔️ challenge · 🔍 review · 🛡️ security ·
-🏗️ ci · 🚢 integrate. Status glyphs: ✅ clean/green · 🔴 P0/P1 open · 🟡 P2 deferred ·
+🏗️ ci · 🧩 integrate. Status glyphs: ✅ clean/green · 🔴 P0/P1 open · 🟡 P2 deferred ·
 ⚪ P3 noted · ⏳ waiting on CI or a reviewer · ⛔ blocked/escalating · 🏁 stage
-converged.
+converged. Lane and PR glyphs: 👤 needs the operator · ❓ question waiting on the
+operator · 🚀 merge-ready · 📦 parked · 📝 draft PR · 💤 quiet past the stall
+threshold · ⏰ past deadline · 🔁 behind base · 🔧 fix round in progress · 💬
+review thread awaiting a reply · 🧊 held by a limit (gate concurrency, capacity)
+· ♻️ review verdict carried to a new head · 🪫 usage limit reached (🔋 where 🪫
+does not render) · 🎉 merged. 🟩 🟨 🟥 are reserved for file overlap and mean
+nothing else.
 The same glyph always means the same thing, so a reader can tell
 the state at a glance without parsing prose. `Stage` names the stage and,
 for a capped stage, **its round as `round n/cap`** from the cap resolved
@@ -955,7 +961,7 @@ your own commentary. Before the stage's first round, use
 completed `round n/cap` while polling instead of moving the counter backward.
 The fetch and an ordinary clean/pending watch spend no round. When that fetch
 does establish a watch/fix round, post the table again before adjudicating.
-Fill `Stage` with `🚢 integrate`, the resolved current `round n/cap`, and the
+Fill `Stage` with `🧩 integrate`, the resolved current `round n/cap`, and the
 cloud (PR review cycle) marker; use `Round` for the current checks/review state
 and `Next` for the concrete action or bounded wait that follows. A no-change
 adjudication cycle follows the same numbered entry rule.
@@ -2095,7 +2101,7 @@ timing (§2's first bullet), then begin the checks watch. Leave Project fields u
 result, regardless of whether it is clean, findings, pending, retry, escalation,
 closed, or indeterminate, post the fixed stage-ledger table in your own
 commentary before replying, settling, re-dispatching, or stopping. Fill
-`Stage` with `🚢 integrate`; before a finding or no-change adjudication cycle
+`Stage` with `🧩 integrate`; before a finding or no-change adjudication cycle
 has begun, omit `round n/cap` and write `waiting (no round yet)`, while a
 cap-zero stage uses `skipped (cap 0)` as the shared rule requires. Otherwise
 fill in the current `round n/cap`; use the matching status glyph (`✅`, `🔴`,
@@ -2726,7 +2732,7 @@ is optional in addition, never a substitute for per-thread replies.
 
   The push increments the round counter. **Immediately after every successful
   fix push, post the fixed stage-ledger table in your own commentary.** Fill
-  `Stage` with `🚢 integrate`, the new current `round n/cap`, and the cloud PR
+  `Stage` with `🧩 integrate`, the new current `round n/cap`, and the cloud PR
   review-cycle marker; record the pushed head's check/review state in `Round`
   and make `Next` the required return to watch.
 
@@ -3422,7 +3428,7 @@ that loops indefinitely:
    commentary before cleanup and stopping. If no round ran, omit `round n/cap`:
    write `skipped (cap 0)` when the cap is 0, or `completed (no round ran)` at
    a positive cap. Still write `Round` with `🏁 stage converged` and the green
-   readiness result. Otherwise fill `Stage` with `🚢 integrate`, the final
+   readiness result. Otherwise fill `Stage` with `🧩 integrate`, the final
    `round n/cap`, `Round` with `🏁 stage converged` and the green readiness
    result, and `Next` with human review followed by the maintainer's merge
    decision.
@@ -3557,7 +3563,7 @@ that loops indefinitely:
 maintainer-blocked stop, post the fixed stage-ledger table in your own
 commentary before the blocker report. If no round ran, omit `round n/cap`:
 write `skipped (cap 0)` when the cap is 0, or `stopped (no round ran)` at a
-positive cap. Otherwise fill `Stage` with `🚢 integrate`, the current
+positive cap. Otherwise fill `Stage` with `🧩 integrate`, the current
 `round n/cap`, `Round` with `⛔ blocked/escalating`, and `Next` with the
 maintainer action that unblocks or decides the work. This requirement also
 covers the timeline-guard stop that necessarily leaves a promoted PR ready.

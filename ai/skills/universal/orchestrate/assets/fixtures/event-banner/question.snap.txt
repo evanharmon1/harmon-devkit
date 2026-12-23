@@ -1,0 +1,9 @@
+```diff
+-   ___  _   _ ___ ___ _____ ___ ___  _  _
+-  / _ \| | | | __/ __|_   _|_ _/ _ \| \| |
+- | (_) | |_| | _|\__ \ | |  | | (_) | .` |
+-  \__\_\\___/|___|___/ |_| |___\___/|_|\_|
+```
+`#2272 lock recovery · keep or drop the legacy lock format?`
+
+https://github.com/acme/demo/issues/2272
