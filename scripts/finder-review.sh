@@ -34,7 +34,9 @@
 # AGENT FINDERS. The tool `agent` runs the registered finder of kind `agent`
 # that --finder names, on the harness, family and prompt file its registry
 # entry declares (harmon-devkit#2298). What differs from a CLI finder:
-#   - it runs only with the envelope flags, a dry run included;
+#   - it runs only with the envelope flags, a dry run included, only in a
+#     checkout without uncommitted or untracked files, and only with the
+#     record's own policy.json as --policy;
 #   - the registry entry and the prompt file are read at the merge base, never
 #     from the working tree, and no option names either file;
 #   - the model, tier and effort come from --policy, which must resolve a model
@@ -51,8 +53,7 @@
 #   - there is one form of a result: exit 0, the CLI's own report of success,
 #     and an answer that is one valid result.<role> payload. Prose is not one;
 #   - the envelope goes to <record-dir>/candidates/, not passes/. The receipt
-#     publishes an accepted one, so a refused one holds no slot. The runners
-#     for CLI finders still write into passes/.
+#     publishes an accepted one, so a refused one holds no slot.
 # A finder that cannot run this way is reported as `unavailable:`; nothing else
 # runs in its place.
 #
@@ -452,6 +453,16 @@ esac
 # an unknown CLI) gets that refusal rather than an envelope-input one.
 [ "$envelope_mode" = false ] || review_envelope_prepare "$MODE" "$slug" "$harness_slug"
 if [ "$TOOL" = agent ]; then
+    cmp -s "$policy_file" "$envelope_record_dir/policy.json" || {
+        echo "--policy is not this run's policy: $policy_file differs from $envelope_record_dir/policy.json; pass that file" >&2
+        exit 2
+    }
+    # Whoever dispatches this runner looks at the changed paths of commits only.
+    agent_dirty="$(git_status_porcelain)" || exit 2
+    [ -z "$agent_dirty" ] || {
+        echo "an agent finder needs a checkout without uncommitted or untracked files; commit or clean first: ${agent_dirty%%$'\n'*}" >&2
+        exit 2
+    }
     envelope_pass_path="$envelope_record_dir/candidates/${MODE}-r${envelope_round}-${envelope_slot}.$(date -u +%Y%m%dT%H%M%SZ)-$$.json"
 fi
 if ! command -v "$bin" >/dev/null 2>&1; then

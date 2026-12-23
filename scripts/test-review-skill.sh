@@ -291,7 +291,8 @@ for text in 'The role agents assemble the pass for every `labelled-text` finder'
     'Codex envelope mode currently fails closed' 'harmon-devkit#1365' \
     '**An `agent` finder always runs through its runner.**' 'It writes its envelope to `<record>/candidates/`, not to `passes/`' \
     'never run the finder on another harness' 'It runs only with the envelope flags.' \
-    'if the change touches `scripts/stage-review.sh`, `scripts/finder-review.sh`, `scripts/lib/` or the `dev-flow-support` package, the finder counts as unavailable and a role agent takes the slot' \
+    'if the change touches `Taskfile.yml`, `scripts/stage-review.sh`, `scripts/finder-review.sh`, `scripts/lib/` or the `dev-flow-support` package, the finder counts as unavailable, and the retry and fallback rules above decide. Nothing else takes its slot under its name.' \
+    'the runner itself refuses a checkout with uncommitted or untracked files' \
     'Append the pass receipt, then verify.' 'never writes `run.json`' \
     'One command decides whether a pass is accepted: `dev-flow-support/assets/run-record.mjs receipt`, run by the owner of the run record' \
     'Never repair, complete, or unwrap that text.' \
@@ -319,7 +320,7 @@ esac
 implement_flat="$(tr '\n' ' ' <ai/skills/universal/implement/SKILL.md | tr -s '[:space:]' ' ')"
 for text in 'role agents assemble the pass for every `labelled-text` finder' \
     '`task challenge -- --finder <finder> --policy <record>/policy.json` or `task review -- --finder <finder> --policy <record>/policy.json`' \
-    'It runs only with the envelope flags.' \
+    'It runs only with the envelope flags.' 'unless the rule on changed paths in `review/SKILL.md` makes it unavailable' \
     'a lane never receipts or adjudicates its own'; do
     case "$implement_flat" in
     *"$text"*) ;;

@@ -343,9 +343,11 @@ finder on another harness. A fallback that stands in for it names it as
 The dispatcher, the runner and their libraries are the reviewed checkout's own,
 as for the Copilot finder. So before you dispatch an `agent` finder, look at the
 changed paths (`git diff --name-only <base>...<head>`): if the change touches
-`scripts/stage-review.sh`, `scripts/finder-review.sh`, `scripts/lib/` or the
-`dev-flow-support` package, the finder counts as unavailable and a role agent
-takes the slot.
+`Taskfile.yml`, `scripts/stage-review.sh`, `scripts/finder-review.sh`,
+`scripts/lib/` or the `dev-flow-support` package, the finder counts as
+unavailable, and the retry and fallback rules above decide. Nothing else takes
+its slot under its name. This look is about commits; the runner itself refuses
+a checkout with uncommitted or untracked files.
 
 **Append the pass receipt, then verify.** One command decides whether a pass
 is accepted: `dev-flow-support/assets/run-record.mjs receipt`, run by the owner

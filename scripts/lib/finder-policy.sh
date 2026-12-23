@@ -127,12 +127,12 @@ finder_trusted_path() {
 }
 
 # finder_agent_revision BASE — print the revision whose registry and prompt
-# file govern an agent finder: the merge base of HEAD with BASE, or with the
-# default branch. The same rule stage-review.sh reads the policy by, so a
-# change never chooses the instructions that review it.
+# file govern an agent finder: the merge base of HEAD with BASE. The same rule
+# stage-review.sh reads the policy by, so a change never chooses the
+# instructions that review it.
 finder_agent_revision() {
-    local base="${1:-$(review_default_base)}" rev=
-    [ -z "$base" ] || rev="$(GIT_NO_REPLACE_OBJECTS=1 git merge-base "$base" HEAD 2>/dev/null)" || rev=
+    local rev=
+    [ -z "$1" ] || rev="$(GIT_NO_REPLACE_OBJECTS=1 git merge-base "$1" HEAD 2>/dev/null)" || rev=
     [ -n "$rev" ] || fp_binding_fail "an agent finder needs a base revision to read its registry entry and prompt file from; pass --base <ref>"
     printf '%s\n' "$rev"
 }
