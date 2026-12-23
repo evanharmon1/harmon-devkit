@@ -10,7 +10,7 @@ import {
 } from '../../dev-flow-support/assets/run-record.mjs'
 import { authorizedCeiling, integrationCycleAccounting } from '../../dev-flow-support/assets/lib/cap-authorizations.mjs'
 import { directiveSummary, exhaustedRounds } from '../../dev-flow-support/assets/lib/directives.mjs'
-import { configuredSlots, openFindings, receiptedRounds, recordedPromotion } from '../../dev-flow-support/assets/lib/open-findings.mjs'
+import { carriedIndex, configuredSlots, openFindings, receiptedRounds, recordedPromotion } from '../../dev-flow-support/assets/lib/open-findings.mjs'
 import { dispatchEvidence, effectiveFence, readySet } from '../../dev-flow-support/assets/plan-revise.mjs'
 import { isValidMonitorBudgetState } from './lib/preflight-capability.mjs'
 
@@ -344,6 +344,12 @@ function roundInProgress(evidence, policy) {
     findings: passes.reduce((total, entry) => total + (passOf(entry.file).payload?.findings ?? []).length, 0) }
 }
 
+// Findings of receipted passes that neither an adjudication nor a directive holds, whatever became of their round or stage.
+function undecidedFindings({ run, receipted, passOf, adjudications }) {
+  const held = new Set([...carriedIndex(run).keys(), ...adjudications().flatMap(doc => doc.adjudications.map(entry => entry.finding_id))])
+  return { count: receipted.flatMap(({ file }) => passOf(file).payload?.findings ?? []).filter(finding => !held.has(finding.id)).length }
+}
+
 function implementingModel(runDir) {
   const monitor = readJson(join(runDir, 'monitor.json'), 'monitor state')
   if (!isValidMonitorBudgetState(monitor)) throw new Error('malformed agent_run_budget')
@@ -386,6 +392,7 @@ function laneFacts({ plan, lane, retained, runDir, repoRoot, planPr, rows }) {
     ci: fact(`${PASS_SOURCE} payload.checks, required only`, resultOf(requiredChecks)),
     review: fact(`${PASS_SOURCE} payload.verdict`, resultOf(reviewVerdict)),
     findings: fact('runs/<run>/adjudications/*.json, run.json settlements and directives', () => findingCounts(evidence, policy, atCap)),
+    undecided: fact('receipted runs/<run>/passes against runs/<run>/adjudications and run.json directives', () => undecidedFindings(evidence())),
     round_in_progress: fact('run.json receipts and runs/<run>/passes without an adjudication', () => roundInProgress(evidence, policy)),
     codex_cycles: cycles,
   }
@@ -546,6 +553,7 @@ function buildCheckpoint(ctx, plan, planDoc, planFile, blockers) {
   else if (wallClock.expired) next = { action: 'report-deadline-blocker', detail: 'wall-clock ceiling passed' }
   else if (reservations.length > 0) next = reconcile
   else if (statusUnreliable) next = { action: 'verify-live-state', detail: 'saved lane status is stale, unverifiable or disagrees with run.json; re-read the live lane before acting' }
+  else if (slot.state === 'parked' && plan.merge_queue?.length > 0 && itemKey(plan, plan.merge_queue[0], 'issue') === itemKey(plan, lane, 'issue')) next = { action: 'take-queue-turn', detail: 'first in the merge queue: catch it up if it is behind, run the live handoff check, then promote it' }
   else if (slot.state === 'parked') next = { action: 'await-merge-queue', detail: 'handed off without a Working slot; it waits for its place in the merge queue' }
   else if (answer !== null) next = { action: 'await-lane', detail: `request ${status.request_id} was answered by ${answer}; the lane has not reported since` }
   else if (status?.state === 'decision-request') next = { action: 'answer-decision-request', detail: status.request_id }

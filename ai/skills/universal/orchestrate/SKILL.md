@@ -871,6 +871,8 @@ the reason, and takes no other fact with it:
   any plan revision names and no other slate owns, so a delivered lane stays
   counted; if one run cannot be read, the total is missing and `known` holds the
   rest.
+- `undecided`: findings of receipted passes that neither an adjudication nor a
+  directive holds, also when the stage has moved on or the round was exhausted.
 - `round_in_progress` (a received round that is not adjudicated, with its number
   of findings), `model` (the implementer named by the agent-run reservation),
   `pr_state` (open, closed or merged, as the watcher last saw it) and `slot`
@@ -881,7 +883,8 @@ A pull request the watcher saw end is no longer in flight, and it decides `next`
 `record-merge` after a merge, `maintainer-decision` after a close without one. A
 fix request the plan still holds is then no `pending-fix` any more, nor is it
 one after the workflow was cancelled. Before a fix, an open reservation is
-reconciled.
+reconciled. A parked lane waits (`await-merge-queue`) unless it is the first entry
+of the merge queue: then it is its turn (`take-queue-turn`).
 
 A saved decision request stops being pending once the run records a later stage
 transition, or a later `asked` intervention whose note begins `answered

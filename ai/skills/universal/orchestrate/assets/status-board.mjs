@@ -155,8 +155,8 @@ function factCells(facts) {
     findings: factCell(facts?.findings, fact => {
       const parts = [...severityText(fact.open), ...severityText(fact.reported_only, ' reported')]
       if (parts.length === 0) parts.push('none')
-      // A received round nobody has adjudicated yet is never silent.
-      const waiting = factCell(facts.round_in_progress, round => round.findings ?? 0)
+      // A received finding nobody has decided yet is never silent.
+      const waiting = factCell(facts.undecided, fact => fact.count)
       if (waiting !== 0) parts.push(`${waiting} undecided`)
       return `${[fact.open, fact.reported_only].some(counts => counts?.P0 > 0 || counts?.P1 > 0) ? `${GLYPHS.status.p0_p1_open} ` : ''}${parts.join(' · ')}`
     }),
@@ -250,6 +250,7 @@ function formatNextCell({ kind, lane, checkpoint, hasBlocker, unreliable }) {
       return 'run integration (live check)'
     case 'reactivate-lane':
       return 'reactivate for the fix'
+    case 'take-queue-turn': return 'its turn in the merge queue (live handoff check)'
     case 'await-merge-queue':
       return 'wait in the merge queue'
     case 'await-lane':
@@ -548,6 +549,7 @@ export function renderBoardFromProjection(projection) {
       addNeedsYou(`live check required (${laneRef}): ${unreliableReasons(checkpoint)} — ${targetUrl}`, '', ctx)
     } else {
       if (DECIDED_NEXT[checkpoint.next?.action]) { /* Next says the one thing left to do, and a closed one has its line above */ }
+      else if (checkpoint.next?.action === 'take-queue-turn') addNeedsYou(`first in the queue PR ${formatRef(prRepo, effectivePr?.number)} (${laneRef}): catch up if behind, live handoff check, then promote — ${targetUrl}`, '', ctx)
       else if (isPromoted(lane)) {
         const prTag = effectivePr?.number ? `promoted PR ${formatRef(prRepo, effectivePr.number)} (${laneRef})` : `promoted (${laneRef})`
         addNeedsYou(`${prTag}: live check required — ${targetUrl}`, '', ctx)

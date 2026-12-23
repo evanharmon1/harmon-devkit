@@ -620,6 +620,8 @@ save(join(mainRepo.root, 'runs/run-102/passes/integration-r1-integrator.json'), 
 // A fix request waits for a promoted lane whose last run is long over.
 const requested = structuredClone(mainPlanDoc)
 requested.revisions[0].plan.retained_lanes[0].state = 'pending'
+// Issue 106 comes first now: it is told that it is its turn, in the table and under Needs you.
+requested.revisions[0].plan.merge_queue.reverse()
 const { seq: requestSeq, at: requestAt, reason: requestReason, plan: requestPlan } = requested.revisions[0]
 requested.revisions[0].digest = chainDigest({ seq: requestSeq, at: requestAt, reason: requestReason, plan: requestPlan }, 'genesis')
 save(join(mainRepo.root, 'slates', mainSlateId, 'plan.json'), requested)
@@ -627,6 +629,10 @@ endedRows()
 const fixBoard = boardNow()
 assert.match(fixBoard, /\| #102 .* \| none · unknown undecided \|/)
 assert.match(fixBoard, /\| #103 Ship promoted PR \| unknown \| 🔧 fix pending \| .* \| #303 \| .* \| reactivate for the fix \|/)
+assert.match(fixBoard, /\| #106 .* \| 📦 parked \| .* \| its turn in the merge queue \(live handoff check\) \|/)
+assert.match(fixBoard, /first in the queue PR #306 \(#106\): catch up if behind, live handoff check, then promote — https:\/\/github\.com\/acme\/demo\/pull\/306/)
+assert.doesNotMatch(fixBoard.split('Needs you')[1], /\bmerge\b/i)
+assert.doesNotMatch(mainBoard, /first in the queue/, 'the first one there is promoted')
 assert.match(fixBoard, /pending fix \(#103\): retained lane awaits reactivation/)
 assert.doesNotMatch(fixBoard, /ended \(ready-for-review\)|promoted PR #303/)
 // The plan still holds that request, but its pull request ended: the board names the one thing left to do.

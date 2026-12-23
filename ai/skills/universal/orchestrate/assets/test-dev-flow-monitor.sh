@@ -1815,8 +1815,11 @@ seed(lanes.done, { stages: delivered, head: newer, pr: 1900, passes: [integrator
   run.promotion = { head: newer, promoted_at: '2026-08-29T09:30:00Z', gate_fingerprint: 'fp' }
   run.outcome_transitions = chained({ outcome: 'ready-for-review', at: '2026-08-29T09:30:00Z' })
 } })
-// Reviewed and green at the older head; the branch has moved on.
-seed(lanes.moved, { stages: delivered, head: newer, pr: 1901, passes: [integrator('verdict-clean', 1, older)], status: { state: 'working', stage: 'integration' } })
+const oneFinding = { ...json(join(fixture, 'result.challenger.schema/valid/single-finding-null-line.json')), file: 'challenge-r2-codex-adversarial' }
+const readyForReview = record => ({ ...record, outcome: 'ready-for-review', promotion: { head: newer, promoted_at: '2026-08-29T09:30:00Z', gate_fingerprint: 'fp' },
+  outcome_transitions: chained({ outcome: 'ready-for-review', at: '2026-08-29T09:30:00Z' }), stage_transitions: record.stage_transitions.map(item => ({ exit: 'ready-for-review', ...item })) })
+// Reviewed and green at the older head; the branch has moved on, and nobody decided what the second challenge round found.
+seed(lanes.moved, { stages: delivered, head: newer, pr: 1901, passes: [oneFinding, integrator('verdict-clean', 1, older)], status: { state: 'working', stage: 'integration' } })
 spend(repo, 'acme/facts', 1901, lanes.moved.run_id, { charged: 2, exempt: 1 })
 // The maintainer stopped challenge over an open P1: the directive carries it into review.
 const directed = json(join(fixture, 'run.schema/valid/directives-extend-cap-then-stop.json')).directives[1]
@@ -1824,7 +1827,7 @@ seed(lanes.override, { stages: STAGES.slice(0, 6), head: newer, adjudications: [
   passes: [{ ...json(join(fixture, 'result.challenger.schema/valid/empty-findings.json')), role: 'reviewer', head: newer, file: 'review-r1-codex-verification' }].map(pass => {
     const { attack_scenarios, ...payload } = pass.payload
     return { ...pass, payload: { ...payload, stage: 'review', round: 1, reviewed_head: newer, finder: 'codex-verification', slot: 'codex-verification' } }
-  }),
+  }).concat(oneFinding),
   status: { state: 'decision-request', request_id: 'DR-1', updated_at: '2026-08-29T09:05:00.700Z' }, mutate: run => {
     const { seq, digest, prev_digest, ...content } = { ...directed, at: '2026-08-29T09:04:30Z', head: older, transition_index: 4, carried_findings: [{ finding_id: 'challenge-r1-codex-adversarial-1', adjudicated_priority: 'P1' }, { finding_id: 'challenge-r2-codex-adversarial-1', reported_priority: 'P0' }] }
     run.directives = chained(content)
@@ -1900,11 +1903,16 @@ assert.ok(readFileSync(join(tools, 'ai/skills/universal/integrate/assets/check-c
 // Round in progress, model and slot.
 assert.deepEqual([facts.override.round_in_progress.stage, facts.override.round_in_progress.round, facts.override.round_in_progress.receipted], ['review', 1, ['codex-verification']])
 assert.equal(facts.unread.round_in_progress.round, null)
+// A received finding stays undecided after its stage moved on; one that a directive carried is decided to be carried.
+assert.deepEqual([facts.moved.undecided.count, facts.moved.round_in_progress.stage, facts.moved.round_in_progress.findings], [1, 'integration', 0])
+assert.deepEqual([facts.override.undecided.count, facts.parked.undecided.count], [0, 0])
 assert.deepEqual([facts.moved.model.model, facts.moved.model.harness, facts.moved.model.effort], ['claude-opus-5-6', 'claude-code', 'high'])
 isMissing(facts.parked.model, /no reservation names an implementer/)
 isMissing(facts.unread.model, /monitor state/)
 assert.deepEqual([facts.moved.slot.state, facts.parked.slot.state, facts.parked.slot.holds_working_slot], ['working', 'parked', false])
-assert.equal(find(view, lanes.parked).checkpoint.next.action, 'await-merge-queue')
+// The first entry of the merge queue is not told to wait; the one behind it is.
+const queueNext = seen => [lanes.parked, lanes.foreign].map(item => find(seen, item).checkpoint?.next.action ?? find(seen, item).reason)
+assert.deepEqual(queueNext(view), ['take-queue-turn', 'await-merge-queue'])
 const { source: countSource, ...counts } = view.checkpoint.recorded_counts
 assert.deepEqual(counts, { working: 4, in_flight: 7 })
 // Only a lane that holds a slot passes its deadline.
@@ -1943,8 +1951,17 @@ const secondName = join(repo, '.git/integrate-codex-cloud/acme/facts/1905.json')
 const branchGone = lanes.parked.branch
 const planSchema = join(support, 'schemas/plan.schema.json') // of the copied tools
 const knownStates = readFileSync(planSchema, 'utf8')
+const [parkedFile, unreadRun, unreadPolicy] = [join(dir(lanes.parked), 'run.json'), join(dir(lanes.unread), 'run.json'), join(dir(lanes.unread), 'policy.json')]
+const [parkedRun, unreadRecord, unreadSlots] = [parkedFile, unreadRun, unreadPolicy].map(json)
+const decision = join(dir(lanes.moved), 'adjudications/challenge-r2.json')
+const firstEnds = (state, next) => ({ set: () => save(watcherFile, `TERMINAL\tacme/facts#1905\t${state}:${newer}\t\n`),
+  see: seen => assert.deepEqual(queueNext(seen), [next, 'await-merge-queue'], state), undo: () => rmSync(watcherFile) })
 const cases = [
-  [ciIs('fail', 'fail'), { set: () => mkdirSync(watcherFile), see: seen => {
+  // The other one comes first in the queue and is promoted: the lane behind it still waits.
+  [ciIs('fail', 'fail'), { set: () => { plan.merge_queue.reverse(); publish(); const run = readyForReview(bound); save(boundFile, { ...run, promotion: { ...run.promotion, head: heads[other].newer } }) }, see: seen => {
+    assert.equal(find(seen, lanes.foreign).facts.slot.state, 'promoted')
+    assert.deepEqual(queueNext(seen), ['await-merge-queue', 'observe-pr'])
+  }, undo: () => { plan.merge_queue.reverse(); publish() } }, { set: () => mkdirSync(watcherFile), see: seen => {
     // Not a file at all: only what the watcher states goes missing, and the head says what it did without.
     for (const item of [lanes.moved, lanes.parked, lanes.foreign]) isMissing(find(seen, item).facts.pr_state, /EISDIR|directory/)
     assert.deepEqual([find(seen, lanes.parked).facts.review.verdict, find(seen, lanes.parked).facts.newest_known_head.head], ['clean', newer])
@@ -1962,8 +1979,22 @@ const cases = [
   }, undo: () => rmSync(watcherFile) }],
   // Another round's bytes at the tenth round's path.
   [ciIs('skipping', 'skipped'), { set: () => save(tenth, json(join(dir(lanes.parked), 'passes/integration-r9-integrator.json'))),
-    see: seen => isMissing(reviewOf(lanes.parked)(seen), /not a completed integration round 10/), undo: () => save(tenth, tenthPass) }],
-  [{ set: () => withChecks(null), see: seen => isMissing(find(seen, lanes.foreign).facts.ci, /lists no required check/) },
+    see: seen => isMissing(reviewOf(lanes.parked)(seen), /not a completed integration round 10/), undo: () => save(tenth, tenthPass) },
+    // Whatever becomes of the first pull request, the second one waits until the plan drops the first.
+    firstEnds('MERGED', 'record-merge'),
+    { set: () => save(decision, { schema: 2, run_id: lanes.moved.run_id, stage: 'challenge', round: 2, reviewed_head: older, adjudications: [adjudicated('challenge-r2-codex-adversarial-1', 'P2', 'decline')] }),
+      see: seen => assert.equal(find(seen, lanes.moved).facts.undecided.count, 0), undo: () => rmSync(decision) },
+    // One finder delivered and the other one failed for good: the round is over and its finding is still nobody's.
+    { set: () => {
+      save(unreadRun, { ...unreadRecord, receipts: [...unreadRecord.receipts, { kind: 'pass', file: oneFinding.file }], slot_failures: [{ stage: 'challenge', round: 2, slot: 'second-finder', reason: 'finder_unavailable' }] })
+      save(join(dir(lanes.unread), 'passes', `${oneFinding.file}.json`), { ...oneFinding, file: undefined, run: { ...oneFinding.run, run_id: lanes.unread.run_id } })
+      save(unreadPolicy, { ...unreadSlots, stages: { ...unreadSlots.stages, challenge: { finders: ['codex-adversarial', 'second-finder'] } } })
+    }, see: seen => {
+      const { undecided, round_in_progress: current } = find(seen, lanes.unread).facts
+      assert.deepEqual([undecided.count, current.round], [1, null])
+    }, undo: () => { save(unreadRun, unreadRecord); save(unreadPolicy, unreadSlots) } }],
+  [firstEnds('CLOSED', 'maintainer-decision'),
+    { set: () => withChecks(null), see: seen => isMissing(find(seen, lanes.foreign).facts.ci, /lists no required check/) },
     // The checker's state counts under the second of its two directory names as well.
     { set: () => save(secondName, { version: 2, run_id: lanes.parked.run_id, head: newer, carry: null }),
       see: seen => assert.ok(find(seen, lanes.parked).facts.newest_known_head.named_by.includes('checker state')), undo: () => rmSync(secondName) }],
@@ -1988,6 +2019,8 @@ const cases = [
   [{ set: () => boundAt([1806, '2026-08-29T09:08:00Z'], [1906, '2026-08-29T09:09:00Z']), see: seen => assert.equal(reviewOf(lanes.foreign)(seen).verdict, 'clean') }],
   // A single binding later than the pass is how two stored runs look; it takes nothing away.
   [{ set: () => boundAt([1906, '2026-08-29T23:00:00Z']), see: seen => assert.equal(reviewOf(lanes.foreign)(seen).verdict, 'clean') },
+    // The order of the queue decides, not the order of the lanes.
+    { set: () => { plan.merge_queue.reverse(); publish() }, see: seen => assert.equal(queueNext(seen)[1], 'take-queue-turn'), undo: () => { plan.merge_queue.reverse(); publish() } },
     // A state that a later plan writer may add is not taken for one of today's: no slot, and no count without it.
     { set: () => { save(planSchema, knownStates.replace('"idle",', '"idle", "resting",')); plan.retained_lanes[0].state = 'resting'; publish() }, see: seen => {
       isMissing(find(seen, lanes.parked).facts.slot, /unknown retained state "resting"/)
@@ -2034,8 +2067,6 @@ publish()
 save(join(repo, '.git/info/grafts'), `${side} ${newer}\n`)
 // An action nobody reconciled yet still comes before the fix, also once the run has ended.
 save(boundFile, { ...bound, outcome: 'escalated', stage_transitions: bound.stage_transitions.map(item => ({ exit: 'escalated', ...item })), outcome_transitions: chained({ outcome: 'escalated', at: '2026-08-29T09:30:00Z' }) })
-const parkedFile = join(dir(lanes.parked), 'run.json')
-const parkedRun = json(parkedFile)
 const { seq: stopSeq, digest: stopDigest, prev_digest: stopPrevious, ...stopped } = directed
 save(parkedFile, { ...parkedRun, directives: chained({ ...stopped, kind: 'cancel-workflow', at: '2026-08-29T09:40:00Z', head: newer, transition_index: parkedRun.stage_transitions.length - 1,
   from_stage: 'integration', to_stage: null, ended_stages: [], carried_findings: [] }) })
@@ -2172,7 +2203,8 @@ const stands = async () => {
     overdue: [now, afterDeadline].map(view => view.lanes[0].checkpoint.wall_clock.expired) }
 }
 const works = { slot: 'working', stage: '🧩 integration · 1/2 cycles', next: 'await lane (live check)', working: 1, overdue: [false, true] }
-const waits = { slot: 'parked', stage: '📦 parked', next: 'wait in the merge queue', working: 0, overdue: [false, false] }
+// The only entry of its merge queue, so it is always its turn.
+const waits = { slot: 'parked', stage: '📦 parked', next: 'its turn in the merge queue (live handoff check)', working: 0, overdue: [false, false] }
 const asked = { slot: 'pending-fix', stage: '🔧 fix pending', next: 'reactivate for the fix', working: 0, overdue: [false, false] }
 run(lived, 'working', { stages: STAGES.slice(0, 3), pr: undefined, passes: [], status: { state: 'working', stage: 'implement' } })
 assert.deepEqual(await stands(), { ...works, stage: '🔨 implement' }, 'dispatched')
@@ -2189,8 +2221,7 @@ run(lived, 'handoff')
 handOff('--expected-revision', String(lifePlan().seq))
 assert.deepEqual(await stands(), waits, 'handed off again')
 // A finished run gets a fresh one for its fix, and until that is set up it has spent nothing.
-run(lived, 'handoff', { mutate: record => Object.assign(record, { outcome: 'ready-for-review', promotion: { head: newer, promoted_at: '2026-08-29T09:30:00Z', gate_fingerprint: 'fp' },
-  outcome_transitions: chained({ outcome: 'ready-for-review', at: '2026-08-29T09:30:00Z' }), stage_transitions: record.stage_transitions.map(item => ({ exit: 'ready-for-review', ...item })) }) })
+run(lived, 'handoff', { mutate: record => Object.assign(record, readyForReview(record)) })
 assert.deepEqual(await stands(), { ...waits, slot: 'promoted', stage: '🏁 promoted', next: 'live check promoted PR' }, 'promoted')
 move('fix-request', '--issue', '950')
 assert.deepEqual(await stands(), asked, 'fix requested after the promotion')
