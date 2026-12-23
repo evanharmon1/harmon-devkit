@@ -142,6 +142,7 @@ import { createSchemaValidator } from './lib/json-schema-subset.mjs'
 import { authorizedCeiling, isAuthorizedOverCap, integrationCycleAccounting, validateCapAuthorizations, contiguousRounds } from './lib/cap-authorizations.mjs'
 import { carriedFindings, carriedPriorityLabel, directiveLabel, exhaustedRounds, replayDirectives } from './lib/directives.mjs'
 import { glyphsById } from './lib/glyph-legend.mjs'
+import { carriedIndex, configuredSlots, isDeferredWork, isUnsettled } from './lib/open-findings.mjs'
 
 // The package's OWN schema copy, resolved from this file's location — never a
 // repository-root `ai/schemas`. A vendored consumer has no `ai/` tree, and the
@@ -924,16 +925,6 @@ const REFERENCE_VALUE_PATTERN = {
   issue_number: /^(?:[1-9][0-9]*|[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#[1-9][0-9]*)$/
 }
 
-// The configured finder slots of a confidence stage, as the run's policy
-// projection names them plus any per-run finder selection; null when the
-// projection names none (a legacy or adjudication-only record).
-function configuredSlots(record, stage) {
-  const finders = record.policy?.stages?.[stage]?.finders
-  if (!Array.isArray(finders) || finders.length === 0) return null
-  const selected = (record.run?.finder_selection ?? []).filter((entry) => entry.stage === stage).flatMap((entry) => entry.effective ?? [])
-  return [...new Set([...finders, ...selected])]
-}
-
 // validateCrossDocumentConsistency — the local (single-record-directory)
 // checks renderer/spec.md requires before publication, and that every
 // projection benefits from: a settlement naming a finding this record set
@@ -996,7 +987,7 @@ function validateCrossDocumentConsistency(record, options = {}) {
         // (lib/directives.mjs, the predicate nextConfidenceRound and
         // dev-flow-exit.mjs agree on). Without a policy slot projection there
         // is no such proof, and continuity stays adjudication-only.
-        const slots = configuredSlots(record, stage)
+        const slots = configuredSlots(record.policy, record.run, stage)
         // A future round is never credited: only rounds up to the highest
         // adjudicated (or current incomplete) one count.
         const proved = slots && record.run ? exhaustedRounds(record.run, stage, adjudicated, slots).filter((round) => round <= maxRound) : []
@@ -1507,10 +1498,6 @@ function partialCarriedRows(record) {
   return rows
 }
 
-function carriedIndex(record) {
-  return new Map(record.run ? carriedFindings(record.run).map((entry) => [entry.finding_id, entry]) : [])
-}
-
 // A finding carried at its adjudicated priority is rendered from the
 // adjudication it was carried out of: without that row it would silently drop
 // out of every actionable projection, so a missing source is an error, as a
@@ -1524,11 +1511,11 @@ function requireCarriedSources(rows, carried) {
   }
 }
 
-function deferredRows(record, carried = carriedIndex(record)) {
+function deferredRows(record, carried = carriedIndex(record.run)) {
   const index = buildFindingIndex(record)
   requireCarriedSources(index, carried)
   return [
-    ...index.filter((row) => row.entry.disposition === 'defer' || carried.has(row.entry.finding_id)),
+    ...index.filter((row) => isDeferredWork(row.entry, carried)),
     ...partialCarriedRows(record),
   ]
 }
@@ -1542,7 +1529,7 @@ function carrySuffix(entry) {
 }
 
 function renderDeferredFindings(record) {
-  const carried = carriedIndex(record)
+  const carried = carriedIndex(record.run)
   const rows = deferredRows(record, carried).sort(compareRows)
   for (const row of rows) {
     if (!row.pass) {
@@ -1884,10 +1871,10 @@ function renderBlockerComment(record, options = {}) {
   const blockedStageRows = rows.filter((row) => row.stage === lastTransition.stage)
   const finalBlockedRound =
     blockedStageRows.length > 0 ? Math.max(...blockedStageRows.map((row) => row.round)) : null
-  const carried = carriedIndex(record)
+  const carried = carriedIndex(record.run)
   requireCarriedSources(rows, carried)
   const unresolved = rows.filter((row) => {
-    const deferredAndUnsettled = (row.entry.disposition === 'defer' || carried.has(row.entry.finding_id)) && !settlements.has(row.entry.finding_id)
+    const deferredAndUnsettled = isUnsettled(row.entry, carried, settlements)
     const finalRoundGating =
       confidenceFindingsRemain &&
       row.stage === lastTransition.stage &&
@@ -2035,7 +2022,7 @@ function renderReadinessInput(record, options = {}) {
   // adjudication document this record set has ever seen.
   if (!options.head) fail('readiness-input requires --head <sha> (the caller\'s current HEAD, never inferred)')
   const settlements = buildSettlementIndex(record.run)
-  const carried = carriedIndex(record)
+  const carried = carriedIndex(record.run)
   const rows = deferredRows(record, carried)
   const settled = []
   const unsettled = []

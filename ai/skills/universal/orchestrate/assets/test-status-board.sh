@@ -121,6 +121,7 @@ function seedRun({
   repoCtx, slateId, plan, lane, stage, nonce = 'a1', startedAt = '2026-12-20T09:00:00Z',
   pr = null, outcome = null, promotion = null, status = null, statusHead = null,
   adjudicated = {}, stageSequence = null, skipBrief = false, fenceNotes = undefined, mutateBrief = null,
+  pass = null, model = null, spend = null, findings = {},
 }) {
   const { repo, root, baseHead } = repoCtx
   const runDir = join(root, 'runs', lane.run_id)
@@ -146,12 +147,30 @@ function seedRun({
     run.outcome_transitions = [{ seq: 0, ...ot, prev_digest: 'genesis', digest: chainDigest(ot, 'genesis') }]
   }
   if (promotion) run.promotion = promotion
+  if (pass) {
+    // The integrator schema's own valid fixture, rebound to this run and head.
+    const envelope = readJson(join(schemaFixtures, 'result.integrator.schema/valid', `${pass.fixture}.json`))
+    envelope.run.run_id = lane.run_id
+    envelope.head = pass.head
+    envelope.payload.codex_cycle.head = pass.head
+    if (envelope.payload.codex_cycle.carried) envelope.payload.codex_cycle.carried.attests_head = pass.head
+    envelope.payload.integration_round = 1
+    save(join(runDir, 'passes/integration-r1-integrator.json'), envelope)
+    run.receipts.push({ kind: 'pass', file: 'integration-r1-integrator' })
+  }
+  if (model) save(join(runDir, 'monitor.json'), { version: 1, cursor: null, actions: [], agent_run_budget: { max_agent_runs: 4,
+    reservations: [{ event: `dispatch-${lane.lane}`, ordinal: 1, tuple: { harness: 'claude-code', model, effort: 'high', role: 'implementer', stage: 'implement' } }] } })
+  if (spend) save(join(repo, '.git/integrate-codex', new URL(pr.url).pathname.split('/').slice(1, 3).join('/'), `${pr.number}.spend.json`), { [lane.run_id]: spend })
   let regPrev = 'genesis'
   let regSeq = 0
   for (const [adjStage, count] of Object.entries(adjudicated)) {
     for (let r = 1; r <= count; r += 1) {
       save(join(runDir, 'adjudications', `${adjStage}-r${r}.json`), {
-        schema: 2, run_id: lane.run_id, stage: adjStage, round: r, reviewed_head: baseHead, adjudications: [],
+        schema: 2, run_id: lane.run_id, stage: adjStage, round: r, reviewed_head: baseHead,
+        adjudications: (findings[`${adjStage}-r${r}`] ?? []).map(([priority, disposition], index) => ({
+          finding_id: `${adjStage}-r${r}-codex-adversarial-${index + 1}`, reviewer_priority: priority, adjudicated_priority: priority,
+          disposition, reason: 'fixture reason', evidence: 'fixture evidence', override: null,
+        })),
       })
       if (outcome !== null) {
         const commentId = String(2000000000 + regSeq + 1)
@@ -206,7 +225,7 @@ function seedRun({
 // 1. Structural contracts: projection-only source, invariants, rejected flags
 // ---------------------------------------------------------------------------
 assert.deepEqual(PART_ORDER, ['slate-bar', 'lane-table', 'links', 'needs-you'])
-assert.deepEqual(LANE_TABLE_COLUMNS, ['Lane', 'Stage', 'Track', 'PR', 'Next'])
+assert.deepEqual(LANE_TABLE_COLUMNS, ['Lane', 'Model', 'Stage', 'Track', 'PR', 'CI', 'Review', 'Findings', 'Next'])
 assert.equal(SESSION_DEFAULTS.cadence_min, 30)
 assert.equal(GLYPHS.stages.challenge, '⚔️')
 
@@ -219,13 +238,18 @@ assert.notEqual(styleFlagReject.status, 0, '--style flag must be rejected')
 pass('constants, projection-only source, single reliability predicate, and --style rejection hold')
 
 // ---------------------------------------------------------------------------
-// 2. Main reduced-board fixture: part order, 5 columns, recorded counts (r2-3),
+// 2. Main board fixture: part order, 9 columns with the projection's facts, recorded counts (r2-3),
 //    adjudicated wording (r2-6), check-the-ready-set (r2-7), promoted no-merge,
 //    ended run, title ref, read-only, golden snapshot
 // ---------------------------------------------------------------------------
 const mainRepo = createRepo('main-slate', [
-  'main', 'feat/101-challenge', 'feat/102-integ', 'feat/103-promoted', 'feat/104-capped', 'feat/105-queued',
+  'main', 'feat/101-challenge', 'feat/102-integ', 'feat/103-promoted', 'feat/104-capped', 'feat/105-queued', 'feat/106-parked',
 ])
+// Lane 102's branch moved on after its integrator pass.
+mainRepo.git('checkout', '-q', 'feat/102-integ')
+mainRepo.commit('push after the review')
+const movedHead = mainRepo.git('rev-parse', 'HEAD')
+mainRepo.git('checkout', '-q', 'main')
 const mainNow = '2026-12-20T10:30:00Z'
 const mainSlateId = 'slate-reduced-demo'
 const mainIssues = [
@@ -235,6 +259,8 @@ const mainIssues = [
   { number: 103, title: 'Ship promoted PR', url: 'https://github.com/acme/demo/issues/103', verdict: 'handed-off', pr: 303, candidate_files: ['d.js'], blocked_by: [] },
   { number: 104, title: 'Capped challenge run', url: 'https://github.com/acme/demo/issues/104', verdict: 'valid', candidate_files: ['e.js'], blocked_by: [] },
   { number: 105, title: 'Queued next task', url: 'https://github.com/acme/demo/issues/105', verdict: 'valid', candidate_files: ['f.js'], blocked_by: [] },
+  { number: 106, title: 'Parked behind the head', url: 'https://github.com/acme/demo/issues/106', verdict: 'handed-off', pr: 306, candidate_files: ['g.js'], blocked_by: [] },
+  { number: 107, title: 'Delivery without a lane', url: 'https://github.com/acme/demo/issues/107', verdict: 'valid', pr: 307, candidate_files: ['h.js'], blocked_by: [] },
 ]
 const mainLanes = [
   { lane: 'lane-101', issue: 101, branch: 'feat/101-challenge', run_id: 'run-101', fence: ['b.js'], expansions: [] },
@@ -244,30 +270,38 @@ const mainLanes = [
 ]
 const mainPlanDoc = makePlanDoc({
   slateId: mainSlateId, at: '2026-12-20T09:00:00Z', baseSha: mainRepo.baseHead, repo: 'acme/demo',
-  issues: mainIssues, lanes: mainLanes, mergeQueue: [{ issue: 103, pr: 303 }],
-  retainedLanes: [{
-    lane: { lane: 'lane-103', issue: 103, branch: 'feat/103-promoted', run_id: 'run-103', fence: ['d.js'], expansions: [] },
-    policy: interactivePlanTemplate.revisions[0].plan.policy,
-    state: 'idle',
-  }],
+  issues: mainIssues, lanes: mainLanes, mergeQueue: [{ issue: 103, pr: 303 }, { issue: 106, pr: 306 }],
+  retainedLanes: [
+    { lane: 'lane-103', issue: 103, branch: 'feat/103-promoted', run_id: 'run-103', fence: ['d.js'], expansions: [] },
+    { lane: 'lane-106', issue: 106, branch: 'feat/106-parked', run_id: 'run-106', fence: ['g.js'], expansions: [] },
+  ].map(lane => ({ lane, policy: interactivePlanTemplate.revisions[0].plan.policy, state: 'idle' })),
 })
 const mainPlan = mainPlanDoc.revisions[0].plan
 save(join(mainRepo.root, 'slates', mainSlateId, 'plan.json'), mainPlanDoc)
 
 seedRun({
   repoCtx: mainRepo, slateId: mainSlateId, plan: mainPlan, lane: mainLanes[0],
-  stage: 'challenge', adjudicated: { challenge: 2 },
+  stage: 'challenge', adjudicated: { challenge: 2 }, model: 'claude-opus-5-6',
+  findings: { 'challenge-r1': [['P2', 'defer']], 'challenge-r2': [['P1', 'fix'], ['P2', 'decline']] },
   status: { state: 'decision-request', request_id: 'DR-101-push', stage: 'challenge', round: 2 },
 })
 seedRun({
   repoCtx: mainRepo, slateId: mainSlateId, plan: mainPlan, lane: mainLanes[1],
-  stage: 'integration', pr: { number: 302, url: 'https://github.com/acme/demo/pull/302' },
-  status: { state: 'working', stage: 'integration', round: 1 },
+  stage: 'integration', pr: { number: 302, url: 'https://github.com/acme/demo/pull/302' }, model: 'gpt-6.2-sol',
+  pass: { fixture: 'verdict-clean', head: mainRepo.baseHead }, spend: { charged: 1, exempt: 1 },
+  status: { state: 'working', stage: 'integration', round: 1 }, statusHead: movedHead,
+})
+// Handed off two months before `now` and past its deadline, which is no concern of a parked lane.
+seedRun({
+  repoCtx: mainRepo, slateId: mainSlateId, plan: mainPlan, lane: mainPlan.retained_lanes[1].lane,
+  stage: 'integration', pr: { number: 306, url: 'https://github.com/acme/demo/pull/306' }, startedAt: '2026-10-20T09:00:00Z',
+  pass: { fixture: 'codex-cycle-carried', head: mainRepo.baseHead },
+  status: { state: 'handoff', stage: 'integration', round: 0 },
 })
 seedRun({
   repoCtx: mainRepo, slateId: mainSlateId, plan: mainPlan, lane: mainPlan.retained_lanes[0].lane,
   stage: 'integration', pr: { number: 303, url: 'https://github.com/acme/demo/pull/303' },
-  outcome: 'ready-for-review',
+  outcome: 'ready-for-review', pass: { fixture: 'verdict-clean', head: mainRepo.baseHead },
   promotion: { head: mainRepo.baseHead, promoted_at: '2026-12-20T09:35:00Z', gate_fingerprint: 'fp-303' },
 })
 seedRun({
@@ -285,14 +319,19 @@ const blocks = mainBoard.split('\n\n')
 assert.equal(blocks.length, 4)
 assert.match(blocks[0], /^```text\n[\s\S]+\n```$/)
 assert.ok(!EMOJI_RE.test(blocks[0]))
-assert.match(blocks[0], /1\/6 done · lanes 2\/4 recorded · in-flight 3\/4 recorded · 1h30m/)
-assert.doesNotMatch(blocks[0], /merged|codex|watcher/i)
-assert.match(blocks[1], /^\| Lane \| Stage \| Track \| PR \| Next \|/)
-assert.match(blocks[1], /\| #101 Add board follow-up to #42 \| ⚔️ challenge · 2\/5 adjudicated \| ●●◉○○○ \| none \| answer DR-101-push \(live check\) \|/)
-assert.match(blocks[1], /\| #102 Verify integration state \| 🧩 integration unknown \| ●●●●●◉ \| #302 \| await lane \(live check\) \|/)
-assert.match(blocks[1], /\| #103 Ship promoted PR \| 🏁 promoted \| ●●●●●● \| #303 \| live check promoted PR \|/)
-assert.match(blocks[1], /\| #104 Capped challenge run \| ⛔ ended \(capped\) \| ●●◉○○○ \| none \| check ended run \(capped\) \|/)
-assert.match(blocks[1], /\| #105 Queued next task \| ⏳ queued \| ○○○○○○ \| none \| check the ready set \|/)
+// The total holds the ledger (1+1) and the counters each other run's last pass receipted; no run is left out.
+assert.match(blocks[0], /1\/8 done · lanes 2\/4 recorded · in-flight 5\/4 recorded · 1h30m · Codex 3 \(\+1 exempt\)/)
+assert.doesNotMatch(blocks[0], /merged|watcher/i)
+assert.match(blocks[1], /^\| Lane \| Model \| Stage \| Track \| PR \| CI \| Review \| Findings \| Next \|/)
+assert.match(blocks[1], /\| #101 Add board follow-up to #42 \| claude-opus-5-6 \| ⚔️ challenge · 2\/5 adjudicated \| ●●◉○○○ \| none \| unknown \| unknown \| 🔴 1 P1 · 1 P2 \| answer DR-101-push \(live check\) \|/)
+assert.match(blocks[1], /\| #102 Verify integration state \| gpt-6\.2-sol \| 🧩 integration · 1\/[1-9] cycles \| ●●●●●◉ \| #302 \| stale \| stale \| none \| await lane \(live check\) \|/)
+assert.match(blocks[1], /\| #103 Ship promoted PR \| unknown \| 🏁 promoted \| ●●●●●● \| #303 \| ✅ pass \| ✅ clean \| none \| live check promoted PR \|/)
+assert.match(blocks[1], /\| #104 Capped challenge run \| unknown \| ⛔ ended \(capped\) \| ●●◉○○○ \| none \| unknown \| unknown \| none \| check ended run \(capped\) \|/)
+assert.match(blocks[1], /\| #105 Queued next task \| - \| ⏳ queued \| ○○○○○○ \| none \| - \| - \| - \| check the ready set \|/)
+assert.match(blocks[1], /\| #106 Parked behind the head \| unknown \| 📦 parked \| ●●●●●◉ \| #306 \| ✅ pass \| ✅ clean ♻️ \| none \| wait in the merge queue \|/)
+assert.match(blocks[1], /\| #107 Delivery without a lane \| unknown \| no lane entry \| unknown \| #307 \| unknown \| unknown \| unknown \| check the delivery \(live check\) \|/)
+for (const row of blocks[1].split('\n')) assert.equal(row.replaceAll('\\|', '').split('|').length, LANE_TABLE_COLUMNS.length + 2, row)
+assert.doesNotMatch(mainBoard, /wall-clock|deadline/i, 'a parked lane is never past its deadline')
 assert.doesNotMatch(mainBoard, /\bdispatch\b/i, 'board must never say dispatch (r2-7)')
 assert.match(blocks[2], /Issue #42: https:\/\/github\.com\/acme\/demo\/issues\/42/)
 assert.match(blocks[2], /PR #303: https:\/\/github\.com\/acme\/demo\/pull\/303/)
@@ -303,7 +342,15 @@ const snapFile = join(fixturesDir, 'reduced-board.snap.txt')
 if (process.env.UPDATE_SNAPSHOTS === '1') save(snapFile, `${mainBoard}\n`)
 assert.ok(existsSync(snapFile), `missing golden snapshot ${snapFile}`)
 assert.equal(`${mainBoard}\n`, readFileSync(snapFile, 'utf8'), 'board output drifted from reduced-board.snap.txt')
-pass('main board: 4-part order, 5 columns, recorded counts, adjudicated wording, check-the-ready-set, no-merge, read-only, snapshot')
+// A missing total prints unknown beside what is known, and a closed pull request says so.
+const unread = structuredClone(mainProj)
+unread.checkpoint.codex_cycles = { status: 'missing', source: 'fixture', reason: 'fixture', known: { charged: 3, exempt: 1, runs: 2 } }
+unread.lanes.find(entry => entry.lane === 'lane-106').facts.pr_state = { state: 'closed', head: mainRepo.baseHead, source: 'fixture' }
+const unreadBoard = renderBoardFromProjection(unread)
+assert.match(unreadBoard, / · Codex unknown \(3 known\)/)
+assert.match(unreadBoard, /\| #306 closed \| .* \| check the closed PR \|/)
+assert.match(unreadBoard, /closed PR #306 \(#106\): closed without a merge.* — https:\/\/github\.com\/acme\/demo\/pull\/306/)
+pass('main board: 4-part order, 9 columns with facts, recorded counts, adjudicated wording, check-the-ready-set, no-merge, read-only, snapshot')
 
 // ---------------------------------------------------------------------------
 // 3. Symlinked skill directory invocation
@@ -363,9 +410,10 @@ seedRun({
   mutateBrief: envelope => { envelope.caps = { ...envelope.caps, challenge: 9 } },
 })
 const driftBoard = renderStatusBoard({ slateId: driftSlateId, repoRoot: driftRepo.repo, now: '2026-12-20T10:30:00Z' })
-assert.match(driftBoard, /\| #201 Stale head lane \| unknown \| unknown \| none \| verify live state \|/)
-assert.match(driftBoard, /\| #202 Conflicting stage lane \| unknown \| unknown \| none \| verify live state \|/)
-assert.match(driftBoard, /\| #203 Scope changed caps lane \| unknown \| unknown \| none \| verify live state \|/)
+// An unreliable status makes Stage and Track unknown; Findings keeps its own source and stays stated.
+assert.match(driftBoard, /\| #201 Stale head lane \| unknown \| unknown \| unknown \| none \| unknown \| unknown \| none \| verify live state \|/)
+assert.match(driftBoard, /\| #202 Conflicting stage lane \| unknown \| unknown \| unknown \| none \| unknown \| unknown \| none \| verify live state \|/)
+assert.match(driftBoard, /\| #203 Scope changed caps lane \| unknown \| unknown \| unknown \| none \| unknown \| unknown \| none \| verify live state \|/)
 assert.match(driftBoard, /live check required \(#201\): stale-head/)
 assert.match(driftBoard, /live check required \(#202\): status-stage-mismatch/)
 assert.match(driftBoard, /live check required \(#203\): scope-changed \(caps\)/)
@@ -390,7 +438,7 @@ seedRun({
 })
 const noRepoBoard = renderStatusBoard({ slateId: noRepoPlanDoc.slate_id, repoRoot: noRepoCtx.repo, now: '2026-08-29T10:00:00Z' })
 assert.match(noRepoBoard, /\| #935 /)
-assert.match(noRepoBoard, /\| #936 .* \| check the ready set \|/)
+assert.match(noRepoBoard, /\| #936 .* \| waits: wave 2 not released \|/)
 assert.match(noRepoBoard, /Needs you: none$/)
 pass('plan with no repo field renders cleanly and emits Needs you: none when quiet')
 
@@ -425,10 +473,11 @@ save(join(brokenRepo.root, 'runs', 'run-304', 'lane-status-a1.json'), '{truncate
 
 const brokenBoard = renderStatusBoard({ slateId: brokenSlateId, repoRoot: brokenRepo.repo, now: '2026-12-20T10:00:00Z' })
 assert.match(brokenBoard, /lanes unknown\/4 recorded · in-flight unknown\/4 recorded/)
-assert.match(brokenBoard, /\| #301 Healthy lane \| 🧪 verify \| ●◉○○○○ \| none \| await lane \(live check\) \|/)
-assert.match(brokenBoard, /\| #302 Corrupt run lane \| ⛔ blocked \| unknown \| unknown \| resolve blocker \(live check\) \|/)
-assert.match(brokenBoard, /\| #303 Orphan evidence lane \| ⛔ blocked \| unknown \| unknown \| resolve blocker \(live check\) \|/)
-assert.match(brokenBoard, /\| #304 Corrupt status lane \| ⛔ blocked \| unknown \| none \| resolve blocker \(live check\) \|/)
+assert.match(brokenBoard, /\| #301 Healthy lane \| unknown \| 🧪 verify \| ●◉○○○○ \| none \| unknown \| unknown \| none \| await lane \(live check\) \|/)
+assert.match(brokenBoard, /\| #302 Corrupt run lane \| unknown \| ⛔ blocked \| unknown \| unknown \| unknown \| unknown \| unknown \| resolve blocker \(live check\) \|/)
+assert.match(brokenBoard, /\| #303 Orphan evidence lane \| unknown \| ⛔ blocked \| unknown \| unknown \| unknown \| unknown \| unknown \| resolve blocker \(live check\) \|/)
+assert.match(brokenBoard, /\| #304 Corrupt status lane \| unknown \| ⛔ blocked \| unknown \| none \| unknown \| unknown \| none \| resolve blocker \(live check\) \|/)
+assert.match(brokenBoard, / · Codex unknown \(0 known\)/)
 pass('unreadable per-lane files and missing run record isolate into blockers without losing healthy lanes')
 
 // ---------------------------------------------------------------------------
@@ -473,9 +522,9 @@ const planPrLane = capZeroProj.lanes.find(entry => entry.lane === 'lane-403')
 assert.equal(planPrLane.pr, null)
 assert.deepEqual(planPrLane.plan_pr, { number: 505, url: 'https://github.com/acme/capzero/pull/505' })
 const capZeroBoard = renderStatusBoard({ slateId: capZeroSlateId, repoRoot: capZeroRepo.repo, now: '2026-12-20T10:00:00Z' })
-assert.match(capZeroBoard, /\| #401 Zero cap verify lane \| 🧪 verify \| ●◉○○○○ \| none \|/)
-assert.match(capZeroBoard, /\| #402 Zero cap integration lane \| 🧩 integration unknown \| ●●○●●◉ \| none \|/)
-assert.match(capZeroBoard, /\| #403 Security stage with plan PR \| 🛡️ security \| ●●○●◉○ \| #505 \| run integration \(live check\) \|/)
+assert.match(capZeroBoard, /\| #401 Zero cap verify lane \| unknown \| 🧪 verify \| ●◉○○○○ \| none \|/)
+assert.match(capZeroBoard, /\| #402 Zero cap integration lane \| unknown \| 🧩 integration · 0\/0 cycles \| ●●○●●◉ \| none \|/)
+assert.match(capZeroBoard, /\| #403 Security stage with plan PR \| unknown \| 🛡️ security \| ●●○●◉○ \| #505 \| unknown \| unknown \| none \| run integration \(live check\) \|/)
 assert.match(capZeroBoard, /PR #505: https:\/\/github\.com\/acme\/capzero\/pull\/505/)
 pass('Track always shows full fixed 6-stage list (r2-8) and PR cell uses plan_pr when run.pr is null (r2-5)')
 
@@ -526,8 +575,8 @@ seedRun({
 })
 const multiBoard = renderStatusBoard({ slateId: multiSlateId, repoRoot: multiRepoCtx.repo, now: '2026-12-20T10:00:00Z' })
 // r2-10: Lane and PR cells are repository-qualified
-assert.match(multiBoard, /\| org\/alpha#10 Follow #77 and long descriptive suffix before… \| 🧩 integration unknown \| ●●●●●◉ \| org\/alpha#5 \|/)
-assert.match(multiBoard, /\| org\/beta#10 \\\[a\\\]\\\(x\\\) \\!\\\[i\\\]\\\(y\\\) &lt;b&gt;z&lt;\/b&gt; \\\| \\\*em\\\* \| 🧩 integration unknown \| ●●●●●◉ \| org\/beta#5 \|/)
+assert.match(multiBoard, /\| org\/alpha#10 Follow #77 and long descriptive suffix before… \| unknown \| 🧩 integration unknown \| ●●●●●◉ \| org\/alpha#5 \|/)
+assert.match(multiBoard, /\| org\/beta#10 \\\[a\\\]\\\(x\\\) \\!\\\[i\\\]\\\(y\\\) &lt;b&gt;z&lt;\/b&gt; \\\| \\\*em\\\* \| unknown \| 🧩 integration unknown \| ●●●●●◉ \| org\/beta#5 \|/)
 // r2-4: bare #77 in org/alpha row resolves ONLY in org/alpha, never org/beta#77
 assert.match(multiBoard, /Issue org\/alpha#77: https:\/\/github\.com\/org\/alpha\/issues\/77/)
 assert.doesNotMatch(multiBoard, /Issue org\/beta#77:/)

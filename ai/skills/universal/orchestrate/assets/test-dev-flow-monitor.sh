@@ -1371,7 +1371,9 @@ for (const checkpoint of [a, b]) {
     assert.equal(checkpoint[field].status, 'missing', field)
     assert.match(checkpoint[field].reason, /#18(90|91|92)/)
   }
-  assert.equal(checkpoint.budgets.integration.status, 'missing')
+  // No pull request is bound and integration was never entered: zero is what the record states, not a default.
+  assert.equal(checkpoint.budgets.integration.charged, 0)
+  assert.match(checkpoint.budgets.integration.source, /no cycle was reserved/)
   assert.equal(checkpoint.next.authority, 'none')
   assert.equal(checkpoint.next.requires_live_check, true)
 }
@@ -1616,6 +1618,368 @@ const undispatched = invoke()
 assert.equal(undispatched.status, 0, undispatched.stderr)
 assert.deepEqual(JSON.parse(undispatched.stdout).checkpoint.undispatched, ['fences'])
 console.log('  PASS: resume checkpoint projects scope, budgets, pending decisions and next action with provenance, compactly and read-only')
+NODE
+
+# Slate facts (#2525): each fact with one source, bound to the head it saw, or missing.
+node --input-type=module - "$tool_root" "$tmp" <<'NODE'
+import assert from 'node:assert/strict'
+import { execFileSync, spawnSync } from 'node:child_process'
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { createHash } from 'node:crypto'
+const [tools, temporary] = process.argv.slice(2)
+process.argv[1] = tools
+const assets = join(tools, 'ai/skills/universal/orchestrate/assets')
+const support = join(tools, 'ai/skills/universal/dev-flow-support/assets')
+const { chainDigest } = await import(join(support, 'run-record.mjs'))
+const { openFindings } = await import(join(support, 'lib/open-findings.mjs'))
+const { buildBriefValues } = await import(join(assets, 'lane-brief-values.mjs'))
+const fixture = join(tools, 'ai/schemas/fixtures')
+const json = file => JSON.parse(readFileSync(file, 'utf8'))
+const save = (file, data) => { mkdirSync(join(file, '..'), { recursive: true }); writeFileSync(file, typeof data === 'string' ? data : JSON.stringify(data)) }
+
+// ---- The two rules of open-findings.mjs, on the shapes the stored runs hold ----
+const entry = (id, priority, disposition) => ({ finding_id: id, adjudicated_priority: priority, disposition })
+const round = (stage, number, ...adjudications) => ({ stage, round: number, adjudications })
+const at = { t: (stage) => ({ kind: 'transition', stage }), p: file => ({ kind: 'pass', file }) }
+const stagePolicy = { stages: { challenge: { finders: ['one', 'two'] }, review: { finders: ['one'] } } }
+const open = ({ receipts, adjudications, passes = {}, ...run }) => openFindings({ policy: stagePolicy, adjudications,
+  run: { outcome: null, promotion: null, settlements: [], receipts, stage_transitions: receipts.filter(item => item.kind === 'transition'), ...run },
+  passOf: file => ({ payload: { findings: [], verdict: 'clean', ...passes[file] } }) }).map(item => `${item.finding_id} ${item.priority} ${item.part}`)
+const first = round('challenge', 1, entry('challenge-r1-one-1', 'P1', 'fix'), entry('challenge-r1-one-2', 'P2', 'restructure'), entry('challenge-r1-one-3', 'P2', 'delete'),
+  entry('challenge-r1-one-4', 'P1', 'split'), entry('challenge-r1-one-5', 'P2', 'file'), entry('challenge-r1-one-6', 'P2', 'decline'), entry('challenge-r1-one-7', 'P2', 'defer'))
+const challenged = [at.t('challenge'), at.p('challenge-r1-one'), at.p('challenge-r1-two')]
+const awaiting = ['challenge-r1-one-1 P1 awaiting_review', 'challenge-r1-one-2 P2 awaiting_review', 'challenge-r1-one-3 P2 awaiting_review', 'challenge-r1-one-7 P2 unsettled']
+const deferredOnly = ['challenge-r1-one-7 P2 unsettled']
+// A fix under way is open (run-2298), and stays open when the run is abandoned there (run-872).
+assert.deepEqual(open({ receipts: [...challenged, at.t('implement')], adjudications: [first] }), awaiting)
+assert.deepEqual(open({ receipts: [...challenged, at.t('implement')], adjudications: [first], outcome: 'abandoned' }), awaiting)
+// A later adjudicated round or a later stage has passed it; the deferred one still owes its settlement.
+assert.deepEqual(open({ receipts: challenged, adjudications: [first, round('challenge', 2)] }), deferredOnly)
+assert.deepEqual(open({ receipts: [...challenged, at.t('review')], adjudications: [first] }), deferredOnly)
+assert.deepEqual(open({ receipts: [...challenged, at.t('review')], adjudications: [first], settlements: [{ finding_id: 'challenge-r1-one-7' }] }), [])
+// A complete later round without a finding passes it; half a round, or a round that found something, does not.
+assert.deepEqual(open({ receipts: [...challenged, at.p('challenge-r2-one'), at.p('challenge-r2-two')], adjudications: [first] }), deferredOnly)
+assert.deepEqual(open({ receipts: [...challenged, at.p('challenge-r2-one')], adjudications: [first] }), awaiting)
+assert.deepEqual(open({ receipts: [...challenged, at.p('challenge-r2-one'), at.p('challenge-r2-two')], adjudications: [first], passes: { 'challenge-r2-two': { findings: [{ id: 'x' }] } } }), awaiting)
+// A reopened stage: the earlier exit passes round 1 only, never the round after it.
+const reopened = round('challenge', 2, entry('challenge-r2-one-1', 'P1', 'fix'))
+const again = [...challenged, at.t('review'), at.t('challenge'), at.p('challenge-r2-one'), at.p('challenge-r2-two'), at.t('implement')]
+assert.deepEqual(open({ receipts: again, adjudications: [first, reopened] }), ['challenge-r1-one-7 P2 unsettled', 'challenge-r2-one-1 P1 awaiting_review'])
+assert.deepEqual(open({ receipts: again.slice(0, 5), adjudications: [first] }), deferredOnly)
+assert.deepEqual(open({ receipts: [...again, at.t('review')], adjudications: [first, reopened] }), deferredOnly)
+// Integration ends with the promotion, its own or a takeover's (run-1667, run-1861 and run-2001 ended or stand without one).
+const integrated = round('integration', 1, entry('integration-r1-human-1', 'P1', 'restructure'))
+const integrating = [at.t('integration'), at.p('integration-r1-integrator')]
+const integrationOpen = ['integration-r1-human-1 P1 awaiting_review']
+assert.deepEqual(open({ receipts: integrating, adjudications: [integrated] }), integrationOpen)
+assert.deepEqual(open({ receipts: integrating, adjudications: [integrated], outcome: 'escalated' }), integrationOpen)
+assert.deepEqual(open({ receipts: integrating, adjudications: [integrated], outcome: 'ready-for-review', promotion: { head: 'x' } }), [])
+assert.deepEqual(open({ receipts: integrating, adjudications: [integrated], outcome: 'escalated', takeover_history: [{ kind: 'takeover' }, { kind: 'promotion' }] }), [])
+const secondLook = [...integrating, at.p('integration-r2-integrator')]
+assert.deepEqual(open({ receipts: secondLook, adjudications: [integrated] }), [])
+assert.deepEqual(open({ receipts: secondLook, adjudications: [integrated], passes: { 'integration-r2-integrator': { verdict: 'pending' } } }), integrationOpen)
+// Carried by an override: open until settled, whatever its round chose; a never-adjudicated one keeps its finder's priority.
+const carry = (...carried_findings) => [{ carried_findings }]
+assert.deepEqual(open({ receipts: [...challenged, at.t('review')], adjudications: [round('challenge', 1, entry('challenge-r1-one-1', 'P1', 'fix'))],
+  directives: carry({ finding_id: 'challenge-r1-one-1', adjudicated_priority: 'P1' }, { finding_id: 'challenge-r2-two-1', reported_priority: 'P0' }) }),
+['challenge-r1-one-1 P1 unsettled', 'challenge-r2-two-1 P0 unsettled'])
+
+// ---- The projection, over records shaped by the schemas and, where one can run here, by the real writer ----
+const repo = join(temporary, 'facts')
+const other = join(temporary, 'facts-other')
+const gitIn = dir => (...args) => execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+const heads = {}
+for (const dir of [repo, other]) {
+  mkdirSync(dir)
+  const git = gitIn(dir)
+  const commit = message => { git('-c', 'user.name=test', '-c', 'user.email=test@example.test', 'commit', '--allow-empty', '-qm', message); return git('rev-parse', 'HEAD') }
+  git('init', '-q', '-b', 'main')
+  save(join(dir, 'agent-registry.json'), { finders: [{ trusted_actor_id: '424242' }] })
+  git('add', 'agent-registry.json')
+  const base = commit('base')
+  git('update-ref', 'refs/remotes/origin/main', base)
+  git('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main')
+  const older = commit('reviewed')
+  const newer = commit('caught up')
+  git('checkout', '-q', '-b', 'side', older)
+  heads[dir] = { base, older, newer, side: commit('unrelated push') }
+}
+gitIn(other)('remote', 'add', 'origin', 'https://github.com/acme/other.git')
+const { base, older, newer, side } = heads[repo]
+const root = join(repo, '.git/dev-flow-v2')
+const slate = 'facts'
+const interactive = json(join(fixture, 'plan/valid/interactive.json')).revisions[0].plan
+const policy = { ...interactive.policy, caps: { ...interactive.policy.caps, integration: 2 } }
+const lane = (name, number, extra = {}) => ({ lane: name, issue: number, branch: `b-${name}`, run_id: `run-${number}-${name}`, fence: [`${name}.js`], expansions: [], ...extra })
+const issue = (number, name, verdict, extra = {}) => ({ number, title: `Fixture ${name}`, url: `https://github.com/acme/${extra.repo ? 'other' : 'facts'}/issues/${number}`, verdict, candidate_files: [`${name}.js`], blocked_by: [], ...extra })
+const lanes = { done: lane('done', 900), moved: lane('moved', 901), override: lane('override', 902), unread: lane('unread', 903), forked: lane('forked', 904),
+  parked: lane('parked', 905), foreign: lane('foreign', 906, { repo: 'acme/other', base_sha: heads[other].base }), waiting: lane('waiting', 907) }
+const common = { repo: 'acme/facts', base_sha: base, repository_bases: [{ repo: 'acme/other', base_sha: heads[other].base }], policy,
+  dispatcher: { kind: 'interactive', parallel_cap: 4, foreman_max_parallel: null }, overlaps: [] }
+const plan = { ...common,
+  issues: [issue(900, 'done', 'done', { pr: 1900 }), issue(901, 'moved', 'valid'), issue(902, 'override', 'valid'), issue(903, 'unread', 'valid'), issue(904, 'forked', 'valid'),
+    issue(905, 'parked', 'handed-off', { pr: 1905 }), issue(906, 'foreign', 'handed-off', { pr: 1906, repo: 'acme/other' }), issue(907, 'waiting', 'valid'),
+    issue(908, 'adrift', 'valid', { pr: 1908 })],
+  lanes: [lanes.moved, lanes.override, lanes.unread, lanes.forked, lanes.waiting],
+  retained_lanes: [lanes.parked, lanes.foreign].map(item => ({ lane: item, policy, state: 'idle' })),
+  merge_queue: [{ issue: 905, pr: 1905 }, { repo: 'acme/other', issue: 906, pr: 1906 }] }
+const publish = () => {
+  const revisions = []
+  const earlier = { ...plan, issues: plan.issues.map(item => item.number === 900 ? { ...item, verdict: 'valid' } : item), lanes: [lanes.done, ...plan.lanes] }
+  for (const [seq, wire] of [earlier, plan].entries()) {
+    const content = { seq, at: `2026-08-29T08:0${seq}:00Z`, reason: 'fixture', plan: wire }
+    const prev = revisions.at(-1)?.digest ?? 'genesis'
+    revisions.push({ ...content, prev_digest: prev, digest: chainDigest(content, prev) })
+  }
+  save(join(root, 'slates', slate, 'plan.json'), { schema: 1, slate_id: slate, revisions })
+}
+publish()
+const dir = item => join(root, 'runs', item.run_id)
+const pointerFor = item => join(root, 'active', createHash('sha256').update(item.branch).digest('hex') + '.json')
+const template = readFileSync(join(fixture, 'brief.envelope/valid/minimal.md'), 'utf8')
+const baseFacts = JSON.parse(template.match(/```json\n([\s\S]*?)\n```/)[1])
+const chained = content => [{ seq: 0, ...content, prev_digest: 'genesis', digest: chainDigest(content, 'genesis') }]
+const STAGES = ['kickoff', 'claim', 'implement', 'verify', 'challenge', 'review', 'security', 'integration']
+const valid = (kind, file, ...args) => execFileSync(process.execPath, [join(support, 'validate-result-schemas.mjs'), kind, file, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+function seed(item, { stages, head, pr, passes = [], adjudications = [], status, mutate = () => {} }) {
+  const repository = item.repo ?? 'acme/facts'
+  const run = json(join(fixture, 'run.schema/valid/fresh-kickoff.json'))
+  Object.assign(run, { run_id: item.run_id, started_at: '2026-08-29T09:00:00Z' })
+  run.stage_transitions = stages.map((stage, index) => ({ stage, entered_at: `2026-08-29T09:0${index}:00Z`, ...(index < stages.length - 1 ? { exit: 'fixture stage passed' } : {}) }))
+  run.receipts = []
+  for (const { stage, entered_at } of run.stage_transitions.slice(1)) {
+    run.receipts.push({ kind: 'transition', stage, entered_at })
+    for (const pass of passes) if ((pass.payload.stage ?? 'integration') === stage) run.receipts.push({ kind: 'pass', file: pass.file })
+  }
+  if (pr) {
+    run.pr = { number: pr, url: `https://github.com/${repository}/pull/${pr}` }
+    run.pr_bindings = chained({ ...run.pr, bound_at: '2026-08-29T09:09:00Z' })
+  }
+  mutate(run)
+  for (const { file, ...envelope } of passes) {
+    const target = join(dir(item), 'passes', `${file}.json`)
+    save(target, { ...envelope, run: { ...envelope.run, run_id: item.run_id } })
+    valid(envelope.role, target)
+  }
+  for (const doc of adjudications) save(join(dir(item), 'adjudications', `${doc.stage}-r${doc.round}.json`), { schema: 2, run_id: item.run_id, reviewed_head: older, ...doc })
+  save(join(dir(item), 'run.json'), run)
+  save(join(dir(item), 'owner-slate'), slate)
+  save(join(dir(item), 'branch.json'), { version: 1, run_id: item.run_id, branch: item.branch, ...(item.repo ? { repo: item.repo, repo_root: other } : {}) })
+  save(join(dir(item), 'policy.json'), { stages: { challenge: { finders: ['codex-adversarial'] }, review: { finders: ['codex-verification'] } }, rounds: { integration: 2 } })
+  const clone = item.repo ? other : repo
+  gitIn(clone)('branch', '-f', item.branch, head)
+  if (run.outcome !== null) return
+  save(pointerFor(item), { version: 1, run_id: item.run_id, branch: item.branch, generation: 1, registry_revision: base })
+  const facts = { harness: 'other', repo_tier: 'standard', unit_kind: 'implementation', worktree_path: clone,
+    ...Object.fromEntries(['harness_text', 'effort', 'codex_model_id', 'codex_launch_flags', 'scratch_dir', 'gate_bounds_override', 'gate_commands', 'git_sandbox_note',
+      'known_environmental_failure', 'pr_title', 'verified_facts_and_rulings'].map(key => [key, 'fixture'])),
+    claim_handoff: { ...baseFacts.claim_handoff, branch: item.branch } }
+  const { envelope } = buildBriefValues({ plan, lane: item, facts, nonce: 'a1', at: run.started_at, generation: 1, active: pointerFor(item), runDir: dir(item), defaultBranch: 'main' })
+  save(join(dir(item), 'lane-brief-a1.md'), template.replace(/```json\n[\s\S]*?\n```/, () => '```json\n' + JSON.stringify(envelope) + '\n```'))
+  if (status) save(join(dir(item), 'lane-status-a1.json'), { seq: 1, stage: stages.at(-1), round: 0, head, updated_at: '2026-08-29T10:00:00Z', summary: 'fixture', ...status })
+}
+// Integrator passes are the schema's own valid fixtures, rebound to a head and round.
+const integrator = (name, number, head, { cycle = {}, ...payload } = {}) => {
+  const envelope = json(join(fixture, `result.integrator.schema/valid/${name}.json`))
+  const rebound = { ...envelope.payload.codex_cycle, head, ...cycle }
+  if (rebound.carried) rebound.carried = { ...rebound.carried, attests_head: head }
+  else rebound.accepted = { ...rebound.accepted, reviewed_commit: head }
+  const { finder_cycles, ...rest } = envelope.payload
+  return { ...envelope, head, file: `integration-r${number}-integrator`, payload: { ...rest, codex_cycle: rebound, integration_round: number, ...payload } }
+}
+const spend = (clone, repository, number, runId, entry) => save(join(clone, '.git/integrate-codex', repository, `${number}.spend.json`), { 'run-of-somebody-else': { charged: 9, exempt: 9 }, ...(entry ? { [runId]: entry } : {}) })
+const adjudicated = (id, priority, disposition) => ({ finding_id: id, reviewer_priority: id.startsWith('integration') ? null : priority, adjudicated_priority: priority, disposition, reason: 'fixture reason', evidence: 'fixture evidence', override: null })
+const delivered = STAGES.filter(stage => stage !== 'review')
+// Delivered and dropped from the plan; the checker's reap has deleted its ledger.
+seed(lanes.done, { stages: delivered, head: newer, pr: 1900, passes: [integrator('codex-cycle-carried', 1, newer, { cycle: { cycle: 2, charged: 1, exempt: 1 } })], mutate: run => {
+  run.stage_transitions.at(-1).exit = 'ready-for-review'
+  run.outcome = 'ready-for-review'
+  run.promotion = { head: newer, promoted_at: '2026-08-29T09:30:00Z', gate_fingerprint: 'fp' }
+  run.outcome_transitions = chained({ outcome: 'ready-for-review', at: '2026-08-29T09:30:00Z' })
+} })
+// Reviewed and green at the older head; the branch has moved on.
+seed(lanes.moved, { stages: delivered, head: newer, pr: 1901, passes: [integrator('verdict-clean', 1, older)], status: { state: 'working', stage: 'integration' } })
+spend(repo, 'acme/facts', 1901, lanes.moved.run_id, { charged: 2, exempt: 1 })
+// The maintainer stopped challenge over an open P1: the directive carries it into review.
+const directed = json(join(fixture, 'run.schema/valid/directives-extend-cap-then-stop.json')).directives[1]
+seed(lanes.override, { stages: STAGES.slice(0, 6), head: newer, adjudications: [{ stage: 'challenge', round: 1, adjudications: [adjudicated('challenge-r1-codex-adversarial-1', 'P1', 'fix'), adjudicated('challenge-r1-codex-adversarial-2', 'P2', 'fix')] }],
+  passes: [{ ...json(join(fixture, 'result.challenger.schema/valid/empty-findings.json')), role: 'reviewer', head: newer, file: 'review-r1-codex-verification' }].map(pass => {
+    const { attack_scenarios, ...payload } = pass.payload
+    return { ...pass, payload: { ...payload, stage: 'review', round: 1, reviewed_head: newer, finder: 'codex-verification', slot: 'codex-verification' } }
+  }),
+  status: { state: 'decision-request', request_id: 'DR-1', updated_at: '2026-08-29T09:05:00.700Z' }, mutate: run => {
+    const { seq, digest, prev_digest, ...content } = { ...directed, at: '2026-08-29T09:04:30Z', head: older, transition_index: 4, carried_findings: [{ finding_id: 'challenge-r1-codex-adversarial-1', adjudicated_priority: 'P1' }] }
+    run.directives = chained(content)
+  } })
+seed(lanes.unread, { stages: STAGES.slice(0, 5), head: newer, adjudications: [{ stage: 'challenge', round: 1, adjudications: [] }], status: { state: 'working' } })
+seed(lanes.forked, { stages: delivered, head: newer, pr: 1904, passes: [integrator('verdict-clean', 1, newer)], status: { state: 'working', stage: 'integration' } })
+save(join(repo, '.git/integrate-codex/acme/facts/1904.json'), { version: 2, run_id: lanes.forked.run_id, head: side, carry: null })
+spend(repo, 'acme/facts', 1904, lanes.forked.run_id, { charged: 1, exempt: 0 })
+// Ten rounds, so a name sort would read round 9 last; the tenth carried the verdict to the caught-up head.
+seed(lanes.parked, { stages: delivered, head: newer, pr: 1905, status: { state: 'handoff', stage: 'integration' },
+  passes: [...Array.from({ length: 9 }, (_, index) => integrator('verdict-clean', index + 1, older)), integrator('codex-cycle-carried', 10, newer)],
+  adjudications: [{ stage: 'challenge', round: 1, adjudications: [adjudicated('challenge-r1-codex-adversarial-1', 'P2', 'defer'), adjudicated('challenge-r1-codex-adversarial-2', 'P2', 'defer')] }],
+  mutate: run => { run.settlements = [{ finding_id: 'challenge-r1-codex-adversarial-2', disposition: 'file', settled_at: '2026-08-29T09:20:00Z', reference: { type: 'issue_number', value: '77' } }] } })
+seed(lanes.foreign, { stages: delivered, head: heads[other].newer, pr: 1906, status: { state: 'handoff', stage: 'integration' }, passes: [integrator('verdict-clean', 1, heads[other].newer, { checks: [
+  { name: 'ci/build', bucket: 'pass', run_id: '1', required: true }, { name: 'ci/advice', bucket: 'fail', run_id: '2', required: false }] })] })
+spend(other, 'acme/other', 1906, lanes.foreign.run_id, { charged: 1, exempt: 0 })
+// The model comes from the real reservation writer.
+const reserved = spawnSync('bash', [join(assets, 'dev-flow-monitor.sh'), 'reserve-agent-run', '--state', join(dir(lanes.moved), 'monitor.json'), '--event', 'dispatch-moved-a1', '--max-agent-runs', '4',
+  '--writer', 'feature-owner', '--active-state', pointerFor(lanes.moved), '--run-id', lanes.moved.run_id, '--branch', lanes.moved.branch, '--generation', '1', '--repo-root', repo,
+  '--harness', 'claude-code', '--model', 'claude-opus-5-6', '--effort', 'high', '--role', 'implementer', '--stage', 'implement'], { encoding: 'utf8' })
+assert.equal(reserved.status, 0, reserved.stderr)
+save(join(dir(lanes.parked), 'monitor.json'), { version: 1, cursor: null, actions: [], agent_run_budget: { max_agent_runs: 4, reservations: [{ event: 'legacy', ordinal: 1 }] } })
+
+const snapshot = target => readdirSync(target, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name)).flatMap(item =>
+  item.isDirectory() ? snapshot(join(target, item.name)) : [[join(target, item.name), readFileSync(join(target, item.name), 'base64')]])
+const resume = (now = '2026-08-29T12:00:00Z') => {
+  const result = spawnSync('bash', [join(assets, 'dev-flow-monitor.sh'), 'resume', '--slate-id', slate, '--repo-root', repo, '--now', now], { cwd: tools, encoding: 'utf8' })
+  assert.ok(result.stdout, result.stderr)
+  return JSON.parse(result.stdout)
+}
+const find = (view, item) => view.lanes.find(value => value.run_id === item.run_id) ?? view.blockers.find(value => value.run_id === item.run_id)
+const isMissing = (value, reason) => { assert.equal(value.status, 'missing', JSON.stringify(value)); assert.match(value.reason, reason); assert.ok(value.source) }
+const before = snapshot(join(repo, '.git'))
+const view = resume()
+assert.deepEqual(snapshot(join(repo, '.git')), before, 'the projection wrote something')
+assert.deepEqual(view.blockers, [], JSON.stringify(view.blockers))
+const facts = Object.fromEntries(Object.entries(lanes).map(([name, item]) => [name, find(view, item)?.facts]))
+// Every fact names its source, or is missing with one.
+for (const [name, value] of Object.entries(facts)) for (const [key, fact] of Object.entries(value ?? {})) assert.ok(fact.source, `${name}.${key} names no source`)
+
+// CI and review belong to the head they saw: stale with both heads and no value once the branch moved.
+for (const key of ['ci', 'review']) {
+  const { source, ...result } = facts.moved[key]
+  assert.deepEqual(result, { status: 'stale', head: older, newest_known_head: newer })
+}
+assert.deepEqual([facts.parked.ci.state, facts.parked.ci.required, facts.parked.ci.head], ['pass', { pass: 1 }, newer])
+assert.deepEqual([facts.parked.review.verdict, facts.parked.review.round, facts.parked.review.carried, facts.parked.review.head], ['clean', 10, true, newer])
+assert.deepEqual(facts.parked.newest_known_head.named_by, ['local branch', 'latest receipted integrator pass'])
+// Required checks only: a failing advisory check says nothing about them.
+assert.deepEqual([facts.foreign.ci.state, facts.foreign.ci.required], ['pass', { pass: 1 }])
+// Two known heads, neither proved newer: the head and what depends on it are missing, and both are named.
+isMissing(facts.forked.newest_known_head, new RegExp(`disagree.*${newer}.*${side}`))
+isMissing(facts.forked.ci, /no newest known head/)
+isMissing(facts.override.ci, /no integrator pass is receipted/)
+// Findings: carried by an override, deferred and settled, and the P2 fix the stopped stage left behind.
+assert.deepEqual(facts.override.findings.open, { P0: 0, P1: 1, P2: 0, P3: 0 })
+assert.deepEqual(facts.override.findings.unsettled, { P0: 0, P1: 1, P2: 0, P3: 0 })
+assert.deepEqual(facts.override.findings.gating, [{ stage: 'challenge', P0: 0, P1: 1, at_cap: false }])
+assert.deepEqual(facts.parked.findings.open, { P0: 0, P1: 0, P2: 1, P3: 0 })
+// Cycles: the ledger, the receipted counters once it is gone, and the clone the run names.
+assert.deepEqual([facts.moved.codex_cycles.charged, facts.moved.codex_cycles.exempt, facts.moved.codex_cycles.authorized_ceiling, facts.moved.codex_cycles.at_cap], [2, 1, 2, true])
+assert.match(facts.moved.codex_cycles.source, /spend\.json/)
+assert.deepEqual([facts.parked.codex_cycles.charged, facts.parked.codex_cycles.at_cap], [1, false])
+assert.match(facts.parked.codex_cycles.source, /codex_cycle; no spend ledger entry/)
+assert.deepEqual([facts.foreign.codex_cycles.charged, facts.foreign.newest_known_head.head, facts.foreign.ci.state], [1, heads[other].newer, 'pass'])
+assert.deepEqual(find(view, lanes.moved).checkpoint.budgets.integration, facts.moved.codex_cycles)
+// The slate total keeps the delivered lane: 1+1 from its last pass, beside 2+1, 1, 1 and 1.
+const { source: totalSource, ...total } = view.checkpoint.codex_cycles
+assert.deepEqual(total, { charged: 6, exempt: 2, runs: 7 })
+// The ledger's shape is the checker's own.
+assert.ok(readFileSync(join(tools, 'ai/skills/universal/integrate/assets/check-codex-cloud-review.sh'), 'utf8').includes(".[$r] = {charged: $c, exempt: $e}"))
+// Round in progress, model and slot.
+assert.deepEqual([facts.override.round_in_progress.stage, facts.override.round_in_progress.round, facts.override.round_in_progress.receipted], ['review', 1, ['codex-verification']])
+assert.equal(facts.unread.round_in_progress.round, null)
+assert.deepEqual([facts.moved.model.model, facts.moved.model.harness, facts.moved.model.effort], ['claude-opus-5-6', 'claude-code', 'high'])
+isMissing(facts.parked.model, /no reservation names an implementer/)
+isMissing(facts.unread.model, /monitor state/)
+assert.deepEqual([facts.moved.slot.state, facts.parked.slot.state, facts.parked.slot.holds_working_slot], ['working', 'parked', false])
+assert.equal(find(view, lanes.parked).checkpoint.next.action, 'await-merge-queue')
+const { source: countSource, ...counts } = view.checkpoint.recorded_counts
+assert.deepEqual(counts, { working: 4, in_flight: 7 })
+// Only a lane that holds a slot passes its deadline.
+const late = resume('2026-09-29T12:00:00Z')
+assert.equal(find(late, lanes.moved).checkpoint.wall_clock.expired, true)
+assert.equal(find(late, lanes.parked).checkpoint.wall_clock.expired, false)
+assert.ok(!find(late, lanes.parked).checkpoint.conditions.some(item => item.kind === 'wall-clock-expired'))
+// A delivery no lane carries. An undispatched lane the plan does not hold is never called ready.
+assert.deepEqual(view.deliveries_without_lane.map(item => [item.issue.number, item.pr.url]), [[908, 'https://github.com/acme/facts/pull/1908']])
+assert.deepEqual(view.undispatched.map(item => item.lane), ['waiting'])
+isMissing(view.undispatched[0].readiness, /read only by plan-revise\.mjs ready/)
+
+// A request is answered by a later transition or by an answer that names it; the same second proves nothing.
+const runFile = join(dir(lanes.override), 'run.json')
+const asking = json(runFile)
+const statusFile = join(dir(lanes.override), 'lane-status-a1.json')
+const request = json(statusFile)
+// The same views carry the other required-check outcomes, on the foreign lane's pass.
+const checked = join(dir(lanes.foreign), 'passes/integration-r1-integrator.json')
+const checkedPass = json(checked)
+const outcomes = [['fail', 'fail'], ['cancel', 'fail'], ['pending', 'pending'], ['skipping', 'skipped'], [null, /lists no required check/]]
+const pendingWith = (run, status) => {
+  save(runFile, { ...asking, ...run })
+  save(statusFile, { ...request, ...status })
+  const [bucket, expected] = outcomes.shift() ?? []
+  if (expected) save(checked, { ...checkedPass, payload: { ...checkedPass.payload, checks: [...(bucket ? [{ name: 'ci/build', bucket, run_id: '1', required: true }] : []), { name: 'ci/advice', bucket: 'pass', run_id: '2', required: false }] } })
+  const seen = resume()
+  if (typeof expected === 'string') assert.equal(find(seen, lanes.foreign).facts.ci.state, expected, bucket)
+  else if (expected) isMissing(find(seen, lanes.foreign).facts.ci, expected)
+  const { checkpoint } = find(seen, lanes.override)
+  return [checkpoint.pending_decisions.filter(item => item.kind === 'decision-request').length, checkpoint.next.action]
+}
+const answered = (note, when = '2026-08-29T09:06:00Z') => ({ interventions: [{ kind: 'asked', at: when, note }] })
+assert.deepEqual(pendingWith({}, { updated_at: '2026-08-29T09:04:59Z' }), [0, 'await-lane'])
+assert.deepEqual(pendingWith({}, { updated_at: '2026-08-29T09:05:00.700Z' }), [1, 'answer-decision-request'])
+assert.deepEqual(pendingWith({}, { updated_at: '2026-08-29T09:05:00Z' }), [1, 'answer-decision-request'])
+assert.deepEqual(pendingWith(answered('answer to DR-1: go on')), [0, 'await-lane'])
+assert.deepEqual(pendingWith(answered('answer to DR-12: go on')), [1, 'answer-decision-request'])
+assert.deepEqual(pendingWith(answered('go on')), [1, 'answer-decision-request'])
+assert.deepEqual(pendingWith(answered('answer to DR-1: go on', '2026-08-29T09:01:00Z')), [1, 'answer-decision-request'])
+save(runFile, asking)
+save(statusFile, request)
+save(checked, checkedPass)
+
+// The real watcher, with gh stubbed, observes a pull request closed without a merge.
+const bin = join(temporary, 'facts-bin')
+save(join(bin, 'gh'), `#!/bin/sh
+case "$*" in
+  'pr view 1905 '*) printf '%s\\n' '${JSON.stringify({ number: 1905, isDraft: true, state: 'CLOSED', headRefOid: newer })}' ;;
+  'pr view 1906 '*) printf '%s\\n' '${JSON.stringify({ number: 1906, isDraft: false, state: 'MERGED', headRefOid: heads[other].newer })}' ;;
+  *) exit 1 ;;
+esac
+`)
+chmodSync(join(bin, 'gh'), 0o755)
+isMissing(facts.parked.pr_state, /no watcher state/)
+const watch = spawnSync('bash', [join(assets, 'lane-watch.sh'), '--iterations', '1', '--registry', join(repo, 'agent-registry.json'), '--registry-revision', base,
+  '--state-file', join(root, 'slates', slate, 'lane-watch.state'), '2099-01-01T00:00:00Z', 'parked:1905:retained:acme/facts:pr', 'foreign:1906:retained:acme/other:pr'],
+{ cwd: tools, encoding: 'utf8', env: { ...process.env, PATH: `${bin}:${process.env.PATH}` } })
+assert.match(watch.stdout, /PR-CLOSED parked: acme\/facts#1905/, watch.stderr)
+
+// One unreadable source takes one fact, never the others, and never reads as zero.
+const cut = file => { const bytes = readFileSync(file, 'utf8'); writeFileSync(file, bytes.slice(0, 20)); return () => writeFileSync(file, bytes) }
+const restoreOld = cut(join(dir(lanes.parked), 'passes/integration-r3-integrator.json'))
+const oldPassGone = find(resume(), lanes.parked).facts
+assert.deepEqual([oldPassGone.review.verdict, oldPassGone.ci.state, oldPassGone.codex_cycles.charged], ['clean', 'pass', 1], 'a damaged older pass took facts of the latest one')
+restoreOld()
+const restore = [cut(join(dir(lanes.unread), 'adjudications/challenge-r1.json')), cut(join(repo, '.git/integrate-codex/acme/facts/1901.spend.json')), cut(join(dir(lanes.parked), 'passes/integration-r10-integrator.json'))]
+rmSync(join(dir(lanes.foreign), 'branch.json'))
+save(join(dir(lanes.foreign), 'branch.json'), { version: 1, run_id: lanes.foreign.run_id, branch: lanes.foreign.branch, repo: 'acme/other' })
+const forkedRun = json(join(dir(lanes.forked), 'run.json'))
+save(join(dir(lanes.forked), 'run.json'), { ...forkedRun, receipts: forkedRun.receipts.filter(item => item.kind !== 'pass') })
+rmSync(join(repo, '.git/integrate-codex/acme/facts/1904.spend.json'))
+const damaged = resume()
+const after = item => find(damaged, item).facts
+assert.equal(after(lanes.parked).pr_state.state, 'closed')
+assert.equal(after(lanes.foreign).pr_state.state, 'merged')
+assert.ok(damaged.blockers.some(item => item.lane === 'unread'), 'a run whose adjudication cannot be read stays a blocker')
+isMissing(after(lanes.unread).findings, /not valid JSON/)
+isMissing(after(lanes.unread).round_in_progress, /not valid JSON/)
+assert.deepEqual([after(lanes.unread).slot.state, after(lanes.unread).codex_cycles.charged, after(lanes.unread).newest_known_head.head], ['working', 0, newer])
+isMissing(after(lanes.moved).codex_cycles, /spend ledger is not valid JSON/)
+assert.equal(after(lanes.moved).review.status, 'stale')
+isMissing(after(lanes.parked).review, /receipted pass integration-r10-integrator is not valid JSON/)
+assert.equal(after(lanes.parked).findings.open.P2, 1)
+isMissing(after(lanes.foreign).codex_cycles, /records no clone of acme\/other/)
+isMissing(after(lanes.forked).review, /no integrator pass is receipted/)
+isMissing(after(lanes.forked).codex_cycles, /no spend ledger entry and no receipted cycle/)
+isMissing(damaged.checkpoint.codex_cycles, /could not be read/)
+assert.deepEqual(damaged.checkpoint.codex_cycles.unread.map(item => item.run_id).sort(), [lanes.moved, lanes.forked, lanes.parked, lanes.foreign].map(item => item.run_id).sort())
+assert.deepEqual(damaged.checkpoint.codex_cycles.known, { charged: 1, exempt: 1, runs: 3 })
+isMissing(damaged.checkpoint.recorded_counts, /lane unread could not be read/)
+for (const undo of restore) undo()
+console.log('  PASS: slate facts state CI, review, findings, cycles, round, model, slot, answers and closures with their sources')
 NODE
 
 # ── #1915: agent-run tuple reservation and no-required-artifact reconciliation ──

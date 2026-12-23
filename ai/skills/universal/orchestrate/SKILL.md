@@ -817,7 +817,7 @@ a value with no durable source is `{status: "missing"}` with its reason, never
 a default, and a malformed agent-run budget, including a malformed reservation
 entry, is reported that way rather than as a number. Pending owner actions and waits, the ownership epoch and the
 outcome and next-action vocabulary have none yet (#1891, #1890, #1892), and
-integration and remediation budgets are counted by the checker and exit engine
+remediation pushes are counted by the exit engine
 rather than a record this view reads, so they are missing and `next.action` is
 provisional. `conditions` surfaces a stale head, a stale reservation (compared
 against the local branch head, which is read with or without a saved lane
@@ -830,7 +830,7 @@ matches the plan (changed approval scope: issue, base, complete fence items with
 their section notes, caps, role tiers, breadth, or a brief deadline that differs
 from `started_at` plus the cap, reported as a `deadline` conflict), an exhausted
 budget (of the current stage or a stage with no recorded exit) and a passed
-deadline. A saved lane status that is stale, unverifiable or
+deadline (of a lane that holds a Working slot only). A saved lane status that is stale, unverifiable or
 in disagreement is never the basis for `next`: the disagreement appears in
 `conflicts` and `next.action` becomes `verify-live-state`. A lane whose
 checkpoint cannot be built is that lane's blocker; the rollup also lists blocked
@@ -838,6 +838,41 @@ and undispatched lanes. History appears only as counts and links, so the
 projection stays small as a slate grows. It never grants authority: `next`
 carries `authority: "none"` and `requires_live_check`, and the orchestrator
 re-verifies against the linked evidence and live gates before acting.
+
+Each lane also carries `facts`, and so does the blocker of a lane that cannot be
+resumed. Every fact names its one source; a source that is absent or unreadable
+gives `{status: "missing"}` with the reason, and takes no other fact with it:
+
+- `newest_known_head`: the newest head **the records know**, from the local
+  branch, the promotion, the latest receipted integrator pass, the checker state
+  and the watcher. `resume` is offline, so this is never a live read of the pull
+  request. When none of the known heads is proved to descend from the others, it
+  is missing and the reason names them all.
+- `ci` (required checks only) and `review` (the verdict): from the latest
+  receipted integrator pass, for the head that pass saw. Once a newer head is
+  known they are `{status: "stale"}` with both heads and no value.
+- `findings`: open findings by adjudicated severity over every round, as the sum
+  of `unsettled` (deferred, or carried by a directive, without a settlement) and
+  `awaiting_review` (a fix, restructure or delete that no later round and no end
+  of the stage has passed). `gating` lists open P0 and P1 per stage and whether
+  that stage is `at_cap`.
+- `codex_cycles`: charged and exempt cycles against the authorized ceiling, from
+  the checker's spend ledger, or from the last receipted pass once the ledger is
+  gone. The rollup's `codex_cycles` sums every run any plan revision names, so a
+  delivered lane stays counted; if one run cannot be read, the total is missing
+  and `known` holds the rest.
+- `round_in_progress`, `model` (the implementer named by the agent-run
+  reservation), `pr_state` (open, closed or merged, as the watcher last saw it)
+  and `slot` (`working`, `parked`, `promoted`, `pending-fix` or `ended`).
+
+A saved decision request stops being pending once the run records a later stage
+transition, or a later `asked` intervention whose note names the request id. When
+an answer moves no stage, record it, or the request stays listed:
+`run-record.mjs intervention --kind asked --note "answer to <request-id>: <answer>"`.
+A record in the same second proves no order and leaves it pending. An
+undispatched lane states what the plan holds against it (`readiness`); only
+`plan-revise.mjs ready` can call it ready. `deliveries_without_lane` lists open
+pull requests the plan binds to an issue that no lane carries.
 
 The conductor owns slate plans, locks, run records, briefs, reports, sentinels
 and the merge queue across repositories. Run control writers from its checkout.
@@ -1992,9 +2027,12 @@ node <orchestrate-skill-dir>/assets/status-board.mjs \
 - **Fixed layout.** The renderer always emits four parts in this fixed order:
   1. Slate bar (code-fenced plain characters, no emoji): slate id,
      `done`-of-total bar (never `merged`), working lanes and in-flight issues
-     against the plan caps, and elapsed time.
-  2. Lane table (five fixed columns: `Lane`, `Stage`, `Track`, `PR`, `Next`).
-     `Stage` carries the round against its cap where the projection states it;
+     against the plan caps, elapsed time, and the slate's charged Codex cycles.
+  2. Lane table (nine fixed columns: `Lane`, `Model`, `Stage`, `Track`, `PR`,
+     `CI`, `Review`, `Findings`, `Next`). `CI` and `Review` hold for the newest
+     head the records know, not a live read: `stale` means a newer head is known,
+     `unknown` that the projection reports the fact missing.
+     `Stage` carries the round or cycles against the cap where the projection states it;
      `Track` draws stage progress from the lane's actual stage list using `●`,
      `◉`, and `○` (never a percentage); `Next` comes from the projection's next
      action.
