@@ -6272,32 +6272,48 @@ JS
     if dispatch 3 >"$tmp/agent-dispatch.out"; then fail "an invalid result was handed over: $(cat "$tmp/agent-dispatch.out")"; fi
     [ "$(find "$af_dir/candidates" -type f)" = "$candidate" ] || fail 'an invalid result left a candidate behind'
 
-    while IFS='|' read -r label mutate; do
+    cp "$af_dir/policy.json" "$tmp/agent-policy.json"
+    not_resolved="is not the producer this run's policy resolved for agent finder gemini-low"
+    # The role's tier is apex, the top rung; the last row is above a lower one.
+    while IFS='@' read -r label text role_tier mutate; do
+        jq --arg tier "$role_tier" '.roles.challenger.tier = $tier' "$tmp/agent-policy.json" >"$af_dir/policy.json"
         jq "$mutate" "$candidate" >"$tmp/agent-mutated.json"
-        expect_refused "$label" "below the run's resolved challenger tier apex" aw receipt --pass "$tmp/agent-mutated.json"
+        expect_refused "$label" "${text:-$not_resolved}" aw receipt --pass "$tmp/agent-mutated.json"
         [ -z "$(find "$af_dir/passes" -type f 2>/dev/null)" ] || fail "$label: a refused envelope reached passes/"
     done <<'ROWS'
-an agent finder on another model|.producer.model = "fixture-gemini-neon"
-an agent finder on another harness|.producer.harness = "claude-code"
-an agent finder at another tier|.producer.tier = "frontier"
-a primary agent finder in the slot of another primary|.payload.slot = "codex-adversarial" | .payload.substitutes_for = "codex-adversarial"
-a primary cli finder below the role tier, exactly as an override resolved it|.producer = {harness: "codex-cli", model: "gpt-5.6-terra", tier: "standard"} | .payload.finder = "codex-adversarial" | .payload.slot = "codex-adversarial"
+an agent finder on another model@@apex@.producer.model = "fixture-gemini-neon"
+an agent finder on another harness@@apex@.producer.harness = "claude-code"
+an agent finder at another tier@@apex@.producer.tier = "frontier"
+a primary agent finder in the slot of another primary@@apex@.payload.slot = "codex-adversarial" | .payload.substitutes_for = "codex-adversarial"
+a primary cli finder below the role tier, exactly as an override resolved it@below the run's resolved challenger tier apex@apex@.producer = {harness: "codex-cli", model: "gpt-5.6-terra", tier: "standard"} | .payload.finder = "codex-adversarial" | .payload.slot = "codex-adversarial"
+an agent finder on another harness at the role tier@@apex@.producer = {harness: "claude-code", model: "claude-opus-5-5", tier: "apex"}
+an agent finder on its own harness and model, but at the role tier@@apex@.producer.tier = "apex"
+an agent finder on another harness above the role tier@@frontier@.producer = {harness: "claude-code", model: "claude-opus-5-5", tier: "apex"}
 ROWS
+    cp "$tmp/agent-policy.json" "$af_dir/policy.json"
     jq -e '.finder_models.challenge[] | select(.finder == "codex-adversarial") | .cli_model == "gpt-5.6-terra" and .tier == "standard"' \
         "$af_dir/policy.json" >/dev/null || fail 'fixture: the cli finder is not lowered by its override'
+    # A substitute under its own name needs the role's tier, and only that. An
+    # admitted form stops at a later check here, so the slot stays free.
+    jq '.producer = {harness: "codex-cli", model: "gpt-6-astra", tier: "apex"} | .payload.finder = "codex-adversarial" |
+        .payload.substitutes_for = "gemini-low" | .payload.counts.P1 = 2' "$candidate" >"$tmp/agent-mutated.json"
+    expect_refused 'a substitute at the role tier' 'failed receipt validation' aw receipt --pass "$tmp/agent-mutated.json"
+    jq '.producer.tier = "frontier"' "$tmp/agent-mutated.json" >"$tmp/agent-substitute.json"
+    expect_refused 'a substitute below the role tier' "below the run's resolved challenger tier apex" aw receipt --pass "$tmp/agent-substitute.json"
     # The producer matches, but the envelope itself does not validate.
     jq '.payload.counts.P1 = 2' "$candidate" >"$tmp/agent-mutated.json"
     expect_refused 'an invalid envelope from the right producer' 'failed receipt validation' aw receipt --pass "$tmp/agent-mutated.json"
     [ -z "$(find "$af_dir/passes" -type f 2>/dev/null)" ] || fail 'an invalid envelope reached passes/'
-    # A run recorded before finder kinds were resolved keeps the role's floor.
-    cp "$af_dir/policy.json" "$tmp/agent-policy.json"
+    # A run recorded before finder kinds were resolved keeps the role's floor,
+    # and nothing but the floor.
     jq 'del(.finder_models[][].kind)' "$tmp/agent-policy.json" >"$af_dir/policy.json"
     expect_refused 'an older policy record' "below the run's resolved challenger tier apex" aw receipt --pass "$candidate"
-    # Resolved as a fallback, it passes the floor in a primary's slot only. The
-    # accepted form stops at a later check, so that slot stays free here.
+    jq '.producer = {harness: "claude-code", model: "claude-opus-5-5", tier: "apex"} | .payload.counts.P1 = 2' "$candidate" >"$tmp/agent-mutated.json"
+    expect_refused 'another producer at the role tier under an older policy record' 'failed receipt validation' aw receipt --pass "$tmp/agent-mutated.json"
+    # Resolved as a fallback, it is admitted in a primary's slot only.
     jq '(.finder_models.challenge[] | select(.finder == "gemini-low")).slot = "fallback" | .stages.challenge.finders = ["codex-adversarial"]' \
         "$tmp/agent-policy.json" >"$af_dir/policy.json"
-    expect_refused 'a fallback in its own slot' "below the run's resolved challenger tier apex" aw receipt --pass "$candidate"
+    expect_refused 'a fallback in its own slot' "$not_resolved" aw receipt --pass "$candidate"
     jq '.payload.slot = "codex-adversarial" | .payload.substitutes_for = "codex-adversarial" | .payload.counts.P1 = 2' "$candidate" >"$tmp/agent-mutated.json"
     expect_refused 'a fallback in the slot of a primary' 'failed receipt validation' aw receipt --pass "$tmp/agent-mutated.json"
     [ -z "$(find "$af_dir/passes" -type f 2>/dev/null)" ] || fail 'a refused fallback envelope reached passes/'
@@ -6319,5 +6335,5 @@ ROWS
     jq -e '.action == "adjudicate" and .stage == "challenge"' "$tmp/agent-exit.json" >/dev/null ||
         fail "the exit engine does not count the agent finder's pass: $(head -c 900 "$tmp/agent-exit.json")"
     rm "$tmp/bin/agy"
-    pass "an agent finder's candidate is receipted at the tier its run's policy resolved, and nothing else passes the role's floor"
+    pass "an agent finder's candidate is receipted only as the producer its run's policy resolved, and every other pass needs the role's tier"
 )

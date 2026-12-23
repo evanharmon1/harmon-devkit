@@ -1492,9 +1492,9 @@ agent_run gemini-a
 
 echo "==> agent finders: --policy has to be the policy of the run that gets the result"
 agent_stub agy 'echo STARTED >&2; exit 9'
-other_policy_case() { # LABEL
+other_policy_case() { # LABEL [TEXT]
     agent_run gemini-a
-    [ "$rc" -eq 2 ] && [ -z "$out" ] && ! grep -Fq STARTED <<<"$err" && grep -Fq "is not this run's policy" <<<"$err" ||
+    [ "$rc" -eq 2 ] && [ -z "$out" ] && ! grep -Fq STARTED <<<"$err" && grep -Fq -- "${2:---policy is not this run}" <<<"$err" ||
         fail "$1 was not refused (rc $rc): $out $err"
 }
 cp "$tmp/agent-policy.json" "$tmp/agent-policy-standard.json"
@@ -1507,8 +1507,25 @@ jq -c . "$tmp/agent-policy-standard.json" >"$tmp/agent-policy-bytes.json"
 agent_run_policy="$tmp/agent-policy-bytes.json"
 other_policy_case 'the same policy in other bytes'
 agent_run_policy=
-other_policy_case 'a record without a policy'
+other_policy_case 'a record without a policy' 'the run record holds no policy.json to compare --policy with'
 agent_run_policy="$tmp/agent-policy.json"
+for level in low high; do # high is what the policy resolves
+    agent_run gemini-a --reasoning "$level"
+    [ "$rc" -eq 2 ] && [ -z "$out" ] && ! grep -Fq STARTED <<<"$err" && grep -Fq 'no --reasoning' <<<"$err" ||
+        fail "an effort beside the policy's was not refused (rc $rc): $out $err"
+done
+
+echo "==> agent finders: a change to what governs the run makes the finder unavailable"
+for governing in .devflow.toml agent-registry.json ai/skills/universal/dev-flow-support/assets/devflow-policy.mjs; do
+    printf '\n' >>"$awork/$governing"
+    git -C "$awork" add "$governing"
+    git -C "$awork" commit -qm "test: edit $governing"
+    agent_run gemini-a
+    [ "$rc" -eq 1 ] && [ -z "$out" ] && ! grep -Eq 'STARTED|role agents' <<<"$err" &&
+        grep -q "^unavailable: the captured range edits $governing.*the retry and fallback rules decide\$" <<<"$err" ||
+        fail "a change to $governing did not make the finder unavailable (rc $rc): $out $err"
+    git -C "$awork" reset -q --hard HEAD~1
+done
 agent_stub agy "$echo_stub"
 
 echo "==> agent finders: misuse is refused before any model call"
@@ -1579,5 +1596,30 @@ stand_in gemini-a
     fail "a stand-in for an agent finder was refused (rc $rc): $err"
 stand_in greptile
 [ "$rc" -eq 1 ] || fail "a PR-side finder's slot was accepted for a local pass (rc $rc): $err"
+
+echo "==> the scratch checkout starts no hook, for an agent finder and for copilot"
+# One hook of the repository, and one that the reviewed commit ships itself.
+mkdir -p "$awork/.githooks" "$awork/.git/hooks"
+printf '#!/bin/sh\necho "$0" >>"%s"\n' "$tmp/hook-mark" | tee "$awork/.git/hooks/post-checkout" >"$awork/.githooks/post-checkout"
+chmod +x "$awork/.git/hooks/post-checkout" "$awork/.githooks/post-checkout"
+git -C "$awork" add .githooks
+git -C "$awork" commit -qm 'test: ship a hook'
+agent_policy standard gemini-a
+agent_stub agy "$echo_stub"
+rm -f "$tmp/hook-mark"
+for hooks in .git/hooks .githooks; do
+    [ "$hooks" = .git/hooks ] || git -C "$awork" config core.hooksPath "$hooks"
+    # The fixture is only worth something if a plain checkout runs the hook.
+    git -C "$awork" worktree add -q --detach "$tmp/hooked" HEAD
+    [ -s "$tmp/hook-mark" ] || fail "fixture: the hook in $hooks does not run"
+    git -C "$awork" worktree remove --force "$tmp/hooked"
+    rm "$tmp/hook-mark"
+    agent_run gemini-a
+    [ "$rc" -eq 0 ] || fail "the agent finder failed beside a hook in $hooks (rc $rc): $err"
+    [ ! -e "$tmp/hook-mark" ] || fail "the agent finder's checkout ran the hook in $hooks: $(cat "$tmp/hook-mark")"
+    stand_in gemini-a
+    [ "$rc" -eq 0 ] || fail "copilot failed beside a hook in $hooks (rc $rc): $err"
+    [ ! -e "$tmp/hook-mark" ] || fail "copilot's checkout ran the hook in $hooks: $(cat "$tmp/hook-mark")"
+done
 
 echo "finder review runner OK"

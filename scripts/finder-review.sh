@@ -34,9 +34,9 @@
 # AGENT FINDERS. The tool `agent` runs the registered finder of kind `agent`
 # that --finder names, on the harness, family and prompt file its registry
 # entry declares (harmon-devkit#2298). What differs from a CLI finder:
-#   - it runs only with the envelope flags, a dry run included, only in a
-#     checkout without uncommitted or untracked files, and only with the
-#     record's own policy.json as --policy;
+#   - it runs only with the envelope flags, a dry run included, only with the
+#     record's own policy.json as --policy, and only in a checkout without
+#     uncommitted or untracked files, which catches an accident, not an intent;
 #   - the registry entry and the prompt file are read at the merge base, never
 #     from the working tree, and no option names either file;
 #   - the model, tier and effort come from --policy, which must resolve a model
@@ -304,8 +304,8 @@ if [ "$TOOL" = agent ]; then
         echo "an agent finder runs only with the envelope flags: --envelope --run-id --head --stage --round --slot --tier --record-dir --base" >&2
         exit 2
     }
-    [ -n "$finder_slug" ] && [ -n "$policy_file" ] && [ -z "$finder_registry" ] || {
-        echo "an agent finder needs --finder and --policy, and takes no --finder-registry: its registry entry is read at the merge base" >&2
+    [ -n "$finder_slug" ] && [ -n "$policy_file" ] && [ -z "$finder_registry$explicit_reasoning" ] || {
+        echo "an agent finder needs --finder and --policy, and takes no --finder-registry and no --reasoning: its registry entry is read at the merge base, its effort from the policy" >&2
         exit 2
     }
     # From here on, for the lookups and for what the sandbox starts.
@@ -453,6 +453,10 @@ esac
 # an unknown CLI) gets that refusal rather than an envelope-input one.
 [ "$envelope_mode" = false ] || review_envelope_prepare "$MODE" "$slug" "$harness_slug"
 if [ "$TOOL" = agent ]; then
+    [ -f "$envelope_record_dir/policy.json" ] || {
+        echo "the run record holds no policy.json to compare --policy with: $envelope_record_dir" >&2
+        exit 2
+    }
     cmp -s "$policy_file" "$envelope_record_dir/policy.json" || {
         echo "--policy is not this run's policy: $policy_file differs from $envelope_record_dir/policy.json; pass that file" >&2
         exit 2

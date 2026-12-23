@@ -1086,6 +1086,10 @@ review_envelope_bind_scope() {
             exit 2
         }
     [ -z "$governing" ] || {
+        [ "${TOOL:-}" != agent ] || {
+            echo "unavailable: the captured range edits $(printf '%s' "$governing" | tr '\n' ' ')— an agent finder cannot review a change to what governs it; no review ran, and the retry and fallback rules decide" >&2
+            exit 1
+        }
         echo "the captured range edits $(printf '%s' "$governing" | tr '\n' ' ')— envelope mode resolves its inputs from this checkout, so it cannot review a change to them; use the role agents" >&2
         exit 1
     }

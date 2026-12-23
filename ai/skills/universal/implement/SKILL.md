@@ -588,10 +588,11 @@ on with the inline procedure.
    under `<record>/candidates/`, which the receipt publishes, so a refused one
    does not occupy the slot; the other runners still write into `passes/`
    directly. A line that starts with `unavailable:` means that no review ran.
-   The bare `task
-   challenge` / `task review` targets run Codex, whose envelope mode fails
-   closed today (harmon-devkit#1365), so for every Codex finder run the task
-   as usual and have the
+   Codex's envelope mode fails closed today (harmon-devkit#1365), so for every
+   Codex finder run the stage's task without the envelope flags, but name the
+   finder: `task challenge -- --finder <finder>` or `task review -- --finder
+   <finder>`. The bare task runs every finder of the stage and is refused when
+   one of them is an agent finder. Then have the
    `challenger`/`reviewer` role agent assemble `result.<role>` from its output,
    or, where the harness has no role agent, assemble it yourself the way the
    role would: decode the finder's badges against its registry `severity_map`,
@@ -605,9 +606,9 @@ on with the inline procedure.
    (`policy.json` `roles.<challenger|reviewer>.tier`); below it, dispatch the
    role agent. Then `receipt --pass <file>`. It admits only a **completed**
    pass of the stage's own role (`challenger` for challenge, `reviewer` for
-   review), produced at no lower than that resolved tier or, by an agent
-   finder, on exactly the harness, model and tier that `policy.json` resolved
-   for that finder, for a
+   review), produced at no lower than that resolved tier or, for an agent
+   finder, whatever that tier is, on exactly the harness, model and tier that
+   `policy.json` resolved for that finder, for a
    **configured** slot of the **active**
    stage's **next unadjudicated** round, reviewing the branch's **current
    head**, produced inside the stage's span; anything else is refused with
