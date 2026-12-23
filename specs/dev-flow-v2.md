@@ -405,7 +405,8 @@ where it can be tested:
   the fix rewrote the implicated lines and later rounds moved them. A
   `repeat-of` a fixed finding, and every `supersedes`, is `verified` only when
   the history proves that the cited line, mapped back through the later
-  rounds, was written by that fix. Otherwise it is `corrected` to `new` with
+  rounds, was written in the same file by that fix, or by the fix of a later
+  proven repeat of that finding. Otherwise it is `corrected` to `new` with
   the reason recorded, so it can be published and never counts as a repeat
   after a fix. A decided origin is no such proof. Without a change ledger the
   claim stays `unverified`.
