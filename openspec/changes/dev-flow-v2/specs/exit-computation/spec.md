@@ -204,7 +204,7 @@ disappearing from total counts.
 #### Scenario: A finding claims to repeat a fixed finding
 
 - **WHEN** a finding claims `repeat-of` a finding whose disposition changed code, or claims `supersedes`
-- **THEN** the claim is verified only if the origin of its line, mapped back through the later rounds, is proven to be that fix in the same file, or the fix of a later proven repeat of that finding, and is otherwise corrected to `new` with the reason recorded
+- **THEN** the claim is verified only if the origin of its line, mapped back through the later rounds, is proven to be, in the same file, the fix of any finding that verified `repeat-of` links join to the named one, and is otherwise corrected to `new` with the reason recorded
 
 #### Scenario: Unreadable or incomplete history prevents mechanical attribution
 

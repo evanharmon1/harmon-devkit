@@ -2228,23 +2228,17 @@ function verifyProvenance(finding, ledger, gitContext = null) {
   };
 }
 
-// Every later finding on the verified repeat chain of `rootTarget` that was fixed.
-function findLaterCodeChangingRepeats(rootTarget, currentRound, allByStageId) {
-  const visited = new Set([rootTarget.id]);
-  const queue = [{ id: rootTarget.id, round: rootTarget.round }];
-  const fixed = [];
-  while (queue.length > 0) {
-    const cur = queue.shift();
-    const link = `repeat-of:${cur.id}`;
-    for (const cand of allByStageId.values()) {
-      if (!cand || visited.has(cand.id) || cand.round <= cur.round || cand.round >= currentRound) continue;
-      if (cand.fingerprintStatus !== "verified" || cand.verifiedFingerprint !== link) continue;
-      visited.add(cand.id);
-      if (CODE_CHANGING_DISPOSITIONS.includes(cand.disposition)) fixed.push(cand);
-      queue.push({ id: cand.id, round: cand.round });
+// `named` and every finding of an earlier round than `currentRound` that VERIFIED
+// repeat-of links join to it, in either direction: together they are one defect.
+function findingsOfOneDefect(named, currentRound, allByStageId) {
+  const repeats = (a, b) => a.fingerprintStatus === "verified" && a.verifiedFingerprint === `repeat-of:${b.id}`;
+  const members = new Set([named]);
+  for (const member of members) {
+    for (const f of allByStageId.values()) {
+      if (f.round < currentRound && (repeats(f, member) || repeats(member, f))) members.add(f);
     }
   }
-  return fixed;
+  return [...members];
 }
 
 // `origin` is what verifyProvenance returned for the same finding.
@@ -2261,10 +2255,11 @@ function verifyFingerprint(finding, allByStageId, ledger, gitContext, origin) {
     return { status: "unverified", value: finding.fingerprint, reason: `referenced id "${targetId}" is not from an earlier round` };
   }
   const isDeferredRepeat = m[1] === "repeat-of" && ["defer", "decline", "file"].includes(target.disposition);
-  // A fix that failed can be followed by another one for a repeat of the same
-  // finding, and nothing tells a finder which id of that chain to name.
-  const fixes = findLaterCodeChangingRepeats(target, finding.round, allByStageId);
-  if (!isDeferredRepeat) fixes.unshift(target);
+  // Nothing tells a finder which id of a defect to name, so the fix of any of its
+  // findings counts. For one that was left open, only a later fix does.
+  const fixes = findingsOfOneDefect(target, finding.round, allByStageId).filter((f) =>
+    isDeferredRepeat ? f.round > target.round && CODE_CHANGING_DISPOSITIONS.includes(f.disposition) : f === target || CODE_CHANGING_DISPOSITIONS.includes(f.disposition),
+  );
   const isUnresolvedRepeat = fixes.length === 0;
   const originA = resolveOriginPath(finding.path, finding.round, ledger);
   const originB = resolveOriginPath(target.path, target.round, ledger);
@@ -2276,8 +2271,8 @@ function verifyFingerprint(finding, allByStageId, ledger, gitContext, origin) {
   // file would also satisfy — review round 1, confirmed: two unrelated
   // findings could be marked a verified repeat merely by sharing a path,
   // letting a fabricated repeat-of claim falsely trigger repeat_after_fix.
-  // Require the current finding's own line to be one that a fix of the named
-  // finding wrote, by the origin verifyProvenance proved for it
+  // Require the current finding's own line to be one that a fix of the same
+  // defect wrote, by the origin verifyProvenance proved for it
   // (harmon-devkit#2520), so a genuine repeat (the same defect resurfacing on
   // the line the fix touched) still verifies after its line number moved,
   // while a same-file coincidence does not.
@@ -2369,23 +2364,22 @@ function verifyFingerprint(finding, allByStageId, ledger, gitContext, origin) {
   const writtenIn = proven && origin.value !== "original" ? Number(origin.value.slice("round:".length)) : null;
   const fix = fixes.find((f) => f.round === writtenIn);
   if (fix) {
-    // A path can be freed and reused, so follow the named finding's file up to
-    // that fix, and the line's file back to it.
-    let file = target.path;
-    for (let r = target.round; r <= fix.round; r++) file = ledger.find((e) => e.round === r && e.renamed_from === file)?.path ?? file;
+    // A path can be freed and reused, so the line also has to come from the file
+    // that this fix left where its finding was.
+    const file = ledger.find((e) => e.round === fix.round && e.renamed_from === fix.path)?.path ?? fix.path;
     if (file === resolveOriginPath(finding.path, finding.round, ledger.filter((e) => e.round > fix.round))) {
       return { status: "verified", value: finding.fingerprint, targetDisposition: fix.disposition };
     }
   }
   const place = finding.line === null ? `the finding names no line, and "${finding.path}"` : `line ${finding.line} at "${finding.path}"`;
   const found = fix
-    ? `${place} comes from another file than "${target.path}" of round ${target.round}`
+    ? `${place} comes from another file than "${fix.path}" of round ${fix.round}`
     : origin.decided
       ? `its origin is decided, not proven (${origin.reason})`
       : proven
         ? `${place} was written by ${writtenIn === null ? "no round" : `round ${writtenIn}`}'s fix`
         : origin.reason;
-  const named = [...new Set(fixes.map((f) => `round ${f.round}'s`))].join(" or ");
+  const named = [...new Set(fixes.map((f) => f.round))].sort((a, b) => a - b).map((r) => `round ${r}'s`).join(" or ");
   return {
     status: "corrected",
     value: "new",

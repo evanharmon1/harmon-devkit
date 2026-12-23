@@ -357,7 +357,7 @@ try {
     refused("chain-stale-number", claim("chain-stale-number", chain, { line: 12 }, { ...deferred, middle: repaired() }), /round 2's own fix: line 12/);
 
     // A fix that failed, and a second fix for a proven repeat of the finding: a
-    // claim may name any id of that chain, and either fix can have written the line.
+    // claim may name any id of that defect, and either fix can have written the line.
     const again = (id, round, line, names, disposition, more = {}) => ({ id, round, path: "a.txt", line, provenance: "original", fingerprint: `repeat-of:${names}`, disposition, adjudicated_priority: "P1", ...more });
     const refixed = splice(fixed, 12, 1, "the second fix wrote this\n");
     const twice = [at(rows), at(fixed), at(refixed), at([...top, ...refixed])];
@@ -367,13 +367,43 @@ try {
     proven("chain-names-first-shifted", claim("chain-names-first-shifted", twice, { line: 15 }, second()), "delete");
     proven("chain-names-last", claim("chain-names-last", twice, { line: 15, fingerprint: "repeat-of:challenge-r2-mid-1" }, second()), "delete");
     proven("chain-line-of-the-first-fix", claim("chain-line-of-the-first-fix", twice, { line: 16 }, second()), "fix");
-    refused("chain-names-last-line-of-the-first-fix", claim("chain-names-last-line-of-the-first-fix", twice, { line: 16, fingerprint: "repeat-of:challenge-r2-mid-1" }, second()), /round 2's own fix: line 16 at "a\.txt" was written by round 1's fix/);
+    proven("chain-names-last-line-of-the-first-fix", claim("chain-names-last-line-of-the-first-fix", twice, { line: 16, fingerprint: "repeat-of:challenge-r2-mid-1" }, second()), "fix");
     proven("chain-supersedes", claim("chain-supersedes", twice, { line: 15, fingerprint: "supersedes:challenge-r1-fixed-1" }, second()), "delete");
     const thirdFix = splice(refixed, 12, 1, "the third fix wrote this\n");
     const thrice = [at(rows), at(fixed), at(refixed), at(thirdFix), at([...top, ...thirdFix])];
     const third = () => ({ middle: [...second().middle, again("challenge-r3-mid-1", 3, 12, "challenge-r2-mid-1", "restructure")] });
     proven("chain-names-first-of-three", claim("chain-names-first-of-three", thrice, { line: 15 }, third()), "restructure");
     proven("chain-names-middle-of-three", claim("chain-names-middle-of-three", thrice, { line: 15, fingerprint: "repeat-of:challenge-r2-mid-1" }, third()), "restructure");
+    // Rounds 2 and 3 both name round 1's finding. Whichever id round 5 names, the
+    // line of the third fix proves it, and so do the lines of the other two.
+    const siblings = () => ({ middle: [...second().middle, again("challenge-r3-mid-1", 3, 12, "challenge-r1-fixed-1", "restructure")] });
+    const spread = [at(rows), at(fixed), at(splice(fixed, 20, 1, "the second fix, elsewhere\n")), at(thirdFix.map((l, i) => (i === 19 ? "the second fix, elsewhere\n" : l)))];
+    const secondSpread = again("challenge-r2-mid-1", 2, 12, "challenge-r1-fixed-1", "delete");
+    const thirdSpread = again("challenge-r3-mid-1", 3, 12, "challenge-r1-fixed-1", "restructure");
+    for (const id of ["challenge-r1-fixed-1", "challenge-r2-mid-1", "challenge-r3-mid-1"]) {
+      proven(`siblings-name-${id}`, claim(`siblings-name-${id}`, thrice, { line: 15, fingerprint: `repeat-of:${id}` }, siblings()), "restructure");
+      for (const [line, disposition] of [[13, "fix"], [20, "delete"], [12, "restructure"]]) {
+        proven(`siblings-name-${id}-line-${line}`, claim(`siblings-name-${id}-line-${line}`, spread, { line, fingerprint: `repeat-of:${id}` }, { middle: [{ ...secondSpread }, { ...thirdSpread }] }), disposition);
+      }
+    }
+    // Two defects of one file stay two: round 2 fixed the other one.
+    const apart = (names) => ({ middle: [again("challenge-r1-other-1", 1, 25, "", "fix", { fingerprint: "new" }), again("challenge-r2-mid-1", 2, 25, names, "fix")] });
+    const pair = [at(rows), at(splice(fixed, 25, 1, "first fix of the other defect\n")), at(splice(fixed, 25, 1, "second fix of the other defect\n"))];
+    refused("two-defects", claim("two-defects", pair, { line: 25 }, apart("challenge-r1-other-1")), /round 1's own fix: line 25 at "a\.txt" was written by round 2's fix/);
+    proven("two-defects-names-the-other", claim("two-defects-names-the-other", pair, { line: 25, fingerprint: "repeat-of:challenge-r1-other-1" }, apart("challenge-r1-other-1")));
+    refused("supersedes-is-no-link", claim("supersedes-is-no-link", twice, { line: 15 }, { middle: [again("challenge-r2-mid-1", 2, 12, "", "fix", { fingerprint: "supersedes:challenge-r1-fixed-1" })] }), /round 1's own fix: line 15 at "a\.txt" was written by round 2's fix/);
+
+    // A finding that was left open: only a later fix counts, and without one the
+    // check for an unresolved repeat decides, whatever was fixed before it.
+    const open = [at(rows), at(fixed), at([...fixed, "end\n"])];
+    const leftOpen = (disposition) => ({ middle: [again("challenge-r2-mid-1", 2, 12, "challenge-r1-fixed-1", disposition)] });
+    for (const disposition of ["defer", "decline", "file"]) {
+      const got = claim(`left-open-${disposition}`, open, { line: 12, fingerprint: "repeat-of:challenge-r2-mid-1" }, leftOpen(disposition));
+      assert.deepEqual([got.last.fingerprintStatus, got.last.fingerprintTargetDisposition, got.repeats], ["verified", disposition, false], `left-open-${disposition}: an unresolved repeat`);
+      const line13 = claim(`left-open-${disposition}-other-line`, open, { line: 13, fingerprint: "repeat-of:challenge-r2-mid-1" }, leftOpen(disposition));
+      refused(`left-open-${disposition}-other-line`, line13, /maps to a\.txt:13 in round 2, not a\.txt:12/);
+      proven(`left-open-${disposition}-names-the-first`, claim(`left-open-${disposition}-names-the-first`, open, { line: 12 }, leftOpen(disposition)));
+    }
     proven("chain-deferred-then-fixed-twice", claim("chain-deferred-then-fixed-twice", [at(rows), at([...rows, "end\n"]), at([...fixed, "end\n"]), at([...refixed, "end\n"])], { line: 13 }, { ...deferred, middle: [...repaired(), again("challenge-r3-mid-1", 3, 12, "challenge-r2-mid-1", "fix")] }), "restructure");
     proven("chain-renamed", claim("chain-renamed", [at(rows), { "a.txt": null, "b.txt": fixed.join("") }, { "b.txt": refixed.join("") }], { path: "b.txt", line: 12 }, { middle: [again("challenge-r2-mid-1", 2, 12, "challenge-r1-fixed-1", "fix", { path: "b.txt" })] }));
     // A finding that is not a proven repeat is no link of the chain.
