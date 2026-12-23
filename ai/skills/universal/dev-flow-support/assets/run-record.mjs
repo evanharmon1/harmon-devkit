@@ -3533,17 +3533,25 @@ function admitPass(record, envelope, runDir) {
   if (active.stage !== stage) refuse(`the run's active stage is ${active.stage}`)
   const slots = resolvedSlots(record, runDir, stage)
   if (!slots.has(slot)) refuse(`slot ${slot} is not a configured ${stage} finder (${[...slots].join(', ') || 'none'})`)
+  // The shape the exit engine counts. Whether a substitute is a configured
+  // fallback depends on the governing policy, which record-pass.sh checks.
+  const { finder, substitutes_for: substituted } = envelope.payload
+  if (substituted ? substituted !== slot || finder === slot : finder !== slot) {
+    refuse(`finder ${finder}${substituted ? ` substituting for ${substituted}` : ''} does not fill slot ${slot}; only the slot's own finder does, or another one that names the slot in substitutes_for`)
+  }
   const { next, exhausted } = nextConfidenceRound(record, stage, adjudicatedRounds(runDir, stage), [...slots])
   if (next === null) refuse(exhaustedRefusal(stage, exhausted))
   if (round !== next) refuse(`the next unadjudicated ${stage} round is ${next}`)
   // A round's head is fixed from its first receipt to its adjudication; a
   // round whose head moved is invalidated and re-run, never mixed
   // (harmon-devkit#1445 owns that invalidation).
-  const fixed = receiptedPassNames(record)
+  const others = receiptedPassNames(record)
     .filter((file) => file.startsWith(`${stage}-r${round}-`))
-    .map((file) => readJson(join(runDir, 'passes', `${file}.json`), 'receipted pass').payload?.reviewed_head)
-    .find((value) => value !== reviewed)
+    .map((file) => readJson(join(runDir, 'passes', `${file}.json`), 'receipted pass').payload)
+  const fixed = others.map((payload) => payload?.reviewed_head).find((value) => value !== reviewed)
   if (fixed !== undefined) refuse(`${stage} round ${round} is fixed at head ${fixed} by its receipted passes; a moved round is invalidated and re-run (harmon-devkit#1445), never mixed`)
+  // The exit engine counts one finder for one slot of a round.
+  if (others.some((payload) => payload?.finder === finder)) refuse(`finder ${finder} already fills another slot of ${stage} round ${round}`)
   const { branch, head } = branchHead(runDir)
   if (envelope.head !== head || reviewed !== head) refuse(`it reviewed ${reviewed}, not ${branch}'s head ${head}`)
   if (typeof envelope.produced_at !== 'string' || !TIMESTAMP.test(envelope.produced_at) ||
