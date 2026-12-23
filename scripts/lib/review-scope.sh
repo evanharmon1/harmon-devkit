@@ -1080,14 +1080,16 @@ review_envelope_bind_scope() {
     # directories from the loader's own list, never as a file list kept
     # beside it.
     local governing
-    governing="$(git diff --no-ext-diff --name-only "$envelope_merge_base" "$envelope_head" -- \
-        agent-registry.json .devflow.toml "${review_envelope_package_roots[@]}")" || {
-            echo "could not check the captured range for governing-file edits" >&2
-            exit 2
-        }
+    local -a governing_paths=(agent-registry.json .devflow.toml "${review_envelope_package_roots[@]}")
+    # For an agent finder, also what starts it and what its instructions come from.
+    [ "${TOOL:-}" != agent ] || governing_paths+=(Taskfile.yml taskfiles scripts/stage-review.sh scripts/finder-review.sh scripts/lib)
+    governing="$(git diff --no-ext-diff --name-only "$envelope_merge_base" "$envelope_head" -- "${governing_paths[@]}")" || {
+        echo "could not check the captured range for governing-file edits" >&2
+        exit 2
+    }
     [ -z "$governing" ] || {
         [ "${TOOL:-}" != agent ] || {
-            echo "unavailable: the captured range edits $(printf '%s' "$governing" | tr '\n' ' ')— an agent finder cannot review a change to what governs it; no review ran, and the retry and fallback rules decide" >&2
+            echo "unavailable: the captured range edits $(printf '%s' "$governing" | tr '\n' ' ')— an agent finder cannot review a change to what governs it; no review ran, do not retry, the fallback rules decide" >&2
             exit 1
         }
         echo "the captured range edits $(printf '%s' "$governing" | tr '\n' ' ')— envelope mode resolves its inputs from this checkout, so it cannot review a change to them; use the role agents" >&2

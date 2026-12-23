@@ -590,9 +590,11 @@ on with the inline procedure.
    directly. A line that starts with `unavailable:` means that no review ran.
    Codex's envelope mode fails closed today (harmon-devkit#1365), so for every
    Codex finder run the stage's task without the envelope flags, but name the
-   finder: `task challenge -- --finder <finder>` or `task review -- --finder
-   <finder>`. The bare task runs every finder of the stage and is refused when
-   one of them is an agent finder. Then have the
+   finder and the run's policy: `task challenge -- --finder <finder> --policy
+   <record>/policy.json` or `task review -- --finder <finder> --policy
+   <record>/policy.json`. The bare task runs every finder of the stage, at the
+   default rigor, and is refused when one of them is an agent finder. Then have
+   the
    `challenger`/`reviewer` role agent assemble `result.<role>` from its output,
    or, where the harness has no role agent, assemble it yourself the way the
    role would: decode the finder's badges against its registry `severity_map`,

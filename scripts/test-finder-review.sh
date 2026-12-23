@@ -1516,13 +1516,15 @@ for level in low high; do # high is what the policy resolves
 done
 
 echo "==> agent finders: a change to what governs the run makes the finder unavailable"
-for governing in .devflow.toml agent-registry.json ai/skills/universal/dev-flow-support/assets/devflow-policy.mjs; do
+mkdir -p "$awork/taskfiles"
+for governing in .devflow.toml agent-registry.json ai/skills/universal/dev-flow-support/assets/devflow-policy.mjs \
+    Taskfile.yml taskfiles/review.yml scripts/stage-review.sh scripts/finder-review.sh scripts/lib/review-instructions/challenge.txt; do
     printf '\n' >>"$awork/$governing"
     git -C "$awork" add "$governing"
     git -C "$awork" commit -qm "test: edit $governing"
     agent_run gemini-a
     [ "$rc" -eq 1 ] && [ -z "$out" ] && ! grep -Eq 'STARTED|role agents' <<<"$err" &&
-        grep -q "^unavailable: the captured range edits $governing.*the retry and fallback rules decide\$" <<<"$err" ||
+        grep -q "^unavailable: the captured range edits $governing.*do not retry, the fallback rules decide\$" <<<"$err" ||
         fail "a change to $governing did not make the finder unavailable (rc $rc): $out $err"
     git -C "$awork" reset -q --hard HEAD~1
 done
@@ -1607,8 +1609,12 @@ git -C "$awork" commit -qm 'test: ship a hook'
 agent_policy standard gemini-a
 agent_stub agy "$echo_stub"
 rm -f "$tmp/hook-mark"
-for hooks in .git/hooks .githooks; do
-    [ "$hooks" = .git/hooks ] || git -C "$awork" config core.hooksPath "$hooks"
+# Set through the environment, which beats every configuration file, so a hooks
+# path that the host or the caller has set does not decide this test.
+unset GIT_CONFIG_PARAMETERS
+export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0
+for hooks in "$awork/.git/hooks" .githooks; do
+    GIT_CONFIG_VALUE_0="$hooks"
     # The fixture is only worth something if a plain checkout runs the hook.
     git -C "$awork" worktree add -q --detach "$tmp/hooked" HEAD
     [ -s "$tmp/hook-mark" ] || fail "fixture: the hook in $hooks does not run"

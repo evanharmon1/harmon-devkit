@@ -345,13 +345,16 @@ finder on another harness. A fallback that stands in for it names it as
 The dispatcher, the runner and their libraries are the reviewed checkout's own,
 as for the Copilot finder. So before you dispatch an `agent` finder, look at the
 changed paths (`git diff --name-only <base>...<head>`): if the change touches
-`.devflow.toml`, `agent-registry.json`, `Taskfile.yml`,
+`.devflow.toml`, `agent-registry.json`, `Taskfile.yml`, `taskfiles/`,
 `scripts/stage-review.sh`, `scripts/finder-review.sh`, `scripts/lib/` or the
-`dev-flow-support` package, the finder counts as unavailable, and the retry and
-fallback rules above decide. Nothing else takes its slot under its name: the
-receipt refuses a pass of an `agent` finder from any other producer than the one
-`policy.json` resolved for it. This look is about commits; the runner itself
-refuses a checkout with uncommitted or untracked files.
+`dev-flow-support` package, the finder counts as unavailable, and the fallback
+rules above decide. There is no retry for such a change, because a retry would
+start the changed runner; go straight to the fallback chain. The runner refuses
+such a change too, but by then it is the changed runner that decides. Nothing
+else takes the finder's slot under its name: the receipt refuses a pass of an
+`agent` finder from any other producer than the one `policy.json` resolved for
+it. This look is about commits; the runner itself refuses a checkout with
+uncommitted or untracked files.
 
 **Append the pass receipt, then verify.** One command decides whether a pass
 is accepted: `dev-flow-support/assets/run-record.mjs receipt`, run by the owner
