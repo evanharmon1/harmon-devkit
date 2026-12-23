@@ -847,6 +847,11 @@ STUB
         "*'state,isDraft,isCrossRepository'* | 'api --method '*) exec \"$bin_dir/gh\" \"\$@\" ;;" \
         "*) exec \"$checker_bin/gh\" \"\$@\" ;;" 'esac' >"$promoted_bin/gh"
     chmod +x "$promoted_bin/gh"
+    # The label change is the helper's first write; this stub only logs it.
+    mkdir -p "$checker_repo/ai/skills/universal/track-work/assets"
+    printf '%s\n' '#!/usr/bin/env bash' 'printf "label %s\n" "$1" >>"$GH_LOG"' \
+        >"$checker_repo/ai/skills/universal/track-work/assets/lifecycle-labels.sh"
+    chmod +x "$checker_repo/ai/skills/universal/track-work/assets/lifecycle-labels.sh"
     printf '%s\n' 'the merge changed the feature' >"$checker_repo/feature.txt"
     git -C "$checker_repo" add feature.txt
     changed_tree="$(git -C "$checker_repo" write-tree)"
@@ -895,9 +900,10 @@ STUB
     # head onto a new base, and require that neither the record nor the checker
     # state changed and that only an accepted call sent the request. A case can
     # set what the helper is told first: omit_state, helper_cwd, reported_base,
-    # pr_now ("HEAD BASE STATE" of its own read) and checker_now_sees ("HEAD
-    # STATE" of the checker's read).
-    omit_state='' helper_cwd='' reported_base='' pr_now='' checker_now_sees=''
+    # pr_now ("HEAD BASE STATE" of its own read), pr_then (a jq filter on its
+    # second read, after the proof) and checker_now_sees ("HEAD STATE" of the
+    # checker's read).
+    omit_state='' helper_cwd='' reported_base='' pr_now='' pr_then=. checker_now_sees=''
     catch_up() {
         local label="$1" tree="$2" want="$3" token="$4" bytes puts states=() seen
         shift 4
@@ -909,7 +915,8 @@ STUB
         : >"$log"
         read -r -a seen <<<"${pr_now:-$head_sha main OPEN}"
         pr_json "${seen[@]}" "${draft:-false}" >"${fixtures}/pr-1.json"
-        pr_json "$new_sha" main OPEN "${draft:-false}" >"${fixtures}/pr-2.json"
+        jq -c "$pr_then" "${fixtures}/pr-1.json" >"${fixtures}/pr-2.json"
+        pr_json "$new_sha" main OPEN "${draft:-false}" >"${fixtures}/pr-3.json"
         commit_json "$head_sha" "$base_oid" GitHub true >"${fixtures}/commit.json"
         ref_json "$base_oid" >"${fixtures}/ref.json"
         read -r -a seen <<<"${checker_now_sees:-$head_sha OPEN}"
@@ -923,11 +930,13 @@ STUB
         err="$(cat "${test_tmp}/stderr")"
         expect "$label" "$want" "$token"
         [ "$(guard_bytes)" = "$bytes" ] || fail "$label changed the run record or the checker state"
-        puts="$(grep -c -- '--method PUT' "$log" || true)"
+        puts="$(grep -Ec -- '--method PUT|^label ' "$log" || true)"
         if [ "$want" -eq 0 ]; then
-            [ "$out" = "$new_sha" ] && [ "$puts" -eq 1 ] || fail "$label printed '$out' after $puts requests"
+            # A promoted pull request loses merge-ready before the request.
+            [ "$out" = "$new_sha" ] && [ "$puts" -eq "$([ "${draft:-false}" = true ] && echo 1 || echo 2)" ] ||
+                fail "$label printed '$out' after $puts writes"
         else
-            [ -z "$out" ] && [ "$puts" -eq 0 ] || fail "$label printed '$out' and sent $puts requests"
+            [ -z "$out" ] && [ "$puts" -eq 0 ] || fail "$label printed '$out' and made $puts writes"
         fi
     }
     # land — GitHub made the catch-up; carry_on also carries the verdict to it.
@@ -999,16 +1008,18 @@ STUB
     catch_up "outdated checker files" "$feature_tree" 17 "update-branch: promoted-checkout-outdated:"
     expect "outdated checker files" 17 "(exit 19)"
     expect "outdated checker files" 17 'merge --ff-only <remote>/main'
+    expect "outdated checker files" 17 'complete a shallow clone with `git fetch --unshallow`, remove an info/grafts file'
     reported_base=
     mkdir "$cycle_state.lock"
     catch_up "a held state lock" "$feature_tree" 17 "update-branch: promoted-check-unread:"
-    expect "a held state lock" 17 "repeat the call when it has finished"
+    expect "a held state lock" 17 "repeat the call when it has finished, or, if no checker runs any more, run a checker check"
     rmdir "$cycle_state.lock"
-    for unread in '--json baseRefOid' 'pulls/7/reviews?'; do
+    for unread in 'pulls/7/reviews?' '--json baseRefOid'; do
         printf '%s\n' "$unread" >"${fixtures}/checker-down"
         catch_up "a failed live read ($unread)" "$feature_tree" 17 "update-branch: promoted-check-unread:"
         expect "a failed live read ($unread)" 17 "repeat the call"
     done
+    expect "an unreadable registry" 17 "if it fails the same way again, stop for owner recovery"
     rm "${fixtures}/checker-down"
     printf '%s\n' '#!/usr/bin/env bash' 'case "$*" in *check-codex-cloud-review.sh*) exit 124 ;; esac' \
         "exec \"$(command -v timeout || command -v gtimeout)\" \"\$@\"" >"$promoted_bin/timeout"
@@ -1061,6 +1072,35 @@ STUB
     jq 'del(.rounds.integration_exempt) | .stages.integration = {finders:["codex-cloud"]}' "${test_tmp}/policy.keep" >"$record_dir/policy.json"
     catch_up "a policy resolved by an older version" "$feature_tree" 0 ""
     cp "${test_tmp}/policy.keep" "$record_dir/policy.json"
+
+    echo "==> challenge round 2: the call's own pull request, a readable record, one last read"
+    # Finding 1: record and state agree with each other, but the call is for
+    # another pull request at the same head.
+    catch_up "another pull request at the same head" "$feature_tree" 17 "update-branch: promoted-record-mismatch:" --pr 8
+    expect "another pull request at the same head" 17 "bound to https://github.com/o/r/pull/7, not to o/r#8 of this call"
+    catch_up "the same number in another repository" "$feature_tree" 17 "not to o/other#7 of this call" --repo o/other
+    # Finding 2: a record that was named and cannot be read never passes for
+    # an open run, here with no state beside it, which alone is only a notice.
+    omit_state=1
+    mkdir "${test_tmp}/bad-record"
+    for bad in none 'not json' '{"outcome":null}' '{"run_id":""}' '{"run_id":"a"}{"run_id":"b"}'; do
+        [ "$bad" = none ] || printf '%s\n' "$bad" >"${test_tmp}/bad-record/run.json"
+        catch_up "an unreadable record ($bad)" "$feature_tree" 17 "update-branch: record-unreadable:" --record "${test_tmp}/bad-record"
+        [ ! -s "$log" ] || fail "an unreadable record ($bad) was not refused before every read: $(cat "$log")"
+    done
+    catch_up "an empty record argument" "$feature_tree" 2 "--record requires a run directory" --record ''
+    omit_state=
+    # Finding 7: the pull request changes while the proof runs. The expected
+    # head of the request does not guard the base, and the label is a write.
+    pr_then='.baseRefName = "release"'
+    catch_up "a base changed during the proof" "$feature_tree" 14 "update-branch: retarget:"
+    pr_then=".headRefOid = \"$other_sha\""
+    catch_up "a push during the proof" "$feature_tree" 12 "update-branch: stale-head:"
+    pr_then='.state = "MERGED"'
+    catch_up "merged during the proof" "$feature_tree" 16 "update-branch: refused:"
+    pr_then='del(.baseRefName)'
+    catch_up "an incomplete last read" "$feature_tree" 13 "update-branch: indeterminate:"
+    pr_then=.
 
     echo "==> row 8: a finding that arrives after the carry refuses until it is settled"
     late_finding
@@ -1127,6 +1167,12 @@ STUB
     land
     catch_up "row 7, carry never ran" "$feature_tree" 17 "update-branch: promoted-carry-required:"
     expect "row 7" 17 "run the checker's carry for this head, which need not wait for CI"
+    # Finding 11 of challenge round 2: where no carry can help, the refusal
+    # names the fresh review at once and does not ask for a carry first.
+    cp "$record_dir/policy.json" "${test_tmp}/policy.keep"
+    jq '(.stages.integration.finder[] | select(.id == "codex-cloud")).carry = "fresh"' "${test_tmp}/policy.keep" >"$record_dir/policy.json"
+    catch_up "row 11, a fresh review owed before any carry" "$feature_tree" 17 "update-branch: promoted-review-owed:"
+    cp "${test_tmp}/policy.keep" "$record_dir/policy.json"
     checker_call carry --head "$checker_live_head" --run-id "$run_id"
     expect "row 7, carry" 0 ""
     catch_up "row 7, after carry" "$feature_tree" 0 ""
@@ -1754,6 +1800,10 @@ for needle in \
     'A run that ended by promotion takes no receipt' \
     'So `merge-ready` comes off before the call, or at once after a refusal' \
     'that spent its budget on an earlier head owes nothing' \
+    'and once more directly before the first write' \
+    'the record, the checker state and the call name the same PR' \
+    'It does not detect a checker state that somebody edited by hand, and neither does the readiness gate.' \
+    'A given `--record` that holds no readable `run.json` refuses every call' \
     '| `promoted-carry-required` | run `carry` for this head;' \
     '`- Base catch-up: <captured head> → <new head> (update-branch)`'; do
     case "$skill_flat" in

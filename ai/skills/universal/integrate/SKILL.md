@@ -3016,15 +3016,16 @@ fresh-run follow-up text beginning "A later human request to reverse a
 A promoted PR's catch-up passes both `--record` and `--state`. A closed run
 takes no further receipt, so the helper asks for none on a later head.
 Instead it proves the review again on **every** call, the first included. It
-reads the live PR first, so a closed PR, a newer push and a changed base keep
-their own exits, and it sends nothing unless all of this holds for each
-reviewer that the run's policy requires (harmon-devkit#2580):
+reads the live PR first, and once more directly before the first write, so a
+closed PR, a newer push and a changed base keep their own exits. It sends
+nothing unless all of this holds for each reviewer that the run's policy
+requires (harmon-devkit#2580):
 
 - its `--state` is given and readable, and carries the reviewer's trusted
   profile. A gating reviewer other than Codex that spent its budget on an
   earlier head owes nothing, as at the readiness gate;
-- the record passes strict validation, ended by its own promotion, and binds
-  this PR and this checker state;
+- the record passes strict validation and ended by its own promotion, and the
+  record, the checker state and the call name the same PR;
 - the promoted head has its clean receipt for that cycle;
 - the captured head is the promoted head, or a Codex carry of it that the
   run's policy allows. After each catch-up run `carry` for the new head first.
@@ -3033,6 +3034,10 @@ reviewer that the run's policy requires (harmon-devkit#2580):
   checks on the final head;
 - the checker's live `check --read-only` answers clean. It derives both diff
   identities afresh and finds an unsettled finding.
+
+The proof guards against stale, incomplete and mixed-up records and against a
+changed PR. It does not detect a checker state that somebody edited by hand,
+and neither does the readiness gate.
 
 The stored carry alone is never trusted, and the guard writes nothing at all.
 So `merge-ready` comes off before the call, or at once after a refusal: run
@@ -3048,8 +3053,8 @@ exit 17 and names its next step:
 | `promoted-policy-unreadable` | return the PR to draft and use a follow-up run |
 | `promoted-commits-missing` | run the `git fetch` it names, in the same checkout |
 | `promoted-checkout-outdated` | update the checkout with the commands it names, then repeat the call |
-| `promoted-check-unread` | nothing was sent; repeat the call |
-| `promoted-record-mismatch`, `promoted-receipt-missing` | pass the record and the unedited state of the same run, or stop for owner recovery |
+| `promoted-check-unread` | nothing was sent; repeat the call. For a state lock that no checker holds any more, follow the checker's own message; if the registry stays unreadable, stop for owner recovery |
+| `promoted-record-mismatch`, `promoted-receipt-missing` | pass the record and the state of the same run and of this PR, or stop for owner recovery |
 
 A non-gating finder's state keeps the rules above.
 
@@ -3738,10 +3743,12 @@ run's admitted findings and adjudications.
 
 For `update-branch.sh`, pass `--record "<record dir>"` along with every
 `--state`: it refuses run-owned checker state at the head when `--record` is
-omitted. Before any GitHub write it also refuses a terminal unreceipted cycle
-with `integration-receipt-required`. A findings-only receipt for a cycle
-attesting the captured head gets `integration-clean-receipt-required` (also
-exit 17). Admit a clean replay receipt while that head is still current.
+omitted. A given `--record` that holds no readable `run.json` refuses every
+call (`record-unreadable`, exit 17). Before any GitHub write it also refuses
+a terminal unreceipted cycle with `integration-receipt-required`. A
+findings-only receipt for a cycle attesting the captured head gets
+`integration-clean-receipt-required` (also exit 17). Admit a clean replay
+receipt while that head is still current.
 A run that ended by promotion takes no receipt: there the helper proves the
 review again on each call instead (§ "Base reconciliation").
 

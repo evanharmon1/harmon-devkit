@@ -127,13 +127,13 @@
 #       open. Never the fallback: stop and report (for a fork, ask for
 #       maintainer edits).
 #   17  unsettled cycle — a required finder's --state does not record a
-#       settled clean cycle for this PR/head, any --state cannot be read, an
-#       advisory cycle is not yet terminal, or an advisory relaxation lacks a
-#       required finder's state. For a required cycle run a final checker
-#       `check` first; an advisory cycle waits for its own finder's terminal
-#       completion signal or its finder's documented settlement. Under a
-#       promoted run also a review that is not proved again. No GitHub write
-#       was made. Never a local-merge fallback.
+#       settled clean cycle for this PR/head, any --state or a given --record
+#       cannot be read, an advisory cycle is not yet terminal, or an advisory
+#       relaxation lacks a required finder's state. For a required cycle run a
+#       final checker `check` first; an advisory cycle waits for its own
+#       finder's terminal completion signal or its finder's documented
+#       settlement. Under a promoted run also a review that is not proved
+#       again. No GitHub write was made. Never a local-merge fallback.
 
 set -euo pipefail
 
@@ -227,7 +227,10 @@ while [ "$#" -gt 0 ]; do
         [ "$#" -ge 2 ] || usage
         case "$1" in
         --repo) repo=$2 ;;
-        --record) record_dir=$2 ;;
+        --record)
+            [ -n "$2" ] || refuse "--record requires a run directory"
+            record_dir=$2
+            ;;
         --issue) issue=$2 ;;
         --pr) pr=$2 ;;
         --head) head=$2 ;;
@@ -265,6 +268,9 @@ valid_sha "$head" || refuse "--head must be a 40-hex commit SHA"
 valid_uint "$wait_sec" || refuse "--wait must be a non-negative integer"
 valid_uint "$interval_sec" || refuse "--interval must be a non-negative integer"
 [ -z "$issue" ] || grep -Eq '^[1-9][0-9]*$' <<<"$issue" || refuse "--issue must be a positive integer"
+# A record that was named and cannot be read must not pass for an open run.
+[ -z "$record_dir" ] || jq -se 'length == 1 and (.[0] | type == "object" and (.run_id | type == "string" and length > 0))' "$record_dir/run.json" >/dev/null 2>&1 ||
+    finish record-unreadable 17 "--record ${record_dir} holds no readable run record (run.json) — pass the run's own directory; no GitHub write was made"
 
 if [ "$queue_head_upkeep" -eq 1 ]; then
     printf 'update-branch: queue-head-upkeep: %s\n' "$queue_head_reason" >&2
@@ -549,7 +555,7 @@ if [ "$promoted_run" -eq 1 ]; then
     proof_dir="$(mktemp -d -t update-branch-proof-XXXXXX)"
     trap 'rm -rf "$proof_dir"' EXIT
     if ! node "$ub_script_dir/../../dev-flow-support/assets/lib/integrator-review-authority.mjs" require-promoted-catch-up \
-        "$record_dir" "$head" "$proof_dir" ${promoted_states[@]+"${promoted_states[@]}"} >"$proof_dir/live" 2>"$proof_dir/said"; then
+        "$record_dir" "$repo" "$pr" "$head" "$proof_dir" ${promoted_states[@]+"${promoted_states[@]}"} >"$proof_dir/live" 2>"$proof_dir/said"; then
         proof_error="$(tail -n 1 "$proof_dir/said" | grep . || echo 'promoted-check-unread: the record check stopped without an answer; repeat the call')"
         finish "${proof_error%%:*}" 17 "${proof_error#*: } — no GitHub write was made"
     fi
@@ -573,11 +579,18 @@ if [ "$promoted_run" -eq 1 ]; then
         *:head-changed:*) finish stale-head 12 "the PR head moved while its review was checked: ${check_detail} — a newer push; re-run the gate" ;;
         # Neither a failed read nor an unfit checkout says anything about the review.
         16:* | 124:* | 137:* | *"read failed"* | *"moved while"*) finish promoted-check-unread 17 "the live check of the review did not finish (exit ${check_rc}): ${check_detail} — nothing was sent to GitHub; repeat the call" ;;
-        19:* | *"asset freshness"* | *"not in the object database"*) finish promoted-checkout-outdated 17 "the live check cannot run from this checkout (exit ${check_rc}): ${check_detail} — nothing was sent to GitHub; run \`${fetch_hint}\`, fast-forward the checkout that holds this helper with \`git -C ${ub_script_dir} merge --ff-only <remote>/${base}\` (a lane's worktree to the pull request's head instead), then repeat the call" ;;
+        19:* | *"asset freshness"* | *"not in the object database"*) finish promoted-checkout-outdated 17 "the live check cannot run from this checkout (exit ${check_rc}): ${check_detail} — nothing was sent to GitHub; run \`${fetch_hint}\`, fast-forward the checkout that holds this helper with \`git -C ${ub_script_dir} merge --ff-only <remote>/${base}\` (a lane's worktree to the pull request's head instead), complete a shallow clone with \`git fetch --unshallow\`, remove an info/grafts file, then repeat the call" ;;
         *) finish promoted-review-unproven 17 "the checker does not prove the review for ${head} (exit ${check_rc}): ${check_detail} — resolve what it reports; if the change or its history moved, return the pull request to draft and get a fresh review under a follow-up run; no GitHub write was made" ;;
         esac
     done <"$proof_dir/live"
     rm -rf "$proof_dir"
+    # The proof can take minutes, and the expected head does not guard the base.
+    before="$(read_pr)" || finish indeterminate 13 "cannot read PR #${pr} again after the proof — no GitHub write was made; repeat the call"
+    current_state="$(field "$before" state)" && current_base="$(field "$before" baseRefName)" && current_head="$(field "$before" headRefOid)" ||
+        finish indeterminate 13 "the PR read after the proof is incomplete — no GitHub write was made; repeat the call"
+    [ "$current_state" = OPEN ] || finish refused 16 "PR #${pr} became ${current_state} during the proof"
+    [ "$current_base" = "$base" ] || finish retarget 14 "the PR base became ${current_base} during the proof, not the captured ${base} — base-retargeted applies"
+    [ "$current_head" = "$head" ] || finish stale-head 12 "the PR head became ${current_head} during the proof — a newer push; re-run the gate"
 fi
 
 if [ "$is_cross_repo" = true ]; then

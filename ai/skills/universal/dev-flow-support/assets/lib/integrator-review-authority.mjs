@@ -870,6 +870,9 @@ export function assertPromotedCatchUp(record, state, { recordDir, catchUpHead, p
   const attested = state.carry?.attests_head ?? state.head
   if (record.outcome !== 'ready-for-review' || !SHA40.test(promoted ?? '')) throw new Error(`promoted-record-mismatch: run ${record.run_id} did not end by its own promotion`)
   if (state.run_id !== record.run_id) throw new Error(`promoted-record-mismatch: the ${finder} state belongs to run ${state.run_id ?? 'none'}, not to the promoted run ${record.run_id}; pass the record and the state of the same run`)
+  if (catchUpHead !== promoted && (finder !== 'codex-cloud' || policy?.stages?.integration?.finder?.find((entry) => entry.id === finder)?.carry === 'fresh')) {
+    throw new Error(`promoted-review-owed: a ${finder} verdict does not carry to ${catchUpHead} under the run's policy; return the pull request to draft and get a fresh review under a follow-up run`)
+  }
   if (attested !== catchUpHead) throw new Error(`promoted-carry-required: no carry attests ${catchUpHead}, only ${attested}; run the checker's carry for this head, which need not wait for CI. If it answers that the change moved, the diff is no longer the reviewed one: return the pull request to draft and get a fresh review under a follow-up run`)
   if (state.phase !== 'attached' || state.last_reviewed_verdict !== 'clean' || state.last_reviewed_head !== state.head) {
     throw new Error(`unsettled-cycle: the ${finder} state does not record a settled clean cycle; settle every finding, run a final checker check, then catch up`)
@@ -880,9 +883,6 @@ export function assertPromotedCatchUp(record, state, { recordDir, catchUpHead, p
   } catch { /* reported below: the closed run cannot take the usual remedy */ }
   if (receipted !== 'receipted') throw new Error(`promoted-receipt-missing: promoted head ${promoted} has no admitted clean receipt for ${finder} cycle ${state.charged_cycles + state.exempt_cycles}, and a closed run cannot gain one; stop for owner recovery`)
   if (catchUpHead === promoted) return
-  if (finder !== 'codex-cloud' || policy?.stages?.integration?.finder?.find((entry) => entry.id === finder)?.carry === 'fresh') {
-    throw new Error(`promoted-review-owed: a ${finder} verdict does not carry to ${catchUpHead} under the run's policy; return the pull request to draft and get a fresh review under a follow-up run`)
-  }
   const bound = terminalReviewHistory(record, recordDir).some((item) => item.verdict === 'clean' &&
     item.cycles.some((cycle) => cycle.finder === finder && promotedCarryBinds(state, promoted, catchUpHead, { head: item.head, cycle })))
   if (!bound) throw new Error(`promoted-record-mismatch: the carry to ${catchUpHead} does not start at the review that promoted head ${promoted} rests on; stop for owner recovery`)
@@ -900,13 +900,15 @@ function validateRunStrictly(dir, refusal) {
 
 // The record's half for each reviewer a promoted run still requires at this head,
 // by the rules of receipt admission: one whose budget was spent on an earlier head
-// owes nothing, as in readiness-gate.sh. Each state is read once, into COPY_DIR.
-// Prints "COPY<tab>ACTOR_ID" for each state that the checker must prove live.
-async function provePromotedRecord(recordDir, catchUpHead, copyDir, stateFiles) {
+// owes nothing, as in readiness-gate.sh. Record and states have to name the pull
+// request of the call. Each state is read once, into COPY_DIR. Prints
+// "COPY<tab>ACTOR_ID" for each state that the checker must prove live.
+async function provePromotedRecord(recordDir, call, catchUpHead, copyDir, stateFiles) {
   const { LEGACY_CODEX_PROFILE, requiredFinders, trustedFinderProfile } = await import('./integrator-receipt-auth.mjs')
   const { classifyIntegrationFinders } = await import('./integration-finder-requirements.mjs')
   validateRunStrictly(recordDir, 'promoted-record-mismatch: the promoted run record failed strict validation; stop for owner recovery')
   const record = readJson(join(recordDir, 'run.json'))
+  if (!matchesPrBinding(record, call)) throw new Error(`promoted-record-mismatch: the record is bound to ${record.pr_bindings?.at(-1)?.url ?? 'no pull request'}, not to ${call.repo}#${call.pr} of this call; pass the record and the states of that pull request`)
   // Only what this decision reads has to be there: a policy that an older
   // version of the tools resolved may lack fields that came later.
   let policy
@@ -921,7 +923,7 @@ async function provePromotedRecord(recordDir, catchUpHead, copyDir, stateFiles) 
     throw new Error(`promoted-policy-unreadable: the run's policy.json does not say which reviews this head needs (${error.message}); return the pull request to draft and use a follow-up run`)
   }
   const states = stateFiles.map((file, index) => {
-    if (existsSync(`${file}.lock`)) throw new Error(`promoted-check-unread: another checker process holds ${file}.lock; repeat the call when it has finished`)
+    if (existsSync(`${file}.lock`)) throw new Error(`promoted-check-unread: another checker process holds ${file}.lock; repeat the call when it has finished, or, if no checker runs any more, run a checker check and follow its own message about the lock`)
     const copy = join(copyDir, `${index}.json`)
     let state = null
     try { writeFileSync(copy, readFileSync(file)); state = readJson(copy) } catch { /* reported below */ }
@@ -938,7 +940,7 @@ async function provePromotedRecord(recordDir, catchUpHead, copyDir, stateFiles) 
     assertPromotedCatchUp(record, state, { recordDir, catchUpHead, policy })
     let profile
     try { ({ profile } = trustedFinderProfile(state.repo, state.pr, finder)) } catch (error) {
-      throw new Error(`promoted-check-unread: the trusted ${finder} profile cannot be read (${error.stderr || error.message}); repeat the call`)
+      throw new Error(`promoted-check-unread: the trusted ${finder} profile cannot be read (${error.stderr || error.message}); repeat the call, and if it fails the same way again, stop for owner recovery`)
     }
     if (stable(state.finder ?? LEGACY_CODEX_PROFILE) !== stable(profile)) throw new Error(`promoted-record-mismatch: the ${finder} state does not carry the reviewer's trusted profile, so its live check could miss a finding; restore the unedited state, or get a fresh review under a follow-up run if the registry changed since`)
     return `${copy}\t${profile.actor_id}\n`
@@ -1097,8 +1099,8 @@ function isCliEntry() {
 }
 
 if (isCliEntry() && process.argv[2] === 'require-promoted-catch-up') {
-  const [recordDir, catchUpHead, copyDir, ...stateFiles] = process.argv.slice(3)
-  provePromotedRecord(recordDir, catchUpHead, copyDir, stateFiles).then((live) => process.stdout.write(live), ({ message }) => {
+  const [recordDir, repo, pr, catchUpHead, copyDir, ...stateFiles] = process.argv.slice(3)
+  provePromotedRecord(recordDir, { repo, pr }, catchUpHead, copyDir, stateFiles).then((live) => process.stdout.write(live), ({ message }) => {
     // One line that starts with its refusal token, whatever went wrong.
     const named = /^(promoted-[a-z-]+|required-state-missing|unsettled-cycle): /.test(message)
     process.stderr.write(`${named ? '' : 'promoted-record-mismatch: '}${message.replace(/\s+/g, ' ').trim()}\n`)
@@ -1111,7 +1113,7 @@ if (isCliEntry() && process.argv[2] === 'require-promoted-catch-up') {
     const validCommand = ((command === 'require-receipt' || settlementProbe) && catchUpHead === undefined) ||
       (command === 'require-catch-up-receipt' && SHA40.test(catchUpHead ?? ''))
     if (!validCommand || !recordDir || !stateFile || extra.length > 0) {
-      throw new Error('usage: integrator-review-authority.mjs require-receipt RECORD_DIR STATE_FILE | require-reserve-eligible RECORD_DIR STATE_FILE | require-carry-eligible RECORD_DIR STATE_FILE | require-catch-up-receipt RECORD_DIR STATE_FILE HEAD | require-promoted-catch-up RECORD_DIR HEAD COPY_DIR [STATE_FILE...]')
+      throw new Error('usage: integrator-review-authority.mjs require-receipt RECORD_DIR STATE_FILE | require-reserve-eligible RECORD_DIR STATE_FILE | require-carry-eligible RECORD_DIR STATE_FILE | require-catch-up-receipt RECORD_DIR STATE_FILE HEAD | require-promoted-catch-up RECORD_DIR OWNER/REPO PR HEAD COPY_DIR [STATE_FILE...]')
     }
     const current = readJson(join(recordDir, 'run.json'))
     const state = readJson(stateFile)
