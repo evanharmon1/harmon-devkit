@@ -28,26 +28,40 @@ function filesWith(text) {
   assert.ok(found.status === 0 || found.status === 1, `git grep failed: ${found.stderr}`)
   return found.stdout.split('\n').filter(Boolean)
 }
-// The legend a Markdown text prints, unwrapped to one line; null when it has none.
-function printedLegend(text) {
-  return text.replace(/\s+/g, ' ').match(/Stage glyphs: .*? mean nothing else\./u)?.[0] ?? null
+const HEADINGS = ['Stage glyphs:', 'Status glyphs:', 'Lane and PR glyphs:']
+// How the legends in a Markdown text compare with the generated one. Every place
+// that starts a legend, or a part of one, has to be a whole and equal legend.
+function printedLegends(text) {
+  const line = text.replace(/\s+/g, ' ')
+  if (!HEADINGS.some((heading) => line.includes(heading))) return 'none'
+  const rest = line.replaceAll(legendText(), '')
+  return HEADINGS.some((heading) => rest.includes(heading)) ? 'different' : 'equal'
 }
 
-// The set agreed in harmon-devkit#2516, in the wording harmon-init v5.23.0 ships.
+// The set agreed in harmon-devkit#2516, in the wording harmon-init v5.23.0 ships,
+// each under the id by which a renderer looks it up.
 const AGREED = {
-  stages: ['🔨 implement', '🧪 verify', '⚔️ challenge', '🔍 review', '🛡️ security', '🏗️ ci', '🧩 integrate'],
-  status: ['✅ clean/green', '🔴 P0/P1 open', '🟡 P2 deferred', '⚪ P3 noted', '⏳ waiting on CI or a reviewer', '⛔ blocked/escalating', '🏁 stage converged'],
+  stages: [
+    'implement 🔨 implement', 'verify 🧪 verify', 'challenge ⚔️ challenge', 'review 🔍 review', 'security 🛡️ security',
+    'ci 🏗️ ci', 'integration 🧩 integrate',
+  ],
+  status: [
+    'clean ✅ clean/green', 'p0_p1_open 🔴 P0/P1 open', 'p2_deferred 🟡 P2 deferred', 'p3_noted ⚪ P3 noted',
+    'waiting ⏳ waiting on CI or a reviewer', 'blocked ⛔ blocked/escalating', 'converged 🏁 stage converged',
+  ],
   lanes: [
-    '👤 needs the operator', '❓ question waiting on the operator', '🚀 merge-ready', '📦 parked', '📝 draft PR',
-    '💤 quiet past the stall threshold', '⏰ past deadline', '🔁 behind base', '🔧 fix round in progress',
-    '💬 review thread awaiting a reply', '🧊 held by a limit (gate concurrency, capacity)',
-    '♻️ review verdict carried to a new head', '🪫 usage limit reached', '🎉 merged',
+    'needs_operator 👤 needs the operator', 'question ❓ question waiting on the operator', 'merge_ready 🚀 merge-ready',
+    'parked 📦 parked', 'draft 📝 draft PR', 'quiet 💤 quiet past the stall threshold', 'past_deadline ⏰ past deadline',
+    'behind_base 🔁 behind base', 'fix_round 🔧 fix round in progress', 'awaiting_reply 💬 review thread awaiting a reply',
+    'held 🧊 held by a limit (gate concurrency, capacity)', 'carried ♻️ review verdict carried to a new head',
+    'usage_limit 🪫 usage limit reached', 'merged 🎉 merged',
   ],
 }
 
-check('the legend holds the agreed set and nothing else', () => {
+check('the legend holds the agreed set, each glyph under its id, and nothing else', () => {
   for (const [group, entries] of Object.entries(AGREED)) {
-    assert.deepEqual(LEGEND[group].map(({ glyph, meaning }) => `${glyph} ${meaning}`), entries, group)
+    assert.deepEqual(LEGEND[group].map(({ id, glyph, meaning }) => `${id} ${glyph} ${meaning}`), entries, group)
+    assert.deepEqual(Object.entries(glyphsById(group)).map((pair) => pair.join(' ')), entries.map((entry) => entry.split(' ', 2).join(' ')), group)
   }
   assert.deepEqual(Object.keys(LEGEND).sort(), [...Object.keys(AGREED), 'reserved'].sort())
   const fallbacks = Object.keys(AGREED).flatMap((group) => LEGEND[group]).filter((entry) => 'fallback' in entry)
@@ -55,9 +69,10 @@ check('the legend holds the agreed set and nothing else', () => {
   assert.deepEqual(LEGEND.reserved, { glyphs: ['🟩', '🟨', '🟥'], meaning: 'file overlap' })
 })
 
-check('no two entries share a glyph or a meaning, and a repeat is found', () => {
+check('no two entries share an id, a glyph or a meaning, and a repeat is found', () => {
   assert.deepEqual(legendProblems(LEGEND), [])
   const changed = (change) => { const copy = structuredClone(LEGEND); change(copy); return legendProblems(copy).join('; ') }
+  assert.equal(changed((copy) => { copy.lanes[0].id = 'parked' }), 'id parked is used twice')
   assert.match(changed((copy) => { copy.lanes[0].glyph = copy.stages[0].glyph }), /glyph 🔨 is used twice/u)
   assert.match(changed((copy) => { copy.lanes[0].glyph = '⚔' }), /glyph ⚔ is used twice/u, 'without its variation selector')
   assert.match(changed((copy) => { copy.lanes[0].glyph = '🔋' }), /glyph 🔋 is used twice/u, 'a fallback')
@@ -70,9 +85,17 @@ check('the retired integrate glyph is nowhere under ai/', () => {
 })
 
 check('every Markdown legend under ai/ is the generated text', () => {
-  const files = filesWith('Stage glyphs:').filter((file) => file.endsWith('.md'))
-  assert.ok(files.includes('ai/skills/universal/integrate/SKILL.md'), `the integrate legend was not found in ${files}`)
-  for (const file of files) assert.equal(printedLegend(read(file)), legendText(), file)
+  const files = new Set(HEADINGS.flatMap(filesWith).filter((file) => file.endsWith('.md')))
+  assert.ok(files.has('ai/skills/universal/integrate/SKILL.md'), `the integrate legend was not found in ${[...files]}`)
+  for (const file of files) assert.equal(printedLegends(read(file)), 'equal', file)
+})
+
+check('a second or partial legend in the same file is found', () => {
+  const whole = legendText()
+  assert.equal(printedLegends(`${whole}\ntext\n${whole.replace(/ · /g, ' ·\n')}`), 'equal')
+  assert.equal(printedLegends(`${whole}\ntext\n${whole.replace('🎉 merged', '🎉 landed')}`), 'different')
+  assert.equal(printedLegends(`${whole}\nStatus glyphs: ✅ clean/green.`), 'different')
+  assert.equal(printedLegends('no legend'), 'none')
 })
 
 check('the renderers take their glyphs from the legend and keep no copy', () => {
@@ -101,25 +124,33 @@ check('the overlap preview uses exactly the reserved squares', () => {
 })
 
 // AGENTS.md comes from the harmon-init template, so its legend changes with a
-// template update. Until that update shows a new glyph the comparison is
-// pending; from then on the whole legend must match.
-const NEW_GLYPHS = ['🧩', '🔋', ...LEGEND.lanes.map(({ glyph }) => glyph), ...LEGEND.reserved.glyphs]
+// template update. While its § Stage Ledger still gives the integrate stage the
+// retired glyph the comparison is pending; any other legend there must be equal.
+const RETIRED = `${String.fromCodePoint(0x1f6a2)} integrate.`
 function agentsLegend(text) {
-  if (!NEW_GLYPHS.some((glyph) => text.includes(glyph))) return 'pending'
-  return printedLegend(text) === legendText() ? 'equal' : 'different'
+  const section = text.split(/^(?=## )/m).find((part) => /^## Stage Ledger$/m.test(part)) ?? ''
+  const stages = section.replace(/\s+/g, ' ').match(/Stage glyphs: [^.]*\./u)?.[0] ?? ''
+  return stages.endsWith(RETIRED) ? 'pending' : printedLegends(section)
 }
 
-check('the AGENTS.md comparison starts with the first new glyph', () => {
-  assert.equal(agentsLegend('Stage glyphs: 🔨 implement.'), 'pending')
-  assert.equal(agentsLegend(`before\n${legendText().replace(/ · /g, ' ·\n')} after`), 'equal')
-  assert.equal(agentsLegend('Stage glyphs: 🔨 implement · 🧩 integrate.'), 'different')
-  assert.equal(agentsLegend(legendText().replace('🎉 merged', '🎉 landed')), 'different')
+check('the AGENTS.md comparison reads the legend of § Stage Ledger', () => {
+  const agents = (legend, elsewhere = '') => `# A\n\n${elsewhere}\n\n## Stage Ledger\n\n${legend}\n\n## Rigor\n\n${elsewhere}\n`
+  const retired = `Stage glyphs: 🔨 implement ·\n${RETIRED} Status glyphs: ✅ clean/green.`
+  assert.equal(agentsLegend(agents(retired)), 'pending')
+  assert.equal(agentsLegend(agents(retired, 'A 📦 elsewhere')), 'pending', 'a new glyph elsewhere plays no part')
+  assert.equal(agentsLegend(agents(legendText().replace(/ · /g, ' ·\n'))), 'equal')
+  assert.equal(agentsLegend(agents('no legend')), 'none')
+  assert.equal(agentsLegend(agents('no legend', retired)), 'none', 'a legend elsewhere does not count')
+  assert.equal(agentsLegend(agents(`no legend, but a ${RETIRED}`)), 'none')
+  assert.equal(agentsLegend('# A\n'), 'none')
+  assert.equal(agentsLegend(agents('Stage glyphs: 🔨 implement.')), 'different')
+  assert.equal(agentsLegend(agents(legendText().replace('🎉 merged', '🎉 landed'))), 'different')
 })
 
-check('the AGENTS.md legend matches the data file or is still pending', () => {
+check('the AGENTS.md legend equals the data file or is still pending', () => {
   const state = agentsLegend(read('AGENTS.md'))
-  assert.notEqual(state, 'different', 'AGENTS.md shows a new glyph but not the whole legend')
-  if (state === 'pending') console.log('PENDING: AGENTS.md has no new glyph yet; it needs the harmon-init v5.23.0 template update')
+  assert.ok(['equal', 'pending'].includes(state), `the § Stage Ledger legend is: ${state}`)
+  if (state === 'pending') console.log('PENDING: AGENTS.md still has the retired integrate glyph; it needs the harmon-init v5.23.0 template update')
 })
 
 if (failed) { console.log(`${failed} check(s) failed`); process.exitCode = 1 } else console.log('=== All glyph-legend tests passed ===')

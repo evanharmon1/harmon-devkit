@@ -22,6 +22,7 @@ export function legendProblems(legend) {
   const meanings = [...entries, legend.reserved].map(({ meaning }) => meaning.trim().toLowerCase())
   const repeated = (values) => [...new Set(values.filter((value, index) => values.indexOf(value) !== index))]
   return [
+    ...repeated(entries.map(({ id }) => id)).map((id) => `id ${id} is used twice`),
     ...repeated(glyphs).map((glyph) => `glyph ${glyph} is used twice`),
     ...repeated(meanings).map((meaning) => `meaning "${meaning}" is used twice`),
   ]

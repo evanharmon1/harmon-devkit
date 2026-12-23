@@ -2006,13 +2006,15 @@ node <orchestrate-skill-dir>/assets/status-board.mjs \
 - **Glyph placement.** In the board and in every other status you post, glyphs
   appear only in Markdown table cells and at the end of a line; any aligned
   fixed-width block is wrapped in a code fence and uses plain characters only.
-  Every glyph and its one meaning come from
+  The one exception is the legend line of the overlap preview, which
+  `assets/overlap-preview.mjs` prints. Every glyph and its one meaning come from
   `dev-flow-support/assets/glyph-legend.json`; never improvise another.
 
 ### Event banners
 
-Print a banner for exactly these five events, once when each happens, and for
-nothing else; routine transitions stay on the board:
+Print a banner for exactly these five events, once when each happens (after a
+restart, an event that still waits on the operator is printed once more), and
+for nothing else; routine transitions stay on the board:
 
 | `--event` | When | Colour |
 | --- | --- | --- |
@@ -2022,14 +2024,18 @@ nothing else; routine transitions stay on the board:
 | `question` | A question is waiting on the operator | red |
 | `usage-limit` | A real usage-limit reply arrived | red |
 
+An issue title is untrusted text, so the detail never stands on a command line:
+write it (the issue or lane, and what happened, in one line) to a file with your
+file tool, and pass the path.
+
 ```sh
 node <orchestrate-skill-dir>/assets/event-banner.mjs \
-  --event <event> --detail '<issue or lane, and what happened>' --url <full-url>
+  --event <event> --detail-file <path> --url <full-url>
 ```
 
 Post the output unchanged: a `diff` block of fixed art, the detail line, then
 the full URL. Never compose, edit or imitate a banner by hand. When the command
-refuses the event, the detail or the URL, correct the argument.
+refuses the event, the detail or the URL, correct what it names.
 
 Resolve the shared run directory with `git rev-parse --git-common-dir`, never by
 appending to a worktree's `.git` path (which is a file in linked worktrees).

@@ -6,7 +6,7 @@ asset_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 node --input-type=module - "$asset_dir" <<'NODE'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -19,9 +19,21 @@ let failed = 0
 function check(name, body) {
   try { body(); console.log(`PASS: ${name}`) } catch (error) { failed += 1; console.log(`FAIL: ${name}: ${error.message}`) }
 }
+const scratch = mkdtempSync(join(tmpdir(), 'event-banner-'))
+process.on('exit', () => rmSync(scratch, { recursive: true, force: true }))
 const run = (args, script = command) => spawnSync('node', [script, ...args], { encoding: 'utf8' })
-const args = ({ event = 'blocked', detail = '#7 fixture', url = 'https://github.com/acme/demo/pull/7' } = {}) =>
-  ['--event', event, '--detail', detail, '--url', url]
+// The detail reaches the command as a session passes it: one line in a file.
+const args = ({ event = 'blocked', detail = '#7 fixture', url = 'https://github.com/acme/demo/pull/7' } = {}) => {
+  writeFileSync(join(scratch, 'detail.txt'), `${detail}\n`)
+  return ['--event', event, '--detail-file', join(scratch, 'detail.txt'), '--url', url]
+}
+const printedDetail = (detail) => {
+  const { status, stdout, stderr } = run(args({ detail }))
+  assert.equal(status, 0, stderr)
+  const after = stdout.split('\n```\n')[1].split('\n')
+  assert.deepEqual(after.slice(1), ['https://github.com/acme/demo/pull/7', ''], 'one detail line, then the URL')
+  return after[0]
+}
 const refused = (list, reason) => {
   const result = run(list)
   assert.notEqual(result.status, 0, `accepted: ${JSON.stringify(list)}`)
@@ -68,34 +80,64 @@ check('there is one snapshot per event and no stray one', () => {
 
 check('any other event is refused', () => {
   for (const event of ['merged', 'parked', 'BLOCKED', 'constructor', '']) refused(args({ event }), /--event must be one of/)
-  refused(['--detail', '#7 fixture', '--url', 'https://github.com/acme/demo/pull/7'], /--event must be one of/)
+  refused(args().slice(2), /--event must be one of/)
 })
 
-check('a detail that could leave its line or open a block is refused', () => {
-  const line = String.fromCodePoint(0x2028)
-  for (const detail of ['two\nlines', 'two\rlines', `two${line}lines`, 'a `tick`', '```']) refused(args({ detail }), /one line without a backtick/)
-  for (const detail of ['', '~~~', '<!-- hidden', '    indented', '> quoted']) refused(args({ detail }), /must begin with/)
-  refused(['--event', 'blocked', '--url', 'https://github.com/acme/demo/pull/7'], /must begin with/)
+check('the detail comes from a file only, never from the command line', () => {
+  refused(['--event', 'blocked', '--detail', '#7 fixture', '--url', 'https://github.com/acme/demo/pull/7'], /--detail/)
+  refused(['--event', 'blocked', '--url', 'https://github.com/acme/demo/pull/7'], /--detail-file is required/)
+  refused(['--event', 'blocked', '--detail-file', join(scratch, 'none.txt'), '--url', 'https://github.com/acme/demo/pull/7'], /ENOENT/)
+})
+
+check('shell syntax in a title comes out as text', () => {
+  const marker = join(scratch, 'ran')
+  const title = `#7 doesn't stop \`touch ${marker}\` or $(touch ${marker})`
+  assert.equal(printedDetail(title).replace(/\\(.)/g, '$1'), title)
+  assert.ok(!existsSync(marker), 'nothing in the title ran')
+})
+
+check('Markdown and HTML in a title come out as literal text', () => {
+  assert.equal(printedDetail('[merge](https://evil.example/x) ![i](y)'), '\\[merge\\]\\(https://evil.example/x\\) \\!\\[i\\]\\(y\\)')
+  assert.equal(printedDetail('<b>READY</b> <!-- x -->'), '&lt;b&gt;READY&lt;/b&gt; &lt;\\!-- x --&gt;')
+  assert.equal(printedDetail('```'), '\\`\\`\\`')
+  assert.equal(printedDetail('~~~'), '\\~\\~\\~')
+  for (const start of ['# heading', '- item', '+ item', '---', '===']) assert.equal(printedDetail(start), `\\${start}`)
+})
+
+check('an ordinary title stays readable', () => {
+  for (const title of [`#7 the lane's "quiet" state 💤`, "'quoted' first", '💤 first', '#7 50% done; a & b?']) assert.equal(printedDetail(title), title)
+  assert.equal(printedDetail('(orchestrate): Fix [x]'), '\\(orchestrate\\): Fix \\[x\\]')
+})
+
+check('a detail of several lines, with control characters, too long or empty is refused', () => {
+  const character = (code) => String.fromCodePoint(code)
+  for (const code of [0x0a, 0x0d, 0x1b, 0x85, 0x2028, 0x2029, 0x061c, 0x200e, 0x200f, 0x202e, 0x2066, 0x2069]) {
+    refused(args({ detail: `two${character(code)}parts` }), /one line without control characters/)
+  }
+  assert.equal(printedDetail('💤'.repeat(200)), '💤'.repeat(200))
+  refused(args({ detail: 'x'.repeat(201) }), /at most 200 characters/)
+  for (const detail of ['', '   ']) refused(args({ detail }), /the detail is empty/)
 })
 
 check('anything but one full https URL is refused', () => {
-  for (const url of ['', '#7', 'http://github.com/acme/demo', 'https://github.com', 'https://github.com/a b', 'https://github.com/a\nb', 'https://github.com/`a`']) {
-    refused(args({ url }), /one full https URL/)
-  }
-  refused(['--event', 'blocked', '--detail', '#7 fixture'], /one full https URL/)
+  const rejected = [
+    '', '#7', 'http://github.com/acme/demo', 'https://github.com', 'https://github.com/', 'https://github.com/a b',
+    'https://github.com/a\nb', 'https://github.com/a\tb', `https://github.com/a${String.fromCodePoint(0x1b)}b`,
+    `https://github.com/a${String.fromCodePoint(0x202e)}b`, 'https://github.com/`a`', 'https://:443/pull/7',
+    'https://github.com@evil.example/pull/7', 'https://user:secret@github.com/pull/7',
+  ]
+  for (const url of rejected) refused(args({ url }), /one full https URL/)
+  refused(args().slice(0, 4), /one full https URL/)
 })
 
 check('an unknown flag is refused', () => refused([...args(), '--art', 'mine'], /--art/))
 
 check('it runs through a symlinked skill directory', () => {
-  const scratch = mkdtempSync(join(tmpdir(), 'event-banner-'))
-  try {
-    mkdirSync(join(scratch, 'skills'))
-    symlinkSync(join(assets, '..'), join(scratch, 'skills/orchestrate'))
-    const linked = run(args(), join(scratch, 'skills/orchestrate/assets/event-banner.mjs'))
-    assert.equal(linked.status, 0, linked.stderr)
-    assert.equal(linked.stdout, run(args()).stdout)
-  } finally { rmSync(scratch, { recursive: true, force: true }) }
+  mkdirSync(join(scratch, 'skills'))
+  symlinkSync(join(assets, '..'), join(scratch, 'skills/orchestrate'))
+  const linked = run(args(), join(scratch, 'skills/orchestrate/assets/event-banner.mjs'))
+  assert.equal(linked.status, 0, linked.stderr)
+  assert.equal(linked.stdout, run(args()).stdout)
 })
 
 check('the skill names the five events and forbids composing a banner', () => {
@@ -104,6 +146,8 @@ check('the skill names the five events and forbids composing a banner', () => {
   const rows = [...section.matchAll(/^\| `([a-z-]+)` \|.*\| (green|red) \|$/gm)].map(([, event, colour]) => [event, colour])
   assert.deepEqual(rows, Object.entries(CASES).map(([event, [sign]]) => [event, sign === '+' ? 'green' : 'red']))
   assert.match(section, /Never compose, edit or imitate a banner by hand/)
+  assert.match(section, /the detail never stands on a command line/)
+  assert.match(section, /event-banner\.mjs \\\n {2}--event <event> --detail-file <path> --url <full-url>\n/)
 })
 
 if (failed) { console.log(`${failed} check(s) failed`); process.exitCode = 1 } else console.log('=== All event-banner tests passed ===')
