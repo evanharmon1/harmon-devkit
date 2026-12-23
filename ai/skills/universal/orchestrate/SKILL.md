@@ -884,8 +884,9 @@ A pull request the watcher saw end is no longer in flight, and it decides `next`
 fix request the plan still holds is then no `pending-fix` any more, nor is it
 one after the workflow was cancelled. Before a fix, an open reservation is
 reconciled. A parked lane waits (`await-merge-queue`) unless it is the first entry
-of the merge queue and no other pull request of the slate is still promoted: then
-it is its turn (`take-queue-turn`). An open question or a blocked lane comes
+of the merge queue and no other lane's pull request is still out of draft, as the
+watcher last saw it or else as a promotion recorded it: then it is its turn
+(`take-queue-turn`). An open question or a blocked lane comes
 before both.
 
 A saved decision request stops being pending once the run records a later stage

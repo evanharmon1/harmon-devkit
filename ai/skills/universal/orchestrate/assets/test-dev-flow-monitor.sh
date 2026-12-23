@@ -1964,11 +1964,16 @@ const promotedForeign = () => { const run = readyForReview(bound); save(boundFil
 const promotedSecond = (merged, next) => ({ set: () => {
   promotedForeign()
   renameSync(pointerFor(lanes.foreign), `${pointerFor(lanes.foreign)}.retired`)
-  if (merged) save(watcherFile, `TERMINAL\tacme/other#1906\tMERGED:${heads[other].newer}\t\n`)
+  // The first lane's own pull request is out of draft here, and that never holds it up.
+  if (merged) save(watcherFile, `TERMINAL\tacme/other#1906\tMERGED:${heads[other].newer}\t\nWATCHING\tacme/facts#1905\t${newer}:false\t\n`)
 }, see: seen => {
   assert.ok(seen.blockers.some(item => item.lane === 'foreign'), 'a promoted lane without its pointer is a blocker')
   assert.deepEqual(queueNext(seen), next)
 }, undo: () => { renameSync(`${pointerFor(lanes.foreign)}.retired`, pointerFor(lanes.foreign)); rmSync(watcherFile, { force: true }) } })
+// The PR row of the watcher: written first, it can name a head that no later read of the pull request confirmed.
+const pushed = gitIn(repo)('-c', 'user.name=test', '-c', 'user.email=test@example.test', 'commit-tree', `${newer}^{tree}`, '-p', newer, '-m', 'pushed')
+const unknownHead = 'f'.repeat(40)
+const prRow = (label, number, head) => `PR\t${label}\t#${number} draft=true OPEN head=${head}\t\n`
 const cases = [
   // The other one comes first in the queue and is promoted: the lane behind it still waits.
   [ciIs('fail', 'fail'), { set: () => { plan.merge_queue.reverse(); publish(); promotedForeign() }, see: seen => {
@@ -1981,12 +1986,17 @@ const cases = [
     assert.match(find(seen, lanes.parked).facts.newest_known_head.unread.join(), /^watcher: /)
     assert.equal(seen.blockers.length, 0)
   }, undo: () => rmSync(watcherFile, { recursive: true }) }],
-  [ciIs('cancel', 'fail'), headAsks({ state: 'decision-request', request_id: 'DR-9' }, 'answer-decision-request'), { set: () => save(watcherFile, `WATCHING\nTERMINAL\n\nCI\t\nWATCHING\tacme/facts#1905\t${newer}:true\t\nTERMINAL\tacme/facts#1905\tCLOS`), see: seen => {
+  [ciIs('cancel', 'fail'), headAsks({ state: 'decision-request', request_id: 'DR-9' }, 'answer-decision-request'), { set: () => save(watcherFile, `${prRow('parked', 1905, pushed)}WATCHING\nTERMINAL\n\nCI\t\nWATCHING\tacme/facts#1905\t${newer}:true\t\nTERMINAL\tacme/facts#1905\tCLOS`), see: seen => {
+    // Only the PR row knows the push, and that alone makes the green result an old one.
+    const { source, ...review } = reviewOf(lanes.parked)(seen)
+    assert.deepEqual(review, { status: 'stale', head: newer, newest_known_head: pushed })
     // A row without a key is nobody's, and an open row says nothing beside a terminal one that cannot be read.
     isMissing(find(seen, lanes.parked).facts.pr_state, /names no state: "CLOS"/)
     isMissing(find(seen, lanes.moved).facts.pr_state, /has not observed/)
   }, undo: () => rmSync(watcherFile) }],
-  [ciIs('pending', 'pending'), headAsks({ state: 'blocked', summary: 'needs a hand' }, 'resolve-blocker'), { set: () => save(watcherFile, `WATCHING\tACME/Facts#1905\t${newer}:true\t\n`), see: seen => {
+  [ciIs('pending', 'pending'), headAsks({ state: 'blocked', summary: 'needs a hand' }, 'resolve-blocker'), { set: () => save(watcherFile, `${prRow('forked', 1905, unknownHead)}${prRow('parked', 1904, unknownHead)}WATCHING\tACME/Facts#1905\t${newer}:true\t\n`), see: seen => {
+    // Another lane's PR row, or one that names another pull request, says nothing about this one.
+    assert.deepEqual([reviewOf(lanes.parked)(seen).verdict, find(seen, lanes.parked).facts.newest_known_head.head], ['clean', newer])
     assert.deepEqual([find(seen, lanes.parked).facts.pr_state.state, find(seen, lanes.parked).facts.pr_state.draft], ['open', true])
     assert.ok(find(seen, lanes.parked).facts.newest_known_head.named_by.includes('watcher'))
   }, undo: () => rmSync(watcherFile) }],
@@ -2046,6 +2056,11 @@ const cases = [
   [promotedSecond(true, ['take-queue-turn', 'record-merge']),
     { set: () => { save(parkedStatus, { ...handedOff, state: 'decision-request', request_id: 'DR-9' }); save(parkedFile, { ...parkedRun, interventions: [{ kind: 'asked', at: '2026-08-29T10:01:00Z', note: 'answered DR-9: go on' }] }) },
       see: () => {}, undo: () => { save(parkedStatus, handedOff); save(parkedFile, parkedRun) } }],
+  // The reads after a push failed, and the clone has not fetched it: no value for either head, and both are named.
+  [{ set: () => save(watcherFile, `${prRow('parked', 1905, unknownHead)}CI\tacme/facts#1905\t${newer}:[]\t\n`), see: seen => {
+    isMissing(find(seen, lanes.parked).facts.newest_known_head, new RegExp(`disagree.*${newer}.*${unknownHead} \\(watcher\\)`))
+    for (const key of ['ci', 'review']) isMissing(find(seen, lanes.parked).facts[key], /no newest known head/)
+  }, undo: () => rmSync(watcherFile) }],
 ]
 const pendingWith = (run, status) => {
   save(runFile, { ...asking, ...run })
@@ -2200,14 +2215,15 @@ save(join(life, 'claim.md'), 'Claiming — starting implementation on branch b-l
 save(join(life, 'registry.json'), {})
 const writer = (name, ...args) => execFileSync(process.execPath, [join(life, 'dev-flow-support/assets', name), ...args],
   { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, PATH: `${join(life, 'bin')}:${process.env.PATH}`, PLAN_REVISE_READINESS_GATE: join(life, 'gate') } })
-const token = writer('run-record.mjs', 'lock', 'acquire', '--slate', 'life', '--session', 'owner', '--issues', '950').trim()
+const token = writer('run-record.mjs', 'lock', 'acquire', '--slate', 'life', '--session', 'owner', '--issues', '950,951').trim()
 let minute = 0
 const move = (command, ...args) => writer('plan-revise.mjs', command, '--slate', 'life', '--session', 'owner', '--owner-token', token, '--reason', 'fixture', '--at', `2026-08-29T08:${String(minute += 1).padStart(2, '0')}:00Z`, ...args)
 const lifePlan = () => json(join(root, 'slates/life/plan.json')).revisions.at(-1)
 const handOff = (...args) => move('handoff', '--issue', '950', '--pr', '1950', '--check-result', join(life, 'gate.json'), ...args)
 const reactivate = (...args) => move('reactivate', '--issue', '950', '--claim-record-file', join(life, 'claim.md'), '--claim-label', 'claim:claude', '--model-label', 'none', '--family', 'claude', '--registry-snapshot', join(life, 'registry.json'), ...args)
 const lived = lane('life', 950)
-save(join(life, 'plan.json'), { base_sha: base, policy: { ...policy, breadth: { ...policy.breadth, max_in_flight: 9 } }, dispatcher: common.dispatcher, overlaps: [], issues: [issue(950, 'life', 'valid')], lanes: [{ ...lived, fence: [{ path: 'life.js' }] }] })
+save(join(life, 'plan.json'), { base_sha: base, policy: { ...policy, breadth: { ...policy.breadth, max_in_flight: 9 } }, dispatcher: common.dispatcher, overlaps: [], issues: [issue(950, 'life', 'valid'), issue(951, 'behind', 'valid')], lanes: [lived, lane('behind', 951)].map(item => ({ ...item, fence: [{ path: `${item.lane}.js` }] })) })
+save(join(life, 'order.json'), { issues: [951, 950] })
 move('genesis', '--input', join(life, 'plan.json'))
 const run = (item, state, extra = {}) => seed(item, { stages: delivered, head: newer, pr: 1950, passes: [integrator('verdict-clean', 1, newer)], status: { state, stage: 'integration' }, owner: 'life', of: lifePlan().plan, ...extra })
 const at2 = now => new Promise((done, fail) => execFile('bash', [join(assets, 'dev-flow-monitor.sh'), 'resume', '--slate-id', 'life', '--repo-root', repo, '--now', now], { cwd: tools, maxBuffer: 1 << 26 },
@@ -2215,14 +2231,25 @@ const at2 = now => new Promise((done, fail) => execFile('bash', [join(assets, 'd
 // What the lane is and does, on the board and in the projection, in time and long after its deadline.
 const stands = async () => {
   const [now, afterDeadline] = await Promise.all([at2('2026-08-29T12:00:00Z'), at2('2026-09-29T12:00:00Z')])
-  const [seen] = now.lanes
-  if (!seen) return { lanes: 0, working: now.checkpoint.recorded_counts.working }
+  const [seen, late] = [now, afterDeadline].map(view => view.lanes.find(item => item.lane === 'life'))
+  if (!seen) return { gone: true, working: now.checkpoint.recorded_counts.working }
   const cells = renderBoardFromProjection(now).split('\n').find(line => line.startsWith('| #950 ')).split(' | ')
   return { slot: seen.facts.slot.state, stage: cells[2], next: cells.at(-1).replace(/ \|$/, ''), working: now.checkpoint.recorded_counts.working,
-    overdue: [now, afterDeadline].map(view => view.lanes[0].checkpoint.wall_clock.expired) }
+    overdue: [seen, late].map(item => item.checkpoint.wall_clock.expired) }
+}
+// What the first lane of the queue is told while the watcher has not seen the other pull request, saw it out of draft, or saw it as a draft.
+const lifeRows = join(root, 'slates/life/lane-watch.state')
+const behindIs = async (...draftStates) => {
+  const next = []
+  for (const draft of draftStates) {
+    if (draft !== null) save(lifeRows, `WATCHING\tacme/facts#1950\t${newer}:${draft}\t\n`)
+    next.push((await at2('2026-08-29T12:00:00Z')).lanes.find(item => item.lane === 'behind').checkpoint.next.action === 'take-queue-turn' ? 'its turn' : 'waits')
+    rmSync(lifeRows, { force: true })
+  }
+  return next
 }
 const works = { slot: 'working', stage: '🧩 integration · 1/2 cycles', next: 'await lane (live check)', working: 1, overdue: [false, true] }
-// The only entry of its merge queue, so it is always its turn.
+// The only entry of the merge queue until the second lane is handed off, so it is its turn.
 const waits = { slot: 'parked', stage: '📦 parked', next: 'its turn in the merge queue (live handoff check)', working: 0, overdue: [false, false] }
 const asked = { slot: 'pending-fix', stage: '🔧 fix pending', next: 'reactivate for the fix', working: 0, overdue: [false, false] }
 run(lived, 'working', { stages: STAGES.slice(0, 3), pr: undefined, passes: [], status: { state: 'working', stage: 'implement' } })
@@ -2239,19 +2266,30 @@ assert.deepEqual(await stands(), works, 'reactivated')
 run(lived, 'handoff')
 handOff('--expected-revision', String(lifePlan().seq))
 assert.deepEqual(await stands(), waits, 'handed off again')
+// A second lane is handed off and put first in the queue. The first one's pull request holds it up while it is out of
+// draft, whoever put it there and whatever has become of its lane since; its own never does.
+move('bind-pr', '--issue', '951', '--pr', '1951')
+run(lane('behind', 951), 'handoff', { pr: 1951, passes: [integrator('verdict-clean', 1, newer)] })
+move('handoff', '--issue', '951', '--pr', '1951', '--check-result', join(life, 'gate.json'))
+move('queue-order', '--input', join(life, 'order.json'))
+assert.deepEqual(await behindIs(null, false), ['its turn', 'waits'], 'both parked')
 // A finished run gets a fresh one for its fix, and until that is set up it has spent nothing.
 run(lived, 'handoff', { mutate: record => Object.assign(record, readyForReview(record)) })
 assert.deepEqual(await stands(), { ...waits, slot: 'promoted', stage: '🏁 promoted', next: 'live check promoted PR' }, 'promoted')
 move('fix-request', '--issue', '950')
 assert.deepEqual(await stands(), asked, 'fix requested after the promotion')
+assert.deepEqual(await behindIs(null, false, true), ['waits', 'waits', 'its turn'], 'a fix requested')
 reactivate('--run-id', 'run-950-life-fix')
 const { source: lifeSource, ...lifeCycles } = (await at2('2026-08-29T12:00:00Z')).checkpoint.codex_cycles
-assert.deepEqual(lifeCycles, { charged: 1, exempt: 0, runs: 1 })
+assert.deepEqual(lifeCycles, { charged: 2, exempt: 0, runs: 2 })
+assert.deepEqual(await behindIs(null, false), ['waits', 'waits'], 'the fresh run is not set up yet')
 const fresh = lifePlan().plan.retained_lanes[0].lane
 run(fresh, 'working', { stages: STAGES.slice(0, 3), pr: undefined, passes: [], status: { state: 'working', stage: 'implement' } })
 assert.deepEqual(await stands(), { ...works, stage: '🔨 implement' }, 'reactivated with a fresh run')
+assert.deepEqual(await behindIs(null, false, true), ['waits', 'waits', 'its turn'], 'the fresh run has recorded no promotion of its own')
 move('done', '--issue', '950')
-assert.deepEqual(await stands(), { lanes: 0, working: 0 }, 'done')
+assert.deepEqual(await stands(), { gone: true, working: 0 }, 'done')
+assert.deepEqual(await behindIs(null), ['its turn'], 'the first one is done')
 console.log('  PASS: slate facts state CI, review, findings, cycles, round, model, slot, answers and closures with their sources')
 NODE
 

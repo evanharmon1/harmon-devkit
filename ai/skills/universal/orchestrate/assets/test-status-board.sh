@@ -620,7 +620,7 @@ save(join(mainRepo.root, 'runs/run-102/passes/integration-r1-integrator.json'), 
 // A fix request waits for a promoted lane whose last run is long over.
 const requested = structuredClone(mainPlanDoc)
 requested.revisions[0].plan.retained_lanes[0].state = 'pending'
-// Issue 106 comes first now: it is told that it is its turn, in the table and under Needs you.
+// Issue 106 comes first now, but it waits: nobody has seen the promoted pull request go back to a draft.
 requested.revisions[0].plan.merge_queue.reverse()
 const { seq: requestSeq, at: requestAt, reason: requestReason, plan: requestPlan } = requested.revisions[0]
 requested.revisions[0].digest = chainDigest({ seq: requestSeq, at: requestAt, reason: requestReason, plan: requestPlan }, 'genesis')
@@ -629,10 +629,8 @@ endedRows()
 const fixBoard = boardNow()
 assert.match(fixBoard, /\| #102 .* \| none · unknown undecided \|/)
 assert.match(fixBoard, /\| #103 Ship promoted PR \| unknown \| 🔧 fix pending \| .* \| #303 \| .* \| reactivate for the fix \|/)
-assert.match(fixBoard, /\| #106 .* \| 📦 parked \| .* \| its turn in the merge queue \(live handoff check\) \|/)
-assert.match(fixBoard, /first in the queue PR #306 \(#106\): catch up if behind, live handoff check, then promote — https:\/\/github\.com\/acme\/demo\/pull\/306/)
-assert.doesNotMatch(fixBoard.split('Needs you')[1], /\bmerge\b/i)
-assert.doesNotMatch(mainBoard, /first in the queue/, 'the first one there is promoted')
+assert.match(fixBoard, /\| #106 .* \| 📦 parked \| .* \| wait in the merge queue \|/)
+for (const board of [mainBoard, fixBoard]) assert.doesNotMatch(board, /first in the queue/, 'another pull request is out of draft')
 assert.match(fixBoard, /pending fix \(#103\): retained lane awaits reactivation/)
 assert.doesNotMatch(fixBoard, /ended \(ready-for-review\)|promoted PR #303/)
 // The plan still holds that request, but its pull request ended: the board names the one thing left to do.
@@ -642,6 +640,11 @@ for (const [state, next] of [['MERGED', 'record the merge in the plan'], ['CLOSE
   assert.match(board, new RegExp(`\\| #103 .* \\| 🏁 promoted \\| .* \\| #303 ${state.toLowerCase()} \\| .* \\| ${next} \\|`))
   assert.doesNotMatch(board, /fix pending|awaits reactivation|reactivate for the fix|promoted PR #303|ended \(ready-for-review\)/, state)
   assert.equal(board.includes('closed PR #303 (#103)'), state === 'CLOSED')
+  // Now it is the turn of issue 106, in the table and under Needs you.
+  assert.match(board, /\| #106 .* \| 📦 parked \| .* \| its turn in the merge queue \(live handoff check\) \|/)
+  const needsYou = board.split('Needs you')[1].split('\n').filter(line => !line.includes('closed PR')).join('\n')
+  assert.match(needsYou, /first in the queue PR #306 \(#106\): catch up if behind, live handoff check, then promote — https:\/\/github\.com\/acme\/demo\/pull\/306/)
+  assert.doesNotMatch(needsYou, /\bmerge\b/i)
 }
 // An open action comes before the fix, although the run ended long ago.
 endedRows()

@@ -205,11 +205,12 @@ const prKey = pr => {
   return { repo: match[1], number: match[2], key: `${match[1]}#${match[2]}`.toLowerCase() }
 }
 
-// Rows bound to a pull request only. A row keyed by lane or agent name can belong to an earlier attempt.
+// Rows bound to a pull request, and the PR row of a lane, which names its pull request itself. Any other row keyed by
+// lane or agent name can belong to an earlier attempt.
 function watcherRows(file) {
   if (!existsSync(file)) return null
   return new Map(readFileSync(file, 'utf8').split('\n').map(line => line.split('\t'))
-    .filter(([kind, key]) => key && ['WATCHING', 'TERMINAL', 'CI'].includes(kind)).map(([kind, key, value]) => [`${kind} ${key.toLowerCase()}`, value ?? '']))
+    .filter(([kind, key]) => key && ['WATCHING', 'TERMINAL', 'CI', 'PR'].includes(kind)).map(([kind, key, value]) => [`${kind} ${key.toLowerCase()}`, value ?? '']))
 }
 
 function prState(rows, pr) {
@@ -230,7 +231,7 @@ const afterEnd = state => state.state === 'merged' ? { action: 'record-merge', d
 // The head a pass ended on. Its final read can name a newer one than the head its results are for.
 const finalHead = pass => pass.payload?.collection?.snapshot?.head ?? pass.head
 
-function newestKnownHead({ evidence, clone, branch, rows, pr, checkerStates }) {
+function newestKnownHead({ evidence, clone, branch, label, rows, pr, checkerStates }) {
   const known = new Map()
   const unread = []
   // One source that cannot be read leaves the others standing, and the fact says which it was.
@@ -248,7 +249,9 @@ function newestKnownHead({ evidence, clone, branch, rows, pr, checkerStates }) {
   add('latest receipted integrator pass', () => evidence().integrations.length > 0 ? finalHead(latestIntegration(evidence)) : null)
   if (pr) {
     const bound = prKey(pr)
-    add('watcher', () => ['TERMINAL', 'WATCHING', 'CI'].map(kind => /[0-9a-f]{40}/.exec(rows()?.get(`${kind} ${bound.key}`)?.slice(0, 48) ?? '')?.[0]))
+    add('watcher', () => ['TERMINAL', 'WATCHING', 'CI'].map(kind => /[0-9a-f]{40}/.exec(rows()?.get(`${kind} ${bound.key}`)?.slice(0, 48) ?? '')?.[0])
+      // Written before any other read of the pull request, so it can name a head that no later read confirmed.
+      .concat(new RegExp(`^#${bound.number} .* head=([0-9a-f]{40})$`).exec(rows()?.get(`PR ${label.toLowerCase()}`) ?? '')?.[1]))
     add('checker state', () => checkerStates(bound).filter(state => state?.run_id === evidence().run.run_id).flatMap(state => [state.head, state.carry?.attests_head]))
   }
   if (known.size === 0) throw new Error(['no record names a head', ...unread].join('; '))
@@ -381,7 +384,7 @@ function laneFacts({ plan, lane, retained, runDir, repoRoot, planPr, rows }) {
   const cycles = fact(CYCLES_SOURCE, () => codexCycles({ evidence, common, cap: caps.integration }))
   const atCap = stage => (stage === 'integration' ? cycles.at_cap : stageBudget(evidence().run, runDir, stage, caps[stage]).exhausted) ?? null
   const heads = fact('local branch, promotion, latest receipted pass, checker state and watcher rows; not a live read',
-    () => newestKnownHead({ evidence, clone, branch: lane.branch, rows, pr: boundPr(), checkerStates }))
+    () => newestKnownHead({ evidence, clone, branch: lane.branch, label: lane.lane, rows, pr: boundPr(), checkerStates }))
   const resultOf = value => () => { const pass = latestIntegration(evidence); return atNewestHead(heads, pass, () => value(pass)) }
   const watched = fact(WATCH_SOURCE, () => prState(rows, boundPr()))
   return {
@@ -542,7 +545,6 @@ function buildCheckpoint(ctx, plan, planDoc, planFile, blockers) {
   for (const reservation of reservations) pending.push({ kind: 'unreconciled-reservation', event: reservation.event, action: reservation.action, expected_head: reservation.expected_head, source: 'monitor.json' })
   if (slot.state === 'pending-fix') pending.push({ kind: 'retained-lane-pending-fix', source: 'plan.retained_lanes' })
   const reconcile = { action: 'reconcile-reservation', detail: reservations.map(entry => entry.event).join(',') }
-  const promotedOpen = [...ctx.slateFacts.values()].some(facts => facts.slot.state === 'promoted' && afterEnd(facts.pr_state) === null) // one at a time in a slate; its lane is usually a blocker, so every lane's facts are asked
   let next = afterEnd(summary.facts.pr_state)
   if (next) { /* an ended pull request outranks whatever the lane last reported */ }
   else if (slot.state === 'pending-fix') next = reservations.length > 0 ? reconcile : { action: 'reactivate-lane', detail: 'a fix request waits for the next Working slot' }
@@ -556,7 +558,7 @@ function buildCheckpoint(ctx, plan, planDoc, planFile, blockers) {
   else if (statusUnreliable) next = { action: 'verify-live-state', detail: 'saved lane status is stale, unverifiable or disagrees with run.json; re-read the live lane before acting' }
   else if (status?.state === 'decision-request' && answer === null) next = { action: 'answer-decision-request', detail: status.request_id }
   else if (status?.state === 'blocked') next = { action: 'resolve-blocker', detail: status.summary }
-  else if (slot.state === 'parked' && !promotedOpen && plan.merge_queue?.length > 0 && itemKey(plan, plan.merge_queue[0], 'issue') === itemKey(plan, lane, 'issue')) next = { action: 'take-queue-turn', detail: 'first in the merge queue: catch it up if it is behind, run the live handoff check, then promote it' }
+  else if (slot.state === 'parked' && plan.merge_queue?.length > 0 && itemKey(plan, plan.merge_queue[0], 'issue') === itemKey(plan, lane, 'issue') && !ctx.heldUp()) next = { action: 'take-queue-turn', detail: 'first in the merge queue: catch it up if it is behind, run the live handoff check, then promote it' }
   else if (slot.state === 'parked') next = { action: 'await-merge-queue', detail: 'handed off without a Working slot; it waits for its place in the merge queue' }
   else if (answer !== null) next = { action: 'await-lane', detail: `request ${status.request_id} was answered by ${answer}; the lane has not reported since` }
   else if (status?.state === 'handoff') next = { action: 'run-integration', detail: summary.pr ? `PR #${summary.pr.number}` : 'no PR bound yet' }
@@ -672,6 +674,18 @@ function main() {
           : (repo ? `https://github.com/${repo}/pull/${issue.pr}` : null),
       }
     : null
+  // Whether a lane's pull request is out of draft: as the watcher last saw it, else by a promotion that any run of the
+  // lane recorded, because a fix can have given it a fresh run. Only one of a slate may be, so it holds up the others.
+  const outOfDraft = lane => {
+    const named = planDoc.revisions.flatMap(({ plan: past }) => [...past.lanes, ...(past.retained_lanes ?? []).map(entry => entry.lane)]).filter(entry => entry.lane === lane.lane)
+    const runs = [...new Map(named.map(entry => [entry.run_id, entry])).values()].flatMap(entry => {
+      const runDir = join(root, 'runs', entry.run_id)
+      try { return ownsRun(slate, entry, runDir) ? [readJson(join(runDir, 'run.json'), 'run record')] : [] } catch { return [] }
+    })
+    const repo = itemRepository(plan, lane)
+    const state = fact(WATCH_SOURCE, () => prState(rows, runs.findLast(run => run.pr)?.pr ?? plannedPr(issuesByKey.get(issueKey(plan, lane.issue, repo)), repo)))
+    return state.state === 'open' ? !state.draft : state.status === 'missing' && runs.some(run => recordedPromotion(run) !== null)
+  }
   const provisioned = lane => ({ dispatched: true, undispatched: false })[dispatchEvidence(root, slate, lane.run_id)] ?? 'indeterminate'
   for (const lane of planned) {
     const runId = requireId('run-id', lane.run_id)
@@ -724,7 +738,7 @@ function main() {
         unreconciled_reservations: monitor?.actions.filter(action => action.state === 'reserved') ?? [],
         lane_status: null, lane_status_freshness: null, local_branch_head: null, brief: null }
       result.lanes.push(summary)
-      const ctx = { summary, lane, run, runDir, monitor, facts: null, slateFacts: factsByRun, active, root, slate, nowMs,
+      const ctx = { summary, lane, run, runDir, monitor, facts: null, heldUp: () => planned.some(other => other.lane !== lane.lane && outOfDraft(other)), active, root, slate, nowMs,
         retained: retainedEntries.get(runId), retainedState: retainedEntries.get(runId)?.state }
       contexts.push(ctx)
       if (run.outcome === null || run.pr) {
