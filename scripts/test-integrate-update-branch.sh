@@ -1044,10 +1044,19 @@ STUB
     for unread in 'pulls/7/reviews?' '--json baseRefOid'; do
         printf '%s\n' "$unread" >"${fixtures}/checker-down"
         catch_up "a failed live read ($unread)" "$feature_tree" 17 "update-branch: promoted-check-unread:"
-        expect "a failed live read ($unread)" 17 "repeat the call"
+        # Finding 9 of challenge round 4: a read can also fail for good.
+        expect "a failed live read ($unread)" 17 "repeat the call, and if it fails the same way again, stop for owner recovery"
     done
-    expect "an unreadable registry" 17 "if it fails the same way again, stop for owner recovery"
     rm "${fixtures}/checker-down"
+    # The refusal is named by the module, never by what node printed last.
+    for last_words in 'Node.js v24.0.0' ''; do
+        printf '%s\n' '#!/usr/bin/env bash' \
+            "case \"\$*\" in *require-promoted-catch-up*) printf '%s' '$last_words' >&2; exit 134 ;; esac" \
+            "exec \"$(command -v node)\" \"\$@\"" >"$promoted_bin/node"
+        chmod +x "$promoted_bin/node"
+        catch_up "node dies with '$last_words'" "$feature_tree" 17 "update-branch: promoted-check-unread: the record check stopped without an answer"
+        rm "$promoted_bin/node"
+    done
     printf '%s\n' '#!/usr/bin/env bash' 'case "$*" in *check-codex-cloud-review.sh*) exit 124 ;; esac' \
         "exec \"$(command -v timeout || command -v gtimeout)\" \"\$@\"" >"$promoted_bin/timeout"
     chmod +x "$promoted_bin/timeout"
@@ -1136,7 +1145,7 @@ STUB
     for gap in .baseRefName .isDraft; do
         pr_then="del($gap)"
         catch_up "a last read without $gap" "$feature_tree" 13 "update-branch: indeterminate:"
-        expect "a last read without $gap" 13 "no GitHub write was made; repeat the call"
+        expect "a last read without $gap" 13 "no GitHub write was made; repeat the call, and if it fails the same way again, stop for owner recovery"
     done
     pr_then=.
 
@@ -1253,6 +1262,16 @@ STUB
         catch_up "row 5, second catch-up from a carried promotion${with_claude:+, spent reviewer named}" "$feature_tree" 0 "" \
             ${with_claude:+--state "${other_states}/claude.json"}
     done
+    # Finding 7 of challenge round 4: it owes no review, but a file that is
+    # given for it still has to be one of this pull request.
+    cp "${other_states}/claude.json" "${test_tmp}/spent-state.json"
+    jq '.pr = 8' "${test_tmp}/spent-state.json" >"${other_states}/claude.json"
+    catch_up "a spent reviewer's state of another pull request" "$feature_tree" 17 "update-branch: promoted-record-mismatch:" \
+        --state "${other_states}/claude.json"
+    expect "a spent reviewer's state of another pull request" 17 "is for o/r#8, not for o/r#7 of this call"
+    jq '.version = 99' "${test_tmp}/spent-state.json" >"${other_states}/claude.json"
+    catch_up "a spent reviewer's state of an unknown version" "$feature_tree" 17 "is not a readable checker state" \
+        --state "${other_states}/claude.json"
     jq '(.stages.integration.finder[] | select(.id == "claude")).budget = 2' "${test_tmp}/spent-policy.json" >"$record_dir/policy.json"
     catch_up "the same reviewer with a review left" "$feature_tree" 17 "the promoted run requires claude"
     rm -f "${checker_bin}/date"

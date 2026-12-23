@@ -1406,7 +1406,7 @@ assert.throws(() => check({ ...carry(later), head: reviewed, last_reviewed_head:
 for (const [label, changes, verdict] of [['another cycle', { cycle: 2 }], ['another attempt', { attempt: 2 }],
   ['another request', { trigger_comment_id: '201' }], ['another head', { head: other }], ['findings', { exit_code: 10 }, 'findings']]) {
   pass(changes, verdict)
-  assert.throws(() => check(carry(later)), /^Error: promoted-receipt-missing: .*owner recovery/, label)
+  assert.throws(() => check(carry(later)), /^Error: promoted-receipt-missing: .*; return the pull request to draft and get a fresh review under a follow-up run$/, label)
   assert.throws(() => check({}, { head: promoted }), /^Error: promoted-receipt-missing:/, label)
 }
 // A promotion that itself rested on a carry binds through its own receipt.

@@ -882,7 +882,7 @@ export function assertPromotedCatchUp(record, state, { recordDir, catchUpHead, p
   try {
     receipted = assertTerminalReviewReceipted(record, { ...state, carry: null, head: promoted, last_reviewed_head: promoted }, { recordDir, catchUpHead: promoted })
   } catch { /* reported below: the closed run cannot take the usual remedy */ }
-  if (receipted !== 'receipted') throw new Error(`promoted-receipt-missing: promoted head ${promoted} has no admitted clean receipt for ${finder} cycle ${state.charged_cycles + state.exempt_cycles}, and a closed run cannot gain one; stop for owner recovery`)
+  if (receipted !== 'receipted') throw new Error(`promoted-receipt-missing: promoted head ${promoted} has no admitted clean receipt for ${finder} cycle ${state.charged_cycles + state.exempt_cycles}, and a closed run cannot gain one; return the pull request to draft and get a fresh review under a follow-up run`)
   if (catchUpHead === promoted) return
   const bound = terminalReviewHistory(record, recordDir).some((item) => item.verdict === 'clean' &&
     item.cycles.some((cycle) => cycle.finder === finder && promotedCarryBinds(state, promoted, catchUpHead, { head: item.head, cycle })))
@@ -928,7 +928,8 @@ async function provePromotedRecord(recordDir, call, catchUpHead, copyDir, stateF
     const copy = join(copyDir, `${index}.json`)
     let state = null
     try { writeFileSync(copy, readFileSync(file)); state = readJson(copy) } catch { /* reported below */ }
-    if (!validState(state)) throw new Error(`required-state-missing: ${file} is not a readable checker state; pass the state of every required reviewer`)
+    if (!validState(state) || ![1, 2].includes(state.version)) throw new Error(`required-state-missing: ${file} is not a readable checker state; pass the state of every required reviewer`)
+    if (!matchesPrBinding(record, state)) throw new Error(`promoted-record-mismatch: the state ${file} is for ${state.repo}#${state.pr}, not for ${call.repo}#${call.pr} of this call; pass the states of that pull request`)
     return { copy, state, finder: state.finder?.slug ?? 'codex-cloud' }
   })
   const required = requiredFinders(record, policy, recordDir, catchUpHead)
@@ -937,7 +938,7 @@ async function provePromotedRecord(recordDir, call, catchUpHead, copyDir, stateF
   if (missing.length > 0) throw new Error(`required-state-missing: the promoted run requires ${missing.join(', ')}, but no present --state names it; pass the state of every required reviewer`)
   // A spent budget is the only reason to leave out a state that was given.
   return states.filter(({ finder }) => required.has(finder) || !gating.has(finder)).map(({ copy, state, finder }) => {
-    if (!required.has(finder) || !matchesPrBinding(record, state)) throw new Error(`promoted-record-mismatch: the ${finder} state is not one of a required reviewer for this run's pull request; pass the states of this run`)
+    if (!required.has(finder)) throw new Error(`promoted-record-mismatch: the ${finder} state is not one of a required reviewer; pass the states of this run`)
     assertPromotedCatchUp(record, state, { recordDir, catchUpHead, policy })
     let profile
     try { ({ profile } = trustedFinderProfile(state.repo, state.pr, finder)) } catch (error) {

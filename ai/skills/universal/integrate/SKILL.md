@@ -3057,8 +3057,9 @@ exit 17 and names its next step:
 | `promoted-policy-unreadable` | return the PR to draft and use a follow-up run |
 | `promoted-commits-missing` | run the `git fetch` it names, in the same checkout |
 | `promoted-checkout-outdated` | update the checkout with the commands it names, then repeat the call |
-| `promoted-check-unread` | nothing was sent; repeat the call. For a state lock that no checker holds any more, follow the checker's own message; if the registry stays unreadable, stop for owner recovery |
-| `promoted-record-mismatch`, `promoted-receipt-missing` | pass the record and the state of the same run and of this PR, or stop for owner recovery |
+| `promoted-check-unread` | nothing was sent; repeat the call, and if the same read fails again, stop for owner recovery. For a state lock that no checker holds any more, follow the checker's own message |
+| `promoted-record-mismatch` | pass the record and the state of the same run and of this PR, or stop for owner recovery |
+| `promoted-receipt-missing` | return the PR to draft for a fresh review under a follow-up run. It also meets a run that was promoted on the checker's own receipt at a carried head: the readiness gate would not accept a later head either |
 
 A non-gating finder's state keeps the rules above.
 

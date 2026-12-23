@@ -556,9 +556,11 @@ valid_sha "$base_oid" ||
 if [ "$promoted_run" -eq 1 ]; then
     proof_dir="$(mktemp -d -t update-branch-proof-XXXXXX)"
     trap 'rm -rf "$proof_dir"' EXIT
+    again="repeat the call, and if it fails the same way again, stop for owner recovery"
     if ! node "$ub_script_dir/../../dev-flow-support/assets/lib/integrator-review-authority.mjs" require-promoted-catch-up \
         "$record_dir" "$repo" "$pr" "$head" "$proof_dir" ${promoted_states[@]+"${promoted_states[@]}"} >"$proof_dir/live" 2>"$proof_dir/said"; then
-        proof_error="$(tail -n 1 "$proof_dir/said" | grep . || echo 'promoted-check-unread: the record check stopped without an answer; repeat the call')"
+        # Only the module's own answer names a refusal, never what node printed when it died.
+        proof_error="$(tail -n 1 "$proof_dir/said" | grep -E '^(promoted-[a-z-]+|required-state-missing|unsettled-cycle): ' || echo "promoted-check-unread: the record check stopped without an answer; ${again}")"
         finish "${proof_error%%:*}" 17 "${proof_error#*: } — no GitHub write was made"
     fi
     fetch_hint="git fetch <remote of ${repo}> ${base} refs/pull/${pr}/head"
@@ -581,7 +583,7 @@ if [ "$promoted_run" -eq 1 ]; then
         14:*) finish refused 16 "PR #${pr} closed while its review was checked: ${check_detail}" ;;
         *:head-changed:*) finish stale-head 12 "the PR head moved while its review was checked: ${check_detail} — a newer push; re-run the gate" ;;
         # Neither a failed read nor an unfit checkout says anything about the review.
-        16:* | 124:* | 137:* | *"read failed"* | *"moved while"*) finish promoted-check-unread 17 "the live check of the review did not finish (exit ${check_rc}): ${check_detail} — nothing was sent to GitHub; repeat the call" ;;
+        16:* | 124:* | 137:* | *"read failed"* | *"moved while"*) finish promoted-check-unread 17 "the live check of the review did not finish (exit ${check_rc}): ${check_detail} — nothing was sent to GitHub; ${again}" ;;
         *"is shallow"*) finish promoted-checkout-outdated 17 "the live check cannot run from a shallow clone (exit ${check_rc}): ${check_detail} — nothing was sent to GitHub; complete it with \`git fetch --unshallow\`, then repeat the call" ;;
         *"info/grafts"*) finish promoted-checkout-outdated 17 "the live check cannot run from a checkout with overridden history (exit ${check_rc}): ${check_detail} — nothing was sent to GitHub; use a clean checkout or remove that info/grafts file, then repeat the call" ;;
         19:* | *"asset freshness"* | *"not in the object database"*) finish promoted-checkout-outdated 17 "the live check cannot run from this checkout (exit ${check_rc}): ${check_detail} — nothing was sent to GitHub; run \`${fetch_hint}\`, fast-forward the checkout that holds this helper with \`git -C ${ub_script_dir} merge --ff-only <remote>/${base}\` (a lane's worktree to the pull request's head instead), then repeat the call" ;;
@@ -590,10 +592,10 @@ if [ "$promoted_run" -eq 1 ]; then
     done <"$proof_dir/live"
     rm -rf "$proof_dir"
     # The proof can take minutes, and the expected head does not guard the base.
-    before="$(read_pr)" || finish indeterminate 13 "cannot read PR #${pr} again after the proof — no GitHub write was made; repeat the call"
+    before="$(read_pr)" || finish indeterminate 13 "cannot read PR #${pr} again after the proof — no GitHub write was made; ${again}"
     current_state="$(field "$before" state)" && current_base="$(field "$before" baseRefName)" && current_head="$(field "$before" headRefOid)" &&
         current_draft="$(jq -er '.isDraft | select(type == "boolean") | tostring' <<<"$before")" ||
-        finish indeterminate 13 "the PR read after the proof is incomplete — no GitHub write was made; repeat the call"
+        finish indeterminate 13 "the PR read after the proof is incomplete — no GitHub write was made; ${again}"
     [ "$current_state" = OPEN ] || finish refused 16 "PR #${pr} became ${current_state} during the proof"
     [ "$current_base" = "$base" ] || finish retarget 14 "the PR base became ${current_base} during the proof, not the captured ${base} — base-retargeted applies"
     [ "$current_head" = "$head" ] || finish stale-head 12 "the PR head became ${current_head} during the proof — a newer push; re-run the gate"
