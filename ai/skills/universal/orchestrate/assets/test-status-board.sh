@@ -646,7 +646,13 @@ for (const [state, next] of [['MERGED', 'record the merge in the plan'], ['CLOSE
 // An open action comes before the fix, although the run ended long ago.
 endedRows()
 save(join(mainRepo.root, 'runs/run-103/monitor.json'), { version: 1, cursor: null, actions: [{ event: 'push-9', action: 'push', state: 'reserved', expected_head: mainRepo.baseHead }] })
+// The first lane in the queue has a question: that comes before its turn, and nothing says "then promote" above it.
+const queueStatus = join(mainRepo.root, 'runs/run-106/lane-status-a1.json')
+save(queueStatus, { ...readJson(queueStatus), state: 'decision-request', request_id: 'DR-6' })
 const reservedBoard = boardNow()
+assert.match(reservedBoard, /\| #106 .* \| 📦 parked \| .* \| answer DR-6 \(live check\) \|/)
+assert.match(reservedBoard, /question \(#106\): DR-6/)
+assert.doesNotMatch(reservedBoard, /first in the queue|then promote/)
 assert.match(reservedBoard, /\| #103 .* \| 🔧 fix pending \| .* \| reconcile reservation \(live check\) \|/)
 assert.match(reservedBoard, /unreconciled reservation \(#103\): push-9/)
 // An ended run whose pull request was merged asks for the merge record only; cycles spent before the cap became 0 still show.

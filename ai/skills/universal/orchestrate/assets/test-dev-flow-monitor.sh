@@ -1624,7 +1624,7 @@ NODE
 node --input-type=module - "$tool_root" "$tmp" <<'NODE'
 import assert from 'node:assert/strict'
 import { execFile, execFileSync, spawnSync } from 'node:child_process'
-import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
 const [tools, temporary] = process.argv.slice(2)
@@ -1956,9 +1956,22 @@ const [parkedRun, unreadRecord, unreadSlots] = [parkedFile, unreadRun, unreadPol
 const decision = join(dir(lanes.moved), 'adjudications/challenge-r2.json')
 const firstEnds = (state, next) => ({ set: () => save(watcherFile, `TERMINAL\tacme/facts#1905\t${state}:${newer}\t\n`),
   see: seen => assert.deepEqual(queueNext(seen), [next, 'await-merge-queue'], state), undo: () => rmSync(watcherFile) })
+const parkedStatus = join(dir(lanes.parked), 'lane-status-a1.json')
+const handedOff = json(parkedStatus)
+// What the lane at the head of the queue still asks for comes before its turn.
+const headAsks = (status, next) => ({ set: () => save(parkedStatus, { ...handedOff, ...status }), see: seen => assert.equal(queueNext(seen)[0], next), undo: () => save(parkedStatus, handedOff) })
+const promotedForeign = () => { const run = readyForReview(bound); save(boundFile, { ...run, promotion: { ...run.promotion, head: heads[other].newer } }) }
+const promotedSecond = (merged, next) => ({ set: () => {
+  promotedForeign()
+  renameSync(pointerFor(lanes.foreign), `${pointerFor(lanes.foreign)}.retired`)
+  if (merged) save(watcherFile, `TERMINAL\tacme/other#1906\tMERGED:${heads[other].newer}\t\n`)
+}, see: seen => {
+  assert.ok(seen.blockers.some(item => item.lane === 'foreign'), 'a promoted lane without its pointer is a blocker')
+  assert.deepEqual(queueNext(seen), next)
+}, undo: () => { renameSync(`${pointerFor(lanes.foreign)}.retired`, pointerFor(lanes.foreign)); rmSync(watcherFile, { force: true }) } })
 const cases = [
   // The other one comes first in the queue and is promoted: the lane behind it still waits.
-  [ciIs('fail', 'fail'), { set: () => { plan.merge_queue.reverse(); publish(); const run = readyForReview(bound); save(boundFile, { ...run, promotion: { ...run.promotion, head: heads[other].newer } }) }, see: seen => {
+  [ciIs('fail', 'fail'), { set: () => { plan.merge_queue.reverse(); publish(); promotedForeign() }, see: seen => {
     assert.equal(find(seen, lanes.foreign).facts.slot.state, 'promoted')
     assert.deepEqual(queueNext(seen), ['await-merge-queue', 'observe-pr'])
   }, undo: () => { plan.merge_queue.reverse(); publish() } }, { set: () => mkdirSync(watcherFile), see: seen => {
@@ -1968,12 +1981,12 @@ const cases = [
     assert.match(find(seen, lanes.parked).facts.newest_known_head.unread.join(), /^watcher: /)
     assert.equal(seen.blockers.length, 0)
   }, undo: () => rmSync(watcherFile, { recursive: true }) }],
-  [ciIs('cancel', 'fail'), { set: () => save(watcherFile, `WATCHING\nTERMINAL\n\nCI\t\nWATCHING\tacme/facts#1905\t${newer}:true\t\nTERMINAL\tacme/facts#1905\tCLOS`), see: seen => {
+  [ciIs('cancel', 'fail'), headAsks({ state: 'decision-request', request_id: 'DR-9' }, 'answer-decision-request'), { set: () => save(watcherFile, `WATCHING\nTERMINAL\n\nCI\t\nWATCHING\tacme/facts#1905\t${newer}:true\t\nTERMINAL\tacme/facts#1905\tCLOS`), see: seen => {
     // A row without a key is nobody's, and an open row says nothing beside a terminal one that cannot be read.
     isMissing(find(seen, lanes.parked).facts.pr_state, /names no state: "CLOS"/)
     isMissing(find(seen, lanes.moved).facts.pr_state, /has not observed/)
   }, undo: () => rmSync(watcherFile) }],
-  [ciIs('pending', 'pending'), { set: () => save(watcherFile, `WATCHING\tACME/Facts#1905\t${newer}:true\t\n`), see: seen => {
+  [ciIs('pending', 'pending'), headAsks({ state: 'blocked', summary: 'needs a hand' }, 'resolve-blocker'), { set: () => save(watcherFile, `WATCHING\tACME/Facts#1905\t${newer}:true\t\n`), see: seen => {
     assert.deepEqual([find(seen, lanes.parked).facts.pr_state.state, find(seen, lanes.parked).facts.pr_state.draft], ['open', true])
     assert.ok(find(seen, lanes.parked).facts.newest_known_head.named_by.includes('watcher'))
   }, undo: () => rmSync(watcherFile) }],
@@ -2027,6 +2040,12 @@ const cases = [
       isMissing(seen.checkpoint.recorded_counts, /lane parked could not be read/)
       assert.equal(find(seen, lanes.parked).facts.review.verdict, 'clean')
     }, undo: () => { save(planSchema, knownStates); plan.retained_lanes[0].state = 'idle'; publish() } }],
+  // The second in the queue is promoted, and its pointer retired as `promote` does: the first one waits, until that
+  // pull request has ended. An answered question holds nobody up.
+  [promotedSecond(false, ['await-merge-queue', 'observe-pr'])],
+  [promotedSecond(true, ['take-queue-turn', 'record-merge']),
+    { set: () => { save(parkedStatus, { ...handedOff, state: 'decision-request', request_id: 'DR-9' }); save(parkedFile, { ...parkedRun, interventions: [{ kind: 'asked', at: '2026-08-29T10:01:00Z', note: 'answered DR-9: go on' }] }) },
+      see: () => {}, undo: () => { save(parkedStatus, handedOff); save(parkedFile, parkedRun) } }],
 ]
 const pendingWith = (run, status) => {
   save(runFile, { ...asking, ...run })
@@ -2049,7 +2068,7 @@ for (const text of ['answered DR-1.2: go on', 'answer to DR-1: go on', 'DR-1 wai
 assert.deepEqual(pendingWith(noted('answered DR-1: go on', '2026-08-29T09:01:00Z')), [1, 'answer-decision-request'])
 // The same second, although only the later writer kept the fraction.
 assert.deepEqual(pendingWith(noted('answered DR-1: go on', '2026-08-29T09:05:00.700Z'), { updated_at: '2026-08-29T09:05:00Z' }), [1, 'answer-decision-request'])
-assert.equal(cases.length, 0, 'a case never ran')
+while (cases.length > 0) pendingWith({}, {})
 save(runFile, asking)
 save(statusFile, request)
 

@@ -542,6 +542,7 @@ function buildCheckpoint(ctx, plan, planDoc, planFile, blockers) {
   for (const reservation of reservations) pending.push({ kind: 'unreconciled-reservation', event: reservation.event, action: reservation.action, expected_head: reservation.expected_head, source: 'monitor.json' })
   if (slot.state === 'pending-fix') pending.push({ kind: 'retained-lane-pending-fix', source: 'plan.retained_lanes' })
   const reconcile = { action: 'reconcile-reservation', detail: reservations.map(entry => entry.event).join(',') }
+  const promotedOpen = [...ctx.slateFacts.values()].some(facts => facts.slot.state === 'promoted' && afterEnd(facts.pr_state) === null) // one at a time in a slate; its lane is usually a blocker, so every lane's facts are asked
   let next = afterEnd(summary.facts.pr_state)
   if (next) { /* an ended pull request outranks whatever the lane last reported */ }
   else if (slot.state === 'pending-fix') next = reservations.length > 0 ? reconcile : { action: 'reactivate-lane', detail: 'a fix request waits for the next Working slot' }
@@ -553,11 +554,11 @@ function buildCheckpoint(ctx, plan, planDoc, planFile, blockers) {
   else if (wallClock.expired) next = { action: 'report-deadline-blocker', detail: 'wall-clock ceiling passed' }
   else if (reservations.length > 0) next = reconcile
   else if (statusUnreliable) next = { action: 'verify-live-state', detail: 'saved lane status is stale, unverifiable or disagrees with run.json; re-read the live lane before acting' }
-  else if (slot.state === 'parked' && plan.merge_queue?.length > 0 && itemKey(plan, plan.merge_queue[0], 'issue') === itemKey(plan, lane, 'issue')) next = { action: 'take-queue-turn', detail: 'first in the merge queue: catch it up if it is behind, run the live handoff check, then promote it' }
+  else if (status?.state === 'decision-request' && answer === null) next = { action: 'answer-decision-request', detail: status.request_id }
+  else if (status?.state === 'blocked') next = { action: 'resolve-blocker', detail: status.summary }
+  else if (slot.state === 'parked' && !promotedOpen && plan.merge_queue?.length > 0 && itemKey(plan, plan.merge_queue[0], 'issue') === itemKey(plan, lane, 'issue')) next = { action: 'take-queue-turn', detail: 'first in the merge queue: catch it up if it is behind, run the live handoff check, then promote it' }
   else if (slot.state === 'parked') next = { action: 'await-merge-queue', detail: 'handed off without a Working slot; it waits for its place in the merge queue' }
   else if (answer !== null) next = { action: 'await-lane', detail: `request ${status.request_id} was answered by ${answer}; the lane has not reported since` }
-  else if (status?.state === 'decision-request') next = { action: 'answer-decision-request', detail: status.request_id }
-  else if (status?.state === 'blocked') next = { action: 'resolve-blocker', detail: status.summary }
   else if (status?.state === 'handoff') next = { action: 'run-integration', detail: summary.pr ? `PR #${summary.pr.number}` : 'no PR bound yet' }
   else if (status?.state === 'done') next = { action: 'none', detail: 'lane reported done' }
   else if (status?.state === 'working') next = { action: 'await-lane', detail: `stage ${status.stage}, round ${status.round}` }
@@ -723,7 +724,7 @@ function main() {
         unreconciled_reservations: monitor?.actions.filter(action => action.state === 'reserved') ?? [],
         lane_status: null, lane_status_freshness: null, local_branch_head: null, brief: null }
       result.lanes.push(summary)
-      const ctx = { summary, lane, run, runDir, monitor, facts: null, active, root, slate, nowMs,
+      const ctx = { summary, lane, run, runDir, monitor, facts: null, slateFacts: factsByRun, active, root, slate, nowMs,
         retained: retainedEntries.get(runId), retainedState: retainedEntries.get(runId)?.state }
       contexts.push(ctx)
       if (run.outcome === null || run.pr) {
