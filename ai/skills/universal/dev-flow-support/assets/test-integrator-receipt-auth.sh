@@ -1315,3 +1315,112 @@ writeFileSync(join(rtrRunDir, 'run.json'), `${JSON.stringify(rtrDiskRec, null, 2
 writeFileSync(rtrStatePath, `${JSON.stringify(rtrAttachState, null, 2)}\n`)
 console.log('retained-terminal-review settlement validation and CLI guards OK')
 NODE
+
+# harmon-devkit#2580: a promoted run and its later heads. The binding exists
+# twice, as promotedCarryBinds() here and as a jq filter in readiness-gate.sh.
+# The filter is read out of the gate, and both must answer every record alike,
+# so a change to one side alone fails here.
+RUN_AUTHORITY="$asset_dir/lib/integrator-review-authority.mjs" GATE="$asset_dir/../../integrate/assets/readiness-gate.sh" \
+    PROMOTED_DIR="$tmp/promoted" node --input-type=module <<'NODE'
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+
+const { assertPromotedCatchUp, promotedCarryBinds } = await import(pathToFileURL(process.env.RUN_AUTHORITY).href)
+const [reviewed, promoted, later, other] = ['a', 'b', 'c', 'd'].map((digit) => digit.repeat(40))
+const change = 'e'.repeat(40)
+
+const gate = readFileSync(process.env.GATE, 'utf8')
+const block = gate.slice(gate.indexOf('# A promoted catch-up may keep its terminal run'))
+const filter = /--argjson receipt "\$promotion_receipt" '([^']+)' "\$codex_recheck_state"/.exec(block)?.[1]
+assert.ok(filter, 'readiness-gate.sh no longer holds the promoted carry binding where promotedCarryBinds() says it does')
+const gateBinds = (state, receipt) => {
+  const run = spawnSync('jq', ['-e', '--arg', 'promoted', promoted, '--arg', 'head', later, '--argjson', 'receipt', JSON.stringify(receipt), filter],
+    { input: JSON.stringify(state), encoding: 'utf8' })
+  assert.ok([0, 1].includes(run.status), run.stderr)
+  return run.status === 0
+}
+const heads = [undefined, reviewed, promoted, later, other]
+const changes = [undefined, change, other]
+let accepted = 0, compared = 0
+const compare = (state, receipt) => {
+  const here = promotedCarryBinds(state, promoted, later, receipt) === true
+  assert.equal(here, gateBinds(state, receipt), `the two bindings differ for ${JSON.stringify({ state, receipt })}`)
+  compared += 1
+  accepted += here ? 1 : 0
+}
+// One field at a time moves off each of the two shapes that bind.
+const direct = { head: promoted, carry: { attests_head: later, change_id: change } }
+const chained = { head: reviewed, carry: { attests_head: later, change_id: change } }
+const receiptOf = (head, carried) => ({ head, cycle: { ...(carried ? { carried } : {}) } })
+const carried = { attests_head: promoted, origin_head: reviewed, change_id: change }
+for (const state of [direct, chained]) {
+  for (const receipt of [null, receiptOf(promoted), receiptOf(promoted, carried)]) {
+    compare({ head: state.head }, receipt)
+    for (const value of heads) compare({ ...state, head: value }, receipt)
+    for (const value of heads) compare({ ...state, carry: { ...state.carry, attests_head: value } }, receipt)
+    for (const value of changes) compare({ ...state, carry: { ...state.carry, change_id: value } }, receipt)
+  }
+  for (const value of heads) {
+    compare(state, receiptOf(value, carried))
+    compare(state, receiptOf(promoted, { ...carried, attests_head: value }))
+    compare(state, receiptOf(promoted, { ...carried, origin_head: value }))
+  }
+  for (const value of changes) compare(state, receiptOf(promoted, { ...carried, change_id: value }))
+}
+assert.ok(accepted > 0 && accepted < compared, 'the comparison must hold accepted and refused records')
+
+// The record's half of the proof, one broken condition at a time.
+const recordDir = process.env.PROMOTED_DIR
+mkdirSync(join(recordDir, 'passes'), { recursive: true })
+const base = { run_id: 'run-promoted', outcome: 'ready-for-review', promotion: { head: promoted },
+  receipts: [{ kind: 'pass', file: 'integration-r1-integrator' }] }
+const cycleState = { run_id: 'run-promoted', repo: 'example/repo', pr: 1, head: promoted, phase: 'attached', attempt: 1,
+  charged_cycles: 1, exempt_cycles: 0, trigger_comment_id: '200', last_reviewed_head: promoted, last_reviewed_verdict: 'clean' }
+const policy = (carry) => ({ stages: { integration: { finder: [{ id: 'codex-cloud', carry }, { id: 'claude', carry: 'identity' }] } } })
+const pass = (changes = {}, verdict = 'clean') => writeFileSync(join(recordDir, 'passes', 'integration-r1-integrator.json'), JSON.stringify({
+  run: { run_id: 'run-promoted' }, role: 'integrator', status: 'completed', head: promoted,
+  payload: { verdict, finder_cycles: [{ finder: 'claude', head: promoted, cycle: 1, attempt: 1, trigger_comment_id: '200', exit_code: 0 }],
+    codex_cycle: { head: promoted, cycle: 1, attempt: 1, trigger_comment_id: '200', exit_code: 0, ...changes } } }))
+const carry = (head) => ({ carry: { attests_head: head, from_head: promoted, change_id: change } })
+const check = (state, { record = base, head = later, carries = 'identity' } = {}) =>
+  assertPromotedCatchUp(record, { ...cycleState, ...state }, { recordDir, catchUpHead: head, policy: policy(carries) })
+
+pass()
+assert.doesNotThrow(() => check({}, { head: promoted }), 'the promoted head itself')
+assert.doesNotThrow(() => check({}, { head: promoted, carries: 'fresh' }), 'a fresh-only reviewer covers the head it read')
+assert.doesNotThrow(() => check(carry(later)), 'a carry of the promoted head')
+assert.throws(() => check({}), /^Error: promoted-carry-required: .*run the checker's carry.*return the pull request to draft/)
+assert.throws(() => check(carry(other)), /^Error: promoted-carry-required:/)
+assert.throws(() => check(carry(later), { record: { ...base, outcome: 'capped' } }), /^Error: promoted-record-mismatch: .*own promotion/)
+assert.throws(() => check(carry(later), { record: { ...base, promotion: null } }), /^Error: promoted-record-mismatch:/)
+assert.throws(() => check({ ...carry(later), run_id: 'run-other' }), /^Error: promoted-record-mismatch: .*run-other/)
+assert.throws(() => check(carry(later), { carries: 'fresh' }), /^Error: promoted-review-owed:/)
+assert.throws(() => check({ ...carry(later), finder: { slug: 'claude' } }), /^Error: promoted-review-owed: a claude verdict counts only for the exact head it was given on,/)
+// Where no carry can help, the fresh review is named before a missing carry.
+assert.throws(() => check({}, { carries: 'fresh' }), /^Error: promoted-review-owed:/)
+assert.throws(() => check({ finder: { slug: 'claude' } }), /^Error: promoted-review-owed:/)
+assert.throws(() => check({ ...carry(later), head: reviewed, last_reviewed_head: reviewed }), /^Error: promoted-record-mismatch: .*does not start at the review/)
+for (const [label, changes, verdict] of [['another cycle', { cycle: 2 }], ['another attempt', { attempt: 2 }],
+  ['another request', { trigger_comment_id: '201' }], ['another head', { head: other }], ['findings', { exit_code: 10 }, 'findings']]) {
+  pass(changes, verdict)
+  assert.throws(() => check(carry(later)), /^Error: promoted-receipt-missing: .*; return the pull request to draft and get a fresh review under a follow-up run$/, label)
+  assert.throws(() => check({}, { head: promoted }), /^Error: promoted-receipt-missing:/, label)
+}
+// A promotion that itself rested on a carry binds through its own receipt.
+pass({ carried })
+assert.doesNotThrow(() => check({ ...carry(later), head: reviewed, last_reviewed_head: reviewed }))
+pass({ carried: { ...carried, change_id: other } })
+assert.throws(() => check({ ...carry(later), head: reviewed, last_reviewed_head: reviewed }), /^Error: promoted-record-mismatch:/)
+
+// The command validates the whole record strictly before any of the above.
+pass()
+writeFileSync(join(recordDir, 'run.json'), JSON.stringify({ ...base, pr_bindings: [{ number: 1, url: 'https://github.com/example/repo/pull/1' }] }))
+writeFileSync(join(recordDir, 'state.json'), JSON.stringify({ ...cycleState, ...carry(later) }))
+const loose = spawnSync(process.execPath, [process.env.RUN_AUTHORITY, 'require-promoted-catch-up', recordDir, 'example/repo', '1', later, recordDir, join(recordDir, 'state.json')], { encoding: 'utf8' })
+assert.equal(loose.status, 1)
+assert.match(loose.stderr, /^promoted-record-mismatch: the promoted run record failed strict validation/)
+console.log(`promoted catch-up record guard OK; ${compared} records bind alike here and in readiness-gate.sh`)
+NODE
