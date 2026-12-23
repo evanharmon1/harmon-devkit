@@ -2797,6 +2797,10 @@ the integrator to replay the same cycle. Admit the clean pass with
 The helper checks recorded state and receipts before any GitHub write
 (harmon-devkit#1947). If the head already moved and the original clean receipt
 is missing, stop for owner recovery.
+The receipt on the current head is for an open run only. A run that ended by
+promotion takes no receipt: there the helper proves the review again on each
+call instead (below, "A promoted PR's catch-up passes both `--record` and
+`--state`").
 When state attests the captured head or `--record` is given, previous-run state
 is accepted only if that run is terminal, passes strict validation, binds the
 same PR, and has its terminal review receipted; these checks do not apply otherwise.
@@ -3036,9 +3040,8 @@ reviewer that the run's policy requires (harmon-devkit#2580):
   checks on the final head;
 - the checker's live `check --read-only` answers clean. It scans the live
   findings, and from the first carry on it also derives both diff identities
-  afresh. On the first call for a promoted head without a carry it scans the
-  findings of that head only: a diff that the base alone changed is caught by
-  the `carry` after that catch-up.
+  afresh. A diff that the base alone changed is caught by the `carry` after
+  that catch-up, on the first call and on later ones.
 
 The proof guards against stale, incomplete and mixed-up records and against a
 changed PR. It does not detect a checker state that somebody edited by hand,
@@ -3058,7 +3061,7 @@ exit 17 and names its next step:
 | `promoted-review-owed` | return the PR to draft for a fresh review under a follow-up run: the policy asks Codex for one on every head, or another reviewer's verdict counts only for the exact head it was given on |
 | `promoted-review-unproven` | resolve what it reports, or return the PR to draft for a fresh review under a follow-up run |
 | `promoted-policy-unreadable` | return the PR to draft and use a follow-up run |
-| `promoted-commits-missing` | run the `git fetch` it names, in the same checkout |
+| `promoted-commits-missing` | start the helper from the checkout that holds the commits; if they are missing there, run the `git fetch` it names |
 | `promoted-checkout-outdated` | update the checkout with the commands it names, then repeat the call |
 | `promoted-check-unread` | nothing was sent; repeat the call, and if the same read fails again, stop for owner recovery. For a state lock that no checker holds any more, follow the checker's own message |
 | `promoted-record-mismatch` | pass the record and the state of the same run and of this PR, or stop for owner recovery |

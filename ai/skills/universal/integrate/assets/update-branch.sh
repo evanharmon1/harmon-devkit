@@ -552,9 +552,9 @@ valid_sha "$base_oid" ||
 # A promoted run's review is proved again on every call, before the first write:
 # the record's half, then the checker's own `check --read-only`, as in
 # readiness-gate.sh. It scans the live findings and, from the first carry on,
-# derives both diff identities afresh. Before that, a diff that the base alone
-# changed is caught by the carry after the catch-up. Both halves read one
-# private copy of each state and write nothing.
+# derives both diff identities afresh. A diff that the base alone changed is
+# caught by the carry after that catch-up, on the first call and on later ones.
+# Both halves read one private copy of each state and write nothing.
 if [ "$promoted_run" -eq 1 ]; then
     proof_dir="$(mktemp -d -t update-branch-proof-XXXXXX)"
     trap 'rm -rf "$proof_dir"' EXIT
@@ -567,6 +567,8 @@ if [ "$promoted_run" -eq 1 ]; then
     fi
     fetch_hint="git fetch <remote of ${repo}> ${base} refs/pull/${pr}/head"
     while IFS=$'\t' read -r checker_state actor_id; do
+        git rev-parse --git-dir >/dev/null 2>&1 ||
+            finish promoted-commits-missing 17 "the helper was started outside a Git checkout — start it again from the checkout that holds the commits (the lane's worktree); no GitHub write was made"
         missing=
         for commit in $(jq -r --arg head "$head" '[$head, .head, .carry.from_head, .last_reviewed_base_sha] | map(select(type == "string")) | unique | .[]' "$checker_state"); do
             git --no-replace-objects cat-file -e "${commit}^{commit}" 2>/dev/null || missing="${missing} ${commit}"

@@ -1000,6 +1000,12 @@ STUB
     helper_cwd="${test_tmp}/bare-checkout"
     catch_up "row 9, commits not in the checkout" "$feature_tree" 17 "update-branch: promoted-commits-missing:"
     expect "row 9 fetch" 17 'git fetch <remote of o/r> main refs/pull/7/head'
+    # Outside a checkout no fetch can help, whatever the lane's worktree holds.
+    mkdir "${test_tmp}/no-checkout"
+    helper_cwd="${test_tmp}/no-checkout"
+    catch_up "started outside a checkout" "$feature_tree" 17 "update-branch: promoted-commits-missing:"
+    expect "started outside a checkout" 17 "start it again from the checkout that holds the commits (the lane's worktree)"
+    says_nothing_of "started outside a checkout" 'git fetch'
     helper_cwd=
     reported_base="$other_sha"
     catch_up "row 9, the base GitHub reports is not in the checkout" "$feature_tree" 17 "update-branch: promoted-checkout-outdated:"
@@ -1892,7 +1898,8 @@ for needle in \
     'So `merge-ready` comes off before the call, or at once after a refusal' \
     'that spent its budget on an earlier head owes nothing' \
     'and once more directly before the first write' \
-    'a diff that the base alone changed is caught by the `carry` after that catch-up' \
+    'A diff that the base alone changed is caught by the `carry` after that catch-up, on the first call and on later ones.' \
+    'The receipt on the current head is for an open run only. A run that ended by promotion takes no receipt' \
     'A draft status that changes in between ends with 12 (`draft-changed`)' \
     'Only where the answer says that no GitHub write was made can the call be repeated.' \
     'the record, the checker state and the call name the same PR' \
