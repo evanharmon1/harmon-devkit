@@ -65,6 +65,12 @@
 #   Without --record, or when the record cannot classify a state, every state
 #   is guarded as required. A relaxation also requires a --state for every
 #   required finder (17 required-state-missing otherwise).
+#   Where --record names a run that ended by promotion, every call proves the
+#   review again instead of asking for a receipt a closed run cannot take
+#   (harmon-devkit#2580): the promoted head has its clean receipt, --head is
+#   that head or a carry of it, and the checker's live `check --read-only`
+#   answers clean. Run the helper from a checkout holding the commits. Its
+#   refusals (17) are the promoted-* tokens; each names the next step.
 #   Absent state means no open cycle and prints a one-line notice.
 #   Omitting --state preserves legacy behaviour without this ordering guard.
 #   Pass --state only once this run has reserved its own cycle (the state's
@@ -126,8 +132,9 @@
 #       advisory cycle is not yet terminal, or an advisory relaxation lacks a
 #       required finder's state. For a required cycle run a final checker
 #       `check` first; an advisory cycle waits for its own finder's terminal
-#       completion signal or its finder's documented settlement. No GitHub
-#       write was made. Never a local-merge fallback.
+#       completion signal or its finder's documented settlement. Under a
+#       promoted run, a review that is not proved again (the promoted-*
+#       tokens). No GitHub write was made. Never a local-merge fallback.
 
 set -euo pipefail
 
@@ -148,6 +155,10 @@ Rebase is refused. A non-draft PR requires --maintainer-requested or
 A run-owned cycle attesting --head needs a final clean checker check and an
 admitted clean receipt. Admit a clean replay on that head before catch-up if
 the cycle has only a findings receipt.
+A run that ended by promotion takes no new receipt. Every catch-up under it
+proves the review again: --head is the promoted head or a carry of it, and the
+checker's live check answers clean. Otherwise 17 with a promoted-* token that
+names the next step.
 When state attests --head or --record is given, previous-run state requires a
 terminal, strictly validated run binding the same PR with its terminal review receipted.
 Callers should pass --state once per configured PR-side finder; repeats guard
@@ -324,6 +335,13 @@ if [ -n "$record_dir" ] && [ "$state_count" -gt 0 ]; then
     fi
 fi
 
+# A run that ended by promotion takes no further receipt (harmon-devkit#2580).
+promoted_run=0
+if [ -n "$record_dir" ] && jq -e '.outcome == "ready-for-review" or .promotion != null' "$record_dir/run.json" >/dev/null 2>&1; then
+    promoted_run=1
+fi
+promoted_states=()
+
 relaxed=0
 supplied_finders='[]'
 for checker_state in ${checker_states[@]+"${checker_states[@]}"}; do
@@ -393,6 +411,18 @@ for checker_state in ${checker_states[@]+"${checker_states[@]}"}; do
         [ -n "$record_dir" ] ||
             finish integration-receipt-required 17 "a run-owned terminal cycle requires --record before catch-up; capture and receipt its integrator pass first"
     fi
+    if [ "$promoted_run" -eq 1 ] && [ "$finder_class" = required ]; then
+        # The record's half of the proof; the checker's live half runs below.
+        if ! receipt_error="$(node "$(dirname "${BASH_SOURCE[0]}")/../../dev-flow-support/assets/lib/integrator-review-authority.mjs" \
+            require-promoted-catch-up "$record_dir" "$checker_state" "$head" 2>&1)"; then
+            case "$receipt_error" in
+            promoted-*:*) finish "${receipt_error%%:*}" 17 "${receipt_error#*: } — no GitHub write was made" ;;
+            esac
+            finish promoted-record-mismatch 17 "${receipt_error} — no GitHub write was made"
+        fi
+        promoted_states+=("$checker_state")
+        continue
+    fi
     if [ -n "$record_dir" ]; then
         receipt_script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
         if ! receipt_error="$(node "$receipt_script_dir/../../dev-flow-support/assets/lib/integrator-review-authority.mjs" \
@@ -425,6 +455,37 @@ fi
 # Fail closed: the wall-clock bound depends on cutting a read short.
 [ -n "$timeout_bin" ] ||
     finish indeterminate 13 "neither timeout nor gtimeout is on PATH (GNU coreutils; gtimeout on macOS) — no GitHub call was made"
+
+# A promoted run's review is proved again on every call, never read from the
+# stored carry. The checker's own `check --read-only` is that proof, the one
+# readiness-gate.sh runs too: it derives both diff identities afresh and scans
+# the live findings. It writes nothing, and it is cut short after 180 seconds.
+for checker_state in ${promoted_states[@]+"${promoted_states[@]}"}; do
+    fetch_hint="run \`git fetch <remote of ${repo}> ${base} refs/pull/${pr}/head\` in this checkout, then repeat the call"
+    missing=
+    for commit in $(jq -r --arg head "$head" '[$head, .head, .carry.from_head, .last_reviewed_base_sha] | map(select(type == "string")) | unique | .[]' "$checker_state"); do
+        git --no-replace-objects cat-file -e "${commit}^{commit}" 2>/dev/null || missing="${missing} ${commit}"
+    done
+    [ -z "$missing" ] ||
+        finish promoted-commits-missing 17 "cannot prove the review here: this checkout lacks${missing} — ${fetch_hint}; no GitHub write was made"
+    actor_args=()
+    [ "$(state_finder "$checker_state")" != codex-cloud ] || actor_args=(--actor-id 199175422)
+    check_rc=0
+    check_out="$("$timeout_bin" -k 1 180 "$(dirname "${BASH_SOURCE[0]}")/check-codex-cloud-review.sh" check --read-only \
+        --state "$checker_state" --run-id "$(jq -r '.run_id' "$checker_state")" --repo-dir . ${actor_args[@]+"${actor_args[@]}"} 2>&1)" || check_rc=$?
+    check_detail="$(jq -r '.detail // empty' <<<"$check_out" 2>/dev/null)" || check_detail=
+    check_detail="${check_detail:-$(tr '\n' ' ' <<<"$check_out")}"
+    case "$check_rc:$check_detail" in
+    0:*) ;;
+    10:*) finish promoted-findings-unsettled 17 "the review that promoted this pull request has an unsettled finding: ${check_detail} — settle it, or return the pull request to draft if it needs a change; no GitHub write was made" ;;
+    # A failed read, a timeout, or a checkout the checker cannot work from says
+    # nothing about the review.
+    16:* | 124:* | 137:* | *"asset freshness"* | *"not in the object database"*)
+        finish promoted-check-unread 17 "the live check of the review failed or timed out (exit ${check_rc}): ${check_detail} — nothing was sent to GitHub; if it names a missing commit, ${fetch_hint}; otherwise repeat the call"
+        ;;
+    *) finish promoted-review-unproven 17 "the checker does not prove the review for ${head} (exit ${check_rc}): ${check_detail} — resolve what it reports; if the change or its history moved, return the pull request to draft and get a fresh review under a follow-up run; no GitHub write was made" ;;
+    esac
+done
 
 # run_gh_for SECONDS ARGS... — gh, cut short after SECONDS.
 run_gh_for() {

@@ -847,6 +847,55 @@ export function assertTerminalReviewReceipted(record, state, { recordDir, catchU
   return 'receipted'
 }
 
+// The promoted head and a later head carry the same reviewed change when the
+// checker's carry attests the later one and starts at the head the promotion's
+// own receipt covers. readiness-gate.sh applies the same binding in jq, in its
+// "A promoted catch-up may keep its terminal run" block: change both together
+// (test-integrator-receipt-auth.sh runs them over the same records).
+export function promotedCarryBinds(state, promoted, head, receipt) {
+  const carried = receipt?.cycle?.carried
+  return state?.carry?.attests_head === head &&
+    (state.head === promoted ||
+     (receipt?.head === promoted && carried?.attests_head === promoted &&
+      carried.origin_head === state.head && (carried.change_id ?? null) === (state.carry.change_id ?? null)))
+}
+
+// A promotion closes the run, so no later head can ever gain its own receipt.
+// What must hold instead, on every catch-up: the run ended by its own
+// promotion, the promoted head has its clean receipt for this very cycle, and
+// the captured head is the promoted one or a carry of it. That is the record's
+// half. It trusts no carry: update-branch.sh has the checker prove it live.
+export function assertPromotedCatchUp(record, state, { recordDir, catchUpHead, policy }) {
+  const promoted = record.promotion?.head
+  const finder = state.finder?.slug ?? 'codex-cloud'
+  if (record.outcome !== 'ready-for-review' || !SHA40.test(promoted ?? '')) {
+    throw new Error(`promoted-record-mismatch: run ${record.run_id} did not end by its own promotion`)
+  }
+  if (state.run_id !== record.run_id) {
+    throw new Error(`promoted-record-mismatch: the ${finder} state belongs to run ${state.run_id ?? 'none'}, not to the promoted run ${record.run_id}; pass the record and the state of the same run`)
+  }
+  if ((state.carry?.attests_head ?? state.head) !== catchUpHead) {
+    throw new Error(`promoted-carry-required: no carry attests ${catchUpHead}, only ${state.carry?.attests_head ?? state.head}; run the checker's carry for this head, which need not wait for CI. If it answers that the change moved, the diff is no longer the reviewed one: return the pull request to draft and get a fresh review under a follow-up run`)
+  }
+  let mode
+  try {
+    mode = assertTerminalReviewReceipted(record, { ...state, carry: null, head: promoted, last_reviewed_head: promoted },
+      { recordDir, catchUpHead: promoted })
+  } catch { /* reported below: the closed run cannot take the usual remedy */ }
+  if (mode !== 'receipted') {
+    throw new Error(`promoted-receipt-missing: promoted head ${promoted} has no admitted clean receipt for ${finder} cycle ${state.charged_cycles + state.exempt_cycles}, and a closed run cannot gain one; stop for owner recovery`)
+  }
+  if (catchUpHead === promoted) return
+  if (finder !== 'codex-cloud' || policy?.stages?.integration?.finder?.find((entry) => entry.id === finder)?.carry === 'fresh') {
+    throw new Error(`promoted-review-owed: a ${finder} verdict does not carry to ${catchUpHead} under the run's policy; return the pull request to draft and get a fresh review under a follow-up run`)
+  }
+  const bound = terminalReviewHistory(record, recordDir).some((item) => item.verdict === 'clean' &&
+    item.cycles.some((cycle) => cycle.finder === finder && promotedCarryBinds(state, promoted, catchUpHead, { head: item.head, cycle })))
+  if (!bound) {
+    throw new Error(`promoted-record-mismatch: the carry to ${catchUpHead} does not start at the review that promoted head ${promoted} rests on; stop for owner recovery`)
+  }
+}
+
 // Exact match against an owner-retained clean terminal Codex review settlement.
 // Spent history settles cycle debt for reserve/remediation only; it is never
 // a completed review receipt and never authorizes a carry.
@@ -1002,10 +1051,20 @@ if (isCliEntry()) {
   try {
     const [command, recordDir, stateFile, catchUpHead, ...extra] = process.argv.slice(2)
     const settlementProbe = command === 'require-reserve-eligible' || command === 'require-carry-eligible'
+    const promotedCatchUp = command === 'require-promoted-catch-up'
     const validCommand = ((command === 'require-receipt' || settlementProbe) && catchUpHead === undefined) ||
-      (command === 'require-catch-up-receipt' && SHA40.test(catchUpHead ?? ''))
+      ((command === 'require-catch-up-receipt' || promotedCatchUp) && SHA40.test(catchUpHead ?? ''))
     if (!validCommand || !recordDir || !stateFile || extra.length > 0) {
-      throw new Error('usage: integrator-review-authority.mjs require-receipt RECORD_DIR STATE_FILE | require-reserve-eligible RECORD_DIR STATE_FILE | require-carry-eligible RECORD_DIR STATE_FILE | require-catch-up-receipt RECORD_DIR STATE_FILE HEAD')
+      throw new Error('usage: integrator-review-authority.mjs require-receipt RECORD_DIR STATE_FILE | require-reserve-eligible RECORD_DIR STATE_FILE | require-carry-eligible RECORD_DIR STATE_FILE | require-catch-up-receipt RECORD_DIR STATE_FILE HEAD | require-promoted-catch-up RECORD_DIR STATE_FILE HEAD')
+    }
+    const validateStrictly = (dir, refusal) => {
+      const file = join(dir, 'run.json')
+      const adjudicationDir = join(dir, 'adjudications')
+      const files = existsSync(adjudicationDir) ? readdirSync(adjudicationDir).filter((name) => name.endsWith('.json')).sort() : []
+      const adjudications = files.length ? files.flatMap((name) => ['--adjudication', join(adjudicationDir, name)]) : ['--no-adjudications']
+      try {
+        execFileSync(process.execPath, [resolve(fileURLToPath(import.meta.url), '../../validate-result-schemas.mjs'), 'run', file, '--receipts', file, ...adjudications], { stdio: 'pipe' })
+      } catch { throw new Error(refusal) }
     }
     const current = readJson(join(recordDir, 'run.json'))
     const state = readJson(stateFile)
@@ -1023,7 +1082,10 @@ if (isCliEntry()) {
     }
     let ownerDir = recordDir
     let record = current
-    if (state.run_id !== current.run_id) {
+    if (promotedCatchUp) {
+      validateStrictly(recordDir, 'promoted-record-mismatch: the promoted run record failed strict validation; stop for owner recovery')
+      assertPromotedCatchUp(record, state, { recordDir, catchUpHead, policy: readJson(join(recordDir, 'policy.json')) })
+    } else if (state.run_id !== current.run_id) {
       if (command !== 'require-catch-up-receipt' || (!/^[A-Za-z0-9._-]+$/.test(state.run_id ?? '') || ['.', '..'].includes(state.run_id))) {
         throw new Error('cannot bind checker state to the owner record')
       }
@@ -1033,12 +1095,7 @@ if (isCliEntry()) {
       if (ownerDir !== join(runs, state.run_id)) throw new Error('previous run directory is not canonical')
       const ownerFile = join(ownerDir, 'run.json')
       record = readJson(ownerFile)
-      const adjudicationDir = join(ownerDir, 'adjudications')
-      const files = existsSync(adjudicationDir) ? readdirSync(adjudicationDir).filter((name) => name.endsWith('.json')).sort() : []
-      const adjudications = files.length ? files.flatMap((name) => ['--adjudication', join(adjudicationDir, name)]) : ['--no-adjudications']
-      try {
-        execFileSync(process.execPath, [resolve(fileURLToPath(import.meta.url), '../../validate-result-schemas.mjs'), 'run', ownerFile, '--receipts', ownerFile, ...adjudications], { stdio: 'pipe' })
-      } catch { throw new Error('previous run record failed strict validation') }
+      validateStrictly(ownerDir, 'previous run record failed strict validation')
       if (record?.run_id !== state.run_id) throw new Error('previous run id does not match checker state')
       if (!['capped', 'escalated', 'abandoned', 'ready-for-review'].includes(record.outcome) ||
           record.outcome_transitions?.at(-1)?.outcome !== record.outcome) {
@@ -1077,7 +1134,7 @@ if (isCliEntry()) {
              entry.authority.snapshot.charged_cycles + entry.authority.snapshot.exempt_cycles === cycleOrdinal))) {
         throw new Error('integration-settled-review-no-carry: this review cycle was settled as spent history and cannot be carried; reserve a fresh cycle')
       }
-    } else {
+    } else if (!promotedCatchUp) {
       const mode = assertTerminalReviewReceipted(record, state, { recordDir: ownerDir, catchUpHead })
       if (command === 'require-receipt' && mode === 'settled') process.stdout.write('settled\n')
     }

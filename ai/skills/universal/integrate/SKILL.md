@@ -3013,6 +3013,36 @@ receipt to the terminal record. Claim and delivery-label restoration use §6's
 fresh-run follow-up text beginning "A later human request to reverse a
 **recorded handoff**", not a new writer here.
 
+A promoted PR's catch-up passes both `--record` and `--state`. A closed run
+takes no further receipt, so the helper asks for none on a later head.
+Instead it proves the review again on **every** call, the first included, and
+sends nothing unless all of this holds (harmon-devkit#2580):
+
+- the record passes strict validation, ended by its own promotion, and binds
+  this PR and this checker state;
+- the promoted head has its clean receipt for that cycle;
+- the captured head is the promoted head, or a Codex carry of it that the
+  run's policy allows. After each catch-up run `carry` for the new head first.
+  It reads no check, so when the base of a promoted PR moves again, `carry`
+  may run before CI has finished. The handoff check still requires green
+  checks on the final head;
+- the checker's live `check --read-only` answers clean. It derives both diff
+  identities afresh and finds an unsettled finding.
+
+The stored carry alone is never trusted, and the guard writes nothing to the
+run or to the checker state. Every refusal is exit 17 and names its next step:
+
+| Refusal | Next step |
+| --- | --- |
+| `promoted-carry-required` | run `carry` for this head; if it answers that the change moved, return the PR to draft for a fresh review under a follow-up run |
+| `promoted-findings-unsettled` | settle the finding, or return the PR to draft if it needs a change |
+| `promoted-review-owed`, `promoted-review-unproven` | resolve what it reports, or return the PR to draft for a fresh review under a follow-up run |
+| `promoted-commits-missing` | run the `git fetch` it names, in the same checkout |
+| `promoted-check-unread` | nothing was sent; repeat the call |
+| `promoted-record-mismatch`, `promoted-receipt-missing` | pass the record and state of the same run, or stop for owner recovery |
+
+A non-gating finder's state keeps the rules above.
+
 Before sending a catch-up request on a promoted PR (`isDraft == false`),
 `assets/update-branch.sh` fires `track-work/assets/lifecycle-labels.sh unpromote --repo "$repo" --issue <n> --pr <pr> --branch <branch>`
 so `merge-ready` is withdrawn up front while the request, CI, and carry/review run.
@@ -3702,6 +3732,8 @@ omitted. Before any GitHub write it also refuses a terminal unreceipted cycle
 with `integration-receipt-required`. A findings-only receipt for a cycle
 attesting the captured head gets `integration-clean-receipt-required` (also
 exit 17). Admit a clean replay receipt while that head is still current.
+A run that ended by promotion takes no receipt: there the helper proves the
+review again on each call instead (§ "Base reconciliation").
 
 An uncaptured earlier cycle cannot be reconstructed from counters or a later
 carry. If its original reservation and attachment authority remain available
