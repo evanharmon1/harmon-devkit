@@ -217,13 +217,14 @@ disappearing from total counts.
 Divergence predicates SHALL evaluate only adjudicated P0/P1 findings and SHALL
 detect verified provenance share, strictly rising gating-finding counts with a
 verified round-provenance guard, and repeats after a code-changing disposition.
-A repeat after `decline` SHALL NOT count as a repeat after fix. A diverging
+A repeat after `decline` SHALL NOT count as a repeat after fix, unless the fix
+of another finding of the same defect proves the claim. A diverging
 stage SHALL permit only `delete` or `restructure` dispositions on the
 round-provenance findings; otherwise it SHALL stop with a blocker.
 
 #### Scenario: A fixed finding repeats
 
-- **WHEN** a current finding is verified as a repeat of an earlier finding whose disposition changed code
+- **WHEN** a current finding is verified as a repeat by the fix of the finding it names, or of any other finding of the same defect
 - **THEN** the repeat-after-fix predicate is true even if the fix rewrote or renamed the implicated line
 
 #### Scenario: Divergence is answered with another hardening fix

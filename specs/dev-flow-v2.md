@@ -492,8 +492,10 @@ is clean, which is where omator#397 would have been stopped.
 - `repeat_after_fix()` — true when any current-round finding is
   `repeat-of:<id>` (verified, or a script-detected repeat) where `<id>`'s
   adjudicated disposition **changed the code** — `fix`, `restructure`,
-  `delete`, or `split` — in an earlier round. (A repeat after `decline` is
-  the finding producer disagreeing, not the loop feeding on itself.)
+  `delete`, or `split` — in an earlier round, or where the fix of any other
+  finding of the same defect proves the claim, also when `<id>` itself was
+  left open. (A repeat after `decline` that no fix proves is the finding
+  producer disagreeing, not the loop feeding on itself.)
 
 Boundary fixtures for each — empty current round, a single round, a
 denominator of zero, a repeat whose original was `decline`d — ship with the
