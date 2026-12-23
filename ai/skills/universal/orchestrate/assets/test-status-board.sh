@@ -629,6 +629,28 @@ assert.match(fixBoard, /\| #102 .* \| none · unknown undecided \|/)
 assert.match(fixBoard, /\| #103 Ship promoted PR \| unknown \| 🔧 fix pending \| .* \| #303 \| .* \| reactivate for the fix \|/)
 assert.match(fixBoard, /pending fix \(#103\): retained lane awaits reactivation/)
 assert.doesNotMatch(fixBoard, /ended \(ready-for-review\)|promoted PR #303/)
+// The plan still holds that request, but its pull request ended: the board names the one thing left to do.
+for (const [state, next] of [['MERGED', 'record the merge in the plan'], ['CLOSED', 'maintainer decides on the closed PR']]) {
+  endedRows([303, state])
+  const board = boardNow()
+  assert.match(board, new RegExp(`\\| #103 .* \\| 🏁 promoted \\| .* \\| #303 ${state.toLowerCase()} \\| .* \\| ${next} \\|`))
+  assert.doesNotMatch(board, /fix pending|awaits reactivation|reactivate for the fix|promoted PR #303|ended \(ready-for-review\)/, state)
+  assert.equal(board.includes('closed PR #303 (#103)'), state === 'CLOSED')
+}
+// An open action comes before the fix, although the run ended long ago.
+endedRows()
+save(join(mainRepo.root, 'runs/run-103/monitor.json'), { version: 1, cursor: null, actions: [{ event: 'push-9', action: 'push', state: 'reserved', expected_head: mainRepo.baseHead }] })
+const reservedBoard = boardNow()
+assert.match(reservedBoard, /\| #103 .* \| 🔧 fix pending \| .* \| reconcile reservation \(live check\) \|/)
+assert.match(reservedBoard, /unreconciled reservation \(#103\): push-9/)
+// An ended run whose pull request was merged asks for the merge record only; cycles spent before the cap became 0 still show.
+const altered = structuredClone(mainProj)
+altered.lanes.find(lane => lane.lane === 'lane-104').checkpoint.next.action = 'record-merge'
+altered.lanes.find(lane => lane.lane === 'lane-102').checkpoint.budgets.integration = { charged: 1, exempt: 0, cap: 0, authorized_ceiling: 0, remaining: 0, at_cap: null }
+const alteredBoard = renderBoardFromProjection(altered)
+assert.match(mainBoard, /ended \(capped\) \(#104\): check outcome/)
+assert.doesNotMatch(alteredBoard, /ended \(capped\) \(#104\): check outcome/)
+assert.match(alteredBoard, /\| #102 .* \| 🧩 integration · 1\/0 cycles \|/)
 pass('ended pull requests, a fix request on a promoted lane, and an undecided round say what comes next')
 
 console.log('=== All status-board tests passed ===')

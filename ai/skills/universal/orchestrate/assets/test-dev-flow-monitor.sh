@@ -1679,6 +1679,10 @@ assert.deepEqual(open({ receipts: integrating, adjudications: [integrated], outc
 const secondLook = [...integrating, at.p('integration-r2-integrator')]
 assert.deepEqual(open({ receipts: secondLook, adjudications: [integrated] }), [])
 assert.deepEqual(open({ receipts: secondLook, adjudications: [integrated], passes: { 'integration-r2-integrator': { verdict: 'pending' } } }), integrationOpen)
+// A later round passes a fix only when somebody looked: an adjudicated round after `escalate` or `pending` reviewed nothing.
+for (const [verdict, expected] of [['escalate', integrationOpen], ['pending', integrationOpen], ['findings', []], ['clean', []]]) {
+  assert.deepEqual(open({ receipts: secondLook, adjudications: [integrated, round('integration', 2)], passes: { 'integration-r2-integrator': { verdict } } }), expected, verdict)
+}
 // Carried by an override: open until settled, whatever its round chose; a never-adjudicated one keeps its finder's priority.
 const carry = (...carried_findings) => [{ carried_findings }]
 assert.deepEqual(open({ receipts: [...challenged, at.t('review')], adjudications: [round('challenge', 1, entry('challenge-r1-one-1', 'P1', 'fix'))],
@@ -1811,7 +1815,7 @@ seed(lanes.override, { stages: STAGES.slice(0, 6), head: newer, adjudications: [
     return { ...pass, payload: { ...payload, stage: 'review', round: 1, reviewed_head: newer, finder: 'codex-verification', slot: 'codex-verification' } }
   }),
   status: { state: 'decision-request', request_id: 'DR-1', updated_at: '2026-08-29T09:05:00.700Z' }, mutate: run => {
-    const { seq, digest, prev_digest, ...content } = { ...directed, at: '2026-08-29T09:04:30Z', head: older, transition_index: 4, carried_findings: [{ finding_id: 'challenge-r1-codex-adversarial-1', adjudicated_priority: 'P1' }] }
+    const { seq, digest, prev_digest, ...content } = { ...directed, at: '2026-08-29T09:04:30Z', head: older, transition_index: 4, carried_findings: [{ finding_id: 'challenge-r1-codex-adversarial-1', adjudicated_priority: 'P1' }, { finding_id: 'challenge-r2-codex-adversarial-1', reported_priority: 'P0' }] }
     run.directives = chained(content)
   } })
 seed(lanes.unread, { stages: STAGES.slice(0, 5), head: newer, adjudications: [{ stage: 'challenge', round: 1, adjudications: [] }], status: { state: 'working' } })
@@ -1867,7 +1871,8 @@ isMissing(facts.override.ci, /no integrator pass is receipted/)
 // Findings: carried by an override, deferred and settled, and the P2 fix the stopped stage left behind.
 assert.deepEqual(facts.override.findings.open, { P0: 0, P1: 1, P2: 0, P3: 0 })
 assert.deepEqual(facts.override.findings.unsettled, { P0: 0, P1: 1, P2: 0, P3: 0 })
-assert.deepEqual(facts.override.findings.gating, [{ stage: 'challenge', P0: 0, P1: 1, at_cap: false }])
+assert.deepEqual(facts.override.findings.reported_only, { P0: 1, P1: 0, P2: 0, P3: 0 })
+assert.deepEqual(facts.override.findings.gating, [{ stage: 'challenge', adjudicated: true, P0: 0, P1: 1, at_cap: false }, { stage: 'challenge', adjudicated: false, P0: 1, P1: 0, at_cap: false }])
 assert.deepEqual(facts.parked.findings.open, { P0: 0, P1: 0, P2: 1, P3: 0 })
 // Cycles: the ledger, the receipted counters once it is gone, and the clone the run names.
 assert.deepEqual([facts.moved.codex_cycles.charged, facts.moved.codex_cycles.exempt, facts.moved.codex_cycles.authorized_ceiling, facts.moved.codex_cycles.at_cap], [2, 1, 2, true])
@@ -1923,6 +1928,8 @@ const boundAt = (...bindings) => save(boundFile, { ...bound, pr_bindings: bindin
   return [...chain, { seq: chain.length, ...content, prev_digest: prev, digest: chainDigest(content, prev) }]
 }, []) })
 const reviewOf = item => seen => find(seen, item).facts.review
+const secondName = join(repo, '.git/integrate-codex-cloud/acme/facts/1905.json')
+const branchGone = lanes.parked.branch
 const cases = [
   [ciIs('fail', 'fail'), { set: () => mkdirSync(watcherFile), see: seen => {
     // Not a file at all: only what the watcher states goes missing, and the head says what it did without.
@@ -1943,16 +1950,27 @@ const cases = [
   // Another round's bytes at the tenth round's path.
   [ciIs('skipping', 'skipped'), { set: () => save(tenth, json(join(dir(lanes.parked), 'passes/integration-r9-integrator.json'))),
     see: seen => isMissing(reviewOf(lanes.parked)(seen), /not a completed integration round 10/), undo: () => save(tenth, tenthPass) }],
-  [{ set: () => withChecks(null), see: seen => isMissing(find(seen, lanes.foreign).facts.ci, /lists no required check/) }],
+  [{ set: () => withChecks(null), see: seen => isMissing(find(seen, lanes.foreign).facts.ci, /lists no required check/) },
+    // The checker's state counts under the second of its two directory names as well.
+    { set: () => save(secondName, { version: 2, run_id: lanes.parked.run_id, head: newer, carry: null }),
+      see: seen => assert.ok(find(seen, lanes.parked).facts.newest_known_head.named_by.includes('checker state')), undo: () => rmSync(secondName) }],
   // The pass itself saw the pull request move: nothing else knows the head yet.
   [{ set: () => save(checked, { ...json(join(fixture, 'result.integrator.schema/valid/collection-head-moved.json')), head: checkedPass.head, run: checkedPass.run }), see: seen => {
     const { source, ...result } = find(seen, lanes.foreign).facts.ci
     assert.deepEqual(result, { status: 'stale', head: checkedPass.head, newest_known_head: json(checked).payload.collection.snapshot.head })
-  } }],
+  } },
+  // The lane's branch is gone and others took its name as their folder: they say nothing about this lane.
+  { set: () => { gitIn(repo)('branch', '-D', branchGone); for (const name of ['a', 'b']) gitIn(repo)('branch', `${branchGone}/${name}`, side) }, see: seen => {
+    const { head, named_by } = find(seen, lanes.parked).facts.newest_known_head
+    assert.deepEqual([head, named_by], [newer, ['latest receipted integrator pass']])
+  }, undo: () => { gitIn(repo)('branch', '-D', `${branchGone}/a`, `${branchGone}/b`); gitIn(repo)('branch', branchGone, newer) } }],
   // Bound to another pull request after the pass, in the same second as it, and before it.
   [{ set: () => boundAt([1806, '2026-08-29T09:09:00Z'], [1906, checkedPass.produced_at]), see: seen => {
     isMissing(reviewOf(lanes.foreign)(seen), /made before the run was bound to pull request #1906/)
     isMissing(find(seen, lanes.foreign).facts.ci, /made before the run was bound/)
+    // Its present ledger is intact, but holds only the cycles since: that part is not the run's count.
+    isMissing(find(seen, lanes.foreign).facts.codex_cycles, /bound to another pull request before/)
+    assert.deepEqual(seen.checkpoint.codex_cycles.unread.map(item => item.run_id), [lanes.foreign.run_id])
   } }],
   [{ set: () => boundAt([1806, '2026-08-29T09:08:00Z'], [1906, '2026-08-29T09:09:00Z']), see: seen => assert.equal(reviewOf(lanes.foreign)(seen).verdict, 'clean') }],
   // A single binding later than the pass is how two stored runs look; it takes nothing away.
@@ -1983,32 +2001,43 @@ assert.equal(cases.length, 0, 'a case never ran')
 save(runFile, asking)
 save(statusFile, request)
 
-// A run another slate owns shows no fact and is counted there; one whose branch cannot be proved is unread.
-// A fix request outranks how the lane's last run stood. A grafts file proves no order.
-const lentFiles = [lanes.moved, lanes.done].map(item => join(dir(item), 'owner-slate'))
+// A run another slate owns shows no fact and is counted there; one whose branch cannot be proved, or whose
+// owner file is empty, is unread. A fix request outranks how the lane's last run stood, but not a cancelled
+// workflow. A grafts file proves no order.
+const lentFiles = [lanes.moved, lanes.done, lanes.override].map(item => join(dir(item), 'owner-slate'))
 for (const file of lentFiles) save(file, 'successor')
+save(lentFiles[2], '\n')
 const strayFile = join(dir(lanes.unread), 'branch.json')
 const stray = json(strayFile)
 save(strayFile, { ...stray, branch: 'b-somebody-else' })
 for (const item of plan.retained_lanes) item.state = 'pending'
 publish()
 save(join(repo, '.git/info/grafts'), `${side} ${newer}\n`)
-// An action nobody reconciled yet still comes before the fix.
+// An action nobody reconciled yet still comes before the fix, also once the run has ended.
+save(boundFile, { ...bound, outcome: 'escalated', stage_transitions: bound.stage_transitions.map(item => ({ exit: 'escalated', ...item })), outcome_transitions: chained({ outcome: 'escalated', at: '2026-08-29T09:30:00Z' }) })
+const parkedFile = join(dir(lanes.parked), 'run.json')
+const parkedRun = json(parkedFile)
+const { seq: stopSeq, digest: stopDigest, prev_digest: stopPrevious, ...stopped } = directed
+save(parkedFile, { ...parkedRun, directives: chained({ ...stopped, kind: 'cancel-workflow', at: '2026-08-29T09:40:00Z', head: newer, transition_index: parkedRun.stage_transitions.length - 1,
+  from_stage: 'integration', to_stage: null, ended_stages: [], carried_findings: [] }) })
 save(join(dir(lanes.foreign), 'monitor.json'), { version: 1, cursor: null, actions: [{ event: 'push-1', action: 'push', state: 'reserved', expected_head: heads[other].newer }] })
 const lent = resume()
 rmSync(join(repo, '.git/info/grafts'))
 rmSync(join(dir(lanes.foreign), 'monitor.json'))
 assert.deepEqual([find(lent, lanes.foreign).facts.slot.state, find(lent, lanes.foreign).checkpoint.next.action], ['pending-fix', 'reconcile-reservation'])
-assert.ok(lent.blockers.some(item => item.lane === 'moved' && item.reason === 'run belongs to another slate'))
-for (const item of [lanes.moved, lanes.unread]) assert.equal(find(lent, item).facts, undefined, `${item.lane} shows facts of a run that is not proved its own`)
-assert.deepEqual(lent.checkpoint.codex_cycles.unread.map(item => item.run_id), [lanes.unread.run_id])
-assert.deepEqual(lent.checkpoint.codex_cycles.known, { charged: 3, exempt: 0, runs: 4 })
+assert.equal(find(lent, lanes.foreign).outcome, 'escalated')
+assert.deepEqual([['moved', 'run belongs to another slate'], ['override', 'the owner file names no slate']].filter(([name, reason]) => !lent.blockers.some(item => item.lane === name && item.reason === reason)), [])
+for (const item of [lanes.moved, lanes.unread, lanes.override]) assert.equal(find(lent, item).facts, undefined, `${item.lane} shows facts of a run that is not proved its own`)
+assert.deepEqual(lent.checkpoint.codex_cycles.unread.map(item => item.run_id), [lanes.override, lanes.unread].map(item => item.run_id))
+assert.deepEqual(lent.checkpoint.codex_cycles.known, { charged: 3, exempt: 0, runs: 3 })
 isMissing(find(lent, lanes.forked).facts.newest_known_head, /disagree/)
-assert.deepEqual([find(lent, lanes.parked).facts.slot.state, find(lent, lanes.parked).checkpoint.next.action], ['pending-fix', 'reactivate-lane'])
+const fixWaits = (seen, item) => find(seen, item).checkpoint.pending_decisions.some(entry => entry.kind === 'retained-lane-pending-fix')
+assert.deepEqual([find(lent, lanes.parked).facts.slot.state, find(lent, lanes.parked).checkpoint.next.action], ['parked', 'close-abandoned'])
+assert.deepEqual([lanes.foreign, lanes.parked].map(item => fixWaits(lent, item)), [true, false])
 for (const file of lentFiles) save(file, slate)
 save(strayFile, stray)
-for (const item of plan.retained_lanes) item.state = 'idle'
-publish()
+save(boundFile, bound)
+save(parkedFile, parkedRun)
 
 // The real watcher, with gh stubbed, observes a pull request closed without a merge.
 const bin = join(temporary, 'facts-bin')
@@ -2037,6 +2066,8 @@ restoreOld()
 // What the watcher saw end is not in flight, and says itself what comes next; the four working lanes stay.
 assert.deepEqual([watched.checkpoint.recorded_counts.working, watched.checkpoint.recorded_counts.in_flight], [4, 4])
 assert.deepEqual([lanes.parked, lanes.foreign].map(item => find(watched, item).checkpoint.next.action), ['maintainer-decision', 'record-merge'])
+// The plan still holds a fix request for both, but nothing asks to reactivate a lane for a pull request that ended.
+assert.deepEqual([lanes.parked, lanes.foreign].map(item => [find(watched, item).facts.slot.state, fixWaits(watched, item)]), [['parked', false], ['parked', false]])
 assert.deepEqual(watched.deliveries_without_lane.map(item => [item.pr_state.state, item.next.action]), [['merged', 'record-merge']])
 assert.equal(view.deliveries_without_lane[0].next.action, 'check-delivery')
 const restore = [cut(join(dir(lanes.unread), 'adjudications/challenge-r1.json')), cut(join(repo, '.git/integrate-codex/acme/facts/1901.spend.json')), cut(join(dir(lanes.parked), 'passes/integration-r10-integrator.json'))]
@@ -2070,7 +2101,13 @@ for (const undo of restore) undo()
 // A handed-off lane with nothing left on disk was dispatched all the same: its cycles are unread, not absent.
 rmSync(dir(lanes.parked), { recursive: true })
 rmSync(pointerFor(lanes.parked))
-const lost = resume().checkpoint.codex_cycles
+// Today's plan allows no cycle at all. That is zero only where nothing was spent, and such a stage is never at its cap.
+plan.policy = { ...policy, caps: { ...policy.caps, integration: 0 } }
+publish()
+const closing = resume()
+const underZero = item => { const { charged, exempt, cap, at_cap } = find(closing, item).facts.codex_cycles; return [charged, exempt, cap, at_cap] }
+assert.deepEqual([lanes.moved, lanes.forked, lanes.unread].map(underZero), [[2, 1, 0, null], [0, 0, 0, null], [0, 0, 0, null]])
+const lost = closing.checkpoint.codex_cycles
 assert.ok(lost.unread.some(item => item.run_id === lanes.parked.run_id), JSON.stringify(lost))
 assert.ok(!lost.unread.some(item => item.run_id === lanes.waiting.run_id), 'a lane never dispatched owes nothing')
 console.log('  PASS: slate facts state CI, review, findings, cycles, round, model, slot, answers and closures with their sources')

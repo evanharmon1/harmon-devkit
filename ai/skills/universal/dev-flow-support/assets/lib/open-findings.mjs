@@ -64,9 +64,12 @@ function completeWithoutFinding({ run, policy, passOf }, stage, passes) {
 // later stage entered after this round. Receipts hold rounds and transitions in one
 // order, so a reopened stage is judged by its own later exit.
 function roundPassed(context, stage, round) {
-  const { run, adjudications } = context
-  if (adjudications.some((doc) => doc.stage === stage && doc.round > round)) return true
+  const { run, adjudications, passOf } = context
   const receipted = receiptedRounds(run).filter((pass) => pass.stage === stage)
+  // An integration round is adjudicated also when nobody looked: after `escalate` or `pending` it reviewed nothing.
+  const looked = (number) => stage !== 'integration' ||
+    receipted.some((pass) => pass.round === number && ['clean', 'findings'].includes(passOf(pass.file).payload?.verdict))
+  if (adjudications.some((doc) => doc.stage === stage && doc.round > round && looked(doc.round))) return true
   const later = new Set(receipted.map((pass) => pass.round).filter((number) => number > round))
   if ([...later].some((number) => completeWithoutFinding(context, stage, receipted.filter((pass) => pass.round === number)))) return true
   if (stage === 'integration') return recordedPromotion(run) !== null

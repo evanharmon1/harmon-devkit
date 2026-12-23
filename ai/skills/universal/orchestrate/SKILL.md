@@ -858,20 +858,28 @@ the reason, and takes no other fact with it:
 - `findings`: open findings by adjudicated severity over every round, as the sum
   of `unsettled` (deferred, or carried by a directive, without a settlement) and
   `awaiting_review` (a fix, restructure or delete that no later round and no end
-  of the stage has passed). `gating` lists open P0 and P1 per stage and whether
-  that stage is `at_cap`.
+  of the stage has passed). An integration round passes earlier fixes only when
+  its pass ended `clean` or with `findings`. `gating` lists open P0 and P1 per
+  stage and whether that stage is `at_cap` (null for a cap of 0, which never
+  opens). `adjudicated: false` marks findings a directive carried out of a round
+  that could not be adjudicated, with their finder's priority.
 - `codex_cycles`: charged and exempt cycles against the authorized ceiling, from
   the checker's spend ledger, or from the last receipted pass once the ledger is
-  gone. The rollup's `codex_cycles` sums every run any plan revision names and no
-  other slate owns, so a delivered lane stays counted; if one run cannot be read,
-  the total is missing and `known` holds the rest.
+  gone. A run that was bound to a second pull request has no count, because its
+  cycles are split over two ledgers. The rollup's `codex_cycles` sums every run
+  any plan revision names and no other slate owns, so a delivered lane stays
+  counted; if one run cannot be read, the total is missing and `known` holds the
+  rest.
 - `round_in_progress` (a received round that is not adjudicated, with its number
   of findings), `model` (the implementer named by the agent-run reservation),
   `pr_state` (open, closed or merged, as the watcher last saw it) and `slot`
   (`working`, `parked`, `promoted`, `pending-fix` or `ended`).
 
 A pull request the watcher saw end is no longer in flight, and it decides `next`:
-`record-merge` after a merge, `maintainer-decision` after a close without one.
+`record-merge` after a merge, `maintainer-decision` after a close without one. A
+fix request the plan still holds is then no `pending-fix` any more, nor is it
+one after the workflow was cancelled. Before a fix, an open reservation is
+reconciled.
 
 A saved decision request stops being pending once the run records a later stage
 transition, or a later `asked` intervention whose note begins `answered
@@ -1188,6 +1196,8 @@ change and that no other live lane touches, recorded once for that file as
 `YYYY-MM-DD fence expansion: path:line[-line] — reason` in its lane report.
 Verify the dated entry and line scope, reject it if another live fence owns the
 file, and record the accepted expansion as a `run.json` intervention with `kind: asked`.
+When it answers a lane's request, its note begins `answered <request-id>:`, or
+the request stays listed.
 The Planning section owns recording the same fact in `plan.json`.
 Every other expansion requires an ownership check and an attributed re-brief
 before the worker edits the file.

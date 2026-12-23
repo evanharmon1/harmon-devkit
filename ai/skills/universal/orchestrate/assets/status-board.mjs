@@ -208,7 +208,7 @@ function formatStageCell({ kind, lane, checkpoint, hasBlocker, unreliable }) {
       return `${stageGlyph(stage)} ${stage} · ${budget.adjudicated_rounds}/${budget.authorized_ceiling} adjudicated${open === null ? '' : ` · round ${open} open`}`
     }
     if (budget?.status === 'disabled' || (stage === 'integration' && budget?.cap === 0)) {
-      return `${stageGlyph(stage)} ${stage} · 0/0 ${stage === 'integration' ? 'cycles' : 'adjudicated'}`
+      return `${stageGlyph(stage)} ${stage} · ${nonNegativeInt(budget.charged) ?? 0}/0 ${stage === 'integration' ? 'cycles' : 'adjudicated'}`
     }
     return `${stageGlyph(stage)} ${stage} unknown`
   }
@@ -547,9 +547,10 @@ export function renderBoardFromProjection(projection) {
       // Invariant: an unreliable lane prints only its live-check line and nothing else.
       addNeedsYou(`live check required (${laneRef}): ${unreliableReasons(checkpoint)} — ${targetUrl}`, '', ctx)
     } else {
-      if (isPromoted(lane)) {
+      if (AFTER_END[checkpoint.next?.action]) { /* Next says the one thing left to do, and a closed one has its line above */ }
+      else if (isPromoted(lane)) {
         const prTag = effectivePr?.number ? `promoted PR ${formatRef(prRepo, effectivePr.number)} (${laneRef})` : `promoted (${laneRef})`
-        if (!AFTER_END[checkpoint.next?.action]) addNeedsYou(`${prTag}: live check required — ${targetUrl}`, '', ctx)
+        addNeedsYou(`${prTag}: live check required — ${targetUrl}`, '', ctx)
       } else if (lane.outcome !== null && lane.outcome !== undefined && lane.facts?.slot?.state !== 'pending-fix') {
         addNeedsYou(`ended (${escapeUntrusted(lane.outcome)}) (${laneRef}): check outcome — ${targetUrl}`, '', ctx)
       }
