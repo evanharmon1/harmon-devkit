@@ -3034,8 +3034,11 @@ reviewer that the run's policy requires (harmon-devkit#2580):
   It reads no check, so when the base of a promoted PR moves again, `carry`
   may run before CI has finished. The handoff check still requires green
   checks on the final head;
-- the checker's live `check --read-only` answers clean. It derives both diff
-  identities afresh and finds an unsettled finding.
+- the checker's live `check --read-only` answers clean. It scans the live
+  findings, and from the first carry on it also derives both diff identities
+  afresh. On the first call for a promoted head without a carry it scans the
+  findings of that head only: a diff that the base alone changed is caught by
+  the `carry` after that catch-up.
 
 The proof guards against stale, incomplete and mixed-up records and against a
 changed PR. It does not detect a checker state that somebody edited by hand,

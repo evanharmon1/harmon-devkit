@@ -1224,6 +1224,40 @@ STUB
     expect "row 7, carry" 0 ""
     catch_up "row 7, after carry" "$feature_tree" 0 ""
 
+    echo "==> review round 1: the base alone changes the diff before the first catch-up"
+    # A stacked branch, whose lower commit another pull request merges with its
+    # SHA kept. Head and findings stay as they were, so the first call accepts:
+    # without a carry the live check derives no diff identity. The carry after
+    # it refuses the new head, and the next call sends the pull request back.
+    single_head="$reviewed_head"
+    plain_base_tree="$base_tree"
+    stack_index="${test_tmp}/stack-index"
+    lower_file="$(printf 'lower commit\n' | git -C "$checker_repo" hash-object -w --stdin)"
+    for stacked in "$base_tree" "$feature_tree"; do
+        GIT_INDEX_FILE="$stack_index" git -C "$checker_repo" read-tree "$stacked"
+        GIT_INDEX_FILE="$stack_index" git -C "$checker_repo" update-index --add --cacheinfo "100644,$lower_file,lower.txt"
+        stacked_tree="$(GIT_INDEX_FILE="$stack_index" git -C "$checker_repo" write-tree)"
+        [ "$stacked" != "$base_tree" ] || lower_tree="$stacked_tree"
+    done
+    lower_commit="$(git -C "$checker_repo" commit-tree "$lower_tree" -p "$checker_base" -m 'lower commit')"
+    reviewed_head="$(git -C "$checker_repo" commit-tree "$stacked_tree" -p "$lower_commit" -m 'upper commit')"
+    reviewed_run 2584 stacked
+    promote_run
+    checker_live_base="$(git -C "$checker_repo" commit-tree "$lower_tree" -p "$checker_base" -p "$lower_commit" -m 'the lower commit is merged')"
+    base_tree="$lower_tree"
+    [ "$(git -C "$checker_repo" diff --name-only "$checker_base...$reviewed_head" | tr '\n' ' ')" = 'feature.txt lower.txt ' ] &&
+        [ "$(git -C "$checker_repo" diff --name-only "$checker_live_base...$reviewed_head")" = feature.txt ] ||
+        fail "the base move did not change the diff, so the case proves nothing"
+    catch_up "a diff changed by the base alone, first catch-up" "$stacked_tree" 0 ""
+    land
+    checker_call carry --head "$checker_live_head" --run-id "$run_id"
+    expect "a diff changed by the base alone, carry" 17 ""
+    [[ "$(jq -r .detail <<<"$out")" == "the change moved"* ]] || fail "carry refused for another reason: $out"
+    catch_up "a diff changed by the base alone, second catch-up" "$stacked_tree" 17 "update-branch: promoted-carry-required:"
+    expect "a diff changed by the base alone, second catch-up" 17 "return the pull request to draft and get a fresh review under a follow-up run"
+    base_tree="$plain_base_tree"
+    reviewed_head="$single_head"
+
     echo "==> rows 5 and 14: an open run keeps its receipt rule, and a promotion on a carried head counts"
     reviewed_run 2583 carried
     draft=true
@@ -1858,6 +1892,7 @@ for needle in \
     'So `merge-ready` comes off before the call, or at once after a refusal' \
     'that spent its budget on an earlier head owes nothing' \
     'and once more directly before the first write' \
+    'a diff that the base alone changed is caught by the `carry` after that catch-up' \
     'A draft status that changes in between ends with 12 (`draft-changed`)' \
     'Only where the answer says that no GitHub write was made can the call be repeated.' \
     'the record, the checker state and the call name the same PR' \

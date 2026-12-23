@@ -550,9 +550,11 @@ valid_sha "$base_oid" ||
     finish indeterminate 13 "the tip of ${base} is not a commit SHA"
 
 # A promoted run's review is proved again on every call, before the first write:
-# the record's half, then the checker's own `check --read-only`, which derives
-# both diff identities afresh and scans the live findings, as readiness-gate.sh
-# has it do. Both halves read one private copy of each state and write nothing.
+# the record's half, then the checker's own `check --read-only`, as in
+# readiness-gate.sh. It scans the live findings and, from the first carry on,
+# derives both diff identities afresh. Before that, a diff that the base alone
+# changed is caught by the carry after the catch-up. Both halves read one
+# private copy of each state and write nothing.
 if [ "$promoted_run" -eq 1 ]; then
     proof_dir="$(mktemp -d -t update-branch-proof-XXXXXX)"
     trap 'rm -rf "$proof_dir"' EXIT
