@@ -281,6 +281,14 @@ in the claim record, never in the label.
   forging one to fail someone else's ordinary close). v1 assumption:
   single-writer repos — App-authored claims would need this gate widened, and
   until then such claims strand as before.
+- **One mode reads releases differently**: `release-claim.sh
+  --reconcile-merged`, which only `lifecycle-labels.sh close` passes, finishes a
+  delivery whose claim was released before the close ran, and it applies only to
+  a merged PR that GitHub lists as closing an issue closed as completed. There a
+  release by the claim's own author that carries the delivery's whole key counts
+  also after they were unassigned, and every earlier release by the author of
+  the claim right before it ends the chain of ownership, whatever key it
+  carries. Every other reader and every other close keeps the rule above.
 - **The claim's first line is parsed too**: `Claiming — starting
   implementation on branch <branch> (session <name>).` On the unmerged-PR
   path the workflow passes the PR's head branch as `--branch`, and a claim

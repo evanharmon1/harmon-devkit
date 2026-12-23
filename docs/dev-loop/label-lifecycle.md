@@ -110,6 +110,16 @@ unless its count is stated.
 
 `track-work/assets/clear-stage-integration.sh --repo OWNER/NAME --issue N [--pr N] [--branch BRANCH]` clears selected terminal deliveries and retains the issue marker while a discoverable open same-repository sibling delivery carries it. Discovery uses closing links and the recorded branch. A Refs delivery on another branch is not discoverable. The helper verifies each removal; `STAGE-INTEGRATION-RETAINED` reports issue retention.
 
+`lifecycle-labels.sh close` with `--pr` and `--branch` also finishes a merged delivery whose claim was already released: where the older handoff proof holds, it goes on as before; otherwise it proves the claim, the release and the merge belong together, or refuses without a write (`release-claim.sh --reconcile-merged`).
+
+**The `queue` label belongs to Queuekeeper, not to this table.** Where a
+repository merges through Queuekeeper, a maintainer adds `queue` to a ready pull
+request as their approval, and removes it to stop the merge; Queuekeeper reads
+it, then tests and merges the pull request. It leaves the label in place after
+the merge. No asset here adds, removes or checks `queue`, and `close` keeps it.
+On an open pull request it means approved and waiting. On a merged one it only
+records that past approval: it is neither pending work nor a failed cleanup.
+
 ### Lifecycle label audit
 
 `track-work/assets/label-lifecycle-audit.mjs --repo OWNER/NAME [--slate SLATE]`
