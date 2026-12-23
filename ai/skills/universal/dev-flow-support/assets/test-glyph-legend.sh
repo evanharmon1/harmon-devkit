@@ -22,9 +22,11 @@ let failed = 0
 function check(name, body) {
   try { body(); console.log(`PASS: ${name}`) } catch (error) { failed += 1; console.log(`FAIL: ${name}: ${error.message}`) }
 }
-// Files under ai/ that hold the text, new files included.
+// Files under ai/ that hold the text, new files included. The setting stands for
+// a user who always wants colour: the file names have to come out plain anyway.
+const COLOUR = { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'color.grep', GIT_CONFIG_VALUE_0: 'always' }
 function filesWith(text) {
-  const found = spawnSync('git', ['-C', root, 'grep', '-lF', '--untracked', '-e', text, '--', 'ai'], { encoding: 'utf8' })
+  const found = spawnSync('git', ['-C', root, 'grep', '--no-color', '-lF', '--untracked', '-e', text, '--', 'ai'], { encoding: 'utf8', env: { ...process.env, ...COLOUR } })
   assert.ok(found.status === 0 || found.status === 1, `git grep failed: ${found.stderr}`)
   return found.stdout.split('\n').filter(Boolean)
 }

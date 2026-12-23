@@ -46,14 +46,18 @@ export const EVENTS = Object.freeze(Object.keys(BANNERS))
 
 const DETAIL_MAX = 200
 // The characters that the URL of an issue, a pull request, a milestone or a run needs.
-const PLAIN_URL = /^https:\/\/[A-Za-z0-9.-]+(:\d+)?\/[A-Za-z0-9._/?#=-]+$/
+const PLAIN_URL = /^https:\/\/[A-Za-z0-9.-]+(:\d+)?\/[A-Za-z0-9._/?#=:-]+$/
+// A character reference (&#27; or &copy;) counts too: some terminal viewers
+// decode one even inside a code span.
+const UNPRINTABLE = /[\p{Cc}\p{Zl}\p{Zp}\p{Bidi_Control}]|&#?\w+;/u
 
 // The detail is often an issue title, so untrusted. One code span prints it as
 // literal text; without emoji, no glyph in it can pass for one of the legend.
 function detailLine(detail) {
-  if (/[\p{Cc}\p{Zl}\p{Zp}\p{Bidi_Control}]/u.test(detail)) throw new Error('the detail must be one line without control characters')
-  if ([...detail].length > DETAIL_MAX) throw new Error(`the detail must be at most ${DETAIL_MAX} characters`)
   const text = stripEmoji(detail).replaceAll(TICK, "'")
+  // Both, because stripEmoji folds line breaks and can join the parts of a reference.
+  if ([detail, text].some((value) => UNPRINTABLE.test(value))) throw new Error('the detail must be one line without control characters or character references')
+  if ([...detail].length > DETAIL_MAX) throw new Error(`the detail must be at most ${DETAIL_MAX} characters`)
   if (!text) throw new Error('the detail is empty')
   return TICK + text + TICK
 }
@@ -61,7 +65,7 @@ function detailLine(detail) {
 function fullUrl(url) {
   // Checked before parsing too, because the parser drops line breaks and tabs.
   const href = PLAIN_URL.test(url) && URL.canParse(url) ? new URL(url).href : ''
-  if (!PLAIN_URL.test(href)) throw new Error('--url must be one full https URL with only letters, digits and . _ / ? # = -')
+  if (!PLAIN_URL.test(href)) throw new Error('--url must be one full https URL with only letters, digits and . _ / ? # = : -')
   return href
 }
 
