@@ -409,8 +409,10 @@ where it can be tested:
   joined by verified `repeat-of` links are one defect, whichever of them the
   claim names. Otherwise it is `corrected` to `new` with
   the reason recorded, so it can be published and never counts as a repeat
-  after a fix. A decided origin is no such proof. Without a change ledger the
-  claim stays `unverified`.
+  after a fix. A `repeat-of` a finding that was left open is first tried
+  against a fix of the defect from that finding's round or later, and then as
+  an unresolved repeat of an unchanged line. A decided origin is no such
+  proof. Without a change ledger the claim stays `unverified`.
 - One fix commit per round, so "round N's fix" is one commit.
 - **Required test cases**, carried from these reviews: a finding on a line
   deleted by the fix; a finding on an unchanged helper exposed by a fix; a

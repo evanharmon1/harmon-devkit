@@ -349,6 +349,7 @@ try {
     refused("path-reused", claim("path-reused", [two, freed, { "b.txt": null, "a.txt": otherFixed }], { line: 12 }), elsewhere);
     refused("path-reused-shifted", claim("path-reused-shifted", [two, freed, { "b.txt": null, "a.txt": top.join("") + otherFixed }], { line: 15 }), elsewhere);
 
+    const supersedes = "supersedes:challenge-r1-fixed-1";
     // A deferred finding whose later repeat was fixed is judged by that fix.
     const deferred = { target: { disposition: "defer", adjudicated_priority: "P2" } };
     const repaired = () => [{ id: "challenge-r2-mid-1", round: 2, path: "a.txt", line: 12, provenance: "original", fingerprint: "repeat-of:challenge-r1-fixed-1", disposition: "restructure", adjudicated_priority: "P1" }];
@@ -393,8 +394,8 @@ try {
     proven("two-defects-names-the-other", claim("two-defects-names-the-other", pair, { line: 25, fingerprint: "repeat-of:challenge-r1-other-1" }, apart("challenge-r1-other-1")));
     refused("supersedes-is-no-link", claim("supersedes-is-no-link", twice, { line: 15 }, { middle: [again("challenge-r2-mid-1", 2, 12, "", "fix", { fingerprint: "supersedes:challenge-r1-fixed-1" })] }), /round 1's own fix: line 15 at "a\.txt" was written by round 2's fix/);
 
-    // A finding that was left open: only a later fix counts, and without one the
-    // check for an unresolved repeat decides, whatever was fixed before it.
+    // A finding that was left open: a fix made before it does not count, and
+    // without another one the check for an unresolved repeat decides.
     const open = [at(rows), at(fixed), at([...fixed, "end\n"])];
     const leftOpen = (disposition) => ({ middle: [again("challenge-r2-mid-1", 2, 12, "challenge-r1-fixed-1", disposition)] });
     for (const disposition of ["defer", "decline", "file"]) {
@@ -402,6 +403,11 @@ try {
       assert.deepEqual([got.last.fingerprintStatus, got.last.fingerprintTargetDisposition, got.repeats], ["verified", disposition, false], `left-open-${disposition}: an unresolved repeat`);
       const line13 = claim(`left-open-${disposition}-other-line`, open, { line: 13, fingerprint: "repeat-of:challenge-r2-mid-1" }, leftOpen(disposition));
       refused(`left-open-${disposition}-other-line`, line13, /maps to a\.txt:13 in round 2, not a\.txt:12/);
+      // supersedes has no such check: with no fix of the defect nothing proves it,
+      // also when another fix of that round wrote the line. A fix of the defect does.
+      const noFix = claim(`left-open-${disposition}-supersedes`, [at(rows), at(fixed)], { line: 12, fingerprint: supersedes }, { target: { disposition } });
+      refused(`left-open-${disposition}-supersedes`, noFix, /^cannot prove "supersedes:challenge-r1-fixed-1": the named finding has no fix;/);
+      proven(`left-open-${disposition}-supersedes-fixed`, claim(`left-open-${disposition}-supersedes-fixed`, open, { line: 12, fingerprint: "supersedes:challenge-r2-mid-1" }, leftOpen(disposition)));
       proven(`left-open-${disposition}-names-the-first`, claim(`left-open-${disposition}-names-the-first`, open, { line: 12 }, leftOpen(disposition)));
     }
     proven("chain-deferred-then-fixed-twice", claim("chain-deferred-then-fixed-twice", [at(rows), at([...rows, "end\n"]), at([...fixed, "end\n"]), at([...refixed, "end\n"])], { line: 13 }, { ...deferred, middle: [...repaired(), again("challenge-r3-mid-1", 3, 12, "challenge-r2-mid-1", "fix")] }), "restructure");
@@ -412,7 +418,6 @@ try {
     refused("chain-neither-fix", claim("chain-neither-fix", twice, { line: 1 }, second()), /against round 1's or round 2's own fix: line 1 at "a\.txt" was written by round 3's fix/);
 
     // supersedes gets the same proof, and never counts as a repeat after a fix.
-    const supersedes = "supersedes:challenge-r1-fixed-1";
     proven("supersedes-shifted", claim("supersedes-shifted", moved, { line: 15, fingerprint: supersedes }));
     refused("supersedes-stale-number", claim("supersedes-stale-number", moved, { line: 12, fingerprint: supersedes }), /was written by no round's fix/);
 

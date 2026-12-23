@@ -2257,8 +2257,8 @@ function verifyFingerprint(finding, allByStageId, ledger, gitContext, origin) {
   const isDeferredRepeat = m[1] === "repeat-of" && ["defer", "decline", "file"].includes(target.disposition);
   // Nothing tells a finder which id of a defect to name, so the fix of any of its
   // findings counts. For one that was left open, a fix made before it does not.
-  const fixes = findingsOfOneDefect(target, finding.round, allByStageId).filter((f) =>
-    isDeferredRepeat ? f.round >= target.round && CODE_CHANGING_DISPOSITIONS.includes(f.disposition) : f === target || CODE_CHANGING_DISPOSITIONS.includes(f.disposition),
+  const fixes = findingsOfOneDefect(target, finding.round, allByStageId).filter(
+    (f) => CODE_CHANGING_DISPOSITIONS.includes(f.disposition) && (!isDeferredRepeat || f.round >= target.round),
   );
   // Path (or rename-tracked path) evidence alone connects two DIFFERENT
   // lines in the same file, which two genuinely unrelated findings in that
@@ -2382,7 +2382,7 @@ function verifyFingerprint(finding, allByStageId, ledger, gitContext, origin) {
       reason: `${alsoUnproven} against ${target.path}:${target.line} (round ${target.round}): anchor differs or source changed without trusted Git line proof; corrected to "new"`,
     };
   }
-  return { status: "corrected", value: "new", reason: `${unproven}; corrected to "new"` };
+  return { status: "corrected", value: "new", reason: `${unproven}${fixes.length > 0 ? "" : ": the named finding has no fix"}; corrected to "new"` };
 }
 
 function applyVerification(rounds, ledger, { repoRoot = null } = {}) {
