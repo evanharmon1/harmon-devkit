@@ -1398,7 +1398,7 @@ assert.throws(() => check(carry(later), { record: { ...base, outcome: 'capped' }
 assert.throws(() => check(carry(later), { record: { ...base, promotion: null } }), /^Error: promoted-record-mismatch:/)
 assert.throws(() => check({ ...carry(later), run_id: 'run-other' }), /^Error: promoted-record-mismatch: .*run-other/)
 assert.throws(() => check(carry(later), { carries: 'fresh' }), /^Error: promoted-review-owed:/)
-assert.throws(() => check({ ...carry(later), finder: { slug: 'claude' } }), /^Error: promoted-review-owed: a claude verdict/)
+assert.throws(() => check({ ...carry(later), finder: { slug: 'claude' } }), /^Error: promoted-review-owed: a claude verdict counts only for the exact head it was given on,/)
 // Where no carry can help, the fresh review is named before a missing carry.
 assert.throws(() => check({}, { carries: 'fresh' }), /^Error: promoted-review-owed:/)
 assert.throws(() => check({ finder: { slug: 'claude' } }), /^Error: promoted-review-owed:/)

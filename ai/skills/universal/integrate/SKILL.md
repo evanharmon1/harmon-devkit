@@ -2912,7 +2912,8 @@ run final `check` before retrying, never a local-merge fallback):
   the gate. It is never a reason to fall back to a local merge.
 - **A head still unmoved when the bounded wait ends is indeterminate** (13),
   as is a request whose outcome is unknown. Stop and report; never request
-  again, because the first request may still be pending.
+  again, because the first request may still be pending. Only where the answer
+  says that no GitHub write was made can the call be repeated.
 
 Then, in order:
 
@@ -3017,9 +3018,10 @@ A promoted PR's catch-up passes both `--record` and `--state`. A closed run
 takes no further receipt, so the helper asks for none on a later head.
 Instead it proves the review again on **every** call, the first included. It
 reads the live PR first, and once more directly before the first write, so a
-closed PR, a newer push and a changed base keep their own exits. It sends
-nothing unless all of this holds for each reviewer that the run's policy
-requires (harmon-devkit#2580):
+closed PR, a newer push and a changed base keep their own exits. A draft status
+that changes in between ends with 12 (`draft-changed`): re-read the PR and run
+the gate again. The helper sends nothing unless all of this holds for each
+reviewer that the run's policy requires (harmon-devkit#2580):
 
 - its `--state` is given and readable, and carries the reviewer's trusted
   profile. A gating reviewer other than Codex that spent its budget on an
@@ -3047,9 +3049,11 @@ exit 17 and names its next step:
 | Refusal | Next step |
 | --- | --- |
 | `required-state-missing` | pass the checker state of every required reviewer |
+| `unsettled-cycle` | settle the finding, run a final checker `check`, then call again |
 | `promoted-carry-required` | run `carry` for this head; if it answers that the change moved, return the PR to draft for a fresh review under a follow-up run |
 | `promoted-findings-unsettled` | settle the finding, or return the PR to draft if it needs a change |
-| `promoted-review-owed`, `promoted-review-unproven` | resolve what it reports, or return the PR to draft for a fresh review under a follow-up run |
+| `promoted-review-owed` | return the PR to draft for a fresh review under a follow-up run: the policy asks Codex for one on every head, or another reviewer's verdict counts only for the exact head it was given on |
+| `promoted-review-unproven` | resolve what it reports, or return the PR to draft for a fresh review under a follow-up run |
 | `promoted-policy-unreadable` | return the PR to draft and use a follow-up run |
 | `promoted-commits-missing` | run the `git fetch` it names, in the same checkout |
 | `promoted-checkout-outdated` | update the checkout with the commands it names, then repeat the call |

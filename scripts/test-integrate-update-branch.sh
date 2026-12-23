@@ -939,6 +939,14 @@ STUB
             [ -z "$out" ] && [ "$puts" -eq 0 ] || fail "$label printed '$out' and made $puts writes"
         fi
     }
+    # says_nothing_of LABEL WORD... — the last refusal does not mention WORD.
+    says_nothing_of() {
+        local label="$1" word
+        shift
+        for word in "$@"; do
+            [[ "$err" != *"$word"* ]] || fail "$label: the refusal speaks of '$word': $err"
+        done
+    }
     # land — GitHub made the catch-up; carry_on also carries the verdict to it.
     land() {
         checker_live_head="$new_sha"
@@ -1008,8 +1016,27 @@ STUB
     catch_up "outdated checker files" "$feature_tree" 17 "update-branch: promoted-checkout-outdated:"
     expect "outdated checker files" 17 "(exit 19)"
     expect "outdated checker files" 17 'merge --ff-only <remote>/main'
-    expect "outdated checker files" 17 'complete a shallow clone with `git fetch --unshallow`, remove an info/grafts file'
+    # Finding 10 of challenge round 3: an answer names only the remedy that
+    # fits, and an unfit checkout is no reason to return to draft.
+    says_nothing_of "outdated checker files" unshallow grafts draft
     reported_base=
+    git clone -q --depth 1 "file://$checker_repo" "${test_tmp}/shallow"
+    git -C "${test_tmp}/shallow" fetch -q --depth 1 origin "$reviewed_head" "$checker_live_head" \
+        "$(jq -r .carry.from_head "$cycle_state")" "$(jq -r .last_reviewed_base_sha "$cycle_state")"
+    helper_cwd="${test_tmp}/shallow"
+    catch_up "a shallow checkout" "$feature_tree" 17 "update-branch: promoted-checkout-outdated:"
+    expect "a shallow checkout" 17 'complete it with `git fetch --unshallow`'
+    says_nothing_of "a shallow checkout" grafts ff-only draft
+    git clone -q "file://$checker_repo" "${test_tmp}/grafted"
+    printf '%s\n' "$checker_base" >"${test_tmp}/grafted/.git/info/grafts"
+    helper_cwd="${test_tmp}/grafted"
+    catch_up "a checkout with a grafts file" "$feature_tree" 17 "update-branch: promoted-checkout-outdated:"
+    expect "a checkout with a grafts file" 17 "use a clean checkout or remove that info/grafts file"
+    says_nothing_of "a checkout with a grafts file" unshallow ff-only draft
+    helper_cwd=
+    printf '%s\n' "$checker_base" >"$checker_repo/.git/info/grafts"
+    catch_up "a grafts file beside the helper" "$feature_tree" 17 "use a clean checkout or remove that info/grafts file"
+    rm "$checker_repo/.git/info/grafts"
     mkdir "$cycle_state.lock"
     catch_up "a held state lock" "$feature_tree" 17 "update-branch: promoted-check-unread:"
     expect "a held state lock" 17 "repeat the call when it has finished, or, if no checker runs any more, run a checker check"
@@ -1033,7 +1060,7 @@ STUB
     cp "${test_tmp}/proven.json" "$cycle_state"
 
     jq '(.stages.integration.finder[] | select(.id == "codex-cloud")).carry = "fresh"' "${test_tmp}/policy.keep" >"$record_dir/policy.json"
-    catch_up "row 11, Codex must review afresh" "$feature_tree" 17 "update-branch: promoted-review-owed:"
+    catch_up "row 11, Codex must review afresh" "$feature_tree" 17 "update-branch: promoted-review-owed: the run's policy asks for"
     cp "${test_tmp}/policy.keep" "$record_dir/policy.json"
 
     jq '.finder = {slug:"claude"} | del(.carry) | .last_reviewed_verdict = null | .quota_exhausted_at = "2026-10-01T00:04:00Z"' \
@@ -1098,8 +1125,19 @@ STUB
     catch_up "a push during the proof" "$feature_tree" 12 "update-branch: stale-head:"
     pr_then='.state = "MERGED"'
     catch_up "merged during the proof" "$feature_tree" 16 "update-branch: refused:"
-    pr_then='del(.baseRefName)'
-    catch_up "an incomplete last read" "$feature_tree" 13 "update-branch: indeterminate:"
+    # Finding 6 of challenge round 3: a draft status that changes may mean that
+    # another run owns the pull request now.
+    pr_then='.isDraft = true'
+    catch_up "returned to draft during the proof" "$feature_tree" 12 "update-branch: draft-changed:"
+    draft=true
+    pr_then='.isDraft = false'
+    catch_up "promoted during the proof" "$feature_tree" 12 "update-branch: draft-changed:"
+    draft=false
+    for gap in .baseRefName .isDraft; do
+        pr_then="del($gap)"
+        catch_up "a last read without $gap" "$feature_tree" 13 "update-branch: indeterminate:"
+        expect "a last read without $gap" 13 "no GitHub write was made; repeat the call"
+    done
     pr_then=.
 
     echo "==> row 8: a finding that arrives after the carry refuses until it is settled"
@@ -1801,6 +1839,8 @@ for needle in \
     'So `merge-ready` comes off before the call, or at once after a refusal' \
     'that spent its budget on an earlier head owes nothing' \
     'and once more directly before the first write' \
+    'A draft status that changes in between ends with 12 (`draft-changed`)' \
+    'Only where the answer says that no GitHub write was made can the call be repeated.' \
     'the record, the checker state and the call name the same PR' \
     'It does not detect a checker state that somebody edited by hand, and neither does the readiness gate.' \
     'A given `--record` that holds no readable `run.json` refuses every call' \
@@ -1815,7 +1855,7 @@ done
 refusals="$(grep -Eoh '(finish |`)promoted-[a-z-]+' "$helper" \
     "${repo_root}/ai/skills/universal/dev-flow-support/assets/lib/integrator-review-authority.mjs" | grep -Eo 'promoted-[a-z-]+' | sort -u)"
 [ "$(wc -l <<<"$refusals")" -ge 10 ] || fail "the promoted refusals were not found: $refusals"
-for refusal in $refusals; do
+for refusal in required-state-missing unsettled-cycle $refusals; do
     grep -Eq "^\| .*\`$refusal\`.* \| .+ \|$" "$skill_md" || fail "SKILL.md names no next step for $refusal"
 done
 

@@ -871,7 +871,8 @@ export function assertPromotedCatchUp(record, state, { recordDir, catchUpHead, p
   if (record.outcome !== 'ready-for-review' || !SHA40.test(promoted ?? '')) throw new Error(`promoted-record-mismatch: run ${record.run_id} did not end by its own promotion`)
   if (state.run_id !== record.run_id) throw new Error(`promoted-record-mismatch: the ${finder} state belongs to run ${state.run_id ?? 'none'}, not to the promoted run ${record.run_id}; pass the record and the state of the same run`)
   if (catchUpHead !== promoted && (finder !== 'codex-cloud' || policy?.stages?.integration?.finder?.find((entry) => entry.id === finder)?.carry === 'fresh')) {
-    throw new Error(`promoted-review-owed: a ${finder} verdict does not carry to ${catchUpHead} under the run's policy; return the pull request to draft and get a fresh review under a follow-up run`)
+    const reason = finder === 'codex-cloud' ? "the run's policy asks for a fresh codex-cloud review of every head" : `a ${finder} verdict counts only for the exact head it was given on`
+    throw new Error(`promoted-review-owed: ${reason}, so none carries to ${catchUpHead}; return the pull request to draft and get a fresh review under a follow-up run`)
   }
   if (attested !== catchUpHead) throw new Error(`promoted-carry-required: no carry attests ${catchUpHead}, only ${attested}; run the checker's carry for this head, which need not wait for CI. If it answers that the change moved, the diff is no longer the reviewed one: return the pull request to draft and get a fresh review under a follow-up run`)
   if (state.phase !== 'attached' || state.last_reviewed_verdict !== 'clean' || state.last_reviewed_head !== state.head) {
