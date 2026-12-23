@@ -14,9 +14,10 @@
 # turn through the runner its registry invocation names: `<stage>:codex` is
 # scripts/codex-review.sh, any other `<stage>:<tool>` is
 # scripts/finder-review.sh <stage> <tool>, which refuses a tool it has no
-# runner for. An `agent` finder has no local runner yet (the /review stage
-# skill dispatches it as the challenger/reviewer role agent), and a `pr`
-# finder runs on the PR; both are refused before anything runs.
+# runner for. An `agent` finder runs through scripts/finder-review.sh <stage>
+# agent, on the harness and with the prompt file its registry entry declares;
+# that runner reads both at the merge base. A `pr` finder runs on the PR and is
+# refused before anything runs.
 #
 # Which model and effort: each runner gets the policy projection with
 # --policy, and takes its finder's model and effort from it (resolution order
@@ -358,9 +359,8 @@ else
         kind="$(jq -r '.kind // "cli"' <<<"$entry")"
         case "$kind" in
         agent)
-            role=reviewer
-            [ "$MODE" = review ] || role=challenger
-            die "'$slug' is an agent finder, which has no local runner yet: the /review stage skill dispatches it as the $role role agent"
+            runners+=("$slug|agent|agent")
+            continue
             ;;
         pr) die "'$slug' is a PR-side finder: it reviews the pull request, never a local stage" ;;
         esac
@@ -420,7 +420,9 @@ for runner in "${runners[@]}"; do
     bind="${rest#*|}"
     argv=()
     [ -z "$policy_file" ] || argv+=(--policy "$policy_file")
-    [ "$bind" = no ] || argv+=(--finder "$slug" --finder-registry "$registry_file")
+    [ "$bind" = no ] || argv+=(--finder "$slug")
+    # The agent runner takes no registry: it reads the governing one itself.
+    [ "$bind" != yes ] || argv+=(--finder-registry "$registry_file")
     argv+=(${pass[@]+"${pass[@]}"} ${focus_texts[@]+"${focus_texts[@]}"})
     echo "==> stage-review [$index/${#runners[@]}] $MODE finder $slug" >&2
     status=0

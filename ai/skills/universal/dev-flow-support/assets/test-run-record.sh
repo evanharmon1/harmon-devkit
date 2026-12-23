@@ -6197,3 +6197,113 @@ JS
     (cd "$repo" && node "$writer" lock release --slate "$ab_slate" --session alice --owner-token "$(token_for "$ab_slate")") >/dev/null
     pass "abandoned close retry succeeds for an archived orchestrator ruling while refusing differing bytes and missing external paths"
 )
+
+# An agent finder may name a tier below the role's (harmon-devkit#2298). Only
+# the producer this run's own policy.json resolved for it passes the role's
+# tier floor; its runner leaves a candidate file, so a refused envelope holds
+# neither passes/ nor the slot. Real dispatcher, runner, validator and writer.
+(
+    af=run-agent-finder
+    repo="$tmp/agent-finder-repo"
+    git init -q -b main "$repo"
+    state="$repo/.git/dev-flow-v2"
+    # Only what the runner loads: the sandbox hashes the whole reviewed tree.
+    mkdir -p "$repo/scripts/lib" "$repo/prompts" "$repo/ai/skills/universal/dev-flow-support/assets"
+    cp -R "$asset_dir"/{lib,schemas,*.mjs} "$repo/ai/skills/universal/dev-flow-support/assets/"
+    cp "$source_root/.devflow.toml" "$repo/"
+    cp "$source_root/scripts/stage-review.sh" "$source_root/scripts/finder-review.sh" "$repo/scripts/"
+    cp "$source_root/scripts/lib/"{review-scope,finder-policy,readonly-sandbox}.sh "$repo/scripts/lib/"
+    cp -R "$source_root/scripts/lib/review-instructions" "$repo/scripts/lib/"
+    printf 'Attack the change.\n' >"$repo/prompts/challenger.md"
+    jq '(.families[] | select(.slug == "gemini") | .models[]) |= (.cli_ids = {antigravity: ("fixture-gemini-" + .slug)}) |
+        .finders += [{slug: "gemini-low", kind: "agent", display_name: "Gemini", stages: ["challenge"], role: "challenger",
+            trusted_actor_id: null, trusted_actor_login: null, result_schema: "ai/schemas/result.challenger.schema.json",
+            harness: "antigravity", family: "gemini", prompt_file: "prompts/challenger.md", tier: "standard"}]' \
+        "$source_root/agent-registry.json" >"$repo/agent-registry.json"
+    # The CLI finder of the round is lowered too, by a policy override.
+    printf '\n[finder.codex-adversarial]\nmodel = "terra"\n' >>"$repo/.devflow.toml"
+    git -C "$repo" add -A
+    git -C "$repo" -c user.name=t -c user.email=t@t commit -qm 'test: an agent finder below the role tier'
+    git -C "$repo" update-ref refs/remotes/origin/main HEAD
+    git -C "$repo" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
+    git -C "$repo" switch -q -c "fixture-$af"
+    printf 'the change\n' >"$repo/change.txt"
+    git -C "$repo" add change.txt
+    git -C "$repo" -c user.name=t -c user.email=t@t commit -qm 'test: the change'
+    head="$(git -C "$repo" rev-parse HEAD)"
+
+    new_run "$af"
+    write_plan s-agent 902298:run-agent-finder
+    acquire s-agent alice
+    af_dir="$state/runs/$af"
+    printf '{"branch":"fixture-%s"}\n' "$af" >"$af_dir/branch.json"
+    node "$asset_dir/devflow-policy.mjs" resolve --policy "$repo/.devflow.toml" --registry "$repo/agent-registry.json" \
+        --taskfile-dir "$source_root" --rigor deep --add-finder challenge:gemini-low --json >"$af_dir/policy.json"
+    aw() { (cd "$repo" && RUN_RECORD_OWNER_TOKEN="$(token_for s-agent)" node "$writer" "$@" --slate s-agent --session alice --run-id "$af") </dev/null; }
+    minute=1
+    for stage in claim implement verify challenge; do
+        aw transition --stage "$stage" --exit fixture --at "2026-01-01T00:0${minute}:00Z" >/dev/null
+        minute=$((minute + 1))
+    done
+
+    # dispatch COUNTS — one pass through task challenge's own script; the stub
+    # answers with a payload whose P1 count is COUNTS.
+    dispatch() {
+        {
+            printf '#!/usr/bin/env bash\ncat <<'"'"'ANSWER'"'"'\n'
+            jq -n --arg head "$head" --argjson p1 "$1" '{stage: "challenge", round: 1, reviewed_head: $head, finder: "gemini-low",
+                slot: "gemini-low", findings: [], counts: {P0: 0, P1: $p1, P2: 0, P3: 0},
+                attack_scenarios: [{id: "as-1", description: "stub attack", outcome: "held", finding_id: null}]} |
+                {status: "SUCCESS", response: tojson}'
+            printf 'ANSWER\n'
+        } >"$tmp/bin/agy"
+        chmod +x "$tmp/bin/agy"
+        (cd "$repo" && ./scripts/stage-review.sh challenge --policy "$af_dir/policy.json" --finder gemini-low --envelope \
+            --run-id "$af" --head "$head" --stage challenge --round 1 --slot gemini-low --tier standard \
+            --record-dir "$af_dir" --base main 2>"$tmp/agent-dispatch.err")
+    }
+    candidate="$(dispatch 0)" || fail "the agent finder's dispatch failed: $(cat "$tmp/agent-dispatch.err")"
+    [ -f "$candidate" ] && [ "$(dirname "$candidate")" = "$af_dir/candidates" ] || fail "the dispatch left no candidate: $candidate"
+    if dispatch 3 >"$tmp/agent-dispatch.out"; then fail "an invalid result was handed over: $(cat "$tmp/agent-dispatch.out")"; fi
+    [ "$(find "$af_dir/candidates" -type f)" = "$candidate" ] || fail 'an invalid result left a candidate behind'
+
+    while IFS='|' read -r label mutate; do
+        jq "$mutate" "$candidate" >"$tmp/agent-mutated.json"
+        expect_refused "$label" "below the run's resolved challenger tier apex" aw receipt --pass "$tmp/agent-mutated.json"
+        [ -z "$(find "$af_dir/passes" -type f 2>/dev/null)" ] || fail "$label: a refused envelope reached passes/"
+    done <<'ROWS'
+an agent finder on another model|.producer.model = "fixture-gemini-neon"
+an agent finder on another harness|.producer.harness = "claude-code"
+an agent finder at another tier|.producer.tier = "frontier"
+a primary cli finder below the role tier, exactly as an override resolved it|.producer = {harness: "codex-cli", model: "gpt-5.6-terra", tier: "standard"} | .payload.finder = "codex-adversarial" | .payload.slot = "codex-adversarial"
+ROWS
+    jq -e '.finder_models.challenge[] | select(.finder == "codex-adversarial") | .cli_model == "gpt-5.6-terra" and .tier == "standard"' \
+        "$af_dir/policy.json" >/dev/null || fail 'fixture: the cli finder is not lowered by its override'
+    # The producer matches, but the envelope itself does not validate.
+    jq '.payload.counts.P1 = 2' "$candidate" >"$tmp/agent-mutated.json"
+    expect_refused 'an invalid envelope from the right producer' 'failed receipt validation' aw receipt --pass "$tmp/agent-mutated.json"
+    [ -z "$(find "$af_dir/passes" -type f 2>/dev/null)" ] || fail 'an invalid envelope reached passes/'
+    # A run recorded before finder kinds were resolved keeps the role's floor.
+    cp "$af_dir/policy.json" "$tmp/agent-policy.json"
+    jq 'del(.finder_models[][].kind)' "$tmp/agent-policy.json" >"$af_dir/policy.json"
+    expect_refused 'an older policy record' "below the run's resolved challenger tier apex" aw receipt --pass "$candidate"
+    cp "$tmp/agent-policy.json" "$af_dir/policy.json"
+
+    aw receipt --pass "$candidate" >/dev/null || fail 'the agent finder was refused as its own policy resolved it'
+    cmp -s "$candidate" "$af_dir/passes/challenge-r1-gemini-low.json" || fail 'the receipt did not publish the candidate unchanged'
+    if dispatch 0 >/dev/null; then fail 'a receipted slot was dispatched again'; fi
+    # The other readers of a run directory pass over candidates/.
+    jq '.producer = {harness: "codex-cli", model: "gpt-6-astra", tier: "apex"} | .payload.finder = "codex-adversarial" | .payload.slot = "codex-adversarial"' \
+        "$candidate" >"$tmp/agent-mutated.json"
+    aw receipt --pass "$tmp/agent-mutated.json" >/dev/null
+    aw ledger --stage challenge >/dev/null
+    node "$asset_dir/validate-result-schemas.mjs" run "$af_dir/run.json" --receipts "$af_dir/run.json" --no-adjudications >/dev/null ||
+        fail 'the run record does not validate beside candidates/'
+    (cd "$repo" && node "$asset_dir/dev-flow-exit.mjs" --run "$af_dir" --stage challenge --policy .devflow.toml --rigor deep \
+        --current-head "$head" --history "$af_dir/history.challenge.json" --heads "$af_dir/heads.json" --repo-root . \
+        --verification-only --add-finder challenge:gemini-low --json) >"$tmp/agent-exit.json" 2>&1 || true
+    jq -e '.action == "adjudicate" and .stage == "challenge"' "$tmp/agent-exit.json" >/dev/null ||
+        fail "the exit engine does not count the agent finder's pass: $(head -c 900 "$tmp/agent-exit.json")"
+    rm "$tmp/bin/agy"
+    pass "an agent finder's candidate is receipted at the tier its run's policy resolved, and nothing else passes the role's floor"
+)

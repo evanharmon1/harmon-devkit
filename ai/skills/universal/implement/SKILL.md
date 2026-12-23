@@ -577,7 +577,15 @@ on with the inline procedure.
    own task target** so — for a `scripts/finder-review.sh` finder, for
    example `task challenge:copilot -- --model <model> --envelope --run-id …
    --head … --stage challenge --round <n> --slot <finder> --tier <challenger
-   tier> --record-dir <record> --base <default branch>`. The bare `task
+   tier> --record-dir <record> --base <default branch>`. For a finder of kind
+   `agent`, run `task challenge -- --finder <finder> --policy
+   <record>/policy.json` with the same envelope flags, and as `--tier` the
+   tier that file's `finder_models` resolves for it. Its harness, prompt file
+   and model come from the registry and the policy at the merge base. It prints
+   a file under `<record>/candidates/`, which the receipt publishes, so a
+   refused one does not occupy the slot; the other runners still write into
+   `passes/` directly. A line that starts with `unavailable:` means that no
+   review ran. The bare `task
    challenge` / `task review` targets run Codex, whose envelope mode fails
    closed today (harmon-devkit#1365), so for every Codex finder run the task
    as usual and have the
@@ -585,12 +593,18 @@ on with the inline procedure.
    or, where the harness has no role agent, assemble it yourself the way the
    role would: decode the finder's badges against its registry `severity_map`,
    and set `producer` to **your own** harness, model and tier — the finder's
-   CLI did not produce the envelope. That last option exists only when your
+   CLI did not produce the envelope. The producer is always whoever made the
+   judgements in the envelope: the CLI, where a runner had it answer with the
+   payload, and the role agent (or you), where it read a CLI's text. Give a
+   role agent the current time with its dispatch; one without a clock copies
+   it into `produced_at`. Assembling it yourself is possible only when your
    own tier is **at least the run's resolved tier for that role**
    (`policy.json` `roles.<challenger|reviewer>.tier`); below it, dispatch the
    role agent. Then `receipt --pass <file>`. It admits only a **completed**
    pass of the stage's own role (`challenger` for challenge, `reviewer` for
-   review), produced at no lower than that resolved tier, for a
+   review), produced at no lower than that resolved tier or, by an agent
+   finder, on exactly the harness, model and tier that `policy.json` resolved
+   for that finder, for a
    **configured** slot of the **active**
    stage's **next unadjudicated** round, reviewing the branch's **current
    head**, produced inside the stage's span; anything else is refused with

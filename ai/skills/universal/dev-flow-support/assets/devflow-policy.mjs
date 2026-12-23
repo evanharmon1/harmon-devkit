@@ -4693,7 +4693,7 @@ export function resolveFinderModels(resolved, registryDoc) {
           reason: harness === null ? "the finder names no harness with an effort axis" : `harness ${harnessSlug} has no ${effort} effort level` });
       }
       finderModels[stage].push({
-        finder: slug, slot, family: familySlug, harness: harnessSlug,
+        finder: slug, kind: finder.kind ?? null, slot, family: familySlug, harness: harnessSlug,
         model: model?.slug ?? null, cli_model: cliModel, tier: model?.tier ?? null, role_tier: roleTier,
         model_source: modelSource,
         effort: effortIgnored ? null : effort, requested_effort: effort, effort_source: effortSource,

@@ -3525,7 +3525,15 @@ function admitPass(record, envelope, runDir) {
   // deprecated alias `local`); rank it in the spelling the run's ladder declares.
   const order = Array.isArray(resolution?.tier_order) ? resolution.tier_order : null
   const resolvedTier = resolution?.roles?.[role]?.tier
-  if (order !== null && typeof resolvedTier === 'string' && order.includes(resolvedTier) &&
+  // An agent finder may name a tier or model of its own (harmon-devkit#2298).
+  // Below the role's tier it is admitted only as exactly the producer this
+  // run's own policy resolved for that finder: harness, model and tier.
+  const producer = envelope.producer ?? {}
+  const ownResolution = [resolution?.finder_models?.[stage]].flat().find((entry) =>
+    entry?.kind === 'agent' && entry.finder === envelope.payload.finder && entry.model !== null)
+  const asResolved = order !== null && ownResolution !== undefined && producer.harness === ownResolution.harness &&
+    producer.model === ownResolution.cli_model && canonicalTier(producer.tier, order) === canonicalTier(ownResolution.tier, order)
+  if (!asResolved && order !== null && typeof resolvedTier === 'string' && order.includes(resolvedTier) &&
       !(order.indexOf(canonicalTier(envelope.producer?.tier, order)) >= order.indexOf(resolvedTier))) {
     refuse(`its producer tier ${JSON.stringify(envelope.producer?.tier)} is below the run's resolved ${role} tier ${resolvedTier}`)
   }

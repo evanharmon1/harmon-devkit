@@ -212,15 +212,23 @@ printf '{"policy_schema_version":3}\n' >"$tmp/v3.json"
 dispatch "$work" challenge --policy "$tmp/v3.json"
 [ "$rc" -eq 2 ] && [ ! -s "$log" ] || fail "a v3 projection was not refused: $out"
 
-echo "==> an agent finder has no local runner, and nothing runs"
-jq '.stages.challenge.finders = ["agent-a"] | .finder_models.challenge = []' "$tmp/caller.json" >"$tmp/agent.json"
+echo "==> an agent finder is handed to its runner, which reads the governing files itself (#2298)"
+jq '.stages.challenge.finders = ["agent-a", "codex-adversarial"]' "$tmp/caller.json" >"$tmp/agent.json"
 jq '.finders += [{slug: "agent-a", kind: "agent", display_name: "Agent A", stages: ["challenge"], role: "challenger",
   trusted_actor_id: null, trusted_actor_login: null, result_schema: "ai/schemas/result.challenger.schema.json",
-  harness: "codex-cli", family: "gpt", prompt_file: "prompts/a.md"}]' "$work/agent-registry.json" >"$tmp/reg.json"
+  harness: "antigravity", family: "gemini", prompt_file: "prompts/a.md"}]' "$work/agent-registry.json" >"$tmp/reg.json"
 cp "$tmp/reg.json" "$work/agent-registry.json"
-dispatch "$work" challenge --policy "$tmp/agent.json"
+dispatch "$work" challenge --policy "$tmp/agent.json" --base main --focus 'the migration path'
+[ "$rc" -eq 0 ] && [ "$(wc -l <"$log")" -eq 2 ] || fail "the agent finder was not dispatched beside the CLI finder (rc $rc): $out"
+[ "$(head -1 "$log")" = "finder-review.sh [challenge] [agent] [--policy] [$tmp/agent.json] [--finder] [agent-a] [--base] [main] [the migration path]" ] ||
+    fail "the agent runner got the wrong arguments, or a registry: $(head -1 "$log")"
+grep -q '^codex-review.sh .*\[--finder\] \[codex-adversarial\]' "$log" || fail "the CLI finder of the same round did not run: $(cat "$log")"
+# Unavailable is a failure of that finder, and the others still run as themselves.
+: >"$log"
+rc=0
+out="$(cd "$work" && STUB_LOG="$log" STUB_POLICY_COPY="$copy" STUB_STATUS=1 ./scripts/stage-review.sh challenge --policy "$tmp/agent.json" 2>&1)" || rc=$?
+[ "$rc" -eq 1 ] && [ "$(grep -c 'agent-a' "$log")" -eq 1 ] && [ "$(wc -l <"$log")" -eq 2 ] || fail "an unavailable agent finder was hidden or replaced (rc $rc): $(cat "$log")"
 git -C "$work" checkout -q -- agent-registry.json
-[ "$rc" -eq 2 ] && [ ! -s "$log" ] && grep -Fq 'challenger role agent' <<<"$out" || fail "an agent finder was not refused: $out"
 
 echo "==> a failing finder fails the task, and every selected finder still runs"
 : >"$log"

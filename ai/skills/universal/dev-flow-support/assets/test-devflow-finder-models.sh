@@ -34,7 +34,7 @@ try {
   assert.deepEqual(r.errors, []);
   assert.deepEqual(r.disclosures, []);
   assert.deepEqual(entry(r, 'challenge', 'codex-adversarial'), {
-    finder: 'codex-adversarial', slot: 'primary', family: 'gpt', harness: 'codex-cli',
+    finder: 'codex-adversarial', kind: 'cli', slot: 'primary', family: 'gpt', harness: 'codex-cli',
     model: 'sol', cli_model: 'gpt-6.1-sol', tier: 'frontier', role_tier: 'frontier',
     model_source: 'role-tier', effort: 'high', requested_effort: 'high', effort_source: 'rigor',
   });
@@ -139,6 +139,10 @@ try {
   r = resolveFinderModels(agentPolicy, agentRegistry);
   const agent = entry(r, 'challenge', 'agent-a');
   assert.deepEqual([agent.cli_model, agent.model_source, agent.effort, agent.effort_source], ['gpt-6-luna', 'registry', 'low', 'registry']);
+  // The kind is projected: only an agent finder's own tier can be the receipt's floor (#2298).
+  assert.equal(agent.kind, 'agent');
+  delete agentRegistry.finders.find((f) => f.slug === 'agent-a').kind;
+  assert.equal(entry(resolveFinderModels(agentPolicy, agentRegistry), 'challenge', 'agent-a').kind, null);
   assert.ok(r.disclosures.some((d) => d.code === 'off-profile-finder-model' && d.finder === 'agent-a' && d.source === 'registry'));
   // The policy's override outranks the registry's pin.
   const overAgent = resolvePolicy(withText('[finder.agent-a]\nmodel = "sol"'));
