@@ -142,8 +142,7 @@ function factCell(fact, render) {
   return fact.status === 'stale' ? 'stale' : render(fact)
 }
 
-const SEVERITIES = ['P0', 'P1', 'P2', 'P3']
-const severityText = (counts, suffix = '') => SEVERITIES.filter(priority => counts?.[priority] > 0).map(priority => `${counts[priority]} ${priority}${suffix}`)
+const severityText = (counts, suffix = '') => ['P0', 'P1', 'P2', 'P3'].filter(priority => counts?.[priority] > 0).map(priority => `${counts[priority]} ${priority}${suffix}`)
 
 function factCells(facts) {
   return {
@@ -155,7 +154,10 @@ function factCells(facts) {
     }),
     findings: factCell(facts?.findings, fact => {
       const parts = [...severityText(fact.open), ...severityText(fact.reported_only, ' reported')]
-      if (parts.length === 0) return 'none'
+      if (parts.length === 0) parts.push('none')
+      // A received round nobody has adjudicated yet is never silent.
+      const waiting = factCell(facts.round_in_progress, round => round.findings ?? 0)
+      if (waiting !== 0) parts.push(`${waiting} undecided`)
       return `${fact.open.P0 + fact.open.P1 > 0 ? `${GLYPHS.status.p0_p1_open} ` : ''}${parts.join(' · ')}`
     }),
   }
@@ -189,10 +191,10 @@ function formatStageCell({ kind, lane, checkpoint, hasBlocker, unreliable }) {
       ? `${GLYPHS.status.blocked} ended (${escapeUntrusted(lane.outcome, 'unknown')})`
       : `${GLYPHS.status.blocked} blocked`
   }
+  if (lane.facts?.slot?.state === 'pending-fix') return `${GLYPHS.lanes.fix_round} fix pending`
   if (isPromoted(lane)) return `${GLYPHS.status.converged} promoted`
   if (lane.outcome !== null && lane.outcome !== undefined) return `${GLYPHS.status.blocked} ended (${escapeUntrusted(lane.outcome, 'unknown')})`
   if (lane.facts?.slot?.state === 'parked') return `${GLYPHS.lanes.parked} parked`
-  if (lane.facts?.slot?.state === 'pending-fix') return `${GLYPHS.lanes.fix_round} fix pending`
   if (unreliable) return 'unknown'
   const stage = sanitizeInline(lane.stage)
   if (!stage) return 'unknown'
@@ -213,15 +215,17 @@ function formatStageCell({ kind, lane, checkpoint, hasBlocker, unreliable }) {
   return `${stageGlyph(stage)} ${stage}`
 }
 
+const AFTER_END = { 'record-merge': 'record the merge in the plan', 'maintainer-decision': 'maintainer decides on the closed PR' }
+
 function formatNextCell({ kind, lane, checkpoint, hasBlocker, unreliable }) {
   if (kind === 'blocker' || hasBlocker) return 'resolve blocker (live check)'
   if (kind === 'undispatched') {
     const [reason] = lane.readiness?.state === 'waiting' ? lane.readiness.reasons : []
     return reason ? `waits: ${escapeUntrusted(truncateText(stripEmoji(reason), TITLE_MAX_LEN))}` : 'check the ready set'
   }
-  if (lane.facts?.pr_state?.state === 'closed') return 'check the closed PR'
-  if (unreliable) return 'verify live state'
   const action = checkpoint?.next?.action
+  if (AFTER_END[action]) return AFTER_END[action]
+  if (unreliable) return 'verify live state'
   const detail = escapeUntrusted(checkpoint?.next?.detail)
   switch (action) {
     case 'observe-pr':
@@ -244,6 +248,8 @@ function formatNextCell({ kind, lane, checkpoint, hasBlocker, unreliable }) {
       return 'resolve blocker (live check)'
     case 'run-integration':
       return 'run integration (live check)'
+    case 'reactivate-lane':
+      return 'reactivate for the fix'
     case 'await-merge-queue':
       return 'wait in the merge queue'
     case 'await-lane':
@@ -266,7 +272,7 @@ function slateCounts(projection) {
 
   const recorded = projection.checkpoint?.recorded_counts
   const cycles = projection.checkpoint?.codex_cycles
-  const spent = cycles?.status === 'missing' ? null : nonNegativeInt(cycles?.charged)
+  const spent = nonNegativeInt(cycles?.charged)
   const known = nonNegativeInt(cycles?.known?.charged)
   return {
     working: nonNegativeInt(recorded?.working) ?? 'unknown',
@@ -481,6 +487,10 @@ export function renderBoardFromProjection(projection) {
     }
   }
 
+  const addClosed = (state, ref, laneRef, url, ctx) => {
+    if (state?.state === 'closed') addNeedsYou(`closed PR ${ref} (${laneRef}): closed without a merge, decide what happens to it — ${url}`, '', ctx)
+  }
+
   const seedIssueLink = issue => {
     if (!issue?.number) return
     const url = typeof issue.url === 'string' && issue.url !== '' ? issue.url : 'unknown'
@@ -523,8 +533,7 @@ export function renderBoardFromProjection(projection) {
     if (typeof issue?.title === 'string' && issue.title !== '') rawFragments.push({ text: issue.title, ...ctx })
 
     const targetUrl = sanitizeInline(effectivePr?.url ?? issue?.url, 'unknown')
-    const closed = lane.facts?.pr_state?.state === 'closed'
-    if (closed) addNeedsYou(`closed PR ${formatRef(prRepo, effectivePr?.number)} (${laneRef}): closed without a merge, decide what happens to it — ${targetUrl}`, '', ctx)
+    addClosed(lane.facts?.pr_state, formatRef(prRepo, effectivePr?.number), laneRef, targetUrl, ctx)
 
     if (hasBlocker) {
       for (const blocker of laneBlockers) {
@@ -540,8 +549,8 @@ export function renderBoardFromProjection(projection) {
     } else {
       if (isPromoted(lane)) {
         const prTag = effectivePr?.number ? `promoted PR ${formatRef(prRepo, effectivePr.number)} (${laneRef})` : `promoted (${laneRef})`
-        if (!closed) addNeedsYou(`${prTag}: live check required — ${targetUrl}`, '', ctx)
-      } else if (lane.outcome !== null && lane.outcome !== undefined) {
+        if (!AFTER_END[checkpoint.next?.action]) addNeedsYou(`${prTag}: live check required — ${targetUrl}`, '', ctx)
+      } else if (lane.outcome !== null && lane.outcome !== undefined && lane.facts?.slot?.state !== 'pending-fix') {
         addNeedsYou(`ended (${escapeUntrusted(lane.outcome)}) (${laneRef}): check outcome — ${targetUrl}`, '', ctx)
       }
       for (const pending of (Array.isArray(checkpoint?.pending_decisions) ? checkpoint.pending_decisions : [])) {
@@ -595,7 +604,8 @@ export function renderBoardFromProjection(projection) {
     const issueRepo = issue?.repo ?? parseRepoFromUrl(issue?.url)?.repo ?? planRepo
     const laneRef = formatRef(issueRepo, issue.number)
     addRow({ label: `${laneRef} ${formatTitle(issue.title, laneRef)}`, facts: factCells(null), stage: 'no lane entry', track: 'unknown',
-      pr: prCellOf(pr, issueRepo, entry.pr_state), next: 'check the delivery (live check)' })
+      pr: prCellOf(pr, issueRepo, entry.pr_state), next: AFTER_END[entry.next?.action] ?? 'check the delivery (live check)' })
+    addClosed(entry.pr_state, prCellOf(pr, issueRepo), laneRef, pr?.url, { repo: issueRepo, url: issue.url ?? null })
     seedIssueLink(issue)
     seedPrLink(pr)
     if (typeof issue.title === 'string' && issue.title !== '') rawFragments.push({ text: issue.title, repo: issueRepo, url: issue.url ?? null })

@@ -1,15 +1,12 @@
 // open-findings.mjs — which adjudicated findings are still open
 // (harmon-devkit#2525). Two named rules, never mixed:
-//
 //   unsettled        a deferred finding, or one a directive carried out of a
-//                    stage, with no settlement in run.json. This is the pull
-//                    request's deferred work: render-dev-flow.mjs renders it.
+//                    stage, with no settlement in run.json: the pull request's
+//                    deferred work, which render-dev-flow.mjs renders.
 //   awaiting review  a fix, restructure or delete that nothing has reviewed
-//                    yet. Only the slate projection reports it: a finding is
-//                    not closed because somebody pushed an answer to it.
-//
-// `decline`, `file` and `split` are final under both rules. Pure functions over
-// parsed records; reading and validating them stays with the caller.
+//                    yet. Only the slate projection reports it.
+// `decline`, `file` and `split` are final under both. Pure functions over parsed
+// records; reading and validating them stays with the caller.
 import { carriedFindings } from './directives.mjs'
 
 const REMEDIES = new Set(['fix', 'restructure', 'delete'])
@@ -23,7 +20,6 @@ export function isDeferredWork(entry, carried) {
   return entry.disposition === 'defer' || carried.has(entry.finding_id)
 }
 
-// `settlements` is anything that answers has(finding_id).
 export function isUnsettled(entry, carried, settlements) {
   return isDeferredWork(entry, carried) && !settlements.has(entry.finding_id)
 }
@@ -38,8 +34,7 @@ export function configuredSlots(policy, run, stage) {
   return [...new Set([...finders, ...selected])]
 }
 
-// The promotion a record holds: the run's own, or the one a takeover recorded
-// after the run had ended another way.
+// The run's own promotion, or the one a takeover recorded after another ending.
 export function recordedPromotion(run) {
   return run?.promotion ?? (run?.takeover_history ?? []).filter((entry) => entry.kind === 'promotion').at(-1) ?? null
 }
@@ -65,10 +60,9 @@ function completeWithoutFinding({ run, policy, passOf }, stage, passes) {
 }
 
 // Has anything reviewed the answers given in this round? A later round of the
-// stage has, and so has the end of the stage: for challenge and review, a later
-// stage entered after this round (the receipts hold rounds and transitions in
-// one order, so a reopened stage is judged by its own later exit); for
-// integration, the promotion. A run that ended any other way passed nothing.
+// stage has, and so has its end: for integration the promotion, for the others a
+// later stage entered after this round. Receipts hold rounds and transitions in one
+// order, so a reopened stage is judged by its own later exit.
 function roundPassed(context, stage, round) {
   const { run, adjudications } = context
   if (adjudications.some((doc) => doc.stage === stage && doc.round > round)) return true
@@ -85,10 +79,9 @@ function roundPassed(context, stage, round) {
   return LATER_STAGES[stage].some((name) => entered.lastIndexOf(name) > entered.lastIndexOf(stage))
 }
 
-// Every open finding of a run, once: { finding_id, stage, round, priority,
-// adjudicated, part }. `adjudicated` is false for a finding a directive carried
-// out of a round that could never be adjudicated; its priority is its finder's.
-// `passOf(file)` returns the envelope of a receipted pass, or throws.
+// Every open finding of a run, once. `adjudicated` is false for one a directive
+// carried out of a round that could never be adjudicated: its priority is its
+// finder's. `passOf(file)` returns the envelope of a receipted pass, or throws.
 export function openFindings({ run, policy, adjudications, passOf }) {
   const context = { run, policy, adjudications, passOf }
   const carried = carriedIndex(run)
@@ -102,10 +95,13 @@ export function openFindings({ run, policy, adjudications, passOf }) {
       if (part) open.push({ finding_id: entry.finding_id, stage: doc.stage, round: doc.round, priority: entry.adjudicated_priority, adjudicated: true, part })
     }
   }
-  for (const entry of carried.values()) {
-    if (entry.reported_priority === undefined || settled.has(entry.finding_id)) continue
-    const [, stage, round] = /^(challenge|review)-r([1-9][0-9]*)-/.exec(entry.finding_id)
-    open.push({ finding_id: entry.finding_id, stage, round: Number(round), priority: entry.reported_priority, adjudicated: false, part: 'unsettled' })
+  const adjudicated = new Set(adjudications.flatMap((doc) => doc.adjudications.map((entry) => entry.finding_id)))
+  for (const { finding_id: id, reported_priority: priority } of carried.values()) {
+    // The renderer refuses such a record too: the finding would drop out unseen.
+    if (priority === undefined && !adjudicated.has(id)) throw new Error(`${id} is carried by a directive, but no adjudication holds it`)
+    if (priority === undefined || settled.has(id)) continue
+    const [, stage, round] = /^(challenge|review)-r([1-9][0-9]*)-/.exec(id)
+    open.push({ finding_id: id, stage, round: Number(round), priority, adjudicated: false, part: 'unsettled' })
   }
   return open
 }

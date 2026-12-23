@@ -840,17 +840,21 @@ carries `authority: "none"` and `requires_live_check`, and the orchestrator
 re-verifies against the linked evidence and live gates before acting.
 
 Each lane also carries `facts`, and so does the blocker of a lane that cannot be
-resumed. Every fact names its one source; a source that is absent or unreadable
-gives `{status: "missing"}` with the reason, and takes no other fact with it:
+resumed, unless its run is not proved to be this slate's own. Every fact names its
+one source; a source that is absent or unreadable gives `{status: "missing"}` with
+the reason, and takes no other fact with it:
 
 - `newest_known_head`: the newest head **the records know**, from the local
   branch, the promotion, the latest receipted integrator pass, the checker state
   and the watcher. `resume` is offline, so this is never a live read of the pull
   request. When none of the known heads is proved to descend from the others, it
-  is missing and the reason names them all.
+  is missing and the reason names them all. `unread` lists a source it had to do
+  without.
 - `ci` (required checks only) and `review` (the verdict): from the latest
   receipted integrator pass, for the head that pass saw. Once a newer head is
-  known they are `{status: "stale"}` with both heads and no value.
+  known, also from the pass's own final read, they are `{status: "stale"}` with
+  both heads and no value. A pass made before the run was bound to another pull
+  request says nothing about the new one.
 - `findings`: open findings by adjudicated severity over every round, as the sum
   of `unsettled` (deferred, or carried by a directive, without a settlement) and
   `awaiting_review` (a fix, restructure or delete that no later round and no end
@@ -858,17 +862,22 @@ gives `{status: "missing"}` with the reason, and takes no other fact with it:
   that stage is `at_cap`.
 - `codex_cycles`: charged and exempt cycles against the authorized ceiling, from
   the checker's spend ledger, or from the last receipted pass once the ledger is
-  gone. The rollup's `codex_cycles` sums every run any plan revision names, so a
-  delivered lane stays counted; if one run cannot be read, the total is missing
-  and `known` holds the rest.
-- `round_in_progress`, `model` (the implementer named by the agent-run
-  reservation), `pr_state` (open, closed or merged, as the watcher last saw it)
-  and `slot` (`working`, `parked`, `promoted`, `pending-fix` or `ended`).
+  gone. The rollup's `codex_cycles` sums every run any plan revision names and no
+  other slate owns, so a delivered lane stays counted; if one run cannot be read,
+  the total is missing and `known` holds the rest.
+- `round_in_progress` (a received round that is not adjudicated, with its number
+  of findings), `model` (the implementer named by the agent-run reservation),
+  `pr_state` (open, closed or merged, as the watcher last saw it) and `slot`
+  (`working`, `parked`, `promoted`, `pending-fix` or `ended`).
+
+A pull request the watcher saw end is no longer in flight, and it decides `next`:
+`record-merge` after a merge, `maintainer-decision` after a close without one.
 
 A saved decision request stops being pending once the run records a later stage
-transition, or a later `asked` intervention whose note names the request id. When
-an answer moves no stage, record it, or the request stays listed:
-`run-record.mjs intervention --kind asked --note "answer to <request-id>: <answer>"`.
+transition, or a later `asked` intervention whose note begins `answered
+<request-id>:`. No other text is read as an answer. When an answer moves no
+stage, record it in that form, or the request stays listed:
+`run-record.mjs intervention --kind asked --note "answered <request-id>: <answer>"`.
 A record in the same second proves no order and leaves it pending. An
 undispatched lane states what the plan holds against it (`readiness`); only
 `plan-revise.mjs ready` can call it ready. `deliveries_without_lane` lists open
@@ -2031,7 +2040,8 @@ node <orchestrate-skill-dir>/assets/status-board.mjs \
   2. Lane table (nine fixed columns: `Lane`, `Model`, `Stage`, `Track`, `PR`,
      `CI`, `Review`, `Findings`, `Next`). `CI` and `Review` hold for the newest
      head the records know, not a live read: `stale` means a newer head is known,
-     `unknown` that the projection reports the fact missing.
+     `unknown` that the projection reports the fact missing. `Findings` counts the
+     open ones and adds `N undecided` for a received round without an adjudication.
      `Stage` carries the round or cycles against the cap where the projection states it;
      `Track` draws stage progress from the lane's actual stage list using `●`,
      `◉`, and `○` (never a percentage); `Next` comes from the projection's next

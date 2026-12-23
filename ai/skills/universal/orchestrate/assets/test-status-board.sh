@@ -342,14 +342,10 @@ const snapFile = join(fixturesDir, 'reduced-board.snap.txt')
 if (process.env.UPDATE_SNAPSHOTS === '1') save(snapFile, `${mainBoard}\n`)
 assert.ok(existsSync(snapFile), `missing golden snapshot ${snapFile}`)
 assert.equal(`${mainBoard}\n`, readFileSync(snapFile, 'utf8'), 'board output drifted from reduced-board.snap.txt')
-// A missing total prints unknown beside what is known, and a closed pull request says so.
+// A missing total prints unknown beside what is known.
 const unread = structuredClone(mainProj)
 unread.checkpoint.codex_cycles = { status: 'missing', source: 'fixture', reason: 'fixture', known: { charged: 3, exempt: 1, runs: 2 } }
-unread.lanes.find(entry => entry.lane === 'lane-106').facts.pr_state = { state: 'closed', head: mainRepo.baseHead, source: 'fixture' }
-const unreadBoard = renderBoardFromProjection(unread)
-assert.match(unreadBoard, / · Codex unknown \(3 known\)/)
-assert.match(unreadBoard, /\| #306 closed \| .* \| check the closed PR \|/)
-assert.match(unreadBoard, /closed PR #306 \(#106\): closed without a merge.* — https:\/\/github\.com\/acme\/demo\/pull\/306/)
+assert.match(renderBoardFromProjection(unread), / · Codex unknown \(3 known\)/)
 pass('main board: 4-part order, 9 columns with facts, recorded counts, adjudicated wording, check-the-ready-set, no-merge, read-only, snapshot')
 
 // ---------------------------------------------------------------------------
@@ -599,6 +595,41 @@ assert.match(statusBoardSection, /dev-flow-monitor\.sh resume/)
 assert.match(statusBoardSection, /status_board_cadence_minutes/)
 assert.doesNotMatch(statusBoardSection, /--style|cards-only|table-only|attention cards/i)
 pass('projection parity and orchestrate SKILL.md contract verified')
+
+// ---------------------------------------------------------------------------
+// 10. After the watcher saw a pull request end, a fix request on a promoted lane,
+//     and a received round nobody adjudicated yet (main fixture, changed in place)
+// ---------------------------------------------------------------------------
+const endedRows = (...rows) => save(join(mainRepo.root, 'slates', mainSlateId, 'lane-watch.state'), rows.map(([number, state]) => `TERMINAL\tacme/demo#${number}\t${state}:${mainRepo.baseHead}\t\n`).join(''))
+const boardNow = () => renderStatusBoard({ slateId: mainSlateId, repoRoot: mainRepo.repo, now: mainNow })
+const undecidedPass = readJson(join(schemaFixtures, 'result.integrator.schema/valid/verdict-findings.json'))
+undecidedPass.run.run_id = 'run-102'
+undecidedPass.head = undecidedPass.payload.codex_cycle.head = undecidedPass.payload.codex_cycle.accepted.reviewed_commit = mainRepo.baseHead
+save(join(mainRepo.root, 'runs/run-102/passes/integration-r1-integrator.json'), undecidedPass)
+endedRows([303, 'MERGED'], [306, 'CLOSED'], [307, 'CLOSED'])
+const endedBoard = boardNow()
+assert.match(endedBoard, /\| #102 .* \| none · 1 undecided \| await lane \(live check\) \|/)
+assert.match(endedBoard, /\| #103 .* \| #303 merged \| .* \| record the merge in the plan \|/)
+assert.doesNotMatch(endedBoard, /promoted PR #303/, 'a merged pull request needs no promotion check')
+assert.match(endedBoard, /\| #106 .* \| #306 closed \| .* \| maintainer decides on the closed PR \|/)
+assert.match(endedBoard, /\| #107 .* \| #307 closed \| .* \| maintainer decides on the closed PR \|/)
+for (const [number, issue] of [[306, 106], [307, 107]]) assert.match(endedBoard, new RegExp(`closed PR #${number} \\(#${issue}\\): closed without a merge.* — https://github\\.com/acme/demo/pull/${number}`))
+assert.match(endedBoard, /in-flight 2\/4 recorded/, 'only the two working lanes are still in flight')
+// The undecided count is itself a fact: when it cannot be read, the cell does not read as none.
+save(join(mainRepo.root, 'runs/run-102/passes/integration-r1-integrator.json'), '{cut')
+// A fix request waits for a promoted lane whose last run is long over.
+const requested = structuredClone(mainPlanDoc)
+requested.revisions[0].plan.retained_lanes[0].state = 'pending'
+const { seq: requestSeq, at: requestAt, reason: requestReason, plan: requestPlan } = requested.revisions[0]
+requested.revisions[0].digest = chainDigest({ seq: requestSeq, at: requestAt, reason: requestReason, plan: requestPlan }, 'genesis')
+save(join(mainRepo.root, 'slates', mainSlateId, 'plan.json'), requested)
+endedRows()
+const fixBoard = boardNow()
+assert.match(fixBoard, /\| #102 .* \| none · unknown undecided \|/)
+assert.match(fixBoard, /\| #103 Ship promoted PR \| unknown \| 🔧 fix pending \| .* \| #303 \| .* \| reactivate for the fix \|/)
+assert.match(fixBoard, /pending fix \(#103\): retained lane awaits reactivation/)
+assert.doesNotMatch(fixBoard, /ended \(ready-for-review\)|promoted PR #303/)
+pass('ended pull requests, a fix request on a promoted lane, and an undecided round say what comes next')
 
 console.log('=== All status-board tests passed ===')
 NODE

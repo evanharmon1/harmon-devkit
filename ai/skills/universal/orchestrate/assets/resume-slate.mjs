@@ -115,16 +115,12 @@ function lanePins(lane, slate) {
   return same ? { count: pins.length, digest, same_as_slate: true } : { count: pins.length, digest, same_as_slate: false, values: pins }
 }
 
-// ---------------------------------------------------------------------------
-// Facts for the status board and its attention rules (harmon-devkit#2525).
-// Every fact has one source and one shape: a value naming its source, or
-// { status: 'missing', source, reason }. A result bound to an older head than
-// the newest known one is { status: 'stale' } with both heads and no value.
-// Nothing is defaulted, and each fact is read on its own, so a source that
-// cannot be read takes no other fact with it. This view is offline: a head
-// here is the newest one the RECORDS know, never a live read of the pull
-// request.
-// ---------------------------------------------------------------------------
+// Facts for the status board and its attention rules (harmon-devkit#2525). A
+// fact is a value naming its one source, or { status: 'missing', source, reason };
+// a result for an older head than the newest known one is { status: 'stale' } with
+// both heads and no value. Nothing is defaulted, and a source that cannot be read
+// takes no other fact with it. This view is offline: a head here is the newest one
+// the RECORDS know, never a live read of the pull request.
 const SEVERITIES = ['P0', 'P1', 'P2', 'P3']
 const SHA = /^[0-9a-f]{40}$/
 const PASS_SOURCE = 'runs/<run>/passes/integration-r<n>-integrator.json (latest receipted)'
@@ -135,18 +131,40 @@ function fact(source, read) {
   try { return { source, ...read() } } catch (error) { return missing(source, error.message) }
 }
 const once = read => { let value; let done = false; return () => { if (!done) { value = read(); done = true } return value } }
+// Writers keep different precisions, so an order is proved by whole seconds only; an unreadable time proves none.
+const isLater = (at, than) => Math.floor(Date.parse(at) / 1000) > Math.floor(Date.parse(than) / 1000)
 const lanePolicy = (plan, lane, retained) =>
   plan.lane_profiles?.find(entry => entry.lane === lane.lane)?.policy ?? retained?.policy ?? plan.policy
 
+// Whether a run directory is this slate's run of this lane. Asked before any fact is built from it; throws when its records cannot say.
+function ownsRun(slate, lane, runDir) {
+  if (readFileSync(join(runDir, 'owner-slate'), 'utf8').trim() !== slate) return false
+  const binding = readJson(join(runDir, 'branch.json'), 'branch binding')
+  if (binding.version !== 1 || binding.run_id !== lane.run_id || binding.branch !== lane.branch) throw new Error('branch binding differs from plan')
+  if (readJson(join(runDir, 'run.json'), 'run record').run_id !== lane.run_id) throw new Error('run id differs from plan')
+  return true
+}
+
 // A run's records as the writers leave them. Passes are named by their receipts, so a file without one is never read.
+const PASS_ROLES = { challenge: 'challenger', review: 'reviewer', integration: 'integrator' }
 function runEvidence(runDir) {
   const run = readJson(join(runDir, 'run.json'), 'run record')
   const receipted = receiptedRounds(run)
   const cache = new Map()
+  const bindings = run.pr_bindings ?? []
+  const replaced = bindings.some(entry => entry.url !== bindings.at(-1).url)
   const passOf = file => {
     if (!cache.has(file)) {
       const envelope = readJson(join(runDir, 'passes', `${file}.json`), `receipted pass ${file}`)
-      if (envelope?.run?.run_id !== run.run_id || envelope.status !== 'completed') throw new Error(`receipted pass ${file} is not a completed pass of this run`)
+      const { stage, round } = receipted.find(entry => entry.file === file)
+      const { stage: named = 'integration', round: number, integration_round: integrationRound = number } = envelope?.payload ?? {}
+      if (envelope?.run?.run_id !== run.run_id || envelope.status !== 'completed' || envelope.role !== PASS_ROLES[stage] || named !== stage || integrationRound !== round) {
+        throw new Error(`receipted pass ${file} is not a completed ${stage} round ${round} of this run`)
+      }
+      // A pass speaks for the pull request it was made for; it does not name one, so its time decides once the run was bound to another.
+      if (stage === 'integration' && replaced && !isLater(envelope.produced_at, bindings.at(-1).bound_at)) {
+        throw new Error(`receipted pass ${file} was made before the run was bound to pull request #${bindings.at(-1).number}`)
+      }
       cache.set(file, envelope)
     }
     return cache.get(file)
@@ -188,45 +206,61 @@ const prKey = pr => {
 function watcherRows(file) {
   if (!existsSync(file)) return null
   return new Map(readFileSync(file, 'utf8').split('\n').map(line => line.split('\t'))
-    .filter(([kind]) => ['WATCHING', 'TERMINAL', 'CI'].includes(kind)).map(([kind, key, value]) => [`${kind} ${key.toLowerCase()}`, value ?? '']))
+    .filter(([kind, key]) => key && ['WATCHING', 'TERMINAL', 'CI'].includes(kind)).map(([kind, key, value]) => [`${kind} ${key.toLowerCase()}`, value ?? '']))
 }
 
 function prState(rows, pr) {
   const { key } = prKey(pr)
-  if (rows === null) throw new Error('this slate has no watcher state')
-  const ended = /^(MERGED|CLOSED):([0-9a-fA-F]+)$/.exec(rows.get(`TERMINAL ${key}`) ?? '')
+  if (rows() === null) throw new Error('this slate has no watcher state')
+  const terminal = rows().get(`TERMINAL ${key}`)
+  const ended = /^(MERGED|CLOSED):([0-9a-f]{40})$/i.exec(terminal ?? '')
   if (ended) return { state: ended[1].toLowerCase(), head: ended[2].toLowerCase() }
-  const open = /^([0-9a-fA-F]+):(true|false)$/.exec(rows.get(`WATCHING ${key}`) ?? '')
+  // An older WATCHING row survives the end of a pull request, so it says nothing beside a terminal row that cannot be read.
+  if (terminal !== undefined) throw new Error(`the watcher's last row for ${key} names no state: ${JSON.stringify(terminal)}`)
+  const open = /^([0-9a-f]{40}):(true|false)$/i.exec(rows().get(`WATCHING ${key}`) ?? '')
   if (open) return { state: 'open', head: open[1].toLowerCase(), draft: open[2] === 'true' }
   throw new Error(`the watcher has not observed ${key}`)
 }
+const afterEnd = state => state.state === 'merged' ? { action: 'record-merge', detail: 'the pull request was seen merged; record it in the plan' }
+  : state.state === 'closed' ? { action: 'maintainer-decision', detail: 'the pull request was seen closed without a merge' } : null
+
+// The head a pass ended on. Its final read can name a newer one than the head its results are for.
+const finalHead = pass => pass.payload?.collection?.snapshot?.head ?? pass.head
 
 function newestKnownHead({ evidence, clone, branch, rows, pr, spendState }) {
   const known = new Map()
-  const add = (head, source) => { if (SHA.test(head ?? '')) known.set(head, [...new Set([...(known.get(head) ?? []), source])]) }
-  const git = (...argv) => execFileSync('git', ['--no-replace-objects', '-C', clone(), ...argv], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
-  clone()
-  try { add(git('rev-parse', '--verify', `refs/heads/${branch}^{commit}`), 'local branch') } catch { /* deleted, or never fetched */ }
-  add(recordedPromotion(evidence().run)?.head, 'promotion')
-  if (evidence().integrations.length > 0) add(latestIntegration(evidence).head, 'latest receipted integrator pass')
-  if (pr) {
-    const { key } = prKey(pr)
-    for (const kind of ['TERMINAL', 'WATCHING', 'CI']) add(/[0-9a-f]{40}/.exec(rows?.get(`${kind} ${key}`)?.slice(0, 48) ?? '')?.[0], 'watcher')
-    const state = spendState()
-    if (state?.run_id === evidence().run.run_id) { add(state.head, 'checker state'); add(state.carry?.attests_head, 'checker state (carried)') }
+  const unread = []
+  // One source that cannot be read leaves the others standing, and the fact says which it was.
+  const add = (source, read) => {
+    try {
+      for (const head of [read()].flat()) if (SHA.test(head ?? '')) known.set(head, [...new Set([...(known.get(head) ?? []), source])])
+    } catch (error) { unread.push(`${source}: ${error.message}`) }
   }
-  if (known.size === 0) throw new Error('no record names a head')
+  const git = (...argv) => execFileSync('git', ['--no-replace-objects', '-C', clone(), ...argv],
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, GIT_GRAFT_FILE: '/dev/null' } }).trim()
+  clone()
+  add('local branch', () => git('for-each-ref', '--format=%(objectname)', `refs/heads/${branch}`))
+  add('promotion', () => recordedPromotion(evidence().run)?.head)
+  add('latest receipted integrator pass', () => evidence().integrations.length > 0 ? finalHead(latestIntegration(evidence)) : null)
+  if (pr) {
+    const bound = prKey(pr)
+    add('watcher', () => ['TERMINAL', 'WATCHING', 'CI'].map(kind => /[0-9a-f]{40}/.exec(rows()?.get(`${kind} ${bound.key}`)?.slice(0, 48) ?? '')?.[0]))
+    add('checker state', () => { const state = spendState(bound); return state?.run_id === evidence().run.run_id ? [state.head, state.carry?.attests_head] : null })
+  }
+  if (known.size === 0) throw new Error(['no record names a head', ...unread].join('; '))
   const heads = [...known.keys()]
   const descends = (head, from) => { try { git('merge-base', '--is-ancestor', from, head); return true } catch { return false } }
   const newest = heads.filter(head => heads.every(other => other === head || descends(head, other)))
   if (newest.length !== 1) throw new Error(`the known heads disagree and none is proved to descend from the rest: ${heads.map(head => `${head} (${known.get(head).join(', ')})`).join('; ')}`)
-  return { head: newest[0], named_by: known.get(newest[0]) }
+  return { head: newest[0], named_by: known.get(newest[0]), ...(unread.length > 0 ? { unread } : {}) }
 }
 
 // A pass result as of the newest known head, or stale with both heads.
 function atNewestHead(heads, pass, value) {
+  const newer = [heads.head, finalHead(pass)].find(head => head !== undefined && head !== pass.head)
+  if (newer) return { status: 'stale', head: pass.head, newest_known_head: newer }
   if (heads.status === 'missing') throw new Error(`the result for ${pass.head} has no newest known head to compare with: ${heads.reason}`)
-  return pass.head === heads.head ? { ...value(), head: pass.head } : { status: 'stale', head: pass.head, newest_known_head: heads.head }
+  return { ...value(), head: pass.head }
 }
 
 function requiredChecks(pass) {
@@ -247,10 +281,9 @@ function reviewVerdict(pass) {
   return { verdict, round, carried: Boolean(cycle?.carried) }
 }
 
-// The checker's cumulative counters for one run. The ledger is deleted with the
-// checker state of a merged or closed pull request (`reap`); the same counters
-// then survive in the last receipted pass. A ledger that exists but cannot be
-// read is missing: it may hold a cycle no pass has reported yet.
+// The checker's cumulative counters for one run. `reap` deletes the ledger of a
+// merged or closed pull request; the last receipted pass then still holds them. A
+// ledger that cannot be read is missing: it may hold a cycle no pass reported yet.
 function codexCycles({ evidence, common, cap }) {
   const { run, integrations, passOf } = evidence()
   const spent = () => {
@@ -307,9 +340,7 @@ function roundInProgress(evidence, policy) {
 function implementingModel(runDir) {
   const monitor = readJson(join(runDir, 'monitor.json'), 'monitor state')
   if (!isValidMonitorBudgetState(monitor)) throw new Error('malformed agent_run_budget')
-  const reservations = monitor.agent_run_budget?.reservations ?? []
-  if (reservations.length === 0) throw new Error('no agent-run reservation recorded')
-  const last = reservations.filter(entry => entry.tuple?.role === 'implementer').sort((a, b) => a.ordinal - b.ordinal).at(-1)
+  const last = (monitor.agent_run_budget?.reservations ?? []).filter(entry => entry.tuple?.role === 'implementer').sort((a, b) => a.ordinal - b.ordinal).at(-1)
   if (!last) throw new Error('no reservation names an implementer')
   return { harness: last.tuple.harness, model: last.tuple.model, effort: last.tuple.effort, ordinal: last.ordinal }
 }
@@ -330,10 +361,7 @@ function laneFacts({ plan, lane, retained, runDir, repoRoot, planPr, rows }) {
   const common = once(() => stateRoot(clone()).common)
   const caps = lanePolicy(plan, lane, retained)?.caps ?? {}
   const boundPr = () => evidence().run.pr ?? planPr
-  const spendState = () => {
-    const { repo, number } = prKey(boundPr())
-    return optionalJson(join(common(), 'integrate-codex', repo, `${number}.json`))
-  }
+  const spendState = ({ repo, number }) => optionalJson(join(common(), 'integrate-codex', repo, `${number}.json`))
   const cycles = fact(CYCLES_SOURCE, () => codexCycles({ evidence, common, cap: caps.integration }))
   const atCap = stage => (stage === 'integration' ? cycles.at_cap : stageBudget(evidence().run, runDir, stage, caps[stage]).exhausted) ?? null
   const heads = fact('local branch, promotion, latest receipted pass, checker state and watcher rows; not a live read',
@@ -356,17 +384,21 @@ function laneFacts({ plan, lane, retained, runDir, repoRoot, planPr, rows }) {
 function slateCycles({ planDoc, root, slate, repoRoot, facts }) {
   const source = `every run named in a plan revision: ${CYCLES_SOURCE}, else its last receipted pass`
   const named = new Map(planDoc.revisions.flatMap(({ plan }) => [...plan.lanes, ...(plan.retained_lanes ?? []).map(entry => entry.lane)].map(lane => [lane.run_id, { plan, lane }])))
+  // Handoff retains a lane, so a retained run was dispatched even when nothing of it is left on disk.
+  const retained = new Set(planDoc.revisions.flatMap(({ plan }) => (plan.retained_lanes ?? []).map(entry => entry.lane.run_id)))
   const known = { charged: 0, exempt: 0, runs: 0 }
   const unread = []
   for (const [runId, { plan, lane }] of named) {
     const runDir = join(root, 'runs', runId)
     const spent = facts.get(runId)?.codex_cycles ?? fact(CYCLES_SOURCE, () => {
-      if (dispatchEvidence(root, slate, runId) === 'undispatched') return { charged: 0, exempt: 0, never_dispatched: true }
+      if (!retained.has(runId) && dispatchEvidence(root, slate, runId) === 'undispatched') return { not_ours: true }
+      // A run from before owner files is no other slate's (run-record.mjs assertRunOwner): the plan's word stands.
+      if (existsSync(join(runDir, 'owner-slate')) && !ownsRun(slate, lane, runDir)) return { not_ours: true }
       return codexCycles({ evidence: once(() => runEvidence(runDir)), cap: optionalJson(join(runDir, 'policy.json'))?.rounds?.integration,
         common: () => stateRoot(laneClone(plan, lane, runDir, repoRoot)).common })
     })
     if (spent.status === 'missing') unread.push({ run_id: runId, reason: spent.reason })
-    else if (!spent.never_dispatched) {
+    else if (!spent.not_ours) { // never dispatched, or counted by the slate that owns it
       known.charged += spent.charged
       known.exempt += spent.exempt
       known.runs += 1
@@ -375,9 +407,8 @@ function slateCycles({ planDoc, root, slate, repoRoot, facts }) {
   return unread.length > 0 ? { ...missing(source, `the cycles of ${unread.length} run(s) could not be read`), known, unread } : { ...known, source }
 }
 
-// What the plan alone holds against an undispatched issue. `readySet` also needs
-// live claims and issue states; with none of them held against the issue here, an
-// empty answer proves nothing and is never "ready".
+// What the plan alone holds against an undispatched issue. `readySet` also needs live
+// claims and issue states; none is known here, so an empty answer is never "ready".
 function planReadiness(plan, lane, provisioned) {
   const key = issueKey(plan, lane.issue, itemRepository(plan, lane))
   const live = Object.fromEntries(plan.issues.map(entry => [itemKey(plan, entry), { state: 'open', labels: [] }]))
@@ -386,16 +417,12 @@ function planReadiness(plan, lane, provisioned) {
   return { state: 'waiting', reasons: waiting.reasons }
 }
 
-// The transition or named answer that settled a saved request, or null. A
-// record in the same second proves no order, so the request stays pending.
+// The transition or answer that settled a saved request, or null. An answer is a
+// note that begins `answered <id>:`; no other text is read as one.
 function recordedAnswer(run, status) {
-  const asked = Date.parse(status.updated_at)
-  const after = at => Date.parse(at) > asked
-  const transition = run.stage_transitions.find(entry => after(entry.entered_at))
+  const transition = run.stage_transitions.find(entry => isLater(entry.entered_at, status.updated_at))
   if (transition) return `the transition to ${transition.stage} at ${transition.entered_at}`
-  const id = status.request_id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  const names = new RegExp(`(?<![A-Za-z0-9_-])${id}(?![A-Za-z0-9_-])`)
-  const note = (run.interventions ?? []).find(entry => entry.kind === 'asked' && after(entry.at) && names.test(entry.note))
+  const note = (run.interventions ?? []).find(entry => entry.kind === 'asked' && isLater(entry.at, status.updated_at) && entry.note.startsWith(`answered ${status.request_id}:`))
   return note ? `the recorded answer at ${note.at}` : null
 }
 
@@ -496,8 +523,10 @@ function buildCheckpoint(ctx, plan, planDoc, planFile, blockers) {
   if (!historicalStageDisagrees && status?.state === 'blocked') pending.push({ kind: 'lane-blocked', stage: status.stage, round: status.round, summary: status.summary, source: 'lane-status' })
   for (const reservation of reservations) pending.push({ kind: 'unreconciled-reservation', event: reservation.event, action: reservation.action, expected_head: reservation.expected_head, source: 'monitor.json' })
   if (retainedState === 'pending') pending.push({ kind: 'retained-lane-pending-fix', source: 'plan.retained_lanes' })
-  let next
-  if (summary.outcome !== null) {
+  let next = afterEnd(summary.facts.pr_state)
+  if (next) { /* an ended pull request outranks whatever the lane last reported */ }
+  else if (slot.state === 'pending-fix' && reservations.length === 0 && (directives.cancelled ?? null) === null) next = { action: 'reactivate-lane', detail: 'a fix request waits for the next Working slot' }
+  else if (summary.outcome !== null) {
     next = summary.pr ? { action: 'observe-pr', detail: `run ended (${summary.outcome}); the bound PR keeps a retained watcher spec` }
       : { action: 'none', detail: `run ended (${summary.outcome})` }
   } else if (directives.status === 'missing') next = { action: 'resolve-blocker', detail: `run.json directives[] cannot be replayed: ${directives.reason}` }
@@ -611,7 +640,7 @@ function main() {
   const planned = [...plan.lanes, ...(plan.retained_lanes ?? []).map(entry => entry.lane)]
   const retainedEntries = new Map((plan.retained_lanes ?? []).map(entry => [entry.lane.run_id, entry]))
   const issuesByKey = new Map(plan.issues.map(entry => [itemKey(plan, entry), entry]))
-  const rows = watcherRows(join(root, 'slates', slate, 'lane-watch.state'))
+  const rows = once(() => watcherRows(join(root, 'slates', slate, 'lane-watch.state')))
   const factsByRun = new Map()
   // The plan binds a draft pull request before the run record can (integration binds it).
   const plannedPr = (issue, repo) => Number.isSafeInteger(issue?.pr) && issue.pr > 0
@@ -648,14 +677,13 @@ function main() {
           readiness: fact('plan.json through plan-revise.mjs readySet, without live state', () => planReadiness(plan, lane, provisioned)) })
         continue
       }
-      // Before anything below can refuse the lane: a blocked lane still states the facts that can be read.
-      factsByRun.set(runId, laneFacts({ plan, lane, retained: retainedEntries.get(runId), runDir, repoRoot, planPr, rows }))
+      // A lane refused below still states the facts that can be read, but only of a run proved to be its own.
+      let ours = false
+      try { ours = ownsRun(slate, lane, runDir) } catch { /* asked again below, once the run record itself is validated */ }
+      if (ours) factsByRun.set(runId, laneFacts({ plan, lane, retained: retainedEntries.get(runId), runDir, repoRoot, planPr, rows }))
       validateFile('run', runFile, runFile)
       const run = readJson(runFile, runFile)
-      if (run.run_id !== runId) throw new Error('run id differs from plan')
-      if (readFileSync(join(runDir, 'owner-slate'), 'utf8').trim() !== slate) throw new Error('run belongs to another slate')
-      const binding = readJson(join(runDir, 'branch.json'), 'branch binding')
-      if (binding.version !== 1 || binding.run_id !== runId || binding.branch !== lane.branch) throw new Error('branch binding differs from plan')
+      if (!ownsRun(slate, lane, runDir)) throw new Error('run belongs to another slate')
       const active = optionalJson(activeFile)
       const generation = active?.run_id === runId ? active.generation : null
       if (run.outcome === null && (!active || active.run_id !== runId || active.branch !== lane.branch ||
@@ -754,21 +782,24 @@ function main() {
     (Number.isSafeInteger(entry.pr) || queued.has(itemKey(plan, entry)))).map(entry => {
     const repo = itemRepository(plan, entry) ?? null
     const pr = plannedPr({ ...entry, pr: entry.pr ?? queued.get(itemKey(plan, entry)).pr }, repo)
+    const state = fact(WATCH_SOURCE, () => prState(rows, pr))
     return { issue: { number: entry.number, repo, title: entry.title, url: entry.url }, verdict: entry.verdict, pr,
-      pr_state: fact(WATCH_SOURCE, () => prState(rows, pr)), source: 'plan.json issues[].pr and merge_queue' }
+      pr_state: state, next: afterEnd(state) ?? { action: 'check-delivery' }, source: 'plan.json issues[].pr and merge_queue' }
   })
   // Recorded, not live: dispatch admission reads claims and pull requests from GitHub.
   const recordedCounts = () => {
     const unread = result.blockers.find(entry => !result.lanes.some(item => item.run_id === entry.run_id))
     if (unread) throw new Error(`lane ${unread.lane} could not be read`)
+    const keyOf = entry => issueKey(plan, entry.issue.number, entry.issue.repo ?? undefined)
     const working = result.lanes.filter(entry => entry.facts.slot.holds_working_slot)
-    const openIssue = entry => entry !== undefined && entry.verdict !== 'done'
-    const inFlight = new Set([...working.map(entry => entry.run_id), ...result.lanes.filter(entry => entry.pr ?? entry.plan_pr).map(entry => entry.run_id)]
-      .map(runId => planned.find(entry => entry.run_id === runId)).map(lane => issueKey(plan, lane.issue, itemRepository(plan, lane)))
-      .filter(key => openIssue(issuesByKey.get(key))))
-    for (const entry of plan.issues) if (entry.verdict === 'handed-off') inFlight.add(itemKey(plan, entry))
-    for (const key of queued.keys()) if (openIssue(issuesByKey.get(key))) inFlight.add(key)
-    for (const entry of result.deliveries_without_lane) inFlight.add(issueKey(plan, entry.issue.number, entry.issue.repo ?? undefined))
+    const deliveries = [...result.lanes.filter(entry => entry.pr ?? entry.plan_pr).map(entry => ({ key: keyOf(entry), state: entry.facts.pr_state })),
+      ...result.deliveries_without_lane.map(entry => ({ key: keyOf(entry), state: entry.pr_state }))]
+    // A delivery the watcher saw end is not in flight, whatever the plan still says of it.
+    const ended = new Set(deliveries.filter(entry => afterEnd(entry.state)).map(entry => entry.key))
+    const handedOff = plan.issues.filter(entry => entry.verdict === 'handed-off').map(entry => itemKey(plan, entry))
+    const inFlight = new Set([...deliveries.map(entry => entry.key), ...handedOff, ...queued.keys()]
+      .filter(key => !ended.has(key) && issuesByKey.has(key) && issuesByKey.get(key).verdict !== 'done'))
+    for (const entry of working) inFlight.add(keyOf(entry))
     return { working: working.length, in_flight: inFlight.size }
   }
   for (const ctx of contexts) {
