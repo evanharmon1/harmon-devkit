@@ -6239,7 +6239,9 @@ JS
     printf '{"branch":"fixture-%s"}\n' "$af" >"$af_dir/branch.json"
     node "$asset_dir/devflow-policy.mjs" resolve --policy "$repo/.devflow.toml" --registry "$repo/agent-registry.json" \
         --taskfile-dir "$source_root" --rigor deep --add-finder challenge:gemini-low --json >"$af_dir/policy.json"
+    # shell-robustness: begin-exempt — a wrapper that must return the writer's own status
     aw() { (cd "$repo" && RUN_RECORD_OWNER_TOKEN="$(token_for s-agent)" node "$writer" "$@" --slate s-agent --session alice --run-id "$af") </dev/null; }
+    # shell-robustness: end-exempt
     minute=1
     for stage in claim implement verify challenge; do
         aw transition --stage "$stage" --exit fixture --at "2026-01-01T00:0${minute}:00Z" >/dev/null
