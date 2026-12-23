@@ -445,10 +445,46 @@ try {
     // The stage exit: the same P1 on the same history ends the stage when the
     // repeat is proven, and does not when the claim was corrected.
     const convergence = { converged: { kind: "all", list: [{ predicate: "no_gating_findings" }] }, diverging: { kind: "any", list: [{ predicate: "repeat_after_fix" }] } };
-    const outcome = ({ rounds, head, dir }) => computeVerdict({ stage: "challenge", rounds, convergence, cap: 5, minRounds: 1, currentHead: head, ancestryOpts: { headsMap: null, repoRoot: dir } }).outcome;
+    const outcome = ({ rounds, head, dir }) => computeVerdict({ stage: "challenge", rounds, convergence, cap: 9, minRounds: 1, currentHead: head, ancestryOpts: { headsMap: null, repoRoot: dir } }).outcome;
     assert.equal(outcome(provenRepeat), "diverging");
     assert.equal(outcome(namesFirst), "diverging");
     assert.equal(outcome(wrongRepeat), "continue");
+
+    // A named finding that was left open while its defect was fixed: first the
+    // proof by a fix, its own round's included, then the unresolved check.
+    const ended = (lines, ...more) => at([...lines, ...more]);
+    const beside = splice(rows, 13, 1, "the fix changed only this\n");
+    for (const disposition of ["defer", "decline", "file"]) {
+      const open = again("challenge-r2-mid-1", 2, 12, "challenge-r1-fixed-1", disposition);
+      const naming = (line) => ({ line, fingerprint: "repeat-of:challenge-r2-mid-1" });
+
+      // Round 2 reported it twice, left one report open and fixed the other.
+      const sameRound = () => ({ middle: [{ ...open }, again("challenge-r2-mid-2", 2, 12, "challenge-r1-fixed-1", "fix")] });
+      // Round 3 fixed a sibling, and that fix wrote the line.
+      const sibling = () => ({ middle: [{ ...open }, again("challenge-r3-mid-1", 3, 12, "challenge-r1-fixed-1", "delete")] });
+      const later = [at(rows), at(fixed), ended(fixed, "end\n"), ended(refixed, "end\n"), ended([...top, ...refixed], "end\n")];
+      for (const [name, trees, line, by, fixedAs] of [
+        ["fixed-in-its-round", twice.slice(0, 3), 12, sameRound, "fix"],
+        ["fixed-in-its-round-shifted", twice, 15, sameRound, "fix"],
+        ["sibling-fixed-later", later.slice(0, 4), 12, sibling, "delete"],
+        ["sibling-fixed-later-shifted", later, 15, sibling, "delete"],
+      ]) {
+        const got = claim(`${name}-${disposition}`, trees, naming(line), by());
+        proven(`${name}-${disposition}`, got, fixedAs);
+        assert.equal(outcome(got), "diverging", `${name}-${disposition}: exit`);
+      }
+
+      // The same sibling's fix left the line alone: the finding recurs unchanged.
+      const untouched = [at(rows), ended(rows, "end\n"), ended(rows, "end\n", "end 2\n"), ended(beside, "end\n", "end 2\n"), ended([...top, ...beside], "end\n", "end 2\n")];
+      const spared = () => ({ target: { disposition: "defer", adjudicated_priority: "P2" }, ...sibling() });
+      for (const [name, trees, line] of [["spared", untouched.slice(0, 4), 12], ["spared-shifted", untouched, 15]]) {
+        const got = claim(`${name}-${disposition}`, trees, naming(line), spared());
+        assert.deepEqual([got.last.fingerprintStatus, got.last.verifiedFingerprint, got.last.fingerprintTargetDisposition, got.repeats], ["verified", "repeat-of:challenge-r2-mid-1", disposition, false], `${name}-${disposition}: an unresolved repeat`);
+        assert.equal(outcome(got), "continue", `${name}-${disposition}: exit`);
+      }
+      proven(`spared-changed-line-${disposition}`, claim(`spared-changed-line-${disposition}`, untouched.slice(0, 4), naming(13), spared()), "delete");
+      refused(`spared-neither-${disposition}`, claim(`spared-neither-${disposition}`, untouched.slice(0, 4), naming(20), spared()), /against round 3's own fix: line 20 at "a\.txt" was written by no round's fix; nor as an unresolved repeat: line 20 at "a\.txt" maps to a\.txt:20 in round 2, not a\.txt:12;/);
+    }
   }
 
   // Archived-repo fallback (commits absent from --repo-root) uses ledger-only check.
