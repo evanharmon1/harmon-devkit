@@ -647,7 +647,15 @@ assert.match(reservedBoard, /unreconciled reservation \(#103\): push-9/)
 const altered = structuredClone(mainProj)
 altered.lanes.find(lane => lane.lane === 'lane-104').checkpoint.next.action = 'record-merge'
 altered.lanes.find(lane => lane.lane === 'lane-102').checkpoint.budgets.integration = { charged: 1, exempt: 0, cap: 0, authorized_ceiling: 0, remaining: 0, at_cap: null }
+// A P1 nobody could adjudicate is as red as any other, and a cancelled workflow says what is left to do.
+altered.lanes.find(lane => lane.lane === 'lane-102').facts.findings.reported_only = { P0: 0, P1: 1, P2: 0, P3: 0 }
+const cancelled = altered.lanes.find(lane => lane.lane === 'lane-101').checkpoint
+cancelled.next.action = 'close-abandoned'
+cancelled.conditions = [{ kind: 'workflow-cancelled', directive: 1 }]
 const alteredBoard = renderBoardFromProjection(altered)
+assert.match(alteredBoard, /\| #102 .* \| 🔴 1 P1 reported \|/)
+assert.match(alteredBoard, /\| #101 .* \| close the run as abandoned \|/)
+assert.match(alteredBoard, /live check required \(#101\): workflow-cancelled/)
 assert.match(mainBoard, /ended \(capped\) \(#104\): check outcome/)
 assert.doesNotMatch(alteredBoard, /ended \(capped\) \(#104\): check outcome/)
 assert.match(alteredBoard, /\| #102 .* \| 🧩 integration · 1\/0 cycles \|/)

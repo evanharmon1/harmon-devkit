@@ -158,7 +158,7 @@ function factCells(facts) {
       // A received round nobody has adjudicated yet is never silent.
       const waiting = factCell(facts.round_in_progress, round => round.findings ?? 0)
       if (waiting !== 0) parts.push(`${waiting} undecided`)
-      return `${fact.open.P0 + fact.open.P1 > 0 ? `${GLYPHS.status.p0_p1_open} ` : ''}${parts.join(' · ')}`
+      return `${[fact.open, fact.reported_only].some(counts => counts?.P0 > 0 || counts?.P1 > 0) ? `${GLYPHS.status.p0_p1_open} ` : ''}${parts.join(' · ')}`
     }),
   }
 }
@@ -215,7 +215,7 @@ function formatStageCell({ kind, lane, checkpoint, hasBlocker, unreliable }) {
   return `${stageGlyph(stage)} ${stage}`
 }
 
-const AFTER_END = { 'record-merge': 'record the merge in the plan', 'maintainer-decision': 'maintainer decides on the closed PR' }
+const DECIDED_NEXT = { 'record-merge': 'record the merge in the plan', 'maintainer-decision': 'maintainer decides on the closed PR', 'close-abandoned': 'close the run as abandoned' }
 
 function formatNextCell({ kind, lane, checkpoint, hasBlocker, unreliable }) {
   if (kind === 'blocker' || hasBlocker) return 'resolve blocker (live check)'
@@ -224,7 +224,7 @@ function formatNextCell({ kind, lane, checkpoint, hasBlocker, unreliable }) {
     return reason ? `waits: ${escapeUntrusted(truncateText(stripEmoji(reason), TITLE_MAX_LEN))}` : 'check the ready set'
   }
   const action = checkpoint?.next?.action
-  if (AFTER_END[action]) return AFTER_END[action]
+  if (DECIDED_NEXT[action]) return DECIDED_NEXT[action]
   if (unreliable) return 'verify live state'
   const detail = escapeUntrusted(checkpoint?.next?.detail)
   switch (action) {
@@ -547,7 +547,7 @@ export function renderBoardFromProjection(projection) {
       // Invariant: an unreliable lane prints only its live-check line and nothing else.
       addNeedsYou(`live check required (${laneRef}): ${unreliableReasons(checkpoint)} — ${targetUrl}`, '', ctx)
     } else {
-      if (AFTER_END[checkpoint.next?.action]) { /* Next says the one thing left to do, and a closed one has its line above */ }
+      if (DECIDED_NEXT[checkpoint.next?.action]) { /* Next says the one thing left to do, and a closed one has its line above */ }
       else if (isPromoted(lane)) {
         const prTag = effectivePr?.number ? `promoted PR ${formatRef(prRepo, effectivePr.number)} (${laneRef})` : `promoted (${laneRef})`
         addNeedsYou(`${prTag}: live check required — ${targetUrl}`, '', ctx)
@@ -605,7 +605,7 @@ export function renderBoardFromProjection(projection) {
     const issueRepo = issue?.repo ?? parseRepoFromUrl(issue?.url)?.repo ?? planRepo
     const laneRef = formatRef(issueRepo, issue.number)
     addRow({ label: `${laneRef} ${formatTitle(issue.title, laneRef)}`, facts: factCells(null), stage: 'no lane entry', track: 'unknown',
-      pr: prCellOf(pr, issueRepo, entry.pr_state), next: AFTER_END[entry.next?.action] ?? 'check the delivery (live check)' })
+      pr: prCellOf(pr, issueRepo, entry.pr_state), next: DECIDED_NEXT[entry.next?.action] ?? 'check the delivery (live check)' })
     addClosed(entry.pr_state, prCellOf(pr, issueRepo), laneRef, pr?.url, { repo: issueRepo, url: issue.url ?? null })
     seedIssueLink(issue)
     seedPrLink(pr)

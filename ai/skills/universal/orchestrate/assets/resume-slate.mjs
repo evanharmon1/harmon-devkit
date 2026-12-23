@@ -140,7 +140,7 @@ const lanePolicy = (plan, lane, retained) =>
 // Whether a run directory is this slate's run of this lane. Asked before any fact is built from it; throws when its records cannot say.
 function ownsRun(slate, lane, runDir) {
   const owner = readFileSync(join(runDir, 'owner-slate'), 'utf8').trim()
-  if (!/^[A-Za-z0-9][\w.-]*$/.test(owner)) throw new Error('the owner file names no slate')
+  if (owner === '') throw new Error('the owner file names no slate')
   if (owner !== slate) return false
   const binding = readJson(join(runDir, 'branch.json'), 'branch binding')
   if (binding.version !== 1 || binding.run_id !== lane.run_id || binding.branch !== lane.branch) throw new Error('branch binding differs from plan')
@@ -352,13 +352,15 @@ function implementingModel(runDir) {
   return { harness: last.tuple.harness, model: last.tuple.model, effort: last.tuple.effort, ordinal: last.ordinal }
 }
 
+// Every state plan-revise.mjs keeps for a retained lane, and what the lane is while its run goes on. `reactivate` makes it work again.
+const RETAINED_SLOT = { idle: 'parked', pending: 'parked', working: 'working' }
 // Only a lane that holds a Working slot can stall or pass a deadline. A fix waits only
 // while its pull request can still take one: not seen ended, and the workflow not cancelled.
-function slotState(run, retainedState, watched) {
+function slotState(run, watched, retainedState = 'working') {
+  if (!Object.hasOwn(RETAINED_SLOT, retainedState)) throw new Error(`the plan holds an unknown retained state ${JSON.stringify(retainedState)}`)
   const state = retainedState === 'pending' && afterEnd(watched) === null && (directivesView(run).cancelled ?? null) === null ? 'pending-fix'
     : recordedPromotion(run) ? 'promoted'
-      : run.outcome !== null ? 'ended'
-        : retainedState ? 'parked' : 'working'
+      : run.outcome !== null ? 'ended' : RETAINED_SLOT[retainedState]
   return { state, holds_working_slot: state === 'working' }
 }
 
@@ -377,7 +379,7 @@ function laneFacts({ plan, lane, retained, runDir, repoRoot, planPr, rows }) {
   const resultOf = value => () => { const pass = latestIntegration(evidence); return atNewestHead(heads, pass, () => value(pass)) }
   const watched = fact(WATCH_SOURCE, () => prState(rows, boundPr()))
   return {
-    slot: fact('plan.json lanes and retained_lanes, run.json outcome, promotion and directives, pr_state', () => slotState(evidence().run, retained?.state, watched)),
+    slot: fact('plan.json lanes and retained_lanes, run.json outcome, promotion and directives, pr_state', () => slotState(evidence().run, watched, retained?.state)),
     model: fact('runs/<run>/monitor.json agent_run_budget.reservations', () => implementingModel(runDir)),
     newest_known_head: heads,
     pr_state: watched,
@@ -393,14 +395,14 @@ function laneFacts({ plan, lane, retained, runDir, repoRoot, planPr, rows }) {
 function slateCycles({ planDoc, root, slate, repoRoot, facts }) {
   const source = `every run named in a plan revision: ${CYCLES_SOURCE}, else its last receipted pass`
   const named = new Map(planDoc.revisions.flatMap(({ plan }) => [...plan.lanes, ...(plan.retained_lanes ?? []).map(entry => entry.lane)].map(lane => [lane.run_id, { plan, lane }])))
-  // Handoff retains a lane, so a retained run was dispatched even when nothing of it is left on disk.
-  const retained = new Set(planDoc.revisions.flatMap(({ plan }) => (plan.retained_lanes ?? []).map(entry => entry.lane.run_id)))
+  // A run that was handed off was dispatched even when nothing of it is left on disk; the fresh run of a reactivated lane need not be yet.
+  const handedOff = new Set(planDoc.revisions.flatMap(({ plan }) => (plan.retained_lanes ?? []).filter(entry => entry.state !== 'working').map(entry => entry.lane.run_id)))
   const known = { charged: 0, exempt: 0, runs: 0 }
   const unread = []
   for (const [runId, { plan, lane }] of named) {
     const runDir = join(root, 'runs', runId)
     const spent = facts.get(runId)?.codex_cycles ?? fact(CYCLES_SOURCE, () => {
-      if (!retained.has(runId) && dispatchEvidence(root, slate, runId) === 'undispatched') return { not_ours: true }
+      if (!handedOff.has(runId) && dispatchEvidence(root, slate, runId) === 'undispatched') return { not_ours: true }
       // A run from before owner files is no other slate's (run-record.mjs assertRunOwner): the plan's word stands.
       if (existsSync(join(runDir, 'owner-slate')) && !ownsRun(slate, lane, runDir)) return { not_ours: true }
       return codexCycles({ evidence: once(() => runEvidence(runDir)), cap: optionalJson(join(runDir, 'policy.json'))?.rounds?.integration,
@@ -798,7 +800,7 @@ function main() {
   })
   // Recorded, not live: dispatch admission reads claims and pull requests from GitHub.
   const recordedCounts = () => {
-    const unread = result.blockers.find(entry => !result.lanes.some(item => item.run_id === entry.run_id))
+    const unread = result.blockers.find(entry => !result.lanes.some(item => item.run_id === entry.run_id)) ?? result.lanes.find(entry => entry.facts.slot.status === 'missing')
     if (unread) throw new Error(`lane ${unread.lane} could not be read`)
     const keyOf = entry => issueKey(plan, entry.issue.number, entry.issue.repo ?? undefined)
     const working = result.lanes.filter(entry => entry.facts.slot.holds_working_slot)

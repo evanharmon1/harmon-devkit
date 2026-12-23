@@ -858,8 +858,9 @@ the reason, and takes no other fact with it:
 - `findings`: open findings by adjudicated severity over every round, as the sum
   of `unsettled` (deferred, or carried by a directive, without a settlement) and
   `awaiting_review` (a fix, restructure or delete that no later round and no end
-  of the stage has passed). An integration round passes earlier fixes only when
-  its pass ended `clean` or with `findings`. `gating` lists open P0 and P1 per
+  of the stage has passed). A later round passes a fix only when it looked at
+  another head than the round that asked for it, and an integration round only
+  when its pass ended `clean` or with `findings`. `gating` lists open P0 and P1 per
   stage and whether that stage is `at_cap` (null for a cap of 0, which never
   opens). `adjudicated: false` marks findings a directive carried out of a round
   that could not be adjudicated, with their finder's priority.
@@ -873,7 +874,8 @@ the reason, and takes no other fact with it:
 - `round_in_progress` (a received round that is not adjudicated, with its number
   of findings), `model` (the implementer named by the agent-run reservation),
   `pr_state` (open, closed or merged, as the watcher last saw it) and `slot`
-  (`working`, `parked`, `promoted`, `pending-fix` or `ended`).
+  (`working`, `parked`, `promoted`, `pending-fix` or `ended`; a lane that was
+  reactivated for a fix is `working` again).
 
 A pull request the watcher saw end is no longer in flight, and it decides `next`:
 `record-merge` after a merge, `maintainer-decision` after a close without one. A

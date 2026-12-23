@@ -63,14 +63,15 @@ function completeWithoutFinding({ run, policy, passOf }, stage, passes) {
 // stage has, and so has its end: for integration the promotion, for the others a
 // later stage entered after this round. Receipts hold rounds and transitions in one
 // order, so a reopened stage is judged by its own later exit.
-function roundPassed(context, stage, round) {
+function roundPassed(context, { stage, round, reviewed_head: askedAt }) {
   const { run, adjudications, passOf } = context
   const receipted = receiptedRounds(run).filter((pass) => pass.stage === stage)
+  // On the head that this round looked at, a later one has seen the code to change and not the answer.
   // An integration round is adjudicated also when nobody looked: after `escalate` or `pending` it reviewed nothing.
   const looked = (number) => stage !== 'integration' ||
     receipted.some((pass) => pass.round === number && ['clean', 'findings'].includes(passOf(pass.file).payload?.verdict))
-  if (adjudications.some((doc) => doc.stage === stage && doc.round > round && looked(doc.round))) return true
-  const later = new Set(receipted.map((pass) => pass.round).filter((number) => number > round))
+  if (adjudications.some((doc) => doc.stage === stage && doc.round > round && doc.reviewed_head !== askedAt && looked(doc.round))) return true
+  const later = new Set(receipted.filter((pass) => pass.round > round && passOf(pass.file).head !== askedAt).map((pass) => pass.round))
   if ([...later].some((number) => completeWithoutFinding(context, stage, receipted.filter((pass) => pass.round === number)))) return true
   if (stage === 'integration') return recordedPromotion(run) !== null
   const last = receipted.filter((pass) => pass.round === round).at(-1)
@@ -92,7 +93,7 @@ export function openFindings({ run, policy, adjudications, passOf }) {
   const open = []
   for (const doc of adjudications) {
     const remedies = doc.adjudications.filter((entry) => !isDeferredWork(entry, carried) && REMEDIES.has(entry.disposition))
-    const awaiting = remedies.length > 0 && !roundPassed(context, doc.stage, doc.round) ? new Set(remedies) : new Set()
+    const awaiting = remedies.length > 0 && !roundPassed(context, doc) ? new Set(remedies) : new Set()
     for (const entry of doc.adjudications) {
       const part = isUnsettled(entry, carried, settled) ? 'unsettled' : awaiting.has(entry) ? 'awaiting_review' : null
       if (part) open.push({ finding_id: entry.finding_id, stage: doc.stage, round: doc.round, priority: entry.adjudicated_priority, adjudicated: true, part })
