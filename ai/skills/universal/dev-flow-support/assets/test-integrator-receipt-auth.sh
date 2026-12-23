@@ -1416,7 +1416,7 @@ assert.throws(() => check({ ...carry(later), head: reviewed, last_reviewed_head:
 pass()
 writeFileSync(join(recordDir, 'run.json'), JSON.stringify({ ...base, pr_bindings: [{ number: 1, url: 'https://github.com/example/repo/pull/1' }] }))
 writeFileSync(join(recordDir, 'state.json'), JSON.stringify({ ...cycleState, ...carry(later) }))
-const loose = spawnSync(process.execPath, [process.env.RUN_AUTHORITY, 'require-promoted-catch-up', recordDir, join(recordDir, 'state.json'), later], { encoding: 'utf8' })
+const loose = spawnSync(process.execPath, [process.env.RUN_AUTHORITY, 'require-promoted-catch-up', recordDir, later, recordDir, join(recordDir, 'state.json')], { encoding: 'utf8' })
 assert.equal(loose.status, 1)
 assert.match(loose.stderr, /^promoted-record-mismatch: the promoted run record failed strict validation/)
 console.log(`promoted catch-up record guard OK; ${compared} records bind alike here and in readiness-gate.sh`)

@@ -645,7 +645,7 @@ printf '%s\n' "$*" >>"$CHECKER_GH_LOG"
 case "$*" in
 *"--json baseRefOid"*) printf '%s\n' "$CHECKER_BASE" ;;
 *"--json headRefOid,state"* | *"--json state,isDraft,headRefOid"*)
-    jq -cn --arg h "$CHECKER_HEAD" '{state:"OPEN",isDraft:true,headRefOid:$h}' ;;
+    jq -cn --arg h "$CHECKER_HEAD" --arg s "${CHECKER_PR_STATE:-OPEN}" '{state:$s,isDraft:true,headRefOid:$h}' ;;
 "api repos/o/r/pulls/7")
     jq -cn --arg b "$CHECKER_BASE" --arg h "$CHECKER_HEAD" '{base:{sha:$b},head:{sha:$h},user:{id:42}}' ;;
 "api user") printf '%s\n' '{"id":42}' ;;
@@ -893,26 +893,33 @@ STUB
     }
     # catch_up LABEL TREE RC TOKEN [ARGS...] — ask the helper to move the live
     # head onto a new base, and require that neither the record nor the checker
-    # state changed and that only an accepted call sent the request.
+    # state changed and that only an accepted call sent the request. A case can
+    # set what the helper is told first: omit_state, helper_cwd, reported_base,
+    # pr_now ("HEAD BASE STATE" of its own read) and checker_now_sees ("HEAD
+    # STATE" of the checker's read).
+    omit_state='' helper_cwd='' reported_base='' pr_now='' checker_now_sees=''
     catch_up() {
-        local label="$1" tree="$2" want="$3" token="$4" bytes puts
+        local label="$1" tree="$2" want="$3" token="$4" bytes puts states=() seen
         shift 4
+        [ -n "$omit_state" ] || states=(--state "$cycle_state")
         head_sha="$checker_live_head"
         base_oid="$(git -C "$checker_repo" commit-tree "$base_tree" -p "$checker_live_base" -m "base for $label")"
         new_sha="$(git -C "$checker_repo" commit-tree "$tree" -p "$head_sha" -p "$base_oid" -m "$label")"
         rm -f "${fixtures}"/{pr-count,ref-count}
         : >"$log"
-        pr_json "$head_sha" main OPEN "${draft:-false}" >"${fixtures}/pr-1.json"
+        read -r -a seen <<<"${pr_now:-$head_sha main OPEN}"
+        pr_json "${seen[@]}" "${draft:-false}" >"${fixtures}/pr-1.json"
         pr_json "$new_sha" main OPEN "${draft:-false}" >"${fixtures}/pr-2.json"
         commit_json "$head_sha" "$base_oid" GitHub true >"${fixtures}/commit.json"
         ref_json "$base_oid" >"${fixtures}/ref.json"
+        read -r -a seen <<<"${checker_now_sees:-$head_sha OPEN}"
         bytes="$(guard_bytes)"
         rc=0
         out="$(cd "${helper_cwd:-$checker_repo}" && PATH="$promoted_bin:$checker_bin:$PATH" GH_LOG="$log" GH_FIXTURES="$fixtures" \
-            CHECKER_GH_LOG="${test_tmp}/checker-gh.log" CHECKER_BASE="${reported_base:-$checker_live_base}" CHECKER_HEAD="$checker_live_head" \
+            CHECKER_GH_LOG="${test_tmp}/checker-gh.log" CHECKER_BASE="${reported_base:-$checker_live_base}" CHECKER_HEAD="${seen[0]}" CHECKER_PR_STATE="${seen[1]}" \
             CHECKER_NOW="$checker_now" "$checker_assets/update-branch.sh" --repo o/r --pr 7 --head "$head_sha" --base main \
-            --wait 30 --interval 0 --issue "$issue" --queue-head-upkeep fixture --state "$cycle_state" --record "$record_dir" \
-            "$@" 2>"${test_tmp}/stderr")" || rc=$?
+            --wait 30 --interval 0 --issue "$issue" --queue-head-upkeep fixture --record "$record_dir" \
+            ${states[@]+"${states[@]}"} "$@" 2>"${test_tmp}/stderr")" || rc=$?
         err="$(cat "${test_tmp}/stderr")"
         expect "$label" "$want" "$token"
         [ "$(guard_bytes)" = "$bytes" ] || fail "$label changed the run record or the checker state"
@@ -978,13 +985,29 @@ STUB
     expect "row 9 fetch" 17 'git fetch <remote of o/r> main refs/pull/7/head'
     helper_cwd=
     reported_base="$other_sha"
-    catch_up "row 9, the base GitHub reports is not in the checkout" "$feature_tree" 17 "update-branch: promoted-check-unread:"
-    expect "row 9 missing base" 17 'if it names a missing commit, run `git fetch <remote of o/r> main refs/pull/7/head`'
+    catch_up "row 9, the base GitHub reports is not in the checkout" "$feature_tree" 17 "update-branch: promoted-checkout-outdated:"
+    expect "row 9 missing base" 17 'run `git fetch <remote of o/r> main refs/pull/7/head`'
+    # Finding 9 of challenge round 1: outdated checker files (exit 19) ask for
+    # an update of the checkout, and a held state lock for a repeated call.
+    newer_asset="$(printf 'newer\n' | git -C "$checker_repo" hash-object -w --stdin)"
+    newer_index="${test_tmp}/newer-index"
+    GIT_INDEX_FILE="$newer_index" git -C "$checker_repo" read-tree "$base_tree"
+    GIT_INDEX_FILE="$newer_index" git -C "$checker_repo" update-index --cacheinfo \
+        "100755,$newer_asset,ai/skills/universal/integrate/assets/update-branch.sh"
+    reported_base="$(git -C "$checker_repo" commit-tree "$(GIT_INDEX_FILE="$newer_index" git -C "$checker_repo" write-tree)" \
+        -p "$checker_live_base" -m 'newer checker files')"
+    catch_up "outdated checker files" "$feature_tree" 17 "update-branch: promoted-checkout-outdated:"
+    expect "outdated checker files" 17 "(exit 19)"
+    expect "outdated checker files" 17 'merge --ff-only <remote>/main'
     reported_base=
+    mkdir "$cycle_state.lock"
+    catch_up "a held state lock" "$feature_tree" 17 "update-branch: promoted-check-unread:"
+    expect "a held state lock" 17 "repeat the call when it has finished"
+    rmdir "$cycle_state.lock"
     for unread in '--json baseRefOid' 'pulls/7/reviews?'; do
         printf '%s\n' "$unread" >"${fixtures}/checker-down"
         catch_up "a failed live read ($unread)" "$feature_tree" 17 "update-branch: promoted-check-unread:"
-        expect "a failed live read ($unread)" 17 "otherwise repeat the call"
+        expect "a failed live read ($unread)" 17 "repeat the call"
     done
     rm "${fixtures}/checker-down"
     printf '%s\n' '#!/usr/bin/env bash' 'case "$*" in *check-codex-cloud-review.sh*) exit 124 ;; esac' \
@@ -1010,10 +1033,79 @@ STUB
         --state "${other_states}/claude.json"
     rm "${other_states}/claude.json"
 
+    echo "==> challenge round 1: every required state, the trusted profile, one copy, a readable policy"
+    # Finding 1: a mistyped path, a forgotten state or an unreadable one is no
+    # way around the proof.
+    omit_state=1
+    catch_up "no state at all" "$feature_tree" 17 "update-branch: required-state-missing:"
+    expect "no state at all" 17 "the promoted run requires codex-cloud"
+    catch_up "a mistyped state path" "$feature_tree" 17 "update-branch: required-state-missing:" --state "${test_tmp}/mistyped.json"
+    printf '{"repo":"o/r"' >"${other_states}/cut.json"
+    catch_up "a state cut short" "$feature_tree" 17 "is not a readable checker state" --state "${other_states}/cut.json"
+    rm "${other_states}/cut.json"
+    omit_state=
+    jq '(.stages.integration.finder[] | select(.id == "claude")) |= (.gates = true | .budget = 2)' \
+        "${test_tmp}/policy.keep" >"$record_dir/policy.json"
+    catch_up "a second required reviewer without a state" "$feature_tree" 17 "the promoted run requires claude"
+    # Finding 5: only what the decision reads has to be in the policy.
+    head -c 400 "${test_tmp}/policy.keep" >"$record_dir/policy.json"
+    catch_up "a policy cut short" "$feature_tree" 17 "update-branch: promoted-policy-unreadable:"
+    expect "a policy cut short" 17 "return the pull request to draft and use a follow-up run"
+    for damage in 'del(.stages.integration)' '(.stages.integration.finder[] | select(.id == "codex-cloud")).carry = "freshly"' \
+        '(.stages.integration.finder[] | select(.id == "claude")).budget = "two"'; do
+        jq "$damage" "${test_tmp}/policy.keep" >"$record_dir/policy.json"
+        catch_up "a damaged policy ($damage)" "$feature_tree" 17 "update-branch: promoted-policy-unreadable:"
+    done
+    rm "$record_dir/policy.json"
+    catch_up "no policy" "$feature_tree" 17 "update-branch: promoted-policy-unreadable:"
+    jq 'del(.rounds.integration_exempt) | .stages.integration = {finders:["codex-cloud"]}' "${test_tmp}/policy.keep" >"$record_dir/policy.json"
+    catch_up "a policy resolved by an older version" "$feature_tree" 0 ""
+    cp "${test_tmp}/policy.keep" "$record_dir/policy.json"
+
     echo "==> row 8: a finding that arrives after the carry refuses until it is settled"
     late_finding
     catch_up "row 8, unsettled finding" "$feature_tree" 17 "update-branch: promoted-findings-unsettled:"
     expect "row 8" 17 "settle it, or return the pull request to draft if it needs a change"
+    # Finding 2: a state whose profile leaves out the inline comments would
+    # hide that same finding from the live check.
+    jq '.finder.surfaces -= ["inline"]' "${test_tmp}/proven.json" >"$cycle_state"
+    catch_up "a state with an edited reviewer profile" "$feature_tree" 17 "update-branch: promoted-record-mismatch:"
+    expect "a state with an edited reviewer profile" 17 "does not carry the reviewer's trusted profile"
+    # Finding 4: the file is replaced between the two halves. The live check
+    # still reads the copy the record's half judged, under the record's run id.
+    kept_state="$cycle_state"
+    cycle_state="${test_tmp}/swapped.json"
+    cp "${test_tmp}/proven.json" "$cycle_state"
+    jq '.finder.surfaces -= ["inline"] | .run_id = "run-9999-other"' "${test_tmp}/proven.json" >"${test_tmp}/swap-in.json"
+    printf '%s\n' '#!/usr/bin/env bash' 'rc=0' "\"$(command -v node)\" \"\$@\" || rc=\$?" \
+        "case \"\$*\" in *require-promoted-catch-up*) cp '${test_tmp}/swap-in.json' '$cycle_state' ;; esac" 'exit "$rc"' >"$promoted_bin/node"
+    chmod +x "$promoted_bin/node"
+    catch_up "a state replaced between the two halves" "$feature_tree" 17 "update-branch: promoted-findings-unsettled:"
+    cmp -s "$cycle_state" "${test_tmp}/swap-in.json" || fail "the state was not replaced, so the case proves nothing"
+    rm "$promoted_bin/node"
+    cycle_state="$kept_state"
+    cp "${test_tmp}/proven.json" "$cycle_state"
+
+    # Finding 8: a closed pull request, a newer push and a changed base say
+    # nothing about the review and keep their exits, also under a finding.
+    pr_now="$other_sha main OPEN"
+    checker_now_sees="$other_sha OPEN"
+    catch_up "a newer push" "$feature_tree" 12 "update-branch: stale-head:"
+    pr_now="$checker_live_head main MERGED"
+    checker_now_sees="$checker_live_head MERGED"
+    catch_up "a merged pull request" "$feature_tree" 16 "update-branch: refused:"
+    omit_state=1
+    catch_up "a merged pull request whose state was swept" "$feature_tree" 16 "update-branch: refused:"
+    omit_state=
+    pr_now="$checker_live_head release OPEN"
+    checker_now_sees=
+    catch_up "a changed base" "$feature_tree" 14 "update-branch: retarget:"
+    pr_now=
+    checker_now_sees="$checker_live_head CLOSED"
+    catch_up "closed during the live check" "$feature_tree" 16 "closed while its review was checked"
+    checker_now_sees="$other_sha OPEN"
+    catch_up "a push during the live check" "$feature_tree" 12 "moved while its review was checked"
+    checker_now_sees=
     settle_finding
     catch_up "row 8, settled finding" "$feature_tree" 0 ""
 
@@ -1056,9 +1148,29 @@ STUB
     # requires it for every adjudication it holds.
     rm -r "$record_dir/adjudications"
     promote_run
-    catch_up "row 5, first catch-up from a carried promotion" "$feature_tree" 0 ""
+    # Finding 6 of challenge round 1: Claude gates here too, with one review,
+    # and round 1 spent it on the head before the promoted one. As in the
+    # readiness gate it owes nothing on a later head, with its state or without.
+    jq '(.stages.integration.finder[] | select(.id == "claude")) |= (.gates = true | .budget = 1)' \
+        "$record_dir/policy.json" >"${test_tmp}/spent-policy.json"
+    cp "${test_tmp}/spent-policy.json" "$record_dir/policy.json"
+    jq '.payload.codex_cycle as $codex | .payload.finder_cycles = [$codex + {finder:"codex-cloud"},
+      $codex + {finder:"claude",trigger_comment_id:"300"} | .accepted.id = (if .finder == "claude" then "301" else .accepted.id end)]' \
+        "$record_dir/passes/integration-r1-integrator.json" >"${test_tmp}/spent-pass.json"
+    cp "${test_tmp}/spent-pass.json" "$record_dir/passes/integration-r1-integrator.json"
+    jq --arg h "$reviewed_head" '.finder = {slug:"claude"} | .head = $h | .last_reviewed_head = $h | .trigger_comment_id = 300 | del(.carry)' \
+        "$cycle_state" >"${other_states}/claude.json"
+    for with_claude in '' 1; do
+        catch_up "row 5, first catch-up from a carried promotion${with_claude:+, spent reviewer named}" "$feature_tree" 0 "" \
+            ${with_claude:+--state "${other_states}/claude.json"}
+    done
     carry_on
-    catch_up "row 5, second catch-up from a carried promotion" "$feature_tree" 0 ""
+    for with_claude in '' 1; do
+        catch_up "row 5, second catch-up from a carried promotion${with_claude:+, spent reviewer named}" "$feature_tree" 0 "" \
+            ${with_claude:+--state "${other_states}/claude.json"}
+    done
+    jq '(.stages.integration.finder[] | select(.id == "claude")).budget = 2' "${test_tmp}/spent-policy.json" >"$record_dir/policy.json"
+    catch_up "the same reviewer with a review left" "$feature_tree" 17 "the promoted run requires claude"
     rm -f "${checker_bin}/date"
 )
 
@@ -1640,12 +1752,21 @@ for needle in \
     'it proves the review again on **every** call, the first included' \
     '`carry` may run before CI has finished' \
     'A run that ended by promotion takes no receipt' \
+    'So `merge-ready` comes off before the call, or at once after a refusal' \
+    'that spent its budget on an earlier head owes nothing' \
     '| `promoted-carry-required` | run `carry` for this head;' \
     '`- Base catch-up: <captured head> → <new head> (update-branch)`'; do
     case "$skill_flat" in
     *"$needle"*) ;;
     *) fail "SKILL.md lost: $needle" ;;
     esac
+done
+# Every refusal of a promoted catch-up has its row, with a next step.
+refusals="$(grep -Eoh '(finish |`)promoted-[a-z-]+' "$helper" \
+    "${repo_root}/ai/skills/universal/dev-flow-support/assets/lib/integrator-review-authority.mjs" | grep -Eo 'promoted-[a-z-]+' | sort -u)"
+[ "$(wc -l <<<"$refusals")" -ge 10 ] || fail "the promoted refusals were not found: $refusals"
+for refusal in $refusals; do
+    grep -Eq "^\| .*\`$refusal\`.* \| .+ \|$" "$skill_md" || fail "SKILL.md names no next step for $refusal"
 done
 
 echo "==> #1952: catching up a promoted PR fires unpromote (clearing merge-ready on issue and PR)"

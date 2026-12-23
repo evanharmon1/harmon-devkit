@@ -3015,9 +3015,14 @@ fresh-run follow-up text beginning "A later human request to reverse a
 
 A promoted PR's catch-up passes both `--record` and `--state`. A closed run
 takes no further receipt, so the helper asks for none on a later head.
-Instead it proves the review again on **every** call, the first included, and
-sends nothing unless all of this holds (harmon-devkit#2580):
+Instead it proves the review again on **every** call, the first included. It
+reads the live PR first, so a closed PR, a newer push and a changed base keep
+their own exits, and it sends nothing unless all of this holds for each
+reviewer that the run's policy requires (harmon-devkit#2580):
 
+- its `--state` is given and readable, and carries the reviewer's trusted
+  profile. A gating reviewer other than Codex that spent its budget on an
+  earlier head owes nothing, as at the readiness gate;
 - the record passes strict validation, ended by its own promotion, and binds
   this PR and this checker state;
 - the promoted head has its clean receipt for that cycle;
@@ -3029,17 +3034,22 @@ sends nothing unless all of this holds (harmon-devkit#2580):
 - the checker's live `check --read-only` answers clean. It derives both diff
   identities afresh and finds an unsettled finding.
 
-The stored carry alone is never trusted, and the guard writes nothing to the
-run or to the checker state. Every refusal is exit 17 and names its next step:
+The stored carry alone is never trusted, and the guard writes nothing at all.
+So `merge-ready` comes off before the call, or at once after a refusal: run
+`lifecycle-labels.sh unpromote` yourself then. Every refusal of the proof is
+exit 17 and names its next step:
 
 | Refusal | Next step |
 | --- | --- |
+| `required-state-missing` | pass the checker state of every required reviewer |
 | `promoted-carry-required` | run `carry` for this head; if it answers that the change moved, return the PR to draft for a fresh review under a follow-up run |
 | `promoted-findings-unsettled` | settle the finding, or return the PR to draft if it needs a change |
 | `promoted-review-owed`, `promoted-review-unproven` | resolve what it reports, or return the PR to draft for a fresh review under a follow-up run |
+| `promoted-policy-unreadable` | return the PR to draft and use a follow-up run |
 | `promoted-commits-missing` | run the `git fetch` it names, in the same checkout |
+| `promoted-checkout-outdated` | update the checkout with the commands it names, then repeat the call |
 | `promoted-check-unread` | nothing was sent; repeat the call |
-| `promoted-record-mismatch`, `promoted-receipt-missing` | pass the record and state of the same run, or stop for owner recovery |
+| `promoted-record-mismatch`, `promoted-receipt-missing` | pass the record and the unedited state of the same run, or stop for owner recovery |
 
 A non-gating finder's state keeps the rules above.
 

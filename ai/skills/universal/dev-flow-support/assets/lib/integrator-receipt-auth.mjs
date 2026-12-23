@@ -22,7 +22,7 @@ const TRUSTED_REGISTRY = join(ASSET_DIR, '../../../integrate/assets/trusted-regi
 // persisted in state. A finder-null legacy cycle is admissible only when the
 // current trusted codex-cloud profile is exactly this classifier; otherwise a
 // newer registry could silently change what the legacy checker accepted.
-const LEGACY_CODEX_PROFILE = {
+export const LEGACY_CODEX_PROFILE = {
   slug: 'codex-cloud',
   actor_id: '199175422',
   actor_login: 'chatgpt-codex-connector[bot]',
@@ -111,7 +111,7 @@ function priorFinderSpend(record, recordDir, head) {
   return spend
 }
 
-function requiredFinders(record, policy, recordDir, head) {
+export function requiredFinders(record, policy, recordDir, head) {
   if (policy?.rounds?.integration === 0) return new Set()
   const selections = (record.finder_selection ?? [])
     .filter((entry) => entry?.stage === 'integration')
@@ -312,7 +312,7 @@ function trustedOrchestratorActorIds(repo, pr) {
   return withTrustedRegistry(repo, pr, readTrustedOrchestratorActorIds)
 }
 
-function trustedFinderProfile(repo, pr, finder) {
+export function trustedFinderProfile(repo, pr, finder) {
   return withTrustedRegistry(repo, pr, (registry) => {
     const profile = join(dirname(registry), 'profile.json')
     // Keep resolve_trusted_registry's structural preflight: the extractor
