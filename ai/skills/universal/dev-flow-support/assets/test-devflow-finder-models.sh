@@ -143,7 +143,7 @@ try {
   assert.equal(agent.kind, 'agent');
   // Without a selectable model an agent finder does not run; a cli finder keeps its default (#2298).
   for (const [kind, noModel, noId] of [
-    ['agent', 'the finder is unavailable until the registry names a model id for its harness', 'the finder is unavailable until the registry names a model id for its harness'],
+    ['agent', 'the finder is unavailable until the registry has one default model at its tier, or a `model` on the finder', 'the finder is unavailable until the registry names a model id for its harness'],
     ['cli', 'its runner keeps its default model', 'it keeps its default model'],
   ]) {
     const derived = structuredClone(agentRegistry);

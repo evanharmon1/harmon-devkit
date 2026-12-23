@@ -323,6 +323,7 @@ implement_flat="$(tr '\n' ' ' <ai/skills/universal/implement/SKILL.md | tr -s '[
 for text in 'role agents assemble the pass for every `labelled-text` finder' \
     '`task challenge -- --finder <finder> --policy <record>/policy.json` or `task review -- --finder <finder> --policy <record>/policy.json`' \
     'It runs only with the envelope flags.' 'unless the rule on changed paths in `review/SKILL.md` makes it unavailable' \
+    'take the one line that names a file under `<record>/candidates/`, or call `scripts/stage-review.sh` directly, which prints only the path' \
     "name the finder and the run's policy: \`task challenge -- --finder <finder> --policy <record>/policy.json\` or \`task review -- --finder <finder> --policy <record>/policy.json\`. The bare task" \
     'a lane never receipts or adjudicates its own'; do
     case "$implement_flat" in

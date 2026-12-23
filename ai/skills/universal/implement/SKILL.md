@@ -587,7 +587,11 @@ on with the inline procedure.
    registry at the merge base, its model from that policy file. It prints a file
    under `<record>/candidates/`, which the receipt publishes, so a refused one
    does not occupy the slot; the other runners still write into `passes/`
-   directly. A line that starts with `unavailable:` means that no review ran.
+   directly. The task command prints Task's own lines and the runner's messages
+   around that path: take the one line that names a file under
+   `<record>/candidates/`, or call `scripts/stage-review.sh` directly, which
+   prints only the path. A line that starts with `unavailable:` means that no
+   review ran.
    Codex's envelope mode fails closed today (harmon-devkit#1365), so for every
    Codex finder run the stage's task without the envelope flags, but name the
    finder and the run's policy: `task challenge -- --finder <finder> --policy
