@@ -279,9 +279,15 @@ legend:
 | **Next** | fix P1 → `task verify` → ⚔️ challenge round 3 |
 
 Stage glyphs: 🔨 implement · 🧪 verify · ⚔️ challenge · 🔍 review · 🛡️ security ·
-🏗️ ci · 🚢 integrate. Status glyphs: ✅ clean/green · 🔴 P0/P1 open · 🟡 P2 deferred ·
+🏗️ ci · 🧩 integrate. Status glyphs: ✅ clean/green · 🔴 P0/P1 open · 🟡 P2 deferred ·
 ⚪ P3 noted · ⏳ waiting on CI or a reviewer · ⛔ blocked/escalating · 🏁 stage
-converged.
+converged. Lane and PR glyphs: 👤 needs the operator · ❓ question waiting on the
+operator · 🚀 merge-ready · 📦 parked · 📝 draft PR · 💤 quiet past the stall
+threshold · ⏰ past deadline · 🔁 behind base · 🔧 fix round in progress · 💬
+review thread awaiting a reply · 🧊 held by a limit (gate concurrency, capacity)
+· ♻️ review verdict carried to a new head · 🪫 usage limit reached (🔋 where 🪫
+does not render) · 🎉 merged. 🟩 🟨 🟥 are reserved for file overlap and mean
+nothing else.
 The same glyph always means the same thing, so a reader can tell
 the state at a glance without parsing prose. `Stage` names the stage and,
 for a capped stage, **its round as `round n/cap`** from the cap resolved
@@ -955,7 +961,7 @@ your own commentary. Before the stage's first round, use
 completed `round n/cap` while polling instead of moving the counter backward.
 The fetch and an ordinary clean/pending watch spend no round. When that fetch
 does establish a watch/fix round, post the table again before adjudicating.
-Fill `Stage` with `🚢 integrate`, the resolved current `round n/cap`, and the
+Fill `Stage` with `🧩 integrate`, the resolved current `round n/cap`, and the
 cloud (PR review cycle) marker; use `Round` for the current checks/review state
 and `Next` for the concrete action or bounded wait that follows. A no-change
 adjudication cycle follows the same numbered entry rule.
@@ -2095,7 +2101,7 @@ timing (§2's first bullet), then begin the checks watch. Leave Project fields u
 result, regardless of whether it is clean, findings, pending, retry, escalation,
 closed, or indeterminate, post the fixed stage-ledger table in your own
 commentary before replying, settling, re-dispatching, or stopping. Fill
-`Stage` with `🚢 integrate`; before a finding or no-change adjudication cycle
+`Stage` with `🧩 integrate`; before a finding or no-change adjudication cycle
 has begun, omit `round n/cap` and write `waiting (no round yet)`, while a
 cap-zero stage uses `skipped (cap 0)` as the shared rule requires. Otherwise
 fill in the current `round n/cap`; use the matching status glyph (`✅`, `🔴`,
@@ -2726,7 +2732,7 @@ is optional in addition, never a substitute for per-thread replies.
 
   The push increments the round counter. **Immediately after every successful
   fix push, post the fixed stage-ledger table in your own commentary.** Fill
-  `Stage` with `🚢 integrate`, the new current `round n/cap`, and the cloud PR
+  `Stage` with `🧩 integrate`, the new current `round n/cap`, and the cloud PR
   review-cycle marker; record the pushed head's check/review state in `Round`
   and make `Next` the required return to watch.
 
@@ -2791,6 +2797,10 @@ the integrator to replay the same cycle. Admit the clean pass with
 The helper checks recorded state and receipts before any GitHub write
 (harmon-devkit#1947). If the head already moved and the original clean receipt
 is missing, stop for owner recovery.
+The receipt on the current head is for an open run only. A run that ended by
+promotion takes no receipt: there the helper proves the review again on each
+call instead (below, "A promoted PR's catch-up passes both `--record` and
+`--state`").
 When state attests the captured head or `--record` is given, previous-run state
 is accepted only if that run is terminal, passes strict validation, binds the
 same PR, and has its terminal review receipted; these checks do not apply otherwise.
@@ -2906,7 +2916,8 @@ run final `check` before retrying, never a local-merge fallback):
   the gate. It is never a reason to fall back to a local merge.
 - **A head still unmoved when the bounded wait ends is indeterminate** (13),
   as is a request whose outcome is unknown. Stop and report; never request
-  again, because the first request may still be pending.
+  again, because the first request may still be pending. Only where the answer
+  says that no GitHub write was made can the call be repeated.
 
 Then, in order:
 
@@ -3006,6 +3017,57 @@ receipt; the gate projects its Codex carry in memory and binds the original
 receipt to the terminal record. Claim and delivery-label restoration use §6's
 fresh-run follow-up text beginning "A later human request to reverse a
 **recorded handoff**", not a new writer here.
+
+A promoted PR's catch-up passes both `--record` and `--state`. A closed run
+takes no further receipt, so the helper asks for none on a later head.
+Instead it proves the review again on **every** call, the first included. It
+reads the live PR first, and once more directly before the first write, so a
+closed PR, a newer push and a changed base keep their own exits. A draft status
+that changes in between ends with 12 (`draft-changed`): re-read the PR and run
+the gate again. The helper sends nothing unless all of this holds for each
+reviewer that the run's policy requires (harmon-devkit#2580):
+
+- its `--state` is given and readable, and carries the reviewer's trusted
+  profile. A gating reviewer other than Codex that spent its budget on an
+  earlier head owes nothing, as at the readiness gate;
+- the record passes strict validation and ended by its own promotion, and the
+  record, the checker state and the call name the same PR;
+- the promoted head has its clean receipt for that cycle;
+- the captured head is the promoted head, or a Codex carry of it that the
+  run's policy allows. After each catch-up run `carry` for the new head first.
+  It reads no check, so when the base of a promoted PR moves again, `carry`
+  may run before CI has finished. The handoff check still requires green
+  checks on the final head;
+- the checker's live `check --read-only` answers clean. It scans the live
+  findings, and from the first carry on it also derives both diff identities
+  afresh. A diff that the base alone changed is caught by the `carry` after
+  that catch-up, on the first call and on later ones.
+
+The proof guards against stale, incomplete and mixed-up records and against a
+changed PR. It does not detect a checker state that somebody edited by hand,
+and neither does the readiness gate.
+
+The stored carry alone is never trusted, and the guard writes nothing at all.
+So `merge-ready` comes off before the call, or at once after a refusal: run
+`lifecycle-labels.sh unpromote` yourself then. Every refusal of the proof is
+exit 17 and names its next step:
+
+| Refusal | Next step |
+| --- | --- |
+| `required-state-missing` | pass the checker state of every required reviewer |
+| `unsettled-cycle` | settle the finding, run a final checker `check`, then call again |
+| `promoted-carry-required` | run `carry` for this head; if it answers that the change moved, return the PR to draft for a fresh review under a follow-up run |
+| `promoted-findings-unsettled` | settle the finding, or return the PR to draft if it needs a change |
+| `promoted-review-owed` | return the PR to draft for a fresh review under a follow-up run: the policy asks Codex for one on every head, or another reviewer's verdict counts only for the exact head it was given on |
+| `promoted-review-unproven` | resolve what it reports, or return the PR to draft for a fresh review under a follow-up run |
+| `promoted-policy-unreadable` | return the PR to draft and use a follow-up run |
+| `promoted-commits-missing` | start the helper from the checkout that holds the commits; if they are missing there, run the `git fetch` it names |
+| `promoted-checkout-outdated` | update the checkout with the commands it names, then repeat the call |
+| `promoted-check-unread` | nothing was sent; repeat the call, and if the same read fails again, stop for owner recovery. For a state lock that no checker holds any more, follow the checker's own message |
+| `promoted-record-mismatch` | pass the record and the state of the same run and of this PR, or stop for owner recovery |
+| `promoted-receipt-missing` | return the PR to draft for a fresh review under a follow-up run. It also meets a run that was promoted on the checker's own receipt at a carried head: the readiness gate would not accept a later head either |
+
+A non-gating finder's state keeps the rules above.
 
 Before sending a catch-up request on a promoted PR (`isDraft == false`),
 `assets/update-branch.sh` fires `track-work/assets/lifecycle-labels.sh unpromote --repo "$repo" --issue <n> --pr <pr> --branch <branch>`
@@ -3422,7 +3484,7 @@ that loops indefinitely:
    commentary before cleanup and stopping. If no round ran, omit `round n/cap`:
    write `skipped (cap 0)` when the cap is 0, or `completed (no round ran)` at
    a positive cap. Still write `Round` with `🏁 stage converged` and the green
-   readiness result. Otherwise fill `Stage` with `🚢 integrate`, the final
+   readiness result. Otherwise fill `Stage` with `🧩 integrate`, the final
    `round n/cap`, `Round` with `🏁 stage converged` and the green readiness
    result, and `Next` with human review followed by the maintainer's merge
    decision.
@@ -3557,7 +3619,7 @@ that loops indefinitely:
 maintainer-blocked stop, post the fixed stage-ledger table in your own
 commentary before the blocker report. If no round ran, omit `round n/cap`:
 write `skipped (cap 0)` when the cap is 0, or `stopped (no round ran)` at a
-positive cap. Otherwise fill `Stage` with `🚢 integrate`, the current
+positive cap. Otherwise fill `Stage` with `🧩 integrate`, the current
 `round n/cap`, `Round` with `⛔ blocked/escalating`, and `Next` with the
 maintainer action that unblocks or decides the work. This requirement also
 covers the timeline-guard stop that necessarily leaves a promoted PR ready.
@@ -3692,10 +3754,14 @@ run's admitted findings and adjudications.
 
 For `update-branch.sh`, pass `--record "<record dir>"` along with every
 `--state`: it refuses run-owned checker state at the head when `--record` is
-omitted. Before any GitHub write it also refuses a terminal unreceipted cycle
-with `integration-receipt-required`. A findings-only receipt for a cycle
-attesting the captured head gets `integration-clean-receipt-required` (also
-exit 17). Admit a clean replay receipt while that head is still current.
+omitted. A given `--record` that holds no readable `run.json` refuses every
+call (`record-unreadable`, exit 17). Before any GitHub write it also refuses
+a terminal unreceipted cycle with `integration-receipt-required`. A
+findings-only receipt for a cycle attesting the captured head gets
+`integration-clean-receipt-required` (also exit 17). Admit a clean replay
+receipt while that head is still current.
+A run that ended by promotion takes no receipt: there the helper proves the
+review again on each call instead (§ "Base reconciliation").
 
 An uncaptured earlier cycle cannot be reconstructed from counters or a later
 carry. If its original reservation and attachment authority remain available

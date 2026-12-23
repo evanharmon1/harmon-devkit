@@ -2903,18 +2903,16 @@ expect_ok "integrate documents denied check-suite boundary and full-window fallb
     sh -c 'grep -qF "Checks: read" "$1" && grep -qF "HTTP 403/404" "$1" &&
         grep -qF "requires_full_window: true" "$1"' sh "$INTEGRATE_SKILL"
 
-# The fixed table and wrapped legend are copied byte-for-byte from the
-# harmon-init AGENTS.md stage-ledger contract. Keep this expectation local so
-# the skills-source tests stay hermetic and catch drift between the two skills.
+# The fixed table is copied byte-for-byte from the harmon-init AGENTS.md
+# stage-ledger contract. Keep this expectation local so the skills-source tests
+# stay hermetic and catch drift between the two skills.
 LEDGER_TABLE_EXPECTED='| 📍 Ledger | |
 |---|---|
 | **Stage** | ⚔️ challenge · **round 2/4** · local (`task challenge`) |
 | **Round** | 🔴 1 P1 open · 🟡 2 P2 deferred · ⚪ 1 P3 noted · ✅ verify green |
 | **Next** | fix P1 → `task verify` → ⚔️ challenge round 3 |'
-LEDGER_LEGEND_EXPECTED='Stage glyphs: 🔨 implement · 🧪 verify · ⚔️ challenge · 🔍 review · 🛡️ security ·
-🏗️ ci · 🚢 integrate. Status glyphs: ✅ clean/green · 🔴 P0/P1 open · 🟡 P2 deferred ·
-⚪ P3 noted · ⏳ waiting on CI or a reviewer · ⛔ blocked/escalating · 🏁 stage
-converged.'
+# The legend's one source is the shared data file; this is the text it generates.
+LEDGER_LEGEND_EXPECTED="$(node "$repo/ai/skills/universal/dev-flow-support/assets/lib/glyph-legend.mjs")"
 LEDGER_TRIGGER_EXPECTED=$'Post it at every
 stage transition, when a round begins or ends, as the concise progress tick
 during a long wait (no re-dumping unchanged command output), and
@@ -2946,17 +2944,11 @@ ledger_table() {
 }
 
 ledger_legend() {
+    # One line, because the prose copy is wrapped and the generated text is not.
     awk '
-        /^Stage glyphs:/ {
-            print
-            getline
-            print
-            getline
-            print
-            getline
-            print
-            exit
-        }
+        /^Stage glyphs:/ { capture = 1 }
+        capture { printf "%s%s", separator, $0; separator = " " }
+        capture && /nothing else\.$/ { exit }
     ' "$1"
 }
 

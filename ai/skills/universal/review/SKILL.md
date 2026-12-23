@@ -619,8 +619,11 @@ no Git history available, the ledger-only fallback requires the same line and an
 untouched file). If that `repeat-of` claim cannot be proven, verification
 corrects it to `new` with the reason recorded rather than blocking publication,
 and a corrected claim never counts as a repeat after a fix. A repeat of a fixed
-finding still requires ledger evidence of that fix and keeps its `unverified`
-outcome when unproven.
+finding, and every `supersedes`, verifies when the cited line, mapped back
+through the later rounds, is proven to come, in the same file, from the fix of
+any finding that verified `repeat-of` links join to the named one, and is
+otherwise corrected in the same way. Such a fix, made in its round or later, also
+proves a repeat of a deferred, declined, or filed finding.
 
 A finding with a path and no line (`line: null`) is valid: receipt, adjudicate
 and publish it like any other; never invent a line. With intact history every
@@ -639,7 +642,7 @@ verified/corrected `payload.findings`. Then append the human table from
 When a retained, already-receipted and adjudicated confidence round stalls
 before publication because its governing verification recorded one or more
 unverified findings (for example shifted-line `original` findings or a
-`repeat-of` claim against a deferred, declined, or filed finding), recover
+`repeat-of` claim against an earlier finding), recover
 publication only through a positively authenticated verifier closure extracted
 from Git — never by letting the lane's branch judge its own evidence, trusting
 a checkout by location, editing receipts, counters, or `verdict.json`, rerunning
@@ -696,10 +699,10 @@ checkout.**
      verification file's flag, establishes the historical base from retained
      `heads.json` without guessing today's default branch, and re-verifies every
      finding of the round under the extracted exit engine. Any ambiguous record
-     or finding that still cannot be verified (including an unprovable
-     `repeat-of` naming an earlier finding with a code-changing disposition such
-     as `fix`) refuses cleanly naming the round or finding and the reason, with
-     no verifier output echoed in error messages.
+     or finding that still cannot be verified (its history is missing or in
+     conflict, or it names an earlier finding of another stage) refuses cleanly
+     naming the round or finding and the reason, with no verifier output echoed
+     in error messages.
 2. **Prepare the fence-alone recovery comment.** Place stdout's `projection`
    object as the ONE fenced JSON block in `<scratch>/round.md` — carrying the
    verified or corrected `passes`, the retained `adjudication`,

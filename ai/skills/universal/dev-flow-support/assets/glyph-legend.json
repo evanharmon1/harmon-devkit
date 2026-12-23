@@ -1,0 +1,37 @@
+{
+  "stages": [
+    { "id": "implement", "glyph": "🔨", "meaning": "implement" },
+    { "id": "verify", "glyph": "🧪", "meaning": "verify" },
+    { "id": "challenge", "glyph": "⚔️", "meaning": "challenge" },
+    { "id": "review", "glyph": "🔍", "meaning": "review" },
+    { "id": "security", "glyph": "🛡️", "meaning": "security" },
+    { "id": "ci", "glyph": "🏗️", "meaning": "ci" },
+    { "id": "integration", "glyph": "🧩", "meaning": "integrate" }
+  ],
+  "status": [
+    { "id": "clean", "glyph": "✅", "meaning": "clean/green" },
+    { "id": "p0_p1_open", "glyph": "🔴", "meaning": "P0/P1 open" },
+    { "id": "p2_deferred", "glyph": "🟡", "meaning": "P2 deferred" },
+    { "id": "p3_noted", "glyph": "⚪", "meaning": "P3 noted" },
+    { "id": "waiting", "glyph": "⏳", "meaning": "waiting on CI or a reviewer" },
+    { "id": "blocked", "glyph": "⛔", "meaning": "blocked/escalating" },
+    { "id": "converged", "glyph": "🏁", "meaning": "stage converged" }
+  ],
+  "lanes": [
+    { "id": "needs_operator", "glyph": "👤", "meaning": "needs the operator" },
+    { "id": "question", "glyph": "❓", "meaning": "question waiting on the operator" },
+    { "id": "merge_ready", "glyph": "🚀", "meaning": "merge-ready" },
+    { "id": "parked", "glyph": "📦", "meaning": "parked" },
+    { "id": "draft", "glyph": "📝", "meaning": "draft PR" },
+    { "id": "quiet", "glyph": "💤", "meaning": "quiet past the stall threshold" },
+    { "id": "past_deadline", "glyph": "⏰", "meaning": "past deadline" },
+    { "id": "behind_base", "glyph": "🔁", "meaning": "behind base" },
+    { "id": "fix_round", "glyph": "🔧", "meaning": "fix round in progress" },
+    { "id": "awaiting_reply", "glyph": "💬", "meaning": "review thread awaiting a reply" },
+    { "id": "held", "glyph": "🧊", "meaning": "held by a limit (gate concurrency, capacity)" },
+    { "id": "carried", "glyph": "♻️", "meaning": "review verdict carried to a new head" },
+    { "id": "usage_limit", "glyph": "🪫", "fallback": "🔋", "meaning": "usage limit reached" },
+    { "id": "merged", "glyph": "🎉", "meaning": "merged" }
+  ],
+  "reserved": { "glyphs": ["🟩", "🟨", "🟥"], "meaning": "file overlap" }
+}
