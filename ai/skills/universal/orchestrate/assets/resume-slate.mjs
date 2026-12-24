@@ -512,7 +512,7 @@ function attentionCards({ facts: { slot, pane, findings }, status, pending, wall
   const blocked = reported('lane-blocked')
   if (blocked) cards.push({ kind: 'blocked', stage: blocked.stage, round: blocked.round, summary: blocked.summary, since: status.updated_at, source: 'lane-status' })
   const asked = reported('decision-request')
-  if (asked) cards.push({ kind: 'question', stage: asked.stage, round: asked.round, request_id: asked.request_id, since: status.updated_at, pane_since: pane.prompt_since ?? null, source: 'lane-status' })
+  if (asked) cards.push({ kind: 'question', stage: asked.stage, round: asked.round, request_id: asked.request_id, summary: status.summary, since: status.updated_at, pane_since: pane.prompt_since ?? null, source: 'lane-status' })
   else if (pane.prompt_since) cards.push({ kind: 'question', request_id: null, since: pane.prompt_since, pane_since: pane.prompt_since, source: pane.source })
   const stages = new Map()
   for (const { stage, P0, P1 } of (findings.gating ?? []).filter(entry => entry.at_cap === true)) {

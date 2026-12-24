@@ -58,8 +58,8 @@
 #     hard kill removes it. Of two watchers on one file, the one that goes on
 #     writes it again with its next poll.
 #   ATTEMPT <agent> <nonce> <owner/repo>:<branch>:<lane label> <minutes>  whose the
-#     agent's pane rows are, and the threshold that raised the stall flag, empty
-#     while none is raised. Only a lane observed in a pane has this row.
+#     agent's pane rows are, and the stall threshold that the pane has exceeded,
+#     empty without a flag or a known one. Only a lane observed in a pane has it.
 #   PROGRESS <agent>:<nonce> <fingerprint> <epoch of the last change> <flag>  1 is a
 #     stall, 2 one that terminal evidence suppresses, 0 none. The fingerprint of a
 #     pane is <digits>:<digits>; a lane without a pane has another one.
@@ -1016,13 +1016,17 @@ observe_pane_progress() {
     elif [ "$stalled" != 1 ] && [ $((now - changed)) -ge $((stall_minutes * 60)) ]; then
         stalled=1
         echo "STALL $lane: no pane change for $(((now - changed) / 60))m"
-        state_set ATTEMPT "$lane" "$nonce" "$repo:$branch:$lane_label" "$stall_minutes"
         state_set PROGRESS "$key" "$fingerprint" "$changed" "$stalled"
         persist_state
     fi
     state_set PROGRESS "$key" "$fingerprint" "$changed" "$stalled"
-    # A raised flag keeps the threshold that raised it, whatever this arm uses.
-    [ "$stalled" = 1 ] || state_set ATTEMPT "$lane" "$nonce" "$repo:$branch:$lane_label"
+    # A raised flag keeps the threshold on record, whatever this arm uses. Without one (just raised, by an older
+    # version, or lost while the pane was not observed) it gets the limit of this arm, once the pane exceeds it.
+    if [ "$stalled" != 1 ]; then
+        state_set ATTEMPT "$lane" "$nonce" "$repo:$branch:$lane_label"
+    elif [ -z "$(state_get ATTEMPT "$lane" detail || true)" ] && [ $((now - changed)) -ge $((stall_minutes * 60)) ]; then
+        state_set ATTEMPT "$lane" "$nonce" "$repo:$branch:$lane_label" "$stall_minutes"
+    fi
 }
 
 observe_prompt() {

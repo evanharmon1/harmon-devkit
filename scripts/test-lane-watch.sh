@@ -2672,6 +2672,12 @@ second_run="events:b-two:a1:evanharmon1/harmon-devkit:$events_report:L-1"
 attempt_poll "$second_run" --stall-minutes 60
 attempt_row "$(printf 'a1\tevanharmon1/harmon-devkit:b-two:L-1\t')"
 assert_count "$events_state" 1 '^PROGRESS[[:space:]]events:a1[[:space:]][0-9]+:[0-9]+[[:space:]]2100004000[[:space:]]1$'
+# It gets the limit of the arm that sees the pane exceed one, and no second event. So does a flag of an older version,
+# or one whose lane was watched without its pane for a while.
+stalls="$(grep -c '^STALL ' "$events_out")"
+attempt_poll "$second_run" --stall-minutes 4
+attempt_row "$(printf 'a1\tevanharmon1/harmon-devkit:b-two:L-1\t4')"
+assert_count "$events_out" "$stalls" '^STALL '
 # Work resumes, then terminal evidence: neither keeps a threshold.
 printf '%s\n' 'more work' >"$fixture_dir/events-pane"
 attempt_poll "$first_run" --stall-minutes 5

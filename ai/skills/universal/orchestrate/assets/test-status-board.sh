@@ -50,6 +50,7 @@ const schemaFixtures = join(tools, 'ai/schemas/fixtures')
 const { chainDigest } = await import(join(assets, '../../dev-flow-support/assets/run-record.mjs'))
 const { buildBriefValues } = await import(join(assets, 'lane-brief-values.mjs'))
 const {
+  CARD_LOOKS,
   GLYPHS,
   LANE_TABLE_COLUMNS,
   PART_ORDER,
@@ -71,6 +72,33 @@ const snapshotTree = dir => readdirSync(dir, { withFileTypes: true })
     : [[join(dir, entry.name), readFileSync(join(dir, entry.name), 'base64')]])
 
 const pass = name => console.log(`  PASS: ${name}`)
+const partsOf = board => board.split(/\n\n(?=\| Lane|```|Links:|Needs you:)/)
+// The cards of a board, read off the drawing: every line is 76 columns wide and begins and ends as the look of its most
+// urgent condition says, nothing in it is wider or narrower than one column, no quote or backslash disturbs a colour that
+// depends on them, and the step is the one in the lane's Next cell.
+const cardsOnBoard = board => [...board.matchAll(/```(\w+)\n([^\n]{1,2}╭[\s\S]*?╯[^\n]*)\n```/g)].map(([, fence, body]) => {
+  const drawn = body.split('\n')
+  const look = Object.values(CARD_LOOKS).find(entry => /╭─ (.*)/.exec(drawn[0])[1].startsWith(entry.title))
+  const lines = drawn.map(line => {
+    assert.equal([...line].length, 76, line)
+    assert.ok(line.startsWith(look.start) && line.endsWith(look.end), line)
+    return line.slice(look.start.length, line.length - look.end.length)
+  })
+  const head = /^╭─ (.*?) ─+(?: ([^─]+) ─)?╮$/.exec(lines[0])
+  assert.ok(head, lines[0])
+  const [, title, model = null] = head
+  for (const line of lines) {
+    if (fence !== 'diff') assert.doesNotMatch(line, fence === 'json' ? /["\\]/ : /["'\\]/)
+    assert.doesNotMatch(line, /[`\p{Extended_Pictographic}\p{Regional_Indicator}\p{M}\p{C}\p{Script=Han}\p{Script=Hiragana}\p{Script=Hangul}\p{Script=Arabic}]|&#?\w+;/u)
+  }
+  assert.equal(fence, look.fence)
+  assert.match(lines.at(-1), /^╰─+╯$/)
+  const text = lines.slice(1, -1).map(line => { assert.match(line, /^│ .* │$/); return line.slice(2, -2).trimEnd() })
+  const [said, step] = text.join(' ').split(/ next: (?!.* next: )/)
+  const ref = /(?:[\w.-]+\/[\w.-]+)?#\d+/.exec(`${title} ${text[0]}`)[0]
+  assert.equal(board.split('\n').find(line => line.startsWith(`| ${ref} `)).split(' | ').at(-1).slice(0, -2).replaceAll('\\', ''), step, `Next of ${ref}`)
+  return { fence, title, model, said, step, lines }
+})
 const EMOJI_RE = /\p{Extended_Pictographic}|\uFE0F|\u200D/u
 
 const runTemplate = readJson(join(schemaFixtures, 'run.schema/valid/fresh-kickoff.json'))
@@ -224,7 +252,12 @@ function seedRun({
 // ---------------------------------------------------------------------------
 // 1. Structural contracts: projection-only source, invariants, rejected flags
 // ---------------------------------------------------------------------------
-assert.deepEqual(PART_ORDER, ['slate-bar', 'lane-table', 'links', 'needs-you'])
+assert.deepEqual(PART_ORDER, ['slate-bar', 'lane-table', 'attention-cards', 'links', 'needs-you'])
+// Every kind of card that the projection can give has a look, and no other.
+const [, givenKinds] = /const CARD_KINDS = \[(.*)\]/.exec(readFileSync(join(assets, 'resume-slate.mjs'), 'utf8'))
+assert.deepEqual(Object.keys(CARD_LOOKS), givenKinds.split(', ').map(kind => kind.slice(1, -1)))
+assert.deepEqual(Object.values(CARD_LOOKS).map(({ title, fence, start, end }) => [title, fence, start, end]), [['BLOCKED', 'diff', '- ', ''], ['QUESTION', 'json', '"', '":'], ['OPEN AT CAP', 'diff', '- ', ''],
+  ['PAST DEADLINE', 'diff', '- ', ''], ['STALLED', 'python', '@ ', ''], ['USAGE PAUSED', 'python', '@ ', '']])
 assert.deepEqual(LANE_TABLE_COLUMNS, ['Lane', 'Model', 'Stage', 'Track', 'PR', 'CI', 'Review', 'Findings', 'Next'])
 assert.equal(SESSION_DEFAULTS.cadence_min, 30)
 assert.equal(GLYPHS.stages.challenge, '⚔️')
@@ -243,7 +276,7 @@ pass('constants, projection-only source, single reliability predicate, and --sty
 //    ended run, title ref, read-only, golden snapshot
 // ---------------------------------------------------------------------------
 const mainRepo = createRepo('main-slate', [
-  'main', 'feat/101-challenge', 'feat/102-integ', 'feat/103-promoted', 'feat/104-capped', 'feat/105-queued', 'feat/106-parked',
+  'main', 'feat/101-challenge', 'feat/102-integ', 'feat/103-promoted', 'feat/104-capped', 'feat/105-queued', 'feat/106-parked', 'feat/108-late',
 ])
 // Lane 102's branch moved on after its integrator pass.
 mainRepo.git('checkout', '-q', 'feat/102-integ')
@@ -261,12 +294,14 @@ const mainIssues = [
   { number: 105, title: 'Queued next task', url: 'https://github.com/acme/demo/issues/105', verdict: 'valid', candidate_files: ['f.js'], blocked_by: [] },
   { number: 106, title: 'Parked behind the head', url: 'https://github.com/acme/demo/issues/106', verdict: 'handed-off', pr: 306, candidate_files: ['g.js'], blocked_by: [] },
   { number: 107, title: 'Delivery without a lane', url: 'https://github.com/acme/demo/issues/107', verdict: 'valid', pr: 307, candidate_files: ['h.js'], blocked_by: [] },
+  { number: 108, title: '(orchestrate): Move the lock file next to the plan it belongs to', url: 'https://github.com/acme/demo/issues/108', verdict: 'valid', candidate_files: ['i.js'], blocked_by: [] },
 ]
 const mainLanes = [
   { lane: 'lane-101', issue: 101, branch: 'feat/101-challenge', run_id: 'run-101', fence: ['b.js'], expansions: [] },
   { lane: 'lane-102', issue: 102, branch: 'feat/102-integ', run_id: 'run-102', fence: ['c.js'], expansions: [] },
   { lane: 'lane-104', issue: 104, branch: 'feat/104-capped', run_id: 'run-104', fence: ['e.js'], expansions: [] },
   { lane: 'lane-105', issue: 105, branch: 'feat/105-queued', run_id: 'run-105', fence: ['f.js'], expansions: [] },
+  { lane: 'lane-108', issue: 108, branch: 'feat/108-late', run_id: 'run-108', fence: ['i.js'], expansions: [] },
 ]
 const mainPlanDoc = makePlanDoc({
   slateId: mainSlateId, at: '2026-12-20T09:00:00Z', baseSha: mainRepo.baseHead, repo: 'acme/demo',
@@ -308,6 +343,12 @@ seedRun({
   repoCtx: mainRepo, slateId: mainSlateId, plan: mainPlan, lane: mainLanes[2],
   stage: 'challenge', adjudicated: { challenge: 5 }, outcome: 'capped',
 })
+// Two conditions at once: a P1 open at the cap, and past its deadline.
+seedRun({
+  repoCtx: mainRepo, slateId: mainSlateId, plan: mainPlan, lane: mainLanes[4],
+  stage: 'challenge', adjudicated: { challenge: 5 }, findings: { 'challenge-r5': [['P1', 'fix'], ['P1', 'fix']] }, model: 'claude-opus-5-6', startedAt: '2026-12-20T02:00:00Z',
+  status: { state: 'working', stage: 'challenge', round: 5 },
+})
 
 const beforeSnapshot = snapshotTree(mainRepo.root)
 const mainProj = loadSlateProjection({ slateId: mainSlateId, repoRoot: mainRepo.repo, now: mainNow })
@@ -315,12 +356,16 @@ assert.deepEqual(mainProj.blockers, [], `main fixture should have zero blockers:
 const mainBoard = renderStatusBoard({ slateId: mainSlateId, repoRoot: mainRepo.repo, now: mainNow })
 assert.deepEqual(snapshotTree(mainRepo.root), beforeSnapshot, 'status-board.mjs must be strictly read-only')
 
-const blocks = mainBoard.split('\n\n')
-assert.equal(blocks.length, 4)
+const blocks = partsOf(mainBoard)
+assert.equal(blocks.length, 6, 'the bar, the table, two cards, the links and what needs you')
+assert.deepEqual(cardsOnBoard(mainBoard).map(({ fence, title, model, said, step }) => [fence, title, model, said, step]), [
+  ['json', 'QUESTION · #101 Add board follow-up to #42', 'claude-opus-5-6', 'DR-101-push: fixture decision-request in challenge round 2, since 10:00 UTC', 'answer DR-101-push (live check)'],
+  ['diff', 'OPEN AT CAP · PAST DEADLINE · #108 Move the lock…', 'claude-opus-5-6', '2 P1 open in challenge, cap reached at 5 of 5 rounds deadline 10:00 UTC passed (limit 480m)', 'decide: more rounds, split, or stop'],
+])
 assert.match(blocks[0], /^```text\n[\s\S]+\n```$/)
 assert.ok(!EMOJI_RE.test(blocks[0]))
 // The total holds the ledger (1+1) and the counters each other run's last pass receipted; no run is left out.
-assert.match(blocks[0], /1\/8 done · lanes 2\/4 recorded · in-flight 5\/4 recorded · 1h30m · Codex 3 \(\+1 exempt\)/)
+assert.match(blocks[0], /1\/9 done · lanes 3\/4 recorded · in-flight 6\/4 recorded · 1h30m · Codex 3 \(\+1 exempt\)/)
 assert.doesNotMatch(blocks[0], /merged/i)
 assert.match(blocks[0], / · watcher unknown\n/, 'no watcher file is not a healthy watcher')
 assert.match(blocks[1], /^\| Lane \| Model \| Stage \| Track \| PR \| CI \| Review \| Findings \| Next \|/)
@@ -332,12 +377,13 @@ assert.match(blocks[1], /\| #105 Queued next task \| - \| ⏳ queued \| ○○�
 assert.match(blocks[1], /\| #106 Parked behind the head \| unknown \| 📦 parked \| ●●●●●◉ \| #306 \| ✅ pass \| ✅ clean ♻️ \| none \| wait in the merge queue \|/)
 assert.match(blocks[1], /\| #107 Delivery without a lane \| unknown \| no lane entry \| unknown \| #307 \| unknown \| unknown \| unknown \| check the delivery \(live check\) \|/)
 for (const row of blocks[1].split('\n')) assert.equal(row.replaceAll('\\|', '').split('|').length, LANE_TABLE_COLUMNS.length + 2, row)
-assert.doesNotMatch(mainBoard, /wall-clock|deadline/i, 'a parked lane is never past its deadline')
+assert.doesNotMatch(mainBoard, /wall-clock/i)
+assert.ok(!mainProj.checkpoint.cards.some(card => card.lane === 'lane-106'), 'a parked lane is never past its deadline')
 assert.doesNotMatch(mainBoard, /\bdispatch\b/i, 'board must never say dispatch (r2-7)')
-assert.match(blocks[2], /Issue #42: https:\/\/github\.com\/acme\/demo\/issues\/42/)
-assert.match(blocks[2], /PR #303: https:\/\/github\.com\/acme\/demo\/pull\/303/)
-assert.doesNotMatch(blocks[3], /\bmerge\b/i)
-assert.match(blocks[3], /promoted PR #303 \(#103\): live check required — https:\/\/github\.com\/acme\/demo\/pull\/303/)
+assert.match(blocks[4], /Issue #42: https:\/\/github\.com\/acme\/demo\/issues\/42/)
+assert.match(blocks[4], /PR #303: https:\/\/github\.com\/acme\/demo\/pull\/303/)
+assert.doesNotMatch(blocks[5], /\bmerge\b/i)
+assert.match(blocks[5], /promoted PR #303 \(#103\): live check required — https:\/\/github\.com\/acme\/demo\/pull\/303/)
 
 const snapFile = join(fixturesDir, 'reduced-board.snap.txt')
 if (process.env.UPDATE_SNAPSHOTS === '1') save(snapFile, `${mainBoard}\n`)
@@ -410,13 +456,13 @@ const driftBoard = renderStatusBoard({ slateId: driftSlateId, repoRoot: driftRep
 // An unreliable status makes Stage and Track unknown; Findings keeps its own source and stays stated.
 assert.match(driftBoard, /\| #201 Stale head lane \| unknown \| unknown \| unknown \| none \| unknown \| unknown \| none \| verify live state \|/)
 assert.match(driftBoard, /\| #202 Conflicting stage lane \| unknown \| unknown \| unknown \| none \| unknown \| unknown \| none \| verify live state \|/)
-assert.match(driftBoard, /\| #203 Scope changed caps lane \| unknown \| unknown \| unknown \| none \| unknown \| unknown \| none \| verify live state \|/)
+assert.match(driftBoard, /\| #203 Scope changed caps lane \| unknown \| unknown \| unknown \| none \| unknown \| unknown \| none \| answer DR-203-asked \(live check\) \|/)
 assert.match(driftBoard, /live check required \(#201\): stale-head/)
 assert.match(driftBoard, /live check required \(#202\): status-stage-mismatch/)
 assert.match(driftBoard, /live check required \(#203\): scope-changed \(caps\)/)
 assert.doesNotMatch(driftBoard, /DR-202-answered|stale blocked summary|question \(#20|blocked \(#201\)/)
 // The status of lane 203 names the current head and stage, so its question holds although its brief is out of date (#2526).
-assert.match(driftBoard, /\nQUESTION +#203  DR-203-asked \(challenge, since 2026-12-20T10:00:00Z\)\n```/)
+assert.deepEqual(cardsOnBoard(driftBoard).map(({ title, said, step }) => [title, said, step]), [['QUESTION · #203 Scope changed caps lane', 'DR-203-asked: fixture decision-request in challenge, since 10:00 UTC', 'answer DR-203-asked (live check)']])
 pass('unreliable lane invariant suppresses doubtful decisions/summaries and marks disputed cells unknown (r2-2, r2-9)')
 
 // ---------------------------------------------------------------------------
@@ -438,7 +484,11 @@ seedRun({
 const noRepoBoard = renderStatusBoard({ slateId: noRepoPlanDoc.slate_id, repoRoot: noRepoCtx.repo, now: '2026-08-29T10:00:00Z' })
 assert.match(noRepoBoard, /\| #935 /)
 assert.match(noRepoBoard, /\| #936 .* \| waits: wave 2 not released \|/)
-assert.match(noRepoBoard, /Needs you: none$/)
+// A lane works and no watcher is known to run: that nothing is stalled is then not known either. Beside a healthy one, none is none.
+assert.match(noRepoBoard, /Needs you:\n- stalled, usage and pane-prompt cards are not known: no watcher is known to run, arm it$/)
+const quiet = loadSlateProjection({ slateId: noRepoPlanDoc.slate_id, repoRoot: noRepoCtx.repo, now: '2026-08-29T10:00:00Z' })
+quiet.checkpoint.watcher_health = { state: 'healthy', age_seconds: 60 }
+assert.match(renderBoardFromProjection(quiet), /Needs you: none$/)
 pass('plan with no repo field renders cleanly and emits Needs you: none when quiet')
 
 // ---------------------------------------------------------------------------
@@ -583,8 +633,8 @@ assert.doesNotMatch(multiBoard, /Issue org\/beta#77:/)
 assert.doesNotMatch(multiBoard, /#7789?…/)
 assert.match(multiBoard, /Issue org\/alpha#77890: https:\/\/github\.com\/org\/alpha\/issues\/77890/)
 // r2-11: untrusted Markdown & angle brackets escaped in titles; a summary stands in the card's fence, where they are plain text
-assert.doesNotMatch(multiBoard.replace(/```text\n[\s\S]*?\n```/g, ''), /<b>|<img src=x>|\[a\]\(|\[bad\]\(/)
-assert.match(multiBoard, /```text\nBLOCKED  org\/beta#10  See <img src=x> \[bad\]\(https:\/\/evil\.example\) and org\/alpha#10 \(integration, since\n {22}2026-12-20T10:00:00Z\)\n```/)
+assert.doesNotMatch(multiBoard.replace(/```\w+\n[\s\S]*?\n```/g, ''), /<b>|<img src=x>|\[a\]\(|\[bad\]\(/)
+assert.deepEqual(cardsOnBoard(multiBoard).map(({ title, said }) => [title, said]), [['BLOCKED · org/beta#10 [a](x) ![i](y) <b>z</b> | *em*', 'See <img src=x> [bad](https://evil.example) and org/alpha#10 in integration, since 10:00 UTC']])
 pass('multi-repo qualification (r2-10), bare-ref row-repo invariant (r2-4), untruncated links with no partial ref (r2-12), and untrusted escaping (r2-11)')
 
 // ---------------------------------------------------------------------------
@@ -597,7 +647,7 @@ assert.match(statusBoardSection, /assets\/status-board\.mjs/)
 assert.match(statusBoardSection, /dev-flow-monitor\.sh resume/)
 assert.match(statusBoardSection, /status_board_cadence_minutes/)
 assert.doesNotMatch(statusBoardSection, /--style|cards-only|table-only/i)
-assert.match(statusBoardSection, /cards come first, in one fenced block/)
+assert.match(statusBoardSection, /Attention cards — one drawn box for each lane/)
 pass('projection parity and orchestrate SKILL.md contract verified')
 
 // ---------------------------------------------------------------------------
@@ -618,7 +668,7 @@ assert.doesNotMatch(endedBoard, /promoted PR #303/, 'a merged pull request needs
 assert.match(endedBoard, /\| #106 .* \| #306 closed \| .* \| maintainer decides on the closed PR \|/)
 assert.match(endedBoard, /\| #107 .* \| #307 closed \| .* \| maintainer decides on the closed PR \|/)
 for (const [number, issue] of [[306, 106], [307, 107]]) assert.match(endedBoard, new RegExp(`closed PR #${number} \\(#${issue}\\): closed without a merge.* — https://github\\.com/acme/demo/pull/${number}`))
-assert.match(endedBoard, /in-flight 2\/4 recorded/, 'only the two working lanes are still in flight')
+assert.match(endedBoard, /in-flight 3\/4 recorded/, 'only the three working lanes are still in flight')
 // The undecided count is itself a fact: when it cannot be read, the cell does not read as none.
 save(join(mainRepo.root, 'runs/run-102/passes/integration-r1-integrator.json'), '{cut')
 // A fix request waits for a promoted lane whose last run is long over.
@@ -662,7 +712,7 @@ const queueStatus = join(mainRepo.root, 'runs/run-106/lane-status-a1.json')
 save(queueStatus, { ...readJson(queueStatus), state: 'decision-request', request_id: 'DR-6' })
 const reservedBoard = boardNow()
 assert.match(reservedBoard, /\| #106 .* \| 📦 parked \| .* \| answer DR-6 \(live check\) \|/)
-assert.match(reservedBoard, /\nQUESTION +#106  DR-6 \(integration, /)
+assert.match(cardsOnBoard(reservedBoard).find(card => card.title.startsWith('QUESTION · #106 ')).said, /^DR-6: fixture handoff in integration, since /)
 assert.doesNotMatch(reservedBoard, /first in the queue|then promote/)
 assert.match(reservedBoard, /\| #103 .* \| 🔧 fix pending \| .* \| reconcile reservation \(live check\) \|/)
 assert.match(reservedBoard, /unreconciled reservation \(#103\): push-9/)
@@ -719,7 +769,7 @@ const seedCard = (name, options = {}) => seedRun({ repoCtx: cardRepo, slateId: c
   ...(deliveredCards[name] ? { stage: 'integration', status: { state: 'handoff', stage: 'integration', round: 0 }, pr: { number: deliveredCards[name], url: `https://github.com/acme/cards/pull/${deliveredCards[name]}` } } : {}), ...options })
 for (const name of ['stalled', 'prompted', 'paused', 'parked', 'otherBranch', 'earlierRun', 'quiet']) seedCard(name)
 // Its brief is older than the plan's caps, which does not make its question go away.
-seedCard('asking', { status: { state: 'decision-request', request_id: 'DR-703', stage: 'implement', round: 0 }, mutateBrief: envelope => { envelope.caps = { ...envelope.caps, challenge: 9 } } })
+seedCard('asking', { status: { state: 'decision-request', request_id: 'DR-703', stage: 'implement', round: 0, summary: 'Push "it" \\ ``` #43 or\u{7} wait?' }, mutateBrief: envelope => { envelope.caps = { ...envelope.caps, challenge: 9 } } })
 seedCard('blocked', { status: { state: 'blocked', stage: 'implement', round: 0, summary: hostile } })
 seedCard('capped', { stage: 'challenge', status: { state: 'working', stage: 'challenge', round: 2 }, adjudicated: { challenge: 2 }, findings: { 'challenge-r2': [['P1', 'fix'], ['P2', 'fix']] } })
 seedCard('late', { startedAt: '2026-10-20T09:00:00Z' })
@@ -792,30 +842,63 @@ const paneOf = (projection, name) => projection.lanes.find(entry => entry.lane =
 assert.deepEqual([paneOf(cardProjection, 'parked').agent, paneOf(cardProjection, 'parked').stalled.threshold_minutes], ['herdr-parked', 10], 'the flag of the parked lane is raised')
 assert.match(paneOf(cardProjection, 'otherBranch').reason, /observes 0 panes for this attempt/)
 assert.match(paneOf(cardProjection, 'earlierRun').reason, /before this run started/)
-const [cardBar, , , cardNeeds] = cardBoard.split('\n\n')
-assert.match(cardBar, / · watcher healthy \(12m\)\n/)
-const [heading, open, ...fenced] = cardNeeds.split('\n')
-const cardLinesOf = lines => lines.slice(0, lines.indexOf('```'))
-assert.deepEqual([heading, open], ['Needs you:', '```text'])
-assert.deepEqual(cardLinesOf(fenced), [
+const cardParts = partsOf(cardBoard)
+assert.match(cardParts[0], / · watcher healthy \(last heartbeat 12m ago\)\n/)
+// One box for a lane, in its own fence between the table and the links, by urgency; what each says and asks for.
+assert.deepEqual(cardParts.map(part => part.includes('╭─') ? 'card' : part.slice(0, 5)), ['```te', '| Lan', ...Array(9).fill('card'), 'Links', 'Needs'])
+const toMore = 'decide: more rounds, split, or stop'
+assert.deepEqual(cardsOnBoard(cardBoard).map(({ fence, title, said, step }) => [fence, title, said, step]), [
   // The whole reason, wrapped: 30 times "and more", however long it is.
-  `BLOCKED        #704  needs a hand with #42 1 ~~~${' and more'.repeat(8)}`,
-  ...Array(2).fill(`${' '.repeat(21)}${Array(11).fill('and more').join(' ')}`),
-  `${' '.repeat(21)}(implement, since 2026-12-20T10:00:00Z)`,
-  'QUESTION       #702  its pane waits for input since 2026-12-20T10:00:00Z',
-  'QUESTION       #703  DR-703 (implement, since 2026-12-20T10:00:00Z)',
-  'OPEN AT CAP    #705  1 P1 in challenge, cap reached at 2/2 rounds',
-  'OPEN AT CAP    #713  1 P0 in integration, cap reached at 1/1 cycles',
-  'OPEN AT CAP    #714  1 P1 in challenge, cap reached at 2/2 rounds',
-  `PAST DEADLINE  #706  deadline ${cardProjection.lanes.find(entry => entry.lane === 'lane-706').checkpoint.wall_clock.deadline} passed (limit ${cardPlan.policy.caps.wall_clock_min}m)`,
-  'STALLED        #701  no pane change for 12m (limit 10m)',
-  'USAGE PAUSED   #707  the usage limit of its model is reached',
+  ['diff', 'BLOCKED · #704 Card blocked', `needs a hand with #42 1 ~~~${' and more'.repeat(30)} in implement, since 10:00 UTC`, 'answer the lane (live check)'],
+  ['json', 'QUESTION · #702 Card prompted', 'its pane waits for input since 10:00 UTC', 'answer the prompt in its pane'],
+  ['json', 'QUESTION · #703 Card asking', "DR-703: Push 'it' / #43 or wait? in implement, since 10:00 UTC", 'answer DR-703 (live check)'],
+  ['diff', 'OPEN AT CAP · #705 Card capped', '1 P1 open in challenge, cap reached at 2 of 2 rounds', toMore],
+  ['diff', 'OPEN AT CAP · #713 Card cycles', '1 P0 open in integration, cap reached at 1 of 1 cycles', toMore],
+  ['diff', 'OPEN AT CAP · #714 Card failedRound', '1 P1 open in challenge, cap reached at 2 of 2 rounds', toMore],
+  ['diff', 'PAST DEADLINE · #706 Card late', `deadline 2026-10-20 17:00 UTC passed (limit ${cardPlan.policy.caps.wall_clock_min}m)`, 'decide: more time, or stop'],
+  ['python', 'STALLED · #701 Card stalled', 'no pane change for 12m (limit 10m)', 'one nudge, then relaunch from the brief'],
+  ['python', 'USAGE PAUSED · #707 Card paused', 'the usage limit of its model is reached', 'wait for the limit to reset, or decide on another model'],
 ])
-assert.equal(cardNeeds.split('```').length, 3, 'nothing ends the fence early')
-assert.doesNotMatch(cardLinesOf(fenced).join('\n'), /\p{Extended_Pictographic}|\p{Regional_Indicator}|\p{Variation_Selector}|\p{Me}|\p{Cf}|(?!\n)\p{Cc}/u)
-// A condition is listed once: the card stays and the line under it goes, but its reference still has a link.
-const cardRest = cardNeeds.split('```\n')[1]
-assert.doesNotMatch(cardRest, /DR-703|question \(|blocked \(|needs a hand|wall-clock-expired|\(#706\)/)
+// Needs you points to each card once, with the URL, and says nothing of it again.
+const cardRest = cardParts.at(-1)
+assert.doesNotMatch(cardRest, /DR-703|question \(|blocked \(|needs a hand|wall-clock-expired|budget-exhausted|not known/)
+for (const issue of [701, 702, 703, 704, 705, 706, 707, 713, 714]) assert.equal(cardRest.split('\n').filter(line => new RegExp(`^- see the card \\(#${issue}\\) — https://github\\.com/acme/cards/(issues/${issue}|pull/8${issue % 100})$`).test(line)).length, 1, `${issue}`)
+// The edge holds whatever stands in a title, a model or a reason, and with every condition a lane can have at once.
+const drawnWith = change => {
+  const altered = structuredClone(cardProjection)
+  change(altered.lanes.find(entry => entry.lane === 'lane-704'), altered.checkpoint)
+  return cardsOnBoard(renderBoardFromProjection(altered)).find(card => card.said.includes('needs a hand') || card.title.includes('704'))
+}
+const titled = (title, model) => drawnWith(lane => { lane.issue.title = title; lane.facts.model = { model } })
+assert.deepEqual([titled('漢字 テスト for the docs', 'claude-opus-5-6')].map(({ title, model }) => [title, model]), [['BLOCKED · #704 ?? ??? for the docs', 'claude-opus-5-6']])
+assert.deepEqual([titled(`(a scope): ${'long words '.repeat(20)}`, 'claude-opus-5-6')].map(({ title, model }) => [title, model]), [['BLOCKED · #704 long words long words long words…', 'claude-opus-5-6']])
+assert.equal(titled('Cafe\u{301} \u{FF21}\u{FF22} &copy; &#27 \u{1F6A8} \u{5D0}', 'gpt-6').title, 'BLOCKED · #704 Café AB & copy; & #27 ?')
+assert.equal(titled('x'.repeat(200), undefined).model, null)
+assert.deepEqual([titled('Short', 'm'.repeat(90))].map(({ title, model }) => [title, model]), [['BLOCKED · #704 Short', null]])
+// An apostrophe opens a string in the language that colours a stalled lane: it could run on into the next lines.
+const quoted = structuredClone(cardProjection)
+quoted.lanes.find(entry => entry.lane === 'lane-701').issue.title = 'The lane\'s "own" C:\\ map'
+assert.ok(cardsOnBoard(renderBoardFromProjection(quoted)).some(card => card.title === 'STALLED · #701 The lane’s ’own’ C:/ map'))
+// An open reservation comes before any answer, and a stall changes nothing but waiting: the card and the cell say so.
+const stepWith = (name, action) => {
+  const altered = structuredClone(cardProjection)
+  altered.lanes.find(entry => entry.lane === name).checkpoint.next.action = action
+  return cardsOnBoard(renderBoardFromProjection(altered)).find(card => card.title.includes(name.slice(5))).step
+}
+assert.equal(stepWith('lane-704', 'reconcile-reservation'), 'reconcile reservation (live check)')
+assert.equal(stepWith('lane-701', 'run-integration'), 'run integration (live check)')
+const every = drawnWith((lane, checkpoint) => {
+  lane.issue.repo = 'an-owner-with-a-name/a-repository-with-one-too'
+  checkpoint.cards = [...checkpoint.cards.filter(card => ['lane-704', 'lane-702'].includes(card.lane)), ...['findings-at-cap', 'past-deadline', 'usage-paused'].map(kind => checkpoint.cards.find(card => card.kind === kind))]
+    .map(card => ({ ...card, run_id: 'run-704' }))
+})
+assert.equal(every.title, 'BLOCKED · QUESTION · OPEN AT CAP · PAST DEADLINE · USAGE PAUSED')
+assert.match(every.said, /^an-owner-with-a-name\/a-repository-with-one-too#704 Card blocked needs a hand /)
+assert.match(cardBoard, /- Issue #43: https:\/\/github\.com\/acme\/cards\/issues\/43/)
+// A spent budget that no card names keeps its line: of another stage, or of the agent runs.
+const spent = structuredClone(cardProjection)
+spent.lanes.find(entry => entry.lane === 'lane-705').checkpoint.conditions = [{ kind: 'budget-exhausted', stage: 'challenge' }, { kind: 'budget-exhausted', stage: 'agent-runs' }]
+assert.match(renderBoardFromProjection(spent), /live check required \(#705\): budget-exhausted — /)
 assert.match(cardRest, /live check required \(#703\): scope-changed \(caps\)/)
 assert.match(cardBoard, /- Issue #42: https:\/\/github\.com\/acme\/cards\/issues\/42/)
 assert.match(cardBoard, /\| #709 .* \| 🏁 promoted \| ●●●●●● \| #809 \| .* \| waits for the maintainer's merge \(live check\) \|/)
@@ -825,10 +908,9 @@ assert.deepEqual(cardProjection.unwatched, [])
 // A lane status has no bound, so a text beyond any reason says where its rest is; a word longer than a line is cut in pieces.
 const endless = structuredClone(cardProjection)
 endless.checkpoint.cards = [{ ...endless.checkpoint.cards[0], summary: `${'x'.repeat(250)} ${'on and '.repeat(400)}` }]
-const endlessLines = cardLinesOf(renderBoardFromProjection(endless).split('Needs you:\n```text\n')[1].split('\n'))
-assert.deepEqual(endlessLines.slice(0, 3).map(line => line.slice(15)), ['x'.repeat(100), 'x'.repeat(100), `${'x'.repeat(50)} ${'on and '.repeat(7).trim()}`])
-assert.match(endlessLines.map(line => line.slice(15)).join(' '), /on…? \(the rest is in the lane status file\) \(implement, since /)
-assert.ok(endlessLines.every(line => line.length <= 115))
+const [endlessCard] = cardsOnBoard(renderBoardFromProjection(endless))
+assert.ok(endlessCard.said.startsWith(`${`${'x'.repeat(70)} `.repeat(3)}${'x'.repeat(40)} on and `), endlessCard.said.slice(0, 260))
+assert.match(endlessCard.said, / (on|and)… \(the rest is in the lane status file\) in implement, since /)
 
 // Health: two intervals without a heartbeat, a heartbeat of the future, none, an ended watcher, and no file at all.
 planCards(['stalled', 'asking', 'paused'])
@@ -840,7 +922,9 @@ const healthOf = (now, state = written) => {
   else save(stateFile, state)
   const { board, kinds } = cardsAt(now)
   save(stateFile, written)
-  return [board.match(/ · watcher (.*)\n/)[1], kinds]
+  const [, word, age] = / · watcher (\w+)(?: \(last heartbeat (\w+) ago\))?\n/.exec(board)
+  assert.equal(board.includes('pane-prompt cards are not known'), word !== 'healthy')
+  return [`${word}${age ? ` (${age})` : ''}`, kinds]
 }
 const without = kind => written.split('\n').filter(line => !line.startsWith(`${kind}\t`)).join('\n')
 assert.deepEqual(healthOf('2026-12-20T10:29:59Z'), ['healthy (29m)', everyCard])
@@ -862,17 +946,22 @@ watchAt('2026-12-20T10:13:00Z', { status: { prompted: 'blocked', asking: 'blocke
 const rearmed = cardsAt('2026-12-20T10:13:00Z')
 assert.deepEqual(rearmed.kinds, everyCard.slice(0, -1))
 // A heartbeat with every poll counts as one of a minute.
-assert.match(rearmed.board, / · watcher healthy \(0m\)\n/)
+assert.match(rearmed.board, / · watcher healthy \(last heartbeat 0m ago\)\n/)
 assert.deepEqual(healthOf('2026-12-20T10:15:00Z', readFileSync(stateFile, 'utf8')), ['stale (2m)', statusCards])
-assert.match(rearmed.board, /STALLED +#701  no pane change for 13m \(limit 10m\)/)
-assert.match(rearmed.board, /QUESTION +#703  DR-703 \(implement, since 2026-12-20T10:00:00Z\); its pane waits for input as well/)
+assert.deepEqual(cardsOnBoard(rearmed.board).map(card => card.said), ["DR-703: Push 'it' / #43 or wait? in implement, since 10:00 UTC its pane waits for input as well", 'no pane change for 13m (limit 10m)'])
 // The pane is gone, or only GitHub is watched from now on: what the watcher saw in it before is no state of the lane.
 watchAt('2026-12-20T10:14:00Z', { status: { stalled: null } })
 assert.match(paneOf(cardsAt('2026-12-20T10:14:00Z').projection, 'stalled').reason, /agent herdr-stalled is gone/)
-watchAt('2026-12-20T10:15:00Z', { specs: [cardSpecs[0].replace(/\/nonexistent.*/, 'cloud')] })
+const cloudSpecs = ['stalled', 'asking', 'paused'].map(name => `${cardLanes[name].lane}:${cardLanes[name].branch}:a1:acme/cards:cloud`)
+watchAt('2026-12-20T10:15:00Z', { specs: cloudSpecs })
 const unobserved = cardsAt('2026-12-20T10:15:00Z')
 assert.deepEqual(unobserved.kinds, statusCards)
 assert.match(paneOf(unobserved.projection, 'asking').reason, /observes 0 panes for this attempt/)
+// Its pane is watched again, still unchanged: the stall that was flagged before is back, with the limit of this arm.
+assert.doesNotMatch(watchAt('2026-12-20T10:16:00Z', { options: ['--stall-minutes', '15'] }), /STALL herdr-stalled/)
+const observed = cardsAt('2026-12-20T10:16:00Z')
+assert.deepEqual(observed.kinds, [...statusCards, 'stalled lane-701'])
+assert.equal(cardsOnBoard(observed.board).at(-1).said, 'no pane change for 16m (limit 15m)')
 // An ended pull request leaves one thing to do, and Next says it.
 planCards(['cycles'])
 save(stateFile, `TERMINAL\tacme/cards#813\tCLOSED:${cardRepo.baseHead}\t\n`)
