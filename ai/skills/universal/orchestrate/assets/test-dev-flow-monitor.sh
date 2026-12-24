@@ -2070,7 +2070,7 @@ const cases = [
   // A pointer that names another run is not a retired one: that promoted lane is still refused.
   [{ set: () => { promotedForeign(); save(pointerFor(lanes.foreign), { ...json(pointerFor(lanes.foreign)), run_id: 'run-of-somebody-else' }) }, see: seen => {
     assert.match(seen.blockers.find(item => item.lane === 'foreign').reason, /lacks a matching kickoff-pinned registry revision/)
-    assert.equal(seen.watcher, null)
+    assert.deepEqual([seen.watcher, seen.unwatched.map(item => item.lane)], [null, ['foreign']])
   }, undo: () => save(pointerFor(lanes.foreign), { ...json(pointerFor(lanes.foreign)), run_id: lanes.foreign.run_id }) }],
   [promotedSecond(true, ['take-queue-turn', 'record-merge']),
     { set: () => { save(parkedStatus, { ...handedOff, state: 'decision-request', request_id: 'DR-9' }); save(parkedFile, { ...parkedRun, interventions: [{ kind: 'asked', at: '2026-08-29T10:01:00Z', note: 'answered DR-9: go on' }] }) },

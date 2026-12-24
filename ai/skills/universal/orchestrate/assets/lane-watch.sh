@@ -49,23 +49,23 @@
 # This watcher never writes through gh or herdr.
 #
 # Reader contract of --state-file, for readers such as resume-slate.mjs. One row
-# per line, fields separated by a tab: kind, key, value, extra, detail. A reader
-# ignores a kind it does not know and treats a row of another shape as missing.
-#   HEARTBEAT run <epoch>            the last heartbeat (or the first poll)
-#   CADENCE   run <minutes>          this watcher's heartbeat interval
-#   ATTEMPT   <agent> <nonce> <owner/repo>:<branch>:<lane label> <minutes>
-#                                    the attempt that the agent's pane rows belong
-#                                    to; minutes is the threshold that raised the
-#                                    stall flag, and empty while none is raised.
-#                                    Only a lane observed in a pane has this row.
-#   PROGRESS  <agent>:<nonce> <fingerprint> <epoch of the last pane change> <flag>
-#                                    flag 1 is a stall, 2 one that terminal evidence
-#                                    suppresses, 0 none. A lane without a pane has a
-#                                    row too; its fingerprint is not <digits>:<digits>.
-#   PROMPT    <agent>:<nonce> <epoch first seen> <epoch last reported>
-#   USAGE     <agent> <0|1>          read together with PROGRESS, never without it
-#   AGENT     <agent> <state>        absent: the agent is gone, its pane rows are old
-# Rows of an earlier attempt are not removed, so an agent name alone proves nothing.
+# per line, fields separated by a tab. A reader ignores a kind it does not know,
+# and a row of another shape is missing. Rows of an earlier attempt stay, so an
+# agent name alone proves nothing.
+#   HEARTBEAT run <epoch>  the last heartbeat (or the first poll)
+#   CADENCE run <minutes>  the heartbeat interval, 0 for every poll. Only a watcher
+#     that runs has this row: its first save writes it, and every way out but a
+#     hard kill removes it. Of two watchers on one file, the one that goes on
+#     writes it again with its next poll.
+#   ATTEMPT <agent> <nonce> <owner/repo>:<branch>:<lane label> <minutes>  whose the
+#     agent's pane rows are, and the threshold that raised the stall flag, empty
+#     while none is raised. Only a lane observed in a pane has this row.
+#   PROGRESS <agent>:<nonce> <fingerprint> <epoch of the last change> <flag>  1 is a
+#     stall, 2 one that terminal evidence suppresses, 0 none. The fingerprint of a
+#     pane is <digits>:<digits>; a lane without a pane has another one.
+#   PROMPT <agent>:<nonce> <epoch first seen> <epoch last reported>
+#   USAGE <agent> <0|1>  read together with PROGRESS, never without it
+#   AGENT <agent> <state>  absent: the agent is gone, its pane rows are old
 set -u
 
 usage() {
@@ -381,6 +381,15 @@ save_state() {
         printf 'WALLCLOCK\trun\t%s\t%s\n' "$warned" "$deadline"
     } >"$state_tmp" || return 1
     mv "$state_tmp" "$state_file" 2>/dev/null || return 1
+    cadence_saved=1
+}
+
+cadence_saved=0
+finish() { # every way out; edits the file as it was saved, so nothing unsaved is recorded
+    rm -rf "$read_dir"
+    [ "$cadence_saved" -eq 0 ] ||
+        { grep -v '^CADENCE' "$state_file" >"$state_file.tmp.$$" && mv "$state_file.tmp.$$" "$state_file"; } 2>/dev/null ||
+        rm -f "$state_file.tmp.$$"
 }
 
 persist_state() {
@@ -639,7 +648,7 @@ observation_record_failure() {
 # Read scratch is private to this process, shared by command substitutions.
 # No debug response (including gh's redacted request trace) reaches the stream.
 read_dir="$(mktemp -d "${TMPDIR:-/tmp}/lane-watch-read.XXXXXX")" || exit 1
-trap 'rm -rf "$read_dir"' EXIT
+trap finish EXIT
 
 github_paused() {
     local until
@@ -988,7 +997,7 @@ prune_attempts() {
 
 observe_pane_progress() {
     local key=$1 pane=$2 metadata=$3 terminal=$4
-    local fingerprint previous changed stalled threshold
+    local fingerprint previous changed stalled
     fingerprint="$(printf '%s\n%s' "$pane" "$metadata" | cksum | awk '{print $1 ":" $2}')"
     previous="$(state_get PROGRESS "$key" || true)"
     changed="$(state_get PROGRESS "$key" extra || true)"
@@ -1012,10 +1021,8 @@ observe_pane_progress() {
         persist_state
     fi
     state_set PROGRESS "$key" "$fingerprint" "$changed" "$stalled"
-    # A re-arm with another threshold does not change the one that raised the flag.
-    threshold=
-    [ "$stalled" != 1 ] || threshold="$(state_get ATTEMPT "$lane" detail || true)"
-    state_set ATTEMPT "$lane" "$nonce" "$repo:$branch:$lane_label" "$threshold"
+    # A raised flag keeps the threshold that raised it, whatever this arm uses.
+    [ "$stalled" = 1 ] || state_set ATTEMPT "$lane" "$nonce" "$repo:$branch:$lane_label"
 }
 
 observe_prompt() {

@@ -24,7 +24,8 @@ export const SESSION_DEFAULTS = Object.freeze({ cadence_min: 30 })
 
 const PROGRESS_BAR_WIDTH = 12
 const TITLE_MAX_LEN = 48
-const CARD_TEXT_MAX_LEN = 100
+const CARD_LINE_LEN = 100
+const CARD_TEXT_MAX_LEN = 2000 // a lane status has no bound; the longest stored reason has 124 characters
 const TRACK_ORDER = ['implement', 'verify', 'challenge', 'review', 'security', 'integration']
 const PRE_IMPLEMENT_STAGES = new Set(['kickoff', 'claim', 'explore', 'plan'])
 const EMOJI_RE = /\p{Extended_Pictographic}|\uFE0F|\u200D/gu
@@ -55,7 +56,15 @@ export function escapeUntrusted(value, fallback = '') {
 const FENCED_OUT_RE = /[`\p{Extended_Pictographic}\p{Emoji_Modifier}\p{Regional_Indicator}\p{Variation_Selector}\p{Me}]/gu
 function plainText(value, fallback) {
   const clean = sanitizeInline(String(value ?? '').replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ').replace(FENCED_OUT_RE, ''), fallback)
-  return truncateText(clean, CARD_TEXT_MAX_LEN)
+  return clean.length > CARD_TEXT_MAX_LEN ? `${truncateText(clean, CARD_TEXT_MAX_LEN)} (the rest is in the lane status file)` : clean
+}
+function wrapLines(text) { // whole words, and a word longer than a line in pieces
+  const lines = []
+  for (const word of text.split(' ').flatMap(word => word.match(new RegExp(`.{1,${CARD_LINE_LEN}}`, 'gu')) ?? [])) {
+    if (lines.length > 0 && lines.at(-1).length + word.length < CARD_LINE_LEN) lines.push(`${lines.pop()} ${word}`)
+    else lines.push(word)
+  }
+  return lines
 }
 
 // Truncate without cutting mid-token so a truncated title prints no partial reference.
@@ -138,7 +147,6 @@ function cardText(card, elapsed) {
     case 'past-deadline': return `deadline ${card.deadline} passed (limit ${card.wall_clock_min}m)`
     case 'stalled': return `no pane change for ${elapsed(card.since)} (limit ${card.threshold_minutes}m)`
     case 'usage-paused': return 'the usage limit of its model is reached'
-    default: return null
   }
 }
 
@@ -219,6 +227,7 @@ function formatStageCell({ kind, lane, checkpoint, hasBlocker, unreliable }) {
       : `${GLYPHS.status.blocked} blocked`
   }
   if (lane.facts?.slot?.state === 'pending-fix') return `${GLYPHS.lanes.fix_round} fix pending`
+  if (lane.facts?.slot?.state === 'back-in-draft') return 'back in draft'
   if (isPromoted(lane)) return `${GLYPHS.status.converged} promoted`
   if (lane.outcome !== null && lane.outcome !== undefined) return `${GLYPHS.status.blocked} ended (${escapeUntrusted(lane.outcome, 'unknown')})`
   if (lane.facts?.slot?.state === 'parked') return `${GLYPHS.lanes.parked} parked`
@@ -277,6 +286,7 @@ function formatNextCell({ kind, lane, checkpoint, hasBlocker, unreliable }) {
       return 'run integration (live check)'
     case 'reactivate-lane':
       return 'reactivate for the fix'
+    case 'check-draft': return 'back in draft (live check)'
     case 'take-queue-turn': return 'its turn in the merge queue (live handoff check)'
     case 'await-merge-queue':
       return 'wait in the merge queue'
@@ -585,10 +595,11 @@ export function renderBoardFromProjection(projection) {
     } else {
       if (DECIDED_NEXT[checkpoint.next?.action]) { /* Next says the one thing left to do, and a closed one has its line above */ }
       else if (checkpoint.next?.action === 'take-queue-turn') addNeedsYou(`first in the queue PR ${formatRef(prRepo, effectivePr?.number)} (${laneRef}): catch up if behind, live handoff check, then promote — ${targetUrl}`, '', ctx)
-      else if (isPromoted(lane)) {
-        const prTag = effectivePr?.number ? `promoted PR ${formatRef(prRepo, effectivePr.number)} (${laneRef})` : `promoted (${laneRef})`
+      else if (isPromoted(lane) || checkpoint.next?.action === 'check-draft') {
+        const word = checkpoint.next?.action === 'check-draft' ? 'back in draft' : 'promoted'
+        const prTag = effectivePr?.number ? `${word} PR ${formatRef(prRepo, effectivePr.number)} (${laneRef})` : `${word} (${laneRef})`
         const unwatched = (projection.unwatched ?? []).some(entry => entry.lane === lane.lane)
-        addNeedsYou(`${prTag}: live check required${unwatched ? ', no watcher follows it' : ''} — ${targetUrl}`, '', ctx)
+        addNeedsYou(`${prTag}: live check required${unwatched ? ', in no watcher command' : ''} — ${targetUrl}`, '', ctx)
       } else if (lane.outcome !== null && lane.outcome !== undefined && lane.facts?.slot?.state !== 'pending-fix') {
         addNeedsYou(`ended (${escapeUntrusted(lane.outcome)}) (${laneRef}): check outcome — ${targetUrl}`, '', ctx)
       }
@@ -657,8 +668,8 @@ export function renderBoardFromProjection(projection) {
   const linksBlock = collectLinks(projection, rawFragments, seededLinks, multiRepo)
   // The cards come first, in a fence so that their columns survive where the board is posted.
   const shown = cards.map(card => [CARD_TITLES[card.kind], cardRefs.get(card.run_id), cardText(card, since => formatDuration(evaluatedMs - Date.parse(since)))]).filter(columns => columns.every(Boolean))
-  const width = column => Math.max(...shown.map(columns => columns[column].length))
-  const cardBlock = shown.length === 0 ? [] : ['```text', ...shown.map(([title, ref, text]) => `${title.padEnd(width(0))}  ${ref.padEnd(width(1))}  ${text}`), '```']
+  const width = column => Math.max(0, ...shown.map(columns => columns[column].length))
+  const cardBlock = shown.length === 0 ? [] : ['```text', ...shown.flatMap(([title, ref, text]) => wrapLines(text).map((line, index) => `${(index ? '' : title).padEnd(width(0))}  ${(index ? '' : ref).padEnd(width(1))}  ${line}`)), '```']
   const needsYouBlock = shown.length + needsYouItems.length === 0
     ? 'Needs you: none'
     : ['Needs you:', ...cardBlock, ...needsYouItems.map(item => `- ${item}`)].join('\n')

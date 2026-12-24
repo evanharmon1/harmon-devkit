@@ -214,11 +214,10 @@ const watcherLines = file => existsSync(file) ? readFileSync(file, 'utf8').split
 // lane or agent name can belong to an earlier attempt.
 function watcherRows(lines) {
   return lines && new Map(lines.map(line => line.split('\t'))
-    .filter(([kind, key]) => key && ['WATCHING', 'TERMINAL', 'CI', 'PR'].includes(kind)).map(([kind, key, value]) => [`${kind} ${key.toLowerCase()}`, value ?? '']))
+    .filter(([kind, key]) => key && ['WATCHING', 'TERMINAL', 'CI', 'PR', 'BEHIND-POLL'].includes(kind)).map(([kind, key, value]) => [`${kind} ${key.toLowerCase()}`, value ?? '']))
 }
 
-// The watcher's own state: its heartbeat, and what it saw in the pane of each lane. The reader contract is in
-// lane-watch.sh. A line without its line end was cut, so it is not read.
+// The watcher's own state, by the reader contract in lane-watch.sh. A line without its line end was cut: not read.
 const HEALTH_SOURCE = 'slates/<slate>/lane-watch.state HEARTBEAT and CADENCE rows (lane-watch.sh)'
 const PANE_SOURCE = 'slates/<slate>/lane-watch.state ATTEMPT, PROGRESS, PROMPT, USAGE and AGENT rows (lane-watch.sh)'
 function supervision(lines) {
@@ -235,8 +234,9 @@ function watcherHealth(rows, nowMs) {
   if (age < 0) throw new Error(`the last heartbeat is ${-age}s later than this view`)
   const seen = { heartbeat_at: isoSeconds(beat), age_seconds: age }
   const interval = rows().get('CADENCE run')?.[0]
-  if (!/^[1-9][0-9]*$/.test(interval ?? '')) return { state: 'unknown', ...seen, reason: 'the watcher states no heartbeat interval' }
-  return { state: age < 2 * interval * 60 ? 'healthy' : 'stale', ...seen, interval_minutes: Number(interval), stale_after_minutes: 2 * interval }
+  if (!/^[0-9]+$/.test(interval ?? '')) return { state: 'unknown', ...seen, reason: 'the watcher has ended, or is of a version that does not say that it runs' }
+  const limit = 2 * Math.max(1, interval) // 0 is a heartbeat with every poll
+  return { state: age < limit * 60 ? 'healthy' : 'stale', ...seen, interval_minutes: Number(interval), stale_after_minutes: limit }
 }
 
 // What the watcher saw in the pane of this attempt. The row that names the attempt ties the agent to the lane; a
@@ -269,7 +269,9 @@ function prState(rows, pr) {
   // An older WATCHING row survives the end of a pull request, so it says nothing beside a terminal row that cannot be read.
   if (terminal !== undefined) throw new Error(`the watcher's last row for ${key} names no state: ${JSON.stringify(terminal)}`)
   const open = /^([0-9a-f]{40}):(true|false)$/i.exec(rows().get(`WATCHING ${key}`) ?? '')
-  if (open) return { state: 'open', head: open[1].toLowerCase(), draft: open[2] === 'true' }
+  // The row itself has no time; the watcher's last complete read is at least as late as its last look at the base.
+  const read = Number(rows().get(`BEHIND-POLL ${key}`)) || null
+  if (open) return { state: 'open', head: open[1].toLowerCase(), draft: open[2] === 'true', read_at: read && isoSeconds(read) }
   throw new Error(`the watcher has not observed ${key}`)
 }
 const afterEnd = state => state.state === 'merged' ? { action: 'record-merge', detail: 'the pull request was seen merged; record it in the plan' }
@@ -414,8 +416,11 @@ const RETAINED_SLOT = { idle: 'parked', pending: 'parked', working: 'working' }
 // while its pull request can still take one: not seen ended, and the workflow not cancelled.
 function slotState(run, watched, retainedState = 'working') {
   if (!Object.hasOwn(RETAINED_SLOT, retainedState)) throw new Error(`the plan holds an unknown retained state ${JSON.stringify(retainedState)}`)
+  const promotion = recordedPromotion(run)
+  // A draft that was read before the promotion is no news; one read after it went back.
+  const redrafted = watched.state === 'open' && watched.draft && isLater(watched.read_at, promotion?.promoted_at ?? promotion?.at)
   const state = retainedState === 'pending' && afterEnd(watched) === null && (directivesView(run).cancelled ?? null) === null ? 'pending-fix'
-    : recordedPromotion(run) ? 'promoted'
+    : promotion ? redrafted ? 'back-in-draft' : 'promoted'
       : run.outcome !== null ? 'ended' : RETAINED_SLOT[retainedState]
   return { state, holds_working_slot: state === 'working' }
 }
@@ -498,8 +503,7 @@ function recordedAnswer(run, status) {
 // What asks for the operator (harmon-devkit#2526), most urgent first. A card repeats one fact that is stated above
 // it, with the threshold that tripped it; a missing fact gives no card. A condition of a lane is listed once.
 const CARD_KINDS = ['blocked', 'question', 'findings-at-cap', 'past-deadline', 'stalled', 'usage-paused']
-function attentionCards({ facts, status, pending, wallClock, budgets }) {
-  const { slot, pane, findings } = facts
+function attentionCards({ facts: { slot, pane, findings }, status, pending, wallClock, budgets }) {
   const cards = []
   const reported = kind => status && pending.find(entry => entry.kind === kind)
   const blocked = reported('lane-blocked')
@@ -514,7 +518,8 @@ function attentionCards({ facts, status, pending, wallClock, budgets }) {
   }
   if (stages.size > 0) cards.push({ kind: 'findings-at-cap', stages: [...stages.values()], source: findings.source })
   if (wallClock.expired) cards.push({ kind: 'past-deadline', deadline: wallClock.deadline, wall_clock_min: wallClock.wall_clock_min, source: wallClock.source })
-  if (slot.holds_working_slot && pane.stalled?.threshold_minutes !== undefined) cards.push({ kind: 'stalled', since: pane.changed_at, threshold_minutes: pane.stalled.threshold_minutes, source: pane.source })
+  // A lane that waits for an answer does not change its pane, so its stall says nothing new.
+  if (!(blocked || asked || pane.prompt_since) && slot.holds_working_slot && pane.stalled?.threshold_minutes !== undefined) cards.push({ kind: 'stalled', since: pane.changed_at, threshold_minutes: pane.stalled.threshold_minutes, source: pane.source })
   if (pane.usage_paused) cards.push({ kind: 'usage-paused', source: pane.source })
   return cards
 }
@@ -618,11 +623,11 @@ function buildCheckpoint(ctx, plan, planDoc, planFile, blockers) {
   if (slot.state === 'pending-fix') pending.push({ kind: 'retained-lane-pending-fix', source: 'plan.retained_lanes' })
   const reconcile = { action: 'reconcile-reservation', detail: reservations.map(entry => entry.event).join(',') }
   let next = afterEnd(summary.facts.pr_state)
-  // An ended pull request and a cancelled workflow leave one thing to do, and `next` says it.
-  ctx.cards = next || (directives.cancelled ?? null) !== null ? []
+  ctx.cards = next || (directives.cancelled ?? null) !== null ? [] // one thing is left to do, and `next` says it
     : attentionCards({ facts: summary.facts, status: statusUnreliable ? null : status, pending, wallClock, budgets })
   if (next) { /* an ended pull request outranks whatever the lane last reported */ }
   else if (slot.state === 'pending-fix') next = reservations.length > 0 ? reconcile : { action: 'reactivate-lane', detail: 'a fix request waits for the next Working slot' }
+  else if (slot.state === 'back-in-draft') next = { action: 'check-draft', detail: 'promoted before, but the watcher read the pull request as a draft since' }
   else if (summary.outcome !== null) {
     next = summary.pr ? { action: 'observe-pr', detail: slot.state === 'promoted' ? "promoted; it waits for the maintainer's merge after a live check"
       : `run ended (${summary.outcome}); the bound PR keeps a retained watcher spec` }
@@ -844,9 +849,8 @@ function main() {
       if (run.outcome !== null) {
         if (run.pr) {
           const repo = new URL(run.pr.url).pathname.split('/').slice(1, 3).join('/')
-          const spec = `${lane.lane}:${run.pr.number}:retained:${repo}:pr`
-          if (retired) unpinned.push({ lane: lane.lane, pr: run.pr, spec })
-          else specs.push(spec)
+          const list = retired ? unpinned : specs
+          list.push(`${lane.lane}:${run.pr.number}:retained:${repo}:pr`)
         }
         continue
       }
@@ -963,14 +967,17 @@ function main() {
   // does not acquire locks, retire pointers, or reconcile reservations.
   result.terminal_pointers = execFileSync('bash', [join(assets, 'dev-flow-monitor.sh'), 'prune', '--dry-run', '--repo-root', repoRoot],
     { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
-  // A promoted pull request is watched under the registry of the other lanes, or it is named as not watched.
-  if (registryRevision !== null) specs.push(...unpinned.map(entry => entry.spec))
-  else result.unwatched = unpinned.map(({ lane, pr }) => ({ lane, pr, reason: 'its promotion retired the pinned registry revision, and no other lane names one' }))
+  // A promoted pull request is watched under the registry of the other lanes.
+  if (registryRevision !== null) specs.push(...unpinned)
   if (result.blockers.length === 0 && specs.length > 0) {
     const deadline = deadlines.sort().at(-1) ?? '1970-01-01T00:00:00Z'
     result.watcher = { executable: join(assets, 'lane-watch.sh'), argv: ['--registry',
       join(repoRoot, 'agent-registry.json'), '--registry-revision', registryRevision, '--state-file',
       join(root, 'slates', slate, 'lane-watch.state'), ...statusArgs, deadline, ...specs] }
+  } else {
+    // Without a command nobody follows a promoted pull request that is still open: each is named.
+    const reason = result.blockers.length > 0 ? 'the watcher command is withheld while a lane is blocked' : 'its promotion retired the pinned registry revision, and no other lane names one'
+    result.unwatched = contexts.filter(({ run, summary }) => run.pr && recordedPromotion(run) && !afterEnd(summary.facts.pr_state)).map(({ lane, run }) => ({ lane: lane.lane, pr: run.pr, reason }))
   }
   console.log(JSON.stringify(result, null, 2))
   if (result.blockers.length > 0) process.exitCode = 1

@@ -788,8 +788,9 @@ revision through `--registry` and `--registry-revision`, independent of the tool
 checkout and subsequent registry edits. Watched runs must retain matching active
 pointers with the same registry revision. A promotion retires the pointer of its
 run, so a run with a recorded promotion and no pointer is no blocker: its pull
-request is watched under the revision of the other lanes, or listed in
-`unwatched` when no other lane names one. Watch such a pull request yourself. Any
+request is watched under the revision of the other lanes. When no watcher command
+is given, because a lane is blocked or no lane names a revision, `unwatched` lists
+every promoted pull request not seen ended, with the reason. Watch those yourself. Any
 other terminal PR whose pointer has been retired cannot supply that evidence and
 blocks watcher reconstruction; its
 summary remains available. Different pinned revisions also block a shared watcher.
@@ -880,8 +881,10 @@ the reason, and takes no other fact with it:
 - `round_in_progress` (a received round that is not adjudicated, with its number
   of findings), `model` (the implementer named by the agent-run reservation),
   `pr_state` (open, closed or merged, as the watcher last read it in full) and `slot`
-  (`working`, `parked`, `promoted`, `pending-fix` or `ended`; a lane that was
-  reactivated for a fix is `working` again).
+  (`working`, `parked`, `promoted`, `back-in-draft`, `pending-fix` or `ended`; a
+  lane that was reactivated for a fix is `working` again). `back-in-draft` is a
+  promoted pull request that the watcher read as a draft after the promotion: it
+  waits for a live check, not for a merge.
 - `pane`: what the watcher saw in the pane of the lane's current attempt: its
   stall flag with the threshold that raised it, an approval prompt, a reached
   usage limit. The watcher's state file names the agent, nonce, branch and lane
@@ -891,12 +894,16 @@ the reason, and takes no other fact with it:
   agent is gone, and when the pane last changed before the run started.
 
 The rollup states `watcher_health`: `healthy` with a heartbeat newer than twice
-the watcher's own interval, else `stale`; `unknown` without an interval, and
-missing without a heartbeat or with one later than the evaluation instant. Its
+the watcher's own interval (at least two minutes), else `stale`; `unknown` when
+the watcher has ended, as it does on every question, block and handoff, or is of
+an older version; missing without a heartbeat or with one later than the
+evaluation instant. A watcher that was killed hard still reads `healthy` until two
+intervals have passed. Its
 `cards` list the conditions that ask for you, most urgent first: a lane that
 reported `blocked`; an open question, or a pane that waits for input; an open P0
 or P1 in a stage at its cap; a passed deadline; a stall; a reached usage limit. A
-stall and a passed deadline need a Working slot. A saved question or block counts
+stall and a passed deadline need a Working slot, and a lane that waits for an
+answer has no stall beside it. A saved question or block counts
 when it names the current head and stage. A lane whose pull request has ended or
 whose workflow was cancelled has no card, because `next` says what is left.
 
@@ -2092,8 +2099,9 @@ node <orchestrate-skill-dir>/assets/status-board.mjs \
      including any reference inside a title or summary.
   4. Needs you — always last, always present (`Needs you: none` when nothing is
      waiting). The projection's cards come first, in one fenced block of plain
-     characters, one line for each condition of a lane with the threshold that
-     tripped it; without a card there is no block. What a card shows is not
+     characters, one for each condition of a lane with the threshold that tripped
+     it; a long reason goes on in the next lines, and without a card there is no
+     block. What a card shows is not
      repeated under it. Never tells the operator to merge: a promoted pull request
      is listed as promoted, with its URL, for a live check.
 - **Glyph placement.** In the board and in every other status you post, glyphs

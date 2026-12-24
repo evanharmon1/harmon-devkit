@@ -584,7 +584,7 @@ assert.doesNotMatch(multiBoard, /#7789?…/)
 assert.match(multiBoard, /Issue org\/alpha#77890: https:\/\/github\.com\/org\/alpha\/issues\/77890/)
 // r2-11: untrusted Markdown & angle brackets escaped in titles; a summary stands in the card's fence, where they are plain text
 assert.doesNotMatch(multiBoard.replace(/```text\n[\s\S]*?\n```/g, ''), /<b>|<img src=x>|\[a\]\(|\[bad\]\(/)
-assert.match(multiBoard, /```text\nBLOCKED  org\/beta#10  See <img src=x> \[bad\]\(https:\/\/evil\.example\) and org\/alpha#10 \(integration, since 2026-12-20T10:00:00Z\)\n```/)
+assert.match(multiBoard, /```text\nBLOCKED  org\/beta#10  See <img src=x> \[bad\]\(https:\/\/evil\.example\) and org\/alpha#10 \(integration, since\n {22}2026-12-20T10:00:00Z\)\n```/)
 pass('multi-repo qualification (r2-10), bare-ref row-repo invariant (r2-4), untruncated links with no partial ref (r2-12), and untrusted escaping (r2-11)')
 
 // ---------------------------------------------------------------------------
@@ -735,7 +735,14 @@ const cardBin = join(temporary, 'card-bin')
 const cardPanes = join(temporary, 'card-panes')
 const executable = (name, body) => { save(join(cardBin, name), `#!/bin/sh\n${body}\n`); chmodSync(join(cardBin, name), 0o755) }
 executable('date', `[ "$*" = '-u +%s' ] && exec cat '${cardPanes}/clock'\nexec '${execFileSync('sh', ['-c', 'command -v date'], { encoding: 'utf8' }).trim()}' "$@"`)
-executable('gh', `case "$*" in 'pr list '*) echo '[]' ;; *) exit 1 ;; esac`)
+// Pull request 809 is open and complete to read; whether it is a draft is for each case to say.
+const readable = json => `echo '${JSON.stringify(json)}'`
+executable('gh', `case "$*" in 'pr list '* | 'api --paginate'*) echo '[]' ;;
+  'pr view 809 '*baseRefName*) ${readable({ baseRefName: 'main', headRefOid: cardRepo.baseHead })} ;;
+  'pr view 809 '*) echo '{"number":809,"state":"OPEN","headRefOid":"${cardRepo.baseHead}","isDraft":'"$(cat '${cardPanes}/draft')"'}' ;;
+  'api graphql '*) ${readable([{ data: { repository: { pullRequest: { headRefOid: cardRepo.baseHead, reviewThreads: { nodes: [] }, commits: { nodes: [{ commit: { statusCheckRollup: null } }] } } } } }])} ;;
+  *'/compare/'*) ${readable({ base_commit: { sha: cardRepo.baseHead }, behind_by: 0 })} ;;
+  *) exit 1 ;; esac`)
 executable('herdr', `case "$1 $2" in
   'agent list') cat '${cardPanes}/list' ;;
   'agent explain') echo '{"fallback_reason":null}' ;;
@@ -746,13 +753,18 @@ const agentOf = name => `herdr-${name.toLowerCase()}`
 const specOf = (name, branch = cardLanes[name].branch) => `${agentOf(name)}:${branch}:a1:acme/cards:/nonexistent/report.md:${cardLanes[name].lane}`
 const cardSpecs = Object.keys(cardLanes).filter(name => name !== 'promoted').map(name => specOf(name, name === 'otherBranch' ? 'feat/710-before' : undefined))
 const stateFile = join(cardRepo.root, 'slates', cardSlateId, 'lane-watch.state')
+// The board is posted while the watcher runs: the state as it is between two polls is kept, and what the end leaves beside it.
+executable('sleep', `cp '${stateFile}' '${cardPanes}/running'`)
+let endedState
 const watchAt = (time, { panes = {}, status = {}, options = [], specs = cardSpecs } = {}) => {
   save(join(cardPanes, 'clock'), `${Date.parse(time) / 1000}\n`)
   for (const [name, text] of Object.entries(panes)) save(join(cardPanes, agentOf(name)), `${text}\n`)
   save(join(cardPanes, 'list'), { result: { agents: Object.keys(cardLanes).filter(name => status[name] !== null).map(name => ({ name: agentOf(name), agent_status: status[name] ?? 'working' })) } })
-  const ran = spawnSync('bash', [join(assets, 'lane-watch.sh'), '--iterations', '1', '--state-file', stateFile, '--registry', join(cardRepo.repo, 'agent-registry.json'), ...options, '2099-01-01T00:00:00Z', ...specs],
+  const ran = spawnSync('bash', [join(assets, 'lane-watch.sh'), '--iterations', '2', '--state-file', stateFile, '--registry', join(cardRepo.repo, 'agent-registry.json'), ...options, '2099-01-01T00:00:00Z', ...specs],
     { cwd: tools, encoding: 'utf8', env: { ...process.env, PATH: `${cardBin}:${process.env.PATH}` } })
   assert.equal(ran.status, 0, ran.stderr)
+  endedState = readFileSync(stateFile, 'utf8')
+  save(stateFile, readFileSync(join(cardPanes, 'running'), 'utf8'))
   return ran.stdout
 }
 const cardsAt = now => {
@@ -763,16 +775,16 @@ const cardsAt = now => {
 const allNames = Object.keys(cardLanes)
 // An earlier run had the same agent, branch and nonce as this lane's: its pane last changed before this run started at 09:00.
 watchAt('2026-12-20T08:55:00Z', { panes: { earlierRun: 'earlierRun at work' }, specs: [specOf('earlierRun')] })
-assert.match(watchAt('2026-12-20T10:00:00Z', { panes: Object.fromEntries(allNames.map(name => [name, `${name} at work`])) }), /STALL herdr-earlierrun: no pane change for 65m/)
-// Everybody whose pane may stall keeps it unchanged; the others move on.
-const still = ['stalled', 'parked', 'otherBranch']
-const events = watchAt('2026-12-20T10:11:00Z', { status: { prompted: 'blocked' }, panes: { ...Object.fromEntries(allNames.filter(name => ![...still, 'earlierRun'].includes(name)).map(name => [name, `${name} moved on`])),
-  prompted: 'Do you want to proceed?', paused: 'Usage limit reached' } })
+assert.match(watchAt('2026-12-20T10:00:00Z', { status: { prompted: 'blocked' }, panes: { ...Object.fromEntries(allNames.map(name => [name, `${name} at work`])), prompted: 'Do you want to proceed?' } }), /STALL herdr-earlierrun: no pane change for 65m/)
+// Everybody whose pane may stall keeps it unchanged, three of them because they wait for an answer; the others move on.
+const still = ['stalled', 'parked', 'otherBranch', 'asking', 'blocked', 'prompted']
+const events = watchAt('2026-12-20T10:11:00Z', { status: { prompted: 'blocked' }, panes: { ...Object.fromEntries(allNames.filter(name => ![...still, 'earlierRun'].includes(name)).map(name => [name, `${name} moved on`])), paused: 'Usage limit reached' } })
 for (const name of still) assert.ok(events.includes(`STALL ${agentOf(name)}: no pane change for 11m`), `the watcher flagged ${name}`)
 const beforeCards = snapshotTree(cardRepo.root)
 const { projection: cardProjection, board: cardBoard, kinds: cardKinds } = cardsAt('2026-12-20T10:12:00Z')
 assert.deepEqual(snapshotTree(cardRepo.root), beforeCards, 'the cards are read-only')
-// One card for each condition and for nothing else: not for a parked or a promoted lane, and not for the rows of another run.
+// One card for each condition and for nothing else: not for a parked or a promoted lane, not for the rows of another
+// run, and no stall beside a question or a block.
 assert.deepEqual(cardKinds, ['blocked lane-704', 'question lane-702', 'question lane-703', 'findings-at-cap lane-705', 'findings-at-cap lane-713', 'findings-at-cap lane-714',
   'past-deadline lane-706', 'stalled lane-701', 'usage-paused lane-707'])
 for (const card of cardProjection.checkpoint.cards) assert.ok(card.source, `${card.kind} names no source`)
@@ -786,8 +798,11 @@ const [heading, open, ...fenced] = cardNeeds.split('\n')
 const cardLinesOf = lines => lines.slice(0, lines.indexOf('```'))
 assert.deepEqual([heading, open], ['Needs you:', '```text'])
 assert.deepEqual(cardLinesOf(fenced), [
-  `BLOCKED        #704  needs a hand with #42 1 ~~~${' and more'.repeat(8)}… (implement, since 2026-12-20T10:00:00Z)`,
-  'QUESTION       #702  its pane waits for input since 2026-12-20T10:11:00Z',
+  // The whole reason, wrapped: 30 times "and more", however long it is.
+  `BLOCKED        #704  needs a hand with #42 1 ~~~${' and more'.repeat(8)}`,
+  ...Array(2).fill(`${' '.repeat(21)}${Array(11).fill('and more').join(' ')}`),
+  `${' '.repeat(21)}(implement, since 2026-12-20T10:00:00Z)`,
+  'QUESTION       #702  its pane waits for input since 2026-12-20T10:00:00Z',
   'QUESTION       #703  DR-703 (implement, since 2026-12-20T10:00:00Z)',
   'OPEN AT CAP    #705  1 P1 in challenge, cap reached at 2/2 rounds',
   'OPEN AT CAP    #713  1 P0 in integration, cap reached at 1/1 cycles',
@@ -807,8 +822,15 @@ assert.match(cardBoard, /\| #709 .* \| 🏁 promoted \| ●●●●●● \| #8
 assert.match(cardRest, /promoted PR #809 \(#709\): live check required — /)
 assert.ok(cardProjection.watcher.argv.includes('lane-709:809:retained:acme/cards:pr'), 'the promoted pull request stays watched')
 assert.deepEqual(cardProjection.unwatched, [])
+// A lane status has no bound, so a text beyond any reason says where its rest is; a word longer than a line is cut in pieces.
+const endless = structuredClone(cardProjection)
+endless.checkpoint.cards = [{ ...endless.checkpoint.cards[0], summary: `${'x'.repeat(250)} ${'on and '.repeat(400)}` }]
+const endlessLines = cardLinesOf(renderBoardFromProjection(endless).split('Needs you:\n```text\n')[1].split('\n'))
+assert.deepEqual(endlessLines.slice(0, 3).map(line => line.slice(15)), ['x'.repeat(100), 'x'.repeat(100), `${'x'.repeat(50)} ${'on and '.repeat(7).trim()}`])
+assert.match(endlessLines.map(line => line.slice(15)).join(' '), /on…? \(the rest is in the lane status file\) \(implement, since /)
+assert.ok(endlessLines.every(line => line.length <= 115))
 
-// Health: two intervals without a heartbeat, a heartbeat of the future, none, no interval, and no file at all.
+// Health: two intervals without a heartbeat, a heartbeat of the future, none, an ended watcher, and no file at all.
 planCards(['stalled', 'asking', 'paused'])
 const statusCards = ['question lane-703']
 const everyCard = [...statusCards, 'stalled lane-701', 'usage-paused lane-707']
@@ -824,7 +846,7 @@ const without = kind => written.split('\n').filter(line => !line.startsWith(`${k
 assert.deepEqual(healthOf('2026-12-20T10:29:59Z'), ['healthy (29m)', everyCard])
 assert.deepEqual(healthOf('2026-12-20T10:30:00Z'), ['stale (30m)', statusCards])
 assert.deepEqual(healthOf('2026-12-20T10:12:00Z', without('HEARTBEAT')), ['unknown', statusCards])
-assert.deepEqual(healthOf('2026-12-20T10:12:00Z', without('CADENCE')), ['unknown (12m)', statusCards])
+assert.deepEqual(healthOf('2026-12-20T10:12:00Z', endedState), ['unknown (12m)', statusCards])
 assert.deepEqual(healthOf('2026-12-20T10:12:00Z', without('ATTEMPT')), ['healthy (12m)', statusCards])
 assert.deepEqual(healthOf('2026-12-20T10:12:00Z', null), ['unknown', statusCards])
 assert.deepEqual(healthOf('2026-12-20T09:59:59Z')[0], 'unknown')
@@ -836,9 +858,12 @@ for (const row of [`PROGRESS\t${agentOf('stalled')}`, 'CADENCE\trun']) {
 }
 
 // Another threshold on the next arm: the card keeps the one that raised the flag. A request beside a prompt is one card.
-watchAt('2026-12-20T10:13:00Z', { status: { prompted: 'blocked', asking: 'blocked' }, panes: { paused: 'at work again', asking: 'Do you want to proceed?' }, options: ['--stall-minutes', '60'] })
+watchAt('2026-12-20T10:13:00Z', { status: { prompted: 'blocked', asking: 'blocked' }, panes: { paused: 'at work again', asking: 'Do you want to proceed?' }, options: ['--stall-minutes', '60', '--heartbeat-minutes', '0'] })
 const rearmed = cardsAt('2026-12-20T10:13:00Z')
 assert.deepEqual(rearmed.kinds, everyCard.slice(0, -1))
+// A heartbeat with every poll counts as one of a minute.
+assert.match(rearmed.board, / · watcher healthy \(0m\)\n/)
+assert.deepEqual(healthOf('2026-12-20T10:15:00Z', readFileSync(stateFile, 'utf8')), ['stale (2m)', statusCards])
 assert.match(rearmed.board, /STALLED +#701  no pane change for 13m \(limit 10m\)/)
 assert.match(rearmed.board, /QUESTION +#703  DR-703 \(implement, since 2026-12-20T10:00:00Z\); its pane waits for input as well/)
 // The pane is gone, or only GitHub is watched from now on: what the watcher saw in it before is no state of the lane.
@@ -856,7 +881,31 @@ assert.deepEqual(cardsAt('2026-12-20T10:15:00Z').kinds, [])
 planCards(['promoted'])
 const unwatched = cardsAt('2026-12-20T10:15:00Z')
 assert.deepEqual([unwatched.projection.watcher, unwatched.projection.unwatched.map(entry => [entry.lane, entry.pr.number]), unwatched.kinds], [null, [['lane-709', 809]], []])
-assert.match(unwatched.board, /Needs you:\n- promoted PR #809 \(#709\): live check required, no watcher follows it — /)
+assert.match(unwatched.board, /Needs you:\n- promoted PR #809 \(#709\): live check required, in no watcher command — /)
+// The watcher read it as a draft, after its promotion at 09:35: it went back, and nobody waits for a merge.
+const promotedSpec = ['lane-709:809:retained:acme/cards:pr']
+save(join(cardPanes, 'draft'), 'true')
+assert.match(watchAt('2026-12-20T10:20:00Z', { specs: promotedSpec }), /PR-WATCHING lane-709: acme\/cards#809 head=[0-9a-f]{8} draft=true/)
+const redrafted = cardsAt('2026-12-20T10:20:00Z')
+assert.match(redrafted.board, /\| #709 .* \| back in draft \| ●●●●●◉ \| #809 \| .* \| back in draft \(live check\) \|/)
+assert.match(redrafted.board, /Needs you:\n- back in draft PR #809 \(#709\): live check required, in no watcher command — /)
+assert.doesNotMatch(redrafted.board, /🏁|promoted PR|merge/)
+// Read before the promotion, or out of draft: it is promoted.
+const draftRead = readFileSync(stateFile, 'utf8')
+const seenAt = time => draftRead.replace(/^(BEHIND-POLL\t[^\t]+\t)[0-9]+/m, (_, row) => `${row}${Date.parse(time) / 1000}`)
+save(stateFile, seenAt('2026-12-20T09:35:00Z'))
+assert.match(cardsAt('2026-12-20T10:20:00Z').board, /\| 🏁 promoted \|/)
+save(join(cardPanes, 'draft'), 'false')
+watchAt('2026-12-20T10:26:00Z', { specs: promotedSpec })
+assert.match(cardsAt('2026-12-20T10:26:00Z').board, /\| 🏁 promoted \|/)
+// Beside a blocked lane there is no watcher command either, although that lane names a registry revision.
+planCards(['promoted', 'stalled'])
+save(join(cardRepo.root, 'runs/run-701/lane-status-a1.json'), '{cut')
+const withheld = loadSlateProjection({ slateId: cardSlateId, repoRoot: cardRepo.repo, now: '2026-12-20T10:26:00Z' })
+assert.deepEqual([withheld.blockers.length, withheld.watcher, withheld.unwatched.map(entry => [entry.lane, entry.reason])], [1, null, [['lane-709', 'the watcher command is withheld while a lane is blocked']]])
+// One that was seen merged needs nobody to follow it.
+save(stateFile, `TERMINAL\tacme/cards#809\tMERGED:${cardRepo.baseHead}\t\n`)
+assert.deepEqual(loadSlateProjection({ slateId: cardSlateId, repoRoot: cardRepo.repo, now: '2026-12-20T10:26:00Z' }).unwatched, [])
 pass('attention cards and watcher health come from stated sources, for the current attempt only')
 
 console.log('=== All status-board tests passed ===')
