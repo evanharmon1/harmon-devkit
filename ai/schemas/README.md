@@ -2187,7 +2187,7 @@ mapping) and supplies built-in `[gates]` defaults (`round_code = "verify"`,
 all and falls back to a built-in constant — see the
 `BUILTIN_*` constants at the top of `devflow-policy.mjs` for the exact
 values. **The operating-path shape gate always runs first and is
-unconditional**: `resolve --policy <file>` refuses a non-v2 `--policy`
+unconditional**: `resolve --policy <file>` refuses a legacy, v1 or mixed `--policy`
 regardless of whether `--merge-base-policy` is also given — the decoder is
 never invoked to interpret the *operating* policy, only ever the merge-base
 one, per `specs/dev-flow-v2.md`'s "Shape refusal applies only to the file a

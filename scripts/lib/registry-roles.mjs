@@ -6,11 +6,15 @@
 // parsing and registry read as a side effect.
 //
 // TIER_ORDER is the shared model-stratum ladder (specs/dev-flow-v2.md, #635):
-// local < economy < standard < frontier < apex. 'adaptive' is deliberately
-// excluded — it is a .devflow.toml resolution INPUT (never a concrete tier to
-// resolve TO), the same reasoning result.envelope.schema.json's producer.tier
-// enum already excludes it for an executed fact.
-export const TIER_ORDER = ['local', 'economy', 'standard', 'frontier', 'apex']
+// micro < economy < standard < frontier < apex, imported from the one
+// definition in tier-ladder.mjs (`local` is the deprecated alias of `micro`,
+// ADR 2026-12-20). 'adaptive' is deliberately excluded — it is a retired
+// resolution INPUT (never a concrete tier to resolve TO), the same reasoning
+// result.envelope.schema.json's producer.tier enum already excludes it for an
+// executed fact.
+import { TIER_ORDER, canonicalTier, isAcceptedTierOrder } from './tier-ladder.mjs'
+
+export { TIER_ORDER }
 
 const ROLE_TIER_LABEL = /^tier:([a-z0-9-]+):([a-z0-9-]+)$/
 
@@ -34,15 +38,32 @@ const ROLE_TIER_LABEL = /^tier:([a-z0-9-]+):([a-z0-9-]+)$/
 // "this label names a real role and tier," never "this label is authorized
 // to act on." The provenance requirement belongs to `/orchestrate` (#638),
 // the actual session-runtime consumer of a resolved label.
-export function resolveRoleTierLabel(label, registry) {
+//
+// `ladder` is the governing policy's declared tier_order (default: the
+// canonical one). The other bottom-rung spelling resolves as the declared
+// bottom rung and the result carries a `warning` naming the rename, so a
+// tier:<role>:local label under a `micro` policy is never unknown.
+export function resolveRoleTierLabel(label, registry, ladder = TIER_ORDER) {
+  if (!isAcceptedTierOrder(ladder)) {
+    return { ok: false, error: `not an accepted tier_order: [${[].concat(ladder).join(', ')}]` }
+  }
   const match = ROLE_TIER_LABEL.exec(label)
   if (!match) return { ok: false, error: `not a tier:<role>:<tier> label: ${label}` }
-  const [, role, tier] = match
+  const [, role, given] = match
   if (!(registry.roles ?? []).some((entry) => entry.slug === role)) {
     return { ok: false, error: `unknown role: ${role}` }
   }
-  if (!TIER_ORDER.includes(tier)) {
-    return { ok: false, error: `unknown tier: ${tier}` }
+  const tier = canonicalTier(given, ladder)
+  if (!ladder.includes(tier)) {
+    return { ok: false, error: `unknown tier: ${given}` }
+  }
+  if (tier !== given) {
+    return {
+      ok: true,
+      role,
+      tier,
+      warning: `${label} names "${given}", which this policy's tier_order spells "${tier}"; it resolves as "${tier}" (the bottom rung was renamed from "local" to "micro", and "local" is a deprecated alias)`
+    }
   }
   return { ok: true, role, tier }
 }

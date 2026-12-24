@@ -2149,13 +2149,13 @@ finder_record="$(fresh_record finder-models)"
     node "${asset_dir}/devflow-policy.mjs" resolve --policy "$finder_toml" --registry agent-registry.json \
         --taskfile-dir . --json
 ) | jq '.rigor.source = "default_rigor"' >"$finder_record/policy.json" || fail "policy reader failed on a finder override"
-jq -e '.finder_models.challenge[0].cli_model == "gpt-6-astra" and
+jq -e '.finder_models.challenge[0].cli_model == "gpt-6.3-astra" and
   (.disclosures | any(.code == "off-profile-finder-model"))' "$finder_record/policy.json" >/dev/null ||
     fail "the reader did not resolve the finder override"
 run policy-disclosure --record "$finder_record"
 assert_rc 0
 assert_contains "$out" '- challenge finder codex-adversarial model astra (apex) is off-profile (challenger tier '
-assert_contains "$out" '- challenge finder codex-adversarial [primary]: model gpt-6-astra (astra, apex; finder-override), effort xhigh (finder-override)'
+assert_contains "$out" '- challenge finder codex-adversarial [primary]: model gpt-6.3-astra (astra, apex; finder-override), effort xhigh (finder-override)'
 assert_contains "$out" '- review finder codex-verification [primary]: model '
 finder_body_file="${test_tmp}/finder-pr-body.md"
 printf '<!-- dev-flow:begin:policy-disclosure -->\n%s\n<!-- dev-flow:end:policy-disclosure -->\n' "$out" >"$finder_body_file"

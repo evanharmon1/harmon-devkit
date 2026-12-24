@@ -150,6 +150,12 @@ write_task_stub() {
 echo "task \$*" >>"$TASK_LOG"
 [ -n "\${GH_TOKEN:-}" ] && echo "LEAKED GH_TOKEN" >>"$TASK_LOG"
 [ -n "\${GITHUB_TOKEN:-}" ] && echo "LEAKED GITHUB_TOKEN" >>"$TASK_LOG"
+case ",\${STUB_FAIL_TASKS:-}," in
+*,\${1:-},*)
+    echo "stub task: \${1:-} failed on purpose" >&2
+    exit 1
+    ;;
+esac
 case "\${1:-}" in
 sync:skills)
     if [ "$_ts_mode" != "fail" ]; then
@@ -204,11 +210,15 @@ sync:skills)
     ;;
 test:skills-template-compatibility) exec bash scripts/test-skills-template-compatibility.sh ;;
 verify:skills:offline) ;;
+verify:skills) ;;
 test:result-schemas)
     [ "$_ts_mode" != "fail-result-schemas" ] || {
         echo "result-schema contract failed" >&2
         exit 1
     }
+    ;;
+check)
+    [ -z "\${STUB_CHECK_MUTATES:-}" ] || printf 'unexpected mutation\n' >>.skills-sync.yaml
     ;;
 security:secrets) ;;
 *)
@@ -217,20 +227,23 @@ security:secrets) ;;
     ;;
 esac
 SCRIPT
-    cat >"$BIN_DIR/npx" <<'SCRIPT'
+    cat >"$BIN_DIR/pnpm" <<'SCRIPT'
 #!/usr/bin/env bash
 set -eu
-printf 'npx %s\n' "$*" >>"$TASK_LOG"
-[ "$#" = 11 ] || exit 1
-[ "$1 $2 $3 $4 $5 $6 $7 $8 $9" = '--yes prettier@3 --no-config --single-quote --no-semi --trailing-comma none --print-width 100' ] || exit 1
-shift 9
-[ "$1" = --write ] || exit 1
-# jq's multiline JSON is enough to distinguish formatted output from the
-# one-line vendored source. The test checks the exact Prettier invocation.
-jq . "$2" >"$2.tmp"
-mv "$2.tmp" "$2"
+printf 'pnpm %s\n' "$*" >>"$TASK_LOG"
+[ "$#" = 4 ] && [ "$1 $2" = 'exec prettier' ] || exit 1
+case "$3" in
+--write)
+    jq . "$4" >"$4.tmp"
+    mv "$4.tmp" "$4"
+    ;;
+--check)
+    [ "$4" = ai/schemas ]
+    ;;
+*) exit 1 ;;
+esac
 SCRIPT
-    chmod +x "$BIN_DIR/task" "$BIN_DIR/npx"
+    chmod +x "$BIN_DIR/task" "$BIN_DIR/pnpm"
 }
 
 write_gh_stub() {
@@ -239,6 +252,14 @@ write_gh_stub() {
 echo "gh $*" >>"$GH_LOG"
 # Emulate --jq output: the helper passes --jq <expr> which gh applies to the
 # JSON response. Reproduce the two expressions the helper actually uses.
+_stub_body_file=""
+for _stub_arg in "$@"; do
+    if [ "$_stub_body_file" = set ]; then
+        cp "$_stub_arg" "$PR_BODY_LOG"
+        break
+    fi
+    [ "$_stub_arg" = --body-file ] && _stub_body_file=set
+done
 case "${1:-}--${2:-}" in
 api--repos/*/releases/latest)
     # helper calls: --jq '.tag_name'
@@ -299,6 +320,8 @@ SCRIPT
 
 export TASK_LOG="$TEST_ROOT/task.log"
 export GH_LOG="$TEST_ROOT/gh.log"
+export PR_BODY_LOG="$TEST_ROOT/pr-body.md"
+export GITHUB_REPOSITORY="test/consumer"
 export STUB_PR_LIST=""
 export STUB_PR_TITLE=""
 export STUB_FAIL_PR_TITLE_VIEW=""
@@ -312,9 +335,10 @@ export STUB_FAIL_READY_UNDO=""
 export STUB_EDIT_MAKES_READY=""
 
 clear_logs() {
-    rm -f "$TASK_LOG" "$GH_LOG"
+    rm -f "$TASK_LOG" "$GH_LOG" "$PR_BODY_LOG"
     : >"$TASK_LOG"
     : >"$GH_LOG"
+    unset STUB_CHECK_MUTATES STUB_FAIL_TASKS
     STUB_PR_LIST=""
     STUB_PR_TITLE=""
     STUB_FAIL_PR_TITLE_VIEW=""
@@ -467,16 +491,19 @@ test_happy_path() {
     run_helper_with_tag v0.9.0 || return 1
     assert_pin v0.9.0 "$FIXTURE/.skills-sync.yaml" || return 1
     assert_task_logged "task sync:skills" || return 1
+    assert_task_logged "task check" || return 1
     assert_task_logged "task verify:skills:offline" || return 1
     assert_task_logged "task test:skills-template-compatibility" || return 1
     assert_task_logged "task test:result-schemas" || return 1
     assert_task_logged "task security:secrets" || return 1
-    assert_task_not_logged "task verify:skills" || return 1
+    assert_task_logged "task verify:skills" || return 1
     assert_task_not_logged "task verify" || return 1
     assert_gh_logged "gh pr create" || return 1
     assert_gh_logged "gh pr create --draft" || return 1
     assert_gh_logged "gh pr view 42 --json headRefOid,isDraft" || return 1
     assert_commit_title "$FIXTURE" "fix: sync harmon-devkit skills to v0.9.0" || return 1
+    grep -Fq 'task check' "$PR_BODY_LOG" || return 1
+    grep -Fq 'task verify:skills' "$PR_BODY_LOG" || return 1
 }
 
 test_ready_created_pr_is_reverted() {
@@ -585,6 +612,31 @@ test_indeterminate_title_preserves_handoff() {
         echo "an unreadable title revoked the human handoff" >&2
         return 1
     }
+}
+
+test_metadata_repair_runs_pre_publication_gates() {
+    note "metadata repair reruns the pre-publication gates"
+    FIXTURE="$(build_fixture v0.1.0)"
+    clear_logs
+    write_gh_stub
+    write_task_stub pass
+    run_helper_with_tag v0.9.0 || return 1
+    _pushed_before="$(git --git-dir="$TEST_ROOT/origin.git" rev-parse bot/sync-harmon-devkit)"
+    git -C "$FIXTURE" checkout --quiet main
+    clear_logs
+    STUB_PR_LIST="42"
+    STUB_PR_TITLE="stale title"
+    write_gh_stub
+    write_task_stub pass
+    export STUB_FAIL_TASKS=check
+    if run_helper_with_tag v0.9.0 >"$TEST_ROOT/metadata-gate.log" 2>&1; then
+        cat "$TEST_ROOT/metadata-gate.log"
+        return 1
+    fi
+    assert_task_logged "task check" || return 1
+    grep -Fq 'skills-sync-blocked pin=v0.9.0 gate=check' "$TEST_ROOT/metadata-gate.log" || return 1
+    [ "$(git --git-dir="$TEST_ROOT/origin.git" rev-parse bot/sync-harmon-devkit)" = "$_pushed_before" ] || return 1
+    ! grep -qF 'gh pr edit' "$GH_LOG" || return 1
 }
 
 test_happy_path_with_agents() {
@@ -716,6 +768,71 @@ SCRIPT
         echo "should have failed"
         return 1
     }
+}
+
+test_each_pre_publication_gate_never_pushes() {
+    note "every pre-publication gate blocks publication and identifies itself"
+    for gate in check verify:skills:offline test:result-schemas security:secrets verify:skills; do
+        FIXTURE="$(build_fixture v0.1.0)"
+        clear_logs
+        write_gh_stub
+        write_task_stub pass
+        export STUB_FAIL_TASKS="$gate"
+        if run_helper_with_tag v0.9.0 >"$TEST_ROOT/gate-failure.log" 2>&1; then
+            cat "$TEST_ROOT/gate-failure.log"
+            return 1
+        fi
+        grep -Fq "skills-sync-blocked pin=v0.9.0 gate=$gate" "$TEST_ROOT/gate-failure.log" || return 1
+        grep -Fq "consumer=test/consumer repo=evanharmon1/harmon-devkit pin=v0.9.0 gate=$gate" "$TEST_ROOT/gate-failure.log" || return 1
+        ! git --git-dir="$TEST_ROOT/origin.git" show-ref --verify --quiet refs/heads/bot/sync-harmon-devkit || return 1
+        ! grep -Eq 'gh pr (create|edit|ready)' "$GH_LOG" || return 1
+    done
+
+    # A later scheduled run checks out the unchanged base and retries the pin.
+    git -C "$FIXTURE" checkout --quiet main || return 1
+    unset STUB_FAIL_TASKS
+    run_helper_with_tag v0.9.0 || return 1
+    assert_gh_logged "gh pr create --draft" || return 1
+    git --git-dir="$TEST_ROOT/origin.git" show-ref --verify --quiet refs/heads/bot/sync-harmon-devkit
+}
+
+test_check_mutation_never_pushes() {
+    note "a pre-publication check may not mutate the committed candidate"
+    FIXTURE="$(build_fixture v0.1.0)"
+    clear_logs
+    write_gh_stub
+    write_task_stub pass
+    export STUB_CHECK_MUTATES=true
+    if run_helper_with_tag v0.9.0 >"$TEST_ROOT/check-mutation.log" 2>&1; then
+        cat "$TEST_ROOT/check-mutation.log"
+        return 1
+    fi
+    grep -Fq 'skills-sync-blocked pin=v0.9.0 gate=check' "$TEST_ROOT/check-mutation.log" || return 1
+    ! git --git-dir="$TEST_ROOT/origin.git" show-ref --verify --quiet refs/heads/bot/sync-harmon-devkit || return 1
+    ! grep -Eq 'gh pr (create|edit|ready)' "$GH_LOG" || return 1
+}
+
+test_verification_failure_writes_step_summary() {
+    note "a failed pre-publication gate writes a concise step summary"
+    FIXTURE="$(build_fixture v0.1.0)"
+    clear_logs
+    write_gh_stub
+    write_task_stub pass
+    export STUB_FAIL_TASKS=check
+    summary="$TEST_ROOT/step-summary.md"
+    : >"$summary"
+    if (
+        export GITHUB_STEP_SUMMARY="$summary"
+        run_helper_with_tag v0.9.0
+    ) >"$TEST_ROOT/check-failure.log" 2>&1; then
+        cat "$TEST_ROOT/check-failure.log"
+        return 1
+    fi
+    grep -Fq 'skills-sync-blocked pin=v0.9.0 gate=check' "$TEST_ROOT/check-failure.log" || return 1
+    grep -Fq 'evanharmon1/harmon-devkit@v0.9.0' "$summary" || return 1
+    grep -Fq 'test/consumer' "$summary" || return 1
+    grep -Fq 'task check' "$summary" || return 1
+    grep -Fq 'before the bot branch or pull request changed' "$summary" || return 1
 }
 
 test_failing_result_schema_gate_never_pushes() {
@@ -871,8 +988,9 @@ test_schema_formatted() {
     write_gh_stub
     write_task_stub pass
     run_helper_with_tag v0.9.0 || return 1
+    grep -qFx "pnpm exec prettier --check ai/schemas" "$TASK_LOG" || return 1
     for path in ai/schemas/result.integrator.schema.json template/ai/schemas/result.integrator.schema.json; do
-        grep -qF "npx --yes prettier@3 --no-config --single-quote --no-semi --trailing-comma none --print-width 100 --write $path" "$TASK_LOG" || return 1
+        grep -qF "pnpm exec prettier --write $path" "$TASK_LOG" || return 1
         [ "$(wc -l <"$FIXTURE/$path")" -gt 1 ] || return 1
         diff -u <(jq -S . "$FIXTURE/$path") <(jq -S . "$FIXTURE/.claude/skills/dev-flow-support/assets/schemas/result.integrator.schema.json") || return 1
     done
@@ -1027,6 +1145,7 @@ test_consumer_compatibility() {
                 else
                     grep -Fq 'harmon-init v5.14.0' "$TEST_ROOT/compatibility.log" || return 1
                     grep -Fq 'v0.65.0' "$TEST_ROOT/compatibility.log" || return 1
+                    grep -Fq 'skills-sync-blocked pin=v0.65.0 gate=consumer-compatibility' "$TEST_ROOT/compatibility.log" || return 1
                 fi
                 ! grep -Eq 'gh pr (create|edit|ready)' "$GH_LOG" || return 1
                 ! git --git-dir="$TEST_ROOT/origin.git" show-ref --verify --quiet refs/heads/bot/sync-harmon-devkit || return 1
@@ -1059,6 +1178,7 @@ TESTS=(
     test_ready_existing_pr_is_drafted_before_push
     test_updated_pr_is_rechecked_after_edit
     test_indeterminate_title_preserves_handoff
+    test_metadata_repair_runs_pre_publication_gates
     test_happy_path_with_agents
     test_noop_when_current
     test_dirty_tree_refused
@@ -1067,6 +1187,9 @@ TESTS=(
     test_downgrade_allowed_with_env
     test_failing_sync_never_pushes
     test_failing_verify_never_pushes
+    test_each_pre_publication_gate_never_pushes
+    test_check_mutation_never_pushes
+    test_verification_failure_writes_step_summary
     test_failing_result_schema_gate_never_pushes
     test_token_never_reaches_task
     test_app_slug_identity

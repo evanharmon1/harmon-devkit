@@ -33,6 +33,9 @@ git -C "${SCRATCH}" push origin HEAD:main >/dev/null 2>&1
 git -C "${SCRATCH}" checkout -b feature-branch >/dev/null 2>&1
 git -C "${SCRATCH}" -c user.name="Test" -c user.email="test@example.com" commit --allow-empty -m "branch commit" >/dev/null 2>&1
 git -C "${SCRATCH}" push origin feature-branch >/dev/null 2>&1
+git -C "${SCRATCH}" branch feature/nested >/dev/null 2>&1
+git -C "${SCRATCH}" branch release-1.2 >/dev/null 2>&1
+git -C "${SCRATCH}" push origin feature/nested release-1.2 >/dev/null 2>&1
 rm -rf "${SCRATCH}"
 
 BIN_DIR="${TMP}/bin"
@@ -334,6 +337,94 @@ run_sut unauthenticated
 current_branch="$(git -C "${WORKSPACES}/test-repo" rev-parse --abbrev-ref HEAD)"
 [ "$current_branch" = "feature-branch" ] || fail "expected branch feature-branch, got $current_branch"
 
+# Both authenticated clone and fallback must retain the complete branch suffix.
+for wanted_branch in feature/nested release-1.2; do
+    for auth_case in auth-ok unauthenticated; do
+        rm -rf "${WORKSPACES}"
+        mkdir -p "${WORKSPACES}"
+        printf 'test-owner/test-repo@%s\n' "$wanted_branch" >"${CONFIG}"
+        run_sut "$auth_case"
+        [ "$(git -C "${WORKSPACES}/test-repo" branch --show-current)" = "$wanted_branch" ] || fail "$auth_case lost $wanted_branch"
+    done
+done
+# The shared parser must distinguish URL authority @ from branch selection.
+# shellcheck source=.devcontainer/scripts/parse-related-repo.sh
+source .devcontainer/scripts/parse-related-repo.sh
+for repo_spec in 'owner/repo' 'https://example.test/owner/repo.git' 'git@example.test:owner/repo.git' 'git@example.test:repo.git' 'example.test:repo.git' 'ssh://git@example.test:2222/owner/repo.git'; do
+    for wanted_branch in '' feature/nested release-1.2; do
+        entry="$repo_spec"
+        [ -z "$wanted_branch" ] || entry="$entry@$wanted_branch"
+        parse_related_repo "$entry" || fail "parser refused $entry"
+        [ "$target_spec" = "$repo_spec" ] && [ "$branch" = "$wanted_branch" ] && [ "$basename" = repo ] || fail "parser changed repository or branch: $entry"
+    done
+done
+
+# Exercise the fetch consumer against the same real local remote. The selected
+# branch identifies the repository; fetch must never switch a user's checkout.
+fetch_fixture="$TMP/fetch-fixture"
+mkdir -p "$fetch_fixture/.devcontainer/scripts"
+cp .devcontainer/scripts/fetch-related-repos.sh .devcontainer/scripts/parse-related-repo.sh "$fetch_fixture/.devcontainer/scripts/"
+fetch_head="$(git -C "$WORKSPACES/test-repo" rev-parse HEAD)"
+printf 'keep local work\n' >"$WORKSPACES/test-repo/local-work.txt"
+# Redirect only the fetch transport so URL checks see the configured origin.
+fetch_bin="$TMP/fetch-bin"
+mkdir -p "$fetch_bin"
+cat >"$fetch_bin/git" <<EOF
+#!/usr/bin/env bash
+if [ "\${1:-}" = -C ] && [ "\${3:-}" = fetch ]; then
+    dir="\$2"
+    shift 3
+    args=()
+    for arg in "\$@"; do
+        [ "\$arg" != origin ] || arg="${BARE_REPO}"
+        args+=("\$arg")
+    done
+    printf 'fetch\n' >>"${TMP}/slashless-fetch.log"
+    exec "${REAL_GIT}" -C "\$dir" fetch "\${args[@]}"
+fi
+exec "${REAL_GIT}" "\$@"
+EOF
+chmod +x "$fetch_bin/git"
+for fetch_spec in 'test-owner/test-repo@feature/nested' 'https://example.test/test-owner/test-repo.git@release-1.2' 'git@example.test:test-owner/test-repo.git@feature/nested' 'ssh://git@example.test/test-owner/test-repo.git@release-1.2'; do
+    printf '%s\n' "$fetch_spec" >"$fetch_fixture/.devcontainer/related-repos.txt"
+    case "$fetch_spec" in
+    test-owner/*) git -C "$WORKSPACES/test-repo" remote set-url origin "$BARE_REPO" ;;
+    *)
+        explicit_url="${fetch_spec%@*}"
+        git -C "$WORKSPACES/test-repo" remote set-url origin "$explicit_url"
+        ;;
+    esac
+    fetch_out="$(PATH="$fetch_bin:$PATH" bash "$fetch_fixture/.devcontainer/scripts/fetch-related-repos.sh" "$WORKSPACES" 2>&1)" || fail "fetch failed: $fetch_out"
+    case "$fetch_out" in
+    *'Related-repo fetch: 1 fetched'*) ;;
+    *) fail "fetch did not find test-repo for $fetch_spec: $fetch_out" ;;
+    esac
+    [ "$(git -C "$WORKSPACES/test-repo" rev-parse HEAD)" = "$fetch_head" ] || fail 'fetch switched HEAD'
+    [ "$(cat "$WORKSPACES/test-repo/local-work.txt")" = 'keep local work' ] || fail 'fetch changed local work'
+done
+
+# Slashless SCP remotes have no owner/repo pair. Exercise the actual fetch
+# consumer with exact remote identity and same-basename mismatch controls.
+for slashless in 'git@example.test:test-repo.git' 'example.test:test-repo.git'; do
+    git -C "$WORKSPACES/test-repo" remote set-url origin "$slashless"
+    for selected_branch in '' '@release-1.2' '@feature/nested'; do
+        printf '%s%s\n' "$slashless" "$selected_branch" >"$fetch_fixture/.devcontainer/related-repos.txt"
+        : >"$TMP/slashless-fetch.log"
+        fetch_out="$(PATH="$fetch_bin:$PATH" bash "$fetch_fixture/.devcontainer/scripts/fetch-related-repos.sh" "$WORKSPACES" 2>&1)" || fail "slashless fetch failed: $fetch_out"
+        case "$fetch_out" in *'Related-repo fetch: 1 fetched'*) ;; *) fail "slashless identity rejected: $fetch_out" ;; esac
+        [ "$(cat "$TMP/slashless-fetch.log")" = fetch ] || fail 'slashless fetch did not run exactly once'
+    done
+    for mismatch in 'git@different.test:test-repo.git@release' 'git@example.test:other/test-repo.git@release'; do
+        printf '%s\n' "$mismatch" >"$fetch_fixture/.devcontainer/related-repos.txt"
+        : >"$TMP/slashless-fetch.log"
+        fetch_out="$(PATH="$fetch_bin:$PATH" bash "$fetch_fixture/.devcontainer/scripts/fetch-related-repos.sh" "$WORKSPACES" 2>&1)" || fail "mismatch fetch invocation failed: $fetch_out"
+        case "$fetch_out" in *'1 identity mismatches'*) ;; *) fail "same-basename mismatch accepted: $fetch_out" ;; esac
+        [ ! -s "$TMP/slashless-fetch.log" ] || fail 'mismatched remote was fetched'
+    done
+    [ "$(git -C "$WORKSPACES/test-repo" rev-parse HEAD)" = "$fetch_head" ] || fail 'slashless fetch moved HEAD'
+    [ "$(cat "$WORKSPACES/test-repo/local-work.txt")" = 'keep local work' ] || fail 'slashless fetch changed local work'
+done
+
 # --- Test 8: Orphaned temporary directories inside the staging directory are reaped; foreign ones are not ---
 echo "==> orphaned temporary directories in the staging directory are reaped, foreign .bootstrap-* directories are not"
 rm -rf "${WORKSPACES}" && mkdir -p "${WORKSPACES}"
@@ -527,6 +618,7 @@ echo "==> fallback URL derives from the origin remote host when GH_HOST is unset
 ORIGIN_FIXTURE="${TMP}/origin-fixture"
 mkdir -p "${ORIGIN_FIXTURE}/.devcontainer/scripts"
 cp "${SUT}" "${ORIGIN_FIXTURE}/.devcontainer/scripts/bootstrap-related-repos.sh"
+cp .devcontainer/scripts/parse-related-repo.sh "${ORIGIN_FIXTURE}/.devcontainer/scripts/"
 "${REAL_GIT}" -C "${ORIGIN_FIXTURE}" init -q
 origin_cases="https://ghe-https.example.com/o/r.git|ghe-https.example.com
 ssh://git@ghe-ssh.example.com:2222/o/r.git|ghe-ssh.example.com

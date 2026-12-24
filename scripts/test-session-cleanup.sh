@@ -973,15 +973,20 @@ git -C "$fixture" worktree add -q --detach "$test_tmp/wt-staged" main
     cd "$test_tmp/wt-staged"
     echo staged-only >staged.txt
     git add staged.txt
+    git update-index --skip-worktree staged.txt
 )
+cp "$gitdir/worktrees/wt-staged/index" "$test_tmp/staged-index-before"
 rm -rf "$test_tmp/wt-staged"
 
 if staged_out="$(cd "$fixture" && bash scripts/clean-worktree-records.sh 2>&1)"; then
     fail "record prune exited zero with a staged-divergent index present: $staged_out"
 fi
 expect_contains "$staged_out" "record 'wt-staged' — its index diverges from the recorded HEAD" "staged: divergent index refused"
-expect_contains "$staged_out" "GIT_INDEX_FILE='" "staged: recovery command shell-quotes the index path"
+expect_contains "$staged_out" "index preserved" "staged: preservation warning present"
 [ -d "$gitdir/worktrees/wt-staged" ] || fail "staged: index-carrying record was swept"
+
+cmp -s "$gitdir/worktrees/wt-staged/index" "$test_tmp/staged-index-before" || fail 'staged: refusal changed the index'
+[ "$(GIT_INDEX_FILE="$gitdir/worktrees/wt-staged/index" git -C "$fixture" show :staged.txt)" = staged-only ] || fail 'staged: skip-worktree bytes no longer recoverable'
 
 rm -f "$gitdir/worktrees/wt-staged/index"
 if staged_ok_out="$(cd "$fixture" && bash scripts/clean-worktree-records.sh 2>&1)"; then
@@ -991,6 +996,32 @@ expect_contains "$staged_ok_out" "pruned record 'wt-staged'" "staged: adopted re
 expect_contains "$staged_ok_out" "PINNED  refs/session-cleanup/pin/wt-staged" "staged: detached head pinned for explicit settlement"
 git -C "$fixture" update-ref -d refs/session-cleanup/pin/wt-staged
 echo "ok: a staged-divergent index refuses the sweep until adopted"
+
+# A repository-local submodule ignore policy cannot hide staged gitlinks.
+git -C "$fixture" worktree add -q --detach "$test_tmp/wt-gitlink" main
+git -C "$fixture" config submodule.fixture.ignore all
+printf '[submodule "fixture"]\n\tpath = fixture\n\turl = ../fixture\n' >"$test_tmp/wt-gitlink/.gitmodules"
+git -C "$test_tmp/wt-gitlink" add .gitmodules
+gitlink_old="$(git -C "$test_tmp/wt-gitlink" rev-parse HEAD)"
+git -C "$test_tmp/wt-gitlink" update-index --add --cacheinfo "160000,$gitlink_old,fixture"
+LEFTHOOK=0 git -C "$test_tmp/wt-gitlink" commit -qm 'test: gitlink baseline'
+gitlink_new="$(git -C "$test_tmp/wt-gitlink" rev-parse HEAD)"
+git -C "$test_tmp/wt-gitlink" update-index --cacheinfo "160000,$gitlink_new,fixture"
+git -C "$test_tmp/wt-gitlink" diff-index --cached --quiet HEAD || fail 'gitlink: fixture ignore policy did not apply'
+cp "$gitdir/worktrees/wt-gitlink/index" "$test_tmp/gitlink-index-before"
+rm -rf "$test_tmp/wt-gitlink"
+if gitlink_out="$(cd "$fixture" && bash scripts/clean-worktree-records.sh 2>&1)"; then
+    fail "gitlink: sweep accepted hidden staged change: $gitlink_out"
+fi
+expect_contains "$gitlink_out" "record 'wt-gitlink' — its index diverges" 'gitlink: staged change refused'
+cmp -s "$gitdir/worktrees/wt-gitlink/index" "$test_tmp/gitlink-index-before" || fail 'gitlink: index changed'
+rm "$gitdir/worktrees/wt-gitlink/index"
+if gitlink_ok_out="$(cd "$fixture" && bash scripts/clean-worktree-records.sh 2>&1)"; then
+    fail 'gitlink: detached pin unexpectedly settled'
+fi
+expect_contains "$gitlink_ok_out" "pruned record 'wt-gitlink'" 'gitlink: adopted record prunes'
+git -C "$fixture" update-ref -d refs/session-cleanup/pin/wt-gitlink
+git -C "$fixture" config --unset submodule.fixture.ignore
 
 # ── Case E7f: record removal honors the worktree lifecycle lock ────────────
 # A record for a tree under .worktrees/ takes the same per-path lock that

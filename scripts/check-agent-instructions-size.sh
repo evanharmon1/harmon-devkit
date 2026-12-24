@@ -14,6 +14,31 @@ esac
 
 [ -f "$file" ] || exit 0
 bytes="$(wc -c <"$file" | tr -d '[:space:]')"
+# Explicit repository settings must accommodate the policy they claim to load.
+# The default 32 KiB portability warning below remains advisory.
+shift "$(($# > 0 ? 1 : 0))"
+for config in "$@"; do
+    [ -f "$config" ] || continue
+    budget="$(awk '
+        /^[[:space:]]*\[/ { exit }
+        /^[[:space:]]*project_doc_max_bytes[[:space:]]*=/ {
+            sub(/^[^=]*=[[:space:]]*/, "")
+            sub(/[[:space:]]*#.*/, "")
+            gsub(/[[:space:]_]/, "")
+            print
+        }
+    ' "$config")"
+    case "$budget" in
+    '' | *[!0-9]*)
+        echo "FAIL: $config needs an explicit numeric project_doc_max_bytes" >&2
+        exit 1
+        ;;
+    esac
+    if ! awk -v budget="$budget" -v bytes="$bytes" 'BEGIN { exit !(budget >= bytes) }'; then
+        echo "FAIL: $config allows $budget instruction bytes, but $file needs $bytes" >&2
+        exit 1
+    fi
+done
 [ "$bytes" -gt "$limit" ] || exit 0
 
 message="$file is ${bytes} bytes; Codex reads 32 KiB by default. Keep Claude quality primary, but consider splitting nested guidance or raising project_doc_max_bytes."

@@ -34,7 +34,8 @@
 // does not know) leaves the Tier unwritten, `needs-triage` still maintained,
 // and the reason reported. The job never fails on an old reader.
 //
-// Writers: ONLY `tier:<value>` (one of the five rungs) and `needs-triage`
+// Writers: ONLY `tier:<value>` (one of the five rungs, either bottom-rung
+// spelling) and `needs-triage`
 // (assertWritable). Never over an issue carrying `tier:pinned`; an ambiguous
 // pin (two or more tier values beside `tier:pinned`) is reported and left for
 // a human. Never `tier:pinned`, `tier:adaptive`, `priority:*`,
@@ -61,11 +62,20 @@
 import { existsSync, readFileSync, appendFileSync } from 'node:fs'
 import { resolve as resolvePath } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import {
+  TIER_VALUES as LADDER_TIER_VALUES,
+  BOTTOM_TIER_SPELLINGS,
+  canonicalTier
+} from './lib/tier-ladder.mjs'
 
 // The Tier ladder is vocabulary, not policy: specs/dev-flow-v2.md pins
-// tier_order as local → economy → standard → frontier → apex. Only the
-// [tier.matrix] cells are per-repository, and those come from the reader.
-export const TIER_VALUES = Object.freeze(['local', 'economy', 'standard', 'frontier', 'apex'])
+// tier_order as micro → economy → standard → frontier → apex, and the one
+// definition is lib/tier-ladder.mjs. TIER_VALUES is every spelling a Tier
+// label may carry, the deprecated `local` included (ADR 2026-12-20): a
+// tier:local and a tier:micro label are one Tier. Only the [tier.matrix]
+// cells are per-repository, and those come from the reader, in the spelling
+// the repository's policy declares.
+export const TIER_VALUES = LADDER_TIER_VALUES
 export const PIN_LABEL = 'tier:pinned'
 export const RETIRED_TIER_LABEL = 'tier:adaptive'
 export const NEEDS_TRIAGE = 'needs-triage'
@@ -190,7 +200,9 @@ function axisState(issue, family, recognized, reports) {
  * issue:  { labels: string[], issueType: string|null, fields: { Impact?, Risk?, Complexity? },
  *           truncated?: string|null }
  * ctx:    { vocabulary: activeVocabulary(...) | null (registry unreadable),
- *           derive: ((risk, complexity) => tier) | null, underivable: string|null }
+ *           derive: ((risk, complexity) => tier) | null, underivable: string|null,
+ *           bottomTier?: string|null — the bottom rung's spelling in the
+ *           repository's declared tier_order, null when unknown }
  *
  * Returns { add: string[], remove: string[], reports: {code, message}[], tier, triaged }.
  */
@@ -237,6 +249,12 @@ export function decide(issue, ctx) {
   }
 
   const tierLabels = labels.filter((l) => TIER_VALUES.some((t) => l === `tier:${t}`))
+  // Two spellings of the bottom rung are one Tier (ADR 2026-12-20).
+  const rungsOf = (ls) => new Set(ls.map((l) => canonicalTier(l.slice('tier:'.length))))
+  const bottomLabels = tierLabels.filter((l) =>
+    BOTTOM_TIER_SPELLINGS.some((t) => l === `tier:${t}`)
+  )
+  const declaredBottom = BOTTOM_TIER_SPELLINGS.includes(ctx.bottomTier) ? ctx.bottomTier : null
   if (labels.includes(RETIRED_TIER_LABEL)) {
     reports.push({
       code: 'tier-retired',
@@ -246,8 +264,9 @@ export function decide(issue, ctx) {
 
   let tier = null
   if (labels.includes(PIN_LABEL)) {
-    // Nothing automated writes over a pinned Tier (D5).
-    if (tierLabels.length > 1) {
+    // Nothing automated writes over a pinned Tier (D5), not even to collapse
+    // the two bottom-rung spellings.
+    if (rungsOf(tierLabels).size > 1) {
       reports.push({
         code: 'ambiguous-pin',
         message: `${PIN_LABEL} with ${tierLabels.join(', ')}: left for a human, never resolved by picking one`
@@ -257,6 +276,11 @@ export function decide(issue, ctx) {
         code: 'pin-without-tier',
         message: `${PIN_LABEL} without a tier value: left for a human`
       })
+    } else if (bottomLabels.length > 1) {
+      reports.push({
+        code: 'tier-alias',
+        message: `${PIN_LABEL} with ${bottomLabels.join(' and ')}, one Tier in two spellings: left for a human`
+      })
     }
   } else if (values.risk === null || values.complexity === null) {
     if (tierLabels.length > 0) {
@@ -264,6 +288,12 @@ export function decide(issue, ctx) {
         code: 'cache-unverifiable',
         message: `${tierLabels.join(', ')} without both Risk and Complexity: left in place, never used as an input`
       })
+    }
+    // Both bottom-rung spellings are one Tier: keep the declared one and drop
+    // the other. Nothing is derived, and the label removed is never the only
+    // Tier label, since its replacement is already on the issue.
+    if (declaredBottom !== null && bottomLabels.length > 1) {
+      for (const l of bottomLabels) if (l !== `tier:${declaredBottom}`) remove.push(l)
     }
   } else if (ctx.derive === null) {
     reports.push({ code: 'tier-not-derivable', message: `tier not derivable: ${ctx.underivable}` })
@@ -320,23 +350,33 @@ export async function loadReader(root, candidates = READER_CANDIDATES) {
 
 /**
  * Derive with a loaded reader over one repository's policy text (null when
- * that repository has none). Never throws: returns { derive, underivable }.
+ * that repository has none). Never throws: returns { derive, underivable,
+ * bottomTier }. `bottomTier` is the bottom rung as the policy's tier_order
+ * spells it (`micro`, or the deprecated `local`), null when unknown; the
+ * derived Tier is always in that spelling, since the reader resolves every
+ * matrix cell onto the declared ladder.
  */
 export function derivationFrom(bundle, policyText) {
-  if (bundle.underivable) return { derive: null, underivable: bundle.underivable }
-  if (policyText === null) return { derive: null, underivable: 'no .devflow.toml' }
+  if (bundle.underivable) return { derive: null, underivable: bundle.underivable, bottomTier: null }
+  if (policyText === null)
+    return { derive: null, underivable: 'no .devflow.toml', bottomTier: null }
   try {
     const resolved = bundle.reader.resolvePolicy(bundle.parseToml(policyText))
+    const declared = Array.isArray(resolved?.tier_order) ? resolved.tier_order[0] : null
+    const bottomTier = BOTTOM_TIER_SPELLINGS.includes(declared) ? declared : null
     const matrix = resolved?.tier_matrix ?? null
-    if (matrix === null) return { derive: null, underivable: 'the policy has no [tier.matrix]' }
+    if (matrix === null)
+      return { derive: null, underivable: 'the policy has no [tier.matrix]', bottomTier }
     return {
       derive: (risk, complexity) => bundle.reader.deriveTier(matrix, { risk, complexity }),
-      underivable: null
+      underivable: null,
+      bottomTier
     }
   } catch (err) {
     return {
       derive: null,
-      underivable: `the reader at ${bundle.path} could not resolve the policy: ${err.message}`
+      underivable: `the reader at ${bundle.path} could not resolve the policy: ${err.message}`,
+      bottomTier: null
     }
   }
 }
@@ -786,7 +826,12 @@ export async function run(
     if (derivation.derive === null) {
       warnRepo(repo, `tier not derivable: ${derivation.underivable}; no Tier is written`)
     }
-    return { vocabulary, derive: derivation.derive, underivable: derivation.underivable }
+    return {
+      vocabulary,
+      derive: derivation.derive,
+      underivable: derivation.underivable,
+      bottomTier: derivation.bottomTier
+    }
   }
   log(`| Issue | Added | Removed | Reports |`)
   log(`|---|---|---|---|`)

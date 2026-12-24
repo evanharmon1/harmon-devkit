@@ -32,7 +32,8 @@
 # launch subshell unsets every raw provider key after exporting
 # ANTHROPIC_AUTH_TOKEN, so the token is the only secret in scope.
 
-# Launch Claude Code with Kimi K3 without changing the parent shell environment.
+# Launch Claude Code with Kimi K3.1 Pro for primary work and K3 for Sonnet,
+# lightweight tiers and subagents, without changing the parent shell environment.
 # Uses an existing KIMI_API_KEY (or MOONSHOT_API_KEY), otherwise loads it from
 # $CLAUDE_PROVIDERS_ENV_FILE through `op run` (dev profile only — bot has no op).
 claude-kimi() {
@@ -64,11 +65,11 @@ claude-kimi() {
         unset CLAUDE_PROVIDERS_OP_RUN_ACTIVE
         export ANTHROPIC_BASE_URL="https://api.moonshot.ai/anthropic"
         export ANTHROPIC_AUTH_TOKEN="$api_key"
-        export ANTHROPIC_MODEL="kimi-k3[1m]"
-        export ANTHROPIC_DEFAULT_OPUS_MODEL="kimi-k3[1m]"
+        export ANTHROPIC_MODEL="kimi-k3.1-pro"
+        export ANTHROPIC_DEFAULT_OPUS_MODEL="kimi-k3.1-pro"
         export ANTHROPIC_DEFAULT_SONNET_MODEL="kimi-k3[1m]"
         export ANTHROPIC_DEFAULT_HAIKU_MODEL="kimi-k3[1m]"
-        export ANTHROPIC_DEFAULT_FABLE_MODEL="kimi-k3[1m]"
+        export ANTHROPIC_DEFAULT_FABLE_MODEL="kimi-k3.1-pro"
         export CLAUDE_CODE_SUBAGENT_MODEL="kimi-k3[1m]"
         export ENABLE_CLAUDEAI_MCP_SERVERS="false"
         export ENABLE_TOOL_SEARCH="false"
@@ -77,7 +78,8 @@ claude-kimi() {
     )
 }
 
-# Launch Claude Code with DeepSeek V4.1 Flash without changing the parent shell
+# Launch Claude Code with DeepSeek V4 Pro for primary work and V4.1 Flash for
+# Sonnet, lightweight tiers and subagents, without changing the parent shell
 # environment.
 # Uses an existing DEEPSEEK_API_KEY, otherwise loads it from
 # $CLAUDE_PROVIDERS_ENV_FILE through `op run` (dev profile only — bot has no op).
@@ -110,18 +112,18 @@ claude-deepseek() {
         unset CLAUDE_PROVIDERS_OP_RUN_ACTIVE
         export ANTHROPIC_BASE_URL="https://api.deepseek.com/anthropic"
         export ANTHROPIC_AUTH_TOKEN="$api_key"
-        export ANTHROPIC_MODEL="deepseek-flash"
-        export ANTHROPIC_DEFAULT_OPUS_MODEL="deepseek-flash"
+        export ANTHROPIC_MODEL="deepseek-v4-pro[1m]"
+        export ANTHROPIC_DEFAULT_OPUS_MODEL="deepseek-v4-pro[1m]"
         export ANTHROPIC_DEFAULT_SONNET_MODEL="deepseek-flash"
         export ANTHROPIC_DEFAULT_HAIKU_MODEL="deepseek-flash"
-        export ANTHROPIC_DEFAULT_FABLE_MODEL="deepseek-flash"
+        export ANTHROPIC_DEFAULT_FABLE_MODEL="deepseek-v4-pro[1m]"
         export CLAUDE_CODE_SUBAGENT_MODEL="deepseek-flash"
         export ENABLE_CLAUDEAI_MCP_SERVERS="false"
         command claude "$@"
     )
 }
 
-# Launch Claude Code with Z.AI GLM-5.3 for primary work and GLM-5.3-Flash for
+# Launch Claude Code with Z.AI GLM-5.4 for primary work and GLM-5.3-Flash for
 # lightweight tiers and subagents. Uses an existing ZAI_API_KEY, otherwise loads it from
 # $CLAUDE_PROVIDERS_ENV_FILE through `op run` (dev profile only — bot has no op).
 claude-glm() {
@@ -153,11 +155,11 @@ claude-glm() {
         unset CLAUDE_PROVIDERS_OP_RUN_ACTIVE
         export ANTHROPIC_BASE_URL="https://api.z.ai/api/anthropic"
         export ANTHROPIC_AUTH_TOKEN="$api_key"
-        export ANTHROPIC_MODEL="glm-5.3"
-        export ANTHROPIC_DEFAULT_OPUS_MODEL="glm-5.3"
-        export ANTHROPIC_DEFAULT_SONNET_MODEL="glm-5.3"
+        export ANTHROPIC_MODEL="glm-5.4"
+        export ANTHROPIC_DEFAULT_OPUS_MODEL="glm-5.4"
+        export ANTHROPIC_DEFAULT_SONNET_MODEL="glm-5.4"
         export ANTHROPIC_DEFAULT_HAIKU_MODEL="glm-5.3-flash"
-        export ANTHROPIC_DEFAULT_FABLE_MODEL="glm-5.3"
+        export ANTHROPIC_DEFAULT_FABLE_MODEL="glm-5.4"
         export CLAUDE_CODE_SUBAGENT_MODEL="glm-5.3-flash"
         export ENABLE_CLAUDEAI_MCP_SERVERS="false"
         export ENABLE_TOOL_SEARCH="false"
@@ -167,8 +169,8 @@ claude-glm() {
     )
 }
 
-# Launch Claude Code with Qwen3.8-Max for the main/reasoning roles,
-# Qwen3-Coder-Plus for coding, and Qwen3.8-Flash for lightweight/subagent roles,
+# Launch Claude Code with Qwen4-Max for the main/reasoning roles,
+# Qwen3.7-Plus for coding, and Qwen3.8-Flash for lightweight/subagent roles,
 # without changing the parent shell environment. Uses an existing QWEN_API_KEY, otherwise loads it from
 # $CLAUDE_PROVIDERS_ENV_FILE through `op run` (dev profile only — bot has no op).
 claude-qwen() {
@@ -200,10 +202,10 @@ claude-qwen() {
         unset CLAUDE_PROVIDERS_OP_RUN_ACTIVE
         export ANTHROPIC_BASE_URL="https://dashscope.aliyuncs.com/api/anthropic"
         export ANTHROPIC_AUTH_TOKEN="$api_key"
-        export ANTHROPIC_MODEL="qwen3.8-max"
-        export ANTHROPIC_DEFAULT_OPUS_MODEL="qwen3.8-max"
-        export ANTHROPIC_DEFAULT_FABLE_MODEL="qwen3.8-max"
-        export ANTHROPIC_DEFAULT_SONNET_MODEL="qwen3-coder-plus"
+        export ANTHROPIC_MODEL="qwen4-max"
+        export ANTHROPIC_DEFAULT_OPUS_MODEL="qwen4-max"
+        export ANTHROPIC_DEFAULT_FABLE_MODEL="qwen4-max"
+        export ANTHROPIC_DEFAULT_SONNET_MODEL="qwen3.7-plus"
         export ANTHROPIC_DEFAULT_HAIKU_MODEL="qwen3.8-flash"
         export CLAUDE_CODE_SUBAGENT_MODEL="qwen3.8-flash"
         export ENABLE_CLAUDEAI_MCP_SERVERS="false"

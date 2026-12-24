@@ -26,6 +26,11 @@
 #                      collation locale from `locale -a` (preferring one whose
 #                      sort order genuinely differs from C, e.g. en_US.UTF-8)
 #                      and under explicit LC_ALL=C.
+#   7. codex models  — the models in .codex/agents/*.toml, the devcontainer's
+#                      Codex config, codex-review.sh and the effort probe are ids
+#                      the registry lists for codex-cli, and the two guides state
+#                      the same defaults. Only harmon-init runs this one: a
+#                      generated repository may pin its own models.
 #
 # Dimensions 3 and 4 target files that only some render profiles ship
 # (setup-github-labels.sh, claude-providers.sh); each is skipped, loudly, when
@@ -244,8 +249,15 @@ if [ -f "$wrappers_glob" ]; then
             ' "$wrappers_glob")"
             exported_ids="$(printf '%s\n' "$wrapper_body" |
                 sed -n -E 's/^[[:space:]]*export (ANTHROPIC_MODEL|ANTHROPIC_DEFAULT_(OPUS|SONNET|HAIKU|FABLE)_MODEL|CLAUDE_CODE_SUBAGENT_MODEL)="([^"]+)"/\3/p' |
+                sed 's/\[1m\]$//' |
                 LC_ALL=C sort -u)"
-            if [ "$exported_ids" != "$declared_ids" ]; then
+            # A family may list more lines for a harness than the wrapper has
+            # tiers, so a declared id may go unused; an exported one may not be
+            # undeclared. The mapping check below says which id each variable
+            # must carry. `[1m]` is Claude Code's context suffix, not part of
+            # the provider's id.
+            undeclared_ids="$(LC_ALL=C comm -13 <(printf '%s\n' "$declared_ids") <(printf '%s\n' "$exported_ids"))"
+            if [ -z "$exported_ids" ] || [ -n "$undeclared_ids" ]; then
                 fail "provider wrapper '$fn' exports model IDs [$exported_ids] but registry harness '$harness' declares [$declared_ids] — update the wrapper exports and model cli_ids together"
             fi
 
@@ -255,12 +267,13 @@ if [ -f "$wrappers_glob" ]; then
             # from registry invariants so no family-specific mapping can drift.
             while IFS=$'\t' read -r variable expected_id; do
                 actual_id="$(printf '%s\n' "$wrapper_body" |
-                    sed -n -E "s/^[[:space:]]*export ${variable}=\"([^\"]+)\"/\1/p")"
+                    sed -n -E "s/^[[:space:]]*export ${variable}=\"([^\"]+)\"/\1/p" |
+                    sed 's/\[1m\]$//')"
                 if [ -z "$expected_id" ] || [ "$actual_id" != "$expected_id" ]; then
                     fail "provider wrapper '$fn' maps $variable to [$actual_id], expected registry-derived [$expected_id]"
                 fi
             done < <(jq -r --arg f "$family" --arg h "$harness" '
-                def rank: {local: 0, economy: 1, standard: 2, frontier: 3, apex: 4}[.];
+                def rank: {micro: 0, local: 0, economy: 1, standard: 2, frontier: 3, apex: 4}[.];
                 [.families[] | select(.slug == $f) | .models[] | select(.cli_ids[$h])]
                     | sort_by(.tier | rank) as $models
                     | ($models[-1].cli_ids[$h]) as $strongest
@@ -379,13 +392,81 @@ if [ "${REGISTRY_DRIFT_LOCALE_SUBRUN:-0}" != 1 ]; then
     fi
 fi
 
+# ── 7. shipped Codex models ────────────────────────────────────────────────
+# A model line carries one CLI id, so a default left behind when the registry
+# moves on no longer resolves to a registered line. Each layer is checked
+# against its own registry, and the ids are read from the files, never restated.
+# The answers file marks harmon-init: another template may have a template/ too.
+if [ -f .dogfood-answers.yml ]; then
+    codex_ids_filter='.families[].models[]?.cli_ids["codex-cli"]? // empty'
+    root_codex_ids="$(jq -r "$codex_ids_filter" "$registry")"
+    # The template registry is Jinja, but its families array is plain JSON.
+    template_codex_ids="$({
+        echo '{'
+        sed -n '/^  "families": \[/,/^  \]/p' template/agent-registry.json.jinja | sed '$s/,$//'
+        echo '}'
+    } | jq -r "$codex_ids_filter")" ||
+        fail "cannot read the families array of template/agent-registry.json.jinja"
+
+    # check_codex_models <registered ids> <file> <sed -E expression printing one
+    # value a line> [<guide> <words before the default's id in that guide>]
+    check_codex_models() {
+        local registered="$1" file="$2" expression="$3" guide="${4:-}" words="${5:-}" shipped model stated
+        if [ ! -f "$file" ]; then
+            fail "$file is missing, so its Codex model cannot be checked — update its path in this check if it moved"
+            return 0
+        fi
+        shipped="$(sed -n -E "$expression" "$file")"
+        if [ -z "$shipped" ]; then
+            fail "no Codex model could be read from $file — update the expression in this check if its form changed"
+            return 0
+        fi
+        while IFS= read -r model; do
+            grep -qxF -e "$model" <<<"$registered" ||
+                fail "$file ships Codex model '$model', which the registry does not list as a codex-cli id [$(echo "$registered" | tr '\n' ' ')] — move the default to a listed id, or register the model"
+        done <<<"$shipped"
+        [ -n "$guide" ] || return 0
+        stated="$(sed -n -E "s/.*$words \`([^\`]+)\`.*/\1/p" "$guide" || true)"
+        if [ -z "$stated" ]; then
+            fail "$guide has no line with '$words' and a model id — update the words in this check if the sentence changed"
+        elif [ "$stated" != "$shipped" ]; then
+            fail "$guide states the default '$stated', but $file ships '$shipped' — update the guide"
+        fi
+    }
+
+    toml_model="s/^[[:space:]]*\"?model\"?[[:space:]]*=[[:space:]]*[\"']([^\"']+)[\"'].*/\1/p"
+    review_model='s/^review_model="([^"]+)".*/\1/p'
+    probe_models='/CODEX_PROBE_MODELS:-/{s/.*:-([^}]+)[}].*/\1/;y/ /\n/;p;}'
+
+    for agent in .codex/agents/*.toml; do
+        check_codex_models "$root_codex_ids" "$agent" "$toml_model"
+    done
+    for agent in template/.codex/agents/*.toml template/.codex/agents/*.toml"[% endif %]"; do
+        check_codex_models "$template_codex_ids" "$agent" "$toml_model"
+    done
+    check_codex_models "$root_codex_ids" .devcontainer/config/codex-system-config.toml "$toml_model" \
+        docs/guides/devcontainers.md "Both profiles default to"
+    check_codex_models "$template_codex_ids" \
+        "template/[% if devcontainer %].devcontainer[% endif %]/config/codex-system-config.toml" "$toml_model" \
+        "template/docs/guides/[% if devcontainer %]devcontainers.md[% endif %].jinja" "Both profiles default to"
+    check_codex_models "$root_codex_ids" scripts/codex-review.sh "$review_model" \
+        docs/guides/codex-review.md "explicitly select"
+    check_codex_models "$template_codex_ids" \
+        "template/scripts/[% if use_codex_review %]codex-review.sh[% endif %]" "$review_model" \
+        "template/docs/guides/[% if use_codex_review %]codex-review.md[% endif %]" "explicitly select"
+    # The effort probe is a root-only script.
+    check_codex_models "$root_codex_ids" scripts/codex-effort-probe.sh "$probe_models"
+else
+    echo "note: this repository is not the template — skipping the shipped Codex model binding" >&2
+fi
+
 if [ "$fails" -ne 0 ]; then
     echo "test-registry-drift: $fails drift finding(s) above." >&2
     echo "Live Foreman adapter roster check (network, non-gating): task foreman:audit-adapters" >&2
     exit 1
 fi
 
-echo "test-registry-drift: registry, labels, provisioning, wrappers, and adapters agree."
+echo "test-registry-drift: every binding that applies to this repository agrees with the registry."
 echo "  (live Foreman roster check is task foreman:audit-adapters — network, not part of this gate)"
 if [ -n "$collation_note" ]; then
     echo "$collation_note"

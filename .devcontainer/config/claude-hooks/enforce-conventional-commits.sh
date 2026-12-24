@@ -142,19 +142,25 @@ print(json.dumps(all_messages))
 
 [[ -n "$messages_json" && "$messages_json" != "[]" ]] || exit 0
 
-# Delegate to the Taskfile's commitlint rules via stdin, without evaluating
-# or re-quoting the message as a shell/template expression.
+# Validate via the project's local commitlint binary when installed, falling
+# back to the Taskfile's commitlint rules via stdin, without evaluating or
+# re-quoting the message as a shell/template expression.
 cd "${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}"
 
-# Fail open if the toolchain is unavailable or the target doesn't exist in the local Taskfile.
-command -v task >/dev/null 2>&1 || exit 0
-task lint:commit-msg:text --summary >/dev/null 2>&1 || exit 0
+validator_cmd=(task lint:commit-msg:text)
+if [ -f ./node_modules/.bin/commitlint ] && [ -x ./node_modules/.bin/commitlint ]; then
+    validator_cmd=(./node_modules/.bin/commitlint)
+else
+    # Fail open if the toolchain is unavailable or the target doesn't exist in the local Taskfile.
+    command -v task >/dev/null 2>&1 || exit 0
+    task lint:commit-msg:text --summary >/dev/null 2>&1 || exit 0
+fi
 
 while IFS= read -r -d "" msg; do
     case "$msg" in
     "Merge "* | "Revert "* | "fixup!"* | "squash!"*) continue ;;
     esac
-    if ! output="$(printf '%s' "$msg" | task lint:commit-msg:text 2>&1)"; then
+    if ! output="$(printf '%s' "$msg" | "${validator_cmd[@]}" 2>&1)"; then
         {
             echo "enforce-conventional-commits: commit message does not match Conventional Commits."
             echo "  got: $msg"

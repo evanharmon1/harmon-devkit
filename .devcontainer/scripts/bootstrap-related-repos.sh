@@ -81,6 +81,8 @@ trap 'exit 143' TERM
 trap 'exit 129' HUP
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=.devcontainer/scripts/parse-related-repo.sh
+source "$SCRIPT_DIR/parse-related-repo.sh"
 CONFIG_FILE="${CONFIG_FILE:-${SCRIPT_DIR}/../related-repos.txt}"
 WORKSPACES_DIR="${1:-${WORKSPACES_DIR:-/workspaces}}"
 # Normalize once (one trailing slash, unless the value is exactly "/") so the staging
@@ -278,32 +280,7 @@ while IFS= read -r raw_line || [ -n "$raw_line" ]; do
     # Skip blank lines (and lines that were comment-only).
     [ -z "$line" ] && continue
 
-    # Split optional @branch suffix. Only split on the LAST @ so ssh URLs
-    # like git@github.com:o/r.git are not mangled — those URLs always end
-    # in .git, so a trailing @branch on the same line is unambiguous.
-    branch=""
-    target_spec="$line"
-    if [[ "$line" == *"@"* ]]; then
-        suffix="${line##*@}"
-        # Treat the suffix as a branch only if it doesn't look like a host
-        # (no dots, no colons, no slashes). This keeps `git@github.com:...`
-        # intact while still splitting `owner/repo@feature/foo` correctly
-        # only when the user wrote a plain branch name.
-        if [[ "$suffix" != *.* && "$suffix" != *:* && "$suffix" != */* ]]; then
-            branch="$suffix"
-            target_spec="${line%@*}"
-        fi
-    fi
-
-    # Derive the target basename.
-    #   owner/repo                  -> repo
-    #   https://host/owner/repo.git -> repo
-    #   git@host:owner/repo.git     -> repo
-    basename_raw="${target_spec##*/}"  # strip everything up to last /
-    basename_raw="${basename_raw##*:}" # strip ssh "host:" prefix if any
-    basename="${basename_raw%.git}"    # strip optional .git
-
-    if [ -z "$basename" ]; then
+    if ! parse_related_repo "$line"; then
         echo "==> WARNING: could not derive directory name for entry '${raw_line}'; skipping." >&2
         failed=$((failed + 1))
         continue

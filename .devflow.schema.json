@@ -11,7 +11,7 @@
   "else": { "$ref": "#/$defs/policy_v2" },
   "$defs": {
     "policy_v2": {
-      "description": "Structural contract for schema-version 2 policy files; cross-file references are validated by scripts/test-devflow-config.sh and the policy reader.",
+      "description": "Structural contract for schema-version 2 policy files; cross-file references are validated by the policy reader, which scripts/check-devflow-policy.sh runs.",
       "type": "object",
       "additionalProperties": false,
       "required": [
@@ -56,9 +56,11 @@
             "round_docs": { "type": "string" },
             "secret_scan": { "type": "string" },
             "pre_pr": { "type": "string" },
-            "docs_only_paths": { "$ref": "#/$defs/strings" }
+            "docs_only_paths": { "$ref": "#/$defs/strings" },
+            "max_concurrent_full_gates": { "type": "integer", "minimum": 1, "maximum": 100 }
           }
         },
+        "session_defaults": { "$ref": "#/$defs/session_defaults" },
         "convergence": {
           "type": "object",
           "additionalProperties": false,
@@ -150,7 +152,101 @@
         "docs_only_paths": { "$ref": "#/$defs/strings" }
       }
     },
-    "tier": { "type": "string", "enum": ["local", "economy", "standard", "frontier", "apex"] },
+    "session_defaults": {
+      "description": "Optional start-of-session /orchestrate intake defaults (evanharmon1/harmon-devkit#2511). Session behavior only — never disables a deterministic gate, handoff-check condition, policy-required follow-up filing, or mandatory human approval. Per-slate operator answers override these defaults.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "dispatch_order": {
+          "type": "string",
+          "enum": [
+            "orchestrator-choice",
+            "highest-impact",
+            "largest",
+            "smallest",
+            "priority-labels",
+            "as-listed"
+          ]
+        },
+        "refill_freed_slot": { "type": "boolean" },
+        "mid_session_additions": {
+          "type": "string",
+          "enum": ["none", "same-milestone", "any-ready", "ask"]
+        },
+        "on_usage_limit": {
+          "type": "string",
+          "enum": ["pause-until-reset", "switch-family", "wrap-up"]
+        },
+        "follow_up_filing": {
+          "type": "string",
+          "enum": ["required-only", "anything-useful", "ask-each-time"]
+        },
+        "always_ask": {
+          "type": "array",
+          "minItems": 2,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": [
+              "scope-changes",
+              "cap-overrides",
+              "fence-expansions",
+              "family-fallback",
+              "follow-up-issues",
+              "off-default-rigor"
+            ]
+          },
+          "allOf": [
+            { "not": { "items": { "not": { "const": "scope-changes" } } } },
+            { "not": { "items": { "not": { "const": "cap-overrides" } } } }
+          ]
+        },
+        "lane_permission_prompts": {
+          "type": "string",
+          "enum": ["single-approval-only", "ask-operator"]
+        },
+        "escalation_channel": {
+          "type": "string",
+          "enum": ["chat-only", "push-notification"]
+        },
+        "teardown_after_merge": {
+          "$ref": "#/$defs/session_teardown_after_merge"
+        },
+        "run_retro": { "type": "boolean" },
+        "status_board_cadence_minutes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1440
+        },
+        "status_board_style": {
+          "type": "string",
+          "enum": ["combined", "table-only", "cards-only"]
+        }
+      }
+    },
+    "session_teardown_after_merge": {
+      "description": "Post-merge cleanup defaults. Setting worktrees = false while branches is true (explicitly or by default) is refused because a branch checked out in a retained worktree cannot be deleted.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "branches": { "type": "boolean" },
+        "worktrees": { "type": "boolean" },
+        "tabs": { "type": "boolean" }
+      },
+      "if": {
+        "required": ["worktrees"],
+        "properties": { "worktrees": { "const": false } }
+      },
+      "then": {
+        "required": ["branches"],
+        "properties": { "branches": { "const": false } }
+      }
+    },
+    "tier": {
+      "description": "One tier_order rung, weakest to strongest: micro, economy, standard, frontier, apex. 'local' is the deprecated alias of 'micro' (ADR 2026-12-20), still accepted so a customized file validates during the transition; it resolves as the bottom rung a policy's tier_order declares.",
+      "type": "string",
+      "enum": ["micro", "economy", "standard", "frontier", "apex", "local"]
+    },
     "tier_matrix": {
       "description": "Issue Tier by Complexity (rows) then Risk (columns), ADR 2026-09-30 D4. Every cell is a tier_order rung; the retired 'adaptive' is not one.",
       "type": "object",
@@ -227,7 +323,8 @@
         "integration": { "type": "integer", "minimum": 0 },
         "remediation": { "type": "integer", "minimum": 0 },
         "min_rounds": { "type": "integer", "minimum": 0 },
-        "wall_clock_min": { "type": "integer", "minimum": 1 }
+        "wall_clock_min": { "type": "integer", "minimum": 1 },
+        "full_gate_runs": { "type": "integer", "minimum": 1, "maximum": 100 }
       }
     },
     "round_profiles": {
@@ -691,6 +788,7 @@
         "spend": { "$ref": "#/$defs/spend_profiles" },
         "tier": { "$ref": "#/$defs/policy_v2/properties/tier" },
         "gates": { "$ref": "#/$defs/gates_v3" },
+        "session_defaults": { "$ref": "#/$defs/session_defaults" },
         "convergence": { "$ref": "#/$defs/policy_v2/properties/convergence" },
         "role": { "$ref": "#/$defs/role_profiles" },
         "stage": { "$ref": "#/$defs/stage_profiles_v3" },

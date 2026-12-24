@@ -633,8 +633,30 @@ check_classification_registry() {
     [ "$(jq -c '.families[] | select(.family == "tier") | [.axis, .exclusive, .writers]' "$manifest")" = '["strategy",false,["human","agent","tool:github-actions"]]' ] ||
         fail "$manifest tier must stay a non-exclusive strategy-axis family writable by human, agent and tool:github-actions"
     got="$(jq -r '.families[] | select(.family == "tier") | [.values[] | select(.retired != true) | .value] | join(",")' "$manifest")"
-    [ "$got" = "local,economy,standard,frontier,apex,pinned" ] ||
-        fail "$manifest live tier values [$got] != local,economy,standard,frontier,apex,pinned"
+    [ "$got" = "micro,economy,standard,frontier,apex,pinned" ] ||
+        fail "$manifest live tier values [$got] != micro,economy,standard,frontier,apex,pinned"
+    # The bottom rung was renamed (ADR 2026-12-20): tier:micro and the five
+    # tier:<role>:micro labels are provisioned with descriptions that do not
+    # describe where a model runs, and tier:local and the five
+    # tier:<role>:local labels are retired in favour of them.
+    for tier_role in "" orchestrator: implementer: challenger: reviewer: integrator:; do
+        if [ -z "$tier_role" ]; then
+            tier_family=tier
+            tier_micro=micro
+            tier_local=local
+        else
+            tier_family=tier-role
+            tier_micro="tier:${tier_role}micro"
+            tier_local="tier:${tier_role}local"
+        fi
+        micro_desc="$(jq -r --arg f "$tier_family" --arg v "$tier_micro" '.families[] | select(.family == $f) | .values[] | select(.value == $v and .retired != true) | .description' "$manifest")"
+        [ -n "$micro_desc" ] || fail "$manifest does not provision $tier_micro"
+        if grep -Eiq 'self-host|local' <<<"$micro_desc"; then
+            fail "$manifest $tier_micro description mentions self-hosting: $micro_desc"
+        fi
+        [ "$(jq -r --arg f "$tier_family" --arg v "$tier_local" '.families[] | select(.family == $f) | .values[] | select(.value == $v) | "\(.retired) \(.trust_note | test("renamed to `\(if $f == "tier" then "tier:micro" else ($v | sub(":local$"; ":micro")) end)`"))"' "$manifest")" = "true true" ] ||
+            fail "$manifest $tier_local must be retired, renamed to its micro twin"
+    done
     [ "$(jq -c '.families[] | select(.family == "tier") | .values[] | select(.value == "pinned") | .writers' "$manifest")" = '["human"]' ] ||
         fail "$manifest tier:pinned must be human-only"
     [ "$(jq -r '.families[] | select(.family == "tier") | .values[] | select(.value == "adaptive") | "\(.retired) \(.lifecycle_note | length > 0)"' "$manifest")" = "true true" ] ||
@@ -678,6 +700,60 @@ check_classification_registry() {
 if [ "$template_mode" = 1 ]; then
     check_classification_registry label-registry.json
     check_classification_registry template/label-registry.json
+fi
+
+# The stage and activity labels the vendored dev-flow-support skill projects
+# from a run record (#2198). Definitions match harmon-devkit's registry; the
+# names are read from the writer itself, so a skills bump that starts writing
+# another label fails here instead of leaving it unprovisioned. TEMPLATE
+# repository only, like the classification pins: a generated repository owns its
+# manifest values and may vendor no skills.
+stage_writer=".claude/skills/dev-flow-support/assets/stage-labels.mjs"
+check_stage_registry() {
+    local manifest="$1" written="$2" got want rendered inventory label table
+    got="$(jq -c '.families[] | select(.family == "stage") | [.prefix, .axis, .source, .writers, .lifecycle, .exclusive, .provision, .color]' "$manifest")"
+    want='["stage","workflow","inline",["human","agent"],"transient",true,true,"1D76DB"]'
+    [ "$got" = "$want" ] ||
+        fail "$manifest stage family [$got] != harmon-devkit's definition [$want]"
+    # The workflow family's own writers are human only, so the agent writer must
+    # come from the value.
+    for label in fixing verifying; do
+        [ "$(jq -c --arg v "$label" '.families[] | select(.family == "workflow") | [.writers, (.values[] | select(.value == $v) | .writers)]' "$manifest")" = '[["human"],["human","agent"]]' ] ||
+            fail "$manifest workflow:$label must override the human-only family writers with human and agent"
+    done
+    rendered="$(node scripts/label-registry-render.mjs labels "$manifest" | sed 's/|.*//')" ||
+        fail "$manifest: label rendering failed"
+    inventory="$(node scripts/label-registry-render.mjs inventory "$manifest")" ||
+        fail "$manifest: inventory rendering failed"
+    while IFS= read -r label; do
+        grep -Fqx "$label" <<<"$rendered" ||
+            fail "$manifest does not provision $label, which $stage_writer writes"
+        grep -Fqx "exact|$label" <<<"$inventory" ||
+            fail "$manifest inventory does not recognize $label, so --prune would offer to delete it"
+    done <<<"$written"
+    # ...and the docs row shows the value's writer, not the family's.
+    table="$(node scripts/label-registry-render.mjs docs-table "$manifest")" ||
+        fail "$manifest: docs table rendering failed"
+    for label in fixing verifying; do
+        grep -Fq "| \`$label\` | dev-flow-support stage-labels.mjs after a recorded transition |" <<<"$table" ||
+            fail "$manifest docs table does not name the dev-flow-support writer for $label"
+    done
+}
+if [ "$template_mode" = 1 ]; then
+    if written_labels="$(
+        node --input-type=module - "$stage_writer" <<'NODE'
+import { resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
+
+const { STAGE_LABELS, ACTIVITY_LABELS } = await import(pathToFileURL(resolve(process.argv[2])))
+console.log([...STAGE_LABELS, ...ACTIVITY_LABELS].join('\n'))
+NODE
+    )" && [ -n "$written_labels" ]; then
+        check_stage_registry label-registry.json "$written_labels"
+        check_stage_registry template/label-registry.json "$written_labels"
+    else
+        fail "cannot read STAGE_LABELS and ACTIVITY_LABELS from $stage_writer — the labels it writes cannot be bound to the registry"
+    fi
 fi
 
 # The agent registry no longer declares the retired suggest namespace. The
@@ -750,7 +826,7 @@ check_model_families() {
 $(diff <(printf '%s\n' "$want") <(printf '%s\n' "$got") || true)"
     done
     # The retired versions are the history half of the contract: name one.
-    want="$(jq -r '[.families[].models[].versions[] | select(.retired == true) | .slug][0] // empty' "$registry")"
+    want="$(jq -r '[.families[].models[].versions[] | select(.status == "retired") | .slug][0] // empty' "$registry")"
     if [ -n "$want" ]; then
         grep -Fqx "model-version:$want" <<<"$rendered" ||
             fail "$manifest: retired version $want is not provisioned — history would lose its label"
@@ -810,6 +886,13 @@ needs-decision|E36209|Needs a decision before it can proceed
 needs-response|E36209|Awaiting a response
 needs-communication|E36209|An update needs to be communicated out
 needs-review|E36209|An agent still owes review work on the delivery PR
+fixing|E36209|A recorded fix round is in progress
+verifying|E36209|The definition-of-done gate is running
+stage:implement|1D76DB|Dev-loop stage: implement
+stage:challenge|1D76DB|Dev-loop stage: challenge
+stage:review|1D76DB|Dev-loop stage: review
+stage:security|1D76DB|Dev-loop stage: security
+stage:integration|1D76DB|Dev-loop stage: integration
 bug|D73A4A|Something isn't working
 feature|A2EEEF|New feature or request
 task|6E7781|General work: maintenance, chores, cleanup
@@ -858,33 +941,33 @@ rigor:standard|D4C5F9|Rigor: standard rounds and breadth, frontier challenger, s
 rigor:thorough|D4C5F9|Rigor: thorough rounds, apex orchestrator/challenger, frontier reviewer
 rigor:deep|D4C5F9|Rigor: deep rounds, apex orchestrator/challenger, frontier implementer/reviewer
 rigor:forensic|D4C5F9|Rigor: maximum scrutiny at every role — irreversible failure modes, security, data paths
-tier:local|7057FF|Model tier: work a small self-hosted model can do, possibly slowly
+tier:micro|7057FF|Model tier: smallest qualified model, wherever it runs; escalation allowed
 tier:economy|7057FF|Model tier: cheapest qualified hosted model first; escalation allowed
 tier:standard|7057FF|Model tier: reliable general-purpose coding model first
 tier:frontier|7057FF|Model tier: opus-class heavyweights; no warm-up on weaker models
 tier:apex|7057FF|Model tier: mythos-class leading edge (fable, sol)
 tier:pinned|7057FF|Tier pin: a human fixed this issue's tier; nothing automated rewrites it
-tier:orchestrator:local|7057FF|Tier override: pin the orchestrator to local — self-hosted endpoint first
+tier:orchestrator:micro|7057FF|Tier override: pin the orchestrator to micro — smallest qualified model
 tier:orchestrator:economy|7057FF|Tier override: pin the orchestrator to economy — cheapest qualified hosted model
 tier:orchestrator:standard|7057FF|Tier override: pin the orchestrator to standard — reliable general-purpose coding model
 tier:orchestrator:frontier|7057FF|Tier override: pin the orchestrator to frontier — opus-class heavyweight, no warm-up
 tier:orchestrator:apex|7057FF|Tier override: pin the orchestrator to apex — mythos-class leading edge
-tier:implementer:local|7057FF|Tier override: pin the implementer to local — self-hosted endpoint first
+tier:implementer:micro|7057FF|Tier override: pin the implementer to micro — smallest qualified model
 tier:implementer:economy|7057FF|Tier override: pin the implementer to economy — cheapest qualified hosted model
 tier:implementer:standard|7057FF|Tier override: pin the implementer to standard — reliable general-purpose coding model
 tier:implementer:frontier|7057FF|Tier override: pin the implementer to frontier — opus-class heavyweight, no warm-up
 tier:implementer:apex|7057FF|Tier override: pin the implementer to apex — mythos-class leading edge
-tier:reviewer:local|7057FF|Tier override: pin the reviewer to local — self-hosted endpoint first
+tier:reviewer:micro|7057FF|Tier override: pin the reviewer to micro — smallest qualified model
 tier:reviewer:economy|7057FF|Tier override: pin the reviewer to economy — cheapest qualified hosted model
 tier:reviewer:standard|7057FF|Tier override: pin the reviewer to standard — reliable general-purpose coding model
 tier:reviewer:frontier|7057FF|Tier override: pin the reviewer to frontier — opus-class heavyweight, no warm-up
 tier:reviewer:apex|7057FF|Tier override: pin the reviewer to apex — mythos-class leading edge
-tier:challenger:local|7057FF|Tier override: pin the challenger to local — self-hosted endpoint first
+tier:challenger:micro|7057FF|Tier override: pin the challenger to micro — smallest qualified model
 tier:challenger:economy|7057FF|Tier override: pin the challenger to economy — cheapest qualified hosted model
 tier:challenger:standard|7057FF|Tier override: pin the challenger to standard — reliable general-purpose coding model
 tier:challenger:frontier|7057FF|Tier override: pin the challenger to frontier — opus-class heavyweight, no warm-up
 tier:challenger:apex|7057FF|Tier override: pin the challenger to apex — mythos-class leading edge
-tier:integrator:local|7057FF|Tier override: pin the integrator to local — self-hosted endpoint first
+tier:integrator:micro|7057FF|Tier override: pin the integrator to micro — smallest qualified model
 tier:integrator:economy|7057FF|Tier override: pin the integrator to economy — cheapest qualified hosted model
 tier:integrator:standard|7057FF|Tier override: pin the integrator to standard — reliable general-purpose coding model
 tier:integrator:frontier|7057FF|Tier override: pin the integrator to frontier — opus-class heavyweight, no warm-up
@@ -913,7 +996,8 @@ area:tests|0E8A16|The shared test-*.sh suite and gates; a subsystem's own tests 
 area:deps|0E8A16|Cross-cutting dependency automation and bumps; subsystem dependencies belong to its area
 area:skills|0E8A16|Shared agent skills and skills sync; subsystem workflow skills belong to that subsystem's area
 area:foreman|0E8A16|Foreman config, wrapper tasks, adapters
-area:gauntlet|0E8A16|The challenge/review second-model stage: scripts, gates, and skill wiring
+area:review|0E8A16|Code of the challenge and review stages: reviewer agent, exit script, round tooling
+area:integration|0E8A16|Code of the integration stage: integrator agent, handoff check, Codex cycle checker
 area:worktree|0E8A16|Worktree lifecycle tooling
 area:release|0E8A16|release-please, tags, release guards
 area:security|0E8A16|Scanners, secret handling, hardening
@@ -972,7 +1056,8 @@ area:release|0E8A16|release-please, tags, release guards
 area:devcontainer|0E8A16|Dev containers, images, features
 area:pm|0E8A16|Labels, projects, issue tooling, PM docs
 area:skills|0E8A16|Shared agent skills and skills sync; subsystem workflow skills belong to that subsystem's area
-area:gauntlet|0E8A16|The challenge/review second-model stage: scripts, gates, and skill wiring"
+area:review|0E8A16|Code of the challenge and review stages: reviewer agent, exit script, round tooling
+area:integration|0E8A16|Code of the integration stage: integrator agent, handoff check, Codex cycle checker"
     template_agent_reg="template/agent-registry.json"
     [ -f "$template_agent_reg" ] || template_agent_reg="agent-registry.json"
     check_lockfile template/label-registry.json "$template_agent_reg" \
@@ -993,6 +1078,27 @@ $template_only_inline" "template layer"
     fi
 else
     echo "note: not the template repository — skipping the migration lockfile" >&2
+fi
+
+# The renamed Dev Loop areas (#1113), as OLD=NEW. Checked only in the template
+# repository, like the lockfiles: a generated repo owns its area values.
+area_renames="area:gauntlet=area:review area:shepherd=area:integration area:codex=area:review"
+if [ "$template_mode" = 1 ]; then
+    for area_rename in $area_renames; do
+        for manifest in label-registry.json template/label-registry.json; do
+            # The template never shipped area:codex, so only the root retires it.
+            if [ "$manifest $area_rename" = "template/label-registry.json area:codex=area:review" ]; then
+                continue
+            fi
+            jq -e --arg old "${area_rename%%=*}" --arg new "${area_rename#*=}" '
+                .families[] | select(.family == "area") | .values[]
+                | select("area:" + .value == $old and .retired == true)
+                | (.trust_note | contains("`" + $new + "`")) and
+                  (.lifecycle_note | contains("--migrate " + $old + "=" + $new))
+            ' "$manifest" >/dev/null ||
+                fail "$manifest does not retire ${area_rename%%=*} with notes that name ${area_rename#*=}"
+        done
+    done
 fi
 
 # ── 4. provisioning-script binding ─────────────────────────────────────────
@@ -1137,6 +1243,14 @@ initial_labels() {
         fi
         return 0
     fi
+    if [ "${STUB_SCENARIO:-}" = area-rename ]; then
+        case "$1" in
+        1) printf '%s\n' area:gauntlet ;;
+        2) printf '%s\n' area:shepherd ;;
+        3) printf '%s\n' area:codex ;;
+        esac
+        return 0
+    fi
     case "$1" in
     1 | 2) printf '%s\n' ENHANCEMENT ;;
     3 | 4) printf '%s\n' custom-associated ;;
@@ -1170,7 +1284,7 @@ labels_json() {
                 printf '%s\n' '[]'
             fi
             ;;
-        all-safe | appears-before-delete | completed-migration | completed-migration-missing-destination) printf '%s\n' '[]' ;;
+        all-safe | appears-before-delete | completed-migration | completed-migration-missing-destination | tier-rename) printf '%s\n' '[]' ;;
         *) initial_labels "$number" | jq -Rsc 'split("\n") | map(select(length > 0) | {name: .})' ;;
         esac
     fi
@@ -1239,6 +1353,7 @@ api)
         fi
         discussion_labels="$(labels_json discussion 50)"
         if [ "${STUB_SCENARIO:-}" = all-safe ] || [ "${STUB_SCENARIO:-}" = appears-before-delete ] ||
+            [ "${STUB_SCENARIO:-}" = tier-rename ] ||
             [ "${STUB_SCENARIO:-}" = completed-migration ] ||
             [ "${STUB_SCENARIO:-}" = completed-migration-missing-destination ] ||
             [ "${STUB_SCENARIO:-}" = comma-name ]; then
@@ -1296,6 +1411,7 @@ api)
                 map(map(. + {color:"abcdef",description:"fixture",node_id:(.name + "-id")})) |
                 (if $scenario == "comma-name" then .[0] += [{name:"legacy,comma",color:"abcdef",description:"fixture",node_id:"legacy,comma-id"}] else . end) |
                 (if $scenario == "fixed-source" then .[1] += [{name:"agent:codex",color:"abcdef",description:"fixture",node_id:"agent:codex-id"},{name:"claim:codex",color:"abcdef",description:"fixture",node_id:"claim:codex-id"},{name:"Claim:Codex:Sol",color:"abcdef",description:"fixture",node_id:"Claim:Codex:Sol-id"}] else . end) |
+                (if ($scenario == "fixed-source" or $scenario == "tier-rename") then .[1] += [{name:"tier:local",color:"abcdef",description:"fixture",node_id:"tier:local-id"},{name:"tier:micro",color:"abcdef",description:"fixture",node_id:"tier:micro-id"},{name:"tier:orchestrator:local",color:"abcdef",description:"fixture",node_id:"tier:orchestrator:local-id"},{name:"tier:implementer:local",color:"abcdef",description:"fixture",node_id:"tier:implementer:local-id"},{name:"tier:challenger:local",color:"abcdef",description:"fixture",node_id:"tier:challenger:local-id"},{name:"Tier:Reviewer:Local",color:"abcdef",description:"fixture",node_id:"tier:reviewer:local-id"},{name:"tier:integrator:local",color:"abcdef",description:"fixture",node_id:"tier:integrator:local-id"},{name:"tier:orchestrator:micro",color:"abcdef",description:"fixture",node_id:"tier:orchestrator:micro-id"},{name:"tier:implementer:micro",color:"abcdef",description:"fixture",node_id:"tier:implementer:micro-id"},{name:"tier:challenger:micro",color:"abcdef",description:"fixture",node_id:"tier:challenger:micro-id"},{name:"tier:reviewer:micro",color:"abcdef",description:"fixture",node_id:"tier:reviewer:micro-id"},{name:"tier:integrator:micro",color:"abcdef",description:"fixture",node_id:"tier:integrator:micro-id"}] else . end) |
                 (if ($scenario == "completed-migration" or $scenario == "completed-migration-missing-destination") then map(map(select(.name != "enhancement"))) else . end) |
                 (if $scenario == "completed-migration-missing-destination" then map(map(select(.name != "feature"))) else . end) |
                 if $created == "" then . else .[1] += [{name:$created,color:"abcdef",description:"fixture",node_id:($created + "-id")}] end'
@@ -1307,6 +1423,8 @@ api)
                 map(map(. + {color:"abcdef",description:"fixture",node_id:(.name + "-id")})) |
                 (if $scenario == "comma-name" then .[0] += [{name:"legacy,comma",color:"abcdef",description:"fixture",node_id:"legacy,comma-id"}] else . end) |
                 (if $scenario == "fixed-source" then .[1] += [{name:"agent:codex",color:"abcdef",description:"fixture",node_id:"agent:codex-id"},{name:"claim:codex",color:"abcdef",description:"fixture",node_id:"claim:codex-id"},{name:"Claim:Codex:Sol",color:"abcdef",description:"fixture",node_id:"Claim:Codex:Sol-id"}] else . end) |
+                (if ($scenario == "fixed-source" or $scenario == "tier-rename") then .[1] += [{name:"tier:local",color:"abcdef",description:"fixture",node_id:"tier:local-id"},{name:"tier:micro",color:"abcdef",description:"fixture",node_id:"tier:micro-id"},{name:"tier:orchestrator:local",color:"abcdef",description:"fixture",node_id:"tier:orchestrator:local-id"},{name:"tier:implementer:local",color:"abcdef",description:"fixture",node_id:"tier:implementer:local-id"},{name:"tier:challenger:local",color:"abcdef",description:"fixture",node_id:"tier:challenger:local-id"},{name:"Tier:Reviewer:Local",color:"abcdef",description:"fixture",node_id:"tier:reviewer:local-id"},{name:"tier:integrator:local",color:"abcdef",description:"fixture",node_id:"tier:integrator:local-id"},{name:"tier:orchestrator:micro",color:"abcdef",description:"fixture",node_id:"tier:orchestrator:micro-id"},{name:"tier:implementer:micro",color:"abcdef",description:"fixture",node_id:"tier:implementer:micro-id"},{name:"tier:challenger:micro",color:"abcdef",description:"fixture",node_id:"tier:challenger:micro-id"},{name:"tier:reviewer:micro",color:"abcdef",description:"fixture",node_id:"tier:reviewer:micro-id"},{name:"tier:integrator:micro",color:"abcdef",description:"fixture",node_id:"tier:integrator:micro-id"}] else . end) |
+                (if $scenario == "area-rename" then .[1] += (["area:gauntlet","area:shepherd","area:codex","area:review","area:integration"] | map({name:.,color:"abcdef",description:"fixture",node_id:(. + "-id")})) else . end) |
                 (if ($scenario == "completed-migration" or $scenario == "completed-migration-missing-destination") then map(map(select(.name != "enhancement"))) else . end) |
                 (if $scenario == "completed-migration-missing-destination" then map(map(select(.name != "feature"))) else . end) |
                 if $created == "" then . else .[1] += [{name:$created,color:"abcdef",description:"fixture",node_id:($created + "-id")}] end'
@@ -1569,10 +1687,20 @@ STUB
             fail "retired migration destination $retired_destination reached a write path"
     done
 
+    # The live reviewer label is mixed case in the fixture: the destination
+    # must still be its micro twin, never a tier:Tier:micro built from a
+    # case-sensitive prefix strip.
     for fixed_case in \
         'agent:codex=claim:claude|claim:gpt' \
         'claim:codex=claim:claude|claim:gpt' \
-        'Claim:Codex:Sol=claim:claude:sol|claim:gpt:Sol'; do
+        'Claim:Codex:Sol=claim:claude:sol|claim:gpt:Sol' \
+        'tier:local=tier:economy|tier:micro' \
+        'tier:local=tier:implementer:micro|tier:micro' \
+        'tier:orchestrator:local=tier:orchestrator:economy|tier:orchestrator:micro' \
+        'tier:implementer:local=tier:micro|tier:implementer:micro' \
+        'tier:challenger:local=tier:reviewer:micro|tier:challenger:micro' \
+        'Tier:Reviewer:Local=tier:reviewer:apex|tier:Reviewer:micro' \
+        'tier:integrator:local=tier:integrator:standard|tier:integrator:micro'; do
         fixed_spec="${fixed_case%%|*}"
         fixed_destination="${fixed_case#*|}"
         fixed_source="${fixed_spec%%=*}"
@@ -1588,6 +1716,51 @@ STUB
         ! grep -Eq '^(issue|pr|discussion|delete|create) ' "$maintenance_log" ||
             fail "noncanonical fixed migration reached a write path: $fixed_spec"
     done
+
+    # The bottom Tier rung was renamed from local to micro (ADR 2026-12-20):
+    # each of the six retired spellings migrates to its micro twin, and only
+    # there (the refusals are in the fixed-source loop above).
+    reset_maintenance
+    tier_rename_args=()
+    for tier_rename_old in tier:local tier:orchestrator:local tier:implementer:local tier:challenger:local tier:reviewer:local tier:integrator:local; do
+        tier_rename_args+=(--migrate "${tier_rename_old}=${tier_rename_old%:local}:micro")
+    done
+    if tier_rename_out="$(STUB_SCENARIO=tier-rename STUB_LOG="$maintenance_log" STUB_STATE="$maintenance_state" PATH="$maintenance_stub:$PATH" \
+        bash scripts/setup-github-labels.sh --repo drift/check --prune --yes "${tier_rename_args[@]}" 2>&1)"; then
+        :
+    else
+        fail "the six local-to-micro tier migrations were refused: $tier_rename_out"
+    fi
+    for tier_rename_old in tier:local tier:orchestrator:local tier:implementer:local tier:challenger:local tier:reviewer:local tier:integrator:local; do
+        # -i: the fixture's live reviewer label is mixed case, and the prune
+        # deletes a label under its live name.
+        grep -Fqxi "delete $tier_rename_old" "$maintenance_log" ||
+            fail "the retired $tier_rename_old was not pruned after its migration to ${tier_rename_old%:local}:micro"
+        ! grep -Fqx "delete ${tier_rename_old%:local}:micro" "$maintenance_log" ||
+            fail "the provisioned ${tier_rename_old%:local}:micro was pruned"
+    done
+
+    # The Dev Loop areas were renamed after their stages (#1113): where both
+    # spellings are live, each association moves before the old label goes.
+    if [ "$template_mode" = 1 ]; then
+        reset_maintenance
+        area_rename_args=()
+        for area_rename in $area_renames; do
+            area_rename_args+=(--migrate "$area_rename")
+        done
+        area_out="$(STUB_SCENARIO=area-rename STUB_LOG="$maintenance_log" STUB_STATE="$maintenance_state" PATH="$maintenance_stub:$PATH" \
+            bash scripts/setup-github-labels.sh --repo drift/check --prune --yes "${area_rename_args[@]}" 2>&1)" ||
+            fail "the area migrations were refused: $area_out"
+        for expected in \
+            'issue #1 add area:review' 'issue #1 remove area:gauntlet' 'delete area:gauntlet' \
+            'pr #2 add area:integration' 'pr #2 remove area:shepherd' 'delete area:shepherd' \
+            'issue #3 add area:review' 'issue #3 remove area:codex' 'delete area:codex'; do
+            grep -Fqx "$expected" "$maintenance_log" ||
+                fail "the area migrations did not reach: $expected"
+        done
+        ! grep -Eq '^delete area:(review|integration)$' "$maintenance_log" ||
+            fail "the area migrations pruned a provisioned area label"
+    fi
 
     reset_maintenance
     if flat_destination_out="$(STUB_SCENARIO=all-safe STUB_LOG="$maintenance_log" STUB_STATE="$maintenance_state" PATH="$maintenance_stub:$PATH" \

@@ -35,11 +35,11 @@ try {
   assert.deepEqual(r.disclosures, []);
   assert.deepEqual(entry(r, 'challenge', 'codex-adversarial'), {
     finder: 'codex-adversarial', kind: 'cli', slot: 'primary', family: 'gpt', harness: 'codex-cli',
-    model: 'sol', cli_model: 'gpt-6.1-sol', tier: 'frontier', role_tier: 'frontier',
+    model: 'sol', cli_model: 'gpt-6.2-sol', tier: 'frontier', role_tier: 'frontier',
     model_source: 'role-tier', effort: 'high', requested_effort: 'high', effort_source: 'rigor',
   });
-  assert.equal(entry(r, 'review', 'codex-verification').cli_model, 'gpt-5.6-terra');
-  for (const [rigor, model, effort] of [['deep', 'gpt-6-astra', 'high'], ['forensic', 'gpt-6-astra', 'xhigh'], ['cursory', 'gpt-5.6-terra', 'medium']]) {
+  assert.equal(entry(r, 'review', 'codex-verification').cli_model, 'gpt-6.1-terra');
+  for (const [rigor, model, effort] of [['deep', 'gpt-6.3-astra', 'high'], ['forensic', 'gpt-6.3-astra', 'xhigh'], ['cursory', 'gpt-6.1-terra', 'medium']]) {
     const e = entry(resolve('', { rigor }), 'challenge', 'codex-adversarial');
     assert.equal(e.cli_model, model, rigor);
     assert.equal(e.effort, effort, rigor);
@@ -55,7 +55,7 @@ try {
   assert.deepEqual(r.errors, []);
   const astra = entry(r, 'challenge', 'codex-adversarial');
   assert.deepEqual([astra.cli_model, astra.model_source, astra.effort, astra.effort_source],
-    ['gpt-6-astra', 'finder-override', 'xhigh', 'finder-override']);
+    ['gpt-6.3-astra', 'finder-override', 'xhigh', 'finder-override']);
   assert.deepEqual(r.disclosures, [{ code: 'off-profile-finder-model', role: 'challenger', stage: 'challenge',
     finder: 'codex-adversarial', model: 'astra', tier: 'apex', role_tier: 'frontier', source: 'finder-override' }]);
   // The same model under a rigor whose challenger tier matches is on-profile.
@@ -240,7 +240,7 @@ try {
   const base = write('base.toml', policyText);
   json = JSON.parse(cli('--policy', branch, '--merge-base-policy', base, '--registry', regFile, '--merge-base-registry', regFile, '--json').stdout);
   assert.equal(json.source, 'merge-base');
-  assert.equal(json.finder_models.challenge[0].cli_model, 'gpt-6.1-sol');
+  assert.equal(json.finder_models.challenge[0].cli_model, 'gpt-6.2-sol');
   assert.deepEqual(json.finder_policy.overrides, {});
   assert.ok(!json.disclosures.some((d) => d.code === 'off-profile-finder-model'));
   // A branch whose own [finder.*] block is invalid learns it from the branch

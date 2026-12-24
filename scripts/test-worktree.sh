@@ -823,7 +823,7 @@ stalestash_err="$(rm_in "$qfix" scripts/worktree-rm.sh stalestash 2>&1 >/dev/nul
 # The refusal's recovery recipe must be RUNNABLE as emitted — a malformed
 # quoting of the marker path once shipped a recipe that failed even on
 # space-free paths (#951 review r1). Execute it verbatim.
-stalestash_cmd="$(printf '%s\n' "$stalestash_err" | sed -n 's/.*keep the work with: \(.*\) — then re-run.*/\1/p')"
+stalestash_cmd="$(printf '%s\n' "$stalestash_err" | sed -n 's/.*keep the work with: \(.*\) — this stores.*/\1/p')"
 [ -n "$stalestash_cmd" ] || fail "the stale-autostash refusal did not carry a recovery command"
 (cd "$qfix" && eval "$stalestash_cmd" >/dev/null 2>&1) ||
     fail "the emitted stale-autostash recovery command is not runnable: $stalestash_cmd"
@@ -831,6 +831,100 @@ stalestash_cmd="$(printf '%s\n' "$stalestash_err" | sed -n 's/.*keep the work wi
     fail "the recovery command did not store the autostash commit in refs/stash"
 rm_in "$qfix" scripts/worktree-rm.sh stalestash --force >/dev/null ||
     fail "worktree-rm.sh --force failed on the stale autostash record"
+
+# Independent recovery structures can coexist after a merge conflict. One
+# warning must not hide the autostash or detached commit behind the index.
+echo "==> stale recovery reports the index, autostash, and detached commit together"
+printf 'before\n' >"$qfix/pending.txt"
+git -C "$qfix" add pending.txt
+git -C "$qfix" commit -qm 'test: combined recovery baseline'
+combined_base_branch="$(git -C "$qfix" symbolic-ref --short HEAD)"
+combined_tree="$qfix/.worktrees/combined-recovery"
+git -C "$qfix" worktree add -q "$combined_tree" -b combined-recovery
+printf 'main side\n' >"$qfix/README.md"
+git -C "$qfix" commit -qam 'test: main conflict side'
+printf 'worktree side\n' >"$combined_tree/README.md"
+git -C "$combined_tree" commit -qam 'test: detached conflict side'
+git -C "$combined_tree" checkout -q --detach
+git -C "$qfix" branch -D combined-recovery >/dev/null
+combined_head="$(git -C "$combined_tree" rev-parse HEAD)"
+printf 'unique unstaged autostash bytes\n' >"$combined_tree/pending.txt"
+if git -C "$combined_tree" merge --autostash "$combined_base_branch" >"$test_tmp/combined-merge.out" 2>&1; then
+    fail 'combined recovery fixture did not produce a merge conflict'
+fi
+combined_git="$(git -C "$combined_tree" rev-parse --absolute-git-dir)"
+combined_stash="$(cat "$combined_git/MERGE_AUTOSTASH")"
+[ "$(git -C "$qfix" show "$combined_stash:pending.txt")" = 'unique unstaged autostash bytes' ] || fail 'combined fixture lacks unique autostash data'
+[ -n "$(git -C "$combined_tree" ls-files --unmerged)" ] || fail 'combined fixture lacks an unmerged index'
+cp "$combined_git/index" "$test_tmp/combined-index-before"
+mv "$combined_tree" "$test_tmp/combined-moved"
+if rm_in "$qfix" scripts/worktree-rm.sh combined-recovery >"$test_tmp/combined-refusal" 2>&1; then
+    fail 'removed combined stale recovery state without force'
+fi
+grep -F 'index preserved' "$test_tmp/combined-refusal" >/dev/null || fail 'combined refusal hides index recovery'
+grep -F 'merge autostash' "$test_tmp/combined-refusal" >/dev/null || fail 'combined refusal hides autostash recovery'
+grep -F "detached commit $combined_head" "$test_tmp/combined-refusal" >/dev/null || fail 'combined refusal hides detached commit recovery'
+cmp -s "$combined_git/index" "$test_tmp/combined-index-before" || fail 'combined refusal changed the index'
+[ "$(cat "$combined_git/MERGE_AUTOSTASH")" = "$combined_stash" ] || fail 'combined refusal changed the autostash reference'
+[ "$(git -C "$qfix" show "$combined_stash:pending.txt")" = 'unique unstaged autostash bytes' ] || fail 'combined refusal lost autostash bytes'
+rm_in "$qfix" scripts/worktree-rm.sh combined-recovery --force >/dev/null || fail 'explicit combined-state discard failed'
+
+# Missing working directories can still have recoverable index-only state.
+echo "==> worktree:rm preserves stale staged, corrupt, and resolve-undo indexes"
+for stale_case in staged gitlink corrupt resolve-undo resolve-undo-subdir; do
+    stale_name="stale-$stale_case"
+    stale_tree="$qfix/.worktrees/$stale_name"
+    git -C "$qfix" worktree add -q "$stale_tree" -b "$stale_name"
+    stale_git="$(git -C "$stale_tree" rev-parse --path-format=absolute --git-dir)"
+    case "$stale_case" in
+    staged)
+        printf 'only in the index\n' >"$stale_tree/staged.txt"
+        git -C "$stale_tree" add staged.txt
+        git -C "$stale_tree" update-index --skip-worktree staged.txt
+        ;;
+    gitlink)
+        git -C "$stale_tree" config submodule.fixture.ignore all
+        printf '[submodule "fixture"]\n\tpath = fixture\n\turl = ../fixture\n' >"$stale_tree/.gitmodules"
+        git -C "$stale_tree" add .gitmodules
+        stale_old="$(git -C "$stale_tree" rev-parse HEAD)"
+        git -C "$stale_tree" update-index --add --cacheinfo "160000,$stale_old,fixture"
+        LEFTHOOK=0 git -C "$stale_tree" commit -qm 'test: gitlink baseline'
+        stale_new="$(git -C "$stale_tree" rev-parse HEAD)"
+        git -C "$stale_tree" update-index --cacheinfo "160000,$stale_new,fixture"
+        git -C "$stale_tree" diff-index --cached --quiet HEAD || fail 'fixture does not hide gitlink by configuration'
+        ;;
+    corrupt) printf 'invalid index\n' >"$stale_git/index" ;;
+    resolve-undo | resolve-undo-subdir)
+        stale_base="$(git -C "$stale_tree" rev-parse HEAD:README.md)"
+        stale_side="$(printf 'conflict side\n' | git -C "$stale_tree" hash-object -w --stdin)"
+        printf '0 %040d\tREADME.md\n100644 %s 1\tREADME.md\n100644 %s 2\tREADME.md\n100644 %s 3\tREADME.md\n' 0 "$stale_base" "$stale_side" "$stale_base" |
+            git -C "$stale_tree" update-index --index-info
+        printf '100644 %s\tREADME.md\n' "$stale_base" | git -C "$stale_tree" update-index --index-info
+        [ -n "$(git -C "$stale_tree" ls-files --resolve-undo)" ] || fail 'fixture lacks resolve-undo state'
+        ;;
+    esac
+    cp "$stale_git/index" "$test_tmp/stale-index-before"
+    rm -rf "$stale_tree"
+    stale_call_dir="$qfix"
+    if [ "$stale_case" = resolve-undo-subdir ]; then
+        stale_call_dir="$qfix/nested"
+        mkdir -p "$stale_call_dir"
+    fi
+    if rm_in "$stale_call_dir" "$qfix/scripts/worktree-rm.sh" "$stale_name" >"$test_tmp/stale-refusal" 2>&1; then
+        fail "removed stale $stale_case index without force"
+    fi
+    cmp -s "$stale_git/index" "$test_tmp/stale-index-before" || fail "changed stale $stale_case index"
+    if [ "$stale_case" = staged ]; then
+        [ "$(GIT_INDEX_FILE="$stale_git/index" git -C "$qfix" show :staged.txt)" = 'only in the index' ] || fail 'skip-worktree staged bytes no longer recoverable'
+        grep -F 'index preserved' "$test_tmp/stale-refusal" >/dev/null || fail 'staged preservation warning missing'
+    fi
+    rm_in "$qfix" scripts/worktree-rm.sh "$stale_name" --force >/dev/null || fail "explicit stale $stale_case discard failed"
+done
+git -C "$qfix" config --unset submodule.fixture.ignore
+# A clean stale index remains removable without force.
+git -C "$qfix" worktree add -q "$qfix/.worktrees/stale-clean" -b stale-clean
+rm -rf "$qfix/.worktrees/stale-clean"
+rm_in "$qfix" scripts/worktree-rm.sh stale-clean >/dev/null || fail 'clean stale index removal refused'
 
 echo "==> worktree:rm refuses a detached HEAD no branch contains"
 new detached >/dev/null || fail "worktree-new.sh failed for the detached case"

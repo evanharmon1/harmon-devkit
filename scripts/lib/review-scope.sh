@@ -17,7 +17,13 @@
 # silently narrowed to the worktree. A second hand-rolled copy would re-lose
 # them one at a time.
 #
+# `embed_review_diff` then collects the content diff of that same scope for the
+# prompt, bounded and with every gap named (see "Embedded diff" below).
+#
 # The caller must already have cd'd to the repository root.
+
+# Reading a scope must not refresh an index, here or inside a submodule.
+export GIT_OPTIONAL_LOCKS=0
 
 review_profile=default
 standardize_release=""
@@ -57,16 +63,31 @@ git_diff_name_status() {
         git diff --no-ext-diff --name-status --ignore-submodules=none "$@" -- \
             "${standardize_exclude_pathspecs[@]}"
     else
-        git diff --no-ext-diff --name-status --ignore-submodules=none "$@"
+        git diff --no-ext-diff --name-status --ignore-submodules=none "$@" --
     fi
+}
+
+# The content diff the prompt embeds, with the options that configuration could
+# otherwise change fixed. Quoted paths and a leading space on
+# blank context lines are load-bearing: with them, no line of file content can
+# start in the first column the way a git header does, which is what lets
+# bound_review_diff split the diff by file. autoRefreshIndex is off because
+# with it on, a diff of the worktree rewrites a stale index.
+git_diff_fixed() {
+    GIT_DIFF_OPTS='' git -c core.quotePath=true -c diff.suppressBlankEmpty=false \
+        -c diff.autoRefreshIndex=false -c diff.relative=false \
+        diff --patch --no-ext-diff --no-textconv --no-color \
+        --ignore-submodules=none --submodule=short \
+        --find-renames=50% -l1000 --unified=3 --inter-hunk-context=0 \
+        --diff-algorithm=myers --indent-heuristic --full-index \
+        --src-prefix=a/ --dst-prefix=b/ -O/dev/null "$@"
 }
 
 git_diff_review_scope() {
     if [ "${standardize_exclude_pathspecs[0]+set}" = set ]; then
-        git diff --no-ext-diff --ignore-submodules=none "$@" -- \
-            "${standardize_exclude_pathspecs[@]}"
+        git_diff_fixed "$@" -- "${standardize_exclude_pathspecs[@]}"
     else
-        git diff --no-ext-diff --ignore-submodules=none "$@"
+        git_diff_fixed "$@" --
     fi
 }
 
@@ -162,11 +183,42 @@ warn_if_base_stale() {
     echo "         Pass --base ${upstream} to review only this branch's changes." >&2
 }
 
+# Pin the committed half to two commit ids, once. The manifest and the
+# embedded diff both use these, so a ref that moves while the prompt is being
+# built cannot make them describe different ranges. Fails without a merge base.
+pin_branch_range() {
+    review_diff_to="$(git rev-parse --verify --quiet 'HEAD^{commit}')" &&
+        review_diff_from="$(git merge-base "$1" "$review_diff_to" 2>/dev/null)"
+}
+
+# Set review_commit_parent to the first parent of the pinned commit, or to
+# nothing for a root commit. Revision traversal hides parents at a shallow
+# boundary, so read the commit header: missing history must not masquerade as a
+# genuine root.
+resolve_commit_parent() {
+    local header
+    header="$(git cat-file -p "$review_diff_to")" || {
+        echo "could not read the reviewed commit" >&2
+        exit 2
+    }
+    review_commit_parent="$(LC_ALL=C sed -n '/^$/q; s/^parent //p' <<<"$header")"
+    review_commit_parent="${review_commit_parent%%$'\n'*}"
+    if [ -n "$review_commit_parent" ] && ! git cat-file -e "${review_commit_parent}^{commit}"; then
+        echo "parent history unavailable at $review_commit_parent; fetch the missing history before reviewing" >&2
+        exit 2
+    fi
+}
+
 resolve_review_scope() {
     scope=""
     manifest=""
     focus=""
     review_diff_spec=""
+    # The committed half's two endpoints, and the complete `git status` list
+    # the worktree half was resolved from (the manifest's copy is capped).
+    review_diff_from=""
+    review_diff_to=""
+    review_status=""
     # Which explicit target flag was given, plus the wording its empty-scope
     # refusal should use. Resolved during parsing, acted on after it.
     target_kind=""
@@ -243,12 +295,12 @@ resolve_review_scope() {
                 echo "--base '$2' does not resolve to a commit (typo, or fetch the ref first)." >&2
                 exit 2
             fi
-            if ! git merge-base "$2" HEAD >/dev/null 2>&1; then
+            if ! pin_branch_range "$2"; then
                 echo "--base '$2' shares no merge base with HEAD (unrelated history) — the diff would be meaningless." >&2
                 exit 2
             fi
             scope="Review the changes on the current branch relative to base branch '$2' (the merge-base diff $2...HEAD)."
-            manifest="$(git_diff_name_status "$2...HEAD" 2>/dev/null | cap_manifest || true)"
+            manifest="$(git_diff_name_status "$review_diff_from" "$review_diff_to" 2>/dev/null | cap_manifest || true)"
             target_kind="base"
             review_diff_spec="base:$2"
             base_ref="$2"
@@ -265,19 +317,18 @@ resolve_review_scope() {
                 exit 2
             fi
             require_single_target
-            if ! git rev-parse --verify --quiet "$2^{commit}" >/dev/null; then
+            if ! review_diff_to="$(git rev-parse --verify --quiet "$2^{commit}")"; then
                 echo "--commit '$2' does not resolve to a commit." >&2
                 exit 2
             fi
             scope="Review the changes introduced by commit $2."
             # First-parent diff for commits with a parent: diff-tree -m would also
             # emit each merge parent's diff, pulling pre-merge mainline files into
-            # the "authoritative" manifest. --root covers parentless root commits.
-            if git rev-parse --verify --quiet "$2^" >/dev/null; then
-                manifest="$(git_diff_name_status "$2^" "$2" 2>/dev/null | cap_manifest || true)"
-            else
-                manifest="$(git diff-tree --no-ext-diff --no-commit-id --name-status -r --root --ignore-submodules=none "$2" 2>/dev/null | cap_manifest || true)"
-            fi
+            # the "authoritative" manifest. Only a root commit is compared with the
+            # empty tree.
+            resolve_commit_parent
+            review_diff_from="${review_commit_parent:-$(git hash-object -t tree /dev/null)}"
+            manifest="$(git_diff_name_status "$review_diff_from" "$review_diff_to" 2>/dev/null | cap_manifest || true)"
             target_kind="commit"
             review_diff_spec="commit:$2"
             empty_desc="commit $2 changes no files (an empty commit, or a merge with no first-parent change)."
@@ -287,7 +338,8 @@ resolve_review_scope() {
         --uncommitted)
             require_single_target
             scope="Review the uncommitted work in this repository: staged, unstaged, and untracked changes."
-            manifest="$(git_status_porcelain | cap_manifest || true)"
+            review_status="$(git_status_porcelain || true)"
+            manifest="$(cap_manifest <<<"$review_status")"
             target_kind="uncommitted"
             review_diff_spec="worktree"
             empty_desc="the working tree is clean — there is no staged, unstaged, or untracked work."
@@ -354,10 +406,11 @@ resolve_review_scope() {
         # swallowed into "" would leave the OTHER half non-empty, satisfy the guard,
         # and ship a partial review that exits 0 — the precise shape of the bug this
         # path exists to close.
-        if ! dirty_manifest="$(git_status_porcelain | cap_manifest)"; then
+        if ! review_status="$(git_status_porcelain)"; then
             echo "git status failed; refusing rather than reading an unreadable worktree as clean." >&2
             exit 2
         fi
+        dirty_manifest="$(cap_manifest <<<"$review_status")"
 
         # origin/HEAD (the remote's actual default branch) outranks local
         # branch-name guesses: a stray local `main` in a develop-default repo must
@@ -376,7 +429,7 @@ resolve_review_scope() {
         base_problem=""
         if [ -z "$base" ] || ! git rev-parse --verify --quiet "$base" >/dev/null; then
             base_problem="no base branch could be detected (no origin/HEAD, no local main or master)"
-        elif ! git merge-base "$base" HEAD >/dev/null 2>&1; then
+        elif ! pin_branch_range "$base"; then
             base_problem="the auto-detected base '${base}' shares no merge base with HEAD"
         fi
         if [ -n "$base_problem" ]; then
@@ -392,7 +445,7 @@ resolve_review_scope() {
         # Commits beyond the base do not guarantee a non-empty diff (an empty
         # commit, or one later reverted), and an empty diff is indistinguishable
         # from no commits at all here — both simply leave this half out.
-        if ! base_manifest="$(git_diff_name_status "${base}...HEAD" | cap_manifest)"; then
+        if ! base_manifest="$(git_diff_name_status "$review_diff_from" "$review_diff_to" | cap_manifest)"; then
             echo "git diff ${base}...HEAD failed; refusing rather than reading an unreadable" >&2
             echo "branch diff as an empty half (a partial clone missing objects, for one)." >&2
             exit 2
@@ -465,14 +518,8 @@ review_scope_apply_profile() {
         head_oid="${range#*:}"
         ;;
     base:*)
-        base_oid="$(git merge-base "$base_ref" HEAD)" || {
-            echo "could not resolve the standardize review merge base" >&2
-            exit 2
-        }
-        head_oid="$(git rev-parse --verify 'HEAD^{commit}')" || {
-            echo "could not resolve the standardize review head" >&2
-            exit 2
-        }
+        base_oid="$review_diff_from"
+        head_oid="$review_diff_to"
         ;;
     *)
         echo "--profile standardize requires a committed branch diff" >&2
@@ -1063,6 +1110,8 @@ review_envelope_bind_scope() {
     # finder is handed — reads these two SHAs, never `$base_ref` or HEAD
     # again: a ref rewritten after binding must not change the reviewed bytes.
     review_diff_spec="range:${envelope_merge_base}:${envelope_head}"
+    review_diff_from="$envelope_merge_base"
+    review_diff_to="$envelope_head"
     manifest="$(git_diff_name_status "$envelope_merge_base" "$envelope_head" | cap_manifest)" || {
         echo "could not list the captured range ${envelope_merge_base}..${envelope_head}" >&2
         exit 2
@@ -1298,4 +1347,194 @@ review_envelope_refuse_stray_flags() {
         echo "envelope binding flags (--run-id, --head, ...) require --envelope" >&2
         exit 2
     fi
+}
+
+# ── Embedded diff (harmon-init#1843) ────────────────────────────────────────
+# A finder that is denied shell execution cannot collect the diff itself, so
+# the runner collects it and puts it in the prompt. Every failure here exits
+# non-zero: a diff that could not be produced must never read as an empty one.
+refuse_review_diff() {
+    echo "could not produce the diff to review: $1" >&2
+    exit 2
+}
+
+# Append one labelled part of the scope to the raw stream. $1 — scratch
+# directory, $2 — label, the rest — `git diff` arguments naming the part.
+append_review_diff() {
+    local dir="$1" label="$2"
+    shift 2
+    printf '#part %s\n' "$label" >>"$dir/raw" || refuse_review_diff "$label"
+    git_diff_review_scope "$@" >>"$dir/raw" || refuse_review_diff "$label"
+}
+
+# The working-tree half. Staged and unstaged changes stay separate, matching
+# the two status columns of the manifest: a combined diff against HEAD would
+# show nothing for a change that is staged and then undone in the worktree.
+collect_worktree_diff() {
+    local dir="$1" path status status_now
+    # A conflicted file has no ordinary diff, and some conflicts show no content.
+    git -c core.quotePath=true ls-files --unmerged >"$dir/unmerged" ||
+        refuse_review_diff "could not read the index"
+    [ ! -s "$dir/unmerged" ] ||
+        refuse_review_diff "the working tree has unresolved conflicts; finish or abort the merge first:
+$(cut -f2 "$dir/unmerged" | sort -u)"
+    append_review_diff "$dir" "Uncommitted changes, staged" --cached
+    append_review_diff "$dir" "Uncommitted changes, unstaged"
+    git ls-files --others --exclude-standard -z >"$dir/untracked" ||
+        refuse_review_diff "could not list untracked files"
+    printf '#part Uncommitted changes, untracked files\n' >>"$dir/raw"
+    # In a UTF-8 locale, `read` takes the NUL after a name that ends in an
+    # unfinished sequence as part of that name, and loses the next one.
+    (
+        export LC_ALL=C
+        while IFS= read -r -d '' path; do
+            # Git has no diff for a nested repository, which it lists as one
+            # directory, and `--no-index` follows a link that leads to a directory.
+            if [ "${path%/}" != "$path" ] || { [ -L "$path" ] && [ -d "$path" ]; }; then
+                printf -- '- %q\n' "$path" >>"$dir/nested" || refuse_review_diff "$path"
+                continue
+            fi
+            # A bare `-` would mean standard input.
+            [ "$path" != - ] || path=./-
+            # Exit 1 means "differs", but some errors exit 1 as well, with no diff.
+            status=0
+            git_diff_fixed --no-index -- /dev/null "$path" >"$dir/one" || status=$?
+            [ "$status" -eq 1 ] && [ -s "$dir/one" ] ||
+                refuse_review_diff "could not read the untracked file $path"
+            cat "$dir/one" >>"$dir/raw" || refuse_review_diff "$path"
+        done <"$dir/untracked"
+    ) || exit 2
+    # The manifest was read before the diff. A tree that moved in between
+    # would pair one state's file list with another state's content.
+    status_now="$(git_status_porcelain)" || refuse_review_diff "git status failed"
+    [ "$status_now" = "$review_status" ] ||
+        refuse_review_diff "the working tree changed while its diff was being collected; leave it alone and run the review again (a TMPDIR inside the checkout also causes this)"
+}
+
+# Bound the raw stream at file boundaries: awk reads it twice, first to size
+# each file's section, then to print the sections that fit. A file that does
+# not fit is skipped rather than ending the embed, so one huge lockfile cannot
+# hide everything after it. Only when no file fits is one cut, at a line
+# boundary. What is skipped, cut, or binary is listed in `omitted` and `binary`
+# by the paths of its section header, as git wrote them.
+bound_review_diff() {
+    local dir="$1" max="$2" status=0
+    local note="Any shown here appear as '�', and a NUL byte as '?'. A change in such bytes may be invisible here, so read such a file directly."
+    # NUL cannot travel through awk or a shell variable.
+    LC_ALL=C tr '\000' '?' <"$dir/raw" >"$dir/stream" || refuse_review_diff "could not prepare it"
+    cmp -s "$dir/raw" "$dir/stream" || review_diff_replaced="$note"
+    # The Codex CLI refuses a prompt that is not valid UTF-8. Replace such bytes
+    # before anything is measured, because the replacement takes more bytes.
+    if command -v node >/dev/null 2>&1; then
+        # 64 means "some bytes were replaced"; node itself never exits with it.
+        node -e '
+const fs = require("node:fs")
+const [input, output] = process.argv.slice(1)
+const bytes = fs.readFileSync(input)
+const text = new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes)
+fs.writeFileSync(output, text)
+process.exitCode = Buffer.from(text).equals(bytes) ? 0 : 64
+' "$dir/stream" "$dir/text" || status=$?
+        case "$status" in
+        0) ;;
+        64) review_diff_replaced="$note" ;;
+        *) refuse_review_diff "node could not check its text (exit $status)" ;;
+        esac
+        mv "$dir/text" "$dir/stream" || refuse_review_diff "could not write its text"
+    else
+        echo "Note: node is not installed, so the diff cannot be checked for bytes that are not valid UTF-8; the Codex CLI refuses a prompt that holds any." >&2
+    fi
+    (
+        cd "$dir" || exit 1
+        LC_ALL=C awk -v max="$max" '
+            NR == FNR {
+                if (/^#part /) { label = substr($0, 7); next }
+                if (/^diff --git /) {
+                    name[++n] = substr($0, 12)
+                    part[n] = label
+                }
+                size[n] += length($0) + 1
+                if (/^Binary files /) binary[n] = 1
+                next
+            }
+            FNR == 1 {
+                for (i = 1; i <= n; i++) {
+                    if (max > 0 && total + size[i] > max) continue
+                    keep[i] = 1
+                    kept++
+                    total += size[i]
+                }
+                cutting = (n > 0 && !kept)
+                current = 0
+            }
+            /^#part / { label = substr($0, 7); next }
+            {
+                if (/^diff --git /) current++
+                if (cutting) {
+                    if (current > 1 || stopped || used + length($0) + 1 > max) { stopped = 1; next }
+                } else if (!keep[current]) next
+                if (label != shown) { print "# " label; shown = label }
+                used += length($0) + 1
+                print
+            }
+            END {
+                for (i = 1; i <= n; i++) {
+                    where = " [" part[i] "]"
+                    if (cutting && i == 1 && used > 0)
+                        print "- cut after " used " of " size[i] " bytes: " name[i] where >"omitted"
+                    else if (!keep[i])
+                        print "- left out (" size[i] " bytes): " name[i] where >"omitted"
+                    if (binary[i] && (keep[i] || (cutting && i == 1))) print "- " name[i] where >"binary"
+                }
+                print n + 0, (cutting ? (used > 0) : kept + 0), used + 0 >"stats"
+            }
+        ' stream stream >embed
+    ) || refuse_review_diff "could not bound it"
+}
+
+# Collect and bound the diff for the resolved scope. $1 — an existing scratch
+# directory the caller owns and removes, $2 — the byte ceiling (0: no bound).
+# Sets review_diff_text (the diff), review_diff_token (its content hash, used
+# as the delimiter: a diff cannot contain its own hash), review_diff_stats
+# ("<files> <embedded files> <bytes>"), one list per kind of gap
+# (review_diff_omitted, _binary, _nested), and review_diff_replaced, a note
+# that is empty unless bytes were replaced.
+embed_review_diff() {
+    local dir="$1" max="$2"
+    review_diff_replaced=""
+    : >"$dir/raw" && : >"$dir/omitted" && : >"$dir/binary" && : >"$dir/nested" ||
+        refuse_review_diff "cannot write to the scratch directory"
+    # The working-tree half goes first: it is usually the smaller and newer
+    # one, so a large committed half must not use up the ceiling before it.
+    case "$review_diff_spec" in
+    worktree | both:*) collect_worktree_diff "$dir" ;;
+    esac
+    case "$review_diff_spec" in
+    base:* | both:*)
+        append_review_diff "$dir" "Committed changes, ${review_diff_spec#*:}...HEAD" \
+            "$review_diff_from" "$review_diff_to"
+        ;;
+    range:*)
+        # Envelope mode: review_envelope_bind_scope pinned both endpoints.
+        append_review_diff "$dir" "Committed changes, ${review_diff_from}...${review_diff_to}" \
+            "$review_diff_from" "$review_diff_to"
+        ;;
+    commit:*)
+        append_review_diff "$dir" "Commit ${review_diff_spec#*:}" \
+            "$review_diff_from" "$review_diff_to"
+        ;;
+    esac
+    bound_review_diff "$dir" "$max"
+    review_diff_stats="$(cat "$dir/stats")"
+    review_diff_nested="$(cat "$dir/nested")"
+    case "$review_diff_stats" in
+    '0 '*) refuse_review_diff "git shows no diff for the files in the manifest${review_diff_nested:+; it cannot show the content of:
+$review_diff_nested}" ;;
+    *' 0 '*) refuse_review_diff "a ceiling of $max bytes is too small to embed any of it" ;;
+    esac
+    review_diff_omitted="$(cat "$dir/omitted")"
+    review_diff_binary="$(cat "$dir/binary")"
+    review_diff_text="$(cat "$dir/embed")"
+    review_diff_token="$(git hash-object --no-filters --stdin <"$dir/embed")" ||
+        refuse_review_diff "could not derive its delimiter"
 }

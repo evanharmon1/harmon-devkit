@@ -208,6 +208,71 @@ check('writer allowlist: only tier:<value> and needs-triage', () => {
     assert.throws(() => m.assertWritable(bad), /refusing to write/)
   }
 })
+// --- the bottom-rung rename (ADR 2026-12-20) -------------------------------
+// The derived Tier arrives in the spelling the repository's policy declares
+// (the reader resolves every matrix cell onto its own ladder); ctx.bottomTier
+// carries that spelling for the cases nothing is derived.
+const bottomDerive = (spelling) => () => spelling
+const microCtx = { vocabulary, derive: bottomDerive('micro'), underivable: null, bottomTier: 'micro' }
+const localCtx = { vocabulary, derive: bottomDerive('local'), underivable: null, bottomTier: 'local' }
+check('alias: tier:local and tier:micro are both Tier labels, and both writable', () => {
+  for (const t of ['tier:local', 'tier:micro']) assert.equal(m.assertWritable(t), t)
+})
+check('alias: a micro policy writes tier:micro over a lone tier:local', () => {
+  const d = m.decide(issue([...triaged, 'risk:low', 'complexity:xs', 'tier:local']), microCtx)
+  assert.deepEqual([d.add, d.remove], [['tier:micro'], ['tier:local']])
+})
+check('alias: a local policy keeps tier:local and writes no tier:micro', () => {
+  const d = m.decide(issue([...triaged, 'risk:low', 'complexity:xs', 'tier:local']), localCtx)
+  assert.deepEqual([d.add, d.remove, d.reports], [[], [], []])
+  const w = m.decide(issue([...triaged, 'risk:low', 'complexity:xs', 'tier:micro']), localCtx)
+  assert.deepEqual([w.add, w.remove], [['tier:local'], ['tier:micro']])
+})
+check('alias: both spellings, unpinned, derived: one Tier, only the declared spelling left', () => {
+  const d = m.decide(issue([...triaged, 'risk:low', 'complexity:xs', 'tier:local', 'tier:micro']), microCtx)
+  assert.deepEqual([d.add, d.remove], [[], ['tier:local']])
+  const l = m.decide(issue([...triaged, 'risk:low', 'complexity:xs', 'tier:local', 'tier:micro']), localCtx)
+  assert.deepEqual([l.add, l.remove], [[], ['tier:micro']])
+})
+check('alias: both spellings, unpinned, without inputs: collapsed to the declared spelling', () => {
+  const d = m.decide(issue([...triaged, 'risk:low', 'tier:local', 'tier:micro']), microCtx)
+  assert.deepEqual(d.remove, ['tier:local'])
+  assert.ok(!d.add.some((l) => l.startsWith('tier:')))
+  assert.equal(d.reports[0].code, 'cache-unverifiable')
+})
+check('alias: both spellings without inputs and an unknown declared spelling: left alone', () => {
+  const d = m.decide(issue([...triaged, 'risk:low', 'tier:local', 'tier:micro']), { ...microCtx, bottomTier: null })
+  assert.ok(!d.remove.some((l) => l.startsWith('tier:')))
+})
+check('alias: both spellings beside tier:pinned: one Tier, never ambiguous, never written', () => {
+  const d = m.decide(issue([...triaged, 'risk:low', 'complexity:xs', 'tier:local', 'tier:micro', 'tier:pinned']), microCtx)
+  assert.deepEqual([d.add, d.remove], [[], []])
+  assert.deepEqual(d.reports.map((r) => r.code), ['tier-alias'])
+})
+check('alias: a Tier label is never removed without its replacement written or present', () => {
+  const cases = [
+    ['tier:local'], ['tier:micro'], ['tier:local', 'tier:micro'], ['tier:local', 'tier:economy'], []
+  ]
+  for (const c of [microCtx, localCtx]) {
+    for (const tierLabels of cases) {
+      for (const inputs of [['risk:low', 'complexity:xs'], ['risk:low']]) {
+        const labels = [...triaged, ...inputs, ...tierLabels]
+        const d = m.decide(issue(labels), c)
+        const after = labels.filter((l) => !d.remove.includes(l)).concat(d.add)
+        const removedTier = d.remove.some((l) => l.startsWith('tier:'))
+        if (removedTier) assert.ok(after.some((l) => m.TIER_VALUES.some((t) => l === `tier:${t}`)), `${labels} lost its Tier`)
+        // Writes always precede removals in applyPlan, so an add is in place first.
+      }
+    }
+  }
+})
+check('alias: derivationFrom reports the declared bottom spelling', () => {
+  const bundle = { reader: { resolvePolicy: () => ({ tier_order: ['local', 'economy', 'standard', 'frontier', 'apex'], tier_matrix: {} }), deriveTier: () => 'local' }, parseToml: () => ({}), path: 'x' }
+  assert.equal(m.derivationFrom(bundle, '').bottomTier, 'local')
+  bundle.reader.resolvePolicy = () => ({ tier_order: ['micro', 'economy', 'standard', 'frontier', 'apex'], tier_matrix: null })
+  assert.equal(m.derivationFrom(bundle, '').bottomTier, 'micro')
+  assert.equal(m.derivationFrom({ underivable: 'no reader' }, '').bottomTier, null)
+})
 check('parseRepositories: list, fallback, and refusal', () => {
   assert.deepEqual(m.parseRepositories('a/b, c/d\ne/f', 'x/y'), ['a/b', 'c/d', 'e/f'])
   assert.deepEqual(m.parseRepositories('', 'x/y'), ['x/y'])
@@ -464,6 +529,23 @@ const addPin = (labels) => [...labels, 'tier:pinned']
     assert.deepEqual([plan.add, plan.remove], [['tier:frontier'], []])
     assert.deepEqual(codes(plan), ['pin-guard-indeterminate'])
     assert.equal(plan.unrepaired, true, 'a Tier left half-written and unverified fails the run')
+  })
+}
+{
+  // The rename: tier:micro is written before tier:local is removed, and a
+  // failed write leaves tier:local in place (never a Tier-less issue).
+  const old = [...triaged, 'risk:low', 'complexity:xs', 'tier:local']
+  const ok = fakeClient(old)
+  await m.applyPlan(ok, 'o', 'r', 7, microCtx)
+  // Both the first add and the repair pass's add fail.
+  const failed = fakeClient(old, { failWrites: ['POST tier:micro', 'POST tier:micro'] })
+  const plan = await m.applyPlan(failed, 'o', 'r', 7, microCtx)
+  check('applyPlan alias: tier:micro is added before tier:local goes, and a failed add removes nothing', () => {
+    assert.deepEqual(ok.calls, [['POST', 'tier:micro'], ['DELETE', 'tier:local']])
+    assert.deepEqual(tiers(ok), ['tier:micro'])
+    assert.deepEqual(failed.calls, [['POST', 'tier:micro'], ['POST', 'tier:micro']])
+    assert.deepEqual(tiers(failed), ['tier:local'])
+    assert.ok(codes(plan).includes('write-failed'))
   })
 }
 {

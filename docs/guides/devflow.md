@@ -15,9 +15,10 @@ read it without duplicating its tunable numbers.
 The shipped policy declares `schema_version = 2`. Its structural contract is
 `.devflow.schema.json`; unknown top-level keys are errors. A v2 consumer must
 reject v1 and unversioned input with a migration diagnostic rather than guess
-at an interpretation. The frozen `.devflow-conformance-v1.json` remains a v1
-compatibility artifact. `.devflow-conformance-v2.json` is the corpus for v2
-readers.
+at an interpretation. The corpus for v2 readers is
+`ai/skills/universal/dev-flow-support/assets/.devflow-conformance-v2.json`,
+which ships with the reader. harmon-init keeps its own copy and the frozen v1
+corpus, `.devflow-conformance-v1.json`, at its root.
 
 The reference reader is `ai/skills/universal/dev-flow-support/assets/devflow-policy.mjs` —
 a **vendored skill asset**, not a repository-root script
@@ -39,9 +40,38 @@ authorized `tier:<role>:*` labels (`--tier-labels`), the issue's classification
 and stored Tier (`--risk`, `--complexity`, `--stored-tier`), and any pin (`--pinned-tier` with
 `--pin-marker-trusted` / `--pin-value-trusted`). The reader owns the order those
 resolve in, not the trust decisions behind them.
-`scripts/test-devflow-config.sh` checks both dogfood copies and exercises the
+harmon-init's own tests check both dogfood copies and exercise the
 reader. Generated repositories receive the declarative policy and schema; the
 reader is distributed separately at a pinned harmon-devkit release.
+
+### Policy check in verify
+
+Where `use_skills_sync` is on, `task verify` and CI run
+`task test:devflow-policy`. It calls the vendored reader once with the defaults
+and once per rigor level, because one call checks only the profile it resolves.
+The per-level calls keep the default breadth, so a `default_strategy` that does
+not fit a smaller level's breadth is not an error. The task fails when the
+reader does not accept the file, and prints the reader's own message: a missing,
+non-integer, or negative cap, a dangling `[rounds.*]` pointer, an unknown
+`default_rigor`, a gate that names no Taskfile target, or a file the reader
+cannot parse. A resolution the reader reports as indeterminate (exit 3) fails
+too. A gate must name a Taskfile target that has a `desc`, because the reader
+lists targets the way `task --list` does.
+
+- **Cost.** The check needs `use_skills_sync` and the vendored `universal`
+  category. It adds no tool: it runs on Node, `jq`, and `yq`, which other checks
+  in `task verify` already need where the skills sync is on, with or without
+  `use_node`. It takes a few seconds.
+- **When it skips.** Before the first `task sync:skills` has vendored the reader,
+  or without a `.devflow.toml`, it prints one line saying so and passes. A reader
+  missing from an installed package fails. A repository without `use_skills_sync`
+  has no such task.
+- **What it does not catch.** It does not catch a fault in a strategy other than
+  `default_strategy`, or a `[run.*]` table whose gates name no Taskfile target or
+  whose strategy does not fit its breadth. Otherwise it is only as strict as the
+  pinned reader: `v0.84.0`, for example, accepts a `min_rounds` above its cap and
+  an unknown or mistyped optional key. The check reads the reader's schema v2
+  result, so a schema v3 policy needs an update of this check first.
 
 ## Schema v3 (in progress)
 
@@ -88,13 +118,19 @@ Every value is reported as `{ "value": …, "source": … }`. The source is one 
   `[rigor.by_risk]` of the effective Risk;
 - `default`: the repository's own `[orchestration]` or `default_*` value.
 
-An operator value records what it replaced under `overrides`. That covers
-`--lanes <auto|n>`, `--max-in-flight <n>`, `--rigor`, `--strategy` and
-`--breadth`. An operator lane count above `max_lanes` raises `max_lanes` with it,
-so eight lanes under `max_lanes = 5` means eight. An operator value wins over the
-profile. A profile replaces a label value with a `profile-override` warning.
-`--profile`, `--lanes` and `--max-in-flight` are refused against a policy that
-is not v3.
+Operator selections, label `rigor`/`strategy` selections, and a profile's
+`rigor` record the replaced `{ "value": …, "source": … }` under `overrides`
+when the value differs (`--lanes <auto|n>`, `--max-in-flight <n>`,
+`--orchestration-rigor`, `--rigor`, `--strategy`, `--breadth`,
+`--full-gate-runs`, and `--max-concurrent-full-gates`). A profile that replaces
+an orchestration value or a label `strategy` records no `overrides` entry. An
+operator
+lane count above `max_lanes` raises `max_lanes` with it, so eight lanes under
+`max_lanes = 5` means eight. An operator value wins over the profile. A profile
+replaces a different label value with a `profile-override` warning.
+`--profile`, `--lanes`, `--max-in-flight`, `--orchestration-rigor`,
+`--risk-at-start`, `--risk-decrease-confirmed`, `--risk-accepted`, and
+`--finder-evidence` are refused against a governing policy that is not v3.
 
 The reader resolves `challenge_finders` and `review_finders` as counts per
 round. Supply `--finder-evidence <file.json>` to identify the implementer's
@@ -108,16 +144,18 @@ snapshot reports two available finders for a GPT implementer.
 }
 ```
 
-Omitting the file leaves availability unknown. An empty `"available": {}`
-means no finder is usable. For each enabled stage, the reader selects from
-its configured list, preferring distinct families and families other than the
-implementer's. List order breaks ties. A `finder-list-short` warning identifies
-each breadth level that requests more finders than the stage lists, even if
-the run selected another level. When a registry is supplied, eligibility at
-that stage is checked before family preference. Only primaries count toward
-availability. A `finder_fallbacks` entry can substitute for one primary after
-its runtime retry fails, so a usable fallback alone still leaves the stage
-unavailable at resolution.
+Omitting the file leaves availability unknown when the stage lists finders (an
+enabled stage with no configured finders fails). An empty `"available": {}`
+means no finder is usable. For each enabled stage, the reader selects from its
+configured list, preferring distinct families first (other families ahead of the
+implementer's own, with the first own-family finder ahead of repeated other
+families). List order breaks ties within each group. A `finder-list-short`
+warning identifies each breadth level that requests more finders than the stage
+lists, even if the run selected another level. When a registry is supplied,
+eligibility at that stage is checked before family preference. Only primaries
+count toward availability. A `finder_fallbacks` entry can substitute for one
+primary after its runtime retry fails, so a usable fallback alone still leaves
+the stage unavailable at resolution.
 
 When at least one finder is usable but fewer than requested,
 `[breadth].on_shortfall = "disclose"` (the default) selects the available
@@ -138,26 +176,33 @@ unknown, or whose kind, role or stage affinity cannot run at its stage, is an
 error and exits 1, and the `prompt_file` of an agent finder in the governing
 registry is reported in `governing_inputs`. The remaining registry checks,
 tier offsets
-([#2263](https://github.com/evanharmon1/harmon-devkit/issues/2263)) and gate
-semantics ([#2265](https://github.com/evanharmon1/harmon-devkit/issues/2265))
+([#2263](https://github.com/evanharmon1/harmon-devkit/issues/2263))
+and gate semantics
+([#2265](https://github.com/evanharmon1/harmon-devkit/issues/2265))
 are still pending. The reader applies `--risk` to rigor (below) and reports
 `--complexity`, `--stored-tier`, `--pinned-tier`, `--tier-overrides` and
-`--tier-labels` as unapplied. V3 refuses per-run finder selection and overrides.
+`--tier-labels` as unapplied. V3 refuses per-run finder selection and
+overrides (`--add-finder`, `--select-finder`, `--finder-overrides`, and
+`--run-id`, exit 2).
 
 The merge-base rule below applies to v3 unchanged. The merge base governs with
-every operator selection, whichever shape each document is. A branch policy of
-the same shape is validated under those selections; one of the other shape is
-validated with none of them, because they name the governing document's tables.
+every operator selection, whichever shape each document is. A candidate policy
+omits `--finder-evidence` (machine availability applies only to the governing
+policy). A candidate of the other shape also omits the selection options
+(`SELECTION_OPTIONS`, removed by `candidateOptions` in the vendored
+`devflow-policy.mjs`); every other input reaches it unchanged.
 A branch that moves the policy to v3 therefore resolves the merge base's v2
 values, and `--run` or `--breadth` reaches that v2 base. A v3 candidate's
-`finder-list-short` warnings and finder validation errors appear under
-`branch_cross_validation`. They are advisory. Only the governing registry
-can constrain the run's selection or supply its prompt paths.
+`finder-list-short` warnings and registry finder validation errors appear under
+`branch_cross_validation` and are advisory. Candidate availability failures
+(such as an empty finder list for an enabled stage, or a configured shortfall
+under `on_shortfall = "refuse"`) still refuse with exit 1 and emit no
+`branch_cross_validation`. Only the governing registry can constrain the run's
+selection or supply its prompt paths.
 
-That holds only when the merge base already contains this reader. A v3
-migration branch whose merge base predates it is governed by an older reader,
-which refuses the v3 branch with exit 1. Land the reader upgrade first and
-update the migration branch to a base that contains it. The operator-pinned
+That holds only when the merge base contains a reader with v3 support; a reader
+without v3 support resolves or refuses a v3 candidate by its own rules. Land the
+reader upgrade first and update the migration branch to a base that contains it. The operator-pinned
 reader in "First adoption" (dev-flow-support skill) applies only when the
 merge base predates the reader altogether, not to a base whose reader merely
 lacks v3 support.
@@ -167,14 +212,16 @@ The trust boundary is launching the materialized merge-base reader directly.
 module and its imports have already run, so passing it a closure path cannot
 create the boundary. It moves the work to the trusted copy before this reader
 resolves anything. `--profile`, `--lanes` and `--max-in-flight` cross into a
-`--closure` reader only when it carries their capability marker; an older reader
-is refused rather than left to drop them.
+`--closure` reader only when it carries the `devflow-schema-v3-scopes-v1`
+marker, and `--finder-evidence` only when it carries
+`devflow-finder-evidence-v1`; an older reader is refused rather than left to
+drop them.
 
 The `orchestration`/`run` output comes only from the command line. A library
-caller of `resolvePolicy` receives it only with `acceptSchemaV3: true`. Every
-other caller, including the stage entry points that import the reader, goes
-through resolveStagePolicy: they accept a v3 file and stop on its resolution
-as indeterminate (see above).
+caller of `resolvePolicy` receives it only with `acceptSchemaV3: true`;
+without that option, `resolvePolicy` refuses a v3 file as a non-v2 shape
+(`PolicyError`). Stage entry points go through `resolveStagePolicy`, which
+accepts a v3 file and stops on its resolution as indeterminate (see above).
 
 ### Rigor from Risk (v3)
 
@@ -202,14 +249,20 @@ started:
   set it.
 - `--risk-accepted <risk>` is the highest raise this orchestration already
   applied.
-- `--risk` is the current Risk.
+- `--risk` is the current Risk (omit `--risk` for an unset Risk; `--risk none`
+  is read as unknown, not as removal).
 
 A raise, by Risk rank alone, applies at once. A fall below the higher of the
 start Risk and the accepted Risk is a decrease. It is ignored until
-`--risk-decrease-confirmed <risk|none>` names the current value. An issue with
+`--risk-decrease-confirmed <risk|none>` names the current value; because the
+reader keeps no confirmed baseline, keep passing it on every resolution while
+the current Risk still equals the confirmed value and drop it when Risk
+changes. An issue with
 no Risk at the start ran at `default_rigor`. A first Risk that derives a lower
 level therefore holds the rigor at `default_rigor` until the maintainer
-confirms that Risk, while the effective Risk itself still rises.
+confirms that Risk with `--risk-decrease-confirmed` naming that Risk (when Risk
+or default selects the rigor; an operator, profile, or label level overrides
+the hold), while the effective Risk itself still rises.
 
 The output carries `run.risk`: `current`, `start`, `accepted`,
 `effective { value, source }`, `ignored_decrease`, `confirmed_decrease`,
@@ -217,21 +270,26 @@ The output carries `run.risk`: `current`, `start`, `accepted`,
 opening announcement and the exceptions report must show:
 
 - `rigor-off-default`: a rigor other than the derived level, with its
-  direction, source and scope;
+  direction, source, and (when `source` is `operator`) scope;
 - `rigor-below-default`: a run below `default_rigor`;
 - `rigor-held-at-default`: a first Risk held at `default_rigor`;
 - `risk-decrease-ignored`: a decrease that has not been confirmed;
 - `risk-start-missing`: no start Risk was supplied, so a decrease cannot be
   detected. This one is also reported as indeterminate.
 
-The rigor flags are refused against a policy that is not v3. `--closure` passes
-them only to a reader carrying the `devflow-rigor-by-risk-v1` marker.
+The six v3 rigor inputs (`--orchestration-rigor`, `--risk-at-start`,
+`--risk-at-start-actor`, `--risk-at-start-trusted`, `--risk-accepted`, and
+`--risk-decrease-confirmed`) are refused against a policy that is not v3, and
+`--closure` passes them only to a reader carrying the
+`devflow-rigor-by-risk-v1` marker (`--rigor`, `--rigor-source`, and `--risk`
+also resolve against v2 and do not use that marker).
 `tier-inputs.mjs` translates `risk_at_start`, `risk_accepted`,
 `risk_decrease_confirmed` and `operator.orchestration_rigor` into these flags.
 
 ## Resolution
 
-Resolve rigor and strategy in this order:
+Under schema v2 (for v3 see "Schema v3 (in progress)" above), resolve rigor and
+strategy in this order:
 
 1. explicit, attributable operator instruction;
 2. trusted `rigor:*` or `strategy:*` issue labels;
@@ -292,7 +350,7 @@ branch-controlled module and its imports had already loaded.
 
 ## Rigor profiles
 
-Each `[rigor.<level>]` profile points to:
+Under schema v2, each `[rigor.<level>]` profile points to:
 
 - one `[rounds.*]` policy;
 - one `[breadth.*]` envelope;
@@ -302,15 +360,70 @@ Each `[rigor.<level>]` profile points to:
 
 `rigor_order` is the only ranking of rigor names. The five `*_tier` fields use
 `tier_order`; role floors and other cross-field invariants are enforced by the
-reader. Only an unqualified operator tier instruction targets the implementer;
-`tier:<role>:<value>` targets exactly one role. An unqualified `tier:<value>`
-label is not a role override — it is the issue's stored Tier (a cache of the
-derived Tier, or, with `tier:pinned`, the pinned Tier). Every off-profile role
-choice is visible in the PR body.
+reader. An unqualified operator tier instruction targets the implementer. Among
+labels, only a role-scoped `tier:<role>:<value>` label and the pin are
+overrides; a role-scoped label targets exactly one of the five roles. An
+unqualified `tier:<value>` label is not a role override: on every owner type it
+is the issue's stored Tier (maintainer decision 2026-10-01 — Tier is a label, not
+an organization issue field), which a consumer passes as `--stored-tier` — the
+cache the derived Tier is compared against — or, beside `tier:pinned`, as the
+pinned value. Every off-profile role choice is visible in the PR body.
+
+The ladder is `micro` → `economy` → `standard` → `frontier` → `apex`. Each rung
+is a capability, independent of where the model runs: `micro` is the smallest
+qualified model, hosted or self-hosted. `local` is a deprecated alias for the
+bottom rung (ADR 2026-12-20; removal tracked by harmon-init#2299). A policy's declared
+`tier_order` names the bottom rung — the canonical ladder, or the previous one
+with `local` at the bottom, which resolves exactly as before. The other
+spelling, wherever it appears (a role or profile tier, a matrix cell, a registry
+model tier, a stored `tier:local`, a `tier:<role>:local` label, a pin, or an
+operator instruction), resolves as the declared rung with a `tier-alias`
+warning, never as unknown. A `tier_order` naming both spellings, or either one
+above the bottom, is refused, naming the canonical ladder.
+
+`adaptive` is retired as a tier value (ADR 2026-09-30 D8). A leftover
+`tier:adaptive` label — a stored-Tier value that names no rung — resolves as if
+absent, with a `tier-retired` warning;
+`adaptive` as a configured role tier, a matrix cell, or an operator tier
+instruction is rejected.
+
+## Issue Tier
+
+`[tier.matrix]` derives an issue's Tier from its Risk and Complexity
+(ADR 2026-09-30 D4). Rows are Complexity (`xs` … `xl`), columns Risk
+(`trivial` … `critical`), and every cell is a `tier_order` rung. The table is
+optional; when present the reader validates all 25 cells whether or not a run
+classifies an issue. `deriveTier(matrix, { risk, complexity })` is exported
+for consumers that need the Tier alone.
+
+- **Derive on read.** An unpinned issue's Tier is recomputed from Risk ×
+  Complexity on every read. A Tier stored on the issue is a cache the reader
+  compares against (`tier-cache-stale` when it disagrees), never an input — so
+  a write that updated Risk or Complexity but failed to update Tier cannot be
+  read as current, with or without a reconciler.
+- **Indeterminate, never guessed.** A partial classification, an off-scale
+  value, or a classified issue under a policy file that has no matrix leaves
+  the derived rung indeterminate: the reader exits 3 when that rung is the one
+  that decides the implementer tier. With no governing policy, including an
+  explicitly absent merge base, the built-in fallback keeps tiers inert:
+  the classification is recorded as `inert`
+  (`tier-inert-absent-policy`) and never applied.
+- **The pin.** A human pins a Tier by setting it and adding `tier:pinned`. The
+  pin is two independently mutable values, so it is honored only when the
+  consumer verified the provenance of both the marker and the current value;
+  otherwise the issue resolves as unpinned, with a `pin-untrusted` warning.
+- **Implementer only.** The derived or pinned Tier sets the implementer tier;
+  the other roles keep the resolved profile's tiers.
+- **Disclosed, never corrected.** The reader reports `disclosures`: every role
+  tier that differs from its profile (`off-profile-tier`), and every
+  orchestrator, challenger, or reviewer tier left below the implementer
+  (`role-tier-floor`). Both go in the PR body. An input-driven tier that no
+  declared family has a model for is a `tier-unachievable` warning rather than
+  a cross-validation error: the authored profile is still validated hard.
 
 ## Rounds and convergence
 
-The selected `[rounds.*]` table supplies separate ceilings for:
+Under schema v2, the selected `[rounds.*]` table supplies separate ceilings for:
 
 - `challenge`: adversarial confidence passes;
 - `review`: verification confidence passes;
@@ -376,8 +489,12 @@ result schemas and validator, all vendored through the skills pin at
 harmon-devkit `v0.47.0` or later — and until then every head is reviewed on its
 own.
 
-It also supplies `min_rounds` and the run-wide `wall_clock_min`. A cap is a
-ceiling, never a quota. Zero disables only the named heuristic activity; it
+It also supplies `min_rounds`, the run-wide `wall_clock_min`, and an optional
+`full_gate_runs` ceiling (integer in `1..100`; absent = unbounded, matching the
+shipped default). `full_gate_runs` caps how many full definition-of-done gate
+runs (`[gates].round_code`) one issue may spend; it is a ceiling on work and
+never a verdict, so a gate that last ran red or indeterminate stays red. A cap
+is a ceiling, never a quota. Zero disables only the named heuristic activity; it
 does not weaken tests, security, CI, branch protection, or human approval.
 
 `[convergence]` is data, not prose. The composed `converged` predicate and
@@ -390,17 +507,15 @@ parameter keys are closed by the schema and reader.
 ## Breadth and spend
 
 The selected `[breadth.*]` envelope bounds total agent runs and parallelism.
-Both v2 and v3 check whether the strategy fits the numeric limits. For
-lead-and-workers, v2 counts the lane lead while v3 excludes it from both
-limits; for independent-proposals both versions count every proposer and add
-one run only for synthesis. V2 also checks
-council's distinct-family requirement against the configured implementation
-pool, the implementer role's eligible families and tier, and the registry.
-V3 does not yet check that requirement.
-Confidence passes spend the rounds envelope rather
-than decrementing implementation breadth, but fail-closed validation still
-requires the numeric allowance to cover each configured primary finder's one
-retry so no shipped rigor begins with an impossible finder contract.
+Both v2 and v3 check whether the strategy fits the numeric limits; consumers
+report the incompatibility rather than substitute another topology or widen the
+envelope. For `lead-and-workers`, v2 counts the lane lead while v3 excludes it
+from both limits; for `independent-proposals`, both versions count every
+proposer and add one run only for synthesis. V2 also checks council's
+distinct-family requirement against the implement-stage pool, counting only
+fixed-family harnesses, because a broker harness's family is chosen at runtime.
+V3 does not yet check that requirement. Confidence passes spend the rounds
+envelope; they never consume implementation breadth.
 
 Optional `[spend.*]` tables are declarative ceilings, selected by an optional
 `spend` pointer on each `[rigor.*]` profile. A missing pointer or measurement
@@ -414,6 +529,89 @@ contain spaces or slashes; consumers compose `task <target>`. `docs_only_paths`
 is an allowlist used to select the documentation round gate. The policy names
 the pre-PR target, but a supervisor may keep a stronger composed gate until a
 marker-backed prerequisite proves earlier gates ran for the current head.
+
+`[gates]` also accepts an optional `max_concurrent_full_gates` ceiling (integer
+in `1..100`; absent = unbounded, matching the shipped default). It caps how many
+lanes of a slate may run the full gate (`[gates].round_code`) at once. Together
+with `[rounds.<policy>].full_gate_runs`, both ceilings are policy limits the
+orchestrator and agents follow rather than a separate enforcement wrapper: the
+pre-push hook does not enforce the full-gate budget, and required CI checks on
+the pull request remain authoritative. Once an issue has spent its
+`full_gate_runs` budget after a green full gate, a fix commit the agent pushes
+itself may pass the lighter gate instead — `[gates].round_docs`, targeted tests
+for the touched files, and `[gates].secret_scan`, on a clean tree — only where
+`[gates].round_docs` names a different target than `[gates].round_code` and the
+PR's required CI will run the full gate on that exact head, with a PR-body
+disclosure naming the last full-gate commit and what changed since. Once the
+budget is spent, every other code push keeps the full round gate or stops and
+asks the operator (for example, a PR whose
+required gate jobs are skipped such as an untrusted fork PR, a push carrying a
+base merge, or a push through `review/assets/push-fix-round.sh`, which runs
+`[gates].round_code` on every code diff because it does not read
+`full_gate_runs`, unless an attributable operator instruction for the run says
+how that fix is pushed); a spent budget after a red or indeterminate full gate
+stops and blocks. Neither key is accepted under `[run.<name>.gates]`
+(run-profile gate overrides cover target slugs and `docs_only_paths` only).
+`scripts/ci-changes-classify.sh` accepts a bare numeric
+`max_concurrent_full_gates` token under `[gates]` while keeping every other
+`[gates]` key a quoted string, so a docs-only diff still classifies as docs-only
+once the key is set.
+
+**Reader output, overrides, and compatibility.** The reader resolves
+`rounds.full_gate_runs` and `gates.max_concurrent_full_gates` to the configured
+integer or `null` when absent (including in the absent-policy fallback and
+historical merge-base decodes), and prints `full_gate_runs=<n|unbounded>` and
+`max_concurrent_full_gates=<n|unbounded>` in its text output. Explicit operator
+CLI overrides (`--full-gate-runs`, `--max-concurrent-full-gates`) override the
+policy baseline for the run and emit `gate-budget-override` disclosures for the
+pull request body. Under the merge-base rule, a branch editing either key is
+governed by the merge-base copy. Repositories that vendor `harmon-devkit` skills
+and set either key require a `harmon-devkit` skills pin of `v0.84.0` or later.
+
+## Batch branches in CI
+
+In dev flow v3, agent lanes land together. Each lane opens a pull request into a
+`batch/**` branch, and one batch pull request carries that branch into the
+default branch. The Build workflow (`.github/workflows/build.yml`) runs for both:
+
+| Event | Build, test and security jobs | Browser jobs | Aggregate check |
+| --- | --- | --- | --- |
+| Pull request into `batch/**` | Run | Skipped | `verify-batch` |
+| Push to `batch/**` (a lane merged) | Run | Skipped | `verify-batch` |
+| Pull request into the default branch, push to it, merge queue, manual run | Run | Run | `verify` |
+
+A pull request from a fork skips every repository-controlled job, and a
+docs-only one skips the jobs it may skip on the default branch, exactly as they
+do there.
+
+The browser jobs are `e2e`, `lighthouse`, `render-parity` and `a11y`, where the
+repository has them. They run on the batch pull request instead of on each lane,
+and so does the Preview deploy, whose workflow only targets the default branch.
+Other workflows that filter on the default branch, such as Terraform and the
+devcontainer build, also wait for the batch pull request. The optional CodeQL
+workflow runs for every pull request, lanes included.
+
+The push run tests the lanes combined after each merge, so a broken batch is
+found at the merge that broke it. That is the `build` default of the v3 policy's
+`tip_ci`. The workflow does not read the key, so `none` and `full` change
+nothing here.
+
+Only the event decides what a batch run is: `github.base_ref` for a pull request
+and `github.ref` for a push, never a title, a label or branch content. A manual
+run on a batch branch is a full run. `scripts/verify-ci-results.sh` accepts a
+skipped browser job in a batch run only when the workflow lists it in
+`BATCH_SKIP_JOBS`; apart from the fork and docs-only skips above, any other
+skipped or failed job the aggregate needs still fails it.
+
+What a required check can rely on:
+
+- A batch run reports `verify-batch`, never `verify`, because a check result
+  belongs to a commit and a batch tip is also the head of its batch pull request.
+- A green `verify-batch` says nothing about a check outside the aggregate, and
+  `security` can be one.
+- A workflow that waits for the batch pull request never reports on a lane.
+- A batch push reports the browser jobs as skipped, and GitHub counts a skipped
+  job as passed, so only the aggregate that needs such a job can be required.
 
 ## Review guidelines
 
@@ -432,10 +630,12 @@ read the same text. All four keys are optional and every value is a string:
 
 Unknown keys are refused. The table cannot be named `[review]`: a non-empty
 `[review]` table is a v1 marker, and a v2 file carrying one is refused as
-mixed. The reader never opens the file; it projects the table as
-`review_guidelines` in its JSON (every key present, unset keys `null`; the
-whole object `null` when the table is absent) and names the source on its
-`review guidelines:` text line. The caller reads the table and the file from
+mixed. harmon-init's own reference reader validates
+this table, never opens the file, projects it as `review_guidelines` in its
+JSON (every key present, unset keys `null`; the whole object `null` when the
+table is absent), and names the source on its `review guidelines:` text line.
+The vendored `dev-flow-support` reader at `v0.84.0` does not validate or
+project this table. The caller reads the table and the file from
 the review's **base revision**, never the reviewed tree
 (`scripts/codex-review.sh`; see `docs/guides/codex-review.md`), and a branch
 that edits `.devflow.toml` is already governed by the merge-base rule above.
@@ -491,17 +691,15 @@ v3). Every key is optional; a policy file that omits the table or omits
 individual keys — as well as the absent-policy fallback and historical
 merge-base decode — resolves to the documented defaults below.
 
-**Reader support only today.** This change makes `devflow-policy.mjs` resolve
-and validate `[session_defaults]`; no shipped skill reads it yet. The
-start-of-session intake (`#2514`) and the status board renderer (`#2515`) are
-the planned consumers. Setting any key in `[session_defaults]` today changes no
-orchestrator behavior, including post-merge teardown.
+**Consumers.** `devflow-policy.mjs` resolves and validates the table (from
+`v0.83.1`), and the `/orchestrate` session intake reads it for the defaults of
+its questions (`assets/intake.mjs`).
 
-**Per-slate override contract.** When those consumers read `[session_defaults]`,
-the resolved values supply the recommended intake defaults, and an operator's
-per-slate answer overrides the policy default (recorded in the slate plan and
-disclosed as an off-default resolution in the pull request body). The session
-end condition is a per-slate answer with slate done as the default.
+**Per-slate override contract.** Resolved `[session_defaults]` values supply
+the recommended intake defaults, and an operator's per-slate answer overrides
+the policy default (recorded in the slate plan and disclosed as an off-default
+resolution in the pull request body). The session end condition is a per-slate
+answer with slate done as the default.
 
 | Key | Allowed values / bounds | Default |
 | --- | --- | --- |
@@ -534,17 +732,16 @@ gate- or approval-weakening values (such as removing `scope-changes` or
 `cap-overrides` from `always_ask`, widening `lane_permission_prompts`, or
 silencing `escalation_channel`).
 
-**Merge-base rule and rollout order.** A reader that does not know
-`[session_defaults]` never validates it (a v2 reader ignores it; a v3 reader
-refuses it as an unknown key), and `.devflow.schema.json` is closed. Land the
-reader first; add `[session_defaults]` to a policy file only once a
-table-aware reader is the merge-base reader and `.devflow.schema.json` carries
-the table (`evanharmon1/harmon-init#2290`). Until then, running the branch's
-own reader directly is the only check.
+**Merge-base rule and compatibility.** `.devflow.schema.json` is closed, and
+older `harmon-devkit` readers predating `v0.83.1` either do not validate
+`[session_defaults]` or refuse unknown keys; repositories that vendor
+`harmon-devkit` skills and render the table require a `harmon-devkit` skills
+pin of `v0.83.1` or later. Under the merge-base rule, a branch editing
+`[session_defaults]` is governed by the merge-base copy once a table-aware
+reader is the merge-base reader.
 
-The reader exposes the resolved table under `session_defaults` in JSON (plain
-values in v2; `{ value, source: "default" }` entries in v3) and on its
-`session_defaults:` text line.
+The reader exposes the resolved table under `session_defaults` in JSON and on
+its `session_defaults:` text line.
 
 ## Result contracts
 

@@ -39,19 +39,33 @@ fired="${TMPDIR:-/tmp}/timeout-direct-child.$$"
 "$@" &
 child=$!
 (
-    sleep "${secs}"
+    sleep_pid=""
+    trap 'if [ -n "${sleep_pid}" ]; then kill "${sleep_pid}" 2>/dev/null || true; wait "${sleep_pid}" 2>/dev/null || true; fi; exit 0' TERM
+    sleep "${secs}" &
+    sleep_pid=$!
+    wait "${sleep_pid}" || exit 0
+    sleep_pid=""
     : >"${fired}"
     kill -"${signal}" "${child}" 2>/dev/null
     if [ -n "${grace}" ]; then
-        sleep "${grace}"
+        sleep "${grace}" &
+        sleep_pid=$!
+        wait "${sleep_pid}" || exit 0
+        sleep_pid=""
         kill -KILL "${child}" 2>/dev/null
     fi
 ) >/dev/null 2>&1 &
 watcher=$!
 
 rc=0
-wait "${child}" || rc=$?
-kill "${watcher}" 2>/dev/null || true
+{ wait "${child}" || rc=$?; } 2>/dev/null
+# Reap the watcher silently: the watcher traps TERM to kill its background
+# sleep and exit 0, and wrapping kill+wait suppresses Bash 3.2's
+# `Terminated: 15` job notification if SIGTERM arrives before the trap installs.
+{
+    kill "${watcher}" 2>/dev/null || true
+    wait "${watcher}" 2>/dev/null || true
+} 2>/dev/null
 if [ -e "${fired}" ]; then
     rm -f "${fired}"
     # 137 (SIGKILL) is reported as-is; a TERM-killed child is the plain deadline.

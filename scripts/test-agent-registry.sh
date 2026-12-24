@@ -34,13 +34,14 @@ const expectedInventory = {
     mai: ['code|Code|frontier', 'thinking|Thinking|standard', 'code-flash|Code Flash|economy'],
     qwen: [
         'max|Max|frontier',
+        'plus|Plus|standard',
         'coder-plus|Coder Plus|standard',
         'coder|Coder|economy',
         'flash|Flash|economy',
         'coder-next|Coder Next|standard',
-        'coder-30b|Coder 30B|local'
+        'coder-30b|Coder 30B|micro'
     ],
-    deepseek: ['flash|Flash|standard'],
+    deepseek: ['flash|Flash|standard', 'pro|Pro|standard'],
     glm: ['glm|GLM|standard', 'flash|Flash|economy'],
     kimi: ['k-pro|K Pro|frontier', 'k|K|standard'],
     minimax: ['m|M|standard', 'flash|Flash|economy'],
@@ -49,11 +50,25 @@ const expectedInventory = {
         'neon|Neon|frontier',
         'argon|Argon|frontier',
         'pro|Pro|frontier',
+        'helium|Helium|standard',
         'hydrogen|Hydrogen|standard',
         'flash|Flash|economy',
         'flash-lite|Flash-Lite|economy'
     ],
-    mistral: ['large|Large|frontier', 'medium|Medium|frontier', 'small|Small|standard']
+    mistral: [
+        'large|Large|frontier',
+        'medium|Medium|frontier',
+        'small|Small|standard',
+        'flash|Flash|standard',
+        'nano|Nano|economy',
+        'devstral-small|Devstral Small|standard'
+    ],
+    meta: [
+        'muse-wonder|Muse Wonder|frontier',
+        'muse-spark|Muse Spark|standard',
+        'muse-ember|Muse Ember|economy',
+        'muse-glimmer|Muse Glimmer|micro'
+    ]
 }
 const actualInventory = Object.fromEntries(
     registry.families.map((entry) => [
@@ -61,51 +76,58 @@ const actualInventory = Object.fromEntries(
         entry.models.map(({ slug, display_name: displayName, tier }) => `${slug}|${displayName}|${tier}`)
     ])
 )
-deepStrictEqual(actualInventory, expectedInventory, 'shipped model inventory must match harmon-init v5.22.4 with source-only exclusions')
+deepStrictEqual(actualInventory, expectedInventory, 'shipped model inventory must match harmon-init v5.27.0')
 
 // Model lines carry their releases newest first (#1268, mirroring
-// harmon-init#1516). Each entry is `slug|display_name`, plus `|retired` and a
-// historical tier on a retired version. For every line both registries list,
-// this data is harmon-init's at REGISTRY_PARITY_REV below: refresh it from
-// there rather than editing one side. Sol 5.6 (tracked by harmon-init#1900),
-// the Gemini 4 Carbon/Hydrogen + Flash tier refresh (tracked by
-// harmon-init#2047) and Fable 5.2 (tracked by harmon-init#2089) are carried
-// ahead of the canonical template while those issues land upstream.
+// harmon-init#1516). Each entry is `slug|display_name`, plus the status of a
+// version that is no longer current (`|superseded` or `|retired`) and its
+// historical tier. The data is harmon-init's at REGISTRY_PARITY_REV below:
+// refresh it from there rather than editing one side.
 const expectedVersions = {
-    'claude/fable': ['5.2|Fable 5.2', '5.1|Fable 5.1|retired'],
-    'claude/opus': ['5.5|Opus 5.5'],
-    'claude/sonnet': ['5.5|Sonnet 5.5'],
+    'claude/fable': ['5.2|Fable 5.2', '5.1|Fable 5.1|superseded'],
+    'claude/opus': ['5.6|Opus 5.6', '5.5|Opus 5.5|superseded'],
+    'claude/sonnet': ['5.6|Sonnet 5.6', '5.5|Sonnet 5.5|superseded'],
     'claude/haiku': ['5.5|Haiku 5.5'],
-    'gpt/astra': ['6.2|Astra 6.2', '6|Astra 6|retired'],
-    'gpt/sol': ['6.2|Sol 6.2', '6.1|Sol 6.1|retired', '5.6|Sol 5.6|retired'],
+    'gpt/astra': ['6.3|Astra 6.3', '6.2|Astra 6.2|superseded', '6|Astra 6|superseded'],
+    'gpt/sol': ['6.2|Sol 6.2', '6.1|Sol 6.1|superseded', '5.6|Sol 5.6|retired'],
     'gpt/terra': ['6.1|Terra 6.1', '5.6|Terra 5.6|retired'],
     'gpt/luna': ['6|Luna 6'],
     'mai/code': ['2|Code-2'],
-    'mai/code-flash': ['2|Code-2-Flash', '1.1|Code-1.1-Flash|retired'],
     'mai/thinking': ['1|Thinking-1'],
-    'qwen/max': ['4|4 Max', '3.8|3.8 Max|retired'],
+    'mai/code-flash': ['2|Code-2-Flash', '1.1|Code-1.1-Flash|retired'],
+    'qwen/max': ['4|4 Max', '3.8|3.8 Max|superseded'],
+    'qwen/plus': ['3.7|3.7 Plus'],
     'qwen/coder-plus': ['3|3 Coder Plus'],
     'qwen/coder': ['3|3 Coder'],
     'qwen/flash': ['3.8|3.8 Flash'],
     'qwen/coder-next': ['3|3 Coder Next'],
     'qwen/coder-30b': ['3|3 Coder 30B'],
     'deepseek/flash': ['4.1|V4.1 Flash', '4|V4 Flash|retired|economy'],
-    'glm/glm': ['5.3|5.3', '5.2|5.2|retired'],
+    'deepseek/pro': ['4|V4 Pro'],
+    'glm/glm': ['5.4|5.4', '5.3|5.3|superseded', '5.2|5.2|superseded'],
     'glm/flash': ['5.3|5.3 Flash', '4.7|4.7 Flash|retired'],
     'kimi/k-pro': ['3.1|K3.1 Pro'],
     'kimi/k': ['3|K3'],
-    'minimax/m': ['3|M3'],
+    'minimax/m': ['4|M4', '3|M3|superseded'],
     'minimax/flash': ['3.1|M3.1 Flash'],
     'gemini/carbon': ['4|4 Carbon'],
     'gemini/neon': ['4|4 Neon'],
     'gemini/argon': ['4|4 Argon'],
     'gemini/pro': ['3.1|3.1 Pro'],
+    'gemini/helium': ['1|Helium'],
     'gemini/hydrogen': ['4|4 Hydrogen'],
     'gemini/flash': ['3.8|3.8 Flash', '3.7|3.7 Flash|retired|standard', '3.6|3.6 Flash|retired|standard'],
     'gemini/flash-lite': ['3.5|3.5 Flash-Lite'],
     'mistral/large': ['4|Large 4'],
     'mistral/medium': ['3.5|Medium 3.5'],
-    'mistral/small': ['4|Small 4']
+    'mistral/small': ['4|Small 4'],
+    'mistral/flash': ['5|Mistral 5 Flash'],
+    'mistral/nano': ['5|Mistral 5 Nano'],
+    'mistral/devstral-small': ['2|Devstral Small 2'],
+    'meta/muse-wonder': ['1.0|Muse Wonder 1.0'],
+    'meta/muse-spark': ['1.3|Muse Spark 1.3'],
+    'meta/muse-ember': ['1.1|Muse Ember 1.1'],
+    'meta/muse-glimmer': ['1.5|Muse Glimmer 1.5']
 }
 const actualVersions = Object.fromEntries(
     registry.families.flatMap((entry) =>
@@ -115,7 +137,7 @@ const actualVersions = Object.fromEntries(
                 [
                     version.slug,
                     version.display_name,
-                    ...(version.retired ? ['retired'] : []),
+                    ...(version.status !== 'current' ? [version.status] : []),
                     ...(version.tier ? [version.tier] : [])
                 ].join('|')
             )
@@ -153,16 +175,33 @@ deepStrictEqual(
 )
 
 const expectedCliIds = {
-    'gpt/astra': { 'codex-cli': 'gpt-6-astra' },
-    'gpt/sol': { 'codex-cli': 'gpt-6.1-sol' },
-    'gpt/terra': { 'codex-cli': 'gpt-5.6-terra' },
+    'claude/fable': { 'claude-code': 'claude-fable-5-2' },
+    'claude/opus': { 'claude-code': 'claude-opus-5-6' },
+    'claude/sonnet': { 'claude-code': 'claude-sonnet-5-6' },
+    'claude/haiku': { 'claude-code': 'claude-haiku-5-5' },
+    'gpt/astra': { 'codex-cli': 'gpt-6.3-astra' },
+    'gpt/sol': { 'codex-cli': 'gpt-6.2-sol' },
+    'gpt/terra': { 'codex-cli': 'gpt-6.1-terra' },
     'gpt/luna': { 'codex-cli': 'gpt-6-luna' },
-    'qwen/max': { 'claude-code-qwen': 'qwen3.8-max' },
+    'qwen/max': { 'claude-code-qwen': 'qwen4-max', 'qwen-code': 'qwen4-max' },
+    'qwen/plus': { 'claude-code-qwen': 'qwen3.7-plus', 'qwen-code': 'qwen3.7-plus' },
     'qwen/coder-plus': { 'claude-code-qwen': 'qwen3-coder-plus' },
     'qwen/flash': { 'claude-code-qwen': 'qwen3.8-flash' },
     'deepseek/flash': { 'claude-code-deepseek': 'deepseek-flash' },
-    'glm/glm': { 'claude-code-glm': 'glm-5.3' },
-    'glm/flash': { 'claude-code-glm': 'glm-5.3-flash' }
+    'deepseek/pro': { 'claude-code-deepseek': 'deepseek-v4-pro' },
+    'glm/glm': { 'claude-code-glm': 'glm-5.4' },
+    'glm/flash': { 'claude-code-glm': 'glm-5.3-flash' },
+    'kimi/k-pro': { 'claude-code-kimi': 'kimi-k3.1-pro' },
+    'kimi/k': { 'claude-code-kimi': 'kimi-k3' },
+    'minimax/m': { 'claude-code-minimax': 'MiniMax-M4' },
+    'minimax/flash': { 'claude-code-minimax': 'MiniMax-M3.1-Flash' },
+    'gemini/carbon': { antigravity: 'gemini-4-carbon' },
+    'gemini/neon': { antigravity: 'gemini-4-neon' },
+    'gemini/pro': { antigravity: 'gemini-3.1-pro-preview' },
+    'gemini/helium': { antigravity: 'gemini-helium' },
+    'gemini/hydrogen': { antigravity: 'gemini-4-hydrogen' },
+    'gemini/flash': { antigravity: 'gemini-3.8-flash' },
+    'meta/muse-spark': { goose: 'muse-spark-1.3' }
 }
 const actualCliIds = Object.fromEntries(
     registry.families.flatMap((entry) =>
@@ -171,7 +210,7 @@ const actualCliIds = Object.fromEntries(
             .map(({ slug, cli_ids: cliIds }) => [`${entry.slug}/${slug}`, cliIds])
     )
 )
-deepStrictEqual(actualCliIds, expectedCliIds, 'harness-facing model IDs must match the 2026-09 refresh')
+deepStrictEqual(actualCliIds, expectedCliIds, 'harness-facing model IDs must match the 2026-12 refresh')
 
 const codexCli = registry.harnesses.find((entry) => entry.slug === 'codex-cli')
 deepStrictEqual(
@@ -185,20 +224,19 @@ deepStrictEqual(
     'codex-cli must retain can_restrict_writes: true'
 )
 
-console.log('PASS: shipped model inventory includes the 2026-09 refresh')
+console.log('PASS: shipped model inventory includes the 2026-12 refresh')
 NODE
 
 # Registry shape parity with harmon-init (#1268). harmon-devkit keeps its own
-# registry and schema: harmon-init lists model lines devkit does not (deepseek
-# pro, for one), and devkit's schema has fields harmon-init's lacks (cli_ids,
-# the suggest namespace, finder collection profiles). So the two files are not
+# registry and schema: devkit's schema has fields harmon-init's lacks (the
+# suggest namespace, finder collection profiles). So the two files are not
 # compared byte for byte. What must match is the model-line, versions, and
 # per-harness efforts shape. Below is that shape, with descriptions stripped,
 # exactly as harmon-init's agent-registry.schema.json declares it at
 # REGISTRY_PARITY_REV. The test runs offline: when harmon-init changes this
 # shape, refresh the literal from that revision (the same projection run over
 # its schema) and move the pin, never edit one side to suit the other.
-REGISTRY_PARITY_REV="8e0616af17cd18a61edd944b6f7b68c47183781f"
+REGISTRY_PARITY_REV="3fab446ebc3139d7a2ec692020ec44d5a6477c66"
 check_shape_parity() {
     node --input-type=module - "$1" "$REGISTRY_PARITY_REV" <<'NODE'
 import { readFile } from 'node:fs/promises'
@@ -272,11 +310,12 @@ const expectedShape = {
             },
             "tier": {
                 "enum": [
-                    "local",
+                    "micro",
                     "economy",
                     "standard",
                     "frontier",
-                    "apex"
+                    "apex",
+                    "local"
                 ]
             },
             "default": {
@@ -297,7 +336,7 @@ const expectedShape = {
         "required": [
             "slug",
             "display_name",
-            "retired"
+            "status"
         ],
         "properties": {
             "slug": {
@@ -309,16 +348,34 @@ const expectedShape = {
                 "type": "string",
                 "minLength": 1
             },
+            "status": {
+                "enum": [
+                    "current",
+                    "superseded",
+                    "retired"
+                ]
+            },
             "retired": {
                 "type": "boolean"
             },
+            "efforts": {
+                "type": "array",
+                "uniqueItems": true,
+                "items": {
+                    "$ref": "#/$defs/effort"
+                }
+            },
+            "default_effort": {
+                "$ref": "#/$defs/effort"
+            },
             "tier": {
                 "enum": [
-                    "local",
+                    "micro",
                     "economy",
                     "standard",
                     "frontier",
-                    "apex"
+                    "apex",
+                    "local"
                 ]
             }
         }
@@ -412,7 +469,7 @@ schema_version = 2
 default_rigor = "standard"
 default_strategy = "plan"
 rigor_order = ["cursory", "light", "standard", "thorough", "deep", "forensic"]
-tier_order = ["local", "economy", "standard", "frontier", "apex"]
+tier_order = ["micro", "economy", "standard", "frontier", "apex"]
 [rigor.standard]
 rounds = "standard"
 breadth = "standard"
@@ -507,6 +564,368 @@ NODE
     echo "PASS: finder entry resolves and rejects a null actor"
 else
     echo "SKIP: integrate gate or policy reader is not vendored"
+fi
+
+# Exercise the pinned breakdown module itself, with transport responses supplied
+# from this checkout. Consumers without synced breakdown assets skip at runtime.
+breakdown_asset=".agents/skills/breakdown/assets/discover-label-vocabulary.mjs"
+if [ ! -f "$breakdown_asset" ]; then
+    breakdown_asset=".claude/skills/breakdown/assets/discover-label-vocabulary.mjs"
+fi
+if [ -f "$breakdown_asset" ]; then
+    node --input-type=module - "$breakdown_asset" "$registry" "$schema" \
+        >"${test_tmp}/breakdown.json" <<'NODE' || fail "pinned breakdown rejected this checkout's registries"
+import assert from 'node:assert/strict'
+import childProcess from 'node:child_process'
+import { readFileSync } from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
+import { resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
+
+const [asset, registry, schema] = process.argv.slice(2)
+const files = new Map([
+  ['agent-registry.json', registry],
+  ['agent-registry.schema.json', schema],
+  ['label-registry.json', 'label-registry.json'],
+  ['label-registry.schema.json', 'label-registry.schema.json']
+])
+const fetched = new Set()
+const commit = '1'.repeat(40)
+const api = 'repos/fixture/registry'
+const originalExecFileSync = childProcess.execFileSync
+childProcess.execFileSync = (command, args) => {
+  if (command.endsWith('/triage-apply.sh')) {
+    assert.deepEqual(args, ['classification-axes', '--repo', 'fixture/registry'])
+    return JSON.stringify({
+      owner_type: 'User', storage: 'label', required: [],
+      axes: Object.fromEntries(['impact', 'risk', 'complexity'].map(
+        (axis) => [axis, { provisioned: false, values: [] }]
+      ))
+    })
+  }
+  assert.equal(command, 'gh', 'unexpected subprocess in pinned discovery')
+  assert.equal(args[0], 'api')
+  const endpoint = args.find((argument) => argument.startsWith(`${api}/`) || argument === api)
+  if (endpoint === api) return JSON.stringify({ default_branch: 'main', owner: { type: 'User' } })
+  if (endpoint === `${api}/branches/main`) return JSON.stringify({ commit: { sha: commit } })
+  if (endpoint === `${api}/git/trees/${commit}`) {
+    return JSON.stringify({ truncated: false, tree: [...files.keys()].map((path) => ({ path })) })
+  }
+  if (endpoint === `${api}/labels`) return '[[]]'
+  const file = endpoint?.slice(`${api}/contents/`.length)
+  assert.equal(endpoint, `${api}/contents/${file}`)
+  assert.ok(files.has(file), `unexpected file fetch: ${file}`)
+  assert.ok(args.includes(`ref=${commit}`), 'registry fetch must use the captured commit')
+  fetched.add(file)
+  return JSON.stringify({ type: 'file', encoding: 'base64',
+    content: readFileSync(files.get(file)).toString('base64') })
+}
+syncBuiltinESMExports()
+process.argv = [process.execPath, resolve(asset), '--repo', 'fixture/registry']
+try {
+  await import(pathToFileURL(resolve(asset)).href)
+  assert.deepEqual(fetched, new Set(files.keys()), 'discovery must validate both local registries')
+} finally {
+  childProcess.execFileSync = originalExecFileSync
+  syncBuiltinESMExports()
+}
+NODE
+    echo "PASS: pinned breakdown accepts this checkout's registries without labels.suggest"
+else
+    echo "SKIP: pinned breakdown asset is not vendored"
+fi
+
+# Flat finder schema and cross-record model constraints. Exercise the actual
+# validator for each mutation, with a valid control for optional fields.
+node --input-type=module - "$registry" "$mutated" "$validator" "$schema" <<'NODE'
+import assert from 'node:assert/strict'
+import { execFileSync, spawnSync } from 'node:child_process'
+import { readFileSync, writeFileSync } from 'node:fs'
+
+const [source, file, validator, schema] = process.argv.slice(2)
+const base = JSON.parse(readFileSync(source, 'utf8'))
+const cli = base.finders.find((finder) => finder.kind === 'cli')
+const pr = base.finders.find((finder) => finder.kind === 'pr')
+const agent = {
+  kind: 'agent', slug: 'agent-check', display_name: 'Agent check',
+  role: cli.role, stages: cli.stages, result_schema: cli.result_schema,
+  harness: 'codex-cli', family: 'gpt', prompt_file: 'docs/review-guidelines.md',
+  trusted_actor_id: null, trusted_actor_login: null
+}
+function check(change, expected) {
+  const registry = structuredClone(base)
+  const line = registry.families.find((f) => f.slug === 'gpt').models[0]
+  // Keep optional-field tests independent of future inventory additions.
+  line.versions = [{ slug: '1', display_name: 'Fixture 1', status: 'current' }]
+  // The agent fixture's harness runs its role, whatever roles this project set.
+  const harness = registry.harnesses.find((entry) => entry.slug === agent.harness)
+  harness.can_restrict_writes = true
+  harness.roles = [...new Set([...harness.roles, agent.role])]
+  change(registry, line, line.versions[0])
+  writeFileSync(file, JSON.stringify(registry))
+  const result = spawnSync(process.execPath, [validator, file, schema], { encoding: 'utf8' })
+  assert.equal(result.status, expected ? 1 : 0, expected || result.stderr)
+  if (expected) assert.ok(result.stderr.includes(expected), `expected ${expected}: ${result.stderr}`)
+}
+function withFinder(finder, expected) {
+  check((registry) => {
+    registry.finders = registry.finders.filter((entry) => entry.slug !== finder.slug)
+    registry.finders.push(finder)
+  }, expected)
+}
+for (const [finder, required] of [
+  [cli, ['normalizer', 'invocation', 'raw_shape', 'severity_map']],
+  [pr, ['collection', 'raw_shape', 'severity_map']],
+  [agent, ['harness', 'family', 'prompt_file']]
+]) {
+  withFinder(finder)
+  for (const key of ['kind', 'trusted_actor_id', 'trusted_actor_login', 'role', ...required]) {
+    const copy = { ...finder }
+    delete copy[key]
+    withFinder(copy, required.includes(key) ? `missing ${key}` : `missing required property ${key}`)
+  }
+  if (finder.kind !== 'pr') {
+    withFinder({ ...finder, role: null }, 'missing role')
+    withFinder({ ...finder, role: 'integrator' }, 'role must be challenger or reviewer')
+    withFinder(
+      { ...finder, trusted_actor_id: '123', trusted_actor_login: 'remote-bot' },
+      'trusted_actor_id and trusted_actor_login must both be null'
+    )
+  }
+}
+withFinder({ ...agent, harness: 'unknown-cli' }, 'references unknown harness unknown-cli')
+withFinder({ ...agent, family: 'claude' }, 'harness codex-cli, which is fixed to family gpt')
+withFinder({ ...agent, family: 'unknown-family' }, 'references unknown family unknown-family')
+withFinder({ ...agent, harness: 'opencode', family: 'unknown-family' }, 'references unknown family unknown-family')
+// A broker harness accepts any registered family, but only the roles it
+// supports. The copy sets those roles, so a project may give opencode others.
+for (const supported of [true, false]) {
+  check((registry) => {
+    const broker = registry.harnesses.find((harness) => harness.slug === 'opencode')
+    broker.can_restrict_writes = true
+    broker.roles = supported ? ['implementer', agent.role] : ['implementer']
+    registry.finders = [{ ...agent, harness: 'opencode', family: 'claude' }]
+  }, supported ? undefined : `does not support role ${agent.role}`)
+}
+const rule = (match, priority, anchor = 'anywhere') => ({ match, priority, anchor })
+for (const [rules, expected] of [
+  [[rule('P1', 'P1'), rule('P1', 'P2')], 'severity_map repeats match "p1" at anchor anywhere'],
+  [[rule('P1', 'P1'), rule('p1', 'P1')], 'severity_map repeats match "p1" at anchor anywhere'],
+  // Padding is not a repeat: the reader keeps both apart.
+  [[rule('P1', 'P1'), rule(' P1 ', 'P3')]],
+  // Another anchor is not one either, but here the normalizer reaches the
+  // anywhere rule first at every place the leading-token rule could match (#893).
+  [[rule('P1', 'P1'), rule('P1', 'P2', 'leading-token')], 'shadows later rule "P1" (P2) at anchor leading-token'],
+  // A later match that starts with an earlier one as a whole word is hidden.
+  [[rule('issue', 'P1'), rule('Issue found', 'P2')], 'hides later rule "Issue found" (P2)'],
+  [[rule('issue', 'P1'), rule('issues found', 'P2')]],
+  // A leading-token rule hides nothing: the later match may stand elsewhere.
+  [[rule('issue', 'P1', 'leading-token'), rule('issue found', 'P2')]],
+  // So is one that does after leading markup: the Claude rules, last two swapped.
+  [
+    [rule('P0', 'P0'), rule('P1', 'P1'), rule('P2', 'P2'), rule('P3', 'P2'), rule('**P3', 'P3')],
+    'rule "P3" (P2) hides later rule "**P3" (P3)'
+  ]
+]) {
+  withFinder({ ...pr, severity_map: { default: 'P2', rules } }, expected)
+}
+withFinder({ ...cli, kind: 'script' }, 'must be one of')
+withFinder({ ...cli, surface: 'pr-cloud' }, 'surface must be local-cli')
+withFinder({ ...pr, surface: 'local-cli' }, 'surface must be pr-cloud')
+withFinder({ ...cli, raw_shape: pr.raw_shape }, 'requires raw_shape labelled-text')
+withFinder({ ...pr, raw_shape: cli.raw_shape }, 'requires raw_shape github-review-json')
+withFinder({ ...pr, trusted_actor_id: null, trusted_actor_login: null }, 'missing trusted_actor_id')
+withFinder({ ...cli, invocation: null }, 'missing invocation')
+withFinder({ ...pr, collection: null }, 'missing collection')
+for (const [key, value, reason] of [
+  ['unknown-cli', 'id', 'unknown harness'],
+  ['claude-code', 'id', 'fixed to family claude'],
+  ...['', '  ', ' id ', 1].map((value) => ['codex-cli', value, 'must be a non-empty string'])
+]) {
+  check((registry, line) => { line.cli_ids = { [key]: value } }, reason)
+}
+for (const harness of ['opencode', 'pi']) {
+  check((registry, line) => {
+    line.cli_ids = { opencode: 'shared-id' }
+    registry.families.find((f) => f.slug === 'claude').models[0].cli_ids = { [harness]: 'shared-id' }
+  }, 'CLI id shared-id is shared by')
+}
+check((registry, line) => { line.cli_ids = { opencode: 'one-line', pi: 'one-line' } })
+const mirrorError = 'requires "retired": true exactly when status is retired'
+for (const [fields, reason] of [
+  [{ retired: false }],
+  [{ retired: true }, mirrorError],
+  [{ retired: 'false' }, 'expected boolean'],
+  [{ status: 'past' }, 'must be one of'],
+  [{ efforts: ['high', 'low'] }, 'out of ladder order'],
+  [{ efforts: ['high', 'high'] }, 'items must be unique'],
+  [{ efforts: ['turbo'] }, 'must be one of'],
+  [{ efforts: ['low'], default_effort: 'high' }, 'default_effort must be in efforts'],
+  [{ efforts: ['low', 'high'] }],
+  [{ default_effort: 'high' }],
+  [{ efforts: ['low', 'high'], default_effort: 'high' }]
+]) {
+  check((registry, line, version) => Object.assign(version, fields), reason)
+}
+check((registry, line) => {
+  line.versions = [
+    { slug: '2', display_name: 'Newer', status: 'superseded' },
+    { slug: '1', display_name: 'Older', status: 'current' }
+  ]
+}, 'a current one leads')
+check((registry, line, version) => { delete version.status }, 'missing required property status')
+for (const [retired, guidance] of [
+  [false, 'replace "retired": false with "status": "current"'],
+  [true, 'add "status": "retired" and keep "retired": true']
+]) {
+  check((registry, line, version) => {
+    delete version.status
+    version.retired = retired
+  }, guidance)
+}
+for (const [status, retired, reason] of [
+  ['retired', undefined, mirrorError],
+  ['retired', true],
+  ['retired', false, mirrorError],
+  ['superseded', undefined],
+  ['superseded', false],
+  ['superseded', true, mirrorError]
+]) {
+  check((registry, line) => {
+    line.versions.push({ slug: '0', display_name: 'Older', status, retired })
+  }, reason)
+}
+for (const [fields, detail] of [
+  [{ efforts: ['minimal'] }, 'declares effort(s) minimal that are not on effort_ladder'],
+  [{ default_effort: 'minimal' }, 'default_effort is not on effort_ladder']
+]) {
+  check((registry, line, version) => {
+    registry.effort_ladder = registry.effort_ladder.filter((e) => e !== 'minimal')
+    for (const harness of registry.harnesses) {
+      harness.efforts = harness.efforts.filter((e) => e !== 'minimal')
+    }
+    for (const family of registry.families) {
+      for (const model of family.models) {
+        for (const release of model.versions) {
+          if (release.efforts) {
+            release.efforts = release.efforts.filter((e) => e !== 'minimal')
+          }
+          if (release.default_effort === 'minimal') {
+            delete release.default_effort
+          }
+        }
+      }
+    }
+    Object.assign(version, fields)
+  }, `family gpt model line ${base.families.find((f) => f.slug === 'gpt').models[0].slug} version 1 ${detail}`)
+}
+// A slug may be current on one line and historical on another. Reversing
+// those lines must preserve one neutral label and both statuses in the docs.
+const registry = structuredClone(base)
+const family = registry.families.find((entry) => entry.slug === 'gpt')
+const lines = family.models
+const renderer = 'scripts/agent-registry-labels.mjs'
+const [first, second] = lines
+const version = (slug, status) => ({ slug, display_name: slug, status, retired: status === 'retired' })
+first.versions = [
+  version('99.4', 'current'), version('99.3', 'superseded'),
+  version('99.2', 'retired'), version('99.1', 'superseded')
+]
+second.versions = [version('99.3', 'current')]
+const render = (mode) => execFileSync(process.execPath, [renderer, mode, file], { encoding: 'utf8' })
+for (const order of [lines, [...lines].reverse()]) {
+  family.models = order
+  writeFileSync(file, JSON.stringify(registry))
+  const docs = render('docs-tables')
+  assert.ok(docs.includes(`\`${first.slug}\` 99.4 (current), 99.3 (superseded), 99.2 (retired), 99.1 (superseded)`))
+  assert.ok(docs.includes(`\`${second.slug}\` 99.3 (current)`))
+  const labels = render('model-version').trim().split('\n')
+  for (const { slug } of first.versions) {
+    const matches = labels.filter((line) => line.startsWith(`model-version:${slug}|`))
+    assert.equal(matches.length, 1, slug)
+    assert.doesNotMatch(matches[0], /current|superseded|retired/i)
+  }
+}
+console.log('PASS: finder kinds, CLI identifiers, version status and optional efforts')
+NODE
+
+# Decode PR review comments with the vendored normalizer, so the finder profiles
+# harmon-init ships are tested against their real reader. A generated repository
+# owns its profiles, so what they decode is not this test's to decide.
+if [ -f template/agent-registry.json.jinja ]; then
+    normalizer=".claude/skills/review/assets/normalize-finder-findings.mjs"
+    node --input-type=module - "$registry" "$normalizer" <<'NODE' || fail "a PR finder profile does not decode its provider's comments"
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { readFileSync } from 'node:fs'
+
+const [registry, normalizer] = process.argv.slice(2)
+const { finders } = JSON.parse(readFileSync(registry, 'utf8'))
+const head = 'a'.repeat(40)
+
+// Returns the priorities of the decoded findings, or null when the normalizer
+// finds no evidence for this head.
+function decode(finder, lines, reviewed = head) {
+  const body = [...lines, `**Reviewed commit:** \`${reviewed}\``].join('\n\n')
+  const payload = {
+    top_level_comments: [{ id: 1, user: { id: Number(finder.trusted_actor_id) }, body }]
+  }
+  const result = spawnSync(
+    process.execPath,
+    [
+      normalizer, '--finder', finder.slug, '--stage', 'integration', '--round', '1',
+      '--reviewed-head', head, '--registry', registry
+    ],
+    { input: JSON.stringify(payload), encoding: 'utf8' }
+  )
+  if (result.status === 3) return null
+  assert.equal(result.status, 0, result.stderr)
+  return JSON.parse(result.stdout).severity_hypotheses.map(({ priority }) => priority)
+}
+
+const badges = {
+  'codex-cloud': (p) =>
+    `**<sub><sub>![${p} Badge](https://img.shields.io/badge/${p}-x?style=flat)</sub></sub>  Title**`,
+  claude: (p) => `**${p}: title** (\`a.sh:1\`)`
+}
+for (const [slug, badge] of Object.entries(badges)) {
+  const finder = finders.find((entry) => entry.slug === slug)
+  assert.ok(finder, `this registry has no ${slug} finder`)
+  for (const priority of ['P0', 'P1', 'P2', 'P3']) {
+    assert.deepEqual(decode(finder, [badge(priority)]), [priority], `${slug} badge ${priority}`)
+  }
+  // A plain mention of P3 keeps an unbadged finding at the P2 floor.
+  assert.deepEqual(decode(finder, ['This drops the P3 rows.']), ['P2'], `${slug}: P3 mention`)
+  assert.deepEqual(decode(finder, ['This skips the P0/P1 gate.']), ['P0'], `${slug}: P0/P1 mention`)
+  if (slug === 'codex-cloud') {
+    for (const priority of ['P1', 'P2']) {
+      const mention = [`This drops the ${priority} rows.`]
+      assert.deepEqual(decode(finder, mention), [priority], `${slug}: ${priority} mention`)
+    }
+    // One comment stays one finding, at the highest priority it is badged with.
+    for (const [lines, expected] of [
+      [[badge('P1'), badge('P0')], ['P0']],
+      [[badge('P2'), 'This skips the P0/P1 gate.'], ['P2']],
+      [[badge('P2'), `  ${badge('P1')}`], ['P1']],
+      [[badge('P2'), `- ${badge('P1')}`], ['P1']],
+      [[badge('P2'), 'P100 requests will be skipped.'], ['P2']],
+      [[badge('P1'), '`![P3 Badge]` is only quoted here.'], ['P1']]
+    ]) {
+      assert.deepEqual(decode(finder, lines), expected, `${slug}: ${lines[1]}`)
+    }
+  }
+  console.log(`PASS: ${slug} severity rules match the provider's badges`)
+}
+
+const claude = finders.find((entry) => entry.slug === 'claude')
+const clean = ["Claude Review: Didn't find any major issues.", 'Claude Review complete.']
+assert.deepEqual(decode(claude, clean), [], 'clean Claude review')
+assert.equal(decode(claude, clean, 'b'.repeat(40)), null, 'clean Claude review of another head')
+assert.equal(decode(claude, [...clean, 'Something else.']), null, 'unrecognized extra text')
+console.log('PASS: a clean current-head Claude review has no findings')
+NODE
+else
+    echo "SKIP: this generated repository owns its finder profiles; harmon-init tests the ones it ships"
 fi
 
 rejects() {
@@ -856,7 +1275,7 @@ switch (mutation) {
     break
   // ── model tier defaults (#635) ─────────────────────────────────────────
   case 'tier-rung-no-default':
-    delete modelOf('qwen', 'coder-plus').default
+    delete modelOf('qwen', 'plus').default
     break
   case 'tier-rung-multi-default':
     modelOf('qwen', 'coder-next').default = true
@@ -877,11 +1296,8 @@ switch (mutation) {
   case 'duplicate-version-slug':
     modelOf('gemini', 'flash').versions[2].slug = '3.7'
     break
-  case 'two-current-versions':
-    modelOf('glm', 'glm').versions[1].retired = false
-    break
   case 'no-current-version':
-    modelOf('claude', 'opus').versions[0].retired = true
+    Object.assign(modelOf('claude', 'opus').versions[0], { status: 'retired', retired: true })
     break
   case 'current-version-not-first':
     modelOf('gemini', 'flash').versions.reverse()
@@ -971,8 +1387,22 @@ switch (mutation) {
       .find((entry) => entry.slug === 'claude')
       .models.find((entry) => entry.slug === 'opus')
     opus.versions = [
-      { slug: '3.10', display_name: 'Opus 3.10', retired: false },
-      { slug: '3.9', display_name: 'Opus 3.9', retired: true }
+      { slug: '3.10', display_name: 'Opus 3.10', status: 'current' },
+      { slug: '3.9', display_name: 'Opus 3.9', status: 'retired', retired: true }
+    ]
+    break
+  }
+  case 'two-current-versions': {
+    // A line may keep more than one version current (#2222): both stay
+    // recordable and usable. Stated explicitly so the case does not lean on
+    // the data.
+    const opus = registry.families
+      .find((entry) => entry.slug === 'claude')
+      .models.find((entry) => entry.slug === 'opus')
+    opus.versions = [
+      { slug: '5.6', display_name: 'Opus 5.6', status: 'current' },
+      { slug: '5.5', display_name: 'Opus 5.5', status: 'current' },
+      { slug: '5.4', display_name: 'Opus 5.4', status: 'retired', retired: true }
     ]
     break
   }
@@ -983,6 +1413,18 @@ switch (mutation) {
     registry.effort_ladder = registry.effort_ladder.filter((effort) => effort !== 'minimal')
     for (const entry of registry.harnesses) {
       entry.efforts = entry.efforts.filter((effort) => effort !== 'minimal')
+    }
+    for (const family of registry.families) {
+      for (const model of family.models) {
+        for (const version of model.versions) {
+          if (version.efforts) {
+            version.efforts = version.efforts.filter((effort) => effort !== 'minimal')
+          }
+          if (version.default_effort === 'minimal') {
+            delete version.default_effort
+          }
+        }
+      }
     }
     break
   case 'review-role-without-write-restriction':
@@ -1048,6 +1490,13 @@ const instanceObject = { alpha: 1, beta: 2 }
 const reorderedObject = { beta: 2, alpha: 1 }
 
 switch (mutation) {
+  case 'legacy-finder-kind': {
+    const finder = registry.finders.find((entry) => entry.kind === 'cli')
+    finder.slug = 'legacy-check'
+    delete finder.kind
+    schema.$defs.finder.required = schema.$defs.finder.required.filter((key) => key !== 'kind')
+    break
+  }
   case 'reordered-const':
     registry.schema_version = instanceObject
     schema.properties.schema_version = { const: reorderedObject }
@@ -1229,7 +1678,7 @@ rejects "a local-cli finder declaring a collection protocol" \
     'local-cli finders are invoked, never collected'
 rejects "a local-cli finder declaring a trusted_actor_id" \
     'local-cli-finder-with-trusted-actor' \
-    'not a scraped remote identity'
+    'trusted_actor_id and trusted_actor_login must both be null'
 rejects "a finder with trusted_actor_id/login split (one null, one not)" \
     'finder-mismatched-trusted-actor-pair' \
     'must set trusted_actor_id and trusted_actor_login together'
@@ -1244,16 +1693,16 @@ rejects "a finder configured outside its declared role's stage affinity" \
     "outside that role's own affinity"
 rejects "a pr-cloud finder claiming the local-cli raw output shape" \
     'finder-pr-cloud-wrong-raw-shape' \
-    'can only produce github-review-json'
+    'requires raw_shape github-review-json'
 rejects "a local-cli finder claiming the pr-cloud raw output shape" \
     'finder-local-cli-wrong-raw-shape' \
-    'can only produce labelled-text'
+    'requires raw_shape labelled-text'
 rejects "two finders sharing one trusted_actor_id" \
     'finder-duplicate-trusted-actor-id' \
     "two finders' evidence would be indistinguishable"
 rejects "a severity_map repeating a match in its first-match-wins list" \
     'finder-severity-map-duplicate-match' \
-    'the later rule can never apply'
+    'so the later one can never apply'
 rejects "a severity_map defaulting an unlabelled finding below P2" \
     'finder-severity-map-p3-default' \
     'must be one of'
@@ -1326,15 +1775,12 @@ rejects "a version slug outside the dotted-segment shape" \
 rejects "duplicate version slugs within one line" \
     'duplicate-version-slug' \
     'has duplicate version slug: 3.7'
-rejects "two current versions on one line" \
-    'two-current-versions' \
-    'has 2 current (non-retired) versions'
 rejects "a line with no current version" \
     'no-current-version' \
-    'has 0 current (non-retired) versions'
+    'has 0 current versions'
 rejects "a current version listed after a retired one" \
     'current-version-not-first' \
-    'the current one leads'
+    'a current one leads'
 rejects "versions that are not newest first (3.8, 3.6, 3.7)" \
     'versions-not-newest-first' \
     'lists version 3.7 after 3.6 — versions must be newest first'
@@ -1374,10 +1820,10 @@ accepts "a review role on a harness without write restriction" \
 # ── severity_map prefix shadowing (#832) ───────────────────────────────────
 rejects "a severity_map where an earlier anywhere rule shadows a later one by prefix" \
     'finder-severity-map-prefix-shadow' \
-    'shadows later rule'
+    'hides later rule'
 rejects "a severity_map where an earlier anywhere rule shadows a later one by short prefix" \
     'finder-severity-map-prefix-shadow-short' \
-    'shadows later rule'
+    'hides later rule'
 accepts "a leading-token rule that is a prefix of another leading-token rule (exact matching, not substring)" \
     'severity-map-no-shadow-leading-token'
 accepts "an anywhere rule that is NOT a word-bounded substring of another (word boundary fails)" \
@@ -1430,6 +1876,8 @@ accepts "versions listed newest first (3.8, 3.7, 3.6)" \
     'versions-newest-first'
 accepts "numeric version components compared as numbers (3.10 before 3.9)" \
     'versions-numeric-order'
+accepts "two current versions on one line, newest first" \
+    'two-current-versions'
 accepts "codex-cli declaring minimal when it is on the ladder" \
     'codex-minimal-on-ladder'
 accepts "an effort_ladder that omits a level but keeps canonical order" \
@@ -1580,6 +2028,10 @@ if ! output="$(node "$validator" "$registry" "$mutated_schema" 2>&1)"; then
 fi
 echo "PASS: accepts integer instances under number schemas"
 
+rejects_schema_case \
+    "a finder without kind even when the supplied schema allows it" \
+    'legacy-finder-kind' \
+    'finder legacy-check: set kind to cli for local-cli'
 accepts_schema_case \
     "structurally equal const objects with reordered properties" \
     'reordered-const'
@@ -1621,6 +2073,41 @@ case "$output" in
 *) fail "boolean items schema failed for the wrong reason: $output" ;;
 esac
 echo "PASS: rejects boolean items schemas"
+
+# ── Astra 6.3 is a recordable implementer version (#2222) ────────────────────
+# Check membership directly. Newer skills can record unlisted versions and
+# older skills lack --require-registered. Keep the runtime smoke test below
+# for consumers that vendor the skill.
+record_implementer=""
+for candidate in .agents/skills/implement/assets/record-implementer.sh \
+    .claude/skills/implement/assets/record-implementer.sh \
+    ai/skills/universal/implement/assets/record-implementer.sh; do
+    if [ -x "$candidate" ]; then
+        record_implementer="$candidate"
+        break
+    fi
+done
+has_astra="$(node -e '
+const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))
+const gpt = (r.families || []).find((f) => f.slug === "gpt")
+const astra = gpt && (gpt.models || []).find((m) => m.slug === "astra")
+const codex = (r.harnesses || []).find((h) => h.slug === "codex-cli")
+if (astra && codex && !astra.versions.some((version) => version.slug === "6.3")) {
+  console.error("TEST FAIL: gpt/astra 6.3 must be registered in " + process.argv[1])
+  process.exit(1)
+}
+process.stdout.write(astra && codex ? "yes" : "no")
+' "$registry")"
+if [ -n "$record_implementer" ] && [ "$has_astra" = "yes" ]; then
+    astra_out="$("$record_implementer" validate --registry "$registry" \
+        --harness codex-cli --family gpt --model astra --version 6.3 --effort high)" ||
+        fail "record-implementer refuses gpt/astra 6.3 against $registry"
+    grep -Fqx 'model-version:6.3' <<<"$astra_out" ||
+        fail "record-implementer did not emit model-version:6.3 for gpt/astra"
+    echo "PASS: gpt/astra 6.3 is a recordable implementer version"
+else
+    echo "SKIP: implement skill is not vendored or the registry has no gpt/astra line"
+fi
 
 # --- Label provenance: tier:<role>:<tier> resolution (#635) ----------------
 # specs/dev-flow-v2.md 'Labels resolve role names through the registry':
@@ -1666,6 +2153,28 @@ expect(
   'TIER_ORDER excludes adaptive (a config resolution input, never a concrete tier)',
   !TIER_ORDER.includes('adaptive')
 )
+
+// The bottom-rung rename (ADR 2026-12-20): `local` is the deprecated alias of
+// `micro`; a tier:<role>:local label resolves as the declared bottom rung,
+// with a warning, and is never unknown.
+expect('TIER_ORDER is the micro ladder', TIER_ORDER.join(',') === 'micro,economy,standard,frontier,apex')
+const micro = resolveRoleTierLabel('tier:implementer:micro', registry)
+expect('resolves tier:<role>:micro with no warning', micro.ok === true && micro.tier === 'micro' && micro.warning === undefined)
+const alias = resolveRoleTierLabel('tier:implementer:local', registry)
+expect(
+  'resolves tier:<role>:local as micro with a warning naming the rename',
+  alias.ok === true && alias.tier === 'micro' && /renamed from "local" to "micro"/.test(alias.warning ?? '')
+)
+const legacyLadder = ['local', 'economy', 'standard', 'frontier', 'apex']
+const legacyMicro = resolveRoleTierLabel('tier:implementer:micro', registry, legacyLadder)
+expect(
+  'under a policy declaring local, tier:<role>:micro resolves as local with a warning',
+  legacyMicro.ok === true && legacyMicro.tier === 'local' && typeof legacyMicro.warning === 'string'
+)
+const legacyLocal = resolveRoleTierLabel('tier:implementer:local', registry, legacyLadder)
+expect('under a policy declaring local, tier:<role>:local resolves with no warning', legacyLocal.ok === true && legacyLocal.tier === 'local' && legacyLocal.warning === undefined)
+const mixed = resolveRoleTierLabel('tier:implementer:micro', registry, ['micro', 'local', 'economy', 'standard', 'frontier', 'apex'])
+expect('refuses a ladder naming both bottom spellings', mixed.ok === false && /not an accepted tier_order/.test(mixed.error))
 
 for (const requiredRole of ['orchestrator', 'implementer', 'challenger', 'reviewer', 'integrator']) {
   const resolved = resolveRoleTierLabel(`tier:${requiredRole}:standard`, registry)

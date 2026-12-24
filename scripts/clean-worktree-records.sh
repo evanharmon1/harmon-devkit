@@ -379,8 +379,8 @@ remove_one_record() (
         *) head_commit="$(git rev-parse --quiet --verify "$record_head^{commit}" || true)" ;;
         esac
         if [ -z "$head_commit" ] ||
-            ! GIT_INDEX_FILE="$admin_dir/index" git diff-index --cached --quiet "$head_commit" 2>/dev/null; then
-            echo "SKIP  record '$record' — its index diverges from the recorded HEAD (staged-only changes, or unverifiable); recover them first (GIT_INDEX_FILE=$(shell_quote "$admin_dir/index") git checkout-index ...), then remove the index file"
+            ! GIT_INDEX_FILE="$admin_dir/index" git diff-index --cached --ignore-submodules=none --quiet "$head_commit" 2>/dev/null; then
+            echo "SKIP  record '$record' — its index diverges from the recorded HEAD (staged-only changes, or unverifiable); index preserved; recover the staged content and inspect any conflict/gitlink state before explicitly discarding the index file"
             exit 3
         fi
         # A stage-0-clean index can still carry resolve-undo entries whose

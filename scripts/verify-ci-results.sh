@@ -30,6 +30,15 @@ if [ "${DOCS_ONLY:-}" = true ] && [ "${CHANGES_RESULT:-}" = success ] &&
     docs_skip=true
 fi
 
+# A batch run (a pull request into batch/**, or a push to one) skips the browser
+# jobs the workflow names in BATCH_SKIP_JOBS. Only the event's own ref fields
+# prove one; every other event, a manual run on a batch branch included, does not.
+batch_skip=false
+case "${CI_EVENT_NAME:-}:${CI_BASE_REF:-}:${CI_REF:-}" in
+pull_request:batch/?*:*) batch_skip=true ;;
+push::refs/heads/batch/?*) batch_skip=true ;;
+esac
+
 failed=0
 for pair in "$@"; do
     case "$pair" in
@@ -49,6 +58,9 @@ for pair in "$@"; do
     elif [ "$expected" = success ] && [ "$result" = skipped ] &&
         [ "$docs_skip" = true ] && [[ " ${DOCS_ONLY_JOBS:-} " == *" $name "* ]]; then
         echo "Job ${name} deliberately skipped: docs-only"
+    elif [ "$expected" = success ] && [ "$result" = skipped ] &&
+        [ "$batch_skip" = true ] && [[ " ${BATCH_SKIP_JOBS:-} " == *" $name "* ]]; then
+        echo "Job ${name} deliberately skipped: batch branch"
     elif [ "$result" != "$expected" ]; then
         echo "Job ${name} result: ${result} (expected ${expected})" >&2
         failed=1
@@ -60,4 +72,4 @@ if [ "$failed" -ne 0 ]; then
     exit 1
 fi
 
-echo "All required jobs satisfied their expected result (${expected}); deliberate docs-only skips are listed above."
+echo "All required jobs satisfied their expected result (${expected}); deliberate skips are listed above."

@@ -434,32 +434,54 @@ if [ "$tree_exists" -eq 0 ]; then
     # radius without giving this path the guard the live one has.)
     if [ "$force" -eq 0 ] && [ "$stale_record" -eq 1 ]; then
         stale_admin="$(record_admin_dir "$tree" || true)"
-        # An interrupted `git merge --autostash` can leave the stashed work
-        # referenced by the record's MERGE_AUTOSTASH file and nothing else —
-        # the same marker the live-tree guard below refuses, reachable here
-        # with the directory already gone. Dropping the record drops the
-        # only reference.
-        if [ -n "$stale_admin" ] && [ -s "$stale_admin/MERGE_AUTOSTASH" ]; then
-            # printf %q escapes the WHOLE quoting class (whitespace, quotes,
-            # metacharacters) rather than one corner of it; the test suite
-            # executes this emitted command verbatim.
-            stale_marker_q="$(printf '%q' "$stale_admin/MERGE_AUTOSTASH")"
-            # Storing does not remove the marker, so a plain re-run refuses
-            # again — the completing sequence is store, THEN --force (safe:
-            # the work now lives in refs/stash).
-            die "$tree is gone but its record still holds a merge autostash ($stale_admin/MERGE_AUTOSTASH) — keep the work with: git stash store \"\$(cat $stale_marker_q)\" — then re-run with --force to clear the record (the stored work survives in refs/stash); --force without storing discards it"
+        [ -n "$stale_admin" ] || die "could not locate $tree's administrative record — refusing to discard unverifiable recovery state"
+        # Recovery structures are independent: an unmerged index must not
+        # hide an autostash or detached commit in the same record. Inspect all
+        # of them before explaining what an explicit discard would remove.
+        stale_blockers=()
+        if [ -e "$stale_admin/index" ] || [ -L "$stale_admin/index" ]; then
+            if [ ! -f "$stale_admin/index" ] || [ ! -r "$stale_admin/index" ]; then
+                stale_blockers+=("$tree is gone but its index cannot be inspected — recover its administrative state")
+            else
+                stale_record_head="$(cat "$stale_admin/HEAD" 2>/dev/null || true)"
+                case "$stale_record_head" in
+                ref:*) stale_index_ref="${stale_record_head#ref: }" ;;
+                *) stale_index_ref="$stale_record_head" ;;
+                esac
+                stale_index_head="$(git -C "$main_root" rev-parse --quiet --verify "$stale_index_ref^{commit}" 2>/dev/null || true)"
+                if [ -z "$stale_index_head" ] ||
+                    ! GIT_INDEX_FILE="$stale_admin/index" git -C "$main_root" diff-index --cached --ignore-submodules=none --quiet "$stale_index_head" 2>/dev/null; then
+                    stale_blockers+=("$tree is gone but its index holds staged changes or cannot be verified — index preserved; recover the staged content and inspect any conflict/gitlink state")
+                fi
+                if ! stale_resolve_undo="$(GIT_INDEX_FILE="$stale_admin/index" git -C "$main_root" ls-files --resolve-undo 2>/dev/null)" ||
+                    [ -n "$stale_resolve_undo" ]; then
+                    stale_blockers+=("$tree is gone but its index holds resolve-undo state or cannot be inspected — recover its conflict entries")
+                fi
+            fi
         fi
-        if [ -n "$stale_admin" ] && [ -f "$stale_admin/HEAD" ]; then
+        # MERGE_AUTOSTASH may be the only reference to unstaged work, even
+        # when the index separately holds staged changes or a merge conflict.
+        if [ -s "$stale_admin/MERGE_AUTOSTASH" ]; then
+            # The test executes this emitted command verbatim, including
+            # marker paths containing whitespace and shell metacharacters.
+            stale_marker_q="$(printf '%q' "$stale_admin/MERGE_AUTOSTASH")"
+            stale_blockers+=("$tree is gone but its record still holds a merge autostash ($stale_admin/MERGE_AUTOSTASH) — keep the work with: git stash store \"\$(cat $stale_marker_q)\" — this stores only the autostash, not the other recovery state")
+        fi
+        if [ -f "$stale_admin/HEAD" ]; then
             stale_head="$(cat "$stale_admin/HEAD" 2>/dev/null || true)"
             case "$stale_head" in
             ref:* | '') : ;; # attached to a branch: the branch keeps the commits
             *)
                 if git rev-parse --quiet --verify "$stale_head^{commit}" >/dev/null 2>&1 &&
                     [ -z "$(shared_refs_containing "$stale_head")" ]; then
-                    die "$tree is gone but its record still holds detached commit $stale_head, which no branch, tag or remote-tracking ref contains — branch or tag it ('git branch <name> $stale_head'), or re-run with --force to discard it"
+                    stale_blockers+=("$tree is gone but its record still holds detached commit $stale_head, which no branch, tag or remote-tracking ref contains — branch or tag it ('git branch <name> $stale_head')")
                 fi
                 ;;
             esac
+        fi
+        if [ "${#stale_blockers[@]}" -gt 0 ]; then
+            printf 'worktree:rm: %s\n' "${stale_blockers[@]}" >&2
+            die "record preserved — recover every listed item before removal; --force discards any recovery state still held only by this record"
         fi
     fi
     echo "==> $tree does not exist; clearing its registry record anyway"

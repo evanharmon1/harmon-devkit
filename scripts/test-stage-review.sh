@@ -97,19 +97,19 @@ dispatch "$work" challenge
 [ "$rc" -eq 0 ] || fail "default challenge exited $rc: $out"
 [ "$(wc -l <"$log")" -eq 1 ] && grep -q '^codex-review.sh \[challenge\] \[--policy\] ' "$log" ||
     fail "the configured codex-adversarial finder did not run with --policy: $(cat "$log")"
-[ "$(finder_model challenge codex-adversarial cli_model)" = gpt-6.1-sol ] &&
+[ "$(finder_model challenge codex-adversarial cli_model)" = gpt-6.2-sol ] &&
     [ "$(finder_model challenge codex-adversarial effort)" = high ] ||
     fail "standard rigor did not resolve sol/high: $(cat "$copy")"
 grep -Fq 'policy read at' <<<"$out" || fail "the dispatcher does not say where the policy was read: $out"
 dispatch "$work" review
 [ "$rc" -eq 0 ] && grep -q '^codex-review.sh \[review\] \[--policy\] ' "$log" || fail "review did not run its finder: $out"
-[ "$(finder_model review codex-verification cli_model)" = gpt-5.6-terra ] ||
+[ "$(finder_model review codex-verification cli_model)" = gpt-6.1-terra ] ||
     fail "standard rigor did not resolve the reviewer's standard-tier model: $(cat "$copy")"
 
 echo "==> --rigor selects the level the projection is resolved at"
 dispatch "$work" challenge --rigor deep
 [ "$rc" -eq 0 ] || fail "--rigor deep exited $rc: $out"
-[ "$(finder_model challenge codex-adversarial cli_model)" = gpt-6-astra ] &&
+[ "$(finder_model challenge codex-adversarial cli_model)" = gpt-6.3-astra ] &&
     [ "$(finder_model challenge codex-adversarial model_source)" = role-tier ] ||
     fail "deep rigor did not resolve the apex challenger: $(cat "$copy")"
 dispatch "$work" challenge --rigor forensic
@@ -130,17 +130,17 @@ git -C "$work" add -A
 git_t -C "$work" commit -qm 'test: lower my own challenger'
 dispatch "$work" challenge
 [ "$rc" -eq 0 ] || fail "self-tuning branch run exited $rc: $out"
-[ "$(finder_model challenge codex-adversarial cli_model)" = gpt-6.1-sol ] &&
+[ "$(finder_model challenge codex-adversarial cli_model)" = gpt-6.2-sol ] &&
     [ "$(finder_model challenge codex-adversarial effort)" = high ] ||
     fail "a branch-side [finder.*] override governed its own review: $(cat "$copy")"
 # Nor does --uncommitted let HEAD (which carries that override) govern, and an
 # uncommitted edit is no more trusted than a committed one.
 printf '\n[finder.codex-verification]\nmodel = "luna"\n' >>"$work/.devflow.toml"
 dispatch "$work" challenge --uncommitted
-[ "$(finder_model challenge codex-adversarial cli_model)" = gpt-6.1-sol ] ||
+[ "$(finder_model challenge codex-adversarial cli_model)" = gpt-6.2-sol ] ||
     fail "HEAD's override governed an --uncommitted review: $(cat "$copy")"
 dispatch "$work" review --uncommitted
-[ "$(finder_model review codex-verification cli_model)" = gpt-5.6-terra ] ||
+[ "$(finder_model review codex-verification cli_model)" = gpt-6.1-terra ] ||
     fail "a working-tree override governed an --uncommitted review: $(cat "$copy")"
 git -C "$work" checkout -q -- .devflow.toml
 # --commit of a LATER commit on that branch: its parent already carries the
@@ -152,7 +152,7 @@ git_t -C "$work" commit -qm 'test: a later commit on the self-tuning branch'
 later="$(git -C "$work" rev-parse HEAD)"
 dispatch "$work" challenge --commit "$later"
 [ "$rc" -eq 0 ] || fail "--commit run exited $rc: $out"
-[ "$(finder_model challenge codex-adversarial cli_model)" = gpt-6.1-sol ] &&
+[ "$(finder_model challenge codex-adversarial cli_model)" = gpt-6.2-sol ] &&
     [ "$(finder_model challenge codex-adversarial effort)" = high ] ||
     fail "the reviewed commit's parent governed its --commit review: $(cat "$copy")"
 grep -Fq "[--commit] [$later]" "$log" || fail "the single-commit scope did not reach the runner: $(cat "$log")"
@@ -171,7 +171,7 @@ git -C "$over" checkout -q feature
 git_t -C "$over" rebase -q main
 dispatch "$over" challenge
 [ "$rc" -eq 0 ] || fail "override run exited $rc: $out"
-[ "$(finder_model challenge codex-adversarial cli_model)" = gpt-5.6-terra ] &&
+[ "$(finder_model challenge codex-adversarial cli_model)" = gpt-6.1-terra ] &&
     [ "$(finder_model challenge codex-adversarial model_source)" = finder-override ] &&
     [ "$(finder_model challenge codex-adversarial effort_source)" = finder-override ] ||
     fail "the base override did not govern: $(cat "$copy")"
@@ -193,7 +193,7 @@ done
 echo "==> one-finder flags are refused when more than one finder runs"
 for flag in --model --envelope; do
     args=(--finder codex-adversarial --finder copilot-adversarial "$flag")
-    [ "$flag" = --envelope ] || args+=(gpt-6-astra)
+    [ "$flag" = --envelope ] || args+=(gpt-6.3-astra)
     dispatch "$work" challenge "${args[@]}"
     [ "$rc" -eq 2 ] && [ ! -s "$log" ] && grep -Fq 'finders run' <<<"$out" || fail "$flag with two finders was not refused (rc $rc): $out"
 done
@@ -353,7 +353,7 @@ git -C "$alias_repo" checkout -q -- agent-registry.json
 [ "$rc" -eq 0 ] || fail "the alias run exited $rc: $out"
 grep -Eq '^codex-review\.sh \[challenge\] \[--policy\] \[[^]]*\] \[--finder\] \[codex-deep\] \[--finder-registry\] \[[^]]*\]$' "$log" ||
     fail "the alias was not handed to the Codex runner as itself: $(cat "$log")"
-[ "$(finder_model challenge codex-deep cli_model)" = gpt-6.1-sol ] || fail "the alias has no policy entry of its own: $(cat "$copy")"
+[ "$(finder_model challenge codex-deep cli_model)" = gpt-6.2-sol ] || fail "the alias has no policy entry of its own: $(cat "$copy")"
 
 echo "==> no registry at the base: the built-in finder runs on defaults; registry-dependent selections are refused (#942 r1-6)"
 noreg="$tmp/noreg"
