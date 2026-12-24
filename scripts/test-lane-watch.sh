@@ -899,6 +899,17 @@ bash "$watcher" --iterations 1 --degrade-window-seconds 0 --state-file "$shared_
     cloud:claude/cloud-fixture:n4:evanharmon1/harmon-devkit:cloud >"$test_tmp/shared-rearm.out"
 assert_line "$test_tmp/shared-rearm.out" 'AGENT beta: init -> idle'
 assert_count "$shared_state" 0 '^DEGRADE[[:space:]]+run:HERDR-LIST[[:space:]]'
+# When the last spec gives up, the watcher exits 1 and its state no longer says that it runs (#2526).
+touch "$fixture_dir/fail-list"
+given_up=0
+bash "$watcher" --iterations 2 --degrade-window-seconds 0 --state-file "$shared_state" \
+    --registry "$registry" --workspace-root "$workspace_root" --interval-seconds 0 \
+    2099-01-01T00:00:00Z beta:branch-beta:n2:evanharmon1/harmon-devkit \
+    >"$test_tmp/shared-given-up.out" 2>"$test_tmp/shared-given-up.err" || given_up=$?
+rm "$fixture_dir/fail-list"
+[ "$given_up" -eq 1 ] || fail "a watcher without a spec left exited $given_up"
+assert_count "$shared_state" 1 '^DEGRADE[[:space:]]+run:HERDR-LIST[[:space:]]'
+assert_count "$shared_state" 0 '^CADENCE'
 
 primary_out="$test_tmp/primary.out"
 bash "$watcher" --iterations 5 "${common_args[@]}" >"$primary_out"
@@ -2592,6 +2603,91 @@ assert_line "$events_out" 'STALL events: no pane change for 1m'
 assert_count "$test_tmp/stall-before-persist.err" 1 'could not persist state'
 assert_count "$events_state" 1 '^PROGRESS[[:space:]]+events:a2[[:space:]]+[^[:space:]]+[[:space:]]+2100003000[[:space:]]+0$'
 
+# The reader contract (#2526): which attempt a pane's rows belong to, the threshold
+# that raised its stall flag, and the heartbeat interval. The agent is `events`, its lane `L-1`.
+events_out="$test_tmp/attempt-rows.out"
+: >"$events_out"
+events_state="$test_tmp/attempt-rows.state"
+# The sleep between two polls keeps the file as it is while the watcher runs.
+running_state="$test_tmp/attempt-rows.running"
+attempt_bin="$test_tmp/attempt-bin"
+mkdir -p "$attempt_bin"
+printf '#!/bin/sh\ncp "%s" "%s"\nexec "%s" "${WATCH_SLEEP:-0}"\n' "$events_state" "$running_state" "$(command -v sleep)" >"$attempt_bin/sleep"
+chmod +x "$attempt_bin/sleep"
+attempt_watch() {
+    PATH="$attempt_bin:$clock_bin:$PATH" WATCH_CLOCK="$clock_file" WATCH_REAL_DATE="$real_date" \
+        exec bash "$watcher" --iterations 2 --state-file "$events_state" --registry "$registry" \
+        --workspace-root "$workspace_root" "${@:2}" 2099-01-01T00:00:00Z "$1" >>"$events_out"
+}
+# Whatever ends a watcher, only its interval row goes with it.
+assert_ended() {
+    assert_count "$events_state" 0 '^CADENCE'
+    grep -v '^CADENCE' "$running_state" | cmp -s - "$events_state" || fail "the end of the watcher changed another row"
+}
+attempt_poll() {
+    (attempt_watch "$@")
+    assert_ended
+}
+attempt_row() {
+    assert_count "$events_state" 1 '^ATTEMPT'
+    grep -Fxq "$(printf 'ATTEMPT\tevents\t%s' "$1")" "$events_state" || {
+        cat "$events_state" >&2
+        fail "no ATTEMPT row: $1"
+    }
+}
+first_run="events:b-one:a1:evanharmon1/harmon-devkit:$events_report:L-1"
+printf '%s\n' working >"$fixture_dir/events-status"
+printf '%s\n' 'unchanged work' >"$fixture_dir/events-pane"
+# A row of another shape is dropped, never carried on.
+printf 'ATTEMPT\tevents\ta1\tno-identity\t10\n' >"$events_state"
+printf '%s\n' 2100004000 >"$clock_file"
+attempt_poll "$first_run" --stall-minutes 5 --heartbeat-minutes 07
+attempt_row "$(printf 'a1\tevanharmon1/harmon-devkit:b-one:L-1\t')"
+assert_count "$running_state" 1 '^CADENCE[[:space:]]run[[:space:]]7[[:space:]]$'
+printf '%s\n' 2100004300 >"$clock_file"
+attempt_poll "$first_run" --stall-minutes 5
+attempt_row "$(printf 'a1\tevanharmon1/harmon-devkit:b-one:L-1\t5')"
+assert_line "$events_out" 'STALL events: no pane change for 5m'
+# Another threshold on the next arm did not raise this flag.
+printf '%s\n' 2100004330 >"$clock_file"
+attempt_poll "$first_run" --stall-minutes 60 --heartbeat-minutes 20
+attempt_row "$(printf 'a1\tevanharmon1/harmon-devkit:b-one:L-1\t5')"
+assert_count "$running_state" 1 '^CADENCE[[:space:]]run[[:space:]]20[[:space:]]$'
+# Ended by a signal between two polls, with the exit status of that signal.
+rm "$running_state"
+WATCH_SLEEP=20 attempt_watch "$first_run" --stall-minutes 60 &
+signalled=$!
+for _ in {1..100}; do
+    [ ! -s "$running_state" ] || break
+    sleep 0.2
+done
+kill -TERM "$signalled"
+signal_status=0
+wait "$signalled" || signal_status=$?
+[ "$signal_status" -eq 143 ] || fail "a terminated watcher exited $signal_status"
+assert_count "$running_state" 1 '^CADENCE'
+assert_ended
+# The next run has the same agent and nonce: the old flag stays raised over an unchanged pane, without a threshold.
+second_run="events:b-two:a1:evanharmon1/harmon-devkit:$events_report:L-1"
+attempt_poll "$second_run" --stall-minutes 60
+attempt_row "$(printf 'a1\tevanharmon1/harmon-devkit:b-two:L-1\t')"
+assert_count "$events_state" 1 '^PROGRESS[[:space:]]events:a1[[:space:]][0-9]+:[0-9]+[[:space:]]2100004000[[:space:]]1$'
+# It gets the limit of the arm that sees the pane exceed one, and no second event. So does a flag of an older version,
+# or one whose lane was watched without its pane for a while.
+stalls="$(grep -c '^STALL ' "$events_out")"
+attempt_poll "$second_run" --stall-minutes 4
+attempt_row "$(printf 'a1\tevanharmon1/harmon-devkit:b-two:L-1\t4')"
+assert_count "$events_out" "$stalls" '^STALL '
+# Work resumes, then terminal evidence: neither keeps a threshold.
+printf '%s\n' 'more work' >"$fixture_dir/events-pane"
+attempt_poll "$first_run" --stall-minutes 5
+attempt_row "$(printf 'a1\tevanharmon1/harmon-devkit:b-one:L-1\t')"
+# A lane that is no longer observed in a pane keeps no row, and nothing else is removed.
+attempt_poll 'L-1:b-one:a1:evanharmon1/harmon-devkit:cloud'
+assert_count "$events_state" 0 '^ATTEMPT'
+assert_count "$events_state" 1 '^PROGRESS[[:space:]]events:a1'
+echo 'PASS: attempt, threshold and heartbeat interval rows for state readers'
+
 # Integration 8: zero thresholds are polling controls, not disable switches.
 bash "$watcher" --help >"$test_tmp/usage.txt"
 assert_line "$test_tmp/usage.txt" '  A value of 0 for the three options above means "every poll", not "disabled".'
@@ -2709,6 +2805,9 @@ for status_state in working decision-request handoff blocked done; do
     status_out="$parity_dir/status-$status_state.out"
     bash "$watcher" "${status_args[@]}" >"$status_out"
     assert_line "$status_out" "LANE-STATUS alpha: seq=$status_seq state=$status_state head=${status_head:0:8} request=$status_request Structured signal"
+    # A question, a block and a handoff end the watcher, and its state says so.
+    assert_count "$parity_dir/status.state" 1 '^LANE-STATUS.*:L-d1220:'
+    assert_count "$parity_dir/status.state" 0 '^CADENCE'
     case "$status_state" in
     decision-request | handoff | blocked)
         [ "$(wc -l <"$status_out")" -eq 1 ] || fail 'structured wait did not return immediately'

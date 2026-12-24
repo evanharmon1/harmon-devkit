@@ -1,5 +1,5 @@
 ```text
-slate-reduced-demo ▰▰▱▱▱▱▱▱▱▱▱▱ 1/8 done · lanes 2/4 recorded · in-flight 5/4 recorded · 1h30m · Codex 3 (+1 exempt)
+slate-reduced-demo ▰▱▱▱▱▱▱▱▱▱▱▱ 1/9 done · lanes 3/4 recorded · in-flight 6/4 recorded · 1h30m · Codex 3 (+1 exempt) · watcher unknown
 ```
 
 | Lane | Model | Stage | Track | PR | CI | Review | Findings | Next |
@@ -7,10 +7,27 @@ slate-reduced-demo ▰▰▱▱▱▱▱▱▱▱▱▱ 1/8 done · lanes 2/4 re
 | #101 Add board follow-up to #42 | claude-opus-5-6 | ⚔️ challenge · 2/5 adjudicated | ●●◉○○○ | none | unknown | unknown | 🔴 1 P1 · 1 P2 | answer DR-101-push (live check) |
 | #102 Verify integration state | gpt-6.2-sol | 🧩 integration · 1/6 cycles | ●●●●●◉ | #302 | stale | stale | none | await lane (live check) |
 | #104 Capped challenge run | unknown | ⛔ ended (capped) | ●●◉○○○ | none | unknown | unknown | none | check ended run (capped) |
-| #103 Ship promoted PR | unknown | 🏁 promoted | ●●●●●● | #303 | ✅ pass | ✅ clean | none | live check promoted PR |
+| #108 Move the lock file next to the plan it belongs… | claude-opus-5-6 | unknown | unknown | none | unknown | unknown | 🔴 2 P1 | decide: more rounds, split, or stop |
+| #103 Ship promoted PR | unknown | 🏁 promoted | ●●●●●● | #303 | ✅ pass | ✅ clean | none | waits for the maintainer's merge (live check) |
 | #106 Parked behind the head | unknown | 📦 parked | ●●●●●◉ | #306 | ✅ pass | ✅ clean ♻️ | none | wait in the merge queue |
 | #105 Queued next task | - | ⏳ queued | ○○○○○○ | none | - | - | - | check the ready set |
 | #107 Delivery without a lane | unknown | no lane entry | unknown | #307 | unknown | unknown | unknown | check the delivery (live check) |
+
+```json
+"╭─ QUESTION · #101 Add board follow-up to #42 ──────── claude-opus-5-6 ─╮":
+"│ DR-101-push: fixture decision-request                                 │":
+"│ in challenge round 2, since 10:00 UTC                                 │":
+"│ next: answer DR-101-push (live check)                                 │":
+"╰───────────────────────────────────────────────────────────────────────╯":
+```
+
+```diff
+- ╭─ OPEN AT CAP · PAST DEADLINE · #108 Move the lock… ── claude-opus-5-6 ─╮
+- │ 2 P1 open in challenge, cap reached at 5 of 5 rounds                   │
+- │ deadline 10:00 UTC passed (limit 480m)                                 │
+- │ next: decide: more rounds, split, or stop                              │
+- ╰────────────────────────────────────────────────────────────────────────╯
+```
 
 Links:
 - Issue #42: https://github.com/acme/demo/issues/42
@@ -21,12 +38,15 @@ Links:
 - Issue #105: https://github.com/acme/demo/issues/105
 - Issue #106: https://github.com/acme/demo/issues/106
 - Issue #107: https://github.com/acme/demo/issues/107
+- Issue #108: https://github.com/acme/demo/issues/108
 - PR #302: https://github.com/acme/demo/pull/302
 - PR #303: https://github.com/acme/demo/pull/303
 - PR #306: https://github.com/acme/demo/pull/306
 - PR #307: https://github.com/acme/demo/pull/307
 
 Needs you:
-- question (#101): DR-101-push (stage challenge, round 2) — https://github.com/acme/demo/issues/101
+- see the card (#101) — https://github.com/acme/demo/issues/101
 - ended (capped) (#104): check outcome — https://github.com/acme/demo/issues/104
+- see the card (#108) — https://github.com/acme/demo/issues/108
 - promoted PR #303 (#103): live check required — https://github.com/acme/demo/pull/303
+- stalled, usage and pane-prompt cards are not known: no watcher is known to run, arm it

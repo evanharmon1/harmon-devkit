@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Read-only status board renderer for /orchestrate.
-// Renders a fixed 4-part board strictly from `dev-flow-monitor.sh resume` projection JSON.
+// Renders a board of fixed parts (the cards only where a lane needs one) strictly from `dev-flow-monitor.sh resume` projection JSON.
 import { spawnSync } from 'node:child_process'
 import { realpathSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
@@ -18,12 +18,14 @@ export const GLYPHS = Object.freeze({
   progress: Object.freeze({ filled: '▰', empty: '▱' }),
 })
 
-export const PART_ORDER = Object.freeze(['slate-bar', 'lane-table', 'links', 'needs-you'])
+export const PART_ORDER = Object.freeze(['slate-bar', 'lane-table', 'attention-cards', 'links', 'needs-you'])
 export const LANE_TABLE_COLUMNS = Object.freeze(['Lane', 'Model', 'Stage', 'Track', 'PR', 'CI', 'Review', 'Findings', 'Next'])
 export const SESSION_DEFAULTS = Object.freeze({ cadence_min: 30 })
 
 const PROGRESS_BAR_WIDTH = 12
 const TITLE_MAX_LEN = 48
+const CARD_WIDTH = 76 // with what colours the line
+const CARD_TEXT_MAX_LEN = 2000 // a lane status has no bound; the longest stored reason has 124 characters
 const TRACK_ORDER = ['implement', 'verify', 'challenge', 'review', 'security', 'integration']
 const PRE_IMPLEMENT_STAGES = new Set(['kickoff', 'claim', 'explore', 'plan'])
 const EMOJI_RE = /\p{Extended_Pictographic}|\uFE0F|\u200D/gu
@@ -47,6 +49,24 @@ export function escapeUntrusted(value, fallback = '') {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/([|`*_~[\]()!])/g, '\\$1')
+}
+
+// Text for a card. It stands in a code fence, where Markdown needs no escape, and beside a drawn edge: so nothing that
+// could end the fence, hide text or draw a glyph, only characters that are one column wide in every terminal, and no
+// character reference, which some viewers decode in code as well.
+const NOT_DRAWN_RE = /[`\p{Extended_Pictographic}\p{Emoji_Modifier}\p{Regional_Indicator}\p{M}]/gu
+const OTHER_WIDTH_RE = /[^ -~\p{Script=Latin}\p{Script=Greek}\p{Script=Cyrillic}–—‘’“”«»§°·•…×±←→≤≥≠≈]|[\u{10000}-\u{10FFFF}]/gu
+function plainText(value) {
+  const clean = sanitizeInline(String(value ?? '').normalize('NFKC').replace(/[\p{Cc}\p{Cf}\p{Z}]/gu, ' ').replace(NOT_DRAWN_RE, '').replace(OTHER_WIDTH_RE, '?').replace(/&(?=#[\dxX]|\w+;)/g, '& '))
+  return clean.length > CARD_TEXT_MAX_LEN ? `${truncateText(clean, CARD_TEXT_MAX_LEN)} (the rest is in the lane status file)` : clean
+}
+function wrapLines(text, width) { // whole words, and a word longer than a line in pieces
+  const lines = []
+  for (const word of text.split(' ').flatMap(word => word.match(new RegExp(`.{1,${width}}`, 'gu')) ?? [])) {
+    if (lines.length > 0 && lines.at(-1).length + word.length < width) lines.push(`${lines.pop()} ${word}`)
+    else lines.push(word)
+  }
+  return lines
 }
 
 // Truncate without cutting mid-token so a truncated title prints no partial reference.
@@ -116,11 +136,66 @@ function isLaneUnreliable(lane, checkpoint) {
   return conditions.length > 0 || conflicts.length > 0 || checkpoint.next?.action === 'verify-live-state'
 }
 
-function unreliableReasons(checkpoint) {
+// The projection's cards (harmon-devkit#2526): what each condition is called and how its box looks, then what it states
+// and asks for. The fence's language colours a line by how it begins, cyan also by how it ends; the title says the same in
+// words. A quote or a backslash in the text could end cyan, so `safe` swaps them there; red and grey need no swap.
+const RED = { fence: 'diff', start: '- ', end: '', safe: line => line }
+const CYAN = { fence: 'json', start: '"', end: '":', safe: line => line.replace(/"/g, "'").replace(/\\/g, '/') }
+const GREY = { fence: 'glsl', start: '# ', end: '', safe: line => line }
+export const CARD_LOOKS = Object.freeze({
+  blocked: { title: 'BLOCKED', ...RED },
+  question: { title: 'QUESTION', ...CYAN },
+  'findings-at-cap': { title: 'OPEN AT CAP', ...RED },
+  'past-deadline': { title: 'PAST DEADLINE', ...RED },
+  stalled: { title: 'STALLED', ...GREY },
+  'usage-paused': { title: 'USAGE PAUSED', ...GREY },
+})
+function cardFacts(card, evaluatedMs) {
+  const at = iso => { // the date only where it is not the board's own
+    const [time, now] = [iso, evaluatedMs].map(value => new Date(value).toISOString())
+    return `${time.slice(0, 10) === now.slice(0, 10) ? '' : `${time.slice(0, 10)} `}${time.slice(11, 16)} UTC`
+  }
+  const where = `in ${card.stage}${card.round > 0 ? ` round ${card.round}` : ''}, since`
+  switch (card.kind) {
+    case 'blocked': return [plainText(card.summary), `${where} ${at(card.since)}`]
+    case 'question': return card.request_id === null ? [`its pane waits for input since ${at(card.since)}`]
+      : [plainText(`${card.request_id}: ${card.summary}`), `${where} ${at(card.since)}`, ...(card.pane_since ? ['its pane waits for input as well'] : [])]
+    case 'findings-at-cap': return card.stages.map(entry => `${severityText(entry).join(', ')} open in ${entry.stage}, cap reached at ${entry.used} of ${entry.ceiling} ${entry.stage === 'integration' ? 'cycles' : 'rounds'}`)
+    case 'past-deadline': return [`deadline ${at(card.deadline)} passed (limit ${card.wall_clock_min}m)`]
+    case 'stalled': return [`no pane change for ${formatDuration(evaluatedMs - Date.parse(card.since))} (limit ${card.threshold_minutes}m)`]
+    case 'usage-paused': return ['the usage limit of its model is reached']
+  }
+}
+const cardStep = (card, clean) => ({
+  blocked: 'answer the lane (live check)', question: card.request_id ? `answer ${clean(card.request_id)} (live check)` : 'answer the prompt in its pane',
+  'findings-at-cap': 'decide: more rounds, split, or stop', 'past-deadline': 'decide: more time, or stop',
+  stalled: 'one nudge, then relaunch from the brief', 'usage-paused': 'wait for the limit to reset, or decide on another model',
+})[card.kind]
+
+function drawCard({ cards, ref, title, model, next, evaluatedMs }) {
+  const { fence, start, end, safe } = CARD_LOOKS[cards[0].kind]
+  const width = CARD_WIDTH - start.length - end.length
+  const words = cards.map(card => CARD_LOOKS[card.kind].title).join(' · ')
+  const named = `${words} · ${ref}`
+  // Beside the conditions stand the issue, its title and the model while they fit; else the issue gets a line of its own.
+  const tag = model && named.length + model.length + 2 < width - 6 ? ` ${model} ` : ''
+  const room = width - 7 - tag.length
+  const head = named.length > room ? words : room - named.length > 8 ? `${named} ${truncateText(title, room - named.length - 1)}`.trim() : named
+  const lines = [...(named.length > room ? [`${ref} ${title}`] : []), ...cards.flatMap(card => cardFacts(card, evaluatedMs)), `next: ${next}`]
+  const box = [`╭─ ${head} ${'─'.repeat(width - 6 - head.length - tag.length)}${tag}─╮`,
+    ...lines.flatMap(line => wrapLines(line, width - 4)).map(line => `│ ${line.padEnd(width - 4)} │`), `╰${'─'.repeat(width - 2)}╯`]
+  return [`\`\`\`${fence}`, ...box.map(line => `${start}${safe(line)}${end}`), '```'].join('\n')
+}
+
+// Null when a card of the lane already says all of it.
+function unreliableReasons(checkpoint, cards) {
+  const carded = cond => cards.some(card => (cond.kind === 'wall-clock-expired' && card.kind === 'past-deadline') ||
+    (cond.kind === 'budget-exhausted' && card.stages?.some(entry => entry.stage === cond.stage)))
   const parts = []
   const seen = new Set()
   const add = label => { if (label && !seen.has(label)) { seen.add(label); parts.push(label) } }
   for (const cond of (Array.isArray(checkpoint?.conditions) ? checkpoint.conditions : [])) {
+    if (carded(cond)) continue
     if (cond.kind === 'scope-changed' && Array.isArray(cond.fields) && cond.fields.length > 0) {
       add(`scope-changed (${cond.fields.map(field => escapeUntrusted(field)).join(', ')})`)
     } else if (cond.kind) {
@@ -132,7 +207,7 @@ function unreliableReasons(checkpoint) {
       if (conflict?.field) add(`conflict (${escapeUntrusted(conflict.field)})`)
     }
   }
-  return parts.length > 0 ? parts.join(', ') : 'verify-live-state'
+  return parts.length > 0 ? parts.join(', ') : checkpoint?.conditions?.some(carded) ? null : 'verify-live-state'
 }
 
 // The projection's facts, printed as they are stated. A missing fact is `unknown` and a
@@ -145,6 +220,8 @@ function factCell(fact, render) {
 const severityText = (counts, suffix = '') => ['P0', 'P1', 'P2', 'P3'].filter(priority => counts?.[priority] > 0).map(priority => `${counts[priority]} ${priority}${suffix}`)
 
 function factCells(facts) {
+  // A received finding nobody has decided yet is never silent, also where the open ones cannot be read.
+  const undecided = factCell(facts?.undecided, fact => fact.count)
   return {
     model: factCell(facts?.model, fact => escapeUntrusted(stripEmoji(fact.model), 'unknown')),
     ci: factCell(facts?.ci, fact => ({ pass: `${GLYPHS.status.clean} pass`, pending: `${GLYPHS.status.waiting} pending`, fail: 'fail', skipped: 'skipped' })[fact.state] ?? 'unknown'),
@@ -152,12 +229,10 @@ function factCells(facts) {
       const text = { clean: `${GLYPHS.status.clean} clean`, pending: `${GLYPHS.status.waiting} pending`, findings: 'findings', escalate: `${GLYPHS.status.blocked} escalate` }[fact.verdict]
       return text === undefined ? 'unknown' : `${text}${fact.carried ? ` ${GLYPHS.lanes.carried}` : ''}`
     }),
-    findings: factCell(facts?.findings, fact => {
+    findings: facts?.findings?.status === 'missing' && undecided > 0 ? `unknown · ${undecided} undecided` : factCell(facts?.findings, fact => {
       const parts = [...severityText(fact.open), ...severityText(fact.reported_only, ' reported')]
       if (parts.length === 0) parts.push('none')
-      // A received finding nobody has decided yet is never silent.
-      const waiting = factCell(facts.undecided, fact => fact.count)
-      if (waiting !== 0) parts.push(`${waiting} undecided`)
+      if (undecided !== 0) parts.push(`${undecided} undecided`)
       return `${[fact.open, fact.reported_only].some(counts => counts?.P0 > 0 || counts?.P1 > 0) ? `${GLYPHS.status.p0_p1_open} ` : ''}${parts.join(' · ')}`
     }),
   }
@@ -192,6 +267,7 @@ function formatStageCell({ kind, lane, checkpoint, hasBlocker, unreliable }) {
       : `${GLYPHS.status.blocked} blocked`
   }
   if (lane.facts?.slot?.state === 'pending-fix') return `${GLYPHS.lanes.fix_round} fix pending`
+  if (lane.facts?.slot?.state === 'back-in-draft') return 'back in draft'
   if (isPromoted(lane)) return `${GLYPHS.status.converged} promoted`
   if (lane.outcome !== null && lane.outcome !== undefined) return `${GLYPHS.status.blocked} ended (${escapeUntrusted(lane.outcome, 'unknown')})`
   if (lane.facts?.slot?.state === 'parked') return `${GLYPHS.lanes.parked} parked`
@@ -217,7 +293,13 @@ function formatStageCell({ kind, lane, checkpoint, hasBlocker, unreliable }) {
 
 const DECIDED_NEXT = { 'record-merge': 'record the merge in the plan', 'maintainer-decision': 'maintainer decides on the closed PR', 'close-abandoned': 'close the run as abandoned' }
 
-function formatNextCell({ kind, lane, checkpoint, hasBlocker, unreliable }) {
+// A lane with a card has one next step, here and on the card: what its most urgent condition asks for. Only a step that
+// has to come before any answer stands, and a stall or a usage pause changes nothing but waiting, not a live check.
+const BEFORE_A_CARD = new Set(['reconcile-reservation', 'reactivate-lane', 'check-draft'])
+const WAITING = new Set(['await-lane', 'await-merge-queue', 'unknown'])
+const QUEUE_TURN = 'its turn in the merge queue (live handoff check)'
+
+function formatNextCell({ kind, lane, checkpoint, hasBlocker, unreliable, cards: [card] = [], clean = escapeUntrusted }) {
   if (kind === 'blocker' || hasBlocker) return 'resolve blocker (live check)'
   if (kind === 'undispatched') {
     const [reason] = lane.readiness?.state === 'waiting' ? lane.readiness.reasons : []
@@ -225,12 +307,13 @@ function formatNextCell({ kind, lane, checkpoint, hasBlocker, unreliable }) {
   }
   const action = checkpoint?.next?.action
   if (DECIDED_NEXT[action]) return DECIDED_NEXT[action]
+  if (card && !BEFORE_A_CARD.has(action) && ((WAITING.has(action) && !unreliable) || !['stalled', 'usage-paused'].includes(card.kind))) return cardStep(card, clean)
   if (unreliable) return 'verify live state'
   const detail = escapeUntrusted(checkpoint?.next?.detail)
   switch (action) {
     case 'observe-pr':
       return isPromoted(lane)
-        ? 'live check promoted PR'
+        ? "waits for the maintainer's merge (live check)"
         : `check ended PR (${escapeUntrusted(lane.outcome, 'unknown')})`
     case 'none':
       return lane.outcome != null
@@ -250,7 +333,8 @@ function formatNextCell({ kind, lane, checkpoint, hasBlocker, unreliable }) {
       return 'run integration (live check)'
     case 'reactivate-lane':
       return 'reactivate for the fix'
-    case 'take-queue-turn': return 'its turn in the merge queue (live handoff check)'
+    case 'check-draft': return 'back in draft (live check)'
+    case 'take-queue-turn': return QUEUE_TURN
     case 'await-merge-queue':
       return 'wait in the merge queue'
     case 'await-lane':
@@ -456,7 +540,7 @@ export function renderBoardFromProjection(projection) {
   const elapsed = Number.isFinite(startedMs) && Number.isFinite(evaluatedMs) && evaluatedMs >= startedMs
     ? formatDuration(evaluatedMs - startedMs)
     : 'unknown'
-  const slateBarLine = `${slateId} ${bar} ${doneText} · lanes ${counts.working}/${counts.parallelCap} recorded · in-flight ${counts.inFlight}/${counts.maxInFlight} recorded · ${elapsed} · Codex ${counts.codex}`
+  const slateBarLine = `${slateId} ${bar} ${doneText} · lanes ${counts.working}/${counts.parallelCap} recorded · in-flight ${counts.inFlight}/${counts.maxInFlight} recorded · ${elapsed} · Codex ${counts.codex} · watcher ${factCell(projection.checkpoint.watcher_health, fact => `${fact.state} (last heartbeat ${formatDuration(fact.age_seconds * 1000)} ago)`)}`
   const slateBarBlock = ['```text', slateBarLine, '```'].join('\n')
 
   // Part 2: Lane table, one cell per LANE_TABLE_COLUMNS entry
@@ -477,6 +561,8 @@ export function renderBoardFromProjection(projection) {
   const seededLinks = []
   const needsYouItems = []
   const seenNeedsYou = new Set()
+  const cards = Array.isArray(projection.checkpoint.cards) ? projection.checkpoint.cards : []
+  const boxes = new Map()
 
   const addNeedsYou = (displayText, rawText, context) => {
     const clean = stripEmoji(displayText)
@@ -524,7 +610,9 @@ export function renderBoardFromProjection(projection) {
       : (issue?.number ? `${laneRef} ${formatTitle(issue.title, lane.lane)}` : laneNameEsc)
     const stageCell = formatStageCell({ kind: 'lane', lane, checkpoint, hasBlocker, unreliable })
     const trackCell = buildTrack({ kind: 'lane', lane, hasBlocker, unreliable })
-    const nextCell = formatNextCell({ kind: 'lane', lane, checkpoint, hasBlocker, unreliable })
+    const laneCards = cards.filter(card => card.run_id === lane.run_id)
+    const step = { kind: 'lane', lane, checkpoint, hasBlocker, unreliable, cards: laneCards }
+    const nextCell = formatNextCell(step)
     addRow({ label: laneLabel, facts: factCells(lane.facts), stage: stageCell, track: trackCell,
       pr: prCellOf(effectivePr, issueRepo, lane.facts?.pr_state), next: nextCell })
 
@@ -534,6 +622,14 @@ export function renderBoardFromProjection(projection) {
     if (typeof issue?.title === 'string' && issue.title !== '') rawFragments.push({ text: issue.title, ...ctx })
 
     const targetUrl = sanitizeInline(effectivePr?.url ?? issue?.url, 'unknown')
+    const carded = new Set(laneCards.map(card => card.kind))
+    if (laneCards.length > 0) {
+      const named = !issueDisputed && issue?.number
+      boxes.set(lane.run_id, drawCard({ cards: laneCards, ref: named ? laneRef : plainText(lane.lane), title: named ? plainText(issue.title).replace(/^\([^)]+\):\s*/, '') : '',
+        model: plainText(lane.facts?.model?.model), next: formatNextCell({ ...step, clean: plainText }), evaluatedMs }))
+      for (const card of laneCards) rawFragments.push({ text: `${card.request_id ?? ''} ${card.summary ?? ''}`, ...ctx })
+      addNeedsYou(`see the card (${laneRef}) — ${targetUrl}`, '', ctx)
+    }
     addClosed(lane.facts?.pr_state, formatRef(prRepo, effectivePr?.number), laneRef, targetUrl, ctx)
 
     if (hasBlocker) {
@@ -545,18 +641,22 @@ export function renderBoardFromProjection(projection) {
         addNeedsYou(`blocked (${laneRef}): ${escapeUntrusted(reason, 'checkpoint missing')} — ${targetUrl}`, reason, ctx)
       }
     } else if (unreliable) {
-      // Invariant: an unreliable lane prints only its live-check line and nothing else.
-      addNeedsYou(`live check required (${laneRef}): ${unreliableReasons(checkpoint)} — ${targetUrl}`, '', ctx)
+      // Invariant: an unreliable lane prints only its cards and its live-check line, and nothing else.
+      const reasons = unreliableReasons(checkpoint, laneCards)
+      if (reasons !== null) addNeedsYou(`live check required (${laneRef}): ${reasons} — ${targetUrl}`, '', ctx)
     } else {
       if (DECIDED_NEXT[checkpoint.next?.action]) { /* Next says the one thing left to do, and a closed one has its line above */ }
-      else if (checkpoint.next?.action === 'take-queue-turn') addNeedsYou(`first in the queue PR ${formatRef(prRepo, effectivePr?.number)} (${laneRef}): catch up if behind, live handoff check, then promote — ${targetUrl}`, '', ctx)
-      else if (isPromoted(lane)) {
-        const prTag = effectivePr?.number ? `promoted PR ${formatRef(prRepo, effectivePr.number)} (${laneRef})` : `promoted (${laneRef})`
-        addNeedsYou(`${prTag}: live check required — ${targetUrl}`, '', ctx)
+      else if (nextCell === QUEUE_TURN) addNeedsYou(`first in the queue PR ${formatRef(prRepo, effectivePr?.number)} (${laneRef}): catch up if behind, live handoff check, then promote — ${targetUrl}`, '', ctx)
+      else if (isPromoted(lane) || checkpoint.next?.action === 'check-draft') {
+        const word = checkpoint.next?.action === 'check-draft' ? 'back in draft' : 'promoted'
+        const prTag = effectivePr?.number ? `${word} PR ${formatRef(prRepo, effectivePr.number)} (${laneRef})` : `${word} (${laneRef})`
+        const unwatched = (projection.unwatched ?? []).some(entry => entry.lane === lane.lane)
+        addNeedsYou(`${prTag}: live check required${unwatched ? ', in no watcher command' : ''} — ${targetUrl}`, '', ctx)
       } else if (lane.outcome !== null && lane.outcome !== undefined && lane.facts?.slot?.state !== 'pending-fix') {
         addNeedsYou(`ended (${escapeUntrusted(lane.outcome)}) (${laneRef}): check outcome — ${targetUrl}`, '', ctx)
       }
       for (const pending of (Array.isArray(checkpoint?.pending_decisions) ? checkpoint.pending_decisions : [])) {
+        if (carded.has({ 'decision-request': 'question', 'lane-blocked': 'blocked' }[pending.kind])) continue
         if (pending.kind === 'decision-request') {
           addNeedsYou(
             `question (${laneRef}): ${escapeUntrusted(pending.request_id, 'decision-request')} (stage ${escapeUntrusted(pending.stage, 'unknown')}, round ${pending.round ?? 'unknown'}) — ${targetUrl}`,
@@ -618,11 +718,17 @@ export function renderBoardFromProjection(projection) {
 
   const laneTableBlock = tableLines.join('\n')
   const linksBlock = collectLinks(projection, rawFragments, seededLinks, multiRepo)
+  // Without a watcher that is known to run, a missing card says nothing about a working lane.
+  if (projection.checkpoint.watcher_health?.state !== 'healthy' && lanes.some(lane => lane.facts?.slot?.holds_working_slot)) {
+    addNeedsYou('stalled, usage and pane-prompt cards are not known: no watcher is known to run, arm it', '', {})
+  }
   const needsYouBlock = needsYouItems.length === 0
     ? 'Needs you: none'
     : ['Needs you:', ...needsYouItems.map(item => `- ${item}`)].join('\n')
+  // One box for each lane with a card, in the order of the projection: by its most urgent condition.
+  const drawn = [...new Set(cards.map(card => card.run_id))].map(id => boxes.get(id)).filter(Boolean)
 
-  return [slateBarBlock, laneTableBlock, linksBlock, needsYouBlock].join('\n\n')
+  return [slateBarBlock, laneTableBlock, ...drawn, linksBlock, needsYouBlock].join('\n\n')
 }
 
 export function loadSlateProjection({ slateId, repoRoot = process.cwd(), now, monitorPath } = {}) {

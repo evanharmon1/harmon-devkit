@@ -47,6 +47,25 @@
 # is offered. An exhausted shared Herdr list episode may still retire local
 # specs for the rest of this process, as described above.
 # This watcher never writes through gh or herdr.
+#
+# Reader contract of --state-file, for readers such as resume-slate.mjs. One row
+# per line, fields separated by a tab. A reader ignores a kind it does not know,
+# and a row of another shape is missing. Rows of an earlier attempt stay, so an
+# agent name alone proves nothing.
+#   HEARTBEAT run <epoch>  the last heartbeat (or the first poll)
+#   CADENCE run <minutes>  the heartbeat interval, 0 for every poll. Only a watcher
+#     that runs has this row: its first save writes it, and every way out but a
+#     hard kill removes it. Of two watchers on one file, the one that goes on
+#     writes it again with its next poll.
+#   ATTEMPT <agent> <nonce> <owner/repo>:<branch>:<lane label> <minutes>  whose the
+#     agent's pane rows are, and the stall threshold that the pane has exceeded,
+#     empty without a flag or a known one. Only a lane observed in a pane has it.
+#   PROGRESS <agent>:<nonce> <fingerprint> <epoch of the last change> <flag>  1 is a
+#     stall, 2 one that terminal evidence suppresses, 0 none. The fingerprint of a
+#     pane is <digits>:<digits>; a lane without a pane has another one.
+#   PROMPT <agent>:<nonce> <epoch first seen> <epoch last reported>
+#   USAGE <agent> <0|1>  read together with PROGRESS, never without it
+#   AGENT <agent> <state>  absent: the agent is gone, its pane rows are old
 set -u
 
 usage() {
@@ -306,6 +325,10 @@ load_state() {
         # Legacy entries recorded no source and cannot attest confirmation.
         SENTINEL) state_set SENTINEL-PANE "$lane:$value" 1 ;;
         SENTINEL-PANE | SENTINEL-REPORT) state_set "$kind" "$lane:$value" 1 ;;
+        ATTEMPT)
+            [[ "$extra" =~ ^[^:]+:[^:]+:[^:]+$ && "$detail" =~ ^[0-9]*$ ]] || continue
+            state_set "$kind" "$lane" "$value" "$extra" "$detail"
+            ;;
         PROGRESS)
             [[ "$extra" =~ ^[0-9]+$ && "$detail" =~ ^[0-9]+$ ]] || continue
             state_set "$kind" "$lane" "$value" "$((10#$extra))" "$((10#$detail))"
@@ -349,14 +372,24 @@ save_state() {
             SENTINEL-PANE | SENTINEL-REPORT)
                 printf '%s\t%s\t%s\t\n' "$kind" "${key%%:*}" "${key#*:}"
                 ;;
-            PROGRESS | PROMPT | HEARTBEAT | LANE-STATUS) printf '%s\t%s\t%s\t%s\t%s\n' "$kind" "$key" "$value" "$extra" "$detail" ;;
+            PROGRESS | PROMPT | HEARTBEAT | LANE-STATUS | ATTEMPT) printf '%s\t%s\t%s\t%s\t%s\n' "$kind" "$key" "$value" "$extra" "$detail" ;;
             DEGRADE) printf 'DEGRADE\t%s\t%s\t%s\t%s\n' "$key" "$value" "$extra" "$detail" ;;
             esac
             index=$((index + 1))
         done
+        printf 'CADENCE\trun\t%s\t\n' "$heartbeat_minutes"
         printf 'WALLCLOCK\trun\t%s\t%s\n' "$warned" "$deadline"
     } >"$state_tmp" || return 1
     mv "$state_tmp" "$state_file" 2>/dev/null || return 1
+    cadence_saved=1
+}
+
+cadence_saved=0
+finish() { # every way out; edits the file as it was saved, so nothing unsaved is recorded
+    rm -rf "$read_dir"
+    [ "$cadence_saved" -eq 0 ] ||
+        { grep -av '^CADENCE' "$state_file" >"$state_file.tmp.$$" && mv "$state_file.tmp.$$" "$state_file"; } 2>/dev/null ||
+        rm -f "$state_file.tmp.$$"
 }
 
 persist_state() {
@@ -615,7 +648,7 @@ observation_record_failure() {
 # Read scratch is private to this process, shared by command substitutions.
 # No debug response (including gh's redacted request trace) reaches the stream.
 read_dir="$(mktemp -d "${TMPDIR:-/tmp}/lane-watch-read.XXXXXX")" || exit 1
-trap 'rm -rf "$read_dir"' EXIT
+trap finish EXIT
 
 github_paused() {
     local until
@@ -932,6 +965,36 @@ fallback_approval_request() {
     ' | tr '\t\r' '  ' | cut -c 1-300
 }
 
+# The attempt that this agent's pane rows belong to (see the reader contract).
+# A new attempt replaces the row, and with it the threshold of the old one.
+bind_attempt() {
+    local identity="$repo:$branch:$lane_label"
+    if [ "$(state_get ATTEMPT "$lane" || true)" != "$nonce" ] ||
+        [ "$(state_get ATTEMPT "$lane" extra || true)" != "$identity" ]; then
+        state_set ATTEMPT "$lane" "$nonce" "$identity"
+    fi
+}
+
+# Only a lane that this process observes in a pane keeps its row, so what a
+# former spec left behind is never read as the state of a lane.
+prune_attempts() {
+    local spec row agent observed=' ' at
+    at="$(date -u +%s)"
+    for spec in "${specs[@]+"${specs[@]}"}"; do
+        parse_spec "$spec"
+        if [ -z "$extra" ] && { [ "$deadline_applies" -eq 0 ] || [ "$at" -lt "$deadline" ]; }; then
+            observed="$observed$lane "
+        fi
+    done
+    row=$state_count
+    while [ "$row" -gt 0 ]; do
+        row=$((row - 1))
+        [ "${state_kinds[$row]}" = ATTEMPT ] || continue
+        agent=${state_keys[$row]}
+        [[ "$observed" == *" $agent "* ]] || state_delete ATTEMPT "$agent"
+    done
+}
+
 observe_pane_progress() {
     local key=$1 pane=$2 metadata=$3 terminal=$4
     local fingerprint previous changed stalled
@@ -957,6 +1020,13 @@ observe_pane_progress() {
         persist_state
     fi
     state_set PROGRESS "$key" "$fingerprint" "$changed" "$stalled"
+    # A raised flag keeps the threshold on record, whatever this arm uses. Without one (just raised, by an older
+    # version, or lost while the pane was not observed) it gets the limit of this arm, once the pane exceeds it.
+    if [ "$stalled" != 1 ]; then
+        state_set ATTEMPT "$lane" "$nonce" "$repo:$branch:$lane_label"
+    elif [ -z "$(state_get ATTEMPT "$lane" detail || true)" ] && [ $((now - changed)) -ge $((stall_minutes * 60)) ]; then
+        state_set ATTEMPT "$lane" "$nonce" "$repo:$branch:$lane_label" "$stall_minutes"
+    fi
 }
 
 observe_prompt() {
@@ -1337,6 +1407,7 @@ for spec in "${specs[@]}"; do
 done
 
 load_state
+prune_attempts
 rate_until="$(state_get RATE github || true)"
 case "$rate_until" in '' | *[!0-9]*) ;; *) printf '%s\n' "$rate_until" >"$read_dir/rate-until" ;; esac
 [ "$timeout_seconds" -gt 0 ] || {
@@ -1468,6 +1539,7 @@ while true; do
         progress_key="$lane:$nonce"
         agent_state=cloud
         if [ -z "$extra" ]; then
+            bind_attempt
             agent_state=unknown
             pane_available=0
             pane_visible=
@@ -1765,6 +1837,7 @@ while true; do
         heartbeat_summary="${heartbeat_summary:+$heartbeat_summary; }$lane: state=$agent_state age=$age pr=$pr_summary"
     done
 
+    prune_attempts
     now="$(date -u +%s)"
     if [ "$active_specs" -eq 0 ]; then
         [ "$exit_status" -eq 0 ] || exit "$exit_status"
