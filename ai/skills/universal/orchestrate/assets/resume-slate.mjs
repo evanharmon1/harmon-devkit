@@ -6,11 +6,13 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createHash } from 'node:crypto'
 import {
-  issueKey, itemKey, itemRepository, parseFlags, readJson, requireId, stateRoot, validateFile,
+  issueKey, itemKey, itemRepository, originRepository, parseFlags, readJson, repository, requireId, stateRoot, validateFile,
 } from '../../dev-flow-support/assets/run-record.mjs'
-import { authorizedCeiling } from '../../dev-flow-support/assets/lib/cap-authorizations.mjs'
-import { directiveSummary } from '../../dev-flow-support/assets/lib/directives.mjs'
-import { dispatchEvidence, effectiveFence } from '../../dev-flow-support/assets/plan-revise.mjs'
+import { authorizedCeiling, integrationCycleAccounting } from '../../dev-flow-support/assets/lib/cap-authorizations.mjs'
+import { directiveSummary, exhaustedRounds } from '../../dev-flow-support/assets/lib/directives.mjs'
+import { carriedIndex, configuredSlots, openFindings, receiptedRounds, recordedPromotion } from '../../dev-flow-support/assets/lib/open-findings.mjs'
+import { dispatchEvidence, effectiveFence, readySet } from '../../dev-flow-support/assets/plan-revise.mjs'
+import { isValidMonitorBudgetState } from './lib/preflight-capability.mjs'
 
 const assets = dirname(fileURLToPath(import.meta.url))
 const optionalJson = file => existsSync(file) ? readJson(file, file) : null
@@ -113,10 +115,343 @@ function lanePins(lane, slate) {
   return same ? { count: pins.length, digest, same_as_slate: true } : { count: pins.length, digest, same_as_slate: false, values: pins }
 }
 
+// Facts for the status board and its attention rules (harmon-devkit#2525). A
+// fact is a value naming its one source, or { status: 'missing', source, reason };
+// a result for an older head than the newest known one is { status: 'stale' } with
+// both heads and no value. Nothing is defaulted, and a source that cannot be read
+// takes no other fact with it. This view is offline: a head here is the newest one
+// the RECORDS know, never a live read of the pull request.
+const SEVERITIES = ['P0', 'P1', 'P2', 'P3']
+const SHA = /^[0-9a-f]{40}$/
+const PASS_SOURCE = 'runs/<run>/passes/integration-r<n>-integrator.json (latest receipted)'
+const WATCH_SOURCE = 'slates/<slate>/lane-watch.state rows keyed owner/repo#number (lane-watch.sh)'
+const CYCLES_SOURCE = 'integrate-codex/<owner>/<repo>/<pr>.spend.json (check-codex-cloud-review.sh)'
+const CHECKER_DIRS = ['integrate-codex', 'integrate-codex-cloud'] // the checker's two names for its own state and ledger
+
+function fact(source, read) {
+  try { return { source, ...read() } } catch (error) { return missing(source, error.message) }
+}
+const once = read => { let value; let done = false; return () => { if (!done) { value = read(); done = true } return value } }
+// Writers keep different precisions, so an order is proved by whole seconds only; an unreadable time proves none.
+const isLater = (at, than) => Math.floor(Date.parse(at) / 1000) > Math.floor(Date.parse(than) / 1000)
+const lanePolicy = (plan, lane, retained) =>
+  plan.lane_profiles?.find(entry => entry.lane === lane.lane)?.policy ?? retained?.policy ?? plan.policy
+
+// Whether a run directory is this slate's run of this lane. Asked before any fact is built from it; throws when its records cannot say.
+function ownsRun(slate, lane, runDir) {
+  const owner = readFileSync(join(runDir, 'owner-slate'), 'utf8').trim()
+  if (owner === '') throw new Error('the owner file names no slate')
+  if (owner !== slate) return false
+  const binding = readJson(join(runDir, 'branch.json'), 'branch binding')
+  if (binding.version !== 1 || binding.run_id !== lane.run_id || binding.branch !== lane.branch) throw new Error('branch binding differs from plan')
+  if (readJson(join(runDir, 'run.json'), 'run record').run_id !== lane.run_id) throw new Error('run id differs from plan')
+  return true
+}
+
+// A run's records as the writers leave them. Passes are named by their receipts, so a file without one is never read.
+const PASS_ROLES = { challenge: 'challenger', review: 'reviewer', integration: 'integrator' }
+function runEvidence(runDir) {
+  const run = readJson(join(runDir, 'run.json'), 'run record')
+  const receipted = receiptedRounds(run)
+  const cache = new Map()
+  const bindings = run.pr_bindings ?? []
+  const replaced = bindings.some(entry => entry.url !== bindings.at(-1).url)
+  const passOf = file => {
+    if (!cache.has(file)) {
+      const envelope = readJson(join(runDir, 'passes', `${file}.json`), `receipted pass ${file}`)
+      const { stage, round } = receipted.find(entry => entry.file === file)
+      const { stage: named = 'integration', round: number, integration_round: integrationRound = number } = envelope?.payload ?? {}
+      if (envelope?.run?.run_id !== run.run_id || envelope.status !== 'completed' || envelope.role !== PASS_ROLES[stage] || named !== stage || integrationRound !== round) {
+        throw new Error(`receipted pass ${file} is not a completed ${stage} round ${round} of this run`)
+      }
+      // A pass speaks for the pull request it was made for; it does not name one, so its time decides once the run was bound to another.
+      if (stage === 'integration' && replaced && !isLater(envelope.produced_at, bindings.at(-1).bound_at)) {
+        throw new Error(`receipted pass ${file} was made before the run was bound to pull request #${bindings.at(-1).number}`)
+      }
+      cache.set(file, envelope)
+    }
+    return cache.get(file)
+  }
+  const adjudications = once(() => entries(join(runDir, 'adjudications')).filter(name => name.endsWith('.json')).map(name => {
+    const doc = readJson(join(runDir, 'adjudications', name), `adjudication ${name}`)
+    if (doc?.run_id !== run.run_id || !Array.isArray(doc.adjudications) || !Number.isSafeInteger(doc.round)) throw new Error(`adjudication ${name} is not a round of this run`)
+    return doc
+  }))
+  // Latest first, by round number and never by file name: round 10 follows round 9.
+  const integrations = receipted.filter(entry => entry.stage === 'integration').sort((a, b) => b.round - a.round)
+  return { run, receipted, passOf, adjudications, integrations, replaced }
+}
+
+function latestIntegration(evidence) {
+  const [latest] = evidence().integrations
+  if (!latest) throw new Error('no integrator pass is receipted')
+  return evidence().passOf(latest.file)
+}
+
+// The clone that holds a lane's branch and checker state: the conductor's, or
+// the one provisioning recorded for a foreign lane. Clones are never searched for.
+function laneClone(plan, lane, runDir, repoRoot) {
+  const target = itemRepository(plan, lane)
+  if (target === undefined || target === (plan.repo === undefined ? undefined : repository(plan.repo))) return repoRoot
+  const binding = readJson(join(runDir, 'branch.json'), 'branch binding')
+  if (binding.repo !== target || typeof binding.repo_root !== 'string') throw new Error(`the run records no clone of ${target}`)
+  if (originRepository(binding.repo_root) !== target) throw new Error(`the recorded clone is not ${target}`)
+  return binding.repo_root
+}
+
+const prKey = pr => {
+  const match = /^https?:\/\/[^/]+\/([^/]+\/[^/]+)\/pull\/([1-9][0-9]*)\/?$/.exec(pr?.url ?? '')
+  if (!match) throw new Error('no pull request is bound')
+  return { repo: match[1], number: match[2], key: `${match[1]}#${match[2]}`.toLowerCase() }
+}
+
+// Rows bound to a pull request, and the PR row of a lane, which names its pull request itself. Any other row keyed by
+// lane or agent name can belong to an earlier attempt.
+function watcherRows(file) {
+  if (!existsSync(file)) return null
+  return new Map(readFileSync(file, 'utf8').split('\n').map(line => line.split('\t'))
+    .filter(([kind, key]) => key && ['WATCHING', 'TERMINAL', 'CI', 'PR'].includes(kind)).map(([kind, key, value]) => [`${kind} ${key.toLowerCase()}`, value ?? '']))
+}
+
+function prState(rows, pr) {
+  const { key } = prKey(pr)
+  if (rows() === null) throw new Error('this slate has no watcher state')
+  const terminal = rows().get(`TERMINAL ${key}`)
+  const ended = /^(MERGED|CLOSED):([0-9a-f]{40})$/i.exec(terminal ?? '')
+  if (ended) return { state: ended[1].toLowerCase(), head: ended[2].toLowerCase() }
+  // An older WATCHING row survives the end of a pull request, so it says nothing beside a terminal row that cannot be read.
+  if (terminal !== undefined) throw new Error(`the watcher's last row for ${key} names no state: ${JSON.stringify(terminal)}`)
+  const open = /^([0-9a-f]{40}):(true|false)$/i.exec(rows().get(`WATCHING ${key}`) ?? '')
+  if (open) return { state: 'open', head: open[1].toLowerCase(), draft: open[2] === 'true' }
+  throw new Error(`the watcher has not observed ${key}`)
+}
+const afterEnd = state => state.state === 'merged' ? { action: 'record-merge', detail: 'the pull request was seen merged; record it in the plan' }
+  : state.state === 'closed' ? { action: 'maintainer-decision', detail: 'the pull request was seen closed without a merge' } : null
+
+// The head a pass ended on. Its final read can name a newer one than the head its results are for.
+const finalHead = pass => pass.payload?.collection?.snapshot?.head ?? pass.head
+
+function newestKnownHead({ evidence, clone, branch, label, rows, pr, checkerStates }) {
+  const known = new Map()
+  const unread = []
+  // One source that cannot be read leaves the others standing, and the fact says which it was.
+  const add = (source, read) => {
+    try {
+      for (const head of [read()].flat()) if (SHA.test(head ?? '')) known.set(head, [...new Set([...(known.get(head) ?? []), source])])
+    } catch (error) { unread.push(`${source}: ${error.message}`) }
+  }
+  const git = (...argv) => execFileSync('git', ['--no-replace-objects', '-C', clone(), ...argv],
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, GIT_GRAFT_FILE: '/dev/null' } }).trim()
+  clone()
+  // Once the branch is gone the pattern matches `<branch>/anything`, so the name decides.
+  add('local branch', () => git('for-each-ref', '--format=%(refname) %(objectname)', `refs/heads/${branch}`).split('\n').map(line => line.split(' ')).find(([name]) => name === `refs/heads/${branch}`)?.[1])
+  add('promotion', () => recordedPromotion(evidence().run)?.head)
+  add('latest receipted integrator pass', () => evidence().integrations.length > 0 ? finalHead(latestIntegration(evidence)) : null)
+  if (pr) {
+    const bound = prKey(pr)
+    add('watcher', () => ['TERMINAL', 'WATCHING', 'CI'].map(kind => /[0-9a-f]{40}/.exec(rows()?.get(`${kind} ${bound.key}`)?.slice(0, 48) ?? '')?.[0])
+      // Written before any other read of the pull request, so it can name a head that no later read confirmed.
+      .concat(new RegExp(`^#${bound.number} .* head=([0-9a-f]{40})$`).exec(rows()?.get(`PR ${label.toLowerCase()}`) ?? '')?.[1]))
+    add('checker state', () => checkerStates(bound).filter(state => state?.run_id === evidence().run.run_id).flatMap(state => [state.head, state.carry?.attests_head]))
+  }
+  if (known.size === 0) throw new Error(['no record names a head', ...unread].join('; '))
+  const heads = [...known.keys()]
+  const descends = (head, from) => { try { git('merge-base', '--is-ancestor', from, head); return true } catch { return false } }
+  const newest = heads.filter(head => heads.every(other => other === head || descends(head, other)))
+  if (newest.length !== 1) throw new Error(`the known heads disagree and none is proved to descend from the rest: ${heads.map(head => `${head} (${known.get(head).join(', ')})`).join('; ')}`)
+  return { head: newest[0], named_by: known.get(newest[0]), ...(unread.length > 0 ? { unread } : {}) }
+}
+
+// A pass result as of the newest known head, or stale with both heads.
+function atNewestHead(heads, pass, value) {
+  const newer = [heads.head, finalHead(pass)].find(head => head !== undefined && head !== pass.head)
+  if (newer) return { status: 'stale', head: pass.head, newest_known_head: newer }
+  if (heads.status === 'missing') throw new Error(`the result for ${pass.head} has no newest known head to compare with: ${heads.reason}`)
+  return { ...value(), head: pass.head }
+}
+
+function requiredChecks(pass) {
+  const required = (pass.payload?.checks ?? []).filter(check => check.required === true)
+  if (required.length === 0) throw new Error('the pass lists no required check')
+  const buckets = {}
+  for (const { bucket } of required) {
+    if (!['pass', 'fail', 'pending', 'skipping', 'cancel'].includes(bucket)) throw new Error(`the pass holds an unknown check bucket ${JSON.stringify(bucket)}`)
+    buckets[bucket] = (buckets[bucket] ?? 0) + 1
+  }
+  // The integrator schema admits no clean verdict over a skipped required check, so a skip is not green here either.
+  return { state: buckets.fail || buckets.cancel ? 'fail' : buckets.pending ? 'pending' : buckets.skipping ? 'skipped' : 'pass', required: buckets }
+}
+
+function reviewVerdict(pass) {
+  const { verdict, integration_round: round, codex_cycle: cycle } = pass.payload ?? {}
+  if (!['clean', 'findings', 'pending', 'escalate'].includes(verdict)) throw new Error(`the pass holds an unknown verdict ${JSON.stringify(verdict)}`)
+  return { verdict, round, carried: Boolean(cycle?.carried) }
+}
+
+// The checker's cumulative counters for one run. `reap` deletes the ledger of a
+// merged or closed pull request; the last receipted pass then still holds them. A
+// ledger that cannot be read is missing: it may hold a cycle no pass reported yet.
+function codexCycles({ evidence, common, cap }) {
+  const { run, integrations, passOf, replaced } = evidence()
+  const spent = () => {
+    if (run.pr === null && !run.stage_transitions.some(entry => entry.stage === 'integration')) {
+      return { charged: 0, exempt: 0, source: 'run.json: no pull request is bound and integration was never entered, so no cycle was reserved' }
+    }
+    // Every pull request has a ledger of its own, so the one bound now holds only a part of what this run spent.
+    if (replaced) throw new Error('the run was bound to another pull request before, so its cycles are split over two')
+    const bound = run.pr === null ? null : prKey(run.pr)
+    const ledger = (bound ? CHECKER_DIRS : []).map(name => join(common(), name, bound.repo, `${bound.number}.spend.json`))
+      .filter(file => existsSync(file)).map(file => readJson(file, 'spend ledger')[run.run_id]).filter(entry => entry !== undefined)
+    if (ledger.length > 1 && !sameJson(ledger[0], ledger[1])) throw new Error('two spend ledgers disagree about this run')
+    if (ledger.length > 0) {
+      if (![ledger[0]?.charged, ledger[0]?.exempt].every(value => Number.isSafeInteger(value) && value >= 0)) throw new Error('the spend ledger entry of this run is malformed')
+      return { charged: ledger[0].charged, exempt: ledger[0].exempt, source: CYCLES_SOURCE }
+    }
+    let cycle = null
+    for (const { file } of integrations) if ((cycle = passOf(file).payload?.codex_cycle ?? null)) break
+    // The cap is today's plan, not proof of what was spent under an earlier one.
+    if (!cycle && cap === 0) return { charged: 0, exempt: 0, source: 'caps.integration is 0, with no spend ledger entry and no receipted cycle' }
+    if (!cycle) throw new Error('no spend ledger entry and no receipted cycle for this run')
+    const { charged, exempt } = integrationCycleAccounting(cycle)
+    return { charged, exempt, source: `${PASS_SOURCE} payload.codex_cycle; no spend ledger entry` }
+  }
+  const value = spent()
+  if (!Number.isInteger(cap)) return value
+  const ceiling = authorizedCeiling(run, 'integration', cap)
+  // A stage with a cap of 0 never opens, so it is not at its cap either.
+  return { ...value, cap, authorized_ceiling: ceiling, remaining: Math.max(0, ceiling - value.charged), at_cap: ceiling === 0 ? null : value.charged >= ceiling }
+}
+
+function findingCounts(evidence, policy, atCap) {
+  const { run, passOf, adjudications } = evidence()
+  const open = openFindings({ run, policy: policy(), adjudications: adjudications(), passOf })
+  const tally = keep => Object.fromEntries(SEVERITIES.map(priority => [priority, open.filter(entry => entry.priority === priority && keep(entry)).length]))
+  const gating = [true, false].flatMap(adjudicated => ['challenge', 'review', 'integration'].map(stage => ({ stage, adjudicated, ...tally(entry => entry.adjudicated === adjudicated && entry.stage === stage) })))
+    .filter(entry => entry.P0 + entry.P1 > 0).map(({ stage, adjudicated, P0, P1 }) => ({ stage, adjudicated, P0, P1, at_cap: atCap(stage) }))
+  return { open: tally(entry => entry.adjudicated), unsettled: tally(entry => entry.adjudicated && entry.part === 'unsettled'),
+    awaiting_review: tally(entry => entry.adjudicated && entry.part === 'awaiting_review'),
+    // Carried by a directive from a round that could never be adjudicated: the finder's own priority.
+    reported_only: tally(entry => !entry.adjudicated), gating }
+}
+
+function roundInProgress(evidence, policy) {
+  const { run, receipted, passOf, adjudications } = evidence()
+  const stage = run.stage_transitions.at(-1)?.stage
+  const rounds = receipted.filter(entry => entry.stage === stage)
+  const round = Math.max(0, ...rounds.map(entry => entry.round))
+  const adjudicated = adjudications().filter(doc => doc.stage === stage).map(doc => doc.round)
+  const slots = configuredSlots(policy(), run, stage) ?? []
+  if (round === 0 || adjudicated.includes(round) || exhaustedRounds(run, stage, adjudicated, slots).includes(round)) return { stage, round: null }
+  const passes = rounds.filter(entry => entry.round === round)
+  return { stage, round, receipted: passes.map(entry => entry.slot),
+    findings: passes.reduce((total, entry) => total + (passOf(entry.file).payload?.findings ?? []).length, 0) }
+}
+
+// Findings of receipted passes that neither an adjudication nor a directive holds, whatever became of their round or stage.
+function undecidedFindings({ run, receipted, passOf, adjudications }) {
+  const held = new Set([...carriedIndex(run).keys(), ...adjudications().flatMap(doc => doc.adjudications.map(entry => entry.finding_id))])
+  return { count: receipted.flatMap(({ file }) => passOf(file).payload?.findings ?? []).filter(finding => !held.has(finding.id)).length }
+}
+
+function implementingModel(runDir) {
+  const monitor = readJson(join(runDir, 'monitor.json'), 'monitor state')
+  if (!isValidMonitorBudgetState(monitor)) throw new Error('malformed agent_run_budget')
+  const last = (monitor.agent_run_budget?.reservations ?? []).filter(entry => entry.tuple?.role === 'implementer').sort((a, b) => a.ordinal - b.ordinal).at(-1)
+  if (!last) throw new Error('no reservation names an implementer')
+  return { harness: last.tuple.harness, model: last.tuple.model, effort: last.tuple.effort, ordinal: last.ordinal }
+}
+
+// Every state plan-revise.mjs keeps for a retained lane, and what the lane is while its run goes on. `reactivate` makes it work again.
+const RETAINED_SLOT = { idle: 'parked', pending: 'parked', working: 'working' }
+// Only a lane that holds a Working slot can stall or pass a deadline. A fix waits only
+// while its pull request can still take one: not seen ended, and the workflow not cancelled.
+function slotState(run, watched, retainedState = 'working') {
+  if (!Object.hasOwn(RETAINED_SLOT, retainedState)) throw new Error(`the plan holds an unknown retained state ${JSON.stringify(retainedState)}`)
+  const state = retainedState === 'pending' && afterEnd(watched) === null && (directivesView(run).cancelled ?? null) === null ? 'pending-fix'
+    : recordedPromotion(run) ? 'promoted'
+      : run.outcome !== null ? 'ended' : RETAINED_SLOT[retainedState]
+  return { state, holds_working_slot: state === 'working' }
+}
+
+function laneFacts({ plan, lane, retained, runDir, repoRoot, planPr, rows }) {
+  const evidence = once(() => runEvidence(runDir))
+  const policy = once(() => optionalJson(join(runDir, 'policy.json')))
+  const clone = once(() => laneClone(plan, lane, runDir, repoRoot))
+  const common = once(() => stateRoot(clone()).common)
+  const caps = lanePolicy(plan, lane, retained)?.caps ?? {}
+  const boundPr = () => evidence().run.pr ?? planPr
+  const checkerStates = ({ repo, number }) => CHECKER_DIRS.map(name => optionalJson(join(common(), name, repo, `${number}.json`)))
+  const cycles = fact(CYCLES_SOURCE, () => codexCycles({ evidence, common, cap: caps.integration }))
+  const atCap = stage => (stage === 'integration' ? cycles.at_cap : stageBudget(evidence().run, runDir, stage, caps[stage]).exhausted) ?? null
+  const heads = fact('local branch, promotion, latest receipted pass, checker state and watcher rows; not a live read',
+    () => newestKnownHead({ evidence, clone, branch: lane.branch, label: lane.lane, rows, pr: boundPr(), checkerStates }))
+  const resultOf = value => () => { const pass = latestIntegration(evidence); return atNewestHead(heads, pass, () => value(pass)) }
+  const watched = fact(WATCH_SOURCE, () => prState(rows, boundPr()))
+  return {
+    slot: fact('plan.json lanes and retained_lanes, run.json outcome, promotion and directives, pr_state', () => slotState(evidence().run, watched, retained?.state)),
+    model: fact('runs/<run>/monitor.json agent_run_budget.reservations', () => implementingModel(runDir)),
+    newest_known_head: heads,
+    pr_state: watched,
+    ci: fact(`${PASS_SOURCE} payload.checks, required only`, resultOf(requiredChecks)),
+    review: fact(`${PASS_SOURCE} payload.verdict`, resultOf(reviewVerdict)),
+    findings: fact('runs/<run>/adjudications/*.json, run.json settlements and directives', () => findingCounts(evidence, policy, atCap)),
+    undecided: fact('receipted runs/<run>/passes against runs/<run>/adjudications and run.json directives', () => undecidedFindings(evidence())),
+    round_in_progress: fact('run.json receipts and runs/<run>/passes without an adjudication', () => roundInProgress(evidence, policy)),
+    codex_cycles: cycles,
+  }
+}
+
+// Every run any plan revision ever named, so a delivered lane stays counted.
+function slateCycles({ planDoc, root, slate, repoRoot, facts }) {
+  const source = `every run named in a plan revision: ${CYCLES_SOURCE}, else its last receipted pass`
+  const named = new Map(planDoc.revisions.flatMap(({ plan }) => [...plan.lanes, ...(plan.retained_lanes ?? []).map(entry => entry.lane)].map(lane => [lane.run_id, { plan, lane }])))
+  // A run that was handed off was dispatched even when nothing of it is left on disk; the fresh run of a reactivated lane need not be yet.
+  const handedOff = new Set(planDoc.revisions.flatMap(({ plan }) => (plan.retained_lanes ?? []).filter(entry => entry.state !== 'working').map(entry => entry.lane.run_id)))
+  const known = { charged: 0, exempt: 0, runs: 0 }
+  const unread = []
+  for (const [runId, { plan, lane }] of named) {
+    const runDir = join(root, 'runs', runId)
+    const spent = facts.get(runId)?.codex_cycles ?? fact(CYCLES_SOURCE, () => {
+      if (!handedOff.has(runId) && dispatchEvidence(root, slate, runId) === 'undispatched') return { not_ours: true }
+      // A run from before owner files is no other slate's (run-record.mjs assertRunOwner): the plan's word stands.
+      if (existsSync(join(runDir, 'owner-slate')) && !ownsRun(slate, lane, runDir)) return { not_ours: true }
+      return codexCycles({ evidence: once(() => runEvidence(runDir)), cap: optionalJson(join(runDir, 'policy.json'))?.rounds?.integration,
+        common: () => stateRoot(laneClone(plan, lane, runDir, repoRoot)).common })
+    })
+    if (spent.status === 'missing') unread.push({ run_id: runId, reason: spent.reason })
+    else if (!spent.not_ours) { // never dispatched, or counted by the slate that owns it
+      known.charged += spent.charged
+      known.exempt += spent.exempt
+      known.runs += 1
+    }
+  }
+  return unread.length > 0 ? { ...missing(source, `the cycles of ${unread.length} run(s) could not be read`), known, unread } : { ...known, source }
+}
+
+// What the plan alone holds against an undispatched issue. `readySet` also needs live
+// claims and issue states; none is known here, so an empty answer is never "ready".
+function planReadiness(plan, lane, provisioned) {
+  const key = issueKey(plan, lane.issue, itemRepository(plan, lane))
+  const live = Object.fromEntries(plan.issues.map(entry => [itemKey(plan, entry), { state: 'open', labels: [] }]))
+  const waiting = readySet(plan, { live, provisioned }).waiting.find(entry => entry.issue === key)
+  if (!waiting) throw new Error('nothing in the plan holds it; live claims and issue states are read only by plan-revise.mjs ready')
+  return { state: 'waiting', reasons: waiting.reasons }
+}
+
+// The transition or answer that settled a saved request, or null. An answer is a
+// note that begins `answered <id>:`; no other text is read as one.
+function recordedAnswer(run, status) {
+  const transition = run.stage_transitions.find(entry => isLater(entry.entered_at, status.updated_at))
+  if (transition) return `the transition to ${transition.stage} at ${transition.entered_at}`
+  const note = (run.interventions ?? []).find(entry => entry.kind === 'asked' && isLater(entry.at, status.updated_at) && entry.note.startsWith(`answered ${status.request_id}:`))
+  return note ? `the recorded answer at ${note.at}` : null
+}
+
 function buildCheckpoint(ctx, plan, planDoc, planFile, blockers) {
   const { summary, lane, run, runDir, monitor, facts, active, retained, retainedState } = ctx
+  const { slot, codex_cycles: codexBudget } = summary.facts
   const profile = plan.lane_profiles?.find(entry => entry.lane === lane.lane)?.policy
-  const policy = profile ?? retained?.policy ?? plan.policy
+  const policy = lanePolicy(plan, lane, retained)
   const policySource = profile ? 'plan.lane_profiles' : retained ? 'plan.retained_lanes' : 'plan.policy'
   const caps = policy?.caps ?? {}
   const planItems = fenceItems(effectiveFence({ fence: lane.fence ?? [], expansions: lane.expansions ?? [] }))
@@ -134,7 +469,7 @@ function buildCheckpoint(ctx, plan, planDoc, planFile, blockers) {
   const budgets = {
     challenge: stageBudget(run, runDir, 'challenge', caps.challenge),
     review: stageBudget(run, runDir, 'review', caps.review),
-    integration: missing('caps.integration (policy)', 'integration cycles are counted by the checker and exit engine, not a durable record this view reads'),
+    integration: codexBudget,
     remediation: missing('caps.remediation (policy)', 'remediation pushes are counted by the exit engine, not a durable record this view reads'),
     agent_runs: agentRunBudget(monitor?.agent_run_budget),
   }
@@ -160,7 +495,7 @@ function buildCheckpoint(ctx, plan, planDoc, planFile, blockers) {
   const wallClock = deadlineMs === null
     ? missing('run.json started_at + caps.wall_clock_min', 'no wall-clock ceiling resolved')
     : { started_at: run.started_at, wall_clock_min: wallMinutes, deadline: new Date(deadlineMs).toISOString().replace('.000Z', 'Z'),
-      expired: run.outcome === null && nowMs > deadlineMs, source: 'run.json started_at + caps.wall_clock_min' }
+      expired: slot.holds_working_slot === true && nowMs > deadlineMs, source: 'run.json started_at + caps.wall_clock_min' }
   if (wallClock.expired) condition('wall-clock-expired', { deadline: wallClock.deadline })
   // Approval scope: the dispatch-time brief must still agree with the current plan.
   if (facts) {
@@ -204,21 +539,28 @@ function buildCheckpoint(ctx, plan, planDoc, planFile, blockers) {
   const blocked = blockers.filter(entry => entry.run_id === summary.run_id)
   for (const entry of blocked) condition('resume-blocked', { reason: entry.reason })
   const pending = []
-  if (!historicalStageDisagrees && status?.state === 'decision-request') pending.push({ kind: 'decision-request', request_id: status.request_id, stage: status.stage, round: status.round, source: 'lane-status' })
+  const answer = status?.state === 'decision-request' ? recordedAnswer(run, status) : null
+  if (!historicalStageDisagrees && status?.state === 'decision-request' && answer === null) pending.push({ kind: 'decision-request', request_id: status.request_id, stage: status.stage, round: status.round, source: 'lane-status' })
   if (!historicalStageDisagrees && status?.state === 'blocked') pending.push({ kind: 'lane-blocked', stage: status.stage, round: status.round, summary: status.summary, source: 'lane-status' })
   for (const reservation of reservations) pending.push({ kind: 'unreconciled-reservation', event: reservation.event, action: reservation.action, expected_head: reservation.expected_head, source: 'monitor.json' })
-  if (retainedState === 'pending') pending.push({ kind: 'retained-lane-pending-fix', source: 'plan.retained_lanes' })
-  let next
-  if (summary.outcome !== null) {
+  if (slot.state === 'pending-fix') pending.push({ kind: 'retained-lane-pending-fix', source: 'plan.retained_lanes' })
+  const reconcile = { action: 'reconcile-reservation', detail: reservations.map(entry => entry.event).join(',') }
+  let next = afterEnd(summary.facts.pr_state)
+  if (next) { /* an ended pull request outranks whatever the lane last reported */ }
+  else if (slot.state === 'pending-fix') next = reservations.length > 0 ? reconcile : { action: 'reactivate-lane', detail: 'a fix request waits for the next Working slot' }
+  else if (summary.outcome !== null) {
     next = summary.pr ? { action: 'observe-pr', detail: `run ended (${summary.outcome}); the bound PR keeps a retained watcher spec` }
       : { action: 'none', detail: `run ended (${summary.outcome})` }
   } else if (directives.status === 'missing') next = { action: 'resolve-blocker', detail: `run.json directives[] cannot be replayed: ${directives.reason}` }
   else if (directives.cancelled !== null) next = { action: 'close-abandoned', detail: `workflow cancelled by directive #${directives.cancelled}` }
   else if (wallClock.expired) next = { action: 'report-deadline-blocker', detail: 'wall-clock ceiling passed' }
-  else if (reservations.length > 0) next = { action: 'reconcile-reservation', detail: reservations.map(entry => entry.event).join(',') }
+  else if (reservations.length > 0) next = reconcile
   else if (statusUnreliable) next = { action: 'verify-live-state', detail: 'saved lane status is stale, unverifiable or disagrees with run.json; re-read the live lane before acting' }
-  else if (status?.state === 'decision-request') next = { action: 'answer-decision-request', detail: status.request_id }
+  else if (status?.state === 'decision-request' && answer === null) next = { action: 'answer-decision-request', detail: status.request_id }
   else if (status?.state === 'blocked') next = { action: 'resolve-blocker', detail: status.summary }
+  else if (slot.state === 'parked' && plan.merge_queue?.length > 0 && itemKey(plan, plan.merge_queue[0], 'issue') === itemKey(plan, lane, 'issue') && !ctx.heldUp()) next = { action: 'take-queue-turn', detail: 'first in the merge queue: catch it up if it is behind, run the live handoff check, then promote it' }
+  else if (slot.state === 'parked') next = { action: 'await-merge-queue', detail: 'handed off without a Working slot; it waits for its place in the merge queue' }
+  else if (answer !== null) next = { action: 'await-lane', detail: `request ${status.request_id} was answered by ${answer}; the lane has not reported since` }
   else if (status?.state === 'handoff') next = { action: 'run-integration', detail: summary.pr ? `PR #${summary.pr.number}` : 'no PR bound yet' }
   else if (status?.state === 'done') next = { action: 'none', detail: 'lane reported done' }
   else if (status?.state === 'working') next = { action: 'await-lane', detail: `stage ${status.stage}, round ${status.round}` }
@@ -321,6 +663,30 @@ function main() {
   const planned = [...plan.lanes, ...(plan.retained_lanes ?? []).map(entry => entry.lane)]
   const retainedEntries = new Map((plan.retained_lanes ?? []).map(entry => [entry.lane.run_id, entry]))
   const issuesByKey = new Map(plan.issues.map(entry => [itemKey(plan, entry), entry]))
+  const rows = once(() => watcherRows(join(root, 'slates', slate, 'lane-watch.state')))
+  const factsByRun = new Map()
+  // The plan binds a draft pull request before the run record can (integration binds it).
+  const plannedPr = (issue, repo) => Number.isSafeInteger(issue?.pr) && issue.pr > 0
+    ? {
+        number: issue.pr,
+        url: typeof issue.url === 'string' && /\/issues\/[1-9][0-9]*\/?$/.test(issue.url)
+          ? issue.url.replace(/\/issues\/[1-9][0-9]*\/?$/, `/pull/${issue.pr}`)
+          : (repo ? `https://github.com/${repo}/pull/${issue.pr}` : null),
+      }
+    : null
+  // Whether a lane's pull request is out of draft: as the watcher last saw it, else by a promotion that any run of the
+  // lane recorded, because a fix can have given it a fresh run. Only one of a slate may be, so it holds up the others.
+  const outOfDraft = lane => {
+    const named = planDoc.revisions.flatMap(({ plan: past }) => [...past.lanes, ...(past.retained_lanes ?? []).map(entry => entry.lane)]).filter(entry => entry.lane === lane.lane)
+    const runs = [...new Map(named.map(entry => [entry.run_id, entry])).values()].flatMap(entry => {
+      const runDir = join(root, 'runs', entry.run_id)
+      try { return ownsRun(slate, entry, runDir) ? [readJson(join(runDir, 'run.json'), 'run record')] : [] } catch { return [] }
+    })
+    const repo = itemRepository(plan, lane)
+    const state = fact(WATCH_SOURCE, () => prState(rows, runs.findLast(run => run.pr)?.pr ?? plannedPr(issuesByKey.get(issueKey(plan, lane.issue, repo)), repo)))
+    return state.state === 'open' ? !state.draft : state.status === 'missing' && runs.some(run => recordedPromotion(run) !== null)
+  }
+  const provisioned = lane => ({ dispatched: true, undispatched: false })[dispatchEvidence(root, slate, lane.run_id)] ?? 'indeterminate'
   for (const lane of planned) {
     const runId = requireId('run-id', lane.run_id)
     const runDir = join(root, 'runs', runId)
@@ -333,14 +699,7 @@ function main() {
       title: issueEntry?.title ?? null,
       url: issueEntry?.url ?? null,
     }
-    const planPr = Number.isSafeInteger(issueEntry?.pr) && issueEntry.pr > 0
-      ? {
-          number: issueEntry.pr,
-          url: typeof issueEntry.url === 'string' && /\/issues\/[1-9][0-9]*\/?$/.test(issueEntry.url)
-            ? issueEntry.url.replace(/\/issues\/[1-9][0-9]*\/?$/, `/pull/${issueEntry.pr}`)
-            : (issueMeta.repo ? `https://github.com/${issueMeta.repo}/pull/${issueEntry.pr}` : null),
-        }
-      : null
+    const planPr = plannedPr(issueEntry, issueMeta.repo)
     const retainedState = retainedEntries.get(runId)?.state ?? null
     try {
       const activeFile = join(root, 'active', `${digest(lane.branch)}.json`)
@@ -349,15 +708,17 @@ function main() {
         if (retained.has(runId) || evidence === 'indeterminate') {
           throw new Error('missing run record with surviving dispatch evidence')
         }
-        result.undispatched.push({ lane: lane.lane, run_id: runId, issue: issueMeta })
+        result.undispatched.push({ lane: lane.lane, run_id: runId, issue: issueMeta,
+          readiness: fact('plan.json through plan-revise.mjs readySet, without live state', () => planReadiness(plan, lane, provisioned)) })
         continue
       }
+      // A lane refused below still states the facts that can be read, but only of a run proved to be its own.
+      let ours = false
+      try { ours = ownsRun(slate, lane, runDir) } catch { /* asked again below, once the run record itself is validated */ }
+      if (ours) factsByRun.set(runId, laneFacts({ plan, lane, retained: retainedEntries.get(runId), runDir, repoRoot, planPr, rows }))
       validateFile('run', runFile, runFile)
       const run = readJson(runFile, runFile)
-      if (run.run_id !== runId) throw new Error('run id differs from plan')
-      if (readFileSync(join(runDir, 'owner-slate'), 'utf8').trim() !== slate) throw new Error('run belongs to another slate')
-      const binding = readJson(join(runDir, 'branch.json'), 'branch binding')
-      if (binding.version !== 1 || binding.run_id !== runId || binding.branch !== lane.branch) throw new Error('branch binding differs from plan')
+      if (!ownsRun(slate, lane, runDir)) throw new Error('run belongs to another slate')
       const active = optionalJson(activeFile)
       const generation = active?.run_id === runId ? active.generation : null
       if (run.outcome === null && (!active || active.run_id !== runId || active.branch !== lane.branch ||
@@ -373,10 +734,11 @@ function main() {
         generation, branch: lane.branch, pr: run.pr, plan_pr: planPr, outcome: run.outcome,
         promotion: run.promotion ? { head: run.promotion.head, promoted_at: run.promotion.promoted_at } : null,
         retained_state: retainedState,
+        facts: factsByRun.get(runId),
         unreconciled_reservations: monitor?.actions.filter(action => action.state === 'reserved') ?? [],
         lane_status: null, lane_status_freshness: null, local_branch_head: null, brief: null }
       result.lanes.push(summary)
-      const ctx = { summary, lane, run, runDir, monitor, facts: null, active, root, slate, nowMs,
+      const ctx = { summary, lane, run, runDir, monitor, facts: null, heldUp: () => planned.some(other => other.lane !== lane.lane && outOfDraft(other)), active, root, slate, nowMs,
         retained: retainedEntries.get(runId), retainedState: retainedEntries.get(runId)?.state }
       contexts.push(ctx)
       if (run.outcome === null || run.pr) {
@@ -444,8 +806,36 @@ function main() {
       if (run.pr) statusArgs.push('--pr', `${lane.lane}=${run.pr.number}`)
       deadlines.push(facts.deadline)
     } catch (error) {
-      result.blockers.push({ lane: lane.lane, run_id: runId, issue: issueMeta, reason: error.message })
+      result.blockers.push({ lane: lane.lane, run_id: runId, issue: issueMeta, reason: error.message,
+        ...(factsByRun.has(runId) ? { facts: factsByRun.get(runId) } : {}) })
     }
+  }
+  // Open deliveries the plan binds to an issue or queues, with no lane entry to carry them.
+  const laneIssues = new Set(planned.map(lane => issueKey(plan, lane.issue, itemRepository(plan, lane))))
+  const queued = new Map((Array.isArray(plan.merge_queue) ? plan.merge_queue : []).map(entry => [itemKey(plan, entry, 'issue'), entry]))
+  result.deliveries_without_lane = plan.issues.filter(entry => entry.verdict !== 'done' && !laneIssues.has(itemKey(plan, entry)) &&
+    (Number.isSafeInteger(entry.pr) || queued.has(itemKey(plan, entry)))).map(entry => {
+    const repo = itemRepository(plan, entry) ?? null
+    const pr = plannedPr({ ...entry, pr: entry.pr ?? queued.get(itemKey(plan, entry)).pr }, repo)
+    const state = fact(WATCH_SOURCE, () => prState(rows, pr))
+    return { issue: { number: entry.number, repo, title: entry.title, url: entry.url }, verdict: entry.verdict, pr,
+      pr_state: state, next: afterEnd(state) ?? { action: 'check-delivery' }, source: 'plan.json issues[].pr and merge_queue' }
+  })
+  // Recorded, not live: dispatch admission reads claims and pull requests from GitHub.
+  const recordedCounts = () => {
+    const unread = result.blockers.find(entry => !result.lanes.some(item => item.run_id === entry.run_id)) ?? result.lanes.find(entry => entry.facts.slot.status === 'missing')
+    if (unread) throw new Error(`lane ${unread.lane} could not be read`)
+    const keyOf = entry => issueKey(plan, entry.issue.number, entry.issue.repo ?? undefined)
+    const working = result.lanes.filter(entry => entry.facts.slot.holds_working_slot)
+    const deliveries = [...result.lanes.filter(entry => entry.pr ?? entry.plan_pr).map(entry => ({ key: keyOf(entry), state: entry.facts.pr_state })),
+      ...result.deliveries_without_lane.map(entry => ({ key: keyOf(entry), state: entry.pr_state }))]
+    // A delivery the watcher saw end is not in flight, whatever the plan still says of it.
+    const ended = new Set(deliveries.filter(entry => afterEnd(entry.state)).map(entry => entry.key))
+    const handedOff = plan.issues.filter(entry => entry.verdict === 'handed-off').map(entry => itemKey(plan, entry))
+    const inFlight = new Set([...deliveries.map(entry => entry.key), ...handedOff, ...queued.keys()]
+      .filter(key => !ended.has(key) && issuesByKey.has(key) && issuesByKey.get(key).verdict !== 'done'))
+    for (const entry of working) inFlight.add(keyOf(entry))
+    return { working: working.length, in_flight: inFlight.size }
   }
   for (const ctx of contexts) {
     try {
@@ -463,6 +853,8 @@ function main() {
     evaluated_at: new Date(nowMs).toISOString().replace('.000Z', 'Z'),
     started_at: planDoc.revisions[0]?.at ?? null,
     issues: { total: plan.issues.length, done: plan.issues.filter(entry => entry.verdict === 'done').length },
+    recorded_counts: fact('plan.json, run.json outcomes and promotions', recordedCounts),
+    codex_cycles: slateCycles({ planDoc, root, slate, repoRoot, facts: factsByRun }),
     plan: { seq: planDoc.revisions.at(-1).seq, digest: planDoc.revisions.at(-1).digest, revisions: planDoc.revisions.length, source: planFile,
       repo: plan.repo ?? null,
       base_sha: plan.base_sha, input: plan.input ?? null, rigor: plan.policy?.rigor, caps: plan.policy?.caps, breadth: normalizeBreadth(plan.policy?.breadth),
