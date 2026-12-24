@@ -282,9 +282,11 @@ The registry invocation is the role's evidence source, not itself a result
 envelope: the dispatched role binds that output to the supplied run, scope,
 round, slot, and producer identity and returns `result.challenger` or
 `result.reviewer`. **The role agents assemble the pass for every
-`labelled-text` finder — all of the Codex finders today.** A finder is
-unavailable only where the harness can neither dispatch that role nor run a
-runner whose envelope mode publishes for it; the orchestrator never fabricates
+`labelled-text` finder — all of the Codex finders today.** A finder of another
+kind than `agent` is unavailable only where the harness can neither dispatch
+that role nor run a runner whose envelope mode publishes for it. An `agent`
+finder is unavailable where its runner says so, and for a change that touches
+one of the paths listed below. The orchestrator never fabricates
 runtime-attested envelope data. A result is one complete envelope, whoever
 assembled it: the role agent, or a runner that builds it around a finder's
 payload. A bare payload is not a result. The finder never validates its own
@@ -326,6 +328,33 @@ writes `run.json`**. **Codex envelope mode currently fails closed**:
 `codex exec review` answers in prose and ignores the in-prompt schema, so it
 publishes no pass, and Codex slots stay with the role agents until
 harmon-devkit#1365 delivers a schema-enforcing, approval-never path.
+
+**An `agent` finder always runs through its runner.** Dispatch it with
+`scripts/stage-review.sh <stage> --finder <slug> --policy <record>/policy.json`
+and the envelope flags above; `--tier` is the tier that `policy.json`
+`finder_models` resolves for that finder, which may be below the role's. It
+runs only with the envelope flags. The runner takes the finder's harness,
+family and prompt file from the registry at the merge base, never from the
+checkout, and drives `antigravity` and `claude-code`. It writes its envelope to
+`<record>/candidates/`, not to `passes/`: give that file to the receipt, and a
+refused one leaves the slot free. A line that starts with `unavailable:` means
+that no review ran: apply the retry and fallback rules, and never run the
+finder on another harness. A fallback that stands in for it names it as
+`--slot`.
+
+The dispatcher, the runner and their libraries are the reviewed checkout's own,
+as for the Copilot finder. So before you dispatch an `agent` finder, look at the
+changed paths (`git diff --name-only <base>...<head>`): if the change touches
+`.devflow.toml`, `agent-registry.json`, `Taskfile.yml`, `taskfiles/`,
+`scripts/stage-review.sh`, `scripts/finder-review.sh`, `scripts/lib/` or the
+`dev-flow-support` package, the finder counts as unavailable, and the fallback
+rules above decide. There is no retry for such a change, because a retry would
+start the changed runner; go straight to the fallback chain. The runner refuses
+such a change too, but by then it is the changed runner that decides. Nothing
+else takes the finder's slot under its name: the receipt refuses a pass of an
+`agent` finder from any other producer than the one `policy.json` resolved for
+it. This look is about commits; the runner itself refuses a checkout with
+uncommitted or untracked files.
 
 **Append the pass receipt, then verify.** One command decides whether a pass
 is accepted: `dev-flow-support/assets/run-record.mjs receipt`, run by the owner

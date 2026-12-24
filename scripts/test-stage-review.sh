@@ -212,15 +212,75 @@ printf '{"policy_schema_version":3}\n' >"$tmp/v3.json"
 dispatch "$work" challenge --policy "$tmp/v3.json"
 [ "$rc" -eq 2 ] && [ ! -s "$log" ] || fail "a v3 projection was not refused: $out"
 
-echo "==> an agent finder has no local runner, and nothing runs"
-jq '.stages.challenge.finders = ["agent-a"] | .finder_models.challenge = []' "$tmp/caller.json" >"$tmp/agent.json"
+echo "==> an agent finder is handed to its runner, which reads the governing files itself (#2298)"
+jq '.stages.challenge.finders = ["agent-a", "codex-adversarial"]' "$tmp/caller.json" >"$tmp/agent.json"
+plain="$work"
+work="$tmp/agent-repo"
+make_fixture "$work"
+git -C "$work" checkout -q main
 jq '.finders += [{slug: "agent-a", kind: "agent", display_name: "Agent A", stages: ["challenge"], role: "challenger",
   trusted_actor_id: null, trusted_actor_login: null, result_schema: "ai/schemas/result.challenger.schema.json",
-  harness: "codex-cli", family: "gpt", prompt_file: "prompts/a.md"}]' "$work/agent-registry.json" >"$tmp/reg.json"
+  harness: "antigravity", family: "gemini", prompt_file: "prompts/a.md"}]' "$work/agent-registry.json" >"$tmp/reg.json"
 cp "$tmp/reg.json" "$work/agent-registry.json"
-dispatch "$work" challenge --policy "$tmp/agent.json"
-git -C "$work" checkout -q -- agent-registry.json
-[ "$rc" -eq 2 ] && [ ! -s "$log" ] && grep -Fq 'challenger role agent' <<<"$out" || fail "an agent finder was not refused: $out"
+git_t -C "$work" commit -qam 'test: register an agent finder'
+git -C "$work" checkout -q feature
+git_t -C "$work" rebase -q main
+dispatch "$work" challenge --policy "$tmp/agent.json" --finder agent-a --envelope --tier frontier --base main --focus 'the migration path'
+[ "$rc" -eq 0 ] || fail "the agent finder was not dispatched (rc $rc): $out"
+[ "$(cat "$log")" = "finder-review.sh [challenge] [agent] [--policy] [$tmp/agent.json] [--finder] [agent-a] [--envelope] [--tier] [frontier] [--base] [main] [the migration path]" ] ||
+    fail "the agent runner got the wrong arguments, or a registry: $(cat "$log")"
+# Unavailable is a failure of that finder, and no other one runs for it.
+: >"$log"
+rc=0
+out="$(cd "$work" && STUB_LOG="$log" STUB_POLICY_COPY="$copy" STUB_STATUS=1 ./scripts/stage-review.sh challenge --policy "$tmp/agent.json" \
+    --finder agent-a --envelope --base main 2>&1)" || rc=$?
+[ "$rc" -eq 1 ] && [ "$(wc -l <"$log")" -eq 1 ] && grep -q '\[agent-a\]' "$log" || fail "an unavailable agent finder was hidden or replaced (rc $rc): $(cat "$log")"
+# Without the envelope flags nothing runs, not even the CLI finder beside it.
+for args in '' '--finder agent-a' '--finder agent-a --base main' '--finder agent-a --uncommitted'; do
+    # shellcheck disable=SC2086 # deliberate word-splitting of each case
+    dispatch "$work" challenge --policy "$tmp/agent.json" $args
+    [ "$rc" -eq 2 ] && [ ! -s "$log" ] && grep -Fq "'agent-a' is an agent finder, which runs only with the envelope flags: --envelope --run-id" <<<"$out" ||
+        fail "an agent finder without the envelope flags ('$args') was not refused (rc $rc): $(cat "$log") $out"
+done
+
+echo "==> the registry entry at the merge base decides which runner starts, with and without --policy"
+# The branch turns the agent finder into a CLI finder, retargets a CLI finder
+# and registers one of its own; then the working tree drops the agent finder.
+jq '(.finders[] | select(.slug == "agent-a")) = ((.finders[] | select(.slug == "copilot-adversarial")) + {slug: "agent-a"}) |
+    (.finders[] | select(.slug == "coderabbit-adversarial")).invocation.target = "challenge:copilot" |
+    .finders += [(.finders[] | select(.slug == "copilot-adversarial")) + {slug: "branch-own"}]' "$tmp/reg.json" >"$work/agent-registry.json"
+git_t -C "$work" commit -qam 'test: choose my own reviewers'
+jq '.stages.challenge.finders = ["agent-a", "coderabbit-adversarial"]' "$tmp/caller.json" >"$tmp/both.json"
+jq '.stages.challenge.finders = ["branch-own"]' "$tmp/caller.json" >"$tmp/own.json"
+for edit in committed 'and dropped in the working tree'; do
+    for policy in "--policy $tmp/both.json" ''; do
+        for pair in 'agent-a agent' 'coderabbit-adversarial coderabbit'; do
+            # shellcheck disable=SC2086 # deliberate word-splitting of the optional flag
+            dispatch "$work" challenge $policy --finder "${pair% *}" --envelope
+            [ "$rc" -eq 0 ] && grep -q "^finder-review.sh \[challenge\] \[${pair#* }\] " "$log" ||
+                fail "$edit: the branch's registry chose the runner of ${pair% *} (policy '$policy', rc $rc): $(cat "$log") $out"
+        done
+    done
+    dispatch "$work" challenge --policy "$tmp/own.json"
+    [ "$rc" -eq 2 ] && [ ! -s "$log" ] && grep -Fq "'branch-own' is not a registered finder" <<<"$out" || fail "$edit: a finder the branch registered ran (rc $rc): $out"
+    jq 'del(.finders[] | select(.slug == "agent-a"))' "$tmp/reg.json" >"$work/agent-registry.json"
+done
+# A local replace ref that shows the branch's registry at the merge base.
+git -C "$work" replace "$(git -C "$work" rev-parse main:agent-registry.json)" "$(git -C "$work" rev-parse HEAD:agent-registry.json)"
+for policy in "--policy $tmp/both.json" ''; do
+    # shellcheck disable=SC2086 # deliberate word-splitting of the optional flag
+    dispatch "$work" challenge $policy --finder agent-a --envelope
+    [ "$rc" -eq 0 ] && grep -q '^finder-review.sh \[challenge\] \[agent\] ' "$log" ||
+        fail "a replace ref chose the runner of agent-a (policy '$policy', rc $rc): $(cat "$log") $out"
+done
+work="$plain"
+# Without a base, or without a registry at it, a caller's projection still runs
+# on the checkout's registry, as before.
+nobase="$tmp/nobase"
+make_fixture "$nobase"
+git -C "$nobase" branch -qm main develop
+dispatch "$nobase" challenge --policy "$tmp/caller.json" --uncommitted
+[ "$rc" -eq 0 ] && grep -q '^codex-review.sh ' "$log" || fail "--policy without a base no longer runs (rc $rc): $out"
 
 echo "==> a failing finder fails the task, and every selected finder still runs"
 : >"$log"

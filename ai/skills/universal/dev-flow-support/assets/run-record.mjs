@@ -3525,7 +3525,17 @@ function admitPass(record, envelope, runDir) {
   // deprecated alias `local`); rank it in the spelling the run's ladder declares.
   const order = Array.isArray(resolution?.tier_order) ? resolution.tier_order : null
   const resolvedTier = resolution?.roles?.[role]?.tier
-  if (order !== null && typeof resolvedTier === 'string' && order.includes(resolvedTier) &&
+  // An agent finder (harmon-devkit#2298) is admitted, at every tier, only as the
+  // producer this run's own policy resolved for it: harness, model and tier, in
+  // its own slot as a primary or in a primary's as a fallback.
+  const own = [resolution?.finder_models?.[stage]].flat().find((entry) => entry?.kind === 'agent' && entry.finder === envelope.payload.finder)
+  if (own !== undefined) {
+    const { harness, model, tier } = envelope.producer ?? {}
+    const ownSlot = own.slot === 'primary' ? slot === own.finder : own.slot === 'fallback' && resolution.stages?.[stage]?.finders?.includes(slot)
+    if (!ownSlot || order === null || own.model === null || harness !== own.harness || model !== own.cli_model || canonicalTier(tier, order) !== canonicalTier(own.tier, order)) {
+      refuse(`${harness}, ${model} at tier ${tier} in slot ${slot} is not the producer this run's policy resolved for agent finder ${own.finder}`)
+    }
+  } else if (order !== null && typeof resolvedTier === 'string' && order.includes(resolvedTier) &&
       !(order.indexOf(canonicalTier(envelope.producer?.tier, order)) >= order.indexOf(resolvedTier))) {
     refuse(`its producer tier ${JSON.stringify(envelope.producer?.tier)} is below the run's resolved ${role} tier ${resolvedTier}`)
   }

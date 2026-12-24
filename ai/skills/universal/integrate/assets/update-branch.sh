@@ -65,6 +65,11 @@
 #   Without --record, or when the record cannot classify a state, every state
 #   is guarded as required. A relaxation also requires a --state for every
 #   required finder (17 required-state-missing otherwise).
+#   Where --record names a run that ended by promotion, every call proves each
+#   required review again, from its --state, instead of asking for a receipt a
+#   closed run cannot take (harmon-devkit#2580). Run it from a checkout that
+#   holds the commits. A refusal (17) carries a promoted-* token, or
+#   required-state-missing, and names the next step.
 #   Absent state means no open cycle and prints a one-line notice.
 #   Omitting --state preserves legacy behaviour without this ordering guard.
 #   Pass --state only once this run has reserved its own cycle (the state's
@@ -105,10 +110,12 @@
 #   12  stale head — the head is not the one captured (expected_head_sha
 #       refused, or a re-read shows another head), or it moved to a head that
 #       is not GitHub's catch-up. A newer push: re-read the PR and re-run the
-#       gate. Never a reason to fall back to a local merge.
+#       gate. Never a reason to fall back to a local merge. Also a draft status
+#       that changed during the proof of a promoted run (draft-changed).
 #   13  indeterminate — the head was still unmoved when the wait ended, or a
 #       response could not be read. The request may still be pending: stop
-#       and report, never request again.
+#       and report, never request again. Only where the detail says that no
+#       GitHub write was made was nothing requested, and the call can be repeated.
 #   14  retarget — `baseRefName` is not the captured base. `base-retargeted`
 #       applies; nothing is merged against the new base.
 #   15  not a draft — the PR is ready for review, before the request or
@@ -122,12 +129,13 @@
 #       open. Never the fallback: stop and report (for a fork, ask for
 #       maintainer edits).
 #   17  unsettled cycle — a required finder's --state does not record a
-#       settled clean cycle for this PR/head, any --state cannot be read, an
-#       advisory cycle is not yet terminal, or an advisory relaxation lacks a
-#       required finder's state. For a required cycle run a final checker
-#       `check` first; an advisory cycle waits for its own finder's terminal
-#       completion signal or its finder's documented settlement. No GitHub
-#       write was made. Never a local-merge fallback.
+#       settled clean cycle for this PR/head, any --state or a given --record
+#       cannot be read, an advisory cycle is not yet terminal, or an advisory
+#       relaxation lacks a required finder's state. For a required cycle run a
+#       final checker `check` first; an advisory cycle waits for its own
+#       finder's terminal completion signal or its finder's documented
+#       settlement. Under a promoted run also a review that is not proved
+#       again. No GitHub write was made. Never a local-merge fallback.
 
 set -euo pipefail
 
@@ -148,6 +156,8 @@ Rebase is refused. A non-draft PR requires --maintainer-requested or
 A run-owned cycle attesting --head needs a final clean checker check and an
 admitted clean receipt. Admit a clean replay on that head before catch-up if
 the cycle has only a findings receipt.
+A run that ended by promotion takes no new receipt. Every catch-up under it
+needs the --state of each required reviewer and proves its review again.
 When state attests --head or --record is given, previous-run state requires a
 terminal, strictly validated run binding the same PR with its terminal review receipted.
 Callers should pass --state once per configured PR-side finder; repeats guard
@@ -219,7 +229,10 @@ while [ "$#" -gt 0 ]; do
         [ "$#" -ge 2 ] || usage
         case "$1" in
         --repo) repo=$2 ;;
-        --record) record_dir=$2 ;;
+        --record)
+            [ -n "$2" ] || refuse "--record requires a run directory"
+            record_dir=$2
+            ;;
         --issue) issue=$2 ;;
         --pr) pr=$2 ;;
         --head) head=$2 ;;
@@ -257,6 +270,9 @@ valid_sha "$head" || refuse "--head must be a 40-hex commit SHA"
 valid_uint "$wait_sec" || refuse "--wait must be a non-negative integer"
 valid_uint "$interval_sec" || refuse "--interval must be a non-negative integer"
 [ -z "$issue" ] || grep -Eq '^[1-9][0-9]*$' <<<"$issue" || refuse "--issue must be a positive integer"
+# A record that was named and cannot be read must not pass for an open run.
+[ -z "$record_dir" ] || jq -se 'length == 1 and (.[0] | type == "object" and (.run_id | type == "string" and length > 0))' "$record_dir/run.json" >/dev/null 2>&1 ||
+    finish record-unreadable 17 "--record ${record_dir} holds no readable run record (run.json) — pass the run's own directory; no GitHub write was made"
 
 if [ "$queue_head_upkeep" -eq 1 ]; then
     printf 'update-branch: queue-head-upkeep: %s\n' "$queue_head_reason" >&2
@@ -324,11 +340,24 @@ if [ -n "$record_dir" ] && [ "$state_count" -gt 0 ]; then
     fi
 fi
 
+# A run that ended by promotion takes no further receipt (harmon-devkit#2580).
+# Its required reviews wait for the live pull request, and are proved below it.
+promoted_run=0
+if [ -n "$record_dir" ] && jq -e '.outcome == "ready-for-review" or .promotion != null' "$record_dir/run.json" >/dev/null 2>&1; then
+    promoted_run=1
+fi
+promoted_states=()
+
 relaxed=0
 supplied_finders='[]'
 for checker_state in ${checker_states[@]+"${checker_states[@]}"}; do
     if [ ! -e "$checker_state" ] && [ ! -L "$checker_state" ]; then
         printf 'update-branch: no-cycle-state: guard found no cycle state at %s\n' "$checker_state" >&2
+        continue
+    fi
+    slug="$(state_finder "$checker_state")" || slug=
+    if [ "$promoted_run" -eq 1 ] && [ "$(jq -r --arg s "$slug" '.[$s] // "required"' <<<"$finder_classes")" = required ]; then
+        promoted_states+=("$checker_state")
         continue
     fi
     # Structure binds every state, advisory or not: a foreign, malformed or
@@ -341,7 +370,6 @@ for checker_state in ${checker_states[@]+"${checker_states[@]}"}; do
     ' "$checker_state" >/dev/null 2>&1; then
         finish unsettled-cycle 17 "checker state does not record a settled clean cycle for ${repo}#${pr} at ${head} — run a final checker check first, then catch up; no GitHub write was made"
     fi
-    slug="$(state_finder "$checker_state")" || slug=
     finder_class=required
     if [ "$classified" -eq 1 ] && [ -n "$slug" ]; then
         finder_class="$(jq -r --arg s "$slug" '.[$s] // "required"' <<<"$finder_classes")"
@@ -408,8 +436,9 @@ for checker_state in ${checker_states[@]+"${checker_states[@]}"}; do
     fi
 done
 # An advisory relaxation is earned only alongside every required finder's
-# own guard: omitting a required state cannot leave it unchecked.
-if [ "$relaxed" -eq 1 ]; then
+# own guard: omitting a required state cannot leave it unchecked. The proof of
+# a promoted run asks for every required state by itself.
+if [ "$relaxed" -eq 1 ] && [ "$promoted_run" -eq 0 ]; then
     missing="$(jq -rn --argjson req "$required_finders" --argjson got "$supplied_finders" \
         '[$req[] | select(. as $r | $got | index($r) | not)] | join(", ")')"
     [ -z "$missing" ] ||
@@ -519,6 +548,63 @@ base_oid="$(read_base_tip)" ||
     finish indeterminate 13 "cannot read the tip of ${base} from refs/heads/${base}"
 valid_sha "$base_oid" ||
     finish indeterminate 13 "the tip of ${base} is not a commit SHA"
+
+# A promoted run's review is proved again on every call, before the first write:
+# the record's half, then the checker's own `check --read-only`, as in
+# readiness-gate.sh. It scans the live findings and, from the first carry on,
+# derives both diff identities afresh. A diff that the base alone changed is
+# caught by the carry after that catch-up, on the first call and on later ones.
+# Both halves read one private copy of each state and write nothing.
+if [ "$promoted_run" -eq 1 ]; then
+    proof_dir="$(mktemp -d -t update-branch-proof-XXXXXX)"
+    trap 'rm -rf "$proof_dir"' EXIT
+    again="repeat the call, and if it fails the same way again, stop for owner recovery"
+    if ! node "$ub_script_dir/../../dev-flow-support/assets/lib/integrator-review-authority.mjs" require-promoted-catch-up \
+        "$record_dir" "$repo" "$pr" "$head" "$proof_dir" ${promoted_states[@]+"${promoted_states[@]}"} >"$proof_dir/live" 2>"$proof_dir/said"; then
+        # Only the module's own answer names a refusal, never what node printed when it died.
+        proof_error="$(tail -n 1 "$proof_dir/said" | grep -E '^(promoted-[a-z-]+|required-state-missing|unsettled-cycle): ' || echo "promoted-check-unread: the record check stopped without an answer; ${again}")"
+        finish "${proof_error%%:*}" 17 "${proof_error#*: } — no GitHub write was made"
+    fi
+    fetch_hint="git fetch <remote of ${repo}> ${base} refs/pull/${pr}/head"
+    while IFS=$'\t' read -r checker_state actor_id; do
+        git rev-parse --git-dir >/dev/null 2>&1 ||
+            finish promoted-commits-missing 17 "the helper was started outside a Git checkout — start it again from the checkout that holds the commits (the lane's worktree); no GitHub write was made"
+        missing=
+        for commit in $(jq -r --arg head "$head" '[$head, .head, .carry.from_head, .last_reviewed_base_sha] | map(select(type == "string")) | unique | .[]' "$checker_state"); do
+            git --no-replace-objects cat-file -e "${commit}^{commit}" 2>/dev/null || missing="${missing} ${commit}"
+        done
+        [ -z "$missing" ] ||
+            finish promoted-commits-missing 17 "cannot prove the review here: this checkout lacks${missing} — run \`${fetch_hint}\` in it, then repeat the call; no GitHub write was made"
+        check_rc=0
+        check_out="$("$timeout_bin" -k 1 180 "$ub_script_dir/check-codex-cloud-review.sh" check --read-only --state "$checker_state" \
+            --run-id "$(jq -r '.run_id' "$record_dir/run.json")" --repo-dir . --actor-id "$actor_id" 2>&1 </dev/null)" || check_rc=$?
+        check_detail="$(jq -r '"\(.status): \(.detail)"' <<<"$check_out" 2>/dev/null)" || check_detail=
+        check_detail="${check_detail:-$(tr '\n' ' ' <<<"$check_out")}"
+        [ "$check_rc" -ne 2 ] || [ "$(git rev-parse --is-shallow-repository 2>/dev/null)" != true ] || check_detail="${check_detail} (the checkout the helper was started in is shallow)"
+        case "$check_rc:$check_detail" in
+        0:*) ;;
+        10:*) finish promoted-findings-unsettled 17 "the review that promoted this pull request has an unsettled finding: ${check_detail} — settle it, or return the pull request to draft if it needs a change; no GitHub write was made" ;;
+        14:*) finish refused 16 "PR #${pr} closed while its review was checked: ${check_detail}" ;;
+        *:head-changed:*) finish stale-head 12 "the PR head moved while its review was checked: ${check_detail} — a newer push; re-run the gate" ;;
+        # Neither a failed read nor an unfit checkout says anything about the review.
+        16:* | 124:* | 137:* | *"read failed"* | *"moved while"*) finish promoted-check-unread 17 "the live check of the review did not finish (exit ${check_rc}): ${check_detail} — nothing was sent to GitHub; ${again}" ;;
+        *"is shallow"*) finish promoted-checkout-outdated 17 "the live check cannot run from a shallow clone (exit ${check_rc}): ${check_detail} — nothing was sent to GitHub; complete it with \`git fetch --unshallow\`, then repeat the call" ;;
+        *"info/grafts"*) finish promoted-checkout-outdated 17 "the live check cannot run from a checkout with overridden history (exit ${check_rc}): ${check_detail} — nothing was sent to GitHub; use a clean checkout or remove that info/grafts file, then repeat the call" ;;
+        19:* | *"asset freshness"* | *"not in the object database"*) finish promoted-checkout-outdated 17 "the live check cannot run from this checkout (exit ${check_rc}): ${check_detail} — nothing was sent to GitHub; run \`${fetch_hint}\`, fast-forward the checkout that holds this helper with \`git -C ${ub_script_dir} merge --ff-only <remote>/${base}\` (a lane's worktree to the pull request's head instead), then repeat the call" ;;
+        *) finish promoted-review-unproven 17 "the checker does not prove the review for ${head} (exit ${check_rc}): ${check_detail} — resolve what it reports; if the change or its history moved, return the pull request to draft and get a fresh review under a follow-up run; no GitHub write was made" ;;
+        esac
+    done <"$proof_dir/live"
+    rm -rf "$proof_dir"
+    # The proof can take minutes, and the expected head does not guard the base.
+    before="$(read_pr)" || finish indeterminate 13 "cannot read PR #${pr} again after the proof — no GitHub write was made; ${again}"
+    current_state="$(field "$before" state)" && current_base="$(field "$before" baseRefName)" && current_head="$(field "$before" headRefOid)" &&
+        current_draft="$(jq -er '.isDraft | select(type == "boolean") | tostring' <<<"$before")" ||
+        finish indeterminate 13 "the PR read after the proof is incomplete — no GitHub write was made; ${again}"
+    [ "$current_state" = OPEN ] || finish refused 16 "PR #${pr} became ${current_state} during the proof"
+    [ "$current_base" = "$base" ] || finish retarget 14 "the PR base became ${current_base} during the proof, not the captured ${base} — base-retargeted applies"
+    [ "$current_head" = "$head" ] || finish stale-head 12 "the PR head became ${current_head} during the proof — a newer push; re-run the gate"
+    [ "$current_draft" = "$is_draft" ] || finish draft-changed 12 "isDraft became ${current_draft} during the proof — another run may own the PR now; re-read it and re-run the gate"
+fi
 
 if [ "$is_cross_repo" = true ]; then
     if [ "$is_draft" = false ]; then
