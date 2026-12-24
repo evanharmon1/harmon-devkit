@@ -786,8 +786,13 @@ captured `local_branch_head`; an unavailable local head cannot attest a status.
 Watcher arguments bind the conductor's registry path and immutable kickoff
 revision through `--registry` and `--registry-revision`, independent of the tool
 checkout and subsequent registry edits. Watched runs must retain matching active
-pointers with the same registry revision. A terminal PR whose pointer has been
-retired cannot supply that evidence and blocks watcher reconstruction; its
+pointers with the same registry revision. A promotion retires the pointer of its
+run, so a run with a recorded promotion and no pointer is no blocker: its pull
+request is watched under the revision of the other lanes. When no watcher command
+is given, because a lane is blocked or no lane names a revision, `unwatched` lists
+every promoted pull request not seen ended, with the reason. Watch those yourself. Any
+other terminal PR whose pointer has been retired cannot supply that evidence and
+blocks watcher reconstruction; its
 summary remains available. Different pinned revisions also block a shared watcher.
 A missing run record is
 undispatched only when no dispatch evidence survives; retained lanes, attempt
@@ -875,17 +880,40 @@ the reason, and takes no other fact with it:
   directive holds, also when the stage has moved on or the round was exhausted.
 - `round_in_progress` (a received round that is not adjudicated, with its number
   of findings), `model` (the implementer named by the agent-run reservation),
-  `pr_state` (open, closed or merged, as the watcher last saw it) and `slot`
-  (`working`, `parked`, `promoted`, `pending-fix` or `ended`; a lane that was
-  reactivated for a fix is `working` again).
+  `pr_state` (open, closed or merged, as the watcher last read it in full) and `slot`
+  (`working`, `parked`, `promoted`, `back-in-draft`, `pending-fix` or `ended`; a
+  lane that was reactivated for a fix is `working` again). `back-in-draft` is a
+  promoted pull request that the watcher read as a draft more than two minutes
+  after the promotion: it waits for a live check, not for a merge.
+- `pane`: what the watcher saw in the pane of the lane's current attempt: its
+  stall flag with the threshold that the pane has exceeded, an approval prompt, a reached
+  usage limit. The watcher's state file names the agent, nonce, branch and lane
+  label of each pane it observes (the reader contract at the top of
+  `assets/lane-watch.sh`). The fact is missing while the watcher is not healthy,
+  when no pane is observed for this attempt (a `cloud` spec has none), when the
+  agent is gone, and when the pane last changed before the run started.
+
+The rollup states `watcher_health`: `healthy` with a heartbeat newer than twice
+the watcher's own interval (at least two minutes), else `stale`; `unknown` when
+the watcher has ended, as it does on every question, block and handoff, or is of
+an older version; missing without a heartbeat or with one later than the
+evaluation instant. A watcher that was killed hard still reads `healthy` until two
+intervals have passed. Its
+`cards` list the conditions that ask for you, most urgent first: a lane that
+reported `blocked`; an open question, or a pane that waits for input; an open P0
+or P1 in a stage at its cap; a passed deadline; a stall; a reached usage limit. A
+stall and a passed deadline need a Working slot, and a lane that waits for an
+answer has no stall beside it. A saved question or block counts
+when it names the current head and stage. A lane whose pull request has ended or
+whose workflow was cancelled has no card, because `next` says what is left.
 
 A pull request the watcher saw end is no longer in flight, and it decides `next`:
 `record-merge` after a merge, `maintainer-decision` after a close without one. A
 fix request the plan still holds is then no `pending-fix` any more, nor is it
 one after the workflow was cancelled. Before a fix, an open reservation is
 reconciled. A parked lane waits (`await-merge-queue`) unless it is the first entry
-of the merge queue and no other lane's pull request is still out of draft, as the
-watcher last saw it or else as a promotion recorded it: then it is its turn
+of the merge queue and no other lane's pull request is still out of draft: read so
+by the watcher in its last full read, or promoted and not `back-in-draft`. Then it is its turn
 (`take-queue-turn`). An open question or a blocked lane comes
 before both.
 
@@ -2051,10 +2079,14 @@ node <orchestrate-skill-dir>/assets/status-board.mjs \
   itself. Where the projection reports a fact as missing, stale, or in
   conflict, or requires a live check, the board prints `unknown` or names the
   live check rather than a default.
-- **Fixed layout.** The renderer always emits four parts in this fixed order:
+- **Fixed layout.** The renderer emits these parts in this fixed order, the third only
+  when a lane has a card:
   1. Slate bar (code-fenced plain characters, no emoji): slate id,
      `done`-of-total bar (never `merged`), working lanes and in-flight issues
-     against the plan caps, elapsed time, and the slate's charged Codex cycles.
+     against the plan caps, elapsed time, the slate's charged Codex cycles, and
+     the watcher's health with the age of its last heartbeat. `stale` or `unknown`
+     means that no stall, pane prompt or usage limit can be shown, which Needs you
+     says as well while a lane works: re-arm the watcher.
   2. Lane table (nine fixed columns: `Lane`, `Model`, `Stage`, `Track`, `PR`,
      `CI`, `Review`, `Findings`, `Next`). `CI` and `Review` hold for the newest
      head the records know, not a live read: `stale` means a newer head is known,
@@ -2063,12 +2095,20 @@ node <orchestrate-skill-dir>/assets/status-board.mjs \
      `Stage` carries the round or cycles against the cap where the projection states it;
      `Track` draws stage progress from the lane's actual stage list using `●`,
      `◉`, and `○` (never a percentage); `Next` comes from the projection's next
-     action.
-  3. Links — the full URL of every pull request and issue the board prints,
+     action, or for a lane with a card from its most urgent condition.
+  3. Attention cards — one drawn box for each lane in the projection's `cards`, each in
+     its own fenced block of plain characters, most urgent first. The title names every
+     condition, the issue and the model; the body states each condition with the
+     threshold that tripped it, and the whole reason or question; `next:` is what you
+     do, the same step as in the lane's `Next` cell. The colour comes from the fence's
+     language and says no more than the title: red for blocked, open at cap and past
+     deadline, cyan for a question, grey for stalled and usage paused.
+  4. Links — the full URL of every pull request and issue the board prints,
      including any reference inside a title or summary.
-  4. Needs you — always last, always present (`Needs you: none` when nothing is
-     waiting). Never tells the operator to merge: a promoted pull request is
-     listed as promoted, with its URL, for a live check.
+  5. Needs you — always last, always present (`Needs you: none` when nothing is
+     waiting). A lane with a card has one line that points to it with the URL; what
+     the card says is not repeated. Never tells the operator to merge: a promoted pull request
+     is listed as promoted, with its URL, for a live check.
 - **Glyph placement.** In the board and in every other status you post, glyphs
   appear only in Markdown table cells and at the end of a line; any aligned
   fixed-width block is wrapped in a code fence and uses plain characters only.

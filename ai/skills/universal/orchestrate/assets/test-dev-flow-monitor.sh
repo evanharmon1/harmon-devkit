@@ -1958,6 +1958,10 @@ const firstEnds = (state, next) => ({ set: () => save(watcherFile, `TERMINAL\tac
   see: seen => assert.deepEqual(queueNext(seen), [next, 'await-merge-queue'], state), undo: () => rmSync(watcherFile) })
 const parkedStatus = join(dir(lanes.parked), 'lane-status-a1.json')
 const handedOff = json(parkedStatus)
+const { seq: stopSeq, digest: stopDigest, prev_digest: stopPrevious, ...stopped } = directed
+const cancelParked = () => save(parkedFile, { ...parkedRun, directives: chained({ ...stopped, kind: 'cancel-workflow', at: '2026-08-29T09:40:00Z', head: newer, transition_index: parkedRun.stage_transitions.length - 1,
+  from_stage: 'integration', to_stage: null, ended_stages: [], carried_findings: [] }) })
+const cardsOf = (seen, item) => seen.checkpoint.cards.filter(card => card.run_id === item.run_id).map(card => card.kind)
 // What the lane at the head of the queue still asks for comes before its turn.
 const headAsks = (status, next) => ({ set: () => save(parkedStatus, { ...handedOff, ...status }), see: seen => assert.equal(queueNext(seen)[0], next), undo: () => save(parkedStatus, handedOff) })
 const promotedForeign = () => { const run = readyForReview(bound); save(boundFile, { ...run, promotion: { ...run.promotion, head: heads[other].newer } }) }
@@ -1967,7 +1971,9 @@ const promotedSecond = (merged, next) => ({ set: () => {
   // The first lane's own pull request is out of draft here, and that never holds it up.
   if (merged) save(watcherFile, `TERMINAL\tacme/other#1906\tMERGED:${heads[other].newer}\t\nWATCHING\tacme/facts#1905\t${newer}:false\t\n`)
 }, see: seen => {
-  assert.ok(seen.blockers.some(item => item.lane === 'foreign'), 'a promoted lane without its pointer is a blocker')
+  // A promotion retires the pointer, so its absence is no blocker (#2527, item 1); the pull request stays watched.
+  assert.deepEqual([seen.blockers, seen.unwatched], [[], []])
+  assert.ok(seen.watcher.argv.includes('foreign:1906:retained:acme/other:pr'))
   assert.deepEqual(queueNext(seen), next)
 }, undo: () => { renameSync(`${pointerFor(lanes.foreign)}.retired`, pointerFor(lanes.foreign)); rmSync(watcherFile, { force: true }) } })
 // The PR row of the watcher: written first, it can name a head that no later read of the pull request confirmed.
@@ -2015,6 +2021,9 @@ const cases = [
     }, see: seen => {
       const { undecided, round_in_progress: current } = find(seen, lanes.unread).facts
       assert.deepEqual([undecided.count, current.round], [1, null])
+      // That round used its number up, although nobody could adjudicate it.
+      const { adjudicated_rounds: decided, used_rounds: used, remaining } = find(seen, lanes.unread).checkpoint.budgets.challenge
+      assert.deepEqual([decided, used, remaining], [1, 2, policy.caps.challenge - 2])
     }, undo: () => { save(unreadRun, unreadRecord); save(unreadPolicy, unreadSlots) } }],
   [firstEnds('CLOSED', 'maintainer-decision'),
     { set: () => withChecks(null), see: seen => isMissing(find(seen, lanes.foreign).facts.ci, /lists no required check/) },
@@ -2039,7 +2048,12 @@ const cases = [
     isMissing(find(seen, lanes.foreign).facts.codex_cycles, /bound to another pull request before/)
     assert.deepEqual(seen.checkpoint.codex_cycles.unread.map(item => item.run_id), [lanes.foreign.run_id])
   } }],
-  [{ set: () => boundAt([1806, '2026-08-29T09:08:00Z'], [1906, '2026-08-29T09:09:00Z']), see: seen => assert.equal(reviewOf(lanes.foreign)(seen).verdict, 'clean') }],
+  [{ set: () => boundAt([1806, '2026-08-29T09:08:00Z'], [1906, '2026-08-29T09:09:00Z']), see: seen => assert.equal(reviewOf(lanes.foreign)(seen).verdict, 'clean') },
+    // Nobody is asked to answer the question of a cancelled workflow.
+    { set: () => { cancelParked(); save(parkedStatus, { ...handedOff, state: 'decision-request', request_id: 'DR-9' }) }, see: seen => {
+      assert.ok(find(seen, lanes.parked).checkpoint.pending_decisions.some(item => item.request_id === 'DR-9'))
+      assert.deepEqual([queueNext(seen)[0], cardsOf(seen, lanes.parked), cardsOf(seen, lanes.override)], ['close-abandoned', [], ['question']])
+    }, undo: () => { save(parkedFile, parkedRun); save(parkedStatus, handedOff) } }],
   // A single binding later than the pass is how two stored runs look; it takes nothing away.
   [{ set: () => boundAt([1906, '2026-08-29T23:00:00Z']), see: seen => assert.equal(reviewOf(lanes.foreign)(seen).verdict, 'clean') },
     // The order of the queue decides, not the order of the lanes.
@@ -2053,6 +2067,11 @@ const cases = [
   // The second in the queue is promoted, and its pointer retired as `promote` does: the first one waits, until that
   // pull request has ended. An answered question holds nobody up.
   [promotedSecond(false, ['await-merge-queue', 'observe-pr'])],
+  // A pointer that names another run is not a retired one: that promoted lane is still refused.
+  [{ set: () => { promotedForeign(); save(pointerFor(lanes.foreign), { ...json(pointerFor(lanes.foreign)), run_id: 'run-of-somebody-else' }) }, see: seen => {
+    assert.match(seen.blockers.find(item => item.lane === 'foreign').reason, /lacks a matching kickoff-pinned registry revision/)
+    assert.deepEqual([seen.watcher, seen.unwatched.map(item => item.lane)], [null, ['foreign']])
+  }, undo: () => save(pointerFor(lanes.foreign), { ...json(pointerFor(lanes.foreign)), run_id: lanes.foreign.run_id }) }],
   [promotedSecond(true, ['take-queue-turn', 'record-merge']),
     { set: () => { save(parkedStatus, { ...handedOff, state: 'decision-request', request_id: 'DR-9' }); save(parkedFile, { ...parkedRun, interventions: [{ kind: 'asked', at: '2026-08-29T10:01:00Z', note: 'answered DR-9: go on' }] }) },
       see: () => {}, undo: () => { save(parkedStatus, handedOff); save(parkedFile, parkedRun) } }],
@@ -2101,9 +2120,7 @@ publish()
 save(join(repo, '.git/info/grafts'), `${side} ${newer}\n`)
 // An action nobody reconciled yet still comes before the fix, also once the run has ended.
 save(boundFile, { ...bound, outcome: 'escalated', stage_transitions: bound.stage_transitions.map(item => ({ exit: 'escalated', ...item })), outcome_transitions: chained({ outcome: 'escalated', at: '2026-08-29T09:30:00Z' }) })
-const { seq: stopSeq, digest: stopDigest, prev_digest: stopPrevious, ...stopped } = directed
-save(parkedFile, { ...parkedRun, directives: chained({ ...stopped, kind: 'cancel-workflow', at: '2026-08-29T09:40:00Z', head: newer, transition_index: parkedRun.stage_transitions.length - 1,
-  from_stage: 'integration', to_stage: null, ended_stages: [], carried_findings: [] }) })
+cancelParked()
 save(join(dir(lanes.foreign), 'monitor.json'), { version: 1, cursor: null, actions: [{ event: 'push-1', action: 'push', state: 'reserved', expected_head: heads[other].newer }] })
 const lent = resume()
 rmSync(join(repo, '.git/info/grafts'))
@@ -2242,7 +2259,8 @@ const lifeRows = join(root, 'slates/life/lane-watch.state')
 const behindIs = async (...draftStates) => {
   const next = []
   for (const draft of draftStates) {
-    if (draft !== null) save(lifeRows, `WATCHING\tacme/facts#1950\t${newer}:${draft}\t\n`)
+    // Read an hour after the promotion of 09:30.
+    if (draft !== null) save(lifeRows, `BEHIND-POLL\tacme/facts#1950\t${Date.parse('2026-08-29T10:30:00Z') / 1000}\t\nWATCHING\tacme/facts#1950\t${newer}:${draft}\t\n`)
     next.push((await at2('2026-08-29T12:00:00Z')).lanes.find(item => item.lane === 'behind').checkpoint.next.action === 'take-queue-turn' ? 'its turn' : 'waits')
     rmSync(lifeRows, { force: true })
   }
@@ -2275,7 +2293,7 @@ move('queue-order', '--input', join(life, 'order.json'))
 assert.deepEqual(await behindIs(null, false), ['its turn', 'waits'], 'both parked')
 // A finished run gets a fresh one for its fix, and until that is set up it has spent nothing.
 run(lived, 'handoff', { mutate: record => Object.assign(record, readyForReview(record)) })
-assert.deepEqual(await stands(), { ...waits, slot: 'promoted', stage: '🏁 promoted', next: 'live check promoted PR' }, 'promoted')
+assert.deepEqual(await stands(), { ...waits, slot: 'promoted', stage: '🏁 promoted', next: "waits for the maintainer's merge (live check)" }, 'promoted')
 move('fix-request', '--issue', '950')
 assert.deepEqual(await stands(), asked, 'fix requested after the promotion')
 assert.deepEqual(await behindIs(null, false, true), ['waits', 'waits', 'its turn'], 'a fix requested')
