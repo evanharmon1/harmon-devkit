@@ -354,7 +354,7 @@ case "${1:-} ${2:-}" in
     if [ -n "${GH_NO_PR:-}" ]; then
         printf '%s\n' '[]'
     else
-        printf '%s\n' '[{"title":"Fixes #2","body":"","head":{"sha":"headsha","ref":"feature"}}]'
+        printf '%s\n' '[{"title":"Fixes #2","body":"","head":{"sha":"headsha","ref":"feature"},"base":{"ref":"main"}}]'
     fi
     ;;
 *) exit 1 ;;
@@ -1126,7 +1126,9 @@ echo "==> terminal-aware tasks stay interactive through Task grouping, in both t
 # codex:gate:disable) is untouched by output grouping, which redirects stdout
 # only. The status tasks do not refuse without a TTY, but their intentionally
 # visual dashboard would otherwise lose color, Unicode, and gum through its
-# documented Task entrypoints.
+# documented Task entrypoints. Likewise, `sync:devkit-release` opts out of
+# global `output: group` buffering so long-running CI and local sync logs
+# stream live instead of being discarded on timeout or cancellation.
 # Both layers where they exist. A GENERATED repo has only the first — it is the
 # rendered output, with no template/ of its own — so a missing file is skipped
 # rather than failed, and the counter below keeps "skipped everything" from
@@ -1140,6 +1142,9 @@ for taskfile in Taskfile.yml template/Taskfile.yml.jinja; do
     if grep -q '^  sync:skills:' "$taskfile"; then
         taskfile_tty_tasks="$taskfile_tty_tasks groom"
     fi
+    if grep -q '^  sync:devkit-release:' "$taskfile"; then
+        taskfile_tty_tasks="$taskfile_tty_tasks sync:devkit-release"
+    fi
     for t in $taskfile_tty_tasks; do
         block="$(awk -v name="  ${t}:" '
             $0 == name { inblock = 1; next }
@@ -1152,7 +1157,7 @@ for taskfile in Taskfile.yml template/Taskfile.yml.jinja; do
         # substring match passes on the prose alone and the assertion silently
         # stops asserting. (It did, until a mutation test caught it.)
         grep -qE '^[[:space:]]*interactive:[[:space:]]*true[[:space:]]*$' < <(printf '%s\n' "$block" | grep -vE '^[[:space:]]*#') ||
-            fail "${taskfile}: ${t} lacks 'interactive: true' — global 'output: group' hides its terminal from the script"
+            fail "${taskfile}: ${t} lacks 'interactive: true' — global 'output: group' hides its terminal or buffers its live output"
     done
 done
 
@@ -1281,6 +1286,62 @@ EOF
         [ "$rc" -eq 0 ] || fail "repo task --dry groom failed: ${out}"
         grep -Fq "./$groom_wrapper --execute groom-report.sh render" <<<"$out" ||
             fail "repo task --dry groom did not resolve to ./.claude/skills/groom/assets/groom.sh --execute groom-report.sh render: ${out}"
+    fi
+fi
+
+if grep -q '^  sync:devkit-release:' Taskfile.yml; then
+    echo "==> sync:devkit-release streams output live without a TTY or outer group wrapper"
+    sync_tmp="${test_tmp}/sync-devkit-fixture"
+    mkdir -p "${sync_tmp}/scripts"
+    cp Taskfile.yml "${sync_tmp}/Taskfile.yml"
+    if [ -d taskfiles ]; then
+        cp -R taskfiles "${sync_tmp}/taskfiles"
+    fi
+    sync_gate="${sync_tmp}/release"
+    sync_out="${sync_tmp}/out.log"
+    cat >"${sync_tmp}/scripts/sync-devkit-release.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+echo "SYNC_STREAM_ARGS:$*"
+# Hold open briefly until the test releases us (or 10s max) so the test can
+# observe whether Task streamed the line above BEFORE this process exits.
+# Under buffered `output: group`, nothing reaches stdout until exit.
+i=0
+while [ ! -f "$SYNC_TEST_GATE" ] && [ "$i" -lt 100 ]; do
+    sleep 0.1
+    i=$((i + 1))
+done
+echo "SYNC_STREAM_DONE"
+EOF
+    chmod +x "${sync_tmp}/scripts/sync-devkit-release.sh"
+    SYNC_TEST_GATE="$sync_gate" task --dir "$sync_tmp" --color=false sync:devkit-release -- v1.2.3 </dev/null >"$sync_out" 2>&1 &
+    sync_pid=$!
+    streamed=0
+    wait_i=0
+    while [ "$wait_i" -lt 80 ]; do
+        if grep -Fq 'SYNC_STREAM_ARGS:run v1.2.3' "$sync_out" 2>/dev/null; then
+            streamed=1
+            break
+        fi
+        if ! kill -0 "$sync_pid" 2>/dev/null; then
+            break
+        fi
+        sleep 0.1
+        wait_i=$((wait_i + 1))
+    done
+    still_running=0
+    if kill -0 "$sync_pid" 2>/dev/null; then
+        still_running=1
+    fi
+    : >"$sync_gate"
+    wait "$sync_pid" && rc=0 || rc=$?
+    out="$(cat "$sync_out")"
+    [ "$rc" -eq 0 ] || fail "task sync:devkit-release failed under non-TTY stdin: ${out}"
+    [ "$streamed" -eq 1 ] || fail "task sync:devkit-release did not emit expected initial output: ${out}"
+    [ "$still_running" -eq 1 ] || fail "task sync:devkit-release buffered output until process exit (expected live streaming before exit): ${out}"
+    grep -Fq 'SYNC_STREAM_DONE' "$sync_out" || fail "task sync:devkit-release did not emit completion line: ${out}"
+    if grep -Fq '::group::sync:devkit-release' "$sync_out"; then
+        fail "task sync:devkit-release wrapped output in ::group::sync:devkit-release despite interactive: true: ${out}"
     fi
 fi
 

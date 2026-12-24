@@ -16,7 +16,11 @@
 #     `guard:release-title`, and as the first step of `task ci`.
 #
 # Inputs (all optional; every one has a documented fallback):
-#   BASE_SHA   base commit-ish for the range          (default: origin/main)
+#   BASE_SHA   base commit-ish for the range          (default: the base branch
+#              of the open PR read below, else origin/main). A lane PR into
+#              `batch/**` is scanned against its batch, so the other lanes'
+#              commits are not read as this PR's. Before that PR exists, or with
+#              PR_TITLE and PR_BODY supplied, pass BASE_SHA=origin/batch/<name>.
 #   HEAD_SHA   head commit-ish for the range          (default: HEAD)
 #   PR_TITLE   the PR title  — see "PR metadata" below
 #   PR_BODY    the PR body   — see "PR metadata" below
@@ -68,22 +72,8 @@ script_dir="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
 commits_file=$(mktemp)
 trap 'rm -f "$commits_file"' EXIT
 
-base_sha="${BASE_SHA:-origin/main}"
 head_sha="${HEAD_SHA:-HEAD}"
-
-if ! merge_base="$(git merge-base "$base_sha" "$head_sha")" || [ -z "$merge_base" ]; then
-    echo "guard:closing-keywords: could not resolve merge-base for ${base_sha} and ${head_sha}; refusing to scan an indeterminate commit range" >&2
-    exit 2
-fi
-if ! commit_count="$(git rev-list --count "${merge_base}..${head_sha}")"; then
-    echo "guard:closing-keywords: could not count commits in ${merge_base}..${head_sha}; refusing an indeterminate range" >&2
-    exit 2
-fi
-if [ "$commit_count" -gt 250 ]; then
-    echo "guard:closing-keywords: PR range has ${commit_count} commits, exceeding the workflow's 250-commit API limit" >&2
-    exit 1
-fi
-git log --format=%B "${merge_base}..${head_sha}" >"$commits_file"
+pr_base=""
 
 if [ -z "${PR_TITLE+x}" ] || [ -z "${PR_BODY+x}" ]; then
     branch="$(git branch --show-current)"
@@ -99,7 +89,7 @@ if [ -z "${PR_TITLE+x}" ] || [ -z "${PR_BODY+x}" ]; then
             jq -s --arg branch "$branch" --argjson limit 100 '
                 (add // []) as $open
                 | [$open[] | select(.head.ref == $branch)]
-                | {filled: (($open | length) >= $limit), prs: map({title, body})}')"; then
+                | {filled: (($open | length) >= $limit), prs: map({title, body, base: (.base.ref // "")})}')"; then
         echo "guard:closing-keywords: could not list PR metadata for the current branch; supply both PR_TITLE and PR_BODY" >&2
         exit 2
     fi
@@ -117,6 +107,13 @@ if [ -z "${PR_TITLE+x}" ] || [ -z "${PR_BODY+x}" ]; then
     elif [ "$pr_count" -eq 1 ]; then
         PR_TITLE="$(printf '%s' "$pr_json" | jq -r '.prs[0].title')"
         PR_BODY="$(printf '%s' "$pr_json" | jq -r '.prs[0].body // ""')"
+        pr_base="$(printf '%s' "$pr_json" | jq -r '.prs[0].base')"
+        if [ -z "$pr_base" ]; then
+            # Every PR has a base, so this too is an incomplete read. Falling
+            # back to origin/main would scan a range nobody confirmed.
+            echo "guard:closing-keywords: the open PR for ${branch} was listed without its base branch; supply both PR_TITLE and PR_BODY, and BASE_SHA" >&2
+            exit 2
+        fi
     elif [ "$(printf '%s' "$pr_json" | jq -r '.filled')" = true ]; then
         # An incomplete read is not an absence: the page came back full, so an
         # older branch's PR may be sitting on the page nobody asked for.
@@ -129,6 +126,21 @@ if [ -z "${PR_TITLE+x}" ] || [ -z "${PR_BODY+x}" ]; then
     fi
 fi
 export PR_TITLE PR_BODY
+
+base_sha="${BASE_SHA:-origin/${pr_base:-main}}"
+if ! merge_base="$(git merge-base "$base_sha" "$head_sha")" || [ -z "$merge_base" ]; then
+    echo "guard:closing-keywords: could not resolve merge-base for ${base_sha} and ${head_sha}; refusing to scan an indeterminate commit range" >&2
+    exit 2
+fi
+if ! commit_count="$(git rev-list --count "${merge_base}..${head_sha}")"; then
+    echo "guard:closing-keywords: could not count commits in ${merge_base}..${head_sha}; refusing an indeterminate range" >&2
+    exit 2
+fi
+if [ "$commit_count" -gt 250 ]; then
+    echo "guard:closing-keywords: PR range has ${commit_count} commits, exceeding the workflow's 250-commit API limit" >&2
+    exit 1
+fi
+git log --format=%B "${merge_base}..${head_sha}" >"$commits_file"
 
 if ! repo="$(gh_rest_repo)"; then
     echo "guard:closing-keywords: could not resolve owner/repository from the current remote" >&2

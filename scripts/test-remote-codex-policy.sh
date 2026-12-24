@@ -257,7 +257,7 @@ ALLOW=(
     'docs/guides/codex-review.md@@2. **Authenticate**: `codex login` (browser OAuth against a ChatGPT account —@@operator-machine setup: browser OAuth on the operator'"'"'s own ChatGPT login'
     'docs/guides/codex-review.md@@   `printenv OPENAI_API_KEY | codex login --with-api-key` (billed API usage).@@operator-machine alternative (billed API usage), not a remote environment'
     'docs/guides/codex-review.md@@   Confirm with `codex login status`.@@read-only status probe; it performs no login'
-    'docs/guides/codex-review.md@@   `.codex/config.toml` raises the project-instruction budget to 64 KiB. Review@@configuration path, not a credential'
+    'docs/guides/codex-review.md@@   `.codex/config.toml` raises the project-instruction budget to 128 KiB. Review@@configuration path, not a credential'
     'docs/guides/codex-review.md@@`task codex:gate:enable` refuses to arm the gate unless `codex login status`@@read-only status probe in the stop-gate'"'"'s login check'
     'docs/guides/codex-review.md@@`codex login` or `task codex:gate:disable` (disable/status never require@@operator-machine remedy for the stop-gate'"'"'s login check'
     'docs/guides/codex-review.md@@- **Auth expired** — `codex login status`, then `codex login` (or@@operator-machine troubleshooting: re-authenticate after expiry'

@@ -235,9 +235,15 @@ def exercise_profiles():
             volume.mkdir(exist_ok=True)
             (volume / 'persistent').write_text('developer state')
             if spec['target'].endswith('/.venv'):
+                stale_interpreter = work / 'missing-uv-python' / 'bin' / 'python3.14'
+                check(stale_interpreter.is_relative_to(work),
+                      f'stale interpreter must live inside scratch dir: {stale_interpreter}')
+                check(not os.path.lexists(stale_interpreter),
+                      f'stale interpreter fixture unexpectedly exists: {stale_interpreter}')
                 (volume / 'bin').mkdir(exist_ok=True)
-                (volume / 'bin/python').symlink_to(
-                    '/home/vscode/.local/share/uv/python/cpython-3.14-linux-x86_64-gnu/bin/python3.14')
+                (volume / 'bin/python').symlink_to(stale_interpreter)
+                check(not (volume / 'bin/python').exists(),
+                      'seeded stale developer interpreter must be missing')
         python_mounts = [m for m in cfg['mounts'] if '/.venv,' in m]
         if (repo / '.dogfood-answers.yml').exists():
             check(len(python_mounts) == 1, f'{key}: Python-enabled render missing venv')
@@ -309,8 +315,12 @@ def exercise_uv(ambient, work):
     stale = work / 'stale-project'
     stale.mkdir(parents=True)
     (stale / 'pyproject.toml').write_text('[project]\nname="stale-fixture"\nversion="0.0.0"\n')
-    missing = '/home/vscode/.local/share/uv/python/cpython-3.14-linux-x86_64-gnu/bin/python3.14'
-    seed_config = 'home = /missing\nversion = 3.14\n'
+    missing = work / 'missing-uv-python' / 'bin' / 'python3.14'
+    check(missing.is_relative_to(work),
+          f'stale interpreter must live inside scratch dir: {missing}')
+    check(not os.path.lexists(missing),
+          f'stale interpreter fixture unexpectedly exists: {missing}')
+    seed_config = f'home = {missing.parent}\nversion = 3.14\n'
 
     def seed_stale():
         venv = stale / '.venv'
@@ -318,6 +328,8 @@ def exercise_uv(ambient, work):
             shutil.rmtree(venv)
         (venv / 'bin').mkdir(parents=True)
         (venv / 'bin/python').symlink_to(missing)
+        check(not (venv / 'bin/python').exists(),
+              'seeded stale interpreter must be missing')
         (venv / 'pyvenv.cfg').write_text(seed_config)
 
     def stale_state():

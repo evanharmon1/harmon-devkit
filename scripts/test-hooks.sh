@@ -49,6 +49,261 @@ if printf '%s' 'not a conventional message' | task lint:commit-msg:text >/dev/nu
     fail "lint:commit-msg:text accepted an INVALID message"
 fi
 
+echo "==> lint:commit-msg and commit hooks prefer node_modules/.bin/commitlint and fall back cleanly"
+cl_fast_dir="$tmpdir/commitlint-fast"
+cl_fallback_dir="$tmpdir/commitlint-fallback"
+cl_nonexec_dir="$tmpdir/commitlint-nonexec"
+cl_dirbin_dir="$tmpdir/commitlint-dirbin"
+cl_poison_npx_bin="$tmpdir/commitlint-poison-npx"
+cl_poison_task_bin="$tmpdir/commitlint-poison-task"
+cl_stub_npx_bin="$tmpdir/commitlint-stub-npx"
+mkdir -p \
+    "$cl_fast_dir/node_modules/.bin" \
+    "$cl_fallback_dir" \
+    "$cl_nonexec_dir/node_modules/.bin" \
+    "$cl_dirbin_dir/node_modules/.bin/commitlint" \
+    "$cl_poison_npx_bin" \
+    "$cl_poison_task_bin" \
+    "$cl_stub_npx_bin"
+
+cl_fast_log="$tmpdir/commitlint-fast.log"
+cl_fallback_log="$tmpdir/commitlint-fallback.log"
+cl_poison_npx_log="$tmpdir/commitlint-poison-npx.log"
+cl_poison_task_log="$tmpdir/commitlint-poison-task.log"
+: >"$cl_fast_log"
+: >"$cl_fallback_log"
+: >"$cl_poison_npx_log"
+: >"$cl_poison_task_log"
+
+cat >"$cl_fast_dir/node_modules/.bin/commitlint" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'LOCAL %s\n' "$*" >>"$COMMITLINT_FAST_LOG"
+if [ "${1:-}" = "--edit" ]; then
+    [ "$#" -eq 2 ] || { echo "expected --edit <file>, got: $*" >&2; exit 2; }
+    msg="$(cat "$2")"
+else
+    msg="$(cat)"
+fi
+case "$msg" in
+"feat: "* | "fix: "* | "chore: "*) exit 0 ;;
+*)
+    echo "synthetic commitlint: invalid message" >&2
+    exit 1
+    ;;
+esac
+EOF
+chmod +x "$cl_fast_dir/node_modules/.bin/commitlint"
+
+cp "$cl_fast_dir/node_modules/.bin/commitlint" "$cl_nonexec_dir/node_modules/.bin/commitlint"
+chmod -x "$cl_nonexec_dir/node_modules/.bin/commitlint"
+
+cat >"$cl_poison_npx_bin/npx" <<'EOF'
+#!/usr/bin/env bash
+printf 'NPX %s\n' "$*" >>"$COMMITLINT_POISON_NPX_LOG"
+echo "unexpected npx fallback invocation: $*" >&2
+exit 99
+EOF
+chmod +x "$cl_poison_npx_bin/npx"
+
+cat >"$cl_poison_task_bin/task" <<'EOF'
+#!/usr/bin/env bash
+printf 'TASK %s\n' "$*" >>"$COMMITLINT_POISON_TASK_LOG"
+echo "unexpected task invocation on fast path: $*" >&2
+exit 98
+EOF
+chmod +x "$cl_poison_task_bin/task"
+
+cat >"$cl_stub_npx_bin/npx" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+expected=(--yes --package @commitlint/cli --package @commitlint/config-conventional -- commitlint)
+if [ "$#" -lt "${#expected[@]}" ]; then
+    echo "unexpected npx args: $*" >&2
+    exit 97
+fi
+i=0
+while [ "$i" -lt "${#expected[@]}" ]; do
+    if [ "$1" != "${expected[$i]}" ]; then
+        echo "unexpected npx arg $((i + 1)): got '$1', want '${expected[$i]}'" >&2
+        exit 97
+    fi
+    shift
+    i=$((i + 1))
+done
+printf 'NPX %s\n' "$*" >>"$COMMITLINT_FALLBACK_LOG"
+if [ "${1:-}" = "--edit" ]; then
+    [ "$#" -eq 2 ] || { echo "expected --edit <file>, got: $*" >&2; exit 2; }
+    msg="$(cat "$2")"
+else
+    msg="$(cat)"
+fi
+case "$msg" in
+"feat: "* | "fix: "* | "chore: "*) exit 0 ;;
+*)
+    echo "synthetic npx commitlint: invalid message" >&2
+    exit 1
+    ;;
+esac
+EOF
+chmod +x "$cl_stub_npx_bin/npx"
+
+# Fixture Taskfile delegating to the real repo Taskfile in the chosen fixture dir,
+# so downstream repos with custom Taskfile includes still exercise their real tasks.
+for cl_dir in "$cl_fallback_dir" "$cl_nonexec_dir" "$cl_dirbin_dir"; do
+    cat >"$cl_dir/Taskfile.yml" <<'EOF'
+version: "3"
+tasks:
+  lint:commit-msg:text:
+    desc: Delegate to repo Taskfile in fallback fixture directory
+    cmds:
+      - task -t "$COMMITLINT_TEST_TASKFILE" -d "$COMMITLINT_TEST_DIR" lint:commit-msg:text
+EOF
+done
+
+cl_valid_file="$tmpdir/valid msg.txt"
+cl_invalid_file="$tmpdir/invalid msg.txt"
+printf 'feat: file message\n' >"$cl_valid_file"
+printf 'not a conventional message\n' >"$cl_invalid_file"
+
+# Taskfile fast path: node_modules/.bin/commitlint runs directly; npx is never invoked.
+if ! printf '%s' 'feat: fast stdin' |
+    PATH="$cl_poison_npx_bin:$PATH" COMMITLINT_FAST_LOG="$cl_fast_log" COMMITLINT_POISON_NPX_LOG="$cl_poison_npx_log" \
+        task -t "$repo/Taskfile.yml" -d "$cl_fast_dir" lint:commit-msg:text >/dev/null 2>&1; then
+    fail "lint:commit-msg:text fast path rejected a VALID message"
+fi
+if printf '%s' 'invalid fast stdin' |
+    PATH="$cl_poison_npx_bin:$PATH" COMMITLINT_FAST_LOG="$cl_fast_log" COMMITLINT_POISON_NPX_LOG="$cl_poison_npx_log" \
+        task -t "$repo/Taskfile.yml" -d "$cl_fast_dir" lint:commit-msg:text >/dev/null 2>&1; then
+    fail "lint:commit-msg:text fast path accepted an INVALID message"
+fi
+if ! PATH="$cl_poison_npx_bin:$PATH" COMMITLINT_FAST_LOG="$cl_fast_log" COMMITLINT_POISON_NPX_LOG="$cl_poison_npx_log" \
+    task -t "$repo/Taskfile.yml" -d "$cl_fast_dir" lint:commit-msg -- "$cl_valid_file" >/dev/null 2>&1; then
+    fail "lint:commit-msg fast path rejected a VALID message file"
+fi
+if PATH="$cl_poison_npx_bin:$PATH" COMMITLINT_FAST_LOG="$cl_fast_log" COMMITLINT_POISON_NPX_LOG="$cl_poison_npx_log" \
+    task -t "$repo/Taskfile.yml" -d "$cl_fast_dir" lint:commit-msg -- "$cl_invalid_file" >/dev/null 2>&1; then
+    fail "lint:commit-msg fast path accepted an INVALID message file"
+fi
+[ ! -s "$cl_poison_npx_log" ] ||
+    fail "Taskfile fast path invoked npx unexpectedly: $(cat "$cl_poison_npx_log")"
+[ "$(wc -l <"$cl_fast_log" | tr -d ' ')" -eq 4 ] ||
+    fail "Taskfile fast path expected 4 local commitlint calls, got: $(cat "$cl_fast_log")"
+
+# Taskfile fallback path: absent, non-executable, or directory node_modules/.bin/commitlint falls back to npx.
+for cl_dir in "$cl_fallback_dir" "$cl_nonexec_dir" "$cl_dirbin_dir"; do
+    : >"$cl_fallback_log"
+    if ! printf '%s' 'feat: fallback stdin' |
+        PATH="$cl_stub_npx_bin:$PATH" COMMITLINT_FALLBACK_LOG="$cl_fallback_log" \
+            task -t "$repo/Taskfile.yml" -d "$cl_dir" lint:commit-msg:text >/dev/null 2>&1; then
+        fail "lint:commit-msg:text fallback ($cl_dir) rejected a VALID message"
+    fi
+    if printf '%s' 'invalid fallback stdin' |
+        PATH="$cl_stub_npx_bin:$PATH" COMMITLINT_FALLBACK_LOG="$cl_fallback_log" \
+            task -t "$repo/Taskfile.yml" -d "$cl_dir" lint:commit-msg:text >/dev/null 2>&1; then
+        fail "lint:commit-msg:text fallback ($cl_dir) accepted an INVALID message"
+    fi
+    if ! PATH="$cl_stub_npx_bin:$PATH" COMMITLINT_FALLBACK_LOG="$cl_fallback_log" \
+        task -t "$repo/Taskfile.yml" -d "$cl_dir" lint:commit-msg -- "$cl_valid_file" >/dev/null 2>&1; then
+        fail "lint:commit-msg fallback ($cl_dir) rejected a VALID message file"
+    fi
+    if PATH="$cl_stub_npx_bin:$PATH" COMMITLINT_FALLBACK_LOG="$cl_fallback_log" \
+        task -t "$repo/Taskfile.yml" -d "$cl_dir" lint:commit-msg -- "$cl_invalid_file" >/dev/null 2>&1; then
+        fail "lint:commit-msg fallback ($cl_dir) accepted an INVALID message file"
+    fi
+    [ "$(wc -l <"$cl_fallback_log" | tr -d ' ')" -eq 4 ] ||
+        fail "Taskfile fallback ($cl_dir) expected 4 npx calls, got: $(cat "$cl_fallback_log")"
+done
+
+cl_hooks_checked=0
+for commit_hook in \
+    "$repo/.claude/hooks/enforce-conventional-commits.sh" \
+    "$repo/.devcontainer/config/claude-hooks/enforce-conventional-commits.sh" \
+    "$repo/template/.claude/hooks/enforce-conventional-commits.sh" \
+    "$repo/template/[% if devcontainer %].devcontainer[% endif %]/config/claude-hooks/enforce-conventional-commits.sh"; do
+    [ -f "$commit_hook" ] || continue
+    cl_hooks_checked=$((cl_hooks_checked + 1))
+
+    # Hook fast path: ./node_modules/.bin/commitlint runs directly; neither task nor npx is called.
+    : >"$cl_fast_log"
+    : >"$cl_poison_npx_log"
+    : >"$cl_poison_task_log"
+    status=0
+    output="$(jq -n --arg command 'git commit -m "feat: hook fast ok"' --arg cwd "$tmpdir" \
+        '{cwd: $cwd, tool_input: {command: $command}}' |
+        PATH="$cl_poison_task_bin:$cl_poison_npx_bin:$PATH" \
+            CLAUDE_PROJECT_DIR="$cl_fast_dir" \
+            COMMITLINT_FAST_LOG="$cl_fast_log" \
+            COMMITLINT_POISON_NPX_LOG="$cl_poison_npx_log" \
+            COMMITLINT_POISON_TASK_LOG="$cl_poison_task_log" \
+            bash "$commit_hook" 2>&1)" || status=$?
+    [ "$status" -eq 0 ] ||
+        fail "$commit_hook fast path rejected VALID message (exit $status): $output"
+
+    status=0
+    output="$(jq -n --arg command 'git commit -m "bad hook fast message"' --arg cwd "$tmpdir" \
+        '{cwd: $cwd, tool_input: {command: $command}}' |
+        PATH="$cl_poison_task_bin:$cl_poison_npx_bin:$PATH" \
+            CLAUDE_PROJECT_DIR="$cl_fast_dir" \
+            COMMITLINT_FAST_LOG="$cl_fast_log" \
+            COMMITLINT_POISON_NPX_LOG="$cl_poison_npx_log" \
+            COMMITLINT_POISON_TASK_LOG="$cl_poison_task_log" \
+            bash "$commit_hook" 2>&1)" || status=$?
+    [ "$status" -eq 2 ] ||
+        fail "$commit_hook fast path did not reject INVALID message with exit 2 (got $status): $output"
+
+    status=0
+    output="$(jq -n --arg command "git commit -m \"Merge branch 'main'\"" --arg cwd "$tmpdir" \
+        '{cwd: $cwd, tool_input: {command: $command}}' |
+        PATH="$cl_poison_task_bin:$cl_poison_npx_bin:$PATH" \
+            CLAUDE_PROJECT_DIR="$cl_fast_dir" \
+            COMMITLINT_FAST_LOG="$cl_fast_log" \
+            COMMITLINT_POISON_NPX_LOG="$cl_poison_npx_log" \
+            COMMITLINT_POISON_TASK_LOG="$cl_poison_task_log" \
+            bash "$commit_hook" 2>&1)" || status=$?
+    [ "$status" -eq 0 ] ||
+        fail "$commit_hook fast path did not skip Merge commit (exit $status): $output"
+
+    [ ! -s "$cl_poison_task_log" ] ||
+        fail "$commit_hook fast path invoked task unexpectedly: $(cat "$cl_poison_task_log")"
+    [ ! -s "$cl_poison_npx_log" ] ||
+        fail "$commit_hook fast path invoked npx unexpectedly: $(cat "$cl_poison_npx_log")"
+    [ "$(wc -l <"$cl_fast_log" | tr -d ' ')" -eq 2 ] ||
+        fail "$commit_hook fast path expected 2 local commitlint calls, got: $(cat "$cl_fast_log")"
+
+    # Hook fallback path: absent, non-executable, or directory ./node_modules/.bin/commitlint delegates to task -> npx.
+    for cl_dir in "$cl_fallback_dir" "$cl_nonexec_dir" "$cl_dirbin_dir"; do
+        : >"$cl_fallback_log"
+        status=0
+        output="$(jq -n --arg command 'git commit -m "feat: hook fallback ok"' --arg cwd "$tmpdir" \
+            '{cwd: $cwd, tool_input: {command: $command}}' |
+            PATH="$cl_stub_npx_bin:$PATH" \
+                CLAUDE_PROJECT_DIR="$cl_dir" \
+                COMMITLINT_TEST_TASKFILE="$repo/Taskfile.yml" \
+                COMMITLINT_TEST_DIR="$cl_dir" \
+                COMMITLINT_FALLBACK_LOG="$cl_fallback_log" \
+                bash "$commit_hook" 2>&1)" || status=$?
+        [ "$status" -eq 0 ] ||
+            fail "$commit_hook fallback ($cl_dir) rejected VALID message (exit $status): $output"
+
+        status=0
+        output="$(jq -n --arg command 'git commit -m "bad hook fallback message"' --arg cwd "$tmpdir" \
+            '{cwd: $cwd, tool_input: {command: $command}}' |
+            PATH="$cl_stub_npx_bin:$PATH" \
+                CLAUDE_PROJECT_DIR="$cl_dir" \
+                COMMITLINT_TEST_TASKFILE="$repo/Taskfile.yml" \
+                COMMITLINT_TEST_DIR="$cl_dir" \
+                COMMITLINT_FALLBACK_LOG="$cl_fallback_log" \
+                bash "$commit_hook" 2>&1)" || status=$?
+        [ "$status" -eq 2 ] ||
+            fail "$commit_hook fallback ($cl_dir) did not reject INVALID message with exit 2 (got $status): $output"
+
+        [ "$(wc -l <"$cl_fallback_log" | tr -d ' ')" -eq 2 ] ||
+            fail "$commit_hook fallback ($cl_dir) expected 2 npx calls, got: $(cat "$cl_fallback_log")"
+    done
+done
+[ "$cl_hooks_checked" -gt 0 ] || fail "no enforce-conventional-commits.sh hook found to test"
+
 if command -v shfmt >/dev/null 2>&1; then
     echo "==> format:file formats a file, including a path containing a space"
     spaced="$tmpdir/with space.sh"

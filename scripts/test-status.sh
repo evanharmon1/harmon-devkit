@@ -2403,6 +2403,45 @@ chmod +x "${bounded_dir}/stuck"
             fail "bounded_run under ${label} handed the probe the caller's stdin: ${out}"
     done
 
+    # Repeated fast invocations under /bin/bash (Apple Bash 3.2 on macOS) must
+    # reap the watcher promptly without leaking `Terminated: 15` onto stderr
+    # (#2245) or stalling for the watcher's 5s sleep.
+    compat_bash="bash"
+    compat_path="${PATH}"
+    if [ -x /bin/bash ]; then
+        compat_bash="/bin/bash"
+        mkdir -p "${bounded_dir}/compat-bash-bin"
+        ln -sf /bin/bash "${bounded_dir}/compat-bash-bin/bash"
+        compat_path="${bounded_dir}/compat-bash-bin:${PATH}"
+    fi
+    start="$(date +%s)"
+    reap_iter=0
+    while [ "${reap_iter}" -lt 25 ]; do
+        reap_iter=$((reap_iter + 1))
+        out="$(PATH="${compat_path}" "${compat_bash}" -c '
+            set -euo pipefail
+            . "$1"
+            bounded_run "$2" 1 5 sh -c "echo out; echo err >&2" 2>&1 >/dev/null
+        ' _ "${rest_lib}" "${direct_timeout}")" ||
+            fail "bounded_run under ${compat_bash} exited non-zero on iteration ${reap_iter}: ${out}"
+        [ "${out}" = "err" ] ||
+            fail "bounded_run under ${compat_bash} leaked stderr on iteration ${reap_iter}: ${out}"
+    done
+    elapsed=$(($(date +%s) - start))
+    [ "${elapsed}" -lt 10 ] ||
+        fail "25 fast bounded_run iterations took ${elapsed}s under ${compat_bash} — watcher reaping blocked on sleep"
+
+    # A deadline-killed child under /bin/bash (Apple Bash 3.2) must also reap
+    # cleanly without leaking `Terminated: 15` onto stderr.
+    rc=0
+    out="$(PATH="${compat_path}" "${compat_bash}" -c '
+        set -euo pipefail
+        . "$1"
+        bounded_run "$2" 1 1 sleep 5 2>&1 >/dev/null
+    ' _ "${rest_lib}" "${direct_timeout}")" || rc=$?
+    [ "${rc}" -eq 124 ] && [ -z "${out}" ] ||
+        fail "deadline-killed child under ${compat_bash} returned rc=${rc} stderr=${out}, expected rc=124 and empty stderr"
+
     # No scratch file keeps a name while the probe runs: a probe's stdout can be
     # a credential (`gh auth token`) the caller discards, and a caller
     # interrupted mid-probe would otherwise leave it in $TMPDIR.

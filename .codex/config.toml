@@ -5,7 +5,7 @@
 # AGENTS.md currently exceeds Codex's default 32 KiB discovery budget. Keep the
 # advisory warning at that cross-client portability threshold while allowing
 # Codex to read the complete repository policy.
-project_doc_max_bytes = 65536
+project_doc_max_bytes = 131072
 
 [agents.reviewer]
 description = "Review changes for correctness, security, regressions, and missing tests without editing."

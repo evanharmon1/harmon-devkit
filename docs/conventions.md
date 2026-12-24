@@ -256,6 +256,13 @@ exact accepted grammar and limits.
   rules are off.
 - **Shell:** must pass `shellcheck --severity=error` and `shfmt -d`, and stay
   portable to macOS bash 3.2 (no `mapfile`, no `grep -P`).
+- **Vendored shell assets:** a provenance-declared skills release may carry a
+  `dev-flow-support/assets/shfmt-version` marker. The shell gate uses the
+  declared formatter for managed files and the repository formatter for local
+  files. For offline checks, put the matching `shfmt-3.15.0` on PATH.
+  Otherwise the helper downloads the supported binary and checks its SHA-256
+  digest against the template pin. `task format` leaves marked managed files
+  unchanged. Run `task sync:skills` to restore them.
 - **Bounded commands:** `timeout -k` on a command read through `$(...)` or a
   pipe does not bound the call. The read lasts until every process holding the
   pipe exits, and uutils `timeout` (Ubuntu 26.04, so `ubuntu-latest` since
@@ -390,6 +397,24 @@ leaving the whole group blocked.
   under a non-releasing title, so consumers pinning a released tag actually receive
   the change. Retitle with `fix:`/`feat:` rather than bypass. Automated dependency
   PRs (Renovate/Dependabot) are skipped.
+- **A batch PR is judged commit by commit.** A batch PR has a same-repository
+  `batch/**` head and the default branch as its base. It lands by rebase merge,
+  so every commit keeps its own subject. The release-content guard therefore
+  checks each commit's subject, and that commit's own `BREAKING CHANGE:` footer,
+  against the paths that commit changes: one non-releasing commit over a
+  release-worthy path fails the PR, whatever its title says. The rule is strict:
+  the subject must be a complete `type(scope): text` header. The title is judged
+  as well, in case the batch is squashed by mistake, so a batch that changes
+  release-worthy paths needs a releasing title and releasing commits. Clean
+  catch-up merges are skipped because a rebase merge drops them. A merge commit
+  with content of its own, a missing base, an incomplete commit list, or more than
+  250 commits is an error, never a pass. The usual local pre-flight
+  (`task guard:release-title` with `PR_TITLE` and `BASE_SHA`) judges a title only;
+  for a batch branch CI judges the commits, and setting `PR_HEAD_REF`,
+  `PR_HEAD_REPO`, `PR_BASE_REF`, `PR_BASE_REPO` and `DEFAULT_BRANCH` as
+  `release-content-guard.yml` does reproduces that locally. A lane PR into
+  `batch/**` is squash-merged with its title as the commit subject, so its title
+  alone is judged, by the same strict rule.
 - **Closing an issue is guarded separately.** The `closing-keywords` job in
   `closing-keywords.yml` — its own workflow, so that it can keep the
   `pull_request.edited` trigger `build.yml` deliberately drops — reads only PR

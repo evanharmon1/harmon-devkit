@@ -1,17 +1,23 @@
 name: Release Content Guard
-run-name: release-content-guard checking the PR title
+run-name: release-content-guard checking what the PR lands
 
 # Squash-merge uses the PR title as the commit subject, and release-please only
 # tags feat/fix/breaking — so a chore/docs title on a change to release-worthy
-# content (ai/skills ai/agents templates scripts) would merge WITHOUT cutting a
-# release, and tag-pinned consumers would never receive it. This guard fails
-# such a PR at review time. `edited` re-runs it when the title changes, so
-# retitling clears the check. See docs/conventions.md.
+# content (ai/skills ai/agents templates scripts) would merge WITHOUT cutting a release,
+# and tag-pinned consumers would never receive it. This guard fails such a PR at
+# review time. `edited` re-runs it when the title changes, so retitling clears
+# the check. See docs/conventions.md.
+#
+# A batch PR (a same-repository `batch/**` head into the default branch) is
+# rebase-merged, so the script also judges each commit by its own subject against
+# the paths that commit changes. The title is still judged, in case the batch is
+# squashed by mistake. A lane PR into `batch/**` is squash-merged into the batch,
+# so its title is judged by the batch commit rule.
 
 on:
   pull_request:
     types: [opened, edited, synchronize, reopened]
-    branches: [main]
+    branches: [main, 'batch/**']
 
 concurrency:
   group: release-content-guard-${{ github.event.pull_request.number }}
@@ -42,14 +48,22 @@ jobs:
       - uses: arduino/setup-task@c0bc642852239c2689f73f4ea6459c29405f3c52 # v3.0.0
         with:
           # renovate: datasource=github-releases depName=go-task/task extractVersion=^v(?<version>.+)$
-          version: 3.54.0
+          version: 3.55.0
           repo-token: ${{ secrets.GITHUB_TOKEN }}
-      - name: Require a releasing title for release-worthy content changes
-        # PR title/body are untrusted input — pass them through the environment
-        # (never interpolate into the run script) and only string-match on them.
+      - name: Require a releasing subject for release-worthy content changes
+        # PR title/body and branch names are untrusted input — pass them through
+        # the environment (never interpolate into the run script) and only
+        # string-match on them.
         env:
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_BODY: ${{ github.event.pull_request.body }}
+          # How the PR lands: the script recognizes a batch PR from these five
+          # and fails when one is missing.
+          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          PR_BASE_REPO: ${{ github.event.pull_request.base.repo.full_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           # The base BRANCH, not `pull_request.base.sha`: the payload's base sha
           # is the base tip as of PR creation and is not refreshed when the base
           # branch moves, so a rebased/force-pushed head makes the three-dot

@@ -466,6 +466,15 @@ if [ "$report_unregistered" = 1 ] || [ "$prune" = 1 ]; then
         agent:kimi-k2) printf '%s' 'claim:kimi' ;;
         agent:qwen-code) printf '%s' 'claim:qwen' ;;
         claim:codex) printf '%s' 'claim:gpt' ;;
+        # The bottom Tier rung was renamed from local to micro (ADR 2026-12-20):
+        # each retired spelling has exactly one destination, its micro twin.
+        tier:local) printf '%s' 'tier:micro' ;;
+        tier:orchestrator:local | tier:implementer:local | tier:challenger:local | tier:reviewer:local | tier:integrator:local)
+            # Not ${source#tier:}: a live label can be mixed case, and prefix
+            # removal is case-sensitive even under nocasematch.
+            suffix="${source#*:}"
+            printf 'tier:%s:micro' "${suffix%%:*}"
+            ;;
         claim:codex:*)
             suffix="${source#*:}"
             printf 'claim:gpt:%s' "${suffix#*:}"

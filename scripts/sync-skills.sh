@@ -755,6 +755,46 @@ clone_ref() {
     git -C "$2" rev-parse HEAD
 }
 
+# Compare the installed artifact, independent of Git config or diff drivers.
+# Check symlinks before their targets, and executable permission as well as
+# bytes. Quoted globs preserve hidden files and names containing whitespace.
+tree_equal() {
+    local entry left_target right_target left_exec right_exec
+    if [ -L "$1" ]; then
+        [ -L "$2" ] || return 1
+        # Keep trailing newlines in link targets through command substitution.
+        left_target="$(readlink "$1" && printf '.')" || return 1
+        right_target="$(readlink "$2" && printf '.')" || return 1
+        [ "$left_target" = "$right_target" ]
+    elif [ -L "$2" ]; then
+        return 1
+    elif [ -f "$1" ]; then
+        [ -f "$2" ] || return 1
+        # Git records the owner execute bit. Effective access (-x) can be
+        # granted by another class's bit or an ACL, especially for root.
+        left_exec="$(find "$1" -prune -perm -u+x -print)" || return 1
+        right_exec="$(find "$2" -prune -perm -u+x -print)" || return 1
+        if [ -n "$left_exec" ]; then
+            [ -n "$right_exec" ] || return 1
+        else
+            [ -z "$right_exec" ] || return 1
+        fi
+        cmp -s "$1" "$2"
+    elif [ -d "$1" ]; then
+        [ -d "$2" ] || return 1
+        for entry in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+            [ -e "$entry" ] || [ -L "$entry" ] || continue
+            tree_equal "$entry" "$2/${entry##*/}" || return 1
+        done
+        for entry in "$2"/* "$2"/.[!.]* "$2"/..?*; do
+            [ -e "$entry" ] || [ -L "$entry" ] || continue
+            [ -e "$1/${entry##*/}" ] || [ -L "$1/${entry##*/}" ] || return 1
+        done
+    else
+        return 1
+    fi
+}
+
 # vendor_categories CLONE CATEGORIES OUTDIR — materialise the named categories
 # (newline list) from CLONE, flattened, into OUTDIR.
 vendor_categories() {
@@ -1671,7 +1711,7 @@ cmd_verify() {
         [ -n "$name" ] || continue
         if ! tree_equal "$real/$name" "$WORKDIR/vendor/$name"; then
             echo "✗ vendored skill '$name' differs from the pin:" >&2
-            diff -r "$real/$name" "$WORKDIR/vendor/$name" >&2 || true
+            echo "  file content, type, link target, or executable permission differs" >&2
             drift=1
         fi
     done <<EOF

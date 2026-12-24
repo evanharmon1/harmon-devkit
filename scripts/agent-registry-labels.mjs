@@ -40,7 +40,7 @@ const COLOR_FOREMAN = '1D76DB'
 const COLOR_TIER_ROLE = '7057FF'
 
 const TIER_BLURBS = new Map([
-  ['local', 'self-hosted endpoint first'],
+  ['micro', 'smallest qualified model'],
   ['economy', 'cheapest qualified hosted model'],
   ['standard', 'reliable general-purpose coding model'],
   ['frontier', 'opus-class heavyweight, no warm-up'],
@@ -219,7 +219,8 @@ if (mode === 'model' || mode === 'all') {
 }
 
 if (mode === 'model-version' || mode === 'all') {
-  // Every version, retired included, so history keeps its labels.
+  // Slugs are shared across lines. Keep one neutral label for every status
+  // and show the lifecycle of each release in the per-line table below.
   modelRecords(
     'model-version',
     lineEntries().flatMap(({ family, line }) =>
@@ -292,26 +293,22 @@ if (mode === 'docs-tables') {
     '',
     '#### Model families',
     '',
-    '| Family | Name | Model lines (current version) |',
+    '| Family | Name | Model lines and version status |',
     '| --- | --- | --- |'
   )
-  // A model entry is a line (harmon-init#1516): render its slug with the current
-  // version, then any retired ones, so the table answers both "which claim
-  // label" (the line slug) and "which release" (the version).
   for (const family of registry.families ?? []) {
     const slug = cell(family.slug, 'family slug')
     const name = cell(family.display_name, `family '${slug}' display_name`)
     const models = (family.models ?? [])
       .map((model) => {
         const line = cell(model.slug, `family '${slug}' model slug`)
-        const version = (entry) => cell(entry.slug, `family '${slug}' line '${line}' version slug`)
-        const versions = model.versions ?? []
-        const current = versions.filter((entry) => entry.retired !== true).map(version)
-        const retired = versions.filter((entry) => entry.retired === true).map(version)
-        const history = retired.length ? ` (retired ${retired.join(', ')})` : ''
-        return `${[code(line), ...current].join(' ')}${history}`
+        const versions = model.versions.map((entry) => {
+          const version = cell(entry.slug, `family '${slug}' line '${line}' version slug`)
+          return `${version} (${entry.status})`
+        })
+        return `${code(line)} ${versions.join(', ')}`
       })
-      .join(', ')
+      .join(' · ')
     lines.push(`| ${code(slug)} | ${name} | ${models || '—'} |`)
   }
 

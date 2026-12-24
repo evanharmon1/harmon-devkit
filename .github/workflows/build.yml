@@ -1,9 +1,21 @@
 name: Build & Validate
 
 on:
+  # batch/** holds agent lanes that land together (docs/guides/devflow.md,
+  # "Batch branches in CI").
   push:
     branches:
       - main
+      - "batch/**"
+  # No `edited`: it fires on a PR title/body edit, and the dev loop's readiness
+  # gate REQUIRES body edits (ticking `## Deferred findings`), so carrying it
+  # here made satisfying one gate condition invalidate another — every
+  # settlement restarted the whole matrix. `edited` also fires on a
+  # base-BRANCH change; dropping that re-run is deliberate. Retargeting a PR
+  # is rare, and a strict required-status-checks policy already forces an
+  # up-to-date head before merge, which lands as a `synchronize` this list
+  # does cover. Title/body-dependent guards keep `edited` in their OWN
+  # workflows: closing-keywords.yml and release-content-guard.yml.
   pull_request:
     # Body/title edits rerun the cheap required closing-keywords.yml guard,
     # plus Tracking Guard and Release Content Guard for eligible PRs. Build
@@ -13,16 +25,20 @@ on:
     types: [opened, synchronize, reopened]
     branches:
       - main
+      - "batch/**"
   merge_group:
   workflow_dispatch:
 
 # Parallel jobs that all call into the Taskfile so local + CI run identical commands.
 # A final `verify` job aggregates statuses for branch protection
-# (required checks: verify + security). Every job's toolchain setup goes through
-# the shared ./.github/actions/setup composite action.
+# (required checks: verify + security; a batch run reports verify-batch instead
+# of verify). Every job's toolchain setup goes through the shared
+# ./.github/actions/setup composite action.
 
 concurrency:
-  group: build-${{ github.ref }}
+  # A batch tip gets one group per commit: a shared group keeps a single pending
+  # run, so quick lane merges would drop the run for the merge that broke it.
+  group: build-${{ github.ref }}${{ github.event_name == 'push' && startsWith(github.ref, 'refs/heads/batch/') && format('-{0}', github.sha) || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -251,6 +267,11 @@ jobs:
         run: task security:sast
 
   verify:
+    # A batch run (a pull request into batch/**, or a push to one) reports as
+    # `verify-batch`. Check runs belong to a commit, not to a pull request, and a
+    # batch tip is also the head of the batch pull request; under one name, a
+    # batch result would satisfy the default branch's required `verify`.
+    name: ${{ (github.event_name == 'pull_request' && startsWith(github.base_ref, 'batch/') || github.event_name == 'push' && startsWith(github.ref, 'refs/heads/batch/')) && 'verify-batch' || 'verify' }}
     if: always()
     needs: [changes, check, repo-guards, devcontainer-permissions, test-contracts, test-helpers, test-skills, security]
     # Runner switch: CI_RUNS_ON repo/org variable unset -> the rendered

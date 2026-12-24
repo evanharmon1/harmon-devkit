@@ -38,3 +38,24 @@ if AGENT_INSTRUCTIONS_WARN_BYTES=not-a-number bash "$check" "$exact" >/dev/null 
 fi
 
 echo "==> AGENTS.md size advisory OK"
+
+echo "==> explicit Codex budgets cover the complete policy"
+config="$tmpdir/config.toml"
+printf 'project_doc_max_bytes = 32769\n[agents]\n' >"$config"
+bash "$check" "$over" "$config" >/dev/null 2>&1 || fail "exact configured budget failed"
+printf 'project_doc_max_bytes = 32768\n' >"$config"
+if bash "$check" "$over" "$config" >/dev/null 2>&1; then
+    fail "insufficient configured budget was accepted"
+fi
+printf '[agents]\nproject_doc_max_bytes = 131072\n' >"$config"
+if bash "$check" "$over" "$config" >/dev/null 2>&1; then
+    fail "nested budget was accepted as a root setting"
+fi
+printf 'project_doc_max_bytes = "invalid"\n' >"$config"
+if bash "$check" "$over" "$config" >/dev/null 2>&1; then
+    fail "invalid configured budget was accepted"
+fi
+printf 'project_doc_max_bytes = 131_072 # room for guidance\n' >"$config"
+bash "$check" "$over" "$config" >/dev/null 2>&1 || fail "valid TOML integer failed"
+bash "$check" "$exact" "$tmpdir/no-devcontainer.toml" >/dev/null 2>&1 ||
+    fail "optional absent config failed"

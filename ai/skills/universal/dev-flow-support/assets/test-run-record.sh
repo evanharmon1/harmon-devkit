@@ -6292,17 +6292,17 @@ an agent finder on another model@@apex@.producer.model = "fixture-gemini-neon"
 an agent finder on another harness@@apex@.producer.harness = "claude-code"
 an agent finder at another tier@@apex@.producer.tier = "frontier"
 a primary agent finder in the slot of another primary@@apex@.payload.slot = "codex-adversarial" | .payload.substitutes_for = "codex-adversarial"
-a primary cli finder below the role tier, exactly as an override resolved it@below the run's resolved challenger tier apex@apex@.producer = {harness: "codex-cli", model: "gpt-5.6-terra", tier: "standard"} | .payload.finder = "codex-adversarial" | .payload.slot = "codex-adversarial"
+a primary cli finder below the role tier, exactly as an override resolved it@below the run's resolved challenger tier apex@apex@.producer = {harness: "codex-cli", model: "gpt-6.1-terra", tier: "standard"} | .payload.finder = "codex-adversarial" | .payload.slot = "codex-adversarial"
 an agent finder on another harness at the role tier@@apex@.producer = {harness: "claude-code", model: "claude-opus-5-5", tier: "apex"}
 an agent finder on its own harness and model, but at the role tier@@apex@.producer.tier = "apex"
 an agent finder on another harness above the role tier@@frontier@.producer = {harness: "claude-code", model: "claude-opus-5-5", tier: "apex"}
 ROWS
     cp "$tmp/agent-policy.json" "$af_dir/policy.json"
-    jq -e '.finder_models.challenge[] | select(.finder == "codex-adversarial") | .cli_model == "gpt-5.6-terra" and .tier == "standard"' \
+    jq -e '.finder_models.challenge[] | select(.finder == "codex-adversarial") | .cli_model == "gpt-6.1-terra" and .tier == "standard"' \
         "$af_dir/policy.json" >/dev/null || fail 'fixture: the cli finder is not lowered by its override'
     # A substitute under its own name needs the role's tier, and only that. An
     # admitted form stops at a later check here, so the slot stays free.
-    jq '.producer = {harness: "codex-cli", model: "gpt-6-astra", tier: "apex"} | .payload.finder = "codex-adversarial" |
+    jq '.producer = {harness: "codex-cli", model: "gpt-6.3-astra", tier: "apex"} | .payload.finder = "codex-adversarial" |
         .payload.substitutes_for = "gemini-low" | .payload.counts.P1 = 2' "$candidate" >"$tmp/agent-mutated.json"
     expect_refused 'a substitute at the role tier' 'failed receipt validation' aw receipt --pass "$tmp/agent-mutated.json"
     jq '.producer.tier = "frontier"' "$tmp/agent-mutated.json" >"$tmp/agent-substitute.json"
@@ -6330,7 +6330,7 @@ ROWS
     cmp -s "$candidate" "$af_dir/passes/challenge-r1-gemini-low.json" || fail 'the receipt did not publish the candidate unchanged'
     if dispatch 0 >/dev/null; then fail 'a receipted slot was dispatched again'; fi
     # The other readers of a run directory pass over candidates/.
-    jq '.producer = {harness: "codex-cli", model: "gpt-6-astra", tier: "apex"} | .payload.finder = "codex-adversarial" | .payload.slot = "codex-adversarial"' \
+    jq '.producer = {harness: "codex-cli", model: "gpt-6.3-astra", tier: "apex"} | .payload.finder = "codex-adversarial" | .payload.slot = "codex-adversarial"' \
         "$candidate" >"$tmp/agent-mutated.json"
     aw receipt --pass "$tmp/agent-mutated.json" >/dev/null
     aw ledger --stage challenge >/dev/null

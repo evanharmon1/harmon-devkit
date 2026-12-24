@@ -46,7 +46,7 @@ toml_root_scalar() {
 }
 
 # renovate: datasource=npm depName=@devcontainers/cli
-DEVCONTAINER_CLI_VERSION=0.92.0
+DEVCONTAINER_CLI_VERSION=0.93.0
 
 devcontainer_cli() {
     if command -v devcontainer >/dev/null 2>&1; then
@@ -221,12 +221,12 @@ assert_unit() {
     # `-m` still overrode a pinned model; `-c model=` did not) (harmon-init#1186). The guard below is the durable half of that fix: it
     # fails if a preference ever drifts back into the boundary layer, in either
     # profile, which is how the bug arrived in the first place.
-    [ "$(toml_root_scalar model "$codex_system_config")" = "gpt-6.1-sol" ] ||
-        fail "Codex devcontainer default model is not gpt-6.1-sol"
+    [ "$(toml_root_scalar model "$codex_system_config")" = "gpt-6.2-sol" ] ||
+        fail "Codex devcontainer default model is not gpt-6.2-sol"
     [ "$(toml_root_scalar model_reasoning_effort "$codex_system_config")" = "medium" ] ||
         fail "Codex devcontainer default reasoning is not medium"
-    [ "$(toml_root_scalar project_doc_max_bytes "$codex_system_config")" = "65536" ] ||
-        fail "Codex devcontainer default project-doc budget is not 65536"
+    [ "$(toml_root_scalar project_doc_max_bytes "$codex_system_config")" = "131072" ] ||
+        fail "Codex devcontainer default project-doc budget is not 131072"
     awk '
         /^[[:space:]]*\[/ { in_tui = ($0 ~ /^[[:space:]]*\["?tui"?\]/) ; next }
         in_tui && /^[[:space:]]*"?status_line"?[[:space:]]*=/ { found = 1 }
@@ -642,6 +642,194 @@ SENTINEL_SCRIPT
     mtime_after="$(stat -c %Y "$env_file" 2>/dev/null || stat -f %m "$env_file")"
     [ "$mtime_before" = "$mtime_after" ] ||
         fail "init-env.sh churned mtime while fixing permissions on an unchanged env-file"
+
+    # 6d. Clean-main fast-forward pull, dirty/staged/feature-branch skips,
+    #     GH_TOKEN HTTPS github.com credential-helper fallback, and sanitized
+    #     non-fatal warning diagnostics on pull failure (#2223).
+    local git_test_dir real_git remote_bare clone_repo head_before head_after pull_warn pull_rc shim_dir helper_marker
+    real_git="$(command -v git)"
+    git_test_dir="$(mktemp -d "${work_dir}/git-pull.XXXXXX")"
+    remote_bare="${git_test_dir}/origin.git"
+    clone_repo="${git_test_dir}/clone"
+    GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+        "$real_git" init --bare --initial-branch=main "$remote_bare" >/dev/null 2>&1
+    GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+        "$real_git" clone "$remote_bare" "$clone_repo" >/dev/null 2>&1
+    (
+        export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYSTEM=1
+        cd "$clone_repo"
+        "$real_git" config user.name "Test"
+        "$real_git" config user.email "test@example.com"
+        "$real_git" config commit.gpgsign false
+        "$real_git" config tag.gpgsign false
+        "$real_git" config core.hooksPath /dev/null
+        printf 'v1\n' >tracked.txt
+        "$real_git" add tracked.txt
+        "$real_git" commit -m "initial" >/dev/null 2>&1
+        "$real_git" push -u origin main >/dev/null 2>&1
+    )
+    # Advance origin/main from a second checkout (plus a colliding tag `main` at
+    # v1) so clone_repo is 1 commit behind and tag/branch ambiguity is exercised.
+    GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+        "$real_git" clone "$remote_bare" "${git_test_dir}/pusher" >/dev/null 2>&1
+    (
+        export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYSTEM=1
+        cd "${git_test_dir}/pusher"
+        "$real_git" config user.name "Test"
+        "$real_git" config user.email "test@example.com"
+        "$real_git" config commit.gpgsign false
+        "$real_git" config tag.gpgsign false
+        "$real_git" config core.hooksPath /dev/null
+        printf 'v2\n' >tracked.txt
+        "$real_git" commit -am "second" >/dev/null 2>&1
+        "$real_git" push origin main >/dev/null 2>&1
+    )
+    head_before="$("$real_git" -C "$clone_repo" rev-parse HEAD)"
+    GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+        "$real_git" -C "$remote_bare" -c tag.gpgsign=false tag main "$head_before"
+
+    #     Unstaged dirty edit on main -> skip pull silently.
+    printf 'dirty\n' >"${clone_repo}/tracked.txt"
+    pull_warn="$(cd "$clone_repo" && GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+        TS_AUTHKEY=ok CLAUDE_CODE_OAUTH_TOKEN=tok AGENT_DECK_TELEGRAM_KEY=key \
+        bash "$init_env" "${work_dir}/env-git-unstaged" "${dev_allow[@]}" 2>&1 >/dev/null)"
+    [ "$("$real_git" -C "$clone_repo" rev-parse HEAD)" = "$head_before" ] ||
+        fail "init-env.sh pulled over an unstaged dirty working tree"
+    [ -z "$pull_warn" ] || fail "init-env.sh emitted unexpected stderr when skipping unstaged dirty tree: ${pull_warn}"
+    GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+        "$real_git" -C "$clone_repo" checkout -- tracked.txt
+
+    #     Staged index edit on main -> skip pull silently.
+    printf 'staged\n' >"${clone_repo}/tracked.txt"
+    GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+        "$real_git" -C "$clone_repo" add tracked.txt
+    pull_warn="$(cd "$clone_repo" && GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+        TS_AUTHKEY=ok CLAUDE_CODE_OAUTH_TOKEN=tok AGENT_DECK_TELEGRAM_KEY=key \
+        bash "$init_env" "${work_dir}/env-git-staged" "${dev_allow[@]}" 2>&1 >/dev/null)"
+    [ "$("$real_git" -C "$clone_repo" rev-parse HEAD)" = "$head_before" ] ||
+        fail "init-env.sh pulled over a staged index change"
+    [ -z "$pull_warn" ] || fail "init-env.sh emitted unexpected stderr when skipping staged index: ${pull_warn}"
+    GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+        "$real_git" -C "$clone_repo" reset --hard HEAD >/dev/null 2>&1
+
+    #     Feature branch -> skip pull silently.
+    GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+        "$real_git" -C "$clone_repo" checkout -b feat/skip-pull >/dev/null 2>&1
+    pull_warn="$(cd "$clone_repo" && GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+        TS_AUTHKEY=ok CLAUDE_CODE_OAUTH_TOKEN=tok AGENT_DECK_TELEGRAM_KEY=key \
+        bash "$init_env" "${work_dir}/env-git-branch" "${dev_allow[@]}" 2>&1 >/dev/null)"
+    [ "$("$real_git" -C "$clone_repo" rev-parse HEAD)" = "$head_before" ] ||
+        fail "init-env.sh pulled while checked out on a feature branch"
+    [ -z "$pull_warn" ] || fail "init-env.sh emitted unexpected stderr on feature branch: ${pull_warn}"
+    GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+        "$real_git" -C "$clone_repo" checkout main >/dev/null 2>&1
+
+    #     Clean main -> fast-forwards HEAD to origin/main silently (past colliding tag `main`).
+    pull_warn="$(cd "$clone_repo" && GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+        TS_AUTHKEY=ok CLAUDE_CODE_OAUTH_TOKEN=tok AGENT_DECK_TELEGRAM_KEY=key \
+        bash "$init_env" "${work_dir}/env-git-clean" "${dev_allow[@]}" 2>&1 >/dev/null)"
+    head_after="$("$real_git" -C "$clone_repo" rev-parse HEAD)"
+    [ "$head_after" = "$("$real_git" -C "$remote_bare" rev-parse refs/heads/main)" ] ||
+        fail "init-env.sh did not fast-forward a clean main checkout"
+    [ -z "$pull_warn" ] || fail "init-env.sh emitted unexpected stderr on a clean fast-forward: ${pull_warn}"
+
+    #     GH_TOKEN HTTPS github.com fallback when GIT_ASKPASS is unset:
+    #     verify argv hygiene, github.com/https scoping, and untouched .git/config.
+    shim_dir="${git_test_dir}/shim"
+    helper_marker="${git_test_dir}/cred-helper-ok"
+    mkdir -p "$shim_dir"
+    cat >"${shim_dir}/git" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+REAL_GIT="${real_git}"
+MARKER="${helper_marker}"
+case " \$* " in
+*" pull --ff-only origin refs/heads/main "*)
+    case " \$* " in
+    *ghp_test_secret_2223*)
+        echo "LEAK: GH_TOKEN appeared in git argv" >&2
+        exit 99
+        ;;
+    esac
+    if [[ " \$* " != *"credential.helper="* ]]; then
+        echo "fatal: could not read Username for 'https://github.com': terminal prompts disabled" >&2
+        exit 128
+    fi
+    cfg_args=()
+    while [ "\$#" -gt 0 ]; do
+        if [ "\$1" = "-c" ]; then
+            cfg_args+=("-c" "\$2")
+            shift 2
+        else
+            shift
+        fi
+    done
+    # Prove the transient helper supplies GH_TOKEN for https://github.com.
+    good_fill="\$(printf 'protocol=https\nhost=github.com\n\n' | GIT_TERMINAL_PROMPT=0 "\$REAL_GIT" "\${cfg_args[@]}" credential fill)"
+    case "\$good_fill" in
+    *"username=x-access-token"*"password=ghp_test_secret_2223"*) ;;
+    *)
+        echo "helper did not supply expected github.com credentials" >&2
+        exit 98
+        ;;
+    esac
+    # Prove cross-host redirects and HTTP downgrades do NOT receive GH_TOKEN.
+    bad_host_out="\$(printf 'protocol=https\nhost=evil.example.com\n\n' | GIT_TERMINAL_PROMPT=0 "\$REAL_GIT" "\${cfg_args[@]}" credential fill 2>/dev/null || true)"
+    bad_proto_out="\$(printf 'protocol=http\nhost=github.com\n\n' | GIT_TERMINAL_PROMPT=0 "\$REAL_GIT" "\${cfg_args[@]}" credential fill 2>/dev/null || true)"
+    case "\${bad_host_out}\${bad_proto_out}" in
+    *ghp_test_secret_2223*)
+        echo "LEAK: helper emitted GH_TOKEN to non-github host or http protocol" >&2
+        exit 97
+        ;;
+    esac
+    printf 'ok\n' >"\$MARKER"
+    exit 0
+    ;;
+esac
+exec "\$REAL_GIT" "\$@"
+EOF
+    chmod +x "${shim_dir}/git"
+    GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+        "$real_git" -C "$clone_repo" remote set-url origin "https://github.com/harmonops/private-test.git"
+    cp "${clone_repo}/.git/config" "${git_test_dir}/gitconfig.before"
+    rm -f "$helper_marker"
+    pull_rc=0
+    pull_warn="$(cd "$clone_repo" && env -u GIT_ASKPASS GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYSTEM=1 PATH="${shim_dir}:${PATH}" \
+        GH_TOKEN=ghp_test_secret_2223 FOREMAN_AGENT_GH_TOKEN=ro CLAUDE_CODE_OAUTH_TOKEN=tok AGENT_DECK_TELEGRAM_KEY=key \
+        bash "$init_env" "${work_dir}/env-git-ghtoken" "${bot_allow[@]}" 2>&1 >/dev/null)" || pull_rc=$?
+    [ "$pull_rc" -eq 0 ] || fail "init-env.sh exited ${pull_rc} during GH_TOKEN HTTPS fallback"
+    [ -z "$pull_warn" ] || fail "init-env.sh warned even though GH_TOKEN fallback pull succeeded: ${pull_warn}"
+    [ -f "$helper_marker" ] || fail "init-env.sh did not complete verified GH_TOKEN credential-helper fallback"
+    cmp -s "${clone_repo}/.git/config" "${git_test_dir}/gitconfig.before" ||
+        fail "init-env.sh modified .git/config during GH_TOKEN fallback"
+
+    #     Failed pull remains non-fatal (exit 0), emits init-env.sh: warning:,
+    #     and redacts GH_TOKEN + URL userinfo from stderr.
+    cat >"${shim_dir}/git" <<EOF
+#!/usr/bin/env bash
+REAL_GIT="${real_git}"
+case " \$* " in
+*" pull --ff-only origin refs/heads/main "*)
+    echo "fatal: Authentication failed for 'https://x-access-token:ghp_test_secret_2223@github.com/harmonops/private-test.git/' (token ghp_test_secret_2223)" >&2
+    exit 128
+    ;;
+esac
+exec "\$REAL_GIT" "\$@"
+EOF
+    chmod +x "${shim_dir}/git"
+    pull_rc=0
+    pull_warn="$(cd "$clone_repo" && env -u GIT_ASKPASS GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYSTEM=1 PATH="${shim_dir}:${PATH}" \
+        GH_TOKEN=ghp_test_secret_2223 FOREMAN_AGENT_GH_TOKEN=ro CLAUDE_CODE_OAUTH_TOKEN=tok AGENT_DECK_TELEGRAM_KEY=key \
+        bash "$init_env" "${work_dir}/env-git-fail" "${bot_allow[@]}" 2>&1 >/dev/null)" || pull_rc=$?
+    [ "$pull_rc" -eq 0 ] || fail "init-env.sh exited ${pull_rc} on failed git pull — initializeCommand must stay non-fatal"
+    case "$pull_warn" in
+    *"init-env.sh: warning: git pull --ff-only origin refs/heads/main failed"*) ;;
+    *) fail "init-env.sh did not emit a warning on failed git pull: ${pull_warn}" ;;
+    esac
+    case "$pull_warn" in
+    *ghp_test_secret_2223*) fail "init-env.sh leaked GH_TOKEN in its git pull warning: ${pull_warn}" ;;
+    esac
+    cd "$work_dir"
 
     # 7. tailscale-connect.sh no-ops (exit 0, prints its "unavailable" message)
     #    when `tailscale` is not on PATH. Invoke with an absolute bash path so
@@ -2128,9 +2316,9 @@ s.listen(1)' "$ts_sock" 2>/dev/null && [ -S "$ts_sock" ]; then
     # A kill-resistant gh (TERM trapped) must still resolve inside the
     # caller's window: the kill grace is parameterized so the status
     # board's outer bound can contain deadline + grace, and the helper's
-    # own timed-out note survives to be printed. Elapsed is the assertion:
-    # the default 5s grace would run ~6s and lose the note to the outer
-    # kill.
+    # own timed-out note survives to be printed. Assert the exact timeout
+    # arguments separately from elapsed time: host scheduling can consume a
+    # tight 5s wall-clock allowance even when the requested grace is correct.
     #
     # The stub is a shell with a surviving DESCENDANT (`sleep` inherits the
     # ignored TERM), which is what separates the two timeout(1) families:
@@ -2143,24 +2331,36 @@ s.listen(1)' "$ts_sock" 2>/dev/null && [ -S "$ts_sock" ]; then
     # under a double whose KILL reaches only its direct child, which keeps it
     # honest on a host (GNU, macOS) whose real timeout would never have shown
     # the failure.
-    local gh_id_impl gh_id_real_timeout
+    local gh_id_impl gh_id_real_timeout gh_id_timeout_impl
     gh_id_real_timeout="$(readlink "${gh_id_bin}/timeout")"
     printf '%s\n' '#!/bin/sh' "trap '' TERM" 'sleep 45' >"${gh_id_bin}/gh"
     for gh_id_impl in host direct-child; do
         rm -f "${gh_id_bin}/timeout"
         if [ "$gh_id_impl" = host ]; then
-            ln -s "$gh_id_real_timeout" "${gh_id_bin}/timeout"
+            gh_id_timeout_impl="$gh_id_real_timeout"
         else
-            cp "${repo_root}/scripts/lib/timeout-direct-child.sh" "${gh_id_bin}/timeout"
-            chmod 0755 "${gh_id_bin}/timeout"
+            gh_id_timeout_impl="${repo_root}/scripts/lib/timeout-direct-child.sh"
         fi
+        cat >"${gh_id_bin}/timeout" <<'TIMEOUT_ARGUMENTS'
+#!/bin/sh
+printf '%s\n' "$@" >"$GH_IDENTITY_TEST_TIMEOUT_ARGS"
+exec "$GH_IDENTITY_TEST_TIMEOUT_IMPL" "$@"
+TIMEOUT_ARGUMENTS
+        chmod 0755 "${gh_id_bin}/timeout"
         gh_id_start="$(date +%s)"
         gh_id_rc=0
         gh_id_out="$(GH_IDENTITY_TIMEOUT=1 GH_IDENTITY_KILL_GRACE=1 \
+            GH_IDENTITY_TEST_TIMEOUT_ARGS="${work_dir}/timeout-args" \
+            GH_IDENTITY_TEST_TIMEOUT_IMPL="$gh_id_timeout_impl" \
             PATH="$gh_id_bin" "$bash_bin" "$gh_check" 2>&1)" || gh_id_rc=$?
         gh_id_elapsed=$(($(date +%s) - gh_id_start))
-        [ "$gh_id_elapsed" -lt 5 ] ||
-            fail "kill-resistant gh took ${gh_id_elapsed}s under a 1s deadline + 1s grace with the ${gh_id_impl} timeout — the probe is bounded by something other than the deadline (a surviving descendant holding the capture open, or an unparameterized grace)"
+        printf '%s\n' -k 1 1 gh auth status >"${work_dir}/timeout-args-expected"
+        cmp -s "${work_dir}/timeout-args-expected" "${work_dir}/timeout-args" ||
+            fail "kill-resistant gh did not request the 1s deadline and 1s grace with the ${gh_id_impl} timeout"
+        # A surviving descendant sleeps 45s. This bound still detects capture
+        # inheritance while leaving scheduler headroom on a busy test host.
+        [ "$gh_id_elapsed" -lt 30 ] ||
+            fail "kill-resistant gh took ${gh_id_elapsed}s with the ${gh_id_impl} timeout — a surviving descendant may be holding the capture open"
         [ "$gh_id_rc" = "3" ] ||
             fail "kill-resistant gh exited ${gh_id_rc} with the ${gh_id_impl} timeout, expected indeterminate (3)"
         case "$gh_id_out" in
@@ -2479,7 +2679,7 @@ assert_container() {
         fail "could not read the managed Codex sandbox mode"
     codex_approval="$(docker exec -u vscode "$container_id" cat /etc/codex/managed_config.toml | toml_root_scalar approval_policy -)" ||
         fail "could not read the managed Codex approval policy"
-    [ "$codex_model" = "gpt-6.1-sol" ] || fail "Codex default model is '${codex_model}', expected gpt-6.1-sol"
+    [ "$codex_model" = "gpt-6.2-sol" ] || fail "Codex default model is '${codex_model}', expected gpt-6.2-sol"
     [ "$codex_effort" = "medium" ] || fail "Codex default reasoning is '${codex_effort}', expected medium"
     # The running container must keep the two layers separate, not just the
     # repo copies: a preference in the managed layer is unoverridable.

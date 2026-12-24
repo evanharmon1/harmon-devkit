@@ -369,9 +369,10 @@ UI-only) only seed new repos.
 pure addition), re-run `task setup:github-labels` to provision the new
 labels here — it is additive and never deletes, so existing labels and
 the issues they sit on are untouched — then classify open issues with the
-added families. A RENAMED family (like `method:*` → `strategy:*` above)
-is not a pure addition — provision the new destinations first, then
-migrate the old associations before retiring their labels.
+added families. A RENAMED label is not a pure addition — rename it in
+place first; where both names already exist, migrate the old associations
+before retiring the old label. Where an entry here gives its own steps, as
+for `method:*` → `strategy:*` above, follow those.
 
 - [ ] **[human-only]** Probe: Read the repository label list and its issue usage before considering retirement. Write: none. <!-- reconcile-id: template-inspect-live-label-drift-before-reti-047 --> **Inspect live label drift before retiring anything** — keep
       the default setup path additive, then run

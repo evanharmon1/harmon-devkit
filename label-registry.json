@@ -107,7 +107,10 @@
         {
           "value": "blocked",
           "description": "External blocker or draft PR awaiting human input (reason in a comment)",
-          "writers": ["human", "agent"],
+          "writers": [
+            "human",
+            "agent"
+          ],
           "writer_note": "humans at triage; agents when a draft PR needs a human decision or input",
           "readers": "humans, the Triage view and delivery PRs"
         },
@@ -130,7 +133,10 @@
         {
           "value": "parked",
           "description": "Draft PR passed the handoff check and is waiting its turn in the merge queue",
-          "writers": ["human", "agent"],
+          "writers": [
+            "human",
+            "agent"
+          ],
           "writer_note": "the orchestrator after the handoff check",
           "readers": "humans and the merge queue",
           "lifecycle_note": "draft delivery PR waiting behind the queue head; removed when promoted, blocked, merged or closed"
@@ -138,7 +144,10 @@
         {
           "value": "merge-ready",
           "description": "Queue-head PR passed the live handoff check and awaits human review or merge",
-          "writers": ["human", "agent"],
+          "writers": [
+            "human",
+            "agent"
+          ],
           "writer_note": "the orchestrator after the live handoff check",
           "readers": "humans and the merge queue",
           "lifecycle_note": "promoted queue-head delivery PR; removed when its handoff check is invalidated, or the PR merges or closes"
@@ -146,7 +155,10 @@
         {
           "value": "needs-review",
           "description": "An agent still owes review work on the delivery PR",
-          "writers": ["human", "agent"],
+          "writers": [
+            "human",
+            "agent"
+          ],
           "writer_note": "agents tracking review work they still owe",
           "readers": "humans, the review list; the agent queue, which excludes it",
           "lifecycle_note": "added when an agent owes review work on the issue's delivery PR; removed when it owes none (handoff to a human for review or merge), when review pulls work back into fix rounds (the claim takes over), when the issue closes, or when the delivery PR ends (merged into any branch or closed unmerged)"
@@ -466,8 +478,19 @@
           "description": "Shared agent skills and skills sync; subsystem workflow skills belong to that subsystem's area"
         },
         {
+          "value": "review",
+          "description": "Code of the challenge and review stages: reviewer agent, exit script, round tooling"
+        },
+        {
+          "value": "integration",
+          "description": "Code of the integration stage: integrator agent, handoff check, Codex cycle checker"
+        },
+        {
           "value": "gauntlet",
-          "description": "The challenge/review second-model stage: scripts, gates, and skill wiring"
+          "retired": true,
+          "writer_note": "nobody \u2014 renamed",
+          "trust_note": "retired \u2014 renamed to `area:review`, after the stages it covers",
+          "lifecycle_note": "rename the label in place to `area:review`, in the same sitting as merging the change that brings the new names and before anyone runs `task setup:github-labels`; where both already exist, use guarded `--prune` with `--migrate area:gauntlet=area:review`"
         },
         {
           "value": "templates",
@@ -487,6 +510,10 @@
         },
         {
           "value": "shepherd",
+          "retired": true,
+          "writer_note": "nobody \u2014 renamed",
+          "trust_note": "retired \u2014 renamed to `area:integration`, after the stage it covers",
+          "lifecycle_note": "rename the label in place to `area:integration`, in the same sitting as merging the change that brings the new names and before anyone runs `task setup:github-labels`; where both already exist, use guarded `--prune` with `--migrate area:shepherd=area:integration`",
           "description": "The shepherd skill and its checker/readiness-gate assets"
         },
         {
@@ -584,8 +611,17 @@
       "color": "7057FF",
       "values": [
         {
+          "value": "micro",
+          "description": "Model tier: smallest qualified model, wherever it runs; escalation allowed"
+        },
+        {
           "value": "local",
-          "description": "Model tier: self-hosted endpoint first; may escalate to economy"
+          "description": "Model tier: deprecated spelling of micro",
+          "retired": true,
+          "writer_note": "nobody \u2014 renamed",
+          "readers": "readers still resolve it as the bottom rung during the alias window",
+          "trust_note": "retired \u2014 renamed to `tier:micro` (ADR 2026-12-20); never provisioned",
+          "lifecycle_note": "rename the label in place to `tier:micro` before the first provisioning run at this release; where both already exist, use guarded `--prune` with `--migrate tier:local=tier:micro`"
         },
         {
           "value": "economy",
@@ -1058,12 +1094,14 @@
       "purpose": "Slate membership only; not an issue state or ownership marker.",
       "axis": "meta",
       "source": "inline",
-      "writers": ["tool:orchestrate"],
+      "writers": [
+        "tool:orchestrate"
+      ],
       "writer_note": "/orchestrate automation that applies and removes this label is pending harmon-devkit#1688; until it lands, nothing applies the provisioned label.",
       "readers": "humans; /claim membership reporting is pending harmon-devkit#1688",
       "lifecycle": "tool-managed",
       "lifecycle_note": "Provisioned but unused until /orchestrate automation that applies and removes the label lands in harmon-devkit#1688.",
-      "trust_note": "provisioned; **membership-only** — not a state or ownership signal; counts toward no ceiling",
+      "trust_note": "provisioned; **membership-only** \u2014 not a state or ownership signal; counts toward no ceiling",
       "exclusive": false,
       "provision": true,
       "color": "8250DF",

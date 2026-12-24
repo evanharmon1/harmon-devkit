@@ -12,12 +12,68 @@ set -euo pipefail
 # parameters, so they flow into the env-file on every rebuild.
 
 # Keep devcontainer config up to date on rebuilds.
-# Only fast-forward main — don't touch feature branches or dirty trees.
-if git rev-parse --is-inside-work-tree &>/dev/null &&
-    [ "$(git rev-parse --abbrev-ref HEAD)" = "main" ] &&
-    git diff --quiet 2>/dev/null; then
-    git pull --ff-only origin main 2>/dev/null || true
-fi
+# Only fast-forward main — don't touch feature branches or dirty trees
+# (unstaged or staged). Never fail initializeCommand on a pull error, and
+# never persist or echo GH_TOKEN into .git/config, remote URLs, or logs.
+sync_clean_main() {
+    git rev-parse --is-inside-work-tree >/dev/null 2>&1 || return 0
+    [ "$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)" = "main" ] || return 0
+    git diff --quiet 2>/dev/null || return 0
+    git diff --cached --quiet 2>/dev/null || return 0
+
+    local origin_url pull_err pull_rc cred_helper sanitized_err
+    origin_url="$(git remote get-url origin 2>/dev/null || true)"
+    [ -n "$origin_url" ] || return 0
+
+    pull_rc=0
+    pull_err="$(GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never \
+        git pull --ff-only origin refs/heads/main 2>&1 >/dev/null)" || pull_rc=$?
+
+    if [ "$pull_rc" -ne 0 ] && [ -z "${GIT_ASKPASS:-}" ] && [ -n "${GH_TOKEN:-}" ]; then
+        case "$origin_url" in
+        [Hh][Tt][Tt][Pp][Ss]://[Gg][Ii][Tt][Hh][Uu][Bb].[Cc][Oo][Mm]/*)
+            # Scope GH_TOKEN strictly to https://github.com via git's stdin
+            # credential protocol so cross-host redirects or HTTP downgrades
+            # never receive it, and read GH_TOKEN from env rather than argv.
+            # shellcheck disable=SC2016
+            cred_helper='!f() {
+                [ "${1:-}" = "get" ] || exit 0
+                proto=""
+                host=""
+                while IFS= read -r line; do
+                    case "$line" in
+                    protocol=*) proto="${line#protocol=}" ;;
+                    host=*) host="${line#host=}" ;;
+                    "") break ;;
+                    esac
+                done
+                if [ "$proto" = "https" ] && [ "$host" = "github.com" ]; then
+                    printf "username=x-access-token\npassword=%s\n\n" "$GH_TOKEN"
+                fi
+            }; f'
+            pull_rc=0
+            pull_err="$(GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never \
+                git -c credential.helper= -c "credential.helper=${cred_helper}" \
+                pull --ff-only origin refs/heads/main 2>&1 >/dev/null)" || pull_rc=$?
+            ;;
+        esac
+    fi
+
+    if [ "$pull_rc" -ne 0 ]; then
+        sanitized_err="$pull_err"
+        if [ -n "${GH_TOKEN:-}" ]; then
+            sanitized_err="${sanitized_err//"$GH_TOKEN"/[REDACTED]}"
+        fi
+        if [ -n "${AGENT_GH_TOKEN:-}" ]; then
+            sanitized_err="${sanitized_err//"$AGENT_GH_TOKEN"/[REDACTED]}"
+        fi
+        sanitized_err="$(printf '%s\n' "$sanitized_err" | sed -E 's#(https?://)[^/@[:space:]]+@#\1[REDACTED]@#g')"
+        echo "init-env.sh: warning: git pull --ff-only origin refs/heads/main failed (exit ${pull_rc}); continuing with local HEAD:" >&2
+        if [ -n "$sanitized_err" ]; then
+            printf '%s\n' "$sanitized_err" | sed 's/^/init-env.sh:   /' >&2
+        fi
+    fi
+}
 
 # `--profile agent` (first arguments) selects the AGENT posture's closed,
 # fail-closed allow-list — see "Agent posture" below. It is an explicit flag,
@@ -44,6 +100,8 @@ if [ "$PROFILE" = "agent" ] && [ -z "${1:-}" ]; then
 fi
 ENV_FILE="${1:-.devcontainer/devcontainer.env}"
 shift || true
+
+sync_clean_main
 
 # This script controls two things about the env-file: which vars it INJECTS
 # (from the host env, per the profile's allow-list) and which it EVICTS (strips
@@ -129,12 +187,21 @@ contains() {
     return 1
 }
 
+# Docker removes a UTF-8 BOM only at the start of the first line. Normalize
+# that header once before every profile checks or filters names, without
+# writing the env-file until its guard and the final comparison pass.
+WORK_FILE="$(mktemp)"
+trap 'rm -f "$WORK_FILE"' EXIT
+if [ -f "$ENV_FILE" ]; then
+    LC_ALL=C sed "1s/^$(printf '\357\273\277')//" "$ENV_FILE" >"$WORK_FILE"
+fi
+
 # ── Agent posture guard ─────────────────────────────────────────────
 # Fails CLOSED rather than filtering: the other profiles silently drop an
 # unrecognized allow-list entry and evict disallowed vars, but an agent
 # container runs unwatched, so a misconfiguration must stop the build (this
 # runs as initializeCommand, where a non-zero exit aborts it) instead of being
-# quietly repaired. Two checks, both before anything is written:
+# quietly repaired. Two checks, both before the env-file is written:
 #   1. every name the caller allow-lists must be admissible in the agent posture;
 #   2. the agent env-file may hold nothing but those allow-listed names. Docker
 #      also reads a bare `NAME` line (no `=`) as "pass the host's value
@@ -166,7 +233,7 @@ if [ "$PROFILE" = "agent" ]; then
                 echo "init-env.sh: agent posture: ${ENV_FILE} holds '${agent_name}', which this profile does not admit" >&2
                 agent_guard_failed=1
             fi
-        done <"$ENV_FILE"
+        done <"$WORK_FILE"
     fi
     if [ "$agent_guard_failed" -ne 0 ]; then
         echo "init-env.sh: agent posture: refusing to continue. Remove the names above from the env-file and the initializeCommand allow-list; see docs/guides/devcontainers.md." >&2
@@ -200,18 +267,16 @@ fi
 # Coder's devcontainer integration to consider the config dirty and recreate
 # the container. Everything below therefore reads and writes WORK_FILE, never
 # ENV_FILE.
-WORK_FILE="$(mktemp)"
-trap 'rm -f "$WORK_FILE"' EXIT
-cat "$ENV_FILE" >"$WORK_FILE"
 
-# Remove every line setting $1 from $2, portably. GNU `sed -i` is not
+# Remove assignment and bare-name host pass-through entries for $1 from $2.
+# Docker accepts leading whitespace and CRLF env files. GNU `sed -i` is not
 # available on macOS (BSD sed needs a suffix arg after -i, so `sed -i expr
 # file` silently does nothing useful) — and initializeCommand runs this
 # script on the HOST, which is often a Mac.
 strip_var() {
     local tmp
     tmp="$(mktemp)"
-    grep -v "^${1}=" "$2" >"$tmp" || true
+    grep -Ev "^[[:space:]]*${1}(=|[[:space:]]*$)" "$2" >"$tmp" || true
     mv "$tmp" "$2"
 }
 
@@ -260,6 +325,18 @@ for var in "${ALLOWED_VARS[@]}"; do
         missing="${missing:+$missing }${var}"
     fi
 done
+
+# Filtering can expose a later BOM-prefixed line as Docker's header, or leave
+# a second BOM after initial normalization. Refuse that ambiguous output before
+# replacing the original projection; Docker would strip another header byte set.
+first_line=""
+IFS= read -r first_line <"$WORK_FILE" || true
+case "$first_line" in
+"$(printf '\357\273\277')"*)
+    echo 'init-env.sh: refusing output with a remaining UTF-8 BOM header' >&2
+    exit 1
+    ;;
+esac
 
 # Write back ONLY on a real difference, so a no-op run leaves the env-file's
 # mtime (and inode) untouched.

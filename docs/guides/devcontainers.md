@@ -15,8 +15,8 @@ what make that true: the bot profile leaves `TS_AUTHKEY` off its allow-list so a
 tailnet key never reaches an agent container, and the dev profile leaves
 `GH_TOKEN` off so a bot credential never reaches a human one.
 
-**Codex follows the same split.** Both profiles default to `gpt-6.1-sol` with
-medium reasoning and a 64 KiB project-instruction budget. The **dev** profile
+**Codex follows the same split.** Both profiles default to `gpt-6.2-sol` with
+medium reasoning and a 128 KiB project-instruction budget. The **dev** profile
 uses `workspace-write`, `on-request`, and Auto-review: the sandbox defines the
 writable boundary, while eligible exits from it are reviewed automatically.
 The **bot** changes the managed config to `danger-full-access` plus `never`, so
@@ -889,10 +889,10 @@ asked only when `devcontainer=true`) to ship the `claude-kimi`, `claude-deepseek
 four mirror the equivalent host wrappers: each launches `claude` in a subshell
 with `ANTHROPIC_BASE_URL` + `ANTHROPIC_AUTH_TOKEN` pointed at a provider's
 native Anthropic-compatible endpoint under a vendor-documented path prefix
-(Moonshot Kimi K3, DeepSeek V4.1 Flash, Z.AI GLM-5.3, Alibaba DashScope Qwen3.8-Max /
-Qwen3-Coder-Plus — no proxy), plus the per-tier `ANTHROPIC_*_MODEL` vars
-(`claude-qwen` uses Qwen3.8-Max for the main/reasoning roles,
-Qwen3-Coder-Plus for coding, and Qwen3.8-Flash for lightweight/subagent roles). The functions live in
+(Moonshot Kimi K3.1 Pro / K3, DeepSeek V4 Pro / V4.1 Flash, Z.AI GLM-5.4 /
+GLM-5.3-Flash, Alibaba DashScope Qwen4-Max / Qwen3.7-Plus / Qwen3.8-Flash — no proxy), plus the per-tier `ANTHROPIC_*_MODEL` vars
+(`claude-qwen` uses Qwen4-Max for the main/reasoning roles,
+Qwen3.7-Plus for coding, and Qwen3.8-Flash for lightweight/subagent roles). The functions live in
 `.devcontainer/config/claude-providers.sh` and are sourced from `shell-aliases.sh`.
 
 `claude-qwen-local` is different: it targets your **own** Ollama/LM Studio
@@ -1336,6 +1336,28 @@ in-container git operations never depend on an SSH agent). They are:
 Both are safe to re-run: an already-cloned sibling is **never clobbered** —
 clone skips it, and start runs `git fetch` only (never pull / merge / checkout),
 so uncommitted work, local commits, and the checked-out branch stay put.
+Automatic refresh requires one configured URL for `origin`. An explicit URL
+or absolute path must match that URL exactly, including any `.git` suffix.
+The `owner/repo` shorthand matches the configured repository identity.
+Even for shorthand, a relative `origin` requires manual refresh because it
+can point to a different repository after a move. Automatic refresh also
+skips all siblings when Git repository paths such as `GIT_DIR`,
+`GIT_COMMON_DIR` or `GIT_WORK_TREE` are set in the environment.
+Automatic refresh accepts absolute paths, local `file:///` and
+`file://localhost/` URLs, HTTP(S), Git, SSH and ordinary SCP-style origins.
+Fetch manually for other transports, custom remote helpers (including
+`remote.origin.vcs`), relative paths and bare aliases. If Git rewrites the
+configured origin URL, fetch manually even when only the transport changes.
+This prevents a rewrite from redirecting a pruning fetch to a namesake on
+another host. Automatic refresh skips nonempty legacy Git `remotes` or
+`branches` directories because their mappings can overlap origin's refs.
+Every configured remote must have exactly one ordinary mapping,
+`+refs/heads/*:refs/remotes/<remote>/*`, and no other remote may overlap origin's
+tracking namespace (for example, `origin/fork`). Missing, multiple, negative,
+mirror, single-branch, or custom mappings cause a warning and skip the sibling
+before fetching. These checkouts, and entries that match only a non-origin
+remote or a different explicit URL spelling, require a manual fetch. Their Git
+configuration and local state are left unchanged.
 Overlapping runs are safe: each repo is cloned into its own private temporary
 directory and moved into place atomically on success, so only one run can
 publish and a failed or interrupted clone never deletes a user's existing

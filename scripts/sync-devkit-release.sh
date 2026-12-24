@@ -13,12 +13,12 @@
 #     -> `task sync:skills`
 #     -> mirror shipped and required registry schemas from vendored support assets
 #     -> assert the diff touched nothing but the expected paths
-#     -> verify (offline + secrets)
+#     -> check the consumer, schemas, drift, and secrets
 #     -> commit, force-push the rolling bot branch, open/update exactly ONE PR
 #
 # It never merges anything, and it never writes the base branch. A validation,
-# scope, or verification failure aborts BEFORE the push, so a broken sync can
-# never surface as an open PR.
+# scope, or verification failure aborts BEFORE the push, leaving application-specific
+# and hosted checks to the PR workflow.
 #
 # Usage:
 #   sync-devkit-release.sh resolve [TAG]   # validate + print the tag to sync to
@@ -289,9 +289,8 @@ mirror_schema_destination() {
         return 0
     fi
     cp "$_msd_source" "$_msd_dest"
-    if [ -f prettier.config.cjs ] && command -v npx >/dev/null 2>&1; then
-        run_untrusted npx --yes prettier@3 --no-config --single-quote --no-semi \
-            --trailing-comma none --print-width 100 --write "$_msd_dest" ||
+    if [ -f prettier.config.cjs ]; then
+        run_untrusted pnpm exec prettier --write "$_msd_dest" ||
             die "could not format schema $_msd_dest — nothing pushed"
     fi
     SCHEMA_DESTINATIONS="${SCHEMA_DESTINATIONS}${LF}${_msd_dest}"
@@ -515,16 +514,71 @@ run_untrusted() {
     env -u GH_TOKEN -u GITHUB_TOKEN "$@"
 }
 
-# verify:skills:offline proves manifest↔vendored consistency cheaply;
-# security:secrets catches a credential that reached a harmon-devkit release
-# before the sync PR's own CI could. The full byte-drift check (verify:skills)
-# is left to the sync PR's CI, which runs it before branch protection allows
-# a merge.
+# A sync changes repository-owned files as well as vendored ones, so run the
+# consumer's fast gate before publishing. A candidate that fails `task check`
+# would otherwise become an open PR merely to discover its incompatibility in
+# CI. The candidate is committed before this function runs: prove the checks
+# did not mutate that exact tree before its branch can be pushed.
+assert_verified_tree() {
+    _avt_head="$1" _avt_gate="$2"
+    if [ "$(git rev-parse HEAD)" != "$_avt_head" ] ||
+        ! git diff --quiet || ! git diff --cached --quiet; then
+        note "the verification command changed the committed candidate"
+        report_verification_failure "$_avt_gate"
+    fi
+}
+
+consumer_repository() {
+    if [[ "${GITHUB_REPOSITORY:-}" =~ ^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$ ]]; then
+        printf '%s\n' "$GITHUB_REPOSITORY"
+    else
+        printf '%s\n' unknown
+    fi
+}
+
+report_verification_failure() {
+    _rvf_gate="$1"
+    _rvf_consumer="$(consumer_repository)"
+    case "$_rvf_gate" in
+    consumer-compatibility) _rvf_command="task test:skills-template-compatibility" ;;
+    schema-format) _rvf_command="pnpm exec prettier --check ai/schemas" ;;
+    candidate-tree) _rvf_command="git diff" ;;
+    *) _rvf_command="task $_rvf_gate" ;;
+    esac
+    _rvf_message="consumer pre-publication verification failed consumer=$_rvf_consumer repo=$DEVKIT_REPO pin=$_avt_pin gate=$_rvf_gate"
+    note "skills-sync-blocked pin=$_avt_pin gate=$_rvf_gate"
+    note "$_rvf_message"
+    if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ -f "$GITHUB_STEP_SUMMARY" ] && [ -w "$GITHUB_STEP_SUMMARY" ]; then
+        cat >>"$GITHUB_STEP_SUMMARY" <<EOF
+## Skills sync blocked
+
+| Field | Value |
+| --- | --- |
+| Consumer repository | \`$_rvf_consumer\` |
+| Upstream release | \`$DEVKIT_REPO@$_avt_pin\` |
+| Pre-publication gate | \`$_rvf_command\` |
+| Result | Failed before the bot branch or pull request changed. |
+
+Fix the reported consumer incompatibility, then rerun the scheduled workflow.
+EOF
+    fi
+    die "$_rvf_message — inspect this job's gate output, fix the incompatibility, then retry; nothing pushed, no PR touched"
+}
+
 run_verification() {
-    for _rv_target in verify:skills:offline test:result-schemas security:secrets; do
+    _avt_pin="$1"
+    _avt_head="$(git rev-parse HEAD)" || die "could not capture the sync candidate head"
+    assert_verified_tree "$_avt_head" candidate-tree
+    if [ -f prettier.config.cjs ] && [ -d ai/schemas ]; then
+        run_untrusted pnpm exec prettier --check ai/schemas ||
+            report_verification_failure schema-format
+        assert_verified_tree "$_avt_head" schema-format
+    fi
+    for _rv_target in check verify:skills:offline test:result-schemas security:secrets verify:skills; do
         note "verifying: task $_rv_target"
         run_untrusted task "$_rv_target" ||
-            die "verification failed at 'task $_rv_target' — nothing pushed, no PR touched"
+            report_verification_failure "$_rv_target"
+        assert_verified_tree "$_avt_head" "$_rv_target"
     done
 }
 
@@ -578,9 +632,9 @@ Nothing else — the run aborts if the sync writes a path it does not own.
 
 ## Verification
 
-\`task verify:skills:offline\` and \`task security:secrets\` passed on this
-commit before the branch was pushed; the PR's own CI runs the full drift check
-(\`task verify:skills\`) before branch protection allows a merge.
+\`task check\`, \`task verify:skills:offline\`, \`task test:result-schemas\`,
+\`task security:secrets\`, and \`task verify:skills\` passed on this commit
+before the branch was pushed.
 
 ## Merging
 
@@ -830,8 +884,9 @@ cmd_run() {
     assert_expected_scope "$_run_dest"
     # Also gate identical-tree metadata repairs: older syncs may have published
     # without exercising the consumer contract now required by this template.
+    _avt_pin="$_run_target"
     run_untrusted task test:skills-template-compatibility ||
-        die "$_run_target failed consumer compatibility (task test:skills-template-compatibility) — update the template before retrying; nothing pushed, no PR touched"
+        report_verification_failure consumer-compatibility
     assert_expected_scope "$_run_dest"
 
     _run_title="fix: sync harmon-devkit skills to $_run_target"
@@ -856,8 +911,10 @@ cmd_run() {
         # load-bearing (squash-merge feeds it to release-please, so a stale one
         # would name the wrong tag or fail the release-content guard). Repair it
         # here rather than leaving it wrong until someone notices. Either way
-        # the push and the verification are skipped — this exact tree already
-        # passed them on the open PR.
+        # the push is skipped. Re-run the pre-publication gates before a metadata
+        # edit because a consumer's base or toolchain can change while this tree
+        # waits for review.
+        run_verification "$_run_target"
         _run_open_title="$(pr_title "$_run_open_pr")" ||
             die "could not read the title of PR #$_run_open_pr — refusing to change its handoff state"
         if [ "$_run_open_title" = "$_run_title" ]; then
@@ -870,7 +927,7 @@ cmd_run() {
         return 0
     fi
 
-    run_verification
+    run_verification "$_run_target"
 
     # Force-push: this branch is owned solely by this workflow and is rebuilt
     # from the base every run, so its remote history is disposable by design.

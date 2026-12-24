@@ -1089,7 +1089,7 @@ ln -s dir "$awork/prompts/linked-dir"
 printf 'BEHIND-A-LINK\n' >"$awork/prompts/dir/a.md"
 : >"$awork/prompts/empty.md"
 head -c 40000 /dev/zero | tr '\0' x >"$awork/prompts/large.md"
-# The registry this repository carries has no CLI ids for these harnesses yet.
+# Fixture CLI ids, so the expectations below do not follow the real model names.
 agent_registry() {
     jq '
         (.families[] | select(.slug == "gemini") | .models[]) |= (.cli_ids = {antigravity: ("fixture-gemini-" + .slug)}) |
@@ -1250,8 +1250,8 @@ while read -r rigor slug model effort; do
 done <<'ROWS'
 standard gemini-a fixture-gemini-neon high
 deep gemini-a fixture-gemini-carbon high
-standard gemini-low fixture-gemini-hydrogen high
-deep gemini-low fixture-gemini-hydrogen high
+standard gemini-low fixture-gemini-helium high
+deep gemini-low fixture-gemini-helium high
 deep claude-exact fixture-claude-haiku low
 ROWS
 
@@ -1558,7 +1558,7 @@ case "$out" in
 *) fail "the envelope is not a candidate file: $out" ;;
 esac
 jq -e '.role == "challenger" and .status == "completed" and .payload.finder == "gemini-low" and .payload.slot == "gemini-low" and
-    .producer == {harness: "antigravity", model: "fixture-gemini-hydrogen", tier: "standard"}' "$out" >/dev/null ||
+    .producer == {harness: "antigravity", model: "fixture-gemini-helium", tier: "standard"}' "$out" >/dev/null ||
     fail "the envelope does not name its finder and producer: $(cat "$out")"
 [ -z "$(find "$arecord/passes" -type f 2>/dev/null)" ] || fail "an agent finder wrote into passes/"
 # One JSON object that is no payload, or the payload of another slot.

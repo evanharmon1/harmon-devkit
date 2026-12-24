@@ -96,6 +96,9 @@ tasks:
     desc: The test:* targets verify and the Build workflow's repo-guards job both run (members run in parallel; set TASK_CONCURRENCY=1 for serial execution)
     deps:
       - task: test:agent-instructions-size
+      - task: test:init-env-eviction
+      - task: test:sync-skills-contracts
+      - task: test:workflow-automation
       - task: test:agent-skill-links
       - task: test:agent-registry
       - task: test:label-lifecycle
@@ -103,6 +106,7 @@ tasks:
       - task: test:consumer-pin-audit
       - task: test:project:shared
       - task: test:skills-template-compatibility
+      - task: test:devflow-policy
       - task: test:registry-drift
       - task: test:registry-docs
       - task: test:label-registry
@@ -136,6 +140,7 @@ tasks:
       - task: test:skills-sync-report
       - task: test:claim-release-merged
       - task: test:claim-skill
+      - task: test:report-failed-runs
       - task: test:setup-github
       - task: test:setup-github-project
       - task: test:classification-reconcile
@@ -184,9 +189,9 @@ tasks:
       - ./scripts/test-review-guidelines.sh
 
   audit:agent-instructions:
-    desc: Warn when AGENTS.md exceeds Codex's default 32 KiB discovery budget
+    desc: Check configured instruction budgets and warn above the portable default
     cmds:
-      - ./scripts/check-agent-instructions-size.sh AGENTS.md
+      - ./scripts/check-agent-instructions-size.sh AGENTS.md .codex/config.toml .devcontainer/config/codex-system-config.toml
 
   audit:consumer-pin:
     desc: "Check a repo's vendored-skill pin against its .devflow.toml shape (usage: task audit:consumer-pin -- [--repo-root DIR] [--json])"
@@ -264,12 +269,22 @@ tasks:
   lint:commit-msg:
     desc: Validate commit message (conventional commits)
     cmds:
-      - npx --yes --package @commitlint/cli --package @commitlint/config-conventional -- commitlint --edit {{.CLI_ARGS}}
+      - |
+        if [ -f node_modules/.bin/commitlint ] && [ -x node_modules/.bin/commitlint ]; then
+          node_modules/.bin/commitlint --edit {{.CLI_ARGS}}
+        else
+          npx --yes --package @commitlint/cli --package @commitlint/config-conventional -- commitlint --edit {{.CLI_ARGS}}
+        fi
 
   lint:commit-msg:text:
     desc: "Validate a commit message read from stdin (usage: printf '%s' <message> | task lint:commit-msg:text)"
     cmds:
-      - npx --yes --package @commitlint/cli --package @commitlint/config-conventional -- commitlint
+      - |
+        if [ -f node_modules/.bin/commitlint ] && [ -x node_modules/.bin/commitlint ]; then
+          node_modules/.bin/commitlint
+        else
+          npx --yes --package @commitlint/cli --package @commitlint/config-conventional -- commitlint
+        fi
 
   # ── Validation ─────────────────────────────────────────────────
   validate:
@@ -351,6 +366,10 @@ tasks:
   # manual recovery path (`task sync:devkit-release -- vX.Y.Z`).
   sync:devkit-release:
     desc: "Pin the latest harmon-devkit release, vendor it, verify, and open/update the sync PR"
+    # Opt out of global `output: group` so progress logs stream live; timeouts or
+    # cancellations in sync-harmon-devkit.yml then preserve diagnostic output while
+    # inner `task` calls keep their own `::group::` folding.
+    interactive: true
     cmds:
       - ./scripts/sync-devkit-release.sh run {{.CLI_ARGS}}
 
@@ -403,7 +422,7 @@ tasks:
         [ -z "$f" ] && exit 0
         [ -f "$f" ] || exit 0
         case "$f" in
-        *.sh | *.bash) shfmt -w "$f" ;;
+        *.sh | *.bash) ./scripts/skills-shfmt.sh format "$f" ;;
         *.md | *.mdx) ./scripts/markdownlint.sh fix "$f" ;;
         esac
 
@@ -654,6 +673,11 @@ tasks:
     cmds:
       - ./ai/skills/universal/dev-flow-support/assets/test-render-dev-flow.sh
 
+  test:devflow-policy:
+    desc: Check .devflow.toml with the vendored policy reader at every rigor level
+    cmds:
+      - ./scripts/check-devflow-policy.sh
+
   test:retro-run-report:
     desc: Behavioral test for the /retro skill's run-evidence projection (fixture trajectories, stubbed gh and harvester)
     cmds:
@@ -712,6 +736,21 @@ tasks:
     desc: Behavioral test for audit:session-artifacts / clean:branches / clean:worktree-records (evidence-gated deletion + negative controls, in a throwaway fixture repo)
     cmds:
       - ./scripts/test-session-cleanup.sh
+
+  test:init-env-eviction:
+    desc: Verify dev/bot credential eviction for Docker env-file syntax
+    cmds:
+      - ./scripts/test-init-env-eviction.sh
+
+  test:sync-skills-contracts:
+    desc: Verify skill manifest preflight and installed tree identity offline
+    cmds:
+      - ./scripts/test-sync-skills-contracts.sh
+
+  test:workflow-automation:
+    desc: Exercise project status and preview identity workflow regressions
+    cmds:
+      - ./scripts/test-workflow-automation.sh
 
   test:agent-instructions-size:
     desc: Unit-test the non-blocking AGENTS.md size advisory
@@ -937,6 +976,11 @@ tasks:
     desc: Unit-test terminal delivery claim release and review cleanup (offline, stubbed gh)
     cmds:
       - ./scripts/test-claim-release-merged.sh
+
+  test:report-failed-runs:
+    desc: Test the failed-run report, and that it watches every scheduled workflow and the build (offline, stubbed gh)
+    cmds:
+      - ./scripts/test-report-failed-runs.sh
 
   test:setup-github:
     desc: Unit-test repository-setting outcomes and failure propagation (stubbed gh, no network)

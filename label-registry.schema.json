@@ -109,7 +109,7 @@
         },
         "source": {
           "description": "inline = values enumerated here; agent-registry = values rendered from agent-registry.json (values must be empty here); tool-owned = the consuming tool creates the labels on demand and provisioning leaves them alone; devflow = values enumerated here (like inline) but .devflow.toml is the authoritative definition of the set and wording.",
-          "$comment": "devflow-sourced families (rigor, strategy) still enumerate values inline for provisioning — this schema has no way to express a cross-file equality constraint — but .devflow.toml owns the value set and description wording; scripts/test-devflow-config.sh is the drift gate that keeps label-registry.json and .devflow.toml from diverging.",
+          "$comment": "devflow-sourced families (rigor, strategy) still enumerate values inline for provisioning — this schema has no way to express a cross-file equality constraint — but .devflow.toml owns the value set and description wording; scripts/test-label-registry.sh fails when the rigor values in label-registry.json and the rigor levels in .devflow.toml differ.",
           "enum": ["inline", "agent-registry", "tool-owned", "devflow"]
         },
         "registry_set": {

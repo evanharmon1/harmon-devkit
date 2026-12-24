@@ -65,13 +65,43 @@ grep -q 'could not verify' "$tmp/err" || fail 'unreadable issue needs a distinct
 echo '==> no closing keyword is inert without issue metadata'
 [ "$(run 'fix: x' 'Refs #404' '')" = 0 ] || fail 'non-closing reference should pass'
 
+echo '==> a lane PR into a batch may reference its unfinished issue without closing it'
+[ "$(run 'feat: lane work' $'Refs #2\n\nMore to do.' $'feat: lane work\n\nRefs #2')" = 0 ] ||
+    fail 'a lane PR that only references its issue should pass'
+[ "$(run 'feat: lane work' 'Closes #2' 'feat: lane work')" = 1 ] ||
+    fail 'a lane PR that closes an unfinished issue must fail'
+
+echo '==> a batch PR is checked through its title, body, and every commit'
+batch_commits=$'feat: first lane (#10)\n\nCloses #1\n\nfix: second lane (#11)\n\nRefs #2'
+[ "$(run 'feat: batch' 'Closes #1' "$batch_commits")" = 0 ] ||
+    fail 'a batch closing only finished issues should pass'
+[ "$(run 'feat: batch' '' "${batch_commits}"$'\n\nfix: third lane (#12)\n\nCloses #2')" = 1 ] ||
+    fail 'one lane commit closing an unfinished issue must fail the batch PR'
+grep -q 'acme/repo#2 has 1 unchecked' "$tmp/err" || fail 'the unfinished issue was not named'
+[ "$(run 'feat: batch' $'Closes #1\nCloses #2' "$batch_commits")" = 1 ] ||
+    fail 'a batch body closing an unfinished issue must fail'
+[ "$(run 'feat: batch closes #2' '' "$batch_commits")" = 1 ] ||
+    fail 'a batch title closing an unfinished issue must fail'
+
+echo '==> the workflow runs for PRs into the default branch and into batch/**'
+# The rendered form lists the branches one per line; the root form is inline.
+pr_trigger="$(awk '/^  pull_request:/ { on = 1; next } on && /^  [a-z]/ { exit } on' \
+    .github/workflows/closing-keywords.yml)"
+for branch in main "'batch/**'"; do
+    grep -Eq "(\[|, |- )${branch//\*/\\*}(,|\]|\$)" <<<"$pr_trigger" ||
+        fail "closing-keywords.yml does not run for pull requests into ${branch}"
+done
+
 echo '==> REST-only proxy reads preserve checker and guard verdicts'
 mkdir -p "$tmp/bin"
 cat >"$tmp/bin/git" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
 case "${1:-}" in
-merge-base) printf '%s\n' base ;;
+merge-base)
+    [ -z "${GIT_STUB_MERGE_BASE_ARGS:-}" ] || printf '%s\n' "$2 $3" >"$GIT_STUB_MERGE_BASE_ARGS"
+    printf '%s\n' base
+    ;;
 rev-list) printf '%s\n' 0 ;;
 rev-parse) printf '%s\n' localhead ;;
 log) ;;
@@ -550,8 +580,11 @@ export GH_STUB_FAIL
 [ "$(proxy_checker 'fix: closes #1')" = 2 ] || fail 'REST read failure must be indeterminate'
 unset GH_STUB_FAIL
 
+# Every real PR has a base branch, so a listing that names none gets main here;
+# the case for a missing base calls the guard through driver_base instead.
 proxy_guard() {
-    local pr_json="$1" rc=0
+    local pr_json rc=0
+    pr_json="$(jq -c 'map(.base.ref //= "main")' <<<"$1")"
     GH_STUB_PR_JSON="$pr_json" PATH="$tmp/bin:$PATH" GH_REPO=acme/repo \
         BASE_SHA=HEAD HEAD_SHA=HEAD "$guard_driver" >"$tmp/driver-out" 2>"$tmp/driver-err" || rc=$?
     echo "$rc"
@@ -565,6 +598,33 @@ export GH_STUB_FAIL
 [ "$(proxy_guard '[]')" = 2 ] ||
     fail "REST guard metadata failure must be indeterminate: $(cat "$tmp/driver-err")"
 unset GH_STUB_FAIL
+
+echo '==> without BASE_SHA the guard scans against the open PR base branch'
+# A lane PR's base is its batch. Scanned against the default branch instead, it
+# would answer for every other lane's commits already in that batch.
+# driver_base PR_JSON [NAME=VALUE...] — the guard's exit code, then the range it
+# asked git about (nothing when it never got that far).
+driver_base() {
+    local pr_json="$1" rc=0
+    shift
+    : >"$tmp/merge-base-args"
+    env -u BASE_SHA "$@" GH_STUB_PR_JSON="$pr_json" GIT_STUB_MERGE_BASE_ARGS="$tmp/merge-base-args" \
+        PATH="$tmp/bin:$PATH" GH_REPO=acme/repo HEAD_SHA=HEAD \
+        "$guard_driver" >"$tmp/driver-out" 2>"$tmp/driver-err" || rc=$?
+    echo "$rc $(cat "$tmp/merge-base-args")"
+}
+lane_pr='[{"title":"feat: lane","body":"Refs #2","head":{"sha":"localhead","ref":"feature"},"base":{"ref":"batch/one"}}]'
+[ "$(driver_base "$lane_pr")" = '0 origin/batch/one HEAD' ] ||
+    fail "a lane PR was not scanned against its batch: $(cat "$tmp/merge-base-args" "$tmp/driver-err")"
+[ "$(driver_base "$lane_pr" BASE_SHA=chosen)" = '0 chosen HEAD' ] ||
+    fail "BASE_SHA must outrank the PR's base: $(cat "$tmp/merge-base-args" "$tmp/driver-err")"
+[ "$(driver_base '[]')" = '0 origin/main HEAD' ] ||
+    fail "without a PR the base must stay origin/main: $(cat "$tmp/merge-base-args" "$tmp/driver-err")"
+baseless_pr='[{"title":"feat: lane","body":"Refs #2","head":{"sha":"localhead","ref":"feature"}}]'
+[ "$(driver_base "$baseless_pr")" = '2 ' ] ||
+    fail "a PR listed without its base must be indeterminate: $(cat "$tmp/merge-base-args" "$tmp/driver-err")"
+grep -q 'listed without its base branch' "$tmp/driver-err" ||
+    fail "the missing-base refusal gave the wrong reason: $(cat "$tmp/driver-err")"
 
 echo '==> a fork PR is found by a local ref match, not by a base-owner query'
 # The listing used to be filtered server side with `head=OWNER:branch` built from
@@ -692,7 +752,7 @@ echo '==> a host-qualified GH_REPO reaches the guard only through the helper'
 # answers repos/acme/repo/pulls alone, so a bypass cannot reach a verdict here.
 : >"$GH_STUB_CALLS"
 rc=0
-GH_STUB_PR_JSON='[{"title":"fix: closes #1","body":"","head":{"sha":"localhead","ref":"feature"}}]' PATH="$tmp/bin:$PATH" \
+GH_STUB_PR_JSON='[{"title":"fix: closes #1","body":"","head":{"sha":"localhead","ref":"feature"},"base":{"ref":"main"}}]' PATH="$tmp/bin:$PATH" \
     GH_REPO=ghe.example.com/acme/repo BASE_SHA=HEAD HEAD_SHA=HEAD \
     "$guard_driver" >"$tmp/driver-out" 2>"$tmp/driver-err" || rc=$?
 [ "$rc" = 0 ] ||
