@@ -880,13 +880,25 @@ const quoted = structuredClone(cardProjection)
 quoted.lanes.find(entry => entry.lane === 'lane-701').issue.title = 'The lane\'s "own" C:\\ map'
 assert.ok(cardsOnBoard(renderBoardFromProjection(quoted)).some(card => card.title === 'STALLED · #701 The lane’s ’own’ C:/ map'))
 // An open reservation comes before any answer, and a stall changes nothing but waiting: the card and the cell say so.
-const stepWith = (name, action) => {
+const boardWith = (name, action, conditions = []) => {
   const altered = structuredClone(cardProjection)
-  altered.lanes.find(entry => entry.lane === name).checkpoint.next.action = action
-  return cardsOnBoard(renderBoardFromProjection(altered)).find(card => card.title.includes(name.slice(5))).step
+  const { checkpoint } = altered.lanes.find(entry => entry.lane === name)
+  checkpoint.next.action = action
+  checkpoint.conditions.push(...conditions)
+  return renderBoardFromProjection(altered)
 }
+const stepWith = (name, ...change) => cardsOnBoard(boardWith(name, ...change)).find(card => card.title.includes(name.slice(5))).step
 assert.equal(stepWith('lane-704', 'reconcile-reservation'), 'reconcile reservation (live check)')
 assert.equal(stepWith('lane-701', 'run-integration'), 'run integration (live check)')
+// Neither a stall nor a usage pause stands before a live check, whether the action or a condition asks for it.
+for (const name of ['lane-701', 'lane-707']) {
+  assert.equal(stepWith(name, 'verify-live-state'), 'verify live state', name)
+  assert.equal(stepWith(name, 'await-lane', [{ kind: 'scope-changed', fields: ['caps'] }]), 'verify live state', name)
+}
+// "Then promote" stands under Needs you only where the turn in the queue is the lane's next step.
+assert.equal(stepWith('lane-702', 'take-queue-turn'), 'answer the prompt in its pane')
+assert.doesNotMatch(boardWith('lane-702', 'take-queue-turn'), /first in the queue|then promote/)
+assert.match(boardWith('lane-701', 'take-queue-turn'), /first in the queue PR .*\(#701\): .*then promote/)
 const every = drawnWith((lane, checkpoint) => {
   lane.issue.repo = 'an-owner-with-a-name/a-repository-with-one-too'
   checkpoint.cards = [...checkpoint.cards.filter(card => ['lane-704', 'lane-702'].includes(card.lane)), ...['findings-at-cap', 'past-deadline', 'usage-paused'].map(kind => checkpoint.cards.find(card => card.kind === kind))]

@@ -294,9 +294,10 @@ function formatStageCell({ kind, lane, checkpoint, hasBlocker, unreliable }) {
 const DECIDED_NEXT = { 'record-merge': 'record the merge in the plan', 'maintainer-decision': 'maintainer decides on the closed PR', 'close-abandoned': 'close the run as abandoned' }
 
 // A lane with a card has one next step, here and on the card: what its most urgent condition asks for. Only a step that
-// has to come before any answer stands, and a stall or a usage pause changes nothing but waiting.
+// has to come before any answer stands, and a stall or a usage pause changes nothing but waiting, not a live check.
 const BEFORE_A_CARD = new Set(['reconcile-reservation', 'reactivate-lane', 'check-draft'])
-const WAITING = new Set(['await-lane', 'await-merge-queue', 'verify-live-state', 'unknown'])
+const WAITING = new Set(['await-lane', 'await-merge-queue', 'unknown'])
+const QUEUE_TURN = 'its turn in the merge queue (live handoff check)'
 
 function formatNextCell({ kind, lane, checkpoint, hasBlocker, unreliable, cards: [card] = [], clean = escapeUntrusted }) {
   if (kind === 'blocker' || hasBlocker) return 'resolve blocker (live check)'
@@ -306,7 +307,7 @@ function formatNextCell({ kind, lane, checkpoint, hasBlocker, unreliable, cards:
   }
   const action = checkpoint?.next?.action
   if (DECIDED_NEXT[action]) return DECIDED_NEXT[action]
-  if (card && !BEFORE_A_CARD.has(action) && (WAITING.has(action) || !['stalled', 'usage-paused'].includes(card.kind))) return cardStep(card, clean)
+  if (card && !BEFORE_A_CARD.has(action) && ((WAITING.has(action) && !unreliable) || !['stalled', 'usage-paused'].includes(card.kind))) return cardStep(card, clean)
   if (unreliable) return 'verify live state'
   const detail = escapeUntrusted(checkpoint?.next?.detail)
   switch (action) {
@@ -333,7 +334,7 @@ function formatNextCell({ kind, lane, checkpoint, hasBlocker, unreliable, cards:
     case 'reactivate-lane':
       return 'reactivate for the fix'
     case 'check-draft': return 'back in draft (live check)'
-    case 'take-queue-turn': return 'its turn in the merge queue (live handoff check)'
+    case 'take-queue-turn': return QUEUE_TURN
     case 'await-merge-queue':
       return 'wait in the merge queue'
     case 'await-lane':
@@ -645,7 +646,7 @@ export function renderBoardFromProjection(projection) {
       if (reasons !== null) addNeedsYou(`live check required (${laneRef}): ${reasons} — ${targetUrl}`, '', ctx)
     } else {
       if (DECIDED_NEXT[checkpoint.next?.action]) { /* Next says the one thing left to do, and a closed one has its line above */ }
-      else if (checkpoint.next?.action === 'take-queue-turn') addNeedsYou(`first in the queue PR ${formatRef(prRepo, effectivePr?.number)} (${laneRef}): catch up if behind, live handoff check, then promote — ${targetUrl}`, '', ctx)
+      else if (nextCell === QUEUE_TURN) addNeedsYou(`first in the queue PR ${formatRef(prRepo, effectivePr?.number)} (${laneRef}): catch up if behind, live handoff check, then promote — ${targetUrl}`, '', ctx)
       else if (isPromoted(lane) || checkpoint.next?.action === 'check-draft') {
         const word = checkpoint.next?.action === 'check-draft' ? 'back in draft' : 'promoted'
         const prTag = effectivePr?.number ? `${word} PR ${formatRef(prRepo, effectivePr.number)} (${laneRef})` : `${word} (${laneRef})`
