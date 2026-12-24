@@ -4524,6 +4524,9 @@ async function main() {
   // The one current-epoch view every decision below reads; the trajectory,
   // verified findings, corrections and counts stay cumulative.
   const epochView = currentEpochView(epochBoundary, runDir.runRecord, args.stage, rounds, ancestryRetainedForVerification);
+  // Every receipted pass that validates counts, whether its slot counted in its
+  // own stage or not: the writers admit configured finders only, and the answer
+  // changes no priority and no exit.
   const otherStages = new Map(
     validPasses
       .filter((p) => p.payload.stage !== args.stage)
