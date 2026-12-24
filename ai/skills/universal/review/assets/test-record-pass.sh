@@ -1400,6 +1400,7 @@ if [ "$FIXTURE_RECOVERY" = asks-terminal ]; then
   exit 255
 fi
 echo connection >>"$FIXTURE_PIDS/../connections"
+if [ "$(wc -l <"$FIXTURE_PIDS/../connections")" -eq "\${FIXTURE_SSH_REFUSED:-0}" ]; then echo "refused" >&2; exit 255; fi
 if [ "$(wc -l <"$FIXTURE_PIDS/../connections")" -le "$FIXTURE_SSH_SERVED" ]; then eval "exec \${!#}"; fi
 if [ "$FIXTURE_RECOVERY" = ignores-signals ]; then trap "" TERM INT; fi
 sleep 120 &
@@ -1441,11 +1442,25 @@ wait
         const tree = execFileSync('git', ['mktree', '--missing'], { cwd: incomplete, env, encoding: 'utf8',
           input: `${sh('git', ['ls-tree', 'main'], incomplete)}\n040000 tree ${'1'.repeat(40)}\t.agents\n` }).trim();
         sh('git', ['update-ref', 'refs/heads/main', sh('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit-tree', '-p', 'main', '-m', 'incomplete', tree], incomplete)], incomplete);
-        const fixture = start('none', {}, ['--tool-repo', incomplete]);
-        const res = recover(prover, fixture);
-        assert.equal(res.status, 0, res.stderr);
-        assert.equal(JSON.parse(res.stdout).recovered_findings.length, 2);
-        assertAllEnded(fixture, [], 'missing tree');
+        const passes = (extra, label) => {
+          const fixture = start('hangs', { FIXTURE_LIMIT_MS: '10000', ...extra }, ['--tool-repo', incomplete]);
+          const res = recover(limited, fixture);
+          assertAllEnded(fixture, [], label);
+          assert.equal(res.status, 0, res.stderr);
+          assert.equal(JSON.parse(res.stdout).recovered_findings.length, 2);
+        };
+        passes({}, 'missing tree');
+        // The same in a partial clone, where reading that tree would start a download that hangs.
+        for (const [name, value] of [['core.repositoryFormatVersion', '1'], ['extensions.partialClone', 'origin'], ['remote.origin.promisor', 'true'], ['remote.origin.url', `ssh://example.invalid${incomplete}`]]) sh('git', ['config', name, value], incomplete);
+        passes(ssh(2), 'missing tree that could be downloaded');
+      }
+      // A listing whose download fails at once ends the recovery; no later call takes over and hangs.
+      {
+        const fixture = start('hangs', { FIXTURE_LIMIT_MS: '10000', FIXTURE_SSH_REFUSED: '3', ...ssh(2) }, ['--tool-repo', treeless]);
+        const res = recover(limited, fixture);
+        assertAllEnded(fixture, [], 'refused download of a tree');
+        assert.equal(res.status, 2);
+        assert.match(res.stderr, /^prove-retained-origin: git ls-tree failed \(exit \d+\): refused\n/);
       }
       // Git's own HTTP helper, connected to a server that never answers.
       {
@@ -1515,7 +1530,7 @@ wait
         const res = recover(prover, fixture);
         assert.equal(res.status, 2);
         assert.match(res.stderr, /^prove-retained-origin: git ls-remote failed \(exit 128\): Host key verification failed\.\n/);
-        assert.match(res.stderr, /; if ssh had to ask for a passphrase or about a new host key: recovery has no terminal for that; an ssh agent or an HTTPS login avoids it\n$/);
+        assert.match(res.stderr, /; if ssh had to ask for a passphrase or about a new host key: recovery has no terminal for that; use an ssh agent, add the host to known_hosts, or log in over HTTPS\n$/);
       }
       console.log('PASS: at the limit and on SIGINT/SIGTERM no transport process or directory of a launcher Git call is left; ssh without a terminal names the way out');
 

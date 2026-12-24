@@ -49,7 +49,7 @@ const INTERRUPTS = ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGQUIT']
 const LEFTOVER = '; some of its processes could not be ended'
 // How ssh fails, among other reasons, when it cannot ask for something.
 const SSH_NEEDS_TERMINAL = /Permission denied \(|Host key verification failed|\/dev\/tty/
-const TERMINAL_HINT = '; if ssh had to ask for a passphrase or about a new host key: recovery has no terminal for that; an ssh agent or an HTTPS login avoids it'
+const TERMINAL_HINT = '; if ssh had to ask for a passphrase or about a new host key: recovery has no terminal for that; use an ssh agent, add the host to known_hosts, or log in over HTTPS'
 const CONFIDENCE_STAGES = new Set(['challenge', 'review'])
 const VALID_STATUSES = new Set(['verified', 'corrected', 'unverified'])
 const SHA40 = /^[0-9a-f]{40}$/
@@ -307,18 +307,27 @@ export function selectGoverningVerification(runDir, stage, { recoveryRound = nul
 // ---------------------------------------------------------------------------
 
 export function listClosureEntriesFromCommit(toolRoot, commit) {
+  const listing = closureListing(commit)
+  let step = listing.next()
+  while (!step.done) step = listing.next(gitText(toolRoot, step.value))
+  return step.value
+}
+
+// Yields the arguments of each `ls-tree` and is given its output, so that the
+// worker can run them synchronously and the launcher in a process group.
+function* closureListing(commit) {
   for (const prefix of CLOSURE_PREFIXES) {
-    const topChecks = gitText(toolRoot, [
+    const topChecks = (yield [
       '-c', 'core.quotePath=false', 'ls-tree', '-z', commit, '--',
       `${prefix}/dev-flow-support`, `${prefix}/review`,
-    ], { timeout: GIT_NETWORK_TIMEOUT_MS }).split('\0').filter(Boolean)
+    ]).split('\0').filter(Boolean)
     if (topChecks.length === 0) continue
     if (topChecks.some((e) => { const [m, t] = e.slice(0, e.indexOf('\t')).split(' '); return m !== '040000' || t !== 'tree' })) continue
 
-    const raw = gitText(toolRoot, [
+    const raw = (yield [
       '-c', 'core.quotePath=false', 'ls-tree', '-r', '-z', commit, '--',
       `${prefix}/dev-flow-support/assets`, `${prefix}/review/assets`,
-    ], { timeout: GIT_NETWORK_TIMEOUT_MS }).split('\0').filter(Boolean)
+    ]).split('\0').filter(Boolean)
     if (raw.length === 0) continue
 
     const entries = []
@@ -405,11 +414,10 @@ async function extractTrustedClosure(toolRepoArg, verifierRef, interrupts) {
   const verifierCommit = verifierRef !== null && verifierRef !== undefined
     ? await resolveOperatorPin(toolRoot, verifierRef, defaultBranchRef, defaultCommit, interrupts)
     : defaultCommit
-  // A clone without trees downloads them here, where the call can be ended. If Git
-  // fails, the synchronous listing decides: it may not need the tree that is missing.
-  await gitInGroup(toolRoot, ['ls-tree', '-r', '-z', verifierCommit, '--',
-    ...CLOSURE_PREFIXES.flatMap((prefix) => [`${prefix}/dev-flow-support/assets`, `${prefix}/review/assets`])], { allow: [0, 1, 128, null], interrupts })
-  const { entries } = listClosureEntriesFromCommit(toolRoot, verifierCommit)
+  const listing = closureListing(verifierCommit)
+  let step = listing.next()
+  while (!step.done) step = listing.next((await gitInGroup(toolRoot, step.value, { interrupts })).stdout)
+  const { entries } = step.value
   // Holds the closure and, beside it, the worker's own temporary directory, so
   // removing it also removes what a stopped worker left behind.
   const workDir = mkdtempSync(join(tmpdir(), 'devflow-recovery-closure-'))
@@ -421,7 +429,6 @@ async function extractTrustedClosure(toolRepoArg, verifierRef, interrupts) {
     mkdirSync(workerTmpDir, { mode: 0o700 })
     const manifestHash = createHash('sha256')
     for (const entry of entries) {
-      // In a partial clone each of these reads may download the object.
       const size = Number((await gitInGroup(toolRoot, ['cat-file', '-s', entry.oid], { interrupts })).stdout.trim())
       if (!Number.isSafeInteger(size) || size < 0 || size > MAX_FILE_BYTES) {
         fail(`trusted verifier closure file ${JSON.stringify(entry.fullPath)} exceeds ${MAX_FILE_BYTES}-byte bound`)
@@ -439,8 +446,7 @@ async function extractTrustedClosure(toolRepoArg, verifierRef, interrupts) {
   }
 }
 
-// The first error is the one that comes out; an error of the removal is added
-// to its text, and comes out itself only when there was none before.
+// An error of the removal is added to the first error, or comes out if there was none.
 function removeDir(dir, first) {
   try { rmSync(dir, { recursive: true, force: true }) }
   catch (error) {
