@@ -2686,4 +2686,45 @@ const swapThenReport = (label, engine) => {
   assert.equal(published.status, 0, published.stderr);
   console.log('PASS: the reason of a decided origin is compared by publication and recovery, and a proven origin has none');
 }
+
+// 4. A repository that hides what a fix changed (harmon-devkit#2578): a moved
+//    submodule by a setting, and the lines of a text file by an attribute.
+{
+  const r = newRun('hidden', 4);
+  const g = (...a) => sh('git', a, r.repo);
+  g('config', 'diff.ignoreSubmodules', 'all');
+  mkdirSync(join(r.repo, 'vendor'));
+  g('update-index', '--add', '--cacheinfo', `160000,${'1'.repeat(40)},vendor`);
+  r.commit({ '.gitattributes': '*.lock -diff\n', 'x.lock': 'one\ntwo\nthree\n' }, 'feat: hidden files');
+  r.record(1, [r.finding(1, 1, { path: 'x.lock', line: 2, class: 'correctness', priority: 'P1', recommended_disposition: 'fix' })], 'fix');
+  g('update-index', '--cacheinfo', `160000,${'2'.repeat(40)},vendor`);
+  r.commit({ 'x.lock': 'one\ntwo\nnew\nthree\n' }, 'fix: round 1');
+  const [added, kept, moved] = [{ path: 'x.lock', line: 3 }, { path: 'x.lock', line: 4 }, { path: 'vendor' }].map((f, i) => r.finding(2, i + 1, f));
+  const head = r.record(2, [added, kept, moved], 'decline');
+  const facts = (f) => { const v = r.verified('verdict.json').get(f.id); return [v.provenance_status, v.verified_provenance, Boolean(v.provenance_reason)]; };
+  assert.deepEqual([added, kept, moved].map(facts), [['corrected', 'round:1', false], ['verified', 'original', false], ['corrected', 'round:1', true]]);
+  assert.deepEqual(read(join(r.dir, 'history.review.json')).map((e) => [e.path, e.added_lines, e.deleted_lines]), [['vendor', [1], [1]], ['x.lock', [3], []]]);
+
+  // Recovery computes the rows again, compares them with the stored ones, and
+  // gives the same origins. Its input is a round that was left open.
+  const files = ['verdict.json', 'verification.review.json'];
+  const original = files.map((f) => readFileSync(join(r.dir, f)));
+  for (const f of files) {
+    const doc = read(join(r.dir, f));
+    for (const v of [doc.verified_findings, ...(doc.rounds ?? []).map((x) => x.findings)].flat()) {
+      if ([added.id, kept.id, moved.id].includes(v.id)) Object.assign(v, { provenance_status: 'unverified', verified_provenance: 'original' });
+    }
+    put(join(r.dir, f), doc);
+  }
+  const recovered = r.recover(2, head);
+  assert.equal(recovered.status, 0, recovered.stderr);
+  assert.deepEqual(JSON.parse(recovered.stdout).projection.findingAttributions.map((a) => [a.id, a.provenance, a.provenance_status]),
+    [[added.id, 'round:1', 'corrected'], [kept.id, 'original', 'verified'], [moved.id, 'round:1', 'corrected']]);
+
+  files.forEach((f, i) => writeFileSync(join(r.dir, f), original[i]));
+  const published = r.publish('review', 2, head, r.projection('review', 2, head));
+  assert.equal(published.status, 0, published.stderr);
+  assert.equal(read(r.runFile).evidence_comments.at(-1).marker.round, 2);
+  console.log('PASS: a round on a hidden submodule and a marked text file is verified, recovered and published');
+}
 JS

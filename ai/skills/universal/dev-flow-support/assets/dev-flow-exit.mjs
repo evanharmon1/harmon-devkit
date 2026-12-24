@@ -1034,8 +1034,18 @@ function isSafeRepoPath(filePath) {
   return filePath.split("/").every((seg) => seg !== "" && seg !== "." && seg !== "..");
 }
 
-function gitPlumbing(repoRoot, argv, { binary = false, input = undefined } = {}) {
-  const env = { ...process.env, GIT_NO_REPLACE_OBJECTS: "1" };
+// The settings of every `git diff` that writes a change-ledger row or decides an
+// origin, here, in run-record.mjs and in recover-retained-round.mjs. A setting
+// that hides a submodule, or an attribute that takes the text diff from a file,
+// would hide what a fix changed (harmon-devkit#2578). Attributes come from the
+// empty tree, which Git knows without a stored object; its id depends on the
+// repository's hash. A Git older than GIT_ATTR_SOURCE (2.41) ignores it.
+const LEDGER_DIFF = ["-c", "core.quotePath=false", "-c", "core.attributesFile=/dev/null", "diff", "--no-ext-diff", "--no-color", "--no-textconv", "--ignore-submodules=none"];
+const EMPTY_TREES = { 40: "4b825dc642cb6eb9a060e54bf8d69288fbee4904", 64: "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321" };
+const ledgerDiffEnv = (oid) => ({ GIT_ATTR_SOURCE: EMPTY_TREES[oid.length], GIT_ATTR_NOSYSTEM: "1" });
+
+function gitPlumbing(repoRoot, argv, { binary = false, input = undefined, extraEnv = {} } = {}) {
+  const env = { ...process.env, GIT_NO_REPLACE_OBJECTS: "1", ...extraEnv };
   for (const key of Object.keys(env)) {
     if (GIT_OVERRIDE_ENV_RE.test(key)) delete env[key];
   }
@@ -1223,10 +1233,9 @@ function checkPairNotRename(ctx, fromSha, toSha, sourcePath, destPath, sharesLin
   const key = `${fromSha}\0${toSha}\0${sourcePath}\0${destPath}`;
   if (ctx.renamePairChecks.has(key)) return ctx.renamePairChecks.get(key);
   const res = gitPlumbing(ctx.repoRoot, [
-    "-c", "core.quotePath=false",
-    "diff", "--no-ext-diff", "--no-color", "--no-textconv", "-M", "--name-status", "-z",
+    ...LEDGER_DIFF, "-M", "--name-status", "-z",
     fromSha, toSha, "--", `:(literal)${sourcePath}`, `:(literal)${destPath}`,
-  ]);
+  ], { extraEnv: ledgerDiffEnv(fromSha) });
   if (!res.ok || res.stderr !== "") {
     const failed = { status: "error" };
     ctx.renamePairChecks.set(key, failed);
@@ -1355,10 +1364,9 @@ function readStepNameStatus(ctx, fromSha, toSha) {
     return empty;
   }
   const res = gitPlumbing(ctx.repoRoot, [
-    "-c", "core.quotePath=false",
-    "diff", "--no-ext-diff", "--no-color", "--no-textconv", "--ignore-submodules=none", "-M", "--name-status", "-z",
+    ...LEDGER_DIFF, "-M", "--name-status", "-z",
     fromSha, toSha,
-  ]);
+  ], { extraEnv: ledgerDiffEnv(fromSha) });
   if (!res.ok) {
     const failed = { ok: false, reason: "could not read Git diff" };
     ctx.stepNameStatus.set(key, failed);
@@ -1427,14 +1435,10 @@ function readBlobDiffHunks(ctx, fromOid, toOid, algorithm = null) {
   if (fromOid === toOid) return [];
   const key = `${fromOid}\0${toOid}\0${algorithm ?? "default"}`;
   if (ctx.diffHunks.has(key)) return ctx.diffHunks.get(key);
-  const argv = [
-    "-c", "core.quotePath=false",
-    "diff", "--no-ext-diff", "--no-color", "--no-textconv", "--unified=0",
-    "--src-prefix=a/", "--dst-prefix=b/",
-  ];
+  const argv = [...LEDGER_DIFF, "--unified=0", "--src-prefix=a/", "--dst-prefix=b/"];
   if (algorithm) argv.push(`--diff-algorithm=${algorithm}`);
   argv.push(fromOid, toOid);
-  const res = gitPlumbing(ctx.repoRoot, argv);
+  const res = gitPlumbing(ctx.repoRoot, argv, { extraEnv: ledgerDiffEnv(fromOid) });
   const hunks = res.ok ? parseDiffHunks(res.stdout) : null;
   ctx.diffHunks.set(key, hunks);
   return hunks;
@@ -4812,6 +4816,8 @@ if (isMain) {
 }
 
 export {
+  LEDGER_DIFF,
+  ledgerDiffEnv,
   RECOVERY_PREFIX,
   recoveredRemediations,
   validatedIntegrationPasses,
