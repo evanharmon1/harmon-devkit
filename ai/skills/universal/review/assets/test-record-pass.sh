@@ -2285,7 +2285,8 @@ exec '${realGit}' "$@"
     console.log('PASS: --redact-narrative emits exact deterministic narrative-only placeholders (including challenger attack_scenarios and null override) without touching retained bytes');
   }
 
-  // 5. Ambient global diff.interHunkContext=2 and --no-ext-diff/--no-textconv compatibility.
+  // 5. The ledger, the engine and the recovery ignore ambient diff settings: context
+  //    between hunks, an external diff and a textconv (harmon-devkit#2578).
   {
     const ihConfig = join(tmp, 'interhunk-gitconfig');
     writeFileSync(ihConfig, [
@@ -2350,10 +2351,14 @@ exec '${realGit}' "$@"
     const h2 = ihg('rev-parse', 'HEAD');
 
     const ihf2 = { id: `review-r2-${ihFinder}-1`, path: 'target.mjs', line: 29, class: 'hardening', provenance: 'original', fingerprint: 'new', priority: 'P2', recommended_disposition: 'defer', evidence: 'shifted under interHunkContext' };
-    assert.equal(ihRec(2, h2, [ihf2], 'defer').status, 0);
+    // Round 1's fix edited the lines around this one, not this one.
+    const ihBetween = { ...ihf2, id: `review-r2-${ihFinder}-2`, line: 2 };
+    assert.equal(ihRec(2, h2, [ihf2, ihBetween], 'defer').status, 0);
+    assert.deepEqual(read(join(ihDir, 'history.review.json')).map((e) => [e.path, e.added_lines, e.deleted_lines]), [['target.mjs', [1, 3, 7, 8, 9], [1, 3]]]);
     const ihRes = spawnSync(process.execPath, [prover, '--repo-root', ihRepo, '--tool-repo', toolRepo, '--run', join(ihDir, 'run.json'), '--stage', 'review', '--round', '2', '--head', h2], { cwd: ihRepo, env: ihEnv, encoding: 'utf8' });
     assert.equal(ihRes.status, 0, ihRes.stderr);
-    console.log('PASS: prover matches ambient run-record ledger diff.interHunkContext=2 and preserves --no-ext-diff/--no-textconv');
+    assert.deepEqual(JSON.parse(ihRes.stdout).projection.findingAttributions.map((a) => [a.provenance, a.provenance_status]), [['original', 'verified'], ['original', 'verified']]);
+    console.log('PASS: ledger, engine and recovery ignore diff.interHunkContext, an external diff and a textconv');
   }
 }
 // No fixture may outlive the suite: neither a recorded process nor one that names its directory.
@@ -2685,5 +2690,51 @@ const swapThenReport = (label, engine) => {
   const published = r.publish('review', 2, head, r.projection('review', 2, head));
   assert.equal(published.status, 0, published.stderr);
   console.log('PASS: the reason of a decided origin is compared by publication and recovery, and a proven origin has none');
+}
+
+// 4. A repository that hides what a fix changed (harmon-devkit#2578): a moved
+//    submodule by either setting, and the lines of a text file by an attribute.
+for (const [label, hiddenBy] of [['hidden-config', 'diff.ignoreSubmodules'], ['hidden-modules', '.gitmodules']]) {
+  const r = newRun(label, 4);
+  const g = (...a) => sh('git', a, r.repo);
+  if (hiddenBy === '.gitmodules') r.commit({ '.gitmodules': '[submodule "vendor"]\n\tpath = vendor\n\turl = https://example.invalid/vendor\n\tignore = all\n' }, 'feat: ignore the submodule');
+  else g('config', hiddenBy, 'all');
+  mkdirSync(join(r.repo, 'vendor'));
+  g('update-index', '--add', '--cacheinfo', `160000,${'1'.repeat(40)},vendor`);
+  const [, major, minor] = /(\d+)\.(\d+)/.exec(g('version')).map(Number);
+  const readsMarks = major < 2 || (major === 2 && minor < 41);
+  if (readsMarks) console.log(`skipped: Git ${major}.${minor} does not know GIT_ATTR_SOURCE, so the text file of this round is not marked`);
+  r.commit({ '.gitattributes': readsMarks ? '' : '*.lock -diff\n', 'x.lock': 'one\ntwo\nthree\n' }, 'feat: hidden files');
+  r.record(1, [r.finding(1, 1, { path: 'x.lock', line: 2, class: 'correctness', priority: 'P1', recommended_disposition: 'fix' })], 'fix');
+  g('update-index', '--cacheinfo', `160000,${'2'.repeat(40)},vendor`);
+  r.commit({ 'x.lock': 'one\ntwo\nnew\nthree\n' }, 'fix: round 1');
+  assert.equal(g('diff', '--name-only', 'HEAD~1', 'HEAD'), 'x.lock', `${hiddenBy} hides the submodule`);
+  const [added, kept, moved] = [{ path: 'x.lock', line: 3 }, { path: 'x.lock', line: 4 }, { path: 'vendor' }].map((f, i) => r.finding(2, i + 1, f));
+  const head = r.record(2, [added, kept, moved], 'decline');
+  const facts = (f) => { const v = r.verified('verdict.json').get(f.id); return [v.provenance_status, v.verified_provenance, Boolean(v.provenance_reason)]; };
+  assert.deepEqual([added, kept, moved].map(facts), [['corrected', 'round:1', false], ['verified', 'original', false], ['corrected', 'round:1', true]]);
+  assert.deepEqual(read(join(r.dir, 'history.review.json')).map((e) => [e.path, e.added_lines, e.deleted_lines]), [['vendor', [1], [1]], ['x.lock', [3], []]]);
+
+  // Recovery computes the rows again, compares them with the stored ones, and
+  // gives the same origins. Its input is a round that was left open.
+  const files = ['verdict.json', 'verification.review.json'];
+  const original = files.map((f) => readFileSync(join(r.dir, f)));
+  for (const f of files) {
+    const doc = read(join(r.dir, f));
+    for (const v of [doc.verified_findings, ...(doc.rounds ?? []).map((x) => x.findings)].flat()) {
+      if ([added.id, kept.id, moved.id].includes(v.id)) Object.assign(v, { provenance_status: 'unverified', verified_provenance: 'original' });
+    }
+    put(join(r.dir, f), doc);
+  }
+  const recovered = r.recover(2, head);
+  assert.equal(recovered.status, 0, recovered.stderr);
+  assert.deepEqual(JSON.parse(recovered.stdout).projection.findingAttributions.map((a) => [a.id, a.provenance, a.provenance_status]),
+    [[added.id, 'round:1', 'corrected'], [kept.id, 'original', 'verified'], [moved.id, 'round:1', 'corrected']]);
+
+  files.forEach((f, i) => writeFileSync(join(r.dir, f), original[i]));
+  const published = r.publish('review', 2, head, r.projection('review', 2, head));
+  assert.equal(published.status, 0, published.stderr);
+  assert.equal(read(r.runFile).evidence_comments.at(-1).marker.round, 2);
+  console.log(`PASS: a round on a submodule hidden by ${hiddenBy}${readsMarks ? '' : ' and a marked text file'} is verified, recovered and published`);
 }
 JS

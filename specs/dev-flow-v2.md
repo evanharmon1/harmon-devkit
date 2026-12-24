@@ -380,7 +380,11 @@ where it can be tested:
   latest round whose fix could have introduced it. A line is decided where
   several origins are possible (swapped or duplicated lines, an ambiguous
   rename or copy) or where the round changed a file that is binary or too
-  large to compare. A finding with a path and no line is about the whole
+  large to compare. A file is binary by its content: the ledger and the trace
+  ignore the marks of a `.gitattributes` file, which takes Git 2.41 or newer
+  (with an older one the marks still count), and every setting that hides a
+  moved submodule. A mark in `.git/info/attributes` still counts.
+  A finding with a path and no line is about the whole
   path: it takes the latest round whose fix touched that path, and is a
   proven `original` when none did. Where the path is or contains a symbolic
   link, is not in the reviewed tree (deleted, renamed, mistyped, several
