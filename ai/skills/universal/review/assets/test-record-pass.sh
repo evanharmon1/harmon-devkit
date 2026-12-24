@@ -1434,6 +1434,19 @@ wait
         assert.equal(res.stdout, '');
         assert.equal(res.stderr, `prove-retained-origin: git ${call} timed out after ${limit}ms\n`, label);
       }
+      // A missing tree that the recovery does not need, here of an unused closure prefix, does not stop it.
+      {
+        const incomplete = cloneFor('tools-incomplete', toolBare);
+        sh('git', ['remote', 'set-url', 'origin', incomplete], incomplete);
+        const tree = execFileSync('git', ['mktree', '--missing'], { cwd: incomplete, env, encoding: 'utf8',
+          input: `${sh('git', ['ls-tree', 'main'], incomplete)}\n040000 tree ${'1'.repeat(40)}\t.agents\n` }).trim();
+        sh('git', ['update-ref', 'refs/heads/main', sh('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit-tree', '-p', 'main', '-m', 'incomplete', tree], incomplete)], incomplete);
+        const fixture = start('none', {}, ['--tool-repo', incomplete]);
+        const res = recover(prover, fixture);
+        assert.equal(res.status, 0, res.stderr);
+        assert.equal(JSON.parse(res.stdout).recovered_findings.length, 2);
+        assertAllEnded(fixture, [], 'missing tree');
+      }
       // Git's own HTTP helper, connected to a server that never answers.
       {
         const { createServer } = await import('node:net');

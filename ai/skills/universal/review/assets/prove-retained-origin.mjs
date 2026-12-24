@@ -405,9 +405,10 @@ async function extractTrustedClosure(toolRepoArg, verifierRef, interrupts) {
   const verifierCommit = verifierRef !== null && verifierRef !== undefined
     ? await resolveOperatorPin(toolRoot, verifierRef, defaultBranchRef, defaultCommit, interrupts)
     : defaultCommit
-  // A clone without trees downloads them here, where the call can be ended; the listing is synchronous.
+  // A clone without trees downloads them here, where the call can be ended. If Git
+  // fails, the synchronous listing decides: it may not need the tree that is missing.
   await gitInGroup(toolRoot, ['ls-tree', '-r', '-z', verifierCommit, '--',
-    ...CLOSURE_PREFIXES.flatMap((prefix) => [`${prefix}/dev-flow-support/assets`, `${prefix}/review/assets`])], { interrupts })
+    ...CLOSURE_PREFIXES.flatMap((prefix) => [`${prefix}/dev-flow-support/assets`, `${prefix}/review/assets`])], { allow: [0, 1, 128, null], interrupts })
   const { entries } = listClosureEntriesFromCommit(toolRoot, verifierCommit)
   // Holds the closure and, beside it, the worker's own temporary directory, so
   // removing it also removes what a stopped worker left behind.
