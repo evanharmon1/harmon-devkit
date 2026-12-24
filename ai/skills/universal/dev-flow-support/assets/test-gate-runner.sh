@@ -3,10 +3,10 @@
 # admits a gate only when the machine has room for it (harmon-devkit#2312).
 #
 # Every case runs against a machine the test writes itself: a root directory
-# with proc/meminfo, proc/loadavg and the control group files, held to one core
-# by a CPU quota, so no case depends on the host's cores, memory or load.
-# `task` is a stub on PATH. No case asserts on elapsed time: a case waits for
-# an event (a line, a file) under a generous liveness bound.
+# with the files of /proc and /sys that the runner reads (memory, load,
+# processors, the control group), so no case depends on the host's cores,
+# memory or load. `task` is a stub on PATH. No case asserts on elapsed time: a
+# case waits for an event (a line, a file) under a generous liveness bound.
 #
 # Not covered here: macOS, and one lock seen from two containers.
 #
@@ -16,6 +16,9 @@ set -euo pipefail
 # The runner's own variables. A verify that itself runs under a runner would
 # otherwise make every case here a nested gate in somebody else's directory.
 unset DEVFLOW_GATE_DIR DEVFLOW_GATE_KEEP_FREE DEVFLOW_GATE_SLOT DEVFLOW_GATE_PROBE_ROOT
+# The stub's directory starts from an empty value of this script's own: no
+# directory named in the environment is ever deleted here.
+STUB_DIR=
 
 asset_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 runner="$asset_dir/gate-runner.mjs"
@@ -33,12 +36,22 @@ pass() {
     return 0
 }
 
-for tool in node flock setsid jq git; do
+for tool in node jq git; do
     command -v "$tool" >/dev/null 2>&1 || fail "$tool is required"
+done
+# The slots are kernel file locks taken through flock(1), and the cases start
+# runners in process groups of their own. Where either tool is missing, as on
+# macOS, there is nothing here to test.
+for tool in flock setsid; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        echo "SKIP: test-gate-runner needs $tool, which this machine does not have"
+        exit 0
+    fi
 done
 
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/gate-runner.XXXXXX")"
 tmp="$(cd "$tmp" && pwd -P)"
+# Only processes that were started and not yet waited for.
 started=()
 cleanup() {
     local pid
@@ -106,43 +119,61 @@ signals)
     exit 42
     ;;
 nested) STUB_MODE=ok node "$RUNNER" run check --wait-max 0 ;;
+nested-busy)
+    # The machine gets busy once this gate runs, as it would from the gate's
+    # own work. A gate started inside it must not wait for that.
+    printf '9.00 0.00 0.00 1/100 1\n' >"$DEVFLOW_GATE_PROBE_ROOT/proc/loadavg"
+    STUB_MODE=ok node "$RUNNER" run check --wait-max 0
+    ;;
 esac
 STUB
 chmod +x "$tmp/bin/task"
 export PATH="$tmp/bin:$PATH"
 
-# A PATH without `task`, one without `flock`, and a `flock` that always succeeds.
-mkdir "$tmp/no-task" "$tmp/no-flock" "$tmp/fake-flock"
+# A PATH without `task`, one without `flock`, a `flock` that always succeeds,
+# and a `flock` that holds its first call back until the test lets it go.
+mkdir "$tmp/no-task" "$tmp/no-flock" "$tmp/fake-flock" "$tmp/slow-flock"
 ln -s "$(command -v node)" "$tmp/no-task/node"
 ln -s "$(command -v flock)" "$tmp/no-task/flock"
 ln -s "$(command -v node)" "$tmp/no-flock/node"
 ln -s "$(command -v bash)" "$tmp/no-flock/bash"
 ln -s "$tmp/bin/task" "$tmp/no-flock/task"
 printf '#!/bin/sh\nexit 0\n' >"$tmp/fake-flock/flock"
-chmod +x "$tmp/fake-flock/flock"
+{
+    printf '#!/usr/bin/env bash\n'
+    printf 'if [ -e "$STUB_DIR/delay-flock" ]; then\n'
+    printf '    rm -f "$STUB_DIR/delay-flock"\n'
+    printf '    : >"$STUB_DIR/flock-waiting"\n'
+    printf '    while [ ! -e "$STUB_DIR/flock-go" ] && [ -d "$STUB_DIR" ]; do sleep 0.05; done\n'
+    printf 'fi\n'
+    printf 'exec %q "$@"\n' "$(command -v flock)"
+} >"$tmp/slow-flock/flock"
+chmod +x "$tmp/fake-flock/flock" "$tmp/slow-flock/flock"
 
-# machine <available MB> <load> [total MB] [cores]: by default one core and
-# 8192 MB, of which the default share keeps 2048 MB free and leaves 6144 MB to
-# count. A quota can only lower the host's cores, so every case but one uses
-# one core.
+# machine <available MB> <load> [total MB] [processors]: by default one
+# processor and 8192 MB, of which the default share keeps 2048 MB free and
+# leaves 6144 MB to count. The control group has no limit and no quota.
 machine() {
-    mkdir -p "$machine_root/proc" "$machine_root/sys/fs/cgroup"
-    rm -f "$machine_root/sys/fs/cgroup/memory.max" "$machine_root/sys/fs/cgroup/memory.current"
-    printf '%d 100000\n' "$((${4:-1} * 100000))" >"$machine_root/sys/fs/cgroup/cpu.max"
+    local cgroup="$machine_root/sys/fs/cgroup" cpu="$machine_root/sys/devices/system/cpu"
+    mkdir -p "$machine_root/proc" "$cgroup" "$cpu"
+    rm -f "$cgroup/memory.max" "$cgroup/memory.current" "$cgroup/memory.stat" "$cgroup/cpu.max" "$cgroup/cpuset.cpus.effective"
+    if [ "${4:-1}" -eq 1 ]; then printf '0\n' >"$cpu/online"; else printf '0-%d\n' "$((${4} - 1))" >"$cpu/online"; fi
     printf 'MemTotal:       %d kB\nMemFree:           1 kB\nMemAvailable:   %d kB\n' \
         "$((${3:-8192} * 1024))" "$(($1 * 1024))" >"$machine_root/meminfo.new"
     mv "$machine_root/meminfo.new" "$machine_root/proc/meminfo"
     printf '%s 0.00 0.00 1/100 1\n' "$2" >"$machine_root/loadavg.new"
     mv "$machine_root/loadavg.new" "$machine_root/proc/loadavg"
+    return 0
 }
 
-# fresh: a new stub directory, an empty machine directory, no leftover slots,
-# and a machine with room.
+# fresh: a new stub directory under $tmp, an empty machine directory, no
+# leftover slots, and a machine with room.
 case_number=0
 fresh() {
     case_number=$((case_number + 1))
-    [ -z "${STUB_DIR:-}" ] || rm -rf "$STUB_DIR"
-    export STUB_DIR="$tmp/stub.$case_number"
+    [ -z "$STUB_DIR" ] || rm -rf "$STUB_DIR"
+    STUB_DIR="$tmp/stub.$case_number"
+    export STUB_DIR
     rm -rf "$gates" "$HOME/.local"
     mkdir -p "$STUB_DIR" "$gates/slots"
     machine 8000 0.00
@@ -181,10 +212,21 @@ launch() {
     started+=("$launched")
 }
 
+# reaped <pid>: it was waited for, so its number may belong to someone else now.
+reaped() {
+    local pid kept=()
+    for pid in "${started[@]:-}"; do
+        [ "$pid" = "$1" ] || kept+=("$pid")
+    done
+    started=("${kept[@]:-}")
+    return 0
+}
+
 # ended <pid>: wait for it; its status is in $ended_status.
 ended() {
     ended_status=0
     wait "$1" || ended_status=$?
+    reaped "$1"
 }
 
 # wait_for <what> <command>: poll until the command succeeds. The bound is a
@@ -210,16 +252,23 @@ entered() {
     [ "$(find "$STUB_DIR" -name 'entered.*' | wc -l)" -eq "$1" ]
 }
 
+# The slot files of a directory (default: the named one).
 slot_files() {
-    find "$gates/slots" -name '*.json'
+    find "${1:-$gates}/slots" -name '*.slot.json'
 }
+own_gates="$HOME/.local/state/dev-flow/gates"
 
 status_json() {
     (cd "$work" && DEVFLOW_GATE_PROBE_ROOT="$machine_root" node "$runner" status --json)
 }
 
-# hold_record <file> <content>: write a slot record and hold its lock, the way
-# another runner would. The holder's pid is in $holder.
+# slot <n>: a slot file name in the named directory, as a runner would give it.
+slot() {
+    printf '%s/slots/00000000-0000-4000-8000-%012d.slot.json\n' "$gates" "$1"
+}
+
+# hold_record <file> <content>: write a file and hold its lock, the way another
+# runner would hold a slot. The holder's pid is in $holder.
 hold_record() {
     printf '%s\n' "$2" >"$1"
     (
@@ -236,7 +285,8 @@ hold_record() {
 let_go() {
     kill "$holder" 2>/dev/null || true
     wait "$holder" 2>/dev/null || true
-    rm -f "$gates"/slots/*.held
+    reaped "$holder"
+    rm -f "$gates"/slots/*.held "$gates"/*.held
 }
 
 # ── Usage and settings ──────────────────────────────────────────────────────
@@ -247,10 +297,14 @@ expect 125 run
 expect 125 run "Bad Gate"
 expect 125 run check --wait-max soon
 expect 125 run check --poll 0
+expect 125 run check --poll 0.04
+expect 125 run check --poll 61
 expect 125 run check extra
 expect 125 status --nope
-expect 125 run check --policy "$tmp/no-such-policy.toml"
+# Nothing the caller passes changes the class: there is no option for a policy.
+expect 125 run check --policy "$tmp/work-v3/.devflow.toml"
 [ ! -e "$STUB_DIR/ran" ] || fail "a refused invocation still ran the gate"
+expect 0 run check --poll 0.05
 pass "a usage error ends 125 and runs nothing"
 
 for share in 1 1.5 -0.1 25% abc ""; do
@@ -260,30 +314,47 @@ for share in 1 1.5 -0.1 25% abc ""; do
     DEVFLOW_GATE_KEEP_FREE="$share" status_json >/dev/null 2>&1 || json=$?
     [ "$json" -eq 125 ] || fail "status accepted the share '$share'"
 done
-[ ! -e "$STUB_DIR/ran" ] || fail "a refused share still ran the gate"
+[ "$(wc -l <"$STUB_DIR/ran")" -eq 1 ] || fail "a refused share still ran the gate"
 DEVFLOW_GATE_KEEP_FREE=0 expect 0 run check
 DEVFLOW_GATE_KEEP_FREE=.5 expect 0 run check
 pass "a share that is no number from 0 up to 1 is refused, never replaced by the default"
 
-# ── Exit status and signals ─────────────────────────────────────────────────
+# ── Exit status, arguments and signals ──────────────────────────────────────
 fresh
 expect 0 run check -- --flag value
-grep -qxF "ran check --flag value" "$STUB_DIR/ran" || fail "the task arguments did not reach the gate"
-[ "$(cat "$tmp/out")" = "gate output check --flag value" ] || fail "stdout is not the gate's own: $(cat "$tmp/out")"
+grep -qxF "ran check -- --flag value" "$STUB_DIR/ran" || fail "the arguments did not reach the gate behind --: $(cat "$STUB_DIR/ran")"
+[ "$(cat "$tmp/out")" = "gate output check -- --flag value" ] || fail "stdout is not the gate's own: $(cat "$tmp/out")"
+# What follows -- is the target's own, so it can never name a second target.
+expect 0 run check -- verify
+grep -qxF "ran check -- verify" "$STUB_DIR/ran" || fail "an argument was passed to task as a second target"
+expect 0 run check
+grep -qxF "ran check" "$STUB_DIR/ran" || fail "a gate without arguments was not started plainly"
 STUB_MODE=exit:7 expect 7 run check
 STUB_MODE=exit:124 expect 124 run check
-[ -z "$(find "$HOME/.local/state/dev-flow/gates/slots" -name '*.json')" ] || fail "a finished gate left its slot behind"
-pass "the gate's exit status and output pass through unchanged, and its slot is freed"
+[ -z "$(slot_files "$own_gates")" ] || fail "a finished gate left its slot behind"
+pass "the gate's exit status and output pass through unchanged, its arguments stay its own, and its slot is freed"
 
 [ "$(STUB_MODE=die:TERM ending run check)" = SIGTERM ] || fail "a gate killed by TERM did not end the runner by TERM"
 [ "$(STUB_MODE=die:KILL ending run check)" = SIGKILL ] || fail "a gate killed by KILL did not end the runner by KILL"
 # Node ignores SIGPIPE, so the runner cannot die by it: it must still not end 0.
 [ "$(STUB_MODE=die:PIPE ending run check)" = 141 ] || fail "a gate killed by a signal the runner ignores did not end 141"
-[ -z "$(find "$HOME/.local/state/dev-flow/gates/slots" -name '*.json')" ] || fail "a gate that died by a signal left its slot behind"
+[ -z "$(slot_files "$own_gates")" ] || fail "a gate that died by a signal left its slot behind"
 pass "a gate that dies by a signal ends the runner the same way, never green"
 
 PATH="$tmp/no-task" expect 127 run check
 pass "a missing task ends 127"
+
+# The reader of stderr is gone before the runner writes its first line.
+fresh
+exec 8> >(:)
+wait "$!" 2>/dev/null || true
+closed=0
+(cd "$work" && DEVFLOW_GATE_PROBE_ROOT="$machine_root" node "$runner" run check) >"$tmp/out" 2>&8 || closed=$?
+exec 8>&-
+[ "$closed" -eq 0 ] || fail "the runner ended $closed when nobody read its stderr"
+[ "$(cat "$tmp/out")" = "gate output check" ] || fail "the gate did not run to its end when nobody read the runner's stderr"
+[ -z "$(slot_files "$own_gates")" ] || fail "a runner whose stderr was closed left its slot behind"
+pass "a reader of stderr that went away does not end the runner or fail its gate"
 
 for route in runner group; do
     fresh
@@ -304,7 +375,7 @@ for route in runner group; do
     [ "$ended_status" -eq 42 ] || fail "TERM to the $route: the runner ended $ended_status, not the gate's 42"
     [ "$(grep -cxF 'task TERM' "$STUB_DIR/signals")" -eq 1 ] || fail "TERM to the $route reached the gate $(grep -cxF 'task TERM' "$STUB_DIR/signals") times"
     [ "$(grep -cxF 'command TERM' "$STUB_DIR/signals")" -eq 1 ] || fail "TERM to the $route did not reach the gate's command exactly once"
-    [ -z "$(find "$HOME/.local/state/dev-flow/gates/slots" -name '*.json')" ] || fail "a stopped gate left its slot behind"
+    [ -z "$(slot_files "$own_gates")" ] || fail "a stopped gate left its slot behind"
 done
 fresh
 STUB_MODE=signals launch signal run check
@@ -315,53 +386,87 @@ ended "$launched"
 [ "$(grep -cxF 'task INT' "$STUB_DIR/signals")" -eq 1 ] || fail "INT did not reach the gate exactly once"
 pass "a stop signal reaches the gate and its command once, sent to the runner alone or to its group"
 
+# A signal that arrives while the runner is still on its way to starting the
+# gate: the first flock call is held back, the signal is sent, then the call
+# goes on. The gate has to start and then get that signal. Its shell may not
+# have set its traps yet, so it either stops its own way (42) or dies by the
+# signal; either way the runner ends as the gate did, after it admitted it.
+fresh
+: >"$STUB_DIR/delay-flock"
+PATH="$tmp/slow-flock:$PATH" STUB_MODE=signals launch early run check
+wait_for "the runner to be on its way to the gate" test -e "$STUB_DIR/flock-waiting"
+kill -TERM "$launched"
+: >"$STUB_DIR/flock-go"
+ended "$launched"
+said early.err "admitted check" || fail "a signal that came before the gate existed ended the runner before it started the gate"
+[ "$ended_status" -eq 42 ] || [ "$ended_status" -eq 143 ] || fail "after an early TERM the runner ended $ended_status"
+early_count="$(grep -cxF 'task TERM' "$STUB_DIR/signals" 2>/dev/null || true)"
+[ "${early_count:-0}" -le 1 ] || fail "an early TERM reached the gate $early_count times"
+[ -z "$(slot_files "$own_gates")" ] || fail "a gate stopped by an early signal left its slot behind"
+pass "a stop signal that arrives before the gate exists reaches the gate once it does"
+
+# While the runner still waits for room there is no gate to stop: it ends by
+# the signal and starts nothing.
+fresh
+machine 100 0.00
+launch waiting run check --poll 0.1
+wait_for "the wait line" said waiting.err "waiting for room to run check"
+kill -TERM "$launched"
+ended "$launched"
+[ "$ended_status" -eq 143 ] || fail "a waiting runner sent TERM ended $ended_status"
+[ ! -e "$STUB_DIR/ran" ] || fail "a waiting runner that was stopped still started its gate"
+pass "a stop signal to a runner that still waits ends it without starting the gate"
+
 # ── Criterion 1: wait without room, start with room ─────────────────────────
 # `verify` is heavy: 4 cores and 8192 MB. With 16384 MB the machine keeps 4096
 # MB free, so the gate needs 12288 MB available.
 fresh
-machine 10000 0.00 16384
+machine 10000 0.00 16384 4
 launch memory run verify --poll 0.1
-wait_for "the memory wait line" said memory.err "waiting for room to run verify (heavy): 10000 MB are available, the gate needs 8192 MB and 4096 MB stay free"
+wait_for "the memory wait line" said memory.err "waiting for room to run verify (heavy): 10000 MB are available, held slots reserve 0 MB, the gate needs 8192 MB and 4096 MB stay free"
 [ ! -e "$STUB_DIR/ran" ] || fail "the heavy gate started without the memory it needs"
-machine 12288 0.00 16384
+machine 12288 0.00 16384 4
 ended "$launched"
 [ "$ended_status" -eq 0 ] || fail "the heavy gate did not run once memory was free: $(cat "$tmp/memory.err")"
 grep -qxF "ran verify" "$STUB_DIR/ran" || fail "the heavy gate did not start once memory was free"
 pass "a heavy gate waits while the machine lacks its memory and starts when it has room"
 
 fresh
-machine 16000 0.00 16384
-hold_record "$gates/slots/busy.json" '{"format":1,"cores":1,"memory_mb":1024}'
+machine 16000 0.00 16384 4
+hold_record "$(slot 1)" '{"format":1,"cores":2,"memory_mb":1024}'
 DEVFLOW_GATE_DIR="$gates" launch cores run verify --poll 0.1
-wait_for "the cores wait line" said cores.err "waiting for room to run verify (heavy): 1 held slot(s) take 1 of 1 core(s)"
-[ ! -e "$STUB_DIR/ran" ] || fail "the heavy gate started although every core was taken"
+wait_for "the cores wait line" said cores.err "waiting for room to run verify (heavy): 1 held slot(s) take 2 of 4 core(s)"
+[ ! -e "$STUB_DIR/ran" ] || fail "the heavy gate started although the cores it needs were taken"
 let_go
 ended "$launched"
-[ "$ended_status" -eq 0 ] || fail "the heavy gate did not run once a core was free: $(cat "$tmp/cores.err")"
-pass "a heavy gate waits while every core is taken and starts when one is free"
+[ "$ended_status" -eq 0 ] || fail "the heavy gate did not run once the cores were free: $(cat "$tmp/cores.err")"
+pass "a heavy gate waits while the cores it needs are taken and starts when they are free"
 
-# The load check for a heavy gate needs a machine with four cores, and a quota
-# can only lower what the host has. The light gate below runs the same check
-# on every host.
-if [ "$(nproc)" -ge 4 ]; then
-    fresh
-    machine 16000 0.50 16384 4
-    launch load4 run verify --poll 0.1
-    wait_for "the load wait line" said load4.err "waiting for room to run verify (heavy): the load is 0.5 on 4 core(s) and the gate needs 4"
-    [ ! -e "$STUB_DIR/ran" ] || fail "the heavy gate started on a busy machine"
-    machine 16000 0.00 16384 4
-    ended "$launched"
-    [ "$ended_status" -eq 0 ] || fail "the heavy gate did not run once the load fell"
-    pass "a heavy gate waits on a busy four-core machine and starts when the load falls"
-else
-    echo "  SKIP: the load case for a heavy gate needs four processors on this host"
-fi
+# The load belongs to the whole machine and is set against its processors.
+# Below a load of one, a class that needs every processor still starts.
+fresh
+machine 16000 0.40 16384 4
+expect 0 run verify --wait-max 0
+machine 16000 1.50 16384 4
+launch busy run verify --poll 0.1
+wait_for "the load wait line" said busy.err "waiting for room to run verify (heavy): the load is 1.5 on 4 processor(s) and the gate needs 4"
+[ "$(wc -l <"$STUB_DIR/ran")" -eq 1 ] || fail "the heavy gate started on a busy machine"
+machine 16000 0.90 16384 4
+ended "$launched"
+[ "$ended_status" -eq 0 ] || fail "the heavy gate did not run once the load fell"
+# A container held to four cores on a busy machine of 32: the machine's load
+# is not set against the container's quota.
+machine 16000 20.00 16384 32
+printf '400000 100000\n' >"$machine_root/sys/fs/cgroup/cpu.max"
+expect 0 run verify --wait-max 0
+status_json | jq -e '.machine.processors == 32 and .machine.capacity.cores == 4' >/dev/null || fail "a quota did not lower the cores, or lowered the processors"
+pass "a heavy gate starts on an idle machine it fills, waits on a busy one, and a quota is never set against the machine's load"
 
 # ── Criterion 3: best-effort mode is stated, and waits on machine load ──────
 fresh
-machine 8000 0.50
+machine 8000 1.20
 launch load run check --poll 0.1
-wait_for "the load wait line" said load.err "waiting for room to run check (light): the load is 0.5 on 1 core(s) and the gate needs 1"
+wait_for "the load wait line" said load.err "waiting for room to run check (light): the load is 1.2 on 1 processor(s) and the gate needs 1"
 said load.err "best-effort mode (no machine directory is named in DEVFLOW_GATE_DIR)" || fail "the run did not state best-effort mode"
 said load.err "admission reduces overload and does not rule it out" || fail "best-effort mode claimed more than it gives"
 [ ! -e "$STUB_DIR/ran" ] || fail "the gate started on a busy machine"
@@ -392,16 +497,15 @@ hold_record "$gates/admission.lock" ''
 DEVFLOW_GATE_DIR="$gates" expect 124 run check --wait-max 0
 said err "did not start: another runner is deciding" || fail "a busy admission lock was not reported"
 let_go
-rm -f "$gates/admission.lock.held"
 pass "the configured share of memory stays free, and a wait ends at its deadline without starting the gate"
 
 fresh
 json="$(DEVFLOW_GATE_DIR="$gates" status_json)"
 jq -e --arg dir "$gates" '.format == 1 and .mode == "reserved" and .directory == {path: $dir, named: true}
-    and .machine.cores == 1 and .machine.memory_total_mb == 8192 and .machine.memory_available_mb == 8000
+    and .machine.processors == 1 and .machine.memory_total_mb == 8192 and .machine.memory_available_mb == 8000
     and .machine.keep_free == 0.25 and .machine.capacity == {cores: 1, memory_mb: 6144} and .machine.unread == []
     and .classes.heavy == {cores: 4, memory_mb: 8192} and .slots == {held: [], blocked: []}
-    and (.statement | startswith("gate runner: reserved mode in " + $dir))' <<<"$json" >/dev/null ||
+    and (.statement | startswith("gate runner: reserved mode in " + $dir + ": a gate started through the runner takes a slot there before it starts, unless it is nested"))' <<<"$json" >/dev/null ||
     fail "status with a named directory: $json"
 [ "$(cd "$work" && DEVFLOW_GATE_DIR="$gates" DEVFLOW_GATE_PROBE_ROOT="$machine_root" node "$runner" status)" = "$(jq -r .statement <<<"$json")" ] ||
     fail "status without --json is not the statement"
@@ -413,12 +517,21 @@ wait_for "the gate to start" entered 1
 said reserved.err "reserved mode in $gates" || fail "the run did not state reserved mode"
 jq -e '.format == 1 and .gate == "check" and .class == "light" and .cores == 1 and .memory_mb == 1024' "$(slot_files)" >/dev/null ||
     fail "the slot record: $(cat "$(slot_files)")"
-[ "$(stat -c %a "$(slot_files)")" = 644 ] || fail "another user's runner could not open the slot record"
+# Whatever the umask, another user's runner has to open the slot record and
+# the admission lock.
+[ -n "$(find "$(slot_files)" -perm 644)" ] || fail "another user's runner could not open the slot record"
+[ -n "$(find "$gates/admission.lock" -perm 644)" ] || fail "another user's runner could not open the admission lock"
 DEVFLOW_GATE_DIR="$gates" status_json | jq -e '.slots.held | length == 1 and .[0].gate == "check"' >/dev/null || fail "status does not list the held slot"
 : >"$STUB_DIR/release"
 ended "$launched"
 [ "$ended_status" -eq 0 ] || fail "the held gate ended $ended_status"
 [ -z "$(slot_files)" ] || fail "a finished gate left its slot in the named directory"
+# The lock is opened for reading once it exists. Root opens every file, so the
+# case means nothing there.
+if [ "$(id -u)" -ne 0 ]; then
+    chmod 444 "$gates/admission.lock"
+    DEVFLOW_GATE_DIR="$gates" expect 0 run check
+fi
 pass "status reports the mode, the machine and the held slots for the announcement"
 
 fresh
@@ -440,11 +553,26 @@ said err "flock is not installed" || fail "a missing flock was not named"
 said err "no slots are taken" || fail "a run without flock did not say that it takes no slots"
 pass "a named directory that cannot be used never reads as reserved, and the reason is stated"
 
+# The runner looks at nothing in `slots` but its own kind of file, and deletes
+# nothing else: not a JSON file of somebody else, and not a pipe, which a
+# reader would wait on for ever.
+fresh
+printf '{"mine":true}\n' >"$gates/slots/notes.json"
+mkfifo "$gates/slots/pipe.json"
+: >"$(slot 9)"
+DEVFLOW_GATE_DIR="$gates" status_json | jq -e '.slots == {held: [], blocked: []}' >/dev/null || fail "status counted a file that is no slot"
+DEVFLOW_GATE_DIR="$gates" expect 0 run check
+[ "$(cat "$gates/slots/notes.json")" = '{"mine":true}' ] || fail "a file that is no slot was deleted or changed"
+[ -p "$gates/slots/pipe.json" ] || fail "a pipe that is no slot was removed"
+[ ! -e "$(slot 9)" ] || fail "a slot file nobody holds was kept"
+pass "only files named as slots are read or removed"
+
 # ── Every unreadable reading ────────────────────────────────────────────────
 unread() { # unread <jq array literal>: the mode is best-effort with no slots
     json="$(DEVFLOW_GATE_DIR="$gates" status_json)"
     jq -e --argjson unread "$1" '.mode == "best-effort" and .directory.path == null and .machine.unread == $unread' <<<"$json" >/dev/null ||
         fail "unread $1: $json"
+    return 0
 }
 fresh
 rm "$machine_root/proc/meminfo"
@@ -455,9 +583,9 @@ said nomem.err "memory cannot be read here, so no slots are taken" || fail "an u
 [ -z "$(slot_files)" ] || fail "a slot was taken although memory cannot be read"
 : >"$STUB_DIR/release"
 ended "$launched"
-printf '0.50 0.00 0.00 1/100 1\n' >"$machine_root/proc/loadavg"
+printf '1.50 0.00 0.00 1/100 1\n' >"$machine_root/proc/loadavg"
 DEVFLOW_GATE_DIR="$gates" expect 124 run check --wait-max 0
-said err "the load is 0.5" || fail "the load was not checked when memory cannot be read"
+said err "the load is 1.5" || fail "the load was not checked when memory cannot be read"
 fresh
 printf 'MemTotal:       8388608 kB\n' >"$machine_root/proc/meminfo"
 unread '["memory"]'
@@ -471,25 +599,58 @@ said err "3000 MB are available" || fail "memory was not checked when the load c
 fresh
 printf 'busy\n' >"$machine_root/proc/loadavg"
 unread '["load"]'
-rm "$machine_root/proc/meminfo"
-unread '["memory","load"]'
+machine 8000 5.00
+rm "$machine_root/sys/devices/system/cpu/online"
+unread '["processors"]'
+expect 0 run check --wait-max 0
+rm "$machine_root/proc/meminfo" "$machine_root/proc/loadavg"
+unread '["memory","load","processors"]'
 expect 0 run check
-pass "a value that cannot be read is reported unread: no slots, best-effort, the other value still checked"
+pass "a value that cannot be read is reported unread: no slots, best-effort, the other values still checked"
+
+# A reading that was there at the start and vanishes during a wait is a reason
+# to wait, not a pass.
+fresh
+hold_record "$(slot 1)" '{"format":1,"cores":1,"memory_mb":1024}'
+DEVFLOW_GATE_DIR="$gates" launch vanish run check --poll 0.1
+wait_for "the wait behind the held slot" said vanish.err "1 held slot(s) take 1 of 1 core(s)"
+rm "$machine_root/proc/meminfo"
+wait_for "the vanished reading to be noticed" said vanish.err "memory cannot be read any more"
+let_go
+# The waiting runner removes the dead slot at its next look, which shows that
+# it looked again with the slot free and the reading still gone.
+wait_for "a later look without the reading" test ! -e "$(slot 1)"
+[ ! -e "$STUB_DIR/ran" ] || fail "the gate started when a reading vanished during its wait"
+machine 8000 0.00
+ended "$launched"
+[ "$ended_status" -eq 0 ] || fail "the gate did not run once the reading was back"
+pass "a reading that vanishes during a wait keeps the gate waiting"
 
 fresh
-printf '4294967296\n' >"$machine_root/sys/fs/cgroup/memory.max"
-printf '1073741824\n' >"$machine_root/sys/fs/cgroup/memory.current"
-status_json | jq -e '.machine.memory_total_mb == 4096 and .machine.memory_available_mb == 3072 and .machine.capacity.memory_mb == 3072' >/dev/null ||
-    fail "a control group limit below the machine's memory was not applied"
-printf 'max\n' >"$machine_root/sys/fs/cgroup/memory.max"
-status_json | jq -e '.machine.memory_total_mb == 8192 and .machine.memory_available_mb == 8000' >/dev/null || fail "an unlimited control group changed the reading"
-for quota in 'max 100000' 'lots' '250000 100000'; do
-    printf '%s\n' "$quota" >"$machine_root/sys/fs/cgroup/cpu.max"
-    status_json | jq -e '.machine.cores >= 1 and .machine.cores == (.machine.cores | floor)' >/dev/null || fail "CPU quota '$quota' gave no core count"
+cgroup="$machine_root/sys/fs/cgroup"
+printf '4294967296\n' >"$cgroup/memory.max"
+printf '2147483648\n' >"$cgroup/memory.current"
+printf 'anon 1073741824\ninactive_file 1073741824\nactive_file 0\n' >"$cgroup/memory.stat"
+status_json | jq -e '.machine.memory_total_mb == 4096 and .machine.memory_available_mb == 3072 and .machine.capacity.memory_mb == 3072 and .machine.unread == []' >/dev/null ||
+    fail "a control group limit was not applied, or its file cache was counted as use"
+rm "$cgroup/memory.stat"
+status_json | jq -e '.machine.unread == ["memory"] and .machine.memory_total_mb == null' >/dev/null || fail "use under a limit could not be read, and memory was still reported"
+printf 'inactive_file 0\n' >"$cgroup/memory.stat"
+rm "$cgroup/memory.current"
+status_json | jq -e '.machine.unread == ["memory"]' >/dev/null || fail "use under a limit could not be read, and memory was still reported"
+printf 'max\n' >"$cgroup/memory.max"
+status_json | jq -e '.machine.memory_total_mb == 8192 and .machine.memory_available_mb == 8000 and .machine.unread == []' >/dev/null || fail "an unlimited control group changed the reading"
+machine 8000 0.00 8192 8
+status_json | jq -e '.machine.processors == 8 and .machine.capacity.cores == 8' >/dev/null || fail "the cores are not the machine's processors without a control group"
+printf '0-3\n' >"$cgroup/cpuset.cpus.effective"
+status_json | jq -e '.machine.processors == 8 and .machine.capacity.cores == 4' >/dev/null || fail "the control group's processors did not lower the cores"
+printf '250000 100000\n' >"$cgroup/cpu.max"
+status_json | jq -e '.machine.capacity.cores == 2' >/dev/null || fail "a CPU quota did not lower the cores"
+for quota in 'max 100000' 'lots'; do
+    printf '%s\n' "$quota" >"$cgroup/cpu.max"
+    status_json | jq -e '.machine.capacity.cores == 4' >/dev/null || fail "CPU quota '$quota' changed the cores"
 done
-rm "$machine_root/sys/fs/cgroup/cpu.max"
-status_json | jq -e '.machine.cores >= 1' >/dev/null || fail "no CPU quota gave no core count"
-pass "the control group memory limit and CPU quota lower the machine, and an unlimited or unreadable one does not"
+pass "the control group's memory limit, processors and CPU quota lower the machine, and an unlimited or unreadable one does not"
 
 # ── Criterion 2: two runners never share a room ─────────────────────────────
 race_start() {
@@ -507,6 +668,7 @@ race_finish() {
         ended "$pid"
         [ "$ended_status" -eq 0 ] || fail "a racing runner ended $ended_status"
     done
+    return 0
 }
 five_wait() {
     [ "$(grep -lF 'waiting for room to run check' "$tmp"/race?.err 2>/dev/null | wc -l)" -eq 5 ]
@@ -530,6 +692,42 @@ race_finish
 [ -s "$STUB_DIR/overlap" ] || fail "the harness did not report the overlap it was given"
 pass "the same race reports an overlap when the lock always succeeds"
 
+# Two starts close together, with cores for both and memory for one. What the
+# first slot reserves is not free for the second, although the first gate has
+# used none of it yet: 3500 MB available, 1024 MB reserved, 1024 MB needed and
+# 2048 MB kept leave nothing.
+fresh
+machine 3500 0.00 8192 2
+STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch pair1 run check --poll 0.1
+pair1=$launched
+STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch pair2 run check --poll 0.1
+pair2=$launched
+wait_for "one of the two gates to start" entered 1
+wait_for "the other to wait for memory" grep -qF "3500 MB are available, held slots reserve 1024 MB, the gate needs 1024 MB and 2048 MB stay free" "$tmp/pair1.err" "$tmp/pair2.err"
+entered 1 || fail "two gates were admitted into the memory of one"
+machine 8000 0.00 8192 2
+wait_for "the second gate to start once memory is free" entered 2
+: >"$STUB_DIR/release"
+ended "$pair1"
+[ "$ended_status" -eq 0 ] || fail "the first of two gates ended $ended_status"
+ended "$pair2"
+[ "$ended_status" -eq 0 ] || fail "the second of two gates ended $ended_status"
+pass "of two gates started together, the second waits for the memory the first has reserved and not yet used"
+
+# The same rule with written readings: 17000 MB available on 32768 MB, of which
+# 8192 MB stay free; a held slot reserves 8192 MB; a heavy gate needs 8192 MB.
+fresh
+machine 17000 0.00 32768 8
+hold_record "$(slot 1)" '{"format":1,"cores":4,"memory_mb":8192}'
+DEVFLOW_GATE_DIR="$gates" launch reserve run verify --poll 0.1
+wait_for "the memory wait line" said reserve.err "waiting for room to run verify (heavy): 17000 MB are available, held slots reserve 8192 MB, the gate needs 8192 MB and 8192 MB stay free"
+[ ! -e "$STUB_DIR/ran" ] || fail "a second heavy gate was admitted into reserved memory"
+machine 24576 0.00 32768 8
+ended "$launched"
+[ "$ended_status" -eq 0 ] || fail "the heavy gate did not run once the reserved memory was covered"
+let_go
+pass "memory that a held slot reserves is not free for the next gate"
+
 # ── A dead owner ────────────────────────────────────────────────────────────
 fresh
 STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch first run check
@@ -540,6 +738,7 @@ STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch second run check --poll 0.1
 wait_for "the second runner to wait" said second.err "1 held slot(s) take 1 of 1 core(s)"
 kill -KILL "$first"
 wait "$first" 2>/dev/null || true
+reaped "$first"
 wait_for "the second gate to start" entered 2
 [ ! -e "$dead_slot" ] || fail "the dead owner's slot file was not removed"
 [ "$(slot_files | wc -l)" -eq 1 ] || fail "the survivor does not hold exactly one slot"
@@ -550,57 +749,64 @@ pass "a holder killed with SIGKILL frees its room, and the next runner removes i
 
 # ── A damaged record and a newer record ─────────────────────────────────────
 fresh
-hold_record "$gates/slots/damaged.json" 'not json {'
+hold_record "$(slot 1)" 'not json {'
 DEVFLOW_GATE_DIR="$gates" expect 124 run check --wait-max 0
-said err "a held slot record cannot be read: $gates/slots/damaged.json" || fail "a damaged held record was not named"
+said err "a held slot record cannot be read: $(slot 1)" || fail "a damaged held record was not named"
 [ ! -e "$STUB_DIR/ran" ] || fail "a gate started beside a held record nobody can read"
-[ "$(cat "$gates/slots/damaged.json")" = 'not json {' ] || fail "a damaged held record was rewritten"
-DEVFLOW_GATE_DIR="$gates" status_json | jq -e --arg file "$gates/slots/damaged.json" '.slots.blocked == [$file]' >/dev/null || fail "status does not name the damaged record"
+[ "$(cat "$(slot 1)")" = 'not json {' ] || fail "a damaged held record was rewritten"
+DEVFLOW_GATE_DIR="$gates" status_json | jq -e --arg file "$(slot 1)" '.slots.blocked == [$file]' >/dev/null || fail "status does not name the damaged record"
 let_go
 DEVFLOW_GATE_DIR="$gates" expect 0 run check
-[ ! -e "$gates/slots/damaged.json" ] || fail "a record nobody holds was kept"
+[ ! -e "$(slot 1)" ] || fail "a record nobody holds was kept"
 # A record this user cannot open may be held, so it blocks too. Root opens
 # every file, so the case means nothing there.
 if [ "$(id -u)" -ne 0 ]; then
-    hold_record "$gates/slots/closed.json" '{"format":1,"cores":0,"memory_mb":0}'
-    chmod 000 "$gates/slots/closed.json"
+    hold_record "$(slot 2)" '{"format":1,"cores":0,"memory_mb":0}'
+    chmod 000 "$(slot 2)"
     DEVFLOW_GATE_DIR="$gates" expect 124 run check --wait-max 0
-    said err "a held slot record cannot be read: $gates/slots/closed.json" || fail "a record that cannot be opened did not block"
-    chmod 644 "$gates/slots/closed.json"
+    said err "a held slot record cannot be read: $(slot 2)" || fail "a record that cannot be opened did not block"
+    chmod 644 "$(slot 2)"
     let_go
 fi
 pass "a held record that cannot be read blocks, is named, and is neither rewritten nor deleted while held"
 
 fresh
-newer='{"format":7,"cores":0,"memory_mb":6000,"lease":{"ports":[1,2]}}'
-hold_record "$gates/slots/newer.json" "$newer"
+hold_record "$(slot 1)" '{"format":7,"cores":0,"memory_mb":6000,"lease":{"ports":[1,2]}}'
 DEVFLOW_GATE_DIR="$gates" expect 124 run check --wait-max 0
 said err "1 held slot(s) take 6000 of 6144 MB" || fail "a newer record's memory was not counted"
 let_go
-hold_record "$gates/slots/newer.json" '{"format":7,"cores":0,"memory_mb":5000,"lease":{"ports":[1,2]}}'
+hold_record "$(slot 1)" '{"format":7,"cores":0,"memory_mb":4000,"lease":{"ports":[1,2]}}'
 DEVFLOW_GATE_DIR="$gates" expect 0 run check
-[ -e "$gates/slots/newer.json" ] || fail "a held newer record was deleted"
+[ -e "$(slot 1)" ] || fail "a held newer record was deleted"
 let_go
-hold_record "$gates/slots/newer.json" '{"format":7,"cores":"four","memory_mb":1}'
+hold_record "$(slot 1)" '{"format":7,"cores":"four","memory_mb":1}'
 DEVFLOW_GATE_DIR="$gates" expect 124 run check --wait-max 0
-said err "a held slot record cannot be read: $gates/slots/newer.json" || fail "a newer record with unreadable amounts did not block"
+said err "a held slot record cannot be read: $(slot 1)" || fail "a newer record with unreadable amounts did not block"
 let_go
 pass "a newer record is counted when its cores and memory can be read, and blocks when they cannot"
 
 # ── A gate that can never fit ───────────────────────────────────────────────
+# The record states what the class needs, not what this machine could give:
+# a reader with another view of the machine counts it against its own size.
 fresh
-machine 100 0.90
+machine 100 3.90
 STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch large run verify
 wait_for "the oversized gate to start" entered 1
 said large.err "verify is larger than this machine (1 core(s), 6144 MB usable): it runs alone" || fail "the oversized gate ran without its warning"
-jq -e '.class == "heavy" and .cores == 1 and .memory_mb == 6144' "$(slot_files)" >/dev/null || fail "the oversized gate did not take the whole machine"
+jq -e '.class == "heavy" and .cores == 4 and .memory_mb == 8192' "$(slot_files)" >/dev/null || fail "the oversized gate's record does not state what its class needs"
 machine 8000 0.00
 DEVFLOW_GATE_DIR="$gates" expect 124 run check --wait-max 0
-said err "1 held slot(s) take 1 of 1 core(s)" || fail "a second gate joined a gate that runs alone"
+said err "1 held slot(s) take 4 of 1 core(s)" || fail "a second gate joined a gate that runs alone"
+# A runner that sees a larger machine counts the same record against its own.
+machine 32000 0.00 32768 6
+DEVFLOW_GATE_DIR="$gates" expect 0 run check --wait-max 0
+DEVFLOW_GATE_DIR="$gates" expect 124 run verify --wait-max 0
+said err "1 held slot(s) take 4 of 6 core(s)" || fail "a larger machine did not count the oversized gate's own need"
 : >"$STUB_DIR/release"
 ended "$launched"
 [ "$ended_status" -eq 0 ] || fail "the oversized gate ended $ended_status"
-hold_record "$gates/slots/other.json" '{"format":1,"cores":0,"memory_mb":1}'
+machine 100 3.90
+hold_record "$(slot 1)" '{"format":1,"cores":0,"memory_mb":1}'
 DEVFLOW_GATE_DIR="$gates" expect 124 run verify --wait-max 0
 said err "1 held slot(s) take 1 of 6144 MB" || fail "an oversized gate started beside another holder"
 let_go
@@ -613,9 +819,17 @@ STUB_MODE=nested DEVFLOW_GATE_DIR="$gates" expect 0 run check
 said err "check runs inside the slot $gates/slots/" || fail "the nested gate did not say that it is nested"
 pass "a gate started inside a held slot does not wait for its own"
 
+# Where no slots are taken there is nothing to hold, and the outer gate's own
+# load would make the inner one wait for it. The variable says `none` then.
+fresh
+PATH="$tmp/no-flock" STUB_MODE=nested-busy expect 0 run check
+[ "$(grep -cxF 'ran check' "$STUB_DIR/ran")" -eq 2 ] || fail "the nested gate did not run where no slots are taken"
+said err "check runs inside the slot none" || fail "the nested gate did not say that it is nested"
+pass "a gate started inside a gate that took no slot does not wait for its outer gate"
+
 fresh
 : >"$tmp/stale-slot.json"
-hold_record "$gates/slots/full.json" '{"format":1,"cores":1,"memory_mb":1}'
+hold_record "$(slot 1)" '{"format":1,"cores":1,"memory_mb":1}'
 DEVFLOW_GATE_SLOT="$tmp/stale-slot.json" DEVFLOW_GATE_DIR="$gates" expect 124 run check --wait-max 0
 let_go
 DEVFLOW_GATE_SLOT="$tmp/no-such-slot.json" DEVFLOW_GATE_DIR="$gates" expect 0 run check
@@ -627,6 +841,7 @@ pass "a variable naming a file nobody holds is ignored"
 class_is() { # class_is <gate> <the class and source the run must state>
     expect 0 run "$1"
     said err "$1 is $2" || fail "$1 in $work: expected '$2', got: $(grep -F "$1 is " "$tmp/err")"
+    return 0
 }
 fresh
 class_is check "light (built-in: [gates].round_docs)"
@@ -645,8 +860,6 @@ class_is security:secrets "heavy (assumed: [gates.cost] does not name it)"
 class_is constructor "heavy (assumed: [gates.cost] does not name it)"
 work="$tmp/work-none"
 class_is check "heavy (assumed: no policy file)"
-expect 0 run check --policy "$tmp/work-v3/.devflow.toml"
-said err "check is light (declared: [gates.cost])" || fail "--policy was not read"
 work="$tmp/work-broken"
 class_is check "heavy (assumed: the policy could not be resolved"
 work="$tmp/work-v2"
