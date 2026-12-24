@@ -1333,13 +1333,15 @@ time.sleep(120)\`, String(process.pid), pids], { stdio: 'ignore' }).unref();
       const fixture = start('holds-output');
       const log = join(fixture.pids, '../group-signals'), kills = join(tmp, 'record-group-signals.mjs');
       writeFileSync(log, '');
-      writeFileSync(kills, `import { appendFileSync } from 'node:fs';
+      // Only the worker's group counts; every Git call of the launcher leads one of its own.
+      writeFileSync(kills, `import { appendFileSync, readFileSync } from 'node:fs';
         const real = process.kill;
+        const isWorker = (pid) => { try { return Number(readFileSync(${JSON.stringify(join(fixture.pids, 'worker'))}, 'utf8')) === -pid; } catch { return false; } };
         process.kill = (pid, name) => {
           let answer = 'sent';
           try { return real.call(process, pid, name); }
           catch (error) { answer = error.code; throw error; }
-          finally { if (pid < 0) appendFileSync(${JSON.stringify(log)}, name + ' ' + answer + '\\n'); }
+          finally { if (isWorker(pid)) appendFileSync(${JSON.stringify(log)}, name + ' ' + answer + '\\n'); }
         };`);
       const outcome = await interruptLauncher(fixture, 'SIGTERM', () => readFileSync(log, 'utf8').includes('ESRCH'), ['--import', kills]);
       // The holder left the group on purpose, so the launcher does not reach it.
@@ -1414,6 +1416,7 @@ wait
       };
       const overSsh = cloneFor('tools-over-ssh', `ssh://example.invalid${toolBare}`);
       const blobless = cloneFor('tools-blobless', `ssh://example.invalid${toolBare}`, '--filter=blob:none');
+      const treeless = cloneFor('tools-treeless', `ssh://example.invalid${toolBare}`, '--filter=tree:0');
       const ssh = (served) => ({ GIT_SSH_COMMAND: standIn, GIT_SSH_VARIANT: 'ssh', FIXTURE_SSH_SERVED: String(served) });
       const names = ['helper', 'transport'];
       const limited = variant('limited-git-prover.mjs', /^export const GIT_NETWORK_TIMEOUT_MS = 30_000$/m, 'export const GIT_NETWORK_TIMEOUT_MS = Number(process.env.FIXTURE_LIMIT_MS)');
@@ -1423,6 +1426,7 @@ wait
         ['fetch', 'fetch', 1, ['--tool-repo', overSsh]],
         ['release tag', 'ls-remote', 2, ['--tool-repo', overSsh, '--verifier-ref', 'v0.90.0']],
         ['object read in a blobless clone', 'cat-file', 2, ['--tool-repo', blobless]],
+        ['listing in a clone without trees', 'ls-tree', 2, ['--tool-repo', treeless]],
       ]) {
         const { fixture, res, limit } = recoverPastLimit(limited, mode, names, ssh(served), tool);
         assertAllEnded(fixture, names, label);
@@ -1458,6 +1462,7 @@ wait
         ['ls-remote', 0, ['--tool-repo', overSsh]],
         ['fetch', 1, ['--tool-repo', overSsh]],
         ['object read', 2, ['--tool-repo', blobless]],
+        ['listing', 2, ['--tool-repo', treeless]],
       ]) for (const signal of ['SIGINT', 'SIGTERM']) {
         const fixture = start('hangs', ssh(served), tool);
         const outcome = await interruptLauncher(fixture, signal, () => recorded(fixture, names));
@@ -1469,7 +1474,11 @@ wait
       writeFileSync(signalDuring, `import fs from 'node:fs';
         import { syncBuiltinESMExports } from 'node:module';
         const name = process.env.FIXTURE_SIGNAL_DURING, real = fs[name];
-        fs[name] = (...args) => { process.kill(process.pid, 'SIGTERM'); return real(...args); };
+        fs[name] = (...args) => {
+          if (!process.env.FIXTURE_NO_SIGNAL) process.kill(process.pid, 'SIGTERM');
+          if (process.env.FIXTURE_REMOVAL_FAILS) throw new Error('EIO: the fixture refuses the removal');
+          return real(...args);
+        };
         syncBuiltinESMExports();`);
       for (const during of ['writeFileSync', 'rmSync']) {
         const fixture = start('none', { FIXTURE_SIGNAL_DURING: during }, ['--tool-repo', toolRepo]);
@@ -1477,13 +1486,23 @@ wait
         assertAllEnded(fixture, [], `signal during ${during}`);
         assert.equal(res.signal, 'SIGTERM', `signal during ${during}: ${res.stderr}`);
       }
+      // A directory that cannot be removed hides neither the signal nor the first error.
+      for (const [label, extra, tag, signal, stderr] of [
+        ['a signal', {}, 'v0.90.0', 'SIGTERM', ''],
+        ['an earlier error', { FIXTURE_NO_SIGNAL: '1' }, 'v0.85.0-fail', null, 'prove-retained-origin: trusted verifier failed for review round 3 (exit 2); EIO: the fixture refuses the removal\n'],
+        ['no earlier error', { FIXTURE_NO_SIGNAL: '1' }, 'v0.90.0', null, 'prove-retained-origin: EIO: the fixture refuses the removal\n'],
+      ]) {
+        const fixture = start('none', { FIXTURE_SIGNAL_DURING: 'rmSync', FIXTURE_REMOVAL_FAILS: '1', ...extra }, ['--tool-repo', toolRepo, '--verifier-ref', tag]);
+        const res = recover(prover, fixture, ['--import', signalDuring]);
+        assert.deepEqual([res.signal, res.status, res.stderr], [signal, signal ? null : 2, stderr], `failed removal after ${label}`);
+      }
       // Git has no terminal, so ssh cannot ask; its reason is kept and the way out is named.
       {
         const fixture = start('asks-terminal', ssh(0), ['--tool-repo', overSsh]);
         const res = recover(prover, fixture);
         assert.equal(res.status, 2);
         assert.match(res.stderr, /^prove-retained-origin: git ls-remote failed \(exit 128\): Host key verification failed\.\n/);
-        assert.match(res.stderr, /; recovery has no terminal to ask for a passphrase or about a host key: an ssh agent or an HTTPS login avoids it\n$/);
+        assert.match(res.stderr, /; if ssh had to ask for a passphrase or about a new host key: recovery has no terminal for that; an ssh agent or an HTTPS login avoids it\n$/);
       }
       console.log('PASS: at the limit and on SIGINT/SIGTERM no transport process or directory of a launcher Git call is left; ssh without a terminal names the way out');
 
@@ -1496,6 +1515,8 @@ case "$4" in
   flood) printf '%s' "$5" >&2; head -c "$6" /dev/zero; if [ "$7" = stays ]; then exec sleep 5; fi ;;
   waits) echo "progress" >&2; exec sleep 5 ;;
   killed) echo "partial"; kill -9 $$ ;;
+  killed-with-helper) sleep 120 >/dev/null 2>&1 & echo $! >"$5"; kill -9 $$ ;;
+  output-held) ${JSON.stringify(process.execPath)} -e 'const held = require("node:child_process").spawn("sleep", ["120"], { detached: true, stdio: "inherit" }); require("node:fs").writeFileSync(process.argv[1], String(held.pid)); held.unref()' "$5" ;;
   leaves-helper) sleep 120 >/dev/null 2>&1 & echo $! >${JSON.stringify(join(left.pids, 'helper'))}; echo done ;;
 esac
 `, { mode: 0o755 });
@@ -1503,7 +1524,7 @@ esac
       writeFileSync(binary, Buffer.from([0xef, 0xbb, 0xbf, 0, 0xff, 0xfe, 10, 13, 10]));
       const oid = tg('hash-object', '-w', binary);
       const compare = `import assert from 'node:assert/strict';
-        const [, prover, repo, oid, head, first, stubBin, emptyBin] = process.argv.slice(1);
+        const [, prover, repo, oid, head, first, stubBin, emptyBin, pidFile] = process.argv.slice(1);
         const { gitRaw, gitInGroup } = await import(prover);
         const outcome = async (call) => {
           try { const { status, stdout, stderr } = await call(); return { status, stdout, stderr }; }
@@ -1533,8 +1554,37 @@ esac
           assert.deepEqual(other, one, label);
         }
         process.env.PATH = stubBin + ':' + realPath;
-        assert.equal((await gitInGroup(repo, ['leaves-helper'])).stdout, 'done\\n');`;
-      const compared = spawnSync(process.execPath, ['--input-type=module', '-e', compare, 'compare', prover, toolRepo, oid, toolV2Commit, toolV1Commit, `${stubBin}:/usr/bin:/bin`, emptyBin], { cwd: tmp, env, encoding: 'utf8', timeout: 90_000 });
+        assert.equal((await gitInGroup(repo, ['leaves-helper'])).stdout, 'done\\n');
+        const { readFileSync } = await import('node:fs');
+        const { spawnSync } = await import('node:child_process');
+        const state = () => spawnSync('ps', ['-o', 'stat=', '-p', readFileSync(pidFile, 'utf8').trim()], { encoding: 'utf8' }).stdout.trim();
+        const endHelper = () => { try { process.kill(Number(readFileSync(pidFile, 'utf8')), 'SIGKILL'); } catch {} };
+        // Git that something else killed did not finish, so its helper is ended.
+        await assert.rejects(gitInGroup(repo, ['killed-with-helper', pidFile]), /^Error: git killed-with-helper failed \\(exit unknown\\)$/);
+        const afterKill = state();
+        endHelper();
+        assert.match(afterKill, /^(Z.*)?$/, 'the helper of a killed Git is ended');
+        // Git has ended and its group is gone, but another session holds its output:
+        // the id is not signalled any more, and the limit is not followed by a grace period.
+        const kill = process.kill, sent = [];
+        process.kill = (pid, name) => {
+          let answer = 'sent';
+          try { return kill.call(process, pid, name); }
+          catch (error) { answer = error.code; throw error; }
+          finally { if (pid < 0) sent.push(name + ' ' + answer); }
+        };
+        for (const timeout of [1500, 6000, 24_000]) {
+          sent.length = 0;
+          const began = performance.now();
+          await assert.rejects(gitInGroup(repo, ['output-held', pidFile], { timeout }), { message: 'git output-held timed out after ' + timeout + 'ms' });
+          const extra = performance.now() - began - timeout;
+          endHelper();
+          if (sent[0] !== '0 ESRCH' && timeout < 24_000 && sent[0]?.startsWith('SIGTERM sent')) continue; // Git had not ended yet.
+          assert.deepEqual(sent, ['0 ESRCH'], 'a free id is not signalled');
+          assert.ok(extra < 4000, 'waited ' + extra + ' ms after the limit');
+          break;
+        }`;
+      const compared = spawnSync(process.execPath, ['--input-type=module', '-e', compare, 'compare', prover, toolRepo, oid, toolV2Commit, toolV1Commit, `${stubBin}:/usr/bin:/bin`, emptyBin, join(tmp, 'stub-helper-pid')], { cwd: tmp, env, encoding: 'utf8', timeout: 90_000 });
       assert.equal(compared.status, 0, compared.stderr);
       // A helper that a finished call left behind on purpose is not the launcher's to end.
       assert.deepEqual(running(left), ['helper']);

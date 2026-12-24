@@ -47,9 +47,9 @@ export const RECOVERY_WORKER_TIMEOUT_MS = 50 * GIT_NETWORK_TIMEOUT_MS
 const GROUP_EXIT_GRACE_MS = 5000
 const INTERRUPTS = ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGQUIT']
 const LEFTOVER = '; some of its processes could not be ended'
-// How ssh fails when it cannot ask for a passphrase or about a host key.
+// How ssh fails, among other reasons, when it cannot ask for something.
 const SSH_NEEDS_TERMINAL = /Permission denied \(|Host key verification failed|\/dev\/tty/
-const TERMINAL_HINT = '; recovery has no terminal to ask for a passphrase or about a host key: an ssh agent or an HTTPS login avoids it'
+const TERMINAL_HINT = '; if ssh had to ask for a passphrase or about a new host key: recovery has no terminal for that; an ssh agent or an HTTPS login avoids it'
 const CONFIDENCE_STAGES = new Set(['challenge', 'review'])
 const VALID_STATUSES = new Set(['verified', 'corrected', 'unverified'])
 const SHA40 = /^[0-9a-f]{40}$/
@@ -405,6 +405,9 @@ async function extractTrustedClosure(toolRepoArg, verifierRef, interrupts) {
   const verifierCommit = verifierRef !== null && verifierRef !== undefined
     ? await resolveOperatorPin(toolRoot, verifierRef, defaultBranchRef, defaultCommit, interrupts)
     : defaultCommit
+  // A clone without trees downloads them here, where the call can be ended; the listing is synchronous.
+  await gitInGroup(toolRoot, ['ls-tree', '-r', '-z', verifierCommit, '--',
+    ...CLOSURE_PREFIXES.flatMap((prefix) => [`${prefix}/dev-flow-support/assets`, `${prefix}/review/assets`])], { interrupts })
   const { entries } = listClosureEntriesFromCommit(toolRoot, verifierCommit)
   // Holds the closure and, beside it, the worker's own temporary directory, so
   // removing it also removes what a stopped worker left behind.
@@ -430,8 +433,18 @@ async function extractTrustedClosure(toolRepoArg, verifierRef, interrupts) {
     }
     return { toolRoot, workDir, closureDir, workerTmpDir, verifierCommit, closureSha256: `sha256:${manifestHash.digest('hex')}` }
   } catch (error) {
-    rmSync(workDir, { recursive: true, force: true })
+    removeDir(workDir, error)
     throw error
+  }
+}
+
+// The first error is the one that comes out; an error of the removal is added
+// to its text, and comes out itself only when there was none before.
+function removeDir(dir, first) {
+  try { rmSync(dir, { recursive: true, force: true }) }
+  catch (error) {
+    if (!first) throw error
+    first.message += `; ${error.message}`
   }
 }
 
@@ -483,6 +496,8 @@ async function runInGroup(command, args, { timeout, maxBuffer, interrupts, encod
   let child
   let endWait
   const waitOver = new Promise((done) => { endWait = done })
+  let endDrain
+  const drained = new Promise((done) => { endDrain = done })
   // False once no process is left in the group. From then on the id is never
   // signalled again, because the system may give it to another group.
   let idFree = false
@@ -496,27 +511,22 @@ async function runInGroup(command, args, { timeout, maxBuffer, interrupts, encod
   }
   let forceTimer
   const stop = (name) => {
-    signalGroup(name)
+    // Without a group there is nothing to wait for, only pipes that others hold.
+    if (!signalGroup(name)) { endWait(); endDrain() }
     forceTimer ??= setTimeout(endWait, GROUP_EXIT_GRACE_MS)
   }
   interrupts.forward = stop
-  let finished = false
+  const endedItself = () => result.status !== null && !result.error && !result.timedOut && !interrupts.name
   let boundTimer
   let drainTimer
   try {
     child = spawn(command, args, { ...options, detached: true, stdio: ['ignore', 'pipe', 'pipe'] })
-    let endDrain
-    const drained = new Promise((done) => { endDrain = done })
-    child.once('close', () => {
-      endDrain()
-      if (!leaveFinished) return
-      finished = !result.error && !result.timedOut && !interrupts.name
-      endWait()
-    })
+    child.once('close', () => { endDrain(); endWait() })
     child.once('error', (error) => { result.error ??= error; endWait() })
     child.once('exit', (code) => {
       result.status = code
-      if (!leaveFinished || result.timedOut || interrupts.name) endWait()
+      signalGroup(0) // Notes whether the id is free, now that the leader is collected.
+      if (!leaveFinished || !endedItself()) endWait()
     })
     let size = 0 // Both streams together, as spawnSync counts them.
     const capture = (stream) => {
@@ -546,7 +556,7 @@ async function runInGroup(command, args, { timeout, maxBuffer, interrupts, encod
 
     await waitOver
     clearTimeout(boundTimer)
-    if (finished) return { ...result, stdout: stdout(), stderr: stderr() }
+    if (leaveFinished && endedItself()) return { ...result, stdout: stdout(), stderr: stderr() }
     const graceEnd = performance.now() + GROUP_EXIT_GRACE_MS
     result.groupGone = !signalGroup('SIGKILL')
     while (!result.groupGone && performance.now() < graceEnd) {
@@ -607,6 +617,7 @@ export async function proveRetainedOrigin({
 
   const interrupts = holdInterrupts()
   let closure = null
+  let failure = null
   try {
     closure = await extractTrustedClosure(normalizedToolRepo, verifierRef, interrupts)
     const workerPath = join(closure.closureDir, WORKER_REL_PATH)
@@ -644,9 +655,12 @@ export async function proveRetainedOrigin({
       fail(detail.replace(/^recover-retained-round:\s*/, '') || `recovery worker failed (exit ${res.status ?? 'unknown'})`)
     }
     return JSON.parse(res.stdout)
+  } catch (error) {
+    failure = error
+    throw error
   } finally {
-    if (closure) rmSync(closure.workDir, { recursive: true, force: true })
-    await interrupts.release()
+    try { if (closure) removeDir(closure.workDir, failure) }
+    finally { await interrupts.release() }
   }
 }
 
