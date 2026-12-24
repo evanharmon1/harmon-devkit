@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Releases are cut manually with `task release:patch|minor|major` (never
 automatically on merge).
 
+## [0.86.0](https://github.com/evanharmon1/harmon-devkit/compare/v0.85.0...v0.86.0) (2026-12-24)
+
+
+### Features
+
+* **orchestrate:** ask the operator for the session settings when the session starts ([#2573](https://github.com/evanharmon1/harmon-devkit/issues/2573)) ([752b693](https://github.com/evanharmon1/harmon-devkit/commit/752b693db2aec5f3d1ed2a7d1b8ad551bd85718f))
+* **orchestrate:** one glyph legend with fourteen new status glyphs and banners for five events ([#2576](https://github.com/evanharmon1/harmon-devkit/issues/2576)) ([745b966](https://github.com/evanharmon1/harmon-devkit/commit/745b966e3ed3e7ea5f97a7fc92c429751cdbc25e))
+* **orchestrate:** show a file-overlap preview before the operator picks a lane count ([#2567](https://github.com/evanharmon1/harmon-devkit/issues/2567)) ([d2a99ab](https://github.com/evanharmon1/harmon-devkit/commit/d2a99abea5ce1bbc609eb8490f2901db57af2b87))
+* **orchestrate:** state CI, review, findings and cycles in the slate projection and on the board ([#2584](https://github.com/evanharmon1/harmon-devkit/issues/2584)) ([5d173ae](https://github.com/evanharmon1/harmon-devkit/commit/5d173ae2c25d9001cd6016c264211e878c617dcf))
+* **review:** run an agent finder on a named harness with its own prompt file ([#2583](https://github.com/evanharmon1/harmon-devkit/issues/2583)) ([54eef80](https://github.com/evanharmon1/harmon-devkit/commit/54eef80c80b68f8c543db2bb4b9d80185d93bceb))
+
+
+### Bug Fixes
+
+* **dev-flow-support:** keep a live owner's pointer lock when the wall clock steps ([#2566](https://github.com/evanharmon1/harmon-devkit/issues/2566)) ([ddaacb2](https://github.com/evanharmon1/harmon-devkit/commit/ddaacb21ea2a424add914eb54f3f708170e390e3))
+* **dev-flow-support:** prove a repeat of a fixed finding through later line shifts ([#2577](https://github.com/evanharmon1/harmon-devkit/issues/2577)) ([7c52ff3](https://github.com/evanharmon1/harmon-devkit/commit/7c52ff3687b5737e6d8cb795fbd29128a9b38d9c))
+* **dev-flow-support:** settle a review finding that claims to repeat a challenge finding ([#2585](https://github.com/evanharmon1/harmon-devkit/issues/2585)) ([ce207e9](https://github.com/evanharmon1/harmon-devkit/commit/ce207e9f0d9dbb2700f5fde2a98bdb4ad158f17d))
+* **integrate:** prove a promoted pull request's review again on every catch-up ([#2582](https://github.com/evanharmon1/harmon-devkit/issues/2582)) ([3fa25d8](https://github.com/evanharmon1/harmon-devkit/commit/3fa25d8f1d0a177aa2fb19468f160a39ebe450af))
+* **review:** end everything a retained-round recovery started and bound the wait for it ([#2569](https://github.com/evanharmon1/harmon-devkit/issues/2569)) ([0db232b](https://github.com/evanharmon1/harmon-devkit/commit/0db232b0e1772d3cb952d184fa80ac57fee1b35c))
+* **review:** end the network process of a recovery Git call that reaches its limit ([#2586](https://github.com/evanharmon1/harmon-devkit/issues/2586)) ([80284f8](https://github.com/evanharmon1/harmon-devkit/commit/80284f8418471c340285f73303f5d9db38640625))
+* **review:** keep evidence comments registrable when GitHub alters the posted body ([#2570](https://github.com/evanharmon1/harmon-devkit/issues/2570)) ([7326a0b](https://github.com/evanharmon1/harmon-devkit/commit/7326a0be11c132797d00b3122027c17fb3b5194c))
+* **review:** publish a round whose finding has no provable line origin ([#2572](https://github.com/evanharmon1/harmon-devkit/issues/2572)) ([e4cb383](https://github.com/evanharmon1/harmon-devkit/commit/e4cb383a0d884e61c06a1a4e9b4c0b7feb0316d7))
+* **review:** validate a finder's envelope at the receipt, not in the finder ([#2575](https://github.com/evanharmon1/harmon-devkit/issues/2575)) ([6366a0b](https://github.com/evanharmon1/harmon-devkit/commit/6366a0b3797207bcc354ae4a3cfe734f2f9e1732))
+* **track-work:** finish a delivery whose claim was already released ([#2574](https://github.com/evanharmon1/harmon-devkit/issues/2574)) ([f65d76e](https://github.com/evanharmon1/harmon-devkit/commit/f65d76ecb79be161b0cc1a2ff6efda8172e89413))
+* **track-work:** release a claim whose recorded label value carries an explanation ([#2571](https://github.com/evanharmon1/harmon-devkit/issues/2571)) ([a34ac2c](https://github.com/evanharmon1/harmon-devkit/commit/a34ac2c7e4fe7847414a40cbf41d4855269772ab))
+
 ## [0.85.0](https://github.com/evanharmon1/harmon-devkit/compare/v0.84.0...v0.85.0) (2026-12-22)
 
 
