@@ -47,6 +47,25 @@
 # is offered. An exhausted shared Herdr list episode may still retire local
 # specs for the rest of this process, as described above.
 # This watcher never writes through gh or herdr.
+#
+# Reader contract of --state-file, for readers such as resume-slate.mjs. One row
+# per line, fields separated by a tab: kind, key, value, extra, detail. A reader
+# ignores a kind it does not know and treats a row of another shape as missing.
+#   HEARTBEAT run <epoch>            the last heartbeat (or the first poll)
+#   CADENCE   run <minutes>          this watcher's heartbeat interval
+#   ATTEMPT   <agent> <nonce> <owner/repo>:<branch>:<lane label> <minutes>
+#                                    the attempt that the agent's pane rows belong
+#                                    to; minutes is the threshold that raised the
+#                                    stall flag, and empty while none is raised.
+#                                    Only a lane observed in a pane has this row.
+#   PROGRESS  <agent>:<nonce> <fingerprint> <epoch of the last pane change> <flag>
+#                                    flag 1 is a stall, 2 one that terminal evidence
+#                                    suppresses, 0 none. A lane without a pane has a
+#                                    row too; its fingerprint is not <digits>:<digits>.
+#   PROMPT    <agent>:<nonce> <epoch first seen> <epoch last reported>
+#   USAGE     <agent> <0|1>          read together with PROGRESS, never without it
+#   AGENT     <agent> <state>        absent: the agent is gone, its pane rows are old
+# Rows of an earlier attempt are not removed, so an agent name alone proves nothing.
 set -u
 
 usage() {
@@ -306,6 +325,10 @@ load_state() {
         # Legacy entries recorded no source and cannot attest confirmation.
         SENTINEL) state_set SENTINEL-PANE "$lane:$value" 1 ;;
         SENTINEL-PANE | SENTINEL-REPORT) state_set "$kind" "$lane:$value" 1 ;;
+        ATTEMPT)
+            [[ "$extra" =~ ^[^:]+:[^:]+:[^:]+$ && "$detail" =~ ^[0-9]*$ ]] || continue
+            state_set "$kind" "$lane" "$value" "$extra" "$detail"
+            ;;
         PROGRESS)
             [[ "$extra" =~ ^[0-9]+$ && "$detail" =~ ^[0-9]+$ ]] || continue
             state_set "$kind" "$lane" "$value" "$((10#$extra))" "$((10#$detail))"
@@ -349,11 +372,12 @@ save_state() {
             SENTINEL-PANE | SENTINEL-REPORT)
                 printf '%s\t%s\t%s\t\n' "$kind" "${key%%:*}" "${key#*:}"
                 ;;
-            PROGRESS | PROMPT | HEARTBEAT | LANE-STATUS) printf '%s\t%s\t%s\t%s\t%s\n' "$kind" "$key" "$value" "$extra" "$detail" ;;
+            PROGRESS | PROMPT | HEARTBEAT | LANE-STATUS | ATTEMPT) printf '%s\t%s\t%s\t%s\t%s\n' "$kind" "$key" "$value" "$extra" "$detail" ;;
             DEGRADE) printf 'DEGRADE\t%s\t%s\t%s\t%s\n' "$key" "$value" "$extra" "$detail" ;;
             esac
             index=$((index + 1))
         done
+        printf 'CADENCE\trun\t%s\t\n' "$heartbeat_minutes"
         printf 'WALLCLOCK\trun\t%s\t%s\n' "$warned" "$deadline"
     } >"$state_tmp" || return 1
     mv "$state_tmp" "$state_file" 2>/dev/null || return 1
@@ -932,9 +956,39 @@ fallback_approval_request() {
     ' | tr '\t\r' '  ' | cut -c 1-300
 }
 
+# The attempt that this agent's pane rows belong to (see the reader contract).
+# A new attempt replaces the row, and with it the threshold of the old one.
+bind_attempt() {
+    local identity="$repo:$branch:$lane_label"
+    if [ "$(state_get ATTEMPT "$lane" || true)" != "$nonce" ] ||
+        [ "$(state_get ATTEMPT "$lane" extra || true)" != "$identity" ]; then
+        state_set ATTEMPT "$lane" "$nonce" "$identity"
+    fi
+}
+
+# Only a lane that this process observes in a pane keeps its row, so what a
+# former spec left behind is never read as the state of a lane.
+prune_attempts() {
+    local spec row agent observed=' ' at
+    at="$(date -u +%s)"
+    for spec in "${specs[@]+"${specs[@]}"}"; do
+        parse_spec "$spec"
+        if [ -z "$extra" ] && { [ "$deadline_applies" -eq 0 ] || [ "$at" -lt "$deadline" ]; }; then
+            observed="$observed$lane "
+        fi
+    done
+    row=$state_count
+    while [ "$row" -gt 0 ]; do
+        row=$((row - 1))
+        [ "${state_kinds[$row]}" = ATTEMPT ] || continue
+        agent=${state_keys[$row]}
+        [[ "$observed" == *" $agent "* ]] || state_delete ATTEMPT "$agent"
+    done
+}
+
 observe_pane_progress() {
     local key=$1 pane=$2 metadata=$3 terminal=$4
-    local fingerprint previous changed stalled
+    local fingerprint previous changed stalled threshold
     fingerprint="$(printf '%s\n%s' "$pane" "$metadata" | cksum | awk '{print $1 ":" $2}')"
     previous="$(state_get PROGRESS "$key" || true)"
     changed="$(state_get PROGRESS "$key" extra || true)"
@@ -953,10 +1007,15 @@ observe_pane_progress() {
     elif [ "$stalled" != 1 ] && [ $((now - changed)) -ge $((stall_minutes * 60)) ]; then
         stalled=1
         echo "STALL $lane: no pane change for $(((now - changed) / 60))m"
+        state_set ATTEMPT "$lane" "$nonce" "$repo:$branch:$lane_label" "$stall_minutes"
         state_set PROGRESS "$key" "$fingerprint" "$changed" "$stalled"
         persist_state
     fi
     state_set PROGRESS "$key" "$fingerprint" "$changed" "$stalled"
+    # A re-arm with another threshold does not change the one that raised the flag.
+    threshold=
+    [ "$stalled" != 1 ] || threshold="$(state_get ATTEMPT "$lane" detail || true)"
+    state_set ATTEMPT "$lane" "$nonce" "$repo:$branch:$lane_label" "$threshold"
 }
 
 observe_prompt() {
@@ -1337,6 +1396,7 @@ for spec in "${specs[@]}"; do
 done
 
 load_state
+prune_attempts
 rate_until="$(state_get RATE github || true)"
 case "$rate_until" in '' | *[!0-9]*) ;; *) printf '%s\n' "$rate_until" >"$read_dir/rate-until" ;; esac
 [ "$timeout_seconds" -gt 0 ] || {
@@ -1468,6 +1528,7 @@ while true; do
         progress_key="$lane:$nonce"
         agent_state=cloud
         if [ -z "$extra" ]; then
+            bind_attempt
             agent_state=unknown
             pane_available=0
             pane_visible=
@@ -1765,6 +1826,7 @@ while true; do
         heartbeat_summary="${heartbeat_summary:+$heartbeat_summary; }$lane: state=$agent_state age=$age pr=$pr_summary"
     done
 
+    prune_attempts
     now="$(date -u +%s)"
     if [ "$active_specs" -eq 0 ]; then
         [ "$exit_status" -eq 0 ] || exit "$exit_status"

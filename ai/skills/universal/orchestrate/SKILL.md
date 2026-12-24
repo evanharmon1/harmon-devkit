@@ -786,8 +786,12 @@ captured `local_branch_head`; an unavailable local head cannot attest a status.
 Watcher arguments bind the conductor's registry path and immutable kickoff
 revision through `--registry` and `--registry-revision`, independent of the tool
 checkout and subsequent registry edits. Watched runs must retain matching active
-pointers with the same registry revision. A terminal PR whose pointer has been
-retired cannot supply that evidence and blocks watcher reconstruction; its
+pointers with the same registry revision. A promotion retires the pointer of its
+run, so a run with a recorded promotion and no pointer is no blocker: its pull
+request is watched under the revision of the other lanes, or listed in
+`unwatched` when no other lane names one. Watch such a pull request yourself. Any
+other terminal PR whose pointer has been retired cannot supply that evidence and
+blocks watcher reconstruction; its
 summary remains available. Different pinned revisions also block a shared watcher.
 A missing run record is
 undispatched only when no dispatch evidence survives; retained lanes, attempt
@@ -875,9 +879,26 @@ the reason, and takes no other fact with it:
   directive holds, also when the stage has moved on or the round was exhausted.
 - `round_in_progress` (a received round that is not adjudicated, with its number
   of findings), `model` (the implementer named by the agent-run reservation),
-  `pr_state` (open, closed or merged, as the watcher last saw it) and `slot`
+  `pr_state` (open, closed or merged, as the watcher last read it in full) and `slot`
   (`working`, `parked`, `promoted`, `pending-fix` or `ended`; a lane that was
   reactivated for a fix is `working` again).
+- `pane`: what the watcher saw in the pane of the lane's current attempt: its
+  stall flag with the threshold that raised it, an approval prompt, a reached
+  usage limit. The watcher's state file names the agent, nonce, branch and lane
+  label of each pane it observes (the reader contract at the top of
+  `assets/lane-watch.sh`). The fact is missing while the watcher is not healthy,
+  when no pane is observed for this attempt (a `cloud` spec has none), when the
+  agent is gone, and when the pane last changed before the run started.
+
+The rollup states `watcher_health`: `healthy` with a heartbeat newer than twice
+the watcher's own interval, else `stale`; `unknown` without an interval, and
+missing without a heartbeat or with one later than the evaluation instant. Its
+`cards` list the conditions that ask for you, most urgent first: a lane that
+reported `blocked`; an open question, or a pane that waits for input; an open P0
+or P1 in a stage at its cap; a passed deadline; a stall; a reached usage limit. A
+stall and a passed deadline need a Working slot. A saved question or block counts
+when it names the current head and stage. A lane whose pull request has ended or
+whose workflow was cancelled has no card, because `next` says what is left.
 
 A pull request the watcher saw end is no longer in flight, and it decides `next`:
 `record-merge` after a merge, `maintainer-decision` after a close without one. A
@@ -885,7 +906,7 @@ fix request the plan still holds is then no `pending-fix` any more, nor is it
 one after the workflow was cancelled. Before a fix, an open reservation is
 reconciled. A parked lane waits (`await-merge-queue`) unless it is the first entry
 of the merge queue and no other lane's pull request is still out of draft, as the
-watcher last saw it or else as a promotion recorded it: then it is its turn
+watcher last read it in full or else as a promotion recorded it: then it is its turn
 (`take-queue-turn`). An open question or a blocked lane comes
 before both.
 
@@ -2054,7 +2075,10 @@ node <orchestrate-skill-dir>/assets/status-board.mjs \
 - **Fixed layout.** The renderer always emits four parts in this fixed order:
   1. Slate bar (code-fenced plain characters, no emoji): slate id,
      `done`-of-total bar (never `merged`), working lanes and in-flight issues
-     against the plan caps, elapsed time, and the slate's charged Codex cycles.
+     against the plan caps, elapsed time, the slate's charged Codex cycles, and
+     the watcher's health with the age of its last heartbeat. `stale` or `unknown`
+     means that no stall, pane prompt or usage limit can be shown: re-arm the
+     watcher.
   2. Lane table (nine fixed columns: `Lane`, `Model`, `Stage`, `Track`, `PR`,
      `CI`, `Review`, `Findings`, `Next`). `CI` and `Review` hold for the newest
      head the records know, not a live read: `stale` means a newer head is known,
@@ -2067,8 +2091,11 @@ node <orchestrate-skill-dir>/assets/status-board.mjs \
   3. Links — the full URL of every pull request and issue the board prints,
      including any reference inside a title or summary.
   4. Needs you — always last, always present (`Needs you: none` when nothing is
-     waiting). Never tells the operator to merge: a promoted pull request is
-     listed as promoted, with its URL, for a live check.
+     waiting). The projection's cards come first, in one fenced block of plain
+     characters, one line for each condition of a lane with the threshold that
+     tripped it; without a card there is no block. What a card shows is not
+     repeated under it. Never tells the operator to merge: a promoted pull request
+     is listed as promoted, with its URL, for a live check.
 - **Glyph placement.** In the board and in every other status you post, glyphs
   appear only in Markdown table cells and at the end of a line; any aligned
   fixed-width block is wrapped in a code fence and uses plain characters only.

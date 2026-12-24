@@ -2592,6 +2592,58 @@ assert_line "$events_out" 'STALL events: no pane change for 1m'
 assert_count "$test_tmp/stall-before-persist.err" 1 'could not persist state'
 assert_count "$events_state" 1 '^PROGRESS[[:space:]]+events:a2[[:space:]]+[^[:space:]]+[[:space:]]+2100003000[[:space:]]+0$'
 
+# The reader contract (#2526): which attempt a pane's rows belong to, the threshold
+# that raised its stall flag, and the heartbeat interval. The agent is `events`, its lane `L-1`.
+events_out="$test_tmp/attempt-rows.out"
+: >"$events_out"
+events_state="$test_tmp/attempt-rows.state"
+attempt_poll() {
+    local spec=$1
+    shift
+    PATH="$clock_bin:$PATH" WATCH_CLOCK="$clock_file" WATCH_REAL_DATE="$real_date" \
+        bash "$watcher" --iterations 1 --state-file "$events_state" --registry "$registry" \
+        --workspace-root "$workspace_root" "$@" 2099-01-01T00:00:00Z "$spec" >>"$events_out"
+}
+attempt_row() {
+    assert_count "$events_state" 1 '^ATTEMPT'
+    grep -Fxq "$(printf 'ATTEMPT\tevents\t%s' "$1")" "$events_state" || {
+        cat "$events_state" >&2
+        fail "no ATTEMPT row: $1"
+    }
+}
+first_run="events:b-one:a1:evanharmon1/harmon-devkit:$events_report:L-1"
+printf '%s\n' working >"$fixture_dir/events-status"
+printf '%s\n' 'unchanged work' >"$fixture_dir/events-pane"
+# A row of another shape is dropped, never carried on.
+printf 'ATTEMPT\tevents\ta1\tno-identity\t10\n' >"$events_state"
+printf '%s\n' 2100004000 >"$clock_file"
+attempt_poll "$first_run" --stall-minutes 5 --heartbeat-minutes 07
+attempt_row "$(printf 'a1\tevanharmon1/harmon-devkit:b-one:L-1\t')"
+assert_count "$events_state" 1 '^CADENCE[[:space:]]run[[:space:]]7[[:space:]]$'
+printf '%s\n' 2100004300 >"$clock_file"
+attempt_poll "$first_run" --stall-minutes 5
+attempt_row "$(printf 'a1\tevanharmon1/harmon-devkit:b-one:L-1\t5')"
+assert_line "$events_out" 'STALL events: no pane change for 5m'
+# Another threshold on the next arm did not raise this flag.
+printf '%s\n' 2100004330 >"$clock_file"
+attempt_poll "$first_run" --stall-minutes 60 --heartbeat-minutes 20
+attempt_row "$(printf 'a1\tevanharmon1/harmon-devkit:b-one:L-1\t5')"
+assert_count "$events_state" 1 '^CADENCE[[:space:]]run[[:space:]]20[[:space:]]$'
+# The next run has the same agent and nonce: the old flag stays raised over an unchanged pane, without a threshold.
+second_run="events:b-two:a1:evanharmon1/harmon-devkit:$events_report:L-1"
+attempt_poll "$second_run" --stall-minutes 60
+attempt_row "$(printf 'a1\tevanharmon1/harmon-devkit:b-two:L-1\t')"
+assert_count "$events_state" 1 '^PROGRESS[[:space:]]events:a1[[:space:]][0-9]+:[0-9]+[[:space:]]2100004000[[:space:]]1$'
+# Work resumes, then terminal evidence: neither keeps a threshold.
+printf '%s\n' 'more work' >"$fixture_dir/events-pane"
+attempt_poll "$first_run" --stall-minutes 5
+attempt_row "$(printf 'a1\tevanharmon1/harmon-devkit:b-one:L-1\t')"
+# A lane that is no longer observed in a pane keeps no row, and nothing else is removed.
+attempt_poll 'L-1:b-one:a1:evanharmon1/harmon-devkit:cloud'
+assert_count "$events_state" 0 '^ATTEMPT'
+assert_count "$events_state" 1 '^PROGRESS[[:space:]]events:a1'
+echo 'PASS: attempt, threshold and heartbeat interval rows for state readers'
+
 # Integration 8: zero thresholds are polling controls, not disable switches.
 bash "$watcher" --help >"$test_tmp/usage.txt"
 assert_line "$test_tmp/usage.txt" '  A value of 0 for the three options above means "every poll", not "disabled".'

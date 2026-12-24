@@ -65,13 +65,17 @@ function adjudicatedRounds(runDir, stage) {
 }
 
 function stageBudget(run, runDir, stage, cap) {
-  const used = adjudicatedRounds(runDir, stage)
-  const source = `caps.${stage} (policy), run.json cap_authorizations, runs/<run>/adjudications/${stage}-r<n>.json`
+  const adjudicated = adjudicatedRounds(runDir, stage)
+  const source = `caps.${stage} (policy), run.json cap_authorizations and slot_failures, runs/<run>/adjudications/${stage}-r<n>.json`
   if (!Number.isInteger(cap)) return missing(source, 'no resolved cap')
   if (cap === 0) return { status: 'disabled', cap, source }
   const ceiling = authorizedCeiling(run, stage, cap)
+  // Rounds are numbered over the whole run, so one that ended because its finders failed used its number up as well.
+  let failed = []
+  try { failed = exhaustedRounds(run, stage, [], configuredSlots(optionalJson(join(runDir, 'policy.json')), run, stage) ?? []) } catch { /* the findings fact names the unreadable policy */ }
+  const used = Math.max(adjudicated, ...failed)
   const remaining = Math.max(0, ceiling - used)
-  return { cap, authorized_ceiling: ceiling, adjudicated_rounds: used, remaining, exhausted: remaining === 0, source }
+  return { cap, authorized_ceiling: ceiling, adjudicated_rounds: adjudicated, used_rounds: used, remaining, exhausted: remaining === 0, source }
 }
 
 // Human workflow directives (harmon-devkit#1008), replayed by the shared
@@ -205,12 +209,55 @@ const prKey = pr => {
   return { repo: match[1], number: match[2], key: `${match[1]}#${match[2]}`.toLowerCase() }
 }
 
+const watcherLines = file => existsSync(file) ? readFileSync(file, 'utf8').split('\n') : null
 // Rows bound to a pull request, and the PR row of a lane, which names its pull request itself. Any other row keyed by
 // lane or agent name can belong to an earlier attempt.
-function watcherRows(file) {
-  if (!existsSync(file)) return null
-  return new Map(readFileSync(file, 'utf8').split('\n').map(line => line.split('\t'))
+function watcherRows(lines) {
+  return lines && new Map(lines.map(line => line.split('\t'))
     .filter(([kind, key]) => key && ['WATCHING', 'TERMINAL', 'CI', 'PR'].includes(kind)).map(([kind, key, value]) => [`${kind} ${key.toLowerCase()}`, value ?? '']))
+}
+
+// The watcher's own state: its heartbeat, and what it saw in the pane of each lane. The reader contract is in
+// lane-watch.sh. A line without its line end was cut, so it is not read.
+const HEALTH_SOURCE = 'slates/<slate>/lane-watch.state HEARTBEAT and CADENCE rows (lane-watch.sh)'
+const PANE_SOURCE = 'slates/<slate>/lane-watch.state ATTEMPT, PROGRESS, PROMPT, USAGE and AGENT rows (lane-watch.sh)'
+function supervision(lines) {
+  if (lines === null) throw new Error('this slate has no watcher state')
+  return new Map(lines.slice(0, -1).map(line => line.split('\t')).map(([kind, key, ...fields]) => [`${kind} ${key}`, fields]))
+}
+const isoSeconds = seconds => new Date(seconds * 1000).toISOString().replace('.000Z', 'Z')
+const digits = (value, what) => { if (!/^[0-9]+$/.test(value ?? '')) throw new Error(`the watcher states no ${what}`); return Number(value) }
+
+function watcherHealth(rows, nowMs) {
+  const beat = digits(rows().get('HEARTBEAT run')?.[0], 'heartbeat')
+  const age = Math.floor(nowMs / 1000) - beat
+  // The watcher's clock is ahead, or this view is of an earlier instant: neither says that it is running.
+  if (age < 0) throw new Error(`the last heartbeat is ${-age}s later than this view`)
+  const seen = { heartbeat_at: isoSeconds(beat), age_seconds: age }
+  const interval = rows().get('CADENCE run')?.[0]
+  if (!/^[1-9][0-9]*$/.test(interval ?? '')) return { state: 'unknown', ...seen, reason: 'the watcher states no heartbeat interval' }
+  return { state: age < 2 * interval * 60 ? 'healthy' : 'stale', ...seen, interval_minutes: Number(interval), stale_after_minutes: 2 * interval }
+}
+
+// What the watcher saw in the pane of this attempt. The row that names the attempt ties the agent to the lane; a
+// pane that last changed before the run started was read for an earlier run under the same names.
+function paneState({ rows, health, identity, nonce, startedAt }) {
+  if (health.state !== 'healthy') throw new Error(`the watcher is not known to run: ${health.reason ?? health.state}`)
+  const agents = [...rows()].filter(([key, [value, owner]]) => key.startsWith('ATTEMPT ') && value === nonce && owner?.toLowerCase() === identity.toLowerCase())
+  if (agents.length !== 1) throw new Error(`the watcher observes ${agents.length} panes for this attempt`)
+  const [[name, [, , threshold]]] = agents
+  const agent = name.slice('ATTEMPT '.length)
+  if (rows().get(`AGENT ${agent}`)?.[0] === 'absent') throw new Error(`agent ${agent} is gone`)
+  const [fingerprint, changed, flag] = rows().get(`PROGRESS ${agent}:${nonce}`) ?? []
+  if (!/^[0-9]+:[0-9]+$/.test(fingerprint ?? '')) throw new Error(`the watcher has read no pane of agent ${agent}`)
+  const since = digits(changed, 'time of the last pane change')
+  const started = Math.floor(Date.parse(startedAt) / 1000)
+  if (!(since >= started)) throw new Error(`the last pane change of agent ${agent} is from before this run started`)
+  const asked = rows().get(`PROMPT ${agent}:${nonce}`)?.[0]
+  return { agent, nonce, changed_at: isoSeconds(since),
+    stalled: flag === '1' ? fact(PANE_SOURCE, () => ({ threshold_minutes: digits(threshold, 'threshold for the stall it flagged') })) : null,
+    prompt_since: /^[0-9]+$/.test(asked ?? '') && Number(asked) >= started ? isoSeconds(Number(asked)) : null,
+    usage_paused: rows().get(`USAGE ${agent}`)?.[0] === '1' }
 }
 
 function prState(rows, pr) {
@@ -392,6 +439,7 @@ function laneFacts({ plan, lane, retained, runDir, repoRoot, planPr, rows }) {
     model: fact('runs/<run>/monitor.json agent_run_budget.reservations', () => implementingModel(runDir)),
     newest_known_head: heads,
     pr_state: watched,
+    pane: missing(PANE_SOURCE, 'the current attempt of this lane is not known'), // stated once its brief is read
     ci: fact(`${PASS_SOURCE} payload.checks, required only`, resultOf(requiredChecks)),
     review: fact(`${PASS_SOURCE} payload.verdict`, resultOf(reviewVerdict)),
     findings: fact('runs/<run>/adjudications/*.json, run.json settlements and directives', () => findingCounts(evidence, policy, atCap)),
@@ -445,6 +493,30 @@ function recordedAnswer(run, status) {
   if (transition) return `the transition to ${transition.stage} at ${transition.entered_at}`
   const note = (run.interventions ?? []).find(entry => entry.kind === 'asked' && isLater(entry.at, status.updated_at) && entry.note.startsWith(`answered ${status.request_id}:`))
   return note ? `the recorded answer at ${note.at}` : null
+}
+
+// What asks for the operator (harmon-devkit#2526), most urgent first. A card repeats one fact that is stated above
+// it, with the threshold that tripped it; a missing fact gives no card. A condition of a lane is listed once.
+const CARD_KINDS = ['blocked', 'question', 'findings-at-cap', 'past-deadline', 'stalled', 'usage-paused']
+function attentionCards({ facts, status, pending, wallClock, budgets }) {
+  const { slot, pane, findings } = facts
+  const cards = []
+  const reported = kind => status && pending.find(entry => entry.kind === kind)
+  const blocked = reported('lane-blocked')
+  if (blocked) cards.push({ kind: 'blocked', stage: blocked.stage, round: blocked.round, summary: blocked.summary, since: status.updated_at, source: 'lane-status' })
+  const asked = reported('decision-request')
+  if (asked) cards.push({ kind: 'question', stage: asked.stage, round: asked.round, request_id: asked.request_id, since: status.updated_at, pane_since: pane.prompt_since ?? null, source: 'lane-status' })
+  else if (pane.prompt_since) cards.push({ kind: 'question', request_id: null, since: pane.prompt_since, pane_since: pane.prompt_since, source: pane.source })
+  const stages = new Map()
+  for (const { stage, P0, P1 } of (findings.gating ?? []).filter(entry => entry.at_cap === true)) {
+    const sum = stages.get(stage) ?? { stage, P0: 0, P1: 0, used: budgets[stage].used_rounds ?? budgets[stage].charged, ceiling: budgets[stage].authorized_ceiling }
+    stages.set(stage, { ...sum, P0: sum.P0 + P0, P1: sum.P1 + P1 })
+  }
+  if (stages.size > 0) cards.push({ kind: 'findings-at-cap', stages: [...stages.values()], source: findings.source })
+  if (wallClock.expired) cards.push({ kind: 'past-deadline', deadline: wallClock.deadline, wall_clock_min: wallClock.wall_clock_min, source: wallClock.source })
+  if (slot.holds_working_slot && pane.stalled?.threshold_minutes !== undefined) cards.push({ kind: 'stalled', since: pane.changed_at, threshold_minutes: pane.stalled.threshold_minutes, source: pane.source })
+  if (pane.usage_paused) cards.push({ kind: 'usage-paused', source: pane.source })
+  return cards
 }
 
 function buildCheckpoint(ctx, plan, planDoc, planFile, blockers) {
@@ -546,10 +618,14 @@ function buildCheckpoint(ctx, plan, planDoc, planFile, blockers) {
   if (slot.state === 'pending-fix') pending.push({ kind: 'retained-lane-pending-fix', source: 'plan.retained_lanes' })
   const reconcile = { action: 'reconcile-reservation', detail: reservations.map(entry => entry.event).join(',') }
   let next = afterEnd(summary.facts.pr_state)
+  // An ended pull request and a cancelled workflow leave one thing to do, and `next` says it.
+  ctx.cards = next || (directives.cancelled ?? null) !== null ? []
+    : attentionCards({ facts: summary.facts, status: statusUnreliable ? null : status, pending, wallClock, budgets })
   if (next) { /* an ended pull request outranks whatever the lane last reported */ }
   else if (slot.state === 'pending-fix') next = reservations.length > 0 ? reconcile : { action: 'reactivate-lane', detail: 'a fix request waits for the next Working slot' }
   else if (summary.outcome !== null) {
-    next = summary.pr ? { action: 'observe-pr', detail: `run ended (${summary.outcome}); the bound PR keeps a retained watcher spec` }
+    next = summary.pr ? { action: 'observe-pr', detail: slot.state === 'promoted' ? "promoted; it waits for the maintainer's merge after a live check"
+      : `run ended (${summary.outcome}); the bound PR keeps a retained watcher spec` }
       : { action: 'none', detail: `run ended (${summary.outcome})` }
   } else if (directives.status === 'missing') next = { action: 'resolve-blocker', detail: `run.json directives[] cannot be replayed: ${directives.reason}` }
   else if (directives.cancelled !== null) next = { action: 'close-abandoned', detail: `workflow cancelled by directive #${directives.cancelled}` }
@@ -653,9 +729,10 @@ function main() {
   if (planDoc.slate_id !== slate) throw new Error(`${planFile} records slate_id ${JSON.stringify(planDoc.slate_id)}, not ${slate}`)
   const plan = Array.isArray(planDoc.revisions) ? planDoc.revisions.at(-1)?.plan : null
   if (!Array.isArray(plan?.issues) || !Array.isArray(plan?.lanes)) throw new Error(`plan has no readable issues and lanes: ${planFile}`)
-  const result = { slate, lanes: [], undispatched: [], blockers: [], terminal_pointers: '', watcher: null }
+  const result = { slate, lanes: [], undispatched: [], blockers: [], terminal_pointers: '', watcher: null, unwatched: [] }
   const contexts = []
   const specs = []
+  const unpinned = []
   const statusArgs = []
   const deadlines = []
   let registryRevision = null
@@ -663,7 +740,10 @@ function main() {
   const planned = [...plan.lanes, ...(plan.retained_lanes ?? []).map(entry => entry.lane)]
   const retainedEntries = new Map((plan.retained_lanes ?? []).map(entry => [entry.lane.run_id, entry]))
   const issuesByKey = new Map(plan.issues.map(entry => [itemKey(plan, entry), entry]))
-  const rows = once(() => watcherRows(join(root, 'slates', slate, 'lane-watch.state')))
+  const lines = once(() => watcherLines(join(root, 'slates', slate, 'lane-watch.state')))
+  const rows = once(() => watcherRows(lines()))
+  const watch = once(() => supervision(lines()))
+  const health = fact(HEALTH_SOURCE, () => watcherHealth(watch, nowMs))
   const factsByRun = new Map()
   // The plan binds a draft pull request before the run record can (integration binds it).
   const plannedPr = (issue, repo) => Number.isSafeInteger(issue?.pr) && issue.pr > 0
@@ -741,7 +821,9 @@ function main() {
       const ctx = { summary, lane, run, runDir, monitor, facts: null, heldUp: () => planned.some(other => other.lane !== lane.lane && outOfDraft(other)), active, root, slate, nowMs,
         retained: retainedEntries.get(runId), retainedState: retainedEntries.get(runId)?.state }
       contexts.push(ctx)
-      if (run.outcome === null || run.pr) {
+      // `promote` retires the pointer, and with it the registry pin. Any other lane without its pointer is refused below.
+      const retired = run.outcome !== null && active === null && recordedPromotion(run) !== null
+      if ((run.outcome === null || run.pr) && !retired) {
         if (!active || active.version !== 1 || active.run_id !== runId || active.branch !== lane.branch ||
             !Number.isSafeInteger(generation) || generation < 1 || !/^[0-9a-f]{40}$/.test(active.registry_revision)) {
           throw new Error('watched run lacks a matching kickoff-pinned registry revision')
@@ -762,7 +844,9 @@ function main() {
       if (run.outcome !== null) {
         if (run.pr) {
           const repo = new URL(run.pr.url).pathname.split('/').slice(1, 3).join('/')
-          specs.push(`${lane.lane}:${run.pr.number}:retained:${repo}:pr`)
+          const spec = `${lane.lane}:${run.pr.number}:retained:${repo}:pr`
+          if (retired) unpinned.push({ lane: lane.lane, pr: run.pr, spec })
+          else specs.push(spec)
         }
         continue
       }
@@ -800,6 +884,7 @@ function main() {
         : itemRepository(plan, lane) ?? new URL(facts.issue.url).pathname.split('/').slice(1, 3).join('/')
       if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo) || !/^[A-Za-z0-9_-]+$/.test(lane.lane) ||
           !/^[A-Za-z0-9_-]+$/.test(nonce) || lane.branch.includes(':')) throw new Error('lane cannot be represented by watcher spec')
+      if (summary.facts) summary.facts.pane = fact(PANE_SOURCE, () => paneState({ rows: watch, health, identity: `${repo}:${lane.branch}:${lane.lane}`, nonce, startedAt: run.started_at }))
       specs.push(`${lane.lane}:${lane.branch}:${nonce}:${repo}:cloud`)
       statusArgs.push('--status-file', `${lane.lane}=${statusFile}`)
       statusArgs.push('--status-root', `${lane.lane}=${resolve(facts.worktree_path)}`)
@@ -855,6 +940,9 @@ function main() {
     issues: { total: plan.issues.length, done: plan.issues.filter(entry => entry.verdict === 'done').length },
     recorded_counts: fact('plan.json, run.json outcomes and promotions', recordedCounts),
     codex_cycles: slateCycles({ planDoc, root, slate, repoRoot, facts: factsByRun }),
+    watcher_health: health,
+    cards: contexts.flatMap(ctx => (ctx.cards ?? []).map(card => ({ lane: ctx.lane.lane, run_id: ctx.lane.run_id, ...card })))
+      .sort((a, b) => CARD_KINDS.indexOf(a.kind) - CARD_KINDS.indexOf(b.kind)),
     plan: { seq: planDoc.revisions.at(-1).seq, digest: planDoc.revisions.at(-1).digest, revisions: planDoc.revisions.length, source: planFile,
       repo: plan.repo ?? null,
       base_sha: plan.base_sha, input: plan.input ?? null, rigor: plan.policy?.rigor, caps: plan.policy?.caps, breadth: normalizeBreadth(plan.policy?.breadth),
@@ -875,6 +963,9 @@ function main() {
   // does not acquire locks, retire pointers, or reconcile reservations.
   result.terminal_pointers = execFileSync('bash', [join(assets, 'dev-flow-monitor.sh'), 'prune', '--dry-run', '--repo-root', repoRoot],
     { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+  // A promoted pull request is watched under the registry of the other lanes, or it is named as not watched.
+  if (registryRevision !== null) specs.push(...unpinned.map(entry => entry.spec))
+  else result.unwatched = unpinned.map(({ lane, pr }) => ({ lane, pr, reason: 'its promotion retired the pinned registry revision, and no other lane names one' }))
   if (result.blockers.length === 0 && specs.length > 0) {
     const deadline = deadlines.sort().at(-1) ?? '1970-01-01T00:00:00Z'
     result.watcher = { executable: join(assets, 'lane-watch.sh'), argv: ['--registry',

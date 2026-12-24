@@ -24,6 +24,7 @@ export const SESSION_DEFAULTS = Object.freeze({ cadence_min: 30 })
 
 const PROGRESS_BAR_WIDTH = 12
 const TITLE_MAX_LEN = 48
+const CARD_TEXT_MAX_LEN = 100
 const TRACK_ORDER = ['implement', 'verify', 'challenge', 'review', 'security', 'integration']
 const PRE_IMPLEMENT_STAGES = new Set(['kickoff', 'claim', 'explore', 'plan'])
 const EMOJI_RE = /\p{Extended_Pictographic}|\uFE0F|\u200D/gu
@@ -47,6 +48,14 @@ export function escapeUntrusted(value, fallback = '') {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/([|`*_~[\]()!])/g, '\\$1')
+}
+
+// Text for a line inside a code fence, where Markdown needs no escape: one line of plain
+// characters, without anything that could end the fence, hide text or draw a glyph.
+const FENCED_OUT_RE = /[`\p{Extended_Pictographic}\p{Emoji_Modifier}\p{Regional_Indicator}\p{Variation_Selector}\p{Me}]/gu
+function plainText(value, fallback) {
+  const clean = sanitizeInline(String(value ?? '').replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ').replace(FENCED_OUT_RE, ''), fallback)
+  return truncateText(clean, CARD_TEXT_MAX_LEN)
 }
 
 // Truncate without cutting mid-token so a truncated title prints no partial reference.
@@ -116,11 +125,29 @@ function isLaneUnreliable(lane, checkpoint) {
   return conditions.length > 0 || conflicts.length > 0 || checkpoint.next?.action === 'verify-live-state'
 }
 
-function unreliableReasons(checkpoint) {
+// The projection's cards (harmon-devkit#2526), in its order. One condition of a lane is listed once:
+// what a card shows is not repeated as a line under it.
+const CARD_TITLES = { blocked: 'BLOCKED', question: 'QUESTION', 'findings-at-cap': 'OPEN AT CAP', 'past-deadline': 'PAST DEADLINE', stalled: 'STALLED', 'usage-paused': 'USAGE PAUSED' }
+function cardText(card, elapsed) {
+  const when = `(${card.stage}${card.round > 0 ? ` round ${card.round}` : ''}, since ${card.since})`
+  switch (card.kind) {
+    case 'blocked': return `${plainText(card.summary, 'no summary')} ${when}`
+    case 'question': return card.request_id === null ? `its pane waits for input since ${card.since}`
+      : `${plainText(card.request_id, 'request')} ${when}${card.pane_since ? '; its pane waits for input as well' : ''}`
+    case 'findings-at-cap': return card.stages.map(entry => `${severityText(entry).join(' ')} in ${entry.stage}, cap reached at ${entry.used}/${entry.ceiling} ${entry.stage === 'integration' ? 'cycles' : 'rounds'}`).join('; ')
+    case 'past-deadline': return `deadline ${card.deadline} passed (limit ${card.wall_clock_min}m)`
+    case 'stalled': return `no pane change for ${elapsed(card.since)} (limit ${card.threshold_minutes}m)`
+    case 'usage-paused': return 'the usage limit of its model is reached'
+    default: return null
+  }
+}
+
+function unreliableReasons(checkpoint, carded) {
   const parts = []
   const seen = new Set()
   const add = label => { if (label && !seen.has(label)) { seen.add(label); parts.push(label) } }
   for (const cond of (Array.isArray(checkpoint?.conditions) ? checkpoint.conditions : [])) {
+    if (cond.kind === 'wall-clock-expired' && carded) continue
     if (cond.kind === 'scope-changed' && Array.isArray(cond.fields) && cond.fields.length > 0) {
       add(`scope-changed (${cond.fields.map(field => escapeUntrusted(field)).join(', ')})`)
     } else if (cond.kind) {
@@ -132,7 +159,7 @@ function unreliableReasons(checkpoint) {
       if (conflict?.field) add(`conflict (${escapeUntrusted(conflict.field)})`)
     }
   }
-  return parts.length > 0 ? parts.join(', ') : 'verify-live-state'
+  return parts.length > 0 ? parts.join(', ') : carded ? null : 'verify-live-state'
 }
 
 // The projection's facts, printed as they are stated. A missing fact is `unknown` and a
@@ -145,6 +172,8 @@ function factCell(fact, render) {
 const severityText = (counts, suffix = '') => ['P0', 'P1', 'P2', 'P3'].filter(priority => counts?.[priority] > 0).map(priority => `${counts[priority]} ${priority}${suffix}`)
 
 function factCells(facts) {
+  // A received finding nobody has decided yet is never silent, also where the open ones cannot be read.
+  const undecided = factCell(facts?.undecided, fact => fact.count)
   return {
     model: factCell(facts?.model, fact => escapeUntrusted(stripEmoji(fact.model), 'unknown')),
     ci: factCell(facts?.ci, fact => ({ pass: `${GLYPHS.status.clean} pass`, pending: `${GLYPHS.status.waiting} pending`, fail: 'fail', skipped: 'skipped' })[fact.state] ?? 'unknown'),
@@ -152,12 +181,10 @@ function factCells(facts) {
       const text = { clean: `${GLYPHS.status.clean} clean`, pending: `${GLYPHS.status.waiting} pending`, findings: 'findings', escalate: `${GLYPHS.status.blocked} escalate` }[fact.verdict]
       return text === undefined ? 'unknown' : `${text}${fact.carried ? ` ${GLYPHS.lanes.carried}` : ''}`
     }),
-    findings: factCell(facts?.findings, fact => {
+    findings: facts?.findings?.status === 'missing' && undecided > 0 ? `unknown · ${undecided} undecided` : factCell(facts?.findings, fact => {
       const parts = [...severityText(fact.open), ...severityText(fact.reported_only, ' reported')]
       if (parts.length === 0) parts.push('none')
-      // A received finding nobody has decided yet is never silent.
-      const waiting = factCell(facts.undecided, fact => fact.count)
-      if (waiting !== 0) parts.push(`${waiting} undecided`)
+      if (undecided !== 0) parts.push(`${undecided} undecided`)
       return `${[fact.open, fact.reported_only].some(counts => counts?.P0 > 0 || counts?.P1 > 0) ? `${GLYPHS.status.p0_p1_open} ` : ''}${parts.join(' · ')}`
     }),
   }
@@ -230,7 +257,7 @@ function formatNextCell({ kind, lane, checkpoint, hasBlocker, unreliable }) {
   switch (action) {
     case 'observe-pr':
       return isPromoted(lane)
-        ? 'live check promoted PR'
+        ? "waits for the maintainer's merge (live check)"
         : `check ended PR (${escapeUntrusted(lane.outcome, 'unknown')})`
     case 'none':
       return lane.outcome != null
@@ -456,7 +483,7 @@ export function renderBoardFromProjection(projection) {
   const elapsed = Number.isFinite(startedMs) && Number.isFinite(evaluatedMs) && evaluatedMs >= startedMs
     ? formatDuration(evaluatedMs - startedMs)
     : 'unknown'
-  const slateBarLine = `${slateId} ${bar} ${doneText} · lanes ${counts.working}/${counts.parallelCap} recorded · in-flight ${counts.inFlight}/${counts.maxInFlight} recorded · ${elapsed} · Codex ${counts.codex}`
+  const slateBarLine = `${slateId} ${bar} ${doneText} · lanes ${counts.working}/${counts.parallelCap} recorded · in-flight ${counts.inFlight}/${counts.maxInFlight} recorded · ${elapsed} · Codex ${counts.codex} · watcher ${factCell(projection.checkpoint.watcher_health, fact => `${fact.state} (${formatDuration(fact.age_seconds * 1000)})`)}`
   const slateBarBlock = ['```text', slateBarLine, '```'].join('\n')
 
   // Part 2: Lane table, one cell per LANE_TABLE_COLUMNS entry
@@ -477,6 +504,8 @@ export function renderBoardFromProjection(projection) {
   const seededLinks = []
   const needsYouItems = []
   const seenNeedsYou = new Set()
+  const cards = Array.isArray(projection.checkpoint.cards) ? projection.checkpoint.cards : []
+  const cardRefs = new Map()
 
   const addNeedsYou = (displayText, rawText, context) => {
     const clean = stripEmoji(displayText)
@@ -533,6 +562,11 @@ export function renderBoardFromProjection(projection) {
     seedPrLink(effectivePr)
     if (typeof issue?.title === 'string' && issue.title !== '') rawFragments.push({ text: issue.title, ...ctx })
 
+    const laneCards = cards.filter(card => card.run_id === lane.run_id)
+    const carded = new Set(laneCards.map(card => card.kind))
+    cardRefs.set(lane.run_id, !issueDisputed && issue?.number ? laneRef : plainText(lane.lane, 'unknown'))
+    for (const card of laneCards) rawFragments.push({ text: card.summary ?? card.request_id, ...ctx })
+
     const targetUrl = sanitizeInline(effectivePr?.url ?? issue?.url, 'unknown')
     addClosed(lane.facts?.pr_state, formatRef(prRepo, effectivePr?.number), laneRef, targetUrl, ctx)
 
@@ -545,18 +579,21 @@ export function renderBoardFromProjection(projection) {
         addNeedsYou(`blocked (${laneRef}): ${escapeUntrusted(reason, 'checkpoint missing')} — ${targetUrl}`, reason, ctx)
       }
     } else if (unreliable) {
-      // Invariant: an unreliable lane prints only its live-check line and nothing else.
-      addNeedsYou(`live check required (${laneRef}): ${unreliableReasons(checkpoint)} — ${targetUrl}`, '', ctx)
+      // Invariant: an unreliable lane prints only its cards and its live-check line, and nothing else.
+      const reasons = unreliableReasons(checkpoint, carded.has('past-deadline'))
+      if (reasons !== null) addNeedsYou(`live check required (${laneRef}): ${reasons} — ${targetUrl}`, '', ctx)
     } else {
       if (DECIDED_NEXT[checkpoint.next?.action]) { /* Next says the one thing left to do, and a closed one has its line above */ }
       else if (checkpoint.next?.action === 'take-queue-turn') addNeedsYou(`first in the queue PR ${formatRef(prRepo, effectivePr?.number)} (${laneRef}): catch up if behind, live handoff check, then promote — ${targetUrl}`, '', ctx)
       else if (isPromoted(lane)) {
         const prTag = effectivePr?.number ? `promoted PR ${formatRef(prRepo, effectivePr.number)} (${laneRef})` : `promoted (${laneRef})`
-        addNeedsYou(`${prTag}: live check required — ${targetUrl}`, '', ctx)
+        const unwatched = (projection.unwatched ?? []).some(entry => entry.lane === lane.lane)
+        addNeedsYou(`${prTag}: live check required${unwatched ? ', no watcher follows it' : ''} — ${targetUrl}`, '', ctx)
       } else if (lane.outcome !== null && lane.outcome !== undefined && lane.facts?.slot?.state !== 'pending-fix') {
         addNeedsYou(`ended (${escapeUntrusted(lane.outcome)}) (${laneRef}): check outcome — ${targetUrl}`, '', ctx)
       }
       for (const pending of (Array.isArray(checkpoint?.pending_decisions) ? checkpoint.pending_decisions : [])) {
+        if (carded.has({ 'decision-request': 'question', 'lane-blocked': 'blocked' }[pending.kind])) continue
         if (pending.kind === 'decision-request') {
           addNeedsYou(
             `question (${laneRef}): ${escapeUntrusted(pending.request_id, 'decision-request')} (stage ${escapeUntrusted(pending.stage, 'unknown')}, round ${pending.round ?? 'unknown'}) — ${targetUrl}`,
@@ -618,9 +655,13 @@ export function renderBoardFromProjection(projection) {
 
   const laneTableBlock = tableLines.join('\n')
   const linksBlock = collectLinks(projection, rawFragments, seededLinks, multiRepo)
-  const needsYouBlock = needsYouItems.length === 0
+  // The cards come first, in a fence so that their columns survive where the board is posted.
+  const shown = cards.map(card => [CARD_TITLES[card.kind], cardRefs.get(card.run_id), cardText(card, since => formatDuration(evaluatedMs - Date.parse(since)))]).filter(columns => columns.every(Boolean))
+  const width = column => Math.max(...shown.map(columns => columns[column].length))
+  const cardBlock = shown.length === 0 ? [] : ['```text', ...shown.map(([title, ref, text]) => `${title.padEnd(width(0))}  ${ref.padEnd(width(1))}  ${text}`), '```']
+  const needsYouBlock = shown.length + needsYouItems.length === 0
     ? 'Needs you: none'
-    : ['Needs you:', ...needsYouItems.map(item => `- ${item}`)].join('\n')
+    : ['Needs you:', ...cardBlock, ...needsYouItems.map(item => `- ${item}`)].join('\n')
 
   return [slateBarBlock, laneTableBlock, linksBlock, needsYouBlock].join('\n\n')
 }
