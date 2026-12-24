@@ -824,6 +824,12 @@ in these places. Each is a requirement for the landing milestone.
 The cadence is a `[gates.<name>]` table selected by the rigor level, so a
 level can run more.
 
+A cadence may list `docs_only_paths`, an allowlist of path patterns: a diff
+is docs-only when every changed path matches one of them, and under a cadence
+without the list no diff is docs-only. The policy reader resolves the list
+and the gates of both cases; the consumer that holds the diff decides which
+case applies.
+
 ### Finders
 
 A finder is anything that produces findings for a stage. Three kinds:
