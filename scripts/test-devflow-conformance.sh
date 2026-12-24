@@ -1325,6 +1325,10 @@ const copy = (doc, edit = () => {}) => { const d = structuredClone(doc); edit(d)
 // A library caller opts in to the v3 projection; the CLI always does.
 const V3 = { acceptSchemaV3: true };
 const resolve = (edit, opts = {}) => resolvePolicy(copy(v3, edit), { ...V3, ...opts });
+// The spec's sketch lists no cost class for its secret scan, so every
+// resolution of this base carries the one gate-cost-default warning (#2265,
+// asserted in its own section). These rows assert every other warning.
+const warned = (r) => r.warnings.filter((w) => w.code !== "gate-cost-default");
 // Every value in both blocks is { value, source } with a source from the
 // closed set, and an override names what it replaced.
 const entries = (r) => [
@@ -1468,20 +1472,20 @@ const finderEvidence = { implementer_family: "gpt", available: {
   "codex-adversarial": "gpt", "gemini-challenger": "gemini", "codex-verification": "gpt",
 } };
 const narrow = resolve((d) => { d.stage.challenge.finders.pop(); }, { finderEvidence });
-assert.deepEqual(narrow.warnings.map((w) => [w.code, w.stage, w.breadth, w.configured, w.requested]),
+assert.deepEqual(warned(narrow).map((w) => [w.code, w.stage, w.breadth, w.configured, w.requested]),
   [["finder-list-short", "challenge", "forensic", 2, 3]]);
 assert.deepEqual(narrow.run.breadth.challenge_selected.value, ["gemini-challenger"]);
 assert.ok(!narrow.indeterminate.some((e) => e.includes("breadth") || e.includes("finder availability")));
-assert.match(narrow.indeterminate[0], /registry cross-validation, tier offsets and gate semantics/);
+assert.match(narrow.indeterminate[0], /registry cross-validation and tier offsets are not resolved yet \(harmon-devkit#2263\)$/);
 const wide = checkEntries(resolve(undefined, { breadth: "forensic", finderEvidence }));
 assert.deepEqual(wide.run.breadth.max_parallel_agents, { value: 6, source: "operator" });
 assert.deepEqual(wide.run.breadth.max_agent_runs, { value: 30, source: "operator" });
 assert.match(wide.run.breadth.budget_scope.value, /sub-agents.*lane's own work.*excluding flow-dispatched passes/);
 assert.deepEqual(wide.exceptions.filter((e) => e.code === "finder-shortfall").map((e) => e.stage), ["challenge", "review"]);
-assert.equal(wide.warnings.length, 0);
+assert.equal(warned(wide).length, 0);
 const governed = resolve((d) => { d.stage.challenge.finders = ["replacement"]; }, { mergeBaseDoc: v3, finderEvidence });
 assert.deepEqual(governed.run.breadth, narrow.run.breadth);
-assert.deepEqual(governed.warnings, []);
+assert.deepEqual(warned(governed), []);
 assert.deepEqual(governed.branch_cross_validation.warnings.map((w) => w.breadth).sort(), ["deep", "forensic", "thorough"]);
 assert.ok(governed.branch_cross_validation.indeterminate.some((e) => e.includes("candidate finder references were not checked")));
 for (const [key, value] of [["challenge_finders", 0], ["review_finders", 1.5], ["max_parallel_agents", -1], ["max_agent_runs", "6"]]) {
@@ -1586,9 +1590,9 @@ const offScale = resolve(undefined, { issueTier: { risk: "conflict" }, startRisk
 assert.ok(offScale.indeterminate.some((e) => /current Risk "conflict" is not one of/.test(e)), "an off-scale current Risk is indeterminate");
 console.log("  ✓ a missing start value and an off-scale current Risk are reported indeterminate");
 const confirmedRow = resolve(undefined, { issueTier: { risk: "low" }, startRisk: at0("critical"), riskDecreaseConfirmed: "low" });
-assert.deepEqual([confirmedRow.run.risk.confirmed_decrease, confirmedRow.warnings.map((w) => w.code)], [{ from: "critical", to: "low" }, ["risk-decrease-confirmed"]]);
+assert.deepEqual([confirmedRow.run.risk.confirmed_decrease, warned(confirmedRow).map((w) => w.code)], [{ from: "critical", to: "low" }, ["risk-decrease-confirmed"]]);
 const unused = resolve(undefined, { issueTier: { risk: "high" }, startRisk: at0("high"), riskDecreaseConfirmed: "low" });
-assert.deepEqual(unused.warnings.map((w) => w.code), ["risk-confirmation-unused"]);
+assert.deepEqual(warned(unused).map((w) => w.code), ["risk-confirmation-unused"]);
 console.log("  ✓ a confirmed decrease is disclosed, and an unused confirmation is warned about");
 const afterRaise = resolve(undefined, { issueTier: { risk: "high" }, startRisk: at0("low"), riskAccepted: "critical" });
 assert.deepEqual([afterRaise.run.risk.accepted, afterRaise.run.risk.ignored_decrease], ["critical", { from: "critical", to: "high" }]);
@@ -1597,7 +1601,7 @@ assert.equal(resolve(undefined, { issueTier: { risk: "high" }, startRisk: at0("l
 const held = resolve(undefined, { issueTier: { risk: "trivial" }, startRisk: at0("none") });
 assert.deepEqual(held.run.risk.held_at_default, { risk: "trivial", level: "light", default_rigor: "standard" });
 const released = resolve(undefined, { issueTier: { risk: "trivial" }, startRisk: at0("none"), riskDecreaseConfirmed: "trivial" });
-assert.deepEqual([released.run.risk.held_at_default, released.warnings.map((w) => w.code)], [null, ["rigor-hold-released"]]);
+assert.deepEqual([released.run.risk.held_at_default, warned(released).map((w) => w.code)], [null, ["rigor-hold-released"]]);
 assert.equal(resolve(undefined, { rigor: "deep", issueTier: { risk: "trivial" }, startRisk: at0("none") }).run.risk.held_at_default, null,
   "an operator level leaves nothing held");
 // The off-scale diagnostic names the base it actually kept (challenge round 2, finding 7).
@@ -1895,6 +1899,216 @@ if [ "$v3_mixed_detect_status" -eq 1 ] && grep -Fq '"shape":"mixed"' "$scratch/v
     echo "  ✓ detect refuses a v3 file with an older-shape marker as mixed (exit 1)"
 else
     err "detect on a mixed v3 file (exit $v3_mixed_detect_status): $(cat "$scratch/v3-mixed-detect.out")"
+fi
+
+# harmon-devkit#2265: the reader resolves the schema v3 gate tables. It emits
+# the gate for each of the four moments as a code list and a docs list (it
+# sees no diff), the secret scan as owed on every push, one cost class per
+# gate and the reuse list, and it checks every named target against the
+# Taskfile list. Every cadence table is validated, not only the selected one.
+echo "==> schema v3 resolves the gate cadence, cost and reuse tables (harmon-devkit#2265)"
+mkdir -p "$scratch/v3-gates"
+if node --input-type=module - "$support/devflow-policy.mjs" "$v3_base" "$fixtures/policy.toml" "$fixtures/task-targets.json" \
+    "$scratch/v3-gates" >"$scratch/v3-gates.log" 2>&1 <<'JS'
+import assert from "node:assert/strict";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { pathToFileURL } from "node:url";
+import path from "node:path";
+const [readerPath, v3Path, v2Path, targetsPath, scratch] = process.argv.slice(2);
+const { readBranchPolicy, resolvePolicy, V3_SOURCES } = await import(pathToFileURL(readerPath));
+const v3 = readBranchPolicy(v3Path);
+const targets = new Set(JSON.parse(readFileSync(targetsPath, "utf8")));
+const doc = (edit = () => {}) => { const d = structuredClone(v3); edit(d); return d; };
+const resolve = (edit, opts = {}) => resolvePolicy(doc(edit), { acceptSchemaV3: true, taskTargets: targets, ...opts });
+// A second cadence. No level selects it unless a case points one at it.
+const strict = {
+  after_implement: "verify", after_fix: "verify", targeted_tests: true, fix_proof: "fail-then-pass",
+  before_pr: ["verify", "security"], after_pr: "verify", every_push: "security:secrets", docs_only: "review:codex",
+  docs_only_paths: ["docs/**"],
+};
+const withStrict = (edit = () => {}) => (d) => { d.gates.strict = structuredClone(strict); edit(d); };
+const selectStrict = withStrict((d) => { d.rigor.standard.gates = "strict"; });
+
+// Criterion 1: the four moments from the level's table, each a code list.
+const base = resolve();
+const gates = base.run.gates;
+for (const [key, entry] of Object.entries(gates)) {
+  assert.ok(Object.hasOwn(entry, "value") && V3_SOURCES.includes(entry.source), `run.gates.${key} is a { value, source } pair`);
+}
+assert.deepEqual(gates.moments, { source: "derived", value: {
+  after_implement: { code: ["verify"], docs: ["check"] }, after_fix: { code: ["check"], docs: ["check"] },
+  before_pr: { code: ["verify", "security"], docs: ["check"] }, after_pr: { code: ["check"], docs: ["check"] },
+} });
+assert.deepEqual(base.cross_validation.errors, []);
+assert.equal(base.indeterminate.some((e) => e.includes("Taskfile")), false, "a supplied list leaves no Taskfile entry");
+const strictRun = resolve(selectStrict).run.gates;
+assert.deepEqual(strictRun.moments.value.after_fix, { code: ["verify"], docs: ["review:codex"] });
+assert.deepEqual(strictRun.table, { value: "strict", source: "derived" });
+const profiled = resolve(withStrict((d) => { d.profile.fleet.gates = "strict"; }), { profile: "fleet" }).run.gates;
+assert.deepEqual([profiled.table.source, profiled.moments.source, profiled.full_gate.source], ["profile", "profile", "profile"]);
+console.log("  ✓ the four moments resolve from the selected cadence, by level and by profile");
+
+// Criterion 2: a docs-only diff owes the docs gate at every moment, in every table.
+for (const [label, run, docsGate] of [["default", gates, "check"], ["strict", strictRun, "review:codex"]]) {
+  assert.deepEqual(Object.keys(run.moments.value), ["after_implement", "after_fix", "before_pr", "after_pr"], label);
+  for (const [moment, lists] of Object.entries(run.moments.value)) {
+    assert.deepEqual(lists.docs, [docsGate], `${label}: ${moment} owes the docs gate alone for a docs-only diff`);
+  }
+}
+assert.deepEqual(gates.docs_only_paths, { value: [], source: "default" }, "without docs_only_paths no diff is docs-only");
+assert.deepEqual(strictRun.docs_only_paths, { value: ["docs/**"], source: "derived" });
+console.log("  ✓ the docs list is the docs gate at all four moments under every table");
+
+// Criterion 3: one cost class per gate; an unlisted gate is heavy, with one warning.
+assert.deepEqual(gates.cost, { source: "default", value: { "security:secrets": "heavy", check: "light", verify: "heavy", security: "medium" } });
+assert.deepEqual(base.warnings.filter((w) => w.code === "gate-cost-default").map((w) => w.gates), [["security:secrets"]]);
+const twoUnlisted = resolve((d) => { delete d.gates.cost.check; });
+assert.deepEqual(twoUnlisted.warnings.filter((w) => w.code === "gate-cost-default").map((w) => w.gates), [["check", "security:secrets"]],
+  "one warning names every unlisted gate");
+assert.equal(twoUnlisted.run.gates.cost.value.check, "heavy");
+assert.equal(resolve((d) => { d.gates.cost["security:secrets"] = "light"; }).warnings.some((w) => w.code === "gate-cost-default"), false);
+assert.throws(() => resolve((d) => { d.gates.cost.verify = "huge"; }), /\[gates\.cost\]\.verify = "huge" is not a cost class \(light, medium, heavy\)/);
+assert.throws(() => resolve((d) => { d.gates.cost["a b"] = "light"; }), /\[gates\.cost\] key = "a b" is not a bare Taskfile target slug/);
+assert.throws(() => resolve((d) => { delete d.gates.cost; }), /schema v3 policy has no \[gates\.cost\] table/);
+// The full gate is the after_implement target, whatever the cost classes say.
+const recosted = resolve((d) => { d.gates.cost.verify = "light"; d.gates.cost.security = "heavy"; }).run.gates;
+assert.deepEqual([gates.full_gate, recosted.full_gate], [{ value: "verify", source: "derived" }, { value: "verify", source: "derived" }]);
+console.log("  ✓ cost classes resolve per gate, an unlisted gate is heavy with one warning, and an unknown class is refused");
+
+// Criterion 4: reuse is empty by default; the secret scan and security can never be listed.
+assert.deepEqual(gates.reuse, { value: [], source: "default" });
+assert.deepEqual(resolve((d) => { delete d.gates.reuse; }).run.gates.reuse, { value: [], source: "default" });
+assert.deepEqual(resolve((d) => { d.gates.reuse = { verify: true, check: false }; }).run.gates.reuse.value, ["verify"]);
+for (const [name, edit, pattern] of [
+  ["the secret scan", (d) => { d.gates.reuse["security:secrets"] = true; }, /lists "security:secrets", the secret scan \[gates\.default\]\.every_push names/],
+  ["the secret scan set false", (d) => { d.gates.reuse["security:secrets"] = false; }, /the secret scan \[gates\.default\]\.every_push names/],
+  ["a secret scan under another name", (d) => { d.gates.default.every_push = "check"; d.gates.reuse.check = true; }, /lists "check", the secret scan \[gates\.default\]\.every_push names/],
+  ["the secret scan of an unselected cadence", withStrict((d) => { d.gates.strict.every_push = "challenge:codex"; d.gates.reuse["challenge:codex"] = true; }),
+    /lists "challenge:codex", the secret scan \[gates\.strict\]\.every_push names/],
+  ["security", (d) => { d.gates.reuse.security = true; }, /lists "security": security and every security: target are never reused/],
+  ["a security: target", (d) => { d.gates.reuse["security:sast"] = false; }, /lists "security:sast": security and every security: target are never reused/],
+  ["a value that is not a boolean", (d) => { d.gates.reuse.verify = "yes"; }, /\[gates\.reuse\]\.verify must be a boolean/],
+  ["a reuse entry that is not a table", (d) => { d.gates.reuse = true; }, /\[gates\.reuse\] must be a table/],
+]) {
+  assert.throws(() => resolve(edit), pattern, `reuse refuses ${name}`);
+}
+console.log("  ✓ reuse is empty by default and refuses the secret scan and security, naming the rule");
+
+// Criterion 5: the secret scan is owed on every push under every table.
+assert.deepEqual(gates.owed_every_push, { value: ["security:secrets"], source: "derived" });
+assert.deepEqual(resolve(withStrict((d) => { d.gates.strict.every_push = "challenge:codex"; d.rigor.standard.gates = "strict"; })).run.gates.owed_every_push.value, ["challenge:codex"]);
+assert.throws(() => resolve(withStrict((d) => { delete d.gates.strict.every_push; })), /\[gates\.strict\] is missing "every_push"/);
+console.log("  ✓ the secret scan is owed under every table, and a table without one is refused unselected");
+
+// Every key of a cadence table, with its refusal. Each is refused in a table
+// no level selects too: structure is checked in every table.
+const refusals = [
+  ...["after_implement", "after_fix", "after_pr", "every_push", "docs_only", "before_pr", "targeted_tests", "fix_proof"]
+    .map((key) => [`a missing ${key}`, (t) => { delete t[key]; }, `is missing "${key}"`]),
+  ...["after_implement", "after_fix", "after_pr", "every_push", "docs_only"].flatMap((key) => [
+    [`${key} with arguments`, (t) => { t[key] = "verify --fast"; }, `.${key} = "verify --fast" is not a bare Taskfile target slug`],
+    [`${key} that is not a string`, (t) => { t[key] = 7; }, `.${key} = 7 is not a bare Taskfile target slug`],
+  ]),
+  ["an empty before_pr", (t) => { t.before_pr = []; }, ".before_pr must be a non-empty array of distinct Taskfile targets"],
+  ["a before_pr that is not a list", (t) => { t.before_pr = "verify"; }, ".before_pr must be a non-empty array of distinct Taskfile targets"],
+  ["a repeated before_pr entry", (t) => { t.before_pr = ["verify", "verify"]; }, ".before_pr must be a non-empty array of distinct Taskfile targets"],
+  ["a before_pr entry with a path", (t) => { t.before_pr = ["verify", "scripts/x.sh"]; }, '.before_pr[1] = "scripts/x.sh" is not a bare Taskfile target slug'],
+  ["targeted_tests that is not a boolean", (t) => { t.targeted_tests = "yes"; }, ".targeted_tests must be a boolean"],
+  ["an unknown fix_proof", (t) => { t.fix_proof = "fail-then-pas"; }, '.fix_proof must be "fail-then-pass", got "fail-then-pas"'],
+  ["docs_only_paths that is not a list", (t) => { t.docs_only_paths = "docs/**"; }, ".docs_only_paths must be an array of non-empty strings"],
+  ["an empty docs_only_paths entry", (t) => { t.docs_only_paths = [""]; }, ".docs_only_paths must be an array of non-empty strings"],
+  ["an unknown key", (t) => { t.round_code = "verify"; }, ' has unknown key "round_code"'],
+];
+for (const [name, edit, needle] of refusals) {
+  for (const table of ["default", "strict"]) {
+    assert.throws(() => resolve(withStrict((d) => { edit(d.gates[table]); })),
+      (e) => e.message.includes(`[gates.${table}]`) && e.message.includes(needle), `[gates.${table}] refuses ${name}`);
+  }
+}
+assert.throws(() => resolve((d) => { d.gates.round_code = "verify"; }), /\[gates\]\.round_code is not a schema v3 gate table/);
+// #2502's scalar sits beside the tables and is never read as a cadence.
+const scalar = resolve((d) => { d.gates.max_concurrent_full_gates = 2; });
+assert.deepEqual(scalar.orchestration.max_concurrent_full_gates, { value: 2, source: "default" });
+assert.deepEqual(scalar.run.gates, gates);
+assert.throws(() => resolve((d) => { d.gates.max_concurrent_full_gates = 2; d.rigor.standard.gates = "max_concurrent_full_gates"; }), /\[gates\.max_concurrent_full_gates\] is missing/);
+console.log(`  ✓ ${refusals.length} cadence refusals hold in the selected and in an unselected table`);
+
+// Every named target is checked against the Taskfile list.
+const wrong = resolve((d) => { d.gates.default.after_fix = "lint:nope"; d.gates.default.before_pr = ["verify", "nope"]; });
+assert.deepEqual(wrong.cross_validation.errors, [
+  '[gates.default].after_fix = "lint:nope" is not an existing Taskfile target',
+  '[gates.default].before_pr[1] = "nope" is not an existing Taskfile target',
+]);
+const dormant = resolve(withStrict((d) => { d.gates.strict.after_pr = "nope"; d.gates.cost.gone = "light"; d.gates.reuse.missing = true; }));
+assert.deepEqual(dormant.cross_validation.errors, [], "an unknown target outside the selected cadence never stops the run");
+assert.deepEqual(dormant.warnings.filter((w) => w.code === "gate-target-unknown").map((w) => w.subject),
+  ["[gates.strict].after_pr", "[gates.cost].gone", "[gates.reuse].missing"]);
+assert.deepEqual(resolve(withStrict((d) => { d.gates.strict.after_pr = "nope"; d.rigor.standard.gates = "strict"; })).cross_validation.errors,
+  ['[gates.strict].after_pr = "nope" is not an existing Taskfile target']);
+const noList = resolvePolicy(doc(), { acceptSchemaV3: true });
+assert.ok(noList.indeterminate.includes("indeterminate: no Taskfile target list was supplied — gate slugs could not be checked"));
+assert.deepEqual(noList.cross_validation.errors, []);
+assert.deepEqual(noList.run.gates, gates, "the values resolve the same with or without a list");
+// The merge base governs: a branch's unknown target is advisory.
+const governed = resolve((d) => { d.gates.default.after_fix = "nope"; }, { mergeBaseDoc: doc() });
+assert.deepEqual(governed.cross_validation.errors, []);
+assert.deepEqual(governed.run.gates.after_fix.value, "check");
+assert.ok(governed.branch_cross_validation.errors.includes('[gates.default].after_fix = "nope" is not an existing Taskfile target'));
+// The level's own pointer is checked under a profile that overrides it.
+assert.throws(() => resolve((d) => { d.rigor.standard.gates = "gone"; }, { profile: "fleet" }), /\[gates\.gone\] is missing \(selected by \[rigor\.standard\]\)/);
+console.log("  ✓ an unknown target is an error in the selected cadence and a warning elsewhere; no list is indeterminate");
+
+// The two lookups a gate runner makes, with no knowledge of the cadence tables.
+const reused = resolve((d) => { d.gates.reuse.verify = true; }).run.gates;
+assert.equal(reused.cost.value.verify, "heavy");
+assert.equal(reused.reuse.value.includes("verify"), true);
+assert.equal(reused.reuse.value.includes("security:secrets"), false);
+console.log("  ✓ the cost class of a gate and its reuse are one lookup each");
+
+// Still indeterminate, naming what is left.
+assert.match(base.indeterminate[0], /full registry cross-validation and tier offsets are not resolved yet \(harmon-devkit#2263\)$/);
+assert.equal(base.indeterminate.some((e) => /2265|gate semantics/.test(e)), false);
+
+// Schema v2 and the built-in fallback carry none of this, with or without a list.
+const v2 = readBranchPolicy(v2Path);
+const v2Keys = ["docs_only_paths", "max_concurrent_full_gates", "pre_pr", "round_code", "round_docs", "secret_scan", "source"];
+assert.deepEqual(Object.keys(resolvePolicy(structuredClone(v2)).gates).sort(), v2Keys);
+assert.deepEqual(resolvePolicy(structuredClone(v2), { taskTargets: targets }), resolvePolicy(structuredClone(v2)));
+assert.deepEqual(Object.keys(resolvePolicy(null).gates).sort(), v2Keys);
+console.log("  ✓ a schema v2 policy and the built-in fallback resolve their gates as before");
+
+// The command line: an included Taskfile's target is found under its
+// namespace, an unknown target exits 1, and no list stays exit 3.
+const repo = path.join(scratch, "repo");
+const stub = (name) => [`  "${name}":`, "    desc: conformance stub", '    cmds: ["true"]'];
+mkdirSync(repo, { recursive: true });
+writeFileSync(path.join(repo, "Taskfile.yml"), ['version: "3"', "", "includes:", "  inc: ./inc.yml", "", "tasks:",
+  ...["check", "verify", "security", "security:secrets"].flatMap(stub)].join("\n") + "\n");
+writeFileSync(path.join(repo, "inc.yml"), ['version: "3"', "", "tasks:", ...stub("gate")].join("\n") + "\n");
+const text = readFileSync(v3Path, "utf8");
+const cli = (label, afterPr, extra, wantStatus, needle) => {
+  const file = path.join(scratch, `${label}.toml`);
+  const edited = text.replace('after_pr        = "check"', `after_pr        = "${afterPr}"`);
+  assert.equal(edited.includes(`after_pr        = "${afterPr}"`), true, `${label}: the fixture edit applied`);
+  writeFileSync(file, edited);
+  const run = spawnSync(process.execPath, [readerPath, "resolve", "--policy", file, ...extra], { encoding: "utf8" });
+  assert.equal(run.status, wantStatus, `${label}: exit ${run.status}, want ${wantStatus}: ${run.stderr}`);
+  assert.ok(run.stdout.includes(needle), `${label}: stdout lacks ${JSON.stringify(needle)}: ${run.stdout}`);
+};
+cli("included", "inc:gate", ["--taskfile-dir", repo], 3, 'after_pr="inc:gate" (derived)');
+cli("unknown", "inc:missing", ["--taskfile-dir", repo], 1, '[gates.default].after_pr = "inc:missing" is not an existing Taskfile target');
+cli("unknown-json", "inc:missing", ["--taskfile-dir", repo, "--json"], 1, 'is not an existing Taskfile target');
+cli("no-list", "check", [], 3, "cross-validation indeterminate: no Taskfile target list was supplied — gate slugs could not be checked");
+cli("unreadable-list", "check", ["--task-targets", path.join(scratch, "absent.json")], 3, "no Taskfile target list was supplied");
+cli("listed", "check", ["--task-targets", targetsPath], 3, 'full_gate="verify" (derived)');
+console.log("  ✓ the command line checks an included target, exits 1 on an unknown one and stays exit 3 otherwise");
+JS
+then
+    cat "$scratch/v3-gates.log"
+else
+    err "schema v3 gate table cases failed:"
+    sed 's/^/    /' "$scratch/v3-gates.log" >&2
 fi
 
 # harmon-devkit#2260: devkit's own schema-fixture corpus. It checks the schema
