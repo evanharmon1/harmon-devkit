@@ -13,12 +13,13 @@ import { parseFlags, requireId } from '../../dev-flow-support/assets/run-record.
 export const GLYPHS = Object.freeze({
   stages: glyphsById('stages'),
   status: glyphsById('status'),
+  lanes: glyphsById('lanes'),
   track: Object.freeze({ done: '●', current: '◉', pending: '○' }),
   progress: Object.freeze({ filled: '▰', empty: '▱' }),
 })
 
 export const PART_ORDER = Object.freeze(['slate-bar', 'lane-table', 'links', 'needs-you'])
-export const LANE_TABLE_COLUMNS = Object.freeze(['Lane', 'Stage', 'Track', 'PR', 'Next'])
+export const LANE_TABLE_COLUMNS = Object.freeze(['Lane', 'Model', 'Stage', 'Track', 'PR', 'CI', 'Review', 'Findings', 'Next'])
 export const SESSION_DEFAULTS = Object.freeze({ cadence_min: 30 })
 
 const PROGRESS_BAR_WIDTH = 12
@@ -99,6 +100,8 @@ function normalizeTrackStage(stage) {
   return PRE_IMPLEMENT_STAGES.has(stage) ? 'implement' : stage
 }
 
+const isPromoted = lane => lane.facts?.slot?.state === 'promoted'
+
 function stageGlyph(stage) {
   const slot = normalizeTrackStage(stage)
   return GLYPHS.stages[slot] ?? GLYPHS.status.waiting
@@ -132,11 +135,39 @@ function unreliableReasons(checkpoint) {
   return parts.length > 0 ? parts.join(', ') : 'verify-live-state'
 }
 
+// The projection's facts, printed as they are stated. A missing fact is `unknown` and a
+// result for an older head is `stale`; neither depends on whether the lane status is reliable.
+function factCell(fact, render) {
+  if (!fact || fact.status === 'missing') return 'unknown'
+  return fact.status === 'stale' ? 'stale' : render(fact)
+}
+
+const severityText = (counts, suffix = '') => ['P0', 'P1', 'P2', 'P3'].filter(priority => counts?.[priority] > 0).map(priority => `${counts[priority]} ${priority}${suffix}`)
+
+function factCells(facts) {
+  return {
+    model: factCell(facts?.model, fact => escapeUntrusted(stripEmoji(fact.model), 'unknown')),
+    ci: factCell(facts?.ci, fact => ({ pass: `${GLYPHS.status.clean} pass`, pending: `${GLYPHS.status.waiting} pending`, fail: 'fail', skipped: 'skipped' })[fact.state] ?? 'unknown'),
+    review: factCell(facts?.review, fact => {
+      const text = { clean: `${GLYPHS.status.clean} clean`, pending: `${GLYPHS.status.waiting} pending`, findings: 'findings', escalate: `${GLYPHS.status.blocked} escalate` }[fact.verdict]
+      return text === undefined ? 'unknown' : `${text}${fact.carried ? ` ${GLYPHS.lanes.carried}` : ''}`
+    }),
+    findings: factCell(facts?.findings, fact => {
+      const parts = [...severityText(fact.open), ...severityText(fact.reported_only, ' reported')]
+      if (parts.length === 0) parts.push('none')
+      // A received finding nobody has decided yet is never silent.
+      const waiting = factCell(facts.undecided, fact => fact.count)
+      if (waiting !== 0) parts.push(`${waiting} undecided`)
+      return `${[fact.open, fact.reported_only].some(counts => counts?.P0 > 0 || counts?.P1 > 0) ? `${GLYPHS.status.p0_p1_open} ` : ''}${parts.join(' · ')}`
+    }),
+  }
+}
+
 // Invariant: Track always shows the full fixed stage list (cap 0 disables only the review cycle).
 function buildTrack({ kind, lane, hasBlocker, unreliable }) {
   if (kind === 'blocker' || hasBlocker || unreliable) return 'unknown'
   if (kind === 'undispatched') return GLYPHS.track.pending.repeat(TRACK_ORDER.length)
-  if (lane.outcome === 'ready-for-review') return GLYPHS.track.done.repeat(TRACK_ORDER.length)
+  if (isPromoted(lane)) return GLYPHS.track.done.repeat(TRACK_ORDER.length)
   const currentSlot = normalizeTrackStage(lane.stage)
   const currentIdx = TRACK_ORDER.indexOf(currentSlot)
   if (currentIdx === -1) return 'unknown'
@@ -160,36 +191,45 @@ function formatStageCell({ kind, lane, checkpoint, hasBlocker, unreliable }) {
       ? `${GLYPHS.status.blocked} ended (${escapeUntrusted(lane.outcome, 'unknown')})`
       : `${GLYPHS.status.blocked} blocked`
   }
-  if (lane.outcome !== null && lane.outcome !== undefined) {
-    return lane.outcome === 'ready-for-review'
-      ? `${GLYPHS.status.converged} promoted`
-      : `${GLYPHS.status.blocked} ended (${escapeUntrusted(lane.outcome, 'unknown')})`
-  }
+  if (lane.facts?.slot?.state === 'pending-fix') return `${GLYPHS.lanes.fix_round} fix pending`
+  if (isPromoted(lane)) return `${GLYPHS.status.converged} promoted`
+  if (lane.outcome !== null && lane.outcome !== undefined) return `${GLYPHS.status.blocked} ended (${escapeUntrusted(lane.outcome, 'unknown')})`
+  if (lane.facts?.slot?.state === 'parked') return `${GLYPHS.lanes.parked} parked`
   if (unreliable) return 'unknown'
   const stage = sanitizeInline(lane.stage)
   if (!stage) return 'unknown'
   if (stage === 'challenge' || stage === 'review' || stage === 'integration') {
     const budget = checkpoint?.budgets?.[stage]
-    if (budget && nonNegativeInt(budget.adjudicated_rounds) !== null && positiveInt(budget.authorized_ceiling) !== null) {
-      return `${stageGlyph(stage)} ${stage} · ${budget.adjudicated_rounds}/${budget.authorized_ceiling} adjudicated`
+    if (stage === 'integration' && nonNegativeInt(budget?.charged) !== null && positiveInt(budget.authorized_ceiling) !== null) {
+      return `${stageGlyph(stage)} ${stage} · ${budget.charged}/${budget.authorized_ceiling} cycles`
     }
-    if (budget?.status === 'disabled') {
-      return `${stageGlyph(stage)} ${stage} · 0/0 adjudicated`
+    if (budget && nonNegativeInt(budget.adjudicated_rounds) !== null && positiveInt(budget.authorized_ceiling) !== null) {
+      const open = positiveInt(lane.facts?.round_in_progress?.round)
+      return `${stageGlyph(stage)} ${stage} · ${budget.adjudicated_rounds}/${budget.authorized_ceiling} adjudicated${open === null ? '' : ` · round ${open} open`}`
+    }
+    if (budget?.status === 'disabled' || (stage === 'integration' && budget?.cap === 0)) {
+      return `${stageGlyph(stage)} ${stage} · ${nonNegativeInt(budget.charged) ?? 0}/0 ${stage === 'integration' ? 'cycles' : 'adjudicated'}`
     }
     return `${stageGlyph(stage)} ${stage} unknown`
   }
   return `${stageGlyph(stage)} ${stage}`
 }
 
+const DECIDED_NEXT = { 'record-merge': 'record the merge in the plan', 'maintainer-decision': 'maintainer decides on the closed PR', 'close-abandoned': 'close the run as abandoned' }
+
 function formatNextCell({ kind, lane, checkpoint, hasBlocker, unreliable }) {
   if (kind === 'blocker' || hasBlocker) return 'resolve blocker (live check)'
-  if (kind === 'undispatched') return 'check the ready set'
-  if (unreliable) return 'verify live state'
+  if (kind === 'undispatched') {
+    const [reason] = lane.readiness?.state === 'waiting' ? lane.readiness.reasons : []
+    return reason ? `waits: ${escapeUntrusted(truncateText(stripEmoji(reason), TITLE_MAX_LEN))}` : 'check the ready set'
+  }
   const action = checkpoint?.next?.action
+  if (DECIDED_NEXT[action]) return DECIDED_NEXT[action]
+  if (unreliable) return 'verify live state'
   const detail = escapeUntrusted(checkpoint?.next?.detail)
   switch (action) {
     case 'observe-pr':
-      return lane.outcome === 'ready-for-review'
+      return isPromoted(lane)
         ? 'live check promoted PR'
         : `check ended PR (${escapeUntrusted(lane.outcome, 'unknown')})`
     case 'none':
@@ -208,6 +248,11 @@ function formatNextCell({ kind, lane, checkpoint, hasBlocker, unreliable }) {
       return 'resolve blocker (live check)'
     case 'run-integration':
       return 'run integration (live check)'
+    case 'reactivate-lane':
+      return 'reactivate for the fix'
+    case 'take-queue-turn': return 'its turn in the merge queue (live handoff check)'
+    case 'await-merge-queue':
+      return 'wait in the merge queue'
     case 'await-lane':
       return 'await lane (live check)'
     default:
@@ -215,13 +260,8 @@ function formatNextCell({ kind, lane, checkpoint, hasBlocker, unreliable }) {
   }
 }
 
-function issueIdentityKey(issue, fallbackLane) {
-  if (typeof issue?.url === 'string' && issue.url !== '') return issue.url.replace(/\/$/, '')
-  if (issue?.number) return `${issue.repo ?? ''}#${issue.number}`
-  return `lane:${fallbackLane}`
-}
-
-function computeSlateCounts(projection, lanes, blockerOnly) {
+// The recorded counts and the Codex total come from the projection; only the caps they stand against are read here.
+function slateCounts(projection) {
   const plan = projection.checkpoint?.plan ?? {}
   const breadth = plan.breadth ?? {}
   const maxParallel = positiveInt(breadth.max_parallel_agents)
@@ -231,54 +271,17 @@ function computeSlateCounts(projection, lanes, blockerOnly) {
     : (dispatcherCap ?? maxParallel)
   const maxInFlight = positiveInt(breadth.max_in_flight) ?? maxParallel ?? dispatcherCap
 
-  if (blockerOnly.length > 0) {
-    return {
-      working: 'unknown',
-      parallelCap: parallelCap ?? 'unknown',
-      inFlight: 'unknown',
-      maxInFlight: maxInFlight ?? 'unknown',
-    }
-  }
-
-  const issueIndex = Array.isArray(plan.issue_index) ? plan.issue_index : []
-  const verdictByKey = new Map()
-  for (const entry of issueIndex) {
-    verdictByKey.set(issueIdentityKey(entry, ''), entry.verdict)
-    if (entry.repo && entry.number) verdictByKey.set(`${entry.repo}#${entry.number}`, entry.verdict)
-  }
-
-  let workingCount = 0
-  const inFlightKeys = new Set()
-  for (const lane of lanes) {
-    const retainedState = lane.retained_state ?? lane.checkpoint?.position?.retained_state ?? null
-    const isWorking = lane.outcome === null && retainedState !== 'idle' && retainedState !== 'pending'
-    const key = issueIdentityKey(lane.issue, lane.lane)
-    const verdict = verdictByKey.get(key)
-      ?? (lane.issue?.repo && lane.issue?.number ? verdictByKey.get(`${lane.issue.repo}#${lane.issue.number}`) : null)
-    const effectivePr = lane.pr ?? lane.plan_pr ?? null
-    if (isWorking) {
-      workingCount += 1
-      inFlightKeys.add(key)
-    } else if (effectivePr?.number && verdict !== 'done') {
-      inFlightKeys.add(key)
-    }
-  }
-  for (const entry of issueIndex) {
-    if (entry.verdict === 'handed-off') inFlightKeys.add(issueIdentityKey(entry, ''))
-  }
-  if (Array.isArray(plan.merge_queue)) {
-    for (const item of plan.merge_queue) {
-      const repo = item.repo ?? plan.repo ?? null
-      const match = issueIndex.find(entry => entry.number === item.issue && (repo === null || entry.repo === repo))
-      if (match && match.verdict !== 'done') inFlightKeys.add(issueIdentityKey(match, ''))
-    }
-  }
-
+  const recorded = projection.checkpoint?.recorded_counts
+  const cycles = projection.checkpoint?.codex_cycles
+  const spent = nonNegativeInt(cycles?.charged)
+  const known = nonNegativeInt(cycles?.known?.charged)
   return {
-    working: workingCount,
+    working: nonNegativeInt(recorded?.working) ?? 'unknown',
     parallelCap: parallelCap ?? 'unknown',
-    inFlight: inFlightKeys.size,
+    inFlight: nonNegativeInt(recorded?.in_flight) ?? 'unknown',
     maxInFlight: maxInFlight ?? 'unknown',
+    codex: spent !== null ? `${spent}${cycles.exempt > 0 ? ` (+${cycles.exempt} exempt)` : ''}`
+      : `unknown${known === null ? '' : ` (${known} known)`}`,
   }
 }
 
@@ -410,7 +413,7 @@ function detectMultiRepo(projection, lanes, blockerOnly, undispatched) {
     add(parseRepoFromUrl(lane.pr?.url)?.repo)
     add(parseRepoFromUrl(lane.plan_pr?.url)?.repo)
   }
-  for (const entry of [...blockerOnly, ...undispatched]) {
+  for (const entry of [...blockerOnly, ...undispatched, ...(projection.deliveries_without_lane ?? [])]) {
     add(entry.issue?.repo ?? parseRepoFromUrl(entry.issue?.url)?.repo)
   }
   return repos.size > 1
@@ -425,6 +428,7 @@ export function renderBoardFromProjection(projection) {
   const lanes = Array.isArray(projection.lanes) ? projection.lanes : []
   const undispatched = Array.isArray(projection.undispatched) ? projection.undispatched : []
   const blockers = Array.isArray(projection.blockers) ? projection.blockers : []
+  const deliveries = Array.isArray(projection.deliveries_without_lane) ? projection.deliveries_without_lane : []
   const plan = projection.checkpoint.plan ?? {}
   const planRepo = typeof plan.repo === 'string' && plan.repo !== '' ? plan.repo : null
 
@@ -446,20 +450,29 @@ export function renderBoardFromProjection(projection) {
   const totalCount = nonNegativeInt(projection.checkpoint.issues?.total)
   const bar = formatProgressBar(doneCount, totalCount, PROGRESS_BAR_WIDTH)
   const doneText = doneCount !== null && totalCount !== null ? `${doneCount}/${totalCount} done` : 'unknown done'
-  const counts = computeSlateCounts(projection, lanes, blockerOnly)
+  const counts = slateCounts(projection)
   const startedMs = Date.parse(projection.checkpoint.started_at)
   const evaluatedMs = Date.parse(projection.checkpoint.evaluated_at)
   const elapsed = Number.isFinite(startedMs) && Number.isFinite(evaluatedMs) && evaluatedMs >= startedMs
     ? formatDuration(evaluatedMs - startedMs)
     : 'unknown'
-  const slateBarLine = `${slateId} ${bar} ${doneText} · lanes ${counts.working}/${counts.parallelCap} recorded · in-flight ${counts.inFlight}/${counts.maxInFlight} recorded · ${elapsed}`
+  const slateBarLine = `${slateId} ${bar} ${doneText} · lanes ${counts.working}/${counts.parallelCap} recorded · in-flight ${counts.inFlight}/${counts.maxInFlight} recorded · ${elapsed} · Codex ${counts.codex}`
   const slateBarBlock = ['```text', slateBarLine, '```'].join('\n')
 
-  // Part 2: Lane table (exact 5 columns: Lane, Stage, Track, PR, Next)
+  // Part 2: Lane table, one cell per LANE_TABLE_COLUMNS entry
   const tableLines = [
     `| ${LANE_TABLE_COLUMNS.join(' | ')} |`,
     `| ${LANE_TABLE_COLUMNS.map(() => '---').join(' | ')} |`,
   ]
+  const addRow = ({ label, facts, stage, track, pr, next }) => {
+    const { model, ci, review, findings } = facts
+    tableLines.push(`| ${[label, model, stage, track, pr, ci, review, findings, next].join(' | ')} |`)
+  }
+  const noFacts = { model: '-', ci: '-', review: '-', findings: '-' }
+  const prCellOf = (pr, repo, state) => {
+    const ended = ['closed', 'merged'].includes(state?.state) ? ` ${state.state}` : ''
+    return pr?.number ? `${formatRef(parseRepoFromUrl(pr.url)?.repo ?? repo, pr.number)}${ended}` : 'none'
+  }
   const rawFragments = []
   const seededLinks = []
   const needsYouItems = []
@@ -473,6 +486,10 @@ export function renderBoardFromProjection(projection) {
     if (typeof rawText === 'string' && rawText !== '') {
       rawFragments.push({ text: rawText, repo: context?.repo ?? planRepo, url: context?.url ?? null, prUrl: context?.prUrl ?? null })
     }
+  }
+
+  const addClosed = (state, ref, laneRef, url, ctx) => {
+    if (state?.state === 'closed') addNeedsYou(`closed PR ${ref} (${laneRef}): closed without a merge, decide what happens to it — ${url}`, '', ctx)
   }
 
   const seedIssueLink = issue => {
@@ -507,9 +524,9 @@ export function renderBoardFromProjection(projection) {
       : (issue?.number ? `${laneRef} ${formatTitle(issue.title, lane.lane)}` : laneNameEsc)
     const stageCell = formatStageCell({ kind: 'lane', lane, checkpoint, hasBlocker, unreliable })
     const trackCell = buildTrack({ kind: 'lane', lane, hasBlocker, unreliable })
-    const prCell = effectivePr?.number ? formatRef(prRepo, effectivePr.number) : 'none'
     const nextCell = formatNextCell({ kind: 'lane', lane, checkpoint, hasBlocker, unreliable })
-    tableLines.push(`| ${[laneLabel, stageCell, trackCell, prCell, nextCell].join(' | ')} |`)
+    addRow({ label: laneLabel, facts: factCells(lane.facts), stage: stageCell, track: trackCell,
+      pr: prCellOf(effectivePr, issueRepo, lane.facts?.pr_state), next: nextCell })
 
     const ctx = { repo: issueRepo, url: issue?.url ?? null, prUrl: effectivePr?.url ?? null }
     seedIssueLink(issue)
@@ -517,7 +534,7 @@ export function renderBoardFromProjection(projection) {
     if (typeof issue?.title === 'string' && issue.title !== '') rawFragments.push({ text: issue.title, ...ctx })
 
     const targetUrl = sanitizeInline(effectivePr?.url ?? issue?.url, 'unknown')
-    const isPromoted = lane.outcome === 'ready-for-review' || (lane.outcome == null && Boolean(lane.promotion))
+    addClosed(lane.facts?.pr_state, formatRef(prRepo, effectivePr?.number), laneRef, targetUrl, ctx)
 
     if (hasBlocker) {
       for (const blocker of laneBlockers) {
@@ -531,10 +548,12 @@ export function renderBoardFromProjection(projection) {
       // Invariant: an unreliable lane prints only its live-check line and nothing else.
       addNeedsYou(`live check required (${laneRef}): ${unreliableReasons(checkpoint)} — ${targetUrl}`, '', ctx)
     } else {
-      if (isPromoted) {
+      if (DECIDED_NEXT[checkpoint.next?.action]) { /* Next says the one thing left to do, and a closed one has its line above */ }
+      else if (checkpoint.next?.action === 'take-queue-turn') addNeedsYou(`first in the queue PR ${formatRef(prRepo, effectivePr?.number)} (${laneRef}): catch up if behind, live handoff check, then promote — ${targetUrl}`, '', ctx)
+      else if (isPromoted(lane)) {
         const prTag = effectivePr?.number ? `promoted PR ${formatRef(prRepo, effectivePr.number)} (${laneRef})` : `promoted (${laneRef})`
         addNeedsYou(`${prTag}: live check required — ${targetUrl}`, '', ctx)
-      } else if (lane.outcome !== null && lane.outcome !== undefined) {
+      } else if (lane.outcome !== null && lane.outcome !== undefined && lane.facts?.slot?.state !== 'pending-fix') {
         addNeedsYou(`ended (${escapeUntrusted(lane.outcome)}) (${laneRef}): check outcome — ${targetUrl}`, '', ctx)
       }
       for (const pending of (Array.isArray(checkpoint?.pending_decisions) ? checkpoint.pending_decisions : [])) {
@@ -560,7 +579,8 @@ export function renderBoardFromProjection(projection) {
     const issueRepo = issue?.repo ?? parseRepoFromUrl(issue?.url)?.repo ?? planRepo
     const laneRef = issue?.number ? formatRef(issueRepo, issue.number) : escapeUntrusted(stripEmoji(blocker.lane), 'unknown')
     const laneLabel = issue?.number ? `${laneRef} ${formatTitle(issue.title, blocker.lane)}` : escapeUntrusted(stripEmoji(blocker.lane), 'unknown')
-    tableLines.push(`| ${[laneLabel, formatStageCell({ kind: 'blocker' }), buildTrack({ kind: 'blocker' }), 'unknown', formatNextCell({ kind: 'blocker' })].join(' | ')} |`)
+    addRow({ label: laneLabel, facts: factCells(blocker.facts), stage: formatStageCell({ kind: 'blocker' }), track: buildTrack({ kind: 'blocker' }),
+      pr: 'unknown', next: formatNextCell({ kind: 'blocker' }) })
 
     const ctx = { repo: issueRepo, url: issue?.url ?? null }
     seedIssueLink(issue)
@@ -573,16 +593,28 @@ export function renderBoardFromProjection(projection) {
     const issueRepo = issue?.repo ?? parseRepoFromUrl(issue?.url)?.repo ?? planRepo
     const laneRef = issue?.number ? formatRef(issueRepo, issue.number) : escapeUntrusted(stripEmoji(entry.lane), 'unknown')
     const laneLabel = issue?.number ? `${laneRef} ${formatTitle(issue.title, entry.lane)}` : escapeUntrusted(stripEmoji(entry.lane), 'unknown')
-    tableLines.push(`| ${[laneLabel, formatStageCell({ kind: 'undispatched' }), buildTrack({ kind: 'undispatched' }), 'none', formatNextCell({ kind: 'undispatched' })].join(' | ')} |`)
+    addRow({ label: laneLabel, facts: noFacts, stage: formatStageCell({ kind: 'undispatched' }), track: buildTrack({ kind: 'undispatched' }),
+      pr: 'none', next: formatNextCell({ kind: 'undispatched', lane: entry }) })
 
     const ctx = { repo: issueRepo, url: issue?.url ?? null }
     seedIssueLink(issue)
     if (typeof issue?.title === 'string' && issue.title !== '') rawFragments.push({ text: issue.title, ...ctx })
+    for (const reason of (entry.readiness?.reasons ?? []).slice(0, 1)) rawFragments.push({ text: reason, ...ctx })
   }
 
-  if (lanes.length === 0 && blockerOnly.length === 0 && undispatched.length === 0) {
-    tableLines.push('| (none) | - | - | none | none |')
+  for (const entry of deliveries) {
+    const { issue, pr } = entry
+    const issueRepo = issue?.repo ?? parseRepoFromUrl(issue?.url)?.repo ?? planRepo
+    const laneRef = formatRef(issueRepo, issue.number)
+    addRow({ label: `${laneRef} ${formatTitle(issue.title, laneRef)}`, facts: factCells(null), stage: 'no lane entry', track: 'unknown',
+      pr: prCellOf(pr, issueRepo, entry.pr_state), next: DECIDED_NEXT[entry.next?.action] ?? 'check the delivery (live check)' })
+    addClosed(entry.pr_state, prCellOf(pr, issueRepo), laneRef, pr?.url, { repo: issueRepo, url: issue.url ?? null })
+    seedIssueLink(issue)
+    seedPrLink(pr)
+    if (typeof issue.title === 'string' && issue.title !== '') rawFragments.push({ text: issue.title, repo: issueRepo, url: issue.url ?? null })
   }
+
+  if (tableLines.length === 2) addRow({ label: '(none)', facts: noFacts, stage: '-', track: '-', pr: 'none', next: 'none' })
 
   const laneTableBlock = tableLines.join('\n')
   const linksBlock = collectLinks(projection, rawFragments, seededLinks, multiRepo)
