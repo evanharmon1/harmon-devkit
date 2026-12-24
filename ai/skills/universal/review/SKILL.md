@@ -703,9 +703,9 @@ checkout.**
      `heads.json` without guessing today's default branch, and re-verifies every
      finding of the round under the extracted exit engine. Any ambiguous record
      or finding that still cannot be verified (its history is missing or in
-     conflict, or it names an id of a dropped round or one that no earlier
-     confidence pass holds) refuses naming the round or finding and the reason,
-     with no verifier output echoed in error messages.
+     conflict, or it names an id of a dropped round of its own stage or one that
+     no earlier confidence pass holds) refuses naming the round or finding and the
+     reason, with no verifier output echoed in error messages.
 2. **Prepare the fence-alone recovery comment.** Place stdout's `projection`
    object as the ONE fenced JSON block in `<scratch>/round.md` — carrying the
    verified or corrected `passes`, the retained `adjudication`,
