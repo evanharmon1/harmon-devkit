@@ -2693,11 +2693,12 @@ const swapThenReport = (label, engine) => {
 }
 
 // 4. A repository that hides what a fix changed (harmon-devkit#2578): a moved
-//    submodule by a setting, and the lines of a text file by an attribute.
-{
-  const r = newRun('hidden', 4);
+//    submodule by either setting, and the lines of a text file by an attribute.
+for (const [label, hiddenBy] of [['hidden-config', 'diff.ignoreSubmodules'], ['hidden-modules', '.gitmodules']]) {
+  const r = newRun(label, 4);
   const g = (...a) => sh('git', a, r.repo);
-  g('config', 'diff.ignoreSubmodules', 'all');
+  if (hiddenBy === '.gitmodules') r.commit({ '.gitmodules': '[submodule "vendor"]\n\tpath = vendor\n\turl = https://example.invalid/vendor\n\tignore = all\n' }, 'feat: ignore the submodule');
+  else g('config', hiddenBy, 'all');
   mkdirSync(join(r.repo, 'vendor'));
   g('update-index', '--add', '--cacheinfo', `160000,${'1'.repeat(40)},vendor`);
   const [, major, minor] = /(\d+)\.(\d+)/.exec(g('version')).map(Number);
@@ -2707,6 +2708,7 @@ const swapThenReport = (label, engine) => {
   r.record(1, [r.finding(1, 1, { path: 'x.lock', line: 2, class: 'correctness', priority: 'P1', recommended_disposition: 'fix' })], 'fix');
   g('update-index', '--cacheinfo', `160000,${'2'.repeat(40)},vendor`);
   r.commit({ 'x.lock': 'one\ntwo\nnew\nthree\n' }, 'fix: round 1');
+  assert.equal(g('diff', '--name-only', 'HEAD~1', 'HEAD'), 'x.lock', `${hiddenBy} hides the submodule`);
   const [added, kept, moved] = [{ path: 'x.lock', line: 3 }, { path: 'x.lock', line: 4 }, { path: 'vendor' }].map((f, i) => r.finding(2, i + 1, f));
   const head = r.record(2, [added, kept, moved], 'decline');
   const facts = (f) => { const v = r.verified('verdict.json').get(f.id); return [v.provenance_status, v.verified_provenance, Boolean(v.provenance_reason)]; };
@@ -2733,6 +2735,6 @@ const swapThenReport = (label, engine) => {
   const published = r.publish('review', 2, head, r.projection('review', 2, head));
   assert.equal(published.status, 0, published.stderr);
   assert.equal(read(r.runFile).evidence_comments.at(-1).marker.round, 2);
-  console.log('PASS: a round on a hidden submodule and a marked text file is verified, recovered and published');
+  console.log(`PASS: a round on a submodule hidden by ${hiddenBy}${readsMarks ? '' : ' and a marked text file'} is verified, recovered and published`);
 }
 JS

@@ -129,10 +129,13 @@ function parseHunks(diffText, label) {
 // Matches run-record.mjs ledgerEntries: the same settings, from the closure's
 // exit engine, and otherwise the same ambient Git config.
 function computeGitLedger(repoRoot, roundNum, fromSha, toSha, { LEDGER_DIFF, ledgerDiffEnv }) {
-  const base = [...LEDGER_DIFF, '-M']
-  // gitText passes process.env on; only the diffs below get these settings.
+  // gitText passes process.env on; only the diffs of these rows get the settings.
   const outerEnv = process.env
   process.env = { ...outerEnv, ...ledgerDiffEnv(fromSha) }
+  try { return gitLedgerRows(repoRoot, roundNum, fromSha, toSha, [...LEDGER_DIFF, '-M']) } finally { process.env = outerEnv }
+}
+
+function gitLedgerRows(repoRoot, roundNum, fromSha, toSha, base) {
   const entries = []
   for (const item of parseNameStatusZ(gitText(repoRoot, [...base, '--name-status', '-z', fromSha, toSha], { timeout: GIT_NETWORK_TIMEOUT_MS }))) {
     if (item.status === 'D') continue
@@ -157,7 +160,6 @@ function computeGitLedger(repoRoot, roundNum, fromSha, toSha, { LEDGER_DIFF, led
     }
     entries.push(entry)
   }
-  process.env = outerEnv
   return entries
 }
 
