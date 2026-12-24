@@ -51,6 +51,24 @@ const PRE_CONFIDENCE_STAGES = new Set(['kickoff', 'claim', 'explore', 'plan', 'i
 const stageAgrees = (runStage, status) => runStage === status.stage ||
   (PRE_CONFIDENCE_STAGES.has(runStage) && ['implement', 'verify'].includes(status.stage)) ||
   (status.state === 'handoff' && status.stage === 'integration' && runStage === 'security')
+// The six delivery stages, each once and in order, as the board's Track draws them (harmon-devkit#2527). A stage whose
+// last visit has an exit is done and one without is current, so an ended run has none. A stage after the current one is
+// still to come, also where a fix loop was there before. One never entered is skipped when it cannot open any more: a
+// later stage was entered, its cap is 0, or a directive ended it.
+const DELIVERY_STAGES = ['implement', 'verify', 'challenge', 'review', 'security', 'integration']
+function stageList(run, caps) {
+  const slot = stage => ['kickoff', 'claim', 'explore', 'plan'].includes(stage) ? 'implement' : stage
+  const last = run.stage_transitions.at(-1)
+  const at = DELIVERY_STAGES.indexOf(slot(last?.stage))
+  if (at === -1) throw new Error(`the run is in no delivery stage: ${JSON.stringify(last?.stage)}`)
+  const entered = new Set(run.stage_transitions.map(entry => slot(entry.stage)))
+  const ended = directivesView(run).ended_stages ?? {}
+  return { list: DELIVERY_STAGES.map((stage, index) => ({ stage, state: index === at && typeof last.exit !== 'string' ? 'current'
+    : index <= at ? entered.has(stage) ? 'done' : 'skipped'
+      : (['challenge', 'review'].includes(stage) && caps?.[stage] === 0) || Object.hasOwn(ended, stage) ? 'skipped' : 'pending' })) }
+}
+// Whether two bindings name one pull request. A binding without an address is compared by its number.
+const sameBinding = (a, b) => a.number === b.number && (!a.url || !b.url || a.url.toLowerCase().replace(/\/$/, '') === b.url.toLowerCase().replace(/\/$/, ''))
 const pinsDigest = pins => createHash('sha256').update(JSON.stringify(pins)).digest('hex')
 // Key order is not meaning: compare through a sorted-key serialization so a reordered object is not a scope change.
 const canonical = value => Array.isArray(value) ? value.map(canonical)
@@ -458,11 +476,9 @@ function laneFacts({ plan, lane, retained, runDir, repoRoot, planPr, rows }) {
 }
 
 // Every run any plan revision ever named, so a delivered lane stays counted.
-function slateCycles({ planDoc, root, slate, repoRoot, facts }) {
+function slateCycles({ planDoc, root, slate, repoRoot, facts, handedOff }) {
   const source = `every run named in a plan revision: ${CYCLES_SOURCE}, else its last receipted pass`
   const named = new Map(planDoc.revisions.flatMap(({ plan }) => [...plan.lanes, ...(plan.retained_lanes ?? []).map(entry => entry.lane)].map(lane => [lane.run_id, { plan, lane }])))
-  // A run that was handed off was dispatched even when nothing of it is left on disk; the fresh run of a reactivated lane need not be yet.
-  const handedOff = new Set(planDoc.revisions.flatMap(({ plan }) => (plan.retained_lanes ?? []).filter(entry => entry.state !== 'working').map(entry => entry.lane.run_id)))
   const known = { charged: 0, exempt: 0, runs: 0 }
   const unread = []
   for (const [runId, { plan, lane }] of named) {
@@ -603,6 +619,8 @@ function buildCheckpoint(ctx, plan, planDoc, planFile, blockers) {
   if (status && summary.lane_status_freshness !== 'current') {
     conflicts.push({ field: 'lane_status.head', lane_status: status.head, local_branch: summary.local_branch_head, freshness: summary.lane_status_freshness })
   }
+  // Neither binding wins: the board shows both and asks for a live check.
+  if (summary.pr && summary.plan_pr && !sameBinding(summary.pr, summary.plan_pr)) conflicts.push({ field: 'pr', plan: summary.plan_pr, run: summary.pr })
   if (stageDisagrees) {
     conflicts.push({ field: 'lane_status.stage', run: summary.stage, lane_status: status.stage })
     condition('status-stage-mismatch', { run: summary.stage, lane_status: status.stage })
@@ -649,6 +667,9 @@ function buildCheckpoint(ctx, plan, planDoc, planFile, blockers) {
   else if (status?.state === 'done') next = { action: 'none', detail: 'lane reported done' }
   else if (status?.state === 'working') next = { action: 'await-lane', detail: `stage ${status.stage}, round ${status.round}` }
   else next = { action: 'unknown', detail: 'no lane status recorded' }
+  // Stated once, for the board: whether the lane's saved state can be printed as it stands. A spent budget is a stated
+  // fact and changes nothing about that; an ended run has no saved status to doubt.
+  const statusReliable = summary.outcome !== null || (conflicts.length === 0 && next.action !== 'verify-live-state' && conditions.every(entry => entry.kind === 'budget-exhausted'))
   next = { ...next, authority: 'none', vocabulary: 'provisional', requires_live_check: true, conditions: conditions.map(entry => entry.kind) }
   return {
     authority: AUTHORITY,
@@ -668,6 +689,7 @@ function buildCheckpoint(ctx, plan, planDoc, planFile, blockers) {
     pending_decisions: pending,
     conditions,
     conflicts,
+    status_reliable: statusReliable,
     next,
     pending_owner_actions: missing('#1891', MISSING.pending_owner_actions),
     ownership_epoch: missing('#1890', MISSING.ownership_epoch),
@@ -753,6 +775,8 @@ function main() {
   const watch = once(() => supervision(lines()))
   const health = fact(HEALTH_SOURCE, () => watcherHealth(watch, nowMs))
   const factsByRun = new Map()
+  // A run that was handed off was dispatched even when nothing of it is left on disk; the fresh run of a reactivated lane need not be yet.
+  const handedOff = new Set(planDoc.revisions.flatMap(({ plan: past }) => (past.retained_lanes ?? []).filter(entry => entry.state !== 'working').map(entry => entry.lane.run_id)))
   // The plan binds a draft pull request before the run record can (integration binds it).
   const plannedPr = (issue, repo) => Number.isSafeInteger(issue?.pr) && issue.pr > 0
     ? {
@@ -793,10 +817,12 @@ function main() {
       const activeFile = join(root, 'active', `${digest(lane.branch)}.json`)
       const evidence = dispatchEvidence(root, slate, runId)
       if (evidence !== 'dispatched') {
-        if (retained.has(runId) || evidence === 'indeterminate') {
+        // Nothing names this run id: no run directory, attempt record, reservation or pointer. A fresh id that `reactivate`
+        // recorded is then not dispatched yet; a run that was handed off before has lost its record.
+        if (handedOff.has(runId) || evidence === 'indeterminate') {
           throw new Error('missing run record with surviving dispatch evidence')
         }
-        result.undispatched.push({ lane: lane.lane, run_id: runId, issue: issueMeta,
+        result.undispatched.push({ lane: lane.lane, run_id: runId, issue: issueMeta, plan_pr: planPr, retained_state: retainedState,
           readiness: fact('plan.json through plan-revise.mjs readySet, without live state', () => planReadiness(plan, lane, provisioned)) })
         continue
       }
@@ -815,7 +841,7 @@ function main() {
       if (monitor && (monitor.version !== 1 || !Array.isArray(monitor.actions) ||
           monitor.actions.some(action => !['reserved', 'adopted', 'cancelled'].includes(action.state)))) throw new Error('invalid monitor state')
       const summary = { lane: lane.lane, run_id: runId, stage: run.stage_transitions.at(-1)?.stage,
-        stages_visited: run.stage_transitions.map(entry => ({ stage: entry.stage, exited: typeof entry.exit === 'string' })),
+        stages: fact('run.json stage_transitions and directives, caps (policy)', () => stageList(run, lanePolicy(plan, lane, retainedEntries.get(runId))?.caps)),
         started_at: run.started_at,
         issue: issueMeta,
         harness: null,
@@ -829,8 +855,10 @@ function main() {
       const ctx = { summary, lane, run, runDir, monitor, facts: null, heldUp: () => planned.some(other => other.lane !== lane.lane && outOfDraft(other)), active, root, slate, nowMs,
         retained: retainedEntries.get(runId), retainedState: retainedEntries.get(runId)?.state }
       contexts.push(ctx)
-      // `promote` retires the pointer, and with it the registry pin. Any other lane without its pointer is refused below.
-      const retired = run.outcome !== null && active === null && recordedPromotion(run) !== null
+      // `promote` and `close` retire the pointer of an ended run, and with it the registry pin: its pull request is then
+      // watched under the pin of the other lanes, or named as unwatched. A run that goes on is refused without its pointer,
+      // and so is an ended one whose branch has a pointer that names another run.
+      const retired = run.outcome !== null && active === null
       if ((run.outcome === null || run.pr) && !retired) {
         if (!active || active.version !== 1 || active.run_id !== runId || active.branch !== lane.branch ||
             !Number.isSafeInteger(generation) || generation < 1 || !/^[0-9a-f]{40}$/.test(active.registry_revision)) {
@@ -918,7 +946,8 @@ function main() {
     const unread = result.blockers.find(entry => !result.lanes.some(item => item.run_id === entry.run_id)) ?? result.lanes.find(entry => entry.facts.slot.status === 'missing')
     if (unread) throw new Error(`lane ${unread.lane} could not be read`)
     const keyOf = entry => issueKey(plan, entry.issue.number, entry.issue.repo ?? undefined)
-    const working = result.lanes.filter(entry => entry.facts.slot.holds_working_slot)
+    // A reactivated lane holds its Working slot from the plan revision on, before its fresh run is dispatched.
+    const working = [...result.lanes.filter(entry => entry.facts.slot.holds_working_slot), ...result.undispatched.filter(entry => entry.retained_state === 'working')]
     const deliveries = [...result.lanes.filter(entry => entry.pr ?? entry.plan_pr).map(entry => ({ key: keyOf(entry), state: entry.facts.pr_state })),
       ...result.deliveries_without_lane.map(entry => ({ key: keyOf(entry), state: entry.pr_state }))]
     // A delivery the watcher saw end is not in flight, whatever the plan still says of it.
@@ -946,7 +975,7 @@ function main() {
     started_at: planDoc.revisions[0]?.at ?? null,
     issues: { total: plan.issues.length, done: plan.issues.filter(entry => entry.verdict === 'done').length },
     recorded_counts: fact('plan.json, run.json outcomes and promotions', recordedCounts),
-    codex_cycles: slateCycles({ planDoc, root, slate, repoRoot, facts: factsByRun }),
+    codex_cycles: slateCycles({ planDoc, root, slate, repoRoot, facts: factsByRun, handedOff }),
     watcher_health: health,
     cards: contexts.flatMap(ctx => (ctx.cards ?? []).map(card => ({ lane: ctx.lane.lane, run_id: ctx.lane.run_id, ...card })))
       .sort((a, b) => CARD_KINDS.indexOf(a.kind) - CARD_KINDS.indexOf(b.kind)),
@@ -978,9 +1007,9 @@ function main() {
       join(repoRoot, 'agent-registry.json'), '--registry-revision', registryRevision, '--state-file',
       join(root, 'slates', slate, 'lane-watch.state'), ...statusArgs, deadline, ...specs] }
   } else {
-    // Without a command nobody follows a promoted pull request that is still open: each is named.
-    const reason = result.blockers.length > 0 ? 'the watcher command is withheld while a lane is blocked' : 'its promotion retired the pinned registry revision, and no other lane names one'
-    result.unwatched = contexts.filter(({ run, summary }) => run.pr && recordedPromotion(run) && !afterEnd(summary.facts.pr_state)).map(({ lane, run }) => ({ lane: lane.lane, pr: run.pr, reason }))
+    // Without a command nobody follows the pull request of an ended run that is still open: each is named.
+    const reason = result.blockers.length > 0 ? 'the watcher command is withheld while a lane is blocked' : 'the end of its run retired the pinned registry revision, and no other lane names one'
+    result.unwatched = contexts.filter(({ run, summary }) => run.pr && run.outcome !== null && !afterEnd(summary.facts.pr_state)).map(({ lane, run }) => ({ lane: lane.lane, pr: run.pr, reason }))
   }
   console.log(JSON.stringify(result, null, 2))
   if (result.blockers.length > 0) process.exitCode = 1

@@ -786,17 +786,21 @@ captured `local_branch_head`; an unavailable local head cannot attest a status.
 Watcher arguments bind the conductor's registry path and immutable kickoff
 revision through `--registry` and `--registry-revision`, independent of the tool
 checkout and subsequent registry edits. Watched runs must retain matching active
-pointers with the same registry revision. A promotion retires the pointer of its
-run, so a run with a recorded promotion and no pointer is no blocker: its pull
-request is watched under the revision of the other lanes. When no watcher command
-is given, because a lane is blocked or no lane names a revision, `unwatched` lists
-every promoted pull request not seen ended, with the reason. Watch those yourself. Any
-other terminal PR whose pointer has been retired cannot supply that evidence and
-blocks watcher reconstruction; its
+pointers with the same registry revision. `promote` and `close` retire the
+pointer of the run they end, so an ended run with a bound pull request and no
+pointer of its own is no blocker: its pull request is watched under the revision
+of the other lanes. When no watcher command is given, because a lane is blocked
+or no lane names a revision, `unwatched` lists the pull request of every ended
+run that was not seen ended, with the reason. Watch those yourself. A run that
+goes on without its pointer still blocks watcher reconstruction; its
 summary remains available. Different pinned revisions also block a shared watcher.
-A missing run record is
-undispatched only when no dispatch evidence survives; retained lanes, attempt
-records, run files or active pointers make that loss a blocker.
+A missing run record is undispatched only while nothing names its run id: no
+run directory, attempt record, reservation or active pointer. That holds for
+the fresh run id that `plan-revise.mjs reactivate --run-id` records, which
+keeps the plan's pull request binding and counts as a Working lane before it
+is dispatched; evidence of the earlier run is none of the new one. A run that
+an earlier plan revision retained as handed off was dispatched, so the loss
+of its record is a blocker.
 Missing or ambiguous attempt evidence is reported as a blocker rather than a
 watcher specification. No locks, records, pointers or watcher state are written.
 
@@ -1560,6 +1564,9 @@ Once those checks pass:
    or `base-move --done <n>` when recomputing after the merge. Use the common
    revision arguments and validated writer from § Planning; retain run records
    and lane reports in the common Git directory. Report any incomplete step.
+   Post that teardown report as the orchestrator's own message, beside the
+   next status board and never inside it: `dev-flow-monitor.sh resume` omits
+   a retired lane, so the board has no row that could carry it.
 
 Tab/pane closure, process termination, worktree removal, and branch deletion
 are separate operations with separately checked preconditions and authority.
@@ -2069,7 +2076,12 @@ node <orchestrate-skill-dir>/assets/status-board.mjs \
 ```
 
 - **Cadence and triggers.** Post the rendered board at least once per resolved
-  cadence interval and at every lane state change.
+  cadence interval and at every lane state change. Between lane events only the
+  watcher's `HEARTBEAT` wakes the orchestrator, so the cadence is met only
+  where the heartbeat is no longer than it: when the cadence is shorter than
+  the watcher's `--heartbeat-minutes` (default 15), arm the watcher with a
+  heartbeat interval equal to the cadence, or schedule the session's own
+  wakeup at the cadence. `lane-watch.sh` itself does not read the cadence.
 - **Session defaults.** Read the cadence interval from the resolved session
   defaults in policy when present (`status_board_cadence_minutes`); fall back
   to `30` minutes when the session-defaults table is absent.
@@ -2093,8 +2105,11 @@ node <orchestrate-skill-dir>/assets/status-board.mjs \
      `unknown` that the projection reports the fact missing. `Findings` counts the
      open ones and adds `N undecided` for a received round without an adjudication.
      `Stage` carries the round or cycles against the cap where the projection states it;
-     `Track` draws stage progress from the lane's actual stage list using `●`,
-     `◉`, and `○` (never a percentage); `Next` comes from the projection's next
+     `Track` draws the six stages the projection states for the lane, one
+     character each (never a percentage): `●` entered and left, `◉` current,
+     `○` still to come, and a plain en dash `–` for a stage that was skipped
+     (its cap is 0, a directive ended it, or a later stage was entered without
+     it). An ended run has no `◉`; `Next` comes from the projection's next
      action, or for a lane with a card from its most urgent condition.
   3. Attention cards — one drawn box for each lane in the projection's `cards`, each in
      its own fenced block of plain characters, most urgent first. The title names every

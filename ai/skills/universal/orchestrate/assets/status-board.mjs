@@ -14,7 +14,7 @@ export const GLYPHS = Object.freeze({
   stages: glyphsById('stages'),
   status: glyphsById('status'),
   lanes: glyphsById('lanes'),
-  track: Object.freeze({ done: '●', current: '◉', pending: '○' }),
+  track: Object.freeze({ done: '●', current: '◉', pending: '○', skipped: '–' }),
   progress: Object.freeze({ filled: '▰', empty: '▱' }),
 })
 
@@ -30,9 +30,10 @@ const TRACK_ORDER = ['implement', 'verify', 'challenge', 'review', 'security', '
 const PRE_IMPLEMENT_STAGES = new Set(['kickoff', 'claim', 'explore', 'plan'])
 const EMOJI_RE = /\p{Extended_Pictographic}|\uFE0F|\u200D/gu
 
+// The one gate for a printed text: one line, and no control or format character that a terminal or a viewer would obey.
 function sanitizeInline(value, fallback = '') {
   if (value === null || value === undefined) return fallback
-  const text = String(value).replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim()
+  const text = String(value).replace(/[\r\n\t]+/g, ' ').replace(/[\p{Cc}\p{Cf}]/gu, '').replace(/\s+/g, ' ').trim()
   return text === '' ? fallback : text
 }
 
@@ -77,6 +78,8 @@ function truncateText(value, maxLen) {
   if (/\S/.test(clean[cut.length] ?? '')) {
     const lastSpace = cut.lastIndexOf(' ')
     if (lastSpace > 0) cut = cut.slice(0, lastSpace)
+    // One word that is cut: an address or a reference goes whole, since a part of its number names another one.
+    else if (/:\/\/|#[0-9]/.test(clean.split(' ')[0])) cut = ''
     else cut = cut.replace(/(?:[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)?#[0-9]*$/, '')
   }
   return `${cut.trimEnd()}…`
@@ -109,10 +112,13 @@ function formatProgressBar(done, total, width = PROGRESS_BAR_WIDTH) {
   return GLYPHS.progress.filled.repeat(filled) + GLYPHS.progress.empty.repeat(width - filled)
 }
 
-function parseRepoFromUrl(url) {
+// The one gate for a printed address: the whole of it is an issue or a pull request, of `repo` where the row names one.
+// What it returns as `url` is printed; anything else is `unknown`.
+function parseRepoFromUrl(url, repo) {
   if (typeof url !== 'string') return null
-  const match = url.match(/^(https?:\/\/[^/]+)\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/(?:issues|pull)\/([1-9][0-9]*)/)
-  return match ? { host: match[1], repo: match[2], number: Number(match[3]) } : null
+  const match = url.match(/^(https?:\/\/[A-Za-z0-9.-]+(?::[0-9]+)?)\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/(issues|pull)\/([1-9][0-9]*)\/?$/)
+  if (!match || (repo && match[2].toLowerCase() !== repo.toLowerCase())) return null
+  return { host: match[1], repo: match[2], number: Number(match[4]), url: `${match[1]}/${match[2]}/${match[3]}/${match[4]}` }
 }
 
 function normalizeTrackStage(stage) {
@@ -127,14 +133,8 @@ function stageGlyph(stage) {
   return GLYPHS.stages[slot] ?? GLYPHS.status.waiting
 }
 
-// Single reliability predicate shared by the lane table and Needs you.
-function isLaneUnreliable(lane, checkpoint) {
-  if (lane.outcome !== null && lane.outcome !== undefined) return false
-  if (!checkpoint) return false
-  const conditions = Array.isArray(checkpoint.conditions) ? checkpoint.conditions : []
-  const conflicts = Array.isArray(checkpoint.conflicts) ? checkpoint.conflicts : []
-  return conditions.length > 0 || conflicts.length > 0 || checkpoint.next?.action === 'verify-live-state'
-}
+// The projection states whether a lane's saved status is reliable; where it does not say so, it is not.
+const isLaneUnreliable = checkpoint => Boolean(checkpoint) && checkpoint.status_reliable !== true
 
 // The projection's cards (harmon-devkit#2526): what each condition is called and how its box looks, then what it states
 // and asks for. The fence's language colours a line by how it begins, cyan also by how it ends; the title says the same in
@@ -238,24 +238,12 @@ function factCells(facts) {
   }
 }
 
-// Invariant: Track always shows the full fixed stage list (cap 0 disables only the review cycle).
+// Track draws the projection's stage list as it is stated: six stages, one character each.
 function buildTrack({ kind, lane, hasBlocker, unreliable }) {
   if (kind === 'blocker' || hasBlocker || unreliable) return 'unknown'
   if (kind === 'undispatched') return GLYPHS.track.pending.repeat(TRACK_ORDER.length)
-  if (isPromoted(lane)) return GLYPHS.track.done.repeat(TRACK_ORDER.length)
-  const currentSlot = normalizeTrackStage(lane.stage)
-  const currentIdx = TRACK_ORDER.indexOf(currentSlot)
-  if (currentIdx === -1) return 'unknown'
-  const visited = new Set()
-  for (const entry of (Array.isArray(lane.stages_visited) ? lane.stages_visited : [])) {
-    const slot = normalizeTrackStage(entry?.stage)
-    if (slot) visited.add(slot)
-  }
-  return TRACK_ORDER.map((stage, idx) => {
-    if (idx === currentIdx) return GLYPHS.track.current
-    if (idx < currentIdx && visited.has(stage)) return GLYPHS.track.done
-    return GLYPHS.track.pending
-  }).join('')
+  const drawn = (Array.isArray(lane.stages?.list) ? lane.stages.list : []).map(entry => GLYPHS.track[entry?.state])
+  return drawn.length === TRACK_ORDER.length && drawn.every(Boolean) ? drawn.join('') : 'unknown'
 }
 
 function formatStageCell({ kind, lane, checkpoint, hasBlocker, unreliable }) {
@@ -314,7 +302,7 @@ function formatNextCell({ kind, lane, checkpoint, hasBlocker, unreliable, cards:
     case 'observe-pr':
       return isPromoted(lane)
         ? "waits for the maintainer's merge (live check)"
-        : `check ended PR (${escapeUntrusted(lane.outcome, 'unknown')})`
+        : `check ended run (${escapeUntrusted(lane.outcome, 'unknown')})`
     case 'none':
       return lane.outcome != null
         ? `check ended run (${escapeUntrusted(lane.outcome, 'unknown')})`
@@ -376,19 +364,19 @@ function collectLinks(projection, rawFragments, seededEntries, multiRepo) {
   const issueByRepoNum = new Map()
   const prByRepoNum = new Map()
 
+  // Repository names differ in case from one text to the next; a reference is looked up without it.
+  const keyOf = (repo, number) => `${repo.toLowerCase()}#${number}`
   const registerIssue = issue => {
-    if (!issue?.number || typeof issue.url !== 'string' || issue.url === '') return
-    const parsed = parseRepoFromUrl(issue.url)
-    const repo = issue.repo ?? parsed?.repo ?? planRepo
-    if (repo) issueByRepoNum.set(`${repo}#${issue.number}`, issue.url)
-    if (positiveInt(issue.pr) !== null && parsed) {
-      prByRepoNum.set(`${parsed.repo}#${issue.pr}`, `${parsed.host}/${parsed.repo}/pull/${issue.pr}`)
+    const parsed = parseRepoFromUrl(issue?.url)
+    if (!issue?.number || !parsed) return
+    issueByRepoNum.set(keyOf(issue.repo ?? parsed.repo, issue.number), parsed.url)
+    if (positiveInt(issue.pr) !== null) {
+      prByRepoNum.set(keyOf(parsed.repo, issue.pr), `${parsed.host}/${parsed.repo}/pull/${issue.pr}`)
     }
   }
   const registerPr = pr => {
-    if (!pr?.number || typeof pr.url !== 'string' || pr.url === '') return
-    const parsed = parseRepoFromUrl(pr.url)
-    if (parsed) prByRepoNum.set(`${parsed.repo}#${pr.number}`, pr.url)
+    const parsed = parseRepoFromUrl(pr?.url)
+    if (pr?.number && parsed) prByRepoNum.set(keyOf(parsed.repo, pr.number), parsed.url)
   }
 
   for (const entry of (Array.isArray(plan.issue_index) ? plan.issue_index : [])) registerIssue(entry)
@@ -411,11 +399,11 @@ function collectLinks(projection, rawFragments, seededEntries, multiRepo) {
   const resolveRef = ({ kindHint, repo, number, context }) => {
     if (repo) {
       if (kindHint === 'pr') {
-        return { kind: 'PR', repo, number, url: prByRepoNum.get(`${repo}#${number}`) ?? `https://github.com/${repo}/pull/${number}` }
+        return { kind: 'PR', repo, number, url: prByRepoNum.get(keyOf(repo, number)) ?? `https://github.com/${repo}/pull/${number}` }
       }
-      const knownIssue = issueByRepoNum.get(`${repo}#${number}`)
+      const knownIssue = issueByRepoNum.get(keyOf(repo, number))
       if (knownIssue) return { kind: 'Issue', repo, number, url: knownIssue }
-      const knownPr = prByRepoNum.get(`${repo}#${number}`)
+      const knownPr = prByRepoNum.get(keyOf(repo, number))
       if (knownPr) return { kind: 'PR', repo, number, url: knownPr }
       return { kind: 'Issue', repo, number, url: `https://github.com/${repo}/issues/${number}` }
     }
@@ -424,11 +412,14 @@ function collectLinks(projection, rawFragments, seededEntries, multiRepo) {
       const prCtx = context?.prUrl ? parseRepoFromUrl(context.prUrl) : null
       const prRepo = prCtx?.repo ?? ctx?.repo ?? null
       const prHost = prCtx?.host ?? ctx?.host ?? 'https://github.com'
-      const url = prRepo ? (prByRepoNum.get(`${prRepo}#${number}`) ?? `${prHost}/${prRepo}/pull/${number}`) : 'unknown'
+      const url = prRepo ? (prByRepoNum.get(keyOf(prRepo, number)) ?? `${prHost}/${prRepo}/pull/${number}`) : 'unknown'
       return { kind: 'PR', repo: prRepo, number, url }
     }
     if (!ctx) return { kind: 'Issue', repo: null, number, url: 'unknown' }
-    const url = issueByRepoNum.get(`${ctx.repo}#${number}`) ?? `${ctx.host}/${ctx.repo}/issues/${number}`
+    // A bare number that is a known pull request of the row's repository links as one.
+    const knownPr = issueByRepoNum.has(keyOf(ctx.repo, number)) ? undefined : prByRepoNum.get(keyOf(ctx.repo, number))
+    if (knownPr) return { kind: 'PR', repo: ctx.repo, number, url: knownPr }
+    const url = issueByRepoNum.get(keyOf(ctx.repo, number)) ?? `${ctx.host}/${ctx.repo}/issues/${number}`
     return { kind: 'Issue', repo: ctx.repo, number, url }
   }
 
@@ -453,7 +444,7 @@ function collectLinks(projection, rawFragments, seededEntries, multiRepo) {
     for (const match of text.matchAll(/https?:\/\/[^\s)>\]"'`,;]+\/(issues|pull)\/([1-9][0-9]*)/g)) {
       occupied.push([match.index, match.index + match[0].length])
       const parsed = parseRepoFromUrl(match[0])
-      addLink({ kind: match[1] === 'pull' ? 'PR' : 'Issue', repo: parsed?.repo ?? null, number: Number(match[2]), url: match[0] })
+      if (parsed) addLink({ kind: match[1] === 'pull' ? 'PR' : 'Issue', repo: parsed.repo, number: parsed.number, url: parsed.url })
     }
     for (const match of text.matchAll(/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#([1-9][0-9]*)/g)) {
       const start = match.index
@@ -472,7 +463,7 @@ function collectLinks(projection, rawFragments, seededEntries, multiRepo) {
     }
   }
 
-  const allRepos = new Set(links.map(entry => entry.repo).filter(Boolean))
+  const allRepos = new Set(links.map(entry => entry.repo?.toLowerCase()).filter(Boolean))
   const qualifyLinks = multiRepo || allRepos.size > 1
   links.sort((a, b) => (a.kind !== b.kind ? (a.kind === 'Issue' ? -1 : 1)
     : (a.repo ?? '').localeCompare(b.repo ?? '') || (a.number - b.number) || a.url.localeCompare(b.url)))
@@ -494,8 +485,6 @@ function detectMultiRepo(projection, lanes, blockerOnly, undispatched) {
   }
   for (const lane of lanes) {
     add(lane.issue?.repo ?? parseRepoFromUrl(lane.issue?.url)?.repo)
-    add(parseRepoFromUrl(lane.pr?.url)?.repo)
-    add(parseRepoFromUrl(lane.plan_pr?.url)?.repo)
   }
   for (const entry of [...blockerOnly, ...undispatched, ...(projection.deliveries_without_lane ?? [])]) {
     add(entry.issue?.repo ?? parseRepoFromUrl(entry.issue?.url)?.repo)
@@ -580,14 +569,13 @@ export function renderBoardFromProjection(projection) {
 
   const seedIssueLink = issue => {
     if (!issue?.number) return
-    const url = typeof issue.url === 'string' && issue.url !== '' ? issue.url : 'unknown'
-    seededLinks.push({ kind: 'Issue', repo: issue.repo ?? parseRepoFromUrl(url)?.repo ?? planRepo, number: issue.number, url })
+    const repo = issue.repo ?? parseRepoFromUrl(issue.url)?.repo ?? planRepo
+    seededLinks.push({ kind: 'Issue', repo, number: issue.number, url: parseRepoFromUrl(issue.url, repo)?.url ?? 'unknown' })
   }
 
-  const seedPrLink = pr => {
+  const seedPrLink = (pr, repo) => {
     if (!pr?.number) return
-    const url = typeof pr.url === 'string' && pr.url !== '' ? pr.url : 'unknown'
-    seededLinks.push({ kind: 'PR', repo: parseRepoFromUrl(url)?.repo ?? planRepo, number: pr.number, url })
+    seededLinks.push({ kind: 'PR', repo: repo ?? planRepo, number: pr.number, url: parseRepoFromUrl(pr.url, repo)?.url ?? 'unknown' })
   }
 
   for (const lane of lanes) {
@@ -596,13 +584,15 @@ export function renderBoardFromProjection(projection) {
     const conditions = Array.isArray(checkpoint?.conditions) ? checkpoint.conditions : []
     const conflicts = Array.isArray(checkpoint?.conflicts) ? checkpoint.conflicts : []
     const hasBlocker = checkpoint === null || laneBlockers.length > 0 || conditions.some(entry => entry.kind === 'resume-blocked')
-    const unreliable = !hasBlocker && isLaneUnreliable(lane, checkpoint)
+    const unreliable = !hasBlocker && isLaneUnreliable(checkpoint)
     const issueDisputed = unreliable && conflicts.some(entry => entry?.field === 'issue')
 
     const issue = lane.issue ?? null
     const issueRepo = issue?.repo ?? parseRepoFromUrl(issue?.url)?.repo ?? planRepo
     const effectivePr = lane.pr ?? lane.plan_pr ?? null
     const prRepo = parseRepoFromUrl(effectivePr?.url)?.repo ?? issueRepo
+    // The plan and the run each bind a pull request and the projection says that they differ: both are shown.
+    const otherPr = conflicts.some(entry => entry?.field === 'pr') ? lane.plan_pr : null
     const laneNameEsc = escapeUntrusted(stripEmoji(lane.lane), 'unknown')
     const laneRef = !issueDisputed && issue?.number ? formatRef(issueRepo, issue.number) : laneNameEsc
     const laneLabel = issueDisputed
@@ -614,14 +604,16 @@ export function renderBoardFromProjection(projection) {
     const step = { kind: 'lane', lane, checkpoint, hasBlocker, unreliable, cards: laneCards }
     const nextCell = formatNextCell(step)
     addRow({ label: laneLabel, facts: factCells(lane.facts), stage: stageCell, track: trackCell,
-      pr: prCellOf(effectivePr, issueRepo, lane.facts?.pr_state), next: nextCell })
+      pr: `${prCellOf(effectivePr, issueRepo, lane.facts?.pr_state)}${otherPr ? ` (run) · ${prCellOf(otherPr, issueRepo)} (plan)` : ''}`, next: nextCell })
 
     const ctx = { repo: issueRepo, url: issue?.url ?? null, prUrl: effectivePr?.url ?? null }
     seedIssueLink(issue)
-    seedPrLink(effectivePr)
+    seedPrLink(effectivePr, issueRepo)
+    seedPrLink(otherPr, issueRepo)
     if (typeof issue?.title === 'string' && issue.title !== '') rawFragments.push({ text: issue.title, ...ctx })
 
-    const targetUrl = sanitizeInline(effectivePr?.url ?? issue?.url, 'unknown')
+    // A disputed issue number never supplies the target of a line.
+    const targetUrl = parseRepoFromUrl(effectivePr?.url ?? (issueDisputed ? null : issue?.url), issueRepo)?.url ?? 'unknown'
     const carded = new Set(laneCards.map(card => card.kind))
     if (laneCards.length > 0) {
       const named = !issueDisputed && issue?.number
@@ -653,8 +645,13 @@ export function renderBoardFromProjection(projection) {
         const unwatched = (projection.unwatched ?? []).some(entry => entry.lane === lane.lane)
         addNeedsYou(`${prTag}: live check required${unwatched ? ', in no watcher command' : ''} — ${targetUrl}`, '', ctx)
       } else if (lane.outcome !== null && lane.outcome !== undefined && lane.facts?.slot?.state !== 'pending-fix') {
-        addNeedsYou(`ended (${escapeUntrusted(lane.outcome)}) (${laneRef}): check outcome — ${targetUrl}`, '', ctx)
+        const unwatched = effectivePr && (projection.unwatched ?? []).some(entry => entry.lane === lane.lane)
+        addNeedsYou(`ended (${escapeUntrusted(lane.outcome)}) (${laneRef}): check outcome${unwatched ? ', its pull request is in no watcher command' : ''} — ${targetUrl}`, '', ctx)
       }
+      if (otherPr) addNeedsYou(`pull request bindings differ (${laneRef}): live check required — ${targetUrl}`, '', ctx)
+      // A spent budget that no card names is stated; it is no reason to doubt the lane's status.
+      const spent = conditions.filter(entry => lane.outcome == null && entry.kind === 'budget-exhausted' && !laneCards.some(card => card.stages?.some(item => item.stage === entry.stage))).map(entry => escapeUntrusted(entry.stage, 'unknown'))
+      if (spent.length > 0) addNeedsYou(`budget spent (${laneRef}): ${spent.join(', ')} — ${targetUrl}`, '', ctx)
       for (const pending of (Array.isArray(checkpoint?.pending_decisions) ? checkpoint.pending_decisions : [])) {
         if (carded.has({ 'decision-request': 'question', 'lane-blocked': 'blocked' }[pending.kind])) continue
         if (pending.kind === 'decision-request') {
@@ -685,7 +682,7 @@ export function renderBoardFromProjection(projection) {
     const ctx = { repo: issueRepo, url: issue?.url ?? null }
     seedIssueLink(issue)
     if (typeof issue?.title === 'string' && issue.title !== '') rawFragments.push({ text: issue.title, ...ctx })
-    addNeedsYou(`blocked (${laneRef}): ${escapeUntrusted(blocker.reason, 'resume blocked')} — ${sanitizeInline(issue?.url, 'unknown')}`, blocker.reason, ctx)
+    addNeedsYou(`blocked (${laneRef}): ${escapeUntrusted(blocker.reason, 'resume blocked')} — ${parseRepoFromUrl(issue?.url, issueRepo)?.url ?? 'unknown'}`, blocker.reason, ctx)
   }
 
   for (const entry of undispatched) {
@@ -694,7 +691,8 @@ export function renderBoardFromProjection(projection) {
     const laneRef = issue?.number ? formatRef(issueRepo, issue.number) : escapeUntrusted(stripEmoji(entry.lane), 'unknown')
     const laneLabel = issue?.number ? `${laneRef} ${formatTitle(issue.title, entry.lane)}` : escapeUntrusted(stripEmoji(entry.lane), 'unknown')
     addRow({ label: laneLabel, facts: noFacts, stage: formatStageCell({ kind: 'undispatched' }), track: buildTrack({ kind: 'undispatched' }),
-      pr: 'none', next: formatNextCell({ kind: 'undispatched', lane: entry }) })
+      pr: prCellOf(entry.plan_pr, issueRepo), next: formatNextCell({ kind: 'undispatched', lane: entry }) })
+    seedPrLink(entry.plan_pr, issueRepo)
 
     const ctx = { repo: issueRepo, url: issue?.url ?? null }
     seedIssueLink(issue)
@@ -708,9 +706,9 @@ export function renderBoardFromProjection(projection) {
     const laneRef = formatRef(issueRepo, issue.number)
     addRow({ label: `${laneRef} ${formatTitle(issue.title, laneRef)}`, facts: factCells(null), stage: 'no lane entry', track: 'unknown',
       pr: prCellOf(pr, issueRepo, entry.pr_state), next: DECIDED_NEXT[entry.next?.action] ?? 'check the delivery (live check)' })
-    addClosed(entry.pr_state, prCellOf(pr, issueRepo), laneRef, pr?.url, { repo: issueRepo, url: issue.url ?? null })
+    addClosed(entry.pr_state, prCellOf(pr, issueRepo), laneRef, parseRepoFromUrl(pr?.url, issueRepo)?.url ?? 'unknown', { repo: issueRepo, url: issue.url ?? null })
     seedIssueLink(issue)
-    seedPrLink(pr)
+    seedPrLink(pr, issueRepo)
     if (typeof issue.title === 'string' && issue.title !== '') rawFragments.push({ text: issue.title, repo: issueRepo, url: issue.url ?? null })
   }
 
