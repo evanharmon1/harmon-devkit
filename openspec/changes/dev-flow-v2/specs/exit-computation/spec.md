@@ -209,9 +209,9 @@ disappearing from total counts.
 
 #### Scenario: A finding claims to repeat a finding of the other stage
 
-- **WHEN** a finding claims `repeat-of` or `supersedes` a finding that an accepted earlier pass of the run's other confidence stage holds
+- **WHEN** a finding claims `repeat-of` or `supersedes` a finding that an accepted pass of the run's other confidence stage holds, receipted before the claim's own pass
 - **THEN** the claim is corrected to `new`, never counts as a repeat after a fix, and the recorded reason holds the claim and that finding's stage and round
-- **AND** a claim on an id that no accepted earlier pass of the two stages holds is marked unverified
+- **AND** a claim on an id that neither an earlier round of its own stage nor such a pass of the other one holds is marked unverified
 
 #### Scenario: Unreadable or incomplete history prevents mechanical attribution
 
