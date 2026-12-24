@@ -4652,7 +4652,7 @@ export function resolveFinderModels(resolved, registryDoc) {
           modelSource = model === null ? "unresolved" : typeof finder.tier === "string" ? "registry-tier" : "role-tier";
           if (model === null) {
             warnings.push({ code: "finder-model-unresolved", stage, finder: slug,
-              message: `finder "${slug}" (${stage}): family "${familySlug}" has no single model at tier ${tier}; its runner keeps its default model` });
+              message: `finder "${slug}" (${stage}): family "${familySlug}" has no single model at tier ${tier}; ${finder.kind === "agent" ? agentWithoutModel(modelSource) : "its runner keeps its default model"}` });
           }
         } else {
           modelSource = "harness-default";
@@ -4671,7 +4671,7 @@ export function resolveFinderModels(resolved, registryDoc) {
           // A derived model the runner cannot select is not what runs: the
           // projection says what actually does (the runner's default), and
           // names the model it could not select, so no claim outruns the run.
-          warnings.push({ code: "finder-model-no-cli-id", stage, finder: slug, message: `${message}; it keeps its default model` });
+          warnings.push({ code: "finder-model-no-cli-id", stage, finder: slug, message: `${message}; ${finder.kind === "agent" ? agentWithoutModel("no-cli-id") : "it keeps its default model"}` });
           unselectableModel = model.slug;
           model = null;
           modelSource = "no-cli-id";
@@ -4693,7 +4693,7 @@ export function resolveFinderModels(resolved, registryDoc) {
           reason: harness === null ? "the finder names no harness with an effort axis" : `harness ${harnessSlug} has no ${effort} effort level` });
       }
       finderModels[stage].push({
-        finder: slug, slot, family: familySlug, harness: harnessSlug,
+        finder: slug, kind: finder.kind ?? null, slot, family: familySlug, harness: harnessSlug,
         model: model?.slug ?? null, cli_model: cliModel, tier: model?.tier ?? null, role_tier: roleTier,
         model_source: modelSource,
         effort: effortIgnored ? null : effort, requested_effort: effort, effort_source: effortSource,
@@ -4710,11 +4710,14 @@ export function resolveFinderModels(resolved, registryDoc) {
   return { finder_models: finderModels, errors, warnings, disclosures };
 }
 
+// An agent finder has no default model to keep (harmon-devkit#2298).
+const agentWithoutModel = (source) => `the finder is unavailable until the registry ${source === "unresolved" ? "has one default model at its tier, or a `model` on the finder" : "names a model id for its harness"}`;
+
 // One finder_models entry as the (finder → model, effort, source) line the
 // text report prints; render-dev-flow.mjs renders the same fields for the PR.
 function formatFinderModel(entry) {
   const model = entry.model === null
-    ? `harness default (${entry.model_source}${entry.unselectable_model ? `: ${entry.unselectable_model} not selectable` : ""})`
+    ? `${entry.kind === "agent" ? `none, ${agentWithoutModel(entry.model_source)}` : "harness default"} (${entry.model_source}${entry.unselectable_model ? `: ${entry.unselectable_model} not selectable` : ""})`
     : `${entry.cli_model ?? entry.model} (${entry.model}, ${entry.tier}; ${entry.model_source})`;
   const effort = entry.requested_effort === null ? `default (${entry.effort_source})`
     : entry.effort === null ? `${entry.requested_effort} ignored (${entry.effort_source})`

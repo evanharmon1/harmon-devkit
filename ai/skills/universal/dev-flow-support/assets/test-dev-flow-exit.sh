@@ -519,6 +519,120 @@ try {
 }
 NODE
 
+echo "== a claim that names a finding of another stage (#2579) =="
+CROSS_TMP="${scratch}" node --input-type=module <<'NODE'
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { applyVerification } from "./ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs";
+
+const engine = "ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs";
+const fixture = "ai/schemas/fixtures/exit/cross-stage-authorized-challenge-round-review-computes";
+const envelope = JSON.parse(readFileSync(path.join(fixture, "run/passes/review-r1-codex-cli.json"), "utf8"));
+const H = ["01", "02", "03", "04"].map((byte) => byte.repeat(20));
+const chain = Object.fromEntries(H.map((sha, i) => [sha, { parent: H[i - 1] ?? null }]));
+const pass = (stage, round, head, fingerprint = "new", more = {}) => ({ stage, round, head, fingerprint, id: `${stage}-r${round}-codex-cli-1`, disposition: "fix", ...more });
+
+// A whole run on disk, judged by the engine's own command line. `passes` are in
+// receipt order; the last one of `stage` holds the claim under test.
+function judge(stage, passes, { heads = chain, history = [] } = {}) {
+  const dir = mkdtempSync(path.join(process.env.CROSS_TMP, "cross-stage-"));
+  for (const sub of ["passes", "adjudications"]) mkdirSync(path.join(dir, sub));
+  const put = (name, value) => writeFileSync(path.join(dir, name), JSON.stringify(value));
+  const run = { run_id: envelope.run.run_id, initiated_by: "human", receipts: [] };
+  let active = null;
+  for (const p of passes) {
+    if (p.stage !== active) {
+      const back = active === "review" ? ["implement", "verify"] : [];
+      run.receipts.push(...[...back, p.stage].map((name) => ({ kind: "transition", stage: name })));
+      active = p.stage;
+    }
+    const file = `${p.stage}-r${p.round}-codex-cli`;
+    if (!p.unreceipted) run.receipts.push({ kind: "pass", file });
+    const doc = structuredClone(envelope);
+    doc.head = p.head;
+    doc.status = p.status ?? "completed";
+    doc.run.run_id = p.runId ?? run.run_id;
+    Object.assign(doc.payload, { stage: p.stage, round: p.round, reviewed_head: p.head, counts: { P0: 0, P1: 1, P2: 0, P3: 0 } });
+    // Class "design" keeps provenance_share out of every verdict below.
+    doc.payload.findings = [{ id: p.id, path: "scripts/a.mjs", line: 5, class: "design", provenance: "original", fingerprint: p.fingerprint, priority: "P1", recommended_disposition: "fix", evidence: "evidence text" }];
+    put(`passes/${file}.json`, doc);
+    put(`adjudications/${p.stage}-r${p.round}.json`, { schema: 2, run_id: run.run_id, stage: p.stage, round: p.round, reviewed_head: p.head,
+      adjudications: [{ finding_id: p.id, reviewer_priority: "P1", adjudicated_priority: "P1", disposition: p.disposition, reason: "confirmed", evidence: "confirmed", override: null }] });
+  }
+  put("run.json", run);
+  put("heads.json", heads);
+  put("history.json", history);
+  const last = passes.filter((p) => p.stage === stage).at(-1);
+  const r = spawnSync(process.execPath, [engine, "--run", dir, "--stage", stage, "--policy", path.join(fixture, "policy.toml"), "--current-head", last.head,
+    ...(history === null ? [] : ["--history", path.join(dir, "history.json")]), "--json"], { encoding: "utf8" });
+  const verdict = JSON.parse(r.stdout);
+  assert.notEqual(verdict.outcome, "indeterminate", verdict.reason);
+  const { verified_findings, corrections, ...exit } = verdict;
+  const judged = (id) => {
+    const f = verified_findings.find((v) => v.id === id);
+    return [f.fingerprint_status, f.verified_fingerprint, corrections.find((c) => c.finding_id === id && c.field === "fingerprint")?.evidence ?? null];
+  };
+  return { ...Object.fromEntries(["status", "value", "why"].map((key, i) => [key, judged(last.id)[i]])), judged, exit };
+}
+const settled = (name, got, claim, stage, other) => assert.deepEqual([got.status, got.value, got.why],
+  ["corrected", "new", `cannot prove "${claim}": it names a finding of ${other}, and a claim is judged only against the ${stage} stage's own rounds; corrected to "new"`], name);
+const open = (name, got, claim) => assert.deepEqual([got.status, got.value, got.why], ["unverified", claim, null], name);
+
+for (const kind of ["repeat-of", "supersedes"]) {
+  const claim = `${kind}:challenge-r2-codex-cli-1`;
+  for (const [disposition, history] of [["fix", []], ["defer", []], ["decline", null]]) {
+    const before = [pass("challenge", 1, H[0]), pass("challenge", 2, H[1], "new", { disposition })];
+    const got = judge("review", [...before, pass("review", 1, H[2], claim)], { history });
+    settled(`${claim} (${disposition})`, got, claim, "review", "challenge round 2");
+    // Apart from the claim itself, the stage ends exactly as for a new finding.
+    assert.deepEqual(got.exit, judge("review", [...before, pass("review", 1, H[2])], { history }).exit, `${claim} (${disposition}): the exit`);
+  }
+
+  // An id that no pass of the run holds, however much it looks like one that could.
+  const first = pass("challenge", 1, H[0]);
+  for (const id of ["challenge-r9-codex-cli-1", "challenge-r1-codex-cli-2", "integration-r1-human-1", "review-r9-codex-cli-1"]) {
+    open(id, judge("review", [first, pass("review", 1, H[1], `${kind}:${id}`)]), `${kind}:${id}`);
+  }
+  // A pass that the engine does not accept: without a receipt, blocked, of another run.
+  for (const rejected of [{ unreceipted: true }, { status: "blocked" }, { runId: "run-another-one" }]) {
+    const passes = [{ ...pass("challenge", 1, H[0]), ...rejected }, pass("review", 1, H[1], `${kind}:challenge-r1-codex-cli-1`)];
+    open(JSON.stringify(rejected), judge("review", passes), `${kind}:challenge-r1-codex-cli-1`);
+  }
+  // A dropped round of the claim's own stage: review round 1 is off the branch.
+  const dropped = [first, pass("review", 1, H[1]), pass("review", 2, H[2], `${kind}:review-r1-codex-cli-1`)];
+  open("a dropped round", judge("review", dropped, { heads: { [H[2]]: { parent: null } } }), `${kind}:review-r1-codex-cli-1`);
+  // The other stage's round may be off the branch: its pass was accepted, and nothing is traced.
+  settled("a dropped round of the other stage", judge("review", [first, pass("review", 1, H[1], `${kind}:${first.id}`)], { heads: { [H[1]]: { parent: null } } }), `${kind}:${first.id}`, "review", "challenge round 1");
+
+  // Back to challenge after review. Challenge round 2 may name the review finding.
+  // Round 1 came before that finding, so its claim is false and stays open, as it
+  // was when round 1 was judged.
+  const later = `${kind}:review-r1-codex-cli-1`;
+  const back = judge("challenge", [pass("challenge", 1, H[0], later), pass("review", 1, H[1]), pass("challenge", 2, H[2], later)]);
+  settled("back to challenge", back, later, "challenge", "review round 1");
+  assert.deepEqual(back.judged("challenge-r1-codex-cli-1"), ["unverified", later, null], "a finding that did not exist yet");
+}
+
+// A repeat within the stage still ends it; the same finding naming the challenge one does not.
+const wrote = { history: [{ round: 1, path: "scripts/a.mjs", added_lines: [5], deleted_lines: [] }] };
+const naming = (id) => judge("review", [pass("challenge", 1, H[0]), pass("review", 1, H[1]), pass("review", 2, H[2], `repeat-of:${id}`)], wrote);
+const own = naming("review-r1-codex-cli-1");
+assert.deepEqual([own.status, own.value, own.exit.outcome, own.exit.reason], ["verified", "repeat-of:review-r1-codex-cli-1", "diverging", "repeat_after_fix"]);
+const cross = naming("challenge-r1-codex-cli-1");
+settled("on a line the stage's own fix wrote", cross, "repeat-of:challenge-r1-codex-cli-1", "review", "challenge round 1");
+assert.equal(cross.exit.outcome, "continue");
+
+// The finding's own stage is asked first. No accepted run holds one id twice, so
+// only a direct call can show the order.
+const mine = { id: "review-r1-codex-cli-1", round: 1, path: "scripts/a.mjs", line: 5, provenance: "original", fingerprint: "new", disposition: "defer", receiptSeq: 3 };
+const again = { ...mine, id: "review-r2-codex-cli-1", round: 2, fingerprint: `repeat-of:${mine.id}`, receiptSeq: 4 };
+applyVerification([{ round: 1, findings: [mine] }, { round: 2, findings: [again] }], [], { otherStages: new Map([[mine.id, { stage: "challenge", round: 1, receiptSeq: 1 }]]) });
+assert.deepEqual([again.fingerprintStatus, again.verifiedFingerprint], ["verified", again.fingerprint], "the own stage comes first");
+console.log("claims across stages OK");
+NODE
+
 echo "== ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs: an unavailable ledger fails safe, distinct from a real-but-empty one =="
 node --input-type=module -e '
 import { loadLedger, verifyProvenance } from "./ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs";

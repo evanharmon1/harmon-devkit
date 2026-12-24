@@ -1371,7 +1371,9 @@ for (const checkpoint of [a, b]) {
     assert.equal(checkpoint[field].status, 'missing', field)
     assert.match(checkpoint[field].reason, /#18(90|91|92)/)
   }
-  assert.equal(checkpoint.budgets.integration.status, 'missing')
+  // No pull request is bound and integration was never entered: zero is what the record states, not a default.
+  assert.equal(checkpoint.budgets.integration.charged, 0)
+  assert.match(checkpoint.budgets.integration.source, /no cycle was reserved/)
   assert.equal(checkpoint.next.authority, 'none')
   assert.equal(checkpoint.next.requires_live_check, true)
 }
@@ -1616,6 +1618,679 @@ const undispatched = invoke()
 assert.equal(undispatched.status, 0, undispatched.stderr)
 assert.deepEqual(JSON.parse(undispatched.stdout).checkpoint.undispatched, ['fences'])
 console.log('  PASS: resume checkpoint projects scope, budgets, pending decisions and next action with provenance, compactly and read-only')
+NODE
+
+# Slate facts (#2525): each fact with one source, bound to the head it saw, or missing.
+node --input-type=module - "$tool_root" "$tmp" <<'NODE'
+import assert from 'node:assert/strict'
+import { execFile, execFileSync, spawnSync } from 'node:child_process'
+import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { createHash } from 'node:crypto'
+const [tools, temporary] = process.argv.slice(2)
+process.argv[1] = tools
+const assets = join(tools, 'ai/skills/universal/orchestrate/assets')
+const support = join(tools, 'ai/skills/universal/dev-flow-support/assets')
+const { chainDigest } = await import(join(support, 'run-record.mjs'))
+const { openFindings } = await import(join(support, 'lib/open-findings.mjs'))
+const { buildBriefValues } = await import(join(assets, 'lane-brief-values.mjs'))
+const fixture = join(tools, 'ai/schemas/fixtures')
+const json = file => JSON.parse(readFileSync(file, 'utf8'))
+const save = (file, data) => { mkdirSync(join(file, '..'), { recursive: true }); writeFileSync(file, typeof data === 'string' ? data : JSON.stringify(data)) }
+
+// ---- The two rules of open-findings.mjs, on the shapes the stored runs hold ----
+const entry = (id, priority, disposition) => ({ finding_id: id, adjudicated_priority: priority, disposition })
+const round = (stage, number, ...adjudications) => ({ stage, round: number, reviewed_head: `head-${number}`, adjudications })
+const at = { t: (stage) => ({ kind: 'transition', stage }), p: file => ({ kind: 'pass', file }) }
+const stagePolicy = { stages: { challenge: { finders: ['one', 'two'] }, review: { finders: ['one'] } } }
+const open = ({ receipts, adjudications, passes = {}, ...run }) => openFindings({ policy: stagePolicy, adjudications,
+  run: { outcome: null, promotion: null, settlements: [], receipts, stage_transitions: receipts.filter(item => item.kind === 'transition'), ...run },
+  passOf: file => {
+    const { head = `head-${/-r(\d+)-/.exec(file)[1]}`, ...payload } = passes[file] ?? {}
+    return { head, payload: { findings: [], verdict: 'clean', ...payload } }
+  } }).map(item => `${item.finding_id} ${item.priority} ${item.part}`)
+const first = round('challenge', 1, entry('challenge-r1-one-1', 'P1', 'fix'), entry('challenge-r1-one-2', 'P2', 'restructure'), entry('challenge-r1-one-3', 'P2', 'delete'),
+  entry('challenge-r1-one-4', 'P1', 'split'), entry('challenge-r1-one-5', 'P2', 'file'), entry('challenge-r1-one-6', 'P2', 'decline'), entry('challenge-r1-one-7', 'P2', 'defer'))
+const challenged = [at.t('challenge'), at.p('challenge-r1-one'), at.p('challenge-r1-two')]
+const awaiting = ['challenge-r1-one-1 P1 awaiting_review', 'challenge-r1-one-2 P2 awaiting_review', 'challenge-r1-one-3 P2 awaiting_review', 'challenge-r1-one-7 P2 unsettled']
+const deferredOnly = ['challenge-r1-one-7 P2 unsettled']
+// A fix under way is open (run-2298), and stays open when the run is abandoned there (run-872).
+assert.deepEqual(open({ receipts: [...challenged, at.t('implement')], adjudications: [first] }), awaiting)
+assert.deepEqual(open({ receipts: [...challenged, at.t('implement')], adjudications: [first], outcome: 'abandoned' }), awaiting)
+// A later adjudicated round or a later stage has passed it; the deferred one still owes its settlement.
+assert.deepEqual(open({ receipts: challenged, adjudications: [first, round('challenge', 2)] }), deferredOnly)
+assert.deepEqual(open({ receipts: [...challenged, at.t('review')], adjudications: [first] }), deferredOnly)
+assert.deepEqual(open({ receipts: [...challenged, at.t('review')], adjudications: [first], settlements: [{ finding_id: 'challenge-r1-one-7' }] }), [])
+// A complete later round without a finding passes it; half a round, or a round that found something, does not.
+assert.deepEqual(open({ receipts: [...challenged, at.p('challenge-r2-one'), at.p('challenge-r2-two')], adjudications: [first] }), deferredOnly)
+assert.deepEqual(open({ receipts: [...challenged, at.p('challenge-r2-one')], adjudications: [first] }), awaiting)
+assert.deepEqual(open({ receipts: [...challenged, at.p('challenge-r2-one'), at.p('challenge-r2-two')], adjudications: [first], passes: { 'challenge-r2-two': { findings: [{ id: 'x' }] } } }), awaiting)
+// A reopened stage: the earlier exit passes round 1 only, never the round after it.
+const reopened = round('challenge', 2, entry('challenge-r2-one-1', 'P1', 'fix'))
+const again = [...challenged, at.t('review'), at.t('challenge'), at.p('challenge-r2-one'), at.p('challenge-r2-two'), at.t('implement')]
+assert.deepEqual(open({ receipts: again, adjudications: [first, reopened] }), ['challenge-r1-one-7 P2 unsettled', 'challenge-r2-one-1 P1 awaiting_review'])
+assert.deepEqual(open({ receipts: again.slice(0, 5), adjudications: [first] }), deferredOnly)
+assert.deepEqual(open({ receipts: [...again, at.t('review')], adjudications: [first, reopened] }), deferredOnly)
+// Integration ends with the promotion, its own or a takeover's (run-1667, run-1861 and run-2001 ended or stand without one).
+const integrated = round('integration', 1, entry('integration-r1-human-1', 'P1', 'restructure'))
+const integrating = [at.t('integration'), at.p('integration-r1-integrator')]
+const integrationOpen = ['integration-r1-human-1 P1 awaiting_review']
+assert.deepEqual(open({ receipts: integrating, adjudications: [integrated] }), integrationOpen)
+assert.deepEqual(open({ receipts: integrating, adjudications: [integrated], outcome: 'escalated' }), integrationOpen)
+assert.deepEqual(open({ receipts: integrating, adjudications: [integrated], outcome: 'ready-for-review', promotion: { head: 'x' } }), [])
+assert.deepEqual(open({ receipts: integrating, adjudications: [integrated], outcome: 'escalated', takeover_history: [{ kind: 'takeover' }, { kind: 'promotion' }] }), [])
+const secondLook = [...integrating, at.p('integration-r2-integrator')]
+assert.deepEqual(open({ receipts: secondLook, adjudications: [integrated] }), [])
+assert.deepEqual(open({ receipts: secondLook, adjudications: [integrated], passes: { 'integration-r2-integrator': { verdict: 'pending' } } }), integrationOpen)
+// A later round passes a fix only when somebody looked: an adjudicated round after `escalate` or `pending` reviewed nothing.
+for (const [verdict, expected] of [['escalate', integrationOpen], ['pending', integrationOpen], ['findings', []], ['clean', []]]) {
+  assert.deepEqual(open({ receipts: secondLook, adjudications: [integrated, round('integration', 2)], passes: { 'integration-r2-integrator': { verdict } } }), expected, verdict)
+}
+// Nor when it looked at the same head again: nobody has seen the fix yet. The promotion closes even that; run-1734
+// has this shape and no recorded end, so its two repeated findings stay open.
+const sameHead = (stage, number, head) => ({ ...round(stage, number), reviewed_head: head })
+assert.deepEqual(open({ receipts: challenged, adjudications: [first, sameHead('challenge', 2, 'head-1')] }), awaiting)
+assert.deepEqual(open({ receipts: challenged, adjudications: [first, sameHead('challenge', 2, 'head-1'), sameHead('challenge', 3, 'head-2')] }), deferredOnly)
+assert.deepEqual(open({ receipts: secondLook, adjudications: [integrated, sameHead('integration', 2, 'head-1')], passes: { 'integration-r2-integrator': { verdict: 'findings' } } }), integrationOpen)
+assert.deepEqual(open({ receipts: secondLook, adjudications: [integrated, sameHead('integration', 2, 'head-1')], promotion: { head: 'x' } }), [])
+assert.deepEqual(open({ receipts: secondLook, adjudications: [integrated], passes: { 'integration-r2-integrator': { head: 'head-1' } } }), integrationOpen)
+// Carried by an override: open until settled, whatever its round chose; a never-adjudicated one keeps its finder's priority.
+const carry = (...carried_findings) => [{ carried_findings }]
+assert.deepEqual(open({ receipts: [...challenged, at.t('review')], adjudications: [round('challenge', 1, entry('challenge-r1-one-1', 'P1', 'fix'))],
+  directives: carry({ finding_id: 'challenge-r1-one-1', adjudicated_priority: 'P1' }, { finding_id: 'challenge-r2-two-1', reported_priority: 'P0' }) }),
+['challenge-r1-one-1 P1 unsettled', 'challenge-r2-two-1 P0 unsettled'])
+// With its adjudication gone it is not counted as nothing: the renderer refuses such a record as well.
+assert.throws(() => open({ receipts: challenged, adjudications: [], directives: carry({ finding_id: 'challenge-r1-one-1', adjudicated_priority: 'P1' }) }), /no adjudication holds it/)
+
+// ---- The projection, over records shaped by the schemas and, where one can run here, by the real writer ----
+const repo = join(temporary, 'facts')
+const other = join(temporary, 'facts-other')
+const gitIn = dir => (...args) => execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+const heads = {}
+for (const dir of [repo, other]) {
+  mkdirSync(dir)
+  const git = gitIn(dir)
+  const commit = message => { git('-c', 'user.name=test', '-c', 'user.email=test@example.test', 'commit', '--allow-empty', '-qm', message); return git('rev-parse', 'HEAD') }
+  git('init', '-q', '-b', 'main')
+  save(join(dir, 'agent-registry.json'), { finders: [{ trusted_actor_id: '424242' }] })
+  git('add', 'agent-registry.json')
+  const base = commit('base')
+  git('update-ref', 'refs/remotes/origin/main', base)
+  git('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main')
+  const older = commit('reviewed')
+  const newer = commit('caught up')
+  git('checkout', '-q', '-b', 'side', older)
+  heads[dir] = { base, older, newer, side: commit('unrelated push') }
+}
+gitIn(other)('remote', 'add', 'origin', 'https://github.com/acme/other.git')
+const { base, older, newer, side } = heads[repo]
+const root = join(repo, '.git/dev-flow-v2')
+const slate = 'facts'
+const interactive = json(join(fixture, 'plan/valid/interactive.json')).revisions[0].plan
+const policy = { ...interactive.policy, caps: { ...interactive.policy.caps, integration: 2 } }
+const lane = (name, number, extra = {}) => ({ lane: name, issue: number, branch: `b-${name}`, run_id: `run-${number}-${name}`, fence: [`${name}.js`], expansions: [], ...extra })
+const issue = (number, name, verdict, extra = {}) => ({ number, title: `Fixture ${name}`, url: `https://github.com/acme/${extra.repo ? 'other' : 'facts'}/issues/${number}`, verdict, candidate_files: [`${name}.js`], blocked_by: [], ...extra })
+const lanes = { done: lane('done', 900), moved: lane('moved', 901), override: lane('override', 902), unread: lane('unread', 903), forked: lane('forked', 904),
+  parked: lane('parked', 905), foreign: lane('foreign', 906, { repo: 'acme/other', base_sha: heads[other].base }), waiting: lane('waiting', 907) }
+const common = { repo: 'acme/facts', base_sha: base, repository_bases: [{ repo: 'acme/other', base_sha: heads[other].base }], policy,
+  dispatcher: { kind: 'interactive', parallel_cap: 4, foreman_max_parallel: null }, overlaps: [] }
+const plan = { ...common,
+  issues: [issue(900, 'done', 'done', { pr: 1900 }), issue(901, 'moved', 'valid'), issue(902, 'override', 'valid'), issue(903, 'unread', 'valid'), issue(904, 'forked', 'valid'),
+    issue(905, 'parked', 'handed-off', { pr: 1905 }), issue(906, 'foreign', 'handed-off', { pr: 1906, repo: 'acme/other' }), issue(907, 'waiting', 'valid'),
+    issue(908, 'adrift', 'valid', { pr: 1908 })],
+  lanes: [lanes.moved, lanes.override, lanes.unread, lanes.forked, lanes.waiting],
+  retained_lanes: [lanes.parked, lanes.foreign].map(item => ({ lane: item, policy, state: 'idle' })),
+  merge_queue: [{ issue: 905, pr: 1905 }, { repo: 'acme/other', issue: 906, pr: 1906 }] }
+const publish = () => {
+  const revisions = []
+  const earlier = { ...plan, issues: plan.issues.map(item => item.number === 900 ? { ...item, verdict: 'valid' } : item), lanes: [lanes.done, ...plan.lanes] }
+  for (const [seq, wire] of [earlier, plan].entries()) {
+    const content = { seq, at: `2026-08-29T08:0${seq}:00Z`, reason: 'fixture', plan: wire }
+    const prev = revisions.at(-1)?.digest ?? 'genesis'
+    revisions.push({ ...content, prev_digest: prev, digest: chainDigest(content, prev) })
+  }
+  save(join(root, 'slates', slate, 'plan.json'), { schema: 1, slate_id: slate, revisions })
+}
+publish()
+const dir = item => join(root, 'runs', item.run_id)
+const pointerFor = item => join(root, 'active', createHash('sha256').update(item.branch).digest('hex') + '.json')
+const template = readFileSync(join(fixture, 'brief.envelope/valid/minimal.md'), 'utf8')
+const baseFacts = JSON.parse(template.match(/```json\n([\s\S]*?)\n```/)[1])
+const chained = content => [{ seq: 0, ...content, prev_digest: 'genesis', digest: chainDigest(content, 'genesis') }]
+const STAGES = ['kickoff', 'claim', 'implement', 'verify', 'challenge', 'review', 'security', 'integration']
+const valid = (kind, file, ...args) => execFileSync(process.execPath, [join(support, 'validate-result-schemas.mjs'), kind, file, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+function seed(item, { stages, head, pr, passes = [], adjudications = [], status, mutate = () => {}, owner = slate, of = plan }) {
+  const repository = item.repo ?? 'acme/facts'
+  const run = json(join(fixture, 'run.schema/valid/fresh-kickoff.json'))
+  Object.assign(run, { run_id: item.run_id, started_at: '2026-08-29T09:00:00Z' })
+  run.stage_transitions = stages.map((stage, index) => ({ stage, entered_at: `2026-08-29T09:0${index}:00Z`, ...(index < stages.length - 1 ? { exit: 'fixture stage passed' } : {}) }))
+  run.receipts = []
+  for (const { stage, entered_at } of run.stage_transitions.slice(1)) {
+    run.receipts.push({ kind: 'transition', stage, entered_at })
+    for (const pass of passes) if ((pass.payload.stage ?? 'integration') === stage) run.receipts.push({ kind: 'pass', file: pass.file })
+  }
+  if (pr) {
+    run.pr = { number: pr, url: `https://github.com/${repository}/pull/${pr}` }
+    run.pr_bindings = chained({ ...run.pr, bound_at: '2026-08-29T09:09:00Z' })
+  }
+  mutate(run)
+  for (const { file, ...envelope } of passes) {
+    const target = join(dir(item), 'passes', `${file}.json`)
+    save(target, { ...envelope, run: { ...envelope.run, run_id: item.run_id } })
+    valid(envelope.role, target)
+  }
+  for (const doc of adjudications) save(join(dir(item), 'adjudications', `${doc.stage}-r${doc.round}.json`), { schema: 2, run_id: item.run_id, reviewed_head: older, ...doc })
+  save(join(dir(item), 'run.json'), run)
+  save(join(dir(item), 'owner-slate'), owner)
+  save(join(dir(item), 'branch.json'), { version: 1, run_id: item.run_id, branch: item.branch, ...(item.repo ? { repo: item.repo, repo_root: other } : {}) })
+  save(join(dir(item), 'policy.json'), { stages: { challenge: { finders: ['codex-adversarial'] }, review: { finders: ['codex-verification'] } }, rounds: { integration: 2 } })
+  const clone = item.repo ? other : repo
+  gitIn(clone)('branch', '-f', item.branch, head)
+  if (run.outcome !== null) return
+  save(pointerFor(item), { version: 1, run_id: item.run_id, branch: item.branch, generation: 1, registry_revision: base })
+  const facts = { harness: 'other', repo_tier: 'standard', unit_kind: 'implementation', worktree_path: clone,
+    ...Object.fromEntries(['harness_text', 'effort', 'codex_model_id', 'codex_launch_flags', 'scratch_dir', 'gate_bounds_override', 'gate_commands', 'git_sandbox_note',
+      'known_environmental_failure', 'pr_title', 'verified_facts_and_rulings'].map(key => [key, 'fixture'])),
+    claim_handoff: { ...baseFacts.claim_handoff, branch: item.branch } }
+  const { envelope } = buildBriefValues({ plan: of, lane: item, facts, nonce: 'a1', at: run.started_at, generation: 1, active: pointerFor(item), runDir: dir(item), defaultBranch: 'main' })
+  save(join(dir(item), 'lane-brief-a1.md'), template.replace(/```json\n[\s\S]*?\n```/, () => '```json\n' + JSON.stringify(envelope) + '\n```'))
+  if (status) save(join(dir(item), 'lane-status-a1.json'), { seq: 1, stage: stages.at(-1), round: 0, head, updated_at: '2026-08-29T10:00:00Z', summary: 'fixture', ...status })
+}
+// Integrator passes are the schema's own valid fixtures, rebound to a head and round.
+const integrator = (name, number, head, { cycle = {}, ...payload } = {}) => {
+  const envelope = json(join(fixture, `result.integrator.schema/valid/${name}.json`))
+  const rebound = { ...envelope.payload.codex_cycle, head, ...cycle }
+  if (rebound.carried) rebound.carried = { ...rebound.carried, attests_head: head }
+  else rebound.accepted = { ...rebound.accepted, reviewed_commit: head }
+  const { finder_cycles, ...rest } = envelope.payload
+  return { ...envelope, head, file: `integration-r${number}-integrator`, payload: { ...rest, codex_cycle: rebound, integration_round: number, ...payload } }
+}
+const spend = (clone, repository, number, runId, entry) => save(join(clone, '.git/integrate-codex', repository, `${number}.spend.json`), { 'run-of-somebody-else': { charged: 9, exempt: 9 }, ...(entry ? { [runId]: entry } : {}) })
+const adjudicated = (id, priority, disposition) => ({ finding_id: id, reviewer_priority: id.startsWith('integration') ? null : priority, adjudicated_priority: priority, disposition, reason: 'fixture reason', evidence: 'fixture evidence', override: null })
+const delivered = STAGES.filter(stage => stage !== 'review')
+// Delivered and dropped from the plan; the checker's reap has deleted its ledger.
+seed(lanes.done, { stages: delivered, head: newer, pr: 1900, passes: [integrator('codex-cycle-carried', 1, newer, { cycle: { cycle: 2, charged: 1, exempt: 1 } })], mutate: run => {
+  run.stage_transitions.at(-1).exit = 'ready-for-review'
+  run.outcome = 'ready-for-review'
+  run.promotion = { head: newer, promoted_at: '2026-08-29T09:30:00Z', gate_fingerprint: 'fp' }
+  run.outcome_transitions = chained({ outcome: 'ready-for-review', at: '2026-08-29T09:30:00Z' })
+} })
+const oneFinding = { ...json(join(fixture, 'result.challenger.schema/valid/single-finding-null-line.json')), file: 'challenge-r2-codex-adversarial' }
+const readyForReview = record => ({ ...record, outcome: 'ready-for-review', promotion: { head: newer, promoted_at: '2026-08-29T09:30:00Z', gate_fingerprint: 'fp' },
+  outcome_transitions: chained({ outcome: 'ready-for-review', at: '2026-08-29T09:30:00Z' }), stage_transitions: record.stage_transitions.map(item => ({ exit: 'ready-for-review', ...item })) })
+// Reviewed and green at the older head; the branch has moved on, and nobody decided what the second challenge round found.
+seed(lanes.moved, { stages: delivered, head: newer, pr: 1901, passes: [oneFinding, integrator('verdict-clean', 1, older)], status: { state: 'working', stage: 'integration' } })
+spend(repo, 'acme/facts', 1901, lanes.moved.run_id, { charged: 2, exempt: 1 })
+// The maintainer stopped challenge over an open P1: the directive carries it into review.
+const directed = json(join(fixture, 'run.schema/valid/directives-extend-cap-then-stop.json')).directives[1]
+seed(lanes.override, { stages: STAGES.slice(0, 6), head: newer, adjudications: [{ stage: 'challenge', round: 1, adjudications: [adjudicated('challenge-r1-codex-adversarial-1', 'P1', 'fix'), adjudicated('challenge-r1-codex-adversarial-2', 'P2', 'fix')] }],
+  passes: [{ ...json(join(fixture, 'result.challenger.schema/valid/empty-findings.json')), role: 'reviewer', head: newer, file: 'review-r1-codex-verification' }].map(pass => {
+    const { attack_scenarios, ...payload } = pass.payload
+    return { ...pass, payload: { ...payload, stage: 'review', round: 1, reviewed_head: newer, finder: 'codex-verification', slot: 'codex-verification' } }
+  }).concat(oneFinding),
+  status: { state: 'decision-request', request_id: 'DR-1', updated_at: '2026-08-29T09:05:00.700Z' }, mutate: run => {
+    const { seq, digest, prev_digest, ...content } = { ...directed, at: '2026-08-29T09:04:30Z', head: older, transition_index: 4, carried_findings: [{ finding_id: 'challenge-r1-codex-adversarial-1', adjudicated_priority: 'P1' }, { finding_id: 'challenge-r2-codex-adversarial-1', reported_priority: 'P0' }] }
+    run.directives = chained(content)
+  } })
+seed(lanes.unread, { stages: STAGES.slice(0, 5), head: newer, adjudications: [{ stage: 'challenge', round: 1, adjudications: [] }], status: { state: 'working' } })
+seed(lanes.forked, { stages: delivered, head: newer, pr: 1904, passes: [integrator('verdict-clean', 1, newer)], status: { state: 'working', stage: 'integration' } })
+save(join(repo, '.git/integrate-codex/acme/facts/1904.json'), { version: 2, run_id: lanes.forked.run_id, head: side, carry: null })
+spend(repo, 'acme/facts', 1904, lanes.forked.run_id, { charged: 1, exempt: 0 })
+// Ten rounds, so a name sort would read round 9 last; the tenth carried the verdict to the caught-up head.
+seed(lanes.parked, { stages: delivered, head: newer, pr: 1905, status: { state: 'handoff', stage: 'integration' },
+  passes: [...Array.from({ length: 9 }, (_, index) => integrator('verdict-clean', index + 1, older)), integrator('codex-cycle-carried', 10, newer)],
+  adjudications: [{ stage: 'challenge', round: 1, adjudications: [adjudicated('challenge-r1-codex-adversarial-1', 'P2', 'defer'), adjudicated('challenge-r1-codex-adversarial-2', 'P2', 'defer')] }],
+  mutate: run => { run.settlements = [{ finding_id: 'challenge-r1-codex-adversarial-2', disposition: 'file', settled_at: '2026-08-29T09:20:00Z', reference: { type: 'issue_number', value: '77' } }] } })
+seed(lanes.foreign, { stages: delivered, head: heads[other].newer, pr: 1906, status: { state: 'handoff', stage: 'integration' }, passes: [integrator('verdict-clean', 1, heads[other].newer, { checks: [
+  { name: 'ci/build', bucket: 'pass', run_id: '1', required: true }, { name: 'ci/advice', bucket: 'fail', run_id: '2', required: false }] })] })
+spend(other, 'acme/other', 1906, lanes.foreign.run_id, { charged: 1, exempt: 0 })
+// The model comes from the real reservation writer.
+const reserved = spawnSync('bash', [join(assets, 'dev-flow-monitor.sh'), 'reserve-agent-run', '--state', join(dir(lanes.moved), 'monitor.json'), '--event', 'dispatch-moved-a1', '--max-agent-runs', '4',
+  '--writer', 'feature-owner', '--active-state', pointerFor(lanes.moved), '--run-id', lanes.moved.run_id, '--branch', lanes.moved.branch, '--generation', '1', '--repo-root', repo,
+  '--harness', 'claude-code', '--model', 'claude-opus-5-6', '--effort', 'high', '--role', 'implementer', '--stage', 'implement'], { encoding: 'utf8' })
+assert.equal(reserved.status, 0, reserved.stderr)
+save(join(dir(lanes.parked), 'monitor.json'), { version: 1, cursor: null, actions: [], agent_run_budget: { max_agent_runs: 4, reservations: [{ event: 'legacy', ordinal: 1 }] } })
+
+const snapshot = target => readdirSync(target, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name)).flatMap(item =>
+  item.isDirectory() ? snapshot(join(target, item.name)) : [[join(target, item.name), readFileSync(join(target, item.name), 'base64')]])
+const resume = (now = '2026-08-29T12:00:00Z') => {
+  const result = spawnSync('bash', [join(assets, 'dev-flow-monitor.sh'), 'resume', '--slate-id', slate, '--repo-root', repo, '--now', now], { cwd: tools, encoding: 'utf8' })
+  assert.ok(result.stdout, result.stderr)
+  return JSON.parse(result.stdout)
+}
+const find = (view, item) => view.lanes.find(value => value.run_id === item.run_id) ?? view.blockers.find(value => value.run_id === item.run_id)
+const isMissing = (value, reason) => { assert.equal(value.status, 'missing', JSON.stringify(value)); assert.match(value.reason, reason); assert.ok(value.source) }
+const before = snapshot(join(repo, '.git'))
+const view = resume()
+assert.deepEqual(snapshot(join(repo, '.git')), before, 'the projection wrote something')
+assert.deepEqual(view.blockers, [], JSON.stringify(view.blockers))
+const facts = Object.fromEntries(Object.entries(lanes).map(([name, item]) => [name, find(view, item)?.facts]))
+// Every fact names its source, or is missing with one.
+for (const [name, value] of Object.entries(facts)) for (const [key, fact] of Object.entries(value ?? {})) assert.ok(fact.source, `${name}.${key} names no source`)
+
+// CI and review belong to the head they saw: stale with both heads and no value once the branch moved.
+for (const key of ['ci', 'review']) {
+  const { source, ...result } = facts.moved[key]
+  assert.deepEqual(result, { status: 'stale', head: older, newest_known_head: newer })
+}
+assert.deepEqual([facts.parked.ci.state, facts.parked.ci.required, facts.parked.ci.head], ['pass', { pass: 1 }, newer])
+assert.deepEqual([facts.parked.review.verdict, facts.parked.review.round, facts.parked.review.carried, facts.parked.review.head], ['clean', 10, true, newer])
+assert.deepEqual(facts.parked.newest_known_head.named_by, ['local branch', 'latest receipted integrator pass'])
+// Required checks only: a failing advisory check says nothing about them.
+assert.deepEqual([facts.foreign.ci.state, facts.foreign.ci.required], ['pass', { pass: 1 }])
+// Two known heads, neither proved newer: the head and what depends on it are missing, and both are named.
+isMissing(facts.forked.newest_known_head, new RegExp(`disagree.*${newer}.*${side}`))
+isMissing(facts.forked.ci, /no newest known head/)
+isMissing(facts.override.ci, /no integrator pass is receipted/)
+// Findings: carried by an override, deferred and settled, and the P2 fix the stopped stage left behind.
+assert.deepEqual(facts.override.findings.open, { P0: 0, P1: 1, P2: 0, P3: 0 })
+assert.deepEqual(facts.override.findings.unsettled, { P0: 0, P1: 1, P2: 0, P3: 0 })
+assert.deepEqual(facts.override.findings.reported_only, { P0: 1, P1: 0, P2: 0, P3: 0 })
+assert.deepEqual(facts.override.findings.gating, [{ stage: 'challenge', adjudicated: true, P0: 0, P1: 1, at_cap: false }, { stage: 'challenge', adjudicated: false, P0: 1, P1: 0, at_cap: false }])
+assert.deepEqual(facts.parked.findings.open, { P0: 0, P1: 0, P2: 1, P3: 0 })
+// Cycles: the ledger, the receipted counters once it is gone, and the clone the run names.
+assert.deepEqual([facts.moved.codex_cycles.charged, facts.moved.codex_cycles.exempt, facts.moved.codex_cycles.authorized_ceiling, facts.moved.codex_cycles.at_cap], [2, 1, 2, true])
+assert.match(facts.moved.codex_cycles.source, /spend\.json/)
+assert.deepEqual([facts.parked.codex_cycles.charged, facts.parked.codex_cycles.at_cap], [1, false])
+assert.match(facts.parked.codex_cycles.source, /codex_cycle; no spend ledger entry/)
+assert.deepEqual([facts.foreign.codex_cycles.charged, facts.foreign.newest_known_head.head, facts.foreign.ci.state], [1, heads[other].newer, 'pass'])
+assert.deepEqual(find(view, lanes.moved).checkpoint.budgets.integration, facts.moved.codex_cycles)
+// The slate total keeps the delivered lane: 1+1 from its last pass, beside 2+1, 1, 1 and 1.
+const { source: totalSource, ...total } = view.checkpoint.codex_cycles
+assert.deepEqual(total, { charged: 6, exempt: 2, runs: 7 })
+// The ledger's shape is the checker's own.
+assert.ok(readFileSync(join(tools, 'ai/skills/universal/integrate/assets/check-codex-cloud-review.sh'), 'utf8').includes(".[$r] = {charged: $c, exempt: $e}"))
+// Round in progress, model and slot.
+assert.deepEqual([facts.override.round_in_progress.stage, facts.override.round_in_progress.round, facts.override.round_in_progress.receipted], ['review', 1, ['codex-verification']])
+assert.equal(facts.unread.round_in_progress.round, null)
+// A received finding stays undecided after its stage moved on; one that a directive carried is decided to be carried.
+assert.deepEqual([facts.moved.undecided.count, facts.moved.round_in_progress.stage, facts.moved.round_in_progress.findings], [1, 'integration', 0])
+assert.deepEqual([facts.override.undecided.count, facts.parked.undecided.count], [0, 0])
+assert.deepEqual([facts.moved.model.model, facts.moved.model.harness, facts.moved.model.effort], ['claude-opus-5-6', 'claude-code', 'high'])
+isMissing(facts.parked.model, /no reservation names an implementer/)
+isMissing(facts.unread.model, /monitor state/)
+assert.deepEqual([facts.moved.slot.state, facts.parked.slot.state, facts.parked.slot.holds_working_slot], ['working', 'parked', false])
+// The first entry of the merge queue is not told to wait; the one behind it is.
+const queueNext = seen => [lanes.parked, lanes.foreign].map(item => find(seen, item).checkpoint?.next.action ?? find(seen, item).reason)
+assert.deepEqual(queueNext(view), ['take-queue-turn', 'await-merge-queue'])
+const { source: countSource, ...counts } = view.checkpoint.recorded_counts
+assert.deepEqual(counts, { working: 4, in_flight: 7 })
+// Only a lane that holds a slot passes its deadline.
+const late = resume('2026-09-29T12:00:00Z')
+assert.equal(find(late, lanes.moved).checkpoint.wall_clock.expired, true)
+assert.equal(find(late, lanes.parked).checkpoint.wall_clock.expired, false)
+assert.ok(!find(late, lanes.parked).checkpoint.conditions.some(item => item.kind === 'wall-clock-expired'))
+// A delivery no lane carries. An undispatched lane the plan does not hold is never called ready.
+assert.deepEqual(view.deliveries_without_lane.map(item => [item.issue.number, item.pr.url]), [[908, 'https://github.com/acme/facts/pull/1908']])
+assert.deepEqual(view.undispatched.map(item => item.lane), ['waiting'])
+isMissing(view.undispatched[0].readiness, /read only by plan-revise\.mjs ready/)
+
+// A request is answered by a later transition or by an answer that names it; the same second proves nothing.
+const runFile = join(dir(lanes.override), 'run.json')
+const asking = json(runFile)
+const statusFile = join(dir(lanes.override), 'lane-status-a1.json')
+const request = json(statusFile)
+// The same views carry cases on other lanes: what the foreign lane's pass can say, the pass and the
+// pull request it belongs to, and a watcher file that is damaged in every way.
+const checked = join(dir(lanes.foreign), 'passes/integration-r1-integrator.json')
+const checkedPass = json(checked)
+const boundFile = join(dir(lanes.foreign), 'run.json')
+const bound = json(boundFile)
+const tenth = join(dir(lanes.parked), 'passes/integration-r10-integrator.json')
+const tenthPass = json(tenth)
+const watcherFile = join(root, 'slates', slate, 'lane-watch.state')
+const withChecks = bucket => save(checked, { ...checkedPass, payload: { ...checkedPass.payload, checks: [...(bucket ? [{ name: 'ci/build', bucket, run_id: '1', required: true }] : []), { name: 'ci/advice', bucket: 'pass', run_id: '2', required: false }] } })
+const ciIs = (bucket, state) => ({ set: () => withChecks(bucket), see: seen => assert.equal(find(seen, lanes.foreign).facts.ci.state, state, bucket) })
+const boundAt = (...bindings) => save(boundFile, { ...bound, pr_bindings: bindings.reduce((chain, [number, at]) => {
+  const content = { number, url: `https://github.com/acme/other/pull/${number}`, bound_at: at }
+  const prev = chain.at(-1)?.digest ?? 'genesis'
+  return [...chain, { seq: chain.length, ...content, prev_digest: prev, digest: chainDigest(content, prev) }]
+}, []) })
+const reviewOf = item => seen => find(seen, item).facts.review
+const secondName = join(repo, '.git/integrate-codex-cloud/acme/facts/1905.json')
+const branchGone = lanes.parked.branch
+const planSchema = join(support, 'schemas/plan.schema.json') // of the copied tools
+const knownStates = readFileSync(planSchema, 'utf8')
+const [parkedFile, unreadRun, unreadPolicy] = [join(dir(lanes.parked), 'run.json'), join(dir(lanes.unread), 'run.json'), join(dir(lanes.unread), 'policy.json')]
+const [parkedRun, unreadRecord, unreadSlots] = [parkedFile, unreadRun, unreadPolicy].map(json)
+const decision = join(dir(lanes.moved), 'adjudications/challenge-r2.json')
+const firstEnds = (state, next) => ({ set: () => save(watcherFile, `TERMINAL\tacme/facts#1905\t${state}:${newer}\t\n`),
+  see: seen => assert.deepEqual(queueNext(seen), [next, 'await-merge-queue'], state), undo: () => rmSync(watcherFile) })
+const parkedStatus = join(dir(lanes.parked), 'lane-status-a1.json')
+const handedOff = json(parkedStatus)
+// What the lane at the head of the queue still asks for comes before its turn.
+const headAsks = (status, next) => ({ set: () => save(parkedStatus, { ...handedOff, ...status }), see: seen => assert.equal(queueNext(seen)[0], next), undo: () => save(parkedStatus, handedOff) })
+const promotedForeign = () => { const run = readyForReview(bound); save(boundFile, { ...run, promotion: { ...run.promotion, head: heads[other].newer } }) }
+const promotedSecond = (merged, next) => ({ set: () => {
+  promotedForeign()
+  renameSync(pointerFor(lanes.foreign), `${pointerFor(lanes.foreign)}.retired`)
+  // The first lane's own pull request is out of draft here, and that never holds it up.
+  if (merged) save(watcherFile, `TERMINAL\tacme/other#1906\tMERGED:${heads[other].newer}\t\nWATCHING\tacme/facts#1905\t${newer}:false\t\n`)
+}, see: seen => {
+  assert.ok(seen.blockers.some(item => item.lane === 'foreign'), 'a promoted lane without its pointer is a blocker')
+  assert.deepEqual(queueNext(seen), next)
+}, undo: () => { renameSync(`${pointerFor(lanes.foreign)}.retired`, pointerFor(lanes.foreign)); rmSync(watcherFile, { force: true }) } })
+// The PR row of the watcher: written first, it can name a head that no later read of the pull request confirmed.
+const pushed = gitIn(repo)('-c', 'user.name=test', '-c', 'user.email=test@example.test', 'commit-tree', `${newer}^{tree}`, '-p', newer, '-m', 'pushed')
+const unknownHead = 'f'.repeat(40)
+const prRow = (label, number, head) => `PR\t${label}\t#${number} draft=true OPEN head=${head}\t\n`
+const cases = [
+  // The other one comes first in the queue and is promoted: the lane behind it still waits.
+  [ciIs('fail', 'fail'), { set: () => { plan.merge_queue.reverse(); publish(); promotedForeign() }, see: seen => {
+    assert.equal(find(seen, lanes.foreign).facts.slot.state, 'promoted')
+    assert.deepEqual(queueNext(seen), ['await-merge-queue', 'observe-pr'])
+  }, undo: () => { plan.merge_queue.reverse(); publish() } }, { set: () => mkdirSync(watcherFile), see: seen => {
+    // Not a file at all: only what the watcher states goes missing, and the head says what it did without.
+    for (const item of [lanes.moved, lanes.parked, lanes.foreign]) isMissing(find(seen, item).facts.pr_state, /EISDIR|directory/)
+    assert.deepEqual([find(seen, lanes.parked).facts.review.verdict, find(seen, lanes.parked).facts.newest_known_head.head], ['clean', newer])
+    assert.match(find(seen, lanes.parked).facts.newest_known_head.unread.join(), /^watcher: /)
+    assert.equal(seen.blockers.length, 0)
+  }, undo: () => rmSync(watcherFile, { recursive: true }) }],
+  [ciIs('cancel', 'fail'), headAsks({ state: 'decision-request', request_id: 'DR-9' }, 'answer-decision-request'), { set: () => save(watcherFile, `${prRow('parked', 1905, pushed)}WATCHING\nTERMINAL\n\nCI\t\nWATCHING\tacme/facts#1905\t${newer}:true\t\nTERMINAL\tacme/facts#1905\tCLOS`), see: seen => {
+    // Only the PR row knows the push, and that alone makes the green result an old one.
+    const { source, ...review } = reviewOf(lanes.parked)(seen)
+    assert.deepEqual(review, { status: 'stale', head: newer, newest_known_head: pushed })
+    // A row without a key is nobody's, and an open row says nothing beside a terminal one that cannot be read.
+    isMissing(find(seen, lanes.parked).facts.pr_state, /names no state: "CLOS"/)
+    isMissing(find(seen, lanes.moved).facts.pr_state, /has not observed/)
+  }, undo: () => rmSync(watcherFile) }],
+  [ciIs('pending', 'pending'), headAsks({ state: 'blocked', summary: 'needs a hand' }, 'resolve-blocker'), { set: () => save(watcherFile, `${prRow('forked', 1905, unknownHead)}${prRow('parked', 1904, unknownHead)}WATCHING\tACME/Facts#1905\t${newer}:true\t\n`), see: seen => {
+    // Another lane's PR row, or one that names another pull request, says nothing about this one.
+    assert.deepEqual([reviewOf(lanes.parked)(seen).verdict, find(seen, lanes.parked).facts.newest_known_head.head], ['clean', newer])
+    assert.deepEqual([find(seen, lanes.parked).facts.pr_state.state, find(seen, lanes.parked).facts.pr_state.draft], ['open', true])
+    assert.ok(find(seen, lanes.parked).facts.newest_known_head.named_by.includes('watcher'))
+  }, undo: () => rmSync(watcherFile) }],
+  // Another round's bytes at the tenth round's path.
+  [ciIs('skipping', 'skipped'), { set: () => save(tenth, json(join(dir(lanes.parked), 'passes/integration-r9-integrator.json'))),
+    see: seen => isMissing(reviewOf(lanes.parked)(seen), /not a completed integration round 10/), undo: () => save(tenth, tenthPass) },
+    // Whatever becomes of the first pull request, the second one waits until the plan drops the first.
+    firstEnds('MERGED', 'record-merge'),
+    { set: () => save(decision, { schema: 2, run_id: lanes.moved.run_id, stage: 'challenge', round: 2, reviewed_head: older, adjudications: [adjudicated('challenge-r2-codex-adversarial-1', 'P2', 'decline')] }),
+      see: seen => assert.equal(find(seen, lanes.moved).facts.undecided.count, 0), undo: () => rmSync(decision) },
+    // One finder delivered and the other one failed for good: the round is over and its finding is still nobody's.
+    { set: () => {
+      save(unreadRun, { ...unreadRecord, receipts: [...unreadRecord.receipts, { kind: 'pass', file: oneFinding.file }], slot_failures: [{ stage: 'challenge', round: 2, slot: 'second-finder', reason: 'finder_unavailable' }] })
+      save(join(dir(lanes.unread), 'passes', `${oneFinding.file}.json`), { ...oneFinding, file: undefined, run: { ...oneFinding.run, run_id: lanes.unread.run_id } })
+      save(unreadPolicy, { ...unreadSlots, stages: { ...unreadSlots.stages, challenge: { finders: ['codex-adversarial', 'second-finder'] } } })
+    }, see: seen => {
+      const { undecided, round_in_progress: current } = find(seen, lanes.unread).facts
+      assert.deepEqual([undecided.count, current.round], [1, null])
+    }, undo: () => { save(unreadRun, unreadRecord); save(unreadPolicy, unreadSlots) } }],
+  [firstEnds('CLOSED', 'maintainer-decision'),
+    { set: () => withChecks(null), see: seen => isMissing(find(seen, lanes.foreign).facts.ci, /lists no required check/) },
+    // The checker's state counts under the second of its two directory names as well.
+    { set: () => save(secondName, { version: 2, run_id: lanes.parked.run_id, head: newer, carry: null }),
+      see: seen => assert.ok(find(seen, lanes.parked).facts.newest_known_head.named_by.includes('checker state')), undo: () => rmSync(secondName) }],
+  // The pass itself saw the pull request move: nothing else knows the head yet.
+  [{ set: () => save(checked, { ...json(join(fixture, 'result.integrator.schema/valid/collection-head-moved.json')), head: checkedPass.head, run: checkedPass.run }), see: seen => {
+    const { source, ...result } = find(seen, lanes.foreign).facts.ci
+    assert.deepEqual(result, { status: 'stale', head: checkedPass.head, newest_known_head: json(checked).payload.collection.snapshot.head })
+  } },
+  // The lane's branch is gone and others took its name as their folder: they say nothing about this lane.
+  { set: () => { gitIn(repo)('branch', '-D', branchGone); for (const name of ['a', 'b']) gitIn(repo)('branch', `${branchGone}/${name}`, side) }, see: seen => {
+    const { head, named_by } = find(seen, lanes.parked).facts.newest_known_head
+    assert.deepEqual([head, named_by], [newer, ['latest receipted integrator pass']])
+  }, undo: () => { gitIn(repo)('branch', '-D', `${branchGone}/a`, `${branchGone}/b`); gitIn(repo)('branch', branchGone, newer) } }],
+  // Bound to another pull request after the pass, in the same second as it, and before it.
+  [{ set: () => boundAt([1806, '2026-08-29T09:09:00Z'], [1906, checkedPass.produced_at]), see: seen => {
+    isMissing(reviewOf(lanes.foreign)(seen), /made before the run was bound to pull request #1906/)
+    isMissing(find(seen, lanes.foreign).facts.ci, /made before the run was bound/)
+    // Its present ledger is intact, but holds only the cycles since: that part is not the run's count.
+    isMissing(find(seen, lanes.foreign).facts.codex_cycles, /bound to another pull request before/)
+    assert.deepEqual(seen.checkpoint.codex_cycles.unread.map(item => item.run_id), [lanes.foreign.run_id])
+  } }],
+  [{ set: () => boundAt([1806, '2026-08-29T09:08:00Z'], [1906, '2026-08-29T09:09:00Z']), see: seen => assert.equal(reviewOf(lanes.foreign)(seen).verdict, 'clean') }],
+  // A single binding later than the pass is how two stored runs look; it takes nothing away.
+  [{ set: () => boundAt([1906, '2026-08-29T23:00:00Z']), see: seen => assert.equal(reviewOf(lanes.foreign)(seen).verdict, 'clean') },
+    // The order of the queue decides, not the order of the lanes.
+    { set: () => { plan.merge_queue.reverse(); publish() }, see: seen => assert.equal(queueNext(seen)[1], 'take-queue-turn'), undo: () => { plan.merge_queue.reverse(); publish() } },
+    // A state that a later plan writer may add is not taken for one of today's: no slot, and no count without it.
+    { set: () => { save(planSchema, knownStates.replace('"idle",', '"idle", "resting",')); plan.retained_lanes[0].state = 'resting'; publish() }, see: seen => {
+      isMissing(find(seen, lanes.parked).facts.slot, /unknown retained state "resting"/)
+      isMissing(seen.checkpoint.recorded_counts, /lane parked could not be read/)
+      assert.equal(find(seen, lanes.parked).facts.review.verdict, 'clean')
+    }, undo: () => { save(planSchema, knownStates); plan.retained_lanes[0].state = 'idle'; publish() } }],
+  // The second in the queue is promoted, and its pointer retired as `promote` does: the first one waits, until that
+  // pull request has ended. An answered question holds nobody up.
+  [promotedSecond(false, ['await-merge-queue', 'observe-pr'])],
+  [promotedSecond(true, ['take-queue-turn', 'record-merge']),
+    { set: () => { save(parkedStatus, { ...handedOff, state: 'decision-request', request_id: 'DR-9' }); save(parkedFile, { ...parkedRun, interventions: [{ kind: 'asked', at: '2026-08-29T10:01:00Z', note: 'answered DR-9: go on' }] }) },
+      see: () => {}, undo: () => { save(parkedStatus, handedOff); save(parkedFile, parkedRun) } }],
+  // The reads after a push failed, and the clone has not fetched it: no value for either head, and both are named.
+  [{ set: () => save(watcherFile, `${prRow('parked', 1905, unknownHead)}CI\tacme/facts#1905\t${newer}:[]\t\n`), see: seen => {
+    isMissing(find(seen, lanes.parked).facts.newest_known_head, new RegExp(`disagree.*${newer}.*${unknownHead} \\(watcher\\)`))
+    for (const key of ['ci', 'review']) isMissing(find(seen, lanes.parked).facts[key], /no newest known head/)
+  }, undo: () => rmSync(watcherFile) }],
+]
+const pendingWith = (run, status) => {
+  save(runFile, { ...asking, ...run })
+  save(statusFile, { ...request, ...status })
+  const riders = cases.shift() ?? []
+  for (const rider of riders) rider.set()
+  const seen = resume()
+  for (const rider of riders) { rider.see(seen); rider.undo?.() }
+  save(checked, checkedPass)
+  save(boundFile, bound)
+  const { checkpoint } = find(seen, lanes.override)
+  return [checkpoint.pending_decisions.filter(item => item.kind === 'decision-request').length, checkpoint.next.action]
+}
+const noted = (note, when = '2026-08-29T09:06:00Z') => ({ interventions: [{ kind: 'asked', at: when, note }] })
+assert.deepEqual(pendingWith({}, { updated_at: '2026-08-29T09:04:59Z' }), [0, 'await-lane'])
+assert.deepEqual(pendingWith({}, { updated_at: '2026-08-29T09:05:00.700Z' }), [1, 'answer-decision-request'])
+assert.deepEqual(pendingWith({}, { updated_at: '2026-08-29T09:05:00Z' }), [1, 'answer-decision-request'])
+assert.deepEqual(pendingWith(noted('answered DR-1: go on')), [0, 'await-lane'])
+for (const text of ['answered DR-1.2: go on', 'answer to DR-1: go on', 'DR-1 waits; answered DR-1: later']) assert.deepEqual(pendingWith(noted(text)), [1, 'answer-decision-request'], text)
+assert.deepEqual(pendingWith(noted('answered DR-1: go on', '2026-08-29T09:01:00Z')), [1, 'answer-decision-request'])
+// The same second, although only the later writer kept the fraction.
+assert.deepEqual(pendingWith(noted('answered DR-1: go on', '2026-08-29T09:05:00.700Z'), { updated_at: '2026-08-29T09:05:00Z' }), [1, 'answer-decision-request'])
+while (cases.length > 0) pendingWith({}, {})
+save(runFile, asking)
+save(statusFile, request)
+
+// A run another slate owns shows no fact and is counted there; one whose branch cannot be proved, or whose
+// owner file is empty, is unread. A fix request outranks how the lane's last run stood, but not a cancelled
+// workflow. A grafts file proves no order.
+const lentFiles = [lanes.moved, lanes.done, lanes.override].map(item => join(dir(item), 'owner-slate'))
+for (const file of lentFiles) save(file, '_successor') // the writers accept this name
+save(lentFiles[2], '\n')
+const strayFile = join(dir(lanes.unread), 'branch.json')
+const stray = json(strayFile)
+save(strayFile, { ...stray, branch: 'b-somebody-else' })
+for (const item of plan.retained_lanes) item.state = 'pending'
+publish()
+save(join(repo, '.git/info/grafts'), `${side} ${newer}\n`)
+// An action nobody reconciled yet still comes before the fix, also once the run has ended.
+save(boundFile, { ...bound, outcome: 'escalated', stage_transitions: bound.stage_transitions.map(item => ({ exit: 'escalated', ...item })), outcome_transitions: chained({ outcome: 'escalated', at: '2026-08-29T09:30:00Z' }) })
+const { seq: stopSeq, digest: stopDigest, prev_digest: stopPrevious, ...stopped } = directed
+save(parkedFile, { ...parkedRun, directives: chained({ ...stopped, kind: 'cancel-workflow', at: '2026-08-29T09:40:00Z', head: newer, transition_index: parkedRun.stage_transitions.length - 1,
+  from_stage: 'integration', to_stage: null, ended_stages: [], carried_findings: [] }) })
+save(join(dir(lanes.foreign), 'monitor.json'), { version: 1, cursor: null, actions: [{ event: 'push-1', action: 'push', state: 'reserved', expected_head: heads[other].newer }] })
+const lent = resume()
+rmSync(join(repo, '.git/info/grafts'))
+rmSync(join(dir(lanes.foreign), 'monitor.json'))
+assert.deepEqual([find(lent, lanes.foreign).facts.slot.state, find(lent, lanes.foreign).checkpoint.next.action], ['pending-fix', 'reconcile-reservation'])
+assert.equal(find(lent, lanes.foreign).outcome, 'escalated')
+assert.deepEqual([['moved', 'run belongs to another slate'], ['override', 'the owner file names no slate']].filter(([name, reason]) => !lent.blockers.some(item => item.lane === name && item.reason === reason)), [])
+for (const item of [lanes.moved, lanes.unread, lanes.override]) assert.equal(find(lent, item).facts, undefined, `${item.lane} shows facts of a run that is not proved its own`)
+assert.deepEqual(lent.checkpoint.codex_cycles.unread.map(item => item.run_id), [lanes.override, lanes.unread].map(item => item.run_id))
+assert.deepEqual(lent.checkpoint.codex_cycles.known, { charged: 3, exempt: 0, runs: 3 })
+isMissing(find(lent, lanes.forked).facts.newest_known_head, /disagree/)
+const fixWaits = (seen, item) => find(seen, item).checkpoint.pending_decisions.some(entry => entry.kind === 'retained-lane-pending-fix')
+assert.deepEqual([find(lent, lanes.parked).facts.slot.state, find(lent, lanes.parked).checkpoint.next.action], ['parked', 'close-abandoned'])
+assert.deepEqual([lanes.foreign, lanes.parked].map(item => fixWaits(lent, item)), [true, false])
+for (const file of lentFiles) save(file, slate)
+save(strayFile, stray)
+save(boundFile, bound)
+save(parkedFile, parkedRun)
+
+// The real watcher, with gh stubbed, observes a pull request closed without a merge.
+const bin = join(temporary, 'facts-bin')
+save(join(bin, 'gh'), `#!/bin/sh
+case "$*" in
+  'pr view 1905 '*) printf '%s\\n' '${JSON.stringify({ number: 1905, isDraft: true, state: 'CLOSED', headRefOid: newer })}' ;;
+  'pr view 1906 '*) printf '%s\\n' '${JSON.stringify({ number: 1906, isDraft: false, state: 'MERGED', headRefOid: heads[other].newer })}' ;;
+  'pr view 1908 '*) printf '%s\\n' '${JSON.stringify({ number: 1908, isDraft: false, state: 'MERGED', headRefOid: newer })}' ;;
+  *) exit 1 ;;
+esac
+`)
+chmodSync(join(bin, 'gh'), 0o755)
+isMissing(facts.parked.pr_state, /no watcher state/)
+const watch = spawnSync('bash', [join(assets, 'lane-watch.sh'), '--iterations', '1', '--registry', join(repo, 'agent-registry.json'), '--registry-revision', base,
+  '--state-file', join(root, 'slates', slate, 'lane-watch.state'), '2099-01-01T00:00:00Z', 'parked:1905:retained:acme/facts:pr', 'foreign:1906:retained:acme/other:pr', 'adrift:1908:retained:acme/facts:pr'],
+{ cwd: tools, encoding: 'utf8', env: { ...process.env, PATH: `${bin}:${process.env.PATH}` } })
+assert.match(watch.stdout, /PR-CLOSED parked: acme\/facts#1905/, watch.stderr)
+
+// One unreadable source takes one fact, never the others, and never reads as zero.
+const cut = file => { const bytes = readFileSync(file, 'utf8'); writeFileSync(file, bytes.slice(0, 20)); return () => writeFileSync(file, bytes) }
+const restoreOld = cut(join(dir(lanes.parked), 'passes/integration-r3-integrator.json'))
+const watched = resume()
+const oldPassGone = find(watched, lanes.parked).facts
+assert.deepEqual([oldPassGone.review.verdict, oldPassGone.ci.state, oldPassGone.codex_cycles.charged], ['clean', 'pass', 1], 'a damaged older pass took facts of the latest one')
+restoreOld()
+// What the watcher saw end is not in flight, and says itself what comes next; the four working lanes stay.
+assert.deepEqual([watched.checkpoint.recorded_counts.working, watched.checkpoint.recorded_counts.in_flight], [4, 4])
+assert.deepEqual([lanes.parked, lanes.foreign].map(item => find(watched, item).checkpoint.next.action), ['maintainer-decision', 'record-merge'])
+// The plan still holds a fix request for both, but nothing asks to reactivate a lane for a pull request that ended.
+assert.deepEqual([lanes.parked, lanes.foreign].map(item => [find(watched, item).facts.slot.state, fixWaits(watched, item)]), [['parked', false], ['parked', false]])
+assert.deepEqual(watched.deliveries_without_lane.map(item => [item.pr_state.state, item.next.action]), [['merged', 'record-merge']])
+assert.equal(view.deliveries_without_lane[0].next.action, 'check-delivery')
+const restore = [cut(join(dir(lanes.unread), 'adjudications/challenge-r1.json')), cut(join(repo, '.git/integrate-codex/acme/facts/1901.spend.json')), cut(join(dir(lanes.parked), 'passes/integration-r10-integrator.json'))]
+rmSync(join(dir(lanes.foreign), 'branch.json'))
+save(join(dir(lanes.foreign), 'branch.json'), { version: 1, run_id: lanes.foreign.run_id, branch: lanes.foreign.branch, repo: 'acme/other' })
+const forkedRun = json(join(dir(lanes.forked), 'run.json'))
+save(join(dir(lanes.forked), 'run.json'), { ...forkedRun, receipts: forkedRun.receipts.filter(item => item.kind !== 'pass') })
+rmSync(join(repo, '.git/integrate-codex/acme/facts/1904.spend.json'))
+rmSync(join(dir(lanes.override), 'adjudications/challenge-r1.json'))
+const damaged = resume()
+const after = item => find(damaged, item).facts
+assert.equal(after(lanes.parked).pr_state.state, 'closed')
+assert.equal(after(lanes.foreign).pr_state.state, 'merged')
+assert.ok(damaged.blockers.some(item => item.lane === 'unread'), 'a run whose adjudication cannot be read stays a blocker')
+isMissing(after(lanes.unread).findings, /not valid JSON/)
+isMissing(after(lanes.unread).round_in_progress, /not valid JSON/)
+assert.deepEqual([after(lanes.unread).slot.state, after(lanes.unread).codex_cycles.charged, after(lanes.unread).newest_known_head.head], ['working', 0, newer])
+isMissing(after(lanes.moved).codex_cycles, /spend ledger is not valid JSON/)
+assert.equal(after(lanes.moved).review.status, 'stale')
+isMissing(after(lanes.parked).review, /receipted pass integration-r10-integrator is not valid JSON/)
+assert.equal(after(lanes.parked).findings.open.P2, 1)
+isMissing(after(lanes.foreign).codex_cycles, /records no clone of acme\/other/)
+isMissing(after(lanes.forked).review, /no integrator pass is receipted/)
+isMissing(after(lanes.forked).codex_cycles, /no spend ledger entry and no receipted cycle/)
+isMissing(damaged.checkpoint.codex_cycles, /could not be read/)
+assert.deepEqual(damaged.checkpoint.codex_cycles.unread.map(item => item.run_id).sort(), [lanes.moved, lanes.forked, lanes.parked, lanes.foreign].map(item => item.run_id).sort())
+assert.deepEqual(damaged.checkpoint.codex_cycles.known, { charged: 1, exempt: 1, runs: 3 })
+isMissing(damaged.checkpoint.recorded_counts, /could not be read/)
+isMissing(after(lanes.override).findings, /challenge-r1-codex-adversarial-1 is carried by a directive, but no adjudication holds it/)
+for (const undo of restore) undo()
+// A handed-off lane with nothing left on disk was dispatched all the same: its cycles are unread, not absent.
+rmSync(dir(lanes.parked), { recursive: true })
+rmSync(pointerFor(lanes.parked))
+// Today's plan allows no cycle at all. That is zero only where nothing was spent, and such a stage is never at its cap.
+plan.policy = { ...policy, caps: { ...policy.caps, integration: 0 } }
+publish()
+const closing = resume()
+const underZero = item => { const { charged, exempt, cap, at_cap } = find(closing, item).facts.codex_cycles; return [charged, exempt, cap, at_cap] }
+assert.deepEqual([lanes.moved, lanes.forked, lanes.unread].map(underZero), [[2, 1, 0, null], [0, 0, 0, null], [0, 0, 0, null]])
+const lost = closing.checkpoint.codex_cycles
+assert.ok(lost.unread.some(item => item.run_id === lanes.parked.run_id), JSON.stringify(lost))
+assert.ok(!lost.unread.some(item => item.run_id === lanes.waiting.run_id), 'a lane never dispatched owes nothing')
+
+// ---- One lane through every state the plan can give it, moved by the real plan-revise.mjs commands ----
+// GitHub, the claim helpers and the gate are stubbed beside a copy of the plan writer; the views are the real ones.
+const { renderBoardFromProjection } = await import(join(assets, 'status-board.mjs'))
+const life = join(temporary, 'facts-life')
+const script = (file, body) => { save(file, `#!/bin/sh\n${body}\n`); chmodSync(file, 0o755) }
+cpSync(join(support, '..'), join(life, 'dev-flow-support'), { recursive: true })
+for (const helper of ['track-work/assets/release-claim.sh', 'claim/assets/claim-transaction.sh']) script(join(life, helper), 'exit 0')
+script(join(life, 'gate'), `echo '{"status":"fingerprint","fingerprint":"life"}'`)
+script(join(life, 'bin/gh'), `case "$1 $2" in
+  'label list') echo '[]' ;;
+  'issue view') echo '{"state":"OPEN","labels":[]}' ;;
+  'pr view') echo '{"state":"OPEN","isDraft":true,"headRefOid":"${newer}","labels":[]}' ;;
+  'api '*) echo '{"labels":[]}' ;;
+  *) echo "unexpected gh $*" >&2; exit 1 ;;
+esac`)
+save(join(life, 'gate.json'), { status: 'pass', condition: 'ready', head: newer, fingerprint: 'life' })
+save(join(life, 'claim.md'), 'Claiming — starting implementation on branch b-life (session owner).\n')
+save(join(life, 'registry.json'), {})
+const writer = (name, ...args) => execFileSync(process.execPath, [join(life, 'dev-flow-support/assets', name), ...args],
+  { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, PATH: `${join(life, 'bin')}:${process.env.PATH}`, PLAN_REVISE_READINESS_GATE: join(life, 'gate') } })
+const token = writer('run-record.mjs', 'lock', 'acquire', '--slate', 'life', '--session', 'owner', '--issues', '950,951').trim()
+let minute = 0
+const move = (command, ...args) => writer('plan-revise.mjs', command, '--slate', 'life', '--session', 'owner', '--owner-token', token, '--reason', 'fixture', '--at', `2026-08-29T08:${String(minute += 1).padStart(2, '0')}:00Z`, ...args)
+const lifePlan = () => json(join(root, 'slates/life/plan.json')).revisions.at(-1)
+const handOff = (...args) => move('handoff', '--issue', '950', '--pr', '1950', '--check-result', join(life, 'gate.json'), ...args)
+const reactivate = (...args) => move('reactivate', '--issue', '950', '--claim-record-file', join(life, 'claim.md'), '--claim-label', 'claim:claude', '--model-label', 'none', '--family', 'claude', '--registry-snapshot', join(life, 'registry.json'), ...args)
+const lived = lane('life', 950)
+save(join(life, 'plan.json'), { base_sha: base, policy: { ...policy, breadth: { ...policy.breadth, max_in_flight: 9 } }, dispatcher: common.dispatcher, overlaps: [], issues: [issue(950, 'life', 'valid'), issue(951, 'behind', 'valid')], lanes: [lived, lane('behind', 951)].map(item => ({ ...item, fence: [{ path: `${item.lane}.js` }] })) })
+save(join(life, 'order.json'), { issues: [951, 950] })
+move('genesis', '--input', join(life, 'plan.json'))
+const run = (item, state, extra = {}) => seed(item, { stages: delivered, head: newer, pr: 1950, passes: [integrator('verdict-clean', 1, newer)], status: { state, stage: 'integration' }, owner: 'life', of: lifePlan().plan, ...extra })
+const at2 = now => new Promise((done, fail) => execFile('bash', [join(assets, 'dev-flow-monitor.sh'), 'resume', '--slate-id', 'life', '--repo-root', repo, '--now', now], { cwd: tools, maxBuffer: 1 << 26 },
+  (error, stdout) => stdout ? done(JSON.parse(stdout)) : fail(error)))
+// What the lane is and does, on the board and in the projection, in time and long after its deadline.
+const stands = async () => {
+  const [now, afterDeadline] = await Promise.all([at2('2026-08-29T12:00:00Z'), at2('2026-09-29T12:00:00Z')])
+  const [seen, late] = [now, afterDeadline].map(view => view.lanes.find(item => item.lane === 'life'))
+  if (!seen) return { gone: true, working: now.checkpoint.recorded_counts.working }
+  const cells = renderBoardFromProjection(now).split('\n').find(line => line.startsWith('| #950 ')).split(' | ')
+  return { slot: seen.facts.slot.state, stage: cells[2], next: cells.at(-1).replace(/ \|$/, ''), working: now.checkpoint.recorded_counts.working,
+    overdue: [seen, late].map(item => item.checkpoint.wall_clock.expired) }
+}
+// What the first lane of the queue is told while the watcher has not seen the other pull request, saw it out of draft, or saw it as a draft.
+const lifeRows = join(root, 'slates/life/lane-watch.state')
+const behindIs = async (...draftStates) => {
+  const next = []
+  for (const draft of draftStates) {
+    if (draft !== null) save(lifeRows, `WATCHING\tacme/facts#1950\t${newer}:${draft}\t\n`)
+    next.push((await at2('2026-08-29T12:00:00Z')).lanes.find(item => item.lane === 'behind').checkpoint.next.action === 'take-queue-turn' ? 'its turn' : 'waits')
+    rmSync(lifeRows, { force: true })
+  }
+  return next
+}
+const works = { slot: 'working', stage: '🧩 integration · 1/2 cycles', next: 'await lane (live check)', working: 1, overdue: [false, true] }
+// The only entry of the merge queue until the second lane is handed off, so it is its turn.
+const waits = { slot: 'parked', stage: '📦 parked', next: 'its turn in the merge queue (live handoff check)', working: 0, overdue: [false, false] }
+const asked = { slot: 'pending-fix', stage: '🔧 fix pending', next: 'reactivate for the fix', working: 0, overdue: [false, false] }
+run(lived, 'working', { stages: STAGES.slice(0, 3), pr: undefined, passes: [], status: { state: 'working', stage: 'implement' } })
+assert.deepEqual(await stands(), { ...works, stage: '🔨 implement' }, 'dispatched')
+move('bind-pr', '--issue', '950', '--pr', '1950')
+run(lived, 'handoff')
+handOff()
+assert.deepEqual(await stands(), waits, 'handed off')
+move('fix-request', '--issue', '950')
+assert.deepEqual(await stands(), asked, 'fix requested')
+reactivate()
+run(lived, 'working')
+assert.deepEqual(await stands(), works, 'reactivated')
+run(lived, 'handoff')
+handOff('--expected-revision', String(lifePlan().seq))
+assert.deepEqual(await stands(), waits, 'handed off again')
+// A second lane is handed off and put first in the queue. The first one's pull request holds it up while it is out of
+// draft, whoever put it there and whatever has become of its lane since; its own never does.
+move('bind-pr', '--issue', '951', '--pr', '1951')
+run(lane('behind', 951), 'handoff', { pr: 1951, passes: [integrator('verdict-clean', 1, newer)] })
+move('handoff', '--issue', '951', '--pr', '1951', '--check-result', join(life, 'gate.json'))
+move('queue-order', '--input', join(life, 'order.json'))
+assert.deepEqual(await behindIs(null, false), ['its turn', 'waits'], 'both parked')
+// A finished run gets a fresh one for its fix, and until that is set up it has spent nothing.
+run(lived, 'handoff', { mutate: record => Object.assign(record, readyForReview(record)) })
+assert.deepEqual(await stands(), { ...waits, slot: 'promoted', stage: '🏁 promoted', next: 'live check promoted PR' }, 'promoted')
+move('fix-request', '--issue', '950')
+assert.deepEqual(await stands(), asked, 'fix requested after the promotion')
+assert.deepEqual(await behindIs(null, false, true), ['waits', 'waits', 'its turn'], 'a fix requested')
+reactivate('--run-id', 'run-950-life-fix')
+const { source: lifeSource, ...lifeCycles } = (await at2('2026-08-29T12:00:00Z')).checkpoint.codex_cycles
+assert.deepEqual(lifeCycles, { charged: 2, exempt: 0, runs: 2 })
+assert.deepEqual(await behindIs(null, false), ['waits', 'waits'], 'the fresh run is not set up yet')
+const fresh = lifePlan().plan.retained_lanes[0].lane
+run(fresh, 'working', { stages: STAGES.slice(0, 3), pr: undefined, passes: [], status: { state: 'working', stage: 'implement' } })
+assert.deepEqual(await stands(), { ...works, stage: '🔨 implement' }, 'reactivated with a fresh run')
+assert.deepEqual(await behindIs(null, false, true), ['waits', 'waits', 'its turn'], 'the fresh run has recorded no promotion of its own')
+move('done', '--issue', '950')
+assert.deepEqual(await stands(), { gone: true, working: 0 }, 'done')
+assert.deepEqual(await behindIs(null), ['its turn'], 'the first one is done')
+console.log('  PASS: slate facts state CI, review, findings, cycles, round, model, slot, answers and closures with their sources')
 NODE
 
 # ── #1915: agent-run tuple reservation and no-required-artifact reconciliation ──
