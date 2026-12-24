@@ -88,7 +88,7 @@ const cardsOnBoard = board => [...board.matchAll(/```(\w+)\n([^\n]{1,2}╭[\s\S]
   assert.ok(head, lines[0])
   const [, title, model = null] = head
   for (const line of lines) {
-    if (fence !== 'diff') assert.doesNotMatch(line, fence === 'json' ? /["\\]/ : /["'\\]/)
+    if (fence === 'json') assert.doesNotMatch(line, /["\\]/)
     assert.doesNotMatch(line, /[`\p{Extended_Pictographic}\p{Regional_Indicator}\p{M}\p{C}\p{Script=Han}\p{Script=Hiragana}\p{Script=Hangul}\p{Script=Arabic}]|&#?\w+;/u)
   }
   assert.equal(fence, look.fence)
@@ -257,7 +257,7 @@ assert.deepEqual(PART_ORDER, ['slate-bar', 'lane-table', 'attention-cards', 'lin
 const [, givenKinds] = /const CARD_KINDS = \[(.*)\]/.exec(readFileSync(join(assets, 'resume-slate.mjs'), 'utf8'))
 assert.deepEqual(Object.keys(CARD_LOOKS), givenKinds.split(', ').map(kind => kind.slice(1, -1)))
 assert.deepEqual(Object.values(CARD_LOOKS).map(({ title, fence, start, end }) => [title, fence, start, end]), [['BLOCKED', 'diff', '- ', ''], ['QUESTION', 'json', '"', '":'], ['OPEN AT CAP', 'diff', '- ', ''],
-  ['PAST DEADLINE', 'diff', '- ', ''], ['STALLED', 'python', '@ ', ''], ['USAGE PAUSED', 'python', '@ ', '']])
+  ['PAST DEADLINE', 'diff', '- ', ''], ['STALLED', 'glsl', '# ', ''], ['USAGE PAUSED', 'glsl', '# ', '']])
 assert.deepEqual(LANE_TABLE_COLUMNS, ['Lane', 'Model', 'Stage', 'Track', 'PR', 'CI', 'Review', 'Findings', 'Next'])
 assert.equal(SESSION_DEFAULTS.cadence_min, 30)
 assert.equal(GLYPHS.stages.challenge, '⚔️')
@@ -856,8 +856,8 @@ assert.deepEqual(cardsOnBoard(cardBoard).map(({ fence, title, said, step }) => [
   ['diff', 'OPEN AT CAP · #713 Card cycles', '1 P0 open in integration, cap reached at 1 of 1 cycles', toMore],
   ['diff', 'OPEN AT CAP · #714 Card failedRound', '1 P1 open in challenge, cap reached at 2 of 2 rounds', toMore],
   ['diff', 'PAST DEADLINE · #706 Card late', `deadline 2026-10-20 17:00 UTC passed (limit ${cardPlan.policy.caps.wall_clock_min}m)`, 'decide: more time, or stop'],
-  ['python', 'STALLED · #701 Card stalled', 'no pane change for 12m (limit 10m)', 'one nudge, then relaunch from the brief'],
-  ['python', 'USAGE PAUSED · #707 Card paused', 'the usage limit of its model is reached', 'wait for the limit to reset, or decide on another model'],
+  ['glsl', 'STALLED · #701 Card stalled', 'no pane change for 12m (limit 10m)', 'one nudge, then relaunch from the brief'],
+  ['glsl', 'USAGE PAUSED · #707 Card paused', 'the usage limit of its model is reached', 'wait for the limit to reset, or decide on another model'],
 ])
 // Needs you points to each card once, with the URL, and says nothing of it again.
 const cardRest = cardParts.at(-1)
@@ -875,10 +875,11 @@ assert.deepEqual([titled(`(a scope): ${'long words '.repeat(20)}`, 'claude-opus-
 assert.equal(titled('Cafe\u{301} \u{FF21}\u{FF22} &copy; &#27 \u{1F6A8} \u{5D0}', 'gpt-6').title, 'BLOCKED · #704 Café AB & copy; & #27 ?')
 assert.equal(titled('x'.repeat(200), undefined).model, null)
 assert.deepEqual([titled('Short', 'm'.repeat(90))].map(({ title, model }) => [title, model]), [['BLOCKED · #704 Short', null]])
-// An apostrophe opens a string in the language that colours a stalled lane: it could run on into the next lines.
+// A quote or a backslash would end the colour of a question, so they are swapped there; the other cards keep the text as it is.
 const quoted = structuredClone(cardProjection)
-quoted.lanes.find(entry => entry.lane === 'lane-701').issue.title = 'The lane\'s "own" C:\\ map'
-assert.ok(cardsOnBoard(renderBoardFromProjection(quoted)).some(card => card.title === 'STALLED · #701 The lane’s ’own’ C:/ map'))
+for (const name of ['lane-701', 'lane-703', 'lane-704']) quoted.lanes.find(entry => entry.lane === name).issue.title = 'The lane\'s "own" C:\\ map'
+assert.deepEqual(cardsOnBoard(renderBoardFromProjection(quoted)).map(card => card.title).filter(title => title.includes('own')), [
+  'BLOCKED · #704 The lane\'s "own" C:\\ map', "QUESTION · #703 The lane's 'own' C:/ map", 'STALLED · #701 The lane\'s "own" C:\\ map'])
 // An open reservation comes before any answer, and a stall changes nothing but waiting: the card and the cell say so.
 const boardWith = (name, action, conditions = []) => {
   const altered = structuredClone(cardProjection)

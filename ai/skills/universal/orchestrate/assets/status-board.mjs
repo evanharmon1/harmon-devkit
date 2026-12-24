@@ -137,11 +137,11 @@ function isLaneUnreliable(lane, checkpoint) {
 }
 
 // The projection's cards (harmon-devkit#2526): what each condition is called and how its box looks, then what it states
-// and asks for. The fence's language colours a line by how it begins and ends; the title says the same in words. A quote
-// or a backslash in the text could end that colour, or open a string that runs into the next line: `safe` swaps them.
+// and asks for. The fence's language colours a line by how it begins, cyan also by how it ends; the title says the same in
+// words. A quote or a backslash in the text could end cyan, so `safe` swaps them there; red and grey need no swap.
 const RED = { fence: 'diff', start: '- ', end: '', safe: line => line }
 const CYAN = { fence: 'json', start: '"', end: '":', safe: line => line.replace(/"/g, "'").replace(/\\/g, '/') }
-const GREY = { fence: 'python', start: '@ ', end: '', safe: line => line.replace(/["']/g, '’').replace(/\\/g, '/') }
+const GREY = { fence: 'glsl', start: '# ', end: '', safe: line => line }
 export const CARD_LOOKS = Object.freeze({
   blocked: { title: 'BLOCKED', ...RED },
   question: { title: 'QUESTION', ...CYAN },
