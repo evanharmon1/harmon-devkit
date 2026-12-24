@@ -824,11 +824,13 @@ in these places. Each is a requirement for the landing milestone.
 The cadence is a `[gates.<name>]` table selected by the rigor level, so a
 level can run more.
 
-A cadence may list `docs_only_paths`, an allowlist of path patterns: a diff
-is docs-only when every changed path matches one of them, and under a cadence
-without the list no diff is docs-only. The policy reader resolves the list
-and the gates of both cases; the consumer that holds the diff decides which
-case applies.
+A cadence may list `docs_only_paths`, an allowlist of path patterns: no diff
+is docs-only unless every changed path matches one of them, and under a
+cadence without the list none is. The policy reader resolves the list and the
+gates of both cases; the consumer that holds the diff decides which case
+applies. Matching is necessary, not sufficient: a consumer may still treat
+such a diff as code, as the round-push helper does for a protected path, an
+invalid pattern or an empty diff.
 
 ### Finders
 
