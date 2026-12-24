@@ -648,9 +648,12 @@ const fixture = "ai/schemas/fixtures/exit/cross-stage-authorized-challenge-round
 const envelope = JSON.parse(readFileSync(path.join(fixture, "run/passes/review-r1-codex-cli.json"), "utf8"));
 const root = mkdtempSync(path.join(process.env.SHAPE_TMP, "shapes-"));
 // Only the settings of each case count, not those of the host.
-for (const key of Object.keys(process.env)) if (/^GIT_(DIR|WORK_TREE|INDEX_FILE|COMMON_DIR|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|PREFIX|CONFIG.*|ATTR_.*)$/.test(key)) delete process.env[key];
+for (const key of Object.keys(process.env)) if (/^GIT_(DIR|WORK_TREE|INDEX_FILE|COMMON_DIR|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|PREFIX|DIFF_OPTS|CONFIG.*|ATTR_.*)$/.test(key)) delete process.env[key];
 Object.assign(process.env, { GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", HOME: root, XDG_CONFIG_HOME: root });
 const git = (dir, ...args) => execFileSync("git", args, { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 64 * 1024 * 1024 }).trim();
+const [, major, minor] = /(\d+)\.(\d+)/.exec(git(root, "version")).map(Number);
+const readsMarks = major < 2 || (major === 2 && minor < 41);
+if (readsMarks) console.log(`skipped: Git ${major}.${minor} does not know GIT_ATTR_SOURCE, so no case marks a file in .gitattributes`);
 
 // Two commits: `before`, and the fix of round 1. A file is its content, null to
 // delete it, a link's { target } or { text, mode }; the key "sub" is a submodule's commit.
@@ -747,6 +750,7 @@ const marks = [
 ];
 writeFileSync(path.join(root, "user-attributes"), "*.lock -diff\n");
 for (const [name, attributes, config] of marks) {
+  if (attributes && readsMarks) continue;
   const at = (what) => `${name}: ${what}`;
   check(at("changed"), { attributes, config, before: { "x.lock": text }, fix: { "x.lock": edited } }, lines, { "x.lock": [[3], [], null] });
   check(at("added"), { attributes, config, before: {}, fix: { "x.lock": "a\nb\n" } }, { "x.lock:2": "round:1" }, { "x.lock": [[1, 2], [], null] });
@@ -754,7 +758,7 @@ for (const [name, attributes, config] of marks) {
   // The content decides what is binary, with every mark.
   check(at("binary content"), { attributes, config, before: { "x.lock": "\0one\n" }, fix: { "x.lock": "\0two\n" } }, { "x.lock:1": "round:1 decided", "x.lock": "round:1 decided" }, { "x.lock": [[], [], null] });
 }
-check("a mark that asks for text", { attributes: "*.lock diff\n", before: { "x.lock": "\0one\n" }, fix: { "x.lock": "a\nb\n" } }, { "x.lock:1": "round:1 decided" }, { "x.lock": [[], [], null] });
+if (!readsMarks) check("a mark that asks for text", { attributes: "*.lock diff\n", before: { "x.lock": "\0one\n" }, fix: { "x.lock": "a\nb\n" } }, { "x.lock:1": "round:1 decided" }, { "x.lock": [[], [], null] });
 
 // 3. Shapes that were settled before and stay as they were.
 const long = "x\n".repeat(100001);
@@ -764,7 +768,7 @@ check("symbolic link", { before: { x: { target: "a" } }, fix: { x: { target: "b"
 
 // 4. The empty tree is known where it is not stored: here, in a bare clone and in
 //    a partial clone that cannot fetch, and under its other id in SHA-256.
-const marked = { attributes: "*.lock -diff\n", before: { "x.lock": text }, fix: { "x.lock": edited } };
+const marked = { attributes: readsMarks ? "" : "*.lock -diff\n", before: { "x.lock": text }, fix: { "x.lock": edited } };
 const origin = history("origin", { ...marked, config: { "uploadpack.allowFilter": "true" } });
 const notStored = (dir, id) => {
   const loose = path.join(git(dir, "rev-parse", "--path-format=absolute", "--git-dir"), "objects", id.slice(0, 2), id.slice(2));
@@ -791,7 +795,20 @@ for (const [dir, head] of [[origin.dir, origin.heads[0]], [sha256.dir, sha256.he
 // The engine reads SHA-1 commits only, so here the writer's rows are the answer.
 assert.deepEqual(rows(ledgerEntries(1, ...sha256.heads, sha256.dir)), { "x.lock": [[3], [], null] }, "SHA-256: ledger");
 
-// 5. The settings are written once; no diff of the three programs has its own.
+// 5. Settings that change what a diff prints add no unchanged line to a row, and
+//    leave the row of a submodule as it is.
+const twoEdits = { before: { "x.txt": text }, fix: { "x.txt": "a\nB\nc\nD\ne\nf\n" } };
+const between = { "x.txt:2": "round:1", "x.txt:3": "original", "x.txt:4": "round:1" };
+const twoRows = { "x.txt": [[2, 4], [2, 4], null] };
+check("diff.interHunkContext", { ...twoEdits, config: { "diff.interHunkContext": "1" } }, between, twoRows);
+process.env.GIT_DIFF_OPTS = "--unified=3";
+check("GIT_DIFF_OPTS", twoEdits, between, twoRows);
+delete process.env.GIT_DIFF_OPTS;
+for (const format of ["log", "diff"]) {
+  check(`diff.submodule ${format}`, { config: { "diff.submodule": format }, before: { ".gitmodules": modules(), sub: "1".repeat(40) }, fix: { sub: "2".repeat(40) } }, { sub: "round:1 decided" }, { sub: [[1], [1], null] });
+}
+
+// 6. The settings are written once; no diff of the three programs has its own.
 for (const file of ["dev-flow-support/assets/dev-flow-exit.mjs", "dev-flow-support/assets/run-record.mjs", "review/assets/recover-retained-round.mjs"]) {
   const source = readFileSync(`ai/skills/universal/${file}`, "utf8");
   assert.equal(source.split(/--no-textconv/).length - 1, file.endsWith("dev-flow-exit.mjs") ? 1 : 0, `${file}: a diff with its own settings`);

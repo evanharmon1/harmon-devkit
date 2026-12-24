@@ -1037,12 +1037,14 @@ function isSafeRepoPath(filePath) {
 // The settings of every `git diff` that writes a change-ledger row or decides an
 // origin, here, in run-record.mjs and in recover-retained-round.mjs. A setting
 // that hides a submodule, or an attribute that takes the text diff from a file,
-// would hide what a fix changed (harmon-devkit#2578). Attributes come from the
-// empty tree, which Git knows without a stored object; its id depends on the
-// repository's hash. A Git older than GIT_ATTR_SOURCE (2.41) ignores it.
-const LEDGER_DIFF = ["-c", "core.quotePath=false", "-c", "core.attributesFile=/dev/null", "diff", "--no-ext-diff", "--no-color", "--no-textconv", "--ignore-submodules=none"];
+// would hide what a fix changed (harmon-devkit#2578), and one that adds context
+// would count unchanged lines; GIT_DIFF_OPTS even overrides --unified=0.
+// Attributes come from the empty tree, which Git knows without a stored object;
+// its id depends on the repository's hash. A Git before 2.41 ignores the variable.
+const LEDGER_DIFF = ["-c", "core.quotePath=false", "-c", "core.attributesFile=/dev/null", "diff", "--no-ext-diff", "--no-color", "--no-textconv",
+  "--ignore-submodules=none", "--submodule=short", "--inter-hunk-context=0"];
 const EMPTY_TREES = { 40: "4b825dc642cb6eb9a060e54bf8d69288fbee4904", 64: "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321" };
-const ledgerDiffEnv = (oid) => ({ GIT_ATTR_SOURCE: EMPTY_TREES[oid.length], GIT_ATTR_NOSYSTEM: "1" });
+const ledgerDiffEnv = (oid) => ({ GIT_ATTR_SOURCE: EMPTY_TREES[oid.length], GIT_ATTR_NOSYSTEM: "1", GIT_DIFF_OPTS: "" });
 
 function gitPlumbing(repoRoot, argv, { binary = false, input = undefined, extraEnv = {} } = {}) {
   const env = { ...process.env, GIT_NO_REPLACE_OBJECTS: "1", ...extraEnv };

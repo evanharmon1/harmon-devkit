@@ -2285,7 +2285,8 @@ exec '${realGit}' "$@"
     console.log('PASS: --redact-narrative emits exact deterministic narrative-only placeholders (including challenger attack_scenarios and null override) without touching retained bytes');
   }
 
-  // 5. Ambient global diff.interHunkContext=2 and --no-ext-diff/--no-textconv compatibility.
+  // 5. The ledger, the engine and the recovery ignore ambient diff settings: context
+  //    between hunks, an external diff and a textconv (harmon-devkit#2578).
   {
     const ihConfig = join(tmp, 'interhunk-gitconfig');
     writeFileSync(ihConfig, [
@@ -2350,10 +2351,14 @@ exec '${realGit}' "$@"
     const h2 = ihg('rev-parse', 'HEAD');
 
     const ihf2 = { id: `review-r2-${ihFinder}-1`, path: 'target.mjs', line: 29, class: 'hardening', provenance: 'original', fingerprint: 'new', priority: 'P2', recommended_disposition: 'defer', evidence: 'shifted under interHunkContext' };
-    assert.equal(ihRec(2, h2, [ihf2], 'defer').status, 0);
+    // Round 1's fix edited the lines around this one, not this one.
+    const ihBetween = { ...ihf2, id: `review-r2-${ihFinder}-2`, line: 2 };
+    assert.equal(ihRec(2, h2, [ihf2, ihBetween], 'defer').status, 0);
+    assert.deepEqual(read(join(ihDir, 'history.review.json')).map((e) => [e.path, e.added_lines, e.deleted_lines]), [['target.mjs', [1, 3, 7, 8, 9], [1, 3]]]);
     const ihRes = spawnSync(process.execPath, [prover, '--repo-root', ihRepo, '--tool-repo', toolRepo, '--run', join(ihDir, 'run.json'), '--stage', 'review', '--round', '2', '--head', h2], { cwd: ihRepo, env: ihEnv, encoding: 'utf8' });
     assert.equal(ihRes.status, 0, ihRes.stderr);
-    console.log('PASS: prover matches ambient run-record ledger diff.interHunkContext=2 and preserves --no-ext-diff/--no-textconv');
+    assert.deepEqual(JSON.parse(ihRes.stdout).projection.findingAttributions.map((a) => [a.provenance, a.provenance_status]), [['original', 'verified'], ['original', 'verified']]);
+    console.log('PASS: ledger, engine and recovery ignore diff.interHunkContext, an external diff and a textconv');
   }
 }
 // No fixture may outlive the suite: neither a recorded process nor one that names its directory.
@@ -2695,7 +2700,10 @@ const swapThenReport = (label, engine) => {
   g('config', 'diff.ignoreSubmodules', 'all');
   mkdirSync(join(r.repo, 'vendor'));
   g('update-index', '--add', '--cacheinfo', `160000,${'1'.repeat(40)},vendor`);
-  r.commit({ '.gitattributes': '*.lock -diff\n', 'x.lock': 'one\ntwo\nthree\n' }, 'feat: hidden files');
+  const [, major, minor] = /(\d+)\.(\d+)/.exec(g('version')).map(Number);
+  const readsMarks = major < 2 || (major === 2 && minor < 41);
+  if (readsMarks) console.log(`skipped: Git ${major}.${minor} does not know GIT_ATTR_SOURCE, so the text file of this round is not marked`);
+  r.commit({ '.gitattributes': readsMarks ? '' : '*.lock -diff\n', 'x.lock': 'one\ntwo\nthree\n' }, 'feat: hidden files');
   r.record(1, [r.finding(1, 1, { path: 'x.lock', line: 2, class: 'correctness', priority: 'P1', recommended_disposition: 'fix' })], 'fix');
   g('update-index', '--cacheinfo', `160000,${'2'.repeat(40)},vendor`);
   r.commit({ 'x.lock': 'one\ntwo\nnew\nthree\n' }, 'fix: round 1');
