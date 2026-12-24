@@ -170,11 +170,14 @@ assertions against repository and run evidence, recording any correction and
 its evidence. When history is intact and readable, every finding SHALL get an
 origin: proven, or decided as the latest round whose fix could have introduced
 it. The evaluator SHALL mark a decided origin with a `provenance_reason` that a
-proven origin never carries. An assertion SHALL remain `unverified` only when
-history is missing, grafted, in conflict with the change ledger or with itself,
-or not completely reported by Git; it then retains its adjudicated priority for
-gating and is excluded from predicates that require verified provenance without
-disappearing from total counts.
+proven origin never carries. The change ledger and the evaluator SHALL take what
+a fix changed from the same diffs, without settings that hide a moved submodule
+and, with Git 2.41 or newer, without the marks of a `.gitattributes` file; with
+an older Git those marks still count. An assertion SHALL remain
+`unverified` only when history is missing, grafted, in conflict with the change
+ledger or with itself, or not completely reported by Git; it then retains its
+adjudicated priority for gating and is excluded from predicates that require
+verified provenance without disappearing from total counts.
 
 #### Scenario: A finding claims original provenance on round-one code
 
