@@ -890,11 +890,18 @@ const redrafted = cardsAt('2026-12-20T10:20:00Z')
 assert.match(redrafted.board, /\| #709 .* \| back in draft \| ●●●●●◉ \| #809 \| .* \| back in draft \(live check\) \|/)
 assert.match(redrafted.board, /Needs you:\n- back in draft PR #809 \(#709\): live check required, in no watcher command — /)
 assert.doesNotMatch(redrafted.board, /🏁|promoted PR|merge/)
-// Read before the promotion, or out of draft: it is promoted.
+// Read before the promotion, or in the two minutes after it, when `gh pr ready` may not have run yet: it is promoted,
+// and holds up the first lane of the merge queue. One answer for both: they never stand on one board.
 const draftRead = readFileSync(stateFile, 'utf8')
 const seenAt = time => draftRead.replace(/^(BEHIND-POLL\t[^\t]+\t)[0-9]+/m, (_, row) => `${row}${Date.parse(time) / 1000}`)
-save(stateFile, seenAt('2026-12-20T09:35:00Z'))
-assert.match(cardsAt('2026-12-20T10:20:00Z').board, /\| 🏁 promoted \|/)
+planCards(['parked', 'promoted'])
+const [itsTurn, waiting] = ['its turn in the merge queue (live handoff check)', 'wait in the merge queue']
+for (const [time, stage, next] of [['09:30:00', '🏁 promoted', waiting], ['09:35:06', '🏁 promoted', waiting], ['09:37:00', '🏁 promoted', waiting], ['09:37:01', 'back in draft', itsTurn]]) {
+  save(stateFile, seenAt(`2026-12-20T${time}Z`))
+  const rows = cardsAt('2026-12-20T10:20:00Z').board.split('\n')
+  assert.deepEqual([rows.find(row => row.startsWith('| #709 ')).split(' | ')[2], rows.find(row => row.startsWith('| #708 ')).split(' | ').at(-1)], [stage, `${next} |`], time)
+}
+planCards(['promoted'])
 save(join(cardPanes, 'draft'), 'false')
 watchAt('2026-12-20T10:26:00Z', { specs: promotedSpec })
 assert.match(cardsAt('2026-12-20T10:26:00Z').board, /\| 🏁 promoted \|/)

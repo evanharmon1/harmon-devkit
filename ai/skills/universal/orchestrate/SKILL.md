@@ -883,8 +883,8 @@ the reason, and takes no other fact with it:
   `pr_state` (open, closed or merged, as the watcher last read it in full) and `slot`
   (`working`, `parked`, `promoted`, `back-in-draft`, `pending-fix` or `ended`; a
   lane that was reactivated for a fix is `working` again). `back-in-draft` is a
-  promoted pull request that the watcher read as a draft after the promotion: it
-  waits for a live check, not for a merge.
+  promoted pull request that the watcher read as a draft more than two minutes
+  after the promotion: it waits for a live check, not for a merge.
 - `pane`: what the watcher saw in the pane of the lane's current attempt: its
   stall flag with the threshold that raised it, an approval prompt, a reached
   usage limit. The watcher's state file names the agent, nonce, branch and lane
@@ -912,8 +912,8 @@ A pull request the watcher saw end is no longer in flight, and it decides `next`
 fix request the plan still holds is then no `pending-fix` any more, nor is it
 one after the workflow was cancelled. Before a fix, an open reservation is
 reconciled. A parked lane waits (`await-merge-queue`) unless it is the first entry
-of the merge queue and no other lane's pull request is still out of draft, as the
-watcher last read it in full or else as a promotion recorded it: then it is its turn
+of the merge queue and no other lane's pull request is still out of draft: read so
+by the watcher in its last full read, or promoted and not `back-in-draft`. Then it is its turn
 (`take-queue-turn`). An open question or a blocked lane comes
 before both.
 

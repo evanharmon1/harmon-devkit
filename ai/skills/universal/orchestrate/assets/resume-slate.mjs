@@ -410,6 +410,11 @@ function implementingModel(runDir) {
   return { harness: last.tuple.harness, model: last.tuple.model, effort: last.tuple.effort, ordinal: last.ordinal }
 }
 
+// Whether a promoted pull request went back to a draft. promote.sh takes its time before it runs `gh pr ready`, so only
+// a read clearly later says so; an older draft row, or one without a time, is no news.
+const wentBack = (watched, promotion) => watched.state === 'open' && watched.draft &&
+  Date.parse(watched.read_at) > Date.parse(promotion.promoted_at ?? promotion.at) + 120000
+
 // Every state plan-revise.mjs keeps for a retained lane, and what the lane is while its run goes on. `reactivate` makes it work again.
 const RETAINED_SLOT = { idle: 'parked', pending: 'parked', working: 'working' }
 // Only a lane that holds a Working slot can stall or pass a deadline. A fix waits only
@@ -417,10 +422,8 @@ const RETAINED_SLOT = { idle: 'parked', pending: 'parked', working: 'working' }
 function slotState(run, watched, retainedState = 'working') {
   if (!Object.hasOwn(RETAINED_SLOT, retainedState)) throw new Error(`the plan holds an unknown retained state ${JSON.stringify(retainedState)}`)
   const promotion = recordedPromotion(run)
-  // A draft that was read before the promotion is no news; one read after it went back.
-  const redrafted = watched.state === 'open' && watched.draft && isLater(watched.read_at, promotion?.promoted_at ?? promotion?.at)
   const state = retainedState === 'pending' && afterEnd(watched) === null && (directivesView(run).cancelled ?? null) === null ? 'pending-fix'
-    : promotion ? redrafted ? 'back-in-draft' : 'promoted'
+    : promotion ? wentBack(watched, promotion) ? 'back-in-draft' : 'promoted'
       : run.outcome !== null ? 'ended' : RETAINED_SLOT[retainedState]
   return { state, holds_working_slot: state === 'working' }
 }
@@ -759,8 +762,7 @@ function main() {
           : (repo ? `https://github.com/${repo}/pull/${issue.pr}` : null),
       }
     : null
-  // Whether a lane's pull request is out of draft: as the watcher last saw it, else by a promotion that any run of the
-  // lane recorded, because a fix can have given it a fresh run. Only one of a slate may be, so it holds up the others.
+  // Whether a lane's pull request is out of draft: read so, or promoted in any run of the lane and not gone back. It holds up the others.
   const outOfDraft = lane => {
     const named = planDoc.revisions.flatMap(({ plan: past }) => [...past.lanes, ...(past.retained_lanes ?? []).map(entry => entry.lane)]).filter(entry => entry.lane === lane.lane)
     const runs = [...new Map(named.map(entry => [entry.run_id, entry])).values()].flatMap(entry => {
@@ -769,7 +771,8 @@ function main() {
     })
     const repo = itemRepository(plan, lane)
     const state = fact(WATCH_SOURCE, () => prState(rows, runs.findLast(run => run.pr)?.pr ?? plannedPr(issuesByKey.get(issueKey(plan, lane.issue, repo)), repo)))
-    return state.state === 'open' ? !state.draft : state.status === 'missing' && runs.some(run => recordedPromotion(run) !== null)
+    const promotion = runs.map(recordedPromotion).findLast(Boolean)
+    return (state.state === 'open' && !state.draft) || (afterEnd(state) === null && promotion !== undefined && !wentBack(state, promotion))
   }
   const provisioned = lane => ({ dispatched: true, undispatched: false })[dispatchEvidence(root, slate, lane.run_id)] ?? 'indeterminate'
   for (const lane of planned) {

@@ -2259,7 +2259,8 @@ const lifeRows = join(root, 'slates/life/lane-watch.state')
 const behindIs = async (...draftStates) => {
   const next = []
   for (const draft of draftStates) {
-    if (draft !== null) save(lifeRows, `WATCHING\tacme/facts#1950\t${newer}:${draft}\t\n`)
+    // Read an hour after the promotion of 09:30.
+    if (draft !== null) save(lifeRows, `BEHIND-POLL\tacme/facts#1950\t${Date.parse('2026-08-29T10:30:00Z') / 1000}\t\nWATCHING\tacme/facts#1950\t${newer}:${draft}\t\n`)
     next.push((await at2('2026-08-29T12:00:00Z')).lanes.find(item => item.lane === 'behind').checkpoint.next.action === 'take-queue-turn' ? 'its turn' : 'waits')
     rmSync(lifeRows, { force: true })
   }

@@ -388,7 +388,7 @@ cadence_saved=0
 finish() { # every way out; edits the file as it was saved, so nothing unsaved is recorded
     rm -rf "$read_dir"
     [ "$cadence_saved" -eq 0 ] ||
-        { grep -v '^CADENCE' "$state_file" >"$state_file.tmp.$$" && mv "$state_file.tmp.$$" "$state_file"; } 2>/dev/null ||
+        { grep -av '^CADENCE' "$state_file" >"$state_file.tmp.$$" && mv "$state_file.tmp.$$" "$state_file"; } 2>/dev/null ||
         rm -f "$state_file.tmp.$$"
 }
 
