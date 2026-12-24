@@ -519,6 +519,306 @@ try {
 }
 NODE
 
+echo "== a claim that names a finding of another stage (#2579) =="
+CROSS_TMP="${scratch}" node --input-type=module <<'NODE'
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { applyVerification } from "./ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs";
+
+const engine = "ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs";
+const fixture = "ai/schemas/fixtures/exit/cross-stage-authorized-challenge-round-review-computes";
+const envelope = JSON.parse(readFileSync(path.join(fixture, "run/passes/review-r1-codex-cli.json"), "utf8"));
+const H = ["01", "02", "03", "04"].map((byte) => byte.repeat(20));
+const chain = Object.fromEntries(H.map((sha, i) => [sha, { parent: H[i - 1] ?? null }]));
+const pass = (stage, round, head, fingerprint = "new", more = {}) => ({ stage, round, head, fingerprint, id: `${stage}-r${round}-codex-cli-1`, disposition: "fix", ...more });
+
+// A whole run on disk, judged by the engine's own command line. `passes` are in
+// receipt order; the last one of `stage` holds the claim under test.
+function judge(stage, passes, { heads = chain, history = [] } = {}) {
+  const dir = mkdtempSync(path.join(process.env.CROSS_TMP, "cross-stage-"));
+  for (const sub of ["passes", "adjudications"]) mkdirSync(path.join(dir, sub));
+  const put = (name, value) => writeFileSync(path.join(dir, name), JSON.stringify(value));
+  const run = { run_id: envelope.run.run_id, initiated_by: "human", receipts: [] };
+  let active = null;
+  for (const p of passes) {
+    if (p.stage !== active) {
+      const back = active === "review" ? ["implement", "verify"] : [];
+      run.receipts.push(...[...back, p.stage].map((name) => ({ kind: "transition", stage: name })));
+      active = p.stage;
+    }
+    const file = `${p.stage}-r${p.round}-codex-cli`;
+    if (!p.unreceipted) run.receipts.push({ kind: "pass", file });
+    const doc = structuredClone(envelope);
+    doc.head = p.head;
+    doc.status = p.status ?? "completed";
+    doc.run.run_id = p.runId ?? run.run_id;
+    Object.assign(doc.payload, { stage: p.stage, round: p.round, reviewed_head: p.head, counts: { P0: 0, P1: 1, P2: 0, P3: 0 } });
+    // Class "design" keeps provenance_share out of every verdict below.
+    doc.payload.findings = [{ id: p.id, path: "scripts/a.mjs", line: 5, class: "design", provenance: "original", fingerprint: p.fingerprint, priority: "P1", recommended_disposition: "fix", evidence: "evidence text" }];
+    put(`passes/${file}.json`, doc);
+    put(`adjudications/${p.stage}-r${p.round}.json`, { schema: 2, run_id: run.run_id, stage: p.stage, round: p.round, reviewed_head: p.head,
+      adjudications: [{ finding_id: p.id, reviewer_priority: "P1", adjudicated_priority: "P1", disposition: p.disposition, reason: "confirmed", evidence: "confirmed", override: null }] });
+  }
+  put("run.json", run);
+  put("heads.json", heads);
+  put("history.json", history);
+  const last = passes.filter((p) => p.stage === stage).at(-1);
+  const r = spawnSync(process.execPath, [engine, "--run", dir, "--stage", stage, "--policy", path.join(fixture, "policy.toml"), "--current-head", last.head,
+    ...(history === null ? [] : ["--history", path.join(dir, "history.json")]), "--json"], { encoding: "utf8" });
+  const verdict = JSON.parse(r.stdout);
+  assert.notEqual(verdict.outcome, "indeterminate", verdict.reason);
+  const { verified_findings, corrections, ...exit } = verdict;
+  const judged = (id) => {
+    const f = verified_findings.find((v) => v.id === id);
+    return [f.fingerprint_status, f.verified_fingerprint, corrections.find((c) => c.finding_id === id && c.field === "fingerprint")?.evidence ?? null];
+  };
+  return { ...Object.fromEntries(["status", "value", "why"].map((key, i) => [key, judged(last.id)[i]])), judged, exit };
+}
+const settled = (name, got, claim, stage, other) => assert.deepEqual([got.status, got.value, got.why],
+  ["corrected", "new", `cannot prove "${claim}": it names a finding of ${other}, and a claim is judged only against the ${stage} stage's own rounds; corrected to "new"`], name);
+const open = (name, got, claim) => assert.deepEqual([got.status, got.value, got.why], ["unverified", claim, null], name);
+
+for (const kind of ["repeat-of", "supersedes"]) {
+  const claim = `${kind}:challenge-r2-codex-cli-1`;
+  for (const [disposition, history] of [["fix", []], ["defer", []], ["decline", null]]) {
+    const before = [pass("challenge", 1, H[0]), pass("challenge", 2, H[1], "new", { disposition })];
+    const got = judge("review", [...before, pass("review", 1, H[2], claim)], { history });
+    settled(`${claim} (${disposition})`, got, claim, "review", "challenge round 2");
+    // Apart from the claim itself, the stage ends exactly as for a new finding.
+    assert.deepEqual(got.exit, judge("review", [...before, pass("review", 1, H[2])], { history }).exit, `${claim} (${disposition}): the exit`);
+  }
+
+  // An id that no pass of the run holds, however much it looks like one that could.
+  const first = pass("challenge", 1, H[0]);
+  for (const id of ["challenge-r9-codex-cli-1", "challenge-r1-codex-cli-2", "integration-r1-human-1", "review-r9-codex-cli-1"]) {
+    open(id, judge("review", [first, pass("review", 1, H[1], `${kind}:${id}`)]), `${kind}:${id}`);
+  }
+  // A pass that the engine does not accept: without a receipt, blocked, of another run.
+  for (const rejected of [{ unreceipted: true }, { status: "blocked" }, { runId: "run-another-one" }]) {
+    const passes = [{ ...pass("challenge", 1, H[0]), ...rejected }, pass("review", 1, H[1], `${kind}:challenge-r1-codex-cli-1`)];
+    open(JSON.stringify(rejected), judge("review", passes), `${kind}:challenge-r1-codex-cli-1`);
+  }
+  // A dropped round of the claim's own stage: review round 1 is off the branch.
+  const dropped = [first, pass("review", 1, H[1]), pass("review", 2, H[2], `${kind}:review-r1-codex-cli-1`)];
+  open("a dropped round", judge("review", dropped, { heads: { [H[2]]: { parent: null } } }), `${kind}:review-r1-codex-cli-1`);
+  // The other stage's round may be off the branch: its pass was accepted, and nothing is traced.
+  settled("a dropped round of the other stage", judge("review", [first, pass("review", 1, H[1], `${kind}:${first.id}`)], { heads: { [H[1]]: { parent: null } } }), `${kind}:${first.id}`, "review", "challenge round 1");
+
+  // Back to challenge after review. Challenge round 2 may name the review finding.
+  // Round 1 came before that finding, so its claim is false and stays open, as it
+  // was when round 1 was judged.
+  const later = `${kind}:review-r1-codex-cli-1`;
+  const back = judge("challenge", [pass("challenge", 1, H[0], later), pass("review", 1, H[1]), pass("challenge", 2, H[2], later)]);
+  settled("back to challenge", back, later, "challenge", "review round 1");
+  assert.deepEqual(back.judged("challenge-r1-codex-cli-1"), ["unverified", later, null], "a finding that did not exist yet");
+}
+
+// A repeat within the stage still ends it; the same finding naming the challenge one does not.
+const wrote = { history: [{ round: 1, path: "scripts/a.mjs", added_lines: [5], deleted_lines: [] }] };
+const naming = (id) => judge("review", [pass("challenge", 1, H[0]), pass("review", 1, H[1]), pass("review", 2, H[2], `repeat-of:${id}`)], wrote);
+const own = naming("review-r1-codex-cli-1");
+assert.deepEqual([own.status, own.value, own.exit.outcome, own.exit.reason], ["verified", "repeat-of:review-r1-codex-cli-1", "diverging", "repeat_after_fix"]);
+const cross = naming("challenge-r1-codex-cli-1");
+settled("on a line the stage's own fix wrote", cross, "repeat-of:challenge-r1-codex-cli-1", "review", "challenge round 1");
+assert.equal(cross.exit.outcome, "continue");
+
+// The finding's own stage is asked first. No accepted run holds one id twice, so
+// only a direct call can show the order.
+const mine = { id: "review-r1-codex-cli-1", round: 1, path: "scripts/a.mjs", line: 5, provenance: "original", fingerprint: "new", disposition: "defer", receiptSeq: 3 };
+const again = { ...mine, id: "review-r2-codex-cli-1", round: 2, fingerprint: `repeat-of:${mine.id}`, receiptSeq: 4 };
+applyVerification([{ round: 1, findings: [mine] }, { round: 2, findings: [again] }], [], { otherStages: new Map([[mine.id, { stage: "challenge", round: 1, receiptSeq: 1 }]]) });
+assert.deepEqual([again.fingerprintStatus, again.verifiedFingerprint], ["verified", again.fingerprint], "the own stage comes first");
+console.log("claims across stages OK");
+NODE
+
+echo "== what a fix changed, whatever Git settings and attributes hide (#2578) =="
+SHAPE_TMP="${scratch}" node --input-type=module <<'NODE'
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { ledgerDiffEnv } from "./ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs";
+import { ledgerEntries } from "./ai/skills/universal/dev-flow-support/assets/run-record.mjs";
+
+const engine = "ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs";
+const fixture = "ai/schemas/fixtures/exit/cross-stage-authorized-challenge-round-review-computes";
+const envelope = JSON.parse(readFileSync(path.join(fixture, "run/passes/review-r1-codex-cli.json"), "utf8"));
+const root = mkdtempSync(path.join(process.env.SHAPE_TMP, "shapes-"));
+// Only the settings of each case count, not those of the host.
+for (const key of Object.keys(process.env)) if (/^GIT_(DIR|WORK_TREE|INDEX_FILE|COMMON_DIR|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|PREFIX|DIFF_OPTS|CONFIG.*|ATTR_.*)$/.test(key)) delete process.env[key];
+Object.assign(process.env, { GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", HOME: root, XDG_CONFIG_HOME: root });
+const git = (dir, ...args) => execFileSync("git", args, { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 64 * 1024 * 1024 }).trim();
+const [, major, minor] = /(\d+)\.(\d+)/.exec(git(root, "version")).map(Number);
+const readsMarks = major < 2 || (major === 2 && minor < 41);
+if (readsMarks) console.log(`skipped: Git ${major}.${minor} does not know GIT_ATTR_SOURCE, so no case marks a file in .gitattributes`);
+
+// Two commits: `before`, and the fix of round 1. A file is its content, null to
+// delete it, a link's { target } or { text, mode }; the key "sub" is a submodule's commit.
+function history(name, { before, fix, config = {}, attributes = "", init = [] }) {
+  const dir = path.join(root, name.replace(/[^a-z0-9]+/gi, "-"));
+  mkdirSync(dir);
+  git(dir, "init", "-q", "-b", "main", ...init);
+  for (const [key, value] of Object.entries({ "user.name": "Test", "user.email": "test@example.invalid", "commit.gpgsign": "false", ...config })) git(dir, "config", key, value);
+  const commit = ({ sub, ...files }) => {
+    for (const [file, body] of Object.entries(files)) {
+      const full = path.join(dir, file);
+      rmSync(full, { force: true });
+      if (body === null) continue;
+      if (body.target) symlinkSync(body.target, full);
+      else writeFileSync(full, body.text ?? body);
+      if (body.mode) chmodSync(full, body.mode);
+    }
+    git(dir, "add", "-A", "--", ".", ":(exclude)sub");
+    if (sub) git(dir, "update-index", "--add", "--cacheinfo", `160000,${sub},sub`);
+    git(dir, "commit", "-qm", "commit");
+    return git(dir, "rev-parse", "HEAD");
+  };
+  return { dir, heads: [commit({ "still.txt": "still\n", ...(attributes ? { ".gitattributes": attributes } : {}), ...before }), commit(fix)] };
+}
+
+// A whole run on disk with one finding per cited place in round 2, judged by the
+// engine's own command line on the rows of the real ledger writer.
+function judge(name, { dir, heads }, cites) {
+  const run = mkdtempSync(path.join(root, "run-"));
+  for (const sub of ["passes", "adjudications"]) mkdirSync(path.join(run, sub));
+  const put = (file, value) => writeFileSync(path.join(run, file), JSON.stringify(value));
+  const receipts = [{ kind: "transition", stage: "review" }];
+  for (const [i, places] of [["still.txt:1"], Object.keys(cites)].entries()) {
+    const round = i + 1;
+    const findings = places.map((place, k) => {
+      const [, file, line] = /^([^:]+)(?::([0-9]+))?$/.exec(place);
+      // Class "design" keeps provenance_share out of the verdict.
+      return { id: `review-r${round}-codex-cli-${k + 1}`, path: file, line: line ? Number(line) : null, class: "design", provenance: "original", fingerprint: "new", priority: "P1", recommended_disposition: "fix", evidence: "evidence text" };
+    });
+    const doc = structuredClone(envelope);
+    doc.head = heads[i];
+    Object.assign(doc.payload, { stage: "review", round, reviewed_head: heads[i], findings, counts: { P0: 0, P1: findings.length, P2: 0, P3: 0 } });
+    put(`passes/review-r${round}-codex-cli.json`, doc);
+    receipts.push({ kind: "pass", file: `review-r${round}-codex-cli` });
+    put(`adjudications/review-r${round}.json`, { schema: 2, run_id: envelope.run.run_id, stage: "review", round, reviewed_head: heads[i],
+      adjudications: findings.map((f) => ({ finding_id: f.id, reviewer_priority: "P1", adjudicated_priority: "P1", disposition: "fix", reason: "confirmed", evidence: "confirmed", override: null })) });
+  }
+  put("run.json", { run_id: envelope.run.run_id, initiated_by: "human", receipts });
+  const ledger = ledgerEntries(1, heads[0], heads[1], dir);
+  put("history.json", ledger);
+  const r = spawnSync(process.execPath, [engine, "--run", run, "--stage", "review", "--policy", path.join(fixture, "policy.toml"), "--current-head", heads[1],
+    "--repo-root", dir, "--history", path.join(run, "history.json"), "--json"], { encoding: "utf8" });
+  const verdict = JSON.parse(r.stdout);
+  assert.notEqual(verdict.outcome, "indeterminate", `${name}: ${verdict.reason}`);
+  const got = Object.fromEntries(Object.keys(cites).map((place, k) => {
+    const f = verdict.verified_findings.find((v) => v.id === `review-r2-codex-cli-${k + 1}`);
+    return [place, `${f.provenance_status === "unverified" ? "unverified" : f.verified_provenance}${f.provenance_reason ? " decided" : ""}`];
+  }));
+  assert.deepEqual(got, cites, name);
+  return ledger;
+}
+const rows = (ledger) => Object.fromEntries(ledger.map((e) => [e.path, [e.added_lines, e.deleted_lines, e.renamed_from]]));
+const check = (name, shape, cites, wantRows) => {
+  const made = history(name, shape);
+  assert.deepEqual(rows(judge(name, made, cites)), wantRows, `${name}: ledger`);
+  return made;
+};
+
+// 1. A fix that moves a submodule. The rows are the same however it is hidden,
+//    and so are the paths that the engine and the ledger compare.
+const modules = (more = "") => `[submodule "sub"]\n\tpath = sub\n\turl = https://example.invalid/sub\n${more}`;
+for (const [name, more, config] of [
+  ["submodule in sight", "", {}],
+  ["diff.ignoreSubmodules", "", { "diff.ignoreSubmodules": "all" }],
+  ["ignore in .gitmodules", "\tignore = all\n", {}],
+  ["submodule.sub.ignore", "", { "submodule.sub.ignore": "all" }],
+]) {
+  check(name, { config, before: { ".gitmodules": modules(more), "a.txt": "one\n", sub: "1".repeat(40) }, fix: { "a.txt": "one\ntwo\n", sub: "2".repeat(40) } },
+    { "a.txt:1": "original", "a.txt:2": "round:1", "a.txt": "round:1 decided", "still.txt": "original", sub: "round:1 decided", "gone.txt": "round:1 decided", "a.txt:9": "round:1 decided" },
+    { "a.txt": [[2], [], null], sub: [[1], [1], null] });
+}
+
+// 2. A text file that attributes keep out of text diffs is traced like any other.
+const text = "a\nb\nc\nd\ne\nf\n";
+const edited = "a\nb\nnew\nc\nd\ne\nf\n";
+const lines = { "x.lock:1": "original", "x.lock:3": "round:1", "x.lock:7": "original", "x.lock": "round:1 decided" };
+const marks = [
+  ["no mark", "", {}],
+  ["-diff", "*.lock -diff\n", {}],
+  ["binary", "*.lock binary\n", {}],
+  ["-diff for every path", "* -diff\n", {}],
+  ["a binary driver", "*.lock diff=opaque\n", { "diff.opaque.binary": "true" }],
+  ["the user's attributes", "", { "core.attributesFile": path.join(root, "user-attributes") }],
+];
+writeFileSync(path.join(root, "user-attributes"), "*.lock -diff\n");
+for (const [name, attributes, config] of marks) {
+  if (attributes && readsMarks) continue;
+  const at = (what) => `${name}: ${what}`;
+  check(at("changed"), { attributes, config, before: { "x.lock": text }, fix: { "x.lock": edited } }, lines, { "x.lock": [[3], [], null] });
+  check(at("added"), { attributes, config, before: {}, fix: { "x.lock": "a\nb\n" } }, { "x.lock:2": "round:1" }, { "x.lock": [[1, 2], [], null] });
+  check(at("renamed"), { attributes, config, before: { "w.lock": text }, fix: { "w.lock": null, "x.lock": edited } }, lines, { "x.lock": [[3], [], "w.lock"] });
+  // The content decides what is binary, with every mark.
+  check(at("binary content"), { attributes, config, before: { "x.lock": "\0one\n" }, fix: { "x.lock": "\0two\n" } }, { "x.lock:1": "round:1 decided", "x.lock": "round:1 decided" }, { "x.lock": [[], [], null] });
+}
+if (!readsMarks) check("a mark that asks for text", { attributes: "*.lock diff\n", before: { "x.lock": "\0one\n" }, fix: { "x.lock": "a\nb\n" } }, { "x.lock:1": "round:1 decided" }, { "x.lock": [[], [], null] });
+
+// 3. Shapes that were settled before and stay as they were.
+const long = "x\n".repeat(100001);
+check("too many lines", { before: { "x.txt": long }, fix: { "x.txt": `${long}y\n` } }, { "x.txt:1": "round:1 decided", "x.txt": "round:1 decided" }, { "x.txt": [[100002], [], null] });
+check("mode only", { before: { "x.sh": { text, mode: 0o644 } }, fix: { "x.sh": { text, mode: 0o755 } } }, { "x.sh:1": "original", "x.sh": "round:1 decided" }, { "x.sh": [[], [], null] });
+check("symbolic link", { before: { x: { target: "a" } }, fix: { x: { target: "b" } } }, { "x:1": "round:1 decided", x: "round:1 decided" }, { x: [[1], [1], null] });
+
+// 4. The empty tree is known where it is not stored: here, in a bare clone and in
+//    a partial clone that cannot fetch, and under its other id in SHA-256.
+const marked = { attributes: readsMarks ? "" : "*.lock -diff\n", before: { "x.lock": text }, fix: { "x.lock": edited } };
+const origin = history("origin", { ...marked, config: { "uploadpack.allowFilter": "true" } });
+const notStored = (dir, id) => {
+  const loose = path.join(git(dir, "rev-parse", "--path-format=absolute", "--git-dir"), "objects", id.slice(0, 2), id.slice(2));
+  assert.throws(() => readFileSync(loose), { code: "ENOENT" }, `${dir}: the empty tree is stored`);
+};
+for (const [name, ...options] of [["bare", "--bare"], ["partial", "--filter=blob:none"]]) {
+  const dir = path.join(root, `clone-${name}`);
+  git(root, "clone", "-q", ...options, pathToFileURL(origin.dir).href, dir);
+  if (name === "partial") {
+    // Only the blobs that the diff itself needs are fetched before the remote goes.
+    git(dir, "cat-file", "-e", `${origin.heads[0]}:x.lock`);
+    git(dir, "config", "remote.origin.url", pathToFileURL(path.join(root, "gone")).href);
+  }
+  notStored(dir, ledgerDiffEnv(origin.heads[0]).GIT_ATTR_SOURCE);
+  assert.deepEqual(rows(judge(`${name} clone`, { dir, heads: origin.heads }, lines)), { "x.lock": [[3], [], null] }, `${name} clone: ledger`);
+}
+const sha256 = history("sha256", { ...marked, init: ["--object-format=sha256"] });
+assert.equal(sha256.heads[0].length, 64);
+for (const [dir, head] of [[origin.dir, origin.heads[0]], [sha256.dir, sha256.heads[0]]]) {
+  const id = ledgerDiffEnv(head).GIT_ATTR_SOURCE;
+  assert.equal(execFileSync("git", ["hash-object", "-t", "tree", "--stdin"], { cwd: dir, input: "", encoding: "utf8" }).trim(), id);
+  notStored(dir, id);
+}
+// The engine reads SHA-1 commits only, so here the writer's rows are the answer.
+assert.deepEqual(rows(ledgerEntries(1, ...sha256.heads, sha256.dir)), { "x.lock": [[3], [], null] }, "SHA-256: ledger");
+
+// 5. Settings that change what a diff prints add no unchanged line to a row, and
+//    leave the row of a submodule as it is.
+const twoEdits = { before: { "x.txt": text }, fix: { "x.txt": "a\nB\nc\nD\ne\nf\n" } };
+const between = { "x.txt:2": "round:1", "x.txt:3": "original", "x.txt:4": "round:1" };
+const twoRows = { "x.txt": [[2, 4], [2, 4], null] };
+check("diff.interHunkContext", { ...twoEdits, config: { "diff.interHunkContext": "1" } }, between, twoRows);
+process.env.GIT_DIFF_OPTS = "--unified=3";
+check("GIT_DIFF_OPTS", twoEdits, between, twoRows);
+delete process.env.GIT_DIFF_OPTS;
+for (const format of ["log", "diff"]) {
+  check(`diff.submodule ${format}`, { config: { "diff.submodule": format }, before: { ".gitmodules": modules(), sub: "1".repeat(40) }, fix: { sub: "2".repeat(40) } }, { sub: "round:1 decided" }, { sub: [[1], [1], null] });
+}
+
+// 6. The settings are written once; no diff of the three programs has its own.
+for (const file of ["dev-flow-support/assets/dev-flow-exit.mjs", "dev-flow-support/assets/run-record.mjs", "review/assets/recover-retained-round.mjs"]) {
+  const source = readFileSync(`ai/skills/universal/${file}`, "utf8");
+  assert.equal(source.split(/--no-textconv/).length - 1, file.endsWith("dev-flow-exit.mjs") ? 1 : 0, `${file}: a diff with its own settings`);
+  assert.match(source, /\.\.\.LEDGER_DIFF/, file);
+}
+// The machine's own attributes file cannot be set up here.
+assert.equal(ledgerDiffEnv(origin.heads[0]).GIT_ATTR_NOSYSTEM, "1");
+console.log("hidden changes OK");
+NODE
+
 echo "== ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs: an unavailable ledger fails safe, distinct from a real-but-empty one =="
 node --input-type=module -e '
 import { loadLedger, verifyProvenance } from "./ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs";

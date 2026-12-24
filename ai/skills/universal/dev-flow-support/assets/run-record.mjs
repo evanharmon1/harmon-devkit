@@ -188,7 +188,7 @@ import { hostname, tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { canonicalTier, validateResolvedPolicy } from './devflow-policy.mjs'
-import { RECOVERY_PREFIX, loadRunDir, recoveredRemediations, validatedIntegrationPasses } from './dev-flow-exit.mjs'
+import { LEDGER_DIFF, RECOVERY_PREFIX, ledgerDiffEnv, loadRunDir, recoveredRemediations, validatedIntegrationPasses } from './dev-flow-exit.mjs'
 import { classifyIntegrationFinders } from './lib/integration-finder-requirements.mjs'
 import { authenticateCheckerCycle, authenticateIntegratorReceipt, authenticatePreCycleRemediation, integratorReceiptObservationErrors } from './lib/integrator-receipt-auth.mjs'
 import {
@@ -3701,9 +3701,10 @@ function duplicateWakeup(record, envelope, runDir) {
 // Paths come only from `--name-status -z` (raw bytes, NUL-separated, never
 // quoted or prefixed), and each file's hunk headers from a diff limited to
 // that pathspec, so no presentation header is ever parsed for a path.
-function ledgerEntries(round, from, to, repoRoot) {
-  const diffArgs = ['-c', 'core.quotePath=false', 'diff', '--no-ext-diff', '--no-color', '--no-textconv', '-M']
-  const fields = git([...diffArgs, '--name-status', '-z', from, to], repoRoot).split('\0').filter((field) => field !== '')
+export function ledgerEntries(round, from, to, repoRoot) {
+  const diff = (args) => git([...LEDGER_DIFF, '-M', ...args], repoRoot, (file, argv, options) =>
+    execFileSync(file, argv, { ...options, env: { ...options.env, ...ledgerDiffEnv(from) } }))
+  const fields = diff(['--name-status', '-z', from, to]).split('\0').filter((field) => field !== '')
   const entries = []
   for (let index = 0; index < fields.length; ) {
     const status = fields[index]
@@ -3715,8 +3716,8 @@ function ledgerEntries(round, from, to, repoRoot) {
     if (status === 'D') continue
     const entry = { round, path, added_lines: [], deleted_lines: [], renamed_from: status.startsWith('R') ? source : null }
     const pathspec = (value) => `:(literal)${value}`
-    const hunks = git([...diffArgs, '--unified=0', '--src-prefix=a/', '--dst-prefix=b/', from, to, '--',
-      ...(renamed ? [pathspec(source)] : []), pathspec(path)], repoRoot)
+    const hunks = diff(['--unified=0', '--src-prefix=a/', '--dst-prefix=b/', from, to, '--',
+      ...(renamed ? [pathspec(source)] : []), pathspec(path)])
     for (const line of hunks.split('\n').filter((text) => text.startsWith('@@ '))) {
       const hunk = /^@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@/.exec(line)
       if (!hunk) throw new Refusal(`unparseable hunk header ${JSON.stringify(line)} between ${from} and ${to}`)

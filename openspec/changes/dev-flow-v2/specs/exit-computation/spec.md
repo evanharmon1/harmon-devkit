@@ -170,11 +170,14 @@ assertions against repository and run evidence, recording any correction and
 its evidence. When history is intact and readable, every finding SHALL get an
 origin: proven, or decided as the latest round whose fix could have introduced
 it. The evaluator SHALL mark a decided origin with a `provenance_reason` that a
-proven origin never carries. An assertion SHALL remain `unverified` only when
-history is missing, grafted, in conflict with the change ledger or with itself,
-or not completely reported by Git; it then retains its adjudicated priority for
-gating and is excluded from predicates that require verified provenance without
-disappearing from total counts.
+proven origin never carries. The change ledger and the evaluator SHALL take what
+a fix changed from the same diffs, without settings that hide a moved submodule
+and, with Git 2.41 or newer, without the marks of a `.gitattributes` file; with
+an older Git those marks still count. An assertion SHALL remain
+`unverified` only when history is missing, grafted, in conflict with the change
+ledger or with itself, or not completely reported by Git; it then retains its
+adjudicated priority for gating and is excluded from predicates that require
+verified provenance without disappearing from total counts.
 
 #### Scenario: A finding claims original provenance on round-one code
 
@@ -206,6 +209,12 @@ disappearing from total counts.
 - **WHEN** a finding claims `repeat-of` a finding whose disposition changed code, or claims `supersedes`
 - **THEN** the claim is verified only if the origin of its line, mapped back through the later rounds, is proven to be, in the same file, the fix of any finding that verified `repeat-of` links join to the named one, and is otherwise corrected to `new` with the reason recorded
 - **AND** a `repeat-of` a finding that was left open is tried first against such a fix from that finding's round or later, and then as an unresolved repeat of an unchanged line
+
+#### Scenario: A finding claims to repeat a finding of the other stage
+
+- **WHEN** a finding claims `repeat-of` or `supersedes` a finding held by a pass of the run's other confidence stage that was receipted before the claim's own pass
+- **THEN** the claim is corrected to `new`, never counts as a repeat after a fix, and the recorded reason holds the claim and that finding's stage and round
+- **AND** a claim on an id that neither an earlier round of its own stage nor such a pass of the other one holds is marked unverified
 
 #### Scenario: Unreadable or incomplete history prevents mechanical attribution
 

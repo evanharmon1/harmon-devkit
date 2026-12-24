@@ -893,6 +893,7 @@ function assembleLogicalRounds(stage, validPasses, adjudications, resolvedStage,
           stage,
           finder: p.payload.finder,
           reviewedHead: p.envelope.head,
+          receiptSeq: p.receiptSeq,
           adjudicated_priority: entry ? entry.adjudicated_priority : null,
           disposition: entry ? entry.disposition : null,
         });
@@ -1033,8 +1034,20 @@ function isSafeRepoPath(filePath) {
   return filePath.split("/").every((seg) => seg !== "" && seg !== "." && seg !== "..");
 }
 
-function gitPlumbing(repoRoot, argv, { binary = false, input = undefined } = {}) {
-  const env = { ...process.env, GIT_NO_REPLACE_OBJECTS: "1" };
+// The settings of every `git diff` that writes a change-ledger row or decides an
+// origin, here, in run-record.mjs and in recover-retained-round.mjs. A setting
+// that hides a submodule, or an attribute that takes the text diff from a file,
+// would hide what a fix changed (harmon-devkit#2578), and one that adds context
+// would count unchanged lines; GIT_DIFF_OPTS even overrides --unified=0.
+// Attributes come from the empty tree, which Git knows without a stored object;
+// its id depends on the repository's hash. A Git before 2.41 ignores the variable.
+const LEDGER_DIFF = ["-c", "core.quotePath=false", "-c", "core.attributesFile=/dev/null", "diff", "--no-ext-diff", "--no-color", "--no-textconv",
+  "--ignore-submodules=none", "--submodule=short", "--inter-hunk-context=0"];
+const EMPTY_TREES = { 40: "4b825dc642cb6eb9a060e54bf8d69288fbee4904", 64: "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321" };
+const ledgerDiffEnv = (oid) => ({ GIT_ATTR_SOURCE: EMPTY_TREES[oid.length], GIT_ATTR_NOSYSTEM: "1", GIT_DIFF_OPTS: "" });
+
+function gitPlumbing(repoRoot, argv, { binary = false, input = undefined, extraEnv = {} } = {}) {
+  const env = { ...process.env, GIT_NO_REPLACE_OBJECTS: "1", ...extraEnv };
   for (const key of Object.keys(env)) {
     if (GIT_OVERRIDE_ENV_RE.test(key)) delete env[key];
   }
@@ -1222,10 +1235,9 @@ function checkPairNotRename(ctx, fromSha, toSha, sourcePath, destPath, sharesLin
   const key = `${fromSha}\0${toSha}\0${sourcePath}\0${destPath}`;
   if (ctx.renamePairChecks.has(key)) return ctx.renamePairChecks.get(key);
   const res = gitPlumbing(ctx.repoRoot, [
-    "-c", "core.quotePath=false",
-    "diff", "--no-ext-diff", "--no-color", "--no-textconv", "-M", "--name-status", "-z",
+    ...LEDGER_DIFF, "-M", "--name-status", "-z",
     fromSha, toSha, "--", `:(literal)${sourcePath}`, `:(literal)${destPath}`,
-  ]);
+  ], { extraEnv: ledgerDiffEnv(fromSha) });
   if (!res.ok || res.stderr !== "") {
     const failed = { status: "error" };
     ctx.renamePairChecks.set(key, failed);
@@ -1354,10 +1366,9 @@ function readStepNameStatus(ctx, fromSha, toSha) {
     return empty;
   }
   const res = gitPlumbing(ctx.repoRoot, [
-    "-c", "core.quotePath=false",
-    "diff", "--no-ext-diff", "--no-color", "--no-textconv", "--ignore-submodules=none", "-M", "--name-status", "-z",
+    ...LEDGER_DIFF, "-M", "--name-status", "-z",
     fromSha, toSha,
-  ]);
+  ], { extraEnv: ledgerDiffEnv(fromSha) });
   if (!res.ok) {
     const failed = { ok: false, reason: "could not read Git diff" };
     ctx.stepNameStatus.set(key, failed);
@@ -1426,14 +1437,10 @@ function readBlobDiffHunks(ctx, fromOid, toOid, algorithm = null) {
   if (fromOid === toOid) return [];
   const key = `${fromOid}\0${toOid}\0${algorithm ?? "default"}`;
   if (ctx.diffHunks.has(key)) return ctx.diffHunks.get(key);
-  const argv = [
-    "-c", "core.quotePath=false",
-    "diff", "--no-ext-diff", "--no-color", "--no-textconv", "--unified=0",
-    "--src-prefix=a/", "--dst-prefix=b/",
-  ];
+  const argv = [...LEDGER_DIFF, "--unified=0", "--src-prefix=a/", "--dst-prefix=b/"];
   if (algorithm) argv.push(`--diff-algorithm=${algorithm}`);
   argv.push(fromOid, toOid);
-  const res = gitPlumbing(ctx.repoRoot, argv);
+  const res = gitPlumbing(ctx.repoRoot, argv, { extraEnv: ledgerDiffEnv(fromOid) });
   const hunks = res.ok ? parseDiffHunks(res.stdout) : null;
   ctx.diffHunks.set(key, hunks);
   return hunks;
@@ -2241,8 +2248,9 @@ function findingsOfOneDefect(named, currentRound, allByStageId) {
   return [...members];
 }
 
-// `origin` is what verifyProvenance returned for the same finding.
-function verifyFingerprint(finding, allByStageId, ledger, gitContext, origin) {
+// `origin` is what verifyProvenance returned for the same finding; `otherStages`
+// holds the findings of the run's other stages by id, with stage, round and receiptSeq.
+function verifyFingerprint(finding, allByStageId, ledger, gitContext, origin, otherStages = new Map()) {
   const m = /^(repeat-of|supersedes):(.+)$/.exec(finding.fingerprint);
   if (!m) {
     if (finding.fingerprint !== "new") return { status: "unverified", value: finding.fingerprint, reason: "malformed fingerprint" };
@@ -2250,6 +2258,18 @@ function verifyFingerprint(finding, allByStageId, ledger, gitContext, origin) {
   }
   const [, , targetId] = m;
   const target = allByStageId.get(targetId);
+  // A stage's rounds and change ledger cannot prove a claim on another stage's
+  // finding, so such a claim is settled as "new" (harmon-devkit#2579). Only a pass
+  // receipted before the finding's own counts: retained-round recovery sees no
+  // later one, and its answer has to be the live run's.
+  const other = target ? undefined : otherStages.get(targetId);
+  if (other && other.receiptSeq < finding.receiptSeq) {
+    return {
+      status: "corrected",
+      value: "new",
+      reason: `cannot prove "${finding.fingerprint}": it names a finding of ${other.stage} round ${other.round}, and a claim is judged only against the ${finding.stage} stage's own rounds; corrected to "new"`,
+    };
+  }
   if (!target) return { status: "unverified", value: finding.fingerprint, reason: `referenced id "${targetId}" is not a known earlier finding` };
   if (target.round >= finding.round) {
     return { status: "unverified", value: finding.fingerprint, reason: `referenced id "${targetId}" is not from an earlier round` };
@@ -2385,7 +2405,7 @@ function verifyFingerprint(finding, allByStageId, ledger, gitContext, origin) {
   return { status: "corrected", value: "new", reason: `${unproven}${fixes.length > 0 ? "" : ": the named finding has no fix"}; corrected to "new"` };
 }
 
-function applyVerification(rounds, ledger, { repoRoot = null } = {}) {
+function applyVerification(rounds, ledger, { repoRoot = null, otherStages = new Map() } = {}) {
   const corrections = [];
   const allByStageId = new Map();
   for (const r of rounds) for (const f of r.findings) allByStageId.set(f.id, f);
@@ -2401,7 +2421,7 @@ function applyVerification(rounds, ledger, { repoRoot = null } = {}) {
         corrections.push({ finding_id: f.id, field: "provenance", asserted: f.provenance, corrected: pv.value, evidence: pv.reason });
       }
 
-      const fv = verifyFingerprint(f, allByStageId, ledger, gitContext, pv);
+      const fv = verifyFingerprint(f, allByStageId, ledger, gitContext, pv, otherStages);
       f.verifiedFingerprint = fv.value;
       f.fingerprintStatus = fv.status;
       f.fingerprintTargetDisposition = fv.targetDisposition || null;
@@ -4510,8 +4530,17 @@ async function main() {
   // The one current-epoch view every decision below reads; the trajectory,
   // verified findings, corrections and counts stay cumulative.
   const epochView = currentEpochView(epochBoundary, runDir.runRecord, args.stage, rounds, ancestryRetainedForVerification);
+  // Every receipted pass that validates counts, whether its slot counted in its
+  // own stage or not: the writers admit configured finders only, and the answer
+  // changes no priority and no exit.
+  const otherStages = new Map(
+    validPasses
+      .filter((p) => p.payload.stage !== args.stage)
+      .flatMap((p) => p.payload.findings.map((f) => [f.id, { stage: p.payload.stage, round: p.payload.round, receiptSeq: p.receiptSeq }])),
+  );
   const corrections = applyVerification(ancestryRetainedForVerification, ledger, {
     repoRoot: args["repo-root"] || null,
+    otherStages,
   });
 
   // The full (pre-ancestry-filter) trajectory, for a caller that reports
@@ -4789,6 +4818,8 @@ if (isMain) {
 }
 
 export {
+  LEDGER_DIFF,
+  ledgerDiffEnv,
   RECOVERY_PREFIX,
   recoveredRemediations,
   validatedIntegrationPasses,

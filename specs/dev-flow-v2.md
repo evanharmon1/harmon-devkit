@@ -380,7 +380,11 @@ where it can be tested:
   latest round whose fix could have introduced it. A line is decided where
   several origins are possible (swapped or duplicated lines, an ambiguous
   rename or copy) or where the round changed a file that is binary or too
-  large to compare. A finding with a path and no line is about the whole
+  large to compare. A file is binary by its content: the ledger and the trace
+  ignore the marks of a `.gitattributes` file, which takes Git 2.41 or newer
+  (with an older one the marks still count), and every setting that hides a
+  moved submodule. A mark in `.git/info/attributes` still counts.
+  A finding with a path and no line is about the whole
   path: it takes the latest round whose fix touched that path, and is a
   proven `original` when none did. Where the path is or contains a symbolic
   link, is not in the reviewed tree (deleted, renamed, mistyped, several
@@ -412,7 +416,13 @@ where it can be tested:
   after a fix. A `repeat-of` a finding that was left open is first tried
   against a fix of the defect from that finding's round or later, and then as
   an unresolved repeat of an unchanged line. A decided origin is no such
-  proof. Without a change ledger the claim stays `unverified`.
+  proof. Without a change ledger the claim stays `unverified`. A claim on a
+  finding of the run's other confidence stage, from a pass receipted before the
+  claim's own, is not traced, because a stage is judged only against its own
+  rounds: with or without a ledger it is `corrected` to `new`, and the reason
+  holds the claim and that finding's stage and round. An id that neither an
+  earlier round of the claim's own stage nor such a pass holds stays
+  `unverified`.
 - One fix commit per round, so "round N's fix" is one commit.
 - **Required test cases**, carried from these reviews: a finding on a line
   deleted by the fix; a finding on an unchanged helper exposed by a fix; a

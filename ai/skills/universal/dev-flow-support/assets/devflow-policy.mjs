@@ -61,8 +61,10 @@
 //        derived Tier could not be computed where it decides the implementer.
 //        A valid schema v3 policy still exits 3 (harmon-devkit#2261):
 //        its output is the `orchestration` and `run` scopes, every value a
-//        { value, source } pair, and full registry cross-validation, tier
-//        offsets and gates are not resolved yet (see resolveV3).
+//        { value, source } pair, and full registry cross-validation and tier
+//        offsets are not resolved yet (see resolveV3). Its gate tables are
+//        resolved (harmon-devkit#2265, see resolveV3Gates): a target the
+//        selected cadence names that is not in the Taskfile list exits 1.
 //        Its rigor follows the issue's Risk as of the orchestration's start
 //        (harmon-devkit#2262), reported under `run.risk` and `exceptions`.
 //        A stage entry point (resolveStagePolicy) stops on that as
@@ -2267,9 +2269,9 @@ export function resolveV2(doc, opts = {}) {
 // default_* value). An operator value records what it replaced under
 // `overrides`, so an operator instruction is always visible as one.
 //
-// Deliberately partial. Gates and the checker tier keys are reported exactly
-// as the file has them until #2263 and #2265. A v3 resolution always carries an
-// `indeterminate` entry, and the CLI exits 3 for it, never 0.
+// Deliberately partial. The checker tier keys are reported exactly as the file
+// has them until #2263. A v3 resolution always carries an `indeterminate`
+// entry, and the CLI exits 3 for it, never 0.
 //
 // Rigor follows the issue's Risk (harmon-devkit#2262, spec § "Rigor
 // resolution"). First match wins: an operator instruction for the issue, one
@@ -2307,7 +2309,17 @@ const V3_RIGOR_KEYS = new Set([
   "implementer_tier_bump", "tier_escalation", "description", "convergence",
 ]);
 const V3_RIGOR_REPORTED_KEYS = ["challenger_tier", "reviewer_tier", "integrator_tier", "effort", "implementer_tier_bump"];
-const V3_GATE_SETTING_TABLES = new Set(["cost", "reuse"]);
+// The [gates] entries that are not a cadence table. max_concurrent_full_gates
+// is #2502's scalar and is never read as one.
+const V3_GATE_SETTING_TABLES = new Set(["cost", "reuse", "max_concurrent_full_gates"]);
+const V3_GATE_MOMENTS = ["after_implement", "after_fix", "before_pr", "after_pr"];
+const V3_GATE_TARGET_KEYS = ["after_implement", "after_fix", "after_pr", "every_push", "docs_only"];
+const V3_GATE_REQUIRED_KEYS = [...V3_GATE_TARGET_KEYS, "before_pr", "targeted_tests", "fix_proof"];
+const V3_GATE_COST_CLASSES = ["light", "medium", "heavy"];
+// The schema leaves a cadence table's name free. One name is refused: assigned
+// to a plain object it sets the prototype instead of adding a key.
+const V3_REFUSED_CADENCE_NAME = "__proto__";
+const V3_NO_TARGET_LIST = "indeterminate: no Taskfile target list was supplied — gate slugs could not be checked";
 // Keys whose meaning moved in v3 (the spec's "What moves from schema v2"
 // table): refused with the new name rather than silently ignored.
 const V3_MOVED_KEYS = {
@@ -2332,8 +2344,8 @@ export const RISK_UNSET = "none";
 // (#2266) and the batch PR resolve the two thresholds it is compared with.
 const RISK_SAFEGUARDS = Object.freeze(["rigor", "alone_at_risk", "recommend_ultrareview_at_risk"]);
 const V3_INDETERMINATE =
-  "indeterminate: schema v3 is resolved for its orchestration and run scopes only — full registry cross-validation, " +
-  "tier offsets and gate semantics are not resolved yet (harmon-devkit#2263, #2265)";
+  "indeterminate: schema v3 is resolved for its orchestration and run scopes only — full registry cross-validation " +
+  "and tier offsets are not resolved yet (harmon-devkit#2263)";
 
 export function isV3Policy(doc) {
   return doc !== null && typeof doc === "object" && doc.schema_version === V3_POLICY_SCHEMA_VERSION;
@@ -2491,6 +2503,124 @@ function resolveV3Breadth(doc, pick, table, rounds, evidence, { warnings, except
   if (errors.length && (report !== "cli" || evidence === undefined || !validation.errors.length)) throw new PolicyError(errors.join("; "));
   validation.errors.push(...errors);
   return breadth;
+}
+
+// Schema v3 gates (harmon-devkit#2265, spec § "Gate cadence"). Every
+// [gates.<name>] cadence table is validated on every resolution, with
+// [gates.cost] and [gates.reuse]: a wrong structure is refused whichever table
+// the run selects, so a cadence without its secret scan never waits for the
+// level that reaches it. The reader sees no diff: for each moment it reports
+// the code list and the docs list, and the consumer that holds the diff picks.
+// The secret scan (every_push) is owed on every push, docs-only included, and
+// can never be listed for reuse. Cost class describes machine capacity only.
+// The full gate is the after_implement target, the one definition #2502's two
+// ceilings count, whatever its cost class.
+function v3GateTarget(value, where) {
+  if (typeof value !== "string" || !GATE_SLUG_RE.test(value)) {
+    throw new PolicyError(`${where} = ${JSON.stringify(value)} is not a bare Taskfile target slug (no spaces, slashes, or arguments allowed)`);
+  }
+}
+
+// Every target a cadence table names, with where it names it.
+function v3CadenceTargets(name, table) {
+  return [
+    ...V3_GATE_TARGET_KEYS.map((key) => [`[gates.${name}].${key}`, table[key]]),
+    ...table.before_pr.map((target, i) => [`[gates.${name}].before_pr[${i}]`, target]),
+  ];
+}
+
+function resolveV3Gates(doc, pick, taskTargets, { warnings, indeterminate, errors }) {
+  // Prototype-free, so every accepted table name is an ordinary key of it.
+  const cadences = Object.create(null);
+  for (const [name, table] of Object.entries(doc.gates)) {
+    if (V3_GATE_SETTING_TABLES.has(name)) continue;
+    if (!isPlainTable(table)) {
+      throw new PolicyError(`[gates].${name} is not a schema v3 gate table: v3 names its cadences [gates.<name>] and a rigor level selects one`);
+    }
+    const path = `[gates.${name}]`;
+    if (name === V3_REFUSED_CADENCE_NAME) throw new PolicyError(`${path} is not a cadence name: a cadence table cannot be named ${name}`);
+    checkV3Keys(table, new Set([...V3_GATE_REQUIRED_KEYS, "docs_only_paths"]), "gates", path);
+    for (const key of V3_GATE_REQUIRED_KEYS) {
+      if (!Object.hasOwn(table, key)) throw new PolicyError(`${path} is missing "${key}"`);
+    }
+    if (!Array.isArray(table.before_pr) || table.before_pr.length === 0 || new Set(table.before_pr).size !== table.before_pr.length) {
+      throw new PolicyError(`${path}.before_pr must be a non-empty array of distinct Taskfile targets`);
+    }
+    for (const [where, target] of v3CadenceTargets(name, table)) v3GateTarget(target, where);
+    if (typeof table.targeted_tests !== "boolean") throw new PolicyError(`${path}.targeted_tests must be a boolean`);
+    if (table.fix_proof !== "fail-then-pass") {
+      throw new PolicyError(`${path}.fix_proof must be "fail-then-pass", got ${JSON.stringify(table.fix_proof)}`);
+    }
+    // Absent means no diff is docs-only. A present list is held to the schema.
+    const paths = table.docs_only_paths;
+    if (paths !== undefined && (!Array.isArray(paths) || paths.length === 0 || new Set(paths).size !== paths.length ||
+      paths.some((p) => typeof p !== "string" || p.length === 0))) {
+      throw new PolicyError(`${path}.docs_only_paths must be a non-empty array of distinct non-empty strings when present`);
+    }
+    cadences[name] = table;
+  }
+  const cost = doc.gates.cost;
+  if (!isPlainTable(cost)) throw new PolicyError("schema v3 policy has no [gates.cost] table");
+  for (const [gate, costClass] of Object.entries(cost)) {
+    v3GateTarget(gate, "[gates.cost] key");
+    if (!V3_GATE_COST_CLASSES.includes(costClass)) {
+      throw new PolicyError(`[gates.cost].${gate} = ${JSON.stringify(costClass)} is not a cost class (${V3_GATE_COST_CLASSES.join(", ")})`);
+    }
+  }
+  const reuse = doc.gates.reuse ?? {};
+  if (!isPlainTable(reuse)) throw new PolicyError("[gates.reuse] must be a table");
+  for (const [gate, on] of Object.entries(reuse)) {
+    v3GateTarget(gate, "[gates.reuse] key");
+    // Listing is refused whatever the value: `false` today is one edit from `true`.
+    const scan = Object.keys(cadences).find((name) => cadences[name].every_push === gate);
+    if (scan !== undefined) {
+      throw new PolicyError(`[gates.reuse] lists "${gate}", the secret scan [gates.${scan}].every_push names: it reads the pushed history and is never reused`);
+    }
+    if (gate === "security" || gate.startsWith("security:")) {
+      throw new PolicyError(`[gates.reuse] lists "${gate}": security and every security: target are never reused`);
+    }
+    if (typeof on !== "boolean") throw new PolicyError(`[gates.reuse].${gate} must be a boolean`);
+  }
+
+  // An unknown target stops the run only where the selected cadence names it.
+  // Elsewhere it is a warning, so a dormant typo in the governing copy never
+  // refuses the change that repairs it.
+  const references = Object.entries(cadences).flatMap(([name, table]) => v3CadenceTargets(name, table).map((ref) => [name, ...ref]));
+  if (taskTargets instanceof Set) {
+    for (const [name, where, target] of references) {
+      if (taskTargets.has(target)) continue;
+      const message = `${where} = "${target}" is not an existing Taskfile target`;
+      if (name === pick.value) errors.push(message);
+      else warnings.push({ code: "gate-target-unknown", subject: where, message });
+    }
+    for (const [key, entries] of [["cost", cost], ["reuse", reuse]]) {
+      for (const gate of Object.keys(entries)) {
+        if (taskTargets.has(gate)) continue;
+        warnings.push({ code: "gate-target-unknown", subject: `[gates.${key}].${gate}`, message: `[gates.${key}] names "${gate}", which is not an existing Taskfile target` });
+      }
+    }
+  } else {
+    indeterminate.push(V3_NO_TARGET_LIST);
+  }
+  // One class for every gate the gate tables name, a cadence or the reuse
+  // table: a gate without an entry is heavy, so an unclassified gate is never
+  // admitted as a cheap one.
+  const unlisted = [...new Set([...references.map(([, , target]) => target), ...Object.keys(reuse)])].filter((gate) => !Object.hasOwn(cost, gate));
+  if (unlisted.length > 0) {
+    warnings.push({ code: "gate-cost-default", gates: unlisted, message: `[gates.cost] has no entry for ${unlisted.join(", ")}: resolved as heavy` });
+  }
+  const table = cadences[pick.value];
+  const selected = (value) => v3Entry(value, pick.source);
+  return {
+    table: pick,
+    ...v3TableEntries(table, pick.source),
+    docs_only_paths: v3Entry(table.docs_only_paths ?? [], Object.hasOwn(table, "docs_only_paths") ? pick.source : "default"),
+    moments: selected(Object.fromEntries(V3_GATE_MOMENTS.map((moment) => [moment, { code: [].concat(table[moment]), docs: [table.docs_only] }]))),
+    owed_every_push: selected([table.every_push]),
+    full_gate: selected(table.after_implement),
+    cost: v3Entry({ ...Object.fromEntries(unlisted.map((gate) => [gate, "heavy"])), ...cost }, "default"),
+    reuse: v3Entry(Object.keys(reuse).filter((gate) => reuse[gate]).sort(), "default"),
+  };
 }
 
 // The values a Risk input (the start value, a confirmed decrease) may take.
@@ -2757,6 +2887,8 @@ function v3RigorExceptions(doc, rigor, derived, risk) {
  * { implementer_family: "gpt", available: { "review-a": "gemini" } }.
  * Omission leaves availability indeterminate. An empty map means none usable.
  * registryDoc constrains selection to finders eligible for the stage.
+ * taskTargets (a Set of Taskfile target names) lets the gate tables be checked;
+ * without one that check is reported indeterminate (resolveV3Gates).
  * resolveMergeBase supplies the governing document and registry for merge-base resolution.
  */
 export function resolveV3(doc, opts = {}) {
@@ -2930,6 +3062,9 @@ export function resolveV3(doc, opts = {}) {
     if (typeof entry.value !== "string" || entry.value.length === 0) {
       throw new PolicyError(`[rigor.${level}] has no "${key}" pointer`);
     }
+    if (key === "gates" && entry.value === V3_REFUSED_CADENCE_NAME) {
+      throw new PolicyError(`gates = ${JSON.stringify(entry.value)} is not a cadence name (selected by ${entry.source === "derived" ? `[rigor.${level}]` : entry.source})`);
+    }
     const table = doc[key]?.[entry.value];
     if (!isPlainTable(table) || !Object.hasOwn(doc[key], entry.value) || (key === "gates" && V3_GATE_SETTING_TABLES.has(entry.value))) {
       throw new PolicyError(`[${key}.${entry.value}] is missing (selected by ${entry.source === "derived" ? `[rigor.${level}]` : entry.source})`);
@@ -2941,7 +3076,9 @@ export function resolveV3(doc, opts = {}) {
   const gatesPick = profile !== null && Object.hasOwn(profile, "gates")
     ? v3Entry(profile.gates, "profile")
     : v3Entry(rigorTable.gates, "derived");
-  const gatesTable = pointer("gates", gatesPick);
+  pointer("gates", gatesPick);
+  // The level's own pointer is checked even when a profile overrides it (#2435).
+  if (gatesPick.source === "profile") pointer("gates", v3Entry(rigorTable.gates, "derived"));
 
   const indeterminate = [
     V3_INDETERMINATE,
@@ -2956,6 +3093,7 @@ export function resolveV3(doc, opts = {}) {
   };
   const breadth = resolveV3Breadth(doc, breadthPick, breadthTable, roundsTable, opts.finderEvidence,
     { warnings, exceptions, indeterminate, rejected, validation, report: opts[V3_REPORT] });
+  const gates = resolveV3Gates(doc, gatesPick, opts.taskTargets, { warnings, indeterminate, errors: validation.errors });
   const budgetErrors = strategyBudgetErrors(strategyTable, breadthTable, breadthPick.value, { countLead: false });
   if (opts[V3_REPORT] === "candidate") validation.errors.push(...budgetErrors);
   else if (budgetErrors.length) throw new PolicyError(budgetErrors.join("; "));
@@ -2988,7 +3126,7 @@ export function resolveV3(doc, opts = {}) {
         full_gate_runs: v3FullGateRunsEntry,
       },
       breadth,
-      gates: { table: gatesPick, ...v3TableEntries(gatesTable, gatesPick.source) },
+      gates,
       roles: Object.fromEntries(V3_RIGOR_REPORTED_KEYS.filter((key) => Object.hasOwn(rigorTable, key)).map(rigorDerived)),
       risk: effectiveRisk.risk,
     },
@@ -4028,8 +4166,10 @@ function withCandidateFinders(governing, candidate, registryDoc) {
         "indeterminate: the branch policy is schema v3, whose registry checks cover only finders",
         ...(registryDoc === undefined ? ["indeterminate: no candidate registry supplied — candidate finder references were not checked"] : []),
         ...indeterminate,
+        // The branch's own gate targets: say so when no list could check them.
+        ...candidate.indeterminate.filter((e) => e === V3_NO_TARGET_LIST),
       ],
-      warnings: candidate.warnings.filter((w) => w.code === "finder-list-short"),
+      warnings: candidate.warnings.filter((w) => ["finder-list-short", "gate-target-unknown", "gate-cost-default"].includes(w.code)),
     },
   };
 }
@@ -4089,8 +4229,8 @@ export function stageRounds(resolution) {
 }
 
 // Hard registry errors take precedence over stage indeterminacy. A v3
-// resolution is accepted here but never operated: its finders, breadth, gates
-// and tiers are not resolved yet (V3_INDETERMINATE), and a stage reading the
+// resolution is accepted here but never operated: its registry checks and
+// tiers are not resolved yet (V3_INDETERMINATE), and a stage reading the
 // v2 fields of a v3 object would fail open — no `stages.integration.finders`
 // reads as "no Codex review required".
 export function requireStageResolution(resolution) {
@@ -4824,7 +4964,7 @@ export function readBranchPolicy(policyPath) {
 }
 
 // Report a v3 resolution (resolveV3). It always carries an indeterminate
-// entry, so it exits 3 until registry validation, tier offsets and gates land.
+// entry, so it exits 3 until registry validation and tier offsets land.
 function cliReportV3(resolved, args, branchCrossValidation) {
   const finderInputs = [
     ...(args.addFinders.length > 0 ? ["--add-finder"] : []),
@@ -4942,9 +5082,15 @@ function cliResolve(args) {
   const registrySupplied = registryDoc !== undefined;
   let resolved;
   let resolutionOptions;
+  // A v3 policy has its gate targets checked during resolution, whether it
+  // governs or is the branch copy under another base, so its list is read
+  // first. Two v2 documents read it afterwards, as before.
+  const v3TaskTargets = isV3Policy(doc) || isV3Policy(mergeBaseDoc)
+    ? readTaskTargets(args["task-targets"], args["taskfile-dir"]) : undefined;
   try {
     resolutionOptions = {
       [V3_REPORT]: "cli",
+      taskTargets: v3TaskTargets,
       rigor: args.rigor,
       rigorSource: args["rigor-source"],
       strategy: args.strategy,
@@ -4978,7 +5124,7 @@ function cliResolve(args) {
   let branchCrossValidation = resolved.branch_cross_validation ?? null;
   const v3 = resolved.policy_schema_version === V3_POLICY_SCHEMA_VERSION;
   const checkV2Branch = usesMergeBase && doc && !isV3Policy(doc) && args.registry;
-  const taskTargets = !v3 || checkV2Branch ? readTaskTargets(args["task-targets"], args["taskfile-dir"]) : null;
+  const taskTargets = v3TaskTargets !== undefined ? v3TaskTargets : readTaskTargets(args["task-targets"], args["taskfile-dir"]);
   if (checkV2Branch) {
     try {
       const candidate = resolveV2WithSources(doc, candidateOptions(doc, mergeBaseDoc, resolutionOptions));

@@ -1204,15 +1204,15 @@ time.sleep(120)\`, String(process.pid), pids], { stdio: 'ignore' }).unref();
       return path;
     };
     let attempts = 0;
-    const start = (mode, extra = {}) => {
+    const start = (mode, extra = {}, tool = ['--tool-repo', toolRepo, '--verifier-ref', 'v0.85.3-processes']) => {
       const dir = join(tmp, `processes-${attempts += 1}-${mode}`);
       const pids = join(dir, 'pids'), scratch = join(dir, 'tmp');
       mkdirSync(pids, { recursive: true }); mkdirSync(scratch);
-      return { pids, scratch, env: { ...env, TMPDIR: scratch, FIXTURE_RECOVERY: mode, FIXTURE_PIDS: pids, ...extra } };
+      return { pids, scratch, tool, env: { ...env, TMPDIR: scratch, FIXTURE_RECOVERY: mode, FIXTURE_PIDS: pids, ...extra } };
     };
-    const launcherArgs = (launcher) => [launcher, '--repo-root', ok.sRepo, '--tool-repo', toolRepo, '--verifier-ref', 'v0.85.3-processes',
+    const launcherArgs = (launcher, fixture) => [launcher, '--repo-root', ok.sRepo, ...fixture.tool,
       '--run', join(ok.sDir, 'run.json'), '--stage', 'review', '--round', '3', '--head', ok.h3];
-    const recover = (launcher, fixture, nodeArgs = []) => spawnSync(process.execPath, [...nodeArgs, ...launcherArgs(launcher)],
+    const recover = (launcher, fixture, nodeArgs = []) => spawnSync(process.execPath, [...nodeArgs, ...launcherArgs(launcher, fixture)],
       { cwd: ok.sRepo, env: fixture.env, encoding: 'utf8', timeout: 90_000, maxBuffer: 64 * 1024 * 1024 });
     const recorded = (fixture, names) => names.every((name) => existsSync(join(fixture.pids, name)));
     // A zombie has ended; only its parent has not collected it yet.
@@ -1231,9 +1231,9 @@ time.sleep(120)\`, String(process.pid), pids], { stdio: 'ignore' }).unref();
       assert.deepEqual(leftovers(fixture), [], `${label}: nothing is left in the temporary directory`);
     };
     // A loaded host can reach a short limit before the whole tree has started, so lengthen it until it has.
-    const recoverPastLimit = (launcher, mode, names) => {
+    const recoverPastLimit = (launcher, mode, names, extra, tool) => {
       for (const limit of [1500, 6000, 24_000]) {
-        const fixture = start(mode, { FIXTURE_LIMIT_MS: String(limit) });
+        const fixture = start(mode, { ...extra, FIXTURE_LIMIT_MS: String(limit) }, tool);
         const res = recover(launcher, fixture);
         if (recorded(fixture, names) || limit === 24_000) return { fixture, res, limit };
         assertAllEnded(fixture, readdirSync(fixture.pids), `${mode} before its tree started`);
@@ -1297,7 +1297,7 @@ time.sleep(120)\`, String(process.pid), pids], { stdio: 'ignore' }).unref();
     // A signal to the launcher alone reaches the group, and the launcher ends by that signal.
     // The engine is running by then, so the worker's snapshot exists and has to go too.
     const interruptLauncher = async (fixture, signal, ready, nodeArgs = []) => {
-      const launcher = spawn(process.execPath, [...nodeArgs, ...launcherArgs(prover)], { cwd: ok.sRepo, env: fixture.env, stdio: 'ignore' });
+      const launcher = spawn(process.execPath, [...nodeArgs, ...launcherArgs(prover, fixture)], { cwd: ok.sRepo, env: fixture.env, stdio: 'ignore' });
       const exited = new Promise((done) => launcher.once('exit', (code, by) => done({ code, by })));
       const deadline = performance.now() + 60_000;
       while (!ready() && launcher.exitCode === null && performance.now() < deadline) await new Promise((done) => setTimeout(done, 20));
@@ -1333,13 +1333,15 @@ time.sleep(120)\`, String(process.pid), pids], { stdio: 'ignore' }).unref();
       const fixture = start('holds-output');
       const log = join(fixture.pids, '../group-signals'), kills = join(tmp, 'record-group-signals.mjs');
       writeFileSync(log, '');
-      writeFileSync(kills, `import { appendFileSync } from 'node:fs';
+      // Only the worker's group counts; every Git call of the launcher leads one of its own.
+      writeFileSync(kills, `import { appendFileSync, readFileSync } from 'node:fs';
         const real = process.kill;
+        const isWorker = (pid) => { try { return Number(readFileSync(${JSON.stringify(join(fixture.pids, 'worker'))}, 'utf8')) === -pid; } catch { return false; } };
         process.kill = (pid, name) => {
           let answer = 'sent';
           try { return real.call(process, pid, name); }
           catch (error) { answer = error.code; throw error; }
-          finally { if (pid < 0) appendFileSync(${JSON.stringify(log)}, name + ' ' + answer + '\\n'); }
+          finally { if (isWorker(pid)) appendFileSync(${JSON.stringify(log)}, name + ' ' + answer + '\\n'); }
         };`);
       const outcome = await interruptLauncher(fixture, 'SIGTERM', () => readFileSync(log, 'utf8').includes('ESRCH'), ['--import', kills]);
       // The holder left the group on purpose, so the launcher does not reach it.
@@ -1373,19 +1375,251 @@ time.sleep(120)\`, String(process.pid), pids], { stdio: 'ignore' }).unref();
         import { syncBuiltinESMExports } from 'node:module';
         const real = cp.spawn;
         cp.spawn = (...args) => {
+          if (args[0] !== process.execPath) return real(...args);
           const held = [];
           try { for (;;) held.push(openSync('/dev/null')); } catch {}
           try { return real(...args); } finally { held.forEach((fd) => closeSync(fd)); }
         };
         syncBuiltinESMExports();`);
       const exhausted = start('never-ends');
-      const full = spawnSync('bash', ['-c', 'ulimit -n 256; exec "$@"', 'bash', process.execPath, '--import', exhaust, ...launcherArgs(prover)],
+      const full = spawnSync('bash', ['-c', 'ulimit -n 256; exec "$@"', 'bash', process.execPath, '--import', exhaust, ...launcherArgs(prover, exhausted)],
         { cwd: ok.sRepo, env: exhausted.env, encoding: 'utf8', timeout: 90_000 });
       assertAllEnded(exhausted, [], 'no descriptor left');
       assert.equal(full.status, 2);
       assert.match(full.stderr, /^prove-retained-origin: spawn .* EMFILE\n$/);
     }
     console.log('PASS: engine deadline, launcher bound, background child, SIGTERM/SIGINT/SIGHUP/SIGQUIT, output limit, and start failure leave no recovery process or directory; a slow recovery and one with an uncollected process complete');
+
+    // A Git call of the launcher that reaches its limit takes its transport process with it (harmon-devkit#2581).
+    // The ssh stand-in serves the first FIXTURE_SSH_SERVED connections and then hangs, together with a child of its own.
+    {
+      const standIn = join(tmp, 'ssh-stand-in.sh');
+      writeFileSync(standIn, `#!/usr/bin/env bash
+if [ "$FIXTURE_RECOVERY" = asks-terminal ]; then
+  if (: </dev/tty) 2>/dev/null; then echo "a terminal is available" >&2; else echo "Host key verification failed." >&2; fi
+  exit 255
+fi
+echo connection >>"$FIXTURE_PIDS/../connections"
+if [ "$(wc -l <"$FIXTURE_PIDS/../connections")" -eq "\${FIXTURE_SSH_REFUSED:-0}" ]; then echo "refused" >&2; exit 255; fi
+if [ "$(wc -l <"$FIXTURE_PIDS/../connections")" -le "$FIXTURE_SSH_SERVED" ]; then eval "exec \${!#}"; fi
+if [ "$FIXTURE_RECOVERY" = ignores-signals ]; then trap "" TERM INT; fi
+sleep 120 &
+echo $! >"$FIXTURE_PIDS/h.tmp"; mv "$FIXTURE_PIDS/h.tmp" "$FIXTURE_PIDS/helper"
+echo $$ >"$FIXTURE_PIDS/t.tmp"; mv "$FIXTURE_PIDS/t.tmp" "$FIXTURE_PIDS/transport"
+wait
+`, { mode: 0o755 });
+      for (const name of ['uploadpack.allowFilter', 'uploadpack.allowAnySHA1InWant']) sh('git', ['config', name, 'true'], toolBare);
+      const cloneFor = (name, url, ...options) => {
+        const path = join(tmp, name);
+        sh('git', ['clone', '-q', '--no-checkout', ...options, `file://${toolBare}`, path], tmp);
+        sh('git', ['remote', 'set-url', 'origin', url], path);
+        return path;
+      };
+      const overSsh = cloneFor('tools-over-ssh', `ssh://example.invalid${toolBare}`);
+      const blobless = cloneFor('tools-blobless', `ssh://example.invalid${toolBare}`, '--filter=blob:none');
+      const treeless = cloneFor('tools-treeless', `ssh://example.invalid${toolBare}`, '--filter=tree:0');
+      const ssh = (served) => ({ GIT_SSH_COMMAND: JSON.stringify(standIn), GIT_SSH_VARIANT: 'ssh', FIXTURE_SSH_SERVED: String(served) });
+      const names = ['helper', 'transport'];
+      const limited = variant('limited-git-prover.mjs', /^export const GIT_NETWORK_TIMEOUT_MS = 30_000$/m, 'export const GIT_NETWORK_TIMEOUT_MS = Number(process.env.FIXTURE_LIMIT_MS)');
+      for (const [label, call, served, tool, mode = 'hangs'] of [
+        ['default branch', 'ls-remote', 0, ['--tool-repo', overSsh]],
+        ['a transport that ignores signals', 'ls-remote', 0, ['--tool-repo', overSsh], 'ignores-signals'],
+        ['fetch', 'fetch', 1, ['--tool-repo', overSsh]],
+        ['release tag', 'ls-remote', 2, ['--tool-repo', overSsh, '--verifier-ref', 'v0.90.0']],
+        ['object read in a blobless clone', 'cat-file', 2, ['--tool-repo', blobless]],
+        ['listing in a clone without trees', 'ls-tree', 2, ['--tool-repo', treeless]],
+      ]) {
+        const { fixture, res, limit } = recoverPastLimit(limited, mode, names, ssh(served), tool);
+        assertAllEnded(fixture, names, label);
+        assert.equal(res.status, 2, res.stderr);
+        assert.equal(res.stdout, '');
+        assert.equal(res.stderr, `prove-retained-origin: git ${call} timed out after ${limit}ms\n`, label);
+      }
+      // A missing tree that the recovery does not need, here of an unused closure prefix, does not stop it.
+      {
+        const incomplete = cloneFor('tools-incomplete', toolBare);
+        sh('git', ['remote', 'set-url', 'origin', incomplete], incomplete);
+        const tree = execFileSync('git', ['mktree', '--missing'], { cwd: incomplete, env, encoding: 'utf8',
+          input: `${sh('git', ['ls-tree', 'main'], incomplete)}\n040000 tree ${'1'.repeat(40)}\t.agents\n` }).trim();
+        sh('git', ['update-ref', 'refs/heads/main', sh('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit-tree', '-p', 'main', '-m', 'incomplete', tree], incomplete)], incomplete);
+        const passes = (extra, label) => {
+          const fixture = start('hangs', { FIXTURE_LIMIT_MS: '10000', ...extra }, ['--tool-repo', incomplete]);
+          const res = recover(limited, fixture);
+          assertAllEnded(fixture, [], label);
+          assert.equal(res.status, 0, res.stderr);
+          assert.equal(JSON.parse(res.stdout).recovered_findings.length, 2);
+        };
+        passes({}, 'missing tree');
+        // The same in a partial clone, where reading that tree would start a download that hangs.
+        for (const [name, value] of [['core.repositoryFormatVersion', '1'], ['extensions.partialClone', 'origin'], ['remote.origin.promisor', 'true'], ['remote.origin.url', `ssh://example.invalid${incomplete}`]]) sh('git', ['config', name, value], incomplete);
+        passes(ssh(2), 'missing tree that could be downloaded');
+      }
+      // A listing whose download fails at once ends the recovery; no later call takes over and hangs.
+      {
+        const fixture = start('hangs', { FIXTURE_LIMIT_MS: '10000', FIXTURE_SSH_REFUSED: '3', ...ssh(2) }, ['--tool-repo', treeless]);
+        const res = recover(limited, fixture);
+        assertAllEnded(fixture, [], 'refused download of a tree');
+        assert.equal(res.status, 2);
+        assert.match(res.stderr, /^prove-retained-origin: git ls-tree failed \(exit \d+\): refused\n/);
+      }
+      // Git's own HTTP helper, connected to a server that never answers.
+      {
+        const { createServer } = await import('node:net');
+        let connections = 0;
+        const server = createServer((socket) => { connections += 1; socket.on('error', () => {}); });
+        await new Promise((done) => server.listen(0, '127.0.0.1', done));
+        const url = `http://127.0.0.1:${server.address().port}/tools.git`;
+        const overHttp = cloneFor('tools-over-http', url);
+        const helpers = () => spawnSync('ps', ['-A', '-o', 'pid=', '-o', 'args='], { encoding: 'utf8' }).stdout.split('\n').filter((line) => line.includes(url)).map((line) => parseInt(line, 10));
+        for (const limit of [1500, 6000, 24_000]) {
+          const fixture = start('hangs', { FIXTURE_LIMIT_MS: String(limit), no_proxy: '127.0.0.1' }, ['--tool-repo', overHttp]);
+          const res = recover(limited, fixture);
+          const left = helpers();
+          for (const pid of left) { try { process.kill(pid, 'SIGKILL'); } catch {} }
+          assert.deepEqual(left, [], 'no HTTP helper is left running');
+          assert.equal(res.stderr, `prove-retained-origin: git ls-remote timed out after ${limit}ms\n`);
+          // The launcher blocked this process, so its connection is reported only now.
+          await new Promise((done) => setTimeout(done, 50));
+          if (connections > 0) break;
+        }
+        assert.ok(connections > 0, 'the HTTP helper had connected');
+        server.close();
+      }
+      // A signal to the launcher ends the transport and removes the directory, and the launcher ends by that signal.
+      for (const [label, served, tool] of [
+        ['ls-remote', 0, ['--tool-repo', overSsh]],
+        ['fetch', 1, ['--tool-repo', overSsh]],
+        ['object read', 2, ['--tool-repo', blobless]],
+        ['listing', 2, ['--tool-repo', treeless]],
+      ]) for (const signal of ['SIGINT', 'SIGTERM']) {
+        const fixture = start('hangs', ssh(served), tool);
+        const outcome = await interruptLauncher(fixture, signal, () => recorded(fixture, names));
+        assertAllEnded(fixture, names, `${signal} during ${label}`);
+        assert.deepEqual(outcome, { code: null, by: signal }, `${signal} during ${label}`);
+      }
+      // So does one that arrives while no Git call is running: between two object reads, and during the cleanup.
+      const signalDuring = join(tmp, 'signal-during.mjs');
+      writeFileSync(signalDuring, `import fs from 'node:fs';
+        import { syncBuiltinESMExports } from 'node:module';
+        const name = process.env.FIXTURE_SIGNAL_DURING, real = fs[name];
+        fs[name] = (...args) => {
+          if (!process.env.FIXTURE_NO_SIGNAL) process.kill(process.pid, 'SIGTERM');
+          if (process.env.FIXTURE_REMOVAL_FAILS) throw new Error('EIO: the fixture refuses the removal');
+          return real(...args);
+        };
+        syncBuiltinESMExports();`);
+      for (const during of ['writeFileSync', 'rmSync']) {
+        const fixture = start('none', { FIXTURE_SIGNAL_DURING: during }, ['--tool-repo', toolRepo]);
+        const res = recover(prover, fixture, ['--import', signalDuring]);
+        assertAllEnded(fixture, [], `signal during ${during}`);
+        assert.equal(res.signal, 'SIGTERM', `signal during ${during}: ${res.stderr}`);
+      }
+      // A directory that cannot be removed hides neither the signal nor the first error.
+      for (const [label, extra, tag, signal, stderr] of [
+        ['a signal', {}, 'v0.90.0', 'SIGTERM', ''],
+        ['an earlier error', { FIXTURE_NO_SIGNAL: '1' }, 'v0.85.0-fail', null, 'prove-retained-origin: trusted verifier failed for review round 3 (exit 2); EIO: the fixture refuses the removal\n'],
+        ['no earlier error', { FIXTURE_NO_SIGNAL: '1' }, 'v0.90.0', null, 'prove-retained-origin: EIO: the fixture refuses the removal\n'],
+      ]) {
+        const fixture = start('none', { FIXTURE_SIGNAL_DURING: 'rmSync', FIXTURE_REMOVAL_FAILS: '1', ...extra }, ['--tool-repo', toolRepo, '--verifier-ref', tag]);
+        const res = recover(prover, fixture, ['--import', signalDuring]);
+        assert.deepEqual([res.signal, res.status, res.stderr], [signal, signal ? null : 2, stderr], `failed removal after ${label}`);
+      }
+      // Git has no terminal, so ssh cannot ask; its reason is kept and the way out is named.
+      {
+        const fixture = start('asks-terminal', ssh(0), ['--tool-repo', overSsh]);
+        const res = recover(prover, fixture);
+        assert.equal(res.status, 2);
+        assert.match(res.stderr, /^prove-retained-origin: git ls-remote failed \(exit 128\): Host key verification failed\.\n/);
+        assert.match(res.stderr, /; if ssh had to ask for a passphrase or about a new host key: recovery has no terminal for that; use an ssh agent, add the host to known_hosts, or log in over HTTPS\n$/);
+      }
+      console.log('PASS: at the limit and on SIGINT/SIGTERM no transport process or directory of a launcher Git call is left; ssh without a terminal names the way out');
+
+      // Both ways to call Git give the same result for the same call.
+      const stubBin = join(tmp, 'stub-git-bin'), emptyBin = join(tmp, 'empty-bin'), left = start('none');
+      mkdirSync(stubBin); mkdirSync(emptyBin);
+      // The first three arguments are the shared --no-replace-objects -C DIR.
+      writeFileSync(join(stubBin, 'git'), `#!/usr/bin/env bash
+case "$4" in
+  flood) printf '%s' "$5" >&2; head -c "$6" /dev/zero; if [ "$7" = stays ]; then exec sleep 5; fi ;;
+  waits) echo "progress" >&2; exec sleep 5 ;;
+  killed) echo "partial"; kill -9 $$ ;;
+  killed-with-helper) sleep 120 >/dev/null 2>&1 & echo $! >"$5"; kill -9 $$ ;;
+  output-held) ${JSON.stringify(process.execPath)} -e 'const held = require("node:child_process").spawn("sleep", ["120"], { detached: true, stdio: "inherit" }); require("node:fs").writeFileSync(process.argv[1], String(held.pid)); held.unref()' "$5" ;;
+  leaves-helper) sleep 120 >/dev/null 2>&1 & echo $! >${JSON.stringify(join(left.pids, 'helper'))}; echo done ;;
+esac
+`, { mode: 0o755 });
+      const binary = join(toolRepo, '../binary-blob');
+      writeFileSync(binary, Buffer.from([0xef, 0xbb, 0xbf, 0, 0xff, 0xfe, 10, 13, 10]));
+      const oid = tg('hash-object', '-w', binary);
+      const compare = `import assert from 'node:assert/strict';
+        const [, prover, repo, oid, head, first, stubBin, emptyBin, pidFile] = process.argv.slice(1);
+        const { gitRaw, gitInGroup } = await import(prover);
+        const outcome = async (call) => {
+          try { const { status, stdout, stderr } = await call(); return { status, stdout, stderr }; }
+          catch (error) { return { message: error.message }; }
+        };
+        const realPath = process.env.PATH, limit = 16 * 1024 * 1024, absent = '0'.repeat(39) + '1';
+        for (const [label, expected, path, args, options] of [
+          ['text', { status: 0 }, realPath, ['rev-parse', 'HEAD']],
+          ['bytes', { status: 0 }, realPath, ['cat-file', 'blob', oid], { encoding: 'buffer' }],
+          ['bytes as text', { status: 0 }, realPath, ['cat-file', 'blob', oid]],
+          ['allowed exit', { status: 128 }, realPath, ['cat-file', '-t', absent], { allow: [0, 128] }],
+          ['refused exit', /^git cat-file failed \\(exit 128\\): fatal: /, realPath, ['-c', 'core.quotePath=false', 'cat-file', '-t', absent]],
+          ['allowed exit without text', { status: 1 }, realPath, ['merge-base', '--is-ancestor', head, first], { allow: [0, 1] }],
+          ['refused exit without text', /^git merge-base failed \\(exit 1\\)$/, realPath, ['merge-base', '--is-ancestor', head, first]],
+          ['output at the limit', { status: 0 }, stubBin, ['flood', '', limit]],
+          ['both streams at the limit', { status: 0 }, stubBin, ['flood', 'abc', limit - 3]],
+          ['output over the limit', /^git flood failed \\(exit unknown\\): spawnSync git ENOBUFS$/, stubBin, ['flood', '', limit + 1, 'stays']],
+          ['both streams over the limit', /^git flood failed \\(exit unknown\\): abc$/, stubBin, ['flood', 'abc', limit - 2, 'stays']],
+          ['time limit', /^git waits timed out after 300ms$/, stubBin, ['waits'], { timeout: 300 }],
+          ['ended by a signal', /^git killed failed \\(exit unknown\\)$/, stubBin, ['killed']],
+          ['no Git', /^git status failed \\(exit unknown\\): spawnSync git ENOENT$/, emptyBin, ['status']],
+        ]) {
+          process.env.PATH = path;
+          const [one, other] = [await outcome(() => gitRaw(repo, args.map(String), options)), await outcome(() => gitInGroup(repo, args.map(String), options))];
+          if (expected instanceof RegExp) assert.match(one.message ?? '', expected, label);
+          else assert.equal(one.status, expected.status, label + ': ' + one.message);
+          assert.deepEqual(other, one, label);
+        }
+        process.env.PATH = stubBin + ':' + realPath;
+        assert.equal((await gitInGroup(repo, ['leaves-helper'])).stdout, 'done\\n');
+        const { readFileSync } = await import('node:fs');
+        const { spawnSync } = await import('node:child_process');
+        const state = () => spawnSync('ps', ['-o', 'stat=', '-p', readFileSync(pidFile, 'utf8').trim()], { encoding: 'utf8' }).stdout.trim();
+        const endHelper = () => { try { process.kill(Number(readFileSync(pidFile, 'utf8')), 'SIGKILL'); } catch {} };
+        // Git that something else killed did not finish, so its helper is ended.
+        await assert.rejects(gitInGroup(repo, ['killed-with-helper', pidFile]), /^Error: git killed-with-helper failed \\(exit unknown\\)$/);
+        const afterKill = state();
+        endHelper();
+        assert.match(afterKill, /^(Z.*)?$/, 'the helper of a killed Git is ended');
+        // Git has ended and its group is gone, but another session holds its output:
+        // the id is not signalled any more, and the limit is not followed by a grace period.
+        const kill = process.kill, sent = [];
+        process.kill = (pid, name) => {
+          let answer = 'sent';
+          try { return kill.call(process, pid, name); }
+          catch (error) { answer = error.code; throw error; }
+          finally { if (pid < 0) sent.push(name + ' ' + answer); }
+        };
+        for (const timeout of [1500, 6000, 24_000]) {
+          sent.length = 0;
+          const began = performance.now();
+          await assert.rejects(gitInGroup(repo, ['output-held', pidFile], { timeout }), { message: 'git output-held timed out after ' + timeout + 'ms' });
+          const extra = performance.now() - began - timeout;
+          endHelper();
+          if (sent[0] !== '0 ESRCH' && timeout < 24_000 && sent[0]?.startsWith('SIGTERM sent')) continue; // Git had not ended yet.
+          assert.deepEqual(sent, ['0 ESRCH'], 'a free id is not signalled');
+          assert.ok(extra < 4000, 'waited ' + extra + ' ms after the limit');
+          break;
+        }`;
+      const compared = spawnSync(process.execPath, ['--input-type=module', '-e', compare, 'compare', prover, toolRepo, oid, toolV2Commit, toolV1Commit, `${stubBin}:/usr/bin:/bin`, emptyBin, join(tmp, 'stub-helper-pid')], { cwd: tmp, env, encoding: 'utf8', timeout: 90_000 });
+      const stayed = running(left);
+      for (const name of stayed) process.kill(Number(readFileSync(join(left.pids, name), 'utf8')), 'SIGKILL');
+      assert.equal(compared.status, 0, compared.stderr);
+      // A helper that a finished call left behind on purpose is not the launcher's to end.
+      assert.deepEqual(stayed, ['helper']);
+      console.log('PASS: gitRaw and gitInGroup agree on bytes, text, exits, the output limit and error texts; a call that finished in time leaves its helper alone');
+    }
 
     // Ordinary publication starts no process at all. The hook records every start; the recovery is the positive control.
     const hook = join(tmp, 'record-process-starts.mjs'), starts = join(tmp, 'process-starts');
@@ -1394,7 +1628,7 @@ time.sleep(120)\`, String(process.pid), pids], { stdio: 'ignore' }).unref();
       import { syncBuiltinESMExports } from 'node:module';
       for (const name of ['spawn', 'spawnSync', 'execFile', 'execFileSync', 'exec', 'execSync', 'fork']) {
         const real = cp[name];
-        cp[name] = (...args) => { appendFileSync(process.env.PROCESS_STARTS, name + '\\n'); return real(...args); };
+        cp[name] = (...args) => { appendFileSync(process.env.PROCESS_STARTS, name + ' ' + args[0] + '\\n'); return real(...args); };
       }
       syncBuiltinESMExports();`);
     const countStarts = (args) => {
@@ -1413,7 +1647,7 @@ time.sleep(120)\`, String(process.pid), pids], { stdio: 'ignore' }).unref();
     assert.deepEqual(countStarts(['--input-type=module', '-e', ordinary, ok.sDir, ok.sRepo, ok.h1, roundOne]), [], 'ordinary publication starts no process');
     const recoveryStarts = countStarts([prover, '--repo-root', ok.sRepo, '--tool-repo', toolRepo, '--run', join(ok.sDir, 'run.json'),
       '--stage', 'review', '--round', '3', '--head', ok.h3]);
-    assert.equal(recoveryStarts.filter((name) => name === 'spawn').length, 1, 'a recovery starts exactly one worker');
+    assert.equal(recoveryStarts.filter((line) => line === `spawn ${process.execPath}`).length, 1, 'a recovery starts exactly one worker');
     console.log('PASS: ordinary publication starts no process');
   }
   {
@@ -2051,7 +2285,8 @@ exec '${realGit}' "$@"
     console.log('PASS: --redact-narrative emits exact deterministic narrative-only placeholders (including challenger attack_scenarios and null override) without touching retained bytes');
   }
 
-  // 5. Ambient global diff.interHunkContext=2 and --no-ext-diff/--no-textconv compatibility.
+  // 5. The ledger, the engine and the recovery ignore ambient diff settings: context
+  //    between hunks, an external diff and a textconv (harmon-devkit#2578).
   {
     const ihConfig = join(tmp, 'interhunk-gitconfig');
     writeFileSync(ihConfig, [
@@ -2116,11 +2351,27 @@ exec '${realGit}' "$@"
     const h2 = ihg('rev-parse', 'HEAD');
 
     const ihf2 = { id: `review-r2-${ihFinder}-1`, path: 'target.mjs', line: 29, class: 'hardening', provenance: 'original', fingerprint: 'new', priority: 'P2', recommended_disposition: 'defer', evidence: 'shifted under interHunkContext' };
-    assert.equal(ihRec(2, h2, [ihf2], 'defer').status, 0);
+    // Round 1's fix edited the lines around this one, not this one.
+    const ihBetween = { ...ihf2, id: `review-r2-${ihFinder}-2`, line: 2 };
+    assert.equal(ihRec(2, h2, [ihf2, ihBetween], 'defer').status, 0);
+    assert.deepEqual(read(join(ihDir, 'history.review.json')).map((e) => [e.path, e.added_lines, e.deleted_lines]), [['target.mjs', [1, 3, 7, 8, 9], [1, 3]]]);
     const ihRes = spawnSync(process.execPath, [prover, '--repo-root', ihRepo, '--tool-repo', toolRepo, '--run', join(ihDir, 'run.json'), '--stage', 'review', '--round', '2', '--head', h2], { cwd: ihRepo, env: ihEnv, encoding: 'utf8' });
     assert.equal(ihRes.status, 0, ihRes.stderr);
-    console.log('PASS: prover matches ambient run-record ledger diff.interHunkContext=2 and preserves --no-ext-diff/--no-textconv');
+    assert.deepEqual(JSON.parse(ihRes.stdout).projection.findingAttributions.map((a) => [a.provenance, a.provenance_status]), [['original', 'verified'], ['original', 'verified']]);
+    console.log('PASS: ledger, engine and recovery ignore diff.interHunkContext, an external diff and a textconv');
   }
+}
+// No fixture may outlive the suite: neither a recorded process nor one that names its directory.
+{
+  const alive = spawnSync('ps', ['-A', '-o', 'pid=', '-o', 'stat=', '-o', 'args='], { encoding: 'utf8' }).stdout.split('\n')
+    .map((line) => line.trim().split(/\s+/)).filter(([pid, state]) => pid && !state.startsWith('Z') && Number(pid) !== process.pid);
+  const fixtures = new Set(readdirSync(tmp).filter((name) => name.startsWith('processes-')).flatMap((name) => {
+    const pids = join(tmp, name, 'pids');
+    return readdirSync(pids).map((file) => readFileSync(join(pids, file), 'utf8').trim());
+  }));
+  assert.ok(fixtures.size > 0, 'the suite records its processes');
+  assert.deepEqual(alive.filter(([pid, , ...args]) => fixtures.has(pid) || args.join(' ').includes(tmp)), [], 'no fixture process is left at the end');
+  console.log('PASS: no process of the suite is left running');
 }
 JS
 
@@ -2439,5 +2690,51 @@ const swapThenReport = (label, engine) => {
   const published = r.publish('review', 2, head, r.projection('review', 2, head));
   assert.equal(published.status, 0, published.stderr);
   console.log('PASS: the reason of a decided origin is compared by publication and recovery, and a proven origin has none');
+}
+
+// 4. A repository that hides what a fix changed (harmon-devkit#2578): a moved
+//    submodule by either setting, and the lines of a text file by an attribute.
+for (const [label, hiddenBy] of [['hidden-config', 'diff.ignoreSubmodules'], ['hidden-modules', '.gitmodules']]) {
+  const r = newRun(label, 4);
+  const g = (...a) => sh('git', a, r.repo);
+  if (hiddenBy === '.gitmodules') r.commit({ '.gitmodules': '[submodule "vendor"]\n\tpath = vendor\n\turl = https://example.invalid/vendor\n\tignore = all\n' }, 'feat: ignore the submodule');
+  else g('config', hiddenBy, 'all');
+  mkdirSync(join(r.repo, 'vendor'));
+  g('update-index', '--add', '--cacheinfo', `160000,${'1'.repeat(40)},vendor`);
+  const [, major, minor] = /(\d+)\.(\d+)/.exec(g('version')).map(Number);
+  const readsMarks = major < 2 || (major === 2 && minor < 41);
+  if (readsMarks) console.log(`skipped: Git ${major}.${minor} does not know GIT_ATTR_SOURCE, so the text file of this round is not marked`);
+  r.commit({ '.gitattributes': readsMarks ? '' : '*.lock -diff\n', 'x.lock': 'one\ntwo\nthree\n' }, 'feat: hidden files');
+  r.record(1, [r.finding(1, 1, { path: 'x.lock', line: 2, class: 'correctness', priority: 'P1', recommended_disposition: 'fix' })], 'fix');
+  g('update-index', '--cacheinfo', `160000,${'2'.repeat(40)},vendor`);
+  r.commit({ 'x.lock': 'one\ntwo\nnew\nthree\n' }, 'fix: round 1');
+  assert.equal(g('diff', '--name-only', 'HEAD~1', 'HEAD'), 'x.lock', `${hiddenBy} hides the submodule`);
+  const [added, kept, moved] = [{ path: 'x.lock', line: 3 }, { path: 'x.lock', line: 4 }, { path: 'vendor' }].map((f, i) => r.finding(2, i + 1, f));
+  const head = r.record(2, [added, kept, moved], 'decline');
+  const facts = (f) => { const v = r.verified('verdict.json').get(f.id); return [v.provenance_status, v.verified_provenance, Boolean(v.provenance_reason)]; };
+  assert.deepEqual([added, kept, moved].map(facts), [['corrected', 'round:1', false], ['verified', 'original', false], ['corrected', 'round:1', true]]);
+  assert.deepEqual(read(join(r.dir, 'history.review.json')).map((e) => [e.path, e.added_lines, e.deleted_lines]), [['vendor', [1], [1]], ['x.lock', [3], []]]);
+
+  // Recovery computes the rows again, compares them with the stored ones, and
+  // gives the same origins. Its input is a round that was left open.
+  const files = ['verdict.json', 'verification.review.json'];
+  const original = files.map((f) => readFileSync(join(r.dir, f)));
+  for (const f of files) {
+    const doc = read(join(r.dir, f));
+    for (const v of [doc.verified_findings, ...(doc.rounds ?? []).map((x) => x.findings)].flat()) {
+      if ([added.id, kept.id, moved.id].includes(v.id)) Object.assign(v, { provenance_status: 'unverified', verified_provenance: 'original' });
+    }
+    put(join(r.dir, f), doc);
+  }
+  const recovered = r.recover(2, head);
+  assert.equal(recovered.status, 0, recovered.stderr);
+  assert.deepEqual(JSON.parse(recovered.stdout).projection.findingAttributions.map((a) => [a.id, a.provenance, a.provenance_status]),
+    [[added.id, 'round:1', 'corrected'], [kept.id, 'original', 'verified'], [moved.id, 'round:1', 'corrected']]);
+
+  files.forEach((f, i) => writeFileSync(join(r.dir, f), original[i]));
+  const published = r.publish('review', 2, head, r.projection('review', 2, head));
+  assert.equal(published.status, 0, published.stderr);
+  assert.equal(read(r.runFile).evidence_comments.at(-1).marker.round, 2);
+  console.log(`PASS: a round on a submodule hidden by ${hiddenBy}${readsMarks ? '' : ' and a marked text file'} is verified, recovered and published`);
 }
 JS
