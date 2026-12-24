@@ -2316,8 +2316,9 @@ const V3_GATE_MOMENTS = ["after_implement", "after_fix", "before_pr", "after_pr"
 const V3_GATE_TARGET_KEYS = ["after_implement", "after_fix", "after_pr", "every_push", "docs_only"];
 const V3_GATE_REQUIRED_KEYS = [...V3_GATE_TARGET_KEYS, "before_pr", "targeted_tests", "fix_proof"];
 const V3_GATE_COST_CLASSES = ["light", "medium", "heavy"];
-// A cadence table's name: lowercase words joined by hyphens, as a finder slug.
-const V3_CADENCE_NAME_RE = FINDER_SLUG_RE;
+// The schema leaves a cadence table's name free. One name is refused: assigned
+// to a plain object it sets the prototype instead of adding a key.
+const V3_REFUSED_CADENCE_NAME = "__proto__";
 const V3_NO_TARGET_LIST = "indeterminate: no Taskfile target list was supplied — gate slugs could not be checked";
 // Keys whose meaning moved in v3 (the spec's "What moves from schema v2"
 // table): refused with the new name rather than silently ignored.
@@ -2529,7 +2530,7 @@ function v3CadenceTargets(name, table) {
 }
 
 function resolveV3Gates(doc, pick, taskTargets, { warnings, indeterminate, errors }) {
-  // Prototype-free, and a name is a slug: no table name can escape the checks.
+  // Prototype-free, so every accepted table name is an ordinary key of it.
   const cadences = Object.create(null);
   for (const [name, table] of Object.entries(doc.gates)) {
     if (V3_GATE_SETTING_TABLES.has(name)) continue;
@@ -2537,7 +2538,7 @@ function resolveV3Gates(doc, pick, taskTargets, { warnings, indeterminate, error
       throw new PolicyError(`[gates].${name} is not a schema v3 gate table: v3 names its cadences [gates.<name>] and a rigor level selects one`);
     }
     const path = `[gates.${name}]`;
-    if (!V3_CADENCE_NAME_RE.test(name)) throw new PolicyError(`${path} is not a cadence name: use lowercase words joined by hyphens`);
+    if (name === V3_REFUSED_CADENCE_NAME) throw new PolicyError(`${path} is not a cadence name: a cadence table cannot be named ${name}`);
     checkV3Keys(table, new Set([...V3_GATE_REQUIRED_KEYS, "docs_only_paths"]), "gates", path);
     for (const key of V3_GATE_REQUIRED_KEYS) {
       if (!Object.hasOwn(table, key)) throw new PolicyError(`${path} is missing "${key}"`);
@@ -2601,9 +2602,10 @@ function resolveV3Gates(doc, pick, taskTargets, { warnings, indeterminate, error
   } else {
     indeterminate.push(V3_NO_TARGET_LIST);
   }
-  // One class for every gate any cadence names: a gate without an entry is
-  // heavy, so an unclassified gate is never admitted as a cheap one.
-  const unlisted = [...new Set(references.map(([, , target]) => target))].filter((gate) => !Object.hasOwn(cost, gate));
+  // One class for every gate the gate tables name, a cadence or the reuse
+  // table: a gate without an entry is heavy, so an unclassified gate is never
+  // admitted as a cheap one.
+  const unlisted = [...new Set([...references.map(([, , target]) => target), ...Object.keys(reuse)])].filter((gate) => !Object.hasOwn(cost, gate));
   if (unlisted.length > 0) {
     warnings.push({ code: "gate-cost-default", gates: unlisted, message: `[gates.cost] has no entry for ${unlisted.join(", ")}: resolved as heavy` });
   }
@@ -3060,7 +3062,7 @@ export function resolveV3(doc, opts = {}) {
     if (typeof entry.value !== "string" || entry.value.length === 0) {
       throw new PolicyError(`[rigor.${level}] has no "${key}" pointer`);
     }
-    if (key === "gates" && !V3_GATE_SETTING_TABLES.has(entry.value) && !V3_CADENCE_NAME_RE.test(entry.value)) {
+    if (key === "gates" && entry.value === V3_REFUSED_CADENCE_NAME) {
       throw new PolicyError(`gates = ${JSON.stringify(entry.value)} is not a cadence name (selected by ${entry.source === "derived" ? `[rigor.${level}]` : entry.source})`);
     }
     const table = doc[key]?.[entry.value];
@@ -4167,7 +4169,7 @@ function withCandidateFinders(governing, candidate, registryDoc) {
         // The branch's own gate targets: say so when no list could check them.
         ...candidate.indeterminate.filter((e) => e === V3_NO_TARGET_LIST),
       ],
-      warnings: candidate.warnings.filter((w) => w.code === "finder-list-short" || w.code === "gate-target-unknown"),
+      warnings: candidate.warnings.filter((w) => ["finder-list-short", "gate-target-unknown", "gate-cost-default"].includes(w.code)),
     },
   };
 }
@@ -4302,9 +4304,7 @@ function resolveMergeBase(opts) {
   // Checked first: an opted-in caller resolves a v3 merge base under v3.
   if (acceptsV3(opts.mergeBaseDoc, opts)) {
     refuseMixedV3(opts.mergeBaseDoc, { forOperating: false });
-    // A refusal here stops even the change that repairs it, so name the copy.
-    try { return { ...resolveV3(opts.mergeBaseDoc, { ...opts, registryDoc: opts.mergeBaseRegistryDoc }), source: "merge-base" }; }
-    catch (err) { throw err instanceof PolicyError ? new PolicyError(`in the merge-base copy: ${err.message}`) : err; }
+    return { ...resolveV3(opts.mergeBaseDoc, { ...opts, registryDoc: opts.mergeBaseRegistryDoc }), source: "merge-base" };
   }
   const mbDetection = detectShape(opts.mergeBaseDoc);
   if (mbDetection.shape === "v2") {
