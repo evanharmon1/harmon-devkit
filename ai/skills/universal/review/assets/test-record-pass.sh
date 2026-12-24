@@ -1418,7 +1418,7 @@ wait
       const overSsh = cloneFor('tools-over-ssh', `ssh://example.invalid${toolBare}`);
       const blobless = cloneFor('tools-blobless', `ssh://example.invalid${toolBare}`, '--filter=blob:none');
       const treeless = cloneFor('tools-treeless', `ssh://example.invalid${toolBare}`, '--filter=tree:0');
-      const ssh = (served) => ({ GIT_SSH_COMMAND: standIn, GIT_SSH_VARIANT: 'ssh', FIXTURE_SSH_SERVED: String(served) });
+      const ssh = (served) => ({ GIT_SSH_COMMAND: JSON.stringify(standIn), GIT_SSH_VARIANT: 'ssh', FIXTURE_SSH_SERVED: String(served) });
       const names = ['helper', 'transport'];
       const limited = variant('limited-git-prover.mjs', /^export const GIT_NETWORK_TIMEOUT_MS = 30_000$/m, 'export const GIT_NETWORK_TIMEOUT_MS = Number(process.env.FIXTURE_LIMIT_MS)');
       for (const [label, call, served, tool, mode = 'hangs'] of [
@@ -1613,10 +1613,11 @@ esac
           break;
         }`;
       const compared = spawnSync(process.execPath, ['--input-type=module', '-e', compare, 'compare', prover, toolRepo, oid, toolV2Commit, toolV1Commit, `${stubBin}:/usr/bin:/bin`, emptyBin, join(tmp, 'stub-helper-pid')], { cwd: tmp, env, encoding: 'utf8', timeout: 90_000 });
+      const stayed = running(left);
+      for (const name of stayed) process.kill(Number(readFileSync(join(left.pids, name), 'utf8')), 'SIGKILL');
       assert.equal(compared.status, 0, compared.stderr);
       // A helper that a finished call left behind on purpose is not the launcher's to end.
-      assert.deepEqual(running(left), ['helper']);
-      process.kill(Number(readFileSync(join(left.pids, 'helper'), 'utf8')), 'SIGKILL');
+      assert.deepEqual(stayed, ['helper']);
       console.log('PASS: gitRaw and gitInGroup agree on bytes, text, exits, the output limit and error texts; a call that finished in time leaves its helper alone');
     }
 
