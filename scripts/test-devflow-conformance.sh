@@ -1909,13 +1909,13 @@ fi
 echo "==> schema v3 resolves the gate cadence, cost and reuse tables (harmon-devkit#2265)"
 mkdir -p "$scratch/v3-gates"
 if node --input-type=module - "$support/devflow-policy.mjs" "$v3_base" "$fixtures/policy.toml" "$fixtures/task-targets.json" \
-    "$scratch/v3-gates" >"$scratch/v3-gates.log" 2>&1 <<'JS'
+    "$scratch/v3-gates" "$fixtures/agent-registry.json" >"$scratch/v3-gates.log" 2>&1 <<'JS'
 import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import path from "node:path";
-const [readerPath, v3Path, v2Path, targetsPath, scratch] = process.argv.slice(2);
+const [readerPath, v3Path, v2Path, targetsPath, scratch, registryPath] = process.argv.slice(2);
 const { readBranchPolicy, resolvePolicy, V3_SOURCES } = await import(pathToFileURL(readerPath));
 const v3 = readBranchPolicy(v3Path);
 const targets = new Set(JSON.parse(readFileSync(targetsPath, "utf8")));
@@ -2016,8 +2016,10 @@ const refusals = [
   ["a before_pr entry with a path", (t) => { t.before_pr = ["verify", "scripts/x.sh"]; }, '.before_pr[1] = "scripts/x.sh" is not a bare Taskfile target slug'],
   ["targeted_tests that is not a boolean", (t) => { t.targeted_tests = "yes"; }, ".targeted_tests must be a boolean"],
   ["an unknown fix_proof", (t) => { t.fix_proof = "fail-then-pas"; }, '.fix_proof must be "fail-then-pass", got "fail-then-pas"'],
-  ["docs_only_paths that is not a list", (t) => { t.docs_only_paths = "docs/**"; }, ".docs_only_paths must be an array of non-empty strings"],
-  ["an empty docs_only_paths entry", (t) => { t.docs_only_paths = [""]; }, ".docs_only_paths must be an array of non-empty strings"],
+  // docs_only_paths may be absent; a present list is held to the schema.
+  ...[["that is not a list", "docs/**"], ["with an empty entry", [""]], ["that is empty", []], ["with a repeated entry", ["docs/**", "docs/**"]]]
+    .map(([what, value]) => [`docs_only_paths ${what}`, (t) => { t.docs_only_paths = value; },
+      ".docs_only_paths must be a non-empty array of distinct non-empty strings when present"]),
   ["an unknown key", (t) => { t.round_code = "verify"; }, ' has unknown key "round_code"'],
 ];
 for (const [name, edit, needle] of refusals) {
@@ -2033,6 +2035,20 @@ assert.deepEqual(scalar.orchestration.max_concurrent_full_gates, { value: 2, sou
 assert.deepEqual(scalar.run.gates, gates);
 assert.throws(() => resolve((d) => { d.gates.max_concurrent_full_gates = 2; d.rigor.standard.gates = "max_concurrent_full_gates"; }), /\[gates\.max_concurrent_full_gates\] is missing/);
 console.log(`  ✓ ${refusals.length} cadence refusals hold in the selected and in an unselected table`);
+
+// One rule for a cadence table's name, as a table and as a pointer. A name
+// such as __proto__ would otherwise escape every check above.
+const named = (name) => (d) => {
+  Object.defineProperty(d.gates, name, { value: structuredClone(strict), enumerable: true, writable: true, configurable: true });
+};
+for (const name of ["__proto__", "my_cadence", "Strict", "a b"]) {
+  assert.throws(() => resolve(named(name)), (e) => e.message === `[gates.${name}] is not a cadence name: use lowercase words joined by hyphens`,
+    `a cadence table named ${name} is refused`);
+}
+assert.deepEqual(resolve((d) => { named("two-words")(d); d.rigor.standard.gates = "two-words"; }).run.gates.table.value, "two-words");
+assert.throws(() => resolve((d) => { d.rigor.standard.gates = "__proto__"; }), /gates = "__proto__" is not a cadence name \(selected by \[rigor\.standard\]\)/);
+assert.throws(() => resolve((d) => { d.profile.fleet.gates = "__proto__"; }, { profile: "fleet" }), /gates = "__proto__" is not a cadence name \(selected by profile\)/);
+console.log("  ✓ a cadence name is a slug: __proto__ is refused as a table and as a pointer");
 
 // Every named target is checked against the Taskfile list.
 const wrong = resolve((d) => { d.gates.default.after_fix = "lint:nope"; d.gates.default.before_pr = ["verify", "nope"]; });
@@ -2055,6 +2071,27 @@ const governed = resolve((d) => { d.gates.default.after_fix = "nope"; }, { merge
 assert.deepEqual(governed.cross_validation.errors, []);
 assert.deepEqual(governed.run.gates.after_fix.value, "check");
 assert.ok(governed.branch_cross_validation.errors.includes('[gates.default].after_fix = "nope" is not an existing Taskfile target'));
+// A branch's own v3 policy is checked whatever governs: a v3 base, a v2 base
+// or none. Its findings are advisory and never reach the governing result.
+const noListEntry = "indeterminate: no Taskfile target list was supplied — gate slugs could not be checked";
+const gateWarnings = (r) => r.branch_cross_validation.warnings.filter((w) => w.code.startsWith("gate-")).map((w) => `${w.code} ${w.subject}`);
+for (const [label, opts] of [["a v3 base", { mergeBaseDoc: doc() }], ["a v2 base", { mergeBaseDoc: readBranchPolicy(v2Path) }],
+  ["an absent base", { mergeBasePolicyAbsent: true }]]) {
+  const typo = resolve((d) => { d.gates.default.after_fix = "chekc"; }, opts);
+  assert.deepEqual(typo.branch_cross_validation.errors, ['[gates.default].after_fix = "chekc" is not an existing Taskfile target'], label);
+  const elsewhere = resolve(withStrict((d) => { d.gates.strict.after_pr = "nope"; d.gates.cost.gone = "light"; d.gates.reuse.missing = false; }), opts);
+  assert.deepEqual([elsewhere.branch_cross_validation.errors, gateWarnings(elsewhere)],
+    [[], ["gate-target-unknown [gates.strict].after_pr", "gate-target-unknown [gates.cost].gone", "gate-target-unknown [gates.reuse].missing"]], label);
+  const unchecked = resolvePolicy(doc(), { acceptSchemaV3: true, ...opts });
+  assert.ok(unchecked.branch_cross_validation.indeterminate.includes(noListEntry), `${label}: an unchecked branch says so`);
+  const clean = resolve(undefined, opts);
+  assert.deepEqual([clean.branch_cross_validation.errors, gateWarnings(clean), clean.branch_cross_validation.indeterminate.includes(noListEntry)],
+    [[], [], false], `${label}: a branch that names only known targets reports nothing`);
+}
+// A refusal of the governing copy says which copy it means.
+assert.throws(() => resolve(undefined, { mergeBaseDoc: doc(withStrict((d) => { delete d.gates.strict.every_push; })) }),
+  (e) => e.message === 'in the merge-base copy: [gates.strict] is missing "every_push"');
+console.log("  ✓ a branch's v3 policy gets its own target check under a v3, a v2 and an absent base");
 // The level's own pointer is checked under a profile that overrides it.
 assert.throws(() => resolve((d) => { d.rigor.standard.gates = "gone"; }, { profile: "fleet" }), /\[gates\.gone\] is missing \(selected by \[rigor\.standard\]\)/);
 console.log("  ✓ an unknown target is an error in the selected cadence and a warning elsewhere; no list is indeterminate");
@@ -2103,6 +2140,47 @@ cli("no-list", "check", [], 3, "cross-validation indeterminate: no Taskfile targ
 cli("unreadable-list", "check", ["--task-targets", path.join(scratch, "absent.json")], 3, "no Taskfile target list was supplied");
 cli("listed", "check", ["--task-targets", targetsPath], 3, 'full_gate="verify" (derived)');
 console.log("  ✓ the command line checks an included target, exits 1 on an unknown one and stays exit 3 otherwise");
+
+// The command line reads the list before either side resolves, so a branch's
+// v3 policy is checked under a v2 base and under none. The exit is the
+// governing policy's alone.
+const variant = (label, from, to) => {
+  const edited = text.replace(from, to);
+  assert.notEqual(edited, text, `${label}: the fixture edit applied`);
+  const file = path.join(scratch, `${label}.toml`);
+  writeFileSync(file, edited);
+  return file;
+};
+const branchReport = (label, args, wantStatus) => {
+  const run = spawnSync(process.execPath, [readerPath, "resolve", ...args, "--json"], { encoding: "utf8" });
+  assert.equal(run.status, wantStatus, `${label}: exit ${run.status}, want ${wantStatus}: ${run.stderr}`);
+  return JSON.parse(run.stdout).branch_cross_validation;
+};
+const typoFile = variant("branch-typo", 'after_fix       = "check"', 'after_fix       = "chekc"');
+const typoError = '[gates.default].after_fix = "chekc" is not an existing Taskfile target';
+const overV2 = ["--policy", typoFile, "--merge-base-policy", v2Path, "--merge-base-registry", registryPath];
+const listed = ["--task-targets", targetsPath];
+assert.deepEqual(branchReport("a typo over a v2 base", [...overV2, ...listed], 0).errors, [typoError]);
+assert.ok(branchReport("a typo over a v2 base, no list", overV2, 3).indeterminate.includes(noListEntry));
+assert.ok(branchReport("a typo over a v2 base, unreadable list", [...overV2, "--task-targets", path.join(scratch, "absent.json")], 3)
+  .indeterminate.includes(noListEntry));
+assert.deepEqual(branchReport("a typo over an absent base", ["--policy", typoFile, "--merge-base-policy-absent", ...listed], 3).errors, [typoError]);
+const dormantFile = variant("branch-dormant", 'security = "medium"', 'security = "medium"\ngone     = "light"');
+for (const [label, base, wantStatus] of [["a v3 base", ["--merge-base-policy", v3Path], 3],
+  ["a v2 base", ["--merge-base-policy", v2Path, "--merge-base-registry", registryPath], 0]]) {
+  const report = branchReport(`a dormant entry over ${label}`, ["--policy", dormantFile, ...base, ...listed], wantStatus);
+  assert.deepEqual([report.errors, report.warnings.filter((w) => w.code === "gate-target-unknown").map((w) => w.subject)], [[], ["[gates.cost].gone"]], label);
+  const cleanReport = branchReport(`a clean branch over ${label}`, ["--policy", v3Path, ...base, ...listed], wantStatus);
+  assert.deepEqual([cleanReport.errors, cleanReport.warnings.filter((w) => w.code.startsWith("gate-")), cleanReport.indeterminate.includes(noListEntry)],
+    [[], [], false], label);
+}
+// A cadence table named __proto__, as the TOML parser hands it over.
+const protoFile = path.join(scratch, "proto.toml");
+writeFileSync(protoFile, `${text}\n[gates.__proto__]\n${Object.entries(strict).map(([k, v]) => `${k} = ${JSON.stringify(v)}`).join("\n")}\n`);
+const proto = spawnSync(process.execPath, [readerPath, "resolve", "--policy", protoFile, ...listed], { encoding: "utf8" });
+assert.equal(proto.status, 1, `a __proto__ cadence table: exit ${proto.status}: ${proto.stderr}`);
+assert.ok(proto.stderr.includes("[gates.__proto__] is not a cadence name"), proto.stderr);
+console.log("  ✓ the command line checks a branch's v3 policy under a v2 base and under none, and refuses a __proto__ table");
 JS
 then
     cat "$scratch/v3-gates.log"

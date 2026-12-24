@@ -2316,6 +2316,9 @@ const V3_GATE_MOMENTS = ["after_implement", "after_fix", "before_pr", "after_pr"
 const V3_GATE_TARGET_KEYS = ["after_implement", "after_fix", "after_pr", "every_push", "docs_only"];
 const V3_GATE_REQUIRED_KEYS = [...V3_GATE_TARGET_KEYS, "before_pr", "targeted_tests", "fix_proof"];
 const V3_GATE_COST_CLASSES = ["light", "medium", "heavy"];
+// A cadence table's name: lowercase words joined by hyphens, as a finder slug.
+const V3_CADENCE_NAME_RE = FINDER_SLUG_RE;
+const V3_NO_TARGET_LIST = "indeterminate: no Taskfile target list was supplied — gate slugs could not be checked";
 // Keys whose meaning moved in v3 (the spec's "What moves from schema v2"
 // table): refused with the new name rather than silently ignored.
 const V3_MOVED_KEYS = {
@@ -2526,13 +2529,15 @@ function v3CadenceTargets(name, table) {
 }
 
 function resolveV3Gates(doc, pick, taskTargets, { warnings, indeterminate, errors }) {
-  const cadences = {};
+  // Prototype-free, and a name is a slug: no table name can escape the checks.
+  const cadences = Object.create(null);
   for (const [name, table] of Object.entries(doc.gates)) {
     if (V3_GATE_SETTING_TABLES.has(name)) continue;
     if (!isPlainTable(table)) {
       throw new PolicyError(`[gates].${name} is not a schema v3 gate table: v3 names its cadences [gates.<name>] and a rigor level selects one`);
     }
     const path = `[gates.${name}]`;
+    if (!V3_CADENCE_NAME_RE.test(name)) throw new PolicyError(`${path} is not a cadence name: use lowercase words joined by hyphens`);
     checkV3Keys(table, new Set([...V3_GATE_REQUIRED_KEYS, "docs_only_paths"]), "gates", path);
     for (const key of V3_GATE_REQUIRED_KEYS) {
       if (!Object.hasOwn(table, key)) throw new PolicyError(`${path} is missing "${key}"`);
@@ -2545,9 +2550,11 @@ function resolveV3Gates(doc, pick, taskTargets, { warnings, indeterminate, error
     if (table.fix_proof !== "fail-then-pass") {
       throw new PolicyError(`${path}.fix_proof must be "fail-then-pass", got ${JSON.stringify(table.fix_proof)}`);
     }
-    const paths = table.docs_only_paths ?? [];
-    if (!Array.isArray(paths) || paths.some((p) => typeof p !== "string" || p.length === 0)) {
-      throw new PolicyError(`${path}.docs_only_paths must be an array of non-empty strings`);
+    // Absent means no diff is docs-only. A present list is held to the schema.
+    const paths = table.docs_only_paths;
+    if (paths !== undefined && (!Array.isArray(paths) || paths.length === 0 || new Set(paths).size !== paths.length ||
+      paths.some((p) => typeof p !== "string" || p.length === 0))) {
+      throw new PolicyError(`${path}.docs_only_paths must be a non-empty array of distinct non-empty strings when present`);
     }
     cadences[name] = table;
   }
@@ -2592,7 +2599,7 @@ function resolveV3Gates(doc, pick, taskTargets, { warnings, indeterminate, error
       }
     }
   } else {
-    indeterminate.push("indeterminate: no Taskfile target list was supplied — gate slugs could not be checked");
+    indeterminate.push(V3_NO_TARGET_LIST);
   }
   // One class for every gate any cadence names: a gate without an entry is
   // heavy, so an unclassified gate is never admitted as a cheap one.
@@ -3052,6 +3059,9 @@ export function resolveV3(doc, opts = {}) {
   const pointer = (key, entry) => {
     if (typeof entry.value !== "string" || entry.value.length === 0) {
       throw new PolicyError(`[rigor.${level}] has no "${key}" pointer`);
+    }
+    if (key === "gates" && !V3_GATE_SETTING_TABLES.has(entry.value) && !V3_CADENCE_NAME_RE.test(entry.value)) {
+      throw new PolicyError(`gates = ${JSON.stringify(entry.value)} is not a cadence name (selected by ${entry.source === "derived" ? `[rigor.${level}]` : entry.source})`);
     }
     const table = doc[key]?.[entry.value];
     if (!isPlainTable(table) || !Object.hasOwn(doc[key], entry.value) || (key === "gates" && V3_GATE_SETTING_TABLES.has(entry.value))) {
@@ -4154,8 +4164,10 @@ function withCandidateFinders(governing, candidate, registryDoc) {
         "indeterminate: the branch policy is schema v3, whose registry checks cover only finders",
         ...(registryDoc === undefined ? ["indeterminate: no candidate registry supplied — candidate finder references were not checked"] : []),
         ...indeterminate,
+        // The branch's own gate targets: say so when no list could check them.
+        ...candidate.indeterminate.filter((e) => e === V3_NO_TARGET_LIST),
       ],
-      warnings: candidate.warnings.filter((w) => w.code === "finder-list-short"),
+      warnings: candidate.warnings.filter((w) => w.code === "finder-list-short" || w.code === "gate-target-unknown"),
     },
   };
 }
@@ -4290,7 +4302,9 @@ function resolveMergeBase(opts) {
   // Checked first: an opted-in caller resolves a v3 merge base under v3.
   if (acceptsV3(opts.mergeBaseDoc, opts)) {
     refuseMixedV3(opts.mergeBaseDoc, { forOperating: false });
-    return { ...resolveV3(opts.mergeBaseDoc, { ...opts, registryDoc: opts.mergeBaseRegistryDoc }), source: "merge-base" };
+    // A refusal here stops even the change that repairs it, so name the copy.
+    try { return { ...resolveV3(opts.mergeBaseDoc, { ...opts, registryDoc: opts.mergeBaseRegistryDoc }), source: "merge-base" }; }
+    catch (err) { throw err instanceof PolicyError ? new PolicyError(`in the merge-base copy: ${err.message}`) : err; }
   }
   const mbDetection = detectShape(opts.mergeBaseDoc);
   if (mbDetection.shape === "v2") {
@@ -5068,10 +5082,11 @@ function cliResolve(args) {
   const registrySupplied = registryDoc !== undefined;
   let resolved;
   let resolutionOptions;
-  // A governing v3 policy has its gate targets checked during resolution, so
-  // its list is read first. Any other shape reads it afterwards, as before.
-  const v3Governs = isV3Policy(usesMergeBase ? mergeBaseDoc : doc);
-  const v3TaskTargets = v3Governs ? readTaskTargets(args["task-targets"], args["taskfile-dir"]) : undefined;
+  // A v3 policy has its gate targets checked during resolution, whether it
+  // governs or is the branch copy under another base, so its list is read
+  // first. Two v2 documents read it afterwards, as before.
+  const v3TaskTargets = isV3Policy(doc) || isV3Policy(mergeBaseDoc)
+    ? readTaskTargets(args["task-targets"], args["taskfile-dir"]) : undefined;
   try {
     resolutionOptions = {
       [V3_REPORT]: "cli",
@@ -5109,7 +5124,7 @@ function cliResolve(args) {
   let branchCrossValidation = resolved.branch_cross_validation ?? null;
   const v3 = resolved.policy_schema_version === V3_POLICY_SCHEMA_VERSION;
   const checkV2Branch = usesMergeBase && doc && !isV3Policy(doc) && args.registry;
-  const taskTargets = v3 ? v3TaskTargets : readTaskTargets(args["task-targets"], args["taskfile-dir"]);
+  const taskTargets = v3TaskTargets !== undefined ? v3TaskTargets : readTaskTargets(args["task-targets"], args["taskfile-dir"]);
   if (checkV2Branch) {
     try {
       const candidate = resolveV2WithSources(doc, candidateOptions(doc, mergeBaseDoc, resolutionOptions));
