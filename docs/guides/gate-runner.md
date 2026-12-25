@@ -99,37 +99,48 @@ A gate is admitted when all of these hold.
    gate, fit inside this machine's cores and the memory left after the kept
    share. A slot states what its gate's class needs, and every runner counts
    that against the machine it sees itself.
-2. **Memory.** Available memory, less this gate's need, still leaves the kept
-   share.
-3. **Load.** The whole part of the 1 minute load average plus the gate's cores
-   does not exceed the machine's processors. The load belongs to the whole
-   machine, so it is set against the machine's processors and never against a
-   container's quota.
+2. **Memory.** Available memory, less what is taken off, less what the gate
+   asks for, still leaves the kept share.
+3. **Load.** The whole part of the 1 minute load average, plus what is taken
+   off, plus what the gate asks for, does not exceed the machine's processors.
+   The load belongs to the whole machine, so it is set against the machine's
+   processors and never against a container's quota.
 
-Memory and load are what see work that took no slot. Two rules apply to both:
+Memory and load are what see work that took no slot. Two rules say what a gate
+asks for and what is taken off:
 
-- **A medium or heavy gate also takes off what the held slots reserve.** Gates
+- **A gate asks for what its class needs, but never for more than half of the
+  machine.** For memory the machine is what is left after the kept share; for
+  the load it is the machine's processors. No machine is ever found all free,
+  so a class that fills a small machine can still start on it. The slots are
+  not changed by this: they count the full need, so such a class still runs
+  alone.
+- **A gate takes off what slots of its own size or smaller reserve.** Gates
   that start together have not used what they reserved yet, so it is not
-  free. A gate that already uses what it reserved is counted twice this way,
-  once in the slots and once in the reading, which errs on the safe side. A
-  light gate is measured against the readings as they are: it is too small to
-  matter there, and a push should not wait for memory that a running `verify`
-  reserved and already uses. The slots still count it like every other gate.
-- **A class as large as the machine, or larger, asks for the least.** Such a
-  gate never finds the whole machine free, so each reading asks for the least
-  it can: one idle processor, and the kept share of memory still available.
-  On four processors `verify` starts at a load of 3.5 and waits at 4.2. The
-  size is the machine's processors for the load, and total memory less the
-  kept share for memory.
+  free: two heavy gates count each other, and ten light gates do. A gate that
+  already uses what it reserved is counted twice this way, once in the slots
+  and once in the reading, which errs on the safe side. A slot that reserves
+  more than this gate's class needs is not taken off: a light or medium gate
+  does not wait for what a running `verify` reserved and already uses. A small
+  gate beside a large one is what the kept share is for.
+
+What that means with nothing held and the default share: the least available
+memory a gate starts with, and the load it starts below.
+
+| Machine | light | medium | heavy |
+|---|---|---|---|
+| 2 processors, 3900 MB | 1999 MB, load below 2 | 2438 MB, 2 | 2438 MB, 2 |
+| 4 processors, 11000 MB | 3774 MB, 4 | 5822 MB, 3 | 6875 MB, 3 |
+| 4 processors, 15900 MB | 4999 MB, 4 | 7047 MB, 3 | 9938 MB, 3 |
+| 6 processors, 15900 MB | 4999 MB, 6 | 7047 MB, 5 | 9938 MB, 4 |
+| 8 processors, 7900 MB | 2999 MB, 8 | 4938 MB, 7 | 4938 MB, 5 |
+| 28 processors, 48128 MB | 13056 MB, 28 | 15104 MB, 27 | 20224 MB, 25 |
 
 The kept share of memory is 25%. `DEVFLOW_GATE_KEEP_FREE` sets another share,
 from 0 up to but not including 1. A value outside that range is refused; it is
-never replaced by the default.
-
-On a small machine a gate whose need plus the kept share is almost all the
-memory may wait until its deadline, because that much is rarely available.
-The wait line shows the numbers. A lower `DEVFLOW_GATE_KEEP_FREE` is the way
-out.
+never replaced by the default. Where the memory of the table is rarely
+available on a machine, a lower share is the way out; the wait line shows the
+numbers.
 
 ### What is read
 
@@ -177,8 +188,8 @@ light. The runner does not correct for that. Measured cost is
 
 A gate whose class is as large as the whole machine, or larger, is not
 refused. It takes the whole machine in the slots, so it runs alone, and the
-runner says so. Its memory and load checks ask for the least, as described
-under "What admission checks".
+runner says so. Its memory and load checks ask for half of the machine, as
+described under "What admission checks".
 
 ## Waiting
 
@@ -187,8 +198,8 @@ when the reason changes or once a minute. A wait has a deadline, fixed when it
 starts: four hours by default, `--wait-max SECONDS` for another. At the
 deadline the runner ends with status 124 and the gate does not start. The
 first look always decides, also with `--wait-max 0`; another runner that is
-deciding at that moment is waited out for a few seconds first. Waiting runners
-have no order, so a heavy gate can be passed by light ones.
+deciding at that moment is waited out first, for about five seconds at most.
+Waiting runners have no order, so a heavy gate can be passed by light ones.
 
 | Exit status | Meaning |
 |---|---|
@@ -240,10 +251,11 @@ the outer one, and it leaves no slot record of its own.
 - A slot whose owner died is freed by the kernel. No process id and no clock
   is involved. A slot record that cannot be read blocks admission for as long
   as someone holds it, and the runner names the file.
-- A memory limit on a scope inside the machine is not read. The runner reads
-  the limit at the root of the control group tree it sees, which is the
-  container's own. A limit that systemd or another manager puts on a group
-  below that root does not lower the memory the runner counts.
+- A limit on a scope inside the machine is not read. The runner reads the
+  memory limit, the CPU quota and the processor set at the root of the control
+  group tree it sees, which is the container's own. A limit, a quota or a
+  processor set that systemd or another manager puts on a group below that
+  root does not lower the memory or the cores the runner counts.
 - Processor affinity set on the runner alone, as with `taskset`, is not read.
 - **Slots are counted against the container's own CPU quota**, also the slots
   of another container on a shared directory. While one container runs a

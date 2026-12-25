@@ -297,21 +297,19 @@ function refusal(need, machine, ledger, first) {
       return ["slots", `${ledger.held.length} held slot(s) take ${held(key)} of ${capacity[key]} ${unit}`];
     }
   }
-  // The live readings, which see work that took no slot. A class as large as
-  // the machine never finds all of it free, so it asks for the least instead:
-  // the kept share of memory still available, and one idle processor.
+  // The live readings, which see work that took no slot. Each asks for what
+  // the class needs, but never for more than half of the machine: no machine
+  // is ever found all free. A gate also takes off what slots of its own size
+  // or smaller reserve, since gates that start together have not used that
+  // yet. A small gate beside a large one is what the kept share is for.
   const { memory_available_mb: available, keep_mb: keep, load1: load, processors } = machine;
-  const memory = need.memory_mb < capacity.memory_mb ? need.memory_mb : 0;
-  const cores = need.cores < processors ? need.cores : 1;
-  // Gates that start together have not used what they reserved, so held slots
-  // are taken off too; a light gate is too small to matter there and is not
-  // made to wait for what a running gate reserved and already uses.
-  const reserved = (key) => (need === CLASSES.light ? 0 : held(key));
-  if (available !== null && available - reserved("memory_mb") - memory < keep) {
-    return ["memory", `${available} MB are available, ${reserved("memory_mb")} MB of it count as reserved, the gate asks for ${memory} MB and ${keep} MB stay free`];
+  const ask = (key, size) => Math.min(need[key], size / 2);
+  const off = (key) => ledger.held.reduce((sum, slot) => sum + (slot[key] <= need[key] ? slot[key] : 0), 0);
+  if (available !== null && available - off("memory_mb") - ask("memory_mb", capacity.memory_mb) < keep) {
+    return ["memory", `${available} MB are available, ${off("memory_mb")} MB of it count as reserved, the gate asks for ${ask("memory_mb", capacity.memory_mb)} MB and ${keep} MB stay free`];
   }
-  if (load !== null && processors !== null && Math.floor(load) + reserved("cores") + cores > processors) {
-    return ["load", `the load is ${load} on ${processors} processor(s), ${reserved("cores")} reserved core(s) count and the gate asks for ${cores}`];
+  if (load !== null && processors !== null && Math.floor(load) + off("cores") + ask("cores", processors) > processors) {
+    return ["load", `the load is ${load} on ${processors} processor(s), ${off("cores")} reserved core(s) count and the gate asks for ${ask("cores", processors)}`];
   }
   return null;
 }
