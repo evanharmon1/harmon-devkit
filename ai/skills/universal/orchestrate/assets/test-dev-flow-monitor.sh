@@ -1197,12 +1197,15 @@ terminal.outcome_transitions = [{ seq: 0, ...terminalOutcome, prev_digest: 'gene
   digest: chainDigest(terminalOutcome, 'genesis') }]
 save(runFile, terminal)
 rmSync(pointer)
+// The end of a run retires its pointer. That blocks nothing: with no other lane to name a revision there is no
+// watcher command, and the pull request is named as unwatched instead of being dropped.
 const unpinnedTerminal = invoke()
-assert.equal(unpinnedTerminal.status, 1, unpinnedTerminal.stdout + unpinnedTerminal.stderr)
+assert.equal(unpinnedTerminal.status, 0, unpinnedTerminal.stdout + unpinnedTerminal.stderr)
 assert.equal(JSON.parse(unpinnedTerminal.stdout).lanes.length, 1, unpinnedTerminal.stdout + unpinnedTerminal.stderr)
 assert.equal(JSON.parse(unpinnedTerminal.stdout).lanes[0].outcome, 'abandoned')
 assert.equal(JSON.parse(unpinnedTerminal.stdout).watcher, null)
-assert.match(unpinnedTerminal.stdout, /lacks a matching kickoff-pinned registry revision/)
+assert.deepEqual(JSON.parse(unpinnedTerminal.stdout).unwatched.map(entry => [entry.lane, entry.reason]),
+  [[JSON.parse(unpinnedTerminal.stdout).lanes[0].lane, 'no lane names a pinned registry revision, so there is no watcher command']])
 save(pointer, originalPointer)
 assert.equal(invoke().status, 0, 'terminal run with retained pin should remain watchable')
 save(runFile, run)

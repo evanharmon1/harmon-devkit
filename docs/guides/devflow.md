@@ -693,7 +693,8 @@ merge-base decode — resolves to the documented defaults below.
 
 **Consumers.** `devflow-policy.mjs` resolves and validates the table (from
 `v0.83.1`), and the `/orchestrate` session intake reads it for the defaults of
-its questions (`assets/intake.mjs`).
+its questions (`assets/intake.mjs`). The `/orchestrate` skill also reads
+`status_board_cadence_minutes` for the cadence of its status board.
 
 **Per-slate override contract.** Resolved `[session_defaults]` values supply
 the recommended intake defaults, and an operator's per-slate answer overrides
