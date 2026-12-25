@@ -10336,17 +10336,25 @@ while [ "$#" -gt 0 ]; do
 done
 if [ "$command" = check ]; then
     echo "check $state" >>"$RECIPE_LOG"
-    exit 0
+    echo '{"verdict":"findings"}'
+    exit 10
 fi
 echo "reserve $finder" >>"$RECIPE_LOG"
 [ "$finder" != "$REFUSE_FINDER" ] || exit 2
 STUB
-cat >"${recipe_tmp}/bin/gh" <<STUB
+cat >"${recipe_tmp}/bin/gh" <<'STUB'
 #!/usr/bin/env bash
-echo '{"state":"OPEN","isDraft":true,"headRefOid":"$recipe_head"}'
+echo "$RECIPE_PR"
 STUB
-chmod +x "${recipe_assets}/check-codex-cloud-review.sh" "${recipe_tmp}/bin/gh"
-run_reserve_recipe() { # $1 the block, $2 the finder whose reservation is refused
+cat >"${recipe_tmp}/bin/gh-write-broker.sh" <<'STUB'
+#!/usr/bin/env bash
+echo "$*" >>"$RECIPE_LOG"
+STUB
+chmod +x "${recipe_assets}/check-codex-cloud-review.sh" "${recipe_tmp}/bin/gh" \
+    "${recipe_tmp}/bin/gh-write-broker.sh"
+recipe_open_pr='{"state":"OPEN","isDraft":true,"headRefOid":"'"$recipe_head"'"}'
+recipe_pr="$recipe_open_pr"
+run_recipe() { # $1 the block, $2 the finder whose reservation is refused
     local run="$1"
     run="${run//<project-dir>\/<skills-dir>/${recipe_tmp}/project/skills}"
     run="${run//<installed integrate skill directory resolved in §2>/${recipe_tmp}/project/skills/integrate}"
@@ -10356,14 +10364,15 @@ run_reserve_recipe() { # $1 the block, $2 the finder whose reservation is refuse
     run="${run//<head>/$recipe_head}"
     (cd "${recipe_tmp}/repo" &&
         PATH="${recipe_tmp}/bin:$PATH" RECIPE_LOG="$recipe_log" REFUSE_FINDER="$2" \
+            RECIPE_PR="$recipe_pr" \
             bash -c "$run" 2>&1)
 }
 for refused in codex-cloud coderabbit-cloud; do
     : >"$recipe_log"
     codex_rc=0
-    codex_out="$(run_reserve_recipe "$codex_reserve_block" "$refused")" || codex_rc=$?
+    codex_out="$(run_recipe "$codex_reserve_block" "$refused")" || codex_rc=$?
     finder_rc=0
-    finder_out="$(run_reserve_recipe "$finder_reserve_block" "$refused")" || finder_rc=$?
+    finder_out="$(run_recipe "$finder_reserve_block" "$refused")" || finder_rc=$?
     if [ "$refused" = codex-cloud ]; then
         refused_rc=$codex_rc refused_out=$codex_out other_rc=$finder_rc other_out=$finder_out
         other_line="RESERVED coderabbit-cloud $recipe_head"
@@ -10378,17 +10387,41 @@ for refused in codex-cloud coderabbit-cloud; do
     [ "$(sort "$recipe_log" | tr '\n' ' ')" = 'reserve coderabbit-cloud reserve codex-cloud ' ] ||
         fail "each recipe must reserve its own finder once: $(cat "$recipe_log")"
 done
-# The per-finder check block is a later tool call too: nothing is left over
-# from the reservation's shell.
+# Every later per-finder step is a tool call of its own too: nothing is left
+# over from the reservation's shell.
 : >"$recipe_log"
-run_reserve_recipe "$finder_check_block" '' >/dev/null
+check_block_out="$(run_recipe "$finder_check_block" '')"
 [ "$(cat "$recipe_log")" = 'check .git/integrate-coderabbit-cloud/example/repo/7.json' ] ||
     fail "the per-finder check block must run alone against its finder's state: $(cat "$recipe_log")"
+grep -Fxq 'exit=10 {"verdict":"findings"}' <<<"$check_block_out" ||
+    fail "the per-finder check block must print the checker's exit code and answer: $check_block_out"
+trigger_commands="$(grep -o '`gh-write-broker.sh [a-z-]* --finder [^`]*`' "$integrator_md" | tr -d '`')"
+[ "$(wc -l <<<"$trigger_commands")" -eq 2 ] ||
+    fail "expected the two per-finder trigger commands: $trigger_commands"
+while IFS= read -r trigger_command; do
+    : >"$recipe_log"
+    run_recipe "$trigger_command" '' >/dev/null
+    [ "$(cat "$recipe_log")" = "$(cut -d' ' -f2 <<<"$trigger_command") --finder coderabbit-cloud --repo example/repo --pr 7" ] ||
+        fail "a trigger command must run in a fresh shell: $(cat "$recipe_log")"
+done <<<"$trigger_commands"
+# A closed or promoted pull request, or a moved head, says so and reserves no
+# line: the paragraph below makes that a stop for the whole pass.
+for recipe_pr in "${recipe_open_pr/OPEN/CLOSED}" "${recipe_open_pr/true/false}" \
+    "${recipe_open_pr/$recipe_head/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb}"; do
+    changed_rc=0
+    changed_out="$(run_recipe "$finder_reserve_block" '')" || changed_rc=$?
+    [ "$changed_rc" -ne 0 ] && ! grep -Fq RESERVED <<<"$changed_out" &&
+        grep -Fxq 'PR CHANGED: trigger nothing more' <<<"$changed_out" ||
+        fail "a changed pull request must stop with its line ($recipe_pr): rc=$changed_rc $changed_out"
+done
+recipe_pr="$recipe_open_pr"
 # What the agent does after that non-zero exit is prose, so it is pinned.
 trigger_all_text="$(sed -n "${trigger_all_line},/^\$/p" "$integrator_md" | tr '\n' ' ')"
 for required in 'as its own tool call: a non-zero exit ends that call only.' \
     'Trigger nothing for that finder, note its slug and exit code for §9' \
-    "**run the next finder's block**, then poll the triggered ones"; do
+    "**run the next finder's block**, then poll the triggered ones" \
+    'a required finder left out is a missing cycle, `blocked` and never clean' \
+    'Exit 19, or a PR not open, draft and on this head, stops the pass instead.'; do
     grep -Fq "$required" <<<"$trigger_all_text" ||
         fail "the with-push paragraph must carry on past a refused finder: missing '$required'"
 done
@@ -11133,11 +11166,11 @@ for (const [label, edit, trigger, head, before, after, verdict, incomplete, kind
 console.log(`collection step reproduces ${fixtures.length} fixtures and bounds ${rows.length} unbound snapshots: PASS`)
 NODE
 
-# harmon-devkit#1430: under with-push CI is read once, after the review, so CI
-# that settled green meanwhile lets the same pass report clean. Whether an agent
-# waits to read is prose (pinned below); what one read then yields is run here,
-# with the mapping and the collection step taken from the agent file.
-echo "==> with-push: CI is read once, after the cycles, and only green reads clean"
+# harmon-devkit#1430: under with-push CI is read again after the review, so CI
+# that settled green meanwhile lets the same pass report clean. Which read
+# counts is prose (pinned below); what that read then yields is run here, with
+# the mapping and the collection step taken from the agent file.
+echo "==> with-push: a second CI read replaces the first, and only green reads clean"
 node --input-type=module - "$repo_root" "$test_tmp" <<'NODE'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -11148,11 +11181,13 @@ const agent = fs.readFileSync(path.join(repo, 'ai/agents/integrator.md'), 'utf8'
 const withPush = agent.split('- **`with-push`** — after the primary rollup probe succeeds')[1]
   ?.split('\n\n')[0].replace(/\s+/g, ' ')
 for (const required of [
-  'That probe only proves access: keep nothing from it.',
-  'Read CI **once**, after §4 and before §5',
-  'One read, never a poll: a pending check stays `ci-pending`.',
-  "A failed read leaves `checks_json='[]'` and is never `clean`",
+  "After §4 and before §5, run this section's read, classifier and mapping once more on this head.",
+  'When the classifier answers `pass` or `fail`, that whole result (`checks_json`, `failed_required`, `checks_ready`) replaces the first;',
+  'otherwise (a failed read, or CI still pending) change nothing and wait no longer.',
 ]) assert.ok(withPush?.includes(required), `the with-push order must say: ${required}`)
+assert.ok(agent.split('## 5. Find what still needs a reply\n\n')[1]
+  ?.startsWith("Under `with-push`, section 3's second CI read comes now, before anything below.\n"),
+  '§5 must open by sending a with-push pass to the second CI read')
 
 function snippet(token) {
   const matches = [...agent.matchAll(/^ *```sh\n([\s\S]*?)^ *```/gm)].filter((block) => block[1].includes(token))
@@ -11175,8 +11210,9 @@ const fixture = JSON.parse(fs.readFileSync(path.join(repo,
 delete fixture.payload.collection
 const out = path.join(scratch, 'ci-read.json')
 
-// The §3 mapping over one rollup read; null is a read that failed.
-function mapped(bucket, status) {
+// One §3 read: the classifier's answer and the mapping's rows. A null bucket is
+// a read that failed, which leaves neither.
+function read(bucket, status) {
   const run = spawnSync('bash', ['-euc', `${mapping.replaceAll('<head>', fixture.head)}\nprintf '%s' "$checks_json"`], {
     encoding: 'utf8',
     env: {
@@ -11185,45 +11221,41 @@ function mapped(bucket, status) {
       classification: JSON.stringify({ status, required_contexts: ['build'], required_ids: ['11'] }),
     },
   })
-  return run.status === 0 ? JSON.parse(run.stdout) : null
+  return { status, checks: run.status === 0 ? JSON.parse(run.stdout) : null }
 }
+// The replacement rule pinned above.
+const counted = (first, second) =>
+  ['pass', 'fail'].includes(second.status) && second.checks ? second.checks : first.checks
 const validate = () => spawnSync(process.execPath, [validator, 'envelope', out], { encoding: 'utf8' })
-function collected(checks, verdict) {
+function collected(checks) {
   const doc = structuredClone(fixture)
   doc.payload.checks = checks
-  doc.payload.verdict = verdict
-  if (verdict !== 'clean') delete doc.payload.applied_dispositions
   fs.writeFileSync(out, JSON.stringify(doc))
   const run = spawnSync('bash', ['-euc', collect.replaceAll('<collection trigger from your brief>', 'stage-entry')], {
     encoding: 'utf8',
     env: { ...process.env, out_file: out, snapshot_head: doc.head, activity_before: 'a'.repeat(64), activity_after: 'a'.repeat(64) },
   })
   assert.equal(run.status, 0, run.stderr || run.stdout)
-  return JSON.parse(fs.readFileSync(out, 'utf8')).payload
-}
-function summary(payload) {
+  const { payload } = JSON.parse(fs.readFileSync(out, 'utf8'))
   return [payload.verdict, payload.collection.incomplete, payload.collection.next_action.kind]
 }
 
-const green = mapped('pass', 'pass')
-assert.deepEqual(green, [{ name: 'build', bucket: 'pass', run_id: '11', required: true }])
-assert.deepEqual(summary(collected(green, 'clean')), ['clean', [], 'continue'], 'green after the review reads clean')
+const pending = read('pending', 'indeterminate')
+const green = read('pass', 'pass')
+assert.deepEqual(green.checks, [{ name: 'build', bucket: 'pass', run_id: '11', required: true }])
+assert.deepEqual(collected(counted(pending, green)), ['clean', [], 'continue'], 'pending then green reads clean')
 assert.equal(validate().status, 0, validate().stdout)
 
-const pending = mapped('pending', 'indeterminate')
-assert.deepEqual(summary(collected(pending, 'clean')), ['pending', ['ci-pending'], 'wait'], 'still pending stays ci-pending')
+const failed = read(null, 'indeterminate')
+assert.equal(failed.checks, null, 'a failed rollup read maps nothing')
+assert.deepEqual(collected(counted(pending, failed)), ['pending', ['ci-pending'], 'wait'],
+  'pending then a failed read is not clean')
 assert.equal(validate().status, 0, validate().stdout)
 
-collected(mapped('fail', 'fail'), 'clean')
-assert.notEqual(validate().status, 0, 'a required failure is never clean')
+collected(counted(green, read('fail', 'fail')))
+assert.notEqual(validate().status, 0, 'green then a required failure is never clean')
 assert.match(validate().stdout + validate().stderr, /build is required but has bucket/)
-
-assert.equal(mapped(null, 'indeterminate'), null, 'a failed rollup read maps nothing')
-assert.deepEqual(summary(collected([], 'pending')), ['pending', ['read-failed'], 'wait'], 'a failed read names read-failed')
-assert.equal(validate().status, 0, validate().stdout)
-collected([], 'clean')
-assert.notEqual(validate().status, 0, 'no checks read is never clean')
-console.log('with-push single CI read reaches clean, ci-pending, a refused required failure and read-failed: PASS')
+console.log('with-push second CI read: clean once green, kept when it fails, never clean on a required failure: PASS')
 NODE
 
 echo "==> checker freshness refuses a stale ancestor for integrate assets"

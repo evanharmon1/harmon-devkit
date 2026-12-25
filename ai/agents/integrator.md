@@ -260,13 +260,12 @@ fails, an answer `jq` cannot read, or an order other than the two
   starts when the trigger is created, so posting during CI would consume the
   reviewer's promised post-CI response window.
 - **`with-push`** — after the primary rollup probe succeeds, request the
-  review with the push: reserve and trigger without waiting for CI. Both still have
+  review with the push: reserve and trigger without waiting for CI, and settle CI alongside the cycle. Both still have
   to end green and terminal-clean before the orchestrator's readiness gate
-  passes; only the ordering changed. That probe only proves access: keep nothing
-  from it. Read CI **once**, after §4 and before §5: the rollup, the classifier
-  and the mapping below, on this head. One read, never a poll: a pending check
-  stays `ci-pending`. A failed read leaves `checks_json='[]'` and is never
-  `clean`: `pending`, which §7 names `read-failed`.
+  passes; only the ordering changed.
+  After §4 and before §5, run this section's read, classifier and mapping once more on this head.
+  When the classifier answers `pass` or `fail`, that whole result (`checks_json`, `failed_required`, `checks_ready`)
+  replaces the first; otherwise (a failed read, or CI still pending) change nothing and wait no longer.
 
 `after-ci-first` is not a third order: on the PR's first head (no remediation
 push yet) it answers `after-ci`, and on every head a remediation push produced
@@ -473,8 +472,7 @@ order is `after-ci` and its `checks_ready` is not `true`**, skip this whole
 section. Report `codex_cycle: null` and move to §5 — under `after-ci`,
 triggering before CI settles would spend the reviewer's promised post-CI
 response window on an incomplete head, exactly what §3 already refuses to
-reserve for. Under `with-push` CI is never a reason to skip: the review is
-requested with the push.
+reserve for. Under `with-push` CI is never a reason to skip: the review is requested with the push.
 
 When the completed `after-ci` read instead reports a terminal failed or
 cancelled **required** check, report a `status: "blocked"` diagnostic carrying
@@ -603,8 +601,10 @@ cycles" gives it — and only then poll each one's `check` to its own terminal
 result. Run each finder's reservation block as its own tool call: a non-zero
 exit ends that call only. Trigger nothing for that finder, note its slug and
 exit code for §9, **run the next finder's block**, then poll the triggered
-ones (exit 19 still stops the pass). With codex-cloud alone, or under an
-`after-ci` order, nothing changes: drive the cycle exactly as written.
+ones; a required finder left out is a missing cycle, `blocked` and never clean
+("Per-finder cycles"). Exit 19, or a PR not open, draft and on this head, stops
+the pass instead. With codex-cloud alone, or under an `after-ci` order, nothing
+changes: drive the cycle exactly as written.
 
 **Compare the persisted `.run_id` with this run's before reusing any state.**
 Same-head attached state from ANOTHER run (or from before run scoping, which
@@ -1111,7 +1111,7 @@ fi
 pr_now="$(gh pr view <n> --repo "$repo" --json state,isDraft,headRefOid)" || exit
 jq -e --arg head "<head>" \
     '.state == "OPEN" and .isDraft == true and .headRefOid == $head' \
-    <<<"$pr_now" >/dev/null || exit
+    <<<"$pr_now" >/dev/null || { echo "PR CHANGED: trigger nothing more"; exit 1; }
 echo "RESERVED $slug <head>"
 ```
 
@@ -1138,12 +1138,12 @@ reservation for the next dispatch to reconcile.
 The trigger mechanism varies by finder — the trusted registry determines which:
 
 - **`review-comment` finders** (e.g. `coderabbit-cloud`): trigger via
-  `gh-write-broker.sh trigger --finder "$slug" --repo "$repo" --pr <n>`, which
+  `gh-write-broker.sh trigger --finder <finder slug> --repo <owner/repo> --pr <n>`, which
   resolves the trigger body from the trusted registry. Attach with
   `--trigger-id`.
 
 - **`requested-reviewer` finders** (e.g. `copilot-cloud`): trigger via
-  `gh-write-broker.sh request-review --finder "$slug" --repo "$repo" --pr <n>`.
+  `gh-write-broker.sh request-review --finder <finder slug> --repo <owner/repo> --pr <n>`.
   The broker outputs the ISO-8601 UTC timestamp of the request.
   Attach with `--requested-at <ISO8601>` (the timestamp the broker printed).
 
@@ -1154,6 +1154,7 @@ helper="<installed integrate skill directory resolved in §2>/assets/check-codex
 state_finder="$(git rev-parse --git-path "integrate-$slug/$repo/<n>.json")"
 check_exit=0
 check_out="$("$helper" check --state "$state_finder" --run-id "<run id>")" || check_exit=$?
+echo "exit=$check_exit $check_out"
 ```
 
 No `--actor-id` argument is needed when `--finder` was passed to `reserve` —
@@ -1164,6 +1165,7 @@ from its own `check_out`, the same way `codex_cycle` is built for codex-cloud.
 
 ## 5. Find what still needs a reply
 
+Under `with-push`, section 3's second CI read comes now, before anything below.
 **Read the review-activity fingerprint immediately before this section's
 fetch, every time you run it** (harmon-devkit#1897). §7's final snapshot
 compares it with a second read, so the value that counts is the one taken
