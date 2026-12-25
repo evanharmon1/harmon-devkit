@@ -501,7 +501,11 @@ moved="$tmp/moved-repo"
 moved_bin="$tmp/moved-bin"
 moved_flag="$tmp/moved-digest-fails"
 moved_ran="$tmp/moved-finder-ran"
-mkdir -p "$moved/scripts/lib" "$moved/src" "$moved_bin"
+moved_status_flag="$tmp/moved-status-fails"
+moved_pid="$tmp/moved-runner-pid"
+moved_tmpdir="$tmp/moved-tmpdir"
+moved_held="$tmp/moved-held"
+mkdir -p "$moved/scripts/lib" "$moved/src" "$moved_bin" "$moved_tmpdir"
 git init -q -b main "$moved"
 git -C "$moved" config user.email fixture@example.invalid
 git -C "$moved" config user.name 'Fixture Author'
@@ -522,8 +526,8 @@ printf 'committed\n' >"$moved/src/app.txt"
 git -C "$moved" commit -qam 'test: fixture change'
 moved_head="$(git -C "$moved" rev-parse HEAD)"
 
-# The git the cases see: it can make the pass's digest fail, or add a file
-# between the scope being resolved and the digest being taken.
+# The git the cases see: it can make the pass's digest or the status read after
+# it fail, or move the tree between the scope being resolved and that digest.
 cat >"$moved_bin/git" <<EOF
 #!/usr/bin/env bash
 case " \$* " in
@@ -532,9 +536,19 @@ case " \$* " in
         echo 'simulated git failure' >&2
         exit 128
     fi
+    if [ -n "\${MOVED_STATUS_FAILS:-}" ]; then : >"$moved_status_flag"; fi
+    ;;
+" status --porcelain "*)
+    if [ -e "$moved_status_flag" ]; then
+        echo 'simulated git failure' >&2
+        exit 128
+    fi
     ;;
 " rev-parse --verify HEAD ")
-    if [ -n "\${MOVED_EARLY:-}" ]; then printf 'early\n' >"$moved/src/early.txt"; fi
+    case "\${MOVED_EARLY:-}" in
+    file) printf 'early\n' >"$moved/src/early.txt" ;;
+    commit) "$(command -v git)" -C "$moved" commit -q --allow-empty -m 'test: moved early' ;;
+    esac
     ;;
 esac
 exec "$(command -v git)" "\$@"
@@ -543,8 +557,8 @@ chmod +x "$moved_bin/git"
 
 moved_reset() { # [clean] — the dirty tree every case starts from, or none
     git -C "$moved" reset -q --hard "$moved_head"
-    git -C "$moved" clean -qfdx
-    rm -f "$moved_flag" "$moved_ran"
+    git -C "$moved" clean -qffdx
+    rm -f "$moved_flag" "$moved_status_flag" "$moved_ran" "$moved_held" "$moved_tmpdir"/finder-answer.*
     [ "${1:-}" = clean ] || {
         printf 'changed\n' >"$moved/src/app.txt"
         printf 'notes\n' >"$moved/src/notes.txt"
@@ -567,21 +581,39 @@ exit $status_wanted
 EOF
     chmod +x "$moved_bin/copilot"
     moved_rc=0
-    (cd "$moved" && PATH="$moved_bin:$PATH" READONLY_SANDBOX_BWRAP=/nonexistent/bwrap \
-        ./scripts/finder-review.sh challenge copilot "$@") >"$tmp/moved.out" 2>"$tmp/moved.err" || moved_rc=$?
+    # The sh records its pid and becomes the runner, so a case can signal it.
+    # shellcheck disable=SC2016 # expanded by that sh
+    (cd "$moved" && PATH="$moved_bin:$PATH" TMPDIR="$moved_tmpdir" READONLY_SANDBOX_BWRAP=/nonexistent/bwrap \
+        sh -c 'echo $$ >"$0"; exec "$@"' "$moved_pid" ./scripts/finder-review.sh challenge copilot "$@") \
+        >"$tmp/moved.out" 2>"$tmp/moved.err" || moved_rc=$?
 }
-moved_refused() { # CASE
-    [ "$moved_rc" -eq 1 ] || fail "$1: exit $moved_rc, not 1: $(cat "$tmp/moved.err")"
+moved_nothing_held() { # CASE
+    [ -z "$(find "$moved_tmpdir" -name 'finder-answer.*')" ] || fail "$1: the held answer was left behind"
+}
+moved_stopped() { # EXIT CASE
+    [ "$moved_rc" -eq "$1" ] || fail "$2: exit $moved_rc, not $1: $(cat "$tmp/moved.err")"
+    [ ! -s "$tmp/moved.out" ] || fail "$2: a refused pass reported output: $(cat "$tmp/moved.out")"
+    moved_nothing_held "$2"
+}
+moved_refused() { # CASE — the tree changed
+    moved_stopped 1 "$1"
     grep -Fq 'the working tree changed during the pass' "$tmp/moved.err" ||
         fail "$1: the refusal did not say the tree changed: $(cat "$tmp/moved.err")"
     grep -Fq 'run the pass again' "$tmp/moved.err" || fail "$1: no way forward was offered"
-    [ ! -s "$tmp/moved.out" ] || fail "$1: a refused pass reported output: $(cat "$tmp/moved.out")"
+}
+moved_unread() { # CASE — the tree could not be read
+    moved_stopped 1 "$1"
+    grep -Fq 'the working tree could not be read' "$tmp/moved.err" ||
+        fail "$1: the refusal did not say the tree was unreadable: $(cat "$tmp/moved.err")"
+    grep -Fq 'No review counts' "$tmp/moved.err" || fail "$1: the refusal did not say no review counts"
+    ! grep -Fq 'run the pass again' "$tmp/moved.err" || fail "$1: a second run cannot help, but was advised"
 }
 printf 'P1 src/app.txt:1 — MARKER-FINDING\n  two  spaces\n\n\n' >"$tmp/moved.expected"
 moved_accepted() { # STUB_EXIT CASE
     [ "$moved_rc" -eq "$1" ] || fail "$2: exit $moved_rc, not $1: $(cat "$tmp/moved.err")"
     cmp -s "$tmp/moved.expected" "$tmp/moved.out" ||
         fail "$2: the answer did not come back byte for byte: $(cat "$tmp/moved.out")"
+    moved_nothing_held "$2"
 }
 
 # Status reads ' M src/app.txt' and '?? src/notes.txt' before and after both of
@@ -609,17 +641,56 @@ moved_run 0 "printf 'moved\n' >src/app.txt"
 moved_refused 'a clean tree without a flag that gets dirty'
 
 moved_reset
+moved_run 0 "git add src/app.txt" --uncommitted
+moved_refused 'a file staged during the pass, without an edit'
+
+moved_reset
 moved_run 0 ": >'$moved_flag'" --uncommitted
-moved_refused 'a digest that cannot be computed after the finder'
+moved_unread 'a digest that cannot be computed after the finder'
 moved_reset
 : >"$moved_flag"
 moved_run 0 : --uncommitted
-moved_refused 'a digest that cannot be computed before the finder'
+moved_unread 'a digest that cannot be computed before the finder'
 [ ! -e "$moved_ran" ] || fail "the finder ran over a tree whose digest could not be taken"
 moved_reset
-MOVED_EARLY=1 moved_run 0 : --uncommitted
+git init -q "$moved/nested"
+moved_run 0 : --uncommitted
+moved_unread 'a nested repository in the tree'
+[ ! -e "$moved_ran" ] || fail "the finder ran over a tree holding a nested repository"
+# Clean, so a failed status read looks exactly like the status that was resolved.
+moved_reset clean
+MOVED_STATUS_FAILS=1 moved_run 0 :
+moved_unread 'a status read that fails after the digest'
+[ ! -e "$moved_ran" ] || fail "the finder ran although the status could not be compared"
+
+moved_reset
+MOVED_EARLY=file moved_run 0 : --uncommitted
 moved_refused 'a file that appears between the scope and the digest'
 [ ! -e "$moved_ran" ] || fail "the finder ran over a manifest that no longer matched the tree"
+moved_reset
+MOVED_EARLY=commit moved_run 0 : --uncommitted
+moved_refused 'a commit between the scope and the digest'
+[ ! -e "$moved_ran" ] || fail "the finder ran although HEAD had left the resolved scope"
+moved_reset clean
+MOVED_EARLY=commit moved_run 0 :
+moved_refused 'a commit between a clean no-flag scope and the digest'
+[ ! -e "$moved_ran" ] || fail "the finder ran over a manifest missing that commit"
+
+# The answer is held in a file under TMPDIR: there during the pass, gone after
+# it however the pass ends.
+held_probe="find '$moved_tmpdir' -name 'finder-answer.*' >'$moved_held'"
+moved_reset
+moved_run 0 "$held_probe" --uncommitted
+moved_accepted 0 'a held answer, normal run'
+[ -s "$moved_held" ] || fail "no held answer was seen during a normal run, so the cases prove nothing"
+moved_reset
+moved_run 0 "$held_probe; printf 'moved\n' >src/app.txt" --uncommitted
+moved_refused 'a held answer, refusal'
+[ -s "$moved_held" ] || fail "no held answer was seen during a refused run"
+moved_reset
+moved_run 0 "$held_probe; kill -TERM \"\$(cat '$moved_pid')\"" --uncommitted
+moved_stopped 143 'a held answer, the runner interrupted'
+[ -s "$moved_held" ] || fail "no held answer was seen during an interrupted run"
 
 moved_reset
 moved_run 0 : --uncommitted

@@ -476,6 +476,8 @@ if ! command -v "$bin" >/dev/null 2>&1; then
     exit 1
 fi
 
+# HEAD as the resolver is about to see it: an --uncommitted scope keeps none.
+scope_head="$(git rev-parse --quiet --verify HEAD 2>/dev/null)" || scope_head=
 # Its one progress line goes to stderr: stdout is the finder's answer, which a
 # refused pass must leave empty.
 resolve_review_scope "$@" >&2
@@ -579,21 +581,28 @@ esac
 
 # A pass over the working tree (no target flag, or --uncommitted) is bound to
 # the tree's content and not only to HEAD (harmon-devkit#811): digested here and
-# again after the finder, whose answer is held until the two match. Not seen: an
-# edit made and undone between two looks. Nor further edits inside an already
-# dirty submodule, reachable only for a gitlink that .gitmodules does not name.
+# again after the finder, whose answer is held until the two match. The status
+# is digested too, so staging alone refuses, the safe side. Not seen: an edit
+# made and undone between two looks. Nor further edits inside an already dirty
+# submodule, reachable only for a gitlink that .gitmodules does not name.
 worktree_digest() {
     { git rev-parse --verify HEAD && git_status_porcelain &&
         git_diff_fixed --binary HEAD -- && collect_untracked_diff; } | git hash-object --stdin
 }
 refuse_moved_tree() {
-    echo "Refusing $slug's output: the working tree changed during the pass, or could not be read. Its result is discarded; run the pass again." >&2
+    echo "Refusing $slug's output: the working tree changed during the pass. Its result is discarded; run the pass again." >&2
+    exit 1
+}
+refuse_unread_tree() {
+    echo "Refusing $slug's output: the working tree could not be read; see the path or git error above. No review counts." >&2
     exit 1
 }
 tree_before=
 held_answer=
 if [ "$dry_run" != 1 ] && { [ -z "$target_kind" ] || [ "$target_kind" = uncommitted ]; }; then
-    tree_before="$(worktree_digest)" && [ "$(git_status_porcelain)" = "$review_status" ] || refuse_moved_tree
+    tree_before="$(worktree_digest)" && seen_head="$(git rev-parse --verify HEAD)" &&
+        seen_status="$(git_status_porcelain)" || refuse_unread_tree
+    [ "$seen_head" = "$scope_head" ] && [ "$seen_status" = "$review_status" ] || refuse_moved_tree
 fi
 
 # A failing diff is a refusal, never an empty one: `set -e` does not apply
@@ -920,7 +929,8 @@ if ! sandbox_verify; then
     exit 1
 fi
 if [ -n "$tree_before" ]; then
-    tree_after="$(worktree_digest)" && [ "$tree_after" = "$tree_before" ] || refuse_moved_tree
+    tree_after="$(worktree_digest)" || refuse_unread_tree
+    [ "$tree_after" = "$tree_before" ] || refuse_moved_tree
     cat "$held_answer"
 fi
 if [ "$TOOL" = agent ]; then
