@@ -2216,6 +2216,204 @@ else
     sed 's/^/    /' "$scratch/v3-gates.log" >&2
 fi
 
+# harmon-devkit#2266: [batch] and [stage.batch_pr] resolve with a source and the
+# spec's default, a bad value or a target above its hard cap is refused, and
+# the schema fixtures' batch cases get the schema's verdict from the reader too.
+echo "==> schema v3 batch limits (harmon-devkit#2266)"
+if node --input-type=module - "$support/devflow-policy.mjs" "$v3_base" "$fixtures/v3/cases.json" "$scratch" \
+    >"$scratch/v3-batch.log" 2>&1 <<'JS'
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { readFileSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+const [readerPath, v3Path, casesPath, scratch] = process.argv.slice(2);
+const { readBranchPolicy, resolvePolicy, PolicyError } = await import(pathToFileURL(readerPath));
+const v3 = readBranchPolicy(v3Path);
+const resolve = (edit = () => {}) => {
+  const doc = structuredClone(v3);
+  edit(doc);
+  return resolvePolicy(doc, { acceptSchemaV3: true });
+};
+const check = (name, body) => {
+  try {
+    body();
+    console.log(`  ✓ ${name}`);
+  } catch (error) {
+    console.log(`  ✗ ${name}: ${error.message.split("\n")[0]}`);
+    process.exitCode = 1;
+  }
+};
+const refused = (edit, message) => assert.throws(() => resolve(edit), (error) => error instanceof PolicyError && error.message === message, message);
+const values = (block) => Object.fromEntries(Object.entries(block).map(([key, entry]) => [key, entry.value]));
+const sources = (block) => [...new Set(Object.values(block).map((entry) => entry.source))];
+const DEFAULTS = {
+  target_issues: 5, target_hours: 24, max_issues: 15, max_hours: 72, max_fix_prs: 3,
+  alone_at_risk: "critical", single_issue: "direct", tip_ci: "build",
+};
+const PR_DEFAULTS = { min_other_families: 1, on_no_other_family: "disclose" };
+const LANDING = "every issue lands through its own pull request";
+
+check("every [batch] and batch PR key is reported with its source", () => {
+  const out = resolve();
+  assert.deepEqual([values(out.batch), sources(out.batch)], [DEFAULTS, ["default"]]);
+  assert.deepEqual([values(out.batch_pr), sources(out.batch_pr)], [PR_DEFAULTS, ["default"]]);
+});
+check("a repository's own values are the ones reported", () => {
+  const own = {
+    target_issues: 2, target_hours: 6, max_issues: 4, max_hours: 8, max_fix_prs: 0,
+    alone_at_risk: "high", single_issue: "direct", tip_ci: "full",
+  };
+  const out = resolve((d) => {
+    d.batch = own;
+    d.stage.batch_pr = { min_other_families: 0, on_no_other_family: "refuse", recommend_ultrareview_at_risk: "high" };
+  });
+  assert.deepEqual(values(out.batch), own);
+  assert.deepEqual(values(out.batch_pr), { min_other_families: 0, on_no_other_family: "refuse" });
+});
+// The reader takes the spec's default when any of these is absent, whatever
+// the schema requires.
+for (const [key, edit] of [
+  ["batch", (d) => { delete d.batch; }],
+  ["batch_pr", (d) => { delete d.stage.batch_pr; }],
+  ["min_other_families", (d) => { delete d.stage.batch_pr.min_other_families; }],
+  ["recommend_ultrareview_at_risk", (d) => { delete d.stage.batch_pr.recommend_ultrareview_at_risk; }],
+]) {
+  check(`an absent ${key} takes the spec's default`, () => {
+    const out = resolve(edit);
+    assert.deepEqual([values(out.batch), values(out.batch_pr)], [DEFAULTS, PR_DEFAULTS]);
+  });
+}
+check("an empty or partial [batch] is filled with the spec's defaults", () => {
+  assert.deepEqual(values(resolve((d) => { d.batch = {}; }).batch), DEFAULTS);
+  assert.deepEqual(values(resolve((d) => { d.batch = { tip_ci: "none" }; }).batch), { ...DEFAULTS, tip_ci: "none" });
+});
+
+for (const [target, cap] of [["target_issues", "max_issues"], ["target_hours", "max_hours"]]) {
+  const at = (table) => (d) => { d.batch = table; };
+  const above = (targetValue, capValue) => `[batch].${target} = ${targetValue} is above its hard cap [batch].${cap} = ${capValue}`;
+  const fallback = " (the spec's default)";
+  check(`${target} may equal ${cap} and may not pass it`, () => {
+    resolve(at({ [target]: 7, [cap]: 7 }));
+    refused(at({ [target]: 8, [cap]: 7 }), above(8, 7));
+    resolve(at({ [target]: 2, [cap]: 3 }));
+  });
+  check(`${target} and ${cap} are compared after defaults, and the defaulted side is named`, () => {
+    resolve(at({ [cap]: DEFAULTS[target] }));
+    refused(at({ [cap]: DEFAULTS[target] - 1 }), above(`${DEFAULTS[target]}${fallback}`, DEFAULTS[target] - 1));
+    resolve(at({ [target]: DEFAULTS[cap] }));
+    refused(at({ [target]: DEFAULTS[cap] + 1 }), above(DEFAULTS[cap] + 1, `${DEFAULTS[cap]}${fallback}`));
+  });
+}
+
+const RISKS = "one of trivial, low, medium, high, critical";
+for (const [table, key, want, bad] of [
+  ["batch", "target_issues", "an integer >= 1", [0, -1, 1.5, "5", true]],
+  ["batch", "target_hours", "an integer >= 1", [0, -1, 1.5, "24"]],
+  ["batch", "max_issues", "an integer >= 1", [0, -1, 15.5, "15"]],
+  ["batch", "max_hours", "an integer >= 1", [0, -1, 72.5, "72"]],
+  ["batch", "max_fix_prs", "an integer >= 0", [-1, 0.5, "3"]],
+  ["batch", "alone_at_risk", RISKS, ["severe", "none", 3]],
+  ["batch", "single_issue", "one of direct", ["driect", "", ["direct"]]],
+  ["batch", "tip_ci", "one of none, build, full", ["always", "Build", ""]],
+  ["stage.batch_pr", "min_other_families", "an integer >= 0", [-1, 1.5, "1"]],
+  ["stage.batch_pr", "on_no_other_family", "one of disclose, refuse", ["ask", ""]],
+  ["stage.batch_pr", "recommend_ultrareview_at_risk", RISKS, ["severe", "none"]],
+]) {
+  check(`[${table}].${key} refuses ${bad.map((value) => JSON.stringify(value)).join(", ")}`, () => {
+    for (const value of bad) {
+      refused((d) => { (table === "batch" ? d.batch : d.stage.batch_pr)[key] = value; },
+        `[${table}].${key} must be ${want}, got ${JSON.stringify(value)}`);
+    }
+  });
+}
+check("an unknown key and a table that is no table are refused", () => {
+  refused((d) => { d.batch.max_files = 100; }, '[batch] has unknown key "max_files"');
+  refused((d) => { d.stage.batch_pr.max_files = 1; }, '[stage.batch_pr] has unknown key "max_files"');
+  for (const value of [5, "batch", [], [{}]]) {
+    refused((d) => { d.batch = value; }, "[batch] must be a table");
+    refused((d) => { d.stage.batch_pr = value; }, "[stage.batch_pr] must be a table");
+  }
+});
+
+check("one issue per batch with direct landing is stated, and only then", () => {
+  const one = resolve((d) => { d.batch.target_issues = 1; d.batch.single_issue = "direct"; });
+  assert.deepEqual(one.batch.landing, { value: LANDING, source: "derived" });
+  assert.deepEqual(one.cross_validation.errors, []);
+  assert.deepEqual(resolve((d) => { d.batch = { target_issues: 1 }; }).batch.landing, { value: LANDING, source: "derived" });
+  for (const out of [resolve(), resolve((d) => { d.batch.target_issues = 2; })]) assert.equal(out.batch.landing, undefined);
+});
+
+// The corpus is read, never copied, so a new batch case is held to both.
+const { cases } = JSON.parse(readFileSync(casesPath, "utf8"));
+const TABLES = ["batch", "stage.batch_pr"];
+const batchCases = cases.filter((c) => c.tables?.some((table) => TABLES.includes(table)));
+const locate = (doc, pointer) => {
+  const parts = pointer.slice(1).split("/");
+  const last = parts.pop();
+  return [parts.reduce((node, part) => node[part], doc), last];
+};
+check("the corpus holds a valid and an invalid case for each batch table", () => {
+  for (const table of TABLES) {
+    for (const expect of ["valid", "invalid"]) assert.ok(batchCases.some((c) => c.tables.includes(table) && c.expect === expect), `${table} ${expect}`);
+  }
+});
+for (const c of batchCases) {
+  check(`schema fixture, ${c.expect}: ${c.name}`, () => {
+    const unread = Object.keys(c).filter((key) => !["name", "base", "expect", "tables", "set", "delete", "error"].includes(key));
+    assert.deepEqual([unread, c.base], [[], "v3"], "the case uses something this test does not apply");
+    const edit = (doc) => {
+      for (const [pointer, value] of Object.entries(c.set ?? {})) { const [node, key] = locate(doc, pointer); node[key] = structuredClone(value); }
+      for (const pointer of c.delete ?? []) { const [node, key] = locate(doc, pointer); delete node[key]; }
+    };
+    if (c.expect === "valid") resolve(edit);
+    else assert.throws(() => resolve(edit), (error) => error instanceof PolicyError && /\[(batch|stage\.batch_pr|orchestration)\]/.test(error.message));
+  });
+}
+
+// The command line, on TOML text: a refusal exits as a broken gate table does,
+// never with the 3 every version 3 resolution ends on.
+const text = readFileSync(v3Path, "utf8");
+const cli = (label, from, to, extra = []) => {
+  const edited = text.replace(from, to);
+  assert.notEqual(edited, text, `${label}: the fixture edit applied`);
+  const file = path.join(scratch, `batch-${label}.toml`);
+  writeFileSync(file, edited);
+  return spawnSync(process.execPath, [readerPath, "resolve", "--policy", file, ...extra], { encoding: "utf8" });
+};
+check("the command line prints both blocks and the landing statement", () => {
+  const out = cli("direct", "target_issues    = 5", "target_issues    = 1");
+  assert.equal(out.status, 3, out.stderr);
+  assert.match(out.stdout, /^batch: target_issues=1 \(default\) target_hours=24 \(default\)/m);
+  assert.ok(out.stdout.includes(`landing="${LANDING}" (derived)`), out.stdout);
+  assert.match(out.stdout, /^batch_pr: min_other_families=1 \(default\) on_no_other_family="disclose" \(default\)$/m);
+  const json = JSON.parse(cli("json", "target_issues    = 5", "target_issues    = 1", ["--json"]).stdout);
+  assert.deepEqual([json.batch.landing.value, json.batch.tip_ci.value, json.batch_pr.min_other_families.value], [LANDING, "build", 1]);
+});
+check("the command line exits on a refused batch value as on a broken gate table", () => {
+  const gate = cli("gate-table", 'fix_proof       = "fail-then-pass"', 'fix_proof       = "trust"');
+  assert.equal(gate.status, 1, gate.stderr);
+  for (const [label, from, to, needle] of [
+    ["above-cap", "target_issues    = 5", "target_issues    = 99", "[batch].target_issues = 99 is above its hard cap [batch].max_issues = 15"],
+    ["tip-ci", 'tip_ci           = "build"', 'tip_ci           = "always"', '[batch].tip_ci must be one of none, build, full, got "always"'],
+    // Keys a plain object would take for its own machinery.
+    ["proto", "[batch]", "[batch]\n__proto__ = { max_issues = 99 }", '[batch] has unknown key "__proto__"'],
+    ["constructor", "[batch]", "[batch]\nconstructor = 1", '[batch] has unknown key "constructor"'],
+    ["pr-proto", "[stage.batch_pr]", "[stage.batch_pr]\n__proto__ = 1", '[stage.batch_pr] has unknown key "__proto__"'],
+  ]) {
+    const out = cli(label, from, to);
+    assert.equal(out.status, gate.status, `${label}: exit ${out.status}: ${out.stderr}`);
+    assert.ok(out.stderr.includes(needle), `${label}: ${out.stderr}`);
+  }
+});
+JS
+then
+    cat "$scratch/v3-batch.log"
+else
+    err "schema v3 batch limit cases failed:"
+    sed 's/^/    /' "$scratch/v3-batch.log" >&2
+fi
+
 # harmon-devkit#2260: devkit's own schema-fixture corpus. It checks the schema
 # shapes (v3 tables, v2/v3 mixing, the v2 regression set) against
 # .devflow.schema.json. No reader resolves these files, and the
