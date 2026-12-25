@@ -126,13 +126,15 @@ export function openLedger(issue, flock) {
       const until = Date.parse(read(next, "hold")?.deadline_at ?? "");
       hold = { attempt: next, deadline_at: Number.isNaN(until) ? null : new Date(until).toISOString(), expired: !(Date.now() < until) };
     }
+    // `spent`: no further attempt may start. A running gate is neither green nor blocked yet.
+    const spent = budget !== undefined && used >= budget;
+    const count = spent ? `the budget is spent (${used} of ${budget}) and ` : "";
     let [state, reason] = ["available", `attempt ${next}${budget === undefined ? "" : ` of ${budget}`} may start`];
     if (hold?.expired) [state, reason] = ["blocked", `the hold of attempt ${next} expired${hold.deadline_at === null ? ": its file cannot be read" : ` at ${hold.deadline_at}`}`];
-    else if (budget !== undefined && used >= budget) {
-      const spent = `the budget is spent (${used} of ${budget}) and the last full gate`;
-      [state, reason] = last.outcome === "green" ? ["spent-green", `${spent} was green on ${last.commit}`] : ["blocked", `${spent} is ${last.outcome}: ${last.detail}`];
-    } else if (last?.outcome === "running") [state, reason] = ["running", `attempt ${used} is running`];
-    return { format: FORMAT, issue, directory: dir, attempts: used, budget: budget ?? null, next, last, hold, state, reason };
+    else if (last?.outcome === "running") [state, reason] = ["running", `${count}attempt ${used} is running`];
+    else if (spent && last.outcome === "green") [state, reason] = ["spent-green", `${count}the last full gate was green on ${last.commit}`];
+    else if (spent) [state, reason] = ["blocked", `${count}the last full gate is ${last.outcome}: ${last.detail}`];
+    return { format: FORMAT, issue, directory: dir, attempts: used, budget: budget ?? null, spent, next, last, hold, state, reason };
   };
 
   // Before every look: the attempt asked for and the deadline of its hold. The
@@ -143,7 +145,7 @@ export function openLedger(issue, flock) {
     for (let made = null; ; ) {
       const seen = view(budget);
       const fresh = made === seen.next;
-      if ((seen.state === "blocked" || seen.state === "spent-green") && !fresh) throw refused(`issue ${issue}: ${seen.reason}`, seen.hold?.expired ? 124 : 125);
+      if ((seen.spent || seen.hold?.expired) && !fresh) throw refused(`issue ${issue}: ${seen.reason}`, seen.hold?.expired ? 124 : 125);
       if (seen.hold !== null) return { attempt: seen.next, until: Date.parse(seen.hold.deadline_at), fresh };
       const hold = { requested_at: now(), deadline_at: new Date(until).toISOString() };
       made = create(seen.next, "hold", hold) === null ? null : seen.next;

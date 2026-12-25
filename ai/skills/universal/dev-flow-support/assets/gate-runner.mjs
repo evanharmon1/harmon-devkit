@@ -40,7 +40,7 @@ import { openLedger } from "./lib/gate-ledger.mjs";
 
 const USAGE =
   "usage: gate-runner.mjs run <gate> [--wait-max SECONDS] [--poll SECONDS] [-- <arguments of the gate>]\n" +
-  "         counted: [--issue N [--budget 1..100] [--slate ID --ceiling 1..100]]\n" +
+  "         counted: [--issue N [--budget 1..100] [(--slate ID | --slate-file FILE) --ceiling 1..100]]\n" +
   "       gate-runner.mjs status [--json] [--issue N [--budget 1..100]]\n" +
   "       gate-runner.mjs reopen --issue N";
 // The slot record is a contract between releases: runners of other
@@ -355,16 +355,10 @@ function counted(opts) {
   return openLedger(opts.issue, flock);
 }
 
-// A counted gate that does not wait, because it is nested: its attempt starts
-// now. Under a ceiling the gate it runs inside has to hold the slate's place.
-function startNow(count, opts, tags) {
-  if (count === null) return null;
-  const outer = parseRecord(readText(process.env.DEVFLOW_GATE_SLOT ?? "") ?? "");
-  if (opts.slate !== undefined && outer?.slate !== opts.slate) throw new Refusal(`a full gate of slate ${opts.slate} cannot start inside a gate that is not counted for that slate`);
-  for (;;) {
-    const finish = count.start(count.request(opts.budget, Date.now() + opts.waitMax * 1000).attempt, opts.gate, tags);
-    if (finish !== null) return finish;
-  }
+// A nested gate takes no slot, so its slate could not count it: a counted gate
+// does not start inside another gate.
+function notNested(count) {
+  if (count !== null) throw new Refusal("a counted gate (--issue) cannot start inside another gate: it would take no slot of its own");
 }
 
 // Create and lock this runner's slot. Called under the admission lock. `tags`
@@ -447,8 +441,9 @@ async function run(opts) {
   const count = counted(opts);
   const tags = count === null ? {} : { issue: opts.issue, ...(opts.slate === undefined ? {} : { slate: opts.slate, ceiling: opts.ceiling }) };
   if (nested()) {
+    notNested(count);
     say(`${gate} runs inside the slot ${process.env.DEVFLOW_GATE_SLOT}: it takes no room of its own`);
-    return runGate(gate, opts.args, null, process.env, startNow(count, opts, tags));
+    return runGate(gate, opts.args, null, process.env);
   }
   const cost = costClass(gate);
   const need = CLASSES[cost.class];
@@ -457,8 +452,9 @@ async function run(opts) {
   // An outer gate admitted where no slots are taken says `none`. It counts only
   // where this runner takes none either, or a left-over process could skip admission.
   if (dir.path === null && process.env.DEVFLOW_GATE_SLOT === "none") {
+    notNested(count);
     say(`${gate} runs inside a gate that was admitted where no slots are taken: it takes no room of its own`);
-    return runGate(gate, opts.args, null, process.env, startNow(count, opts, tags));
+    return runGate(gate, opts.args, null, process.env);
   }
   // A ceiling is counted from the held slots: where none are taken it cannot be kept.
   if (dir.path === null && opts.slate !== undefined) throw new Refusal(`the ceiling of slate ${opts.slate} cannot be counted here: ${dir.reason}`);
@@ -546,6 +542,7 @@ function parseArgs(argv) {
     return number ? Number(text) : text;
   };
   const limit = /^(?:[1-9]\d?|100)$/;
+  const slate = /^(?!\.{1,2}$)[A-Za-z0-9._-]{1,128}$/;
   while (rest.length > 0) {
     const arg = rest.shift();
     if (opts.command === "status" && arg === "--json") opts.json = true;
@@ -556,7 +553,13 @@ function parseArgs(argv) {
     else if (arg === "--") opts.args = rest.splice(0);
     else if (arg === "--wait-max") opts.waitMax = value(arg, /^\d+$/);
     else if (arg === "--poll") opts.poll = value(arg, /^(?:\d+(?:\.\d+)?|\.\d+)$/);
-    else if (arg === "--slate") opts.slate = value(arg, /^(?!\.{1,2}$)[A-Za-z0-9._-]{1,128}$/, false);
+    else if (arg === "--slate") opts.slate = value(arg, slate, false);
+    // A lane's brief names the file in which its run records the slate that owns it.
+    else if (arg === "--slate-file") {
+      const file = value(arg, /./, false);
+      opts.slate = slate.exec((readText(file) ?? "").trim())?.[0];
+      if (opts.slate === undefined) throw new Refusal(`--slate-file ${JSON.stringify(file)} holds no slate id`);
+    }
     else if (arg === "--ceiling") opts.ceiling = value(arg, limit);
     else if (opts.gate === undefined && !arg.startsWith("-")) opts.gate = arg;
     else throw new Refusal(USAGE);

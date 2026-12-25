@@ -376,13 +376,17 @@ Two further obligations that are easy to defer and expensive to defer:
 When the change feels complete, run the repo's definition-of-done gate —
 `task verify` (`[gates].round_code`) where it exists — and loop edit → verify
 until it is green, within any resolved `[rounds.*].full_gate_runs` ceiling
-(default unbounded). Actually run it and read the exit code; "should pass" is
-not a result.
+(default unbounded). It is a heavy gate, so it starts through the gate runner
+and not with `task` directly: `dev-flow-support/SKILL.md` § "Starting a gate"
+has the command and what each ending means, and an orchestrated lane uses the
+command in its brief, unchanged. Actually run it and read the exit code;
+"should pass" is not a result.
 
-Any resolved `[rounds.*].full_gate_runs` or `[gates].max_concurrent_full_gates`
-value is policy the orchestrator and agent follow, never enforced by a separate
-command; see step 8's **Gate the exact commit that will travel** rule for what
-a spent budget permits and when to escalate.
+The runner enforces any resolved `[rounds.*].full_gate_runs` or
+`[gates].max_concurrent_full_gates` value: it counts the full gate runs of the
+issue and holds a run that would exceed the slate's ceiling. See step 8's
+**Gate the exact commit that will travel** rule for what a spent budget
+permits and when to escalate.
 
 Never `--no-verify`, never weaken or disable a gate, hook, linter, or test to
 get a change through. If a gate is wrong, fix the gate as part of the work and
@@ -760,12 +764,15 @@ publishing.
   after step 5's verify but before step 7 is not re-verified by step 7 alone.
   Where anything changed since `task verify` last ran, re-run it with a
   **clean tree**, so it cannot pass on the strength of uncommitted or
-  untracked files the push would then omit. A resolved full-gate budget
+  untracked files the push would then omit. It starts through the gate runner
+  again (step 5), which counts it. A resolved full-gate budget
   (`[rounds.*].full_gate_runs`) is a ceiling on how many times the full gate
   is run for an issue and changes no gate requirement: when a push still
   requires the full gate under the repository's policy and the budget is
   spent, stop and escalate (do not push and do not substitute a lighter gate
-  on your own). A lighter gate (`[gates].round_docs` plus targeted tests for
+  on your own). The runner refuses a full gate over the budget, and the
+  round-push broker refuses a code push over it. A lighter gate
+  (`[gates].round_docs` plus targeted tests for
   touched files plus `[gates].secret_scan`) covers that push only where the
   repository's agent instructions, or an attributable operator instruction for
   this run, say a spent budget permits it — then gate the changed commit on
@@ -1010,7 +1017,7 @@ meant to carry it, where it reads as instruction.
 | `{{claim-handoff}}` | The orchestrator's authenticated claim snapshot: comment ID, author ID, `updated_at`, expected assignees, expected claim labels, and the branch it records |
 | `{{unit-kind}}` | `implementation` or `proposal-only` |
 | `{{verified-facts-and-rulings}}` | Dispatcher's verification and numbered, attributable decisions |
-| `{{gate-commands}}` | The repository's actual gate invocations, one per line (`task check` / `task verify` / `task security` / `task challenge` / `task review` where it uses a Taskfile) |
+| `{{gate-commands}}` | The repository's actual gate invocations, one per line: the full gate through the gate runner (`dev-flow-support` § "Starting a gate"), the others as the repository runs them (`task check` / `task security` / `task challenge` / `task review` where it uses a Taskfile) |
 | `{{repo-tier}}` | `light`, `standard`, or `heavy` — nothing else. Apply the template's own strongest-signal-wins procedure rather than matching a row by description |
 | `{{gate-bounds-override}}` | Repository's own measured bounds, or `None — use the table above.` |
 | `{{codex-model-id}}` | Model id the Codex pane was launched with, or `n/a` for a non-Codex harness |

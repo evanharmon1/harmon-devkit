@@ -7,10 +7,12 @@ that sits in front of a gate: it waits until the machine has room, runs
 `ai/skills/universal/dev-flow-support/assets/gate-runner.mjs`, and it travels
 with the vendored skills.
 
-**Nothing starts a gate through the runner by itself yet.** The skills, the
-lane brief and the push broker still call `task <gate>` directly until
-[harmon-devkit#2541](https://github.com/evanharmon1/harmon-devkit/issues/2541)
-lands. Until then, use it by hand:
+**Every heavy gate that the dev-flow skills start goes through the runner**
+(since [harmon-devkit#2541](https://github.com/evanharmon1/harmon-devkit/issues/2541)):
+the lane's full gate, the round-push broker's gate for a code push, and the
+`task verify` that standardize-repo's `verify-applied.sh` runs in the
+repository it checks. Who runs which command is stated once, in
+`ai/skills/universal/dev-flow-support/SKILL.md` § "Starting a gate". By hand:
 
 ```sh
 node ai/skills/universal/dev-flow-support/assets/gate-runner.mjs run verify
@@ -94,8 +96,8 @@ The gate of the first container has to be listed under `slots.held`. If the
 list is empty, the two containers do not share the directory.
 
 The runner reads and removes only its own slot files in `slots`
-(`<id>.slot.json`). Other state that later work keeps in this directory, such
-as that of harmon-devkit#2541, belongs beside `slots`, not in it.
+(`<id>.slot.json`). The attempts of a counted gate are not kept here: they
+are in the git directory of each repository (see "Counted gates").
 
 On a host that is not a container, name any directory of your own the same
 way. The runner needs `flock` from util-linux; without it no slots are taken.
@@ -179,8 +181,11 @@ during a wait no longer holds the gate up.
 | medium | 2 | 3 GiB |
 | heavy | 4 | 8 GiB |
 
-The class of a gate comes from the policy file `.devflow.toml` of the
-directory the runner is started in, never from an option:
+The class of a gate comes from a policy file, never from an option. The file
+is `.devflow.toml` of the directory the runner is started in. Only the
+round-push broker names another copy, the merge base's, in
+`DEVFLOW_GATE_POLICY`, so that a branch cannot reclassify the gate of its own
+push; the runner does not pass that variable on to the gate. In the file:
 
 - Under schema version 3, from `[gates.cost]`.
 - Under schema version 2, which has no cost table, from the role the `[gates]`
@@ -216,13 +221,150 @@ Waiting runners have no order, so a heavy gate can be passed by light ones.
 | Exit status | Meaning |
 |---|---|
 | the gate's own | The gate ran. A gate that died by a signal ends the runner by that signal. |
-| 124 | The deadline passed. The gate never started. |
-| 125 | The runner could not run: wrong usage, a refused setting, or a `flock` that failed for another reason than a held lock. |
+| 124 | The deadline passed. The gate never started. For a counted gate: its hold expired. |
+| 125 | The runner could not run: wrong usage, a refused setting, or a `flock` that failed for another reason than a held lock. For a counted gate also: the budget is spent, or an attempt file is damaged. The gate never started. |
 | 126, 127 | `task` could not be started. |
 
 A gate can itself exit 124 or 125. The lines the runner prints on stderr, each
 starting with `gate-runner:`, tell the two apart. The runner keeps going when
 nobody reads its stderr.
+
+## Counted gates: the budget of an issue and the ceiling of a slate
+
+A repository's policy, or an operator for one slate, can set two limits: how
+often the full gate may run for one issue (`[rounds.*].full_gate_runs`), and
+how many full gates of one slate may run at once
+(`[gates].max_concurrent_full_gates`). The runner enforces both when it is
+told which issue the gate belongs to:
+
+```sh
+node ai/skills/universal/dev-flow-support/assets/gate-runner.mjs run verify \
+  --issue 2541 --budget 1 --slate-file <run directory>/owner-slate --ceiling 1
+```
+
+| Option | Meaning |
+|---|---|
+| `--issue N` | Count this run for issue N. Only the policy's full gate can be counted: the gate the policy reader names as `[gates].round_code`, or under schema version 3 the cadence's `after_implement`. Any other gate with `--issue` is a usage error. |
+| `--budget B` | At most B full gate runs for the issue, from 1 to 100. Without it the runs are written down and not bounded. |
+| `--slate ID --ceiling C` | At most C full gates of slate ID at once, from 1 to 100. `--slate-file FILE` reads the slate from a file instead, which is how a lane's brief names it: the file is the `owner-slate` of the lane's run. |
+
+Each value has its own option and no other source. A missing option means
+unbounded, and no value stands in for the other. Without `--issue` nothing
+here applies: the runner behaves as described above and writes no file.
+
+### The attempts of an issue
+
+The runner that waits for and runs a gate also writes the attempt down. There
+is no request, finish or release command, and no other program writes these
+files. They are in `<git-common-dir>/dev-flow-v2/gate-attempts/<issue>/`, so
+every worktree of one clone shares them. Attempt `k` leaves up to three files:
+
+| File | Written | Holds |
+|---|---|---|
+| `<k>.hold.json` | at the first request for attempt `k` | the deadline of the wait |
+| `<k>.start.json` | when the gate starts | the gate, the commit, whether the tree was clean; the runner keeps a kernel lock on it while the gate runs |
+| `<k>.result.json` | when the gate ends | the exit status or the signal, the commit and whether the tree was clean |
+
+- **They are a history.** Nothing in them is held or released, and they are
+  never read for concurrency: the ceiling is counted from the slots.
+- **Each file is created complete and once.** It is written under another
+  name and then linked to its own, and it is never opened for writing again.
+  A crash can leave a file named `.<id>.tmp`, which is ignored.
+- **The count is the highest start number, read from the file names.** A
+  budget is the total for the issue, over every run, session and worktree. An
+  issue that is opened again needs a higher number from the operator. No
+  command lowers the count.
+- **Another clone counts for itself.** A second clone of the repository, in
+  another container or a cloud VM, has its own git directory and its own count.
+
+### How an attempt ended
+
+`status --issue N [--budget B]` reads the files and changes nothing. With
+`--json` it prints the count, the last attempt, the hold and one of four
+states.
+
+| The last attempt | When |
+|---|---|
+| green | The result holds the exit status 0 and no signal, and the start and the result name the same commit with a clean tree. |
+| red | The result holds another exit status, or a signal. |
+| running | There is no result, and the runner that wrote the start is alive. |
+| unknown | Everything else: no result and no live runner (the runner died or its session ended), a file that cannot be read, or an exit status 0 on a tree that was not clean or on a commit that moved while the gate ran. |
+
+| State | Meaning |
+|---|---|
+| `available` | The next attempt may start. |
+| `running` | The last attempt is running. `spent` says whether it was the last of the budget. |
+| `spent-green` | The budget is spent and the last attempt was green. |
+| `blocked` | The budget is spent and the last attempt was not green, or the hold of the next attempt has expired. |
+
+A gate is green only by an explicit 0. The status of the gate comes from its
+own exit, never from an argument, and unknown is never read as green.
+
+### The ceiling and the hold
+
+A slot that a counted gate takes carries its slate. Under the admission lock
+the runner counts the held slots of that slate before it looks at the machine.
+At the ceiling the gate waits, and the wait line says so. Two lanes of one
+slate that ask at the same moment are two runners at one lock: the second
+lists the slot of the first. The ceiling that applies is the lowest of the
+request's own and those in the slate's held slots, so no request can raise it.
+
+The wait of a counted gate is a hold, and its deadline is fixed once:
+
+- The first request for attempt `k` writes `<k>.hold.json` with the deadline:
+  that moment plus its `--wait-max`.
+- Every later request for the same attempt reads that deadline. A retry, a new
+  head or a longer `--wait-max` does not move it.
+- After the deadline every request for that attempt ends with 124 at once,
+  also when there is room, and `status` shows the issue as blocked.
+- The request that makes a hold looks once whatever the deadline, so
+  `--wait-max 0` still means one look.
+
+The deadline is a wall-clock time, because it has to outlive the process that
+set it. The price: setting the machine's clock moves it. A process's own wait
+stays on the monotonic clock.
+
+`reopen --issue N` sets an expired hold aside under the name
+`<k>.hold.expired-<n>.json`, and nothing else; the next request then starts a
+new hold. It refuses a hold that has not expired. The orchestrator runs it,
+after the operator's decision.
+
+### Damaged files, and the way out
+
+No file is ever repaired by writing over it. A file that cannot be read still
+counts by its name: a start is a spent attempt, a result is unknown, a hold has
+expired. A name in the directory that is not one of the three kinds, and a
+file of an attempt that never started, refuse every request, `status` and
+`reopen`, and the runner names the file.
+
+The way out is a person's: look at the named file and move it out of the
+directory. Nothing else has to be reset, because every state is read from the
+files that are there. To allow more runs after a red or unknown attempt, the
+operator gives a higher budget; the count itself is never edited.
+
+### The round-push broker
+
+`review/assets/round-push.sh` starts the gate of a code push through the merge
+base's copy of the runner and counts it when `push-fix-round.sh` names the
+issue. When the budget is spent it never runs the full gate: it refuses the
+push. Only with `--spent-budget-permission`, the operator's instruction in
+words, it runs the lighter gate, and only after a green last gate on a commit
+of the push with no merge after it. Its evidence line then repeats the gate it
+ran, the commit of the last full gate and the words.
+
+### Limits of counting
+
+- **A ceiling needs slots.** Where no slots are taken (a reading cannot be
+  made, or `flock` is missing) a request with a ceiling is refused with 125,
+  because the ceiling could not be kept. A count needs `flock` too.
+- **A ceiling spans containers only in reserved mode.** Lanes of one slate in
+  different containers see each other's slots only in a shared directory.
+- **A counted gate does not start inside another gate.** A nested gate takes
+  no slot, so its slate could not count it; the runner refuses it with 125. A
+  gate without `--issue` nests as before.
+- **The runner is cooperative here too.** A gate's own commands can write into
+  the git directory, and nothing stops anyone from running `task verify`
+  directly. The count binds the sessions that use the runner.
 
 ## Signals and nested gates
 
@@ -243,9 +385,10 @@ the outer one, and it leaves no slot record of its own.
 
 ## Limits
 
-- **One at a time is not guaranteed.** By the first estimates, a machine with
-  28 cores and 47 GiB has room for two to four heavy gates. Running `verify`
-  strictly one at a time needs the concurrency ceiling of harmon-devkit#2541.
+- **One at a time is not guaranteed by the machine's room.** By the first
+  estimates, a machine with 28 cores and 47 GiB has room for two to four heavy
+  gates. Running `verify` strictly one at a time needs a slate's ceiling of 1
+  (see "Counted gates"), and that binds the lanes of that slate only.
 - **A runner killed with SIGKILL frees its room at once**, even while its gate
   is still running. Memory and load are then the only checks that see that
   gate.
@@ -299,5 +442,7 @@ the outer one, and it leaves no slot record of its own.
 | `DEVFLOW_GATE_DIR` | The shared directory the operator names. Gives reserved mode when it works. |
 | `DEVFLOW_GATE_KEEP_FREE` | Share of memory kept free. Default `0.25`. |
 | `DEVFLOW_GATE_SLOT` | Set by the runner for its gate. Do not set it by hand. |
-| `--wait-max SECONDS` | The wait deadline. Default 14400. |
+| `DEVFLOW_GATE_POLICY` | Set by the round-push broker: the policy file that governs its push. Do not set it by hand. |
+| `--wait-max SECONDS` | The wait deadline. Default 14400. For a counted gate, the first request's value is the deadline of the hold. |
+| `--issue`, `--budget`, `--slate`, `--slate-file`, `--ceiling` | A counted gate: see "Counted gates". |
 | `--poll SECONDS` | How often a waiting runner looks again, from 0.05 to 60. Default 5. |

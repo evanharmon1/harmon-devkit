@@ -1830,6 +1830,9 @@ three_refused() {
     [ "$(grep -lF 'issue 7: the budget is spent (1 of 1)' "$tmp"/same?.err 2>/dev/null | wc -l)" -eq 3 ]
 }
 wait_for "the other three to be refused" three_refused
+# While its one gate runs, the issue is running: neither blocked nor passing.
+issue_status 7 --budget 1 | jq -e '.state == "running" and .spent == true and .last.outcome == "running"' >/dev/null ||
+    fail "a running gate under a spent budget is not reported as running: $(issue_status 7 --budget 1)"
 : >"$STUB_DIR/release"
 refused=0
 for pid in "${race_pids[@]}"; do
@@ -1895,20 +1898,35 @@ for name in toString __proto__ hasOwnProperty; do
     counted 0 --issue 9 --slate "$name" --ceiling 1
 done
 [ "$(ran_count)" -eq 4 ] || fail "a slate named like an inherited property was not counted as data"
-release_gates "$holder" "$second"
+# A lane's brief names the file in which its run records its slate. The id in
+# that file is the slate, also when the file ends without a line break.
+printf 'constructor' >"$tmp/owner-slate"
+DEVFLOW_GATE_DIR="$gates" launch third run verify --issue 10 --slate-file "$tmp/owner-slate" --ceiling 1 --poll 0.1
+third=$launched
+wait_for "the gate whose slate comes from a file to be held" said third.err "the ceiling of slate constructor: 1 of 1 full gate(s) running"
+for content in '' 'two words' '../up'; do
+    printf '%s\n' "$content" >"$tmp/no-slate"
+    counted 125 --issue 11 --slate-file "$tmp/no-slate" --ceiling 1
+    said err "holds no slate id" || fail "a slate file holding '$content' was not refused: $(<"$tmp/err")"
+done
+counted 125 --issue 11 --slate-file "$tmp/not-there" --ceiling 1
+[ "$(ran_count)" -eq 4 ] || fail "a gate ran whose slate file named no slate"
+release_gates "$holder" "$second" "$third"
 pass "9: a slate named constructor, toString or __proto__ is counted like any other"
 
-# A nested counted gate does not wait and is still counted. Under a ceiling
-# the gate it runs inside has to hold the slate's place.
+# A counted gate does not start inside another gate: a nested gate takes no
+# slot, so its slate could not count it. An uncounted gate nests as before.
 count_repo
-STUB_MODE=nested-counted NESTED_ARGS="--issue 7 --budget 5 --slate one --ceiling 1" counted 0 --issue 7 --budget 5 --slate one --ceiling 1
-jq -e '.exit == 0' "$(attempts 7)/2.result.json" >/dev/null || fail "a nested counted gate was not counted as its own attempt"
-[ "$(ran_count)" -eq 2 ] || fail "the nested counted gate did not run"
-STUB_MODE=nested-counted NESTED_ARGS="--issue 8 --budget 1" DEVFLOW_GATE_DIR="$gates" expect 0 run verify
-jq -e '.exit == 0' "$(attempts 8)/1.result.json" >/dev/null || fail "a counted gate inside an uncounted one was not counted"
-STUB_MODE=nested-counted NESTED_ARGS="--issue 9 --slate two --ceiling 1" counted 125 --issue 9 --slate one --ceiling 1
-[ ! -e "$(attempts 9)/2.start.json" ] || fail "a nested gate of another slate started"
-pass "a nested counted gate is counted, and under a ceiling only inside its own slate's place"
+STUB_MODE=nested-counted NESTED_ARGS="--issue 7 --budget 5" DEVFLOW_GATE_DIR="$gates" expect 125 run verify
+said err "a counted gate (--issue) cannot start inside another gate" || fail "a nested counted gate was not refused: $(<"$tmp/err")"
+[ ! -e "$(attempts 7)" ] || fail "a refused nested gate was counted"
+STUB_MODE=nested-counted NESTED_ARGS="--issue 8 --slate one --ceiling 1" counted 125 --issue 8 --slate one --ceiling 1
+[ ! -e "$(attempts 8)/2.start.json" ] || fail "a counted gate started inside the gate of its own slate"
+jq -e '.attempt == 1 and .exit == 125' "$(attempts 8)/1.result.json" >/dev/null || fail "the outer gate's own end was not written down"
+[ "$(ran_count)" -eq 2 ] || fail "a nested counted gate ran"
+STUB_MODE=nested-counted NESTED_ARGS="" DEVFLOW_GATE_DIR="$gates" expect 0 run verify --issue 9
+[ "$(ran_count)" -eq 4 ] || fail "an uncounted gate did not start inside a counted one"
+pass "a counted gate does not start inside another gate"
 
 # Where no slots are taken a ceiling cannot be counted, and a count needs flock.
 count_repo
@@ -1920,5 +1938,130 @@ said err "--issue needs flock(1), which is not installed" || fail "a count witho
 [ ! -e "$(attempts 7)/1.start.json" ] || fail "a refused count left a start file"
 work="$tmp/work-v2"
 pass "a ceiling without slots and a count without flock are refused"
+
+# ── Nobody starts a heavy gate directly (harmon-devkit#2541) ────────────────
+# The skills, the briefs and the agent files start a heavy gate through the
+# runner. This scan finds every place where one of them starts `task` itself.
+# It reads structure, not wording:
+#   - In a script: `task` at the place of a command, or as the program of an
+#     argument list (`['task', ...`, `spawn("task", ...`). Every file that
+#     does so is listed below with its number of starts, how many of them
+#     name a heavy gate, and why that is right. A new start anywhere, or one
+#     more in a listed file, fails until it is listed with a reason.
+#   - In a text: a command line is a line of a fenced code block, or an inline
+#     code span with more in it than one command (`&&`, `;`, a redirect).
+#     None may start a heavy gate with `task`. A bare `task verify` in a
+#     sentence names the gate and is allowed.
+# A heavy gate here is this repository's full gate and its CI mirror.
+grep -qE '^round_code[[:space:]]*=[[:space:]]*"verify"' "$repo_root/.devflow.toml" ||
+    fail "the policy's full gate is no longer verify: name the new one in this scan"
+command_place='(^|[;&|(]|(^|[[:space:]])(if|elif|then|do|else|exec|!)[[:space:]])[[:space:]]*(env([[:space:]]+(-u[[:space:]]+[A-Za-z_]+|[A-Za-z_]+=[^[:space:]]*))*[[:space:]]+)?'
+task_command="${command_place}task[[:space:]]+[^[:space:]=]"
+task_program='(\(|\[)[[:space:]]*["'"'"']task["'"'"'][[:space:]]*,'
+heavy_command="${command_place}task[[:space:]]+[\"']?(verify|ci)[\"']?(\$|[[:space:];&|>)])"
+heavy_program="${task_program}.*[\"'](verify|ci)[\"']"
+# direct_starts <root holding skills/ and agents/>: one line for each script
+# that starts task (path|starts|heavy starts), then one for each text with a
+# command line that starts a heavy gate (path|command lines).
+direct_starts() {
+    local root=$1 file lines found
+    while IFS= read -r -d '' file; do
+        case "$(basename "$file")" in test-*) continue ;; esac
+        lines="$(grep -vE '^[[:space:]]*(#|//)' "$file" | grep -E "$task_command|$task_program" || true)"
+        [ -n "$lines" ] || continue
+        printf 'script %s|%s|%s\n' "${file#"$root"/}" "$(printf '%s\n' "$lines" | wc -l)" \
+            "$(printf '%s\n' "$lines" | grep -cE "$heavy_command|$heavy_program" || true)"
+    done < <(find "$root/skills" "$root/agents" -type f \( -name '*.sh' -o -name '*.mjs' -o -name '*.js' -o -name '*.py' \) -print0 | sort -z)
+    while IFS= read -r -d '' file; do
+        found="$({
+            awk '/^[[:space:]]*(```|~~~)/ { inside = !inside; next } inside { print }' "$file"
+            awk '/^[[:space:]]*(```|~~~)/ { inside = !inside; next } !inside { print }' "$file" |
+                grep -oE '`[^`]+`' | sed 's/^`//; s/`$//' | grep -E '&&|\|\||;|>|\$\(' || true
+        } | grep -cE "$heavy_command" || true)"
+        [ "$found" -eq 0 ] || printf 'text %s|%s\n' "${file#"$root"/}" "$found"
+    done < <(find "$root/skills" "$root/agents" -type f -name '*.md' -print0 | sort -z)
+}
+# The starts that are right, each with its reason.
+cat >"$tmp/starts.expected" <<'STARTS'
+script skills/repo/standardize-repo/assets/fleet-run.py|1|0
+script skills/repo/standardize-repo/assets/reconcile-apply.sh|2|0
+script skills/repo/standardize-repo/assets/renovate-health.sh|1|0
+script skills/repo/standardize-repo/assets/skills-sync-preflight.sh|1|0
+script skills/repo/standardize-repo/assets/verify-applied.sh|8|1
+script skills/universal/dev-flow-support/assets/advance-to-integration.mjs|2|0
+script skills/universal/dev-flow-support/assets/devflow-policy.mjs|1|0
+script skills/universal/dev-flow-support/assets/gate-runner.mjs|1|0
+script skills/universal/groom/assets/groom.sh|1|0
+script skills/universal/integrate/assets/require-marker.sh|1|1
+script skills/universal/orchestrate/assets/provision-lane.mjs|2|0
+script skills/universal/review/assets/push-fix-round.sh|1|0
+script skills/universal/review/assets/round-push.sh|1|0
+text skills/repo/standardize-repo/references/mode-adopt-existing.md|1
+text skills/repo/standardize-repo/references/mode-audit.md|2
+text skills/repo/standardize-repo/references/mode-new-repo.md|1
+text skills/repo/standardize-repo/references/mode-update-verification.md|1
+text skills/repo/standardize-repo/references/post-generation-checklist.md|1
+STARTS
+# Why each is right:
+#   fleet-run.py              composes a `task triage` line for a person to run
+#   reconcile-apply.sh        runs a repository's own write and audit targets, never a gate
+#   renovate-health.sh        Python: a variable named task
+#   skills-sync-preflight.sh  the skills:status target
+#   verify-applied.sh         listings and dry runs; its one `task verify` is the
+#                             start for a repository where the runner is not
+#                             beside the skill, after the start through the runner
+#   advance-to-integration.mjs  the pre_pr gate, medium by its role, and the
+#                             closing-keywords guard; the file belongs to another
+#                             lane's change (harmon-devkit#793)
+#   devflow-policy.mjs, provision-lane.mjs, push-fix-round.sh  list the targets;
+#                             provision-lane.mjs also runs worktree:new
+#   gate-runner.mjs           the runner itself
+#   groom.sh                  a comment line that names the groom target
+#   require-marker.sh         an example in its usage text; nothing is run
+#   round-push.sh             the light gate of a docs push, and the lighter gate
+#                             after a spent budget; the full gate goes through
+#                             the runner
+#   standardize-repo's references  tell the reader to run the gate of the
+#                             repository being standardized, where the runner may
+#                             not be vendored yet; they are outside this change
+direct_starts "$repo_root/ai" >"$tmp/starts.found"
+diff "$tmp/starts.expected" "$tmp/starts.found" >"$tmp/starts.diff" ||
+    fail "a skill, brief or agent file starts task where the list does not allow it (< expected, > found): $(cat "$tmp/starts.diff")"
+# The scan sees what it is for: a heavy gate started directly in a new script,
+# in a listed script, in a code block and in a compound code span.
+mkdir -p "$tmp/planted"
+cp -R "$repo_root/ai/skills" "$repo_root/ai/agents" "$tmp/planted/"
+mkdir -p "$tmp/planted/skills/universal/planted/assets"
+printf '#!/usr/bin/env bash\ntask ci\n' >"$tmp/planted/skills/universal/planted/assets/run.sh"
+printf 'if ! env -u GIT_NO_REPLACE_OBJECTS task "$required_target"; then exit 1; fi\n' >>"$tmp/planted/skills/universal/review/assets/round-push.sh"
+printf '\n```sh\ntask verify\n```\n' >>"$tmp/planted/skills/universal/implement/SKILL.md"
+printf '\nThen run `task verify && git push` at once.\n' >>"$tmp/planted/skills/universal/orchestrate/assets/lane-brief.md"
+printf '\nThe gate is `task verify`, and `task verify:skills` checks the links.\n' >>"$tmp/planted/agents/implementer.md"
+direct_starts "$tmp/planted" >"$tmp/starts.planted"
+diff "$tmp/starts.expected" "$tmp/starts.planted" >"$tmp/starts.diff" && fail "the scan missed four planted direct starts"
+for planted in '> script skills/universal/planted/assets/run.sh|1|1' '> script skills/universal/review/assets/round-push.sh|2|0' \
+    '> text skills/universal/implement/SKILL.md|1' '> text skills/universal/orchestrate/assets/lane-brief.md|1'; do
+    grep -qxF "$planted" "$tmp/starts.diff" || fail "the scan did not report '$planted': $(cat "$tmp/starts.diff")"
+done
+[ "$(grep -c '^>' "$tmp/starts.diff")" -eq 4 ] || fail "the scan took a sentence that names the gate for a start: $(cat "$tmp/starts.diff")"
+pass "no skill, brief or agent file starts a heavy gate with task directly, and the scan reports one that does"
+
+# The command, who runs it and what a lane does with both limits, one or none
+# are stated once, in the support skill, and the other texts point there.
+support_skill="$repo_root/ai/skills/universal/dev-flow-support/SKILL.md"
+starting="$(awk '/^## Starting a gate$/ { inside = 1; next } /^## / { inside = 0 } inside { print }' "$support_skill")"
+[ -n "$starting" ] || fail "the support skill has no section on starting a gate"
+for command in 'node <support-dir>/gate-runner.mjs run <gate>' \
+    '`run <gate> --issue <n> --budget <b> --slate-file <record directory>/owner-slate --ceiling <c>`' \
+    '`run <gate> --issue <n> --budget <b>`' '`run <gate> --issue <n> --slate-file <record directory>/owner-slate --ceiling <c>`' \
+    '| neither | `run <gate>` |' 'gate-runner.mjs status --issue <n>' 'gate-runner.mjs reopen --issue <n>'; do
+    grep -qF -- "$command" <<<"$starting" || fail "the section on starting a gate does not give: $command"
+done
+for text in skills/universal/implement/SKILL.md skills/universal/integrate/SKILL.md skills/universal/orchestrate/SKILL.md \
+    skills/universal/implement/assets/implementer-brief.md skills/universal/orchestrate/assets/lane-brief.md \
+    skills/universal/orchestrate/assets/cloud-lane-brief.md skills/universal/orchestrate/references/cloud-lanes.md agents/implementer.md; do
+    grep -qF 'Starting a gate' "$repo_root/ai/$text" || fail "$text does not point to the section on starting a gate"
+done
+pass "how a gate starts is stated once, with a command for both limits, one or none, and the other texts point to it"
 
 echo "test-gate-runner: all cases passed"

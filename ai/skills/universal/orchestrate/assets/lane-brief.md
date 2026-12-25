@@ -138,17 +138,33 @@ Do not infer, repair, or fabricate a missing value.
 - Role tiers: {{role-tiers}}.
 - Operator pins: {{operator-pins}}
 
-The full-gate budget above is a policy value the orchestrator follows (no
-separate admission command or push-gate enforcement is assumed here; the
-pre-push hook runs only the secret scan, and the round-push broker
-`review/assets/round-push.sh` runs `[gates].round_code` on a code push).
-A full-gate budget changes no repository push-gate requirement and a spent
-budget is never a verdict: when a push still requires the full gate and the
-budget is spent, stop and escalate unless the repository's agent instructions
-or an attributable operator instruction for this run permit substituting
-{{post-budget-fix-gate}}; if the full gate last ran red or indeterminate when
-the budget is spent, stop and report BLOCKED — never report a red gate as
-passing.
+**You start your own full gate, with exactly this command**, from this
+worktree, on a committed and clean tree:
+
+```sh
+{{full-gate-command}}
+```
+
+`<support-dir>` is `dev-flow-support/assets` beside the vendored skills. The
+command is complete: add nothing and leave nothing out, and never start that
+gate with `task` directly. No step of it needs the slate owner's token. The
+gate runner waits until the machine has room. Where the command names your
+issue, it also counts the run against the budget above and holds it while the
+slate's ceiling of full gates is reached. While it waits, change nothing in
+the tree. An exit status of 124 or 125 with a `gate-runner:` line means that
+the gate did not start: report BLOCKED with that line, unless it says that the
+budget is spent after a green gate, where the next paragraph applies. What
+every ending means, and the two commands the orchestrator has for it, is stated
+once, in `dev-flow-support/SKILL.md` § "Starting a gate".
+
+A spent budget is never a verdict: when a push still requires the full gate
+and the budget is spent, stop and escalate unless the repository's agent
+instructions or an attributable operator instruction for this run permit
+substituting {{post-budget-fix-gate}}; if the full gate last ran red or left
+no result when the budget is spent, stop and report BLOCKED — never report a
+red gate as passing. The fix-round push broker holds the same line: it refuses
+a code push over a spent budget unless it is given the operator's instruction
+in words.
 
 Active `run.json.started_at` plus `wall_clock_min` is the only deadline source;
 do not restart the clock at dispatch or resume.

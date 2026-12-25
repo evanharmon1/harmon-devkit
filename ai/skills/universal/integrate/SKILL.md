@@ -2519,7 +2519,10 @@ is optional in addition, never a substitute for per-thread replies.
   what it pushes is the **gated commit itself**, never the mutable
   `HEAD`. Capture the SHA before the gate and push that refspec — in the
   same foreground chain,
-  `sha="$(git rev-parse HEAD)"; task verify && task security:secrets && git push <remote> "$sha:<branch>" …`
+  `sha="$(git rev-parse HEAD)"; node <support-dir>/gate-runner.mjs run verify && task security:secrets && git push <remote> "$sha:<branch>" …`
+  (the full gate is a heavy gate and starts through the gate runner:
+  `dev-flow-support/SKILL.md` § "Starting a gate" has the command for a
+  lane with a budget or a ceiling, and what each ending means)
   — or, when the gate
   ran in the background and wrote its verdict as a marker line, off
   `"$skill_dir"/assets/require-marker.sh <file> <token>` (exit 0 only when
@@ -2528,7 +2531,7 @@ is optional in addition, never a substitute for per-thread replies.
   *and* to the commit it gated: fresh per-run output file, token minted
   before the gate starts and carrying the SHA under test —
   `sha="$(git rev-parse HEAD)"; t="VERIFY-GREEN-$sha-$$"; out="$(mktemp)"`,
-  gate as `task verify >"$out" 2>&1 && task security:secrets >>"$out" 2>&1 && printf '\n%s\n' "$t" >>"$out"` — the
+  gate as `node <support-dir>/gate-runner.mjs run verify >"$out" 2>&1 && task security:secrets >>"$out" 2>&1 && printf '\n%s\n' "$t" >>"$out"` — the
   leading newline is load-bearing: without it, gate output that ends
   without a newline glues itself to the token and a green gate is
   refused forever — push as

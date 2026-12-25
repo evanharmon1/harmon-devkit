@@ -1860,7 +1860,9 @@ function reactivatedLane(name) {
   const gateFile = (name, body) => { mkdirSync(dirname(join(f.repo, name)), { recursive: true }); writeFileSync(join(f.repo, name), body) }
   git(f.repo, 'switch', '-q', '-c', 'next-main', f.plan.base_sha)
   for (const file of ['ai/skills/universal/review/assets/round-push.sh', 'ai/skills/universal/dev-flow-support/assets/devflow-policy.mjs',
-    'ai/skills/universal/dev-flow-support/assets/lib/toml-lite.mjs', 'scripts/gitleaks-scan.sh', 'scripts/summarize-gitleaks.mjs', '.gitleaks.toml']) {
+    'ai/skills/universal/dev-flow-support/assets/lib/toml-lite.mjs', 'scripts/gitleaks-scan.sh', 'scripts/summarize-gitleaks.mjs', '.gitleaks.toml',
+    // The broker starts the full gate through the merge base's gate runner (harmon-devkit#2541).
+    'ai/skills/universal/dev-flow-support/assets/gate-runner.mjs', 'ai/skills/universal/dev-flow-support/assets/lib/gate-ledger.mjs']) {
     gateFile(file, readFileSync(resolve(assets, '../../../../..', file)))
   }
   chmodSync(join(f.repo, 'ai/skills/universal/review/assets/round-push.sh'), 0o755)
@@ -1894,6 +1896,17 @@ function reactivatedLane(name) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_CONFIG_(COUNT|KEY_|VALUE_|PARAMETERS)/.test(key)))
   Object.assign(env, { GIT_CONFIG_GLOBAL: join(temporary, 'reactivated-gitconfig'), GIT_CONFIG_NOSYSTEM: '1',
     GIT_SSH_COMMAND: ssh, GIT_SSH_VARIANT: 'ssh', FIXTURE_BARE: bare })
+  // The gate runner must not read this machine's memory or load, or wait
+  // behind a real gate: it gets a machine with room and slots of its own.
+  const machine = join(temporary, 'gate-machine')
+  for (const [file, text] of [['proc/meminfo', 'MemTotal:       268435456 kB\nMemFree:           1 kB\nMemAvailable:   209715200 kB\n'],
+    ['proc/loadavg', '0.00 0.00 0.00 1/100 1\n'], ['sys/devices/system/cpu/online', '0-63\n']]) {
+    mkdirSync(dirname(join(machine, file)), { recursive: true })
+    writeFileSync(join(machine, file), text)
+  }
+  mkdirSync(join(temporary, 'gate-slots', 'slots'), { recursive: true })
+  for (const name of ['DEVFLOW_GATE_SLOT', 'DEVFLOW_GATE_POLICY', 'DEVFLOW_GATE_KEEP_FREE']) delete env[name]
+  Object.assign(env, { DEVFLOW_GATE_PROBE_ROOT: machine, DEVFLOW_GATE_DIR: join(temporary, 'gate-slots') })
   const pushed = spawnSync('bash', [resolve(assets, '../../review/assets/push-fix-round.sh'), '--run-id', 'run-one-a2',
     '--active-state', result.active_state_path, '--generation', '1', '--event', 'catch-up-1', '--remote', 'origin',
     '--branch', f.lane.branch, '--host', 'github.com', '--repo', 'owner/repo', '--against', 'refs/remotes/origin/main',
@@ -2139,7 +2152,41 @@ review_focus = ""
     assert.ok(provBrief.includes('1 full gate run(s) per issue (task verify)'))
     assert.ok(provBrief.includes('task check + targeted tests for touched files + task security:secrets (PR CI remains authoritative)'))
     assert.ok(!provBrief.includes('concurrent full gate'))
+    // harmon-devkit#2541: the brief gives the lane the finished command for its own full gate.
+    assert.match(provBrief, /\nnode <support-dir>\/gate-runner\.mjs run verify --issue \d+ --budget 1 --slate-file '[^'\n]+\/owner-slate' --ceiling 1\n/)
     console.log('PASS: provisioning a lane with full_gate_runs and max_concurrent_full_gates validates against brief.envelope.schema.json')
+  }
+
+  // harmon-devkit#2541, constraint 10: the command covers both limits, one, or
+  // none, and each limit has one source. The budget is the lane's own. The
+  // ceiling is the slate's: the lowest any lane profile records.
+  {
+    const f = fixture()
+    const shaped = ({ budget, ceiling }) => {
+      const policy = structuredClone(cappedProjected)
+      if (budget === undefined) delete policy.caps.full_gate_runs
+      else policy.caps.full_gate_runs = budget
+      policy.gates.max_concurrent_full_gates = ceiling ?? null
+      return policy
+    }
+    const commandFor = (own, others = []) => {
+      const plan = structuredClone(f.plan)
+      plan.lane_profiles = [{ lane: f.lane.lane, policy: shaped(own) },
+        ...others.map((other, index) => ({ lane: `other-${index}`, policy: shaped(other) }))]
+      return buildBriefValues({ plan, lane: f.lane, facts: f.facts, nonce: 'gate', at, generation: 1,
+        active: '/tmp/active.json', runDir: "/tmp/it's/run", defaultBranch: 'main' }).values['full-gate-command']
+    }
+    const run = 'node <support-dir>/gate-runner.mjs run verify'
+    const issue = ` --issue ${f.lane.issue}`
+    const slate = " --slate-file '/tmp/it'\\''s/run/owner-slate'"
+    assert.equal(commandFor({ budget: 1, ceiling: 2 }), `${run}${issue} --budget 1${slate} --ceiling 2`)
+    assert.equal(commandFor({ budget: 3 }), `${run}${issue} --budget 3`)
+    assert.equal(commandFor({ ceiling: 2 }), `${run}${issue}${slate} --ceiling 2`)
+    assert.equal(commandFor({}), run)
+    assert.equal(commandFor({ ceiling: 5 }, [{ budget: 9, ceiling: 2 }]), `${run}${issue}${slate} --ceiling 2`)
+    assert.equal(commandFor({ budget: 1 }, [{ budget: 9, ceiling: 2 }]), `${run}${issue} --budget 1${slate} --ceiling 2`)
+    assert.equal(commandFor({}, [{ budget: 9 }]), run)
+    console.log('PASS: the brief gives the lane its full gate command for both limits, one or none, each from its own scope')
   }
 
   // 2) Challenge r1 finding 6: planPolicy keeps the repository's resolved gate target names

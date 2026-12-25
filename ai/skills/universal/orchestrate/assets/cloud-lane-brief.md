@@ -43,6 +43,10 @@ This lane's REST read command: `{{github-rest-read-path}}`.
 Gate commands: {{gate-commands}}
 Gate bounds and tier: {{gate-bounds-override}}
 
+The full gate is a heavy gate: where the dev-flow skills are vendored, start
+it as `node <support-dir>/gate-runner.mjs run <gate>`, with no further options
+(`dev-flow-support/SKILL.md` § "Starting a gate"), whatever the line above says.
+
 Run each long gate command above detached, one at a time, with its own script
 and log outside the repository. Write the script through a quoted heredoc, so
 neither the command's quotes nor `$?` are expanded while it is written:

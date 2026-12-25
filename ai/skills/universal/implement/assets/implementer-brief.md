@@ -378,15 +378,19 @@ Three rules ride along with the numbers:
   verbatim; an absent exit line is not a pass.
 - **Never report a gate green from anything but its own exit status.** Not from
   a clean-looking tail, not from a prior run, not from a different tree.
-- **Respect any resolved full-gate budget.** A resolved per-issue full-gate
-  budget (`full_gate_runs`) is a ceiling on how many times the full gate runs
-  and changes no repository push-gate requirement (the pre-push hook runs only
-  the secret scan, and `review/assets/round-push.sh` runs `[gates].round_code`
-  on a code push). When a push still requires the full gate and the budget is
-  spent, stop and escalate — a lighter gate covers that push only where the
-  repository's agent instructions or an attributable operator instruction for
-  the run permit it, and a spent budget after a red or indeterminate full gate
-  is always BLOCKED.
+- **Start the full gate through the gate runner, and respect any resolved
+  full-gate budget.** The definition-of-done gate is a heavy gate: it starts
+  with the command of `dev-flow-support/SKILL.md` § "Starting a gate", never
+  with `task` directly, and that section says what each ending of the runner
+  means. A resolved per-issue full-gate budget (`full_gate_runs`) is a ceiling
+  on how many times the full gate runs, and the runner counts it. It changes no
+  repository push-gate requirement: the pre-push hook runs only the secret
+  scan, and `review/assets/round-push.sh` starts `[gates].round_code` on a code
+  push while budget is left and refuses the push once it is spent. When a push
+  still requires the full gate and the budget is spent, stop and escalate — a
+  lighter gate covers that push only where the repository's agent instructions
+  or an attributable operator instruction for the run permit it, and a spent
+  budget after a red or indeterminate full gate is always BLOCKED.
 
 ## Proposal-only units
 

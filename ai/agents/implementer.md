@@ -134,7 +134,10 @@ the change you were asked to make.
 ## 5. Exit gate
 
 Before reporting, run the repo's definition-of-done gate — `task verify` where
-it exists — and read the exit code. "Should pass" is not a result.
+it exists — and read the exit code. "Should pass" is not a result. It is a
+heavy gate: where the dev-flow skills are vendored, start it through their
+gate runner, with the command your brief gives, or else the plain one of
+`dev-flow-support/SKILL.md` § "Starting a gate", and not with `task` directly.
 
 Never `--no-verify`. Never weaken, skip, or disable a gate, hook, linter, or
 test to get the change through. If a gate is wrong, say so in the report and

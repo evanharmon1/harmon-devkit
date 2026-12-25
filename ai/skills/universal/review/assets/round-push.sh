@@ -1368,6 +1368,9 @@ if [ "$diff_class" = code ] && [ -n "$issue" ] && [ -n "$budget" ]; then
         gate_target=$round_docs
         light_evidence="full gate budget spent for issue ${issue} (${budget}); last full gate green on ${last_green}; ran ${round_docs} in place of ${required_target}; permitted by: ${spent_budget_permission}"
         ;;
+    running)
+        refuse "issue ${issue}: ${attempts_reason}; push when that gate has ended"
+        ;;
     *)
         refuse "issue ${issue}: ${attempts_reason}. No lighter gate clears this; the operator decides how this fix is pushed"
         ;;

@@ -37,6 +37,7 @@ required_placeholders=(
     '{{default-branch}}'
     '{{file-scope-fence}}'
     '{{full-gate-budget}}'
+    '{{full-gate-command}}'
     '{{gate-bounds-override}}'
     '{{gate-commands}}'
     '{{generation}}'
@@ -1511,7 +1512,8 @@ def recipe(doc, command):
     assert m, "detached gate recipe missing"
     return m.group(1).replace(command, "<gate command>")
 assert recipe(text, "<gate command>") == expected_recipe, "cloud gate recipe in the brief changed"
-assert recipe(catalog, "task verify") == expected_recipe, "cloud gate recipe in the reference changed"
+# The reference's example starts the full gate through the gate runner (harmon-devkit#2541).
+assert recipe(catalog, "node <support-dir>/gate-runner.mjs run verify") == expected_recipe, "cloud gate recipe in the reference changed"
 prose = re.sub(r"```.*?```", "", rendered, flags=re.S)
 assert "one at a time" in prose, "cloud gate ordering instruction missing"
 assert re.search(r"poll the printed\s+`GATE-LOG=` path", prose), "cloud gate polling instruction missing"
@@ -1617,20 +1619,28 @@ if grep -Fq -- 'Copy the Resolved policy disclosure block above verbatim into th
 fi
 echo 'PASS: lane-brief requires rendered policy-disclosure publication and check'
 
-# harmon-devkit#2502: lane-brief.md carries the per-issue full-gate budget,
-# post-budget fix-round gate, and spent-budget-red rule as orchestrator-followed
-# policy without naming unshipped commands or a per-slate concurrency line.
+# harmon-devkit#2502 and #2541: lane-brief.md carries the per-issue full-gate
+# budget, the post-budget fix-round gate and the spent-budget-red rule, and it
+# gives the lane the command for its own full gate. The command is a value of
+# the brief, on a line of its own in a code block; who runs it and that no
+# token is needed are said beside it.
 for required in \
     'Full-gate budget:' \
     'post-budget fix-round gate (the gate a fix round uses where the repository or the operator permits it once the budget is spent):' \
-    'policy value the orchestrator follows' \
-    'the pre-push hook runs only the secret scan, and the round-push broker' \
-    'A full-gate budget changes no repository push-gate requirement and a spent budget is never a verdict' \
+    'You start your own full gate, with exactly this command' \
+    'No step of it needs the slate owner'\''s token' \
+    'dev-flow-support/SKILL.md` § "Starting a gate"' \
     'stop and escalate unless the repository'\''s agent instructions or an attributable operator instruction for this run permit substituting' \
     'never report a red gate as passing'; do
     grep -Fq -- "$required" <(tr '\n' ' ' <"$rendered_file" | tr -s '[:space:]' ' ') ||
         fail "lane-brief omits full-gate budget contract: $required"
 done
+grep -qxF 'fixture-full-gate-command' "$rendered_file" ||
+    fail "lane-brief does not give the full gate command on a line of its own"
+# The brief names no command of its own for the full gate beside that value.
+if grep -Eq '^[[:space:]]*task (verify|ci)([[:space:]]|$)' "$rendered_file"; then
+    fail "lane-brief starts a heavy gate with task directly"
+fi
 for forbidden in \
     'concurrent full gates:' \
     '{{max-concurrent-full-gates}}' \

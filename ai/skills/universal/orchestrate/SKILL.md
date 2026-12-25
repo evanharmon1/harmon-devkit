@@ -249,7 +249,7 @@ skipped, and the lane is still retired.
 | `session-end` | When dispatch from the ready set stops |
 | `rigor`, `rigor-exceptions` | Policy resolution for the slate and for the named issues |
 | `parallel-lanes`, `in-flight`, `refill-slots` | Every dispatch, and refilling a slot after a handoff |
-| `full-gates-per-issue`, `full-gates-at-once` | The gate budget in each lane brief, and the go for each full gate |
+| `full-gates-per-issue`, `full-gates-at-once` | The command for the full gate in each lane brief: its budget and its ceiling |
 | `implementer`, `challenger`, `reviewer` | Implementer selection and each role dispatch |
 | `review-bots`, `gating-bots` | Each run's `--finder-overrides`, and the handoff check |
 | `usage-limit` | A real usage-limit reply from any lane or role |
@@ -1305,6 +1305,7 @@ table before their intended sections.
 | `{{wall-clock-min}}` | Selected rounds policy |
 | `{{deadline}}` | Active `run.json.started_at` plus `wall_clock_min` |
 | `{{full-gate-budget}}` | Resolved `[rounds.*].full_gate_runs` per-issue full-gate ceiling (or `unbounded`) |
+| `{{full-gate-command}}` | The command the lane starts its own full gate with, built by `lane-brief-values.mjs`: the gate runner with the lane's own budget and the slate's ceiling, each only where it is set |
 | `{{post-budget-fix-gate}}` | Lighter fix-round gate used where the repository or operator permits it once the per-issue full-gate budget is spent (`[gates].round_docs` + targeted tests + `[gates].secret_scan`, with PR CI authoritative) |
 | `{{max-agent-runs}}` | Selected breadth envelope |
 | `{{max-parallel-agents}}` | Selected breadth envelope |
@@ -2283,16 +2284,24 @@ The record names the PR, head, run and job IDs and the failing test.
 A resumed session reads that record before re-running so it cannot spend the
 allowance again.
 
-Bound parallel implementers by `[breadth]` and strategy and heavy local stages
-by host capacity. When resolved, `[gates].max_concurrent_full_gates` sets a
-per-slate concurrency ceiling on full gate runs (default unbounded beyond
-`max_parallel_agents`) and `[rounds.*].full_gate_runs` sets a per-issue
-full-gate budget (default unbounded so repositories that set neither key keep
-today's behavior). Where lane profiles in one slate record different values for
-`[gates].max_concurrent_full_gates`, the orchestrator follows the lowest. Both
-values are resolved policy the orchestrator follows (no separate admission
-command or push-gate enforcement is assumed here). A spent budget is a ceiling on work and never a verdict: if the full gate last ran red or
-indeterminate when the budget is spent, report the lane as blocked and escalate —
+Bound parallel implementers by `[breadth]` and strategy. Heavy gates are
+bounded by the gate runner, which every heavy gate starts through
+(`dev-flow-support/SKILL.md` § "Starting a gate": the command, who runs it,
+and what each ending means). When resolved, `[gates].max_concurrent_full_gates`
+sets a per-slate ceiling on full gates running at once (default unbounded) and
+`[rounds.*].full_gate_runs` sets a per-issue budget of full gate runs (default
+unbounded, so a repository that sets neither key only gains the runner). The
+orchestrator sets both and starts no lane's gate: the lane's brief carries the
+finished command, and the lane runs it itself. Where lane profiles in one slate
+record different values for `[gates].max_concurrent_full_gates`, the brief
+carries the lowest. The orchestrator reads the state of an issue with
+`gate-runner.mjs status --issue <n> --budget <b>`, and after the operator's
+decision sets an expired hold aside with `gate-runner.mjs reopen --issue <n>`.
+For a fix-round push it gives `review/assets/push-fix-round.sh` the same limits
+(`--issue`, `--full-gate-runs`, `--max-concurrent-full-gates`, `--gate-slate`)
+and, only on the operator's instruction, `--spent-budget-permission` with that
+instruction in words. A spent budget is a ceiling on work and never a verdict: if the full gate last ran red or
+left no result when the budget is spent, report the lane as blocked and escalate —
 never as passing. Pass operator values to `devflow-policy.mjs resolve` as
 `--full-gate-runs <n>` and `--max-concurrent-full-gates <n>`. An operator value
 supplied when resolving the lane's policy is recorded in the slate plan and

@@ -132,6 +132,16 @@ export function buildBriefValues({ plan, lane, facts, nonce, at, generation, act
     ? `unbounded (every code round runs ${roundCodeLabel})`
     : `${fullGateRuns} full gate run(s) per issue (${roundCodeLabel})`
   const postBudgetFixGateText = `${roundDocsLabel} + targeted tests for touched files + ${secretScanLabel} (PR CI remains authoritative)`
+  // The command the lane starts its full gate with (dev-flow-support § "Starting
+  // a gate"). Each limit has one source: the budget is this lane's own, and the
+  // ceiling is the lowest any lane profile of the slate records. The slate is
+  // read, when the gate starts, from the file in which the run records its owner.
+  const ceilings = [selected, ...(plan.lane_profiles ?? []).map((entry) => entry.policy)]
+    .map((policy) => policy.gates?.max_concurrent_full_gates).filter(Number.isInteger)
+  const fullGateCommand = `node <support-dir>/gate-runner.mjs run ${profile.gates?.round_code ?? '<the [gates].round_code target>'}` +
+    (fullGateRuns === null && ceilings.length === 0 ? '' : ` --issue ${issue.number}`) +
+    (fullGateRuns === null ? '' : ` --budget ${fullGateRuns}`) +
+    (ceilings.length === 0 ? '' : ` --slate-file '${`${runDir}/owner-slate`.replace(/'/g, `'\\''`)}' --ceiling ${Math.min(...ceilings)}`)
   const deadline = new Date(Date.parse(at) + profile.caps.wall_clock_min * 60000).toISOString().replace(/\.000Z$/, 'Z')
   const projection = `rigor ${profile.rigor} (${profile.rigor_source}); caps ${JSON.stringify(profile.caps)}; breadth ${JSON.stringify(profile.breadth)}; tiers ${JSON.stringify(profile.role_tiers)}; strategy ${profile.strategy} (${profile.strategy_source}); projection file ${runDir}/policy.json`
   const sentinelPrefixes = { ready: 'MERGE-READY', handoff: 'DRAFT-PUBLISHED', blocked: 'BLOCKED' }
@@ -169,7 +179,7 @@ export function buildBriefValues({ plan, lane, facts, nonce, at, generation, act
     rigor: profile.rigor, 'rigor-source': profile.rigor_source,
     ...Object.fromEntries(['challenge', 'review', 'integration', 'remediation'].map((key) => [`${key}-cap`, String(profile.caps[key])])),
     'min-rounds': String(profile.caps.min_rounds), 'wall-clock-min': String(profile.caps.wall_clock_min), deadline,
-    'full-gate-budget': fullGateBudgetText, 'post-budget-fix-gate': postBudgetFixGateText,
+    'full-gate-budget': fullGateBudgetText, 'post-budget-fix-gate': postBudgetFixGateText, 'full-gate-command': fullGateCommand,
     'max-in-flight': String(profile.breadth.max_in_flight),
     'max-agent-runs': String(profile.breadth.max_agent_runs), 'max-parallel-agents': String(profile.breadth.max_parallel_agents),
     strategy: profile.strategy, 'strategy-source': profile.strategy_source,

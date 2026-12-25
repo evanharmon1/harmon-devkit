@@ -161,13 +161,16 @@ whatever REST read path the environment provides. The orchestrator performs
 claim, acceptance-criterion updates and integration with its own credentials.
 A cloud VM never holds a Codex login; never ask the lane to log in to Codex.
 
-`task verify` takes about 30 minutes there. Run long gates detached and poll the
-log to the actual `GATE-EXIT=` line, retaining a failing or indeterminate result:
+`task verify` takes about 30 minutes there. It starts through the gate runner
+(`dev-flow-support/SKILL.md` § "Starting a gate"), without an issue or a
+slate: a cloud VM shares neither its attempts nor its slots with another lane.
+Run long gates detached and poll the log to the actual `GATE-EXIT=` line,
+retaining a failing or indeterminate result:
 
 ```sh
 g="$(mktemp /tmp/gate.XXXXXX)"
 cat >"$g" <<'GATE'
-task verify
+node <support-dir>/gate-runner.mjs run verify
 echo GATE-EXIT=$?
 GATE
 nohup bash "$g" >"$g.log" 2>&1 & disown
