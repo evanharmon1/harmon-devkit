@@ -117,7 +117,7 @@
 // inconclusive rather than a "no", and falls through to --repo-root when given;
 // only an explicit root (`parent: null`) or a cycle is a definitive "no".
 
-import { readFileSync, readdirSync, existsSync, writeFileSync, mkdtempSync, rmSync, realpathSync } from "node:fs";
+import { lstatSync, readFileSync, readdirSync, existsSync, writeFileSync, mkdtempSync, rmSync, realpathSync } from "node:fs";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import os from "node:os";
@@ -3732,6 +3732,27 @@ const CLOSURE_READER_PATHS = [
   ["scripts", "dev-flow-exit.mjs"],
 ];
 
+// probeClosure DIR LAYOUTS — the first layout that is there, or null; throws
+// when that candidate could run a file from outside DIR (harmon-devkit#1113).
+// Node resolves imports from a file's real path, so a linked reader or lib/
+// loads what sits at the link's target. A dangling link counts as there. A
+// directory link on the way to the reader may stay inside DIR. Both entrypoints
+// carry this same text, since the engine may import nothing before it
+// delegates; run-exit-fixtures.mjs compares the two.
+function probeClosure(closureDir, layouts) {
+  const refuse = (what) => { throw new Error(`${what}; a closure-resident path must be a regular file`); };
+  const present = (file) => lstatSync(file, { throwIfNoEntry: false });
+  const reader = layouts.map((rel) => path.join(closureDir, ...rel)).find(present);
+  if (!reader) return null;
+  const tree = readdirSync(path.dirname(reader), { recursive: true, withFileTypes: true });
+  const link = tree.find((entry) => entry.isSymbolicLink());
+  if (link) refuse(`${path.join(link.parentPath, link.name)} is a symlink`);
+  if (!lstatSync(reader).isFile()) refuse(`${reader} is not a regular file`);
+  const inside = path.relative(realpathSync(closureDir), realpathSync(reader));
+  if (path.isAbsolute(inside) || inside.split(path.sep)[0] === "..") refuse(`${reader} resolves outside ${closureDir}`);
+  return reader;
+}
+
 // Same self-modification boundary as devflow-policy.mjs's own --closure
 // (see its tryDelegateToClosure for the full rationale): this script's own
 // exit computation is exactly as gate-able as the policy it resolves, so a
@@ -3745,8 +3766,13 @@ function tryDelegateToClosure(argv) {
     console.error("dev-flow-exit: --closure requires a directory argument");
     return 1;
   }
-  const candidates = CLOSURE_READER_PATHS.map((rel) => path.join(closureDir, ...rel));
-  const trustedScript = candidates.find((candidate) => existsSync(candidate));
+  let trustedScript;
+  try {
+    trustedScript = probeClosure(closureDir, CLOSURE_READER_PATHS);
+  } catch (err) {
+    console.error(`dev-flow-exit: ${err.message}`);
+    return 1;
+  }
   if (!trustedScript) {
     // Same reasoning as devflow-policy.mjs's tryDelegateToClosure: a merge
     // base that predates this reader's own existence has no trusted copy to

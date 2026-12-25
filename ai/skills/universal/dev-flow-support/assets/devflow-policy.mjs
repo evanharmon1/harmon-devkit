@@ -78,7 +78,7 @@
 //   harmon-devkit#1248 and held to the same answers by the vendored
 //   conformance corpus `.devflow-conformance-v2.json` beside this file.
 
-import { lstatSync, readFileSync, existsSync, realpathSync, statSync } from "node:fs";
+import { lstatSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
@@ -5423,6 +5423,27 @@ const CLOSURE_READER_PATHS = [
   ["scripts", "devflow-policy.mjs"],
 ];
 
+// probeClosure DIR LAYOUTS — the first layout that is there, or null; throws
+// when that candidate could run a file from outside DIR (harmon-devkit#1113).
+// Node resolves imports from a file's real path, so a linked reader or lib/
+// loads what sits at the link's target. A dangling link counts as there. A
+// directory link on the way to the reader may stay inside DIR. Both entrypoints
+// carry this same text, since the engine may import nothing before it
+// delegates; run-exit-fixtures.mjs compares the two.
+function probeClosure(closureDir, layouts) {
+  const refuse = (what) => { throw new Error(`${what}; a closure-resident path must be a regular file`); };
+  const present = (file) => lstatSync(file, { throwIfNoEntry: false });
+  const reader = layouts.map((rel) => path.join(closureDir, ...rel)).find(present);
+  if (!reader) return null;
+  const tree = readdirSync(path.dirname(reader), { recursive: true, withFileTypes: true });
+  const link = tree.find((entry) => entry.isSymbolicLink());
+  if (link) refuse(`${path.join(link.parentPath, link.name)} is a symlink`);
+  if (!lstatSync(reader).isFile()) refuse(`${reader} is not a regular file`);
+  const inside = path.relative(realpathSync(closureDir), realpathSync(reader));
+  if (path.isAbsolute(inside) || inside.split(path.sep)[0] === "..") refuse(`${reader} resolves outside ${closureDir}`);
+  return reader;
+}
+
 function tryDelegateToClosure(argv) {
   const idx = argv.indexOf("--closure");
   if (idx === -1) return null;
@@ -5431,8 +5452,13 @@ function tryDelegateToClosure(argv) {
     console.error("devflow-policy: --closure requires a directory argument");
     return 1;
   }
-  const candidates = CLOSURE_READER_PATHS.map((rel) => path.join(closureDir, ...rel));
-  const trustedScript = candidates.find((candidate) => existsSync(candidate));
+  let trustedScript;
+  try {
+    trustedScript = probeClosure(closureDir, CLOSURE_READER_PATHS);
+  } catch (err) {
+    console.error(`devflow-policy: ${err.message}`);
+    return 1;
+  }
   if (!trustedScript) {
     // A merge base that predates this reader's own existence (this change
     // may be the one introducing it) has no trusted copy to delegate to at

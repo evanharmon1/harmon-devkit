@@ -5,7 +5,7 @@
 // Invoked by test-dev-flow-exit.sh; see ai/schemas/README.md for the
 // fixture directory layout this reads.
 
-import { readFileSync, existsSync, readdirSync, mkdtempSync, rmSync, mkdirSync, copyFileSync } from "node:fs";
+import { readFileSync, existsSync, readdirSync, mkdtempSync, rmSync, mkdirSync, copyFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import path from "node:path";
 import os from "node:os";
@@ -469,19 +469,22 @@ function checkExitCode(expected, actual, status) {
 // whatever devflow-policy.mjs + lib/toml-lite.mjs the
 // repository currently ships — never a copy committed under
 // ai/schemas/fixtures/, so a --closure fixture can never drift from the
-// real reader (see reader-self-modification-boundary/README.md).
-function buildTrustedClosure() {
+// real reader (see reader-self-modification-boundary/README.md). `layout` is
+// the directory the readers sit in below the closure; the default is the one
+// the two committed --closure fixtures cover on purpose.
+function buildTrustedClosure(layout = "scripts") {
   const tmp = mkdtempSync(path.join(os.tmpdir(), "devflow-closure-"));
-  mkdirSync(path.join(tmp, "scripts", "lib"), { recursive: true });
-  copyFileSync(path.join(SCRIPTS_DIR, "devflow-policy.mjs"), path.join(tmp, "scripts", "devflow-policy.mjs"));
-  copyFileSync(path.join(SCRIPTS_DIR, "dev-flow-exit.mjs"), path.join(tmp, "scripts", "dev-flow-exit.mjs"));
-  copyFileSync(path.join(SCRIPTS_DIR, "lib", "toml-lite.mjs"), path.join(tmp, "scripts", "lib", "toml-lite.mjs"));
+  const dir = path.join(tmp, layout);
+  mkdirSync(path.join(dir, "lib"), { recursive: true });
+  copyFileSync(path.join(SCRIPTS_DIR, "devflow-policy.mjs"), path.join(dir, "devflow-policy.mjs"));
+  copyFileSync(path.join(SCRIPTS_DIR, "dev-flow-exit.mjs"), path.join(dir, "dev-flow-exit.mjs"));
+  copyFileSync(path.join(SCRIPTS_DIR, "lib", "toml-lite.mjs"), path.join(dir, "lib", "toml-lite.mjs"));
   // The exit engine's other deferred import (harmon-devkit#1239); a real
   // caller materializes the whole asset directory, so it is always there.
-  copyFileSync(path.join(SCRIPTS_DIR, "lib", "cap-authorizations.mjs"), path.join(tmp, "scripts", "lib", "cap-authorizations.mjs"));
-  copyFileSync(path.join(SCRIPTS_DIR, "lib", "integration-finder-requirements.mjs"), path.join(tmp, "scripts", "lib", "integration-finder-requirements.mjs"));
+  copyFileSync(path.join(SCRIPTS_DIR, "lib", "cap-authorizations.mjs"), path.join(dir, "lib", "cap-authorizations.mjs"));
+  copyFileSync(path.join(SCRIPTS_DIR, "lib", "integration-finder-requirements.mjs"), path.join(dir, "lib", "integration-finder-requirements.mjs"));
   // The directive replay (harmon-devkit#1008), another deferred import.
-  copyFileSync(path.join(SCRIPTS_DIR, "lib", "directives.mjs"), path.join(tmp, "scripts", "lib", "directives.mjs"));
+  copyFileSync(path.join(SCRIPTS_DIR, "lib", "directives.mjs"), path.join(dir, "lib", "directives.mjs"));
   return tmp;
 }
 
@@ -557,6 +560,189 @@ function runPolicyFixture(name, dir) {
   report(name, !problem, problem);
 }
 
+// ---------------------------------------------------------------------------
+// The --closure probe itself (harmon-devkit#1113), for both entrypoints.
+// ---------------------------------------------------------------------------
+
+// Where a reader may sit below a closure, first match first. Written out here
+// and never read from the code under test: a layout dropped from a reader's
+// own list has to fail these cases, not shorten them.
+const CLOSURE_LAYOUTS = [
+  ".",
+  "assets",
+  "ai/skills/universal/dev-flow-support/assets",
+  ".claude/skills/dev-flow-support/assets",
+  ".agents/skills/dev-flow-support/assets",
+  "scripts",
+];
+
+const PROBE_FIXTURE = path.join(FIXTURES_DIR, "reader-entry-poisoned-sibling-never-executes");
+const PROBE_POLICY = path.join(PROBE_FIXTURE, "policy.toml");
+const PROBE_ENTRYPOINTS = [
+  { script: POLICY_SCRIPT, args: ["resolve", "--policy", PROBE_POLICY, "--json"] },
+  {
+    script: EXIT_SCRIPT,
+    args: [
+      "--run", path.join(PROBE_FIXTURE, "run"), "--stage", "review", "--policy", PROBE_POLICY,
+      "--current-head", "01".repeat(20), "--json",
+      "--validator", path.join(SCRIPTS_DIR, "validate-result-schemas.mjs"),
+    ],
+  },
+];
+
+// Each case gets a scratch root of its own: `closure` is handed to the reader,
+// `outside` holds stubs that only a followed link can reach. A stub announces
+// itself on stdout, so "it did not run" is asserted, not inferred.
+function probeCase(name, { script, args }, body) {
+  const root = mkdtempSync(path.join(os.tmpdir(), "devflow-probe-"));
+  const tool = path.basename(script, ".mjs");
+  const at = (rel) => path.join(root, rel);
+  const put = (rel, content) => {
+    mkdirSync(path.dirname(at(rel)), { recursive: true });
+    writeFileSync(at(rel), content);
+  };
+  const link = (rel, target) => {
+    mkdirSync(path.dirname(at(rel)), { recursive: true });
+    symlinkSync(target, at(rel));
+  };
+  const stub = (rel, label) => put(rel, `console.log("STUB ${label}");\n`);
+  const probe = (closure, ...extra) => run(script, [...args, "--closure", closure, ...extra]);
+  mkdirSync(at("closure"));
+  stub(`outside/${tool}.mjs`, "outside");
+  let problem;
+  try {
+    problem = body({ reader: `${tool}.mjs`, tool, args, script, at, put, link, stub, probe });
+  } catch (err) {
+    problem = err.message;
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+  report(`closure-probe/${tool}: ${name}`, !problem, problem);
+}
+
+const describeRun = (r) => `exit ${r.status}, stdout ${JSON.stringify(r.stdout.slice(0, 200))}, stderr ${JSON.stringify(r.stderr.slice(0, 400))}`;
+
+// A refusal exits 1, says exactly this, and ran nothing.
+function refusalProblem(tool, what, r) {
+  const wanted = `${tool}: ${what}; a closure-resident path must be a regular file\n`;
+  return r.status === 1 && r.stdout === "" && r.stderr === wanted ? null : `expected only ${JSON.stringify(wanted)}, got ${describeRun(r)}`;
+}
+
+function stubProblem(label, r) {
+  return r.status === 0 && r.stdout === `STUB ${label}\n` ? null : `expected the ${label} stub to run, got ${describeRun(r)}`;
+}
+
+function runClosureProbeCases() {
+  // The entrypoints cannot share a module: one that ran before delegation
+  // would be the branch's own code. So the two texts are compared instead.
+  const probeText = (script) => {
+    const found = /^const CLOSURE_READER_PATHS = [^]*?^\];$|^function probeClosure[^]*?^}$/gm;
+    return (readFileSync(script, "utf8").match(found) ?? []).join("\n").replaceAll(path.basename(script), "READER");
+  };
+  const [policyText, exitText] = [POLICY_SCRIPT, EXIT_SCRIPT].map(probeText);
+  report(
+    "closure-probe: both entrypoints carry the same layouts and the same probe",
+    policyText === exitText && policyText.includes("function probeClosure("),
+    "CLOSURE_READER_PATHS or probeClosure differs between devflow-policy.mjs and dev-flow-exit.mjs, or is missing",
+  );
+
+  for (const entry of PROBE_ENTRYPOINTS) {
+    probeCase("refuses a reader that is a link", entry, ({ reader, tool, at, link, probe }) => {
+      link(`closure/${reader}`, at(`outside/${reader}`));
+      return refusalProblem(tool, `${at(`closure/${reader}`)} is a symlink`, probe(at("closure")));
+    });
+    probeCase("refuses a link before it reads the candidate for a flag it supports", entry, ({ reader, tool, at, link, probe }) => {
+      link(`closure/${reader}`, at(`outside/${reader}`));
+      return refusalProblem(tool, `${at(`closure/${reader}`)} is a symlink`, probe(at("closure"), "--merge-base-policy-absent"));
+    });
+    probeCase("refuses a linked lib/ beside a regular reader", entry, ({ reader, tool, at, put, link, stub, probe }) => {
+      put(`closure/${reader}`, 'import "./lib/helper.mjs";\n');
+      stub("outside/lib/helper.mjs", "outside lib");
+      link("closure/lib", at("outside/lib"));
+      return refusalProblem(tool, `${at("closure/lib")} is a symlink`, probe(at("closure")));
+    });
+    probeCase("refuses a linked file inside lib/", entry, ({ reader, tool, at, put, link, stub, probe }) => {
+      put(`closure/${reader}`, 'import "./lib/helper.mjs";\n');
+      stub("outside/lib/helper.mjs", "outside lib");
+      link("closure/lib/helper.mjs", at("outside/lib/helper.mjs"));
+      return refusalProblem(tool, `${at("closure/lib/helper.mjs")} is a symlink`, probe(at("closure")));
+    });
+    probeCase("refuses a linked schema", entry, ({ reader, tool, at, put, link, stub, probe }) => {
+      stub(`closure/${reader}`, "closure");
+      put("outside/run.schema.json", "{}\n");
+      link("closure/schemas/run.schema.json", at("outside/run.schema.json"));
+      return refusalProblem(tool, `${at("closure/schemas/run.schema.json")} is a symlink`, probe(at("closure")));
+    });
+    if (entry.script === EXIT_SCRIPT) {
+      probeCase("refuses a linked devflow-policy.mjs beside the engine", entry, ({ reader, tool, at, put, link, stub, probe }) => {
+        put(`closure/${reader}`, 'import "./devflow-policy.mjs";\n');
+        stub("outside/devflow-policy.mjs", "outside policy reader");
+        link("closure/devflow-policy.mjs", at("outside/devflow-policy.mjs"));
+        return refusalProblem(tool, `${at("closure/devflow-policy.mjs")} is a symlink`, probe(at("closure")));
+      });
+    }
+    probeCase("refuses a dangling link instead of taking a later layout", entry, ({ reader, tool, at, link, stub, probe }) => {
+      link(`closure/${reader}`, at("nowhere"));
+      stub(`closure/scripts/${reader}`, "later layout");
+      return refusalProblem(tool, `${at(`closure/${reader}`)} is a symlink`, probe(at("closure")));
+    });
+    probeCase("refuses a candidate that is a directory", entry, ({ reader, tool, at, stub, probe }) => {
+      stub(`closure/${reader}/index.mjs`, "directory");
+      return refusalProblem(tool, `${at(`closure/${reader}`)} is not a regular file`, probe(at("closure")));
+    });
+    probeCase("refuses a reader reached through a directory link that leaves the closure", entry, ({ reader, tool, at, link, stub, probe }) => {
+      stub(`outside/skills/dev-flow-support/assets/${reader}`, "outside tree");
+      link("closure/.claude/skills", at("outside/skills"));
+      const found = at(`closure/.claude/skills/dev-flow-support/assets/${reader}`);
+      return refusalProblem(tool, `${found} resolves outside ${at("closure")}`, probe(at("closure")));
+    });
+
+    probeCase("accepts a directory link that stays inside the closure", entry, ({ reader, at, link, stub, probe }) => {
+      stub(`closure/.agents/skills/dev-flow-support/assets/${reader}`, "inside");
+      link("closure/.claude/skills", "../.agents/skills");
+      return stubProblem("inside", probe(at("closure")));
+    });
+    probeCase("accepts a closure below a linked temporary directory", entry, ({ reader, at, link, stub, probe }) => {
+      stub(`closure/scripts/${reader}`, "linked parent");
+      link("tmp-link", at("."));
+      return stubProblem("linked parent", probe(at("tmp-link/closure")));
+    });
+
+    probeCase("takes the first layout that has a reader", entry, ({ reader, at, stub, probe }) => {
+      for (const layout of CLOSURE_LAYOUTS) stub(path.join("closure", layout, reader), layout);
+      for (const layout of CLOSURE_LAYOUTS) {
+        const problem = stubProblem(layout, probe(at("closure")));
+        if (problem) return problem;
+        rmSync(at(path.join("closure", layout, reader)));
+      }
+      const none = probe(at("closure"));
+      return none.status === 1 && none.stderr.includes("the reader must land on the merge base") ? null : `with no reader left: ${describeRun(none)}`;
+    });
+
+    // The real reader answers as it does without --closure. A line put at the
+    // top of the closure's copy proves that this copy gave the answer.
+    const direct = run(entry.script, entry.args);
+    const sameAnswer = (r) => r.status === direct.status && r.stdout === direct.stdout && direct.stdout.startsWith("{");
+    for (const layout of CLOSURE_LAYOUTS) {
+      probeCase(`runs the real reader at ${layout}`, entry, ({ reader, probe }) => {
+        const closure = buildTrustedClosure(layout);
+        try {
+          const copy = path.join(closure, layout, reader);
+          writeFileSync(copy, readFileSync(copy, "utf8").replace("\n", '\nconsole.error("CLOSURE COPY RAN");\n'));
+          const r = probe(closure);
+          return sameAnswer(r) && r.stderr.includes("CLOSURE COPY RAN\n") ? null : describeRun(r);
+        } finally {
+          rmSync(closure, { recursive: true, force: true });
+        }
+      });
+    }
+    probeCase("accepts the package's own assets directory", entry, ({ probe }) => {
+      const r = probe(SCRIPTS_DIR);
+      return sameAnswer(r) ? null : describeRun(r);
+    });
+  }
+}
+
 function main() {
   if (!existsSync(FIXTURES_DIR)) {
     console.error(`no fixtures directory at ${FIXTURES_DIR}`);
@@ -571,6 +757,7 @@ function main() {
       runPolicyFixture(name, dir);
     }
   }
+  runClosureProbeCases();
   console.log(`\n${passes} passed, ${failures} failed`);
   process.exit(failures > 0 ? 1 : 0);
 }
