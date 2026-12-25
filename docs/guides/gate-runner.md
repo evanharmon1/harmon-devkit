@@ -278,6 +278,9 @@ the outer one, and it leaves no slot record of its own.
   quota or a limit of their own are not affected. A slot that says which
   container it belongs to would settle this; it is an addition to the slot
   record that later work can make.
+- Under a memory limit the kept share is a share of that limit, not of the
+  machine. A container with a limit therefore does not see that the machine
+  around it is short of memory.
 - macOS is untested. It has neither `/proc` nor, by default, `flock`, so the
   runner would report memory, load and processors as unread and take no slots.
   Its test prints one SKIP line there.

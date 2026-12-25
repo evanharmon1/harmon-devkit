@@ -497,6 +497,38 @@ early_count="$(grep -cxF 'task TERM' "$STUB_DIR/signals" 2>/dev/null || true)"
 [ -z "$(slot_files "$own_gates")" ] || fail "a gate stopped by an early signal left its slot behind"
 pass "a stop signal that arrives before the gate exists reaches the gate once it does"
 
+# A stop signal sent to the runner's whole process group also ends the lock
+# helper, which the runner runs and waits for. The runner then ends by that
+# signal, not with an error: once while it checks its directory at the start,
+# and once while it waits beside a held slot. No gate starts, and the runner
+# leaves no file of its own behind.
+fresh
+: >"$STUB_DIR/delay-flock"
+PATH="$tmp/slow-flock:$PATH" launch helper-start run check
+wait_for "the lock helper of the directory check" test -e "$STUB_DIR/flock-waiting"
+kill -TERM -- "-$launched"
+ended "$launched"
+[ "$ended_status" -eq 143 ] || fail "a stop signal that ended the lock helper at the start ended the runner $ended_status, not by the signal: $(cat "$tmp/helper-start.err")"
+# The runner's own line is the proof that it went no further: a gate that was
+# started and stopped at once may not have recorded its start.
+! said helper-start.err "admitted check" || fail "the runner went on to admit its gate after a stop signal had ended the lock helper: $(cat "$tmp/helper-start.err")"
+[ ! -e "$STUB_DIR/ran" ] || fail "a gate started after a stop signal had ended the lock helper"
+[ -z "$(find "$own_gates/slots" -type f)" ] || fail "the runner left a file behind: $(find "$own_gates/slots" -type f)"
+fresh
+hold_record "$(slot 1)" '{"format":1,"cores":1,"memory_mb":1024}'
+DEVFLOW_GATE_DIR="$gates" PATH="$tmp/slow-flock:$PATH" launch helper-wait run check --poll 0.1
+wait_for "the wait beside the held slot" said helper-wait.err "1 held slot(s) take 1 of 1 core(s)"
+: >"$STUB_DIR/delay-flock"
+wait_for "the lock helper of a later look" test -e "$STUB_DIR/flock-waiting"
+kill -TERM -- "-$launched"
+ended "$launched"
+[ "$ended_status" -eq 143 ] || fail "a stop signal that ended the lock helper during a wait ended the runner $ended_status, not by the signal: $(cat "$tmp/helper-wait.err")"
+! said helper-wait.err "admitted check" || fail "the runner went on to admit its gate after a stop signal had ended the lock helper: $(cat "$tmp/helper-wait.err")"
+[ ! -e "$STUB_DIR/ran" ] || fail "a gate started after a stop signal had ended the lock helper"
+[ "$(find "$gates/slots" -type f ! -name '*.held' | wc -l)" -eq 1 ] || fail "the runner left a file of its own beside the held slot"
+let_go
+pass "a stop signal that also ends the lock helper ends the runner by that signal, with no gate and no file left"
+
 # While the runner still waits for room there is no gate to stop: it ends by
 # the signal and starts nothing.
 fresh
@@ -745,7 +777,22 @@ hold_record "$(slot 2)" '{"format":1,"cores":1,"memory_mb":9000}'
 DEVFLOW_GATE_DIR="$gates" expect 124 run verify --wait-max 0
 said err "2 held slot(s) take 18000 of 24576 MB" || fail "two held slots were not added up in memory"
 let_go
-pass "two held slots count with their sum"
+# The two live readings take off the sum as well, and a heavy gate counts the
+# slots of smaller classes in it. A light and a medium slot are held: 3 cores
+# and 4096 MB. On 16 processors `verify` starts at a load of 9 and waits at 10;
+# of 32768 MB it starts with 20480 MB available and waits with one less.
+machine 20480 9.00 32768 16
+hold_record "$(slot 1)" '{"format":1,"cores":1,"memory_mb":1024}'
+hold_record "$(slot 2)" '{"format":1,"cores":2,"memory_mb":3072}'
+DEVFLOW_GATE_DIR="$gates" expect 0 run verify --wait-max 0
+machine 20480 10.00 32768 16
+DEVFLOW_GATE_DIR="$gates" expect 124 run verify --wait-max 0
+said err "the load is 10 on 16 processor(s), held slots reserve 3 core(s) and the gate asks for 4" || fail "the load check did not take off the sum of the cores of two smaller slots"
+machine 20479 9.00 32768 16
+DEVFLOW_GATE_DIR="$gates" expect 124 run verify --wait-max 0
+said err "20479 MB are available, held slots reserve 4096 MB, the gate asks for 8192 MB and 8192 MB stay free" || fail "the memory check did not take off the sum of the memory of two smaller slots"
+let_go
+pass "two held slots count with their sum, in the slots and in both live readings"
 
 # The exit status of flock that means a conflict is the only one read as
 # held. Any other failure ends the runner and names it.

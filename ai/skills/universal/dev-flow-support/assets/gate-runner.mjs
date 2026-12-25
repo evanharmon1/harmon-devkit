@@ -48,8 +48,7 @@ const CLASSES = Object.freeze({
 // table gives a target. Heaviest first: the first role that names a target
 // counts, so the heavier class wins when two roles name one.
 const V2_ROLE_CLASS = Object.freeze({ round_code: "heavy", pre_pr: "medium", round_docs: "light", secret_scan: "light" });
-// The reader's Taskfile target slug.
-const GATE_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*(?::[a-z0-9]+(?:-[a-z0-9]+)*)*$/;
+const GATE_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*(?::[a-z0-9]+(?:-[a-z0-9]+)*)*$/; // the reader's Taskfile target slug
 const STOP_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"];
 
 class Refusal extends Error {}
@@ -147,15 +146,16 @@ function costClass(gate) {
 }
 
 // Try to take an exclusive kernel lock on an open file through flock(1), which
-// Node lacks; never waits. The lock belongs to the open file, and this process
-// keeps the file: the lock holds until the descriptor closes, and the kernel
-// closes it when this process dies, however it dies. Only the status that
-// means a conflict counts as held; any other failure is an error.
+// Node lacks; never waits. The lock belongs to the open file, which this
+// process keeps: it holds until the descriptor closes, and the kernel closes it
+// when this process dies, however it dies. Only the status that means a
+// conflict counts as held; any other failure is an error. A helper that died
+// of a stop signal marks its error, and the runner ends by that signal.
 function flock(fd) {
   const result = spawnSync("flock", ["-n", "3"], { stdio: ["ignore", "ignore", "ignore", fd] });
   if (result.error) throw result.error;
-  if (result.status !== 0 && result.status !== 1) throw new Error(`flock ended with ${result.signal ?? `status ${result.status}`}`);
-  return result.status === 0;
+  if (result.status === 0 || result.status === 1) return result.status === 0;
+  throw Object.assign(new Error(`flock ended with ${result.signal ?? `status ${result.status}`}`), { stop: STOP_SIGNALS.includes(result.signal) && result.signal });
 }
 
 // A new file that every user's runner can open, whatever the umask.
@@ -185,6 +185,7 @@ function unusable(dir, make) {
     closeSync(openLock(dir));
     return null;
   } catch (e) {
+    if (e.stop) throw e;
     if (e.code === "ENOENT") return e.syscall?.startsWith("spawn") ? "flock is not installed" : "it does not exist";
     return e.code ?? e.message;
   } finally {
@@ -331,7 +332,8 @@ function nested() {
   try {
     fd = openSync(process.env.DEVFLOW_GATE_SLOT ?? "", "r");
     return !flock(fd);
-  } catch {
+  } catch (e) {
+    if (e.stop) throw e;
     return false;
   } finally {
     if (fd !== undefined) closeSync(fd);
@@ -481,6 +483,7 @@ try {
   else if (opts.command === "status") status(opts);
   else throw new Refusal(USAGE);
 } catch (e) {
+  if (e.stop) onStop(e.stop);
   say(e instanceof Refusal ? e.message : `the runner could not run: ${e.stack ?? e}`);
   process.exit(125);
 }
