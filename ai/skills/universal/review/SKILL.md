@@ -461,22 +461,19 @@ validator failure.
 in its environment and is never persisted or printed.
 
 Use the already resolved governing policy and recorded rigor (`--rigor` may
-make it explicit), and pass `--merge-base-policy <file>` or
-`--merge-base-policy-absent` as appropriate. **Start the recorder from a
-default-branch checkout, never the lane's**, and name the lane by its run. When
-the change touches `.devflow.toml`, `agent-registry.json` or a
-`dev-flow-support/assets/` package that holds the engine, the recorder
-takes the exit engine from the merge base itself, uses that one private copy for
-verification and for the final exit, and refuses `--exit-engine`. Before any
-write it refuses when it cannot establish that copy, when that engine cannot
-read the record, or when it was started from a checkout whose HEAD is not in
-the default branch. That last check catches an accident; if a branch deletes it,
-only the trusted start protects. When the merge base holds no engine, start a
-copy from outside the lane's checkout with the operator's pin as `--exit-engine`.
+make it explicit), and
+pass `--merge-base-policy <file>` or `--merge-base-policy-absent` as appropriate.
+**Only the merge base's own tools judge a change to `.devflow.toml`,
+`agent-registry.json` or a `dev-flow-support/assets/` package.** Start the
+recorder and the advance command from a checkout of the merge base (`git
+worktree add --detach <dir> <merge base>`), without `--exit-engine`; another copy
+refuses before it writes. The check catches an accident; against a branch that
+deletes it, only the trusted start protects. Catch such a branch up before its
+first round. `assets/post-evidence.sh` and `assets/push-fix-round.sh` refuse a
+checkout behind the default branch, so run those two from that branch's.
 Carry the same repeatable `--add-finder` / `--select-finder` flags used at
 resolution. The recorder does not establish a policy trust boundary for its
-caller, who still picks both policy files (harmon-devkit#2469). Public round
-evidence remains a separate, orchestrator-owned
+caller. Public round evidence remains a separate, orchestrator-owned
 `assets/post-evidence.sh` publication after the computed exit.
 
 ```sh
@@ -548,16 +545,12 @@ by hand.
 
 ## Verify, adjudicate, publish, exit
 
-`assets/record-pass.sh` runs this whole sequence and is the normal route. By
-hand, before adjudication, run `node <governing-engine> --run <record> --stage
+`assets/record-pass.sh` runs this sequence and is the normal route. By hand,
+before adjudication, run `node <governing-engine> --run <record> --stage
 <stage> --policy <policy> --current-head <head> --repo-root <trusted-repo>
 --history <record>/history.<stage>.json --heads <record>/heads.json --verification-only
 --json`, capturing both its status and JSON projection. `<governing-engine>` is
-the merge base's `dev-flow-exit.mjs`, extracted with its whole asset directory
-as `/integrate` § "Integration exit: follow the engine, not memory" does it,
-whenever the change touches that directory, `.devflow.toml` or
-`agent-registry.json`; otherwise it is
-`dev-flow-support/assets/dev-flow-exit.mjs`. Materialize the trusted history and head map from the feature-owner's
+`dev-flow-support/assets/dev-flow-exit.mjs` of the copy that rule names. Materialize the trusted history and head map from the feature-owner's
 verified branch state before dispatch; never let a finder supply them. The
 change ledger is per stage — `<record>/history.<stage>.json` for the stage
 being verified, never a shared `history.json`, because its entries carry only
@@ -583,8 +576,8 @@ disposition, classification, reason, and evidence for every finding, validated
 against every accepted pass. Cite any verified provenance/fingerprint
 correction in `evidence`; keep the machine values in the verification/exit
 projection rather than adding fields the adjudication schema rejects. Only
-after that write, run the exit command again with the same engine copy, trusted
-repository history and head map, persist its returned JSON as `verdict.json`, and act on
+after that write, run the exit command again with the same engine copy, repository
+history and head map, persist its returned JSON as `verdict.json`, and act on
 that second outcome.
 
 Follow “Owner-token caller contract” in `$support_dir/../SKILL.md`, with the support directory resolved physically via `cd … && pwd -P`.
@@ -931,9 +924,8 @@ resolved stage cap still has headroom. Before dispatch, record it with
 <operator> --instruction "<reason>" --policy <file>` and the usual run and
 owner arguments. Supply exactly one of `--merge-base-policy <file>` with
 the trusted merge-base copy or `--merge-base-policy-absent` when the merge
-base has no policy. Use the same `--repo-root` as `record-pass.sh`. This writer
-does not find the merge base's engine itself: when the merge base governs,
-pass the extracted `<governing-engine>` as `--exit-engine`. It takes rigor from the run's
+base has no policy. Use the same `--repo-root` and start it from the same copy
+as `record-pass.sh`. The writer takes rigor from the run's
 `policy.json` and ignores a caller's `--rigor`. It refreshes the ledger and head
 map, then requires the governing engine to confirm convergence of the prior
 round at the current head (§ Stage advance write). A note in

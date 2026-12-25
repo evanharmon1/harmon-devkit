@@ -2738,23 +2738,21 @@ for (const [label, hiddenBy] of [['hidden-config', 'diff.ignoreSubmodules'], ['h
   console.log(`PASS: a round on a submodule hidden by ${hiddenBy}${readsMarks ? '' : ' and a marked text file'} is verified, recovered and published`);
 }
 JS
-# Which engine judges a change that touches the engine (harmon-devkit#793). Two
-# kinds of recorder run here: `trusted`, from the repository's own checkout on
-# main, and `outside`, a copy of the BRANCH's tools that lies in no repository.
-# The outside one carries the branch's engine, so without the merge-base rule
-# that engine would judge itself.
+# Which tool judges a change to the governing files (harmon-devkit#793): only a
+# copy with the merge base's bytes. `trusted` is the repository's own checkout
+# on main; `outside` extracts a commit's tools to a place in no repository.
 node --input-type=module - "$asset_dir" "$test_tmp" <<'JS'
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync, mkdirSync, cpSync, existsSync, readdirSync, renameSync, rmSync, symlinkSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, cpSync, existsSync, readdirSync, renameSync, rmSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 const [assets, tmp] = process.argv.slice(2);
 const source = join(assets, '../../../../..');
-const root = join(tmp, 'governing-engine'), scratch = join(root, 'scratch'), log = join(root, 'engines.log');
-mkdirSync(scratch, { recursive: true });
-const env = { ...process.env, GIT_CONFIG_GLOBAL: join(root, 'gitconfig'), GIT_CONFIG_NOSYSTEM: '1', TMPDIR: scratch, ENGINE_LOG: log };
+const root = join(tmp, 'governing-engine'), log = join(root, 'engines.log');
+mkdirSync(root, { recursive: true });
+const env = { ...process.env, GIT_CONFIG_GLOBAL: join(root, 'gitconfig'), GIT_CONFIG_NOSYSTEM: '1', ENGINE_LOG: log };
 for (const k of Object.keys(env)) if (/^GIT_CONFIG_(COUNT|PARAMETERS|KEY_|VALUE_)/.test(k)) delete env[k];
 const put = (p, v) => writeFileSync(p, JSON.stringify(v, null, 2) + '\n');
 const read = (p) => JSON.parse(readFileSync(p, 'utf8'));
@@ -2779,20 +2777,8 @@ const inject = (file, anchor, code) => {
 };
 const CLI = `process.argv[1]?.endsWith('dev-flow-exit.mjs')`;
 const note = (text) => `writeFileSync(process.env.ENGINE_LOG, ${text}, { flag: 'a' });`;
-// The merge base's engine: the real one, which also logs each time it runs and
-// whose it is. Variables make it refuse a record, or replace a file on disk
-// while it verifies. Its reader logs when the recorder itself loads it.
-const honest = (who) => (skills) => {
-  inject(join(skills, ENGINE), 'const HERE = ', `if (${CLI}) {
-  const verification = process.argv.includes('--verification-only'), { ENGINE_FAIL, ENGINE_REPLACE, ENGINE_WITH } = process.env;
-  ${note(`\`base \${process.argv[1]} \${verification ? 'verification' : 'final'} \${'${who}'}\\n\``)}
-  const receipted = () => JSON.parse(readFileSync(path.join(process.argv[process.argv.indexOf('--run') + 1], 'run.json'), 'utf8')).receipts.some((r) => r.kind === 'pass');
-  if (ENGINE_FAIL === 'always' || (ENGINE_FAIL === 'receipted' && receipted())) { console.error('fixture: record field from a newer writer'); process.exit(2); }
-  if (ENGINE_REPLACE && verification) writeFileSync(ENGINE_REPLACE, readFileSync(ENGINE_WITH));
-}`);
-  inject(join(skills, SUPPORT, 'devflow-policy.mjs'), 'import path from "node:path";',
-    `import fixtureFs from 'node:fs';\nif (process.argv[1]?.endsWith('review/assets')) fixtureFs.${note(`\`reader ${who} \${import.meta.url}\\n\``)}`);
-};
+// The merge base's engine: the real one, which also logs whose it is.
+const honest = (who) => (skills) => inject(join(skills, ENGINE), 'const HERE = ', `if (${CLI}) ${note(`'base ${who}\\n'`)}`);
 // The branch's engine: it authorizes every adjudication and every convergence.
 const rogue = (skills) => inject(join(skills, ENGINE), 'const HERE = ', `${note(`'rogue loaded\\n'`)}
 if (${CLI}) {
@@ -2831,8 +2817,9 @@ const makeRepo = (label, { layout = SOURCE, tools = true, main = honest(label) }
   g('update-ref', 'refs/remotes/origin/main', base);
   g('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
 
-  // A branch with one change, walked to review. `two` adds a second finder slot.
-  const openRun = (name, change = () => {}, { two = false } = {}) => {
+  // A branch with one change, walked to review. `exhausted` adds a second finder
+  // slot that failed.
+  const openRun = (name, change = () => {}, { exhausted = false } = {}) => {
     const n = ++issue, branch = `${n}-${name}`, runId = `run-${n}-${name}`, slate = `solo-${runId}`;
     g('switch', '-qc', branch);
     writeFileSync(join(repo, 'change.txt'), 'change\n');
@@ -2841,7 +2828,7 @@ const makeRepo = (label, { layout = SOURCE, tools = true, main = honest(label) }
     let head = g('rev-parse', 'HEAD');
     g('switch', '-q', 'main');
     const writer = join(plain, SUPPORT, 'run-record.mjs');
-    const finders = two ? ['--add-finder', 'review:copilot-verification'] : [];
+    const finders = exhausted ? ['--add-finder', 'review:copilot-verification'] : [];
     const resolved = exec(process.execPath, [join(plain, SUPPORT, 'devflow-policy.mjs'), 'resolve', '--policy', '.devflow.toml', '--registry', 'agent-registry.json', '--json', '--rigor', 'thorough', ...finders], repo);
     assert.ok([0, 3].includes(resolved.status), resolved.stderr);
     const policyFile = join(root, `${runId}.policy.json`), policy = JSON.parse(resolved.stdout), finder = policy.stages.review.finders[0];
@@ -2852,9 +2839,9 @@ const makeRepo = (label, { layout = SOURCE, tools = true, main = honest(label) }
     for (const stage of ['claim', 'implement', 'verify', 'review']) {
       sh(process.execPath, [writer, 'transition', '--owner-token', token, '--slate', slate, '--session', 'fixture', '--run-id', runId, '--stage', stage, ...(stage === 'claim' ? [] : ['--exit', 'fixture'])], repo);
     }
-    if (two) {
+    if (exhausted) {
       put(join(dir, 'run.json'), { ...read(join(dir, 'run.json')), finder_selection: policy.finder_selection,
-        slot_failures: two === 'pending' ? [] : [{ stage: 'review', round: 1, slot: 'copilot-verification', reason: 'finder_unavailable', head }] });
+        slot_failures: [{ stage: 'review', round: 1, slot: 'copilot-verification', reason: 'finder_unavailable', head }] });
     }
     // One open P1: the real engine answers `continue` after its adjudication.
     const finding = { id: `review-r1-${finder}-1`, path: 'change.txt', line: 1, class: 'correctness', provenance: 'original', fingerprint: 'new', priority: 'P1', recommended_disposition: 'fix', evidence: 'fixture' };
@@ -2867,26 +2854,22 @@ const makeRepo = (label, { layout = SOURCE, tools = true, main = honest(label) }
       put(adj, { schema: 2, run_id: runId, stage: 'review', round: 1, reviewed_head: head, adjudications: [{ finding_id: finding.id, reviewer_priority: 'P1', adjudicated_priority: 'P1', disposition: 'fix', reason: 'fixture', evidence: 'fixture', override: null }] });
     };
     aim();
-    const record = (skills, extra = [], vars = {}) => {
+    const record = (skills, extra = []) => {
       rmSync(log, { force: true });
-      const r = exec('bash', [join(skills, 'review/assets/record-pass.sh'), '--repo-root', repo, '--slate', slate, '--session', 'fixture', '--run-id', runId, '--pass', pass,
-        '--head', head, '--policy', join(repo, '.devflow.toml'), '--adjudication', adj, ...finders, ...extra], repo, { RUN_RECORD_OWNER_TOKEN: token, ...vars });
-      assert.deepEqual(readdirSync(scratch).filter((f) => f.startsWith('record-pass-')), [], 'the private copy is gone when the recorder ends');
-      return r;
+      return exec('bash', [join(skills, 'review/assets/record-pass.sh'), '--repo-root', repo, '--slate', slate, '--session', 'fixture', '--run-id', runId, '--pass', pass,
+        '--head', head, '--policy', join(repo, '.devflow.toml'), '--adjudication', adj, ...finders, ...extra], repo, { RUN_RECORD_OWNER_TOKEN: token });
     };
-    // A refusal names its cause and writes nothing, and no engine has judged:
-    // at most a merge base's engine was asked whether it can read the record.
-    const refused = (label, message, skills, extra = [], vars = {}) => {
-      const before = digest(dir), r = record(skills, extra, vars);
+    // A refusal names its cause, writes nothing and lets no engine judge.
+    const refused = (label, message, skills, extra = []) => {
+      const before = digest(dir), r = record(skills, extra);
       assert.equal(r.status, 2, `${label}: ${r.stdout}${r.stderr}`);
       assert.match(r.stderr, message, label);
       assert.equal(digest(dir), before, `${label}: run directory changed`);
-      const ran = engines().filter((l) => l.startsWith('base ') || l === 'rogue judged');
-      assert.ok(ran.length <= 1 && !ran.includes('rogue judged'), `${label}: an engine judged: ${ran}`);
+      assert.deepEqual(engines().filter((l) => l !== 'rogue loaded'), [], `${label}: an engine judged`);
     };
     return { dir, head: () => head, aim, branch, record, refused };
   };
-  // The branch's tools, copied to a place that belongs to no repository.
+  // A commit's tools, copied to a place that belongs to no repository.
   const outside = (branch) => {
     const to = join(root, `outside-${branch}`), tar = spawnSync('git', ['archive', '--format=tar', branch, layout], { cwd: repo, env, maxBuffer: 64 * 1024 * 1024 });
     mkdirSync(to);
@@ -2902,66 +2885,128 @@ const makeRepo = (label, { layout = SOURCE, tools = true, main = honest(label) }
   return { repo, g, base, openRun, outside, replaceEngine, trusted: join(repo, layout) };
 };
 const adjudicated = (run) => existsSync(join(run.dir, 'adjudications/review-r1.json'));
-const basePaths = () => new Set(engines().filter((l) => l.startsWith('base ')).map((l) => l.split(' ')[1]));
-const judges = () => [...new Set(engines().filter((l) => l.startsWith('base ')).map((l) => l.split(' ')[3]))];
+const judges = () => [...new Set(engines().filter((l) => l.startsWith('base ')).map((l) => l.split(' ')[1]))];
+const NOT_BASE = /is not the merge base's copy\. Nothing was written\. Start this tool from a checkout of the merge base \(git worktree add --detach <dir> [0-9a-f]{40}\), or catch the branch up/;
+// The open P1 stays open, and `who`'s engine is the only one that judged.
+const accepted = (label, run, skills, who, extra = []) => {
+  const r = run.record(skills, extra);
+  assert.equal(r.status, 0, `${label}: ${r.stdout}${r.stderr}`);
+  assert.deepEqual([JSON.parse(r.stdout).outcome, JSON.parse(r.stdout).reason], ['continue', 'below_threshold'], label);
+  assert.deepEqual(judges(), [who], label);
+  assert.ok(!engines().includes('rogue judged'), label);
+};
 
 const kit = makeRepo('kit');
-// 1. A branch engine that authorizes its own adjudication.
+// 1. A branch engine that authorizes its own adjudication: the merge base's
+// tool escalates, and the branch's own tool does not get to judge.
 {
-  const run = kit.openRun('adjudication', rogue, { two: true });
-  const r = run.record(kit.outside(run.branch));
+  const run = kit.openRun('adjudication', rogue, { exhausted: true });
+  run.refused("the branch's tool", NOT_BASE, kit.outside(run.branch));
+  const r = run.record(kit.trusted);
   assert.equal(r.status, 22, r.stdout + r.stderr);
   assert.deepEqual([read(join(run.dir, 'verdict.json')).action, read(join(run.dir, 'verdict.json')).reason], ['escalate', 'finder_unavailable']);
   assert.equal(adjudicated(run), false);
-  assert.equal(basePaths().size, 1);
-  // A round that still waits for its other finder is undecided, not unreadable.
-  const waiting = kit.openRun('waiting', rogue, { two: 'pending' });
-  for (const call of ['first', 'repeated']) assert.equal(waiting.record(kit.trusted).status, 24, `${call} call of a waiting round`);
-  console.log("PASS: the merge base's engine refuses the adjudication a branch engine would authorize for itself");
+  assert.deepEqual(judges(), ['kit']);
+  console.log('PASS: a branch engine cannot authorize the adjudication of its own round');
 }
-// 2. A branch engine that declares its own convergence, from both recorders.
+// 2. A branch engine that declares its own convergence.
 const converging = kit.openRun('convergence', rogue);
 {
   const outside = kit.outside(converging.branch);
-  // Control: that engine alone does authorize both steps on this very record.
+  converging.refused("the branch's tool", NOT_BASE, outside);
+  accepted("the merge base's tool", converging, kit.trusted, 'kit');
+  // From a trusted start no part of the branch's engine is even loaded.
+  assert.ok(!engines().includes('rogue loaded'), 'the branch engine module was loaded');
+  assert.equal(read(join(converging.dir, 'verification.review.json')).rounds.length, 1);
+  // Control: the branch's engine alone does authorize both steps on this record.
   const alone = (...a) => JSON.parse(exec(process.execPath, [join(outside, ENGINE), '--run', converging.dir, '--stage', 'review', '--policy', join(kit.repo, '.devflow.toml'), '--json', ...a], kit.repo).stdout);
   assert.equal(alone('--verification-only').action, 'adjudicate');
   assert.deepEqual([alone().outcome, alone().action], ['converged', 'advance']);
-  for (const [label, skills] of [['trusted', kit.trusted], ['outside', outside]]) {
-    const r = converging.record(skills);
-    assert.equal(r.status, 0, `${label}: ${r.stdout}${r.stderr}`);
-    const verdict = read(join(converging.dir, 'verdict.json'));
-    assert.deepEqual([verdict.outcome, verdict.reason], ['continue', 'below_threshold'], label);
-    assert.equal(read(join(converging.dir, 'verification.review.json')).rounds.length, 1, `${label}: the real engine verified the round`);
-    // The trial run before the first write belongs to a round without evidence.
-    const trial = label === 'trusted' ? ['verification'] : [];
-    assert.deepEqual(engines().filter((l) => l.startsWith('base ')).map((l) => l.split(' ')[2]), [...trial, 'verification', 'final'], label);
-    const [path] = basePaths();
-    assert.equal(basePaths().size, 1, `${label}: both computations use one copy`);
-    assert.ok(path.startsWith(scratch) && !existsSync(path), `${label}: ${path} is private and removed`);
-    // From a trusted start no part of the branch's engine is even loaded.
-    if (label === 'trusted') assert.ok(!engines().includes('rogue loaded'), 'the branch engine module was loaded');
+  console.log('PASS: a branch engine that alone answers converged cannot converge its own stage');
+}
+// 3. Any copy with the merge base's bytes may judge, wherever it lies.
+{
+  const run = kit.openRun('identical', rogue);
+  accepted('a default-branch checkout that has not moved', run, kit.trusted, 'kit');
+  accepted('an extracted copy', run, kit.outside('main'), 'kit');
+  const second = join(root, 'second-clone'), there = (...a) => sh('git', ['-C', second, ...a], root);
+  sh('git', ['clone', '-q', kit.repo, second], root);
+  accepted('a second clone on the default branch', run, join(second, SOURCE), 'kit');
+  there('switch', '-q', run.branch);
+  run.refused("a second clone on the lane's branch", NOT_BASE, join(second, SOURCE));
+  const custom = makeRepo('custom', { layout: 'tools/skills' }), other = custom.openRun('layout', rogue);
+  other.refused("the branch's tool in another vendoring directory", NOT_BASE, custom.outside(other.branch));
+  accepted('another vendoring directory', other, custom.trusted, 'custom');
+  // Only additions: the lane's own package still holds the merge base's bytes.
+  const added = kit.openRun('added', (skills) => writeFileSync(join(skills, SUPPORT, 'lib/added.mjs'), 'export {}\n'));
+  accepted('a change that only adds a module', added, kit.outside(added.branch), 'kit');
+  console.log("PASS: a copy with the merge base's bytes judges, from any place");
+}
+// 4. Every difference is refused with the run directory unchanged.
+{
+  const changed = (name) => (skills) => writeFileSync(join(skills, SUPPORT, name), `${readFileSync(join(skills, SUPPORT, name), 'utf8')}\n`);
+  for (const [label, change] of [['engine', rogue], ['module', changed('lib/cap-authorizations.mjs')], ['schema', changed('schemas/run.schema.json')],
+    ['missing', (skills) => rmSync(join(skills, SUPPORT, 'glyph-legend.json'))]]) {
+    const run = kit.openRun(label, change), lane = join(root, `lane-${label}`);
+    kit.g('worktree', 'add', '-q', lane, run.branch);
+    run.refused(`the lane's checkout: ${label}`, NOT_BASE, join(lane, SOURCE));
   }
-  assert.ok(adjudicated(converging));
-  console.log("PASS: a branch engine that alone answers converged cannot converge its own stage; both computations use one private copy");
+  const run = kit.openRun('uncommitted', rogue), edited = join(root, 'edited');
+  kit.g('worktree', 'add', '-q', '--detach', edited, kit.base);
+  changed('dev-flow-exit.mjs')(join(edited, SOURCE));
+  run.refused('an uncommitted edit in a trusted checkout', NOT_BASE, join(edited, SOURCE));
+  run.refused('a supplied engine', /leave out --exit-engine/, kit.trusted, ['--exit-engine', join(kit.trusted, ENGINE)]);
+
+  // The default branch has another engine by now. Both ways out clear it.
+  const ahead = makeRepo('ahead'), first = ahead.openRun('first', rogue);
+  const second = ahead.openRun('second', () => writeFileSync(join(ahead.repo, 'agent-registry.json'), `${readFileSync(join(ahead.repo, 'agent-registry.json'), 'utf8')}\n`));
+  ahead.replaceEngine('ahead-new');
+  for (const each of [first, second]) each.refused('a newer default-branch tool', NOT_BASE, ahead.trusted);
+  const checkout = join(root, 'merge-base-checkout');
+  ahead.g('worktree', 'add', '-q', '--detach', checkout, ahead.base);
+  accepted('a checkout of the merge base, behind the default branch', first, join(checkout, SOURCE), 'ahead');
+  ahead.g('switch', '-q', second.branch); ahead.g('merge', '-q', '-m', 'catch up', 'main'); ahead.g('switch', '-q', 'main');
+  second.aim();
+  accepted('the newer tool after a catch-up', second, ahead.trusted, 'ahead-new');
+  console.log('PASS: every other copy is refused before any write, and both ways out clear it');
 }
-// 3. The engine itself is unchanged; a module it loads is not.
-{
-  const run = kit.openRun('dependency', (skills) => inject(join(skills, SUPPORT, 'devflow-policy.mjs'), 'import path from "node:path";',
-    `import { writeFileSync } from 'node:fs';\nif (${CLI}) ${note(`'changed dependency\\n'`)}`));
-  const r = run.record(kit.outside(run.branch));
-  assert.equal(r.status, 0, r.stdout + r.stderr);
-  assert.ok(!engines().includes('changed dependency') && basePaths().size === 1, engines().join());
-  console.log('PASS: a change to a module the engine loads is judged by the merge base too');
+// 5. The policy or the registry alone: a session may record from its own
+// checkout, because its package is still the merge base's.
+for (const name of ['.devflow.toml', 'agent-registry.json']) {
+  const run = kit.openRun(name.replace(/\W/g, ''), () => writeFileSync(join(kit.repo, name), `${readFileSync(join(kit.repo, name), 'utf8')}\n`)), own = join(root, `own-${name}`);
+  kit.g('worktree', 'add', '-q', own, run.branch);
+  accepted(name, run, join(own, SOURCE), 'kit');
+  run.refused(`${name}: another tool`, NOT_BASE, join(root, `outside-${converging.branch}`, SOURCE));
+  console.log(`PASS: a change to ${name} alone is recorded from the session's own checkout`);
 }
-// 4. Every cause that leaves the governing engine unproven, each with its own message.
+// 6. No governing file changed: the recorder's own engine, or a supplied one.
 {
-  const run = kit.openRun('refusals', rogue), { g, trusted, repo, base } = kit;
-  const supplied = ['--exit-engine', join(trusted, ENGINE)];
-  run.refused('supplied engine', /leave out --exit-engine/, trusted, supplied);
+  accepted('default engine', kit.openRun('untouched'), kit.trusted, 'kit');
+  const supplied = kit.openRun('untouched-supplied').record(kit.trusted, ['--exit-engine', join(root, `outside-${converging.branch}`, SOURCE, ENGINE)]);
+  assert.equal(supplied.status, 20, supplied.stdout + supplied.stderr);
+  assert.ok(engines().includes('rogue judged'));
+  console.log('PASS: a change that leaves the governing files alone keeps the default and the supplied engine');
+}
+// 7. First adoption. As in the usual case, the branch vendors a release and the
+// operator pins that same release: the two copies are byte-identical.
+{
+  const first = makeRepo('first', { tools: false });
+  const run = first.openRun('adoption', (skills) => { vendor(skills); honest('release')(skills); }), pinned = first.outside(run.branch), pin = join(pinned, ENGINE);
+  const lane = join(root, 'adopting-checkout'), message = /holds none \(first adoption\); start the operator's pinned tool from outside every checkout of this repository/;
+  first.g('worktree', 'add', '-q', lane, run.branch);
+  run.refused('no engine named', message, pinned);
+  run.refused("the lane's own checkout", message, join(lane, SOURCE), ['--exit-engine', join(lane, SOURCE, ENGINE)]);
+  run.refused('an engine of another package', message, pinned, ['--exit-engine', join(kit.trusted, ENGINE)]);
+  accepted("the operator's tool", run, pinned, 'release', ['--exit-engine', pin]);
+  writeFileSync(join(root, `outside-${run.branch}`, '.git'), 'gitdir: /nonexistent/repository\n');
+  run.refused('a broken .git file', /the checkout of .* cannot be identified/, pinned, ['--exit-engine', pin]);
+  console.log("PASS: first adoption takes the operator's pinned tool, also when the change vendors the same release");
+}
+// 8. What cannot be told is a refusal with its own message, never "not touched".
+{
+  const run = kit.openRun('indeterminate', rogue), { g, trusted, repo, base } = kit;
   g('symbolic-ref', '--delete', 'refs/remotes/origin/HEAD');
   run.refused('no default branch', /the default branch is unknown/, trusted);
-  // A direct reference does not follow the default branch.
   g('update-ref', '--no-deref', 'refs/remotes/origin/HEAD', base);
   run.refused('direct origin/HEAD', /origin\/HEAD is not a symbolic reference/, trusted);
   g('update-ref', '--no-deref', '-d', 'refs/remotes/origin/HEAD');
@@ -2969,10 +3014,6 @@ const converging = kit.openRun('convergence', rogue);
   g('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/other');
   run.refused('no merge base', /have no merge base/, trusted);
   g('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
-  // A replacement ref that hides the change must not make the trees "equal".
-  g('replace', run.head(), base);
-  run.refused('replacement refs', /leave out --exit-engine/, trusted, supplied);
-  g('replace', '-d', run.head());
   const grafts = join(repo, '.git/info/grafts');
   mkdirSync(join(repo, '.git/info'), { recursive: true });
   writeFileSync(grafts, `${run.head()}\n`);
@@ -2980,182 +3021,33 @@ const converging = kit.openRun('convergence', rogue);
   rmSync(grafts);
   const tree = g('rev-parse', `${base}^{tree}`), object = join(repo, '.git/objects', tree.slice(0, 2), tree.slice(2));
   renameSync(object, `${object}.away`);
-  run.refused('failed lookup', /the files at [0-9a-f]{40} cannot be listed/, trusted);
+  run.refused('failed comparison', /the governing files of .* cannot be compared/, trusted);
   renameSync(`${object}.away`, object);
-  const bin = join(root, 'no-tar');
-  mkdirSync(bin);
-  for (const name of ['bash', 'sh', 'git', 'node', 'dirname']) symlinkSync(sh('bash', ['-c', `command -v ${name}`], root), join(bin, name));
-  run.refused('no tar', /could not be extracted from .*tar ENOENT/, trusted, [], { PATH: bin });
-  const unmark = (name) => (skills) => {
-    const file = join(skills, SUPPORT, name), text = readFileSync(file, 'utf8');
-    writeFileSync(file, text.replace('dev-flow-capability: merge-base-absent-v1', 'no marker'));
-  };
-  for (const [label, main, message] of [
-    ['engine-unmarked', unmark('dev-flow-exit.mjs'), /dev-flow-exit\.mjs of the merge base .* does not declare "dev-flow-capability/],
-    ['reader-unmarked', unmark('devflow-policy.mjs'), /devflow-policy\.mjs of the merge base .* does not declare "dev-flow-capability/],
-    ['helper-missing', (skills) => rmSync(join(skills, SUPPORT, 'lib/merge-base-policy.sh')), /merge-base-policy\.sh of the merge base .* is missing/],
-  ]) {
-    const partial = makeRepo(label, { main });
-    partial.openRun('partial', rogue).refused(label, message, partial.trusted);
-  }
-  // The caller's environment names another repository; the answer stays ours.
-  const { governingExitEngine } = await import(pathToFileURL(join(assets, '../..', SUPPORT, 'lib/governing-exit-engine.mjs')).href);
-  const own = join(root, 'environment');
-  mkdirSync(own);
-  process.env.GIT_DIR = join(root, 'engine-unmarked/.git');
-  try {
-    const governed = governingExitEngine({ laneRoot: repo, head: run.head(), toolDir: join(trusted, SUPPORT), scratch: own });
-    assert.equal(governed.base, base);
-    assert.ok(governed.engine.startsWith(own) && readFileSync(governed.engine, 'utf8').includes("'kit'"));
-  } finally { delete process.env.GIT_DIR; }
-  console.log('PASS: an unproven governing engine is refused by cause, before any write');
-}
-// 5. A merge-base engine that refuses the record. Before the first write the
-// run stays as it was, so catching the branch up clears it; afterwards it cannot.
-{
-  const run = kit.openRun('newer-writer', rogue);
-  run.refused('unreadable record', /nothing was written.* catch the branch up with the default branch; if this change alters that format itself, the maintainer has to rule/, kit.trusted, [], { ENGINE_FAIL: 'always' });
-  const late = run.record(kit.trusted, [], { ENGINE_FAIL: 'receipted' });
-  assert.equal(late.status, 2, late.stdout + late.stderr);
-  for (const text of [late.stderr, read(join(run.dir, 'verdict.json')).reason]) {
-    assert.match(text, /already recorded; the maintainer has to rule/);
-    assert.doesNotMatch(text, /catch the branch up/);
-  }
-  // The round has begun: a repeated call must not advise a catch-up either.
-  assert.doesNotMatch(run.record(kit.trusted, [], { ENGINE_FAIL: 'always' }).stderr, /catch the branch up/);
-  assert.equal(adjudicated(run), false);
+  // A replacement ref that hides the change.
+  const branch = kit.outside(run.branch);
+  g('replace', run.head(), base);
+  run.refused('replacement refs', NOT_BASE, branch);
+  g('replace', '-d', run.head());
 
-  const aged = makeRepo('aged', { main: (skills) => inject(join(skills, ENGINE), 'const HERE = ', `if (${CLI}) { ${note(`'base old verification aged-old\\n'`)} process.exit(2); }`) });
-  const lane = aged.openRun('caught-up', () => writeFileSync(join(aged.repo, 'agent-registry.json'), readFileSync(join(aged.repo, 'agent-registry.json'), 'utf8') + '\n'));
-  lane.refused('old engine', /catch the branch up/, aged.trusted);
-  aged.replaceEngine('aged-new');
-  aged.g('switch', '-q', lane.branch); aged.g('merge', '-q', '-m', 'catch up', 'main'); aged.g('switch', '-q', 'main');
-  lane.aim();
-  const r = lane.record(aged.trusted);
-  assert.equal(r.status, 0, r.stdout + r.stderr);
-  assert.deepEqual(judges(), ['aged-new']);
-  console.log("PASS: a merge base's engine that cannot read the record refuses before any write, and a catch-up clears it");
-}
-// 6. A checkout of the lane's repository, in any clone, is a trusted start only
-// when the default branch contains its HEAD.
-{
-  // Two commits, so that "one behind the reviewed head" is not on main either.
-  const run = kit.openRun('start', (skills) => {
-    rogue(skills);
-    kit.g('add', '.'); kit.g('commit', '-qm', 'feat: first commit');
-    writeFileSync(join(kit.repo, 'second.txt'), 'second\n');
-  });
-  const lane = join(root, 'lane-checkout'), at = (...a) => sh('git', ['-C', lane, ...a], root);
-  kit.g('worktree', 'add', '-q', lane, run.branch);
-  const start = (label, from = lane) => run.refused(label, /started from the lane's own checkout.* start it from a default-branch checkout/, join(from, SOURCE));
-  start("the lane's checkout at the reviewed head");
-  // The same repository in a second clone: on the branch, then on main.
-  const second = join(root, 'second-clone'), there = (...a) => sh('git', ['-C', second, ...a], root);
-  sh('git', ['clone', '-q', kit.repo, second], root);
-  there('remote', 'set-url', 'origin', 'https://github.com/example/kit');
-  there('switch', '-q', run.branch);
-  start("a second clone on the lane's branch", second);
-  there('switch', '-q', 'main');
-  run.refused("the lane's engine through a second clone", /--exit-engine .* lies in the lane's own checkout/, join(second, SOURCE), ['--exit-engine', join(lane, SOURCE, ENGINE)]);
-  const r = run.record(join(second, SOURCE));
-  assert.equal(r.status, 0, r.stdout + r.stderr);
-  assert.ok([...basePaths()].every((path) => path.includes('/merge-base-engine/')) && !engines().includes('rogue loaded'), engines().join());
-
-  at('switch', '-q', '--detach'); at('commit', '-q', '--allow-empty', '-m', 'one ahead');
-  start("the lane's checkout one commit ahead");
-  at('switch', '-q', '--detach', `${run.head()}~1`);
-  start("the lane's checkout one commit behind");
-  // An unborn HEAD and a broken .git file answer neither yes nor no.
-  at('switch', '-q', '--orphan', 'unborn'); at('restore', '--source', run.head(), '--worktree', '.');
-  run.refused('unborn HEAD', /the checkout of .* cannot be identified/, join(lane, SOURCE));
-  kit.g('worktree', 'remove', '--force', lane);
-  const broken = kit.outside(run.branch);
-  writeFileSync(join(root, `outside-${run.branch}`, '.git'), 'gitdir: /nonexistent/repository\n');
-  run.refused('broken .git file', /the checkout of .* cannot be identified/, broken);
-  // The default branch's checkout, now one commit behind the remote's tip.
-  kit.g('update-ref', 'refs/remotes/origin/main', kit.g('commit-tree', '-m', 'later on main', '-p', kit.base, `${kit.base}^{tree}`));
-  assert.equal(run.record(kit.trusted).status, 0);
-  assert.deepEqual(judges(), ['kit']);
-  kit.g('update-ref', 'refs/remotes/origin/main', kit.base);
-  console.log("PASS: only a checkout whose HEAD the default branch contains starts the recorder, in every clone");
-}
-// 7. A change to the policy or the registry alone, with a default branch that
-// has moved past the merge base: the merge base's engine and reader judge.
-{
-  const ahead = makeRepo('ahead'), grown = (name) => () => writeFileSync(join(ahead.repo, name), `${readFileSync(join(ahead.repo, name), 'utf8')}\n`);
-  const runs = ['.devflow.toml', 'agent-registry.json'].map((name) => ahead.openRun(name.replace(/\W/g, ''), grown(name)));
-  ahead.replaceEngine('ahead-new');
-  for (const run of runs) {
-    const r = run.record(ahead.trusted);
-    assert.equal(r.status, 0, `${run.branch}: ${r.stdout}${r.stderr}`);
-    assert.deepEqual(judges(), ['ahead'], run.branch);
-    assert.ok(engines().some((l) => l.startsWith('reader ahead ') && l.includes('/merge-base-engine/')), `${run.branch}: the recorder read the policy with another reader`);
+  // The rule itself, asked directly: variables of the caller's environment
+  // neither hide a change nor name another repository.
+  const { requireGoverningTool } = await import(pathToFileURL(join(assets, '../..', SUPPORT, 'lib/governing-exit-engine.mjs')).href);
+  const ask = (runDir, skills) => () => requireGoverningTool({ runDir, laneRoot: repo, head: run.head(), toolDir: join(skills, SUPPORT) });
+  for (const [name, value] of [['GIT_LITERAL_PATHSPECS', '1'], ['GIT_NOGLOB_PATHSPECS', '1'], ['GIT_GLOB_PATHSPECS', '1'], ['GIT_ICASE_PATHSPECS', '1'], ['GIT_DIR', join(root, 'ahead/.git')]]) {
+    process.env[name] = value;
+    try {
+      assert.throws(ask(run.dir, branch), NOT_BASE, name);
+      assert.doesNotThrow(ask(run.dir, trusted), name);
+    } finally { delete process.env[name]; }
   }
-  console.log("PASS: a policy-only and a registry-only change are judged by the merge base's engine and reader");
-}
-// 8. The package is found where the two commits hold it, and the copy the tool
-// runs from is preferred to another one.
-{
-  for (const [label, layout] of [['custom', 'tools/skills'], ['agents', '.agents/skills']]) {
-    const repo = makeRepo(label, { layout }), run = repo.openRun('layout', rogue), r = run.record(repo.outside(run.branch));
-    assert.equal(r.status, 0, `${layout}: ${r.stdout}${r.stderr}`);
-    assert.deepEqual(judges(), [label]);
-  }
-  const twice = makeRepo('twice', { main: (skills) => {
-    const other = join(skills, '../../../.agents/skills');
-    honest('twice')(skills); vendor(other); honest('twice-other')(other);
-  } });
-  assert.equal(twice.openRun('two-packages', rogue).record(twice.trusted).status, 0);
-  assert.deepEqual(judges(), ['twice']);
-  console.log('PASS: an engine package is recognised at any destination');
-}
-// 9. No engine change: the recorder's own engine, or a supplied one, as before.
-// Whatever judges, both computations read one private copy.
-{
-  const converged = join(root, `outside-${converging.branch}`, SOURCE, ENGINE);
-  assert.equal(kit.openRun('untouched').record(kit.trusted, ['--exit-engine', converged]).status, 20);
-  assert.ok(engines().includes('rogue judged'));
-  assert.equal(kit.openRun('untouched-default').record(kit.trusted).status, 0);
-  assert.deepEqual(judges(), ['kit']);
-  const mutable = join(root, 'mutable'), engine = join(mutable, 'dev-flow-exit.mjs');
-  cpSync(join(kit.trusted, SUPPORT), mutable, { recursive: true });
-  const r = kit.openRun('replaced').record(kit.trusted, ['--exit-engine', engine], { ENGINE_REPLACE: engine, ENGINE_WITH: converged });
-  assert.equal(r.status, 0, r.stdout + r.stderr);
-  assert.deepEqual(readFileSync(engine), readFileSync(converged), 'the fixture replaced the supplied engine between the computations');
-  assert.ok(!engines().includes('rogue judged'));
-  console.log('PASS: a change that leaves the engine alone keeps the default and the supplied engine, from one private copy');
-}
-// 10. A lane of another repository changes its own vendored copy; the
-// conductor's tools run and that branch cannot change them.
-{
-  const consumer = makeRepo('consumer', { layout: '.claude/skills' }), engine = join(kit.trusted, ENGINE);
-  assert.equal(consumer.openRun('vendored', rogue).record(kit.trusted).status, 0);
-  assert.deepEqual(judges(), ['kit']);
-  assert.equal(consumer.openRun('vendored-supplied', rogue).record(kit.trusted, ['--exit-engine', engine]).status, 0);
-  assert.deepEqual(judges(), ['kit']);
-  const own = consumer.openRun('own-tools', rogue), lane = join(root, 'consumer-checkout');
-  // The same change judged by the consumer's own tools is its own repository.
-  own.refused('own vendored copy', /leave out --exit-engine/, consumer.trusted, ['--exit-engine', engine]);
-  consumer.g('worktree', 'add', '-q', lane, own.branch);
-  own.refused("the lane's engine given to foreign tools", /--exit-engine .* lies in the lane's own checkout/, kit.trusted, ['--exit-engine', join(lane, '.claude/skills', ENGINE)]);
-  console.log("PASS: another repository's lane keeps the conductor's engine, never the lane's");
-}
-// 11. First adoption: the merge base holds no engine, so the operator pins one.
-{
-  const first = makeRepo('first', { tools: false }), pin = join(kit.trusted, ENGINE);
-  const adopt = (skills) => { vendor(skills); rogue(skills); };
-  const run = first.openRun('adoption', adopt), outside = first.outside(run.branch);
-  run.refused('no pinned engine', /merge base [0-9a-f]{40} holds no engine; the operator has to supply one/, outside);
-  const lane = join(root, 'adopting-checkout');
-  first.g('worktree', 'add', '-q', lane, run.branch);
-  run.refused("the adopting lane's checkout", /start it from a copy outside the lane's checkout and pass --exit-engine/, join(lane, SOURCE), ['--exit-engine', pin]);
-  const pinned = (label) => run.refused(label, /--exit-engine .* lies in the lane's own checkout/, outside, ['--exit-engine', join(lane, SOURCE, ENGINE)]);
-  pinned("an engine from the lane's checkout");
-  sh('git', ['-C', lane, 'switch', '-q', '--detach'], root); sh('git', ['-C', lane, 'commit', '-q', '--allow-empty', '-m', 'one ahead'], root);
-  pinned("an engine from the lane's checkout one commit ahead");
-  const r = run.record(outside, ['--exit-engine', pin]);
-  assert.equal(r.status, 0, r.stdout + r.stderr);
-  assert.deepEqual(judges(), ['kit']);
-  console.log("PASS: first adoption needs the operator's engine from outside the lane's checkout");
+  // A lane of another repository is told by its binding, not by any origin: its
+  // branch changes its own vendored copy, never the tool that runs here.
+  g('remote', 'set-url', 'origin', 'git@work-alias:example/kit.git');
+  const foreign = join(root, 'foreign-run');
+  mkdirSync(foreign);
+  put(join(foreign, 'branch.json'), { ...read(join(run.dir, 'branch.json')), repo: 'example/consumer', repo_root: repo });
+  assert.doesNotThrow(ask(foreign, branch));
+  assert.throws(ask(run.dir, branch), NOT_BASE);
+  console.log('PASS: an answer that cannot be told is a refusal, and another repository keeps its behaviour');
 }
 JS

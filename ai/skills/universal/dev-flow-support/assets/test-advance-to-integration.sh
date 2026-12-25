@@ -116,7 +116,8 @@ function fixture({ edit = (toml) => toml, branchEdit, engineEdit, converge = [],
   const token = sh(process.execPath, [writer, 'lock', 'acquire', '--slate', slate, '--session', 'fixture', '--issues', String(n)])
   const identity = JSON.parse(sh(process.execPath, [writer, 'solo-init', '--owner-token', token, '--session', 'fixture', '--run-id', runId, '--issue', String(n), '--title', 'fixture', '--url', `https://github.com/example/repo/issues/${n}`, '--branch', branch, '--base', base, '--policy', policyFile, '--actor-id', '12345', '--strategy-source', 'default_strategy']))
   const dir = identity.record_directory
-  // The branch's policy differs and main holds no engine: the operator pins one.
+  // The branch's policy differs and main holds no package: first adoption, so
+  // the operator names the engine of the pinned tool that runs.
   const pin = branchEdit ? ['--exit-engine', join(support, 'dev-flow-exit.mjs')] : []
   const write = (cmd, ...a) => sh(process.execPath, [writer, cmd, '--owner-token', token, '--slate', slate, '--session', 'fixture', '--run-id', runId, ...a])
   // The advance binding out of an open confidence stage (harmon-devkit#958).
@@ -462,9 +463,8 @@ assert.throws(() => pending.write('upward-override', '--stage', 'review', '--rou
 assert.equal(pending.record().upward_overrides, undefined)
 console.log('PASS: a lost earlier adjudication prevents a grant even after a clean last round')
 
-// A change that touches the exit engine is judged by the merge base's copy
-// (harmon-devkit#793). `rogue` answers converged/advance to everything; the
-// tool that runs carries it too, from a copy that lies in no repository.
+// Only the merge base's own copy judges a change to the engine
+// (harmon-devkit#793). `rogue` answers converged/advance to everything.
 const rogueLog = join(tmp, 'rogue.log')
 const rogue = (dir) => {
   const file = join(dir, 'dev-flow-exit.mjs'), anchor = 'const HERE = ', text = readFileSync(file, 'utf8')
@@ -498,23 +498,27 @@ const runDigest = (dir) => {
   rmSync(rogueLog)
   resetStubs()
   const before = readFileSync(join(self.dir, 'run.json'), 'utf8')
-  expect(self.advance({}, [], rogueTool), 4, 'judgment-needed', 'an open P1')
+  const digest = runDigest(self.dir), own = self.advance({}, [], rogueTool)
+  expect(own, 2, 'terminal-blocker', "the branch's own tool")
+  assert.match(own.stderr, /is not the merge base's copy/)
+  assert.equal(runDigest(self.dir), digest, "the branch's own tool: run directory changed")
+  expect(self.advance(), 4, 'judgment-needed', 'an open P1')
   assert.equal(readFileSync(join(self.dir, 'run.json'), 'utf8'), before, 'the run advanced')
   assert.equal(calls(), '', 'a gate or GitHub call ran')
   assert.ok(!existsSync(rogueLog), 'the branch engine ran')
-  // A second clone of the same repository on the branch is no trusted start.
+  // A second clone of the same repository on the branch is no other copy.
   const second = join(tmp, 'second-clone')
   self.sh('git', ['clone', '-q', self.repo, second])
   self.sh('git', ['-C', second, 'remote', 'set-url', 'origin', 'https://github.com/example/repo'])
-  const digest = runDigest(self.dir), refused = self.advance({}, [], { tool: join(second, vendored, 'advance-to-integration.sh') })
+  const later = runDigest(self.dir), refused = self.advance({}, [], { tool: join(second, vendored, 'advance-to-integration.sh') })
   expect(refused, 2, 'terminal-blocker', 'second clone')
-  assert.match(refused.stderr, /started from the lane's own checkout/)
-  assert.equal(runDigest(self.dir), digest, 'second clone: run directory changed')
+  assert.match(refused.stderr, /is not the merge base's copy/)
+  assert.equal(runDigest(self.dir), later, 'second clone: run directory changed')
   console.log('PASS: a branch engine cannot advance its own stage past an open P1, from any clone')
 }
 const honest = fixture({ engineEdit: rogue, converge: ['challenge', 'review'] })
 resetStubs()
-expect(honest.advance({}, [], rogueTool), 0, 'progress', "converged by the merge base's engine")
+expect(honest.advance(), 0, 'progress', "converged by the merge base's engine")
 assert.ok(!existsSync(rogueLog), 'the branch engine ran')
 console.log("PASS: the merge base's engine advances an engine change that did converge")
 

@@ -121,11 +121,10 @@ for text in 'Use `assets/record-pass.sh` to record a local role envelope and `as
     grep -Fq -- "$text" "$skill" || fail "review local-pass contract is missing: $text"
 done
 
-echo "==> review computes an engine change's exit with a governed engine, on both routes (#793)"
-for text in '**Start the recorder from a' 'takes the exit engine from the merge base itself' \
-    'only the trusted start' 'run `node <governing-engine> --run <record> --stage' \
-    'run the exit command again with the same engine copy' \
-    'pass the extracted `<governing-engine>`'; do
+echo "==> review names the one tool that may judge a change to the governing files (#793)"
+for text in "**Only the merge base's own tools judge a change to" 'worktree add --detach <dir> <merge base>' \
+    'only the trusted start protects' 'run `node <governing-engine> --run <record> --stage' \
+    'run the exit command again with the same engine copy' 'start it from the same copy'; do
     grep -Fq -- "$text" "$skill" || fail "review governing-engine contract is missing: $text"
 done
 if grep -Fq 'dev-flow-exit.sh --run' "$skill"; then

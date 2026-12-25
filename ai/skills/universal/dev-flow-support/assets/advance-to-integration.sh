@@ -15,10 +15,8 @@
 # runs, so the copy that runs must itself be trusted — the owner's
 # default-branch checkout, or a materialized merge-base copy — with
 # --repo-root pointing at the lane worktree, per AGENTS.md § Rigor and
-# Strategy. For a change to the exit engine's package, the policy or the
-# registry, the merge base's engine judges the stage and --exit-engine is left
-# out (lib/governing-exit-engine.mjs, which also states what its check of the
-# started copy cannot catch).
+# Strategy. For a change to the policy, the registry or the dev-flow-support
+# package only the merge base's own copy runs (lib/governing-exit-engine.mjs).
 # In order, each step skipped when the run record shows it already done:
 #   1. capture the run's branch head and its active generation, and prove the
 #      slate owns the run and the token owns the slate lock before anything is
