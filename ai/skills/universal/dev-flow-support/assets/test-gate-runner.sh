@@ -115,8 +115,10 @@ signals)
     ) &
     command_pid=$!
     got=0
+    last=
     note() {
         got=$((got + 1))
+        last=$1
         echo "task $1" >>"$STUB_DIR/signals"
         return 0
     }
@@ -129,6 +131,19 @@ signals)
     while [ "$got" -eq 0 ] && [ -d "$STUB_DIR" ]; do sleep 0.05; done
     # A clean stop takes a moment: a second copy of the signal would land here.
     sleep 0.5
+    # A TERM went to the command too, and the command ends by itself once it
+    # has it, however slow the machine is. Only a command that the TERM never
+    # reached is still there after a minute, and the case then says so. Any
+    # other signal leaves the command running, and it is ended here.
+    if [ "$last" = TERM ]; then
+        waited=0
+        while [ "$waited" -lt 1200 ]; do
+            state="$(ps -o stat= -p "$command_pid" 2>/dev/null || true)"
+            if [ -z "$state" ] || [ "${state#Z}" != "$state" ]; then break; fi
+            waited=$((waited + 1))
+            sleep 0.05
+        done
+    fi
     kill -KILL "$command_pid" 2>/dev/null
     wait
     exit 42
@@ -187,7 +202,16 @@ mkdir "$tmp/broken-flock"
     printf 'esac\n'
     printf 'exec %q "$@"\n' "$(command -v flock)"
 } >"$tmp/broken-flock/flock"
-chmod +x "$tmp/fake-flock/flock" "$tmp/slow-flock/flock" "$tmp/slow-slot/flock" "$tmp/broken-flock/flock"
+# And a `flock` that notes every try at the admission lock before it makes it.
+mkdir "$tmp/counted-flock"
+{
+    printf '#!/usr/bin/env bash\n'
+    printf 'case "$(readlink "/proc/$$/fd/3" 2>/dev/null || true)" in\n'
+    printf '*/admission.lock) echo try >>"$STUB_DIR/lock-tries" ;;\n'
+    printf 'esac\n'
+    printf 'exec %q "$@"\n' "$(command -v flock)"
+} >"$tmp/counted-flock/flock"
+chmod +x "$tmp/fake-flock/flock" "$tmp/slow-flock/flock" "$tmp/slow-slot/flock" "$tmp/broken-flock/flock" "$tmp/counted-flock/flock"
 
 # machine <available MB> <load> [total MB] [processors]: by default one
 # processor and 8192 MB, of which the default share keeps 2048 MB free and
@@ -671,9 +695,22 @@ machine 30000 4.00 32768 8
 hold_record "$(slot 1)" '{"format":1,"cores":4,"memory_mb":1024}'
 DEVFLOW_GATE_DIR="$gates" launch reserved-cores run verify --poll 0.1
 wait_for "the load wait line" said reserved-cores.err "waiting for room to run verify (heavy): the load is 4 on 8 processor(s), held slots reserve 4 core(s) and the gate asks for 4"
-DEVFLOW_GATE_DIR="$gates" expect 124 run security --wait-max 0
+# The heavy runner goes on looking, under the admission lock. A run with no
+# time to wait that found the lock busy at every try decided nothing, so it is
+# repeated until it has looked.
+looked() { # looked <status> <runner arguments>
+    local runs=0
+    while :; do
+        expect "$@"
+        said err "another runner is deciding" || break
+        runs=$((runs + 1))
+        [ "$runs" -lt 20 ] || fail "in 20 runs the runner never got the admission lock beside one runner that waits: $*"
+    done
+    return 0
+}
+DEVFLOW_GATE_DIR="$gates" looked 124 run security --wait-max 0
 said err "the load is 4 on 8 processor(s), held slots reserve 4 core(s) and the gate asks for 2" || fail "a medium gate did not count the reserved cores"
-DEVFLOW_GATE_DIR="$gates" expect 124 run check --wait-max 0
+DEVFLOW_GATE_DIR="$gates" looked 124 run check --wait-max 0
 said err "the load is 4 on 8 processor(s), held slots reserve 4 core(s) and the gate asks for 1" || fail "a light gate did not count the reserved cores"
 [ ! -e "$STUB_DIR/ran" ] || fail "a gate was admitted into processors that a slot had reserved"
 machine 30000 0.50 32768 8
@@ -827,30 +864,47 @@ pass "a flock that fails for another reason than a conflict ends the runner with
 
 # The deadline is fixed when the wait starts. Memory and load take turns as
 # the reason for waiting here, for as long as the runner lives, and it still
-# ends at its deadline.
-fresh
-machine 100 5.00
-: >"$STUB_DIR/flip"
-(
-    while [ -e "$STUB_DIR/flip" ]; do
-        machine 8000 5.00
-        sleep 0.2
-        machine 100 5.00
-        sleep 0.2
+# ends at its deadline. The reading changes only after the runner has printed
+# the reason for the present one, so every wait line is a look of its own, and
+# two looks are at least one poll apart: more lines than fit before the
+# deadline show a deadline that started again, however slow the machine is.
+# A run in which a slow machine let the runner print fewer than two reasons
+# shows nothing: it is repeated with twice the time, never read as a failure.
+deadline_lines() {
+    local lines
+    lines="$(grep -cF "waiting for room to run check" "$tmp/deadline.err" 2>/dev/null || true)"
+    echo "${lines:-0}"
+}
+deadline_step() { # <lines seen so far>: the runner printed another reason, or ended
+    finished "$launched" || [ "$(deadline_lines)" -gt "$1" ]
+}
+deadline_run() { # <seconds to wait>: returns 1 when the reason never changed during the wait
+    local seconds=$1 seen=0
+    fresh
+    machine 100 5.00
+    launch deadline run check --wait-max "$seconds" --poll 0.1
+    while :; do
+        wait_for "the runner's next reason, or its end" deadline_step "$seen"
+        ! finished "$launched" || break
+        seen=$((seen + 1))
+        [ "$seen" -le "$((seconds * 10 + 10))" ] ||
+            fail "the runner printed $seen reasons, one poll of 0.1 s apart, within a wait of $seconds s: its deadline started again"
+        if [ "$((seen % 2))" -eq 1 ]; then machine 8000 5.00; else machine 100 5.00; fi
     done
-) &
-flipper=$!
-started+=("$flipper")
-launch deadline run check --wait-max 2 --poll 0.1
-wait_for "the runner to end at its deadline" said deadline.err "check was not admitted within 2 s and did not start"
-ended "$launched"
-rm -f "$STUB_DIR/flip"
-wait "$flipper" || true
-reaped "$flipper"
-[ "$ended_status" -eq 124 ] || fail "a runner whose reason kept changing ended $ended_status"
-said deadline.err "MB are available" || fail "memory was never the reason in the deadline case"
-said deadline.err "the load is 5" || fail "the load was never the reason in the deadline case"
-[ ! -e "$STUB_DIR/ran" ] || fail "a gate started although it never had room"
+    ended "$launched"
+    [ "$ended_status" -eq 124 ] || fail "a runner whose reason kept changing ended $ended_status: $(cat "$tmp/deadline.err")"
+    said deadline.err "check was not admitted within $seconds s and did not start" || fail "the runner did not end at its deadline of $seconds s: $(cat "$tmp/deadline.err")"
+    [ ! -e "$STUB_DIR/ran" ] || fail "a gate started although it never had room"
+    [ "$(deadline_lines)" -ge 2 ] || return 1
+    said deadline.err "MB are available" || fail "memory was never the reason in the deadline case"
+    said deadline.err "the load is 5" || fail "the load was never the reason in the deadline case"
+    return 0
+}
+deadline_seconds=2
+until deadline_run "$deadline_seconds"; do
+    deadline_seconds=$((deadline_seconds * 2))
+    [ "$deadline_seconds" -le 256 ] || fail "the runner never printed two reasons before its deadline, with up to 256 s to wait"
+done
 pass "the deadline does not start again when the reason for waiting changes"
 
 # ── Criterion 3: best-effort mode is stated, and waits on machine load ──────
@@ -889,14 +943,32 @@ DEVFLOW_GATE_DIR="$gates" expect 124 run check --wait-max 0
 said err "did not start: another runner is deciding" || fail "a busy admission lock was not reported"
 let_go
 # Another runner deciding for a moment is no look of this runner's own: with no
-# time to wait it still looks once the lock is free. The pause only gives a
-# runner that gave up at once the time to do so.
-hold_record "$gates/admission.lock" ''
-DEVFLOW_GATE_DIR="$gates" launch moment run check --wait-max 0
-sleep 1
-let_go
-ended "$launched"
-[ "$ended_status" -eq 0 ] || fail "a runner with no time to wait gave up because another runner was deciding: $(cat "$tmp/moment.err")"
+# time to wait it still looks once the lock is free. The lock is let go when
+# the runner makes its second try at it, which shows that the first try, which
+# found the lock busy, did not end it. A runner that had made all its tries
+# before a slow machine let the lock go shows nothing, and the run is repeated.
+lock_tries() {
+    local tries=0
+    [ ! -e "$STUB_DIR/lock-tries" ] || tries="$(wc -l <"$STUB_DIR/lock-tries")"
+    echo "$tries"
+}
+tried_twice() { # the runner made its second try at the lock, or ended
+    finished "$launched" || [ "$(lock_tries)" -ge 2 ]
+}
+moments=0
+while :; do
+    moments=$((moments + 1))
+    rm -f "$STUB_DIR/lock-tries"
+    hold_record "$gates/admission.lock" ''
+    DEVFLOW_GATE_DIR="$gates" PATH="$tmp/counted-flock:$PATH" launch moment run check --wait-max 0
+    wait_for "the runner's second try at the busy lock" tried_twice
+    let_go
+    ended "$launched"
+    [ "$ended_status" -ne 0 ] || break
+    [ "$ended_status" -eq 124 ] || fail "a runner beside a lock held for a moment ended $ended_status: $(cat "$tmp/moment.err")"
+    [ "$(lock_tries)" -ge 2 ] || fail "a runner with no time to wait gave up at its first try because another runner was deciding: $(cat "$tmp/moment.err")"
+    [ "$moments" -lt 20 ] || fail "in 20 runs a runner with no time to wait never outlasted a lock that was let go at its second try: $(cat "$tmp/moment.err")"
+done
 pass "the configured share of memory stays free, and a wait ends at its deadline without starting the gate"
 
 fresh
