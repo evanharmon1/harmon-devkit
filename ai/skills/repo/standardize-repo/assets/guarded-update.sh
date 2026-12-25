@@ -1869,6 +1869,7 @@ guarded_update_discover() {
     # dev-flow-support/assets/dev-flow-exit.mjs — stage exit calculation
     # dev-flow-support/assets/dev-flow-exit.sh — stage exit wrapper
     # dev-flow-support/assets/devflow-policy.mjs — policy resolution
+    # dev-flow-support/assets/gate-runner.mjs — starting the full gate through the gate runner
     # dev-flow-support/assets/lib/merge-base-policy.sh — merge-base policy loading
     # dev-flow-support/assets/lib/toml-lite.mjs — policy parsing
     # dev-flow-support/assets/render-dev-flow.mjs — run record rendering
