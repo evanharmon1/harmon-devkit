@@ -37,6 +37,7 @@ export function laneMergeBase(laneRoot, head) {
 }
 
 // Throws, before the caller's first write, unless this tool may judge `head`.
+// Returns the merge base it used; none for a lane of another repository.
 export function requireGoverningTool({ runDir, laneRoot, head, toolDir, supplied }) {
   // A lane of another repository cannot change the tool that runs here.
   if (JSON.parse(readFileSync(join(runDir, 'branch.json'), 'utf8')).repo !== undefined) return
@@ -46,7 +47,7 @@ export function requireGoverningTool({ runDir, laneRoot, head, toolDir, supplied
     if (!r.ok) refuse(`the governing files of ${from} and ${to} cannot be compared: ${r.why}`)
     return [...r.out.matchAll(/:\d+ \d+ \w+ (\w+) \w\0([^\0]+)/g)].map(([, blob, path]) => ({ blob, path }))
   }
-  if (changes(base, head, ...GOVERNING).length === 0) return
+  if (changes(base, head, ...GOVERNING).length === 0) return base
 
   const touches = 'this change touches the policy, the registry or a dev-flow-support package'
   const held = changes(git(laneRoot, 'hash-object', '-t', 'tree', '/dev/null').out, base, PACKAGES)
@@ -57,7 +58,7 @@ export function requireGoverningTool({ runDir, laneRoot, head, toolDir, supplied
     if (!supplied || realpathSync(supplied) !== realpathSync(join(toolDir, ENGINE)) || tool.out === lane.out) {
       refuse(`${touches}, and the merge base ${base} holds none (first adoption); start the operator's pinned tool from outside every checkout of this repository and name its own engine with --exit-engine`)
     }
-    return
+    return base
   }
   if (supplied) refuse(`${touches}, so the merge base's own tool judges it; leave out --exit-engine`)
   // Files a change only adds are never loaded: no module lists its directory.
@@ -68,6 +69,7 @@ export function requireGoverningTool({ runDir, laneRoot, head, toolDir, supplied
     } catch { return false }
   }
   if (!packages.some((dir) => held.filter(({ path }) => path.startsWith(dir)).every((file) => same(file, dir)))) {
-    refuse(`${touches}, and the package that runs (${toolDir}) is not the merge base's copy. Nothing was written. Start this tool from a checkout of the merge base (git worktree add --detach <dir> ${base}), or catch the branch up with the default branch when this tool is the newer one`)
+    refuse(`${touches}, and the package that runs (${toolDir}) is not the merge base's copy. Nothing was written. Start this tool from a checkout of the merge base (git worktree add --detach <dir> ${base}), or catch the branch up with the default branch when this tool is the newer one. Line-ending or filter settings of its checkout also change the bytes`)
   }
+  return base
 }

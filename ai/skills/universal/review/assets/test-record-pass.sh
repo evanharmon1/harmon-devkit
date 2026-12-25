@@ -3046,7 +3046,9 @@ for (const name of ['.devflow.toml', 'agent-registry.json']) {
   const foreign = join(root, 'foreign-run');
   mkdirSync(foreign);
   put(join(foreign, 'branch.json'), { ...read(join(run.dir, 'branch.json')), repo: 'example/consumer', repo_root: repo });
-  assert.doesNotThrow(ask(foreign, branch));
+  assert.equal(ask(foreign, branch)(), undefined);
+  // The caller takes its policy from the very merge base the answer rests on.
+  assert.equal(ask(run.dir, trusted)(), base);
   assert.throws(ask(run.dir, branch), NOT_BASE);
   console.log('PASS: an answer that cannot be told is a refusal, and another repository keeps its behaviour');
 }

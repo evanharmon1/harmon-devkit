@@ -467,10 +467,13 @@ pass `--merge-base-policy <file>` or `--merge-base-policy-absent` as appropriate
 `agent-registry.json` or a `dev-flow-support/assets/` package.** Start the
 recorder and the advance command from a checkout of the merge base (`git
 worktree add --detach <dir> <merge base>`), without `--exit-engine`; another copy
-refuses before it writes. The check catches an accident; against a branch that
-deletes it, only the trusted start protects. Catch such a branch up before its
-first round. `assets/post-evidence.sh` and `assets/push-fix-round.sh` refuse a
-checkout behind the default branch, so run those two from that branch's.
+refuses before it writes. In first adoption the merge base holds no tool: start
+the operator's pinned copy from outside every checkout of the repository and name
+its own engine with `--exit-engine`. The check catches an accident; against a
+branch that deletes it, only the trusted start protects. Catch such a branch up
+before its first round: once the round holds evidence, a refusal needs the
+maintainer's ruling. `assets/post-evidence.sh` and `assets/push-fix-round.sh`
+always run from the default branch's own checkout.
 Carry the same repeatable `--add-finder` / `--select-finder` flags used at
 resolution. The recorder does not establish a policy trust boundary for its
 caller. Public round evidence remains a separate, orchestrator-owned

@@ -112,6 +112,10 @@ async function main(o, bind) {
     return listed[0]
   }
 
+  // Only a tool that may judge this change writes, on resume too.
+  const { laneMergeBase, requireGoverningTool } = await import(pathToFileURL(join(support, 'lib/governing-exit-engine.mjs')).href)
+  const governingBase = requireGoverningTool({ runDir: directory, laneRoot: lane.repoRoot, head, toolDir: support, supplied: o['exit-engine'] && resolve(root, o['exit-engine']) })
+
   // 2. Integration already entered: bind the draft if a crash preceded it, then
   // re-confirm the bound draft and re-emit the next action.
   if (active === 'integration') {
@@ -147,8 +151,6 @@ async function main(o, bind) {
     if (git('rev-parse', 'HEAD') !== head || git('status', '--porcelain') !== '') stop(EXIT.security, `worktree ${root} is not a clean checkout of ${head} ${when}`)
   }
   cleanCheckout('before the verdict')
-  const { laneMergeBase, requireGoverningTool } = await import(pathToFileURL(join(support, 'lib/governing-exit-engine.mjs')).href)
-  requireGoverningTool({ runDir: directory, laneRoot: lane.repoRoot, head, toolDir: support, supplied: o['exit-engine'] && resolve(root, o['exit-engine']) })
   if (active === stage && caps[stage] > 0) writer('ledger', '--stage', stage)
   const engine = o['exit-engine'] ? realpathSync(resolve(root, o['exit-engine'])) : join(support, 'dev-flow-exit.mjs')
   const engineArgs = ['--run', directory, '--stage', stage, '--policy', join(root, '.devflow.toml'), '--rigor', policy.rigor.level, '--current-head', head, '--repo-root', lane.repoRoot, '--json']
@@ -159,7 +161,7 @@ async function main(o, bind) {
     // A branch never chooses the policy that governs its own advance: derive
     // the merge base's with the engine's sibling helper, mapped as integrate's
     // mb_args maps it. Any other answer, or a failed derivation, blocks.
-    const base = laneMergeBase(root, head)
+    const base = governingBase ?? laneMergeBase(root, head)
     scratch = mkdtempSync(join(tmpdir(), 'advance-to-integration-'))
     const materialized = join(scratch, 'devflow.toml')
     const answer = must(EXIT.blocked, 'merge-base policy derivation', run('bash', [join(dirname(engine), 'lib/merge-base-policy.sh'), base, engine, materialized, join(root, '.devflow.toml')])).stdout.trim()
