@@ -5,7 +5,7 @@
 // Invoked by test-dev-flow-exit.sh; see ai/schemas/README.md for the
 // fixture directory layout this reads.
 
-import { readFileSync, existsSync, readdirSync, mkdtempSync, rmSync, mkdirSync, copyFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { readFileSync, existsSync, readdirSync, mkdtempSync, rmSync, mkdirSync, copyFileSync, symlinkSync, writeFileSync, chmodSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import path from "node:path";
 import os from "node:os";
@@ -74,8 +74,8 @@ function buildArgs(invoke, dir) {
   return args;
 }
 
-function run(script, args) {
-  const result = spawnSync(process.execPath, [script, ...args], { encoding: "utf8" });
+function run(script, args, options = {}) {
+  const result = spawnSync(process.execPath, [script, ...args], { encoding: "utf8", ...options });
   return { status: result.status, stdout: result.stdout, stderr: result.stderr };
 }
 
@@ -592,7 +592,8 @@ const PROBE_ENTRYPOINTS = [
 
 // Each case gets a scratch root of its own: `closure` is handed to the reader,
 // `outside` holds stubs that only a followed link can reach. A stub announces
-// itself on stdout, so "it did not run" is asserted, not inferred.
+// itself on stdout, so "it did not run" is asserted, not inferred. A probe that
+// hangs ends after 20 seconds with no exit status, which fails its case.
 function probeCase(name, { script, args }, body) {
   const root = mkdtempSync(path.join(os.tmpdir(), "devflow-probe-"));
   const tool = path.basename(script, ".mjs");
@@ -606,7 +607,7 @@ function probeCase(name, { script, args }, body) {
     symlinkSync(target, at(rel));
   };
   const stub = (rel, label) => put(rel, `console.log("STUB ${label}");\n`);
-  const probe = (closure, ...extra) => run(script, [...args, "--closure", closure, ...extra]);
+  const probe = (closure, ...extra) => run(script, [...args, "--closure", closure, ...extra], { timeout: 20_000 });
   mkdirSync(at("closure"));
   stub(`outside/${tool}.mjs`, "outside");
   let problem;
@@ -681,6 +682,48 @@ function runClosureProbeCases() {
         return refusalProblem(tool, `${at("closure/devflow-policy.mjs")} is a symlink`, probe(at("closure")));
       });
     }
+    probeCase("refuses a linked lib/ at a layout that is not the first", entry, ({ reader, tool, at, put, link, stub, probe }) => {
+      put(`closure/scripts/${reader}`, 'import "./lib/helper.mjs";\n');
+      stub("outside/lib/helper.mjs", "outside lib");
+      link("closure/scripts/lib", at("outside/lib"));
+      return refusalProblem(tool, `${at("closure/scripts/lib")} is a symlink`, probe(at("closure")));
+    });
+    probeCase("refuses a link below the reader that stays inside the closure", entry, ({ reader, tool, at, put, link, stub, probe }) => {
+      put(`closure/${reader}`, 'import "./lib/helper.mjs";\n');
+      stub("closure/other/helper.mjs", "inside helper");
+      link("closure/lib/helper.mjs", "../other/helper.mjs");
+      return refusalProblem(tool, `${at("closure/lib/helper.mjs")} is a symlink`, probe(at("closure")));
+    });
+    probeCase("refuses links that lead back to their own directory", entry, ({ reader, tool, at, link, stub, probe }) => {
+      stub(`closure/${reader}`, "closure");
+      link("closure/loop-a", ".");
+      link("closure/loop-b", ".");
+      const r = probe(at("closure"));
+      const problems = ["loop-a", "loop-b"].map((name) => refusalProblem(tool, `${at(`closure/${name}`)} is a symlink`, r));
+      return problems.includes(null) ? null : problems[0];
+    });
+    probeCase("refuses a link to a directory it may not read", entry, ({ reader, tool, at, link, stub, probe }) => {
+      stub(`closure/${reader}`, "closure");
+      mkdirSync(at("outside/locked"));
+      link("closure/locked", at("outside/locked"));
+      chmodSync(at("outside/locked"), 0o000);
+      try {
+        return refusalProblem(tool, `${at("closure/locked")} is a symlink`, probe(at("closure")));
+      } finally {
+        chmodSync(at("outside/locked"), 0o700);
+      }
+    });
+    probeCase("refuses a fifo in the reader's place", entry, ({ reader, tool, at, probe }) => {
+      const made = spawnSync("mkfifo", [at(`closure/${reader}`)], { encoding: "utf8" });
+      if (made.status !== 0) return `mkfifo failed: ${made.error?.message ?? made.stderr}`;
+      return refusalProblem(tool, `${at(`closure/${reader}`)} is not a regular file`, probe(at("closure")));
+    });
+    probeCase("refuses a layout it cannot look at, here behind a link loop", entry, ({ reader, tool, at, link, stub, probe }) => {
+      link("closure/.claude/skills", "skills");
+      stub(`closure/scripts/${reader}`, "later layout");
+      const r = probe(at("closure"));
+      return r.status === 1 && r.stdout === "" && r.stderr.startsWith(`${tool}: ELOOP: `) ? null : `expected an ELOOP refusal, got ${describeRun(r)}`;
+    });
     probeCase("refuses a dangling link instead of taking a later layout", entry, ({ reader, tool, at, link, stub, probe }) => {
       link(`closure/${reader}`, at("nowhere"));
       stub(`closure/scripts/${reader}`, "later layout");
@@ -701,6 +744,18 @@ function runClosureProbeCases() {
       stub(`closure/.agents/skills/dev-flow-support/assets/${reader}`, "inside");
       link("closure/.claude/skills", "../.agents/skills");
       return stubProblem("inside", probe(at("closure")));
+    });
+    for (const name of ["ai", ".claude"]) {
+      probeCase(`takes a later layout when ${name} is a regular file`, entry, ({ reader, at, put, stub, probe }) => {
+        put(`closure/${name}`, "");
+        stub(`closure/scripts/${reader}`, "later layout");
+        return stubProblem("later layout", probe(at("closure")));
+      });
+    }
+    probeCase("takes a later layout when .claude/skills is a link to nothing", entry, ({ reader, at, link, stub, probe }) => {
+      link("closure/.claude/skills", at("nowhere"));
+      stub(`closure/scripts/${reader}`, "later layout");
+      return stubProblem("later layout", probe(at("closure")));
     });
     probeCase("accepts a closure below a linked temporary directory", entry, ({ reader, at, link, stub, probe }) => {
       stub(`closure/scripts/${reader}`, "linked parent");

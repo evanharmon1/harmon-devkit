@@ -3735,18 +3735,26 @@ const CLOSURE_READER_PATHS = [
 // probeClosure DIR LAYOUTS — the first layout that is there, or null; throws
 // when that candidate could run a file from outside DIR (harmon-devkit#1113).
 // Node resolves imports from a file's real path, so a linked reader or lib/
-// loads what sits at the link's target. A dangling link counts as there. A
+// loads what sits at the link's target. A dangling link in the reader's place
+// counts as there; one earlier in the path means that layout is not there. A
 // directory link on the way to the reader may stay inside DIR. Both entrypoints
 // carry this same text, since the engine may import nothing before it
 // delegates; run-exit-fixtures.mjs compares the two.
 function probeClosure(closureDir, layouts) {
   const refuse = (what) => { throw new Error(`${what}; a closure-resident path must be a regular file`); };
-  const present = (file) => lstatSync(file, { throwIfNoEntry: false });
+  const present = (file) => {
+    try { return lstatSync(file); } catch (err) { if (err.code !== "ENOENT" && err.code !== "ENOTDIR") throw err; }
+  };
   const reader = layouts.map((rel) => path.join(closureDir, ...rel)).find(present);
   if (!reader) return null;
-  const tree = readdirSync(path.dirname(reader), { recursive: true, withFileTypes: true });
-  const link = tree.find((entry) => entry.isSymbolicLink());
-  if (link) refuse(`${path.join(link.parentPath, link.name)} is a symlink`);
+  const dirs = [path.dirname(reader)];
+  for (const dir of dirs) {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const file = path.join(dir, entry.name);
+      if (entry.isSymbolicLink()) refuse(`${file} is a symlink`);
+      if (entry.isDirectory()) dirs.push(file);
+    }
+  }
   if (!lstatSync(reader).isFile()) refuse(`${reader} is not a regular file`);
   const inside = path.relative(realpathSync(closureDir), realpathSync(reader));
   if (path.isAbsolute(inside) || inside.split(path.sep)[0] === "..") refuse(`${reader} resolves outside ${closureDir}`);
