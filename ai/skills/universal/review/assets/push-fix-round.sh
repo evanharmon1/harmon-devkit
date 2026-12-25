@@ -7,10 +7,19 @@ usage() {
 Usage: push-fix-round.sh --run-id ID --active-state FILE --generation N
   --event ID --remote NAME --branch NAME --host HOST --repo OWNER/REPO
   --against REF --scratch-dir DIR [--stale-event ID] [--rigor LEVEL]
-  [--strategy NAME] [-c NAME=VALUE]...
+  [--strategy NAME] [--issue N] [--full-gate-runs N]
+  [--max-concurrent-full-gates N] [--gate-slate ID]
+  [--spent-budget-permission TEXT] [-c NAME=VALUE]...
 
 Run from the clean, committed feature worktree. --against is the owner's
 trusted target branch ref. Scratch must resolve outside that worktree.
+The broker starts the full gate through the merge base's gate runner. With
+--issue it counts the run for that issue; --full-gate-runs,
+--max-concurrent-full-gates and --gate-slate are the run's resolved limits
+and its slate, and --spent-budget-permission is the operator's instruction
+for a push over a spent budget (see round-push.sh --help). A merge base from
+before the gate runner has a broker without these options: it runs the gate
+itself and counts nothing, and this command says so.
 A stale event is cancelled only after observing its head absent remotely;
 use a NEW event ID for the replacement. Repeating an adopted current event
 only reconciles it. Failed pushes are observed and reconciled too; absent
@@ -23,7 +32,7 @@ fail() {
     exit 2
 }
 run_id= active_state= generation= event= remote= branch= host= repo= against= scratch_dir= stale_event=
-policy_args=() transport=()
+policy_args=() transport=() gate_args=()
 while [ "$#" -gt 0 ]; do
     [ "$#" -ge 2 ] || usage
     case "$1" in
@@ -39,6 +48,7 @@ while [ "$#" -gt 0 ]; do
     --scratch-dir) scratch_dir=$2 ;;
     --stale-event) stale_event=$2 ;;
     --rigor | --strategy) policy_args+=("$1" "$2") ;;
+    --issue | --full-gate-runs | --max-concurrent-full-gates | --gate-slate | --spent-budget-permission) gate_args+=("$1" "$2") ;;
     -c) transport+=("$1" "$2") ;;
     *) usage ;;
     esac
@@ -96,6 +106,20 @@ for member in .devflow.toml agent-registry.json scripts/gitleaks-scan.sh \
 done
 [ -f "$(dirname "$reader")/lib/toml-lite.mjs" ] && [ ! -L "$(dirname "$reader")/lib/toml-lite.mjs" ] ||
     fail 'merge base lacks the policy reader lib/toml-lite.mjs; no branch-code fallback'
+# The broker of this merge base decides how the gate starts. One that knows
+# the gate runner gets the merge base's copy of it and the run's limits. An
+# older one starts the gate itself and has none of these options, so nothing
+# is counted for this push.
+if grep -q -- '--gate-runner-script' "$broker"; then
+    runner="$(find_asset dev-flow-support/assets/gate-runner.mjs)"
+    [ -f "$(dirname "$runner")/lib/gate-ledger.mjs" ] && [ ! -L "$(dirname "$runner")/lib/gate-ledger.mjs" ] ||
+        fail 'merge base lacks the gate runner lib/gate-ledger.mjs; no branch-code fallback'
+    gate_args=(--gate-runner-script "$runner" ${gate_args[@]+"${gate_args[@]}"})
+else
+    [ "${#gate_args[@]}" -eq 0 ] ||
+        printf 'push-fix-round: the merge base is from before the gate runner: its broker runs the full gate itself and counts nothing for this push\n' >&2
+    gate_args=()
+fi
 # Gate targets are authorization inputs, so they come from the merge base,
 # never the feature tree; the gate itself still runs the feature payload.
 # Name the Taskfile explicitly: go-task searches enclosing directories when
@@ -221,7 +245,8 @@ push_rc=0
     --against "$ref" --closure-base "$base" --policy "$closure/.devflow.toml" \
     --devflow-policy-script "$reader" --registry "$closure/agent-registry.json" \
     --gitleaks-script "$closure/scripts/gitleaks-scan.sh" --gitleaks-config "$closure/.gitleaks.toml" \
-    --task-targets "$work/task-targets.json" ${policy_args[@]+"${policy_args[@]}"} ${transport[@]+"${transport[@]}"} || push_rc=$?
+    --task-targets "$work/task-targets.json" ${policy_args[@]+"${policy_args[@]}"} ${gate_args[@]+"${gate_args[@]}"} \
+    ${transport[@]+"${transport[@]}"} || push_rc=$?
 # The only continuation after a failed broker is read/reconciliation, never
 # another push. Keep the broker's failure even if its push actually landed.
 before="$remote_head"

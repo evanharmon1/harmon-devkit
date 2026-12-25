@@ -23,6 +23,8 @@
 //   DEVFLOW_GATE_DIR         The machine directory the operator named. Only a
 //                            named, usable directory gives reserved mode.
 //   DEVFLOW_GATE_KEEP_FREE   Share of memory kept free, 0 up to but not 1. Default 0.25.
+//   DEVFLOW_GATE_POLICY      Set by the push broker: the copy of the policy that
+//                            governs the push, in place of ./.devflow.toml.
 //   DEVFLOW_GATE_SLOT        Set by the runner for its gate: the slot it runs in,
 //                            or `none`. A runner started inside does not wait.
 //   DEVFLOW_GATE_PROBE_ROOT  Tests only: the root that /proc and /sys are under.
@@ -59,6 +61,10 @@ const CLASSES = Object.freeze({
 // counts, so the heavier class wins when two roles name one.
 const V2_ROLE_CLASS = Object.freeze({ round_code: "heavy", pre_pr: "medium", round_docs: "light", secret_scan: "light" });
 const GATE_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*(?::[a-z0-9]+(?:-[a-z0-9]+)*)*$/; // the reader's Taskfile target slug
+// The policy file. The push broker names the copy that governs its push; that
+// is its word to this runner alone, so the gate does not inherit it.
+const POLICY_FILE = process.env.DEVFLOW_GATE_POLICY ?? ".devflow.toml";
+delete process.env.DEVFLOW_GATE_POLICY;
 const STOP_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"];
 
 class Refusal extends Error {}
@@ -132,7 +138,7 @@ function readMachine(share) {
 // the reader names as the policy's full gate, or null.
 function costClass(gate) {
   const assumed = (why, full = null) => ({ class: "heavy", source: `assumed: ${why}`, full });
-  const text = readText(".devflow.toml");
+  const text = readText(POLICY_FILE);
   if (text === null) return assumed("no policy file");
   try {
     const doc = parseToml(text);

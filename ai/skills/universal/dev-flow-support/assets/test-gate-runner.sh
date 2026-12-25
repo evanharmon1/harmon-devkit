@@ -15,7 +15,7 @@ set -euo pipefail
 
 # The runner's own variables. A verify that itself runs under a runner would
 # otherwise make every case here a nested gate in somebody else's directory.
-unset DEVFLOW_GATE_DIR DEVFLOW_GATE_KEEP_FREE DEVFLOW_GATE_SLOT DEVFLOW_GATE_PROBE_ROOT
+unset DEVFLOW_GATE_DIR DEVFLOW_GATE_KEEP_FREE DEVFLOW_GATE_SLOT DEVFLOW_GATE_PROBE_ROOT DEVFLOW_GATE_POLICY
 # The stub's directory starts from an empty value of this script's own: no
 # directory named in the environment is ever deleted here.
 STUB_DIR=
@@ -158,6 +158,7 @@ nested-busy)
 # A gate that leaves a file behind, one that moves the commit, and one that
 # starts a counted gate inside itself (harmon-devkit#2541).
 dirty) : >left-behind ;;
+policy-env) echo "policy variable: ${DEVFLOW_GATE_POLICY-not set}" ;;
 moved) git -c user.name=test -c user.email=test@example.invalid commit -q --allow-empty -m moved ;;
 nested-counted)
     # NESTED_ARGS are the inner runner's arguments, split into words on purpose.
@@ -1571,6 +1572,20 @@ work="$tmp/work-v2"
 DEVFLOW_GATE_DIR="$gates" GIT_CEILING_DIRECTORIES="$tmp" expect 125 run verify --issue 7
 said err "--issue needs a git checkout" || fail "a counted gate outside a git checkout was not refused: $(<"$tmp/err")"
 pass "a counted gate is the policy's full gate in a git checkout, and each value has its own flag"
+
+# The push broker names the copy of the policy that governs its push. The
+# class and the full gate come from that file, not from the directory's own,
+# and the gate does not inherit the broker's word.
+count_repo
+sed 's/^round_code .*/round_code = "check"/' "$fixtures/policy.toml" >"$work/.devflow.toml"
+counted 125 --issue 7
+said err "--issue counts the policy's full gate only (check), not verify" || fail "the directory's own policy was not read: $(<"$tmp/err")"
+STUB_MODE=policy-env DEVFLOW_GATE_POLICY="$fixtures/policy.toml" counted 0 --issue 7
+said err "verify is heavy (built-in: [gates].round_code): 4 core(s), 8192 MB" || fail "the class did not come from the named policy: $(<"$tmp/err")"
+said out "policy variable: not set" || fail "the gate inherited the broker's policy file: $(<"$tmp/out")"
+DEVFLOW_GATE_POLICY="$tmp/no-such-policy.toml" counted 125 --issue 8
+said err "the policy names none here" || fail "a named policy that is not there was replaced by the directory's own: $(<"$tmp/err")"
+pass "the policy the push broker names governs the class and the full gate, and the gate does not inherit it"
 
 # 1. A budget belongs to the issue. A lane that is replaced works in another
 # worktree of the same clone, under another run: the count is still spent, and
