@@ -10335,6 +10335,7 @@ while [ "$#" -gt 0 ]; do
     shift
 done
 if [ "$command" = check ]; then
+    jq -e '.phase == "attached"' "$state" >/dev/null || exit 2
     echo "check $state" >>"$RECIPE_LOG"
     printf '%s\n' '{"detail":"a\nb"}'
     exit 10
@@ -10389,7 +10390,11 @@ for refused in codex-cloud coderabbit-cloud; do
         fail "each recipe must reserve its own finder once: $(cat "$recipe_log")"
 done
 # Every later per-finder step is a tool call of its own too: nothing is left
-# over from the reservation's shell.
+# over from the reservation's shell. A second dispatch resumes a cycle this run
+# attached on this head, so the check runs with no reservation before it.
+finder_state="${recipe_tmp}/repo/.git/integrate-coderabbit-cloud/example/repo/7.json"
+mkdir -p "$(dirname "$finder_state")"
+printf '{"phase":"attached","head":"%s","run_id":"run-a"}\n' "$recipe_head" >"$finder_state"
 : >"$recipe_log"
 # xpg_echo stands in for a shell whose echo rewrites backslashes, as zsh's does.
 check_block_out="$(run_recipe "shopt -s xpg_echo
@@ -10425,17 +10430,24 @@ for recipe_pr in "${recipe_open_pr/OPEN/CLOSED}" "${recipe_open_pr/true/false}" 
     [ "$changed_rc" -eq 2 ] || fail "the codex-cloud mismatch must still exit 2: rc=$changed_rc $changed_out"
 done
 recipe_pr="$recipe_open_pr"
-# What the agent does after that non-zero exit is prose, so it is pinned.
+# What the agent does around those blocks is prose, so it is pinned: the order,
+# the resume rule, what follows a refusal, and what stays as it was.
 trigger_all_text="$(sed -n "${trigger_all_line},/^\$/p" "$integrator_md" | tr '\n' ' ')"
-for required in 'as its own tool call: a non-zero exit ends that call only.' \
+for required in "run every configured finder's reserve → read → trigger sequence first" \
+    'and only then poll each one'"'"'s `check` to its own terminal result.' \
+    'The state-file rule below ("Inspect the state file yourself") holds for every finder, on its own `integrate-<finder slug>/<owner/repo>/<n>.json`: a cycle this run attached on this head is resumed, never reserved again.' \
+    'as its own tool call: a non-zero exit ends that call only.' \
     'Trigger nothing for that finder, note its slug and exit code for §9' \
-    "**run the next finder's block**, then poll the triggered ones" \
-    'a required finder left out is a missing cycle: `status=blocked`, never verdict `clean`' \
-    "After \`PR CHANGED\`, or a \`reserve\` exit 2 naming a closed PR or a moved head, run no further finder's block, but poll those already triggered." \
-    'Exit 19 stops the pass.'; do
+    "**run the next finder's block**, then poll every finder with a cycle on this head, triggered now or resumed;" \
+    'a required finder with no cycle at all is missing: `status=blocked`, never verdict `clean`' \
+    "After \`PR CHANGED\`, or a \`reserve\` exit 2 naming a closed PR or a moved head, run no further finder's block, but still poll those with a cycle." \
+    'Exit 19 stops the pass.' \
+    'With codex-cloud alone, or under an `after-ci` order, nothing changes'; do
     grep -Fq "$required" <<<"$trigger_all_text" ||
-        fail "the with-push paragraph must carry on past a refused finder: missing '$required'"
+        fail "the with-push paragraph lost: '$required'"
 done
+grep -Fq 'Under `with-push` CI is never a reason to skip: the review is requested with the push.' "$integrator_md" ||
+    fail "a with-push review must never wait for CI"
 
 # integration-r1-codex-cloud-3: attempt-1 state written before review_trigger
 # existed records none; it ran today's serial order, so it reads as after-ci.

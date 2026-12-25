@@ -599,11 +599,14 @@ exactly the delay `with-push` exists to remove. So split the two halves: for
 this head, run every configured finder's reserve → read → trigger sequence
 first — codex-cloud's exactly as below, each other finder's as "Per-finder
 cycles" gives it — and only then poll each one's `check` to its own terminal
-result. Run each finder's reservation block as its own tool call: a non-zero exit ends that call only. Trigger nothing
-for that finder, note its slug and exit code for §9, **run the next finder's block**, then poll the triggered ones; a
-required finder left out is a missing cycle: `status=blocked`, never verdict `clean` ("Per-finder cycles"). After
-`PR CHANGED`, or a `reserve` exit 2 naming a closed PR or a moved head, run no further finder's block, but poll those already triggered. Exit 19 stops the pass. With codex-cloud
-alone, or under an `after-ci` order, nothing changes: drive the cycle exactly as written.
+result. The state-file rule below ("Inspect the state file yourself") holds for every finder, on its own
+`integrate-<finder slug>/<owner/repo>/<n>.json`: a cycle this run attached on this head is resumed, never reserved again.
+Run each finder's reservation block as its own tool call: a non-zero exit ends that call only. Trigger nothing for that
+finder, note its slug and exit code for §9, **run the next finder's block**, then poll every finder with a cycle on this
+head, triggered now or resumed; a required finder with no cycle at all is missing: `status=blocked`, never verdict
+`clean` ("Per-finder cycles"). After `PR CHANGED`, or a `reserve` exit 2 naming a closed PR or a moved head, run no
+further finder's block, but still poll those with a cycle. Exit 19 stops the pass. With codex-cloud alone, or under an
+`after-ci` order, nothing changes: drive the cycle exactly as written.
 
 **Compare the persisted `.run_id` with this run's before reusing any state.**
 Same-head attached state from ANOTHER run (or from before run scoping, which
