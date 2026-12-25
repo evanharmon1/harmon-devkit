@@ -1674,9 +1674,11 @@ echo "== no skill decodes a policy table by hand (harmon-devkit#2268) =="
 #   record-pass.sh           -> resolveStagePolicy (readBranchPolicy docs)
 #   tier-inputs.mjs          -> policyCatalog (readBranchPolicy doc)
 #   intake.mjs               -> resolveStagePolicy, policyCatalog (readBranchPolicy doc)
+#   gate-runner.mjs          -> isV3Policy, requireOperatingV2, resolveV2, resolveV3 (no stage: it takes only the resolved gates and costs, so not resolveStagePolicy, which stops at v3 on purpose)
 #   lib/toml-lite.mjs        -> defines parseToml
 POLICY_READ_ALLOWED="dev-flow-support/assets/lib/toml-lite.mjs
 dev-flow-support/assets/dev-flow-exit.mjs
+dev-flow-support/assets/gate-runner.mjs
 orchestrate/assets/dispatch-preflight.mjs
 orchestrate/assets/intake.mjs
 review/assets/record-pass.sh

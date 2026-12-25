@@ -587,6 +587,10 @@ the lane PR where it was raised.
 | Hard cap, size | 15 issues |
 | Hard cap, age | 72 hours |
 
+A target above its hard cap is refused; equal is allowed. The two are compared
+after defaults, so setting only a cap below the default target, or only a
+target above the default cap, is refused too.
+
 - A batch seals when it reaches a target and no sealed batch is still waiting
   ahead of it. While one is waiting, it keeps filling toward the hard cap, so
   sealed batches do not stack up while the maintainer is away.

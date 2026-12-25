@@ -110,7 +110,7 @@ class ConcurrentFixture(unittest.TestCase):
         summary_file = Path(tempfile.mkdtemp()) / "summary.md"
         self.addCleanup(shutil.rmtree, summary_file.parent, True)
         result = self.run_fixture(
-            'version: "3"\ntasks:\n  all:\n    deps: [one, two]\n  one:\n    cmds: ["echo ONE"]\n  two:\n    cmds: ["echo TWO"]\n',
+            'version: "3"\noutput: group\ntasks:\n  all:\n    deps: [one, two]\n  one:\n    cmds: ["echo ONE"]\n  two:\n    cmds: ["echo TWO"]\n',
             self.TIMED, "all", env={"GITHUB_STEP_SUMMARY": str(summary_file)},
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

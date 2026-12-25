@@ -487,6 +487,7 @@ tasks:
       - test:directives
       - test:inline-record
       - test:plan-revise
+      - test:gate-runner
       - test:slate-input
       - test:status-board
       - test:overlap-preview
@@ -616,6 +617,11 @@ tasks:
     desc: Behavioral test for the Dev flow v2 plan-revision writer (base moves), on fixture repositories only
     cmds:
       - ./ai/skills/universal/dev-flow-support/assets/test-plan-revise.sh
+
+  test:gate-runner:
+    desc: Behavioral test for the gate runner (admission, slots, signals, cost classes), on a machine the test writes itself
+    cmds:
+      - ./ai/skills/universal/dev-flow-support/assets/test-gate-runner.sh
 
   test:devflow-finders:
     desc: Test per-reviewer policy fields and recorded operator overrides
