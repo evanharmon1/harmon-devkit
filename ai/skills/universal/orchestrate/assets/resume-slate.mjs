@@ -74,11 +74,11 @@ const sameBinding = (a, b) => a.number === b.number && (!a.url || !b.url || a.ur
 const bindings = (run, planned) => run && planned && !sameBinding(run, planned) ? [run, planned] : [run ?? planned].filter(Boolean)
 const DIFFER = 'the plan and the run bind different pull requests'
 const NO_ADDRESS = 'its address is no pull request address of its number'
-// The one test of a binding: a whole pull request address, on the host of the lane's issue, for the number it names.
-const usable = (pr, issueUrl) => {
+// The one test of a binding: a whole pull request address, on the host and in the repository of the lane's issue, for the number it names.
+const usable = (pr, issue) => {
   const match = /^(https?:\/\/[^/\s]+)\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/([1-9][0-9]*)\/?$/.exec(pr?.url ?? '')
-  const host = /^https?:\/\/[^/\s]+/.exec(issueUrl ?? '')?.[0]
-  return match && Number(match[3]) === pr.number && (!host || host.toLowerCase() === match[1].toLowerCase()) ? { repo: match[2] } : null
+  const same = (expected, found) => !expected || expected.toLowerCase() === found.toLowerCase()
+  return match && Number(match[3]) === pr.number && same(/^https?:\/\/[^/\s]+/.exec(issue?.url ?? '')?.[0], match[1]) && same(issue?.repo, match[2]) ? { repo: match[2] } : null
 }
 const pinsDigest = pins => createHash('sha256').update(JSON.stringify(pins)).digest('hex')
 // Key order is not meaning: compare through a sorted-key serialization so a reordered object is not a scope change.
@@ -458,12 +458,12 @@ function slotState(run, watched, retainedState = 'working') {
 }
 
 // What the watcher saw of the one pull request that an entry binds. Differing bindings and one that is not usable have no state.
-const watchedState = (rows, bound, issueUrl) => fact(WATCH_SOURCE, () => {
+const watchedState = (rows, bound, issue) => fact(WATCH_SOURCE, () => {
   const [pr, other] = bound()
-  if (other || (pr && !usable(pr, issueUrl))) throw new Error(other ? DIFFER : NO_ADDRESS)
+  if (other || (pr && !usable(pr, issue))) throw new Error(other ? DIFFER : NO_ADDRESS)
   return prState(rows, pr)
 })
-function laneFacts({ plan, lane, retained, runDir, repoRoot, planPr, rows, issueUrl }) {
+function laneFacts({ plan, lane, retained, runDir, repoRoot, planPr, rows, issue }) {
   const evidence = once(() => runEvidence(runDir))
   const policy = once(() => optionalJson(join(runDir, 'policy.json')))
   const clone = once(() => laneClone(plan, lane, runDir, repoRoot))
@@ -475,8 +475,10 @@ function laneFacts({ plan, lane, retained, runDir, repoRoot, planPr, rows, issue
   const atCap = stage => (stage === 'integration' ? cycles.at_cap : stageBudget(evidence().run, runDir, stage, caps[stage]).exhausted) ?? null
   const heads = fact('local branch, promotion, latest receipted pass, checker state and watcher rows; not a live read',
     () => newestKnownHead({ evidence, clone, branch: lane.branch, label: lane.lane, rows, pr: boundPr(), checkerStates }))
-  const resultOf = value => () => { const pass = latestIntegration(evidence); return atNewestHead(heads, pass, () => value(pass)) }
-  const watched = watchedState(rows, () => bindings(evidence().run.pr, planPr), issueUrl)
+  // A pass does not name its pull request: while the bindings differ, its results are those of neither.
+  const differ = () => { if (bindings(evidence().run.pr, planPr).length > 1) throw new Error(DIFFER) }
+  const resultOf = value => () => { differ(); const pass = latestIntegration(evidence); return atNewestHead(heads, pass, () => value(pass)) }
+  const watched = watchedState(rows, () => bindings(evidence().run.pr, planPr), issue)
   return {
     slot: fact('plan.json lanes and retained_lanes, run.json outcome, promotion and directives, pr_state', () => slotState(evidence().run, watched, retained?.state)),
     model: fact('runs/<run>/monitor.json agent_run_budget.reservations', () => implementingModel(runDir)),
@@ -846,8 +848,8 @@ function main() {
         }
         // Reactivated: a pull request is bound and the plan had an earlier run id for this lane and issue. Its next step is the fresh run.
         const reactivated = planPr !== null && everPlanned.some(entry => entry.lane === lane.lane && entry.issue === lane.issue && entry.run_id !== runId)
-        const state = planPr ? watchedState(rows, () => [planPr], issueMeta.url) : null
-        const address = reactivated && usable(planPr, issueMeta.url)
+        const state = planPr ? watchedState(rows, () => [planPr], issueMeta) : null
+        const address = reactivated && usable(planPr, issueMeta)
         if (address) specOf(lane.lane, planPr, address.repo, unpinned)
         const next = (state && afterEnd(state)) ?? (reactivated ? { action: 'start-fresh-run' } : null)
         result.undispatched.push({ lane: lane.lane, run_id: runId, issue: issueMeta, plan_pr: planPr, retained_state: retainedState, reactivated,
@@ -858,7 +860,7 @@ function main() {
       // A lane refused below still states the facts that can be read, but only of a run proved to be its own.
       let ours = false
       try { ours = ownsRun(slate, lane, runDir) } catch { /* asked again below, once the run record itself is validated */ }
-      if (ours) factsByRun.set(runId, laneFacts({ plan, lane, retained: retainedEntries.get(runId), runDir, repoRoot, planPr, rows, issueUrl: issueMeta.url }))
+      if (ours) factsByRun.set(runId, laneFacts({ plan, lane, retained: retainedEntries.get(runId), runDir, repoRoot, planPr, rows, issue: issueMeta }))
       validateFile('run', runFile, runFile)
       const run = readJson(runFile, runFile)
       if (!ownsRun(slate, lane, runDir)) throw new Error('run belongs to another slate')
@@ -905,7 +907,7 @@ function main() {
         registryRevision = active.registry_revision
       }
       // Terminal runs with bound PRs still need a PR watch; other ended runs do not.
-      const address = usable(run.pr, issueMeta.url)
+      const address = usable(run.pr, issueMeta)
       if (run.outcome !== null) {
         if (address) specOf(lane.lane, run.pr, address.repo, retired ? unpinned : specs)
         continue
@@ -961,7 +963,7 @@ function main() {
     (Number.isSafeInteger(entry.pr) || queued.has(itemKey(plan, entry)))).map(entry => {
     const repo = itemRepository(plan, entry) ?? null
     const pr = plannedPr({ ...entry, pr: entry.pr ?? queued.get(itemKey(plan, entry)).pr }, repo)
-    const state = watchedState(rows, () => [pr], entry.url)
+    const state = watchedState(rows, () => [pr], { url: entry.url, repo })
     return { issue: { number: entry.number, repo, title: entry.title, url: entry.url }, verdict: entry.verdict, pr,
       pr_state: state, next: afterEnd(state) ?? { action: 'check-delivery' }, source: 'plan.json issues[].pr and merge_queue' }
   })
@@ -1031,13 +1033,12 @@ function main() {
     result.watcher = { executable: join(assets, 'lane-watch.sh'), argv: ['--registry',
       join(repoRoot, 'agent-registry.json'), '--registry-revision', registryRevision, '--state-file',
       join(root, 'slates', slate, 'lane-watch.state'), ...statusArgs, deadline, ...specs] }
-  } else {
-    // Without a command nobody follows the pull request of an ended run or of a reactivated lane that is still open: each is named.
-    const reason = result.blockers.length > 0 ? 'the watcher command is withheld while a lane is blocked' : 'no lane names a pinned registry revision, so there is no watcher command'
-    result.unwatched = [...contexts.filter(({ run }) => run.pr && run.outcome !== null).map(({ lane, run, summary }) => ({ lane: lane.lane, pr: run.pr, state: summary.facts.pr_state })),
-      ...result.undispatched.filter(entry => entry.reactivated).map(entry => ({ lane: entry.lane, pr: entry.plan_pr, state: entry.pr_state }))]
-      .filter(entry => !afterEnd(entry.state)).map(({ lane, pr }) => ({ lane, pr, reason }))
   }
+  // An open pull request of an ended run or a reactivated lane that no spec follows is named: all without a command, else those without a spec.
+  const reason = result.watcher ? null : result.blockers.length > 0 ? 'the watcher command is withheld while a lane is blocked' : 'no lane names a pinned registry revision, so there is no watcher command'
+  result.unwatched = [...contexts.filter(({ run }) => run.pr && run.outcome !== null).map(({ lane, run, summary }) => ({ lane: lane.lane, pr: run.pr, issue: summary.issue, state: summary.facts.pr_state })),
+    ...result.undispatched.filter(entry => entry.reactivated).map(entry => ({ lane: entry.lane, pr: entry.plan_pr, issue: entry.issue, state: entry.pr_state }))]
+    .filter(entry => !afterEnd(entry.state)).map(({ lane, pr, issue }) => ({ lane, pr, reason: usable(pr, issue) ? reason : NO_ADDRESS })).filter(entry => entry.reason !== null)
   console.log(JSON.stringify(result, null, 2))
   if (result.blockers.length > 0) process.exitCode = 1
 }

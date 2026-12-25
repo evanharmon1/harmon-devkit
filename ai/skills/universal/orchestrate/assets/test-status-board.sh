@@ -648,6 +648,11 @@ assert.match(statusBoardSection, /dev-flow-monitor\.sh resume/)
 assert.match(statusBoardSection, /status_board_cadence_minutes/)
 assert.doesNotMatch(statusBoardSection, /--style|cards-only|table-only/i)
 assert.match(statusBoardSection, /Attention cards — one drawn box for each lane/)
+// The texts that two criteria of harmon-devkit#2527 ask for: how the board is posted on time, where the teardown report
+// of a retired lane goes, and that the guide names the board as a reader of the cadence setting.
+assert.match(statusBoardSection, /cadence is shorter than\s+the watcher's `--heartbeat-minutes`/)
+assert.match(skillText.split('## Lane teardown')[1] ?? '', /teardown report as the orchestrator's own message/)
+assert.match(readFileSync(join(sourceRoot, 'docs/guides/devflow.md'), 'utf8'), /`\/orchestrate` skill also reads\s+`status_board_cadence_minutes` for the cadence of its status board/)
 pass('projection parity and orchestrate SKILL.md contract verified')
 
 // ---------------------------------------------------------------------------
@@ -1022,13 +1027,13 @@ pass('attention cards and watcher health come from stated sources, for the curre
 // ---------------------------------------------------------------------------
 // 12. The findings deferred from the board's challenge stage: bindings, links, text and a spent budget
 // ---------------------------------------------------------------------------
-const textRepo = createRepo('text-slate', ['main', ...[901, 902, 903, 904, 905, 906, 907, 908].map(number => `feat/${number}`)])
+const textRepo = createRepo('text-slate', ['main', ...[901, 902, 903, 904, 905, 906, 907, 908, 909].map(number => `feat/${number}`)])
 const textSlateId = 'slate-text'
 const control = [7, 27, 0x200b].map(code => String.fromCharCode(code))
 const textIssues = [
   [901, 'Follows #951 and Acme/Text#952'], [902, `Bell${control[0]} esc${control[1]}[31m zero${control[2]}width`, { pr: 961 }], [903, 'Bound to another repository'],
   [904, 'Disputed issue number'], [905, 'Asks at the challenge cap', { pr: 952 }], [906, 'Ended with the binding of the plan only', { pr: 966 }], [907, 'Ended with an address of another number'],
-  [908, 'Never dispatched, bound in the plan', { pr: 968 }],
+  [908, 'Never dispatched, bound in the plan', { pr: 968 }], [909, 'Promoted with an address that is none'],
 ].map(([number, title, more]) => ({ number, title, url: `https://github.com/acme/text/issues/${number}`, verdict: 'valid', candidate_files: [`${number}.js`], blocked_by: [], ...more }))
 const textLanes = textIssues.map(({ number }) => ({ lane: `lane-${number}`, issue: number, branch: `feat/${number}`, run_id: `run-${number}`, fence: [`${number}.js`], expansions: [] }))
 const textPlanDoc = makePlanDoc({ slateId: textSlateId, at: '2026-12-20T09:00:00Z', baseSha: textRepo.baseHead, repo: 'acme/text', caps: { challenge: 1 }, issues: textIssues, lanes: textLanes, parallelCap: 8, maxInFlight: 8 })
@@ -1036,8 +1041,9 @@ save(join(textRepo.root, 'slates', textSlateId, 'plan.json'), textPlanDoc)
 const seedText = (index, more) => seedRun({ repoCtx: textRepo, slateId: textSlateId, plan: textPlanDoc.revisions[0].plan, lane: textLanes[index], stage: 'integration',
   status: { state: 'working', stage: 'integration', round: 1 }, ...more })
 seedText(0, { pr: { number: 950, url: 'https://github.com/acme/text/pull/950' } })
-seedText(1, { pr: { number: 951, url: 'https://github.com/acme/text/pull/951' } })
-seedText(2, { pr: { number: 953, url: 'https://github.com/acme/text/pull/953' } })
+seedText(1, { pr: { number: 951, url: 'https://github.com/acme/text/pull/951' }, pass: { fixture: 'verdict-clean', head: textRepo.baseHead } })
+// A whole pull request address of the lane's repository and number, but on another host than the lane's issue.
+seedText(2, { pr: { number: 953, url: 'https://evil.example/acme/text/pull/953' } })
 // The watcher saw the run's pull request of lane 902 merged; the plan binds another one.
 save(join(textRepo.root, 'slates', textSlateId, 'lane-watch.state'), `TERMINAL\tacme/text#951\tMERGED:${textRepo.baseHead}\t\n`)
 seedText(3, { stage: 'verify', status: { state: 'working', stage: 'verify', round: 0 }, mutateBrief: envelope => { envelope.issue = { ...envelope.issue, number: 999 } } })
@@ -1045,6 +1051,9 @@ seedText(4, { stage: 'challenge', adjudicated: { challenge: 1 }, status: { state
 // Two runs that ended capped: one whose draft only the plan binds, one whose run binds #967 with the address of #999.
 seedText(5, { stage: 'claim', outcome: 'capped' })
 seedText(6, { outcome: 'capped', pr: { number: 967, url: 'https://github.com/acme/text/pull/999' } })
+// A promoted run whose binding is the address of a page of its pull request.
+seedText(8, { outcome: 'ready-for-review', pr: { number: 970, url: 'https://github.com/acme/text/pull/970/files' },
+  promotion: { head: textRepo.baseHead, promoted_at: '2026-12-20T09:35:00Z', gate_fingerprint: 'fp-970' } })
 const textProj = loadSlateProjection({ slateId: textSlateId, repoRoot: textRepo.repo, now: '2026-12-20T10:00:00Z' })
 assert.deepEqual(textProj.blockers, [])
 const textBoard = renderBoardFromProjection(textProj)
@@ -1056,6 +1065,9 @@ assert.match(rowOf(textBoard, 902), /^\| #902 Bell esc \\\[31m zero width \|/)
 // Item 4: the plan binds #961 and the run #951. Neither wins: both in the cell and in Links, and a live check.
 assert.deepEqual(textProj.lanes[1].checkpoint.conflicts.filter(entry => entry.field === 'pr').map(entry => [entry.plan.number, entry.run.number]), [[961, 951]])
 assert.match(rowOf(textBoard, 902), /\| unknown \| unknown \| #951 \(run\) · #961 \(plan\) \|/)
+// The run has a clean pass with green checks, but a pass names no pull request: with two bindings its results are those of neither.
+assert.match(rowOf(textBoard, 902), /#961 \(plan\) \| unknown \| unknown \| /)
+assert.deepEqual(['ci', 'review'].map(name => textProj.lanes[1].facts[name].reason), Array(2).fill('the plan and the run bind different pull requests'))
 for (const number of [951, 961]) assert.ok(textLinks.split('\n').includes(`- PR #${number}: https://github.com/acme/text/pull/${number}`), `PR ${number} in Links`)
 assert.match(textBoard, /- pull request bindings differ \(#902\): run #951, plan #961, live check required — https:\/\/github\.com\/acme\/text\/pull\/951\n/)
 assert.equal(textBoard.split('\n').filter(line => line.includes('(#902)')).length, 1, 'one line under Needs you for the differing bindings')
@@ -1068,18 +1080,27 @@ assert.match(rowOf(textBoard, 902), /\| verify live state \|$/)
 assert.doesNotMatch(textBoard, /merged|record the merge/)
 // A binding is usable only as a whole pull request address of its own number: the one of lane 907 has no state and
 // becomes no spec, which the watcher would refuse for every lane.
-assert.ok(!textProj.watcher.argv.some(arg => /:(967|999):/.test(arg)), textProj.watcher.argv.join(' '))
-assert.match(textProj.lanes.find(entry => entry.lane === 'lane-907').facts.pr_state.reason, /no pull request address of its number/)
+assert.ok(!textProj.watcher.argv.some(arg => /[:=](953|967|999|970)(:|$)/.test(arg)), textProj.watcher.argv.join(' '))
+for (const lane of ['lane-903', 'lane-907', 'lane-909']) assert.match(textProj.lanes.find(entry => entry.lane === lane).facts.pr_state.reason, /no pull request address of its number/, lane)
+// Beside a watcher command an ended run whose pull request got no spec is followed by nobody: it is named with that
+// reason, and the board says so on its line, for a capped run as for a promoted one.
+assert.deepEqual(textProj.unwatched.map(entry => [entry.lane, entry.pr.number, entry.reason]), [['lane-907', 967], ['lane-909', 970]].map(entry => [...entry, 'its address is no pull request address of its number']))
+assert.match(textBoard, /- ended \(capped\) \(#907\): check outcome, in no watcher command — unknown\n/)
+assert.match(textBoard, /- promoted PR #970 \(#909\): live check required, in no watcher command — unknown\n/)
+// The same test compares the repository: alone on its slate, an ended run bound to another repository has no spec either.
+const away = { lane: 'lane-911', issue: 901, branch: 'feat/903', run_id: 'run-911', fence: ['901.js'], expansions: [] }
+const awayPlan = makePlanDoc({ slateId: 'slate-away', at: '2026-12-20T09:00:00Z', baseSha: textRepo.baseHead, repo: 'acme/text', issues: [textIssues[0]], lanes: [away] })
+const awayProj = () => { save(join(textRepo.root, 'slates/slate-away/plan.json'), awayPlan); seedRun({ repoCtx: textRepo, slateId: 'slate-away', plan: awayPlan.revisions[0].plan, lane: away, stage: 'integration', outcome: 'capped', pr: { number: 971, url: 'https://github.com/acme/other/pull/971' } }); return loadSlateProjection({ slateId: 'slate-away', repoRoot: textRepo.repo, now: '2026-12-20T10:00:00Z' }) }
 // The run of lane 906 ended before its implementation began: the stage was not started, so it is not drawn as done.
 assert.match(rowOf(textBoard, 906), /\| ⛔ ended \(capped\) \| ○○○○○○ \| #966 \| /)
 // A lane that was never dispatched and whose pull request the plan binds: in flight while that pull request is open,
 // and once the watcher saw it merged, Next says so and it is in flight no more.
 assert.match(rowOf(textBoard, 908), /\| ⏳ queued \| ○○○○○○ \| #968 \| .* \| check the ready set \|$/)
-assert.deepEqual([textProj.undispatched.map(entry => [entry.lane, entry.reactivated, 'next' in entry]), textProj.checkpoint.recorded_counts.in_flight], [[['lane-908', false, false]], 8])
+assert.deepEqual([textProj.undispatched.map(entry => [entry.lane, entry.reactivated, 'next' in entry]), textProj.checkpoint.recorded_counts.in_flight], [[['lane-908', false, false]], 9])
 save(join(textRepo.root, 'slates', textSlateId, 'lane-watch.state'), ['951', '968'].map(number => `TERMINAL\tacme/text#${number}\tMERGED:${textRepo.baseHead}\t\n`).join(''))
 const mergedProj = loadSlateProjection({ slateId: textSlateId, repoRoot: textRepo.repo, now: '2026-12-20T10:00:00Z' })
 assert.match(rowOf(renderBoardFromProjection(mergedProj), 908), /\| ⏳ queued \| ○○○○○○ \| #968 merged \| .* \| record the merge in the plan \|$/)
-assert.equal(mergedProj.checkpoint.recorded_counts.in_flight, 7)
+assert.equal(mergedProj.checkpoint.recorded_counts.in_flight, 8)
 // A lane name with a dot fits no watcher spec. The watcher would refuse the whole command for it, so its ended run with
 // a bound pull request is a blocker, as a lane that goes on with such a name is.
 const dotted = { lane: 'lane.909', issue: 901, branch: 'feat/901', run_id: 'run-909', fence: ['901.js'], expansions: [] }
@@ -1088,6 +1109,8 @@ save(join(textRepo.root, 'slates/slate-dot/plan.json'), dottedPlan)
 seedRun({ repoCtx: textRepo, slateId: 'slate-dot', plan: dottedPlan.revisions[0].plan, lane: dotted, stage: 'integration', outcome: 'capped', pr: { number: 969, url: 'https://github.com/acme/text/pull/969' } })
 const dottedProj = loadSlateProjection({ slateId: 'slate-dot', repoRoot: textRepo.repo, now: '2026-12-20T10:00:00Z' })
 assert.deepEqual([dottedProj.blockers.map(entry => `${entry.lane}: ${entry.reason}`), dottedProj.watcher], [['lane.909: lane cannot be represented by watcher spec'], null])
+const awaySeen = awayProj()
+assert.deepEqual([awaySeen.blockers, awaySeen.watcher, awaySeen.unwatched.map(entry => [entry.lane, entry.pr.number, entry.reason])], [[], null, [['lane-911', 971, 'its address is no pull request address of its number']]])
 // Items 10 and 14: a bare number and a reference in another case both find the pull request that is known, and
 // the case of a name does not make the slate one of two repositories.
 assert.doesNotMatch(textLinks, /Issue [^\n]*#95[12]:|Acme\/Text|acme\/text#/)
@@ -1326,6 +1349,8 @@ assert.deepEqual(lost.blockers, ['l4: live run lacks a matching active generatio
 // Without a command the pull requests of the two reactivated lanes, which had a spec, are named.
 assert.deepEqual([lost.projection.watcher, lost.projection.unwatched.map(entry => `${entry.lane} #${entry.pr.number}: ${entry.reason}`).sort()],
   [null, ['l1 #101: the watcher command is withheld while a lane is blocked', 'l3 #103: the watcher command is withheld while a lane is blocked']])
+for (const number of [1, 3]) assert.match(lost.board, new RegExp(`^- reactivated PR #10${number} \\(#${number}\\): in no watcher command — https://github\\.com/acme/built/pull/10${number}$`, 'm'))
+assert.doesNotMatch(third.board, /in no watcher command/)
 pass('a slate that the writers built: promoted, parked, ended with its pull request, taken over, reactivated, and the stage list')
 
 console.log('=== All status-board tests passed ===')

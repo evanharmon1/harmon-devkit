@@ -789,9 +789,11 @@ checkout and subsequent registry edits. Watched runs must retain matching active
 pointers with the same registry revision. `promote` and `close` retire the
 pointer of the run they end, so an ended run with a bound pull request whose
 branch has no pointer at all is no blocker: its pull request is watched under
-the revision of the other lanes. When no watcher command
+the revision of the other lanes, unless its binding is no whole pull request
+address of its own number in the lane's repository: that one gets no spec. When no watcher command
 is given, because a lane is blocked or no lane names a revision, `unwatched` lists
-every such pull request not seen ended, with the reason. Watch those yourself. A
+every such pull request not seen ended, with the reason; beside a command it
+lists those without a spec. Watch those yourself. A
 run that goes on without its pointer, and an ended run whose branch has a
 pointer that names another run, cannot supply that evidence and
 blocks watcher reconstruction; its

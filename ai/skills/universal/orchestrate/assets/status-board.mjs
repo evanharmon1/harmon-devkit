@@ -653,7 +653,7 @@ export function renderBoardFromProjection(projection) {
         const prTag = effectivePr?.number ? `${word} PR ${formatRef(prRepo, effectivePr.number)} (${laneRef})` : `${word} (${laneRef})`
         addNeedsYou(`${prTag}: live check required${unwatched ? ', in no watcher command' : ''} — ${targetUrl}`, '', ctx)
       } else if (lane.outcome !== null && lane.outcome !== undefined && lane.facts?.slot?.state !== 'pending-fix') {
-        addNeedsYou(`ended (${escapeUntrusted(lane.outcome)}) (${laneRef}): check outcome${unwatched ? ', its pull request is in no watcher command' : ''} — ${targetUrl}`, '', ctx)
+        addNeedsYou(`ended (${escapeUntrusted(lane.outcome)}) (${laneRef}): check outcome${unwatched ? ', in no watcher command' : ''} — ${targetUrl}`, '', ctx)
       }
       // A spent budget that no card names is stated; it is no reason to doubt the lane's status.
       const spent = conditions.filter(entry => lane.outcome == null && entry.kind === 'budget-exhausted' && !laneCards.some(card => card.stages?.some(item => item.stage === entry.stage))).map(entry => escapeUntrusted(entry.stage, 'unknown'))
@@ -698,7 +698,9 @@ export function renderBoardFromProjection(projection) {
     const laneLabel = issue?.number ? `${laneRef} ${formatTitle(issue.title, entry.lane)}` : escapeUntrusted(stripEmoji(entry.lane), 'unknown')
     addRow({ label: laneLabel, facts: noFacts, stage: formatStageCell({ kind: 'undispatched' }), track: buildTrack({ kind: 'undispatched' }),
       pr: prCellOf(entry.plan_pr, issueRepo, entry.pr_state), next: formatNextCell({ kind: 'undispatched', lane: entry }) })
-    addClosed(entry.pr_state, prCellOf(entry.plan_pr, issueRepo), laneRef, seedPrLink(entry.plan_pr, rowOf(issue, issueRepo)), { repo: issueRepo, url: issue?.url ?? null })
+    const prUrl = seedPrLink(entry.plan_pr, rowOf(issue, issueRepo))
+    addClosed(entry.pr_state, prCellOf(entry.plan_pr, issueRepo), laneRef, prUrl, { repo: issueRepo, url: issue?.url ?? null })
+    if ((projection.unwatched ?? []).some(item => item.lane === entry.lane)) addNeedsYou(`reactivated PR ${prCellOf(entry.plan_pr, issueRepo)} (${laneRef}): in no watcher command — ${prUrl}`, '', {})
 
     const ctx = { repo: issueRepo, url: issue?.url ?? null }
     seedIssueLink(issue)
