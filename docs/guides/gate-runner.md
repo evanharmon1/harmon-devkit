@@ -100,17 +100,17 @@ A gate is admitted when all of these hold.
    share. A slot states what its gate's class needs, and every runner counts
    that against the machine it sees itself.
 2. **Memory.** Available memory, less what the held slots reserve, less this
-   gate's need, still leaves the kept share. What a slot reserves and its gate
-   has not used yet is not free. A gate that already uses its memory is
-   counted twice this way: once in the slots and once in what is no longer
-   available. That errs on the safe side.
-3. **Load.** The whole part of the 1 minute load average plus the gate's cores
-   does not exceed the machine's processors. The load belongs to the whole
-   machine, so it is set against the machine's processors and never against a
-   container's quota. Below a load of one, every class that fits the machine
-   starts.
+   gate's need, still leaves the kept share.
+3. **Load.** The whole part of the 1 minute load average, plus the cores the
+   held slots reserve, plus the gate's cores, does not exceed the machine's
+   processors. The load belongs to the whole machine, so it is set against the
+   machine's processors and never against a container's quota. Below a load of
+   one, with no slot held, every class starts.
 
-Memory and load are what see work that took no slot.
+Memory and load are what see work that took no slot. Both take off what the
+held slots reserve, because what a slot reserves and its gate has not used yet
+is not free. A gate that already uses what it reserved is counted twice this
+way: once in the slots and once in the reading. That errs on the safe side.
 
 The kept share of memory is 25%. `DEVFLOW_GATE_KEEP_FREE` sets another share,
 from 0 up to but not including 1. A value outside that range is refused; it is
@@ -125,7 +125,7 @@ out.
 
 - Memory comes from `/proc/meminfo` and is lowered to a control group limit
   (version 2) when one applies. Use under a limit is counted without
-  reclaimable file cache.
+  inactive file cache.
 - The machine's processors come from `/sys/devices/system/cpu/online`.
 - The cores that count for the slots are the processors of the runner's
   control group, lowered by its CPU quota.
@@ -133,8 +133,9 @@ out.
 
 Under WSL 2 these are the numbers of the Linux virtual machine. A value that
 cannot be read is reported as unread; the runner then takes no slots, stays in
-best-effort mode and checks only what it can read. A value that was read when
-a wait began and cannot be read later is a reason to keep waiting.
+best-effort mode and checks only what it can read. A reading that was found
+when a wait began and is gone later, a limit or a quota included, is a reason
+to keep waiting: the gate does not start on a machine that only seems larger.
 
 ## Cost classes
 
@@ -152,8 +153,9 @@ directory the runner is started in, never from an option:
   table gives the target: `round_code` is heavy, `pre_pr` is medium,
   `round_docs` and `secret_scan` are light. When two roles name one target,
   the heavier class counts.
-- A gate that no table names, and every gate where there is no policy file, is
-  heavy. The runner marks that class as assumed.
+- A gate that no table names is heavy, and so is every gate where there is no
+  policy file or where the file has another schema version than 2 or 3. The
+  runner marks that class as assumed.
 
 The runner prints the class and where it came from on every run.
 
@@ -163,7 +165,10 @@ light. The runner does not correct for that. Measured cost is
 [harmon-devkit#2315](https://github.com/evanharmon1/harmon-devkit/issues/2315).
 
 A gate whose class is larger than the whole machine is not refused. It takes
-the whole machine, so it runs alone, and the runner says so.
+the whole machine, so it runs alone, and the runner says so. It asks for all
+of the machine's processors, so it starts when the load is below one. Memory
+beyond the whole machine is not waited for, since no reading could ever show
+it.
 
 ## Waiting
 
@@ -200,7 +205,7 @@ To keep a gate running after the terminal closes, start the runner with
 A gate that itself starts a gate through the runner does not wait for a second
 slot: the inner runner sees that it was started inside a gate that was already
 admitted and runs at once. The inner gate is not checked against the class of
-the outer one.
+the outer one, and it leaves no slot record of its own.
 
 ## Limits
 

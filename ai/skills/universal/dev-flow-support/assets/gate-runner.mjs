@@ -1,10 +1,6 @@
 #!/usr/bin/env node
 // gate-runner.mjs — admit a gate only when the machine has room for it
-// (harmon-devkit#2312, specs/dev-flow-v3.md § "Machine capacity").
-//
-// Usage:
-//   gate-runner.mjs run <gate> [--wait-max SECONDS] [--poll SECONDS] [-- <arguments of the gate>]
-//   gate-runner.mjs status [--json]
+// (harmon-devkit#2312, specs/dev-flow-v3.md § "Machine capacity"). Usage: USAGE below.
 //
 // `run` finds the gate's cost class, waits until the machine has room, takes a
 // slot, runs `task <gate>` and ends the way the gate did. `status` reports the
@@ -22,9 +18,8 @@
 //                            named, usable directory gives reserved mode.
 //   DEVFLOW_GATE_KEEP_FREE   Share of memory kept free, from 0 up to but not
 //                            including 1. Default 0.25.
-//   DEVFLOW_GATE_SLOT        Set by the runner for its gate: the slot the gate
-//                            runs in, or `none` when no slots are taken. A
-//                            runner started inside it does not wait.
+//   DEVFLOW_GATE_SLOT        Set by the runner for its gate: the slot it runs in,
+//                            or `none`. A runner started inside does not wait.
 //   DEVFLOW_GATE_PROBE_ROOT  Tests only: the root that /proc and /sys are under.
 import { closeSync, fchmodSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, unlinkSync, writeSync } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
@@ -51,10 +46,10 @@ const CLASSES = Object.freeze({
   medium: Object.freeze({ cores: 2, memory_mb: 3072 }),
   heavy: Object.freeze({ cores: 4, memory_mb: 8192 }),
 });
-const WEIGHT = ["light", "medium", "heavy"];
 // A schema 2 policy has no cost table: the class follows the role its [gates]
-// table gives a target, and the heavier class counts when two roles name one.
-const V2_ROLE_CLASS = Object.freeze({ round_docs: "light", secret_scan: "light", pre_pr: "medium", round_code: "heavy" });
+// table gives a target. Heaviest first: the first role that names a target
+// counts, so the heavier class wins when two roles name one.
+const V2_ROLE_CLASS = Object.freeze({ round_code: "heavy", pre_pr: "medium", round_docs: "light", secret_scan: "light" });
 // The reader's Taskfile target slug.
 const GATE_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*(?::[a-z0-9]+(?:-[a-z0-9]+)*)*$/;
 const STOP_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"];
@@ -80,7 +75,7 @@ function keepFree() {
 // What the machine has, read from /proc and /sys only. A value that cannot be
 // read is null and listed in `unread`.
 // - Memory: /proc/meminfo, lowered to a control group limit (version 2). Use
-//   under a limit counts without reclaimable file cache, or a container would
+//   under a limit counts without inactive file cache, or a container would
 //   fill with cache and nothing would start.
 // - Load: the 1 minute average. It belongs to the whole machine, so it is set
 //   against the machine's processors, never against a quota.
@@ -102,15 +97,19 @@ function readMachine(share) {
     const current = number("sys/fs/cgroup/memory.current");
     const cache = number("sys/fs/cgroup/memory.stat", /^inactive_file (\d+)$/m);
     if (current === null || cache === null) total = available = null;
-    else [total, available] = [limit, Math.min(available, Math.max(0, limit - (current - cache)))];
+    else [total, available] = [limit, Math.min(available, Math.max(0, limit - Math.max(0, current - cache)))];
   }
   const processors = cpus("sys/devices/system/cpu/online");
-  const quota = /^(\d+) (\d+)\n?$/.exec(text("sys/fs/cgroup/cpu.max"));
-  let cores = cpus("sys/fs/cgroup/cpuset.cpus.effective") ?? processors;
-  if (cores !== null && quota && Number(quota[2]) > 0) cores = Math.max(1, Math.min(cores, Math.floor(Number(quota[1]) / Number(quota[2]))));
+  const group = cpus("sys/fs/cgroup/cpuset.cpus.effective");
+  const slice = /^(\d+) (\d+)\n?$/.exec(text("sys/fs/cgroup/cpu.max"));
+  const quota = slice && Number(slice[2]) > 0 ? Math.floor(Number(slice[1]) / Number(slice[2])) : null;
+  const cores = quota === null || (group ?? processors) === null ? (group ?? processors) : Math.max(1, Math.min(group ?? processors, quota));
   const load = number("proc/loadavg", /^(\d+(?:\.\d+)?) /);
   const mb = (value) => (value === null ? null : Math.floor(value / 1048576));
   const keepMb = total === null ? null : Math.ceil(mb(total) * share);
+  // Every reading found, limit and quota included: a later look with fewer waits.
+  const readings = { memory: total, "the memory limit": limit, load, processors, "the control group's processors": group, "the CPU quota": quota };
+  const found = Object.keys(readings).filter((name) => readings[name] !== null);
   return {
     processors,
     load1: load,
@@ -119,7 +118,8 @@ function readMachine(share) {
     keep_free: share,
     keep_mb: keepMb,
     capacity: { cores, memory_mb: total === null ? null : mb(total) - keepMb },
-    unread: [total === null ? "memory" : null, load === null ? "load" : null, processors === null ? "processors" : null].filter(Boolean),
+    found,
+    unread: ["memory", "load", "processors"].filter((name) => !found.includes(name)),
   };
 }
 
@@ -143,11 +143,11 @@ function costClass(gate) {
       }
       return assumed("[gates.cost] does not name it");
     }
+    // Only version 2 is read as version 2: any other shape classifies nothing.
+    if (doc.schema_version !== 2) return assumed(`schema version ${JSON.stringify(doc.schema_version)} classifies nothing`);
     const gates = resolveV2(doc, {}).gates;
-    const roles = Object.keys(V2_ROLE_CLASS).filter((role) => gates[role] === gate);
-    if (roles.length === 0) return assumed("no [gates] role names it");
-    const role = roles.reduce((a, b) => (WEIGHT.indexOf(V2_ROLE_CLASS[b]) > WEIGHT.indexOf(V2_ROLE_CLASS[a]) ? b : a));
-    return { class: V2_ROLE_CLASS[role], source: `built-in: [gates].${role}` };
+    const role = Object.keys(V2_ROLE_CLASS).find((name) => gates[name] === gate);
+    return role === undefined ? assumed("no [gates] role names it") : { class: V2_ROLE_CLASS[role], source: `built-in: [gates].${role}` };
   } catch (e) {
     return assumed(`the policy could not be resolved (${String(e.message).split("\n")[0]})`);
   }
@@ -176,8 +176,7 @@ function create(file) {
 // container sees the same directory.
 function unusable(dir, make) {
   const probe = join(dir, "slots", `${randomUUID()}.probe`);
-  let first;
-  let second;
+  let first, second;
   try {
     if (!isAbsolute(dir)) return "it is not an absolute path";
     if (make) mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -187,6 +186,9 @@ function unusable(dir, make) {
     second = openSync(probe, "r");
     if (!flock(first)) return "a new file there cannot be locked";
     if (flock(second)) return "a lock there does not exclude a second one";
+    // What every attempt does: list the slots and open the admission lock.
+    readdirSync(join(dir, "slots"));
+    closeSync(openLock(dir));
     return null;
   } catch (e) {
     if (e.code === "ENOENT") return e.syscall?.startsWith("spawn") ? "flock is not installed" : "it does not exist";
@@ -198,10 +200,9 @@ function unusable(dir, make) {
 }
 
 // Where slots are taken, and the mode that makes. Only a directory the
-// operator named, and that works, is reserved mode. Otherwise the mode is
-// best-effort, and slots are still taken in a directory of this user, so
-// clones in one container cannot race each other. A reading that cannot be
-// read means no slots at all: the ledger has nothing to count against.
+// operator named, and that works, is reserved mode. Otherwise slots are still
+// taken, in a directory of this user, so clones in one container cannot race.
+// An unread reading means no slots: the ledger has nothing to count against.
 function ledgerDirectory(machine) {
   const named = process.env.DEVFLOW_GATE_DIR;
   const result = { mode: "best-effort", path: null, named: named !== undefined, reason: null };
@@ -222,7 +223,6 @@ function ledgerDirectory(machine) {
 
 function statement(dir, machine) {
   if (dir.mode === "reserved") {
-    // Reserved mode is only reached with every reading read.
     const size = `${machine.capacity.cores} core(s) and ${machine.capacity.memory_mb} MB (${machine.keep_mb} of ${machine.memory_total_mb} MB kept free)`;
     return `reserved mode in ${dir.path}: a gate started through the runner takes a slot there before it starts, unless it is nested, counted against ${size}`;
   }
@@ -246,8 +246,7 @@ function parseRecord(text) {
 // rewritten or deleted. Call it only under the admission lock, so a slot is
 // never seen between its creation and its lock.
 function scan(dir) {
-  const held = [];
-  const blocked = [];
+  const [held, blocked] = [[], []];
   for (const name of readdirSync(join(dir, "slots"))) {
     if (!SLOT_RE.test(name)) continue;
     const file = join(dir, "slots", name);
@@ -274,13 +273,17 @@ function scan(dir) {
   return { held, blocked };
 }
 
-// Run `decide` under the exclusive lock on admission.lock, or return `busy`
-// when another runner is deciding right now. The lock is opened for reading
-// once it exists, so another user's runner can take it too.
-function underAdmissionLock(dir, busy, decide) {
+// The admission lock, opened for reading once it exists, so another user's
+// runner can take it too.
+function openLock(dir) {
   const file = join(dir, "admission.lock");
-  let lock;
-  try { lock = openSync(file, "r"); } catch { try { lock = create(file); } catch { lock = openSync(file, "r"); } }
+  try { return openSync(file, "r"); } catch { try { return create(file); } catch { return openSync(file, "r"); } }
+}
+
+// Run `decide` under the exclusive lock on admission.lock, or return `busy`
+// when another runner is deciding right now.
+function underAdmissionLock(dir, busy, decide) {
+  const lock = openLock(dir);
   try {
     return flock(lock) ? decide() : busy;
   } finally {
@@ -292,7 +295,7 @@ function underAdmissionLock(dir, busy, decide) {
 function refusal(need, machine, ledger, first) {
   const { capacity } = machine;
   // A reading that was there at the start and is gone is a reason to wait.
-  const gone = machine.unread.filter((name) => !first.unread.includes(name));
+  const gone = first.found.filter((name) => !machine.found.includes(name));
   if (gone.length > 0) return ["reading", `${gone.join(" and ")} cannot be read any more`];
   if (ledger.blocked.length > 0) return ["record", `a held slot record cannot be read: ${ledger.blocked.join(", ")}`];
   const held = (key) => ledger.held.reduce((sum, slot) => sum + slot[key], 0);
@@ -305,17 +308,19 @@ function refusal(need, machine, ledger, first) {
     }
   }
   // The live readings, which see work that took no slot. What a held slot
-  // reserves and its gate does not use yet is not free, so it is taken off as
-  // well. A gate that already uses its memory is then counted twice, which
-  // errs on the safe side. A dimension the class exceeds is not checked.
+  // reserves and its gate does not use yet is not free, so both readings take
+  // it off too. A gate that already uses what it reserved is counted twice
+  // then, on the safe side. Memory a class needs beyond the whole machine is
+  // not checked: no machine could satisfy the sum, and that gate runs alone.
   const { memory_available_mb: available, keep_mb: keep, load1: load, processors } = machine;
   if (available !== null && need.memory_mb <= capacity.memory_mb && available - held("memory_mb") - need.memory_mb < keep) {
     return ["memory", `${available} MB are available, held slots reserve ${held("memory_mb")} MB, the gate needs ${need.memory_mb} MB and ${keep} MB stay free`];
   }
-  // Whole processors in use plus the gate's need: below a load of one, every
-  // class that fits the machine starts.
-  if (load !== null && processors !== null && need.cores <= processors && Math.floor(load) + need.cores > processors) {
-    return ["load", `the load is ${load} on ${processors} processor(s) and the gate needs ${need.cores}`];
+  // Whole processors in use, plus reserved cores, plus the need, which is all
+  // of them for a larger class: below a load of one, unheld, every class starts.
+  const cores = Math.min(need.cores, processors ?? need.cores);
+  if (load !== null && processors !== null && Math.floor(load) + held("cores") + cores > processors) {
+    return ["load", `the load is ${load} on ${processors} processor(s), held slots reserve ${held("cores")} core(s) and the gate needs ${cores}`];
   }
   return null;
 }
@@ -330,12 +335,10 @@ function takeSlot(dir, gate, cost, need) {
   return { file, fd };
 }
 
-// True when this gate was started by a gate that already has room, and must
-// not wait for its own: DEVFLOW_GATE_SLOT names a slot somebody holds, or says
-// `none` because the outer gate runs where no slots are taken and there is
-// nothing to prove. A variable naming a file nobody holds is stale and ignored.
+// True when this gate was started by a gate that holds a slot, and must not
+// wait for its own: DEVFLOW_GATE_SLOT names a slot somebody holds. A variable
+// naming a file nobody holds is stale and ignored.
 function nested() {
-  if (process.env.DEVFLOW_GATE_SLOT === "none") return true;
   let fd;
   try {
     fd = openSync(process.env.DEVFLOW_GATE_SLOT ?? "", "r");
@@ -350,10 +353,10 @@ function nested() {
 // The gate gets its own process group, and each stop signal this runner
 // receives is forwarded to that group. `task` does not stop its command for a
 // signal sent to `task` alone, and forces its exit on the third, so the signal
-// has to reach the commands too, and once: sent to this runner or to this
-// runner's whole group, the gate group sees it one time. The handlers are
-// installed first, so a signal that arrives while the gate is being started
-// reaches the gate once it exists. Before that the runner ends by the signal.
+// has to reach the commands too, and once, whether it was sent to this runner
+// or to its whole group. The handlers are installed first: a signal that comes
+// while the gate is being started reaches it once it exists; before that the
+// runner ends by the signal.
 let child = null;
 function onStop(signal) {
   if (child?.pid !== undefined) {
@@ -364,10 +367,9 @@ function onStop(signal) {
   process.kill(process.pid, signal);
 }
 
-// Run the gate and end the way it did. Everything after `--` goes to the
-// target as its own arguments, so it can name no second target. The gate does
-// not inherit the slot's descriptor, so a process it leaves behind cannot hold
-// the room.
+// Run the gate and end the way it did. What follows `--` goes to the target as
+// its own arguments, so it can name no second target. The gate does not inherit
+// the slot's descriptor, so a process it leaves behind cannot hold the room.
 function runGate(gate, args, slot, env) {
   child = spawn("task", args.length > 0 ? [gate, "--", ...args] : [gate], { stdio: "inherit", detached: true, env });
   const release = () => {
@@ -404,6 +406,13 @@ async function run(opts) {
   const need = CLASSES[cost.class];
   const first = readMachine(share);
   const dir = ledgerDirectory(first);
+  // An outer gate admitted where no slots are taken says `none`. The word counts
+  // only where this runner takes none either, or a process a gate left behind
+  // could skip admission with it.
+  if (dir.path === null && process.env.DEVFLOW_GATE_SLOT === "none") {
+    say(`${gate} runs inside a gate that was admitted where no slots are taken: it takes no room of its own`);
+    return runGate(gate, opts.args, null, process.env);
+  }
   say(statement(dir, first));
   say(`${gate} is ${cost.class} (${cost.source}): ${need.cores} core(s), ${need.memory_mb} MB`);
   if (dir.path !== null && (need.cores > first.capacity.cores || need.memory_mb > first.capacity.memory_mb)) {
