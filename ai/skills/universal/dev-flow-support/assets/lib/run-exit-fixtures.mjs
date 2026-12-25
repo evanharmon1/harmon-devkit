@@ -739,10 +739,33 @@ function runClosureProbeCases() {
       const found = at(`closure/.claude/skills/dev-flow-support/assets/${reader}`);
       return refusalProblem(tool, `${found} resolves outside ${at("closure")}`, probe(at("closure")));
     });
+    probeCase("refuses a tree outside the closure before it walks that tree", entry, ({ reader, tool, at, link, stub, probe }) => {
+      stub(`outside/skills/dev-flow-support/assets/${reader}`, "outside tree");
+      link("outside/skills/dev-flow-support/assets/another-link", at("nowhere"));
+      link("closure/.claude/skills", at("outside/skills"));
+      const found = at(`closure/.claude/skills/dev-flow-support/assets/${reader}`);
+      return refusalProblem(tool, `${found} resolves outside ${at("closure")}`, probe(at("closure")));
+    });
+    // Root may search any directory, so this refusal cannot be provoked there.
+    if (process.getuid?.() !== 0) {
+      probeCase("refuses a layout it may not search instead of taking a later one", entry, ({ reader, tool, at, stub, probe }) => {
+        stub(`closure/assets/${reader}`, "locked layout");
+        stub(`closure/scripts/${reader}`, "later layout");
+        chmodSync(at("closure/assets"), 0o000);
+        try {
+          const r = probe(at("closure"));
+          return r.status === 1 && r.stdout === "" && r.stderr.startsWith(`${tool}: EACCES: `) ? null : `expected an EACCES refusal, got ${describeRun(r)}`;
+        } finally {
+          chmodSync(at("closure/assets"), 0o700);
+        }
+      });
+    }
 
+    // The link's target is a directory that no layout names: skipping the link
+    // would find no reader at all.
     probeCase("accepts a directory link that stays inside the closure", entry, ({ reader, at, link, stub, probe }) => {
-      stub(`closure/.agents/skills/dev-flow-support/assets/${reader}`, "inside");
-      link("closure/.claude/skills", "../.agents/skills");
+      stub(`closure/elsewhere/dev-flow-support/assets/${reader}`, "inside");
+      link("closure/.claude/skills", "../elsewhere");
       return stubProblem("inside", probe(at("closure")));
     });
     for (const name of ["ai", ".claude"]) {

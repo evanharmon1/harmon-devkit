@@ -5439,6 +5439,8 @@ function probeClosure(closureDir, layouts) {
   const reader = layouts.map((rel) => path.join(closureDir, ...rel)).find(present);
   if (!reader) return null;
   const dirs = [path.dirname(reader)];
+  const inside = path.relative(realpathSync(closureDir), realpathSync(dirs[0]));
+  if (path.isAbsolute(inside) || inside.split(path.sep)[0] === "..") refuse(`${reader} resolves outside ${closureDir}`);
   for (const dir of dirs) {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       const file = path.join(dir, entry.name);
@@ -5447,8 +5449,6 @@ function probeClosure(closureDir, layouts) {
     }
   }
   if (!lstatSync(reader).isFile()) refuse(`${reader} is not a regular file`);
-  const inside = path.relative(realpathSync(closureDir), realpathSync(reader));
-  if (path.isAbsolute(inside) || inside.split(path.sep)[0] === "..") refuse(`${reader} resolves outside ${closureDir}`);
   return reader;
 }
 
