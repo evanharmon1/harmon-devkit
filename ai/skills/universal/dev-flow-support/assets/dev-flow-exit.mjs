@@ -3750,7 +3750,7 @@ function probeClosure(closureDir, layouts) {
   if (!reader) return null;
   const dirs = [realpathSync(path.dirname(reader))];
   const script = path.join(dirs[0], path.basename(reader));
-  const inside = path.relative(realpathSync(closureDir), dirs[0]);
+  const inside = path.relative(realpathSync.native(closureDir), dirs[0]);
   if (path.isAbsolute(inside) || inside.split(path.sep)[0] === "..") refuse(`${reader} resolves outside ${closureDir}`);
   for (const dir of dirs) {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {

@@ -775,6 +775,21 @@ function runClosureProbeCases() {
       c.stub(`closure/scripts/${c.reader}`, "later layout");
       return refusalProblem(c.tool, `${c.at(`${nodeView}/${c.reader}`)} is not a regular file`, c.probe(c.at("closure")));
     });
+    probeCase("checks the flags a reader supports in the file that Node starts", entry, (c) => {
+      twoReadings(c);
+      c.put(`closure/x/elsewhere/dev-flow-support/assets/${c.reader}`, "// merge-base-policy-absent\n");
+      c.stub(`${nodeView}/${c.reader}`, "a reader without the flag");
+      const r = c.probe(c.at("closure"), "--merge-base-policy-absent");
+      return r.status === 1 && r.stdout === "" && r.stderr.includes("predates --merge-base-policy-absent") ? null : `expected the flag refusal, got ${describeRun(r)}`;
+    });
+    probeCase("refuses a closure path that Node reads as another directory", entry, ({ reader, tool, at, link, stub, probe }) => {
+      stub("x/y/keep.mjs", "unused");
+      stub(`x/closure/scripts/${reader}`, "the closure the caller filled");
+      stub(`closure/scripts/${reader}`, "the closure Node starts");
+      link("hop", "x/y");
+      link("given", "hop/../closure");
+      return refusalProblem(tool, `${at(`given/scripts/${reader}`)} resolves outside ${at("given")}`, probe(at("given")));
+    });
     // Root may search any directory, so this refusal cannot be provoked there.
     if (process.getuid?.() !== 0) {
       probeCase("refuses a layout it may not search instead of taking a later one", entry, ({ reader, tool, at, stub, probe }) => {
@@ -813,6 +828,11 @@ function runClosureProbeCases() {
       link("closure/.claude/skills", at("nowhere"));
       stub(`closure/scripts/${reader}`, "later layout");
       return stubProblem("later layout", probe(at("closure")));
+    });
+    probeCase("accepts a closure path that is itself a link", entry, ({ reader, at, link, stub, probe }) => {
+      stub(`closure/scripts/${reader}`, "linked closure");
+      link("given", "closure");
+      return stubProblem("linked closure", probe(at("given")));
     });
     probeCase("accepts a closure below a linked temporary directory", entry, ({ reader, at, link, stub, probe }) => {
       stub(`closure/scripts/${reader}`, "linked parent");
