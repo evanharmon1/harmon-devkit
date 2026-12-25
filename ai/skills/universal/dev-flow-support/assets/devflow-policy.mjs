@@ -60,7 +60,8 @@
 //     3  resolved, but cross-validation was indeterminate, or the issue's
 //        derived Tier could not be computed where it decides the implementer.
 //        A valid schema v3 policy still exits 3 (harmon-devkit#2261):
-//        its output is the `orchestration` and `run` scopes, every value a
+//        its output is the `orchestration` and `run` scopes plus the `batch`
+//        and `batch_pr` blocks (harmon-devkit#2266), every value a
 //        { value, source } pair, and full registry cross-validation and tier
 //        offsets are not resolved yet (see resolveV3). Its gate tables are
 //        resolved (harmon-devkit#2265, see resolveV3Gates): a target the
@@ -2257,17 +2258,21 @@ export function resolveV2(doc, opts = {}) {
 }
 
 // ---------------------------------------------------------------------------
-// v3 resolution: the orchestration and run scopes (harmon-devkit#2261)
+// v3 resolution: the orchestration and run scopes (harmon-devkit#2261), with
+// the batch and batch_pr blocks (#2266)
 // ---------------------------------------------------------------------------
 //
-// A schema v3 file resolves into two blocks (specs/dev-flow-v3.md § "Scopes"):
+// A schema v3 file resolves by scope (specs/dev-flow-v3.md § "Scopes"):
 // `orchestration` ([orchestration] and the selected [profile.*]) and `run`
 // (the rigor level, the [rounds.*], [breadth.*] and [gates.*] tables it
-// selects, and its checker tier keys). Every value is { value, source }, the
-// source being one of V3_SOURCES: operator, profile, label, derived (selected
-// by the rigor level) or default (the repository's own [orchestration] or
-// default_* value). An operator value records what it replaced under
-// `overrides`, so an operator instruction is always visible as one.
+// selects, and its checker tier keys). `batch` and `batch_pr` report [batch]
+// and [stage.batch_pr] (harmon-devkit#2266). Every value is { value, source },
+// the source being one of V3_SOURCES: operator, profile, label, derived
+// (selected by the rigor level or implied by other values) or default (the
+// repository's own [orchestration], [batch], [stage.batch_pr] or default_*
+// value, or the spec's default for it). An operator value records what it
+// replaced under `overrides`, so an operator instruction is always visible as
+// one.
 //
 // Deliberately partial. The checker tier keys are reported exactly as the file
 // has them until #2263. A v3 resolution always carries an `indeterminate`
@@ -2340,12 +2345,13 @@ const V3_ONLY_OPTIONS = [
 // How an unset Risk is spelled where a Risk is an input value: the start
 // value and the confirmed value. Off RISK_SCALE, so it never names a level.
 export const RISK_UNSET = "none";
-// What the effective Risk governs. #2262 resolves the value; the batch work
-// (#2266) and the batch PR resolve the two thresholds it is compared with.
+// What the effective Risk governs. #2262 resolves the value and [batch]
+// resolves alone_at_risk (#2266). Resolving
+// [stage.batch_pr].recommend_ultrareview_at_risk is still open: its value is
+// checked, not reported.
 const RISK_SAFEGUARDS = Object.freeze(["rigor", "alone_at_risk", "recommend_ultrareview_at_risk"]);
 const V3_INDETERMINATE =
-  "indeterminate: schema v3 is resolved for its orchestration and run scopes only — full registry cross-validation " +
-  "and tier offsets are not resolved yet (harmon-devkit#2263)";
+  "indeterminate: schema v3 full registry cross-validation and tier offsets are not resolved yet (harmon-devkit#2263)";
 
 export function isV3Policy(doc) {
   return doc !== null && typeof doc === "object" && doc.schema_version === V3_POLICY_SCHEMA_VERSION;
@@ -2623,6 +2629,61 @@ function resolveV3Gates(doc, pick, taskTargets, { warnings, indeterminate, error
   };
 }
 
+// [batch] and [stage.batch_pr] (harmon-devkit#2266) are closed tables of single
+// values. Each key is [spec default, rule], the rule being the smallest integer
+// allowed or the list of values allowed.
+const V3_BATCH_KEYS = Object.freeze({
+  target_issues: [5, 1],
+  target_hours: [24, 1],
+  max_issues: [15, 1],
+  max_hours: [72, 1],
+  max_fix_prs: [3, 0],
+  alone_at_risk: ["critical", RISK_SCALE],
+  single_issue: ["direct", ["direct"]],
+  tip_ci: ["build", ["none", "build", "full"]],
+});
+const V3_BATCH_PR_KEYS = Object.freeze({
+  min_other_families: [1, 0],
+  on_no_other_family: ["disclose", ["disclose", "refuse"]],
+  recommend_ultrareview_at_risk: ["critical", RISK_SCALE],
+});
+// Each target and the hard cap it may not pass.
+const V3_BATCH_CAPS = [["target_issues", "max_issues"], ["target_hours", "max_hours"]];
+
+// An absent table or key takes the spec's default.
+function readV3Values(table, path, keys) {
+  const given = table === undefined ? {} : table;
+  if (!isPlainTable(given)) throw new PolicyError(`${path} must be a table`);
+  checkV3Keys(given, new Set(Object.keys(keys)), "batch", path);
+  return Object.fromEntries(Object.entries(keys).map(([key, [fallback, rule]]) => {
+    const value = Object.hasOwn(given, key) ? given[key] : fallback;
+    const listed = Array.isArray(rule);
+    if (!(listed ? rule.includes(value) : Number.isSafeInteger(value) && value >= rule)) {
+      const want = listed ? `one of ${rule.join(", ")}` : `an integer >= ${rule}`;
+      throw new PolicyError(`${path}.${key} must be ${want}, got ${JSON.stringify(value)}`);
+    }
+    return [key, value];
+  }));
+}
+
+function resolveV3Batch(doc) {
+  const values = readV3Values(doc.batch, "[batch]", V3_BATCH_KEYS);
+  // Compared after defaults, so one side set alone can break a pair.
+  for (const [target, cap] of V3_BATCH_CAPS) {
+    if (values[target] <= values[cap]) continue;
+    const shown = (key) => `${key} = ${values[key]}${Object.hasOwn(doc.batch ?? {}, key) ? "" : " (the spec's default)"}`;
+    throw new PolicyError(`[batch].${shown(target)} is above its hard cap [batch].${shown(cap)}`);
+  }
+  const batch = v3TableEntries(values, "default");
+  // What the configuration means; the orchestrator does the landing (#2284).
+  if (values.target_issues === 1 && values.single_issue === "direct") {
+    batch.landing = v3Entry("every issue lands through its own pull request", "derived");
+  }
+  // The third key is checked with its table but not reported: see RISK_SAFEGUARDS.
+  const { recommend_ultrareview_at_risk: _open, ...batchPr } = readV3Values(doc.stage?.batch_pr, "[stage.batch_pr]", V3_BATCH_PR_KEYS);
+  return { batch, batch_pr: v3TableEntries(batchPr, "default") };
+}
+
 // The values a Risk input (the start value, a confirmed decrease) may take.
 export const RISK_INPUT_VALUES = Object.freeze([...RISK_SCALE, RISK_UNSET]);
 
@@ -2872,7 +2933,8 @@ function v3RigorExceptions(doc, rigor, derived, risk) {
 }
 
 /**
- * Resolve exactly the supplied schema v3 document into its orchestration and run scopes.
+ * Resolve exactly the supplied schema v3 document into its orchestration and run scopes and
+ * its batch tables ([batch] and [stage.batch_pr]).
  * opts: profile (a [profile.*] name), lanes ("auto" or an integer),
  * maxInFlight (an integer), rigor/strategy/breadth with rigorSource/
  * strategySource ("operator" | "label"), as for v2: an operator rigor is the
@@ -2953,6 +3015,7 @@ export function resolveV3(doc, opts = {}) {
   if (Number.isSafeInteger(opts.lanes) && opts.lanes > orchestration.max_lanes.value) {
     orchestration.max_lanes = v3Entry(opts.lanes, "operator", orchestration.max_lanes);
   }
+  const batchBlocks = resolveV3Batch(doc);
 
   // ── run scope ───────────────────────────────────────────────────────────
   const warnings = [...tierAliasWarnings];
@@ -3116,6 +3179,7 @@ export function resolveV3(doc, opts = {}) {
     cross_validation: validation,
     ...(governingInputs.size ? { governing_inputs: [...governingInputs] } : {}),
     orchestration: { ...orchestration, max_concurrent_full_gates: v3MaxConcurrentEntry },
+    ...batchBlocks,
     session_defaults: v3TableEntries(sessionDefaults, "default"),
     run: {
       rigor,
@@ -3928,8 +3992,9 @@ function applyGateBudgetOverrides(resolved, opts = {}) {
 
 export function resolvePolicy(doc, opts = {}) {
   const governing = resolveGoverningPolicy(doc, opts);
-  // A v3 resolution is its own two-scope shape (resolveV3); the v2 tier and
-  // finder steps below do not apply to it.
+  // A v3 resolution is its own shape (resolveV3): the orchestration and run
+  // scopes and the batch and batch_pr blocks. The v2 tier and finder steps
+  // below do not apply to it.
   if (governing.policy_schema_version === V3_POLICY_SCHEMA_VERSION) return governing;
   const resolved = applyGateBudgetOverrides(applyTierInputs(governing, opts), opts);
   if (resolved.stages.integration.finder !== undefined) resolved.finder_repository = structuredClone(resolved.stages.integration.finder);
@@ -4987,6 +5052,8 @@ function cliReportV3(resolved, args, branchCrossValidation) {
     const line = (label, block) => console.log(`${label}: ${Object.entries(block).map(([k, e]) => `${k}=${show(e)}`).join(" ")}`);
     console.log(`schema_version: 3 (source: ${resolved.source})`);
     line("orchestration", resolved.orchestration);
+    line("batch", resolved.batch);
+    line("batch_pr", resolved.batch_pr);
     line("session_defaults", resolved.session_defaults);
     line("run", { rigor: resolved.run.rigor, strategy: resolved.run.strategy });
     for (const block of ["rounds", "breadth", "gates", "roles"]) line(`run.${block}`, resolved.run[block]);
