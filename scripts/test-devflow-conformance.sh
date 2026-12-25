@@ -2271,8 +2271,8 @@ check("a repository's own values are the ones reported", () => {
   assert.deepEqual(values(out.batch), own);
   assert.deepEqual(values(out.batch_pr), { min_other_families: 0, on_no_other_family: "refuse" });
 });
-// Where the reader differs from the schema on purpose: the schema requires
-// each of these, and the reader takes the spec's default instead.
+// The reader takes the spec's default when any of these is absent, whatever
+// the schema requires.
 for (const [key, edit] of [
   ["batch", (d) => { delete d.batch; }],
   ["batch_pr", (d) => { delete d.stage.batch_pr; }],
@@ -2363,8 +2363,8 @@ for (const c of batchCases) {
     const unread = Object.keys(c).filter((key) => !["name", "base", "expect", "tables", "set", "delete", "error"].includes(key));
     assert.deepEqual([unread, c.base], [[], "v3"], "the case uses something this test does not apply");
     const edit = (doc) => {
-      for (const pointer of c.delete ?? []) { const [node, key] = locate(doc, pointer); delete node[key]; }
       for (const [pointer, value] of Object.entries(c.set ?? {})) { const [node, key] = locate(doc, pointer); node[key] = structuredClone(value); }
+      for (const pointer of c.delete ?? []) { const [node, key] = locate(doc, pointer); delete node[key]; }
     };
     if (c.expect === "valid") resolve(edit);
     else assert.throws(() => resolve(edit), (error) => error instanceof PolicyError && /\[(batch|stage\.batch_pr|orchestration)\]/.test(error.message));
