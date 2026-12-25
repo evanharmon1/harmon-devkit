@@ -2809,6 +2809,10 @@ const vendor = (to) => {
   mkdirSync(join(to, 'review/assets'), { recursive: true });
   cpSync(process.env.REVIEW_RECORDER_TEST_TOOL ?? join(assets, 'record-pass.sh'), join(to, 'review/assets/record-pass.sh'));
 };
+// The fixture's own writer and reader, from a copy in no repository: the writer
+// refuses a checkout that is behind its default branch.
+const plain = join(root, 'plain-tools');
+vendor(plain);
 
 let issue = 0;
 // A repository whose main holds the tools under `layout`, or no tools at all.
@@ -2836,9 +2840,9 @@ const makeRepo = (label, { layout = SOURCE, tools = true, main = honest(label) }
     g('add', '.'); g('commit', '-qm', 'feat: change');
     let head = g('rev-parse', 'HEAD');
     g('switch', '-q', 'main');
-    const writer = join(assets, '../..', SUPPORT, 'run-record.mjs');
+    const writer = join(plain, SUPPORT, 'run-record.mjs');
     const finders = two ? ['--add-finder', 'review:copilot-verification'] : [];
-    const resolved = exec(process.execPath, [join(assets, '../..', SUPPORT, 'devflow-policy.mjs'), 'resolve', '--policy', '.devflow.toml', '--registry', 'agent-registry.json', '--json', '--rigor', 'thorough', ...finders], repo);
+    const resolved = exec(process.execPath, [join(plain, SUPPORT, 'devflow-policy.mjs'), 'resolve', '--policy', '.devflow.toml', '--registry', 'agent-registry.json', '--json', '--rigor', 'thorough', ...finders], repo);
     assert.ok([0, 3].includes(resolved.status), resolved.stderr);
     const policyFile = join(root, `${runId}.policy.json`), policy = JSON.parse(resolved.stdout), finder = policy.stages.review.finders[0];
     writeFileSync(policyFile, resolved.stdout);
