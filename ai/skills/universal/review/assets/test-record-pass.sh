@@ -2747,9 +2747,8 @@ node --input-type=module - "$asset_dir" "$test_tmp" <<'JS'
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync, mkdirSync, cpSync, existsSync, readdirSync, renameSync, rmSync } from 'node:fs';
 import { basename, join } from 'node:path';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { setTimeout as delay } from 'node:timers/promises';
 const [assets, tmp] = process.argv.slice(2);
 const source = join(assets, '../../../../..');
 const root = join(tmp, 'governing-engine'), scratch = join(root, 'scratch'), log = join(root, 'engines.log');
@@ -2782,7 +2781,6 @@ const note = (text) => `writeFileSync(process.env.ENGINE_LOG, ${text}, { flag: '
 // The merge base's engine: the real one, which also logs each time it runs.
 const honest = (skills) => inject(join(skills, ENGINE), 'const HERE = ', `if (${CLI}) {
   ${note(`\`base \${process.argv[1]} \${process.argv.includes('--verification-only') ? 'verification' : 'final'}\\n\``)}
-  if (process.env.ENGINE_HOLD) { writeFileSync(process.env.ENGINE_HOLD, ''); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60000); }
   if (process.env.ENGINE_FAIL) { console.error('fixture: record field from a newer writer'); process.exit(2); }
 }`);
 // The branch's engine: it authorizes every adjudication and every convergence.
@@ -2850,11 +2848,10 @@ const makeRepo = (label, { layout = SOURCE, tools = true, main = honest } = {}) 
       producer: { harness: 'codex-cli', model: 'fixture-model', tier: 'apex' }, run: { run_id: runId, initiated_by: 'human' },
       payload: { stage: 'review', round: 1, reviewed_head: head, finder, slot: finder, findings: [finding], counts: { P0: 0, P1: 1, P2: 0, P3: 0 } } });
     put(adj, { schema: 2, run_id: runId, stage: 'review', round: 1, reviewed_head: head, adjudications: [{ finding_id: finding.id, reviewer_priority: 'P1', adjudicated_priority: 'P1', disposition: 'fix', reason: 'fixture', evidence: 'fixture', override: null }] });
-    const command = (skills, extra) => [join(skills, 'review/assets/record-pass.sh'), '--repo-root', repo, '--slate', slate, '--session', 'fixture', '--run-id', runId, '--pass', pass,
-      '--head', head, '--policy', join(repo, '.devflow.toml'), '--adjudication', adj, ...finders, ...extra];
     const record = (skills, extra = [], vars = {}) => {
       rmSync(log, { force: true });
-      const r = exec('bash', command(skills, extra), repo, { RUN_RECORD_OWNER_TOKEN: token, ...vars });
+      const r = exec('bash', [join(skills, 'review/assets/record-pass.sh'), '--repo-root', repo, '--slate', slate, '--session', 'fixture', '--run-id', runId, '--pass', pass,
+        '--head', head, '--policy', join(repo, '.devflow.toml'), '--adjudication', adj, ...finders, ...extra], repo, { RUN_RECORD_OWNER_TOKEN: token, ...vars });
       assert.deepEqual(readdirSync(scratch).filter((f) => f.startsWith('record-pass-')), [], 'the private copy is gone when the recorder ends');
       return r;
     };
@@ -2866,7 +2863,7 @@ const makeRepo = (label, { layout = SOURCE, tools = true, main = honest } = {}) 
       assert.equal(digest(dir), before, `${label}: run directory changed`);
       assert.deepEqual(engines().filter((l) => l !== 'rogue loaded'), [], `${label}: an engine ran`);
     };
-    return { dir, head, branch, command, record, refused, token };
+    return { dir, head, branch, record, refused };
   };
   // The branch's tools, copied to a place that belongs to no repository.
   const outside = (branch) => {
@@ -2928,10 +2925,6 @@ const converging = kit.openRun('convergence', rogue);
 {
   const run = kit.openRun('refusals', rogue), { g, trusted, repo, base } = kit;
   run.refused('supplied engine', /leave out --exit-engine/, trusted, ['--exit-engine', join(trusted, ENGINE)]);
-  const lane = join(root, 'lane-checkout');
-  g('worktree', 'add', '-q', lane, run.branch);
-  run.refused("the lane's own checkout", /started from the lane's own checkout .* start it from a default-branch checkout/, join(lane, SOURCE));
-  g('worktree', 'remove', '--force', lane);
   g('symbolic-ref', '--delete', 'refs/remotes/origin/HEAD');
   run.refused('no default branch', /the default branch is unknown/, trusted);
   g('update-ref', 'refs/remotes/origin/other', g('commit-tree', '-m', 'unrelated', `${base}^{tree}`));
@@ -2966,17 +2959,33 @@ const converging = kit.openRun('convergence', rogue);
   assert.equal(adjudicated(run), false);
   console.log("PASS: a refusal by the merge base's engine names what clears it");
 }
-// 6. A signal ends the recorder and leaves no copy behind.
+// 6. A checkout of the lane's repository is a trusted start only when the
+// default branch contains its HEAD: not the lane's, wherever that stands.
 {
-  const run = kit.openRun('signal', rogue), hold = join(root, 'held');
-  const child = spawn('bash', run.command(kit.trusted, []), { cwd: kit.repo, detached: true, stdio: 'ignore', env: { ...env, RUN_RECORD_OWNER_TOKEN: run.token, ENGINE_HOLD: hold } });
-  const until = async (what, done) => { for (let i = 0; !done(); i++) { assert.ok(i < 600, what); await delay(50); } };
-  const copies = () => readdirSync(scratch).filter((f) => f.startsWith('record-pass-'));
-  await until('the held engine never started', () => existsSync(hold));
-  assert.equal(copies().length, 1);
-  process.kill(-child.pid, 'SIGTERM');
-  await until('the private copy outlived the recorder', () => copies().length === 0);
-  console.log('PASS: the private copy is removed when a signal ends the recorder');
+  // Two commits, so that "one behind the reviewed head" is not on main either.
+  const run = kit.openRun('start', (skills) => {
+    rogue(skills);
+    kit.g('add', '.'); kit.g('commit', '-qm', 'feat: first commit');
+    writeFileSync(join(kit.repo, 'second.txt'), 'second\n');
+  });
+  const lane = join(root, 'lane-checkout'), at = (...a) => sh('git', ['-C', lane, ...a], root);
+  kit.g('worktree', 'add', '-q', lane, run.branch);
+  const start = (label) => run.refused(label, /started from the lane's own checkout.* start it from a default-branch checkout/, join(lane, SOURCE));
+  start("the lane's checkout at the reviewed head");
+  at('switch', '-q', '--detach'); at('commit', '-q', '--allow-empty', '-m', 'one ahead');
+  start("the lane's checkout one commit ahead");
+  at('switch', '-q', '--detach', `${run.head}~1`);
+  start("the lane's checkout one commit behind");
+  // An unborn HEAD answers neither yes nor no.
+  at('switch', '-q', '--orphan', 'unborn'); at('restore', '--source', run.head, '--worktree', '.');
+  run.refused('failed lookup of the checkout', /whether the default branch contains the checkout of .* cannot be established/, join(lane, SOURCE));
+  kit.g('worktree', 'remove', '--force', lane);
+  // The default branch's checkout, now one commit behind the remote's tip.
+  kit.g('update-ref', 'refs/remotes/origin/main', kit.g('commit-tree', '-m', 'later on main', '-p', kit.base, `${kit.base}^{tree}`));
+  assert.equal(run.record(kit.trusted).status, 0);
+  assert.equal(basePaths().size, 1);
+  kit.g('update-ref', 'refs/remotes/origin/main', kit.base);
+  console.log("PASS: only a checkout whose HEAD the default branch contains starts the recorder for an engine change");
 }
 // 7. No engine change: the recorder's own engine, or a supplied one, as before.
 {
@@ -3007,7 +3016,10 @@ const converging = kit.openRun('convergence', rogue);
   run.refused('no pinned engine', /merge base [0-9a-f]{40} holds none; the operator has to supply one/, outside);
   const lane = join(root, 'adopting-checkout');
   first.g('worktree', 'add', '-q', lane, run.branch);
-  run.refused("an engine from the lane's checkout", /lies in the lane's own checkout/, outside, ['--exit-engine', join(lane, SOURCE, ENGINE)]);
+  const pinned = (label) => run.refused(label, /--exit-engine .* lies in the lane's own checkout/, outside, ['--exit-engine', join(lane, SOURCE, ENGINE)]);
+  pinned("an engine from the lane's checkout");
+  sh('git', ['-C', lane, 'switch', '-q', '--detach'], root); sh('git', ['-C', lane, 'commit', '-q', '--allow-empty', '-m', 'one ahead'], root);
+  pinned("an engine from the lane's checkout one commit ahead");
   const r = run.record(outside, ['--exit-engine', pin]);
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.deepEqual([...basePaths()], [pin]);

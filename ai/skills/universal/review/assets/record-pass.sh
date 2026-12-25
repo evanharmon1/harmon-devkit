@@ -6,8 +6,9 @@
 # Trusted copy: start this from a default-branch checkout, never the lane's.
 # For a change that touches the exit engine, the merge base's engine judges the
 # round and --exit-engine is left out (governing-exit-engine.mjs in
-# dev-flow-support/assets/lib). Started from the lane's own checkout it refuses
-# such a change; that catches an accident, not a branch that deletes the check.
+# dev-flow-support/assets/lib). Started from a checkout whose HEAD is not in the
+# default branch it refuses such a change; that catches an accident, not a
+# branch that deletes the check and not uncommitted edits.
 set -euo pipefail
 asset_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 node --input-type=module - "$asset_dir" "$@" <<'JS'

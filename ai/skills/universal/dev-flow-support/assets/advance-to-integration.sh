@@ -17,8 +17,9 @@
 # --repo-root pointing at the lane worktree, per AGENTS.md § Rigor and
 # Strategy. For a change that touches the exit engine, the merge base's engine
 # judges the stage (lib/governing-exit-engine.mjs) and --exit-engine is left
-# out. Started from the lane's own checkout this command refuses such a change;
-# that catches an accident, not a branch that deletes the check.
+# out. Started from a checkout whose HEAD is not in the default branch, this
+# command refuses such a change; that catches an accident, not a branch that
+# deletes the check and not uncommitted edits.
 # In order, each step skipped when the run record shows it already done:
 #   1. capture the run's branch head and its active generation, and prove the
 #      slate owns the run and the token owns the slate lock before anything is
