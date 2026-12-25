@@ -787,18 +787,27 @@ Watcher arguments bind the conductor's registry path and immutable kickoff
 revision through `--registry` and `--registry-revision`, independent of the tool
 checkout and subsequent registry edits. Watched runs must retain matching active
 pointers with the same registry revision. `promote` and `close` retire the
-pointer of the run they end, so an ended run with a bound pull request and no
-pointer of its own is no blocker: its pull request is watched under the revision
-of the other lanes. When no watcher command is given, because a lane is blocked
-or no lane names a revision, `unwatched` lists the pull request of every ended
-run that was not seen ended, with the reason. Watch those yourself. A run that
-goes on without its pointer still blocks watcher reconstruction; its
+pointer of the run they end, so an ended run with a bound pull request whose
+branch has no pointer at all is no blocker: its pull request is watched under
+the revision of the other lanes. Every pull request that the plan or a run
+binds and that was not seen ended is either in the watcher command or in
+`unwatched` with its reason, whatever holds it: a lane that goes on, an ended
+run, a reactivated lane before its fresh run starts, or a delivery without a
+lane. `unwatched` therefore also has entries beside a watcher command, for a
+binding whose address is no pull request address of its number, for the plan's
+binding where plan and run differ, and for a delivery without a lane; without a
+command, because a lane is blocked or no lane names a revision, it lists them
+all. Watch those yourself. A run that goes on without its pointer still blocks
+watcher reconstruction, and so does an ended run whose branch has a pointer
+that names another run; its
 summary remains available. Different pinned revisions also block a shared watcher.
 A missing run record is undispatched only while nothing names its run id: no
 run directory, attempt record, reservation or active pointer. That holds for
-the fresh run id that `plan-revise.mjs reactivate --run-id` records, which
-keeps the plan's pull request binding and counts as a Working lane before it
-is dispatched; evidence of the earlier run is none of the new one. A run that
+the fresh run id that `plan-revise.mjs reactivate --run-id` records, for a
+retained lane as for a live one: the lane keeps the plan's pull request
+binding, holds its Working slot and is in flight before the run is dispatched,
+and its next step is to start that run; evidence of the earlier run is none
+of the new one. A run that
 an earlier plan revision retained as handed off was dispatched, so the loss
 of its record is a blocker.
 Missing or ambiguous attempt evidence is reported as a blocker rather than a
@@ -2081,7 +2090,9 @@ node <orchestrate-skill-dir>/assets/status-board.mjs \
   where the heartbeat is no longer than it: when the cadence is shorter than
   the watcher's `--heartbeat-minutes` (default 15), arm the watcher with a
   heartbeat interval equal to the cadence, or schedule the session's own
-  wakeup at the cadence. `lane-watch.sh` itself does not read the cadence.
+  wakeup at the cadence. A bounded watcher pass hands its events over only
+  when it ends, so there the cadence holds only if the pass is no longer than
+  the cadence either. `lane-watch.sh` itself does not read the cadence.
 - **Session defaults.** Read the cadence interval from the resolved session
   defaults in policy when present (`status_board_cadence_minutes`); fall back
   to `30` minutes when the session-defaults table is absent.

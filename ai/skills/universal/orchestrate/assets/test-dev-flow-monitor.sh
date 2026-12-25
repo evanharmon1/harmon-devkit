@@ -1205,7 +1205,7 @@ assert.equal(JSON.parse(unpinnedTerminal.stdout).lanes.length, 1, unpinnedTermin
 assert.equal(JSON.parse(unpinnedTerminal.stdout).lanes[0].outcome, 'abandoned')
 assert.equal(JSON.parse(unpinnedTerminal.stdout).watcher, null)
 assert.deepEqual(JSON.parse(unpinnedTerminal.stdout).unwatched.map(entry => [entry.lane, entry.reason]),
-  [[JSON.parse(unpinnedTerminal.stdout).lanes[0].lane, 'the end of its run retired the pinned registry revision, and no other lane names one']])
+  [[JSON.parse(unpinnedTerminal.stdout).lanes[0].lane, 'no lane names a pinned registry revision, so there is no watcher command']])
 save(pointer, originalPointer)
 assert.equal(invoke().status, 0, 'terminal run with retained pin should remain watchable')
 save(runFile, run)
@@ -1975,7 +1975,8 @@ const promotedSecond = (merged, next) => ({ set: () => {
   if (merged) save(watcherFile, `TERMINAL\tacme/other#1906\tMERGED:${heads[other].newer}\t\nWATCHING\tacme/facts#1905\t${newer}:false\t\n`)
 }, see: seen => {
   // A promotion retires the pointer, so its absence is no blocker (#2527, item 1); the pull request stays watched.
-  assert.deepEqual([seen.blockers, seen.unwatched], [[], []])
+  // Beside the command only the delivery without a lane is named: no spec of a lane carries it.
+  assert.deepEqual([seen.blockers, seen.unwatched.map(item => [item.lane, item.pr.number, item.reason])], [[], [[null, 1908, 'no lane entry carries it']]])
   assert.ok(seen.watcher.argv.includes('foreign:1906:retained:acme/other:pr'))
   assert.deepEqual(queueNext(seen), next)
 }, undo: () => { renameSync(`${pointerFor(lanes.foreign)}.retired`, pointerFor(lanes.foreign)); rmSync(watcherFile, { force: true }) } })
@@ -2073,7 +2074,8 @@ const cases = [
   // A pointer that names another run is not a retired one: that promoted lane is still refused.
   [{ set: () => { promotedForeign(); save(pointerFor(lanes.foreign), { ...json(pointerFor(lanes.foreign)), run_id: 'run-of-somebody-else' }) }, see: seen => {
     assert.match(seen.blockers.find(item => item.lane === 'foreign').reason, /lacks a matching kickoff-pinned registry revision/)
-    assert.deepEqual([seen.watcher, seen.unwatched.map(item => item.lane)], [null, ['foreign']])
+    // Without a command every pull request that is not seen ended is named, whatever holds it.
+    assert.deepEqual([seen.watcher, seen.unwatched.map(item => item.lane)], [null, ['moved', 'forked', 'parked', 'foreign', null]])
   }, undo: () => save(pointerFor(lanes.foreign), { ...json(pointerFor(lanes.foreign)), run_id: lanes.foreign.run_id }) }],
   [promotedSecond(true, ['take-queue-turn', 'record-merge']),
     { set: () => { save(parkedStatus, { ...handedOff, state: 'decision-request', request_id: 'DR-9' }); save(parkedFile, { ...parkedRun, interventions: [{ kind: 'asked', at: '2026-08-29T10:01:00Z', note: 'answered DR-9: go on' }] }) },
