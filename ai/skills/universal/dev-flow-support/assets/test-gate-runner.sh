@@ -155,6 +155,14 @@ nested-busy)
     printf '9.00 0.00 0.00 1/100 1\n' >"$DEVFLOW_GATE_PROBE_ROOT/proc/loadavg"
     STUB_MODE=ok node "$RUNNER" run check --wait-max 0
     ;;
+# A gate that leaves a file behind, one that moves the commit, and one that
+# starts a counted gate inside itself (harmon-devkit#2541).
+dirty) : >left-behind ;;
+moved) git -c user.name=test -c user.email=test@example.invalid commit -q --allow-empty -m moved ;;
+nested-counted)
+    # NESTED_ARGS are the inner runner's arguments, split into words on purpose.
+    STUB_MODE=ok node "$RUNNER" run verify --wait-max 0 $NESTED_ARGS
+    ;;
 esac
 STUB
 chmod +x "$tmp/bin/task"
@@ -1470,5 +1478,432 @@ grep -qF "more than one container should mount one shared directory" "$guide" ||
     fail "the guide does not say that a host with more than one container should mount a shared directory"
 grep -qF "DEVFLOW_GATE_DIR" "$guide" || fail "the guide does not name the setting for the shared directory"
 pass "the guide says a host running orchestrations in more than one container should mount a shared directory"
+
+# ── Counted gates: the budget of an issue and the ceiling of a slate ────────
+# (harmon-devkit#2541). A counted gate is the policy's full gate with --issue.
+# Its attempts are files in the git directory of the checkout, so every case
+# here works in a repository of its own. The ten numbered cases are the ten
+# constraints of that issue: each one fails when its mechanism is taken out.
+
+# The attempts are found through git, also where a case narrows the PATH.
+ln -s "$(command -v git)" "$tmp/no-task/git"
+ln -s "$(command -v git)" "$tmp/no-flock/git"
+
+# count_repo: a new repository with the version 2 policy, committed and clean,
+# as the work directory, on a machine with room for six heavy gates at once.
+count_number=0
+count_repo() {
+    fresh
+    machine 200000 0.00 262144 64
+    count_number=$((count_number + 1))
+    work="$tmp/count.$count_number"
+    mkdir "$work"
+    cp "$fixtures/policy.toml" "$work/.devflow.toml"
+    git -C "$work" init -q -b main
+    git -C "$work" add .devflow.toml
+    git -C "$work" -c user.name=test -c user.email=test@example.invalid commit -q -m policy
+}
+# attempts <issue>: the directory of an issue's attempt files.
+attempts() {
+    printf '%s/.git/dev-flow-v2/gate-attempts/%s\n' "$work" "$1"
+}
+# issue_status <issue> [--budget N]: what status says of an issue, as JSON.
+issue_status() {
+    status_of --issue "$@" --json
+}
+# counted <expected status> <arguments after `run verify`>: one counted gate in
+# reserved mode.
+counted() {
+    local want=$1
+    shift
+    DEVFLOW_GATE_DIR="$gates" expect "$want" run verify "$@"
+}
+ran_count() {
+    if [ -e "$STUB_DIR/ran" ]; then wc -l <"$STUB_DIR/ran"; else echo 0; fi
+}
+# release_gates <pid>...: let every holding stub gate end and wait for its runner.
+release_gates() {
+    local pid
+    : >"$STUB_DIR/release"
+    for pid in "$@"; do ended "$pid"; done
+    rm -f "$STUB_DIR/release"
+}
+
+# Without --issue nothing is counted and nothing is written.
+count_repo
+DEVFLOW_GATE_DIR="$gates" expect 0 run verify
+[ ! -e "$work/.git/dev-flow-v2" ] || fail "a gate without --issue wrote into the git directory"
+pass "a gate without --issue leaves no file in the git directory"
+
+# Usage. A counted gate is the gate the reader names as the full gate, and
+# every value has its own flag.
+count_repo
+for arguments in "run verify --budget 1" "run verify --slate one --ceiling 1" "run verify --issue 7 --slate one" \
+    "run verify --issue 7 --ceiling 1" "run verify --issue 0" "run verify --issue constructor" "run verify --issue 7 --budget 0" \
+    "run verify --issue 7 --budget 101" "run verify --issue 7 --slate one --ceiling 0" "run verify --issue 7 --slate ../one --ceiling 1" \
+    "run check --issue 7" "run security --issue 7" "status --budget 1" "reopen" "reopen --issue 7 --budget 1"; do
+    # shellcheck disable=SC2086 # the arguments are words
+    DEVFLOW_GATE_DIR="$gates" expect 125 $arguments
+done
+said err "usage: gate-runner.mjs run <gate>" || fail "a refused counted gate printed no usage"
+DEVFLOW_GATE_DIR="$gates" expect 125 run check --issue 7
+said err "--issue counts the policy's full gate only (verify), not check" || fail "another gate than the full gate was not refused by name: $(<"$tmp/err")"
+[ "$(ran_count)" -eq 0 ] || fail "a refused counted gate ran"
+[ ! -e "$work/.git/dev-flow-v2" ] || fail "a refused counted gate wrote into the git directory"
+# The full gate is whatever the reader names: under version 3 the cadence's.
+work="$tmp/count.v3"
+mkdir "$work"
+sed 's/^after_implement = "verify"$/after_implement = "deep-verify"/' "$fixtures/v3/base.toml" >"$work/.devflow.toml"
+grep -q '^after_implement = "deep-verify"$' "$work/.devflow.toml" || fail "the version 3 fixture no longer names its full gate as this case expects"
+git -C "$work" init -q -b main
+DEVFLOW_GATE_DIR="$gates" expect 125 run verify --issue 7
+said err "--issue counts the policy's full gate only (deep-verify), not verify" || fail "under version 3 the full gate is not the cadence's: $(<"$tmp/err")"
+DEVFLOW_GATE_DIR="$gates" expect 0 run deep-verify --issue 7
+[ -e "$(attempts 7)/1.result.json" ] || fail "the full gate of a version 3 policy was not counted"
+# And where no policy names one, nothing is counted.
+work="$tmp/count.none"
+mkdir "$work"
+git -C "$work" init -q -b main
+DEVFLOW_GATE_DIR="$gates" expect 125 run verify --issue 7
+said err "the policy names none here" || fail "a counted gate without a policy was not refused: $(<"$tmp/err")"
+# Outside a git checkout there is nowhere to count.
+work="$tmp/work-v2"
+DEVFLOW_GATE_DIR="$gates" GIT_CEILING_DIRECTORIES="$tmp" expect 125 run verify --issue 7
+said err "--issue needs a git checkout" || fail "a counted gate outside a git checkout was not refused: $(<"$tmp/err")"
+pass "a counted gate is the policy's full gate in a git checkout, and each value has its own flag"
+
+# 1. A budget belongs to the issue. A lane that is replaced works in another
+# worktree of the same clone, under another run: the count is still spent, and
+# a spent budget with a red gate stays blocked there.
+count_repo
+counted 0 --issue 7 --budget 1
+git -C "$work" worktree add -q "$tmp/count.$count_number.lane-b" -b lane-b
+first_work=$work
+work="$tmp/count.$count_number.lane-b"
+counted 125 --issue 7 --budget 1
+said err "issue 7: the budget is spent (1 of 1)" || fail "a second worktree did not find the budget spent: $(<"$tmp/err")"
+[ "$(ran_count)" -eq 1 ] || fail "a fresh worktree refilled a spent budget"
+STUB_MODE=exit:3 counted 3 --issue 8 --budget 1
+work=$first_work
+counted 125 --issue 8 --budget 1
+said err "issue 8: the budget is spent (1 of 1) and the last full gate is red: exit 3" || fail "a red gate under a spent budget was not blocked from the first worktree: $(<"$tmp/err")"
+[ "$(ran_count)" -eq 2 ] || fail "a spent red budget ran the gate again from another worktree"
+# Another issue has its own count.
+counted 0 --issue 9 --budget 1
+pass "1: the budget is counted for the issue, over every worktree and run"
+
+# Criterion 2: a spent budget with a red gate is reported as blocked.
+issue_status 8 --budget 1 | jq -e '.state == "blocked" and .attempts == 1 and .budget == 1 and .last.outcome == "red" and .last.detail == "exit 3"' >/dev/null ||
+    fail "status does not report a spent red budget as blocked: $(issue_status 8 --budget 1)"
+[ "$(status_of --issue 8 --budget 1)" = "issue 8: blocked: the budget is spent (1 of 1) and the last full gate is red: exit 3" ] ||
+    fail "the status line of a spent red budget: $(status_of --issue 8 --budget 1)"
+issue_status 7 --budget 1 | jq -e '.state == "spent-green" and .last.outcome == "green"' >/dev/null || fail "a spent green budget is not reported as such"
+issue_status 7 --budget 2 | jq -e '.state == "available" and .next == 2' >/dev/null || fail "a higher budget from the operator does not allow the next attempt"
+issue_status 7 | jq -e '.state == "available" and .budget == null' >/dev/null || fail "without a budget the count does not stay open"
+pass "a spent budget with a red gate is blocked in status and in the runner, never passing"
+
+# 2. One scope per value. A ceiling is no budget, a budget is no ceiling, and
+# a request cannot raise the ceiling of its slate.
+count_repo
+for _ in 1 2 3; do counted 0 --issue 7 --slate one --ceiling 1; done
+[ "$(ran_count)" -eq 3 ] || fail "a ceiling of 1 was taken for a budget"
+STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch holder run verify --issue 7 --slate one --ceiling 1 --poll 0.1
+holder=$launched
+wait_for "the slate's one gate to start" entered 1
+# A lane with a budget and no slate is not held by a ceiling it was not given.
+STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch budget-only run verify --issue 8 --budget 1 --poll 0.1
+budget_only=$launched
+wait_for "a gate without a slate to start beside it" entered 2
+# A request that names a higher ceiling for the same slate still waits.
+DEVFLOW_GATE_DIR="$gates" launch higher run verify --issue 9 --slate one --ceiling 5 --poll 0.1
+higher=$launched
+wait_for "the request with the higher ceiling to wait" said higher.err "the ceiling of slate one: 1 of 1 full gate(s) running"
+[ "$(ran_count)" -eq 5 ] || fail "a request raised the ceiling of its slate"
+release_gates "$holder" "$budget_only" "$higher"
+[ "$(ran_count)" -eq 6 ] || fail "the held request did not run once the place was free"
+pass "2: the budget and the ceiling each have one flag and one scope, and no request raises a ceiling"
+
+# 3. A finish names its attempt. Two attempts of one issue run at once; the
+# later one ends first and red. Its end is written into its own files, and the
+# earlier attempt is still running with its slot.
+count_repo
+STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch attempt1 run verify --issue 7 --budget 3 --poll 0.1
+attempt1=$launched
+wait_for "attempt 1 to start" entered 1
+DEVFLOW_GATE_DIR="$gates" STUB_MODE=exit:3 expect 3 run verify --issue 7 --budget 3
+jq -e '.attempt == 2 and .exit == 3' "$(attempts 7)/2.result.json" >/dev/null || fail "the end of attempt 2 is not in its own file"
+[ ! -e "$(attempts 7)/1.result.json" ] || fail "the end of attempt 2 was written down as attempt 1's"
+[ "$(slot_files | wc -l)" -eq 1 ] || fail "the end of attempt 2 released the slot of attempt 1"
+release_gates "$attempt1"
+jq -e '.attempt == 1 and .exit == 0' "$(attempts 7)/1.result.json" >/dev/null || fail "attempt 1 did not get its own result"
+jq -e '.attempt == 2 and .exit == 3' "$(attempts 7)/2.result.json" >/dev/null || fail "the end of attempt 1 changed the result of attempt 2"
+# A second end for one attempt writes nothing.
+(cd "$work" && node --input-type=module -e '
+const { openLedger } = await import(process.argv[1] + "/lib/gate-ledger.mjs");
+const ledger = openLedger("7", () => true);
+const finish = ledger.start(ledger.request(undefined, Date.now() + 60000).attempt, "verify", {});
+if (finish(3, null) !== true) throw new Error("the first end was not written");
+if (finish(0, null) !== false) throw new Error("a second end was written");' "$asset_dir") || fail "an attempt took a second result"
+jq -e '.attempt == 3 and .exit == 3' "$(attempts 7)/3.result.json" >/dev/null || fail "a late second end replaced the result of attempt 3"
+pass "3: the end of an attempt is written by the runner that started it, into that attempt's file, once"
+
+# 4. A slot can always be released, because there is nothing to release: the
+# place under the ceiling is the runner's slot. A runner that is killed leaves
+# it free, whatever a plan says about its lane, and its attempt is not green.
+count_repo
+STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch killed run verify --issue 7 --budget 1 --slate one --ceiling 1 --poll 0.1
+killed=$launched
+wait_for "the gate to start" entered 1
+kill -KILL "$killed"
+ended "$killed"
+STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch after run verify --issue 8 --slate one --ceiling 1 --poll 0.1
+after=$launched
+wait_for "the next gate of the slate to start" entered 2
+release_gates "$after"
+[ "$ended_status" -eq 0 ] || fail "the gate after a killed runner ended $ended_status"
+issue_status 7 --budget 1 | jq -e '.state == "blocked" and .last.outcome == "unknown" and (.last.detail | contains("its runner died"))' >/dev/null ||
+    fail "the attempt of a killed runner is not unknown: $(issue_status 7 --budget 1)"
+pass "4: a killed runner frees its slate's place, and its attempt is unknown"
+
+# 5. Green only by an explicit zero. Every other result is red or unknown.
+count_repo
+counted 0 --issue 7 --budget 1
+issue_status 7 --budget 1 | jq -e '.state == "spent-green"' >/dev/null || fail "an exit status of 0 on a clean commit is not green"
+result="$(attempts 7)/1.result.json"
+head_commit="$(git -C "$work" rev-parse HEAD)"
+for content in '"exit":"0","signal":null' '"signal":null' '"exit":null,"signal":null' '"exit":0' '"exit":0,"signal":"SIGTERM"' '"exit":true,"signal":null' '"exit":0.0001,"signal":null'; do
+    rm -f "$result"
+    printf '{"format":1,"issue":"7","attempt":1,%s,"commit":"%s","clean":true}\n' "$content" "$head_commit" >"$result"
+    issue_status 7 --budget 1 | jq -e '.state == "blocked" and .last.outcome != "green"' >/dev/null || fail "a result with $content reads as green: $(issue_status 7 --budget 1)"
+done
+rm -f "$result"
+: >"$result"
+issue_status 7 --budget 1 | jq -e '.state == "blocked" and .last.outcome == "unknown"' >/dev/null || fail "an empty result reads as green"
+rm -f "$result"
+issue_status 7 --budget 1 | jq -e '.state == "blocked" and .last.outcome == "unknown"' >/dev/null || fail "a missing result reads as green"
+# A gate that died by a signal is red.
+STUB_MODE=die:TERM DEVFLOW_GATE_DIR="$gates" ending run verify --issue 8 --budget 1 >/dev/null
+issue_status 8 --budget 1 | jq -e '.state == "blocked" and .last.outcome == "red" and .last.detail == "signal SIGTERM"' >/dev/null || fail "a gate that died by a signal is not red: $(issue_status 8 --budget 1)"
+# A gate that could not be started is red too.
+PATH="$tmp/no-task" DEVFLOW_GATE_DIR="$gates" expect 127 run verify --issue 9 --budget 1
+issue_status 9 --budget 1 | jq -e '.state == "blocked" and .last.outcome == "red" and .last.detail == "exit 127"' >/dev/null || fail "a gate that never started is not red: $(issue_status 9 --budget 1)"
+pass "5: only a result with the number 0 and no signal is green"
+
+# A green result names what it is green for: one clean commit that stayed in
+# place. A gate that ends 0 on a tree that was not clean, that leaves a file
+# behind or that moves the commit is unknown, with the reason.
+count_repo
+: >"$work/untracked"
+counted 0 --issue 7 --budget 1
+rm "$work/untracked"
+STUB_MODE=dirty counted 0 --issue 8 --budget 1
+rm "$work/left-behind"
+STUB_MODE=moved counted 0 --issue 9 --budget 1
+for issue in 7 8 9; do
+    issue_status "$issue" --budget 1 | jq -e '.state == "blocked" and .last.outcome == "unknown" and (.last.detail | contains("not on one clean commit"))' >/dev/null ||
+        fail "issue $issue: an exit status of 0 without one clean, unmoved commit is green: $(issue_status "$issue" --budget 1)"
+done
+counted 0 --issue 10 --budget 1
+issue_status 10 --budget 1 | jq -e --arg commit "$(git -C "$work" rev-parse HEAD)" '.state == "spent-green" and .last.commit == $commit' >/dev/null ||
+    fail "a green attempt does not name its commit"
+pass "a green attempt is green for one clean commit that did not move"
+
+# 6 and criterion 1. The ceiling holds a full gate back, the hold has a
+# deadline that is fixed when it starts, and a retry or a new head does not
+# move it.
+count_repo
+STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch holder run verify --issue 7 --slate one --ceiling 1 --poll 0.1
+holder=$launched
+wait_for "the slate's one gate to start" entered 1
+DEVFLOW_GATE_DIR="$gates" launch held run verify --issue 8 --slate one --ceiling 1 --wait-max 3600 --poll 0.1
+held=$launched
+wait_for "the second gate of the slate to be held" said held.err "waiting for room to run verify (heavy): the ceiling of slate one: 1 of 1 full gate(s) running"
+[ "$(ran_count)" -eq 1 ] || fail "a gate over the ceiling ran"
+hold="$(attempts 8)/1.hold.json"
+jq -e '.deadline_at | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z$")' "$hold" >/dev/null || fail "the hold has no deadline: $(cat "$hold" 2>&1)"
+cp "$hold" "$tmp/hold.first"
+issue_status 8 | jq -e --slurpfile hold "$hold" '.state == "available" and .hold.expired == false and .hold.deadline_at == $hold[0].deadline_at' >/dev/null ||
+    fail "status does not report the open hold with its deadline: $(issue_status 8)"
+# The machine's status names the gate that holds the slate's place.
+DEVFLOW_GATE_DIR="$gates" status_json | jq -e '.slots.held | length == 1 and .[0].slate == "one" and .[0].ceiling == 1' >/dev/null || fail "status does not show the slate of the held slot"
+# The waiting runner is stopped; a retry with a longer wait, on a new head,
+# reads the same deadline.
+kill -TERM "$held"
+ended "$held"
+git -C "$work" -c user.name=test -c user.email=test@example.invalid commit -q --allow-empty -m "a new head"
+DEVFLOW_GATE_DIR="$gates" launch retry run verify --issue 8 --slate one --ceiling 1 --wait-max 7200 --poll 0.1
+retry=$launched
+wait_for "the retry to be held" said retry.err "the ceiling of slate one: 1 of 1 full gate(s) running"
+cmp -s "$hold" "$tmp/hold.first" || fail "a retry on a new head moved the deadline of the hold"
+[ "$(find "$(attempts 8)" -name '*.hold*' | wc -l)" -eq 1 ] || fail "a retry made a second hold"
+kill -TERM "$retry"
+ended "$retry"
+# A hold that ends at once: its maker looks once, is held and ends with 124.
+DEVFLOW_GATE_DIR="$gates" expect 124 run verify --issue 9 --slate one --ceiling 1 --wait-max 0
+said err "issue 9: the hold of attempt 1 expired at " || fail "a hold that ran out was not reported: $(<"$tmp/err")"
+# 7. The timed-out hold is visible in status at once, as blocked.
+issue_status 9 | jq -e '.state == "blocked" and .hold.expired == true and (.reason | startswith("the hold of attempt 1 expired at "))' >/dev/null ||
+    fail "status does not report the expired hold as blocked: $(issue_status 9)"
+case "$(status_of --issue 9)" in "issue 9: blocked: the hold of attempt 1 expired at "*) ;; *) fail "the status line of an expired hold: $(status_of --issue 9)" ;; esac
+# The place becomes free. A request after the deadline is still not admitted,
+# with any wait, and the hold is as it was.
+cp "$(attempts 9)/1.hold.json" "$tmp/hold.expired"
+release_gates "$holder"
+[ -z "$(slot_files)" ] || fail "the slate's place was not freed"
+DEVFLOW_GATE_DIR="$gates" expect 124 run verify --issue 9 --slate one --ceiling 1 --wait-max 3600
+DEVFLOW_GATE_DIR="$gates" expect 124 run verify --issue 9 --wait-max 3600
+cmp -s "$(attempts 9)/1.hold.json" "$tmp/hold.expired" || fail "a request after the deadline changed the hold"
+[ "$(ran_count)" -eq 1 ] || fail "a request was admitted after the deadline of its hold"
+[ ! -e "$(attempts 9)/1.start.json" ] || fail "a request after the deadline started an attempt"
+pass "6: the ceiling holds a full gate, and the hold's deadline is fixed at its start for every retry and head"
+pass "7: a hold that ran out is blocked in status at once"
+
+# Reopen sets an expired hold aside, and nothing else. It refuses a hold that
+# has not expired and an issue without one. The next request starts a new hold.
+DEVFLOW_GATE_DIR="$gates" expect 125 reopen --issue 8
+said err "issue 8 has no expired hold" || fail "reopen did not refuse an open hold: $(<"$tmp/err")"
+DEVFLOW_GATE_DIR="$gates" expect 125 reopen --issue 7
+DEVFLOW_GATE_DIR="$gates" expect 0 reopen --issue 9
+said err "set aside: $(attempts 9)/1.hold.expired-1.json" || fail "reopen did not say where the hold went: $(<"$tmp/err")"
+cmp -s "$(attempts 9)/1.hold.expired-1.json" "$tmp/hold.expired" || fail "reopen changed the hold it set aside"
+issue_status 9 | jq -e '.state == "available" and .hold == null and .attempts == 0' >/dev/null || fail "after reopen the issue is not available: $(issue_status 9)"
+counted 0 --issue 9 --slate one --ceiling 1
+[ "$(ran_count)" -eq 2 ] || fail "the request after reopen did not run"
+pass "reopen sets an expired hold aside, and only an expired one"
+
+# The race of two lanes of one slate, run, not argued: six runners, six
+# issues, one slate with a ceiling of 1, on a machine with room for all six.
+# The stub gate reports an overlap itself.
+slate_race() { # slate_race <ceiling>
+    local i
+    race_pids=()
+    for i in 1 2 3 4 5 6; do
+        STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch "race$i" run verify --issue "$i" --budget 1 --slate one --ceiling "$1" --poll 0.1
+        race_pids+=("$launched")
+    done
+}
+five_held() {
+    [ "$(grep -lF 'the ceiling of slate one: 1 of 1 full gate(s) running' "$tmp"/race?.err 2>/dev/null | wc -l)" -eq 5 ]
+}
+count_repo
+slate_race 1
+wait_for "one gate of the slate to start" entered 1
+wait_for "the other five to be held by the ceiling" five_held
+entered 1 || fail "more than one full gate of a slate with a ceiling of 1 was running"
+race_finish
+[ "$(ran_count)" -eq 6 ] || fail "not every gate of the slate ran"
+[ ! -e "$STUB_DIR/overlap" ] || fail "two full gates of one slate ran at once under a ceiling of 1"
+# The same six with a ceiling of 6 are all inside at once: the machine has the
+# room, so the ceiling is what held them, and the harness sees an overlap.
+count_repo
+slate_race 6
+wait_for "all six gates to be inside at once" entered 6
+race_finish
+[ -s "$STUB_DIR/overlap" ] || fail "the harness did not report the overlap of six gates under a ceiling of 6"
+pass "six lanes of one slate under a ceiling of 1 run one at a time, and all at once under a ceiling of 6"
+
+# One attempt is taken by one runner: four runners ask for the only attempt of
+# one issue at the same moment. One runs, the others are refused.
+count_repo
+race_pids=()
+for i in 1 2 3 4; do
+    STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch "same$i" run verify --issue 7 --budget 1 --poll 0.1
+    race_pids+=("$launched")
+done
+wait_for "one runner to start the attempt" entered 1
+three_refused() {
+    [ "$(grep -lF 'issue 7: the budget is spent (1 of 1)' "$tmp"/same?.err 2>/dev/null | wc -l)" -eq 3 ]
+}
+wait_for "the other three to be refused" three_refused
+: >"$STUB_DIR/release"
+refused=0
+for pid in "${race_pids[@]}"; do
+    ended "$pid"
+    [ "$ended_status" -eq 0 ] || refused=$((refused + 1))
+done
+[ "$refused" -eq 3 ] || fail "$refused of four runners were refused, expected three"
+[ "$(ran_count)" -eq 1 ] || fail "the one attempt of an issue ran $(ran_count) times"
+[ "$(find "$(attempts 7)" -name '*.start.json' | wc -l)" -eq 1 ] || fail "one attempt left more than one start file"
+[ -z "$(slot_files)" ] || fail "a refused runner kept a slot"
+pass "four runners asking for the one attempt of an issue start it once"
+
+# 8. A damaged file is refused and never repaired. The count comes from the
+# names: no content frees a spent attempt, and no request rewrites a file.
+count_repo
+counted 0 --issue 7 --budget 1
+start="$(attempts 7)/1.start.json"
+for content in 'not json' '' '{"format":1,"issue":"7","attempt":"1"}' '{"format":1,"issue":"8","attempt":1,"commit":"x","clean":true}' '{"format":"1","issue":"7","attempt":1}' '[]' 'null'; do
+    rm -f "$start"
+    printf '%s' "$content" >"$start"
+    cp "$start" "$tmp/start.damaged"
+    issue_status 7 --budget 1 | jq -e '.attempts == 1 and .state == "blocked" and .last.outcome == "unknown"' >/dev/null || fail "a start file holding '$content' freed its attempt: $(issue_status 7 --budget 1)"
+    counted 125 --issue 7 --budget 1
+    cmp -s "$start" "$tmp/start.damaged" || fail "a request rewrote a damaged start file"
+done
+[ "$(ran_count)" -eq 1 ] || fail "a damaged start file gave the attempt back"
+# A hold that cannot be read has expired.
+mkdir -p "$(attempts 8)"
+printf 'not json' >"$(attempts 8)/1.hold.json"
+counted 124 --issue 8
+issue_status 8 | jq -e '.state == "blocked" and .hold.expired == true and .hold.deadline_at == null' >/dev/null || fail "a hold that cannot be read is not expired: $(issue_status 8)"
+[ "$(cat "$(attempts 8)/1.hold.json")" = "not json" ] || fail "a request rewrote a damaged hold"
+# A name that is not the ledger's refuses everything, and is left alone.
+mkdir -p "$(attempts 9)"
+printf 'a note\n' >"$(attempts 9)/notes.txt"
+counted 125 --issue 9
+said err "$(attempts 9)/notes.txt is no file of the attempts of issue 9" || fail "a foreign file was not named: $(<"$tmp/err")"
+DEVFLOW_GATE_DIR="$gates" expect 125 status --issue 9
+DEVFLOW_GATE_DIR="$gates" expect 125 reopen --issue 9
+[ "$(cat "$(attempts 9)/notes.txt")" = "a note" ] || fail "a foreign file was changed"
+# So does a file of an attempt that never started.
+mkdir -p "$(attempts 10)"
+printf '{"format":1,"issue":"10","attempt":5,"exit":0,"signal":null}\n' >"$(attempts 10)/5.result.json"
+counted 125 --issue 10
+said err "holds a file of attempt 5, which never started" || fail "a result without a start was not refused: $(<"$tmp/err")"
+# A name of the moment that a crash left behind blocks nothing.
+mkdir -p "$(attempts 11)"
+: >"$(attempts 11)/.00000000-0000-4000-8000-000000000000.tmp"
+counted 0 --issue 11 --budget 1
+[ "$(ran_count)" -eq 2 ] || fail "only the two gates with whole files should have run, $(ran_count) did"
+pass "8: a damaged or foreign file is refused, counts by its name and is never rewritten"
+
+# 9. Identifiers are data. A slate may be named like a property every object
+# has: its held gates are counted, and a slate without a held gate has none.
+count_repo
+STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch holder run verify --issue 7 --slate constructor --ceiling 1 --poll 0.1
+holder=$launched
+wait_for "the gate of the slate named constructor to start" entered 1
+DEVFLOW_GATE_DIR="$gates" launch second run verify --issue 8 --slate constructor --ceiling 1 --poll 0.1
+second=$launched
+wait_for "the second gate of that slate to be held" said second.err "the ceiling of slate constructor: 1 of 1 full gate(s) running"
+for name in toString __proto__ hasOwnProperty; do
+    counted 0 --issue 9 --slate "$name" --ceiling 1
+done
+[ "$(ran_count)" -eq 4 ] || fail "a slate named like an inherited property was not counted as data"
+release_gates "$holder" "$second"
+pass "9: a slate named constructor, toString or __proto__ is counted like any other"
+
+# A nested counted gate does not wait and is still counted. Under a ceiling
+# the gate it runs inside has to hold the slate's place.
+count_repo
+STUB_MODE=nested-counted NESTED_ARGS="--issue 7 --budget 5 --slate one --ceiling 1" counted 0 --issue 7 --budget 5 --slate one --ceiling 1
+jq -e '.exit == 0' "$(attempts 7)/2.result.json" >/dev/null || fail "a nested counted gate was not counted as its own attempt"
+[ "$(ran_count)" -eq 2 ] || fail "the nested counted gate did not run"
+STUB_MODE=nested-counted NESTED_ARGS="--issue 8 --budget 1" DEVFLOW_GATE_DIR="$gates" expect 0 run verify
+jq -e '.exit == 0' "$(attempts 8)/1.result.json" >/dev/null || fail "a counted gate inside an uncounted one was not counted"
+STUB_MODE=nested-counted NESTED_ARGS="--issue 9 --slate two --ceiling 1" counted 125 --issue 9 --slate one --ceiling 1
+[ ! -e "$(attempts 9)/2.start.json" ] || fail "a nested gate of another slate started"
+pass "a nested counted gate is counted, and under a ceiling only inside its own slate's place"
+
+# Where no slots are taken a ceiling cannot be counted, and a count needs flock.
+count_repo
+PATH="$tmp/no-flock" expect 125 run verify --issue 7 --slate one --ceiling 1
+said err "the ceiling of slate one cannot be counted here" || fail "a ceiling without slots was not refused: $(<"$tmp/err")"
+PATH="$tmp/no-flock" expect 125 run verify --issue 7 --budget 1
+said err "--issue needs flock(1), which is not installed" || fail "a count without flock was not refused: $(<"$tmp/err")"
+[ "$(ran_count)" -eq 0 ] || fail "a gate ran whose ceiling or count could not be kept"
+[ ! -e "$(attempts 7)/1.start.json" ] || fail "a refused count left a start file"
+work="$tmp/work-v2"
+pass "a ceiling without slots and a count without flock are refused"
 
 echo "test-gate-runner: all cases passed"
