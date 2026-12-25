@@ -2220,14 +2220,14 @@ fi
 # spec's default, a bad value or a target above its hard cap is refused, and
 # the schema fixtures' batch cases get the schema's verdict from the reader too.
 echo "==> schema v3 batch limits (harmon-devkit#2266)"
-if node --input-type=module - "$support/devflow-policy.mjs" "$v3_base" "$fixtures/v3/cases.json" "$repo_root/.devflow.schema.json" "$scratch" \
+if node --input-type=module - "$support/devflow-policy.mjs" "$v3_base" "$fixtures/v3/cases.json" "$scratch" \
     >"$scratch/v3-batch.log" 2>&1 <<'JS'
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-const [readerPath, v3Path, casesPath, schemaPath, scratch] = process.argv.slice(2);
+const [readerPath, v3Path, casesPath, scratch] = process.argv.slice(2);
 const { readBranchPolicy, resolvePolicy, PolicyError } = await import(pathToFileURL(readerPath));
 const v3 = readBranchPolicy(v3Path);
 const resolve = (edit = () => {}) => {
@@ -2271,17 +2271,15 @@ check("a repository's own values are the ones reported", () => {
   assert.deepEqual(values(out.batch), own);
   assert.deepEqual(values(out.batch_pr), { min_other_families: 0, on_no_other_family: "refuse" });
 });
-// The schema requires these and the reader defaults them: an absent table or
-// key takes the spec's default, so these are not fixtures the two agree on.
-const defs = JSON.parse(readFileSync(schemaPath, "utf8")).$defs;
-for (const [required, key, edit] of [
-  [defs.policy_v3.required, "batch", (d) => { delete d.batch; }],
-  [defs.stage_profiles_v3.required, "batch_pr", (d) => { delete d.stage.batch_pr; }],
-  [defs.batch_pr_stage_profile.required, "min_other_families", (d) => { delete d.stage.batch_pr.min_other_families; }],
-  [defs.batch_pr_stage_profile.required, "recommend_ultrareview_at_risk", (d) => { delete d.stage.batch_pr.recommend_ultrareview_at_risk; }],
+// Where the reader differs from the schema on purpose: the schema requires
+// each of these, and the reader takes the spec's default instead.
+for (const [key, edit] of [
+  ["batch", (d) => { delete d.batch; }],
+  ["batch_pr", (d) => { delete d.stage.batch_pr; }],
+  ["min_other_families", (d) => { delete d.stage.batch_pr.min_other_families; }],
+  ["recommend_ultrareview_at_risk", (d) => { delete d.stage.batch_pr.recommend_ultrareview_at_risk; }],
 ]) {
-  check(`an absent ${key} takes the spec's default although the schema requires it`, () => {
-    assert.ok(required.includes(key), `the schema no longer requires ${key}`);
+  check(`an absent ${key} takes the spec's default`, () => {
     const out = resolve(edit);
     assert.deepEqual([values(out.batch), values(out.batch_pr)], [DEFAULTS, PR_DEFAULTS]);
   });

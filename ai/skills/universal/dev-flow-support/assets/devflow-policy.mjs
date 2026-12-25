@@ -2349,8 +2349,7 @@ export const RISK_UNSET = "none";
 // checked, not reported.
 const RISK_SAFEGUARDS = Object.freeze(["rigor", "alone_at_risk", "recommend_ultrareview_at_risk"]);
 const V3_INDETERMINATE =
-  "indeterminate: schema v3 is resolved for its orchestration and run scopes only — full registry cross-validation " +
-  "and tier offsets are not resolved yet (harmon-devkit#2263)";
+  "indeterminate: schema v3 full registry cross-validation and tier offsets are not resolved yet (harmon-devkit#2263)";
 
 export function isV3Policy(doc) {
   return doc !== null && typeof doc === "object" && doc.schema_version === V3_POLICY_SCHEMA_VERSION;
@@ -2932,7 +2931,8 @@ function v3RigorExceptions(doc, rigor, derived, risk) {
 }
 
 /**
- * Resolve exactly the supplied schema v3 document into its orchestration and run scopes.
+ * Resolve exactly the supplied schema v3 document into its orchestration and run scopes and
+ * its batch tables ([batch] and [stage.batch_pr]).
  * opts: profile (a [profile.*] name), lanes ("auto" or an integer),
  * maxInFlight (an integer), rigor/strategy/breadth with rigorSource/
  * strategySource ("operator" | "label"), as for v2: an operator rigor is the
