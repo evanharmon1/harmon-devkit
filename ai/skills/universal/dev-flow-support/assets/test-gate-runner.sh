@@ -1503,6 +1503,7 @@ count_repo() {
     git -C "$work" init -q -b main
     git -C "$work" add .devflow.toml
     git -C "$work" -c user.name=test -c user.email=test@example.invalid commit -q -m policy
+    return 0
 }
 # attempts <issue>: the directory of an issue's attempt files.
 attempts() {
