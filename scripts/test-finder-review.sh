@@ -493,6 +493,156 @@ echo "==> the degraded path still fails a tampered tree"
     sandbox_cleanup
 ) || fail "the degraded path accepted a checkout that had been modified"
 
+echo "==> a pass over the working tree is refused when the tree changes while it runs"
+# harmon-devkit#811. HEAD alone does not identify what a dirty pass reviewed.
+# Degraded mode throughout: under bubblewrap the stub cannot reach the tree the
+# pass was taken from, which is the thing these cases have to move.
+moved="$tmp/moved-repo"
+moved_bin="$tmp/moved-bin"
+moved_flag="$tmp/moved-digest-fails"
+moved_ran="$tmp/moved-finder-ran"
+mkdir -p "$moved/scripts/lib" "$moved/src" "$moved_bin"
+git init -q -b main "$moved"
+git -C "$moved" config user.email fixture@example.invalid
+git -C "$moved" config user.name 'Fixture Author'
+cp "$repo/$runner" "$moved/scripts/"
+cp "$repo/scripts/lib/review-scope.sh" "$repo/scripts/lib/finder-policy.sh" "$moved/scripts/lib/"
+cp "$repo/scripts/lib/readonly-sandbox.sh" "$moved/scripts/lib/"
+cp -R "$repo/scripts/lib/review-instructions" "$moved/scripts/lib/"
+cp "$repo/agent-registry.json" "$moved/"
+printf 'src/ignored.txt\n' >"$moved/.gitignore"
+git -C "$moved" add -A
+git -C "$moved" commit -qm 'test: fixture tooling'
+printf 'initial\n' >"$moved/src/app.txt"
+printf 'kept\n' >"$moved/src/kept.txt"
+git -C "$moved" add -A
+git -C "$moved" commit -qm 'test: fixture base'
+git -C "$moved" switch -qc topic
+printf 'committed\n' >"$moved/src/app.txt"
+git -C "$moved" commit -qam 'test: fixture change'
+moved_head="$(git -C "$moved" rev-parse HEAD)"
+
+# The git the cases see: it can make the pass's digest fail, or add a file
+# between the scope being resolved and the digest being taken.
+cat >"$moved_bin/git" <<EOF
+#!/usr/bin/env bash
+case " \$* " in
+*" --patch "*" --binary HEAD "*)
+    if [ -e "$moved_flag" ]; then
+        echo 'simulated git failure' >&2
+        exit 128
+    fi
+    ;;
+" rev-parse --verify HEAD ")
+    if [ -n "\${MOVED_EARLY:-}" ]; then printf 'early\n' >"$moved/src/early.txt"; fi
+    ;;
+esac
+exec "$(command -v git)" "\$@"
+EOF
+chmod +x "$moved_bin/git"
+
+moved_reset() { # [clean] — the dirty tree every case starts from, or none
+    git -C "$moved" reset -q --hard "$moved_head"
+    git -C "$moved" clean -qfdx
+    rm -f "$moved_flag" "$moved_ran"
+    [ "${1:-}" = clean ] || {
+        printf 'changed\n' >"$moved/src/app.txt"
+        printf 'notes\n' >"$moved/src/notes.txt"
+    }
+}
+# moved_run STUB_EXIT STUB_ACTION [runner argument ...] — the action is what
+# happens to the real tree while the finder "reviews" it.
+moved_run() {
+    local status_wanted="$1" action="$2"
+    shift 2
+    cat >"$moved_bin/copilot" <<EOF
+#!/usr/bin/env bash
+: >"$moved_ran"
+(
+cd "$moved" || exit 70
+$action
+) >&2 || exit 70
+printf 'P1 src/app.txt:1 — MARKER-FINDING\n  two  spaces\n\n\n'
+exit $status_wanted
+EOF
+    chmod +x "$moved_bin/copilot"
+    moved_rc=0
+    (cd "$moved" && PATH="$moved_bin:$PATH" READONLY_SANDBOX_BWRAP=/nonexistent/bwrap \
+        ./scripts/finder-review.sh challenge copilot "$@") >"$tmp/moved.out" 2>"$tmp/moved.err" || moved_rc=$?
+}
+moved_refused() { # CASE
+    [ "$moved_rc" -eq 1 ] || fail "$1: exit $moved_rc, not 1: $(cat "$tmp/moved.err")"
+    grep -Fq 'the working tree changed during the pass' "$tmp/moved.err" ||
+        fail "$1: the refusal did not say the tree changed: $(cat "$tmp/moved.err")"
+    grep -Fq 'run the pass again' "$tmp/moved.err" || fail "$1: no way forward was offered"
+    [ ! -s "$tmp/moved.out" ] || fail "$1: a refused pass reported output: $(cat "$tmp/moved.out")"
+}
+printf 'P1 src/app.txt:1 — MARKER-FINDING\n  two  spaces\n\n\n' >"$tmp/moved.expected"
+moved_accepted() { # STUB_EXIT CASE
+    [ "$moved_rc" -eq "$1" ] || fail "$2: exit $moved_rc, not $1: $(cat "$tmp/moved.err")"
+    cmp -s "$tmp/moved.expected" "$tmp/moved.out" ||
+        fail "$2: the answer did not come back byte for byte: $(cat "$tmp/moved.out")"
+}
+
+# Status reads ' M src/app.txt' and '?? src/notes.txt' before and after both of
+# the first two, so only the content can tell them apart.
+moved_reset
+moved_run 0 "printf 'moved\n' >src/app.txt" --uncommitted
+moved_refused 'a content edit under an unchanged status'
+moved_reset
+moved_run 0 "printf 'moved\n' >src/app.txt"
+moved_refused 'the same edit with no target flag'
+moved_reset
+moved_run 0 "printf 'moved\n' >src/notes.txt" --uncommitted
+moved_refused "an untracked file's content"
+moved_reset
+moved_run 0 "printf 'new\n' >src/new.txt" --uncommitted
+moved_refused 'a new untracked file'
+moved_reset
+moved_run 0 "git commit -q --allow-empty -m 'test: moved'" --uncommitted
+moved_refused 'a commit during the pass'
+moved_reset
+moved_run 7 "printf 'moved\n' >src/app.txt" --uncommitted
+moved_refused 'a finder that also failed'
+moved_reset clean
+moved_run 0 "printf 'moved\n' >src/app.txt"
+moved_refused 'a clean tree without a flag that gets dirty'
+
+moved_reset
+moved_run 0 ": >'$moved_flag'" --uncommitted
+moved_refused 'a digest that cannot be computed after the finder'
+moved_reset
+: >"$moved_flag"
+moved_run 0 : --uncommitted
+moved_refused 'a digest that cannot be computed before the finder'
+[ ! -e "$moved_ran" ] || fail "the finder ran over a tree whose digest could not be taken"
+moved_reset
+MOVED_EARLY=1 moved_run 0 : --uncommitted
+moved_refused 'a file that appears between the scope and the digest'
+[ ! -e "$moved_ran" ] || fail "the finder ran over a manifest that no longer matched the tree"
+
+moved_reset
+moved_run 0 : --uncommitted
+moved_accepted 0 'an unchanged tree'
+moved_reset
+moved_run 0 :
+moved_accepted 0 'an unchanged tree with no target flag'
+moved_reset
+moved_run 7 : --uncommitted
+moved_accepted 7 'an unchanged tree and a failed finder'
+moved_reset
+moved_run 0 "touch src/app.txt src/kept.txt src/notes.txt" --uncommitted
+moved_accepted 0 'a bare touch'
+moved_reset
+moved_run 0 "printf 'moved\n' >src/ignored.txt" --uncommitted
+moved_accepted 0 'an ignored file'
+moved_reset
+moved_run 0 "printf 'moved\n' >src/app.txt" --base main
+moved_accepted 0 '--base with an edit during the pass'
+moved_reset
+moved_run 0 "printf 'moved\n' >src/app.txt" --commit "$moved_head"
+moved_accepted 0 '--commit with an edit during the pass'
+
 echo "==> the scratch tree is the scope's own snapshot, not always HEAD"
 # The finder is handed the diff, but it reads the tree it sits in — so that
 # tree has to be the one the diff is about. --uncommitted must show the
