@@ -42,10 +42,10 @@ function parse(argv) {
 async function main(o, bind) {
   const root = realpathSync(o['repo-root'] ?? process.cwd())
   const run = (command, argv, options = {}) => spawnSync(command, argv, { cwd: root, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, ...options })
-  const must = (code, what, r, accepted = [0]) => {
+  const must = (code, what, r, accepted = [0], clears = '') => {
     if (r.stderr) process.stderr.write(r.stderr)
     if (r.error || !accepted.includes(r.status)) {
-      stop(code, `${what} failed (exit ${r.status ?? r.signal ?? 'unknown'})`)
+      stop(code, `${what} failed (exit ${r.status ?? r.signal ?? 'unknown'})${clears}`)
     }
     return r
   }
@@ -147,8 +147,13 @@ async function main(o, bind) {
     if (git('rev-parse', 'HEAD') !== head || git('status', '--porcelain') !== '') stop(EXIT.security, `worktree ${root} is not a clean checkout of ${head} ${when}`)
   }
   cleanCheckout('before the verdict')
+  // Before the first record write: which engine may judge this change.
+  const { governingExitEngine, laneMergeBase } = await import(pathToFileURL(join(support, 'lib/governing-exit-engine.mjs')).href)
+  scratch = mkdtempSync(join(tmpdir(), 'advance-to-integration-'))
+  const governing = governingExitEngine({ laneRoot: lane.repoRoot, head, toolDir: support, scratch,
+    supplied: o['exit-engine'] && resolve(root, o['exit-engine']) })
+  const { engine, clears } = governing
   if (active === stage && caps[stage] > 0) writer('ledger', '--stage', stage)
-  const engine = o['exit-engine'] ? realpathSync(resolve(root, o['exit-engine'])) : join(support, 'dev-flow-exit.mjs')
   const engineArgs = ['--run', directory, '--stage', stage, '--policy', join(root, '.devflow.toml'), '--rigor', policy.rigor.level, '--current-head', head, '--repo-root', lane.repoRoot, '--json']
   for (const [flag, file] of [['--history', `history.${stage}.json`], ['--heads', 'heads.json']]) if (existsSync(join(directory, file))) engineArgs.push(flag, join(directory, file))
   if (o['merge-base-policy']) engineArgs.push('--merge-base-policy', resolve(root, o['merge-base-policy']))
@@ -157,8 +162,7 @@ async function main(o, bind) {
     // A branch never chooses the policy that governs its own advance: derive
     // the merge base's with the engine's sibling helper, mapped as integrate's
     // mb_args maps it. Any other answer, or a failed derivation, blocks.
-    const base = git('merge-base', git('symbolic-ref', 'refs/remotes/origin/HEAD'), head)
-    scratch = mkdtempSync(join(tmpdir(), 'advance-to-integration-'))
+    const base = governing.base ?? laneMergeBase(root, head)
     const materialized = join(scratch, 'devflow.toml')
     const answer = must(EXIT.blocked, 'merge-base policy derivation', run('bash', [join(dirname(engine), 'lib/merge-base-policy.sh'), base, engine, materialized, join(root, '.devflow.toml')])).stdout.trim()
     if (answer === 'present') engineArgs.push('--merge-base-policy', materialized)
@@ -168,10 +172,10 @@ async function main(o, bind) {
   const compute = (...extra) => {
     // Older trusted engines use 22 for clean caps too. The verdict action
     // below determines whether the run may advance.
-    const r = must(EXIT.blocked, 'exit engine', run(process.execPath, [engine, ...engineArgs, ...extra]), [0, 20, 21, 22, 25])
+    const r = must(EXIT.blocked, 'exit engine', run(process.execPath, [engine, ...engineArgs, ...extra]), [0, 20, 21, 22, 25], clears)
     const projection = JSON.parse(r.stdout)
     const rejected = (projection.diagnostics ?? []).filter((d) => d.level === 'reject')
-    if (projection.stage !== stage || rejected.length) stop(EXIT.blocked, `exit engine evidence rejected: ${rejected.map((d) => d.reason).join('; ') || 'stage mismatch'}`)
+    if (projection.stage !== stage || rejected.length) stop(EXIT.blocked, `exit engine evidence rejected: ${rejected.map((d) => d.reason).join('; ') || 'stage mismatch'}${clears}`)
     return projection
   }
   // Bind the advance to the exact run.json the verdict is computed from

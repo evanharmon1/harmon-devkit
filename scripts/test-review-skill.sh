@@ -121,6 +121,17 @@ for text in 'Use `assets/record-pass.sh` to record a local role envelope and `as
     grep -Fq -- "$text" "$skill" || fail "review local-pass contract is missing: $text"
 done
 
+echo "==> review computes an engine change's exit with a governed engine, on both routes (#793)"
+for text in '**Start the recorder from a' 'takes the exit engine from the merge base itself' \
+    'only the trusted start' 'run `node <governing-engine> --run <record> --stage' \
+    'run the exit command again with the same engine copy' \
+    'pass the extracted `<governing-engine>`'; do
+    grep -Fq -- "$text" "$skill" || fail "review governing-engine contract is missing: $text"
+done
+if grep -Fq 'dev-flow-exit.sh --run' "$skill"; then
+    fail "review skill still runs the checkout's own exit wrapper by hand"
+fi
+
 echo "==> review stage advance writes and validates schema-shaped transitions"
 for text in 'Before replacing `run.json`, write the complete candidate beside it' \
     'dev-flow-support/assets/validate-result-schemas.mjs run <candidate> --receipts <candidate>' \
