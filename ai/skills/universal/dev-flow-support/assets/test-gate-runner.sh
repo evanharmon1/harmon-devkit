@@ -171,7 +171,17 @@ printf '#!/bin/sh\nexit 0\n' >"$tmp/fake-flock/flock"
     printf 'fi\n'
     printf 'exec %q "$@"\n' "$(command -v flock)"
 } >"$tmp/slow-flock/flock"
-chmod +x "$tmp/fake-flock/flock" "$tmp/slow-flock/flock" "$tmp/slow-slot/flock"
+# And a `flock` that fails, for another reason than a conflict, on the
+# admission lock only.
+mkdir "$tmp/broken-flock"
+{
+    printf '#!/usr/bin/env bash\n'
+    printf 'case "$(readlink "/proc/$$/fd/3" 2>/dev/null || true)" in\n'
+    printf '*/admission.lock) exit 2 ;;\n'
+    printf 'esac\n'
+    printf 'exec %q "$@"\n' "$(command -v flock)"
+} >"$tmp/broken-flock/flock"
+chmod +x "$tmp/fake-flock/flock" "$tmp/slow-flock/flock" "$tmp/slow-slot/flock" "$tmp/broken-flock/flock"
 
 # machine <available MB> <load> [total MB] [processors]: by default one
 # processor and 8192 MB, of which the default share keeps 2048 MB free and
@@ -245,8 +255,16 @@ reaped() {
     return 0
 }
 
-# ended <pid>: wait for it; its status is in $ended_status.
+# ended <pid>: wait for it, under the liveness bound, so a runner that never
+# ends fails its case and does not hang the file. Its status is in
+# $ended_status.
+finished() {
+    local state
+    state="$(ps -o stat= -p "$1" 2>/dev/null || true)"
+    [ -z "$state" ] || [ "${state#Z}" != "$state" ]
+}
 ended() {
+    wait_for "process $1 to end" finished "$1"
     ended_status=0
     wait "$1" || ended_status=$?
     reaped "$1"
@@ -291,7 +309,8 @@ slot() {
 }
 
 # hold_record <file> <content>: write a file and hold its lock, the way another
-# runner would hold a slot. The holder's pid is in $holder.
+# runner would hold a slot. Several can be held at once.
+holders=()
 hold_record() {
     printf '%s\n' "$2" >"$1"
     (
@@ -300,16 +319,23 @@ hold_record() {
         : >"$1.held"
         exec sleep 600
     ) &
-    holder=$!
-    started+=("$holder")
+    holders+=("$!")
+    started+=("$!")
     wait_for "the lock on $1" test -e "$1.held"
 }
 
+# let_go: every held record is released.
 let_go() {
-    kill "$holder" 2>/dev/null || true
-    wait "$holder" 2>/dev/null || true
-    reaped "$holder"
+    local holder
+    for holder in "${holders[@]:-}"; do
+        [ -n "$holder" ] || continue
+        kill "$holder" 2>/dev/null || true
+        wait "$holder" 2>/dev/null || true
+        reaped "$holder"
+    done
+    holders=()
     rm -f "$gates"/slots/*.held "$gates"/*.held
+    return 0
 }
 
 # ── Usage and settings ──────────────────────────────────────────────────────
@@ -437,6 +463,8 @@ fresh
 machine 100 0.00
 launch waiting run check --poll 0.1
 wait_for "the wait line" said waiting.err "waiting for room to run check"
+# Without --wait-max the wait is four hours, which the line gives in minutes.
+said waiting.err "; 240 min left" || fail "the default wait is not four hours: $(cat "$tmp/waiting.err")"
 kill -TERM "$launched"
 ended "$launched"
 [ "$ended_status" -eq 143 ] || fail "a waiting runner sent TERM ended $ended_status"
@@ -449,7 +477,7 @@ pass "a stop signal to a runner that still waits ends it without starting the ga
 fresh
 machine 10000 0.00 16384 4
 launch memory run verify --poll 0.1
-wait_for "the memory wait line" said memory.err "waiting for room to run verify (heavy): 10000 MB are available, held slots reserve 0 MB, the gate needs 8192 MB and 4096 MB stay free"
+wait_for "the memory wait line" said memory.err "waiting for room to run verify (heavy): 10000 MB are available, 0 MB of it count as reserved, the gate asks for 8192 MB and 4096 MB stay free"
 [ ! -e "$STUB_DIR/ran" ] || fail "the heavy gate started without the memory it needs"
 machine 12288 0.00 16384 4
 ended "$launched"
@@ -468,52 +496,109 @@ ended "$launched"
 [ "$ended_status" -eq 0 ] || fail "the heavy gate did not run once the cores were free: $(cat "$tmp/cores.err")"
 pass "a heavy gate waits while the cores it needs are taken and starts when they are free"
 
-# The load belongs to the whole machine and is set against its processors.
-# Below a load of one, a class that needs every processor still starts.
+# The load belongs to the whole machine and is set against its processors. A
+# class as large as the machine never finds all of it free, so it asks for the
+# least: one idle processor. `verify` needs four cores; on four processors it
+# starts at a load of 1.1 and of 3.5 and waits at 4.2.
 fresh
-machine 16000 0.40 16384 4
-expect 0 run verify --wait-max 0
-machine 16000 1.50 16384 4
+for load in 0.40 1.10 3.50; do
+    machine 16000 "$load" 16384 4
+    expect 0 run verify --wait-max 0
+done
+machine 16000 4.20 16384 4
 launch busy run verify --poll 0.1
-wait_for "the load wait line" said busy.err "waiting for room to run verify (heavy): the load is 1.5 on 4 processor(s), held slots reserve 0 core(s) and the gate needs 4"
-[ "$(wc -l <"$STUB_DIR/ran")" -eq 1 ] || fail "the heavy gate started on a busy machine"
-machine 16000 0.90 16384 4
+wait_for "the load wait line" said busy.err "waiting for room to run verify (heavy): the load is 4.2 on 4 processor(s), 0 reserved core(s) count and the gate asks for 1"
+[ "$(wc -l <"$STUB_DIR/ran")" -eq 3 ] || fail "the heavy gate started on a machine with no idle processor"
+machine 16000 3.50 16384 4
 ended "$launched"
-[ "$ended_status" -eq 0 ] || fail "the heavy gate did not run once the load fell"
+[ "$ended_status" -eq 0 ] || fail "the heavy gate did not run once a processor was idle"
+# A class smaller than the machine asks for what it needs: four of eight.
+machine 16000 4.90 16384 8
+expect 0 run verify --wait-max 0
+machine 16000 5.00 16384 8
+expect 124 run verify --wait-max 0
+said err "the load is 5 on 8 processor(s), 0 reserved core(s) count and the gate asks for 4" || fail "a class smaller than the machine did not ask for its own cores"
 # A container held to four cores on a busy machine of 32: the machine's load
 # is not set against the container's quota.
 machine 16000 20.00 16384 32
 printf '400000 100000\n' >"$machine_root/sys/fs/cgroup/cpu.max"
 expect 0 run verify --wait-max 0
 status_json | jq -e '.machine.processors == 32 and .machine.capacity.cores == 4' >/dev/null || fail "a quota did not lower the cores, or lowered the processors"
-pass "a heavy gate starts on an idle machine it fills, waits on a busy one, and a quota is never set against the machine's load"
+pass "a class as large as the machine starts while one processor is idle, a smaller one asks for its own, and a quota is never set against the machine's load"
 
-# The cores that a held slot reserves are not free either, although its gate
-# has not loaded the machine yet: eight processors, a load of 4, four cores
-# reserved, and a heavy gate that needs four.
+# The cores that a held slot reserves are not free for a medium or heavy gate,
+# although the slot's gate has not loaded the machine yet: eight processors, a
+# load of 4, four cores reserved, and a heavy gate that needs four. A light
+# gate is measured against the load as it is, and starts.
 fresh
 machine 30000 4.00 32768 8
 hold_record "$(slot 1)" '{"format":1,"cores":4,"memory_mb":1024}'
 DEVFLOW_GATE_DIR="$gates" launch reserved-cores run verify --poll 0.1
-wait_for "the load wait line" said reserved-cores.err "waiting for room to run verify (heavy): the load is 4 on 8 processor(s), held slots reserve 4 core(s) and the gate needs 4"
+wait_for "the load wait line" said reserved-cores.err "waiting for room to run verify (heavy): the load is 4 on 8 processor(s), 4 reserved core(s) count and the gate asks for 4"
 [ ! -e "$STUB_DIR/ran" ] || fail "a second heavy gate was admitted into processors that a slot had reserved"
+DEVFLOW_GATE_DIR="$gates" expect 124 run security --wait-max 0
+said err "the load is 4 on 8 processor(s), 4 reserved core(s) count and the gate asks for 2" || fail "a medium gate did not count the reserved cores"
+DEVFLOW_GATE_DIR="$gates" expect 0 run check --wait-max 0
 machine 30000 0.50 32768 8
 ended "$launched"
 [ "$ended_status" -eq 0 ] || fail "the heavy gate did not run once the load fell"
 let_go
-pass "cores that a held slot reserves are not free for the next gate"
+pass "cores that a held slot reserves are not free for the next medium or heavy gate"
 
-# A class larger than the machine asks for all of its processors. With slots
-# or without, it waits on a busy machine and starts below a load of one.
+# A class as large as the machine or larger asks for the least in each
+# reading, and neither reading is skipped: on two processors `verify` waits at
+# a load of 15, and with 100 MB available of 10240 MB it waits for the kept
+# share. With slots or without.
 fresh
-machine 100 15.00 8192 2
+machine 8000 15.00 8192 2
 PATH="$tmp/no-flock" expect 124 run verify --wait-max 0
-said err "the load is 15 on 2 processor(s), held slots reserve 0 core(s) and the gate needs 2" || fail "an oversized gate without slots did not wait for the busy machine"
+said err "the load is 15 on 2 processor(s), 0 reserved core(s) count and the gate asks for 1" || fail "a gate larger than the machine did not wait for an idle processor"
 DEVFLOW_GATE_DIR="$gates" expect 124 run verify --wait-max 0
-[ ! -e "$STUB_DIR/ran" ] || fail "an oversized gate started on a busy machine"
-machine 100 0.90 8192 2
+machine 100 0.00 10240 2
+PATH="$tmp/no-flock" expect 124 run verify --wait-max 0
+said err "100 MB are available, 0 MB of it count as reserved, the gate asks for 0 MB and 2560 MB stay free" || fail "a gate larger than the machine did not wait for the kept share of memory"
+DEVFLOW_GATE_DIR="$gates" expect 124 run verify --wait-max 0
+[ ! -e "$STUB_DIR/ran" ] || fail "a gate larger than the machine started without the least it asks for"
+machine 2560 1.90 10240 2
 PATH="$tmp/no-flock" expect 0 run verify --wait-max 0
-pass "a gate larger than the machine waits on a busy machine, with slots or without, and starts below a load of one"
+DEVFLOW_GATE_DIR="$gates" expect 0 run verify --wait-max 0
+pass "a gate as large as the machine asks for one idle processor and the kept share of memory, with slots or without"
+
+# A light gate does not pay for what a running gate reserved and already
+# uses. One heavy slot is held and 18808 MB of 47 GB are available: `check`
+# starts, and a second `verify` waits.
+fresh
+machine 18808 0.00 48128 28
+hold_record "$(slot 1)" '{"format":1,"cores":4,"memory_mb":8192}'
+DEVFLOW_GATE_DIR="$gates" expect 0 run check --wait-max 0
+DEVFLOW_GATE_DIR="$gates" expect 0 run security:secrets --wait-max 0
+DEVFLOW_GATE_DIR="$gates" expect 124 run verify --wait-max 0
+said err "18808 MB are available, 8192 MB of it count as reserved, the gate asks for 8192 MB and 12032 MB stay free" || fail "a second heavy gate did not count the reserved memory"
+let_go
+pass "a light gate is measured against the readings as they are, beside a held heavy slot"
+
+# The slots count the sum of what is held, not the largest.
+fresh
+machine 30000 0.00 32768 8
+hold_record "$(slot 1)" '{"format":1,"cores":3,"memory_mb":1024}'
+hold_record "$(slot 2)" '{"format":1,"cores":3,"memory_mb":1024}'
+DEVFLOW_GATE_DIR="$gates" expect 124 run verify --wait-max 0
+said err "2 held slot(s) take 6 of 8 core(s)" || fail "two held slots were not added up in cores"
+let_go
+hold_record "$(slot 1)" '{"format":1,"cores":1,"memory_mb":9000}'
+hold_record "$(slot 2)" '{"format":1,"cores":1,"memory_mb":9000}'
+DEVFLOW_GATE_DIR="$gates" expect 124 run verify --wait-max 0
+said err "2 held slot(s) take 18000 of 24576 MB" || fail "two held slots were not added up in memory"
+let_go
+pass "two held slots count with their sum"
+
+# The exit status of flock that means a conflict is the only one read as
+# held. Any other failure ends the runner and names it.
+fresh
+DEVFLOW_GATE_DIR="$gates" PATH="$tmp/broken-flock:$PATH" expect 125 run check --wait-max 0
+said err "flock ended with status 2" || fail "a failing flock was not named: $(cat "$tmp/err")"
+[ ! -e "$STUB_DIR/ran" ] || fail "a gate started although flock failed"
+pass "a flock that fails for another reason than a conflict ends the runner with 125"
 
 # The deadline is fixed when the wait starts. Memory and load take turns as
 # the reason for waiting here, for as long as the runner lives, and it still
@@ -547,7 +632,7 @@ pass "the deadline does not start again when the reason for waiting changes"
 fresh
 machine 8000 1.20
 launch load run check --poll 0.1
-wait_for "the load wait line" said load.err "waiting for room to run check (light): the load is 1.2 on 1 processor(s), held slots reserve 0 core(s) and the gate needs 1"
+wait_for "the load wait line" said load.err "waiting for room to run check (light): the load is 1.2 on 1 processor(s), 0 reserved core(s) count and the gate asks for 1"
 said load.err "best-effort mode (no machine directory is named in DEVFLOW_GATE_DIR)" || fail "the run did not state best-effort mode"
 said load.err "admission reduces overload and does not rule it out" || fail "best-effort mode claimed more than it gives"
 [ ! -e "$STUB_DIR/ran" ] || fail "the gate started on a busy machine"
@@ -578,6 +663,15 @@ hold_record "$gates/admission.lock" ''
 DEVFLOW_GATE_DIR="$gates" expect 124 run check --wait-max 0
 said err "did not start: another runner is deciding" || fail "a busy admission lock was not reported"
 let_go
+# Another runner deciding for a moment is no look of this runner's own: with no
+# time to wait it still looks once the lock is free. The pause only gives a
+# runner that gave up at once the time to do so.
+hold_record "$gates/admission.lock" ''
+DEVFLOW_GATE_DIR="$gates" launch moment run check --wait-max 0
+sleep 1
+let_go
+ended "$launched"
+[ "$ended_status" -eq 0 ] || fail "a runner with no time to wait gave up because another runner was deciding: $(cat "$tmp/moment.err")"
 pass "the configured share of memory stays free, and a wait ends at its deadline without starting the gate"
 
 fresh
@@ -746,23 +840,21 @@ machine 8000 0.00
 ended "$launched"
 [ "$ended_status" -eq 0 ] || fail "the gate did not run once the load was back"
 
-# A control group limit vanishes while a gate waits under it. Without the
-# limit the machine would seem to have all of its memory.
+pass "memory or load that vanishes during a wait keeps the gate waiting"
+
+# A limit or a quota is read anew at every look: one that is lifted while a
+# gate waits under it no longer holds the gate up.
 fresh
 printf '4294967296\n' >"$cgroup/memory.max"
 printf '4189061120\n' >"$cgroup/memory.current"
 printf 'inactive_file 0\n' >"$cgroup/memory.stat"
-launch vanish-limit run check --poll 0.1
-wait_for "the wait under the limit" said vanish-limit.err "101 MB are available"
+launch lifted run check --poll 0.1
+wait_for "the wait under the limit" said lifted.err "101 MB are available"
+[ ! -e "$STUB_DIR/ran" ] || fail "the gate started under a limit that left it no memory"
 rm "$cgroup/memory.max"
-wait_for "the vanished limit to be noticed" said vanish-limit.err "the memory limit cannot be read any more"
-looked_again "$own_gates"
-[ ! -e "$STUB_DIR/ran" ] || fail "the gate started when the memory limit vanished during its wait"
-printf '0\n' >"$cgroup/memory.current"
-printf '4294967296\n' >"$cgroup/memory.max"
 ended "$launched"
-[ "$ended_status" -eq 0 ] || fail "the gate did not run once the limit was back and memory was free"
-pass "a reading that vanishes during a wait keeps the gate waiting, a limit included"
+[ "$ended_status" -eq 0 ] || fail "the gate did not run once the limit was lifted"
+pass "a control group limit that is lifted during a wait no longer holds the gate up"
 
 fresh
 printf '4294967296\n' >"$cgroup/memory.max"
@@ -796,6 +888,9 @@ printf '0-3\n' >"$cgroup/cpuset.cpus.effective"
 status_json | jq -e '.machine.processors == 8 and .machine.capacity.cores == 4' >/dev/null || fail "the control group's processors did not lower the cores"
 printf '250000 100000\n' >"$cgroup/cpu.max"
 status_json | jq -e '.machine.capacity.cores == 2' >/dev/null || fail "a CPU quota did not lower the cores"
+# A quota below one core still gives one core.
+printf '50000 100000\n' >"$cgroup/cpu.max"
+status_json | jq -e '.machine.capacity.cores == 1' >/dev/null || fail "a CPU quota below one core did not give one core"
 for quota in 'max 100000' 'lots'; do
     printf '%s\n' "$quota" >"$cgroup/cpu.max"
     status_json | jq -e '.machine.capacity.cores == 4' >/dev/null || fail "CPU quota '$quota' changed the cores"
@@ -861,18 +956,18 @@ pass "a slot is created and locked before the admission lock is released"
 
 # Two starts close together, with cores for both and memory for one. What the
 # first slot reserves is not free for the second, although the first gate has
-# used none of it yet: 3500 MB available, 1024 MB reserved, 1024 MB needed and
-# 2048 MB kept leave nothing.
+# used none of it yet. `security` is medium: 8000 MB available, 3072 MB
+# reserved, 3072 MB needed and 4096 MB kept leave nothing.
 fresh
-machine 3500 0.00 8192 2
-STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch pair1 run check --poll 0.1
+machine 8000 0.00 16384 4
+STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch pair1 run security --poll 0.1
 pair1=$launched
-STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch pair2 run check --poll 0.1
+STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch pair2 run security --poll 0.1
 pair2=$launched
 wait_for "one of the two gates to start" entered 1
-wait_for "the other to wait for memory" grep -qF "3500 MB are available, held slots reserve 1024 MB, the gate needs 1024 MB and 2048 MB stay free" "$tmp/pair1.err" "$tmp/pair2.err"
+wait_for "the other to wait for memory" grep -qF "8000 MB are available, 3072 MB of it count as reserved, the gate asks for 3072 MB and 4096 MB stay free" "$tmp/pair1.err" "$tmp/pair2.err"
 entered 1 || fail "two gates were admitted into the memory of one"
-machine 8000 0.00 8192 2
+machine 16000 0.00 16384 4
 wait_for "the second gate to start once memory is free" entered 2
 : >"$STUB_DIR/release"
 ended "$pair1"
@@ -887,7 +982,7 @@ fresh
 machine 17000 0.00 32768 8
 hold_record "$(slot 1)" '{"format":1,"cores":4,"memory_mb":8192}'
 DEVFLOW_GATE_DIR="$gates" launch reserve run verify --poll 0.1
-wait_for "the memory wait line" said reserve.err "waiting for room to run verify (heavy): 17000 MB are available, held slots reserve 8192 MB, the gate needs 8192 MB and 8192 MB stay free"
+wait_for "the memory wait line" said reserve.err "waiting for room to run verify (heavy): 17000 MB are available, 8192 MB of it count as reserved, the gate asks for 8192 MB and 8192 MB stay free"
 [ ! -e "$STUB_DIR/ran" ] || fail "a second heavy gate was admitted into reserved memory"
 machine 24576 0.00 32768 8
 ended "$launched"
@@ -956,10 +1051,10 @@ pass "a newer record is counted when its cores and memory can be read, and block
 # The record states what the class needs, not what this machine could give:
 # a reader with another view of the machine counts it against its own size.
 fresh
-machine 100 0.90
+machine 3000 0.90
 STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch large run verify
 wait_for "the oversized gate to start" entered 1
-said large.err "verify is larger than this machine (1 core(s), 6144 MB usable): it runs alone" || fail "the oversized gate ran without its warning"
+said large.err "verify takes this whole machine (1 core(s), 6144 MB usable): it runs alone" || fail "the oversized gate ran without its warning"
 jq -e '.class == "heavy" and .cores == 4 and .memory_mb == 8192' "$(slot_files)" >/dev/null || fail "the oversized gate's record does not state what its class needs"
 machine 8000 0.00
 DEVFLOW_GATE_DIR="$gates" expect 124 run check --wait-max 0
@@ -972,7 +1067,7 @@ said err "1 held slot(s) take 4 of 6 core(s)" || fail "a larger machine did not 
 : >"$STUB_DIR/release"
 ended "$launched"
 [ "$ended_status" -eq 0 ] || fail "the oversized gate ended $ended_status"
-machine 100 0.90
+machine 3000 0.90
 hold_record "$(slot 1)" '{"format":1,"cores":0,"memory_mb":1}'
 DEVFLOW_GATE_DIR="$gates" expect 124 run verify --wait-max 0
 said err "1 held slot(s) take 1 of 6144 MB" || fail "an oversized gate started beside another holder"
@@ -1043,8 +1138,10 @@ work="$tmp/work-v2"
 pass "the class comes from [gates.cost] or the [gates] roles by own keys, and an unnamed gate is heavy and assumed"
 
 # What each class needs.
-has_slot() {
-    [ -n "$(slot_files)" ]
+has_record() { # the record is complete, not only the file there
+    local file
+    file="$(slot_files)"
+    [ -n "$file" ] && jq -e '.memory_mb' "$file" >/dev/null 2>&1
 }
 fresh
 machine 30000 0.00 32768 8
@@ -1052,7 +1149,7 @@ for amounts in "check is light (built-in: [gates].round_docs): 1 core(s), 1024 M
     "security is medium (built-in: [gates].pre_pr): 2 core(s), 3072 MB" \
     "verify is heavy (built-in: [gates].round_code): 4 core(s), 8192 MB"; do
     STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch amounts run "${amounts%% *}"
-    wait_for "the gate to take its slot" has_slot
+    wait_for "the gate's slot record" has_record
     said amounts.err "$amounts" || fail "expected '$amounts', got: $(cat "$tmp/amounts.err")"
     jq -e --arg line "$amounts" '"\(.cores) core(s), \(.memory_mb) MB" as $own | $line | endswith($own)' "$(slot_files)" >/dev/null ||
         fail "the slot record does not state what its class needs: $(cat "$(slot_files)")"

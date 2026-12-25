@@ -99,18 +99,28 @@ A gate is admitted when all of these hold.
    gate, fit inside this machine's cores and the memory left after the kept
    share. A slot states what its gate's class needs, and every runner counts
    that against the machine it sees itself.
-2. **Memory.** Available memory, less what the held slots reserve, less this
-   gate's need, still leaves the kept share.
-3. **Load.** The whole part of the 1 minute load average, plus the cores the
-   held slots reserve, plus the gate's cores, does not exceed the machine's
-   processors. The load belongs to the whole machine, so it is set against the
-   machine's processors and never against a container's quota. Below a load of
-   one, with no slot held, every class starts.
+2. **Memory.** Available memory, less this gate's need, still leaves the kept
+   share.
+3. **Load.** The whole part of the 1 minute load average plus the gate's cores
+   does not exceed the machine's processors. The load belongs to the whole
+   machine, so it is set against the machine's processors and never against a
+   container's quota.
 
-Memory and load are what see work that took no slot. Both take off what the
-held slots reserve, because what a slot reserves and its gate has not used yet
-is not free. A gate that already uses what it reserved is counted twice this
-way: once in the slots and once in the reading. That errs on the safe side.
+Memory and load are what see work that took no slot. Two rules apply to both:
+
+- **A medium or heavy gate also takes off what the held slots reserve.** Gates
+  that start together have not used what they reserved yet, so it is not
+  free. A gate that already uses what it reserved is counted twice this way,
+  once in the slots and once in the reading, which errs on the safe side. A
+  light gate is measured against the readings as they are: it is too small to
+  matter there, and a push should not wait for memory that a running `verify`
+  reserved and already uses. The slots still count it like every other gate.
+- **A class as large as the machine, or larger, asks for the least.** Such a
+  gate never finds the whole machine free, so each reading asks for the least
+  it can: one idle processor, and the kept share of memory still available.
+  On four processors `verify` starts at a load of 3.5 and waits at 4.2. The
+  size is the machine's processors for the load, and total memory less the
+  kept share for memory.
 
 The kept share of memory is 25%. `DEVFLOW_GATE_KEEP_FREE` sets another share,
 from 0 up to but not including 1. A value outside that range is refused; it is
@@ -133,9 +143,10 @@ out.
 
 Under WSL 2 these are the numbers of the Linux virtual machine. A value that
 cannot be read is reported as unread; the runner then takes no slots, stays in
-best-effort mode and checks only what it can read. A reading that was found
-when a wait began and is gone later, a limit or a quota included, is a reason
-to keep waiting: the gate does not start on a machine that only seems larger.
+best-effort mode and checks only what it can read. Memory, load or processors
+that were read when a wait began and cannot be read later are a reason to keep
+waiting. A limit or a quota is read anew at every look, so one that is lifted
+during a wait no longer holds the gate up.
 
 ## Cost classes
 
@@ -164,11 +175,10 @@ alone took about 7 GB in this repository on 2026-12-23, while `check` counts as
 light. The runner does not correct for that. Measured cost is
 [harmon-devkit#2315](https://github.com/evanharmon1/harmon-devkit/issues/2315).
 
-A gate whose class is larger than the whole machine is not refused. It takes
-the whole machine, so it runs alone, and the runner says so. It asks for all
-of the machine's processors, so it starts when the load is below one. Memory
-beyond the whole machine is not waited for, since no reading could ever show
-it.
+A gate whose class is as large as the whole machine, or larger, is not
+refused. It takes the whole machine in the slots, so it runs alone, and the
+runner says so. Its memory and load checks ask for the least, as described
+under "What admission checks".
 
 ## Waiting
 
@@ -176,14 +186,15 @@ While a gate waits, the runner prints the reason with its numbers, and again
 when the reason changes or once a minute. A wait has a deadline, fixed when it
 starts: four hours by default, `--wait-max SECONDS` for another. At the
 deadline the runner ends with status 124 and the gate does not start. The
-first look always decides, also with `--wait-max 0`. Waiting runners have no
-order, so a heavy gate can be passed by light ones.
+first look always decides, also with `--wait-max 0`; another runner that is
+deciding at that moment is waited out for a few seconds first. Waiting runners
+have no order, so a heavy gate can be passed by light ones.
 
 | Exit status | Meaning |
 |---|---|
 | the gate's own | The gate ran. A gate that died by a signal ends the runner by that signal. |
 | 124 | The deadline passed. The gate never started. |
-| 125 | The runner could not run: wrong usage, or a refused setting. |
+| 125 | The runner could not run: wrong usage, a refused setting, or a `flock` that failed for another reason than a held lock. |
 | 126, 127 | `task` could not be started. |
 
 A gate can itself exit 124 or 125. The lines the runner prints on stderr, each
@@ -234,6 +245,12 @@ the outer one, and it leaves no slot record of its own.
   container's own. A limit that systemd or another manager puts on a group
   below that root does not lower the memory the runner counts.
 - Processor affinity set on the runner alone, as with `taskset`, is not read.
+- **Slots are counted against the container's own CPU quota**, also the slots
+  of another container on a shared directory. While one container runs a
+  heavy gate, a container with a quota of four cores starts nothing: the four
+  cores of that slot already fill its own four. Containers without a CPU quota
+  are not affected. A slot that says which container it belongs to would
+  settle this; it is an addition to the slot record that later work can make.
 - macOS is untested. It has neither `/proc` nor, by default, `flock`, so the
   runner would report memory, load and processors as unread and take no slots.
   Its test prints one SKIP line there.
