@@ -469,12 +469,13 @@ runs from, the recorder takes the exit engine from the merge base itself, uses
 that one private copy for verification and for the final exit, and refuses
 `--exit-engine`. It refuses, before any write, when it cannot establish that
 copy or was started from a checkout whose HEAD is not in the default branch.
-That check catches an accident; against a branch that deletes it, only the
-trusted start protects. When the merge base holds no engine, `--exit-engine`
-names the operator's pin, from outside the lane's checkout. A merge-base engine
-that refuses a newer record or policy is a blocker: catch the branch up, or ask
-the maintainer when the change itself alters the format. Carry the same
-repeatable `--add-finder` / `--select-finder` flags used at resolution. The recorder does not establish a policy trust boundary for its
+That check catches an accident; if a branch deletes it, only the trusted start
+protects. When the merge base holds no engine, `--exit-engine` names the
+operator's pin, from outside the lane's checkout. A merge-base engine that
+refuses a newer record or policy is a blocker: catch the branch up, or ask the
+maintainer when the change itself alters the format.
+Carry the same repeatable `--add-finder` / `--select-finder` flags used at
+resolution. The recorder does not establish a policy trust boundary for its
 caller. Public round evidence remains a separate, orchestrator-owned
 `assets/post-evidence.sh` publication after the computed exit.
 
