@@ -12,19 +12,20 @@
 // Otherwise 124 (the wait deadline passed, the gate never started), 125 (the
 // runner could not run: usage, a refused setting), 126/127 (no `task`).
 //
-// With `--issue` the gate is counted (harmon-devkit#2541): it must be the
-// policy's full gate, its attempts are written down for the issue
-// (lib/gate-ledger.mjs), `--budget` bounds them, and `--slate` with `--ceiling`
-// bounds how many full gates of one slate run at once, counted from the held
-// slots. A spent budget or a damaged attempt file ends with 125 and an expired
-// hold with 124; the gate does not start. Without `--issue` nothing is counted.
+// With `--issue N --record DIR` the gate is counted (harmon-devkit#2541). DIR
+// is the directory of the run, and everything the gate is held to is read from
+// it: the full gate, the budget of full gate runs of the issue, the ceiling of
+// full gates of the slate at once, and the slate. The attempts are written
+// down (lib/gate-ledger.mjs), and the ceiling is counted from the held slots.
+// A counted run ends 0 only when its own attempt then reads as green; its last
+// line says how the attempt ended. 125 can so come before the gate (a spent
+// budget, a damaged file) or after it (it ended 0 and is not green), and 124
+// means that its hold expired. Without `--issue` nothing is counted.
 //
 // Environment:
 //   DEVFLOW_GATE_DIR         The machine directory the operator named. Only a
 //                            named, usable directory gives reserved mode.
 //   DEVFLOW_GATE_KEEP_FREE   Share of memory kept free, 0 up to but not 1. Default 0.25.
-//   DEVFLOW_GATE_POLICY      Set by the push broker: the copy of the policy that
-//                            governs the push, in place of ./.devflow.toml.
 //   DEVFLOW_GATE_SLOT        Set by the runner for its gate: the slot it runs in,
 //                            or `none`. A runner started inside does not wait.
 //   DEVFLOW_GATE_PROBE_ROOT  Tests only: the root that /proc and /sys are under.
@@ -32,7 +33,7 @@ import { closeSync, fchmodSync, mkdirSync, openSync, readdirSync, readFileSync, 
 import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { constants, homedir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { isV3Policy, requireOperatingV2, resolveV2, resolveV3 } from "./devflow-policy.mjs";
 import { parseToml } from "./lib/toml-lite.mjs";
@@ -40,9 +41,9 @@ import { openLedger } from "./lib/gate-ledger.mjs";
 
 const USAGE =
   "usage: gate-runner.mjs run <gate> [--wait-max SECONDS] [--poll SECONDS] [-- <arguments of the gate>]\n" +
-  "         counted: [--issue N [--budget 1..100] [(--slate ID | --slate-file FILE) --ceiling 1..100]]\n" +
-  "       gate-runner.mjs status [--json] [--issue N [--budget 1..100]]\n" +
-  "       gate-runner.mjs reopen --issue N";
+  "         counted: --issue N --record DIR, the directory of the run\n" +
+  "       gate-runner.mjs status [--json] [--issue N --record DIR]\n" +
+  "       gate-runner.mjs reopen --issue N --record DIR";
 // The slot record is a contract between releases: runners of other
 // repositories, at other versions, share the directory. It states what the
 // gate's class needs, and every reader counts that against its own machine.
@@ -61,10 +62,6 @@ const CLASSES = Object.freeze({
 // counts, so the heavier class wins when two roles name one.
 const V2_ROLE_CLASS = Object.freeze({ round_code: "heavy", pre_pr: "medium", round_docs: "light", secret_scan: "light" });
 const GATE_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*(?::[a-z0-9]+(?:-[a-z0-9]+)*)*$/; // the reader's Taskfile target slug
-// The policy file. The push broker names the copy that governs its push; that
-// is its word to this runner alone, so the gate does not inherit it.
-const POLICY_FILE = process.env.DEVFLOW_GATE_POLICY ?? ".devflow.toml";
-delete process.env.DEVFLOW_GATE_POLICY;
 const STOP_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"];
 
 class Refusal extends Error {}
@@ -134,31 +131,28 @@ function readMachine(share) {
 // The gate's cost class and where it came from: the policy file of the
 // current directory, and nothing the caller passes. Lookups use own keys only:
 // a gate may be named `constructor`. A gate no policy classifies is heavy, and
-// marked assumed so it can be told from a declared heavy. `full` is the gate
-// the reader names as the policy's full gate, or null.
+// marked assumed so it can be told from a declared heavy.
 function costClass(gate) {
-  const assumed = (why, full = null) => ({ class: "heavy", source: `assumed: ${why}`, full });
-  const text = readText(POLICY_FILE);
+  const assumed = (why) => ({ class: "heavy", source: `assumed: ${why}` });
+  const text = readText(".devflow.toml");
   if (text === null) return assumed("no policy file");
   try {
     const doc = parseToml(text);
     if (isV3Policy(doc)) {
       const resolved = resolveV3(doc, {});
       const cost = resolved.run.gates.cost.value;
-      const full = resolved.run.gates.full_gate.value;
       // The reader fills an unlisted gate in as heavy and says so in a warning.
       const filled = resolved.warnings.filter((w) => w.code === "gate-cost-default").flatMap((w) => w.gates);
       if (Object.hasOwn(cost, gate) && Object.hasOwn(CLASSES, cost[gate]) && !filled.includes(gate)) {
-        return { class: cost[gate], source: "declared: [gates.cost]", full };
+        return { class: cost[gate], source: "declared: [gates.cost]" };
       }
-      return assumed("[gates.cost] does not name it", full);
+      return assumed("[gates.cost] does not name it");
     }
     // The reader says what shape the file has: every shape but version 2 is refused here.
     requireOperatingV2(doc);
     const gates = resolveV2(doc, {}).gates;
     const role = Object.keys(V2_ROLE_CLASS).find((name) => gates[name] === gate);
-    const full = gates.round_code;
-    return role === undefined ? assumed("no [gates] role names it", full) : { class: V2_ROLE_CLASS[role], source: `built-in: [gates].${role}`, full };
+    return role === undefined ? assumed("no [gates] role names it") : { class: V2_ROLE_CLASS[role], source: `built-in: [gates].${role}` };
   } catch (e) {
     return assumed(`the policy could not be resolved (${String(e.message).split("\n")[0]})`);
   }
@@ -335,24 +329,41 @@ function refusal(need, machine, ledger, first) {
 }
 
 // What holds a counted gate back before the machine is looked at, or null: the
-// deadline of its hold, then its slate's ceiling. The ceiling counts the held
-// slots that carry the slate, against the lowest ceiling among them and this
-// request's, so no request can raise it.
-function countedRefusal(opts, ask, held) {
-  if (ask !== null && !ask.fresh && Date.now() >= ask.until) return ["deadline", "the deadline of its hold has passed"];
-  if (opts.slate === undefined) return null;
-  const same = held.filter((slot) => slot.slate === opts.slate);
-  const ceiling = Math.min(opts.ceiling, ...same.map((slot) => slot.ceiling).filter((value) => Number.isInteger(value) && value >= 1));
-  return same.length >= ceiling ? ["ceiling", `the ceiling of slate ${opts.slate}: ${same.length} of ${ceiling} full gate(s) running`] : null;
+// deadline of its hold, then its slate's ceiling. Every counted slot carries
+// its slate. The ceiling is the lowest among this request's and those of the
+// slate's held slots, so no request can raise it, and a gate whose record
+// knows no ceiling still counts for one that has it.
+function countedRefusal(count, ask, held) {
+  if (count === null) return null;
+  if (!ask.fresh && Date.now() >= ask.until) return ["deadline", "the deadline of its hold has passed"];
+  const same = held.filter((slot) => slot.slate === count.slate);
+  const ceiling = Math.min(...[count.ceiling, ...same.map((slot) => slot.ceiling)].filter((value) => Number.isInteger(value) && value >= 1));
+  return same.length >= ceiling ? ["ceiling", `the ceiling of slate ${count.slate}: ${same.length} of ${ceiling} full gate(s) running`] : null;
 }
 
-// The attempts of a counted gate, or null. Only the gate the reader names as
-// the policy's full gate is counted.
+// What a counted gate (--issue with --record) is held to, or null for a gate
+// that is not counted. All of it comes from the directory of its run,
+// <root>/runs/<run-id>: `policy.json` is the policy as it was resolved for
+// that run, with the full gate, the budget and the ceiling, and `owner-slate`
+// names the slate. Only that shape is known here: another one is refused, and
+// nothing is guessed. The attempts lie in the same root, whatever the current
+// directory or GIT_DIR say.
 function counted(opts) {
   if (opts.issue === undefined) return null;
-  const { full } = costClass(opts.gate);
-  if (full !== opts.gate) throw new Refusal(`--issue counts the policy's full gate only (${full ?? "the policy names none here"}), not ${opts.gate}\n${USAGE}`);
-  return openLedger(opts.issue, flock);
+  const refuse = (why) => { throw new Refusal(`--record ${JSON.stringify(opts.record)}: ${why}`); };
+  const dir = resolve(opts.record);
+  let policy = null;
+  try { policy = JSON.parse(readFileSync(join(dir, "policy.json"), "utf8")); } catch { /* refused below */ }
+  const limit = (value) => value === undefined || value === null || (Number.isInteger(value) && value >= 1 && value <= 100);
+  const known = policy !== null && typeof policy === "object" && policy.policy_schema_version === undefined && typeof policy.gates?.round_code === "string" &&
+    limit(policy.rounds?.full_gate_runs) && limit(policy.gates.max_concurrent_full_gates);
+  if (!known) refuse("its policy.json is missing or has another shape than this runner knows");
+  const slate = /^(?!\.{1,2}$)[A-Za-z0-9._-]{1,128}$/.exec((readText(join(dir, "owner-slate")) ?? "").trim())?.[0];
+  if (slate === undefined || basename(dirname(dir)) !== "runs") refuse("it is not the directory of a run with its owner-slate file");
+  const record = { root: dirname(dirname(dir)), issue: opts.issue, gate: policy.gates.round_code, budget: policy.rounds?.full_gate_runs ?? undefined };
+  // Where flock is not installed no slots are taken and nothing can be told about a running gate: the attempts are still written down.
+  const lock = (fd) => { try { return flock(fd); } catch (e) { if (e.code === "ENOENT") return true; throw e; } };
+  return { ...record, slate, ceiling: policy.gates.max_concurrent_full_gates ?? undefined, ledger: openLedger(record, lock) };
 }
 
 // A nested gate takes no slot, so its slate could not count it: a counted gate
@@ -396,8 +407,10 @@ function nested() {
 // while the gate is being started reaches it once it exists; before that the
 // runner ends by the signal.
 let child = null;
+let stopSent = null; // the first stop signal sent on: a gate that was told to stop has shown nothing
 function onStop(signal) {
   if (child?.pid !== undefined) {
+    stopSent ??= signal;
     try { process.kill(-child.pid, signal); } catch { /* the gate has ended */ }
     return;
   }
@@ -408,14 +421,19 @@ function onStop(signal) {
 // Run the gate and end the way it did. What follows `--` goes to the target as
 // its own arguments, so it can name no second target. The gate does not inherit
 // the slot's descriptor, so a process it leaves behind cannot hold the room.
-// `finish` writes a counted attempt's end down, before the slot is given back.
+// `finish` writes a counted attempt's end down and reads the attempt back,
+// before the slot is given back. A counted run ends 0 only when that reads as
+// green, and its last line says how the attempt ended.
 function runGate(gate, args, slot, env, finish = null) {
   child = spawn("task", args.length > 0 ? [gate, "--", ...args] : [gate], { stdio: "inherit", detached: true, env });
   const release = (exit, signal) => {
-    if (finish !== null && !finish(exit, signal)) say(`the end of this attempt of ${gate} could not be written down: it counts as unknown`);
-    if (slot === null) return;
-    remove(slot.file);
-    closeSync(slot.fd);
+    const end = finish === null ? null : finish(exit, signal, stopSent);
+    if (slot !== null) {
+      remove(slot.file);
+      closeSync(slot.fd);
+    }
+    if (end !== null) say(`attempt ${end.attempt} of ${gate} is ${end.outcome}: ${end.detail}`);
+    return end === null || end.outcome === "green";
   };
   child.on("error", (e) => {
     release(e.code === "ENOENT" ? 127 : 126, null);
@@ -423,8 +441,8 @@ function runGate(gate, args, slot, env, finish = null) {
     process.exit(e.code === "ENOENT" ? 127 : 126);
   });
   child.on("exit", (code, signal) => {
-    release(code, signal);
-    if (signal === null) process.exit(code);
+    const green = release(code, signal);
+    if (signal === null) process.exit(code === 0 && !green ? 125 : code);
     // Die by the gate's own signal, so the caller sees the same wait status.
     process.removeAllListeners(signal);
     process.kill(process.pid, signal);
@@ -439,13 +457,14 @@ async function run(opts) {
   const share = keepFree();
   for (const signal of STOP_SIGNALS) process.on(signal, () => onStop(signal));
   const count = counted(opts);
-  const tags = count === null ? {} : { issue: opts.issue, ...(opts.slate === undefined ? {} : { slate: opts.slate, ceiling: opts.ceiling }) };
+  if (count !== null && count.gate !== gate) throw new Refusal(`--issue counts the full gate of the run's record only (${count.gate}), not ${gate}`);
+  const tags = count === null ? {} : { issue: count.issue, slate: count.slate, ceiling: count.ceiling };
   if (nested()) {
     notNested(count);
     say(`${gate} runs inside the slot ${process.env.DEVFLOW_GATE_SLOT}: it takes no room of its own`);
     return runGate(gate, opts.args, null, process.env);
   }
-  const cost = costClass(gate);
+  const cost = count === null ? costClass(gate) : { class: "heavy", source: "the run's record: its full gate" };
   const need = CLASSES[cost.class];
   const first = readMachine(share);
   const dir = ledgerDirectory(first);
@@ -456,8 +475,8 @@ async function run(opts) {
     say(`${gate} runs inside a gate that was admitted where no slots are taken: it takes no room of its own`);
     return runGate(gate, opts.args, null, process.env);
   }
-  // A ceiling is counted from the held slots: where none are taken it cannot be kept.
-  if (dir.path === null && opts.slate !== undefined) throw new Refusal(`the ceiling of slate ${opts.slate} cannot be counted here: ${dir.reason}`);
+  // A slate's ceiling is counted from the held slots: where none are taken it cannot be kept.
+  if (dir.path === null && count?.ceiling !== undefined) throw new Refusal(`the ceiling of slate ${count.slate} cannot be counted here: ${dir.reason}`);
   say(statement(dir, first));
   say(`${gate} is ${cost.class} (${cost.source}): ${need.cores} core(s), ${need.memory_mb} MB`);
   if (dir.path !== null && (need.cores >= first.capacity.cores || need.memory_mb >= first.capacity.memory_mb)) {
@@ -465,35 +484,35 @@ async function run(opts) {
   }
   // The deadline is fixed here, on the monotonic clock, and nothing moves it.
   // The first attempt always decides; a later one starts only before it.
+  // The same deadline on the wall clock, taken first so that it is never the
+  // later one: a counted gate's first request writes it into its hold, which
+  // has to outlive this process.
+  const ownUntil = Date.now() + opts.waitMax * 1000;
   const started = performance.now();
   const deadline = started + opts.waitMax * 1000;
-  // The same deadline on the wall clock: what a counted gate's first request
-  // writes into its hold, which has to outlive this process.
-  const ownUntil = Date.now() + opts.waitMax * 1000;
   let slot = null;
   let said = { kind: null, at: 0 };
   let busy = 0;
   // A counted gate: the attempt it asks for with its hold, and the function that writes its end down.
   let [ask, finish] = [null, null];
   for (let last = null; ; ) {
-    // Ends the runner when the budget is spent or the hold has expired. A hold
-    // that ends no later than this runner's own wait is the deadline that counts.
-    if (count !== null) ask = count.request(opts.budget, ownUntil);
-    const byHold = ask !== null && ask.until <= ownUntil;
-    if (last !== null && !byHold && performance.now() >= deadline) {
+    if (last !== null && performance.now() >= deadline) {
       say(`${gate} was not admitted within ${opts.waitMax} s and did not start: ${last}`);
       process.exit(124);
     }
+    // After its own deadline, so that a runner out of time asks for no further
+    // attempt. Ends the runner when the budget is spent or the hold has expired.
+    if (count !== null) ask = count.ledger.request(ownUntil);
     const machine = readMachine(share);
     const decide = () => {
       const ledger = dir.path === null ? { held: [], blocked: [] } : scan(dir.path);
-      const no = countedRefusal(opts, ask, ledger.held) ?? refusal(need, machine, ledger, first);
+      const no = countedRefusal(count, ask, ledger.held) ?? refusal(need, machine, ledger, first);
       if (no === null && dir.path !== null) slot = takeSlot(dir.path, gate, cost, need, tags);
-      if (no !== null || count === null || (finish = count.start(ask.attempt, gate, tags)) !== null) return no;
+      if (no !== null || count === null || (finish = count.ledger.start(ask.attempt, tags)) !== null) return no;
       // Another runner started this attempt in between: give the slot back and ask again.
       if (slot !== null) [remove(slot.file), closeSync(slot.fd)];
       slot = null;
-      return ["attempt", `attempt ${ask.attempt} of issue ${opts.issue} was started by another runner`];
+      return ["attempt", `attempt ${ask.attempt} of issue ${count.issue} was started by another runner`];
     };
     // One attempt, decided under the admission lock: a second runner lists the
     // slots only after this one's slot exists and is locked.
@@ -505,7 +524,7 @@ async function run(opts) {
     // is what this gate waits for, and the deadline applies to it too.
     busy = no[0] === "lock" ? busy + 1 : 0;
     if (busy === 0 || busy >= 25) last = no[1];
-    const left = byHold ? ask.until - Date.now() : deadline - now;
+    const left = Math.min(deadline - now, ask === null ? Infinity : ask.until - Date.now());
     if (last === no[1] && left > 0 && (no[0] !== said.kind || now - said.at >= 60000)) {
       say(`waiting for room to run ${gate} (${cost.class}): ${no[1]}; ${Math.ceil(left / 60000)} min left`);
       said = { kind: no[0], at: now };
@@ -519,7 +538,8 @@ async function run(opts) {
 // The attempts of one issue: how many, how the last one ended, an open or
 // expired hold, and what a request would meet. It reads and changes nothing.
 function issueStatus(opts) {
-  const view = openLedger(opts.issue, flock).view(opts.budget);
+  const count = counted(opts);
+  const view = { ...count.ledger.view(), full_gate: count.gate, slate: count.slate, ceiling: count.ceiling ?? null };
   process.stdout.write(`${opts.json ? JSON.stringify(view, null, 2) : `issue ${opts.issue}: ${view.state}: ${view.reason}`}\n`);
 }
 
@@ -541,33 +561,22 @@ function parseArgs(argv) {
     if (text === undefined || !pattern.test(text)) throw new Refusal(`${flag} needs a value, got ${JSON.stringify(text)}\n${USAGE}`);
     return number ? Number(text) : text;
   };
-  const limit = /^(?:[1-9]\d?|100)$/;
-  const slate = /^(?!\.{1,2}$)[A-Za-z0-9._-]{1,128}$/;
   while (rest.length > 0) {
     const arg = rest.shift();
     if (opts.command === "status" && arg === "--json") opts.json = true;
-    // The issue and the slate are data: an issue is digits, a slate an id, and neither is ever a key.
-    else if (arg === "--issue" && ["run", "status", "reopen"].includes(opts.command)) opts.issue = value(arg, /^[1-9]\d{0,8}$/, false);
-    else if (arg === "--budget" && ["run", "status"].includes(opts.command)) opts.budget = value(arg, limit);
+    // The issue is data: a number, with its repository where the slate spans several. It is never a key.
+    else if (arg === "--issue" && ["run", "status", "reopen"].includes(opts.command)) opts.issue = value(arg, /^(?:[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+#)?[1-9]\d{0,8}$/, false);
+    else if (arg === "--record" && ["run", "status", "reopen"].includes(opts.command)) opts.record = value(arg, /./, false);
     else if (opts.command !== "run") throw new Refusal(USAGE);
     else if (arg === "--") opts.args = rest.splice(0);
     else if (arg === "--wait-max") opts.waitMax = value(arg, /^\d+$/);
     else if (arg === "--poll") opts.poll = value(arg, /^(?:\d+(?:\.\d+)?|\.\d+)$/);
-    else if (arg === "--slate") opts.slate = value(arg, slate, false);
-    // A lane's brief names the file in which its run records the slate that owns it.
-    else if (arg === "--slate-file") {
-      const file = value(arg, /./, false);
-      opts.slate = slate.exec((readText(file) ?? "").trim())?.[0];
-      if (opts.slate === undefined) throw new Refusal(`--slate-file ${JSON.stringify(file)} holds no slate id`);
-    }
-    else if (arg === "--ceiling") opts.ceiling = value(arg, limit);
     else if (opts.gate === undefined && !arg.startsWith("-")) opts.gate = arg;
     else throw new Refusal(USAGE);
   }
   if (opts.poll < 0.05 || opts.poll > 60) throw new Refusal(`--poll must be from 0.05 to 60\n${USAGE}`);
-  // Each value has its own flag and no other source: a missing one is unbounded.
-  if ((opts.slate === undefined) !== (opts.ceiling === undefined)) throw new Refusal(`--slate and --ceiling go together\n${USAGE}`);
-  if (opts.issue === undefined && (opts.budget ?? opts.slate) !== undefined) throw new Refusal(`--budget and --slate need --issue\n${USAGE}`);
+  // A counted gate names its issue and its run's record, both or neither.
+  if ((opts.issue === undefined) !== (opts.record === undefined)) throw new Refusal(`--issue and --record go together\n${USAGE}`);
   if (opts.issue === undefined && opts.command === "reopen") throw new Refusal(USAGE);
   return opts;
 }
@@ -577,7 +586,7 @@ try {
   if (opts.command === "run") await run(opts);
   else if (opts.command === "status" && opts.issue !== undefined) issueStatus(opts);
   else if (opts.command === "status") status(opts);
-  else if (opts.command === "reopen") say(`set aside: ${openLedger(opts.issue, flock).reopen()}`);
+  else if (opts.command === "reopen") say(`set aside: ${counted(opts).ledger.reopen()}`);
   else throw new Refusal(USAGE);
 } catch (e) {
   if (e.stop) onStop(e.stop);

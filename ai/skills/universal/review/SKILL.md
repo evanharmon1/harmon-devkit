@@ -868,7 +868,8 @@ commits the one fix round, and the run owner invokes
 assets/push-fix-round.sh --run-id <run-id> --active-state <active-state-path> \
   --generation <generation> --event <unique-round-event> \
   --remote <writable-remote> --branch <feature-branch> --host <host> \
-  --repo <owner/repo> --against <trusted-target-ref> --scratch-dir <outside-worktree-dir>
+  --repo <owner/repo> --against <trusted-target-ref> --scratch-dir <outside-worktree-dir> \
+  --issue <n>
 ```
 
 The owner supplies the real target ref, not branch-controlled configuration.

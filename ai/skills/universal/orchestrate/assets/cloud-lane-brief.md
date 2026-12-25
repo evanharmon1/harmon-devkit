@@ -57,7 +57,7 @@ cat >"$g" <<'GATE'
 <gate command>
 echo GATE-EXIT=$?
 GATE
-nohup bash "$g" >"$g.log" 2>&1 & disown
+setsid bash "$g" >"$g.log" 2>&1 & disown
 printf 'GATE-LOG=%s.log\n' "$g"
 ```
 

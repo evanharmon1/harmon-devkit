@@ -1305,7 +1305,7 @@ table before their intended sections.
 | `{{wall-clock-min}}` | Selected rounds policy |
 | `{{deadline}}` | Active `run.json.started_at` plus `wall_clock_min` |
 | `{{full-gate-budget}}` | Resolved `[rounds.*].full_gate_runs` per-issue full-gate ceiling (or `unbounded`) |
-| `{{full-gate-command}}` | The command the lane starts its own full gate with, built by `lane-brief-values.mjs`: the gate runner with the lane's own budget and the slate's ceiling, each only where it is set |
+| `{{full-gate-command}}` | The command the lane starts its own full gate with, built by `lane-brief-values.mjs`: the gate runner of the checkout that provisions the lane, the issue and the record directory of the run, complete as printed; a profile that names no full gate gets a sentence that says so |
 | `{{post-budget-fix-gate}}` | Lighter fix-round gate used where the repository or operator permits it once the per-issue full-gate budget is spent (`[gates].round_docs` + targeted tests + `[gates].secret_scan`, with PR CI authoritative) |
 | `{{max-agent-runs}}` | Selected breadth envelope |
 | `{{max-parallel-agents}}` | Selected breadth envelope |
@@ -2292,13 +2292,15 @@ sets a per-slate ceiling on full gates running at once (default unbounded) and
 `[rounds.*].full_gate_runs` sets a per-issue budget of full gate runs (default
 unbounded, so a repository that sets neither key only gains the runner). The
 orchestrator sets both and starts no lane's gate: the lane's brief carries the
-finished command, and the lane runs it itself. Where lane profiles in one slate
-record different values for `[gates].max_concurrent_full_gates`, the brief
-carries the lowest. The orchestrator reads the state of an issue with
-`gate-runner.mjs status --issue <n> --budget <b>`, and after the operator's
-decision sets an expired hold aside with `gate-runner.mjs reopen --issue <n>`.
-For a fix-round push it gives `review/assets/push-fix-round.sh` the same limits
-(`--issue`, `--full-gate-runs`, `--max-concurrent-full-gates`, `--gate-slate`)
+finished command, and the lane runs it itself. The runner reads both limits
+from the record of the lane's run. Where the records of one slate hold
+different ceilings, the lowest among the full gates then running applies. The
+orchestrator reads the state of an issue with
+`gate-runner.mjs status --issue <n> --record <record directory>`, and after the
+operator's decision sets an expired hold aside with
+`gate-runner.mjs reopen --issue <n> --record <record directory>`.
+For a fix-round push it gives `review/assets/push-fix-round.sh` the issue
+(`--issue <n>`; the command passes the run's record by itself)
 and, only on the operator's instruction, `--spent-budget-permission` with that
 instruction in words. A spent budget is a ceiling on work and never a verdict: if the full gate last ran red or
 left no result when the budget is spent, report the lane as blocked and escalate —

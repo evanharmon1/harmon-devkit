@@ -373,7 +373,7 @@ Three rules ride along with the numbers:
   (exit 143) is neither.
 - **Run a long gate detached and poll its log**, so an empty or partial log is
   never read as a result. The shape that survives a lost foreground:
-  `nohup bash -c "<gate>; echo GATE-EXIT=\$?" > <log> 2>&1 & disown`, then poll
+  `setsid bash -c "<gate>; echo GATE-EXIT=\$?" > <log> 2>&1 & disown`, then poll
   `<log>` until it contains `GATE-EXIT=`. Quote the exit line into the report
   verbatim; an absent exit line is not a pass.
 - **Never report a gate green from anything but its own exit status.** Not from
@@ -385,8 +385,8 @@ Three rules ride along with the numbers:
   means. A resolved per-issue full-gate budget (`full_gate_runs`) is a ceiling
   on how many times the full gate runs, and the runner counts it. It changes no
   repository push-gate requirement: the pre-push hook runs only the secret
-  scan, and `review/assets/round-push.sh` starts `[gates].round_code` on a code
-  push while budget is left and refuses the push once it is spent. When a push
+  scan, and `review/assets/round-push.sh` starts `[gates].round_code` for a
+  push that needs it while budget is left and refuses the push once it is spent. When a push
   still requires the full gate and the budget is spent, stop and escalate — a
   lighter gate covers that push only where the repository's agent instructions
   or an attributable operator instruction for the run permit it, and a spent

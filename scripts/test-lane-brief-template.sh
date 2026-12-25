@@ -424,11 +424,11 @@ grep -Fq 'A bound is the point at which you stop waiting, never the point at whi
     "$impl_rendered_file" ||
     fail "implementer-brief treats a hit timeout as a gate failure"
 # The same whole-file hole the Codex block already closed: `GATE-EXIT=` occurs
-# twice — once inside the nohup recipe that produces it, once in the prose that
+# twice — once inside the detach recipe that produces it, once in the prose that
 # polls for it — so a whole-file grep stays green after the recipe loses it,
 # shipping a detach pattern that writes no exit line against a template whose
 # own rule is "an absent exit line is not a pass".
-impl_detach="$(grep -F 'nohup bash -c' "$impl_rendered_file")"
+impl_detach="$(grep -F 'setsid bash -c' "$impl_rendered_file")"
 [ -n "$impl_detach" ] ||
     fail "implementer-brief carries no detached-gate recipe"
 case "$impl_detach" in
@@ -1504,7 +1504,7 @@ cat >"$g" <<'GATE'
 <gate command>
 echo GATE-EXIT=$?
 GATE
-nohup bash "$g" >"$g.log" 2>&1 & disown
+setsid bash "$g" >"$g.log" 2>&1 & disown
 printf 'GATE-LOG=%s.log\\n' "$g"
 """
 def recipe(doc, command):

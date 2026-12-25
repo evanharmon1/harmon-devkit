@@ -1905,12 +1905,12 @@ function reactivatedLane(name) {
     writeFileSync(join(machine, file), text)
   }
   mkdirSync(join(temporary, 'gate-slots', 'slots'), { recursive: true })
-  for (const name of ['DEVFLOW_GATE_SLOT', 'DEVFLOW_GATE_POLICY', 'DEVFLOW_GATE_KEEP_FREE']) delete env[name]
+  for (const name of ['DEVFLOW_GATE_SLOT', 'DEVFLOW_GATE_KEEP_FREE']) delete env[name]
   Object.assign(env, { DEVFLOW_GATE_PROBE_ROOT: machine, DEVFLOW_GATE_DIR: join(temporary, 'gate-slots') })
   const pushed = spawnSync('bash', [resolve(assets, '../../review/assets/push-fix-round.sh'), '--run-id', 'run-one-a2',
     '--active-state', result.active_state_path, '--generation', '1', '--event', 'catch-up-1', '--remote', 'origin',
     '--branch', f.lane.branch, '--host', 'github.com', '--repo', 'owner/repo', '--against', 'refs/remotes/origin/main',
-    '--scratch-dir', join(temporary, 'reactivated-push')], { cwd: tree, encoding: 'utf8', env })
+    '--scratch-dir', join(temporary, 'reactivated-push'), '--issue', String(f.lane.issue)], { cwd: tree, encoding: 'utf8', env })
   assert.equal(pushed.status, 0, pushed.stdout + pushed.stderr)
   assert.equal(execFileSync('git', ['--git-dir', bare, 'rev-parse', `refs/heads/${f.lane.branch}`], { encoding: 'utf8' }).trim(), merged)
   const actions = JSON.parse(readFileSync(state, 'utf8')).actions
@@ -2152,41 +2152,66 @@ review_focus = ""
     assert.ok(provBrief.includes('1 full gate run(s) per issue (task verify)'))
     assert.ok(provBrief.includes('task check + targeted tests for touched files + task security:secrets (PR CI remains authoritative)'))
     assert.ok(!provBrief.includes('concurrent full gate'))
-    // harmon-devkit#2541: the brief gives the lane the finished command for its own full gate.
-    assert.match(provBrief, /\nnode <support-dir>\/gate-runner\.mjs run verify --issue \d+ --budget 1 --slate-file '[^'\n]+\/owner-slate' --ceiling 1\n/)
+    // harmon-devkit#2541: the brief gives the lane the finished command for its
+    // own full gate, and it runs as printed. Here it runs against a stand-in
+    // `task`, on a machine with room, from a clean checkout: the runner reads
+    // the gate, the budget and the slate from the record that provisioning
+    // wrote, counts the attempt in that record's root and ends green.
+    const gateLine = provBrief.split('\n').find((line) => line.startsWith("node '"))
+    assert.match(gateLine ?? '', /^node '[^']+\/dev-flow-support\/assets\/gate-runner\.mjs' run verify --issue \d+ --record '[^']+\/runs\/[^'/]+'$/)
+    assert.ok(!provBrief.includes('<support-dir>/gate-runner.mjs'), 'the command of the brief has no placeholder')
+    if (spawnSync('flock', ['--version']).status === 0) {
+      const gate = join(temporary, 'brief-gate')
+      for (const [file, text] of [['machine/proc/meminfo', 'MemTotal:       268435456 kB\nMemFree:           1 kB\nMemAvailable:   209715200 kB\n'],
+        ['machine/proc/loadavg', '0.00 0.00 0.00 1/100 1\n'], ['machine/sys/devices/system/cpu/online', '0-63\n'],
+        ['bin/task', '#!/bin/sh\necho "task $*" >>"$BRIEF_GATE_CALLS"\n'], ['checkout/file', 'clean\n']]) {
+        mkdirSync(dirname(join(gate, file)), { recursive: true })
+        writeFileSync(join(gate, file), text)
+      }
+      chmodSync(join(gate, 'bin/task'), 0o755)
+      mkdirSync(join(gate, 'slots/slots'), { recursive: true })
+      git(join(gate, 'checkout'), 'init', '-q')
+      git(join(gate, 'checkout'), 'add', 'file')
+      commitAll(join(gate, 'checkout'), 'a clean checkout')
+      const env = { ...process.env, PATH: `${join(gate, 'bin')}:${process.env.PATH}`, BRIEF_GATE_CALLS: join(gate, 'calls'),
+        DEVFLOW_GATE_PROBE_ROOT: join(gate, 'machine'), DEVFLOW_GATE_DIR: join(gate, 'slots') }
+      for (const name of ['DEVFLOW_GATE_SLOT', 'DEVFLOW_GATE_KEEP_FREE']) delete env[name]
+      const ran = spawnSync('bash', ['-c', gateLine], { cwd: join(gate, 'checkout'), encoding: 'utf8', env })
+      assert.equal(ran.status, 0, ran.stdout + ran.stderr)
+      assert.equal(readFileSync(join(gate, 'calls'), 'utf8'), 'task verify\n')
+      assert.match(ran.stderr, /gate-runner: attempt 1 of verify is green: exit 0 on [0-9a-f]{40}\n$/)
+      // The record's budget is 1: the same command again is refused, and nothing runs.
+      const again = spawnSync('bash', ['-c', gateLine], { cwd: join(gate, 'checkout'), encoding: 'utf8', env })
+      assert.equal(again.status, 125, again.stdout + again.stderr)
+      assert.match(again.stderr, /the budget is spent \(1 of 1\)/)
+      assert.equal(readFileSync(join(gate, 'calls'), 'utf8'), 'task verify\n')
+    }
     console.log('PASS: provisioning a lane with full_gate_runs and max_concurrent_full_gates validates against brief.envelope.schema.json')
   }
 
-  // harmon-devkit#2541, constraint 10: the command covers both limits, one, or
-  // none, and each limit has one source. The budget is the lane's own. The
-  // ceiling is the slate's: the lowest any lane profile records.
+  // harmon-devkit#2541, constraint 10: the command in the brief is complete.
+  // It names the runner of the checkout that provisions the lane, the issue
+  // and the record of the run, and nothing a lane would have to fill in. A
+  // profile that names no full gate gets a sentence, never a placeholder.
   {
     const f = fixture()
-    const shaped = ({ budget, ceiling }) => {
-      const policy = structuredClone(cappedProjected)
-      if (budget === undefined) delete policy.caps.full_gate_runs
-      else policy.caps.full_gate_runs = budget
-      policy.gates.max_concurrent_full_gates = ceiling ?? null
-      return policy
-    }
-    const commandFor = (own, others = []) => {
+    const commandFor = (edit) => {
       const plan = structuredClone(f.plan)
-      plan.lane_profiles = [{ lane: f.lane.lane, policy: shaped(own) },
-        ...others.map((other, index) => ({ lane: `other-${index}`, policy: shaped(other) }))]
+      plan.lane_profiles = [{ lane: f.lane.lane, policy: structuredClone(cappedProjected) }]
+      edit?.(plan.lane_profiles[0].policy)
       return buildBriefValues({ plan, lane: f.lane, facts: f.facts, nonce: 'gate', at, generation: 1,
         active: '/tmp/active.json', runDir: "/tmp/it's/run", defaultBranch: 'main' }).values['full-gate-command']
     }
-    const run = 'node <support-dir>/gate-runner.mjs run verify'
-    const issue = ` --issue ${f.lane.issue}`
-    const slate = " --slate-file '/tmp/it'\\''s/run/owner-slate'"
-    assert.equal(commandFor({ budget: 1, ceiling: 2 }), `${run}${issue} --budget 1${slate} --ceiling 2`)
-    assert.equal(commandFor({ budget: 3 }), `${run}${issue} --budget 3`)
-    assert.equal(commandFor({ ceiling: 2 }), `${run}${issue}${slate} --ceiling 2`)
-    assert.equal(commandFor({}), run)
-    assert.equal(commandFor({ ceiling: 5 }, [{ budget: 9, ceiling: 2 }]), `${run}${issue}${slate} --ceiling 2`)
-    assert.equal(commandFor({ budget: 1 }, [{ budget: 9, ceiling: 2 }]), `${run}${issue} --budget 1${slate} --ceiling 2`)
-    assert.equal(commandFor({}, [{ budget: 9 }]), run)
-    console.log('PASS: the brief gives the lane its full gate command for both limits, one or none, each from its own scope')
+    const runner = join(support, 'gate-runner.mjs')
+    const complete = `node '${runner}' run verify --issue ${f.lane.issue} --record '/tmp/it'\\''s/run'`
+    assert.equal(commandFor(), complete)
+    // The limits are no part of the command: the runner reads them from the record.
+    assert.equal(commandFor((policy) => { delete policy.caps.full_gate_runs; policy.gates.max_concurrent_full_gates = null }), complete)
+    assert.equal(commandFor((policy) => { policy.gates.round_code = 'verify:custom' }), complete.replace(' run verify ', ' run verify:custom '))
+    const none = commandFor((policy) => { delete policy.gates })
+    assert.match(none, /^No command can be given here: /)
+    assert.ok(!/[<>{}]/.test(none + complete), 'the brief leaves no placeholder in the place of the command')
+    console.log('PASS: the brief gives the lane a complete command for its full gate, or says that none can be given')
   }
 
   // 2) Challenge r1 finding 6: planPolicy keeps the repository's resolved gate target names

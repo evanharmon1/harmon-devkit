@@ -7,19 +7,17 @@ usage() {
 Usage: push-fix-round.sh --run-id ID --active-state FILE --generation N
   --event ID --remote NAME --branch NAME --host HOST --repo OWNER/REPO
   --against REF --scratch-dir DIR [--stale-event ID] [--rigor LEVEL]
-  [--strategy NAME] [--issue N] [--full-gate-runs N]
-  [--max-concurrent-full-gates N] [--gate-slate ID]
-  [--spent-budget-permission TEXT] [-c NAME=VALUE]...
+  [--strategy NAME] [--issue N] [--spent-budget-permission TEXT]
+  [-c NAME=VALUE]...
 
 Run from the clean, committed feature worktree. --against is the owner's
 trusted target branch ref. Scratch must resolve outside that worktree.
 The broker starts the full gate through the merge base's gate runner. With
---issue it counts the run for that issue; --full-gate-runs,
---max-concurrent-full-gates and --gate-slate are the run's resolved limits
-and its slate, and --spent-budget-permission is the operator's instruction
-for a push over a spent budget (see round-push.sh --help). A merge base from
-before the gate runner has a broker without these options: it runs the gate
-itself and counts nothing, and this command says so.
+--issue N it counts the gate for that issue, under the limits in the run's
+record, which this command passes by itself; a record that sets a limit
+needs --issue. --spent-budget-permission is the operator's instruction for a
+push over a spent budget (see round-push.sh --help). A broker from before
+the gate runner counts nothing, and this command says so.
 A stale event is cancelled only after observing its head absent remotely;
 use a NEW event ID for the replacement. Repeating an adopted current event
 only reconciles it. Failed pushes are observed and reconciled too; absent
@@ -31,8 +29,8 @@ fail() {
     printf 'push-fix-round: %s\n' "$*" >&2
     exit 2
 }
-run_id= active_state= generation= event= remote= branch= host= repo= against= scratch_dir= stale_event=
-policy_args=() transport=() gate_args=()
+run_id= active_state= generation= event= remote= branch= host= repo= against= scratch_dir= stale_event= issue= counted=0
+policy_args=() transport=() gate_args=() permission=()
 while [ "$#" -gt 0 ]; do
     [ "$#" -ge 2 ] || usage
     case "$1" in
@@ -48,7 +46,8 @@ while [ "$#" -gt 0 ]; do
     --scratch-dir) scratch_dir=$2 ;;
     --stale-event) stale_event=$2 ;;
     --rigor | --strategy) policy_args+=("$1" "$2") ;;
-    --issue | --full-gate-runs | --max-concurrent-full-gates | --gate-slate | --spent-budget-permission) gate_args+=("$1" "$2") ;;
+    --issue) issue=$2 counted=1 ;;
+    --spent-budget-permission) permission=("$1" "$2") counted=1 ;;
     -c) transport+=("$1" "$2") ;;
     *) usage ;;
     esac
@@ -107,18 +106,16 @@ done
 [ -f "$(dirname "$reader")/lib/toml-lite.mjs" ] && [ ! -L "$(dirname "$reader")/lib/toml-lite.mjs" ] ||
     fail 'merge base lacks the policy reader lib/toml-lite.mjs; no branch-code fallback'
 # The broker of this merge base decides how the gate starts. One that knows
-# the gate runner gets the merge base's copy of it and the run's limits. An
-# older one starts the gate itself and has none of these options, so nothing
-# is counted for this push.
-if grep -q -- '--gate-runner-script' "$broker"; then
+# the gate runner gets the merge base's copy of it, the run's record and the
+# issue. An older one starts the gate itself and has none of these options, so
+# nothing is counted for this push.
+runner=
+if grep -q -- '--run-record' "$broker"; then
     runner="$(find_asset dev-flow-support/assets/gate-runner.mjs)"
     [ -f "$(dirname "$runner")/lib/gate-ledger.mjs" ] && [ ! -L "$(dirname "$runner")/lib/gate-ledger.mjs" ] ||
         fail 'merge base lacks the gate runner lib/gate-ledger.mjs; no branch-code fallback'
-    gate_args=(--gate-runner-script "$runner" ${gate_args[@]+"${gate_args[@]}"})
-else
-    [ "${#gate_args[@]}" -eq 0 ] ||
-        printf 'push-fix-round: the merge base is from before the gate runner: its broker runs the full gate itself and counts nothing for this push\n' >&2
-    gate_args=()
+elif [ "$counted" -eq 1 ]; then
+    printf 'push-fix-round: the merge base is from before the gate runner: its broker runs the full gate itself and counts nothing for this push\n' >&2
 fi
 # Gate targets are authorization inputs, so they come from the merge base,
 # never the feature tree; the gate itself still runs the feature payload.
@@ -143,6 +140,20 @@ jq -e --arg taskfile "$taskfile" '
     fail 'merge base Taskfile produced an invalid target list'
 "$monitor" check-assets --repo-root "$root"
 state="$("$monitor" state-path --run-id "$run_id" --repo-root "$root")"
+# The run's record is the directory its state lies in: the broker's runner
+# reads the full gate, the budget, the slate and its ceiling from there. A
+# record that sets a limit on full gates needs the issue to count them for.
+record="$(dirname "$state")"
+if [ -n "$runner" ] && [ -n "$issue" ]; then
+    gate_args=(--gate-runner-script "$runner" --run-record "$record" --issue "$issue" ${permission[@]+"${permission[@]}"})
+elif [ -n "$runner" ]; then
+    [ "${#permission[@]}" -eq 0 ] || fail '--spent-budget-permission needs --issue'
+    if [ -e "$record/policy.json" ]; then
+        jq -e '.rounds.full_gate_runs == null and .gates.max_concurrent_full_gates == null' "$record/policy.json" >/dev/null 2>&1 ||
+            fail "the record of this run sets a limit on full gates, or its policy.json cannot be read: name the issue with --issue"
+    fi
+    gate_args=(--gate-runner-script "$runner")
+fi
 mkdir "${state}.push-fix-lock" || fail 'another push command owns this run; inspect stale locks before retrying'
 lock="${state}.push-fix-lock"
 identity=(--state "$state" --run-id "$run_id" --active-state "$active_state" --branch "$branch" --generation "$generation" --repo-root "$root")

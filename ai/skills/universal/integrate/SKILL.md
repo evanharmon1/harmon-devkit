@@ -2522,7 +2522,7 @@ is optional in addition, never a substitute for per-thread replies.
   `sha="$(git rev-parse HEAD)"; node <support-dir>/gate-runner.mjs run verify && task security:secrets && git push <remote> "$sha:<branch>" …`
   (the full gate is a heavy gate and starts through the gate runner:
   `dev-flow-support/SKILL.md` § "Starting a gate" has the command for a
-  lane with a budget or a ceiling, and what each ending means)
+  gate that is counted for a run, and what each ending means)
   — or, when the gate
   ran in the background and wrote its verdict as a marker line, off
   `"$skill_dir"/assets/require-marker.sh <file> <token>` (exit 0 only when

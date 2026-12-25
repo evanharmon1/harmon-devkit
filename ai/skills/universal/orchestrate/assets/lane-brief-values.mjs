@@ -3,6 +3,7 @@
 // prose is accepted as an input.
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { Refusal, requireId, itemKey, itemRepository, planGraph } from '../../dev-flow-support/assets/run-record.mjs'
 import { pathMatches, effectiveFence, mayOverlap } from '../../dev-flow-support/assets/plan-revise.mjs'
 
@@ -133,15 +134,15 @@ export function buildBriefValues({ plan, lane, facts, nonce, at, generation, act
     : `${fullGateRuns} full gate run(s) per issue (${roundCodeLabel})`
   const postBudgetFixGateText = `${roundDocsLabel} + targeted tests for touched files + ${secretScanLabel} (PR CI remains authoritative)`
   // The command the lane starts its full gate with (dev-flow-support § "Starting
-  // a gate"). Each limit has one source: the budget is this lane's own, and the
-  // ceiling is the lowest any lane profile of the slate records. The slate is
-  // read, when the gate starts, from the file in which the run records its owner.
-  const ceilings = [selected, ...(plan.lane_profiles ?? []).map((entry) => entry.policy)]
-    .map((policy) => policy.gates?.max_concurrent_full_gates).filter(Number.isInteger)
-  const fullGateCommand = `node <support-dir>/gate-runner.mjs run ${profile.gates?.round_code ?? '<the [gates].round_code target>'}` +
-    (fullGateRuns === null && ceilings.length === 0 ? '' : ` --issue ${issue.number}`) +
-    (fullGateRuns === null ? '' : ` --budget ${fullGateRuns}`) +
-    (ceilings.length === 0 ? '' : ` --slate-file '${`${runDir}/owner-slate`.replace(/'/g, `'\\''`)}' --ceiling ${Math.min(...ceilings)}`)
+  // a gate"). It runs as printed: the runner of the checkout that provisions
+  // the lane, since a branch does not supply the program that admits and counts
+  // its own gate, the issue, and the record of the run, from which that runner
+  // reads the full gate, the budget, the slate and its ceiling.
+  const quoted = (text) => `'${text.replace(/'/g, `'\\''`)}'`
+  const fullGateCommand = profile.gates?.round_code
+    ? `node ${quoted(fileURLToPath(new URL('../../dev-flow-support/assets/gate-runner.mjs', import.meta.url)))} run ${profile.gates.round_code}` +
+      ` --issue ${targetRepo && targetRepo !== plan.repo ? `${targetRepo}#` : ''}${issue.number} --record ${quoted(runDir)}`
+    : 'No command can be given here: the profile of this lane names no full gate. Ask the orchestrator before you start one.'
   const deadline = new Date(Date.parse(at) + profile.caps.wall_clock_min * 60000).toISOString().replace(/\.000Z$/, 'Z')
   const projection = `rigor ${profile.rigor} (${profile.rigor_source}); caps ${JSON.stringify(profile.caps)}; breadth ${JSON.stringify(profile.breadth)}; tiers ${JSON.stringify(profile.role_tiers)}; strategy ${profile.strategy} (${profile.strategy_source}); projection file ${runDir}/policy.json`
   const sentinelPrefixes = { ready: 'MERGE-READY', handoff: 'DRAFT-PUBLISHED', blocked: 'BLOCKED' }

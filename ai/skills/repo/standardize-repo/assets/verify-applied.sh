@@ -159,9 +159,13 @@ if [ "$renovate_only" -eq 0 ]; then
             # in the source repository: three), the gate starts through it
             # and waits until the machine has room. Where it is not found, or
             # there is no node, the gate starts directly, as it always did.
+            # The directory is resolved physically first: through a linked
+            # skill directory the shell and node would otherwise follow `..`
+            # to two different places.
             gate_runner=""
-            for candidate in "$(dirname "$reconcile_probe")/../../dev-flow-support/assets/gate-runner.mjs" \
-                "$(dirname "$reconcile_probe")/../../../universal/dev-flow-support/assets/gate-runner.mjs"; do
+            skill_assets="$(cd "$(dirname "$reconcile_probe")" && pwd -P)"
+            for candidate in "$skill_assets/../../dev-flow-support/assets/gate-runner.mjs" \
+                "$skill_assets/../../../universal/dev-flow-support/assets/gate-runner.mjs"; do
                 if [ -z "$gate_runner" ] && [ -f "$candidate" ]; then gate_runner=$candidate; fi
             done
             if [ -n "$gate_runner" ] && have node; then

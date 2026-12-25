@@ -96,34 +96,29 @@ Usage:
     --gate-runner-script FILE \
     [--rigor LEVEL] [--strategy NAME] \
     [--registry FILE] [--task-targets FILE] [--taskfile-dir DIR] \
-    [--issue N] [--full-gate-runs N] [--max-concurrent-full-gates N] \
-    [--gate-slate ID] [--spent-budget-permission TEXT] \
+    [--run-record DIR --issue N] [--spent-budget-permission TEXT] \
     [-c NAME=VALUE]...
 
-The round gate of a code diff is the policy's full gate. push starts it
-through --gate-runner-script, the closure's copy of dev-flow-support's
-gate-runner.mjs, which has to sit beside --devflow-policy-script and is
-verified against --closure-base like every other closure member. The runner
-waits until the machine has room. With --issue N it also counts the run for
-that issue, under the two limits the reader resolves from --policy
-(--full-gate-runs and --max-concurrent-full-gates pass an operator's value
-to the reader, exactly as devflow-policy.mjs resolve takes them): the budget
-of full gate runs of the issue, and, with --gate-slate ID, the ceiling of
-full gates of that slate running at once. A resolved budget without --issue
-is refused, because it could not be counted.
+The policy's full gate is its round_code target. Whenever that is the target
+push runs, also for a docs diff, push starts it through --gate-runner-script:
+the closure's copy of dev-flow-support's gate-runner.mjs, beside
+--devflow-policy-script and verified against --closure-base like every other
+closure member. The runner waits until the machine has room.
 
-When the budget is spent, push never runs the full gate. It refuses, and the
-reason names what the attempts of the issue say. The one exception needs
---spent-budget-permission TEXT, the operator's instruction in words (who
-allowed a lighter gate for this push): then, if the last full gate was green
-on a clean commit that is part of what is pushed, no merge came after it, and
-round_docs names another target than round_code, push runs round_docs and the
-secret scan, and prints a second evidence line,
-`ROUND-LIGHT-<sha>: ...`, with the gate it ran, the commit of the last full
-gate and TEXT. It runs no targeted tests and cannot tell whether required CI
-will run the full gate on that commit: both stay the caller's. A spent budget
-whose last full gate was red or left no result, an expired hold and a damaged
-attempt file are refused with the permission too.
+With --run-record DIR and --issue N, which go together, the gate is counted
+for that issue: the runner reads the full gate, the budget, the slate and its
+ceiling from DIR, the record directory of the run, and ends 0 only when the
+attempt it wrote reads as green. push refuses when DIR names another full
+gate than the merge base's policy.
+
+When the budget is spent, push refuses and never runs the full gate. Only
+with --spent-budget-permission TEXT, the operator's instruction in words, and
+only after a green last full gate on a commit of this push with no merge
+after it, it runs round_docs (where that is another target) and the secret
+scan, and prints `ROUND-LIGHT-<sha>: ...` with the gate it ran, the commit of
+the last full gate and TEXT. It runs no targeted tests and cannot tell
+whether required CI will run the full gate on that commit: both stay the
+caller's.
 
 preflight is read-only, identical to the older gauntlet helper: it requires
 the forge to report push permission and prints the remote branch's current
@@ -316,11 +311,10 @@ taskfile_dir=
 rigor=
 strategy=
 gate_runner_script=
+run_record=
 issue=
-full_gate_runs=
-max_concurrent_full_gates=
-gate_slate=
 spent_budget_permission=
+permission_given=0
 want_json=0
 git_args=()
 git_arg_count=0
@@ -433,24 +427,15 @@ while [ "$#" -gt 0 ]; do
         issue=$2
         shift 2
         ;;
-    --full-gate-runs)
-        [ "$#" -ge 2 ] || die_usage "--full-gate-runs needs a value"
-        full_gate_runs=$2
-        shift 2
-        ;;
-    --max-concurrent-full-gates)
-        [ "$#" -ge 2 ] || die_usage "--max-concurrent-full-gates needs a value"
-        max_concurrent_full_gates=$2
-        shift 2
-        ;;
-    --gate-slate)
-        [ "$#" -ge 2 ] || die_usage "--gate-slate needs a value"
-        gate_slate=$2
+    --run-record)
+        [ "$#" -ge 2 ] || die_usage "--run-record needs a value"
+        run_record=$2
         shift 2
         ;;
     --spent-budget-permission)
         [ "$#" -ge 2 ] || die_usage "--spent-budget-permission needs a value"
         spent_budget_permission=$2
+        permission_given=1
         shift 2
         ;;
     --json)
@@ -715,11 +700,6 @@ resolve_policy() {
 
     [ -z "$rigor" ] || args+=(--rigor "$rigor")
     [ -z "$strategy" ] || args+=(--strategy "$strategy")
-    # An operator's value for either gate limit goes through the reader, which
-    # validates it; the limits are then read from its resolution, never from
-    # the flags themselves.
-    [ -z "$full_gate_runs" ] || args+=(--full-gate-runs "$full_gate_runs")
-    [ -z "$max_concurrent_full_gates" ] || args+=(--max-concurrent-full-gates "$max_concurrent_full_gates")
     [ -z "$registry" ] || args+=(--registry "$registry")
     [ -z "$task_targets" ] || args+=(--task-targets "$task_targets")
     [ -z "$taskfile_dir" ] || args+=(--taskfile-dir "$taskfile_dir")
@@ -1036,7 +1016,7 @@ if [ "$mode" = preflight ]; then
     { [ -z "$sha$expect$against$closure_base$policy$devflow_policy_script" ] &&
         [ -z "$gitleaks_script$gitleaks_config$registry$task_targets$taskfile_dir" ] &&
         [ -z "$rigor$strategy" ] && [ "$want_json" -eq 0 ] &&
-        [ -z "$gate_runner_script$issue$full_gate_runs$max_concurrent_full_gates$gate_slate$spent_budget_permission" ]; } ||
+        [ -z "$gate_runner_script$run_record$issue" ] && [ "$permission_given" -eq 0 ]; } ||
         die_usage "plan/push-only arguments are not valid in preflight mode"
     [ -n "$remote" ] || die_usage "--remote is required"
     [ -n "$branch" ] || die_usage "--branch is required"
@@ -1086,7 +1066,7 @@ if [ "$mode" = plan ]; then
     # rejects plan/push-only ones (Codex cloud review, confirmed).
     [ -z "$remote$branch$host$repo$expect$gitleaks_script$gitleaks_config" ] ||
         die_usage "preflight/push-only arguments are not valid in plan mode"
-    [ -z "$gate_runner_script$issue$full_gate_runs$max_concurrent_full_gates$gate_slate$spent_budget_permission" ] ||
+    { [ -z "$gate_runner_script$run_record$issue" ] && [ "$permission_given" -eq 0 ]; } ||
         die_usage "preflight/push-only arguments are not valid in plan mode"
     [ -n "$against" ] || die_usage "plan requires --against"
     require_against_is_ref
@@ -1155,16 +1135,18 @@ require_closure_base_is_full_sha
 [ -n "$gitleaks_script" ] || die_usage "push requires --gitleaks-script"
 [ -n "$gitleaks_config" ] || die_usage "push requires --gitleaks-config"
 [ -n "$gate_runner_script" ] || die_usage "push requires --gate-runner-script"
-case "$issue" in
-0* | *[!0-9]*) die_usage "--issue must be an issue number" ;;
-esac
-case "$gate_slate" in
-*[!A-Za-z0-9._-]* | . | ..) die_usage "--gate-slate is not a slate id" ;;
-esac
-# The permission is repeated in the evidence line, so it is one printable line.
-case "$spent_budget_permission" in
-*[[:cntrl:]]*) die_usage "--spent-budget-permission must be one line of text" ;;
-esac
+# A counted push names the run's record and the issue, both or neither.
+if [ -n "$run_record$issue" ] && { [ -z "$run_record" ] || [ -z "$issue" ]; }; then
+    die_usage "--run-record and --issue go together"
+fi
+# The permission is repeated in the evidence line: one line of text that says something.
+if [ "$permission_given" -eq 1 ]; then
+    case "$spent_budget_permission" in
+    *[[:cntrl:]]*) die_usage "--spent-budget-permission must be one line of text" ;;
+    *[[:graph:]]*) ;;
+    *) die_usage "--spent-budget-permission needs the operator's instruction in words" ;;
+    esac
+fi
 
 # --branch only shapes the destination refspec; nothing above ties it to
 # what is actually checked out. A stale or mistyped --branch main in a
@@ -1312,39 +1294,27 @@ transport_before="$(transport_fingerprint "$push_url")"
 # env -u GIT_NO_REPLACE_OBJECTS so the gate target never inherits this
 # script's replace-ref suppression (harmon-devkit#1310).
 #
-# The round gate of a code diff is the policy's full gate, and it starts
-# through the merge base's gate runner (harmon-devkit#2541), which admits it
-# when the machine has room and, with --issue, counts it for the issue. The
-# runner classifies the gate from the merge base's policy, named in
-# DEVFLOW_GATE_POLICY, never from the branch's copy. The two limits are the
-# reader's resolution of that policy: `full_gate_runs` bounds the attempts of
-# the issue and `max_concurrent_full_gates` the full gates of --gate-slate
-# that run at once. The gate of a docs diff is light and starts as before.
+# The policy's full gate is its round_code target, and it starts through the
+# merge base's gate runner (harmon-devkit#2541), whatever diff class selected
+# it: a policy may name the same target for docs. With --run-record and
+# --issue the run is counted: the runner reads the gate, the budget, the slate
+# and its ceiling from the run's record and ends 0 only when the attempt it
+# wrote then reads as green. Any other target is light and starts as before.
+full_target="$(required_target_for code)"
 gate_target=$required_target
 light_evidence=
-runner_args=(run "$required_target")
-if [ "$diff_class" = code ]; then
-    budget="$(jq -r '.rounds.full_gate_runs // empty' <<<"$resolved_json")"
-    ceiling="$(jq -r '.gates.max_concurrent_full_gates // empty' <<<"$resolved_json")"
-    if [ -n "$issue" ]; then
-        runner_args+=(--issue "$issue")
-        [ -z "$budget" ] || runner_args+=(--budget "$budget")
-        if [ -n "$gate_slate" ] && [ -n "$ceiling" ]; then
-            runner_args+=(--slate "$gate_slate" --ceiling "$ceiling")
-        fi
-    elif [ -n "$budget" ]; then
-        refuse "the policy bounds the full gate runs of an issue (${budget}); name the issue with --issue so that they can be counted"
-    fi
-fi
-if [ "$diff_class" = code ] && [ -n "$issue" ] && [ -n "$budget" ]; then
+counted_args=()
+[ -z "$issue" ] || counted_args=(--issue "$issue" --record "$run_record")
+if [ "$required_target" = "$full_target" ] && [ -n "$issue" ]; then
     # What the attempts of the issue say is read as JSON, before any gate
     # runs: a gate may exit with any status, so no status of the runner is
     # ever taken for "the budget is spent".
-    attempts="$(node "$gate_runner_script" status --issue "$issue" --budget "$budget" --json)" ||
-        refuse "the full gate attempts of issue ${issue} could not be read; the operator decides how this fix is pushed"
-    attempts_state="$(jq -r '.state' <<<"$attempts")"
+    attempts="$(node "$gate_runner_script" status "${counted_args[@]}" --json)" ||
+        refuse "the full gate attempts of issue ${issue} could not be read from --run-record; the operator decides how this fix is pushed"
+    [ "$(jq -r '.full_gate' <<<"$attempts")" = "$full_target" ] ||
+        refuse "the run's record names another full gate ($(jq -r '.full_gate' <<<"$attempts")) than the merge base's policy (${full_target})"
     attempts_reason="$(jq -r '.reason' <<<"$attempts")"
-    case "$attempts_state" in
+    case "$(jq -r '.state' <<<"$attempts")" in
     available) ;;
     spent-green)
         # AGENTS.md: once the budget is spent a broker push keeps the full
@@ -1355,9 +1325,9 @@ if [ "$diff_class" = code ] && [ -n "$issue" ] && [ -n "$budget" ]; then
         # runs the lighter gate, and its evidence repeats the words.
         last_green="$(jq -r '.last.commit' <<<"$attempts")"
         round_docs="$(required_target_for docs)"
-        [ -n "$spent_budget_permission" ] ||
+        [ "$permission_given" -eq 1 ] ||
             refuse "issue ${issue}: ${attempts_reason}. A push over a spent budget needs the operator's instruction, stated with --spent-budget-permission"
-        [ "$round_docs" != "$required_target" ] ||
+        [ "$round_docs" != "$full_target" ] ||
             refuse "issue ${issue}: ${attempts_reason}, and the policy names the full gate as its lighter gate too; the operator decides how this fix is pushed"
         git merge-base --is-ancestor "$last_green" "$resolved" 2>/dev/null ||
             refuse "issue ${issue}: ${attempts_reason}, but that commit is not part of what is pushed; the operator decides how this fix is pushed"
@@ -1366,7 +1336,7 @@ if [ "$diff_class" = code ] && [ -n "$issue" ] && [ -n "$budget" ]; then
         [ -z "$merges" ] ||
             refuse "issue ${issue}: ${attempts_reason}, and a merge came after it; a merge keeps the full gate, so the operator decides how this fix is pushed"
         gate_target=$round_docs
-        light_evidence="full gate budget spent for issue ${issue} (${budget}); last full gate green on ${last_green}; ran ${round_docs} in place of ${required_target}; permitted by: ${spent_budget_permission}"
+        light_evidence="full gate budget spent for issue ${issue} ($(jq -r '.budget' <<<"$attempts")); last full gate green on ${last_green}; ran ${round_docs} in place of ${full_target}; permitted by: ${spent_budget_permission}"
         ;;
     running)
         refuse "issue ${issue}: ${attempts_reason}; push when that gate has ended"
@@ -1377,13 +1347,19 @@ if [ "$diff_class" = code ] && [ -n "$issue" ] && [ -n "$budget" ]; then
     esac
 fi
 gate_rc=0
-if [ "$diff_class" = code ] && [ -z "$light_evidence" ]; then
-    env -u GIT_NO_REPLACE_OBJECTS DEVFLOW_GATE_POLICY="$policy" node "$gate_runner_script" "${runner_args[@]}" || gate_rc=$?
+if [ "$gate_target" = "$full_target" ]; then
+    env -u GIT_NO_REPLACE_OBJECTS node "$gate_runner_script" run "$gate_target" ${counted_args[@]+"${counted_args[@]}"} || gate_rc=$?
 else
     env -u GIT_NO_REPLACE_OBJECTS task "$gate_target" || gate_rc=$?
 fi
 if [ "$gate_rc" -ne 0 ]; then
-    refuse "required target '${gate_target}' failed (exit ${gate_rc})"
+    # For a counted gate the runner's own reason is repeated: how the attempt
+    # ended, or that its hold ran out before it started.
+    gate_reason=
+    if [ "$gate_target" = "$full_target" ] && [ -n "$issue" ]; then
+        gate_reason="; $(node "$gate_runner_script" status "${counted_args[@]}" 2>/dev/null || echo "the attempts of issue ${issue} can no longer be read")"
+    fi
+    refuse "required target '${gate_target}' did not pass (exit ${gate_rc})${gate_reason}"
 fi
 
 # The scanner's own closure members are verified AGAIN here, immediately

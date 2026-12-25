@@ -1278,6 +1278,18 @@ class GateStart(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(calls, f'runner run verify in {self.target.resolve()}\n')
 
+    def test_a_linked_skill_directory_finds_the_runner_beside_the_real_one(self):
+        # A consumer reaches the skill through a link, as the source repository's
+        # own .claude/skills does. Beside the link there is no runner; beside
+        # the real directory there is. Node would look beside the link.
+        probe = self.skill('source')
+        linked = self.root / 'linked' / 'standardize-repo'
+        linked.parent.mkdir()
+        linked.symlink_to(probe.parent.parent, target_is_directory=True)
+        result, calls = self.run_gate(linked / 'assets' / 'reconcile-probe.sh')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls, f'runner run verify in {self.target.resolve()}\n')
+
     def test_a_failing_gate_through_the_runner_fails_the_check(self):
         result, calls = self.run_gate(self.skill('vendored'), RUNNER_EXIT='3')
         self.assertEqual(result.returncode, 1, result.stderr)

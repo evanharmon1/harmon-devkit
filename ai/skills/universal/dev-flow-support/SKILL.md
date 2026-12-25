@@ -113,51 +113,54 @@ ends with the gate's own exit status. A light gate, such as the lint gate or
 the secret scan, starts with `task` as before. Where this skill is not vendored
 with the runner, `task <gate>` is still how a gate starts.
 
+**Inside a run the full gate is counted, and everything that is counted comes
+from the run's record.** The command names the issue and the record directory
+of the run, and nothing else:
+
+```sh
+node <runner> run <gate> --issue <n> --record <record directory>
+```
+
+The runner reads the full gate, the budget of full gate runs for the issue,
+the slate and the slate's ceiling of full gates at once from that directory
+(`policy.json` and `owner-slate`), and writes the attempts of the issue beside
+the runs. It refuses another gate than the record's full gate, and a record
+whose policy file it does not know. Outside a run nothing is counted: the first
+command is the whole of it.
+
 **In an orchestrated slate the lane starts its own full gate, with the command
-in its brief.** The orchestrator resolves the two limits when it dispatches the
-lane, and `lane-brief-values.mjs` writes the finished command into the brief.
-The lane runs it as written, on a committed and clean tree. No step needs the
-slate owner's token.
-
-| The slate sets | The command in the lane's brief |
-|---|---|
-| a budget of full gate runs for each issue, and a ceiling of full gates at once | `run <gate> --issue <n> --budget <b> --slate-file <record directory>/owner-slate --ceiling <c>` |
-| only the budget | `run <gate> --issue <n> --budget <b>` |
-| only the ceiling | `run <gate> --issue <n> --slate-file <record directory>/owner-slate --ceiling <c>` |
-| neither | `run <gate>` |
-
-A session outside an orchestrated slate uses the last row, unless its own
-resolved policy carries a budget: then it names its issue and that budget, as
-in the second row.
+in its brief.** `lane-brief-values.mjs` writes the finished command into the
+brief: the runner of the checkout that provisioned the lane, the issue and the
+record directory. The lane runs it as printed, on a committed and clean tree.
+No step needs the slate owner's token.
 
 While the runner waits, the lane changes nothing in the tree and polls the log.
-What each ending means:
+**The runner's last line says how a counted run ended, and `status` says it
+again at any time.** Read those, not the number alone:
 
 | The runner ends with | It means | The lane |
 |---|---|---|
-| 0 | The gate ran and passed. | Goes on. |
+| 0 | The gate passed, and the attempt the runner wrote down reads as green: the record's full gate, on one clean commit that did not move, with no stop signal sent on to it. | Goes on. |
 | another status of the gate | The gate ran and failed. The attempt is spent. | Fixes the cause. Another full gate needs budget; without it, see the last row. |
 | 124, with a `gate-runner:` line | The hold ran out before the gate was admitted. The gate did not start, and no attempt is spent. | Reports BLOCKED with that line. |
-| 125, with a `gate-runner:` line | The gate did not start: the budget is spent, an attempt file is damaged, or the command is wrong. | Reports BLOCKED with that line. After a green last gate, the repository's rule for a spent budget applies instead (`AGENTS.md` § "Policy invariants"). |
-
-A green attempt is green for one clean commit that did not move while the gate
-ran. A gate that passed on a tree with uncommitted changes counts as unknown.
+| 125, with a `gate-runner:` line | Either the gate did not start (the budget is spent, an attempt file is damaged, the command is wrong), or it ran and ended 0 but its attempt does not read as green: the tree was not clean or moved, a stop signal was sent on, or the result could not be written down. The line says which. | Reports BLOCKED with that line. Only after a green last gate does the repository's rule for a spent budget apply instead (`AGENTS.md` § "Policy invariants"). |
 
 The orchestrator has two commands, and neither starts a gate:
 
-- `node <support-dir>/gate-runner.mjs status --issue <n> [--budget <b>]` reads
-  the attempts of an issue: how many, how the last one ended, an open or
+- `node <support-dir>/gate-runner.mjs status --issue <n> --record <record directory>`
+  reads the attempts of an issue: how many, how the last one ended, an open or
   expired hold, and whether a request would be admitted, held or refused.
   Anyone may run it.
-- `node <support-dir>/gate-runner.mjs reopen --issue <n>` sets an expired hold
-  aside, so that the next request starts a new one. The orchestrator runs it,
-  after the operator's decision.
+- `node <support-dir>/gate-runner.mjs reopen --issue <n> --record <record directory>`
+  sets an expired hold aside, so that the next request starts a new one. The
+  orchestrator runs it, after the operator's decision.
 
-The fix-round push takes the same limits as options of
-`review/assets/push-fix-round.sh` (`--issue`, `--full-gate-runs`,
-`--max-concurrent-full-gates`, `--gate-slate`). Its broker starts the full gate
-through the runner and refuses a code push over a spent budget, unless
-`--spent-budget-permission` gives it the operator's instruction in words.
+The fix-round push is counted the same way: `review/assets/push-fix-round.sh`
+takes `--issue <n>`, which a run whose record sets a limit must name, and
+gives its broker the run's record by itself. The broker
+starts the full gate through the runner and refuses a push over a spent budget,
+unless `--spent-budget-permission` gives it the operator's instruction in
+words.
 
 The rules of the runner itself (the attempt files, the deadline of a hold, the
 slots, and the way out when a file is damaged) are in harmon-devkit's

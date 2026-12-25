@@ -145,14 +145,14 @@ worktree, on a committed and clean tree:
 {{full-gate-command}}
 ```
 
-`<support-dir>` is `dev-flow-support/assets` beside the vendored skills. The
-command is complete: add nothing and leave nothing out, and never start that
-gate with `task` directly. No step of it needs the slate owner's token. The
-gate runner waits until the machine has room. Where the command names your
-issue, it also counts the run against the budget above and holds it while the
-slate's ceiling of full gates is reached. While it waits, change nothing in
-the tree. An exit status of 124 or 125 with a `gate-runner:` line means that
-the gate did not start: report BLOCKED with that line, unless it says that the
+The command is complete and runs as printed: add nothing and leave nothing
+out, and never start that gate with `task` directly. No step of it needs the
+slate owner's token. The gate runner waits until the machine has room, counts
+the run against the budget above and holds it while the slate's ceiling of
+full gates is reached; it reads all of that from the record of your run. While
+it waits, change nothing in the tree. The gate passed only when the runner
+ends 0. On any other ending read the runner's last `gate-runner:` line, which
+says what happened, and report BLOCKED with that line, unless it says that the
 budget is spent after a green gate, where the next paragraph applies. What
 every ending means, and the two commands the orchestrator has for it, is stated
 once, in `dev-flow-support/SKILL.md` § "Starting a gate".
