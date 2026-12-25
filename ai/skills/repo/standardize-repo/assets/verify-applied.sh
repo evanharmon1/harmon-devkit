@@ -154,7 +154,20 @@ if [ "$renovate_only" -eq 0 ]; then
     # below; we do NOT duplicate the linters here.
     if [ -f Taskfile.yml ] || [ -f Taskfile.yaml ]; then
         if have task; then
-            if ! task verify; then
+            # `task verify` is a heavy gate. Where the dev-flow skills' gate
+            # runner travels beside this skill (vendored: two directories up;
+            # in the source repository: three), the gate starts through it
+            # and waits until the machine has room. Where it is not found, or
+            # there is no node, the gate starts directly, as it always did.
+            gate_runner=""
+            for candidate in "$(dirname "$reconcile_probe")/../../dev-flow-support/assets/gate-runner.mjs" \
+                "$(dirname "$reconcile_probe")/../../../universal/dev-flow-support/assets/gate-runner.mjs"; do
+                if [ -z "$gate_runner" ] && [ -f "$candidate" ]; then gate_runner=$candidate; fi
+            done
+            if [ -n "$gate_runner" ] && have node; then
+                node "$gate_runner" run verify ||
+                    err "'task verify' failed (started through the gate runner, whose lines above say whether the gate ran)"
+            elif ! task verify; then
                 err "'task verify' failed"
             fi
         else

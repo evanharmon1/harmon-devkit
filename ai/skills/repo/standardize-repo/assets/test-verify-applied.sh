@@ -1213,5 +1213,91 @@ class RulesetAudit(unittest.TestCase):
         self.assertIn('SKIP: ruleset audit', self.run_audit())
 
 
+# The repository's own gate is a heavy one. Where the dev-flow skills' gate
+# runner travels beside this skill, the gate starts through it; elsewhere it
+# starts directly (harmon-devkit#2541). The section runs as written, against a
+# stand-in `task` and a stand-in runner that record how they were called.
+gate_start = source.split("# ── 1. The repo's own gate", 1)[1]
+gate_start = "# ── 1. The repo's own gate" + gate_start.split('# ── 2. AGENTS.md is canonical', 1)[0]
+
+
+class GateStart(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.target = self.root / 'target'
+        self.target.mkdir()
+        (self.target / 'Taskfile.yml').write_text("version: '3'\n")
+        self.calls = self.root / 'calls'
+        self.bin = self.root / 'bin'
+        self.bin.mkdir()
+        task = self.bin / 'task'
+        task.write_text('#!/bin/sh\necho "task $*" >>"$CALLS"\nexit "${TASK_EXIT:-0}"\n')
+        task.chmod(0o755)
+
+    def skill(self, layout):
+        # The path of a file beside verify-applied.sh, in one of three layouts:
+        # vendored (skills/<skill>/assets), source (skills/<category>/<skill>/assets,
+        # the runner under skills/universal) or none (no runner anywhere).
+        skills = self.root / layout
+        assets = skills.joinpath(*(['repo'] if layout == 'source' else []), 'standardize-repo', 'assets')
+        assets.mkdir(parents=True)
+        if layout != 'none':
+            runner = skills.joinpath(*(['universal'] if layout == 'source' else []),
+                                     'dev-flow-support', 'assets', 'gate-runner.mjs')
+            runner.parent.mkdir(parents=True)
+            runner.write_text('import { appendFileSync } from "node:fs";\n'
+                              'appendFileSync(process.env.CALLS, `runner ${process.argv.slice(2).join(" ")} in ${process.cwd()}\\n`);\n'
+                              'process.exit(Number(process.env.RUNNER_EXIT ?? 0));\n')
+        return assets / 'reconcile-probe.sh'
+
+    def run_gate(self, probe, node=True, **extra):
+        if node:
+            path = str(self.bin) + os.pathsep + os.environ['PATH']
+        else:
+            # A PATH without node: the stand-in task and what the section itself calls.
+            for name in ('bash', 'dirname'):
+                (self.bin / name).symlink_to(shutil.which(name))
+            path = str(self.bin)
+        env = dict(os.environ, PATH=path, CALLS=str(self.calls), **extra)
+        result = subprocess.run([shutil.which('bash'), '-c', 'set -euo pipefail\nfail=0\n'
+                                 'reconcile_probe="$1"\n'
+                                 'have() { command -v "$1" >/dev/null 2>&1; }\n'
+                                 'err() { echo "FAIL: $*" >&2; fail=1; }\n'
+                                 + gate_start + '\nexit "$fail"\n', 'verify-applied', str(probe)],
+                                cwd=self.target, env=env, text=True, capture_output=True)
+        calls = self.calls.read_text() if self.calls.exists() else ''
+        return result, calls
+
+    def test_a_runner_beside_the_skill_starts_the_gate(self):
+        for layout in ('vendored', 'source'):
+            with self.subTest(layout=layout):
+                self.calls.unlink(missing_ok=True)
+                result, calls = self.run_gate(self.skill(layout))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(calls, f'runner run verify in {self.target.resolve()}\n')
+
+    def test_a_failing_gate_through_the_runner_fails_the_check(self):
+        result, calls = self.run_gate(self.skill('vendored'), RUNNER_EXIT='3')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("FAIL: 'task verify' failed (started through the gate runner", result.stderr)
+        self.assertEqual(calls, f'runner run verify in {self.target.resolve()}\n')
+
+    def test_without_a_runner_the_gate_starts_directly(self):
+        probe = self.skill('none')
+        result, calls = self.run_gate(probe)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls, 'task verify\n')
+        result, calls = self.run_gate(probe, TASK_EXIT='1')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("FAIL: 'task verify' failed\n", result.stderr)
+
+    def test_without_node_the_gate_starts_directly(self):
+        result, calls = self.run_gate(self.skill('vendored'), node=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls, 'task verify\n')
+
+
 unittest.main()
 PY_TEST
