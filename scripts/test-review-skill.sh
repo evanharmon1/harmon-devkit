@@ -125,8 +125,9 @@ echo "==> review names the one tool that may judge a change to the governing fil
 for text in "**Only the merge base's own tools judge a change to" 'worktree add --detach <dir> <merge base>' \
     'only the trusted start protects' 'run `node <governing-engine> --run <record> --stage' \
     'run the exit command again with the same engine copy' 'start it from the same copy' \
-    "the operator's pinned copy from outside every checkout" \
-    "always run from the default branch's own checkout"; do
+    "the operator's pinned copy from outside every" \
+    "from the default branch's checkout; run the second in the lane's worktree" \
+    "a refusal by the merge base's own tool"; do
     grep -Fq -- "$text" "$skill" || fail "review governing-engine contract is missing: $text"
 done
 if grep -Fq 'dev-flow-exit.sh --run' "$skill"; then

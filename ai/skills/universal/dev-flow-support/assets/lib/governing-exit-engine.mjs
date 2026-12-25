@@ -51,7 +51,9 @@ export function requireGoverningTool({ runDir, laneRoot, head, toolDir, supplied
 
   const touches = 'this change touches the policy, the registry or a dev-flow-support package'
   const held = changes(git(laneRoot, 'hash-object', '-t', 'tree', '/dev/null').out, base, PACKAGES)
+  // A directory with the engine but not its reader is a leftover, no package.
   const packages = held.filter(({ path }) => `/${path}`.endsWith(`/dev-flow-support/assets/${ENGINE}`)).map(({ path }) => path.slice(0, -ENGINE.length))
+    .filter((dir) => held.some(({ path }) => path === `${dir}devflow-policy.mjs`))
   if (packages.length === 0) {
     const [tool, lane] = [toolDir, laneRoot].map((dir) => git(dir, 'rev-parse', '--path-format=absolute', '--is-inside-work-tree', '--git-common-dir'))
     if (!lane.ok || (!tool.ok && !/not a git repository \(or any/.test(tool.why))) refuse(`the checkout of ${toolDir} cannot be identified: ${tool.why || lane.why}`)

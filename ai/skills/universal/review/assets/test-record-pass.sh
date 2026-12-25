@@ -2951,6 +2951,15 @@ const converging = kit.openRun('convergence', rogue);
     kit.g('worktree', 'add', '-q', lane, run.branch);
     run.refused(`the lane's checkout: ${label}`, NOT_BASE, join(lane, SOURCE));
   }
+  // A leftover directory that holds only the engine is no package to match.
+  const spare = makeRepo('leftover', { main: (skills) => {
+    honest('leftover')(skills);
+    mkdirSync(join(skills, '../../../old', SUPPORT), { recursive: true });
+    cpSync(join(skills, ENGINE), join(skills, '../../../old', ENGINE));
+  } });
+  const reader = spare.openRun('reader', changed('devflow-policy.mjs'));
+  reader.refused('another reader beside a leftover engine', NOT_BASE, spare.outside(reader.branch));
+  accepted('the real package beside a leftover engine', reader, spare.trusted, 'leftover');
   const run = kit.openRun('uncommitted', rogue), edited = join(root, 'edited');
   kit.g('worktree', 'add', '-q', '--detach', edited, kit.base);
   changed('dev-flow-exit.mjs')(join(edited, SOURCE));
