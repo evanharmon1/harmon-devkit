@@ -1094,6 +1094,38 @@ assert.equal(gate.status, 0, `readiness gate over a clean un-adjudicated round: 
 assert.equal(JSON.parse(gate.stdout.trim().split('\n').at(-1)).status, 'pass')
 console.log('PASS: the readiness gate passes a clean integration round that has no adjudication and no evidence marker')
 
+// harmon-devkit#1474: the gate requires the run's rendered policy disclosure.
+// The driver publishes it from a body that had none, the gate accepts exactly
+// those bytes, and on a draft the remedy its hold names does clear it.
+{
+  const w = fixture()
+  assert.doesNotMatch(w.github().pr.body, /dev-flow:begin:policy-disclosure/)
+  expect(w.drive(w.result('collection-clean-stable-head')), 0, 'progress', 'a handoff from a body without the policy disclosure')
+  assert.match(w.github().pr.body, /<!-- dev-flow:begin:policy-disclosure -->[\s\S]*?<!-- dev-flow:end:policy-disclosure -->/)
+  const check = () => {
+    const r = spawnSync('bash', [join(integrate, 'readiness-gate.sh'), 'check', '--repo', 'example/repo', '--pr', String(w.PR), '--head', w.head, '--record', w.dir,
+      '--integration-cap', '0', '--remediation-cap', '5', '--integrator-result', join(w.dir, 'passes/integration-r1-integrator.json')], { cwd: w.repo, env: w.env, encoding: 'utf8' })
+    return { rc: r.status, ...JSON.parse(r.stdout.trim().split('\n').at(-1)) }
+  }
+  const passes = (label) => { const c = check(); assert.deepEqual([c.rc, c.condition], [0, 'ready'], `${label}: ${c.detail}`) }
+  const held = (label) => { const c = check(); assert.deepEqual([c.rc, c.condition], [2, 'policy-disclosure-unproven'], `${label}: ${c.detail}`); return c.detail }
+  // Run the publish command the message names, exactly as written.
+  const publishAsNamed = (detail) => w.sh('bash', detail.split('run ').at(-1).split(' '))
+  passes('the published section')
+
+  w.edit((d) => { d.pr.body = d.pr.body.replace(/<!-- dev-flow:begin:policy-disclosure -->[\s\S]*?<!-- dev-flow:end:policy-disclosure -->/, '## Policy disclosure\n\nby hand') })
+  publishAsNamed(held('a hand-written section'))
+  passes('after the named publish')
+
+  w.edit((d) => { d.pr.body += '\n<!-- dev-flow:begin:policy-disclosure -->\n' })
+  const unpaired = held('a stray marker')
+  assert.match(unpaired, /remove every such marker with gh pr edit, then run /)
+  w.edit((d) => { d.pr.body = d.pr.body.replace(/<!-- dev-flow:(begin|end):policy-disclosure -->/g, '') })
+  publishAsNamed(unpaired)
+  passes('after the markers were removed and the named publish run')
+  console.log('PASS: the driver publishes the policy disclosure the gate requires, and the remedies the hold names clear it')
+}
+
 // The writer admits a later pass only once the earlier round has its
 // adjudication document, so a second pass over an un-adjudicated clean round
 // is refused; the owner's (empty) adjudication is recorded and evidenced.
@@ -1519,7 +1551,14 @@ const setupCodexClean = (fx, { policy = shipToml, touch = 'other.txt', content =
   fx.write('integration-review-capture', '--state', stateFile, '--authority-kind', 'attach')
   const checkOut = fx.sh('bash', [checker, 'check', '--state', stateFile, '--run-id', fx.runId, '--repo-dir', fx.repo, '--actor-id', String(ACTOR), '--timeout-min', '10'])
   assert.match(checkOut, /"status":"clean"/)
+  carryDisclosure(fx)
   return { stateFile, codex, now, touch, content }
+}
+// The checker-only path renders nothing into the body, so its fixtures carry
+// the policy disclosure a lane publishes when it opens the PR (#1474).
+const carryDisclosure = (fx) => {
+  const disclosure = fx.sh('bash', [join(support, 'render-dev-flow.sh'), 'policy-disclosure', '--record', fx.dir])
+  fx.edit((d) => { d.pr.body += `\n<!-- dev-flow:begin:policy-disclosure -->\n${disclosure}\n<!-- dev-flow:end:policy-disclosure -->\n` })
 }
 const addBehindCatchup = (fx, { touch = 'other.txt', content = 'base update\n', extraCommitFile, extraCommitContent } = {}) => {
   git(fx.repo, 'switch', '-q', 'main')
@@ -1622,6 +1661,22 @@ console.log('PASS: original reviewed head promotes via promote.sh (exit 20), Rul
   assert.ok(b.record().interventions.some((i) => i.note.includes('integration-review-authority v1 carry ')), 'carry authority captured in run.json')
 }
 console.log('PASS: behind queue head with byte-identical diff catches up, waits CI, carries verdict, re-gates and promotes')
+
+// harmon-devkit#1474: the checker-only path publishes nothing, so a body
+// without the disclosure is held before promotion, and the named publish
+// clears it.
+{
+  const nd = fixture({ policy: shipToml })
+  const { stateFile } = setupCodexClean(nd)
+  nd.edit((d) => { d.pr.body = `Refs #${nd.issueNum}\n` })
+  const args = ['--promote', '--codex-state', stateFile, '--codex-repo-dir', nd.repo, '--wait-seconds', '10', '--interval-seconds', '1']
+  const held = expect(nd.drive(null, args), 2, 'terminal-blocker', 'checker-only promotion of a body without the disclosure')
+  assert.match(held.outcome.next_action.reason, /has no rendered policy-disclosure section; run /)
+  assert.equal(nd.writeCount('ready'), 0)
+  nd.sh('bash', held.outcome.next_action.reason.split('run ').at(-1).split(' '))
+  expect(nd.drive(null, args), 20, 'handoff-complete', 'checker-only promotion after the named publish')
+}
+console.log('PASS: the checker-only path holds a body without the policy disclosure and promotes once it is published')
 
 // 6. Behind queue head: non-identical catch-up (carry exits 17) and carry=fresh owe a cycle, never promote.
 for (const [label, policyText, opts] of [
@@ -2062,6 +2117,7 @@ console.log('PASS: R2 Finding 3 final checker check stops on late finding with n
   sc.sh('bash', [checker, 'attach', '--state', stateFile, '--trigger-id', '200'])
   sc.edit((d) => { d.reactions = { 200: [{ id: 901, content: '+1', created_at: now, user: codex }] } })
   sc.write('integration-review-capture', '--state', stateFile, '--authority-kind', 'attach')
+  carryDisclosure(sc)
   assert.match(sc.sh('bash', [checker, 'check', '--state', stateFile, '--run-id', sc.runId, '--repo-dir', codexClone, '--actor-id', String(ACTOR), '--timeout-min', '10']), /"status":"clean"/)
   sc.sh(process.execPath, [writer, 'checker-cycle-receipt', '--owner-token', sc.token, '--slate', sc.slate, '--session', 'fixture', '--run-id', sc.runId, '--state', stateFile, '--repo-dir', codexClone])
 

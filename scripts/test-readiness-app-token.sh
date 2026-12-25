@@ -106,6 +106,10 @@ What/why prose.
 
 
 - task verify
+
+<!-- dev-flow:begin:policy-disclosure -->
+rigor: `standard` (`test`) → challenge ≤100, review ≤100, integration 100, remediation 100, min_rounds 1
+<!-- dev-flow:end:policy-disclosure -->
 BODY
 }
 

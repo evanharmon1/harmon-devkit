@@ -78,6 +78,7 @@
 #   codex-asset-freshness-unknown, finder-asset-freshness-unknown,
 #   merge-state-stale,
 #   integration-exit-indeterminate, integration-record-unbound,
+#   policy-disclosure-unproven,
 #   checker-fast-path-unavailable, usage                     (indeterminate)
 #
 # A pass's cycle_evidence names the evidence kind (integrator-result or
@@ -2719,6 +2720,42 @@ UNKNOWN | "")
     indeterminate merge-state-unknown "GitHub stopped reporting mergeability while the gate was comparing — re-poll briefly"
     ;;
 esac
+
+# 13. The run's rendered policy disclosure (harmon-devkit#1474), checked last.
+# The block carries no run id or digest, so only a fresh rendering of --record
+# proves it is this run's and current. Markers are counted as `publish` counts
+# them: one raw begin and one raw end, in that order. CR is ignored.
+command -v gitleaks >/dev/null 2>&1 ||
+    indeterminate policy-disclosure-unproven "gitleaks is not installed on this host — render-dev-flow.sh needs it to render the run's policy disclosure"
+if ! disclosure="$("$render_dev_flow" policy-disclosure --record "$record_dir" 2>/dev/null)"; then
+    disclosure="$("$render_dev_flow" policy-disclosure --record "$record_dir" 2>&1 >/dev/null)" || true
+    indeterminate policy-disclosure-unproven "cannot render the run's policy disclosure: $disclosure"
+fi
+disclosure_begin='<!-- dev-flow:begin:policy-disclosure -->'
+disclosure_end='<!-- dev-flow:end:policy-disclosure -->'
+disclosure_state="$(jq -r --arg open "$disclosure_begin" --arg close "$disclosure_end" --arg block "$disclosure" '
+  (.body | gsub("\r"; "")) as $body
+  | ($body | indices($open)) as $b | ($body | indices($close)) as $e
+  | if ($b | length) == 0 and ($e | length) == 0 then "missing"
+    elif ($b | length) != 1 or ($e | length) != 1 or $b[0] > $e[0] then "unpaired"
+    elif $body | contains($open + "\n" + $block + "\n" + $close) then "current"
+    else "different" end' <<<"$final")" ||
+    indeterminate malformed-data "cannot read the policy disclosure in the PR body"
+if [ "$disclosure_state" != current ]; then
+    if [ "$require_draft" = 1 ]; then
+        disclosure_remedy="run $render_dev_flow publish --record $record_dir --repo $repo --pr $pr --head $head --sections policy-disclosure"
+        # publish refuses a body whose markers are repeated or unpaired.
+        [ "$disclosure_state" != unpaired ] || disclosure_remedy="remove every such marker with gh pr edit, then $disclosure_remedy"
+    else
+        disclosure_remedy="publish refuses a promoted PR, so use gh pr edit to leave exactly one section in the body: a '$disclosure_begin' line, then the output of $render_dev_flow policy-disclosure --record $record_dir, then a '$disclosure_end' line"
+    fi
+    case "$disclosure_state" in
+    missing) disclosure_detail="the PR body has no rendered policy-disclosure section" ;;
+    unpaired) disclosure_detail="the PR body has more than one policy-disclosure section, or a marker without its pair" ;;
+    *) disclosure_detail="the PR body's policy-disclosure section is not the run's current one" ;;
+    esac
+    indeterminate policy-disclosure-unproven "$disclosure_detail; $disclosure_remedy"
+fi
 
 if [ "$require_draft" = 1 ]; then
     verdict_condition=ready
