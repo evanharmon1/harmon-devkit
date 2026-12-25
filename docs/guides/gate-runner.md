@@ -260,6 +260,10 @@ the outer one, and it leaves no slot record of its own.
   kill -TERM -- -<pgid>
   ```
 
+- **After a stop signal the slot is free as soon as `task` has ended.** A
+  command that the gate started can still be cleaning up then, and a gate that
+  waits may start beside it. That is the stated choice: a process that a gate
+  leaves behind cannot hold the room. Memory and load still see it.
 - A slot whose owner died is freed by the kernel. No process id and no clock
   is involved. A slot record that cannot be read blocks admission for as long
   as someone holds it, and the runner names the file.
@@ -279,8 +283,9 @@ the outer one, and it leaves no slot record of its own.
   container it belongs to would settle this; it is an addition to the slot
   record that later work can make.
 - Under a memory limit the kept share is a share of that limit, not of the
-  machine. A container with a limit therefore does not see that the machine
-  around it is short of memory.
+  machine. A container with a limit does read the machine's available memory,
+  but it keeps only that smaller share free, so a gate can start in it on a
+  machine that is short of memory.
 - macOS is untested. It has neither `/proc` nor, by default, `flock`, so the
   runner would report memory, load and processors as unread and take no slots.
   Its test prints one SKIP line there.

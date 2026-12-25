@@ -527,6 +527,20 @@ ended "$launched"
 [ ! -e "$STUB_DIR/ran" ] || fail "a gate started after a stop signal had ended the lock helper"
 [ "$(find "$gates/slots" -type f ! -name '*.held' | wc -l)" -eq 1 ] || fail "the runner left a file of its own beside the held slot"
 let_go
+# The same where the helper is first called for the nested check, and with
+# another stop signal than TERM: a hangup. The variable names a file, so the
+# runner asks the helper whether somebody holds it.
+fresh
+: >"$tmp/some-slot.json"
+: >"$STUB_DIR/delay-flock"
+DEVFLOW_GATE_SLOT="$tmp/some-slot.json" PATH="$tmp/slow-flock:$PATH" launch helper-nested run check
+wait_for "the lock helper of the nested check" test -e "$STUB_DIR/flock-waiting"
+kill -HUP -- "-$launched"
+ended "$launched"
+[ "$ended_status" -eq 129 ] || fail "a hangup that ended the lock helper of the nested check ended the runner $ended_status, not by the signal: $(cat "$tmp/helper-nested.err")"
+! said helper-nested.err "admitted check" || fail "the runner went on to admit its gate after a hangup had ended the lock helper of the nested check"
+! said helper-nested.err "runs inside the slot" || fail "the runner took a helper that a hangup had ended for a held slot"
+[ ! -e "$STUB_DIR/ran" ] || fail "a gate started after a hangup had ended the lock helper"
 pass "a stop signal that also ends the lock helper ends the runner by that signal, with no gate and no file left"
 
 # While the runner still waits for room there is no gate to stop: it ends by
