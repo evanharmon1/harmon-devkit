@@ -3,6 +3,9 @@
 # Forwards engine statuses 0, 20, 21, 22 (capped escalation), and 25 (capped
 # advance). Returns 2 on usage, validation, or indeterminate failure, 23 when
 # awaiting adjudication, and 24 when awaiting finder slots.
+# Trusted copy: never start this from the lane's checkout. For a change to the
+# policy, the registry or the dev-flow-support package it runs only as the merge
+# base's own copy (dev-flow-support/assets/lib/governing-exit-engine.mjs).
 set -euo pipefail
 asset_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 node --input-type=module - "$asset_dir" "$@" <<'JS'
@@ -100,6 +103,8 @@ try {
   }
   // Preflight policy/engine inputs with that engine's own sibling reader,
   // before any receipt. A supplied governing closure governs this read too.
+  const { requireGoverningTool } = await import(pathToFileURL(join(support, 'lib/governing-exit-engine.mjs')).href);
+  requireGoverningTool({ runDir: directory, laneRoot: lane.repoRoot, head, toolDir: support, supplied: o['exit-engine'] && resolve(root, o['exit-engine']) });
   const engine = o['exit-engine'] ? realpathSync(resolve(root, o['exit-engine'])) : join(support, 'dev-flow-exit.mjs');
   const reader = await import(pathToFileURL(join(dirname(engine), 'devflow-policy.mjs')).href);
   const rigor = o.rigor ?? read(join(directory, 'policy.json')).rigor.level;
