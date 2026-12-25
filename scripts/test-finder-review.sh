@@ -502,6 +502,7 @@ moved_bin="$tmp/moved-bin"
 moved_flag="$tmp/moved-digest-fails"
 moved_ran="$tmp/moved-finder-ran"
 moved_status_flag="$tmp/moved-status-fails"
+moved_head_flag="$tmp/moved-head-fails"
 moved_pid="$tmp/moved-runner-pid"
 moved_tmpdir="$tmp/moved-tmpdir"
 moved_held="$tmp/moved-held"
@@ -537,6 +538,10 @@ case " \$* " in
         exit 128
     fi
     if [ -n "\${MOVED_STATUS_FAILS:-}" ]; then : >"$moved_status_flag"; fi
+    if [ -n "\${MOVED_HEAD_FAILS:-}" ]; then : >"$moved_head_flag"; fi
+    ;;
+" rev-parse --quiet --verify HEAD ")
+    if [ -n "\${MOVED_SCOPE_HEAD_FAILS:-}" ]; then exit 128; fi
     ;;
 " status --porcelain "*)
     if [ -e "$moved_status_flag" ]; then
@@ -545,6 +550,10 @@ case " \$* " in
     fi
     ;;
 " rev-parse --verify HEAD ")
+    if [ -e "$moved_head_flag" ]; then
+        echo 'simulated git failure' >&2
+        exit 128
+    fi
     case "\${MOVED_EARLY:-}" in
     file) printf 'early\n' >"$moved/src/early.txt" ;;
     commit) "$(command -v git)" -C "$moved" commit -q --allow-empty -m 'test: moved early' ;;
@@ -558,7 +567,7 @@ chmod +x "$moved_bin/git"
 moved_reset() { # [clean] — the dirty tree every case starts from, or none
     git -C "$moved" reset -q --hard "$moved_head"
     git -C "$moved" clean -qffdx
-    rm -f "$moved_flag" "$moved_status_flag" "$moved_ran" "$moved_held" "$moved_tmpdir"/finder-answer.*
+    rm -f "$moved_flag" "$moved_status_flag" "$moved_head_flag" "$moved_ran" "$moved_held" "$moved_tmpdir"/finder-answer.*
     [ "${1:-}" = clean ] || {
         printf 'changed\n' >"$moved/src/app.txt"
         printf 'notes\n' >"$moved/src/notes.txt"
@@ -662,6 +671,20 @@ moved_reset clean
 MOVED_STATUS_FAILS=1 moved_run 0 :
 moved_unread 'a status read that fails after the digest'
 [ ! -e "$moved_ran" ] || fail "the finder ran although the status could not be compared"
+moved_reset
+MOVED_HEAD_FAILS=1 moved_run 0 : --uncommitted
+moved_unread 'a second read of HEAD that fails'
+[ ! -e "$moved_ran" ] || fail "the finder ran although HEAD could not be compared"
+moved_reset
+MOVED_SCOPE_HEAD_FAILS=1 moved_run 0 : --uncommitted
+moved_unread 'a first read of HEAD that fails'
+[ ! -e "$moved_ran" ] || fail "the finder ran although HEAD was not read with the scope"
+moved_reset
+git -C "$moved" symbolic-ref HEAD refs/heads/unborn
+moved_run 0 : --uncommitted
+git -C "$moved" symbolic-ref HEAD refs/heads/topic
+moved_unread 'a repository without a commit'
+[ ! -e "$moved_ran" ] || fail "the finder ran in a repository without a commit"
 
 moved_reset
 MOVED_EARLY=file moved_run 0 : --uncommitted

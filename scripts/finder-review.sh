@@ -582,7 +582,8 @@ esac
 # A pass over the working tree (no target flag, or --uncommitted) is bound to
 # the tree's content and not only to HEAD (harmon-devkit#811): digested here and
 # again after the finder, whose answer is held until the two match. The status
-# is digested too, so staging alone refuses, the safe side. Not seen: an edit
+# is digested too, so staging that changes it refuses, the safe side; content
+# that is only staged is not part of what the finder reads. Not seen: an edit
 # made and undone between two looks. Nor further edits inside an already dirty
 # submodule, reachable only for a gitlink that .gitmodules does not name.
 worktree_digest() {
@@ -601,7 +602,7 @@ tree_before=
 held_answer=
 if [ "$dry_run" != 1 ] && { [ -z "$target_kind" ] || [ "$target_kind" = uncommitted ]; }; then
     tree_before="$(worktree_digest)" && seen_head="$(git rev-parse --verify HEAD)" &&
-        seen_status="$(git_status_porcelain)" || refuse_unread_tree
+        seen_status="$(git_status_porcelain)" && [ -n "$scope_head" ] || refuse_unread_tree
     [ "$seen_head" = "$scope_head" ] && [ "$seen_status" = "$review_status" ] || refuse_moved_tree
 fi
 
