@@ -260,9 +260,13 @@ fails, an answer `jq` cannot read, or an order other than the two
   starts when the trigger is created, so posting during CI would consume the
   reviewer's promised post-CI response window.
 - **`with-push`** — after the primary rollup probe succeeds, request the
-  review with the push: reserve and trigger without waiting for CI, and settle CI alongside the cycle. Both still have
+  review with the push: reserve and trigger without waiting for CI. Both still have
   to end green and terminal-clean before the orchestrator's readiness gate
-  passes; only the ordering changed.
+  passes; only the ordering changed. That probe only proves access: keep nothing
+  from it. Read CI **once**, after §4 and before §5: the rollup, the classifier
+  and the mapping below, on this head. One read, never a poll: a pending check
+  stays `ci-pending`. A failed read leaves `checks_json='[]'` and is never
+  `clean`: `pending`, which §7 names `read-failed`.
 
 `after-ci-first` is not a third order: on the PR's first head (no remediation
 push yet) it answers `after-ci`, and on every head a remediation push produced
@@ -469,9 +473,8 @@ order is `after-ci` and its `checks_ready` is not `true`**, skip this whole
 section. Report `codex_cycle: null` and move to §5 — under `after-ci`,
 triggering before CI settles would spend the reviewer's promised post-CI
 response window on an incomplete head, exactly what §3 already refuses to
-reserve for. Under `with-push` an unsettled — or failed — `checks_ready` is
-no reason to skip: the review is requested with the push, and CI is settled
-alongside it.
+reserve for. Under `with-push` CI is never a reason to skip: the review is
+requested with the push.
 
 When the completed `after-ci` read instead reports a terminal failed or
 cancelled **required** check, report a `status: "blocked"` diagnostic carrying
@@ -597,10 +600,11 @@ exactly the delay `with-push` exists to remove. So split the two halves: for
 this head, run every configured finder's reserve → read → trigger sequence
 first — codex-cloud's exactly as below, each other finder's as "Per-finder
 cycles" gives it — and only then poll each one's `check` to its own terminal
-result. Each finder's sequence is still its own non-chainable steps with its
-own exit checks, and one finder's refusal posts nothing for that finder
-without stopping the others. With codex-cloud alone, or under an `after-ci`
-order, nothing changes: drive the cycle exactly as written.
+result. Run each finder's reservation block as its own tool call: a non-zero
+exit ends that call only. Trigger nothing for that finder, note its slug and
+exit code for §9, **run the next finder's block**, then poll the triggered
+ones (exit 19 still stops the pass). With codex-cloud alone, or under an
+`after-ci` order, nothing changes: drive the cycle exactly as written.
 
 **Compare the persisted `.run_id` with this run's before reusing any state.**
 Same-head attached state from ANOTHER run (or from before run scoping, which
@@ -1088,6 +1092,9 @@ surfaces, and verdict mode from the trusted registry rather than needing
 explicit `--actor-id`:
 
 ```bash
+slug="<finder slug>"
+repo="<owner/repo>"
+helper="<installed integrate skill directory resolved in §2>/assets/check-codex-cloud-review.sh"
 state_finder="$(git rev-parse --git-path "integrate-$slug/$repo/<n>.json")"
 reserve_args=(--state "$state_finder" --repo "$repo" --pr <n> \
     --head "<head>" --attempt 1 --finder "$slug" --run-id "<run id>" \
@@ -1105,6 +1112,7 @@ pr_now="$(gh pr view <n> --repo "$repo" --json state,isDraft,headRefOid)" || exi
 jq -e --arg head "<head>" \
     '.state == "OPEN" and .isDraft == true and .headRefOid == $head' \
     <<<"$pr_now" >/dev/null || exit
+echo "RESERVED $slug <head>"
 ```
 
 `review_trigger` covers every PR-side finder alike: §3's `order` decides when

@@ -10302,6 +10302,84 @@ per_finder_text="$(sed -n "${per_finder_line},\$p" "$integrator_md")"
 grep -Fq 'these triggers are posted together with' <<<"$per_finder_text" ||
     fail "the per-finder section must point back to the trigger-all-first rule"
 
+# harmon-devkit#1430: a refused reservation ends its own recipe only, so the
+# other finder is still triggered. Both reservation blocks are taken from the
+# agent file and each runs in its own shell, as the with-push paragraph says.
+echo "==> with-push: one finder's refused reservation still leaves the other to trigger"
+agent_bash_block() { # $1 a token only one ```bash block holds
+    awk -v token="$1" '
+        /^ *```bash$/ { block = ""; inside = 1; next }
+        /^ *```$/ && inside { if (index(block, token)) { printf "%s", block; found++ } inside = 0; next }
+        inside { block = block $0 "\n" }
+        END { exit found != 1 }
+    ' "$integrator_md"
+}
+codex_reserve_block="$(agent_bash_block 'release_after_margin() {')" ||
+    fail "could not extract the codex-cloud reservation block from $integrator_md"
+finder_reserve_block="$(agent_bash_block 'state_finder="$(git rev-parse')" ||
+    fail "could not extract the per-finder reservation block from $integrator_md"
+recipe_tmp="${test_tmp}/refused-finder"
+recipe_assets="${recipe_tmp}/project/skills/integrate/assets"
+recipe_log="${recipe_tmp}/reserved.log"
+recipe_head=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+mkdir -p "$recipe_assets" "${recipe_tmp}/bin"
+git init -q "${recipe_tmp}/repo"
+cat >"${recipe_assets}/check-codex-cloud-review.sh" <<'STUB'
+#!/usr/bin/env bash
+finder=codex-cloud
+while [ "$#" -gt 0 ]; do
+    [ "$1" != --finder ] || finder="$2"
+    shift
+done
+echo "reserve $finder" >>"$RECIPE_LOG"
+[ "$finder" != "$REFUSE_FINDER" ] || exit 2
+STUB
+cat >"${recipe_tmp}/bin/gh" <<STUB
+#!/usr/bin/env bash
+echo '{"state":"OPEN","isDraft":true,"headRefOid":"$recipe_head"}'
+STUB
+chmod +x "${recipe_assets}/check-codex-cloud-review.sh" "${recipe_tmp}/bin/gh"
+run_reserve_recipe() { # $1 the block, $2 the finder whose reservation is refused
+    local run="$1"
+    run="${run//<project-dir>\/<skills-dir>/${recipe_tmp}/project/skills}"
+    run="${run//<installed integrate skill directory resolved in §2>/${recipe_tmp}/project/skills/integrate}"
+    run="${run//<finder slug>/coderabbit-cloud}"
+    run="${run//<owner\/repo>/example/repo}"
+    run="${run//<n>/7}"
+    run="${run//<head>/$recipe_head}"
+    (cd "${recipe_tmp}/repo" &&
+        PATH="${recipe_tmp}/bin:$PATH" RECIPE_LOG="$recipe_log" REFUSE_FINDER="$2" \
+            bash -c "$run" 2>&1)
+}
+for refused in codex-cloud coderabbit-cloud; do
+    : >"$recipe_log"
+    codex_rc=0
+    codex_out="$(run_reserve_recipe "$codex_reserve_block" "$refused")" || codex_rc=$?
+    finder_rc=0
+    finder_out="$(run_reserve_recipe "$finder_reserve_block" "$refused")" || finder_rc=$?
+    if [ "$refused" = codex-cloud ]; then
+        refused_rc=$codex_rc refused_out=$codex_out other_rc=$finder_rc other_out=$finder_out
+        other_line="RESERVED coderabbit-cloud $recipe_head"
+    else
+        refused_rc=$finder_rc refused_out=$finder_out other_rc=$codex_rc other_out=$codex_out
+        other_line="RESERVED $recipe_head"
+    fi
+    [ "$refused_rc" -eq 2 ] && ! grep -Fq RESERVED <<<"$refused_out" ||
+        fail "a refused $refused reservation must end its recipe unreserved: rc=$refused_rc $refused_out"
+    [ "$other_rc" -eq 0 ] && grep -Fxq "$other_line" <<<"$other_out" ||
+        fail "the other finder must still reach its trigger when $refused is refused: rc=$other_rc $other_out"
+    [ "$(sort "$recipe_log" | tr '\n' ' ')" = 'reserve coderabbit-cloud reserve codex-cloud ' ] ||
+        fail "each recipe must reserve its own finder once: $(cat "$recipe_log")"
+done
+# What the agent does after that non-zero exit is prose, so it is pinned.
+trigger_all_text="$(sed -n "${trigger_all_line},/^\$/p" "$integrator_md" | tr '\n' ' ')"
+for required in 'as its own tool call: a non-zero exit ends that call only.' \
+    'Trigger nothing for that finder, note its slug and exit code for §9' \
+    "**run the next finder's block**, then poll the triggered ones"; do
+    grep -Fq "$required" <<<"$trigger_all_text" ||
+        fail "the with-push paragraph must carry on past a refused finder: missing '$required'"
+done
+
 # integration-r1-codex-cloud-3: attempt-1 state written before review_trigger
 # existed records none; it ran today's serial order, so it reads as after-ci.
 echo "==> an attempt-2 retry against pre-review_trigger state is accepted as after-ci"
@@ -11040,6 +11118,99 @@ for (const [label, edit, trigger, head, before, after, verdict, incomplete, kind
   assert.equal(payload.collection.next_action.kind, kind, `${label}: next action`)
 }
 console.log(`collection step reproduces ${fixtures.length} fixtures and bounds ${rows.length} unbound snapshots: PASS`)
+NODE
+
+# harmon-devkit#1430: under with-push CI is read once, after the review, so CI
+# that settled green meanwhile lets the same pass report clean. Whether an agent
+# waits to read is prose (pinned below); what one read then yields is run here,
+# with the mapping and the collection step taken from the agent file.
+echo "==> with-push: CI is read once, after the cycles, and only green reads clean"
+node --input-type=module - "$repo_root" "$test_tmp" <<'NODE'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import path from 'node:path'
+import { spawnSync } from 'node:child_process'
+const [repo, scratch] = process.argv.slice(2)
+const agent = fs.readFileSync(path.join(repo, 'ai/agents/integrator.md'), 'utf8')
+const withPush = agent.split('- **`with-push`** — after the primary rollup probe succeeds')[1]
+  ?.split('\n\n')[0].replace(/\s+/g, ' ')
+for (const required of [
+  'That probe only proves access: keep nothing from it.',
+  'Read CI **once**, after §4 and before §5',
+  'One read, never a poll: a pending check stays `ci-pending`.',
+  "A failed read leaves `checks_json='[]'` and is never `clean`",
+]) assert.ok(withPush?.includes(required), `the with-push order must say: ${required}`)
+
+function snippet(token) {
+  const matches = [...agent.matchAll(/^ *```sh\n([\s\S]*?)^ *```/gm)].filter((block) => block[1].includes(token))
+  assert.equal(matches.length, 1, `one executable snippet containing ${token}`)
+  return matches[0][1]
+}
+const mapping = snippet('checks_json="$(jq -ce')
+const collect = snippet('.payload.collection = {')
+const skillDir = path.join(scratch, 'ci-read-skill')
+fs.mkdirSync(path.join(skillDir, 'assets'), { recursive: true })
+fs.writeFileSync(path.join(skillDir, 'assets/gh-ro.sh'), `#!/usr/bin/env bash
+case "$*" in
+*check-runs*) echo '[{"check_runs":[{"id":11,"details_url":"job-url","html_url":"job-url"}]}]' ;;
+*) echo '[[]]' ;;
+esac
+`, { mode: 0o755 })
+const validator = path.join(repo, 'ai/skills/universal/dev-flow-support/assets/validate-result-schemas.mjs')
+const fixture = JSON.parse(fs.readFileSync(path.join(repo,
+  'ai/schemas/fixtures/result.integrator.schema/valid/collection-clean-stable-head.json'), 'utf8'))
+delete fixture.payload.collection
+const out = path.join(scratch, 'ci-read.json')
+
+// The §3 mapping over one rollup read; null is a read that failed.
+function mapped(bucket, status) {
+  const run = spawnSync('bash', ['-euc', `${mapping.replaceAll('<head>', fixture.head)}\nprintf '%s' "$checks_json"`], {
+    encoding: 'utf8',
+    env: {
+      ...process.env, skill_dir: skillDir, repo: 'example/repo',
+      checks: bucket === null ? '' : JSON.stringify([{ name: 'build', bucket, link: 'job-url' }]),
+      classification: JSON.stringify({ status, required_contexts: ['build'], required_ids: ['11'] }),
+    },
+  })
+  return run.status === 0 ? JSON.parse(run.stdout) : null
+}
+const validate = () => spawnSync(process.execPath, [validator, 'envelope', out], { encoding: 'utf8' })
+function collected(checks, verdict) {
+  const doc = structuredClone(fixture)
+  doc.payload.checks = checks
+  doc.payload.verdict = verdict
+  if (verdict !== 'clean') delete doc.payload.applied_dispositions
+  fs.writeFileSync(out, JSON.stringify(doc))
+  const run = spawnSync('bash', ['-euc', collect.replaceAll('<collection trigger from your brief>', 'stage-entry')], {
+    encoding: 'utf8',
+    env: { ...process.env, out_file: out, snapshot_head: doc.head, activity_before: 'a'.repeat(64), activity_after: 'a'.repeat(64) },
+  })
+  assert.equal(run.status, 0, run.stderr || run.stdout)
+  return JSON.parse(fs.readFileSync(out, 'utf8')).payload
+}
+function summary(payload) {
+  return [payload.verdict, payload.collection.incomplete, payload.collection.next_action.kind]
+}
+
+const green = mapped('pass', 'pass')
+assert.deepEqual(green, [{ name: 'build', bucket: 'pass', run_id: '11', required: true }])
+assert.deepEqual(summary(collected(green, 'clean')), ['clean', [], 'continue'], 'green after the review reads clean')
+assert.equal(validate().status, 0, validate().stdout)
+
+const pending = mapped('pending', 'indeterminate')
+assert.deepEqual(summary(collected(pending, 'clean')), ['pending', ['ci-pending'], 'wait'], 'still pending stays ci-pending')
+assert.equal(validate().status, 0, validate().stdout)
+
+collected(mapped('fail', 'fail'), 'clean')
+assert.notEqual(validate().status, 0, 'a required failure is never clean')
+assert.match(validate().stdout + validate().stderr, /build is required but has bucket/)
+
+assert.equal(mapped(null, 'indeterminate'), null, 'a failed rollup read maps nothing')
+assert.deepEqual(summary(collected([], 'pending')), ['pending', ['read-failed'], 'wait'], 'a failed read names read-failed')
+assert.equal(validate().status, 0, validate().stdout)
+collected([], 'clean')
+assert.notEqual(validate().status, 0, 'no checks read is never clean')
+console.log('with-push single CI read reaches clean, ci-pending, a refused required failure and read-failed: PASS')
 NODE
 
 echo "==> checker freshness refuses a stale ancestor for integrate assets"
