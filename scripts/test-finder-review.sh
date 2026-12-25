@@ -503,6 +503,7 @@ moved_flag="$tmp/moved-digest-fails"
 moved_ran="$tmp/moved-finder-ran"
 moved_status_flag="$tmp/moved-status-fails"
 moved_head_flag="$tmp/moved-head-fails"
+moved_resolving="$tmp/moved-resolving"
 moved_pid="$tmp/moved-runner-pid"
 moved_tmpdir="$tmp/moved-tmpdir"
 moved_held="$tmp/moved-held"
@@ -548,6 +549,15 @@ case " \$* " in
         echo 'simulated git failure' >&2
         exit 128
     fi
+    # The resolver's status read is the first of the run.
+    if [ -n "\${MOVED_SCOPE_COMMIT:-}" ] && [ ! -e "$moved_resolving" ]; then
+        : >"$moved_resolving"
+        "$(command -v git)" -C "$moved" commit -q --allow-empty -m 'test: moved while resolving'
+    fi
+    ;;
+" diff --no-ext-diff --ignore-submodules=none HEAD ")
+    # The first read of the diff the finder is handed.
+    if [ -n "\${MOVED_LATE:-}" ]; then printf 'moved\n' >"$moved/src/app.txt"; fi
     ;;
 " rev-parse --verify HEAD ")
     if [ -e "$moved_head_flag" ]; then
@@ -567,7 +577,8 @@ chmod +x "$moved_bin/git"
 moved_reset() { # [clean] — the dirty tree every case starts from, or none
     git -C "$moved" reset -q --hard "$moved_head"
     git -C "$moved" clean -qffdx
-    rm -f "$moved_flag" "$moved_status_flag" "$moved_head_flag" "$moved_ran" "$moved_held" "$moved_tmpdir"/finder-answer.*
+    rm -f "$moved_flag" "$moved_status_flag" "$moved_head_flag" "$moved_resolving" "$moved_ran" "$moved_held" \
+        "$moved_tmpdir"/finder-answer.*
     [ "${1:-}" = clean ] || {
         printf 'changed\n' >"$moved/src/app.txt"
         printf 'notes\n' >"$moved/src/notes.txt"
@@ -698,6 +709,17 @@ moved_reset clean
 MOVED_EARLY=commit moved_run 0 :
 moved_refused 'a commit between a clean no-flag scope and the digest'
 [ ! -e "$moved_ran" ] || fail "the finder ran over a manifest missing that commit"
+
+# The two orderings: HEAD is read before the scope is resolved, and the digest
+# is taken before the diff is collected.
+moved_reset
+MOVED_SCOPE_COMMIT=1 moved_run 0 : --uncommitted
+moved_refused 'a commit while the scope is resolved'
+[ -e "$moved_resolving" ] || fail "no commit was made while the scope was resolved, so the case proves nothing"
+moved_reset
+MOVED_LATE=1 moved_run 0 : --uncommitted
+moved_refused 'an edit between the digest and the diff'
+[ "$(cat "$moved/src/app.txt")" = moved ] || fail "the edit before the diff never happened, so the case proves nothing"
 
 # The answer is held in a file under TMPDIR: there during the pass, gone after
 # it however the pass ends.
