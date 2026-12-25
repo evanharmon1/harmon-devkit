@@ -60,7 +60,8 @@
 //     3  resolved, but cross-validation was indeterminate, or the issue's
 //        derived Tier could not be computed where it decides the implementer.
 //        A valid schema v3 policy still exits 3 (harmon-devkit#2261):
-//        its output is the `orchestration` and `run` scopes, every value a
+//        its output is the `orchestration` and `run` scopes plus the `batch`
+//        and `batch_pr` blocks (harmon-devkit#2266), every value a
 //        { value, source } pair, and full registry cross-validation and tier
 //        offsets are not resolved yet (see resolveV3). Its gate tables are
 //        resolved (harmon-devkit#2265, see resolveV3Gates): a target the
@@ -2257,7 +2258,8 @@ export function resolveV2(doc, opts = {}) {
 }
 
 // ---------------------------------------------------------------------------
-// v3 resolution: the orchestration and run scopes (harmon-devkit#2261)
+// v3 resolution: the orchestration and run scopes (harmon-devkit#2261), with
+// the batch and batch_pr blocks (#2266)
 // ---------------------------------------------------------------------------
 //
 // A schema v3 file resolves by scope (specs/dev-flow-v3.md § "Scopes"):
@@ -3990,8 +3992,9 @@ function applyGateBudgetOverrides(resolved, opts = {}) {
 
 export function resolvePolicy(doc, opts = {}) {
   const governing = resolveGoverningPolicy(doc, opts);
-  // A v3 resolution is its own two-scope shape (resolveV3); the v2 tier and
-  // finder steps below do not apply to it.
+  // A v3 resolution is its own shape (resolveV3): the orchestration and run
+  // scopes and the batch and batch_pr blocks. The v2 tier and finder steps
+  // below do not apply to it.
   if (governing.policy_schema_version === V3_POLICY_SCHEMA_VERSION) return governing;
   const resolved = applyGateBudgetOverrides(applyTierInputs(governing, opts), opts);
   if (resolved.stages.integration.finder !== undefined) resolved.finder_repository = structuredClone(resolved.stages.integration.finder);
