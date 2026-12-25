@@ -602,7 +602,7 @@ cycles" gives it — and only then poll each one's `check` to its own terminal
 result. Run each finder's reservation block as its own tool call: a non-zero exit ends that call only. Trigger nothing
 for that finder, note its slug and exit code for §9, **run the next finder's block**, then poll the triggered ones; a
 required finder left out is a missing cycle: `status=blocked`, never verdict `clean` ("Per-finder cycles"). After
-`PR CHANGED`, run no further finder's block, but poll those already triggered. Exit 19 stops the pass. With codex-cloud
+`PR CHANGED`, or a `reserve` exit 2 naming a closed PR or a moved head, run no further finder's block, but poll those already triggered. Exit 19 stops the pass. With codex-cloud
 alone, or under an `after-ci` order, nothing changes: drive the cycle exactly as written.
 
 **Compare the persisted `.run_id` with this run's before reusing any state.**
@@ -1165,7 +1165,7 @@ from its own `check_out`, the same way `codex_cycle` is built for codex-cloud.
 
 ## 5. Find what still needs a reply
 
-Under `with-push` with `checks_ready` not `true`, section 3's second CI read comes now, before anything below.
+Under `with-push`, section 3's second CI read, where section 3 asks for it, comes now, before anything below.
 **Read the review-activity fingerprint immediately before this section's
 fetch, every time you run it** (harmon-devkit#1897). §7's final snapshot
 compares it with a second read, so the value that counts is the one taken

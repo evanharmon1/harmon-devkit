@@ -10398,15 +10398,14 @@ $finder_check_block" '')"
     fail "the per-finder check block must run alone against its finder's state: $(cat "$recipe_log")"
 grep -Fxq 'exit=10 {"detail":"a\nb"}' <<<"$check_block_out" ||
     fail "the per-finder check block must print the checker's exit code and answer: $check_block_out"
-trigger_commands="$(grep -o '`[^`]*gh-write-broker.sh [a-z-]* --finder [^`]*`' "$integrator_md" | tr -d '`')"
-[ "$(wc -l <<<"$trigger_commands")" -eq 2 ] ||
-    fail "expected the two per-finder trigger commands: $trigger_commands"
-while IFS= read -r trigger_command; do
+for kind_command in review-comment:trigger requested-reviewer:request-review; do
+    trigger_command="$(sed -n "/^- \*\*\`${kind_command%:*}\` finders\*\*/,/^\$/p" "$integrator_md" |
+        grep -o '`[^`]*gh-write-broker.sh [a-z-]* --finder [^`]*`' | tr -d '`')" || trigger_command=
     : >"$recipe_log"
     run_recipe "$trigger_command" '' >/dev/null
-    [ "$(cat "$recipe_log")" = "$(cut -d' ' -f2 <<<"$trigger_command") --finder coderabbit-cloud --repo example/repo --pr 7" ] ||
-        fail "a trigger command must run in a fresh shell: $(cat "$recipe_log")"
-done <<<"$trigger_commands"
+    [ "$(cat "$recipe_log")" = "${kind_command#*:} --finder coderabbit-cloud --repo example/repo --pr 7" ] ||
+        fail "a ${kind_command%:*} finder must trigger with ${kind_command#*:} in a fresh shell: $(cat "$recipe_log")"
+done
 # A closed or promoted pull request, or a moved head, says so and reserves no
 # line, in either block: the paragraph below stops further finders on it. The
 # codex-cloud block releases a moved head's reservation first; an old
@@ -10432,7 +10431,7 @@ for required in 'as its own tool call: a non-zero exit ends that call only.' \
     'Trigger nothing for that finder, note its slug and exit code for §9' \
     "**run the next finder's block**, then poll the triggered ones" \
     'a required finder left out is a missing cycle: `status=blocked`, never verdict `clean`' \
-    "After \`PR CHANGED\`, run no further finder's block, but poll those already triggered." \
+    "After \`PR CHANGED\`, or a \`reserve\` exit 2 naming a closed PR or a moved head, run no further finder's block, but poll those already triggered." \
     'Exit 19 stops the pass.'; do
     grep -Fq "$required" <<<"$trigger_all_text" ||
         fail "the with-push paragraph must carry on past a refused finder: missing '$required'"
@@ -11199,7 +11198,7 @@ for (const required of [
   'After anything else (pending, `fail`, a failed read, a changed pull request) keep the first result and go on.',
 ]) assert.ok(withPush?.includes(required), `the with-push order must say: ${required}`)
 assert.ok(agent.split('## 5. Find what still needs a reply\n\n')[1]
-  ?.startsWith("Under `with-push` with `checks_ready` not `true`, section 3's second CI read comes now, before anything below.\n"),
+  ?.startsWith("Under `with-push`, section 3's second CI read, where section 3 asks for it, comes now, before anything below.\n"),
   '§5 must open by sending a with-push pass to the second CI read')
 
 function snippet(token) {
