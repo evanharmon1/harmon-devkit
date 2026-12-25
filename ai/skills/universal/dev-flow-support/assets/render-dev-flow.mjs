@@ -628,6 +628,15 @@ function validatePolicyShape(policy, file) {
   if (policy.disclosures !== undefined) {
     if (!Array.isArray(policy.disclosures)) fail(`${file}: disclosures, if present, must be an array`)
     for (const d of policy.disclosures) validateDisclosureEntry(d, file)
+    // A gate disclosure states the value the policy resolved. One that names
+    // another value would publish it in the pull request body (harmon-devkit#2541).
+    for (const d of policy.disclosures) {
+      if (d.code !== 'gate-budget-override') continue
+      const resolved = d.setting === 'full_gate_runs' ? policy.rounds.full_gate_runs : policy.gates?.max_concurrent_full_gates
+      if (d.value !== String(resolved)) {
+        fail(`${file}: disclosures[] gate-budget-override states ${d.setting} = ${d.value}, but the policy resolved ${resolved ?? 'no value'}`)
+      }
+    }
   }
   // harmon-devkit#942: the reader's per-finder (model, effort, source) triple.
   // Optional — projections from older readers, or resolved without a

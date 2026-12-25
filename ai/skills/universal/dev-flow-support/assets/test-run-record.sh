@@ -4764,6 +4764,34 @@ if grep -qE 'Closes #12|<!-- end' "$tmp/pinned-disclosure.md"; then fail "a pin 
     fail "the gate budget is not disclosed exactly once: $(cat "$tmp/pinned-disclosure.md")"
 grep -qF 'gate full_gate_runs overridden to 1' "$tmp/pinned-disclosure.md" || fail "the disclosed gate budget is not the current one"
 pass "a lane's operator pins render in its policy disclosure, with only the current gate budget"
+
+# harmon-devkit#2541: a policy file whose gate disclosure was taken out after
+# resolution does not pass the plan comparison. The profile holds the pin of
+# its current budget, and the file has to state it itself.
+acquire stripped-lane alice --issues 336
+PLAN_REVIEWER_TIER=economy write_plan stripped-lane 336:run-stripped-lane
+node --input-type=module - "$writer" "$state/slates/stripped-lane/plan.json" "$tmp/pinned-policy.json" "$tmp/stripped-policy.json" <<'NODE'
+import { readFileSync, writeFileSync } from 'node:fs'
+const [writer, file, budgetFile, strippedFile] = process.argv.slice(2)
+process.argv[1] = file
+const { chainDigest, planPolicy } = await import(writer)
+const policy = JSON.parse(readFileSync(budgetFile))
+writeFileSync(strippedFile, JSON.stringify({ ...policy, disclosures: policy.disclosures.filter((entry) => entry.code !== 'gate-budget-override') }))
+const document = JSON.parse(readFileSync(file))
+const revision = document.revisions[0]
+revision.plan.policy = { ...revision.plan.policy, caps: { ...revision.plan.policy.caps, full_gate_runs: 1 },
+  operator_pins: planPolicy(policy, { operatorPins: [] }).operator_pins }
+revision.digest = chainDigest({ seq: revision.seq, plan: revision.plan, at: revision.at, reason: revision.reason }, revision.prev_digest)
+writeFileSync(file, JSON.stringify(document))
+NODE
+expect_refused "a policy file without the profile's gate disclosure" "does not state the gate disclosures of the lane profile" \
+    bash -c 'cd "$1" && node "$2" lane-init --slate stripped-lane --session alice --owner-token "$3" --lane l336 --policy "$4" --at 2026-01-01T00:00:00Z' \
+    _ "$repo" "$writer" "$(token_for stripped-lane)" "$tmp/stripped-policy.json"
+[ ! -e "$state/runs/run-stripped-lane/run.json" ] || fail "a refused policy file still created the run"
+(cd "$repo" && node "$writer" lane-init --slate stripped-lane --session alice \
+    --owner-token "$(token_for stripped-lane)" --lane l336 --policy "$tmp/pinned-policy.json" --at 2026-01-01T00:00:00Z) >/dev/null
+[ -e "$state/runs/run-stripped-lane/run.json" ] || fail "the policy file that states its gate disclosure was refused"
+pass "a policy file that no longer states the profile's gate disclosure does not pass the plan comparison"
 node --input-type=module - "$writer" "$state/slates/pinned-lane/plan.json" "$state/runs/run-pinned-lane/policy.json" <<'NODE'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'

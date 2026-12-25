@@ -1434,7 +1434,8 @@ function decisionWrite(command, args) {
       if (next === lane.run_id || document.revisions.some(({ plan }) => [...plan.lanes, ...(plan.retained_lanes ?? []).map((entry) => entry.lane)].some((entry) => entry.run_id === next)) || pathExists(join(root, 'runs', next))) throw new Refusal('replacement requires a fresh unused run_id')
       if (!plan.lane_profiles) throw new Refusal('replacement requires complete lane_profiles')
       if (!args.policy) throw new UsageError('--policy is required (resolved-policy JSON)')
-      const policy = readPlanPolicy(args.policy, plan.lane_profiles.find((entry) => entry.lane === lane.lane).policy.operator_pins)
+      // The new resolution states its own gate values: a gate pin of the profile it replaces would keep a superseded one.
+      const policy = readPlanPolicy(args.policy, plan.lane_profiles.find((entry) => entry.lane === lane.lane).policy.operator_pins.filter((pin) => !GATE_PIN.test(pin)))
       lane.run_id = next
       // A new run starts with the same effective fence, including prior expansions.
       if (lane.expansions.length) lane.fence = effectiveFence(lane)
