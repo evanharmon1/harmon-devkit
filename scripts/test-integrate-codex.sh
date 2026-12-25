@@ -10336,9 +10336,10 @@ while [ "$#" -gt 0 ]; do
 done
 if [ "$command" = check ]; then
     echo "check $state" >>"$RECIPE_LOG"
-    echo '{"verdict":"findings"}'
+    printf '%s\n' '{"detail":"a\nb"}'
     exit 10
 fi
+[ "$command" != release ] || exit 0
 echo "reserve $finder" >>"$RECIPE_LOG"
 [ "$finder" != "$REFUSE_FINDER" ] || exit 2
 STUB
@@ -10346,12 +10347,12 @@ cat >"${recipe_tmp}/bin/gh" <<'STUB'
 #!/usr/bin/env bash
 echo "$RECIPE_PR"
 STUB
-cat >"${recipe_tmp}/bin/gh-write-broker.sh" <<'STUB'
+cat >"${recipe_assets}/gh-write-broker.sh" <<'STUB'
 #!/usr/bin/env bash
 echo "$*" >>"$RECIPE_LOG"
 STUB
 chmod +x "${recipe_assets}/check-codex-cloud-review.sh" "${recipe_tmp}/bin/gh" \
-    "${recipe_tmp}/bin/gh-write-broker.sh"
+    "${recipe_assets}/gh-write-broker.sh"
 recipe_open_pr='{"state":"OPEN","isDraft":true,"headRefOid":"'"$recipe_head"'"}'
 recipe_pr="$recipe_open_pr"
 run_recipe() { # $1 the block, $2 the finder whose reservation is refused
@@ -10390,12 +10391,14 @@ done
 # Every later per-finder step is a tool call of its own too: nothing is left
 # over from the reservation's shell.
 : >"$recipe_log"
-check_block_out="$(run_recipe "$finder_check_block" '')"
+# xpg_echo stands in for a shell whose echo rewrites backslashes, as zsh's does.
+check_block_out="$(run_recipe "shopt -s xpg_echo
+$finder_check_block" '')"
 [ "$(cat "$recipe_log")" = 'check .git/integrate-coderabbit-cloud/example/repo/7.json' ] ||
     fail "the per-finder check block must run alone against its finder's state: $(cat "$recipe_log")"
-grep -Fxq 'exit=10 {"verdict":"findings"}' <<<"$check_block_out" ||
+grep -Fxq 'exit=10 {"detail":"a\nb"}' <<<"$check_block_out" ||
     fail "the per-finder check block must print the checker's exit code and answer: $check_block_out"
-trigger_commands="$(grep -o '`gh-write-broker.sh [a-z-]* --finder [^`]*`' "$integrator_md" | tr -d '`')"
+trigger_commands="$(grep -o '`[^`]*gh-write-broker.sh [a-z-]* --finder [^`]*`' "$integrator_md" | tr -d '`')"
 [ "$(wc -l <<<"$trigger_commands")" -eq 2 ] ||
     fail "expected the two per-finder trigger commands: $trigger_commands"
 while IFS= read -r trigger_command; do
@@ -10405,14 +10408,22 @@ while IFS= read -r trigger_command; do
         fail "a trigger command must run in a fresh shell: $(cat "$recipe_log")"
 done <<<"$trigger_commands"
 # A closed or promoted pull request, or a moved head, says so and reserves no
-# line: the paragraph below makes that a stop for the whole pass.
+# line, in either block: the paragraph below stops further finders on it. The
+# codex-cloud block releases a moved head's reservation first; an old
+# reserved_at keeps that release from waiting.
+recipe_state="${recipe_tmp}/repo/.git/integrate-codex/example/repo/7.json"
+mkdir -p "$(dirname "$recipe_state")"
+printf '{"reserved_at":"2000-01-01T00:00:00Z","head":"%s"}\n' "$recipe_head" >"$recipe_state"
 for recipe_pr in "${recipe_open_pr/OPEN/CLOSED}" "${recipe_open_pr/true/false}" \
     "${recipe_open_pr/$recipe_head/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb}"; do
-    changed_rc=0
-    changed_out="$(run_recipe "$finder_reserve_block" '')" || changed_rc=$?
-    [ "$changed_rc" -ne 0 ] && ! grep -Fq RESERVED <<<"$changed_out" &&
-        grep -Fxq 'PR CHANGED: trigger nothing more' <<<"$changed_out" ||
-        fail "a changed pull request must stop with its line ($recipe_pr): rc=$changed_rc $changed_out"
+    for changed_block in "$finder_reserve_block" "$codex_reserve_block"; do
+        changed_rc=0
+        changed_out="$(run_recipe "$changed_block" '')" || changed_rc=$?
+        [ "$changed_rc" -ne 0 ] && ! grep -Fq RESERVED <<<"$changed_out" &&
+            grep -Fxq 'PR CHANGED: trigger nothing more' <<<"$changed_out" ||
+            fail "a changed pull request must stop with its line ($recipe_pr): rc=$changed_rc $changed_out"
+    done
+    [ "$changed_rc" -eq 2 ] || fail "the codex-cloud mismatch must still exit 2: rc=$changed_rc $changed_out"
 done
 recipe_pr="$recipe_open_pr"
 # What the agent does after that non-zero exit is prose, so it is pinned.
@@ -10420,8 +10431,9 @@ trigger_all_text="$(sed -n "${trigger_all_line},/^\$/p" "$integrator_md" | tr '\
 for required in 'as its own tool call: a non-zero exit ends that call only.' \
     'Trigger nothing for that finder, note its slug and exit code for §9' \
     "**run the next finder's block**, then poll the triggered ones" \
-    'a required finder left out is a missing cycle, `blocked` and never clean' \
-    'Exit 19, or a PR not open, draft and on this head, stops the pass instead.'; do
+    'a required finder left out is a missing cycle: `status=blocked`, never verdict `clean`' \
+    "After \`PR CHANGED\`, run no further finder's block, but poll those already triggered." \
+    'Exit 19 stops the pass.'; do
     grep -Fq "$required" <<<"$trigger_all_text" ||
         fail "the with-push paragraph must carry on past a refused finder: missing '$required'"
 done
@@ -11166,11 +11178,11 @@ for (const [label, edit, trigger, head, before, after, verdict, incomplete, kind
 console.log(`collection step reproduces ${fixtures.length} fixtures and bounds ${rows.length} unbound snapshots: PASS`)
 NODE
 
-# harmon-devkit#1430: under with-push CI is read again after the review, so CI
-# that settled green meanwhile lets the same pass report clean. Which read
+# harmon-devkit#1430: under with-push CI that was not green before the review is
+# read again after it, so CI that turned green meanwhile reads clean. Which read
 # counts is prose (pinned below); what that read then yields is run here, with
 # the mapping and the collection step taken from the agent file.
-echo "==> with-push: a second CI read replaces the first, and only green reads clean"
+echo "==> with-push: only a green second CI read replaces a first that was not green"
 node --input-type=module - "$repo_root" "$test_tmp" <<'NODE'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -11181,12 +11193,13 @@ const agent = fs.readFileSync(path.join(repo, 'ai/agents/integrator.md'), 'utf8'
 const withPush = agent.split('- **`with-push`** — after the primary rollup probe succeeds')[1]
   ?.split('\n\n')[0].replace(/\s+/g, ' ')
 for (const required of [
-  "After §4 and before §5, run this section's read, classifier and mapping once more on this head.",
-  'When the classifier answers `pass` or `fail`, that whole result (`checks_json`, `failed_required`, `checks_ready`) replaces the first;',
-  'otherwise (a failed read, or CI still pending) change nothing and wait no longer.',
+  'Only when that first read left `checks_ready` not `true`: after §4 and before §5,',
+  'run the primary rollup read, classifier and mapping once more on this head, never the permission fallback, and wait for nothing.',
+  'Only a classifier `pass` whose rollup was mapped replaces the first result, as a whole.',
+  'After anything else (pending, `fail`, a failed read, a changed pull request) keep the first result and go on.',
 ]) assert.ok(withPush?.includes(required), `the with-push order must say: ${required}`)
 assert.ok(agent.split('## 5. Find what still needs a reply\n\n')[1]
-  ?.startsWith("Under `with-push`, section 3's second CI read comes now, before anything below.\n"),
+  ?.startsWith("Under `with-push` with `checks_ready` not `true`, section 3's second CI read comes now, before anything below.\n"),
   '§5 must open by sending a with-push pass to the second CI read')
 
 function snippet(token) {
@@ -11223,9 +11236,8 @@ function read(bucket, status) {
   })
   return { status, checks: run.status === 0 ? JSON.parse(run.stdout) : null }
 }
-// The replacement rule pinned above.
-const counted = (first, second) =>
-  ['pass', 'fail'].includes(second.status) && second.checks ? second.checks : first.checks
+// The replacement rule pinned above, for a first read that was not green.
+const counted = (first, second) => second.status === 'pass' && second.checks ? second.checks : first.checks
 const validate = () => spawnSync(process.execPath, [validator, 'envelope', out], { encoding: 'utf8' })
 function collected(checks) {
   const doc = structuredClone(fixture)
@@ -11241,21 +11253,26 @@ function collected(checks) {
 }
 
 const pending = read('pending', 'indeterminate')
+const red = read('fail', 'fail')
 const green = read('pass', 'pass')
 assert.deepEqual(green.checks, [{ name: 'build', bucket: 'pass', run_id: '11', required: true }])
-assert.deepEqual(collected(counted(pending, green)), ['clean', [], 'continue'], 'pending then green reads clean')
-assert.equal(validate().status, 0, validate().stdout)
-
-const failed = read(null, 'indeterminate')
-assert.equal(failed.checks, null, 'a failed rollup read maps nothing')
-assert.deepEqual(collected(counted(pending, failed)), ['pending', ['ci-pending'], 'wait'],
-  'pending then a failed read is not clean')
-assert.equal(validate().status, 0, validate().stdout)
-
-collected(counted(green, read('fail', 'fail')))
-assert.notEqual(validate().status, 0, 'green then a required failure is never clean')
-assert.match(validate().stdout + validate().stderr, /build is required but has bucket/)
-console.log('with-push second CI read: clean once green, kept when it fails, never clean on a required failure: PASS')
+for (const first of [pending, red]) {
+  assert.deepEqual(collected(counted(first, green)), ['clean', [], 'continue'], `${first.status} then green reads clean`)
+  assert.equal(validate().status, 0, validate().stdout)
+}
+const unmapped = read(null, 'indeterminate')
+assert.equal(unmapped.checks, null, 'a failed rollup read maps nothing')
+for (const [label, second] of [
+  ['a required failure', red],
+  ['a failed read', unmapped],
+  ['a changed pull request', read('pass', 'indeterminate')],
+  ['a pass that mapped no rollup', read(null, 'pass')],
+]) {
+  assert.deepEqual(collected(counted(pending, second)), ['pending', ['ci-pending'], 'wait'],
+    `pending then ${label} keeps the first result`)
+  assert.equal(validate().status, 0, validate().stdout)
+}
+console.log('with-push second CI read: clean once green, the first result kept otherwise: PASS')
 NODE
 
 echo "==> checker freshness refuses a stale ancestor for integrate assets"
