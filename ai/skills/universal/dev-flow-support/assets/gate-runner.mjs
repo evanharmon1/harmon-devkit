@@ -299,17 +299,16 @@ function refusal(need, machine, ledger, first) {
   }
   // The live readings, which see work that took no slot. Each asks for what
   // the class needs, but never for more than half of the machine: no machine
-  // is ever found all free. A gate also takes off what slots of its own size
-  // or smaller reserve, since gates that start together have not used that
-  // yet. A small gate beside a large one is what the kept share is for.
+  // is ever found all free. Every gate also takes off what all held slots
+  // reserve, since gates that start together have not used that yet. A gate
+  // that already uses what it reserved is counted twice then, on the safe side.
   const { memory_available_mb: available, keep_mb: keep, load1: load, processors } = machine;
   const ask = (key, size) => Math.min(need[key], size / 2);
-  const off = (key) => ledger.held.reduce((sum, slot) => sum + (slot[key] <= need[key] ? slot[key] : 0), 0);
-  if (available !== null && available - off("memory_mb") - ask("memory_mb", capacity.memory_mb) < keep) {
-    return ["memory", `${available} MB are available, ${off("memory_mb")} MB of it count as reserved, the gate asks for ${ask("memory_mb", capacity.memory_mb)} MB and ${keep} MB stay free`];
+  if (available !== null && available - held("memory_mb") - ask("memory_mb", capacity.memory_mb) < keep) {
+    return ["memory", `${available} MB are available, held slots reserve ${held("memory_mb")} MB, the gate asks for ${ask("memory_mb", capacity.memory_mb)} MB and ${keep} MB stay free`];
   }
-  if (load !== null && processors !== null && Math.floor(load) + off("cores") + ask("cores", processors) > processors) {
-    return ["load", `the load is ${load} on ${processors} processor(s), ${off("cores")} reserved core(s) count and the gate asks for ${ask("cores", processors)}`];
+  if (load !== null && processors !== null && Math.floor(load) + held("cores") + ask("cores", processors) > processors) {
+    return ["load", `the load is ${load} on ${processors} processor(s), held slots reserve ${held("cores")} core(s) and the gate asks for ${ask("cores", processors)}`];
   }
   return null;
 }

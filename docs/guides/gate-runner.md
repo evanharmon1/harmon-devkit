@@ -65,7 +65,16 @@ The directory must:
   are kernel file locks. A network share, or a Windows path under WSL, may not
   carry them.
 - be writable by every user that runs gates in it, the `slots` directory
-  inside it included.
+  inside it included. Create both on the host so that every user can use
+  them:
+
+  ```sh
+  install -d -m 1777 /srv/dev-flow-gates /srv/dev-flow-gates/slots
+  ```
+
+  A directory that root made with the usual mode cannot be written by the
+  users in the containers, and the runner then reports best-effort mode and
+  says why.
 - stay in place while a gate runs. Do not remove or remake it then: a runner
   that takes a lock in the new directory does not see the gates that hold
   their locks in the old one.
@@ -114,15 +123,18 @@ asks for and what is taken off:
   the load it is the machine's processors. No machine is ever found all free,
   so a class that fills a small machine can still start on it. The slots are
   not changed by this: they count the full need, so such a class still runs
-  alone.
-- **A gate takes off what slots of its own size or smaller reserve.** Gates
-  that start together have not used what they reserved yet, so it is not
-  free: two heavy gates count each other, and ten light gates do. A gate that
-  already uses what it reserved is counted twice this way, once in the slots
-  and once in the reading, which errs on the safe side. A slot that reserves
-  more than this gate's class needs is not taken off: a light or medium gate
-  does not wait for what a running `verify` reserved and already uses. A small
-  gate beside a large one is what the kept share is for.
+  alone. The price: on a machine below about 22 GB a heavy gate may use up
+  part of the kept share, and below about 13 GB it can start with less
+  memory available than its class says.
+- **Every gate takes off what all held slots reserve.** Gates that start
+  together have not used what they reserved yet, so it is not free, whatever
+  the classes are: a `security` started right after a `verify` waits for what
+  the `verify` reserved. A gate that already uses what it reserved is counted
+  twice this way, once in the slots and once in the reading. That errs on the
+  safe side, and it has a price too: a light gate can wait beside a running
+  `verify` although there is room. The runner is for heavy gates. A light
+  gate, such as `check` or the secret scan, can be started with `task`
+  directly, and nothing requires it to go through the runner.
 
 What that means with nothing held and the default share: the least available
 memory a gate starts with, and the load it starts below.
@@ -146,7 +158,7 @@ numbers.
 
 - Memory comes from `/proc/meminfo` and is lowered to a control group limit
   (version 2) when one applies. Use under a limit is counted without
-  inactive file cache.
+  inactive file cache. Active file cache counts as use.
 - The machine's processors come from `/sys/devices/system/cpu/online`.
 - The cores that count for the slots are the processors of the runner's
   control group, lowered by its CPU quota.
@@ -257,12 +269,15 @@ the outer one, and it leaves no slot record of its own.
   processor set that systemd or another manager puts on a group below that
   root does not lower the memory or the cores the runner counts.
 - Processor affinity set on the runner alone, as with `taskset`, is not read.
-- **Slots are counted against the container's own CPU quota**, also the slots
-  of another container on a shared directory. While one container runs a
-  heavy gate, a container with a quota of four cores starts nothing: the four
-  cores of that slot already fill its own four. Containers without a CPU quota
-  are not affected. A slot that says which container it belongs to would
-  settle this; it is an addition to the slot record that later work can make.
+- **Slots are counted against the container's own CPU quota and memory
+  limit**, also the slots of another container on a shared directory. While
+  one container runs a heavy gate, a container with a quota of four cores
+  starts nothing, because the four cores of that slot already fill its own
+  four. A container limited to 8 GB of memory starts nothing either, because
+  the 8 GiB of that slot already fill what it may count. Containers without a
+  quota or a limit of their own are not affected. A slot that says which
+  container it belongs to would settle this; it is an addition to the slot
+  record that later work can make.
 - macOS is untested. It has neither `/proc` nor, by default, `flock`, so the
   runner would report memory, load and processors as unread and take no slots.
   Its test prints one SKIP line there.
