@@ -25,7 +25,7 @@ import { randomUUID } from "node:crypto";
 import { constants, homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { isV3Policy, resolveV2, resolveV3 } from "./devflow-policy.mjs";
+import { isV3Policy, requireOperatingV2, resolveV2, resolveV3 } from "./devflow-policy.mjs";
 import { parseToml } from "./lib/toml-lite.mjs";
 
 const USAGE =
@@ -135,8 +135,8 @@ function costClass(gate) {
       }
       return assumed("[gates.cost] does not name it");
     }
-    // Only version 2 is read as version 2: any other shape classifies nothing.
-    if (doc.schema_version !== 2) return assumed(`schema version ${JSON.stringify(doc.schema_version)} classifies nothing`);
+    // The reader says what shape the file has: every shape but version 2 is refused here.
+    requireOperatingV2(doc);
     const gates = resolveV2(doc, {}).gates;
     const role = Object.keys(V2_ROLE_CLASS).find((name) => gates[name] === gate);
     return role === undefined ? assumed("no [gates] role names it") : { class: V2_ROLE_CLASS[role], source: `built-in: [gates].${role}` };

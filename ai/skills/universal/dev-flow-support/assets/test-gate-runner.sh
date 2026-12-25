@@ -78,6 +78,12 @@ cp "$fixtures/v3/base.toml" "$tmp/work-v3/.devflow.toml"
 sed 's/^round_docs .*/round_docs = "verify"/' "$fixtures/policy.toml" >"$tmp/work-two-roles/.devflow.toml"
 mkdir "$tmp/work-v4"
 sed 's/^schema_version = 2$/schema_version = 4/' "$fixtures/policy.toml" >"$tmp/work-v4/.devflow.toml"
+mkdir "$tmp/work-text" "$tmp/work-mixed"
+sed 's/^schema_version = 2$/schema_version = "2"/' "$fixtures/policy.toml" >"$tmp/work-text/.devflow.toml"
+{
+    printf 'default_method = "solo"\n'
+    cat "$fixtures/policy.toml"
+} >"$tmp/work-mixed/.devflow.toml"
 printf 'schema_version = \n' >"$tmp/work-broken/.devflow.toml"
 work="$tmp/work-v2"
 
@@ -1348,11 +1354,17 @@ work="$tmp/work-none"
 class_is check "heavy (assumed: no policy file)"
 work="$tmp/work-broken"
 class_is check "heavy (assumed: the policy could not be resolved"
-# Only version 2 is read as version 2: the same tables under another version
-# classify nothing.
+# Only version 2 is read as version 2, and the policy reader says which shape a
+# file has: the same tables under another version, under a version written as
+# a text, or beside a key of an older shape classify nothing.
+not_v2="heavy (assumed: the policy could not be resolved (the operating .devflow.toml is not schema_version 2"
 work="$tmp/work-v4"
-class_is check "heavy (assumed: schema version 4 classifies nothing)"
-class_is verify "heavy (assumed: schema version 4 classifies nothing)"
+class_is check "$not_v2"
+class_is verify "$not_v2"
+work="$tmp/work-text"
+class_is verify "$not_v2"
+work="$tmp/work-mixed"
+class_is verify "heavy (assumed: the policy could not be resolved (the operating .devflow.toml mixes shapes"
 work="$tmp/work-v2"
 pass "the class comes from [gates.cost] or the [gates] roles by own keys, and an unnamed gate is heavy and assumed"
 
