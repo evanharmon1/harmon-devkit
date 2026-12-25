@@ -1084,7 +1084,7 @@ assert.ok(!textProj.watcher.argv.some(arg => /[:=](953|967|999|970)(:|$)/.test(a
 for (const lane of ['lane-903', 'lane-907', 'lane-909']) assert.match(textProj.lanes.find(entry => entry.lane === lane).facts.pr_state.reason, /no pull request address of its number/, lane)
 // Beside a watcher command an ended run whose pull request got no spec is followed by nobody: it is named with that
 // reason, and the board says so on its line, for a capped run as for a promoted one.
-assert.deepEqual(textProj.unwatched.map(entry => [entry.lane, entry.pr.number, entry.reason]), [['lane-907', 967], ['lane-909', 970]].map(entry => [...entry, 'its address is no pull request address of its number']))
+assert.deepEqual(textProj.unwatched.map(entry => [entry.lane, entry.pr.number, entry.reason]), [['lane-907', 967], ['lane-909', 970]].map(entry => [...entry, "its address is no pull request address of its number in the lane's repository"]))
 assert.match(textBoard, /- ended \(capped\) \(#907\): check outcome, in no watcher command — unknown\n/)
 assert.match(textBoard, /- promoted PR #970 \(#909\): live check required, in no watcher command — unknown\n/)
 // The same test compares the repository: alone on its slate, an ended run bound to another repository has no spec either.
@@ -1110,7 +1110,7 @@ seedRun({ repoCtx: textRepo, slateId: 'slate-dot', plan: dottedPlan.revisions[0]
 const dottedProj = loadSlateProjection({ slateId: 'slate-dot', repoRoot: textRepo.repo, now: '2026-12-20T10:00:00Z' })
 assert.deepEqual([dottedProj.blockers.map(entry => `${entry.lane}: ${entry.reason}`), dottedProj.watcher], [['lane.909: lane cannot be represented by watcher spec'], null])
 const awaySeen = awayProj()
-assert.deepEqual([awaySeen.blockers, awaySeen.watcher, awaySeen.unwatched.map(entry => [entry.lane, entry.pr.number, entry.reason])], [[], null, [['lane-911', 971, 'its address is no pull request address of its number']]])
+assert.deepEqual([awaySeen.blockers, awaySeen.watcher, awaySeen.unwatched.map(entry => [entry.lane, entry.pr.number, entry.reason])], [[], null, [['lane-911', 971, "its address is no pull request address of its number in the lane's repository"]]])
 // Items 10 and 14: a bare number and a reference in another case both find the pull request that is known, and
 // the case of a name does not make the slate one of two repositories.
 assert.doesNotMatch(textLinks, /Issue [^\n]*#95[12]:|Acme\/Text|acme\/text#/)

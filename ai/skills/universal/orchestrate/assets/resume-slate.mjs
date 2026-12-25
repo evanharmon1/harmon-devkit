@@ -73,7 +73,7 @@ const sameBinding = (a, b) => a.number === b.number && (!a.url || !b.url || a.ur
 // The pull requests a lane's records bind: one, or the run's and the plan's where they differ. Then neither decides anything.
 const bindings = (run, planned) => run && planned && !sameBinding(run, planned) ? [run, planned] : [run ?? planned].filter(Boolean)
 const DIFFER = 'the plan and the run bind different pull requests'
-const NO_ADDRESS = 'its address is no pull request address of its number'
+const NO_ADDRESS = "its address is no pull request address of its number in the lane's repository"
 // The one test of a binding: a whole pull request address, on the host and in the repository of the lane's issue, for the number it names.
 const usable = (pr, issue) => {
   const match = /^(https?:\/\/[^/\s]+)\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/([1-9][0-9]*)\/?$/.exec(pr?.url ?? '')
