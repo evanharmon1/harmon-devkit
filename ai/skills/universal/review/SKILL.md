@@ -464,19 +464,19 @@ Use the already resolved governing policy and recorded rigor (`--rigor` may
 make it explicit), and pass `--merge-base-policy <file>` or
 `--merge-base-policy-absent` as appropriate. **Start the recorder from a
 default-branch checkout, never the lane's**, and name the lane by its run. When
-the change touches `dev-flow-support/assets/` of the repository the recorder
-runs from, the recorder takes the exit engine from the merge base itself, uses
-that one private copy for verification and for the final exit, and refuses
-`--exit-engine`. It refuses, before any write, when it cannot establish that
-copy or was started from a checkout whose HEAD is not in the default branch.
-That check catches an accident; if a branch deletes it, only the trusted start
-protects. When the merge base holds no engine, `--exit-engine` names the
-operator's pin, from outside the lane's checkout. A merge-base engine that
-refuses a newer record or policy is a blocker: catch the branch up, or ask the
-maintainer when the change itself alters the format.
+the change touches `.devflow.toml`, `agent-registry.json` or a
+`dev-flow-support/assets/` package that holds the engine, the recorder
+takes the exit engine from the merge base itself, uses that one private copy for
+verification and for the final exit, and refuses `--exit-engine`. Before any
+write it refuses when it cannot establish that copy, when that engine cannot
+read the record, or when it was started from a checkout whose HEAD is not in
+the default branch. That last check catches an accident; if a branch deletes it,
+only the trusted start protects. When the merge base holds no engine, start a
+copy from outside the lane's checkout with the operator's pin as `--exit-engine`.
 Carry the same repeatable `--add-finder` / `--select-finder` flags used at
 resolution. The recorder does not establish a policy trust boundary for its
-caller. Public round evidence remains a separate, orchestrator-owned
+caller, who still picks both policy files (harmon-devkit#2469). Public round
+evidence remains a separate, orchestrator-owned
 `assets/post-evidence.sh` publication after the computed exit.
 
 ```sh
@@ -555,7 +555,8 @@ hand, before adjudication, run `node <governing-engine> --run <record> --stage
 --json`, capturing both its status and JSON projection. `<governing-engine>` is
 the merge base's `dev-flow-exit.mjs`, extracted with its whole asset directory
 as `/integrate` § "Integration exit: follow the engine, not memory" does it,
-whenever the change touches that directory; otherwise it is
+whenever the change touches that directory, `.devflow.toml` or
+`agent-registry.json`; otherwise it is
 `dev-flow-support/assets/dev-flow-exit.mjs`. Materialize the trusted history and head map from the feature-owner's
 verified branch state before dispatch; never let a finder supply them. The
 change ledger is per stage — `<record>/history.<stage>.json` for the stage
@@ -930,10 +931,9 @@ resolved stage cap still has headroom. Before dispatch, record it with
 <operator> --instruction "<reason>" --policy <file>` and the usual run and
 owner arguments. Supply exactly one of `--merge-base-policy <file>` with
 the trusted merge-base copy or `--merge-base-policy-absent` when the merge
-base has no policy. Use the same `--repo-root` as
-`record-pass.sh`. This writer does not take the engine from the merge base
-itself: when the change touches it, pass the extracted `<governing-engine>`
-(§ "Verify, adjudicate, publish, exit") as `--exit-engine`. The writer takes rigor from the run's
+base has no policy. Use the same `--repo-root` as `record-pass.sh`. This writer
+does not find the merge base's engine itself: when the merge base governs,
+pass the extracted `<governing-engine>` as `--exit-engine`. It takes rigor from the run's
 `policy.json` and ignores a caller's `--rigor`. It refreshes the ledger and head
 map, then requires the governing engine to confirm convergence of the prior
 round at the current head (§ Stage advance write). A note in

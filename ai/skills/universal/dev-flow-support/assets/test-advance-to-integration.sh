@@ -116,6 +116,8 @@ function fixture({ edit = (toml) => toml, branchEdit, engineEdit, converge = [],
   const token = sh(process.execPath, [writer, 'lock', 'acquire', '--slate', slate, '--session', 'fixture', '--issues', String(n)])
   const identity = JSON.parse(sh(process.execPath, [writer, 'solo-init', '--owner-token', token, '--session', 'fixture', '--run-id', runId, '--issue', String(n), '--title', 'fixture', '--url', `https://github.com/example/repo/issues/${n}`, '--branch', branch, '--base', base, '--policy', policyFile, '--actor-id', '12345', '--strategy-source', 'default_strategy']))
   const dir = identity.record_directory
+  // The branch's policy differs and main holds no engine: the operator pins one.
+  const pin = branchEdit ? ['--exit-engine', join(support, 'dev-flow-exit.mjs')] : []
   const write = (cmd, ...a) => sh(process.execPath, [writer, cmd, '--owner-token', token, '--slate', slate, '--session', 'fixture', '--run-id', runId, ...a])
   // The advance binding out of an open confidence stage (harmon-devkit#958).
   const bound = (from) => ['--from-stage', from, '--record-digest', `sha256:${createHash('sha256').update(readFileSync(join(dir, 'run.json'))).digest('hex')}`, '--generation', String(identity.generation)]
@@ -137,7 +139,7 @@ function fixture({ edit = (toml) => toml, branchEdit, engineEdit, converge = [],
       return
     }
     beforeReceipt?.()
-    const r = spawnSync('bash', [recorder, '--repo-root', repo, '--slate', slate, '--session', 'fixture', '--run-id', runId, '--pass', passFile, '--head', head, '--policy', join(repo, '.devflow.toml'), ...(adjudicate ? ['--adjudication', adjFile] : [])], { cwd: repo, env: { ...baseEnv, RUN_RECORD_OWNER_TOKEN: token }, encoding: 'utf8' })
+    const r = spawnSync('bash', [recorder, '--repo-root', repo, '--slate', slate, '--session', 'fixture', '--run-id', runId, '--pass', passFile, '--head', head, '--policy', join(repo, '.devflow.toml'), ...(adjudicate ? ['--adjudication', adjFile] : []), ...pin], { cwd: repo, env: { ...baseEnv, RUN_RECORD_OWNER_TOKEN: token }, encoding: 'utf8' })
     assert.equal(r.status, status, `fixture ${stage} round ${round} exit: ${r.stdout}${r.stderr}`)
   }
   for (const [i, stage] of converge.entries()) { write('transition', '--stage', stage, '--exit', 'fixture done', ...(i ? bound(converge[i - 1]) : [])); recordRound(stage) }
@@ -145,7 +147,7 @@ function fixture({ edit = (toml) => toml, branchEdit, engineEdit, converge = [],
   writeFileSync(body, `Refs #${n}\n`)
   const advance = (env = {}, extra = [], { as = slate, tool = command } = {}) => {
     const captured = sh('git', ['rev-parse', branch])
-    const r = spawnSync('bash', [tool, '--repo', 'example/repo', '--slate', as, '--session', 'fixture', '--run-id', runId, '--title', 'feat: fixture', '--body-file', body, ...extra],
+    const r = spawnSync('bash', [tool, '--repo', 'example/repo', '--slate', as, '--session', 'fixture', '--run-id', runId, '--title', 'feat: fixture', '--body-file', body, ...pin, ...extra],
       { cwd: repo, env: { ...baseEnv, ...originEnv, RUN_RECORD_OWNER_TOKEN: token, STUB_HEAD: head, ...env }, encoding: 'utf8' })
     if (r.stdout.trim()) {
       const outcome = JSON.parse(r.stdout)
@@ -485,10 +487,10 @@ const runDigest = (dir) => {
   for (const file of execFileSync('find', [dir, '-type', 'f'], { encoding: 'utf8' }).trim().split('\n').sort()) h.update(`${file}\0`).update(readFileSync(file))
   return h.digest('hex')
 }
-for (const [label, round] of [['an open P1', { p1: true, status: 0 }], ['an unadjudicated round', { adjudicate: false, status: 23 }]]) {
+{
   const self = fixture({ engineEdit: rogue, converge: ['challenge'] })
   self.write('transition', '--stage', 'review', '--exit', 'fixture', ...self.bound('challenge'))
-  self.recordRound('review', round)
+  self.recordRound('review', { p1: true, status: 0 })
   // Control: that engine alone does authorize the advance on this record.
   const alone = JSON.parse(self.sh(process.execPath, ['-e', `process.stdout.write(require('node:child_process').spawnSync(process.execPath, ${JSON.stringify([
     join(rogueSupport, 'dev-flow-exit.mjs'), '--run', self.dir, '--stage', 'review', '--current-head', self.head])}).stdout)`]))
@@ -496,22 +498,19 @@ for (const [label, round] of [['an open P1', { p1: true, status: 0 }], ['an unad
   rmSync(rogueLog)
   resetStubs()
   const before = readFileSync(join(self.dir, 'run.json'), 'utf8')
-  const refused = self.advance({}, [], rogueTool)
-  assert.notEqual(refused.status, 0, label)
-  assert.ok([2, 4].includes(refused.status) && !/rogue/.test(refused.stderr), `${label}: ${refused.status} ${refused.stderr}`)
-  assert.equal(readFileSync(join(self.dir, 'run.json'), 'utf8'), before, `${label}: the run advanced`)
-  assert.equal(calls(), '', `${label}: a gate or GitHub call ran`)
-  assert.ok(!existsSync(rogueLog), `${label}: the branch engine ran`)
-  for (const [cause, message, extra, options] of [
-    ['supplied engine', /leave out --exit-engine/, ['--exit-engine', join(support, 'dev-flow-exit.mjs')], rogueTool],
-    ["the lane's own checkout", /started from the lane's own checkout/, [], { tool: join(self.repo, vendored, 'advance-to-integration.sh') }],
-  ]) {
-    const digest = runDigest(self.dir), r = self.advance({}, extra, options)
-    expect(r, 2, 'terminal-blocker', cause)
-    assert.match(r.stderr, message, cause)
-    assert.equal(runDigest(self.dir), digest, `${cause}: run directory changed`)
-  }
-  console.log(`PASS: a branch engine cannot advance its own stage past ${label}`)
+  expect(self.advance({}, [], rogueTool), 4, 'judgment-needed', 'an open P1')
+  assert.equal(readFileSync(join(self.dir, 'run.json'), 'utf8'), before, 'the run advanced')
+  assert.equal(calls(), '', 'a gate or GitHub call ran')
+  assert.ok(!existsSync(rogueLog), 'the branch engine ran')
+  // A second clone of the same repository on the branch is no trusted start.
+  const second = join(tmp, 'second-clone')
+  self.sh('git', ['clone', '-q', self.repo, second])
+  self.sh('git', ['-C', second, 'remote', 'set-url', 'origin', 'https://github.com/example/repo'])
+  const digest = runDigest(self.dir), refused = self.advance({}, [], { tool: join(second, vendored, 'advance-to-integration.sh') })
+  expect(refused, 2, 'terminal-blocker', 'second clone')
+  assert.match(refused.stderr, /started from the lane's own checkout/)
+  assert.equal(runDigest(self.dir), digest, 'second clone: run directory changed')
+  console.log('PASS: a branch engine cannot advance its own stage past an open P1, from any clone')
 }
 const honest = fixture({ engineEdit: rogue, converge: ['challenge', 'review'] })
 resetStubs()

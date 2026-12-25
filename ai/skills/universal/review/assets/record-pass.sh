@@ -4,11 +4,10 @@
 # advance). Returns 2 on usage, validation, or indeterminate failure, 23 when
 # awaiting adjudication, and 24 when awaiting finder slots.
 # Trusted copy: start this from a default-branch checkout, never the lane's.
-# For a change that touches the exit engine, the merge base's engine judges the
-# round and --exit-engine is left out (governing-exit-engine.mjs in
-# dev-flow-support/assets/lib). Started from a checkout whose HEAD is not in the
-# default branch it refuses such a change; that catches an accident, not a
-# branch that deletes the check and not uncommitted edits.
+# For a change to the exit engine's package, the policy or the registry, the
+# merge base's engine judges the round and --exit-engine is left out
+# (dev-flow-support/assets/lib/governing-exit-engine.mjs, which also states what
+# its check of the started copy cannot catch).
 set -euo pipefail
 asset_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 node --input-type=module - "$asset_dir" "$@" <<'JS'
@@ -109,8 +108,11 @@ try {
   const { governingExitEngine } = await import(pathToFileURL(join(support, 'lib/governing-exit-engine.mjs')).href);
   const { engine, clears } = governingExitEngine({ laneRoot: lane.repoRoot, head, toolDir: support, scratch,
     supplied: o['exit-engine'] && resolve(root, o['exit-engine']) });
-  // A refusal by the merge base's engine or reader says what clears it.
-  const judged = (fn) => { try { return fn(); } catch (error) { return fail(`${error.message}${clears}`); } };
+  // A refusal by the merge base's engine or reader says what clears it. Once
+  // this round holds evidence its head is fixed, so a catch-up no longer does.
+  const begun = [...(record.receipts ?? []).map((r) => r.file ?? ''), ...(record.slot_failures ?? []).map((f) => `${f.stage}-r${f.round}-`)].some((f) => f.startsWith(`${stage}-r${round}-`));
+  const early = begun ? clears.after : clears.before;
+  const judged = (fn, clear = early) => { try { return fn(); } catch (error) { return fail(`${error.message}${clear}`); } };
   const reader = await import(pathToFileURL(join(dirname(engine), 'devflow-policy.mjs')).href);
   const rigor = o.rigor ?? read(join(directory, 'policy.json')).rigor.level;
   const policyDoc = judged(() => reader.readBranchPolicy(resolve(root, o.policy)));
@@ -121,7 +123,7 @@ try {
   const resolveStage = reader.resolveStagePolicy ?? reader.resolvePolicy;
   const resolution = judged(() => resolveStage(policyDoc, { rigor, mergeBaseDoc, mergeBasePolicyAbsent: Boolean(o['merge-base-policy-absent']) }));
   const errors = reader.crossValidate(resolution, null, null).filter((e) => !e.startsWith('indeterminate:'));
-  if (errors.length) fail(`policy fails cross-validation: ${errors[0]}${clears}`);
+  if (errors.length) fail(`policy fails cross-validation: ${errors[0]}${early}`);
   const requests = (flag) => extra.filter((_, i) => i % 2 === 1 && extra[i - 1] === flag);
   const selection = reader.applyFinderSelection(resolution, requests('--add-finder'), requests('--select-finder'));
   if (selection.error) fail(`invalid finder selection: ${selection.error}`);
@@ -129,6 +131,15 @@ try {
   // chain. A receipted pass it does not count would block the slot for good.
   const { finder } = envelope.payload, fallbacks = resolution.stages?.[stage]?.finder_fallbacks ?? [];
   if (finder !== slot && !fallbacks.includes(finder)) fail(`finder ${finder} is not a configured ${stage} fallback for slot ${slot} (${fallbacks.join(', ') || 'none'})`);
+  const exitArgs = ['--run', directory, '--stage', stage, '--policy', resolve(root, o.policy), '--rigor', rigor, '--current-head', head, '--repo-root', lane.repoRoot, '--json', ...extra];
+  if (o['merge-base-policy']) exitArgs.push('--merge-base-policy', resolve(root, o['merge-base-policy']));
+  if (o['merge-base-policy-absent']) exitArgs.push('--merge-base-policy-absent');
+  const history = join(directory, `history.${stage}.json`);
+  const runEngine = (...mode) => execute(process.execPath, [engine, ...exitArgs,
+    ...(existsSync(history) ? ['--history', history, '--heads', join(directory, 'heads.json')] : []), ...mode], [0, 20, 21, 22, 25]);
+  // A merge base's engine that cannot read this record says so before the
+  // round's first write. A round that has begun can be undecided, not unread.
+  if (clears.before && !begun) judged(() => runEngine('--verification-only'));
   // All input refusals above precede the first writer invocation. Receipt and
   // adjudication publication, including replay, belong to the shared writer.
   const writer = (command, ...a) => execute(process.execPath, [join(support, 'run-record.mjs'), command, '--slate', o.slate, '--session', o.session, '--run-id', record.run_id, ...a], [0], { ...process.env, RUN_RECORD_OWNER_TOKEN: token });
@@ -145,17 +156,14 @@ try {
     process.exitCode = 24;
   } else {
     writer('ledger', '--stage', stage);
-    const exitArgs = ['--run', directory, '--stage', stage, '--policy', resolve(root, o.policy), '--rigor', rigor, '--current-head', head, '--repo-root', lane.repoRoot, '--history', join(directory, `history.${stage}.json`), '--heads', join(directory, 'heads.json'), '--json', ...extra];
-    if (o['merge-base-policy']) exitArgs.push('--merge-base-policy', resolve(root, o['merge-base-policy']));
-    if (o['merge-base-policy-absent']) exitArgs.push('--merge-base-policy-absent');
     const compute = (verification) => judged(() => {
-      const r = execute(process.execPath, [engine, ...exitArgs, ...(verification ? ['--verification-only'] : [])], [0, 20, 21, 22, 25]);
+      const r = runEngine(...(verification ? ['--verification-only'] : []));
       const projection = JSON.parse(r.stdout);
       if (projection.stage !== stage || typeof projection.reason !== 'string' || !['adjudicate', 'dispatch', 'escalate', 'advance', 'fix-delete-restructure-or-split'].includes(projection.action)) fail('invalid exit projection');
       const rejected = (projection.diagnostics ?? []).filter((d) => d.level === 'reject');
       if (rejected.length) fail(`exit verification rejected retained evidence: ${rejected.map((d) => d.reason).join('; ')}`);
       return { r, projection };
-    });
+    }, clears.after);
     const persist = (name, bytes) => {
       const path = join(directory, name), temporary = `${path}.tmp.${process.pid}`;
       try { writeFileSync(temporary, bytes, { flag: 'wx' }); renameSync(temporary, path); }
