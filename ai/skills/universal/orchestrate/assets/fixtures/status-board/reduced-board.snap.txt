@@ -49,4 +49,5 @@ Needs you:
 - ended (capped) (#104): check outcome — https://github.com/acme/demo/issues/104
 - see the card (#108) — https://github.com/acme/demo/issues/108
 - promoted PR #303 (#103): live check required — https://github.com/acme/demo/pull/303
+- unwatched PR #307 (#107): no lane entry carries it, watch it yourself — https://github.com/acme/demo/pull/307
 - stalled, usage and pane-prompt cards are not known: no watcher is known to run, arm it

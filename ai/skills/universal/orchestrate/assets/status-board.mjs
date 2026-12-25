@@ -112,9 +112,8 @@ function formatProgressBar(done, total, width = PROGRESS_BAR_WIDTH) {
   return GLYPHS.progress.filled.repeat(filled) + GLYPHS.progress.empty.repeat(width - filled)
 }
 
-// The one gate for a printed address: the whole of it is an issue or a pull request, and its host, repository, kind
-// (`issues` or `pull`) and number are those the row expects, where it names them. What it returns as `url` is printed;
-// anything else is `unknown`, and an address that is refused decides nothing else either.
+// The one gate for a printed address: a whole issue or pull request address whose host, repository, kind (`issues` or `pull`)
+// and number are those the row expects. Its `url` is printed; a refused address is `unknown` and decides nothing else.
 function parseRepoFromUrl(url, expected = {}) {
   if (typeof url !== 'string') return null
   const match = url.match(/^(https?:\/\/[A-Za-z0-9.-]+(?::[0-9]+)?)\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/(issues|pull)\/([1-9][0-9]*)\/?$/)
@@ -650,11 +649,9 @@ export function renderBoardFromProjection(projection) {
       else if (isPromoted(lane) || checkpoint.next?.action === 'check-draft') {
         const word = checkpoint.next?.action === 'check-draft' ? 'back in draft' : 'promoted'
         const prTag = effectivePr?.number ? `${word} PR ${formatRef(prRepo, effectivePr.number)} (${laneRef})` : `${word} (${laneRef})`
-        const unwatched = (projection.unwatched ?? []).some(entry => entry.lane === lane.lane)
-        addNeedsYou(`${prTag}: live check required${unwatched ? ', in no watcher command' : ''} — ${targetUrl}`, '', ctx)
+        addNeedsYou(`${prTag}: live check required — ${targetUrl}`, '', ctx)
       } else if (lane.outcome !== null && lane.outcome !== undefined && lane.facts?.slot?.state !== 'pending-fix') {
-        const unwatched = effectivePr && (projection.unwatched ?? []).some(entry => entry.lane === lane.lane)
-        addNeedsYou(`ended (${escapeUntrusted(lane.outcome)}) (${laneRef}): check outcome${unwatched ? ', its pull request is in no watcher command' : ''} — ${targetUrl}`, '', ctx)
+        addNeedsYou(`ended (${escapeUntrusted(lane.outcome)}) (${laneRef}): check outcome — ${targetUrl}`, '', ctx)
       }
       // A spent budget that no card names is stated; it is no reason to doubt the lane's status.
       const spent = conditions.filter(entry => lane.outcome == null && entry.kind === 'budget-exhausted' && !laneCards.some(card => card.stages?.some(item => item.stage === entry.stage))).map(entry => escapeUntrusted(entry.stage, 'unknown'))
@@ -722,6 +719,12 @@ export function renderBoardFromProjection(projection) {
 
   const laneTableBlock = tableLines.join('\n')
   const linksBlock = collectLinks(projection, rawFragments, seededLinks, multiRepo)
+  // Each pull request that no watcher command follows has its own line, with the reason that the projection gives.
+  for (const { lane, issue, pr, reason } of (Array.isArray(projection.unwatched) ? projection.unwatched : [])) {
+    const repo = issue?.repo ?? planRepo
+    const of = issue?.number ? formatRef(repo, issue.number) : escapeUntrusted(stripEmoji(lane), 'unknown')
+    addNeedsYou(`unwatched PR ${prCellOf(pr, repo)} (${of}): ${escapeUntrusted(reason, 'unknown')}, watch it yourself — ${parseRepoFromUrl(pr?.url, { ...rowOf(issue, repo), kind: 'pull', number: pr?.number })?.url ?? 'unknown'}`, '', {})
+  }
   // Without a watcher that is known to run, a missing card says nothing about a working lane.
   if (projection.checkpoint.watcher_health?.state !== 'healthy' && lanes.some(lane => lane.facts?.slot?.holds_working_slot)) {
     addNeedsYou('stalled, usage and pane-prompt cards are not known: no watcher is known to run, arm it', '', {})

@@ -790,14 +790,17 @@ pointers with the same registry revision. `promote` and `close` retire the
 pointer of the run they end, so an ended run with a bound pull request whose
 branch has no pointer at all is no blocker: its pull request is watched under
 the revision of the other lanes. Every pull request that the plan or a run
-binds and that was not seen ended is either in the watcher command or in
-`unwatched` with its reason, whatever holds it: a lane that goes on, an ended
-run, a reactivated lane before its fresh run starts, or a delivery without a
-lane. `unwatched` therefore also has entries beside a watcher command, for a
-binding whose address is no pull request address of its number, for the plan's
-binding where plan and run differ, and for a delivery without a lane; without a
-command, because a lane is blocked or no lane names a revision, it lists them
-all. Watch those yourself. A run that goes on without its pointer still blocks
+binds and that was not seen ended is either in the finished watcher command,
+as a pull request spec or as `--pr` of its lane, or in `unwatched` with its
+reason, whatever holds it: a lane that goes on, a blocked lane, an ended run,
+a lane that was not dispatched yet, or a delivery without a lane. `unwatched`
+therefore also has entries beside a watcher command: a binding that is no
+whole pull request address of its number on the host of its issue, the plan's
+binding where plan and run differ, a pull request that only the plan binds for
+an ended run or for a lane whose run has not started, and a delivery without a
+lane. Without a command, because a lane is blocked or no lane names a
+revision, it lists them all. The board prints one line under Needs you for
+each. Watch those yourself. A run that goes on without its pointer still blocks
 watcher reconstruction, and so does an ended run whose branch has a pointer
 that names another run; its
 summary remains available. Different pinned revisions also block a shared watcher.
