@@ -642,16 +642,18 @@ export function renderBoardFromProjection(projection) {
     } else if (unreliable) {
       // Invariant: an unreliable lane prints only its cards and its live-check line, and nothing else.
       const reasons = unreliableReasons(checkpoint, laneCards)
-      if (reasons !== null) addNeedsYou(`live check required (${laneRef}): ${reasons} — ${targetUrl}`, '', ctx)
+      // Differing bindings have their own line above: one line, not two that say the same.
+      if (reasons !== null && reasons !== 'conflict (pr)') addNeedsYou(`live check required (${laneRef}): ${reasons} — ${targetUrl}`, '', ctx)
     } else {
+      const unwatched = (projection.unwatched ?? []).some(entry => entry.lane === lane.lane)
       if (DECIDED_NEXT[checkpoint.next?.action]) { /* Next says the one thing left to do, and a closed one has its line above */ }
       else if (nextCell === QUEUE_TURN) addNeedsYou(`first in the queue PR ${formatRef(prRepo, effectivePr?.number)} (${laneRef}): catch up if behind, live handoff check, then promote — ${targetUrl}`, '', ctx)
       else if (isPromoted(lane) || checkpoint.next?.action === 'check-draft') {
         const word = checkpoint.next?.action === 'check-draft' ? 'back in draft' : 'promoted'
         const prTag = effectivePr?.number ? `${word} PR ${formatRef(prRepo, effectivePr.number)} (${laneRef})` : `${word} (${laneRef})`
-        addNeedsYou(`${prTag}: live check required — ${targetUrl}`, '', ctx)
+        addNeedsYou(`${prTag}: live check required${unwatched ? ', in no watcher command' : ''} — ${targetUrl}`, '', ctx)
       } else if (lane.outcome !== null && lane.outcome !== undefined && lane.facts?.slot?.state !== 'pending-fix') {
-        addNeedsYou(`ended (${escapeUntrusted(lane.outcome)}) (${laneRef}): check outcome — ${targetUrl}`, '', ctx)
+        addNeedsYou(`ended (${escapeUntrusted(lane.outcome)}) (${laneRef}): check outcome${unwatched ? ', its pull request is in no watcher command' : ''} — ${targetUrl}`, '', ctx)
       }
       // A spent budget that no card names is stated; it is no reason to doubt the lane's status.
       const spent = conditions.filter(entry => lane.outcome == null && entry.kind === 'budget-exhausted' && !laneCards.some(card => card.stages?.some(item => item.stage === entry.stage))).map(entry => escapeUntrusted(entry.stage, 'unknown'))
@@ -719,12 +721,6 @@ export function renderBoardFromProjection(projection) {
 
   const laneTableBlock = tableLines.join('\n')
   const linksBlock = collectLinks(projection, rawFragments, seededLinks, multiRepo)
-  // Each pull request that no watcher command follows has its own line, with the reason that the projection gives.
-  for (const { lane, issue, pr, reason } of (Array.isArray(projection.unwatched) ? projection.unwatched : [])) {
-    const repo = issue?.repo ?? planRepo
-    const of = issue?.number ? formatRef(repo, issue.number) : escapeUntrusted(stripEmoji(lane), 'unknown')
-    addNeedsYou(`unwatched PR ${prCellOf(pr, repo)} (${of}): ${escapeUntrusted(reason, 'unknown')}, watch it yourself — ${parseRepoFromUrl(pr?.url, { ...rowOf(issue, repo), kind: 'pull', number: pr?.number })?.url ?? 'unknown'}`, '', {})
-  }
   // Without a watcher that is known to run, a missing card says nothing about a working lane.
   if (projection.checkpoint.watcher_health?.state !== 'healthy' && lanes.some(lane => lane.facts?.slot?.holds_working_slot)) {
     addNeedsYou('stalled, usage and pane-prompt cards are not known: no watcher is known to run, arm it', '', {})

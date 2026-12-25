@@ -789,30 +789,21 @@ checkout and subsequent registry edits. Watched runs must retain matching active
 pointers with the same registry revision. `promote` and `close` retire the
 pointer of the run they end, so an ended run with a bound pull request whose
 branch has no pointer at all is no blocker: its pull request is watched under
-the revision of the other lanes. Every pull request that the plan or a run
-binds and that was not seen ended is either in the finished watcher command,
-as a pull request spec or as `--pr` of its lane, or in `unwatched` with its
-reason, whatever holds it: a lane that goes on, a blocked lane, an ended run,
-a lane that was not dispatched yet, or a delivery without a lane. `unwatched`
-therefore also has entries beside a watcher command: a binding that is no
-whole pull request address of its number on the host of its issue, the plan's
-binding where plan and run differ, a pull request that only the plan binds for
-an ended run or for a lane whose run has not started, and a delivery without a
-lane. Without a command, because a lane is blocked or no lane names a
-revision, it lists them all. The board prints one line under Needs you for
-each. Watch those yourself. A run that goes on without its pointer still blocks
-watcher reconstruction, and so does an ended run whose branch has a pointer
-that names another run; its
+the revision of the other lanes. When no watcher command
+is given, because a lane is blocked or no lane names a revision, `unwatched` lists
+every such pull request not seen ended, with the reason. Watch those yourself. A
+run that goes on without its pointer, and an ended run whose branch has a
+pointer that names another run, cannot supply that evidence and
+blocks watcher reconstruction; its
 summary remains available. Different pinned revisions also block a shared watcher.
-A missing run record is undispatched only while nothing names its run id: no
-run directory, attempt record, reservation or active pointer. That holds for
-the fresh run id that `plan-revise.mjs reactivate --run-id` records, for a
-retained lane as for a live one: the lane keeps the plan's pull request
-binding, holds its Working slot and is in flight before the run is dispatched,
-and its next step is to start that run; evidence of the earlier run is none
-of the new one. A run that
-an earlier plan revision retained as handed off was dispatched, so the loss
-of its record is a blocker.
+A missing run record is
+undispatched only when no dispatch evidence survives; retained lanes, attempt
+records, run files or active pointers make that loss a blocker.
+The fresh run id that `plan-revise.mjs reactivate --run-id` records for a lane
+is undispatched in that sense while nothing names it, although the lane is
+retained: the lane keeps the plan's pull request binding, which is watched
+like that of an ended run, holds its Working slot, and its next step is to
+start that run.
 Missing or ambiguous attempt evidence is reported as a blocker rather than a
 watcher specification. No locks, records, pointers or watcher state are written.
 
