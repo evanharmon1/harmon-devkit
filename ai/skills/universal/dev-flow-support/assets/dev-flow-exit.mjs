@@ -3732,14 +3732,15 @@ const CLOSURE_READER_PATHS = [
   ["scripts", "dev-flow-exit.mjs"],
 ];
 
-// probeClosure DIR LAYOUTS — the first layout that is there, or null; throws
-// when that candidate could run a file from outside DIR (harmon-devkit#1113).
-// Node resolves imports from a file's real path, so a linked reader or lib/
-// loads what sits at the link's target. A dangling link in the reader's place
+// probeClosure DIR LAYOUTS — the reader to start, at the first layout that is
+// there, or null; throws when it could run a file from outside DIR (harmon-devkit#1113).
+// Node loads a linked reader or lib/ from the link's target, so any link in the
+// reader's whole directory tree refuses. A dangling link in the reader's place
 // counts as there; one earlier in the path means that layout is not there. A
-// directory link on the way to the reader may stay inside DIR. Both entrypoints
-// carry this same text, since the engine may import nothing before it
-// delegates; run-exit-fixtures.mjs compares the two.
+// directory link on the way may stay inside DIR: it is resolved once, as Node
+// does it, and that one path is checked and started. Both entrypoints carry this
+// same text, since the engine may import nothing before it delegates;
+// run-exit-fixtures.mjs compares the two.
 function probeClosure(closureDir, layouts) {
   const refuse = (what) => { throw new Error(`${what}; a closure-resident path must be a regular file`); };
   const present = (file) => {
@@ -3747,8 +3748,9 @@ function probeClosure(closureDir, layouts) {
   };
   const reader = layouts.map((rel) => path.join(closureDir, ...rel)).find(present);
   if (!reader) return null;
-  const dirs = [path.dirname(reader)];
-  const inside = path.relative(realpathSync(closureDir), realpathSync(dirs[0]));
+  const dirs = [realpathSync(path.dirname(reader))];
+  const script = path.join(dirs[0], path.basename(reader));
+  const inside = path.relative(realpathSync(closureDir), dirs[0]);
   if (path.isAbsolute(inside) || inside.split(path.sep)[0] === "..") refuse(`${reader} resolves outside ${closureDir}`);
   for (const dir of dirs) {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -3757,8 +3759,8 @@ function probeClosure(closureDir, layouts) {
       if (entry.isDirectory()) dirs.push(file);
     }
   }
-  if (!lstatSync(reader).isFile()) refuse(`${reader} is not a regular file`);
-  return reader;
+  if (!present(script)?.isFile()) refuse(`${script} is not a regular file`);
+  return script;
 }
 
 // Same self-modification boundary as devflow-policy.mjs's own --closure

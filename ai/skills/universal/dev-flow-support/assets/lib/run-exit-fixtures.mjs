@@ -5,7 +5,7 @@
 // Invoked by test-dev-flow-exit.sh; see ai/schemas/README.md for the
 // fixture directory layout this reads.
 
-import { readFileSync, existsSync, readdirSync, mkdtempSync, rmSync, mkdirSync, copyFileSync, symlinkSync, writeFileSync, chmodSync } from "node:fs";
+import { readFileSync, existsSync, readdirSync, mkdtempSync, rmSync, mkdirSync, copyFileSync, symlinkSync, writeFileSync, chmodSync, realpathSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import path from "node:path";
 import os from "node:os";
@@ -595,7 +595,8 @@ const PROBE_ENTRYPOINTS = [
 // itself on stdout, so "it did not run" is asserted, not inferred. A probe that
 // hangs ends after 20 seconds with no exit status, which fails its case.
 function probeCase(name, { script, args }, body) {
-  const root = mkdtempSync(path.join(os.tmpdir(), "devflow-probe-"));
+  // Resolved, because the probe names resolved paths in its refusals.
+  const root = realpathSync(mkdtempSync(path.join(os.tmpdir(), "devflow-probe-")));
   const tool = path.basename(script, ".mjs");
   const at = (rel) => path.join(root, rel);
   const put = (rel, content) => {
@@ -746,6 +747,34 @@ function runClosureProbeCases() {
       const found = at(`closure/.claude/skills/dev-flow-support/assets/${reader}`);
       return refusalProblem(tool, `${found} resolves outside ${at("closure")}`, probe(at("closure")));
     });
+    // One path, two readings. The file system follows `hop` before it goes up
+    // and arrives in x/elsewhere; Node goes up first and arrives in
+    // .claude/elsewhere. What is checked has to be what Node starts.
+    const nodeView = "closure/.claude/elsewhere/dev-flow-support/assets";
+    const twoReadings = ({ reader, link, stub }) => {
+      stub("closure/x/y/keep.mjs", "unused");
+      stub(`closure/x/elsewhere/dev-flow-support/assets/${reader}`, "file system's reading");
+      link("closure/.claude/hop", "../x/y");
+      link("closure/.claude/skills", "hop/../elsewhere");
+    };
+    probeCase("refuses a linked reader that only Node's reading of the path finds", entry, (c) => {
+      twoReadings(c);
+      c.link(`${nodeView}/${c.reader}`, c.at(`outside/${c.reader}`));
+      return refusalProblem(c.tool, `${c.at(`${nodeView}/${c.reader}`)} is a symlink`, c.probe(c.at("closure")));
+    });
+    probeCase("refuses a linked lib/ that only Node's reading of the path finds", entry, (c) => {
+      twoReadings(c);
+      c.put(`${nodeView}/${c.reader}`, 'import "./lib/helper.mjs";\n');
+      c.stub("outside/lib/helper.mjs", "outside lib");
+      c.link(`${nodeView}/lib`, c.at("outside/lib"));
+      return refusalProblem(c.tool, `${c.at(`${nodeView}/lib`)} is a symlink`, c.probe(c.at("closure")));
+    });
+    probeCase("refuses when Node's reading of the path has no reader, and takes no later layout", entry, (c) => {
+      twoReadings(c);
+      c.put(`${nodeView}/README`, "");
+      c.stub(`closure/scripts/${c.reader}`, "later layout");
+      return refusalProblem(c.tool, `${c.at(`${nodeView}/${c.reader}`)} is not a regular file`, c.probe(c.at("closure")));
+    });
     // Root may search any directory, so this refusal cannot be provoked there.
     if (process.getuid?.() !== 0) {
       probeCase("refuses a layout it may not search instead of taking a later one", entry, ({ reader, tool, at, stub, probe }) => {
@@ -767,6 +796,11 @@ function runClosureProbeCases() {
       stub(`closure/elsewhere/dev-flow-support/assets/${reader}`, "inside");
       link("closure/.claude/skills", "../elsewhere");
       return stubProblem("inside", probe(at("closure")));
+    });
+    probeCase("accepts an inside link to a directory whose name starts with two dots", entry, ({ reader, at, link, stub, probe }) => {
+      stub(`closure/..real/dev-flow-support/assets/${reader}`, "..real");
+      link("closure/.claude/skills", "../..real");
+      return stubProblem("..real", probe(at("closure")));
     });
     for (const name of ["ai", ".claude"]) {
       probeCase(`takes a later layout when ${name} is a regular file`, entry, ({ reader, at, put, stub, probe }) => {
