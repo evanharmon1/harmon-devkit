@@ -1148,6 +1148,10 @@ The trigger mechanism varies by finder — the trusted registry determines which
   Attach with `--requested-at <ISO8601>` (the timestamp the broker printed).
 
 ```bash
+slug="<finder slug>"
+repo="<owner/repo>"
+helper="<installed integrate skill directory resolved in §2>/assets/check-codex-cloud-review.sh"
+state_finder="$(git rev-parse --git-path "integrate-$slug/$repo/<n>.json")"
 check_exit=0
 check_out="$("$helper" check --state "$state_finder" --run-id "<run id>")" || check_exit=$?
 ```

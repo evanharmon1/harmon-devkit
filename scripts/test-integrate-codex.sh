@@ -10316,8 +10316,10 @@ agent_bash_block() { # $1 a token only one ```bash block holds
 }
 codex_reserve_block="$(agent_bash_block 'release_after_margin() {')" ||
     fail "could not extract the codex-cloud reservation block from $integrator_md"
-finder_reserve_block="$(agent_bash_block 'state_finder="$(git rev-parse')" ||
+finder_reserve_block="$(agent_bash_block 'reserve_args=(--state "$state_finder"')" ||
     fail "could not extract the per-finder reservation block from $integrator_md"
+finder_check_block="$(agent_bash_block 'check --state "$state_finder"')" ||
+    fail "could not extract the per-finder check block from $integrator_md"
 recipe_tmp="${test_tmp}/refused-finder"
 recipe_assets="${recipe_tmp}/project/skills/integrate/assets"
 recipe_log="${recipe_tmp}/reserved.log"
@@ -10326,11 +10328,16 @@ mkdir -p "$recipe_assets" "${recipe_tmp}/bin"
 git init -q "${recipe_tmp}/repo"
 cat >"${recipe_assets}/check-codex-cloud-review.sh" <<'STUB'
 #!/usr/bin/env bash
-finder=codex-cloud
+command=$1 finder=codex-cloud state=
 while [ "$#" -gt 0 ]; do
     [ "$1" != --finder ] || finder="$2"
+    [ "$1" != --state ] || state="$2"
     shift
 done
+if [ "$command" = check ]; then
+    echo "check $state" >>"$RECIPE_LOG"
+    exit 0
+fi
 echo "reserve $finder" >>"$RECIPE_LOG"
 [ "$finder" != "$REFUSE_FINDER" ] || exit 2
 STUB
@@ -10371,6 +10378,12 @@ for refused in codex-cloud coderabbit-cloud; do
     [ "$(sort "$recipe_log" | tr '\n' ' ')" = 'reserve coderabbit-cloud reserve codex-cloud ' ] ||
         fail "each recipe must reserve its own finder once: $(cat "$recipe_log")"
 done
+# The per-finder check block is a later tool call too: nothing is left over
+# from the reservation's shell.
+: >"$recipe_log"
+run_reserve_recipe "$finder_check_block" '' >/dev/null
+[ "$(cat "$recipe_log")" = 'check .git/integrate-coderabbit-cloud/example/repo/7.json' ] ||
+    fail "the per-finder check block must run alone against its finder's state: $(cat "$recipe_log")"
 # What the agent does after that non-zero exit is prose, so it is pinned.
 trigger_all_text="$(sed -n "${trigger_all_line},/^\$/p" "$integrator_md" | tr '\n' ' ')"
 for required in 'as its own tool call: a non-zero exit ends that call only.' \
