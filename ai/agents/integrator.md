@@ -599,8 +599,8 @@ exactly the delay `with-push` exists to remove. So split the two halves: for
 this head, run every configured finder's reserve → read → trigger sequence
 first — codex-cloud's exactly as below, each other finder's as "Per-finder
 cycles" gives it — and only then poll each one's `check` to its own terminal
-result. The state-file rule below ("Inspect the state file yourself") holds for every finder, on its own
-`integrate-<finder slug>/<owner/repo>/<n>.json`: a cycle this run attached on this head is resumed, never reserved again.
+result. The state-file rule below ("Inspect the state file yourself") holds for every finder, on the state file its own
+block names: a cycle this run attached on this head is resumed, never reserved again.
 Run each finder's reservation block as its own tool call: a non-zero exit ends that call only. Trigger nothing for that
 finder, note its slug and exit code for §9, **run the next finder's block**, then poll every finder with a cycle on this
 head, triggered now or resumed; a required finder with no cycle at all is missing: `status=blocked`, never verdict

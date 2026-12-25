@@ -10401,6 +10401,17 @@ check_block_out="$(run_recipe "shopt -s xpg_echo
 $finder_check_block" '')"
 [ "$(cat "$recipe_log")" = 'check .git/integrate-coderabbit-cloud/example/repo/7.json' ] ||
     fail "the per-finder check block must run alone against its finder's state: $(cat "$recipe_log")"
+# codex-cloud keeps its state elsewhere, so no single path holds for every
+# finder: its own block has to find a cycle attached there.
+codex_check_block="$(agent_bash_block 'check --state "$state" --actor-id 199175422')" ||
+    fail "could not extract the codex-cloud check block from $integrator_md"
+codex_state="${recipe_tmp}/repo/.git/integrate-codex/example/repo/7.json"
+mkdir -p "$(dirname "$codex_state")"
+cp "$finder_state" "$codex_state"
+: >"$recipe_log"
+run_recipe "$codex_check_block" '' >/dev/null
+[ "$(cat "$recipe_log")" = 'check .git/integrate-codex/example/repo/7.json' ] ||
+    fail "the codex-cloud check block must find its attached cycle: $(cat "$recipe_log")"
 grep -Fxq 'exit=10 {"detail":"a\nb"}' <<<"$check_block_out" ||
     fail "the per-finder check block must print the checker's exit code and answer: $check_block_out"
 for kind_command in review-comment:trigger requested-reviewer:request-review; do
@@ -10435,7 +10446,7 @@ recipe_pr="$recipe_open_pr"
 trigger_all_text="$(sed -n "${trigger_all_line},/^\$/p" "$integrator_md" | tr '\n' ' ')"
 for required in "run every configured finder's reserve → read → trigger sequence first" \
     'and only then poll each one'"'"'s `check` to its own terminal result.' \
-    'The state-file rule below ("Inspect the state file yourself") holds for every finder, on its own `integrate-<finder slug>/<owner/repo>/<n>.json`: a cycle this run attached on this head is resumed, never reserved again.' \
+    'The state-file rule below ("Inspect the state file yourself") holds for every finder, on the state file its own block names: a cycle this run attached on this head is resumed, never reserved again.' \
     'as its own tool call: a non-zero exit ends that call only.' \
     'Trigger nothing for that finder, note its slug and exit code for §9' \
     "**run the next finder's block**, then poll every finder with a cycle on this head, triggered now or resumed;" \
@@ -10446,6 +10457,8 @@ for required in "run every configured finder's reserve → read → trigger sequ
     grep -Fq "$required" <<<"$trigger_all_text" ||
         fail "the with-push paragraph lost: '$required'"
 done
+! grep -Fq 'integrate-' <<<"$trigger_all_text" ||
+    fail "the with-push paragraph must name no state path: codex-cloud's differs from every other finder's"
 grep -Fq 'Under `with-push` CI is never a reason to skip: the review is requested with the push.' "$integrator_md" ||
     fail "a with-push review must never wait for CI"
 
