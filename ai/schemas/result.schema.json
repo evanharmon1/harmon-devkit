@@ -530,6 +530,15 @@
       },
       "allOf": [
         {
+          "if": { "required": ["checks_evidence"] },
+          "then": {
+            "properties": {
+              "verdict": { "enum": ["pending", "findings", "escalate"] },
+              "checks": { "items": { "properties": { "required": { "const": false } } } }
+            }
+          }
+        },
+        {
           "$comment": "verdict: findings is a claim that something was actually surfaced — an empty findings array with that verdict is a contradiction (there is nothing to adjudicate). A second, independent {if, then} member, since this engine's if/then is a single conditional per schema node; allOf is how a second one composes alongside the verdict:clean one above.",
           "if": {
             "properties": { "verdict": { "const": "findings" } },
@@ -600,6 +609,10 @@
             },
             "observed_head": { "type": "string", "pattern": "^[0-9a-f]{40}$" }
           }
+        },
+        "checks_evidence": {
+          "const": "actions-only",
+          "description": "Checks access was denied. Actions rows cannot establish external check coverage or requiredness. This diagnostic must remain blocked."
         },
         "checks": {
           "description": "One entry per CI check gh pr checks reports.",
