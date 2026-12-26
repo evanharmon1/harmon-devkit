@@ -437,6 +437,7 @@ sandbox_seal() {
 
 # git on the repository sandbox_create_range built, whatever git environment or
 # configuration the caller has: `reset --hard` below must never reach another one.
+# It runs in that directory, because git reads .gitattributes from where it is.
 sandbox_range_git() {
     (
         # shellcheck disable=SC2046 # a list of variable names
@@ -444,7 +445,7 @@ sandbox_range_git() {
         GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
             GIT_AUTHOR_NAME=scope GIT_AUTHOR_EMAIL=scope@example.invalid \
             GIT_COMMITTER_NAME=scope GIT_COMMITTER_EMAIL=scope@example.invalid \
-            git --git-dir="$readonly_sandbox_dir/.git" --work-tree="$readonly_sandbox_dir" \
+            git -C "$readonly_sandbox_dir" --git-dir="$readonly_sandbox_dir/.git" --work-tree="$readonly_sandbox_dir" \
             -c core.hooksPath=/dev/null "$@"
     )
 }
@@ -578,7 +579,8 @@ sandbox_exec() {
         [ -e "$path" ] || continue
         wrapper+=(--ro-bind "$path" "$path")
     done
-    [ -z "$real_git_dir" ] || wrapper+=(--ro-bind "$real_git_dir" "$real_git_dir")
+    # Not for a scratch repository of its own, which needs nothing from it.
+    [ -z "$real_git_dir" ] || [ -d "$readonly_sandbox_dir/.git" ] || wrapper+=(--ro-bind "$real_git_dir" "$real_git_dir")
     # HOME exists but is empty, and exactly one credential path is bound back.
     wrapper+=(--tmpfs "$home_dir")
     if [ -n "$readonly_sandbox_credential_dir" ] && [ -e "$readonly_sandbox_credential_dir" ]; then

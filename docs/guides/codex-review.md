@@ -71,9 +71,10 @@ finished, compared with that base and names exactly the scope's files; anything
 else, a rate limit included, is a refusal with nothing on stdout. The limits:
 the file list is the vendor's word, so a clean pass is weak evidence. Both
 finders run the identical review, so the second is another sample and not an
-adversarial view. There is no envelope mode; the role agent builds the pass. A
-scope that changes a CodeRabbit configuration file is refused, and so is a
-configuration with `path_filters`: the tool names a filtered file as reviewed.
+adversarial view. There is no envelope mode, so the role agent builds the pass,
+and the standardize profile is refused. A scope that changes a CodeRabbit
+configuration file is refused, and so is a configuration with `path_filters`:
+the tool names a filtered file as reviewed.
 A version that a later change in the same scope replaced is named and not
 reviewed. Every pass spends the free allowance of reviews per hour, whatever the
 plan, because the scratch repository has no remote. `~/.coderabbit` is read-only

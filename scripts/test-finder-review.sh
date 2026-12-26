@@ -891,7 +891,8 @@ cr_run() {
     } >"$dir/bin/coderabbit"
     chmod +x "$dir/bin/coderabbit"
     local rc=0
-    (cd "$cr" && PATH="$dir/bin:$PATH" ./scripts/finder-review.sh challenge coderabbit "$@") >"$dir/out" 2>"$dir/err" || rc=$?
+    (cd "$cr" && PATH="$dir/bin:$PATH" ./scripts/finder-review.sh challenge coderabbit "$@") >"$dir/out" 2>"$dir/err-raw" || rc=$?
+    sed 's/^    | //' "$dir/err-raw" >"$dir/err" # what the stand-in itself wrote
     echo "$rc" >"$dir/rc"
 }
 cr_accepted() { # CASE BASE-TREE RESULT-TREE
@@ -1012,6 +1013,12 @@ if [ -n "$cr_bwrap" ]; then
         cr="$tmp/$place" HOME="$tmp" READONLY_SANDBOX_BWRAP="$cr_bwrap" \
             cr_run "bwrap-$place" 0 "$cr_answers/finding.jsonl" 'git fsck --full' --uncommitted &
     done
+    # Outside the home directory nothing else hides the real one.
+    cp -Rp "$cr" "$tmp/cr-home-not-above"
+    printf '\n' >>"$tmp/cr-home-not-above/calc.py"
+    mkdir -p "$tmp/cr-elsewhere/.coderabbit"
+    cr="$tmp/cr-home-not-above" HOME="$tmp/cr-elsewhere" READONLY_SANDBOX_BWRAP="$cr_bwrap" \
+        cr_run bwrap-cr-home-not-above 0 "$cr_answers/finding.jsonl" "git fsck --full && ! ls '$tmp/cr-home-not-above/.git'" --uncommitted &
 fi
 
 # In a copy of the repository, beside the cases that edit this one.
@@ -1069,8 +1076,30 @@ cr_second_group() {
     ln -s agents/skills "$cr/skills"
     cr_run moved-directory 0 "$(cr_answer moved-directory clean '.[-1] |= (del(.excludedBinaryFiles) | .reviewedFiles = ["agents/skills/one.md", "skills"])')" : --uncommitted
     [ "$(cat "$tmp/cr-moved-directory/rc")" -eq 0 ] || fail "a moved directory was refused: $(cat "$tmp/cr-moved-directory/err")"
+    crg clean -qffd -e sub # first, or git resets through the link
     crg reset -q --hard
-    crg clean -qffd -e sub
+    # Nothing but such line endings: there is no change to spend a review on.
+    printf 'one\r\ntwo\r\n' >"$cr/endings.txt"
+    [ -n "$(crg status --porcelain)" ] || fail "git reports no change, so the case proves nothing"
+    cr_run no-change 0 "$cr_answers/clean.jsonl" : --uncommitted
+    cr_refused no-change 'there is nothing to review' not-run
+    crg reset -q --hard
+    # Attributes count as the reviewed commit has them, not the checkout.
+    crg switch -qC marked topic
+    printf '*.dat binary\n' >"$cr/.gitattributes"
+    printf 'data\n' >"$cr/one.dat"
+    crg add -A
+    crg commit -qm 'test: marked as binary'
+    crg switch -qC unmarked topic
+    printf 'data\n' >"$cr/one.dat"
+    printf 'more\n' >>"$cr/modified.md"
+    crg add -A
+    crg commit -qm 'test: not marked'
+    cr_run marked 0 "$(cr_answer marked clean '.[-1] |= (.reviewedFiles = [".gitattributes"] | .excludedBinaryFiles = ["one.dat"])')" : --commit marked
+    [ "$(cat "$tmp/cr-marked/rc")" -eq 0 ] || fail "a file that the commit marks as binary was refused: $(cat "$tmp/cr-marked/err")"
+    crg switch -q marked
+    cr_run unmarked 0 "$(cr_answer unmarked clean '.[-1] |= (.reviewedFiles = ["modified.md"] | .excludedBinaryFiles = ["one.dat"])')" : --commit unmarked
+    cr_refused unmarked 'it skipped as binary what git reads as text: ["one.dat"]'
     # A filter of the caller, as Git LFS installs one, must not start in the scratch
     # repository, which the pass has sealed.
     printf '#!/bin/sh\ncase "$PWD" in *finder-readonly*) echo ran >>"%s" ;; esac\ncat\n' "$tmp/cr-filter-ran" >"$tmp/cr-filter-program"
@@ -1407,7 +1436,7 @@ if [ -n "$cr_bwrap" ]; then
     printf '\n' >>"$cr/calc.py"
     cr_tree="$(cr_worktree_tree)"
     cr_reset
-    for place in cr-plain cr-shared cr-linked; do
+    for place in cr-plain cr-shared cr-linked cr-home-not-above; do
         cr_accepted "bwrap-$place" "$(crg rev-parse 'topic^{tree}')" "$cr_tree"
         grep -Fq 'sandbox: bubblewrap' "$tmp/cr-bwrap-$place/err" || fail "$place ran without bubblewrap"
     done
@@ -1427,7 +1456,19 @@ cr_refused moved 'the working tree changed during the pass'
 [ -z "$(ls -A "$tmp/cr-tmpdir")" ] || fail "a pass left files behind: $(ls -A "$tmp/cr-tmpdir")"
 cr_run tampered 0 "$cr_answers/finding.jsonl" 'chmod u+w .git .git/config; git config coderabbit.baseBranch main' --base main &
 FINDER_REVIEW_TIMEOUT_SECONDS=1 cr_run endless 0 "$cr_answers/finding.jsonl" 'sleep 20' --base main &
+cr_run noisy 0 "$cr_answers/finding.jsonl" 'printf "a\\033[2Jb\\rc\\n"' --base main &
+# A process that the tool leaves behind must not hold a caller that reads a pipe.
+(
+    cr_run orphan 0 "$cr_answers/finding.jsonl" 'sleep 60 &' --base main
+    SECONDS=0
+    out="$(cd "$cr" && PATH="$tmp/cr-orphan/bin:$PATH" ./scripts/finder-review.sh challenge coderabbit --base main 2>&1)" || SECONDS=99
+    printf '%s\n%s\n' "$SECONDS" "$out" >"$tmp/cr-orphan/piped"
+) &
 wait
+grep -Fqx '    | a [2Jb c' "$tmp/cr-noisy/err-raw" || fail "the tool's own messages are not cleaned: $(cat -v "$tmp/cr-noisy/err-raw")"
+[ "$(head -1 "$tmp/cr-orphan/piped")" -lt 50 ] || fail "a process that the tool left behind held the caller: $(cat "$tmp/cr-orphan/piped")"
+grep -Fq 'could open any path that you can' "$tmp/cr-orphan/piped" && ! grep -Fq 'pointer is the accepted residual' "$tmp/cr-orphan/piped" ||
+    fail "the pass does not say what it means to run without bubblewrap: $(cat "$tmp/cr-orphan/piped")"
 unset READONLY_SANDBOX_BWRAP
 cr_refused tampered 'was modified'
 cr_refused endless 'it was stopped after 1s'

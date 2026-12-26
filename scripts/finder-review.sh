@@ -900,7 +900,10 @@ create_scratch || {
 trap 'sandbox_cleanup; review_envelope_cleanup; [ -z "$agent_tmp" ] || rm -rf "$agent_tmp"; [ -z "$held_answer" ] || rm -f "$held_answer" "$held_answer".*' EXIT
 
 echo "==> $slug over: $scope" >&2
-if [ "${readonly_sandbox_degraded:-0}" = 1 ]; then
+if [ "${readonly_sandbox_degraded:-0}" = 1 ] && [ "$TOOL" = coderabbit ]; then
+    echo "    sandbox: degraded (no bubblewrap) — the tool is given the scratch repository only, but" >&2
+    echo "    without a kernel sandbox it could open any path that you can" >&2
+elif [ "${readonly_sandbox_degraded:-0}" = 1 ]; then
     # Disclosed, not silent: a reviewer has to be able to see which boundary a
     # pass ran under, and this one is missing the kernel sandbox. Carried into
     # the pass receipt and the PR body's rigor line by the caller.
@@ -991,6 +994,7 @@ if [ "$TOOL" = coderabbit ]; then
     range_cause="$(coderabbit_scope >"$held_answer.scope" && { coderabbit_names <"$held_answer.scope" && "${range_diff[@]}" --name-only --no-renames | coderabbit_names; } |
         jq -rs 'if any(.[][]; contains([65533] | implode)) then "a file name is not UTF-8, so the lists of files cannot be compared"
             elif .[0] != .[1] then "the tool would not get the files of the scope, which differ in \(.[0] - .[1] + (.[1] - .[0]) | tojson[:150]). Usually a change was committed or staged and then undone in the working tree: commit or restore it, or review with --base or --commit"
+            elif .[1] == [] then "git sees no change in this scope, so there is nothing to review"
             else empty end')" || coderabbit_refuse "the files of the scope could not be listed"
     [ -z "$range_cause" ] || coderabbit_refuse "$range_cause"
     jq -Rrs 'split([0] | implode)[:-1] | group_by(.) | map(select(length > 1)[0]) | select(. != []) |
@@ -999,7 +1003,9 @@ if [ "$TOOL" = coderabbit ]; then
         "${range_diff[@]}" --numstat --no-renames | coderabbit_names |
         jq 'map(select(startswith("-\t-\t"))[4:])'; } >"$held_answer.names" || coderabbit_refuse "the files of the scope could not be listed"
     args=(review --agent --fresh --committed --base-commit "$range_base")
-    sandbox_exec "$agent_timeout" -k 20 "$agent_limit" "$bin" "${args[@]}" >"$held_answer" </dev/null || finder_status=$?
+    sandbox_exec "$agent_timeout" -k 20 "$agent_limit" "$bin" "${args[@]}" >"$held_answer" 2>"$held_answer.err" </dev/null || finder_status=$?
+    # From a file, so that a child that outlives the tool holds no pipe of the caller.
+    tr '\000-\011\013-\037\177' ' ' <"$held_answer.err" | sed 's/^/    | /' >&2
 elif [ "$TOOL" = agent ]; then
     if [ "${readonly_sandbox_degraded:-0}" = 1 ]; then
         # Without a mount namespace a link in the checkout reaches the host, and
