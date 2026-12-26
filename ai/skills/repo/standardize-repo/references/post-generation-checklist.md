@@ -34,10 +34,13 @@ push so the remote exists.
   ```
 
 - [ ] **[scriptable via gh]** Confirm the full local gate passes before relying
-      on CI.
+      on CI. An agent with the dev-flow skills beside it starts it through their
+      gate runner (`dev-flow-support/SKILL.md` § "Starting a gate" names
+      `<runner>`); a person in the new repository, without the skills, runs
+      `task verify`.
 
   ```bash
-  task verify
+  node <runner> run verify
   ```
 
 ---

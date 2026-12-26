@@ -43,6 +43,10 @@ This lane's REST read command: `{{github-rest-read-path}}`.
 Gate commands: {{gate-commands}}
 Gate bounds and tier: {{gate-bounds-override}}
 
+The full gate is a heavy gate: where the dev-flow skills are vendored, start
+it as `node <support-dir>/gate-runner.mjs run <gate>`, with no further options
+(`dev-flow-support/SKILL.md` § "Starting a gate"), whatever the line above says.
+
 Run each long gate command above detached, one at a time, with its own script
 and log outside the repository. Write the script through a quoted heredoc, so
 neither the command's quotes nor `$?` are expanded while it is written:
@@ -53,10 +57,12 @@ cat >"$g" <<'GATE'
 <gate command>
 echo GATE-EXIT=$?
 GATE
-nohup bash "$g" >"$g.log" 2>&1 & disown
+setsid bash "$g" >"$g.log" 2>&1 & disown
 printf 'GATE-LOG=%s.log\n' "$g"
 ```
 
+On a system without `setsid`, start the script in a terminal session that
+stays open instead, not with `nohup`.
 Shell variables do not survive between tool calls, so poll the printed
 `GATE-LOG=` path through `GATE-EXIT=`. Report the exact result and any unavailable
 gate; a timeout or missing exit line is indeterminate. After your push and report, stop: the orchestrator reviews
