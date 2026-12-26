@@ -31,6 +31,11 @@ const fs = require('node:fs')
 const file = process.env.HANDOFF_GH_DB
 const d = JSON.parse(fs.readFileSync(file, 'utf8'))
 const a = process.argv.slice(2)
+if (process.env.STUB_GH_REGISTRY_HANG && a.join(' ').includes('contents/agent-registry.json')) {
+  process.on('SIGTERM', () => {})
+  setInterval(() => {}, 1000)
+  return
+}
 if (process.env.STUB_GH_HANG && a[0] === 'pr' && a[1] === 'view') {
   const probe = process.env.HANDOFF_PROBE_FILE
   if (probe) {
@@ -244,6 +249,7 @@ if (path === '') out({ default_branch: 'main' })
 if (path === 'commits' && endpoint.includes('path=agent-registry.json')) page([{ sha: d.pr.baseRefOid }])
 if (/^commits\/[0-9a-f]+\/pulls$/.test(path)) page([{ number: 1000, merged_at: '2026-01-01T00:00:00Z', base: { ref: 'main', repo: { full_name: 'example/repo' } } }])
 if (path === 'contents/agent-registry.json' && process.env.STUB_GH_REGISTRY_GONE_AFTER_READY && !d.pr.isDraft) die(1, 'HTTP 500: registry unavailable')
+if (path === 'contents/agent-registry.json' && d.registry_failure) die(1, d.registry_failure)
 if (path === 'contents/agent-registry.json') out({ type: 'file', encoding: 'base64', sha: 'a'.repeat(40), content: d.registry })
 page([])
 STUB
@@ -608,14 +614,17 @@ console.log('PASS: a result with a real recorded Codex cycle is receipted throug
 
   // The gate takes the snapshot, the driver derives its own value: progress
   // means both read the same list.
-  for (const [label, setup] of [
-    ['broken base64', (d) => { d.registry = `${encoded(declaring)}!!` }],
-    ['two JSON documents', (d) => { d.registry = encoded(`${declaring}\n${declaring}`) }],
-    ['a base commit in capitals', (d) => { d.upper_base = true }],
+  for (const [label, setup, said] of [
+    ['broken base64', (d) => { d.registry = `${encoded(declaring)}!!` }, 1],
+    ['two JSON documents', (d) => { d.registry = encoded(`${declaring}\n${declaring}`) }, 1],
+    ['a base commit in capitals', (d) => { d.upper_base = true }, 0],
+    ['a repository without the file', (d) => { d.registry_failure = 'gh: Not Found (HTTP 404)' }, 0],
+    ['a failing read', (d) => { d.registry_failure = 'gh: Server Error (HTTP 500)' }, 1],
   ]) {
     const fx = withComment()
     fx.edit(setup)
-    expect(fx.drive(fx.result('collection-clean-stable-head')), 0, 'progress', `the gate and the driver answer the same for ${label}`)
+    const r = expect(fx.drive(fx.result('collection-clean-stable-head')), 0, 'progress', `the gate and the driver answer the same for ${label}`)
+    assert.equal(r.stderr.split('every comment counts in full').length - 1, said, `${label}: said`)
   }
 }
 console.log('PASS: a declared status rewrite holds through gate, driver and promotion; review content still counts; undeclared is unchanged')
@@ -689,6 +698,7 @@ for (const [label, stubs, expected, bound = true, target = f] of [
   ['lock plan validator', hangPlan(2), /validate-result-schemas\.mjs plan timed out/],
   ['later Git common-directory lookup', hangGit('rev-parse --path-format=absolute --git-common-dir', 3), /git rev-parse .* timed out/],
   ['GitHub read', { STUB_GH_HANG: '1' }, /gh pr view timed out/],
+  ['status list read', { STUB_GH_REGISTRY_HANG: '1' }, /gh api agent-registry\.json timed out/],
   ['receipt write', { STUB_WRITER_HANG: 'receipt' }, /run-record receipt timed out/],
   ['publish holding a lock', { ...preloadTimeout, STUB_PUBLISH_HANG: publishRun }, /render publish timed out/, true, publish],
 ]) {

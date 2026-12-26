@@ -1868,11 +1868,18 @@ expect_activity moved "the prefix further along a line" \
 > <strong>Merge Risk:</strong> High · up to <code>bbbbb</code>')"
 expect_activity moved "trailing spaces on a line with no tail" "$v9" "$(changed trailing 's|^\*\*Change:\*\* Bug fix$|&  |')"
 expect_activity moved "a space inside a line" "$v9" "$(changed inner 's|Bug fix$|Bugfix|')"
-# The entry declared twice still cuts one tail: the one before it counts.
+# An entry, or a tail, declared twice still cuts one tail: the one before counts.
+twice_a="$(changed twice-a "s| · previous review ${tail}| · up to <code>aaaaa<\/code>&|")"
+twice_b="$(changed twice-b "s| · previous review ${tail}| · up to <code>ccccc<\/code>&|")"
 declared_registry '.status_comments += .status_comments'
-expect_activity moved "an entry declared twice" \
-    "$(changed twice-a "s| · previous review ${tail}| · up to <code>aaaaa<\/code>&|")" \
-    "$(changed twice-b "s| · previous review ${tail}| · up to <code>ccccc<\/code>&|")"
+expect_activity moved "an entry declared twice" "$twice_a" "$twice_b"
+declared_registry '.status_comments[0].line_tails += .status_comments[0].line_tails'
+expect_activity moved "a tail declared twice" "$twice_a" "$twice_b"
+declared_registry
+expect_activity same "spaces ahead of a cut tail" "$v9" "$(changed spaces "s| · previous review ${tail}|   &|")"
+# Where two entries match a comment the first alone counts: this one declares no block.
+declared_registry '.status_comments = [(.status_comments[0] | del(.block))] + .status_comments'
+expect_activity moved "a block only the second matching entry declares" "$v9" "$(run_id second-entry 1111)"
 declared_registry
 expect_activity moved "the same marker from another actor" "$v8" "$v9" 1
 printf 'Review skipped.\n' >"${test_tmp}/activity-unmarked.md"
@@ -1920,13 +1927,14 @@ todays_bytes() {
 plain_registry
 todays_bytes "no key" 0 0
 printf '%s\n' 'contents/agent-registry.json' >"${fixtures}/fail-endpoint"
+printf '%s\n' 'gh: Server Error (HTTP 500)' >"${fixtures}/fail-diagnostic"
 declared_registry
 todays_bytes "a failed read" 1 0
-rm -f "${fixtures}/fail-endpoint"
+printf '%s\n' 'gh: Not Found (HTTP 404)' >"${fixtures}/fail-diagnostic"
+todays_bytes "a repository without the file" 0 0
+rm -f "${fixtures}/fail-endpoint" "${fixtures}/fail-diagnostic"
 printf 'not a registry\n' | base64 >"${fixtures}/registry.b64"
 todays_bytes "an unreadable registry" 1 0
-rm -f "${fixtures}/registry.b64"
-todays_bytes "no registry" 1 0
 declared_registry
 printf '!!\n' >>"${fixtures}/registry.b64"
 todays_bytes "broken base64" 1 0
@@ -1934,21 +1942,24 @@ declared_registry
 base64 -d <"${fixtures}/registry.b64" >"${test_tmp}/activity-registry.json"
 cat "${test_tmp}/activity-registry.json" "${test_tmp}/activity-registry.json" | base64 >"${fixtures}/registry.b64"
 todays_bytes "two JSON documents" 1 0
-declared_registry 'del(.status_comments[0].blocks, .status_comments[0].line_tails)'
+declared_registry 'del(.status_comments[0].block, .status_comments[0].line_tails)'
 todays_bytes "an entry that declares no span" 0 0
+# The last tail compiles alone and not anchored: its comment swallows the anchor.
 for malformed in \
     '.status_comments[0].actor_id = 136622811' \
     '.status_comments[0].actor_id = "coderabbitai[bot]"' \
     '.status_comments[0].marker = ""' \
-    '.status_comments[0].blocks[0].start = ""' \
-    '.status_comments[0].blocks[0].end = ""' \
-    '.status_comments[0].blocks[0].after = "a"' \
-    'del(.status_comments[0].blocks[0].after.end)' \
-    '.status_comments[0].blocks[0].after.start = ""' \
-    '.status_comments[0].blocks[0].after.extra = "a"' \
-    '.status_comments[0].blocks[0] |= (.after.start = .start)' \
-    '.status_comments[0].blocks[0] |= (.after.end = .end)' \
-    '.status_comments[0].blocks[0] |= (.after.end = .start)' \
+    '.status_comments[0].block.start = ""' \
+    '.status_comments[0].block.end = ""' \
+    '.status_comments[0].block.after = "a"' \
+    'del(.status_comments[0].block.after.end)' \
+    '.status_comments[0].block.after.start = ""' \
+    '.status_comments[0].block.after.extra = "a"' \
+    '.status_comments[0].block |= (.after.start = .start)' \
+    '.status_comments[0].block |= (.after.end = .end)' \
+    '.status_comments[0].block |= (.after.end = .start)' \
+    '.status_comments[0].block = [.status_comments[0].block]' \
+    '.status_comments[0].line_tails[0].tail = "(?x)a #"' \
     '.status_comments[0].line_tails[0].prefix = "<strong"' \
     'del(.status_comments[0].line_tails[0].tail)' \
     '.status_comments[0].line_tails[0].tail = ""' \
@@ -1956,7 +1967,7 @@ for malformed in \
     '.status_comments[0].line_tails[0].tail = "a)|(b"' \
     '.status_comments[0].line_tails[0].tail = "x*"' \
     '.status_comments[0].line_tails[0].from = " · "' \
-    '.status_comments[0].block = []' \
+    '.status_comments[0].blocks = []' \
     '.status_comments = {}' \
     '.status_comments += [{actor_id: "2"}]'; do
     declared_registry "$malformed"
@@ -2002,7 +2013,7 @@ for activity_case in declared malformed unreadable; do
     [ "$given" = "$checked" ] || fail "#1787 $activity_case: the given list does not reproduce the check's value"
     ! grep -q 'contents/agent-registry.json' "$log" || fail "#1787 $activity_case: a given list was read again"
 done
-for refused in '{}' 'nonsense' '[{"actor_id":"1"}]'; do
+for refused in '' '{}' 'nonsense' '[{"actor_id":"1"}]'; do
     ! "$watchdog_bin" -k 5 "$watchdog_sec" "$gate" fingerprint --repo example/repo --pr 493 --status-rules "$refused" >/dev/null 2>&1 ||
         fail "#1787: --status-rules accepted $refused"
 done

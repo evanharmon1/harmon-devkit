@@ -3,16 +3,14 @@
     {
       "actor_id": "136622811",
       "marker": "<!-- coderabbit-ai-generated:v1 -->\n\n<!-- This is an auto-generated comment: summarize by coderabbit.ai -->",
-      "blocks": [
-        {
-          "start": "<!-- This is an auto-generated comment: skip review by coderabbit.ai -->",
-          "end": "<!-- end of auto-generated comment: skip review by coderabbit.ai -->",
-          "after": {
-            "start": "<!-- review_stack_entry_start -->",
-            "end": "<!-- review_stack_entry_end -->"
-          }
+      "block": {
+        "start": "<!-- This is an auto-generated comment: skip review by coderabbit.ai -->",
+        "end": "<!-- end of auto-generated comment: skip review by coderabbit.ai -->",
+        "after": {
+          "start": "<!-- review_stack_entry_start -->",
+          "end": "<!-- review_stack_entry_end -->"
         }
-      ],
+      },
       "line_tails": [
         {
           "prefix": "<strong>Merge Risk:</strong>",

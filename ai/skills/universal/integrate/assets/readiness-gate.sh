@@ -359,7 +359,7 @@ while [ "$#" -gt 0 ]; do
         --codex-repo-dir) codex_repo_dir=$2 ;;
         --status-rules)
             # A caller may name the list only where nothing is judged by it.
-            [ "$command_name" = fingerprint ] || usage
+            [ "$command_name" = fingerprint ] && [ -n "$2" ] || usage
             status_rules_arg=$2
             ;;
         --allow-edited-root)
@@ -864,17 +864,20 @@ usable_status_rules() {
 }
 
 load_status_rules() {
-    local base encoded loaded
+    local base reply loaded=
     status_rules='[]'
     base="$(jq -r '.base.sha // empty' <<<"$fp_pr")" && valid_sha "$base" || return 0
-    if ! encoded="$(run_gh api "repos/$repo/contents/agent-registry.json?ref=$base" --jq .content 2>/dev/null)" ||
-        ! loaded="$(base64 -d <<<"$encoded" 2>/dev/null | usable_status_rules)"; then
-        echo "readiness-gate: cannot read agent-registry.json at $base; every comment counts in full" >&2
-    elif [ "$loaded" = null ]; then
-        echo "readiness-gate: status_comments in agent-registry.json at $base is malformed; every comment counts in full" >&2
+    if reply="$(run_gh api "repos/$repo/contents/agent-registry.json?ref=$base" --jq .content 2>&1)"; then
+        loaded="$(base64 -d <<<"$reply" 2>/dev/null | usable_status_rules)" || loaded=
     else
-        status_rules=$loaded
+        # A repository without the file declares nothing: nothing to report.
+        [[ "$reply" != *'HTTP 404'* ]] || return 0
     fi
+    case "$loaded" in
+    '') echo "readiness-gate: cannot read agent-registry.json at $base; every comment counts in full" >&2 ;;
+    null) echo "readiness-gate: status_comments in agent-registry.json at $base is malformed; every comment counts in full" >&2 ;;
+    *) status_rules=$loaded ;;
+    esac
 }
 
 compute_fingerprint() {
