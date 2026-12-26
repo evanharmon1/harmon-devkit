@@ -433,7 +433,12 @@ coderabbit)
     bin="${FINDER_REVIEW_CODERABBIT_BIN:-coderabbit}"
     harness_slug="" # not a harness of the registry: it runs no agent of ours
     install_hint="Install the CodeRabbit CLI (https://docs.coderabbit.ai/cli), sign in with 'coderabbit auth login', then re-run."
-    agent_limit="${FINDER_REVIEW_TIMEOUT_SECONDS:-2400}" # a bad value makes timeout itself fail
+    export GIT_NO_REPLACE_OBJECTS=1 # the scope is what the commits really hold
+    agent_limit="${FINDER_REVIEW_TIMEOUT_SECONDS:-2400}"
+    [[ "$agent_limit" =~ ^[1-9][0-9]{0,5}$ ]] || {
+        echo "FINDER_REVIEW_TIMEOUT_SECONDS must be a positive number of seconds (got: '$agent_limit')" >&2
+        exit 2
+    }
     agent_timeout="$(command -v timeout || command -v gtimeout)" || {
         echo "neither timeout nor gtimeout is installed to bound the run of $slug" >&2
         exit 1
@@ -644,7 +649,7 @@ refuse_large_prompt() {
         exit 1
     fi
 }
-refuse_large_prompt
+[ "$TOOL" = coderabbit ] || refuse_large_prompt
 
 # agent_args CHECKOUT — the headless, read-only invocation of the agent
 # finder's harness. Both forms end in -p, which the prompt follows.
@@ -890,7 +895,7 @@ create_scratch || {
     echo "Refusing to run $slug: its finder-specific scratch checkout could not be built; no review ran." >&2
     exit 1
 }
-trap 'sandbox_cleanup; review_envelope_cleanup; [ -z "$agent_tmp" ] || rm -rf "$agent_tmp"; [ -z "$held_answer" ] || rm -f "$held_answer"' EXIT
+trap 'sandbox_cleanup; review_envelope_cleanup; [ -z "$agent_tmp" ] || rm -rf "$agent_tmp"; [ -z "$held_answer" ] || rm -f "$held_answer" "$held_answer.names"' EXIT
 
 echo "==> $slug over: $scope" >&2
 if [ "${readonly_sandbox_degraded:-0}" = 1 ]; then
@@ -909,10 +914,26 @@ coderabbit_refuse() {
     echo "Refusing $slug: $(printf '%s' "$1" | tr '[:cntrl:]' ' ' | cut -c1-400). No review counts, whatever the tool printed." >&2
     exit 1
 }
-# coderabbit_judge ANSWER BASE FILES — why ANSWER is not the one form that
-# counts, or nothing. FILES is the JSON list of the scope's files.
+# The names of the resolved scope. Staged and unstaged changes are listed apart,
+# because together they hide one that was staged and undone. Untracked names come
+# from ls-files and not from the collected diff, which misses some (#2617).
+coderabbit_scope() {
+    local -a names=(git diff --no-ext-diff --no-renames --no-relative --ignore-submodules=none --name-only -z)
+    case "$review_diff_spec" in
+    worktree | both:*)
+        [ "$review_diff_spec" = worktree ] || "${names[@]}" "$review_diff_from" "$review_diff_to" || return 1
+        "${names[@]}" --cached "$scope_head" && "${names[@]}" && git ls-files -z --others --exclude-standard
+        ;;
+    *) "${names[@]}" "$review_diff_from" "$review_diff_to" ;;
+    esac
+}
+coderabbit_names() { jq -Rs 'split([0] | implode)[:-1] | unique'; }
+# coderabbit_judge ANSWER BASE NAMES — why ANSWER is not the one form that counts,
+# or nothing. NAMES is a file with two JSON lists: the scope's files, and those of
+# them that git treats as binary.
 coderabbit_judge() {
-    jq -Rrn --arg base "$2" --argjson files "$3" '
+    jq -Rrn --arg base "$2" --slurpfile names "$3" '
+        $names as [$files, $binary] |
         def n($type): [.[] | select(.type == $type)] | length;
         [inputs | try fromjson catch null] |
         [.[] | select(type == "object" and (.type | IN("finding", "unverified_finding")))] as $found | .[-1] as $end |
@@ -931,6 +952,7 @@ coderabbit_judge() {
         elif ($end.reviewedFiles | type) != "array" or $end.reviewedFiles == [] then "it names no file as reviewed"
         elif ($end.reviewedFiles + ($end.excludedBinaryFiles // []) | sort) != ($files | sort) then
             "the files it names are not the files of the scope (missing: \($files - $end.reviewedFiles - ($end.excludedBinaryFiles // [])); extra: \($end.reviewedFiles + ($end.excludedBinaryFiles // []) - $files))"
+        elif ($end.excludedBinaryFiles // []) - $binary != [] then "it skipped as binary what git reads as text: \(($end.excludedBinaryFiles // []) - $binary)"
         elif any($found[]; .fileName | IN($files[]) | not) then "a finding is on a file outside the scope"
         elif any($found[]; (.type == "finding" and (.severity | IN("critical", "major", "minor", "trivial", "info", "none") | not)) or ((.comment // .title // "") == "")) then
             "a finding has no text or a severity this runner does not know"
@@ -957,10 +979,16 @@ if [ "$TOOL" = coderabbit ]; then
     range_configs=(.coderabbit.yaml .coderabbit.yml coderabbit.yaml coderabbit.yml .coderabbit.config.ts)
     range_config="$(sandbox_range_git diff --name-only HEAD^ HEAD -- "${range_configs[@]}")"
     [ -z "$range_config" ] || coderabbit_refuse "the scope changes $range_config, which the tool would follow while reviewing it"
+    range_config="$(sandbox_range_git ls-tree HEAD -- "${range_configs[@]}")"
+    ! grep -q '^120000' <<<"$range_config" || coderabbit_refuse "a CodeRabbit configuration file is a symbolic link, so what it says is not checked"
     range_config="$(sandbox_range_git grep -l path_filters HEAD -- "${range_configs[@]}" || [ $? -eq 1 ])"
-    [ -z "$range_config" ] || coderabbit_refuse "${range_config#HEAD:} has path_filters, and the tool names a file it filtered out as reviewed"
-    range_files="$(sandbox_range_git diff --name-only -z --find-renames HEAD^ HEAD | jq -Rs 'split([0] | implode)[:-1]')"
-    [ "$range_files" != '[]' ] || coderabbit_refuse "the parts of the scope cancel out, so there is nothing to review"
+    [ -z "$range_config" ] || coderabbit_refuse "${range_config#HEAD:} has the word path_filters, if only in a comment, and the tool names a file it filtered out as reviewed"
+    range_other="$({ coderabbit_scope | coderabbit_names && sandbox_range_git diff --name-only --no-renames -z HEAD^ HEAD | coderabbit_names; } |
+        jq -rs 'if .[0] == .[1] then empty else .[0] - .[1] + (.[1] - .[0]) | tojson end')" || coderabbit_refuse "the files of the scope could not be listed"
+    [ -z "$range_other" ] || coderabbit_refuse "a change that is committed or staged and then undone in the working tree is in the scope and would not be reviewed. Commit or restore it, or review with --base or --commit: $range_other"
+    { sandbox_range_git diff --name-only -z --find-renames HEAD^ HEAD | coderabbit_names &&
+        sandbox_range_git diff --numstat -z --no-renames HEAD^ HEAD | coderabbit_names |
+        jq 'map(select(startswith("-\t-\t"))[4:])'; } >"$held_answer.names" || coderabbit_refuse "the files of the scope could not be listed"
     args=(review --agent --fresh --committed --base-commit "$range_base")
     sandbox_exec "$agent_timeout" -k 20 "$agent_limit" "$bin" "${args[@]}" >"$held_answer" </dev/null || finder_status=$?
 elif [ "$TOOL" = agent ]; then
@@ -1017,7 +1045,7 @@ if [ -n "$tree_before" ]; then
 fi
 if [ "$TOOL" = coderabbit ]; then
     [ "$finder_status" -ne 124 ] && [ "$finder_status" -ne 137 ] || coderabbit_refuse "it was stopped after ${agent_limit}s"
-    range_cause="$(coderabbit_judge "$held_answer" "$range_base" "$range_files")"
+    range_cause="$(coderabbit_judge "$held_answer" "$range_base" "$held_answer.names")"
     [ -z "$range_cause" ] || coderabbit_refuse "$range_cause"
     [ "$finder_status" -eq 0 ] || coderabbit_refuse "it exited $finder_status, so its review failed or is incomplete"
     range_report="$(coderabbit_report "$held_answer")" || coderabbit_refuse "its findings could not be printed"

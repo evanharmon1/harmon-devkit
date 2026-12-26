@@ -438,7 +438,7 @@ sandbox_range_git() {
     (
         # shellcheck disable=SC2046 # a list of variable names
         unset $(git rev-parse --local-env-vars)
-        GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1 \
+        GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
             GIT_AUTHOR_NAME=scope GIT_AUTHOR_EMAIL=scope@example.invalid \
             GIT_COMMITTER_NAME=scope GIT_COMMITTER_EMAIL=scope@example.invalid \
             git --git-dir="$readonly_sandbox_dir/.git" --work-tree="$readonly_sandbox_dir" \
@@ -446,11 +446,19 @@ sandbox_range_git() {
     )
 }
 
+# git on the real repository, which it only reads: the index and every new object
+# are in the scratch one, and nothing of the caller's configuration starts.
+sandbox_source_git() {
+    GIT_INDEX_FILE="$readonly_sandbox_dir/.git/scope-index" GIT_NO_LAZY_FETCH=1 \
+        GIT_OBJECT_DIRECTORY="$readonly_sandbox_dir/.git/objects" GIT_ALTERNATE_OBJECT_DIRECTORIES="$sandbox_source_objects" \
+        git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.splitIndex=false "$@"
+}
+
 # sandbox_create_range FROM [TO] — for a CLI that picks what it reviews: a
 # scratch repository of two commits, FROM's tree and on top of it TO's tree, or
 # without TO the working tree with its untracked files. There is no other
-# commit, ref, remote or setting in it to review or to compare with. Objects are
-# borrowed from the real repository; new ones stay in the scratch one.
+# commit, ref, remote or setting in it to review or to compare with. It has its
+# own copy of the objects: the sandbox hides a real repository under HOME.
 sandbox_create_range() {
     readonly_sandbox_degraded=0
     sandbox_resolve_bwrap || readonly_sandbox_degraded=1
@@ -462,24 +470,22 @@ sandbox_create_range() {
     }
 }
 sandbox_fill_range() {
-    local objects from to base head
-    objects="$(git rev-parse --path-format=absolute --git-path objects)" &&
-        from="$(GIT_NO_REPLACE_OBJECTS=1 git rev-parse --verify "$1^{tree}")" &&
-        sandbox_range_git init -q --template= &&
-        printf '%s\n' "$objects" >"$readonly_sandbox_dir/.git/objects/info/alternates" || return 1
+    local from to base head sandbox_source_objects
+    sandbox_source_objects="$(git rev-parse --path-format=absolute --git-path objects)" &&
+        from="$(git rev-parse --verify "$1^{tree}")" &&
+        sandbox_range_git init -q --template= || return 1
     if [ -n "${2:-}" ]; then
-        to="$(GIT_NO_REPLACE_OBJECTS=1 git rev-parse --verify "$2^{tree}")" || return 1
+        to="$(git rev-parse --verify "$2^{tree}")" || return 1
     else
-        # On a copy of the index, so a staged file that an ignore rule names stays in.
-        cp "$(git rev-parse --git-path index)" "$readonly_sandbox_dir/.git/scope-index" || return 1
-        to="$(
-            export GIT_INDEX_FILE="$readonly_sandbox_dir/.git/scope-index" GIT_NO_REPLACE_OBJECTS=1 \
-                GIT_OBJECT_DIRECTORY="$readonly_sandbox_dir/.git/objects" GIT_ALTERNATE_OBJECT_DIRECTORIES="$objects"
-            git -c core.hooksPath=/dev/null -c core.fsmonitor=false add -A && git write-tree
-        )" || return 1
-        rm -f "$readonly_sandbox_dir/.git/scope-index"
+        # From the entries of the index, so a staged file that an ignore rule names
+        # stays in, and without its cached times, so every file is read again.
+        git ls-files -s -z | sandbox_source_git update-index -z --index-info &&
+            sandbox_source_git add -A && to="$(sandbox_source_git write-tree)" || return 1
     fi
-    base="$(sandbox_range_git commit-tree "$from" -m 'scope base')" &&
+    printf '%s\n' "$from" "$to" | sandbox_source_git rev-list --objects --stdin |
+        sandbox_source_git pack-objects -q "$readonly_sandbox_dir/.git/objects/pack/pack" >/dev/null &&
+        rm -f "$readonly_sandbox_dir/.git/scope-index" &&
+        base="$(sandbox_range_git commit-tree "$from" -m 'scope base')" &&
         head="$(sandbox_range_git commit-tree "$to" -p "$base" -m 'scope')" &&
         sandbox_range_git symbolic-ref HEAD refs/heads/scope &&
         sandbox_range_git reset -q --hard "$head" &&
