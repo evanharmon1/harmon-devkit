@@ -90,7 +90,7 @@ jobs:
           # yq comes from the setup action above (lint-tools: "true") — do not
           # re-install it here.
           # renovate: datasource=pypi depName=copier
-          COPIER_VERSION=9.19.1
+          COPIER_VERSION=9.19.2
           python -m pip install "copier==${COPIER_VERSION}"
       - name: Lint
         run: task check
@@ -117,7 +117,7 @@ jobs:
       - name: Install devkit test tools
         run: |
           # renovate: datasource=pypi depName=copier
-          COPIER_VERSION=9.19.1
+          COPIER_VERSION=9.19.2
           python -m pip install "copier==${COPIER_VERSION}"
       # Its own step, outside the suite it guards: it is also a suite member (so
       # `verify` runs it), but deleting the suite step below would delete the
@@ -152,7 +152,7 @@ jobs:
           # yq comes from the setup action above (lint-tools: "true") — do not
           # re-install it here.
           # renovate: datasource=pypi depName=copier
-          COPIER_VERSION=9.19.1
+          COPIER_VERSION=9.19.2
           python -m pip install "copier==${COPIER_VERSION}"
       - run: task test:project:contracts
         env:
@@ -180,7 +180,7 @@ jobs:
           # yq comes from the setup action above (lint-tools: "true") — do not
           # re-install it here.
           # renovate: datasource=pypi depName=copier
-          COPIER_VERSION=9.19.1
+          COPIER_VERSION=9.19.2
           python -m pip install "copier==${COPIER_VERSION}"
       - run: task test:project:helpers
         env:
@@ -214,7 +214,7 @@ jobs:
           # yq comes from the setup action above (lint-tools: "true") — do not
           # re-install it here.
           # renovate: datasource=pypi depName=copier
-          COPIER_VERSION=9.19.1
+          COPIER_VERSION=9.19.2
           python -m pip install "copier==${COPIER_VERSION}"
       # Group timings from Task's live started/finished lines; bash's pipefail
       # keeps the task's exit status as the step's.
