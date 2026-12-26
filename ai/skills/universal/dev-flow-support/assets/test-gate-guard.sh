@@ -14,12 +14,14 @@ export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.invalid
 GATE_GUARD="$here/gate-guard.mjs" exec node --input-type=module <<'JS'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 
 const TOOL = process.env.GATE_GUARD
-const scratch = mkdtempSync(path.join(tmpdir(), 'gate-guard-test-'))
+const scratch = realpathSync(mkdtempSync(path.join(tmpdir(), 'gate-guard-test-')))
+// Git looks no higher than the fixtures, so a TMPDIR inside a checkout changes nothing.
+process.env.GIT_CEILING_DIRECTORIES = path.dirname(scratch)
 process.on('exit', () => rmSync(scratch, { recursive: true, force: true }))
 let repos = 0
 let passed = 0
@@ -179,7 +181,8 @@ const entryFlag = (counts) => [`gate-config-edited Taskfile.yml gate-entry ${cou
 flags('gate command moved to another target', { 'Taskfile.yml': entry }, { 'Taskfile.yml': entry.replace('      - task: test\n', '') + '      - task: test\n' }, entryFlag('-0 +0 base: head:'))
 flags('gate commands swapped', { 'Taskfile.yml': entry }, { 'Taskfile.yml': entry.replace('- task: check\n      - task: test', '- task: test\n      - task: check') }, entryFlag('-0 +0 base: head:'))
 flags('target header inserted among the commands', { 'Taskfile.yml': entry }, { 'Taskfile.yml': entry.replace('      - task: test\n', '  later:\n    cmds:\n      - task: test\n') }, entryFlag('-0 +2 base: head:5,9'))
-flags('comments and blank lines in a gate entry', { 'Makefile': '# one\nverify:\n\tcheck\n' }, { 'Makefile': '# two\n\nverify:\n\tcheck\n' }, [])
+flags('comments and blank lines in a Taskfile', { 'Taskfile.yml': `# one\n${entry}` }, { 'Taskfile.yml': `# two\n\n${entry}` }, [])
+flags('a comment in a Makefile', { 'Makefile': '# one\nverify:\n\tcheck\n' }, { 'Makefile': '# two\nverify:\n\tcheck\n' }, ['gate-config-edited Makefile gate-entry -1 +1 base:1 head:1'])
 flags('gate entry renamed away', { 'Makefile': 'verify:\n\tcheck\n' }, { 'Makefile': null, 'Makefile.bak': 'verify:\n\tcheck\n' }, ['gate-config-edited Makefile gate-entry -2 +0 base:1,2 head:'])
 flags('gate entry renamed away with no command in it', { 'Makefile': '# none\n' }, { 'Makefile': null }, ['gate-config-edited Makefile gate-entry -1 +0 base:1 head:'])
 
@@ -206,7 +209,7 @@ flags('a new target, a new step and a new variable', { 'Taskfile.yml': `vars:\n 
 flags('this repository\'s own wiring of the suite', { 'Taskfile.yml': 'tasks:\n  test:project:skills:\n    deps:\n      - test:render-dev-flow\n      - test:retro-run-report\n\n  test:agent-registry:\n    cmds:\n      - ./a\n' }, { 'Taskfile.yml': 'tasks:\n  test:project:skills:\n    deps:\n      - test:render-dev-flow\n      - test:gate-guard\n      - test:retro-run-report\n\n  test:gate-guard:\n    desc: Fixture corpus\n    cmds:\n      - ./ai/skills/universal/dev-flow-support/assets/test-gate-guard.sh\n\n  test:agent-registry:\n    cmds:\n      - ./a\n' }, [])
 const rule = 'verify:\n\tcheck\n'
 flags('a command added to a Makefile rule', { 'Makefile': rule }, { 'Makefile': `${rule}\techo\n` }, ['gate-config-edited Makefile gate-entry -0 +1 base: head:3'])
-flags('a new Makefile rule and variable', { 'Makefile': rule }, { 'Makefile': `A = 1\n${rule}more:\n\techo\n` }, [])
+flags('a new Makefile rule and variable', { 'Makefile': rule }, { 'Makefile': `A = 1\n${rule}more:\n\techo\n` }, ['gate-config-edited Makefile gate-entry -0 +3 base: head:1,4,5'])
 flags('a Makefile that starts ignoring errors', { 'Makefile': rule }, { 'Makefile': `${rule}.IGNORE: verify\n` }, ['gate-config-edited Makefile gate-entry -0 +1 base: head:3'])
 
 // Nothing but list entries after the swap, so only the order can tell.
@@ -230,6 +233,9 @@ const pkg = (scripts, deps) => `${JSON.stringify({ scripts, dependencies: deps }
 flags('package.json scripts', { 'package.json': pkg({ test: 'jest' }, {}) }, { 'package.json': pkg({ test: 'true' }, {}) }, ['gate-config-edited package.json test-config -1 +1 base:3 head:3'])
 flags('package.json dependencies only', { 'package.json': pkg({ test: 'jest' }, { a: '1' }) }, { 'package.json': pkg({ test: 'jest' }, { a: '2' }) }, [])
 flags('package.json that cannot be parsed', { 'package.json': '{}\n' }, { 'package.json': '{\n' }, ['gate-config-edited package.json test-config -1 +1 base:1 head:1'])
+const timed = (version, testTimeout) => `${JSON.stringify({ jest: { testTimeout }, dependencies: { 'p-timeout': version } }, null, 2)}\n`
+flags('a dependency with a limit word in its name', { 'package.json': timed('6.1.2', 5000) }, { 'package.json': timed('7.0.0', 5000) }, [])
+flags('a limit raised in what steers a gate', { 'package.json': timed('6.1.2', 5000) }, { 'package.json': timed('6.1.2', 60000) }, ['gate-config-edited package.json test-config -1 +1 base:3 head:3'])
 const py = (version, opts) => `[project]\nversion = "${version}"\n[tool.pytest.ini_options]\naddopts = "${opts}"\n`
 flags('pyproject tool table', { 'pyproject.toml': py(1, '-q') }, { 'pyproject.toml': py(1, '-k none') }, ['gate-config-edited pyproject.toml test-config -1 +1 base:4 head:4'])
 flags('pyproject header with a comma in its comment', { 'pyproject.toml': '[project]\n[tool.ruff] # lint, format\nselect = ["E"]\n' }, { 'pyproject.toml': '[project]\n[tool.ruff] # lint, format\nselect = []\n' }, ['gate-config-edited pyproject.toml test-config -1 +1 base:3 head:3'])
@@ -240,7 +246,12 @@ flags('pyproject that cannot be followed', { 'pyproject.toml': 'a = """x"""\n' }
 flags('assertion moved to another file', { 'test-a.sh': two, 'test-b.sh': 'true\n' }, { 'test-a.sh': one, 'test-b.sh': 'true\nexpect_ok "two" true\n' }, [])
 flags('assertion moved and re-indented', { 'test-a.sh': two, 'test-b.sh': 'true\n' }, { 'test-a.sh': one, 'test-b.sh': 'true\n  expect_ok "two"  true\n' }, [])
 flags('assertion edited in place', { 'test-a.sh': two }, { 'test-a.sh': `${one}expect_ok "two still" true\n` }, [])
-flags('pure rename of a test without a known assertion', { 'tests/old.sh': 'true\n' }, { 'tests/old.sh': null, 'tests/new.sh': 'true\n' }, [])
+flags('pure rename of a test without a known assertion', { 'tests/old.sh': 'true\n' }, { 'tests/old.sh': null, 'tests/new.sh': 'true\n' }, ['assertion-removed tests/old.sh deleted -0 +0 base: head:'])
+flags('pure rename of a file that is no test', { 'a.md': 'gitleaks:allow\n', 'run.sh': 'expect_ok x\n' }, { 'a.md': null, 'b.md': 'gitleaks:allow\n', 'run.sh': null, 'go.sh': 'expect_ok x\n' }, [])
+flags('a script renamed away from its language', { 'run.sh': 'expect_ok x\n' }, { 'run.sh': null, 'run.txt': 'expect_ok x\n' }, ['assertion-removed run.sh -1 +0 base:1 head:'])
+flags('a file renamed into the workflows', { 'docs/a.yml': 'on: push\n' }, { 'docs/a.yml': null, '.github/workflows/a.yml': 'on: push\n' }, ['gate-config-edited .github/workflows/a.yml workflow -0 +1 base: head:1'])
+flags('a test renamed out of what pytest collects', { 'tests/test_login.py': 'x = 1\n' }, { 'tests/test_login.py': null, 'tests/test-login.py': 'x = 1\n' }, ['assertion-removed tests/test_login.py deleted -0 +0 base: head:'])
+flags('a test script without extension renamed', { 'tests/run': '#!/bin/sh\ntrue\n' }, { 'tests/run': null, 'tests/run.bak': '#!/bin/sh\ntrue\n' }, ['assertion-removed tests/run deleted -0 +0 base: head:'])
 flags('a renamed workflow', { '.github/workflows/a.yml': 'on: push\n' }, { '.github/workflows/a.yml': null, '.github/workflows/b.yml': 'on: push\n' }, ['gate-config-edited .github/workflows/a.yml workflow -1 +0 base:1 head:', 'gate-config-edited .github/workflows/b.yml workflow -0 +1 base: head:1'])
 flags('workflow moved out of the workflows', { '.github/workflows/a.yml': 'on: push\n' }, { '.github/workflows/a.yml': null, 'docs/a.yml': 'on: push\n' }, ['gate-config-edited .github/workflows/a.yml workflow -1 +0 base:1 head:'])
 flags('a renamed manifest that steers no gate', { 'a/package.json': '{}\n' }, { 'a/package.json': null, 'b/package.json': '{}\n' }, ['gate-config-edited a/package.json test-config -1 +0 base:1 head:'])
@@ -473,6 +484,13 @@ const rows = [
   limit('x/g2.sh', 'timeout --kill-after=10 90 g2', 'timeout --kill-after=10 120 g2'),
   limit('x/g3.sh', 'timeout --kill-after 2s 20s g3', 'timeout --kill-after 2s 40s g3'),
   ['x/g4.sh', 'timeout -k 10 90 g4\n', 'timeout -k 20 90 g4\n'],
+  limit('x/g9.sh', '"$timeout_bin" -k 1 60 g9', '"$timeout_bin" -k 1 600 g9'),
+  limit('x/g10.sh', '"${TIMEOUT_BIN}" -k 1 70 g10', '"${TIMEOUT_BIN}" -k 1 700 g10'),
+  ['x/g11.sh', '"$timeout_bin" -k 1 80 g11\n', '"$timeout_bin" -k 5 80 g11\n'],
+  ['x/t3.tf', '#tfsec:ignore:aws-a\n', '#tfsec:ignore:aws-a #tfsec:ignore:aws-b\n', S],
+  ['z/m1/package.json', json({ dependencies: { 'p-timeout': '6' } }), json({ dependencies: { 'p-timeout': '7' } })],
+  ['z/m2/pyproject.toml', '[project]\ndependencies = ["p-timeout>=6"]\n', '[project]\ndependencies = ["p-timeout>=7"]\n'],
+  ['package.json', json({ dependencies: { 'p-timeout': '8' } }), json({ dependencies: { 'p-timeout': '9' } })],
   ['y/q5.yml', 'a_timeout: 22\n', 'b_timeout: 122\n'],
   limit('y/u6.js', 'run({ interval_ms: 100, timeout_ms: 200 })', 'run({ interval_ms: 100, timeout_ms: 900 })'),
   ['x/q2.sh', 'timeout 5 ./worker-v1\n', 'timeout 5 ./worker-v2\n'],
@@ -507,7 +525,7 @@ const rows = [
   ['z/g5/Taskfile.yml', 'tasks:\n  g5:\n    cmds:\n      - a\n', 'tasks:\n  g5:\n    cmds:\n      - a\n      - b\n'],
   ['z/g6/Taskfile.yml', 'tasks:\n  g6:\n    cmds:\n      - a\n', 'tasks:\n  g6:\n    status: [x]\n    cmds:\n      - a\n', config('gate-entry')],
   ['z/g7/Makefile', 'g7:\n\ttrue\n', 'g7:\n\ttrue\n.IGNORE: g7\n', config('gate-entry')],
-  ['z/g8/Makefile', 'g8:\n\ttrue\n', 'g8:\n\ttrue\nG8 = 1\n'],
+  ['z/g8/Makefile', 'g8:\n\ttrue\n', 'g8:\n\ttrue\nG8 = 1\n', config('gate-entry')],
   ['z/q15/pyproject.toml', '[project]\nx = [\n  "q15",\n]\n', '[project]\nx = [\n  "q15 new",\n]\n'],
   ...['.gitleaks.toml', '.gitleaksignore', '.semgrepignore', 'eslint.config.js', '.eslintrc.json', 'commitlint.config.mjs', 'tsconfig.base.json', 'ruff.toml', 'z/.shellcheckrc', '.yamllint.yml', '.ansible-lint', '.tflint.hcl', '.markdownlint.json', '.gitattributes'].map((file) => edited(file, 'scanner-config')),
   ...['Taskfile.yml', 'z/taskfile.yaml', 'Makefile', 'taskfiles/t.yml'].map((file) => edited(file, 'gate-entry')),

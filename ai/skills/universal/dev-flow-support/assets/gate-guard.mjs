@@ -11,15 +11,16 @@
 // `removed`/`added` count lines; `lines` holds at most ten numbers per side (for identical lines, the number
 // of one of them). No source text is output. A `path` is branch text: escape it.
 // An empty list means "no flagged edit", never "no gate weakened". Covered: Bash, JavaScript and TypeScript,
-// Python, YAML, TOML, Terraform; no other language (Go, Ruby, bats and more). The tables hold common forms,
-// not all. It does not see: code made dead (`if false`, a block comment, a heredoc), an assertion weakened in
-// place or swapped for another in the same file, an early exit, a flipped expectation, `|| true`, a removed
-// limit, Ansible `that:` items. A limit written as a calculation (`5 * 60 * 1000`) or in mixed units
-// (`2m30s`) is not read, and limits are compared within one path only. A marker moved to another line of the
-// same file is not seen, nor a lost executable bit outside configuration files. Identical text moved between
-// code files counts as moved. A test file renamed and edited can be flagged under its old path. The
-// TypeScript, Terraform and Ansible rules are untried on real changes. The fixed lists below are governing
-// code: a caller judging a change runs that change's governing commit's copy. It imports nothing local.
+// Python, YAML, TOML, Terraform, and no other language (Go, Ruby, bats). The tables hold common forms, not all.
+// Not seen: code made dead (`if false`, a block comment, a heredoc); an assertion weakened or swapped in the same
+// file; an early exit; a flipped expectation; `|| true`; a removed limit; Ansible `that:` items; a limit written
+// as a calculation (`5 * 60 * 1000`) or in mixed units (`2m30s`), or compared across paths; of two limits with the
+// same text in front, a raise where one takes the old value of the other; a marker moved to another line of its
+// file; a lost executable bit outside configuration files; a line added outside `tasks:` in a Taskfile (`env:`,
+// `set:`, `silent:`). A path that is not valid UTF-8 is printed inexactly. Identical text moved between code
+// files counts as moved; a renamed test file is flagged under its old path. The TypeScript, Terraform and
+// Ansible rules are untried on real changes. The fixed lists below are governing code: a caller judging a
+// change runs that change's governing commit's copy. It imports nothing local.
 import { spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import path from 'node:path'
@@ -36,6 +37,7 @@ const CONFIG = {
   'scanner-config': /(^|\/)(\.gitleaks\.toml|\.gitleaksignore|\.semgrepignore|eslint\.config\.[cm]?[jt]s|\.eslintrc[^/]*|commitlint\.config\.[^/]+|tsconfig[^/]*\.json|ruff\.toml|\.shellcheckrc|\.yamllint[^/]*|\.ansible-lint|\.tflint\.hcl|\.markdownlint[^/]*|\.gitattributes)$/,
   'gate-entry': /(^|\/)([Tt]askfile\.ya?ml|Makefile)$|^taskfiles\//,
 }
+const MANIFEST = /(^|\/)(package\.json|pyproject\.toml)$/
 const configOf = (file) => Object.keys(CONFIG).find((name) => CONFIG[name].test(file))
 const EXTENSIONS = { sh: /\.(sh|bash|zsh)$/, js: /\.([cm]?[jt]s|[jt]sx)$/, py: /\.py$/, yaml: /\.ya?ml$/, toml: /\.toml$/, tf: /\.(tf|hcl)$/, json: /\.json$/ }
 const CODE = ['sh', 'js', 'py', 'yaml', 'toml', 'tf']
@@ -46,9 +48,7 @@ function languageOf(file, text) {
   const shebang = /^#!.*?\b(bash|sh|zsh|python3?|node)\b/.exec(text)?.[1]
   return shebang && (shebang.startsWith('python') ? 'py' : shebang === 'node' ? 'js' : 'sh')
 }
-const TEST_NAME = /(^|\/)(test[-_][^/]*|[^/]*_test\.py|[^/]*\.(test|spec)\.[cm]?[jt]sx?|[^/]*\.tftest\.hcl)$/
-const TEST_DIR = /(^|\/)(tests?|__tests__)\//
-const isTest = (file) => TEST_NAME.test(file) || TEST_DIR.test(file)
+const TEST_PATH = /(^|\/)(test[-_][^/]*|[^/]*_test\.py|[^/]*\.(test|spec)\.[cm]?[jt]sx?|[^/]*\.tftest\.hcl)$|(^|\/)(tests?|__tests__)\//
 
 const JS_ASSERT = /\bassert(\.[A-Za-z]+)?\s*\(|\bexpect\s*\(/
 const PY_ASSERT = /^\s*assert\b|\.assert[A-Z_]\w*\s*\(|\bpytest\.raises\s*\(/
@@ -65,18 +65,18 @@ const PY_SKIP = /\bpytest\.mark\.(skip|skipif|xfail)\b|@unittest\.(skip|skipIf|s
 const SH_SKIP = /(^|\|\||&&|;|\)|\bthen\b)\s*(skip|skip_case|skip_test)\s+["'$]|\b(echo|printf)\s+["'](SKIP|skip(ped|ping)?)[: ]/
 const YAML_SKIP = /^\s*(-\s+)?(continue-on-error:\s*true\b|if:\s*(false|\$\{\{\s*false\s*\}\})\s*$|(ignore_errors?|ignore_unreachable):\s*(true|yes)\b|failed_when:\s*false\b)/i
 const skipPatterns = (language, file) => language === 'sh'
-  ? (isTest(file) ? [SH_SKIP, JS_SKIP, PY_SKIP] : []) // other scripts print "SKIP" too
+  ? (TEST_PATH.test(file) ? [SH_SKIP, JS_SKIP, PY_SKIP] : []) // other scripts print "SKIP" too
   : ({ js: [JS_SKIP], py: [PY_SKIP], yaml: [YAML_SKIP] }[language] ?? [])
-const SHELLCHECK = /#\s*shellcheck\s+disable=[\w,-]+/
+const SHELLCHECK = /#\s*shellcheck\s+disable=[\w,-]+/g
 const SUPPRESS = {
   sh: [SHELLCHECK],
-  js: [/\beslint-disable(-next-line|-line)?([ \t]+[\w@/-]+([ \t]*,[ \t]*[\w@/-]+)*)?/, /@ts-(ignore|expect-error|nocheck)\b/, /\b(c8|istanbul|v8) ignore\b/, /\b(biome|prettier)-ignore\b/],
-  py: [/#\s*(ruff:\s*)?noqa(:[ \t]*[A-Z0-9, ]+)?/, /#\s*nosec(:[ \t]*[A-Z0-9, ]+)?/, /#\s*type:\s*ignore(\[[^\]]*\])?/, /#\s*pylint:\s*disable(-next)?(=[\w,-]+)?/, /pragma:\s*no\s*cover/],
-  yaml: [SHELLCHECK, /#\s*yamllint\s+disable(-line|-file)?( rule:[\w-]+)*/, /#\s*noqa(:?[ \t]+[\w[\]-]+)?/],
+  js: [/\beslint-disable(-next-line|-line)?([ \t]+[\w@/-]+([ \t]*,[ \t]*[\w@/-]+)*)?/g, /@ts-(ignore|expect-error|nocheck)\b/g, /\b(c8|istanbul|v8) ignore\b/g, /\b(biome|prettier)-ignore\b/g],
+  py: [/#\s*(ruff:\s*)?noqa(:[ \t]*[A-Z0-9, ]+)?/g, /#\s*nosec(:[ \t]*[A-Z0-9, ]+)?/g, /#\s*type:\s*ignore(\[[^\]]*\])?/g, /#\s*pylint:\s*disable(-next)?(=[\w,-]+)?/g, /pragma:\s*no\s*cover/g],
+  yaml: [SHELLCHECK, /#\s*yamllint\s+disable(-line|-file)?( rule:[\w-]+)*/g, /#\s*noqa(:?[ \t]+[\w[\]-]+)?/g],
   toml: [],
-  tf: [/(tflint-ignore|tfsec:ignore|trivy:ignore|checkov:skip)[=:]?[ \t]*[\w:.-]*/],
+  tf: [/(tflint-ignore|tfsec:ignore|trivy:ignore|checkov:skip)[=:]?[ \t]*[\w:.-]*/g],
 }
-const SCANNER_MARKERS = /\bgitleaks:allow\b|\bnosemgrep\b(:[ \t]*[\w.-]+([ \t]*,[ \t]*[\w.-]+)*)?/
+const SCANNER_MARKERS = /\bgitleaks:allow\b|\bnosemgrep\b(:[ \t]*[\w.-]+([ \t]*,[ \t]*[\w.-]+)*)?/g
 const LIMIT_WORDS = /time[-_]?out|deadline|max[-_]?wait|elapsed|seconds|minutes|[-_](secs?|ms|mins?)\b/gi
 const NUMBER = /(\d[\d_]*(?:\.\d+)?)(?:(ms|m|h)\b)?/g
 const UNIT = { ms: 0.001, m: 60, h: 3600 } // seconds, also the unit of a bare number
@@ -116,15 +116,16 @@ function changedEntries(repo, from, to) {
 }
 
 const bucket = (map, key, value) => map.get(key)?.push(value) ?? map.set(key, [value])
-// A rename that keeps the blob, the mode and the test role changes no gate, unless
-// either path is configuration: then both sides are judged.
+// A rename that keeps the blob and the extension changes no gate, unless either path is
+// configuration or a test: then both sides are judged.
 function withoutPureRenames(entries) {
-  const key = (file, side) => `${side.id} ${side.mode} ${extensionOf(file)} ${TEST_NAME.test(file)} ${TEST_DIR.test(file)}`
+  const key = (file, side) => `${side.id} ${extensionOf(file)}`
+  const exempt = (file) => !configOf(file) && !TEST_PATH.test(file)
   const arrived = new Map()
-  for (const entry of entries) if (!entry.old && !configOf(entry.path)) bucket(arrived, key(entry.path, entry.new), entry)
+  for (const entry of entries) if (!entry.old && exempt(entry.path)) bucket(arrived, key(entry.path, entry.new), entry)
   const dropped = new Set()
   for (const gone of entries) {
-    const twin = !gone.new && !configOf(gone.path) && arrived.get(key(gone.path, gone.old))?.pop()
+    const twin = !gone.new && exempt(gone.path) && arrived.get(key(gone.path, gone.old))?.pop()
     if (twin) dropped.add(gone).add(twin)
   }
   return entries.filter((entry) => !dropped.has(entry))
@@ -212,14 +213,14 @@ function flag(kind, file, gone, came, extra = {}) {
 
 // The lines of `lines` whose suppression markers those of `others` do not match one for one.
 function newMarkers(lines, patterns, others, theirs) {
-  const keys = (line, list) => list.map((pattern) => pattern.exec(line.text)?.[0].replace(/\s+/g, '')).filter(Boolean)
+  const keys = (line, list) => list.flatMap((pattern) => [...line.text.matchAll(pattern)].map((found) => found[0].replace(/\s+/g, '')))
   const spare = tally(others.flatMap((line) => keys(line, theirs)))
   return lines.filter((line) => keys(line, patterns).map((key) => take(spare, key)).includes(false))
 }
-// A limit is the first number after a word that names it. In `timeout -k 10 90` the 10 is no limit.
+// A limit is the first number after a word that names it. In `timeout -k 10 90`, or `"$timeout_bin" -k`, the 10 is none.
 function limitsOf(line) {
   const found = new Map() // by where the number stands: two words can name one
-  const text = line.text.replace(/(timeout)\s+(-k\s*|--kill-after[= ])\S+/g, '$1')
+  const text = line.text.replace(/(timeout\w*["}]*)\s+(-k\s*|--kill-after[= ])\S+/gi, '$1')
   for (const word of isComment(text) ? [] : text.matchAll(LIMIT_WORDS)) {
     NUMBER.lastIndex = word.index + word[0].length
     const number = NUMBER.exec(text)
@@ -274,27 +275,24 @@ function owned(text) {
     return above.map((entry) => entry.line).join('\n')
   })
 }
-// Whether every old line keeps its order and owner, and a target that was there gains only list
-// entries. A target is a key under `tasks:`, or a rule of a Makefile.
+// Whether every old line of a Taskfile keeps its order and owner, and a target that was there, a
+// key under `tasks:`, gains only list entries.
 function onlyAdds(file) {
   const wanted = owned(file.before ?? '')
   const old = new Set(wanted)
-  const make = file.path.endsWith('Makefile')
   let found = 0
   for (const line of owned(file.after)) {
     if (line === wanted[found] && ++found) continue
     const chain = line.split('\n')
-    const own = chain.at(-1).trim()
-    if (make && /^\.[A-Z]/.test(own)) return false
-    const inside = make ? chain.length > 1 : chain.length > 2 && chain[0].startsWith('tasks:')
-    if (inside && !/^-(?!\S)/.test(own) && chain.slice(1).every((_, i) => old.has(chain.slice(0, i + 1).join('\n')))) return false
+    const inside = chain.length > 2 && chain[0].startsWith('tasks:') && !/^-(?!\S)/.test(chain.at(-1).trim())
+    if (inside && chain.slice(1).every((_, i) => old.has(chain.slice(0, i + 1).join('\n')))) return false
   }
   return found === wanted.length
 }
 function configEdited(file, config) {
   if (!file.known || file.after === null) return true // unreadable, deleted or renamed away
-  if (config === 'gate-entry') return !onlyAdds(file)
-  if (!/(^|\/)(package\.json|pyproject\.toml)$/.test(file.path)) return true
+  if (config === 'gate-entry') return file.path.endsWith('Makefile') || !onlyAdds(file)
+  if (!MANIFEST.test(file.path)) return true
   const [before, after] = [file.before, file.after].map((text) => gatePart(file.path, text))
   return before === null || after === null || before !== after
 }
@@ -303,7 +301,7 @@ function judge(files) {
   // Limits and configuration are judged before moves cancel: a moved line is still an edit there.
   const early = files.map((file) => {
     const config = configOf(file.path)
-    const raised = file.language || config ? raisedLimits(file.gone, file.came) : []
+    const raised = (file.language || config) && !MANIFEST.test(file.path) ? raisedLimits(file.gone, file.came) : []
     return [raised.length > 0 && flag('limit-raised', file, raised.map(([old]) => old), raised.map(([, line]) => line)),
       config && configEdited(file, config) && flag('gate-config-edited', file, file.gone, file.came, { config })].filter(Boolean)
   })
@@ -313,7 +311,7 @@ function judge(files) {
     const [gone, came] = [file.gone, file.came].map((lines) => lines.filter((line) => !line.moved))
     const matching = (patterns) => [gone, came].map((lines, side) => lines.filter((line) => matches(patterns(file.languages[side]), line)))
     const assertions = matching((language) => ASSERT[language] ?? [])
-    const deletedTest = file.deleted && isTest(file.path) && ['sh', 'js', 'py', 'tf'].includes(file.language)
+    const deletedTest = file.deleted && TEST_PATH.test(file.path) && ['sh', 'js', 'py', 'tf'].includes(file.language)
     if (deletedTest) flags.push(flag('assertion-removed', file, ...assertions, { deleted: true }))
     else if (assertions[0].length > assertions[1].length) flags.push(flag('assertion-removed', file, ...assertions))
     const skips = matching((language) => skipPatterns(language, file.path))
