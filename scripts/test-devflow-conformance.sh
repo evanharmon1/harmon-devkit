@@ -1252,11 +1252,13 @@ for (const [name, disclosure] of [
 
 contradicts("replay refuses a record where only some roles lack profile_tier", (r) => { delete r.roles.reviewer.profile_tier; },
     /roles\.reviewer\.profile_tier is missing/);
+contradicts("replay refuses a record where only the implementer lacks profile_tier", (r) => { delete r.roles.implementer.profile_tier; },
+    /roles\.implementer\.profile_tier is missing/);
 for (const role of ["orchestrator", "implementer", "challenger", "reviewer", "integrator"]) {
     contradicts(`replay refuses a raised ${role} tier with no disclosure`, (r) => {
         Object.assign(r.roles[role], { tier: "apex", source: "operator" });
         r.disclosures = [];
-    }, new RegExp(`roles\\.${role}\\.tier "apex" differs`));
+    }, new RegExp(`roles\\.${role}\\.tier "apex" differs from profile_tier "[a-z]+" with no matching off-profile-tier disclosure`));
 }
 for (const source of ["pinned", "derived"]) {
     contradicts(`replay refuses the source ${source} on a role other than the implementer`, (r) => {
@@ -1267,6 +1269,14 @@ for (const source of ["pinned", "derived"]) {
 contradicts("replay refuses an older sentence that runs on after the source", (r) => {
     raise(r);
     r.disclosures = [sentence("implementer tier frontier (profile standard), source operator-ish: a pin")];
+}, /with no matching off-profile-tier disclosure/);
+contradicts("replay refuses an older sentence with a colon and no space after the source", (r) => {
+    raise(r);
+    r.disclosures = [sentence("implementer tier frontier (profile standard), source operator:a pin")];
+}, /with no matching off-profile-tier disclosure/);
+contradicts("replay refuses a code entry that also carries a null kind", (r) => {
+    raise(r);
+    r.disclosures = [{ kind: null, ...code("implementer", "frontier", "standard", "operator") }];
 }, /with no matching off-profile-tier disclosure/);
 contradicts("replay refuses a code entry that also carries a kind", (r) => {
     raise(r);
@@ -1333,21 +1343,35 @@ row("control: an omitted harnesses list resolves", () =>
 
 // Stage pools and the registry's harness roles.
 const validated = (edit, reg = registry) => crossValidate(resolvePolicy(edited(edit)), reg, null, {}).filter((e) => !e.startsWith("indeterminate:"));
-const poolError = /^\[stage\.review\]\.pool \(.*\) has no harness that can run the reviewer at tier "standard"/;
+const poolError = /^\[stage\.review\]\.pool \(codex-cli\) has no harness that can run the reviewer at tier "standard"$/;
 const onlyPoolError = (errors) => {
     assert.equal(errors.length, 1, JSON.stringify(errors));
     assert.match(errors[0], poolError);
 };
-// claude-code-action is of a family every role lists and in no role's preferences.
-for (const [stage, role] of [["implement", "implementer"], ["challenge", "challenger"], ["review", "reviewer"], ["integration", "integrator"]]) {
-    row(`a ${stage} pool outside the ${role}'s harness preferences is refused`, () => {
-        const errors = validated((d) => { d.stage[stage].pool = ["claude-code-action"]; });
-        assert.equal(errors.length, 1, JSON.stringify(errors));
-        assert.match(errors[0], new RegExp(`^\\[stage\\.${stage}\\]\\.pool \\(claude-code-action\\) has no harness that can run the ${role} at tier `));
+// A role's harnesses and families are preferences (.devflow.toml): a pool is asked
+// only for a harness that can run the role at the authored tier. claude-code-action
+// is in no role's harnesses; claude-code-qwen is also of no role's families.
+const stages = [["implement", "implementer"], ["challenge", "challenger"], ["review", "reviewer"], ["integration", "integrator"]];
+for (const [stage, role] of stages) {
+    for (const [what, harness] of [["harnesses", "claude-code-action"], ["families", "claude-code-qwen"]]) {
+        row(`the ${stage} pool outside the ${role}'s ${what} resolves`, () =>
+            assert.deepEqual(validated((d) => { d.stage[stage].pool = [harness]; }), []));
+    }
+    row(`the ${stage} pool whose only harness has no model at the ${role}'s tier is refused`, () => {
+        const tier = resolvePolicy(structuredClone(base)).roles[role].tier;
+        const noModel = structuredClone(registry);
+        const qwen = noModel.families.find((f) => f.slug === "qwen");
+        qwen.models = qwen.models.filter((m) => m.tier !== tier);
+        assert.deepEqual(validated((d) => { d.stage[stage].pool = ["claude-code-qwen"]; }, noModel),
+            [`[stage.${stage}].pool (claude-code-qwen) has no harness that can run the ${role} at tier "${tier}"`]);
     });
-    row(`control: a ${stage} pool inside the ${role}'s harness preferences is accepted`, () =>
-        assert.deepEqual(validated((d) => { d.stage[stage].pool = ["claude-code"]; }), []));
 }
+row("a review pool of the finder's harness resolves beside another reviewer preference", () =>
+    assert.deepEqual(validated((d) => {
+        assert.deepEqual(d.stage.review.finders, ["codex-verification"], "the fixture must pin the harness through its finder");
+        d.role.reviewer.harnesses = ["claude-code"];
+        d.stage.review.pool = ["codex-cli"];
+    }), []));
 row("a pool with no model at the authored tier is refused", () => {
     const noModel = structuredClone(registry);
     const gpt = noModel.families.find((f) => f.slug === "gpt");
@@ -1379,6 +1403,7 @@ for (const [name, value] of [["a string", "reviewer"], ["null", null], ["a table
 const v2Registry = path.join(fixtures, "agent-registry.json");
 const reader = (args) => {
     const run = spawnSync(process.execPath, [readerPath, "resolve", "--json", ...args], { encoding: "utf8" });
+    assert.ifError(run.error);
     assert.ok(run.stdout, run.stderr);
     return { status: run.status, output: JSON.parse(run.stdout) };
 };

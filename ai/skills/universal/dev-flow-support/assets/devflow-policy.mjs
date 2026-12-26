@@ -2193,14 +2193,14 @@ export function crossValidate(
             errors.push(`[stage.${stage}].pool includes "${slug}", whose registry entry permits only role(s) ${harness.roles.join(", ")}, not ${role}`);
           }
         }
-        // One member must also run the role at its authored tier, within its
-        // families and harness preferences (#2406); empty families are reported above.
+        // One member must also run the role at its authored tier (#2406). The
+        // role's families and harnesses are preferences and stay out of it.
         const role = STAGE_ROLES[stage];
-        const roleConfig = resolved.roles[role];
-        const tier = authoredTierOf(roleConfig);
-        if (errors.length === errorsBeforePool && s.pool.length > 0 && roleConfig?.families.length > 0 &&
-          !hasExecutableTuple({ role, roleConfig, tier, pool: s.pool, harnessBySlug, familyBySlug })) {
-          errors.push(`[stage.${stage}].pool (${s.pool.join(", ")}) has no harness that can run the ${role} at tier "${tier}" within [role.${role}].families and .harnesses`);
+        const tier = authoredTierOf(resolved.roles[role]);
+        const anyFamily = { families: [...familyBySlug.keys()] };
+        if (errors.length === errorsBeforePool && s.pool.length > 0 &&
+          !hasExecutableTuple({ role, roleConfig: anyFamily, tier, pool: s.pool, harnessBySlug, familyBySlug })) {
+          errors.push(`[stage.${stage}].pool (${s.pool.join(", ")}) has no harness that can run the ${role} at tier "${tier}"`);
         }
       }
     }

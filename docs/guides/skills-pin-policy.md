@@ -36,10 +36,9 @@ reader rejected. The refusal is the correct answer for a repository in state 1.
 
 ## Check the policy with the target reader
 
-A newer reader can refuse a value the pinned one accepts, and only a maintainer
-can override the merge-base copy. So before advancing the pin, ask the **target**
-release's reader about every level (it accepts no other `rigor_order`). Run this
-at the repository root, with `target` set to the release you are about to pin:
+A newer reader may refuse what the pinned one accepts. Before advancing the pin,
+ask the **target** release's reader about every level (it accepts no other
+`rigor_order`): at the repository root, with `target` set to that release, run
 
 ```sh
 target=v0.86.0
@@ -55,9 +54,10 @@ rm -rf "$reader_dir"
 ```
 
 After a successful clone, no output means every level resolves. Exit 1 is a
-refusal that names the value: fix the policy first. Exit 2 means an input was
-not read (no `agent-registry.json`, or a syntax error in the policy), and exit 3
-that a check could not be made; every schema version 3 policy exits 3.
+refusal that names the value: fix the policy first. A level the policy does not
+define also exits 1 (`has no [rigor.<level>] table`) and is no refusal. Exit 2:
+an input was not read (no `agent-registry.json`, or a syntax error). Exit 3: a
+check was not made; a valid version 3 policy exits 3 (an unknown finder, 1).
 
 ## The audit
 
