@@ -1032,7 +1032,7 @@ else
 fi
 
 # harmon-devkit#734: malformed v2 input is refused, never silently accepted.
-# Each row mutates the corpus base policy (the blob-pinned file itself is
+# Each row mutates this repository's fixture base policy (the file itself is
 # never edited) and names the gap it pins. Controls beside the table prove
 # the refusals are no wider than the gaps.
 echo "==> malformed v2 policy input is refused (harmon-devkit#734)"
@@ -1126,7 +1126,7 @@ console.log("  ✓ independent proposals require distinct families under either 
 // Controls: the refusals are no wider than the gaps.
 // #733: an absent spend pointer still means no spend policy, and a pointer
 // naming a present [spend.*] table still resolves.
-assert.ok(!Object.hasOwn(base.rigor.standard, "spend"), "the corpus base must leave [rigor.standard].spend absent");
+assert.ok(!Object.hasOwn(base.rigor.standard, "spend"), "the fixture base must leave [rigor.standard].spend absent");
 assert.deepEqual(resolvePolicy(base).spend, { policy: null, max_tokens: null, max_usd: null, status: "UNENFORCED" });
 const namedSpend = structuredClone(base);
 namedSpend.spend = { capped: { max_tokens: 100 } };

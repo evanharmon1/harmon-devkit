@@ -135,7 +135,7 @@
       "id": "implementer",
       "group": "models",
       "question": "Who implements the lanes?",
-      "explanation": "The policy picks a model by tier from its family order. A named harness and model replaces that for every lane.",
+      "explanation": "An issue's own Tier sets its implementer; the tier shown is the one for an issue without a Tier. The policy picks a model by tier from its family order, and a named harness and model replaces that for every lane.",
       "options": [{ "value": "default", "label": "The policy's choice by tier" }],
       "free_text": "a harness and model, or the last slate's answer",
       "default": { "policy": ["roles.implementer.tier", "roles.implementer.families", "roles.implementer.harnesses"] }
