@@ -1996,7 +1996,21 @@ release_gates "$after"
 [ "$ended_status" -eq 0 ] || fail "the gate after a killed runner ended $ended_status"
 issue_status "$r" | jq -e '.state == "blocked" and .last.outcome == "unknown" and (.last.detail | contains("its runner died"))' >/dev/null ||
     fail "the attempt of a killed runner is not unknown: $(issue_status "$r")"
-pass "4: a killed runner frees its slate's place, and its attempt is unknown"
+# The lane leaves the plan while its gate runs: the attempt is still written
+# down as it ended, and the slot is free afterwards.
+rm -f "$STUB_DIR"/entered.*
+r="$(record run-leaves budget=1 ceiling=1 slate=leaves issue=31)"
+STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch leaving run verify --record "$r" --poll 0.1
+leaving=$launched
+wait_for "the gate of the lane that leaves to start" entered 1
+jq '.revisions |= map(.plan.lanes = [])' "$work/.git/dev-flow-v2/slates/leaves/plan.json" >"$tmp/plan.left"
+cp "$tmp/plan.left" "$work/.git/dev-flow-v2/slates/leaves/plan.json"
+release_gates "$leaving"
+[ "$ended_status" -eq 0 ] || fail "the gate of a lane that left its plan ended $ended_status: $(cat "$tmp/leaving.err")"
+said leaving.err "attempt 1 of verify is green" || fail "the attempt of a lane that left its plan was not written down as green: $(cat "$tmp/leaving.err")"
+jq -e '.exit == 0 and .signal == null' "$(attempts 31)/1.result.json" >/dev/null || fail "the result of a lane that left its plan is missing"
+[ -z "$(slot_files)" ] || fail "the slot of a lane that left its plan was not freed"
+pass "4: a killed runner frees its slate's place, and its attempt is unknown; a lane that leaves the plan while its gate runs still ends it and frees its place"
 
 # 5. Green only by an explicit zero. Every other result is red or unknown.
 count_repo
@@ -2214,7 +2228,7 @@ pass "reopen sets an expired hold aside once, and only an expired one"
 count_repo
 r="$(record run-a budget=1 ceiling=1)"
 printf '%s\n' 'import { existsSync } from "node:fs";' 'const now = Date.now;' \
-    'Date.now = () => now() + (existsSync(process.env.CLOCK_JUMPED) ? 6 * 3600000 : 0);' >"$tmp/clock.mjs"
+    'Date.now = () => now() + (existsSync(process.env.CLOCK_JUMPED) ? Number(process.env.CLOCK_JUMP_MINUTES ?? 360) * 60000 : 0);' >"$tmp/clock.mjs"
 STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch holder run verify --record "$r" --poll 0.1
 holder=$launched
 wait_for "the slate's one gate to start" entered 1
@@ -2230,6 +2244,36 @@ said asleep.err "verify was not admitted within 3600 s and did not start" || fai
 release_gates "$holder"
 [ "$(ran_count)" -eq 1 ] || fail "a gate ran after the deadline of its hold"
 pass "a waiting runner ends when the wall clock has passed the deadline of its hold, also after the machine slept"
+
+# A retry has the rest of the hold and no more, whatever its own --wait-max.
+# The first request makes the hold with an hour to wait and is stopped. The
+# retry asks with two hours and is held by the ceiling. Then its wall clock
+# moves 90 minutes ahead: past the deadline of the hold, before its own. It
+# ends with 124 and starts nothing, and no second hold was made.
+count_repo
+rm -f "$tmp/clock.jumped"
+r="$(record run-a budget=1 ceiling=1)"
+r8="$(for_issue 8 "$r")"
+STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch holder run verify --record "$r" --poll 0.1
+holder=$launched
+wait_for "the slate's one gate to start" entered 1
+DEVFLOW_GATE_DIR="$gates" launch first-ask run verify --record "$r8" --wait-max 3600 --poll 0.1
+wait_for "the first request to be held" said first-ask.err "the ceiling of slate one: 1 of 1 full gate(s) running"
+kill -TERM "$launched"
+ended "$launched"
+NODE_OPTIONS="--import $tmp/clock.mjs" CLOCK_JUMPED="$tmp/clock.jumped" CLOCK_JUMP_MINUTES=90 DEVFLOW_GATE_DIR="$gates" \
+    launch retry-ask run verify --record "$r8" --wait-max 7200 --poll 0.1
+retry_ask=$launched
+wait_for "the retry to be held" said retry-ask.err "the ceiling of slate one: 1 of 1 full gate(s) running"
+: >"$tmp/clock.jumped"
+ended "$retry_ask"
+[ "$ended_status" -eq 124 ] || fail "a retry with a longer wait than the rest of its hold ended $ended_status, expected 124: $(cat "$tmp/retry-ask.err")"
+said retry-ask.err "verify was not admitted within" || fail "the retry did not say that it was not admitted: $(cat "$tmp/retry-ask.err")"
+[ ! -e "$(attempts 8)/1.start.json" ] || fail "a retry was admitted after the deadline of the hold it joined"
+[ "$(find "$(attempts 8)" -name '*.hold.*' | wc -l)" -eq 1 ] || fail "the retry made a hold of its own"
+release_gates "$holder"
+[ "$(ran_count)" -eq 1 ] || fail "a gate ran after the deadline of its hold"
+pass "a retry has the rest of the hold and no more, whatever its own wait"
 
 # One process asks for one attempt, once. This runner asks for attempt 1 and
 # has all the time it wants. While it decides for the first time, another
@@ -2572,8 +2616,9 @@ STARTS
 #                             the workflows call, and the checks of what
 #                             `task check` reaches
 #   advance-to-integration.mjs  the pre_pr gate, medium by its role, its message,
-#                             and the closing-keywords guard; the file belongs to
-#                             another lane's change (harmon-devkit#793)
+#                             and the closing-keywords guard; that start is left
+#                             for a follow-up (the file came with harmon-devkit#793,
+#                             which is merged)
 #   devflow-policy.mjs, provision-lane.mjs  list the targets; provision-lane.mjs
 #                             also runs worktree:new
 #   gate-runner.mjs           the runner itself, and its message when task cannot start
@@ -2676,6 +2721,9 @@ done
 for text in "$support_skill" "$repo_root/ai/skills/universal/orchestrate/assets/lane-brief.md"; do
     grep -qF 'until the runner has ended' <(tr '\n' ' ' <"$text") || fail "${text#"$repo_root"/} does not say that the tree stays as it is until the runner has ended"
 done
+# What a lane does when only one of the two values is set: the same command.
+grep -qF 'a value that is not set bounds nothing' <(tr '\n' ' ' <<<"$starting") || fail "the section on starting a gate does not say what a value that is not set means"
+grep -qF 'not set bounds nothing' <(tr '\n' ' ' <"$repo_root/ai/skills/universal/orchestrate/assets/lane-brief.md") || fail "the lane brief does not say what a value that is not set means"
 # Inside a run nobody is sent to the plain command, and the recipes of the
 # integrate skill name the runner that the section defines, not the skills' own copy.
 if grep -qF 'or else the plain one' "$repo_root/ai/agents/implementer.md"; then fail "the agent file sends work inside a run to the plain command"; fi

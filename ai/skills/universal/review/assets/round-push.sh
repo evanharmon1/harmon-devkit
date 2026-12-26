@@ -107,8 +107,10 @@ closure member. The runner waits until the machine has room.
 
 --run-record DIR is the record directory of the run this push belongs to.
 Every push has one, and the full gate is always counted for the issue of
-that run: the runner reads the full gate, the budget and the branch from DIR
-and the issue and the slate's ceiling from the slate's plan, and ends 0 only
+that run: the runner reads the full gate, the budget of full gate runs
+([rounds.*].full_gate_runs) and the branch from DIR, and the issue and the
+slate's ceiling ([gates].max_concurrent_full_gates) from the slate's plan,
+and ends 0 only
 when the attempt it wrote reads as green. Before any gate, for every diff,
 push refuses when DIR names another full gate than the merge base's policy,
 or another branch than the one that is pushed.

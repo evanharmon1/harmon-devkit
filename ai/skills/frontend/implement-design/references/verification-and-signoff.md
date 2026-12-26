@@ -13,7 +13,10 @@ upstream two (**① static contrast** at Phase 2, **② licensing** at Phase 4) 
    - `task lint:design` — static token-contrast gate (`scripts/check-contrast.mjs`) + off-palette
      scan.
    - `task check` — typecheck + lint + format (fast static verification).
-   - `task verify` — the fuller pass (build, etc.).
+   - `task verify` — the fuller pass (build, etc.), run as `task verify` where no gate runner is at
+     hand. It is a heavy gate: where the dev-flow skills are beside this one, start it through their
+     gate runner, which waits until the machine has room (`dev-flow-support/SKILL.md` § "Starting a
+     gate").
    - `task verify:browsers` — the Playwright cross-engine/viewport screenshot sweep. Set Playwright up
      if the repo lacks it (`responsive-and-cross-browser.md`); agent-browser is Chromium-only and does
      **not** substitute for it.

@@ -219,7 +219,7 @@ Waiting runners have no order, so a heavy gate can be passed by light ones.
 |---|---|
 | the gate's own | The gate ran. A gate that died by a signal ends the runner by that signal. |
 | 124 | The deadline passed. The gate never started. For a counted gate: its hold expired. |
-| 125 | The runner could not run: wrong usage, a refused setting, or a `flock` that failed for another reason than a held lock. For a counted gate also: the budget is spent, another runner took the attempt, the checkout is not on the run's branch, is not one clean commit or changed while the gate waited, an attempt file is damaged, or the gate ran and ended 0 but its attempt does not read as green (see "How an attempt ended"). Except in that last case the gate never started. |
+| 125 | The runner could not run: wrong usage, a refused setting, or a `flock` that failed for another reason than a held lock. For a counted gate also: the budget is spent, an attempt of the issue is running, another runner took the attempt, the checkout is not on the run's branch, is not one clean commit or changed while the gate waited, an attempt file is damaged, or the gate ran and ended 0 but its attempt does not read as green (see "How an attempt ended"). Except in that last case the gate never started. |
 | 126, 127 | `task` could not be started. |
 
 A gate can itself exit 124 or 125. The lines the runner prints on stderr, each
@@ -305,8 +305,8 @@ what the attempt is bound to. No git command runs under the admission lock.
 checkout without a commit, or with changes that are not committed, is refused
 when the runner is called, before a hold is made. While the runner waits it
 looks at the plan and the checkout once more before each time it asks for
-room, outside the admission lock. A plan that no longer names the run ends it
-like at the call. For the checkout: when the branch or the commit is another one, or the tree is
+room, outside the admission lock. A waiting runner ends, like at the call,
+when no revision of the plan names its run any more. For the checkout: when the branch or the commit is another one, or the tree is
 no longer clean, it ends with 125 and writes no start. The next request on a
 clean commit gets the same attempt. What changes while the gate runs is seen
 at its end, and that attempt is unknown.
@@ -416,7 +416,7 @@ it, after the operator's decision.
 
 No file is ever repaired by writing over it. A file that cannot be read still
 counts by its name: a start is a spent attempt, a result is unknown, a hold has
-expired. A name in the directory that is not one of the four kinds, and a
+expired, and a reopen mark has set its hold aside. A name in the directory that is not one of the four kinds, and a
 file of an attempt that never started, refuse every request, `status` and
 `reopen`, and the runner names the file.
 
@@ -476,7 +476,9 @@ pushed.
 - **The broker resolves no named run profile.** It gates a push on the merge
   base's policy as its reader resolves it, with the rigor and strategy it is
   given. That is older than counting. What the broker compares with the
-  record is the full gate and the branch that is pushed.
+  record is the full gate and the branch that is pushed. So a lane whose own
+  profile names another full gate than the merge base's policy cannot push
+  through the broker: it is refused.
 - **The full gate that `verify-applied.sh` starts is not counted.** It goes
   through the runner, without a record. A standardize lane with a budget
   counts that run itself.

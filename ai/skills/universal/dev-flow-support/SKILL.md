@@ -127,8 +127,10 @@ writes the attempts of the issue beside the runs. `<runner>` is the gate runner
 that your brief names; in a session without a brief it is `gate-runner.mjs` of
 the skills that the session runs from. It refuses another gate than
 the record's full gate, a checkout that is not on the run's branch, and a
-record or a plan whose shape it does not know. Outside a run nothing is
-counted: the first command is the whole of it.
+record or a plan whose shape it does not know. The command is the same
+whichever of the two values is set, the budget or the ceiling: a value that is
+not set bounds nothing. Outside a run nothing is counted: the first command is
+the whole of it.
 
 **In an orchestrated slate the lane starts its own full gate, with the command
 in its brief.** `lane-brief-values.mjs` writes the finished command into the
@@ -145,9 +147,9 @@ again at any time.** Read those, not the number alone:
 | The runner ends with | It means | The lane |
 |---|---|---|
 | 0 | The gate passed, and the attempt the runner wrote down reads as green: the record's full gate, on one clean commit that did not move from the call to the end, with no stop signal sent on to it. | Goes on. |
-| another status of the gate | The gate ran and failed. The attempt is spent. | Fixes the cause, then starts the gate again. With budget left it runs. Without, the runner refuses it: see the last two rows. |
+| another status of the gate | The gate ran and failed. The attempt is spent. | Fixes the cause, then starts the gate again. With budget left it runs. Without, the runner refuses it: see the row of the refusals, "125, with any other `gate-runner:` line". |
 | 124, with a `gate-runner:` line | The hold ran out before the gate was admitted. The gate did not start, and no attempt is spent. | Reports BLOCKED with that line. |
-| 125, with a `gate-runner:` line that says the attempt is unknown | The gate ran and ended 0, but its attempt does not read as green: a file was written or a commit was made while the gate ran, a stop signal was sent on, or the result could not be written down. The attempt is spent. | Reports BLOCKED with that line. A further gate is the next row's question. |
+| 125, with a `gate-runner:` line that says the attempt is unknown | The gate ran and ended 0, but its attempt does not read as green: a file was written or a commit was made while the gate ran, a stop signal was sent on, or the result could not be written down. The attempt is spent. | Reports BLOCKED with that line. Whether a further gate may start is in the row of the refusals, "125, with any other `gate-runner:` line". |
 | 125, with a `gate-runner:` line that says an attempt is running | The gate did not start, and nothing was spent: one issue has one full gate at a time. | Does not report BLOCKED for this. A lane that was resumed while its own gate still runs polls `status` until that attempt has ended, and reads how it ended. |
 | 125, with any other `gate-runner:` line | The gate did not start: the budget is spent, another runner took the attempt, the checkout is not on the run's branch, the tree is not clean, the checkout changed while the gate waited, an attempt file is damaged, or the command is wrong. The line says which. A gate that is refused for its checkout spends nothing: commit, leave the tree alone, and start it again. It keeps the deadline of its hold, if it had one, so start it again soon. | Reports BLOCKED with that line, unless the line says that nothing was spent and the cause is the lane's own to put right. After a spent budget with a green last gate, the repository's rule for a spent budget applies instead (`AGENTS.md` § "Policy invariants"). After a spent budget with a red or unknown last gate, only the operator's word gives one more attempt. |
 

@@ -149,7 +149,9 @@ The command is complete and runs as printed: add nothing and leave nothing
 out, and never start that gate with `task` directly. No step of it needs the
 slate owner's token. The gate runner waits until the machine has room, counts
 the run against the budget above and holds it while the slate's ceiling of
-full gates is reached; it reads all of that from the record of your run. From
+full gates is reached; it reads all of that from the record of your run. The
+command is the same whichever of the two values is set, the budget or the
+ceiling: a value that is not set bounds nothing. From
 the start of the command until the runner has ended, change nothing in the
 tree: a file written or a commit made while the gate runs costs the attempt.
 What each ending of the runner means,
