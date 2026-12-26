@@ -13,26 +13,30 @@
 # Tier, the pin, the `adaptive` retirement, the absent-policy fallback)
 # answers here exactly as it does in harmon-init.
 #
-# The vendored inputs from harmon-init SOURCE_REV below (the registry stays
-# pinned to REGISTRY_SOURCE_REV; its later diff only removes label metadata):
+# The vendored inputs, all from harmon-init SOURCE_REV below:
 #   ai/skills/universal/dev-flow-support/assets/.devflow-conformance-v2.json
 #                                         ← .devflow-conformance-v2.json
 #   scripts/test-devflow-conformance.py   ← scripts/test-devflow-conformance.py
-#   ai/schemas/fixtures/devflow-conformance/policy.toml
+#   ai/schemas/fixtures/devflow-conformance/corpus-policy.toml
 #                                         ← .devflow.toml (the corpus's base
 #                                           policy; its replacements are
 #                                           written against these exact bytes)
-#   ai/schemas/fixtures/devflow-conformance/agent-registry.json
+#   ai/schemas/fixtures/devflow-conformance/corpus-registry.json
 #                                         ← agent-registry.json
 # Each is checked against its recorded git blob id first, so a hand edit to
 # any of them fails here instead of quietly redefining the contract. To
 # re-vendor, copy the four files from a newer harmon-init revision and update
-# SOURCE_REV (and REGISTRY_SOURCE_REV when applicable) and the blob ids
-# together. To confirm a harmon-init RELEASE still carries these bytes (the human follow-up on harmon-init#1464):
+# SOURCE_REV and the blob ids together. Only the corpus run and its mutation
+# control read the last two. To confirm a harmon-init RELEASE still carries
+# these bytes (the human follow-up on harmon-init#1464):
 #   for p in .devflow-conformance-v2.json scripts/test-devflow-conformance.py \
 #       .devflow.toml agent-registry.json; do
 #       git -C <harmon-init checkout> rev-parse "<tag>:$p"; done
 # and compare with the ids below.
+#
+# policy.toml and agent-registry.json beside them are NOT vendored: they are
+# this repository's own test data (an earlier harmon-init copy), read by the
+# tests below and by other suites, and carry no blob pin.
 #
 # The fixture task-targets.json is devkit's own: the runner resolves with
 # --taskfile-dir, and the corpus's base policy names these gate and local
@@ -53,12 +57,11 @@
 # Run via `task test:devflow-conformance`. Needs node, python3, and task.
 set -euo pipefail
 
-SOURCE_REV="ccdda7afeff49d0185363512cd1e38505fa986da"
-REGISTRY_SOURCE_REV="81bbe78784c0b146e754e80030274ff95e10cf51"
-CORPUS_BLOB="11391429ee19b9d0b97bb83105bc5779cab7d443"
-RUNNER_BLOB="270360cdf06dc0de160fee496e1ad4ac49b9e489"
-POLICY_BLOB="4709813e99dba75ec21721629fb4d62dbbf1c91f"
-REGISTRY_BLOB="27844622efb4a7f8508729e6b413170b67bd7b3f"
+SOURCE_REV="c01f870771c363e0cbce1faecf723671784adb45"
+CORPUS_BLOB="b5051dc1098bbb78dcab53392736575c5afa236e"
+RUNNER_BLOB="af4ab72c5e9f040b6da626fd6951455bb8aae142"
+POLICY_BLOB="26efa754dcb68c732cb29b72f629eaeece00af65"
+REGISTRY_BLOB="acb6eef7cf520bcee7628b80eeed4f2f7f909fd6"
 
 # Resolved from this script's own location, not the caller's directory.
 repo_root="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)"
@@ -82,7 +85,7 @@ done
 
 echo "==> vendored inputs match harmon-init ${SOURCE_REV:0:8}"
 check_blob() {
-    local file="$1" want="$2" source_rev="${3:-$SOURCE_REV}" got
+    local file="$1" want="$2" got
     if [ ! -f "$file" ]; then
         err "${file#"$repo_root"/} is missing"
         return 0
@@ -91,29 +94,29 @@ check_blob() {
     if [ "$got" = "$want" ]; then
         echo "  ✓ ${file#"$repo_root"/}"
     else
-        err "${file#"$repo_root"/} is blob $got, expected $want (harmon-init ${source_rev:0:8}) — re-vendor it, never hand-edit it"
+        err "${file#"$repo_root"/} is blob $got, expected $want (harmon-init ${SOURCE_REV:0:8}) — re-vendor it, never hand-edit it"
     fi
     return 0
 }
 check_blob "$corpus" "$CORPUS_BLOB"
 check_blob "$runner" "$RUNNER_BLOB"
-check_blob "$fixtures/policy.toml" "$POLICY_BLOB"
-check_blob "$fixtures/agent-registry.json" "$REGISTRY_BLOB" "$REGISTRY_SOURCE_REV"
+check_blob "$fixtures/corpus-policy.toml" "$POLICY_BLOB"
+check_blob "$fixtures/corpus-registry.json" "$REGISTRY_BLOB"
 [ "$fail" -eq 0 ] || exit 1
 
 scratch="$(mktemp -d "${TMPDIR:-/tmp}/devflow-conformance.XXXXXX")"
 trap 'rm -rf "$scratch"' EXIT
 
-# make_repo DIR READER — the layout the runner expects: the reader at
-# scripts/devflow-policy.mjs beside its lib/, the base policy, the registry,
-# and a Taskfile declaring exactly the fixture's target names.
+# make_repo DIR READER [POLICY REGISTRY] — the layout the runner expects: the
+# reader at scripts/devflow-policy.mjs beside its lib/, the base policy, the
+# registry, and a Taskfile declaring exactly the fixture's target names.
 make_repo() {
-    local dir="$1" reader="$2"
+    local dir="$1" reader="$2" policy="${3:-$fixtures/policy.toml}" registry="${4:-$fixtures/agent-registry.json}"
     mkdir -p "$dir/scripts/lib"
     cp "$reader" "$dir/scripts/devflow-policy.mjs"
     cp "$support/lib/toml-lite.mjs" "$dir/scripts/lib/toml-lite.mjs"
-    cp "$fixtures/policy.toml" "$dir/.devflow.toml"
-    cp "$fixtures/agent-registry.json" "$dir/agent-registry.json"
+    cp "$policy" "$dir/.devflow.toml"
+    cp "$registry" "$dir/agent-registry.json"
     node -e '
 const targets = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
 const lines = ["version: \"3\"", "", "tasks:"];
@@ -310,14 +313,16 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 const [risk, standard] = process.argv.slice(2).map((file) => JSON.parse(readFileSync(file, "utf8")));
 assert.equal(risk.rigor.chosen_by, "operator");
-assert.equal(risk.roles.implementer.tier, standard.roles.implementer.tier);
-assert.equal(risk.roles.implementer.source, standard.roles.implementer.source);
-assert.equal(risk.roles.implementer.tier, "standard");
+assert.equal(standard.roles.implementer.tier, "standard");
+assert.equal(standard.roles.implementer.source, "rigor-profile");
+assert.equal(risk.roles.implementer.tier, "local");
+assert.equal(risk.roles.implementer.source, "derived");
+assert.equal(risk.roles.implementer.profile_tier, standard.roles.implementer.tier);
 JS
 then
-    echo "  ✓ --run keeps the rigor-profile implementer tier despite a derived issue Tier"
+    echo "  ✓ --run leaves the derived issue Tier in charge of the implementer"
 else
-    err "run profile allowed issue classification to replace its implementer tier (risk exit $run_profile_risk_status, standard exit $run_profile_standard_status)"
+    err "run profile displaced the issue's derived implementer tier (risk exit $run_profile_risk_status, standard exit $run_profile_standard_status)"
 fi
 if [ "$run_profile_text_status" -eq 0 ] && grep -Fxq 'run: lane-test (source: operator)' "$scratch/run-profile.txt"; then
     echo "  ✓ text output announces the named run and its operator source"
@@ -995,7 +1000,7 @@ for recipe in "$repo_root/ai/skills/universal/dev-flow-support/SKILL.md" \
 done
 
 echo "==> conformance corpus against the vendored reader"
-make_repo "$scratch/repo" "$support/devflow-policy.mjs"
+make_repo "$scratch/repo" "$support/devflow-policy.mjs" "$fixtures/corpus-policy.toml" "$fixtures/corpus-registry.json"
 if (cd "$scratch/repo" && python3 "$runner" --repo "$scratch/repo" --fixture "$corpus" --config "$scratch/repo/.devflow.toml"); then
     echo "  ✓ corpus passes"
 else
@@ -1016,7 +1021,7 @@ elif ! sed -E 's/^([[:space:]]*)tier = pin\.tier;$/\1tier = profileTier;/' "$sup
     cmp -s "$support/devflow-policy.mjs" "$mutant"; then
     err "the mutation did not change the reader — the anchor matched but the substitution did not apply"
 else
-    make_repo "$scratch/mutant" "$mutant"
+    make_repo "$scratch/mutant" "$mutant" "$fixtures/corpus-policy.toml" "$fixtures/corpus-registry.json"
     if (cd "$scratch/mutant" && python3 "$runner" --repo "$scratch/mutant" --fixture "$corpus" --config "$scratch/mutant/.devflow.toml") >"$scratch/mutant.log" 2>&1; then
         err "the corpus PASSED a reader that ignores pins — the runner is not exercising the tier rungs"
     elif grep -q 'pin' "$scratch/mutant.log"; then

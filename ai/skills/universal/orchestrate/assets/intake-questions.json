@@ -70,7 +70,7 @@
       "id": "rigor",
       "group": "rigor",
       "question": "Which rigor does the slate run at?",
-      "explanation": "Sets the review rounds, the role tiers and the lane limits. The later questions show their defaults at the rigor chosen here.",
+      "explanation": "Sets the review rounds, the role tiers (an issue's own Tier still sets its implementer) and the lane limits. The later questions show their defaults at the rigor chosen here.",
       "options_from": "rigor.order",
       "default": { "policy": "rigor.level" }
     },

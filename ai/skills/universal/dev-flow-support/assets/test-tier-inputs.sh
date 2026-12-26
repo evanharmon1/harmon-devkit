@@ -408,10 +408,10 @@ rc=0
 node "$reader" detect --policy "$base_policy" --risk high >/dev/null 2>&1 || rc=$?
 if [ "$rc" -eq 2 ]; then ok; else fail "detect must refuse a resolve-only option (exit 2), got $rc"; fi
 
-# 27 corpus-policy resolution/disclosure assertions in this block, including
+# 33 fixture-policy resolution/disclosure assertions in this block, including
 # the named run-profile disclosure cases below.
-if need_fixtures 27; then
-    echo "==> tier-inputs.mjs + devflow-policy.mjs: end to end over the corpus base policy"
+if need_fixtures 33; then
+    echo "==> tier-inputs.mjs + devflow-policy.mjs: end to end over the fixture base policy"
     # e2e NAME INPUT IMPL_TIER IMPL_SOURCE [DISCLOSURE_SUBSTRING...]
     e2e() {
         local name="$1" input="$2" want_tier="$3" want_source="$4"
@@ -478,6 +478,45 @@ if need_fixtures 27; then
         '{"labels":["strategy:bogus"],"authorized_labels":["strategy:bogus"]}' standard rigor-profile \
         "warning [strategy-label-unknown]"
 
+    # harmon-devkit#2054: a chosen rigor selects the profile and never
+    # displaces the derived Tier, upwards or downwards.
+    e2e "an operator rigor leaves the derived Tier in charge" \
+        '{"owner_type":"User","labels":["risk:critical","complexity:xl"],"operator":{"rigor":"cursory"}}' apex derived \
+        "source: derived; profile economy" "off-profile: implementer tier apex"
+    e2e "a rigor label leaves the derived Tier in charge" \
+        '{"owner_type":"User","labels":["rigor:forensic","risk:low","complexity:xs"],"authorized_labels":["rigor:forensic"]}' local derived \
+        "source: derived; profile frontier" "off-profile: implementer tier local"
+    # A classification that yields no Tier: the chosen rigor's profile decides,
+    # and the resolution is determinate.
+    e2e "a chosen rigor decides where conflicting Risk labels yield no Tier" \
+        '{"owner_type":"User","labels":["risk:low","risk:high","complexity:m"],"operator":{"rigor":"deep"}}' frontier rigor-profile \
+        "source: rigor" "issue Tier: indeterminate"
+    rc=0
+    node "$reader" resolve --policy "$base_policy" --registry "$fixture_dir/agent-registry.json" \
+        --task-targets "$fixture_dir/task-targets.json" --json --rigor deep --risk=conflict --complexity=m \
+        >/dev/null 2>&1 || rc=$?
+    if [ "$rc" -eq 0 ]; then ok; else fail "a chosen rigor over a conflicting classification must exit 0, got $rc"; fi
+
+    echo "==> a record made under the old order still replays"
+    # Before harmon-devkit#2054 a chosen rigor's profile set the implementer
+    # beside a different derived Tier. Retained run policies hold that shape.
+    old_shape="$scratch/old-shape-policy.json"
+    node "$reader" resolve --policy "$base_policy" --registry "$fixture_dir/agent-registry.json" \
+        --task-targets "$fixture_dir/task-targets.json" --json --rigor deep --risk=high --complexity=s >"$old_shape"
+    if node --input-type=module - "$reader" "$old_shape" <<'JS'
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+const { validateResolvedPolicy } = await import(process.argv[2]);
+const record = JSON.parse(readFileSync(process.argv[3], "utf8"));
+const implementer = record.roles.implementer;
+assert.notEqual(record.issue_tier.tier, implementer.profile_tier, "the case needs a Tier off the profile");
+implementer.tier = implementer.profile_tier;
+implementer.source = "rigor-profile";
+record.disclosures = record.disclosures.filter((entry) => entry.role !== "implementer" && entry.code !== "role-tier-floor");
+validateResolvedPolicy(record);
+JS
+    then ok; else fail "a retained record of the old shape must still validate"; fi
+
     echo "==> run-profile disclosure reads all axis choices from the reader"
     run_translation="$scratch/run-profile-translation.json"
     run_resolved="$scratch/run-profile-resolved.json"
@@ -503,7 +542,7 @@ if need_fixtures 27; then
         if grep -qF -- "$run_text" <<<"$run_lines"; then ok; else fail "run disclosure lacks \"$run_text\":"$'\n'"$run_lines"; fi
     done
 
-    echo "==> a run profile keeps the rigor implementer tier over issue classification"
+    echo "==> a run profile leaves the issue's derived implementer Tier in charge"
     run_risk_translation="$scratch/run-risk-translation.json"
     run_risk_resolved="$scratch/run-risk-resolved.json"
     run_rigor_translation="$scratch/run-rigor-translation.json"
@@ -525,14 +564,17 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 const [risk, standard] = process.argv.slice(2).map((file) => JSON.parse(readFileSync(file, "utf8")));
 assert.equal(risk.rigor.chosen_by, "operator");
-assert.equal(risk.roles.implementer.tier, standard.roles.implementer.tier);
-assert.equal(risk.roles.implementer.source, standard.roles.implementer.source);
-assert.equal(risk.roles.implementer.tier, "standard");
+assert.equal(standard.roles.implementer.tier, "standard");
+assert.equal(standard.roles.implementer.source, "rigor-profile");
+assert.equal(risk.roles.implementer.tier, "local");
+assert.equal(risk.roles.implementer.source, "derived");
+assert.equal(risk.roles.implementer.profile_tier, standard.roles.implementer.tier);
 JS
+    ok
 
     echo "==> disclosure lines match what the reader resolved (integration remediation 2)"
     # disclose_lines INPUT — prints the PR-body disclosure lines for INPUT,
-    # resolved over the corpus base policy.
+    # resolved over the fixture base policy.
     disclose_lines() {
         local tr="$scratch/$RANDOM-dl-tr.json" res="$scratch/$RANDOM-dl-res.json"
         translate "$1" >"$tr"

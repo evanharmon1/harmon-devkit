@@ -2,7 +2,7 @@
 // tier-inputs.mjs — the CONSUMER half of tier resolution (harmon-devkit#1248).
 //
 // devflow-policy.mjs owns the resolution ORDER (operator > pinned Tier >
-// rigor:*/tier:<role>:* > derived Tier > default_rigor), the derive-on-read
+// tier:<role>:* > derived Tier > the resolved rigor's profile), the derive-on-read
 // rule, the pin's two-part provenance check, and disclosure. It deliberately
 // reads no labels and no issue fields: label parsing and label CONFLICTS are
 // the consumer's to settle before it calls the reader (ADR 2026-09-30; the
@@ -133,10 +133,10 @@ const SLUG = /^[a-z0-9][a-z0-9_.-]*$/;
 // indeterminate derived Tier rather than as an unclassified issue.
 export const CLASSIFICATION_CONFLICT = "conflict";
 // What a dropped pin means, stated once for every pin warning. It claims no
-// particular outcome: an operator tier, a tier:implementer:* label or a chosen
-// rigor can still decide, and only without them does the derived Tier
+// particular outcome: an operator tier or a tier:implementer:* label can still
+// decide, and only without them does the derived Tier
 // (integration remediation 2, thread 4178249123).
-const PIN_DROPPED = "the pin rung is dropped and resolution continues through the remaining rungs (operator tier, tier:implementer:* label or chosen rigor, then the derived Tier, then the default)";
+const PIN_DROPPED = "the pin rung is dropped and resolution continues through the remaining rungs (operator tier, tier:implementer:* label, then the derived Tier, then the resolved rigor's profile)";
 
 export class TierInputError extends Error {}
 
@@ -714,8 +714,8 @@ export function tierInputs(input = {}) {
 // the reader's `roles.<role>.source`: which resolution rung set the tier.
 //   operator — an operator tier instruction (rung 1)
 //   pinned   — the honored pinned Tier (rung 2, implementer only)
-//   rigor    — a tier:<role>:* label, or the profile of a rigor the operator
-//              or a rigor:* label chose (rung 3)
+//   rigor    — a tier:<role>:* label (rung 3), or the profile of a chosen
+//              rigor (rung 5; the implementer's only when the issue has no Tier)
 //   derived  — Risk × Complexity over [tier.matrix] (rung 4, implementer only)
 //   default  — default_rigor's profile, or the built-in fallback (rung 5)
 export function tierSource(roleEntry, resolved) {
