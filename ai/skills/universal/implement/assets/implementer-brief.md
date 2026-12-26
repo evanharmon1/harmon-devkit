@@ -382,7 +382,9 @@ Three rules ride along with the numbers:
   full-gate budget.** The definition-of-done gate is a heavy gate: it starts
   with the command of `dev-flow-support/SKILL.md` § "Starting a gate", never
   with `task` directly, and that section says what each ending of the runner
-  means. A resolved per-issue full-gate budget (`full_gate_runs`) is a ceiling
+  means. Inside a run that is the counted command you were given; if you work
+  inside a run and were given none, report that gap and do not use the plain
+  command, which is for work outside a run. A resolved per-issue full-gate budget (`full_gate_runs`) is a ceiling
   on how many times the full gate runs, and the runner counts it. It changes no
   repository push-gate requirement: the pre-push hook runs only the secret
   scan, and `review/assets/round-push.sh` starts `[gates].round_code` for a

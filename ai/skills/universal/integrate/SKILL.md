@@ -2519,11 +2519,12 @@ is optional in addition, never a substitute for per-thread replies.
   what it pushes is the **gated commit itself**, never the mutable
   `HEAD`. Capture the SHA before the gate and push that refspec — in the
   same foreground chain,
-  `sha="$(git rev-parse HEAD)"; node <support-dir>/gate-runner.mjs run verify --record <record directory> && [ "$(git rev-parse HEAD)" = "$sha" ] && task security:secrets && git push <remote> "$sha:<branch>" …`
+  `sha="$(git rev-parse HEAD)"; node <runner> run verify --record <record directory> && [ "$(git rev-parse HEAD)" = "$sha" ] && task security:secrets && git push <remote> "$sha:<branch>" …`
   (the full gate is a heavy gate and starts through the gate runner. Inside
   a run it is counted: `--record <record directory>` names the run. Outside
   a run, leave `--record` and its value out. `dev-flow-support/SKILL.md`
-  § "Starting a gate" says what each ending means. The comparison after the
+  § "Starting a gate" says which runner `<runner>` is and what each ending
+  means. The comparison after the
   gate belongs to the chain: a gate proves the commit it ran on, so when
   `HEAD` moved while it ran, `$sha` was not gated and is not pushed)
   — or, when the gate
@@ -2534,7 +2535,7 @@ is optional in addition, never a substitute for per-thread replies.
   *and* to the commit it gated: fresh per-run output file, token minted
   before the gate starts and carrying the SHA under test —
   `sha="$(git rev-parse HEAD)"; t="VERIFY-GREEN-$sha-$$"; out="$(mktemp)"`,
-  gate as `node <support-dir>/gate-runner.mjs run verify --record <record directory> >"$out" 2>&1 && [ "$(git rev-parse HEAD)" = "$sha" ] && task security:secrets >>"$out" 2>&1 && printf '\n%s\n' "$t" >>"$out"`
+  gate as `node <runner> run verify --record <record directory> >"$out" 2>&1 && [ "$(git rev-parse HEAD)" = "$sha" ] && task security:secrets >>"$out" 2>&1 && printf '\n%s\n' "$t" >>"$out"`
   (with `--record` inside a run and without it outside one, as above) — the
   leading newline is load-bearing: without it, gate output that ends
   without a newline glues itself to the token and a green gate is

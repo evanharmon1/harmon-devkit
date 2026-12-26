@@ -249,8 +249,8 @@ when the run begins, and the slate's plan lies in the same root:
 | the record, `policy.json` | `rounds.full_gate_runs` | The budget of this run: at most that many full gate runs for the issue. Absent means the runs are written down and not bounded. |
 | the record, `branch.json` | `branch` | The branch of the run. A counted gate starts only in a checkout that is on it. |
 | the record, `owner-slate` | the slate | Every counted slot carries it. |
-| the plan, `slates/<slate>/plan.json` | the lane that names this run, in the newest revision that has one | The issue the attempts are counted for, with its repository: the lane's, else its issue's, else the plan's, else the one in the issue's address. |
-| the plan | the profiles of the lanes in the newest revision | The slate's ceiling: the lowest `max_concurrent_full_gates` among them. Absent everywhere means no ceiling. |
+| the plan, `slates/<slate>/plan.json` | the lane that names this run, in the newest revision that has one | The issue the attempts are counted for, with its repository: the lane's, else the plan's, as the plan's own writer reads it. Only where the plan names none, the one in the issue's address. |
+| the plan | the profiles of the lanes in the newest revision | The slate's ceiling: the lowest `max_concurrent_full_gates` among them, read when the runner is called and again before each look. Absent everywhere means no ceiling; a value that is no number from 1 to 100 makes the plan one that the runner does not know. |
 
 No option and no environment variable gives an issue, a limit, a slate, a
 branch or a gate's class, so neither a branch nor a caller can choose them.
@@ -268,8 +268,9 @@ is no request, finish or release command, and no other program writes these
 files. They are in `<git-common-dir>/dev-flow-v2/gate-attempts/<key>/`, beside
 the `runs` directory the record is in, so every worktree of one clone shares
 them, and neither the directory the runner is started in nor `GIT_DIR` has a
-say. The key is the issue with its repository, in lower case, for example
-`evanharmon1__harmon-devkit__2541`. The files of attempt `k`:
+say. `<key>` is one directory each for the owner, the repository and the
+number, in lower case, for example `evanharmon1/harmon-devkit/2541`. The files
+of attempt `k`:
 
 | File | Written | Holds |
 |---|---|---|
@@ -303,11 +304,16 @@ what the attempt is bound to. No git command runs under the admission lock.
 **A gate that cannot become green does not start, and spends nothing.** A
 checkout without a commit, or with changes that are not committed, is refused
 when the runner is called, before a hold is made. While the runner waits it
-looks at the checkout once more before each time it asks for room, outside the
-admission lock: when the branch or the commit is another one, or the tree is
+looks at the plan and the checkout once more before each time it asks for
+room, outside the admission lock. A plan that no longer names the run ends it
+like at the call. For the checkout: when the branch or the commit is another one, or the tree is
 no longer clean, it ends with 125 and writes no start. The next request on a
 clean commit gets the same attempt. What changes while the gate runs is seen
 at its end, and that attempt is unknown.
+
+**One issue has one full gate at a time.** While an attempt of the issue is
+running, a request is refused with 125, whatever budget is left. Nothing is
+spent and no hold is made.
 
 Then the runner asks for one attempt: the next one, with its hold. It asks
 once. While it waits it only looks whether that attempt is still free. When
@@ -376,8 +382,8 @@ lock the runner counts the held slots of that slate before it looks at the
 machine. At the ceiling the gate waits, and the wait line says so. Two lanes
 of one slate that ask at the same moment are two runners at one lock: the
 second lists the slot of the first. The ceiling is the slate's, read from the
-newest revision of its plan when the runner is called: the lowest among the
-profiles of its lanes. So no lane can raise it for itself, and a lane whose
+newest revision of its plan when the runner is called and again before each
+look: the lowest among the profiles of its lanes. So no lane can raise it for itself, and a lane whose
 profile has no ceiling is held like any other.
 
 The wait of a counted gate is a hold, and its deadline is fixed once:
@@ -424,7 +430,8 @@ error. So there is no uncounted way through the broker, and a run without
 limits is counted as well.
 
 - Before any gate, for every diff, the broker refuses the push when the record
-  names another full gate than the merge base's policy.
+  names another full gate than the merge base's policy, or another branch than
+  the one that is pushed.
 - It starts the policy's full gate through the merge base's copy of the runner
   whenever that gate is the target of the push, also where a policy names it
   for a docs diff. Because a counted run ends 0 only on a green attempt, the
@@ -461,6 +468,9 @@ pushed.
 - **A counted gate does not start inside another gate.** A nested gate takes
   no slot, so its slate could not count it; the runner refuses it with 125. A
   gate without `--record` nests as before.
+- **The checkout is bound by the branch's name.** Another clone of the
+  repository that is on a branch of that name is not told apart from the
+  run's own checkout.
 - **The broker resolves no named run profile.** It gates a push on the merge
   base's policy as its reader resolves it, with the rigor and strategy it is
   given. That is older than counting. What the broker compares with the

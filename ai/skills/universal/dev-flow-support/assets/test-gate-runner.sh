@@ -1605,7 +1605,7 @@ for_issue() {
 }
 # attempts <number>: the directory of the attempt files of an issue of owner/repo.
 attempts() {
-    printf '%s/.git/dev-flow-v2/gate-attempts/owner__repo__%s\n' "$work" "$1"
+    printf '%s/.git/dev-flow-v2/gate-attempts/owner/repo/%s\n' "$work" "$1"
 }
 # issue_status <record>: what status says of the issue of a run, as JSON.
 issue_status() {
@@ -1678,10 +1678,11 @@ said err "a counted gate checks one clean commit" || fail "a gate under GIT_DIR 
 pass "the full gate, its class and the place of the attempts come from the record"
 
 # The issue comes from the slate's plan: from the newest revision that names
-# the run, and there from the lane's repository, else its issue's, else the
-# plan's, else the one in the issue's address. The key of the attempts is lower
-# case. A run that no revision names is refused, and so is a lane without a
-# repository or without a whole number for its issue.
+# the run, and there from the lane's repository, else the plan's, as the
+# plan's own writer reads it. Only where the plan names none, the issue's
+# address does. Owner, repository and number each are a directory of the
+# attempts, in lower case. A run that no revision names is refused, and so is
+# a lane without a repository or without a whole number for its issue.
 count_repo
 r="$(record run-a budget=1)"
 plan="$work/.git/dev-flow-v2/slates/one/plan.json"
@@ -1690,22 +1691,25 @@ write_plan() { # write_plan <jq program>: the plan the next status reads
     cp "$plan.next" "$plan"
     return 0
 }
-write_plan '.revisions[0].plan.lanes[0].repo = "Owner-A/Lane.Repo"'
-[ "$(status_of --record "$r" --json | jq -r '.issue, (.directory | split("/") | last)' | tr '\n' ' ')" = "owner-a/lane.repo#7 owner-a__lane.repo__7 " ] ||
-    fail "the lane's repository does not name the issue, in lower case: $(status_of --record "$r" --json)"
-write_plan '.revisions[0].plan |= (del(.lanes[0].repo) | .repo = "plan/repo" | .issues = [{number: 7, repo: "issue/repo", url: "https://github.com/url/repo/issues/7"}])'
-[ "$(status_of --record "$r" --json | jq -r .issue)" = "issue/repo#7" ] || fail "the issue's repository does not come before the plan's"
-write_plan '.revisions[0].plan.issues[0].repo = null'
-[ "$(status_of --record "$r" --json | jq -r .issue)" = "plan/repo#7" ] || fail "the plan's repository does not come before the issue's address"
-write_plan 'del(.revisions[0].plan.repo)'
-[ "$(status_of --record "$r" --json | jq -r .issue)" = "url/repo#7" ] || fail "the issue's address does not name the repository where nothing else does"
+write_plan '.revisions[0].plan.lanes[0].repo = "Managed_Owner/Lane.Repo"'
+[ "$(status_of --record "$r" --json | jq -r '.issue, (.directory | split("/gate-attempts/") | last)' | tr '\n' ' ')" = "managed_owner/lane.repo#7 managed_owner/lane.repo/7 " ] ||
+    fail "the lane's repository does not name the issue, in lower case and in a directory each: $(status_of --record "$r" --json)"
+# The same number in two repositories, the foreign one first: the lane names
+# no repository, so its issue is the plan's, whatever the list of issues holds.
+write_plan '.revisions[0].plan |= (del(.lanes[0].repo) | .repo = "plan/repo" |
+    .issues = [{number: 7, repo: "foreign/repo", url: "https://github.com/foreign/repo/issues/7"}, {number: 7, url: "https://github.com/plan/repo/issues/7"}])'
+[ "$(status_of --record "$r" --json | jq -r .issue)" = "plan/repo#7" ] || fail "an issue of another repository with the same number gave the lane its repository: $(status_of --record "$r" --json | jq -r .issue)"
+write_plan 'del(.revisions[0].plan.repo) | .revisions[0].plan.issues = [{number: 7, url: "https://github.com/url/repo/issues/7"}]'
+[ "$(status_of --record "$r" --json | jq -r .issue)" = "url/repo#7" ] || fail "the issue's address does not name the repository where the plan names none"
 # The newest revision that names the run decides, also when the newest of all does not.
 write_plan '.revisions += [(.revisions[0] | .seq = 2 | .plan.lanes[0].issue = 8 | .plan.issues[0].number = 8 | .plan.issues[0].url = "https://github.com/url/repo/issues/8"), {seq: 3, plan: {lanes: [], lane_profiles: []}}]'
 [ "$(status_of --record "$r" --json | jq -r .issue)" = "url/repo#8" ] || fail "the issue does not come from the newest revision that names the run"
 # A retained lane names its run too.
 write_plan '.revisions += [{seq: 4, plan: {repo: "kept/repo", lanes: [], retained_lanes: [{lane: {lane: "run-a", issue: 9, run_id: "run-a"}, state: "working"}]}}]'
 [ "$(status_of --record "$r" --json | jq -r .issue)" = "kept/repo#9" ] || fail "a retained lane does not name the issue of its run"
-for broken in 'del(.revisions[].plan.repo) | del(.revisions[].plan.issues)' '.revisions[-1].plan.repo = "owner_with/underscore"' '.revisions[-1].plan.repo = "no-slash"' \
+for broken in 'del(.revisions[].plan.repo) | del(.revisions[].plan.issues)' '.revisions[-1].plan.repo = "owner/.."' '.revisions[-1].plan.repo = "owner/."' '.revisions[-1].plan.repo = "no-slash"' \
+    '.revisions[-1].plan.policy = {gates: {max_concurrent_full_gates: 0}}' '.revisions[-1].plan.policy = {gates: {max_concurrent_full_gates: 101}}' \
+    '.revisions[-1].plan.retained_lanes[0].policy = {gates: {max_concurrent_full_gates: "many"}}' '.revisions[-1].plan.retained_lanes[0].policy = {gates: {max_concurrent_full_gates: 1.5}}' \
     '.revisions[-1].plan.retained_lanes[0].lane.issue = "9"' '.revisions[-1].plan.retained_lanes[0].lane.issue = 0' '.revisions |= map(.plan.lanes = [] | .plan.retained_lanes = [])' \
     '.revisions = {}' '[]'; do
     cp "$plan" "$plan.kept"
@@ -1720,7 +1724,7 @@ DEVFLOW_GATE_DIR="$gates" expect 125 run verify --record "$r"
 said err "the plan of slate one does not name this run" || fail "a run without a plan was not refused: $(<"$tmp/err")"
 [ "$(ran_count)" -eq 0 ] || fail "a gate ran for a run that its plan does not name"
 [ ! -e "$work/.git/dev-flow-v2/gate-attempts" ] || fail "a run that its plan does not name left attempt files"
-pass "the issue comes from the newest revision of the slate's plan that names the run, with its repository, under one lower-case key"
+pass "the issue comes from the newest revision of the slate's plan that names the run, with the lane's or the plan's repository, and a ceiling that is no number from 1 to 100 is refused"
 
 # A counted gate starts only on the branch of its run: not in another checkout
 # of the repository, not on a detached commit, and not where GIT_DIR points.
@@ -1881,10 +1885,34 @@ first_gate=$launched
 STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch second run verify --record "$(for_issue 9 "$ceiling_one")" --poll 0.1
 second_gate=$launched
 wait_for "two gates of the slate to run at once under a ceiling of 2" entered 2
-DEVFLOW_GATE_DIR="$gates" launch third run verify --record "$no_ceiling" --poll 0.1
+DEVFLOW_GATE_DIR="$gates" launch third run verify --record "$(for_issue 10 "$no_ceiling")" --poll 0.1
 third_gate=$launched
 wait_for "the third gate to be held by the ceiling of 2" said third.err "the ceiling of slate one: 2 of 2 full gate(s) running"
 release_gates "$first_gate" "$second_gate" "$third_gate"
+# The ceiling is read again before each look. Two gates run under the ceiling
+# of 2 and a third waits. A lane with a ceiling of 1 joins the plan; when one
+# of the two ends, the third is still held, now by the ceiling of 1.
+rm -f "$STUB_DIR"/entered.*
+STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch lower-first run verify --record "$ceiling_one" --poll 0.1
+first_gate=$launched
+STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch lower-second run verify --record "$(for_issue 9 "$ceiling_one")" --poll 0.1
+second_gate=$launched
+wait_for "two gates of the slate to run at once" entered 2
+STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch lower-third run verify --record "$(for_issue 13 "$no_ceiling")" --wait-max 3600 --poll 0.1
+third_gate=$launched
+wait_for "the third gate to be held by the ceiling of 2" said lower-third.err "the ceiling of slate one: 2 of 2 full gate(s) running"
+record run-low ceiling=1 issue=12 >/dev/null
+kill -TERM "$first_gate"
+ended "$first_gate"
+wait_for "the third gate to be held by the lower ceiling that joined the plan" said lower-third.err "the ceiling of slate one: 1 of 1 full gate(s) running"
+entered 2 || fail "a gate started over the ceiling that joined the plan while it waited"
+# A plan that no longer names the run ends the waiting runner like at the call.
+jq --arg run "$(basename "$no_ceiling").i13" '.revisions[-1].plan.lanes |= map(select(.run_id != $run))' "$plan" >"$plan.next"
+cp "$plan.next" "$plan"
+ended "$third_gate"
+[ "$ended_status" -eq 125 ] || fail "a waiting runner whose plan no longer names its run ended $ended_status, expected 125: $(cat "$tmp/lower-third.err")"
+said lower-third.err "the plan of slate one does not name this run" || fail "the waiting runner did not say that its plan no longer names it: $(cat "$tmp/lower-third.err")"
+release_gates "$second_gate"
 # A retained lane's own profile counts for the slate too, and where no lane has
 # a profile the plan's policy is every lane's.
 jq '.revisions += [{seq: 3, plan: {repo: "owner/repo", lanes: [{lane: "run-a", issue: 7, run_id: "run-a"}], policy: {gates: {max_concurrent_full_gates: 4}},
@@ -1893,21 +1921,36 @@ cp "$plan.next" "$plan"
 issue_status "$ceiling_one" | jq -e '.ceiling == 3' >/dev/null || fail "a retained lane's profile and the plan's policy are not read for the ceiling: $(issue_status "$ceiling_one")"
 pass "2: the budget is the run's and the ceiling is the slate's, each from one source, and no lane raises a ceiling"
 
-# 3. A finish names its attempt. Two attempts of one issue run at once; the
-# later one ends first and red. Its end is written into its own files, and the
-# earlier attempt is still running with its slot.
+# One issue has one full gate at a time, whatever budget is left: with a
+# budget of 2 and with none. While an attempt runs, a second request for the
+# issue is refused, also from another run. Nothing is spent and no hold is made.
+count_repo
+for pair in "2 21" "null 22"; do
+    budget=${pair% *}
+    issue=${pair#* }
+    rm -f "$STUB_DIR"/entered.*
+    r="$(record "run-first-$issue" "budget=$budget" "issue=$issue" "slate=slate-$issue")"
+    STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch running run verify --record "$r" --poll 0.1
+    running=$launched
+    wait_for "the first gate of the issue to start" entered 1
+    counted 125 "$r"
+    said err "owner/repo#$issue: attempt 1 is running, and one issue has one full gate at a time" || fail "budget $budget: a second gate of one issue was not refused while the first runs: $(<"$tmp/err")"
+    counted 125 "$(record "run-second-$issue" "budget=$budget" "issue=$issue" "slate=slate-$issue")"
+    [ "$(find "$(attempts "$issue")" -name '2.*' | wc -l)" -eq 0 ] || fail "budget $budget: a refused second gate left a hold or a start: $(ls "$(attempts "$issue")")"
+    release_gates "$running"
+    [ "$ended_status" -eq 0 ] || fail "budget $budget: the first gate ended $ended_status"
+done
+[ "$(ran_count)" -eq 2 ] || fail "a second gate of an issue ran beside the first"
+pass "one issue has one full gate at a time, whatever budget is left"
+
+# 3. A finish names its attempt. Attempt 1 ends green and attempt 2 red: each
+# end is written into its own files.
 count_repo
 r="$(record run-a budget=3)"
-STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch attempt1 run verify --record "$r" --poll 0.1
-attempt1=$launched
-wait_for "attempt 1 to start" entered 1
+counted 0 "$r"
 STUB_MODE=exit:3 counted 3 "$r"
-jq -e '.attempt == 2 and .exit == 3' "$(attempts 7)/2.result.json" >/dev/null || fail "the end of attempt 2 is not in its own file"
-[ ! -e "$(attempts 7)/1.result.json" ] || fail "the end of attempt 2 was written down as attempt 1's"
-[ "$(slot_files | wc -l)" -eq 1 ] || fail "the end of attempt 2 released the slot of attempt 1"
-release_gates "$attempt1"
 jq -e '.attempt == 1 and .exit == 0' "$(attempts 7)/1.result.json" >/dev/null || fail "attempt 1 did not get its own result"
-jq -e '.attempt == 2 and .exit == 3' "$(attempts 7)/2.result.json" >/dev/null || fail "the end of attempt 1 changed the result of attempt 2"
+jq -e '.attempt == 2 and .exit == 3' "$(attempts 7)/2.result.json" >/dev/null || fail "the end of attempt 2 is not in its own file"
 # A second end for one attempt writes nothing, and says so.
 (cd "$work" && node --input-type=module -e '
 const { openLedger } = await import(process.argv[1] + "/lib/gate-ledger.mjs");
@@ -2213,7 +2256,7 @@ count_repo
 r="$(record run-a budget=1)"
 word="maintainer, 2026-12-26: one more full gate after the fix"
 DEVFLOW_GATE_DIR="$gates" expect 125 run verify --record "$r" --spent-budget-permission "$word"
-said err "--spent-budget-permission gives one more attempt only when the budget is spent and no attempt is running" || fail "a permission with budget left was not refused: $(<"$tmp/err")"
+said err "--spent-budget-permission gives one more attempt only when the budget is spent" || fail "a permission with budget left was not refused: $(<"$tmp/err")"
 [ "$(ran_count)" -eq 0 ] || fail "a refused permission ran a gate"
 STUB_MODE=exit:3 counted 3 "$r"
 counted 125 "$r"
@@ -2237,7 +2280,7 @@ STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch permitted run verify --record "$
 permitted=$launched
 wait_for "the second permitted attempt to start" entered 1
 DEVFLOW_GATE_DIR="$gates" expect 125 run verify --record "$r" --spent-budget-permission "$word"
-said err "attempt 3 is running; --spent-budget-permission gives one more attempt only when" || fail "a permission while an attempt runs was not refused: $(<"$tmp/err")"
+said err "attempt 3 is running, and one issue has one full gate at a time" || fail "a permission while an attempt runs was not refused: $(<"$tmp/err")"
 release_gates "$permitted"
 [ "$(ran_count)" -eq 3 ] || fail "the gates of the permission case ran $(ran_count) times, expected 3"
 pass "the operator's word gives one more attempt over a spent budget, and is kept and shown"
@@ -2305,7 +2348,7 @@ for i in 1 2 3 4; do
 done
 wait_for "one runner to start the attempt" entered 1
 three_refused() {
-    [ "$(grep -lE 'attempt 1 of owner/repo#7 was started by another runner|owner/repo#7: the budget is spent \(1 of 1\)' "$tmp"/same?.err 2>/dev/null | wc -l)" -eq 3 ]
+    [ "$(grep -lE 'attempt 1 of owner/repo#7 was started by another runner|owner/repo#7: attempt 1 is running, and one issue has one full gate at a time' "$tmp"/same?.err 2>/dev/null | wc -l)" -eq 3 ]
 }
 wait_for "the other three to be refused" three_refused
 # While its one gate runs, the issue is running: neither blocked nor passing.
@@ -2593,6 +2636,17 @@ for text in "$support_skill" "$repo_root/ai/skills/universal/orchestrate/SKILL.m
         fail "${text#"$repo_root"/} still names an option that a counted gate no longer takes"
     fi
 done
+# Nothing in the tree changes from the start of the command until the runner
+# has ended: the skill and the brief say so in these words, not "while it waits".
+for text in "$support_skill" "$repo_root/ai/skills/universal/orchestrate/assets/lane-brief.md"; do
+    grep -qF 'until the runner has ended' <(tr '\n' ' ' <"$text") || fail "${text#"$repo_root"/} does not say that the tree stays as it is until the runner has ended"
+done
+# Inside a run nobody is sent to the plain command, and the recipes of the
+# integrate skill name the runner that the section defines, not the skills' own copy.
+if grep -qF 'or else the plain one' "$repo_root/ai/agents/implementer.md"; then fail "the agent file sends work inside a run to the plain command"; fi
+grep -qF 'is a gap to report' "$repo_root/ai/agents/implementer.md" || fail "the agent file does not say what a brief without the command is"
+if grep -qF '<support-dir>/gate-runner.mjs run verify' "$repo_root/ai/skills/universal/integrate/SKILL.md"; then fail "the integrate skill's recipes name the skills' own copy of the runner"; fi
+grep -qF '`<runner>` is the gate runner' <<<"$starting" || fail "the section on starting a gate does not say which runner <runner> is"
 # The brief points to the table of endings and keeps none of its own.
 if grep -qE '\b12[45]\b' "$repo_root/ai/skills/universal/orchestrate/assets/lane-brief.md"; then fail "the lane brief explains the runner's endings itself"; fi
 pass "how a gate starts is stated once, with the one command of a counted gate, and the other texts point to it"

@@ -353,13 +353,15 @@ function fromPlan(file, run) {
     const named = plans.findLast((plan) => lanes(plan).some((lane) => lane.run_id === run));
     const lane = lanes(named).find((entry) => entry.run_id === run);
     const about = named.issues?.find((entry) => entry.number === lane.issue);
-    // A lane's repository, else its issue's, else the plan's, else the one in the issue's address.
-    const repo = lane.repo ?? about?.repo ?? named.repo ?? /^https:\/\/github\.com\/([^/]+\/[^/]+)\/issues\//.exec(about?.url ?? "")?.[1];
-    // An owner's name holds no underscore, so the key of the attempts is one issue's alone.
-    if (!/^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/.test(repo) || !Number.isInteger(lane.issue) || lane.issue < 1) return null;
+    // A lane's repository, else the plan's, as the plan's own writer reads it.
+    // Only where the plan names none: the one in the issue's address.
+    const repo = lane.repo ?? named.repo ?? /^https:\/\/github\.com\/([^/]+\/[^/]+)\/issues\//.exec(about?.url ?? "")?.[1];
+    // Owner, repository and number each become a directory of the attempts.
+    if (!/^[A-Za-z0-9_-]+\/(?!\.{1,2}$)[A-Za-z0-9._-]+$/.test(repo) || !Number.isInteger(lane.issue) || lane.issue < 1) return null;
     const newest = plans.at(-1);
     const profile = (entry) => entry.policy ?? newest.lane_profiles?.find((other) => other.lane === entry.lane)?.policy ?? newest.policy;
-    const ceilings = lanes(newest).map((entry) => profile(entry)?.gates?.max_concurrent_full_gates).filter(isLimit);
+    const ceilings = lanes(newest).map((entry) => profile(entry)?.gates?.max_concurrent_full_gates ?? null).filter((value) => value !== null);
+    if (!ceilings.every(isLimit)) return null;
     return { issue: `${repo}#${lane.issue}`.toLowerCase(), ceiling: ceilings.length === 0 ? undefined : Math.min(...ceilings) };
   } catch {
     return null;
@@ -390,12 +392,12 @@ function counted(opts) {
   const branch = readJson(join(dir, "branch.json"))?.branch;
   if (slate === undefined || typeof branch !== "string" || basename(dirname(dir)) !== "runs") refuse("it is not the directory of a run with its owner-slate and branch.json");
   const root = dirname(dirname(dir));
-  const plan = fromPlan(join(root, "slates", slate, "plan.json"), basename(dir));
-  if (plan === null) refuse(`the plan of slate ${slate} does not name this run with its issue and the issue's repository`);
-  const record = { root, issue: plan.issue, gate: policy.gates.round_code, budget };
+  // Read at the call, and again before each look: the ceiling is the slate's of that moment.
+  const plan = () => fromPlan(join(root, "slates", slate, "plan.json"), basename(dir)) ?? refuse(`the plan of slate ${slate} does not name this run with its issue and the issue's repository, or has another shape than this runner knows`);
+  const record = { root, issue: plan().issue, gate: policy.gates.round_code, budget };
   // Where flock is not installed no slots are taken and nothing can be told about a running gate: the attempts are still written down.
   const lock = (fd, shared) => { try { return flock(fd, shared); } catch (e) { if (e.code === "ENOENT") return true; throw e; } };
-  return { ...record, slate, branch, ceiling: plan.ceiling, ledger: openLedger(record, lock) };
+  return { ...record, slate, branch, plan, ceiling: plan().ceiling, ledger: openLedger(record, lock) };
 }
 
 // A nested gate takes no slot, so its slate could not count it: a counted gate
@@ -552,8 +554,10 @@ async function run(opts) {
       say(`${gate} was not admitted within ${Math.round(wait / 1000)} s and did not start: ${last}`);
       process.exit(124);
     }
-    // Once more before it asks for room, outside the admission lock: the
+    // Once more before it asks for room, outside the admission lock: the plan
+    // still names the run, with the slate's ceiling of this moment, and the
     // checkout is still the clean commit the runner was called on.
+    if (count !== null) count.ceiling = count.plan().ceiling;
     if (count !== null && JSON.stringify(checkout()) !== JSON.stringify(here)) {
       throw new Refusal(`the checkout changed while ${gate} waited: a counted gate checks the one clean commit it was called on (${here.commit}), and nothing was spent`);
     }

@@ -1,6 +1,6 @@
 // lib/gate-ledger.mjs — the full gate attempts of one issue (harmon-devkit#2541).
 //
-// A history, kept in <dev-flow-v2 root>/gate-attempts/<issue>/, in the root the
+// A history, kept in <dev-flow-v2 root>/gate-attempts/<owner>/<repository>/<number>/, in the root the
 // run's record lies in, and never read for concurrency: gate-runner.mjs counts
 // running gates from its own slots. Every worktree of a clone shares the root;
 // another clone counts for itself. Attempt k leaves these files. Each is
@@ -45,7 +45,7 @@ const now = () => new Date().toISOString();
 // and `budget` come from the run's record. `flock(fd, shared)` is the
 // runner's: true when it took the lock.
 export function openLedger({ root, issue, gate, budget }, flock) {
-  const dir = join(root, "gate-attempts", issue.replace(/[/#]/g, "__"));
+  const dir = join(root, "gate-attempts", ...issue.split(/[/#]/));
   const file = (attempt, kind) => join(dir, `${attempt}.${kind}.json`);
 
   // A file's content, or null when it cannot be read as this attempt's.
@@ -164,10 +164,12 @@ export function openLedger({ root, issue, gate, budget }, flock) {
   // one more attempt over a spent budget, and for nothing else.
   const request = (until, permission) => {
     const seen = view();
+    // One issue has one full gate at a time, whatever budget is left: nothing is spent, and no hold is made.
+    if (seen.last?.outcome === "running") throw refused(`${issue}: attempt ${seen.attempts} is running, and one issue has one full gate at a time`);
     if (seen.hold?.expired) throw refused(`${issue}: ${seen.reason}`, 124);
-    const misplaced = permission !== undefined && (!seen.spent || seen.state === "running");
+    const misplaced = permission !== undefined && !seen.spent;
     if (misplaced || (seen.spent && permission === undefined)) {
-      throw refused(`${issue}: ${seen.reason}${misplaced ? "; --spent-budget-permission gives one more attempt only when the budget is spent and no attempt is running" : ""}`);
+      throw refused(`${issue}: ${seen.reason}${misplaced ? "; --spent-budget-permission gives one more attempt only when the budget is spent" : ""}`);
     }
     const name = `hold.${seen.holds + 1}`;
     if (seen.hold === null) create(seen.next, name, { requested_at: now(), deadline_at: new Date(until).toISOString() });

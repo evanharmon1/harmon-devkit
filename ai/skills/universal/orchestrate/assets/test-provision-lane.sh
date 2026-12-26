@@ -2192,7 +2192,7 @@ review_focus = ""
       assert.equal(ran.status, 0, ran.stdout + ran.stderr)
       assert.equal(readFileSync(join(gate, 'calls'), 'utf8'), 'task verify\n')
       assert.match(ran.stderr, /gate-runner: attempt 1 of verify is green: exit 0 on [0-9a-f]{40}\n$/)
-      assert.ok(existsSync(join(f.repo, '.git/dev-flow-v2/gate-attempts/owner__repo__1/1.result.json')), 'the attempt is counted for the issue the plan names')
+      assert.ok(existsSync(join(f.repo, '.git/dev-flow-v2/gate-attempts/owner/repo/1/1.result.json')), 'the attempt is counted for the issue the plan names')
       // The record's budget is 1: the same command again is refused, and nothing runs.
       const again = spawnSync('bash', ['-c', gateLine], { cwd: f.repo, encoding: 'utf8', env })
       assert.equal(again.status, 125, again.stdout + again.stderr)

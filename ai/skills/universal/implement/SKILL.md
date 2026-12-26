@@ -387,7 +387,8 @@ For a run with a record the runner enforces any resolved
 counts the full gate runs of the run's issue and holds a run that would exceed
 the slate's ceiling. A session without a run's record starts the gate with the
 plain command; nothing is counted there, and it follows a resolved budget
-itself. See step 8's
+itself. The full gates it ran before a record began count against that budget
+too. See step 8's
 **Gate the exact commit that will travel** rule for what a spent budget
 permits and when to escalate.
 

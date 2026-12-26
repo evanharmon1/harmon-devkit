@@ -149,8 +149,10 @@ The command is complete and runs as printed: add nothing and leave nothing
 out, and never start that gate with `task` directly. No step of it needs the
 slate owner's token. The gate runner waits until the machine has room, counts
 the run against the budget above and holds it while the slate's ceiling of
-full gates is reached; it reads all of that from the record of your run. While
-it waits, change nothing in the tree. What each ending of the runner means,
+full gates is reached; it reads all of that from the record of your run. From
+the start of the command until the runner has ended, change nothing in the
+tree: a file written or a commit made while the gate runs costs the attempt.
+What each ending of the runner means,
 and what you do then with budget left and without, is the table in
 `dev-flow-support/SKILL.md` § "Starting a gate": read it before you start the
 gate. The one thing ever added to the command is `--spent-budget-permission`,

@@ -110,7 +110,8 @@ Every push has one, and the full gate is always counted for the issue of
 that run: the runner reads the full gate, the budget and the branch from DIR
 and the issue and the slate's ceiling from the slate's plan, and ends 0 only
 when the attempt it wrote reads as green. Before any gate, for every diff,
-push refuses when DIR names another full gate than the merge base's policy.
+push refuses when DIR names another full gate than the merge base's policy,
+or another branch than the one that is pushed.
 
 When the budget is spent, push refuses and never runs the full gate. Only
 with --spent-budget-permission TEXT, the operator's instruction in words, and
@@ -1243,8 +1244,9 @@ diff_class="$(classify_diff "$patterns_file" "$paths_file")"
 required_target="$(required_target_for "$diff_class")"
 
 # The run's record and the merge base's policy have to name the same full
-# gate, for every diff and before any gate runs: the runner counts the
-# record's, and this push is gated on the merge base's. What the attempts of
+# gate, and the record the branch that is pushed, for every diff and before
+# any gate runs: the runner counts the record's, and this push is gated on
+# the merge base's. What the attempts of
 # the run's issue say is read here as JSON, once: a gate may exit with any
 # status, so no status of the runner is ever taken for "the budget is spent".
 full_target="$(required_target_for code)"
@@ -1252,6 +1254,8 @@ attempts="$(node "$gate_runner_script" status --record "$run_record" --json)" ||
     refuse "the full gate attempts of this run could not be read from --run-record; the operator decides how this fix is pushed"
 [ "$(jq -r '.full_gate' <<<"$attempts")" = "$full_target" ] ||
     refuse "the run's record names another full gate ($(jq -r '.full_gate' <<<"$attempts")) than the merge base's policy (${full_target})"
+[ "$(jq -r '.branch' <<<"$attempts")" = "$branch" ] ||
+    refuse "the run's record names another branch ($(jq -r '.branch' <<<"$attempts")) than the one that is pushed (${branch})"
 issue="$(jq -r '.issue' <<<"$attempts")"
 
 # The push destination and its transport settings are snapshotted BEFORE

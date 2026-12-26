@@ -1657,7 +1657,7 @@ push_counted() {
         --against "$merge_base" --closure-base "$merge_base_sha" "${policy_args[@]}" "${scan_args[@]}" "$@"
 }
 attempts_of() {
-    printf '%s/work/.git/dev-flow-v2/gate-attempts/owner__repo__%s\n' "$root" "$1"
+    printf '%s/work/.git/dev-flow-v2/gate-attempts/owner/repo/%s\n' "$root" "$1"
 }
 remote_main() {
     git --git-dir="${root}/origin.git" rev-parse --verify --quiet refs/heads/main || echo absent
@@ -1783,6 +1783,13 @@ if command -v flock >/dev/null 2>&1; then
         --against "$merge_base" --closure-base "$merge_base_sha" "${policy_args[@]}" "${scan_args[@]}" --run-record "$(run_record run-docs "" "" other-gate 6)"
     assert_rc 3
     printf '%s' "$err" | grep -F "the run's record names another full gate (other-gate)" >/dev/null || fail "a docs push under a record with another full gate was not refused: $err"
+    # So is the record's branch, for every diff: the record of the run on main
+    # does not gate the push of another branch, also where its own gate is light.
+    run push --remote origin --branch docs-only --host github.com --repo owner/repo --sha "$docs_sha" --expect absent \
+        --against "$merge_base" --closure-base "$merge_base_sha" "${policy_args[@]}" "${scan_args[@]}" --run-record "${root}/work/.git/dev-flow-v2/runs/run-a"
+    assert_rc 3
+    printf '%s' "$err" | grep -F "the run's record names another branch (main) than the one that is pushed (docs-only)" >/dev/null ||
+        fail "a record of another branch was not refused for a docs push: $err"
     git_q "${root}/work" switch main
     record="$(run_record run-c "" "" "" 5)"
     printf '{"policy_schema_version":3}\n' >"$record/policy.json"
@@ -2362,7 +2369,7 @@ if command -v flock >/dev/null 2>&1; then
     grep -qF "gate-runner: admitted fixture-verify" "$test_tmp/owner-counted-1.log" ||
         fail "the owner push did not start the full gate through the merge base's gate runner: $(cat "$test_tmp/owner-counted-1.log")"
     [ "$(git --git-dir="$root/origin.git" rev-parse refs/heads/topic)" = "$owner_first" ] || fail 'counted owner push did not land'
-    owner_attempts="$root/work/.git/dev-flow-v2/gate-attempts/owner__repo__7"
+    owner_attempts="$root/work/.git/dev-flow-v2/gate-attempts/owner/repo/7"
     jq -e --arg sha "$owner_first" '.exit == 0 and .commit == $sha' "$owner_attempts/1.result.json" >/dev/null ||
         fail 'the owner push did not count its full gate for the issue of its run'
     jq -e '.slate == "fixture" and .branch == "topic" and .issue == "owner/repo#7"' "$owner_attempts/1.start.json" >/dev/null ||
