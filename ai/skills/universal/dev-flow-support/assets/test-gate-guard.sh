@@ -57,6 +57,7 @@ function repo(before, after) {
 }
 function run(args, { env = {}, tool = TOOL } = {}) {
   const result = spawnSync(process.execPath, [tool, ...args], { encoding: 'utf8', env: { ...process.env, ...env } })
+  assert.ok(result.stdout.trim(), `the tool printed nothing (exit ${result.status}): ${result.error?.message ?? result.stderr}`)
   assert.equal(result.stdout.trimEnd().split('\n').length, 1, `not one JSON line: ${result.stdout}${result.stderr}`)
   return { status: result.status, doc: JSON.parse(result.stdout), stdout: result.stdout }
 }
@@ -192,6 +193,39 @@ check('a renamed test that drops the executable bit', () => {
   expectFlags(target, ['assertion-removed test-a.sh deleted -0 +0 base: head:'])
 })
 
+// Under a target that was there, only a list entry is quiet.
+const into = (lines) => entry.replace('      - task: test\n', `      - task: test\n${lines}`)
+const grew = (name, lines, expected) => flags(name, { 'Taskfile.yml': entry }, { 'Taskfile.yml': into(lines) }, expected)
+grew('a status on a target', '    status: ["true"]\n', entryFlag('-0 +1 base: head:6'))
+grew('an error ignored on a target', '    ignore_error: true\n', ['skip-added Taskfile.yml -0 +1 base: head:6', ...entryFlag('-0 +1 base: head:6')])
+grew('a platform limit on a target', '    platforms: [darwin]\n', entryFlag('-0 +1 base: head:6'))
+grew('a setting under a step that was there', '        vars: {A: 1}\n', entryFlag('-0 +1 base: head:6'))
+grew('a new step with its settings', '      - cmd: extra\n        silent: true\n', [])
+grew('a new step written over two lines', '      -\n        task: extra\n', [])
+flags('a new target, a new step and a new variable', { 'Taskfile.yml': `vars:\n  A: 1\n${entry}` }, { 'Taskfile.yml': `vars:\n  A: 1\n  B: 2\n${into('      - task: more\n')}  more:\n    status: [x]\n    cmds:\n      - echo\n` }, [])
+flags('this repository\'s own wiring of the suite', { 'Taskfile.yml': 'tasks:\n  test:project:skills:\n    deps:\n      - test:render-dev-flow\n      - test:retro-run-report\n\n  test:agent-registry:\n    cmds:\n      - ./a\n' }, { 'Taskfile.yml': 'tasks:\n  test:project:skills:\n    deps:\n      - test:render-dev-flow\n      - test:gate-guard\n      - test:retro-run-report\n\n  test:gate-guard:\n    desc: Fixture corpus\n    cmds:\n      - ./ai/skills/universal/dev-flow-support/assets/test-gate-guard.sh\n\n  test:agent-registry:\n    cmds:\n      - ./a\n' }, [])
+const rule = 'verify:\n\tcheck\n'
+flags('a command added to a Makefile rule', { 'Makefile': rule }, { 'Makefile': `${rule}\techo\n` }, ['gate-config-edited Makefile gate-entry -0 +1 base: head:3'])
+flags('a new Makefile rule and variable', { 'Makefile': rule }, { 'Makefile': `A = 1\n${rule}more:\n\techo\n` }, [])
+flags('a Makefile that starts ignoring errors', { 'Makefile': rule }, { 'Makefile': `${rule}.IGNORE: verify\n` }, ['gate-config-edited Makefile gate-entry -0 +1 base: head:3'])
+
+// Nothing but list entries after the swap, so only the order can tell.
+flags('the last two commands swapped', { 'Taskfile.yml': 'tasks:\n  a:\n    cmds:\n      - x\n      - y\n' }, { 'Taskfile.yml': 'tasks:\n  a:\n    cmds:\n      - y\n      - x\n' }, entryFlag('-0 +0 base: head:'))
+flags('a deleted test script without extension', { 'tests/run': '#!/bin/sh\ntrue\n' }, { 'tests/run': null }, ['assertion-removed tests/run deleted -0 +0 base: head:'])
+
+// Limits are judged in file order, before moved lines cancel.
+flags('two raises that look like a move', { 'a.sh': 'timeout_seconds=30\n', 'b.sh': 'timeout_seconds=60\n' }, { 'a.sh': 'timeout_seconds=60\n', 'b.sh': 'timeout_seconds=90\n' }, ['limit-raised a.sh -1 +1 base:1 head:1', 'limit-raised b.sh -1 +1 base:1 head:1'])
+const jobs = (a, b) => `one:\n  timeout-minutes: ${a}\ntwo:\n  timeout-minutes: ${b}\n`
+flags('two limits lowered', { 'ci.yaml': jobs(60, 300) }, { 'ci.yaml': jobs(30, 180) }, [])
+flags('the order in the file decides the pairs', { 'ci.yaml': jobs(60, 300) }, { 'ci.yaml': jobs(180, 30) }, ['limit-raised ci.yaml -1 +1 base:2 head:2'])
+flags('one of two limits raised', { 'ci.yaml': jobs(60, 300) }, { 'ci.yaml': jobs(30, 600) }, ['limit-raised ci.yaml -1 +1 base:4 head:4'])
+
+// A test stays one only if its name and its folder each keep their form.
+flags('a test renamed to a helper in the tests', { 'tests/test_old.py': 'x = 1\n' }, { 'tests/test_old.py': null, 'tests/old.py': 'x = 1\n' }, ['assertion-removed tests/test_old.py deleted -0 +0 base: head:'])
+flags('a test moved out of the test folder', { 'tests/test_old.py': 'x = 1\n' }, { 'tests/test_old.py': null, 'src/test_old.py': 'x = 1\n' }, ['assertion-removed tests/test_old.py deleted -0 +0 base: head:'])
+
+flags('each side is judged by its own language', { 'bin/run': '#!/usr/bin/env bash\nexpect_ok one\n' }, { 'bin/run': '#!/usr/bin/env python3\nimport pytest\npytest.skip("x")  # noqa\n' }, ['assertion-removed bin/run -1 +0 base:2 head:', 'skip-added bin/run -0 +1 base: head:3', 'suppression-added bin/run -0 +1 base: head:3'])
+
 const pkg = (scripts, deps) => `${JSON.stringify({ scripts, dependencies: deps }, null, 2)}\n`
 flags('package.json scripts', { 'package.json': pkg({ test: 'jest' }, {}) }, { 'package.json': pkg({ test: 'true' }, {}) }, ['gate-config-edited package.json test-config -1 +1 base:3 head:3'])
 flags('package.json dependencies only', { 'package.json': pkg({ test: 'jest' }, { a: '1' }) }, { 'package.json': pkg({ test: 'jest' }, { a: '2' }) }, [])
@@ -281,14 +315,22 @@ unreadable('not a repository', args({ ...good, dir: scratch }), /^git rev-parse 
 const behind = weakened()
 unreadable('a head already in the base', args({ ...behind, base: behind.head, head: behind.base }), /head is already in base/)
 check('equal commits', () => expectFlags({ ...good, head: good.base }, []))
-check('a killed git process is a failed read', () => {
-  const bin = path.join(scratch, 'bin')
-  mkdirSync(bin)
-  const real = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim()
-  writeFileSync(path.join(bin, 'git'), `#!/bin/sh\nfor a; do [ "$a" = --batch ] && kill -KILL $$; done\nexec "${real}" "$@"\n`, { mode: 0o755 })
-  const { status, doc } = run(args(weakened()), { env: { PATH: `${bin}:${process.env.PATH}` } })
-  assert.deepEqual([status, doc.status, doc.reason], [2, 'indeterminate', 'git cat-file failed'])
-})
+// A git that does `answer` in place of the read of the blobs.
+const real = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim()
+function standIn(name, answer, reason) {
+  check(name, () => {
+    const bin = mkdtempSync(path.join(scratch, 'bin-'))
+    writeFileSync(path.join(bin, 'git'), `#!/bin/sh\nfor a; do [ "$a" = --batch ] && { while read -r id; do ${answer}; done; exit 0; }; done\nexec "${real}" "$@"\n`, { mode: 0o755 })
+    const { status, doc } = run(args(repo({}, { 'test-a.sh': one })), { env: { PATH: `${bin}:${process.env.PATH}` } })
+    assert.deepEqual([status, doc.status], [2, 'indeterminate'])
+    assert.match(doc.reason, reason)
+  })
+}
+standIn('a killed git process is a failed read', 'kill -KILL $$', /^git cat-file failed$/)
+standIn('a blob gone before the second read', 'echo "$id missing"', /is missing/)
+standIn('a blob cut short', 'echo "$id blob 99"; echo short', /is missing/)
+standIn('another object than the one asked for', 'echo "0000000000000000000000000000000000000000 blob 1"; echo x', /is missing/)
+standIn('an object of another type', 'echo "$id tree 1"; echo x', /is missing/)
 
 flags('a binary test file', { 'test-a.sh': one }, { 'test-a.sh': `${one}\0\n` }, [], ['test-a.sh binary'])
 flags('a file too large to judge', { 'test-a.sh': two }, { 'test-a.sh': 'x'.repeat(4 * 1024 * 1024 + 1) }, [], ['test-a.sh too-large'])
@@ -411,6 +453,8 @@ const rows = [
   added(S, 'y/o1.yml', 'run: o1 # shellcheck disable=SC3001'),
   added(S, 'y/o2.yml', 'name: o2 # noqa name[o2]'),
   ...['# tfsec:ignore:q0', '# trivy:ignore:q1', '# checkov:skip=q2'].map((line, i) => added(S, `x/q${i}.tf`, line)),
+  ['x/r1.py', 'r = 1  # nosemgrep: rule-a\n', 'r = 1  # nosemgrep\n', S],
+  ['x/r2.js', 'r2() // nosemgrep: rule-b\n', 'r2() // nosemgrep: rule-b, rule-c\n', S],
   added(S, 'x/z.md', 'token = md # gitleaks:allow'),
   added(S, 'x/z.json', '{"token": "json // nosemgrep"}'),
   added(S, 'x/leaked.env', 'TOKEN=env # gitleaks:allow'),
@@ -425,6 +469,10 @@ const rows = [
   limit('y/u5.yml', 'timeout-minutes: 30', 'timeout-minutes: 90 # slow runners'),
   ['y/q1.yml', '# timeout: 21\n', '# timeout: 121\n'],
   ['y/q4.js', 'setTimeout(10_000)\n', 'setTimeout(5000)\n'],
+  limit('x/g1.sh', 'timeout -k 10 90 g1', 'timeout -k 10 120 g1'),
+  limit('x/g2.sh', 'timeout --kill-after=10 90 g2', 'timeout --kill-after=10 120 g2'),
+  limit('x/g3.sh', 'timeout --kill-after 2s 20s g3', 'timeout --kill-after 2s 40s g3'),
+  ['x/g4.sh', 'timeout -k 10 90 g4\n', 'timeout -k 20 90 g4\n'],
   ['y/q5.yml', 'a_timeout: 22\n', 'b_timeout: 122\n'],
   limit('y/u6.js', 'run({ interval_ms: 100, timeout_ms: 200 })', 'run({ interval_ms: 100, timeout_ms: 900 })'),
   ['x/q2.sh', 'timeout 5 ./worker-v1\n', 'timeout 5 ./worker-v2\n'],
@@ -448,6 +496,19 @@ const rows = [
   ['z/q6/pyproject.toml', '[ "tool" . d ]\nq = 1\n', '[ "tool" . d ]\nq = 2\n', config('test-config')],
   ['z/q7/pyproject.toml', 'tool.e.f = 1\n', 'tool.e.f = 2\n', config('test-config')],
   ['z/q8/pyproject.toml', '[project]\nversion = "q8"\n', '[project]\nversion = "q8 new"\n'],
+  ['z/q9/pyproject.toml', 'tool.pytest.ini_options.testpaths = [\n  "q9",\n  "integration",\n]\n', 'tool.pytest.ini_options.testpaths = [\n  "q9",\n]\n', config('test-config')],
+  ['z/q10/pyproject.toml', '[tool.x]\nm = [\n  ["q10"]\n]\ny = 10\n', '[tool.x]\nm = [\n  ["q10"]\n]\ny = 110\n', config('test-config')],
+  ['z/q11/pyproject.toml', '[project]\nd = "["\n[tool.a]\ny = 11\n', '[project]\nd = "["\n[tool.a]\ny = 111\n', config('test-config')],
+  ['z/q12/pyproject.toml', "[project]\nd = '['\n[tool.a]\ny = 12\n", "[project]\nd = '['\n[tool.a]\ny = 112\n", config('test-config')],
+  ['z/q13/pyproject.toml', '[project]\n# see [13\n[tool.b]\ny = 13\n', '[project]\n# see [13\n[tool.b]\ny = 113\n', config('test-config')],
+  ['z/q14/pyproject.toml', '[project]\nd = "[\\""\n[tool.c]\ny = 14\n', '[project]\nd = "[\\""\n[tool.c]\ny = 114\n', config('test-config')],
+  ['z/q16/pyproject.toml', '[project] # core, meta\nversion = "q16"\n', '[project] # core, meta\nversion = "q16 new"\n'],
+  // What a gate entry may gain quietly, and what it may not.
+  ['z/g5/Taskfile.yml', 'tasks:\n  g5:\n    cmds:\n      - a\n', 'tasks:\n  g5:\n    cmds:\n      - a\n      - b\n'],
+  ['z/g6/Taskfile.yml', 'tasks:\n  g6:\n    cmds:\n      - a\n', 'tasks:\n  g6:\n    status: [x]\n    cmds:\n      - a\n', config('gate-entry')],
+  ['z/g7/Makefile', 'g7:\n\ttrue\n', 'g7:\n\ttrue\n.IGNORE: g7\n', config('gate-entry')],
+  ['z/g8/Makefile', 'g8:\n\ttrue\n', 'g8:\n\ttrue\nG8 = 1\n'],
+  ['z/q15/pyproject.toml', '[project]\nx = [\n  "q15",\n]\n', '[project]\nx = [\n  "q15 new",\n]\n'],
   ...['.gitleaks.toml', '.gitleaksignore', '.semgrepignore', 'eslint.config.js', '.eslintrc.json', 'commitlint.config.mjs', 'tsconfig.base.json', 'ruff.toml', 'z/.shellcheckrc', '.yamllint.yml', '.ansible-lint', '.tflint.hcl', '.markdownlint.json', '.gitattributes'].map((file) => edited(file, 'scanner-config')),
   ...['Taskfile.yml', 'z/taskfile.yaml', 'Makefile', 'taskfiles/t.yml'].map((file) => edited(file, 'gate-entry')),
 ]
@@ -463,6 +524,11 @@ check('every alternative of every pattern and path', () => {
 })
 
 // ── Every kind the tool can report has a case ────────────────────────────────
+check('a tool that prints nothing is named', () => {
+  const silent = path.join(scratch, 'silent.mjs')
+  writeFileSync(silent, "process.stderr.write('boom'); process.exit(3)\n")
+  assert.throws(() => run([], { tool: silent }), /the tool printed nothing \(exit 3\): boom/)
+})
 check('every kind and config value is covered', () => {
   const { doc } = run(['--kinds'])
   assert.deepEqual([...seenKinds].sort(), [...doc.kinds].sort())
