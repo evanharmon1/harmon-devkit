@@ -94,17 +94,11 @@
 # answers on the P0-P3 scale about exactly the resolved scope, with no tools
 # granted and none needed, so the pass cannot write.
 #
-# CODERABBIT (harmon-devkit#809) picks what it reviews itself, so it is given a
-# repository in which there is nothing else to pick: two commits, the scope's
-# base tree and its result tree (sandbox_create_range), always called as a
-# committed review from the first to the second. Its answer counts in one form
-# only (coderabbit_judge): it finished, compared with that base commit, and
-# names exactly the files of the scope as read. Anything else is a refusal with
-# nothing on stdout. What that cannot show is how well it read them: the list is
-# the vendor's word. A scope that edits CodeRabbit's own configuration is
-# refused, because the tool would take that edit as its instructions. It has no
-# adversarial mode, no model choice, takes no instructions from here and never
-# answers with an envelope: a role agent builds the pass from its text.
+# CODERABBIT (harmon-devkit#809) picks what it compares itself, so it is given a
+# repository with nothing else to pick: two commits, the scope's base tree and
+# its result tree (sandbox_create_range). Its answer counts in one form only
+# (coderabbit_judge); anything else is a refusal with nothing on stdout. Its
+# limits are in docs/guides/codex-review.md.
 #
 # The tool is neither installed nor configured by this repository, and no
 # finder here is in the shipped default set: `.devflow.toml` has to name one
@@ -118,10 +112,8 @@
 #   FINDER_REVIEW_COPILOT_CONFIG_DIR (default: ~/.copilot) the ONLY path from
 #                                your home directory the sandboxed pass can
 #                                read; everything else in HOME is a tmpfs
-#   FINDER_REVIEW_CODERABBIT_BIN, FINDER_REVIEW_CODERABBIT_CONFIG_DIR
-#                                (defaults: coderabbit, ~/.coderabbit) the same
-#                                for CodeRabbit; it too has a time limit,
-#                                FINDER_REVIEW_TIMEOUT_SECONDS
+#   FINDER_REVIEW_CODERABBIT_BIN (default: coderabbit) it reads ~/.coderabbit and
+#                                has the time limit of an agent finder
 #   FINDER_REVIEW_COPILOT_ARGS   (default: -p)     prompt appended as one arg
 #   FINDER_REVIEW_MAX_PROMPT_BYTES (default: 60000) refusal bound on the WHOLE
 #                                assembled prompt, in bytes
@@ -345,7 +337,6 @@ if [ "$envelope_mode" = true ]; then
     # envelope naming one model over a pass the vendor default answered would
     # be producer metadata nobody can vouch for.
     # An agent finder without a model is unavailable, which is said below.
-    # CodeRabbit has no envelope at all, which is said below too.
     [ -n "$producer_model" ] || [ "$TOOL" = agent ] || [ "$TOOL" = coderabbit ] || {
         echo "--envelope requires --model (or a --policy that resolves one for $slug)" >&2
         exit 2
@@ -442,11 +433,7 @@ coderabbit)
     bin="${FINDER_REVIEW_CODERABBIT_BIN:-coderabbit}"
     harness_slug="" # not a harness of the registry: it runs no agent of ours
     install_hint="Install the CodeRabbit CLI (https://docs.coderabbit.ai/cli), sign in with 'coderabbit auth login', then re-run."
-    agent_limit="${FINDER_REVIEW_TIMEOUT_SECONDS:-2400}"
-    [[ "$agent_limit" =~ ^[1-9][0-9]{0,5}$ ]] || {
-        echo "FINDER_REVIEW_TIMEOUT_SECONDS must be a positive number of seconds (got: '$agent_limit')" >&2
-        exit 2
-    }
+    agent_limit="${FINDER_REVIEW_TIMEOUT_SECONDS:-2400}" # a bad value makes timeout itself fail
     agent_timeout="$(command -v timeout || command -v gtimeout)" || {
         echo "neither timeout nor gtimeout is installed to bound the run of $slug" >&2
         exit 1
@@ -462,8 +449,8 @@ coderabbit)
     exit 2
     ;;
 esac
-# After the per-tool case, so a finder this runner refuses (coderabbit, which
-# has no envelope; an unknown CLI) gets that refusal, not an envelope-input one.
+# After the per-tool case, so a finder this runner refuses (coderabbit, #809;
+# an unknown CLI) gets that refusal rather than an envelope-input one.
 [ "$envelope_mode" = false ] || review_envelope_prepare "$MODE" "$slug" "$harness_slug"
 if [ "$TOOL" = agent ]; then
     [ -f "$envelope_record_dir/policy.json" ] || {
@@ -740,8 +727,7 @@ fi
 # vendor's business and changes without notice.
 readonly_sandbox_credential_dir="${FINDER_REVIEW_COPILOT_CONFIG_DIR:-${HOME:-/nonexistent}/.copilot}"
 [ "$TOOL" != agent ] || readonly_sandbox_credential_dir="${HOME:-/nonexistent}/$agent_credentials"
-[ "$TOOL" != coderabbit ] ||
-    readonly_sandbox_credential_dir="${FINDER_REVIEW_CODERABBIT_CONFIG_DIR:-${HOME:-/nonexistent}/.coderabbit}"
+[ "$TOOL" != coderabbit ] || readonly_sandbox_credential_dir="${HOME:-/nonexistent}/.coderabbit"
 # The sandbox binds an allowlist, so everything this CLI needs to EXECUTE has
 # to be named. Its launcher directory is not enough: a global npm install (the
 # documented `npm install -g @github/copilot`, and anything under NVM or a
@@ -900,10 +886,7 @@ create_scratch() {
     case "$review_diff_spec" in
     worktree) sandbox_create_range "$scope_head" ;;
     both:*) sandbox_create_range "$review_diff_from" ;;
-    *)
-        range_source="commit $review_diff_to"
-        sandbox_create_range "$review_diff_from" "$review_diff_to"
-        ;;
+    *) range_source="commit $review_diff_to" && sandbox_create_range "$review_diff_from" "$review_diff_to" ;;
     esac
 }
 create_scratch || {
@@ -956,9 +939,8 @@ coderabbit_judge() {
             "a finding has no text or a severity this runner does not know"
         else empty end' "$1" || echo "its answer could not be read"
 }
-# The severity word is the first token of a finding, where the registry's
-# severity_map looks for it. Names and texts come from the reviewed change: none
-# of them can start a line of its own here.
+# The severity word comes first, where the registry's severity_map looks for it.
+# No name or text of the reviewed change can start a line of its own here.
 coderabbit_report() {
     printf '%s\nThe tool was given base tree %s and result tree %s, from %s.\n' "$scope" \
         "$(sandbox_range_git rev-parse 'HEAD^^{tree}')" "$(sandbox_range_git rev-parse 'HEAD^{tree}')" "$range_source"

@@ -466,7 +466,6 @@ sandbox_fill_range() {
     objects="$(git rev-parse --path-format=absolute --git-path objects)" &&
         from="$(GIT_NO_REPLACE_OBJECTS=1 git rev-parse --verify "$1^{tree}")" &&
         sandbox_range_git init -q --template= &&
-        mkdir -p "$readonly_sandbox_dir/.git/objects/info" &&
         printf '%s\n' "$objects" >"$readonly_sandbox_dir/.git/objects/info/alternates" || return 1
     if [ -n "${2:-}" ]; then
         to="$(GIT_NO_REPLACE_OBJECTS=1 git rev-parse --verify "$2^{tree}")" || return 1
@@ -482,10 +481,8 @@ sandbox_fill_range() {
     fi
     base="$(sandbox_range_git commit-tree "$from" -m 'scope base')" &&
         head="$(sandbox_range_git commit-tree "$to" -p "$base" -m 'scope')" &&
-        sandbox_range_git update-ref refs/heads/scope-base "$base" &&
-        sandbox_range_git update-ref refs/heads/scope-head "$head" &&
-        sandbox_range_git symbolic-ref HEAD refs/heads/scope-head &&
-        sandbox_range_git reset -q --hard &&
+        sandbox_range_git symbolic-ref HEAD refs/heads/scope &&
+        sandbox_range_git reset -q --hard "$head" &&
         [ "$(sandbox_range_git rev-parse 'HEAD^^{tree}' 'HEAD^{tree}')" = "$from"$'\n'"$to" ]
 }
 
