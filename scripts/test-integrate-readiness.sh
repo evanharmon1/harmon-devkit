@@ -1749,6 +1749,7 @@ top_comment() {
     activity_edit=$((activity_edit + 1))
     jq -cn --rawfile body "$1" --argjson actor "${2:-136622811}" --arg at "edit-$activity_edit" \
         '[[{id:90,user:{id:$actor,login:"coderabbitai[bot]"},body:$body,updated_at:$at}]]' >"${fixtures}/top.pages.json"
+    return 0
 }
 activity() {
     "$watchdog_bin" -k 5 "$watchdog_sec" "$gate" fingerprint --repo example/repo --pr 493 2>"${test_tmp}/activity.err" |
