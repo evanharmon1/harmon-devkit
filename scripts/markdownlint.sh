@@ -43,7 +43,7 @@ default_excludes=(
 )
 
 # renovate: datasource=npm depName=markdownlint-cli2
-MARKDOWNLINT_VERSION=0.24.2
+MARKDOWNLINT_VERSION=0.25.0
 
 # Prefer a repo-local install; then a PATH binary at the pin; otherwise fetch a
 # PINNED version. Resolving `latest` here meant a new upstream rule could turn
