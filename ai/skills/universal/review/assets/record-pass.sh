@@ -121,12 +121,13 @@ try {
   const configured = structuredClone(resolution);
   const selection = reader.applyFinderSelection(resolution, requests('--add-finder'), requests('--select-finder'));
   if (selection.error) fail(`invalid finder selection: ${selection.error}`);
-  // The run's added finders, against the registry at the lane's merge base.
+  // The run's added finders, against the registry at the lane's merge base. A
+  // supplied engine is not asked: this settles the question before it runs.
   const registry = join(scratch, 'agent-registry.json');
   if (extra.length || record.finder_selection?.length) {
-    if (!/^\/\/ dev-flow-capability: selection-registry-v1$/m.test(readFileSync(engine, 'utf8'))) fail(`the exit engine ${engine} does not check added finders against the registry`);
-    const { selectionErrors } = await import(pathToFileURL(engine).href);
-    const [problem] = selectionErrors(reader.validateSelectedFinders, configured, record, selection.disclosures, () => {
+    const { selectionErrors } = await import(pathToFileURL(join(support, 'dev-flow-exit.mjs')).href);
+    const { validateSelectedFinders } = await import(pathToFileURL(join(support, 'devflow-policy.mjs')).href);
+    const [problem] = selectionErrors(validateSelectedFinders, configured, record, selection.disclosures, () => {
       writeFileSync(registry, execute('git', ['--no-replace-objects', '-C', lane.repoRoot, 'cat-file', 'blob', `${laneMergeBase(lane.repoRoot, head)}:agent-registry.json`]).stdout);
       return read(registry);
     });

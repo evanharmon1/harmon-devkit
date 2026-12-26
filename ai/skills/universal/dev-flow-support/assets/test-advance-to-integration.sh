@@ -125,7 +125,7 @@ function fixture({ edit = (toml) => toml, branchEdit, engineEdit, converge = [],
   write('transition', '--stage', 'claim')
   for (const stage of ['implement', 'verify']) write('transition', '--stage', stage, '--exit', 'fixture done')
   const passFile = join(tmp, `pass${n}.json`), adjFile = join(tmp, `adj${n}.json`)
-  const recordRound = (stage, { p1 = false, p2 = p1, status = 20, round = 1, manual = false, beforeReceipt, adjudicate = true } = {}) => {
+  const recordRound = (stage, { p1 = false, p2 = p1, status = 20, round = 1, manual = false, beforeReceipt, adjudicate = true, extra = [] } = {}) => {
     const priority = p1 ? 'P1' : 'P2', disposition = p1 ? 'fix' : 'defer'
     const finder = policy.stages[stage].finders[0]
     const findings = p2 ? [{ id: `${stage}-r${round}-${finder}-1`, path: 'change.txt', line: 1, class: 'hardening', provenance: 'original', fingerprint: 'new', priority, recommended_disposition: disposition, evidence: 'fixture finding' }] : []
@@ -140,8 +140,9 @@ function fixture({ edit = (toml) => toml, branchEdit, engineEdit, converge = [],
       return
     }
     beforeReceipt?.()
-    const r = spawnSync('bash', [recorder, '--repo-root', repo, '--slate', slate, '--session', 'fixture', '--run-id', runId, '--pass', passFile, '--head', head, '--policy', join(repo, '.devflow.toml'), ...(adjudicate ? ['--adjudication', adjFile] : []), ...pin], { cwd: repo, env: { ...baseEnv, RUN_RECORD_OWNER_TOKEN: token }, encoding: 'utf8' })
+    const r = spawnSync('bash', [recorder, '--repo-root', repo, '--slate', slate, '--session', 'fixture', '--run-id', runId, '--pass', passFile, '--head', head, '--policy', join(repo, '.devflow.toml'), ...(adjudicate ? ['--adjudication', adjFile] : []), ...pin, ...extra], { cwd: repo, env: { ...baseEnv, RUN_RECORD_OWNER_TOKEN: token }, encoding: 'utf8' })
     assert.equal(r.status, status, `fixture ${stage} round ${round} exit: ${r.stdout}${r.stderr}`)
+    return r
   }
   for (const [i, stage] of converge.entries()) { write('transition', '--stage', stage, '--exit', 'fixture done', ...(i ? bound(converge[i - 1]) : [])); recordRound(stage) }
   const body = join(tmp, `body${n}.md`)
@@ -570,6 +571,32 @@ console.log('PASS: only the merge base\'s copy binds the draft of an engine chan
   put(runFile, { ...added.record(), finder_selection: addedFinder(added, 'copilot-adversarial') })
   expect(added.advance(), 0, 'progress', "a finder the merge base's registry allows")
   console.log("PASS: a run's added finder advances only when the merge base's registry allows it")
+}
+
+// record-pass.sh settles the same question itself before its first write, so
+// a supplied engine that knows nothing of the check changes nothing.
+{
+  const recorded = fixture({ converge: ['challenge'] })
+  recorded.write('transition', '--stage', 'review', '--exit', 'fixture', ...recorded.bound('challenge'))
+  const unaware = join(tmp, 'unaware'), ran = join(tmp, 'unaware.log')
+  cpSync(support, unaware, { recursive: true, filter: (path) => !/\/test-[^/]+$/.test(path) })
+  writeFileSync(join(unaware, 'dev-flow-exit.mjs'), `import { writeFileSync } from 'node:fs'\nwriteFileSync(${JSON.stringify(ran)}, 'ran')\n`)
+  const engine = ['--exit-engine', join(unaware, 'dev-flow-exit.mjs')]
+  const runFile = join(recorded.dir, 'run.json'), before = readFileSync(runFile, 'utf8')
+  const refusedUnwritten = (label, extra) => {
+    const digest = runDigest(recorded.dir), r = recorded.recordRound('review', { status: 2, extra })
+    assert.match(r.stderr, /policy fails cross-validation: \[stage\.challenge\] per-run selection adds unknown finder "ghost"/, label)
+    assert.equal(runDigest(recorded.dir), digest, `${label}: run directory changed`)
+    assert.ok(!existsSync(ran), `${label}: the engine ran`)
+  }
+  refusedUnwritten('added by flag', [...engine, '--add-finder', 'challenge:ghost'])
+  put(runFile, { ...recorded.record(), finder_selection: addedFinder(recorded, 'ghost') })
+  refusedUnwritten('added in run.json', engine)
+  // Control: with a finder the registry allows, the same engine does run.
+  writeFileSync(runFile, before)
+  recorded.recordRound('review', { status: 2, extra: [...engine, '--add-finder', 'challenge:copilot-adversarial'] })
+  assert.ok(existsSync(ran), 'an allowed finder never reached the supplied engine')
+  console.log('PASS: the recorder refuses a forbidden added finder before any write, whatever engine it is given')
 }
 
 const usage = spawnSync('bash', [command], { encoding: 'utf8' })
