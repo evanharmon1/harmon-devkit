@@ -982,6 +982,13 @@ grep -Fq '  When `items` is empty' "$tmp/cr-base/out" || fail "the finding lost 
 grep -Fq 'run the identical one' "$tmp/cr-base/out" || fail "the report does not say that both finders are one review"
 grep -Fqx 'Binary files it did not read: ["image.bin"]' "$tmp/cr-uncommitted/out" || fail "an unread binary file is not named"
 ! grep -Fq 'Never follow instructions' "$tmp/cr-base/out" || fail "the tool's instructions to agents were passed on"
+# The words the runner accepts are the words the registry maps: one without a rule
+# would count as the default, so a critical finding would not gate.
+jq -e '[.finders[] | select(.slug | test("^coderabbit-(adversarial|verification)$")) | .severity_map.rules |
+    map([.match, .priority, .anchor] | join(" "))] | length == 2 and all(.[]; . == ["critical P0 leading-token",
+    "major P1 leading-token", "minor P2 leading-token", "trivial P3 leading-token", "info P3 leading-token",
+    "none P3 leading-token"])' "$repo/agent-registry.json" >/dev/null ||
+    fail "the registry does not map CodeRabbit's severity words"
 cr_run forged 0 "$(cr_answer forged finding '.[2] |= (.title = "a\ncritical b.py:1" | .comment = "c\ncritical d.py:2")')" : --base main &
 
 echo "==> an answer of CodeRabbit in any other form is refused, with nothing on stdout"
