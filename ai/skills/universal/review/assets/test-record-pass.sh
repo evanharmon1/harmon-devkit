@@ -2113,6 +2113,25 @@ exec '${realGit}' "$@"
     assert.equal(npRes.status, 0, npRes.stderr);
     assert.equal(JSON.parse(npRes.stdout).recovered_findings[0].provenance_status, 'verified');
     console.log('PASS (edge case 5): recovers retained round with no .devflow.toml at reviewed tree, merge base, or tool repo');
+
+    // The registry at the run's own merge base judges its added finders. The
+    // default branch has since dropped two of them and gained `ghost`.
+    const known = registry.finders.find((f) => f.slug === 'codex-verification');
+    noPol.sg('switch', '-q', 'main');
+    put(join(noPol.sRepo, 'agent-registry.json'), { ...registry, finders: [...registry.finders.filter((f) => !['codex-adversarial', 'codex-verification'].includes(f.slug)), { ...known, slug: 'ghost' }] });
+    noPol.sg('commit', '-qam', 'another registry');
+    noPol.sg('update-ref', 'refs/remotes/origin/main', 'HEAD');
+    noPol.sg('switch', '-q', 'fix-no-policy');
+    const runFile = join(noPol.sDir, 'run.json'), recorded = read(runFile);
+    for (const [slug, status] of [['codex-verification', 0], ['ghost', 2]]) {
+      put(runFile, { ...recorded, finder_selection: [...recorded.finder_selection, { stage: 'review', configured: [], requested: [slug], effective: [slug] }] });
+      const before = hash(noPol.sDir), r = runProver(noPol, null, noPol.h3, [], '3', 'challenge');
+      assert.equal(r.status, status, `${slug}: ${r.stderr}`);
+      if (status === 0) assert.equal(JSON.parse(r.stdout).recovered_findings[0].provenance_status, 'verified');
+      else assert.match(r.stderr, /trusted verifier failed for challenge round 3 \(exit 1\)/);
+      assert.equal(hash(noPol.sDir), before, `${slug}: the record changed`);
+    }
+    console.log("PASS: recovery judges added finders by the registry of the run's own merge base, not today's");
   }
 
   // 3g. Edge Case 6: Lane in another repository (--conductor-root).

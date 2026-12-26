@@ -127,8 +127,11 @@ try {
   if (extra.length || record.finder_selection?.length) {
     const { selectionErrors, registryAt } = await import(pathToFileURL(join(support, 'dev-flow-exit.mjs')).href);
     const { validateSelectedFinders } = await import(pathToFileURL(join(support, 'devflow-policy.mjs')).href);
-    const [problem] = selectionErrors(validateSelectedFinders, configured, record, selection.disclosures, () =>
-      registryAt(lane.repoRoot, laneMergeBase(lane.repoRoot, head), registry) ? read(registry) : undefined);
+    const [problem] = selectionErrors(validateSelectedFinders, configured, record, selection.disclosures, () => {
+      const base = laneMergeBase(lane.repoRoot, head);
+      if (!registryAt(lane.repoRoot, base, registry)) return undefined;
+      try { return read(registry); } catch (error) { return fail(`agent-registry.json at the merge base ${base} is not JSON: ${error.message}`); }
+    });
     if (problem) fail(existsSync(registry) ? `policy fails cross-validation: ${problem}` : "the run's added finders could not be checked: the merge base has no agent-registry.json");
   }
   // The exit engine counts a substitute only from this policy's own fallback

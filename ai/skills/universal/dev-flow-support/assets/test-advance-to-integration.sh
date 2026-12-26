@@ -83,9 +83,13 @@ function fixture({ edit = (toml) => toml, branchEdit, engineEdit, converge = [],
   for (const [k, v] of [['user.name', 'Test'], ['user.email', 'test@example.invalid'], ['commit.gpgsign', 'false']]) sh('git', ['config', k, v])
   const toml = edit(readFileSync(join(source, '.devflow.toml'), 'utf8'))
   writeFileSync(join(repo, '.devflow.toml'), toml)
-  // `root` has the policy and no registry; a case may make it the merge base.
+  // A case may make one of these the merge base: `root` has the policy and no
+  // registry, `broken` has one that is not JSON.
   sh('git', ['add', '.']); sh('git', ['commit', '-qm', 'policy alone'])
   const root = sh('git', ['rev-parse', 'HEAD'])
+  writeFileSync(join(repo, 'agent-registry.json'), 'not JSON\n')
+  sh('git', ['add', '.']); sh('git', ['commit', '-qm', 'broken registry'])
+  const broken = sh('git', ['rev-parse', 'HEAD'])
   const registry = read(join(source, 'agent-registry.json'))
   registry.trusted_orchestrator_actor_ids = [12345]
   put(join(repo, 'agent-registry.json'), registry)
@@ -167,7 +171,7 @@ function fixture({ edit = (toml) => toml, branchEdit, engineEdit, converge = [],
   }
   const record = () => read(join(dir, 'run.json'))
   const stages = () => record().stage_transitions.map((t) => t.stage)
-  return { repo, dir, head, base, root, sh, write, bound, publish, advance, stages, recordRound, record }
+  return { repo, dir, head, base, root, broken, sh, write, bound, publish, advance, stages, recordRound, record }
 }
 // The run.json selection of a run that added SLUG to its challenge stage.
 const addedFinder = ({ dir }, slug) => {
@@ -606,10 +610,19 @@ console.log('PASS: only the merge base\'s copy binds the draft of an engine chan
 {
   const bare = fixture({ converge: ['challenge'] }), adopt = ['--exit-engine', join(support, 'dev-flow-exit.mjs')]
   bare.write('transition', '--stage', 'review', '--exit', 'fixture', ...bare.bound('challenge'))
-  bare.sh('git', ['update-ref', 'refs/remotes/origin/main', bare.root])
-  const digest = runDigest(bare.dir), added = bare.recordRound('review', { status: 2, extra: [...adopt, '--add-finder', 'challenge:ghost'] })
-  assert.match(added.stderr, /added finders could not be checked: the merge base has no agent-registry\.json/)
-  assert.equal(runDigest(bare.dir), digest, 'the recorder wrote although nothing was checked')
+  const mergeBase = (sha) => bare.sh('git', ['update-ref', 'refs/remotes/origin/main', sha])
+  // Each refusal names its own cause: a registry that is there is never "none".
+  const unchecked = (sha, cause) => {
+    mergeBase(sha)
+    const digest = runDigest(bare.dir), r = bare.recordRound('review', { status: 2, extra: [...adopt, '--add-finder', 'challenge:ghost'] })
+    assert.match(r.stderr, cause)
+    assert.equal(runDigest(bare.dir), digest, 'the recorder wrote although nothing was checked')
+  }
+  const blob = bare.sh('git', ['rev-parse', `${bare.broken}:agent-registry.json`])
+  unchecked(bare.broken, new RegExp(`agent-registry\\.json at the merge base ${bare.broken} is not JSON: `))
+  rmSync(join(bare.repo, '.git/objects', blob.slice(0, 2), blob.slice(2)))
+  unchecked(bare.broken, new RegExp(`agent-registry\\.json at ${bare.broken} cannot be read: `))
+  unchecked(bare.root, /added finders could not be checked: the merge base has no agent-registry\.json/)
   bare.recordRound('review', { extra: adopt })
   const runFile = join(bare.dir, 'run.json')
   put(runFile, { ...bare.record(), finder_selection: addedFinder(bare, 'ghost') })
@@ -620,6 +633,11 @@ console.log('PASS: only the merge base\'s copy binds the draft of an engine chan
   assert.equal(readFileSync(runFile, 'utf8'), before, 'the run advanced')
   const [selection] = addedFinder(bare, 'ghost')
   put(runFile, { ...bare.record(), finder_selection: [{ ...selection, requested: selection.configured, effective: selection.configured }] })
+  mergeBase(bare.broken)
+  const unreadable = bare.advance({}, adopt)
+  expect(unreadable, 2, 'terminal-blocker', 'a registry that cannot be read')
+  assert.match(unreadable.stderr, new RegExp(`agent-registry\\.json at ${bare.broken} cannot be read: `))
+  mergeBase(bare.root)
   expect(bare.advance({}, adopt), 0, 'progress', 'a selection that adds nothing')
   console.log('PASS: a merge base without a registry stops only a run that added a finder')
 }
