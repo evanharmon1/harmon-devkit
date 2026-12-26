@@ -2147,6 +2147,31 @@ release_gates "$holder" "$second_hold"
 [ "$(ran_count)" -eq 3 ] || fail "the request after reopen did not run"
 pass "reopen sets an expired hold aside once, and only an expired one"
 
+# A request is never admitted after its deadline, also when the machine slept.
+# The monotonic clock stands still then, so a waiting runner looks at the wall
+# clock too. Here a preload adds six hours to the runner's wall clock once a
+# file exists: the runner, held by the ceiling with an hour to wait, ends with
+# 124 at its next look and starts nothing.
+count_repo
+r="$(record run-a budget=1 ceiling=1)"
+printf '%s\n' 'import { existsSync } from "node:fs";' 'const now = Date.now;' \
+    'Date.now = () => now() + (existsSync(process.env.CLOCK_JUMPED) ? 6 * 3600000 : 0);' >"$tmp/clock.mjs"
+STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch holder run verify --record "$r" --poll 0.1
+holder=$launched
+wait_for "the slate's one gate to start" entered 1
+NODE_OPTIONS="--import $tmp/clock.mjs" CLOCK_JUMPED="$tmp/clock.jumped" DEVFLOW_GATE_DIR="$gates" \
+    launch asleep run verify --record "$(for_issue 8 "$r")" --wait-max 3600 --poll 0.1
+asleep=$launched
+wait_for "the second gate of the slate to be held" said asleep.err "the ceiling of slate one: 1 of 1 full gate(s) running"
+: >"$tmp/clock.jumped"
+ended "$asleep"
+[ "$ended_status" -eq 124 ] || fail "a runner whose hold ran out on the wall clock ended $ended_status, expected 124: $(cat "$tmp/asleep.err")"
+said asleep.err "verify was not admitted within 3600 s and did not start" || fail "the runner did not say that it was not admitted: $(cat "$tmp/asleep.err")"
+[ ! -e "$(attempts 8)/1.start.json" ] || fail "a gate was admitted after the wall-clock deadline of its hold"
+release_gates "$holder"
+[ "$(ran_count)" -eq 1 ] || fail "a gate ran after the deadline of its hold"
+pass "a waiting runner ends when the wall clock has passed the deadline of its hold, also after the machine slept"
+
 # One process asks for one attempt, once. This runner asks for attempt 1 and
 # has all the time it wants. While it decides for the first time, another
 # runner starts that attempt: the stand-in flock writes the start at the

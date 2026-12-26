@@ -545,7 +545,10 @@ async function run(opts) {
   let busy = 0;
   let finish = null; // writes the end of a counted attempt down
   for (let last = null; ; ) {
-    if (last !== null && performance.now() >= deadline) {
+    // A counted gate that waits also ends when the wall clock has passed the
+    // deadline of its hold: the monotonic clock stands still while the machine
+    // sleeps, and a request is never admitted after its deadline.
+    if (last !== null && (performance.now() >= deadline || (ask !== null && Date.now() >= ask.until))) {
       say(`${gate} was not admitted within ${Math.round(wait / 1000)} s and did not start: ${last}`);
       process.exit(124);
     }

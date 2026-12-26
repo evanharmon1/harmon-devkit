@@ -393,7 +393,9 @@ The wait of a counted gate is a hold, and its deadline is fixed once:
 
 The deadline is a wall-clock time, because it has to outlive the process that
 set it. The price: setting the machine's clock moves it. A process's own wait
-stays on the monotonic clock.
+stays on the monotonic clock. That clock stands still while the machine
+sleeps, so a counted gate that waits also ends with 124 once the wall clock
+has passed the deadline of its hold.
 
 `reopen --record DIR` sets an expired hold aside by writing
 `<k>.reopen.<g>.json` for the hold it read, and nothing else; the next request
