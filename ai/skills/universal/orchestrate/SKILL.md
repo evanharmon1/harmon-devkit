@@ -1272,7 +1272,7 @@ table before their intended sections.
 | `{{harness}}` | Selected implementer's registry harness |
 | `{{effort}}` | Reasoning effort the lane is expected to run at — the value its status line is checked against |
 | `{{codex-model-id}}` | Model id the Codex pane was launched with, or `n/a` for a non-Codex harness |
-| `{{codex-launch-flags}}` | The approval and sandbox policy the Codex pane was launched with. Default: `-a never -s workspace-write -c sandbox_workspace_write.network_access=true`. `--dangerously-bypass-approvals-and-sandbox` is a per-dispatch override, disclosed on the profile line; `n/a` for a non-Codex harness |
+| `{{codex-launch-flags}}` | The approval and sandbox policy the Codex pane was launched with. Default: `-a never -s workspace-write -c sandbox_workspace_write.network_access=true`. `--dangerously-bypass-approvals-and-sandbox` is a per-dispatch override, disclosed on the profile line; `n/a` for a non-Codex harness. A lane in `workspace-write` may not write the git directory of a linked worktree, nor the machine's gate directory: the orchestrator approves the full gate command of the lane's brief for it, as it approves the lane's commit. With `-a never` such a lane can neither commit nor start its gate, so the orchestrator chooses the flags with that in mind |
 | `{{report-path}}` | Nonce-scoped path under the common Git directory, or a path whose worktree exclusion the orchestrator has installed and verified |
 | `{{scratch-dir}}` | Per-lane subdirectory of the scratchpad, for throwaway files only — nothing needed to resume lives there; never the scratchpad root |
 | `{{repo-tier}}` | `light`, `standard`, or `heavy` — resolved by the base template's strongest-signal-wins procedure, never by matching a row's description |

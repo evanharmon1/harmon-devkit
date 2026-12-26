@@ -1362,6 +1362,14 @@ if [ "$gate_rc" -ne 0 ]; then
     fi
     refuse "required target '${gate_target}' did not pass (exit ${gate_rc})${gate_reason}"
 fi
+# The lighter gate was allowed for the attempts as they were read above. They
+# are read again before anything is pushed: another attempt since then ends it.
+if [ -n "$light_evidence" ]; then
+    attempts_now="$(node "$gate_runner_script" status --record "$run_record" --json)" ||
+        refuse "the full gate attempts of this run could not be read again after the lighter gate"
+    [ "$(jq -c '[.state, .attempts, .last.commit]' <<<"$attempts_now")" = "$(jq -c '[.state, .attempts, .last.commit]' <<<"$attempts")" ] ||
+        refuse "${issue}: the attempts changed while the lighter gate ran ($(jq -r '.reason' <<<"$attempts_now")); the operator decides how this fix is pushed"
+fi
 
 # The scanner's own closure members are verified AGAIN here, immediately
 # before the scan reads them (Codex cloud review, confirmed): unlike

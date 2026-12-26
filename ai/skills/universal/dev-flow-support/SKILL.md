@@ -136,7 +136,12 @@ the whole of it.
 in its brief.** `lane-brief-values.mjs` writes the finished command into the
 brief: the runner of the checkout that provisioned the lane, and the record
 directory. The lane runs it as printed, in its own worktree, on a committed and
-clean tree. No step needs the slate owner's token.
+clean tree. No step needs the slate owner's token. The runner writes the
+attempt into the git directory and takes its slot in the machine's gate
+directory: a lane in a sandbox that may not write those two asks for the
+approval to run exactly this command outside the sandbox, as it does for a
+commit, and takes no other route. Where it cannot write, the runner says so
+with 125, and nothing is spent.
 
 From the start of the command until the runner has ended, the lane changes
 nothing in the tree: not while the runner waits for room, and not while the

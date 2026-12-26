@@ -62,9 +62,17 @@ export function openLedger({ root, issue, gate, budget }, flock) {
   // Create a file complete or not at all. null: the name is taken. With `lock`
   // the open file is returned, locked before its name exists.
   const create = (attempt, kind, fields, lock = false) => {
-    mkdirSync(dir, { recursive: true });
     const temp = join(dir, `.${randomUUID()}.tmp`);
-    const fd = openSync(temp, "wx");
+    let fd;
+    try {
+      mkdirSync(dir, { recursive: true });
+      fd = openSync(temp, "wx");
+    } catch (e) {
+      // A sandbox that may not write the git directory, for one: said in words.
+      // Nothing is spent where a hold or a start could not be made; a result
+      // that cannot be written belongs to an attempt that is spent.
+      throw refused(`${issue}: its attempts cannot be written, because this process may not write in ${dir} (${e.code ?? e.message})${kind === "result" ? "" : "; nothing was spent"}`);
+    }
     let made = false;
     try {
       writeSync(fd, `${JSON.stringify({ format: FORMAT, issue, attempt, ...fields })}\n`);

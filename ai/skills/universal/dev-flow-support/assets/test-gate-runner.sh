@@ -304,6 +304,11 @@ console.log(result.signal ?? result.status);' "$runner" "$@" || true
 launch() {
     local name=$1
     shift
+    # The files of an earlier launch under this name are emptied first, here
+    # and not in the child: a case that waits for a line must not find the
+    # earlier one. With the shell's own means, for a launch under a bare PATH.
+    : >"$tmp/$name.out"
+    : >"$tmp/$name.err"
     (cd "$work" && DEVFLOW_GATE_PROBE_ROOT="$machine_root" exec setsid node "$runner" "$@") >"$tmp/$name.out" 2>"$tmp/$name.err" &
     launched=$!
     started+=("$launched")
@@ -1513,8 +1518,10 @@ mkdir "$tmp/at-admission" "$tmp/watched-git"
 } >"$tmp/watched-git/git"
 chmod +x "$tmp/at-admission/flock" "$tmp/watched-git/git"
 # A counted gate reads its checkout: the two bare PATH directories get git.
+# A runner that waits where no slots are taken is launched with setsid.
 ln -s "$(command -v git)" "$tmp/no-task/git"
 ln -s "$(command -v git)" "$tmp/no-flock/git"
+ln -s "$(command -v setsid)" "$tmp/no-flock/setsid"
 mkdir "$tmp/stops"
 {
     printf '#!/usr/bin/env bash\n'
@@ -1526,6 +1533,7 @@ mkdir "$tmp/stops"
     printf '    while [ -d "$STUB_DIR" ]; do sleep 0.05; done\n'
     printf '    ;;\n'
     printf 'steal-result) printf "%%s\\n" "$STOLEN_RESULT" >"$STOLEN_FILE" ;;\n'
+    printf 'lock-dir) chmod a-w "$LOCKED_DIR" ;;\n'
     printf 'esac\n'
 } >"$tmp/stops/task"
 chmod +x "$tmp/stops/task"
@@ -2534,7 +2542,75 @@ said err "attempt 1 of verify is green" || fail "a counted gate without slots di
 PATH="$tmp/no-flock" expect 125 run verify --record "$r"
 [ "$(ran_count)" -eq 1 ] || fail "the budget was not kept where no slots are taken"
 work="$tmp/work-v2"
-pass "without slots a ceiling is refused, and a gate without one is still counted"
+# The same is asked at each look, with the ceiling that is read there. The
+# machine has too little memory, so the gate waits; a lane with a ceiling joins
+# the plan; at its next look the gate ends, because that ceiling cannot be kept.
+count_repo
+machine 100 0.00 262144 64
+r="$(record run-a budget=1 slate=late)"
+PATH="$tmp/no-flock" launch unkept run verify --record "$r" --wait-max 3600 --poll 0.1
+unkept=$launched
+wait_for "the gate to wait for memory where no slots are taken" said unkept.err "MB are available"
+record run-low ceiling=1 issue=12 slate=late >/dev/null
+ended "$unkept"
+[ "$ended_status" -eq 125 ] || fail "a gate that waited where no slots are taken went on under a ceiling that joined its plan (ended $ended_status): $(cat "$tmp/unkept.err")"
+said unkept.err "the ceiling of slate late cannot be counted here" || fail "the waiting gate did not say that the ceiling cannot be kept: $(cat "$tmp/unkept.err")"
+[ ! -e "$(attempts 7)/1.start.json" ] || fail "a gate started under a ceiling that could not be kept"
+work="$tmp/work-v2"
+pass "without slots a ceiling is refused, at the call and at each look, and a gate without one is still counted"
+
+# Two repositories can each have a slate of one name, as two solo runs do. A
+# slot carries the root of its slate beside the name: a gate of the one does
+# not count under the ceiling of the other, in the one gate directory.
+count_repo
+r="$(record run-a budget=1 ceiling=1 slate=solo-run)"
+STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch holder run verify --record "$r" --poll 0.1
+holder=$launched
+wait_for "the gate of the first repository to start" entered 1
+jq -e --arg root "$work/.git/dev-flow-v2" '.slate == "solo-run" and .slate_root == $root' "$(slot_files)" >/dev/null || fail "a counted slot does not carry the root of its slate: $(cat "$(slot_files)")"
+first_repo=$work
+work="$tmp/count.$count_number.second"
+mkdir "$work"
+cp "$fixtures/policy.toml" "$work/.devflow.toml"
+git -C "$work" init -q -b main
+git -C "$work" add .devflow.toml
+git -C "$work" -c user.name=test -c user.email=test@example.invalid commit -q -m policy
+STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch second-repo run verify --record "$(record run-a budget=1 ceiling=1 slate=solo-run)" --poll 0.1
+second_repo=$launched
+wait_for "the gate of the other repository's slate of that name to start beside it" entered 2
+release_gates "$holder" "$second_repo"
+work="$tmp/work-v2"
+pass "a slate of one name in two repositories is two slates under the ceiling"
+
+# A process that may not write the attempts, as an agent in a sandbox may not
+# write the git directory, is refused in words: which directory, and that
+# nothing was spent. The next request, with the directory writable, gets attempt 1.
+if [ "$(id -u)" -ne 0 ]; then
+    count_repo
+    r="$(record run-a budget=1)"
+    mkdir -p "$work/.git/dev-flow-v2/gate-attempts"
+    chmod a-w "$work/.git/dev-flow-v2/gate-attempts"
+    counted 125 "$r"
+    chmod u+w "$work/.git/dev-flow-v2/gate-attempts"
+    said err "owner/repo#7: its attempts cannot be written, because this process may not write in $(attempts 7) (EACCES); nothing was spent" ||
+        fail "a process that may not write the attempts was not refused in words: $(<"$tmp/err")"
+    if said err "the runner could not run"; then fail "a process that may not write the attempts got a stack trace: $(<"$tmp/err")"; fi
+    [ "$(ran_count)" -eq 0 ] || fail "a gate ran whose attempt could not be written"
+    counted 0 "$r"
+    said err "attempt 1 of verify is green" || fail "after a refusal for the directory the next request did not get attempt 1: $(<"$tmp/err")"
+    # A result that cannot be written belongs to an attempt that is spent: the
+    # runner says that it is unknown, and not that nothing was spent. Here the
+    # gate itself takes the directory away while it runs.
+    r9="$(for_issue 9 "$r")"
+    mkdir -p "$(attempts 9)"
+    LOCKED_DIR="$(attempts 9)" PATH="$tmp/stops:$PATH" STUB_MODE=lock-dir DEVFLOW_GATE_DIR="$gates" expect 125 run verify --record "$r9"
+    chmod u+w "$(attempts 9)"
+    said err "attempt 1 of verify is unknown: its result could not be written down" || fail "a result that could not be written did not leave the attempt unknown: $(<"$tmp/err")"
+    if said err "nothing was spent"; then fail "the runner said that nothing was spent of an attempt whose gate ran: $(<"$tmp/err")"; fi
+    [ -e "$(attempts 9)/1.start.json" ] && [ ! -e "$(attempts 9)/1.result.json" ] || fail "the attempt whose result could not be written is not a start without a result"
+    work="$tmp/work-v2"
+    pass "attempts that cannot be written are refused in words; nothing is spent where a hold or a start could not be made"
+fi
 
 # ── Nobody starts a heavy gate directly (harmon-devkit#2541) ────────────────
 # The skills, the briefs and the agent files start a heavy gate through the
@@ -2720,6 +2796,14 @@ done
 # has ended: the skill and the brief say so in these words, not "while it waits".
 for text in "$support_skill" "$repo_root/ai/skills/universal/orchestrate/assets/lane-brief.md"; do
     grep -qF 'until the runner has ended' <(tr '\n' ' ' <"$text") || fail "${text#"$repo_root"/} does not say that the tree stays as it is until the runner has ended"
+done
+# The usage example of the marker script compares HEAD with the gated commit
+# after the gate, before the marker, as the recipes of the integrate skill do.
+grep -qF '[ "$(git rev-parse HEAD)" = "$sha" ]' "$repo_root/ai/skills/universal/integrate/assets/require-marker.sh" ||
+    fail "the usage example of require-marker.sh writes the marker without comparing HEAD with the gated commit"
+# A lane in a sandbox: the brief and the section say which route there is.
+for text in "$support_skill" "$repo_root/ai/skills/universal/orchestrate/assets/lane-brief.md"; do
+    grep -qF 'outside the sandbox' <(tr '\n' ' ' <"$text") || fail "${text#"$repo_root"/} does not say what a lane in a sandbox does"
 done
 # What a lane does when only one of the two values is set: the same command.
 grep -qF 'a value that is not set bounds nothing' <(tr '\n' ' ' <<<"$starting") || fail "the section on starting a gate does not say what a value that is not set means"

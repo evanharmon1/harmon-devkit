@@ -2190,7 +2190,8 @@ noise behind the reviewer:
   `gh run view <run-id> --repo "$repo" --log-failed`; without an explicit
   ID, `gh run view` opens an interactive selector and may show an
   unrelated run. Reproduce locally where the repo mirrors CI (here,
-  `task ci` runs the same targets). If there is a reasonable fix — a real lint/test/build issue,
+  `task ci` runs the same targets; it is a heavy gate, so start it through
+  the gate runner, as § 5 does for `verify`). If there is a reasonable fix — a real lint/test/build issue,
   a missing wiring step, a broken workflow file — fix it in this round.
 - Distinguish unfixable failures: external-service quotas, runner or
   infra outages, and permissions/secrets only the maintainer controls are

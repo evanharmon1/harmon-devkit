@@ -146,7 +146,12 @@ worktree, on a committed and clean tree:
 ```
 
 The command is complete and runs as printed: add nothing and leave nothing
-out, and never start that gate with `task` directly. No step of it needs the
+out, and never start that gate with `task` directly. It writes the attempt
+beside the run's record, in the git directory, and takes its slot in the
+machine's gate directory. If you work in a sandbox that may not write those
+two, ask for the approval to run exactly this command outside the sandbox, as
+you do for a commit. There is no other route: not another directory, and not
+a changed command. No step of it needs the
 slate owner's token. The gate runner waits until the machine has room, counts
 the run against the budget above and holds it while the slate's ceiling of
 full gates is reached; it reads all of that from the record of your run. The

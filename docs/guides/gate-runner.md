@@ -379,7 +379,9 @@ budget it never runs one.
 
 ### The ceiling and the hold
 
-Every slot that a counted gate takes carries its slate. Under the admission
+Every slot that a counted gate takes carries its slate: the name, and the
+root it lies in, so two repositories with a slate of one name do not count
+for each other. Under the admission
 lock the runner counts the held slots of that slate before it looks at the
 machine. At the ceiling the gate waits, and the wait line says so. Two lanes
 of one slate that ask at the same moment are two runners at one lock: the
@@ -486,6 +488,11 @@ pushed.
   that the run-record writer leaves today. Until it is taught another shape,
   a run with such a record cannot start a counted gate or push through the
   broker.
+- **A sandbox that may not write the git directory cannot count.** The
+  attempts lie in the common git directory, which a sandboxed agent in a
+  linked worktree may not write; the runner then refuses with 125 and names
+  the directory, and nothing is spent. Such a lane runs the brief's command
+  outside its sandbox, with the approval it also needs for a commit.
 - **The runner is cooperative here too.** A gate's own commands can write into
   the git directory, and nothing stops anyone from running `task verify`
   directly. The count binds the sessions that use the runner.

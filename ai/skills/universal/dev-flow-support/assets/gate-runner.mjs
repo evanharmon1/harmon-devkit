@@ -248,7 +248,7 @@ function parseRecord(text) {
   const amount = (value) => typeof value === "number" && Number.isFinite(value) && value >= 0;
   if (record === null || typeof record !== "object" || Array.isArray(record)) return null;
   if (!Number.isInteger(record.format) || record.format < 1 || !amount(record.cores) || !amount(record.memory_mb)) return null;
-  const slate = typeof record.slate === "string" ? { slate: record.slate } : {};
+  const slate = typeof record.slate === "string" ? { slate: record.slate, slate_root: record.slate_root } : {};
   return { gate: String(record.gate), class: String(record.class), cores: record.cores, memory_mb: record.memory_mb, ...slate };
 }
 
@@ -332,10 +332,12 @@ function refusal(need, machine, ledger, first) {
 }
 
 // What holds a counted gate back before the machine is looked at, or null: its
-// slate's ceiling, counted from the held slots, each of which carries its slate.
+// slate's ceiling, counted from the held slots, each of which carries its slate
+// by its name and the root it lies in: two repositories can have a slate of
+// one name.
 function countedRefusal(count, held) {
   if (count === null || count.ceiling === undefined) return null;
-  const same = held.filter((slot) => slot.slate === count.slate).length;
+  const same = held.filter((slot) => slot.slate === count.slate && slot.slate_root === count.root).length;
   return same >= count.ceiling ? ["ceiling", `the ceiling of slate ${count.slate}: ${same} of ${count.ceiling} full gate(s) running`] : null;
 }
 
@@ -503,7 +505,7 @@ async function run(opts) {
   if (count !== null && (here.commit === null || !here.clean)) {
     throw new Refusal("a counted gate checks one clean commit, and this checkout has changes that are not committed, or no commit: nothing was spent");
   }
-  const tags = count === null ? {} : { issue: count.issue, slate: count.slate };
+  const tags = count === null ? {} : { issue: count.issue, slate: count.slate, slate_root: count.root };
   if (nested()) {
     notNested(count);
     say(`${gate} runs inside the slot ${process.env.DEVFLOW_GATE_SLOT}: it takes no room of its own`);
@@ -520,8 +522,13 @@ async function run(opts) {
     say(`${gate} runs inside a gate that was admitted where no slots are taken: it takes no room of its own`);
     return runGate(gate, opts.args, null, process.env);
   }
-  // A slate's ceiling is counted from the held slots: where none are taken it cannot be kept.
-  if (dir.path === null && count?.ceiling !== undefined) throw new Refusal(`the ceiling of slate ${count.slate} cannot be counted here: ${dir.reason}`);
+  // A slate's ceiling is counted from the held slots: where none are taken it
+  // cannot be kept. Asked at the call and again at each look, with the ceiling
+  // that is read there.
+  const kept = () => {
+    if (dir.path === null && count?.ceiling !== undefined) throw new Refusal(`the ceiling of slate ${count.slate} cannot be counted here: ${dir.reason}`);
+  };
+  kept();
   say(statement(dir, first));
   say(`${gate} is ${cost.class} (${cost.source}): ${need.cores} core(s), ${need.memory_mb} MB`);
   if (dir.path !== null && (need.cores >= first.capacity.cores || need.memory_mb >= first.capacity.memory_mb)) {
@@ -558,6 +565,7 @@ async function run(opts) {
     // still names the run, with the slate's ceiling of this moment, and the
     // checkout is still the clean commit the runner was called on.
     if (count !== null) count.ceiling = count.plan().ceiling;
+    kept();
     if (count !== null && JSON.stringify(checkout()) !== JSON.stringify(here)) {
       throw new Refusal(`the checkout changed while ${gate} waited: a counted gate checks the one clean commit it was called on (${here.commit}), and nothing was spent`);
     }

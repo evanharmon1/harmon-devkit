@@ -1632,7 +1632,7 @@ tasks:
   fixture-verify:
     cmds: ['echo verify >>"$GATE_LOG"', 'test ! -e fail-verify', 'test -z "${LEAVE_BEHIND:-}" || touch left-behind']
   fixture-check:
-    cmds: ['echo check >>"$GATE_LOG"']
+    cmds: ['echo check >>"$GATE_LOG"', 'test -z "${DURING_CHECK:-}" || sh -c "$DURING_CHECK"']
 EOF
     [ -z "${2:-}" ] || "$2"
     git_q "${root}/work" add -A
@@ -1832,6 +1832,23 @@ if command -v flock >/dev/null 2>&1; then
     push_counted "$leak_sha" "$second_sha" --run-record "$record" --spent-budget-permission "$permission"
     assert_rc 3
     [ "$(remote_main)" = "$second_sha" ] || fail "the lighter gate let a secret through"
+
+    echo "  -> the lighter gate is allowed for the attempts as they were read: another attempt since then refuses the push"
+    budget_fixture attempts-moved
+    record="$(run_record run-a 1)"
+    first_sha="$(commit_on "${root}/work" "test: code" code.sh "one")"
+    push_counted "$first_sha" absent --run-record "$record"
+    assert_rc 0
+    second_sha="$(commit_on "${root}/work" "fix: code" code.sh "two")"
+    # While the lighter gate runs, another runner starts attempt 2 of the issue.
+    DURING_CHECK="printf '%s\\n' '{\"format\":1,\"issue\":\"owner/repo#7\",\"attempt\":2,\"gate\":\"fixture-verify\",\"id\":\"b\",\"commit\":\"x\",\"clean\":true}' >'$(attempts_of 7)/2.start.json'" \
+        push_counted "$second_sha" "$first_sha" --run-record "$record" --spent-budget-permission "$permission"
+    assert_rc 3
+    [ -e "$(attempts_of 7)/2.start.json" ] || fail "the stand-in for another runner did not start attempt 2 during the lighter gate"
+    printf '%s' "$err" | grep -F "owner/repo#7: the attempts changed while the lighter gate ran" >/dev/null ||
+        fail "a push was not refused though the attempts changed while its lighter gate ran: $err"
+    [ "$(gates_run)" = "verify check " ] || fail "the case of the changed attempts ran '$(gates_run)'"
+    [ "$(remote_main)" = "$first_sha" ] || fail "a push landed though the attempts changed while its lighter gate ran"
 
     echo "  -> a gate that ended 0 without a green attempt does not pass, and the broker repeats the runner's reason"
     budget_fixture not-green
