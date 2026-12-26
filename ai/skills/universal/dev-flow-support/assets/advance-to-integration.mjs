@@ -112,6 +112,10 @@ async function main(o, bind) {
     return listed[0]
   }
 
+  // Only a tool that may judge this change writes, on resume too.
+  const { laneMergeBase, requireGoverningTool } = await import(pathToFileURL(join(support, 'lib/governing-exit-engine.mjs')).href)
+  const governingBase = requireGoverningTool({ runDir: directory, laneRoot: lane.repoRoot, head, toolDir: support, supplied: o['exit-engine'] && resolve(root, o['exit-engine']) })
+
   // 2. Integration already entered: bind the draft if a crash preceded it, then
   // re-confirm the bound draft and re-emit the next action.
   if (active === 'integration') {
@@ -157,7 +161,7 @@ async function main(o, bind) {
     // A branch never chooses the policy that governs its own advance: derive
     // the merge base's with the engine's sibling helper, mapped as integrate's
     // mb_args maps it. Any other answer, or a failed derivation, blocks.
-    const base = git('merge-base', git('symbolic-ref', 'refs/remotes/origin/HEAD'), head)
+    const base = governingBase ?? laneMergeBase(root, head)
     scratch = mkdtempSync(join(tmpdir(), 'advance-to-integration-'))
     const materialized = join(scratch, 'devflow.toml')
     const answer = must(EXIT.blocked, 'merge-base policy derivation', run('bash', [join(dirname(engine), 'lib/merge-base-policy.sh'), base, engine, materialized, join(root, '.devflow.toml')])).stdout.trim()

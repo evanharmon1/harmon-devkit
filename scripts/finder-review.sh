@@ -476,7 +476,11 @@ if ! command -v "$bin" >/dev/null 2>&1; then
     exit 1
 fi
 
-resolve_review_scope "$@"
+# HEAD as the resolver is about to see it: an --uncommitted scope keeps none.
+scope_head="$(git rev-parse --quiet --verify HEAD 2>/dev/null)" || scope_head=
+# Its one progress line goes to stderr: stdout is the finder's answer, which a
+# refused pass must leave empty.
+resolve_review_scope "$@" >&2
 [ "$envelope_mode" = false ] || review_envelope_bind_scope
 review_scope_apply_profile
 
@@ -575,14 +579,33 @@ case "$prompt_bytes" in
     ;;
 esac
 
-# KNOWN GAP, tracked as harmon-devkit#811: the diff is collected here and the
-# scratch checkout is built from it, but the real worktree is free to change
-# during the model call that follows. A pass over uncommitted work is bound to
-# an unchanged HEAD, and HEAD is only half that scope's identity — so
-# unreviewed dirty content can enter the tree while a pass covering the
-# earlier state is still accepted. Closing it needs a worktree digest captured
-# before collection and re-checked after, which is run-record evidence.
-#
+# A pass over the working tree (no target flag, or --uncommitted) is bound to
+# the tree's content and not only to HEAD (harmon-devkit#811): digested here and
+# again after the finder, whose answer is held until the two match. The status
+# is digested too, so staging that changes it refuses, the safe side; content
+# that is only staged is not part of what the finder reads. Not seen: an edit
+# made and undone between two looks. Nor further edits inside an already dirty
+# submodule, reachable only for a gitlink that .gitmodules does not name.
+worktree_digest() {
+    { git rev-parse --verify HEAD && git_status_porcelain &&
+        git_diff_fixed --binary HEAD -- && collect_untracked_diff; } | git hash-object --stdin
+}
+refuse_moved_tree() {
+    echo "Refusing $slug's output: the working tree changed during the pass. Its result is discarded; run the pass again." >&2
+    exit 1
+}
+refuse_unread_tree() {
+    echo "Refusing $slug's output: the working tree could not be read; see the path or git error above. No review counts." >&2
+    exit 1
+}
+tree_before=
+held_answer=
+if [ "$dry_run" != 1 ] && { [ -z "$target_kind" ] || [ "$target_kind" = uncommitted ]; }; then
+    tree_before="$(worktree_digest)" && seen_head="$(git rev-parse --verify HEAD)" &&
+        seen_status="$(git_status_porcelain)" && [ -n "$scope_head" ] || refuse_unread_tree
+    [ "$seen_head" = "$scope_head" ] && [ "$seen_status" = "$review_status" ] || refuse_moved_tree
+fi
+
 # A failing diff is a refusal, never an empty one: `set -e` does not apply
 # inside a command substitution's assignment on every shell, so the status is
 # checked explicitly.
@@ -844,7 +867,7 @@ sandbox_create "$snapshot_committish" "$snapshot_worktree" >/dev/null || {
     echo "Refusing to run $slug: its finder-specific scratch checkout could not be built; no review ran." >&2
     exit 1
 }
-trap 'sandbox_cleanup; review_envelope_cleanup; [ -z "$agent_tmp" ] || rm -rf "$agent_tmp"' EXIT
+trap 'sandbox_cleanup; review_envelope_cleanup; [ -z "$agent_tmp" ] || rm -rf "$agent_tmp"; [ -z "$held_answer" ] || rm -f "$held_answer"' EXIT
 
 echo "==> $slug over: $scope" >&2
 if [ "${readonly_sandbox_degraded:-0}" = 1 ]; then
@@ -889,6 +912,9 @@ elif [ "$envelope_mode" = true ]; then
     mkdir -p "$envelope_record_dir/passes"
     review_envelope_temp raw_payload finder-raw || exit 1
     sandbox_exec "$bin" "${args[@]}" "$instructions" >"$raw_payload" || finder_status=$?
+elif [ -n "$tree_before" ]; then
+    held_answer="$(mktemp "${TMPDIR:-/tmp}/finder-answer.XXXXXX")" || exit 1
+    sandbox_exec "$bin" "${args[@]}" "$instructions" >"$held_answer" || finder_status=$?
 else
     sandbox_exec "$bin" "${args[@]}" "$instructions" || finder_status=$?
 fi
@@ -902,6 +928,11 @@ if ! sandbox_verify; then
     echo "so this pass crossed the confidence-stage capability boundary. Nothing it" >&2
     echo "reported is accepted." >&2
     exit 1
+fi
+if [ -n "$tree_before" ]; then
+    tree_after="$(worktree_digest)" || refuse_unread_tree
+    [ "$tree_after" = "$tree_before" ] || refuse_moved_tree
+    cat "$held_answer"
 fi
 if [ "$TOOL" = agent ]; then
     # One form of a result: exit 0, the CLI's own report of success, and a text

@@ -220,7 +220,7 @@ function parse(argv) {
     stop(EXIT.blocked, 'invalid --repo, --run-id, --pr or --actor-id')
   }
   if (Boolean(o['codex-state']) !== Boolean(o['codex-repo-dir'])) stop(EXIT.blocked, '--codex-state and --codex-repo-dir go together')
-  o.sections = (o.sections ?? 'deferred-findings').split(',')
+  o.sections = (o.sections ?? 'policy-disclosure,deferred-findings').split(',')
   if (!o.sections.every((section) => /^[a-z][a-z-]*$/.test(section))) stop(EXIT.blocked, 'invalid --sections')
   o.token = o['owner-token'] ?? process.env.RUN_RECORD_OWNER_TOKEN
   if (!o.token) stop(EXIT.blocked, 'owner token required; acquire the slate lock first')

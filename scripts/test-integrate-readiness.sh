@@ -38,6 +38,53 @@ tool_root="${test_tmp}/tool-root"
 mkdir -p "$tool_root"
 cp -R "${source_root}/ai" "$tool_root/ai"
 cp "${source_root}/.devflow.toml" "${source_root}/agent-registry.json" "$tool_root/"
+# harmon-devkit#1474: every gate call that reaches its last step renders the
+# policy disclosure, about half a second each. The block follows from the
+# record's policy (and receipted effort observations), so this copy of the
+# renderer wrapper remembers it per distinct policy. The first rendering of each
+# policy, and every other projection, run the real renderer.
+export DISCLOSURE_CACHE="${test_tmp}/disclosure-cache"
+mkdir -p "$DISCLOSURE_CACHE"
+tool_support="${tool_root}/ai/skills/universal/dev-flow-support/assets"
+mv "${tool_support}/render-dev-flow.sh" "${tool_support}/render-dev-flow.real.sh"
+cat >"${tool_support}/render-dev-flow.sh" <<'WRAPPER'
+#!/usr/bin/env bash
+# Builtins, cat and grep only: some cases run the gate on a minimal PATH.
+set -euo pipefail
+real="${BASH_SOURCE[0]%.sh}.real.sh"
+# A case can log when the block is asked for, or make the rendering fail.
+if [ "${1:-}" = policy-disclosure ]; then
+    [ -z "${RENDER_LOG:-}" ] || printf 'RENDER %s\n' "$1" >>"$RENDER_LOG"
+    if [ -f "${DISCLOSURE_FAIL_ONCE:-}" ]; then
+        printf '%s\n' "$(<"$DISCLOSURE_FAIL_ONCE")" >&2
+        rm -f "$DISCLOSURE_FAIL_ONCE"
+        exit 1
+    fi
+    if [ -n "${DISCLOSURE_FAIL:-}" ]; then
+        printf '%s\n' "$DISCLOSURE_FAIL" >&2
+        exit 1
+    fi
+fi
+if [ -z "${DISCLOSURE_CACHE:-}" ] || [ "$#" -ne 3 ] || [ "$1 $2" != "policy-disclosure --record" ] ||
+    [ ! -f "$3/policy.json" ] || grep -qs invocation_observations "$3"/passes/*.json; then
+    exec "$real" "$@"
+fi
+policy="$(<"$3/policy.json")"
+entries=0
+for key in "$DISCLOSURE_CACHE"/*.key; do
+    [ -f "$key" ] || continue
+    entries=$((entries + 1))
+    if [ "$(<"$key")" = "$policy" ]; then
+        cat "${key%.key}.block"
+        exit 0
+    fi
+done
+block="$("$real" "$@")"
+printf '%s\n' "$block" >"$DISCLOSURE_CACHE/$entries.block"
+printf '%s\n' "$policy" >"$DISCLOSURE_CACHE/$entries.key"
+printf '%s\n' "$block"
+WRAPPER
+chmod +x "${tool_support}/render-dev-flow.sh"
 git init -q -b main "$tool_root"
 git -C "$tool_root" add ai .devflow.toml agent-registry.json
 git -C "$tool_root" -c user.name=test -c user.email=test@example.test commit -qm 'controlled executing tools'
@@ -726,6 +773,7 @@ codex_cycle_json() {
 }
 
 write_defaults() {
+    skip_disclosure=0
     jq -cn --arg head "$head_sha" \
         '{state:"OPEN",isDraft:true,headRefOid:$head,
           reviewDecision:"REVIEW_REQUIRED",mergeStateStatus:"BLOCKED",
@@ -805,9 +853,39 @@ persist_gated_result() {
     cp "$result" "${record_dir}/passes/integration-r${round}-codex-cloud.json"
 }
 
+# harmon-devkit#1474: the gate requires the run's rendered policy disclosure, so
+# every runner appends it to the fixture bodies. A case ABOUT the section writes
+# its own bodies and sets skip_disclosure=1; write_defaults clears it.
+skip_disclosure=0
+disclosure_open='<!-- dev-flow:begin:policy-disclosure -->'
+disclosure_close='<!-- dev-flow:end:policy-disclosure -->'
+
+disclosure_block() {
+    [ -f "${record_dir}/policy.json" ] || return 1
+    "$repo_root/ai/skills/universal/dev-flow-support/assets/render-dev-flow.sh" \
+        policy-disclosure --record "$record_dir" 2>/dev/null
+}
+
+# A record the renderer refuses gets no block: the gate fails it on its own
+# earlier condition. A non-string body is left exactly as the case wrote it.
+add_disclosure() {
+    local block file
+    [ "$skip_disclosure" -eq 0 ] || return 0
+    block="$(disclosure_block)" || return 0
+    for file in "${fixtures}"/{,second-,third-}{closing-view,pr}.json; do
+        [ -f "$file" ] || continue
+        jq --arg open "$disclosure_open" --arg close "$disclosure_close" --arg block "$block" '
+          if (.body? | type) == "string" then
+            .body = ((.body | split("\n\n" + $open)[0] // "") + "\n\n" + $open + "\n" + $block + "\n" + $close)
+          else . end' "$file" >"${file}.disclosed"
+        mv "${file}.disclosed" "$file"
+    done
+}
+
 run_gate() {
     ensure_issue_evidence_markers
     persist_gated_result "$@"
+    add_disclosure
     set +e
     gate_out="$("$watchdog_bin" -k 5 "$watchdog_sec" "$gate" check \
         --repo example/repo --pr 493 --head "$head_sha" \
@@ -823,6 +901,7 @@ run_gate() {
 run_promoted() {
     ensure_issue_evidence_markers
     persist_gated_result "$@"
+    add_disclosure
     set +e
     gate_out="$("$watchdog_bin" -k 5 "$watchdog_sec" "$gate" promoted \
         --repo example/repo --pr 493 --head "$head_sha" \
@@ -1057,6 +1136,7 @@ gated_round() {
 # invoke without run_gate's default integrator result or pass persistence.
 run_checker_gate() {
     ensure_issue_evidence_markers
+    add_disclosure
     set +e
     gate_out="$("$watchdog_bin" -k 5 "$watchdog_sec" "$recheck_gate" check \
         --repo example/repo --pr 493 --head "$head_sha" \
@@ -1664,8 +1744,205 @@ assert_gate 2 indeterminate malformed-data
 assert_contains_gate_detail() { [[ "$gate_out" == *"$1"* ]] || fail "expected gate output to contain '$1': $gate_out"; }
 assert_contains_gate_detail "rounds.min_rounds must be a positive integer"
 
+# ---- the run's rendered policy disclosure (harmon-devkit#1474) --------------
+
+# disclosure_case TEXT — a clean, passing default setup whose PR body is the
+# default description followed by TEXT, exactly as given.
+disclosure_body() {
+    local body file
+    body="$(default_body)"$'\n\n'"$1"
+    for file in closing-view pr; do
+        jq --arg body "$body" '.body = $body' "${fixtures}/${file}.json" >"${fixtures}/${file}.next"
+        mv "${fixtures}/${file}.next" "${fixtures}/${file}.json"
+    done
+}
+disclosure_case() {
+    write_defaults
+    skip_disclosure=1
+    disclosure_body "$1"
+}
+assert_unproven() {
+    assert_gate 2 indeterminate policy-disclosure-unproven
+    assert_contains_gate_detail "$1"
+}
+# wrap_disclosure BLOCK — the bytes `publish` writes around a rendering.
+wrap_disclosure() {
+    printf '%s\n%s\n%s' "$disclosure_open" "$1" "$disclosure_close"
+}
+
+write_defaults
+current_block="$(disclosure_block)" || fail "cannot render the default record's disclosure"
+current_section="$(wrap_disclosure "$current_block")"
+
+echo "==> #1474: a body with no rendered section is held, and told how to publish it"
+disclosure_case ""
+run_gate
+assert_unproven "has no rendered policy-disclosure section"
+assert_contains_gate_detail "publish --record $record_dir --repo example/repo --pr 493 --head $head_sha --sections policy-disclosure"
+
+echo "==> #1474: a hand-written section is not a rendered one"
+disclosure_case "## Policy disclosure"$'\n\n'"$current_block"
+run_gate
+assert_unproven "has no rendered policy-disclosure section"
+
+echo "==> #1474: a rendered block with one cap edited is not the run's current one"
+[ "$current_section" != "${current_section/challenge ≤100/challenge ≤99}" ] ||
+    fail "the edited-cap fixture changed nothing: $current_section"
+disclosure_case "${current_section/challenge ≤100/challenge ≤99}"
+run_gate
+assert_unproven "is not the run's current one"
+
+echo "==> #1474: a block rendered from another policy is not the run's current one"
+write_defaults
+cp "${record_dir}/policy.json" "${test_tmp}/policy.saved"
+jq '.rigor = {level:"deep",source:"operator"}' "${test_tmp}/policy.saved" >"${record_dir}/policy.json"
+other_section="$(wrap_disclosure "$(disclosure_block)")"
+disclosure_case "$other_section"
+run_gate
+assert_unproven "is not the run's current one"
+
+echo "==> #1474: two sections, an unclosed one and a reversed pair are all held"
+for broken in \
+    "$current_section"$'\n\n'"$current_section" \
+    "$disclosure_open"$'\n'"$current_block" \
+    "$disclosure_close"$'\n'"$current_block"$'\n'"$disclosure_open" \
+    "$current_section"$'\n\n'"prose quoting $disclosure_open"; do
+    disclosure_case "$broken"
+    run_gate
+    assert_unproven "more than one policy-disclosure section, or a marker without its pair"
+    assert_contains_gate_detail "remove every such marker and the text of each old section; then run "
+done
+
+echo "==> #1474: extra text inside the markers, on either side of the block, is held"
+for padded in \
+    "$disclosure_open"$'\n'"added by hand"$'\n'"$current_block"$'\n'"$disclosure_close" \
+    "$disclosure_open"$'\n'"$current_block"$'\n'"added by hand"$'\n'"$disclosure_close"; do
+    disclosure_case "$padded"
+    run_gate
+    assert_unproven "is not the run's current one"
+done
+
+echo "==> #1474: a lone carriage return inside a marker is not a line end"
+disclosure_case "${current_section/policy-disclosure -->/policy-disclosure$'\r' -->}"
+grep -q '\\r' "${fixtures}/pr.json" || fail "the lone-CR fixture carries no carriage return"
+run_gate
+assert_unproven "more than one policy-disclosure section, or a marker without its pair"
+
+echo "==> #1474: the block is rendered before the last pull request read"
+disclosure_case "$current_section"
+export RENDER_LOG="$log"
+run_gate
+unset RENDER_LOG
+assert_gate 0 pass ready
+renders="$(grep -n '^RENDER ' "$log")" || fail "the gate did not ask for the block"
+reads="$(grep -n '^pr view ' "$log")" || fail "the gate read no pull request"
+render_line="${renders%%:*}"
+first_read="${reads%%:*}"
+last_read="${reads##*$'\n'}"
+last_read="${last_read%%:*}"
+[ "$render_line" -gt "$first_read" ] && [ "$render_line" -lt "$last_read" ] ||
+    fail "rendered at log line $render_line, outside the pull request reads $first_read..$last_read"
+
+echo "==> #1474: a failed rendering is reported from that run, not from a second one"
+disclosure_case "$current_section"
+printf 'what the first run said\n' >"${test_tmp}/fail-once"
+export DISCLOSURE_FAIL_ONCE="${test_tmp}/fail-once" RENDER_LOG="$log"
+run_gate
+unset DISCLOSURE_FAIL_ONCE RENDER_LOG
+assert_unproven "cannot render the run's policy disclosure: what the first run said"
+[ "$(grep -c '^RENDER ' "$log")" -eq 1 ] || fail "the renderer was not asked exactly once: $(grep -c '^RENDER ' "$log")"
+
+echo "==> #1474: a failed rendering is reported in its own place, after older conditions"
+disclosure_case "$current_section"
+export DISCLOSURE_FAIL="renderer broke in this case"
+run_gate
+assert_unproven "cannot render the run's policy disclosure: renderer broke in this case"
+disclosure_case "$current_section"
+jq -cn --arg head "$head_sha" \
+    '{state:"OPEN",isDraft:true,headRefOid:$head,
+      reviewDecision:"CHANGES_REQUESTED",mergeStateStatus:"BLOCKED",
+      headRefName:"feature-branch",baseRefName:"main",baseRefOid:"b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0"}' \
+    >"${fixtures}/pr-view-third.json"
+run_gate
+unset DISCLOSURE_FAIL
+assert_gate 1 fail changes-requested
+
+echo "==> #1474: a disclosure added to the record after publishing holds until republished"
+disclosure_case "$current_section"
+run_gate
+assert_gate 0 pass ready
+jq '.disclosures = [{kind:"operator pin",detail:"added after publishing"}]' \
+    "${record_dir}/policy.json" >"${record_dir}/policy.json.tmp"
+mv "${record_dir}/policy.json.tmp" "${record_dir}/policy.json"
+run_gate
+assert_unproven "is not the run's current one"
+disclosure_body "$(wrap_disclosure "$(disclosure_block)")"
+run_gate
+assert_gate 0 pass ready
+
+echo "==> #1474: a CRLF body carrying the current section passes"
+disclosure_case "${current_section//$'\n'/$'\r\n'}"
+grep -q '\\r' "${fixtures}/pr.json" || fail "the CRLF fixture carries no carriage return"
+run_gate
+assert_gate 0 pass ready
+
+echo "==> #1474: promoted holds the same way, and its named edit clears it"
+# Both a missing section and a stale one: "leave exactly one section" is the
+# edit for either. disclosure_body replaces what follows the description.
+for stale in "" "${current_section/challenge ≤100/challenge ≤99}"; do
+    disclosure_case "$stale"
+    jq '.isDraft = false' "${fixtures}/pr-view.json" >"${fixtures}/p"
+    mv "${fixtures}/p" "${fixtures}/pr-view.json"
+    run_promoted
+    assert_unproven "publish refuses a promoted PR, so use gh pr edit to leave exactly one section"
+    # Follow the message as written: its command, its two marker lines.
+    remedy="$(gate_field detail)"
+    remedy_command="${remedy#*then the output of }"
+    remedy_command="${remedy_command%, then a *}"
+    remedy_open="${remedy#*in the body: a \'}"
+    remedy_open="${remedy_open%%\' line*}"
+    remedy_close="${remedy##*then a \'}"
+    remedy_close="${remedy_close%%\' line*}"
+    # shellcheck disable=SC2086 # the named command is run word for word
+    remedy_output="$($remedy_command 2>/dev/null)" || fail "the named command failed: $remedy_command"
+    disclosure_body "$remedy_open"$'\n'"$remedy_output"$'\n'"$remedy_close"
+    run_promoted
+    assert_gate 0 pass promoted
+done
+
+echo "==> #1474: a gate host without gitleaks is told which tool is missing"
+write_defaults
+run_gate
+assert_gate 0 pass ready
+no_gitleaks_bin="${test_tmp}/no-gitleaks-bin"
+mkdir -p "$no_gitleaks_bin"
+for tool in bash jq grep tr dirname cat node git rm mktemp sha256sum shasum timeout; do
+    tool_path="$(command -v "$tool" 2>/dev/null || true)"
+    [ -z "$tool_path" ] || ln -sf "$tool_path" "${no_gitleaks_bin}/$tool"
+done
+ln -sf "${bin_dir}/gh" "${no_gitleaks_bin}/gh"
+set +e
+gate_out="$("$watchdog_bin" -k 5 "$watchdog_sec" env PATH="$no_gitleaks_bin" "$gate" check \
+    --repo example/repo --pr 493 --head "$head_sha" --record "$record_dir" \
+    --integrator-result "${fixtures}/integrator-result-disabled.json" \
+    --integration-cap 0 --remediation-cap 4 2>&1)"
+gate_rc=$?
+set -e
+check_watchdog "$gate_rc" no-gitleaks "$gate_out"
+assert_unproven "gitleaks is not installed on this host"
+
+echo "==> #1474: the checker fast path demands the section too"
+write_checker_defaults
+skip_disclosure=1
+run_checker_gate
+assert_unproven "has no rendered policy-disclosure section"
+skip_disclosure=0
+run_checker_gate
+assert_gate 0 pass ready
+
 echo "==> a GraphQL empty body and REST null body are the same no-claim description"
 write_defaults
+skip_disclosure=1
 jq '.body = "" | .closingIssuesReferences = []' \
     "${fixtures}/closing-view.json" >"${fixtures}/closing-view.json.tmp"
 mv "${fixtures}/closing-view.json.tmp" "${fixtures}/closing-view.json"
@@ -1673,7 +1950,9 @@ jq '.body = null' \
     "${fixtures}/pr.json" >"${fixtures}/pr.json.tmp"
 mv "${fixtures}/pr.json.tmp" "${fixtures}/pr.json"
 run_gate
-assert_gate 0 pass ready
+# An empty body carries no policy disclosure, so reaching that last condition is
+# what proves the two were compared as the same, unmoved description.
+assert_gate 2 indeterminate policy-disclosure-unproven
 
 echo "==> a missing REST body stays malformed instead of becoming empty"
 write_defaults
@@ -2069,6 +2348,7 @@ jq '.isDraft = false' "${fixtures}/pr-view.json" >"${fixtures}/p"
 mv "${fixtures}/p" "${fixtures}/pr-view.json"
 jq -cn '{behind_by:1,ahead_by:1,status:"diverged",base_commit:{sha:"b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0"}}' >"${fixtures}/compare.json"
 run_gate_promoted() {
+    add_disclosure
     set +e
     gate_out="$("$watchdog_bin" -k 5 "$watchdog_sec" "$gate" promoted \
         --repo example/repo --pr 493 --head "$head_sha" \
@@ -5425,6 +5705,7 @@ for hasher in sha256sum shasum; do
     [ -z "$hasher_path" ] || ln -s "$hasher_path" "${restricted_bin}/$hasher"
 done
 ln -s "${bin_dir}/gh" "${restricted_bin}/gh"
+add_disclosure
 # $recheck_gate (not $gate) and RECHECK_FAKE_EXIT=0: codex_cycle here is
 # exit_code 0, so recheck_codex_freshness runs and needs its fake checker
 # sibling to confirm clean — see run_gate_recheck_clean's comment above. The
