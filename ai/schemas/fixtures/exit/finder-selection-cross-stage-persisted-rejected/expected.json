@@ -1,0 +1,4 @@
+{
+  "usage_error": true,
+  "stderr_contains": "policy fails cross-validation: [stage.challenge] per-run selection adds \"codex-verification\", whose registry entry permits only stage(s) review"
+}

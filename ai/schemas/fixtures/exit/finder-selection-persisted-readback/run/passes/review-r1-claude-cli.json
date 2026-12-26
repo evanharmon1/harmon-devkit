@@ -17,11 +17,11 @@
     "stage": "review",
     "round": 1,
     "reviewed_head": "0101010101010101010101010101010101010101",
-    "slot": "codex-cloud",
-    "finder": "codex-cloud",
+    "slot": "claude-cli",
+    "finder": "claude-cli",
     "findings": [
       {
-        "id": "review-r1-codex-cloud-1",
+        "id": "review-r1-claude-cli-1",
         "path": "scripts/example.mjs",
         "line": 42,
         "class": "correctness",

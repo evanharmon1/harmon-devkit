@@ -384,6 +384,7 @@ const exitFor = (slate, rec, stage, current, verificationOnly, policyToml = join
   const out = run('bash', [exitEngine, '--run', rec, '--stage', stage, '--policy', policyToml,
     '--rigor', read(join(rec, 'policy.json')).rigor.level, '--current-head', current,
     '--history', join(rec, `history.${stage}.json`), '--heads', join(rec, 'heads.json'), '--repo-root', repo, '--json',
+    '--registry', join(repo, 'agent-registry.json'),
     ...(verificationOnly ? ['--verification-only'] : [])])
   const json = out.stdout ? JSON.parse(out.stdout) : null
   if (json !== null) put(join(rec, verificationOnly ? 'verification.json' : 'verdict.json'), json)

@@ -463,7 +463,7 @@ node ai/skills/universal/dev-flow-support/assets/devflow-policy.mjs resolve --po
     fail "the resolver rejected the tight policy, so the comparison proves nothing"
 set +e
 tight_exit_out="$(node ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs --run "$solo_fixture/run" --stage review \
-    --policy "$tight_policy" --current-head "$solo_head" \
+    --policy "$tight_policy" --registry "$solo_fixture/registry.json" --current-head "$solo_head" \
     --add-finder review:codex-verification --json)"
 status=$?
 set -e
@@ -479,7 +479,7 @@ echo "==> a per-run finder selection reaches the exit computation, not just the 
 # are dropped and the round can report converged on the configured slots alone.
 set +e
 added_slot_out="$(node ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs --run "$solo_fixture/run" --stage review \
-    --policy "$solo_fixture/policy.toml" --current-head "$solo_head" \
+    --policy "$solo_fixture/policy.toml" --registry "$solo_fixture/registry.json" --current-head "$solo_head" \
     --add-finder review:codex-verification --json)"
 status=$?
 set -e
