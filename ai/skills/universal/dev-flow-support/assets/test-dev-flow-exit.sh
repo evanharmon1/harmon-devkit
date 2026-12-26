@@ -1691,7 +1691,7 @@ disagree_dir="$(mktemp -d)"
 cp -r "${disagree_fixture}/." "${disagree_dir}/"
 node ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs --run "${disagree_dir}/run" --stage review \
     --policy "${disagree_dir}/policy.toml" --current-head 0101010101010101010101010101010101010101 \
-    --heads "${disagree_dir}/heads.json" --add-finder review:copilot-cli --json \
+    --heads "${disagree_dir}/heads.json" --registry "${disagree_dir}/registry.json" --add-finder review:copilot-cli --json \
     >"${scratch}/dfe-disagree-$$.out" 2>"${scratch}/dfe-disagree-$$.err" &&
     {
         rm -rf "${disagree_dir}"

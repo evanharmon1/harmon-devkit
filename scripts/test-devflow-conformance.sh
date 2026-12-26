@@ -819,7 +819,7 @@ mkdir -p "$scratch/lib"
 cp "$support/lib/integration-finder-requirements.mjs" "$scratch/lib/integration-finder-requirements.mjs"
 stale_out="$(node "$scratch/stale-engine.mjs" 2>&1 || true)"
 if grep -Fq -- '--merge-base-policy-absent' "$scratch/stale-engine.mjs" &&
-    ! grep -Fq 'dev-flow-capability' "$scratch/stale-engine.mjs" &&
+    ! grep -Fq 'dev-flow-capability: merge-base-absent-v1' "$scratch/stale-engine.mjs" &&
     grep -Fq STALE-ENGINE-RAN <<<"$stale_out"; then
     echo "  ✓ the stale engine names every flag, lacks the marker, and announces itself"
 else

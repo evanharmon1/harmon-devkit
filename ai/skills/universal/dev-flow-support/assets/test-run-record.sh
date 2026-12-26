@@ -6366,7 +6366,7 @@ ROWS
         fail 'the run record does not validate beside candidates/'
     (cd "$repo" && node "$asset_dir/dev-flow-exit.mjs" --run "$af_dir" --stage challenge --policy .devflow.toml --rigor deep \
         --current-head "$head" --history "$af_dir/history.challenge.json" --heads "$af_dir/heads.json" --repo-root . \
-        --verification-only --add-finder challenge:gemini-low --json) >"$tmp/agent-exit.json" 2>&1 || true
+        --verification-only --registry agent-registry.json --add-finder challenge:gemini-low --json) >"$tmp/agent-exit.json" 2>&1 || true
     jq -e '.action == "adjudicate" and .stage == "challenge"' "$tmp/agent-exit.json" >/dev/null ||
         fail "the exit engine does not count the agent finder's pass: $(head -c 900 "$tmp/agent-exit.json")"
     pass "an agent finder's candidate is receipted only as the producer its run's policy resolved, and every other pass needs the role's tier"
