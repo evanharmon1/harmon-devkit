@@ -1,0 +1,3 @@
+{"type":"review_context","reviewType":"committed","currentBranch":"scope-head","baseBranch":"941117e342fc7342264af6e1cf839032b3fc5add","baseCommit":"941117e342fc7342264af6e1cf839032b3fc5add","workingDirectory":"/scratch/repository"}
+{"type":"status","phase":"setup","status":"review_skipped","message":"No committed changes detected"}
+{"type":"complete","status":"review_skipped","findings":0,"message":"No committed changes detected"}

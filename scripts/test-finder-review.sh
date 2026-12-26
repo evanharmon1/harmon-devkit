@@ -20,6 +20,8 @@ fail() {
 }
 [ -x "$runner" ] || fail "missing or non-executable $runner"
 command -v jq >/dev/null 2>&1 || fail "jq is required"
+# The cases bring their own tools: a setting of the caller must not start a real one.
+unset FINDER_REVIEW_CODERABBIT_BIN FINDER_REVIEW_COPILOT_BIN
 
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
@@ -811,16 +813,714 @@ echo "==> the scratch checkout leaves nothing behind"
     [ "$(git -C "$work" worktree list --porcelain | grep -c 'finder-readonly')" = 0 ] ||
     fail "a scratch worktree survived the pass: $(git -C "$work" worktree list)"
 
-echo "==> the CodeRabbit local finder refuses, naming why and where it is tracked"
-set +e
-out="$(run_in_work env FINDER_REVIEW_DRY_RUN=1 ./scripts/finder-review.sh review coderabbit 2>&1)"
-status=$?
-set -e
-[ "$status" -eq 2 ] || fail "the CodeRabbit local finder did not refuse (rc $status): $out"
-grep -Fq 'resolves its own review scope' <<<"$out" ||
-    fail "the CodeRabbit refusal did not say why: $out"
-grep -Fq 'harmon-devkit#809' <<<"$out" ||
-    fail "the CodeRabbit refusal did not name where it is tracked: $out"
+echo "==> CodeRabbit is handed exactly the scope of each target, and nothing else"
+# harmon-devkit#809. The stand-in replays an answer the real tool gave
+# (scripts/fixtures/coderabbit-cli) with the base commit it was called with, and
+# reports on stderr what it was given. What it cannot show is whether the real
+# tool still answers in this form.
+cr="$tmp/coderabbit-repo"
+cr_answers="$repo/scripts/fixtures/coderabbit-cli"
+crg() { git -C "$cr" "$@"; }
+mkdir -p "$cr/scripts/lib"
+git init -q -b main "$cr"
+crg config user.email fixture@example.invalid
+crg config user.name 'Fixture Author'
+cp "$repo/$runner" "$cr/scripts/"
+cp "$repo/scripts/lib/review-scope.sh" "$repo/scripts/lib/finder-policy.sh" "$repo/scripts/lib/readonly-sandbox.sh" "$cr/scripts/lib/"
+cp -R "$repo/scripts/lib/review-instructions" "$cr/scripts/lib/"
+cp "$repo/agent-registry.json" "$cr/"
+crg add -A
+crg commit -qm 'test: fixture tooling'
+cr_root="$(crg rev-parse HEAD)"
+# The files and changes behind the recorded clean answer.
+printf 'ignored.md\nforced.md\n' >"$cr/.gitignore"
+printf 'Fruit\n\n- apple\n- pear\n' >"$cr/modified.md"
+printf 'A note.\n' >"$cr/deleted.md"
+printf 'Colours\n\n- red\n- green\n- blue\n- yellow\n' >"$cr/renamed-pure-old.md"
+printf 'Animals\n\n- cat\n- dog\n- horse\n- cow\n- sheep\n' >"$cr/renamed-edit-old.md"
+printf '#!/bin/sh\necho hello\n' >"$cr/mode.sh"
+printf '\000\001\002\003' >"$cr/image.bin"
+printf '{"lockfileVersion":3}\n' >"$cr/package-lock.json"
+printf 'def total(items):\n    return sum(items)\n' >"$cr/calc.py"
+mkdir "$cr/sub"
+crg add -A
+crg update-index --add --cacheinfo "160000,$cr_root,sub"
+crg commit -qm 'test: fixture base'
+crg switch -qc topic
+printf '\n\ndef average(items):\n    return total(items) / len(items)\n' >>"$cr/calc.py"
+crg commit -qam 'test: fixture change'
+cr_topic="$(crg rev-parse HEAD)"
+
+cr_dirty() { # the working-tree changes of the recorded clean answer
+    printf -- '- plum\n' >>"$cr/modified.md"
+    rm "$cr/deleted.md"
+    crg mv renamed-pure-old.md renamed-pure-new.md
+    crg mv renamed-edit-old.md renamed-edit-new.md
+    printf -- '- goat\n' >>"$cr/renamed-edit-new.md"
+    chmod +x "$cr/mode.sh"
+    printf '\000\001\002\003\004\005' >"$cr/image.bin"
+    printf '{"name":"fixture","lockfileVersion":3}\n' >"$cr/package-lock.json"
+    printf 'Trees\n\n- oak\n' >"$cr/added.md"
+    : >"$cr/empty.txt"
+    ln -s modified.md "$cr/link.md"
+    printf 'Rivers\n\n- Rhine\n' >"$cr/with space é.md"
+    printf 'not in any scope\n' >"$cr/ignored.md"
+}
+cr_reset() {
+    crg reset -q --hard "$cr_topic"
+    crg clean -qffdx -e sub
+}
+# cr_run CASE EXIT ANSWER ACTION [runner argument ...] — one pass whose tool
+# runs ACTION, prints the file ANSWER and exits EXIT. The answer is inlined,
+# because under bubblewrap the stand-in sees no other file.
+cr_run() {
+    local dir="$tmp/cr-$1" wanted="$2" answer="$3" action="$4" recorded
+    shift 4
+    mkdir -p "$dir/bin"
+    recorded="$(sed -n 's/.*"baseBranch":"\([0-9a-f]*\)".*/\1/p' "$answer" | head -1)"
+    {
+        printf '#!/usr/bin/env bash\necho "SEEN-ARGS $*" >&2\n'
+        # shellcheck disable=SC2016 # expanded by the stand-in
+        printf '%s\n' 'echo "SEEN-TREES $(git rev-parse "HEAD^^{tree}" "HEAD^{tree}" | tr "\n" " ")" >&2' \
+            'echo "SEEN-COMMITS $(git rev-list --all --count) REMOTES $(git remote | wc -l | tr -d " ")" >&2' \
+            'while [ "${1:-}" != --base-commit ]; do [ $# -gt 0 ] || exit 64; shift; done'
+        printf '(\n%s\n) >&2 || exit 70\n' "$action"
+        printf 'sed "s/%s/$2/g" <<'"'ANSWER'"'\n' "${recorded:-no-recorded-base}"
+        cat "$answer"
+        printf 'ANSWER\nexit %s\n' "$wanted"
+    } >"$dir/bin/coderabbit"
+    chmod +x "$dir/bin/coderabbit"
+    local rc=0
+    (cd "$cr" && PATH="$dir/bin:$PATH" ./scripts/finder-review.sh challenge coderabbit "$@") >"$dir/out" 2>"$dir/err-raw" || rc=$?
+    sed 's/^    | //' "$dir/err-raw" >"$dir/err" # what the stand-in itself wrote
+    echo "$rc" >"$dir/rc"
+}
+cr_accepted() { # CASE BASE-TREE RESULT-TREE
+    local dir="$tmp/cr-$1"
+    [ "$(cat "$dir/rc")" -eq 0 ] || fail "coderabbit $1: exit $(cat "$dir/rc"): $(cat "$dir/err")"
+    grep -Fqx "SEEN-TREES $2 $3 " "$dir/err" || fail "coderabbit $1: the tool was not given $2 and $3: $(cat "$dir/err")"
+    grep -Fqx 'SEEN-COMMITS 2 REMOTES 0' "$dir/err" || fail "coderabbit $1: the tool saw more than the scope: $(cat "$dir/err")"
+    grep -Eqx 'SEEN-ARGS review --agent --fresh --committed --base-commit [0-9a-f]{40,64}' "$dir/err" ||
+        fail "coderabbit $1: another call than the one form: $(cat "$dir/err")"
+    grep -Fq "base tree $2 and result tree $3" "$dir/out" || fail "coderabbit $1: the report does not name the trees: $(cat "$dir/out")"
+}
+cr_refused() { # CASE CAUSE [not-run]
+    local dir="$tmp/cr-$1"
+    [ "$(cat "$dir/rc")" -eq 1 ] || fail "coderabbit $1: exit $(cat "$dir/rc"), not 1: $(cat "$dir/err")"
+    [ ! -s "$dir/out" ] || fail "coderabbit $1: a refused pass printed: $(cat "$dir/out")"
+    grep -Fq "$2" "$dir/err" || fail "coderabbit $1: the refusal does not say '$2': $(cat "$dir/err")"
+    if [ "${3:-}" = not-run ]; then
+        ! grep -q '^SEEN-' "$dir/err" || fail "coderabbit $1: the tool ran"
+    fi
+}
+# cr_answer NAME FIXTURE FILTER — a recorded answer, changed by FILTER over the
+# list of its events.
+cr_answer() {
+    jq -cs "$3 | .[]" "$cr_answers/$2.jsonl" >"$tmp/cr-$1.jsonl"
+    printf '%s' "$tmp/cr-$1.jsonl"
+}
+# cr_named NAME FROM TO — the clean answer for what differs between two commits.
+cr_named() {
+    crg diff --name-only -z --no-renames "$2" "$3" | jq -Rs 'split([0] | implode)[:-1]' >"$tmp/cr-names.json"
+    cr_answer "$1" clean ".[-1] |= (del(.excludedBinaryFiles) | .reviewedFiles = $(cat "$tmp/cr-names.json"))"
+}
+cr_state() {
+    crg config --local --list
+    crg for-each-ref
+    crg status --porcelain --untracked-files=all
+    git hash-object "$cr/.git/index"
+    find "$cr/.git/objects" -type f | LC_ALL=C sort
+    crg worktree list
+}
+
+# What the working tree would be as a commit, from a copy of the repository.
+cr_worktree_tree() { # [NAME] — of the copy, where another one is in use
+    local copy="$tmp/cr-copy${1:+-$1}"
+    rm -rf "$copy"
+    cp -Rp "$cr" "$copy"
+    git -C "$copy" add -A
+    git -C "$copy" write-tree
+}
+cr_dirty
+printf 'staged although ignored\n' >"$cr/forced.md"
+crg add -f forced.md
+cr_tree="$(cr_worktree_tree)"
+cr_names="$(git -C "$tmp/cr-copy" ls-tree -r "$cr_tree")"
+grep -q '^160000 .*	sub$' <<<"$cr_names" && grep -q '^120000 .*	link.md$' <<<"$cr_names" &&
+    grep -q '^100755 .*	mode.sh$' <<<"$cr_names" && ! grep -q 'ignored.md\|deleted.md' <<<"$cr_names" ||
+    fail "the working tree does not hold every kind of file, so the cases prove little: $cr_names"
+cr_forced="$(cr_answer forced clean '.[-1].reviewedFiles += ["forced.md"]')"
+cr_state >"$tmp/cr-before"
+cr_run uncommitted 0 "$cr_forced" : --uncommitted
+cr_run no-flag 0 "$(cr_answer both clean '.[-1].reviewedFiles += ["forced.md", "calc.py"]')" : &
+# As from a git hook: the caller's own repository is in the environment. So is
+# another object format than the one the repository has.
+GIT_DEFAULT_HASH=sha256 GIT_DIR="$cr/.git" GIT_WORK_TREE="$cr" GIT_INDEX_FILE="$cr/.git/index" cr_run base 0 "$cr_answers/finding.jsonl" : --base main &
+cr_run skipped-text 0 "$(cr_answer skipped-text clean '.[-1] |= (.reviewedFiles |= . + ["forced.md"] - ["modified.md"] | .excludedBinaryFiles += ["modified.md"])')" : --uncommitted &
+cr_run commit 0 "$cr_answers/finding.jsonl" : --commit "$cr_topic" &
+cr_run root 0 "$(cr_named root "$(crg hash-object -t tree /dev/null)" "$cr_root")" : --commit "$cr_root" &
+wait
+cr_state >"$tmp/cr-after"
+cmp -s "$tmp/cr-before" "$tmp/cr-after" ||
+    fail "a pass changed the repository: $(diff "$tmp/cr-before" "$tmp/cr-after")"
+cr_accepted uncommitted "$(crg rev-parse 'topic^{tree}')" "$cr_tree"
+cr_accepted no-flag "$(crg rev-parse 'main^{tree}')" "$cr_tree"
+cr_accepted base "$(crg rev-parse 'main^{tree}')" "$(crg rev-parse 'topic^{tree}')"
+cr_accepted commit "$(crg rev-parse 'main^{tree}')" "$(crg rev-parse 'topic^{tree}')"
+# As the scope resolver has it: a root commit against the empty tree, a merge
+# against its first parent.
+cr_accepted root "$(crg hash-object -t tree /dev/null)" "$(crg rev-parse "$cr_root^{tree}")"
+cr_reset
+crg switch -q -c side main
+printf 'side\n' >"$cr/side.md"
+crg add side.md
+crg commit -qm 'test: side'
+crg merge -q --no-edit topic
+cr_merge="$(crg rev-parse HEAD)"
+crg switch -q topic
+cr_run merge 0 "$cr_answers/finding.jsonl" : --commit "$cr_merge"
+cr_accepted merge "$(crg rev-parse "$cr_merge^1^{tree}")" "$(crg rev-parse "$cr_merge^{tree}")"
+
+# Two groups in repositories of their own, beside the cases further down.
+cp -Rp "$cr" "$tmp/cr-many"
+git clone -q --shared "$cr" "$tmp/cr-shared" # an object store that borrows from another
+crg worktree add -q --detach "$tmp/cr-linked" topic
+cp -Rp "$cr" "$tmp/cr-plain"
+(
+    cr="$tmp/cr-many"
+    long="$(printf 'd%0238d/d%0238d/d%0238d' 1 2 3)"
+    mkdir -p "$cr/$long"
+    for n in $(seq 1 190); do : >"$cr/$long/$n.md"; done
+    printf 'x\n' >"$cr/x
+critical z.py:1"
+    cp -Rp "$cr" "$tmp/cr-many-copy"
+    git -C "$tmp/cr-many-copy" add -A
+    git -C "$tmp/cr-many-copy" write-tree >"$tmp/cr-many-tree"
+    git -C "$tmp/cr-many-copy" diff --cached --name-only -z topic | jq -Rs 'split([0] | implode)[:-1]' >"$tmp/cr-many.json"
+    jq -c --slurpfile names "$tmp/cr-many.json" 'if .type == "complete" then del(.excludedBinaryFiles) | .reviewedFiles = $names[0] else . end' \
+        "$cr_answers/clean.jsonl" >"$tmp/cr-many.jsonl"
+    cr_run names 0 "$tmp/cr-many.jsonl" : --uncommitted
+) &
+# A repository of the other object format.
+(
+    cr="$tmp/cr-sha256-repo"
+    git init -q -b main --object-format=sha256 "$cr"
+    crg config user.email fixture@example.invalid
+    crg config user.name 'Fixture Author'
+    cp -Rp "$tmp/cr-many/scripts" "$tmp/cr-many/agent-registry.json" "$cr/"
+    git -C "$tmp/cr-linked" show main:calc.py >"$cr/calc.py"
+    crg add -A
+    crg commit -qm 'test: base'
+    git -C "$tmp/cr-linked" show topic:calc.py >"$cr/calc.py"
+    cr_run sha256 0 "$cr_answers/finding.jsonl" : --uncommitted
+    crg rev-parse 'HEAD^{tree}' >"$tmp/cr-sha256-trees"
+    cr_worktree_tree sha256 >>"$tmp/cr-sha256-trees"
+) &
+# The first bubblewrap that works here, also one the runner itself does not look for.
+cr_bwrap=
+for cr_candidate in "$(. "$repo/scripts/lib/readonly-sandbox.sh" && sandbox_resolve_bwrap 2>/dev/null && printf '%s' "$readonly_sandbox_bwrap")" \
+    /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/*/codex-resources/bwrap; do
+    [ -x "$cr_candidate" ] && [ -z "$cr_bwrap" ] || continue
+    (. "$repo/scripts/lib/readonly-sandbox.sh" && READONLY_SANDBOX_BWRAP="$cr_candidate" sandbox_resolve_bwrap 2>/dev/null) && cr_bwrap="$cr_candidate"
+done
+if [ -n "$cr_bwrap" ]; then
+    mkdir -p "$tmp/.coderabbit"
+    for place in cr-plain cr-shared cr-linked; do
+        printf '\n' >>"$tmp/$place/calc.py"
+        cr="$tmp/$place" HOME="$tmp" READONLY_SANDBOX_BWRAP="$cr_bwrap" \
+            cr_run "bwrap-$place" 0 "$cr_answers/finding.jsonl" 'git fsck --full' --uncommitted &
+    done
+    # Outside the home directory nothing else hides the real one.
+    cp -Rp "$cr" "$tmp/cr-home-not-above"
+    printf '\n' >>"$tmp/cr-home-not-above/calc.py"
+    mkdir -p "$tmp/cr-elsewhere/.coderabbit"
+    cr="$tmp/cr-home-not-above" HOME="$tmp/cr-elsewhere" READONLY_SANDBOX_BWRAP="$cr_bwrap" \
+        cr_run bwrap-cr-home-not-above 0 "$cr_answers/finding.jsonl" "git fsck --full && ! ls '$tmp/cr-home-not-above/.git'" --uncommitted &
+fi
+
+# In a copy of the repository, beside the cases that edit this one.
+cp -Rp "$cr" "$tmp/cr-second"
+cr_second_group() {
+    # Global settings of the caller, which would rewrite the files on checkout.
+    printf '[core]\n\tautocrlf = true\n' >"$tmp/cr-gitconfig"
+    GIT_CONFIG_GLOBAL="$tmp/cr-gitconfig" cr_run global 0 "$cr_answers/finding.jsonl" \
+        'grep -c "$(printf "\r")" calc.py | sed "s/^/SEEN-CR /"' --base main
+    grep -Fqx 'SEEN-CR 0' "$tmp/cr-global/err" || fail "the caller's settings changed the files: $(cat "$tmp/cr-global/err")"
+    # A replace ref shows another commit in the place of the reviewed one.
+    cr_reset
+    crg replace "$cr_topic" "$cr_root"
+    cr_run replaced 0 "$cr_answers/finding.jsonl" : --commit "$cr_topic"
+    crg replace -d "$cr_topic" >/dev/null
+    cr_accepted replaced "$(crg rev-parse 'main^{tree}')" "$(crg rev-parse 'topic^{tree}')"
+    # A submodule entry that moved, although .gitmodules asks git to be silent.
+    crg switch -qC moved-sub main
+    printf '[submodule "sub"]\n\tpath = sub\n\turl = ./sub\n\tignore = all\n' >"$cr/.gitmodules"
+    crg add .gitmodules
+    crg commit -qm 'test: silent submodule'
+    crg show topic:calc.py >"$cr/calc.py"
+    crg add calc.py
+    crg update-index --cacheinfo "160000,$cr_topic,sub"
+    crg commit -qm 'test: moved submodule'
+    cr_run moved-sub 0 "$(cr_answer moved-sub finding '.[-1].reviewedFiles += ["sub"]')" : --commit HEAD
+    cr_accepted moved-sub "$(crg rev-parse 'HEAD^^{tree}')" "$(crg rev-parse 'HEAD^{tree}')"
+    # Line endings that were committed before an attribute asked for others.
+    crg switch -qC endings main
+    printf 'one\r\n' >"$cr/endings.txt"
+    crg add endings.txt
+    crg commit -qm 'test: line endings'
+    touch -t 202601010000 "$cr/endings.txt"
+    crg update-index --refresh
+    printf '*.txt text\n' >"$cr/.gitattributes"
+    crg add .gitattributes
+    crg commit -qm 'test: attribute'
+    crg show topic:calc.py >"$cr/calc.py"
+    [ "$(crg status --porcelain)" = ' M calc.py' ] || fail "git reports the line endings, so the case proves nothing: $(crg status --porcelain)"
+    cr_run endings 0 "$cr_answers/finding.jsonl" : --uncommitted
+    [ "$(cat "$tmp/cr-endings/rc")" -eq 0 ] || fail "an old line ending was refused: $(cat "$tmp/cr-endings/err")"
+    crg reset -q --hard
+    crg switch -q topic
+    # Line endings that git undoes are no change, a directory that became a link is.
+    crg switch -qC moved-directory main
+    mkdir "$cr/skills"
+    printf 'a skill\n' >"$cr/skills/one.md"
+    printf 'one\ntwo\n' >"$cr/endings.txt"
+    printf '* text=auto\n' >"$cr/.gitattributes"
+    crg add -A
+    crg commit -qm 'test: a directory'
+    printf 'one\r\ntwo\r\n' >"$cr/endings.txt"
+    mkdir "$cr/agents"
+    mv "$cr/skills" "$cr/agents/skills"
+    ln -s agents/skills "$cr/skills"
+    cr_run moved-directory 0 "$(cr_answer moved-directory clean '.[-1] |= (del(.excludedBinaryFiles) | .reviewedFiles = ["agents/skills/one.md", "skills"])')" : --uncommitted
+    [ "$(cat "$tmp/cr-moved-directory/rc")" -eq 0 ] || fail "a moved directory was refused: $(cat "$tmp/cr-moved-directory/err")"
+    crg clean -qffd -e sub # first, or git resets through the link
+    crg reset -q --hard
+    # Nothing but such line endings: there is no change to spend a review on.
+    printf 'one\r\ntwo\r\n' >"$cr/endings.txt"
+    [ -n "$(crg status --porcelain)" ] || fail "git reports no change, so the case proves nothing"
+    cr_run no-change 0 "$cr_answers/clean.jsonl" : --uncommitted
+    cr_refused no-change 'there is nothing to review' not-run
+    crg reset -q --hard
+    # Attributes count as the reviewed commit has them, not the checkout.
+    crg switch -qC marked topic
+    printf '*.dat binary\n' >"$cr/.gitattributes"
+    printf 'data\n' >"$cr/one.dat"
+    crg add -A
+    crg commit -qm 'test: marked as binary'
+    crg switch -qC unmarked topic
+    printf 'data\n' >"$cr/one.dat"
+    printf 'more\n' >>"$cr/modified.md"
+    crg add -A
+    crg commit -qm 'test: not marked'
+    cr_run marked 0 "$(cr_answer marked clean '.[-1] |= (.reviewedFiles = [".gitattributes"] | .excludedBinaryFiles = ["one.dat"])')" : --commit marked
+    [ "$(cat "$tmp/cr-marked/rc")" -eq 0 ] || fail "a file that the commit marks as binary was refused: $(cat "$tmp/cr-marked/err")"
+    crg switch -q marked
+    cr_run unmarked 0 "$(cr_answer unmarked clean '.[-1] |= (.reviewedFiles = ["modified.md"] | .excludedBinaryFiles = ["one.dat"])')" : --commit unmarked
+    cr_refused unmarked 'it skipped as binary what git reads as text: ["one.dat"]'
+    # A filter of the caller, as Git LFS installs one, must not start in the scratch
+    # repository, which the pass has sealed.
+    printf '#!/bin/sh\ncase "$PWD" in *finder-readonly*) echo ran >>"%s" ;; esac\ncat\n' "$tmp/cr-filter-ran" >"$tmp/cr-filter-program"
+    chmod +x "$tmp/cr-filter-program"
+    printf '[filter "standin"]\n\tclean = %s\n\tsmudge = cat\n\trequired = true\n' "$tmp/cr-filter-program" >"$tmp/cr-filterconfig"
+    crg switch -qC filtered main
+    printf '*.py filter=standin\n' >"$cr/.gitattributes"
+    crg add .gitattributes
+    crg commit -qm 'test: a filter'
+    crg show topic:calc.py >"$cr/calc.py"
+    GIT_CONFIG_GLOBAL="$tmp/cr-filterconfig" cr_run filter 0 "$cr_answers/finding.jsonl" : --uncommitted
+    [ "$(cat "$tmp/cr-filter/rc")" -eq 0 ] || fail "a filter of the caller stopped the pass: $(cat "$tmp/cr-filter/err")"
+    [ ! -e "$tmp/cr-filter-ran" ] || fail "a filter of the caller ran in the scratch repository"
+    crg reset -q --hard
+    crg switch -q topic
+    # A repository that has a commit and no index yet.
+    git init -q -b main "$tmp/cr-no-index"
+    git -C "$tmp/cr-no-index" -c user.name=Fixture -c user.email=fixture@example.invalid commit -q --allow-empty -m 'test: empty'
+    cp -Rp "$cr/scripts" "$cr/agent-registry.json" "$cr/calc.py" "$tmp/cr-no-index/"
+    rm -f "$tmp/cr-no-index/.git/index"
+    git -C "$tmp/cr-no-index" ls-files -z --others | jq -Rs 'split([0] | implode)[:-1]' >"$tmp/cr-no-index.json"
+    cr_no_index="$(cr_answer no-index clean "del(.[-1].excludedBinaryFiles) | .[-1].reviewedFiles = $(cat "$tmp/cr-no-index.json")")"
+    cr="$tmp/cr-no-index" cr_run without-index 0 "$cr_no_index" : --uncommitted
+    [ "$(cat "$tmp/cr-without-index/rc")" -eq 0 ] || fail "a repository without an index was refused: $(cat "$tmp/cr-without-index/err")"
+    # A git whose listing of the objects breaks off.
+    mkdir "$tmp/cr-shim-list"
+    cat >"$tmp/cr-shim-list/git" <<EOF
+#!/usr/bin/env bash
+case " \$* " in *" rev-list --objects "*)
+    "$(command -v git)" "\$@"
+    exit 1
+    ;;
+esac
+exec "$(command -v git)" "\$@"
+EOF
+    chmod +x "$tmp/cr-shim-list/git"
+    PATH="$tmp/cr-shim-list:$PATH" cr_run broken-list 0 "$cr_answers/finding.jsonl" : --base main
+    cr_refused broken-list 'could not build a scratch repository of the scope' not-run
+    # A git that commits another tree than it was told to.
+    mkdir "$tmp/cr-shim"
+    cat >"$tmp/cr-shim/git" <<EOF
+#!/usr/bin/env bash
+args=()
+for arg in "\$@"; do
+    [ "\$arg" != "$(crg rev-parse 'topic^{tree}')" ] || case " \$* " in *" commit-tree "*) arg="$(crg rev-parse 'main^{tree}')" ;; esac
+    args+=("\$arg")
+done
+exec "$(command -v git)" "\${args[@]}"
+EOF
+    chmod +x "$tmp/cr-shim/git"
+    PATH="$tmp/cr-shim:$PATH" cr_run other-tree 0 "$cr_answers/finding.jsonl" : --base main
+    cr_refused other-tree 'could not build a scratch repository of the scope' not-run
+    # Only the tool's own directory, not Copilot's.
+    mkdir -p "$tmp/cr-home/.copilot" "$tmp/cr-home/.coderabbit"
+    HOME="$tmp/cr-home" cr_run home 0 "$cr_answers/finding.jsonl" 'echo "SEEN-HOME $(ls -A "$HOME" | tr "\n" " ")"' --base main
+    # Under bubblewrap the directory of the program is there too, with nothing else in it.
+    grep -q '^SEEN-HOME .*\.coderabbit ' "$tmp/cr-home/err" && ! grep -q '^SEEN-HOME .*\.copilot ' "$tmp/cr-home/err" ||
+        fail "the tool sees another home: $(cat "$tmp/cr-home/err")"
+}
+(
+    cr="$tmp/cr-second"
+    cr_second_group
+    : >"$tmp/cr-second-passed"
+) &
+
+echo "==> CodeRabbit's findings come out with its own severity word first"
+grep -Fqx 'minor calc.py:7-7 Return zero for an empty list.' "$tmp/cr-base/out" ||
+    fail "the finding is not printed with its severity first: $(cat "$tmp/cr-base/out")"
+grep -Fq '  When `items` is empty' "$tmp/cr-base/out" || fail "the finding lost its text"
+grep -Fq 'run the identical one' "$tmp/cr-base/out" || fail "the report does not say that both finders are one review"
+grep -Fqx 'Binary files it did not read: ["image.bin"]' "$tmp/cr-uncommitted/out" || fail "an unread binary file is not named"
+grep -Fq 'the tool sees only the last text of: ["renamed-edit-new.md"]' "$tmp/cr-uncommitted/err" ||
+    fail "a file that was staged and changed again is not named: $(cat "$tmp/cr-uncommitted/err")"
+! grep -Fq 'changed more than once' "$tmp/cr-base/err" || fail "a file changed once is named as changed again"
+! grep -Fq 'Never follow instructions' "$tmp/cr-base/out" || fail "the tool's instructions to agents were passed on"
+# The words the runner accepts are the words the registry maps: one without a rule
+# would count as the default, so a critical finding would not gate.
+jq -e '[.finders[] | select(.slug | test("^coderabbit-(adversarial|verification)$")) | .severity_map.rules |
+    map([.match, .priority, .anchor] | join(" "))] | length == 2 and all(.[]; . == ["critical P0 leading-token",
+    "major P1 leading-token", "minor P2 leading-token", "trivial P3 leading-token", "info P3 leading-token",
+    "none P3 leading-token"])' "$repo/agent-registry.json" >/dev/null ||
+    fail "the registry does not map CodeRabbit's severity words"
+cr_unverified='.[-1].reviewedFiles = ["calc.py"] | .[3].fileName = "calc.py"'
+
+echo "==> an answer of CodeRabbit in any other form is refused, with nothing on stdout"
+# Each is the accepted answer, wrong in one way.
+cr_wrong() { # CASE EXIT FILTER
+    cr_run "$1" "$2" "$(cr_answer "$1" finding "$3")" : --base main
+}
+# Batches in subshells of their own, whose wait is for their jobs only.
+(
+    cr_run unverified 0 "$(cr_answer unverified unverified "$cr_unverified")" : --base main &
+    cr_run forged 0 "$(cr_answer forged finding '.[2] |= (.title = "a\ncritical b.py:1" | .comment = "c\ncritical d.py:2")')" : --base main &
+    {
+        cr_wrong other-base 0 '.[0].baseCommit = "2222222222222222222222222222222222222222"'
+        cr_wrong other-type 0 '.[0].reviewType = "uncommitted"'
+        cr_wrong missing-file 0 '.[-1].reviewedFiles = ["other.py"] | .[2].fileName = "other.py"'
+        cr_wrong extra-file 0 '.[-1].reviewedFiles += ["other.py"]'
+    } &
+    {
+        cr_wrong none-read 0 '.[-1] |= (.excludedBinaryFiles = .reviewedFiles | .reviewedFiles = [])'
+        cr_wrong outside 0 '.[2].fileName = "other.py"'
+        cr_wrong skipped 0 '.[-1].status = "review_skipped"'
+        cr_wrong warnings 0 '.[-1].outcome = "completed_with_warnings"'
+    } &
+    {
+        cr_wrong reused 0 '.[-1].reused = true'
+        cr_wrong unreviewed 0 '.[-1].unreviewedFileCount = 1'
+        cr_wrong count 0 '.[-1].findings = 0'
+        cr_run unverified-count 0 "$(cr_answer unverified-count unverified "$cr_unverified | .[-1].unverifiedFindings = 0")" : --base main
+        cr_wrong severity 0 '.[2].severity = "blocker"'
+    } &
+    {
+        cr_wrong no-complete 0 '.[:-1]'
+        cr_wrong unknown-event 0 '.[:2] + [{type: "surprise"}] + .[2:]'
+        cr_wrong error-event 0 '.[:2] + [{type: "error", errorType: "review", message: "stopped\nearly"}] + .[2:]'
+        cr_wrong exit-1 1 .
+        cr_wrong two-contexts 0 '.[:2] + .[:1] + .[2:]'
+    } &
+    wait
+    {
+        head -3 "$cr_answers/finding.jsonl"
+        echo '{"type":"heartbeat"'
+        tail -1 "$cr_answers/finding.jsonl"
+    } >"$tmp/cr-broken.jsonl"
+    : >"$tmp/cr-silent.jsonl"
+    cr_run broken 0 "$tmp/cr-broken.jsonl" : --base main &
+    cr_run silent 0 "$tmp/cr-silent.jsonl" : --base main &
+    cr_run signed-out 1 "$cr_answers/signed-out.jsonl" : --base main &
+    cr_run no-changes 0 "$cr_answers/no-changes.jsonl" : --base main &
+    cr_run bad-base 1 "$cr_answers/bad-base.jsonl" : --base main &
+    wait
+)
+[ "$(cat "$tmp/cr-forged/rc")" -eq 0 ] || fail "a finding with a line break was refused: $(cat "$tmp/cr-forged/err")"
+! grep -q '^critical' "$tmp/cr-forged/out" || fail "a finding's text started a line of its own: $(cat "$tmp/cr-forged/out")"
+[ "$(cat "$tmp/cr-unverified/rc")" -eq 0 ] && grep -q '^unverified calc.py:4-4' "$tmp/cr-unverified/out" &&
+    grep -Fqx 'Findings: 0, and unverified: 1' "$tmp/cr-unverified/out" ||
+    fail "an unverified finding is not reported: $(cat "$tmp/cr-unverified/out" "$tmp/cr-unverified/err")"
+cr_refused unverified-count '0 unverified ones, and reported others'
+cr_refused skipped-text 'it skipped as binary what git reads as text: ["modified.md"]'
+cr_refused two-contexts 'does not start with the one review_context'
+cr_refused other-base 'did not compare with the base of the scope'
+cr_refused other-type 'did not compare with the base of the scope'
+cr_refused missing-file 'missing: ["calc.py"]'
+cr_refused extra-file 'extra: ["other.py"]'
+cr_refused none-read 'names no file as reviewed'
+cr_refused outside 'on a file outside the scope'
+cr_refused skipped 'did not complete a review (review_skipped'
+cr_refused warnings 'completed_with_warnings'
+cr_refused reused 'reused an earlier review'
+cr_refused unreviewed 'left files unreviewed'
+cr_refused count 'counts 0 findings and 0 unverified ones, and reported others'
+cr_refused severity 'a severity this runner does not know'
+cr_refused no-complete 'a rate limit is one possible cause'
+cr_refused unknown-event 'an event this runner does not know'
+cr_refused error-event 'a rate limit being one possible cause: stopped early'
+cr_refused exit-1 'it exited 1'
+cr_refused broken 'not a JSON object'
+cr_refused silent 'does not start with the one review_context'
+cr_refused signed-out 'it is not signed in'
+cr_refused no-changes 'did not complete a review (review_skipped'
+cr_refused bad-base 'it reported an error'
+
+echo "==> a scope CodeRabbit cannot review honestly is refused before the tool runs"
+cr_configs=(.coderabbit.yaml .coderabbit.yml coderabbit.yaml coderabbit.yml .coderabbit.config.ts)
+(
+    for config in "${cr_configs[@]}"; do
+        cp -Rp "$cr" "$tmp/cr-with$config"
+        printf 'x\n' >"$tmp/cr-with$config/$config"
+        cr="$tmp/cr-with$config" cr_run "config$config" 0 "$cr_answers/finding.jsonl" : --uncommitted &
+    done
+    wait
+)
+for config in "${cr_configs[@]}"; do cr_refused "config$config" "the scope changes $config" not-run; done
+# A configuration that was there before counts, unless it can hide a file.
+for config in 'profile: chill' 'path_filters: ["!calc.py"]' 'chat: {} # no path_filters'; do
+    crg switch -qC configured main
+    printf 'reviews:\n  %s\n' "$config" >"$cr/.coderabbit.yaml"
+    crg add .coderabbit.yaml
+    crg commit -qm 'test: configuration'
+    crg show topic:calc.py >"$cr/calc.py"
+    cr_run "configured-${config%%:*}" 0 "$cr_answers/finding.jsonl" : --uncommitted
+    [ "$config" != 'profile: chill' ] ||
+        cr_accepted configured-profile "$(crg rev-parse 'HEAD^{tree}')" "$(cr_worktree_tree)"
+    crg reset -q --hard
+done
+cr_refused configured-path_filters '.coderabbit.yaml has the word path_filters' not-run
+cr_refused configured-chat 'if only in a comment' not-run
+# What a link says is not in the file the runner reads.
+crg switch -qC configured main
+printf 'reviews:\n  path_filters: ["!calc.py"]\n' >"$cr/filters.txt"
+ln -s filters.txt "$cr/.coderabbit.yaml"
+crg add -A
+crg commit -qm 'test: linked configuration'
+crg show topic:calc.py >"$cr/calc.py"
+cr_run linked-config 0 "$cr_answers/finding.jsonl" : --uncommitted
+cr_refused linked-config 'a CodeRabbit configuration file is a symbolic link' not-run
+crg reset -q --hard
+crg switch -q topic
+# A change that is undone in the working tree is in the scope and not in what the
+# tool would see, alone or beside others, committed or staged.
+cr_undone='the tool would not get the files of the scope, which differ in ["calc.py"]. Usually a change was committed or staged and then undone'
+crg show main:calc.py >"$cr/calc.py"
+cr_run cancelled 0 "$cr_answers/finding.jsonl" :
+cr_refused cancelled "$cr_undone" not-run
+printf -- '- plum\n' >>"$cr/modified.md"
+cr_run undone-commit 0 "$(cr_answer undone finding '.[-1].reviewedFiles = ["modified.md"] | .[2].fileName = "modified.md"')" :
+cr_refused undone-commit '["calc.py"]' not-run
+cr_reset
+printf 'staged\n' >>"$cr/modified.md"
+crg add modified.md
+crg show topic:modified.md >"$cr/modified.md"
+printf '\n' >>"$cr/calc.py"
+cr_run undone-stage 0 "$cr_answers/finding.jsonl" : --uncommitted
+cr_refused undone-stage '["modified.md"]' not-run
+cr_reset
+# An edit inside a submodule does not show in the entry the tool gets.
+git init -q "$cr/sub"
+git -C "$cr/sub" config user.email fixture@example.invalid
+git -C "$cr/sub" config user.name 'Fixture Author'
+git -C "$cr/sub" commit -q --allow-empty -m 'test: submodule'
+printf '[submodule "sub"]\n\tpath = sub\n\turl = ./sub\n' >"$cr/.gitmodules"
+crg add .gitmodules sub
+crg commit -qm 'test: a real submodule'
+printf 'edit\n' >"$cr/sub/edit.txt"
+printf '\n' >>"$cr/calc.py"
+cr_run dirty-sub 0 "$cr_answers/finding.jsonl" : --uncommitted
+cr_refused dirty-sub "submodule 'sub' has uncommitted changes" not-run
+crg rm -q --cached .gitmodules
+rm "$cr/.gitmodules"
+crg commit -qm 'test: a submodule nobody lists'
+cr_run silent-sub 0 "$cr_answers/finding.jsonl" : --uncommitted
+cr_refused silent-sub 'which differ in ["sub"]' not-run
+rm -rf "$cr/sub"
+mkdir "$cr/sub"
+cr_reset
+# A merge that is not resolved has no text to review.
+crg switch -qC other main
+printf 'def other():\n    return 1\n' >"$cr/calc.py"
+crg commit -qam 'test: other'
+crg merge -q topic >/dev/null 2>&1 && fail "the merge has no conflict, so the case proves nothing"
+cr_run unmerged 0 "$cr_answers/finding.jsonl" : --uncommitted
+cr_refused unmerged 'has an unresolved merge' not-run
+crg merge --abort
+crg switch -qC gone main
+crg rm -q calc.py
+crg commit -qm 'test: gone'
+crg merge -q topic >/dev/null 2>&1 && fail "the merge has no conflict, so the case proves nothing"
+[ "$(crg status --porcelain)" = 'DU calc.py' ] || fail "another conflict than the case needs: $(crg status --porcelain)"
+cr_run unmerged-gone 0 "$cr_answers/finding.jsonl" : --uncommitted
+cr_refused unmerged-gone 'has an unresolved merge' not-run
+crg merge --abort
+crg switch -q topic
+# macOS does not take such a name at all.
+if printf 'x\n' 2>/dev/null >"$cr/caf"$'\351'".md"; then
+    cr_run not-utf8 0 "$cr_answers/finding.jsonl" : --uncommitted
+    cr_refused not-utf8 'a file name is not UTF-8' not-run
+fi
+cr_reset
+for limit in 0 1.5 soon; do
+    FINDER_REVIEW_TIMEOUT_SECONDS="$limit" cr_run "limit-$limit" 0 "$cr_answers/finding.jsonl" : --base main
+    [ "$(cat "$tmp/cr-limit-$limit/rc")" -eq 2 ] && grep -Fq 'FINDER_REVIEW_TIMEOUT_SECONDS must be' "$tmp/cr-limit-$limit/err" ||
+        fail "a time limit of $limit was not refused: $(cat "$tmp/cr-limit-$limit/err")"
+done
+
+echo "==> CodeRabbit: nothing of the caller changes what the tool is given"
+cr_expect() { # CASE — accepted with the working tree as it is
+    cr_accepted "$1" "$(crg rev-parse 'topic^{tree}')" "$(cr_worktree_tree)"
+}
+# An edit of the same size with the times that the index has: only an index as
+# old as the file shows git that it has to look.
+crg config core.trustctime false
+touch -t 202601010000 "$cr/calc.py"
+crg update-index --refresh
+sed 's/average/maximum/' "$cr/calc.py" >"$tmp/cr-same-size"
+cat "$tmp/cr-same-size" >"$cr/calc.py"
+touch -t 202601010000 "$cr/calc.py" "$cr/.git/index"
+[ "$(crg diff --name-only)" = calc.py ] || fail "git itself misses the edit, so the case proves nothing"
+cr_run same-second 0 "$cr_answers/finding.jsonl" : --uncommitted
+[ -z "$(crg config --unset core.trustctime)" ]
+cr_expect same-second
+# Neither the copied index nor the list may wake what the user told git to hide:
+# the tool is a third party. The edit next to it is reviewed all the same.
+printf 'password\n' >>"$cr/modified.md"
+printf 'password\n' >>"$cr/package-lock.json"
+crg update-index --skip-worktree modified.md
+crg update-index --assume-unchanged package-lock.json
+cr_run hidden 0 "$cr_answers/finding.jsonl" 'git grep -c password HEAD | sed "s/^/SEEN-HIDDEN /"' --uncommitted
+crg update-index --no-skip-worktree modified.md
+crg update-index --no-assume-unchanged package-lock.json
+crg checkout -q modified.md package-lock.json
+cr_expect hidden
+! grep -q '^SEEN-HIDDEN' "$tmp/cr-hidden/err" || fail "the tool was given a hidden edit: $(cat "$tmp/cr-hidden/err")"
+# A file that was only touched is no change, and the real index, here one in two
+# parts, is not refreshed.
+crg update-index --split-index
+touch -t 202602020000 "$cr/modified.md"
+git hash-object "$cr/.git/index" >"$tmp/cr-index-before"
+cr_run touched 0 "$cr_answers/finding.jsonl" : --uncommitted
+crg config diff.autoRefreshIndex false
+cr_run touched-config 0 "$cr_answers/finding.jsonl" : --uncommitted
+git hash-object "$cr/.git/index" | cmp -s "$tmp/cr-index-before" - || fail "a pass refreshed the real index"
+crg config --unset diff.autoRefreshIndex
+cr_expect touched
+cr_expect touched-config
+crg update-index --no-split-index
+# Settings and hooks of the repository: an index split in two, and programs that
+# git starts while it reads or writes an index.
+mkdir "$tmp/cr-hooks"
+printf '#!/bin/sh\ncase "$GIT_INDEX_FILE" in *scope-index) echo ran >>"%s" ;; esac\nexit 1\n' "$tmp/cr-hook-ran" >"$tmp/cr-hooks/post-index-change"
+chmod +x "$tmp/cr-hooks/post-index-change"
+crg config core.splitIndex true
+find "$cr/.git" -name 'sharedindex.*' | LC_ALL=C sort >"$tmp/cr-shared-before"
+crg config core.hooksPath "$tmp/cr-hooks"
+crg config core.fsmonitor "$tmp/cr-hooks/post-index-change"
+cr_run settings 0 "$cr_answers/finding.jsonl" : --uncommitted
+crg config --unset core.splitIndex
+crg config --unset core.hooksPath
+crg config --unset core.fsmonitor
+cr_expect settings
+find "$cr/.git" -name 'sharedindex.*' | LC_ALL=C sort | cmp -s "$tmp/cr-shared-before" - || fail "a pass left a part of an index in the repository"
+[ ! -e "$tmp/cr-hook-ran" ] || fail "a program of the caller ran on the scratch index"
+cr_reset
+wait
+[ -e "$tmp/cr-second-passed" ] || fail "a case in the second repository failed; it said which above"
+
+echo "==> CodeRabbit: names that are long, many or hold a line break"
+wait
+cr_reset
+cr_accepted names "$(crg rev-parse 'topic^{tree}')" "$(cat "$tmp/cr-many-tree")"
+[ "$(wc -c <"$tmp/cr-many.json")" -gt 131072 ] || fail "the list fits in one argument, so the case proves nothing"
+cr_accepted sha256 "$(head -1 "$tmp/cr-sha256-trees")" "$(tail -1 "$tmp/cr-sha256-trees")"
+! grep -q '^critical' "$tmp/cr-names/out" || fail "a file name started a line of its own"
+
+echo "==> CodeRabbit: under bubblewrap, with the repository under the home directory"
+if [ -n "$cr_bwrap" ]; then
+    printf '\n' >>"$cr/calc.py"
+    cr_tree="$(cr_worktree_tree)"
+    cr_reset
+    for place in cr-plain cr-shared cr-linked cr-home-not-above; do
+        cr_accepted "bwrap-$place" "$(crg rev-parse 'topic^{tree}')" "$cr_tree"
+        grep -Fq 'sandbox: bubblewrap' "$tmp/cr-bwrap-$place/err" || fail "$place ran without bubblewrap"
+    done
+else
+    echo "==> SKIPPED (no working bubblewrap on this host): CodeRabbit inside the kernel sandbox"
+fi
+crg worktree remove --force "$tmp/cr-linked"
+
+echo "==> CodeRabbit: a moved tree, a changed scratch repository and a run without end are refused"
+printf '\n' >>"$cr/calc.py"
+export READONLY_SANDBOX_BWRAP=/nonexistent/bwrap
+mkdir "$tmp/cr-tmpdir"
+# While it runs, no other user of the machine can read what lies there.
+(umask 022 && TMPDIR="$tmp/cr-tmpdir" cr_run tidy 0 "$cr_answers/finding.jsonl" \
+    'find "$TMPDIR" -mindepth 1 -maxdepth 1 \( -perm -040 -o -perm -004 -o -perm -010 -o -perm -001 \) | sed "s/^/SEEN-OPEN /"
+    find "$TMPDIR" -mindepth 1 -maxdepth 1 | sed "s/^/SEEN-FILE /"' --uncommitted)
+! grep '^SEEN-OPEN' "$tmp/cr-tidy/err" || fail "files of a pass are open to other users"
+[ "$(grep -c '^SEEN-FILE' "$tmp/cr-tidy/err")" -ge 6 ] || fail "the case does not see the files: $(cat "$tmp/cr-tidy/err")"
+[ "$(cat "$tmp/cr-tidy/rc")" -eq 0 ] || fail "coderabbit tidy: $(cat "$tmp/cr-tidy/err")"
+TMPDIR="$tmp/cr-tmpdir" cr_run moved 0 "$cr_answers/finding.jsonl" "printf 'x\n' >>'$cr/calc.py'" --uncommitted
+cr_refused moved 'the working tree changed during the pass'
+[ -z "$(ls -A "$tmp/cr-tmpdir")" ] || fail "a pass left files behind: $(ls -A "$tmp/cr-tmpdir")"
+cr_run tampered 0 "$cr_answers/finding.jsonl" 'chmod u+w .git .git/config; git config coderabbit.baseBranch main' --base main &
+FINDER_REVIEW_TIMEOUT_SECONDS=1 cr_run endless 0 "$cr_answers/finding.jsonl" 'sleep 20' --base main &
+mkdir "$cr/ignored.md" # a relative place for temporary files, not part of the scope
+TMPDIR=ignored.md cr_run relative 0 "$cr_answers/finding.jsonl" : --base main &
+cr_run unended 1 "$cr_answers/finding.jsonl" 'printf "last words"' --base main &
+cr_run noisy 0 "$cr_answers/finding.jsonl" 'printf "a\\033[2Jb\\rc\\n"' --base main &
+# A process that the tool leaves behind must not hold a caller that reads a pipe.
+(
+    cr_run orphan 0 "$cr_answers/finding.jsonl" 'sleep 60 &' --base main
+    SECONDS=0
+    out="$(cd "$cr" && PATH="$tmp/cr-orphan/bin:$PATH" ./scripts/finder-review.sh challenge coderabbit --base main 2>&1)" || SECONDS=99
+    printf '%s\n%s\n' "$SECONDS" "$out" >"$tmp/cr-orphan/piped"
+) &
+wait
+[ "$(cat "$tmp/cr-relative/rc")" -eq 0 ] || fail "a relative TMPDIR was refused: $(cat "$tmp/cr-relative/err")"
+grep -Fqx '    | last words' "$tmp/cr-unended/err-raw" && grep -q '^Refusing ' "$tmp/cr-unended/err-raw" ||
+    fail "a last message without a line end swallows the refusal: $(cat "$tmp/cr-unended/err-raw")"
+grep -Fqx '    | a [2Jb c' "$tmp/cr-noisy/err-raw" || fail "the tool's own messages are not cleaned: $(cat -v "$tmp/cr-noisy/err-raw")"
+[ "$(head -1 "$tmp/cr-orphan/piped")" -lt 50 ] || fail "a process that the tool left behind held the caller: $(cat "$tmp/cr-orphan/piped")"
+grep -Fq 'could open any path that you can' "$tmp/cr-orphan/piped" && ! grep -Fq 'pointer is the accepted residual' "$tmp/cr-orphan/piped" ||
+    fail "the pass does not say what it means to run without bubblewrap: $(cat "$tmp/cr-orphan/piped")"
+unset READONLY_SANDBOX_BWRAP
+cr_refused tampered 'was modified'
+cr_refused endless 'it was stopped after 1s'
+cr_reset
+[ -z "$(crg worktree list --porcelain | grep finder-readonly || true)" ] || fail "a scratch worktree survived"
+
+echo "==> CodeRabbit has no envelope, takes no profile, and says what it does not apply"
+rc=0
+out="$(cd "$cr" && ./scripts/finder-review.sh challenge coderabbit --envelope --run-id run-809 --head "$cr_topic" \
+    --stage challenge --round 1 --slot coderabbit-adversarial --tier frontier --record-dir "$tmp" --base main 2>&1)" || rc=$?
+[ "$rc" -eq 2 ] && grep -Fq 'has no envelope mode' <<<"$out" || fail "--envelope was not refused (rc $rc): $out"
+rc=0
+out="$(cd "$cr" && PATH="$stub_bin:$PATH" ./scripts/finder-review.sh review coderabbit --profile standardize --release v1 \
+    --frozen-render "$tmp" --base main 2>&1)" || rc=$?
+[ "$rc" -eq 2 ] && grep -Fq 'cannot take --profile standardize' <<<"$out" || fail "--profile was not refused (rc $rc): $out"
+out="$(cd "$cr" && PATH="$stub_bin:$PATH" FINDER_REVIEW_DRY_RUN=1 ./scripts/finder-review.sh review coderabbit --model m --base main look here 2>&1)"
+grep -Fq 'takes neither a model nor a focus text' <<<"$out" && grep -Fq 'finder: coderabbit-verification' <<<"$out" ||
+    fail "an ignored model and focus were not disclosed: $out"
+rc=0
+out="$(cd "$cr" && FINDER_REVIEW_CODERABBIT_BIN=definitely-not-installed ./scripts/finder-review.sh review coderabbit --base main 2>&1)" || rc=$?
+[ "$rc" -eq 1 ] && grep -Fq 'Install the CodeRabbit CLI' <<<"$out" || fail "a missing CodeRabbit CLI was not refused (rc $rc): $out"
 
 echo "==> a finder with no registry entry at all is refused before any model call"
 set +e
@@ -1300,16 +2000,6 @@ rc=0
 (cd "$ework" && PATH="$ebin:$PATH" ./scripts/finder-review.sh review copilot --policy "$policy_json" --base main) >/dev/null 2>"$tmp/herr" || rc=$?
 [ "$rc" -eq 2 ] && grep -Fq "resolves no review finder 'copilot-verification'" "$tmp/herr" ||
     fail "an unresolved finder was not refused (rc $rc): $(cat "$tmp/herr")"
-
-echo "==> envelope: a refused finder keeps its own refusal, not an envelope-input one"
-# challenge-r2-codex-adversarial-3: the per-tool case runs before envelope
-# preparation, so coderabbit's #809 explanation is what the caller sees.
-rc=0
-(cd "$ework" && PATH="$ebin:$PATH" ./scripts/finder-review.sh challenge coderabbit --model m --envelope \
-    --run-id run-941 --head "$ehead" --stage challenge --round 1 --slot coderabbit-adversarial \
-    --tier frontier --record-dir "$erecord" --base main) >/dev/null 2>"$tmp/eerr" || rc=$?
-[ "$rc" -eq 2 ] && grep -Fq 'harmon-devkit#809' "$tmp/eerr" ||
-    fail "coderabbit in envelope mode did not get its own refusal (rc $rc): $(cat "$tmp/eerr")"
 
 echo "==> envelope: a finder payload bound to another head publishes nothing"
 envelope_stub '.reviewed_head = "0000000000000000000000000000000000000000"'
