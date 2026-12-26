@@ -1741,14 +1741,16 @@ declared_registry() {
 }
 # version_file PR VERSION — one comment version as a file.
 version_file() {
-    jq -er --arg v "$2" '.versions[$v].body' "$activity_fx/pr-$1.json" >"${test_tmp}/activity-$1-$2.md"
+    jq -er --arg v "$2" '.versions[$v].body' "$activity_fx/pr-$1.json" >"${test_tmp}/activity-$1-$2.md" ||
+        fail "#1787: no version $2 of the #$1 comment"
     printf '%s' "${test_tmp}/activity-$1-$2.md"
 }
 # top_comment BODY_FILE [ACTOR] — the PR's one top-level comment; each call is a later edit.
 top_comment() {
     activity_edit=$((activity_edit + 1))
     jq -cn --rawfile body "$1" --argjson actor "${2:-136622811}" --arg at "edit-$activity_edit" \
-        '[[{id:90,user:{id:$actor,login:"coderabbitai[bot]"},body:$body,updated_at:$at}]]' >"${fixtures}/top.pages.json"
+        '[[{id:90,user:{id:$actor,login:"coderabbitai[bot]"},body:$body,updated_at:$at}]]' >"${fixtures}/top.pages.json" ||
+        fail "#1787: cannot write the top-level comment fixture"
     return 0
 }
 activity() {
@@ -1789,7 +1791,7 @@ expect_activity moved "findings appear" "$(version_file 2621 v2)" "$(version_fil
 expect_activity moved "a refreshed assessment" "$(version_file 2621 v3)" "$(version_file 2621 v4)"
 # changed NAME SED_PROGRAM [BASE] — v9 (or BASE) with one edit, which must have applied.
 changed() {
-    sed "$2" "${3:-$v9}" >"${test_tmp}/activity-$1.md"
+    sed "$2" "${3:-$v9}" >"${test_tmp}/activity-$1.md" || fail "#1787 $1: sed failed"
     ! cmp -s "${3:-$v9}" "${test_tmp}/activity-$1.md" || fail "#1787 $1: the edit did not apply"
     printf '%s' "${test_tmp}/activity-$1.md"
 }
@@ -1823,7 +1825,8 @@ top_comment "$v9"
 one_comment="$(activity)"
 jq -c '.[0] += [.[0][0] + {id:91}]' "${fixtures}/top.pages.json" >"${fixtures}/top.pages.json.next"
 mv "${fixtures}/top.pages.json.next" "${fixtures}/top.pages.json"
-[ "$(activity)" != "$one_comment" ] || fail "#1787: a new comment from the declared bot did not move the fingerprint"
+two_comments="$(activity)" || fail "#1787: no fingerprint for two comments: $(cat "${test_tmp}/activity.err")"
+[ "$two_comments" != "$one_comment" ] || fail "#1787: a new comment from the declared bot did not move the fingerprint"
 
 echo "==> #1787: the list is read at the PR's base commit, never at its head"
 declared_registry
