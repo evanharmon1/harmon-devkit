@@ -2130,8 +2130,8 @@ for number in 11 12 13; do
 done
 # A result that the runner could not write is not green, whatever is found in its place.
 mkdir -p "$(attempts 14)"
-STOLEN_FILE="$(attempts 14)/1.result.json" STOLEN_RESULT="{\"format\":1,\"issue\":\"owner/repo#14\",\"attempt\":1,\"exit\":0,\"signal\":null,\"stopped\":null,\"commit\":\"$(git -C "$work" rev-parse HEAD)\",\"clean\":true}" \
-    PATH="$tmp/stops:$PATH" STUB_MODE=steal-result DEVFLOW_GATE_DIR="$gates" expect 125 run verify --record "$(for_issue 14 "$r")"
+stolen="{\"format\":1,\"issue\":\"owner/repo#14\",\"attempt\":1,\"exit\":0,\"signal\":null,\"stopped\":null,\"commit\":\"$(git -C "$work" rev-parse HEAD)\",\"clean\":true}"
+STOLEN_FILE="$(attempts 14)/1.result.json" STOLEN_RESULT="$stolen" PATH="$tmp/stops:$PATH" STUB_MODE=steal-result DEVFLOW_GATE_DIR="$gates" expect 125 run verify --record "$(for_issue 14 "$r")"
 said err "attempt 1 of verify is unknown: a result of this attempt was there already" || fail "a run whose result it could not write ended as green: $(<"$tmp/err")"
 # The attempt is bound to the commit the runner read when it was called. A
 # commit made between that moment and the start of the gate (here: when the
