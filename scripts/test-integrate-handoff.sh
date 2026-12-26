@@ -217,7 +217,7 @@ if ((m = /^pulls\/([0-9]+)\/update-branch$/.exec(path)) && a.includes('PUT')) {
     return { sha: d.pr.headRefOid }
   }))
 }
-if (/^pulls\/[0-9]+$/.test(path)) out({ number: d.pr.number, title: d.pr.title, body: d.pr.body, state: 'open', draft: d.pr.isDraft, head: { sha: d.pr.headRefOid, ref: d.pr.headRefName }, base: { sha: d.pr.baseRefOid, ref: d.pr.baseRefName }, user: { id: d.actor, login: d.login } })
+if (/^pulls\/[0-9]+$/.test(path)) out({ number: d.pr.number, title: d.pr.title, body: d.pr.body, state: 'open', draft: d.pr.isDraft, head: { sha: d.pr.headRefOid, ref: d.pr.headRefName }, base: { sha: d.upper_base ? d.pr.baseRefOid.toUpperCase() : d.pr.baseRefOid, ref: d.pr.baseRefName }, user: { id: d.actor, login: d.login } })
 if (/^rules\/branches\//.test(path)) page([{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'build', integration_id: null }] } }])
 if (/^branches\/.*\/protection\/required_status_checks$/.test(path)) out({ contexts: [], checks: [] })
 if ((m = /^commits\/([0-9a-f]+)\/check-runs$/.exec(path))) {
@@ -243,6 +243,7 @@ if (/^compare\//.test(path)) {
 if (path === '') out({ default_branch: 'main' })
 if (path === 'commits' && endpoint.includes('path=agent-registry.json')) page([{ sha: d.pr.baseRefOid }])
 if (/^commits\/[0-9a-f]+\/pulls$/.test(path)) page([{ number: 1000, merged_at: '2026-01-01T00:00:00Z', base: { ref: 'main', repo: { full_name: 'example/repo' } } }])
+if (path === 'contents/agent-registry.json' && process.env.STUB_GH_REGISTRY_GONE_AFTER_READY && !d.pr.isDraft) die(1, 'HTTP 500: registry unavailable')
 if (path === 'contents/agent-registry.json') out({ type: 'file', encoding: 'base64', sha: 'a'.repeat(40), content: d.registry })
 page([])
 STUB
@@ -563,10 +564,14 @@ console.log('PASS: a result with a real recorded Codex cycle is receipted throug
   const rolling = read(join(fixtures, 'pr-2621.json')).versions
   const botComment = (version, body = rolling[version].body) =>
     ({ id: 90, user: { id: 136622811, login: 'coderabbitai[bot]' }, body, created_at: rolling.v2.edited_at, updated_at: rolling[version].edited_at })
+  // Without the key: the repository's own registry carries it once the list ships.
+  const { status_comments: shipped, ...without } = registry
+  const declaring = JSON.stringify({ ...without, status_comments })
+  const encoded = (text) => Buffer.from(text).toString('base64')
   const withComment = (declared = true) => {
     const fx = fixture()
     fx.edit((d) => {
-      if (declared) d.registry = Buffer.from(JSON.stringify({ ...registry, status_comments })).toString('base64')
+      d.registry = encoded(declared ? declaring : JSON.stringify(without))
       d.comments[fx.PR] = [botComment('v8')]
     })
     return fx
@@ -589,7 +594,9 @@ console.log('PASS: a result with a real recorded Codex cycle is receipted throug
 
   const ready = withComment()
   const readyResult = ready.result('collection-clean-stable-head')
-  expect(ready.drive(readyResult, ['--promote'], { STUB_GH_READY_COMMENT: readyRewrite }), 20, 'handoff-complete', 'the rewrite gh pr ready causes does not undo the promotion')
+  // The list reads before the ready mutation and not after it: the second
+  // fingerprint takes the check's list, so it stays promoted.
+  expect(ready.drive(readyResult, ['--promote'], { STUB_GH_READY_COMMENT: readyRewrite, STUB_GH_REGISTRY_GONE_AFTER_READY: '1' }), 20, 'handoff-complete', 'the rewrite gh pr ready causes does not undo the promotion')
   assert.equal(ready.github().comments[ready.PR].find((comment) => comment.id === 90).body, rolling.v9.body, 'the rewrite landed')
   assert.equal(ready.writeCount('ready-undo'), 0)
 
@@ -598,6 +605,18 @@ console.log('PASS: a result with a real recorded Codex cycle is receipted throug
   const undone = plain.drive(plainResult, ['--promote'], { STUB_GH_READY_COMMENT: readyRewrite })
   assert.notEqual(undone.status, 20, `${undone.stdout}${undone.stderr}`)
   assert.equal(plain.writeCount('ready-undo'), 1, 'without the declaration the same rewrite still undoes the promotion')
+
+  // The gate takes the snapshot, the driver derives its own value: progress
+  // means both read the same list.
+  for (const [label, setup] of [
+    ['broken base64', (d) => { d.registry = `${encoded(declaring)}!!` }],
+    ['two JSON documents', (d) => { d.registry = encoded(`${declaring}\n${declaring}`) }],
+    ['a base commit in capitals', (d) => { d.upper_base = true }],
+  ]) {
+    const fx = withComment()
+    fx.edit(setup)
+    expect(fx.drive(fx.result('collection-clean-stable-head')), 0, 'progress', `the gate and the driver answer the same for ${label}`)
+  }
 }
 console.log('PASS: a declared status rewrite holds through gate, driver and promotion; review content still counts; undeclared is unchanged')
 

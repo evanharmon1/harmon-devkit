@@ -1733,7 +1733,8 @@ write_defaults
 jq --arg base "$activity_base" '.base = {sha:$base}' "${fixtures}/pr.json" >"${fixtures}/pr.json.next"
 mv "${fixtures}/pr.json.next" "${fixtures}/pr.json"
 
-plain_registry() { base64 <"${repo_root}/agent-registry.json" >"${fixtures}/registry.b64"; }
+# Without the key: the repository's own registry carries it once the list ships.
+plain_registry() { jq -c 'del(.status_comments)' "${repo_root}/agent-registry.json" | base64 >"${fixtures}/registry.b64"; }
 # declared_registry [JQ_FILTER] — the registry plus the CodeRabbit entry.
 declared_registry() {
     jq -c --slurpfile add "$activity_fx/registry-status-comments.json" ". + \$add[0] | ${1:-.}" \
@@ -1804,20 +1805,75 @@ expect_activity moved "an unquoted line inside the block" \
 &|")" \
     "$(changed unquoted-b "s|^${activity_end}\$|The retry never stops.\\
 &|")"
-# v8 carries no block of its own: the finding sits inside the first of two pairs.
-expect_activity moved "a finding between a duplicated marker pair" \
-    "$(changed pair-a "\$a\\
+# A block counts only first after the marker, or first after its `after` section.
+# v8 has that section and no block: whatever pair stands further down counts.
+pair_after() { # NAME TEXT — v8 with a quoted pair at its end
+    changed "$1" "\$a\\
 ${activity_start}\\
-> The rollback loses data.\\
+> $2\\
+${activity_end}" "$v8"
+}
+expect_activity moved "a quoted finding in a block further down" \
+    "$(pair_after quoted-a 'The rollback loses data.')" "$(pair_after quoted-b 'The retry never stops.')"
+fenced_pair() { # NAME TEXT — the same pair inside a code fence
+    changed "$1" "\$a\\
+\`\`\`\\
+${activity_start}\\
+> $2\\
 ${activity_end}\\
-${activity_start}\\
-${activity_end}" "$v8")" \
-    "$(changed pair-b "\$a\\
-${activity_start}\\
-> The retry never stops.\\
-${activity_end}\\
-${activity_start}\\
-${activity_end}" "$v8")"
+\`\`\`" "$v8"
+}
+expect_activity moved "a pair in a code fence" \
+    "$(fenced_pair fence-a 'The rollback loses data.')" "$(fenced_pair fence-b 'The retry never stops.')"
+# v9 carries the block; run_id NAME ID PROGRAM [BASE] edits the text inside it.
+run_id() {
+    changed "$1" "s|\\(Run ID\\*\\*: \\)\`[0-9a-f-]*\`|\\1\`$2\`|${3:+;$3}" "${4:-$v9}"
+}
+expect_activity same "text inside the block, after its section" "$v9" "$(run_id section-layout 1111)"
+bare="$(version_file 2621 v0)"
+expect_activity same "text inside the block, first after the marker" "$bare" "$(run_id bare-layout 1111 '' "$bare")"
+# still_counts LABEL PROGRAM — with PROGRAM applied the block is not declared text.
+still_counts() {
+    expect_activity moved "$1" "$(run_id "kept-a" 1111 "$2")" "$(run_id "kept-b" 2222 "$2")"
+}
+still_counts "an end line that repeats" "\$a\\
+${activity_end}"
+still_counts "a start line that repeats" "\$a\\
+${activity_start}"
+still_counts "a second copy of the section's start line" '$a\
+<!-- review_stack_entry_start -->'
+still_counts "a section that is not directly behind the marker" '3a\
+Text ahead of the section.'
+still_counts "a section that never ends" 's|^<!-- review_stack_entry_end -->$|<!-- no end -->|'
+cr=$'\r'
+quick_retry='^> Use the checkbox below for a quick retry:$'
+expect_activity moved "a lone carriage return in a quoted line" \
+    "$(changed cr-a "s|${quick_retry}|> ok${cr}The rollback loses data.|")" \
+    "$(changed cr-b "s|${quick_retry}|> ok${cr}The retry never stops.|")"
+expect_activity same "a carriage return at a quoted line's end" \
+    "$(changed cr-end "s|${quick_retry}|&${cr}|")" "$(run_id cr-end-run 1111 "s|${quick_retry}|&${cr}|")"
+
+# A tail is cut only in its declared form, at the end of a line with its prefix.
+tail='<code>8db2b<\/code>$'
+expect_activity moved "another word where the tail stands" \
+    "$(changed high "s| · previous review ${tail}| · High|")" \
+    "$(changed critical "s| · previous review ${tail}| · Critical|")"
+expect_activity moved "the tail form ahead of the end of the line" \
+    "$(changed mid-a "s| · previous review ${tail}|& and more|")" \
+    "$(changed mid-b "s| · previous review ${tail}| · previous review <code>11111<\/code> and more|")"
+expect_activity moved "the prefix further along a line" \
+    "$(changed prefix-a '$a\
+> <strong>Merge Risk:</strong> High · up to <code>aaaaa</code>')" \
+    "$(changed prefix-b '$a\
+> <strong>Merge Risk:</strong> High · up to <code>bbbbb</code>')"
+expect_activity moved "trailing spaces on a line with no tail" "$v9" "$(changed trailing 's|^\*\*Change:\*\* Bug fix$|&  |')"
+expect_activity moved "a space inside a line" "$v9" "$(changed inner 's|Bug fix$|Bugfix|')"
+# The entry declared twice still cuts one tail: the one before it counts.
+declared_registry '.status_comments += .status_comments'
+expect_activity moved "an entry declared twice" \
+    "$(changed twice-a "s| · previous review ${tail}| · up to <code>aaaaa<\/code>&|")" \
+    "$(changed twice-b "s| · previous review ${tail}| · up to <code>ccccc<\/code>&|")"
+declared_registry
 expect_activity moved "the same marker from another actor" "$v8" "$v9" 1
 printf 'Review skipped.\n' >"${test_tmp}/activity-unmarked.md"
 expect_activity moved "the same actor without the marker" "${test_tmp}/activity-unmarked.md" "${test_tmp}/activity-unmarked.md"
@@ -1834,6 +1890,8 @@ mv "${fixtures}/registry.b64" "${fixtures}/registry-${head_sha}.b64"
 plain_registry
 : >"$log"
 expect_activity moved "a list only the head carries" "$v8" "$v9"
+[ "$(grep -n -m1 'contents/agent-registry.json' "$log" | cut -d: -f1)" -lt \
+    "$(grep -n -m1 'issues/493/comments' "$log" | cut -d: -f1)" ] || fail "#1787: the list was read after the comments"
 grep -Fq "contents/agent-registry.json?ref=${activity_base}" "$log" || fail "#1787: the registry was not read at the base commit"
 ! grep -Fq "contents/agent-registry.json?ref=${head_sha}" "$log" || fail "#1787: the registry was read at the head"
 rm -f "${fixtures}/registry-${head_sha}.b64"
@@ -1846,56 +1904,110 @@ todays="$(printf '%s\n' "$(jq -cS '{title,body}' "${fixtures}/pr.json")" '[]' \
     "$(jq -c 'add // [] | map({id, u:.user.login, b:.body, t:.updated_at}) | sort_by(.id)' "${fixtures}/top.pages.json")" \
     '[]' '[]' | if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi)"
 todays="${todays%% *}"
-# todays_bytes LABEL MESSAGES — and how many times the malformed list was named.
+# said PATTERN TEXT — how many lines of TEXT match.
+said() { grep -c "$1" <<<"$2" || :; }
+unread='cannot read agent-registry.json at'
+malformed_line='status_comments .* is malformed'
+# todays_bytes LABEL UNREAD MALFORMED — and how often each was said.
 todays_bytes() {
-    local got said
+    local got messages
     got="$(activity)" || fail "#1787 $1: no fingerprint: $(cat "${test_tmp}/activity.err")"
     [ "$got" = "$todays" ] || fail "#1787 $1: not today's fingerprint"
-    said="$(grep -c 'status_comments .* is malformed' "${test_tmp}/activity.err" || :)"
-    [ "$said" = "$2" ] || fail "#1787 $1: the malformed list was named $said times, expected $2"
+    messages="$(cat "${test_tmp}/activity.err")"
+    [ "$(said "$unread" "$messages")" = "$2" ] || fail "#1787 $1: a failed read said other than $2 times: $messages"
+    [ "$(said "$malformed_line" "$messages")" = "$3" ] || fail "#1787 $1: a malformed list said other than $3 times: $messages"
 }
 plain_registry
-todays_bytes "no key" 0
+todays_bytes "no key" 0 0
 printf '%s\n' 'contents/agent-registry.json' >"${fixtures}/fail-endpoint"
 declared_registry
-todays_bytes "a failed read" 0
+todays_bytes "a failed read" 1 0
 rm -f "${fixtures}/fail-endpoint"
 printf 'not a registry\n' | base64 >"${fixtures}/registry.b64"
-todays_bytes "an unreadable registry" 0
+todays_bytes "an unreadable registry" 1 0
 rm -f "${fixtures}/registry.b64"
-todays_bytes "no registry" 0
+todays_bytes "no registry" 1 0
+declared_registry
+printf '!!\n' >>"${fixtures}/registry.b64"
+todays_bytes "broken base64" 1 0
+declared_registry
+base64 -d <"${fixtures}/registry.b64" >"${test_tmp}/activity-registry.json"
+cat "${test_tmp}/activity-registry.json" "${test_tmp}/activity-registry.json" | base64 >"${fixtures}/registry.b64"
+todays_bytes "two JSON documents" 1 0
 declared_registry 'del(.status_comments[0].blocks, .status_comments[0].line_tails)'
-todays_bytes "an entry that declares no span" 0
+todays_bytes "an entry that declares no span" 0 0
 for malformed in \
     '.status_comments[0].actor_id = 136622811' \
     '.status_comments[0].actor_id = "coderabbitai[bot]"' \
     '.status_comments[0].marker = ""' \
     '.status_comments[0].blocks[0].start = ""' \
     '.status_comments[0].blocks[0].end = ""' \
+    '.status_comments[0].blocks[0].after = "a"' \
+    'del(.status_comments[0].blocks[0].after.end)' \
+    '.status_comments[0].blocks[0].after.start = ""' \
+    '.status_comments[0].blocks[0].after.extra = "a"' \
+    '.status_comments[0].blocks[0] |= (.after.start = .start)' \
+    '.status_comments[0].blocks[0] |= (.after.end = .end)' \
+    '.status_comments[0].blocks[0] |= (.after.end = .start)' \
     '.status_comments[0].line_tails[0].prefix = "<strong"' \
-    '.status_comments[0].line_tails[0].from = ""' \
+    'del(.status_comments[0].line_tails[0].tail)' \
+    '.status_comments[0].line_tails[0].tail = ""' \
+    '.status_comments[0].line_tails[0].tail = "("' \
+    '.status_comments[0].line_tails[0].tail = "a)|(b"' \
+    '.status_comments[0].line_tails[0].tail = "x*"' \
+    '.status_comments[0].line_tails[0].from = " · "' \
     '.status_comments[0].block = []' \
     '.status_comments = {}' \
     '.status_comments += [{actor_id: "2"}]'; do
     declared_registry "$malformed"
-    todays_bytes "malformed: $malformed" 1
+    todays_bytes "malformed: $malformed" 0 1
 done
 
-echo "==> #1787: the check agrees with the subcommand, and names a malformed list once"
+echo "==> #1787: a base commit in capitals reads the same list"
+declared_registry
+jq '.base.sha |= ascii_upcase' "${fixtures}/pr.json" >"${fixtures}/pr.json.next"
+mv "${fixtures}/pr.json.next" "${fixtures}/pr.json"
+expect_activity same "a base commit in capitals" "$v8" "$v9"
+
+echo "==> #1787: the check's list is the one the second read uses, and each fault is said once"
 # A check computes the fingerprint twice and reads the list once.
-for activity_list in '.' '.status_comments[0].marker = ""'; do
+for activity_case in declared malformed unreadable; do
     write_defaults
     jq --arg base "$activity_base" '.base = {sha:$base}' "${fixtures}/pr.json" >"${fixtures}/pr.json.next"
     mv "${fixtures}/pr.json.next" "${fixtures}/pr.json"
-    declared_registry "$activity_list"
+    case "$activity_case" in
+    declared) declared_registry ;;
+    malformed) declared_registry '.status_comments[0].marker = ""' ;;
+    unreadable) printf 'not a registry\n' | base64 >"${fixtures}/registry.b64" ;;
+    esac
     top_comment "$v9"
     run_gate
     assert_gate 0 pass ready
     checked="$(gate_field fingerprint)"
-    [ "$checked" = "$(activity)" ] || fail "#1787: check and fingerprint disagree with the list $activity_list"
-    [ "$(grep -c 'contents/agent-registry.json' "$log")" = 2 ] || fail "#1787: the list was not read exactly once per process"
+    used="$(gate_field status_rules | jq -c .)"
+    [ "$(grep -c 'contents/agent-registry.json' "$log")" = 1 ] || fail "#1787 $activity_case: the check did not read the list exactly once"
+    [ "$(said "$malformed_line" "$gate_out")" = "$([ "$activity_case" = malformed ] && echo 1 || echo 0)" ] ||
+        fail "#1787 $activity_case: the malformed list was not said the right number of times: $gate_out"
+    [ "$(said "$unread" "$gate_out")" = "$([ "$activity_case" = unreadable ] && echo 1 || echo 0)" ] ||
+        fail "#1787 $activity_case: the failed read was not said the right number of times: $gate_out"
+    case "$activity_case" in
+    declared) [ "$used" != '[]' ] || fail "#1787: the verdict carries no list" ;;
+    *) [ "$used" = '[]' ] || fail "#1787 $activity_case: the verdict carries a list: $used" ;;
+    esac
+    # With the list given nothing is read, so a registry gone since changes nothing.
+    rm -f "${fixtures}/registry.b64"
+    : >"$log"
+    given="$("$watchdog_bin" -k 5 "$watchdog_sec" "$gate" fingerprint --repo example/repo --pr 493 --status-rules "$used" | jq -er .fingerprint)" ||
+        fail "#1787 $activity_case: no fingerprint from the given list"
+    [ "$given" = "$checked" ] || fail "#1787 $activity_case: the given list does not reproduce the check's value"
+    ! grep -q 'contents/agent-registry.json' "$log" || fail "#1787 $activity_case: a given list was read again"
 done
-[ "$(grep -c 'status_comments .* is malformed' <<<"$gate_out")" = 1 ] || fail "#1787: check named the malformed list other than once: $gate_out"
+for refused in '{}' 'nonsense' '[{"actor_id":"1"}]'; do
+    ! "$watchdog_bin" -k 5 "$watchdog_sec" "$gate" fingerprint --repo example/repo --pr 493 --status-rules "$refused" >/dev/null 2>&1 ||
+        fail "#1787: --status-rules accepted $refused"
+done
+run_gate --status-rules '[]'
+[ "$gate_rc" -ne 0 ] && [[ "$gate_out" != *'"status":"pass"'* ]] || fail "#1787: check accepted a caller's list: $gate_out"
 rm -f "${fixtures}/registry.b64"
 
 echo "==> BLOCKED mergeStateStatus and REVIEW_REQUIRED are promotable (never require CLEAN)"

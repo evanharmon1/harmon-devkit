@@ -6,13 +6,17 @@
       "blocks": [
         {
           "start": "<!-- This is an auto-generated comment: skip review by coderabbit.ai -->",
-          "end": "<!-- end of auto-generated comment: skip review by coderabbit.ai -->"
+          "end": "<!-- end of auto-generated comment: skip review by coderabbit.ai -->",
+          "after": {
+            "start": "<!-- review_stack_entry_start -->",
+            "end": "<!-- review_stack_entry_end -->"
+          }
         }
       ],
       "line_tails": [
         {
           "prefix": "<strong>Merge Risk:</strong>",
-          "from": " · "
+          "tail": " · (up to|previous review) <code>[0-9a-f]{5,40}</code>"
         }
       ]
     }

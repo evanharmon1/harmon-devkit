@@ -438,14 +438,15 @@ async function main(o, bind, note) {
   const activityFilter = join(here, 'comment-activity.jq')
   let statusRules
   const loadStatusRules = (base) => {
-    if (!/^[0-9a-f]{40}$/.test(base ?? '')) return '[]'
-    const read = run('gh', ['api', `repos/${o.repo}/contents/agent-registry.json?ref=${base}`, '--jq', '.content'])
-    if (read.status !== 0) return '[]'
-    const loaded = run('jq', ['-c', '--arg', 'job', 'rules', '--argjson', 'rules', '[]', '-f', activityFilter], { input: Buffer.from(read.stdout, 'base64').toString('utf8') })
-    if (loaded.status !== 0) return '[]'
-    if (loaded.stdout.trim() !== 'null') return loaded.stdout.trim() || '[]'
-    process.stderr.write(`${tool}: status_comments in agent-registry.json at ${base} is malformed; every comment counts in full\n`)
-    return '[]'
+    if (!/^[0-9a-fA-F]{40}$/.test(base ?? '')) return '[]'
+    const unused = (why) => { process.stderr.write(`${tool}: ${why} at ${base}; every comment counts in full\n`); return '[]' }
+    // The gate's own decoder, so both refuse the same broken content.
+    let step = run('gh', ['api', `repos/${o.repo}/contents/agent-registry.json?ref=${base}`, '--jq', '.content'])
+    if (step.status === 0) step = run('base64', ['-d'], { input: step.stdout })
+    if (step.status === 0) step = run('jq', ['-s', '-c', '--arg', 'job', 'rules', '--argjson', 'rules', '[]', '-f', activityFilter], { input: step.stdout })
+    if (step.status !== 0) return unused('cannot read agent-registry.json')
+    if (step.stdout.trim() === 'null') return unused('status_comments in agent-registry.json is malformed')
+    return step.stdout.trim()
   }
   const surfaces = () => {
     const [owner, repository] = o.repo.split('/')
