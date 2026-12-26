@@ -1172,7 +1172,9 @@ EOF
     # Only the tool's own directory, not Copilot's.
     mkdir -p "$tmp/cr-home/.copilot" "$tmp/cr-home/.coderabbit"
     HOME="$tmp/cr-home" cr_run home 0 "$cr_answers/finding.jsonl" 'echo "SEEN-HOME $(ls -A "$HOME" | tr "\n" " ")"' --base main
-    grep -Fqx 'SEEN-HOME .coderabbit ' "$tmp/cr-home/err" || fail "the tool sees another home: $(cat "$tmp/cr-home/err")"
+    # Under bubblewrap the directory of the program is there too, with nothing else in it.
+    grep -q '^SEEN-HOME .*\.coderabbit ' "$tmp/cr-home/err" && ! grep -q '^SEEN-HOME .*\.copilot ' "$tmp/cr-home/err" ||
+        fail "the tool sees another home: $(cat "$tmp/cr-home/err")"
 }
 (
     cr="$tmp/cr-second"
