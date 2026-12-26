@@ -55,6 +55,11 @@ real="${BASH_SOURCE[0]%.sh}.real.sh"
 # A case can log when the block is asked for, or make the rendering fail.
 if [ "${1:-}" = policy-disclosure ]; then
     [ -z "${RENDER_LOG:-}" ] || printf 'RENDER %s\n' "$1" >>"$RENDER_LOG"
+    if [ -f "${DISCLOSURE_FAIL_ONCE:-}" ]; then
+        printf '%s\n' "$(<"$DISCLOSURE_FAIL_ONCE")" >&2
+        rm -f "$DISCLOSURE_FAIL_ONCE"
+        exit 1
+    fi
     if [ -n "${DISCLOSURE_FAIL:-}" ]; then
         printf '%s\n' "$DISCLOSURE_FAIL" >&2
         exit 1
@@ -1805,7 +1810,7 @@ for broken in \
     disclosure_case "$broken"
     run_gate
     assert_unproven "more than one policy-disclosure section, or a marker without its pair"
-    assert_contains_gate_detail "remove every such marker and the old section's text between them; then run "
+    assert_contains_gate_detail "remove every such marker and the text of each old section; then run "
 done
 
 echo "==> #1474: extra text inside the markers, on either side of the block, is held"
@@ -1837,6 +1842,15 @@ last_read="${reads##*$'\n'}"
 last_read="${last_read%%:*}"
 [ "$render_line" -gt "$first_read" ] && [ "$render_line" -lt "$last_read" ] ||
     fail "rendered at log line $render_line, outside the pull request reads $first_read..$last_read"
+
+echo "==> #1474: a failed rendering is reported from that run, not from a second one"
+disclosure_case "$current_section"
+printf 'what the first run said\n' >"${test_tmp}/fail-once"
+export DISCLOSURE_FAIL_ONCE="${test_tmp}/fail-once" RENDER_LOG="$log"
+run_gate
+unset DISCLOSURE_FAIL_ONCE RENDER_LOG
+assert_unproven "cannot render the run's policy disclosure: what the first run said"
+[ "$(grep -c '^RENDER ' "$log")" -eq 1 ] || fail "the renderer was not asked exactly once: $(grep -c '^RENDER ' "$log")"
 
 echo "==> #1474: a failed rendering is reported in its own place, after older conditions"
 disclosure_case "$current_section"

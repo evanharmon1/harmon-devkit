@@ -1120,11 +1120,22 @@ console.log('PASS: the readiness gate passes a clean integration round that has 
   const sectionPattern = /<!-- dev-flow:begin:policy-disclosure -->[\s\S]*?<!-- dev-flow:end:policy-disclosure -->/g
   w.edit((d) => { d.pr.body += `\n${d.pr.body.match(sectionPattern)[0]}\n` })
   const repeated = held('a repeated section')
-  assert.match(repeated, /remove every such marker and the old section's text between them; then run /)
+  assert.match(repeated, /remove every such marker and the text of each old section; then run /)
   w.edit((d) => { d.pr.body = d.pr.body.replace(sectionPattern, '') })
   publishAsNamed(repeated)
   passes('after the old sections were removed and the named publish run')
   assert.equal(w.github().pr.body.match(/^rigor: /gm).length, 1, 'one rigor line is left')
+
+  // A begin marker without its end: nothing stands "between" markers, and the
+  // old section's text still has to go.
+  const oldText = w.github().pr.body.match(/<!-- dev-flow:begin:policy-disclosure -->\n([\s\S]*?)\n<!-- dev-flow:end:policy-disclosure -->/)[1]
+  w.edit((d) => { d.pr.body = d.pr.body.replace('\n<!-- dev-flow:end:policy-disclosure -->', '') })
+  const lone = held('a begin marker without its end')
+  assert.match(lone, /remove every such marker and the text of each old section; then run /)
+  w.edit((d) => { d.pr.body = d.pr.body.replace(`<!-- dev-flow:begin:policy-disclosure -->\n${oldText}`, '') })
+  publishAsNamed(lone)
+  passes('after the lone marker and its old section were removed')
+  assert.equal(w.github().pr.body.match(/^rigor: /gm).length, 1, 'one rigor line is left after a lone marker')
   console.log('PASS: the driver publishes the policy disclosure the gate requires, and the remedies the hold names clear it')
 }
 

@@ -2549,8 +2549,12 @@ fi
 disclosure= disclosure_error=
 if ! command -v gitleaks >/dev/null 2>&1; then
     disclosure_error="gitleaks is not installed on this host — render-dev-flow.sh needs it to render the run's policy disclosure"
-elif ! disclosure="$("$render_dev_flow" policy-disclosure --record "$record_dir" 2>/dev/null)"; then
-    disclosure_error="cannot render the run's policy disclosure: $("$render_dev_flow" policy-disclosure --record "$record_dir" 2>&1 >/dev/null || true)"
+elif disclosure_log="$(mktemp "${TMPDIR:-/tmp}/readiness-gate-render.XXXXXX")"; then
+    disclosure="$("$render_dev_flow" policy-disclosure --record "$record_dir" 2>"$disclosure_log")" ||
+        disclosure_error="cannot render the run's policy disclosure: $(cat "$disclosure_log")"
+    rm -f "$disclosure_log" || :
+else
+    disclosure_error="cannot create a temporary file to render the run's policy disclosure"
 fi
 
 # 10. Freeze the evaluated fingerprint, then re-fetch every surface FRESH
@@ -2756,7 +2760,7 @@ if [ "$disclosure_state" != current ]; then
     fi
     case "$disclosure_state" in
     missing) disclosure_detail="the PR body has no rendered policy-disclosure section" ;;
-    unpaired) disclosure_detail="the PR body has more than one policy-disclosure section, or a marker without its pair; with gh pr edit, remove every such marker and the old section's text between them" ;;
+    unpaired) disclosure_detail="the PR body has more than one policy-disclosure section, or a marker without its pair; with gh pr edit, remove every such marker and the text of each old section" ;;
     *) disclosure_detail="the PR body's policy-disclosure section is not the run's current one" ;;
     esac
     indeterminate policy-disclosure-unproven "$disclosure_detail; $disclosure_remedy"
