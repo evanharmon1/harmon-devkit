@@ -313,7 +313,9 @@ at its end, and that attempt is unknown.
 
 **One issue has one full gate at a time.** While an attempt of the issue is
 running, a request is refused with 125, whatever budget is left. Nothing is
-spent and no hold is made.
+spent and no hold is made. One case is not covered: after a SIGKILL of the
+runner its gate can go on, while the attempt reads as unknown and a new one
+may start.
 
 Then the runner asks for one attempt: the next one, with its hold. It asks
 once. While it waits it only looks whether that attempt is still free. When
@@ -474,7 +476,10 @@ pushed.
 - **The broker resolves no named run profile.** It gates a push on the merge
   base's policy as its reader resolves it, with the rigor and strategy it is
   given. That is older than counting. What the broker compares with the
-  record is the full gate.
+  record is the full gate and the branch that is pushed.
+- **The full gate that `verify-applied.sh` starts is not counted.** It goes
+  through the runner, without a record. A standardize lane with a budget
+  counts that run itself.
 - **A record of another shape is refused.** The runner knows the policy file
   that the run-record writer leaves today. Until it is taught another shape,
   a run with such a record cannot start a counted gate or push through the
@@ -493,7 +498,8 @@ waits for room ends by the signal and starts nothing.
 `nohup` does not protect a gate started through the runner: the runner passes
 a hangup on to the gate, and the gate starts with every signal at its default.
 To keep a gate running after the terminal closes, start the runner with
-`setsid`.
+`setsid`. On a system without it (macOS), start the gate in a terminal session
+that stays open.
 
 A gate that itself starts a gate through the runner does not wait for a second
 slot: the inner runner sees that it was started inside a gate that was already

@@ -1490,12 +1490,14 @@ pass "the guide says a host running orchestrations in more than one container sh
 # Stand-ins. The stub gate ends 0 on a stop signal, and takes its own result's
 # name. The flock runs AT_ADMISSION once, at the moment a runner takes the
 # admission lock: that is how another runner wins at a chosen moment, never by
-# hoping for milliseconds. The git says when it is called while that lock is held.
+# hoping for milliseconds. It also writes a line into ADMISSION_LOOKS for each
+# look of the runner, so a case can wait for looks and not for the clock. The git says when it is called while that lock is held.
 mkdir "$tmp/at-admission" "$tmp/watched-git"
 {
     printf '#!/usr/bin/env bash\n'
     printf 'case "$(readlink "/proc/$$/fd/3" 2>/dev/null || true)" in\n'
     printf '*/admission.lock)\n'
+    printf '    [ -z "${ADMISSION_LOOKS:-}" ] || echo look >>"$ADMISSION_LOOKS"\n'
     printf '    if [ ! -e "$AT_ADMISSION_DONE" ]; then\n'
     printf '        : >"$AT_ADMISSION_DONE"\n'
     printf '        eval "$AT_ADMISSION"\n'
@@ -1898,14 +1900,28 @@ first_gate=$launched
 STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch lower-second run verify --record "$(for_issue 9 "$ceiling_one")" --poll 0.1
 second_gate=$launched
 wait_for "two gates of the slate to run at once" entered 2
-STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch lower-third run verify --record "$(for_issue 13 "$no_ceiling")" --wait-max 3600 --poll 0.1
+third_record="$(for_issue 13 "$no_ceiling")"
+: >"$tmp/lower-third.looks"
+ADMISSION_LOOKS="$tmp/lower-third.looks" AT_ADMISSION_DONE="$tmp" PATH="$tmp/at-admission:$PATH" STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" \
+    launch lower-third run verify --record "$third_record" --wait-max 3600 --poll 0.1
 third_gate=$launched
 wait_for "the third gate to be held by the ceiling of 2" said lower-third.err "the ceiling of slate one: 2 of 2 full gate(s) running"
 record run-low ceiling=1 issue=12 >/dev/null
 kill -TERM "$first_gate"
 ended "$first_gate"
-wait_for "the third gate to be held by the lower ceiling that joined the plan" said lower-third.err "the ceiling of slate one: 1 of 1 full gate(s) running"
+# The runner says a wait line of one kind once a minute, so the case does not
+# wait for the line with the new numbers. It waits until the third runner has
+# looked twice more, which it does at its poll: the second of those looks
+# began after a whole look with one gate of the slate running. Under the
+# ceiling of 2 that look would have started the gate.
+looks_before="$(wc -l <"$tmp/lower-third.looks")"
+third_looked_again() {
+    [ "$(wc -l <"$tmp/lower-third.looks")" -ge "$((looks_before + 2))" ]
+}
+wait_for "the third runner to look twice more" third_looked_again
 entered 2 || fail "a gate started over the ceiling that joined the plan while it waited"
+[ ! -e "$(attempts 13)/1.start.json" ] || fail "the third gate started under the ceiling it was called with, not the slate's of that moment"
+issue_status "$third_record" | jq -e '.ceiling == 1' >/dev/null || fail "status does not show the lower ceiling that joined the plan: $(issue_status "$third_record")"
 # A plan that no longer names the run ends the waiting runner like at the call.
 jq --arg run "$(basename "$no_ceiling").i13" '.revisions[-1].plan.lanes |= map(select(.run_id != $run))' "$plan" >"$plan.next"
 cp "$plan.next" "$plan"
@@ -2304,7 +2320,27 @@ issue_status "$r" | jq -e '.state == "blocked" and .last.outcome == "unknown"' >
 : >"$tmp/reader.out"
 wait "$reader"
 : >"$STUB_DIR/release"
-pass "a reader asks with a shared lock, and only a live runner's lock says that an attempt is running"
+# A lock that cannot be asked tells nothing: status says that it could not
+# tell, and a request is refused and makes no hold. Here the helper fails for
+# a reader's shared lock.
+mkdir "$tmp/failing-reader"
+{
+    printf '#!/usr/bin/env bash\n'
+    printf 'case "$1" in -sn) exit 3 ;; esac\n'
+    printf 'exec %q "$@"\n' "$(command -v flock)"
+} >"$tmp/failing-reader/flock"
+chmod +x "$tmp/failing-reader/flock"
+# An attempt with a start and no result: whether it runs is what the lock tells.
+r="$(record run-b budget=2 issue=17)"
+mkdir -p "$(attempts 17)"
+printf '{"format":1,"issue":"owner/repo#17","attempt":1,"gate":"verify","id":"a","commit":"x","clean":true}\n' >"$(attempts 17)/1.start.json"
+PATH="$tmp/failing-reader:$PATH" DEVFLOW_GATE_DIR="$gates" expect 125 status --record "$r"
+said err "owner/repo#17: whether attempt 1 is running could not be told, because its lock could not be asked" || fail "status did not say that it could not tell: $(<"$tmp/err")"
+PATH="$tmp/failing-reader:$PATH" DEVFLOW_GATE_DIR="$gates" expect 125 run verify --record "$r"
+said err "whether attempt 1 is running could not be told" || fail "a request was not refused when the lock could not be asked: $(<"$tmp/err")"
+[ -z "$(find "$(attempts 17)" -name '2.*')" ] || fail "a request that could not ask the lock left a hold or a start"
+issue_status "$r" | jq -e '.state == "available" and .last.outcome == "unknown" and (.last.detail | contains("its runner died"))' >/dev/null || fail "with the helper back, the attempt is not read as left behind: $(issue_status "$r")"
+pass "a reader asks with a shared lock, only a live runner's lock says that an attempt is running, and a lock that cannot be asked tells nothing"
 
 # The race of two lanes of one slate, run, not argued: six runners, six
 # issues, one slate with a ceiling of 1, on a machine with room for all six.
@@ -2511,17 +2547,14 @@ script skills/universal/dev-flow-support/assets/devflow-policy.mjs|1
 script skills/universal/dev-flow-support/assets/gate-runner.mjs|2
 script skills/universal/groom/assets/groom-apply.sh|2
 script skills/universal/groom/assets/validate-plan-row.sh|2
-script skills/universal/integrate/assets/require-marker.sh|1
 script skills/universal/orchestrate/assets/lane-brief-values.mjs|3
 script skills/universal/orchestrate/assets/provision-lane.mjs|2
 script skills/universal/review/assets/push-fix-round.sh|3
 script skills/universal/review/assets/round-push.sh|2
 script skills/universal/triage/assets/triage-report.sh|1
-text skills/repo/standardize-repo/references/mode-adopt-existing.md|3
-text skills/repo/standardize-repo/references/mode-audit.md|4
-text skills/repo/standardize-repo/references/mode-new-repo.md|1
+text skills/repo/standardize-repo/references/mode-adopt-existing.md|2
+text skills/repo/standardize-repo/references/mode-audit.md|2
 text skills/repo/standardize-repo/references/mode-update-handoff.md|1
-text skills/repo/standardize-repo/references/mode-update-verification.md|1
 text skills/repo/standardize-repo/references/post-generation-checklist.md|2
 text skills/universal/integrate/SKILL.md|2
 STARTS
@@ -2546,7 +2579,6 @@ STARTS
 #   gate-runner.mjs           the runner itself, and its message when task cannot start
 #   groom-apply.sh, validate-plan-row.sh  a pattern of title prefixes that holds
 #                             both words; no command
-#   require-marker.sh         an example in its usage text; nothing is run
 #   lane-brief-values.mjs     the names of the three gates in the brief's text
 #   push-fix-round.sh         lists the targets of the merge base's Taskfile, and
 #                             two lines that hold the option --task-targets
@@ -2555,12 +2587,15 @@ STARTS
 #                             budget; the full gate goes through the runner. And
 #                             the option --task-targets
 #   triage-report.sh          the words `task triage` in the text of a report
-#   standardize-repo's references  tell the reader to run the gate of the
-#                             repository being standardized, where the runner may
-#                             not be vendored yet; they are outside this change.
-#                             mode-update-handoff.md: a table row in a block that
-#                             holds both words; post-generation-checklist.md: also
+#   standardize-repo's references  no line of them starts a gate with task any
+#                             more. What is listed starts nothing: the listing
+#                             of the targets that the workflows call
+#                             (mode-adopt-existing.md, mode-audit.md), a
+#                             sentence in a list that names the gate
+#                             (mode-adopt-existing.md, post-generation-checklist.md),
 #                             a line that says "verify" as a verb
+#                             (post-generation-checklist.md), and a table row
+#                             that holds both words (mode-update-handoff.md)
 #   integrate/SKILL.md        its two recipes start verify through the runner and
 #                             the secret scan with task, on one line
 possible_starts "$repo_root/ai" >"$tmp/starts.found"

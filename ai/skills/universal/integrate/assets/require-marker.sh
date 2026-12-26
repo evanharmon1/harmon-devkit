@@ -39,7 +39,8 @@ sha="$(git rev-parse HEAD)"; token="CI-GREEN-$sha-$$" — write the gate's
 output to a fresh per-run file, and have the wrapper append the token
 only on success, with a LEADING newline so gate output that ends without
 one cannot glue itself to the token:
-  task ci >"$out" 2>&1 && printf '\n%s\n' "$token" >>"$out"
+  node <runner> run ci >"$out" 2>&1 && printf '\n%s\n' "$token" >>"$out"
+(<runner> is the gate runner: dev-flow-support/SKILL.md, "Starting a gate".)
 Then push the captured SHA itself, never the mutable HEAD. A stale file
 can never contain this run's token, a failed or unfinished gate never
 writes it, and a HEAD that moved after the gate is simply not what the

@@ -12,9 +12,11 @@ Run **`task format` first**, or `task verify` can fail on formatting alone:
 ```bash
 task format                 # reconcile rendered files to the repo's formatter
 assets/diff-template.sh .   # should now show only legit customizations
-task verify
 assets/verify-applied.sh --reconcile-output "$RECONCILE_ROWS" .
 ```
+
+`verify-applied.sh` starts `task verify` itself, through the gate runner where
+the dev-flow skills are beside this one. Do not start it a second time.
 
 Before running this block, set `RECONCILE_ROWS` to an absolute file path in
 your run scratch directory. The verifier calls `reconcile-probe.sh` once for

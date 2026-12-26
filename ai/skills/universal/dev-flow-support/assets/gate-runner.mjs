@@ -393,7 +393,7 @@ function counted(opts) {
   if (slate === undefined || typeof branch !== "string" || basename(dirname(dir)) !== "runs") refuse("it is not the directory of a run with its owner-slate and branch.json");
   const root = dirname(dirname(dir));
   // Read at the call, and again before each look: the ceiling is the slate's of that moment.
-  const plan = () => fromPlan(join(root, "slates", slate, "plan.json"), basename(dir)) ?? refuse(`the plan of slate ${slate} does not name this run with its issue and the issue's repository, or has another shape than this runner knows`);
+  const plan = () => fromPlan(join(root, "slates", slate, "plan.json"), basename(dir)) ?? refuse(`the plan of slate ${slate} does not name this run with its issue and the issue's repository, or holds a ceiling that is no number from 1 to 100, or has another shape than this runner knows`);
   const record = { root, issue: plan().issue, gate: policy.gates.round_code, budget };
   // Where flock is not installed no slots are taken and nothing can be told about a running gate: the attempts are still written down.
   const lock = (fd, shared) => { try { return flock(fd, shared); } catch (e) { if (e.code === "ENOENT") return true; throw e; } };

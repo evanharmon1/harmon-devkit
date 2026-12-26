@@ -83,15 +83,22 @@ export function openLedger({ root, issue, gate, budget }, flock) {
   // True while the runner that wrote the start file is alive. A reader asks
   // with a shared lock, so that only the runner's own lock says no, and never
   // another reader's.
+  // Only a start file that cannot be opened reads as not running: when the
+  // lock cannot be asked, nothing is told, and the request or status is refused.
   const running = (attempt) => {
     let fd;
     try {
       fd = openSync(file(attempt, "start"), "r");
-      return !flock(fd, true);
     } catch {
       return false;
+    }
+    try {
+      return !flock(fd, true);
+    } catch (e) {
+      if (e.stop) throw e;
+      throw refused(`${issue}: whether attempt ${attempt} is running could not be told, because its lock could not be asked (${e.message})`);
     } finally {
-      if (fd !== undefined) closeSync(fd);
+      closeSync(fd);
     }
   };
 

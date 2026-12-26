@@ -375,7 +375,9 @@ Three rules ride along with the numbers:
   never read as a result. The shape that survives a lost foreground:
   `setsid bash -c "<gate>; echo GATE-EXIT=\$?" > <log> 2>&1 & disown`, then poll
   `<log>` until it contains `GATE-EXIT=`. Quote the exit line into the report
-  verbatim; an absent exit line is not a pass.
+  verbatim; an absent exit line is not a pass. On a system without `setsid`
+  (macOS), start the gate in a terminal session that stays open instead; do
+  not use `nohup`, which does not protect a gate started through the runner.
 - **Never report a gate green from anything but its own exit status.** Not from
   a clean-looking tail, not from a prior run, not from a different tree.
 - **Start the full gate through the gate runner, and respect any resolved

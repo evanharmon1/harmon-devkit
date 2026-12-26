@@ -99,9 +99,14 @@ canonical remote itself — and it refuses to run at all on a repo with no
    signal of conformance (they are themselves part of the standard):
 
    ```bash
-   ( cd "$TARGET" && task verify )    # repo's fast check/build/validate/guard gate
-   ( cd "$TARGET" && task security )  # secrets (gitleaks) + audit
+   ( cd "$TARGET" && node <runner> run verify )  # repo's fast check/build/validate/guard gate
+   ( cd "$TARGET" && task security )             # secrets (gitleaks) + audit
    ```
+
+   `verify` is a heavy gate and starts through the gate runner, which waits
+   until the machine has room: `<runner>` is the one that
+   `dev-flow-support/SKILL.md` § "Starting a gate" names. Where the dev-flow
+   skills are not beside this one, `task verify` is right.
 
    A repo missing `task verify` / `task security`, or whose tasks don't delegate
    lint to a Taskfile target, is itself a finding (the standard is "every hook /
@@ -823,9 +828,12 @@ Apply fixes on a branch, prefer re-templating for files copier owns, then verify
 3. **Verify locally.** Run the same gates the standard requires, from the target:
 
    ```bash
-   ( cd "$TARGET" && task verify )    # repo's fast check/build/validate/guard gate
-   ( cd "$TARGET" && task security )  # gitleaks + dependency audit
+   ( cd "$TARGET" && node <runner> run verify )  # repo's fast check/build/validate/guard gate
+   ( cd "$TARGET" && task security )             # gitleaks + dependency audit
    ```
+
+   `<runner>` is the gate runner as in step 3 of the audit above; without the
+   dev-flow skills beside this one, `task verify` is right.
 
    Fix anything red and re-run until clean. The exact fast targets are
    profile/repo-specific; `task ci` additionally chains the heavier `test` and

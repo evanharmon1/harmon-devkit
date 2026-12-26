@@ -61,6 +61,8 @@ setsid bash "$g" >"$g.log" 2>&1 & disown
 printf 'GATE-LOG=%s.log\n' "$g"
 ```
 
+On a system without `setsid`, start the script in a terminal session that
+stays open instead, not with `nohup`.
 Shell variables do not survive between tool calls, so poll the printed
 `GATE-LOG=` path through `GATE-EXIT=`. Report the exact result and any unavailable
 gate; a timeout or missing exit line is indeterminate. After your push and report, stop: the orchestrator reviews

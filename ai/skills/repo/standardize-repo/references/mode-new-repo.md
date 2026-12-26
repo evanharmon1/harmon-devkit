@@ -464,11 +464,13 @@ cd <dest>
 # If you did NOT set run_task_install=true, do it now:
 task install          # Brewfile deps (+ uv sync / pnpm install as applicable) + lefthook hooks
 
-task verify           # lint + (template's) checks — the local merge gate
-
-# Skill self-check that the conventions actually landed:
+# Skill self-check that the conventions actually landed. It starts the local
+# merge gate itself (lint + the template's checks):
 bash <skill-dir>/assets/verify-applied.sh --reconcile-output "$RECONCILE_ROWS" .
 ```
+
+`verify-applied.sh` starts `task verify` itself, through the gate runner where
+the dev-flow skills are beside this one. Do not start it a second time.
 
 `<skill-dir>` is the root of this skill
 (`.../ai/skills/repo/standardize-repo`). `assets/verify-applied.sh` asserts the

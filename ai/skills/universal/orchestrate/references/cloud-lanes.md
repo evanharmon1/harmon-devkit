@@ -179,6 +179,9 @@ setsid bash "$g" >"$g.log" 2>&1 & disown
 printf 'GATE-LOG=%s.log\n' "$g"
 ```
 
+On a system without `setsid`, the script starts in a terminal session that
+stays open instead, not with `nohup`.
+
 With network level Custom plus `semgrep.dev`, the cloud lane can run
 `task security` itself. State the configured environment and the gates actually
 run; do not infer success from a pushed branch or an expired wait.
