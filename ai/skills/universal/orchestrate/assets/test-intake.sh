@@ -217,6 +217,12 @@ try {
     assert.equal(ok('card', ...answers({}, 'defaults')).match(/^\* \S+:/gm), null)
   })
 
+  check('the card says the implementer tier is the one for an issue without a Tier', () => {
+    assert.match(ok('card', '--unattended'), /^ {2}implementer: tier \S+ for an issue without a Tier; families /m)
+    // A named model replaces the policy's choice, so its line says nothing about a Tier.
+    assert.match(ok('card', ...answers({ implementer: 'codex-cli gpt-6.3-astra' })), /^\* implementer: codex-cli gpt-6\.3-astra \(default tier /m)
+  })
+
   check('a run profile gives the defaults, and the card, the marker and the resumed card name it', () => {
     const fleet = ['--run', 'standardize-repo']
     const lanes = (...args) => JSON.parse(ok('questions', '--rigor', 'standard', ...args)).questions.filter(({ id }) => ['parallel-lanes', 'in-flight'].includes(id)).map((question) => question.default)
