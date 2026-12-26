@@ -31,6 +31,11 @@ const fs = require('node:fs')
 const file = process.env.HANDOFF_GH_DB
 const d = JSON.parse(fs.readFileSync(file, 'utf8'))
 const a = process.argv.slice(2)
+if (process.env.STUB_GH_REGISTRY_HANG && a.join(' ').includes('contents/agent-registry.json')) {
+  process.on('SIGTERM', () => {})
+  setInterval(() => {}, 1000)
+  return
+}
 if (process.env.STUB_GH_HANG && a[0] === 'pr' && a[1] === 'view') {
   const probe = process.env.HANDOFF_PROBE_FILE
   if (probe) {
@@ -108,6 +113,11 @@ if (a[0] === 'pr' && a[1] === 'ready') {
   out(write(op, () => {
     d.pr.isDraft = isUndo
     if (!isUndo && process.env.STUB_GH_READY_MISMATCH) d.pr.headRefOid = process.env.STUB_GH_READY_MISMATCH
+    if (!isUndo && process.env.STUB_GH_READY_COMMENT) {
+      // A bot that rewrites its rolling comment on the ready event.
+      const body = fs.readFileSync(process.env.STUB_GH_READY_COMMENT, 'utf8')
+      for (const comment of d.comments[d.pr.number] || []) if (comment.user.id === 136622811) Object.assign(comment, { body, updated_at: '2026-01-02T00:00:00Z' })
+    }
     return ''
   }))
 }
@@ -212,7 +222,7 @@ if ((m = /^pulls\/([0-9]+)\/update-branch$/.exec(path)) && a.includes('PUT')) {
     return { sha: d.pr.headRefOid }
   }))
 }
-if (/^pulls\/[0-9]+$/.test(path)) out({ number: d.pr.number, title: d.pr.title, body: d.pr.body, state: 'open', draft: d.pr.isDraft, head: { sha: d.pr.headRefOid, ref: d.pr.headRefName }, base: { sha: d.pr.baseRefOid, ref: d.pr.baseRefName }, user: { id: d.actor, login: d.login } })
+if (/^pulls\/[0-9]+$/.test(path)) out({ number: d.pr.number, title: d.pr.title, body: d.pr.body, state: 'open', draft: d.pr.isDraft, head: { sha: d.pr.headRefOid, ref: d.pr.headRefName }, base: { sha: d.upper_base ? d.pr.baseRefOid.toUpperCase() : d.pr.baseRefOid, ref: d.pr.baseRefName }, user: { id: d.actor, login: d.login } })
 if (/^rules\/branches\//.test(path)) page([{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'build', integration_id: null }] } }])
 if (/^branches\/.*\/protection\/required_status_checks$/.test(path)) out({ contexts: [], checks: [] })
 if ((m = /^commits\/([0-9a-f]+)\/check-runs$/.exec(path))) {
@@ -238,6 +248,13 @@ if (/^compare\//.test(path)) {
 if (path === '') out({ default_branch: 'main' })
 if (path === 'commits' && endpoint.includes('path=agent-registry.json')) page([{ sha: d.pr.baseRefOid }])
 if (/^commits\/[0-9a-f]+\/pulls$/.test(path)) page([{ number: 1000, merged_at: '2026-01-01T00:00:00Z', base: { ref: 'main', repo: { full_name: 'example/repo' } } }])
+if (path === 'contents/agent-registry.json' && process.env.STUB_GH_REGISTRY_GONE_AFTER_READY && !d.pr.isDraft) die(1, 'HTTP 500: registry unavailable')
+if (path === 'contents/agent-registry.json' && d.registry_failure) {
+  // As gh does: the error body on standard output, its own line on the other.
+  fs.writeSync(1, JSON.stringify({ message: 'failed', status: d.registry_failure }))
+  die(1, `gh: failed (HTTP ${d.registry_failure})`)
+}
+if (path === 'contents/agent-registry.json' && d.registry_hint) fs.writeSync(2, `${d.registry_hint}\n`)
 if (path === 'contents/agent-registry.json') out({ type: 'file', encoding: 'base64', sha: 'a'.repeat(40), content: d.registry })
 page([])
 STUB
@@ -550,6 +567,74 @@ assert.deepEqual([refs(receiptedCycle, 'record'), refs(receiptedCycle, 'review')
 assert.deepEqual(y.effects(), { ...NONE, receipts: 1, edits: 1 })
 console.log('PASS: a result with a real recorded Codex cycle is receipted through --codex-state and reaches progress')
 
+// 0b. harmon-devkit#1787: declared bot status spans. Real versions of the
+// comment on harmon-devkit#2621; v8 -> v9 is the rewrite `gh pr ready` caused.
+{
+  const fixtures = join(source, 'scripts/fixtures/comment-activity')
+  const { status_comments } = read(join(fixtures, 'registry-status-comments.json'))
+  const rolling = read(join(fixtures, 'pr-2621.json')).versions
+  const botComment = (version, body = rolling[version].body) =>
+    ({ id: 90, user: { id: 136622811, login: 'coderabbitai[bot]' }, body, created_at: rolling.v2.edited_at, updated_at: rolling[version].edited_at })
+  // Without the key: the repository's own registry carries it once the list ships.
+  const { status_comments: shipped, ...without } = registry
+  const declaring = JSON.stringify({ ...without, status_comments })
+  const encoded = (text) => Buffer.from(text).toString('base64')
+  const withComment = (declared = true) => {
+    const fx = fixture()
+    fx.edit((d) => {
+      d.registry = encoded(declared ? declaring : JSON.stringify(without))
+      d.comments[fx.PR] = [botComment('v8')]
+    })
+    return fx
+  }
+  const readyRewrite = join(tmp, 'ready-rewrite.md')
+  writeFileSync(readyRewrite, rolling.v9.body)
+
+  const kept = withComment()
+  const keptResult = kept.result('collection-clean-stable-head')
+  const held = kept.activity()
+  kept.edit((d) => { d.comments[kept.PR] = [botComment('v9')] })
+  assert.equal(kept.activity(), held, 'the gate holds its value over the status rewrite')
+  expect(kept.drive(keptResult), 0, 'progress', 'a declared status rewrite between the snapshot and the handoff')
+
+  const found = withComment()
+  const foundResult = found.result('collection-clean-stable-head')
+  found.edit((d) => { d.comments[found.PR] = [botComment('v9', `${rolling.v9.body}\nThe rollback loses data.\n`)] })
+  const stale = expect(found.drive(foundResult), 14, 'terminal-blocker', 'review content added to the declared comment')
+  assert.ok(JSON.stringify(stale.outcome).includes(`review activity is ${found.activity()}, not`), 'the driver and the gate derive the same value')
+
+  const ready = withComment()
+  const readyResult = ready.result('collection-clean-stable-head')
+  // The list reads before the ready mutation and not after it: the second
+  // fingerprint takes the check's list, so it stays promoted.
+  expect(ready.drive(readyResult, ['--promote'], { STUB_GH_READY_COMMENT: readyRewrite, STUB_GH_REGISTRY_GONE_AFTER_READY: '1' }), 20, 'handoff-complete', 'the rewrite gh pr ready causes does not undo the promotion')
+  assert.equal(ready.github().comments[ready.PR].find((comment) => comment.id === 90).body, rolling.v9.body, 'the rewrite landed')
+  assert.equal(ready.writeCount('ready-undo'), 0)
+
+  const plain = withComment(false)
+  const plainResult = plain.result('collection-clean-stable-head')
+  const undone = plain.drive(plainResult, ['--promote'], { STUB_GH_READY_COMMENT: readyRewrite })
+  assert.notEqual(undone.status, 20, `${undone.stdout}${undone.stderr}`)
+  assert.equal(plain.writeCount('ready-undo'), 1, 'without the declaration the same rewrite still undoes the promotion')
+
+  // The gate takes the snapshot, the driver derives its own value: progress
+  // means both read the same list.
+  for (const [label, setup, said] of [
+    ['broken base64', (d) => { d.registry = `${encoded(declaring)}!!` }, 1],
+    ['two JSON documents', (d) => { d.registry = encoded(`${declaring}\n${declaring}`) }, 1],
+    ['a base commit in capitals', (d) => { d.upper_base = true }, 0],
+    ['a repository without the file', (d) => { d.registry_failure = '404' }, 0],
+    ['a failing read', (d) => { d.registry_failure = '500' }, 1],
+    ['a line on standard error beside a good read', (d) => { d.registry_hint = 'A new release of gh is available' }, 0],
+  ]) {
+    const fx = withComment()
+    fx.edit(setup)
+    const r = expect(fx.drive(fx.result('collection-clean-stable-head')), 0, 'progress', `the gate and the driver answer the same for ${label}`)
+    assert.equal(r.stderr.split('every comment counts in full').length - 1, said, `${label}: said`)
+  }
+}
+console.log('PASS: a declared status rewrite holds through gate, driver and promotion; review content still counts; undeclared is unchanged')
+
 // 1. Stops that write nothing. Each row is one result or one live condition.
 const f = fixture()
 const stalled = f.result('collection-clean-stable-head')
@@ -619,6 +704,7 @@ for (const [label, stubs, expected, bound = true, target = f] of [
   ['lock plan validator', hangPlan(2), /validate-result-schemas\.mjs plan timed out/],
   ['later Git common-directory lookup', hangGit('rev-parse --path-format=absolute --git-common-dir', 3), /git rev-parse .* timed out/],
   ['GitHub read', { STUB_GH_HANG: '1' }, /gh pr view timed out/],
+  ['status list read', { STUB_GH_REGISTRY_HANG: '1' }, /gh api agent-registry\.json timed out/],
   ['receipt write', { STUB_WRITER_HANG: 'receipt' }, /run-record receipt timed out/],
   ['publish holding a lock', { ...preloadTimeout, STUB_PUBLISH_HANG: publishRun }, /render publish timed out/, true, publish],
 ]) {

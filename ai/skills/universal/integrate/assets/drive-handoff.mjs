@@ -434,6 +434,23 @@ async function main(o, bind, note) {
   // computed here from one read with the gate's own projections, so the value
   // this command's body edit must leave can be derived instead of read back.
   const gh = (...argv) => must(`gh ${argv[0]} ${argv.at(-1).slice(0, 60)}`, run('gh', argv)).stdout
+  // The gate's load_status_rules and its comment filter (harmon-devkit#1787).
+  const activityFilter = join(here, 'comment-activity.jq')
+  let statusRules
+  const loadStatusRules = (base) => {
+    if (!/^[0-9a-fA-F]{40}$/.test(base ?? '')) return '[]'
+    const unused = (why) => { process.stderr.write(`${tool}: ${why} at ${base}; every comment counts in full\n`); return '[]' }
+    // The gate's own decoder, so both refuse the same broken content.
+    let step = run('gh', ['api', `repos/${o.repo}/contents/agent-registry.json?ref=${base}`, '--jq', '.content'])
+    checkTimeout('gh api agent-registry.json', step)
+    // A repository without the file declares nothing: nothing to report.
+    if (step.status !== 0 && run('jq', ['-e', '-s', '.[0].status == "404"'], { input: step.stdout ?? '' }).status === 0) return '[]'
+    if (step.status === 0) step = run('base64', ['-d'], { input: step.stdout })
+    if (step.status === 0) step = run('jq', ['-s', '-c', '--arg', 'job', 'rules', '--argjson', 'rules', '[]', '-f', activityFilter], { input: step.stdout })
+    if (step.status !== 0) return unused('cannot read agent-registry.json')
+    if (step.stdout.trim() === 'null') return unused('status_comments in agent-registry.json is malformed')
+    return step.stdout.trim()
+  }
   const surfaces = () => {
     const [owner, repository] = o.repo.split('/')
     const list = (path) => gh('api', '--paginate', '--slurp', `repos/${o.repo}/${path}`)
@@ -443,10 +460,11 @@ async function main(o, bind, note) {
     // after the last head check, the publish's own included, stops here.
     if (pr.head.sha !== result.head) stop(EXIT.stale, `the PR head is ${pr.head.sha}, not the result's head ${result.head}; collect again on the new head`)
     const comments = 'add // [] | map({id, u:.user.login, b:.body, t:.updated_at}) | sort_by(.id)'
+    statusRules ??= loadStatusRules(pr.base?.sha)
     // The four fingerprint lines that are not the title and body.
     return { title: pr.title, body: pr.body ?? '', lines: [
       project('-c', 'add // [] | map({id, u:.user.login, s:.state, b:.body, t:.submitted_at}) | sort_by(.id)', list(`pulls/${o.pr}/reviews`)),
-      project('-c', comments, list(`issues/${o.pr}/comments`)),
+      must('jq', run('jq', ['-c', '--arg', 'job', 'activity', '--argjson', 'rules', statusRules, '-f', activityFilter], { input: list(`issues/${o.pr}/comments`) })).stdout.trimEnd(),
       project('-c', comments, list(`pulls/${o.pr}/comments`)),
       project('-c', '[.[].data.repository.pullRequest.reviewThreads.nodes[]] | map({id, r:.isResolved}) | sort_by(.id)',
         gh('api', 'graphql', '--paginate', '--slurp', '-F', `owner=${owner}`, '-F', `name=${repository}`, '-F', `pr=${o.pr}`, '-f',
