@@ -1383,8 +1383,31 @@ row("a pool that raised another error gets no second message", () => {
     assert.equal(errors.length, 1, JSON.stringify(errors));
     assert.match(errors[0], /permits only role\(s\) implementer/);
 });
-row("control: a pool with a capable harness is accepted", () =>
-    assert.deepEqual(validated((d) => { d.stage.review.pool = ["claude-code-deepseek", "codex-cli"]; }), []));
+// One able harness is enough, wherever it stands in the pool.
+const withoutStandard = (...slugs) => {
+    const reg = structuredClone(registry);
+    for (const family of reg.families.filter((f) => slugs.includes(f.slug))) {
+        family.models = family.models.filter((m) => m.tier !== "standard");
+    }
+    return reg;
+};
+for (const pool of [["claude-code-qwen", "codex-cli"], ["codex-cli", "claude-code-qwen"]]) {
+    row(`control: a pool of ${pool.join(" then ")} is accepted when only codex-cli is able`, () =>
+        assert.deepEqual(validated((d) => { d.stage.review.pool = pool; }, withoutStandard("qwen")), []));
+}
+row("a pool of two unable harnesses is refused and names both", () =>
+    assert.deepEqual(validated((d) => { d.stage.review.pool = ["claude-code-qwen", "claude-code-deepseek"]; }, withoutStandard("qwen", "deepseek")),
+        ['[stage.review].pool (claude-code-qwen, claude-code-deepseek) has no harness that can run the reviewer at tier "standard"']));
+row("control: a family without a models list restricts nothing", () => {
+    const reg = structuredClone(registry);
+    delete reg.families.find((f) => f.slug === "qwen").models;
+    assert.deepEqual(validated((d) => { d.stage.review.pool = ["claude-code-qwen"]; }, reg), []);
+});
+row("an empty pool gives only its own message", () => {
+    const errors = validated((d) => { d.stage.review.pool = []; });
+    assert.equal(errors.length, 1, JSON.stringify(errors));
+    assert.match(errors[0], /^\[stage\.review\]\.pool is present but empty/);
+});
 row("control: the pool is judged at the authored tier, not an input-driven one", () => {
     const resolved = resolvePolicy(edited((d) => { d.stage.implement.pool = ["antigravity"]; }), { tierOverrides: { implementer: "micro" } });
     assert.deepEqual(crossValidate(resolved, registry, null, {}).filter((e) => e.includes(".pool")), []);
