@@ -29,7 +29,7 @@ asset_dir="$tool_root/ai/skills/universal/orchestrate/assets"
 node --input-type=module - "$asset_dir" "$tmp" <<'NODE'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
-import { cpSync, chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, cpSync, chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { createHash } from 'node:crypto'
 
@@ -172,7 +172,7 @@ function fixture(maxInFlight, parallel = 4, conductor, extraFence = [], original
   const facts = {
     worktree_path: repo, harness: 'codex-cli', harness_text: 'Codex CLI', effort: 'high',
     codex_model_id: 'fixture-model', codex_launch_flags: '-s workspace-write', scratch_dir: temporary,
-    repo_tier: 'heavy', gate_bounds_override: 'None.', gate_commands: 'task check; task verify',
+    repo_tier: 'heavy', gate_bounds_override: 'None.', gate_commands: 'task check; task security',
     git_sandbox_note: 'Fixture only.', known_environmental_failure: 'None.', unit_kind: 'implementation',
     pr_title: 'feat(orchestrate): fixture', verified_facts_and_rulings: 'An inserted {{branch}} remains literal.',
     claim_handoff: { comment_id: 1, author_id: 1, updated_at: at, assignees: ['owner'], labels: [], branch: lane.branch },
@@ -1811,7 +1811,9 @@ console.log('PASS: two-repository provisioning selects verified clone origins, r
 const plansRevise = join(support, 'plan-revise.mjs')
 const commitAll = (repo, message, ...extra) => git(repo, '-c', 'user.name=test', '-c', 'user.email=test@example.test', 'commit', '-qam', message, ...extra)
 function reactivatedLane(name) {
-  const f = fixture()
+  // The plan names no repository: the issue's address on GitHub does, and the
+  // gate runner of the fix-round push reads the issue of the run from there.
+  const f = fixture(undefined, 4, undefined, [], undefined, 'https://github.com/owner/repo/issues/1')
   node(f.repo, command, f.args())
   // The conductor stands elsewhere; the lane keeps its own clean worktree.
   git(f.repo, 'switch', '-q', '--detach')
@@ -1860,7 +1862,9 @@ function reactivatedLane(name) {
   const gateFile = (name, body) => { mkdirSync(dirname(join(f.repo, name)), { recursive: true }); writeFileSync(join(f.repo, name), body) }
   git(f.repo, 'switch', '-q', '-c', 'next-main', f.plan.base_sha)
   for (const file of ['ai/skills/universal/review/assets/round-push.sh', 'ai/skills/universal/dev-flow-support/assets/devflow-policy.mjs',
-    'ai/skills/universal/dev-flow-support/assets/lib/toml-lite.mjs', 'scripts/gitleaks-scan.sh', 'scripts/summarize-gitleaks.mjs', '.gitleaks.toml']) {
+    'ai/skills/universal/dev-flow-support/assets/lib/toml-lite.mjs', 'scripts/gitleaks-scan.sh', 'scripts/summarize-gitleaks.mjs', '.gitleaks.toml',
+    // The broker starts the full gate through the merge base's gate runner (harmon-devkit#2541).
+    'ai/skills/universal/dev-flow-support/assets/gate-runner.mjs', 'ai/skills/universal/dev-flow-support/assets/lib/gate-ledger.mjs']) {
     gateFile(file, readFileSync(resolve(assets, '../../../../..', file)))
   }
   chmodSync(join(f.repo, 'ai/skills/universal/review/assets/round-push.sh'), 0o755)
@@ -1894,6 +1898,17 @@ function reactivatedLane(name) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_CONFIG_(COUNT|KEY_|VALUE_|PARAMETERS)/.test(key)))
   Object.assign(env, { GIT_CONFIG_GLOBAL: join(temporary, 'reactivated-gitconfig'), GIT_CONFIG_NOSYSTEM: '1',
     GIT_SSH_COMMAND: ssh, GIT_SSH_VARIANT: 'ssh', FIXTURE_BARE: bare })
+  // The gate runner must not read this machine's memory or load, or wait
+  // behind a real gate: it gets a machine with room and slots of its own.
+  const machine = join(temporary, 'gate-machine')
+  for (const [file, text] of [['proc/meminfo', 'MemTotal:       268435456 kB\nMemFree:           1 kB\nMemAvailable:   209715200 kB\n'],
+    ['proc/loadavg', '0.00 0.00 0.00 1/100 1\n'], ['sys/devices/system/cpu/online', '0-63\n']]) {
+    mkdirSync(dirname(join(machine, file)), { recursive: true })
+    writeFileSync(join(machine, file), text)
+  }
+  mkdirSync(join(temporary, 'gate-slots', 'slots'), { recursive: true })
+  for (const name of ['DEVFLOW_GATE_SLOT', 'DEVFLOW_GATE_KEEP_FREE']) delete env[name]
+  Object.assign(env, { DEVFLOW_GATE_PROBE_ROOT: machine, DEVFLOW_GATE_DIR: join(temporary, 'gate-slots') })
   const pushed = spawnSync('bash', [resolve(assets, '../../review/assets/push-fix-round.sh'), '--run-id', 'run-one-a2',
     '--active-state', result.active_state_path, '--generation', '1', '--event', 'catch-up-1', '--remote', 'origin',
     '--branch', f.lane.branch, '--host', 'github.com', '--repo', 'owner/repo', '--against', 'refs/remotes/origin/main',
@@ -2119,7 +2134,8 @@ review_focus = ""
   assert.equal(cappedProjected.gates.max_concurrent_full_gates, 1)
   assert.equal(cappedProjected.gates.round_code, 'verify')
   {
-    const f = fixture()
+    // The plan names no repository: the issue's address on GitHub does.
+    const f = fixture(undefined, 4, undefined, [], undefined, 'https://github.com/owner/repo/issues/1')
     f.plan.policy = cappedProjected
     f.plan.lane_profiles = [{ lane: f.lane.lane, policy: structuredClone(cappedProjected) }]
     f.plan.dispatcher.parallel_cap = cappedProjected.breadth.max_parallel_agents
@@ -2139,7 +2155,83 @@ review_focus = ""
     assert.ok(provBrief.includes('1 full gate run(s) per issue (task verify)'))
     assert.ok(provBrief.includes('task check + targeted tests for touched files + task security:secrets (PR CI remains authoritative)'))
     assert.ok(!provBrief.includes('concurrent full gate'))
+    // harmon-devkit#2541: the brief gives the lane the finished command for its
+    // own full gate, and it runs as printed. Here it runs against a stand-in
+    // `task`, on a machine with room. The runner is told the record that
+    // provisioning wrote and reads the rest: the gate, the budget and the
+    // branch from the record, the issue from the slate's plan. So it is
+    // refused in the conductor's checkout, on another branch, and in the
+    // lane's worktree it counts the attempt and ends green.
+    const gateLine = provBrief.split('\n').find((line) => line.startsWith("node '"))
+    assert.match(gateLine ?? '', /^node '[^']+\/dev-flow-support\/assets\/gate-runner\.mjs' run verify --record '[^']+\/runs\/[^'/]+'$/)
+    assert.ok(!provBrief.includes('<support-dir>/gate-runner.mjs'), 'the command of the brief has no placeholder')
+    if (spawnSync('flock', ['--version']).status === 0) {
+      const gate = join(temporary, 'brief-gate')
+      for (const [file, text] of [['machine/proc/meminfo', 'MemTotal:       268435456 kB\nMemFree:           1 kB\nMemAvailable:   209715200 kB\n'],
+        ['machine/proc/loadavg', '0.00 0.00 0.00 1/100 1\n'], ['machine/sys/devices/system/cpu/online', '0-63\n'],
+        ['bin/task', '#!/bin/sh\necho "task $*" >>"$BRIEF_GATE_CALLS"\n']]) {
+        mkdirSync(dirname(join(gate, file)), { recursive: true })
+        writeFileSync(join(gate, file), text)
+      }
+      chmodSync(join(gate, 'bin/task'), 0o755)
+      mkdirSync(join(gate, 'slots/slots'), { recursive: true })
+      const env = { ...process.env, PATH: `${join(gate, 'bin')}:${process.env.PATH}`, BRIEF_GATE_CALLS: join(gate, 'calls'),
+        DEVFLOW_GATE_PROBE_ROOT: join(gate, 'machine'), DEVFLOW_GATE_DIR: join(gate, 'slots') }
+      for (const name of ['DEVFLOW_GATE_SLOT', 'DEVFLOW_GATE_KEEP_FREE']) delete env[name]
+      // The conductor's checkout: another worktree of the clone, on its own branch.
+      const conductor = join(gate, 'conductor')
+      git(f.repo, 'worktree', 'add', '-q', conductor, '-b', 'conductor')
+      const elsewhere = spawnSync('bash', ['-c', gateLine], { cwd: conductor, encoding: 'utf8', env })
+      assert.equal(elsewhere.status, 125, elsewhere.stdout + elsewhere.stderr)
+      assert.match(elsewhere.stderr, /a counted gate starts on the branch of its run, lane-one: this checkout is on conductor/)
+      assert.ok(!existsSync(join(gate, 'calls')), 'the gate ran in the conductor\'s checkout')
+      // The lane's worktree, clean but for the two files this fixture keeps beside the code.
+      appendFileSync(join(f.repo, '.git/info/exclude'), 'facts.json\nresolved-policy.json\n')
+      assert.equal(git(f.repo, 'status', '--porcelain', '--untracked-files=all'), '', 'the lane\'s worktree is clean before its gate')
+      const ran = spawnSync('bash', ['-c', gateLine], { cwd: f.repo, encoding: 'utf8', env })
+      assert.equal(ran.status, 0, ran.stdout + ran.stderr)
+      assert.equal(readFileSync(join(gate, 'calls'), 'utf8'), 'task verify\n')
+      assert.match(ran.stderr, /gate-runner: attempt 1 of verify is green: exit 0 on [0-9a-f]{40}\n$/)
+      assert.ok(existsSync(join(f.repo, '.git/dev-flow-v2/gate-attempts/owner/repo/1/1.result.json')), 'the attempt is counted for the issue the plan names')
+      // The record's budget is 1: the same command again is refused, and nothing runs.
+      const again = spawnSync('bash', ['-c', gateLine], { cwd: f.repo, encoding: 'utf8', env })
+      assert.equal(again.status, 125, again.stdout + again.stderr)
+      assert.match(again.stderr, /owner\/repo#1: the budget is spent \(1 of 1\)/)
+      assert.equal(readFileSync(join(gate, 'calls'), 'utf8'), 'task verify\n')
+    }
     console.log('PASS: provisioning a lane with full_gate_runs and max_concurrent_full_gates validates against brief.envelope.schema.json')
+  }
+
+  // harmon-devkit#2541, constraint 10: the command in the brief is complete.
+  // It names the runner of the checkout that provisions the lane and the
+  // record of the run, and nothing a lane would have to fill in. A profile
+  // that names no full gate gets a sentence, never a placeholder.
+  {
+    const f = fixture()
+    const commandFor = (edit, facts = f.facts) => {
+      const plan = structuredClone(f.plan)
+      plan.lane_profiles = [{ lane: f.lane.lane, policy: structuredClone(cappedProjected) }]
+      edit?.(plan.lane_profiles[0].policy)
+      return buildBriefValues({ plan, lane: f.lane, facts, nonce: 'gate', at, generation: 1,
+        active: '/tmp/active.json', runDir: "/tmp/it's/run", defaultBranch: 'main' }).values['full-gate-command']
+    }
+    const runner = join(support, 'gate-runner.mjs')
+    const complete = `node '${runner}' run verify --record '/tmp/it'\\''s/run'`
+    assert.equal(commandFor(), complete)
+    // The limits are no part of the command: the runner reads them from the record.
+    assert.equal(commandFor((policy) => { delete policy.caps.full_gate_runs; policy.gates.max_concurrent_full_gates = null }), complete)
+    assert.equal(commandFor((policy) => { policy.gates.round_code = 'verify:custom' }), complete.replace(' run verify ', ' run verify:custom '))
+    const none = commandFor((policy) => { delete policy.gates })
+    assert.match(none, /^No command can be given here: /)
+    assert.ok(!/[<>{}]/.test(none + complete), 'the brief leaves no placeholder in the place of the command')
+    // The brief renders that command itself: a gate_commands fact that names
+    // the full gate, in any form, is refused. Another target is not that gate.
+    for (const commands of ['task check; task verify', 'node x/gate-runner.mjs run verify', 'verify']) {
+      assert.throws(() => commandFor(undefined, { ...f.facts, gate_commands: commands }), /facts\.gate_commands names the full gate \(verify\): leave it out, the brief renders the command for that gate itself/)
+    }
+    assert.equal(commandFor(undefined, { ...f.facts, gate_commands: 'task check; task verify:skills' }), complete)
+    assert.equal(commandFor((policy) => { delete policy.gates }, { ...f.facts, gate_commands: 'task verify' }), none)
+    console.log('PASS: the brief gives the lane a complete command for its full gate, or says that none can be given')
   }
 
   // 2) Challenge r1 finding 6: planPolicy keeps the repository's resolved gate target names

@@ -649,12 +649,13 @@ after the copier run:
 ## 5. Verify, then commit on the branch
 
 Set `RECONCILE_ROWS` to an absolute file path in your run scratch directory.
-Run the gate the template installs, then the skill's applied-state check.
+Run the skill's applied-state check. It starts the gate the template installs,
+`task verify`, itself: through the gate runner where the dev-flow skills are
+beside this one. Do not start that gate a second time.
 
 ```bash
 task install        # one-time: brew deps + lefthook hooks (safe to run now)
-task verify         # the merge gate: lint → (build) → validate
-assets/verify-applied.sh --reconcile-output "$RECONCILE_ROWS" .
+assets/verify-applied.sh --reconcile-output "$RECONCILE_ROWS" .   # the merge gate, then the applied state
 ```
 
 `task verify` runs `check` (all linters[, typecheck], parallel), an optional
