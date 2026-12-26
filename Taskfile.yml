@@ -504,6 +504,7 @@ tasks:
       - test:record-pass
       - test:advance-to-integration
       - test:render-dev-flow
+      - test:gate-guard
       - test:retro-run-report
       - test:lane-brief-template
       - test:lane-brief-p3
@@ -512,6 +513,11 @@ tasks:
       - test:lane-watch
       - test:settle-wait
       - test:lane-launch-and-waits
+
+  test:gate-guard:
+    desc: Fixture corpus for the gate-weakening detector (offline)
+    cmds:
+      - ./ai/skills/universal/dev-flow-support/assets/test-gate-guard.sh
 
   test:agent-registry:
     desc: Schema-check the machine-readable agent registry and its cross-record invariants
